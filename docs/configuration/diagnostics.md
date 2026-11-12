@@ -30,6 +30,7 @@ Binary: **CLI** = `bin/basalt` one-shot (`--tokens IDS`), **serve** = `--serve` 
 | `--wait-stats` | serve | Host wait times in the decode loop. |
 | `--decode-timing` | serve | One line per request on where decode time went. |
 | `--draft-log FILE` | serve | One line per verify window (width, accepted, time). |
+| `--draft-trace FILE` | serve | The prompt, then per window: width, what it committed and the drafts queued next — enough to replay a different drafter offline. Greedy only, no grammar or `logit_bias`, and a replay wider than what was recorded predicts rather than replays (`include/basalt/spec/draft_trace.hpp`). |
 
 ## Dumps and speculation tests
 
