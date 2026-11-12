@@ -1,5 +1,6 @@
 // src/models/qwen4exp/serve/qfn_decode.cpp - Flash-Next's side of the window loop: verify windows, drafts, adaptive rounds.
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "basalt/spec/draft_agree.hpp"
 #include "qfn_request.hpp"
 #include "../../../program/serve/decode_loop.hpp"
 
@@ -122,7 +123,7 @@ inline void QfnRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match) {
         if (runtime_.o.suffix_draft > 0 && !first_window && ppl == nullptr && !held.on) {
             const int k = runtime_.sfx->propose(runtime_.S - 1, sbuf.data());
             sfx_match = runtime_.sfx->last_match();
-            if (k > 0 && sbuf[0] == drafts[0]) {
+            if (basalt::spec::draft_agree_ok(sbuf.data(), drafts.data(), k, runtime_.o.suffix_agree)) {
                 const basalt::spec::DraftPolicy::Pick pk = runtime_.policy->choose(T, k, sfx_match);
                 if (pk.lookup) { T = pk.t; from_sfx = true; }
             }

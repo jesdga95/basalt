@@ -1,4 +1,5 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "basalt/spec/draft_agree.hpp"
 #include "context.hpp"
 
 namespace basalt::models::qwen4exp::generate {
@@ -225,7 +226,8 @@ int decode(Context& context) {
             if (o.suffix_draft > 0 && !first_window) {
                 const int k = sfx.propose(o.spec - 1, sbuf.data());
                 sfx_match = sfx.last_match();
-                if (k > 0 && (!use_mtp || sbuf[0] == drafts[0])) {
+                if (k > 0 && (!use_mtp ||
+                               basalt::spec::draft_agree_ok(sbuf.data(), drafts.data(), k, o.suffix_agree))) {
                     const basalt::spec::DraftPolicy::Pick pk = policy.choose(T, k, sfx_match);
                     if (pk.lookup) { T = pk.t; from_sfx = true; }
                 }

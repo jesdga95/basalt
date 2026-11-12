@@ -145,6 +145,11 @@ struct Options : CommonOptions {
     /// it there instead of the MTP's drafts, where the MTP's own first guess agrees and the draft policy expects it to
     /// pay (basalt/spec/draft_policy.hpp).  On by default; 0 = MTP only.
     int suffix_draft = 3;
+    /// How many leading tokens a suffix proposal must share with the MTP's drafts before the draft policy is asked
+    /// about it at all (basalt/spec/draft_agree.hpp).  1 = every release's behaviour: one shared token.  0 = consult
+    /// the policy on any proposal (the gate off).  Higher is stricter: it stops a coincidental repeat in new text
+    /// displacing good MTP drafts, at the cost of copy rounds on genuinely copy-heavy work.
+    int suffix_agree = 1;
     /// The MTP's own window cap (0 = --spec): with --spec 6 --mtp-max-t 4 the long windows come from suffix matches.
     int mtp_max_t = 0;
     /// A control vector on the residual stream (basalt/kernels/cvec.hpp), with llama.cpp's flags: the

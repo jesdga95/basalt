@@ -1,6 +1,7 @@
 // src/models/qwen4exp/serve/batch.cpp - batch operations for the persistent engine.
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/protocol.hpp"
+#include "basalt/spec/draft_agree.hpp"
 #include "qfn_state.hpp"
 
 namespace basalt::models::qwen4exp::serve {
@@ -91,7 +92,7 @@ bool QfnRuntime::batch_step() {
             if (sl.sfx && sl.n_dr > 0) {
                 sl.sk = sl.sfx->propose(S_all - 1, sl.sbuf);
                 sl.smatch = sl.sfx->last_match();
-                if (sl.sk > 0 && sl.sbuf[0] == sl.dr[0]) {
+                if (basalt::spec::draft_agree_ok(sl.sbuf, sl.dr, sl.sk, o.suffix_agree)) {
                     const basalt::spec::DraftPolicy::Pick pk = bpolicy->choose(T, sl.sk, sl.smatch);
                     if (pk.lookup) { T = pk.t; sl.from_sfx = true; }
                 }

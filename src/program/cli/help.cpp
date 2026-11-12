@@ -103,6 +103,7 @@ void usage() {
                  "  --short-read N       --serve: read at most N fresh text tokens through the decode windows instead\n"
                  "                       of the batched prompt path (default 64, 0 = off)\n"
                  "  --suffix-draft N     prompt lookup: draft from an earlier repeat of the last N+ tokens of context\n"
+                 "  --suffix-agree N     leading tokens that repeat and the MTP's drafts must share (1, 0 = no gate)\n"
                  "                       when it pays (default 3; 0 = MTP only)\n"
                  "  --spec N             speculative decoding: verify windows of at most N tokens (the last accepted\n"
                  "                       token plus up to N-1 MTP drafts, sized per window by the drafts' joint chance\n"
