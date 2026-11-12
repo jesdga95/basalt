@@ -175,10 +175,18 @@ class Vision(Tmp):
     def test_dynamic_has_the_engine_open_the_projector_and_needs_no_sidecar(self):
         path = self.build(vision=True)                      # no basalt-vision next to the engine
         cfg = modelfile.model_config(modelfile.ModelSpec(path, vision="dynamic"), str(self.engine_bin))
+        self.assertEqual(cfg["vision"]["engine_bin"], cfg["engine_bin"])   # EngineVision gates its dir on the engine
         self.assertEqual(cfg["args"], ["--model", path, "--vision"])
         self.assertNotIn("--vision", modelfile.model_config(modelfile.ModelSpec(path), str(self.engine_bin))["args"])
         with self.assertRaisesRegex(ValueError, "basalt-vision"):
             modelfile.model_config(modelfile.ModelSpec(path, vision="1"), str(self.engine_bin))
+
+    def test_in_engine_vision_names_the_engine_for_its_scratch_dir(self):
+        path = self.build(vision=True)                      # a dialect whose encoder always lives in the engine
+        with mock.patch("serve.engine.modelfile.dialect_for", return_value=mock.Mock(in_engine_vision=True)):
+            cfg = modelfile.model_config(modelfile.ModelSpec(path, vision="dynamic"), str(self.engine_bin))
+        self.assertEqual(cfg["vision"]["engine_bin"], cfg["engine_bin"])   # the encoder is the engine process
+        self.assertEqual(cfg["vision"]["mode"], "dynamic")
 
     def test_error_when_the_sidecar_is_missing(self):
         path = self.build(vision=True)
