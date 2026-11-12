@@ -6,6 +6,21 @@ endif()
 project(basalt VERSION 0.3.2 LANGUAGES C CXX CUDA)
 add_compile_definitions(BASALT_VERSION="${PROJECT_VERSION}")
 
+# The widest verify window (basalt::kernels::kVerifyMaxT): how many rows one window verifies at once. Default 8,
+# the width every measurement and every precision claim in docs/ was made at. A prompt-lookup copy that matched a
+# longer run is truncated to this, so raising it is what lets a wide n-gram match pay on edit/rewrite traffic.
+# Global and compile-time on purpose: the constant sizes CUDA graphs and device buffers, so it must be one value
+# in every translation unit - which makes this a different build, not a runtime option. The default build does
+# not define it at all and takes the header's 8.
+set(BASALT_VERIFY_MAX_T "" CACHE STRING "Widest verify window, 1..16 (default 8, the measured width)")
+if(BASALT_VERIFY_MAX_T)
+  if(BASALT_VERIFY_MAX_T LESS 1 OR BASALT_VERIFY_MAX_T GREATER 16)
+    message(FATAL_ERROR "BASALT_VERIFY_MAX_T must be 1..16 (above 16 the server's per-slot buffers are too small)")
+  endif()
+  add_compile_definitions(BASALT_VERIFY_MAX_T=${BASALT_VERIFY_MAX_T})
+  message(STATUS "verify window widened to ${BASALT_VERIFY_MAX_T} rows (default 8 is the only measured width)")
+endif()
+
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)

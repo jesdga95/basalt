@@ -899,7 +899,9 @@ __device__ __forceinline__ void dm_down_item(const uint8_t* rows, int e0, int e1
     }
 }
 
-constexpr int kDmMaxEnt = kVerifyMaxT;   // entries of one group: at most one per token
+// kDmMaxEnt (the widest window DEC_MOE can run, and why it stops at 8) comes from dec_moe.hpp: the chooser that
+// decides whether to use this path at all has to see the same number the tiles are sized by.
+
 constexpr int kDmSpan = 64;               // down rows per work item
 
 struct DmShared {

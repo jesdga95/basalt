@@ -35,6 +35,7 @@ bool Verifier::dm_init(std::string& err) {
     if (!lay.native) why = "the experts are not a native pack";
     else if (all_resident_) why = "every expert is resident";
     else if (hits_.h_res == nullptr) why = "no host residency table";
+    else if (max_t_ > kDmMaxEnt) why = "the window is wider than DEC_MOE tiles";
     else if ((int64_t) max_t_ * ss_->k > kDmCap) why = "the window is too large";
     for (int64_t l = 0; why == nullptr && l < g.n_layers; ++l) {
         const auto& f = lay.fmt[(size_t) l];

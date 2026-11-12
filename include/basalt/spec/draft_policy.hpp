@@ -32,7 +32,11 @@ namespace basalt::spec {
 
 class DraftPolicy {
 public:
-    static constexpr int kMaxT = 8;
+    // The widest window the policy can price. 16 so a build widened with -DBASALT_VERIFY_MAX_T can ask about a
+    // window past 8; a default build never gets here, because its windows are capped at 8 upstream of this and
+    // every clamp below then behaves exactly as before. Cost tables for the sizes past 8 are priors, not
+    // measurements - see kShape.
+    static constexpr int kMaxT = 16;
     static constexpr int kBuckets = 4;
 
     explicit DraftPolicy(int max_t, double margin = 0.03);

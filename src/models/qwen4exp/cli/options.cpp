@@ -4,6 +4,7 @@
 
 #include "basalt/core/model_file.hpp"
 #include "basalt/models/qwen4exp/kernels/rope_scaling.hpp"
+#include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/log.hpp"
 #include "basalt/models/qwen4exp/options.hpp"
@@ -207,7 +208,10 @@ bool normalize_speculation_options(Options& o) {
     // --suffix-draft 0 turns it off.
     if (o.suffix_draft > 0 && o.spec >= 2 && o.mtp_max_t == 0) {
         o.mtp_max_t = o.spec;
-        o.spec = std::min(o.spec + 2, 8);   // kVerifyMaxT
+        // The verifier's width is the ceiling, and it has to be the constant rather than 8: a build widened with
+        // -DBASALT_VERIFY_MAX_T=16 would otherwise still truncate every lookup proposal to 7 tokens here, which
+        // is the whole thing a wide n-gram match is for.
+        o.spec = std::min(o.spec + 2, basalt::kernels::kVerifyMaxT);
     }
     return no_spec;
 }

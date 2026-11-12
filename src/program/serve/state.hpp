@@ -230,7 +230,7 @@ public:
         int n_dr = 0;
         basalt::core::DraftCumAdapt cum;
         std::unique_ptr<basalt::spec::SuffixDrafter> sfx;
-        int32_t sbuf[16] = {};
+        int32_t sbuf[16] = {};      // a slot's lookup proposal: kVerifyMaxT-1 at the widest build this supports (16)
         int sk = 0, smatch = 0;
         int pen_n = 0;                 ///< the request's penalty window (penalty_last_n; 0: no penalties)
         bool from_sfx = false;

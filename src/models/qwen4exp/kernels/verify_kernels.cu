@@ -1181,7 +1181,9 @@ __global__ void wait_flag_ge_kernel(const volatile uint32_t* flag, uint32_t valu
 
 namespace {
 // one thread per window entry: up to kVerifyMaxT tokens x 10 routed experts (80), so 128 (a smaller table drops the last entries of a long window)
-constexpr int kResidentPlanMax = 128;
+// 128 covers every window the default build takes; a widened build needs the table, not just a bigger assert -
+// these are three small shared arrays, so the extra depth costs about a kilobyte.
+constexpr int kResidentPlanMax = kVerifyMaxT * 10 <= 128 ? 128 : kVerifyMaxT * 12;
 static_assert(kVerifyMaxT * 10 <= kResidentPlanMax, "resident_plan: one thread per entry");
 __global__ void __launch_bounds__(kResidentPlanMax) resident_plan_kernel(const int32_t* __restrict__ ids, int n, int k, const int32_t* __restrict__ res,
                                      int n_expert, const uint8_t* cache_base, const unsigned long long* slot_off,

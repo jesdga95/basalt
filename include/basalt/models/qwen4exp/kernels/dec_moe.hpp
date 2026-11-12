@@ -12,6 +12,7 @@
 #pragma once
 
 #include "basalt/models/qwen4exp/kernels/dec_gdn.hpp"
+#include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 
 #include <cstddef>
@@ -20,7 +21,20 @@
 
 namespace basalt::kernels {
 
-constexpr int kDmCap = 128;          ///< entries per window: kVerifyMaxT tokens x top-10 fit
+/// Entries per window: kVerifyMaxT tokens x top-10 fit at the default width.
+///
+/// Deliberately NOT derived from kVerifyMaxT. The peer scan is built around it (`static_assert(kDmCap == 128,
+/// "the scan takes four entries a lane")`), and every host entry point already declines a window whose entries
+/// exceed it - `expert_resources.cpp` says so as "the window is too large". So a build widened past 8 does not
+/// grow this and take DEC_MOE; it declines DEC_MOE for the wide windows and runs them on the grouped kernels,
+/// which take a group's entries in sub-groups. That is the honest cost of a wide window, next to the extra rows.
+constexpr int kDmCap = 128;
+
+/// The widest window DEC_MOE can run: its shared tiles hold one entry per token, and at 16 they cross the 48 KB
+/// static shared limit. Public because the chooser has to decline on it, not just the kernels: a window past this
+/// goes to the grouped kernels, which tile a group in sub-groups instead of holding it in shared memory.
+/// At the default width this is kVerifyMaxT, so nothing about today's behaviour changes.
+constexpr int kDmMaxEnt = kVerifyMaxT < 8 ? kVerifyMaxT : 8;
 constexpr int kDmMaxX = 2;           ///< peer cards past the first, each with its own ring, doorbell and done word
 
 /// One ring (layer) as the route kernel publishes it to mapped memory.

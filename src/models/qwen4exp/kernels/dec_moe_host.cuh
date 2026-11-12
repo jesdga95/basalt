@@ -6,7 +6,7 @@ namespace basalt::kernels {
 int dec_moe_route_blocks(int n_tok, int n_embd) { return 1 + (n_tok * n_embd + kDmThreads - 1) / kDmThreads; }
 
 void dec_moe_route(const DmRouteArgs& a, void* stream) {
-    if (a.n_tok * a.k > kDmCap || a.n_embd % kDmThreads != 0) {
+    if (a.n_tok * a.k > kDmCap || a.n_tok > kDmMaxEnt || a.n_embd % kDmThreads != 0) {
         basalt::log::error("basalt", "dec_moe_route: %d entries / n_embd %d", a.n_tok * a.k, a.n_embd);
         std::exit(1);
     }
@@ -16,7 +16,7 @@ void dec_moe_route(const DmRouteArgs& a, void* stream) {
 }
 
 void dec_moe_stage(const DmRouteArgs& a, uint8_t* staging, int64_t stride, int64_t blob_bytes, int blocks, void* stream) {
-    if (a.n_tok * a.k > kDmCap || a.stage_src == nullptr || a.stage_k == nullptr || blob_bytes % 16 != 0 ||
+    if (a.n_tok * a.k > kDmCap || a.n_tok > kDmMaxEnt || a.stage_src == nullptr || a.stage_k == nullptr || blob_bytes % 16 != 0 ||
         stride % 128 != 0 || stride < dec_moe_stage_stride(blob_bytes) || blocks < 1) {
         basalt::log::error("basalt", "dec_moe_stage: %d entries, blob %lld, stride %lld", a.n_tok * a.k,
                            (long long) blob_bytes, (long long) stride);
@@ -53,8 +53,8 @@ bool dec_moe_glue_ok(const NativeExpertLayout& L) {
 
 void dec_moe_glue(const NativeExpertLayout& L, const DmGlueArgs& a_in, void* scratch, float* out, int cap, void* stream) {
     const DmGlueArgs& a = a_in;
-    if (a.n_tok * a.k > kDmCap || cap < 1 || cap > kDmCap || a.n_tok > kDmGlueTokens || a.n_expert > kDmGlueExperts ||
-        (a.ring_on && a.ring.pub_ctr != nullptr && 2 * a.n_expert > kDmGlueExperts)) {
+    if (a.n_tok * a.k > kDmCap || a.n_tok > kDmMaxEnt || cap < 1 || cap > kDmCap || a.n_tok > kDmGlueTokens ||
+        a.n_expert > kDmGlueExperts || (a.ring_on && a.ring.pub_ctr != nullptr && 2 * a.n_expert > kDmGlueExperts)) {
         basalt::log::error("basalt", "dec_moe_glue: %d entries, cap %d, %d tokens, %d experts", a.n_tok * a.k, cap, a.n_tok,
                      a.n_expert);
         std::exit(1);

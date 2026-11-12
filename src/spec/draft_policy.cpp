@@ -9,7 +9,13 @@ namespace {
 // The shape of a round's cost by window size, relative to one token, used only below the smallest measured size or
 // while a single size is measured (two measured sizes give the cost of a row; measured round times replace both). It
 // sits between the measured curves: steeper with every missed expert on the CPU, flatter with the default CPU/DMA split.
-constexpr double kShape[DraftPolicy::kMaxT + 1] = {0.0, 1.0, 1.35, 1.7, 2.05, 2.45, 2.85, 3.25, 3.6};
+// 1..8 are the measured curve. 9..16 are that curve's slope carried on: a wide build asks about them, and the
+// policy replaces a size's cost with its own measured base as soon as it has rounds at that size (see base_/seen_),
+// so this only prices the first few windows of a width the engine has never run. Nobody has measured a verify
+// window past 8, so treat those eight numbers as the weak point of a wide build, not as evidence.
+constexpr double kShape[DraftPolicy::kMaxT + 1] = {
+    0.0, 1.0, 1.35, 1.7, 2.05, 2.45, 2.85, 3.25, 3.6,
+    3.98, 4.37, 4.75, 5.13, 5.52, 5.90, 6.28, 6.67};
 // A round's cost is scale x base(size): the scale follows every round fast (the context grows, the tiers move, a
 // request's first windows run cold), each size's base follows its own rounds slowly, so the costs of sizes not taken
 // lately move with the ones taken

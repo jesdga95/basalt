@@ -20,7 +20,18 @@
 
 namespace basalt::kernels {
 
-inline constexpr int kVerifyMaxT = 8;
+// The widest verify window. A build raises it with -DBASALT_VERIFY_MAX_T=N (CMake: -DBASALT_VERIFY_MAX_T=16);
+// everything sized by it follows - the graphs, the MoE entry buffers, the KV window - and the grouped kernels
+// take a group's entries in GMAX-sized sub-groups, so their shared memory does not grow with it.
+//
+// 16 is the ceiling for now: the server's per-slot buffers (`sbuf`, `dprob`) are sized by hand at 16 rather than
+// from this constant, so a wider window would overflow them silently. And the cost of a wide window has never
+// been measured past 8 - the kernels reduce over more rows, which is exactly what has no evidence behind it.
+#ifndef BASALT_VERIFY_MAX_T
+#define BASALT_VERIFY_MAX_T 8
+#endif
+inline constexpr int kVerifyMaxT = BASALT_VERIFY_MAX_T;
+static_assert(kVerifyMaxT >= 1 && kVerifyMaxT <= 16, "BASALT_VERIFY_MAX_T must be 1..16 (see the note above)");
 
 /// For token t of T: conv over [history(3) | qkv_0 .. qkv_t] -> SiLU -> L2 norm of the q/k heads -> h[t].
 /// `history` is NOT written.  Bitwise `fused_gdn_conv_l2` per token.
