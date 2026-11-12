@@ -158,6 +158,7 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
     else if (a == "--force-zero-doorbell") basalt::core::diagnostics().zero_doorbell = true;
     else if (a == "--decode-timing") basalt::core::diagnostics().decode_timing = true;
     else if (a == "--draft-log") basalt::core::diagnostics().draft_log = args.next("--draft-log");
+    else if (a == "--draft-trace") basalt::core::diagnostics().draft_trace = args.next("--draft-trace");
     else if (a == "--exp") {
         const std::string list = args.next("--exp");   // NAME=VALUE[,NAME=VALUE...]
         for (size_t at = 0; at < list.size();) {

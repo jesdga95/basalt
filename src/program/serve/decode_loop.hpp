@@ -4,6 +4,7 @@
 // adds drafted windows, prompt lookup and pipelined windows; without it every window holds one token.
 #pragma once
 
+#include "basalt/spec/draft_trace.hpp"
 #include "request.hpp"
 #include "reply_rows.hpp"
 
@@ -24,6 +25,8 @@ Flow Request::decode_loop(B& b) {
     outv = std::vector<int32_t>((size_t) b.max_window());
     consumed.reserve((size_t) (n + max_new + b.max_window()));
     for (int64_t i = 0; i < fold_p0; ++i) consumed.push_back((int32_t) ids[(size_t) i]);
+    // --draft-trace: the prompt, so a replay can rebuild what a drafter could have matched.  Off unless asked for.
+    if constexpr (kSpec) basalt::spec::DraftTrace::prompt(&b, ids.data(), (size_t) n);
     finish = "length";
     b.decode_state_begin();
     d0 = Clock::now();
@@ -160,7 +163,7 @@ Flow Request::decode_loop(B& b) {
             if (!drafted && b.draft_fatal()) return Flow::error;
         }
         if (!after_ran) after_launch();
-        b.window_timing(T, a, from_sfx, round0, tw0, tw1, tw2);
+        b.window_timing(T, a, keep, p, from_sfx, round0, tw0, tw1, tw2);
         tier.finish();
         b.mark_after_window();
         if (!commit_ok) {

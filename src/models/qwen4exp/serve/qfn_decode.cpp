@@ -457,7 +457,8 @@ inline bool QfnRequest::draft_next(int T, int a, int e0, int TB, bool from_sfx, 
     return drafted;
 }
 
-inline void QfnRequest::window_timing(int T, int a, bool from_sfx, Clock::time_point round0, Clock::time_point tw0,
+inline void QfnRequest::window_timing(int T, int a, int keep, int64_t pos, bool from_sfx,
+                                      Clock::time_point round0, Clock::time_point tw0,
                                       Clock::time_point tw1, Clock::time_point tw2) {
     basalt::core::decode_events().stamp(0);
         {
@@ -471,6 +472,12 @@ inline void QfnRequest::window_timing(int T, int a, bool from_sfx, Clock::time_p
                 for (int i = 0; i < wprob_n; ++i) std::fprintf(draft_log, " %.4f", wprob[i]);
                 std::fputc('\n', draft_log);
             }
+            // --draft-trace: what this round committed and what the drafter has queued next.  The committed tokens
+            // do not depend on what was proposed (exact drafting verifies them), so this line plus the prompt is
+            // everything an offline replay of a different policy needs.  `drafts`/`n_chain` are the MTP chain's;
+            // a replay that would have taken the suffix path recomputes that itself from the token history.
+            if (basalt::spec::DraftTrace::on())
+                basalt::spec::DraftTrace::round(this, pos, T, keep, a, window.data(), drafts.data(), n_chain);
         }
 }
 

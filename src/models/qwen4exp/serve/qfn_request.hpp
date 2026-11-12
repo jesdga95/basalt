@@ -69,8 +69,8 @@ public:
     template <class After>
     bool draft_next(int T, int a, int e0, int TB, bool from_sfx, bool hold, bool will_draft, After& after_launch);
     bool draft_fatal() const { return draft_failed; }
-    void window_timing(int T, int a, bool from_sfx, Clock::time_point round0, Clock::time_point tw0,
-                       Clock::time_point tw1, Clock::time_point tw2);
+    void window_timing(int T, int a, int keep, int64_t pos, bool from_sfx, Clock::time_point round0,
+                       Clock::time_point tw0, Clock::time_point tw1, Clock::time_point tw2);
     void mark_after_window() {
         basalt::core::decode_events().stamp(1);
         basalt::core::decode_gaps().mark(16);
