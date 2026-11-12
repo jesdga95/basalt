@@ -35,7 +35,7 @@ constexpr int D = N * HC;            // 10240
 constexpr int LR = 320;              // hc_lr
 constexpr int NE = 512;              // experts
 constexpr int KT = 10;               // routed per token
-constexpr int MAXT = 8;
+constexpr int MAXT = kHcFusedMaxT;   // the header's cap: one m16n8k16 column per token
 constexpr int THREADS = 256;
 constexpr int WARPS = THREADS / 32;
 constexpr int NRT = 81;              // router items: the experts split over this many CTAs
@@ -1408,6 +1408,9 @@ size_t hc8_bytes() {
 }
 
 bool hc_fused_supported() { return dev_info().ok; }
+// the window width the read takes is a property of the kernel, not of the device: a caller that asks only the
+// first question commits to a read that hc_fused_read then refuses
+bool hc_fused_supported(int T) { return dev_info().ok && T >= 1 && T <= MAXT; }
 void hc_fused_init() { (void) dev_info(); }
 
 void hc_fused_set_debug(unsigned long long* dbg) { g_dbg = dbg; }

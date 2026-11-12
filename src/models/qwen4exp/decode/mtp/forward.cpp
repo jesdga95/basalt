@@ -12,10 +12,12 @@ namespace {
 // kernels on the same inputs, so the same bits.
 constexpr bool dec_draft_par() { return true; }
 // Every hyper-connection read of those graphs (and the MLP read's router) as the one-kernel read, whose bits are
-// fused_gr_read_multi's.
-bool dec_draft_hcf() {
+// fused_gr_read_multi's.  Per row count, because the read takes at most kHcFusedMaxT of them: a wider row set runs
+// fused_gr_read_multi (the same bits per row) and the mixer write the read would have folded in goes back to
+// gr_write, so this is the same choice the device query already makes, only for a wide row set.
+bool dec_draft_hcf(int T) {
     static const bool on = basalt::kernels::hc_fused_supported();
-    return on;
+    return on && basalt::kernels::hc_fused_supported(T);
 }
 
 // The one-kernel hyper-connection read of the rows fa[0..T) (rows at the layer's fixed strides)
@@ -63,9 +65,9 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
     const bool kv_par = par_ && full && !reuse_row && kv_fused;
     // chain-step kernels that start while the one before them still runs (the paths below all use the fused kernels)
     const bool pdl_ok = kv_par && !st_.kv_rot && qsa_dec_fused_supported(s) &&
-                        qsa_dec_attn_supported(qsa_attn_pools(st_), s) && par_ && dec_draft_hcf() && have_pre_;
+                        qsa_dec_attn_supported(qsa_attn_pools(st_), s) && par_ && dec_draft_hcf(T) && have_pre_;
     // in every full row the head's blocks start with the final mixer read (they read only weights before they wait)
-    const bool head_pdl = pdl_ok || (full && par_ && dec_draft_hcf());
+    const bool head_pdl = pdl_ok || (full && par_ && dec_draft_hcf(T));
     std::unique_ptr<PdlScope> psc;
     auto pscope = [&](bool first_plain) {
         psc.reset();
@@ -116,7 +118,7 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
             // ---- the attention hyper-connection
             bool q8_done = false;
             {
-                FusedGrArgs fa[kFusedGrMaxT];
+                FusedGrArgs fa[kVerifyMaxT];   // the window's rows, not one launch's: fused_gr_read_multi reads a wider window in launches of kFusedGrMaxT
                 for (int t = 0; t < T; ++t) {
                     fa[t].R = R_ + (size_t) t * HC * N; fa[t].R_out = R_ + (size_t) t * HC * N; fa[t].apply = false;
                     fa[t].w_norm = f32("attn_hyper_connection.hc_norm.weight");
@@ -126,7 +128,7 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
                     fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC;
                     fa[t].inject_out = inj_ + t * HC; fa[t].mixed = mixed_ + t * N;
                 }
-                if (par_ && dec_draft_hcf()) {
+                if (par_ && dec_draft_hcf(T)) {
                     HcFusedArgs h = hcf_args(fa, T, xn_);
                     if (hc_fused_q8_rows_ok()) { h.xq = xq_; q8_done = true; }   // mixed's q8_1 rows from the read
                     h.next_early = pdl_ok && q8_done;   // the query projection's blocks start with the read
@@ -219,7 +221,7 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
         // ---- the MLP hyper-connection (the attention write folded in)
         bool routed = false;   // the read ran the router too
         {
-            FusedGrArgs fa[kFusedGrMaxT];
+            FusedGrArgs fa[kVerifyMaxT];   // the window's rows, not one launch's: fused_gr_read_multi reads a wider window in launches of kFusedGrMaxT
             for (int t = 0; t < T; ++t) {
                 fa[t].R = R_ + (size_t) t * HC * N; fa[t].R_out = R_ + (size_t) t * HC * N; fa[t].apply = true;
                 fa[t].bo_prev = bo_ + t * N; fa[t].inj_prev = inj_ + t * HC;
@@ -230,7 +232,7 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
                 fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC;
                 fa[t].inject_out = inj2_ + t * HC; fa[t].mixed = mixed_ + t * N;
             }
-            if (par_ && dec_draft_hcf()) {   // the read with its write folded in, and the router when it is native
+            if (par_ && dec_draft_hcf(T)) {   // the read with its write folded in, and the router when it is native
                 HcFusedArgs h = hcf_args(fa, T, xn_);
                 if (g.n_expert == 512 && K == 10) {
                     h.w_router = bf16("mlp.gate.weight"); h.logits = logits_; h.ids = ids_; h.weights = w_;
@@ -264,7 +266,7 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
         nsw.down_type = GGML_Q8_0; nsw.down_data = q8("mlp.shared_expert.down_proj.weight");
         nsw.q8_1 = xq_;
         const SForm none{};
-        const bool fold_write = par_ && dec_draft_hcf();   // the mixer read applies the write
+        const bool fold_write = par_ && dec_draft_hcf(T);   // the mixer read applies the write
         const cudaStream_t csh = sh_par ? cs2_ : cs;
         for (int t = 0; t < T; ++t) {
             shared_expert(nullptr, nullptr, none, nullptr, nullptr, nullptr, none, nullptr, nullptr, nullptr, none,
@@ -294,7 +296,7 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
         if (!fold_write) fork_next_hidden();
         // ---- the final mixer and the main model's head
         bool mixer_q8 = false;
-        if (par_ && dec_draft_hcf()) {
+        if (par_ && dec_draft_hcf(T)) {
             pscope(false);   // after the combine
             FusedGrArgs fa[1];
             fa[0].R = R_; fa[0].R_out = R_; fa[0].apply = true; fa[0].bo_prev = y_; fa[0].inj_prev = inj2_;

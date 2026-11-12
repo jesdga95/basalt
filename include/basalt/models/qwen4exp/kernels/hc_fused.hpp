@@ -25,7 +25,7 @@
 namespace basalt::kernels {
 
 struct HcFusedArgs {
-    int T = 0;                          ///< tokens, 1..8; token t's rows at the fixed strides below
+    int T = 0;                          ///< tokens, 1..kHcFusedMaxT; token t's rows at the fixed strides below
     const float* R = nullptr;           ///< [T][hc * n_embd]
     float* R_out = nullptr;             ///< == R for the in-place update
     bool apply = false;                 ///< fold the previous half's write
@@ -112,10 +112,18 @@ bool hc8_view(const void* w, Hc8View& v);
 /// Rows [row0, row0 + n) of w's copy as bf16 (q * scale rounded once), row-major `cols` per row, on `stream`.
 void hc8_dequant_bf16(const Hc8View& v, int64_t row0, int64_t n, uint16_t* out, void* stream);
 
+/// The widest window the fused read takes.  Its up path is one m16n8k16 mma with a column per token, and its
+/// shared-memory plan is sized for this many tokens: both are facts of the kernel, not of the device, so a wider
+/// window is not a bad argument - it is a window this read does not run.
+constexpr int kHcFusedMaxT = 8;
 /// Allocate the read's scratch on the current device (outside a stream capture, once).
 void hc_fused_init();
 /// The current device runs the fused read (enough SMs for the role split); hc_fused_init ran there.
 bool hc_fused_supported();
+/// ...and it takes a window of `T` tokens: false above kHcFusedMaxT, where the caller does the read with
+/// fused_gr_read_multi / gr_read instead (mid_chain_supported's shape).  Those are the same values per token
+/// whatever the window (hc8_gr.cu), so declining costs a wide window the fused read's speed and nothing else.
+bool hc_fused_supported(int T);
 /// Enqueue the read on `stream` (a PdlScope applies).  Aborts on invalid arguments.
 void hc_fused_read(const HcFusedArgs& a, void* stream);
 /// The bench only: per-CTA phase times (globaltimer ns) into dbg[nb][16]: start, after the dependency wait, down/up

@@ -41,10 +41,15 @@ struct FusedGrArgs {
 bool fused_gr_supported(int64_t n_embd, int64_t hc, int64_t hc_lr);
 void fused_gr_read(const FusedGrArgs& a, void* stream);
 
-/// Plan v0.3 P6: the same read for up to 8 tokens that share the weights (a verify window): the weights are read
-/// once for all of them.  `a[t]` is token t's arguments (its own R, pending write, lo, rs, inject, mixed; the four
-/// weight pointers and eps must be the same for every t); `xn_scratch` is n_tok * hc * n_embd floats.  Every
+/// Plan v0.3 P6: the same read for tokens that share the weights (a verify window): the weights are read once for
+/// every token of one launch.  `a[t]` is token t's arguments (its own R, pending write, lo, rs, inject, mixed; the
+/// four weight pointers and eps must be the same for every t); `xn_scratch` is n_tok * hc * n_embd floats.  Every
 /// token's outputs are bitwise `fused_gr_read(a[t])`.
+///
+/// `kFusedGrMaxT` is the tokens ONE LAUNCH carries, not the most tokens the read takes: a wider `n_tok` is read in
+/// launches of this many, which the per-token independence above makes invisible to the bits (and which
+/// `down_chunk` already does inside one call on a card whose shared-memory opt-in is small).  A caller's
+/// `FusedGrArgs` array is therefore sized by the window it fills, not by this constant.
 constexpr int kFusedGrMaxT = 8;
 void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream,
                          unsigned long long* stamp_buf = nullptr, int stamp_i0 = 0);

@@ -96,7 +96,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         pending = false;
     }
     auto gr_read_group = [&](int half, bool apply, float* inj_prev, float* inj_out) {
-        FusedGrArgs fa[kFusedGrMaxT];
+        FusedGrArgs fa[kVerifyMaxT];   // the window's rows, not one launch's: fused_gr_read_multi reads a wider window in launches of kFusedGrMaxT
         for (int t = 0; t < T; ++t) {
             FusedGrArgs& a = fa[t];
             a.R = Rt(t); a.R_out = Rt(t); a.apply = apply;

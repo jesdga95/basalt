@@ -673,13 +673,11 @@ std::atomic<int> g_variant[64];
 
 void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream, unsigned long long* stamp_buf,
                          int stamp_i0) {
-    if (n_tok < 1 || n_tok > kFusedGrMaxT || xn_scratch == nullptr) {
+    if (n_tok < 1 || xn_scratch == nullptr) {
         basalt::log::error("basalt", "fused_gr_read_multi: invalid arguments");
         std::exit(1);
     }
-    GrMulti m;
     for (int t = 0; t < n_tok; ++t) {
-        m.a[t] = a[t];
         const FusedGrArgs& x = a[t];
         if (!x.R || !x.w_norm || !x.w_down || !x.w_up || !x.lo || !x.rs || !x.mixed || (x.w_inject && !x.inject_out) ||
             (x.apply && (!x.bo_prev || !x.inj_prev || !x.R_out)) || x.w_down != a[0].w_down || x.w_up != a[0].w_up ||
@@ -688,12 +686,23 @@ void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
             std::exit(1);
         }
     }
-    if (hc8_gr_read_multi(a, n_tok, N, HC, stream)) return;
-    m.xn = xn_scratch;
-    m.T = n_tok;
+    // One launch carries kFusedGrMaxT tokens; a wider window is read in windows of that many, which is what a
+    // verify window wider than the fused read's own cap falls back to (hc_fused.hpp).  A token's outputs are its
+    // own - the norm kernel is one block per token, the down kernel keeps one accumulator per token and adds the
+    // same chunks in the same order, the up kernel reduces and does its epilogue per token - and `down_chunk`
+    // already splits a window this way inside one call on a card whose shared-memory opt-in is small, so the split
+    // cannot show in the bits.  A window of at most kFusedGrMaxT tokens is one pass, as it was.
     cudaStream_t st = (cudaStream_t) stream;
-    // v1, or the bitwise-equal v2 / v3 this card's check accepted
-    launch_multi(m, fused_gr_variant(), st, stamp_buf, stamp_i0);
+    for (int c0 = 0; c0 < n_tok; c0 += kFusedGrMaxT) {
+        const int ct = n_tok - c0 < kFusedGrMaxT ? n_tok - c0 : kFusedGrMaxT;
+        if (hc8_gr_read_multi(a + c0, ct, N, HC, stream)) continue;   // the same matrices every pass
+        GrMulti m;
+        for (int t = 0; t < ct; ++t) m.a[t] = a[c0 + t];
+        m.xn = xn_scratch + (size_t) c0 * D;
+        m.T = ct;
+        // v1, or the bitwise-equal v2 / v3 this card's check accepted; the stamps mark the window's first pass
+        launch_multi(m, fused_gr_variant(), st, c0 == 0 ? stamp_buf : nullptr, stamp_i0);
+    }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "fused_gr_read_multi: %s", cudaGetErrorString(e));

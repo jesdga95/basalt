@@ -51,8 +51,10 @@ struct Verifier::WindowRecorder {
     const bool ple_on = ss.ple.ready() && v_.ple_stage();
     const bool dm = v_.dm_ != nullptr && (!v_.batch_rec_ || v_.batch_dm_);   // the device-planned tail (one group)
     // each hyper-connection read (and the FFN read's router) as one kernel; the next read's w_norm is prefetched into
-    // L2 at its end
-    const bool dec_hc = kernels::hc_fused_supported();
+    // L2 at its end.  Asked per window, not once per device: a window wider than the fused read takes
+    // (hc_fused.hpp's kHcFusedMaxT) runs gr_read_group below instead, which is what this bool already selects on a
+    // device the read does not cover.  Nothing else here depends on it but branches, so it can follow T.
+    const bool dec_hc = kernels::hc_fused_supported(T);
     // the dense chain's kernels (pdl.hpp) may start during the previous kernel's tail.  Only where that previous kernel
     // is one of them or another plain kernel; never with the profile's stamps.
     const bool pdl = v_.pdl_rec_ && !v_.prof_on_;
