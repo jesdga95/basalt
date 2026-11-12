@@ -6,6 +6,8 @@
 
 #include <future>
 
+#include <cerrno>
+
 namespace basalt::models::qwen4exp::serve {
 
 // ---- ENC <image> <out> [<image> <out> ...] and ENCV <video> <out> [k=v ...] (--vision), between requests and
@@ -204,7 +206,7 @@ void QfnRuntime::enc_command(const std::string& cmd) {
         const auto ti = Clock::now();
         const int nx = j.sz.w / 32, ny = j.sz.h / 32, n = nx * ny, n_embd = (int) g.n_embd;
         std::FILE* fo = std::fopen(j.out.c_str(), "wb");
-        if (!fo) { ok = false; eerr = "cannot write " + j.out; break; }
+        if (!fo) { ok = false; eerr = "cannot write " + j.out + " (errno " + std::to_string(errno) + ")"; break; }
         const size_t per = j.patches.size() / (size_t) j.groups;
         for (int gi = 0; ok && gi < j.groups; ++gi) {
             std::vector<float> out, part;
