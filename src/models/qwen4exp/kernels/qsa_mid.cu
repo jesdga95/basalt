@@ -178,8 +178,8 @@ void launch_half(const void* w, const void* x, float* y, int n_in, int n_out, in
 
 }  // namespace
 
-bool qsa_qproj_half_supported(int type, const void* w, int n_in, int n_out) {
-    if (!(dense_tc_mask() & 8) || !dense_tc_supported(type, n_in, n_out, w) || !dense_tc_type_on(type)) return false;
+bool qsa_qproj_half_supported(int type, const void* w, int n_in, int n_out, int ncols) {
+    if (!(dense_tc_mask() & 8) || !dense_tc_supported(type, n_in, n_out, w, ncols) || !dense_tc_type_on(type)) return false;
     const int sb = sb_of(type);
     if (sb == 0 || n_in % 512 != 0 || n_out % 512 != 0 || ((uintptr_t) w & 15) != 0) return false;
     // dense_tc's whole-tile layout for this shape: more tiles than SMs (not the one-tile path), two tiles in 90 KB; and
@@ -190,7 +190,7 @@ bool qsa_qproj_half_supported(int type, const void* w, int n_in, int n_out) {
 
 void qsa_qproj_half(int type, const void* w, const void* x, float* y, int n_in, int n_out, int ncols, int half,
                     int blocks, void* stream) {
-    if (!qsa_qproj_half_supported(type, w, n_in, n_out) || ncols < 1 || ncols > kMaxCols || (half != 0 && half != 1) ||
+    if (!qsa_qproj_half_supported(type, w, n_in, n_out, ncols) || (half != 0 && half != 1) ||
         ((uintptr_t) x & 3) != 0) {
         basalt::log::error("basalt", "qsa_qproj_half: type %d n_in %d n_out %d ncols %d not supported", type, n_in, n_out,
                            ncols);

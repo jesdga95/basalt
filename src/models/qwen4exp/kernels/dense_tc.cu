@@ -31,7 +31,7 @@
 namespace basalt::kernels {
 namespace {
 
-constexpr int kMaxCols = 8;
+constexpr int kMaxCols = kDenseTcMaxCols;   // the header's cap: one m16n8 column per window token
 constexpr int kQ81 = 36;   // bytes of a q8_1 block: half2 (d, d * sum), 32 codes
 
 template<int TYPE> struct Fmt;
@@ -1110,7 +1110,8 @@ bool dense_tc_supported(int t, int n_in) noexcept {
     return n_in > 0 && n_in % 512 == 0 && (t == 12 || t == 13 || t == 14 || t == 23 || t == 11 || t == 42 || t == 8);
 }
 
-bool dense_tc_supported(int t, int n_in, int n_out, const void* w) noexcept {
+bool dense_tc_supported(int t, int n_in, int n_out, const void* w, int ncols) noexcept {
+    if (ncols < 1 || ncols > kMaxCols) return false;
     if (t == 21) return n_in > 0 && n_in % 512 == 0 && n_out > 0 && one_ok<21>(w, n_in, n_out);
     return dense_tc_supported(t, n_in);
 }
@@ -1121,7 +1122,7 @@ bool dense_tc_type_on(int t) noexcept {
 }
 
 void dense_tc(int type, const void* w, const void* x, float* y, int n_in, int n_out, int ncols, void* stream) {
-    if (!dense_tc_supported(type, n_in, n_out, w) || ncols < 1 || ncols > kMaxCols || n_out < 1 || ((uintptr_t) w & 3) != 0 ||
+    if (!dense_tc_supported(type, n_in, n_out, w, ncols) || n_out < 1 || ((uintptr_t) w & 3) != 0 ||
         ((uintptr_t) x & 3) != 0) {
         basalt::log::error("basalt", "dense_tc: type %d n_in %d n_out %d ncols %d not supported", type, n_in, n_out, ncols);
         std::exit(1);
@@ -1144,16 +1145,16 @@ void dense_tc(int type, const void* w, const void* x, float* y, int n_in, int n_
     }
 }
 
-bool dense_tc_pair_supported(int t0, int t1, int n_in) noexcept {
+bool dense_tc_pair_supported(int t0, int t1, int n_in, int ncols) noexcept {
     auto ok = [&](int t) { return t == 12 || t == 13 || t == 14 || t == 21 || t == 23 || t == 11 || t == 42 || t == 8; };
-    if (!ok(t0) || !ok(t1) || n_in <= 0 || n_in % 512 != 0) return false;
+    if (!ok(t0) || !ok(t1) || n_in <= 0 || n_in % 512 != 0 || ncols < 1 || ncols > kMaxCols) return false;
     const int tb = 16 * (n_in / 256) * std::max(sb_bytes_lq(t0), sb_bytes_lq(t1));
     return 128 + 8 * 16 * kMaxCols * 4 + 2048 + 2 * tb <= 99 * 1024;
 }
 
 void dense_tc_pair(int t0, const void* w0, float* y0, int n_out0, int t1, const void* w1, float* y1, int n_out1,
                    const void* x_q8_1, int n_in, int ncols, void* stream) {
-    if (!dense_tc_pair_supported(t0, t1, n_in) || ncols < 1 || ncols > kMaxCols || n_out0 < 1 || n_out1 < 1 ||
+    if (!dense_tc_pair_supported(t0, t1, n_in, ncols) || n_out0 < 1 || n_out1 < 1 ||
         ((uintptr_t) w0 & 15) != 0 || ((uintptr_t) w1 & 15) != 0 || ((uintptr_t) x_q8_1 & 3) != 0) {
         basalt::log::error("basalt", "dense_tc_pair: types %d/%d n_in %d not supported", t0, t1, n_in);
         std::exit(1);

@@ -21,17 +21,26 @@
 
 namespace basalt::kernels {
 
+/// The most q8_1 columns one launch carries: the mma is 16 rows x 8 columns, so a verify window wider than
+/// this needs more than one launch, which neither dense_tc nor dense_tc_pair does.
+constexpr int kDenseTcMaxCols = 8;
+
+/// Whether this type and reduction length are dense_tc's at all.  Says nothing about the column count: a
+/// caller about to hand a whole window to dense_tc asks the per-call question below.
 bool dense_tc_supported(int ggml_type, int n_in) noexcept;
-/// The same for this call's shape and weights: IQ3_S only where each 16-row tile takes a block
-/// of its own (dense_tc.cu's one-tile path).
-bool dense_tc_supported(int ggml_type, int n_in, int n_out, const void* weights) noexcept;
+/// The same for this call's shape, weights and column count: IQ3_S only where each 16-row tile takes a block
+/// of its own (dense_tc.cu's one-tile path), and never above kDenseTcMaxCols columns.  The column count is part
+/// of the question because dense_tc takes the window's token count as its ncols and aborts rather than declines
+/// above the cap: this is what a caller uses to fall back instead (mid_chain_supported's shape).
+bool dense_tc_supported(int ggml_type, int n_in, int n_out, const void* weights, int ncols) noexcept;
 
 void dense_tc(int ggml_type, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols,
               void* stream);
 
 /// Two projections of one input in one launch (whole 16-row tiles, the first matrix's then the second's; types as
-/// above plus IQ3_S): each output is bitwise the same for every ncols and column.
-bool dense_tc_pair_supported(int type0, int type1, int n_in) noexcept;
+/// above plus IQ3_S): each output is bitwise the same for every ncols and column.  ncols is part of the question
+/// for the same reason, and the shared-memory bound below is already the kDenseTcMaxCols-column one.
+bool dense_tc_pair_supported(int type0, int type1, int n_in, int ncols) noexcept;
 void dense_tc_pair(int type0, const void* w0, float* y0, int n_out0, int type1, const void* w1, float* y1, int n_out1,
                    const void* x_q8_1, int n_in, int ncols, void* stream);
 
