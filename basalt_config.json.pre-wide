@@ -1,0 +1,51 @@
+{
+  "version": 2,
+  "models": [
+    {
+      "alias": "NVFP4-DQ8",
+      "model": "models/Qwen3.8-FN-NVFP4-DQ8.basalt",
+      "gpu": "0",
+      "reasoning-budget-tokens": 2000,
+      "fit-max-tokens": true,
+      "vision": "dynamic",
+      "temperature": 0,
+      "top-p": 1,
+      "top-k": 1,
+      "min-p": 0,
+      "repetition-penalty": 1,
+      "presence-penalty": 0,
+      "frequency-penalty": 0,
+      "penalty-last-n": 0
+    },
+    {
+      "alias": "Huihui-Q4_K_XL",
+      "model": "models/Qwen3.8-FN-Huihui-Q4_K_XL.basalt",
+      "gpu": "0",
+      "reasoning-budget-tokens": 2000,
+      "fit-max-tokens": true,
+      "vision": "dynamic"
+    }
+  ],
+  "engine": {
+    "max-context": 262144,
+    "kv": "k8v4",
+    "expert-cache": "auto",
+    "prefill": "auto:16384",
+    "prefill-cpu-share": 0.3,
+    "expert-profile-save": "models/expert.prof",
+    "expert-profile-save-every": 10,
+    "pool-workers": 12,
+    "short-read": 256,
+    "adapt-decay": 0.85,
+    "vram-reserve-mib": 128,
+    "conversation-cache-mib": 16384,
+    "conversation-cache-min-tokens": 8192,
+    "conversation-cache-disk-mib": 32768,
+    "prompt-cache": 8,
+    "idle-unload": 300
+  },
+  "server": {
+    "host": "127.0.0.1",
+    "port": 8087
+  }
+}

@@ -15,12 +15,22 @@ The build fetches nothing. The ggml and llama.cpp parts Basalt uses (quantizatio
 
 `-DWERROR=ON` makes project warnings errors (CI sets it on Linux).
 
-`-DBASALT_VERIFY_MAX_T=N` (N up to 16) widens the verify window from its default 8, which is what lets a
-prompt-lookup copy that matched a longer run propose more than 7 tokens. Compile-time, not a flag: the width sizes
-CUDA graphs and device buffers, so it is one value for the whole build. **8 is the only width anything here has
-been measured or precision-checked at** — the kernels reduce over more rows, the draft policy's cost table for
-9..16 is extrapolated until it measures them itself, and a wide window costs a further pass over each hot expert's
-rows. Expect to measure it, not to trust it.
+`-DBASALT_VERIFY_MAX_T=N` widens the verify window from its default 8, which is what lets a prompt-lookup copy that
+matched a longer run propose more than 7 tokens. Compile-time, not a flag: the width sizes CUDA graphs and device
+buffers, so it is one value for the whole build.
+
+**Above 8 this does not build yet, on purpose.** The GPU side is ready — the grouped kernels tile a group's entries
+in sub-groups, the graphs and buffers size from the constant. The window is also bounded by the CPU paths, which
+are not: `cpu::MAXT` in `kernels/cpu/expert.hpp`, the CPU NVFP4 and K-quant row kernels' `kMaxT`/`MAXT`, and
+`hc_fused.cu`'s `MAXT`, all 8, plus `expert_dispatch.cpp`'s `kMaxWindowEntries`. Widening only the GPU half
+compiles and then refuses every request at verifier init — a binary that "built clean" and boots to a dead model —
+so a `static_assert` in `decode/verify/lifecycle.cpp` stops the build and names everything that has to move
+together. Each of those kernels carries its own bitwise-equality claim, so they move one at a time with a check,
+not all at once.
+
+And **8 is the only width anything here has been measured or precision-checked at**: a wide window reduces over more
+rows, costs a further pass over each hot expert, loses the DEC_MOE fast path above 8, and the draft policy's cost
+table for 9..16 is extrapolated until it measures those widths itself.
 
 ## Tests
 

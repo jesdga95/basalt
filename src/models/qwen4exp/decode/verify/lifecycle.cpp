@@ -31,6 +31,20 @@
 #include <string>
 
 namespace basalt::core {
+
+// A build widened with -DBASALT_VERIFY_MAX_T has to be refused HERE, not at the first request.
+//
+// The verify window is bounded by the narrowest of several caps, and the CPU paths are the narrow ones: the CPU
+// expert pool (cpu::MAXT), the CPU NVFP4/K-quant row kernels (their own kMaxT/MAXT, all 8) and the hyper-connection
+// fused kernel. Widening only the GPU side compiles - the graphs capture, the kernels tile, the buffers size - and
+// then the engine refuses every request at verifier init, so a wide build that "built clean" boots to a dead
+// model. Say so while compiling instead.
+static_assert(basalt::kernels::kVerifyMaxT <= basalt::kernels::cpu::MAXT,
+              "BASALT_VERIFY_MAX_T is above the CPU expert path's cpu::MAXT. The engine would build and then "
+              "reject every request ('verify: the window must hold 2..N tokens'). Raising the window needs "
+              "cpu::MAXT (kernels/cpu/expert.hpp), the CPU NVFP4/AVX row kernels' kMaxT/MAXT "
+              "(kernels/cpu/nvfp4_avx512.cpp, nvfp4_avx2_rows.inc, kq_avx2.cpp), hc_fused.cu's MAXT and "
+              "expert_dispatch.cpp's kMaxWindowEntries raised together, each with its own bitwise check.");
 using namespace verify_detail;
 
 Verifier::~Verifier() {
@@ -125,7 +139,13 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     sampling_.greedy = true;      // a fresh verifier samples greedily until set_sampling says otherwise
     sampling_.temperature = 0.0f;
     if (max_t < 2 || max_t > basalt::kernels::kVerifyMaxT || max_t > basalt::kernels::cpu::MAXT) {
-        err = "verify: the window must hold 2.." + std::to_string(basalt::kernels::kVerifyMaxT) + " tokens";
+        // name the cap that actually bound it: printing kVerifyMaxT when the CPU path is what refused sent
+        // someone hunting a graph limit that was never the problem
+        const int lim = basalt::kernels::cpu::MAXT < basalt::kernels::kVerifyMaxT ? basalt::kernels::cpu::MAXT
+                                                                                  : basalt::kernels::kVerifyMaxT;
+        err = "verify: the window must hold 2.." + std::to_string(lim) + " tokens" +
+              (lim < basalt::kernels::kVerifyMaxT ? " (the CPU expert path is the limit, not the verify kernels)"
+                                                  : "");
         return false;
     }
     if (hits.d_res == nullptr || hits.cache_base == nullptr || hits.blob <= 0) {

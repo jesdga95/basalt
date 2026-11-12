@@ -12,13 +12,17 @@ add_compile_definitions(BASALT_VERSION="${PROJECT_VERSION}")
 # Global and compile-time on purpose: the constant sizes CUDA graphs and device buffers, so it must be one value
 # in every translation unit - which makes this a different build, not a runtime option. The default build does
 # not define it at all and takes the header's 8.
-set(BASALT_VERIFY_MAX_T "" CACHE STRING "Widest verify window, 1..16 (default 8, the measured width)")
+set(BASALT_VERIFY_MAX_T "" CACHE STRING "Widest verify window (default 8; above 8 does not compile yet - see below)")
 if(BASALT_VERIFY_MAX_T)
   if(BASALT_VERIFY_MAX_T LESS 1 OR BASALT_VERIFY_MAX_T GREATER 16)
     message(FATAL_ERROR "BASALT_VERIFY_MAX_T must be 1..16 (above 16 the server's per-slot buffers are too small)")
   endif()
   add_compile_definitions(BASALT_VERIFY_MAX_T=${BASALT_VERIFY_MAX_T})
-  message(STATUS "verify window widened to ${BASALT_VERIFY_MAX_T} rows (default 8 is the only measured width)")
+  if(BASALT_VERIFY_MAX_T GREATER 8)
+    message(WARNING "BASALT_VERIFY_MAX_T=${BASALT_VERIFY_MAX_T}: the CPU expert path still caps the window at 8 "
+                    "(cpu::MAXT), so this build will fail a static_assert that explains what else has to be "
+                    "raised with it. The GPU side is ready; the CPU row kernels are not.")
+  endif()
 endif()
 
 set(CMAKE_CXX_STANDARD 20)
