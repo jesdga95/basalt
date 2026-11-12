@@ -561,7 +561,15 @@ void gu_rows_nt(int nt, const uint8_t* blob, size_t gu_row, size_t up_off, int n
         case 5: gu_rows<TY, 5, M>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
         case 6: gu_rows<TY, 6, M>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
         case 7: gu_rows<TY, 7, M>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
-        default: gu_rows<TY, 8, M>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
+        case 8: gu_rows<TY, 8, M>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
+        // a wider window is taken in passes of eight - the width whose accumulators still fit the ymm/zmm
+        // registers - as dot_rows_nt below takes its passes of four. Each pass runs its own tokens' chains, so a
+        // token's rows are the same bits however many tokens share the call; the old fall-through to
+        // gu_rows<TY, 8, M> computed only the first eight of a wider window and left the rest untouched.
+        default: for (int t0 = 0; t0 < nt; t0 += 8) {
+            const int k = nt - t0 < 8 ? nt - t0 : 8;
+            gu_rows_nt<TY, M>(k, blob, gu_row, up_off, n, act + t0, ff + t0, r0, r1);
+        }
     }
 }
 
@@ -726,8 +734,12 @@ void BASALT_IQ_EXPORT(iq4nl256_down_rows)(const uint8_t* w, size_t row_bytes, in
                            iq4nl_max_blocks * QK4_NL, QK4_NL);
         std::exit(1);
     }
-    const block_q8_0* y[8];
-    for (int t = 0; t < nt; ++t) y[t] = (const block_q8_0*) hq[t];
+    // The switch below dispatches at most four tokens per pass, and its default re-enters with four, so the
+    // pointer array only ever needs four - a 16-token window overran the eight it used to have, because this
+    // fill ran over all of `nt` before the window was split.
+    const block_q8_0* y[4];
+    const int nfill = nt < 4 ? nt : 4;
+    for (int t = 0; t < nfill; ++t) y[t] = (const block_q8_0*) hq[t];
     switch (nt) {
         case 1: iq4nl_rows<4, 1>(w, row_bytes, n, y, out, r0, r1); break;
         case 2: iq4nl_rows<2, 2>(w, row_bytes, n, y, out, r0, r1); break;

@@ -25,7 +25,7 @@
 namespace basalt::kernels::cpu {
 namespace {
 
-constexpr int MAXT = 8;   // the verify window's tokens per group (kVerifyMaxT)
+constexpr int MAXT = 8;   // the tokens one pass takes; a wider window is taken in passes (kq256_*_rows below)
 
 inline float h2f(ggml_half h) {
     uint16_t u;
@@ -201,11 +201,17 @@ void dot_rows(int type, const uint8_t* row, int n, const void* const* act, int n
 
 bool kq256_supported(int type) noexcept { return type == 12 || type == 7 || type == 8; }
 
+// The widest window the router dot takes. It is the one kernel here whose cap is a plain array bound: one
+// accumulator per token and nothing weight-side live across the token loop, so sixteen accumulators fit the
+// sixteen ymm registers, and a spill would only cost speed - the chain per (row, token) is fixed and the
+// reduction is per token. kq_avx1.cpp's AVX1 floor keeps the same number.
+constexpr int kMaxTok = 16;
+
 void bf16_rows_dot_multi(const uint16_t* w, int rows, int cols, const float* x, int nt, float* out) {
-    // each row is read once for all `nt` (<= 8) tokens: the router (2.6 MB per layer) streams once per prediction
+    // each row is read once for all `nt` (<= 16) tokens: the router (2.6 MB per layer) streams once per prediction
     for (int r = 0; r < rows; ++r) {
         const uint16_t* wr = w + (size_t) r * (size_t) cols;
-        __m256 acc[8];
+        __m256 acc[kMaxTok];
         for (int t = 0; t < nt; ++t) acc[t] = _mm256_setzero_ps();
         for (int c = 0; c + 8 <= cols; c += 8) {
             const __m256 wf = _mm256_castsi256_ps(

@@ -71,7 +71,16 @@ void act_quant_q8_1(const float* x, int n, ActQ& a);
 /// window routes ~1.5 tokens to each distinct expert). The 1.38 MB blob is read and its 2-bit codes unpacked
 /// ONCE per block for all tokens; only the VNNI dot and the accumulation run per token. Every token's output
 /// is bitwise equal to `s2_expert_vnni_q` on that token (same operation order per token). A batch above `MAXT` runs one `s2_expert_vnni_q` per token.
-inline constexpr int MAXT = 8;
+///
+/// The row kernels this cap feeds no longer stop at eight tokens: they take a wider window in passes of the width
+/// their accumulators fit (expert.cpp, iq_avx512.cpp, iq_avx2_rows.inc, kq_avx2.cpp, kq_avx1.cpp), and everything
+/// sized by MAXT is per-token storage, never an accumulation - `ExpertJobMulti`'s three pointer arrays, the pool's
+/// `SplitBufMulti` (pool.hpp, `kMaxSplitMulti` of them), the two `thread_local` gate/up buffers in pool.cpp, and
+/// `peer_experts.cpp`'s CAP = MAXT * 10 entries per layer, every one walked `t < nt`. So raising it to 16, the
+/// widest window `-DBASALT_VERIFY_MAX_T` builds, is one line here plus two things that are not kernels:
+/// `iq_avx2_test`'s frozen hashes run over nt = 1..MAXT and so are a function of this constant (re-freeze them
+/// with `iq_avx2_test --print` in the same commit), and `hc_fused.cu`'s own MAXT is a shared-memory and mma limit.
+inline constexpr int MAXT = 16;
 /// The scalar transcription of ggml's formula - NOT a second opinion, but the ORACLE the VNNI path is checked
 /// against, and the only path available on a CPU without AVX-512.
 ///

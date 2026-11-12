@@ -304,17 +304,29 @@ void q2g_rows(const uint8_t* w, size_t row_bytes, int nblocks, const ActQ* const
 }
 }  // namespace
 
+// The tokens one pass takes. Eight tokens' `acc`, `corr` and `p` vectors are what the thirty-two zmm registers
+// hold; a wider pass spills them and the kernel stops being memory-bound. A pass gives every token its own
+// accumulator chain, so a window of any size gets the bits the same window gets in passes of eight - which is
+// why this loops where it used to fall through to `q2g_rows<8>`: past eight tokens the old form computed the
+// first eight and left the rest of the window's rows untouched.
+constexpr int kPass = 8;
+
 void q2_0_gguf_rows_multi(const uint8_t* w, size_t row_bytes, int nblocks, const ActQ* const* a, int nt,
                           float* const* out, int r0, int r1) {
-    switch (nt) {
-        case 1: q2g_rows<1>(w, row_bytes, nblocks, a, out, r0, r1); break;
-        case 2: q2g_rows<2>(w, row_bytes, nblocks, a, out, r0, r1); break;
-        case 3: q2g_rows<3>(w, row_bytes, nblocks, a, out, r0, r1); break;
-        case 4: q2g_rows<4>(w, row_bytes, nblocks, a, out, r0, r1); break;
-        case 5: q2g_rows<5>(w, row_bytes, nblocks, a, out, r0, r1); break;
-        case 6: q2g_rows<6>(w, row_bytes, nblocks, a, out, r0, r1); break;
-        case 7: q2g_rows<7>(w, row_bytes, nblocks, a, out, r0, r1); break;
-        default: q2g_rows<8>(w, row_bytes, nblocks, a, out, r0, r1); break;
+    for (int t0 = 0; t0 < nt; t0 += kPass) {
+        const int k = nt - t0 < kPass ? nt - t0 : kPass;
+        const ActQ* const* ap = a + t0;
+        float* const* o = out + t0;
+        switch (k) {
+            case 1: q2g_rows<1>(w, row_bytes, nblocks, ap, o, r0, r1); break;
+            case 2: q2g_rows<2>(w, row_bytes, nblocks, ap, o, r0, r1); break;
+            case 3: q2g_rows<3>(w, row_bytes, nblocks, ap, o, r0, r1); break;
+            case 4: q2g_rows<4>(w, row_bytes, nblocks, ap, o, r0, r1); break;
+            case 5: q2g_rows<5>(w, row_bytes, nblocks, ap, o, r0, r1); break;
+            case 6: q2g_rows<6>(w, row_bytes, nblocks, ap, o, r0, r1); break;
+            case 7: q2g_rows<7>(w, row_bytes, nblocks, ap, o, r0, r1); break;
+            default: q2g_rows<8>(w, row_bytes, nblocks, ap, o, r0, r1); break;
+        }
     }
 }
 

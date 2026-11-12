@@ -76,8 +76,9 @@ void expert_pool_dispatch(void* user, const float*, const int32_t*, const float*
 namespace {
 // the verify window's per-entry tables in `expert_pool_dispatch_multi` (`kind`, `distinct`, `first_of`)
 // are fixed arrays of this many entries: MAXT tokens of the model's 10 routed experts must fit, and a larger k is
-// refused at run time rather than written past them.
-constexpr int64_t kMaxWindowEntries = 128;
+// refused at run time rather than written past them.  160 is MAXT * 10 at the widest window the CPU path takes;
+// the device-planned tail (dec_moe.hpp's kDmCap) declines those windows and runs the grouped kernels instead.
+constexpr int64_t kMaxWindowEntries = 160;
 static_assert(basalt::kernels::cpu::MAXT * 10 <= kMaxWindowEntries, "a verify window's entries overflow the tables");
 }  // namespace
 

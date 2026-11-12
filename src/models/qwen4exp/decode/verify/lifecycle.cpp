@@ -42,9 +42,10 @@ namespace basalt::core {
 static_assert(basalt::kernels::kVerifyMaxT <= basalt::kernels::cpu::MAXT,
               "BASALT_VERIFY_MAX_T is above the CPU expert path's cpu::MAXT. The engine would build and then "
               "reject every request ('verify: the window must hold 2..N tokens'). Raising the window needs "
-              "cpu::MAXT (kernels/cpu/expert.hpp), the CPU NVFP4/AVX row kernels' kMaxT/MAXT "
-              "(kernels/cpu/nvfp4_avx512.cpp, nvfp4_avx2_rows.inc, kq_avx2.cpp), hc_fused.cu's MAXT and "
-              "expert_dispatch.cpp's kMaxWindowEntries raised together, each with its own bitwise check.");
+              "cpu::MAXT (kernels/cpu/expert.hpp) and expert_dispatch.cpp's kMaxWindowEntries (MAXT * 10) raised "
+              "together, each with its own bitwise check, and hc_fused.cu's MAXT with them - its own shared-memory "
+              "and mma asserts say how far it goes. The CPU NVFP4/AVX row kernels' kMaxT/MAXT are pass widths: "
+              "their callers already walk a wider window a pass at a time.");
 using namespace verify_detail;
 
 Verifier::~Verifier() {

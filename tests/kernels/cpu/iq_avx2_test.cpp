@@ -76,8 +76,10 @@ struct Frozen {
     uint64_t hash;
 };
 constexpr Frozen kFrozen[] = {
-    {16, 0x5aa6c46c476d9374ull}, {17, 0xe26b83c9c9f6e0beull}, {18, 0x8556519b365713e7ull},
-    {21, 0x055866d379808976ull}, {22, 0x0dcbe782e8793820ull}, {23, 0xdb60269c60d1f256ull},
+    // re-frozen at cpu::MAXT = 16 with `iq_avx2_test --print`: the hash runs over nt = 1..MAXT, so it moves with
+    // the constant. The nt = 1..8 bits are unchanged (the same build with MAXT = 8 hashes to the old values).
+    {16, 0x42ecfc47c29edc9full}, {17, 0xccb078dd396b4623ull}, {18, 0xba2f12c73adc0ad7ull},
+    {21, 0x183ca756cf812c70ull}, {22, 0xdef3465dcdfc21fbull}, {23, 0xe4a4aec09c70dc2aull},
 };
 constexpr uint64_t kFrozenAlt[] = {
     0xa65fee8082879c41ull, 0x43a3ea42817d6f1eull, 0xeab1bc49e11e13abull,
