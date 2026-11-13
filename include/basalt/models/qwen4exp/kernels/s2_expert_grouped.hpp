@@ -100,6 +100,8 @@ void moe_grouped_s2(const unsigned long long* grp_ptr, const int32_t* grp_start,
                     const uint8_t* x_q8_0, const float* x_scales, void* scratch, float* out, void* stream);
 /// Plan v0.3 P6: the groups for `moe_grouped_s2` when every expert id is resident at base + id * blob (the MTP
 /// layer's 512 experts): counts[0] groups, counts[1] entries; entry dst = routing index, tok = index / k_per_tok.
+/// `n` is 1..256 entries (a window of T tokens with K of them each brings T * K); up to 128 take one block of 128
+/// threads, more take one of 256.  `grp_ptr` holds `n` slots, `grp_start` `n + 1`, `ent_dst` and `ent_tok` `n`.
 void moe_group_resident(const int32_t* ids, int n, int k_per_tok, const uint8_t* base, int64_t blob,
                         unsigned long long* grp_ptr, int32_t* grp_start, int32_t* counts, int32_t* ent_dst,
                         int32_t* ent_tok, void* stream);

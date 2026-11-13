@@ -13,8 +13,12 @@ namespace basalt::kernels {
 // The translation unit must use --use_fast_math, as the pinned CUDA oracle does.
 //
 // Shapes use GGUF order: n_in is the contiguous reduction dimension, n_out is
-// the weight row count, and ncols is the activation column/token count, 1..8
-//. Columns are contiguous: activation column j is x + j * n_in
+// the weight row count, and ncols is the activation column/token count.
+// One multi-column launch carries 1..8 of them, which is what the per-type
+// native_*_mmvq entry points take; native_mmvq takes any ncols >= 1 and reads a
+// wider window in passes of 8, each column bitwise the single-column call on it
+// (columns are independent, so the passes cannot change a value).
+// Columns are contiguous: activation column j is x + j * n_in
 // (its Q8_1 blocks at j * n_in / 32) and output column j is y + j * n_out. See
 // native_mmvq_set_multi_exact for how ncols > 1 relates to ncols == 1.
 // n_in must be a positive multiple of 32 for quantization/Q4_0/Q5_0/Q8_0/IQ4_NL,
@@ -23,6 +27,8 @@ namespace basalt::kernels {
 // IQ4_XS=136 bytes per 256 elements; Q2_0 is 18 bytes per 64 elements.
 // Q4_0/IQ4_NL=18, Q5_0=22, Q8_0=34 bytes per 32 elements.
 // Q8_1 scratch has 36 bytes per 32 elements, with no extra row padding here.
+// native_q8_1_bytes and the two quantizers are not bounded by the 8-column launch: a q8_1 buffer and a flat
+// per-value quantization exist for any ncols >= 1, and only the multi-column MMVQ launch has a column cap.
 // Input floats must be finite, and their block scales/sums representable in FP16.
 std::size_t native_q8_1_bytes(int n_in, int ncols = 1);
 

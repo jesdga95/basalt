@@ -7,6 +7,7 @@
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/qwen4exp/kernels/q6k_head.hpp"
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
+#include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/platform/memory.hpp"
 
 #include <cuda_runtime.h>
@@ -92,8 +93,21 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         n_in_ = (int) n_in;
         n_out_ = (int) n_out;
         type_ = (int) tensor->type;
-        // a Q8_0 head in bit planes, rewritten in place: the same bytes per row, read by every kernel of this head
-        if (type_ == 8 && basalt::kernels::q80p_supported((int) n_in, 1)) {
+        // A Q8_0 head in bit planes, rewritten in place: the same bytes per row, read by every kernel of this head.
+        // The question is asked with the build's widest verify window, not with 1: q80p_supported's ncols term is the
+        // most columns the plane kernels take in one launch (q80_vhead.cu's dispatch, screen scratch and list layout
+        // are all sized for 8), the head's callers hand it the window's width without asking (record_head.cpp,
+        // mtp/forward.cpp, sampling.cpp), and it exits rather than declines.  The planes cannot be chosen per call
+        // either - q80p_pack rewrites these bytes once, here - so the load decides for the whole build.  At the
+        // default kVerifyMaxT = 8 the answer is the one q80p_supported(n_in, 1) gave, so nothing changes there.
+        const bool plane_rows = type_ == 8 && basalt::kernels::q80p_supported((int) n_in, 1);
+        const bool plane_wide = plane_rows && basalt::kernels::q80p_supported((int) n_in, basalt::kernels::kVerifyMaxT);
+        if (plane_rows && !plane_wide)   // unreachable at the default kVerifyMaxT = 8
+            basalt::log::info("basalt head",
+                              "the Q8_0 head stays unplaned: the bit planes take 8 columns, this build verifies "
+                              "windows up to %d (the exact head runs, and its logits are the planes' bits)",
+                              basalt::kernels::kVerifyMaxT);
+        if (plane_wide) {
             basalt::kernels::q80p_pack(weights_, n_out, nullptr);
             if (cudaDeviceSynchronize() != cudaSuccess) {
                 err = "native head: the bit planes failed";

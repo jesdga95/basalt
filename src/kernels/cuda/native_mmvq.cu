@@ -1636,10 +1636,15 @@ void launch_iq4_xs_mma(const void* weights, const void* x_q8_1, float* y, int n_
     g_mmvq_mma_launches.fetch_add(1, std::memory_order_relaxed);
 }
 
-void validate_shape(int n_in, int ncols, int block_elems = Q8K) {
+// The row shape on its own: what a byte count and a flat per-value kernel depend on.  The column bound below belongs
+// to one multi-column LAUNCH, not to the q8_1 layout, so the sizing helper and the two quantizers ask this question.
+void validate_rows(int n_in, int block_elems = Q8K) {
     if (n_in <= 0 || n_in % block_elems != 0) {
         throw std::invalid_argument("native MMVQ requires n_in > 0 and divisible by its block element count");
     }
+}
+void validate_shape(int n_in, int ncols, int block_elems = Q8K) {
+    validate_rows(n_in, block_elems);
     if (ncols < 1 || ncols > MAX_NCOLS) throw std::invalid_argument("native MMVQ requires 1 <= ncols <= 8 (ncols " + std::to_string(ncols) + ", n_in " + std::to_string(n_in) + ")");
 }
 void validate_pointer(const void* p) {
@@ -1716,12 +1721,18 @@ bool native_mmvq_mma_available() { return mmvq_mma_sms() > 0; }
 long native_mmvq_mma_launches() { return g_mmvq_mma_launches.load(std::memory_order_relaxed); }
 
 std::size_t native_q8_1_bytes(int n_in, int ncols) {
-    validate_shape(n_in, ncols);
+    // A byte count, not a launch.  ncols q8_1 columns are ncols * (n_in / 32) blocks laid out end to end, a
+    // well-formed buffer for any ncols; MAX_NCOLS bounds one multi-column launch, and native_mmvq reads a wider
+    // window in passes of it.  Validating the launch cap here refused the buffer a wide verify window has to size,
+    // and the throw landed in Verifier::init's arena carve, which has no handler: the process died at model load.
+    validate_rows(n_in);
     return std::size_t(ncols) * std::size_t(n_in / Q8K) * sizeof(Q81Block);
 }
 
 void native_quantize_q8_1(const float* x, void* x_q8_1, int n_in, int ncols, void* stream) {
-    validate_shape(n_in, ncols);
+    // One flat vector of ncols * n_in values: no column count reaches the grid, the kernel or the arithmetic, so the
+    // launch cap has nothing to bound here.  Every 32-value block still lies inside one column.
+    validate_rows(n_in);
     validate_pointer(x);
     validate_pointer(x_q8_1);
     validate_stream(stream);
@@ -1736,7 +1747,7 @@ void native_quantize_q8_1(const float* x, void* x_q8_1, int n_in, int ncols, voi
 
 void native_swiglu_quantize_q8_1(const float* gate, const float* up, void* x_q8_1,
                                  int n_in, int ncols, void* stream) {
-    validate_shape(n_in, ncols);
+    validate_rows(n_in);   // flat over ncols * n_in, as native_quantize_q8_1
     validate_pointer(gate);
     validate_pointer(up);
     validate_pointer(x_q8_1);
@@ -2033,8 +2044,10 @@ std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out) {
     return row_bytes * std::size_t(n_out);
 }
 
-void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
-                 int n_in, int n_out, int ncols, void* stream) {
+namespace {
+// One launch's worth of columns: the type's own entry point, exactly as this dispatcher called it before.
+void native_mmvq_pass(int ggml_type, const void* weights, const void* x_q8_1, float* y,
+                      int n_in, int n_out, int ncols, void* stream) {
     switch (ggml_type) {
     case 2: native_q4_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 6: native_q5_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
@@ -2050,6 +2063,27 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
     case 16: case 17: case 18: case 21: case 22: case 29:
         iq_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     default: throw std::invalid_argument("unsupported native MMVQ GGML type");
+    }
+}
+}  // namespace
+
+void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
+                 int n_in, int n_out, int ncols, void* stream) {
+    if (ncols < 1)
+        throw std::invalid_argument("native MMVQ requires 1 <= ncols <= 8 (ncols " + std::to_string(ncols) + ", n_in " +
+                                    std::to_string(n_in) + ")");
+    // A window wider than one launch carries is read in passes of MAX_NCOLS columns.  Column j of the q8_1 rows starts
+    // at x + j * (n_in / 32) blocks and its logits start at y + j * n_out, and no column reads another's: the generic
+    // multi-column kernel accumulates tmp[j] alone and writes y + j * n_out (native_mmvq_multi_kernel), and the IQ
+    // multi-column kernel already walks its columns in such passes of its own (mmvq_multi_kernel).  So a pass is
+    // bitwise the single-column call on its own columns - the contract mmvq_multi_parity checks - and splitting a
+    // window cannot show in the bits.  Same shape as bf16_gemv_fp32_mmvf_cols and fused_gr_read_multi.
+    // A window of at most MAX_NCOLS columns is one pass with the arguments it had before.
+    const std::size_t xcol = std::size_t(n_in / Q8K) * sizeof(Q81Block);
+    for (int j0 = 0; j0 < ncols; j0 += MAX_NCOLS) {
+        const int nc = ncols - j0 < MAX_NCOLS ? ncols - j0 : MAX_NCOLS;
+        native_mmvq_pass(ggml_type, weights, static_cast<const uint8_t*>(x_q8_1) + std::size_t(j0) * xcol,
+                         y + std::size_t(j0) * std::size_t(n_out), n_in, n_out, nc, stream);
     }
 }
 

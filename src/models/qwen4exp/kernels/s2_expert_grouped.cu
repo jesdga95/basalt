@@ -890,12 +890,17 @@ __global__ void __launch_bounds__(256) down_grouped_t_kernel(const unsigned long
 
 namespace {
 // Plan v0.3 P6: groups built on the device when every expert is resident at `base + id * blob` (the MTP layer):
-// one block of 128 threads, groups in first-appearance order, entries of a group in routing order.
+// one block, groups in first-appearance order, entries of a group in routing order.
+//
+// NMAX is the block's entry capacity - one thread per entry, and the five scan arrays that deep.  Every bound in the
+// scan itself is `n`, so NMAX sizes the launch and the arrays and nothing else: the groups a call gets do not depend
+// on it.  A window whose entries fit in 128 takes the 128 instantiation, the one launch this kernel has always had.
+template <int NMAX>
 __global__ void group_resident_kernel(const int32_t* __restrict__ ids, int n, int k_per_tok, const uint8_t* base,
                                       long long blob, unsigned long long* __restrict__ grp_ptr,
                                       int32_t* __restrict__ grp_start, int32_t* __restrict__ counts,
                                       int32_t* __restrict__ ent_dst, int32_t* __restrict__ ent_tok) {
-    __shared__ int e_s[128], first_s[128], size_s[128], gidx_s[128], gstart_s[129];
+    __shared__ int e_s[NMAX], first_s[NMAX], size_s[NMAX], gidx_s[NMAX], gstart_s[NMAX + 1];
     const int i = threadIdx.x;
     const int e = i < n ? ids[i] : -1;
     e_s[i] = e;
@@ -934,12 +939,27 @@ __global__ void group_resident_kernel(const int32_t* __restrict__ ids, int n, in
 }
 }  // namespace
 
+// The most entries one call groups: the wider of the kernel's two block sizes.  A verify window of T tokens with K
+// entries each brings T * K of them, so this is what bounds the drafter's window here.
+constexpr int kGroupResidentMax = 256;
+
 void moe_group_resident(const int32_t* ids, int n, int k_per_tok, const uint8_t* base, int64_t blob,
                         unsigned long long* grp_ptr, int32_t* grp_start, int32_t* counts, int32_t* ent_dst,
                         int32_t* ent_tok, void* stream) {
-    if (n < 1 || n > 128) { basalt::log::error("basalt", "moe_group_resident: n must be 1..128"); std::exit(1); }
-    group_resident_kernel<<<1, 128, 0, (cudaStream_t) stream>>>(ids, n, k_per_tok, base, (long long) blob, grp_ptr,
-                                                               grp_start, counts, ent_dst, ent_tok);
+    if (n < 1 || n > kGroupResidentMax) {
+        basalt::log::error("basalt", "moe_group_resident: n must be 1..%d", kGroupResidentMax);
+        std::exit(1);
+    }
+    // The grouping is one global table - grp_ptr / grp_start / counts describe every entry, and moe_grouped_s2 reads
+    // it in one launch - so a wide window cannot be planned in passes of 128: the second pass would renumber the
+    // groups and overwrite the first's counts.  It is planned by a wider block instead.  Up to 128 entries take the
+    // launch this has always had.
+    if (n <= 128)
+        group_resident_kernel<128><<<1, 128, 0, (cudaStream_t) stream>>>(ids, n, k_per_tok, base, (long long) blob,
+                                                                        grp_ptr, grp_start, counts, ent_dst, ent_tok);
+    else
+        group_resident_kernel<256><<<1, 256, 0, (cudaStream_t) stream>>>(ids, n, k_per_tok, base, (long long) blob,
+                                                                        grp_ptr, grp_start, counts, ent_dst, ent_tok);
     check("moe_group_resident", stream);
 }
 
