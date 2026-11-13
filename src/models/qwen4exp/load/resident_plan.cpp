@@ -218,8 +218,13 @@ int resident_plan(Context& context) {
         const auto topo = basalt::platform::detect_cpu_topology(true, basalt::platform::CpuAffinity::All);
         bp::AutoInputs in;
         in.ram_total = basalt::platform::total_physical_memory();
-        // the container-aware reading (a memory cap below the machine's RAM), the one the RAM copy is checked against
-        in.ram_available = o.resident_pin ? basalt::platform::pinnable_memory() : basalt::platform::available_memory();
+        // the RAM copy is sized from the total RAM (a container's cap lowers it), not the free reading: the page
+        // cache the load drops is not free RAM.  A pinned copy is sized from what may be pinned instead.
+        uint64_t base_ram = o.resident_pin ? basalt::platform::pinnable_memory() : in.ram_total;
+        if (base_ram == 0) base_ram = basalt::platform::available_memory();
+        if (basalt::platform::HostMemory hm; basalt::platform::host_available_memory(hm))
+            if (hm.cgroup_limit < base_ram) base_ram = hm.cgroup_limit;
+        in.ram_available = base_ram > 0 ? base_ram : basalt::platform::available_memory();
         in.peer = o.peer_devices.size() == 1 && o.resident_cpu_experts;   // peer-exclusive: one tier card
         in.serve = o.serve;
         in.worker_cores = (int) topo.worker_cores.size();
