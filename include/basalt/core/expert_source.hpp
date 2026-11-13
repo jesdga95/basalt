@@ -34,6 +34,7 @@
 #include <unordered_map>
 #include <utility>
 #include <string>
+#include <list>
 #include <vector>
 
 namespace basalt::kernels::cpu {
@@ -391,6 +392,21 @@ public:
     bool file_extent(int64_t layer, int64_t expert, int& fd, uint64_t& offset) const override;
     const uint8_t* device_alias(int64_t layer, int64_t expert) const override;
     bool pcie_layer(int64_t layer) const override;
+    uint64_t release(int64_t layer, int64_t expert) override;
+    /// CS-T: a bounded page cache for the experts served from the mapped file (the SSD tier).  `blob()` returns
+    /// pointers into the mapping, and the OS keeps those file pages until pressure, so on a small-RAM machine the
+    /// mapped part of the pack grows the process's `RssFile` through a decode.  With a budget and/or a headroom floor
+    /// set, every touched mapped blob is tracked in LRU order and the least-recent ones are dropped (`madvise`
+    /// DONTNEED / `VirtualUnlock` on their page-rounded ranges) once the tracked bytes exceed the budget, or the RAM
+    /// that is free BESIDES this cache falls below the headroom.  Budget 0 = no cap, headroom 0 = no floor; both 0 =
+    /// off, with `blob()` unchanged on the hot path.  Only experts actually served from the file count - the RAM
+    /// complement, homes/top-up and staged exchange buffers do not.
+    void set_ssd_expert_cache(uint64_t budget_bytes, uint64_t headroom_bytes);
+    /// Bytes of mapped-expert pages the cache currently accounts (the LRU's total).
+    uint64_t ssd_expert_cache_bytes() const;
+    /// Whole blobs dropped back to the file since `set_ssd_expert_cache` (or the last `close`).
+    int64_t ssd_expert_cache_evictions() const { return ssd_cache_evictions_.load(std::memory_order_relaxed); }
+
     bool copy_blob(int64_t layer, int64_t expert, uint8_t* dst) override;
     /// Blobs touched, for the driver to report.  With `h = 0` this is `48 * k` per token and the number is only
     /// interesting once Phase 3 makes it not so.
@@ -499,6 +515,28 @@ private:
     int64_t reads_ = 0;
     int fd_ = -1;
     std::string path_;   ///< the mapped file, which the bulk reads open unbuffered
+
+    struct SsdCacheNode {
+        int64_t layer = 0, expert = 0;
+        uint64_t bytes = 0;
+    };
+    void note_file_expert(int64_t layer, int64_t expert);
+    void evict_ssd_cache_headroom_locked();
+    /// Drops the blob's pages and forgets its LRU node; returns the bytes the node accounted.  `forget` only forgets
+    /// (an explicit `release` drops the pages itself).
+    uint64_t drop_ssd_expert_locked(int64_t layer, int64_t expert, bool forget);
+
+    std::atomic<bool> ssd_cache_on_{false};   ///< the hot-path gate: budget or headroom is set
+    mutable std::mutex ssd_cache_mu_;
+    uint64_t ssd_cache_budget_ = 0;     // 0 = no budget cap
+    uint64_t ssd_cache_headroom_ = 0;   // 0 = no floor; else RAM free besides this cache is kept at/above it
+    uint64_t ssd_cache_bytes_ = 0;
+    uint64_t ssd_cache_tick_ = 0;
+    uint32_t ssd_cache_headroom_tick_ = 0;   // the headroom check runs every kHeadroomEvery touches
+    std::list<SsdCacheNode> ssd_cache_lru_;   // front = least recent
+    std::vector<std::pair<std::list<SsdCacheNode>::iterator, uint32_t>> ssd_cache_map_;
+    std::vector<uint8_t> ssd_cache_in_;
+    std::atomic<int64_t> ssd_cache_evictions_{0};
 };
 
 // ================================ THE RESIDENT ARENA ================================

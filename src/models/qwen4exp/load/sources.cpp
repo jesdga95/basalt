@@ -59,6 +59,14 @@ int sources(Context& context) {
         if (!src.open(expert_files.experts, g.n_layers, g.n_expert, err)) {
             return fatal_start_error(err);
         }
+        const int64_t ssd_cache_mib = std::max<int64_t>(0, o.ssd_expert_cache_mib);
+        const int64_t ssd_headroom_mib = std::max<int64_t>(0, o.ssd_expert_cache_headroom_mib);
+        // Disabled for now: 4096 MiB in the resident mode unless the flag says otherwise (an explicit 0 keeps it off).
+        // if (!o.ssd_expert_cache_given && ssd_headroom_mib == 0 && o.resident_cpu_experts) ssd_cache_mib = 4096;
+        src.set_ssd_expert_cache((uint64_t) ssd_cache_mib << 20, (uint64_t) ssd_headroom_mib << 20);
+        if (ssd_cache_mib > 0 || ssd_headroom_mib > 0)
+            basalt::log::info("basalt generate", "SSD expert cache: budget %lld MiB, headroom %lld MiB",
+                         (long long) ssd_cache_mib, (long long) ssd_headroom_mib);
         basalt::log::info("basalt generate", "experts via mmap (--mmap-experts)");
         srcp = &src;
     } else {

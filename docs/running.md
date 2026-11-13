@@ -273,6 +273,17 @@ Basalt refuses settings that would leave the machine without memory, and never s
   or below the reserve under memory pressure). `--ram-reserve-mib 0` turns the guard off.
 - Experts on the SSD give one warning, the same for every model: `N experts on SSD (X GiB) · free X GiB RAM`. The console
   repeats it and the stats page adds an SSD tier and turns its Experts heading amber.
+- With `--resident-experts` the experts still in the file are read through the OS file cache, whose pages stay until
+  pressure. `--ssd-expert-cache-mib N` caps the pages the engine holds mapped at N MiB: the least recently used experts
+  are unmapped and read from the SSD again on their next use, so a tight cap trades decode speed for RAM.
+  `--ssd-expert-cache-headroom-mib N` instead keeps N MiB free for the rest of the system *besides* that cache.
+  `MemAvailable` already counts clean mapped pages as free, so the floor ignores the cache's own pages and drops cached
+  experts while the RAM left outside the cache is below it. Both default to 0 (off), and both count only experts served
+  from the file, not the RAM copy.
+- Unmapping leaves the pages in the file cache, which the OS reclaims only under pressure, so the cache still grows
+  through a decode. `--drop-expert-pages` gives them back to the file too, on every eviction and every release: the file
+  cache holds no more than the engine counts, at the cost of re-reading those experts from the SSD. Off by default, and
+  it also drops the 4 GiB the tiers otherwise leave to the file cache, so that RAM goes to the RAM copy instead.
 - The disk tier keeps its floor a GiB above the reserve.
 - `--resident-budget-gib` that would leave less than the floor is refused with the largest safe value.
 - The automatic RAM copy leaves the adaptive swaps' free places room beside the experts, so they need no setting of
