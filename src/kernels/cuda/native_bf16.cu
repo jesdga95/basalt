@@ -136,11 +136,19 @@ int mmvf_block_size(int64_t n_in) {
 
 }  // namespace
 
-void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
-                               int64_t n_in, int64_t n_out, int n_tok, void* stream) {
+namespace {
+
+// The rows ONE launch carries: `bf16_f32_mmvf_multi_kernel` is instantiated with NT up to 8, and NT is the number
+// of accumulators a thread holds, so it is a kernel property and not a policy number.
+constexpr int kMmvfMaxRows = 8;
+
+/// One pass's worth of rows: the body the entry point below had, unchanged.  Its validator keeps every term it
+/// had except the row count, which the caller now bounds per pass.
+void bf16_gemv_fp32_mmvf_multi_pass(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
+                                    int64_t n_in, int64_t n_out, int n_tok, void* stream) {
     if (n_tok == 1 && ldy >= n_out) { bf16_gemv_fp32_mmvf(x, w, y, n_in, n_out, stream); return; }
-    if (n_tok < 1 || n_tok > 8 || n_in <= 0 || (n_in & 1) != 0 || n_out <= 0 || (ldx & 1) != 0 || x == nullptr ||
-        w == nullptr || y == nullptr || (reinterpret_cast<uintptr_t>(x) & 7u) != 0)
+    if (n_tok < 1 || n_tok > kMmvfMaxRows || n_in <= 0 || (n_in & 1) != 0 || n_out <= 0 || (ldx & 1) != 0 ||
+        x == nullptr || w == nullptr || y == nullptr || (reinterpret_cast<uintptr_t>(x) & 7u) != 0)
         throw std::invalid_argument("bf16_gemv_fp32_mmvf_multi: 1..8 rows, even n_in/ldx, aligned pointers");
     const cudaStream_t st = (cudaStream_t) stream;
 #define MMVF_M(N) case N: \
@@ -157,6 +165,25 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
     const cudaError_t result = cudaGetLastError();
     if (result != cudaSuccess)
         throw std::runtime_error(std::string("bf16_gemv_fp32_mmvf_multi launch: ") + cudaGetErrorString(result));
+}
+
+}  // namespace
+
+/// `n_tok` activation rows, read in passes of kMmvfMaxRows.  Row t reads x + t * ldx and writes y + t * ldy and
+/// no row reads another's: the multi-row kernel gives every row its own accumulator, in the single-row kernel's
+/// order (bf16_f32_mmvf_multi_kernel), so one pass is bitwise its own rows' one-launch call.  That is the same
+/// independence `bf16_gemv_fp32_mmvf_cols` and `native_mmvq` use for their columns.  A window of at most
+/// kMmvfMaxRows rows is ONE pass with the arguments it had before, and r0 is always a multiple of 8, so
+/// r0 * ldx is even and every pass keeps the 8-byte alignment the validator asks of x.
+void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
+                               int64_t n_in, int64_t n_out, int n_tok, void* stream) {
+    if (n_tok < 1 || x == nullptr || w == nullptr || y == nullptr)
+        throw std::invalid_argument("bf16_gemv_fp32_mmvf_multi: 1..8 rows, even n_in/ldx, aligned pointers");
+    for (int r0 = 0; r0 < n_tok; r0 += kMmvfMaxRows) {
+        const int nc = n_tok - r0 < kMmvfMaxRows ? n_tok - r0 : kMmvfMaxRows;
+        bf16_gemv_fp32_mmvf_multi_pass(x + (size_t) r0 * ldx, ldx, w, y + (size_t) r0 * ldy, ldy, n_in, n_out, nc,
+                                       stream);
+    }
 }
 
 void bf16_gemv_fp32_mmvf(const float* x, const uint16_t* w, float* y,
