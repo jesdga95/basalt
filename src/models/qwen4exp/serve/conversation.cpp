@@ -50,6 +50,19 @@ uint64_t conversation_identity(const Options& o, const basalt::core::ModelGeomet
     return basalt::core::conversation_store_hash_file(o.model, h);
 }
 
+// A capture of a conversation's state, or a read of one from disk, takes `need` bytes of RAM: only while the RAM
+// guard reads its level as ok, and with `floor` left free after it (the disk tier's floor sits above the guard's).
+// `--exp conv_ram_mib` caps what a conversation's admission may see, keeping the rest for the request path.
+bool QfnRuntime::capture_admit(uint64_t need, uint64_t floor, basalt::core::Admission* verdict) {
+    auto avail = basalt::core::conversation_available_memory();
+    if (avail && ram_seen_cap > 0) avail = std::min(*avail, floor + ram_seen_cap);
+    uint64_t guard_floor = 0;
+    const bool guard_ok = basalt::platform::ram_guard_level(nullptr, &guard_floor) == basalt::platform::RamLevel::Ok;
+    const basalt::core::Admission a = basalt::core::conversation_admission(guard_ok, guard_floor, avail, need, floor);
+    if (verdict) *verdict = a;
+    return (bool) a;
+}
+
 // Save only on a switch/rewind, not on each continuing request. No graph
 // addresses change: all parked images live in ordinary host vectors.
 // `kept`: the tokens of the outgoing conversation the session goes on holding (the request continues from its
@@ -505,6 +518,8 @@ int QfnRuntime::init_conversations() {
         (size_t) o.conversation_cache_slots);
 
     disk_floor = 0;                              // the RAM a capture or a read leaves free (set below)
+    disk_stream = (int) basalt::core::exp_flag("disk_stream", 1);
+    ram_seen_cap = (uint64_t) std::max(0.0, basalt::core::exp_flag("conv_ram_mib", 0)) << 20;
 
     if (o.conversation_cache_disk_mib > 0) {
         std::string de;
