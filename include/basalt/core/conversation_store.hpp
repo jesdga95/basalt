@@ -36,6 +36,7 @@ namespace basalt::core {
 inline constexpr uint32_t kConversationFormat = 2;
 
 struct ConversationStoreBuffer;
+struct ConversationSource;
 
 /// Whether the writer's queue takes an image of `bytes` behind `queued` bytes of images (waiting or being written):
 /// while they stay within `cap` together.  The cap is the RAM the images on their way to the disk hold at one time
@@ -111,7 +112,7 @@ private:
         int64_t mtime = 0;
     };
     void writer();
-    bool write_job(Job& job, uint64_t& wrote, uint64_t& whole, std::string& error);
+    bool write_job(Job& job, const ConversationSource& src, uint64_t& wrote, uint64_t& whole, std::string& error);
     Entry* find_entry_locked(const Match& m) const;
     void evict_locked();
     void drop_locked(size_t index);
