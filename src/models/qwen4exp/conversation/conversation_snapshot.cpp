@@ -301,6 +301,27 @@ bool conversation_kv_source(ConversationKvSource& out, const QsaState& st, const
     return true;
 }
 
+ConversationBytes conversation_bytes_over_ring(ConversationBytes base, const void* ring, uint64_t page_bytes,
+                                               uint64_t pitch, int64_t ring_pages, int64_t first, int64_t last) {
+    const uint8_t* r = static_cast<const uint8_t*>(ring);
+    const uint64_t lo = (uint64_t) std::max<int64_t>(first, 0) * page_bytes;
+    const uint64_t hi = std::min<uint64_t>((uint64_t) std::max<int64_t>(last, 0) * page_bytes, base.size);
+    if (r == nullptr || page_bytes == 0 || ring_pages <= 0 || lo >= hi) return base;
+    ConversationBytes b;
+    b.size = base.size;
+    b.read = [read = std::move(base.read), r, lo, hi, page_bytes, pitch, ring_pages](uint64_t o, uint8_t* d, uint64_t n) {
+        if ((o < lo || o + n > hi) && !read(o, d, n)) return false;   // what the ring does not cover
+        for (uint64_t at = std::max(o, lo), end = std::min(o + n, hi); at < end;) {
+            const uint64_t page = at / page_bytes, in = at % page_bytes, c = std::min(end - at, page_bytes - in);
+            const uint8_t* from = r + (page % (uint64_t) ring_pages) * pitch + in;
+            if (device_copy(d + (at - o), from, c, cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+            at += c;
+        }
+        return true;
+    };
+    return b;
+}
+
 namespace {
 // After the authoritative pools are written: the resident copies refill from them before any attention reads.
 bool settle_resident(const QsaState& st, const ModelGeometry& g, int64_t upto, std::string& error) {
