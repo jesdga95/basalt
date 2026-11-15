@@ -24,9 +24,11 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -85,6 +87,16 @@ public:
     /// a turn back) are dropped.  False when the queue is over its byte cap (nothing queued).
     bool put(SavedConversation&& image, uint64_t queue_cap);
 
+    /// Writes `src` now, on the caller's thread, a write buffer at a time, after a write in progress on the writer
+    /// thread and before the queued ones: the files put() writes of its image.  Until it has succeeded the index and
+    /// the files it names stay as they were; an entry indexed or dropped during the write refuses it too.  False with
+    /// `error` when the conversation is not stored once this returns: not written (one larger than the budget is not
+    /// begun), or evicted by the budget at once.  `progress` is called while it waits for the writer thread, about
+    /// once a second, and for every piece it copies from `src`.
+    bool write(const ConversationSource& src, std::string& error, const std::function<void()>& progress = {});
+    /// The RAM a write() of `tokens` tokens takes beside its source.
+    static uint64_t write_bytes(size_t tokens);
+
     /// Whether an image with these live tokens is stored or queued.
     bool holds(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images, bool cvec) const;
 
@@ -108,11 +120,15 @@ private:
     class KvFileRead;
     class KvQueuedRead;
     void writer();
-    bool write_job(Job& job, const ConversationSource& src, uint64_t& wrote, uint64_t& whole, std::string& error);
+    Entry& index_locked(const ConversationSource& c, uint64_t bytes, bool own_file);
+    bool write_now(Job& job, const ConversationSource& src, uint64_t& wrote, uint64_t& whole, std::string& why,
+                   std::string* staged);
+    bool write_job(Job& job, const ConversationSource& src, uint64_t& wrote, uint64_t& whole, std::string& error,
+                   std::string* staged);
     Entry* find_entry_locked(const Match& m) const;
 
     void evict_locked();
-    void drop_locked(size_t index);
+    void drop_locked(size_t index, bool keep_file = false);
     void drop_read(const std::string& name, uint64_t generation, const std::string& part, std::string& error);
     void unlink_unread_locked();             ///< removes the dropped files no read holds open any more
     void release_locked(const std::vector<std::string>& refs);
@@ -129,7 +145,10 @@ private:
     std::vector<std::unique_ptr<Entry>> entries_;
     std::map<std::string, PartFile> parts_;   ///< block and state files of this identity, by name
     std::deque<std::shared_ptr<Job>> queue_;
-    uint64_t queue_bytes_ = 0, writing_bytes_ = 0, clock_ = 0, next_id_ = 0, generation_ = 0;
+    uint64_t queue_bytes_ = 0, writing_bytes_ = 0, clock_ = 0, next_id_ = 0, generation_ = 0, revision_ = 0;
+    std::timed_mutex write_mu_;          // one write runs at a time: the writer thread's, or a caller's
+    std::shared_mutex publish_mu_;        // a write() publishes under it, alone, with the index lock held
+    int direct_waiting_ = 0;              // write()s waiting for the writer thread, to stop queued jobs cutting in
     bool stop_ = false, busy_ = false;
     Stats stats_;
     std::vector<std::unique_ptr<ConversationStoreBuffer>> read_bufs_;   ///< the loads' aligned read buffers, kept
