@@ -321,9 +321,18 @@ bool write_container(const std::string& path, Header h, Srcs& srcs, std::vector<
     h.file_bytes = at;
     file_bytes = at;
     const std::string tmp = path + "." + std::to_string((long long) basalt::platform::process_id()) + ".tmp";
-    int fd = basalt::platform::open_write_unbuffered(tmp);
-    if (fd < 0) fd = basalt::platform::open_write_utf8(tmp);
-    if (fd < 0) { error = "cannot create " + tmp; return false; }
+    struct File {   // closed, and removed unless it was written whole, whichever way this ends
+        int fd = -1;
+        std::string path;
+        bool whole = false;
+        ~File() {
+            if (fd >= 0) basalt::platform::close_fd(fd);
+            if (!whole) basalt::platform::remove_file(path);
+        }
+    } file{-1, tmp};
+    file.fd = basalt::platform::open_write_unbuffered(tmp);
+    if (file.fd < 0) file.fd = basalt::platform::open_write_utf8(tmp);
+    if (file.fd < 0) { error = "cannot create " + tmp; return false; }
     std::vector<uint64_t> own;
     std::vector<uint64_t>& hashes = known ? *known : own;
     if (!known) hashes.assign(h.hash_count, 0);
@@ -337,7 +346,7 @@ bool write_container(const std::string& path, Header h, Srcs& srcs, std::vector<
                 for (uint64_t b = 0; b < n; b += kBlock)
                     hashes[s.s.first_hash + (from + b) / kBlock] =
                         conversation_store_hash(stage.data() + b, std::min(kBlock, n - b), s.s.kind * 131 + s.s.index);
-            ok = basalt::platform::pwrite_all(fd, stage.data(), len, s.s.offset + from);
+            ok = basalt::platform::pwrite_all(file.fd, stage.data(), len, s.s.offset + from);
         }
     }
     const std::vector<Section> table = table_of(srcs);
@@ -353,16 +362,16 @@ bool write_container(const std::string& path, Header h, Srcs& srcs, std::vector<
             std::memcpy(meta.data(), &h, sizeof h);
             std::memcpy(meta.data() + h.table_offset, table.data(), h.table_bytes);
             std::memcpy(meta.data() + h.hash_offset, hashes.data(), h.hash_count * 8);
-            ok = basalt::platform::pwrite_all(fd, meta.data(), payload_at, 0);
+            ok = basalt::platform::pwrite_all(file.fd, meta.data(), payload_at, 0);
         }
     }
-    ok = ok && basalt::platform::sync_fd(fd);
-    basalt::platform::close_fd(fd);
-    if (ok) ok = basalt::platform::rename_replace(tmp, path);
-    if (!ok) {
-        basalt::platform::remove_file(tmp);
-        error = copied ? "cannot write " + tmp : "cannot read the state to write";
+    ok = ok && basalt::platform::sync_fd(file.fd);
+    if (ok) {
+        file.whole = true;
+        ok = basalt::platform::rename_replace(tmp, path);
+        if (!ok) file.whole = false;
     }
+    if (!ok) error = copied ? "cannot write " + tmp : "cannot read the state to write";
     return ok;
 }
 
@@ -1717,9 +1726,8 @@ void ConversationStore::writer() {
         uint64_t wrote = 0, whole = 0;
         const bool ok = write_now(*job, image_source(job->image), wrote, whole, why, nullptr);
         if (!ok) basalt::log::warn("basalt serve", "conversation cache: %s", why.c_str());
-        std::lock_guard<std::mutex> lk(mu_);
+        std::unique_lock<std::mutex> lk(mu_);
         writing_bytes_ = 0;
-        busy_ = false;
         stats_.written_bytes += wrote;
         Entry* mine = nullptr;
         for (auto& e : entries_) if (e->job == job) mine = e.get();
@@ -1759,6 +1767,10 @@ void ConversationStore::writer() {
         if (queue_.empty()) gc_locked(0);   // between bursts: the files the writes left behind
         evict_locked();
         unlink_unread_locked();
+        lk.unlock();
+        job.reset();   // its image's RAM is free before a flush returns
+        lk.lock();
+        busy_ = false;
         idle_.notify_all();
     }
 }
@@ -1940,16 +1952,23 @@ bool ConversationStore::write_job(Job& job, const ConversationSource& img, uint6
     h.block_cells = nb > 0 ? kBlockCells : 0;
     h.n_blocks = nb;
     uint64_t conv_bytes = 0;
-    if (!write_container(staged ? *staged : dir_ + "/" + job.name, h, srcs, nullptr, stage, conv_bytes, error))
-        return false;
+    if (staged) {   // the file stays under this name, for the caller to check and put in place
+        *staged = dir_ + "/" + job.name + "." + std::to_string((long long) basalt::platform::process_id()) + ".staged";
+        if (!write_container(*staged, h, srcs, nullptr, stage, conv_bytes, error)) return false;
+    } else if (!write_container(dir_ + "/" + job.name, h, srcs, nullptr, stage, conv_bytes, error)) return false;
     wrote += conv_bytes;
     whole += conv_bytes;
     return true;
 }
 
-void ConversationStore::flush() {
+void ConversationStore::flush(const std::function<void()>& waiting) {
     std::unique_lock<std::mutex> lk(mu_);
-    idle_.wait(lk, [&] { return queue_.empty() && !busy_; });
+    while (!idle_.wait_for(lk, std::chrono::seconds(1), [&] { return queue_.empty() && !busy_; })) {
+        if (!waiting) continue;
+        lk.unlock();
+        waiting();
+        lk.lock();
+    }
 }
 
 ConversationStore::Stats ConversationStore::stats() const {
@@ -1980,6 +1999,34 @@ bool ConversationStore::fits(uint64_t bytes) const {
     else if (room && full_said_.exchange(false))
         basalt::log::info("basalt serve", "conversation cache: %s has room again", dir_.c_str());
     return room;
+}
+
+ConversationsToStore conversation_cache_to_store(ConversationCache& cache, ConversationStore& store, int64_t shortest,
+                                                 const std::function<bool(const SavedConversation&)>& stored,
+                                                 const std::function<bool()>& admitted,
+                                                 const std::function<void()>& waiting) {
+    ConversationsToStore r;
+    r.admitted = admitted();
+    while (!r.admitted) {
+        auto image = cache.take_oldest([&](const SavedConversation& c) {
+            return (int64_t) c.live.ids.size() >= shortest && c.bytes() <= store.budget();
+        });
+        if (!image) break;
+        ++r.left;
+        r.bytes += image->bytes();
+        bool held = stored(*image);
+        if (!held) {   // in RAM already: no queue cap, and it is waited for
+            const size_t before = store.stats().written;
+            held = store.put(std::move(*image), std::numeric_limits<uint64_t>::max());
+            store.flush(waiting);
+            held = held && store.stats().written > before;
+            r.written += held;
+        }
+        image.reset();
+        r.admitted = admitted();
+        if (!held) break;
+    }
+    return r;
 }
 
 uint64_t conversation_store_hash_file(const std::string& path, uint64_t seed) {
