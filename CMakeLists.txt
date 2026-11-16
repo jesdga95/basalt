@@ -162,7 +162,7 @@ target_link_libraries(artifact INTERFACE platform warnings)
 # `model` is the registry and the adapter interface (shared code may use it). Each model is its own library under
 # src/models/<arch>/; `models` is the composition root that registers them. tools/check_model_layering.sh keeps
 # shared code from including src/models and models from including each other.
-add_library(model STATIC src/model/registry.cpp src/model/rope_flags.cpp src/model/route_flags.cpp src/model/start.cpp src/model/batch_check.cpp src/model/gpu_check.cpp src/model/multi_gpu.cpp src/model/stage_tuner.cpp src/model/peer_hooks.cpp src/model/split_hooks.cpp)
+add_library(model STATIC src/model/registry.cpp src/model/rope_flags.cpp src/model/route_flags.cpp src/model/start.cpp src/model/batch_check.cpp src/model/gpu_check.cpp src/model/multi_gpu.cpp src/model/stage_tuner.cpp src/model/peer_hooks.cpp src/model/split_hooks.cpp src/model/control_vectors.cpp)
 target_compile_definitions(model PRIVATE BASALT_KNOWN_MODELS="${_basalt_known}" BASALT_BUILT_MODELS="${_basalt_built}")
 target_include_directories(model PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(model PUBLIC artifact warnings)
@@ -209,7 +209,6 @@ add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwe
   src/models/qwen4exp/measure/gpu_modes.cpp
   src/models/qwen4exp/measure/dump_set.cpp
   src/models/qwen4exp/cli/options.cpp
-  src/models/qwen4exp/cli/control_vectors.cpp
   src/models/qwen4exp/cli/report.cpp
   src/models/qwen4exp/load/engine_run.cpp)
 target_include_directories(model_qwen4exp PRIVATE ${_gpu_include_directories} ${CMAKE_BINARY_DIR}/generated)
@@ -981,6 +980,7 @@ add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/route_tail_skip.cu
                         src/kernels/cuda/row_norm.cu
                         src/kernels/cuda/exl3_kernels.cu
+                        src/kernels/cuda/cvec.cu
                         src/ngram/ple_reader.cpp)
 # the dense stack's decode-window experts on tensor cores (the E2M1 codes convert with sm_120a instructions)
 add_library(kernels_tile STATIC src/kernels/cuda/moe_tile.cu src/kernels/cuda/head_topk.cu src/kernels/cuda/q8_mma.cu)
@@ -1938,6 +1938,12 @@ target_include_directories(red_control PRIVATE ${_gpu_include_directories} ${CMA
 target_link_libraries(red_control PRIVATE warnings ${_gpu_runtime_target})
 basalt_gpu_test(NAME red_control COMMAND red_control)
 set_tests_properties(red_control PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+# the control vector on the residual stream, both residual layouts, vs double and vs one rounding of the result
+# (GPU, synthetic, no model)
+add_executable(cvec_parity tests/kernels/cvec_parity.cpp)
+target_include_directories(cvec_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(cvec_parity PRIVATE kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME cvec_parity COMMAND cvec_parity)
 
 add_executable(bf16_gemv_parity tests/kernels/bf16_gemv_parity.cpp)
 target_include_directories(bf16_gemv_parity PRIVATE ${_gpu_include_directories})
@@ -2088,10 +2094,11 @@ if(BASALT_BUILD_BENCH)
   target_link_libraries(q4_attn_bench PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
   basalt_gpu_test(NAME q4_attn_bench COMMAND q4_attn_bench)
 endif()
-add_executable(cvec_parity tests/models/qwen4exp/kernels/cvec_parity.cpp)
-target_include_directories(cvec_parity PRIVATE ${_gpu_include_directories})
-target_link_libraries(cvec_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
-basalt_gpu_test(NAME cvec_parity COMMAND cvec_parity)
+# a loaded vector's write, off, vs the fused read that folds the same write (GPU, synthetic, no model).
+add_executable(cvec_fused_write_parity tests/models/qwen4exp/kernels/cvec_fused_write_parity.cpp)
+target_include_directories(cvec_fused_write_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(cvec_fused_write_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME cvec_fused_write_parity COMMAND cvec_fused_write_parity)
 
 # The per-hit and grouped expert kernels vs the reference ones, bitwise (GPU, synthetic, no model).
 # `--bench` adds timings on engine-like shapes.
