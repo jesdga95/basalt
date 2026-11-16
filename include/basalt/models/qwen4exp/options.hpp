@@ -45,6 +45,9 @@ struct Options : CommonOptions {
     bool mmap_experts = false;    ///< opt OUT of the resident arena, back to a file mapping
     int64_t ssd_expert_cache_mib = 0;      ///< --ssd-expert-cache-mib: cap mapped SSD-expert file pages (0 = off)
     int64_t ssd_expert_cache_headroom_mib = 0; ///< --ssd-expert-cache-headroom-mib: keep N MiB free besides that cache (0 = off)
+    /// --drop-expert-pages: an SSD expert's file pages leave the OS file cache once the engine stops using it, so the
+    /// cache cannot grow past what the engine counts; the next use re-reads them from the file.
+    bool drop_expert_pages = false;
     // bool ssd_expert_cache_given = false;   // --ssd-expert-cache-mib given: re-enabled with the resident default
     std::string shared_expert_arena; ///< optional file backing for the resident arena shared by processes
     bool resident_cpu_experts = false; ///< mmap-backed static-cache misses copied into ordinary RAM

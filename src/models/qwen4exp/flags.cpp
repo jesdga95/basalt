@@ -138,6 +138,7 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
         // o.ssd_expert_cache_given = true;   // disabled with the resident default in sources.cpp
     }
     else if (a == "--ssd-expert-cache-headroom-mib") o.ssd_expert_cache_headroom_mib = std::max<int64_t>(0, std::atoll(args.next("--ssd-expert-cache-headroom-mib")));
+    else if (a == "--drop-expert-pages") o.drop_expert_pages = true;
     else if (a == "--shared-expert-arena") o.shared_expert_arena = args.next("--shared-expert-arena");
     else if (a == "--resident-cpu-experts") o.resident_cpu_experts = o.resident_cpu_explicit = true;
     else if (a == "--resident-experts") {

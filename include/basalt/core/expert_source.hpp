@@ -402,6 +402,11 @@ public:
     /// off, with `blob()` unchanged on the hot path.  Only experts actually served from the file count - the RAM
     /// complement, homes/top-up and staged exchange buffers do not.
     void set_ssd_expert_cache(uint64_t budget_bytes, uint64_t headroom_bytes);
+    /// `--drop-expert-pages`: the pages of a blob the engine drops (an eviction, or `release`) leave the file cache
+    /// too (`POSIX_FADV_DONTNEED` after the `madvise`), so the OS can only keep what the engine still counts; the
+    /// next use re-reads them from the file.  With it off, a dropped blob's pages stay cached and the OS reclaims
+    /// them under pressure.  Works without `set_ssd_expert_cache`: `release` drops pages whether or not they are tracked.
+    void set_drop_expert_pages(bool on);
     /// Bytes of mapped-expert pages the cache currently accounts (the LRU's total).
     uint64_t ssd_expert_cache_bytes() const;
     /// Whole blobs dropped back to the file since `set_ssd_expert_cache` (or the last `close`).
@@ -537,6 +542,7 @@ private:
     std::vector<std::pair<std::list<SsdCacheNode>::iterator, uint32_t>> ssd_cache_map_;
     std::vector<uint8_t> ssd_cache_in_;
     std::atomic<int64_t> ssd_cache_evictions_{0};
+    bool drop_expert_pages_ = false;    // set before the first touch; read under ssd_cache_mu_
 };
 
 // ================================ THE RESIDENT ARENA ================================

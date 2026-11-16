@@ -1719,16 +1719,18 @@ bool shared_arena_range_hash(const ExpertFiles& files, const basalt::kernels::cp
 uint64_t FileExpertSource::release(int64_t layer, int64_t expert) {
     if (layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return 0;
     const uint64_t bytes = layer_blob_bytes_[(size_t) layer];
+    bool drop_pages = false;
     {
         std::lock_guard<std::mutex> g(ssd_cache_mu_);
         (void) drop_ssd_expert_locked(layer, expert, true);
+        drop_pages = drop_expert_pages_;
     }
     // drop pages for this blob range (safe even if not tracked as SSD-cached)
-    if (base_ != nullptr)
-        return basalt::platform::drop_mapped_view(base_, mapped_bytes_,
-                                                  layer_offsets_[(size_t) layer] + (uint64_t) expert * bytes, bytes)
-                   ? bytes : 0;
-    return 0;
+    if (base_ == nullptr) return 0;
+    const uint64_t off = layer_offsets_[(size_t) layer] + (uint64_t) expert * bytes;
+    const bool dropped = basalt::platform::drop_mapped_view(base_, mapped_bytes_, off, bytes);
+    if (drop_pages && fd_ >= 0) basalt::platform::advise_dontneed(fd_, file_off_ + off, bytes);
+    return dropped ? bytes : 0;
 }
 
 
@@ -1759,6 +1761,11 @@ uint64_t FileExpertSource::ssd_expert_cache_bytes() const {
     return ssd_cache_bytes_;
 }
 
+void FileExpertSource::set_drop_expert_pages(bool on) {
+    std::lock_guard<std::mutex> g(ssd_cache_mu_);
+    drop_expert_pages_ = on;
+}
+
 uint64_t FileExpertSource::drop_ssd_expert_locked(int64_t layer, int64_t expert, bool forget) {
     if (layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return 0;
     const size_t i = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
@@ -1778,9 +1785,9 @@ uint64_t FileExpertSource::drop_ssd_expert_locked(int64_t layer, int64_t expert,
     const uint64_t blob_bytes = layer_blob_bytes_[(size_t) layer];
     const uint64_t off = layer_offsets_[(size_t) layer] + (uint64_t) expert * blob_bytes;
     (void) basalt::platform::drop_mapped_view(base_, mapped_bytes_, off, blob_bytes);
-    // Disabled for now: unmapping only takes the pages out of this process, and the hint after it gives the clean
-    // pages back (16384/16384 resident before it, 0/16384 after, on ext4).
-    // if (fd_ >= 0) basalt::platform::advise_dontneed(fd_, file_off_ + off, blob_bytes);
+    // The hint after the unmap takes the clean pages out of the file cache too; the comment above records what it
+    // bought (16384/16384 resident before it, 0/16384 after, on ext4).
+    if (drop_expert_pages_ && fd_ >= 0) basalt::platform::advise_dontneed(fd_, file_off_ + off, blob_bytes);
     ssd_cache_evictions_.fetch_add(1, std::memory_order_relaxed);
     return bytes;
 }
