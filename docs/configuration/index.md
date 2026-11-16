@@ -270,18 +270,22 @@ Diagnostic flags: [diagnostics](diagnostics.md).
 
 ## Control vectors
 
-A GGUF control vector added to the residual stream. The server's `sampling.experimental_speed_projection` switches it for
-its requests: `false` runs them as the stock model, bit for bit. One engine has one switch, which every running slot shares.
-A split or a peer's prompt stage keeps it on every card: each stage applies the vector to the steered layers it reads.
+A GGUF control vector added to the residual stream, after each steered layer's output. Qwen3.8-Flash-Next and
+Qwen3.8-27B take these flags. A request switches it with `experimental_speed_projection`: `false` runs it as the
+stock model, bit for bit. One engine has one switch, which every running slot shares. A split or a peer's prompt
+stage keeps it on every card: each stage applies the vector to the steered layers it reads.
+
+A vector is model-specific: it holds one direction of the model's width per layer, so a Flash-Next vector is refused
+by a 27B run, and the other way round.
 
 <!-- flag rows: server engine -->
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
-| `control-vector` | entry or engine | file | off | Flash-Next only. A vector at scale 1. |
-| `control-vector-scaled` | entry or engine | `FILE:SCALE[,...]` | off | Flash-Next only. Vectors with their scales. |
-| `control-vector-layer-range` | entry or engine | `A B` | 1 to last layer | Flash-Next only. Layers it applies to, inclusive. |
-| `cvec-mode` | entry or engine | `add`, `project` | `add` | Flash-Next only. `add`: h += s v. `project`: h -= s (h.v) v. |
-| `cvec-dir` | entry or engine | `per-layer`, `single:L` | `per-layer` | Flash-Next only. Each layer's own direction, or layer L's everywhere. |
+| `control-vector` | entry or engine | file | off | A vector at scale 1. |
+| `control-vector-scaled` | entry or engine | `FILE:SCALE[,...]` | off | Vectors with their scales. |
+| `control-vector-layer-range` | entry or engine | `A B` | 1 to last layer | Layers it applies to, inclusive. |
+| `cvec-mode` | entry or engine | `add`, `project` | `add` | `add`: h += s v. `project`: h -= s (h.v) v. |
+| `cvec-dir` | entry or engine | `per-layer`, `single:L` | `per-layer` | Each layer's own direction, or layer L's everywhere. |
 
 ## Thinking in Responses output
 
