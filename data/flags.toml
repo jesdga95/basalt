@@ -266,13 +266,13 @@ mtp-max-t.doc = {type = "integer", default = "0 (= `spec`)", text = "Flash-Next 
 control-vector-scaled.flag = {value = "FILE:SCALE[,...]", type = "custom", models = ["qwen4exp"]}
 control-vector-scaled.help = "a control vector GGUF on the residual stream (llama.cpp's\nformat; --control-vector FILE = scale 1).  --serve: requests switch it (cvec=0|1)"
 control-vector-scaled.doc = {type = "`FILE:SCALE[,...]`", default = "off", text = "Flash-Next only. Vectors with their scales."}
-control-vector.flag = {value = "FILE", type = "string", models = ["qwen4exp"]}
+control-vector.flag = {value = "FILE", type = "custom", models = ["qwen4exp"]}
 control-vector.help_in = "control-vector-scaled"
 control-vector.doc = {type = "file", default = "off", text = "Flash-Next only. A vector at scale 1."}
 control-vector-layer-range.flag = {value = "A B", form = "two", parts = ["start", "end"], type = "custom", models = ["qwen4exp"]}
 control-vector-layer-range.help = "the layers it follows (inclusive; default 1 .. the last)"
 control-vector-layer-range.doc = {type = "`A B`", default = "1 to last layer", text = "Flash-Next only. Layers it applies to, inclusive."}
-cvec-mode.flag = {value = "add|project", type = "choice", choices = ["project", "add"], default = "add", error = "--cvec-mode: add or project, got '{value}'", models = ["qwen4exp"]}
+cvec-mode.flag = {value = "add|project", type = "custom", default = "add", models = ["qwen4exp"]}
 cvec-mode.help = "h += s v (default) or h -= s (h.v) v with v unit"
 cvec-mode.doc = {type = "`add`, `project`", default = "`add`", text = "Flash-Next only. `add`: h += s v. `project`: h -= s (h.v) v."}
 cvec-dir.flag = {value = "per-layer|single:L", type = "custom", default = "per-layer", models = ["qwen4exp"]}

@@ -181,7 +181,7 @@
     "control-vector-scaled": {"type": ["string", "number"], "description": "Flash-Next only. Vectors with their scales."},
     "control-vector": {"type": ["string", "number"], "description": "Flash-Next only. A vector at scale 1."},
     "control-vector-layer-range": {"type": "array", "items": {"type": ["string", "number"]}, "minItems": 2, "maxItems": 2, "description": "Flash-Next only. Layers it applies to, inclusive."},
-    "cvec-mode": {"enum": ["project", "add"], "description": "Flash-Next only. `add`: h += s v. `project`: h -= s (h.v) v."},
+    "cvec-mode": {"type": ["string", "number"], "description": "Flash-Next only. `add`: h += s v. `project`: h -= s (h.v) v."},
     "cvec-dir": {"type": ["string", "number"], "description": "Flash-Next only. Each layer's own direction, or layer L's everywhere."},
     "prefill": {"type": ["string", "number"], "description": "Flash-Next only. Prompt chunk size."},
     "no-pool": {"type": "boolean", "description": "Skip the CPU expert pool: the GPU-only floor."},

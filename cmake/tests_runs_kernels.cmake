@@ -626,6 +626,12 @@ target_include_directories(red_control PRIVATE ${_gpu_include_directories} ${CMA
 target_link_libraries(red_control PRIVATE warnings ${_gpu_runtime_target})
 basalt_gpu_test(NAME red_control COMMAND red_control)
 set_tests_properties(red_control PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+# the control vector on the residual stream, both residual layouts, vs double and vs one rounding of the result
+# (GPU, synthetic, no model)
+add_executable(cvec_parity tests/kernels/cvec_parity.cpp)
+target_include_directories(cvec_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(cvec_parity PRIVATE kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME cvec_parity COMMAND cvec_parity)
 
 add_executable(bf16_gemv_parity tests/kernels/bf16_gemv_parity.cpp)
 target_include_directories(bf16_gemv_parity PRIVATE ${_gpu_include_directories})
@@ -785,10 +791,11 @@ add_executable(kv_nvfp4_parity tests/models/qwen4exp/kernels/kv_nvfp4_parity.cpp
 target_include_directories(kv_nvfp4_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(kv_nvfp4_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME kv_nvfp4_parity COMMAND kv_nvfp4_parity)
-add_executable(cvec_parity tests/models/qwen4exp/kernels/cvec_parity.cpp)
-target_include_directories(cvec_parity PRIVATE ${_gpu_include_directories})
-target_link_libraries(cvec_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
-basalt_gpu_test(NAME cvec_parity COMMAND cvec_parity)
+# a loaded vector's write, off, vs the fused read that folds the same write (GPU, synthetic, no model).
+add_executable(cvec_fused_write_parity tests/models/qwen4exp/kernels/cvec_fused_write_parity.cpp)
+target_include_directories(cvec_fused_write_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(cvec_fused_write_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME cvec_fused_write_parity COMMAND cvec_fused_write_parity)
 
 # The per-hit and grouped expert kernels vs the reference ones, bitwise (GPU, synthetic, no model).
 # `--bench` adds timings on engine-like shapes.

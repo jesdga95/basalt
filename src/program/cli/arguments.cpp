@@ -7,6 +7,7 @@
 #include "basalt/core/start_refusal.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/adapter.hpp"
+#include "basalt/model/control_vectors.hpp"
 #include "basalt/model/flag_table.hpp"
 #include "basalt/model/flags.hpp"
 #include "basalt/model/route_flags.hpp"
@@ -306,6 +307,16 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     case Flag::route_prior: {
         int code = 0;
         model::read_route_flag(row.id, args, o.route, code);
+        if (code != 0) return code;
+        break;
+    }
+    case Flag::control_vector:
+    case Flag::control_vector_scaled:
+    case Flag::control_vector_layer_range:
+    case Flag::cvec_mode:
+    case Flag::cvec_dir: {
+        int code = 0;
+        model::parse_cvec_flag(word, args, o.cvec, code);
         if (code != 0) return code;
         break;
     }
