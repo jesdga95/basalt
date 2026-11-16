@@ -13,7 +13,6 @@
 #include "tier_rank.hpp"
 #include "basalt/models/qwen4exp/options.hpp"
 #include "basalt/program/community_row.hpp"
-#include "basalt/kernels/cvec.hpp"
 #include "basalt/core/logit_bias.hpp"
 #include "basalt/core/window_parts.hpp"
 #include "basalt/program/grammar/guard.hpp"
