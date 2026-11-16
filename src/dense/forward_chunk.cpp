@@ -62,6 +62,9 @@ void chunk_layers(Model& m, SessionState& st, int T, int64_t pos, int l0, int l1
         }
         if (unread) break;
         chunk_ffn(m, L, T, s);
+        // a control vector (the speed projection): the layer's output is in the rows, and everything that reads them
+        // next - a drafter's features, the next layer, the other card's landing buffer - reads the steered residual
+        if (kernels::cvec().covers(il)) kernels::cvec_apply_bf16(residual(m.cs), il, T, g.n_embd, s);
         if (taps && next_target < taps->target_layers.size() && taps->target_layers[next_target] == il)
             chunk_tap(m, st, T, *taps, next_target++);
     }
