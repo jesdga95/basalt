@@ -166,6 +166,7 @@ namespace, supply its `namespace` alongside its `name`. The server offers only t
 | `ple-inflight` | engine | integer, at least 1 | 256 | Qwen4-35B-A3B. Outstanding SSD reads of the n-gram table with `ple-io direct`. |
 | `expert-cache` | engine | `auto` or a count | `auto` | Expert blobs kept in VRAM. `auto` takes what fits after weights, session and reserve. A count is honoured exactly or the start is refused with a one-line message (what fits, the free VRAM, the reserve); it is never trimmed. |
 | `ram-reserve-mib` | engine | MiB | 2048 | RAM left free for the rest of the system. The expert tiers take what is above it after the engine's own host buffers, and the serving RAM guard holds it. `0` keeps nothing and turns the guard off. [memory floors](../running.md#memory-floors) |
+| `ram-admit-wait-s` | engine | seconds | 30 | How long a request that arrives below the RAM guard's floor waits for RAM to come back. `0` starts it at once. |
 | `adapt-every` | engine | windows | 1 on a server, 4 with `gpu-mode split` (`0` = off) | Flash-Next only. An adaptive round every N windows. [adaptive](adaptive.md) |
 | `adapt-swaps` | engine | integer | 96 (`0` = off) | Flash-Next only. Most experts one round swaps into the main GPU. [adaptive](adaptive.md) |
 | `peer-adapt-swaps` | engine | integer | `adapt-swaps` | Flash-Next only. Most experts one round swaps into the peer card. |
@@ -229,6 +230,7 @@ Unless `relaxed-drafting` is on, output is exactly plain decoding's.
 | `conversation-cache-prefault-mib` | engine | MiB | 0 (off) | Optional background preparation of host buffers for Qwen4 conversation parking. The ready and in-flight buffers share the RAM cache budget when enabled. |
 | `conversation-cache-slots` | engine | integer | 4 | Most parked conversations, not counting the idle slots' own. |
 | `conversation-cache-min-free-mib` | engine | MiB | 2560 | Physical RAM kept free when parking. |
+| `conversation-cache-stale-tokens` | engine | tokens | 0 | How much of the newest tail a stored conversation may omit: 0 stores the live end whole, and any growth writes it again. Raise it to write less on a slow volume. |
 | `conversation-cache-min-tokens` | engine | tokens | 0 | Park only conversations of at least this many tokens. |
 | `conversation-cache-eviction` | engine | `lru` or `value` | `lru` | Which parked conversation leaves the RAM cache first under pressure: the oldest, or the one whose reuse saves the least prompt reading per MiB kept. |
 | `conversation-cache-disk-mib` | engine | MiB | 0 (off) | Disk budget for parked conversations. [running](../running.md#conversations-on-disk---conversation-cache-disk-mib) |

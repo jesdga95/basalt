@@ -175,9 +175,15 @@ conversation-cache-slots.doc = {type = "integer", default = "4", text = "Most pa
 conversation-cache-min-free-mib.flag = {value = "N", type = "count", limit = "mib", default = 2560}
 conversation-cache-min-free-mib.help = "--serve: physical RAM floor when parking (default {default})"
 conversation-cache-min-free-mib.doc = {type = "MiB", default = "2560", text = "Physical RAM kept free when parking."}
+conversation-cache-stale-tokens.flag = {value = "N", type = "count", limit = "i32", default = 0}
+conversation-cache-stale-tokens.help = "--serve: how far a stored copy may trail the chain's deepest checkpoint and\nstill count as current, in tokens (default {default} = any growth writes it again)"
+conversation-cache-stale-tokens.doc = {type = "tokens", default = "0", text = "How much of the newest tail a stored conversation may omit: 0 stores the live end whole, and any growth writes it again. Raise it to write less on a slow volume."}
 ram-reserve-mib.flag = {value = "N", type = "count", limit = "mib", default = 2048}
 ram-reserve-mib.help = "RAM left free for the rest of the system (default {default}); the expert tiers leave\nit and the --serve RAM guard holds it (0 = keep nothing, guard off)"
 ram-reserve-mib.doc = {type = "MiB", default = "2048", text = "RAM left free for the rest of the system. The expert tiers take what is above it after the engine's own host buffers, and the serving RAM guard holds it. `0` keeps nothing and turns the guard off. [memory floors](../running.md#memory-floors)"}
+ram-admit-wait-s.flag = {value = "N", type = "count", limit = "i32", default = 30}
+ram-admit-wait-s.help = "--serve: how long a request that arrives below the RAM guard's floor waits for RAM to\nreturn (default {default} s; 0 starts it at once)"
+ram-admit-wait-s.doc = {type = "seconds", default = "30", text = "How long a request that arrives below the RAM guard's floor waits for RAM to come back. `0` starts it at once."}
 conversation-cache-min-tokens.flag = {value = "N", type = "count", limit = "i32", default = 0}
 conversation-cache-min-tokens.help = "--serve: park only conversations of at least N tokens (default {default} = park every one)"
 conversation-cache-min-tokens.doc = {type = "tokens", default = "0", text = "Park only conversations of at least this many tokens."}

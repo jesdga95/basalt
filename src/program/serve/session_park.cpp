@@ -14,7 +14,7 @@ size_t SessionRuntime::spill_to_disk(bool at_exit, size_t limit) {
             disk.flush();   // each alone in the writer's queue, so none is lost to the ones ahead of it
             if (disk.put(std::move(s), disk_queue_cap())) ++written;
         }
-    const uint64_t floor = std::max<uint64_t>((uint64_t) o.conversation_cache_min_free_mib << 20, disk_floor);
+    const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib << 20;
     const auto spill = [&](const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs, const std::vector<ConvCheckpoint>& cks, bool cvec) {
         if (at_exit) disk.flush();   // one image in RAM at a time
         const int64_t positions = (int64_t) ids.size();
@@ -24,7 +24,7 @@ size_t SessionRuntime::spill_to_disk(bool at_exit, size_t limit) {
         if (session().streams_cells() && !capture_admit(snapshot, floor)) {
             const auto t0 = Clock::now();
             std::string se;
-            if (!write_streamed(ids, imgs, cks, cvec, std::max<uint64_t>(guard_floor, basalt::platform::ram_reserve()), "disk write", se)) return;
+            if (!write_streamed(ids, imgs, cks, cvec, floor, "disk write", se)) return;
             // between requests the caller goes on while one was written: only what it will not find to write again
             if (at_exit || disk_has(ids, imgs, cks, cvec)) ++written;
             if (!at_exit)
@@ -35,7 +35,7 @@ size_t SessionRuntime::spill_to_disk(bool at_exit, size_t limit) {
         }
         if (!disk.fits(snapshot, disk_queue_cap())) return;   // no copy the writer drops
         if (!disk.takes(snapshot, disk_queue_cap())) return;   // nor one its queue refuses now (the next idle spell asks again)
-        if (!admit_parking(snapshot, floor, "disk write", ids.size(), snapshot)) return;
+        if (!admit_parking(snapshot, floor, "disk write", ids.size(), snapshot, /*shed=*/false, /*leaves_ram=*/true)) return;
         basalt::core::SavedConversation image;
         std::string se;
         if (!capture(image, ids, imgs, cks, cvec, se)) {
@@ -111,8 +111,8 @@ bool SessionRuntime::park_idle_slot(int b) {
     const size_t warm_credit = has_conv ? park_warm_credit(positions, active_slot()) : 0;
     const size_t cell_est = has_conv ? (session().running_bytes() + session().cells_bytes(positions) +
                             ids.size() * sizeof(int32_t) + imgs.size() * sizeof(ImgKey)) : 0;
-    const uint64_t floor = std::max({(uint64_t) o.conversation_cache_min_free_mib << 20,
-                                     disk.enabled() ? disk_floor : 0, basalt::platform::ram_reserve()});
+    const uint64_t floor = std::max<uint64_t>((uint64_t) o.conversation_cache_min_free_mib << 20,
+                                              basalt::platform::ram_reserve());
     const bool keep = has_conv && (o.conversation_cache_min_tokens <= 0 || positions >= o.conversation_cache_min_tokens);
     bool to_ram = keep && conversations->enabled() && capture_admit(
         cell_est - std::min(cell_est, warm_credit) + park_prefault_inflight_bytes(), floor);
