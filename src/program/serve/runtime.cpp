@@ -40,7 +40,7 @@ void Runtime::run_park_prefault() {
         park_prefault_disabled_.store(true);
         return;
     }
-    const uint64_t floor = std::max(untiered_park_floor(), disk.enabled() ? disk_floor : 0);
+    const uint64_t floor = untiered_park_floor();
     bool logged = false;
     for (;;) {
         const uint64_t wake = park_prefault_wake_.load();
@@ -235,7 +235,6 @@ void Runtime::start_guard() {
     basalt::platform::stop_memory_watchdog();
     guard_floor = basalt::platform::ram_reserve();
     if (guard_floor > 0) basalt::platform::start_ram_guard(guard_floor);
-    disk_floor = guard_floor + (1ull << 30);
     // what a stop's error compares against, to tell the engine's own growth from other programs'
     ready_avail = basalt::platform::available_memory();
     ready_rss = (uint64_t) basalt::platform::process_memory().rss_mib << 20;
@@ -613,15 +612,15 @@ int Runtime::run_requests() {
 // Whether the disk tier needs no new copy of a conversation: it is short (below the disk's minimum, which
 // --conversation-cache-disk-min-tokens sets, or below --conversation-cache-min-tokens when that is higher),
 // or a stored prefix of it reaches within
-// kDiskStaleTokens of the chain's deepest checkpoint (the point its next turn goes on from; a restore
-// from that copy reads the rest again).  Each turn of a growing conversation is not written again in full.
+// --conversation-cache-stale-tokens of the chain's deepest checkpoint (the point its next turn goes on from; a
+// restore from that copy reads the rest again).  At 0, the stored copy is the chain's end.
 bool Runtime::disk_has(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs, const std::vector<ConvCheckpoint>& cks, bool cvec) {
     if ((int64_t) ids.size() < std::max<int64_t>(disk_min_floor(), o.conversation_cache_min_tokens)) return true;
     int64_t deepest = 0;
     for (const ConvCheckpoint& c : cks) deepest = std::max<int64_t>(deepest, (int64_t) c.ids.size());
     if (deepest <= 0) deepest = (int64_t) ids.size();
     const auto m = disk.best(ids.data(), ids.size(), imgs, cvec);
-    return m.tokens > 0 && m.tokens + kDiskStaleTokens >= deepest;
+    return m.tokens > 0 && m.tokens + o.conversation_cache_stale_tokens >= deepest;
 }
 
 int Runtime::shutdown() {

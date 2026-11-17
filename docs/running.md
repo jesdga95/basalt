@@ -214,6 +214,11 @@ first: the K/V kept for the next park is dropped, the queued images are written,
 parked first, until there is room. Of those, one at most is written to disk for the step; the others leave only when the disk tier holds
 them already. A step that still finds no room is refused.
 
+A stored copy keeps the chain as it was, replies included; it counts as current when it reaches the chain's deepest checkpoint, and any
+growth writes the conversation again, so a switch back re-reads only what the copy lacks. `--conversation-cache-stale-tokens N` lets a
+copy omit up to N tokens of the newest tail for less writing on a slow volume (0, the default, omits none; the shared cell files make a
+rewrite mostly the delta).
+
 ## Sleep: `--idle-sleep`
 
 After the given seconds without requests, the engine frees its VRAM (the driver moves the GPU state to host memory). The process and its
@@ -282,12 +287,16 @@ Basalt refuses settings that would leave the machine without memory, and never s
   tiers also leave the OS file cache they are read through a floor: one prompt chunk's file reads and two layers' share of
   those experts, at least 4 GiB, and never more than the RAM the experts are short of. Programs left idle beside a small reserve may be swapped out.
 - While serving, the RAM guard holds the reserve: below it, it parks conversations to disk or drops them. A request waits up to 30 s
-  for RAM to return; when it stays low through a whole wait, the next requests start without waiting until it is back above
-  the reserve. A running request stops with an error only when RAM is critical (under 1 GiB free, or half the reserve when smaller,
-  or below the reserve under memory pressure). `--ram-reserve-mib 0` turns the guard off.
+  for RAM to return (`--ram-admit-wait-s N`; 0 starts it at once, when the shortfall is another program's). When it stays
+  low through a whole wait, the next requests start without waiting until it is back above the reserve. A running request
+  stops with an error only when RAM is critical (under 1 GiB free, or half the reserve when smaller, or below the reserve
+  under memory pressure). `--ram-reserve-mib 0` turns the guard off.
 - Experts on the SSD give one warning, the same for every model: `N experts on SSD (X GiB) · free X GiB RAM`. The console
   repeats it and the stats page adds an SSD tier and turns its Experts heading amber.
-- The disk tier keeps its floor a GiB above the reserve.
+- Parking a conversation to disk, or reading one back, keeps `--conversation-cache-min-free-mib` free: the copy is
+  written out and freed, so it does not have to fit under the reserve, and a low RAM guard does not hold it back - that
+  write is what relieves the guard. A conversation held in RAM is kept only when it fits above the reserve and the
+  guard reads its level as ok.
 - `--resident-budget-gib` that would leave less than the floor is refused with the largest safe value.
 - The automatic RAM copy leaves the adaptive swaps' free places room beside the experts, so they need no setting of
   their own. An explicit `--resident-budget-gib` within the places' own size of the RAM room gives back the coldest

@@ -64,6 +64,9 @@ class ConversationStore {
 public:
     /// Cells behind one pooled row of a K/V layer's index (before open).
     void set_row_cells(int64_t cells) { row_cells_ = cells > 0 ? cells : 1; }
+    /// Tokens of the newest tail (a reply past the last checkpoint) a written copy may omit; 0 writes the live end as
+    /// it is (--conversation-cache-stale-tokens).
+    void set_live_slack(int64_t tokens) { live_slack_ = tokens > 0 ? tokens : 0; }
     struct Match {
         size_t index = 0;
         int64_t tokens = 0;
@@ -216,6 +219,7 @@ private:
     std::vector<std::unique_ptr<ConversationStoreBuffer>> read_bufs_;   ///< the loads' aligned read buffers, kept
     std::thread thread_;
     int64_t row_cells_ = 1;
+    int64_t live_slack_ = 4096;   // a live end this far past the last checkpoint is stored as of it
 };
 
 /// What conversation_cache_to_store moved: the conversations that left the cache and their bytes, those of them it
