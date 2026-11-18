@@ -145,7 +145,7 @@ and the expert tiers across both cards.
 ## An older peer card
 
 Two older architectures can be built for the peer's kernels, each beside an sm_120 main card: sm_89 (Ada) with the
-`-DPEER_ADA=ON` build flag and sm_86 (Ampere) with `-DPEER_AMPERE=ON` (both off by default to keep build times down). Without it, or for any other pre-Blackwell card, the card is refused at the start.
+`-DPEER_ADA=ON` build flag and sm_86 or sm_80 (Ampere) with `-DPEER_AMPERE=ON` (both off by default to keep build times down). Without it, or for any other pre-Blackwell card, the card is refused at the start.
 What such a peer does:
 
 - It holds experts and computes their rows with the standard-CUDA kernels (Q8_1/Q2_0, NVFP4 and the GGUF i-quant rows, dp4a
