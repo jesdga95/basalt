@@ -341,7 +341,7 @@ public:
                 }
                 image.checkpoints = std::move(cks);
                 bytes = image.bytes();
-                conversations->put_slot(std::move(image), std::max<size_t>(bs.size(), 1));
+                conversations->put_slot(std::move(image), std::max<size_t>(bs.size(), 1), b);
                 for (auto& sc : conversations->take_spilled())
                     if (!disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.cvec)) disk.put(std::move(sc), kDiskQueueCap);
             } catch (const std::bad_alloc&) {
@@ -642,7 +642,7 @@ public:
             if (capture(image, ids, imgs, {}, cvec, e)) {
                 image.checkpoints = std::move(cks);
                 bytes = image.bytes();
-                conversations->put_slot(std::move(image), bs.size());
+                conversations->put_slot(std::move(image), bs.size(), b);
                 for (auto& sc : conversations->take_spilled())
                     if (!disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.cvec)) disk.put(std::move(sc), kDiskQueueCap);
             } else {
