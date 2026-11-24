@@ -94,7 +94,34 @@ class SharingTheGpu(unittest.TestCase):
     def test_unload_refused_while_a_request_runs(self):
         with self.svc.fifo:
             self.assertEqual(self.svc.unload(), "busy")
+            code, body = self.req("/models/unload", {"model": "basalt"})
+            self.assertEqual((code, body["error"]["code"]), (409, 409))
         self.assertTrue(self.engine.alive())
+
+    def test_models_unload_and_load(self):
+        # llama-server's routes: success also when the model is already so; the load is answered before it ends
+        for _ in range(2):
+            self.assertEqual(self.req("/models/unload", {"model": "basalt"}), (200, {"success": True}))
+            self.assertFalse(self.engine.alive())
+        self.assertEqual(self.req("/models/load", {"model": "basalt"}), (200, {"success": True}))
+        end = time.time() + 10
+        while not self.engine.alive() and time.time() < end:
+            time.sleep(0.01)
+        self.assertEqual(self.req("/v1/models")[1]["data"][0]["status"]["value"], "loaded")
+        self.assertEqual(self.req("/models/load", {"model": "basalt"}), (200, {"success": True}))
+        self.assertEqual(self.engine.starts, 1)
+        self.assertEqual(self.req("/models/load", {"model": "other"})[0], 404)
+
+    def test_models_unload_of_an_engine_that_cannot_unload(self):
+        tok = ByteTokenizer()
+        svc = Service(MockEngine(tok, "ok"), tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
+        httpd = serve(svc, port=0)
+        try:
+            self.base = f"http://127.0.0.1:{httpd.server_address[1]}"
+            self.assertEqual(self.req("/models/unload", {"model": "basalt"})[0], 400)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
 
     def test_idle_unload(self):
         self.svc.idle_unload_s = 1

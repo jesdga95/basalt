@@ -30,6 +30,7 @@ from serve.util.console import tagged
 from serve.util.ui_state import stream_state
 from serve.handler_body import HTTP_HEAD_S, BadBody, _json_object, body_reading
 from serve.handler_chat import ChatRoutes, json_bytes
+from serve.handler_llama import CORS_PATHS, TOOLS_DISABLED, llama_routes
 from serve.handler_pages import CONFIG_ROUTES, CONTROL_BODY_MAX, page_routes
 from serve.handler_raw import RawRoutes, stream_request
 from serve.handler_server import Server, _server, listen_socket, serve_http
@@ -50,7 +51,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
     router = target if isinstance(target, Router) else Router([target])
     shared = router.shared                                  # the settings every model shares
 
-    class Handler(ChatRoutes, RawRoutes, page_routes(router, shared), body_reading(shared), BaseHTTPRequestHandler):
+    class Handler(ChatRoutes, RawRoutes, page_routes(router, shared), llama_routes(router, shared), body_reading(shared), BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.0"                       # SSE ends by closing the connection
         timeout = HTTP_BODY_S                               # StreamRequestHandler.setup puts it on the connection:
         # every header, body read and write carries the deadline, so no half-open client holds a thread forever
@@ -275,8 +276,9 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             return surface == "api" and page_origin(origin, self.headers.get("Host"), shared.host_names, web_port)
 
         def _cors(self):
-            """CORS headers, only for /v1/* and a listed origin or, with split ports, the server's own page."""
-            if not self.path.split("?")[0].startswith("/v1/"):
+            """CORS headers, only for /v1/*, llama.cpp's CORS_PATHS and a listed origin or, with split ports, the server's own page."""
+            path = self.path.split("?")[0]
+            if not (path.startswith("/v1/") or path.rstrip("/") in CORS_PATHS):
                 return
             origin = (self.headers.get("Origin") or "").rstrip("/")
             if "*" in shared.cors_origins:
@@ -287,7 +289,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             else:
                 return
             self.send_header("Access-Control-Allow-Origin", allow)
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
             # echo the requested headers: "*" does not cover Authorization
             asked = (self.headers.get("Access-Control-Request-Headers") or "").strip()
             if not asked or len(asked) > 4096 or not _CORS_HEADER_RE.fullmatch(asked):
@@ -500,6 +502,9 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                     models = router.models()
                     # "data" is the OpenAI list shape; "models" is what newer Codex builds decode
                     self._json(200, {"object": "list", "data": models, "models": models})
+            elif path == "/models/sse":                          # before /models/{id}: no model is named "sse"
+                if self._authorized():
+                    self._model_feed()
             elif path.startswith("/v1/models/") or path.startswith("/models/"):
                 if self._authorized():
                     self._one_model(path.split("/models/", 1)[1])
@@ -515,6 +520,9 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             elif path in POST_ONLY_PATHS:
                 self._json(405, {"error": {"type": "invalid_request_error",
                                            "message": f"{path} answers a POST, not a GET"}}, headers={"Allow": "POST"})
+            elif path == "/tools":
+                if self._authorized():
+                    self._json(403, TOOLS_DISABLED)
             else:
                 family = unimplemented_family(path)           # a GET on an unserved family, like the POSTs beside it
                 if family is None:
@@ -536,6 +544,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             # own page and JSON only before reading any body: a form POST from any site must not control the server
             own_what = OWN_PAGE_ROUTES.get(path)
             if own_what is not None and not self._own_page(own_what):
+                return
+            if path in ("/models/load", "/models/unload") and not self._control_origin():
                 return
             if path in ("/unload", "/load", "/api/monitor/clear") and not self._control_body():
                 return
@@ -567,11 +577,15 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                     self._end_request()
                 return
             try:
-                body_limit = CONTROL_BODY_MAX if own_what is not None else None
+                control = own_what is not None or path in ("/models/load", "/models/unload")
                 if path == "/v1/completions/stream":
                     req, stream_lines = stream_request(self)     # the first NDJSON line; the rest streams in
                 else:
-                    req, stream_lines = _json_object(self._body(body_limit) or b"{}"), None
+                    body = self._body(CONTROL_BODY_MAX if control else None)
+                    if path == "/tools":                     # any body: no tool is run
+                        self._json(403, TOOLS_DISABLED)
+                        return
+                    req, stream_lines = _json_object(body or b"{}"), None
                 if path in ("/api/salty/propose", "/api/salty/save"):
                     return self._salty_change(path, req)
                 if path in CONFIG_ROUTES:
@@ -615,7 +629,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                     self._json(404, responses_error_body("this server keeps no responses (stateless); send the "
                                                          "whole conversation to POST /v1/responses", code="not_found"))
                     return
-                if path in ("/v1/load", "/v1/unload", "/models/load", "/models/unload"):
+                if path in ("/v1/load", "/v1/unload"):
                     if req.get("model") is not None:
                         router.await_model(req["model"])
                     target = router.shown() if req.get("model") is None else router.service_for(req["model"])
@@ -623,7 +637,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                         self._json(404, {"error": {"message": "model not found"}})
                         return
                     self.svc = target = base_of(target)
-                    if path in ("/v1/unload", "/models/unload"):
+                    if path == "/v1/unload":
                         result = router.unload(target)
                         if result == "busy":
                             raise ModelBusy("a request is running or queued")
@@ -697,6 +711,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                         shown.totals_since = time.time()
                         shown._save_totals()
                     self._json(200, {"status": "reset", "previous": str(prev) if prev else None})
+                    return
+                if self._llama_post(path, req):
                     return
                 if path == "/v1/answer_now":
                     rid = req.get("request_id")
@@ -835,6 +851,14 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 pass
             finally:
                 self._end_request()
+
+        def do_DELETE(self):
+            path = request_path(self.path)
+            if not _serves(path, surface):
+                return self._json(404, {"error": {"message": "not found"}})
+            if not self._authorized():
+                return
+            self._llama_delete(path)
 
         def _end_request(self) -> None:
             if getattr(self, "svc", None) is not None:

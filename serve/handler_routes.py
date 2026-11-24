@@ -48,8 +48,6 @@ OWN_PAGE_ROUTES = {
     "/load": "the model can be loaded or unloaded",
     "/v1/load": "the model can be loaded or unloaded",
     "/v1/unload": "the model can be loaded or unloaded",
-    "/models/load": "the model can be loaded or unloaded",
-    "/models/unload": "the model can be loaded or unloaded",
     "/api/pricing": "pricing can be changed",
     "/api/totals-reset": "totals can be reset",
     "/v1/vram": "the VRAM reserve can be changed",
@@ -78,14 +76,15 @@ V1_V1_ALIASES = {"/v1/v1/messages": "/v1/messages", "/v1/v1/messages/count_token
 # The page and its own data: with --web-port split from --port, these routes live on the web listener and the API
 # listener answers 404 for them (a client with the key through a tunnel must not open the monitor), while the web
 # listener answers 404 for the client APIs. The model controls (/load, /v1/load, /sleep, /wake, ...) belong to the
-# page: they stay on the web listener, and the page reaches the client APIs on the API origin it is given. The health
-# checks answer on both: a proxy in front of the API reads them as much as a watcher of the page does.
+# page: they stay on the web listener, and the page reaches the client APIs on the API origin it is given. llama.cpp's
+# /models/load and /models/unload are its chat app's API, beside /props and /models/sse, so they answer on the API one.
+# The health checks answer on both: a proxy in front of the API reads them as much as a watcher of the page does.
 WEB_PATHS = frozenset({
     "", "/api-monitor", "/status",
     "/api/state/stream", "/api/logs", "/api/logs/stream", "/api/monitor", "/api/monitor/clear",
     "/api/pricing", "/api/totals-reset", "/api/docs/search", "/api/docs/read", "/api/salty/config",
     "/api/salty/propose", "/api/salty/save", *CONFIG_ROUTES,
-    "/load", "/unload", "/sleep", "/wake", "/pause", "/models/load", "/models/unload",
+    "/load", "/unload", "/sleep", "/wake", "/pause",
     "/v1/load", "/v1/unload", "/v1/vram", "/v1/trace", "/v1/cache/clear",
 })
 WEB_PREFIXES = ("/web/", "/fonts/")

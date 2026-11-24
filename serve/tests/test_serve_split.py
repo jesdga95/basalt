@@ -244,6 +244,26 @@ class SplitListeners(unittest.TestCase):
         self.assertNotEqual(code, 404)
         self.assertEqual(_request(self.api_port, "/api/totals-reset", "k3y", "POST", {}, origin)[0], 404)
 
+    def test_the_config_and_salty_routes_stay_on_the_web_port(self):
+        # they read and change the config file: a client with the key through a tunnel must not reach them, even
+        # with an Origin that names the API's own address
+        self._start("k3y")
+        for path in ("/api/salty/propose", "/api/salty/save", "/api/config/read", "/api/config/check",
+                     "/api/config/merge", "/api/config/save"):
+            web = _request(self.web_port, path, "k3y", "POST", {}, f"http://127.0.0.1:{self.web_port}")[0]
+            self.assertNotEqual(web, 404, path)
+            api = _request(self.api_port, path, "k3y", "POST", {}, f"http://127.0.0.1:{self.api_port}")[0]
+            self.assertEqual(api, 404, path)
+
+    def test_llama_cpp_s_chat_app_routes_stay_on_the_api_port(self):
+        # the app calls /props, /models/load, /tools and /v1 on one address: all of them are the API's
+        self._start("k3y")
+        for method, path, body in (("GET", "/props", None), ("POST", "/models/load", {"model": "basalt"}),
+                                   ("POST", "/models/unload", {"model": "basalt"}),
+                                   ("GET", "/tools", None), ("DELETE", "/v1/stream?conv_id=x", None)):
+            self.assertNotEqual(_request(self.api_port, path, "k3y", method, body)[0], 404, path)
+            self.assertEqual(_request(self.web_port, path, "k3y", method, body)[0], 404, path)
+
     def test_one_socket_serves_both_without_a_web_port(self):
         self.httpd = serve(_service("k3y"), host="127.0.0.1", port=self.api_port)
         self.addCleanup(self._stop)
