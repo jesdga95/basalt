@@ -271,7 +271,7 @@ class Parking(Base):
         self.assertEqual(rows["A"]["parked_mib"], 3000)
 
     def test_unloading_a_parked_model_evicts_it_without_waking_and_keeps_current(self):
-        for path, name in (("/v1/unload", "A"), ("/models/unload", "C")):
+        for path, name, answer in (("/v1/unload", "A", {"status": "unloaded"}), ("/models/unload", "C", {"success": True})):
             self.assertEqual(self.chat(name)[0], 200)
             self.assertEqual(self.chat("B")[0], 200)
             self.assertEqual(self.parked(), [name])
@@ -280,7 +280,7 @@ class Parking(Base):
             eng.close = mock.Mock(side_effect=AssertionError("close must not resume a parked model"))
             status, body = self.post(path, {"model": name})
             self.assertEqual(status, 200, body)
-            self.assertEqual(json.loads(body)["status"], "unloaded")
+            self.assertEqual({k: json.loads(body).get(k) for k in answer}, answer)
             self.assertIn(("evict", name), self.events)
             eng.unload.assert_not_called()
             eng.close.assert_not_called()

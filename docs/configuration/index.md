@@ -6,7 +6,7 @@ Every setting: server options, engine flags, and the sampling fields. Effects on
 - [How settings are given](#how-settings-are-given) · [Automatic settings](#automatic-settings) · [Server](#server) · [Model and GPUs](#model-and-gpus)
 - [Context and KV](#context-and-kv-cache) · [Expert cache](#expert-cache-and-memory) · [Prompt](#prompt-processing) · [Drafting](#drafting)
 - [Slots](#slots) · [Conversation cache](#conversation-cache) · [Vision](#vision) · [Control vectors](#control-vectors)
-- Pages: [models and the router](models.md), [sampling](sampling.md), [adaptive tier](adaptive.md), [examples](examples.md), [diagnostics](diagnostics.md) (diagnostic and measurement flags, `basalt-bench`, `basalt-plan`, environment variables)
+- Pages: [models and the router](models.md), [llama.cpp's chat app](llama-chat.md), [sampling](sampling.md), [adaptive tier](adaptive.md), [examples](examples.md), [diagnostics](diagnostics.md) (diagnostic and measurement flags, `basalt-bench`, `basalt-plan`, environment variables)
 - `basalt-probe`: [probe](../probe.md)
 
 ## How settings are given
@@ -64,7 +64,7 @@ Command line `--name`; the Where column says which config block takes it.
 | `api-key` | command line | string | none | Require this key on `/v1/*` (`Authorization: Bearer` or `x-api-key`). Command line only. |
 | `api-key-file` | command line | path | none | Read that key from the first line of this file, which keeps it out of the process list. Not with `api-key`. Command line only. |
 | `allowed-host` | server | string, repeatable | none | Also answer to this `Host` name; `"*"` turns the check off. |
-| `cors-origin` | server | string, repeatable | none | Let web pages from this origin call `/v1/*`. |
+| `cors-origin` | server | string, repeatable | none | Let web pages from this origin call `/v1/*`, `/props`, `/models`, `/models/*`, `/slots` and `/tools`. |
 | `fit-max-tokens` | entry | switch | off | Clamp `max_tokens` to the remaining context instead of a 400. |
 | `open` | server | switch | off | Open the web page when ready. |
 | `lazy` | server | switch | off | Start unloaded; load on the first request. Drops a sidecar encoder. |
