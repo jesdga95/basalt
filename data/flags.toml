@@ -544,7 +544,7 @@ allowed-host.help = "also answer to this Host name (repeatable; \"*\" turns the 
 allowed-host.doc = {type = "string, repeatable", default = "none", text = "Also answer to this `Host` name; `\"*\"` turns the check off."}
 cors-origin.flag = {value = "ORIGIN", action = "append"}
 cors-origin.help = "let web pages from this origin use /v1/* (repeatable)"
-cors-origin.doc = {type = "string, repeatable", default = "none", text = "Let web pages from this origin call `/v1/*`."}
+cors-origin.doc = {type = "string, repeatable", default = "none", text = "Let web pages from this origin call `/v1/*`, `/props`, `/models`, `/models/*`, `/slots` and `/tools`."}
 session-headers.flag = {value = "NAMES", default = ""}
 session-headers.help = "comma-separated HTTP header names prepended to the session-id lookup order"
 session-headers.doc = {type = "comma-separated header names", default = "none", text = "HTTP headers read first for a request's session id, before the built-in list (`x-opencode-session-id`, `x-session-id`, `x-claude-code-session-id` and others); the request body's `session_id` comes last. The id picks the slot that keeps the conversation."}

@@ -244,6 +244,14 @@ class SplitListeners(unittest.TestCase):
         self.assertNotEqual(code, 404)
         self.assertEqual(_request(self.api_port, "/api/totals-reset", "k3y", "POST", {}, origin)[0], 404)
 
+    def test_llama_cpp_s_chat_app_routes_stay_on_the_api_port(self):
+        # the app calls /props, /models/load, /tools and /v1 on one address: all of them are the API's
+        self._start("k3y")
+        for method, path, body in (("GET", "/props", None), ("POST", "/models/unload", {"model": "basalt"}),
+                                   ("GET", "/tools", None), ("DELETE", "/v1/stream?conv_id=x", None)):
+            self.assertNotEqual(_request(self.api_port, path, "k3y", method, body)[0], 404, path)
+            self.assertEqual(_request(self.web_port, path, "k3y", method, body)[0], 404, path)
+
     def test_one_socket_serves_both_without_a_web_port(self):
         self.httpd = serve(_service("k3y"), host="127.0.0.1", port=self.api_port)
         self.addCleanup(self._stop)
