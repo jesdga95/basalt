@@ -54,6 +54,7 @@ class SwapEngine(ProcessEngine):
     def restart(self, tries=3):
         self.tries = tries
         self.events.append(("start", self.name))
+        self.unloaded = False                           # as ProcessEngine: from the start on, alive once ready
         self.load_status = {"percent": 42}
         if self.hold_start:
             self.gate.wait(10)
@@ -434,7 +435,7 @@ class Routing(Base):
         for row in data.values():   # the OpenAI model object's required fields
             self.assertIs(type(row["created"]), int)
             self.assertEqual(row["owned_by"], "basalt")
-            self.assertEqual(row["source"], "preset")   # the llama.cpp router name for a configured model
+            self.assertEqual((row["can_remove"], row["source"]), (False, "preset"))   # llama-server's: nothing to delete
 
     def test_status_routes_answer_for_the_loaded_model(self):
         self.assertEqual(self.chat("B")[0], 200)
