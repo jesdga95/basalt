@@ -36,10 +36,12 @@ patch_check() { git show origin/main:serve/api/anthropic.py 2>/dev/null | grep -
 if patch_check; then
     dropped=$(git log --format='  %h %s' --grep="$PATCH_GREP" origin/main..HEAD)
     if [ -n "$dropped" ]; then
+        # the kept commits before the reset: afterwards origin/main..HEAD is empty
+        keep=$(git rev-list --reverse --invert-grep --grep="$PATCH_GREP" origin/main..HEAD)
         tip=$(git rev-parse HEAD)
         ok=1
         git reset --hard origin/main >/dev/null
-        for c in $(git rev-list --reverse --invert-grep --grep="$PATCH_GREP" origin/main..HEAD); do
+        for c in $keep; do
             git cherry-pick "$c" >/dev/null 2>&1 || { ok=0; break; }
         done
         if [ "$ok" = 1 ]; then
