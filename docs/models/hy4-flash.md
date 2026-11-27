@@ -75,12 +75,20 @@ The `hy4flash` architecture (code in `src/models/hy4flash`): 42 layers over four
 ## Cards
 
 `gpu` names the cards and `gpu-mode` what they do ([GPUs](../configuration/gpus.md)): `"gpu": "all", "gpu-mode": "peer"` on a
-machine with several. The model runs `peer` only, on up to four cards (the main card and three peers); `split` and `tensor` are
+machine with several. The model runs `peer` on up to four cards (the main card and three peers) and `split` on two; `tensor` is
 refused with the modes it runs.
 
 - **Peer:** the shared expert tier as DeepSeek's: each peer holds the experts of one block of layers, sized to its free memory (or by
   `gpu-share`), computes them in every decode window and takes its share of each prompt chunk. A peer that would hold nothing is
-  refused; an sm_89 peer is refused too.
+  refused; an sm_89 peer is refused too. Best for asymmetric pairs (such as a 32 GB main card paired with a 16 GB peer) or three to
+  four cards.
+- **Split:** a two-card layer split: the first card runs embeddings, vision, and layers `0..cut-1`, the second runs layers `cut..41`
+  with the output head, sampling, and the DFly2 drafter; each card runs its own expert tier over one shared CPU expert pool, and
+  `--parallel N` batch slots work across both cards. The automatic cut weights each routed layer by its share of both cards' leftover
+  expert VRAM so both cards balance expert hit rates; a cut past layer 25 is refused while drafting (the drafter reads target layers
+  25..41 on the second card). Best for two symmetric smaller Blackwell cards (such as two 16 GB cards), where splitting dense weights,
+  caches, and expert slots raises per-layer VRAM residency over `peer`; on a single 32 GB card or strongly asymmetric dual-GPU setups,
+  single-GPU or `peer` remains faster.
 
 ## Long prompts
 
@@ -115,9 +123,11 @@ basalt hy4flash: drafter: 5 layers reading target layers 25..41, 0.66 GiB on the
 
 ## Parallel slots
 
-`--parallel N` starts N sessions, each with its own caches, rings and drafter context, over the one expert tier and one forward
-scratch. The busy slots decode together, one pass of up to 8 rows ([batched decoding](../architecture/batching.md)); a request alone in
-its slot gives the tokens it gives with `--parallel 1`. Speed with several slots is not measured.
+`--parallel N` starts N sessions, each with its own caches, rings and drafter context, over the shared expert tier(s) and forward
+scratch (in both `peer` and `split` modes). Secondary slots start dormant — their rings, caches, and drafter state allocate only when
+a slot first serves a request, and idle slots park and trim their elastic KV back down so `--parallel N` with a long `--max-context`
+does not pin unused VRAM. The busy slots decode together, one pass of up to 8 rows ([batched decoding](../architecture/batching.md)); a
+request alone in its slot gives the tokens it gives with `--parallel 1`.
 
 ## Images
 
@@ -150,7 +160,7 @@ different tier size can change the text ([precision](../precision/hy4-flash.md#e
 ## Limits
 
 - No video.
-- No split: further cards are peers that hold experts.
+- `split` takes two cards; three or four cards use `peer`.
 - After a very long prompt the main card holds fewer expert slots, as the caches took their room: 75 of 129 per layer after
   1,015,207 tokens with `--kv fp8`, against 114 to 122 after 253,410. Decode then computes more experts on the CPU.
 
