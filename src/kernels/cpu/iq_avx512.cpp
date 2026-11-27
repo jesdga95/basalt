@@ -176,7 +176,13 @@ inline __m512i scales4_u8(int s0, int s1, int s2, int s3) {
         0x01010101, 0x01010101, 0x01010101, 0x01010101,
         0x00000000, 0x00000000, 0x00000000, 0x00000000);
     const uint32_t packed = (uint32_t) s0 | ((uint32_t) s1 << 8) | ((uint32_t) s2 << 16) | ((uint32_t) s3 << 24);
+#if defined(__AVX512VBMI__)
     return _mm512_permutexvar_epi8(idx, _mm512_set1_epi32((int) packed));
+#else
+    // every 128-bit lane holds the same four bytes and lane k asks only for byte k, so the in-lane vpshufb (BW)
+    // gives the same result as vpermb without VBMI
+    return _mm512_shuffle_epi8(_mm512_set1_epi32((int) packed), idx);
+#endif
 }
 
 template <int NT>
