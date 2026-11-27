@@ -332,7 +332,7 @@ int check_q8_k_edge(bool avx512) {
 
 // Multi-token bounds: nt <= 0 must be a clean no-op (nullptr arrays), and nt > 8 (9, 13) must process every token
 // bitwise identically to nt = 1 without overflowing stack arrays or dropping tokens 8..nt-1.
-int check_multitoken_bounds(bool vnni, bool avx512) {
+int check_multitoken_bounds(bool vnni, bool avx512, bool avx512_vbmi) {
     int bad = 0;
     constexpr int kBigT = 13;
     constexpr int kRows = 16;
@@ -437,7 +437,7 @@ int check_multitoken_bounds(bool vnni, bool avx512) {
         }
     }
 
-    // (3) Q2_0 GGUF multi-token down rows (AVX-512 expert.cpp when available, plus AVX2 base/vnni)
+    // (3) Q2_0 GGUF multi-token down rows (AVX-512 expert.cpp on VBMI CPUs, plus AVX2 base/vnni)
     {
         constexpr int NB = FF / 64;
         constexpr size_t ROW = (size_t) NB * 18;
@@ -451,7 +451,7 @@ int check_multitoken_bounds(bool vnni, bool avx512) {
         for (int nt : {0, -1}) {
             cpu::q2_0_gguf_rows_multi_avx2_base(blob.data(), ROW, NB, nullptr, nt, nullptr, 0, kRows);
             if (vnni) cpu::q2_0_gguf_rows_multi_avx2_vnni(blob.data(), ROW, NB, nullptr, nt, nullptr, 0, kRows);
-            if (avx512) cpu::q2_0_gguf_rows_multi(blob.data(), ROW, NB, nullptr, nt, nullptr, 0, kRows);
+            if (avx512_vbmi) cpu::q2_0_gguf_rows_multi(blob.data(), ROW, NB, nullptr, nt, nullptr, 0, kRows);
         }
         std::vector<cpu::ActQ> a(kBigT);
         std::vector<float> h(FF);
@@ -483,7 +483,7 @@ int check_multitoken_bounds(bool vnni, bool avx512) {
         };
         check_q2("avx2-base", cpu::q2_0_gguf_rows_multi_avx2_base);
         if (vnni) check_q2("avx2-vnni", cpu::q2_0_gguf_rows_multi_avx2_vnni);
-        if (avx512) check_q2("avx512", cpu::q2_0_gguf_rows_multi);
+        if (avx512_vbmi) check_q2("avx512", cpu::q2_0_gguf_rows_multi);
     }
 
     std::printf("  multi-token bounds (nt <= 0 and nt = 9, 13): %d failures\n", bad);
@@ -505,6 +505,7 @@ int main(int argc, char** argv) {
     }
     const bool vnni = cpu::cpu_avxvnni_ok();
     const bool avx512 = cpu::cpu_avx512_ok();
+    const bool avx512_vbmi = cpu::cpu_avx512_vbmi_ok();   // the Q2_0 rows and quantizer in expert.cpp are the VBMI build
     std::printf("iq_avx2_test: %s, AVX-VNNI %s\n", cpu::cpu_name().c_str(), vnni ? "yes" : "no (base build only)");
     int bad = 0, compared = 0;
     std::mt19937 rng(11);
@@ -807,7 +808,7 @@ int main(int argc, char** argv) {
             for (int t = 0; t < MAXT; ++t) {
                 for (auto& v : h) v = mode == 2 ? (rng() & 1 ? 1.f : -1.f) : nd(rng);
                 cpu::act_quant_q8_1_avx2(h.data(), FF, a[(size_t) t]);
-                if (avx512) {   // the AVX-512 quantizer is the same rule
+                if (avx512_vbmi) {   // the AVX-512 quantizer is the same rule
                     cpu::ActQ a512;
                     cpu::act_quant_q8_1(h.data(), FF, a512);
                     ++compared;
@@ -828,7 +829,7 @@ int main(int argc, char** argv) {
                 float *pb[MAXT], *pv[MAXT];
                 for (int t = 0; t < nt; ++t) { pb[t] = ob[(size_t) t].data(); pv[t] = ov[(size_t) t].data(); }
                 cpu::q2_0_gguf_rows_multi_avx2_base(blob.data(), ROW, NB, ap, nt, pb, 0, H);
-                if (avx512) {   // the AVX-512 rows give the same bits
+                if (avx512_vbmi) {   // the AVX-512 rows give the same bits
                     std::vector<std::vector<float>> oa(nt, std::vector<float>(H));
                     float* pa[MAXT];
                     for (int t = 0; t < nt; ++t) pa[t] = oa[(size_t) t].data();
@@ -889,7 +890,7 @@ int main(int argc, char** argv) {
         }
         std::printf("  Q2_0 down rows: vs double reference: max abs %.3g rel %.3g\n", st.max_abs, st.max_rel);
         if (st.max_rel > 1e-3) { std::printf("REFERENCE ERROR too large for Q2_0 down\n"); ++bad; }
-        if (avx512) {
+        if (avx512_vbmi) {
             std::printf("  Q2_0 down rows: avx512 vs avx2: %d tokens differ, max abs %.3g rel %.3g\n", q2_512_diff, st512.max_abs, st512.max_rel);
             if (st512.max_rel > 1e-3) { std::printf("AVX-512 Q2_0 down rows too far from AVX2\n"); ++bad; }
         }
@@ -974,7 +975,7 @@ int main(int argc, char** argv) {
     }
     bad += check_q8_1_finite(avx512);
     bad += check_q8_k_edge(avx512);
-    bad += check_multitoken_bounds(vnni, avx512);
+    bad += check_multitoken_bounds(vnni, avx512, avx512_vbmi);
     std::printf("iq_avx2_test: %d base/vnni and gathered-row comparisons, %d failures\n", compared, bad);
 
     if (bench) {   // 200 gate/up rows (the pool's task) per call, the arena far larger than the caches
