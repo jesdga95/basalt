@@ -674,11 +674,13 @@ void attend_impl(const float* qcur, const C* cache, const RowSpans& r, int n_tok
     if constexpr (!std::is_same_v<C, float>) {
         if (n_tok > kAttTok && a.heads % 16 == 0) {   // a chunk of rows; a window keeps the kernel below
             const int g = mma_groups(a.heads);
-            static bool raised[2] = {false, false};
-            if (!raised[g - 1]) {
+            static bool raised[64][2] = {};
+            int dev = 0;
+            cudaGetDevice(&dev);
+            if (dev >= 0 && dev < 64 && !raised[dev][g - 1]) {
                 if (g == 2) cudaFuncSetAttribute(attend_mma_kernel<C, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) mma_smem<2>());
                 else cudaFuncSetAttribute(attend_mma_kernel<C, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) mma_smem<1>());
-                raised[g - 1] = true;
+                raised[dev][g - 1] = true;
             }
             if (g == 2)
                 attend_mma_kernel<C, 2><<<dim3(a.heads / 32, n_tok), 256, mma_smem<2>(), st>>>(qcur, cache, r.firsts, r.counts, r.cells, r.cells_stride,

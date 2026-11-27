@@ -140,7 +140,11 @@ model::Result dfly_plan(const Pack& pack, core::LoadPlan& reads, int file, int d
             return {model::Status::Error, "hy4flash: draft layer " + std::to_string(i) + " names a target layer that is not a sparse one"};
     }
     auto w = std::make_unique<DflyWeights>();
-    if (!w->allocate(d, err)) return {model::Status::Error, "hy4flash: " + err};
+    int prev = device;
+    if (cudaGetDevice(&prev) == cudaSuccess && prev != device) (void) cudaSetDevice(device);   // allocate keeps the current device
+    const bool alloc_ok = w->allocate(d, err);
+    if (prev != device) (void) cudaSetDevice(prev);
+    if (!alloc_ok) return {model::Status::Error, "hy4flash: " + err};
     for (const DflySpec& s : dfly_specs(d)) {
         const DflyTensor& t = dp.tensors.at(s.name);
         core::LoadItem it;
@@ -156,6 +160,53 @@ model::Result dfly_plan(const Pack& pack, core::LoadPlan& reads, int file, int d
                       d.kv_layers.front(), d.kv_layers.back(), (double) w->bytes() / (double) (1ull << 30));
     out = std::move(w);
     return {};
+}
+
+bool dfly_target_layers(const Pack& pack, std::vector<int>& kv, std::vector<int>& idx, std::string& err) {
+    kv.clear();
+    idx.clear();
+    const core::Json* meta = pack.file.meta().get("dfly2");
+    if (!meta || !meta->is_object()) return true;   // no drafter: no layers to place
+    const core::Json* jkv = meta->get("target_kv_layers");
+    const core::Json* jix = meta->get("target_index_layers");
+    if (!jkv || !jkv->is_array() || !jix || !jix->is_array() || jkv->items.empty() || jix->items.empty()) {
+        err = "meta.dfly2 names no target_kv_layers and target_index_layers arrays";
+        return false;
+    }
+    for (const core::Json& v : jkv->items)
+        if (v.is_number()) kv.push_back((int) v.num());
+    for (const core::Json& v : jix->items)
+        if (v.is_number()) idx.push_back((int) v.num());
+    if (kv.empty() || idx.empty()) {
+        err = "meta.dfly2's target_kv_layers and target_index_layers are empty";
+        return false;
+    }
+    return true;
+}
+
+bool dfly_weight_bytes(const Pack& pack, uint64_t& bytes, std::string& err) {
+    bytes = 0;
+    const core::Json* meta = pack.file.meta().get("dfly2");
+    if (!meta || !meta->is_object()) return true;   // no drafter
+    const core::ModelFile::Section* sec = pack.file.find("dfly");
+    if (!sec) {
+        err = "meta.dfly2 names no dfly section";
+        return false;
+    }
+    DflyPack dp;
+    if (!parse_dfly_meta(*meta, sec->offset, dp, err)) return false;
+    DflyDims d = dp.dims;
+    if (!dfly_check_shapes(dp.tensors, d, err)) return false;   // the widths come from the tensors: without them every spec would count 0
+    d.vocab = pack.geo.n_vocab;
+    bytes = bk::q80_screen_bytes(d.E, d.vocab);
+    for (const DflySpec& s : dfly_specs(d)) {
+        if ((s.q8 || s.q4) && (s.shape.size() != 2 || s.shape[1] % 32 != 0)) {
+            err = "the drafter's " + s.name + " rows are not whole blocks of 32";
+            return false;
+        }
+        bytes += s.bytes();
+    }
+    return true;
 }
 
 // ---- the tap ------------------------------------------------------------------------------------------------------------
