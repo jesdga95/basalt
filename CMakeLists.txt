@@ -2296,6 +2296,10 @@ if(BUILD_TESTING)
   add_executable(pool_stress tests/kernels/cpu/pool_stress.cpp)
   target_link_libraries(pool_stress PRIVATE kernels_cpu)
   basalt_cpu_test(NAME pool_stress COMMAND pool_stress 20)
+  # one pool driven by several threads at once (the layer split's shared CPU budget); a hang fails it
+  add_executable(pool_shared_test tests/kernels/cpu/pool_shared_test.cpp)
+  target_link_libraries(pool_shared_test PRIVATE kernels_cpu platform)
+  basalt_cpu_test(NAME pool_shared_test COMMAND pool_shared_test)
   # the multi-token native path against a serial reference, bitwise, at several worker counts
   add_executable(pool_native_test tests/kernels/cpu/pool_native_test.cpp)
   target_link_libraries(pool_native_test PRIVATE kernels_cpu platform)

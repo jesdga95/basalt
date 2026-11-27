@@ -555,9 +555,13 @@ void ExpertPool::native_quantize(int e) {
 
 int ExpertPool::set_active_workers(int k) {
     k = (std::min)((std::max)(k, 1), n_);
+    // Between batches only: with a shared pool a batch may be in flight on the OTHER card's driver, and the workers
+    // park at its end - the gate is the wait for that, so the count changes with everyone parked.
+    batch_gate_.acquire();
     idle_stop();
     wait_parked("before changing the active workers");
     active_.store(k, std::memory_order_release);
+    batch_gate_.release();
     return k;
 }
 
@@ -627,8 +631,14 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
 void ExpertPool::start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n) {
     pend_tasks_ = 0;
     if (n <= 0) return;
+    // One driver at a time (a pool shared by the split's two tiers): the gate is ours until finish. A layer that runs
+    // whole in start ends the batch there, and with it the hold.
+    batch_gate_.acquire();
+    batch_held_.store(true, std::memory_order_relaxed);
     if (n > kMaxSplitMulti) {
-        run_split_multi_native(f, jobs, n);
+        run_split_multi_native_locked(f, jobs, n);
+        batch_held_.store(false, std::memory_order_relaxed);
+        batch_gate_.release();
         return;
     }
     pend_t0_ = std::chrono::steady_clock::now();
@@ -663,20 +673,30 @@ void ExpertPool::start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jo
 }
 
 void ExpertPool::finish_split_multi_native() {
-    if (pend_tasks_ <= 0) return;
-    drain(-1, pend_epoch_);
-    wait_done(pend_tasks_);
-    hstate_.store(kIdle, std::memory_order_relaxed);
-    hstate_ms_.store(now_ms(), std::memory_order_relaxed);
-    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pend_t0_).count();
-    ms_multi_gu += ms * pend_gu_share_;
-    ms_multi_down += ms * (1.0 - pend_gu_share_);
-    multi_bytes += (int64_t) pend_n_ * (int64_t) nfmt_->bytes;
-    mode_ = 0;
-    pend_tasks_ = 0;
+    // The gate goes back on every way out (see start_split_multi_native): it was taken there, and a driver that waits
+    // for it must not wait for good. batch_held_ flips under the gate, so a finish without a start releases nothing.
+    if (pend_tasks_ > 0) {
+        drain(-1, pend_epoch_);
+        wait_done(pend_tasks_);
+        hstate_.store(kIdle, std::memory_order_relaxed);
+        hstate_ms_.store(now_ms(), std::memory_order_relaxed);
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pend_t0_).count();
+        ms_multi_gu += ms * pend_gu_share_;
+        ms_multi_down += ms * (1.0 - pend_gu_share_);
+        multi_bytes += (int64_t) pend_n_ * (int64_t) nfmt_->bytes;
+        mode_ = 0;
+        pend_tasks_ = 0;
+    }
+    if (batch_held_.exchange(false, std::memory_order_relaxed)) batch_gate_.release();
 }
 
 void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n) {
+    batch_gate_.acquire();   // one batch at a time, whoever drives the pool
+    run_split_multi_native_locked(f, jobs, n);
+    batch_gate_.release();
+}
+
+void ExpertPool::run_split_multi_native_locked(const NativeFmt& f, ExpertJobMulti* jobs, int n) {
     if (n <= 0) return;
     // more distinct experts than buffers: run them in batches
     for (int b0 = 0; b0 < n; b0 += kMaxSplitMulti) {

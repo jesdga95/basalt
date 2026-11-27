@@ -223,8 +223,11 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     }
     act_ = (uint8_t*) platform::alloc_aligned(kernels::cpu::kNativeActBytes * kMaxWindow, 64);
     const kernels::cpu::PoolAffinity affinity = s_.pool_affinity_given ? s_.pool_affinity : kernels::cpu::PoolAffinity::All;
-    pool_ = std::make_unique<kernels::cpu::ExpertPool>(
-        kernels::cpu::start_pool_workers(s_.pool_workers, s_.pool_affinity_given, affinity), affinity);
+    if (s_.shared_pool)
+        pool_ = s_.shared_pool;   // the second card's tier joins the first's pool: the workers run once for both cards
+    else
+        pool_ = std::make_shared<kernels::cpu::ExpertPool>(
+            kernels::cpu::start_pool_workers(s_.pool_workers, s_.pool_affinity_given, affinity), affinity);
 
     if (!load_ram(reads, err)) return false;
     if (homes_.file > 0 && cover_ > 0) {
