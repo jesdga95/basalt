@@ -874,7 +874,20 @@ public:
     bool copy_drafts() const override { return max_window() > 1; }   // prompt lookup: any window's rows verify alike
     model::Result draft_begin(int32_t anchor, int64_t pos, int n) override {
         if (m_.wedged()) return wedged();
-        return dspark_.draft_begin(anchor, pos, n, stream_);
+        DsDrawMeta dm{};
+        const bool narrow = has_sampling_ &&
+                            bk::sampler_list_len(sampling_.top_k, g_.n_vocab) <= bk::kSamplerNarrowMax;
+        if (narrow && !sampling_.greedy && sampling_.temperature > 0.0f && sampling_.draw_drafts) {
+            dm.anchor = anchor;
+            dm.pos = (int32_t) pos;
+            dm.top_k = sampling_.top_k;
+            dm.min_keep = sampling_.min_keep;
+            dm.temperature = sampling_.temperature;
+            dm.top_p = sampling_.top_p;
+            dm.min_p = sampling_.min_p;
+            dm.seed = sampling_.seed;
+        }
+        return dspark_.draft_begin(anchor, pos, n, stream_, dm.temperature > 0.0f ? &dm : nullptr);
     }
     model::Result draft_batch(model::ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n,
                               int count) override {
@@ -2184,6 +2197,19 @@ private:
             history_len_ = hist_len;
         }
         sampling_ = sp;
+        has_sampling_ = true;
+        // Drawn drafts verify exactly on the sampler's narrow lists; the wide path only takes them for a list of 64 or fewer
+        const bool narrow = bk::sampler_list_len(sp.top_k, g_.n_vocab) <= bk::kSamplerNarrowMax;
+        const int drawn_n = (narrow && r.drawn_drafts && t0 == 0 && rows > 1 && !sp.greedy && sp.temperature > 0.0f && sp.draw_drafts)
+                                ? dspark_.drawn_prefix(r.tokens + 1, rows - 1)
+                                : 0;
+        if (drawn_n > 0) {
+            sampling_.drafts = dspark_.ids_dev();
+            sampling_.q_ids = dspark_.q_ids_dev();
+            sampling_.q_p = dspark_.q_p_dev();
+            sampling_.q_n = kDsQMax;
+            sampling_.n_drawn = drawn_n;
+        }
         return true;
     }
 
@@ -2263,6 +2289,7 @@ private:
     size_t d_hist_len_ = 0;
     int history_len_ = 0;
     bk::SamplerParams sampling_;
+    bool has_sampling_ = false;
     int head_rows_ = 0;
 };
 
