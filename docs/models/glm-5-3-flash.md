@@ -222,7 +222,7 @@ engine's own base column reproduces.
 | UD-IQ1_S | 6.3141 ± 0.0958 | 0.75052 | 0.26630 | 6.0599 | 69.35% |
 
 T 1, 100 chunks, the tier pinned (`--diag-tier-vram 8`: a token's worth of slots on the card, 8 of the 288 experts a
-layer in 2.17 GiB, the whole 78.0 GiB pool in RAM), 18.5 tokens/s on an RTX 5080 at `--gpu 1 --vram-reserve-mib 512`,
+layer in 2.17 GiB, the whole 78.0 GiB pool in RAM), 18.5 tokens/s on an RTX 5080 at `--gpu 0 --vram-reserve-mib 512`,
 `TIER final` reading 20.5% VRAM, 12.1% bus copy and 67.4% CPU. It is the largest gap of any pack in the
 [gate](../precision/quality.md): 0.671 nats a row over the base, where the published packs sit at 0.003 (Inkling 2 Mini's
 NVFP4), 0.020 (Flash-Next's Q8_0), 0.209 (Hy4-flash) and 0.278 (DeepSeek-V4.1-Flash). IQ1_S is the most aggressive
@@ -238,7 +238,7 @@ a lossy expert layer shows up largest exactly where the base is sure.
 
 Reproduce it with
 `python3 tools/ppl_gate.py --model GLM5.3-Flash-UD-IQ1_S.basalt --base glm5-bf16-base.kld --out <dir> --architecture other --chunks 100`
-and the engine's own flags after it, `--gpu 1 --vram-reserve-mib 512 --diag-tier-vram 8`. Over the first 20 chunks these
+and the engine's own flags after it, `--gpu 0 --vram-reserve-mib 512 --diag-tier-vram 8`. Over the first 20 chunks these
 same rows give PPL 5.5217, the perplexity the pack scores against the llama.cpp IQ1_S base above: a pack's own nll does
 not depend on which base it is read against, so the two runs reproduce to the last digit.
 
