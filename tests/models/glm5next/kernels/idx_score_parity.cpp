@@ -1,7 +1,9 @@
-// tests/models/glm5next/kernels/idx_score_parity.cpp - the DSA indexer pool scores against a CPU oracle that mirrors
-// the kernel's operation order: each head's dot accumulated over head_dim ascending, then the relu-weighted sum over
-// heads ascending (fmax(acc,0)*(w[h]*w_scale) added in h order). Visibility (p < (pos+1)/pool) is checked with an
-// explicit -INFINITY. Model geometry 32 heads x 128, pool 4; 5 heads x 64 pool 3 as an asymmetric canary.
+// tests/models/glm5next/kernels/idx_score_parity.cpp - the DSA indexer pool scores against a float CPU oracle: each
+// head's dot over head_dim ascending, then the relu-weighted sum over heads ascending (fmax(acc,0)*(w[h]*w_scale)
+// added in h order). The oracle sums straight through where the kernel reduces across a warp, so the gate is a 1e-4
+// tolerance on the score rather than bit-exactness: what is checked is the arithmetic, the visibility rule
+// (p < (pos+1)/pool, -INFINITY beyond it) and that a token's scores do not depend on its window. Model geometry
+// 32 heads x 128, pool 4; 5 heads x 64 pool 3 as an asymmetric canary.
 #include "models/glm5next/kernels/idx_score.hpp"
 
 #include <cuda_runtime.h>

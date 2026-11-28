@@ -39,6 +39,10 @@ own latents, and its experts get a tier of their own; a card that cannot compute
 every token as a full forward rather than failing the start. `--batch` takes one slot: there is no batch window,
 and the KDA state and conv window belong to one sequence, so a start asking for more is refused.
 
+Drafting does not pay while the routed experts live in CPU RAM. With a `Q4_K_M` pack on an RTX 5090 at 475 W,
+`--spec 0` gives 13.4 / 15.0 tok/s on the `conv` / `prose` fixtures, `--spec 2` 13.3 / 14.2 and `--spec 5`
+13.3 / 14.4 - the next-n block's row costs more than the token it predicts.
+
 ## Memory and the expert tier
 
 The tier is the model's, not a variant: experts are homed in RAM when RAM takes them all, and the main card
