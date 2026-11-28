@@ -38,6 +38,11 @@ public:
     static std::unique_ptr<ErnieDsparkDrafter> plan_load(const ErnieModel& main, int file_handle, core::LoadPlan& reads,
                                                          int max_windows, int gpu_cache_per_stage, std::string& err);
 
+    /// Bytes the drafter's device tensors and its per-stage hot-expert caches would take on the card that runs it
+    /// (its markov_w1 and stage experts stay in host RAM): what the split's cut counts beside the head card before
+    /// plan_load allocates anything.
+    static uint64_t device_weight_bytes(const Pack& pack, int gpu_cache_per_stage);
+
     int open_window();
     int feature_slot(int layer) const;
     int feature_floats() const;

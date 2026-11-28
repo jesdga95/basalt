@@ -2,6 +2,7 @@
 #include "models/ernie55/decode_moe.hpp"
 
 #include "basalt/core/tier_policy.hpp"
+#include "basalt/core/on_device.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
@@ -42,6 +43,8 @@ enum : uint8_t { kOnCard = 0, kOnPeer = 1, kOnHost = 2 };
 struct DecodeMoe::Impl {
     const ErnieModel* model = nullptr;
     core::ExpertTier* tier = nullptr;
+    int device = 0;                              // the CUDA device this card's buffers live on (gpu-mode split)
+    bool split = false;                          // a layer split: both cards' tiers join one CPU pool
     int n_layers = 0, n_expert = 0, k = 0, width = 0;
     std::vector<kernels::NativeExpertLayout> layout;   // [layer] for the second card's kernels
     // placement, written between windows: the device table and its pinned staging; the host's view of each pair
@@ -78,6 +81,8 @@ struct DecodeMoe::Impl {
     // warming, on the doorbell's thread: the layer (-1: none) and its experts
     int warm_layer = -1;
     std::vector<int> warm_e;
+    bool last_done = false;                      // this window already served the card's last MoE layer: under a split the
+                                                 // shared pool belongs to the other card, so no warm work restarts here
     // the layer the second card is armed for ahead of its visit (-1: none), and the last visit's layer this window
     int pre_layer = -1, visited = -1;
     std::vector<int> early_e;
@@ -103,6 +108,7 @@ struct DecodeMoe::Impl {
             }
             server.join();
         }
+        core::OnDevice here(device);   // the buffers ride with the card of a split's part they serve
         for (cudaEvent_t e : done_ev)
             if (e) cudaEventDestroy(e);
         if (seq) cudaFree(seq);
@@ -129,6 +135,9 @@ struct DecodeMoe::Impl {
         const int layer = (int) (w >> 8 & 0xffu), rows = (int) (w & 0xffu);
         int32_t ids[kMoeHintRows * kMoeHintK];
         if (layer >= n_layers || rows < 1 || rows > kMoeHintRows) return;
+        // the card's last MoE layer is served: under a split the shared pool belongs to the other card now, and no
+        // hint can ask for a layer ahead of it anymore - its warm work would steal that card's pool while it runs
+        if (split && last_done) return;
         std::memcpy(ids, hint_m->ids[(w >> 16) & 1u], (size_t) rows * kMoeHintK * sizeof(int32_t));
         const uint32_t now = std::atomic_ref<uint32_t>(hint_m->word).load(std::memory_order_acquire);
         if ((((now >> 16) - (w >> 16)) & 0xffffu) >= 2) return;   // the slot was written again while it was read
@@ -190,6 +199,7 @@ struct DecodeMoe::Impl {
         stop_warm();
         warm_layer = -1;
         visited = -1;
+        last_done = false;   // the next window runs this card's layers again
         if (pre_layer >= 0) {
             std::string err;
             if (core::PeerExperts* peer = tier->peer_for(pre_layer); peer && !peer->raise(0, nullptr, nullptr, err))
@@ -216,6 +226,8 @@ struct DecodeMoe::Impl {
         const bool pre = pre_layer == layer;   // armed at the hint, with experts already on their way
         pre_layer = -1;
         visited = layer;
+        if (layer == n_layers - 1)   // the card's last MoE layer: after its visit the pool is the other card's (split)
+            last_done = true;
         if (peer) {   // its homes (kind 2) and the host experts it fetches (kind 3)
             if (!pre && !peer->arm(layout[(size_t) layer], x_m, rows, k, core::policy::peer_groups(rows), err)) {
                 fail("the second card: " + err);
@@ -312,7 +324,7 @@ struct DecodeMoe::Impl {
                 const int layer = (int) (w >> 8 & 0xffu);
                 run(layer, (int) (w >> 16));   // a batch of the pool's stops its warm work
                 fin.store(visit, std::memory_order_release);
-                if (warm_layer > layer) {   // the next layer's hint came first: on with its spans
+                if (warm_layer > layer && !(split && last_done)) {   // the next layer's hint came first: on with its spans
                     start_warm();
                 } else if (warm_layer >= 0) {
                     stop_warm();
@@ -398,9 +410,11 @@ struct DecodeMoe::Impl {
 DecodeMoe::DecodeMoe() : impl_(std::make_unique<Impl>()) {}
 DecodeMoe::~DecodeMoe() = default;
 
-std::unique_ptr<DecodeMoe> DecodeMoe::make(const ErnieModel& m, core::ExpertTier& tier, float* rows, std::string& err) {
+std::unique_ptr<DecodeMoe> DecodeMoe::make(const ErnieModel& m, core::ExpertTier& tier, float* rows, std::string& err,
+                                           int card) {
     const Geometry& g = m.geo();
-    if (g.n_used * kRows > kMoeDecPairs || g.n_layers - g.n_dense > 0xff + 1) {
+    const int n_layers = m.tier_n(card);   // the tier's slice of the MoE layers (every MoE layer with one card)
+    if (g.n_used * kRows > kMoeDecPairs || n_layers > 0xff + 1) {
         err = "ernie55: the decode experts do not fit this geometry";
         return nullptr;
     }
@@ -408,12 +422,16 @@ std::unique_ptr<DecodeMoe> DecodeMoe::make(const ErnieModel& m, core::ExpertTier
     Impl& p = *out->impl_;
     p.model = &m;
     p.tier = &tier;
-    p.n_layers = g.n_layers - g.n_dense;
+    p.device = m.card_device(card);
+    p.split = m.cards() > 1;
+    core::OnDevice here(p.device);   // every buffer below, and its host-mapped pointers, belong to this card
+    p.n_layers = n_layers;
     p.n_expert = g.n_expert;
     p.k = g.n_used;
     p.width = g.n_latent;
-    for (int l = g.n_dense; l < g.n_layers; ++l) {
-        const ExpertLayer& el = m.pack().experts[(size_t) l];
+    const int lo = m.tier_lo(card);
+    for (int tl = 0; tl < n_layers; ++tl) {
+        const ExpertLayer& el = m.pack().experts[(size_t) (lo + tl)];
         kernels::NativeExpertLayout L = kernels::native_expert_layout(el.gu_type, el.d_type, g.n_latent, g.n_ff_exp);
         L.gate_softcap = g.gate_softcap;
         L.up_softcap = g.up_softcap;
