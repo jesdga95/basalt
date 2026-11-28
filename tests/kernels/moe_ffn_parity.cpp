@@ -345,7 +345,7 @@ int main() {
     std::vector<int32_t> k1(K);
     solo_rows(5, 1, h1.data(), y1.data(), l1.data(), k1.data(), w1.data());
     int variants_bad = 0;
-    for (const auto [t0, n] : {std::pair<int, int>{2, 8}, {0, 12}, {5, 7}}) {
+    for (const auto& [t0, n] : {std::pair<int, int>{2, 8}, {0, 12}, {5, 7}}) {
         std::vector<float> hh((size_t) n * K * F), yy((size_t) n * K * H), ll((size_t) n * RR), ww((size_t) n * K);
         std::vector<int32_t> kk((size_t) n * K);
         solo_rows(t0, n, hh.data(), yy.data(), ll.data(), kk.data(), ww.data());
