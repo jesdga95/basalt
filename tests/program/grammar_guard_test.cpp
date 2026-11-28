@@ -25,6 +25,27 @@ static const char* kTools =
     R"({"kind":"tools","tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object",)"
     R"("properties":{"flag":{"type":"boolean"}},"required":["flag"]}}}],"tool_choice":"auto"})";
 
+// a reply of blocks: ids 0 { 1 } 2 "a" 3 : 4 1 5 <|message_model|> 6 <|content_thinking|>
+// 7 <|content_text|> 8 <|end_message|> 9 <|content_model_end_sampling|> 10 hello 11 <think>
+static const char* kBlockVocab =
+    "{\"{\": 0, \"}\": 1, \"\\\"a\\\"\": 2, \":\": 3, \"1\": 4, \"<|message_model|>\": 5, \"<|content_thinking|>\": 6, "
+    "\"<|content_text|>\": 7, \"<|end_message|>\": 8, \"<|content_model_end_sampling|>\": 9, \"hello\": 10, \"<think>\": 11}";
+static const char* kBlockTypes = "[1, 1, 1, 1, 1, 3, 3, 3, 3, 3, 1, 4]";
+
+static PackVocab load_blocks() {
+    ReplyForm f;
+    f.header = "<|message_model|>";
+    f.think_open = "<|content_thinking|>";
+    f.think_close = "<|end_message|>";
+    f.answer_open = "<|content_text|>";
+    set_reply_form(f);
+    PackVocab pv;
+    std::string err;
+    CHECK(vocab_from_pack(kBlockVocab, kBlockTypes, 12, {9}, pv, err));
+    set_reply_form(ReplyForm());
+    return pv;
+}
+
 static PackVocab load() {
     PackVocab pv;
     std::string err;
@@ -125,6 +146,136 @@ int main() {
         int32_t tok = -1;
         CHECK(g.redraw({}, d.draw(), d.read(), tok) == Redraw::drawn);
         CHECK(d.masks[0][10] == 0.0f && std::isinf(d.masks[0][12]));
+    }
+    {   // a reply of blocks: thinking blocks pass, the grammar holds the answer block, the ends wait for the value
+        const PackVocab bv = load_blocks();
+        CHECK(bv.block_header == 5 && bv.think_open == 6 && bv.answer_open == 7 && bv.think_close == 8);
+        CHECK(bv.vocab->end_ids().size() == 2);   // the turn's end and the block's end
+        const int64_t prompt[] = {10, 8};          // the user's turn closed
+        Guard g(bv);
+        CHECK(g.begin(jo, prompt, 2, err));
+        const int32_t think[] = {5, 6, 10, 10, 8, 5, 6, 10, 8, 5, 7, 0, 2, 3};
+        CHECK(g.scan(think, 14, 0) == -1);
+        // mid-object: the turn's end and the block's end are refused, and the redraw's mask has neither
+        const int32_t stop[] = {9};
+        CHECK(g.scan(stop, 1, 0) == 0);
+        Draws d{{4}, {}, {}};
+        int32_t tok = -1;
+        CHECK(g.redraw({}, d.draw(), d.read(), tok) == Redraw::drawn && tok == 4);
+        CHECK(std::isinf(d.masks[0][9]) && std::isinf(d.masks[0][8]) && std::isinf(d.masks[0][5]) && d.masks[0][4] == 0.0f);
+        const int32_t end_early[] = {8};
+        CHECK(g.scan(end_early, 1, 0) == 0);
+        Draws d2{{1}, {}, {}};
+        CHECK(g.redraw({}, d2.draw(), d2.read(), tok) == Redraw::drawn && tok == 1);
+        // complete: the block's end, then only the turn's end
+        const int32_t close[] = {8, 9};
+        CHECK(g.scan(close, 2, 0) == -1);
+        Guard h(bv);
+        CHECK(h.begin(jo, prompt, 2, err));
+        const int32_t more[] = {5, 7, 0, 1, 8, 5};
+        CHECK(h.scan(more, 6, 0) == 5);
+    }
+    {   // a reply of blocks: the answer right after the header (no text tag); the turn's end inside thinking is refused
+        const PackVocab bv = load_blocks();
+        Guard g(bv);
+        CHECK(g.begin(jo, nullptr, 0, err));
+        const int32_t bare[] = {5, 0, 1, 8, 9};
+        CHECK(g.scan(bare, 5, 0) == -1);
+        Guard h(bv);
+        CHECK(h.begin(jo, nullptr, 0, err));
+        const int32_t cut[] = {5, 6, 10, 9};
+        CHECK(h.scan(cut, 4, 0) == 3);
+        Draws d{{10}, {}, {}};
+        int32_t tok = -1;
+        CHECK(h.redraw({}, d.draw(), d.read(), tok) == Redraw::drawn);
+        CHECK(std::isinf(d.masks[0][9]) && d.masks[0][8] == 0.0f && d.masks[0][10] == 0.0f);
+        // before a header only a header; after it, a tag or the value's first text
+        Guard k(bv);
+        CHECK(k.begin(jo, nullptr, 0, err));
+        const int32_t text[] = {10};
+        CHECK(k.scan(text, 1, 0) == 0);
+        Draws d3{{5}, {}, {}};
+        CHECK(k.redraw({}, d3.draw(), d3.read(), tok) == Redraw::drawn && tok == 5);
+        CHECK(d3.masks[0][5] == 0.0f && std::isinf(d3.masks[0][0]) && std::isinf(d3.masks[0][6]));
+        const int32_t text2[] = {10};
+        CHECK(k.scan(text2, 1, 0) == 0);
+        Draws d4{{6}, {}, {}};
+        CHECK(k.redraw({}, d4.draw(), d4.read(), tok) == Redraw::drawn && tok == 6);
+        CHECK(d4.masks[0][0] == 0.0f && d4.masks[0][6] == 0.0f && d4.masks[0][7] == 0.0f && std::isinf(d4.masks[0][10]));
+    }
+    {   // "think": false: no thinking block; the header takes the answer
+        const PackVocab bv = load_blocks();
+        Guard g(bv);
+        CHECK(g.begin(R"({"kind":"json_object","think":false})", nullptr, 0, err));
+        const int32_t think[] = {5, 6};
+        CHECK(g.scan(think, 2, 0) == 1);
+        const int32_t answer[] = {7, 0, 1, 8, 9};
+        CHECK(g.scan(answer, 5, 0) == -1);
+    }
+    {   // "think": false without a grammar: only the thinking block is refused, right after a header
+        const PackVocab bv = load_blocks();
+        Guard g(bv);
+        CHECK(g.begin(R"({"kind":"text","think":false})", nullptr, 0, err) && g.on());
+        const int32_t ok[] = {5, 7, 10, 10, 8, 5, 10, 11, 9};   // text block, then a call-like block, then the end
+        CHECK(g.scan(ok, 9, 0) == -1);
+        Guard h(bv);
+        CHECK(h.begin(R"({"kind":"text","think":false})", nullptr, 0, err));
+        const int32_t bad[] = {5, 7, 10, 8, 5, 6};
+        CHECK(h.scan(bad, 6, 0) == 5);
+        Draws d{{7}, {}, {}};
+        int32_t tok = -1;
+        CHECK(h.redraw({}, d.draw(), d.read(), tok) == Redraw::drawn && tok == 7);
+        CHECK(std::isinf(d.masks[0][6]) && d.masks[0][5] == 0.0f && d.masks[0][7] == 0.0f);
+        const int64_t header[] = {5};
+        Guard p(bv);   // a prompt that ends with a header: the first token is the block's
+        CHECK(p.begin(R"({"kind":"text","think":false})", header, 1, err));
+        const int32_t first[] = {6};
+        CHECK(p.scan(first, 1, 0) == 0);
+        Guard t(bv);   // thinking on: the text kind refuses nothing
+        CHECK(t.begin(R"({"kind":"text"})", nullptr, 0, err) && !t.on());
+    }
+    {   // no calls: every block is a text block, the mask holds only its tag after a header
+        const PackVocab bv = load_blocks();
+        Guard g(bv);
+        CHECK(g.begin(R"({"kind":"text","calls":false,"think":false})", nullptr, 0, err) && g.on());
+        const int32_t ok[] = {5, 7, 10, 8, 5, 7, 10};
+        CHECK(g.scan(ok, 7, 0) == -1);
+        const int32_t bad[] = {8, 5, 10};
+        CHECK(g.scan(bad, 3, 0) == 2);
+        Draws d{{7}, {}, {}};
+        int32_t tok = -1;
+        CHECK(g.redraw({}, d.draw(), d.read(), tok) == Redraw::drawn && tok == 7);
+        CHECK(d.masks[0][7] == 0.0f && std::isinf(d.masks[0][10]) && std::isinf(d.masks[0][6]));
+    }
+    {   // "think": false under a lazy tool grammar: free text until a call, the thinking block still refused
+        const PackVocab bv = load_blocks();
+        Guard g(bv);
+        CHECK(g.begin(R"({"kind":"tools","tools":[{"name":"hello","parameters":{}}],"tool_choice":"auto","think":false})",
+                      nullptr, 0, err) && g.on());
+        const int32_t ok[] = {5, 7, 10, 10, 8, 5, 10};
+        CHECK(g.scan(ok, 7, 0) == -1);
+        const int32_t bad[] = {8, 5, 6};
+        CHECK(g.scan(bad, 3, 0) == 2);
+        Guard j(bv);   // after a header only a text block or the start of a tool's name
+        CHECK(j.begin(R"({"kind":"tools","tools":[{"name":"hello","parameters":{}}],"tool_choice":"auto","think":false})",
+                      nullptr, 0, err));
+        const int32_t junk[] = {5, 0};
+        CHECK(j.scan(junk, 2, 0) == 1);
+        Guard r(bv);   // tool_choice required: no text block either
+        CHECK(r.begin(R"({"kind":"tools","tools":[{"name":"hello","parameters":{}}],"tool_choice":"required","think":false})",
+                      nullptr, 0, err));
+        const int32_t txt[] = {5, 7};
+        CHECK(r.scan(txt, 2, 0) == 1);
+        Guard r2(bv);
+        CHECK(r2.begin(R"({"kind":"tools","tools":[{"name":"hello","parameters":{}}],"tool_choice":"required","think":false})",
+                       nullptr, 0, err));
+        const int32_t call[] = {5, 10};
+        CHECK(r2.scan(call, 2, 0) == -1);
+        Guard k(bv);   // the thinking token never opens, whatever precedes it
+        CHECK(k.begin(R"({"kind":"tools","tools":[{"name":"hello","parameters":{}}],"tool_choice":"auto","think":false})",
+                      nullptr, 0, err));
+        const int32_t mid[] = {5, 7, 10, 6};
+        CHECK(k.scan(mid, 4, 0) == 3);
     }
     {   // tool_choice none: no grammar, the guard stays off
         Guard g(pv);
@@ -239,6 +390,59 @@ int main() {
     {
         Guard g(pv);
         CHECK(!g.begin("{", nullptr, 0, err));
+    }
+    {   // ERNIE reply_form (<ernie:think> / </ernie:think>) and compact shared-block tool_form
+        // ids: 0 { 1 } 2 <ernie:think> 3 </ernie:think> 4 <ernie:tool_call> 5 </ernie:tool_call>
+        //      6 <|ernie:im_end|> 7 "\n" 8 <invoke 9 " name=\"f\">" 10 <parameter
+        //      11 " name=\"x\">" 12 ok 13 </parameter> 14 </invoke> 15 hello
+        std::string eerr;
+        const char* ev =
+            "{\"{\": 0, \"}\": 1, \"<ernie:think>\": 2, \"</ernie:think>\": 3, \"<ernie:tool_call>\": 4, "
+            "\"</ernie:tool_call>\": 5, \"<|ernie:im_end|>\": 6, \"\xC4\x8A\": 7, \"<invoke\": 8, "
+            "\"\xC4\xA0name=\\\"f\\\">\": 9, \"<parameter\": 10, \"\xC4\xA0name=\\\"x\\\">\": 11, "
+            "\"ok\": 12, \"</parameter>\": 13, \"</invoke>\": 14, \"hello\": 15}";
+        const char* et = "[1, 1, 4, 4, 4, 4, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1]";
+        ReplyForm erf;
+        erf.think_open = "<ernie:think>";
+        erf.think_close = "</ernie:think>";
+        set_reply_form(erf);
+        PackVocab epv;
+        CHECK(vocab_from_pack(ev, et, 16, {6}, epv, eerr));
+        set_reply_form(ReplyForm());
+        CHECK(epv.think_open == 2 && epv.think_close == 3);
+
+        ToolForm saved_tf = tool_form();
+        ToolForm etf;
+        etf.call_open = "<ernie:tool_call>\n";
+        etf.call_close = "\n</ernie:tool_call>";
+        etf.fn_open = "<invoke name=\"";
+        etf.fn_mid = "\">";
+        etf.fn_close = "</invoke>";
+        etf.param_open = "<parameter name=\"";
+        etf.param_mid_text = "\">";
+        etf.param_mid_value = "\">";
+        etf.param_close = "</parameter>";
+        etf.text_end = "</parameter>";
+        etf.calls_share_block = true;
+        etf.trigger = "<ernie:tool_call>";
+        set_tool_form(etf);
+
+        const std::string etools =
+            R"({"kind":"tools","tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object",)"
+            R"("properties":{"x":{"type":"string"}},"required":["x"]}}}],"tool_choice":"auto"})";
+        const int64_t think_prompt[] = {2};
+        // Mentioning <ernie:tool_call> inside <ernie:think> does not trigger the tool grammar; after </ernie:think>,
+        // a compact call block and parallel calls pass with zero misses.
+        Guard gt(epv);
+        CHECK(gt.begin(etools, think_prompt, 1, eerr));
+        const int32_t seq[] = {15, 4, 15, 3, 4, 7, 8, 9, 10, 11, 12, 13, 14, 7, 8, 9, 10, 11, 12, 13, 14, 7, 5, 6};
+        CHECK(gt.scan(seq, (int) (sizeof seq / sizeof seq[0]), 0) == -1 && gt.misses() == 0);
+        // JSON schema waits for </ernie:think> before enforcing `{}`
+        Guard gj(epv);
+        CHECK(gj.begin(jo, think_prompt, 1, eerr));
+        const int32_t jseq[] = {15, 4, 3, 0, 1, 6};
+        CHECK(gj.scan(jseq, 6, 0) == -1 && gj.misses() == 0);
+        set_tool_form(saved_tf);
     }
     if (g_fail == 0) std::printf("grammar_guard_test: ok\n");
     return g_fail == 0 ? 0 : 1;

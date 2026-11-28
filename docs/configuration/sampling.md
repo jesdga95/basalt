@@ -21,7 +21,7 @@ Also read: `max_tokens` / `max_completion_tokens` (`0` or `-1` = the rest of the
 llama.cpp clients also work: `POST /tokenize` (`content`, `parse_special`) and `/detokenize` (`tokens`) use the model's tokenizer, `/props` reports `chat_template_caps` for the model (tool calls, parallel calls, reasoning effort,
 system role, preserve reasoning), `chat_template_kwargs.preserve_reasoning` keeps earlier turns' thinking in the prompt, and
 `reasoning_budget` is read on the chat endpoint: `0` is thinking off, `-1` is no cap at the highest effort, and N > 0 is an N-token
-budget at the level it names (up to 2048 low, up to 8192 medium, else high; DeepSeek renders medium as high, 75 of 100). When fields disagree, off from any of them wins, then
+budget at the level it names (up to 2048 low, up to 8192 medium, else high; DeepSeek renders medium as high, 75 of 100; Hy4-flash renders low and medium as high). When fields disagree, off from any of them wins, then
 `chat_template_kwargs.reasoning_effort`, then `reasoning_effort`, then the level a `reasoning_budget` implies, and last the entry's
 `reasoning-effort` (unset: the template's default). For the token
 cap, `reasoning_budget_tokens` wins over `thinking_budget_tokens`, then `reasoning_budget`, then `thinking.budget_tokens`.
@@ -57,8 +57,7 @@ them, and decode speed stays within a few percent.
 - **Uses:** with `response_format` set to a schema whose field is an `enum`, the `top_logprobs` at the value's first
   token give each label's probability (a classifier); in an agent, a tool call whose least likely token sits far below
   its alternative is one the model was unsure of.
-- Tokens the server writes itself (the close of a thinking budget) have none. Refused with parallel slots split over GPUs by
-  layer (pipelined batch groups).
+- Tokens the server writes itself (the close of a thinking budget) have none.
 
 ## Thinking
 
@@ -79,7 +78,7 @@ A client can end a reply's thinking while it runs: `POST /v1/answer_now` closes 
 in the same response. The engine finishes the decode window under way, so a few more thinking tokens may arrive first; the close
 then follows them, the way the budget closes, and the engine reads only the close, however long the thinking was. It works on
 `/v1/chat/completions`, `/v1/messages` and `/v1/responses`, streaming or not, and with `--parallel` slots. A request nobody asks
-runs exactly as before.
+runs unchanged.
 
 - **Naming the request:** every chat response carries `X-Request-Id`, the response's own id (`chatcmpl-...`, `msg_...`, `resp_...`,
   also the `id` of a stream's chunks). Send `{"request_id": "<id>"}`. A client that sends `x-client-request-id` with its request can
@@ -102,8 +101,8 @@ The call takes the API key like every `/v1` route. A page on another origin read
 ["answer_now", "logprobs", "documents"]}`. A client that finds `basalt` there talks to Basalt; `"answer_now" in basalt.capabilities` says the
 endpoint above is served, `"logprobs"` that logprobs come back on all three APIs with the thinking's and tool calls' tokens
 ([logprobs](#logprobs)), `"documents"` that messages may carry PDF and text documents ([documents](documents.md)), and `"video"` (only
-while video is on) that this model takes video parts now (image input on, a model that reads video, FFmpeg found:
-[video](../running.md#video)). Later features add their names to the same list.
+while video is on) that this model takes video parts (image input on, a model that reads video, FFmpeg found:
+[video](../running.md#video)).
 
 ## Thinking loops
 

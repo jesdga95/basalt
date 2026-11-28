@@ -27,6 +27,7 @@ struct Hparams {
     int image_size = 0, patch = 0, embd = 0, ffn = 0, layers = 0, heads = 0, merge = 0, proj = 0;
     int min_pixels = 0;   ///< smallest input area in pixels, when the file states one
     float eps = 0.f;
+    float rope_theta = 0.f;   ///< the rotary base, when the file states one (clip.vision.rope.freq_base)
     float mean[3] = {0, 0, 0}, std[3] = {1, 1, 1};
 };
 
@@ -46,6 +47,8 @@ public:
     void release();
 
     const Hparams& hp() const { return hp_; }
+    /// The `projector` the file was opened as (the name its model asked for).
+    const std::string& projector() const { return projector_; }
     /// A tensor by name; null when absent.
     const TensorRef* find(const std::string& name) const;
     /// A required tensor of the given type and element count (ne product); null with `err` set otherwise.
@@ -57,6 +60,7 @@ private:
     bool mapped_ = false;   ///< `map_` is a file mapping (else allocated memory the file was read into)
     size_t size_ = 0;
     Hparams hp_;
+    std::string projector_;
     std::map<std::string, TensorRef> tensors_;
 };
 

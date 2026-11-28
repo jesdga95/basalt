@@ -12,6 +12,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 #if defined(_WIN32)
 #include "basalt/platform/win.hpp"
 #include <dxgi1_4.h>
@@ -520,12 +521,13 @@ BelowFloorClock g_below;            // how long the reading has been below the f
 void guard_judge(uint64_t avail) {
     std::lock_guard<std::mutex> judge(g_judge_mu);
     const uint64_t floor = g_guard_floor.load();
+    const uint64_t hard = ram_hard_floor(floor);
     // the stall reading only matters below the floor
     const MemoryStalls stalls = ram_below_floor(avail, floor) ? memory_stalls() : MemoryStalls{};
     const uint64_t below_ms = g_below.update(
         std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(),
         ram_below_floor(avail, floor));
-    const RamLevel level = ram_level(avail, floor, kRamHardFloor, stalls, below_ms);
+    const RamLevel level = ram_level(avail, floor, hard, stalls, below_ms);
     const RamLevel was = g_judged;
     {
         std::lock_guard<std::mutex> lock(g_guard_mu);
@@ -539,8 +541,8 @@ void guard_judge(uint64_t avail) {
         basalt::log::warn("basalt", "RAM low: %llu MiB free < %llu MiB guard", mib, (unsigned long long) (floor >> 20));
     if (level == RamLevel::Critical && was != RamLevel::Critical && stalls.known)
         basalt::log::warn("basalt", "RAM critical: %llu MiB free, hard floor %llu MiB, memory stalls some "
-                          "%.0f%% full %.0f%%", mib, (unsigned long long) (kRamHardFloor >> 20), stalls.some, stalls.full);
-    if (level == RamLevel::Critical && was != RamLevel::Critical && !stalls.known && avail >= kRamHardFloor)
+                          "%.0f%% full %.0f%%", mib, (unsigned long long) (hard >> 20), stalls.some, stalls.full);
+    if (level == RamLevel::Critical && was != RamLevel::Critical && !stalls.known && avail >= hard)
         basalt::log::warn("basalt", "RAM critical: %llu MiB free, below the %llu MiB guard for %llu s", mib,
                           (unsigned long long) (floor >> 20), (unsigned long long) (below_ms / 1000));
     if (level == RamLevel::Low && was == RamLevel::Critical)
@@ -655,6 +657,8 @@ void ram_guard_pause(bool paused) {
 #if defined(_WIN32)
 namespace {
 constexpr uint64_t kPrefetchStep = 128ull << 10;
+// Windows of one prefetch ask: bounded so a batch holds at most this much memory ahead of the access.
+constexpr size_t kMaxPrefetchEntries = 512;
 
 /// The page size, so a prefetch window starts on a page boundary.
 uintptr_t page_bytes() {
@@ -670,19 +674,36 @@ uintptr_t page_bytes() {
 bool read_ahead_enabled() { return true; }
 
 void advise_willneed(const void* p, uint64_t bytes) {
-    if (p == nullptr || bytes == 0 || !read_ahead_enabled()) return;
-    // A view of a file mapping takes its pages one fault at a time as they are touched, so asking for the range
-    // ahead of the access replaces those faults with large background reads.  The hint is best effort: a range the
-    // system will not serve is skipped without an error, and pages already in memory cost nothing.  The range is
-    // asked for in bounded windows, which keeps the reads in flight - and the memory they hold - bounded instead of
-    // asking for a whole layer at once.
-    const uintptr_t pg = page_bytes(), end = (uintptr_t) p + bytes;
-    for (uintptr_t a = (uintptr_t) p & ~(pg - 1); a < end; a += kPrefetchStep) {
-        WIN32_MEMORY_RANGE_ENTRY entry{};
-        entry.VirtualAddress = (PVOID) a;
-        entry.NumberOfBytes = (SIZE_T) std::min<uintptr_t>(kPrefetchStep, end - a);
-        (void) PrefetchVirtualMemory(GetCurrentProcess(), 1, &entry, 0);
+    if (p == nullptr || bytes == 0) return;
+    advise_willneed(&p, &bytes, 1);
+}
+
+void advise_willneed(const void* const* addrs, const uint64_t* sizes, size_t n) {
+    if (addrs == nullptr || sizes == nullptr || n == 0 || !read_ahead_enabled()) return;
+    // A view of a file mapping takes its pages one fault at a time as they are touched, so asking for the ranges
+    // ahead of the access replaces those faults with large background reads. The entries of one PrefetchVirtualMemory
+    // call are read side by side; a call per window would serialize them, so the windows of every range gather into
+    // one ask, flushed in bounded batches to keep the reads in flight - and the memory they hold - bounded.
+    const uintptr_t pg = page_bytes();
+    std::vector<WIN32_MEMORY_RANGE_ENTRY> entries;
+    for (size_t i = 0; i < n; ++i) {
+        const uint8_t* p = (const uint8_t*) addrs[i];
+        const uint64_t bytes = sizes[i];
+        if (p == nullptr || bytes == 0) continue;
+        const uintptr_t end = (uintptr_t) p + bytes;
+        for (uintptr_t a = (uintptr_t) p & ~(pg - 1); a < end; a += kPrefetchStep) {
+            WIN32_MEMORY_RANGE_ENTRY entry{};
+            entry.VirtualAddress = (PVOID) a;
+            entry.NumberOfBytes = (SIZE_T) std::min<uintptr_t>(kPrefetchStep, end - a);
+            entries.push_back(entry);
+            if (entries.size() >= kMaxPrefetchEntries) {
+                (void) PrefetchVirtualMemory(GetCurrentProcess(), (ULONG) entries.size(), entries.data(), 0);
+                entries.clear();
+            }
+        }
     }
+    if (!entries.empty())
+        (void) PrefetchVirtualMemory(GetCurrentProcess(), (ULONG) entries.size(), entries.data(), 0);
 }
 
 void advise_willneed(int fd, uint64_t offset, uint64_t bytes) {
@@ -706,6 +727,11 @@ void advise_willneed(const void* p, uint64_t bytes) {
     const uintptr_t pg = ps > 0 ? (uintptr_t) ps : 4096, end = (uintptr_t) p + bytes;
     for (uintptr_t a = (uintptr_t) p & ~(pg - 1); a < end; a += kAdviseStep)
         (void) madvise((void*) a, (size_t) std::min<uintptr_t>(kAdviseStep, end - a), MADV_WILLNEED);
+}
+
+void advise_willneed(const void* const* addrs, const uint64_t* sizes, size_t n) {
+    if (addrs == nullptr || sizes == nullptr || n == 0 || !read_ahead_enabled()) return;
+    for (size_t i = 0; i < n; ++i) advise_willneed(addrs[i], sizes[i]);
 }
 
 void advise_willneed(int fd, uint64_t offset, uint64_t bytes) {
@@ -732,6 +758,17 @@ void free_aligned(void* p) {
     _aligned_free(p);
 #else
     std::free(p);
+#endif
+}
+
+void advise_hugepages(void* p, uint64_t bytes) {
+    constexpr uint64_t kHugePage = 2ull << 20;
+    if (p == nullptr || bytes < kHugePage) return;
+#if defined(_WIN32)
+    (void) p;
+    (void) bytes;
+#else
+    (void) madvise(p, (size_t) bytes, MADV_HUGEPAGE);
 #endif
 }
 
