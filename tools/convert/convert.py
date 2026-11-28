@@ -672,6 +672,10 @@ def from_checkpoint(a) -> None:
         import checkpoint_deepseek41 as D
         D.build(a, Job, fingerprint, source_record)
         return
+    if src.is_file() and json.loads(ModelFile(str(src)).read("meta")).get("arch") == "glm5next":
+        import checkpoint_glm5next as G
+        G.build(a, Job, fingerprint, source_record)
+        return
     if a.stream_shards:
         die("--stream-shards takes a deepseek41 BASE")
     partial = Path(str(out) + ".partial")

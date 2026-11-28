@@ -210,8 +210,26 @@ the 25,500 rows the gate scores: `tools/ppl_gate.py --base-stats` reading the fi
 engine's own base column reproduces.
 
 | Pack | PPL | KLD mean | KLD median | KLD p99 | Top-1 |
-| --- | --- | --- | --- | --- | --- |
-| UD-IQ1_S | 6.3141 ± 0.0958 | 0.75052 | 0.26630 | 6.0599 | 69.35% |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| UD-IQ1_S (100 chunks, base 3.2260) | 6.3141 ± 0.0958 | 0.75052 | 0.26630 | 6.0599 | 69.35% |
+| Q4_K_M (20 chunks, base 2.2714) | 2.3693 ± 0.0609 | 0.08056 | 0.00806 | 1.1767 | 92.75% |
+| NVFP4 (`nvidia/GLM-5.3-Flash-NVFP4`, 20 chunks, base 2.2714) | 2.4069 ± 0.0618 | 0.10742 | 0.01206 | 1.4997 | 91.49% |
+
+An NVFP4 pack (170.1 GiB, 159.5 GiB routed experts) can be built from `nvidia/GLM-5.3-Flash-NVFP4` against any existing
+`glm5next` base pack with:
+
+```sh
+python3 tools/convert/convert.py --sections-from BASE.basalt --checkpoint NVFP4_DIR --out GLM-5.3-Flash-NVFP4.basalt
+```
+
+`basalt-bench` on `GLM-5.3-Flash-NVFP4.basalt` (RTX 5090 32 GB at 475 W, `-p 16384 -t conv,struct,prose -r 1 --seed 7`):
+
+| test | t/s | ms a window | passes a second |
+| --- | ---: | ---: | ---: |
+| pp16384 | 23 | - | - |
+| tg conv | 13.5 | 74.1 | 13.5 |
+| tg struct | 13.5 | 74.1 | 13.5 |
+| tg prose | 15.4 | 64.9 | 15.4 |
 
 T 1, 100 chunks, the tier pinned (`--diag-tier-vram 8`: a token's worth of slots on the card, 8 of the 288 experts a
 layer in 2.17 GiB, the whole 78.0 GiB pool in RAM), 18.5 tokens/s on an RTX 5080 at `--gpu 1 --vram-reserve-mib 512`,
