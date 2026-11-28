@@ -10,7 +10,7 @@
 
 namespace basalt::program::serve {
 
-/// Apply leading stops for active slots. Any other command keeps its place before the next window.
+/// Apply leading stops for active slots. Ready only while at least one slot stays active and no other command waits.
 template <class Slot>
 bool prompt_window_queue(std::deque<std::string>& lines, std::vector<Slot>& slots) {
     while (!lines.empty()) {
@@ -21,7 +21,9 @@ bool prompt_window_queue(std::deque<std::string>& lines, std::vector<Slot>& slot
         slots[(size_t) b].stop = true;
         lines.pop_front();
     }
-    return true;
+    for (const Slot& s : slots)
+        if (s.active) return true;
+    return false;
 }
 
 /// Between two prompt chunks, run at least one ready window. Start another while less than half the chunk time has elapsed.

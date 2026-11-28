@@ -34,6 +34,8 @@ void prompt_windows() {
     commands.pop_front();
     check(prompt_window_queue(commands, slots) && commands.empty() && slots[0].stop,
           "an active slot's stop reaches the batch round before its next window");
+    slots[0].active = false;
+    check(!prompt_window_queue(commands, slots), "no active slot: no window ready");
 
     using basalt::program::serve::prompt_decode_windows;
     using namespace std::chrono_literals;
