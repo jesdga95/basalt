@@ -23,6 +23,19 @@
 
 namespace basalt::models::deepseek41 {
 
+namespace {
+
+// copies a decode window may claim per row (a window's rows route to mostly different experts)
+constexpr int kClaimsPerRow = 128;
+// tokens after which the lookup counts that choose the main card's victims halve: the experts that recur over hundreds of
+// tokens keep their slots through runs of experts that come once (core::ExpertTierSpec::victim_half_life; a prompt clears
+// the counts, session.cpp)
+constexpr int kVictimHalfLife = 256;
+// how many more lookups an admitted miss needs over its victim before promoting (core::ExpertTierSpec::admit_margin)
+constexpr int kAdmitMargin = 2;
+
+}  // namespace
+
 DsModel::~DsModel() {
     for (auto& [name, t] : dev_)
         if (t.ptr) cudaFree(t.ptr);
@@ -160,6 +173,9 @@ core::ExpertTierSpec DsModel::tier_spec() const {
     s.pool_affinity = tiers_.pool_affinity;
     s.pool_affinity_given = tiers_.pool_affinity_given;
     s.expert_profile = tiers_.expert_profile;
+    s.claims_per_row = kClaimsPerRow;
+    s.victim_half_life = kVictimHalfLife;
+    s.admit_margin = kAdmitMargin;
     s.ring_pieces = prefillp::kRingPieces;
     s.share_max_tokens = prefillp::kMaxChunk;
     // the image encoder's cuBLAS handle takes host memory when created, so it opens before the RAM tier reads the free

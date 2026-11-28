@@ -35,6 +35,8 @@ constexpr int kClaimsPerRow = 128;
 // tokens keep their slots through runs of experts that come once (core::ExpertTierSpec::victim_half_life; a prompt clears
 // the counts, session.cpp)
 constexpr int kVictimHalfLife = 256;
+// how many more lookups an admitted miss needs over its victim before promoting (core::ExpertTierSpec::admit_margin)
+constexpr int kAdmitMargin = 2;
 // The main card's copies by layer (core::ExpertTierSpec::layer_weights) for the 41 layers of 512 experts: the early layers
 // route more widely and miss far more often than layers 15, 27 and 31-33. Derived from plain decode routing traces of prose
 // and code prompts: per layer, the misses an LRU of each size leaves, priced at what that layer's CPU share costs against the
@@ -119,6 +121,7 @@ core::ExpertTierSpec Hy4Model::tier_spec() const {
     s.admit_uses = kAdmitUses;
     s.claims_per_row = kClaimsPerRow;
     s.victim_half_life = kVictimHalfLife;
+    s.admit_margin = kAdmitMargin;
     if (s.n_layers == 41 && s.n_expert == 512) s.layer_weights.assign(std::begin(kLayerSlotWeights), std::end(kLayerSlotWeights));
     s.share_max_tokens = kMaxChunk;
     s.share_stride = expert_stride();

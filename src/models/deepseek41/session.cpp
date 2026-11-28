@@ -294,6 +294,8 @@ public:
             std::string fe;
             if (!flush_features(r.pos, fe)) return {model::Status::Error, fe};
         }
+        if (!in_prompt_ || r.pos == 0) forget_tier_use();   // the prompt's first chunk: its topic may differ from the last one's
+        in_prompt_ = r.more;
         if (r.n_tokens > 1 && std::max(r.total_tokens, r.n_tokens) > prefillp::kStepPrompt) {
             std::string err;
             const int batched = r.n_tokens;
@@ -590,6 +592,8 @@ public:
         settle_tier();
         std::string err;
         if (n_rows > prefillp::kShortPrompt) release_short_prompt();
+        if (!in_prompt_ || pos == 0) forget_tier_use();   // the prompt's first chunk: its topic may differ from the last one's
+        in_prompt_ = false;
         open_prompt_path(n_rows);
         if (!ops_->ensure_positions(pos + n_rows, err)) return prompt_failed(err);
         if (!prefill_ && !make_prefill_fit(n_rows, err)) {
@@ -764,6 +768,12 @@ private:
         std::string e;
         if (core::ExpertTier* t = ops_->expert_tier(e)) t->settle();
     }
+    // A prompt starts, which may change the topic: the lookup counts that pick the main card's victims start again
+    // (core::ExpertTier::forget_use; the slots keep their experts).
+    void forget_tier_use() {
+        std::string e;
+        if (core::ExpertTier* t = ops_->expert_tier(e)) t->forget_use();
+    }
     void release_short_prompt() {
         if (!short_prompt_) return;
         cudaStreamSynchronize(stream_);
@@ -772,6 +782,7 @@ private:
     }
     // A short read's workspaces stay for the next one: the tier planned for them.
     void close_prompt_path() {
+        in_prompt_ = false;
         std::string e;
         core::ExpertTier* t = ops_->expert_tier(e);
         if (!t) return;
@@ -1464,6 +1475,7 @@ private:
     std::unique_ptr<LayerOps> ops_;
     std::unique_ptr<Prefill> prefill_;
     bool short_prompt_ = false;   // prefill_ is a short read's and stays between reads
+    bool in_prompt_ = false;      // a multi-chunk prompt is in flight (more chunks follow)
     std::unique_ptr<VisionEncoder> vis_;
     int vis_merge_ = 3, vis_min_pixels_ = 0;
     bool vis_borrowed_ = false;
