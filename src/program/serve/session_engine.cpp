@@ -3,6 +3,7 @@
 #include "session_engine.hpp"
 
 #include "batch_plan.hpp"
+#include "prompt_window.hpp"
 #include "decode_loop.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/core/device.hpp"
@@ -130,6 +131,11 @@ public:
                                               : std::string();
         std::printf("INFO logit_bias=%lld context=%lld spec=%d mtp_max=0 lookup=0%s engine=" BASALT_VERSION "\n",
                     (long long) n_vocab, (long long) o.max_context, o.spec, slots.c_str());
+    }
+    bool prompt_window_ready() {
+        if (halted() || !batch_on()) return false;
+        std::lock_guard<std::mutex> lk(in_mu);
+        return prompt_window_queue(in_lines, bs);
     }
     bool next_batch_window() override;
     bool slot_ready(int b) override { return (size_t) b >= pool_ready_.size() || pool_ready_[(size_t) b]; }
@@ -690,6 +696,8 @@ public:
             rt_.sfx->sync(ids32.data(), ids32.size());
     }
     void decode_stats_begin() {
+        // the request begins: start the expert accounting over, then take the baseline (now all zeroes)
+        rt_.session().reset_expert_counts();
         counts0_ = rt_.session().expert_counts();
         draft_log_ = basalt::core::diagnostics().draft_log.empty() ? nullptr : rt_.draft_log();
         if (draft_log_ != nullptr) {
@@ -698,6 +706,7 @@ public:
         }
     }
     int max_window() const { return rt_.session().max_window(); }
+    int max_verify_window() const { return std::max({1, rt_.session().max_window(), rt_.session().max_verify_window()}); }
     int draft_window() {
         const int T = rt_.policy->window(conf_.data(), n_draft_);
         return (int) std::max<int64_t>(1, std::min<int64_t>(T, most_rows()));
@@ -742,7 +751,7 @@ public:
         return 1;
     }
     int32_t* history_stage() {
-        history_.resize((size_t) std::max<int64_t>({(int64_t) max_window(), (int64_t) rt_.session().prompt_fold_window(), n - fold_p0}) * hist_n);
+        history_.resize((size_t) std::max<int64_t>({(int64_t) max_verify_window(), (int64_t) rt_.session().prompt_fold_window(), n - fold_p0}) * hist_n);
         return history_.data();
     }
     void upload_history(int) {}
@@ -1033,7 +1042,8 @@ bool SessionRuntime::next_batch_window() {
 // ends.
 Flow SessionRequest::admit_room() {
     const int b = runtime_.solo_slot >= 0 ? runtime_.solo_slot : runtime_.admit_slot >= 0 ? runtime_.admit_slot : 0;
-    const int64_t want = std::min<int64_t>(n + max_window(), runtime_.o.max_context);
+    const int cap = ppl != nullptr ? max_verify_window() : max_window();
+    const int64_t want = std::min<int64_t>(n + cap, runtime_.o.max_context);
     const bool batch = runtime_.admit_slot >= 0;
     basalt::model::Result r;
     if (batch && rt_.pool_waiting() > 0) r = {basalt::model::Status::Refused, "running slots wait for room"};
@@ -1056,8 +1066,7 @@ Flow SessionRequest::admit_room() {
 
 // Each run of pad tokens takes the next picture's rows from the request's embeddings file.
 Flow SessionRequest::prepare_image() {
-    // a session keeps one row of logits, so the gate scores one row per window
-    if (const Flow flow = begin_quality_gate(runtime_.o.ppl_base, runtime_.o.ppl_out, 1); flow != Flow::proceed) return flow;
+    if (const Flow flow = begin_quality_gate(runtime_.o.ppl_base, runtime_.o.ppl_out, max_verify_window()); flow != Flow::proceed) return flow;
     if (!geni) return Flow::proceed;
     std::string bad;
     std::ifstream ef(emb_path, std::ios::binary);
@@ -1119,7 +1128,9 @@ Flow SessionRequest::read_to(int64_t to) {
             r = rt_.session().prefill_embeddings(b.rows.data(), b.n_rows, at, b.grid);
             at += b.n_rows;
         } else {
-            const int64_t end = next_block_ < blocks_.size() ? std::min(to, blocks_[next_block_].at) : to;
+            const int64_t text_end = next_block_ < blocks_.size() ? std::min(to, blocks_[next_block_].at) : to;
+            const int chunk = rt_.batch_on() && !rt_.bs[(size_t) rt_.active_slot()].active ? rt_.session().prefill_window_rows() : 0;
+            const int64_t end = chunk > 0 ? std::min(text_end, at + chunk) : text_end;
             basalt::model::PrefillRequest pr;
             pr.tokens = ids32.data() + at;
             pr.n_tokens = (int) (end - at);
@@ -1141,8 +1152,17 @@ Flow SessionRequest::read_to(int64_t to) {
                 progress_line("PL", base + k);
             };
             pr.stop = [this] { return runtime_.halted(); };
+            const auto start = end < text_end ? Clock::now() : Clock::time_point{};
             r = rt_.session().prefill_chunk(pr);
-            if (!runtime_.halted()) at = end;
+            if (!runtime_.halted()) {
+                at = end;
+                if (r.ok() && at < text_end) {
+                    if (!prompt_decode_windows(start, [&] { return rt_.prompt_window_ready(); },
+                                               [&] { return rt_.next_batch_window(); })) return Flow::error;
+                    if (runtime_.halted()) { cancelled = true; return Flow::quit; }
+                    continue;   // the synchronized chunk already reported its progress
+                }
+            }
         }
         if (r.status == basalt::model::Status::Refused) {   // no room for this prompt: the engine serves on
             basalt::log::warn("basalt serve", "%s", r.message.c_str());

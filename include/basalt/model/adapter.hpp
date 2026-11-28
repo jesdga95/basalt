@@ -28,6 +28,7 @@ class GgufFile;
 }
 namespace basalt::core {
 struct ConversationKv;
+struct Json;
 class LoadPlan;
 }
 namespace basalt::program {
@@ -154,6 +155,8 @@ public:
     virtual ~ModelSession() = default;
     virtual Result decode_window(const DecodeRequest& r) = 0;
     virtual Result prefill_chunk(const PrefillRequest& r) = 0;
+    /// A synchronized text chunk after which other sessions can decode; 0 keeps the whole read exclusive.
+    virtual int prefill_window_rows() const { return 0; }
     /// The rows a decode_batch call holds in all; 0: this model's sessions do not batch their windows.
     virtual int batch_rows() const { return 0; }
     /// The windows reqs[0..n) of the distinct sessions[0..n) (sessions of one model, this one among them) as one batch, the
@@ -182,6 +185,9 @@ public:
     virtual Result resample_row(int row, const float* bias, int32_t& token) { (void) row; (void) bias; (void) token; return {Status::NotImplemented, "this model cannot draw again"}; }
     /// The rows a decode window may hold; 1 when the session drafts nothing.
     virtual int max_window() const { return 1; }
+    /// The rows a teacher-forced verify window (ppl= / score=) may hold, including all rows copy_logits() can read;
+    /// defaults to max_window().
+    virtual int max_verify_window() const { return max_window(); }
     /// True when the last decode_window ran uncaptured or instantiated a new CUDA graph.
     virtual bool window_cold() const { return false; }
     virtual int prompt_fold_window() const { return 1; }
@@ -253,6 +259,9 @@ public:
     /// read from the file.
     struct ExpertCounts { int64_t hits = 0, lookups = 0, offloaded = 0, files = 0; };
     virtual ExpertCounts expert_counts() const { return {}; }
+    /// Start the expert accounting over.  The hit rate the server reports is per request; a cumulative tally read against
+    /// a per-request denominator reads over 100% once promotion has moved experts between VRAM and RAM mid-session.
+    virtual void reset_expert_counts() {}
     /// The experts each GPU holds now (CUDA ordinal, slots, their VRAM bytes); empty without routed experts.
     struct CardExperts { int device = 0; int64_t slots = 0; uint64_t bytes = 0; };
     virtual std::vector<CardExperts> experts_by_card() const { return {}; }
@@ -376,12 +385,20 @@ public:
     virtual int planned_spec(const program::CommonOptions& o) const;
     /// The flags the quality gate starts this model with, space separated.
     virtual const char* quality_flags() const { return ""; }
-    /// The model's name as a community benchmark row records it; empty for a model that has none.
-    virtual const char* model_name() const { return ""; }
+    /// The model's name as a community benchmark row records it, for the pack whose metadata is `gguf_kv`; empty for a
+    /// model that has none.
+    virtual const char* model_name(const core::Json& gguf_kv) const {
+        (void) gguf_kv;
+        return "";
+    }
     /// The KV cache format a community benchmark row runs this model with when it takes no int8; empty: its default.
     virtual const char* community_kv() const { return ""; }
-    /// The quant label of a community row when the pack's name carries none (its name ends in no format word); empty: "unknown".
-    virtual const char* community_quant() const { return ""; }
+    /// The quant label of a community row when the pack's name carries none (its name ends in no format word), for the
+    /// pack whose metadata is `meta`; empty: "unknown".
+    virtual const char* community_quant(const core::Json& meta) const {
+        (void) meta;
+        return "";
+    }
     /// The widest window the gate scores on this model; 0 takes what the request asks.
     virtual int quality_window() const { return 1; }
     /// The most parallel slots (--batch) the model batches: each slot's window takes at least one row of a batch window. A
@@ -397,6 +414,8 @@ public:
         const char* name = "";
         void (*split)(const char* text, size_t size, std::vector<size_t>& ends) = nullptr;
         bool ignore_merges = false;
+        /// SentencePiece's BPE with byte fallback (program::Tokenizer::set_sentencepiece).
+        bool sentencepiece = false;
     };
     virtual PreTokenizer pretokenizer() const = 0;
     virtual program::grammar::ToolForm tool_form() const = 0;

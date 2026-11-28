@@ -36,13 +36,10 @@ constexpr int kClaimsPerRow = 128;
 // the counts, session.cpp)
 constexpr int kVictimHalfLife = 256;
 // The main card's copies by layer (core::ExpertTierSpec::layer_weights) for the 41 layers of 512 experts: the early layers
-// route more widely and miss far more often (layers 0-3 sent 2.3-2.9 experts a token to the CPU at 141 copies each,
-// layers 15, 27 and 31-33 under 0.6). From 768-token plain decode routing traces of one prose and one code prompt
-// (2026-11-19, Hy4-flash-NVFP4.basalt, RTX 5090 + RTX 5060 Ti, 141 copies a layer at the time): per layer, the misses an
-// LRU of each size leaves, priced at what that layer's CPU share took (93 us an expert, the MoE's GPU share 75 us), and
-// the copies given four at a time where they save the most. The table keeps half of that move (0.5 + 0.5 x copies over
-// their mean): the whole of it took struct's six-row windows of repeated keys down 2% on serve, half of it took them up
-// 4.6% and prose up 2.3% (bench.sh, none of its fixtures in the traces).
+// route more widely and miss far more often than layers 15, 27 and 31-33. Derived from plain decode routing traces of prose
+// and code prompts: per layer, the misses an LRU of each size leaves, priced at what that layer's CPU share costs against the
+// MoE's GPU share, and the copies given four at a time where they save the most. The table keeps half of that move
+// (0.5 + 0.5 x copies over their mean): the whole of it favours short windows of repeated keys less than the half does.
 constexpr float kLayerSlotWeights[41] = {1.380f, 1.420f, 1.410f, 1.310f, 1.195f, 1.155f, 1.080f, 1.195f, 1.065f, 1.195f, 1.295f,
                                          1.025f, 1.165f, 1.240f, 1.065f, 0.725f, 0.940f, 0.785f, 1.040f, 0.925f, 1.265f, 1.010f,
                                          0.910f, 0.800f, 0.995f, 0.925f, 0.840f, 0.725f, 0.770f, 0.925f, 0.870f, 0.725f, 0.725f,
@@ -75,6 +72,14 @@ const DevTensor* Hy4Model::tensor(const std::string& name) const {
 bool Hy4Model::embedding_row(int32_t token, float* out) const {
     const uint64_t n = (uint64_t) geo().n_embd;
     if (token < 0 || (int64_t) token >= geo().n_vocab) return false;
+    if (embd_type_ == kTypeBF16) {
+        const uint16_t* row = reinterpret_cast<const uint16_t*>(embd_.data()) + (uint64_t) token * n;
+        for (uint64_t i = 0; i < n; ++i) {
+            const uint32_t u = (uint32_t) row[i] << 16;
+            std::memcpy(out + i, &u, 4);
+        }
+        return true;
+    }
     const uint8_t* row = embd_.data() + (uint64_t) token * (n / 32) * 34;
     for (uint64_t b = 0; b < n / 32; ++b) dequantize_q8_0(row + b * 34, out + b * 32);
     return true;
@@ -115,7 +120,7 @@ core::ExpertTierSpec Hy4Model::tier_spec() const {
     s.claims_per_row = kClaimsPerRow;
     s.victim_half_life = kVictimHalfLife;
     if (s.n_layers == 41 && s.n_expert == 512) s.layer_weights.assign(std::begin(kLayerSlotWeights), std::end(kLayerSlotWeights));
-    s.share_max_tokens = 16384;
+    s.share_max_tokens = kMaxChunk;
     s.share_stride = expert_stride();
     s.lend_segment = kExpertLendSegment;
     s.host.bytes = [this] { return engram_ ? engram_->ram_bytes() : 0; };
@@ -156,9 +161,10 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
     uint64_t dense = 0;
     for (const auto& [name, t] : pack_.tensors) {
         if (name == "token_embd.weight") {
-            if (t.type != kTypeQ8_0 || t.shape.size() != 2 || t.shape[0] != (uint64_t) g.n_embd) {
-                return {model::Status::Error, "hy4flash: token_embd.weight is not Q8_0 [n_embd][vocab]"};
+            if ((t.type != kTypeQ8_0 && t.type != kTypeBF16) || t.shape.size() != 2 || t.shape[0] != (uint64_t) g.n_embd) {
+                return {model::Status::Error, "hy4flash: token_embd.weight is not Q8_0 or BF16 [n_embd][vocab]"};
             }
+            embd_type_ = t.type;
             embd_.resize(t.bytes);
             core::LoadItem it;
             it.file = file;

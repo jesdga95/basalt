@@ -663,6 +663,11 @@ def make_handler(target: Service | Router):
                     "/tokenize", "/detokenize", "/v1/completions", "/api/v1/generate",
                     "/api/extra/generate/stream", "/api/extra/tokencount")
                 self.svc = router.shown() if raw_model_optional else router.service_for(requested)
+                if self.svc is None and not router.multi and isinstance(requested, str) and requested.strip():
+                    # One model loaded: the name cannot route anywhere else, so an unknown one is still served by it,
+                    # as Strata and llama.cpp's single-model servers do (#456). The reply names the served model, never
+                    # the requested one (below). A missing or blank name stays a 404: a conversation must name its model.
+                    self.svc = router.shown()
                 if self.svc is None:
                     self._unknown_model(path, requested)
                     return
@@ -1389,9 +1394,13 @@ class Server(ThreadingHTTPServer):
 
     router: Router | None = None
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, server_address, request_handler_cls, *args, **kwargs):
+        # socketserver only knows AF_INET; an IPv6 literal needs the other family, or the
+        # bind fails with getaddrinfo and the port probe blames a port that is free
+        if ":" in server_address[0]:
+            self.address_family = socket.AF_INET6
         self.log_stop = threading.Event()
-        super().__init__(*args, **kwargs)
+        super().__init__(server_address, request_handler_cls, *args, **kwargs)
 
     def server_bind(self):
         if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
