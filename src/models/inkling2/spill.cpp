@@ -10,12 +10,16 @@ uint64_t round_up(uint64_t v, uint64_t g) { return g ? (v + g - 1) / g * g : v; 
 
 bool plan_spill(int n_layers, int n_expert, const std::vector<uint64_t>& stride, uint64_t gran,
                 const std::vector<std::pair<int32_t, int32_t>>& rank, uint64_t need, int64_t keep, SpillPlan& out,
-                std::string& err) {
+                std::string& err, const std::vector<int>& visits) {
     out = SpillPlan{};
     out.slot.assign((size_t) n_layers, {});
     out.n_spill.assign((size_t) n_layers, 0);
     if ((int) stride.size() != n_layers) {
         err = "spill plan: a stride per layer is needed";
+        return false;
+    }
+    if (!visits.empty() && (int) visits.size() != n_layers) {
+        err = "spill plan: a visit count per layer is needed";
         return false;
     }
     for (int l = 0; l < n_layers; ++l) out.full += (uint64_t) n_expert * stride[(size_t) l];
@@ -35,6 +39,19 @@ bool plan_spill(int n_layers, int n_expert, const std::vector<uint64_t>& stride,
             for (int l = 0; l < n_layers; ++l) order.emplace_back(l, e);
     }
     std::vector<std::vector<uint8_t>> away((size_t) n_layers, std::vector<uint8_t>((size_t) n_expert, 0));
+    for (const auto& [l, e] : order) {
+        if (l < 0 || l >= n_layers || e < 0 || e >= n_expert || away[(size_t) l][(size_t) e]) {
+            err = "spill plan: the profile ranks a pair twice or out of range";
+            return false;
+        }
+        away[(size_t) l][(size_t) e] = 1;
+    }
+    for (auto& row : away) std::fill(row.begin(), row.end(), 0);
+    if (!visits.empty()) {
+        std::stable_sort(order.begin(), order.end(), [&](const auto& a, const auto& b) {
+            return std::max(1, visits[(size_t) a.first]) < std::max(1, visits[(size_t) b.first]);
+        });
+    }
     // a spilled layer's device bytes: its kept slots, rounded up; the rest of its range is the shared staging
     const auto own = [&](int l) { return round_up((uint64_t) (n_expert - out.n_spill[(size_t) l]) * stride[(size_t) l], gran); };
     const auto tail = [&](int l) { return round_up((uint64_t) n_expert * stride[(size_t) l] + kSlotGuard, gran) - own(l); };
