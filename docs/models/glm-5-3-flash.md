@@ -45,9 +45,8 @@ The tier is the model's, not a variant: experts are homed in RAM when RAM takes 
 fills the rest of its free memory with copies (`expert homes of 288 per layer: main card 0, ... RAM 288`,
 `VRAM expert tier 7.04 GiB, 26 of 288 experts per layer`). A window's routed experts are then split between
 the card's grouped kernels and the CPU pool, and the line `TIER final: N lookups: A% VRAM, B% bus copy, C%
-CPU` says how it went. That line is the only account the model gives: `ModelSession::expert_counts()` is not
-implemented for this arch, so the per-request counters a batch or serve run prints when a request finishes
-(`decode routed experts 0: VRAM hits 0.0%, peer GPU/PCIe 0.0%, CPU 0.0%`) read zero whatever the tier did.
+CPU` says how it went. `ModelSession::expert_counts()` also reports the per-request VRAM, peer/PCIe, and CPU
+routed-expert counts when a request finishes.
 
 **The two paths are not the same numbers, and the tier's choice between them is not a function of the input.**
 The card multiplies a `q8_1` activation quantized on the device; the pool multiplies the activation
@@ -83,7 +82,7 @@ pin agree pick for pick, which is why every number in this page is quoted with o
 mixture-of-experts models use ([several GPUs](../configuration/gpus.md)): the start adds
 `peer GPU 1: 2205 experts` - the peer's CUDA ordinal, which is 1 inside the narrowed view however `nvidia-smi`
 numbers it - and reads `expert homes of 288 per layer: main card A, second card B, RAM C, file D`, and `TIER final`
-gains a `B% second card` term between VRAM and bus copy. That line is still the only account.
+gains a `B% second card` term between VRAM and bus copy.
 
 The peer computes its experts with the card's own grouped kernels, over a `q8_1` copy of the same block activations
 the card quantizes on the device, so its rows are card rows rather than pool rows: the difference between the two
