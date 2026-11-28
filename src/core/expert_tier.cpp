@@ -804,6 +804,7 @@ void ExpertTier::begin_token(int n_tokens) {
     token_ += (uint64_t) n_tokens;
     claims_ = 0;
     claim_cap_ = s_.claims_per_row > 0 ? s_.claims_per_row * std::max(n_tokens, 1) : (int) kMaxPending;
+    window_tokens_.store(std::max(n_tokens, 1), std::memory_order_relaxed);
 }
 
 void ExpertTier::forget_use() { std::fill(looks_.begin(), looks_.end(), (uint16_t) 0); }
@@ -946,7 +947,17 @@ void ExpertTier::start_cpu_window(int layer, const float* x, const Lookup& lk, c
     if (n) pool_->start_split_multi_native(f, cpu_jobs_, n);
 }
 
-void ExpertTier::finish_cpu() { pool_->finish_split_multi_native(); }
+void ExpertTier::finish_cpu() {
+    pool_->finish_split_multi_native();
+    if (!fetch_active_.exchange(false, std::memory_order_acquire)) return;
+    const cudaError_t q = cudaEventQuery(fetch_ev_);   // never a sync: the bus may still be copying
+    if (q == cudaSuccess || q == cudaErrorNotReady) {
+        // the CPU share just joined: the bus still busy says its share of the window was too big, idle says it was small
+        const int reg = core::policy::bus_regime(window_tokens_.load(std::memory_order_relaxed));
+        const float cur = bus_share_[reg].load(std::memory_order_relaxed);
+        bus_share_[reg].store(core::policy::update_bus_share(cur, q == cudaErrorNotReady), std::memory_order_relaxed);
+    }
+}
 
 int32_t ExpertTier::oldest_slot(int layer, bool homes_too, uint64_t& best) const {
     int32_t slot = -1;
@@ -1155,6 +1166,7 @@ void ExpertTier::pump(int layer, int pieces) {
 }
 
 int ExpertTier::fetch(int layer, Lookup& lk, const Use* use) {
+    fetch_active_.store(false, std::memory_order_relaxed);   // an early return leaves no stale fetch for finish_cpu to observe
     // with the RAM tier caching the file the bus stays with the reads and the promotions
     if (s_.diag_tier_frozen || reads_.is_open()) return 0;
     int np = 0, nf = 0;
@@ -1162,7 +1174,12 @@ int ExpertTier::fetch(int layer, Lookup& lk, const Use* use) {
     const auto eligible = [&](int i) { return !lk.dropped[i] && pinned(layer, lk.experts[i]) && (s_.admit_uses == 0 || lk.again[i]); };
     for (int i = 0; i < lk.k; ++i)
         if (!lk.dev[i] && !lk.peer[i] && !lk.dropped[i]) ++(eligible(i) ? np : nf);
-    int left = core::policy::bus_count(np, nf);
+    // a card whose link is the only bus (no second card): its share of the misses learns itself to its machine's bus
+    // and CPU; with a second card the even split stays, so the second card's link keeps its peer_bus_count share
+    int left = peers_.empty()
+                   ? core::policy::adaptive_bus_count(
+                         np, nf, bus_share_[core::policy::bus_regime(window_tokens_.load(std::memory_order_relaxed))].load(std::memory_order_relaxed))
+                   : core::policy::bus_count(np, nf);
     // A second card fetches some over its own link into a scratch slot and computes them there. Their main card slots are
     // claimed all the same, filled behind the window's work as a promotion is, so every expert's place is the one the
     // main card's link alone would have given it.
@@ -1200,6 +1217,7 @@ int ExpertTier::fetch(int layer, Lookup& lk, const Use* use) {
         ++fetched_;
     }
     if (started) cudaEventRecord(fetch_ev_, fetch_stream_);
+    if (started > 0 && peers_.empty()) fetch_active_.store(true, std::memory_order_release);   // finish_cpu weighs this fetch's event against the CPU share
     return started;
 }
 
@@ -1637,9 +1655,16 @@ void ExpertTier::set_free_floor(int64_t mib) { free_floor_ = mib < 0 ? start_flo
 void ExpertTier::report(const char* tag) const {
     const int64_t n = hits_ + cpu_ + fetched_ + peer_hits_;
     if (n == 0) return;
-    basalt::log::info(s_.area.c_str(), "TIER %s: %lld lookups: %.1f%% VRAM, %.1f%% second card, %.1f%% bus copy, %.1f%% CPU (file %.1f%%); promoted %lld, dropped %lld", tag,
-                 (long long) n, 100.0 * (double) hits_ / (double) n, 100.0 * (double) peer_hits_ / (double) n, 100.0 * (double) fetched_ / (double) n,
-                 100.0 * (double) cpu_ / (double) n, 100.0 * (double) file_hits_ / (double) n, (long long) promoted_, (long long) dropped_);
+    if (peers_.empty())   // the adaptive bus/CPU split is only live without a second card: show where its shares settled
+        basalt::log::info(s_.area.c_str(), "TIER %s: %lld lookups: %.1f%% VRAM, %.1f%% second card, %.1f%% bus copy, %.1f%% CPU (file %.1f%%); promoted %lld, dropped %lld, bus %.0f%%/%.0f%%", tag,
+                     (long long) n, 100.0 * (double) hits_ / (double) n, 100.0 * (double) peer_hits_ / (double) n, 100.0 * (double) fetched_ / (double) n,
+                     100.0 * (double) cpu_ / (double) n, 100.0 * (double) file_hits_ / (double) n, (long long) promoted_, (long long) dropped_,
+                     100.0 * (double) bus_share_[0].load(std::memory_order_relaxed),
+                     100.0 * (double) bus_share_[1].load(std::memory_order_relaxed));
+    else
+        basalt::log::info(s_.area.c_str(), "TIER %s: %lld lookups: %.1f%% VRAM, %.1f%% second card, %.1f%% bus copy, %.1f%% CPU (file %.1f%%); promoted %lld, dropped %lld", tag,
+                     (long long) n, 100.0 * (double) hits_ / (double) n, 100.0 * (double) peer_hits_ / (double) n, 100.0 * (double) fetched_ / (double) n,
+                     100.0 * (double) cpu_ / (double) n, 100.0 * (double) file_hits_ / (double) n, (long long) promoted_, (long long) dropped_);
     if (reads_.is_open())
         basalt::log::info(s_.area.c_str(), "TIER %s: %lld experts read into the RAM tier (%s)", tag, (long long) read_,
                           reads_.unbuffered() ? "unbuffered" : "through the file cache");

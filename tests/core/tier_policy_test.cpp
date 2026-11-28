@@ -67,6 +67,51 @@ int main() {
             CHECK(n >= 0 && n <= bus_count(p, f) - n);   // the main card's link keeps at least as many
         }
 
+    // adaptive bus/CPU split: at the even share it is exactly bus_count, and the share only walks the split, never
+    // dropping a bus fetch as it grows, keeping every file-backed miss with the CPU and never fetching more than pinned
+    for (int p = 0; p <= 24; ++p)
+        for (int f = 0; f <= 12; ++f) {
+            CHECK(adaptive_bus_count(p, f, kBusShareInit) == bus_count(p, f));
+            CHECK(adaptive_bus_count(p, f, 0.0f) == adaptive_bus_count(p, f, kBusShareMin));   // shares below clamp to the floor
+            CHECK(adaptive_bus_count(p, f, 1.0f) == adaptive_bus_count(p, f, kBusShareMax));   // ... and above to the ceiling
+            int prev = -1;
+            for (int i = 0; i <= 100; ++i) {   // monotone and within bounds across every share
+                const int b = adaptive_bus_count(p, f, 0.01f * (float) i);
+                CHECK(b >= 0 && b <= p);
+                CHECK(p + f - b >= f);   // the CPU always takes every file-backed miss
+                CHECK(b >= prev);
+                prev = b;
+            }
+        }
+    CHECK(adaptive_bus_count(0, 5, kBusShareMax) == 0);   // no pinned miss: no bus fetch
+    CHECK(adaptive_bus_count(10, 0, kBusShareMin) >= 1);  // the floor share still keeps a pinned miss on the bus
+
+    // one fetch observation nudges one step toward the idle side and the share never leaves the band
+    CHECK(update_bus_share(kBusShareInit, true) == kBusShareInit - kBusShareStep);
+    CHECK(update_bus_share(kBusShareInit, false) == kBusShareInit + kBusShareStep);
+    CHECK(update_bus_share(kBusShareMin, true) == kBusShareMin);
+    CHECK(update_bus_share(kBusShareMax, false) == kBusShareMax);
+    {
+        float down = kBusShareInit;
+        for (int i = 0; i < 1000; ++i) down = update_bus_share(down, true);
+        CHECK(down == kBusShareMin);
+        float up = kBusShareInit;
+        for (int i = 0; i < 1000; ++i) up = update_bus_share(up, false);
+        CHECK(up == kBusShareMax);
+        for (int i = 1; i < 120; ++i) {   // every share with a whole step free on both sides moves exactly one, down when busy, up when idle
+            const float s = kBusShareMin + kBusShareStep * (float) i;
+            if (s - kBusShareStep < kBusShareMin || s + kBusShareStep > kBusShareMax) continue;
+            CHECK(update_bus_share(s, true) == s - kBusShareStep);
+            CHECK(update_bus_share(s, false) == s + kBusShareStep);
+        }
+    }
+
+    // the decode-window regimes: the small windows of at most kBusSmallMaxTokens, and the longer ones
+    CHECK(bus_regime(1) == 0);
+    CHECK(bus_regime(kBusSmallMaxTokens) == 0);
+    CHECK(bus_regime(kBusSmallMaxTokens + 1) == 1);
+    CHECK(bus_regime(8) == 1);
+
     // slots by layer weight: the uniform total, within the bounds, deterministic; no weights or equal ones: uniform
     {
         CHECK(layer_slots(141, {}, 16, 512).empty());

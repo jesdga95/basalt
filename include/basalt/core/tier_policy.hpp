@@ -238,6 +238,39 @@ inline int peer_bus_count(int pinned, int file) {
     return 2 * bus >= pinned + file ? bus / 2 : 0;
 }
 
+/// The bus's share of the misses an adaptive split hands to the PCIe bus instead of the CPU experts, per card and
+/// decode-window regime (bus_regime): it starts at the even split, where adaptive_bus_count is bus_count, and walks
+/// by kBusShareStep toward whatever the machine's bus and CPU finish first.
+constexpr float kBusShareInit = 0.50f;
+constexpr float kBusShareMin = 0.15f;
+constexpr float kBusShareMax = 0.75f;
+constexpr float kBusShareStep = 0.005f;
+constexpr int kBusSmallMaxTokens = 2;   // a window of at most this many tokens is the small regime
+constexpr int kBusRegimes = 2;
+
+/// The regime a window of `n_tokens` decodes in: 0 the short windows, 1 the longer ones; their bus fetches and CPU
+/// experts overlap differently, so each keeps its own share.
+inline int bus_regime(int n_tokens) { return n_tokens <= kBusSmallMaxTokens ? 0 : 1; }
+
+/// Like bus_count, at `share` instead of the even split: of `pinned + file` misses, `share` of them (rounded down)
+/// would go to the bus, but the CPU keeps every file-backed one and the bus never takes more than `pinned`.
+/// At share == kBusShareInit this is exactly bus_count.
+inline int adaptive_bus_count(int pinned, int file, float share) {
+    const float s = std::clamp(share, kBusShareMin, kBusShareMax);
+    const int m = pinned + file;
+    const int want_bus = (int) ((float) m * s);
+    const int cpu = std::max(file, m - want_bus);
+    const int n = m - cpu;
+    return n < 0 ? 0 : n > pinned ? pinned : n;
+}
+
+/// One fetch observation (the CPU share joined, the bus not awaited): the share shrinks when the bus was still busy,
+/// grows when it was idle, and always stays in [kBusShareMin, kBusShareMax].
+inline float update_bus_share(float share, bool bus_busy) {
+    const float next = share + (bus_busy ? -kBusShareStep : kBusShareStep);
+    return next < kBusShareMin ? kBusShareMin : next > kBusShareMax ? kBusShareMax : next;
+}
+
 /// The second card's share is queued before its plan, so its grouped kernels run this many groups side by side and stride
 /// over the rest: about the experts a window of `n_tok` rows sends it.
 inline int64_t peer_groups(int n_tok) { return 2 * (int64_t) n_tok + 1; }
