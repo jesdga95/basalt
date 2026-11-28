@@ -1618,6 +1618,7 @@ bool InklingModel::lend_room(uint64_t bytes, std::string& err) {
     // the region beside the card's spare and the reserve the card holds now (a reserve it could not meet stays unmet)
     // (the copies go by the counted room, the layers below by the card's own free memory: those come back byte for byte)
     const uint64_t room0 = room();
+    if (lend_keep_ == 0) lend_keep_ = std::max<uint64_t>(room0, 1);   // what the refill restores
     const uint64_t want = bytes + std::min<uint64_t>(held_free(kCardSpare), std::max<uint64_t>(room0, kCardSpare));
     size_t free_b = 0, total_b = 0;
     basalt::core::gpu_mem_info(&free_b, &total_b);
@@ -1678,7 +1679,9 @@ void InklingModel::refill() {
     const int64_t before = copies() ? promoted() : 0;
     if (copies() && !lent_) {
         const int64_t before_total = card_copies();
-        promote(held_free(kCardSpare));
+        // back to the room the card had before the lend (a grow may have left less than the start spare), never below
+        // the reserve a VRAM request holds; with no lend recorded, the start spare
+        promote(lend_keep_ ? std::max<uint64_t>(lend_keep_, reserve_) : held_free(kCardSpare));
         note_shortage("image encoder refill");
         log_copy_change("image encoder refill", before_total);
     }
@@ -1689,6 +1692,7 @@ void InklingModel::refill() {
                           (long long) lend_copies_, layers, (double) back / (double) kGiB, lend_ms_, ms, (long long) (promoted() - before));
     lend_ms_ = 0;
     lend_copies_ = 0;
+    lend_keep_ = 0;
 }
 
 }  // namespace basalt::models::inkling2
