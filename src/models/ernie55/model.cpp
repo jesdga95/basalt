@@ -228,8 +228,9 @@ model::SplitSpec ErnieModel::split_spec(const model::GpuCards& c) const {
     }
     s.room = split_room_;
     split_spec_ = s;   // mandatory non-expert bytes: split_place validates moved cuts against these, not optional experts
-    // Let both cards' leftover expert VRAM weigh every MoE layer equally for automatic cuts: otherwise head_side
-    // (head + drafter) exceeds half the non-expert bytes and leaves card 1 with zero layers.
+    // Distribute both cards' leftover expert VRAM across MoE layers with a smooth early-layer weight (1.30 down to
+    // 0.70, mean 1.0): early MoE layers route wider and need more LRU slots per layer to equalize miss rates across
+    // both cards, while keeping the cut hardware-independent across any GPU VRAM pairing and context size.
     uint64_t base_total = s.fixed[0] + s.fixed[1];
     int n_moe = 0;
     for (int l = 0; l < g.n_layers; ++l) {
@@ -240,11 +241,18 @@ model::SplitSpec ErnieModel::split_spec(const model::GpuCards& c) const {
     }
     if (c.diag_cut <= 0 && c.cards.size() == 2 && c.cards[0].device != c.cards[1].device && n_moe > 0 &&
         room_total > base_total) {
-        const uint64_t per_moe = (room_total - base_total) * 3 / 4 / (uint64_t) n_moe;
+        const uint64_t expert_pool = (room_total - base_total) * 3 / 4;
+        const double denom = n_moe > 1 ? (double) (n_moe - 1) : 1.0;
+        int moe_i = 0;
         for (int l = 0; l < g.n_layers && (size_t) l < pack_.experts.size(); ++l) {
             if (l < g.n_dense || !pack_.experts[(size_t) l].present) continue;
             const uint64_t full_e = pack_.experts[(size_t) l].blob_bytes * (uint64_t) g.n_expert;
-            if (full_e > 0) s.layer[(size_t) l] += std::min(per_moe, full_e);
+            if (full_e > 0) {
+                const double w = n_moe > 1 ? (1.30 - 0.60 * ((double) moe_i / denom)) : 1.0;
+                const uint64_t share = (uint64_t) ((double) expert_pool * (w / (double) n_moe));
+                s.layer[(size_t) l] += std::min(share, full_e);
+                ++moe_i;
+            }
         }
     }
     return s;
