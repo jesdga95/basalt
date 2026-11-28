@@ -82,11 +82,11 @@ pin agree pick for pick, which is why every number in this page is quoted with o
 
 ## Two cards
 
-`--gpu 1,0 --gpu-mode peer` deals a second card a block of layers' expert homes, in the shared tier the other
-mixture-of-experts models use ([several GPUs](../configuration/gpus.md)): the start adds
-`peer GPU 1: 2205 experts` - the peer's CUDA ordinal, which is 1 inside the narrowed view however `nvidia-smi`
-numbers it - and reads `expert homes of 288 per layer: main card A, second card B, RAM C, file D`, and `TIER final`
-gains a `B% second card` term between VRAM and bus copy.
+`--gpu 0,1 --gpu-mode peer` deals a second card a block of layers' expert homes, in the shared tier the other
+mixture-of-experts models use ([several GPUs](../configuration/gpus.md)). The start adds `peer GPU 1: 2205 experts` -
+the peer's CUDA ordinal, which is 1 inside the narrowed view however `nvidia-smi` numbers that card and whatever
+order the two were given in - and reads `expert homes of 288 per layer: main card A, second card B, RAM C, file D`;
+`TIER final` gains a `B% second card` term between VRAM and bus copy.
 
 The peer computes its experts with the card's own grouped kernels, over a `q8_1` copy of the same block activations
 the card quantizes on the device, so its rows are card rows rather than pool rows: the difference between the two
@@ -118,9 +118,12 @@ Pin the tier when a number has to read across runs; the arms never agree pick fo
 the main card or RAM would otherwise have had:
 
 ```
-bin/basalt --model GLM5.3-Flash-UD-IQ1_S.basalt --gpu 1              --diag-tier-frozen ...
-bin/basalt --model GLM5.3-Flash-UD-IQ1_S.basalt --gpu 1,0 --gpu-mode peer --diag-tier-frozen ...
+bin/basalt --model GLM5.3-Flash-UD-IQ1_S.basalt --gpu 0              --diag-tier-frozen ...
+bin/basalt --model GLM5.3-Flash-UD-IQ1_S.basalt --gpu 0,1 --gpu-mode peer --diag-tier-frozen ...
 ```
+
+Both arms name the main card first. Where the Blackwell card is not ordinal 0, its ordinal goes first: `--gpu 1`
+alone and `--gpu 1,0 --gpu-mode peer` reach the same two arms on such a machine.
 
 `--diag-tier-vram` is the other pin, but it caps the main card's slots only: it leaves the deal of the peer's homes
 alone, so use `--diag-tier-frozen` across a peer comparison. It is also a different regime, because frozen switches
@@ -200,10 +203,11 @@ move between processes (46.9% against 48.0% of the lookups on the card) while th
   is what would move perplexity by a multiple, and it does not.
   Reproduce it with
   `python3 tools/ppl_gate.py --model GLM5.3-Flash-UD-IQ1_S.basalt --base <llama.cpp's .kld> --out <dir> --architecture other --chunks 20`
-  and the engine's own flags after it, which the gate hands to the engine: `--gpu 1 --vram-reserve-mib 512
+  and the engine's own flags after it, which the gate hands to the engine: `--gpu 0 --vram-reserve-mib 512
   --diag-tier-vram 8` for the run above. Name the card even when one is enough: the gate puts the model on
-  `--gpu 0,1 --gpu-mode peer` by itself when it sees two cards. The rows above add `--gpu 1` for the first Basalt arm
-  and `--gpu 1,0 --gpu-mode peer` for the peer arm, both with `--vram-reserve-mib 512`.
+  `--gpu 0,1 --gpu-mode peer` by itself when it sees two cards. The rows above give the gate the main card on its own
+  for the first Basalt arm, and that card first with `--gpu-mode peer` for the peer arm, both with
+  `--vram-reserve-mib 512`.
 
 ## Against the BF16 reference
 
