@@ -335,7 +335,10 @@ bool write_container(const std::string& tmp, Header h, Srcs& srcs, std::vector<u
         ~File() {
             if (fd < 0) return;
             basalt::platform::close_fd(fd);
-            if (!whole) basalt::platform::remove_file(path);
+            try {   // a failed allocation leaves the file to the orphan pass of a later open
+                if (!whole) basalt::platform::remove_file(path);
+            } catch (const std::bad_alloc&) {
+            }
         }
     } file{basalt::platform::open_write_unbuffered(tmp), tmp};
     if (file.fd < 0) file.fd = basalt::platform::open_write_utf8(tmp);
@@ -948,9 +951,12 @@ private:
             auto it = store_.reading_.find(f.name);
             if (it != store_.reading_.end() && --it->second <= 0) store_.reading_.erase(it);
         }
-        store_.unlink_unread_locked();
-        // the block and state files that waited for it too, once no write is queued or in progress
-        if (store_.queue_.empty() && !store_.busy_) store_.gc_locked(0);
+        try {   // (run from the destructor as well: a failed allocation leaves the files to a later pass)
+            store_.unlink_unread_locked();
+            // the block and state files that waited for it too, once no write is queued or in progress
+            if (store_.queue_.empty() && !store_.busy_) store_.gc_locked(0);
+        } catch (const std::bad_alloc&) {
+        }
     }
 
     ConversationStore& store_;
@@ -1625,14 +1631,21 @@ bool ConversationStore::write(const ConversationSource& src, std::string& error,
         const std::string& staged;
         bool published = false;
         ~End() {
-            if (!published && !staged.empty()) basalt::platform::remove_file(staged);
+            // a failed allocation here leaves the files to a later pass
+            try {
+                if (!published && !staged.empty()) basalt::platform::remove_file(staged);
+            } catch (const std::bad_alloc&) {
+            }
             std::lock_guard<std::mutex> lk(st.mu_);
             if (!published) {
                 st.release_locked(job.held);
                 ++st.stats_.dropped;
             }
-            if (st.queue_.empty()) st.gc_locked(0);
-            st.unlink_unread_locked();
+            try {
+                if (st.queue_.empty()) st.gc_locked(0);
+                st.unlink_unread_locked();
+            } catch (const std::bad_alloc&) {
+            }
             st.cv_.notify_all();
         }
     } end{*this, job, staged};
