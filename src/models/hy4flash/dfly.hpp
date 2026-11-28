@@ -55,6 +55,7 @@ struct Pack;
 
 constexpr int kDflyBlock = 6;       ///< rows of a full block: the anchor and five masks
 constexpr int kDflyDrafts = kDflyBlock - 1;
+constexpr int kDflyMaxWindow = 8;   ///< widest decode window the model verifies (prompt lookup may exceed kDflyBlock)
 constexpr int kDflyTapRows = 16;    ///< rows of a window the tap keeps (the draft policy's widest window)
 constexpr int kDflyMaxLayers = 8;
 

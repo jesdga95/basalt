@@ -396,9 +396,10 @@ public:
     void end_prompt() override { release_prompt(); }
 
     int max_window() const override {
-        if (!drafter_ || m_.flags().spec < 2) return 1;
-        return std::clamp(m_.flags().spec, 1, std::min(kMaxDecodeWindow, drafter_->block_size() + 1));
+        if (m_.flags().spec < 2) return 1;
+        return std::clamp(m_.flags().spec, 1, kMaxDecodeWindow);
     }
+    bool copy_drafts() const override { return max_window() > 1; }
 
     int window_limit(int64_t pos) const override {
         if (max_window() <= 1) return 0;
