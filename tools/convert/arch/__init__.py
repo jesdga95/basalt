@@ -56,6 +56,10 @@ class Arch:
         """Meta keys read from the Hugging Face directory (--hf-dir): the license text and the config."""
         return {}
 
+    def hf_sections(self, hf_dir) -> dict[str, list[dict]]:
+        """Tensor records to preserve from selected Hugging Face checkpoint weights."""
+        return {}
+
     def license(self, kv: dict) -> dict:
         raise NotImplementedError
 
@@ -80,5 +84,5 @@ def register(arch: Arch, *names: str) -> None:
 
 def for_architecture(name) -> Arch:
     """The rules for `general.architecture`; an architecture without its own entry is converted as Flash-Next."""
-    from . import qwen4exp, deepseek41, hy4flash  # noqa: F401  (register themselves)
+    from . import qwen4exp, deepseek41, deepseek4, hy4flash  # noqa: F401  (register themselves)
     return REGISTRY.get(name) or REGISTRY["qwen4exp"]

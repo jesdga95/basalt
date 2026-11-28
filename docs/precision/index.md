@@ -13,7 +13,8 @@ Each model has one page for what it computes in and what each rounding costs. Th
   its experts dequantized to BF16, not a true BF16 model).
 - [Gemma 4](gemma4.md): weights, stages, the attention caches, quality against its BF16 reference (the CPU experts included).
 - [ERNIE-5.5-Flash](ernie55.md): weights, stages, the HCA/MLA-DSA attention caches, drafting and the lossy routing flags.
+- [DeepSeek-V4-Flash-Vision-Exp](deepseek-v4-flash-vision-exp.md): mixed-precision GGUF conversion and its source-converted text reference.
 - [How quality is measured](quality.md): the suite in brief, the lossy routing flags, greedy identity and wikitext KLD
-  (its BF16 bases and reproduction commands).
+  (including the source-converted Vision-Exp reference and reproduction commands).
 - [Quality suite](quality-suite.md): the quality measure. A stored BF16 reference on chat conversations, scored by KLD, top-1
   and PPL ratio with conversation-bootstrap error bars, paired A/B and a smoke slice.

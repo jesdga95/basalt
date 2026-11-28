@@ -380,6 +380,12 @@ if(BUILD_TESTING)
 endif()
 endif()
 
+if(BASALT_MODEL_DEEPSEEK41 OR BASALT_MODEL_DEEPSEEK4)
+add_library(vision_transformer STATIC src/vision/transformer.cu)
+target_include_directories(vision_transformer PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_gpu_include_directories})
+target_link_libraries(vision_transformer PUBLIC vision_core CUDA::cudart CUDA::cublas)
+endif()
+
 if(BASALT_MODEL_DEEPSEEK41)
 add_library(model_deepseek41 STATIC src/models/deepseek41/adapter.cpp src/models/deepseek41/tokenizer/pretok_joyai.cpp src/models/deepseek41/pack.cpp
   src/models/deepseek41/model.cpp src/models/deepseek41/session.cpp src/models/deepseek41/layer_ops.cpp
@@ -388,6 +394,20 @@ add_library(model_deepseek41 STATIC src/models/deepseek41/adapter.cpp src/models
   src/models/deepseek41/dspark.cpp src/models/deepseek41/dspark_kernels.cu)
 target_include_directories(model_deepseek41 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
 target_link_libraries(model_deepseek41 PUBLIC model tokenizer serve_shared deepseek41_kernels deepseek41_attn deepseek41_vision expert_tier tiers mmq peer_share kernels core ${_gpu_runtime_target})
+endif()
+
+if(BASALT_MODEL_DEEPSEEK4)
+add_library(model_deepseek4 STATIC src/models/deepseek4/adapter.cpp src/models/deepseek4/model.cpp
+  src/models/deepseek4/session.cpp src/models/deepseek4/prefill_ffn.cpp
+  src/models/deepseek4/dspark.cpp src/models/deepseek4/dspark_kernels.cu)
+target_include_directories(model_deepseek4 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(model_deepseek4 PUBLIC model tokenizer deepseek4_tokenizer deepseek4_model_weights
+  deepseek4_kernels deepseek4_vision_plan expert_tier tiers mmq peer_share kernels core ${_gpu_runtime_target})
+if(BUILD_TESTING)
+  add_executable(ds4_adapter_test src/models/deepseek4/adapter_test.cpp)
+  target_link_libraries(ds4_adapter_test PRIVATE model_deepseek4 warnings)
+  basalt_gpu_test(NAME ds4_adapter_test COMMAND ds4_adapter_test)
+endif()
 endif()
 
 if(BASALT_MODEL_QWEN35)
@@ -460,6 +480,10 @@ if(BUILD_TESTING)
   set_tests_properties(ds41_prefill_ffn_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 endif()
 include(src/models/deepseek41/vision/vision.cmake)
+endif()
+
+if(BASALT_MODEL_DEEPSEEK4)
+include(src/models/deepseek4/kernels.cmake)
 endif()
 
 add_executable(basalt-gguf src/artifact/gguf_reader.cpp)
@@ -657,8 +681,33 @@ add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/router.cu
                         src/kernels/cuda/route_tail_skip.cu
                         src/kernels/cuda/row_norm.cu
+                        src/kernels/cuda/sparse_mqa.cu
+                        src/kernels/cuda/sparse_mqa_out_grouped.cu
                         src/ngram/ple_reader.cpp)
 target_link_libraries(kernels PUBLIC core artifact)
+if(BUILD_TESTING)
+  # fixed expert ids mixed with score-selected routes; CPU reference, row independence and a microbench
+  add_executable(router_mixed_parity tests/kernels/router_mixed_parity.cpp)
+  target_include_directories(router_mixed_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_gpu_include_directories})
+  target_link_libraries(router_mixed_parity PRIVATE kernels warnings ${_gpu_runtime_target})
+  basalt_gpu_test(NAME router_mixed_parity COMMAND router_mixed_parity)
+  set_tests_properties(router_mixed_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  add_executable(sparse_mqa_parity tests/kernels/sparse_mqa_parity.cpp)
+  target_include_directories(sparse_mqa_parity PRIVATE ${_gpu_include_directories})
+  target_link_libraries(sparse_mqa_parity PRIVATE kernels ${_gpu_runtime_target})
+  basalt_gpu_test(NAME sparse_mqa_parity COMMAND sparse_mqa_parity)
+  set_tests_properties(sparse_mqa_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  add_executable(sparse_mqa_output_parity tests/kernels/sparse_mqa_output_parity.cpp)
+  target_include_directories(sparse_mqa_output_parity PRIVATE ${_gpu_include_directories})
+  target_link_libraries(sparse_mqa_output_parity PRIVATE kernels ${_gpu_runtime_target})
+  basalt_gpu_test(NAME sparse_mqa_output_parity COMMAND sparse_mqa_output_parity)
+  set_tests_properties(sparse_mqa_output_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  add_executable(sparse_mqa_q_heads_parity tests/kernels/sparse_mqa_q_heads_parity.cpp)
+  target_include_directories(sparse_mqa_q_heads_parity PRIVATE ${_gpu_include_directories})
+  target_link_libraries(sparse_mqa_q_heads_parity PRIVATE kernels ${_gpu_runtime_target})
+  basalt_gpu_test(NAME sparse_mqa_q_heads_parity COMMAND sparse_mqa_q_heads_parity)
+  set_tests_properties(sparse_mqa_q_heads_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+endif()
 if(BASALT_MODEL_QWEN4EXP)
 # the tensor-core prompt attention vs the FP32 kernel and FP64 (GPU, synthetic, no model); with
 if(BUILD_TESTING)
@@ -910,15 +959,22 @@ target_link_libraries(grammar PRIVATE warnings)
 
 # the C++ byte-level BPE tokenizer the engine runs on request text (CPU only)
 add_library(tokenizer STATIC src/program/tokenizer/bpe.cpp
-            src/program/tokenizer/unicode_flags.cpp src/program/tokenizer/pretok_qwen35.cpp)
+            src/program/tokenizer/unicode_flags.cpp src/program/tokenizer/pretok_qwen35.cpp
+            src/program/tokenizer/pretok_joyai.cpp)
 target_include_directories(tokenizer PUBLIC include PRIVATE src/program/tokenizer)
 target_link_libraries(tokenizer PRIVATE warnings)
+if(BASALT_MODEL_DEEPSEEK4)
+  add_library(deepseek4_tokenizer STATIC src/models/deepseek4/tokenizer/pretok_deepseek4.cpp)
+  target_include_directories(deepseek4_tokenizer PUBLIC include PRIVATE src/program/tokenizer)
+  target_link_libraries(deepseek4_tokenizer PUBLIC tokenizer PRIVATE warnings)
+endif()
 if(BUILD_TESTING)
   # built from the tokenizer sources with the standard library range checks on, so an out-of-range index aborts the test
   add_executable(tokenizer_test tests/program/tokenizer_test.cpp src/program/tokenizer/bpe.cpp
                  src/program/tokenizer/pretok_qwen35.cpp src/program/tokenizer/unicode_flags.cpp)
   if(BASALT_MODEL_DEEPSEEK41)
-    target_sources(tokenizer_test PRIVATE src/models/deepseek41/tokenizer/pretok_joyai.cpp)
+    target_sources(tokenizer_test PRIVATE src/models/deepseek41/tokenizer/pretok_joyai.cpp
+                                          src/program/tokenizer/pretok_joyai.cpp)
     target_compile_definitions(tokenizer_test PRIVATE BASALT_MODEL_DEEPSEEK41)
   endif()
   target_include_directories(tokenizer_test PRIVATE include src src/program/tokenizer)
@@ -930,6 +986,11 @@ if(BUILD_TESTING)
   basalt_embed_manifest(tokenizer_bench)
   basalt_cpu_test(NAME tokenizer_test COMMAND tokenizer_test)
   set_tests_properties(tokenizer_test PROPERTIES TIMEOUT 60)
+  if(BASALT_MODEL_DEEPSEEK4)
+    add_executable(ds4_tokenizer_test src/models/deepseek4/tokenizer/pretok_deepseek4_test.cpp)
+    target_link_libraries(ds4_tokenizer_test PRIVATE deepseek4_tokenizer warnings)
+    basalt_cpu_test(NAME ds4_tokenizer_test COMMAND ds4_tokenizer_test)
+  endif()
 endif()
 add_executable(basalt-bench src/program/bench_main.cpp src/program/quality_suite.cpp)
 basalt_ship_to_bin(basalt-bench)
@@ -1143,6 +1204,15 @@ if(Python3_Interpreter_FOUND)
                           --engine $<TARGET_FILE:basalt>
                           --model ${CMAKE_CURRENT_SOURCE_DIR}/models/Hy4-flash-NVFP4.basalt)
   set_tests_properties(hy4flash_prompt_steps_test PROPERTIES TIMEOUT 1800 SKIP_RETURN_CODE 77)
+  endif()
+  if(BASALT_MODEL_DEEPSEEK4)
+  # a read that goes back over a reply's tail, and a read stopped as it starts, in the --serve loop
+  basalt_gpu_test(NAME deepseek4_serve_steps_test
+                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/models/deepseek4/serve_steps_test.py
+                          --engine $<TARGET_FILE:basalt>
+                          --model ${CMAKE_CURRENT_SOURCE_DIR}/models/DeepSeek-v4-Vision.basalt
+                          --fixtures ${CMAKE_CURRENT_SOURCE_DIR}/data/bench/deepseek4)
+  set_tests_properties(deepseek4_serve_steps_test PROPERTIES TIMEOUT 1800 SKIP_RETURN_CODE 77)
   endif()
   basalt_cpu_test(NAME community_row_fix_test
                   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/community_row_fix_test.py
