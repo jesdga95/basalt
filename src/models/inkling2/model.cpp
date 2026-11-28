@@ -113,7 +113,7 @@ uint64_t pool_bytes(const Geometry& g, int64_t positions, bool fp8, bool int8, u
 }
 
 uint64_t shared_bytes(const Geometry& g, bool drafter, bool head) {
-    return kSharedFixed + prompt_bytes(g) + (drafter ? dspark_tap_bytes(std::max(kBatchRows, kPromptChunk)) + (32ull << 20) : 0) +   // PROMPT, DSPARK HOOKS
+    return kSharedFixed + prompt_bytes(g, drafter) + (drafter ? dspark_tap_bytes(kBatchRows) + (32ull << 20) : 0) +   // PROMPT, DSPARK HOOKS
            (head ? kernels::sampler_wide_bytes((int) g.n_vocab) : 0);
 }
 
@@ -427,10 +427,12 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
         const auto one_on = [&](int c, int64_t positions, uint64_t round) {
             return pool_bytes(g, positions, fp8_, int8_, round, cut_, c) + (c == 0 && dspark_ ? dspark_pool_bytes(pack_, positions, round, int8_) : 0);
         };
-        // the least pool: every session at its first granule (the pool takes what is left after the experts; a conversation
-        // that outgrows it waits for room or is refused); with --kv-pool off every session holds the whole context
+        // the least pool: one session at the whole context or every session at its first granule, whichever is more (the pool
+        // takes what is left after the experts, and the card's idle room holds expert copies that give way as caches grow; a
+        // conversation beyond the pool waits for room or is refused); with --kv-pool off every session holds the whole context
         const auto pool_on = [&](int c) {
-            return req.kv_pool ? (uint64_t) n_sess * one_on(c, 1, gran) : (uint64_t) n_sess * one_on(c, want, gran);
+            return req.kv_pool ? std::max(one_on(c, want, gran), (uint64_t) n_sess * one_on(c, 1, gran))
+                               : (uint64_t) n_sess * one_on(c, want, gran);
         };
         // a position's bytes in card c's pool, granules aside
         const auto per_on = [&](int c) { return one_on(c, 2, 1) - one_on(c, 1, 1); };
@@ -1606,6 +1608,10 @@ bool InklingModel::give_room(uint64_t bytes) noexcept {
     return back;
 }
 
+namespace {
+constexpr uint64_t kElasticKeep = 512 * kMiB;
+}  // namespace
+
 // [vision] ENC runs between requests and windows: once every stream is idle, nothing reads the experts until refill.
 bool InklingModel::lend_room(uint64_t bytes, std::string& err) {
     const auto t0 = std::chrono::steady_clock::now();
@@ -1616,7 +1622,8 @@ bool InklingModel::lend_room(uint64_t bytes, std::string& err) {
     // the region beside the card's spare and the reserve the card holds now (a reserve it could not meet stays unmet)
     // (the copies go by the counted room, the layers below by the card's own free memory: those come back byte for byte)
     const uint64_t room0 = room();
-    const uint64_t want = bytes + std::min<uint64_t>(held_free(kCardSpare), std::max<uint64_t>(room0, kCardSpare));
+    if (lend_keep_ == 0) lend_keep_ = std::max<uint64_t>(room0, 1);
+    const uint64_t want = bytes + std::min<uint64_t>(held_free(kElasticKeep), std::max<uint64_t>(room0, kElasticKeep));
     size_t free_b = 0, total_b = 0;
     basalt::core::gpu_mem_info(&free_b, &total_b);
     if (has_spill_ && room0 < want && promoted() > 0) {
@@ -1676,7 +1683,15 @@ void InklingModel::refill() {
     const int64_t before = copies() ? promoted() : 0;
     if (copies() && !lent_) {
         const int64_t before_total = card_copies();
-        promote(held_free(kCardSpare));
+        // back to the room the card had before the lend (a grow may have left less than the start spare), never below
+        // the reserve a VRAM request holds; subtract late_room() because promote() adds it
+        uint64_t keep = held_free(kElasticKeep);
+        if (lend_keep_) {
+            const uint64_t late = late_room();
+            const uint64_t prior = lend_keep_ > late ? lend_keep_ - late : 0;
+            keep = std::max(prior, reserve_);
+        }
+        promote(keep);
         note_shortage("image encoder refill");
         log_copy_change("image encoder refill", before_total);
     }
@@ -1687,6 +1702,7 @@ void InklingModel::refill() {
                           (long long) lend_copies_, layers, (double) back / (double) kGiB, lend_ms_, ms, (long long) (promoted() - before));
     lend_ms_ = 0;
     lend_copies_ = 0;
+    lend_keep_ = 0;
 }
 
 }  // namespace basalt::models::inkling2
