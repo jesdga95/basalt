@@ -152,12 +152,14 @@ __global__ void __launch_bounds__(256) finish_row_kernel(Finish f) {
     ring[(size_t) (a.pos[r] % kConvRing) * kWidth + c] = x0;   // a window's slots: none its rows read before it
 }
 
-// The tile shapes by the call's pairs: few pairs (a single conversation's window) take 8-entry tiles of 64 rows and
-// three stages; more take 16-entry tiles of 128 rows; a wide batch 32-entry tiles of 128 rows NVFP4 (an item reads its
-// entries' activations once for twice the weight rows), 64 MXFP8. Every shape gives an entry the same bits. MXFP8 rows
-// are twice the bytes: two stages for the wider tiles.
+// The tile shapes by the call's pairs: few pairs (a single conversation's window) take 8-entry tiles, whose weights are
+// most of the bytes: NVFP4 gate/up items of 64 rows and eight stages (an item an SM, seven chunks in flight), MXFP8 items
+// of 128 rows and three stages, NVFP4 downs 64 rows and three stages; more take 16-entry tiles of 128 rows; a wide batch
+// 32-entry tiles of 128 rows NVFP4 (an item reads its entries' activations once for twice the weight rows), 64 MXFP8.
+// Every shape gives an entry the same bits. MXFP8 rows are twice the bytes: two stages for the wider tiles.
 constexpr int kSmallPairs = 128, kWidePairs = 1024;
-template<int TY, int K> using Small = xt::Cfg<TY, K, 8, 64, 3>;
+template<int TY, int K> using Small = xt::Cfg<TY, K, 8, TY == xt::kNvfp4 ? 64 : 128, 3>;
+template<int TY, int K> using SmallGu = xt::Cfg<TY, K, 8, TY == xt::kNvfp4 ? 64 : 128, TY == xt::kNvfp4 ? 8 : 3>;
 template<int TY, int K> using Mid = xt::Cfg<TY, K, 16, 128, 2>;
 template<int TY, int K> using Wide = xt::Cfg<TY, K, 32, TY == xt::kNvfp4 ? 128 : 64, 2>;
 
@@ -221,8 +223,8 @@ void experts_gate_up(const ExpertCall& e, void* stream) {
     cudaStream_t s = (cudaStream_t) stream;
     const bool mx = e.L.gu_type == xt::kMxfp8;
     if (e.pairs < kSmallPairs) {
-        if (mx) gate_up_one<xt::kMxfp8, Small<xt::kMxfp8, kWidth>>(e, s);
-        else gate_up_one<xt::kNvfp4, Small<xt::kNvfp4, kWidth>>(e, s);
+        if (mx) gate_up_one<xt::kMxfp8, SmallGu<xt::kMxfp8, kWidth>>(e, s);
+        else gate_up_one<xt::kNvfp4, SmallGu<xt::kNvfp4, kWidth>>(e, s);
     } else if (e.pairs < kWidePairs) {
         if (mx) gate_up_one<xt::kMxfp8, Mid<xt::kMxfp8, kWidth>>(e, s);
         else gate_up_one<xt::kNvfp4, Mid<xt::kNvfp4, kWidth>>(e, s);
