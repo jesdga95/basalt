@@ -134,8 +134,12 @@ core::ExpertTierSpec Hy4Model::tier_spec(int card) const {
     }
     s.pool_affinity = flags_.pool_affinity;
     s.pool_affinity_given = flags_.pool_affinity_given;
-    // the profile ranks the 41 tier layers; a card's tier holds a part of them, which the ranks do not slice (a later round)
-    s.expert_profile = cards() == 1 ? flags_.expert_profile : std::string();
+    // the profile ranks the 41 MoE layers; a split card's tier holds a slice of them and takes its slice of the ranking
+    s.expert_profile = flags_.expert_profile;
+    if (cards() > 1) {
+        s.profile_layers = g.n_layers - g.n_dense;
+        s.profile_layer_lo = lo - g.n_dense;
+    }
     s.admit_uses = kAdmitUses;
     s.claims_per_row = kClaimsPerRow;
     s.victim_half_life = kVictimHalfLife;
@@ -236,24 +240,33 @@ model::SplitSpec Hy4Model::split_spec(const model::GpuCards& c) const {
         split_room_.push_back(r);
         room_total += r;
     }
-    // Weight each routed-expert layer by its share of the cards' leftover VRAM when planning an automatic cut:
-    // otherwise head_side alone skews the cut toward card 0 and leaves card 0 with far fewer expert slots per layer
-    // than card 1. Skipped for an explicit --diag-gpu-cut or --diag-gpu-same so optional experts never cause a refusal.
+    s.room = split_room_;
+    split_spec_ = s;   // mandatory non-expert bytes: split_place validates moved cuts against these, not optional experts
+    // Weight each routed-expert layer by its share of both cards' leftover expert VRAM for automatic cuts, scaled by
+    // each layer's undamped routing-miss weight (the inverse of kLayerSlotWeights's half-damped table) so early layers
+    // with wider routing receive proportionally more expert VRAM per layer across any GPU VRAM pairing.
     uint64_t base_total = s.fixed[0] + s.fixed[1];
-    int n_moe = 0;
+    double wsum = 0.0;
+    const bool use_weights = (g.n_layers - g.n_dense) == 41 && g.n_expert == 512;
+    auto moe_weight = [&](int l) -> double {
+        if (l < g.n_dense || (size_t) l >= pack_.experts.size() || !pack_.experts[(size_t) l].present) return 0.0;
+        if (!use_weights) return 1.0;
+        return std::max(0.1, 2.0 * (double) kLayerSlotWeights[(size_t) (l - g.n_dense)] - 1.0);
+    };
     for (int l = 0; l < g.n_layers; ++l) {
         base_total += s.layer[(size_t) l];
-        if (l >= g.n_dense && (size_t) l < pack_.experts.size() && pack_.experts[(size_t) l].blob_bytes > 0) ++n_moe;
+        wsum += moe_weight(l);
     }
-    if (c.diag_cut <= 0 && c.cards.size() == 2 && c.cards[0].device != c.cards[1].device && n_moe > 0 && room_total > base_total) {
-        const uint64_t per_moe = (room_total - base_total) * 3 / 4 / (uint64_t) n_moe;
-        for (int l = g.n_dense; l < g.n_layers && (size_t) l < pack_.experts.size(); ++l) {
+    if (c.diag_cut <= 0 && c.cards.size() == 2 && c.cards[0].device != c.cards[1].device && wsum > 0.0 && room_total > base_total) {
+        const double expert_budget = (double) ((room_total - base_total) * 3 / 4);
+        for (int l = 0; l < g.n_layers && (size_t) l < pack_.experts.size(); ++l) {
+            const double wl = moe_weight(l);
+            if (wl <= 0.0) continue;
             const uint64_t full_e = pack_.experts[(size_t) l].blob_bytes * (uint64_t) g.n_expert;
-            if (full_e > 0) s.layer[(size_t) l] += std::min(per_moe, full_e);
+            const uint64_t want_e = (uint64_t) (expert_budget * (wl / wsum));
+            if (full_e > 0) s.layer[(size_t) l] += std::min(want_e, full_e);
         }
     }
-    s.room = split_room_;
-    split_spec_ = s;   // split_place re-counts both cards' bytes from this when it moves the cut
     return s;
 }
 
@@ -363,8 +376,6 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
     const bool split_ok = split_open(req.gpus, err);
     req_ = nullptr;   // the request is the caller's: only the hooks above read it, through this pointer
     if (!split_ok) return {model::Status::Error, "hy4flash: " + err};
-    if (cards() > 1 && !req.expert_profile.empty())   // (the profile ranks the full layer list, which the per-card tiers slice)
-        basalt::log::info("basalt hy4flash", "--expert-profile: the layer split opens one tier per card over part of the layers; the profile does not apply");
 
     uint64_t dense = 0;
     for (const auto& [name, t] : pack_.tensors) {
