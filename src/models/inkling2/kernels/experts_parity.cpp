@@ -3,15 +3,19 @@
 //   - against the plain CPU reference: the dequantized weights and the activation rows as the kernels read them (f16 /
 //     bf16), double sums, the down's input rounded as the gate/up writes it; and against the kernels they replace
 //     (q8_1 activations, native_expert_grouped, moe_combine and post_conv); max abs and rel error of both;
-//   - bits: each conversation's rows alone (a single window, the small tile shape) against the same rows in a batch window
-//     of 64 segments (the wide shape) and of 8 (the middle one); a call with experts off the card (the down writes the
-//     card's rows, the others come in, then the finish) against the same call with every expert on it;
-//   - --bench: time a call (gate/up + down) and bandwidth over the experts' weights the call reads, at 1, 4, 8, 64, 256 and 320 rows.
+//   - bits: each conversation's rows alone (a single window, the small tile shape, the finish in the down's blocks or after
+//     it) against the same rows in a batch window of 64 segments (the wide shape) and of 8 (the middle one); a call with
+//     experts off the card (the down writes the card's rows, the others come in, then the finish) against the same call
+//     with every expert on it; the first t rows of an 8-row window alone against them in it, and against the CPU;
+//   - --bench: time a call (gate/up + down) and bandwidth over the experts' weights the call reads, at 1, 4, 8, 64, 256 and 320 rows;
+//   - --bench-small: a single conversation's window of 1..8 rows over 128 distinct experts, L2 cleared: gate/up, down and
+//     finish alone and chained.
 #include "basalt/core/device_copy.hpp"
 #include "basalt/ggml/ggml.h"
 #include "basalt/kernels/expert_rows.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/pdl.hpp"
 #include "basalt/models/inkling2/kernels.hpp"
 
 #include <cuda_bf16.h>
@@ -26,6 +30,7 @@
 #include <cstring>
 #include <random>
 #include <set>
+#include <utility>
 #include <string>
 #include <vector>
 
@@ -114,7 +119,8 @@ void random_rows(int type, uint8_t* dst, int rows, int k, size_t row_bytes) {
     }
 }
 
-Experts make_experts(int type) {
+// `blobs` distinct blobs (expert e reads blob e % blobs); `deq_w`: keep the dequantized weights for the reference
+Experts make_experts(int type, int blobs = kBlobs, bool deq_w = true) {
     Experts X;
     X.type = type;
     X.L = bk::native_expert_layout(type, type, E, FF);
@@ -123,11 +129,11 @@ Experts make_experts(int type) {
     const bk::NativeExpertLayout& L = X.L;
     const auto* tr = ggml_get_type_traits((ggml_type) type);
     const size_t stride = (L.bytes + 255) / 256 * 256;
-    std::vector<uint8_t> h((size_t) kBlobs * stride + 256, 0);
-    X.wg.resize(kBlobs);
-    X.wu.resize(kBlobs);
-    X.wd.resize(kBlobs);
-    for (int b = 0; b < kBlobs; ++b) {
+    std::vector<uint8_t> h((size_t) blobs * stride + 256, 0);
+    X.wg.resize((size_t) blobs);
+    X.wu.resize((size_t) blobs);
+    X.wd.resize((size_t) blobs);
+    for (int b = 0; b < blobs; ++b) {
         uint8_t* blob = h.data() + (size_t) b * stride;
         random_rows(type, blob, FF, E, L.gu_row);
         random_rows(type, blob + L.up_off, FF, E, L.up_row);
@@ -144,13 +150,14 @@ Experts make_experts(int type) {
             for (int r = 0; r < rows; ++r) tr->to_float(src + (size_t) r * rb, &w[(size_t) r * k], k);
             for (float& v : w) v *= s;
         };
+        if (!deq_w) continue;
         deq(X.wg[b], blob, FF, E, L.gu_row, sc[0]);
         deq(X.wu[b], blob + L.up_off, FF, E, L.up_row, sc[1]);
         deq(X.wd[b], blob + L.down_off, E, FF, L.d_row, sc[2]);
     }
     X.blobs = dev(h);
     X.table.resize(NE);
-    for (int e = 0; e < NE; ++e) X.table[(size_t) e] = (unsigned long long) (X.blobs + (size_t) (e % kBlobs) * stride);
+    for (int e = 0; e < NE; ++e) X.table[(size_t) e] = (unsigned long long) (X.blobs + (size_t) (e % blobs) * stride);
     X.dtable = dev(X.table);
     return X;
 }
@@ -375,9 +382,75 @@ void test_format(int type) {
             cudaStreamSynchronize(st);
             same = !std::memcmp(host(one.out, (size_t) T * E).data(), batch.data() + (size_t) sg * T * E, (size_t) T * E * 4) &&
                    host(ring1, (size_t) kConvRing * E) == host(d_rings[(size_t) sg], (size_t) kConvRing * E);
+            // the same rows alone through the chain with RAM experts (the down's rows, then the finish)
+            float* ring2 = dev(rings[(size_t) sg]);
+            cudaMemset(one.out, 0, (size_t) T * E * 4);
+            const ExpertCall e1 = expert_call(X, one, X.dtable);
+            experts_gate_up(e1, st);
+            experts_down_rows(e1, finish_of(one, ring2), T, st);
+            experts_finish(e1, finish_of(one, ring2), T, st);
+            cudaStreamSynchronize(st);
+            same = same && !std::memcmp(host(one.out, (size_t) T * E).data(), batch.data() + (size_t) sg * T * E, (size_t) T * E * 4) &&
+                   host(ring2, (size_t) kConvRing * E) == host(d_rings[(size_t) sg], (size_t) kConvRing * E);
         }
         std::snprintf(name, sizeof name, "experts %s: %d segments of 5 = each alone", tag, S);
         std::printf("%-48s %s\n", name, same ? "bitwise" : "FAIL");
+        failures += !same;
+    }
+
+    // a single conversation's window of 1..8 rows through the chain with RAM experts (gate/up, the down's rows, the finish):
+    // against the CPU reference, and its first t rows alone = the same rows in the 8-row window (both chains)
+    {
+        Call c8 = make_call(8, bf, 700);
+        const std::vector<float> ring0 = randn((size_t) kConvRing * E, 0.4f);
+        const auto chain = [&](Call& c, bool rows_path) {
+            float* ring = dev(ring0);
+            const MoeFinish f = finish_of(c, ring);
+            bk::moe_plan(c.d_ids, c.rows, K, NE, X.dtable, c.ptr, c.start, c.ng, c.dst, c.tok, st);
+            const ExpertCall e = expert_call(X, c, X.dtable);
+            experts_gate_up(e, st);
+            if (rows_path) {
+                experts_down_rows(e, f, c.rows, st);
+                experts_finish(e, f, c.rows, st);
+            } else {
+                experts_down(e, f, c.rows, st);
+            }
+            cudaStreamSynchronize(st);
+            return std::make_pair(host(c.out, (size_t) c.rows * E), host(ring, (size_t) kConvRing * E));
+        };
+        const auto full_rows = chain(c8, true), full_card = chain(c8, false);
+        same_bits("  8 rows: the RAM experts' chain = the card's", full_rows.first.data(), full_card.first.data(), (size_t) 8 * E * 4);
+        bool same = full_rows.second == full_card.second;
+        double worst = 0;
+        for (int t = 1; t <= 8; ++t) {
+            Call one = make_call(t, bf, 700);
+            std::copy(c8.ids.begin(), c8.ids.begin() + (size_t) t * K, one.ids.begin());
+            std::copy(c8.w.begin(), c8.w.begin() + (size_t) t * K, one.w.begin());
+            std::copy(c8.x.begin(), c8.x.begin() + (size_t) t * E, one.x.begin());
+            std::copy(c8.resid.begin(), c8.resid.begin() + (size_t) t * E, one.resid.begin());
+            one.taps = c8.taps;
+            basalt::core::device_copy(one.d_ids, one.ids.data(), one.ids.size() * 4, cudaMemcpyHostToDevice);
+            basalt::core::device_copy(one.d_w, one.w.data(), one.w.size() * 4, cudaMemcpyHostToDevice);
+            basalt::core::device_copy(one.xh, c8.xh, (size_t) t * E * 2, cudaMemcpyDeviceToDevice);
+            basalt::core::device_copy(one.d_resid, one.resid.data(), one.resid.size() * 4, cudaMemcpyHostToDevice);
+            basalt::core::device_copy(one.d_taps, one.taps.data(), one.taps.size() * 4, cudaMemcpyHostToDevice);
+            for (const bool rows_path : {true, false}) {
+                const auto got = chain(one, rows_path);
+                same = same && !std::memcmp(got.first.data(), full_rows.first.data(), (size_t) t * E * 4);
+            }
+            const std::vector<double> ref = reference(X, one, 0, t, ring0);
+            const auto got = chain(one, true);
+            double max_abs = 0, max_ref = 0;
+            for (size_t i = 0; i < ref.size(); ++i) {
+                max_abs = std::max(max_abs, std::fabs(got.first[i] - ref[i]));
+                max_ref = std::max(max_ref, std::fabs(ref[i]));
+            }
+            worst = std::max(worst, max_abs / std::max(max_ref, 1e-30));
+        }
+        std::snprintf(name, sizeof name, "experts %s: 1..8 rows, RAM chain vs CPU", tag);
+        std::printf("%-48s max rel %.3e  %s\n", name, worst, worst <= 3e-3 ? "ok" : "FAIL");
+        failures += !(worst <= 3e-3);
+        std::printf("%-48s %s\n", "  the first t rows alone = in the 8-row window", same ? "bitwise" : "FAIL");
         failures += !same;
     }
 
@@ -491,6 +564,82 @@ void bench(int type, bool same) {
     cudaStreamDestroy(st);
 }
 
+// --bench-small: a single conversation's window of T = 1..8 rows over 128 distinct experts (every row routes 8 of them at
+// random), L2 cleared before each call unless warm; medians of many calls of several routings. gate/up, down and finish
+// each alone; "path" the engine's chain with RAM experts (gate/up, the down's card rows, the finish), "card" the chain
+// with every expert on the card (gate/up, the down with the finish in its blocks), "warm" the path with L2 not cleared.
+float median(std::vector<float> v) {
+    std::sort(v.begin(), v.end());
+    return v[v.size() / 2];
+}
+
+void bench_small(int type) {
+    const bool bf = type == 46;
+    const Experts X = make_experts(type, NE, false);
+    cudaStream_t st;
+    cudaStreamCreate(&st);
+    const size_t flush_bytes = (size_t) 192 << 20;
+    void* flush = zeros<uint8_t>(flush_bytes);
+    cudaEvent_t a, b;
+    cudaEventCreate(&a);
+    cudaEventCreate(&b);
+    constexpr int kCalls = 8, kIters = 120;
+    for (int T = 1; T <= 8; ++T) {
+        std::vector<Call> calls;
+        std::vector<float*> rings;
+        double distinct = 0;
+        for (int i = 0; i < kCalls; ++i) {
+            calls.push_back(make_call(T, bf, 100));
+            rings.push_back(zeros<float>((size_t) kConvRing * E));
+            distinct += (double) std::set<int>(calls.back().ids.begin(), calls.back().ids.end()).size() / kCalls;
+            Call& c = calls.back();
+            bk::moe_plan(c.d_ids, c.rows, K, NE, X.dtable, c.ptr, c.start, c.ng, c.dst, c.tok, st);
+        }
+        const auto timed = [&](bool cold, auto&& pre, auto&& body) {
+            std::vector<float> t;
+            for (int it = 0; it < kIters + 4; ++it) {
+                Call& c = calls[(size_t) (it % kCalls)];
+                const ExpertCall e = expert_call(X, c, X.dtable);
+                const MoeFinish f = finish_of(c, rings[(size_t) (it % kCalls)]);
+                pre(e, f, c);
+                if (cold) cudaMemsetAsync(flush, it & 255, flush_bytes, st);
+                cudaEventRecord(a, st);
+                {
+                    bk::PdlScope pdl(true, true);   // chained as in the engine's graph
+                    body(e, f, c);
+                }
+                cudaEventRecord(b, st);
+                cudaEventSynchronize(b);
+                float ms = 0.f;
+                cudaEventElapsedTime(&ms, a, b);
+                if (it >= 4) t.push_back(1e3f * ms);
+            }
+            return median(t);
+        };
+        const auto none = [](const ExpertCall&, const MoeFinish&, const Call&) {};
+        const auto gu = [&](const ExpertCall& e, const MoeFinish&, const Call&) { experts_gate_up(e, st); };
+        const auto dn = [&](const ExpertCall& e, const MoeFinish& f, const Call& c) { experts_down_rows(e, f, c.rows, st); };
+        const auto fin = [&](const ExpertCall& e, const MoeFinish& f, const Call& c) { experts_finish(e, f, c.rows, st); };
+        const auto path = [&](const ExpertCall& e, const MoeFinish& f, const Call& c) {
+            experts_gate_up(e, st);
+            experts_down_rows(e, f, c.rows, st);
+            experts_finish(e, f, c.rows, st);
+        };
+        const auto card = [&](const ExpertCall& e, const MoeFinish& f, const Call& c) {
+            experts_gate_up(e, st);
+            experts_down(e, f, c.rows, st);
+        };
+        const float t_gu = timed(true, none, gu), t_dn = timed(true, gu, dn), t_fin = timed(true, path, fin);
+        const float t_path = timed(true, none, path), t_card = timed(true, none, card), t_warm = timed(false, none, path);
+        if (cudaGetLastError() != cudaSuccess) ++failures;
+        const double bytes = distinct * (double) X.L.bytes;
+        std::printf("bench experts %s T=%d: gate/up %6.1f  down %6.1f  finish %5.1f  path %6.1f  card %6.1f  warm %6.1f us"
+                    "  %5.1f experts  %4.0f GB/s\n",
+                    type == 40 ? "NVFP4" : "MXFP8", T, t_gu, t_dn, t_fin, t_path, t_card, t_warm, distinct, bytes / (t_path * 1e3));
+    }
+    cudaStreamDestroy(st);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -499,13 +648,19 @@ int main(int argc, char** argv) {
         std::printf("no CUDA device: skipped\n");
         return 77;
     }
-    const bool do_bench = argc > 1 && std::string(argv[1]) == "--bench";
-    if (do_bench) {
+    const std::string mode = argc > 1 ? argv[1] : "";
+    if (mode == "--bench") {
         bench(40, false);
         bench(40, true);
         bench(46, false);
         bench(46, true);
         return 0;
+    }
+    if (mode == "--bench-small") {
+        bench_small(40);
+        bench_small(46);
+        std::printf("%s\n", failures ? "FAILED" : "done");
+        return failures ? 1 : 0;
     }
     test_format(40);
     test_format(46);
