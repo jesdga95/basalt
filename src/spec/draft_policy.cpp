@@ -2,16 +2,16 @@
 #include "basalt/spec/draft_policy.hpp"
 
 #include <algorithm>
-#include <cmath>
 
 namespace basalt::spec {
 namespace {
 
 // The shape of a round's cost by window size, relative to one token, used only below the smallest measured size or
-// while a single size is measured (two measured sizes give the cost of a row; measured round times replace both). It
-// sits between the measured curves: steeper with every missed expert on the CPU, flatter with the default CPU/DMA split.
+// while a single size is measured (two measured sizes give the cost of a row; measured round times replace both).
+// `kShape` sits on the CPU-spilled MoE curve; `kResidentRow` is the flatter Tensor Core slope when all weights stay on card.
 constexpr double kShape[DraftPolicy::kMaxT + 1] = {0.0, 1.0, 1.35, 1.7, 2.05, 2.45, 2.85, 3.25, 3.6,
                                                     3.95, 4.3, 4.65, 5.0, 5.35, 5.7, 6.05, 6.4};
+constexpr double kResidentRow = 0.14;
 // A round's cost is scale x base(size): the scale follows every round fast (the context grows, the tiers move, a
 // request's first windows run cold), each size's base follows its own rounds slowly, so the costs of sizes not taken
 // lately move with the ones taken
@@ -39,20 +39,14 @@ constexpr double kProbeChance = 0.85;   // the joint chance at which a drafter w
 
 }  // namespace
 
-DraftPolicy::DraftPolicy(int max_t, double margin, bool timed)
-    : DraftPolicy(max_t, margin, timed, SpillShape{}) {}
-
-DraftPolicy::DraftPolicy(int max_t, double margin, bool timed, SpillShape spill)
+DraftPolicy::DraftPolicy(int max_t, double margin, bool timed, double off_card_share)
     : max_t_(std::clamp(max_t, 1, kMaxT)), margin_(margin), timed_(timed) {
-    for (int t = 0; t <= kMaxT; ++t) shape_[t] = kShape[t];
-    const double s = std::clamp(spill.spill_share, 0.0, 1.0);
-    if (s > 0.0 && spill.n_used > 0 && spill.n_expert > spill.n_used) {
-        const double ratio = (double) spill.n_expert / (double) spill.n_used;
-        const double miss = 1.0 - (double) spill.n_used / (double) spill.n_expert;
-        for (int t = 2; t <= kMaxT; ++t) {
-            const double fanout = ratio * (1.0 - std::pow(miss, t));
-            shape_[t] = (1.0 - s) * kShape[t] + s * std::max(kShape[t], fanout);
-        }
+    const double w = std::clamp(off_card_share * 2.5, 0.0, 1.0);
+    shape_[0] = 0.0;
+    shape_[1] = 1.0;
+    for (int t = 2; t <= kMaxT; ++t) {
+        const double res = 1.0 + kResidentRow * (double) (t - 1);
+        shape_[t] = (1.0 - w) * res + w * kShape[t];
     }
 }
 
