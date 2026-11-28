@@ -205,7 +205,8 @@ struct Shared {
         x.ex_ng_ = (int32_t*) alloc(16);
         x.ex_dst_ = (int32_t*) alloc((size_t) pairs * 4);
         x.ex_tok_ = (int32_t*) alloc((size_t) pairs * 4);
-        x.ex_h_ = alloc(expert_h_bytes((int) pairs, g.n_ff_exp));
+        x.ex_h_ = alloc(std::max(expert_h_bytes((int) pairs, g.n_ff_exp),
+                                 bk::native_expert_scratch_bytes(pairs, g.n_ff_exp)));
         x.ex_tk_ = (int32_t*) alloc(expert_tickets() * 4);
         if (ok && cudaMemset(x.ex_tk_, 0, expert_tickets() * 4) != cudaSuccess) ok = false;
         x.ex_rows_ = f(pairs * E);
@@ -339,7 +340,6 @@ public:
         auto f = [&](int64_t n) { return (float*) alloc((size_t) n * 4, ok); };
         const int64_t E = g_.n_embd;
         const int call_rows = call_rows_of(m_);
-        const size_t row_bytes = (size_t) kv_cache_row_bytes(m_.cache_fp8(), m_.cache_int8());
         const int64_t ctx = m_.context();
         {
             auto align256 = [](size_t b) { return (std::max<size_t>(b, 16) + 255) & ~(size_t) 255; };
@@ -348,7 +348,7 @@ public:
                 const int c = m_.card_of(v.layer);
                 const bool ring = g_.swa[(size_t) v.layer];
                 const int64_t cap = visit_cells(ring, (int64_t) g_.window, ctx);
-                if (ring) need[c] += 2 * align256((size_t) kKvHeads * (size_t) cap * row_bytes);
+                if (ring) need[c] += 2 * align256((size_t) kKvHeads * (size_t) cap * visit_row_bytes(ring));
                 need[c] += 2 * align256((size_t) kConvRing * kKvHeads * kHeadDim * 4);
                 need[c] += 2 * align256((size_t) kConvRing * (size_t) E * 4);
             }
@@ -384,7 +384,7 @@ public:
             cudaSetDevice(m_.card_device(m_.card_of(v.layer)));   // a visit's caches on its layer's card
             c.ring = g_.swa[(size_t) v.layer];
             c.cap = visit_cells(c.ring, (int64_t) g_.window, ctx);
-            const size_t bytes = (size_t) kKvHeads * (size_t) c.cap * row_bytes;
+            const size_t bytes = (size_t) kKvHeads * (size_t) c.cap * visit_row_bytes(c.ring);
             if (!c.ring) {   // the range of the whole context reserved, backed from the card's KV pool as the conversation grows
                 for (int j = 0; j < 2; ++j) {
                     auto a = std::make_unique<core::ElasticArray>();
@@ -883,7 +883,11 @@ public:
     // the convolutions' rings by checkpoint (running_state). A window ring holds its window (or the context) and
     // kWindowRows positions past it, and a convolution ring kConvRing, so a checkpoint at `pos` is intact while the
     // session has not run more than kWindowRows rows past it.
-    size_t row_bytes() const { return (size_t) kv_cache_row_bytes(m_.cache_fp8(), m_.cache_int8()); }
+    size_t visit_row_bytes(bool ring) const {
+        return (size_t) kv_cache_row_bytes(m_.cache_fp8() || (m_.cache_nvfp4() && ring), m_.cache_int8(),
+                                           m_.cache_nvfp4() && !ring);
+    }
+    size_t row_bytes() const { return visit_row_bytes(false); }
     static model::Result stale() {
         return {model::Status::Error, "inkling2: a failed read left the conversation's state unknown: start it over or restore a checkpoint"};
     }
@@ -1183,7 +1187,7 @@ public:
         }
         return !m_.wedged();
     }
-    size_t kv_bytes_of(const VisitCache& c) const { return (size_t) kKvHeads * (size_t) c.cap * row_bytes(); }
+    size_t kv_bytes_of(const VisitCache& c) const { return (size_t) kKvHeads * (size_t) c.cap * visit_row_bytes(c.ring); }
     size_t conv_ring_bytes() const { return (size_t) kConvRing * (2 * kKvHeads * kHeadDim + 2 * (size_t) g_.n_embd) * 4; }
 
     size_t running_bytes() const override {
@@ -1231,7 +1235,7 @@ public:
         return {};
     }
 
-    int cell_format() const { return m_.cache_int8() ? 4 : m_.cache_fp8() ? 1 : 3; }   // 3: fp16, 1: E4M3, 4: scaled INT8
+    int cell_format() const { return m_.cache_nvfp4() ? 5 : m_.cache_int8() ? 4 : m_.cache_fp8() ? 1 : 3; }   // 3: fp16, 1: E4M3, 4: scaled INT8, 5: NVFP4
 
     size_t cells_bytes(int64_t positions) const override {
         size_t n = 0;
@@ -1363,7 +1367,7 @@ public:
         const std::string n = std::to_string(expert_pairs() - m_.spill().spilled);
         uint64_t ram = 0;
         for (int l = 0; l < g_.n_layers; ++l) ram += (uint64_t) m_.layer(l).n_spill * m_.layer(l).expert_stride;
-        return "expert_slots=" + n + " expert_slots_primary=" + n + " ram_experts_mib=" + std::to_string(ram >> 20) + (m_.cache_int8() ? " kv=int8 " : m_.cache_fp8() ? " kv=fp8 " : " kv=fp16 ") +
+        return "expert_slots=" + n + " expert_slots_primary=" + n + " ram_experts_mib=" + std::to_string(ram >> 20) + (m_.cache_nvfp4() ? " kv=nvfp4 " : m_.cache_int8() ? " kv=int8 " : m_.cache_fp8() ? " kv=fp8 " : " kv=fp16 ") +
                program::spill_words({0, expert_pairs(), 0});
     }
 
@@ -1441,7 +1445,7 @@ private:
         mn.kv_v = c.v;
         mn.kv_cap = c.cap;
         mn.kv_window = c.ring ? g_.window : 0;
-        mn.kv_cell = (int) cell_bytes();
+        mn.kv_cell = (int) ((size_t) kKvHeads * visit_row_bytes(c.ring));
         mn.ring_k = c.k_ring;
         mn.ring_v = c.v_ring;
         mn.ring_a = c.a_ring;
@@ -1531,8 +1535,11 @@ private:
         ap.k_cache = c.k;
         ap.v_cache = c.v;
         ap.cap = c.cap;
-        ap.fp8 = m_.cache_fp8();
+        const bool use_fp8 = m_.cache_fp8() || (m_.cache_nvfp4() && c.ring);
+        const bool use_nvfp4 = m_.cache_nvfp4() && !c.ring;
+        ap.fp8 = use_fp8;
         ap.int8 = m_.cache_int8();
+        ap.nvfp4 = use_nvfp4;
         ap.q = x.q_;
         ap.r = x.r_;
         ap.sink = x.sink_;
@@ -1546,8 +1553,9 @@ private:
         aa.k_cache = c.k;
         aa.v_cache = c.v;
         aa.cap = c.cap;
-        aa.fp8 = m_.cache_fp8();
+        aa.fp8 = use_fp8;
         aa.int8 = m_.cache_int8();
+        aa.nvfp4 = use_nvfp4;
         aa.window = c.ring ? g_.window : 0;
         aa.scale = 1.0f / std::sqrt((float) kHeadDim);
         aa.gate = ap.yq + kOffGate;
@@ -1662,7 +1670,6 @@ private:
         ec.x = x.xh_;
         ec.h = x.ex_h_;
         ec.tickets = x.ex_tk_;
-        experts_gate_up(ec, k.stream);
         MoeFinish mf;
         mf.rows = x.ex_rows_;
         mf.w = x.rw_;
@@ -1674,13 +1681,26 @@ private:
         mf.resid = x.resid_;
         mf.out = out;
         mf.tap = tap;
-        if (on_cpu) {   // the card's rows, the RAM experts' rows beside them, then the finish
-            experts_down_rows(ec, mf, rows, k.stream);
-            sh_->cpu->finish(l, rows, ids, x.ex_rows_, k.ex_tally + (size_t) l * g_.n_expert, k.stream);
-            fork_open_ = false;
+        const bool fast_experts = (w.gu_type == 40 || w.gu_type == 46) && w.d_type == w.gu_type;
+        if (fast_experts) {
+            experts_gate_up(ec, k.stream);
+            if (on_cpu) {   // the card's rows, the RAM experts' rows beside them, then the finish
+                experts_down_rows(ec, mf, rows, k.stream);
+                sh_->cpu->finish(l, rows, ids, x.ex_rows_, k.ex_tally + (size_t) l * g_.n_expert, k.stream);
+                fork_open_ = false;
+                experts_finish(ec, mf, rows, k.stream);
+            } else {
+                experts_down(ec, mf, rows, k.stream);
+            }
+        } else {   // Q8_0 / other native expert formats (e.g. DQ8 packs' layers 20-23)
+            bk::native_quantize_q8_1(nrm, x.xq_[0], (int) E, rows, k.stream);
+            bk::native_expert_grouped(ec.L, x.ex_ptr_, x.ex_start_, x.ex_ng_, x.ex_dst_, x.ex_tok_,
+                                      std::min(ec.pairs, g_.n_expert), ec.pairs, x.xq_[0], x.ex_h_, x.ex_rows_, k.stream);
+            if (on_cpu) {
+                sh_->cpu->finish(l, rows, ids, x.ex_rows_, k.ex_tally + (size_t) l * g_.n_expert, k.stream);
+                fork_open_ = false;
+            }
             experts_finish(ec, mf, rows, k.stream);
-        } else {
-            experts_down(ec, mf, rows, k.stream);
         }
     }
 
