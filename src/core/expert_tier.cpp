@@ -653,10 +653,13 @@ int ExpertTier::ranked(int layer, int r) const {
     return rank_.empty() ? r : rank_[(size_t) layer * n_expert_ + r];
 }
 
-// The routing order from the profile file: per layer, the order its pairs come in.
+// The routing order from the profile file: per layer, the order its pairs come in.  A tier that owns a SLICE of the
+// model's layers (ExpertTierSpec::profile_*, a gpu-mode split card) reads the full profile and keeps the ranking of
+// its own layers - the same slice core::build_expert_rank applies in the CPU unit tests.
 bool ExpertTier::load_rank(std::string& err) {
     const std::string& path = s_.expert_profile;
     if (path.empty()) return true;
+    const int total_layers = s_.profile_layers > 0 ? s_.profile_layers : n_layers_;
     uint64_t bytes = 0;
     if (!platform::file_size(path, bytes)) {
         err = "cannot read the expert profile " + path;
@@ -664,15 +667,8 @@ bool ExpertTier::load_rank(std::string& err) {
     }
     std::vector<std::pair<int32_t, int32_t>> pairs;
     int64_t slots = 0;
-    if (!core::read_expert_profile(core::FileRange{path, 0, bytes}, n_layers_, n_expert_, pairs, slots, err)) return false;
-    if (pairs.size() != (size_t) n_layers_ * n_expert_) {
-        err = "the expert profile " + path + " does not rank every expert";
-        return false;
-    }
-    rank_.resize(pairs.size());
-    std::vector<int32_t> next((size_t) n_layers_, 0);
-    for (const auto& [layer, e] : pairs) rank_[(size_t) layer * n_expert_ + next[(size_t) layer]++] = e;
-    return true;
+    if (!core::read_expert_profile(core::FileRange{path, 0, bytes}, total_layers, n_expert_, pairs, slots, err)) return false;
+    return core::build_expert_rank(pairs, total_layers, s_.profile_layer_lo, n_layers_, n_expert_, rank_, err);
 }
 
 // The base arena's layout: per_layer slots in every layer, or, for copies with layer weights, the same total spread by them.
