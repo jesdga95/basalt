@@ -482,6 +482,20 @@ int warm_rows_check(const std::string& dir) {
     CHECK(now_us() - t0 >= 100000, "unwarmed rows were not read (%.0f us)", now_us() - t0);
     CHECK(mm.gather_rows(cold.data(), T, want.data(), err), "mmap gather: %s", err.c_str());
     CHECK(!std::memcmp(want.data(), got.data(), want.size() * sizeof(float)), "cold rows differ from the mapped table's");
+    // Mapped single-token prefetch_rows, issue + collect, gather, and out-of-range safety match Direct bit for bit.
+    direct.set_injected_delay_us(0);
+    uint32_t tok_rows[k::PLE_N_HEADS];
+    for (int h = 0; h < k::PLE_N_HEADS; ++h) tok_rows[h] = h == 15 ? N + 99u : (uint32_t) (rng() % N);
+    mm.prefetch_rows(tok_rows);
+    std::vector<float> mm_one(k::NG_N_EMBD, -1.f), mm_gath(k::NG_N_EMBD, -2.f), dir_one(k::NG_N_EMBD, -3.f);
+    CHECK(mm.issue(tok_rows) && mm.collect(mm_one.data(), err), "mmap issue/collect: %s", err.c_str());
+    mm.gather(tok_rows, mm_gath.data());
+    CHECK(direct.issue(tok_rows), "direct issue");
+    uint32_t bogus[k::PLE_N_HEADS] = {};
+    CHECK(!direct.issue(bogus), "second direct issue while pending must fail");
+    CHECK(direct.collect(dir_one.data(), err), "direct collect after rejected second issue: %s", err.c_str());
+    CHECK(!std::memcmp(mm_one.data(), dir_one.data(), mm_one.size() * sizeof(float)), "mmap issue/collect differs from direct");
+    CHECK(!std::memcmp(mm_gath.data(), dir_one.data(), mm_gath.size() * sizeof(float)), "mmap gather differs from direct");
     mm.close();
     direct.close();
     std::filesystem::remove(path);
