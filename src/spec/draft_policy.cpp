@@ -2,6 +2,7 @@
 #include "basalt/spec/draft_policy.hpp"
 
 #include <algorithm>
+#include <cmath>
 
 namespace basalt::spec {
 namespace {
@@ -39,7 +40,21 @@ constexpr double kProbeChance = 0.85;   // the joint chance at which a drafter w
 }  // namespace
 
 DraftPolicy::DraftPolicy(int max_t, double margin, bool timed)
-    : max_t_(std::clamp(max_t, 1, kMaxT)), margin_(margin), timed_(timed) {}
+    : DraftPolicy(max_t, margin, timed, SpillShape{}) {}
+
+DraftPolicy::DraftPolicy(int max_t, double margin, bool timed, SpillShape spill)
+    : max_t_(std::clamp(max_t, 1, kMaxT)), margin_(margin), timed_(timed) {
+    for (int t = 0; t <= kMaxT; ++t) shape_[t] = kShape[t];
+    const double s = std::clamp(spill.spill_share, 0.0, 1.0);
+    if (s > 0.0 && spill.n_used > 0 && spill.n_expert > spill.n_used) {
+        const double ratio = (double) spill.n_expert / (double) spill.n_used;
+        const double miss = 1.0 - (double) spill.n_used / (double) spill.n_expert;
+        for (int t = 2; t <= kMaxT; ++t) {
+            const double fanout = ratio * (1.0 - std::pow(miss, t));
+            shape_[t] = (1.0 - s) * kShape[t] + s * std::max(kShape[t], fanout);
+        }
+    }
+}
 
 int DraftPolicy::bucket(int match) {
     return match < 6 ? 0 : match < 12 ? 1 : match < 24 ? 2 : 3;
@@ -85,7 +100,7 @@ double DraftPolicy::base(int t) const {
         const double b = base_from(t, lately);
         if (b > 0) return b;
     }
-    return kShape[t];
+    return shape_[t];
 }
 
 double DraftPolicy::base_from(int t, bool lately) const {
@@ -100,8 +115,8 @@ double DraftPolicy::base_from(int t, bool lately) const {
     if (lo > 0 && hi > 0) return base_[lo] + (base_[hi] - base_[lo]) * (double) (t - lo) / (double) (hi - lo);
     if (lo > 0 && below > 0)
         return base_[lo] + std::max(0.0, (base_[lo] - base_[below]) / (double) (lo - below)) * (double) (t - lo);
-    if (lo > 0) return base_[lo] * kShape[t] / kShape[lo];
-    if (hi > 0) return base_[hi] * kShape[t] / kShape[hi];
+    if (lo > 0) return base_[lo] * shape_[t] / shape_[lo];
+    if (hi > 0) return base_[hi] * shape_[t] / shape_[hi];
     return -1.0;
 }
 
@@ -232,9 +247,9 @@ void DraftPolicy::observe_chances(const float* chance, int t, int accepted) {
 void DraftPolicy::observe(bool lookup, int t, int accepted, int match, double round_ms) {
     t = std::clamp(t, 1, kMaxT);
     ++round_;
-    if (!timed_) round_ms = kShape[t];
+    if (!timed_) round_ms = shape_[t];
     if (round_ms > 0) {
-        if (scale_ <= 0) scale_ = round_ms / kShape[t];          // the first round sets the scale
+        if (scale_ <= 0) scale_ = round_ms / shape_[t];          // the first round sets the scale
         if (!recent(t)) {                                        // new, or measured too long ago: start over from
             base_[t] = base(t);                                  // what the other sizes imply
             base_n_[t] = kBasePrior;
