@@ -133,7 +133,8 @@ class MaxTokens(unittest.TestCase):
                 self.assertIn("exceeds the context", b["error"]["message"])
                 self.assertIn("--fit-max-tokens", b["error"]["message"])     # says how to get past it
                 self.assertIn('"fit-max-tokens": true', b["error"]["message"])
-                self.assertIn('"server" section', b["error"]["message"])
+                self.assertIn('"engine" section', b["error"]["message"])     # it is a model setting, not the server's
+                self.assertNotIn('"server" section', b["error"]["message"])
                 self.assertNotIn(".json", b["error"]["message"])
                 self.assertRegex(b["error"]["message"], r"at most \d+ here")
 
@@ -620,6 +621,35 @@ class StopStrings(unittest.TestCase):
         self.assertEqual(m.hit, "</s>")
         self.assertEqual(m.push("more"), "")
 
+    def test_stop_sequence_hit_during_parser_finish_updates_finish_reason(self):
+        # OutputParser holds trailing newlines in buf as a potential gap before <tool_call>;
+        # if max_tokens cuts right after them and stop=["\n\n"], finish() hits the stop string -> "stop", not "length".
+        tok = ByteTokenizer()
+        script = "abc\n\nxyz"
+        svc = Service(MockEngine(tok, script, max_context=CTX), tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
+        httpd = serve(svc, port=0)
+        base = f"http://127.0.0.1:{httpd.server_address[1]}"
+        try:
+            for path, body in (
+                ("/v1/chat/completions", {"model": "basalt", "max_tokens": 5, "reasoning_effort": "none",
+                                          "stop": ["\n\n"], "messages": [{"role": "user", "content": "hi"}]}),
+                ("/v1/messages", {"model": "basalt", "max_tokens": 5, "thinking": {"type": "disabled"},
+                                  "stop_sequences": ["\n\n"], "messages": [{"role": "user", "content": "hi"}]}),
+            ):
+                req = urllib.request.Request(base + path, data=json.dumps(body).encode(), headers={
+                    "Content-Type": "application/json", "anthropic-version": "2023-06-01"})
+                with urllib.request.urlopen(req, timeout=15) as r:
+                    res = json.loads(r.read())
+                if path == "/v1/chat/completions":
+                    self.assertEqual(res["choices"][0]["finish_reason"], "stop")
+                    self.assertEqual(res["choices"][0]["message"]["content"], "abc")
+                else:
+                    self.assertEqual((res["stop_reason"], res["stop_sequence"]), ("stop_sequence", "\n\n"))
+                    self.assertEqual("".join(b["text"] for b in res["content"] if b["type"] == "text"), "abc")
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
 
 class EffortAtTheEnd(unittest.TestCase):
     """A non-default effort goes in a system turn before the answer so the cached conversation is kept."""
@@ -900,6 +930,24 @@ class ClientShapes(unittest.TestCase):
         status, _ = self.post("/v1/nothing?beta=true", body)
         self.assertEqual(status, 404)
 
+    def test_a_base_url_that_ends_in_v1(self):
+        # an Anthropic client adds /v1/messages to its base URL itself: given ".../v1" it posts /v1/v1/messages
+        body = {"model": "basalt", "max_tokens": 20, "messages": [{"role": "user", "content": "hi"}]}
+        status, b = self.post("/v1/v1/messages?beta=true", body)
+        self.assertEqual((status, b.get("type")), (200, "message"), b)
+        status, b = self.post("/v1/v1/messages/count_tokens", body)
+        self.assertEqual(status, 200, b)
+        self.assertGreater(b["input_tokens"], 0)
+        req = urllib.request.Request(self.base + "/v1/v1/messages", data=json.dumps({**body, "stream": True}).encode(),
+                                     headers={"Content-Type": "application/json", "anthropic-version": "2023-06-01"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            events = r.read().decode()
+        self.assertIn("event: message_start", events)
+        self.assertIn("event: message_stop", events)
+        for path in ("/v1/v1/chat/completions", "/v1/v1/responses"):   # only the two Anthropic paths are aliased
+            status, _ = self.post(path, body)
+            self.assertEqual(status, 404, path)
+
     def test_anthropic_mid_conversation_system(self):
         status, b = self.post("/v1/messages?beta=true", {
             "model": "basalt", "max_tokens": 50,
@@ -1019,8 +1067,9 @@ class ClientShapes(unittest.TestCase):
         v = Vision.__new__(Vision)
         v.dir, v.lock, v.cache, v.cache_bytes, v.pinned = Path(tempfile.mkdtemp(prefix="basalt-vision-test-")), threading.Lock(), {}, 0, {}
         v.proc = mock.Mock(stdin=Gone())
-        with self.assertRaises(BrokenPipeError):
+        with self.assertRaisesRegex(ValueError, "the vision encoder stopped"):
             v.encode([b"png"])
+        self.assertTrue(v.stopped)
         self.assertEqual(list(v.dir.iterdir()), [])
         v.dir.rmdir()
 
@@ -1227,16 +1276,36 @@ class GpuChoice(unittest.TestCase):
         self.assertEqual(gpu_text([0, 1]), "0,1")
         self.assertEqual(gpu_text(1), "1")
         self.assertEqual(gpu_text(None), "")
-        for good in (None, "", "auto", "0", "1,0", [0, 1]):
-            check_gpu(good)
-        for bad in ("a,b", "0,0", "-1", "0,"):
-            with self.assertRaises(ValueError):
-                check_gpu(bad)
+        for good in ((None,), ("",), ("0",), ("1,0", "peer"), ([0, 1], "split"), ("all", "tensor"), ("all",), (0,), ("0,1", "peer", "3,1"),
+                     ([0, 1], "split", [3, 1]), ("all", "peer", "1,1,1")):
+            check_gpu(*good)
+        texts = {("auto",): 'gpu "auto": expected a card number like 0, a list like 0,1 (the first is the main card), or all; see docs/configuration/gpus.md',
+                 ("a,b",): 'gpu "a,b": expected a card number like 0, a list like 0,1 (the first is the main card), or all; see docs/configuration/gpus.md',
+                 ("0,0",): 'gpu "0,0": expected a card number like 0, a list like 0,1 (the first is the main card), or all; see docs/configuration/gpus.md',
+                 ("-1",): 'gpu "-1": expected a card number like 0, a list like 0,1 (the first is the main card), or all; see docs/configuration/gpus.md',
+                 ("0,",): 'gpu "0,": expected a card number like 0, a list like 0,1 (the first is the main card), or all; see docs/configuration/gpus.md',
+                 ("0,1",): "gpu 0,1 names 2 cards: set gpu-mode to peer, split or tensor; see docs/configuration/gpus.md",
+                 ("0,1,2", None, "1,1,1"): "gpu 0,1,2 names 3 cards: set gpu-mode to peer, split or tensor; see docs/configuration/gpus.md",
+                 ("0,1", "auto"): 'gpu-mode "auto": expected peer, split or tensor; see docs/configuration/gpus.md',
+                 ("0", "peer"): 'gpu-mode peer: gpu names one card (gpu "0"); a mode needs two or more',
+                 (None, "split"): 'gpu-mode split: gpu names one card (gpu "0"); a mode needs two or more',
+                 ("0", None, "1"): 'gpu-share: gpu names one card (gpu "0"); shares need two or more',
+                 ("0,1", "peer", "3"): 'gpu-share "3": expected one positive number per card of gpu (2 cards), like 3,1',
+                 ("0,1", "peer", "0,1"): 'gpu-share "0,1": expected one positive number per card of gpu (2 cards), like 3,1',
+                 ("0,1", "peer", "a,b"): 'gpu-share "a,b": expected one positive number per card of gpu (2 cards), like 3,1',
+                 ("all", "peer", "-1,1"): 'gpu-share "-1,1": expected one positive number per card of gpu, like 3,1'}
+        for args, text in texts.items():
+            with self.assertRaises(ValueError, msg=args) as e:
+                check_gpu(*args)
+            self.assertEqual(str(e.exception), text)
         ok = mock.Mock(returncode=0, stderr="",
                        stdout='{"devices":"1,0","cards":[{"smi":1},{"smi":0}],"notes":[],"warning":"","error":""}\n')
         with mock.patch("subprocess.run", return_value=ok) as run:
             self.assertEqual(model_plan("/x/basalt", "/m.basalt", "1,0", ["--kv", "int8"])["devices"], "1,0")
             self.assertEqual(run.call_args.args[0], ["/x/basalt", "--model", "/m.basalt", "--kv", "int8", "--gpu-plan", "--gpu", "1,0"])
+            model_plan("/x/basalt", "/m.basalt", [1, 0], [], "peer", [3, 1])
+            self.assertEqual(run.call_args.args[0], ["/x/basalt", "--model", "/m.basalt", "--gpu-plan", "--gpu", "1,0", "--gpu-mode", "peer",
+                                                     "--gpu-share", "3,1"])
             model_plan("/x/basalt", "/m.basalt", None, [])
             self.assertEqual(run.call_args.args[0], ["/x/basalt", "--model", "/m.basalt", "--gpu-plan"])
         bad = mock.Mock(returncode=2, stderr="", stdout='{"devices":"","cards":[],"notes":[],"warning":"","error":"gpu 2: 2 GPUs are visible (0-1)"}')
@@ -2717,10 +2786,20 @@ class UsageAndStatus(unittest.TestCase):
         self.assertEqual(last["timings"]["cache_n"], ClockedEngine.REUSED)
 
     def test_anthropic(self):
-        u = self.chat("/v1/messages")["usage"]
+        b = self.chat("/v1/messages")
+        u, t = b["usage"], b["timings"]
         self.assertEqual(u["cache_read_input_tokens"], ClockedEngine.REUSED)
         self.assertEqual(u["input_tokens"] + u["cache_read_input_tokens"], len(self.engine.last_prompt))
         self.assertGreater(u["output_tokens"], 0)
+        self.assertEqual(t["cache_n"], ClockedEngine.REUSED)
+        self.assertEqual(t["prompt_n"] + t["cache_n"], u["input_tokens"] + u["cache_read_input_tokens"])
+        self.assertEqual(t["predicted_n"], u["output_tokens"])
+        self.assertAlmostEqual(t["predicted_per_second"], 50.0, delta=0.1)            # 20 ms a token
+
+    def test_anthropic_stream(self):
+        delta = next(e for e in self.chat("/v1/messages", stream=True) if e["type"] == "message_delta")
+        self.assertEqual(delta["usage"]["cache_read_input_tokens"], ClockedEngine.REUSED)
+        self.assertEqual(delta["timings"]["cache_n"], ClockedEngine.REUSED)
 
     def test_v1_status(self):
         self.chat("/v1/chat/completions")
@@ -2907,6 +2986,76 @@ class SharingTheGpu(unittest.TestCase):
         self.assertFalse(self.svc.vision.alive())
         self.assertEqual(self.chat()[0], 200)
         self.assertEqual(order, ["vision", "engine"])             # the encoder first, as at a start
+        self.assertTrue(self.svc.vision.alive())
+
+    def test_crashed_vision_sidecar_restarts_for_next_image(self):
+        td = Path(tempfile.mkdtemp(prefix="basalt-vision-recover-"))
+        self.addCleanup(lambda: shutil.rmtree(td, ignore_errors=True))
+
+        class CrashingSidecar:
+            running = True
+            restarts = 0
+            failed_once = False
+
+            def alive(self):
+                return self.running
+
+            def read(self, sources, allowed=None):
+                return [b"png" for _ in sources]
+
+            def encode(self, datas):
+                if not self.running:
+                    raise ValueError("the image could not be read: the vision encoder stopped")
+                if not self.failed_once:
+                    self.failed_once = True
+                    self.running = False
+                    raise ValueError("the image could not be read: the vision encoder stopped")
+                out = td / "ok.sve"
+                out.write_bytes(b"SVE1")
+                return out, [4 for _ in datas]
+
+            def restart(self):
+                self.restarts += 1
+                self.running = True
+
+        self.svc.vision = CrashingSidecar()
+        # Engine is already loaded and holding VRAM; restarting only the vision sidecar must not trip
+        # min_free_vram_mib or re-run before_load.
+        mark = td / "before_load_ran"
+        self.svc.before_load = [sys.executable, "-c", f"open({str(mark)!r}, 'w').close()"]
+        self.svc.min_free_vram_mib = 8000
+        self.svc.free_vram_mib = lambda: 500
+        img_req = {
+            "model": "basalt",
+            "messages": [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}},
+                {"type": "text", "text": "describe"},
+            ]}],
+        }
+        s1, b1 = self.req("/v1/chat/completions", img_req)
+        self.assertEqual(s1, 400, b1)
+        self.assertIn("the vision encoder stopped", b1["error"]["message"])
+        self.assertFalse(self.svc.vision.alive())
+
+        s2, b2 = self.req("/v1/chat/completions", img_req)
+        self.assertEqual(s2, 200, b2)
+        self.assertEqual(self.svc.vision.restarts, 1)
+        self.assertEqual(self.engine.starts, 0)
+        self.assertFalse(mark.exists())
+        self.assertTrue(self.svc.vision.alive())
+
+        # A request that already passed load() before the sidecar died still restarts it inside _encode_media().
+        self.svc.vision.running = False
+        ids, _, _ = self.svc.prepare(
+            [{"role": "user", "content": [
+                {"type": "image", "source": "data:image/png;base64,AA=="},
+                {"type": "text", "text": "describe"},
+            ]}],
+            None, {}, 32,
+        )
+        self.assertTrue(ids)
+        self.assertEqual(self.svc.vision.restarts, 2)
+        self.assertFalse(mark.exists())
         self.assertTrue(self.svc.vision.alive())
 
     def test_off_by_default(self):
@@ -3206,6 +3355,7 @@ class ThinkingBudget(unittest.TestCase):
         from serve.service import REASONING_CLOSE
         self.engine.THOUGHT = ThinkingEngine.THOUGHT * 4
         self.engine.takes_text = True
+        self.svc.fit_max_tokens = True      # the engine cuts the cap of a prompt that asks it to (clip=1) and refuses others
         original = self.engine.generate
 
         effective_cap = 1024
@@ -3232,6 +3382,74 @@ class ThinkingBudget(unittest.TestCase):
         self.assertEqual(b["choices"][0]["message"]["reasoning_content"],
                          self.engine.THOUGHT[:200] + REASONING_CLOSE.split("</think>")[0])
         self.assertEqual(b["choices"][0]["message"]["content"], ThinkingEngine.ANSWER)
+
+    def _pt_engine(self):
+        """A text-prompt engine as the real one answers at PT: the cap it was sent, cut to the context room."""
+        from serve.prompt import PromptText
+        self.engine.takes_text = True
+        original = self.engine.generate
+
+        def pt(ids, max_new, sampling, cancel, embeddings=None, session=None):
+            if isinstance(ids, PromptText):
+                yield None
+                n = len(ids.ids())
+                max_new = min(max_new, self.engine.max_context - n - 16)
+                ids.set_counted(n, max_new)
+                yield None
+                ids = ids.ids()
+            yield from original(ids, max_new, sampling, cancel, embeddings)
+
+        self.engine.generate = pt
+
+    def test_thinking_budget_caps_the_thinking_not_the_reply_on_the_text_path(self):
+        # the engine answers PT with the pass's cap (the budget); that must not become the total cap
+        self.engine.max_context = 16384
+        self.engine.THOUGHT = ThinkingEngine.THOUGHT * 40           # far longer than any budget below
+        self._pt_engine()
+        for field in ({"thinking_budget_tokens": 800}, {"reasoning_budget": 800},
+                      {"thinking": {"type": "enabled", "budget_tokens": 800}}):
+            with self.subTest(field=field):
+                code, b = self.openai(max_tokens=3000, **field)
+                self.assertEqual(code, 200, b)
+                msg = b["choices"][0]["message"]
+                self.assertTrue(790 <= len(msg["reasoning_content"]) <= 802, len(msg["reasoning_content"]))   # stopped at the budget
+                self.assertEqual(msg["content"], ThinkingEngine.ANSWER)
+                self.assertEqual(b["choices"][0]["finish_reason"], "stop")
+                self.assertGreater(b["usage"]["completion_tokens"], 800)
+                self.assertLessEqual(b["usage"]["completion_tokens"], 3000)
+        code, b = self.openai(max_tokens=16000, thinking_budget_tokens=4096)   # a cap that fits beside the prompt
+        self.assertEqual(code, 200, b)
+        self.assertEqual(b["choices"][0]["finish_reason"], "stop")
+        self.assertGreater(b["usage"]["completion_tokens"], 4096)
+
+    def test_thinking_budget_over_max_tokens_is_still_capped_by_max_tokens(self):
+        self.engine.max_context = 16384
+        self.engine.THOUGHT = ThinkingEngine.THOUGHT * 40
+        self._pt_engine()
+        code, b = self.openai(max_tokens=1000, thinking_budget_tokens=5000)
+        self.assertEqual(code, 200, b)
+        self.assertLessEqual(b["usage"]["completion_tokens"], 1000)
+
+    def test_thinking_budget_on_the_anthropic_route_keeps_max_tokens(self):
+        self.engine.max_context = 16384
+        self.engine.THOUGHT = ThinkingEngine.THOUGHT * 40
+        self._pt_engine()
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                code, b = self.post("/v1/messages", {"model": self.svc.model, "max_tokens": 3000, "stream": stream,
+                                                     "thinking": {"type": "enabled", "budget_tokens": 800},
+                                                     "messages": [{"role": "user", "content": "2+2?"}]})
+                self.assertEqual(code, 200, b)
+                if stream:
+                    events = [json.loads(l[6:]) for l in b.splitlines() if l.startswith("data: {")]
+                    text = "".join(e["delta"].get("text", "") for e in events if e["type"] == "content_block_delta")
+                    self.assertIn(ThinkingEngine.ANSWER, text)
+                    out = [e for e in events if e["type"] == "message_delta"][-1]
+                    self.assertEqual(out["delta"]["stop_reason"], "end_turn")
+                    self.assertGreater(out["usage"]["output_tokens"], 800)
+                else:
+                    self.assertEqual(b["stop_reason"], "end_turn")
+                    self.assertGreater(b["usage"]["output_tokens"], 800)
 
     def test_answer_room_reserves_a_quarter_of_an_8192_token_cap(self):
         from serve.service import REASONING_CLOSE
@@ -3727,6 +3945,56 @@ class LostStep(unittest.TestCase):
 
     def test_stop_never_acknowledged(self):
         self.run_mode("stop", stream=False)
+
+
+class TemplateAndCollectEdgeCases(unittest.TestCase):
+    def test_chat_template_leading_tool_message_opens_user_turn(self):
+        tpl = ChatTemplate.from_file(ROOT / "serve/chat_template.jinja")
+        single = tpl.render([{"role": "tool", "content": "r1"}], enable_thinking=False)
+        self.assertIn("<|im_start|>user\n<tool_response>\nr1\n</tool_response><|im_end|>\n", single)
+        self.assertEqual(single.count("<|im_start|>"), single.count("<|im_end|>") + 1)  # +1 for open assistant turn
+        pair = tpl.render([{"role": "tool", "content": "r1"}, {"role": "tool", "content": "r2"}], enable_thinking=False)
+        self.assertIn("<|im_start|>user\n<tool_response>\nr1\n</tool_response>\n<tool_response>\nr2\n</tool_response><|im_end|>\n", pair)
+
+    def test_collect_handles_early_cancel_before_done(self):
+        from serve.api.anthropic import anthropic_collect
+        from serve.api.openai import openai_collect
+
+        # OpenAI: empty stream, heartbeats only, or role chunk without usage/finish_reason
+        for chunks in ([], [None], [{"id": "c1", "created": 1, "model": "m",
+                                     "choices": [{"index": 0, "delta": {"role": "assistant", "content": "hi"},
+                                                  "finish_reason": None}]}]):
+            out = openai_collect(chunks)
+            self.assertEqual(out["choices"][0]["finish_reason"], "stop")
+            self.assertIn("usage", out)
+
+        # Anthropic: empty stream, heartbeats only, or stream cancelled mid-tool_use before stop/delta
+        for events in ([], [None], [
+            ("message_start", {"type": "message_start", "message": {
+                "id": "msg_1", "type": "message", "role": "assistant", "model": "m", "content": [],
+                "stop_reason": None, "stop_sequence": None, "usage": {"input_tokens": 5, "output_tokens": 0}}}),
+            ("content_block_start", {"type": "content_block_start", "index": 0,
+                                     "content_block": {"type": "tool_use", "id": "t1", "name": "f", "input": {}}}),
+            ("content_block_delta", {"type": "content_block_delta", "index": 0,
+                                     "delta": {"type": "input_json_delta", "partial_json": '{"x":'}}),
+        ]):
+            msg = anthropic_collect(events)
+            self.assertEqual(msg["stop_reason"], "end_turn")
+            self.assertEqual(msg["content"], [])
+
+
+class UrlHostFormatting(unittest.TestCase):
+    def test_url_host_formats_ipv6_and_wildcards(self):
+        from serve.server import url_host
+
+        self.assertEqual(url_host("0.0.0.0"), "127.0.0.1")
+        self.assertEqual(url_host(""), "127.0.0.1")
+        self.assertEqual(url_host("::"), "127.0.0.1")
+        self.assertEqual(url_host("::1"), "[::1]")
+        self.assertEqual(url_host("[::1]"), "[::1]")
+        self.assertEqual(url_host("fe80::1"), "[fe80::1]")
+        self.assertEqual(url_host("127.0.0.1"), "127.0.0.1")
+        self.assertEqual(url_host("localhost"), "localhost")
 
 
 if __name__ == "__main__":

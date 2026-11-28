@@ -18,6 +18,8 @@ class Dialect:
     video_marker = ""                       # what the template writes for a video, replaced by video_text
     in_engine_vision = False                # the image encoder always lives in the engine (only --vision dynamic)
     effort_turn = ""                        # a trailing turn that states the reasoning effort ("{}" for its text)
+    thinks_in_blocks = False                # its thinking is a block of its reply: the grammar is told when it is off
+    minimal_effort = False                  # the template has a `minimal` level (else minimal is thinking off)
     # what the model's template does with a conversation, as llama.cpp's /props `chat_template_caps` names it
     caps = {"supports_tool_calls": False, "supports_parallel_tool_calls": False, "supports_reasoning_effort": False,
             "supports_system_role": False, "supports_preserve_reasoning": False}
@@ -67,6 +69,12 @@ def dialect_for(arch: str | None) -> Dialect:
     if arch == "deepseek41":
         from serve.models.deepseek41 import DeepSeek41
         return DeepSeek41()
+    if arch == "gemma4":
+        from serve.models.gemma4 import Gemma4
+        return Gemma4()
+    if arch == "ernie55":
+        from serve.models.ernie55 import Ernie55
+        return Ernie55()
     if arch in ("hy4flash", "hy_v4_flash"):
         from serve.models.hy4flash import Hy4Flash
         return Hy4Flash()
