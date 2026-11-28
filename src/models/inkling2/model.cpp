@@ -515,17 +515,18 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
                     return fail(err + " (--max-context " + std::to_string(want) + ")");
                 has_spill_ = spill_.any();
                 if (has_spill_) {
-                    // the RAM experts, higher-visit layers first, then the most routed first (or round-robin without a profile)
+                    // the RAM experts, the most routed first (the profile's order; without one, higher-visit layers first in turn)
                     for (const auto& [l, e] : rank)
                         if (!spill_.slot[(size_t) l].empty() && spill_.slot[(size_t) l][(size_t) e] >= g.n_expert - spill_.n_spill[(size_t) l])
                             spill_order_.emplace_back(l, e);
-                    if (rank.empty())
+                    if (rank.empty()) {
                         for (int e = 0; e < g.n_expert; ++e)
                             for (int l = g.n_layers - 1; l >= 0; --l)
                                 if (!on_card(l, e)) spill_order_.emplace_back(l, e);
-                    std::stable_sort(spill_order_.begin(), spill_order_.end(), [&](const auto& a, const auto& b) {
-                        return std::max(1, visits[(size_t) a.first]) > std::max(1, visits[(size_t) b.first]);
-                    });
+                        std::stable_sort(spill_order_.begin(), spill_order_.end(), [&](const auto& a, const auto& b) {
+                            return std::max(1, visits[(size_t) a.first]) > std::max(1, visits[(size_t) b.first]);
+                        });
+                    }
                     elastic_ = keep < 0 && want > core::kElasticKvBase;
                     heat_.start((size_t) g.n_layers * g.n_expert, g.n_expert, spill_order_, visits);
                     uint64_t ram = 0;
