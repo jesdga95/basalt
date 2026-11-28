@@ -1397,7 +1397,7 @@ private:
             };
             std::vector<Try> tries;
             const uint64_t ring_need =
-                (total >= kRingRows && want >= kRingRows) ? expert_ring_bytes(ring_target_cap()) : 0;
+                (!split_ && total >= kRingRows && want >= kRingRows) ? expert_ring_bytes(ring_target_cap()) : 0;
             tries.push_back({want, ring_need});
             if (ring_need > 0) tries.push_back({want, 0});   // the ring is what a long chunk pays for, R is not
             else
@@ -1457,7 +1457,7 @@ private:
     // The packed prefill expert ring beside the chunk's own buffers (long chunks only). Non-fatal: with no room for
     // it every layer's experts keep staging through stage_[2] as before.
     void open_prompt_ring(int total, int R) {
-        if (ring_ || total < kRingRows || R < kRingRows || !m_.shared_tier(card_).tier) return;
+        if (split_ || ring_ || total < kRingRows || R < kRingRows || !m_.shared_tier(card_).tier) return;
         if (!ring_open(ring_target_cap(), /*allow_shrink=*/true)) cudaGetLastError();
     }
 
