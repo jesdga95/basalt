@@ -218,19 +218,19 @@ int run_draft_policy_test() {
         }
         check(same, "untimed: the picks do not depend on the round times");
     }
-    {   // spilled MoE prior: zero spill matches default shape; off-card share steepens unmeasured wide windows
-        DraftPolicy def(DraftPolicy::kMaxT), zero(DraftPolicy::kMaxT, 0.03, true, {256, 8, 0.0});
-        DraftPolicy spilled(DraftPolicy::kMaxT, 0.03, true, {256, 8, 0.45});
+    {   // resident vs spilled prior: on-card placement flattens unmeasured row cost; spilled matches the CPU-spilled shape
+        DraftPolicy def(DraftPolicy::kMaxT), res(DraftPolicy::kMaxT, 0.03, true, 0.0);
+        DraftPolicy spilled(DraftPolicy::kMaxT, 0.03, true, 0.45);
         bool exact = true;
-        for (int t = 1; t <= DraftPolicy::kMaxT; ++t) exact = exact && def.cost_ms(t) == zero.cost_ms(t);
-        check(exact, "spill prior: zero off-card share matches the resident shape");
-        check(spilled.cost_ms(1) == def.cost_ms(1) && spilled.cost_ms(8) > def.cost_ms(8),
-              "spill prior: off-card MoE fan-out steepens wide unmeasured windows");
-        const float mid[7] = {0.72f, 0.72f, 0.72f, 0.72f, 0.72f, 0.72f, 0.72f};
-        check(spilled.window(mid, 7) < def.window(mid, 7),
-              "spill prior: unmeasured middling drafts pick a narrower window when spilled");
-        const int learned = run(spilled, 0.999f, 1.0f, 300, ds_cost);
-        check(learned == 6, "spill prior: measured round times still govern once observed");
+        for (int t = 1; t <= DraftPolicy::kMaxT; ++t) exact = exact && def.cost_ms(t) == spilled.cost_ms(t);
+        check(exact, "spill prior: spilled off-card share matches the CPU-spilled shape");
+        check(res.cost_ms(1) == def.cost_ms(1) && res.cost_ms(8) < spilled.cost_ms(8),
+              "spill prior: on-card placement has a flatter unmeasured row cost than spilled");
+        const float block[4] = {0.78f, 0.50f, 0.81f, 0.97f};
+        check(res.window(block, 4) > spilled.window(block, 4),
+              "spill prior: non-monotonic block drafts take a wider window when resident");
+        const int learned = run(res, 0.6f, 0.6f, 300, ds_cost);
+        check(learned <= 3, "spill prior: measured round times still govern once observed");
     }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;

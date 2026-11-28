@@ -35,16 +35,10 @@ public:
     static constexpr int kMaxT = 32;
     static constexpr int kBuckets = 4;
 
-    struct SpillShape {
-        int n_expert = 0;
-        int n_used = 0;
-        double spill_share = 0.0;
-    };
-
     /// `timed` false: round times are not read, every round costs the prior shape of its size, so the picks follow the
-    /// drafts' outcomes alone (the same tokens give the same windows on every run).
-    explicit DraftPolicy(int max_t, double margin = 0.03, bool timed = true);
-    DraftPolicy(int max_t, double margin, bool timed, SpillShape spill);
+    /// drafts' outcomes alone (the same tokens give the same windows on every run). `off_card_share` in [0, 1] blends the
+    /// unmeasured prior from resident GPU Tensor Core scaling (0) to CPU-spilled MoE scaling (1).
+    explicit DraftPolicy(int max_t, double margin = 0.03, bool timed = true, double off_card_share = 1.0);
 
     struct Pick {
         bool lookup = false;
