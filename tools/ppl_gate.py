@@ -275,7 +275,7 @@ def run(a) -> int:
             hits = look = off = 0
             pp_ms = dec_ms = 0.0
             nc = min(a.chunks, n_chunk) if a.chunks > 0 else n_chunk
-            passes = max(1, a.repeat)
+            passes = max(1, getattr(a, "repeat", 1))
             t1 = time.time()
             sent = 0
             for p in range(passes):
