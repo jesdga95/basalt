@@ -490,7 +490,7 @@ public:
     // beside them: first in what the tier left free, then in the slots beside the base arena (shrink: the base keeps its
     // experts). A long prompt routes to every expert anyway: the tier lends all its slots for the chunk buffers and the ring.
     // With a split the second card opens with the first's row count (forced_rows): the chunk must run on both cards whole.
-    bool open_prompt(int total, std::string& err, int forced_rows = 0) {
+    bool open_prompt(int total, std::string& err, int forced_rows = 0, int max_rows = 0) {
         const double to = now_ms();
         struct L2 { double t; ~L2() { basalt::log::info("basalt hy4flash", "open_prompt %.0f ms", now_ms() - t); } } l2{to};
         if (big_.rows) {
@@ -507,7 +507,8 @@ public:
         t_eng_read_ms_ = t_eng_norm_ms_ = 0;
         t_ring_ms_ = 0;
         if (tier_ && total < kRingRows) {
-            const int want = floor_R ? floor_R : std::max(kMaxWindow, std::min(total, kShortChunk));
+            int want = floor_R ? floor_R : std::max(kMaxWindow, std::min(total, kShortChunk));
+            if (!floor_R && max_rows > 0) want = std::min(want, max_rows);
             std::string e;
             // Try the full short chunk first (free VRAM, then spare slots beside the base arena). With partial_lend()
             // available, fall through to a small bounded lend instead of halving R into tiny chunks that re-stream
@@ -541,6 +542,7 @@ public:
             want = std::min(want, cap);
         }
         if (floor_R) want = floor_R;   // with a split: the chunk runs on both cards whole, so this card takes the other's size
+        else if (max_rows > 0) want = std::min(want, max_rows);
         const bool ringed = total >= kRingRows && tier_ && !ring_;
         const int rcap = ringed ? ring_target_cap(want) : 0;
         // a bounded lend: the tier gives up only the slots the chunk's buffers and the ring need, and the rest keep their experts
@@ -589,23 +591,52 @@ public:
             tier_->reclaim(e);
             tier_->grow();
         }
+        lent_ = false;
         return false;
     }
 
     // The prompt's buffers go back; the tier takes its slots again, with the experts they held (most recently used first), so
     // the turn's first tokens find the card as the last turn left it rather than refilling it a promotion at a time.
     bool open_prompt_both(int total, std::string& err) {
-        set_card(0);
-        if (!open_prompt(total, err)) return false;
-        if (!split_) return true;
-        const int rows0 = rows_;
-        set_card(1);
-        const bool ok = open_prompt(total, err, rows0);
-        set_card(0);
-        if (ok) return true;
-        release_prompt();   // closes what either card opened
-        if (err.empty()) err = "card 1 cannot take the " + std::to_string(rows0) + "-row chunk: the split is unbalanced";
-        return false;
+        if (!split_) {
+            set_card(0);
+            return open_prompt(total, err);
+        }
+        // Open the tighter card first (smallest free VRAM + lendable tier bytes) so it picks a chunk width the other
+        // card can match on the first pass; if the second card still cannot fit that width, release and halve down to
+        // kMaxWindow so both cards agree on a chunk that fits both.
+        uint64_t avail[2] = {0, 0};
+        for (int c = 0; c < 2; ++c) {
+            set_card(c);
+            size_t free_b = 0, total_b = 0;
+            if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) avail[c] += free_b;
+            if (tier_)
+                for (const auto& sc : tier_->slots_by_card()) avail[c] += (uint64_t) sc.bytes;
+        }
+        const int first = avail[1] < avail[0] ? 1 : 0;
+        const int second = 1 - first;
+        int cap = 0;
+        for (;;) {
+            set_card(first);
+            if (!open_prompt(total, err, /*forced_rows=*/0, cap)) {
+                set_card(0);
+                return false;
+            }
+            const int chosen = rows_;
+            set_card(second);
+            std::string e2;
+            const bool ok = open_prompt(total, e2, chosen);
+            set_card(0);
+            if (ok) return true;
+            release_prompt();   // closes what either card opened
+            if (chosen <= kMaxWindow) {
+                err = e2.empty() ? ("card " + std::to_string(second) + " cannot take the " + std::to_string(chosen) +
+                                    "-row chunk: the split is unbalanced")
+                                 : e2;
+                return false;
+            }
+            cap = std::max(kMaxWindow, chosen / 2);
+        }
     }
     void release_prompt() {
         for (int c = 0; c < (split_ ? 2 : 1); ++c) {
