@@ -119,7 +119,7 @@ int main() {
     spec.fixed = {2 * GiB, 1 * GiB};
     spec.room = {30 * GiB, 14 * GiB};
     {
-        // free VRAM 31 + 15 GiB divides the 24 GiB of layers 0.674 / 0.326; 32 layers is the nearest to 16.2 GiB
+        // free VRAM 31 + 15 GiB: shares 0.674 / 0.326 of 27 GiB; the main card's 2 GiB + 32 layers is nearest 18.2 GiB
         const SplitCut cut = split_cut(two(GpuMode::Split), spec);
         CHECK(cut.error.empty());
         CHECK(cut.first.size() == 2 && cut.first[0] == 0 && cut.first[1] == 32);
@@ -169,8 +169,9 @@ int main() {
         CHECK(cut.error.empty() && cut.first[1] > 12 && cut.first[1] < 23);
     }
     {
-        // three equal cards, a heavy fixed cost on the main card: the default cut still splits the layers in thirds.
-        // gpu-share 1,1,1 divides every byte, so that fixed cost takes layers off the main card.
+        // three equal cards, a heavy fixed cost on the main card: the byte share gives it fewer layers, and that cut fits,
+        // so it stays. The same shares as gpu-share are the same cut. A tighter main card does not fit that cut, and the
+        // nearest one that does moves layers off it; gpu-share is not moved.
         SplitSpec s = spec;
         s.fixed = {8 * GiB, GiB, GiB};
         s.room = {16 * GiB, 16 * GiB, 16 * GiB};
@@ -183,14 +184,21 @@ int main() {
         c.cards[2].label = "GPU 2 (RTX 5060 Ti)";
         const SplitCut cut = split_cut(c, s);
         CHECK(cut.error.empty());
-        CHECK(cut.first == std::vector<int>({0, 16, 32}));
+        CHECK(cut.first == std::vector<int>({0, 7, 27}));
         c.given = {1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0};
         const SplitCut bytes = split_cut(c, s);
-        CHECK(bytes.error.empty() && bytes.first[1] < 16);
+        CHECK(bytes.error.empty() && bytes.first == cut.first);
+        c.given.clear();
+        s.room[0] = 10 * GiB;
+        const SplitCut moved = split_cut(c, s);
+        CHECK(moved.error.empty());
+        CHECK(moved.first == std::vector<int>({0, 4, 27}));
+        c.given = {1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0};
+        CHECK(!split_cut(c, s).error.empty());
     }
     {
-        // free VRAM 2:1 puts four of six equal layers on the main card, and the main card's fixed bytes then do not
-        // fit. The nearest cut that does fit moves those layers onto the second card. gpu-share is not moved.
+        // free VRAM 2:1 puts three of six equal layers on the main card, and its fixed bytes then do not fit. The nearest
+        // cut that does keeps one layer there. gpu-share is not moved, and a cut that still does not fit is refused.
         SplitSpec s;
         s.layer.assign(6, 10);
         s.fixed = {25, 5};
@@ -205,16 +213,16 @@ int main() {
         s.room = {30, 30};
         c.given.clear();
         const std::string refused = split_cut(c, s).error;
-        CHECK(refused.find("layers 0-3") != std::string::npos);
+        CHECK(refused.find("layers 0-2") != std::string::npos);
     }
     {
-        // three cards: the layer cut gives the main card two layers, which its fixed bytes do not fit. The nearest
-        // fit keeps one layer there and leaves the rest where they still fit.
+        // three cards, free VRAM 2:1:1: the byte share puts two layers on the main card, which do not fit. The nearest
+        // cut keeps one layer there.
         SplitSpec s;
         s.layer.assign(6, 10);
         s.fixed = {20, 0, 0};
-        s.room = {30, 30, 30};
-        GpuCards c = two(GpuMode::Split, GiB, GiB);
+        s.room = {30, 40, 40};
+        GpuCards c = two(GpuMode::Split, 2 * GiB, GiB);
         c.cards.push_back(c.cards[1]);
         c.cards[2].device = 2;
         c.cards[2].index = 2;

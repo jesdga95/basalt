@@ -126,10 +126,13 @@ head, the drafter and the image encoder, and each later card holds the next band
 cache and recurrent state for every slot. On two cards the start line names the parts, then `layer split: layers 0-N-1 (... GiB) on CUDA0, N-63 (... GiB) on CUDA1`.
 Three or more cards (up to eight) each hold one band; the residual is handed from one card to the next, and a prompt's chunks run as a pipeline across them.
 
-- **The cut** divides the layers by the cards' free VRAM, and the head and the drafter stay on the main card's budget, so they do not
-  take layers off it. When that cut does not fit, layers move onto a card that has room. `gpu-share` instead divides every byte,
-  fixed cost included, and is not moved. A part that still does not fit is refused with its numbers (lower that card's
-  `gpu-share`, `--max-context` or `--parallel`). Nothing is priced: a model that fits one card splits only when you say so.
+- **The cut** divides every byte by the cards' free VRAM: each layer's weights, cells and state, and what a card holds whatever
+  its layers (the head and the drafter on the main card). A cut that fits is the one two cards already used. When it does not
+  fit, layers move onto a card that has room. `gpu-share` and `--diag-gpu-cut` stay as given and are not moved. A part that
+  still does not fit is refused with its numbers (lower that card's `gpu-share`, `--max-context` or `--parallel`). Nothing is
+  priced: a model that fits one card splits only when you say so.
+- **Checkpoints** do not record which layers each card held. Restoring one after the cut has moved reads each card's GDN state
+  and the drafter rings at the sizes of the old cut, so those bytes are swapped.
 - **Decode:** each card runs its layers of every window as its own CUDA graph; the residual crosses through page-locked RAM that both
   graphs read and write with kernels, and the main card reads the block drafter's rows of the later layers back. Every product on the
   second card is planned as on the main card, so the output is the main card's alone to the bit, at every window width, with
