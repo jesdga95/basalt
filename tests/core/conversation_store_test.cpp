@@ -1063,6 +1063,57 @@ void read_without_buffers(const std::string& dir, uint64_t id) {
     remove_dir(dir);
 }
 
+// A read with the K/V left in its files that finds a bad block after its conversation left the index (its next turn
+// superseded it): the block goes, and so does another conversation that shares it.
+void bad_block_after_its_reader_left(const std::string& dir, uint64_t id) {
+    std::string err;
+    std::vector<int32_t> ids;
+    const SavedConversation x = shaped(kShapes[0], ids);
+    // y: the same tokens and K/V up to its whole blocks, another tail, no checkpoint (x's next turn leaves it be)
+    SavedConversation y = x;
+    for (size_t i = 8500; i < y.live.ids.size(); ++i) y.live.ids[i] = -100 - (int32_t) i;
+    y.checkpoints.clear();
+    Store st;
+    CHECK(st.open(dir, id, 1ull << 30, err));
+    CHECK(st.put(SavedConversation(x), 1ull << 30));
+    st.flush();
+    std::vector<std::string> blocks = files_of(dir, 'b');
+    std::sort(blocks.begin(), blocks.end());
+    CHECK(st.put(SavedConversation(y), 1ull << 30));
+    st.flush();
+    std::vector<std::string> both = files_of(dir, 'b');
+    std::sort(both.begin(), both.end());
+    CHECK(st.stats().files == 2 && blocks.size() == 2 && both == blocks);   // y uses x's blocks
+    const std::vector<int32_t> p = prompt_at(ids, ids.size()), q = prompt_at(y.live.ids, y.live.ids.size());
+    const auto m = st.best(p.data(), p.size(), {}, true);
+    SavedConversation part;
+    std::unique_ptr<ConversationKvRead> kv;
+    CHECK(m.tokens == (int64_t) ids.size() && st.load(m, part, err, &kv) && kv);
+    std::vector<int32_t> next = ids;
+    for (int i = 0; i < 5000; ++i) next.push_back(5 + i);
+    CHECK(st.put(image(next, {1000, ids.size()}), 1ull << 30));
+    st.flush();
+    CHECK(st.stats().files == 2 && st.best(q.data(), q.size(), {}, true).tokens == (int64_t) y.live.ids.size());
+    std::FILE* f = blocks.empty() ? nullptr : basalt::platform::open_file_utf8(dir + "/" + blocks[0], "r+b");
+    CHECK(f != nullptr);
+    if (f) {
+        basalt::platform::fseek64(f, 3 * 4096 + 100, SEEK_SET);
+        const int ch = std::fgetc(f);
+        basalt::platform::fseek64(f, 3 * 4096 + 100, SEEK_SET);
+        std::fputc(ch ^ 0x33, f);
+        std::fclose(f);
+    }
+    std::vector<ConversationKv> got;
+    CHECK(kv && !read_kv(*kv, part.kv, got, err));
+    kv.reset();
+    // left: x's next turn and its own blocks
+    CHECK(st.stats().files == 1 && st.best(q.data(), q.size(), {}, true).tokens < (int64_t) y.live.ids.size());
+    const std::vector<std::string> left = files_of(dir, 'b');
+    CHECK(left.size() == 3);
+    for (const std::string& b : blocks) CHECK(std::find(left.begin(), left.end(), b) == left.end());
+    remove_dir(dir);
+}
+
 // A model with compressed caches: its layers hold rows of `page_size` cells, no scales or pooled rows, and only one
 // part of running state.
 void compressed_rows(const std::string& dir) {
@@ -1509,6 +1560,7 @@ int main() {
     interrupted_write(dir + "-interrupted", id);
     ram_tier_to_store(dir + "-tiers", id);
     read_without_buffers(dir + "-buffers", id);
+    bad_block_after_its_reader_left(dir + "-reader-left", id);
     {
         const std::string dir2 = dir + "-rows";
         compressed_rows(dir2);
