@@ -306,20 +306,27 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
         for (const ProjPart& part : kProjParts) {
             if (part.full_only && !full) continue;
             const TensorRef* t = pack_.find(b + part.suffix);
-            if (!t || t->type != kTypeQ8_0 || t->bytes != (uint64_t) part.rows * kQ8Row)
-                return fail(b + part.suffix + (t ? " is not Q8_0 of the expected rows" : " is missing"));
+            // A pack converted with --trunk bf16 carries the fused projections in BF16: round them to Q8_0 as they
+            // load, which is the form every path here reads.
+            const bool bf16_rows = t != nullptr && t->type == kTypeBF16 &&
+                                   t->bytes == (uint64_t) part.rows * kWidth * 2;
+            if (!bf16_rows && (!t || t->type != kTypeQ8_0 || t->bytes != (uint64_t) part.rows * kQ8Row))
+                return fail(b + part.suffix + (t ? " is not Q8_0 or BF16 of the expected rows" : " is missing"));
             core::LoadItem it;
             it.file = file;
             it.off = t->offset;
             it.bytes = t->bytes;
             it.dev = w.proj + (uint64_t) part.row0 * kQ8Row;
             it.device = ldev_;
+            if (bf16_rows) it.conv = core::Conv::Bf16ToQ8_0;
             reads.add(it);
         }
         {
             const TensorRef* t = pack_.find(b + "attn_output.weight");
             const uint64_t want = n_embd * (3072 / 32 * 34);
-            if (!t || t->type != kTypeQ8_0 || t->bytes != want) return fail(b + "attn_output.weight is not Q8_0 [3072][n_embd]");
+            const bool out_bf16 = t != nullptr && t->type == kTypeBF16 && t->bytes == (uint64_t) 3072 * n_embd * 2;
+            if (!out_bf16 && (!t || t->type != kTypeQ8_0 || t->bytes != want))
+                return fail(b + "attn_output.weight is not Q8_0 or BF16 [3072][n_embd]");
             if (!(w.out = device_buf(want))) return fail("out of device memory loading layer " + std::to_string(l));
             core::LoadItem it;
             it.file = file;
@@ -327,6 +334,7 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
             it.bytes = t->bytes;
             it.dev = w.out;
             it.device = ldev_;
+            if (out_bf16) it.conv = core::Conv::Bf16ToQ8_0;
             reads.add(it);
         }
         const uint64_t q_sc_b = prefill::q8::scale_plane_bytes(kProjQ, (int64_t) n_embd);
