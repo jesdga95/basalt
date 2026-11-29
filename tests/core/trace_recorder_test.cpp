@@ -1,7 +1,7 @@
 // tests/core/trace_recorder_test.cpp - the flight recorder: chrome_json's exact text (a range and a mark on two
 // lanes, the metadata names, otherData, the start-time merge) and, when python3 is on PATH, that the whole output
 // parses as JSON; and a Recorder end to end: start(1.0, a temp dir), events pushed through the rings from this
-// thread, request_dump and take_result, a second request refused while one is pending, events older than the
+// thread, request_dump and take_result per ticket, a second request refused while one is pending, events older than the
 // window kept out of the dump, the dump name (epoch ms, pid, seq, reason), the newest-20 pruning by that leading
 // time - the file just written never removed, even though it sorts oldest - two same-reason dumps getting two
 // names, and stop().
@@ -133,12 +133,13 @@ void recorder_end_to_end() {
     const uint64_t old = t - 4000000000ull;   // far outside the 1 s window
     push_event(0, old, old + 1000, (uint8_t) Site::batch_window, 999222, -1);
     CHECK(rec.dropped() == 0);
-    CHECK(rec.request_dump("test"));
-    CHECK(!rec.request_dump("again"));   // one dump at a time: refused while one is pending or writing
+    const uint64_t t1 = rec.request_dump("test");
+    CHECK(t1 != 0);   // the one-at-a-time rule is checked in ticket_results, where a refused request cannot
+                      // upset the dumps that come after it
     std::string path, derr;
     bool got = false;
     for (int i = 0; i < 500 && !got; ++i) {   // up to 5 s: the thread wakes within one 20 ms tick
-        got = rec.take_result(path, derr);
+        got = rec.take_result(t1, path, derr) == DumpState::done;
         if (!got) std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
     CHECK(got);
@@ -171,7 +172,7 @@ void recorder_end_to_end() {
     CHECK(body.find("\"reason\":\"test\"") != std::string::npos);
     CHECK(body.find("\"window_s\":1.000") != std::string::npos);
     CHECK(body.find("\"dropped\":0") != std::string::npos);
-    CHECK(!rec.take_result(path, derr));   // a finished dump is taken once
+    CHECK(rec.take_result(t1, path, derr) == DumpState::gone);   // a ticket's result is taken once
     size_t dumps = 0;
     for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
         const std::string name = it->path().filename().string();
@@ -186,20 +187,22 @@ void recorder_end_to_end() {
         fs::remove(dir / dummy_name(i), e2);
     }
     // two dumps with the same reason in quick succession share the second: the seq is what keeps them apart
-    CHECK(rec.request_dump("twice"));
+    const uint64_t t2 = rec.request_dump("twice");
+    CHECK(t2 != 0);
     std::string p1, e1;
     bool got1 = false;
     for (int i = 0; i < 500 && !got1; ++i) {
-        got1 = rec.take_result(p1, e1);
+        got1 = rec.take_result(t2, p1, e1) == DumpState::done;
         if (!got1) std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
     CHECK(got1);
     CHECK(e1.empty());
-    CHECK(rec.request_dump("twice"));
+    const uint64_t t3 = rec.request_dump("twice");
+    CHECK(t3 != 0);
     std::string p2, e2;
     bool got2 = false;
     for (int i = 0; i < 500 && !got2; ++i) {
-        got2 = rec.take_result(p2, e2);
+        got2 = rec.take_result(t3, p2, e2) == DumpState::done;
         if (!got2) std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
     CHECK(got2);
@@ -212,17 +215,136 @@ void recorder_end_to_end() {
     CHECK(!rec.running());
     CHECK(lane_ring(0) == nullptr);   // the rings are disabled again
     std::string npath, nerr;
-    CHECK(!rec.request_dump("late"));   // stopped: no more requested dumps
+    // after stop() both guards say no (running_ is false and stop_ is set), so this one check covers a stopped
+    // recorder either way; the in-between moment (stop_ set, its thread not joined yet) cannot be made to happen
+    // deterministically from a test
+    CHECK(rec.request_dump("late") == 0);   // stopped: no more requested dumps
     fs::remove_all(dir, ec);
     (void) npath;
     (void) nerr;
 }
 
+// The pruning's two budgets: the `error` dumps keep their own newest 3, all others the newest 20.  With the
+// recorder stopped, dump_now writes its dumps directly, so the 30 of them need no thread.
+void error_pruning() {
+    const fs::path dir = fs::path(BASALT_TEST_TMPDIR) / ("trace_recorder_prune_" + pid_tag());
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir, ec);
+    CHECK(!ec);
+    Recorder& rec = Recorder::get();
+    std::string err;
+    CHECK(rec.start(1.0, dir.string(), err));
+    rec.stop();
+    std::string path, derr;
+    for (int i = 0; i < 5; ++i) CHECK(rec.dump_now("error", path, derr) && derr.empty());
+    for (int i = 0; i < 25; ++i) CHECK(rec.dump_now("other", path, derr) && derr.empty());
+    size_t n_err = 0, n_other = 0;
+    for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        const std::string name = it->path().filename().string();
+        if (name.rfind("basalt-trace-", 0) != 0 || name.size() <= 5 || name.compare(name.size() - 5, 5, ".json") != 0)
+            continue;
+        if (name.find("-error.json") != std::string::npos) ++n_err; else ++n_other;
+    }
+    CHECK(n_err == 3);     // 5 error dumps: the newest 3 stayed
+    CHECK(n_other == 20);  // 25 others: the newest 20 stayed
+    fs::remove_all(dir, ec);
+}
+
 }  // namespace
+
+// Tickets: every request gets its own answer.  Results are kept per ticket (the oldest untaken one drops when
+// a 9th finishes), a ticket's result is taken once, and a ticket never issued or already answered is `gone` at
+// once, so no caller ever waits for a result that cannot come.
+void ticket_results() {
+    const fs::path dir = fs::path(BASALT_TEST_TMPDIR) / ("trace_recorder_tickets_" + pid_tag());
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir, ec);
+    CHECK(!ec);
+    Recorder& rec = Recorder::get();
+    std::string err;
+    CHECK(rec.start(1.0, dir.string(), err));
+    std::string path, derr;
+    // One dump at a time, checked against a dump that may be over by the next call: a test cannot hold the
+    // recorder mid-write, so retry (at most 50 tries) until a second request is refused while the first one is
+    // in flight.  Every busy result is taken, so none of these dumps counts against the kept 8.
+    bool refused_seen = false;
+    for (int i = 0; i < 50 && !refused_seen; ++i) {
+        uint64_t a = 0;
+        for (int k = 0; k < 500 && (a = rec.request_dump("busy")) == 0; ++k)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        CHECK(a != 0);
+        const uint64_t b = rec.request_dump("busy2");   // at once: accepted only if a was already over
+        if (b == 0) refused_seen = true;   // b was refused while a was the waiting or the writing one
+        DumpState as = rec.take_result(a, path, derr);
+        CHECK(as != DumpState::gone);   // a is waiting, being written or just finished: it can never be gone
+        for (int k = 0; k < 500 && as != DumpState::done; ++k) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            as = rec.take_result(a, path, derr);
+        }
+        CHECK(as == DumpState::done);
+        CHECK(fs::exists(path));
+        if (b != 0) {   // a was over when b came, so b's dump runs now: take its result too
+            DumpState bs = rec.take_result(b, path, derr);
+            for (int k = 0; k < 500 && bs != DumpState::done; ++k) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                bs = rec.take_result(b, path, derr);
+            }
+            CHECK(bs == DumpState::done);
+        }
+    }
+    CHECK(refused_seen);
+    const uint64_t t1 = rec.request_dump("first");
+    CHECK(t1 != 0);
+    // a request is refused until the previous dump ended, so the request that comes through says the one
+    // before it is done - and its result waits untaken under its ticket
+    uint64_t t2 = 0;
+    for (int i = 0; i < 500 && (t2 = rec.request_dump("second")) == 0; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    CHECK(t2 != 0);
+    uint64_t t3 = 0;
+    for (int i = 0; i < 500 && (t3 = rec.request_dump("third")) == 0; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    CHECK(t3 != 0);
+    CHECK(rec.take_result(t2, path, derr) == DumpState::done);   // the results taken in the other order
+    CHECK(path.find("-second.json") != std::string::npos);
+    CHECK(rec.take_result(t1, path, derr) == DumpState::done);
+    CHECK(path.find("-first.json") != std::string::npos);
+    CHECK(rec.take_result(t1, path, derr) == DumpState::gone);   // taken once
+    CHECK(rec.take_result(t3 + 1000000, path, derr) == DumpState::gone);   // a ticket never issued
+    for (int i = 0; i < 500 && rec.take_result(t3, path, derr) != DumpState::done; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    CHECK(path.find("-third.json") != std::string::npos);
+    // nine dumps with none of their results taken
+    const uint64_t oldest = rec.request_dump("oldest");
+    CHECK(oldest != 0);
+    uint64_t later[8];
+    for (int i = 0; i < 8; ++i) {
+        uint64_t t = 0;
+        for (int k = 0; k < 500 && (t = rec.request_dump("newer")) == 0; ++k)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        CHECK(t != 0);
+        later[i] = t;   // the request came through: the dump before it is over, its result kept
+    }
+    // the stop comes before the checks: thread_main takes the stop flag and a pending request in one turn under
+    // mx_ and writes that dump before it exits, so the kept results are fixed now - later[0..7], with `oldest`
+    // pushed out by the eighth newer result - and nothing can drop one behind the checks' backs.
+    rec.stop();
+    CHECK(!rec.running());
+    CHECK(rec.take_result(oldest, path, derr) == DumpState::gone);   // pushed out by 8 newer results
+    for (int i = 0; i < 8; ++i) {   // the eight kept ones, each with its written file
+        CHECK(rec.take_result(later[i], path, derr) == DumpState::done);
+        CHECK(fs::exists(path));
+    }
+    fs::remove_all(dir, ec);
+}
 
 int main() {
     json_text();
     recorder_end_to_end();
+    error_pruning();
+    ticket_results();
     if (g_fail) return 1;
     std::printf("trace_recorder_test: all passed\n");
     return 0;

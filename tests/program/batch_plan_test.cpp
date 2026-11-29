@@ -34,6 +34,13 @@ void prompt_windows() {
     commands.pop_front();
     check(prompt_window_queue(commands, slots) && commands.empty() && slots[0].stop,
           "an active slot's stop reaches the batch round before its next window");
+    slots[0].stop = false;
+    commands = {"TRACE", "BSTOP 0"};
+    check(prompt_window_queue(commands, slots) && slots[0].stop && commands == std::deque<std::string>{"TRACE"},
+          "a stop queued behind a TRACE reaches the round and the TRACE stays in the queue");
+    commands = {"TRACE", "GEN 1 4 hello"};
+    check(!prompt_window_queue(commands, slots) && commands == std::deque<std::string>{"TRACE", "GEN 1 4 hello"},
+          "the walk ends at the first line that is neither a leading stop nor a TRACE");
 
     using basalt::program::serve::prompt_decode_windows;
     using namespace std::chrono_literals;

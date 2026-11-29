@@ -144,6 +144,19 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
             }
             basalt::core::diagnostics().trace_ring_s = s;
         }
+        else if (a == "--trace-gap-ms" || a.rfind("--trace-gap-ms=", 0) == 0) {
+            const bool eq = a.size() > 14 && a[14] == '=';   // the value after the =
+            std::string v;   // a value is required: --trace-gap-ms=MS or --trace-gap-ms MS
+            if (eq) v = a.substr(15);
+            else if (i + 1 < argc) { v = argv[i + 1]; ++i; }
+            char* end = nullptr;
+            const double ms = std::strtod(v.c_str(), &end);   // --trace-gap-ms with no value fails here
+            if (!(end != v.c_str() && *end == '\0' && std::isfinite(ms) && ms > 0.0)) {
+                basalt::log::error("basalt", "--trace-gap-ms: MS is a finite number > 0");
+                return 2;
+            }
+            basalt::core::diagnostics().trace_gap_ms = ms;
+        }
         else if (a == "--trace-dir") basalt::core::diagnostics().trace_dir = next("--trace-dir");
         else if (a == "--stop-eos") o.stop_eos = true;
         else if (a == "--serve") o.serve = true;

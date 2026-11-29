@@ -173,6 +173,8 @@ void usage() {
                  "  --trace-ring SECONDS flight recorder: the last SECONDS (at most 60) of trace events,\n"
                  "                       dumped to a file on request (serve path)\n"
                  "  --trace-dir DIR      where the trace dumps go (default: basalt-traces, serve path)\n"
+                 "  --trace-gap-ms MS    a decode gap of MS ms or more dumps the flight recorder too, at\n"
+                 "                       most once a minute (serve path)\n"
                  "  --decode-timing      one line per request: where its decode time went (serve path)\n"
                  "  --draft-log FILE     one line per decode window for draft-policy study\n"
                  "  --force-zero-doorbell  TEST: every decode window on the zero-doorbell graph; the routed\n"

@@ -1698,6 +1698,12 @@ target_link_libraries(trace_recorder_test PRIVATE trace_recorder warnings Thread
 target_compile_definitions(trace_recorder_test PRIVATE BASALT_TEST_TMPDIR="${CMAKE_CURRENT_BINARY_DIR}")
 basalt_cpu_test(NAME trace_recorder_test COMMAND trace_recorder_test)
 set_tests_properties(trace_recorder_test PROPERTIES TIMEOUT 120)
+# the TRACE command's reply line: trace_reply.hpp's pure state machine (CPU only)
+add_executable(trace_reply_test tests/program/trace_reply_test.cpp)
+target_include_directories(trace_reply_test PRIVATE src/program/serve include)
+target_link_libraries(trace_reply_test PRIVATE warnings)
+basalt_cpu_test(NAME trace_reply_test COMMAND trace_reply_test)
+set_tests_properties(trace_reply_test PROPERTIES TIMEOUT 60)
 
 # basalt-probe's report: rates block and layout (CPU only)
 add_executable(probe_report_test tests/program/probe_report_test.cpp)

@@ -165,6 +165,15 @@ void Runtime::trim_check_pool() {
     }
 }
 
+void Runtime::trace_error_dump() {
+    auto& rec = basalt::core::trace::Recorder::get();
+    if (!rec.running()) return;   // no recorder, or none left: a dump here would push the useful ones out
+    rec.stop();   // dump_now wants the recorder's thread stopped; its last drain is the rings' last
+    std::string path, e;
+    if (rec.dump_now("error", path, e)) basalt::log::warn("basalt trace", "error dump %s", path.c_str());
+    else basalt::log::warn("basalt trace", "error dump failed: %s", e.c_str());
+}
+
 int Runtime::execute() {
     basalt::core::trace::bind_lane(0);   // this thread's events are lane 0's, the recorder's "command" lane
     if (const double s = basalt::core::diagnostics().trace_ring_s; s > 0) {
@@ -173,12 +182,17 @@ int Runtime::execute() {
                                                                               : basalt::core::diagnostics().trace_dir;
         if (!basalt::core::trace::Recorder::get().start(s, dir, rerr))
             basalt::log::warn("basalt serve", "--trace-ring ignored: %s", rerr.c_str());
+    } else if (basalt::core::diagnostics().trace_gap_ms > 0) {
+        basalt::log::warn("basalt serve", "--trace-gap-ms without --trace-ring: the gap trigger needs "
+                          "--trace-ring and stays off");
     }
-    if (const int code = init_before_input()) return code;
-    if (const int code = init_protocol()) return code;
-    if (const int code = announce()) return code;
-    if (const int code = init_after_input()) return code;
-    return run_requests();
+    if (const int code = init_before_input()) { trace_error_dump(); return code; }
+    if (const int code = init_protocol()) { trace_error_dump(); return code; }
+    if (const int code = announce()) { trace_error_dump(); return code; }
+    if (const int code = init_after_input()) { trace_error_dump(); return code; }
+    const int code = run_requests();
+    if (code != 0) trace_error_dump();   // the ERR path that ends the engine; a clean exit (0) dumps nothing
+    return code;
 }
 
 int Runtime::run_requests() {

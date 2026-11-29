@@ -261,6 +261,7 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
         rec.parts = w.parts;
         rec.excluded = s.window_cold();
         if (gaps.on_window(rec)) basalt::core::trace::mark(basalt::core::trace::Site::gap_over_bar, (int64_t) rec.gap_ms);
+        trace_on_gap(rec);   // --trace-gap-ms: a gap this long dumps the flight recorder
         sl.last_emit = now;
         sl.idle0 = gap_idle_ms;
         sl.between0 = gap_between_ms;

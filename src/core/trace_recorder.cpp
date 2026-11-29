@@ -1,6 +1,7 @@
 // src/core/trace_recorder.cpp - the flight recorder thread, its history and its Chrome/Perfetto JSON dumps.
-// The dump file is written to a .tmp name and renamed, so a reader never sees a half file; the dir keeps only
-// the newest 20 dumps, their names leading with the zero-padded epoch ms so the name order is the time order.
+// The dump file is written to a .tmp name and renamed, so a reader never sees a half file; the dir keeps the
+// newest 20 dumps - the `error` ones their own newest 3 -, their names leading with the zero-padded epoch ms
+// so the name order is the time order.
 #include "basalt/core/trace_recorder.hpp"
 
 #include "basalt/core/trace.hpp"
@@ -23,6 +24,19 @@ namespace {
 std::string us3(uint64_t ns) {
     const std::string frac = std::to_string(ns % 1000ull);
     return std::to_string(ns / 1000ull) + "." + std::string(3 - frac.size(), '0') + frac;
+}
+
+/// The reason a dump name carries (basalt-trace-<epoch ms>-<pid>-<seq>-<reason>.json), "" when it is not one.
+std::string dump_reason(const std::string& name) {
+    if (name.rfind("basalt-trace-", 0) != 0 || name.size() <= 5 || name.compare(name.size() - 5, 5, ".json") != 0)
+        return std::string();
+    size_t pos = 13;   // after the prefix: the ms, the pid and the seq fields lead the reason
+    for (int field = 0; field < 3; ++field) {
+        const size_t dash = name.find('-', pos);
+        if (dash == std::string::npos) return std::string();
+        pos = dash + 1;
+    }
+    return name.substr(pos, name.size() - 5 - pos);
 }
 
 }  // namespace
@@ -101,7 +115,10 @@ bool Recorder::start(double window_s, const std::string& dir, std::string& err) 
     if (running_.load(std::memory_order_relaxed)) { err = "the recorder is already running"; return false; }
     dir_ = dir;
     window_s_ = window_s;
-    const size_t cap = std::min<std::size_t>(std::max<std::size_t>((size_t) (window_s * 8192.0), 65536),
+    // --trace-ring's range is (0, 60] (arguments.cpp): clamped before the size_t cast, a value past the range can
+    // never wrap the history size into something
+    const double sized = std::min(window_s, 60.0);
+    const size_t cap = std::min<std::size_t>(std::max<std::size_t>((size_t) (sized * 8192.0), 65536),
                                              2u * 1024u * 1024u);
     hist_.assign(cap, Event{});
     hist_cap_ = cap;
@@ -111,9 +128,8 @@ bool Recorder::start(double window_s, const std::string& dir, std::string& err) 
     stop_ = false;
     request_ = false;
     pending_reason_.clear();
-    result_ready_ = false;
-    result_path_.clear();
-    result_err_.clear();
+    pending_ticket_ = 0;
+    finished_.clear();   // tickets are never reused either way: the counter keeps running across restarts
     dropped_saved_.store(0, std::memory_order_relaxed);
     enable_rings();   // producers may already run: they see the rings through ring_on's acquire
     running_.store(true, std::memory_order_release);
@@ -143,22 +159,30 @@ void Recorder::stop() {
 
 bool Recorder::running() const { return running_.load(std::memory_order_acquire); }
 
-bool Recorder::request_dump(const char* reason) {
+uint64_t Recorder::request_dump(const char* reason) {
     std::lock_guard<std::mutex> g(mx_);
-    if (!running_.load(std::memory_order_relaxed) || request_) return false;   // one dump at a time
+    // one dump at a time; stop_ says stop() has begun: its thread may already be past its last turn, and a
+    // ticket handed out now would wait for a dump that never gets written
+    if (!running_.load(std::memory_order_relaxed) || stop_ || request_) return 0;
     request_ = true;
     pending_reason_ = clean_reason(reason);
+    pending_ticket_ = ++ticket_seq_;
     cv_.notify_all();
-    return true;
+    return pending_ticket_;
 }
 
-bool Recorder::take_result(std::string& path, std::string& err) {
+DumpState Recorder::take_result(uint64_t ticket, std::string& path, std::string& err) {
     std::lock_guard<std::mutex> g(mx_);
-    if (!result_ready_) return false;
-    result_ready_ = false;
-    path = result_path_;
-    err = result_err_;
-    return true;
+    path.clear();
+    err.clear();
+    for (size_t i = 0; i < finished_.size(); ++i)
+        if (finished_[i].ticket == ticket) {
+            path = std::move(finished_[i].path);
+            err = std::move(finished_[i].err);
+            finished_.erase(finished_.begin() + (long) i);
+            return DumpState::done;
+        }
+    return request_ && pending_ticket_ == ticket ? DumpState::pending : DumpState::gone;
 }
 
 bool Recorder::dump_now(const char* reason, std::string& path, std::string& err) {
@@ -182,10 +206,11 @@ void Recorder::thread_main() {
     for (;;) {
         bool req = false, stop = false;
         std::string reason;
+        uint64_t ticket = 0;
         {
             std::unique_lock<std::mutex> g(mx_);
             stop = stop_;
-            if (request_) { req = true; reason = pending_reason_; }
+            if (request_) { req = true; reason = pending_reason_; ticket = pending_ticket_; }
             else if (!stop)
                 cv_.wait_for(g, std::chrono::milliseconds(20), [this] { return request_ || stop_; });
         }
@@ -194,9 +219,9 @@ void Recorder::thread_main() {
             std::string path, werr;
             write_dump(reason, path, werr);   // on this thread: no producer and no command thread waits on disk
             std::lock_guard<std::mutex> g(mx_);
-            result_path_ = std::move(path);
-            result_err_ = std::move(werr);
-            result_ready_ = true;
+            finished_.push_back(Finished{ticket, std::move(path), std::move(werr)});
+            if (finished_.size() > kKeptResults) finished_.erase(finished_.begin());   // the oldest untaken drops
+            pending_ticket_ = 0;
             request_ = false;   // a request that comes after this sees an idle recorder again
         }
         if (stop) break;
@@ -283,12 +308,22 @@ void Recorder::write_dump(const std::string& reason, std::string& path, std::str
             names.push_back(name);
     }
     std::sort(names.begin(), names.end());   // the leading fixed-width epoch ms makes the name order the time order
-    size_t extra = names.size() > 20 ? names.size() - 20 : 0;   // the oldest beyond the newest 20 go, ...
-    for (const std::string& name : names) {
-        if (extra == 0) break;
-        if (name == dump_name) continue;   // ... but never the dump just written, whatever the sort says
+    // the newest 20 stay - the `error` ones their own newest 3 -, ...
+    std::vector<bool> is_err(names.size());
+    size_t n_err = 0;
+    for (size_t i = 0; i < names.size(); ++i) {
+        is_err[i] = dump_reason(names[i]) == "error";
+        if (is_err[i]) ++n_err;
+    }
+    size_t extra_err = n_err > 3 ? n_err - 3 : 0;
+    const size_t n_other = names.size() - n_err;
+    size_t extra_other = n_other > 20 ? n_other - 20 : 0;
+    for (size_t i = 0; i < names.size(); ++i) {
+        size_t& extra = is_err[i] ? extra_err : extra_other;
+        if (extra == 0) continue;
+        if (names[i] == dump_name) continue;   // ... but never the dump just written, whatever the sort says
         std::error_code e2;
-        fs::remove(fs::path(dir_) / name, e2);
+        fs::remove(fs::path(dir_) / names[i], e2);
         --extra;
     }
 }
