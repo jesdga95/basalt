@@ -22,7 +22,6 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <vector>
 
 namespace redzone {
 
@@ -51,38 +50,6 @@ inline uint8_t* exact_poisoned(size_t bytes, uint8_t fill = 0xa5) {
     uint8_t* p = static_cast<uint8_t*>(exact_alloc(bytes));
     if (!p) return nullptr;
     cudaError_t e = cudaMemset(p, fill, bytes);
-    if (e != cudaSuccess) {
-        std::fprintf(stderr, "cudaMemset failed: %s\n", cudaGetErrorString(e));
-        std::exit(2);
-    }
-    return p;
-}
-
-// A device copy of `count` elements from host memory, in an allocation of exactly that size.
-template <typename T>
-T* exact_copy(const T* host, size_t count) {
-    T* p = static_cast<T*>(exact_alloc(count * sizeof(T)));
-    if (!p) return nullptr;
-    cudaError_t e = cudaMemcpy(p, host, count * sizeof(T), cudaMemcpyHostToDevice);
-    if (e != cudaSuccess) {
-        std::fprintf(stderr, "cudaMemcpy H2D failed: %s\n", cudaGetErrorString(e));
-        std::exit(2);
-    }
-    return p;
-}
-
-// A device copy of a host vector, in an allocation of exactly its size.
-template <typename T>
-T* exact_copy(const std::vector<T>& host) {
-    return exact_copy(host.data(), host.size());
-}
-
-// A device buffer of `count` zeroed elements, in an allocation of exactly that size.
-template <typename T>
-T* exact_zeros(size_t count) {
-    T* p = static_cast<T*>(exact_alloc(count * sizeof(T)));
-    if (!p) return nullptr;
-    cudaError_t e = cudaMemset(p, 0, count * sizeof(T));
     if (e != cudaSuccess) {
         std::fprintf(stderr, "cudaMemset failed: %s\n", cudaGetErrorString(e));
         std::exit(2);
