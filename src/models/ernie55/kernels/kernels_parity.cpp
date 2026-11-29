@@ -903,6 +903,40 @@ void test_fused() {
             check_bits(name, same_bits(qa, qb2, qn));
             std::snprintf(name, sizeof name, "rms_norm_q8 weighted sum (T=%d, %d cols)", T, cols);
             check_bits(name, same_bits(qc, qd, qn));
+
+            // rms_norm_q8_ptrs: the same weighted sum with the pair rows read through a device array of pointers
+            std::vector<const float*> rp((size_t) T * K);
+            for (size_t p = 0; p < rp.size(); ++p) rp[p] = dv.ptr + p * (size_t) cols;
+            DevBuf<const float*> drp(rp.size());
+            drp.upload(rp.data(), rp.size());
+            DevBuf<uint8_t> qe(qn);
+            rms_norm_q8_ptrs(drp.ptr, dl.ptr, T, cols, rms_eps, nullptr, qe.ptr, st, dw.ptr, K);
+            CUDA_CHECK(cudaStreamSynchronize(st));
+            std::snprintf(name, sizeof name, "rms_norm_q8_ptrs weighted sum (T=%d, %d cols)", T, cols);
+            check_bits(name, same_bits(qd, qe, qn));
+        }
+        {   // rms_norm_q8_ptrs with top_k 8 over 2048 columns (the decode window's fused sum's shape)
+            const int cols = 2048, K = 8;
+            auto v = rand_vec((size_t) T * K * cols, -3.f, 3.f, 37 + T), wv = rand_vec((size_t) T * K, -1.f, 1.f, 38);
+            for (size_t i = 0; i < wv.size(); i += 5) wv[i] = 0.0f;
+            auto lw = rand_vec(cols, 0.5f, 1.5f, 39);
+            DevBuf<float> dv(v.size()), dw(wv.size()), dl(cols), sum((size_t) T * cols), nrm((size_t) T * cols);
+            dv.upload(v); dw.upload(wv); dl.upload(lw);
+            const size_t qn = bk::native_q8_1_bytes(cols, T);
+            DevBuf<uint8_t> qc(qn), qd(qn);
+            weighted_sum_f32(dv.ptr, dw.ptr, T, K, cols, sum.ptr, st);
+            bk::rms_norm_rows(sum.ptr, dl.ptr, T, cols, rms_eps, nrm.ptr, st);
+            bk::native_quantize_q8_1(nrm.ptr, qc.ptr, cols, T, st);
+            rms_norm_q8(dv.ptr, dl.ptr, T, cols, rms_eps, nullptr, qd.ptr, st, dw.ptr, K);
+            std::vector<const float*> rp((size_t) T * K);
+            for (size_t p = 0; p < rp.size(); ++p) rp[p] = dv.ptr + p * (size_t) cols;
+            DevBuf<const float*> drp(rp.size());
+            drp.upload(rp.data(), rp.size());
+            DevBuf<uint8_t> qe(qn);
+            rms_norm_q8_ptrs(drp.ptr, dl.ptr, T, cols, rms_eps, nullptr, qe.ptr, st, dw.ptr, K);
+            CUDA_CHECK(cudaStreamSynchronize(st));
+            std::snprintf(name, sizeof name, "rms_norm_q8_ptrs (T=%d, %d cols, top_k=%d)", T, cols, K);
+            check_bits(name, same_bits(qd, qe, qn) && same_bits(qc, qe, qn));
         }
 
         // situ_glu_q8

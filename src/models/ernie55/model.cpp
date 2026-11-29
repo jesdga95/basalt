@@ -89,7 +89,6 @@ ErnieModel::~ErnieModel() {
     }
     for (size_t c = 0; c < shared_tier_.size(); ++c) {
         core::OnDevice here(card_device((int) c));   // a card's tier backs its slots on its own device
-        shared_tier_[c].dec.reset();                 // the decode windows go before the tier they run on
         shared_tier_[c].tier.reset();
         if (shared_tier_[c].h_x) cudaFreeHost(shared_tier_[c].h_x);
         if (shared_tier_[c].h_rows) cudaFreeHost(shared_tier_[c].h_rows);
