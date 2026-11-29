@@ -312,4 +312,34 @@ double ExternalCpuLoad::sample() {
     return ext;
 }
 
+double CpuDenial::sample() {
+#if defined(_WIN32)
+    return -1;   // no per-process record of the time a thread spent ready and off a core
+#else
+    // Every thread of this process, and only its own waiting: `schedstat`'s second field is the time the thread sat
+    // on a runqueue ready to run, which is the CPU the scheduler owed it and gave someone else instead.
+    unsigned long long wait_ns = 0;
+    bool read_any = false;
+    std::error_code ec;
+    for (const auto& e : std::filesystem::directory_iterator("/proc/self/task", ec)) {
+        std::ifstream f(e.path() / "schedstat");
+        unsigned long long run = 0, wait = 0, slices = 0;
+        if (f >> run >> wait >> slices) {
+            wait_ns += wait;
+            read_any = true;
+        }
+    }
+    if (!read_any) return -1;   // a kernel built without scheduler statistics has no answer to give
+    const double wall = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    double denied = 0;
+    // A thread that ended takes its totals with it, so the sum can go backwards across an interval; that interval
+    // reports nothing rather than a negative denial.
+    if (prev_wall_ > 0 && wall > prev_wall_ && wait_ns >= prev_wait_)
+        denied = (static_cast<double>(wait_ns) - prev_wait_) / 1e9 / (wall - prev_wall_);
+    prev_wait_ = wait_ns;
+    prev_wall_ = wall;
+    return denied;
+#endif
+}
+
 }  // namespace basalt::platform

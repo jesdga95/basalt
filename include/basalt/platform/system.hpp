@@ -76,6 +76,21 @@ private:
     double prev_busy_ = 0, prev_self_ = 0, prev_workers_ = 0, prev_wall_ = 0;
 };
 
+/// CPU this process asked for and the machine did not give it, for a governor that hands cores back only where
+/// handing them back relieves something. Each `sample` answers how many cores' worth of runqueue wait this process's
+/// threads accumulated since the previous call: a thread ready to run that had to wait for a core counts, one with
+/// nothing to do does not, and what another process does is not counted at all. So a reading of 1.0 is one worker's
+/// worth of the pool's demand going unfulfilled. 0 on the first call (no interval yet) or where a thread's totals
+/// went backwards; -1 where the OS keeps no such per-process record (Windows, or a kernel built without scheduler
+/// statistics), which the caller reads as "no answer here" rather than as "nothing denied".
+class CpuDenial {
+public:
+    double sample();
+
+private:
+    double prev_wait_ = 0, prev_wall_ = 0;
+};
+
 /// Whether the file at `path` is on a rotational disk (1), not (0) or unknown (-1); `dev` names the disk when known.
 int disk_rotational(const std::string& path, std::string& dev);
 

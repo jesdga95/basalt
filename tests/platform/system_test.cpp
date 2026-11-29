@@ -6,6 +6,7 @@
 #include "basalt/platform/system.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <fstream>
@@ -161,6 +162,26 @@ int main() {
             check(false, "ExternalCpuLoad: fork failed");
     }
 #endif
+    // The refusal reading counts this process's own waiting for a core, so threads that are given the cores they spin
+    // on are refused nothing however hard they work - which is the difference between reading a thread's runqueue
+    // wait and reading its run time. Where the platform keeps no such record, every interval says so with -1.
+    if (CpuDenial denied; true) {
+        std::atomic<bool> stop{false};
+        std::vector<std::thread> spin;
+        for (int i = 0; i < 4; ++i)
+            spin.emplace_back([&stop] { volatile double s = 1.0; while (!stop.load()) s = s * 1.0000001 + 1.0; });
+        const double first = denied.sample();
+        std::this_thread::sleep_for(std::chrono::milliseconds(600));
+        const double refused = denied.sample();
+        stop.store(true);
+        for (auto& t : spin) t.join();
+        if (first < 0)
+            check(refused < 0, "CpuDenial: where the OS keeps no record, every interval answers so");
+        else if (std::thread::hardware_concurrency() < 8)
+            check(true, "CpuDenial busy check skipped, the machine is too small to leave the spinners their cores");
+        else
+            check(refused < 0.5, "CpuDenial: threads spinning on cores nobody argues with are refused no CPU");
+    }
     const DynLib nvml = DynLib::open_nvml();
     if (nvml) {
         check(nvml.sym<void*>("nvmlInit_v2") != nullptr, "the management library, when present, exports nvmlInit_v2");
