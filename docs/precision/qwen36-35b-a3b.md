@@ -1,11 +1,11 @@
-# Qwen3.8-35B-A3B precision
+# Qwen3.6-35B-A3B precision
 
 What the `qwen35moe` stack computes in, where it rounds, and what that costs against the BF16 model.
-Method: [wikitext KLD](quality.md#wikitext-kld) and the [quality suite](quality-suite.md).
+Method: the [quality suite](quality-suite.md).
 
 ## Weights
 
-The published pack (`Qwen3.8-35B-A3B-Distill-NVFP4.basalt`, [model file](../model-file/qwen36-35b-a3b.md)):
+The pack (`Qwen3.6-35B-A3B-NVFP4.basalt`, [model file](../model-file/qwen36-35b-a3b.md)):
 
 | Tensors | Stored as | Notes |
 | --- | --- | --- |
@@ -22,11 +22,3 @@ The published pack (`Qwen3.8-35B-A3B-Distill-NVFP4.basalt`, [model file](../mode
 - **GDN and attention:** Shared with [Qwen3.8-27B](qwen38-27b.md#where-each-stage-rounds). Supports `--kv fp16` (default), `--kv int8`, and `--kv nvfp4`.
 - **Drafting:** Greedy output with `--spec` enabled is bitwise identical to plain decoding.
 
-## Quality against BF16
-
-Reference: BF16 `qwen35moe-bf16.kld` ([Hugging Face](https://huggingface.co/Elarihdan/Qwen3.8-35B-A3B-Distill-Basalt/tree/main/kld)), wikitext-2, 100 chunks (25,500 scored rows):
-
-| Pack / KV mode | PPL | Base PPL | Mean KLD | Top-1 agreement |
-| --- | ---: | ---: | ---: | ---: |
-| `Qwen3.8-35B-A3B-Distill-NVFP4`, `--kv int8` | 6.7336 | 6.6994 | 0.0130 | 94.54% |
-| `Qwen3.8-35B-A3B-Distill-NVFP4`, `--kv nvfp4` | 6.7477 | 6.6994 | 0.0164 | 94.15% |
