@@ -37,8 +37,8 @@ if [[ ! -x "$target" ]]; then
     exit 2
 fi
 
-# The sanitizer that ships with CUDA 13 is not in the 13.0 toolkit on every machine, and the copy in /usr/bin may
-# predate the guard-band option. Take the newest one that has it.
+# The sanitizer is not part of every toolkit, and the copy in the PATH may predate the guard-band option. Take the
+# newest one that has it.
 sanitizer=""
 for candidate in \
     "${COMPUTE_SANITIZER:-}" \
@@ -54,7 +54,7 @@ for candidate in \
 done
 if [[ -z "$sanitizer" ]]; then
     echo "run_sanitizer: no compute-sanitizer with --padding was found." >&2
-    echo "  Install CUDA 12.8 or newer, or set COMPUTE_SANITIZER to a binary that has it." >&2
+    echo "  Set COMPUTE_SANITIZER to a binary that has it, or install a toolkit that ships one." >&2
     exit 2
 fi
 

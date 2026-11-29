@@ -28,7 +28,7 @@
 namespace {
 
 // The planted over-read: one byte past the allocation. 17 is not a power of two and not a multiple of any tile
-// size, so the byte past the end sits inside the allocation's own page and only a byte-granular redzone catches it.
+// size, so the byte past the end sits inside the allocation's own page.
 __global__ void red_control_planted(uint8_t* p, size_t n) {
     volatile uint8_t v = *(volatile uint8_t*)(p + n);
     if (v == 0xff) std::printf("unreachable\n");

@@ -58,10 +58,10 @@ void ck(cudaError_t e, const char* w) {
     if (e != cudaSuccess) { std::fprintf(stderr, "%s: %s\n", w, cudaGetErrorString(e)); std::exit(2); }
 }
 // Exact bytes, no slack: a tail over-read past the end of a tensor runs into the guard band that
-// `compute-sanitizer --tool memcheck --padding 65536` puts after every allocation and faults there.  The
-// 256 bytes this used to add hid exactly the bug classes the guard band is there to catch: a `uint4` load
-// past the last row of an unpadded tensor, a `cp.async` 16 B tile preload on the last K-chunk, and a
-// grouped expert's tail offset reading into the next expert's slot.
+// `compute-sanitizer --tool memcheck --padding 65536` puts after every allocation and faults there.  Slack after the
+// tensor end would put the over-read inside the allocation, where the guard band never sees it: a `uint4` load past
+// the last row of an unpadded tensor, a `cp.async` 16 B tile preload on the last K-chunk, and a grouped expert's tail
+// offset reading into the next expert's slot.
 template <typename T> T* dalloc(size_t n) {
     T* p = nullptr;
     ck(cudaMalloc(&p, n * sizeof(T)), "malloc");

@@ -28,8 +28,8 @@ namespace redzone {
 
 // The size the guard-band control reads past.  A 2 MiB allocation is where plain memcheck loses the tail: the
 // driver serves it from a 2 MiB slab, so the byte past its end is another allocation's byte and the read is legal.
-// Every smaller size this was measured at (17 B, 4 KiB) is caught by plain memcheck as well, so only a size like
-// this one tells a live guard band apart from a sanitizer that merely attached.
+// A smaller allocation's byte past its end is caught by plain memcheck as well, so only a size like this one tells a
+// live guard band apart from a sanitizer that merely attached.
 inline constexpr size_t kGuardBandSize = 2u * 1024u * 1024u;
 
 // cudaMalloc of exactly `bytes`, with nothing spare after it. The returned pointer is the tensor's first byte and
