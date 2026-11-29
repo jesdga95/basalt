@@ -387,6 +387,7 @@ class _Renderer:
 
 class Gemma4(Dialect):
     name = "gemma4"
+    family = "gemma"
     stop_texts = (END_TURN, EOS, RESPONSE)  # the turn's end, the end of text, and the wait for the calls' results
     reasoning_close = CLOSE
     call_newlines = 0                   # a call follows the thinking's close or the answer directly

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 class Dialect:
     name = ""
+    family = ""                             # the model family /v1/models reports, e.g. "qwen"
     stop_texts: tuple[str, ...] = ()        # texts that end the model's turn
     reasoning_close = ""                    # closes thinking the model left open, or that reached its budget or repeats one token
     forced_call_ends_reply = False          # a named tool_choice ends the reply after its one call

@@ -319,7 +319,8 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
                   grammar_engine=bool(a.mock_engine or has_grammar), dialect=dialect, video_max_tokens=a.video_max_tokens,
                   more_samplers=more_samplers, gbnf_grammar=gbnf_grammar)
     svc.logs = logs
-    svc.model_facts = dict(cfg.get("facts") or {})
+    if cfg.get("arch"):                                # a model file: what it says it is, for /v1/models
+        svc.model_facts = {"architecture": cfg["arch"], "family": dialect.family}
     svc.idle_unload_s = a.idle_unload or 0
     svc.idle_sleep_s = a.idle_sleep or 0
     svc.min_free_vram_mib = a.min_free_vram_mib or 0

@@ -515,6 +515,7 @@ class _Renderer:
 
 class Inkling2(Dialect):
     name = "inkling2"
+    family = "inkling"
     stop_texts = (END_TURN,)
     reasoning_close = END               # a thinking block closes with its own end; the model opens the next block
     call_newlines = 0

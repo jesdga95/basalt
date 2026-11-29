@@ -9,6 +9,7 @@ from serve.util.text import IM_END
 
 class Qwen(Dialect):
     name = "qwen"
+    family = "qwen"
     stop_texts = (IM_END, "<|endoftext|>")
     reasoning_close = "\n</think>\n\n"
     effort_turn = "<|im_start|>system\n{}<|im_end|>\n"
