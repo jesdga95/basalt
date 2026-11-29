@@ -643,6 +643,8 @@ public:
         return std::clamp(m_.flags().spec, 1, kMaxDecodeWindow);
     }
     bool copy_drafts() const override { return max_window() > 1; }
+    bool draft_pending_ = false;   ///< a drafter draft_begin runs between this session's two calls
+    bool draft_held_ = false;      ///< a draft batch already ran the chain for this session; last_draft_ holds it
 
     int window_limit(int64_t pos) const override {
         if (max_window() <= 1) return 0;
@@ -653,6 +655,7 @@ public:
 
     model::Result draft_begin(int32_t anchor, int64_t pos, int n) override {
         if (!drafter_) return {model::Status::NotImplemented, "ernie55: no dspark drafter loaded"};
+        draft_held_ = false;   // drafts a batch left unread belong to a past round
         EndCall end_call{*this};
         set_card(m_.head_card());   // the drafter runs beside the output head, on its stream and rows
         std::string err;
@@ -661,19 +664,49 @@ public:
         const int lim = std::min(max_window() - 1, drafter_->block_size());
         if (lim < 1) {
             last_draft_ = {};
+            draft_pending_ = false;
             return {};
         }
         const int want = std::clamp(n, 1, lim);
-        if (!drafter_->draft(dwin_, anchor, pos, want, stream_, last_draft_, err))
+        if (!drafter_->draft_begin(dwin_, anchor, pos, want, stream_, err))
             return {model::Status::Error, err};
+        draft_pending_ = true;
         return {};
     }
 
-    model::Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed&) override {
+    model::Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed& need) override {
         if (!drafter_) return {model::Status::NotImplemented, "ernie55: no dspark drafter loaded"};
+        n = 0;
+        if (draft_held_) {   // a draft batch already ran this session's chain (without a need to prune on)
+            draft_held_ = false;
+        } else {
+            if (!draft_pending_) return {};   // draft_begin declined to start one (no room in the window)
+            draft_pending_ = false;
+            std::string err;
+            if (!drafter_->draft_end(last_draft_, need, err)) return {model::Status::Error, err};
+        }
         n = std::min(max_n, last_draft_.n);
         std::copy(last_draft_.token, last_draft_.token + n, ids);
         std::copy(last_draft_.conf, last_draft_.conf + n, conf);
+        return {};
+    }
+
+    // The sessions share one drafter, which runs one draft at a time (its markov chain's staging is single-tenant):
+    // each peer's block runs and is read in turn, and its draft_end then takes the drafts held for it. A lone peer
+    // stays pending, so its draft_end can still prune the chain on the need.
+    model::Result draft_batch(ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n,
+                              int count) override {
+        if (count == 1) return peers[0]->draft_begin(anchors[0], pos[0], n[0]);
+        for (int i = 0; i < count; ++i) {
+            ErnieSession* s = dynamic_cast<ErnieSession*>(peers[i]);
+            if (!s) return {model::Status::Error, "ernie55: a draft batch of sessions of another model"};
+            if (model::Result r = s->draft_begin(anchors[i], pos[i], n[i]); !r.ok()) return r;
+            if (!s->draft_pending_) continue;   // this one declined (no room in its window)
+            std::string err;
+            if (!s->drafter_->draft_end(s->last_draft_, {}, err)) return {model::Status::Error, err};
+            s->draft_pending_ = false;
+            s->draft_held_ = true;
+        }
         return {};
     }
 
@@ -688,7 +721,9 @@ public:
         std::string err;
         if (drafter_) {
             if (r.pos == 0) {
-                drafter_->reset(dwin_);
+                drafter_->reset(dwin_);   // the window's pending or held drafts go with the context
+                draft_pending_ = false;
+                draft_held_ = false;
                 feat_n_ = 0;
             } else {
                 if (!flush_features(r.pos, err)) return {model::Status::Error, err};
@@ -808,7 +843,9 @@ public:
         std::string err;
         if (drafter_) {
             if (r.pos == 0) {
-                drafter_->reset(dwin_);
+                drafter_->reset(dwin_);   // the window's pending or held drafts go with the context
+                draft_pending_ = false;
+                draft_held_ = false;
                 feat_n_ = 0;
             } else {
                 if (!flush_features(r.pos, err)) return {model::Status::Error, err};
@@ -1031,6 +1068,8 @@ public:
             return {model::Status::Error, "ernie55: positions past context"};
         if (positions == 0) {
             if (drafter_) drafter_->reset(dwin_);
+            draft_pending_ = false;
+            draft_held_ = false;
             return {};
         }
         if (kv.size() != (size_t) g_.n_layers)
@@ -1073,6 +1112,8 @@ public:
             }
         }
         if (drafter_) drafter_->reset(dwin_);
+        draft_pending_ = false;
+        draft_held_ = false;
         return {};
     }
 
@@ -3415,9 +3456,15 @@ private:
 
             mhc_contract(res, (const float*) hfn->ptr, (const float*) hsc->ptr, (const float*) hbs->ptr, T, H,
                          g_.rms_eps, g_.hc_eps, p_mhc_ws, p_mhc_coef, p_x_in, stream_);
-            kernels::rms_norm_rows(p_x_in, (const float*) onorm->ptr, T, H, g_.rms_eps, p_x_norm, stream_);
-            if (head->type == kTypeQ8_0) matmul_q8(head, p_x_norm, d_logits_, H, g_.n_vocab, T);
-            else matmul_bf16(head, p_x_norm, d_logits_, H, g_.n_vocab, T);
+            if (head->type == kTypeQ8_0 && T <= kMaxDecodeWindow) {   // one norm+quantize, then the head reads it (the
+                rms_norm_q8(p_x_in, (const float*) onorm->ptr, T, H, g_.rms_eps, nullptr, d_xq_, stream_);
+                const Q8xMat m{head->ptr, d_xq_, d_logits_, g_.n_vocab};   // same bits as quantize + matmul_q8's MMVQ
+                q8_run(&m, 1, H, T);
+            } else {
+                kernels::rms_norm_rows(p_x_in, (const float*) onorm->ptr, T, H, g_.rms_eps, p_x_norm, stream_);
+                if (head->type == kTypeQ8_0) matmul_q8(head, p_x_norm, d_logits_, H, g_.n_vocab, T);
+                else matmul_bf16(head, p_x_norm, d_logits_, H, g_.n_vocab, T);
+            }
             multimax_f32(d_logits_, (const float*) mmr->ptr, (const float*) mmt->ptr, T, g_.n_vocab, stream_);
         }
         return true;

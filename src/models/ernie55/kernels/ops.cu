@@ -660,6 +660,7 @@ __global__ void sigmoid_gate_mul_kernel(float* __restrict__ z, const float* __re
 
 __global__ void layernorm_kernel(const float* __restrict__ x, const float* __restrict__ w,
                                  const float* __restrict__ b, int dim, float eps, float* __restrict__ out) {
+    bk::pdl_wait();
     const int t = blockIdx.x;
     const int tid = threadIdx.x;
     __shared__ float red[8];
@@ -694,6 +695,7 @@ __global__ void hadamard_128_kernel(float* __restrict__ x) {
     __shared__ float s[128];
     const int row = blockIdx.x;
     const int tid = threadIdx.x;
+    bk::pdl_wait();   // the row it transforms stands where an earlier kernel wrote
     s[tid] = x[(size_t) row * 128 + tid];
     __syncthreads();
 #pragma unroll
@@ -864,12 +866,13 @@ void layernorm_f32(const float* x, const float* weight, const float* bias, int n
                    float* out, void* stream) {
     if (n_tokens <= 0) return;
     const int threads = dim <= 128 ? 128 : 256;
-    layernorm_kernel<<<n_tokens, threads, 0, (cudaStream_t) stream>>>(x, weight, bias, dim, eps, out);
+    bk::launch_pdl(layernorm_kernel, dim3((unsigned) n_tokens), dim3((unsigned) threads), 0, (cudaStream_t) stream, x,
+                   weight, bias, dim, eps, out);
 }
 
 void hadamard_128_f32(float* x, int n_rows, void* stream) {
     if (n_rows <= 0) return;
-    hadamard_128_kernel<<<n_rows, 128, 0, (cudaStream_t) stream>>>(x);
+    bk::launch_pdl(hadamard_128_kernel, dim3((unsigned) n_rows), dim3(128), 0, (cudaStream_t) stream, x);
 }
 
 void weighted_sum_f32(const float* exp_out, const float* weights, int n_tokens, int top_k, int dim, float* out,

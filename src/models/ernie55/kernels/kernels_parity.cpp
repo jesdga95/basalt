@@ -683,9 +683,9 @@ void test_mla_dsa() {
 // The decode windows' split DSA attention against the one-block-a-head-group kernel, at the model's geometry
 // (64 heads, nope 192, rope 64, lora 512, v 256), FP8 cache, for 1 and 3 rows with trailing -1 selections.
 void test_dsa_split() {
-    const int NH = 64, nope = 192, rope = 64, lora = 512, vd = 256, N = 700, width = 2176, T = 3;
+    const int NH = 64, nope = 192, rope = 64, lora = 512, vd = 256, N = 700, width = 2176, RW = 8;
     const int row_bytes = 656;
-    auto q = rand_vec((size_t) T * NH * (nope + rope), -0.5f, 0.5f, 501);
+    auto q = rand_vec((size_t) RW * NH * (nope + rope), -0.5f, 0.5f, 501);
     auto kv_b_f = rand_vec((size_t) NH * (nope + vd) * lora, -0.05f, 0.05f, 502);
     auto sink = rand_vec(NH, -1.0f, 1.0f, 503);
     std::vector<uint8_t> kv_b_q8;
@@ -712,31 +712,32 @@ void test_dsa_split() {
             std::memcpy(r + lora + 16 + 2 * i, &bf, 2);
         }
     }
-    std::vector<int32_t> sel((size_t) T * width, -1);
-    for (int t = 0; t < T; ++t)
+    std::vector<int32_t> sel((size_t) RW * width, -1);
+    for (int t = 0; t < RW; ++t)
         for (int i = 0; i < N - 50 * t; ++i) sel[(size_t) t * width + i] = (i * 7 + t) % N;
-    DevBuf<float> dq(q.size()), dsink(NH), da((size_t) T * NH * vd), db((size_t) T * NH * vd);
+    DevBuf<float> dq(q.size()), dsink(NH), da((size_t) RW * NH * vd), db((size_t) RW * NH * vd);
     DevBuf<float> dpart((size_t) kAttnSplitSlots * NH * kAttnPartFloats), dql((size_t) 8 * NH * lora);
     DevBuf<uint8_t> dkvb(kv_b_q8.size()), dcache(cache.size());
     DevBuf<int32_t> dsel(sel.size());
-    std::vector<int32_t> pos(T);   // a row's selection holds its first pos + 1 positions
-    for (int t = 0; t < T; ++t) pos[(size_t) t] = N - 50 * t - 1;
+    std::vector<int32_t> pos(RW);   // a row's selection holds its first pos + 1 positions
+    for (int t = 0; t < RW; ++t) pos[(size_t) t] = N - 50 * t - 1;
     DevBuf<int32_t> dpos(pos.size());
     dq.upload(q); dsink.upload(sink); dkvb.upload(kv_b_q8); dcache.upload(cache); dsel.upload(sel); dpos.upload(pos);
-    for (int rows : {1, T}) {
+    for (int rows : {1, 3, 8}) {
         dsa_mla_attention(dq.ptr, dcache.ptr, dkvb.ptr, dsink.ptr, dsel.ptr, rows, NH, nope, rope, lora, vd, width, true,
                           da.ptr, nullptr);
         const bool ok = dsa_mla_attention_split(dq.ptr, dcache.ptr, dkvb.ptr, dsink.ptr, dsel.ptr, dpos.ptr, rows, NH, nope,
                                                 rope, lora, vd, width, true, db.ptr, dpart.ptr, dql.ptr, nullptr);
         CUDA_CHECK(cudaDeviceSynchronize());
-        std::vector<float> ha((size_t) T * NH * vd), hb((size_t) T * NH * vd);
+        std::vector<float> ha((size_t) RW * NH * vd), hb((size_t) RW * NH * vd);
         da.download(ha);
         db.download(hb);
         ha.resize((size_t) rows * NH * vd);
         hb.resize((size_t) rows * NH * vd);
         std::vector<double> ref(ha.begin(), ha.end());
-        check_tol(rows == 1 ? "dsa_mla_attention_split (1 row)" : "dsa_mla_attention_split (3 rows)",
-                  ok ? rel_l2_err(hb, ref) : 1.0, 1e-5);
+        char name[64];
+        std::snprintf(name, sizeof(name), "dsa_mla_attention_split (%d rows)", rows);
+        check_tol(name, ok ? rel_l2_err(hb, ref) : 1.0, 1e-5);
     }
 }
 

@@ -123,7 +123,9 @@ void hca_attention_split(const float* q, const uint8_t* comp_cache, const uint8_
 /// dsa_mla_attention for a window of up to 8 rows, the selected positions split across blocks: `part` as above and
 /// `q_lat` 8 * n_heads * kv_lora floats. With an FP8 cache and the rows' positions `pos` (device), the first
 /// min(pos + 1, sel_width) entries of a row's selection are its positions (dsa_indexer_topk_merge packs them) and they
-/// spread evenly over the splits. False (nothing launched) for a geometry it does not cover.
+/// spread evenly over the splits; and W_UK and W_UV are read once for the whole window (one absorb and one W_UV
+/// kernel for all rows), the reduce writing its o_lat back into `q_lat`, dead once the attention kernel is done.
+/// False (nothing launched) for a geometry it does not cover.
 bool dsa_mla_attention_split(const float* q, const uint8_t* kv_cache, const void* kv_b_q8, const float* attn_sink,
                              const int32_t* sel_idx, const int32_t* pos, int n_tokens, int n_heads, int qk_nope,
                              int qk_rope, int kv_lora, int v_dim, int sel_width, bool fp8, float* out, float* part,
@@ -342,5 +344,17 @@ void dspark_markov_multimax_argmax(const float* base_logits, const float* markov
 /// Computes DSpark confidence `sigmoid(dot(conf_w[0:n_embd], hcout_row) + dot(conf_w[n_embd:], markov_embed))`.
 void dspark_confidence(const float* conf_w, const float* hcout_row, const float* markov_embed, int n_embd, int rank,
                        float* out_conf, void* stream);
+
+/// The confidence's head side for each of the `n_gen` block rows: `out_conf_h[i] = dot(conf_w[0..n_embd), hcout
+/// row i)`. The markov tail's `dot(conf_w[n_embd..], markov_embed)` joins it on the host with the previous token's
+/// row, so a markov step's confidence costs no launch. `out_conf_h` holds `n_gen` floats.
+void dspark_conf_h(const float* conf_w, const float* hcout, int n_gen, int n_embd, float* out_conf_h, void* stream);
+
+/// The markov chain's step fused: `argmax(multimax(base_logits[i] + dot(markov_embed[0..rank), markov_w2 Q8_0 row
+/// i)))` with the bias never materialized to global (`markov_embed` device, rank a multiple of 32). The same
+/// multimax and argmax (lowest index a tie) as dspark_markov_multimax_argmax; `scratch_val`/`scratch_idx` >= 256.
+void dspark_markov_q8_multimax_argmax(const float* base_logits, const void* mw2_q8, const float* markov_embed,
+                                      const float* mmr, const float* mmt, int n_vocab, int rank, float* scratch_val,
+                                      int32_t* scratch_idx, int32_t* out_tok, void* stream);
 
 }  // namespace basalt::models::ernie55

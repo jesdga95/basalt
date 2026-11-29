@@ -89,7 +89,8 @@ public:
             return true;
         }
         if (a == "--draft-experts") {
-            o.draft_experts = std::atoi(args.next("--draft-experts"));
+            const int v = std::atoi(args.next("--draft-experts"));
+            o.draft_experts = v < 0 ? -1 : v;   // any negative is the auto probe's sentinel; 0..128 is the user's number
             draft_experts_given_ = true;
             return true;
         }
@@ -97,9 +98,10 @@ public:
     }
 
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
-        // The drafter's GPU cache of hot experts (slots per stage): off unless requested, leaving that VRAM for the
-        // main model's expert tier and avoiding pageable host copies on the drafter's stream.
-        if (!draft_experts_given_) o.draft_experts = 0;
+        // The drafter's GPU cache of hot experts (slots per stage): auto by the head card's free VRAM unless given
+        // (-1), so a roomy card caches hot draft experts while a small one leaves every byte to the main model's
+        // expert tier, and the draft stays off pageable host copies on the drafter's stream either way.
+        if (!draft_experts_given_) o.draft_experts = -1;
         if (o.kv.empty()) o.kv = "fp8";
         ctxp::CacheFormat fmt = ctxp::CacheFormat::Fp8;
         if (!ctxp::cache_format(o.kv, fmt)) {

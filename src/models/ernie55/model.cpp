@@ -32,6 +32,18 @@ constexpr int kClaimsPerRow = 128;
 constexpr int kVictimHalfLife = 256;
 constexpr int kAdmitMargin = 2;
 
+// The 42 MoE slots' decode routing demand measured on the deployed build (this wave's `split` + `1gpu` miss profiles):
+// the mean absolute gap to the target acceptance rate per layer, damped 0.5 + 0.5 * ratio and mean-normalized to 1.000.
+// The hot early layers and the hot last layer (L42) earn more of the main card's expert VRAM than a linear ramp gives.
+constexpr float kLayerSlotWeights[42] = {
+    1.282f, 1.164f, 1.174f, 1.096f, 1.296f, 1.169f, 1.105f,
+    1.098f, 1.078f, 0.953f, 1.201f, 0.980f, 0.942f, 0.807f,
+    0.918f, 0.968f, 1.222f, 0.972f, 1.016f, 0.885f, 0.990f,
+    0.930f, 1.121f, 0.999f, 1.104f, 0.971f, 1.064f, 0.892f,
+    1.095f, 0.888f, 0.880f, 0.815f, 0.845f, 0.795f, 0.851f,
+    0.749f, 0.909f, 0.754f, 0.934f, 0.780f, 0.985f, 1.321f,
+};
+
 // ---- gpu-mode split: the layer split's hooks (model/split_hooks.hpp)
 
 // what a card holds for the forward's row buffers and state whatever its layers (the prompt path halves its chunk until
@@ -172,6 +184,10 @@ core::ExpertTierSpec ErnieModel::tier_spec(int card) const {
     s.claims_per_row = kClaimsPerRow;
     s.victim_half_life = kVictimHalfLife;
     s.admit_margin = kAdmitMargin;
+    if (n == 42 && s.n_expert == 512)   // the measured per-layer demand spreads the card's expert VRAM (kLayerSlotWeights)
+        s.layer_weights.assign(std::begin(kLayerSlotWeights), std::end(kLayerSlotWeights));
+    else if (s.n_expert == 512 && g.n_layers - g.n_dense == 42 && n > 0 && n < 42)   // a split card: its slice of the weights
+        s.layer_weights.assign(kLayerSlotWeights + (lo - g.n_dense), kLayerSlotWeights + (lo - g.n_dense) + n);
     s.share_max_tokens = 16384;
     s.share_stride = expert_stride();
     s.lend_segment = kExpertLendSegment;
@@ -215,7 +231,7 @@ model::SplitSpec ErnieModel::split_spec(const model::GpuCards& c) const {
             head_side += tensor_dev_bytes(name, t);
     if (req_ && req_->spec >= 2 && pack_.dspark.present)   // the drafter rides with the head: count it before plan_load
                                                           // (plan_load's own gate: --spec-oracle keeps draft off and loads it)
-        head_side += ErnieDsparkDrafter::device_weight_bytes(pack_, req_->draft_experts);
+        head_side += ErnieDsparkDrafter::device_weight_bytes(pack_, std::max(0, req_->draft_experts));   // auto: as if none
     s.fixed = {kSplitPromptFloor, kSplitPromptFloor + head_side};
     split_room_.clear();
     uint64_t room_total = 0;
@@ -420,7 +436,41 @@ model::Result ErnieModel::plan(const model::LoadRequest& req, core::LoadPlan& re
 
     // Load bundled DSpark drafter when present and requested (--spec >= 2); it rides with the head card (plan_load)
     if (pack_.dspark.present && req.spec >= 2) {
-        const int gpu_cache = std::clamp(req.draft_experts, 0, 128);
+        int gpu_cache;
+        if (req.draft_experts >= 0) {   // --draft-experts: the user's number, clamped
+            gpu_cache = std::clamp(req.draft_experts, 0, 128);
+        } else {   // auto: the hot-expert VRAM the head card still has once its sessions' caches and a dense/scratch
+                   // reserve are counted (a 96 GB card caches 96 experts a stage, a 32 GB one 32, a 16 GB one none:
+                   // there the main model's expert tier wants every byte)
+            const int64_t est_ctx = req.max_context > 0 ? req.max_context : kDefaultContext;
+            const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
+            const bool fp8 = cache_fp8();
+            const uint64_t hca_row = layout::hca_row_bytes(fp8, g.hca_head_dim);
+            const int win_cap = std::max(g.window, kSplitHcaWinCap);
+            const int hca_ratio = g.compress_ratios.empty() ? 128 : std::max(1, (int) g.compress_ratios.front());
+            uint64_t cache_bytes = 0;   // the head card's per-session caches, priced as split_spec does
+            for (int l = 0; l < g.n_layers; ++l) {
+                if (cards() == 2 && !req.gpus.diag_same && card_of(l) != head_card()) continue;   // the card's own layers
+                if (g.is_dsa(l))   // the layer's MLA-DSA caches: kv and indexer-K rows per position
+                    cache_bytes += (uint64_t) est_ctx *
+                                   (layout::dsa_row_bytes(fp8, g.mla_kv_lora, g.mla_qk_rope) +
+                                    layout::idx_row_bytes(fp8, g.idx_dim));
+                else   // the HCA window ring, its compressed rows and the compressor's partial-group state
+                    cache_bytes += (uint64_t) win_cap * hca_row +
+                                   ((uint64_t) est_ctx / hca_ratio + 2) * hca_row +
+                                   2ull * (uint64_t) hca_ratio * (uint64_t) g.hca_head_dim * 4;
+            }
+            const uint64_t reserve = cache_bytes * n_sess + kGiB;   // + 1 GiB: the drafter's dense and scratch
+            size_t free_b = 0, total_b = 0;
+            {
+                core::OnDevice here(card_device(head_card()));
+                if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) free_b = 0;   // probe failed: no cache
+            }
+            const uint64_t avail = free_b > reserve ? (uint64_t) free_b - reserve : 0;
+            gpu_cache = avail >= (72ull << 30) ? 96 : avail >= (48ull << 30) ? 64 : avail >= (20ull << 30) ? 32 : 0;
+            basalt::log::info("basalt ernie55", "dspark: auto gpu-cache %d experts/stage (%.1f GiB free after caches)",
+                              gpu_cache, (double) avail / (double) kGiB);
+        }
         dspark_ = ErnieDsparkDrafter::plan_load(*this, file, reads, std::max(req.sessions, 1), gpu_cache, err);
         if (!dspark_) return {model::Status::Error, err};
         basalt::log::info("basalt ernie55",
