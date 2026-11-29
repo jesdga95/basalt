@@ -412,6 +412,18 @@ void experts_down(const ExpertCall& e, const MoeFinish& f, int rows, void* strea
 void experts_down_rows(const ExpertCall& e, const MoeFinish& f, int rows, void* stream);
 void experts_finish(const ExpertCall& e, const MoeFinish& f, int rows, void* stream);
 
+/// Project each row of the post-MoE stream away from the K unit directions of one visit:
+/// y -= scale * (y . r_k) r_k, k in order. `tap` holds the same rows for the drafter when set.
+struct AblateApply {
+    float* out = nullptr;
+    float* tap = nullptr;             ///< set: the projected rows also here
+    const float* dir = nullptr;       ///< [visits][K][kWidth], unit rows, zero for unsteered visits
+    float scale = 1.f;
+    int k = 0;
+    int visit = 0;
+};
+void ablate_apply(const AblateApply& a, int rows, void* stream);
+
 // ---- head --------------------------------------------------------------------------------------------------------------
 
 /// x = cap * tanh(x / cap) over rows of n values (row stride ld).

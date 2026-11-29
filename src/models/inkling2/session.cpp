@@ -1587,11 +1587,11 @@ private:
         return true;
     }
 
-    // Layer `l` (visit `v`) over `rows` rows: `hid` its input, `blocks` the finished blocks before it, `msgs` (or null)
-    // the previous pass's messages [kStreams][rows][E]; `full_keys` bounds a full-attention visit's keys. Writes its
-    // output to `out` (not `hid`), and to `tap` too when set.
-    void run_layer(const Visit& v, const float* hid, const float* const* blocks, int n_blocks, const float* msgs, int rows,
-                   int64_t full_keys, float* out, float* tap) {
+    // Layer `l` (visit `v`, index `visit_index` in the geometry) over `rows` rows: `hid` its input, `blocks` the finished
+    // blocks before it, `msgs` (or null) the previous pass's messages [kStreams][rows][E]; `full_keys` bounds a
+    // full-attention visit's keys. Writes its output to `out` (not `hid`), and to `tap` too when set.
+    void run_layer(const Visit& v, int visit_index, const float* hid, const float* const* blocks, int n_blocks,
+                   const float* msgs, int rows, int64_t full_keys, float* out, float* tap) {
         const int l = v.layer;
         const int card = m_.card_of(l);   // the layer split: the layer's card, its scratch and streams
         Lane& k = lane_[card];
@@ -1899,6 +1899,17 @@ private:
             }
             experts_finish(ec, mf, rows, k.stream);
         }
+        // The bank steers this visit's post-MoE stream, including the drafter's copy of it; unsteered visits launch nothing.
+        if (const AblateBank* bank = m_.ablate(); bank != nullptr && bank->steered[(size_t) visit_index]) {
+            AblateApply aa;
+            aa.out = out;
+            aa.tap = tap;
+            aa.dir = m_.ablate_dir(card);
+            aa.scale = bank->scale;
+            aa.k = bank->k;
+            aa.visit = visit_index;
+            ablate_apply(aa, rows, k.stream);
+        }
     }
 
     float* buf(Buf b) const { return role_[(int) b]; }
@@ -2187,7 +2198,7 @@ private:
                     if (int t = dspark_.slot_of_visit(nx.visit); t >= 0 && nx.hid == s.out) tap = dspark_.tap(t);
                 }
                 tapped_in = tap != nullptr;
-                run_layer(v, kb(s.hid), blocks, s.n_blocks, msgs, rows, full_keys, kb(s.out), tap);
+                run_layer(v, s.visit, kb(s.hid), blocks, s.n_blocks, msgs, rows, full_keys, kb(s.out), tap);
             }
         }
         const bool tapped = dspark_.on();   // DSPARK HOOK: the drafter reads every row's final normed state
