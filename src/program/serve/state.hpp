@@ -14,6 +14,7 @@
 #include "basalt/core/logit_bias.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/core/progress.hpp"
+#include "basalt/core/trace_recorder.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/adapter.hpp"
@@ -93,6 +94,7 @@ public:
     virtual ~Runtime() {
         reader_stop_.store(true);
         if (reader_.joinable()) reader_.join();
+        if (basalt::core::trace::Recorder::get().running()) basalt::core::trace::Recorder::get().stop();
     }
     int execute();
     Flow dispatch();

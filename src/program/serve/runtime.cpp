@@ -2,6 +2,7 @@
 #include "state.hpp"
 
 #include "basalt/core/on_device.hpp"
+#include "basalt/core/trace_recorder.hpp"
 
 namespace basalt::program::serve {
 
@@ -165,6 +166,14 @@ void Runtime::trim_check_pool() {
 }
 
 int Runtime::execute() {
+    basalt::core::trace::bind_lane(0);   // this thread's events are lane 0's, the recorder's "command" lane
+    if (const double s = basalt::core::diagnostics().trace_ring_s; s > 0) {
+        std::string rerr;
+        const std::string dir = basalt::core::diagnostics().trace_dir.empty() ? "basalt-traces"
+                                                                              : basalt::core::diagnostics().trace_dir;
+        if (!basalt::core::trace::Recorder::get().start(s, dir, rerr))
+            basalt::log::warn("basalt serve", "--trace-ring ignored: %s", rerr.c_str());
+    }
     if (const int code = init_before_input()) return code;
     if (const int code = init_protocol()) return code;
     if (const int code = announce()) return code;

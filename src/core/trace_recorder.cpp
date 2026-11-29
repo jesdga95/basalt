@@ -1,0 +1,296 @@
+// src/core/trace_recorder.cpp - the flight recorder thread, its history and its Chrome/Perfetto JSON dumps.
+// The dump file is written to a .tmp name and renamed, so a reader never sees a half file; the dir keeps only
+// the newest 20 dumps, their names leading with the zero-padded epoch ms so the name order is the time order.
+#include "basalt/core/trace_recorder.hpp"
+
+#include "basalt/core/trace.hpp"
+#include "basalt/platform/system.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+
+namespace basalt::core::trace {
+
+namespace fs = std::filesystem;
+
+namespace {
+
+/// us with 3 decimals, from steady ns, printed without floating point so no value loses digits
+std::string us3(uint64_t ns) {
+    const std::string frac = std::to_string(ns % 1000ull);
+    return std::to_string(ns / 1000ull) + "." + std::string(3 - frac.size(), '0') + frac;
+}
+
+}  // namespace
+
+std::string chrome_json(const Event* ev, size_t n, int pid, const char* reason, double window_s, uint64_t dropped) {
+    std::vector<size_t> order(n);
+    for (size_t i = 0; i < n; ++i) order[i] = i;
+    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return ev[a].t0_ns < ev[b].t0_ns; });
+    bool lane_used[kLanes] = {};
+    for (size_t i = 0; i < n; ++i)
+        if (ev[i].lane < kLanes) lane_used[ev[i].lane] = true;
+    // every piece is appended: a name of any length goes in whole, nothing is ever cut to a fixed buffer
+    const std::string pid_s = std::to_string(pid);
+    std::string out = "{\"traceEvents\":[{\"name\":\"process_name\",\"ph\":\"M\",\"pid\":" + pid_s +
+                      ",\"tid\":0,\"args\":{\"name\":\"basalt\"}}";
+    for (int lane = 0; lane < kLanes; ++lane) {
+        if (!lane_used[lane]) continue;
+        const std::string tname = lane == 0 ? "command" : "lane " + std::to_string(lane);
+        out += ",{\"name\":\"thread_name\",\"ph\":\"M\",\"pid\":" + pid_s + ",\"tid\":" + std::to_string(lane) +
+               ",\"args\":{\"name\":\"" + tname + "\"}}";
+    }
+    for (const size_t i : order) {   // merged over the lanes by start time
+        const Event& e = ev[i];
+        out += ",{\"name\":\"";
+        out += site_name((Site) e.site);
+        out += e.kind == 1 ? "\",\"ph\":\"i\",\"s\":\"t\",\"pid\":" : "\",\"ph\":\"X\",\"pid\":";
+        out += pid_s;
+        out += ",\"tid\":";
+        out += std::to_string((int) e.lane);
+        out += ",\"ts\":";
+        out += us3(e.t0_ns);
+        if (e.kind != 1) {
+            const uint64_t dur_ns = e.t1_ns >= e.t0_ns ? e.t1_ns - e.t0_ns : 0;
+            out += ",\"dur\":";
+            out += us3(dur_ns);
+        }
+        out += ",\"args\":{\"slot\":";
+        out += std::to_string(e.slot);
+        out += ",\"payload\":";
+        out += std::to_string(e.payload);
+        out += "}}";
+    }
+    char w[64];   // %.3f of a finite double fits
+    std::snprintf(w, sizeof w, "%.3f", window_s);
+    out += "],\"otherData\":{\"reason\":\"";
+    out += reason != nullptr ? reason : "";
+    out += "\",\"window_s\":";
+    out += w;
+    out += ",\"dropped\":";
+    out += std::to_string(dropped);
+    out += ",\"events\":";
+    out += std::to_string(n);
+    out += "}}";
+    return out;
+}
+
+Recorder& Recorder::get() {
+    static Recorder r;
+    return r;
+}
+
+std::string Recorder::clean_reason(const char* reason) {
+    std::string out;
+    if (reason != nullptr)
+        for (const char c : std::string(reason))
+            if (((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-') &&
+                out.size() < 32)
+                out.push_back(c);
+    return out.empty() ? std::string("dump") : out;
+}
+
+bool Recorder::start(double window_s, const std::string& dir, std::string& err) {
+    err.clear();
+    if (!(window_s > 0.0) || !std::isfinite(window_s)) { err = "the window needs SECONDS > 0"; return false; }
+    std::lock_guard<std::mutex> g(mx_);
+    if (running_.load(std::memory_order_relaxed)) { err = "the recorder is already running"; return false; }
+    dir_ = dir;
+    window_s_ = window_s;
+    const size_t cap = std::min<std::size_t>(std::max<std::size_t>((size_t) (window_s * 8192.0), 65536),
+                                             2u * 1024u * 1024u);
+    hist_.assign(cap, Event{});
+    hist_cap_ = cap;
+    hist_pos_ = 0;
+    hist_count_ = 0;
+    scratch_.clear();
+    stop_ = false;
+    request_ = false;
+    pending_reason_.clear();
+    result_ready_ = false;
+    result_path_.clear();
+    result_err_.clear();
+    dropped_saved_.store(0, std::memory_order_relaxed);
+    enable_rings();   // producers may already run: they see the rings through ring_on's acquire
+    running_.store(true, std::memory_order_release);
+    try {
+        thread_ = std::thread([this] { thread_main(); });
+    } catch (const std::exception& e) {
+        // no disable_rings(): other threads may already be pushing into the rings and freeing them would be a
+        // use after free.  They stay enabled with no consumer: a full ring just drops.
+        running_.store(false, std::memory_order_release);
+        err = std::string("cannot start the recorder thread: ") + e.what();
+        return false;
+    }
+    return true;
+}
+
+void Recorder::stop() {
+    {
+        std::lock_guard<std::mutex> g(mx_);
+        if (!running_.load(std::memory_order_relaxed)) return;
+        stop_ = true;
+    }
+    cv_.notify_all();
+    if (thread_.joinable()) thread_.join();   // its last drain is the rings' last one: producers are joined already
+    running_.store(false, std::memory_order_release);
+    disable_rings();
+}
+
+bool Recorder::running() const { return running_.load(std::memory_order_acquire); }
+
+bool Recorder::request_dump(const char* reason) {
+    std::lock_guard<std::mutex> g(mx_);
+    if (!running_.load(std::memory_order_relaxed) || request_) return false;   // one dump at a time
+    request_ = true;
+    pending_reason_ = clean_reason(reason);
+    cv_.notify_all();
+    return true;
+}
+
+bool Recorder::take_result(std::string& path, std::string& err) {
+    std::lock_guard<std::mutex> g(mx_);
+    if (!result_ready_) return false;
+    result_ready_ = false;
+    path = result_path_;
+    err = result_err_;
+    return true;
+}
+
+bool Recorder::dump_now(const char* reason, std::string& path, std::string& err) {
+    path.clear();
+    err.clear();
+    if (running_.load(std::memory_order_acquire)) { err = "stop the recorder thread first"; return false; }
+    drain_all();   // the rings may still be enabled: their last events join the history before the write
+    write_dump(clean_reason(reason), path, err);
+    return err.empty();
+}
+
+uint64_t Recorder::dropped() const {
+    uint64_t sum = 0;
+    size_t alive = 0;
+    for (int lane = 0; lane < kLanes; ++lane)
+        if (const Ring* r = lane_ring(lane)) { sum += r->dropped(); ++alive; }
+    return alive > 0 ? sum : dropped_saved_.load(std::memory_order_relaxed);
+}
+
+void Recorder::thread_main() {
+    for (;;) {
+        bool req = false, stop = false;
+        std::string reason;
+        {
+            std::unique_lock<std::mutex> g(mx_);
+            stop = stop_;
+            if (request_) { req = true; reason = pending_reason_; }
+            else if (!stop)
+                cv_.wait_for(g, std::chrono::milliseconds(20), [this] { return request_ || stop_; });
+        }
+        drain_all();
+        if (req) {
+            std::string path, werr;
+            write_dump(reason, path, werr);   // on this thread: no producer and no command thread waits on disk
+            std::lock_guard<std::mutex> g(mx_);
+            result_path_ = std::move(path);
+            result_err_ = std::move(werr);
+            result_ready_ = true;
+            request_ = false;   // a request that comes after this sees an idle recorder again
+        }
+        if (stop) break;
+    }
+}
+
+void Recorder::drain_all() {
+    if (hist_cap_ == 0) return;
+    if (scratch_.empty()) scratch_.resize(4096);
+    uint64_t sum = 0;
+    size_t alive = 0;
+    for (int lane = 0; lane < kLanes; ++lane) {
+        Ring* const r = lane_ring(lane);
+        if (r == nullptr) continue;   // the rings are off again
+        ++alive;
+        sum += r->dropped();
+        for (;;) {
+            const size_t k = r->drain(scratch_.data(), scratch_.size());
+            for (size_t i = 0; i < k; ++i) {   // overflow overwrites the oldest: the history is a ring
+                hist_[hist_pos_] = scratch_[i];
+                hist_pos_ = (hist_pos_ + 1) % hist_cap_;
+                if (hist_count_ < hist_cap_) ++hist_count_;
+            }
+            if (k < scratch_.size()) break;
+        }
+    }
+    if (alive > 0) dropped_saved_.store(sum, std::memory_order_relaxed);   // for the dumps after disable_rings()
+}
+
+void Recorder::write_dump(const std::string& reason, std::string& path, std::string& err) {
+    path.clear();
+    err.clear();
+    // the events of the last window, oldest first, merged over the lanes by start time
+    const uint64_t now = now_ns();
+    const long double span = (long double) window_s_ * 1e9L;
+    const uint64_t cutoff = span >= (long double) now ? 0 : (uint64_t) ((long double) now - span);
+    std::vector<Event> win;
+    win.reserve(hist_count_);
+    const size_t first = hist_count_ == hist_cap_ ? hist_pos_ : 0;   // the oldest event in the ring
+    for (size_t i = 0; i < hist_count_; ++i) {
+        const Event& e = hist_[(first + i) % hist_cap_];
+        if (e.t0_ns >= cutoff) win.push_back(e);
+    }
+    std::stable_sort(win.begin(), win.end(), [](const Event& a, const Event& b) { return a.t0_ns < b.t0_ns; });
+    std::error_code ec;
+    fs::create_directories(dir_, ec);
+    if (ec) { err = "cannot create " + dir_ + ": " + ec.message(); return; }
+    const int pid = (int) basalt::platform::process_id();
+    const std::string json = chrome_json(win.data(), win.size(), pid, reason.c_str(), window_s_, dropped());
+    // the name leads with the epoch ms zero-padded to 13 digits, then the pid and a per-process sequence number:
+    // the name order is the time order, and two dumps never share a name
+    const uint64_t epoch_ms = (uint64_t) std::chrono::duration_cast<std::chrono::milliseconds>(
+                                  std::chrono::system_clock::now().time_since_epoch()).count();
+    char stamp[24];
+    std::snprintf(stamp, sizeof stamp, "%013llu", (unsigned long long) epoch_ms);
+    const std::string dump_name = std::string("basalt-trace-") + stamp + "-" + std::to_string(pid) + "-" +
+                                  std::to_string(++dump_seq_) + "-" + reason + ".json";
+    path = dir_ + "/" + dump_name;
+    const std::string tmp = path + ".tmp";
+    {
+        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+        if (!f) { err = "cannot open " + tmp + " for writing"; return; }
+        f.write(json.data(), (std::streamsize) json.size());
+        f.close();
+        if (!f) {
+            err = "writing " + tmp + " failed";
+            std::error_code e2;
+            fs::remove(tmp, e2);
+            return;
+        }
+    }
+    fs::rename(tmp, path, ec);
+    if (ec) {
+        err = "cannot move the dump into place: " + ec.message();
+        std::error_code e2;
+        fs::remove(tmp, e2);
+        path.clear();
+        return;
+    }
+    std::vector<std::string> names;
+    for (fs::directory_iterator it(dir_, ec), end; !ec && it != end; it.increment(ec)) {
+        const std::string name = it->path().filename().string();
+        if (name.rfind("basalt-trace-", 0) == 0 && name.size() > 5 && name.compare(name.size() - 5, 5, ".json") == 0)
+            names.push_back(name);
+    }
+    std::sort(names.begin(), names.end());   // the leading fixed-width epoch ms makes the name order the time order
+    size_t extra = names.size() > 20 ? names.size() - 20 : 0;   // the oldest beyond the newest 20 go, ...
+    for (const std::string& name : names) {
+        if (extra == 0) break;
+        if (name == dump_name) continue;   // ... but never the dump just written, whatever the sort says
+        std::error_code e2;
+        fs::remove(fs::path(dir_) / name, e2);
+        --extra;
+    }
+}
+
+}  // namespace basalt::core::trace

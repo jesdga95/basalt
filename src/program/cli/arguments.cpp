@@ -127,6 +127,24 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
                 }
             }
         }
+        else if (a == "--trace-ring" || a.rfind("--trace-ring=", 0) == 0) {
+            const bool eq = a.size() > 12 && a[12] == '=';   // the value after the =
+            std::string v = eq ? a.substr(13) : std::string("10");   // bare --trace-ring: 10 s of history
+            if (!eq && i + 1 < argc) {   // the server splits --flag=VALUE into two words: consume the next only when it is a number
+                const std::string nx = argv[i + 1];
+                char* e = nullptr;
+                std::strtod(nx.c_str(), &e);   // a number is this flag's word, judged below
+                if (e != nx.c_str() && *e == '\0') { v = nx; ++i; }
+            }
+            char* end = nullptr;
+            const double s = std::strtod(v.c_str(), &end);   // --trace-ring= with nothing after the = fails here
+            if (!(end != v.c_str() && *end == '\0' && std::isfinite(s) && s > 0.0 && s <= 60.0)) {
+                basalt::log::error("basalt", "--trace-ring: SECONDS in (0, 60]");
+                return 2;
+            }
+            basalt::core::diagnostics().trace_ring_s = s;
+        }
+        else if (a == "--trace-dir") basalt::core::diagnostics().trace_dir = next("--trace-dir");
         else if (a == "--stop-eos") o.stop_eos = true;
         else if (a == "--serve") o.serve = true;
         else if (a == "--vision") { o.vision = true; o.vision_in_engine = true; }

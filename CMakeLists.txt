@@ -882,7 +882,7 @@ add_library(serve_shared STATIC src/program/serve/commands.cpp
             src/program/cli/tokens.cpp
             src/program/cli/help.cpp)
 target_include_directories(serve_shared PUBLIC include PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
-target_link_libraries(serve_shared PUBLIC tiers model engine_session grammar tokenizer spec ${_gpu_runtime_target})
+target_link_libraries(serve_shared PUBLIC tiers model engine_session grammar tokenizer spec trace_recorder ${_gpu_runtime_target})
 
 add_executable(basalt src/program/generate.cpp
                        src/program/generate/adapter.cpp
@@ -920,6 +920,10 @@ add_library(engine_session STATIC src/program/engine_session.cpp src/program/loa
 target_include_directories(engine_session PUBLIC include)
 find_package(Threads REQUIRED)
 target_link_libraries(engine_session PUBLIC platform kernels_cpu Threads::Threads)   # the pool's sizing rule (auto_pool_workers)
+# the flight recorder over the trace rings (trace_recorder.hpp): its thread and its JSON dumps (CPU only)
+add_library(trace_recorder STATIC src/core/trace_recorder.cpp)
+target_include_directories(trace_recorder PUBLIC include PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})   # trace.hpp's nvtx3
+target_link_libraries(trace_recorder PRIVATE warnings platform Threads::Threads)
 # the GBNF grammar engine and the JSON-schema and tool-call grammar builders (CPU only, no engine dependency)
 add_library(grammar STATIC src/program/grammar/grammar.cpp src/program/grammar/schema.cpp src/program/grammar/json_schema.cpp
             src/program/grammar/schema_convert.cpp src/program/grammar/guard.cpp)
@@ -1186,6 +1190,11 @@ if(Python3_Interpreter_FOUND)
                   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/gap_warnings_flag_test.py
                           $<TARGET_FILE:basalt>)
   set_tests_properties(gap_warnings_flag_test PROPERTIES TIMEOUT 60)
+  # --trace-ring: the bare flag means 10 s, a bad value is refused while parsing, with no model and no GPU
+  basalt_cpu_test(NAME trace_ring_flag_test
+                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/trace_ring_flag_test.py
+                          $<TARGET_FILE:basalt>)
+  set_tests_properties(trace_ring_flag_test PROPERTIES TIMEOUT 60)
 endif()
 
 # the C++ tokenizer's ids against tools/tokenizer.py over a corpus
@@ -1682,6 +1691,13 @@ target_include_directories(trace_ring_test PRIVATE include ${CMAKE_CUDA_TOOLKIT_
 target_link_libraries(trace_ring_test PRIVATE warnings Threads::Threads)
 basalt_cpu_test(NAME trace_ring_test COMMAND trace_ring_test)
 set_tests_properties(trace_ring_test PROPERTIES TIMEOUT 120)
+# the flight recorder: chrome_json's exact text and a Recorder end to end - dump, window, pruning (CPU only)
+add_executable(trace_recorder_test tests/core/trace_recorder_test.cpp)
+target_include_directories(trace_recorder_test PRIVATE include ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})   # trace.hpp's nvtx3
+target_link_libraries(trace_recorder_test PRIVATE trace_recorder warnings Threads::Threads)
+target_compile_definitions(trace_recorder_test PRIVATE BASALT_TEST_TMPDIR="${CMAKE_CURRENT_BINARY_DIR}")
+basalt_cpu_test(NAME trace_recorder_test COMMAND trace_recorder_test)
+set_tests_properties(trace_recorder_test PROPERTIES TIMEOUT 120)
 
 # basalt-probe's report: rates block and layout (CPU only)
 add_executable(probe_report_test tests/program/probe_report_test.cpp)
