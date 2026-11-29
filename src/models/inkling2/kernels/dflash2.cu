@@ -434,7 +434,8 @@ __device__ __forceinline__ int q80_word(const uint8_t* qs, int i32) {
     return (int) x[2 * i32] | ((int) x[2 * i32 + 1] << 16);
 }
 
-__device__ __forceinline__ float q80_dot(const uint8_t* __restrict__ w, const Q81* x, int nb, int lane) {
+// A lane's share of a head row's dot with x (the warp sums the lanes' shares).
+__device__ __forceinline__ float q80_lane_dot(const uint8_t* __restrict__ w, const Q81* x, int nb, int lane) {
     const int k = 2 * (lane & 3);
     float s = 0.f;
     for (int b = lane >> 2; b < nb; b += 8) {
@@ -444,11 +445,11 @@ __device__ __forceinline__ float q80_dot(const uint8_t* __restrict__ w, const Q8
         sumi = __dp4a(q80_word(blk + 2, k + 1), xq[k + 1], sumi);
         s += __half2float(*reinterpret_cast<const __half*>(blk)) * __low2float(x[b].ds) * (float) sumi;
     }
-    return warp_sum(s);
+    return s;
 }
 
-__device__ __forceinline__ float q8p_dot(const void* __restrict__ planes, int64_t n_vocab, int64_t v, const Q81* x, int nb,
-                                         int lane) {
+__device__ __forceinline__ float q8p_lane_dot(const void* __restrict__ planes, int64_t n_vocab, int64_t v, const Q81* x,
+                                              int nb, int lane) {
     const int n_in = nb * 32;
     const int8_t* codes = static_cast<const int8_t*>(planes) + v * n_in;
     const __half* scales = reinterpret_cast<const __half*>(static_cast<const int8_t*>(planes) + n_vocab * n_in) + v * nb;
@@ -463,7 +464,7 @@ __device__ __forceinline__ float q8p_dot(const void* __restrict__ planes, int64_
         sumi = __dp4a(q.w, xq[3], sumi);
         s += __half2float(__ldg(scales + b)) * __low2float(x[b].ds) * (float) sumi;
     }
-    return warp_sum(s);
+    return s;
 }
 
 // Stage 1: grid (rows, chunks), 256 threads = 8 warps. Each warp extracts its exact Top-16 via pure warp shuffles (0 CTA
@@ -572,13 +573,16 @@ __global__ void __launch_bounds__(256) top16_part_kernel(const float* logits, in
     }
 }
 
-// Stage 2: grid (rows), 512 threads = 16 warps (2 candidates/thread in count-rank, 16 concurrent DRAM head rows/wave).
+// Stage 2: grid (rows), 512 threads = 16 warps. The chunks' candidates are sorted in shared memory (bitonic, by logit
+// then id: the order the unrescored path keeps and the rescore draws its 64 from); each warp rescores 4 of the best 64,
+// their head rows read together.
 __global__ void __launch_bounds__(512) top16_rescore_kernel(const float2* part, const float2* part_lse, int chunks,
                                                             const void* __restrict__ head_q8, bool head_planes,
                                                             const Q81* hq, int n_vocab, float cap, int32_t* cand_out,
                                                             float* tail_lse_out) {
-    __shared__ float all_v[64 * kDf2TopK];
-    __shared__ int all_id[64 * kDf2TopK];
+    constexpr int kSlots = 64 * kDf2TopK;   // 1024: every chunk's 16, then empty slots
+    __shared__ float all_v[kSlots];
+    __shared__ int all_id[kSlots];
     __shared__ int cand64_id[kDf2Rescore];
     __shared__ float cand64_v[kDf2Rescore];
     __shared__ float cand64_unary[kDf2Rescore];
@@ -593,37 +597,21 @@ __global__ void __launch_bounds__(512) top16_rescore_kernel(const float2* part, 
     const int n_rescore = head_q8 ? kDf2Rescore : kDf2TopK;
     const float2* src = part + (int64_t) r * n_cand;
 
-    if (tid < kDf2Rescore) {
-        cand64_id[tid] = 0x7fffffff;
-        cand64_v[tid] = -INFINITY;
-        cand64_unary[tid] = -INFINITY;
-    }
-
     pdl_wait();
-    const auto load_slot = [&](int idx, float& vo, int& io) {
+    for (int idx = tid; idx < kSlots; idx += 512) {
+        float vo = -INFINITY;
+        int io = 0x7fffffff;
         if (idx < n_cand) {
             const float2 p = src[idx];
             const int id = __float_as_int(p.y);
             if (id >= 0 && id < n_vocab) {
                 vo = p.x;
                 io = id;
-            } else {
-                vo = -INFINITY;
-                io = 0x7fffffff;
             }
-            all_v[idx] = vo;
-            all_id[idx] = io;
-        } else {
-            vo = -INFINITY;
-            io = 0x7fffffff;
         }
-    };
-
-    const int i0 = tid, i1 = tid + 512;
-    float v0, v1;
-    int id0, id1;
-    load_slot(i0, v0, id0);
-    load_slot(i1, v1, id1);
+        all_v[idx] = vo;
+        all_id[idx] = io;
+    }
 
     if (head_q8) {
         const Q81* xh_g = hq + (int64_t) r * kHeadNb;
@@ -650,15 +638,26 @@ __global__ void __launch_bounds__(512) top16_rescore_kernel(const float2* part, 
     }
     __syncthreads();
 
-    int rk0 = 0, rk1 = 0;
-    for (int j = 0; j < n_cand; ++j) {
-        const float vj = all_v[j];
-        const int ij = all_id[j];
-        if (i0 < n_cand && strict_better(vj, ij, j, v0, id0, i0)) ++rk0;
-        if (i1 < n_cand && strict_better(vj, ij, j, v1, id1, i1)) ++rk1;
+    // the best first; equal (logit, id) pairs are empty slots, alike in every field
+    for (int k = 2; k <= kSlots; k <<= 1)
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            const int i = 2 * tid - (tid & (j - 1)), o = i + j;
+            const float vi = all_v[i], vo = all_v[o];
+            const int ii = all_id[i], io = all_id[o];
+            if (((i & k) == 0) == better_cand(vo, io, vi, ii)) {
+                all_v[i] = vo;
+                all_id[i] = io;
+                all_v[o] = vi;
+                all_id[o] = ii;
+            }
+            __syncthreads();
+        }
+    if (tid < kDf2Rescore) {
+        const bool in = tid < n_rescore;
+        cand64_id[tid] = in ? all_id[tid] : 0x7fffffff;
+        cand64_v[tid] = in ? all_v[tid] : -INFINITY;
+        cand64_unary[tid] = in ? all_v[tid] : -INFINITY;
     }
-    if (i0 < n_cand && rk0 < n_rescore) { cand64_id[rk0] = id0; cand64_v[rk0] = v0; cand64_unary[rk0] = v0; }
-    if (i1 < n_cand && rk1 < n_rescore) { cand64_id[rk1] = id1; cand64_v[rk1] = v1; cand64_unary[rk1] = v1; }
     __syncthreads();
 
     int32_t* out = cand_out + (int64_t) r * 2 * kDf2TopK;
@@ -681,15 +680,24 @@ __global__ void __launch_bounds__(512) top16_rescore_kernel(const float2* part, 
         return;
     }
 
-    for (int c = warp; c < kDf2Rescore; c += 16) {
-        const int id = cand64_id[c];
-        float ex = -INFINITY;
-        if (id >= 0 && id < n_vocab) {
-            ex = head_planes
-                     ? q8p_dot(head_q8, n_vocab, id, xh_sh, kHeadNb, lane)
-                     : q80_dot(static_cast<const uint8_t*>(head_q8) + (size_t) id * kQ8Row, xh_sh, kHeadNb, lane);
+    {
+        constexpr int kPer = kDf2Rescore / 16;
+        float part_dot[kPer];
+#pragma unroll
+        for (int u = 0; u < kPer; ++u) {
+            const int id = cand64_id[warp + 16 * u];
+            const int v = id >= 0 && id < n_vocab ? id : 0;
+            part_dot[u] = head_planes
+                              ? q8p_lane_dot(head_q8, n_vocab, v, xh_sh, kHeadNb, lane)
+                              : q80_lane_dot(static_cast<const uint8_t*>(head_q8) + (size_t) v * kQ8Row, xh_sh, kHeadNb, lane);
         }
-        if (lane == 0) cand64_v[c] = ex;
+#pragma unroll
+        for (int u = 0; u < kPer; ++u) {
+            const int c = warp + 16 * u;
+            const int id = cand64_id[c];
+            const float ex = warp_sum(part_dot[u]);
+            if (lane == 0) cand64_v[c] = id >= 0 && id < n_vocab ? ex : -INFINITY;
+        }
     }
     __syncthreads();
     pdl_launch_dependents();
