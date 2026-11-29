@@ -169,7 +169,7 @@ struct Shared {
         if (!(cpu = CpuExperts::make(m, err)) && !err.empty()) return false;
         if (m.sessions() > 1 && m.dspark()) {
             ds_batch = std::make_unique<DsparkBatch>();
-            if (!ds_batch->init(m.dspark(), m.sessions(), max_rows, std::max(max_rows, kPromptChunk), tap, m.context(), err))
+            if (!ds_batch->init(m.dspark(), m.sessions(), max_rows, max_rows, tap, m.context(), err))
                 return false;
         }
         prompt = make_prompt(m, stream, err);   // PROMPT HOOK
@@ -212,7 +212,8 @@ struct Shared {
         x.ex_ng_ = (int32_t*) alloc(16);
         x.ex_dst_ = (int32_t*) alloc((size_t) pairs * 4);
         x.ex_tok_ = (int32_t*) alloc((size_t) pairs * 4);
-        x.ex_h_ = alloc(expert_h_bytes((int) pairs, g.n_ff_exp));
+        x.ex_h_ = alloc(std::max(expert_h_bytes((int) pairs, g.n_ff_exp),
+                                 bk::native_expert_scratch_bytes(pairs, g.n_ff_exp)));
         x.ex_tk_ = (int32_t*) alloc(expert_tickets() * 4);
         if (ok && cudaMemset(x.ex_tk_, 0, expert_tickets() * 4) != cudaSuccess) ok = false;
         x.ex_rows_ = f(pairs * E);
@@ -229,7 +230,7 @@ struct Shared {
         x.tok_d_ = x.io_d_;
         x.pos_d_ = x.io_d_ + R;
         x.at_d_ = reinterpret_cast<const bk::WindowSegs*>(x.io_d_ + 2 * R);
-        if (first && m.dspark()) tap = (float*) alloc(dspark_tap_bytes(std::max(max_rows, kPromptChunk)));   // DSPARK HOOK
+        if (first && m.dspark()) tap = (float*) alloc(dspark_tap_bytes(max_rows));   // DSPARK HOOK (prompt tap lives in Prompt::Bufs loan arena)
         if (!ok) {
             cudaGetLastError();
             err = "out of device memory for the sessions' scratch";
@@ -269,10 +270,10 @@ public:
                 if (st) (void) cudaStreamSynchronize(st);
         }
         if (!m_.wedged() && m_.has_spill() && ex_tally_) {   // how decode's lookups fell between the card and RAM
-            std::vector<uint32_t> t;
-            if (read_tally(t)) {
+            tally_dirty_ = true;
+            if (refresh_tally()) {
                 uint64_t loan = 0;
-                const CardShare sh = lookup_share(t, loan);
+                const CardShare sh = lookup_share(tally_h_, loan);
                 const uint64_t all = sh.all, card = sh.card;
                 if (m_.peer_device() >= 0)
                     basalt::log::info("basalt inkling2", "experts: %llu decode lookups, %.2f%% on the card, %llu on GPU %d, %llu on the CPU",
@@ -315,6 +316,10 @@ public:
         if (ra_st_) cudaStreamDestroy(ra_st_);
         if (pf_st_) cudaStreamDestroy(pf_st_);
         if (stream_) cudaStreamDestroy(stream_);
+        if (d_hist_) {
+            cudaFree(d_hist_);
+            d_hist_ = nullptr;
+        }
     }
 
     bool init(std::string& err) {
@@ -358,7 +363,6 @@ public:
         auto f = [&](int64_t n) { return (float*) alloc((size_t) n * 4, ok); };
         const int64_t E = g_.n_embd;
         const int call_rows = call_rows_of(m_);
-        const size_t row_bytes = (size_t) kv_cache_row_bytes(m_.cache_fp8(), m_.cache_int8());
         const int64_t ctx = m_.context();
         {
             auto align256 = [](size_t b) { return (std::max<size_t>(b, 16) + 255) & ~(size_t) 255; };
@@ -367,7 +371,7 @@ public:
                 const int c = m_.card_of(v.layer);
                 const bool ring = g_.swa[(size_t) v.layer];
                 const int64_t cap = visit_cells(ring, (int64_t) g_.window, ctx);
-                if (ring) need[c] += 2 * align256((size_t) kKvHeads * (size_t) cap * row_bytes);
+                if (ring) need[c] += 2 * align256((size_t) kKvHeads * (size_t) cap * visit_row_bytes(ring));
                 need[c] += 2 * align256((size_t) kConvRing * kKvHeads * kHeadDim * 4);
                 need[c] += 2 * align256((size_t) kConvRing * (size_t) E * 4);
             }
@@ -403,7 +407,7 @@ public:
             cudaSetDevice(m_.card_device(m_.card_of(v.layer)));   // a visit's caches on its layer's card
             c.ring = g_.swa[(size_t) v.layer];
             c.cap = visit_cells(c.ring, (int64_t) g_.window, ctx);
-            const size_t bytes = (size_t) kKvHeads * (size_t) c.cap * row_bytes;
+            const size_t bytes = (size_t) kKvHeads * (size_t) c.cap * visit_row_bytes(c.ring);
             if (!c.ring) {   // the range of the whole context reserved, backed from the card's KV pool as the conversation grows
                 for (int j = 0; j < 2; ++j) {
                     auto a = std::make_unique<core::ElasticArray>();
@@ -493,7 +497,7 @@ public:
             err = "the session stream failed during initialization";
             return false;
         }
-        if (!dspark_.init(m_.dspark(), g_, m_.context(), std::max(call_rows, kPromptChunk), sh_->tap, m_.flags().diag_dump,   // DSPARK HOOK
+        if (!dspark_.init(m_.dspark(), g_, m_.context(), call_rows, sh_->tap, m_.flags().diag_dump,   // DSPARK HOOKS
                           m_.cache_int8(), err))
             return false;
         count_backed();
@@ -506,21 +510,26 @@ public:
 
     model::Result decode_window(const model::DecodeRequest& r) override {
         if (r.n_tokens < 1) return {model::Status::Error, "inkling2: an empty window"};
-        if (stale_) return stale();
+        if (stale_ && r.pos > 0) return stale();
         if (m_.wedged()) return wedged();
         if (r.pos + r.n_tokens > m_.context()) return {model::Status::Refused, "inkling2: the window runs past the context"};
         std::string err;
         const int64_t loaned_before = m_.loaned();
         if (heat_tally_) settle_window(r.pos);
+        if (r.pos == 0 && !restart_positions(r.n_tokens, 0)) return wedged();
         if (!ensure_positions(r.pos + r.n_tokens, err)) return grow_failed(err);
         if (heat_tally_) {   // the placement changes due at this position, before any row at or past it runs
-            if (rebalances() && next_rebalance_ >= 0 && r.pos >= next_rebalance_) rebalance_copies(r.pos, false);
+            // a request whose part was read in windows (a short one) never went through prefill_chunk, so its start is
+            // here: no rebalance scheduled yet, or one past a rewind
+            if (rebalances() && (next_rebalance_ < 0 || next_rebalance_ > r.pos + kRebalanceRows)) rebalance_copies(r.pos, true);
+            else if (rebalances() && r.pos >= next_rebalance_) rebalance_copies(r.pos, false);
             if (m_.loan_pending() && r.pos >= m_.loan_publish_at() && !publish_loan(r.pos)) return wedged();
             if (m_.wedged()) return wedged();
         }
         if (!admit(err)) return {model::Status::Error, "inkling2: " + err};
         const Admitted held{*this};
         hist_.resize((size_t) r.pos);
+        if (r.pos == 0) stale_ = true;
         for (int t0 = 0; t0 < r.n_tokens; t0 += kWindowRows) {
             const int n = std::min(kWindowRows, r.n_tokens - t0);
             const bool last = t0 + n == r.n_tokens;
@@ -545,7 +554,7 @@ public:
             logits_ = head > 0 ? blog_ : nullptr;
             if (head > 0) logits_gen_ = ++sh_->logits_gen;
             if (!want) continue;
-            if (!pick(r, t0, head, err)) return {model::Status::Error, "inkling2: " + err};
+            if (!pick(r, r.row_tokens ? t0 : 0, head, err)) return {model::Status::Error, "inkling2: " + err};
             if (r.row_tokens)
                 for (int i = 0; i < n; ++i) r.row_tokens[t0 + i] = picks_[(size_t) i];
             if (last && r.next_token) *r.next_token = picks_[(size_t) head - 1];
@@ -553,6 +562,7 @@ public:
                 cudaMemcpyAsync(r.logits, logits_ + (size_t) (head - 1) * g_.n_vocab, (size_t) g_.n_vocab * 4, cudaMemcpyDeviceToHost, stream_);
         }
         if (const model::Result done = end_call("the window failed"); !done.ok()) return done;
+        stale_ = false;
         if (heat_tally_ && !m_.submit_loan(r.pos + kLoanLagRows)) return wedged();
         return {};
     }
@@ -584,7 +594,7 @@ public:
         return room == INT64_MAX ? 0 : (int) std::min<int64_t>(room, kWindowRows);
     }
 
-    // ---- batch windows (docs/design/batching.md): several sessions' windows in one pass through the weights, on this
+    // ---- batch windows (docs/architecture/batching.md): several sessions' windows in one pass through the weights, on this
     // session's scratch and stream. Each conversation keeps its caches and rings (the kernels take them per segment), its
     // drafter's context, its logits and its draws; a row gives the bits it gives in its own window.
     int batch_rows() const override { return sh_->max_rows; }
@@ -612,10 +622,13 @@ protected:
         int max_seg_rows = 1;
         for (int i = 0; i < wsegs.n; ++i) max_seg_rows = std::max(max_seg_rows, wsegs.row0[i + 1] - wsegs.row0[i]);
         key.push_back((uint64_t) stage(v.w.tokens.data(), nullptr, v.w.rows, 0, v.w.positions.data(), &wsegs));
-        key.push_back((uint64_t) (max_seg_rows * (kHeads / kKvHeads) > 16));
+        const int m_rows = max_seg_rows * (kHeads / kKvHeads);
+        key.push_back((uint64_t) (m_rows > 16 ? (m_rows + 31) / 32 : 0));
         key.push_back(cpu_ = cpu_layers());
         if (cpu_) sh_->cpu->wake();
         if (!check(err)) return false;
+        ++sh_->logits_gen;
+        tally_dirty_ = true;
         held.passed = true;
         return true;
     }
@@ -625,7 +638,6 @@ protected:
         return false;
     }
     bool batch_forward(const model::BatchView& v, std::string&) override {
-        ++sh_->logits_gen;
         view_ = &v;
         body(v.w.rows, v.w.rows, full_keys_of(v.w.max_pos, v.w.rows));
         view_ = nullptr;
@@ -696,6 +708,7 @@ public:
         if (m_.wedged()) return wedged();
         hist_.resize((size_t) r.pos);
         stale_ = true;   // until the rows are in (an error or an exception leaves it set)
+        tally_dirty_ = true;
         if (staged) {   // PROMPT HOOK; a failed read's rows are no prefix to go on from
             PromptRunner::Prepare prepare;
             if (heat_tally_)
@@ -863,8 +876,19 @@ public:
     model::Result draft_batch(model::ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n,
                               int count) override {
         if (m_.wedged()) return wedged();
-        if (!sh_->ds_batch || !sh_->ds_batch->on() || count <= 1 || count > bk::kWindowSegsMax)
+        if (!sh_->ds_batch || !sh_->ds_batch->on() || count <= 1)
             return ModelSession::draft_batch(peers, anchors, pos, n, count);
+        if (count > bk::kWindowSegsMax) {
+            for (int i = 0; i < count; ++i) {
+                Session* s = dynamic_cast<Session*>(peers[i]);
+                if (!s || s->sh_ != sh_) return ModelSession::draft_batch(peers, anchors, pos, n, count);
+            }
+            for (int i = 0; i < count; ++i) {
+                Session* s = static_cast<Session*>(peers[i]);
+                if (model::Result r = s->dspark_.draft_begin(anchors[i], pos[i], n[i], stream_); !r.ok()) return r;
+            }
+            return {};
+        }
         DsparkHook* hooks[bk::kWindowSegsMax] = {};
         for (int i = 0; i < count; ++i) {
             Session* s = dynamic_cast<Session*>(peers[i]);
@@ -882,7 +906,11 @@ public:
     // the convolutions' rings by checkpoint (running_state). A window ring holds its window (or the context) and
     // kWindowRows positions past it, and a convolution ring kConvRing, so a checkpoint at `pos` is intact while the
     // session has not run more than kWindowRows rows past it.
-    size_t row_bytes() const { return (size_t) kv_cache_row_bytes(m_.cache_fp8(), m_.cache_int8()); }
+    size_t visit_row_bytes(bool ring) const {
+        return (size_t) kv_cache_row_bytes(m_.cache_fp8() || (m_.cache_nvfp4() && ring), m_.cache_int8(),
+                                           m_.cache_nvfp4() && !ring);
+    }
+    size_t row_bytes() const { return visit_row_bytes(false); }
     static model::Result stale() {
         return {model::Status::Error, "inkling2: a failed read left the conversation's state unknown: start it over or restore a checkpoint"};
     }
@@ -1152,16 +1180,13 @@ public:
     // was served, not where its expert is later.
     bool settle_hits() {
         if (!m_.has_spill() || !ex_tally_) return true;
-        std::vector<uint32_t> t;
-        bool ok = true;
-        for (const Lane& k : lane_)
-            if (k.stream && cudaStreamSynchronize(k.stream) != cudaSuccess) ok = false;
-        if (!ok || !read_tally(t)) {
+        tally_dirty_ = true;
+        if (!refresh_tally()) {
             m_.wedge();
             basalt::log::error("basalt inkling2", "expert lookup counters could not be read; restart the engine");
             return false;
         }
-        hits_.settle(t, g_.n_expert, [&](int l, int e) { return served(l, e); });
+        hits_.settle(tally_h_, g_.n_expert, [&](int l, int e) { return served(l, e); });
         return true;
     }
     // How the lookups fell between the card and RAM; `loan`: the card's that went to loaned copies.
@@ -1185,7 +1210,7 @@ public:
         }
         return !m_.wedged();
     }
-    size_t kv_bytes_of(const VisitCache& c) const { return (size_t) kKvHeads * (size_t) c.cap * row_bytes(); }
+    size_t kv_bytes_of(const VisitCache& c) const { return (size_t) kKvHeads * (size_t) c.cap * visit_row_bytes(c.ring); }
     size_t conv_ring_bytes() const { return (size_t) kConvRing * (2 * kKvHeads * kHeadDim + 2 * (size_t) g_.n_embd) * 4; }
 
     size_t running_bytes() const override {
@@ -1233,7 +1258,7 @@ public:
         return {};
     }
 
-    int cell_format() const { return m_.cache_int8() ? 4 : m_.cache_fp8() ? 1 : 3; }   // 3: fp16, 1: E4M3, 4: scaled INT8
+    int cell_format() const { return m_.cache_nvfp4() ? 5 : m_.cache_int8() ? 4 : m_.cache_fp8() ? 1 : 3; }   // 3: fp16, 1: E4M3, 4: scaled INT8, 5: NVFP4
 
     size_t cells_bytes(int64_t positions) const override {
         size_t n = 0;
@@ -1333,12 +1358,20 @@ public:
     // ---- the console's experts: a lookup is a hit when its expert is on a GPU (the main card or the peer). With every expert
     // resident that is each window's rows times the experts a row takes at each of its visits; with a spill the card's running
     // counts say which experts the lookups went to, and those whose experts are in RAM are no hits
+    void reset_expert_counts() override {
+        // `hits` is a subset sum over the experts that are on the card NOW, so differencing it against a session-old
+        // baseline measures two different subsets: an expert promoted mid-session brings its whole history into the card
+        // sum and the reported ratio climbs past 100% (193% observed).  Zeroing the device tally and the map's snapshot at
+        // the start of a request makes the pair describe one request's real lookups.
+        if (ex_tally_ && stream_) cudaMemsetAsync(ex_tally_, 0, (size_t) expert_pairs() * 4, stream_);
+        lookups_ = 0;
+        map_.reset();
+    }
     ExpertCounts expert_counts() const override {
         if (!m_.has_spill() || !ex_tally_) return {lookups_, lookups_, 0, 0};
-        std::vector<uint32_t> t;
-        if (cudaStreamSynchronize(stream_) != cudaSuccess || !read_tally(t)) return {lookups_, lookups_, 0, 0};
+        if (!refresh_tally()) return {lookups_, lookups_, 0, 0};
         uint64_t loan = 0;
-        const CardShare sh = lookup_share(t, loan);
+        const CardShare sh = lookup_share(tally_h_, loan);
         return {(int64_t) (sh.card + sh.peer), (int64_t) sh.all, 0, 0};
     }
     std::vector<CardExperts> experts_by_card() const override {
@@ -1355,7 +1388,7 @@ public:
         return out;
     }
     bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override {
-        if (cudaStreamSynchronize(stream_) != cudaSuccess || !read_tally(tally_h_)) return false;
+        if (!refresh_tally()) return false;
         map_.take(tally_h_, total, homes, routed);
         return true;
     }
@@ -1363,7 +1396,7 @@ public:
         const std::string n = std::to_string(expert_pairs() - m_.spill().spilled);
         uint64_t ram = 0;
         for (int l = 0; l < g_.n_layers; ++l) ram += (uint64_t) m_.layer(l).n_spill * m_.layer(l).expert_stride;
-        return "expert_slots=" + n + " expert_slots_primary=" + n + " ram_experts_mib=" + std::to_string(ram >> 20) + (m_.cache_int8() ? " kv=int8 " : m_.cache_fp8() ? " kv=fp8 " : " kv=fp16 ") +
+        return "expert_slots=" + n + " expert_slots_primary=" + n + " ram_experts_mib=" + std::to_string(ram >> 20) + (m_.cache_nvfp4() ? " kv=nvfp4 " : m_.cache_int8() ? " kv=int8 " : m_.cache_fp8() ? " kv=fp8 " : " kv=fp16 ") +
                program::spill_words({0, expert_pairs(), 0});
     }
 
@@ -1406,15 +1439,23 @@ private:
         return p;
     }
 
-    // Every card's running counts of the experts' lookups, summed (a card counts its own layers').
-    bool read_tally(std::vector<uint32_t>& t) const {
-        t.assign((size_t) expert_pairs(), 0u);
-        std::vector<uint32_t> c(t.size());
+    // Every card's running counts of the experts' lookups, summed into tally_h_ on each lane's own stream.
+    bool refresh_tally() const {
+        const size_t n = (size_t) expert_pairs();
+        if (!tally_dirty_ && tally_h_.size() == n) return true;
+        tally_h_.assign(n, 0u);
+        tally_tmp_.resize(n);
         for (const Lane& k : lane_) {
             if (!k.ex_tally) continue;
-            if (basalt::core::device_copy(c.data(), k.ex_tally, c.size() * 4, cudaMemcpyDeviceToHost) != cudaSuccess) return false;
-            for (size_t i = 0; i < t.size(); ++i) t[i] += c[i];
+            const core::OnDevice on_lane(k.device);
+            if (cudaMemcpyAsync(tally_tmp_.data(), k.ex_tally, n * sizeof(uint32_t), cudaMemcpyDeviceToHost, k.stream) != cudaSuccess ||
+                cudaStreamSynchronize(k.stream) != cudaSuccess) {
+                tally_dirty_ = true;
+                return false;
+            }
+            for (size_t i = 0; i < n; ++i) tally_h_[i] += tally_tmp_[i];
         }
+        tally_dirty_ = false;
         return true;
     }
 
@@ -1446,7 +1487,7 @@ private:
         mn.kv_v = c.v;
         mn.kv_cap = c.cap;
         mn.kv_window = c.ring ? g_.window : 0;
-        mn.kv_cell = (int) cell_bytes();
+        mn.kv_cell = (int) ((size_t) kKvHeads * visit_row_bytes(c.ring));
         mn.ring_k = c.k_ring;
         mn.ring_v = c.v_ring;
         mn.ring_a = c.a_ring;
@@ -1536,8 +1577,11 @@ private:
         ap.k_cache = c.k;
         ap.v_cache = c.v;
         ap.cap = c.cap;
-        ap.fp8 = m_.cache_fp8();
+        const bool use_fp8 = m_.cache_fp8() || (m_.cache_nvfp4() && c.ring);
+        const bool use_nvfp4 = m_.cache_nvfp4() && !c.ring;
+        ap.fp8 = use_fp8;
         ap.int8 = m_.cache_int8();
+        ap.nvfp4 = use_nvfp4;
         ap.q = x.q_;
         ap.r = x.r_;
         ap.sink = x.sink_;
@@ -1551,8 +1595,9 @@ private:
         aa.k_cache = c.k;
         aa.v_cache = c.v;
         aa.cap = c.cap;
-        aa.fp8 = m_.cache_fp8();
+        aa.fp8 = use_fp8;
         aa.int8 = m_.cache_int8();
+        aa.nvfp4 = use_nvfp4;
         aa.window = c.ring ? g_.window : 0;
         aa.scale = 1.0f / std::sqrt((float) kHeadDim);
         aa.gate = ap.yq + kOffGate;
@@ -1616,7 +1661,7 @@ private:
         }
         // the experts
         const bool on_cpu = cpu_ >> l & 1;   // the RAM experts' pairs on the CPU, beside the card's
-        if (on_cpu) {   // open until finish has queued the join: a throw between leaves the fork outside the call's sync
+        if (on_cpu) {   // open until finish is queued: a throw between leaves the fork or ring outside the call's sync
             fork_open_ = true;
             sh_->cpu->rows(l, rows, nrm, k.stream);   // quantized on the host while the router chooses
         }
@@ -1649,7 +1694,7 @@ private:
                                w.blob_table, x.ex_ptr_, x.ex_start_, x.ex_ng_, x.ex_dst_, x.ex_tok_, k.stream,
                                k.ex_tally + (size_t) l * g_.n_expert, k.rec_blobs + (size_t) vi * kAheadExperts, k.rec_n + vi);
         } else {
-            moe_plan(ids, rows, g_.n_used, g_.n_expert, w.blob_table, x.ex_ptr_, x.ex_start_, x.ex_ng_, x.ex_dst_, x.ex_tok_, k.stream,
+            basalt::kernels::moe_plan(ids, rows, g_.n_used, g_.n_expert, w.blob_table, x.ex_ptr_, x.ex_start_, x.ex_ng_, x.ex_dst_, x.ex_tok_, k.stream,
                      k.ex_tally + (size_t) l * g_.n_expert, k.rec_blobs + (size_t) vi * kAheadExperts, k.rec_n + vi);
         }
         if (on_cpu) sh_->cpu->start(l, rows, ids, k.stream);
@@ -1667,7 +1712,6 @@ private:
         ec.x = x.xh_;
         ec.h = x.ex_h_;
         ec.tickets = x.ex_tk_;
-        experts_gate_up(ec, k.stream);
         MoeFinish mf;
         mf.rows = x.ex_rows_;
         mf.w = x.rw_;
@@ -1679,13 +1723,26 @@ private:
         mf.resid = x.resid_;
         mf.out = out;
         mf.tap = tap;
-        if (on_cpu) {   // the card's rows, the RAM experts' rows beside them, then the finish
-            experts_down_rows(ec, mf, rows, k.stream);
-            sh_->cpu->finish(l, rows, ids, x.ex_rows_, k.ex_tally + (size_t) l * g_.n_expert, k.stream);
-            fork_open_ = false;
+        const bool fast_experts = (w.gu_type == 40 || w.gu_type == 46) && w.d_type == w.gu_type;
+        if (fast_experts) {
+            experts_gate_up(ec, k.stream);
+            if (on_cpu) {   // the card's rows, the RAM experts' rows beside them, then the finish
+                experts_down_rows(ec, mf, rows, k.stream);
+                sh_->cpu->finish(l, rows, ids, x.ex_rows_, k.ex_tally + (size_t) l * g_.n_expert, k.stream);
+                fork_open_ = false;
+                experts_finish(ec, mf, rows, k.stream);
+            } else {
+                experts_down(ec, mf, rows, k.stream);
+            }
+        } else {   // Q8_0 / other native expert formats (e.g. DQ8 packs' layers 20-23)
+            bk::native_quantize_q8_1(nrm, x.xq_[0], (int) E, rows, k.stream);
+            bk::native_expert_grouped(ec.L, x.ex_ptr_, x.ex_start_, x.ex_ng_, x.ex_dst_, x.ex_tok_,
+                                      std::min(ec.pairs, g_.n_expert), ec.pairs, x.xq_[0], x.ex_h_, x.ex_rows_, k.stream);
+            if (on_cpu) {
+                sh_->cpu->finish(l, rows, ids, x.ex_rows_, k.ex_tally + (size_t) l * g_.n_expert, k.stream);
+                fork_open_ = false;
+            }
             experts_finish(ec, mf, rows, k.stream);
-        } else {
-            experts_down(ec, mf, rows, k.stream);
         }
     }
 
@@ -1717,6 +1774,7 @@ private:
         }
         cpu_ = cpu_layers();
         if (cpu_) sh_->cpu->wake();
+        tally_dirty_ = true;
         if (!layers(rows, head, stage(tokens, emb, rows, pos0, nullptr), err, graphed) || !check(err)) return false;
         dspark_.note(pos0, rows);   // DSPARK HOOK: the host's record of the rows the drafter took
         return true;
@@ -2073,20 +2131,31 @@ private:
         if (!r.sampling) sp.temperature = 0.f;
         sp.counter += (uint64_t) t0;
         sp.logit_bias = bias_on_ ? d_bias_ : nullptr;
-        history_len_ = r.history != nullptr ? r.history_len : 0;
-        if (history_len_ > 0) {   // the penalties' history of each row of the window
-            const size_t n = (size_t) kWindowRows * history_len_;
+        const int hist_len = r.history != nullptr ? r.history_len : 0;
+        history_len_ = 0;
+        if (hist_len > 0) {   // the penalties' history of each row of the window
+            const size_t n = (size_t) std::max(kWindowRows, rows) * (size_t) hist_len;
             if (d_hist_len_ < n) {
-                bool ok = true;
-                d_hist_ = (int32_t*) alloc(n * 4, ok);
-                if (!ok) {
+                const core::OnDevice on_main(m_.device());
+                int32_t* fresh = nullptr;
+                if (cudaMalloc(&fresh, n * sizeof(int32_t)) != cudaSuccess) {
                     cudaGetLastError();
                     err = "out of device memory for the sampling history";
                     return false;
                 }
+                if (d_hist_) {
+                    (void) cudaStreamSynchronize(st);
+                    cudaFree(d_hist_);
+                }
+                d_hist_ = fresh;
                 d_hist_len_ = n;
             }
-            cudaMemcpyAsync(d_hist_, r.history + (size_t) t0 * history_len_, (size_t) rows * history_len_ * 4, cudaMemcpyHostToDevice, st);
+            if (cudaMemcpyAsync(d_hist_, r.history + (size_t) t0 * hist_len, (size_t) rows * hist_len * 4,
+                                cudaMemcpyHostToDevice, st) != cudaSuccess) {
+                err = "the sampling history upload failed";
+                return false;
+            }
+            history_len_ = hist_len;
         }
         sampling_ = sp;
         return true;
@@ -2128,7 +2197,9 @@ private:
     cudaEvent_t ra_ev_ = nullptr, ra_join_ = nullptr, gs_ev_ = nullptr;   // gs_ev_: a guess is in
     cudaStream_t pf_st_ = nullptr;              // the guesses' prefetch stream, its fork and join events
     cudaEvent_t pf_ev_ = nullptr, pf_join_ = nullptr;
-    std::vector<uint32_t> tally_h_;
+    mutable std::vector<uint32_t> tally_h_;
+    mutable std::vector<uint32_t> tally_tmp_;
+    mutable bool tally_dirty_ = true;
     // the copies' ranking (with copies): the kept rows' lookups, the last window's routed ids by visit and its rows not
     // folded yet (from window position win_pos_ + win_off_), the counts and rows the model has not learned yet
     uint32_t* heat_tally_ = nullptr;
