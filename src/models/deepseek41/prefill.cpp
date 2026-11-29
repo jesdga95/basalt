@@ -10,6 +10,7 @@
 
 #include "basalt/artifact/dequant.hpp"
 #include "models/deepseek41/engram_rows.hpp"
+#include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/deepseek41/attn_index.hpp"
 #include "basalt/models/deepseek41/kernels.hpp"
@@ -311,25 +312,34 @@ private:
                 if (en.layers[k] != il || embd) continue;   // picture rows get no Engram contribution
                 cur.open[k] = 0;
                 if (!m_.engram_reader().collect(cur.tickets[k], err)) return fail(err);
-                // dequantized kEngramRows tokens at a time into one host piece, each piece copied on
-                const size_t nr = (size_t) T * n_cols, piece = (size_t) prefillp::kEngramRows * n_cols;
-                float* const rows_f = host_->engram_rows.data();
-                for (size_t p0 = 0; p0 < nr; p0 += piece) {
-                    const size_t np = std::min(piece, nr - p0);
-                    auto dequant = [&](size_t r0, size_t r1) {
-                        for (size_t r = r0; r < r1; ++r)
-                            engram_row_f32(en.type, en.row_values, raw(cur, k) + (p0 + r) * en.row_bytes, rows_f + r * 256);
-                    };
-                    {
-                        std::vector<std::thread> th;
-                        const size_t step = np / kEngramThreads + 1;
-                        for (size_t r0 = step; r0 < np; r0 += step) th.emplace_back(dequant, r0, std::min(np, r0 + step));
-                        dequant(0, std::min(np, step));
-                        for (std::thread& t : th) t.join();
+                const size_t nr = (size_t) T * n_cols;
+                const size_t raw_bytes = nr * en.row_bytes;
+                if (nr > 0 && en.row_values == 256 && kernels::embed_type_supported(en.type) &&
+                    en.row_bytes == kernels::iq_row_bytes(en.type, 256) &&
+                    raw_bytes <= (size_t) cap_ * 5 * n * sizeof(float)) {
+                    DS_CUDA(cudaMemcpyAsync(kv_dev_, raw(cur, k), raw_bytes, cudaMemcpyHostToDevice, stream_));
+                    kernels::iq_dequant_f32(en.type, kv_dev_, (int64_t) nr * 256, rows_all_, st);
+                } else if (nr > 0) {
+                    // fallback for formats not covered by iq_dequant_f32 (e.g. MXFP8)
+                    const size_t piece = (size_t) prefillp::kEngramRows * n_cols;
+                    float* const rows_f = host_->engram_rows.data();
+                    for (size_t p0 = 0; p0 < nr; p0 += piece) {
+                        const size_t np = std::min(piece, nr - p0);
+                        auto dequant = [&](size_t r0, size_t r1) {
+                            for (size_t r = r0; r < r1; ++r)
+                                engram_row_f32(en.type, en.row_values, raw(cur, k) + (p0 + r) * en.row_bytes, rows_f + r * 256);
+                        };
+                        {
+                            std::vector<std::thread> th;
+                            const size_t step = np / kEngramThreads + 1;
+                            for (size_t r0 = step; r0 < np; r0 += step) th.emplace_back(dequant, r0, std::min(np, r0 + step));
+                            dequant(0, std::min(np, step));
+                            for (std::thread& t : th) t.join();
+                        }
+                        DS_CUDA(cudaMemcpyAsync(rows_all_ + p0 * 256, rows_f, np * 256 * sizeof(float),
+                                                cudaMemcpyHostToDevice, stream_));
+                        DS_CUDA(cudaStreamSynchronize(stream_));
                     }
-                    DS_CUDA(cudaMemcpyAsync(rows_all_ + p0 * 256, rows_f, np * 256 * sizeof(float),
-                                            cudaMemcpyHostToDevice, stream_));
-                    DS_CUDA(cudaStreamSynchronize(stream_));
                 }
                 const DevTensor* kvw = m_.tensor(il, "engram_kv.weight");
                 const DevTensor* gw = m_.tensor(il, "engram_gate.weight");
@@ -381,12 +391,14 @@ private:
                 if (!bias) bias = wf(il, "exp_probs_b.bias");
                 const float* nx = normed_ + (size_t) r1 * n;
                 router(nx, wf(il, "ffn_gate_inp.weight"), bias, Tf, ra, rlogits_, ids_, rw_, st);
-                const bool ok_r = ffn_ ? ffn_->routed(il, Tf, nx, ids_, rw_, moe_, st, err)
-                                       : ops_.routed_experts_batch(il, pos0 + r1, Tf, nx, ids_, rw_, K, moe_, (int) n, st, err);
-                if (!ok_r) return fail(err);
-                const bool ok_s = ffn_ ? ffn_->shared(il, Tf, nx, sh_, st, err)
-                                       : ops_.shared_expert_batch(il, pos0 + r1, Tf, nx, sh_, (int) n, st, err);
-                if (!ok_s) return fail(err);
+                if (ffn_) {
+                    ffn_->prepare_routed(il, Tf, ids_, st);
+                    if (!ffn_->shared(il, Tf, nx, sh_, st, err)) return fail(err);
+                    if (!ffn_->routed(il, Tf, nx, ids_, rw_, moe_, st, err)) return fail(err);
+                } else {
+                    if (!ops_.routed_experts_batch(il, pos0 + r1, Tf, nx, ids_, rw_, K, moe_, (int) n, st, err)) return fail(err);
+                    if (!ops_.shared_expert_batch(il, pos0 + r1, Tf, nx, sh_, (int) n, st, err)) return fail(err);
+                }
                 dump_rows("ffn_moe_out", il, pos0 + r1, Tf, moe_, n);
                 dump_rows("ffn_shexp", il, pos0 + r1, Tf, sh_, n);
                 add(moe_, sh_, sum_, (int) (Tf * n), st);
