@@ -157,6 +157,37 @@ int main() {
         check(repeat == draft && repeat_conf == conf, "the same anchor drafts the same token");
     }
 
+    // --- the grammar's mask: one row of that window drawn again. The fixture's pass is greedy here, so the answer is
+    // the row's logits read with the mask added - the same argmax the test runs itself, and a second call with nothing
+    // masked has to land back on the pick the window already made.
+    {
+        std::vector<float> allow((size_t) vocab, 0.f);
+        int32_t redrawn = -1;
+        const auto keep = sess->resample_row(0, allow.data(), redrawn);
+        check(keep.ok(), "a row of the last window is drawn again under a mask");
+        if (!keep.ok()) std::printf("  resample: %s\n", keep.message.c_str());
+        check(redrawn == next, "nothing masked redraws the window's own pick");
+
+        allow[(size_t) next] = -INFINITY;   // ban that pick and the row's next-best token has to come back
+        int best = 0;
+        float best_v = next == 0 ? -INFINITY : first[0];
+        for (int v = 1; v < vocab; ++v) {
+            const float biased = v == next ? -INFINITY : first[v];
+            if (biased > best_v) {
+                best_v = biased;
+                best = v;
+            }
+        }
+        int32_t second = -1;
+        const auto ban = sess->resample_row(0, allow.data(), second);
+        check(ban.ok(), "the masked draw runs");
+        if (!ban.ok()) std::printf("  resample: %s\n", ban.message.c_str());
+        check(second == best && second != next, "the mask moves the pick to the row's next-best token");
+
+        int32_t outside = -1;
+        check(!sess->resample_row(1, allow.data(), outside).ok(), "a row outside the last window is refused");
+    }
+
     // --- the same window on a fresh session gives the same logits, bit for bit. A session's state only moves
     // forward inside a conversation: the KDA recurrent state and the conv windows advance with every window and are
     // not indexed by position, so a window further in is not the same input twice. Position 0 is - it starts a

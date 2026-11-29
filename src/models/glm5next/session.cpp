@@ -51,6 +51,7 @@ GlmSession::~GlmSession() {
     if (logits_) cudaFree(logits_);
     if (pick_) cudaFree(pick_);
     if (d_bias_) cudaFree(d_bias_);
+    if (d_mask_) cudaFree(d_mask_);
     if (stream_) cudaStreamDestroy(stream_);
     caches_.free();
 }
@@ -144,6 +145,42 @@ model::Result GlmSession::set_logit_bias(const float* bias) {
     if (cudaMemcpyAsync(d_bias_, bias, bytes, cudaMemcpyHostToDevice, stream_) != cudaSuccess)
         return {model::Status::Error, "glm5next: the logit bias upload failed"};
     host_bias_.assign(bias, bias + n_vocab_);
+    return {};
+}
+
+/// One row of the last window, drawn again under the grammar's mask. The row's logits are where the window's own pick
+/// came from - the session's buffer for a single row, the pass's row rows otherwise - and the sampler settings are the
+/// window's, so the mask is the only thing that changes.
+model::Result GlmSession::resample_row(int row, const float* bias, int32_t& token) {
+    // The pass has to exist already: a window is the only thing that leaves logits worth drawing from again.
+    if (!forward_) return {model::Status::Error, "glm5next: no window has run, so there is nothing to draw again"};
+    std::string err;
+    GlmForward* f = forward(err);
+    if (!f) return {model::Status::Error, err};
+    const int rows = f->logit_rows();   // 1 when the window's last row went to the session's own buffer
+    if (row < 0 || row >= rows)
+        return {model::Status::Error, "glm5next: row " + std::to_string(row) +
+                                          " is outside the last window's " + std::to_string(rows) + " rows of logits"};
+    const float* src = rows == 1 ? logits_ : f->row_logits() + (size_t) row * n_vocab_;
+    const size_t bytes = (size_t) n_vocab_ * sizeof(float);
+    if (!d_mask_) {
+        void* v = nullptr;
+        if (cudaMalloc(&v, bytes) != cudaSuccess)
+            return {model::Status::Error, "glm5next: out of device memory for a grammar mask"};
+        d_mask_ = (float*) v;
+    }
+    // on this session's stream, as set_logit_bias does: the draw below reads what this uploads
+    if (cudaMemcpyAsync(d_mask_, bias, bytes, cudaMemcpyHostToDevice, stream_) != cudaSuccess)
+        return {model::Status::Error, "glm5next: the grammar mask upload failed"};
+    kernels::SamplerParams sp = sampling_;
+    sp.logit_bias = d_mask_;
+    sp.counter = draws_++;   // a fresh draw, so the row does not pick what its undrawn draw already picked
+    kernels::sample_tokens(src, 1, n_vocab_, nullptr, 0, sp, pick_, stream_);
+    int32_t got = -1;
+    if (cudaGetLastError() != cudaSuccess || cudaStreamSynchronize(stream_) != cudaSuccess ||
+        cudaMemcpy(&got, pick_, sizeof(int32_t), cudaMemcpyDeviceToHost) != cudaSuccess)
+        return {model::Status::Error, "glm5next: the masked draw failed"};
+    token = got;
     return {};
 }
 
@@ -268,6 +305,10 @@ model::Result GlmSession::decode_window(const model::DecodeRequest& r) {
     if (!f->run(0, r.tokens, r.n_tokens, r.pos, err, rows)) return {model::Status::Error, err};
     std::vector<int32_t> picks((size_t) rows, -1);
     const bool sampled = r.sampling && !r.sampling->greedy;
+    // What this window samples with, kept for resample_row: a grammar's re-draw repeats the window's own chain, with
+    // the mask as its only difference. Without a request's settings the greedy argmax below is what a re-draw repeats.
+    sampling_ = r.sampling ? *r.sampling : kernels::SamplerParams{};
+    if (!sampled) sampling_.greedy = true;
     if (sampled) {
         // The chain the engine asked for, on each row. The logits and the picks are both device buffers, which is what
         // sample_tokens requires of them.

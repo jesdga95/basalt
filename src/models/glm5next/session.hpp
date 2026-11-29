@@ -53,6 +53,10 @@ public:
     /// The request's per-token biases, added to the logits before the pick. The engine calls this on every request,
     /// with null when the request carries none, so the inherited refusal would stop every chat at its first token.
     model::Result set_logit_bias(const float* bias) override;
+    /// Row `row` of the last window drawn again under `bias` (n_vocab floats, -inf bans its token): the grammar's mask,
+    /// put through the sampler the window itself ran. A tool call or a JSON schema reaches it when the model picks a
+    /// token the grammar refuses.
+    model::Result resample_row(int row, const float* bias, int32_t& token) override;
     /// Two rows when the pack's next-n block runs as a drafter: the token the model already picked beside the one the
     /// drafter guessed after it.
     int max_window() const override;
@@ -90,9 +94,11 @@ private:
     float* logits_ = nullptr;
     int32_t* pick_ = nullptr;     ///< device: the token the sampler chain chose for the window's last row
     float* d_bias_ = nullptr;     ///< device: the request's [n_vocab] bias, added by the sampler
+    float* d_mask_ = nullptr;     ///< device: a grammar's [n_vocab] mask, for one row drawn again
     std::vector<float> host_bias_;  ///< the same bias for the greedy argmax, which never enters a kernel
     bool bias_on_ = false;
     uint64_t draws_ = 0;          ///< absolute draw index, which Philox counts from
+    kernels::SamplerParams sampling_{};   ///< what the last window sampled with, which a re-draw repeats
     std::unique_ptr<GlmForward> forward_;
     std::string fwd_err_;   ///< why the forward pass cannot run here, once it has said so
     int32_t draft_id_ = -1;   ///< the block's guess, between draft_begin and draft_end
