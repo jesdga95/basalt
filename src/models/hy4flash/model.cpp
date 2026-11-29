@@ -250,8 +250,11 @@ model::SplitSpec Hy4Model::split_spec(const model::GpuCards& c) const {
     const bool use_weights = (g.n_layers - g.n_dense) == 41 && g.n_expert == 512;
     auto moe_weight = [&](int l) -> double {
         if (l < g.n_dense || (size_t) l >= pack_.experts.size() || !pack_.experts[(size_t) l].present) return 0.0;
-        if (!use_weights) return 1.0;
-        return std::max(0.1, 2.0 * (double) kLayerSlotWeights[(size_t) (l - g.n_dense)] - 1.0);
+        const double base_w =
+            use_weights ? std::max(0.1, 2.0 * (double) kLayerSlotWeights[(size_t) (l - g.n_dense)] - 1.0) : 1.0;
+        // Weight by real per-expert bytes so mixed-quant packs (e.g. Q6_K + NVFP4) balance VRAM bytes across cards;
+        // for homogeneous packs blob_bytes is constant and cancels out identically in wl / wsum.
+        return base_w * (double) pack_.experts[(size_t) l].blob_bytes;
     };
     for (int l = 0; l < g.n_layers; ++l) {
         base_total += s.layer[(size_t) l];

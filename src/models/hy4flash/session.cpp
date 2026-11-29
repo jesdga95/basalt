@@ -1270,53 +1270,105 @@ public:
     }
 
     ExpertCounts expert_counts() const override {
-        const core::ExpertTier* t = tier_.get();
-        return t == nullptr ? ExpertCounts{} : ExpertCounts{t->hits(), t->lookups(), t->offloaded(), t->file_lookups()};
+        ExpertCounts n;
+        for (int c = 0; c < (split_ ? 2 : 1); ++c) {
+            const core::ExpertTier* t = tier_of(c);
+            if (!t) continue;
+            n.hits += t->hits();
+            n.lookups += t->lookups();
+            n.offloaded += t->offloaded();
+            n.files += t->file_lookups();
+        }
+        return n;
     }
 
     std::vector<CardExperts> experts_by_card() const override {
         std::vector<CardExperts> out;
-        if (tier_)
-            for (const core::ExpertTier::CardSlots& c : tier_->slots_by_card()) out.push_back({c.device, c.slots, c.bytes});
+        for (int c = 0; c < (split_ ? 2 : 1); ++c) {
+            const core::ExpertTier* t = tier_of(c);
+            if (!t) continue;
+            for (const core::ExpertTier::CardSlots& s : t->slots_by_card()) out.push_back({s.device, s.slots, s.bytes});
+        }
         return out;
     }
     // the sparse layers' caches as backed now (the elastic KV)
     int64_t kv_bytes() const override { return backed_ * (int64_t) cell_bytes(); }
 
     bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override {
-        if (!tier_) return false;
-        tier_->expert_map(total, homes, routed);
-        return true;
+        bool any = false;
+        total = 0;
+        homes.clear();
+        routed.clear();
+        for (int c = 0; c < (split_ ? 2 : 1); ++c) {
+            core::ExpertTier* t = tier_of(c);
+            if (!t) continue;
+            int64_t c_total = 0;
+            std::vector<uint8_t> c_homes;
+            std::vector<uint32_t> c_routed;
+            t->expert_map(c_total, c_homes, c_routed);
+            total += c_total;
+            homes.insert(homes.end(), c_homes.begin(), c_homes.end());
+            routed.insert(routed.end(), c_routed.begin(), c_routed.end());
+            any = true;
+        }
+        return any;
     }
 
     std::string info_words() const override {
         const std::string kv = m_.cache_fp8() ? "kv=fp8" : "kv=fp16";   // what a community row records
-        return tier_ ? "expert_slots=" + std::to_string(tier_->gpu_slots()) + " expert_slots_primary=" + std::to_string(tier_->slots()) + " ram_experts_mib=" + std::to_string(tier_->ram_bytes() >> 20) + " " + kv + " " + program::spill_words(tier_->spill())
-                     : kv + " " + program::spill_words({});   // no tier: every expert is on the card, none read from the file
+        int64_t slots = 0, primary = 0, ram_mib = 0;
+        program::ExpertSpill spill{};
+        bool any = false;
+        for (int c = 0; c < (split_ ? 2 : 1); ++c) {
+            const core::ExpertTier* t = tier_of(c);
+            if (!t) continue;
+            slots += (int64_t) t->gpu_slots();
+            primary += (int64_t) t->slots();
+            ram_mib += t->ram_bytes() >> 20;
+            spill.experts += t->spill().experts;
+            spill.total += t->spill().total;
+            spill.bytes += t->spill().bytes;
+            any = true;
+        }
+        return any ? "expert_slots=" + std::to_string(slots) + " expert_slots_primary=" + std::to_string(primary) +
+                         " ram_experts_mib=" + std::to_string(ram_mib) + " " + kv + " " + program::spill_words(spill)
+                   : kv + " " + program::spill_words({});   // no tier: every expert is on the card, none read from the file
     }
 
-    // SLEEP / WAKE: the tier's card slots go back to the card (every expert keeps its RAM copy and its slot is remembered), and
+    // SLEEP / WAKE: the tiers' card slots go back to each card (every expert keeps its RAM copy and its slot is remembered), and
     // return at the wake. The latent caches, the rings and the drafter's rows are conversation state and stay.
     model::Result set_low_memory(bool low, int64_t& expert_slots) override {
         std::string e;
-        if (!tier_) return {model::Status::Error, "hy4flash: the expert tier is not open"};
-        cudaStreamSynchronize(stream_);
-        if (low) {
-            tier_->lend_all();
-        } else {
-            if (!tier_->reclaim(e, /*restore=*/true)) return {model::Status::Error, "hy4flash: " + e};
-            tier_->grow();
+        const int nc = split_ ? 2 : 1;
+        for (int c = 0; c < nc; ++c)
+            if (!tier_of(c)) return {model::Status::Error, "hy4flash: the expert tier is not open"};
+        expert_slots = 0;
+        for (int c = 0; c < nc; ++c) {
+            ToCard tc(*this, c);
+            cudaStreamSynchronize(stream_);
+            if (low) {
+                tier_->lend_all();
+            } else {
+                if (!tier_->reclaim(e, /*restore=*/true)) return {model::Status::Error, "hy4flash: " + e};
+                tier_->grow();
+            }
+            expert_slots += tier_->gpu_slots();
         }
-        expert_slots = tier_->gpu_slots();
         return {};
     }
 
     model::Result set_vram_reserve(int64_t mib, int64_t& expert_slots) override {
         std::string e;
-        if (!tier_) return {model::Status::Error, "hy4flash: the expert tier is not open"};
-        cudaStreamSynchronize(stream_);
-        if (!tier_->replan(mib, e)) return {model::Status::Error, "hy4flash: " + e};
-        expert_slots = tier_->gpu_slots();
+        const int nc = split_ ? 2 : 1;
+        for (int c = 0; c < nc; ++c)
+            if (!tier_of(c)) return {model::Status::Error, "hy4flash: the expert tier is not open"};
+        expert_slots = 0;
+        for (int c = 0; c < nc; ++c) {
+            ToCard tc(*this, c);
+            cudaStreamSynchronize(stream_);
+            if (!tier_->replan(mib, e)) return {model::Status::Error, "hy4flash: " + e};
+            expert_slots += tier_->gpu_slots();
+        }
         return {};
     }
 
