@@ -22,6 +22,7 @@ Questions, help or just hanging out: join the [Discord](https://discord.gg/HMakY
 - Or a DGX Spark or another GB10 machine: Linux Arm64 with its integrated Blackwell GPU (12.1) ([Arm64](docs/arm64.md)).
 - CUDA 13.
 - CMake 3.24+, GCC 13+ (Linux), Python 3.10+, and enough system RAM for the experts that do not fit in VRAM.
+- The prebuilt Linux archives need a recent glibc and libstdc++, so they do not run on Ubuntu 22.04. Build from source or use the container image there ([platforms](docs/platforms.md#release-archives)).
 
 ## Quick start
 
