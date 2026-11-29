@@ -311,8 +311,9 @@ void win_gdn(Model& m, SessionState& st, const Layer& L, int gi, int T, cudaStre
 
 // The routed-expert FFN's second half for T rows whose normed FP32 rows are xn and whose shared expert's output is `shared`
 // [T][hidden]: the router picks the experts, which run in tiles of kMoeTile rows, and their sum and the gated shared expert
-// join the BF16 residual.
-void moe_apply(Model& m, const Layer& L, uint16_t* resid, const float* xn, const float* shared, int T, cudaStream_t s) {
+// join the BF16 residual.  `shared_ready`: the event the shared expert's output is complete at (made on another stream).
+void moe_apply(Model& m, const Layer& L, uint16_t* resid, const float* xn, const float* shared, int T, cudaStream_t s,
+               cudaEvent_t shared_ready = nullptr) {
     namespace mmq = prefill::mmq;
     const Geometry& g = m.g;
     MoeScratch& ms = m.moe;
@@ -365,11 +366,13 @@ void moe_apply(Model& m, const Layer& L, uint16_t* resid, const float* xn, const
             d.dst_ids = ms.dst;
             d.ld_dst = H;
             fp4::run(d, s);
+            if (shared_ready) cudaStreamWaitEvent(s, shared_ready, 0);
             kernels::moe::combine_f16(resid + (size_t) t0 * H, d.dst_f16, ms.wgt, ms.logits + E, ld, shared + (size_t) t0 * H, n, K, H, s);
         } else {
             kernels::moe::quantize(x, n, H, ms.xq, ms.xs, s);
             kernels::moe::gate_up(ex, ms.xq, ms.xs, ms.idx, n, K, ms.h, s);
             kernels::moe::down(ex, ms.h, ms.idx, n, K, ms.y, s);
+            if (shared_ready) cudaStreamWaitEvent(s, shared_ready, 0);
             kernels::moe::combine(resid + (size_t) t0 * H, ms.y, ms.wgt, ms.logits + E, ld, shared + (size_t) t0 * H, n, K, H, s);
         }
     }
@@ -379,11 +382,17 @@ void win_ffn(Model& m, const Layer& L, int T, cudaStream_t s) {
     const Geometry& g = m.g;
     WindowScratch& b = m.ws;
     const int H = g.n_embd;
-    if (g.moe_experts > 0) {   // the shared expert's product into tmp, then the routed experts and the gated sum
+    if (g.moe_experts > 0) {   // the shared expert's product into tmp beside the router and the routed experts, then the gated sum
         const void* xq = wnorm(m, b.x, L.ffn_norm, b.xn, L.gate.type, H, T, g.eps, s);
-        prod_swiglu(m, L.gate, L.up, b.xn, xq, b.h, T, s);
-        prod(m, L.down, wact(m, b.h, L.down.type, g.n_ff, T, s), b.tmp, T, s);
-        moe_apply(m, L, b.x, b.xn, b.tmp, T, s);
+        cudaEventRecord(m.ffn_fork, s);
+        cudaStreamWaitEvent(m.ffn_side, m.ffn_fork, 0);
+        {
+            kernels::PdlScope p(kernels::pdl_state().on, true);   // its first kernel follows the wait
+            prod_swiglu(m, L.gate, L.up, b.xn, xq, b.h, T, m.ffn_side);
+            prod(m, L.down, wact(m, b.h, L.down.type, g.n_ff, T, m.ffn_side), b.tmp, T, m.ffn_side);
+        }
+        cudaEventRecord(m.ffn_join, m.ffn_side);
+        moe_apply(m, L, b.x, b.xn, b.tmp, T, s, m.ffn_join);
         return;
     }
     const bool all_wg = on_wg(L.gate.type) && L.up.type == L.gate.type;

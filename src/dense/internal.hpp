@@ -168,6 +168,9 @@ public:
     // a batch window's GDN gates run on gate_side beside the qkv/z product, from gate_fork to gate_join
     cudaStream_t gate_side = nullptr;
     cudaEvent_t gate_fork = nullptr, gate_join = nullptr;
+    // a decode window's shared expert runs on ffn_side beside the router and the routed experts, from ffn_fork to ffn_join
+    cudaStream_t ffn_side = nullptr;
+    cudaEvent_t ffn_fork = nullptr, ffn_join = nullptr;
     cudaEvent_t ws_done = nullptr;               // orders non-captured multi-stream accesses to shared ws
     std::unique_ptr<vision::Mmproj> mmproj;
     std::unique_ptr<vision::CudaEncoder> encoder;

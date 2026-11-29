@@ -386,6 +386,9 @@ Model::~Model() {
     if (gate_side) cudaStreamDestroy(gate_side);
     if (gate_fork) cudaEventDestroy(gate_fork);
     if (gate_join) cudaEventDestroy(gate_join);
+    if (ffn_side) cudaStreamDestroy(ffn_side);
+    if (ffn_fork) cudaEventDestroy(ffn_fork);
+    if (ffn_join) cudaEventDestroy(ffn_join);
     if (stage_side) cudaStreamDestroy(stage_side);
     if (stage_free) cudaEventDestroy(stage_free);
     if (stage_ready) cudaEventDestroy(stage_ready);
@@ -742,6 +745,13 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
             err = o.arch + ": creating the GDN gate stream failed";
             return nullptr;
         }
+    }
+    if (g.moe_experts > 0 &&
+        (cudaStreamCreateWithFlags(&m->ffn_side, cudaStreamNonBlocking) != cudaSuccess ||
+         cudaEventCreateWithFlags(&m->ffn_fork, cudaEventDisableTiming) != cudaSuccess ||
+         cudaEventCreateWithFlags(&m->ffn_join, cudaEventDisableTiming) != cudaSuccess)) {
+        err = o.arch + ": creating the shared expert stream failed";
+        return nullptr;
     }
     b.btab = a.take<BatchTable>(1);
     if (!b.bounds) {
