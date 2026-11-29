@@ -181,6 +181,7 @@ private:
     std::array<int, 2> tier_n_ {0, 0};        ///< the MoE layers each card's tier holds
     model::LoadRequest tiers_;
     mutable PromptHost prompt_host_;   // before the tier: the tier goes first
+    mutable uint32_t split_ram_only_mask_ = 0;   // bits of cards whose tiers reported 0 file-backed experts
     mutable std::array<SharedTier, 2> shared_tier_;
     mutable std::shared_ptr<kernels::cpu::ExpertPool> split_pool_;   // gpu-mode split: one CPU pool both cards' tiers join
     mutable std::weak_ptr<DsparkDrafter> shared_drafter_;

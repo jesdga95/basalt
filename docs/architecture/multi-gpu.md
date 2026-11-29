@@ -162,7 +162,7 @@ The most cards each mode takes, from each adapter's `gpu_modes()`. A model also 
 | Model | peer | split | tensor |
 | --- | --- | --- | --- |
 | Qwen3.8-Flash-Next | 4 cards: experts dealt one by one, and prompt stages | 8 cards | refused |
-| DeepSeek-V4.1-Flash | 5 cards: experts by layer block | refused | refused |
+| DeepSeek-V4.1-Flash | 5 cards: experts by layer block | 2 cards | refused |
 | Hy4-flash | 4 cards: experts by layer block | refused | refused |
 | ERNIE-5.5-Flash | 4 cards: experts by layer block | refused | refused |
 | Qwen3.8-27B | 2 cards: one prompt stage; decode stays on the main card | 2 cards | refused |

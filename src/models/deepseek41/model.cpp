@@ -265,17 +265,26 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     // the image encoder's cuBLAS handle takes host memory when created, so it opens before the RAM tier reads the free
     // memory, with the prompt path's buffers: the first card's tier opens them once - PromptHost::open is not
     // idempotent, a second call would overwrite its pointers and leak the first allocation - and the second card's
-    // tier sizes its homes beside what the first pinned.
+    // tier sizes its homes beside what the first pinned. Both cards hold back Engram RAM (locked only in attach(),
+    // after both tiers size) and both can open the shared prompt ring if either keeps experts in the file; warm_token_table
+    // runs only once every card's tier reports 0 file-backed experts.
     if (card == 0) {
         s.host.open = [this](std::string& err) {
             if (tiers_.vision && !vision_blas().open(err)) return false;
             return prompt_host_.open(*this, 0, sessions(), tiers_.vision, err);
         };
         s.host.bytes = [this] { return prompt_host_.bytes() + (engram_ ? engram_->ram_bytes() : 0); };
-        s.host.set_ring = [this](int pieces, std::string& err) { return prompt_host_.set_ring(pieces, err); };
-        s.host.ram_only = [this] { warm_token_table(); };
-        s.host_cache_keep = engram_ ? engram_->ram_bytes() : 0;
     }
+    s.host.set_ring = [this](int pieces, std::string& err) {
+        if (pieces <= prompt_host_.ring_pieces) return true;
+        return prompt_host_.set_ring(pieces, err);
+    };
+    s.host.ram_only = [this, card] {
+        split_ram_only_mask_ |= (1u << card);
+        const uint32_t all = (1u << cards()) - 1u;
+        if ((split_ram_only_mask_ & all) == all) warm_token_table();
+    };
+    s.host_cache_keep = engram_ ? engram_->ram_bytes() : 0;
     return s;
 }
 
@@ -412,12 +421,14 @@ model::SplitSpec DsModel::split_spec(const model::GpuCards& c) const {
         bytes += layer_cache_bytes(g, l, want, cache_format_) * sessions;
         s.layer.push_back(bytes);
     }
-    // what each card holds whatever its layers: the head side's global tensors and the drafter on card 1, the prompt
-    // buffers' floor on both
+    // what each card holds whatever its layers: the head side's global tensors, per-session decode indexer workspace,
+    // the drafter on its card, and the prompt buffers' floor on both
     uint64_t head_side = 0;
+    uint64_t card0_side = 0;
     for (const auto& [name, t] : pack_.tensors)
         if (tensor_layer(name) < 0 && name != "token_embd.weight" && name != "per_layer_token_embd.weight")
             head_side += tensor_dev_bytes(name, t);
+    const uint64_t ws_bytes = ctxp::workspace_bytes(want) * sessions;
     split_dsp_head_ = split_dsp_card0_ = 0;
     if (req_ && req_->draft && !pack_.dspark.empty()) {
         uint64_t dsp = 0;
@@ -427,11 +438,17 @@ model::SplitSpec DsModel::split_spec(const model::GpuCards& c) const {
             split_dsp_head_ = dsp + kDrafterScratch;
             const TensorRef* ow = pack_.find("output.weight");
             split_dsp_card0_ = split_dsp_head_ + (ow ? ow->bytes : 0);
-            head_side += split_dsp_head_;
+            if (req_->drafter_device >= 0 && c.cards.size() == 2 &&
+                req_->drafter_device == c.cards[0].device && req_->drafter_device != c.cards[1].device) {
+                card0_side += split_dsp_card0_;
+            } else if (req_->drafter_device < 0 ||
+                       (c.cards.size() == 2 && req_->drafter_device == c.cards[1].device)) {
+                head_side += split_dsp_head_;
+            }
         } else
             basalt::log::warn("basalt deepseek41", "the drafter's bytes cannot be counted: %s", derr.c_str());
     }
-    s.fixed = {kSplitPromptFloor, kSplitPromptFloor + head_side};
+    s.fixed = {kSplitPromptFloor + ws_bytes + card0_side, kSplitPromptFloor + ws_bytes + head_side};
     split_room_.clear();
     uint64_t room_total = 0;
     for (const model::GpuCards::Card& card : c.cards) {
@@ -478,7 +495,9 @@ bool DsModel::split_place(const model::SplitCut& cut, const std::vector<int>& de
         need[1] = split_spec_.fixed.size() < 2 ? 0 : split_spec_.fixed[1];
         for (int l = 0; l < g.n_layers; ++l) need[l >= at] += split_spec_.layer[(size_t) l];
     };
+    const bool same_dev = gpus_.diag_same || (devices.size() > 1 && devices[0] == devices[1]);
     const auto fits = [&](const uint64_t need[2]) {
+        if (same_dev) return split_room_.empty() || need[0] + need[1] <= split_room_[0];
         for (int c = 0; c < 2; ++c)
             if (c < (int) split_room_.size() && need[c] > split_room_[(size_t) c]) return false;
         return true;
@@ -519,25 +538,35 @@ bool DsModel::split_place(const model::SplitCut& cut, const std::vector<int>& de
     if (cut_l != wanted)
         basalt::log::info("basalt deepseek41", "layer split: the cut moved from layer %d to %d: every card runs the layers that read its own caches",
                           wanted, cut_l);
-    // The drafter's card: the head card shares its output matrix in place, card 0 can take it with a copy when that
-    // leaves the larger expert slots per layer on the bottleneck card. `count` gives the mandatory non-expert bytes
-    // (the head card's with the drafter still beside it); both cards saw the same bytes through split_spec.
+    // The drafter's card: honors explicit --drafter-device when set; otherwise the head card shares its output matrix
+    // in place, and card 0 can take it with a copy when that leaves the larger expert slots per layer on the bottleneck
+    // card. `count` gives the mandatory non-expert bytes for both snapped and unsnapped cuts consistently.
     count(cut_l, need);
-    const uint64_t base_no_drafter[2] = {need[0], need[1] > split_dsp_head_ ? need[1] - split_dsp_head_ : 0};
+    const bool forced_card0 = req_ && req_->drafter_device >= 0 && devices.size() > 1 &&
+                              req_->drafter_device == devices[0] && req_->drafter_device != devices[1];
+    const bool forced_card1 = req_ && req_->drafter_device >= 0 && devices.size() > 1 &&
+                              req_->drafter_device == devices[1];
+    const bool forced_other = req_ && req_->drafter_device >= 0 && !forced_card0 && !forced_card1;
+    const uint64_t base_no_drafter[2] = {
+        forced_card0 && need[0] > split_dsp_card0_ ? need[0] - split_dsp_card0_ : need[0],
+        (!forced_card0 && !forced_other && need[1] > split_dsp_head_) ? need[1] - split_dsp_head_ : need[1],
+    };
     uint64_t expert_slot_bytes[2] = {0, 0};
     for (int l = 0; l < g.n_layers && (size_t) l < pack_.experts.size(); ++l)
         expert_slot_bytes[l >= cut_l] += pack_.experts[(size_t) l].blob_bytes;
     const uint64_t room[2] = {split_room_.size() > 0 ? split_room_[0] : 0,
                               split_room_.size() > 1 ? split_room_[1] : 0};
-    drafter_card_ = ctxp::choose_drafter_card(room, base_no_drafter, expert_slot_bytes, split_dsp_head_, split_dsp_card0_,
-                                              gpus_.diag_same);
-    if (counted)
-        split_need_.assign(std::begin(need), std::end(need));   // the bytes as this cut counts them, not the driver's
+    if (forced_card0)
+        drafter_card_ = 0;
+    else if (forced_card1 || forced_other)
+        drafter_card_ = 1;
     else
-        split_need_ = cut.need;   // the driver's bytes, as the spec it planned counted them
-    if (drafter_card_ == 0 && split_dsp_head_ > 0) {   // the start line's numbers stand where the drafter actually sits
-        split_need_[0] += split_dsp_card0_;
-        split_need_[1] -= std::min(split_need_[1], split_dsp_head_);
+        drafter_card_ = ctxp::choose_drafter_card(room, base_no_drafter, expert_slot_bytes, split_dsp_head_, split_dsp_card0_,
+                                                  same_dev);
+    split_need_ = {base_no_drafter[0], base_no_drafter[1]};
+    if (!forced_other && split_dsp_head_ > 0) {
+        if (drafter_card_ == 0) split_need_[0] += split_dsp_card0_;
+        else split_need_[1] += split_dsp_head_;
     }
     cut_ = cut_l;
     second_ = devices.size() > 1 ? devices[1] : -1;

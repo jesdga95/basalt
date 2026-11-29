@@ -93,6 +93,8 @@ public:
         for (cudaGraphExec_t e : head_g_)
             if (e) cudaGraphExecDestroy(e);
         head_g_.clear();
+        for (cudaGraphExec_t e : tail_g_)
+            if (e) cudaGraphExecDestroy(e);
         tail_g_.clear();
         for (cudaEvent_t e : mix_ev_)
             if (e) cudaEventDestroy(e);
@@ -492,8 +494,10 @@ public:
     model::Result set_low_memory(bool low, int64_t& expert_slots) override {
         std::string e;
         core::ExpertTier* t[2] = {nullptr, nullptr};
-        for (int c = 0; c < nc_; ++c) t[c] = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr;
-        if (t[0] == nullptr) return {model::Status::Error, e.empty() ? std::string("this session has no expert tier") : e};
+        for (int c = 0; c < nc_; ++c) {
+            t[c] = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr;
+            if (t[c] == nullptr) return {model::Status::Error, e.empty() ? std::string("this session has no expert tier") : e};
+        }
         for (int c = 0; c < nc_; ++c) cudaStreamSynchronize(stream_on(c));
         release_short_prompt();
         expert_slots = 0;
@@ -502,7 +506,7 @@ public:
             if (low) {
                 t[c]->lend_all();
             } else {
-                if (!t[c]->reclaim(e, /*restore=*/true)) return {model::Status::Error, e};
+                if (!t[c]->reclaim(e)) return {model::Status::Error, e};
                 t[c]->grow();
             }
             expert_slots += t[c]->gpu_slots();
@@ -513,8 +517,10 @@ public:
     model::Result set_vram_reserve(int64_t mib, int64_t& expert_slots) override {
         std::string e;
         core::ExpertTier* t[2] = {nullptr, nullptr};
-        for (int c = 0; c < nc_; ++c) t[c] = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr;
-        if (t[0] == nullptr) return {model::Status::Error, e.empty() ? std::string("this session has no expert tier") : e};
+        for (int c = 0; c < nc_; ++c) {
+            t[c] = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr;
+            if (t[c] == nullptr) return {model::Status::Error, e.empty() ? std::string("this session has no expert tier") : e};
+        }
         for (int c = 0; c < nc_; ++c) cudaStreamSynchronize(stream_on(c));
         release_short_prompt();
         expert_slots = 0;
@@ -568,17 +574,45 @@ public:
 
     bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override {
         std::string e;
-        core::ExpertTier* t = op_[(size_t) 0] ? op_[(size_t) 0]->expert_tier(e) : nullptr;
-        if (t == nullptr) return false;
-        t->expert_map(total, homes, routed);
-        return true;
+        bool any = false;
+        total = 0;
+        homes.clear();
+        routed.clear();
+        for (int c = 0; c < nc_; ++c) {
+            core::ExpertTier* t = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr;
+            if (t == nullptr) continue;
+            int64_t c_total = 0;
+            std::vector<uint8_t> c_homes;
+            std::vector<uint32_t> c_routed;
+            t->expert_map(c_total, c_homes, c_routed);
+            total += c_total;
+            homes.insert(homes.end(), c_homes.begin(), c_homes.end());
+            routed.insert(routed.end(), c_routed.begin(), c_routed.end());
+            any = true;
+        }
+        return any;
     }
 
     std::string info_words() const override {
         std::string e;
-        core::ExpertTier* t = op_[(size_t) 0] ? op_[(size_t) 0]->expert_tier(e) : nullptr;
         const std::string kv = m_.cache_format() == CacheFormat::Fp8 ? "kv=fp8+fp4" : "kv=fp16";
-        return t == nullptr ? kv : "expert_slots=" + std::to_string(t->gpu_slots()) + " expert_slots_primary=" + std::to_string(t->slots()) + " ram_experts_mib=" + std::to_string(t->ram_bytes() >> 20) + " " + kv + " " + program::spill_words(t->spill());
+        int64_t slots = 0, primary = 0, ram_mib = 0;
+        program::ExpertSpill spill{};
+        bool any = false;
+        for (int c = 0; c < nc_; ++c) {
+            core::ExpertTier* t = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr;
+            if (t == nullptr) continue;
+            slots += (int64_t) t->gpu_slots();
+            primary += (int64_t) t->slots();
+            ram_mib += t->ram_bytes() >> 20;
+            spill.experts += t->spill().experts;
+            spill.total += t->spill().total;
+            spill.bytes += t->spill().bytes;
+            any = true;
+        }
+        return any ? "expert_slots=" + std::to_string(slots) + " expert_slots_primary=" + std::to_string(primary) +
+                         " ram_experts_mib=" + std::to_string(ram_mib) + " " + kv + " " + program::spill_words(spill)
+                   : kv;
     }
 
     size_t cells_bytes(int64_t positions) const override {
@@ -750,7 +784,7 @@ public:
         for (int c = 0; c < nc_; ++c) {
             core::OnDevice here(cs_[(size_t) c].dev);
             if (core::ExpertTier* t = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr) {
-                if (!t->reclaim(e, /*restore=*/true)) basalt::log::warn("basalt deepseek41", "VRAM expert tier stays closed: %s", e.c_str());
+                if (!t->reclaim(e)) basalt::log::warn("basalt deepseek41", "VRAM expert tier stays closed: %s", e.c_str());
                 t->grow();
             }
         }
@@ -976,7 +1010,7 @@ private:
             core::OnDevice here(cs_[(size_t) c].dev);
             core::ExpertTier* t = op_[(size_t) c]->expert_tier(e);
             if (!t) continue;
-            if (!t->reclaim(e, /*restore=*/true)) basalt::log::warn("basalt deepseek41", "VRAM expert tier stays closed: %s", e.c_str());
+            if (!t->reclaim(e)) basalt::log::warn("basalt deepseek41", "VRAM expert tier stays closed: %s", e.c_str());
             t->grow();
         }
         return {model::Status::Error, err};
@@ -1029,7 +1063,7 @@ private:
             core::OnDevice here(cs_[(size_t) c].dev);
             core::ExpertTier* tc = op_[(size_t) c]->expert_tier(e);
             if (!tc) continue;
-            if (!tc->reclaim(e, /*restore=*/true)) basalt::log::warn("basalt deepseek41", "VRAM expert tier stays closed: %s", e.c_str());
+            if (!tc->reclaim(e)) basalt::log::warn("basalt deepseek41", "VRAM expert tier stays closed: %s", e.c_str());
             tc->grow();
         }
     }
@@ -1069,6 +1103,15 @@ private:
         }
         if (!q) return true;
         const size_t ff = (size_t) drafter_->feature_floats(), n = (size_t) g_.n_embd;
+        if (!split_) {
+            if (cudaMemcpyAsync(h_dfeat_, dfeat_, (size_t) q * ff * sizeof(float), cudaMemcpyDeviceToHost, stream_) !=
+                    cudaSuccess ||
+                cudaStreamSynchronize(stream_) != cudaSuccess) {
+                err = "deepseek41: cannot read the drafter's features";
+                return false;
+            }
+            return drafter_->inject(dwin_, feat_pos0_, q, h_dfeat_, err);
+        }
         for (int c = 0; c < nc_; ++c) {
             core::OnDevice here(cs_[(size_t) c].dev);
             const float* src = dfeat_on(c);
@@ -1187,8 +1230,9 @@ private:
         return false;
     }
     // The Engram projection of layer `il` runs behind the previous layer's head (graphs only); not behind layer 0's,
-    // which starts right after the rows were asked for.
-    bool engram_ahead(int il) const { return fused_ && il > 1 && engram_at(il); }
+    // which starts right after the rows were asked for, and never across a split cut where layer il - 1 ran on card 0
+    // and its tail was already flushed before hand-off.
+    bool engram_ahead(int il) const { return fused_ && il > 1 && !(split_ && il == xcut_) && engram_at(il); }
 
     // The n_gram - 1 tokens before position `pos`, oldest first; hist_ holds every position below it.
     void engram_prev(int64_t pos, int32_t* prev) const {

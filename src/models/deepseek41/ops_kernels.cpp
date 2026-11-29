@@ -92,13 +92,13 @@ struct WindowPlan {
 };
 static_assert(sizeof(WindowPlan) <= 4 * kPutWords && sizeof(ExpertPlan) <= 4 * kPutWords, "a plan fits put_words");
 
-// Layer roles: the kv source whose compressed rows a layer reads, and the latest index source at or below it.
+// Layer roles: the kv source whose compressed rows a layer reads (derived from ctxp::kSplitCuts so split cuts and
+// kv_source cannot drift), and the latest index source at or below it.
 int kv_source(int il) {
-    if (il < 2) return -1;
-    if (il < 8) return 2;
-    if (il < 14) return 8;
-    if (il < 20) return 14;
-    return 20;
+    int s = -1;
+    for (int b : ctxp::kSplitCuts)
+        if (b <= il) s = b;
+    return s;
 }
 int index_source(int il) {
     int s = -1;
@@ -365,7 +365,7 @@ public:
             lent_here_ = false;
             std::string e;
             cudaDeviceSynchronize();
-            if (!tier_->reclaim(e, /*restore=*/true)) basalt::log::warn("basalt deepseek41", "VRAM expert tier stays closed: %s", e.c_str());
+            if (!tier_->reclaim(e)) basalt::log::warn("basalt deepseek41", "VRAM expert tier stays closed: %s", e.c_str());
             tier_->grow();
         }
         if (!ensure_tier(err)) return false;

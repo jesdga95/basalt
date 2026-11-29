@@ -29,8 +29,16 @@ constexpr int kDecodeTokens = 8;                // tokens one decode call scores
 constexpr int64_t kLegacyContext = 8192;        // the maximum of a pack that names no context length
 constexpr int64_t kMinContext = 1024;
 
+/// Single source of truth for the kv-source layers (shared by owns_cache, split_cuts, and ops_kernels.cpp's kv_source).
+inline constexpr int kSplitCuts[] = {2, 8, 14, 20};
+
 /// The kv-source layers: the ones that own compressed caches (ratio != 0 and one of the source layer indices).
-inline bool owns_cache(int layer, int ratio) { return ratio != 0 && (layer == 2 || layer == 8 || layer == 14 || layer == 20); }
+inline bool owns_cache(int layer, int ratio) {
+    if (ratio == 0) return false;
+    for (int b : kSplitCuts)
+        if (layer == b) return true;
+    return false;
+}
 
 /// The layer split's valid cuts (gpu-mode split): every layer reads its kv source's caches through device pointers, and
 /// those stand on the card that runs the layer that owns them, so the cut can only fall ON a kv-source layer - and it
@@ -38,7 +46,7 @@ inline bool owns_cache(int layer, int ratio) { return ratio != 0 && (layer == 2 
 /// the caches of layers 2, 8 and 14, the second runs layers 20..39 over layer 20's.
 inline std::vector<int> split_cuts(int n_layers) {
     std::vector<int> cuts;
-    for (int b : {2, 8, 14, 20})
+    for (int b : kSplitCuts)
         if (b < n_layers) cuts.push_back(b);
     return cuts;
 }
