@@ -9,6 +9,7 @@
 #include <chrono>
 #include "basalt/platform/compiler.hpp"
 #include "basalt/platform/cpu.hpp"
+#include "basalt/platform/system.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -114,6 +115,8 @@ ExpertPool::ExpertPool(int n_workers, PoolAffinity affinity)
     active_.store(n_);
     wstate_.reset(new std::atomic<int32_t>[(size_t) n_]);
     for (int i = 0; i < n_; ++i) wstate_[(size_t) i].store(kParked);
+    wtid_.reset(new std::atomic<int>[(size_t) n_]);
+    for (int i = 0; i < n_; ++i) wtid_[(size_t) i].store(0);
     hstate_ms_.store(now_ms());
     g_diag_pool.store(this);
     basalt::core::diag_pool_fn().store(&diag_active_pool);
@@ -148,7 +151,18 @@ void ExpertPool::publish() {
     }
 }
 
+void ExpertPool::worker_tids(std::vector<int>& out, int first_ids) const {
+    const int k = (std::min)(first_ids, n_);
+    out.reserve(out.size() + (size_t) k);
+    for (int i = 0; i < k; ++i) {
+        // A worker whose thread has not reached its loop yet is not in /proc/self/task either, so it drops out.
+        const int tid = wtid_ ? wtid_[(size_t) i].load(std::memory_order_relaxed) : 0;
+        if (tid != 0) out.push_back(tid);
+    }
+}
+
 void ExpertPool::worker(int id) {
+    wtid_[(size_t) id].store(basalt::platform::current_thread_id(), std::memory_order_relaxed);
     uint32_t seen = 0;
     // ARRIVE at the park before the first wait, so `parked_ == n_` is true from construction: a
     // `set_active_workers` before the first batch waits for `parked_ == n_` and would otherwise never return.

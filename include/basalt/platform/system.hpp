@@ -76,18 +76,29 @@ private:
     double prev_busy_ = 0, prev_self_ = 0, prev_workers_ = 0, prev_wall_ = 0;
 };
 
-/// CPU this process asked for and the machine did not give it, for a governor that hands cores back only where
-/// handing them back relieves something. Each `sample` answers how many cores' worth of runqueue wait this process's
-/// threads accumulated since the previous call: a thread ready to run that had to wait for a core counts, one with
-/// nothing to do does not, and what another process does is not counted at all. So a reading of 1.0 is one worker's
-/// worth of the pool's demand going unfulfilled. 0 on the first call (no interval yet) or where a thread's totals
-/// went backwards; -1 where the OS keeps no such per-process record (Windows, or a kernel built without scheduler
+/// The calling thread's OS thread id: the number that names it under `/proc/self/task` on Linux, and what a
+/// `CpuDenial` scope is built from. 0 where the OS gives no such number.
+int current_thread_id();
+
+/// CPU a set of threads asked for and the machine did not give it, for a governor that hands cores back only where
+/// handing them back relieves something. Each `sample` answers how many cores' worth of runqueue wait those threads
+/// accumulated since the previous call: a thread ready to run that had to wait for a core counts, one with nothing to
+/// do does not, and what another process does is not counted at all. So a reading of 1.0 is one worker's worth of the
+/// pool's demand going unfulfilled. The threads default to every thread of this process; `scope` narrows the reading
+/// to the OS thread ids given, which is what a pool being resized is asked about: the wait of a parked worker, or of
+/// a thread waiting on the GPU, is not the pool's demand. An empty set asks about the whole process again. 0 on the
+/// first call, on the interval that follows a `scope` (whose totals are not comparable to the last), or where a
+/// thread's totals went backwards; -1 where the OS keeps no such record (Windows, or a kernel built without scheduler
 /// statistics), which the caller reads as "no answer here" rather than as "nothing denied".
 class CpuDenial {
 public:
+    explicit CpuDenial(std::vector<int> tids = {});
+    /// Read the wait of these threads from now on.
+    void scope(std::vector<int> tids);
     double sample();
 
 private:
+    std::vector<int> tids_;
     double prev_wait_ = 0, prev_wall_ = 0;
 };
 

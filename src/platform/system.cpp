@@ -20,6 +20,7 @@
 #include <psapi.h>   // K32GetProcessMemoryInfo
 #else
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/sysmacros.h>
 #include <unistd.h>
 #endif
@@ -312,21 +313,50 @@ double ExternalCpuLoad::sample() {
     return ext;
 }
 
+int current_thread_id() {
+#if defined(_WIN32)
+    return (int) GetCurrentThreadId();
+#else
+    return (int) syscall(SYS_gettid);
+#endif
+}
+
+CpuDenial::CpuDenial(std::vector<int> tids) : tids_(std::move(tids)) {}
+
+void CpuDenial::scope(std::vector<int> tids) {
+    if (tids_ == tids) return;
+    tids_ = std::move(tids);
+    prev_wait_ = prev_wall_ = 0;   // the totals of the old set have nothing to differ from
+}
+
 double CpuDenial::sample() {
 #if defined(_WIN32)
-    return -1;   // no per-process record of the time a thread spent ready and off a core
+    return -1;   // no per-thread record of the time a thread spent ready and off a core
 #else
-    // Every thread of this process, and only its own waiting: `schedstat`'s second field is the time the thread sat
-    // on a runqueue ready to run, which is the CPU the scheduler owed it and gave someone else instead.
+    // Every thread of this process, or the ones `scope` named, and only its own waiting: `schedstat`'s second field
+    // is the time the thread sat on a runqueue ready to run, which is the CPU the scheduler owed it and gave someone
+    // else instead. A parked worker and a thread waiting on the GPU are ready for nothing, so the scoped reading
+    // leaves them out and the number says what the pool itself was refused.
     unsigned long long wait_ns = 0;
     bool read_any = false;
-    std::error_code ec;
-    for (const auto& e : std::filesystem::directory_iterator("/proc/self/task", ec)) {
-        std::ifstream f(e.path() / "schedstat");
-        unsigned long long run = 0, wait = 0, slices = 0;
-        if (f >> run >> wait >> slices) {
-            wait_ns += wait;
-            read_any = true;
+    if (!tids_.empty()) {
+        for (const int tid : tids_) {
+            std::ifstream f("/proc/self/task/" + std::to_string(tid) + "/schedstat");
+            unsigned long long run = 0, wait = 0, slices = 0;
+            if (f >> run >> wait >> slices) {
+                wait_ns += wait;
+                read_any = true;
+            }
+        }
+    } else {
+        std::error_code ec;
+        for (const auto& e : std::filesystem::directory_iterator("/proc/self/task", ec)) {
+            std::ifstream f(e.path() / "schedstat");
+            unsigned long long run = 0, wait = 0, slices = 0;
+            if (f >> run >> wait >> slices) {
+                wait_ns += wait;
+                read_any = true;
+            }
         }
     }
     if (!read_any) return -1;   // a kernel built without scheduler statistics has no answer to give

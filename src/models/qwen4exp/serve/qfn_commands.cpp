@@ -264,37 +264,53 @@ void QfnRuntime::governor_start() {
         // The three newest samples of each reading.  Their medians decide: nothing older than the window counts, and
         // one sample high or low moves neither the shed nor the regain.
         double s1 = 0, s2 = 0, s3 = 0;   // external busy cores
-        double g1 = 0, g2 = 0, g3 = 0;   // cores of CPU the machine refused this process, or -1 where it keeps no record
-        int ticks = 0, over = 0, under = 0, calm = 0;
+        double g1 = 0, g2 = 0, g3 = 0;   // cores refused of the workers taking work, or -1 where there is no record
+        std::vector<int> wids;           // those workers' thread ids, rebuilt whenever the ladder moves
+        int ticks = 0, over = 0, under = 0, roomy = 0, calm = 0;
         while (!gov_quit_.load()) {
             std::this_thread::sleep_for(std::chrono::milliseconds(600));
+            // Reading and demand are the same threads: `asked` counts the workers that take work now, and the refusal
+            // is theirs alone.  A parked worker spinning before it sleeps, and the host waiting on the card, wait for
+            // reasons no shed of ours relieves, so their waiting must not read as the pool's starvation.
+            const int cur = pool.active_workers();
+            wids.clear();
+            pool.worker_tids(wids, cur);
+            denial.scope(wids);
             s3 = s2; s2 = s1; s1 = raw.sample();
             g3 = g2; g2 = g1; g1 = denial.sample();
             if (++ticks < 3) continue;   // a median needs three samples, and the first interval is cold
             const double ext = (std::max)((std::min)(s1, s2), (std::min)((std::max)(s1, s2), s3));
             const double refused = (std::max)((std::min)(g1, g2), (std::min)((std::max)(g1, g2), g3));
-            // Both halves are needed: the machine's owner wanting more than the cores left beside the pool, and this
-            // process not getting the CPU its pool asked for, which is what giving one up relieves.  Where the OS
-            // keeps no per-process record (refused below 0) the crowding alone decides, as the load did before.
-            const double asked = pool.active_workers() + 1;   // the workers, and the host thread that drains with them
-            const bool crowded = ext > cores - asked;         // the rest of the machine cannot fit beside the pool
+            // Both halves are needed: the machine's owner wanting more than the cores left beside the pool, and the
+            // pool not getting the CPU its workers asked for, which is what giving one up relieves.  Where the OS
+            // keeps no record (refused below 0) the crowding alone decides, as the load did before.
+            const double asked = (double) cur;              // one core per worker: the reading and the demand agree
+            const bool crowded = ext > cores - asked;       // the rest of the machine cannot fit beside the pool
             const bool starved = crowded && (refused < 0 || refused >= kRefusedShed * asked);
             const bool served = refused < 0 || refused <= kRefusedCalm * asked;
             over = ext > hi && starved ? over + 1 : 0;
             under = ext < lo && served ? under + 1 : 0;
+            // A worker back is owed whenever the machine has room for it, which is the crowding test at the rung
+            // above: `ext <= cores - asked - 1` asks whether the owner still fits if we take a core back.  The ladder
+            // then climbs while that is true and stops where taking another core would start to squeeze them, and
+            // this is the route that answers a neighbour who is busy but polite -- its `ext` reading never falls
+            // below `lo`, so the fast route below could never bring a worker home.
+            roomy = served && ext <= cores - (asked + 1) ? roomy + 1 : 0;
             calm = ext < hi && served ? calm + 1 : 0;
-            const int cur = pool.active_workers();
             if (over >= 3 && cur > floor_k) {   // load held across the window: yield one rung; each further one needs its own
                 const int want = pool.set_active_workers(cur - 1);
                 basalt::log::info("basalt serve",
                                   "cpu governor: %.1f external busy cores > %.1f, %.1f of the %.1f cores the pool asked for refused: pool workers %d -> %d",
                                   ext, hi, refused, asked, cur, want);
-                over = 0; under = 0;
-            } else if (cur < n && (under >= 17 || calm >= 150)) {   // one rung back per held window: quiet fast (<lo ~10s) or calm slow (<hi ~90s)
+                over = 0; under = 0; roomy = 0;
+            } else if (cur < n && (under >= 17 || roomy >= 17 || calm >= 150)) {   // one rung back per held window
                 const int want = pool.set_active_workers(cur + 1);
                 basalt::log::info("basalt serve", "cpu governor: %.1f external busy cores, %s: pool workers %d -> %d", ext,
-                                  under >= 17 ? "below the fast floor held ~10s" : "below the shed trigger held ~90s", cur, want);
-                over = 0; under = 0; calm = 0;
+                                  under >= 17 ? "below the fast floor held ~10s"
+                                              : roomy >= 17 ? "room for it beside the machine's owner held ~10s"
+                                                            : "below the shed trigger held ~90s",
+                                  cur, want);
+                over = 0; under = 0; roomy = 0; calm = 0;
             }
         }
     });
@@ -308,7 +324,7 @@ void QfnRuntime::governor_start() {
     if (room > 0)
         needs.push_back("others want more than the " + std::to_string((int) room) + " cores left beside the pool");
     if (refuses_read)
-        needs.push_back("a quarter of the CPU the pool asks for is refused");
+        needs.push_back("a quarter of the CPU its workers ask for is refused");
     std::string clause;
     if (needs.empty())
         clause = " (this OS keeps no per-process CPU-refusal record, so the load trigger alone decides)";
@@ -316,7 +332,7 @@ void QfnRuntime::governor_start() {
         clause = ", and only while " + needs[0];
         for (size_t k = 1; k < needs.size(); ++k) clause += " and " + needs[k];
     }
-    basalt::log::info("basalt serve", "cpu governor: pool of %d workers sheds one per ~1.8s of load above %.2f external busy cores%s, to %d at most; regains one per held window of quiet",
+    basalt::log::info("basalt serve", "cpu governor: pool of %d workers sheds one per ~1.8s of load above %.2f external busy cores%s, to %d at most; regains one per held window of quiet, or of room for it beside the machine's owner",
                       n, hi, clause.c_str(), floor_k);
 }
 

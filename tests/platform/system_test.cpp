@@ -171,8 +171,13 @@ int main() {
         for (int i = 0; i < 4; ++i)
             spin.emplace_back([&stop] { volatile double s = 1.0; while (!stop.load()) s = s * 1.0000001 + 1.0; });
         const double first = denied.sample();
+        // The same reading scoped to one thread: this checks the per-thread path finds its file at all, since a
+        // wrong path answers "no record" (-1) rather than an empty reading.
+        CpuDenial one{std::vector<int>{current_thread_id()}};
+        one.sample();
         std::this_thread::sleep_for(std::chrono::milliseconds(600));
         const double refused = denied.sample();
+        const double scoped = one.sample();
         stop.store(true);
         for (auto& t : spin) t.join();
         if (first < 0)
@@ -181,6 +186,8 @@ int main() {
             check(true, "CpuDenial busy check skipped, the machine is too small to leave the spinners their cores");
         else
             check(refused < 0.5, "CpuDenial: threads spinning on cores nobody argues with are refused no CPU");
+        check(first < 0 ? scoped < 0 : (scoped >= 0 && scoped < 0.5),
+              "CpuDenial scoped to one thread answers that thread's own wait, or says there is no record");
     }
     const DynLib nvml = DynLib::open_nvml();
     if (nvml) {
