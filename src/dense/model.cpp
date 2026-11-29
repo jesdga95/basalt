@@ -352,7 +352,7 @@ uint64_t session_bytes(const Geometry& g, int64_t max_context, bool mtp, int kv,
     uint64_t b = 64 * 256;
     for (int il = lb; il < (le > 0 ? le : g.n_layers); ++il) b += session_layer_bytes(g, il, max_context, kv, kv_resident);
     if (lb > 0) return b;
-    const uint64_t drafter = mtp ? (uint64_t) max_context * cell_bytes(g, false) + ((uint64_t) (kWindow + 3) * g.n_embd + g.n_vocab + (uint64_t) kWindow * 64) * 4
+    const uint64_t drafter = mtp ? (uint64_t) max_context * cell_bytes(g, false) + ((uint64_t) (kWindow + 3) * g.n_embd + (uint64_t) kWindow * 64) * 4
                                  : 0;
     return b + drafter + (uint64_t) kWindow * g.n_vocab * 4;
 }

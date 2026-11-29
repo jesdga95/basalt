@@ -235,7 +235,7 @@ struct SessionState {
     // token after it (cell tail_cell, -1 none)
     uint16_t *mtp_kc = nullptr, *mtp_vc = nullptr;
     float *hid = nullptr, *tail = nullptr, *chain = nullptr;   // chain: [2][n_embd]
-    float *dlogits = nullptr, *lp = nullptr;     // the drafter's head row and its picks [kWindow][kLogprobStride]
+    float* lp = nullptr;                         // the drafter's picks [kWindow][kLogprobStride]
     int32_t* win_tok = nullptr;                  // the last window's tokens (device)
     int64_t tail_cell = -1;
     int32_t tail_pos3[3] = {};                   // 3D M-RoPE coordinates of tail_cell

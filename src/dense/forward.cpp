@@ -1396,8 +1396,7 @@ void mtp_body(Model& m, SessionState& st, const float* hid, const int32_t* tok, 
         head.rows = nv;
         prod(m, head, wnorm(m, b.x, d.norm, b.xn, head.type, H, n, g.eps, s), b.hl, n, s);
         cudaMemcpyAsync(out, b.xn, (size_t) n * H * sizeof(float), cudaMemcpyDeviceToDevice, s);
-        cudaMemcpyAsync(st.dlogits, b.hl + (size_t) (n - 1) * nv, (size_t) nv * sizeof(float), cudaMemcpyDeviceToDevice, s);
-        kernels::row_logprobs(st.dlogits, 1, g.n_vocab, tok + n - 1, 1, lp_row, b.lp_scratch, s);
+        kernels::row_logprobs(b.hl + (size_t) (n - 1) * nv, 1, (int) nv, tok + n - 1, 1, lp_row, b.lp_scratch, s);
     }
 }
 }  // namespace
