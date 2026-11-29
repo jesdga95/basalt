@@ -2588,7 +2588,7 @@ private:
                 if (peer && !peer->arm(L, st.h_x, tw, K, 8, err)) return false;
                 core::ExpertTier::Lookup lk;
                 if (!tier->lookup(moe_l, uniq.data() + offset, batch, lk, err)) return false;
-                tier->fetch(moe_l, lk);
+                tier->fetch(moe_l, lk, uses.data() + offset);
 
                 if (peer) {
                     std::vector<int32_t> p_ids((size_t) entries, 0), p_kind((size_t) entries, 0);
@@ -2655,6 +2655,7 @@ private:
                                     cudaMemcpyHostToDevice, stream_);
                     kernels::native_expert_grouped(L, d_grp_ptr_, d_grp_start_, d_n_groups_, d_ent_dst_, d_ent_tok_,
                                                    n_gpu_grp, n_gpu_ent, d_xq_, d_exp_scratch_, exp_out_w, stream_);
+                    tier->release_fetch(stream_);
                 }
                 if (peer && !peer->run_fetched(err)) return false;
 
@@ -2830,7 +2831,7 @@ private:
             }
         core::ExpertTier::Lookup& lk = pend_.lk;
         if (!tier->lookup(moe_l, uniq, nu, lk, err)) return false;
-        const int n_fetched = tier->fetch(moe_l, lk);
+        const int n_fetched = tier->fetch(moe_l, lk, use);
         if (peer) {   // the second card's plan first: its rows are the last of the two cards' to land
             int32_t kind[kLookupK] = {};
             for (int r = 0; r < entries; ++r)
@@ -2895,6 +2896,7 @@ private:
                 tier->await_fetch(stream_);
                 put_words(&p2, d_ex_plan2_, (int) (sizeof(WindowPlan) / 4), stream_);
                 launch(d_ex_plan2_, ng, ne);
+                tier->release_fetch(stream_);
             }
         }
         if (peer && !peer->run_fetched(err)) return false;   // theirs run once their copies land, long after these

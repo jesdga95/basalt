@@ -190,6 +190,7 @@ core::ExpertTierSpec ErnieModel::tier_spec(int card) const {
     s.share_max_tokens = 16384;
     s.share_stride = expert_stride();
     s.lend_segment = kExpertLendSegment;
+    s.fetch_scratch = 24;   // non-evicting PCIe fetch scratch (24 x 6.38 MiB = 153 MiB/card): fetches cold RAM misses without thrashing LRU
     if (dspark_ && card == 0) {   // the drafter's host RAM counts once, on the card whose tier gives it the pool
         const uint64_t dh = dspark_->host_bytes();
         s.host.bytes = [dh]() { return dh; };
