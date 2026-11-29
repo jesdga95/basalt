@@ -5,7 +5,7 @@ Method: [wikitext KLD](quality.md#wikitext-kld) and the [quality suite](quality-
 
 ## Weights
 
-The published pack (`Qwen3.8-35B-A3B-Distill-NVFP4.basalt`, [model file](../model-file/qwen38-35b-a3b.md)):
+The published pack (`Qwen3.8-35B-A3B-Distill-NVFP4.basalt`, [model file](../model-file/qwen36-35b-a3b.md)):
 
 | Tensors | Stored as | Notes |
 | --- | --- | --- |

@@ -1,13 +1,13 @@
-# Qwen3.8-35B-A3B
+# Qwen3.6-35B-A3B
 
-A mixture-of-experts model built on the Qwen3.5/3.8 hybrid stack (`qwen35moe`). Runs on one Blackwell GPU with the same command as any model: `basalt serve PACK`. What it supports next to the others: [models](index.md). Rounding and quality: [precision](../precision/qwen38-35b-a3b.md).
+A mixture-of-experts model built on the Qwen3.5/3.6 hybrid stack (`qwen35moe`). Runs on one Blackwell GPU with the same command as any model: `basalt serve PACK`. What it supports next to the others: [models](index.md). Rounding and quality: [precision](../precision/qwen36-35b-a3b.md).
 
 ## Pack
 
-One `.basalt` file (~21.1 GiB) converted from the BF16 checkpoint, with routed experts rounded to 4-bit NVFP4 on the GPU and the MTP drafter included:
+One `.basalt` file (21.1 GiB) converted from the official BF16 checkpoint ([Qwen/Qwen3.6-35B-A3B](https://huggingface.co/Qwen/Qwen3.6-35B-A3B), Apache-2.0), with routed experts rounded to 4-bit NVFP4 on the GPU and the MTP drafter included:
 
-- Download: [Hugging Face](https://huggingface.co/Elarihdan/Qwen3.8-35B-A3B-Distill-Basalt) (`Qwen3.8-35B-A3B-Distill-NVFP4.basalt`).
-- Build from a BF16 checkpoint: [model file](../model-file/qwen38-35b-a3b.md).
+- Download: [Hugging Face](https://huggingface.co/jesdga/Qwen3.6-35B-A3B-Basalt) (`hf download jesdga/Qwen3.6-35B-A3B-Basalt Qwen3.6-35B-A3B-NVFP4.basalt --local-dir models`).
+- Build from a BF16 checkpoint: [model file](../model-file/qwen36-35b-a3b.md).
 
 ## Architecture
 
@@ -15,7 +15,7 @@ The `qwen35moe` architecture: 40 layers (30 gated delta-net, 10 gated attention)
 
 ## Memory and cards
 
-- **Single card only:** All weights and routed experts stay resident on the main Blackwell GPU (~21.1 GiB); multi-GPU (`peer` and `split`) is refused.
+- **Single card only:** All weights and routed experts stay resident on the main Blackwell GPU (21.1 GiB); multi-GPU (`peer` and `split`) is refused.
 - **Context:** `--max-context`, default 8,192, up to 262,144 (past it with `--rope-scaling yarn --rope-scale F`). Supports `--kv fp16` (default), `--kv int8`, and `--kv nvfp4`.
 - **Parallel slots:** `--parallel N` gives each slot its own KV cache and recurrent state; slots share the weights and draft in order.
 

@@ -1,4 +1,4 @@
-# Qwen3.8-35B-A3B precision
+# Qwen3.6-35B-A3B precision
 
 What the `qwen35moe` model computes in, where it rounds, and how far that is from the BF16 model. The method:
 [how quality is measured](quality.md).
@@ -82,7 +82,7 @@ These are close to the 512-token rows above.
 The reference needs 16,384 tokens of context, 24 GB of disk, and the BF16 GGUF with some of its experts on the CPU on a 32 GB card:
 
 ```sh
-llama-perplexity -m Qwen3.8-35B-A3B-BF16.gguf -f wiki.test.raw -c 16384 -b 16384 -ub 2048 -ngl 99 -ncmoe 24 -fa on \
+llama-perplexity -m Qwen3.6-35B-A3B-BF16.gguf -f wiki.test.raw -c 16384 -b 16384 -ub 2048 -ngl 99 -ncmoe 24 -fa on \
   --chunks 6 --kl-divergence-base qwen35moe-bf16-c16k.kld
 basalt-bench --model PACK.basalt --quality 6 --kld-base qwen35moe-bf16-c16k.kld -- --kv int8 --max-context 16640
 ```
