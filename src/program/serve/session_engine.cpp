@@ -1210,6 +1210,7 @@ Flow SessionRequest::read_windows(int64_t to, int fw) {
         d.n_tokens = keep;
         d.pos = at;
         d.next_token = &pick;
+        d.forced_rows = true;
         basalt::model::Result r = s->decode_window(d);
         if (r.ok()) r = s->decode_kept(&s, &keep, 1);
         if (!r.ok()) {

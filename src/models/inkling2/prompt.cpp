@@ -64,6 +64,7 @@ struct Carve {
 // msg, mix, pair, hid and nrm keep their places into the MLP's input, the experts' rows start at the arena's base.
 struct Bufs {
     float* role[kBufs] = {};
+    float* lc_hb = nullptr;            // the first loop's rows, kept for a LoopCD reference
     float* resid = nullptr;
     float *msg = nullptr, *mix = nullptr, *hid = nullptr, *nrm = nullptr;
     float *yq = nullptr, *yk = nullptr, *yv = nullptr, *q = nullptr, *r = nullptr, *sink = nullptr, *attn = nullptr, *o = nullptr;
@@ -82,9 +83,10 @@ struct Bufs {
     int32_t *pos = nullptr, *tokd = nullptr, *ident = nullptr, *dbounds = nullptr;
 };
 
-void carve(Carve& c, Bufs& b, const Geometry& g, int chunk, bool has_tap = false) {
+void carve(Carve& c, Bufs& b, const Geometry& g, int chunk, bool has_tap = false, bool loopcd_hb = false) {
     const size_t E = (size_t) g.n_embd, R = (size_t) chunk, P = R * (size_t) g.n_used;
     for (float*& p : b.role) p = c.take<float>(R * E);
+    if (loopcd_hb) b.lc_hb = c.take<float>(R * E);
     b.resid = c.take<float>(R * E);
     // the attention's buffers
     const size_t arena = c.at;
@@ -158,7 +160,10 @@ struct Lane {
 
 class Prompt final : public PromptRunner {
 public:
-    Prompt(InklingModel& m, cudaStream_t s) : m_(m), g_(m.geo()) { lane_[0].stream = s; }
+    Prompt(InklingModel& m, cudaStream_t s) : m_(m), g_(m.geo()) {
+        lane_[0].stream = s;
+        hb_on_ = m_.loopcd().active() && m_.loopcd().reference == 1;
+    }
     ~Prompt() override {   // every read synced its streams before it returned
         // the copies decode keeps in the arena go back to RAM; an upload into it that may still run keeps the arena
         if (m_.has_spill() && m_.cards() == 1 && !m_.set_prompt_arena(nullptr, 0)) return;
@@ -255,7 +260,8 @@ public:
             size_t pulls = 0;
             for (const Segment& sg : segs_) pulls = std::max(pulls, sg.pull.size());
             tap_slot0_ = (int) pulls;
-            const size_t bytes = (pulls + kDsTargets) * (size_t) chunk_ * g_.n_embd * 4;
+            hb_slot0_ = pulls + kDsTargets;
+            const size_t bytes = (pulls + kDsTargets + (hb_on_ ? 1 : 0)) * (size_t) chunk_ * g_.n_embd * 4;
             if (cudaHostAlloc((void**) &hand_, bytes, cudaHostAllocPortable) != cudaSuccess) {
                 cudaGetLastError();
                 err = "cannot pin " + std::to_string(bytes >> 20) + " MiB for the layer split's prompt hand-offs";
@@ -274,7 +280,7 @@ public:
     void carve_lane() {
         Carve c;
         c.base = static_cast<uint8_t*>(lane().mem);
-        carve(c, b(), g_, chunk_, cur_ == 0 && m_.dspark() != nullptr);
+        carve(c, b(), g_, chunk_, cur_ == 0 && m_.dspark() != nullptr, hb_on_);
         mmq::iota(b().ident, (int64_t) chunk_ * g_.n_used, strm());
         // the sorted entries past the ones a chunk fills (pairs another card computes are left out) read as row 0 of expert 0
         const size_t pair_bytes = (size_t) chunk_ * g_.n_used * 4;
@@ -355,13 +361,13 @@ public:
     bool init_lane(std::string& err) {
         const bool has_tap = cur_ == 0 && m_.dspark() != nullptr;
         Carve c;
-        carve(c, b(), g_, chunk_, has_tap);
+        carve(c, b(), g_, chunk_, has_tap, hb_on_);
         if (cur_ == 0 && wide_possible()) {
             // the arena in a range of the wide chunk's size, backed as far as the chunk of kPromptChunk rows needs; a long
             // read backs the rest while it runs
             Carve w;
             Bufs wb;
-            carve(w, wb, g_, kWidePromptChunk, has_tap);
+            carve(w, wb, g_, kWidePromptChunk, has_tap, hb_on_);
             const uint64_t gran = core::vmm::granularity();
             narrow_bytes_ = (c.at + gran - 1) / gran * gran;
             wide_bytes_ = (w.at + gran - 1) / gran * gran;
@@ -421,6 +427,13 @@ public:
         r.n_tokens = n;
         r.pos = pos;
         return run(nullptr, rows, n, pos, r, hist, pad, prepare);
+    }
+
+    void loopcd_hb(float* dst, int rows, void* stream) override {
+        if (!dst || !hb_on_ || hb_rows_ <= 0 || rows <= 0) return;
+        const int n = std::min(rows, hb_rows_);
+        cudaMemcpyAsync(dst, lane_[0].b.lc_hb + (size_t) (hb_rows_ - n) * g_.n_embd,
+                        (size_t) n * g_.n_embd * 4, cudaMemcpyDeviceToDevice, (cudaStream_t) stream);
     }
 
 private:
@@ -522,7 +535,8 @@ private:
             if (k > 0 && r.stop && r.stop()) break;
             const int rows = std::min(per, n - t0);
             next_long_ = t0 + per < n && std::min(per, n - t0 - per) > kRoutedRows;
-            if (!chunk(tokens ? tokens + t0 : nullptr, emb ? emb + (size_t) t0 * g_.n_embd : nullptr, rows, pos + t0, err))
+            if (!chunk(tokens ? tokens + t0 : nullptr, emb ? emb + (size_t) t0 * g_.n_embd : nullptr, rows, pos + t0, err,
+                       t0 + rows == n))
                 return {model::Status::Error, "inkling2: " + err};
             ds_->note(pos + t0, rows);
             if (tokens) hist.insert(hist.end(), tokens + t0, tokens + t0 + rows);
@@ -572,7 +586,7 @@ private:
     }
 
     // One chunk of `rows` rows at pos0..: the embedding, the visits, the caches.
-    bool chunk(const int32_t* tokens, const float* emb, int rows, int64_t pos0, std::string& err) {
+    bool chunk(const int32_t* tokens, const float* emb, int rows, int64_t pos0, std::string& err, bool last) {
         const int E = g_.n_embd;
         for (int i = m_.cards() - 1; i >= 0; --i) {   // each card its rows' positions, the first card's last: it starts
             cur_ = i;
@@ -607,9 +621,36 @@ private:
                     else tap_across(k, buf(s.hid), rows);
                 }
                 step_ = (int) si;
+                const int layer_no = g_.visits[(size_t) s.visit].layer;
+                if (hb_on_ && layer_no == g_.loop_end) {   // the kept first-loop rows, on the coda's card too
+                    const int from = m_.card_of(g_.loop_end - 1);
+                    const size_t slot = (size_t) chunk_ * g_.n_embd;
+                    for (int c = 0; c < m_.cards(); ++c)
+                        if (c != from && lane_[c].stream) {
+                            cudaSetDevice(lane_[from].device);
+                            cudaMemcpyAsync(hand_ + (size_t) hb_slot0_ * slot, lane_[from].b.lc_hb,
+                                            (size_t) rows * E * 4, cudaMemcpyDeviceToHost, lane_[from].stream);
+                            cudaEventRecord(lane_[from].hand, lane_[from].stream);
+                            cudaSetDevice(lane_[c].device);
+                            cudaStreamWaitEvent(lane_[c].stream, lane_[from].hand, 0);
+                            cudaMemcpyAsync(lane_[c].b.lc_hb, hand_ + (size_t) hb_slot0_ * slot,
+                                            (size_t) rows * E * 4, cudaMemcpyHostToDevice, lane_[c].stream);
+                        }
+                    cudaSetDevice(lane_[sg.card].device);
+                }
+                // The row whose state the first generated token follows: guide it at the coda hand-off, as a decode window does.
+                if (last && rows > 0 && m_.loopcd().active() && m_.loopcd().mode == LoopcdMode::Hidden && layer_no == g_.loop_end) {
+                    const float* weak = hb_on_ ? b().lc_hb + (size_t) (rows - 1) * E
+                                              : buf(Buf::BankOut) + (size_t) (rows - 1) * E;
+                    loopcd_hidden(weak, buf(Buf::I18) + (size_t) (rows - 1) * E, 1, E, m_.loopcd().strength, strm());
+                }
                 if (!layer(s, rows, pos0)) {
                     err = staging_failed();
                     return false;
+                }
+                if (hb_on_ && layer_no == g_.loop_end - 1 && g_.visits[(size_t) s.visit].pass == 0) {
+                    hb_rows_ = rows;
+                    cudaMemcpyAsync(b().lc_hb, buf(s.out), (size_t) rows * E * 4, cudaMemcpyDeviceToDevice, strm());
                 }
             }
         }
@@ -1060,6 +1101,9 @@ private:
     float* px_nrm_ = nullptr, *px_rw_ = nullptr, *px_out_ = nullptr;   // gpu-mode peer: page-locked rows, weights and sums crossing
     int32_t* px_ids_ = nullptr, *px_cnt_ = nullptr, *row_ix_ = nullptr;   // and the rows sent: their count (page-locked), their rows
     float* hand_ = nullptr;       // the layer split: page-locked slots of a chunk's rows crossing between the cards
+    bool hb_on_ = false;          // a LoopCD reference from the first loop needs a kept row buffer
+    int hb_slot0_ = 0;            // its hand-off slot, past the crossings and the drafters'
+    int hb_rows_ = 0;             // rows of the last read chunk's kept first-loop state
     int tap_slot0_ = 0;           // the first drafter tap's slot
     cudaEvent_t done_[2] = {};
     int32_t* routed_ids_ = nullptr;   // page-locked: a short chunk's pairs by slot (routed)
@@ -1081,10 +1125,10 @@ std::unique_ptr<PromptRunner> make_prompt(InklingModel& m, void* stream, std::st
     return p;
 }
 
-uint64_t prompt_bytes(const Geometry& g, bool drafter) {
+uint64_t prompt_bytes(const Geometry& g, bool drafter, bool loopcd_hb) {
     Carve c;
     Bufs b;
-    carve(c, b, g, kPromptChunk, drafter);
+    carve(c, b, g, kPromptChunk, drafter, loopcd_hb);
     return (uint64_t) c.at + kMmqSpare;
 }
 

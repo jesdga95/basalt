@@ -417,4 +417,42 @@ void experts_finish(const ExpertCall& e, const MoeFinish& f, int rows, void* str
 /// x = cap * tanh(x / cap) over rows of n values (row stride ld).
 void softcap(float* x, int rows, int n, int64_t ld, float cap, void* stream);
 
+// ---- LoopCD ----------------------------------------------------------------------------------------------------------
+
+/// strong[r] = strong[r] + omega * (strong[r] - weak[r]), over `width` values a row.
+void loopcd_hidden(const float* weak, float* strong, int rows, int width, float omega, void* stream);
+
+/// The cells a contrast pass overwrites in one coda visit's cache; scratch holds the saved cells in row order.
+struct LoopcdCache {
+    uint8_t* k = nullptr;               ///< the cache cells, written when the reference pass restores them
+    uint8_t* v = nullptr;
+    float* k_ring = nullptr;
+    float* v_ring = nullptr;
+    float* a_ring = nullptr;
+    float* m_ring = nullptr;
+    int64_t cap = 0;
+    bool ring = false;
+    /// The visit's per-head row width: an FP8 ring cell is 128 B, an NVFP4 full cell 80 B.
+    int row_bytes = 0;
+};
+/// Bytes of scratch one save of `rows` rows needs, for a cell of kKvHeads rows of `row_bytes` bytes.
+size_t loopcd_cache_scratch_bytes(int rows, int row_bytes);
+/// Copy `rows` rows' cache cells and convolution ring entries at pos[r] between the cache and `scratch`.
+/// save = true: cache -> scratch; false: scratch -> cache.
+void loopcd_cache_copy(const LoopcdCache& c, const int32_t* pos, int rows, void* scratch, bool save, void* stream);
+
+/// What the logit contrast combines. `stats` (when set) takes [row][3] = {logit cosine, top-1 disagreement, omega}.
+struct LoopcdCombine {
+    const float* weak = nullptr;      ///< [rows][n]: the reference logits
+    float* strong = nullptr;          ///< [rows][n]: in/out, the final logits then the guided ones
+    float* stats = nullptr;
+    float strength = 0.f;             ///< omega, or its cap when adaptive
+    bool adaptive = false;
+    bool debug = false;
+    bool valid = true;            ///< false: the window has no first-loop reference, keep the strong logits
+    int rows = 0;
+    int n = 0;
+};
+void loopcd_combine(const LoopcdCombine& c, void* stream);
+
 }  // namespace basalt::models::inkling2

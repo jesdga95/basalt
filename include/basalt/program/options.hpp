@@ -46,6 +46,13 @@ struct CommonOptions {
     int peer_reserve_mib = 600;
     bool no_prompt_skip = false;  ///< --no-prompt-skip: every prompt row through every layer
     std::string kv;               ///< --kv: the KV storage, as each model names it (empty: the model's default)
+    /// --loopcd off|hidden|logits: contrast a loop block's first core state with its last one, for the models that have one.
+    /// off keeps the forward bit-identical; hidden and logits change the sampled distribution.
+    std::string loopcd = "off";
+    int loopcd_reference = 1;         ///< --loopcd-reference: 1 = the first loop's end state, 2 = the second loop's
+    float loopcd_strength = 0.3f;     ///< --loopcd-strength: the contrast coefficient omega
+    bool loopcd_adaptive = false;     ///< --loopcd-adaptive: scale omega by the top-2 margin (logits only)
+    bool loopcd_debug = false;        ///< --loopcd-debug: log the reference/final logits' cosine and top-1 disagreement
     /// --rope-scaling, --rope-scale, --yarn-* ...: taken by the models that extend their context (basalt/model/rope_flags.hpp)
     basalt::model::RopeFlags rope;
     /// --route-tail-skip, --route-prior: taken by the mixture-of-experts models (basalt/model/route_flags.hpp)

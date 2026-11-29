@@ -109,6 +109,11 @@ struct Scratch {
     uint32_t* fl_sink_ = nullptr;               // the projection fill's keep-alive word
     float* lp_ = nullptr;                       // the log probabilities' scratch
     float* blog_ = nullptr;                     // a batch window's logits, every row, before each session takes its own
+    // LoopCD's reference pass: the coda's normed output, its logits, the saved cache cells, the call's positions and
+    // the optional per-row comparison. Allocated only when the switch is on.
+    float *ref_fin_ = nullptr, *ref_log_ = nullptr, *loopcd_stats_ = nullptr, *lc_hb_ = nullptr;
+    void* ref_cache_ = nullptr;
+    int32_t* pos_save_ = nullptr;
     int32_t *io_d_ = nullptr, *tok_d_ = nullptr, *pos_d_ = nullptr;   // a call's tokens, positions, and segment table
     const bk::WindowSegs* at_d_ = nullptr;
     static constexpr int kGuessExperts = 8;     // the experts a window's guess requests a visit (rows x kGuessExperts / rows)
@@ -125,7 +130,7 @@ struct Shared {
     int max_rows = kWindowRows;
     uint64_t logits_gen = 0;             // widest forward call this model's sessions run
     float* hand = nullptr;                  // the layer split: page-locked slots of a call's rows crossing between the cards,
-    int hand_slots = 0, tap_slot0 = 0;      // the crossings' first, then one per drafter tap
+    int hand_slots = 0, tap_slot0 = 0, loopcd_slot0 = 0;   // the crossings', the drafters' and LoopCD's hand-off slots
     std::unique_ptr<PromptRunner> prompt;   // PROMPT HOOK
     std::unique_ptr<CpuExperts> cpu;        // with a spill: the RAM experts' rows
     std::unique_ptr<DsparkBatch> ds_batch;  // DSPARK HOOK: multi-session batched commit & draft
@@ -155,7 +160,8 @@ struct Shared {
             cudaSetDevice(m.device());
             if (!ok) return false;
             tap_slot0 = max_pulls;
-            hand_slots = max_pulls + kDsTargets;
+            loopcd_slot0 = max_pulls + kDsTargets;
+            hand_slots = loopcd_slot0 + (m.loopcd().active() ? 1 : 0);
             if (cudaHostAlloc((void**) &hand, (size_t) hand_slots * max_rows * m.geo().n_embd * 4, cudaHostAllocPortable) != cudaSuccess) {
                 cudaGetLastError();
                 err = "cannot pin the layer split's hand-off rows";
@@ -221,6 +227,20 @@ struct Shared {
         x.fl_sink_ = (uint32_t*) alloc(4);
         x.lp_ = f((int64_t) bk::row_logprobs_scratch_floats(max_rows, g.n_vocab) + R * (bk::kLogprobStride + 1));
         x.blog_ = f(R * (int64_t) g.n_vocab);
+        if (m.loopcd().active()) {
+            if (m.loopcd().reference == 1) x.lc_hb_ = f(R * E);
+            x.ref_fin_ = f(R * E);
+            x.ref_log_ = f(R * (int64_t) g.n_vocab);
+            int row_bytes = 0;
+            for (const Visit& v : g.visits) {   // main's codec: sliding rings stay FP8, full visits are NVFP4
+                const bool ring = g.swa[(size_t) v.layer];
+                row_bytes = std::max(row_bytes, kv_cache_row_bytes(m.cache_fp8() || (m.cache_nvfp4() && ring),
+                                                                  m.cache_int8(), m.cache_nvfp4() && !ring));
+            }
+            x.ref_cache_ = alloc(loopcd_cache_scratch_bytes(max_rows, row_bytes));
+            x.loopcd_stats_ = f(3 * R);
+            x.pos_save_ = (int32_t*) alloc((size_t) R * 4);
+        }
         x.io_d_ = (int32_t*) alloc((size_t) (2 * R + kSegWords) * 4);
         x.tok_d_ = x.io_d_;
         x.pos_d_ = x.io_d_ + R;
@@ -259,6 +279,17 @@ struct Lane {
 };
 
 class Session final : public model::BatchSession, private Scratch {
+    // LoopCD's per-window state; set once from the model, never changed by a request.
+    bool lc_hidden_ = false, lc_ref_ = false, lc_debug_ = false, lc_adaptive_ = false;
+    int lc_reference_ = 1;                   // 1: first loop's end state, 2: second loop's
+    float lc_strength_ = 0.3f;
+    int lc_rows_ = 0;                        // head rows of the last reference pass, for the debug log
+    float* lc_prompt_hb_ = nullptr;          // the read path's kept row for the first window after a prompt
+    bool lc_prompt_hb_valid_ = false;
+    bool lc_forced_rows_ = false;            // the current window's rows are forced prompt rows
+    bk::WindowSegs* loopcd_ws_ = nullptr;    // a batch request's one-segment reference window
+    SegCaches* loopcd_sc_ = nullptr;
+
 public:
     explicit Session(InklingModel& m) : m_(m), g_(m.geo()) {}
     ~Session() override {
@@ -333,6 +364,13 @@ public:
             return false;
         }
         if (!walk(g_, walk_, err)) return false;
+        const LoopcdOptions& lc = m_.loopcd();
+        lc_reference_ = lc.reference == 2 ? 2 : 1;
+        lc_hidden_ = lc.active() && lc.mode == LoopcdMode::Hidden;
+        lc_ref_ = lc.active() && (lc.mode == LoopcdMode::Logits || lc.debug);
+        lc_debug_ = lc.debug;
+        lc_adaptive_ = lc.adaptive;
+        lc_strength_ = lc.strength;
         {   // the runs of visits on each card (one run, the whole walk, on one card)
             std::vector<int> card_of((size_t) g_.n_layers);
             for (int l = 0; l < g_.n_layers; ++l) card_of[(size_t) l] = m_.card_of(l);
@@ -456,6 +494,8 @@ public:
         pick_all_ = (int32_t*) alloc((size_t) kMaxRows * 4, ok);
         if (ok && cudaMallocHost((void**) &pick_all_h_, (size_t) kMaxRows * 4) != cudaSuccess) ok = false;
         else if (ok) pinned_.push_back(pick_all_h_);
+        if (ok && m_.loopcd().active() && m_.loopcd().reference == 1)
+            lc_prompt_hb_ = f((int64_t) call_rows * E);
         if (ok && cudaMallocHost((void**) &io_h_, (size_t) kStage * (2 * call_rows + kSegWords) * 4) != cudaSuccess) ok = false;
         else if (ok) pinned_.push_back(io_h_);
         for (cudaEvent_t& e : stage_ev_)
@@ -519,6 +559,7 @@ public:
         std::string err;
         const int64_t loaned_before = m_.loaned();
         if (heat_tally_) settle_window(r.pos);
+        lc_forced_rows_ = r.forced_rows;
         if (r.pos == 0 && !restart_positions(r.n_tokens, 0)) return wedged();
         if (!ensure_positions(r.pos + r.n_tokens, err)) return grow_failed(err);
         if (heat_tally_) {   // the placement changes due at this position, before any row at or past it runs
@@ -566,6 +607,7 @@ public:
         }
         if (const model::Result done = end_call("the window failed"); !done.ok()) return done;
         stale_ = false;
+        log_loopcd();
         if (heat_tally_ && !m_.submit_loan(r.pos + kLoanLagRows)) return wedged();
         return {};
     }
@@ -661,6 +703,7 @@ protected:
             lead.batch_segs_.push_back({this, sg.row0, sg.rows});
         }
         head_rows_ = h;
+        if (i == 0) log_loopcd();
         if (h == 0) { logits_ = nullptr; return; }
         logits_ = blog_ + (size_t) (sg.row0 + sg.rows - h) * V;
         logits_gen_ = sh_->logits_gen;
@@ -721,6 +764,10 @@ public:
                     return !m_.wedged();
                 };
             const model::Result res = sh_->prompt->read(r, hist_, vc_, dspark_, stream_, prepare);
+            if (res.ok() && lc_prompt_hb_) {
+                sh_->prompt->loopcd_hb(lc_prompt_hb_, call_rows_of(m_), stream_);
+                lc_prompt_hb_valid_ = true;
+            } else lc_prompt_hb_valid_ = false;
             stale_ = !res.ok();
             if (!res.ok()) hist_.resize((size_t) r.pos);
             return res;
@@ -1449,9 +1496,10 @@ private:
 
     // Layer `l` (visit `v`) over `rows` rows: `hid` its input, `blocks` the finished blocks before it, `msgs` (or null)
     // the previous pass's messages [kStreams][rows][E]; `full_keys` bounds a full-attention visit's keys. Writes its
-    // output to `out` (not `hid`), and to `tap` too when set.
+    // output to `out` (not `hid`), and to `tap` too when set. A reference layer takes the lane's `lc_cache` to save
+    // and restore the cells it overwrites; the main pass passes null.
     void run_layer(const Visit& v, const float* hid, const float* const* blocks, int n_blocks, const float* msgs, int rows,
-                   int64_t full_keys, float* out, float* tap) {
+                   int64_t full_keys, float* out, float* tap, void* lc_cache, bool lc_save) {
         const int l = v.layer;
         const int card = m_.card_of(l);   // the layer split: the layer's card, its scratch and streams
         Lane& k = lane_[card];
@@ -1461,6 +1509,22 @@ private:
         const int E = g_.n_embd;
         const size_t RE = (size_t) rows * E;
         VisitCache& c = vc_[(size_t) v.slot];
+        const Segments seg = segments(v.slot, card);
+        LoopcdCache cc;
+        const bool lc_copy = lc_cache != nullptr && lc_save;
+        if (lc_copy) {
+            cc.k = static_cast<uint8_t*>(seg.n_segs ? seg.c[0].k : c.k);
+            cc.v = static_cast<uint8_t*>(seg.n_segs ? seg.c[0].v : c.v);
+            cc.k_ring = seg.n_segs ? seg.c[0].k_ring : c.k_ring;
+            cc.v_ring = seg.n_segs ? seg.c[0].v_ring : c.v_ring;
+            cc.a_ring = seg.n_segs ? seg.c[0].a_ring : c.a_ring;
+            cc.m_ring = seg.n_segs ? seg.c[0].m_ring : c.m_ring;
+            cc.cap = c.cap;
+            cc.ring = c.ring;
+            cc.row_bytes = kv_cache_row_bytes(m_.cache_fp8() || (m_.cache_nvfp4() && c.ring),
+                                              m_.cache_int8(), m_.cache_nvfp4() && !c.ring);
+            loopcd_cache_copy(cc, x.pos_d_, rows, lc_cache, true, k.stream);
+        }
         const float* norms[3] = {full ? w.q_norm : w.attn_norm, full ? w.k_norm : w.attn_norm, full ? w.v_norm : w.attn_norm};
         const int n_in = full ? 3 : 1;   // the attention's distinct inputs before the controllers
         // the attention's inputs: the mixes (layer 0's input as it is), normed into q8_1; in the loop's later passes each
@@ -1591,7 +1655,7 @@ private:
         aa.gate = ap.yq + kOffGate;
         aa.gate_ld = ap.ldq;
         aa.q8 = x.xo_;
-        const Segments seg = segments(v.slot, card);   // a batch window's: each conversation's caches of this visit
+        // a batch window's: each conversation's caches of this visit (captured above)
         ap.seg = aa.seg = seg;
         // The previous graph bucket bounds the first consecutive row from below.
         if (seg.at.n == 0 && seg.at_d == nullptr && full_keys > 1024) {
@@ -1744,6 +1808,7 @@ private:
             }
             experts_finish(ec, mf, rows, k.stream);
         }
+        if (lc_copy) loopcd_cache_copy(cc, x.pos_d_, rows, lc_cache, false, k.stream);
     }
 
     float* buf(Buf b) const { return role_[(int) b]; }
@@ -1751,6 +1816,13 @@ private:
     // The kernels' segment table of visit cache `slot` in the batch window in flight (none outside one).
     Segments segments(int slot, int card) const {
         Segments s;
+        if (loopcd_ws_) {   // the reference pass runs one request's head rows as a window of its own
+            s.at = *loopcd_ws_;
+            s.n_segs = 1;
+            s.max_seg_rows = loopcd_ws_->row0[1];
+            if (loopcd_sc_) s.c[0] = loopcd_sc_[slot];
+            return s;
+        }
         if (!view_) return s;
         s.at_d = lane_[card].x->at_d_;
         s.n_segs = view_->n;
@@ -1981,6 +2053,143 @@ private:
         cudaSetDevice(a.device);
     }
 
+    // Move a reference pass's rows between cards, through the crossings' pinned slot; the hand-off is inside the window's graph.
+    void loopcd_move(int from, int to, const float* src, float* dst, int n) {
+        const size_t bytes = (size_t) n * g_.n_embd * 4;
+        const size_t slot = (size_t) sh_->loopcd_slot0 * sh_->max_rows * g_.n_embd;
+        Lane& a = lane_[from];
+        const bool split = m_.cards() > 1;   // one card keeps the current device inside the window's graph
+        if (split) cudaSetDevice(a.device);
+        if (from == to) {
+            if (src != dst) cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, a.stream);
+        } else {
+            cudaMemcpyAsync(sh_->hand + slot, src, bytes, cudaMemcpyDeviceToHost, a.stream);
+            cudaEventRecord(a.hand, a.stream);
+            Lane& b = lane_[to];
+            if (split) cudaSetDevice(b.device);
+            cudaStreamWaitEvent(b.stream, a.hand, 0);
+            cudaMemcpyAsync(dst, sh_->hand + slot, bytes, cudaMemcpyHostToDevice, b.stream);
+        }
+        if (split) cudaSetDevice(m_.device());
+    }
+
+    // The coda and head applied to the selected loop's residual, for the head rows of one window. The main pass already
+    // wrote the caches and the strong logits: each reference layer saves the cache cells it overwrites and puts them
+    // back, so the strong state the drafter and the following windows see is unchanged.
+    void loopcd_reference(int rows, int head, int64_t full_keys) {
+        if (head <= 0) return;
+        const int E = g_.n_embd, V = g_.n_vocab, ref = lc_reference_;
+        const Scratch& x0 = sh_->x;
+        size_t coda0 = 0;
+        while (coda0 < walk_.steps.size() && g_.visits[(size_t) walk_.steps[coda0].visit].layer != g_.loop_end) ++coda0;
+        join_sides(lane_[0]);   // the drafter's side-stream commit reads the staged positions
+        for (int c = 0; c < m_.cards(); ++c)
+            if (Lane& k = lane_[c]; k.stream)
+                cudaMemcpyAsync(k.x->pos_save_, k.x->pos_d_, (size_t) rows * 4, cudaMemcpyDeviceToDevice, k.stream);
+
+        auto one = [&](int off, int n, const bk::WindowSegs* ws, const SegCaches* sc, const float* prompt_hb, bool forced) {
+            const int w_off = prompt_hb ? 0 : off;
+            loopcd_ws_ = const_cast<bk::WindowSegs*>(ws);
+            loopcd_sc_ = const_cast<SegCaches*>(sc);
+            for (int c = 0; c < m_.cards(); ++c)
+                if (Lane& k = lane_[c]; k.stream)
+                    cudaMemcpyAsync(k.x->pos_d_, k.x->pos_save_ + off, (size_t) n * 4, cudaMemcpyDeviceToDevice, k.stream);
+            int prev_card = -1;
+            float* prev_out = nullptr;
+            for (size_t si = coda0; si < walk_.steps.size(); ++si) {
+                const Step& s = walk_.steps[si];
+                const Visit& v = g_.visits[(size_t) s.visit];
+                const int card = m_.card_of(v.layer);
+                const Scratch& sx = *lane_[card].x;
+                auto kb = [&](Buf b) { return sx.role_[(int) b]; };
+                if (prev_card >= 0 && prev_card != card)
+                    loopcd_move(prev_card, card, prev_out, kb(s.hid), n);
+                const float* weak = ref == 1 ? (prompt_hb ? prompt_hb : sx.lc_hb_) : kb(Buf::BankOut);
+                const float* hid = si == coda0 ? weak + (size_t) w_off * E : kb(s.hid);
+                const Buf* src = si == coda0 ? s.blocks : walk_.blocks;
+                const int nb = si == coda0 ? s.n_blocks : walk_.n_blocks;
+                const float* blocks[kMaxMix];
+                for (int j = 0; j < nb; ++j)
+                    blocks[j] = src[j] == Buf::I18 ? weak + (size_t) w_off * E : kb(src[j]) + (size_t) off * E;
+                run_layer(v, hid, blocks, nb, nullptr, n, full_keys, kb(s.out), nullptr, sx.ref_cache_, true);
+                prev_card = card;
+                prev_out = kb(s.out);
+            }
+            loopcd_ws_ = nullptr;
+            loopcd_sc_ = nullptr;
+            loopcd_move(prev_card, 0, prev_out, x0.ref_fin_, n);
+
+            MixNorm hn;
+            const float* weak0 = ref == 1 ? (prompt_hb ? prompt_hb : x0.lc_hb_) : buf(Buf::BankOut);
+            for (int j = 0; j < walk_.n_blocks; ++j) {
+                const Buf b = walk_.blocks[j];
+                hn.st.s[hn.st.n++] = b == Buf::I18 ? weak0 + (size_t) w_off * E : buf(b) + (size_t) off * E;
+            }
+            hn.st.s[hn.st.n++] = x0.ref_fin_;
+            hn.queries = m_.output_query();
+            hn.norm[0] = m_.output_norm();
+            hn.q8[0] = x0.xq_[0];
+            hn.eps = g_.rms_eps;
+            mix_norm(hn, 1, n, stream_);
+            bk::native_q8_planes_mmvq(m_.head(), x0.xq_[0], x0.ref_log_, E, V, n, stream_, g_.logit_softcap);
+            LoopcdCombine cb;
+            cb.weak = x0.ref_log_;
+            cb.strong = blog_ + (size_t) off * V;
+            cb.stats = lc_debug_ ? x0.loopcd_stats_ : nullptr;
+            cb.strength = lc_strength_;
+            cb.adaptive = lc_adaptive_;
+            cb.debug = lc_debug_;
+            cb.valid = !(forced && ref == 1 && prompt_hb == nullptr);   // a forced row has no earlier first-loop state
+            cb.rows = n;
+            cb.n = V;
+            loopcd_combine(cb, stream_);
+            lc_rows_ = lc_debug_ ? n : 0;
+        };
+
+        if (!view_) {
+            const float* ph = head == 1 && lc_prompt_hb_valid_ ? lc_prompt_hb_ : nullptr;
+            one(rows - head, head, nullptr, nullptr, ph, lc_forced_rows_);
+            if (ph) lc_prompt_hb_valid_ = false;
+        } else {
+            for (int i = 0; i < view_->n; ++i) {
+                const int h = view_->head[i];
+                if (h <= 0) continue;
+                const model::BatchWindow::Seg& sg = view_->w.segs[(size_t) i];
+                bk::WindowSegs ws;
+                ws.n = 1;
+                ws.row0[1] = h;
+                std::vector<SegCaches> caches(g_.visits.size());
+                Session& ss = *static_cast<Session*>(view_->ss[i]);
+                for (size_t v = 0; v < g_.visits.size(); ++v) {
+                    const VisitCache& c = ss.vc_[(size_t) g_.visits[v].slot];
+                    caches[(size_t) g_.visits[v].slot] = {c.k, c.v, c.k_ring, c.v_ring, c.a_ring, c.m_ring};
+                }
+                const float* ph = h == 1 && ss.lc_prompt_hb_valid_ ? ss.lc_prompt_hb_ : nullptr;
+                one(sg.row0 + sg.rows - h, h, &ws, caches.data(), ph, view_->reqs[(size_t) i].forced_rows);
+                if (ph) ss.lc_prompt_hb_valid_ = false;
+            }
+        }
+        for (int c = 0; c < m_.cards(); ++c)
+            if (Lane& k = lane_[c]; k.stream)
+                cudaMemcpyAsync(k.x->pos_d_, k.x->pos_save_, (size_t) rows * 4, cudaMemcpyDeviceToDevice, k.stream);
+    }
+
+    void log_loopcd() {
+        const int n = std::min(lc_rows_, 4);
+        if (!lc_debug_ || n <= 0) return;
+        std::vector<float> s((size_t) n * 3);
+        if (basalt::core::device_copy(s.data(), loopcd_stats_, s.size() * 4, cudaMemcpyDeviceToHost) != cudaSuccess) return;
+        double cosine = 0, disagree = 0, omega = 0;
+        for (int i = 0; i < n; ++i) {
+            cosine += s[(size_t) i * 3];
+            disagree += s[(size_t) i * 3 + 1];
+            omega += s[(size_t) i * 3 + 2];
+        }
+        basalt::log::info("basalt inkling2", "loopcd: reference=%d rows=%d cosine=%.4f top1_disagree=%.3f omega=%.3f",
+                          lc_reference_, n, cosine / n, disagree / n, omega / n);
+        lc_rows_ = 0;
+    }
+
     void visits_and_head(int rows, int head, int64_t full_keys) {
         bk::PdlScope pdl(true);
         const int E = g_.n_embd;
@@ -2023,7 +2232,20 @@ private:
                     if (int t = dspark_.slot_of_visit(nx.visit); t >= 0 && nx.hid == s.out) tap = dspark_.tap(t);
                 }
                 tapped_in = tap != nullptr;
-                run_layer(v, kb(s.hid), blocks, s.n_blocks, msgs, rows, full_keys, kb(s.out), tap);
+                if (lc_reference_ == 1 && (lc_hidden_ || lc_ref_) && v.layer == g_.loop_end) {   // the first loop's rows are needed on every card
+                    const int from = m_.card_of(g_.loop_end - 1);
+                    for (int c = 0; c < m_.cards(); ++c)
+                        if (c != from && lane_[c].stream)
+                            loopcd_move(from, c, lane_[from].x->lc_hb_, lane_[c].x->lc_hb_, rows);
+                    if (m_.cards() > 1) cudaSetDevice(k.device);
+                }
+                if ((lc_hidden_ || lc_ref_) && v.layer == g_.loop_end) {
+                    const float* weak = lc_reference_ == 1 ? x.lc_hb_ : kb(Buf::BankOut);
+                    if (lc_hidden_) loopcd_hidden(weak, kb(Buf::I18), rows, E, lc_strength_, k.stream);
+                }
+                run_layer(v, kb(s.hid), blocks, s.n_blocks, msgs, rows, full_keys, kb(s.out), tap, nullptr, false);
+                if (lc_reference_ == 1 && (lc_hidden_ || lc_ref_) && v.layer == g_.loop_end - 1 && v.pass == 0)
+                    cudaMemcpyAsync(x.lc_hb_, kb(s.out), RE * 4, cudaMemcpyDeviceToDevice, k.stream);
             }
         }
         const bool tapped = dspark_.on();   // DSPARK HOOK: the drafter reads every row's final normed state
@@ -2067,6 +2289,7 @@ private:
         float* lg = blog_;                            // solo and batch both write into shared blog_
         bk::native_q8_planes_mmvq(m_.head(), (const uint8_t*) xq_[0] + (size_t) (rows - head - first) * q8_row, lg, E, g_.n_vocab, head,
                              stream_, g_.logit_softcap);
+        if (lc_ref_) loopcd_reference(rows, head, full_keys);
     }
 
     // Admission to the CPU experts' windows (CpuExperts::enter): held from before a call's first window until the sync

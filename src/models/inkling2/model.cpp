@@ -115,8 +115,8 @@ uint64_t pool_bytes(const Geometry& g, int64_t positions, bool fp8, bool int8, b
     return n;
 }
 
-uint64_t shared_bytes(const Geometry& g, bool drafter, bool head) {
-    return kSharedFixed + prompt_bytes(g, drafter) + (drafter ? dspark_tap_bytes(kBatchRows) + (32ull << 20) : 0) +   // PROMPT, DSPARK HOOKS
+uint64_t shared_bytes(const Geometry& g, bool drafter, bool head, bool loopcd_hb) {
+    return kSharedFixed + prompt_bytes(g, drafter, loopcd_hb) + (drafter ? dspark_tap_bytes(kBatchRows) + (32ull << 20) : 0) +   // PROMPT, DSPARK HOOKS
            (head ? kernels::sampler_wide_bytes((int) g.n_vocab) : 0);
 }
 
@@ -220,6 +220,11 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
     ldev_ = device_;
     fp8_ = req.kv == "fp8";
     nvfp4_ = req.kv == "nvfp4";
+    loopcd_.mode = req.loopcd == "hidden" ? LoopcdMode::Hidden : req.loopcd == "logits" ? LoopcdMode::Logits : LoopcdMode::Off;
+    loopcd_.reference = req.loopcd_reference == 2 ? 2 : 1;
+    loopcd_.strength = req.loopcd_strength;
+    loopcd_.adaptive = req.loopcd_adaptive && loopcd_.mode == LoopcdMode::Logits;
+    loopcd_.debug = req.loopcd_debug;
     const Geometry& g = pack_.geo;
     desc_.arch = "inkling2";
     desc_.n_layers = g.n_layers;
@@ -441,10 +446,11 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
         };
         // a position's bytes in card c's pool, granules aside
         const auto per_on = [&](int c) { return one_on(c, 2, 1) - one_on(c, 1, 1); };
-        const uint64_t shared = shared_bytes(g, dspark_ != nullptr, true);
+        const bool hb = loopcd_.active() && loopcd_.reference == 1;
+        const uint64_t shared = shared_bytes(g, dspark_ != nullptr, true, hb);
         // what card c keeps beside its pool: the sessions' own buffers, what they share and the spare
         const auto kept_on = [&](int c) {
-            return own_on(c) * (uint64_t) n_sess + (c == 0 ? shared + batch_graphs_bytes(n_sess) + spare : shared_bytes(g, false, false) + kCardSpare);
+            return own_on(c) * (uint64_t) n_sess + (c == 0 ? shared + batch_graphs_bytes(n_sess) + spare : shared_bytes(g, false, false, hb) + kCardSpare);
         };
         const auto size_pool = [&](int c, uint64_t free_b) -> model::Result {
             const uint64_t kept = kept_on(c);
@@ -783,8 +789,9 @@ model::SplitSpec InklingModel::split_spec(const model::GpuCards& c) const {
         s.layer.push_back((uint64_t) g.n_expert * kernels::native_expert_stride(el.gu_type, el.blob_bytes) + dense + (uint64_t) visits[(size_t) l] * kv);
     }
     const uint64_t slot_rest = session_bytes(g, want, fp8, int8, nvfp4, g.n_layers, 1);   // a slot's own beyond its caches (no layer on card 1)
-    s.fixed = {kCardSpare + shared_bytes(g, req.spec >= 2, true) + batch_graphs_bytes(n_sess) + slot_rest * n_sess + (req.spec >= 2 ? 1000ull << 20 : 0),
-               kCardSpare + shared_bytes(g, false, false) + slot_rest * n_sess};
+    const bool hb = req.loopcd != "off" && req.loopcd_reference == 1;
+    s.fixed = {kCardSpare + shared_bytes(g, req.spec >= 2, true, hb) + batch_graphs_bytes(n_sess) + slot_rest * n_sess + (req.spec >= 2 ? 1000ull << 20 : 0),
+               kCardSpare + shared_bytes(g, false, false, hb) + slot_rest * n_sess};
     for (const model::GpuCards::Card& card : c.cards) {
         cudaSetDevice(card.device);
         size_t free_b = 0, total_b = 0;
@@ -840,7 +847,7 @@ model::PeerSpec InklingModel::peer_spec() const {
     model::PeerSpec s;
     s.deal = model::PeerDeal::Experts;
     for (const auto& [l, e] : spill_order_) s.unit.push_back((layers_[(size_t) l].expert_stride + 255) / 256 * 256);
-    s.reserve = prompt_bytes(pack_.geo) + kPeerSpare;
+    s.reserve = prompt_bytes(pack_.geo, false, loopcd_.active() && loopcd_.reference == 1) + kPeerSpare;
     return s;
 }
 

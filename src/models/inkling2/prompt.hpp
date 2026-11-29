@@ -36,6 +36,8 @@ public:
     virtual model::Result read_rows(const float* rows, int n, int64_t pos, int32_t pad, std::vector<int32_t>& hist,
                                     const std::vector<VisitCache>& caches, DsparkHook& dspark, void* stream,
                                     const Prepare& prepare) = 0;
+    /// Copies the last read chunk's kept first-loop rows to `dst`, ending at the row the next token follows.
+    virtual void loopcd_hb(float* dst, int rows, void* stream) = 0;
 };
 
 /// The prompt path every session of the model shares (one read at a time; each read syncs before it returns), set up on
@@ -43,7 +45,8 @@ public:
 /// chunk fills the tap (up to kPromptChunk rows) and commits its rows' context, as a decode window does.
 std::unique_ptr<PromptRunner> make_prompt(InklingModel& m, void* stream, std::string& err);
 
-/// The device bytes of the prompt path (one for every session, including its loaned DSpark prompt tap when `drafter` is on).
-uint64_t prompt_bytes(const Geometry& g, bool drafter = false);
+/// The device bytes of the prompt path (one for every session, including its loaned DSpark prompt tap when `drafter`
+/// is on and the kept first-loop rows when `loopcd_hb` is on).
+uint64_t prompt_bytes(const Geometry& g, bool drafter = false, bool loopcd_hb = false);
 
 }  // namespace basalt::models::inkling2

@@ -442,6 +442,11 @@ int run_session_model(basalt::program::CommonOptions& o, const basalt::model::Mo
         lreq.draft_experts = o.draft_experts;
         lreq.diag_tier_frozen = o.diag_tier_frozen;
         lreq.kv = o.kv;
+        lreq.loopcd = o.loopcd;
+        lreq.loopcd_reference = o.loopcd_reference;
+        lreq.loopcd_strength = o.loopcd_strength;
+        lreq.loopcd_adaptive = o.loopcd_adaptive;
+        lreq.loopcd_debug = o.loopcd_debug;
         lreq.ple_io = o.ple_io;
         lreq.rope = o.rope;
         lreq.route = o.route;

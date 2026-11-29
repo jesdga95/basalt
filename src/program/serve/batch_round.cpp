@@ -53,6 +53,7 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
         w.d.n_tokens = w.T;
         w.d.pos = sl.p;
         w.d.next_token = &w.out[(size_t) w.T - 1];
+        w.d.forced_rows = true;
         return;
     }
     const int own_limit = s.window_limit(sl.p);

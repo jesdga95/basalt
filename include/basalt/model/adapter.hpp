@@ -105,6 +105,11 @@ struct LoadRequest {
     int draft_experts = 32;           ///< the drafter's routed experts each stage keeps (0: all)
     bool diag_tier_frozen = false;    ///< diagnostic: the VRAM tier keeps what it holds, no bus copy and no promotion
     std::string kv;                   ///< --kv: the KV storage as the model names it, checked by its flags (empty: default)
+    std::string loopcd = "off";      ///< --loopcd: off, hidden or logits (the models with a loop block)
+    int loopcd_reference = 1;         ///< --loopcd-reference: 1 = first loop, 2 = second loop
+    float loopcd_strength = 0.3f;     ///< --loopcd-strength: the contrast coefficient
+    bool loopcd_adaptive = false;     ///< --loopcd-adaptive: scale the coefficient by the top-2 margin
+    bool loopcd_debug = false;        ///< --loopcd-debug: log the reference/final logit comparison
     std::string ple_io = "direct";    ///< --ple-io: n-gram table read mode ("direct" or "ram")
     RopeFlags rope;                   ///< the rope scaling flags, for a model that takes them (rope_flags.hpp)
     RouteFlags route;                 ///< the lossy routing flags, for a model that takes them (route_flags.hpp)
@@ -128,6 +133,8 @@ struct DecodeRequest {
     /// Rows 1 .. n_tokens-1 are the drafts the session's own drafter left last (draft_end), in order. A sampled window may
     /// then keep each by the drafter's proposal (speculative sampling) instead of comparing it with its own draw.
     bool drawn_drafts = false;
+    /// The rows are prompt tokens read into the conversation (forced), not generated or drafted rows.
+    bool forced_rows = false;
 };
 
 struct PrefillRequest {

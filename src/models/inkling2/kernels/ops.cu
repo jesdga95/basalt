@@ -605,6 +605,185 @@ __global__ void softcap_kernel(float* __restrict__ x, int n, int64_t ld, float c
     }
 }
 
+// ---- LoopCD ----------------------------------------------------------------------------------------------------------
+
+__global__ void loopcd_hidden_kernel(const float* __restrict__ weak, float* __restrict__ strong, int n, float omega) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x)
+        strong[i] = fmaf(omega, strong[i] - weak[i], strong[i]);
+}
+
+__global__ void loopcd_cache_copy_kernel(LoopcdCache c, const int32_t* __restrict__ pos, void* __restrict__ scratch,
+                                         bool save, int rows) {
+    const int r = blockIdx.x;
+    if (r >= rows) return;
+    const int p = pos[r];
+    const int cell = c.ring ? (int) ((int64_t) p % c.cap) : p;
+    const int rb = c.row_bytes;
+    const int kv_floats = kKvHeads * kHeadDim;
+    const size_t cell_bytes = (size_t) kKvHeads * rb;
+    char* s = (char*) scratch + (size_t) r * (2 * cell_bytes + 2 * (kv_floats + kWidth) * sizeof(float));
+    char* sk = s;
+    char* sv = sk + cell_bytes;
+    float* srk = (float*) (sv + cell_bytes);
+    float* srv = srk + kv_floats;
+    float* sra = srv + kv_floats;
+    float* srm = sra + kWidth;
+    uint8_t* ck = c.k + (size_t) cell * cell_bytes;
+    uint8_t* cv = c.v + (size_t) cell * cell_bytes;
+    const int slot = p % kConvRing;
+    float* kr = c.k_ring + (size_t) slot * kv_floats;
+    float* vr = c.v_ring + (size_t) slot * kv_floats;
+    float* ar = c.a_ring + (size_t) slot * kWidth;
+    float* mr = c.m_ring + (size_t) slot * kWidth;
+    for (size_t i = threadIdx.x; i < cell_bytes / 16; i += blockDim.x) {
+        const size_t off = i * 16;
+        uint4 v;
+        if (save) {
+            v = *reinterpret_cast<const uint4*>(ck + off);
+            *reinterpret_cast<uint4*>(sk + off) = v;
+            v = *reinterpret_cast<const uint4*>(cv + off);
+            *reinterpret_cast<uint4*>(sv + off) = v;
+        } else {
+            v = *reinterpret_cast<const uint4*>(sk + off);
+            *reinterpret_cast<uint4*>(ck + off) = v;
+            v = *reinterpret_cast<const uint4*>(sv + off);
+            *reinterpret_cast<uint4*>(cv + off) = v;
+        }
+    }
+    // A visit without a ring leaves its scratch words untouched.
+    if (kr && vr)
+        for (int i = threadIdx.x; i < kv_floats; i += blockDim.x) {
+            if (save) {
+                srk[i] = kr[i];
+                srv[i] = vr[i];
+            } else {
+                kr[i] = srk[i];
+                vr[i] = srv[i];
+            }
+        }
+    if (ar && mr)
+        for (int i = threadIdx.x; i < kWidth; i += blockDim.x) {
+            if (save) {
+                sra[i] = ar[i];
+                srm[i] = mr[i];
+            } else {
+                ar[i] = sra[i];
+                mr[i] = srm[i];
+            }
+        }
+}
+
+struct Top2 {
+    float v1, v2;
+    int i1, i2;
+};
+struct Best {
+    float v;
+    int i;
+};
+
+__device__ __forceinline__ Top2 top2_merge(const Top2& a, const Top2& b) {
+    Top2 o = {-INFINITY, -INFINITY, -1, -1};
+    const float v[4] = {a.v1, a.v2, b.v1, b.v2};
+    const int ix[4] = {a.i1, a.i2, b.i1, b.i2};
+    for (int k = 0; k < 4; ++k) {
+        if (v[k] > o.v1) { o.v2 = o.v1; o.i2 = o.i1; o.v1 = v[k]; o.i1 = ix[k]; }
+        else if (v[k] > o.v2 && ix[k] != o.i1) { o.v2 = v[k]; o.i2 = ix[k]; }
+    }
+    return o;
+}
+
+__device__ __forceinline__ Best best_merge(const Best& a, const Best& b) { return a.v >= b.v ? a : b; }
+
+__global__ void loopcd_combine_kernel(LoopcdCombine c) {
+    const int r = blockIdx.x;
+    if (r >= c.rows) return;
+    const float* z = c.strong + (size_t) r * c.n;
+    const float* zb = c.weak + (size_t) r * c.n;
+    const int lane = threadIdx.x & 31, wid = threadIdx.x >> 5, warps = blockDim.x >> 5;
+    __shared__ Top2 sh_t[8];
+    __shared__ Best sh_b[8], sh_wb[8];
+    __shared__ float sh_stat[8][3];
+    Top2 t = {-INFINITY, -INFINITY, -1, -1};
+    Best b = {-INFINITY, -1}, wb = {-INFINITY, -1};
+    float dot = 0.f, nz = 0.f, nw = 0.f;
+    for (int i = threadIdx.x; i < c.n; i += blockDim.x) {
+        const float x = z[i], y = zb[i];
+        if (x > t.v1) { t.v2 = t.v1; t.i2 = t.i1; t.v1 = x; t.i1 = i; }
+        else if (x > t.v2) { t.v2 = x; t.i2 = i; }
+        b = best_merge(b, Best{x, i});
+        wb = best_merge(wb, Best{y, i});
+        if (c.debug) { dot = fmaf(x, y, dot); nz = fmaf(x, x, nz); }
+        nw = fmaf(y, y, nw);
+    }
+    for (int m = 16; m; m >>= 1) {
+        Top2 o = {__shfl_xor_sync(0xffffffffu, t.v1, m), __shfl_xor_sync(0xffffffffu, t.v2, m),
+                      __shfl_xor_sync(0xffffffffu, t.i1, m), __shfl_xor_sync(0xffffffffu, t.i2, m)};
+            t = top2_merge(t, o);
+            b = best_merge(b, Best{__shfl_xor_sync(0xffffffffu, b.v, m), __shfl_xor_sync(0xffffffffu, b.i, m)});
+            wb = best_merge(wb, Best{__shfl_xor_sync(0xffffffffu, wb.v, m), __shfl_xor_sync(0xffffffffu, wb.i, m)});
+            if (c.debug) {
+                dot += __shfl_xor_sync(0xffffffffu, dot, m);
+                nz += __shfl_xor_sync(0xffffffffu, nz, m);
+            }
+            nw += __shfl_xor_sync(0xffffffffu, nw, m);
+        }
+        if (lane == 0) { sh_t[wid] = t; sh_b[wid] = b; sh_wb[wid] = wb; sh_stat[wid][0] = dot; sh_stat[wid][1] = nz; sh_stat[wid][2] = nw; }
+        __syncthreads();
+        if (wid == 0) {
+            Top2 tt = lane < warps ? sh_t[lane] : Top2{-INFINITY, -INFINITY, -1, -1};
+            Best bb = lane < warps ? sh_b[lane] : Best{-INFINITY, -1};
+            Best ww = lane < warps ? sh_wb[lane] : Best{-INFINITY, -1};
+            float d = lane < warps ? sh_stat[lane][0] : 0.f;
+            float a = lane < warps ? sh_stat[lane][1] : 0.f;
+            float e = lane < warps ? sh_stat[lane][2] : 0.f;
+            for (int m = 16; m; m >>= 1) {
+                Top2 o = {__shfl_xor_sync(0xffffffffu, tt.v1, m), __shfl_xor_sync(0xffffffffu, tt.v2, m),
+                          __shfl_xor_sync(0xffffffffu, tt.i1, m), __shfl_xor_sync(0xffffffffu, tt.i2, m)};
+                tt = top2_merge(tt, o);
+                bb = best_merge(bb, Best{__shfl_xor_sync(0xffffffffu, bb.v, m), __shfl_xor_sync(0xffffffffu, bb.i, m)});
+                ww = best_merge(ww, Best{__shfl_xor_sync(0xffffffffu, ww.v, m), __shfl_xor_sync(0xffffffffu, ww.i, m)});
+                d += __shfl_xor_sync(0xffffffffu, d, m);
+                a += __shfl_xor_sync(0xffffffffu, a, m);
+                e += __shfl_xor_sync(0xffffffffu, e, m);
+            }
+            if (lane == 0) {
+                sh_t[0] = tt; sh_b[0] = bb; sh_wb[0] = ww;
+                sh_stat[0][0] = d; sh_stat[0][1] = a; sh_stat[0][2] = e;
+            }
+        }
+        __syncthreads();
+    t = sh_t[0]; b = sh_b[0]; wb = sh_wb[0];
+    dot = sh_stat[0][0]; nz = sh_stat[0][1]; nw = sh_stat[0][2];
+    float omega = c.strength;
+    if (c.adaptive) {
+        float sum = 0.f;
+        for (int i = threadIdx.x; i < c.n; i += blockDim.x) sum += __expf(z[i] - t.v1);
+        sum = warp_sum(sum);
+        if (lane == 0) sh_stat[wid][0] = sum;
+        __syncthreads();
+        if (wid == 0) {
+            sum = lane < warps ? sh_stat[lane][0] : 0.f;
+            for (int m = 16; m; m >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, m);
+            if (lane == 0) sh_stat[0][0] = sum;
+        }
+        __syncthreads();
+        const float div = fmaxf(sh_stat[0][0], 1.f);
+        const float p1 = 1.f / div, p2 = __expf(t.v2 - t.v1) / div;
+        omega = c.strength * fminf(1.f, fmaxf(0.f, 1.f - (p1 - p2)));
+    }
+    if (!c.valid || !(nw > 0.f)) omega = 0.f;   // an absent reference leaves the strong logits alone
+    float* out = c.strong + (size_t) r * c.n;
+    for (int i = threadIdx.x; i < c.n; i += blockDim.x) out[i] = fmaf(omega, z[i] - zb[i], z[i]);
+    if (c.debug && c.stats && r < 4) {   // a few rows are enough for the per-request line
+        const float den = sqrtf(fmaxf(nz * nw, 1e-20f));
+        float* s = c.stats + (size_t) r * 3;
+        s[0] = fminf(1.f, fmaxf(-1.f, dot / den));
+        s[1] = b.i == wb.i ? 0.f : 1.f;
+        s[2] = omega;
+    }
+}
+
 }  // namespace
 
 void attnres_mix(const MixStates& st, const float* queries, int n_q, int rows, float eps, float* out, int64_t out_stride,
@@ -1004,6 +1183,29 @@ void softcap(float* x, int rows, int n, int64_t ld, float cap, void* stream) {
     if (rows <= 0 || n <= 0 || cap <= 0.f) return;
     bk::launch_pdl(softcap_kernel, dim3(256, (unsigned) rows), dim3(256), 0, (cudaStream_t) stream, x, n, ld, cap);
     check("softcap");
+}
+
+void loopcd_hidden(const float* weak, float* strong, int rows, int width, float omega, void* stream) {
+    const int n = rows * width;
+    if (n <= 0) return;
+    loopcd_hidden_kernel<<<(n + 255) / 256, 256, 0, (cudaStream_t) stream>>>(weak, strong, n, omega);
+    check("loopcd_hidden");
+}
+
+size_t loopcd_cache_scratch_bytes(int rows, int row_bytes) {
+    return (size_t) rows * (2 * (size_t) kKvHeads * row_bytes + 2 * (kKvHeads * kHeadDim + kWidth) * sizeof(float));
+}
+
+void loopcd_cache_copy(const LoopcdCache& c, const int32_t* pos, int rows, void* scratch, bool save, void* stream) {
+    if (rows <= 0) return;
+    loopcd_cache_copy_kernel<<<rows, 256, 0, (cudaStream_t) stream>>>(c, pos, scratch, save, rows);
+    check("loopcd_cache_copy");
+}
+
+void loopcd_combine(const LoopcdCombine& c, void* stream) {
+    if (c.rows <= 0 || c.n <= 0) return;
+    loopcd_combine_kernel<<<c.rows, 256, 0, (cudaStream_t) stream>>>(c);
+    check("loopcd_combine");
 }
 
 }  // namespace basalt::models::inkling2

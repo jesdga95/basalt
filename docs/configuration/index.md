@@ -101,6 +101,16 @@ Command line `--name`; the Where column says which config block takes it.
 | `rope-freq-base`, `rope-freq-scale` | engine | number | 0 (model's own) | Flash-Next and Qwen3.8-27B. Raw RoPE values. Leave at 0 unless you know them. |
 | `yarn-orig-ctx`, `yarn-ext-factor`, `yarn-attn-factor`, `yarn-beta-fast`, `yarn-beta-slow` | engine | number | 0 (the model's 262144), auto, 1, 32, 1 | Flash-Next and Qwen3.8-27B. YaRN parameters, as in llama.cpp. |
 
+## LoopCD (Inkling-2-Mini only)
+
+| Setting | Where | Type, values | Default | What it does |
+| --- | --- | --- | --- | --- |
+| `loopcd` | engine | `off`, `hidden`, `logits` | `off` | Contrast the first loop's core state with the final one. `off` keeps the forward bit-identical and allocates no extra buffers. `hidden` extrapolates the state before the coda in the existing window pass; `logits` extrapolates the logits after an extra coda and head pass on the first loop's state. Both change the sampled distribution. |
+| `loopcd-reference` | engine | `1`, `2` | `1` | Which recurrent state is the weak reference: `1` is the first loop's end state (the paper's choice), `2` is the second loop's end state. The first is kept in its own row buffer before the second loop overwrites the shared bank. |
+| `loopcd-strength` | engine | number >= 0 | `0.3` | The contrast coefficient omega. Generation gains are confined to a narrow band; large values degrade output sharply. |
+| `loopcd-adaptive` | engine | switch | off | With `logits`: scale omega by one minus the unguided top-2 probability margin, capped by `loopcd-strength`. Refused with the other modes. |
+| `loopcd-debug` | engine | switch | off | Log each request's mean cosine and top-1 disagreement between the first loop's and the final logits. Refused with `off`. |
+
 ## Expert cache and memory
 
 | Setting | Where | Type, values | Default | What it does |

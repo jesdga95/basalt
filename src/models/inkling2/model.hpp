@@ -26,6 +26,18 @@
 
 namespace basalt::models::inkling2 {
 
+/// Where the first loop's core state is contrasted with the final one (off keeps the forward untouched).
+enum class LoopcdMode : uint8_t { Off, Hidden, Logits };
+
+struct LoopcdOptions {
+    LoopcdMode mode = LoopcdMode::Off;
+    int reference = 1;          ///< 1: the first loop's end state; 2: the second loop's
+    float strength = 0.3f;      ///< omega
+    bool adaptive = false;      ///< logits only: omega = strength * (1 - top-2 probability margin)
+    bool debug = false;         ///< log the reference/final logits' cosine and top-1 disagreement
+    bool active() const { return mode != LoopcdMode::Off && (strength > 0.f || debug); }
+};
+
 constexpr int64_t kDefaultContext = 8192;
 
 /// The four loop controllers of a core layer: the query, key, value and MLP inputs' messages.
@@ -94,6 +106,7 @@ public:
     int sessions() const { return flags_.sessions > 0 ? flags_.sessions : 1; }
     const model::LoadRequest& flags() const { return flags_; }
     bool cache_fp8() const { return fp8_; }
+    const LoopcdOptions& loopcd() const { return loopcd_; }
     /// Card `card`'s KV pool: the full visits' cells of every session on it (the drafter's full layers on the main card).
     core::KvPool& kv_pool(int card) { return kv_pool_[card]; }
     const core::KvPool& kv_pool(int card) const { return kv_pool_[card]; }
@@ -274,6 +287,7 @@ private:
     int device_ = 0, fd_ = -1;
     int ldev_ = 0;                           ///< the card the weights being planned load to
     bool fp8_ = false, int8_ = false, nvfp4_ = false;
+    LoopcdOptions loopcd_;
     int64_t ctx_ = kDefaultContext;
     core::KvPool kv_pool_[2];
     mutable ImageEncoder vis_;   // [vision]
@@ -376,6 +390,6 @@ uint64_t session_bytes(const Geometry& g, int64_t context, bool fp8, bool int8, 
 uint64_t pool_bytes(const Geometry& g, int64_t positions, bool fp8, bool int8, bool nvfp4, uint64_t gran, int cut = 0, int card = 0);
 /// The device bytes every session shares once on a card: the forward's scratch, the prompt path, the drafter's tap (the
 /// first card's) and, on the card that draws (`head`), the sampler's list for a request without a top-k limit.
-uint64_t shared_bytes(const Geometry& g, bool drafter, bool head);
+uint64_t shared_bytes(const Geometry& g, bool drafter, bool head, bool loopcd_hb);
 
 }  // namespace basalt::models::inkling2
