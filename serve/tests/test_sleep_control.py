@@ -1,0 +1,244 @@
+"""External GPU ownership: explicit sleep/wake, admission, and failures (no GPU needed)."""
+import http.client
+import json
+import socket
+import threading
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from serve.engine.errors import EngineDied, GpuBusy
+from serve.frontend import ChatTemplate
+from serve.handler import serve
+from serve.router import Router
+from serve.service import Service
+from serve.tests.test_sleep import SleepyEngine
+from serve.util.text import ByteTokenizer
+
+
+class ControlledEngine(SleepyEngine):
+    def __init__(self, tok):
+        super().__init__(tok)
+        self.up, self.discards, self.starts = True, 0, 0
+
+    def alive(self):
+        return self.up
+
+    def discard(self):
+        self.discards += 1
+        self.up, self.asleep = False, False
+
+    def restart(self, tries=3):
+        self.starts += 1
+        self.up, self.unloaded = True, False
+
+
+class SleepControl(unittest.TestCase):
+    def setUp(self):
+        tok = ByteTokenizer()
+        self.engine = ControlledEngine(tok)
+        self.svc = Service(self.engine, tok, ChatTemplate.from_file(
+            Path(__file__).resolve().parents[1] / "chat_template.jinja"))
+        self.ram = mock.patch.object(self.svc, "_sleep_fits", return_value=None)
+        self.ram.start()
+        self.router = Router([self.svc])
+        self.httpd = serve(self.router, port=0)
+
+    def tearDown(self):
+        self.router.stop()
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.ram.stop()
+
+    def post(self, path, body=b"{}", **headers):
+        conn = http.client.HTTPConnection("127.0.0.1", self.httpd.server_address[1], timeout=5)
+        try:
+            conn.request("POST", path, body=body, headers={"Content-Type": "application/json", **headers})
+            response = conn.getresponse()
+            return response.status, json.loads(response.read())
+        finally:
+            conn.close()
+
+    def test_idempotence_and_explicit_wake(self):
+        for _ in range(2):
+            self.assertEqual(self.post("/sleep"), (200, {"status": "asleep"}))
+        self.assertEqual((self.engine.sleeps, self.engine.wakes), (1, 0))
+        self.assertTrue(self.svc.v1_status()["external_sleep"])
+        self.assertFalse(self.svc.v1_status()["auto_load"])
+        self.assertEqual(self.post("/load")[0], 503)
+        self.assertEqual(self.post("/v1/chat/completions", json.dumps({
+            "messages": [{"role": "user", "content": "hi"}], "max_tokens": 8}).encode())[0], 503)
+        self.assertEqual(self.engine.wakes, 0)
+        for _ in range(2):
+            self.assertEqual(self.post("/wake"), (200, {"status": "awake"}))
+        self.assertEqual((self.engine.sleeps, self.engine.wakes), (1, 1))
+        self.assertFalse(self.svc.external_sleep)
+
+    def test_busy_does_not_sleep_or_hold_ownership(self):
+        turn = self.router.join(self.svc)
+        try:
+            self.assertEqual(self.post("/sleep"), (409, {"status": "busy"}))
+            self.assertEqual(self.engine.sleeps, 0)
+            self.assertIsNone(self.router.external_sleep)
+        finally:
+            self.router.leave(turn)
+
+    def test_sleep_checks_service_queue_and_control_lock(self):
+        self.svc.status["queued"] = 1
+        self.assertEqual(self.post("/sleep")[0], 409)
+        self.svc.status["queued"] = 0
+        self.engine.batch, self.engine.ctl = 1, threading.Lock()
+        self.engine.ctl.acquire()
+        try:
+            self.assertEqual(self.post("/sleep")[0], 409)
+        finally:
+            self.engine.ctl.release()
+        self.assertEqual(self.engine.sleeps, 0)
+
+    def test_ram_unsupported_and_dead_engine_are_not_success(self):
+        with mock.patch.object(self.svc, "_sleep_fits", return_value="RAM too low"):
+            self.assertEqual(self.post("/sleep"), (503, {"status": "no ram"}))
+        with mock.patch.object(self.engine, "can_sleep", return_value=False):
+            self.assertEqual(self.post("/sleep"), (501, {"status": "unsupported"}))
+        self.engine.up = False
+        self.assertEqual(self.post("/sleep"), (503, {"status": "not loaded"}))
+        self.assertIsNone(self.router.external_sleep)
+
+    def test_failed_wake_keeps_automatic_admission_blocked(self):
+        self.post("/sleep")
+        self.engine.parked = {0: 30000}
+        self.svc.WAKE_VRAM_WAIT_S = 0
+        with mock.patch("serve.service.vram.free_mib", return_value=100), \
+                mock.patch("serve.service.vram.holders", return_value="another process"):
+            self.assertEqual(self.post("/wake")[0], 503)
+        self.assertTrue(self.engine.asleep)
+        self.assertTrue(self.svc.external_sleep)
+        self.assertEqual(self.post("/load")[0], 503)
+        self.assertEqual(self.engine.wakes, 0)
+        with mock.patch("serve.service.vram.free_mib", return_value=40000):
+            self.assertEqual(self.post("/wake")[0], 200)
+
+    def test_failed_sleep_does_not_report_release(self):
+        with mock.patch.object(self.engine, "sleep", side_effect=EngineDied("checkpoint failed")):
+            self.assertEqual(self.post("/sleep")[0], 503)
+        self.assertIsNone(self.router.external_sleep)
+        self.assertFalse(self.svc.external_sleep)
+
+    def test_sidecar_is_released_and_failure_stays_latched(self):
+        self.svc.vision = mock.Mock()
+        self.svc.vision.unload.side_effect = EngineDied("encoder would not stop")
+        self.assertEqual(self.post("/sleep")[0], 503)
+        self.assertTrue(self.svc.external_sleep)
+        self.assertIs(self.router.external_sleep, self.svc)
+        self.assertEqual(self.post("/load")[0], 503)
+
+    def test_unload_and_shutdown_never_restore_external_gpu_state(self):
+        self.post("/sleep")
+        self.assertEqual(self.post("/unload")[0], 200)
+        self.assertEqual(self.engine.discards, 1)
+        self.assertEqual(self.engine.wakes, 0)
+        self.assertEqual(self.post("/load")[0], 503)
+        self.assertEqual(self.post("/wake")[0], 200)
+        self.assertEqual(self.engine.starts, 1)
+        self.post("/sleep")
+        self.router.stop()
+        self.assertEqual(self.engine.discards, 2)
+        self.assertEqual(self.engine.wakes, 0)
+
+    def test_controls_require_auth_and_safe_json_origin(self):
+        for path in ("/sleep", "/wake"):
+            self.assertEqual(self.post(path, **{"Origin": "https://foreign.invalid"})[0], 403)
+            self.assertEqual(self.post(path, **{"Content-Type": "text/plain"})[0], 415)
+            self.assertEqual(self.post(path, b"[]")[0], 400)
+            self.assertEqual(self.post(path, b"{bad")[0], 400)
+            self.assertEqual(self.post(path, b'{"model":"other"}')[0], 400)
+            self.assertEqual(self.post(path, b" " * (65536 + 1))[0], 413)
+        self.svc.api_key = "test-key"
+        for path in ("/sleep", "/wake"):
+            self.assertEqual(self.post(path)[0], 401)
+            self.assertEqual(self.post(path, Authorization="Bearer test-key")[0], 200)
+
+    def test_new_turn_during_checkpoint_is_refused_and_cannot_wake(self):
+        started, release = threading.Event(), threading.Event()
+        old_sleep = self.engine.sleep
+        def delayed(**kwargs):
+            started.set()
+            self.assertTrue(release.wait(5))
+            return old_sleep(**kwargs)
+        result = []
+        with mock.patch.object(self.engine, "sleep", side_effect=delayed):
+            worker = threading.Thread(target=lambda: result.append(self.post("/sleep")))
+            worker.start()
+            try:
+                self.assertTrue(started.wait(5))
+                turn = self.router.join(self.svc)
+                with self.assertRaises(GpuBusy):
+                    self.router.wait(turn, 0)
+                self.router.leave(turn)
+                self.assertEqual(self.post("/wake")[0], 409)
+            finally:
+                release.set()
+                worker.join(5)
+        self.assertEqual(result, [(200, {"status": "asleep"})])
+        self.assertEqual(self.engine.wakes, 0)
+
+    def test_a_disconnected_controller_does_not_abandon_the_transition(self):
+        for path, method in (("/sleep", "sleep"), ("/wake", "wake")):
+            started, release, done = threading.Event(), threading.Event(), threading.Event()
+            original = getattr(self.engine, method)
+            def delayed(**kwargs):
+                started.set()
+                self.assertTrue(release.wait(5))
+                try:
+                    return original(**kwargs)
+                finally:
+                    done.set()
+            with mock.patch.object(self.engine, method, side_effect=delayed):
+                client = socket.create_connection(self.httpd.server_address, timeout=5)
+                client.sendall((f"POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                                "Content-Type: application/json\r\nContent-Length: 2\r\n\r\n{}").encode())
+                try:
+                    self.assertTrue(started.wait(5))
+                    client.close()
+                finally:
+                    release.set()
+                self.assertTrue(done.wait(5))
+                with self.router.cv:
+                    self.assertTrue(self.router.cv.wait_for(lambda: not self.router._sleep_control, timeout=5))
+            self.assertEqual(self.svc.external_sleep, path == "/sleep")
+            self.assertEqual(self.post(path)[0], 200)     # the lost response is safely retried
+
+    def test_failed_restore_and_reload_leave_the_hold_in_place(self):
+        self.post("/sleep")
+        def failed_restore(**kwargs):
+            self.engine.asleep, self.engine.up = False, False
+            raise EngineDied("driver restore failed")
+        with mock.patch.object(self.engine, "wake", side_effect=failed_restore), \
+                mock.patch.object(self.engine, "restart", side_effect=EngineDied("reload failed")):
+            self.assertEqual(self.post("/wake")[0], 503)
+        self.assertTrue(self.svc.external_sleep)
+        self.assertIs(self.router.external_sleep, self.svc)
+        self.assertEqual(self.post("/load")[0], 503)
+        self.assertEqual(self.post("/wake")[0], 200)
+
+    def test_other_models_cannot_swap_while_external_owner_holds_gpu(self):
+        self.router.services.append(mock.Mock())
+        self.post("/sleep")
+        other = self.router.services[1]
+        turn = self.router.join(other)
+        with self.assertRaises(GpuBusy):
+            self.router.wait(turn, 0)
+        self.router.leave(turn)
+        with self.assertRaises(GpuBusy):
+            self.router.preload(other)
+        self.assertEqual(self.router.swaps, 0)
+        self.router.current = None
+        self.assertIs(self.router.shown(), self.svc)
+        self.assertEqual(self.post("/wake")[0], 200)
+        self.router.current = None
+        self.assertEqual(self.post("/wake"), (503, {"status": "not loaded"}))
+        self.router.services.pop()
+
+
+if __name__ == "__main__":
+    unittest.main()

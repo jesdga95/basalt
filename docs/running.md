@@ -136,6 +136,25 @@ free RAM with 8 GiB to spare. `--idle-unload` ends the process instead.
 
 With several models, [`--model-cache-mib`](configuration/models.md#parking-models-in-ram) keeps a model the router switches away from asleep in RAM in the same way, so its next turn wakes it instead of loading it.
 
+### External GPU ownership: `POST /sleep` and `POST /wake`
+
+Send an empty JSON object (`{}`), with `Content-Type: application/json` and the configured API key. These controls use
+same-origin/trusted-origin checks as `/load`. `/sleep` checkpoints the current model through the same Linux driver
+suspend path as idle sleep and stops its vision sidecar. `200 {"status": "asleep"}` confirms that both have released
+their VRAM. Its process, RAM and conversations remain. Repeated sleep/wake calls are idempotent.
+
+After explicit sleep, inference, automatic model swaps and `/load` return `503` until `/wake` succeeds. Idle sleep alone
+continues to wake on the next request. An external GPU owner must wait for sleep's `200` before taking the cards and
+release the cards before waking. `/wake` restores the model, its expert cache and its sidecar before replying
+`200 {"status": "awake"}`. It can reload if the process ended; a failed wake retains the external ownership hold.
+With several configured models the hold covers the router, and wake returns to the model that was explicitly slept.
+
+`409 {"status": "busy"}` means a request or transition is in progress; retry after it finishes. `501` means suspend
+is unsupported; `503` means insufficient RAM, an unloaded model, or an engine operation failure. Neither confirms
+release. A lost HTTP response leaves ownership uncertain: retry the same control before using the cards. `/v1/status` reports `external_sleep` and disables `auto_load` while held. Unload, idle unload and
+shutdown discard an externally suspended process without restoring its GPU state; after unload only an explicit
+wake permits loading it again. These routes run no external commands.
+
 ## Lending VRAM: `POST /v1/vram`
 
 With `--vram-elastic`, `POST /v1/vram` with `{"reserve_mib": N}` resizes the expert cache to keep N MiB free (`null`: the start's reserve).

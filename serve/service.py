@@ -171,6 +171,7 @@ class Service:
         # GPU sharing, all off by default: idle unload seconds, min free VRAM to load, a command run before loading
         self.idle_unload_s = 0
         self.idle_sleep_s = 0
+        self.external_sleep = False                     # only an explicit wake may take the GPU back
         self.min_free_vram_mib = 0
         self.before_load = None
         self.vram_reserve = None                         # last POST /v1/vram reserve (None: the start's)
@@ -328,6 +329,8 @@ class Service:
 
     def ensure_loaded(self):
         """Start the engine if it is not running, after the before_load hook and VRAM check. Caller holds fifo."""
+        if self.external_sleep:
+            raise GpuBusy("the model was put to sleep externally; POST /wake before using it")
         if self.boot_error is not None:
             raise EngineStartError(str(self.boot_error), self.boot_error.log)
         if self.loaded() and not self._vision_down() and getattr(self.engine, "asleep", False) is not True:
@@ -573,7 +576,7 @@ class Service:
         """Start the engine if unloaded (POST /load and every generation request); may raise GpuBusy."""
         # keeps the idle thread from unloading before this request starts
         self.last_request_at = time.time()
-        if self.loaded() and not self._vision_down() and getattr(self.engine, "asleep", False) is not True:
+        if not self.external_sleep and self.loaded() and not self._vision_down() and getattr(self.engine, "asleep", False) is not True:
             return
         with self.fifo:
             self.ensure_loaded()
@@ -678,9 +681,9 @@ class Service:
     sleep_refused_at = None                              # the request an idle sleep was last refused after
     SLEEP_RAM_MARGIN_MIB = 8192                          # RAM left free once the GPU state is in host memory
 
-    def sleep(self, idle_for: float | None = None, fits=None) -> str:
+    def sleep(self, idle_for: float | None = None, fits=None, external: bool = False) -> str:
         """Put the engine to sleep between requests: its VRAM released, its process and RAM state kept, the next
-        request wakes it. `fits()` replaces the RAM check (it says why the state may not be held, None if it may).
+        request wakes it unless `external` holds it until POST /wake. `fits()` replaces the RAM check (it says why the state may not be held, None if it may).
         "asleep", "not loaded", "busy", "no ram" or "unsupported"."""
         if not hasattr(self.engine, "sleep") or not self.engine.can_sleep():
             return "unsupported"
@@ -696,6 +699,10 @@ class Service:
             if not self.engine.alive():
                 return "not loaded"
             if getattr(self.engine, "asleep", False) is True:
+                if external:
+                    self.external_sleep = True
+                    if self.vision is not None and hasattr(self.vision, "unload"):
+                        self.vision.unload()
                 return "asleep"
             with self.status_lock:
                 if self.live_reqs or self.status.get("busy") or self.status.get("queued"):
@@ -713,12 +720,33 @@ class Service:
                     self.sleep_refused_at = self.last_request_at or self.started_at
                 print(f"[server] warning: the model stays awake ({e})", flush=True)
                 return "no ram" if "RAM" in str(e) else "unsupported"
+            if external:
+                self.external_sleep = True
+                if self.vision is not None and hasattr(self.vision, "unload"):
+                    self.vision.unload()
+            next_action = "POST /wake reclaims it" if external else "the next request wakes it"
             print(f"[server] model asleep{f' after {idle_for:.0f} s idle' if idle_for else ''} in {time.time() - t:.1f} s: "
-                  "its VRAM is free, the next request wakes it", flush=True)
+                  f"its VRAM is free, {next_action}", flush=True)
             return "asleep"
         finally:
             if ctl is not None:
                 ctl.release()
+            self.fifo.release()
+
+    def wake(self) -> str:
+        """Explicitly reclaim the GPU. A failed wake leaves automatic loads blocked."""
+        if self.stopping.is_set() or not self.fifo.acquire(blocking=False):
+            return "busy"
+        held = self.external_sleep
+        try:
+            self.external_sleep = False
+            self.ensure_loaded()
+            self.last_request_at = time.time()
+            return "awake"
+        except Exception:
+            self.external_sleep = held
+            raise
+        finally:
             self.fifo.release()
 
     def _sleep_fits(self) -> str | None:
@@ -789,7 +817,10 @@ class Service:
                     return "busy"
             if idle_for is not None and time.time() - (self.last_request_at or self.started_at) < idle_for:
                 return "busy"
-            self.engine.unload()                        # a sleeping engine is resumed (or killed) by its close()
+            if self.external_sleep and getattr(self.engine, "asleep", False) is True:
+                self.engine.discard()                    # its VRAM may now belong to another process
+            else:
+                self.engine.unload()
             if self.vision is not None and hasattr(self.vision, "unload"):
                 self.vision.unload()
             print(f"[server] model unloaded{f' after {idle_for:.0f} s idle' if idle_for else ''}, the next request loads it", flush=True)
@@ -1072,7 +1103,8 @@ class Service:
         return {
             "service": "basalt", "model": self.model,
             "loaded": self.loaded(), "loading": self.loading, "load": self.load_progress(), "asleep": getattr(self.engine, "asleep", False) is True,
-            "auto_load": hasattr(self.engine, "restart"),
+            "auto_load": hasattr(self.engine, "restart") and not self.external_sleep,
+            "external_sleep": self.external_sleep,
             "structured_output": {"formats": ["json_object", "json_schema"], "method": "grammar",
                                   "constrained_decoding": bool(self.grammar_engine), "stream_buffered": False},
             "engine": (getattr(self.engine, "info", {}) or {}).get("version"),
