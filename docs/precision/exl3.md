@@ -1,0 +1,94 @@
+# EXL3 packs
+
+Flash-Next packs built with `convert.py --exl3` run routed experts in EXL3 form. Guide: [Flash-Next](../models/qwen38-flash-next.md).
+Conversion: [Flash-Next EXL3 pack](../model-file/qwen38-flash-next.md#flash-next-exl3-pack).
+Method: [wikitext KLD](quality.md#wikitext-kld); the [quality suite](quality-suite.md) has no Flash-Next reference yet.
+
+Test setup: RTX 5080 16 GB (PCIe 4.0 x16) at 396 W, Ryzen 9 5900X, 62 GB of system RAM, one card, default flags. Each number names its pack.
+
+EXL3 packs run the host-planned decode tail. The device-planned tail has no EXL3 formats, so `--route-tail-skip` and
+`--route-prior`, which need it, are off on these packs.
+
+## Routed experts
+
+Each blob keeps the checkpoint's three mul1 trellises and six fp16 `suh` / `svh` vectors. The converter reorders tiles
+by output and preserves their words. A matrix represents `W = diag(suh) H inner H diag(svh)`, where `H` is a
+normalized 128-wide Hadamard transform and `inner` contains fp16 mul1 codebook values.
+
+The converter and kernels support integer K from 1 through 8 and half-integer K of 1.5, 2.5 and 3.5. K measures
+trellis bits per weight. Gate and up share a K. Down may use a different K. Each pair applies to every expert in
+the layer. [File layout](../model-file/qwen38-flash-next.md#flash-next-exl3-pack)
+
+Basalt refuses EXL3 experts on Arm64 builds and with a second GPU in peer or split mode.
+
+| Path | Weights | Activations and accumulation |
+|---|---|---|
+| GPU decode | Exact fp16 codebook values | fp32 transform per expert and matrix. A power-of-two scale per 128 inputs and two fp16 values (`hi + lo`). Tensor-core MMA in fp32 with separate `hi` and `lo` sums. |
+| CPU | Codebook's affine form before rounding to fp16 | fp32 transform per expert and matrix. Int16 activations with one scale per 128 inputs. Exact int32 sums per block, combined in fp32. |
+| Prompt | `W` in the original basis, computed in fp32 and rounded once to fp16 | fp16 GEMM. |
+
+Both decode paths treat a transformed block of 128 inputs with `amax < 2^-100` as zeros.
+
+## Other tensors
+
+| Tensor | Pack format |
+|---|---|
+| Dense projections, shared experts | Reconstruct `W` in double. Use Q8_0 when source EXL3 K > 6. For K ≤ 6, use Q6_K on rows made of whole 256-value blocks and Q8_0 elsewhere. `--dense-q8-0` forces Q8_0 for all these projections. |
+| Output head, token embedding | Q8_0. |
+| Indexer q/k projections, router, hyper-connection matrices, GDN alpha/beta, PLE key/value projections | BF16. |
+| Norms, GDN state tensors, convolution weights | F32 or F16. |
+| N-gram table, tokenizer, drafter, vision | Copied from the base pack. |
+
+## Measured
+
+The EXL3 packs were converted with the NVFP4-DQ8 pack as base and use its Q8_0 n-gram table.
+
+### Quality against BF16
+
+[Wikitext KLD](quality.md#wikitext-kld) gate, 100 chunks, `--t 3`. BF16 PPL 3.2733.
+
+| Pack | Mean KLD | Median KLD | KLD p99 | Top-1 agreement | PPL |
+|---|---:|---:|---:|---:|---:|
+| EXL3 3.18 bpw | 0.09678 | 0.02094 | 1.1101 | 90.00% | 3.3464 |
+| EXL3 3.68 bpw | 0.06239 | 0.01338 | 0.7550 | 91.95% | 3.3154 |
+| NVFP4-DQ8 | 0.05580 | 0.01207 | 0.6404 | 92.15% | 3.2886 |
+
+### Speed
+
+`basalt-bench -t conv,struct,prose -p 16384 --seed 1` at a 396 W power limit, default flags, so each pack places its
+expert tiers as it would for a user. Each run is a fresh engine; two alternating rounds (first / second).
+
+| Pack | 16K prompt (tok/s) | conv (tok/s) | struct (tok/s) | prose (tok/s) | Experts on the SSD |
+|---|---:|---:|---:|---:|---:|
+| EXL3 3.18 bpw | 2,978 / 2,974 | 84 / 84 | 128 / 128 | 83 / 83 | none |
+| EXL3 3.68 bpw | 2,950 / 2,957 | 70 / 70 | 104 / 104 | 71 / 69 | none |
+| UD-IQ4_XS | 887 / 916 | 74 / 74 | 107 / 107 | 77 / 78 | 0.7 GiB |
+| NVFP4-DQ8 | 1,103 / 1,203 | 52 / 51 | 74 / 72 | 49 / 47 | 13 GiB |
+
+With about 57 GiB of RAM free at start, both EXL3 packs hold every expert the GPU does not in RAM. The 3.68 bpw pack is
+at the limit: with a little less, the RAM budget has no room for the adaptive tier's swap places (the start log says
+so), the VRAM hit rate falls from about 80% to 20-55%, and decode drops by about a third.
+
+### Kernel parity
+
+Decode parity uses Flash-Next expert geometry and a double-precision reference. Aggregate relative error is
+`sum(abs(got - ref)) / sum(abs(ref))`.
+
+| Path | Coverage | Pass condition |
+|---|---|---|
+| GPU decode | All 11 K values and 7 mixed gate/down pairs | Aggregate relative error < 1e-4 and element relative error < 1e-3. Bit-identical across pass widths and positions. |
+| GPU prompt dequantization | EXL3 weights reconstructed to fp16 | Within 0.52 ulp of the double-precision weights. |
+| CPU decode | All 11 K values, scalar and AVX2 | Aggregate relative error < 1e-3 and per-row error < 1e-2. AVX2 bit-identical to scalar, and across batch positions. |
+
+There is no AVX-512 kernel: AVX-512 CPUs run the AVX2 one.
+
+### CPU kernel time
+
+One expert (gate, up and down at that K), 4 tokens, one thread, AVX2 on a Ryzen 9 5900X, median of 5 runs
+(`exl3_cpu_parity --bench`).
+
+| K | Time per expert (µs) |
+|---:|---:|
+| 3.0 | 538.0 |
+| 3.5 | 547.5 |
+| 4.0 | 551.8 |

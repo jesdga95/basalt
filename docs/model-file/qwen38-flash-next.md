@@ -53,3 +53,17 @@ hf download nvidia/Qwen3.8-Flash-Next-FP4-Local --revision b9ce18a6 --local-dir 
 python3 tools/convert/convert.py --sections-from Qwen3.8-FN-NVFP4.basalt --checkpoint fp4-local \
     --out Qwen3.8-FN-FP4-Local.basalt --name "Qwen3.8-Flash-Next FP4-Local"
 ```
+
+## Flash-Next EXL3 pack
+
+From an ExLlamaV3 checkpoint ([Qwen3.8-Flash-Next-exl3](https://huggingface.co/turboderp/Qwen3.8-Flash-Next-exl3) on Hugging Face).
+The routed experts keep their trellis words and fp16 `suh` / `svh` vectors; every other tensor is rebuilt in double and
+stored once ([precision](../precision/exl3.md)). The n-gram table, tokenizer, drafter and vision come from the base pack,
+which must be of the same model.
+
+```sh
+python3 tools/convert/convert.py --sections-from Qwen3.8-FN-NVFP4-DQ8.basalt --exl3 DIR --out Qwen3.8-FN-EXL3.basalt
+```
+
+`experts.layout` v5 types are `160 + 2K` (K = 1 to 8, 1.5, 2.5, 3.5); a blob is the gate, up and down trellises, then
+their six fp16 vectors.
