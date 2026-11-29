@@ -2,6 +2,7 @@
 #include "help.hpp"
 #include "tokens.hpp"
 
+#include "basalt/core/diag.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/flags.hpp"
@@ -9,6 +10,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <cmath>
 #include <cstdlib>
 #include <sstream>
 
@@ -99,6 +101,31 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
             const std::string v = next("--kv-pool");
             if (v != "on" && v != "off") { basalt::log::error("basalt", "--kv-pool: on or off"); return 2; }
             o.kv_pool = v == "on";
+        }
+        else if (a == "--gap-warnings" || a.rfind("--gap-warnings=", 0) == 0) {
+            basalt::core::Diag& d = basalt::core::diagnostics();
+            d.gap_warnings = true;
+            const bool eq = a.size() > 14 && a[14] == '=';   // the value after the =
+            std::string v = eq ? a.substr(15) : std::string();
+            if (!eq && i + 1 < argc) {   // the server splits --flag=VALUE into two words: consume the next only when it is a value
+                const std::string nx = argv[i + 1];
+                char* e = nullptr;
+                std::strtod(nx.c_str(), &e);   // whatever its value: a number is this flag's word, judged below
+                if (nx == "all" || (e != nx.c_str() && *e == '\0')) { v = nx; ++i; }
+            }
+            if (eq && v.empty()) { basalt::log::error("basalt", "--gap-warnings: N > 0 or all"); return 2; }
+            if (!v.empty()) {   // all: no per-slot limit; N: the bar in ms, a finite number > 0
+                if (v == "all") d.gap_warnings_all = true;
+                else {
+                    char* end = nullptr;
+                    const double bar = std::strtod(v.c_str(), &end);
+                    if (!(end != v.c_str() && *end == '\0' && std::isfinite(bar) && bar > 0.0)) {
+                        basalt::log::error("basalt", "--gap-warnings: N > 0 or all");
+                        return 2;
+                    }
+                    d.gap_warnings_bar_ms = bar;
+                }
+            }
         }
         else if (a == "--stop-eos") o.stop_eos = true;
         else if (a == "--serve") o.serve = true;

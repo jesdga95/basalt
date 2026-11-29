@@ -35,7 +35,17 @@ std::vector<ImgKey> Runtime::imgs_below(const std::vector<ImgKey>& all, int64_t 
 
 bool Runtime::batch_on() { for (const BSlot& b : bs) if (b.active) return true; return false; }
 
+void Runtime::gaps_flush() {
+    for (const std::string& l : gaps.take_lines()) basalt::log::raw_text(l);
+    const Clock::time_point now = Clock::now();
+    if (stats.on && gaps.xgap_due(now)) {
+        std::fputs(gaps.xgap_line(now, gap_start, decode_busy_s, decode_tokens).c_str(), stdout);
+        std::fflush(stdout);
+    }
+}
+
 void Runtime::stats_tick(bool force) {
+    gaps_flush();   // after every solo window and every batch round, never inside one
     if (!stats.due(Clock::now(), force)) return;
     std::string out = stats.slot_lines();
     int64_t total = 0;
@@ -73,6 +83,7 @@ Flow Runtime::dispatch() {
             return Flow::next;
         }
     } else {
+        round_end_ = {};   // idle: the gap from here to a later first round is not command work
         kv_ceiling_note();   // between requests too: the free VRAM also moves without the KV
         // idle: once no line has come for a second (a client's next turn usually comes sooner), what a crash would
         // lose goes to disk, then the idle conversations whose time is up leave VRAM, one at a time while no line

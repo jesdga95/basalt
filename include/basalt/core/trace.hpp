@@ -39,8 +39,7 @@ inline const char* site_name(Site s) {
     }
 }
 
-enum class Category : uint32_t { command = 1, read_side = 2, kReserved = 16 };
-inline thread_local Category thread_category = Category::command;
+enum class Category : uint32_t { command = 1, kReserved = 16 };
 
 #if BASALT_TRACE_NVTX
 inline nvtxStringHandle_t* site_strings() {
@@ -53,7 +52,6 @@ inline nvtxDomainHandle_t domain() {
         const nvtxDomainHandle_t h = nvtxDomainCreateA("basalt");
         for (int i = 0; i <= (int) Site::kGeneric; ++i) site_strings()[i] = nvtxDomainRegisterStringA(h, site_name((Site) i));
         nvtxDomainNameCategoryA(h, (uint32_t) Category::command, "command");
-        nvtxDomainNameCategoryA(h, (uint32_t) Category::read_side, "read side");
         return h;
     }();
     return d;
@@ -66,7 +64,7 @@ inline nvtxEventAttributes_t attrs(Site s, int64_t payload) {
     a.size = NVTX_EVENT_ATTRIB_STRUCT_SIZE;
     a.messageType = NVTX_MESSAGE_TYPE_REGISTERED;
     a.message.registered = site_strings()[(int) s <= (int) Site::kGeneric ? (int) s : (int) Site::kGeneric];
-    a.category = (uint32_t) thread_category;
+    a.category = (uint32_t) Category::command;
     a.payloadType = NVTX_PAYLOAD_TYPE_INT64;
     a.payload.llValue = payload;
     return a;
@@ -76,8 +74,8 @@ inline nvtxEventAttributes_t attrs(Site s, int64_t payload) {
 class Scope {
 public:
     explicit Scope(Site s, double* out_ms = nullptr, int64_t payload = 0, int32_t slot = -1)
-        : site(s), out_ms(out_ms), payload(payload), slot(slot) {
-        if (out_ms != nullptr || ring_on.load(std::memory_order_relaxed)) t0 = Clock::now();
+        : site(s), out_ms(out_ms), payload(payload), slot(slot), ring_(ring_on.load(std::memory_order_relaxed)) {
+        if (out_ms != nullptr || ring_) t0 = Clock::now();
 #if BASALT_TRACE_NVTX
         const nvtxEventAttributes_t a = attrs(s, payload);
         nvtxDomainRangePushEx(domain(), &a);
@@ -89,14 +87,11 @@ public:
 #if BASALT_TRACE_NVTX
         nvtxDomainRangePop(domain());
 #endif
-        const bool on = ring_on.load(std::memory_order_relaxed);
-        if (out_ms == nullptr && !on) return;
+        if (out_ms == nullptr && !ring_) return;
         const Clock::time_point t1 = Clock::now();   // the one clock read, used for out_ms and the event alike
         if (out_ms != nullptr) *out_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-        if (on) push_event(0, ns_of(t0), ns_of(t1), (uint8_t) site, payload, slot);
+        if (ring_) push_event(0, ns_of(t0), ns_of(t1), (uint8_t) site, payload, slot);
     }
-    /// The moment the Scope opened; valid only when the clock was read (an out_ms given, or the rings on).
-    Clock::time_point start() const { return t0; }
 
 private:
     static uint64_t ns_of(Clock::time_point tp) {
@@ -107,6 +102,7 @@ private:
     double* out_ms;
     int64_t payload;
     int32_t slot;
+    bool ring_;   // the ctor saw the rings on; a range opened before an enable pushes nothing (no unread t0)
 };
 
 inline void mark(Site s, int64_t payload = 0, int32_t slot = -1) {

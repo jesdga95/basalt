@@ -1,7 +1,9 @@
 // tests/core/trace_ring_test.cpp - the per-lane SPSC trace rings (core/trace_ring.hpp): the capacity rounding, the
 // push/drain order, a full ring dropping the newest with the dropped count, wrap-around over many fill/drain cycles,
 // a producer thread against the draining main thread (order, nothing torn, drained + dropped == pushed), the
-// ring_on off switch, the lane binding and an unbound thread's events dropped and counted (unbound_dropped).
+// ring_on off switch, the lane binding, an unbound thread's events dropped and counted (unbound_dropped), and a
+// trace::Scope opened with the rings off and closed after enable_rings pushing nothing.
+#include "basalt/core/trace.hpp"
 #include "basalt/core/trace_ring.hpp"
 
 #include <atomic>
@@ -185,6 +187,23 @@ void unbound_thread() {
 
 }  // namespace
 
+void scope_opened_before_enable() {   // the ctor decides: a range opened with the rings off pushes nothing later
+    bind_lane(0);
+    CHECK(lane_ring(0) == nullptr);
+    {
+        Scope opened_off(Site::decode_window);   // rings off here: no clock read, ring_ false
+        enable_rings(16);                        // the recorder enables the rings while this producer runs
+    }
+    Event out[4];
+    CHECK(lane_ring(0)->drain(out, 4) == 0);     // closed after the enable: the dtor pushed nothing
+    {
+        Scope opened_on(Site::decode_window);    // opened with the rings on: this range goes in
+    }
+    CHECK(lane_ring(0)->drain(out, 4) == 1);
+    CHECK(out[0].kind == 0 && out[0].lane == 0 && out[0].t1_ns >= out[0].t0_ns);
+    disable_rings();
+}
+
 int main() {
     capacity_rounding();
     order_and_full();
@@ -193,6 +212,7 @@ int main() {
     off_is_a_noop();
     lane_binding();
     unbound_thread();
+    scope_opened_before_enable();
     if (g_fail) return 1;
     std::printf("trace_ring_test: all passed\n");
     return 0;

@@ -4,11 +4,13 @@
 #include "../cli/tokens.hpp"
 #include "batch_plan.hpp"
 #include "console_stats.hpp"
+#include "decode_gaps.hpp"
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/conversation_memory.hpp"
 #include "basalt/core/conversation_store.hpp"
 #include "basalt/core/device.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/core/logit_bias.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/core/progress.hpp"
@@ -83,7 +85,10 @@ class Runtime {
 public:
     Runtime(basalt::program::CommonOptions& options, basalt::core::ModelFile& file, std::string& error, const int64_t& vocab,
             std::optional<basalt::program::grammar::PackVocab>& vocab_tables)
-        : o(options), model_file(file), err(error), n_vocab(vocab), grammar_vocab(vocab_tables) {}
+        : o(options), model_file(file), err(error), n_vocab(vocab), grammar_vocab(vocab_tables) {
+        gaps.configure(basalt::core::diagnostics().gap_warnings, basalt::core::diagnostics().gap_warnings_bar_ms,
+                        basalt::core::diagnostics().gap_warnings_all);
+    }
     // the stdin reader thread uses this object's state: it ends before the object does
     virtual ~Runtime() {
         reader_stop_.store(true);
@@ -176,6 +181,16 @@ public:
     void stats_lookups_end() { if (stats.on) stats.lookups_end(lookup_counts()); }
     /// Writes the XSLOT and XMAP lines when due (`force`: now, as a request ends).
     void stats_tick(bool force = false);
+    /// Writes the queued gap warning lines and, when due, the XGAP line (decode_gaps.hpp).
+    void gaps_flush();
+    // ---- decode gap warnings (decode_gaps.hpp), the command thread only
+    GapWarnings gaps{};   ///< configured once here from diagnostics()
+    Clock::time_point gap_start = Clock::now();
+    double gap_idle_ms = 0, gap_between_ms = 0, decode_busy_s = 0;
+    double gap_work_ms = 0;   ///< decode gaps: batch rounds' time in model decode calls (windows, decode_kept, drafts), a running total
+    double gap_emit_ms = 0;   ///< decode gaps: batch rounds' token line writes, a running total
+    int64_t decode_tokens = 0;
+    Clock::time_point round_end_{};   ///< end of the last batch round (zero: none yet)
     basalt::program::CommonOptions& o;
     basalt::core::ModelFile& model_file;
     std::string& err;
@@ -330,6 +345,12 @@ public:
         // rows, then the turn checkpoint at the prompt's last token when `pend_check`
         std::vector<int32_t> pend;
         bool pend_check = false;
+        // the decode gap warnings (decode_gaps.hpp): the gap from this slot's previous emit.  Admission does
+        // `sl = BSlot{}`, which resets these: the first window after admission is never judged
+        bool gap_armed = false;
+        Clock::time_point last_emit{};
+        double idle0 = 0, between0 = 0;
+        double work0 = 0, emit0 = 0;   // gap_work_ms / gap_emit_ms at the slot's previous emit
     };
     std::vector<BSlot> bs{};
     // ---- --batch: the slots' rounds (batch_round.cpp), the same for every model

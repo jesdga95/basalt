@@ -23,6 +23,7 @@ option(WERROR "Treat compiler warnings as errors" OFF)
 # allows a non-Blackwell card to serve as the expert tier, but adds build time.
 option(PEER_ADA "Compile peer kernels for sm_89 (Ada) in addition to sm_120" OFF)
 option(BASALT_NVTX "NVTX ranges and marks in domain basalt (header-only, no cost without a tool attached)" ON)
+# The define stays global on purpose: trace.hpp's inline Scope/mark must compile the same in every translation unit.
 if(BASALT_NVTX)
   add_compile_definitions(BASALT_NVTX=1)
 endif()
@@ -1180,6 +1181,11 @@ if(Python3_Interpreter_FOUND)
                   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/core/protocol_test.py
                           $<TARGET_FILE:protocol_test>)
   set_tests_properties(protocol_test PROPERTIES TIMEOUT 60)
+  # --gap-warnings: its value is consumed and checked while parsing, with no model and no GPU
+  basalt_cpu_test(NAME gap_warnings_flag_test
+                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/gap_warnings_flag_test.py
+                          $<TARGET_FILE:basalt>)
+  set_tests_properties(gap_warnings_flag_test PROPERTIES TIMEOUT 60)
 endif()
 
 # the C++ tokenizer's ids against tools/tokenizer.py over a corpus
@@ -1672,7 +1678,7 @@ basalt_cpu_test(NAME exact_slots_test COMMAND exact_slots_test)
 set_tests_properties(exact_slots_test PROPERTIES TIMEOUT 60)
 # the per-lane SPSC trace rings: order, drop-newest, wrap, a producer thread against the draining main thread (CPU only)
 add_executable(trace_ring_test tests/core/trace_ring_test.cpp)
-target_include_directories(trace_ring_test PRIVATE include)
+target_include_directories(trace_ring_test PRIVATE include ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})   # trace.hpp's nvtx3
 target_link_libraries(trace_ring_test PRIVATE warnings Threads::Threads)
 basalt_cpu_test(NAME trace_ring_test COMMAND trace_ring_test)
 set_tests_properties(trace_ring_test PROPERTIES TIMEOUT 120)
@@ -1761,6 +1767,13 @@ target_link_libraries(console_stats_test PRIVATE warnings)
 basalt_embed_manifest(console_stats_test)
 basalt_cpu_test(NAME console_stats_test COMMAND console_stats_test)
 set_tests_properties(console_stats_test PROPERTIES TIMEOUT 60)
+# the decode-gap warning: cause picker, counters, limiter and XGAP line (CPU only)
+add_executable(decode_gaps_test tests/program/decode_gaps_test.cpp)
+target_include_directories(decode_gaps_test PRIVATE src/program/serve include)
+target_link_libraries(decode_gaps_test PRIVATE warnings)
+basalt_embed_manifest(decode_gaps_test)
+basalt_cpu_test(NAME decode_gaps_test COMMAND decode_gaps_test)
+set_tests_properties(decode_gaps_test PROPERTIES TIMEOUT 60)
 # a sent pick's log probability and the row's likeliest tokens (CPU only)
 add_executable(logprobs_test tests/program/logprobs_test.cpp)
 target_include_directories(logprobs_test PRIVATE src/program/serve include)

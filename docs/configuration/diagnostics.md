@@ -28,6 +28,7 @@ Binary: **CLI** = `bin/basalt` one-shot (`--tokens IDS`), **serve** = `--serve` 
 | `--gpu-stages` | CLI | Time each layer's three graphs, print, exit. Not with `gpu-mode split`. |
 | `--profile` | serve | GPU stage times per request. Not for A/B timing. |
 | `--wait-stats` | serve | Host wait times in the decode loop. |
+| `--gap-warnings[=N\|all]` | serve | A warning line per decode gap over N ms (default 50), naming its cause; `all` drops the per-slot limit; at most 1000 lines an hour, then one capped line. `basalt serve --debug` turns it on. |
 | `--decode-timing` | serve | One line per request on where decode time went. |
 | `--draft-log FILE` | serve | One line per verify window (width, accepted, time). |
 

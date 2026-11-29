@@ -1,7 +1,8 @@
 // include/basalt/core/trace_ring.hpp - the per-lane SPSC event rings trace::Scope and trace::mark feed (the consumer
-// is step 4b's recorder thread).  One fixed ring per orchestration lane: lane 0 is the command thread, lanes 1..15
-// are reserved for the other orchestration threads.  The rings live in one static table, allocated by enable_rings()
-// before work starts and freed by disable_rings() after the threads are joined; a ring is never owned by a
+// is the flight recorder).  One fixed ring per orchestration lane: lane 0 is the command thread, lanes 1..15
+// are reserved for the other orchestration threads.  The rings live in one static table, allocated once by
+// enable_rings(), which may run while the producer threads already run, and freed by disable_rings() after the
+// threads are joined; a ring is never owned by a
 // thread_local, only the lane index is per thread.  A producer never blocks and never allocates: a full ring drops
 // the new event (drop-newest) and counts it; an unbound thread's event is dropped the same way and counted in
 // unbound_dropped().  With ring_on false (the default) a Scope/mark costs one relaxed bool load and
@@ -73,9 +74,10 @@ private:
     alignas(64) std::atomic<uint64_t> dropped_{0};
 };
 
-/// set once by enable_rings before any producer or consumer thread starts, and cleared by disable_rings only
-/// after every producer AND the consumer (the recorder thread) are joined; never toggled at runtime (a dump
-/// request never flips it).  Read relaxed per Scope/mark.
+/// set once by enable_rings, which may run while the producers already run: the store is release, so a producer
+/// that sees it also sees the rings it allocated (push_event loads it with acquire).  Cleared by disable_rings
+/// only after every producer AND the consumer (the flight recorder) are joined, never toggled again (a dump
+/// request never flips it).  Scope/mark may read it relaxed for the "read the clock?" decision.
 inline std::atomic<bool> ring_on{false};
 constexpr uint8_t kUnbound = 0xFF;                    ///< thread_lane before bind_lane (or after an out-of-range bind)
 inline thread_local uint8_t thread_lane = kUnbound;   ///< the calling thread's lane (bind_lane)
@@ -91,10 +93,11 @@ inline Ring* lane_ring(int lane) {
     return (lane >= 0 && lane < kLanes) ? rings()[(size_t) lane].get() : nullptr;
 }
 
-/// allocates every lane's ring, then sets ring_on; once, before work
+/// allocates every lane's ring, then sets ring_on with release; once, at any time (the recorder may enable the
+/// rings while the producers already run)
 inline void enable_rings(size_t entries = kRingEntries) {
     for (int lane = 0; lane < kLanes; ++lane) rings()[lane] = std::make_unique<Ring>(entries);
-    ring_on.store(true, std::memory_order_relaxed);
+    ring_on.store(true, std::memory_order_release);
 }
 
 /// clears ring_on and frees the rings; only after every producer AND the consumer are joined (see ring_on)
@@ -121,7 +124,7 @@ inline uint64_t unbound_dropped() { return unbound_drops.load(std::memory_order_
 /// an unbound thread's event is dropped and counted in unbound_dropped()
 inline void push_event(uint8_t kind, uint64_t t0_ns, uint64_t t1_ns, uint8_t site, int64_t payload,
                        int32_t slot = -1) {
-    if (!ring_on.load(std::memory_order_relaxed)) return;
+    if (!ring_on.load(std::memory_order_acquire)) return;   // acquire: seeing the flag means seeing the rings
     const uint8_t lane = thread_lane;
     if (lane >= kLanes) { unbound_drops.fetch_add(1, std::memory_order_relaxed); return; }   // unbound thread
     Ring* const r = rings()[lane].get();

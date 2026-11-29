@@ -3997,5 +3997,19 @@ class UrlHostFormatting(unittest.TestCase):
         self.assertEqual(url_host("localhost"), "localhost")
 
 
+class DebugGapWords(unittest.TestCase):
+    """--debug adds --gap-warnings to the engine words, once, and only when the engine knows the flag."""
+
+    def test_the_flag_reaches_the_engine_words_once(self):
+        from serve.server import debug_gap_words
+
+        self.assertEqual(debug_gap_words(True, ["--gap-warnings", "--grammar"], []), ["--gap-warnings"])
+        self.assertEqual(debug_gap_words(False, ["--gap-warnings"], []), [])
+        self.assertEqual(debug_gap_words(True, ["--gap-warnings"], ["--gap-warnings", "10"]), [])
+        self.assertEqual(debug_gap_words(True, ["--gap-warnings"], ["--gap-warnings=10"]), [])
+        self.assertEqual(debug_gap_words(True, ["--grammar"], []), [])        # the engine does not know the flag
+        self.assertEqual(debug_gap_words(True, None, []), [])                 # an engine we could not ask
+
+
 if __name__ == "__main__":
     unittest.main()

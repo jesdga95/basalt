@@ -14,9 +14,6 @@ struct WindowParts {
     double cpu_offload_ms = 0;  ///< host computing offloaded work (CPU experts)
     double host_ms = 0;         ///< host work between GPU steps (the GPU idles)
     double launch_ms = 0;       ///< host time launching graphs/kernels
-    int64_t offload_misses = 0; ///< offloaded units of work (e.g. experts computed on the CPU)
-    int64_t offload_bytes = 0;  ///< bytes moved for offloaded work (0: not counted)
-    int slowest_stage = -1;     ///< the pipeline stage that took longest, -1 when not known
 };
 
 }  // namespace basalt::core

@@ -875,6 +875,7 @@ public:
         std::fputc('\n', draft_log_);
     }
     bool window_parts(basalt::core::WindowParts& p) const { return rt_.session().window_parts(p); }
+    bool window_cold() const { return rt_.session().window_cold(); }
     void observe_policy(bool from_sfx, int T, int a, int sfx_match, Clock::time_point round0) {
         if (ppl != nullptr) return;   // a quality gate's windows are forced, not drafted
         const double ms = rt_.session().window_cold() ? 0.0 : std::chrono::duration<double, std::milli>(Clock::now() - round0).count();

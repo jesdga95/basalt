@@ -110,8 +110,10 @@ bool Runtime::admit_parking(uint64_t need, uint64_t floor, const char* what, siz
 }
 
 bool Runtime::next_line(std::string& out) {
+    const Clock::time_point t0 = Clock::now();
     std::unique_lock<std::mutex> lk(in_mu);
     in_cv.wait(lk, [&] { return !in_lines.empty() || in_eof; });
+    gap_idle_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();   // idle (decode_gaps.hpp)
     if (in_lines.empty()) return false;
     out = std::move(in_lines.front());
     in_lines.pop_front();
@@ -120,9 +122,11 @@ bool Runtime::next_line(std::string& out) {
 
 // the same, waiting at most `ms`: 1 a line, 0 none came, -1 the input ended
 int Runtime::next_line_within(std::string& out, int ms) {
+    const Clock::time_point t0 = Clock::now();
     std::unique_lock<std::mutex> lk(in_mu);
-    if (!in_cv.wait_for(lk, std::chrono::milliseconds(ms), [&] { return !in_lines.empty() || in_eof; }))
-        return 0;
+    const bool came = in_cv.wait_for(lk, std::chrono::milliseconds(ms), [&] { return !in_lines.empty() || in_eof; });
+    gap_idle_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();   // idle (decode_gaps.hpp)
+    if (!came) return 0;
     if (in_lines.empty()) return -1;
     out = std::move(in_lines.front());
     in_lines.pop_front();

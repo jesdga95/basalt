@@ -498,9 +498,6 @@ bool QfnRuntime::window_parts(basalt::core::WindowParts& p) const {
     };
     for (const basalt::core::Verifier* v = &ver; v != nullptr && add(v); v = v->next_stage()) {}
     for (const basalt::core::Verifier* v = &ver_b; v != nullptr && add(v); v = v->next_stage()) {}
-    p.offload_misses = drive.d.multi_misses;
-    p.offload_bytes = 0;
-    p.slowest_stage = -1;
     return true;
 }
 

@@ -80,6 +80,7 @@ Flow Request::restore() {
         runtime_.stats.start(slot_b);
         runtime_.stats_tick(true);
     }
+    runtime_.gaps.request_begin(slot_b < 0 ? 0 : slot_b);   // and so is the gap warning tally of its decode gaps
     select_view();
 
     solo_moved = false;   // the solo session gave its cells to this request (hold_slot): it holds nothing after

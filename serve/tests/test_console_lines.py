@@ -3,14 +3,18 @@ import threading
 import unittest
 from pathlib import Path
 
-from serve.engine.console import (ConsoleLines, engine_facts, hardware_view, parse_cards, parse_l3, parse_xmap,
-                                  parse_xslot)
+from serve.engine.console import (ConsoleLines, engine_facts, hardware_view, parse_cards, parse_l3, parse_xgap,
+                                  parse_xmap, parse_xslot)
 from serve.engine.mock import MockEngine
 from serve.frontend import ChatTemplate
 from serve.service import Service
 from serve.util.text import ByteTokenizer
 
 TEMPLATE = Path(__file__).resolve().parents[2] / "serve" / "chat_template.jinja"
+
+XGAP = ("XGAP v=1 enabled=1 bar_ms=50 now_ms=5000 start_ms=1000 counts=window_gpu:3,cpu_offload:0,kv:7,emit:1,"
+         "idle:2,command:0,other:0 gap_max_ms=12.5 decode_busy_s=3.250 decode_tokens=812 last=2:4900:60.0:"
+         "window_gpu:decode_window;0:4000:51.5:emit:batch_window slots=0:12.5,2:9.0")
 
 
 class Clock:
@@ -129,6 +133,49 @@ class Lines(unittest.TestCase):
         for t in threads:
             t.join(10)
         self.assertEqual(errors, [])
+
+    def test_xgap_parsing(self):
+        h = parse_xgap(XGAP)
+        self.assertEqual((h["v"], h["enabled"], h["bar_ms"], h["now_ms"], h["start_ms"]), (1, True, 50.0, 5000, 1000))
+        self.assertEqual(h["counts"], {"window_gpu": 3, "cpu_offload": 0, "kv": 7, "emit": 1, "idle": 2,
+                                       "command": 0, "other": 0})
+        self.assertEqual((h["gap_max_ms"], h["decode_busy_s"], h["decode_tokens"]), (12.5, 3.25, 812))
+        self.assertEqual(h["last"], [{"slot": 2, "t_ms": 4900, "gap_ms": 60.0, "cause": "window_gpu",
+                                      "site": "decode_window"},
+                                     {"slot": 0, "t_ms": 4000, "gap_ms": 51.5, "cause": "emit",
+                                      "site": "batch_window"}])
+        self.assertEqual(h["slots"], {"0": 12.5, "2": 9.0})
+        empty = parse_xgap(XGAP.replace("last=2:4900:60.0:window_gpu:decode_window;0:4000:51.5:emit:batch_window",
+                                        "last=-").replace("slots=0:12.5,2:9.0", "slots=-"))
+        self.assertEqual((empty["enabled"], empty["last"], empty["slots"]), (True, [], {}))
+        self.assertIsNone(parse_xgap("XSLOT 0 1 1 0 0 0 0 -"))
+        self.assertIsNone(parse_xgap(XGAP.replace("now_ms=5000", "now_ms=5x00")))
+        self.assertIsNone(parse_xgap(XGAP.replace("v=1", "v=2")))   # a later version is not this format
+
+    def test_the_xgap_parser_names_the_counts_and_keeps_sites_whole(self):
+        shuffled = XGAP.replace("counts=window_gpu:3,cpu_offload:0,kv:7,emit:1,idle:2,command:0,other:0",
+                                "counts=other:0,command:0,idle:2,emit:1,kv:7,cpu_offload:0,window_gpu:3")
+        self.assertEqual(parse_xgap(shuffled)["counts"], parse_xgap(XGAP)["counts"])
+        self.assertIsNone(parse_xgap(XGAP.replace("window_gpu:3", "gpu_window:3")))   # a known name gone: missing
+        future = XGAP.replace("other:0", "other:0,future_cause:3")   # a newer engine's cause: ignored
+        self.assertEqual(parse_xgap(future)["counts"], parse_xgap(XGAP)["counts"])
+        self.assertEqual(parse_xgap(XGAP + " newkey=1")["now_ms"], 5000)   # a newer engine's key: ignored
+        self.assertIsNone(parse_xgap(XGAP.replace("other:0", "other:0,other:1")))   # a known name repeated
+        self.assertEqual(parse_xgap(XGAP.replace("decode_window", "a:b"))["last"][0]["site"], "a:b")
+
+    def test_the_gaps_place_the_engine_clock_on_the_receive_time(self):
+        c = ConsoleLines(clock=lambda: 1000.0)
+        self.assertIsNone(c.gaps())
+        self.assertTrue(c.feed(XGAP))
+        self.assertEqual(c.gaps(), {
+            "v": 1, "enabled": True, "bar_ms": 50.0,
+            "counts": {"window_gpu": 3, "cpu_offload": 0, "kv": 7, "emit": 1, "idle": 2, "command": 0, "other": 0},
+            "gap_max_ms": 12.5,
+            "last": [{"slot": 2, "card": None, "t": 999.9, "gap_ms": 60.0, "cause": "window_gpu",
+                      "site": "decode_window"},
+                     {"slot": 0, "card": None, "t": 999.0, "gap_ms": 51.5, "cause": "emit",
+                      "site": "batch_window"}],
+            "slots": {"0": 12.5, "2": 9.0}, "decode_busy_s": 3.25, "decode_tokens": 812, "engine_start": 996.0})
 
 
 class Hardware(unittest.TestCase):

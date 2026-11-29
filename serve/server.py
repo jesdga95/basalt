@@ -231,6 +231,14 @@ def engine_echo(engine):
     return echo_engine_line
 
 
+def debug_gap_words(debug: bool, known, margs: list[str]) -> list[str]:
+    """The engine words --debug adds to turn the engine's decode-gap warnings on: none when the engine does not know
+    the flag or the model's own args already carry one."""
+    if not debug or known is None or "--gap-warnings" not in known:
+        return []
+    return [] if any(w == "--gap-warnings" or w.startswith("--gap-warnings=") for w in margs) else ["--gap-warnings"]
+
+
 def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
     """The Service of one checked model, unloaded. With several models a numbered vision sidecar waits for its model's
     turn too."""
@@ -293,8 +301,11 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
         cmib = flag_value(engine_args(cfg), "--conversation-cache-disk-mib") or "0"
         if cdir and cmib != "0" and a.debug:
             print(tagged("disk", f"conversations={cdir} disk-mib={cmib}"), flush=True)
+        # --debug turns the engine's decode-gap warnings on, unless the model's own args already carry one
+        margs = engine_args(cfg)
+        gwarn_words = debug_gap_words(a.debug, known, margs)
         # always built unloaded: the load itself is the lazy path's, started by the caller instead of by a request
-        engine = ProcessEngine(cfg["engine_bin"], engine_args(cfg) + gwords, log=cfg.get("log"), env=env, lazy=True)
+        engine = ProcessEngine(cfg["engine_bin"], margs + gwords + gwarn_words, log=cfg.get("log"), env=env, lazy=True)
         if cfg.get("log"):                              # follow the engine's log file
             print(f"[server] engine log: {cfg['log']}", flush=True)
             echo_engine_line = engine_echo(engine)
