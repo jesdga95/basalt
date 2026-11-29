@@ -113,7 +113,7 @@ core::ExpertTierSpec ErnieModel::tier_spec() const {
     s.claims_per_row = kClaimsPerRow;
     s.victim_half_life = kVictimHalfLife;
     s.admit_margin = kAdmitMargin;
-    s.share_max_tokens = 16384;
+    s.share_max_tokens = 32768;
     s.share_stride = expert_stride();
     s.lend_segment = kExpertLendSegment;
     if (dspark_) {

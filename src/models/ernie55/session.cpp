@@ -50,7 +50,7 @@ namespace {
 
 constexpr int kMaxDecodeWindow = 8;
 constexpr int kAttRows = 128;          ///< attention & dense-layer slice width (bounds attention scratch VRAM)
-constexpr int kMaxPromptChunk = 16384; ///< max prompt MoE chunk width (amortizes 512-expert PCIe streaming)
+constexpr int kMaxPromptChunk = 32768; ///< max prompt MoE chunk width (amortizes 512-expert PCIe streaming)
 constexpr int kHomePromptChunk = 8192; ///< prompt MMQ chunk guaranteed beside permanent VRAM homes (`homes_.main > 0`)
 constexpr int kRingRows = 8192;        ///< a prompt chunk this wide routes to ~all 512 experts, justifying ring preload
 constexpr int kRingMinExperts = 64;    ///< the smallest prompt expert ring worth opening (experts per layer slot)
@@ -1003,6 +1003,24 @@ private:
         } else {
             while (want < total && want < kMaxPromptChunk) want *= 2;
             want = std::min(want, kMaxPromptChunk);
+            // Cap `want` to what fits in free VRAM plus this card's lendable tier slots so a wide prompt on a tight
+            // card stays in partial lend at the largest width that fits instead of falling through to lend_all().
+            size_t free_b = 0, total_b = 0;
+            if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+                const uint64_t floor_b = tier ? tier->free_floor() : 0;
+                uint64_t room = (uint64_t) free_b > floor_b ? (uint64_t) free_b - floor_b : 0;
+                if (tier)
+                    for (const core::ExpertTier::CardSlots& cs : tier->slots_by_card())
+                        if (cs.device == m_.device()) room += cs.bytes;
+                while (want > kMaxDecodeWindow * 2) {
+                    PromptBufs probe;
+                    uint64_t need = 0;
+                    std::string pe;
+                    make_prompt_bufs(probe, want, pe, &need);
+                    if (need + kMmqHeadroom <= room) break;
+                    want /= 2;
+                }
+            }
         }
 
         t_prompt_moe_ms_ = 0;
@@ -1022,8 +1040,15 @@ private:
                 uint64_t ring;   ///< ring bytes to leave room for beside the chunk
             };
             std::vector<Try> tries;
-            const uint64_t ring_need =
-                (total >= kRingRows && want >= kRingRows) ? expert_ring_bytes(ring_target_cap()) : 0;
+            uint64_t want_need = 0;
+            if (total >= kRingRows && want >= kRingRows) {
+                PromptBufs probe;
+                std::string pe;
+                make_prompt_bufs(probe, want, pe, &want_need);
+            }
+            const int rcap =
+                (total >= kRingRows && want >= kRingRows) ? ring_target_cap(want_need + kMmqHeadroom) : 0;
+            const uint64_t ring_need = rcap > 0 ? expert_ring_bytes(rcap) : 0;
             tries.push_back({want, ring_need});
             if (ring_need > 0) tries.push_back({want, 0});   // the ring is what a long chunk pays for, R is not
             else
@@ -1084,7 +1109,9 @@ private:
     // it every layer's experts keep staging through stage_[2] as before.
     void open_prompt_ring(int total, int R) {
         if (ring_ || total < kRingRows || R < kRingRows || !m_.shared_tier().tier) return;
-        if (!ring_open(ring_target_cap(), /*allow_shrink=*/true)) cudaGetLastError();
+        const int cap = ring_target_cap();
+        if (cap <= 0) return;
+        if (!ring_open(cap, /*allow_shrink=*/true)) cudaGetLastError();
     }
 
     void release_prompt() {
@@ -1142,11 +1169,29 @@ private:
     }
     size_t expert_ring_bytes(int cap) const { return 2 * (size_t) cap * stride_ + expert_past(); }
 
-    // How many of one layer's experts GPU 0 needs: all non-peer experts on single-GPU, or at most half of the
-    // non-peer RAM experts when PeerShare splits work across two cards (so GPU 0 never starves GPU 1).
-    int ring_target_cap() const {
+    // How many of one layer's experts GPU 0 needs in the prefill ring: on single-GPU, only the RAM-resident experts
+    // (plus slack for slots that `lend_bytes` will evict from VRAM), so high-VRAM cards do not evict warm resident
+    // experts just to hold redundant D2D copies in the ring; on PeerShare, at most half of the non-peer RAM experts
+    // so GPU 0 never starves GPU 1.
+    int ring_target_cap(uint64_t lend_bytes = 0) const {
         core::ExpertTier* tier = m_.shared_tier().tier.get();
-        if (!tier || !tier->share_for(0)) return g_.n_expert;
+        if (!tier) return g_.n_expert;
+        if (!tier->share_for(0)) {
+            int ram_only = 0;
+            for (int e = 0; e < g_.n_expert; ++e) {
+                const core::ExpertTier::Source src = tier->locate(0, e);
+                if (!src.dev && src.pinned) ++ram_only;
+            }
+            const int n_moe = std::max(1, g_.n_layers - g_.n_dense);
+            const int extra =
+                (lend_bytes > 0 && stride_ > 0)
+                    ? (int) ((lend_bytes + (uint64_t) n_moe * stride_ - 1) / ((uint64_t) n_moe * stride_))
+                    : 0;
+            const int want = ram_only + extra;
+            if (want == 0) return 0;
+            const int rounded = ((want + kStageExperts - 1) / kStageExperts + 1) * kStageExperts;
+            return std::clamp(rounded, kRingMinExperts, g_.n_expert);
+        }
         int peer_res = 0;
         for (int e = 0; e < g_.n_expert; ++e)
             if (tier->locate(0, e).peer) ++peer_res;
@@ -1933,7 +1978,7 @@ private:
             cudaEventRecord(ring_done_[slot], stream_);   // the slot's ring bytes are read: it may be refilled
         }
 
-        // Flatten GPU-0 experts into slices of <= kLaunchRows so even a single super-hot expert at R=16384 never overruns
+        // Flatten GPU-0 experts into slices of <= kLaunchRows so even a single super-hot expert at wide chunks never overruns
         struct UsedSlice {
             int e;
             int32_t off;
