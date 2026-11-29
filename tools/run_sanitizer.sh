@@ -100,6 +100,7 @@ run_control --red-control "sanitizer"
 run_control --band-control "guard band"
 
 # ---- 2. the clean control: a read inside the allocation must stay clean.
+# The sanitizer's exit status is the target's own, so the error count it prints is what says the run was clean.
 echo "run_sanitizer: the clean control"
 set +e
 "$sanitizer" --tool memcheck --padding "$padding" --leak-check no "$control" >"$log" 2>&1
@@ -110,16 +111,29 @@ if [[ $clean_status -ne 0 ]]; then
     sed 's/^/  /' "$log" >&2
     exit 1
 fi
+if ! grep -q 'ERROR SUMMARY: 0 errors' "$log"; then
+    echo "run_sanitizer: the clean control reported sanitizer errors, so it is not clean." >&2
+    sed 's/^/  /' "$log" >&2
+    exit 1
+fi
 echo "run_sanitizer: clean control is clean"
 
 # ---- 3. the parity test itself.
+# The sanitizer's exit status is the target's own, so a target that trips an over-read and still exits 0 would
+# be reported as a pass.  The error count the sanitizer prints is what says the run was clean, so that is what
+# is checked here, and the target's status is checked as well.
 echo "run_sanitizer: $target $@"
 set +e
-"$sanitizer" --tool memcheck --padding "$padding" --leak-check no "$target" "$@"
-status=$?
+"$sanitizer" --tool memcheck --padding "$padding" --leak-check no "$target" "$@" 2>&1 | tee "$log"
+status=${PIPESTATUS[0]}
 set -e
 if [[ $status -ne 0 ]]; then
     echo "run_sanitizer: $target failed under the sanitizer (exit $status)." >&2
     exit $status
+fi
+if ! grep -q 'ERROR SUMMARY: 0 errors' "$log"; then
+    echo "run_sanitizer: $target reported sanitizer errors, so the run is not clean." >&2
+    grep -E 'ERROR SUMMARY|Invalid |out of bounds' "$log" >&2 || true
+    exit 1
 fi
 echo "run_sanitizer: $target passed with the guard band live"
