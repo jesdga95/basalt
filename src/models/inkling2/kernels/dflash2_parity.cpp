@@ -516,7 +516,8 @@ std::vector<std::pair<double, int>> top16_ref(const RescoreHead& h, const float*
     return rs;
 }
 
-// Every row's 16 kept ids exactly the CPU's, in order, and their values near the double rescore.
+// Every row's 16 kept ids exactly the CPU's, in order, and their values near the double rescore; a row with fewer than 16
+// candidates pads with empty slots (id 0x7fffffff, logit -inf).
 void check_top16_exact(const char* what, const RescoreHead& h, const std::vector<float>& logits, int R,
                        const std::vector<int32_t>& cand) {
     bool ids_ok = true;
@@ -527,7 +528,9 @@ void check_top16_exact(const char* what, const RescoreHead& h, const std::vector
         for (int k = 0; k < kDf2TopK; ++k) {
             float gv;
             std::memcpy(&gv, &cand[(size_t) r * 32 + 16 + k], 4);
-            if (k >= (int) rs.size() || cand[(size_t) r * 32 + k] != rs[(size_t) k].second) ids_ok = false;
+            if (k >= (int) rs.size()) {
+                if (cand[(size_t) r * 32 + k] != 0x7fffffff || !(std::isinf(gv) && gv < 0)) ids_ok = false;
+            } else if (cand[(size_t) r * 32 + k] != rs[(size_t) k].second) ids_ok = false;
             else {
                 got.push_back(gv);
                 ref.push_back(rs[(size_t) k].first);
@@ -715,7 +718,8 @@ void test_select_empty() {
 // The selection's cutoffs, exact against the CPU. A 200,064-row head: in row 0 the 64th and 65th candidates tie on their
 // logit and their head rows are equal and far above the rest (only the lower id is rescored, and kept first), and the 16th
 // and 17th kept tie on their rescore (the lower id kept); row 1 has -inf logits. A 12,298-row head (a last chunk of 10
-// columns, so 6 empty slots among the 64; one chunk -inf but for 3 columns), in planes and as packed Q8_0 blocks.
+// columns, so 6 empty slots among the 64; one chunk -inf but for 3 columns), in planes and as packed Q8_0 blocks. NaN
+// logits on that head: a third of row 0's, and all but 10 of row 1's (its last 6 kept slots empty).
 void test_top16_cutoffs() {
     const float cap = 30.0f;
     const auto run = [&](const RescoreHead& h, const void* head_d, bool planes, const std::vector<float>& logits, int R) {
@@ -764,6 +768,23 @@ void test_top16_cutoffs() {
         cudaFree(q80_d);
         check_top16_exact("top16 short chunk + -inf, planes", h, logits, R, cp);
         check_top16_exact("top16 short chunk + -inf, Q8_0 blocks", h, logits, R, c0);
+    }
+    {
+        constexpr int V = 3 * 4096 + 10, R = 2;
+        const RescoreHead h = make_rescore_head(V, R);
+        auto logits = randn((size_t) R * V, 3.0f);
+        for (int i = 0; i < V; ++i) {
+            if (i % 3 == 0) logits[(size_t) i] = std::nanf("");
+            if (i % 1229 != 11) logits[(size_t) V + i] = std::nanf("");
+        }
+        uint8_t* planes_d = dev(h.planes);
+        uint8_t* q80_d = dev(packed_q8_0(h));
+        const auto cp = run(h, planes_d, true, logits, R);
+        const auto c0 = run(h, q80_d, false, logits, R);
+        cudaFree(planes_d);
+        cudaFree(q80_d);
+        check_top16_exact("top16 NaN logits, 10 left in a row, planes", h, logits, R, cp);
+        check_top16_exact("top16 NaN logits, 10 left in a row, Q8_0", h, logits, R, c0);
     }
 }
 
