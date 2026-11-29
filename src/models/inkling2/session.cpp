@@ -1151,7 +1151,7 @@ public:
         return true;
     }
     // One session alone with its copies: they follow its lookups between windows too.
-    bool rebalances() const { return m_.elastic() && !m_.lent() && m_.promoted() > 0 && sh_.use_count() == 1; }
+    bool rebalances() const { return m_.copies() && !m_.lent() && m_.promoted() > 0 && sh_.use_count() == 1; }
     int64_t next_rebalance_after(int64_t pos) const {
         int64_t at = next_rebalance_;
         if (at <= pos) at += ((pos - at) / kRebalanceRows + 1) * kRebalanceRows;
