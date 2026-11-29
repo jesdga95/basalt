@@ -235,10 +235,13 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         uses_.assign((size_t) n_layers_ * n_expert_, 0);
     }
     if (s_.admit_uses > 0) uses_.assign((size_t) n_layers_ * n_expert_, 0);
-    // what the start picked by itself, on the server's auto line; the RAM floor the tier left free
-    std::printf("auto flags: resident %.1f GB, pool-workers %d\n",
-                (double) one_each_ram * cover_ / 1e9, pool_->workers());   // the server keeps the words after the name
-    std::fflush(stdout);
+    // what the start picked by itself, on the server's auto line; secondary split tiers joining a shared pool omit a
+    // second stdout relay line (their own RAM/VRAM details still go to the engine log below)
+    if (!s_.shared_pool) {
+        std::printf("auto flags: resident %.1f GB, pool-workers %d\n",
+                    (double) one_each_ram * cover_ / 1e9, pool_->workers());   // the server keeps the words after the name
+        std::fflush(stdout);
+    }
     basalt::log::info("basalt generate", "RAM floor %.1f GiB of %.1f GiB free", (double) ram_floor / 1073741824.0,
                       (double) avail / 1073741824.0);
     for (size_t c = 0; c < peers_.size(); ++c) {   // one card: the single second card's line; several: each with its block of layers
@@ -918,9 +921,12 @@ void ExpertTier::start_cpu(int layer, const float* x, const Lookup& lk, float* r
         cpu_jobs_[n].out[0] = rows + (size_t) i * (size_t) s_.n_embd;
         ++n;
     }
-    if (!n) return;
+    if (!n) {
+        cpu_batch_active_ = false;
+        return;
+    }
     kernels::cpu::native_quant_act(f, x, act_);
-    pool_->start_split_multi_native(f, cpu_jobs_, n);
+    cpu_batch_active_ = pool_->start_split_multi_native(f, cpu_jobs_, n);
 }
 
 void ExpertTier::start_cpu_window(int layer, const float* x, const Lookup& lk, const Use* use, float* rows, bool reading) {
@@ -944,11 +950,14 @@ void ExpertTier::start_cpu_window(int layer, const float* x, const Lookup& lk, c
         }
         ++n;
     }
-    if (n) pool_->start_split_multi_native(f, cpu_jobs_, n);
+    cpu_batch_active_ = n > 0 && pool_->start_split_multi_native(f, cpu_jobs_, n);
 }
 
 void ExpertTier::finish_cpu() {
-    pool_->finish_split_multi_native();
+    if (cpu_batch_active_) {
+        cpu_batch_active_ = false;
+        pool_->finish_split_multi_native();
+    }
     if (!fetch_active_.exchange(false, std::memory_order_acquire)) return;
     const cudaError_t q = cudaEventQuery(fetch_ev_);   // never a sync: the bus may still be copying
     if (q == cudaSuccess || q == cudaErrorNotReady) {

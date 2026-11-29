@@ -24,28 +24,6 @@ void check(bool ok, const char* what) {
 }
 bool has(const std::string& s, const char* part) { return s.find(part) != std::string::npos; }
 
-/// The ranked `(layer, expert)` pairs of a profile file (the engine's format, little-endian):
-/// `version, n_layers, n_expert, slots, n_ranked` (uint32), then the pairs (uint16 layer, uint16 expert).
-/// False when the file cannot be read or is not a complete ranking of `total_layers x n_expert`.
-bool read_pairs(const std::string& path, int total_layers, int n_expert,
-                std::vector<std::pair<int32_t, int32_t>>& pairs) {
-    std::ifstream f(path, std::ios::binary);
-    if (!f) return false;
-    uint32_t hdr[5] = {0, 0, 0, 0, 0};
-    f.read(reinterpret_cast<char*>(hdr), sizeof hdr);
-    if (!f || (int64_t) hdr[1] != total_layers || (int64_t) hdr[2] != n_expert) return false;
-    const uint32_t n_ranked = hdr[4];
-    if (n_ranked != (uint32_t) total_layers * (uint32_t) n_expert) return false;
-    std::vector<uint16_t> raw((size_t) n_ranked * 2);
-    f.read(reinterpret_cast<char*>(raw.data()), (std::streamsize) raw.size() * 2);
-    if (!f) return false;
-    pairs.clear();
-    pairs.reserve(n_ranked);
-    for (uint32_t i = 0; i < n_ranked; ++i)
-        pairs.push_back({(int32_t) raw[(size_t) i * 2], (int32_t) raw[(size_t) i * 2 + 1]});
-    return true;
-}
-
 /// Whether `row` holds every expert of `n_expert` exactly once.
 bool is_permutation(const int32_t* row, int n_expert) {
     std::vector<char> seen((size_t) n_expert, 0);
@@ -57,14 +35,21 @@ bool is_permutation(const int32_t* row, int n_expert) {
     return true;
 }
 
-/// The shipped profile `file`, a full `total_layers x n_expert` ranking, split at `cut`: each slice's rank table
-/// must hold the unsliced profile's rankings of exactly its layers (every expert once per layer), and a slice
-/// reaching outside the profile must be refused with an error.
+/// The shipped profile `file`, read via core::read_expert_profile (the exact loader ExpertTier::load_rank calls),
+/// split at `cut`: each slice's rank table must hold the unsliced profile's rankings of exactly its layers (every
+/// expert once per layer), and a slice reaching outside the profile must be refused with an error.
 void check_split(const std::string& dir, const std::string& file, int total_layers, int n_expert, int cut) {
+    const std::string path = dir + "/" + file;
+    std::error_code ec;
+    const uint64_t bytes = std::filesystem::file_size(path, ec);
     std::vector<std::pair<int32_t, int32_t>> pairs;
-    if (!read_pairs(dir + "/" + file, total_layers, n_expert, pairs)) {
+    int64_t slots = 0;
+    std::string rerr;
+    if (ec || !basalt::core::read_expert_profile(basalt::core::FileRange{path, 0, bytes}, total_layers, n_expert,
+                                                 pairs, slots, rerr)) {
         ++fails;
-        std::printf("FAIL %s reads as a complete %dx%d ranking\n", file.c_str(), total_layers, n_expert);
+        std::printf("FAIL %s reads via read_expert_profile (%dx%d): %s\n", file.c_str(), total_layers, n_expert,
+                    rerr.c_str());
         return;
     }
     using basalt::core::build_expert_rank;

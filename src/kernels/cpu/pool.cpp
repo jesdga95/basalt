@@ -628,18 +628,19 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
     return nb * (fused_gu_parts_ + fused_d_parts_);
 }
 
-void ExpertPool::start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n) {
-    pend_tasks_ = 0;
-    if (n <= 0) return;
+bool ExpertPool::start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n) {
+    if (n <= 0) return false;
     // One driver at a time (a pool shared by the split's two tiers): the gate is ours until finish. A layer that runs
-    // whole in start ends the batch there, and with it the hold.
+    // whole in start ends the batch there, and with it the hold. pend_tasks_ is only written under the gate so a
+    // waiting driver never clears an active batch's count before acquiring.
     batch_gate_.acquire();
-    batch_held_.store(true, std::memory_order_relaxed);
+    pend_tasks_ = 0;
+    batch_held_.store(true, std::memory_order_release);
     if (n > kMaxSplitMulti) {
         run_split_multi_native_locked(f, jobs, n);
-        batch_held_.store(false, std::memory_order_relaxed);
+        batch_held_.store(false, std::memory_order_release);
         batch_gate_.release();
-        return;
+        return false;
     }
     pend_t0_ = std::chrono::steady_clock::now();
     int tasks = split_multi_batch(f, jobs, n, pend_gu_share_);
@@ -663,18 +664,20 @@ void ExpertPool::start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jo
         pend_epoch_ = ep;
         pend_tasks_ = tasks;
         pend_n_ = n;
-        return;
+        return true;
     }
     mode_ = 8;
     njobs_ = tasks;
     pend_epoch_ = begin_batch(tasks);
     pend_tasks_ = tasks;
     pend_n_ = n;
+    return true;
 }
 
 void ExpertPool::finish_split_multi_native() {
-    // The gate goes back on every way out (see start_split_multi_native): it was taken there, and a driver that waits
-    // for it must not wait for good. batch_held_ flips under the gate, so a finish without a start releases nothing.
+    // Only the driver whose start_split_multi_native returned true should call finish: pend_tasks_ is read under that
+    // hold, and batch_held_ guards against a stray unshared finish releasing nothing.
+    if (!batch_held_.load(std::memory_order_acquire)) return;
     if (pend_tasks_ > 0) {
         drain(-1, pend_epoch_);
         wait_done(pend_tasks_);
@@ -687,7 +690,7 @@ void ExpertPool::finish_split_multi_native() {
         mode_ = 0;
         pend_tasks_ = 0;
     }
-    if (batch_held_.exchange(false, std::memory_order_relaxed)) batch_gate_.release();
+    if (batch_held_.exchange(false, std::memory_order_acq_rel)) batch_gate_.release();
 }
 
 void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n) {

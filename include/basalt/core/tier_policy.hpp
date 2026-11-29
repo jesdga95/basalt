@@ -253,12 +253,14 @@ constexpr int kBusRegimes = 2;
 inline int bus_regime(int n_tokens) { return n_tokens <= kBusSmallMaxTokens ? 0 : 1; }
 
 /// Like bus_count, at `share` instead of the even split: of `pinned + file` misses, `share` of them (rounded down)
-/// would go to the bus, but the CPU keeps every file-backed one and the bus never takes more than `pinned`.
-/// At share == kBusShareInit this is exactly bus_count.
+/// would go to the bus, keeping at least 1 probe fetch whenever `pinned > 0` and `m >= 2` so small-K single-token
+/// windows (e.g. K=6 at kBusShareMin=0.15) still observe fetch_ev_ and can recover from the floor; the CPU keeps every
+/// file-backed miss and the bus never takes more than `pinned`. At share == kBusShareInit this is exactly bus_count.
 inline int adaptive_bus_count(int pinned, int file, float share) {
     const float s = std::clamp(share, kBusShareMin, kBusShareMax);
     const int m = pinned + file;
-    const int want_bus = (int) ((float) m * s);
+    int want_bus = (int) ((float) m * s);
+    if (want_bus == 0 && pinned > 0 && m >= 2) want_bus = 1;
     const int cpu = std::max(file, m - want_bus);
     const int n = m - cpu;
     return n < 0 ? 0 : n > pinned ? pinned : n;
