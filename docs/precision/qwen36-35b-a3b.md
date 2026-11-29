@@ -1,24 +1,22 @@
 # Qwen3.6-35B-A3B precision
 
-What the `qwen35moe` stack computes in, where it rounds, and what that costs against the BF16 model.
-Method: the [quality suite](quality-suite.md).
+What the `qwen35moe` pack costs against the BF16 model. What each stage stores and where it rounds is in
+[compute detail](qwen35moe.md); the method is the [quality suite](quality-suite.md).
 
-## Weights
+- **KV cache:** `--kv fp16` (default), `--kv int8` and `--kv nvfp4`; the rounding is the one in
+  [Qwen3.8-27B](qwen38-27b.md#where-each-stage-rounds).
+- **Drafting:** greedy output with `--spec` on is bitwise identical to plain decoding.
 
-The pack (`Qwen3.6-35B-A3B-NVFP4.basalt`, [model file](../model-file/qwen36-35b-a3b.md)):
+## Quality against BF16
 
-| Tensors | Stored as | Notes |
-| --- | --- | --- |
-| Routed experts (gate, up, down) | NVFP4 (E2M1, UE4M3 per 16, FP32 per tensor) | Rounded from BF16 on the GPU by the converter; resident in VRAM |
-| Attention, GDN, shared-expert projections | Q8_0 / NVFP4 | Dense projections stored in fast decode layout |
-| Output head | F8_E4M3 rows | Rounded once from BF16 |
-| Norms, router gates, GDN conv | F32 / BF16 | Kept in float |
-| Token embedding | BF16 | Page-locked RAM |
-| MTP drafter | Q8_0 / NVFP4 | Drafting only: cannot change output |
+Method: the [quality suite](quality-suite.md). The reference is the BF16 model in vLLM writing its own greedy assistant turns
+(thinking off, Qwen's chat template) for the suite's 417 conversations, then its top-K log-probabilities over those streams. The
+pack scores through the decode path with every conversation, the long ones included (`--quality-max-context 34000`), on the
+RTX 5090 alone.
 
-## Where each stage rounds
+| Pack | Conversations, rows | KLD mean | KLD median | KLD p99 | Top-1 | PPL ratio |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| NVFP4 experts, Q8_0 attention, FP8 head | 417, 190,794 | 0.0119 ± 0.0004 | 0.0002 | 0.147 | 96.82 ± 0.10% | 1.0113 |
 
-- **Routed experts:** Activations are quantized to INT8 per row for the NVFP4 routed-expert FFN kernels (`gate_up` and `down`) in both decode and prefill; accumulation is FP32. Kernel parity (`moe_ffn_parity`) against a double-precision CPU reference matches within `4.3e-5` max abs error on `gate_up` and `down`.
-- **GDN and attention:** Shared with [Qwen3.8-27B](qwen38-27b.md#where-each-stage-rounds). Supports `--kv fp16` (default), `--kv int8`, and `--kv nvfp4`.
-- **Drafting:** Greedy output with `--spec` enabled is bitwise identical to plain decoding.
-
+The reference and its corpus are in [jesdga/basalt-quality-v2](https://huggingface.co/datasets/jesdga/basalt-quality-v2)
+(`qwen36-35b-a3b/`).
