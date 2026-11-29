@@ -81,7 +81,7 @@ private:
     bool feed(int32_t token);
     void build_first_mask();
     bool opens_block(int32_t token);
-    void mask_bias(const std::vector<float>& user_bias, bool use_cache, std::vector<float>& bias);
+    bool mask_bias(const std::vector<float>& user_bias, bool use_cache, std::vector<float>& bias);
     std::string describe() const;
 
     // a reply of blocks, outside a thinking block: where it is before (and after) the answer
@@ -91,6 +91,7 @@ private:
     PackVocab pv_;
     GrammarState st_;
     std::vector<uint8_t> mask_;
+    std::vector<float> bias_;
     bool on_ = false;
     bool thinking_ = false;
     bool blocks_ = false;        // this request's reply is read as blocks
