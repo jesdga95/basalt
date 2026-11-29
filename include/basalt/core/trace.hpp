@@ -1,6 +1,6 @@
 // include/basalt/core/trace.hpp - NVTX ranges and marks in the "basalt" domain for profiling tools.
 // A Scope opens a range around a span of host code, mark drops a point event.  Everything is built only when
-// BASALT_NVTX is on, which then requires <nvtx3/nvToolsExt.h> (a missing header is a build error); otherwise
+// BASALT_NVTX is on (CMake turns it off when the CUDA toolkit has no <nvtx3/nvToolsExt.h>); otherwise
 // every call below compiles to nothing, except a Scope given an out_ms or a Scope/mark with the trace rings on,
 // which still reads the clock.  Hot-path rules: no strings, allocation, locks, syscalls or formatting per call (the one-time
 // domain creation and string/category registration happen inside a function-local static).  Never open a Scope

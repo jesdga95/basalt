@@ -23,9 +23,16 @@ option(WERROR "Treat compiler warnings as errors" OFF)
 # allows a non-Blackwell card to serve as the expert tier, but adds build time.
 option(PEER_ADA "Compile peer kernels for sm_89 (Ada) in addition to sm_120" OFF)
 option(BASALT_NVTX "NVTX ranges and marks in domain basalt (header-only, no cost without a tool attached)" ON)
-# The define stays global on purpose: trace.hpp's inline Scope/mark must compile the same in every translation unit.
+# The define and the include stay global on purpose: trace.hpp's inline Scope/mark must compile the same in every
+# translation unit. A CUDA toolkit installed without its nvtx3 headers builds with NVTX off.
 if(BASALT_NVTX)
-  add_compile_definitions(BASALT_NVTX=1)
+  find_path(BASALT_NVTX_INCLUDE_DIR nvtx3/nvToolsExt.h HINTS ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES} NO_DEFAULT_PATH)
+  if(BASALT_NVTX_INCLUDE_DIR)
+    add_compile_definitions(BASALT_NVTX=1)
+    include_directories(SYSTEM ${BASALT_NVTX_INCLUDE_DIR})
+  else()
+    message(STATUS "basalt: NVTX off, the CUDA toolkit has no nvtx3/nvToolsExt.h")
+  endif()
 endif()
 if(BUILD_TESTING)
   enable_testing()
@@ -922,7 +929,7 @@ find_package(Threads REQUIRED)
 target_link_libraries(engine_session PUBLIC platform kernels_cpu Threads::Threads)   # the pool's sizing rule (auto_pool_workers)
 # the flight recorder over the trace rings (trace_recorder.hpp): its thread and its JSON dumps (CPU only)
 add_library(trace_recorder STATIC src/core/trace_recorder.cpp)
-target_include_directories(trace_recorder PUBLIC include PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})   # trace.hpp's nvtx3
+target_include_directories(trace_recorder PUBLIC include)
 target_link_libraries(trace_recorder PRIVATE warnings platform Threads::Threads)
 # the GBNF grammar engine and the JSON-schema and tool-call grammar builders (CPU only, no engine dependency)
 add_library(grammar STATIC src/program/grammar/grammar.cpp src/program/grammar/schema.cpp src/program/grammar/json_schema.cpp
@@ -1687,13 +1694,13 @@ basalt_cpu_test(NAME exact_slots_test COMMAND exact_slots_test)
 set_tests_properties(exact_slots_test PROPERTIES TIMEOUT 60)
 # the per-lane SPSC trace rings: order, drop-newest, wrap, a producer thread against the draining main thread (CPU only)
 add_executable(trace_ring_test tests/core/trace_ring_test.cpp)
-target_include_directories(trace_ring_test PRIVATE include ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})   # trace.hpp's nvtx3
+target_include_directories(trace_ring_test PRIVATE include)
 target_link_libraries(trace_ring_test PRIVATE warnings Threads::Threads)
 basalt_cpu_test(NAME trace_ring_test COMMAND trace_ring_test)
 set_tests_properties(trace_ring_test PROPERTIES TIMEOUT 120)
 # the flight recorder: chrome_json's exact text and a Recorder end to end - dump, window, pruning (CPU only)
 add_executable(trace_recorder_test tests/core/trace_recorder_test.cpp)
-target_include_directories(trace_recorder_test PRIVATE include ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})   # trace.hpp's nvtx3
+target_include_directories(trace_recorder_test PRIVATE include)
 target_link_libraries(trace_recorder_test PRIVATE trace_recorder warnings Threads::Threads)
 target_compile_definitions(trace_recorder_test PRIVATE BASALT_TEST_TMPDIR="${CMAKE_CURRENT_BINARY_DIR}")
 basalt_cpu_test(NAME trace_recorder_test COMMAND trace_recorder_test)
