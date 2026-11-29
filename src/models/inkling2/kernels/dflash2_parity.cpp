@@ -577,8 +577,17 @@ void test_top16_rescore(bool bench) {
         for (int i = 0; i < V; ++i) m_all = std::max(m_all, cap * std::tanh((double) lr[i] / cap));
         double l_all = 0;
         for (int i = 0; i < V; ++i) l_all += std::exp(cap * std::tanh((double) lr[i] / cap) - m_all);
-        for (int k = 0; k < kDf2TopK; ++k)
-            l_all -= std::exp(cap * std::tanh((double) lr[cand_h[(size_t) r * 32 + k]] / cap) - m_all);
+        bool ids_in = true;
+        for (int k = 0; k < kDf2TopK; ++k) {
+            const int32_t id = cand_h[(size_t) r * 32 + k];
+            if (id < 0 || id >= V) ids_in = false;
+            else l_all -= std::exp(cap * std::tanh((double) lr[id] / cap) - m_all);
+        }
+        if (!ids_in) {
+            std::printf("  top16 rescore: row %d kept an id out of the vocabulary FAIL\n", r);
+            ++failures;
+            continue;
+        }
         got_tail.push_back(tail_h[2 * r]);
         ref_tail.push_back(m_all);
         got_tail.push_back(tail_h[2 * r + 1]);
