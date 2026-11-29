@@ -110,18 +110,19 @@ bool CheckpointDeferral::reserve(size_t bytes, std::string& error) {
     if (bytes <= cap_ || !bytes) return true;
     if (dst_ && !finish(error)) return false;
     release();
-    if (cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking) != cudaSuccess ||
-        cudaEventCreateWithFlags(&snapshot_, cudaEventDisableTiming) != cudaSuccess ||
-        cudaEventCreateWithFlags(&landed_, cudaEventDisableTiming) != cudaSuccess) {
-        cudaGetLastError();
+    cudaError_t e = cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking);
+    if (e == cudaSuccess) e = cudaEventCreateWithFlags(&snapshot_, cudaEventDisableTiming);
+    if (e == cudaSuccess) e = cudaEventCreateWithFlags(&landed_, cudaEventDisableTiming);
+    if (e != cudaSuccess) {
         release();
-        error = "cannot create the deferred checkpoint stream";
+        error = std::string("cannot create the deferred checkpoint stream: ") + cudaGetErrorString(e);
         return false;
     }
-    if (cudaMalloc((void**) &spare_, bytes) != cudaSuccess || cudaHostAlloc((void**) &bounce_, kBounceBytes, cudaHostAllocPortable) != cudaSuccess) {
-        cudaGetLastError();
+    e = cudaMalloc((void**) &spare_, bytes);
+    if (e == cudaSuccess) e = cudaHostAlloc((void**) &bounce_, kBounceBytes, cudaHostAllocPortable);
+    if (e != cudaSuccess) {
         release();
-        error = "cannot allocate the deferred checkpoint buffer";
+        error = std::string("cannot allocate the deferred checkpoint buffer: ") + cudaGetErrorString(e);
         return false;
     }
     cap_ = bytes;
