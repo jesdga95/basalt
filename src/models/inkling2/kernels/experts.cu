@@ -153,11 +153,14 @@ __global__ void __launch_bounds__(256) finish_row_kernel(Finish f) {
 }
 
 // The tile shapes by the call's pairs: few pairs (a single conversation's window) take 8-entry tiles, whose weights are
-// most of the bytes: NVFP4 gate/up items of 64 rows and eight stages (an item an SM, seven chunks in flight), MXFP8 items
-// of 128 rows and three stages, NVFP4 downs 64 rows and three stages; more take 16-entry tiles of 128 rows; a wide batch
-// 32-entry tiles of 128 rows NVFP4 (an item reads its entries' activations once for twice the weight rows), 64 MXFP8.
-// Every shape gives an entry the same bits. MXFP8 rows are twice the bytes: two stages for the wider tiles.
-constexpr int kSmallPairs = 128, kWidePairs = 1024;
+// most of the bytes. One or two rows (whose experts the window reads ahead into L2) take items of 64 rows and three
+// stages; more rows read their weights from DRAM: NVFP4 gate/up items of 64 rows and eight stages (an item an SM, seven
+// chunks in flight), MXFP8 items of 128 rows and three stages, NVFP4 downs 64 rows and three stages. More pairs take
+// 16-entry tiles of 128 rows; a wide batch 32-entry tiles of 128 rows NVFP4 (an item reads its entries' activations once
+// for twice the weight rows), 64 MXFP8. Every shape gives an entry the same bits. MXFP8 rows are twice the bytes: two
+// stages for the wider tiles.
+constexpr int kNarrowPairs = 24, kSmallPairs = 128, kWidePairs = 1024;   // 24: three rows of eight experts
+template<int TY, int K> using Narrow = xt::Cfg<TY, K, 8, 64, 3>;
 template<int TY, int K> using Small = xt::Cfg<TY, K, 8, TY == xt::kNvfp4 ? 64 : 128, 3>;
 template<int TY, int K> using SmallGu = xt::Cfg<TY, K, 8, TY == xt::kNvfp4 ? 64 : 128, TY == xt::kNvfp4 ? 8 : 3>;
 template<int TY, int K> using Mid = xt::Cfg<TY, K, 16, 128, 2>;
@@ -222,7 +225,10 @@ void experts_gate_up(const ExpertCall& e, void* stream) {
     check_call(e, "experts_gate_up");
     cudaStream_t s = (cudaStream_t) stream;
     const bool mx = e.L.gu_type == xt::kMxfp8;
-    if (e.pairs < kSmallPairs) {
+    if (e.pairs < kNarrowPairs) {
+        if (mx) gate_up_one<xt::kMxfp8, Narrow<xt::kMxfp8, kWidth>>(e, s);
+        else gate_up_one<xt::kNvfp4, Narrow<xt::kNvfp4, kWidth>>(e, s);
+    } else if (e.pairs < kSmallPairs) {
         if (mx) gate_up_one<xt::kMxfp8, SmallGu<xt::kMxfp8, kWidth>>(e, s);
         else gate_up_one<xt::kNvfp4, SmallGu<xt::kNvfp4, kWidth>>(e, s);
     } else if (e.pairs < kWidePairs) {
@@ -268,7 +274,10 @@ void down_any(const ExpertCall& e, const MoeFinish& mf, int rows, bool fin, void
     cudaStream_t s = (cudaStream_t) stream;
     const Finish f = finish_of(e, mf, rows);
     const bool mx = e.L.gu_type == xt::kMxfp8;
-    if (e.pairs < kSmallPairs) {
+    if (e.pairs < kNarrowPairs) {
+        if (mx) down_one<xt::kMxfp8, Narrow<xt::kMxfp8, kFf>>(e, f, fin, s);
+        else down_one<xt::kNvfp4, Narrow<xt::kNvfp4, kFf>>(e, f, fin, s);
+    } else if (e.pairs < kSmallPairs) {
         if (mx) down_one<xt::kMxfp8, Small<xt::kMxfp8, kFf>>(e, f, fin, s);
         else down_one<xt::kNvfp4, Small<xt::kNvfp4, kFf>>(e, f, fin, s);
     } else if (e.pairs < kWidePairs) {

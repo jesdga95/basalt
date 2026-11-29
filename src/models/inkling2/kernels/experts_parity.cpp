@@ -565,9 +565,10 @@ void bench(int type, bool same) {
 }
 
 // --bench-small: a single conversation's window of T = 1..8 rows over 128 distinct experts (every row routes 8 of them at
-// random), L2 cleared before each call unless warm; medians of many calls of several routings. gate/up, down and finish
+// random), L2 cleared before each call unless hot; medians of many calls of several routings. gate/up, down and finish
 // each alone; "path" the engine's chain with RAM experts (gate/up, the down's card rows, the finish), "card" the chain
-// with every expert on the card (gate/up, the down with the finish in its blocks), "warm" the path with L2 not cleared.
+// with every expert on the card (gate/up, the down with the finish in its blocks), "hot" the path right after the same call
+// (its experts in L2, as the window's read-ahead leaves them).
 float median(std::vector<float> v) {
     std::sort(v.begin(), v.end());
     return v[v.size() / 2];
@@ -630,12 +631,12 @@ void bench_small(int type) {
             experts_down(e, f, c.rows, st);
         };
         const float t_gu = timed(true, none, gu), t_dn = timed(true, gu, dn), t_fin = timed(true, path, fin);
-        const float t_path = timed(true, none, path), t_card = timed(true, none, card), t_warm = timed(false, none, path);
+        const float t_path = timed(true, none, path), t_card = timed(true, none, card), t_hot = timed(false, path, path);
         if (cudaGetLastError() != cudaSuccess) ++failures;
         const double bytes = distinct * (double) X.L.bytes;
-        std::printf("bench experts %s T=%d: gate/up %6.1f  down %6.1f  finish %5.1f  path %6.1f  card %6.1f  warm %6.1f us"
+        std::printf("bench experts %s T=%d: gate/up %6.1f  down %6.1f  finish %5.1f  path %6.1f  card %6.1f  hot %6.1f us"
                     "  %5.1f experts  %4.0f GB/s\n",
-                    type == 40 ? "NVFP4" : "MXFP8", T, t_gu, t_dn, t_fin, t_path, t_card, t_warm, distinct, bytes / (t_path * 1e3));
+                    type == 40 ? "NVFP4" : "MXFP8", T, t_gu, t_dn, t_fin, t_path, t_card, t_hot, distinct, bytes / (t_path * 1e3));
     }
     cudaStreamDestroy(st);
 }
