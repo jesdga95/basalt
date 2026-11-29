@@ -452,7 +452,7 @@ def make_handler(target: Service | Router):
                                 return
                         else:
                             svcs = list(router.services) if hasattr(router, "services") else [router.shown()]
-                        entries = [(router.metrics(s), s.prom_snapshot()) for s in svcs]
+                        entries = [(router.metrics(s, own_queue=True), s.prom_snapshot()) for s in svcs]
                         body = render_prometheus(entries).encode("utf-8")
                         self.send_response(200)
                         self.send_header("Content-Type", PROM_CT)
