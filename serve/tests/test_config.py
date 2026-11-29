@@ -109,6 +109,15 @@ class ConfigFile(unittest.TestCase):
         self.assertEqual(cfg.models[0].argv, ["--model", str(here / "m" / "x.basalt")])
         self.assertEqual(cfg.models[0].path, str(here / "m" / "x.basalt"))
 
+    def test_ablate_bank(self):
+        p = conf({"models": [{"model": "m.basalt", "ablate": "banks/refusal.gguf", "ablate-quant": "IQ3_S"}]})
+        cfg = load_config_file(p, build_parser())
+        here = Path(p).resolve().parent
+        self.assertEqual(cfg.models[0].path, str(here / "m.basalt"))
+        self.assertEqual(cfg.models[0].argv, ["--model", str(here / "m.basalt")])
+        self.assertEqual(cfg.models[0].own_words, ["--ablate", str(here / "banks" / "refusal.gguf"),
+                                                   "--ablate-quant", "IQ3_S"])
+
     def test_the_exact_shape(self):
         p = conf({"engine": {"conversation-cache-disk-mib": 32768, "idle-sleep": 300, "pool-workers": 8, "vram-reserve-mib": 500},
                   "models": [{"alias": "Qwen 3.8 FN", "gpu": "all", "gpu-mode": "peer", "kv": "int8", "max-context": 262144,

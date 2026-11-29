@@ -18,6 +18,7 @@ from serve.util.console import tagged
 CONFIG_VERSION = 2                          # the config file's "version"; a file without one is this format's first
 PARALLEL_MAX = 64                           # the most batch slots; each engine refuses a start above its own
 CONFIG_PATHS = ("model", "tokenizer", "image-dir")       # relative to the config file
+ENGINE_PATHS = frozenset({"ablate"})                     # engine flag values that are files relative to the config file
 # a model entry's own, and what it may also inherit from the top-level "engine"; other server options are the server's
 ENTRY_OPTIONS = frozenset({"model", "alias"})
 MODEL_OPTIONS = frozenset({
@@ -70,10 +71,10 @@ def split_engine_extras(extras: list[str]) -> list[str]:
 ENGINE_VALUE_FORMS = {"control-vector-layer-range": ["start", "end"]}
 
 
-def engine_words(key: str, value) -> list[str]:
+def engine_words(key: str, value, here: Path | None = None) -> list[str]:
     """The engine words for one config entry: a switch is true (the flag) or false (nothing), a string or number is
-    one value, and a flag that takes several values (`ENGINE_VALUE_FORMS`) is a list of exactly that many. ValueError
-    otherwise."""
+    one value, and a flag that takes several values (`ENGINE_VALUE_FORMS`) is a list of exactly that many. File values
+    (`ENGINE_PATHS`) resolve against `here`, the config file's folder. ValueError otherwise."""
     name = str(key).strip().lower().replace("_", "-").removeprefix("--")
     flag = "--" + name
     if isinstance(value, bool):
@@ -88,6 +89,8 @@ def engine_words(key: str, value) -> list[str]:
     for item in items:
         if isinstance(item, bool) or not isinstance(item, (str, int, float)) or str(item).strip() == "":
             raise ValueError(f"engine.{key}: expected a string or number, or true/false for a switch, not {value!r}")
+    if name in ENGINE_PATHS and here is not None:
+        items = [str(here / os.path.expanduser(str(item))) for item in items]
     return [flag, *(str(item) for item in items)]
 
 
@@ -215,7 +218,7 @@ def load_config_file(path: str, ap: argparse.ArgumentParser) -> ConfigFile:
         elif name in known:
             raise ValueError(f'engine.{key}: a server option, set it under "server"')
         else:
-            shared_engine[name] = engine_words(key, value)
+            shared_engine[name] = engine_words(key, value, here)
     models: list[ModelEntry] = []
     for i, entry in enumerate(entries):
         where = f"models[{i}]"
@@ -230,7 +233,7 @@ def load_config_file(path: str, ap: argparse.ArgumentParser) -> ConfigFile:
             elif name in known:
                 raise ValueError(f'{where}.{key}: a server option, set it under "server"')
             else:
-                entry_engine[name] = engine_words(key, value)
+                entry_engine[name] = engine_words(key, value, here)
         argv = [w for k, words in shared_model.items() if k not in entry_model for w in words]
         argv += [w for words in entry_model.values() for w in words]
         s_words = [w for k, words in shared_engine.items() if k not in entry_engine for w in words]
