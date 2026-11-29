@@ -188,6 +188,122 @@ void q8_0_dot(const block_q8_0* x, int nb, const void* const* act, int nt, float
     for (int t = 0; t < nt; ++t) res[t] = hsum_float_8(acc[t]);
 }
 
+// ---- Q6_K x Q8_K (ggml_vec_dot_q6_K_q8_K, __AVX2__), multi-token, bit-exact
+// Precomputes q8s = _mm256_maddubs_epi16(32, q8) once per token across all rows of the strip,
+// and unpacks each Q6_K weight block once for all NT tokens in the verify window.
+constexpr int kQ6kMaxNb = 32;   // up to n = 8192 (32 * 256)
+
+alignas(16) const uint8_t k_q6k_scale_shuffle[128] = {
+     0, 0, 0, 0, 0, 0, 0, 0,  1, 1, 1, 1, 1, 1, 1, 1,
+     2, 2, 2, 2, 2, 2, 2, 2,  3, 3, 3, 3, 3, 3, 3, 3,
+     4, 4, 4, 4, 4, 4, 4, 4,  5, 5, 5, 5, 5, 5, 5, 5,
+     6, 6, 6, 6, 6, 6, 6, 6,  7, 7, 7, 7, 7, 7, 7, 7,
+     8, 8, 8, 8, 8, 8, 8, 8,  9, 9, 9, 9, 9, 9, 9, 9,
+    10,10,10,10,10,10,10,10, 11,11,11,11,11,11,11,11,
+    12,12,12,12,12,12,12,12, 13,13,13,13,13,13,13,13,
+    14,14,14,14,14,14,14,14, 15,15,15,15,15,15,15,15,
+};
+
+struct Q6kActPrep {
+    // Contiguous [block * 8 + k][t] layout: linear L1 walk, zero pointer chasing inside the hot loop.
+    alignas(32) __m256i q8[kQ6kMaxNb * 8][MAXT];
+    alignas(32) __m256i q8s[kQ6kMaxNb * 8][MAXT];
+    float yd[kQ6kMaxNb][MAXT];
+};
+
+inline void q6k_prep_act(const void* const* act, int m, int nb, Q6kActPrep& p) {
+    const __m256i m32s = _mm256_set1_epi8(32);
+    for (int t = 0; t < m; ++t) {
+        const auto* y = (const block_q8_K*) act[t];
+        for (int i = 0; i < nb; ++i) {
+            p.yd[i][t] = y[i].d;
+            const int8_t* qs = y[i].qs;
+            for (int k = 0; k < 8; ++k) {
+                const __m256i v = _mm256_loadu_si256((const __m256i*) (qs + k * 32));
+                p.q8[i * 8 + k][t] = v;
+                p.q8s[i * 8 + k][t] = _mm256_maddubs_epi16(m32s, v);
+            }
+        }
+    }
+}
+
+template<int NT>
+inline void q6k_dot_row_nt(const block_q6_K* x, int nb, const Q6kActPrep& p, float* res) {
+    const __m256i m4 = _mm256_set1_epi8(0xF);
+    const __m256i m2 = _mm256_set1_epi8(3);
+    alignas(32) __m256 acc[NT];
+    for (int t = 0; t < NT; ++t) acc[t] = _mm256_setzero_ps();
+
+    for (int i = 0; i < nb; ++i) {
+        const float xd = h2f(x[i].d);
+        const uint8_t* q4 = x[i].ql;
+        const uint8_t* qh = x[i].qh;
+        const __m128i scales = _mm_loadu_si128((const __m128i*) x[i].scales);
+
+        __m256i sumi[NT];
+        for (int t = 0; t < NT; ++t) sumi[t] = _mm256_setzero_si256();
+
+        auto accum_quarter = [&](const __m256i w, int sub_k) {
+            const __m128i sc8 = _mm_shuffle_epi8(scales, _mm_load_si128((const __m128i*) k_q6k_scale_shuffle + sub_k));
+            const __m256i sc16 = _mm256_cvtepi8_epi16(sc8);
+            const __m256i* q8_row = p.q8[i * 8 + sub_k];
+            const __m256i* q8s_row = p.q8s[i * 8 + sub_k];
+            for (int t = 0; t < NT; ++t) {
+                const __m256i p16 = _mm256_sub_epi16(_mm256_maddubs_epi16(w, q8_row[t]), q8s_row[t]);
+                sumi[t] = _mm256_add_epi32(sumi[t], _mm256_madd_epi16(sc16, p16));
+            }
+        };
+
+        for (int j = 0; j < 2; ++j) {
+            const __m256i q4bits1 = _mm256_loadu_si256((const __m256i*) (q4 + j * 64 + 0));
+            const __m256i q4bits2 = _mm256_loadu_si256((const __m256i*) (q4 + j * 64 + 32));
+            const __m256i q4bitsH = _mm256_loadu_si256((const __m256i*) (qh + j * 32));
+
+            const int bk = j * 4;
+            accum_quarter(_mm256_or_si256(_mm256_and_si256(q4bits1, m4),
+                                          _mm256_slli_epi16(_mm256_and_si256(q4bitsH, m2), 4)),
+                          bk + 0);
+            accum_quarter(_mm256_or_si256(_mm256_and_si256(q4bits2, m4),
+                                          _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(q4bitsH, 2), m2), 4)),
+                          bk + 1);
+            accum_quarter(_mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(q4bits1, 4), m4),
+                                          _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(q4bitsH, 4), m2), 4)),
+                          bk + 2);
+            accum_quarter(_mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(q4bits2, 4), m4),
+                                          _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(q4bitsH, 6), m2), 4)),
+                          bk + 3);
+        }
+
+        const float* yd_row = p.yd[i];
+        for (int t = 0; t < NT; ++t) {
+            const float d = yd_row[t] * xd;
+            acc[t] = _mm256_fmadd_ps(_mm256_broadcast_ss(&d), _mm256_cvtepi32_ps(sumi[t]), acc[t]);
+        }
+    }
+
+    for (int t = 0; t < NT; ++t) res[t] = hsum_float_8(acc[t]);
+}
+
+template<int NT>
+void q6k_gu_chunk(const uint8_t* blob, size_t gu_row, size_t up_off, int nb, const SwiGlu& glu, const Q6kActPrep& p,
+                  float* const* ff, int r0, int r1) {
+    float g[NT], u[NT];
+    for (int r = r0; r < r1; ++r) {
+        q6k_dot_row_nt<NT>((const block_q6_K*) (blob + (size_t) r * gu_row), nb, p, g);
+        q6k_dot_row_nt<NT>((const block_q6_K*) (blob + up_off + (size_t) r * gu_row), nb, p, u);
+        for (int t = 0; t < NT; ++t) ff[t][r] = swiglu(glu, g[t], u[t]);
+    }
+}
+
+template<int NT>
+void q6k_down_chunk(const uint8_t* w, size_t row_bytes, int nb, const Q6kActPrep& p, float* const* out, int r0, int r1) {
+    float s[NT];
+    for (int r = r0; r < r1; ++r) {
+        q6k_dot_row_nt<NT>((const block_q6_K*) (w + (size_t) r * row_bytes), nb, p, s);
+        for (int t = 0; t < NT; ++t) out[t][r] = s[t];
+    }
+}
+
 void dot_rows(int type, const uint8_t* row, int n, const void* const* act, int nt, float* res) {
     switch (type) {
         case 12: q4k_dot((const block_q4_K*) row, n / QK_K, act, nt, res); break;
@@ -252,6 +368,52 @@ void kq256_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void*
         for (int r = r0; r < r1; ++r) {
             dot_rows(type, w + (size_t) r * row_bytes, n, act + t0, m, s);
             for (int t = 0; t < m; ++t) out[t0 + t][r] = s[t];
+        }
+    }
+}
+
+bool q6k_256_fits(int n) noexcept { return n > 0 && (n % QK_K) == 0 && (n / QK_K) <= kQ6kMaxNb; }
+
+void q6k_256_gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const SwiGlu& glu,
+                     const void* const* act, int nt, float* const* ff, int r0, int r1) {
+    if (r0 >= r1 || nt <= 0) return;
+    const int nb = n / QK_K;
+    thread_local Q6kActPrep prep;
+    for (int t0 = 0; t0 < nt; t0 += MAXT) {
+        const int m = nt - t0 < MAXT ? nt - t0 : MAXT;
+        q6k_prep_act(act + t0, m, nb, prep);
+        switch (m) {
+            case 1: q6k_gu_chunk<1>(blob, gu_row, up_off, nb, glu, prep, ff + t0, r0, r1); break;
+            case 2: q6k_gu_chunk<2>(blob, gu_row, up_off, nb, glu, prep, ff + t0, r0, r1); break;
+            case 3: q6k_gu_chunk<3>(blob, gu_row, up_off, nb, glu, prep, ff + t0, r0, r1); break;
+            case 4: q6k_gu_chunk<4>(blob, gu_row, up_off, nb, glu, prep, ff + t0, r0, r1); break;
+            case 5: q6k_gu_chunk<5>(blob, gu_row, up_off, nb, glu, prep, ff + t0, r0, r1); break;
+            case 6: q6k_gu_chunk<6>(blob, gu_row, up_off, nb, glu, prep, ff + t0, r0, r1); break;
+            case 7: q6k_gu_chunk<7>(blob, gu_row, up_off, nb, glu, prep, ff + t0, r0, r1); break;
+            case 8: q6k_gu_chunk<8>(blob, gu_row, up_off, nb, glu, prep, ff + t0, r0, r1); break;
+            default: break;
+        }
+    }
+}
+
+void q6k_256_down_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
+                       int r0, int r1) {
+    if (r0 >= r1 || nt <= 0) return;
+    const int nb = n / QK_K;
+    thread_local Q6kActPrep prep;
+    for (int t0 = 0; t0 < nt; t0 += MAXT) {
+        const int m = nt - t0 < MAXT ? nt - t0 : MAXT;
+        q6k_prep_act(act + t0, m, nb, prep);
+        switch (m) {
+            case 1: q6k_down_chunk<1>(w, row_bytes, nb, prep, out + t0, r0, r1); break;
+            case 2: q6k_down_chunk<2>(w, row_bytes, nb, prep, out + t0, r0, r1); break;
+            case 3: q6k_down_chunk<3>(w, row_bytes, nb, prep, out + t0, r0, r1); break;
+            case 4: q6k_down_chunk<4>(w, row_bytes, nb, prep, out + t0, r0, r1); break;
+            case 5: q6k_down_chunk<5>(w, row_bytes, nb, prep, out + t0, r0, r1); break;
+            case 6: q6k_down_chunk<6>(w, row_bytes, nb, prep, out + t0, r0, r1); break;
+            case 7: q6k_down_chunk<7>(w, row_bytes, nb, prep, out + t0, r0, r1); break;
+            case 8: q6k_down_chunk<8>(w, row_bytes, nb, prep, out + t0, r0, r1); break;
+            default: break;
         }
     }
 }

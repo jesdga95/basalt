@@ -305,6 +305,12 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
         mxfp4_256_gu_rows(blob, f.gu_row, f.up_off, n, glu_of(f), act, nt, ff, r0, r1);
         return;
     }
+    // Q6_K multi-token AVX2 kernel (bitwise equal per token to ggml_vec_dot_q6_K_q8_K on both AVX2 and AVX-512 CPUs,
+    // since ggml_vec_dot_q6_K_q8_K uses the same 256-bit path on both; supports all SwiGLU modes).
+    if (avx2 && f.gu_type == GGML_TYPE_Q6_K && !f.tail && q6k_256_fits(n)) {
+        q6k_256_gu_rows(blob, f.gu_row, f.up_off, n, glu_of(f), act, nt, ff, r0, r1);
+        return;
+    }
     gu_rows_ggml(f, blob, act, nt, ff, r0, r1, sg, su);
 }
 
@@ -321,6 +327,11 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
         return;
     }
     const int n = (int) f.n_ff;
+    // Q6_K multi-token AVX2 kernel (bitwise equal per token to ggml_vec_dot_q6_K_q8_K on both AVX2 and AVX-512 CPUs).
+    if (cpu_avx2_ok() && f.d_type == GGML_TYPE_Q6_K && !f.tail && q6k_256_fits(n)) {
+        q6k_256_down_rows(blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
+        return;
+    }
     // Larger Q5_1 groups amortize the shared unpack; small groups keep the per-token dot.
     if (f.d_type == GGML_TYPE_Q5_1 && nt >= 3 && cpu_avx2_ok()) {
         kq256_rows(f.d_type, blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
