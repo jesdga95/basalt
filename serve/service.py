@@ -94,6 +94,7 @@ class Service:
         """This model's row in /v1/models."""
         value = "loading" if self.loading else "loaded" if self.loaded() else "unloaded"
         return {"id": self.model, "object": "model", "created": int(self.started_at), "owned_by": "basalt",
+                "source": "preset",
                 "status": {"value": value},
                 "asleep": getattr(self.engine, "asleep", False) is True,
                 "meta": {"n_ctx": self.engine.max_context},
