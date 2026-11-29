@@ -48,6 +48,12 @@ public:
         add(counts, n_expert, where, bank_, loan_);
         seen_ = counts;
     }
+    /// Start a new accounting period: the device counters are cleared, so the snapshot must not subtract old counts.
+    void reset() {
+        seen_.clear();
+        bank_ = {};
+        loan_ = 0;
+    }
 
 private:
     template <class Where>

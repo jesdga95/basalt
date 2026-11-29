@@ -1332,10 +1332,17 @@ public:
     void reset_expert_counts() override {
         // `hits` is a subset sum over the experts that are on the card NOW, so differencing it against a session-old
         // baseline measures two different subsets: an expert promoted mid-session brings its whole history into the card
-        // sum and the reported ratio climbs past 100% (193% observed).  Zeroing the device tally and the map's snapshot at
-        // the start of a request makes the pair describe one request's real lookups.
-        if (ex_tally_ && stream_) cudaMemsetAsync(ex_tally_, 0, (size_t) expert_pairs() * 4, stream_);
+        // sum and the reported ratio climbs past 100%.  Zero the device tallies and both snapshots at the start of a
+        // request so they describe one request's real lookups.
+        const size_t n = (size_t) expert_pairs() * 4;
+        for (const Lane& k : lane_) {
+            if (!k.ex_tally) continue;
+            const core::OnDevice on(k.device);
+            cudaMemsetAsync(k.ex_tally, 0, n, k.stream);
+        }
         lookups_ = 0;
+        tally_dirty_ = true;
+        hits_.reset();
         map_.reset();
     }
     ExpertCounts expert_counts() const override {
