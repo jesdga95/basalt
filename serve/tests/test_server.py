@@ -4011,5 +4011,19 @@ class DebugGapWords(unittest.TestCase):
         self.assertEqual(debug_gap_words(True, None, []), [])                 # an engine we could not ask
 
 
+class DebugTraceWords(unittest.TestCase):
+    """--debug adds --trace-ring to the engine words, once, and only when the engine knows the flag."""
+
+    def test_the_flag_reaches_the_engine_words_once(self):
+        from serve.server import debug_trace_words
+
+        self.assertEqual(debug_trace_words(True, ["--trace-ring", "--grammar"], []), ["--trace-ring"])
+        self.assertEqual(debug_trace_words(False, ["--trace-ring"], []), [])
+        self.assertEqual(debug_trace_words(True, ["--trace-ring"], ["--trace-ring", "5"]), [])
+        self.assertEqual(debug_trace_words(True, ["--trace-ring"], ["--trace-ring=5"]), [])
+        self.assertEqual(debug_trace_words(True, ["--grammar"], []), [])      # the engine does not know the flag
+        self.assertEqual(debug_trace_words(True, None, []), [])               # an engine we could not ask
+
+
 if __name__ == "__main__":
     unittest.main()
