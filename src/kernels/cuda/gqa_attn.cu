@@ -574,8 +574,8 @@ __global__ void __launch_bounds__(128, HD == 128 ? 3 : 1)
 // block takes two tiles of a segment (K and V staged once for 32 rows) when its split holds at least 4 chunks: below
 // that the second tile's latency costs more than the reads it saves.  At 256 one tile (the static shared-memory budget).
 // `wide` (a drafter's call, whose rows need not match gqa_window_attn's bits): a split takes four chunks at least
-// and a block both tiles of a segment's rows, reading their keys once; the splits follow the capacity alone, so a
-// segment's rows are the same in a launch of any segment count.
+// and a block both tiles of a segment's rows, reading their keys once; the splits follow n_chunks alone, so at a fixed
+// n_chunks a segment's rows are the same in a launch of any segments.
 template <int HD>
 void launch_segs(const float* q, int n_head, int n_kv, DecSegs& segs, float* scratch, int n_chunks, float* out, cudaStream_t s,
                  const float* gate_q = nullptr, uint16_t* gated16 = nullptr, bool wide = false) {

@@ -13,7 +13,8 @@
 // The segmented reader (gqa_window_attn_segs): int8 and fp16 segments over distinct caches and depths, each bitwise its
 // own solo call; segment 1 read with segment 0's scales must differ.
 // The wide reader (a drafter's `wide` call) at DFlash 2's geometry (32 query heads, a block of 8 rows over a 2,048-position
-// window in a ring of 2,112 cells): near the reference, a segment's rows bitwise the same alone and among 16.
+// window in a ring of 2,112 cells, the ring's cells as the split budget): near the reference, and a segment's rows bitwise
+// the same alone and among 16 of mixed depths (shallow blocks of a few chunks beside full windows).
 // --bench: the full-attention layer's call (a window of 1..32 rows over every cell) at 4K..160K cells, fp16 and int8, us per
 // call and the K/V bytes read once per call over that time, the sliding layer's call, and DFlash 2's window call plain
 // and wide, with its ring in L2 and out of it.  Exit 77 without a GPU.
@@ -438,7 +439,7 @@ int main(int argc, char** argv) {
     {
         constexpr int DH = 32, DT = 8, NS = 16;
         const int64_t dwin = 2048, dcap = dwin + 64;
-        const int64_t scells = dwin + DT - 1 + 64;   // the drafter's cells: its window, the block's rows past it, 64 more
+        const int64_t scells = dcap;   // the drafter's split budget: its ring's cells, at every depth
         Cache dc = make_cache(dcap, rng);
         const size_t blk = (size_t) DT * DH * HD;
         std::vector<float> dqh((size_t) NS * blk);
@@ -450,7 +451,8 @@ int main(int argc, char** argv) {
         float* dscr2 = dev<float>(basalt::kernels::gqa_decode_scratch_floats(scells, NS * DT, DH, HD));
         basalt::kernels::GqaWindowSeg segs[NS];
         for (int k = 0; k < NS; ++k) {
-            const int64_t pos = 100003 + 131 * k;   // a wrapped ring, windows off the chunk grid
+            // a wrapped ring with windows off the chunk grid; every third block shallow (positions 127 .. 232)
+            const int64_t pos = k % 3 == 1 ? 120 + 7 * k : 100003 + 131 * k;
             segs[k] = {dc.dk, dc.dv, pos, DT, pos + DT, dwin, dcap, false};
         }
         basalt::kernels::gqa_window_attn_segs(ddq, DH, NKV, HD, segs, NS, dscr2, scells, dall, S, true);
@@ -465,16 +467,17 @@ int main(int argc, char** argv) {
             ck(cudaStreamSynchronize(S), "wide attention");
             ck(cudaMemcpy(one.data(), done, blk * 4, cudaMemcpyDeviceToHost), "copy");
             if (std::memcmp(one.data(), &all[k * blk], blk * 4)) ++seg_diff;
-            if (k % 4) continue;
+            if (k % 2) continue;
             for (int t = 0; t < DT; ++t) {
-                ref_row(&dqh[k * blk + (size_t) t * DH * HD], dc, segs[k].pos0 + t - dwin + 1, segs[k].hi, want.data(), DH);
+                ref_row(&dqh[k * blk + (size_t) t * DH * HD], dc, std::max<int64_t>(0, segs[k].pos0 + t - dwin + 1), segs[k].hi,
+                        want.data(), DH);
                 for (int j = 0; j < DH * HD; ++j)
                     worst_w = std::max(worst_w, std::fabs(one[(size_t) t * DH * HD + j] - want[(size_t) j]));
             }
         }
         std::printf("gqa_window_attn_segs wide, DFlash 2 window: max abs %.3g vs double%s\n", worst_w, worst_w > 2e-3 ? "  FAIL" : "");
         if (worst_w > 2e-3) ++fails;
-        std::printf("gqa_window_attn_segs wide: %d segments' rows = each alone: %s (%d differ)\n", NS, seg_diff ? "NO" : "yes",
+        std::printf("gqa_window_attn_segs wide: %d segments' rows, mixed depths, = each alone: %s (%d differ)\n", NS, seg_diff ? "NO" : "yes",
                     seg_diff);
         if (seg_diff) ++fails;
         if (bench) {
