@@ -259,7 +259,13 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         f.gelu = el.gelu;
         fmt_.push_back(f);
     }
-    act_ = (uint8_t*) platform::alloc_aligned(kernels::cpu::kNativeActBytes * kMaxWindow, 64);
+    act_stride_ = kernels::cpu::native_act_stride();   // the layout is loaded before the tier (an EXL3 layer's floats are wider)
+    for (const kernels::cpu::NativeFmt& f : fmt_)
+        if (f.act_bytes > act_stride_) {
+            err = s_.name + ": a layer's activation is larger than the CPU rows' buffer";
+            return false;
+        }
+    act_ = (uint8_t*) platform::alloc_aligned(act_stride_ * kMaxWindow, 64);
     const kernels::cpu::PoolAffinity affinity = s_.pool_affinity_given ? s_.pool_affinity : kernels::cpu::PoolAffinity::All;
     if (s_.shared_pool)
         pool_ = s_.shared_pool;   // the second card's tier joins the first's pool: the workers run once for both cards
@@ -983,10 +989,10 @@ void ExpertTier::start_cpu_window(int layer, const float* x, const Lookup& lk, c
         for (int j = 0; j < use[i].nt; ++j) {
             const int t = use[i].tok[j];
             if (!quantized[t]) {
-                kernels::cpu::native_quant_act(f, x + (size_t) t * n_embd, act_ + (size_t) t * kernels::cpu::kNativeActBytes);
+                kernels::cpu::native_quant_act(f, x + (size_t) t * n_embd, act_ + (size_t) t * act_stride_);
                 quantized[t] = true;
             }
-            cpu_jobs_[n].nact[j] = act_ + (size_t) t * kernels::cpu::kNativeActBytes;
+            cpu_jobs_[n].nact[j] = act_ + (size_t) t * act_stride_;
             cpu_jobs_[n].out[j] = rows + (size_t) use[i].row[j] * n_embd;
         }
         ++n;

@@ -108,6 +108,29 @@ inline const char* ggml_type_name(uint32_t t) {
         return "NVFP4_PLANES";
     case 46:
         return "MXFP8";
+    // EXL3 mul1 experts (kernels/cpu/exl3_cpu.hpp): 160 + 2 K
+    case 162:
+        return "EXL3_1";
+    case 163:
+        return "EXL3_1_5";
+    case 164:
+        return "EXL3_2";
+    case 165:
+        return "EXL3_2_5";
+    case 166:
+        return "EXL3_3";
+    case 167:
+        return "EXL3_3_5";
+    case 168:
+        return "EXL3_4";
+    case 170:
+        return "EXL3_5";
+    case 172:
+        return "EXL3_6";
+    case 174:
+        return "EXL3_7";
+    case 176:
+        return "EXL3_8";
     default:
         return "?";
     }
