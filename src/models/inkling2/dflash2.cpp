@@ -703,7 +703,8 @@ model::Result Dflash2Hook::draft_end(int32_t* ids, float* conf, int max_n, int& 
     if (cudaStreamSynchronize((cudaStream_t) stream) != cudaSuccess)
         return {model::Status::Error, std::string("inkling2: dflash2 drafter: ") + cudaGetErrorString(cudaGetLastError())};
     const int lim = std::min(pending_, max_n);
-    for (int i = 0; i < lim; ++i) {
+    // the drafts end at the first id that is no token
+    for (int i = 0; i < lim && ids_h_[i] >= 0 && ids_h_[i] < w_->n_vocab; ++i) {
         ids[i] = ids_h_[i];
         conf[i] = conf_h_[i];
         ++n;
@@ -1126,7 +1127,8 @@ model::Result Dflash2Batch::take(int slot, int pending, int32_t* ids, float* con
     const int lim = std::min(pending, max_n);
     const int32_t* si = ids_h_ + (size_t) slot * kDf2Block;
     const float* sc = conf_h_ + (size_t) slot * kDf2Block;
-    for (int i = 0; i < lim; ++i) {
+    // the drafts end at the first id that is no token
+    for (int i = 0; i < lim && si[i] >= 0 && si[i] < w_->n_vocab; ++i) {
         ids[i] = si[i];
         conf[i] = sc[i];
         ++n;

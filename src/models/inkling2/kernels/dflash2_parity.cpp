@@ -637,22 +637,24 @@ void test_top16_rescore(bool bench) {
 }
 
 // The selector over rows whose top16 holds empty slots (id 0x7fffffff, logit -inf: fewer than 16 usable logits): it picks
-// the CPU's best real candidate and reads no codebook row for an empty slot.
+// the CPU's best real candidate, reads no codebook row for an empty slot and gives empty slots no confidence mass; a row
+// with no real candidate returns the empty id with confidence 0.
 void test_select_empty() {
-    const int n_dr = 3, small_v = 512, n_real = 10;
+    const int n_dr = 4, small_v = 512, n_real = 10;
     const float cap = 30.0f;
     const auto pred_f = randn((size_t) small_v * kDf2Rank, 0.25f), succ_f = randn((size_t) small_v * kDf2Rank, 0.25f);
     const auto pred_h = bf16s(pred_f), succ_h = bf16s(succ_f);
     const auto g_h = randn((size_t) n_dr * kDf2Rank, 0.5f);
+    const auto n_of = [&](int r) { return r == n_dr - 1 ? 0 : n_real; };
     std::vector<int32_t> cand_h((size_t) n_dr * 32);
     for (int r = 0; r < n_dr; ++r)
         for (int c = 0; c < kDf2TopK; ++c) {
-            const bool real = c < n_real;
+            const bool real = c < n_of(r);
             cand_h[(size_t) r * 32 + c] = real ? (r * 31 + c * 13 + 5) % small_v : 0x7fffffff;
             const float lv = real ? 3.0f - 0.5f * (float) c : -INFINITY;
             std::memcpy(&cand_h[(size_t) r * 32 + 16 + c], &lv, 4);
         }
-    const std::vector<float> tail_h = {2.0f, 5.0f, 2.0f, 5.0f, 2.0f, 5.0f};
+    const std::vector<float> tail_h = {2.0f, 5.0f, 2.0f, 5.0f, 2.0f, 5.0f, 2.0f, 5.0f};
     const std::vector<int32_t> meta_h = {17, 0};
     uint16_t *pred_d = dev(pred_h), *succ_d = dev(succ_h);
     float *g_d = dev(g_h), *tail_d = dev(tail_h);
@@ -668,8 +670,12 @@ void test_select_empty() {
         ok = false;
     }
     const auto ids = host(ids_d, kDf2Block);
+    const auto conf = host(conf_d, kDf2Block);
+    std::vector<float> got_conf;
+    std::vector<double> ref_conf;
     int32_t prev = meta_h[0];
-    for (int d = 0; ok && d < n_dr; ++d) {
+    for (int d = 0; ok && d < n_dr - 1; ++d) {
+        std::vector<double> sc;
         double best = -INFINITY;
         int32_t best_id = -1;
         for (int c = 0; c < n_real; ++c) {
@@ -680,16 +686,28 @@ void test_select_empty() {
             for (int i = 0; i < kDf2Rank; ++i)
                 dot += (double) from_bf16(pred_h[(size_t) prev * kDf2Rank + i]) * (double) g_h[(size_t) d * kDf2Rank + i] *
                        (double) from_bf16(succ_h[(size_t) cid * kDf2Rank + i]);
+            sc.push_back(lv + dot);
             if (lv + dot > best || (lv + dot == best && cid < best_id)) {
                 best = lv + dot;
                 best_id = cid;
             }
         }
         if (ids[d] != best_id) ok = false;
+        const double top = cap * std::tanh(best / cap);
+        const double m_t = tail_h[2 * d], l_t = tail_h[2 * d + 1];
+        const double m_ref = std::max(top, m_t);
+        double z = l_t * std::exp(m_t - m_ref);
+        for (const double v : sc) z += std::exp(cap * std::tanh(v / cap) - m_ref);
+        ref_conf.push_back(std::exp(top - m_ref) / z);
+        got_conf.push_back(conf[d]);
         prev = best_id;
     }
+    const bool empty_ok = ids[n_dr - 1] == 0x7fffffff && conf[n_dr - 1] == 0.f;
     std::printf("  %-44s %s\n", "select: rows with 6 empty slots of 16", ok ? "PASS" : "FAIL");
+    std::printf("  %-44s %s\n", "select: a row of 16 empty slots", empty_ok ? "PASS" : "FAIL");
     if (!ok) ++failures;
+    if (!empty_ok) ++failures;
+    if (ok) check_close("select: conf with empty slots", got_conf, ref_conf, 1e-4);
     cudaFree(pred_d); cudaFree(succ_d); cudaFree(g_d); cudaFree(tail_d); cudaFree(cand_d); cudaFree(meta_d);
     cudaFree(ids_d); cudaFree(conf_d);
 }

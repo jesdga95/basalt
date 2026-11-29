@@ -780,6 +780,7 @@ __global__ void __launch_bounds__(512) select_kernel(const int32_t* meta, int me
             float bv = lane < kDf2TopK ? sc_sh[lane] : -INFINITY;
             int32_t bi = lane < kDf2TopK ? cand[r * 2 * kDf2TopK + lane] : 0x7fffffff;
             const float my_sc = bv;
+            const bool my_real = token_id(bi);
 #pragma unroll
             for (int o = 8; o > 0; o >>= 1) {
                 const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
@@ -799,11 +800,11 @@ __global__ void __launch_bounds__(512) select_kernel(const int32_t* meta, int me
                     tail_term = l_t * __expf(m_t - m_ref);
                 }
             }
-            const float my_cap = lane < kDf2TopK ? softcap_val(my_sc, cap) : -INFINITY;
-            const float z16 = warp_sum(lane < kDf2TopK ? __expf(my_cap - m_ref) : 0.f);
+            // empty slots hold no probability mass; a row with no real candidate ends the drafts at its id
+            const float z16 = warp_sum(my_real ? __expf(softcap_val(my_sc, cap) - m_ref) : 0.f);
             if (lane == 0) {
                 ids_out[s * ids_stride + d] = bi;
-                conf_out[s * conf_stride + d] = __expf(top - m_ref) / (z16 + tail_term);
+                conf_out[s * conf_stride + d] = token_id(bi) ? __expf(top - m_ref) / (z16 + tail_term) : 0.f;
                 prev_s = bi;
             }
         }
