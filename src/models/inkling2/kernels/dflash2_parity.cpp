@@ -699,7 +699,6 @@ void test_select_empty() {
 // and 17th kept tie on their rescore (the lower id kept); row 1 has -inf logits. A 12,298-row head (a last chunk of 10
 // columns, so 6 empty slots among the 64; one chunk -inf but for 3 columns), in planes and as packed Q8_0 blocks.
 void test_top16_cutoffs() {
-    constexpr int NB = E / 32;
     const float cap = 30.0f;
     const auto run = [&](const RescoreHead& h, const void* head_d, bool planes, const std::vector<float>& logits, int R) {
         float* logits_d = dev(logits);
