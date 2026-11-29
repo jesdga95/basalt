@@ -175,6 +175,12 @@ __global__ void kv_gather_q4_kernel(const uint8_t* __restrict__ k_q4, const uint
 
     const int cell = ids[id];
     const long long page = (long long) table[cell / page_size];
+    const long long dst_offset = ((id * kv_heads + h) * head_dim) + (b * QK4_0 + t);
+    if (page < 0) {
+        k_scratch[dst_offset] = 0;
+        v_scratch[dst_offset] = 0;
+        return;
+    }
     const long long row = (page * kv_heads + h) * page_size + (cell % page_size);
 
     const block_q4_0* k_blk = reinterpret_cast<const block_q4_0*>(k_q4 + row * bytes_per_head) + b;
@@ -182,7 +188,6 @@ __global__ void kv_gather_q4_kernel(const uint8_t* __restrict__ k_q4, const uint
     const int j = t < 16 ? t : (t - 16);
     const uint8_t k_byte = k_blk->qs[j];
     const uint8_t v_byte = v_blk->qs[j];
-    const long long dst_offset = ((id * kv_heads + h) * head_dim) + (b * QK4_0 + t);
     if constexpr (FP4) {
         const float kd = kv4_e4m3_value(t < 16 ? (k_blk->d & 0xffu) : (k_blk->d >> 8)) * 16384.0f;
         const float vd = kv4_e4m3_value(t < 16 ? (v_blk->d & 0xffu) : (v_blk->d >> 8)) * 16384.0f;
