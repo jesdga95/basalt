@@ -101,7 +101,7 @@ struct ExpertDispatch {
     /// Verify window: one quantized activation per token, the multi-token jobs, and the expert -> job map (reset after
     /// every layer).
     std::vector<basalt::kernels::cpu::ActQ> act_multi;
-    /// a native pack's per-token activations (MAXT x kNativeActBytes).
+    /// a native pack's per-token activations (MAXT x native_act_stride()).
     std::vector<uint8_t> nact_multi;
     std::vector<basalt::kernels::cpu::ExpertJobMulti> jobs_multi;
     std::vector<int16_t> job_of;
