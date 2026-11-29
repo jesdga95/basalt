@@ -212,9 +212,18 @@ model::Result Dflash2Weights::finish(const void* head_q8, const uint16_t* emb, c
         dflash2_make_mask(emb, geo.mask_id, en, target_eps, mask, s);
         const uint64_t ff = (uint64_t) geo.n_ff;
         const size_t tmp_bytes = std::max(q8_bytes(kE, (uint64_t) kDf2Targets * kE), q8_bytes(kDf2Dyn, kE));
-        void* tmp = nullptr;
-        if (cudaMalloc(&tmp, tmp_bytes) != cudaSuccess)
+        struct Scratch {   // the conversions' scratch, freed once the stream has finished with it, however finish() ends
+            void* p = nullptr;
+            cudaStream_t st = nullptr;
+            ~Scratch() {
+                if (!p) return;
+                (void) cudaStreamSynchronize(st);
+                cudaFree(p);
+            }
+        } scratch{nullptr, s};
+        if (cudaMalloc(&scratch.p, tmp_bytes) != cudaSuccess)
             throw std::runtime_error("out of device memory converting DFlash 2 planes");
+        void* const tmp = scratch.p;
 
         // fc_p gets Q8 planes [2304][9216] for Tensor Core wgemm; fc_q8 becomes 4 [2304][2304] Q8_0 slices for prompt MMQ.
         bk::wgemm::q8_planes(fc_q8, kE, (int64_t) kDf2Targets * kE, fc_p, s);
@@ -235,8 +244,8 @@ model::Result Dflash2Weights::finish(const void* head_q8, const uint16_t* emb, c
             cudaFreeHost(padded);
         }
 
-        // the block products' NVFP4 planes in allocations of their own size; their loaded Q8_0 is freed once converted
-        std::vector<std::pair<void*, size_t>> loaded;
+        // the block products' NVFP4 planes in allocations of their own size, one at a time; each one's loaded Q8_0 is freed
+        // once its conversion has finished
         uint64_t freed = 0;
         for (Dflash2Layer& L : layer) {
             bk::nvfp4p::from_q8(L.wk_q8, kDf2KV, kE, L.wk, L.fp4_scale + 1, s);
@@ -258,19 +267,15 @@ model::Result Dflash2Weights::finish(const void* head_q8, const uint16_t* emb, c
                 void* planes = dev(fp4_b, ok);
                 if (!ok) throw std::runtime_error("out of device memory converting DFlash 2 planes");
                 bk::nvfp4p::from_q8(*m.w, (int64_t) m.rows, (int64_t) m.K, planes, L.fp4_scale + m.sc_idx, s);
-                loaded.emplace_back(*m.w, q8_b);
+                if (cudaStreamSynchronize(s) != cudaSuccess) throw std::runtime_error("converting DFlash 2 planes failed");
+                allocs_.erase(std::find(allocs_.begin(), allocs_.end(), *m.w));
+                cudaFree(*m.w);
+                bytes_ -= q8_b;
                 *m.w = planes;
                 freed += q8_b - fp4_b;
             }
         }
-        const cudaError_t e = cudaStreamSynchronize(s);
-        cudaFree(tmp);
-        if (e != cudaSuccess) throw std::runtime_error("converting DFlash 2 planes failed");
-        for (const auto& [p, b] : loaded) {
-            allocs_.erase(std::find(allocs_.begin(), allocs_.end(), p));
-            cudaFree(p);
-            bytes_ -= b;
-        }
+        if (cudaStreamSynchronize(s) != cudaSuccess) throw std::runtime_error("converting DFlash 2 planes failed");
         basalt::log::info("basalt inkling2", "drafter: DFlash 2 block products in NVFP4 planes, %.1f MiB freed",
                           (double) freed / (double) (1ull << 20));
     } catch (const std::exception& e) {
