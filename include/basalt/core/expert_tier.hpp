@@ -77,9 +77,10 @@ struct ExpertTierSpec {
     // workers rather than each holding half of them idle. Default null: every other model starts its own pool, unchanged.
     std::shared_ptr<kernels::cpu::ExpertPool> shared_pool;
     std::string expert_profile;   ///< the routing order of the experts (empty: the file's own)
-    /// When this tier covers only a slice of the model's layers (a `--gpu-mode split` card) but the profile ranks
-    /// them all: the full profile's layer count and this tier's first layer in it, so `load_rank` slices the
-    /// profile to this tier's layers (core::build_expert_rank). 0/0: the tier owns the whole profile.
+    /// When this tier covers only a slice of the model's layers (a `--gpu-mode split` card): the model's total MoE
+    /// layer count and this tier's first layer in it. Used both to slice a full-model expert profile in `load_rank`
+    /// (`core::build_expert_rank`) and to share the machine's RAM room proportionally across split tiers when
+    /// computing `plan_homes`'s `ram_cap` (`core::policy::split_ram_share`). 0/0: the tier owns every MoE layer.
     int profile_layers = 0;
     int profile_layer_lo = 0;
     /// CPU uses that earn a slot (policy::count_use) for every placement; 0: the repeat-miss rule with RAM holding all
