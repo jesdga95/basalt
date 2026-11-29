@@ -135,7 +135,8 @@ inline void prefetch(const void* p, bool near = true) {
     if (near) _mm_prefetch((const char*) p, _MM_HINT_T0);   // the hint is a compile-time constant on MSVC
     else _mm_prefetch((const char*) p, _MM_HINT_T1);
 #elif defined(_MSC_VER)
-    __prefetch2(p, near ? 0 /* PLDL1KEEP */ : 2 /* PLDL2KEEP */);
+    if (near) __prefetch2(p, 0);   // PLDL1KEEP; the operation is a compile-time constant on MSVC
+    else __prefetch2(p, 2);        // PLDL2KEEP
 #else
     if (near) __builtin_prefetch(p, 0, 3);
     else __builtin_prefetch(p, 0, 2);
