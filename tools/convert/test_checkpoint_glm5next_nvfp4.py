@@ -175,6 +175,12 @@ class Glm5NextNvfp4CheckpointTest(unittest.TestCase):
         self.assertEqual(new_meta["geometry"], self.meta["geometry"])
         self.assertEqual(new_meta["arch"], "glm5next")
         self.assertEqual(new_meta["name"], "GLM-5.3-Flash NVFP4")
+        # Every routed expert came from the checkpoint, so its shard is recorded beside BASE's own sources: a pack
+        # cannot claim provenance from a checkpoint it never read, and BASE's records are kept, not replaced.
+        self.assertEqual(
+            new_meta["sources"],
+            list(self.meta.get("sources", []))
+            + [convert.source_record(self.ck / "model00001-of-00001.safetensors")])
         self.assertEqual(self.new.read("mtp/experts"), self.pack.read("mtp/experts"))
         self.assertEqual(self.new.read("mtp/experts.layout"), self.pack.read("mtp/experts.layout"))
 

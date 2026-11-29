@@ -89,7 +89,12 @@ def _layer_entries(
     return entries
 
 
-def build(a, Job, fingerprint, source_record) -> None:
+def build(a, Job, source_record) -> None:
+    """--sections-from BASE.basalt --checkpoint DIR, for a glm5next BASE.
+
+    `source_record` is convert.py's own record maker (a file's name, size and fingerprint): every routed expert comes
+    from the checkpoint, so its shards join BASE's records in `meta["sources"]`.
+    """
     out = pathlib.Path(a.out)
     src = pathlib.Path(a.sections_from)
     ck_dir = pathlib.Path(a.checkpoint)
@@ -170,6 +175,9 @@ def build(a, Job, fingerprint, source_record) -> None:
             meta["name"] = a.name
         else:
             meta["name"] = "GLM-5.3-Flash NVFP4"
+        # BASE's records say where the copied sections came from; the routed experts came from the checkpoint, so its
+        # shards are recorded beside them (convert.py's own --checkpoint path appends its records the same way).
+        meta["sources"] = list(base_meta.get("sources", [])) + [source_record(ck_dir / n) for n in sorted(needed_shards)]
         job.bytes("meta", json.dumps(meta, indent=2).encode() + b"\n")
         w.close()
         ok = True

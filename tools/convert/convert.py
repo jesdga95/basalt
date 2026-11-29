@@ -674,7 +674,7 @@ def from_checkpoint(a) -> None:
         return
     if src.is_file() and json.loads(ModelFile(str(src)).read("meta")).get("arch") == "glm5next":
         import checkpoint_glm5next as G
-        G.build(a, Job, fingerprint, source_record)
+        G.build(a, Job, source_record)
         return
     if a.stream_shards:
         die("--stream-shards takes a deepseek41 BASE")
