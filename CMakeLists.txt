@@ -806,6 +806,7 @@ add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/router.cu
                         src/kernels/cuda/route_tail_skip.cu
                         src/kernels/cuda/row_norm.cu
+                        src/kernels/cuda/exl3_kernels.cu
                         src/ngram/ple_reader.cpp)
 # the dense stack's decode-window experts on tensor cores (the E2M1 codes convert with sm_120a instructions)
 add_library(kernels_tile STATIC src/kernels/cuda/moe_tile.cu)
@@ -2185,7 +2186,7 @@ target_link_libraries(kernels_cpu PUBLIC ggml_quants)
 if(BASALT_ARM64)
   basalt_arm64_kernels_cpu()   # the NEON kernels in place of the x86 ones (cmake/arm64.cmake)
   # deferred to the end of this file, when every target and test exists: the x86 kernels' own tests are not built
-  cmake_language(DEFER CALL basalt_arm64_disable avx_bench exl3_cpu_parity iq_avx2_test iq1_avx2_test iq_avx512_test nvfp4_cpu_rows_test router_dot_parity)
+  cmake_language(DEFER CALL basalt_arm64_disable avx_bench exl3_cpu_parity exl3_gpu_parity iq_avx2_test iq1_avx2_test iq_avx512_test nvfp4_cpu_rows_test router_dot_parity)
 endif()
 if(BUILD_TESTING)
   # the router lookahead's dot on each rung this CPU has (AVX2, the older CPUs' AVX1) against a double reference
@@ -2399,6 +2400,12 @@ if(BUILD_TESTING)
   add_executable(exl3_cpu_parity tests/kernels/exl3_cpu_parity.cpp)
   target_link_libraries(exl3_cpu_parity PRIVATE kernels_cpu)
   basalt_cpu_test(NAME exl3_cpu_parity COMMAND exl3_cpu_parity)
+  # the EXL3 experts' GPU decode and the prompt path's dequantizer against the same reference (--bench: timings)
+  add_executable(exl3_gpu_parity tests/kernels/exl3_gpu_parity.cpp)
+  target_include_directories(exl3_gpu_parity PRIVATE ${_gpu_include_directories})
+  target_link_libraries(exl3_gpu_parity PRIVATE kernels kernels_cpu ${_gpu_runtime_target})
+  basalt_gpu_test(NAME exl3_gpu_parity COMMAND exl3_gpu_parity)
+  set_tests_properties(exl3_gpu_parity PROPERTIES TIMEOUT 300)
   if(BASALT_MODEL_QWEN4EXP)
   # DEC_MOE's kernels on real GGUF experts, bitwise vs the path they replace (--bench: timings)
   add_executable(dec_moe_parity tests/models/qwen4exp/kernels/dec_moe_parity.cpp)
