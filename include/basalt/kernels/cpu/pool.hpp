@@ -105,9 +105,11 @@ public:
     void run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n);
     /// run_split_multi_native in two halves: start publishes the layer's batch, which the workers take while the caller
     /// does other work; finish joins them and returns once every part is done. A layer of more than kMaxSplitMulti
-    /// experts runs whole in start. `jobs` and their buffers stay untouched until finish returns. One driver holds the
-    /// pool from start to finish: the pair belongs to one thread, and the other driver's batch waits for finish.
-    void start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n);
+    /// experts runs whole in start. Returns true iff the batch was left running and the caller owns the pool gate until
+    /// finish_split_multi_native (false for n <= 0 or n > kMaxSplitMulti, where the gate is not held). `jobs` and their
+    /// buffers stay untouched until finish returns. One driver holds the pool from start to finish; another driver's
+    /// batch waits for finish.
+    bool start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n);
     void finish_split_multi_native();
 
     /// Pins worker i to the logical processors of `groups[i % groups.size()]` (one L3 cache each, platform::cpu_l3_groups)
