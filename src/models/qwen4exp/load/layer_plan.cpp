@@ -1,6 +1,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "context.hpp"
+#include "../cli/kv_batch.hpp"
 
 namespace basalt::models::qwen4exp::generate {
 
@@ -59,7 +60,7 @@ int layer_plan(Context& context) {
         for_each_index_name(pack_files.index, [&](const std::string& n) {
             if (n.rfind("blk.", 0) == 0 && n.find("ple") != std::string::npos) shared_blk.insert(n);
         });
-        const int64_t batch_sess = (multi_gpu && o.serve && o.batch > 0 && o.kv == "int8")
+        const int64_t batch_sess = (multi_gpu && o.serve && o.batch > 0 && cli::kv_batch_refusal(o.kv, 2).empty())
                                        ? std::min<int64_t>(o.batch, basalt::kernels::kVerifyMaxT)
                                        : 0;
         LayerSplit& split = *context.split;
