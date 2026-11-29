@@ -1192,16 +1192,20 @@ if(Python3_Interpreter_FOUND)
                   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/core/protocol_test.py
                           $<TARGET_FILE:protocol_test>)
   set_tests_properties(protocol_test PROPERTIES TIMEOUT 60)
-  # --gap-warnings: its value is consumed and checked while parsing, with no model and no GPU
-  basalt_cpu_test(NAME gap_warnings_flag_test
-                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/gap_warnings_flag_test.py
-                          $<TARGET_FILE:basalt>)
-  set_tests_properties(gap_warnings_flag_test PROPERTIES TIMEOUT 60)
-  # --trace-ring: the bare flag means 10 s, a bad value is refused while parsing, with no model and no GPU
-  basalt_cpu_test(NAME trace_ring_flag_test
-                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/trace_ring_flag_test.py
-                          $<TARGET_FILE:basalt>)
-  set_tests_properties(trace_ring_flag_test PROPERTIES TIMEOUT 60)
+  # the two flag tests start the executable, which cannot start on the hosted Windows runner (no cuBLAS runtime DLL,
+  # as for version_flag_test); the Linux run covers the flags for every platform
+  if(NOT WIN32)
+    # --gap-warnings: its value is consumed and checked while parsing, with no model and no GPU
+    basalt_cpu_test(NAME gap_warnings_flag_test
+                    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/gap_warnings_flag_test.py
+                            $<TARGET_FILE:basalt>)
+    set_tests_properties(gap_warnings_flag_test PROPERTIES TIMEOUT 60)
+    # --trace-ring: the bare flag means 10 s, a bad value is refused while parsing, with no model and no GPU
+    basalt_cpu_test(NAME trace_ring_flag_test
+                    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/trace_ring_flag_test.py
+                            $<TARGET_FILE:basalt>)
+    set_tests_properties(trace_ring_flag_test PROPERTIES TIMEOUT 60)
+  endif()
 endif()
 
 # the C++ tokenizer's ids against tools/tokenizer.py over a corpus
