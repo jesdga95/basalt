@@ -20,7 +20,6 @@ namespace {
 constexpr int GMAX = 8;               // query heads per KV head
 constexpr int CHUNK = 32;             // cells per decode chunk
 constexpr int kDecSplits = 64;        // a decode row's blocks per KV head (its chunks dealt round robin)
-constexpr int kManySegs = 16;         // segments of a decode launch that fill the card with few splits
 constexpr int HD = 256;              // the prompt kernel's head width
 constexpr float kScaleLog2 = 0.0625f * 1.4426950408889634f;   // 1/sqrt(256) * log2(e)
 constexpr float kNeg = -1e30f;
@@ -574,18 +573,18 @@ __global__ void __launch_bounds__(128, HD == 128 ? 3 : 1)
 // segs.n and segs.row0 set: the blocks' tiles from the rows, then both kernels over every segment.  At head width 128 a
 // block takes two tiles of a segment (K and V staged once for 32 rows) when its split holds at least 4 chunks: below
 // that the second tile's latency costs more than the reads it saves.  At 256 one tile (the static shared-memory budget).
-// `wide` (a drafter's call, whose rows need not match a lone segment's bits): many segments fill the card by themselves,
-// so a split then takes four chunks at least and a block both tiles of a segment's rows, reading their keys once.
+// `wide` (a drafter's call, whose rows need not match gqa_window_attn's bits): a split takes four chunks at least
+// and a block both tiles of a segment's rows, reading their keys once; the splits follow the capacity alone, so a
+// segment's rows are the same in a launch of any segment count.
 template <int HD>
 void launch_segs(const float* q, int n_head, int n_kv, DecSegs& segs, float* scratch, int n_chunks, float* out, cudaStream_t s,
                  const float* gate_q = nullptr, uint16_t* gated16 = nullptr, bool wide = false) {
     const float scale = 1.4426950408889634f / sqrtf((float) HD);
-    const bool many = wide && segs.n >= kManySegs;
-    const int gx = decode_splits(many ? std::max(1, n_chunks / 4) : n_chunks);
+    const int gx = decode_splits(wide ? std::max(1, n_chunks / 4) : n_chunks);
     int tiles_max = 0;
     for (int k = 0; k < segs.n; ++k)
         tiles_max = std::max(tiles_max, ((segs.row0[k + 1] - segs.row0[k]) * (n_head / n_kv) + 15) / 16);
-    const int ntl = HD == 128 && tiles_max > 1 && (many || n_chunks >= 4 * gx) ? 2 : 1;
+    const int ntl = HD == 128 && tiles_max > 1 && (wide || n_chunks >= 4 * gx) ? 2 : 1;
     for (int k = 0; k < segs.n; ++k) {
         const int tiles = ((segs.row0[k + 1] - segs.row0[k]) * (n_head / n_kv) + 15) / 16;
         segs.tile0[k + 1] = segs.tile0[k] + (tiles + ntl - 1) / ntl;

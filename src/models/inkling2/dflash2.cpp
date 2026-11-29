@@ -672,9 +672,9 @@ model::Result Dflash2Hook::draft_begin(int32_t anchor, int64_t pos, int n, void*
                 bool block_win = false;
                 window_range(d, pos, lo_, win, block_win);
                 const int64_t cells = pos + kDf2Block - std::max<int64_t>(0, pos - win + 1) + 64;
-                bk::gqa_window_attn(s.qr, c.k, c.v, kDf2Heads, kDf2KvHeads, kDf2HeadDim, pos, kDf2Block,
-                                    pos + kDf2Block, win, c.cap, s.att_scr, std::min(s.att_cells, cells), s.attn,
-                                    stream, block_win);
+                const bk::GqaWindowSeg seg = {c.k, c.v, pos, kDf2Block, pos + kDf2Block, win, c.cap, block_win};
+                bk::gqa_window_attn_segs(s.qr, kDf2Heads, kDf2KvHeads, kDf2HeadDim, &seg, 1, s.att_scr,
+                                         std::min(s.att_cells, cells), s.attn, stream, true);
             }
             if (!graphs_ || !stage_graph(k, n, stream)) {
                 graphs_ = false;

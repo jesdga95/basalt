@@ -233,6 +233,10 @@ gate over 20 chunks moves mean KLD 0.00300 -> 0.00357 (+0.00056 +/- 0.00039), PP
 rows carrying almost all of the KLD change. These runs differ in placement and drafter cache at once, so they do not say
 which of the two moves the output.
 
+The DFlash 2 drafter's window attention splits a block's keys in splits of four 32-cell chunks or more, alone or batched,
+so its rows round the same at any slot count, but not as the target's split plan would round them; this moves only which
+tokens it drafts.
+
 The prompt attention and the FP4 experts round a row the same at any chunk width (the parity test checks both, the experts
 in an 8,192-row chunk against a 256-row one); Q8_0 experts through MMQ do not, since MMQ splits K by the chunk. The
 drafter's context of a chunk's rows comes from MMQ products over the whole chunk, so its last bits follow the chunk's width:
