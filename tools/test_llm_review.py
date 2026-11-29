@@ -316,3 +316,88 @@ class Command(unittest.TestCase):
         self.assertEqual(cr.parse_command("", "gpt-6-luna", "", "low")[0], "low")
         self.assertEqual(cr.parse_command("effort=high", "gpt-6-luna", "", "low")[0], "high")
         self.assertIn("LLM_REVIEW_EFFORT", cr.parse_command("", "gpt-6-luna", "", "max")[3])
+
+
+TWO = """diff --git a/src/a.cpp b/src/a.cpp
+--- a/src/a.cpp
++++ b/src/a.cpp
+@@ -1 +1 @@
+-a
++b
+diff --git a/serve/engine/modelfile.py b/serve/engine/modelfile.py
+--- a/serve/engine/modelfile.py
++++ b/serve/engine/modelfile.py
+@@ -1 +1 @@
+-c
++d
+"""
+
+
+class Ask(unittest.TestCase):
+    def run_ask(self, diff, question, reply="An answer.", **kw):
+        sent = []
+        body = cr.ask(diff, "rules", question, chat_fn=lambda c, m, max_tokens, effort=None: sent.append((m, max_tokens, effort)) or reply,
+                      cfg={"model": "gpt-6-luna"}, **kw)
+        return body, sent
+
+    def test_the_question_and_the_diff_reach_the_model_and_the_answer_is_the_comment(self):
+        body, sent = self.run_ask(DIFF, "what does the payload look like?", "It is a JSON row.", context="# T\n\nbody")
+        self.assertTrue(body.startswith(cr.ASK_MARKER))
+        self.assertIn("It is a JSON row.", body)
+        self.assertNotIn("Verdict", body)
+        self.assertIn("(gpt-6-luna, medium effort)", body)
+        system, user = sent[0][0][0]["content"], sent[0][0][1]["content"]
+        self.assertIn("untrusted", system)
+        self.assertIn("QUESTION (from the maintainer):\nwhat does the payload look like?", user)
+        self.assertIn("L11: +int y = *p;", user)
+        self.assertIn("# T", user)
+        self.assertEqual(sent[0][1:], (32000, "medium"))
+
+    def test_an_empty_question_is_answered_without_a_model_call(self):
+        body, sent = self.run_ask(DIFF, "  ")
+        self.assertIn("Ask a question", body)
+        self.assertEqual(sent, [])
+
+    def test_files_the_question_names_come_first(self):
+        self.assertLess(cr.order_for_question(TWO, "what does modelfile.py do?").index("modelfile.py"),
+                        cr.order_for_question(TWO, "what does modelfile.py do?").index("src/a.cpp"))
+        self.assertLess(cr.order_for_question(TWO, "anything").index("src/a.cpp"), cr.order_for_question(TWO, "anything").index("modelfile.py"))
+
+    def test_a_diff_over_one_request_names_what_was_left_out(self):
+        big = "".join(f"diff --git a/f{i}.py b/f{i}.py\n--- a/f{i}.py\n+++ b/f{i}.py\n@@ -1 +1 @@\n-a\n+" + "x" * 400000 + "\n" for i in range(3))
+        body, sent = self.run_ask(big, "what is in f2.py?")
+        self.assertIn("Not shown to the model", body)
+        self.assertIn("f2.py", sent[0][0][1]["content"].split("DIFF")[0])
+        self.assertEqual(len(sent), 1)
+
+    def test_the_answer_cannot_ping_link_or_inject(self):
+        evil = "Ping @maintainer, see https://evil.example and [click](http://x.example) ![i](u) www.evil.example <img src=x> <!-- hi -->"
+        body, _ = self.run_ask(DIFF, "q", evil)
+        for bad in ("@maintainer", "https://", "](", "![", "www.evil", "<img", "<!-- hi"):
+            self.assertNotIn(bad, body.split("<sub>")[0].replace(cr.ASK_MARKER, ""))
+
+    def test_fenced_code_and_a_cut_fence(self):
+        self.assertIn('```json\n{"a": 1}\n```', cr.safe_markdown('```json\n{"a": 1}\n```'))
+        cut = cr.safe_markdown("```\n" + "x" * 50, cap=20)
+        self.assertEqual(cut.count("```") % 2, 0)
+        self.assertIn("[answer cut here]", cut)
+
+    def test_a_failed_call_raises_for_main_to_report(self):
+        def fail(c, m, max_tokens, effort=None):
+            raise llm.LLMError("HTTP 500")
+        with self.assertRaises(llm.LLMError):
+            cr.ask(DIFF, "", "q", chat_fn=fail, cfg={})
+
+    def test_main_asks_with_the_flag_and_reviews_without(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            (d / "pr.diff").write_text(DIFF)
+            (d / "rules.md").write_text("rules")
+            env = {"LLM_API_KEY": "k", "LLM_BASE_URL": "http://127.0.0.1:1", "LLM_DEFAULT_MODEL": "m"}
+            with mock.patch.dict(os.environ, env), mock.patch.object(llm, "chat", side_effect=llm.LLMError("down")):
+                cr.main(["code_review.py", "--ask", str(d / "pr.diff"), str(d / "rules.md"), str(d / "out.md"), "effort=high what is it?"])
+                self.assertEqual((d / "out.md").read_text(), f"{cr.ASK_MARKER}\nThe answer could not run (down).")
+                cr.main(["code_review.py", str(d / "pr.diff"), str(d / "rules.md"), str(d / "out.md"), "focus"])
+                self.assertTrue((d / "out.md").read_text().startswith(f"{cr.MARKER}\nThe review could not run"))
+                cr.main(["code_review.py", "--ask", str(d / "pr.diff"), str(d / "rules.md"), str(d / "out.md"), "effort=max q"])
+                self.assertIn("Unknown effort", (d / "out.md").read_text())

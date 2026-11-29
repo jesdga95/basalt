@@ -52,6 +52,17 @@ A comment on a pull request that starts with `/review` and is written by `jesdga
 
 `tools/code_review.py` splits the diff per file, skips generated, data and binary files (`data/`, `*.ids`, lock files, images, the community table), numbers the new-file lines, cuts a file past about 6k tokens at a hunk, sends chunks of about 7k tokens within a 40k token budget, and tells the model the rules of `AGENTS.md` and `CONTRIBUTING.md`. Replies must match the review schema (a two-to-three sentence plain summary, a verdict and the findings); the comment opens with the verdict in bold (**Merge**, **Merge with changes**, **Product decision** or **Needs additional review**; with several parts the worst one, and a part that failed makes it Needs additional review), then the summary, a **Product decision:** line naming any changed default, user-visible behavior, removed option or new dependency (flagged even when the code is right), then the validated findings ranked high to low with `file:line`, or `No findings.` Parts that failed or were skipped are named.
 
+## /ask
+
+A comment that starts with `/ask`, from the same author as `/review`, runs the same `review.yml` with a question instead of a review. It takes the same `effort=` and `model=` settings, and everything after them is the question (up to 1,500 characters):
+
+```
+/ask what does the /v1/models row look like for a dense model?
+/ask effort=high model=gpt-6.2-sol how does modelfile.py decide the quantization?
+```
+
+`tools/code_review.py --ask` makes one request: the question, the pull request's title and description, the diff (the files the question names by path or file name come first, then the rest in order) and the changed files whole, within the size of one review request. The model answers in plain markdown, cites `file:line`, says what is missing when the material does not answer, and has no verdict and no findings. It runs nothing, so an example output (a payload, a log line) is built from the code and tests and labeled as constructed. Files that did not fit are named under the answer. The answer is posted as text with links, images, HTML and `@` mentions neutralized, cut at 8,000 characters, under the marker `<!-- basalt-code-ask -->` and a footer naming the model and the effort. Unlike `/review`, `/ask` does not approve the pull request's waiting CI runs. Each `/ask` stands alone: earlier comments are not given to the model.
+
 ## Community table sync
 
 `community-sync.yml` runs on every push to `main` that touches `docs/community/runs/**` or `docs/community/preset.json`, and by hand (`workflow_dispatch`). It runs `tools/community_sync.py`, which rebuilds the Cloudflare D1 table the landing page's `/api/runs` reads: all runs are deleted and every run file inserted again, so the table never drifts from the files.
