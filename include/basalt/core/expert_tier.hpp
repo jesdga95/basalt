@@ -491,6 +491,7 @@ private:
     std::shared_ptr<kernels::cpu::ExpertPool> pool_;   // the tier's own, or ExpertTierSpec::shared_pool with a layer split
     uint8_t* act_ = nullptr;                ///< the quantized activation the CPU jobs share
     kernels::cpu::ExpertJobMulti cpu_jobs_[kMaxK];   ///< the CPU share started and not yet joined
+    bool cpu_batch_active_ = false;         ///< true iff this tier's start_cpu* holds pool_'s batch gate
 
     int route_tail_skip_ = 0;
     float route_prior_ = 0.0f;
