@@ -62,10 +62,11 @@ int main(int argc, char** argv) {
         for (int i = 0; i < kWidth; ++i) x[(size_t) i] = 0.25f * (float) ((i * (t + 3)) % 17 - 8);
         cpu::native_quant_act(fmt, x.data(), nact.data() + (size_t) t * cpu::kNativeActBytes);
     }
-    // every driver writes the SAME outputs (the jobs are clones): the gate serializes the batches, so what lands is
-    // always one batch's own, and equal to a lone run's
-    std::vector<std::vector<float>> outs((size_t) NJ, std::vector<float>((size_t) 2 * kWidth, 0.f));
-    auto make_jobs = [&](std::vector<cpu::ExpertJobMulti>& jobs) {
+    // helper that binds a job array to a driver's own private output buffers so every driver verifies its own outputs
+    // immediately after run/finish (catching any premature gate release or pend_tasks_ clobber)
+    using Outs = std::vector<std::vector<float>>;
+    auto alloc_outs = [&]() -> Outs { return Outs((size_t) NJ, std::vector<float>((size_t) 2 * kWidth, 0.f)); };
+    auto make_jobs = [&](std::vector<cpu::ExpertJobMulti>& jobs, Outs& dst) {
         jobs.assign((size_t) NJ, cpu::ExpertJobMulti{});
         for (int e = 0; e < NJ; ++e) {
             cpu::ExpertJobMulti& j = jobs[(size_t) e];
@@ -73,7 +74,7 @@ int main(int argc, char** argv) {
             j.nt = 1 + (e & 1);
             for (int t = 0; t < j.nt; ++t) {
                 j.nact[t] = nact.data() + (size_t) t * cpu::kNativeActBytes;
-                j.out[t] = outs[(size_t) e].data() + (size_t) t * kWidth;
+                j.out[t] = dst[(size_t) e].data() + (size_t) t * kWidth;
             }
         }
     };
@@ -97,36 +98,43 @@ int main(int argc, char** argv) {
         }
     });
 
-    // a lone run's outputs, for the comparison at the end
-    std::vector<std::vector<float>> want;
+    // a lone run's outputs, for the per-iteration comparison on every driver
+    Outs want = alloc_outs();
     {
         std::vector<cpu::ExpertJobMulti> jobs;
-        make_jobs(jobs);
+        make_jobs(jobs, want);
         pool.run_split_multi_native(fmt, jobs.data(), NJ);
-        want = outs;
-        for (auto& v : outs) std::fill(v.begin(), v.end(), 0.f);
     }
 
-    std::atomic<int> done{0}, pairs{0};
+    std::atomic<int> done{0}, pairs{0}, bad{0};
     std::vector<std::thread> th;
     for (int d = 0; d < 4; ++d)
         th.emplace_back([&] {
+            Outs my = alloc_outs();
             std::vector<cpu::ExpertJobMulti> jobs;
-            make_jobs(jobs);
+            make_jobs(jobs, my);
             for (int i = 0; i < iters; ++i) {
+                for (auto& v : my) std::fill(v.begin(), v.end(), 0.f);
                 pool.run_split_multi_native(fmt, jobs.data(), NJ);
+                for (int e = 0; e < NJ; ++e)
+                    if (my[(size_t) e] != want[(size_t) e]) bad.fetch_add(1);
                 beat.fetch_add(1);
                 done.fetch_add(1);
             }
         });
     for (int d = 0; d < 3; ++d)
         th.emplace_back([&] {
+            Outs my = alloc_outs();
             std::vector<cpu::ExpertJobMulti> jobs;
-            make_jobs(jobs);
+            make_jobs(jobs, my);
             for (int i = 0; i < (std::max)(1, iters / 2); ++i) {
-                pool.start_split_multi_native(fmt, jobs.data(), NJ);   // the decode window's pair
+                for (auto& v : my) std::fill(v.begin(), v.end(), 0.f);
+                const bool held = pool.start_split_multi_native(fmt, jobs.data(), NJ);   // the decode window's pair
+                if (!held) bad.fetch_add(1);
                 std::this_thread::sleep_for(std::chrono::microseconds(30));
-                pool.finish_split_multi_native();
+                if (held) pool.finish_split_multi_native();
+                for (int e = 0; e < NJ; ++e)
+                    if (my[(size_t) e] != want[(size_t) e]) bad.fetch_add(1);
                 beat.fetch_add(1);
                 pairs.fetch_add(1);
             }
@@ -134,9 +142,9 @@ int main(int argc, char** argv) {
     for (auto& t : th) t.join();
     std::printf("  %d batches and %d start/finish pairs through one pool\n", done.load(), pairs.load());
 
-    // the >kMaxSplitMulti batch ends inside start: its gate is gone with it, and a finish without a start gives
-    // nothing back
+    // n == 0 and >kMaxSplitMulti batches do not leave the gate held; an unmatched finish is a no-op
     pool.finish_split_multi_native();
+    if (pool.start_split_multi_native(fmt, nullptr, 0)) bad.fetch_add(1);
     {
         const int NBIG = cpu::ExpertPool::kMaxSplitMulti + 1;
         std::vector<cpu::ExpertJobMulti> big((size_t) NBIG);
@@ -149,21 +157,21 @@ int main(int argc, char** argv) {
             j.nact[0] = nact.data();
             j.out[0] = bigout[(size_t) e].data();
         }
-        pool.start_split_multi_native(fmt, big.data(), NBIG);
+        if (pool.start_split_multi_native(fmt, big.data(), NBIG)) bad.fetch_add(1);
         pool.finish_split_multi_native();
         pool.finish_split_multi_native();
     }
 
-    int bad = 0;
     {
+        Outs my = alloc_outs();
         std::vector<cpu::ExpertJobMulti> jobs;
-        make_jobs(jobs);
+        make_jobs(jobs, my);
         pool.run_split_multi_native(fmt, jobs.data(), NJ);   // the gate is free: this would hang if it were not
         for (int e = 0; e < NJ; ++e)
-            if (outs[(size_t) e] != want[(size_t) e]) bad++;
+            if (my[(size_t) e] != want[(size_t) e]) bad.fetch_add(1);
     }
     finished.store(true);
     dog.join();
-    std::printf("pool_shared_test: %s\n", bad ? "FAILED (outputs differ)" : "ok");
-    return bad ? 1 : 0;
+    std::printf("pool_shared_test: %s\n", bad.load() ? "FAILED (outputs differ)" : "ok");
+    return bad.load() ? 1 : 0;
 }

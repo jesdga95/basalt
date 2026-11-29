@@ -2564,7 +2564,20 @@ private:
                         for (int j = 0; j < u.nt; ++j) cpu_rows.push_back(u.row[j]);
                     }
                 }
-                if (any_cpu) tier->start_cpu_window(moe_l, st.h_x, lk, uses.data() + offset, st.h_rows, false);
+                struct CpuJoin {
+                    core::ExpertTier* t = nullptr;
+                    void join() {
+                        if (t) {
+                            t->finish_cpu();
+                            t = nullptr;
+                        }
+                    }
+                    ~CpuJoin() { join(); }
+                } cpu_join;
+                if (any_cpu) {
+                    tier->start_cpu_window(moe_l, st.h_x, lk, uses.data() + offset, st.h_rows, false);
+                    cpu_join.t = tier;
+                }
 
                 int n_gpu_grp = 0, n_gpu_ent = 0;
                 for (int i = 0; i < batch; ++i) {
@@ -2596,7 +2609,7 @@ private:
                 }
                 if (peer && !peer->run_fetched(err)) return false;
 
-                if (any_cpu) tier->finish_cpu();
+                cpu_join.join();
                 if (peer) {
                     if (!peer->finish(st.h_rows, err)) return false;
                     cudaSetDevice(dev_);
