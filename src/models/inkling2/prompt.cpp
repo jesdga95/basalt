@@ -307,7 +307,7 @@ public:
         WideStep tap_on() { return WideStep::Done; }
         bool tap_off() { return true; }
     };
-    WideOpen widen(int n) {
+    WideOpen widen(int64_t n) {
         if (!wide_va_ || n <= kPromptChunk || chunk_ != kPromptChunk || m_.loaned() > 0) return WideOpen::Narrow;
         const uint64_t extra = wide_bytes_ - narrow_bytes_;
         wide_ops_.short_ = false;
@@ -486,9 +486,12 @@ private:
                 if (orig) p->ds_->use_tap(orig, orig_rows);
             }
         } tap_bind{this};
+        // A shared read is split into synchronized chunks whose `rows_after` counts the rest of the part. Keep the
+        // borrowed arena across them: a window can run between two calls without taking the wide chunk back.
+        keep_wide_ = r.rows_after > 0 && std::max<int64_t>(n, r.total_tokens) > kPromptChunk;
         struct Narrow {   // a read that ends any other way: after the drain, and only what the drain confirmed
             Prompt* p;
-            ~Narrow() { (void) p->narrow(p->drained_); }
+            ~Narrow() { if (!p->keep_wide_) (void) p->narrow(p->drained_); }
         } narrow_after{this};
         struct Guard {
             Prompt* p;
@@ -505,7 +508,7 @@ private:
         if (go && prepare && (!prepare() || m_.wedged() || m_.loaned() > 0))
             return {model::Status::Error, "inkling2: the prompt path's memory could not be taken back"};
         if (go) {
-            const WideOpen w = widen(n);
+            const WideOpen w = widen(std::max<int64_t>(n, r.total_tokens));
             if (w == WideOpen::Failed)
                 return {model::Status::Error, "inkling2: the copies a long prompt read borrowed from could not be put back"};
             if (w == WideOpen::Wide) recarve_ = false;
@@ -537,7 +540,8 @@ private:
         // a stopped read may leave the next chunk's copies queued (staging_read)
         if (lane_[0].copy && cudaStreamSynchronize(lane_[0].copy) != cudaSuccess)
             return {model::Status::Error, "inkling2: the prompt staging failed"};
-        if (!narrow(true)) return {model::Status::Error, "inkling2: a long prompt read's borrowed memory did not all come back"};
+        if (!keep_wide_ && !narrow(true))
+            return {model::Status::Error, "inkling2: a long prompt read's borrowed memory did not all come back"};
         guard.armed = false;
         if (r.progress && reported > 0) r.progress(reported);
         return {};
@@ -1042,6 +1046,7 @@ private:
     InklingModel& m_;
     const Geometry& g_;
     int chunk_ = kPromptChunk;   // rows of one chunk forward
+    bool keep_wide_ = false;     // a synchronized read keeps its wide arena until its last chunk
     // the first card's arena when a long read may widen its chunk: the range, its two backings, the wide read's tap
     uint8_t* wide_va_ = nullptr;
     uint64_t narrow_bytes_ = 0, wide_bytes_ = 0;

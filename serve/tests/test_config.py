@@ -534,6 +534,17 @@ class SlotContext(unittest.TestCase):
         self.assertEqual(slots_text(4, 65536, True), "slots 4 \u00d7 up to 65536 ctx")
         self.assertEqual(slots_text(4, 65536, False), "slots 4 \u00d7 65536 ctx")
 
+    def test_read_yield_setting(self):
+        """On by default (no engine word); --no-read-yield or "read-yield": false asks the engine for --read-yield off."""
+        _, _, file_words, cli_words = parse([])
+        self.assertNotIn("--read-yield", file_words + cli_words)
+        a, _, file_words, cli_words = parse(["--no-read-yield"])
+        self.assertFalse(a.read_yield)
+        self.assertEqual(flag_value(cli_words, "--read-yield"), "off")
+        (a, _, file_words, _), = model_settings(build_parser(), ["--config", conf({"models": [{"model": "a.basalt", "read-yield": False}]})])
+        self.assertFalse(a.read_yield)
+        self.assertEqual(flag_value(file_words, "--read-yield"), "off")
+
     def test_answer_room_setting(self):
         """auto by default; auto or a whole number of tokens by the command line or the config; anything else is refused."""
         self.assertEqual(parse([])[0].answer_room, "auto")
@@ -580,8 +591,8 @@ class EveryOption(unittest.TestCase):
     def test_every_server_option_by_both_paths(self):
         ap = build_parser()
         for name, act in server_options(ap).items():
-            # grammar and kv-pool are on by default: their no- forms differ (test_grammar, test_kv_pool_setting); --no-kv-pool also needs parallel 2 or more
-            if name in ("api-key", "api-key-file", "engine-bin", "grammar", "kv-pool", "no-kv-pool"):
+            # grammar, kv-pool and read-yield are on by default: their no- forms differ (test_grammar, test_kv_pool_setting); --no-kv-pool also needs parallel 2 or more
+            if name in ("api-key", "api-key-file", "engine-bin", "grammar", "kv-pool", "no-kv-pool", "read-yield", "no-read-yield"):
                 continue
             v = "localhost" if name == "host" else self.sample(act)
             if isinstance(act, argparse._AppendAction):

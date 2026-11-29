@@ -141,6 +141,10 @@ struct CommonOptions {
     /// again).  One is the GDN recurrence of the 36 layers, the QSA indexer tails and the PLE history (~118 MB of host
     /// RAM); the KV cache itself is positional and stays where it is.
     int prompt_cache = 6;
+    /// --serve: run a decoding slot's windows between a staged read's synchronized prompt chunks.
+    bool read_yield = true;
+    /// --serve: percent of the previous chunk's time given to those windows at a boundary (0: one window).
+    int read_yield_share = 25;
     /// --serve: the page-locked RAM, in MiB, the checkpoints of every chain share (the solo session's and every batch
     /// slot's).  Held from the start; when the chains hold more than it fits, the least recently used checkpoint leaves.
     int64_t checkpoint_pool_mib = 4096;

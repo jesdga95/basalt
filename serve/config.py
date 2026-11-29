@@ -21,7 +21,7 @@ CONFIG_PATHS = ("model", "tokenizer", "image-dir")       # relative to the confi
 # a model entry's own, and what it may also inherit from the top-level "engine"; other server options are the server's
 ENTRY_OPTIONS = frozenset({"model", "alias"})
 MODEL_OPTIONS = frozenset({
-    "gpu", "gpu-mode", "gpu-share", "vision", "parallel", "kv-pool", "idle-sleep", "idle-unload", "min-free-vram-mib", "fit-max-tokens",
+    "gpu", "gpu-mode", "gpu-share", "vision", "parallel", "kv-pool", "read-yield", "idle-sleep", "idle-unload", "min-free-vram-mib", "fit-max-tokens",
     "grammar", "reasoning-effort", "reasoning-budget-tokens", "thinking-loop-tokens", "answer-room", "temperature", "top-p", "top-k", "min-p",
     "presence-penalty", "frequency-penalty", "repetition-penalty", "penalty-last-n", "seed", "video-max-tokens"})
 GRAMMAR_DEFAULT = True                      # the `grammar` option when neither the file nor the command line sets it
@@ -296,6 +296,8 @@ def parse_settings(ap: argparse.ArgumentParser, cli: list[str], server_argv=(), 
             raise ValueError("kv-pool off takes parallel 2 or more; with one slot leave it out (the default pool backs "
                              "the slot's KV as its conversation grows)")
         (cli_words if a_cli.kv_pool is False else file_words).extend(["--kv-pool", "off"])
+    if not a.read_yield:   # a staged read freezes the other slots unless the engine yields between its chunks
+        (cli_words if a_cli.read_yield is False else file_words).extend(["--read-yield", "off"])
     return a, file_argv + cli, file_words, cli_words
 
 
@@ -611,6 +613,9 @@ def build_parser() -> argparse.ArgumentParser:
                     help="back every slot's KV cells from one pool as its conversation grows (on by default, for a model "
                          "that has one); --no-kv-pool gives each slot its own KV for the whole --max-context, fixed at "
                          "start: N slots cost N times the KV cache (needs --parallel 2 or more)")
+    ap.add_argument("--read-yield", action=argparse.BooleanOptionalAction, default=True,
+                    help="run decode windows between a staged read's prompt chunks (on by default); --no-read-yield "
+                         "leaves the other slots frozen for the whole read")
     ap.add_argument("--config", metavar="FILE",
                     help="a JSON file {\"server\": {...}, \"engine\": {...}, \"models\": [{\"model\": FILE, ...}]}: settings "
                          "named without the dashes. \"server\" holds what the server shares, \"engine\" what applies to "

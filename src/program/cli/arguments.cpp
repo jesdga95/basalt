@@ -135,6 +135,23 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
         else if (a == "--vision") { o.vision = true; o.vision_in_engine = true; }
         else if (a == "--vision-external") o.vision = true;
         else if (a == "--prompt-cache") o.prompt_cache = std::max(0, std::atoi(next("--prompt-cache")));
+        else if (a == "--read-yield") {
+            if (i + 1 < argc && argv[i + 1][0] != '-') {
+                const std::string v = next("--read-yield");
+                if (v != "on" && v != "off") { basalt::log::error("basalt", "--read-yield: on or off"); return 2; }
+                o.read_yield = v == "on";
+            } else o.read_yield = true;
+        }
+        else if (a == "--read-yield-share") {
+            const std::string value = next("--read-yield-share");
+            int share = 0;
+            const auto result = std::from_chars(value.data(), value.data() + value.size(), share);
+            if (result.ec != std::errc{} || result.ptr != value.data() + value.size() || share < 0 || share > 90) {
+                basalt::log::error("basalt", "--read-yield-share needs an integer from 0 to 90");
+                return 2;
+            }
+            o.read_yield_share = share;
+        }
         else if (a == "--conversation-cache-dir") o.conversation_cache_dir = next("--conversation-cache-dir");
         else if (a == "--conversation-cache-mib" || a == "--conversation-cache-slots" ||
                  a == "--conversation-cache-min-free-mib" || a == "--conversation-cache-disk-mib" ||

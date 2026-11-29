@@ -97,6 +97,7 @@ struct LoadRequest {
     bool pool_affinity_given = false;
     int peer_reserve_mib = 600;       ///< VRAM a second card leaves free
     bool prompt_skip = true;          ///< a prompt's far rows may stop at the layer a model says is the last they matter to
+    bool read_yield = true;           ///< --read-yield: run decode windows between staged prompt chunks
     int vram_reserve_mib = 0;         ///< VRAM the main card leaves free beyond what the model needs (0: none)
     int spec = 0;                     ///< rows a decode window may hold (0 or 1: one)
     bool draft = false;               ///< run the drafter the pack carries, if any

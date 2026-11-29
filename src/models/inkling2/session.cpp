@@ -698,6 +698,8 @@ protected:
     }
 
 public:
+    int prefill_window_rows() const override { return m_.flags().read_yield ? kPromptChunk : 0; }
+
     model::Result prefill_chunk(const model::PrefillRequest& r) override {
         if (stale_ && r.pos > 0) return stale();
         if (m_.wedged()) return wedged();

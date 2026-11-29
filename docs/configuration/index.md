@@ -159,6 +159,8 @@ Unless `relaxed-drafting` is on, output is exactly plain decoding's.
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
 | `prompt-cache` | engine | integer | 6 | Conversation checkpoints a conversation keeps, about 118 MB of RAM each on Flash-Next. `0` reads every prompt from the start. |
+| `read-yield` | engine | switch | on | Run decode windows between a staged read's synchronized prompt chunks; `off` leaves the other slots frozen for the whole read. |
+| `read-yield-share` | engine | percent | 25 | Share of the previous chunk's time given to decoder windows at a chunk boundary; `0` runs exactly one window. |
 | `checkpoint-pool-mib` | engine | MiB | 4096 | Page-locked RAM the checkpoints of every slot share, held from start (never more than the slots can hold). Past it the least recently used checkpoint leaves. A pool below two checkpoints stops the start. |
 | `prompt-cache-every` | engine | tokens | 16384 (`0` = off) | Flash-Next only. Also checkpoint every N freshly read tokens (RAM only). |
 | `prompt-cache-root` | engine | tokens | 2048 (`0` = never) | Checkpoint the end of the system prompt when it is at least this long. |

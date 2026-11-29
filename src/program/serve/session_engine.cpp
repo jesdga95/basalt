@@ -138,6 +138,34 @@ public:
         std::lock_guard<std::mutex> lk(in_mu);
         return prompt_window_queue(in_lines, bs);
     }
+    bool read_yield() const { return o.read_yield; }
+    double read_yield_share() const { return (double) o.read_yield_share / 100.0; }
+    // A slot still reading its prompt (forced rows or a parked partial) must not receive a window beside another read.
+    bool decoding_slot(int b) const {
+        if (b < 0 || (size_t) b >= bs.size()) return false;
+        const BSlot& sl = bs[(size_t) b];
+        return sl.active && sl.pend.empty() && !sl.partial && !sl.stop && sl.produced < sl.max_new;
+    }
+    bool decoding_slots() const {
+        for (size_t b = 0; b < bs.size(); ++b)
+            if (decoding_slot((int) b)) return true;
+        return false;
+    }
+    int64_t slot_windows() const {
+        int64_t n = 0;
+        for (const BSlot& sl : bs) n += sl.windows;
+        return n;
+    }
+    void pool_ready_reset() { pool_ready_.assign(bs.size(), 1); }
+    // Run one batch window for the ready slots. A re-entrant call from a prompt read can spend its turn on pool
+    // bookkeeping; run the round directly if no window was produced.
+    bool yield_next_window() {
+        pool_ready_reset();
+        const int64_t before = slot_windows();
+        bool ok = next_batch_window();
+        if (ok && slot_windows() == before) ok = batch_round();
+        return ok;
+    }
     bool next_batch_window() override;
     bool slot_ready(int b) override { return (size_t) b >= pool_ready_.size() || pool_ready_[(size_t) b]; }
     basalt::model::ModelSession& slot_session(int b) override { return *sessions_[(size_t) b]; }
@@ -603,6 +631,19 @@ public:
     }
     /// Slot `b`'s session backs `positions` positions; while the pool is short, idle conversations (other than b's, the solo
     /// one only with `solo`) leave VRAM. Refused when none is left to go.
+    // Before a long read takes its room, back each active decoder for the tokens it can produce while the read runs.
+    // The margin never falls below a couple of granules and stays within the context.
+    void pre_grow_slots(int64_t read_rows) {
+        constexpr int64_t kTwoGranules = 3640;
+        const int64_t margin = std::max<int64_t>((std::max<int64_t>(1, read_rows) + 19) / 20, kTwoGranules);
+        for (size_t b = 0; b < bs.size(); ++b) {
+            if (!decoding_slot((int) b)) continue;
+            const int64_t room = (int64_t) o.max_context - bs[b].p;
+            const int64_t target = std::min<int64_t>((int64_t) o.max_context, bs[b].p + std::min(margin, room));
+            if (target <= bs[b].p) continue;
+            (void) pool_back((int) b, target, true);
+        }
+    }
     basalt::model::Result pool_back(int b, int64_t positions, bool solo) {
         basalt::model::ModelSession& s = *sessions_[(size_t) b];
         basalt::model::Result r = s.kv_back(positions);
@@ -1117,6 +1158,7 @@ Flow SessionRequest::prepare_image() {
 // Positions at..to: text through the model's prompt path, or a short part before the last token as decode windows,
 // pictures as rows, then the checkpoint of a turn or root part.
 Flow SessionRequest::read_to(int64_t to) {
+    if (rt_.read_yield() && to > at) rt_.pre_grow_slots(to - at);
     if (at == read_from)
         for (next_block_ = 0; next_block_ < blocks_.size() && blocks_[next_block_].at < at;) ++next_block_;
     const int fw = rt_.session().prompt_fold_window();
@@ -1168,8 +1210,10 @@ Flow SessionRequest::read_to(int64_t to) {
             if (!runtime_.halted()) {
                 at = end;
                 if (r.ok() && at < text_end) {
-                    if (!prompt_decode_windows(start, [&] { return rt_.prompt_window_ready(); },
-                                               [&] { return rt_.next_batch_window(); })) return Flow::error;
+                    const bool ok = prompt_decode_windows(start,
+                        [&] { return rt_.prompt_window_ready() && rt_.decoding_slots(); },
+                        [&] { return rt_.yield_next_window(); }, rt_.read_yield_share());
+                    if (!ok) return Flow::error;
                     if (runtime_.halted()) { cancelled = true; return Flow::quit; }
                     continue;   // the synchronized chunk already reported its progress
                 }
