@@ -636,6 +636,64 @@ void test_top16_rescore(bool bench) {
     cudaFree(planes_d); cudaFree(hq_d); cudaFree(logits_d); cudaFree(scr_d); cudaFree(cand_d); cudaFree(tail_d);
 }
 
+// The selector over rows whose top16 holds empty slots (id 0x7fffffff, logit -inf: fewer than 16 usable logits): it picks
+// the CPU's best real candidate and reads no codebook row for an empty slot.
+void test_select_empty() {
+    const int n_dr = 3, small_v = 512, n_real = 10;
+    const float cap = 30.0f;
+    const auto pred_f = randn((size_t) small_v * kDf2Rank, 0.25f), succ_f = randn((size_t) small_v * kDf2Rank, 0.25f);
+    const auto pred_h = bf16s(pred_f), succ_h = bf16s(succ_f);
+    const auto g_h = randn((size_t) n_dr * kDf2Rank, 0.5f);
+    std::vector<int32_t> cand_h((size_t) n_dr * 32);
+    for (int r = 0; r < n_dr; ++r)
+        for (int c = 0; c < kDf2TopK; ++c) {
+            const bool real = c < n_real;
+            cand_h[(size_t) r * 32 + c] = real ? (r * 31 + c * 13 + 5) % small_v : 0x7fffffff;
+            const float lv = real ? 3.0f - 0.5f * (float) c : -INFINITY;
+            std::memcpy(&cand_h[(size_t) r * 32 + 16 + c], &lv, 4);
+        }
+    const std::vector<float> tail_h = {2.0f, 5.0f, 2.0f, 5.0f, 2.0f, 5.0f};
+    const std::vector<int32_t> meta_h = {17, 0};
+    uint16_t *pred_d = dev(pred_h), *succ_d = dev(succ_h);
+    float *g_d = dev(g_h), *tail_d = dev(tail_h);
+    int32_t *cand_d = dev(cand_h), *meta_d = dev(meta_h);
+    int32_t* ids_d = zeros<int32_t>(kDf2Block);
+    float* conf_d = zeros<float>(kDf2Block);
+    bool ok = true;
+    try {
+        dflash2_select(meta_d, 2, cand_d, tail_d, g_d, pred_d, succ_d, 1, n_dr, cap, ids_d, kDf2Block, conf_d, kDf2Block,
+                       nullptr);
+    } catch (const std::exception& e) {
+        std::printf("  select with empty slots: %s\n", e.what());
+        ok = false;
+    }
+    const auto ids = host(ids_d, kDf2Block);
+    int32_t prev = meta_h[0];
+    for (int d = 0; ok && d < n_dr; ++d) {
+        double best = -INFINITY;
+        int32_t best_id = -1;
+        for (int c = 0; c < n_real; ++c) {
+            const int32_t cid = cand_h[(size_t) d * 32 + c];
+            float lv;
+            std::memcpy(&lv, &cand_h[(size_t) d * 32 + 16 + c], 4);
+            double dot = 0;
+            for (int i = 0; i < kDf2Rank; ++i)
+                dot += (double) from_bf16(pred_h[(size_t) prev * kDf2Rank + i]) * (double) g_h[(size_t) d * kDf2Rank + i] *
+                       (double) from_bf16(succ_h[(size_t) cid * kDf2Rank + i]);
+            if (lv + dot > best || (lv + dot == best && cid < best_id)) {
+                best = lv + dot;
+                best_id = cid;
+            }
+        }
+        if (ids[d] != best_id) ok = false;
+        prev = best_id;
+    }
+    std::printf("  %-44s %s\n", "select: rows with 6 empty slots of 16", ok ? "PASS" : "FAIL");
+    if (!ok) ++failures;
+    cudaFree(pred_d); cudaFree(succ_d); cudaFree(g_d); cudaFree(tail_d); cudaFree(cand_d); cudaFree(meta_d);
+    cudaFree(ids_d); cudaFree(conf_d);
+}
+
 // The selection's cutoffs, exact against the CPU. A 200,064-row head: in row 0 the 64th and 65th candidates tie on their
 // logit and their head rows are equal and far above the rest (only the lower id is rescored, and kept first), and the 16th
 // and 17th kept tie on their rescore (the lower id kept); row 1 has -inf logits. A 12,298-row head (a last chunk of 10
@@ -787,6 +845,7 @@ int main(int argc, char** argv) {
     test_top16_and_selector();
     test_top16_rescore(bench);
     test_top16_cutoffs();
+    test_select_empty();
     test_head_screen(bench);
     return failures ? 1 : 0;
 }

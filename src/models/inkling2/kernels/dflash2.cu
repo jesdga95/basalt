@@ -733,6 +733,9 @@ __global__ void __launch_bounds__(512) top16_rescore_kernel(const float2* part, 
 
 // ---- 16-warp 128-bit vectorized bilinear candidate selector with full-vocabulary calibrated confidence ----------------
 
+// A token id, not an empty slot of top16 (id 0x7fffffff, logit -inf) or no previous token (< 0).
+__device__ __forceinline__ bool token_id(int32_t id) { return id >= 0 && id != 0x7fffffff; }
+
 __global__ void __launch_bounds__(512) select_kernel(const int32_t* meta, int meta_stride, const int32_t* cand,
                                                      const float* tail_lse, const float* g,
                                                      const uint16_t* __restrict__ pred,
@@ -750,13 +753,13 @@ __global__ void __launch_bounds__(512) select_kernel(const int32_t* meta, int me
         const int r = s * n_drafts + d;
         const int32_t prev = d == 0 ? meta[s * meta_stride] : prev_s;
         if (tid < kDf2Rank)
-            pg[tid] = prev >= 0 ? bf16f(__ldg(pred + (int64_t) prev * kDf2Rank + tid)) * g[(int64_t) r * kDf2Rank + tid]
+            pg[tid] = token_id(prev) ? bf16f(__ldg(pred + (int64_t) prev * kDf2Rank + tid)) * g[(int64_t) r * kDf2Rank + tid]
                                 : 0.f;
         __syncthreads();
 
         const int32_t id = cand[r * 2 * kDf2TopK + warp];
         float dot = 0.f;
-        if (id >= 0) {
+        if (token_id(id)) {
             const uint4 sv = __ldg(reinterpret_cast<const uint4*>(succ + (int64_t) id * kDf2Rank) + lane);
             const float4 p0 = reinterpret_cast<const float4*>(pg)[2 * lane];
             const float4 p1 = reinterpret_cast<const float4*>(pg)[2 * lane + 1];
