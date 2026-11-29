@@ -294,7 +294,10 @@ void QfnRuntime::governor_start() {
             // above: `ext <= cores - asked - 1` asks whether the owner still fits if we take a core back.  The ladder
             // then climbs while that is true and stops where taking another core would start to squeeze them, and
             // this is the route that answers a neighbour who is busy but polite -- its `ext` reading never falls
-            // below `lo`, so the fast route below could never bring a worker home.
+            // below `lo`, so the fast route below could never bring a worker home.  Held for the slow window: at the
+            // rung where the crowding line binds, the two readings genuinely disagree (measured under 8 equal-priority
+            // spinners: served at 3 workers, 1.9 of 4 cores refused at 4), so a 10s window made the ladder climb a
+            // rung and be told to give it back every half minute or so, which is a shed stall every half minute.
             roomy = served && ext <= cores - (asked + 1) ? roomy + 1 : 0;
             calm = ext < hi && served ? calm + 1 : 0;
             if (over >= 3 && cur > floor_k) {   // load held across the window: yield one rung; each further one needs its own
@@ -303,12 +306,12 @@ void QfnRuntime::governor_start() {
                                   "cpu governor: %.1f external busy cores > %.1f, %.1f of the %.1f cores the pool asked for refused: pool workers %d -> %d",
                                   ext, hi, refused, asked, cur, want);
                 over = 0; under = 0; roomy = 0;
-            } else if (cur < n && (under >= 17 || roomy >= 17 || calm >= 150)) {   // one rung back per held window
+            } else if (cur < n && (under >= 17 || roomy >= 150 || calm >= 150)) {   // one rung back per held window
                 const int want = pool.set_active_workers(cur + 1);
                 basalt::log::info("basalt serve", "cpu governor: %.1f external busy cores, %s: pool workers %d -> %d", ext,
                                   under >= 17 ? "below the fast floor held ~10s"
-                                              : roomy >= 17 ? "room for it beside the machine's owner held ~10s"
-                                                            : "below the shed trigger held ~90s",
+                                              : roomy >= 150 ? "room for it beside the machine's owner held ~90s"
+                                                             : "below the shed trigger held ~90s",
                                   cur, want);
                 over = 0; under = 0; roomy = 0; calm = 0;
             }
