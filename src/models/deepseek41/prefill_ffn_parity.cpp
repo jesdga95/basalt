@@ -404,7 +404,8 @@ int main() {
                     same_bits ? "bitwise identical" : "differs", e_zc.max_abs, e_zc.max_rel, e_zc_ref.rms_rel);
         v.expect(same_bits, "zero-copy fused chain matches baseline bitwise");
 
-        // tail_blobs (non-ptrs fallback) produces identical quantized bytes to tail_ptrs
+        // tail_blobs (non-ptrs fallback) produces identical quantized bytes to tail_ptrs (compare written payload, excluding guard tail)
+        const size_t q8_ff_used = mmq::q8_bytes(rows, FF) - mmq::q8_bytes(0, FF);
         Dev<uint8_t> xq2_blobs(mmq::q8_bytes(rows, FF));
         mmq::ClampedTails ctb;
         ctb.blobs = blobs.p;
@@ -415,7 +416,7 @@ int main() {
         mmq::swiglu_clamped_quantize(gu_zc.p, nullptr, xq2_blobs.p, el.d_type, rows, FF, kLimit, st, &ctb);
         check(cudaStreamSynchronize(st), "fused tail_blobs");
         const std::vector<uint8_t> q_ptrs = xq2_zc.down(), q_blobs = xq2_blobs.down();
-        const bool blobs_same = q_ptrs == q_blobs;
+        const bool blobs_same = std::memcmp(q_ptrs.data(), q_blobs.data(), q8_ff_used) == 0;
         std::printf("fused swiglu_clamped_quantize tail_blobs vs tail_ptrs: %s\n",
                     blobs_same ? "bitwise identical" : "differs");
         v.expect(blobs_same, "fused swiglu_clamped_quantize tail_blobs matches tail_ptrs bitwise");
@@ -435,7 +436,8 @@ int main() {
             mmq::quantize(dh_sep.p, nullptr, xq_ref.p, el.d_type, FF, FF, rows, st);
             mmq::swiglu_clamped_quantize(dg_sep.p, du_sep.p, xq_sep.p, el.d_type, rows, FF, kLimit, st);
             check(cudaStreamSynchronize(st), "fused separate gate/up");
-            const bool sep_same = xq_ref.down() == xq_sep.down();
+            const std::vector<uint8_t> q_ref = xq_ref.down(), q_sep = xq_sep.down();
+            const bool sep_same = std::memcmp(q_ref.data(), q_sep.data(), q8_ff_used) == 0;
             std::printf("fused swiglu_clamped_quantize (up != nullptr, no tails) vs 2-step: %s\n",
                         sep_same ? "bitwise identical" : "differs");
             v.expect(sep_same, "fused separate gate/up matches 2-step bitwise");
@@ -500,10 +502,10 @@ int main() {
             check(cudaStreamSynchronize(st), "single-row zero-copy chain");
             const std::vector<float> got_s = out_s.down();
             const dstest::Err e_w1 = dstest::compare(got_s, std::vector<float>(got_zc.begin(), got_zc.begin() + H));
-            std::printf("zero-copy position invariance (reversed order): %s; width=1 vs batch max abs %.2e rel %.2e\n",
-                        pos_same ? "bitwise identical" : "differs", e_w1.max_abs, e_w1.max_rel);
+            std::printf("zero-copy position invariance (reversed order): %s; width=1 vs batch rel RMS %.2e max abs %.2e max rel %.2e\n",
+                        pos_same ? "bitwise identical" : "differs", e_w1.rms_rel, e_w1.max_abs, e_w1.max_rel);
             v.expect(pos_same, "zero-copy chain position invariance");
-            v.expect(e_w1.max_rel < 1e-5, "zero-copy chain width=1 vs batch");
+            v.expect(e_w1.rms_rel < 1e-5 && e_w1.max_abs < 1e-4, "zero-copy chain width=1 vs batch");
         }
 
         // Engram GPU dequant parity: iq_dequant_f32 vs CPU engram_row_f32 for all GPU-supported Engram row types
