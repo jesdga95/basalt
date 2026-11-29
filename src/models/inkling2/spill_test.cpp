@@ -2,6 +2,7 @@
 // first, slots are a permutation with the kept experts first, the bytes it frees cover what was asked net of the shared
 // staging and the rounding, copies go back until a keep is free, a resume trims the caches only when it frees half,
 // and a prompt chunk's staging plan puts every expert it reads in its slot.
+#include "models/inkling2/plan_charge.hpp"
 #include "models/inkling2/spill.hpp"
 
 #include <algorithm>
@@ -227,6 +228,39 @@ int main() {
                 }
         }
         expect(trims == 2, "alternating: one trim per switch to the shallow conversation");
+    }
+    {   // the plan's fixed charges: what a one-slot run shares is not the 64-slot figure
+        expect(plan_batch_rows(1) == 16 && plan_batch_rows(2) == 32 && plan_batch_rows(20) == 320 && plan_batch_rows(64) == 320,
+               "charge: a lone slot runs its own window, more slots pack up to the batch width");
+        expect(shared_batch_slab(1) == 6710886, "charge: a one-slot run pays a sixteenth of the slab");
+        expect(shared_batch_slab(20) == 134217728 && shared_batch_slab(64) == 134217728, "charge: 20 slots and up pay it whole");
+        expect((kSharedFixedMiB << 20) + shared_batch_slab(64) == 896ull << 20, "charge: the batch width is 0.6.0's 896 MiB");
+        expect(vmm_margin(0) == 16777216, "charge: the margin at the least");
+        expect(vmm_margin(1543575552ull) == 47648727, "charge: the margin follows the mapped bytes (1472 MiB)");
+        expect(vmm_margin(10ull << 30) == 134217728, "charge: the margin is capped");
+        // #936: an 8 GB card, --max-context 94208, --kv fp8, one slot, 69 MiB short with 0.6.0's charges
+        const uint64_t pool = 94208ull * 16384ull;   // the 8 full visits keep every position
+        const uint64_t staging = 627ull << 20;       // one layer's experts, the shared staging
+        const uint64_t session = 34ull << 20;        // one slot's own buffers
+        const uint64_t shared_before = 896ull << 20, margin_before = 128ull << 20;
+        const uint64_t shared_after = (kSharedFixedMiB << 20) + shared_batch_slab(1), margin_after = vmm_margin(pool);
+        const uint64_t short_before = staging + session + shared_before + pool + margin_before;
+        const uint64_t short_after = staging + session + shared_after + pool + margin_after;
+        const uint64_t free_b = short_before - (69ull << 20);
+        expect(short_before > free_b, "charge: the issue's card is short with the old charges");
+        expect(short_after <= free_b && short_before - short_after >= 200ull << 20,
+               "charge: the right-sized charges fit it with room");
+        // the hint says what fits: the pool and its margin in what the staging leaves
+        const auto pool_at = [&](int64_t positions) { return (uint64_t) positions * 16384ull; };
+        const uint64_t room = free_b - staging - session - shared_after;
+        const int64_t fits = fit_context(94208, room, 1024, pool_at);
+        expect(fits > 0 && fits <= 94208 && fits % 1024 == 0, "charge: a context that fits is on the grid");
+        expect(pool_at(fits) + vmm_margin(pool_at(fits)) <= room, "charge: the reported context fits");
+        expect(fits == 94208 || pool_at(fits + 1024) + vmm_margin(pool_at(fits + 1024)) > room,
+               "charge: and the next grid point does not");
+        expect(fit_context(94208, room - (256ull << 20), 1024, pool_at) < fits, "charge: less room, less context");
+        expect(fit_context(94208, 0, 1024, pool_at) == 0, "charge: no room, no context");
+        expect(fit_context(94208, room + (64ull << 20), 1024, pool_at) == 94208, "charge: room for the asked context");
     }
     if (failures) return 1;
     std::printf("spill plan: ok\n");

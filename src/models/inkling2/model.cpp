@@ -22,6 +22,7 @@
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/model/multi_gpu.hpp"
 #include "models/inkling2/loan_layout.hpp"
+#include "models/inkling2/plan_charge.hpp"
 #include "models/inkling2/prompt.hpp"
 #include "models/inkling2/walk.hpp"
 #include "models/inkling2/wide_chunk.hpp"
@@ -37,6 +38,8 @@
 #include <utility>
 
 namespace basalt::models::inkling2 {
+// the plan's batch width and a lone slot's window follow the kernels' widths (plan_charge.hpp is CUDA-free for its test)
+static_assert(kPlanBatchRows == kBatchRows && kPlanSlotRows == kDecodeRows, "plan_charge.hpp follows kernels.hpp");
 namespace {
 constexpr uint64_t kGiB = 1ull << 30;
 constexpr uint64_t kMiB = 1ull << 20;
@@ -46,10 +49,9 @@ constexpr int kTypeF32 = 0;
 constexpr int kTypeQ8_0 = 8;
 constexpr int kTypeBF16 = 30;
 constexpr uint64_t kQ8Row = (uint64_t) kWidth / 32 * 34;   // bytes of a Q8_0 row of the hidden width
-// what the sessions share once (the forward's row buffers and expert scratch, the batch windows' logits), what each one
-// needs beside its caches (its logits, its windows' graphs) and what the card keeps free for the kernels' modules and the
-// driver
-constexpr uint64_t kSharedFixed = 896 * kMiB;
+// what each session needs beside its caches (its logits, its windows' graphs) and what the card keeps free for the
+// kernels' modules and the driver; what the sessions share once is charged by shared_bytes, whose fixed part and
+// batch-width slab come from plan_charge.hpp
 constexpr uint64_t kSessionMargin = 12 * kMiB;   // a session's small buffers and the allocator's rounding
 constexpr uint64_t kCardSpare = 1024 * kMiB;
 // a batch window's graph on the main card (its kernel nodes): a batch of slots keeps up to BatchShared::kGraphs of them,
@@ -116,8 +118,11 @@ uint64_t pool_bytes(const Geometry& g, int64_t positions, bool fp8, bool int8, b
     return n;
 }
 
-uint64_t shared_bytes(const Geometry& g, bool drafter, bool head) {
-    return kSharedFixed + prompt_bytes(g, drafter) + (drafter ? dspark_tap_bytes(kBatchRows) + (32ull << 20) : 0) +   // PROMPT, DSPARK HOOKS
+uint64_t shared_bytes(const Geometry& g, bool drafter, bool head, int sessions) {
+    // a lone slot never fills the batch width, so it is not charged the slab that width needs
+    const int rows = plan_batch_rows(sessions);
+    return kSharedFixedMiB * kPlanMiB + shared_batch_slab(sessions) + prompt_bytes(g, drafter) +
+           (drafter ? dspark_tap_bytes(rows) + (32ull << 20) : 0) +   // PROMPT, DSPARK HOOKS
            (head ? kernels::sampler_wide_bytes((int) g.n_vocab) : 0);
 }
 
@@ -436,16 +441,18 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
         // the least pool: one session at the whole context or every session at its first granule, whichever is more (the pool
         // takes what is left after the experts, and the card's idle room holds expert copies that give way as caches grow; a
         // conversation beyond the pool waits for room or is refused); with --kv-pool off every session holds the whole context
-        const auto pool_on = [&](int c) {
-            return req.kv_pool ? std::max(one_on(c, want, gran), (uint64_t) n_sess * one_on(c, 1, gran))
-                               : (uint64_t) n_sess * one_on(c, want, gran);
+        const auto pool_at = [&](int c, int64_t positions) {
+            return req.kv_pool ? std::max(one_on(c, positions, gran), (uint64_t) n_sess * one_on(c, 1, gran))
+                               : (uint64_t) n_sess * one_on(c, positions, gran);
         };
+        const auto pool_on = [&](int c) { return pool_at(c, want); };
         // a position's bytes in card c's pool, granules aside
         const auto per_on = [&](int c) { return one_on(c, 2, 1) - one_on(c, 1, 1); };
-        const uint64_t shared = shared_bytes(g, dspark_ != nullptr, true);
+        const uint64_t shared = shared_bytes(g, dspark_ != nullptr, true, n_sess);
         // what card c keeps beside its pool: the sessions' own buffers, what they share and the spare
         const auto kept_on = [&](int c) {
-            return own_on(c) * (uint64_t) n_sess + (c == 0 ? shared + batch_graphs_bytes(n_sess) + spare : shared_bytes(g, false, false) + kCardSpare);
+            return own_on(c) * (uint64_t) n_sess +
+                   (c == 0 ? shared + batch_graphs_bytes(n_sess) + spare : shared_bytes(g, false, false, n_sess) + kCardSpare);
         };
         const auto size_pool = [&](int c, uint64_t free_b) -> model::Result {
             const uint64_t kept = kept_on(c);
@@ -496,8 +503,9 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
                                  prefill::mmq::read_past_bytes(el.d_type, g.n_ff_exp)));
                 full += vg ? (eb + past + vg - 1) / vg * vg : eb + past;
             }
-            // include the margin for tables, maps and driver rounding before deciding whether anything must spill
-            const uint64_t want_b = full + kept_on(0) + pool_on(0) + (vmm ? 128 * kMiB : 0);
+            // include the margin for tables, maps and driver rounding before deciding whether anything must spill: it
+            // follows the bytes the pool backs, so a small run is not charged a big card's figure
+            const uint64_t want_b = full + kept_on(0) + pool_on(0) + (vmm ? vmm_margin(pool_on(0)) : 0);
             const uint64_t short_b = want_b > free_b ? want_b - free_b : 0;
             basalt::log::info("basalt inkling2", "card plan: %.2f GiB free; experts %.2f GiB, the slots' own %.2f GiB (%.1f MiB each), "
                               "shared and spare %.2f GiB, the least pool %.2f GiB",
@@ -515,8 +523,17 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
                         !core::read_expert_profile(core::FileRange{req.expert_profile, 0, pb}, g.n_layers, g.n_expert, rank, slots, err))
                         return fail("expert profile " + req.expert_profile + ": " + err);
                 }
-                if (!plan_spill(g.n_layers, g.n_expert, stride, core::vmm::granularity(), rank, short_b, keep, spill_, err))
-                    return fail(err + " (--max-context " + std::to_string(want) + ")");
+                if (!plan_spill(g.n_layers, g.n_expert, stride, core::vmm::granularity(), rank, short_b, keep, spill_, err)) {
+                    // say what would fit: with every expert in RAM the card keeps the staging and the slots, and the pool
+                    // and its margin must fit what is left
+                    const uint64_t kept = kept_on(0);
+                    const uint64_t room = free_b > kept + spill_.device ? free_b - kept - spill_.device : 0;
+                    const int64_t step = 1024;
+                    const int64_t fits = fit_context(want, room, step, [&](int64_t positions) { return pool_at(0, positions); });
+                    std::string hint = " (--max-context " + std::to_string(want) + ")";
+                    if (fits >= step && fits < want) hint += "; --max-context " + std::to_string(fits) + " fits";
+                    return fail(err + hint);
+                }
                 has_spill_ = spill_.any();
                 if (has_spill_) {
                     // the RAM experts, the most routed first (the profile's order; without one, layer by layer)
@@ -785,8 +802,9 @@ model::SplitSpec InklingModel::split_spec(const model::GpuCards& c) const {
         s.layer.push_back((uint64_t) g.n_expert * kernels::native_expert_stride(el.gu_type, el.blob_bytes) + dense + (uint64_t) visits[(size_t) l] * kv);
     }
     const uint64_t slot_rest = session_bytes(g, want, fp8, int8, nvfp4, g.n_layers, 1);   // a slot's own beyond its caches (no layer on card 1)
-    s.fixed = {kCardSpare + shared_bytes(g, req.spec >= 2, true) + batch_graphs_bytes(n_sess) + slot_rest * n_sess + (req.spec >= 2 ? 1000ull << 20 : 0),
-               kCardSpare + shared_bytes(g, false, false) + slot_rest * n_sess};
+    s.fixed = {kCardSpare + shared_bytes(g, req.spec >= 2, true, n_sess) + batch_graphs_bytes(n_sess) + slot_rest * n_sess +
+                   (req.spec >= 2 ? 1000ull << 20 : 0),
+               kCardSpare + shared_bytes(g, false, false, n_sess) + slot_rest * n_sess};
     for (const model::GpuCards::Card& card : c.cards) {
         cudaSetDevice(card.device);
         size_t free_b = 0, total_b = 0;
