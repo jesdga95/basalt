@@ -318,14 +318,14 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
 
 
 def check_models(services: list[Service]) -> None:
-    """Refuse model names that answer for two entries, and one conversation folder shared by two: each model's chats keep
-    their own budget."""
+    """Refuse aliases that answer for two entries, and one conversation folder shared by two: each model's chats keep
+    their own budget. The model file's name is a request route too (docs/configuration/models.md), not an identity:
+    several profiles of one file each have their own alias, so only the alias is checked here."""
     seen: dict[str, Service] = {}
     folders: dict[str, str] = {}
     for svc in services:
-        for name in svc.served_names():
-            if seen.setdefault(name, svc) is not svc:
-                fail(f"--config: {name!r} names two models: give each its own alias")
+        if seen.setdefault(svc.model, svc) is not svc:
+            fail(f"--config: {svc.model!r} names two models: give each its own alias")
         args = getattr(svc.engine, "spawn", (None, []))[1]
         where = flag_value(args, "--conversation-cache-dir")
         if where and (flag_value(args, "--conversation-cache-disk-mib") or "0") != "0" and \
