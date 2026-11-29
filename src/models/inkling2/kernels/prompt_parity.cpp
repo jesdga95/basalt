@@ -9,6 +9,7 @@
 #include "basalt/ggml/ggml.h"
 #include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/dense_ops.hpp"
+#include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/router.hpp"
@@ -117,13 +118,48 @@ double sig(double x) { return 1.0 / (1.0 + std::exp(-x)); }
 
 // ---- attention -----------------------------------------------------------------------------------------------------------
 
-// The cache formats: fp16, E4M3 codes (fp8), INT8 codes with an fp16 scale per 64 channels (int8).
-enum Kv { kF16, kE4M3, kI8 };
-size_t kv_bytes(Kv kv) { return (size_t) kv_cache_row_bytes(kv == kE4M3, kv == kI8); }
-const char* kv_name(Kv kv) { return kv == kE4M3 ? "e4m3" : kv == kI8 ? "int8" : "fp16"; }
+// The cache formats: fp16, E4M3 codes (fp8), INT8 codes with an fp16 scale per 64 channels (int8), NVFP4 E2M1 codes with
+// an E4M3 scale per 16 channels (nvfp4).
+enum Kv { kF16, kE4M3, kI8, kNvfp4 };
+size_t kv_bytes(Kv kv) { return (size_t) kv_cache_row_bytes(kv == kE4M3, kv == kI8, kv == kNvfp4); }
+const char* kv_name(Kv kv) { return kv == kE4M3 ? "e4m3" : kv == kI8 ? "int8" : kv == kNvfp4 ? "nvfp4" : "fp16"; }
+uint32_t e2m1_code(double v) {
+    const double a = std::fabs(v);
+    uint32_t m;
+    if (a <= 0.25) m = 0;
+    else if (a < 0.75) m = 1;
+    else if (a <= 1.25) m = 2;
+    else if (a < 1.75) m = 3;
+    else if (a <= 2.5) m = 4;
+    else if (a < 3.5) m = 5;
+    else if (a <= 5.0) m = 6;
+    else m = 7;
+    return m | (std::signbit(v) ? 8u : 0u);
+}
+double e2m1_value(uint32_t c) {
+    static const double mag[8] = {0., .5, 1., 1.5, 2., 3., 4., 6.};
+    return (c & 8u) ? -mag[c & 7u] : mag[c & 7u];
+}
 // One head row of kHeadDim values `x` written in format kv to `row` (kv_bytes(kv) bytes); `got` takes the values the row
 // holds. INT8: each 64 channels' scale the fp16 rounding of their max |x| / 127, codes x / scale rounded to nearest even.
 void put_row(Kv kv, const float* x, uint8_t* row, double* got) {
+    if (kv == kNvfp4) {
+        for (int grp = 0; grp < 8; ++grp) {
+            float m = 0.f;
+            for (int d = grp * 16; d < grp * 16 + 16; ++d) m = std::max(m, std::fabs(x[d]));
+            const uint32_t sb = (uint32_t) __nv_cvt_float_to_fp8(std::max(m, 6.0f * 0.001953125f) / 6.0f, __NV_SATFINITE, __NV_E4M3);
+            row[kHeadDim / 2 + grp] = (uint8_t) sb;
+            const double s = e42d((uint8_t) sb);
+            for (int d = grp * 16; d < grp * 16 + 16; ++d) {
+                const double scaled = std::min(std::max((double) x[d] / s, -6.0), 6.0);
+                const uint32_t q = e2m1_code(scaled);
+                if (d % 2 == 0) row[d / 2] = (uint8_t) ((row[d / 2] & 0xf0) | q);
+                else row[d / 2] = (uint8_t) ((q << 4) | (row[d / 2] & 0x0f));
+                got[d] = e2m1_value(q) * s;
+            }
+        }
+        return;
+    }
     if (kv == kI8) {
         for (int grp = 0; grp < 2; ++grp) {
             float m = 0.f;
@@ -187,7 +223,7 @@ struct KeyBank {
 };
 
 void test_attention_prompt() {
-    for (const Kv kv : {kF16, kE4M3, kI8})
+    for (const Kv kv : {kF16, kE4M3, kI8, kNvfp4})
         for (const bool window : {true, false}) {
             const int R = 300;
             const int64_t pos0 = window ? 2500 : 3000;
@@ -225,6 +261,7 @@ void test_attention_prompt() {
             a.chunk_cap = window ? stage_cap : full_cap;
             a.fp8 = kv == kE4M3;
             a.int8 = kv == kI8;
+            a.nvfp4 = kv == kNvfp4;
             a.window = window ? kExtent : 0;
             attention_prompt(a, R, out, S);
             const std::vector<float> got = host(out, (size_t) R * kHeads * kHeadDim);
@@ -285,6 +322,7 @@ void test_attention_prompt() {
                 d.cap = cap;
                 d.fp8 = a.fp8;
                 d.int8 = a.int8;
+                d.nvfp4 = a.nvfp4;
                 d.window = a.window;
                 const int64_t max_keys = window ? kExtent : pos0 + R;
                 void* scr = zeros<uint8_t>(attention_decode_scratch(8, max_keys));
@@ -339,7 +377,7 @@ void test_attention_prompt() {
         }
     // long-context correctness: a 2,048-row chunk across the 4-stage far-tile pipeline and LPT tile order, in each format,
     // with non-wrapping cache capacities against CPU FP64, attention_decode (all 2,048 rows), and sub-chunk invariance
-    for (const Kv kv : {kF16, kE4M3, kI8})
+    for (const Kv kv : {kF16, kE4M3, kI8, kNvfp4})
         for (const bool window : {true, false}) {
             const int R = 2048;
             const int sub = 137;
@@ -376,6 +414,7 @@ void test_attention_prompt() {
             a.chunk_cap = window ? stage_cap : full_cap;
             a.fp8 = kv == kE4M3;
             a.int8 = kv == kI8;
+            a.nvfp4 = kv == kNvfp4;
             a.window = window ? kExtent : 0;
             attention_prompt(a, R, out, S);
             const std::vector<float> got = host(out, (size_t) R * kHeads * kHeadDim);
@@ -431,6 +470,7 @@ void test_attention_prompt() {
                 d.cap = cap;
                 d.fp8 = a.fp8;
                 d.int8 = a.int8;
+                d.nvfp4 = a.nvfp4;
                 d.window = a.window;
                 const int64_t max_keys = window ? kExtent : pos0 + R;
                 void* scr = zeros<uint8_t>(attention_decode_scratch(8, max_keys));
@@ -478,7 +518,7 @@ void test_attention_prompt() {
         }
     if (g_no_bench) return;
     // timing: a 2,048-row chunk of a window layer, and of a full layer after 8K, 32K and 128K positions, in each format
-    for (const Kv kv : {kF16, kE4M3, kI8})
+    for (const Kv kv : {kF16, kE4M3, kI8, kNvfp4})
         for (const int64_t ctx : {(int64_t) 0, (int64_t) 8192, (int64_t) 32768, (int64_t) 131072}) {
             const int R = 2048;
             const bool window = ctx == 0;
@@ -504,6 +544,7 @@ void test_attention_prompt() {
             a.chunk_cap = window ? R : cap;
             a.fp8 = kv == kE4M3;
             a.int8 = kv == kI8;
+            a.nvfp4 = kv == kNvfp4;
             a.window = window ? kExtent : 0;
             const double us = time_us([&] { attention_prompt(a, R, out, S); }, 10);
             double pairs = 0;   // (query, key) pairs
@@ -527,7 +568,7 @@ void test_attention_prompt() {
 // A chunk's staged rows into the window ring (stage_to_ring): the last `keep` positions of the chunk, cell for cell, in each
 // format, past the ring's wrap; the ring's other cells untouched.
 void test_stage_to_ring() {
-    for (const Kv kv : {kF16, kE4M3, kI8}) {
+    for (const Kv kv : {kF16, kE4M3, kI8, kNvfp4}) {
         const int R = 3000, keep = kExtent;
         const int64_t pos0 = 5000, stage_cap = 4096, ring_cap = kExtent + 8;
         KeyBank kb;
@@ -608,8 +649,8 @@ void test_sort() {
     }
     int32_t* dids = dev(ids);
     int32_t *bounds = zeros<int32_t>(NE + 1), *tok = zeros<int32_t>(P), *dst = zeros<int32_t>(P), *ex = zeros<int32_t>(P);
-    void* scr = zeros<uint8_t>(moe_sort_scratch(P, NE));
-    moe_sort(dids, R, K, NE, scr, bounds, tok, dst, ex, S);
+    void* scr = zeros<uint8_t>(bk::moe_sort_scratch(P, NE));
+    bk::moe_sort(dids, R, K, NE, scr, bounds, tok, dst, ex, S);
     std::vector<int32_t> rb(NE + 1, 0), rt, rd, re;
     for (int e = 0; e < NE; ++e) {
         rb[e] = (int32_t) rt.size();
@@ -624,14 +665,14 @@ void test_sort() {
     const bool ok = host(bounds, NE + 1) == rb && host(tok, P) == rt && host(dst, P) == rd && host(ex, P) == re;
     std::printf("%-44s %s\n", "moe_sort vs CPU stable sort (2,048 rows)", ok ? "exact" : "FAIL");
     failures += !ok;
-    const double us = time_us([&] { moe_sort(dids, R, K, NE, scr, bounds, tok, dst, ex, S); });
+    const double us = time_us([&] { bk::moe_sort(dids, R, K, NE, scr, bounds, tok, dst, ex, S); });
     std::printf("  moe_sort 2,048 rows x 8: %.1f us\n", us);
 
     // pairs another card computes (id -1) are left out; bounds[NE] counts the rest
     std::vector<int32_t> part = ids;
     for (size_t i = 0; i < part.size(); ++i)
         if (part[i] % 3 == 0) part[i] = -1;
-    moe_sort(dev(part), R, K, NE, scr, bounds, tok, dst, ex, S);
+    bk::moe_sort(dev(part), R, K, NE, scr, bounds, tok, dst, ex, S);
     std::vector<int32_t> pb(NE + 1, 0), pt, pd, pe;
     for (int e = 0; e < NE; ++e) {
         pb[e] = (int32_t) pt.size();
@@ -745,7 +786,7 @@ void test_experts(int type) {
     float *dw = dev(w), *dx = dev(x);
     // the prompt path: sort, q8_1 rows by expert, gate/up, softcapped SwiGLU, q8_1 H, down, the weighted sum
     int32_t *bounds = zeros<int32_t>(NE + 1), *tok = zeros<int32_t>(P), *dst = zeros<int32_t>(P), *rexp = zeros<int32_t>(P), *ident = zeros<int32_t>(P);
-    void* scr = zeros<uint8_t>(moe_sort_scratch(P, NE));
+    void* scr = zeros<uint8_t>(bk::moe_sort_scratch(P, NE));
     void* xq = zeros<uint8_t>(mmq::q8_bytes(P, E));
     float *gu = zeros<float>((size_t) P * 2 * F), *h = zeros<float>((size_t) P * F), *y = zeros<float>((size_t) R * E);
     mmq::iota(ident, P, S);
@@ -754,7 +795,7 @@ void test_experts(int type) {
     mmq::Context ctx;
     const auto prompt = [&](int rows, const int32_t* ids_r, const float* x_r, const float* w_r, float* y_r) {
         const int pairs = rows * K;
-        moe_sort(ids_r, rows, K, NE, scr, bounds, tok, dst, rexp, S);
+        bk::moe_sort(ids_r, rows, K, NE, scr, bounds, tok, dst, rexp, S);
         mmq::quantize(x_r, tok, xq, type, E, E, pairs, S);
         mmq::Product p;
         p.w = blobs;
@@ -804,7 +845,7 @@ void test_experts(int type) {
         void* dscr = zeros<uint8_t>(bk::native_expert_scratch_bytes(WP, F));
         float *rows = zeros<float>((size_t) WP * E), *yd = zeros<float>((size_t) R * E);
         for (int r0 = 0; r0 < R; r0 += W) {
-            moe_plan(dids + (size_t) r0 * K, W, K, NE, dtable, ptr, start, ng, ddst, dtok, S);
+            basalt::kernels::moe_plan(dids + (size_t) r0 * K, W, K, NE, dtable, ptr, start, ng, ddst, dtok, S);
             bk::native_quantize_q8_1(dx + (size_t) r0 * E, dxq, E, W, S);
             bk::native_expert_grouped(ex.L, ptr, start, ng, ddst, dtok, std::min(WP, NE), WP, dxq, dscr, rows, S);
             moe_combine(rows, dw + (size_t) r0 * K, W, K, yd + (size_t) r0 * E, S);
@@ -866,11 +907,11 @@ void test_experts(int type) {
             for (int s = 0; s < K; ++s) big[(size_t) r * K + s] = perm[s];
         }
         int32_t *bids = dev(big), *bb = zeros<int32_t>(NE + 1), *bt = zeros<int32_t>(PP), *bd = zeros<int32_t>(PP), *be = zeros<int32_t>(PP), *bi = zeros<int32_t>(PP);
-        void* bscr = zeros<uint8_t>(moe_sort_scratch(PP, NE));
+        void* bscr = zeros<uint8_t>(bk::moe_sort_scratch(PP, NE));
         void* bxq = zeros<uint8_t>(mmq::q8_bytes(PP, E));
         float *bgu = zeros<float>((size_t) PP * 2 * F), *bh = zeros<float>((size_t) PP * F), *bx = dev(randn((size_t) RR * E, 1.f));
         mmq::iota(bi, PP, S);
-        moe_sort(bids, RR, K, NE, bscr, bb, bt, bd, be, S);
+        bk::moe_sort(bids, RR, K, NE, bscr, bb, bt, bd, be, S);
         mmq::quantize(bx, bt, bxq, type, E, E, PP, S);
         mmq::Product p;
         p.w = blobs;
@@ -989,14 +1030,14 @@ void test_experts_fp4() {
     const int RMAX = 8192, PMAX = RMAX * K;   // the longest prompt chunk (prompt.hpp kSpillPromptChunk)
     int32_t *bounds = zeros<int32_t>(NE + 1), *tok = zeros<int32_t>(PMAX), *dst = zeros<int32_t>(PMAX), *rexp = zeros<int32_t>(PMAX);
     int32_t *toff = zeros<int32_t>(NE + 1), *boff = zeros<int32_t>(NE + 1);
-    void* scr = zeros<uint8_t>(moe_sort_scratch(PMAX, NE));
+    void* scr = zeros<uint8_t>(bk::moe_sort_scratch(PMAX, NE));
     void* a4x = zeros<uint8_t>(fp4::token_bytes(RMAX, 2 * E));   // two terms a row
     void* a4h = zeros<uint8_t>(fp4::a4_bytes(PMAX, 2 * F, NE));
     float *gsx = zeros<float>(RMAX), *gsh = zeros<float>(fp4::scale_count(PMAX, NE));
     float *h = zeros<float>((size_t) PMAX * F), *o = zeros<float>((size_t) PMAX * E), *y = zeros<float>((size_t) R * E);
     const auto run = [&](int rows, const int32_t* ids_r, const float* x_r, const float* w_r, float* y_r, bool combine) {
         const int pairs = rows * K;
-        moe_sort(ids_r, rows, K, NE, scr, bounds, tok, dst, rexp, S);
+        bk::moe_sort(ids_r, rows, K, NE, scr, bounds, tok, dst, rexp, S);
         fp4::plan_blocks(bounds, NE, toff, boff, S);
         fp4::quantize_tokens(x_r, rows, E, E, a4x, gsx, S, true);
         fp4::Product gu;
@@ -1099,7 +1140,7 @@ void test_experts_fp4() {
     // deterministic fp16 intermediate pipeline matches fp32 down + moe_combine and CPU double
     {
         float* yf = zeros<float>((size_t) R * E);
-        moe_sort(dids, R, K, NE, scr, bounds, tok, dst, rexp, S);
+        bk::moe_sort(dids, R, K, NE, scr, bounds, tok, dst, rexp, S);
         fp4::plan_blocks(bounds, NE, toff, boff, S);
         fp4::quantize_tokens(dx, R, E, E, a4x, gsx, S, true);
         fp4::Product gu;
@@ -1120,7 +1161,7 @@ void test_experts_fp4() {
         report("  fp16 H + fp16 down + combine_f16 vs CPU", std::vector<float>(gf.begin(), gf.begin() + 8 * E), ref, 2e-2);
         // Chunk invariance of the fp16 pipeline: rows 0..99 alone must be bitwise identical
         float* yf2 = zeros<float>((size_t) 100 * E);
-        moe_sort(dids, 100, K, NE, scr, bounds, tok, dst, rexp, S);
+        bk::moe_sort(dids, 100, K, NE, scr, bounds, tok, dst, rexp, S);
         fp4::plan_blocks(bounds, NE, toff, boff, S);
         fp4::quantize_tokens(dx, 100, E, E, a4x, gsx, S, true);
         gu.blocks = fp4::max_blocks(100 * K, NE); gu.tokens = 100;
