@@ -744,6 +744,36 @@ static void test_ernie55_tool_form() {
     CHECK(!pre(g, "<ernie:tool_call>\n<invoke name=\"bash\"><parameter name=\"command\">ls</parameter>\n</invoke>\n</ernie:tool_call>"));
 }
 
+static void test_shared_block_tool_form() {
+    // calls_share_block = true accepts adjacent and newline-separated calls inside one block
+    const ToolForm saved = tool_form();
+    ToolForm hf;
+    hf.call_open = "<tool_calls:opensource>";
+    hf.call_close = "</tool_calls:opensource>";
+    hf.fn_open = "<tool_call:opensource>";
+    hf.fn_close = "</tool_call:opensource>";
+    hf.param_open = "<arg_key:opensource>";
+    hf.param_mid_text = "</arg_key:opensource><arg_value:opensource>";
+    hf.param_mid_value = "</arg_key:opensource><arg_value:opensource>";
+    hf.param_close = "</arg_value:opensource>";
+    hf.text_end = "</arg_value:opensource>";
+    hf.calls_share_block = true;
+    hf.trigger = "<tool_calls:opensource>";
+    set_tool_form(hf);
+    std::string err;
+    std::string hg = tool_call_gbnf(R"([{"name":"ping","parameters":{"type":"object","properties":{"n":{"type":"integer"}},"required":["n"]}}])",
+                                    ToolGrammarOptions{}, err);
+    set_tool_form(saved);
+    auto hgg = Grammar::parse(hg, err);
+    CHECK(hgg);
+    const std::string c1 = "<tool_call:opensource>ping<arg_key:opensource>n</arg_key:opensource><arg_value:opensource>1</arg_value:opensource></tool_call:opensource>";
+    const std::string c2 = "<tool_call:opensource>ping<arg_key:opensource>n</arg_key:opensource><arg_value:opensource>2</arg_value:opensource></tool_call:opensource>";
+    CHECK(hgg && ok(hgg, "<tool_calls:opensource>" + c1 + "</tool_calls:opensource>"));
+    CHECK(hgg && ok(hgg, "<tool_calls:opensource>" + c1 + c2 + "</tool_calls:opensource>"));          // adjacent
+    CHECK(hgg && ok(hgg, "<tool_calls:opensource>" + c1 + "\n" + c2 + "</tool_calls:opensource>"));   // newline-separated
+    CHECK(hgg && !ok(hgg, "<tool_calls:opensource>" + c1 + "</tool_calls:opensource><tool_calls:opensource>" + c2 + "</tool_calls:opensource>"));
+}
+
 int main() {
     set_test_tool_form();
     test_json_args();
@@ -755,6 +785,7 @@ int main() {
     test_ref();
     test_tools();
     test_ernie55_tool_form();
+    test_shared_block_tool_form();
     test_text_unions();
     test_union_parameters();
     test_control_escapes();
