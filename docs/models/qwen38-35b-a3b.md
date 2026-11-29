@@ -1,0 +1,24 @@
+# Qwen3.8-35B-A3B
+
+A mixture-of-experts model built on the Qwen3.5/3.8 hybrid stack (`qwen35moe`). Runs on one Blackwell GPU with the same command as any model: `basalt serve PACK`. What it supports next to the others: [models](index.md). Rounding and quality: [precision](../precision/qwen38-35b-a3b.md).
+
+## Pack
+
+One `.basalt` file (~21.1 GiB) converted from the BF16 checkpoint, with routed experts rounded to 4-bit NVFP4 on the GPU and the MTP drafter included:
+
+- Download: [Hugging Face](https://huggingface.co/Elarihdan/Qwen3.8-35B-A3B-Distill-Basalt) (`Qwen3.8-35B-A3B-Distill-NVFP4.basalt`).
+- Build from a BF16 checkpoint: [model file](../model-file/qwen38-35b-a3b.md).
+
+## Architecture
+
+The `qwen35moe` architecture: 40 layers (30 gated delta-net, 10 gated attention), hidden size 2,048, 32 value heads, and 256 routed experts per layer (top-8 active) plus one shared expert. It shares the GDN, attention, tokenizer, chat dialect, and vision stack with `qwen35`, adding GPU-resident NVFP4 routed-expert FFN kernels for decode and prefill.
+
+## Memory and cards
+
+- **Single card only:** All weights and routed experts stay resident on the main Blackwell GPU (~21.1 GiB); multi-GPU (`peer` and `split`) is refused.
+- **Context:** `--max-context`, default 8,192, up to 262,144 (past it with `--rope-scaling yarn --rope-scale F`). Supports `--kv fp16` (default), `--kv int8`, and `--kv nvfp4`.
+- **Parallel slots:** `--parallel N` gives each slot its own KV cache and recurrent state; slots share the weights and draft in order.
+
+## Drafting
+
+On by default with the pack's MTP drafter (`--spec` default 8; `--spec 0` turns it off). Draft steps run as CUDA graphs, and the draft head scores a reduced candidate vocabulary. Output is bitwise identical to plain decoding.

@@ -24,6 +24,7 @@
 #include "basalt/models/inkling2/dspark_kernels.hpp"
 #include "basalt/models/inkling2/kernels.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
+#include "basalt/prefill/q8_gemm.hpp"
 
 #include <cuda_runtime.h>
 
@@ -201,10 +202,10 @@ model::Result dspark_plan(const Pack& pack, core::LoadPlan& reads, int file, int
         L.wk = q8(b + "attn_k.weight", kKV, kE);
         L.wv = q8(b + "attn_v.weight", kKV, kE);
         L.wo = q8(b + "attn_output.weight", kE, kQ);
-        L.k_ctx = q8(b + "attn_k_ctx.weight", kKV, kE);
-        L.v_ctx = q8(b + "attn_v_ctx.weight", kKV, kE);
-        L.k_ctx_p = w->dev(q8_bytes(kKV, kE), ok);
-        L.v_ctx_p = w->dev(q8_bytes(kKV, kE), ok);
+        L.k_ctx_p = q8(b + "attn_k_ctx.weight", kKV, kE);
+        L.v_ctx_p = q8(b + "attn_v_ctx.weight", kKV, kE);
+        L.k_ctx_sc_t = (uint16_t*) w->dev(basalt::prefill::q8::scale_plane_bytes(kKV, kE), ok);
+        L.v_ctx_sc_t = (uint16_t*) w->dev(basalt::prefill::q8::scale_plane_bytes(kKV, kE), ok);
         L.gate = q8(b + "ffn_gate.weight", (uint64_t) d.n_ff, kE);
         L.up = q8(b + "ffn_up.weight", (uint64_t) d.n_ff, kE);
         L.down = q8(b + "ffn_down.weight", kE, (uint64_t) d.n_ff);
@@ -232,8 +233,8 @@ model::Result dspark_plan(const Pack& pack, core::LoadPlan& reads, int file, int
     w->w_sp = (uint16_t*) w->dev((size_t) kDsRnn * 2 * kDsRank * 2, ok);
     w->w_h = (uint16_t*) w->dev((size_t) kDsRnn * kE * 2, ok);
     w->w_f = (uint16_t*) w->dev((size_t) kDsRnn * kE * 2, ok);
-    w->fold = w->dev(q8_bytes((uint64_t) g.n_vocab, kDsRank), ok);
-    w->fold_b = (float*) w->dev((size_t) g.n_vocab * 4, ok);
+    w->fold = nullptr;
+    w->fold_b = nullptr;
     w->fold_bp = (float*) w->dev((size_t) dspark_screen_rows(g.n_vocab) * 4, ok);
     w->head_sc = w->dev(dspark_screen_bytes(kE, g.n_vocab), ok);
     w->fold_sc = w->dev(dspark_screen_bytes(kDsRank, g.n_vocab), ok);
@@ -267,38 +268,81 @@ model::Result DsparkWeights::finish(const void* head_q8, const uint16_t* emb, co
         for (int k = 0; k < kDsTargets; ++k) al[j * kDsTargets + k] = (float) (std::exp((double) raw[j * kDsTargets + k] - m) / z);
     }
     cudaMemcpyAsync(alpha, al, sizeof(al), cudaMemcpyHostToDevice, s);
+    void *tmp_fold = nullptr, *tmp_ctx = nullptr;
+    float* tmp_fold_b = nullptr;
+    struct TmpCleanup {
+        void** a;
+        float** b;
+        void** c;
+        ~TmpCleanup() {
+            if (*a) cudaFree(*a);
+            if (*b) cudaFree(*b);
+            if (*c) cudaFree(*c);
+        }
+    } cleanup{&tmp_fold, &tmp_fold_b, &tmp_ctx};
     try {
+        const size_t fold_b_sz = q8_bytes((uint64_t) n_vocab, kDsRank);
+        const size_t ctx_b_sz = q8_bytes(kKV, kE);
+        if (cudaMalloc(&tmp_fold, fold_b_sz) != cudaSuccess ||
+            cudaMalloc(&tmp_fold_b, (size_t) n_vocab * 4) != cudaSuccess ||
+            cudaMalloc(&tmp_ctx, ctx_b_sz) != cudaSuccess)
+            throw std::runtime_error("out of device memory building DSpark screen folds");
         dspark_split_rnn(rnn_w, w_sp, w_h, w_f, s);
-        dspark_fold(head, n_vocab, out_w, out_b, fold, fold_b, s);
+        dspark_fold(head, n_vocab, out_w, out_b, tmp_fold, tmp_fold_b, s);
         dspark_screen_pack(head, kE, n_vocab, head_sc, s);
-        dspark_screen_pack(fold, kDsRank, n_vocab, fold_sc, s);
-        dspark_screen_order(fold_b, n_vocab, fold_bp, s);
-        // the block's products rounded from their Q8_0 to NVFP4 planes in place (the planes are shorter), through a copy of
-        // each: the drafts' precision only, every draft is verified exactly; about half the bytes a block reads
+        dspark_screen_pack(tmp_fold, kDsRank, n_vocab, fold_sc, s);
+        dspark_screen_order(tmp_fold_b, n_vocab, fold_bp, s);
+        if (cudaStreamSynchronize(s) != cudaSuccess) throw std::runtime_error("the drafter's folds failed");
+        cudaFree(tmp_fold); tmp_fold = nullptr;
+        cudaFree(tmp_fold_b); tmp_fold_b = nullptr;
+        // Compact each layer's block products from Q8_0 directly into tight NVFP4-plane allocations and free the
+        // oversized Q8_0 buffers right away (~118 MiB reclaimed before elastic spill sizes its GPU expert pool).
+        // Also repack k_ctx_p/v_ctx_p in-place to Q8 planes + transposed scale planes (dropping duplicate Q8_0 copies).
         const uint64_t ff = (uint64_t) geo.n_ff;
-        void* tmp = nullptr;
-        if (cudaMalloc(&tmp, q8_bytes(ff, kE)) != cudaSuccess) throw std::runtime_error("out of device memory rounding its products");
+        uint64_t reclaimed = 0;
         for (DsparkLayer& L : layer) {
-            bk::wgemm::q8_planes(L.k_ctx, kKV, kE, L.k_ctx_p, s);
-            bk::wgemm::q8_planes(L.v_ctx, kKV, kE, L.v_ctx_p, s);
-            const struct { void* w; uint64_t rows, K; } m[kFp4Mats] = {
-                {L.wq, kQ, kE}, {L.wk, kKV, kE}, {L.wv, kKV, kE}, {L.wo, kE, kQ}, {L.gate, ff, kE}, {L.up, ff, kE}, {L.down, kE, ff}};
+            bk::wgemm::q8_planes(L.k_ctx_p, kKV, kE, tmp_ctx, s);
+            cudaMemcpyAsync(L.k_ctx_p, tmp_ctx, ctx_b_sz, cudaMemcpyDeviceToDevice, s);
+            const uint16_t* ksc = reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(L.k_ctx_p) + (size_t) kKV * kE);
+            basalt::prefill::q8::transpose_scales(ksc, kKV, kE, L.k_ctx_sc_t, s);
+            bk::wgemm::q8_planes(L.v_ctx_p, kKV, kE, tmp_ctx, s);
+            cudaMemcpyAsync(L.v_ctx_p, tmp_ctx, ctx_b_sz, cudaMemcpyDeviceToDevice, s);
+            const uint16_t* vsc = reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(L.v_ctx_p) + (size_t) kKV * kE);
+            basalt::prefill::q8::transpose_scales(vsc, kKV, kE, L.v_ctx_sc_t, s);
+            const struct { void** w; uint64_t rows, K; } m[kFp4Mats] = {
+                {&L.wq, kQ, kE}, {&L.wk, kKV, kE}, {&L.wv, kKV, kE}, {&L.wo, kE, kQ}, {&L.gate, ff, kE}, {&L.up, ff, kE}, {&L.down, kE, ff}};
             for (int i = 0; i < kFp4Mats; ++i) {
-                cudaMemcpyAsync(tmp, m[i].w, q8_bytes(m[i].rows, m[i].K), cudaMemcpyDeviceToDevice, s);
-                bk::nvfp4p::from_q8(tmp, (int64_t) m[i].rows, (int64_t) m[i].K, m[i].w, L.fp4_scale + i, s);
+                void* old_w = *m[i].w;
+                const size_t fp4_b = bk::nvfp4p::bytes((int64_t) m[i].rows, (int64_t) m[i].K);
+                const size_t q8_b = q8_bytes(m[i].rows, m[i].K);
+                bool ok = true;
+                void* fp4 = dev(fp4_b, ok);
+                if (!ok) throw std::runtime_error("out of device memory compacting NVFP4 block products");
+                bk::nvfp4p::from_q8(old_w, (int64_t) m[i].rows, (int64_t) m[i].K, fp4, L.fp4_scale + i, s);
+                if (cudaStreamSynchronize(s) != cudaSuccess) throw std::runtime_error("rounding its products failed");
+                *m[i].w = fp4;
+                if (auto it = std::find(allocs_.begin(), allocs_.end(), old_w); it != allocs_.end()) allocs_.erase(it);
+                cudaFree(old_w);
+                bytes_ -= q8_b;
+                reclaimed += q8_b > fp4_b ? (uint64_t) (q8_b - fp4_b) : 0;
             }
         }
-        const cudaError_t e = cudaStreamSynchronize(s);
-        cudaFree(tmp);
-        if (e != cudaSuccess) throw std::runtime_error("rounding its products failed");
+        if (cudaStreamSynchronize(s) != cudaSuccess) throw std::runtime_error("the drafter's context planes failed");
+        cudaFree(tmp_ctx); tmp_ctx = nullptr;
+        if (reclaimed > 0)
+            basalt::log::info("basalt inkling2", "drafter: compacted NVFP4 block products, reclaimed %.1f MiB VRAM (no persistent fold, single Q8-plane k_ctx/v_ctx)",
+                              (double) reclaimed / (double) (1ull << 20));
     } catch (const std::exception& e) {
         return {model::Status::Error, std::string("inkling2: the drafter: ") + e.what()};
     }
-    if (cudaStreamSynchronize(s) != cudaSuccess) return {model::Status::Error, "inkling2: the drafter's folds failed"};
-    // the projection as loaded is no longer read: its split columns are
-    allocs_.erase(std::find(allocs_.begin(), allocs_.end(), (void*) rnn_w));
-    cudaFree(rnn_w);
-    bytes_ -= (uint64_t) kDsRnn * (2 * kDsRank + 2 * kE) * 2;
+    // Drop load-only rnn_w; keep out_w (1.1 MiB) and out_b (9 KiB) for associative exact rescore (saving 40+ MiB vs Q8_0 fold).
+    auto free_once = [&](void* ptr, uint64_t sz) {
+        if (!ptr) return;
+        if (auto it = std::find(allocs_.begin(), allocs_.end(), ptr); it != allocs_.end()) allocs_.erase(it);
+        cudaFree(ptr);
+        bytes_ -= sz;
+    };
+    free_once(rnn_w, (uint64_t) kDsRnn * (2 * kDsRank + 2 * kE) * 2);
     rnn_w = nullptr;
     finished_ = true;
     return {};
@@ -325,7 +369,7 @@ uint64_t dspark_session_bytes(const Pack& pack) {
     const DsparkGeometry& d = pack.dspark;
     if (!d.present) return 0;
     const uint64_t E = kE;
-    uint64_t n = (kFrRing * E + 3 * kDsRank + E + kDsBlock) * 4 + 1024;
+    uint64_t n = (kFrRing * E + 3 * kDsRank + E + kDsBlock) * 4 + 4096;
     for (int l = 0; l < d.n_layers; ++l)
         if (d.swa[(size_t) l]) n += 2ull * (uint64_t) ring_cells(d) * kKV * 2;
     return n;
@@ -349,55 +393,67 @@ const DsparkWeights::SharedScratch* DsparkWeights::ensure_shared_scratch(int64_t
     auto* self = const_cast<DsparkWeights*>(this);
     SharedScratch& s = self->shared_scr_;
     const int64_t want_cells = std::max(ring_cells(geo), full_cells(context));
-    if (s.mix != nullptr && s.att_cells >= want_cells) return &s;
+    if (s.ready && s.att_cells >= want_cells) return &s;
     const size_t E = kE, V = (size_t) n_vocab, ff = (size_t) geo.n_ff, R = kDsBlock;
+    const size_t allocs0 = self->allocs_.size();
+    const uint64_t bytes0 = self->bytes_;
+    SharedScratch next = s;
     bool ok = true;
     auto alloc_z = [&](size_t bytes) -> void* {
         void* p = self->dev(bytes, ok);
         if (p) cudaMemset(p, 0, std::max<size_t>(bytes, 16));
         return p;
     };
-    auto f = [&](size_t n) { return (float*) alloc_z(n * 4); };
-    if (s.mix == nullptr) {
-        s.mix = f(3 * kSlice * E);
-        s.pos3 = (int32_t*) alloc_z(kSlice * 3 * 4);
-        s.ring_bounds = (int32_t*) alloc_z(2 * 4);
+    auto f = [&](size_t count) { return (float*) alloc_z(count * 4); };
+    if (!next.ready) {
+        next.mix = f(3 * kSlice * E);
+        next.pos3 = (int32_t*) alloc_z(kSlice * 3 * 4);
+        next.ring_bounds = (int32_t*) alloc_z(2 * 4);
         if (ok) {
             const int32_t rb[2] = {0, (int32_t) ring_cells(geo)};
-            if (basalt::core::device_copy(s.ring_bounds, rb, sizeof(rb), cudaMemcpyHostToDevice) != cudaSuccess) ok = false;
+            if (basalt::core::device_copy(next.ring_bounds, rb, sizeof(rb), cudaMemcpyHostToDevice) != cudaSuccess) ok = false;
         }
-        s.kb = f(kSlice * kKV);
-        s.vb = f(kSlice * kKV);
-        s.act = alloc_z(bk::native_q8_1_bytes(kE, kSlice));
-        s.x = f(R * E);
-        s.h = f(R * E);
-        s.q = f(R * kQ);
-        s.qr = f(R * kQ);
-        s.attn = f(R * kQ);
-        s.act_a = alloc_z(bk::wgemm::act_bytes(kQ));
-        s.act_h = alloc_z(bk::wgemm::act_bytes((int64_t) ff));
+        next.kb = f(kSlice * kKV);
+        next.vb = f(kSlice * kKV);
+        next.act = alloc_z(bk::native_q8_1_bytes(kE, kSlice));
+        next.x = f(R * E);
+        next.h = f(R * E);
+        next.q = f(R * kQ);
+        next.qr = f(R * kQ);
+        next.attn = f(R * kQ);
+        next.act_a = alloc_z(bk::wgemm::act_bytes(kQ));
+        next.act_h = alloc_z(bk::wgemm::act_bytes((int64_t) ff));
         size_t pf = 0, tk = 0;
         ws_need(geo, pf, tk);
-        s.ws.partial = f(std::max<size_t>(pf, 1));
-        s.ws.tickets = (int32_t*) alloc_z(std::max<size_t>(tk, 1) * 4);
-        s.ws.partial_floats = pf;
-        s.ws.tickets_n = tk;
-        s.pos3b = (int32_t*) alloc_z(R * 3 * 4);
-        s.approx = f((size_t) kDsDrafts * dspark_screen_rows((int64_t) V));
-        s.hq = alloc_z(bk::native_q8_1_bytes(kE, kDsDrafts));
-        s.ctx_h = f((size_t) kDsDrafts * kDsRnn);
-        s.ctx_f = f(kDsRnn);
-        s.lat_q = alloc_z(bk::native_q8_1_bytes(kDsRank, kDsDrafts));
-        s.head_scr = alloc_z(dspark_head_scratch_bytes((int64_t) V));
+        next.ws.partial = f(std::max<size_t>(pf, 1));
+        next.ws.tickets = (int32_t*) alloc_z(std::max<size_t>(tk, 1) * 4);
+        next.ws.partial_floats = pf;
+        next.ws.tickets_n = tk;
+        next.pos3b = (int32_t*) alloc_z(R * 3 * 4);
+        next.approx = f((size_t) kDsDrafts * dspark_screen_rows((int64_t) V));
+        next.hq = alloc_z(bk::native_q8_1_bytes(kE, kDsDrafts));
+        next.ctx_h = f((size_t) kDsDrafts * kDsRnn);
+        next.ctx_f = f(kDsRnn);
+        next.lat_q = alloc_z(bk::native_q8_1_bytes(kDsRank, kDsDrafts));
+        next.h_eff_q = alloc_z(bk::native_q8_1_bytes(kE, 1));
+        next.head_scr = alloc_z(dspark_head_scratch_bytes((int64_t) V));
     }
-    if (ok && s.att_cells < want_cells) {
-        s.att_scr = f(bk::gqa_decode_scratch_floats(want_cells, kDsBlock, kHeads, kHeadDim));
-        if (ok) s.att_cells = want_cells;
+    if (ok && next.att_cells < want_cells) {
+        next.att_scr = f(bk::gqa_decode_scratch_floats(want_cells, kDsBlock, kHeads, kHeadDim));
+        if (ok) next.att_cells = want_cells;
     }
     if (!ok) {
+        while (self->allocs_.size() > allocs0) {
+            cudaFree(self->allocs_.back());
+            self->allocs_.pop_back();
+        }
+        self->bytes_ = bytes0;
+        (void) cudaGetLastError();
         err = "out of device memory for the shared drafter scratch";
         return nullptr;
     }
+    next.ready = true;
+    s = next;
     return &s;
 }
 
@@ -456,7 +512,8 @@ bool DsparkHook::init(const DsparkWeights* w, const Geometry& g, int64_t context
     {
         auto align256 = [](size_t b) { return (std::max<size_t>(b, 16) + 255) & ~(size_t) 255; };
         size_t need = align256(kFrRing * E * 4) + align256(2 * kDsRank * 4) + align256(kDsRank * 4) +
-                      align256(4) + align256(kDsBlock * 4) + align256(kDsBlock * 4);
+                      align256(4) + align256(kDsRank * 2) + align256(kDsBlock * 4) + align256(kDsBlock * 4) +
+                      align256(E * 4) + align256(2 * 4);
         for (int l = 0; l < d.n_layers; ++l) {
             const bool ring = d.swa[(size_t) l];
             if (ring) need += 2 * align256((size_t) ring_cells(d) * kKV * 2);
@@ -534,6 +591,7 @@ bool DsparkHook::init(const DsparkWeights* w, const Geometry& g, int64_t context
     state_ = f(2 * kDsRank);
     latent_ = f(kDsRank);
     lat_q_ = scr->lat_q;
+    h_eff_q_ = scr->h_eff_q;
     head_scr_ = scr->head_scr;
     prev_ = (int32_t*) dev(4, ok);
     w1_row_ = (uint16_t*) dev(kDsRank * 2, ok);
@@ -620,7 +678,8 @@ void DsparkHook::commit_prompt(const int32_t* pos_d, int rows, basalt::prefill::
         commit(pos_d, rows, stream);
         return;
     }
-    namespace pm = basalt::prefill::mmq;
+    (void) mmq;
+    namespace pq8 = basalt::prefill::q8;
     const DsparkGeometry& d = w_->geo;
     DsMixArgs ma;
     ma.alpha = w_->alpha;
@@ -636,25 +695,12 @@ void DsparkHook::commit_prompt(const int32_t* pos_d, int rows, basalt::prefill::
         const int keep = c.ring ? (int) std::min<int64_t>(rows, c.cap) : rows;
         const int r0 = rows - keep;
         const float* mix_l = s.mix + ((size_t) l * rows + r0) * kE;
-        pm::quantize(mix_l, nullptr, s.xq, 8, kE, kE, keep, stream);
-        pm::Product p;
-        p.type = 8;
-        p.w_rows = kKV;
-        p.w_cols = kE;
-        p.expert_bytes = pm::matrix_bytes(8, kKV, kE);
-        p.n = 1;
-        p.xq = s.xq;
-        p.bounds = keep == rows ? s.bounds : ring_bounds_;
-        p.ids = s.ident;
-        p.total_rows = keep;
-        p.max_rows = keep;
-        p.ld_dst = kKV;
-        p.w = static_cast<const uint8_t*>(L.k_ctx);
-        p.dst = s.kb;
-        mmq.run(p, stream);
-        p.w = static_cast<const uint8_t*>(L.v_ctx);
-        p.dst = s.vb;
-        mmq.run(p, stream);
+        pq8::quantize(mix_l, keep, kE, kE, s.xq, stream);
+        const pq8::Segment seg[2] = {
+            {static_cast<const int8_t*>(L.k_ctx_p), kKV, L.k_ctx_sc_t, s.kb, kKV},
+            {static_cast<const int8_t*>(L.v_ctx_p), kKV, L.v_ctx_sc_t, s.vb, kKV},
+        };
+        pq8::gemm_segmented(seg, 2, kE, s.xq, keep, pq8::Epilogue::Store, stream);
         bk::attn_qk_prepare(nullptr, s.kb, s.vb, nullptr, L.k_ctx_norm, d.rms_eps, rope, s.pos3 + (size_t) r0 * 3, keep, 0,
                             kKvHeads, nullptr, c.k, c.v, 0, stream, kHeadDim, false, c.cap, pos_d + r0, c.q8);
     }
@@ -751,12 +797,12 @@ void DsparkHook::stage(int k, int n, void* stream) {
     bk::bf16_gemv_fp32_mmvf_multi(hd, kE, w.w_h, ctx_h_, kDsRnn, kE, kDsRnn, n, stream);
     bk::bf16_gemv_fp32_mmvf_multi(frc_, kE, w.w_f, ctx_f_, kDsRnn, kE, kDsRnn, 1, stream);
     for (int i = 0; i < n; ++i) {
-        dspark_markov_step(ctx_h_ + (size_t) i * kDsRnn, ctx_f_, w.rnn_b, w.w_sp, w1_row_, state_ + (i & 1) * kDsRank,
-                           state_ + ((i + 1) & 1) * kDsRank, latent_, stream);
         void* lq = static_cast<char*>(lat_q_) + (size_t) i * bk::native_q8_1_bytes(kDsRank, 1);
-        bk::native_quantize_q8_1(latent_, lq, kDsRank, 1, stream);
-        if (dump_ && dumped_ < kDumpBlocks) dspark_head_exact(head, hq_, lq, i, dump_logits_ + (size_t) i * w.n_vocab, stream);
-        dspark_head_pick(head, hq_, lq, approx_, i, head_scr_, prev_, ids_d_, conf_d_, w.w1, w1_row_, stream);
+        dspark_markov_step(ctx_h_ + (size_t) i * kDsRnn, ctx_f_, w.rnn_b, w.w_sp, w1_row_, state_ + (i & 1) * kDsRank,
+                           state_ + ((i + 1) & 1) * kDsRank, latent_, stream, lq);
+        dspark_combine_h(hd + (size_t) i * kE, latent_, w.out_w, w.out_b, h_eff_q_, stream);
+        if (dump_ && dumped_ < kDumpBlocks) dspark_head_exact(head, h_eff_q_, lq, 0, dump_logits_ + (size_t) i * w.n_vocab, stream);
+        dspark_head_pick(head, hq_, lq, approx_, i, head_scr_, prev_, ids_d_, conf_d_, w.w1, w1_row_, stream, h_eff_q_);
     }
     cudaMemcpyAsync(ids_h_, ids_d_, (size_t) n * 4, cudaMemcpyDeviceToHost, (cudaStream_t) stream);
     cudaMemcpyAsync(conf_h_, conf_d_, (size_t) n * 4, cudaMemcpyDeviceToHost, (cudaStream_t) stream);
@@ -773,7 +819,14 @@ bool DsparkHook::stage_graph(int k, int n, void* stream) {
             (void) cudaGetLastError();
             return false;
         }
-        stage(k, n, stream);
+        try {
+            stage(k, n, stream);
+        } catch (...) {
+            cudaStreamEndCapture(st, &graph);
+            if (graph) cudaGraphDestroy(graph);
+            (void) cudaGetLastError();
+            throw;
+        }
         const cudaError_t ce = cudaStreamEndCapture(st, &graph);
         const cudaError_t ci = ce == cudaSuccess ? cudaGraphInstantiateWithFlags(&g, graph, 0) : ce;
         if (graph) cudaGraphDestroy(graph);
@@ -793,6 +846,7 @@ model::Result DsparkHook::draft_begin(int32_t anchor, int64_t pos, int n, void* 
     pending_ = 0;
     batch_owner_ = nullptr;
     batch_slot_ = -1;
+    draft_stream_ = nullptr;
     n = std::min(n, kDsDrafts);
     // the Markov head's context is the row before the anchor's: kept for the last kFrRing positions run
     if (n < 1 || pos < 1 || pos - 1 >= hi_ || pos - 1 < std::max(lo_, hi_ - kFrRing) || pos + kDsBlock > backed_cells_)
@@ -825,6 +879,7 @@ model::Result DsparkHook::draft_begin(int32_t anchor, int64_t pos, int n, void* 
         return {model::Status::Error, std::string("inkling2: the drafter: ") + e.what()};
     }
     pending_ = n;
+    draft_stream_ = stream;
     block_pos_ = pos;
     block_anchor_ = anchor;
     return {};
@@ -841,19 +896,24 @@ model::Result DsparkHook::draft_end(int32_t* ids, float* conf, int max_n, int& n
         const int slot = batch_slot_, pend = pending_;
         batch_owner_ = nullptr;
         batch_slot_ = -1;
+        draft_stream_ = nullptr;
         pending_ = 0;
         return owner->take(slot, pend, ids, conf, max_n, n);
     }
-    if (cudaStreamSynchronize((cudaStream_t) stream) != cudaSuccess)
+    void* sync_st = draft_stream_ ? draft_stream_ : stream;
+    const int pend = pending_;
+    draft_stream_ = nullptr;
+    pending_ = 0;
+    if (cudaStreamSynchronize((cudaStream_t) sync_st) != cudaSuccess)
         return {model::Status::Error, std::string("inkling2: the drafter: ") + cudaGetErrorString(cudaGetLastError())};
-    n = std::min(pending_, max_n);
+    n = std::min(pend, max_n);
     for (int i = 0; i < n; ++i) {
         ids[i] = ids_h_[i];
         conf[i] = conf_h_[i];
     }
     if (dump_ && dumped_ < kDumpBlocks) {   // 'B', pos, anchor, drafts, the block's final rows, each draft's logits, the drafts and chances
         const size_t V = (size_t) w_->n_vocab;
-        const int32_t m = pending_;
+        const int32_t m = pend;
         std::vector<float> hf((size_t) kDsBlock * kE), base((size_t) m * V);
         basalt::core::device_copy(hf.data(), h_, hf.size() * 4, cudaMemcpyDeviceToHost);
         basalt::core::device_copy(base.data(), dump_logits_, base.size() * 4, cudaMemcpyDeviceToHost);
@@ -879,13 +939,12 @@ model::Result DsparkHook::draft_end(int32_t* ids, float* conf, int max_n, int& n
         std::fflush(dump_);
         ++dumped_;
     }
-    pending_ = 0;
     return {};
 }
 
 size_t DsparkHook::running_bytes() const {
     if (df2_) return df2_->running_bytes();
-    size_t n = 0;
+    size_t n = fr_ ? (size_t) kFrRing * kE * sizeof(float) : 0;
     for (const Cache& c : cache_)
         if (c.ring) n += 2 * (size_t) c.cap * kKV * 2;
     return n;
@@ -896,6 +955,7 @@ void DsparkHook::running_state(int64_t pos, bool save, core::RunningState& st) c
         df2_->running_state(pos, save, st);
         return;
     }
+    if (fr_) st.regions.push_back({fr_, (size_t) kFrRing * kE * sizeof(float)});
     for (const Cache& c : cache_) {
         if (!c.ring) continue;
         st.regions.push_back({c.k, (size_t) c.cap * kKV * 2});
@@ -905,6 +965,15 @@ void DsparkHook::running_state(int64_t pos, bool save, core::RunningState& st) c
 
 bool DsparkHook::running_restored(int64_t pos, const uint8_t* head) {
     if (df2_) return df2_->running_restored(pos, head);
+    if (!w_) return true;
+    static_assert(kFrRing > kDecodeRows, "fr_ ring must hold a full decode window rewind margin");
+    pending_ = 0;
+    batch_owner_ = nullptr;
+    batch_slot_ = -1;
+    draft_stream_ = nullptr;
+    const int64_t p = std::max<int64_t>(0, pos);
+    lo_ = std::max<int64_t>(0, p - (kFrRing - kDecodeRows));
+    hi_ = p;
     return true;
 }
 
@@ -981,7 +1050,7 @@ bool DsparkHook::save_cells(std::vector<core::ConversationKv>& kv, int64_t posit
     if (df2_) return df2_->save_cells(positions, stream);
     if (!w_) return true;
     if (positions < 0 || positions > backed_cells_) return false;
-    cudaStreamSynchronize((cudaStream_t) stream);
+    if (cudaStreamSynchronize((cudaStream_t) stream) != cudaSuccess) return false;
     const auto down = [&](const void* dev, core::ConversationBuffer& to) {
         return to.visit(0, to.size(), [&](uint8_t* p, size_t n, size_t at) {
             return basalt::core::device_copy(p, (const uint8_t*) dev + at, n, cudaMemcpyDeviceToHost) == cudaSuccess;
@@ -1014,8 +1083,14 @@ bool DsparkHook::save_cells(std::vector<core::ConversationKv>& kv, int64_t posit
 bool DsparkHook::restore_cells(const std::vector<core::ConversationKv>& kv, size_t& at, int64_t positions, void* stream) {
     if (df2_) return df2_->restore_cells(kv.size(), at, positions, stream);
     if (!w_) return at == kv.size();
+    lo_ = 0;
+    hi_ = 0;
+    pending_ = 0;
+    batch_owner_ = nullptr;
+    batch_slot_ = -1;
+    draft_stream_ = nullptr;
     if (positions < 0 || positions > backed_cells_) return false;
-    cudaStreamSynchronize((cudaStream_t) stream);
+    if (cudaStreamSynchronize((cudaStream_t) stream) != cudaSuccess) return false;
     const auto up = [&](void* dev, const core::ConversationBuffer& from, size_t run) {
         return from.visit(0, run, [&](const uint8_t* p, size_t n, size_t off) {
             return basalt::core::device_copy((uint8_t*) dev + off, p, n, cudaMemcpyHostToDevice) == cudaSuccess;
@@ -1077,6 +1152,7 @@ bool DsparkBatch::init(const DsparkWeights* w, int max_sessions, int max_rows, i
     bool ok = true;
     auto f = [&](size_t n) { return (float*) dev(n * 4, ok); };
     max_sessions_ = S;
+    max_all_sessions_ = S_all;
     max_dr_rows_ = max_dr_rows;
     max_rows_ = max_rows;
     tap_rows_ = std::max(tap_rows, kSlice);
@@ -1116,6 +1192,7 @@ bool DsparkBatch::init(const DsparkWeights* w, int max_sessions, int max_rows, i
     state_ = f((size_t) S_all * 2 * kDsRank);
     latent_ = f((size_t) S_all * kDsRank);
     lat_q_ = dev(bk::native_q8_1_bytes(kDsRank, max_dr_rows), ok);
+    h_eff_q_ = dev(bk::native_q8_1_bytes(kE, S_all), ok);
     head_scr_stride_ = (dspark_head_scratch_bytes((int64_t) V) + 255) & ~(size_t) 255;
     head_scr_ = dev((size_t) S_all * head_scr_stride_, ok);
     lat_cols_ = dev(dspark_head_step_cols_bytes(S_all), ok);
@@ -1186,7 +1263,7 @@ model::Result DsparkBatch::draft(DsparkHook* const* hooks, const int32_t* anchor
     }
     if (!w_) return {model::Status::NotImplemented, "inkling2: the pack has no drafter"};
     if (count <= 0) return {};
-    if (count > (int) bk::kWindowSegsMax) {
+    if (count > max_all_sessions_) {
         for (int i = 0; i < count; ++i)
             if (model::Result r = hooks[i]->draft_begin(anchors[i], pos[i], n[i], stream); !r.ok()) return r;
         return {};
@@ -1200,6 +1277,7 @@ model::Result DsparkBatch::draft(DsparkHook* const* hooks, const int32_t* anchor
         hk.pending_ = 0;
         hk.batch_owner_ = nullptr;
         hk.batch_slot_ = -1;
+        hk.draft_stream_ = nullptr;
         const int ni = std::min(n[i], kDsDrafts);
         const int64_t pi = pos[i];
         if (ni < 1 || pi < 1 || pi - 1 >= hk.hi_ || pi - 1 < std::max(hk.lo_, hk.hi_ - kFrRing) ||
@@ -1310,14 +1388,15 @@ model::Result DsparkBatch::draft(DsparkHook* const* hooks, const int32_t* anchor
             bk::bf16_gemv_fp32_mmvf_cols(hd_, w.w_h, ctx_h_, kE, kDsRnn, cb * sub_nmax, st);
             bk::bf16_gemv_fp32_mmvf_cols(frc_ + (size_t) b0 * kE, w.w_f, ctx_f_ + (size_t) b0 * kDsRnn, kE, kDsRnn, cb, st);
             for (int i = 0; i < sub_nmax; ++i) {
+                void* lq_step = static_cast<char*>(lat_q_) + (size_t) i * cb * lq_row_b;
+                float* lat_step = latent_ + (size_t) b0 * kDsRank;
                 dspark_markov_step_batch(ctx_h_, ctx_f_ + (size_t) b0 * kDsRnn, w.rnn_b, w.w_sp,
                                          w1_row_ + (size_t) b0 * kDsRank, state_ + (size_t) b0 * 2 * kDsRank,
-                                         i, sub_nmax, cb, latent_ + (size_t) b0 * kDsRank, st);
-                void* lq_step = static_cast<char*>(lat_q_) + (size_t) i * cb * lq_row_b;
-                bk::native_quantize_q8_1(latent_ + (size_t) b0 * kDsRank, lq_step, kDsRank, cb, st);
+                                         i, sub_nmax, cb, lat_step, st, lq_step);
+                dspark_combine_h_batch(hd_, lat_step, w.out_w, w.out_b, i, sub_nmax, cb, h_eff_q_, st);
                 dspark_head_pick_batch(head, hq_, lq_step, approx_, i, sub_nmax, cb, lat_cols_, head_scr_, head_scr_stride_, prev_ + b0,
                                        ids_d_ + (size_t) b0 * kDsBlock, conf_d_ + (size_t) b0 * kDsBlock, w.w1,
-                                       w1_row_ + (size_t) b0 * kDsRank, st);
+                                       w1_row_ + (size_t) b0 * kDsRank, st, h_eff_q_);
             }
         }
         cudaMemcpyAsync(ids_h_, ids_d_, (size_t) B * kDsBlock * 4, cudaMemcpyDeviceToHost, st);
