@@ -254,6 +254,11 @@ void QfnRuntime::governor_start() {
         // The share of what the pool asked for that has to go un-given before a worker is given up, and the share
         // that lets the ladder climb back.
         constexpr double kRefusedShed = 0.25, kRefusedCalm = 0.10;
+        // A worker is worth giving up to someone else. Refusal alone cannot tell the two cases apart: when it is the
+        // process itself that fills the machine -- a long prompt's prefill beside two decodes, its GPU waiters
+        // spinning -- its pool workers wait for CPU too, and handing a core to another of its own threads slows the
+        // model to nobody's benefit. So the rest of the world has to want more than the room left beside the pool.
+        const double cores = (double) (std::max)(1u, std::thread::hardware_concurrency());
         basalt::platform::ExternalCpuLoad raw;
         basalt::platform::CpuDenial denial;
         // The three newest samples of each reading.  Their medians decide: nothing older than the window counts, and
@@ -268,11 +273,12 @@ void QfnRuntime::governor_start() {
             if (++ticks < 3) continue;   // a median needs three samples, and the first interval is cold
             const double ext = (std::max)((std::min)(s1, s2), (std::min)((std::max)(s1, s2), s3));
             const double refused = (std::max)((std::min)(g1, g2), (std::min)((std::max)(g1, g2), g3));
-            // Someone else holding cores is only half the reason to hand one over; the other half is this process not
-            // getting the CPU its pool asked for, which is what giving one up relieves.  Where the OS keeps no
-            // per-process record (refused below 0) the load trigger alone decides, as it always did.
+            // Both halves are needed: the machine's owner wanting more than the cores left beside the pool, and this
+            // process not getting the CPU its pool asked for, which is what giving one up relieves.  Where the OS
+            // keeps no per-process record (refused below 0) the crowding alone decides, as the load did before.
             const double asked = pool.active_workers() + 1;   // the workers, and the host thread that drains with them
-            const bool starved = refused < 0 || refused >= kRefusedShed * asked;
+            const bool crowded = ext > cores - asked;         // the rest of the machine cannot fit beside the pool
+            const bool starved = crowded && (refused < 0 || refused >= kRefusedShed * asked);
             const bool served = refused < 0 || refused <= kRefusedCalm * asked;
             over = ext > hi && starved ? over + 1 : 0;
             under = ext < lo && served ? under + 1 : 0;
@@ -280,7 +286,9 @@ void QfnRuntime::governor_start() {
             const int cur = pool.active_workers();
             if (over >= 3 && cur > floor_k) {   // load held across the window: yield one rung; each further one needs its own
                 const int want = pool.set_active_workers(cur - 1);
-                basalt::log::info("basalt serve", "cpu governor: %.1f external busy cores > %.1f: pool workers %d -> %d", ext, hi, cur, want);
+                basalt::log::info("basalt serve",
+                                  "cpu governor: %.1f external busy cores > %.1f, %.1f of the %.1f cores the pool asked for refused: pool workers %d -> %d",
+                                  ext, hi, refused, asked, cur, want);
                 over = 0; under = 0;
             } else if (cur < n && (under >= 17 || calm >= 150)) {   // one rung back per held window: quiet fast (<lo ~10s) or calm slow (<hi ~90s)
                 const int want = pool.set_active_workers(cur + 1);
@@ -291,13 +299,25 @@ void QfnRuntime::governor_start() {
         }
     });
     // Which trigger the thread can actually use: the refusal reading answers for this process, and -1 says the OS
-    // keeps no record of it here.
+    // keeps no record of it here.  The crowding rule needs no record and applies either way, except where the pool
+    // already fills the machine: there is no room beside it to ask anyone to stay out of.
     const bool refuses_read = basalt::platform::CpuDenial().sample() >= 0;
+    const double cores = (double) (std::max)(1u, std::thread::hardware_concurrency());
+    const double room = cores - (n + 1);   // what the machine can hand out beside the full pool and its host thread
+    std::vector<std::string> needs;
+    if (room > 0)
+        needs.push_back("others want more than the " + std::to_string((int) room) + " cores left beside the pool");
+    if (refuses_read)
+        needs.push_back("a quarter of the CPU the pool asks for is refused");
+    std::string clause;
+    if (needs.empty())
+        clause = " (this OS keeps no per-process CPU-refusal record, so the load trigger alone decides)";
+    else {
+        clause = ", and only while " + needs[0];
+        for (size_t k = 1; k < needs.size(); ++k) clause += " and " + needs[k];
+    }
     basalt::log::info("basalt serve", "cpu governor: pool of %d workers sheds one per ~1.8s of load above %.2f external busy cores%s, to %d at most; regains one per held window of quiet",
-                      n, hi,
-                      refuses_read ? ", and only while a quarter of the CPU the pool asks for is refused"
-                                   : " (this OS keeps no per-process CPU-refusal record, so the load trigger alone decides)",
-                      floor_k);
+                      n, hi, clause.c_str(), floor_k);
 }
 
 void QfnRuntime::governor_stop() {
