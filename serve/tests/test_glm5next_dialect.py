@@ -142,6 +142,12 @@ class Parser(unittest.TestCase):
                                + VALUE_END + CALL_END, thinking=False)
         self.assertEqual([(c.name, c.arguments) for c in calls], [("get_weather", {"city": "Paris"})])
 
+    def test_the_forced_opening_is_the_templates_own_tight_form(self):
+        # The engine replays its tool grammar over the forced opening before the model is asked, and that grammar
+        # comes from the adapter's ToolForm: `call_open` NAME `fn_mid`, with nothing between the three.
+        self.assertEqual(Glm5Next().forced_opening("get_weather"), CALL + "get_weather" + KEY)
+        self.assertEqual(Glm5Next().forced_opening(None), CALL)
+
 
 class Template(unittest.TestCase):
     """The release's own chat_template.jinja under the server's Jinja settings."""

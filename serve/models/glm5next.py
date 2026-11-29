@@ -2,13 +2,12 @@
 
     <|im_start|>assistant
     <think>REASONING</think>
-    ANSWER<tool_call>
-    <arg_key>PARAM</arg_key>
-    <arg_value>VALUE</arg_value>
-    </tool_call>
+    ANSWER
+    <tool_call>NAME<arg_key>PARAM</arg_key><arg_value>VALUE</arg_value></tool_call>
     <|im_end|>
 
-the form the templatethe form the template's own tool instruction spells out, whose every marker is a single token of the release's
+the form the template's own tool instruction spells out - `<tool_call>{function-name}<arg_key>..`, with nothing between
+the opening and the name or between the name and its first parameter - whose every marker is a single token of the release's
 vocabulary (154843..154850). The template writes each role as its own token (`<|system|>`, `<|user|>`,
 `<|assistant|>`, `<|observation|>`), closes a reply with `<|endoftext|>`, and asks for a tool result to come back
 inside `
@@ -262,4 +261,7 @@ class Glm5Next(Dialect):
         return "".join(f"<{t:.1f} seconds>{self.video_marker}" for t in times)
 
     def forced_opening(self, name):
-        return CALL + (f"\n{name}\n{KEY}" if name else "")
+        # The template's own form, tight: the engine replays its tool grammar over these tokens before the model is
+        # asked, and that grammar is built from the adapter's ToolForm, which puts nothing between the opening, the
+        # name and the first <arg_key>.
+        return CALL + (f"{name}{KEY}" if name else "")
