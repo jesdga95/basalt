@@ -29,7 +29,8 @@ They hold no CUDA libraries and no Python environment. Needs:
 - glibc 2.38 and a libstdc++ that provides `GLIBCXX_3.4.32` (GCC 13's), on the Linux archives. Both are built on
   Ubuntu 24.04, so they will not start on Ubuntu 22.04 (glibc 2.35) and fail with
   `version 'GLIBC_2.38' not found` and `version 'GLIBCXX_3.4.32' not found`. Build from source on such a host, or use a
-  container image; there is no older-baseline archive.
+  container image; there is no older-baseline archive. A source build on Ubuntu 22.04 needs GCC 13+ and CMake 3.24+,
+  which that release does not ship (it has GCC 11.4 and CMake 3.22), so the toolchain has to be raised first.
 - Python 3.10+ with the requirements in a `.venv` at the archive's top directory, which `bin/basalt serve` uses when it is there:
 
 ```sh
