@@ -281,6 +281,20 @@ Checks on an RTX 4070 Ti at a 285 W power limit, CUDA arch 8.9:
 
 The engine smoke check with the real bank, `--kv fp8`, context 2048 and tokens `1,2,3` gives `90, 791` without the bank
 and `90, 930` with it, both with `--spec 0` and `--spec 8`: the projection changes the answer and drafting keeps the
-ablated target's answer. This is not the release benchmark configuration (262,144 context, one card large enough to
-hold the pack); neither `basalt-bench` passes/s nor a quality-gate KLD/PPL/top-1 was measured on this card. Those need a
-run against the same bank in maya-ik2, with the 20-chunk gate first. No quality result is claimed for the bank here.
+ablated target's answer.
+
+`basalt-bench` decode, `--kv fp8 --spec 8 --seed 7`, fixture-sized context 8,320, 285 W power cap, 1,570 expert slots
+on the card and 4,204 MiB of experts in RAM (no SSD spill), ABBA off/on/on/off in one session:
+
+| Fixture | No bank, tok/s (1 / 4) | Bank, tok/s (2 / 3) | No bank, ms/window | Bank, ms/window | No bank, passes/s | Bank, passes/s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| conv | 111.7 / 113.5 | 111.8 / 112.0 | 17.91 / 17.98 | 18.22 / 18.28 | 55.8 / 55.6 | 54.9 / 54.7 |
+| struct | 124.4 / 124.7 | 119.4 / 121.0 | 49.34 / 49.40 | 53.54 / 53.97 | 20.3 / 20.2 | 18.7 / 18.5 |
+| prose | 103.2 / 102.7 | 99.4 / 99.9 | 15.65 / 15.76 | 16.22 / 16.24 | 63.9 / 63.5 | 61.6 / 61.7 |
+
+The two off runs agree within about 0.3 ms/window; the bank adds about 0.3 ms/window on conv and prose and about 4.4 ms
+on struct, whose windows take much more work per pass. Prose produced 1,059 tokens without the bank and 502 with it: the
+text is intentionally different, so its tok/s is not a pure cost measurement; ms/window and passes/s are. These are not
+the release benchmark figures: the card has 12 GB and cannot hold the pack at 262,144 context, so prefill depths and a
+quality gate at that context were not measured. A quality gate against the same bank in maya-ik2 (20 chunks first) is
+still needed. No KLD/PPL/top-1 result is claimed for the bank here.
