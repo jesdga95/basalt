@@ -69,6 +69,9 @@ def dialect_for(arch: str | None) -> Dialect:
     if arch == "deepseek41":
         from serve.models.deepseek41 import DeepSeek41
         return DeepSeek41()
+    if arch == "gemma4":
+        from serve.models.gemma4 import Gemma4
+        return Gemma4()
     if arch == "ernie55":
         from serve.models.ernie55 import Ernie55
         return Ernie55()
@@ -78,7 +81,7 @@ def dialect_for(arch: str | None) -> Dialect:
     if arch == "inkling2":
         from serve.models.inkling2 import Inkling2
         return Inkling2()
-    if arch in ("qwen4exp", "qwen35", None):
+    if arch in ("qwen4exp", "qwen35", "qwen35moe", None):
         from serve.models.qwen import Qwen
         return Qwen()
     raise ValueError(f"no dialect for architecture {arch!r}")

@@ -1,5 +1,5 @@
-"""A request names the model it wants. With one model configured, a request may name none and gets that model; with
-several, no name is a 404. A name that serves nothing is a 404 in the API's own shape either way (mock engines)."""
+"""A request names the model it wants. With one model configured, a request with no name or any non-blank name gets that
+model (#456), while an empty/blank name is a 404; with several, a missing or unknown name is a 404 (mock engines)."""
 from __future__ import annotations
 
 import http.client
@@ -85,10 +85,25 @@ class ModelName(Base):
                     status, _ = self.post(path, {"model": name, **body})
                     self.assertEqual(status, 200)
 
-    def test_unknown_is_404_in_the_api_shape(self):
+    def test_an_unknown_name_is_served_by_the_one_model(self):
+        # #456: one model loaded cannot route anywhere else, so any non-blank name is served by it, as Strata does.
+        for path, body in PATHS.items():
+            with self.subTest(path=path):
+                status, raw = self.post(path, {"model": "本机-anything", **body})
+                self.assertEqual(status, 200, raw)
+
+    def test_the_fallback_reply_names_the_served_model_not_the_requested(self):
+        _, raw = self.post("/v1/chat/completions", {"model": "gpt-x", **PATHS["/v1/chat/completions"]})
+        self.assertIn(f'"model": "{ALIAS}"', raw)
+        self.assertNotIn("gpt-x", raw)
+        _, raw = self.post("/v1/messages", {"model": "gpt-x", **PATHS["/v1/messages"]})
+        self.assertIn(f'"model": "{ALIAS}"', raw)
+        self.assertNotIn("gpt-x", raw)
+
+    def test_blank_is_404_in_the_api_shape(self):
         for path in PATHS:
             with self.subTest(path=path):
-                self.assert_name_404(path, "gpt-x")
+                self.assert_name_404(path, "  ")
 
     def test_an_empty_name_is_not_a_name(self):
         for path in PATHS:
