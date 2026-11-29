@@ -757,5 +757,74 @@ class Qwen35RefusalTest(unittest.TestCase):
             self.assertEqual(got, Q.bf16_round(orig("blk.0.ssm_alpha.weight", reorder=True)).tobytes())
 
 
+def write_drafter(d: Path, targets=(0, 1)) -> dict:
+    """A one-layer DFlash 2 drafter (z-lab's DFlash2DraftModel layout) at the fixture's width; returns its BF16 values."""
+    rng = np.random.default_rng(11)
+    vals, tens = {}, {}
+    DH, DFF, RANK = 32, 128, 32
+
+    def bf(name, shape):
+        x = (rng.integers(-64, 64, size=shape) / 64).astype(np.float32)
+        vals[name] = x
+        tens[name] = ("BF16", shape, (x.view(np.uint32) >> 16).astype("<u2").tobytes())
+
+    bf("fc.weight", (H, H * len(targets)))
+    for n in ("hidden_norm.weight", "norm.weight"):
+        bf(n, (H,))
+    bf("candidate_selector.hidden_projection.weight", (RANK, H))
+    bf("candidate_selector.predecessor_codebook", (VOCAB, RANK))
+    bf("candidate_selector.successor_codebook", (VOCAB, RANK))
+    L = "layers.0."
+    for n in ("input_layernorm", "post_attention_layernorm"):
+        bf(L + n + ".weight", (H,))
+    bf(L + "self_attn.q_proj.weight", (2 * DH, H))
+    bf(L + "self_attn.k_proj.weight", (DH, H))
+    bf(L + "self_attn.v_proj.weight", (DH, H))
+    bf(L + "self_attn.o_proj.weight", (H, 2 * DH))
+    bf(L + "self_attn.q_norm.weight", (DH,))
+    bf(L + "self_attn.k_norm.weight", (DH,))
+    bf(L + "mlp.gate_proj.weight", (DFF, H))
+    bf(L + "mlp.up_proj.weight", (DFF, H))
+    bf(L + "mlp.down_proj.weight", (H, DFF))
+    for n in ("attention_conv", "mlp_conv"):
+        bf(L + n + ".base_kernel", (2, 2, H))
+        bf(L + n + ".kernel_projection.weight", (H // 16 * 4, H))
+    write_safetensors(d / "model.safetensors", tens)
+    (d / "config.json").write_text(json.dumps({
+        "architectures": ["DFlash2DraftModel"], "is_causal": False, "layer_types": ["sliding_attention"],
+        "hidden_size": H, "vocab_size": VOCAB, "num_hidden_layers": 1, "intermediate_size": DFF,
+        "num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": DH, "sliding_window": 2048,
+        "rms_norm_eps": 1e-6, "rope_parameters": {"rope_theta": 10000000, "rope_type": "default"},
+        "dflash_config": {"block_size": 8, "conv_group_size": 16, "conv_kernel_size": 2, "mask_token_id": 12,
+                          "selector_rank": RANK, "selector_top_k": 4, "target_layer_ids": list(targets)}}))
+    return vals
+
+
+class Qwen35DrafterTest(unittest.TestCase):
+    """--checkpoint with --drafter: the block drafter's BF16 projections become Q8_0 beside the model."""
+
+    def test_drafter_projections_q8_0(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            (t / "ck").mkdir()
+            (t / "dr").mkdir()
+            Fixture(t / "ck")
+            v = write_drafter(t / "dr")
+            out = t / "drafted.basalt"
+            r = subprocess.run([sys.executable, str(HERE / "convert.py"), "--checkpoint", str(t / "ck"), "--drafter",
+                                str(t / "dr"), "--out", str(out), "--workers", "2"], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            (t / "p").mkdir()
+            p = Pack(out, t / "p")
+            for src, name in (("layers.0.self_attn.q_proj.weight", "dflash.blk.0.attn_q.weight"),
+                              ("layers.0.mlp.down_proj.weight", "dflash.blk.0.ffn_down.weight"),
+                              ("layers.0.mlp_conv.kernel_projection.weight", "dflash.blk.0.ffn_conv.weight")):
+                self.assertEqual(p.meta["tensors"][name]["type"], "Q8_0", name)
+                self.assertEqual(p.raw(name), S.q8_0(v[src].reshape(-1)), name)
+            fc = v["fc.weight"]
+            for j in range(2):   # one [H][H] block per target layer
+                self.assertEqual(p.raw(f"dflash.fc.{j}.weight"), S.q8_0(np.ascontiguousarray(fc[:, j * H:(j + 1) * H]).reshape(-1)))
+
+
 if __name__ == "__main__":
     unittest.main()
