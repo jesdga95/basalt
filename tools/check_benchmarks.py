@@ -26,9 +26,9 @@ PCIE = re.compile(r"[1-9](\.0)? x(1|2|4|8|16|32)")
 PLACEHOLDER = "YOUR_NAME"
 CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 SYSTEMS = ("Linux", "Windows", "WSL2")
-MODELS = ("Qwen3.8-Flash-Next", "Qwen3.8-27B", "DeepSeek-V4.1-Flash", "Hy4-flash", "Inkling-2-Mini", "ERNIE-5.5-Flash",
+MODELS = ("Qwen3.8-Flash-Next", "Qwen3.8-27B", "Qwen3.8-35B-A3B", "DeepSeek-V4.1-Flash", "Hy4-flash", "Inkling-2-Mini", "ERNIE-5.5-Flash",
           "Gemma-4-26B-A4B", "Gemma-4-31B", "Gemma-4-12B")   # the engine's model names (model_name of each adapter)
-KV_FORMATS = ("fp16", "int8", "q4_0", "k8v4", "fp8+fp4", "fp8")  # the cache formats the engine reports (DeepSeek --kv fp8 is fp8+fp4)
+KV_FORMATS = ("fp16", "int8", "nvfp4", "q4_0", "k8v4", "fp8+fp4", "fp8")  # the cache formats the engine reports (DeepSeek --kv fp8 is fp8+fp4)
 
 
 def _reject_constant(token):
