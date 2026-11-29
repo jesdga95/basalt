@@ -254,3 +254,33 @@ in an 8,192-row chunk against a 256-row one); Q8_0 experts through MMQ do not, s
 drafter's context of a chunk's rows comes from MMQ products over the whole chunk, so its last bits follow the chunk's width:
 a read that runs 8,192-row chunks (more than 4,096 tokens, experts in RAM) gives the drafter other bits than 4,096-row
 chunks would, and its drafts can differ (the target still checks every one).
+
+## External direction bank
+
+`--ablate FILE --ablate-quant NAME` loads a `controlvector` GGUF outside the pack and projects the post-MoE stream at
+the visits it steers. No bank is loaded by default; the default path is unchanged. The bank used for the checks below is
+`Inkling-2-Mini-GSQ-RCO-IQ3_S-refusal-direction.gguf`, SHA256 `1e7a5d6e…a229`, from the
+`alesha-pro/Inkling-2-Mini-GSQ-RCO-Uncensored-GGUF` bank; its own license and authorship stay with that file.
+
+The file's `directions` tensor is F32 `[2304, 2, 48]` in GGUF order, i.e. 48 visit points of two unit rows of width 2304.
+The engine refuses a bank unless `maya.ablate.scope=visit`, `maya.ablate.site=stream_moe`, version 2, width 2304, 48
+points and `fitted_on`'s quant equals `--ablate-quant` (here `IQ3_S`). Rows are renormalized in float64 before upload.
+At each steered visit the kernel applies `y -= scale * (y . r_k) r_k` for k in order, to both the layer's output rows and
+the drafter's copy of them, after the residual add. Visits 21 to 39 are steered; the other 29 visits launch nothing.
+
+Checks on an RTX 4070 Ti at a 285 W power limit, CUDA arch 8.9:
+
+| Check | Result |
+| --- | --- |
+| Random unit directions, E 2304, K 2, scale 0.7, 8 rows, vs float64 CPU reference | max abs 1.192e-07, max rel 7.938e-05 |
+| Row bits across window widths 1, 3, 8 and row positions 0..7 | identical |
+| Drafter's `tap` against the projected output | bitwise identical |
+| Microbench, 1 row | 3.58 µs/call, 18.0 GB/s |
+| Microbench, 8 rows | 3.61 µs/call, 143.0 GB/s |
+| Compile of `ablate.cu` alone (`nvcc --time`, arch 8.9) | 0.90 s |
+
+The engine smoke check with the real bank, `--kv fp8`, context 2048 and tokens `1,2,3` gives `90, 791` without the bank
+and `90, 930` with it, both with `--spec 0` and `--spec 8`: the projection changes the answer and drafting keeps the
+ablated target's answer. This is not the release benchmark configuration (262,144 context, one card large enough to
+hold the pack); neither `basalt-bench` passes/s nor a quality-gate KLD/PPL/top-1 was measured on this card. Those need a
+run against the same bank in maya-ik2, with the 20-chunk gate first. No quality result is claimed for the bank here.
