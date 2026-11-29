@@ -1169,7 +1169,7 @@ def make_handler(target: Service | Router):
                 sampling[GRAMMAR_KEY] = dict(spec, think=False)      # held from the first generated token
             if stop is not None:
                 sampling["stop"] = stop
-            req[BIAS_KEY] = checked_bias(req, self.svc.engine)
+            sampling[BIAS_KEY] = checked_bias(req, self.svc.engine)
             self._open_live("cmpl-" + uuid.uuid4().hex[:24], req)
             self._take_turn(bool(req.get("stream")))
             self.svc.load()
