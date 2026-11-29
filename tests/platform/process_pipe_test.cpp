@@ -46,6 +46,8 @@ std::string read_line(int fd) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc > 2 && std::strcmp(argv[1], "--exec") == 0)
+        return basalt::platform::exec_replacing(std::vector<std::string>(argv + 2, argv + argc));
     if (argc > 1 && std::strcmp(argv[1], "--echo") == 0) return child_echo();
     if (argc > 1 && std::strcmp(argv[1], "--both") == 0) {
         std::fputs("to stdout\n", stdout);
