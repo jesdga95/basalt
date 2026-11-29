@@ -54,6 +54,7 @@ public:
     bool take_held(int T);
     bool window_failed() const { return runtime_.drive.d.failed; }
     bool window_refused() const { return false; }
+    bool window_parts(basalt::core::WindowParts& p) const { return runtime_.window_parts(p); }
     const char* window_error() const {
         return runtime_.drive.d.failed && runtime_.drive.d.fail ? runtime_.drive.d.fail : runtime_.err.c_str();
     }

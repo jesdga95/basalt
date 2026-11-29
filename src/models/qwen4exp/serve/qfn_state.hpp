@@ -12,6 +12,7 @@
 #include "basalt/program/community_row.hpp"
 #include "basalt/models/qwen4exp/kernels/cvec.hpp"
 #include "basalt/core/logit_bias.hpp"
+#include "basalt/core/window_parts.hpp"
 #include "basalt/program/grammar/guard.hpp"
 #include "basalt/core/device.hpp"
 #include "basalt/core/diag.hpp"
@@ -167,6 +168,7 @@ public:
     basalt::model::Result row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) override;
     basalt::model::Result copy_logits(int row, float* out) override;
     basalt::model::Result resample_row(int row, const float* bias, int32_t& token) override;
+    bool window_parts(basalt::core::WindowParts& p) const override;
     /// A new request in the slot: its drafter's length rule and draft share start over.
     void reset();
 
@@ -228,6 +230,8 @@ public:
     int batch_check();
     bool slot0_solo() const override { return slot0_is_solo; }
     int64_t slot_context(int slot) const override { return slot_cap[(size_t) slot]; }
+    /// The running totals behind a window's time (core/window_parts.hpp), over both verifier chains.
+    bool window_parts(basalt::core::WindowParts& p) const;
 
 private:
     friend class QfnRequest;
@@ -503,5 +507,7 @@ private:
     int capture_windows();
     int init_batch();
 };
+
+inline bool QfnSlotSession::window_parts(basalt::core::WindowParts& p) const { return rt_.window_parts(p); }
 
 }  // namespace basalt::models::qwen4exp::serve

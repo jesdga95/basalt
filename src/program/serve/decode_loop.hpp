@@ -7,6 +7,7 @@
 #include "request.hpp"
 #include "logprobs.hpp"
 #include "reply_rows.hpp"
+#include "basalt/core/trace.hpp"
 
 namespace basalt::program::serve {
 
@@ -75,7 +76,11 @@ Flow Request::decode_loop(B& b) {
         typename B::TierStep tier(b);
         tier.before_window(T, e0, from_sfx);
         const Clock::time_point tw0 = Clock::now();
-        const bool ran = b.run_window(T, e0, TB);
+        bool ran;
+        {
+            const basalt::core::trace::Scope ts(basalt::core::trace::Site::decode_window);
+            ran = b.run_window(T, e0, TB);
+        }
         const bool paired = TB > 0;
         bool held_run = false;
         if constexpr (kSpec) held_run = b.take_held(T);
@@ -168,6 +173,7 @@ Flow Request::decode_loop(B& b) {
             after_ran = true;
             commit_ok = hold ? true : b.commit(keep, cerr, 1);
             if (!hold) tier.after_commit();
+            const basalt::core::trace::Scope es(basalt::core::trace::Site::emit);
             for (int i = e0; i <= a && produced_n < max_new && !eos; ++i) {
                 if (req_logprobs >= 0 && ppl == nullptr) std::printf("P%s\n", lp_fields[(size_t) i].c_str());
                 std::printf("T %d\n", (int) outv[(size_t) i]);

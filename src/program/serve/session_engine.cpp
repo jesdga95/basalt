@@ -9,6 +9,7 @@
 #include "basalt/core/device.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/progress.hpp"
+#include "basalt/core/trace.hpp"
 #include "basalt/program/community_row.hpp"
 #include "basalt/program/conv_cache.hpp"
 #include "basalt/program/probe_rates.hpp"
@@ -873,6 +874,7 @@ public:
         for (float c : window_conf_) std::fprintf(draft_log_, " %.4f", (double) c);
         std::fputc('\n', draft_log_);
     }
+    bool window_parts(basalt::core::WindowParts& p) const { return rt_.session().window_parts(p); }
     void observe_policy(bool from_sfx, int T, int a, int sfx_match, Clock::time_point round0) {
         if (ppl != nullptr) return;   // a quality gate's windows are forced, not drafted
         const double ms = rt_.session().window_cold() ? 0.0 : std::chrono::duration<double, std::milli>(Clock::now() - round0).count();
@@ -1153,7 +1155,10 @@ Flow SessionRequest::read_to(int64_t to) {
             };
             pr.stop = [this] { return runtime_.halted(); };
             const auto start = end < text_end ? Clock::now() : Clock::time_point{};
-            r = rt_.session().prefill_chunk(pr);
+            {
+                const basalt::core::trace::Scope cs(basalt::core::trace::Site::prefill_chunk);
+                r = rt_.session().prefill_chunk(pr);
+            }
             if (!runtime_.halted()) {
                 at = end;
                 if (r.ok() && at < text_end) {

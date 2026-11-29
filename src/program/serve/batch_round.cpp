@@ -5,6 +5,7 @@
 #include "logprobs.hpp"
 #include "state.hpp"
 
+#include "basalt/core/trace.hpp"
 #include "basalt/protocol.hpp"
 
 #include <iterator>
@@ -227,7 +228,10 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
         }
         return true;
     }
-    basalt::protocol::emit_text(w.line + "\n");
+    {
+        const basalt::core::trace::Scope es(basalt::core::trace::Site::emit);
+        basalt::protocol::emit_text(w.line + "\n");
+    }
     basalt::core::progress_beat();
     if (w.drafting) {
         const int max_n = std::min(s.max_window() - 1, (int) std::size(sl.dr));
@@ -289,7 +293,10 @@ bool Runtime::batch_round() {
             w.round0 = Clock::now();
             slot_window_begin(b, w, 1 << 20);
             stats_lookups_begin();
-            if (const basalt::model::Result r = slot_session(b).decode_window(w.d); !r.ok()) return failed(r.message);
+            {
+                const basalt::core::trace::Scope ws(basalt::core::trace::Site::batch_window);
+                if (const basalt::model::Result r = slot_session(b).decode_window(w.d); !r.ok()) return failed(r.message);
+            }
             if (!slot_window_finish(b, w)) return false;
             stats_lookups_end();
         }
@@ -347,10 +354,12 @@ bool Runtime::batch_round() {
         std::vector<basalt::model::ModelSession*> ss;
         for (const size_t i : group) ss.push_back(&slot_session(act[i]));
         if (group.size() == 1) {
+            const basalt::core::trace::Scope ws(basalt::core::trace::Site::batch_window);
             if (const basalt::model::Result r = ss[0]->decode_window(wins[group[0]].d); !r.ok()) return failed(r.message);
         } else {
             std::vector<basalt::model::DecodeRequest> rq;
             for (const size_t i : group) rq.push_back(wins[i].d);
+            const basalt::core::trace::Scope ws(basalt::core::trace::Site::batch_window);
             if (const basalt::model::Result r = ss[0]->decode_batch(ss.data(), rq.data(), (int) group.size()); !r.ok()) return failed(r.message);
         }
         // every slot's tokens and the rows each keeps, then the group's drafts as one pass, then each slot's tokens out
