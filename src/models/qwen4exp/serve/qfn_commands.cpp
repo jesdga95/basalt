@@ -252,18 +252,20 @@ void QfnRuntime::governor_start() {
     gov_live_ = true;
     gov_thr_ = std::thread([this, n, floor_k, hi, lo] {
         basalt::platform::ExternalCpuLoad raw;
-        double ema = -1;
-        int over = 0, under = 0, calm = 0;
+        // The three newest samples.  Their median decides: it carries nothing older than the window, so load that
+        // stopped cannot go on shedding the pool, and one sample high or low moves neither the shed nor the regain.
+        double s1 = 0, s2 = 0, s3 = 0;
+        int ticks = 0, over = 0, under = 0, calm = 0;
         while (!gov_quit_.load()) {
             std::this_thread::sleep_for(std::chrono::milliseconds(600));
-            const double s = raw.sample();
-            ema = ema < 0 ? s : ema + 0.35 * (s - ema);   // smooth so one build burst cannot shed the pool
-            const double ext = ema;
+            s3 = s2; s2 = s1; s1 = raw.sample();
+            if (++ticks < 3) continue;   // a median needs three samples, and the first interval is cold
+            const double ext = (std::max)((std::min)(s1, s2), (std::min)((std::max)(s1, s2), s3));
             over = ext > hi ? over + 1 : 0;
             under = ext < lo ? under + 1 : 0;
             calm = ext < hi ? calm + 1 : 0;
             const int cur = pool.active_workers();
-            if (over >= 3 && cur > floor_k) {   // 1.8s held: yield one rung; each further one needs its own window
+            if (over >= 3 && cur > floor_k) {   // load held across the window: yield one rung; each further one needs its own
                 const int want = pool.set_active_workers(cur - 1);
                 basalt::log::info("basalt serve", "cpu governor: %.1f external busy cores > %.1f: pool workers %d -> %d", ext, hi, cur, want);
                 over = 0; under = 0;
