@@ -83,14 +83,17 @@ class Service:
     on_loaded = None                                    # called after each weights load or wake this service ran
     boot_error = None                                   # the start-up load's failure, for the requests queued behind it
     start_tries = None                                  # tries of a load other than the start-up's (None: the engine's)
+    model_facts: dict | None = None                     # what the model file says it is (modelfile.model_facts)
 
     def model_entry(self) -> dict:
         """This model's row in /v1/models."""
         value = "loading" if self.loading else "loaded" if self.loaded() else "unloaded"
-        return {"id": self.model, "object": "model", "created": int(self.started_at), "owned_by": "basalt",
+        facts = self.model_facts or {}
+        meta = {"n_ctx": self.engine.max_context, **{k: facts[k] for k in ("architecture", "quantization_mix", "bits_per_weight") if k in facts}}
+        return {"id": self.model, **{k: facts[k] for k in ("family", "quantization", "parameters", "active_parameters") if k in facts}, "object": "model", "created": int(self.started_at), "owned_by": "basalt",
                 "status": {"value": value},
                 "asleep": getattr(self.engine, "asleep", False) is True,
-                "meta": {"n_ctx": self.engine.max_context},
+                "meta": meta,
                 "architecture": {"input_modalities": ["text", "image"] + (["video"] if self.video_on() else [])
                                  if self.vision is not None else ["text"],
                                  "output_modalities": ["text"]}}
