@@ -269,6 +269,7 @@ public:
             core::ExpertTier* t = ops_ ? ops_->expert_tier(e) : nullptr;
             lossy_ = t && t->route_lossy() ? t : nullptr;
         }
+        in_prompt_ = false;
         if (r.n_tokens < 1) return {model::Status::Error, "deepseek41: empty decode window"};
         if (r.row_tokens) {
             if (r.n_tokens > kMaxWindow) return {model::Status::Error, "deepseek41: the decode window is too long"};
@@ -469,6 +470,7 @@ public:
     }
 
     void end_prompt() override {
+        in_prompt_ = false;
         if (prefill_) close_prompt_path();
     }
 

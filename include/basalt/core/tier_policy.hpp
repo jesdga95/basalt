@@ -79,6 +79,15 @@ inline Homes plan_homes(int n_expert, int main_slots, int peer_slots, int ram_sl
     return h;
 }
 
+/// Host RAM room a tier covering `n_layers` of the model's `total_layers` MoE layers counts toward `plan_homes`'s
+/// `ram_cap` (the whole machine's expert RAM room shared proportionally by layer count). When this tier owns every
+/// layer (`total_layers <= n_layers`, including `total_layers == 0`), returns `whole_room` unchanged.
+inline uint64_t split_ram_share(uint64_t whole_room, int n_layers, int total_layers) {
+    if (n_layers <= 0 || total_layers <= n_layers) return whole_room;
+    const uint64_t n = (uint64_t) n_layers, t = (uint64_t) total_layers;
+    return (whole_room / t) * n + (whole_room % t) * n / t;
+}
+
 /// Where the expert at routing rank `r` lives: the main card's homes first, then the head of the RAM tier when the
 /// main card's slots copy it (`copies` slots), the second card's homes, the rest of the RAM tier, the file.
 enum class Place { Main, Peer, Ram, File };
