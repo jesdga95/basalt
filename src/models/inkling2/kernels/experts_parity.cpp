@@ -30,8 +30,8 @@
 #include <cstring>
 #include <random>
 #include <set>
-#include <utility>
 #include <string>
+#include <tuple>
 #include <vector>
 
 using namespace basalt::models::inkling2;
@@ -403,8 +403,10 @@ void test_format(int type) {
     {
         Call c8 = make_call(8, bf, 700);
         const std::vector<float> ring0 = randn((size_t) kConvRing * E, 0.4f);
-        const auto chain = [&](Call& c, bool rows_path) {
+        const auto chain = [&](Call& c, bool rows_path) {   // outputs, ring and the down's rows; the outputs poisoned first
             float* ring = dev(ring0);
+            cudaMemset(c.out, 0xff, (size_t) c.rows * E * 4);
+            cudaMemset(c.part, 0xff, (size_t) c.rows * K * E * 4);
             const MoeFinish f = finish_of(c, ring);
             bk::moe_plan(c.d_ids, c.rows, K, NE, X.dtable, c.ptr, c.start, c.ng, c.dst, c.tok, st);
             const ExpertCall e = expert_call(X, c, X.dtable);
@@ -416,11 +418,13 @@ void test_format(int type) {
                 experts_down(e, f, c.rows, st);
             }
             cudaStreamSynchronize(st);
-            return std::make_pair(host(c.out, (size_t) c.rows * E), host(ring, (size_t) kConvRing * E));
+            return std::make_tuple(host(c.out, (size_t) c.rows * E), host(ring, (size_t) kConvRing * E),
+                                   host(c.part, (size_t) c.rows * K * E));
         };
         const auto full_rows = chain(c8, true), full_card = chain(c8, false);
-        same_bits("  8 rows: the RAM experts' chain = the card's", full_rows.first.data(), full_card.first.data(), (size_t) 8 * E * 4);
-        bool same = full_rows.second == full_card.second;
+        same_bits("  8 rows: the RAM experts' chain = the card's", std::get<0>(full_rows).data(), std::get<0>(full_card).data(),
+                  (size_t) 8 * E * 4);
+        bool same = std::get<1>(full_rows) == std::get<1>(full_card) && std::get<2>(full_rows) == std::get<2>(full_card);
         double worst = 0;
         for (int t = 1; t <= 8; ++t) {
             Call one = make_call(t, bf, 700);
@@ -434,15 +438,23 @@ void test_format(int type) {
             basalt::core::device_copy(one.xh, c8.xh, (size_t) t * E * 2, cudaMemcpyDeviceToDevice);
             basalt::core::device_copy(one.d_resid, one.resid.data(), one.resid.size() * 4, cudaMemcpyHostToDevice);
             basalt::core::device_copy(one.d_taps, one.taps.data(), one.taps.size() * 4, cudaMemcpyHostToDevice);
+            // the ring the t rows leave: ring0 with their slots as the 8-row window wrote them
+            std::vector<float> ring_t = ring0;
+            for (int r = 0; r < t; ++r) {
+                const size_t at = (size_t) (one.pos[(size_t) r] % kConvRing) * E;
+                std::copy(std::get<1>(full_rows).begin() + at, std::get<1>(full_rows).begin() + at + E, ring_t.begin() + at);
+            }
             for (const bool rows_path : {true, false}) {
                 const auto got = chain(one, rows_path);
-                same = same && !std::memcmp(got.first.data(), full_rows.first.data(), (size_t) t * E * 4);
+                same = same && !std::memcmp(std::get<0>(got).data(), std::get<0>(full_rows).data(), (size_t) t * E * 4) &&
+                       !std::memcmp(std::get<2>(got).data(), std::get<2>(full_rows).data(), (size_t) t * K * E * 4) &&
+                       !std::memcmp(std::get<1>(got).data(), ring_t.data(), ring_t.size() * 4);
             }
             const std::vector<double> ref = reference(X, one, 0, t, ring0);
             const auto got = chain(one, true);
             double max_abs = 0, max_ref = 0;
             for (size_t i = 0; i < ref.size(); ++i) {
-                max_abs = std::max(max_abs, std::fabs(got.first[i] - ref[i]));
+                max_abs = std::max(max_abs, std::fabs(std::get<0>(got)[i] - ref[i]));
                 max_ref = std::max(max_ref, std::fabs(ref[i]));
             }
             worst = std::max(worst, max_abs / std::max(max_ref, 1e-30));
@@ -450,7 +462,7 @@ void test_format(int type) {
         std::snprintf(name, sizeof name, "experts %s: 1..8 rows, RAM chain vs CPU", tag);
         std::printf("%-48s max rel %.3e  %s\n", name, worst, worst <= 3e-3 ? "ok" : "FAIL");
         failures += !(worst <= 3e-3);
-        std::printf("%-48s %s\n", "  the first t rows alone = in the 8-row window", same ? "bitwise" : "FAIL");
+        std::printf("%-48s %s\n", "  first t rows alone = in 8 (out, rows, ring)", same ? "bitwise" : "FAIL");
         failures += !same;
     }
 
@@ -568,7 +580,7 @@ void bench(int type, bool same) {
 // random), L2 cleared before each call unless hot; medians of many calls of several routings. gate/up, down and finish
 // each alone; "path" the engine's chain with RAM experts (gate/up, the down's card rows, the finish), "card" the chain
 // with every expert on the card (gate/up, the down with the finish in its blocks), "hot" the path right after the same call
-// (its experts in L2, as the window's read-ahead leaves them).
+// (a hot-repeat proxy: what it reads stays in L2 as far as it fits, not the engine's read-ahead).
 float median(std::vector<float> v) {
     std::sort(v.begin(), v.end());
     return v[v.size() / 2];
