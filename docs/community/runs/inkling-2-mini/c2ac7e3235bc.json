@@ -1,0 +1,35 @@
+{
+  "submitter": "Creepypoke",
+  "date": "2026-11-29",
+  "commit": "5b8a82c6b7",
+  "preset": "community-1",
+  "model": "Inkling-2-Mini",
+  "gpus": [
+    {
+      "name": "RTX 5080",
+      "vram_gib": 16,
+      "power_w": 360,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 28.4
+    }
+  ],
+  "ram_gib": 63,
+  "cpu": "AMD Ryzen 5 3600X, 6 cores",
+  "ram_gbps": 40.3,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 8972.8,
+  "prefill_64k_tps": 7964.8,
+  "decode_tps": 278.3,
+  "decode_conv_tps": 173.4,
+  "decode_struct_tps": 333.9,
+  "decode_prose_tps": 142.8,
+  "accept_conv_pct": 69.0,
+  "accept_struct_pct": 91.3,
+  "accept_prose_pct": 52.7,
+  "draft_len_conv": 1.4,
+  "draft_len_struct": 6.0,
+  "draft_len_prose": 1.1,
+  "engine_args": "--gpu 0 --max-context 63233 --kv int8"
+}
