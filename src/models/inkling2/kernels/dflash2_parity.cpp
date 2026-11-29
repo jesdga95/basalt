@@ -398,6 +398,173 @@ void test_top16_and_selector() {
     cudaFree(ids_d); cudaFree(ids_s); cudaFree(conf_d); cudaFree(conf_s);
 }
 
+// The production top16: candidates rescored on a 200,064-row Q8 head in planes. Against the CPU: the 64 rescored are the
+// best of the chunks' Top-16 by stage-1 logit, the 16 kept are those 64's best by double rescore, the tail LSE in double.
+// Bits: a row's output the same at 1, 3 and 7 rows a call, and the outputs' hash (old and new builds must print the same).
+// `bench`: us a call at 1, 3 and 7 rows, the head's rows out of L2 and the logits in it, as the head gemm leaves them.
+void test_top16_rescore(bool bench) {
+    constexpr int V = kVocab, NB = E / 32, R = kDf2Drafts;
+    const float cap = 30.0f;
+    // planes: int8 codes [V][E], then fp16 scales [V][NB]
+    const size_t code_b = (size_t) V * E, plane_b = code_b + (size_t) V * NB * 2;
+    std::vector<uint8_t> planes_h(plane_b);
+    uint64_t st = 0x9e3779b97f4a7c15ull;
+    for (size_t i = 0; i < code_b; i += 8) {
+        st ^= st << 13;
+        st ^= st >> 7;
+        st ^= st << 17;
+        std::memcpy(&planes_h[i], &st, 8);
+    }
+    std::vector<float> scale_f((size_t) V * NB);
+    for (size_t i = 0; i < scale_f.size(); ++i) {
+        const __half h = __float2half(0.001f + 0.0005f * (float) ((i * 2654435761u) % 7));
+        scale_f[i] = __half2float(h);
+        std::memcpy(&planes_h[code_b + 2 * i], &h, 2);
+    }
+    // the draft rows' Q8_1 activations: {d, sum} then 32 codes a block
+    struct Q81h {
+        __half d, s;
+        int8_t q[32];
+    };
+    static_assert(sizeof(Q81h) == 36, "block_q8_1");
+    std::vector<Q81h> hq_h((size_t) R * NB);
+    const auto x = randn((size_t) R * E, 1.f);
+    for (int r = 0; r < R; ++r)
+        for (int b = 0; b < NB; ++b) {
+            float amax = 0;
+            for (int j = 0; j < 32; ++j) amax = std::max(amax, std::fabs(x[(size_t) r * E + b * 32 + j]));
+            Q81h& o = hq_h[(size_t) r * NB + b];
+            const float d = amax / 127.f;
+            o.d = __float2half(d);
+            o.s = __float2half(0.f);
+            for (int j = 0; j < 32; ++j) o.q[j] = (int8_t) std::lrint(d > 0 ? x[(size_t) r * E + b * 32 + j] / d : 0.f);
+        }
+    auto logits_h = randn((size_t) R * V, 3.0f);
+    logits_h[(size_t) V + 4096 * 3 + 7] = logits_h[(size_t) V + 4096 * 9 + 1] = 13.5f;   // a tie across chunks
+
+    uint8_t* planes_d = dev(planes_h);
+    Q81h* hq_d = dev(hq_h);
+    float* logits_d = dev(logits_h);
+    uint8_t* scr_d = zeros<uint8_t>(dflash2_top16_scratch_bytes(R, V));
+    int32_t* cand_d = zeros<int32_t>((size_t) R * 2 * kDf2TopK);
+    float* tail_d = zeros<float>((size_t) R * 2);
+    const auto run = [&](int rows, int r0) {
+        dflash2_top16(logits_d + (size_t) r0 * V, planes_d, true, hq_d + (size_t) r0 * NB, rows, V, V, cap, scr_d,
+                      cand_d + (size_t) r0 * 2 * kDf2TopK, tail_d + (size_t) r0 * 2, nullptr);
+    };
+    run(R, 0);
+    const auto cand_h = host(cand_d, (size_t) R * 2 * kDf2TopK);
+    const auto tail_h = host(tail_d, (size_t) R * 2);
+
+    const int chunks = (V + 4095) / 4096;
+    bool set_ok = true;
+    std::vector<float> got_v, got_tail;
+    std::vector<double> ref_v, ref_tail;
+    for (int r = 0; r < R; ++r) {
+        const float* lr = &logits_h[(size_t) r * V];
+        const auto better = [&](int a, int b) { return lr[a] > lr[b] || (lr[a] == lr[b] && a < b); };
+        std::vector<int> uni;
+        for (int c = 0; c < chunks; ++c) {
+            std::vector<int> ids;
+            for (int i = c * 4096; i < std::min(V, (c + 1) * 4096); ++i) ids.push_back(i);
+            std::partial_sort(ids.begin(), ids.begin() + kDf2TopK, ids.end(), better);
+            uni.insert(uni.end(), ids.begin(), ids.begin() + kDf2TopK);
+        }
+        std::partial_sort(uni.begin(), uni.begin() + kDf2Rescore, uni.end(), better);
+        uni.resize(kDf2Rescore);
+        const auto rescore = [&](int id) {
+            double acc = 0;
+            for (int b = 0; b < NB; ++b) {
+                const Q81h& q = hq_h[(size_t) r * NB + b];
+                int sumi = 0;
+                for (int j = 0; j < 32; ++j) sumi += (int) (int8_t) planes_h[(size_t) id * E + b * 32 + j] * q.q[j];
+                acc += (double) scale_f[(size_t) id * NB + b] * (double) __half2float(q.d) * sumi;
+            }
+            return acc;
+        };
+        std::vector<std::pair<double, int>> rs;
+        for (int id : uni) rs.push_back({rescore(id), id});
+        std::sort(rs.begin(), rs.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+        double m_all = -INFINITY;
+        for (int i = 0; i < V; ++i) m_all = std::max(m_all, cap * std::tanh((double) lr[i] / cap));
+        double l_all = 0;
+        for (int i = 0; i < V; ++i) l_all += std::exp(cap * std::tanh((double) lr[i] / cap) - m_all);
+        for (int k = 0; k < kDf2TopK; ++k) {
+            const int id = cand_h[(size_t) r * 32 + k];
+            float gv;
+            std::memcpy(&gv, &cand_h[(size_t) r * 32 + 16 + k], 4);
+            if (std::find(uni.begin(), uni.end(), id) == uni.end()) set_ok = false;
+            else {
+                got_v.push_back(gv);
+                ref_v.push_back(rescore(id));
+                l_all -= std::exp(cap * std::tanh((double) lr[id] / cap) - m_all);
+            }
+            got_v.push_back(gv);
+            ref_v.push_back(rs[(size_t) k].first);
+        }
+        got_tail.push_back(tail_h[2 * r]);
+        ref_tail.push_back(m_all);
+        got_tail.push_back(tail_h[2 * r + 1]);
+        ref_tail.push_back(l_all);
+    }
+    std::printf("  %-44s %s\n", "top16 rescore: kept ids among the 64 best", set_ok ? "PASS" : "FAIL");
+    if (!set_ok) ++failures;
+    check_close("top16 rescore: kept values vs double", got_v, ref_v, 1e-5);
+    check_close("top16 rescore: tail LSE vs double", got_tail, ref_tail, 1e-2);
+
+    bool rows_ok = true;
+    for (const int n : {1, 3}) {
+        cudaMemset(cand_d, 0, (size_t) R * 2 * kDf2TopK * 4);
+        cudaMemset(tail_d, 0, (size_t) R * 2 * 4);
+        for (int r0 = 0; r0 + n <= R; r0 += n) run(n, r0);
+        const size_t done = (size_t) (R / n) * n;
+        rows_ok = rows_ok && host(cand_d, done * 2 * kDf2TopK) == std::vector<int32_t>(cand_h.begin(), cand_h.begin() + done * 32) &&
+                  host(tail_d, done * 2) == std::vector<float>(tail_h.begin(), tail_h.begin() + done * 2);
+    }
+    std::printf("  %-44s %s\n", "top16 rescore: rows at 1 / 3 / 7 a call", rows_ok ? "bitwise PASS" : "FAIL");
+    if (!rows_ok) ++failures;
+    unsigned long long hash = 1469598103934665603ull;
+    for (const int32_t v : cand_h) hash = (hash ^ (uint32_t) v) * 1099511628211ull;
+    for (const float v : tail_h) {
+        uint32_t u;
+        std::memcpy(&u, &v, 4);
+        hash = (hash ^ u) * 1099511628211ull;
+    }
+    std::printf("  top16 rescore hash: %016llx\n", hash);
+
+    if (bench) {
+        // 192 MiB written before each call, then the logits read back into L2
+        uint8_t* flush = zeros<uint8_t>((size_t) 192 << 20);
+        float* warm = zeros<float>((size_t) R * V);
+        cudaEvent_t e0, e1;
+        cudaEventCreate(&e0);
+        cudaEventCreate(&e1);
+        for (const int n : {1, 3, 7}) {
+            for (const bool rescored : {false, true}) {
+                double us = 0;
+                const int iters = 20;
+                for (int i = 0; i < iters + 2; ++i) {
+                    cudaMemsetAsync(flush, i & 0xff, (size_t) 192 << 20);
+                    cudaMemcpyAsync(warm, logits_d, (size_t) n * V * 4, cudaMemcpyDeviceToDevice);
+                    cudaEventRecord(e0);
+                    dflash2_top16(logits_d, rescored ? planes_d : nullptr, true, hq_d, n, V, V, cap, scr_d, cand_d, tail_d,
+                                  nullptr);
+                    cudaEventRecord(e1);
+                    cudaEventSynchronize(e1);
+                    float ms = 0;
+                    cudaEventElapsedTime(&ms, e0, e1);
+                    if (i >= 2) us += 1e3 * ms;
+                }
+                std::printf("  bench top16 %s %d rows x %d: %.1f us (head cold, logits in L2)\n", rescored ? "Q8-rescored" : "unrescored", n, V,
+                            us / iters);
+            }
+        }
+        cudaFree(flush);
+        cudaFree(warm);
+    }
+    cudaFree(planes_d); cudaFree(hq_d); cudaFree(logits_d); cudaFree(scr_d); cudaFree(cand_d); cudaFree(tail_d);
+}
+
 }  // namespace
 
 // The batched drafter's head screen on the FP4 block-scaled tensor cores (fp4_dense over the head's NVFP4 planes, the
@@ -488,7 +655,9 @@ int main(int argc, char** argv) {
     std::printf("inkling2_dflash2_parity:\n");
     test_pack_tap_and_split_fc();
     test_conv2_and_qk_prep();
+    const bool bench = argc > 1 && std::string(argv[1]) == "--bench";
     test_top16_and_selector();
-    test_head_screen(argc > 1 && std::string(argv[1]) == "--bench");
+    test_top16_rescore(bench);
+    test_head_screen(bench);
     return failures ? 1 : 0;
 }
