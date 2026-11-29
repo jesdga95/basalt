@@ -1690,6 +1690,15 @@ if(BUILD_TESTING)
   set_tests_properties(doorbell_abort_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
 endif()
 
+# The red-control of the compute-sanitizer tail check: it plants a one-byte over-read past a 17-byte allocation, so a
+# sanitizer run that cannot see the over-read is caught before a green parity run is believed.  The plain run reads
+# inside the allocation and must stay clean.  tools/run_sanitizer.sh runs both under `--padding 65536`.
+add_executable(red_control tests/kernels/red_control.cu)
+target_include_directories(red_control PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/tests/kernels)
+target_link_libraries(red_control PRIVATE ${_gpu_runtime_target})
+basalt_gpu_test(NAME red_control COMMAND red_control)
+set_tests_properties(red_control PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+
 add_executable(bf16_gemv_parity tests/kernels/bf16_gemv_parity.cpp)
 target_include_directories(bf16_gemv_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(bf16_gemv_parity PRIVATE kernels ${_gpu_runtime_target})
