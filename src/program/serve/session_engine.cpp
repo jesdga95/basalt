@@ -735,7 +735,7 @@ public:
     }
     void fill_drafts(int T, bool from_sfx) {
         for (int i = 1; i < T; ++i) window[(size_t) i] = from_sfx ? sbuf_[(size_t) i - 1] : drafts_[(size_t) i - 1];
-        own_drafts_ = !from_sfx && !hybrid_drafts_;
+        own_drafts_ = !from_sfx;
     }
     // the window's positions backed from the KV pool; a pool that stays short ends the reply on kv_stop
     int before_window(int T, int64_t at) {
