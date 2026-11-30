@@ -86,7 +86,6 @@ struct GlmForward::Scratch {
     float *front = nullptr;      // [5][D]: the recurrence's inputs for one token - qn, kn, vout, g, beta
     float *kda_o = nullptr;      // [T][D] the recurrence's read
     float *kda_n = nullptr;      // [T][D] after the gated norm
-    float *conv_win = nullptr;   // [conv-1][3D] the conv window while the window runs
 
     float *q_lat = nullptr;      // [T][q_lora]
     float *q_norm = nullptr;     // ... after its norm: the query's and the indexer's source
@@ -458,7 +457,6 @@ bool GlmForward::grow(int max_tokens, std::string& err) {
     good &= alloc(&s->front, (size_t) D * 4 + nH, "KDA recurrence inputs");
     good &= alloc(&s->kda_o, TD, "KDA read");
     good &= alloc(&s->kda_n, TD, "KDA normed read");
-    good &= alloc(&s->conv_win, (size_t) (geo_.conv - 1) * 3 * D, "KDA conv window");
     good &= alloc(&s->q_lat, (size_t) T * geo_.q_lora, "MLA query latent");
     good &= alloc(&s->q_norm, (size_t) T * geo_.q_lora, "MLA normed query latent");
     good &= alloc(&s->lat_norm, (size_t) T * KV, "MLA normed latent");
@@ -964,28 +962,24 @@ bool GlmForward::kda_attention(int layer, int kda_layer, float* normed, int T, s
     if (!proj(model_.tensor(layer, "ssm_g_b.weight"), s->z_mid, s->z, T, D, HD, err)) return false;
 
     float* state = session_.caches().kda_state(0, kda_layer);
+    // The cache's conv window is the window the front reads: it shifts and takes each arriving row in place.
     float* hist = session_.caches().kda_conv(0, kda_layer);
     const float* convp = conv_pack_ + (size_t) kda_layer * 3 * CONV * D;
     const size_t win = (size_t) (CONV - 1) * 3 * D;
-    if (!ck(cudaMemcpyAsync(s->conv_win, hist, win * sizeof(float), cudaMemcpyDeviceToDevice, session_.stream()),
-            "conv window", err)) return false;
 
     for (int t = 0; t < T; ++t) {
-        kda_front(s->qkv + (size_t) t * D, TD, s->conv_win, convp, s->a + (size_t) t * D, dt, ssm_a,
+        kda_front(s->qkv + (size_t) t * D, TD, hist, convp, s->a + (size_t) t * D, dt, ssm_a,
                   s->b_raw + (size_t) t * nH, qn, kn, vout, gdec, beta, nH, HD, session_.stream());
         kda_step(state, qn, kn, vout, gdec, beta, s->kda_o + (size_t) t * D, nH, HD, HD, session_.stream());
         if (CONV > 1 &&
-            !ck(cudaMemcpyAsync(s->conv_win, s->conv_win + 3 * D, (size_t) (CONV - 2) * 3 * D * sizeof(float),
+            !ck(cudaMemcpyAsync(hist, hist + 3 * D, (size_t) (CONV - 2) * 3 * D * sizeof(float),
                                 cudaMemcpyDeviceToDevice, session_.stream()), "conv shift", err)) return false;
         // The arriving position enters the window as one contiguous q|k|v row, gathered from the three slabs.
-        float* row = s->conv_win + win - (size_t) 3 * D;
-        for (int strm = 0; strm < 3; ++strm)
-            if (!ck(cudaMemcpyAsync(row + (size_t) strm * D, s->qkv + (size_t) strm * TD + (size_t) t * D,
-                                    (size_t) D * sizeof(float), cudaMemcpyDeviceToDevice, session_.stream()),
-                    "conv append", err)) return false;
+        float* row = hist + win - (size_t) 3 * D;
+        if (!ck(cudaMemcpy2DAsync(row, (size_t) D * sizeof(float), s->qkv + (size_t) t * D, TD * sizeof(float),
+                                  (size_t) D * sizeof(float), 3, cudaMemcpyDeviceToDevice, session_.stream()),
+                "conv append", err)) return false;
     }
-    if (!ck(cudaMemcpyAsync(hist, s->conv_win, win * sizeof(float), cudaMemcpyDeviceToDevice, session_.stream()),
-            "conv window", err)) return false;
     // the gated norm: z is the raw out gate (ssm_g_b's output), the weights are per head channel
     kda_norm(s->kda_o, s->z, wnorm, s->kda_n, T * nH, HD, geo_.rms_eps, session_.stream());
     return proj(model_.tensor(layer, "attn_output.weight"), s->kda_n, s->attn_out, T, E, D, err);

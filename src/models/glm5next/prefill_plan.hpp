@@ -86,8 +86,7 @@ inline uint64_t window_units(const Geometry& g, uint64_t context, int tokens) {
                              + 3 * F                                   // ... a launch's gate/up and SwiGLU rows
                              + (pad512(E) + pad512(F)) * 9 / 32 + 1;   // ... and both products' q8_1 activations
     // ... and the rows a window holds once, per window rather than per token
-    const uint64_t per_window = (uint64_t) 3 * (g.conv - 1) * D        // the KDA conv window
-                              + 4 * D + g.n_head                        // the recurrence's inputs for one token
+    const uint64_t per_window = 4 * D + g.n_head                        // the recurrence's inputs for one token
                               + 4 * g.kpool * idw                      // the pool staging's slack
                               + kPromptTile + 2 * 4608 + 8 * 64;       // the prompt path's tile slack, its q8_1 blocks'
                                                                         // fixed part and its blocks' rounding
