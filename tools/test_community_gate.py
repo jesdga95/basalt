@@ -392,9 +392,12 @@ class Workflows(unittest.TestCase):
     def test_review_trigger_is_owner_only(self):
         t = self.text("review.yml")
         for needle in ("github.event.comment.user.login == 'jesdga95'", "author_association == 'OWNER'",
-                       "startsWith(github.event.comment.body, '/review')", "github.event.issue.pull_request"):
+                       "startsWith(github.event.comment.body, '/review')", "startsWith(github.event.comment.body, '/ask')",
+                       "github.event.issue.pull_request"):
             self.assertIn(needle, t)
-        self.assertIn('"${first}" != "/review"', t)   # a whole word: /reviewer does not match
+        self.assertIn("/review) mode=review", t)   # a whole word: /reviewer and /asking match no case
+        self.assertIn("/ask) mode=ask", t)
+        self.assertRegex(t, r"Approve the pull request's waiting CI runs\n\s+if: steps.cmd.outputs.mode == 'review'")   # /ask approves nothing
         self.assertNotIn("gh pr checkout", t)
         self.assertEqual(t.count("actions/checkout"), 1)
 

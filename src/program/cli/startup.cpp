@@ -129,8 +129,11 @@ std::optional<int> start(int argc, char** argv, std::unique_ptr<CommonOptions>& 
             basalt::log::error("basalt", "this pack names no end-of-text token: give --eos-ids");
             return 2;
         }
-        basalt::program::grammar::set_tool_form(adapter->tool_form());
-        basalt::program::grammar::set_reply_form(adapter->reply_form());
+        basalt::core::ModelFile file;
+        std::string ferr;
+        const bool file_ok = !o.model.empty() && file.open(o.model, ferr) && file.load_meta(ferr);
+        basalt::program::grammar::set_tool_form(file_ok ? adapter->tool_form(file) : adapter->tool_form());
+        basalt::program::grammar::set_reply_form(file_ok ? adapter->reply_form(file) : adapter->reply_form());
     }
     // Batched serving reads a prompt on its own thread while verify windows run.  A lazy kernel load on that thread
     // synchronizes the context and can wait on a window kernel that waits on the load, so batched serving loads every

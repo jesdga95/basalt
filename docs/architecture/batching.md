@@ -110,7 +110,8 @@ conversation, which the next round parks.
 
 With `--kv-pool off` (the server's `--no-kv-pool`) the model sizes the pool as every session at the whole context and each
 session backs all of it when it starts and never trims it: dedicated, fixed per-slot KV, the same cells and bits as a model
-without a pool, and `kv_back` never refuses.
+without a pool, and `kv_back` never refuses. It takes `--batch` 2 or more (the engine and the server refuse it with one slot,
+whose pool already grows with its conversation and lends the rest of the card to expert copies).
 
 ### Adding batching to a model
 

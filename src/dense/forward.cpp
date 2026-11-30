@@ -6,6 +6,7 @@
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/moe_ffn.hpp"
+#include "basalt/prefill/moe_fp4.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/pdl.hpp"
@@ -234,11 +235,11 @@ void text_positions(std::vector<int32_t>& p3, int T, int64_t pos, int64_t delta)
 
 // the gated attention output's product: gate, ready and add into the residual rows (on the window gemm the attention
 // merge left the gated bf16 rows in m.ws.xq)
-void win_attn_out(Model& m, const Layer& L, int T, cudaStream_t s) {
+void win_attn_out(Model& m, const Layer& L, int T, cudaStream_t s, bool k8v5 = false) {
     const Geometry& g = m.g;
     WindowScratch& b = m.ws;
     const void* yq;
-    if (on_wg(L.o.type)) {
+    if (on_wg(L.o.type) && !k8v5) {   // K8V5's merge cannot gate (the rows are rotated): the gate runs below
         yq = b.xq;
     } else {
         kernels::attn_gate(b.ao, b.qfull, b.ag, T, g.n_head, s);
@@ -283,10 +284,14 @@ void win_attn(Model& m, const Layer& L, uint16_t* kc, uint16_t* vc, int T, int64
     prod_group(m, all_wg ? nullptr : b.xn, xq, L.q.type, {{&L.q, b.qfull}, {&L.k, b.k}, {&L.v, b.v}}, T, s);
     kernels::attn_qk_prepare(b.qfull, b.k, b.v, L.q_norm, L.k_norm, g.eps, g.rope, b.pos, T, g.n_head, g.n_kv, b.qo, kc, vc,
                              pos, s, 256, true, 0, b.pos0, q8, far_kv);
-    const bool gated = on_wg(L.o.type);   // the merge gates and readies the rows for o
+    // K8V5 stores V rotated: the merge cannot gate, so the output is rotated back here and the gate runs in the epilogue.
+    // The MTP drafter's own cache is fp16 and takes no part in this.
+    const bool k5 = q8.k8v5;
+    const bool gated = on_wg(L.o.type) && !k5;
     kernels::gqa_decode_attn(b.qo, kc, vc, g.n_head, g.n_kv, pos, T, b.attn, m.o.max_context, gated ? nullptr : b.ao, s, b.pos0, q8,
                              gated ? b.qfull : nullptr, gated ? (uint16_t*) b.xq : nullptr, far_kv);
-    win_attn_out(m, L, T, s);
+    if (k5) kernels::kv8_rotate_rows(b.ao, (int64_t) T * g.n_head, s);
+    win_attn_out(m, L, T, s, k5);
 }
 
 void win_gdn(Model& m, SessionState& st, const Layer& L, int gi, int T, cudaStream_t s) {
@@ -310,8 +315,9 @@ void win_gdn(Model& m, SessionState& st, const Layer& L, int gi, int T, cudaStre
 
 // The routed-expert FFN's second half for T rows whose normed FP32 rows are xn and whose shared expert's output is `shared`
 // [T][hidden]: the router picks the experts, which run in tiles of kMoeTile rows, and their sum and the gated shared expert
-// join the BF16 residual.
-void moe_apply(Model& m, const Layer& L, uint16_t* resid, const float* xn, const float* shared, int T, cudaStream_t s) {
+// join the BF16 residual.  `shared_ready`: the event the shared expert's output is complete at (made on another stream).
+void moe_apply(Model& m, const Layer& L, uint16_t* resid, const float* xn, const float* shared, int T, cudaStream_t s,
+               cudaEvent_t shared_ready = nullptr) {
     namespace mmq = prefill::mmq;
     const Geometry& g = m.g;
     MoeScratch& ms = m.moe;
@@ -323,47 +329,56 @@ void moe_apply(Model& m, const Layer& L, uint16_t* resid, const float* xn, const
         if (n >= kMoeGrouped) kernels::bf16_rows_dot(x, L.router, ms.logits, n, ld, H, s);   // a chunk: the tensor-core projection
         else kernels::moe::router(x, L.router, n, H, ld, ms.logits, ld, s);
         kernels::moe::top_k(ms.logits, ld, n, E, K, ms.idx, ms.wgt, s);
-        if (ms.grouped && n >= kMoeGrouped) {   // a chunk: the pairs by expert through two MMQ products
+        if (n >= kMoeGrouped) {   // a chunk: the pairs by expert through two FP4 block-scaled products
+            namespace fp4 = prefill::fp4;
             const int pairs = n * K;
             kernels::moe::group(ms.idx, n, K, E, ms.bounds, ms.tok, ms.dst, ms.exp, s);
-            mmq::quantize(x, ms.tok, ms.mx, kTypeNvfp4Blocks, H, H, pairs, s);
-            mmq::Product p;
-            p.w = L.experts;
-            p.type = kTypeNvfp4Blocks;
+            fp4::plan_blocks(ms.bounds, E, ms.tile_off, ms.blk_off, s);
+            fp4::quantize_tokens(x, n, H, H, ms.a4x, ms.gsx, s, true);
+            fp4::Product p;
+            p.base = L.experts;
+            p.stride = ex.blob;
+            p.blk_off = ms.blk_off;
+            p.blocks = fp4::max_blocks(pairs, E);
+            p.n = E;
             p.w_rows = 2 * F;
             p.w_cols = H;
-            p.expert_bytes = ex.blob;
-            p.n = E;
-            p.xq = ms.mx;
+            p.a4 = ms.a4x;
+            p.gs = ms.gsx;
             p.bounds = ms.bounds;
-            p.ids = ms.ident;
-            p.total_rows = pairs;
-            p.max_rows = n;
-            p.opt_rows = (pairs + E - 1) / E;
-            p.dst = ms.gu;
-            p.ld_dst = 2 * F;
-            m.mmq->run(p, s);
-            // each NVFP4 blob ends in its {s_gate, s_up, s_down, 0}: the SwiGLU applies them (s_down too, so the down
-            // product's rows carry it)
-            mmq::SwigluForm form;
-            form.row_expert = ms.exp;
-            form.tail_stride = ex.blob;
-            mmq::swiglu(ms.gu, ms.h, pairs, F, false, s, (const float*) (L.experts + kernels::moe::tail_offset(H, F)), nullptr, 0, form);
-            mmq::quantize(ms.h, nullptr, ms.mx, kTypeNvfp4Blocks, F, F, pairs, s);
-            mmq::Product d = p;
-            d.w = L.experts + 2 * (size_t) F * ((size_t) H / 64 * 36);
+            p.ids = ms.tok;
+            p.tokens = n;
+            p.swiglu = true;   // each NVFP4 blob ends in its {s_gate, s_up, s_down, 0}: the SwiGLU applies them
+            p.tail_off = kernels::moe::tail_offset(H, F);
+            uint16_t* h16 = reinterpret_cast<uint16_t*>(ms.gu);
+            p.dst_f16 = h16;
+            p.ld_dst = F;
+            p.two = true;
+            fp4::run(p, s);
+            fp4::quantize_f16(h16, ms.bounds, ms.tile_off, E, ms.a4h, ms.gsh, F, F, pairs, s);
+            fp4::Product d = p;
+            d.swiglu = false;
+            d.ids = nullptr;
+            d.w_off = 2 * (size_t) F * ((size_t) H / 64 * 36);
             d.w_rows = H;
             d.w_cols = F;
-            d.ids = ms.dst;
-            d.dst = ms.y;
+            d.a4 = ms.a4h;
+            d.gs = ms.gsh;
+            d.tile_off = ms.tile_off;
+            d.dst_f16 = reinterpret_cast<uint16_t*>(ms.y);   // the pairs' rows as FP16, half the traffic of the combine's reads
+            d.dst = nullptr;
+            d.dst_ids = ms.dst;
             d.ld_dst = H;
-            m.mmq->run(d, s);
+            fp4::run(d, s);
+            if (shared_ready) cudaStreamWaitEvent(s, shared_ready, 0);
+            kernels::moe::combine_f16(resid + (size_t) t0 * H, d.dst_f16, ms.wgt, ms.logits + E, ld, shared + (size_t) t0 * H, n, K, H, s);
         } else {
             kernels::moe::quantize(x, n, H, ms.xq, ms.xs, s);
             kernels::moe::gate_up(ex, ms.xq, ms.xs, ms.idx, n, K, ms.h, s);
             kernels::moe::down(ex, ms.h, ms.idx, n, K, ms.y, s);
+            if (shared_ready) cudaStreamWaitEvent(s, shared_ready, 0);
+            kernels::moe::combine(resid + (size_t) t0 * H, ms.y, ms.wgt, ms.logits + E, ld, shared + (size_t) t0 * H, n, K, H, s);
         }
-        kernels::moe::combine(resid + (size_t) t0 * H, ms.y, ms.wgt, ms.logits + E, ld, shared + (size_t) t0 * H, n, K, H, s);
     }
 }
 
@@ -371,11 +386,17 @@ void win_ffn(Model& m, const Layer& L, int T, cudaStream_t s) {
     const Geometry& g = m.g;
     WindowScratch& b = m.ws;
     const int H = g.n_embd;
-    if (g.moe_experts > 0) {   // the shared expert's product into tmp, then the routed experts and the gated sum
+    if (g.moe_experts > 0) {   // the shared expert's product into tmp beside the router and the routed experts, then the gated sum
         const void* xq = wnorm(m, b.x, L.ffn_norm, b.xn, L.gate.type, H, T, g.eps, s);
-        prod_swiglu(m, L.gate, L.up, b.xn, xq, b.h, T, s);
-        prod(m, L.down, wact(m, b.h, L.down.type, g.n_ff, T, s), b.tmp, T, s);
-        moe_apply(m, L, b.x, b.xn, b.tmp, T, s);
+        cudaEventRecord(m.ffn_fork, s);
+        cudaStreamWaitEvent(m.ffn_side, m.ffn_fork, 0);
+        {
+            kernels::PdlScope p(kernels::pdl_state().on, true);   // its first kernel follows the wait
+            prod_swiglu(m, L.gate, L.up, b.xn, xq, b.h, T, m.ffn_side);
+            prod(m, L.down, wact(m, b.h, L.down.type, g.n_ff, T, m.ffn_side), b.tmp, T, m.ffn_side);
+        }
+        cudaEventRecord(m.ffn_join, m.ffn_side);
+        moe_apply(m, L, b.x, b.xn, b.tmp, T, s, m.ffn_join);
         return;
     }
     const bool all_wg = on_wg(L.gate.type) && L.up.type == L.gate.type;
@@ -526,11 +547,13 @@ void chunk_attn(Model& m, const Layer& L, uint16_t* kc, uint16_t* vc, int T, int
         if (q8.k) {   // BF16 queries and output rows
             const kernels::KvInt8 r8 = prompt_cells(m, q8, pos + T, s);
             kernels::gqa_prompt_attn_bf16(bf(b.qo), g.n_head, g.n_kv, pos, T, bf(b.ao), s, r8, b.attn_split, split, read);
+            if (q8.k8v5) kernels::kv8_rotate_rows(bf(b.ao), (int64_t) T * g.n_head, s);
             if (f8) kernels::attn_gate_e4m3(bf(b.ao), bf(b.qfull), T, g.n_head, e4, e4s, s);
             else kernels::attn_gate_bf16(bf(b.ao), bf(b.qfull), T, g.n_head, bf(b.ag), b.hmax, s);
         } else {      // an fp16 cache's prompt kernel reads FP32 queries (the gate's BF16 rows reuse their buffer)
             kernels::to_f32(bf(b.qo), b.ag, (int64_t) T * AQ, s);
             kernels::gqa_prompt_attn(b.ag, kc, vc, g.n_head, g.n_kv, pos, T, b.ao, s, q8, b.attn_split, split, read);
+            if (q8.k8v5) kernels::kv8_rotate_rows(b.ao, (int64_t) T * g.n_head, s);
             if (f8) kernels::attn_gate_e4m3(b.ao, bf(b.qfull), T, g.n_head, e4, e4s, s);
             else kernels::attn_gate_bf16(b.ao, bf(b.qfull), T, g.n_head, bf(b.ag), b.hmax, s);
         }
@@ -558,6 +581,7 @@ void chunk_attn(Model& m, const Layer& L, uint16_t* kc, uint16_t* vc, int T, int
                              pos, s, 256, true, 0, nullptr, q8, far_kv);
     kernels::gqa_prompt_attn(b.qo, kc, vc, g.n_head, g.n_kv, pos, T, b.ao, s, prompt_cells(m, q8, pos + T, s), b.attn_split,
                              kernels::gqa_prompt_split_floats(kChunk, g.n_head, kAttnSplits), stage_far(m, far_kv, pos, T, s));
+    if (q8.k8v5) kernels::kv8_rotate_rows(b.ao, (int64_t) T * g.n_head, s);
     kernels::attn_gate(b.ao, b.qfull, b.ag, T, g.n_head, s);
     chunk_residual(m, L.o, b.ag, AQ, T, s);
 }
@@ -713,8 +737,9 @@ void win_tap(Model& m, size_t j, const uint16_t* rows16, float* dacc, int T, cud
 }
 
 // A window's layers [m.lb, m.le) of `rows` rows in m.ws.x, the drafter's features of its target layers into `dacc`; on a layer
-// split, the window's first rows from the main card (the second card's model) and its later layers' rows from the second
-// card (the main card's), each card raising the other's flag (SplitHand).  `layer` runs one layer.
+// split, each card takes the residual from the card before it and hands its own to the next (SplitHand).  A middle card
+// waits for the card after it and splices that card's rows into the hand the card before it is waiting on.  `layer` runs
+// one layer.
 template <class LayerFn>
 void window_layers(Model& m, int rows, float* dacc, LayerFn layer, cudaStream_t s) {
     const Geometry& g = m.g;
@@ -735,7 +760,16 @@ void window_layers(Model& m, int rows, float* dacc, LayerFn layer, cudaStream_t 
         if (m.lb > 0 && next_tap < h->taps.size() && h->taps[next_tap] == il)
             kernels::copy_from_mapped((float*) (h->ret + (1 + next_tap++) * slot), (const float*) b.x, half, s);
     }
-    if (m.lb > 0) {   // the second card: its last rows back
+    if (m.lb > 0 && m.split) {   // a middle card: the next card's rows, then its taps into the remaining slots of this hand
+        const SplitHand* down = m.split_model->hand;
+        kernels::copy_from_mapped((float*) down->fwd, (const float*) b.x, half, s);
+        kernels::signal_flag(down->flag, 1, s);
+        kernels::wait_flag_ge(down->flag + 1, 1, s);
+        kernels::copy_from_mapped((float*) b.x, (const float*) down->ret, half, s);
+        for (size_t q = 0; q < down->taps.size(); ++q)
+            kernels::copy_from_mapped((float*) (h->ret + (1 + next_tap + q) * slot), (const float*) (down->ret + (1 + q) * slot), half, s);
+    }
+    if (m.lb > 0) {   // the card after the main one: its last rows back
         kernels::copy_from_mapped((float*) h->ret, (const float*) b.x, half, s);
         kernels::signal_flag(h->flag + 1, 1, s);
     } else if (h) {   // the main card: on to the second card, then its rows back and the features of its target layers
@@ -842,10 +876,11 @@ void lower_flags(SplitHand& h) {
 
 bool forward_window(Model& m, SessionState& st, const int32_t* tokens, int T, int64_t pos, const int32_t* pos3,
                     std::string& err) {
-    if (m.split) {   // the second card's graph first: it waits for the main card's rows
+    if (m.split) {   // the later cards' graphs first: each waits for the residual from the card before it
         lower_flags(*m.hand);
+        if (m.split_model->hand != nullptr && m.split_model->hand != m.hand) lower_flags(*m.split_model->hand);
         const core::OnDevice on(m.split_dev);
-        if (!launch_window(*m.split_model, *st.peer, nullptr, T, pos, pos3, err)) return false;
+        if (!forward_window(*m.split_model, *st.peer, nullptr, T, pos, pos3, err)) return false;
     }
     return launch_window(m, st, tokens, T, pos, pos3, err);
 }
@@ -883,10 +918,12 @@ void batch_attn(Model& m, const Layer& L, int ai, const BatchSeg* segs, int S, i
         as[k].far_kv = st.far_kv[(size_t) ai];
         row += T;
     }
-    const bool gated = on_wg(L.o.type);
+    const bool k5 = m.o.kv_k8v5;
+    const bool gated = on_wg(L.o.type) && !k5;
     kernels::gqa_decode_attn_segs(b.qo, g.n_head, g.n_kv, as, S, b.attn, m.o.max_context, gated ? nullptr : b.ao, s,
                                   gated ? b.qfull : nullptr, gated ? (uint16_t*) b.xq : nullptr);
-    win_attn_out(m, L, rows, s);
+    if (k5) kernels::kv8_rotate_rows(b.ao, (int64_t) rows * g.n_head, s);
+    win_attn_out(m, L, rows, s, k5);
 }
 
 void batch_gdn(Model& m, const Layer& L, int gi, const BatchSeg* segs, int S, int rows, int max_n, cudaStream_t s) {
@@ -1010,12 +1047,13 @@ bool launch_batch(Model& m, const BatchSeg* segs, int S, const int32_t* tokens, 
 }  // namespace
 
 bool forward_batch(Model& m, const BatchSeg* segs, int S, const int32_t* tokens, const int32_t* pos3, std::string& err) {
-    if (m.split) {   // the second card's sessions, their graph first: it waits for the main card's rows
+    if (m.split) {   // the later cards' sessions, their graphs first: each waits for the residual from the card before it
         lower_flags(*m.hand);
+        if (m.split_model->hand != nullptr && m.split_model->hand != m.hand) lower_flags(*m.split_model->hand);
         std::vector<BatchSeg> ps((size_t) S);
         for (int k = 0; k < S; ++k) ps[(size_t) k] = {segs[k].st->peer.get(), segs[k].T, segs[k].pos};
         const core::OnDevice on(m.split_dev);
-        if (!launch_batch(*m.split_model, ps.data(), S, nullptr, pos3, err)) return false;
+        if (!forward_batch(*m.split_model, ps.data(), S, nullptr, pos3, err)) return false;
     }
     return launch_batch(m, segs, S, tokens, pos3, err);
 }
@@ -1375,6 +1413,7 @@ void mtp_body(Model& m, SessionState& st, const float* hid, const int32_t* tok, 
     const Mtp& d = m.wd.mtp;
     WindowScratch& b = m.ws;
     const int H = g.n_embd;
+    kernels::PdlScope pdl(true, true);   // as a decode window's (its first launch follows the uploads)
     kernels::iq_embed_rows(30, m.w.embd, (size_t) H * 2, tok, n, H, b.tmp, s);
     mtp_input(m, b.tmp, hid, b.cat, n, s);
     prod(m, d.fc, wact(m, b.cat, d.fc.type, 2 * H, n, s), b.tmp, n, s);
@@ -1384,12 +1423,21 @@ void mtp_body(Model& m, SessionState& st, const float* hid, const int32_t* tok, 
         win_ffn(m, d.layer, n, s);
         // the head's first rows (scaled), of which the last is read: the drafter's pick is a proposal, so it scores fewer rows
         const int64_t nv = mtp_vocab(m);
-        Linear head = m.w.head;
-        head.rows = nv;
-        prod(m, head, wnorm(m, b.x, d.norm, b.xn, head.type, H, n, g.eps, s), b.hl, n, s);
+        const Linear& hd = m.mtp_head.w ? m.mtp_head : m.w.head;   // (its NVFP4 copy has the nv rows alone)
+        const void* hq = wnorm(m, b.x, d.norm, b.xn, hd.type, H, n, g.eps, s);
+        if (hd.type == kTypeNvfp4Planes && nv < hd.rows) {   // NVFP4 planes keep one scale plane behind all the rows
+            wg::Call c = wcall(hd);
+            c.m[0] = wmat(hd, b.hl);
+            c.m[0].rows = c.m[0].ld_y = nv;
+            c.m[0].scales = (const uint8_t*) hd.w + kernels::nvfp4p::scale_offset(hd.rows, hd.cols);
+            wg::gemm(c, hq, n, m.ws.w8, s);
+        } else {
+            Linear head = hd;
+            head.rows = nv;
+            prod(m, head, hq, b.hl, n, s);
+        }
         cudaMemcpyAsync(out, b.xn, (size_t) n * H * sizeof(float), cudaMemcpyDeviceToDevice, s);
-        cudaMemcpyAsync(st.dlogits, b.hl + (size_t) (n - 1) * nv, (size_t) nv * sizeof(float), cudaMemcpyDeviceToDevice, s);
-        kernels::row_logprobs(st.dlogits, 1, g.n_vocab, tok + n - 1, 1, lp_row, b.lp_scratch, s);
+        kernels::row_logprobs(b.hl + (size_t) (n - 1) * nv, 1, (int) nv, tok + n - 1, 1, lp_row, b.lp_scratch, s);
     }
 }
 }  // namespace

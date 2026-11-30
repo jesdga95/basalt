@@ -38,7 +38,8 @@ public:
     /// [T][k] device). Each expert the chunk routes to is staged once, from the ops' expert tier when it has one.
     virtual bool routed(int layer, int n_tokens, const float* x, const int32_t* ids, const float* weights, float* out,
                         void* stream, std::string& err) = 0;
-    /// The layers with routed experts in the chunk about to start, 0.. in order: the tokens each one takes.
+    /// The layers with routed experts in the chunk about to start, 0.. in order: the tokens each one takes. With a layer
+    /// split, the card's own layers, in its order (the first is the model's layer tier_lo(card)).
     virtual void chunk_layers(const std::vector<int>& tokens) = 0;
     /// The shared expert over T tokens.
     virtual bool shared(int layer, int n_tokens, const float* x, float* out, void* stream, std::string& err) = 0;
@@ -48,6 +49,10 @@ public:
                             void* stream) = 0;
 };
 
-std::unique_ptr<PrefillFfn> make_prefill_ffn(const DsModel& model, LayerOps& ops, int max_tokens, std::string& err);
+/// FFN built over `ops`' expert tier (layer_ops.hpp). With gpu-mode split, `card` says which card's layers it runs: its
+/// buffers live on that card's device and it stages experts from that card's tier. Default 0: every layer, the way a
+/// single card runs them.
+std::unique_ptr<PrefillFfn> make_prefill_ffn(const DsModel& model, LayerOps& ops, int max_tokens, std::string& err,
+                                             int card = 0);
 
 }  // namespace basalt::models::deepseek41

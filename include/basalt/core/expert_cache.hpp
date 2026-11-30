@@ -50,6 +50,53 @@ std::vector<std::pair<int32_t, int32_t>> rank_learned_profile(int64_t n_layers, 
                                                               const std::vector<double>& heat,
                                                               const std::vector<std::pair<int32_t, int32_t>>& prior);
 
+/// Builds the flat `[n_layers][n_expert]` rank table (rank -> expert, in the order the profile's pairs come) for
+/// the layers `[layer_lo, layer_lo + n_layers)` of a full profile's ranked `(layer, expert)` pairs covering
+/// `total_layers`.  `layer_lo == 0, n_layers == total_layers`: the whole profile's table.  A `--gpu-mode split`
+/// card's tier passes its own layer slice so every tier seeds and restores from the ranking of ITS layers.
+/// `ExpertTier::load_rank()` and the CPU unit tests call this exact same code.
+inline bool build_expert_rank(const std::vector<std::pair<int32_t, int32_t>>& pairs, int total_layers,
+                              int layer_lo, int n_layers, int n_expert, std::vector<int32_t>& rank,
+                              std::string& err) {
+    if (total_layers <= 0 || n_layers <= 0 || n_expert <= 0 || layer_lo < 0 || layer_lo + n_layers > total_layers) {
+        err = "expert profile: layers [" + std::to_string(layer_lo) + ", " + std::to_string(layer_lo + n_layers) +
+              ") are outside the profile's " + std::to_string(total_layers) + " layers";
+        return false;
+    }
+    if (pairs.size() != (size_t) total_layers * (size_t) n_expert) {
+        err = "expert profile: " + std::to_string(pairs.size()) + " ranked pairs, not the " +
+              std::to_string((size_t) total_layers * (size_t) n_expert) + " of a " + std::to_string(total_layers) +
+              "x" + std::to_string(n_expert) + " profile";
+        return false;
+    }
+    rank.assign((size_t) n_layers * (size_t) n_expert, kNotResident);
+    std::vector<int> next((size_t) n_layers, 0);
+    for (const auto& [layer, e] : pairs) {
+        if (layer < 0 || layer >= total_layers || e < 0 || e >= n_expert) {
+            err = "expert profile: a ranked pair (layer " + std::to_string(layer) + ", expert " +
+                  std::to_string(e) + ") is out of range";
+            rank.clear();
+            return false;
+        }
+        const int local = layer - layer_lo;
+        if (local < 0 || local >= n_layers) continue;   // a layer of another tier's slice
+        if (next[(size_t) local] >= n_expert) {         // unreachable with the size check; never write past the row
+            err = "expert profile: its layer " + std::to_string(layer) + " ranks more than " +
+                  std::to_string(n_expert) + " experts";
+            rank.clear();
+            return false;
+        }
+        rank[(size_t) local * (size_t) n_expert + next[(size_t) local]++] = e;
+    }
+    for (int l = 0; l < n_layers; ++l)
+        if (next[(size_t) l] != n_expert) {
+            err = "expert profile: its layer " + std::to_string(layer_lo + l) + " does not rank every expert";
+            rank.clear();
+            return false;
+        }
+    return true;
+}
+
 /// Writes `ranked` in the profile format: `1, n_layers, n_expert, n_ranked, n_ranked` (uint32), the pairs (uint16
 /// layer, uint16 expert), then the n_layers x n_expert int32 table of each pair's rank (-1: not ranked).  Atomically: a `<path>.tmp` beside it, renamed over `path` once complete, so a reader (the
 /// next start) never sees half a file.  False with `err` when it could not be written.
