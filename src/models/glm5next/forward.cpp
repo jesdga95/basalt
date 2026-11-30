@@ -1025,9 +1025,12 @@ bool GlmForward::kda_attention(int layer, int kda_layer, float* normed, int T, s
         kda_front(s->qkv + (size_t) t * D, TD, hist, convp, s->a + (size_t) t * D, dt, ssm_a,
                   s->b_raw + (size_t) t * nH, qn, kn, vout, gdec, beta, nH, HD, session_.stream());
         kda_step(state, qn, kn, vout, gdec, beta, s->kda_o + (size_t) t * D, nH, HD, HD, session_.stream());
-        if (CONV > 1 &&
-            !ck(cudaMemcpyAsync(hist, hist + 3 * D, (size_t) (CONV - 2) * 3 * D * sizeof(float),
-                                cudaMemcpyDeviceToDevice, session_.stream()), "conv shift", err)) return false;
+        // The window moves on a row: one copy per row, oldest first, so no copy reads bytes another writes (a single
+        // copy of the overlapping rows is undefined and moved them in an order that changed from run to run).
+        for (int r = 0; r + 2 < CONV; ++r)
+            if (!ck(cudaMemcpyAsync(hist + (size_t) r * 3 * D, hist + (size_t) (r + 1) * 3 * D,
+                                    (size_t) 3 * D * sizeof(float), cudaMemcpyDeviceToDevice, session_.stream()),
+                    "conv shift", err)) return false;
         // The arriving position enters the window as one contiguous q|k|v row, gathered from the three slabs.
         float* row = hist + win - (size_t) 3 * D;
         if (!ck(cudaMemcpy2DAsync(row, (size_t) D * sizeof(float), s->qkv + (size_t) t * D, TD * sizeof(float),
