@@ -960,7 +960,7 @@ protected:
         return ok;
     }
     void batch_take(const model::BatchView& v, int i) override {
-        const core::OnDevice on(m_.device());
+        const core::OnDevice on(m_.card_device(m_.head_card()));
         const model::DecodeRequest& r = v.reqs[i];
         const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
         const Session* lead = static_cast<const Session*>(v.ss[0]);
@@ -982,7 +982,7 @@ protected:
         if (r.logits) cudaMemcpyAsync(r.logits, logits_ + (size_t) (h - 1) * V, V * 4, cudaMemcpyDeviceToHost, v.stream);
     }
     const int32_t* batch_draw(const model::BatchView& v, int i, std::string& err) override {
-        const core::OnDevice on(m_.device());
+        const core::OnDevice on(m_.card_device(m_.head_card()));
         ToCard hc(*this, m_.head_card());   // pick_ and the sampler's history live with the head card's logits
         if (!draw(v.reqs[i], 0, v.head[i], v.stream, err)) return nullptr;
         cudaMemcpyAsync(pick_h_, pick_, (size_t) v.head[i] * 4, cudaMemcpyDeviceToHost, v.stream);
@@ -4500,7 +4500,8 @@ private:
         else if (sc_) use(sc_->dec);
     }
     void set_card(int to) {
-        if (!split_ || to == card_) return;
+        if (!split_) return;
+        if (to == card_) { cudaSetDevice(m_.card_device(to)); return; }
         store_card(cs_[(size_t) card_]);
         load_card(cs_[(size_t) to]);
         card_ = to;
