@@ -14,6 +14,7 @@
 // FP32 score/value accumulation. Like K8V4, mode 0 only: no KV streaming and no ring.
 #pragma once
 
+#include "basalt/kernels/kv_k8v5.cuh"
 #include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 
@@ -21,32 +22,8 @@
 
 namespace basalt::kernels {
 
-inline constexpr int K8V5_BLOCK = 32;
-
-#pragma pack(push, 1)
-/// ggml's block_q8_0, byte for byte: fp16 d then 32 int8 codes.
-struct block_q8_0_kv {
-    uint16_t d;
-    int8_t qs[K8V5_BLOCK];
-};
-/// ggml's block_q5_1, byte for byte: fp16 d, fp16 m, four bytes of fifth bits, 16 bytes of nibbles.
-struct block_q5_1_kv {
-    uint16_t d;
-    uint16_t m;
-    uint8_t qh[4];
-    uint8_t qs[K8V5_BLOCK / 2];
-};
-#pragma pack(pop)
-
-static_assert(sizeof(block_q8_0_kv) == 34, "block_q8_0_kv must be 34 bytes");
-static_assert(sizeof(block_q5_1_kv) == 24, "block_q5_1_kv must be 24 bytes");
-
-inline uint64_t kv_k8v5_key_bytes_per_head(int64_t head_dim) {
-    return (uint64_t) (head_dim / K8V5_BLOCK) * sizeof(block_q8_0_kv);
-}
-inline uint64_t kv_k8v5_value_bytes_per_head(int64_t head_dim) {
-    return (uint64_t) (head_dim / K8V5_BLOCK) * sizeof(block_q5_1_kv);
-}
+inline uint64_t kv_k8v5_key_bytes_per_head(int64_t head_dim) { return kv8_key_bytes((uint64_t) head_dim); }
+inline uint64_t kv_k8v5_value_bytes_per_head(int64_t head_dim) { return kv8_value_bytes((uint64_t) head_dim); }
 /// Bytes per cell and KV head: 272 + 192 for head_dim 256.
 inline uint64_t kv_k8v5_bytes_per_head(int64_t head_dim) {
     return kv_k8v5_key_bytes_per_head(head_dim) + kv_k8v5_value_bytes_per_head(head_dim);

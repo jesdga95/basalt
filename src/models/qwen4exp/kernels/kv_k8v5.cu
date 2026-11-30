@@ -30,65 +30,16 @@ void validate(const QsaShapes& s, const char* what) {
     }
 }
 
-// One 32-value group in one warp (lane = element). ggml Q8_0: d = fp16(amax / 127), q = rn(x / d) in [-127, 127].
-__device__ __forceinline__ int8_t q8_0_lane(float x, int lane, uint16_t& d) {
-    float amax = fabsf(x);
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-    const uint16_t bits = f16_from_f32(amax / 127.0f);
-    const float df = f32_from_f16(bits);
-    int q = 0;
-    if (df > 0.0f) {
-        q = __float2int_rn(x / df);
-        q = q < -127 ? -127 : (q > 127 ? 127 : q);
-    }
-    (void) lane;
-    d = bits;
-    return (int8_t) q;
-}
-
-// One 32-value group in one warp. ggml Q5_1: m = fp16(min), d = fp16((max - min) / 31), q = rn((x - m) / d) in
-// [0, 31]; element e's low four bits live in qs[e % 16]'s nibble and its fifth bit in qh's bit e.
-__device__ __forceinline__ uint8_t q5_1_lane(float x, int lane, uint16_t& d, uint16_t& m, uint32_t& qh) {
-    float mn = x, mx = x;
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) {
-        mn = fminf(mn, __shfl_xor_sync(0xffffffffu, mn, o));
-        mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
-    }
-    const uint16_t db = f16_from_f32((mx - mn) / 31.0f);
-    const uint16_t mb = f16_from_f32(mn);
-    const float df = f32_from_f16(db), mf = f32_from_f16(mb);
-    int q = 0;
-    if (df > 0.0f) {
-        q = __float2int_rn((x - mf) / df);
-        q = q < 0 ? 0 : (q > 31 ? 31 : q);
-    }
-    qh = __ballot_sync(0xffffffffu, (q & 16) != 0);
-    const int qhi = __shfl_down_sync(0xffffffffu, q, 16);
-    d = db;
-    m = mb;
-    return (uint8_t) ((q & 15) | ((qhi & 15) << 4));
-}
-
 __device__ __forceinline__ void store_key(uint8_t* base, long long row, int b, int lane, uint16_t d, int8_t q,
                                           int head_dim) {
-    const uint64_t row_bytes = (uint64_t) (head_dim / K8V5_BLOCK) * sizeof(block_q8_0_kv);
-    block_q8_0_kv* blk = reinterpret_cast<block_q8_0_kv*>(base + (uint64_t) row * row_bytes) + b;
-    if (lane == 0) blk->d = d;
-    blk->qs[lane] = q;
+    const uint64_t row_bytes = kv8_key_bytes((uint64_t) head_dim);
+    kv8_store_q8(reinterpret_cast<block_q8_0_kv*>(base + (uint64_t) row * row_bytes) + b, lane, d, q);
 }
 
 __device__ __forceinline__ void store_value(uint8_t* base, long long row, int b, int lane, uint16_t d, uint16_t m,
                                             uint32_t qh, uint8_t byte, int head_dim) {
-    const uint64_t row_bytes = (uint64_t) (head_dim / K8V5_BLOCK) * sizeof(block_q5_1_kv);
-    block_q5_1_kv* blk = reinterpret_cast<block_q5_1_kv*>(base + (uint64_t) row * row_bytes) + b;
-    if (lane == 0) {
-        blk->d = d;
-        blk->m = m;
-        for (int i = 0; i < 4; ++i) blk->qh[i] = (uint8_t) (qh >> (8 * i));
-    }
-    if (lane < 16) blk->qs[lane] = byte;
+    const uint64_t row_bytes = kv8_value_bytes((uint64_t) head_dim);
+    kv8_store_q5(reinterpret_cast<block_q5_1_kv*>(base + (uint64_t) row * row_bytes) + b, lane, d, m, qh, byte);
 }
 
 // One block = one 32-value group of one KV head of K (blockIdx.z = 0) or V (1); 32 threads.
@@ -106,11 +57,11 @@ __global__ void kv_append_k8v5_kernel(uint8_t* __restrict__ k_q80, uint8_t* __re
     if (is_v) {
         uint16_t d, m;
         uint32_t qh;
-        const uint8_t byte = q5_1_lane(x, lane, d, m, qh);
+        const uint8_t byte = kv8_q5_lane(x, d, m, qh);
         store_value(v_q51, row, b, lane, d, m, qh, byte, head_dim);
     } else {
         uint16_t d;
-        const int8_t q = q8_0_lane(x, lane, d);
+        const int8_t q = kv8_q8_lane(x, d);
         store_key(k_q80, row, b, lane, d, q, head_dim);
     }
 }
@@ -133,11 +84,11 @@ __global__ void kv_append_k8v5_batch_kernel(uint8_t* __restrict__ k_q80, uint8_t
     if (is_v) {
         uint16_t d, m;
         uint32_t qh;
-        const uint8_t byte = q5_1_lane(x, lane, d, m, qh);
+        const uint8_t byte = kv8_q5_lane(x, d, m, qh);
         store_value(v_q51, row, b, lane, d, m, qh, byte, head_dim);
     } else {
         uint16_t d;
-        const int8_t q = q8_0_lane(x, lane, d);
+        const int8_t q = kv8_q8_lane(x, d);
         store_key(k_q80, row, b, lane, d, q, head_dim);
     }
 }
@@ -169,28 +120,20 @@ __global__ void kv_gather_k8v5_kernel(const uint8_t* __restrict__ k_q80, const u
     const int b = d0 / K8V5_BLOCK, at = d0 % K8V5_BLOCK;
 
     const block_q8_0_kv* kb = reinterpret_cast<const block_q8_0_kv*>(
-        k_q80 + (uint64_t) row * ((uint64_t) (head_dim / K8V5_BLOCK) * sizeof(block_q8_0_kv))) + b;
-    const float kd = f32_from_f16(kb->d);
+        k_q80 + (uint64_t) row * kv8_key_bytes((uint64_t) head_dim)) + b;
     ushort4 ko;
-    ko.x = f16_from_f32((float) kb->qs[at + 0] * kd);
-    ko.y = f16_from_f32((float) kb->qs[at + 1] * kd);
-    ko.z = f16_from_f32((float) kb->qs[at + 2] * kd);
-    ko.w = f16_from_f32((float) kb->qs[at + 3] * kd);
+    ko.x = f16_from_f32(kv8_q8_value(*kb, at + 0));
+    ko.y = f16_from_f32(kv8_q8_value(*kb, at + 1));
+    ko.z = f16_from_f32(kv8_q8_value(*kb, at + 2));
+    ko.w = f16_from_f32(kv8_q8_value(*kb, at + 3));
 
     const block_q5_1_kv* vb = reinterpret_cast<const block_q5_1_kv*>(
-        v_q51 + (uint64_t) row * ((uint64_t) (head_dim / K8V5_BLOCK) * sizeof(block_q5_1_kv))) + b;
-    const float vd = f32_from_f16(vb->d), vm = f32_from_f16(vb->m);
-    uint32_t qh = 0;
-    for (int j = 0; j < 4; ++j) qh |= (uint32_t) vb->qh[j] << (8 * j);
+        v_q51 + (uint64_t) row * kv8_value_bytes((uint64_t) head_dim)) + b;
     ushort4 vo;
-    float out[4];
-    for (int j = 0; j < 4; ++j) {
-        const int e = at + j;
-        const int code = ((vb->qs[e & 15] >> (e < 16 ? 0 : 4)) & 15) | (int) ((qh >> e) & 1u) << 4;
-        out[j] = vd * (float) code + vm;
-    }
-    vo.x = f16_from_f32(out[0]); vo.y = f16_from_f32(out[1]);
-    vo.z = f16_from_f32(out[2]); vo.w = f16_from_f32(out[3]);
+    vo.x = f16_from_f32(kv8_q5_value(*vb, at + 0));
+    vo.y = f16_from_f32(kv8_q5_value(*vb, at + 1));
+    vo.z = f16_from_f32(kv8_q5_value(*vb, at + 2));
+    vo.w = f16_from_f32(kv8_q5_value(*vb, at + 3));
 
     reinterpret_cast<ushort4*>(k_scratch)[dst] = ko;
     reinterpret_cast<ushort4*>(v_scratch)[dst] = vo;
