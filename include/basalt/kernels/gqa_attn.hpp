@@ -15,6 +15,7 @@
 //                     summed in fp16 per 32-cell tile.  Online softmax and the output in fp32.
 #pragma once
 
+#include "basalt/kernels/kv_k8v5.cuh"
 #include "basalt/kernels/window_segs.hpp"
 
 #include <cstddef>
@@ -35,6 +36,8 @@ struct KvInt8 {
     uint16_t* ks = nullptr;
     uint16_t* vs = nullptr;
     bool fp4 = false;
+    /// K8V5 instead: `k`/`v` point at block_q8_0_kv / block_q5_1_kv rows (kv_k8v5.cuh), `ks`/`vs` null.
+    bool k8v5 = false;
 };
 /// Bytes of a run of `values` cache values' codes, and of their scales, in either quantized format.
 constexpr size_t kv_code_bytes(size_t values, bool fp4) { return fp4 ? values / 2 : values; }
@@ -78,12 +81,12 @@ void gqa_decode_attn_segs(const float* q, int n_head, int n_kv, const GqaSeg* se
                           int64_t max_cells, float* out, void* stream, const float* gate_q = nullptr,
                           uint16_t* gated16 = nullptr);
 /// gqa_decode_attn for a block drafter's rows: head width 128 or 256, row t at position pos0 + t sees positions
-/// [pos0 + t - window + 1, hi) (not causal), position p in cache cell p % cap. `block`: every row sees the first row's
-/// window, [pos0 - window + 1, hi) (a drafter whose block shares its anchor's window). `q8`: the int8 cache instead (its
-/// codes decoded to the fp16 the fp16 path reads; not NVFP4).
+/// [max(min_pos, pos0 + t - window + 1), hi) (not causal), position p in cache cell p % cap. `block`: every row sees the
+/// first row's window, [max(min_pos, pos0 - window + 1), hi) (a drafter whose block shares its anchor's window). `q8`: the
+/// int8 cache instead (its codes decoded to the fp16 the fp16 path reads; not NVFP4).
 void gqa_window_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, int n_head, int n_kv, int head_dim,
                      int64_t pos0, int T, int64_t hi, int64_t window, int64_t cap, float* scratch, int64_t scratch_cells,
-                     float* out, void* stream, bool block = false, KvInt8 q8 = {});
+                     float* out, void* stream, bool block = false, KvInt8 q8 = {}, int64_t min_pos = 0);
 struct GqaWindowSeg {
     const uint16_t* k_cache = nullptr;
     const uint16_t* v_cache = nullptr;
@@ -94,6 +97,7 @@ struct GqaWindowSeg {
     int64_t cap = 0;
     bool block = false;
     KvInt8 q8 = {};   ///< the int8 cache instead: every segment of a call int8 or none
+    int64_t min_pos = 0;
 };
 /// gqa_window_attn for up to kWindowSegsMax segments of any rows in one launch (segment k's rows after segment k - 1's in
 /// q and out), each row what its segment alone gives; `scratch` holds gqa_decode_scratch_floats(scratch_cells, the rows of
@@ -116,5 +120,9 @@ void gqa_prompt_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_
 /// The prompt chunk's form on an int8 cache: BF16 queries and BF16 output rows (the same arithmetic; the output rounded once).
 void gqa_prompt_attn_bf16(const uint16_t* q, int n_head, int n_kv, int64_t pos0, int64_t T, uint16_t* out, void* stream,
                           KvInt8 q8, float* split_scratch = nullptr, size_t split_floats = 0, KvFar far_kv = {});
+/// The normalized 256-point Hadamard transform of each row of a K8V5 attention output (rows of head_dim 256), applied
+/// once after attention: the values were stored rotated, so the mixed output is rotated back. Its own inverse.
+void kv8_rotate_rows(float* x, int64_t rows, void* stream);
+void kv8_rotate_rows(uint16_t* x, int64_t rows, void* stream);
 
 }  // namespace basalt::kernels

@@ -5,6 +5,7 @@
 #include "basalt/kernels/cpu/expert.hpp"
 #include "basalt/kernels/cpu/iq_avx512.hpp"
 #include "basalt/kernels/cpu/iq_avx2.hpp"
+#include "basalt/kernels/cpu/iq1_avx2.hpp"
 #include "basalt/kernels/cpu/kq_avx2.hpp"
 #include "basalt/kernels/cpu/nvfp4_avx512.hpp"
 #include "basalt/kernels/cpu/nvfp4_avx2.hpp"
@@ -70,6 +71,26 @@ void gu_rows_mixed(Rows rows, const NativeFmt& f, const uint8_t* blob, const voi
                     const float g = ff[t0 + t][r], u = ub[t][r - a];
                     ff[t0 + t][r] = (g / (1.f + std::exp(-g))) * u;
                 }
+        }
+    }
+}
+
+void gu_rows_iq1_256(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff,
+                     int r0, int r1) {
+    const SwiGlu glu = glu_of(f);
+    constexpr int kTile = 64, kTok = 8;
+    float ub[kTok][kTile];
+    for (int t0 = 0; t0 < nt; t0 += kTok) {
+        const int m = nt - t0 < kTok ? nt - t0 : kTok;
+        for (int a = r0; a < r1; a += kTile) {
+            const int b = a + kTile < r1 ? a + kTile : r1;
+            float* up[kTok];
+            for (int t = 0; t < m; ++t) up[t] = ub[t];
+            iq1_256_rows(f.gu_type, blob, f.gu_row, (int) f.n_embd, act + t0, m, ff + t0, a, b);
+            iq1_256_rows(f.up_type, blob + f.up_off + (size_t) a * f.up_row, f.up_row, (int) f.n_embd, act + t0, m, up,
+                         0, b - a);
+            for (int t = 0; t < m; ++t)
+                for (int r = a; r < b; ++r) ff[t0 + t][r] = swiglu(glu, ff[t0 + t][r], ub[t][r - a]);
         }
     }
 }
@@ -145,6 +166,18 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
         err = "native experts: cannot quantize an activation for this layer";
         return false;
     }
+    if (n_embd <= 0 || n_ff <= 0) {
+        err = "native experts: invalid expert geometry";
+        return false;
+    }
+    if (n_ff > kNativeMaxFF) {
+        err = "native experts: intermediate width larger than the pool's buffers";
+        return false;
+    }
+    if ((gu_type == GGML_TYPE_Q2_0 && n_embd > kActMaxWidth) || (d_type == GGML_TYPE_Q2_0 && n_ff > kActMaxWidth)) {
+        err = "native experts: Q2_0 row width larger than the pool's buffers";
+        return false;
+    }
     // an MXFP8 down reads whole 128-value blocks: its rows end in zero columns past n_ff
     const int64_t n_ffk = d_type == GGML_TYPE_MXFP8 ? (n_ff + 127) / 128 * 128 : n_ff;
     if (n_embd % ggml_blck_size((ggml_type) gu_type) || n_ffk % ggml_blck_size((ggml_type) d_type) ||
@@ -185,21 +218,29 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
     return true;
 }
 
-void native_quant_act(const NativeFmt& f, const float* x, void* dst) {
+namespace {
+
+void quantize_act(int act_type, const float* x, void* dst, int64_t n) {
     if constexpr (platform::kArm64) {   // every activation format through the NEON build's quantizer
-        traits(f.gu_act)->from_float(x, dst, f.n_embd);
+        traits(act_type)->from_float(x, dst, n);
         return;
     }
     static const bool avx512 = cpu_avx512_ok();
-    if (f.gu_act == GGML_TYPE_Q8_K) {   // ggml's reference quantizer is scalar
+    if (act_type == GGML_TYPE_Q8_K) {   // ggml's reference quantizer is scalar
         if (avx512) {
-            quantize_q8_K_avx512(x, dst, f.n_embd);
+            quantize_q8_K_avx512(x, dst, n);
             return;
         }
-        quantize_q8_K_avx2(x, dst, f.n_embd);   // the engine runs on AVX2 CPUs at least
+        quantize_q8_K_avx2(x, dst, n);   // the engine runs on AVX2 CPUs at least
         return;
     }
-    traits(f.gu_act)->from_float(x, dst, f.n_embd);
+    traits(act_type)->from_float(x, dst, n);
+}
+
+}  // namespace
+
+void native_quant_act(const NativeFmt& f, const float* x, void* dst) {
+    quantize_act(f.gu_act, x, dst, f.n_embd);
 }
 
 void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
@@ -207,10 +248,10 @@ void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
         thread_local std::vector<float> hk;
         hk.assign((size_t) f.n_ffk, 0.f);
         std::memcpy(hk.data(), h, (size_t) f.n_ff * sizeof(float));
-        traits(f.d_act)->from_float(hk.data(), dst, f.n_ffk);
+        quantize_act(f.d_act, hk.data(), dst, f.n_ffk);
         return;
     }
-    traits(f.d_act)->from_float(h, dst, f.n_ff);
+    quantize_act(f.d_act, h, dst, f.n_ff);
 }
 
 void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff,
@@ -235,6 +276,11 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
                 return;
             }
         }
+        if (!avx512 && avx2 && f.tail == 0 && nt >= 2 && iq1_256_supported(f.gu_type) &&
+            iq1_256_supported(f.up_type) && iq1_256_fits((int) f.n_embd)) {
+            gu_rows_iq1_256(f, blob, act, nt, ff, r0, r1);
+            return;
+        }
         gu_rows_ggml(f, blob, act, nt, ff, r0, r1, 1.f, 1.f);
         return;
     }
@@ -249,6 +295,10 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
             return;
         }
     }
+    if (!avx512 && avx2 && f.tail == 0 && nt >= 2 && iq1_256_supported(f.gu_type) && iq1_256_fits((int) f.n_embd)) {
+        gu_rows_iq1_256(f, blob, act, nt, ff, r0, r1);
+        return;
+    }
     if (f.gu_type == GGML_TYPE_MXFP8 && f.up_type == GGML_TYPE_MXFP8 && f.n_ff <= kNativeMaxFF) {
         mx8_gu_rows(f, blob, act, nt, ff, r0, r1);
         return;
@@ -260,11 +310,13 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
         std::memcpy(&su, blob + f.bytes - f.tail + 4, 4);
     }
     // IQ1_S on AVX-512: bitwise equal per token to the ggml dot, the SwiGLU limit included.
-    if (avx512 && !soft && f.gu_type == GGML_TYPE_IQ1_S && iq1s_512_fits(n)) {
+    if (avx512 && !soft && !f.gelu && f.gu_type == GGML_TYPE_IQ1_S && iq1s_512_fits(n)) {
         iq1s_512_gu_rows(blob, f.gu_row, f.up_off, n, sg, su, f.tail != 0, f.swiglu_limit, act, nt, ff, r0, r1);
         return;
     }
-    if (avx512 && !soft && f.swiglu_limit > 0.f && iq_exact_512_supported(f.gu_type) && iq1s_512_fits(n)) {
+    const bool exact_gu_nt =
+        nt >= 2 || f.gu_type == GGML_TYPE_IQ1_M || f.gu_type == GGML_TYPE_IQ2_XXS || f.gu_type == GGML_TYPE_IQ2_XS;
+    if (avx512 && !soft && iq_exact_512_supported(f.gu_type) && exact_gu_nt && iq1s_512_fits(n)) {
         iq_exact_512_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, n, sg, su, f.tail != 0, f.swiglu_limit, act, nt, ff, r0, r1);
         return;
     }
@@ -313,6 +365,10 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
     float sd = 1.f;
     if (f.tail) std::memcpy(&sd, blob + f.bytes - f.tail + 8, 4);
     static const bool avx512 = cpu_avx512_ok();
+    if (!avx512 && cpu_avx2_ok() && !f.tail && nt >= 2 && iq1_256_supported(f.d_type) && iq1_256_fits(n)) {
+        iq1_256_rows(f.d_type, blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
+        return;
+    }
     if (avx512 && f.d_type == GGML_TYPE_NVFP4 && nvfp4_512_fits((int) f.n_embd, (int) f.n_ff)) {
         nvfp4_512_down_rows(blob + f.down_off, f.d_row, n, sd, hq, nt, out, r0, r1);
         return;
@@ -333,8 +389,15 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
         iq1s_512_rows(blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
         return;
     }
-    if (avx512 && f.swiglu_limit > 0.f && !f.tail && iq_exact_512_supported(f.d_type) && iq1s_512_fits(n)) {
+    // IQ1_M wins at nt == 1 (IQ1_S already took iq1s_512_rows above); the IQ2/IQ3 multi-token kernels only pay off
+    // once weight decode is amortized across two or more tokens.
+    if (avx512 && !f.tail && iq_exact_512_supported(f.d_type) && (f.d_type == GGML_TYPE_IQ1_M || nt >= 2) &&
+        iq1s_512_fits(n)) {
         iq_exact_512_rows(f.d_type, blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
+        return;
+    }
+    if (!avx512 && cpu_avx2_ok() && !f.tail && nt >= 2 && iq256_supported(f.d_type) && n > 0 && n % 256 == 0) {
+        iq_exact_256_rows(f.d_type, blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
         return;
     }
     for (int r = r0; r < r1; ++r) {

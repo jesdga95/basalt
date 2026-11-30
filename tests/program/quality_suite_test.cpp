@@ -203,17 +203,23 @@ void test_fixture_and_scoring(const std::string& tmpdir) {
         CHECK(sum.kld_naive_se > 0.0);
     }
 
-    // 3. Missing reference id falls back to row min_lp and increments missing_ref_ids()
+    // 3. A target below the test top-K has its own log-probability; other missing ids use min_lp.
     {
         Scorer sc(ref);
         std::vector<ParsedRow> r0;
         const char* txt =
-            "0 10 0 0 10:-0.5 99:-5.0\n"
-            "1 11 0 0 10:-0.5 11:-1.2\n"
-            "2 12 0 0 10:-0.5 11:-1.2\n";
+            "0 10 -4.605170 0 99:-0.916291 11:-1.049822\n"
+            "1 11 -1.049822 0 99:-0.916291 11:-1.049822\n"
+            "2 12 -4.605170 0 99:-0.916291 11:-1.049822\n";
         CHECK(parse_basalt_rows(txt, std::strlen(txt), r0, err));
         CHECK(sc.add_conversation(0, r0, err));
-        CHECK(sc.missing_ref_ids() == 1);
+        CHECK(sc.missing_ref_ids() == 3);
+        const auto& scored = sc.scored_rows();
+        CHECK_NEAR(scored[0].kld, exact_kld(0.6, 0.3, 0.1, 0.01, 0.35, 0.64), 1e-6);
+        CHECK_NEAR(scored[0].nllq, -std::log(0.01), 1e-6);
+        CHECK_NEAR(scored[0].same, 0.0, 1e-9);
+        CHECK_NEAR(scored[2].dp, 0.35 - 0.6, 1e-6);
+        CHECK(!scored[2].has_target);
     }
 
     // 4. F16 tensor loading

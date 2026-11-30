@@ -30,6 +30,7 @@ namespace basalt::core {
 struct ConversationKv;
 struct Json;
 class LoadPlan;
+class ModelFile;
 }
 namespace basalt::program {
 struct CommonOptions;
@@ -111,6 +112,7 @@ struct LoadRequest {
     int64_t kv_resident = 0;          ///< --kv-resident: K/V cells per attention layer kept in VRAM (0: all)
     bool kv_pool = true;              ///< --kv-pool: a model with a KV pool backs every session's cells from it (false: each its own, fixed)
     int diag_rows = 0;                ///< diagnostic: rows of one forward call of a prompt (0: the model's own chunk)
+    bool diag_mtp_drafter = false;    ///< diagnostic: a dense pack's MTP layer drafts even where it also has a block drafter
 };
 
 struct DecodeRequest {
@@ -155,6 +157,8 @@ public:
     virtual ~ModelSession() = default;
     virtual Result decode_window(const DecodeRequest& r) = 0;
     virtual Result prefill_chunk(const PrefillRequest& r) = 0;
+    /// A synchronized text chunk after which other sessions can decode; 0 keeps the whole read exclusive.
+    virtual int prefill_window_rows() const { return 0; }
     /// The rows a decode_batch call holds in all; 0: this model's sessions do not batch their windows.
     virtual int batch_rows() const { return 0; }
     /// The windows reqs[0..n) of the distinct sessions[0..n) (sessions of one model, this one among them) as one batch, the
@@ -414,8 +418,12 @@ public:
     };
     virtual PreTokenizer pretokenizer() const = 0;
     virtual program::grammar::ToolForm tool_form() const = 0;
+    /// Pack-aware tool form (for models whose special tags carry a pack-specific suffix); defaults to tool_form().
+    virtual program::grammar::ToolForm tool_form(const core::ModelFile& /*file*/) const { return tool_form(); }
     /// Where the model's reply holds its thinking, for the grammar guard (the default: a <think> block).
     virtual program::grammar::ReplyForm reply_form() const { return {}; }
+    /// Pack-aware reply form; defaults to reply_form().
+    virtual program::grammar::ReplyForm reply_form(const core::ModelFile& /*file*/) const { return reply_form(); }
     /// The options object of this model: the common flags and its own.
     virtual std::unique_ptr<program::CommonOptions> make_options() const;
     /// Takes a flag outside the common set; false when this model has no such flag. `code`: an exit code for a bad value.

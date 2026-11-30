@@ -4,6 +4,7 @@
 #include "basalt/kernels/expert_plan.cuh"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/inkling2/kernels.hpp"
+#include "prep.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -300,9 +301,13 @@ __global__ void __launch_bounds__(kThreads) attn_prepare_kernel(AttnPrep a) {
         const float f = which == 0 ? fminf(a.qk_clip / (sqrtf(ss) + 1e-6f), 1.f) : rsqrtf(ss / (float) kHeadDim + a.eps);
         float scale[2] = {};
         const int64_t cell = p % a.cap;
-        const size_t row_bytes = a.fp8 ? kHeadDim : a.int8 ? kKvInt8RowBytes : 2 * kHeadDim;
+        const size_t row_bytes = (size_t) kv_cache_row_bytes(a.fp8, a.int8, a.nvfp4);
         void* cache = which ? a.v_cache : a.k_cache;
-        if (a.int8) {
+        if (a.nvfp4) {
+            float val[4] = {val0, val1, val2, val3};
+            void* row = static_cast<uint8_t*>(cache) + ((size_t) cell * kKvHeads + w) * row_bytes;
+            prep::store_kv_nvfp4(row, val, f, which == 0, lane);
+        } else if (a.int8) {
             float val[4] = {val0, val1, val2, val3};
             int8_scales(val, f, lane, scale);
             void* row = static_cast<uint8_t*>(cache) + ((size_t) cell * kKvHeads + w) * row_bytes;
@@ -325,8 +330,10 @@ __global__ void __launch_bounds__(kThreads) attn_prepare_kernel(AttnPrep a) {
         ss = fmaf(q3, q3, ss);
         ss = warp_sum(ss);
         const float f = fminf(a.qk_clip / (sqrtf(ss) + 1e-6f), 1.f) * tau;
+        float qf[4] = {__fmul_rn(q0, f), __fmul_rn(q1, f), __fmul_rn(q2, f), __fmul_rn(q3, f)};
+        if (a.nvfp4) prep::hadamard128_warp(qf, lane);
         *reinterpret_cast<float4*>(a.q + ((size_t) r * kHeads + h) * kHeadDim + i) =
-            make_float4(q0 * f, q1 * f, q2 * f, q3 * f);
+            make_float4(qf[0], qf[1], qf[2], qf[3]);
         // the relative state: 16 values, lanes 0..15
         const float rv = lane < kRel ? yq[kOffR + h * kRel + lane] * a.r_scale[h * kRel + lane] : 0.f;
         const float rs = warp_sum(rv * rv);
@@ -693,6 +700,24 @@ void moe_cpu_merge(const int32_t* ids, int rows, int k, const unsigned long long
     check("moe_cpu_merge");
 }
 
+// Every 16 bytes of [p, p + bytes) read once through L2 (not L1), so the range has passed through L2 when the kernel ends;
+// later traffic can still evict it. The loads fold into one word per thread, stored (atomically, so any number of threads
+// may) only when it equals a fixed constant, so they are kept.
+__global__ void __launch_bounds__(256) l2_fill_kernel(const uint4* __restrict__ p, uint64_t n, uint32_t* __restrict__ sink) {
+    uint32_t acc = 0;
+    for (uint64_t i = (uint64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (uint64_t) gridDim.x * blockDim.x) {
+        const uint4 w = __ldcg(p + i);
+        acc ^= w.x ^ w.y ^ w.z ^ w.w;
+    }
+    if (acc == 0x9e3779b9u) atomicExch(sink, acc);
+}
+
+void l2_fill(const void* p, uint64_t bytes, int blocks, uint32_t* sink, void* stream) {
+    if (bytes == 0 || bytes % 16 || blocks <= 0) throw std::runtime_error("inkling2 l2_fill: bytes or blocks");
+    l2_fill_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>((const uint4*) p, bytes / 16, sink);
+    check("l2_fill");
+}
+
 void expert_read_ahead(const unsigned long long* blobs, const int32_t* n, uint64_t bytes, void* stream) {
     if (bytes == 0 || bytes % 16) throw std::runtime_error("inkling2 expert_read_ahead: bytes");
     expert_read_ahead_kernel<<<kAheadBlocks, 32, 0, (cudaStream_t) stream>>>(blobs, n, bytes);
@@ -731,8 +756,10 @@ router_select_plan_kernel(const float* __restrict__ logits, const float* __restr
     bk::pdl_wait();
     bk::pdl_launch_dependents();
 
-    const float sc = 1.f / (1.f + expf(-logits[e]));
-    const float b = sc + my_bias;
+    const float sc_raw = 1.f / (1.f + expf(-logits[e]));
+    const float sc = isnan(sc_raw) ? 0.f : sc_raw;
+    const float b_raw = sc_raw + my_bias;
+    const float b = isnan(b_raw) ? -INFINITY : b_raw;
     sb[e] = b;
     __syncthreads();
 
@@ -840,16 +867,20 @@ router_select_plan_multi_kernel(const float* __restrict__ logits, const float* _
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const float lg = rl[lane + 32 * j];
-            sc[j] = 1.f / (1.f + expf(-lg));
-            b[j] = sc[j] + bias_reg[j];
+            const float sc_raw = 1.f / (1.f + expf(-lg));
+            sc[j] = isnan(sc_raw) ? 0.f : sc_raw;
+            const float bj = sc_raw + bias_reg[j];
+            b[j] = isnan(bj) ? -INFINITY : bj;
         }
         int sel_id = 0;
         float sel_s = 0.f;
+        unsigned taken = 0;
         for (int rank = 0; rank < k; ++rank) {
-            float bv = b[0], bs = sc[0];
-            int bi = lane;
+            float bv = -INFINITY, bs = 0.f;
+            int bi = NE;
 #pragma unroll
-            for (int j = 1; j < 4; ++j) {
+            for (int j = 0; j < 4; ++j) {
+                if ((taken >> j) & 1u) continue;
                 const int idx = lane + 32 * j;
                 if (b[j] > bv || (b[j] == bv && idx < bi)) {
                     bv = b[j];
@@ -874,7 +905,7 @@ router_select_plan_multi_kernel(const float* __restrict__ logits, const float* _
             }
 #pragma unroll
             for (int j = 0; j < 4; ++j)
-                if (bi == lane + 32 * j) b[j] = -INFINITY;
+                if (bi == lane + 32 * j) taken |= 1u << j;
         }
         float sum = 0.f;
         for (int rank = 0; rank < k; ++rank) sum += __shfl_sync(0xffffffffu, sel_s, rank);
@@ -970,7 +1001,7 @@ void moe_combine(const float* out, const float* w, int rows, int k, float* y, vo
 }
 
 void softcap(float* x, int rows, int n, int64_t ld, float cap, void* stream) {
-    if (rows <= 0 || n <= 0) return;
+    if (rows <= 0 || n <= 0 || cap <= 0.f) return;
     bk::launch_pdl(softcap_kernel, dim3(256, (unsigned) rows), dim3(256), 0, (cudaStream_t) stream, x, n, ld, cap);
     check("softcap");
 }

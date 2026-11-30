@@ -63,6 +63,8 @@ class Router:
         self.running = 0                                # granted requests that have not left
         self.swap = None                                # the swap under way: {"from", "to", "phase", "since"}
         self._unloading = None                          # active service being unloaded; holds new turns and swaps
+        self._sleep_control = False                     # reject arrivals during an external ownership transition
+        self.external_sleep = None                      # the service externally parked; no automatic turns until wake
         self.swaps = 0                                  # swaps done since start
         self.errors: dict[int, str] = {}                # id(service) -> its last load's failure, until one succeeds
         self.stopping = False
@@ -85,9 +87,9 @@ class Router:
         return None
 
     def shown(self):
-        """The service the status routes describe: the swap's target, else the loaded model, else the first."""
+        """The status routes show a swap target, an externally held model, the current model, or the first."""
         with self.cv:
-            target = self.swap["svc"] if self.swap else self.current
+            target = self.swap["svc"] if self.swap else self.external_sleep or self.current
         return target or self.front
 
     def models(self) -> list[dict]:
@@ -113,13 +115,13 @@ class Router:
             return {"from": s["from"], "to": s["svc"].model, "phase": s["phase"],
                     "elapsed_s": round(time.time() - s["since"], 1), "waiting": len(self.queue)}
 
-    def metrics(self, svc, include_slots: bool = False) -> dict:
-        """GET /metrics for `svc`, with the requests waiting for any model's turn and every model's row."""
+    def metrics(self, svc, include_slots: bool = False, *, model_queue: bool = False) -> dict:
+        """Include the router queue for the console or only this model's turns for its Prometheus series."""
         m = svc.metrics(include_slots=True) if include_slots else svc.metrics()
         now = time.time()
         with self.cv:
             waiting = [{"api": None, "model": t.svc.model, "prompt_tokens": None, "waited_s": round(now - t.at, 1)}
-                       for t in self.queue if t.holds]
+                       for t in self.queue if t.holds and (not model_queue or t.svc is svc)]
         m["live"]["queued"] += len(waiting)
         m["live"]["queue"] = m["live"]["queue"] + waiting
         return {**m, "models": self.models(), "swap": self.swap_status()}
@@ -130,6 +132,8 @@ class Router:
         with self.cv:
             if self.stopping:
                 turn.state, turn.error = FAILED, EngineDied("the server is stopping")
+            elif self.external_sleep is not None or self._sleep_control:
+                turn.state, turn.error = FAILED, GpuBusy("GPU control is held; POST /wake before using the model")
             elif self.current is svc and not self.swap and not self._unloading and not self.queue:
                 turn.state = GRANTED
                 self.running += 1
@@ -142,6 +146,8 @@ class Router:
     def preload(self, svc) -> None:
         """Load `svc` through the queue, with no request behind it."""
         with self.cv:
+            if self.external_sleep is not None or self._sleep_control:
+                raise GpuBusy("GPU control is held; POST /wake before loading a model")
             self.queue.append(Turn(svc, holds=False))
             self._start_worker()
             self.cv.notify_all()
@@ -175,6 +181,13 @@ class Router:
             self.cv.notify_all()
         for svc in self.services:
             svc.stop()
+        with self.cv:
+            self.cv.wait_for(lambda: not self._sleep_control)
+        for svc in self.services:
+            if svc.external_sleep:
+                with svc.fifo:
+                    if getattr(svc.engine, "asleep", False) is True:
+                        svc.engine.discard()
         if self.cache is not None:                      # the loaded model ends first: a parked one gets its VRAM back to exit
             with self.park_lock:
                 parked = self.cache.keys()
@@ -183,6 +196,36 @@ class Router:
                 if close is not None:
                     close()
         self.stop_telemetry()
+
+    def sleep_control(self, wake: bool = False) -> str:
+        """An external owner takes or returns the GPU between turns; no swap or request may overlap."""
+        with self.cv:
+            if self.stopping or self.swap or self._unloading or self.running or self.queue:
+                return "busy"
+            if self.multi and self.external_sleep is None and self.current is None:
+                return "not loaded"
+            svc = self.external_sleep or self.current or self.front
+            self._sleep_control = True
+            self._unloading = svc
+        try:
+            if wake:
+                result = svc.wake()
+            else:
+                result = svc.sleep(external=True)
+            with self.cv:
+                if result == "asleep":
+                    self.external_sleep = svc
+                elif result == "awake":
+                    self.external_sleep = None
+                    self.current = svc
+            return result
+        finally:
+            with self.cv:
+                if svc.external_sleep:
+                    self.external_sleep = svc
+                self._sleep_control = False
+                self._unloading = None
+                self.cv.notify_all()
 
     def unload(self, svc, idle_for: float | None = None) -> str:
         """Unload `svc`: evict a parked model without waking it; else stop its engine and clear `current`."""

@@ -15,6 +15,7 @@ from serve.engine.errors import EngineDied, EngineError, EngineSilent, EngineSta
 from serve.engine.console import engine_facts, hardware_view
 from serve.engine.mock import Engine
 from serve.api.grammar import GPROMPT_KEY, REQUEST_KEY as GRAMMAR_KEY
+from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY
 from serve.frontend import ChatTemplate, Event, effort_kwargs, images_of, mark_think_literals, media_of, unmark_think_literals
 from serve.util import vram
 from serve.util.logbuf import LogBuffer
@@ -25,6 +26,7 @@ from serve.util.text import Detokenizer, StopMatcher, control_literals, stop_str
 from serve.engine.image_source import USAGE as IMAGE_USAGE, VIDEO as VIDEO_KIND, ImageRefused, ImageSources
 from serve.engine.vision import IMAGE_WAITING_BYTES, VIDEO_MAX_TOKENS, VIDEO_REQUEST_BYTES, Vision
 from serve.api.grammar import grammar_spec, unenforced
+from serve.config import more_samplers_on
 from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, Channels as LogprobChannels, entry as logprob_entry
 from serve.config import GRAMMAR_DEFAULT
 from serve.monitor import Monitor
@@ -54,6 +56,7 @@ EFFORT_TEXT = {"low": "Reasoning effort is set to low. Keep your thinking brief 
                          "elaboration."}
 # the Qwen dialect's closer of thinking; other dialects carry their own
 REASONING_CLOSE = "\n</think>\n\n"
+REASONING_WRAP_UP = "\n\nI have thought about this long enough; time to give my answer.\n</think>\n\n"
 # Automatic answer room: thinking leaves the answer max(512, cap // 4) tokens, at most half the cap; a cap below
 # ANSWER_ROOM_MIN_CAP is too small to split and is left as it is.
 ANSWER_ROOM_MIN_CAP = 32
@@ -80,6 +83,7 @@ class Service:
     loading = booting = False                      # a load or wake runs; the start-up load runs
     load_kind = "weights"                               # what the running load is: "weights" or "wake"
     on_loaded = None                                    # called after each weights load or wake this service ran
+    external_sleep = False                              # only an explicit wake may take the GPU back
     boot_error = None                                   # the start-up load's failure, for the requests queued behind it
     start_tries = None                                  # tries of a load other than the start-up's (None: the engine's)
 
@@ -105,7 +109,8 @@ class Service:
     def __init__(self, engine: Engine, tokenizer, template: ChatTemplate, model_name: str = "basalt",
                  vision: Vision | None = None, sampling_defaults: dict | None = None,
                  fit_max_tokens: bool = False, grammar: bool = GRAMMAR_DEFAULT, grammar_engine: bool = True,
-                 dialect: Dialect | None = None, video_max_tokens: int = VIDEO_MAX_TOKENS):
+                 dialect: Dialect | None = None, video_max_tokens: int = VIDEO_MAX_TOKENS,
+                 more_samplers: bool = False, gbnf_grammar: bool = False):
         self.engine, self.tok, self.template, self.model, self.vision = engine, tokenizer, template, model_name, vision
         self.dialect = dialect or dialect_for(None)      # how this model's prompts and replies are written
         self.literals = self.dialect.literal_tags(control_literals(tokenizer))   # control texts that stay text inside a message
@@ -113,6 +118,9 @@ class Service:
         self.video_max_tokens = video_max_tokens      # one video's merged tokens over all its groups
         self.grammar = grammar                        # the `grammar` option: every tool or JSON request gets one
         self.grammar_engine = grammar_engine          # the engine understands the request key
+        self.more_samplers = more_samplers            # --more-samplers on: requests may set the MORE_SAMPLERS keys
+        # a request's own grammar needs --gbnf-grammar on and an engine started with --grammar
+        self.gbnf_grammar = bool(gbnf_grammar and grammar_engine)
         self.sampling_defaults = dict(sampling_defaults or {})   # the model file's sampling defaults
         self.fifo = threading.Lock()
         self.vram_cv = threading.Condition()            # guards the queued resize; new requests wait while one is queued
@@ -323,6 +331,8 @@ class Service:
 
     def ensure_loaded(self):
         """Start the engine if it is not running, after the before_load hook and VRAM check. Caller holds fifo."""
+        if self.external_sleep:
+            raise GpuBusy("the model was put to sleep externally; POST /wake before using it")
         if self.boot_error is not None:
             raise EngineStartError(str(self.boot_error), self.boot_error.log)
         if self.loaded() and not self._vision_down() and getattr(self.engine, "asleep", False) is not True:
@@ -546,6 +556,12 @@ class Service:
             why = f"{e}: {note}" if note else str(e)
         print(f"[server] warning: {why} (the next request restarts it{', log ' + log if log else ''})", flush=True)
 
+    def require_more_samplers(self, req: dict) -> None:
+        """A sampler --more-samplers did not turn on is refused rather than served without it."""
+        on = more_samplers_on(req)
+        if on and not self.more_samplers:
+            raise ValueError(", ".join(on) + ": start the server with --more-samplers on")
+
     def require_grammar(self, response_format) -> None:
         """A JSON response format the engine would not enforce is refused rather than silently served as free text."""
         if unenforced(self.grammar, response_format):
@@ -562,7 +578,7 @@ class Service:
         """Start the engine if unloaded (POST /load and every generation request); may raise GpuBusy."""
         # keeps the idle thread from unloading before this request starts
         self.last_request_at = time.time()
-        if self.loaded() and not self._vision_down() and getattr(self.engine, "asleep", False) is not True:
+        if not self.external_sleep and self.loaded() and not self._vision_down() and getattr(self.engine, "asleep", False) is not True:
             return
         with self.fifo:
             self.ensure_loaded()
@@ -667,9 +683,9 @@ class Service:
     sleep_refused_at = None                              # the request an idle sleep was last refused after
     SLEEP_RAM_MARGIN_MIB = 8192                          # RAM left free once the GPU state is in host memory
 
-    def sleep(self, idle_for: float | None = None, fits=None) -> str:
+    def sleep(self, idle_for: float | None = None, fits=None, external: bool = False) -> str:
         """Put the engine to sleep between requests: its VRAM released, its process and RAM state kept, the next
-        request wakes it. `fits()` replaces the RAM check (it says why the state may not be held, None if it may).
+        request wakes it unless `external` holds it until POST /wake. `fits()` replaces the RAM check (it says why the state may not be held, None if it may).
         "asleep", "not loaded", "busy", "no ram" or "unsupported"."""
         if not hasattr(self.engine, "sleep") or not self.engine.can_sleep():
             return "unsupported"
@@ -685,6 +701,10 @@ class Service:
             if not self.engine.alive():
                 return "not loaded"
             if getattr(self.engine, "asleep", False) is True:
+                if external:
+                    self.external_sleep = True
+                    if self.vision is not None and hasattr(self.vision, "unload"):
+                        self.vision.unload()
                 return "asleep"
             with self.status_lock:
                 if self.live_reqs or self.status.get("busy") or self.status.get("queued"):
@@ -702,12 +722,33 @@ class Service:
                     self.sleep_refused_at = self.last_request_at or self.started_at
                 print(f"[server] warning: the model stays awake ({e})", flush=True)
                 return "no ram" if "RAM" in str(e) else "unsupported"
+            if external:
+                self.external_sleep = True
+                if self.vision is not None and hasattr(self.vision, "unload"):
+                    self.vision.unload()
+            next_action = "POST /wake reclaims it" if external else "the next request wakes it"
             print(f"[server] model asleep{f' after {idle_for:.0f} s idle' if idle_for else ''} in {time.time() - t:.1f} s: "
-                  "its VRAM is free, the next request wakes it", flush=True)
+                  f"its VRAM is free, {next_action}", flush=True)
             return "asleep"
         finally:
             if ctl is not None:
                 ctl.release()
+            self.fifo.release()
+
+    def wake(self) -> str:
+        """Explicitly reclaim the GPU. A failed wake leaves automatic loads blocked."""
+        if self.stopping.is_set() or not self.fifo.acquire(blocking=False):
+            return "busy"
+        held = self.external_sleep
+        try:
+            self.external_sleep = False
+            self.ensure_loaded()
+            self.last_request_at = time.time()
+            return "awake"
+        except Exception:
+            self.external_sleep = held
+            raise
+        finally:
             self.fifo.release()
 
     def _sleep_fits(self) -> str | None:
@@ -778,7 +819,10 @@ class Service:
                     return "busy"
             if idle_for is not None and time.time() - (self.last_request_at or self.started_at) < idle_for:
                 return "busy"
-            self.engine.unload()                        # a sleeping engine is resumed (or killed) by its close()
+            if self.external_sleep and getattr(self.engine, "asleep", False) is True:
+                self.engine.discard()                    # its VRAM may now belong to another process
+            else:
+                self.engine.unload()
             if self.vision is not None and hasattr(self.vision, "unload"):
                 self.vision.unload()
             print(f"[server] model unloaded{f' after {idle_for:.0f} s idle' if idle_for else ''}, the next request loads it", flush=True)
@@ -1061,7 +1105,8 @@ class Service:
         return {
             "service": "basalt", "model": self.model,
             "loaded": self.loaded(), "loading": self.loading, "load": self.load_progress(), "asleep": getattr(self.engine, "asleep", False) is True,
-            "auto_load": hasattr(self.engine, "restart"),
+            "auto_load": hasattr(self.engine, "restart") and not self.external_sleep,
+            "external_sleep": self.external_sleep,
             "structured_output": {"formats": ["json_object", "json_schema"], "method": "grammar",
                                   "constrained_decoding": bool(self.grammar_engine), "stream_buffered": False},
             "engine": (getattr(self.engine, "info", {}) or {}).get("version"),
@@ -1670,6 +1715,14 @@ class Service:
                                         cap = ids.max_new
                                         if thinking and budget_ready:   # a budget set from the cap the engine cut
                                             budget, budget_ready = budget_asked, False
+                                    # When pass 1 was capped by the thinking budget (cap < room), ids.max_new came back
+                                    # unclipped and max_new stayed at ctx - CTX_SLACK; lower it to the actual room left
+                                    # after ids.n so a wrap-up continuation pass does not overflow the context (#595).
+                                    if ids.clip:
+                                        ctx_now = self.engine.max_context or getattr(self.engine, "known_ctx", 0)
+                                        room = ctx_now - CTX_SLACK - ids.n
+                                        if room >= 1:
+                                            max_new = min(max_new, n_pass0 + room)
                                 if thinking and not budget_ready and (not isinstance(ids, PromptText) or ids.n is not None):
                                     budget = self.answer_budget(budget_req, max_new, budget)
                                     budget_ready = True
@@ -1852,7 +1905,8 @@ class Service:
                                 close_n = len(close_ids)
                                 extra = close_ids + self.tok.encode(force, parse_special=True)
                             else:
-                                extra = self.tok.encode(self.dialect.reasoning_close + (force or ""), parse_special=True)
+                                extra = self.tok.encode(self.dialect.reasoning_close + (force or self.dialect.answer_lead),
+                                                        parse_special=True)
                             force = None
                             if max_new - n - len(extra) < 1:
                                 finish = "stop"
@@ -1860,12 +1914,16 @@ class Service:
                             print("[server] the model ended while thinking, closing it for an answer", flush=True)
                         elif wrap:
                             budget = None
-                            if self.dialect.thinks_in_blocks and force:
-                                close_ids = self.tok.encode(self.dialect.reasoning_close, parse_special=True)
-                                close_n = len(close_ids)
-                                extra = close_ids + self.tok.encode(force, parse_special=True)
-                            else:
-                                extra = self.tok.encode(self.dialect.reasoning_close + (force or ""), parse_special=True)
+                            close = self.dialect.reasoning_close if looped or asked else \
+                                (self.dialect.reasoning_wrap_up or self.dialect.reasoning_close)
+                            def closing(text):
+                                if self.dialect.thinks_in_blocks and force:
+                                    ids = self.tok.encode(text, parse_special=True)
+                                    return ids, len(ids), ids + self.tok.encode(force, parse_special=True)
+                                return [], 0, self.tok.encode(text + (force or self.dialect.answer_lead), parse_special=True)
+                            close_ids, close_n, extra = closing(close)
+                            if close != self.dialect.reasoning_close and max_new - n - len(extra) < 1:
+                                close_ids, close_n, extra = closing(self.dialect.reasoning_close)   # the wrap-up must not cost the answer
                             force = None
                             if max_new - n - len(extra) < 1:
                                 break                   # no room to answer: "length"
@@ -1904,6 +1962,19 @@ class Service:
                             self._note(n, evs, st, rate)
                             for ev in evs:
                                 yield "event", ev
+                        # After a forced close the answer block is open, but the model can still write the thinking
+                        # header itself and refill the whole window with thought (issue #588).  Ban it for the rest of
+                        # the turn.  Not for a batched engine (one bias map serves every slot of the batch) and not
+                        # for an engine that reports a context without logit_bias (an older engine ignores it).
+                        if (ended_thinking or wrap) and self.dialect.reasoning_ban and not getattr(self.engine, "batch", 0):
+                            einfo = getattr(self.engine, "info", None)
+                            if not (isinstance(einfo, dict) and "context" in einfo and not einfo.get("logit_bias")):
+                                ban_ids = self.tok.encode(self.dialect.reasoning_ban, parse_special=True)
+                                if ban_ids:
+                                    bias = dict(sampling.get(BIAS_KEY) or {})
+                                    for tid in ban_ids:
+                                        bias[tid] = -100.0
+                                    sampling = {**sampling, BIAS_KEY: bias}
                         if live is not None:
                             live.state = "thinking" if (
                                 parser.state == "reasoning"
@@ -2037,6 +2108,268 @@ class Service:
         if stops is not None and stops.hit is not None:
             done["stop_sequence"] = stops.hit
         yield "done", done
+
+
+    def run_raw(self, text, max_new, sampling, cancel, session=None, live=None) -> Iterator[tuple[str, object]]:
+        """The raw-completion path (/v1/completions, /api/v1/generate): `text` is the model's prompt as sent -
+        no template, no thinking, no tool parsing; what the model writes is what the client gets.  Yields
+        ("piece", str) per decoded piece, ("ping", None) as heartbeat, ("done", {...}) last (finish,
+        completion_tokens, prompt_tokens, reused, timings).  `text` may be a PromptText (the engine tokenizes)
+        or a list of ids.  The server's sampling defaults fill the fields the request leaves out, as on the chat path."""
+        if self.sampling_defaults:
+            sampling = {**self.sampling_defaults, **{k: v for k, v in (sampling or {}).items() if v is not None}}
+        par = bool(getattr(self.engine, "batch", 0))
+        st = {} if par else self.status
+        rate = collections.deque(maxlen=RATE_SAMPLES) if par else self.rate
+        wait_key = object()
+        ids = text
+        detok, n, finish = Detokenizer(self.tok), 0, "length"
+        stop_list = stop_strings(sampling)
+        stops = StopMatcher(stop_list) if stop_list else None
+        timings, before, reused0, prompt_ms0 = None, None, None, None
+        engine_last0 = getattr(self.engine, "last", None)
+        counted_last = engine_last0
+        path = getattr(self.request_ctx, "path", None) or "/v1/completions"
+        emb = getattr(self.embeddings, "path", None)
+        with self.status_lock:
+            self.status["queued"] += 1
+            if not par:
+                self.waiting[id(wait_key)] = {"api": "completions", "model": self.model,
+                                              "prompt_tokens": len(ids), "started": time.time()}
+        try:
+            try:
+                open_gate = yield from self._vram_gate(cancel)
+            except BaseException:
+                with self.status_lock:
+                    self.status["queued"] -= 1
+                    self.waiting.pop(id(wait_key), None)
+                raise
+            if not open_gate:
+                with self.status_lock:
+                    self.status["queued"] -= 1
+                    self.waiting.pop(id(wait_key), None)
+                yield "done", {"finish": "cancel", "completion_tokens": 0, "reused": 0, "timings": None,
+                               "prompt_tokens": len(ids)}
+                return
+            turn = contextlib.ExitStack()
+            if not par:
+                got = False
+                try:
+                    while not got:
+                        got = self.fifo.acquire(timeout=QUEUE_BEAT_S)
+                        if got:
+                            turn.callback(self.fifo.release)
+                        elif cancel.is_set():
+                            break
+                        else:
+                            yield "ping", None
+                except BaseException:
+                    with self.status_lock:
+                        self.status["queued"] -= 1
+                        self.waiting.pop(id(wait_key), None)
+                    raise
+                if not got:
+                    with self.status_lock:
+                        self.status["queued"] -= 1
+                        self.waiting.pop(id(wait_key), None)
+                    yield "done", {"finish": "cancel", "completion_tokens": 0, "reused": 0, "timings": None,
+                                   "prompt_tokens": len(ids)}
+                    return
+            with turn:
+                try:
+                    with self.status_lock:
+                        self.status["queued"] -= 1
+                        self.waiting.pop(id(wait_key), None)
+                    with (self.fifo if par else contextlib.nullcontext()):
+                        self.ensure_loaded()
+                    with self.status_lock:
+                        st.update(busy=True, phase="reading the prompt", prompt_tokens=len(ids), generated=0,
+                                  started=time.time(), first_token=None, tool=None, tail="", max_tokens=max_new,
+                                  slot=None, reused=None, thread=threading.get_ident(), api="completions",
+                                  model=self.model)
+                        if par:
+                            self.live_reqs[id(st)] = (st, rate)
+                            self.status.update(st)
+                        self.last_request_at = time.time()
+                        rate.clear()
+                    before = getattr(self.engine, "last", None)
+                    if live is not None:
+                        live.state = "prompt"
+                    prompt = ids
+                    while True:
+                        if isinstance(ids, PromptText) and ids.max_new:
+                            max_new = ids.max_new
+                        cap = max_new - n
+                        gen = self.engine.generate(prompt, cap, sampling, cancel, embeddings=emb,
+                                                   session=session) if emb \
+                            else self.engine.generate(prompt, cap, sampling, cancel, session=session)
+                        seg = []
+                        drained = False
+                        try:
+                            last_out = time.monotonic()
+                            for t in gen:
+                                if isinstance(ids, PromptText) and ids.max_new:
+                                    max_new = ids.max_new
+                                if t is None:
+                                    if isinstance(ids, PromptText) and ids.n is not None \
+                                            and st.get("prompt_tokens") != ids.n:
+                                        with self.status_lock:
+                                            st.update(prompt_tokens=ids.n, max_tokens=ids.max_new or max_new)
+                                    last_out = time.monotonic()
+                                    yield "ping", None
+                                    continue
+                                if t in self.stop_ids:                 # the end token is not part of the reply
+                                    finish = "stop"
+                                    break
+                                n += 1
+                                seg.append(t)
+                                piece = detok.push(t)
+                                if stops is not None:
+                                    piece = stops.push(piece)
+                                    if stops.hit is not None:
+                                        piece = piece or ""
+                                if piece:
+                                    self._note_text(n, piece, st, rate, par)
+                                    yield "piece", piece
+                                    last_out = time.monotonic()
+                                elif time.monotonic() - last_out >= KEEPALIVE_S:
+                                    last_out = time.monotonic()
+                                    yield "ping", None
+                                if st.get("reused") is None:
+                                    run_last = getattr(self.engine, "last", None)
+                                    if isinstance(run_last, dict) and run_last is not engine_last0 \
+                                            and run_last.get("reused") is not None:
+                                        with self.status_lock:
+                                            st["reused"] = min(int(run_last["reused"]), len(ids))
+                                if stops is not None and stops.hit is not None:
+                                    finish = "stop"         # gen.close() below STOPs the engine
+                                    break
+                            else:
+                                drained = True
+                        except EngineDied as e:
+                            finish = "error"
+                            self._say_died(e)
+                            raise
+                        except ValueError as e:
+                            finish = "error"
+                            print(f"[server] error: engine reported {e}", flush=True)
+                            raise
+                        except GeneratorExit:
+                            finish = "disconnect"
+                            raise
+                        finally:
+                            try:
+                                gen.close()
+                            except EngineSilent as e:
+                                finish = "error"
+                                self._say_died(e)
+                                if not cancel.is_set():
+                                    raise
+                        run_last = getattr(self.engine, "last", None)
+                        with self.status_lock:
+                            st["run_windows"] = st["run_tokens"] = 0
+                            if isinstance(run_last, dict) and run_last is not counted_last and run_last.get("windows"):
+                                st["windows"] = (st.get("windows") or 0) + run_last["windows"]
+                                st["window_tokens"] = (st.get("window_tokens") or 0) + n
+                                counted_last = run_last
+                        if isinstance(run_last, dict) and run_last is not engine_last0 \
+                                and run_last.get("finish") == "error":
+                            finish = "error"
+                            raise EngineError("the engine ended the request itself (the grammar allowed no token?)")
+                        if reused0 is None and isinstance(run_last, dict) and run_last is not engine_last0 \
+                                and run_last.get("reused") is not None:
+                            reused0 = min(int(run_last["reused"]), len(ids))
+                            prompt_ms0 = run_last.get("prompt_ms")
+                        if cancel.is_set():
+                            finish = "cancel"
+                        elif finish == "length" and n < max_new and self.stopping.is_set():
+                            finish = "error"
+                            raise EngineDied("the server is stopping")
+                        break
+                except GeneratorExit:
+                    finish = "disconnect"
+                    raise
+                finally:
+                    with self.status_lock:
+                        if st.get("busy"):
+                            last = dict(getattr(self.engine, "last", {}) or {}) \
+                                if getattr(self.engine, "last", None) is not engine_last0 else {}
+                            if reused0 is not None and last.get("reused") is not None:
+                                last["reused"] = reused0
+                                if prompt_ms0 is not None:
+                                    last["prompt_ms"] = prompt_ms0
+                            started = st.get("started", time.time())
+                            hit_rate = round(last["hits"] / last["lookups"], 3) if last.get("lookups") else None
+                            routed = (last.get("lookups") or 0) + (last.get("offloaded") or 0)
+                            pcie_share = round(last["offloaded"] / routed, 3) \
+                                if last.get("offloaded") is not None and routed else None
+                            ssd_share = round(last["file_reads"] / routed, 3) \
+                                if last.get("file_reads") and routed else None
+                            seen = prompt_tokens_seen(len(ids), last)
+                            self.requests_done += 1
+                            for key, add in (("prompt", seen), ("reused", last.get("reused") or 0), ("written", n),
+                                             ("prompt_ms", last.get("prompt_ms") or 0.0),
+                                             ("decode_ms", last.get("decode_ms") or 0.0)):
+                                self.totals[key] += add
+                            if st.get("slot") is not None:
+                                self.slot_last[st["slot"]] = {"ctx": seen + n, "offered": last.get("drafts_offered"),
+                                                              "accepted": last.get("drafts_accepted"),
+                                                              "at": time.time()}
+                            ft = st.get("first_token")
+                            ttft = ft - st["started"] if ft and st.get("started") else None
+                            windows, window_tokens = st.get("windows") or 0, st.get("window_tokens") or 0
+                            dl = window_tokens / windows if windows else None
+                            self.history.append({
+                                "id": f"r_{self.requests_done:04d}", "path": path, "slot": self._slot_of(st),
+                                "time": started, "duration_s": round(time.time() - started, 1), "finish": finish,
+                                "prompt_tokens": seen, "reused": last.get("reused"), "output_tokens": n,
+                                "prompt_ms": last.get("prompt_ms"),
+                                "decode_tok_s": round(last["generated"] / (last["decode_ms"] / 1000), 1)
+                                if n and last.get("generated") and last.get("decode_ms") else None,
+                                "hit_rate": hit_rate, "pcie_share": pcie_share, "ssd_share": ssd_share,
+                                "drafts_offered": last.get("drafts_offered"),
+                                "drafts_accepted": last.get("drafts_accepted"),
+                                "ttft_s": round(ttft, 2) if ttft is not None else None,
+                                "draft_len": round(dl, 2) if dl is not None else None})
+                            self._note_best(self.history[-1])
+                            fresh = getattr(self.engine, "last", None)
+                            if fresh is not None and fresh is not before:
+                                timings = request_timings(seen, n, last)
+                                self.last_timings = dict(timings, at=int(time.time())) if timings else None
+                            self.last_request_at = time.time()
+                            now = time.time()
+                            rate = n / max(1e-6, now - ft) if ft else 0.0
+                            print(done_line(self._slot_of(st), seen, n, finish, cancel.is_set(), timings, ttft,
+                                            rate, dl, hit_rate, pcie_share, ssd_share), flush=True)
+                        st["busy"] = False
+                        st.pop("tail", None)
+                        if par:
+                            self.live_reqs.pop(id(st), None)
+                            if self.live_reqs:
+                                self.status.update(list(self.live_reqs.values())[-1][0])
+                            else:
+                                self.status.update(busy=False)
+                                self.status.pop("tail", None)
+        finally:
+            if emb:
+                Path(emb).unlink(missing_ok=True)
+        if stops is not None and stops.hit is not None and stops.held:
+            yield "piece", stops.flush()
+        done = {"finish": finish, "completion_tokens": n, "reused": (timings or {}).get("cache_n", 0),
+                "timings": timings, "prompt_tokens": len(ids)}
+        if stops is not None and stops.hit is not None:
+            done["stop_sequence"] = stops.hit
+        yield "done", done
+
+    def _note_text(self, n, piece, st, rate, par) -> None:
+        """The raw path's per-piece status note (run() notes parsed events; there are none here)."""
+        now = time.time()
+        with self.status_lock:
+            st.update(generated=n, phase="answering", tail=(st.get("tail", "") + piece)[-40:])
+            if st.get("first_token") is None:
+                st["first_token"] = now
+            if par:
+                rate.append((now, n))
 
 
 def prompt_tokens_seen(prompt_tokens: int, last: dict) -> int:

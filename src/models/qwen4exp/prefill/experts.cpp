@@ -1,4 +1,5 @@
 #include "experts.hpp"
+#include "basalt/core/progress.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/models/qwen4exp/prefill/moe_fused.hpp"
@@ -13,7 +14,15 @@ bool Prefill::Run::Chunk::Experts::execute() {
         if (!fused()) return false;
     } else {
         Group group(*this);
-        if (!group.execute()) return false;
+        if (!group.execute()) {
+            if (cpu_fut.valid()) (void) cpu_fut.get();
+            if (peer_now) {
+                std::string jerr;
+                (void) ppc->share->join(m.cs, jerr);
+                peer_now = false;
+            }
+            return false;
+        }
     }
     return finish();
 }
@@ -30,6 +39,7 @@ bool Prefill::Run::Chunk::Experts::Group::execute() {
 // one expert's products from its blob on the device; `slot` (a ring slot, or -1 for a resident
 // expert) is released once the blob is read
 bool Prefill::Run::Chunk::Experts::Group::compute(size_t j, const uint8_t* blob_dev, int slot) {
+    core::progress_beat();   // a layer is its experts: one landing is progress, so a drive-bound layer is not a stall
     if (fp4_l) return compute_fp4(j, blob_dev, slot);
     if (use_mmq) return compute_mmq(j, blob_dev, slot);
     return compute_fp16(j, blob_dev, slot);

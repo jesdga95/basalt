@@ -435,7 +435,9 @@ def convert(a) -> None:
         mtp_gguf = None
         if mtp_ids:
             # the drafter's layers come from the GGUF itself: its own dense pool and experts, the main sections without them
-            tensors = [x for x in tensors if not in_mtp(x[0])]
+            # the drafter's float tensors move to mtp/dense; its quantized ones stay where every other quantized
+            # tensor is served from, the `gguf` section, and are listed as kind-0 rows of mtp/dense.index
+            tensors = [x for x in tensors if not in_mtp(x[0]) or x[4].type_name not in S.FLOAT]
             dense = S.Dense(model, a.compat_bf16, arch, only=lambda n: not in_mtp(n))
             experts = S.Experts(model, [l for l in range(min(mtp_ids)) if f"blk.{l}.ffn_gate_exps.weight" in model.where])
             mtp_gguf = (S.Dense(model, a.compat_bf16, arch, only=in_mtp), S.Experts(model, mtp_ids))
@@ -669,6 +671,10 @@ def from_checkpoint(a) -> None:
             die("a deepseek41 BASE takes no --dense-q8-0 or --mtp-dense")
         import checkpoint_deepseek41 as D
         D.build(a, Job, fingerprint, source_record)
+        return
+    if src.is_file() and json.loads(ModelFile(str(src)).read("meta")).get("arch") == "glm5next":
+        import checkpoint_glm5next as G
+        G.build(a, Job, source_record)
         return
     if a.stream_shards:
         die("--stream-shards takes a deepseek41 BASE")
@@ -1018,6 +1024,10 @@ def main():
             import checkpoint_ernie55 as E
             E.build(a, Job, fingerprint, die)
             return
+        if checkpoint_model_type(Path(a.checkpoint)) == "qwen3_5_moe":
+            import checkpoint_qwen35moe as M
+            M.build(a, Job, fingerprint, die)
+            return
         import checkpoint_qwen35 as Q
         Q.build(a, Job, fingerprint, die)
         return
@@ -1038,7 +1048,12 @@ def main():
             ap.error("--mmproj is required unless --no-vision")
         convert_bf16(a)
         return
-    arch = A.for_architecture(source_architecture(Path(a.gguf[0])))
+    src_arch = source_architecture(Path(a.gguf[0]))
+    if src_arch in ("inkling2_loop", "inkling2"):
+        import inkling2_gguf as IG
+        IG.build(a, Job, source_paths, export_tokenizer, fingerprint, die)
+        return
+    arch = A.for_architecture(src_arch)
     if arch.side_sections:
         a.name = a.name or arch.default_name(a.gguf[0], {}, bool(a.sections_from))
         if not a.no_vision and not a.mmproj and not a.sections_from:
