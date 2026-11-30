@@ -354,7 +354,6 @@ class Ernie55Parser:
 
 class Ernie55(Dialect):
     name = "ernie55"
-    family = "ernie"
     stop_texts = (END, MASK)
     reasoning_close = THINK_END
     forced_call_ends_reply = True
