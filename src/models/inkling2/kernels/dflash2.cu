@@ -579,7 +579,8 @@ __global__ void __launch_bounds__(256) top16_part_kernel(const float* logits, in
 __global__ void __launch_bounds__(512) top16_rescore_kernel(const float2* part, const float2* part_lse, int chunks,
                                                             const void* __restrict__ head_q8, bool head_planes,
                                                             const Q81* hq, int n_vocab, float cap, int32_t* cand_out,
-                                                            float* tail_lse_out) {
+                                                            float* tail_lse_out, const int32_t* __restrict__ col_map,
+                                                            int n_cols) {
     constexpr int kSlots = 64 * kDf2TopK;   // 1024: every chunk's 16, then empty slots
     __shared__ float all_v[kSlots];
     __shared__ int all_id[kSlots];
@@ -603,7 +604,8 @@ __global__ void __launch_bounds__(512) top16_rescore_kernel(const float2* part, 
         int io = 0x7fffffff;
         if (idx < n_cand) {
             const float2 p = src[idx];
-            const int id = __float_as_int(p.y);
+            const int col = __float_as_int(p.y);
+            const int id = col_map ? (col >= 0 && col < n_cols ? __ldg(col_map + col) : -1) : col;
             if (id >= 0 && id < n_vocab) {
                 vo = p.x;
                 io = id;
@@ -912,16 +914,18 @@ size_t dflash2_top16_scratch_bytes(int max_rows, int n_vocab) {
 }
 
 void dflash2_top16(const float* logits, const void* head_q8, bool head_planes, const void* hq, int rows, int n_vocab,
-                   int64_t ld, float cap, void* scratch, int32_t* cand_out, float* tail_lse_out, void* stream) {
+                   int64_t ld, float cap, void* scratch, int32_t* cand_out, float* tail_lse_out, void* stream,
+                   const int32_t* col_map, int n_cols) {
     if (rows <= 0) return;
-    const int chunks = (n_vocab + kTopChunk - 1) / kTopChunk;
+    const int cols = col_map ? n_cols : n_vocab;   // the scored columns: the shortlist's, else the whole vocabulary
+    const int chunks = (cols + kTopChunk - 1) / kTopChunk;
     if (chunks > 64) throw std::runtime_error("inkling2 dflash2 top16: vocabulary exceeds 64 * 4096");
     auto* part = static_cast<float2*>(scratch);
     float2* part_lse = tail_lse_out ? part + (size_t) rows * chunks * kDf2TopK : nullptr;
     launch_pdl(top16_part_kernel, dim3((unsigned) rows, (unsigned) chunks), dim3(256), 0, (cudaStream_t) stream, logits,
-               n_vocab, ld, cap, part, part_lse);
+               cols, ld, cap, part, part_lse);
     launch_pdl(top16_rescore_kernel, dim3((unsigned) rows), dim3(512), 0, (cudaStream_t) stream, part, part_lse, chunks,
-               head_q8, head_planes, static_cast<const Q81*>(hq), n_vocab, cap, cand_out, tail_lse_out);
+               head_q8, head_planes, static_cast<const Q81*>(hq), n_vocab, cap, cand_out, tail_lse_out, col_map, cols);
     if (!stream) cudaDeviceSynchronize();
     check("top16");
 }

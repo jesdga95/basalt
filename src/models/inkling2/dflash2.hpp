@@ -59,7 +59,10 @@ public:
     uint16_t *sel_h = nullptr, *pred = nullptr, *succ = nullptr;
     void* head_fp4 = nullptr;            ///< the batched drafter's NVFP4 planes [head_rows][2304], rows past n_vocab zero
     float* head_fp4_scale = nullptr;
-    int64_t head_rows = 0;               ///< n_vocab rounded up to whole 128-row tiles
+    int64_t head_rows = 0;               ///< head_cols rounded up to whole 128-row tiles
+    int head_cols = 0;                   ///< the head's scored columns: n_vocab, or the shortlist's size (--draft-vocab)
+    int32_t* head_map = nullptr;         ///< with a shortlist: column -> token id [head_cols] (device), else null
+    std::vector<int32_t> head_ids;       ///< the shortlist's token ids in column order (host), empty without one
     const void* head = nullptr;          ///< target's Q8 head (q8_planes at runtime after InklingModel::finish)
     const uint16_t* embedding = nullptr; ///< target's BF16 embedding rows (mapped host memory)
     const float* embed_norm = nullptr;   ///< target's F32 embedding RMSNorm weights
@@ -90,6 +93,8 @@ private:
 };
 
 model::Result dflash2_plan(const Pack& pack, core::LoadPlan& reads, int file, int device, std::unique_ptr<Dflash2Weights>& out);
+/// --draft-vocab FILE: token ids (one a line) the drafter's head scores instead of the whole vocabulary; empty = all.
+std::string& dflash2_vocab_file();
 uint64_t dflash2_session_bytes(const Pack& pack);
 /// The KV pool bytes one session's rings back for `positions` positions (granules of `gran`).
 uint64_t dflash2_pool_bytes(const Pack& pack, int64_t positions, uint64_t gran);

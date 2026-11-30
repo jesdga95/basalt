@@ -11,6 +11,7 @@
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/prefill/fp4_dense.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/file.hpp"
 #include "basalt/models/inkling2/dflash2_kernels.hpp"
 #include "basalt/models/inkling2/dspark_kernels.hpp"
 #include "basalt/models/inkling2/kernels.hpp"
@@ -20,6 +21,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <stdexcept>
 
@@ -95,6 +97,11 @@ void* Dflash2Weights::dev(size_t bytes, bool& ok) {
     allocs_.push_back(p);
     bytes_ += bytes;
     return p;
+}
+
+std::string& dflash2_vocab_file() {
+    static std::string path;
+    return path;
 }
 
 model::Result dflash2_plan(const Pack& pack, core::LoadPlan& reads, int file, int device, std::unique_ptr<Dflash2Weights>& out) {
@@ -187,10 +194,32 @@ model::Result dflash2_plan(const Pack& pack, core::LoadPlan& reads, int file, in
         L.fp4_scale = (float*) w->dev(kFp4Mats * 4, ok);
     }
 
-    w->head_rows = ((int64_t) g.n_vocab + 127) / 128 * 128;
+    if (!dflash2_vocab_file().empty()) {   // a shortlist: the head scores only these tokens' rows, in this order
+        FILE* f = basalt::platform::open_file_utf8(dflash2_vocab_file(), "r");
+        if (!f) return fail("--draft-vocab " + dflash2_vocab_file() + ": cannot open");
+        std::vector<char> seen((size_t) g.n_vocab, 0);
+        long id = 0;
+        while (std::fscanf(f, "%ld", &id) == 1) {
+            if (id < 0 || id >= g.n_vocab || seen[(size_t) id]) {
+                std::fclose(f);
+                return fail("--draft-vocab: token " + std::to_string(id) + " is out of range or repeated");
+            }
+            seen[(size_t) id] = 1;
+            w->head_ids.push_back((int32_t) id);
+        }
+        std::fclose(f);
+        if (w->head_ids.size() < (size_t) kDf2Rescore)
+            return fail("--draft-vocab: fewer than " + std::to_string(kDf2Rescore) + " tokens");
+    }
+    w->head_cols = w->head_ids.empty() ? g.n_vocab : (int) w->head_ids.size();
+    w->head_rows = ((int64_t) w->head_cols + 127) / 128 * 128;
     w->head_fp4 = w->dev(bk::nvfp4p::bytes(w->head_rows, kE), ok);
     w->head_fp4_scale = (float*) w->dev(4, ok);
+    if (!w->head_ids.empty()) w->head_map = (int32_t*) w->dev(w->head_ids.size() * 4, ok);
     if (!ok) return fail(err.empty() ? "out of device memory" : err);
+    if (!w->head_ids.empty())
+        basalt::log::info("basalt inkling2", "drafter head: %d of %d tokens (--draft-vocab %s)", w->head_cols, g.n_vocab,
+                          dflash2_vocab_file().c_str());
 
     basalt::log::info("basalt inkling2",
                       "drafter: DFlash 2, %d non-causal sliding-window layers (window %d) reading target visits %d, %d, %d, "
@@ -223,13 +252,29 @@ model::Result Dflash2Weights::finish(const void* head_q8, const uint16_t* emb, c
         cudaMemcpyAsync(tmp, fc_q8, q8_bytes(kE, (uint64_t) kDf2Targets * kE), cudaMemcpyDeviceToDevice, s);
         dflash2_split_fc_q8(tmp, fc_q8, s);
 
-        {   // the head's planes from a copy padded with zero rows to whole tiles, in mapped host memory (read once)
+        {   // the head's planes from a copy padded with zero rows to whole tiles, in mapped host memory (read once); with a
+            // shortlist, its rows gathered from a copy of the whole head
             const size_t rb = q8_bytes(1, kE);
             void* padded = nullptr;
             if (cudaHostAlloc(&padded, rb * (size_t) head_rows, cudaHostAllocMapped) != cudaSuccess)
                 throw std::runtime_error("out of host memory converting the DFlash 2 head");
-            std::memset(static_cast<uint8_t*>(padded) + rb * (size_t) n_vocab, 0, rb * (size_t) (head_rows - n_vocab));
-            cudaMemcpyAsync(padded, head_q8, rb * (size_t) n_vocab, cudaMemcpyDeviceToHost, s);
+            std::memset(static_cast<uint8_t*>(padded) + rb * (size_t) head_cols, 0, rb * (size_t) (head_rows - head_cols));
+            if (head_ids.empty()) {
+                cudaMemcpyAsync(padded, head_q8, rb * (size_t) n_vocab, cudaMemcpyDeviceToHost, s);
+            } else {
+                void* whole = nullptr;
+                if (cudaMallocHost(&whole, rb * (size_t) n_vocab) != cudaSuccess) {
+                    cudaFreeHost(padded);
+                    throw std::runtime_error("out of host memory gathering the DFlash 2 head shortlist");
+                }
+                cudaMemcpyAsync(whole, head_q8, rb * (size_t) n_vocab, cudaMemcpyDeviceToHost, s);
+                cudaStreamSynchronize(s);
+                for (size_t c = 0; c < head_ids.size(); ++c)
+                    std::memcpy(static_cast<uint8_t*>(padded) + c * rb, static_cast<const uint8_t*>(whole) + (size_t) head_ids[c] * rb,
+                                rb);
+                cudaFreeHost(whole);
+                cudaMemcpyAsync(head_map, head_ids.data(), head_ids.size() * 4, cudaMemcpyHostToDevice, s);
+            }
             void* dpad = nullptr;
             cudaHostGetDevicePointer(&dpad, padded, 0);
             bk::nvfp4p::from_q8(dpad, head_rows, kE, head_fp4, head_fp4_scale, s);
@@ -907,7 +952,7 @@ bool Dflash2Batch::init(const Dflash2Weights* w, int max_sessions, int max_rows,
     g_ = f((size_t) CD * kDf2Rank);
     tail_lse_ = f((size_t) CD * 2);
     hq_ = dev(bk::native_q8_1_bytes(kE, CD), ok);
-    top_scr_ = dev(dflash2_top16_scratch_bytes(CD, w->n_vocab), ok);
+    top_scr_ = dev(dflash2_top16_scratch_bytes(CD, w->head_cols), ok);
     cand_ = (int32_t*) dev((size_t) CD * 2 * kDf2TopK * 4, ok);
 
     meta_d_ = (int32_t*) dev((size_t) S_all * 2 * 4, ok);
@@ -1085,7 +1130,7 @@ model::Result Dflash2Batch::draft(Dflash2Hook* const* hooks, const int32_t* anch
             const int cn = std::min(head_slots, B - s0);
             const int D_rows = cn * n_max;
             dflash2_norm_draft_pack(x_ + (size_t) s0 * blk * kE, w.norm, d.rms_eps, blk, cn, n_max, act_a_, hq_, hd_, st);
-            // the 200K-row screen on the FP4 block-scaled tensor cores (the rows as NVFP4 with a scale a row); the top
+            // the head's screen (the whole vocabulary, or the --draft-vocab shortlist) on the FP4 block-scaled tensor cores (the rows as NVFP4 with a scale a row); the top
             // candidates are rescored on the Q8 head by dflash2_top16
             bp::fp4_dense::quantize(hd_, D_rows, kE, kE, head_act_, head_gs_, st);
             bp::fp4_dense::product(w.head_fp4, w.head_fp4_scale, w.head_rows, kE, head_act_, head_gs_, D_rows, logits_,
@@ -1097,7 +1142,8 @@ model::Result Dflash2Batch::draft(Dflash2Hook* const* hooks, const int32_t* anch
             sc_call.m[0] = mat(w.sel_h, kDf2Rank, nullptr, g_, kDf2Rank);
             wg::gemm(sc_call, act_a_, D_rows, ws_, st);
 
-            dflash2_top16(logits_, w.head, true, hq_, D_rows, w.n_vocab, w.head_rows, d.logit_softcap, top_scr_, cand_, tail_lse_, st);
+            dflash2_top16(logits_, w.head, true, hq_, D_rows, w.n_vocab, w.head_rows, d.logit_softcap, top_scr_, cand_, tail_lse_, st,
+                          w.head_map, w.head_cols);
             dflash2_select(meta_d_ + 2 * s0, 2, cand_, tail_lse_, g_, w.pred, w.succ, cn, n_max, d.logit_softcap,
                            ids_d_ + (size_t) s0 * kDf2Block, kDf2Block, conf_d_ + (size_t) s0 * kDf2Block, kDf2Block, st);
         }

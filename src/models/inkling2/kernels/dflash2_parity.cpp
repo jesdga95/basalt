@@ -724,6 +724,75 @@ void test_select_empty() {
     cudaFree(ids_d); cudaFree(conf_d);
 }
 
+// The --draft-vocab shortlist: the head scores K columns, column c token map[c] (a scattered permutation of K of the
+// 200,064 ids). Against the CPU: stage 1's per-chunk best over the K columns, mapped to ids, the best 64 by (logit, id)
+// rescored on the whole Q8 head; the 16 kept ids exactly, their values, and the tail LSE over the shortlist's columns.
+void test_top16_shortlist() {
+    constexpr int V = kVocab, R = 3, K = 3 * 4096 + 1000;
+    const float cap = 30.0f;
+    const RescoreHead h = make_rescore_head(V, R);
+    std::vector<int32_t> map(V);
+    for (int i = 0; i < V; ++i) map[(size_t) i] = i;
+    uint64_t st = 0x2545f4914f6cdd1dull;
+    for (int i = V - 1; i > 0; --i) {   // Fisher-Yates, the first K kept
+        st ^= st << 13;
+        st ^= st >> 7;
+        st ^= st << 17;
+        std::swap(map[(size_t) i], map[(size_t) (st % (uint64_t) (i + 1))]);
+    }
+    map.resize(K);
+    auto logits_h = randn((size_t) R * K, 3.0f);
+    logits_h[(size_t) K + 4096 + 5] = logits_h[(size_t) K + 2 * 4096 + 9] = 12.5f;   // a logit tie across chunks
+
+    uint8_t* planes_d = dev(h.planes);
+    Q81h* hq_d = dev(h.hq);
+    float* logits_d = dev(logits_h);
+    int32_t* map_d = dev(map);
+    uint8_t* scr_d = zeros<uint8_t>(dflash2_top16_scratch_bytes(R, K));
+    int32_t* cand_d = zeros<int32_t>((size_t) R * 2 * kDf2TopK);
+    float* tail_d = zeros<float>((size_t) R * 2);
+    dflash2_top16(logits_d, planes_d, true, hq_d, R, V, K, cap, scr_d, cand_d, tail_d, nullptr, map_d, K);
+    const auto cand = host(cand_d, (size_t) R * 2 * kDf2TopK);
+    const auto tail = host(tail_d, (size_t) R * 2);
+
+    bool ids_ok = true;
+    std::vector<float> got, got_tail;
+    std::vector<double> ref, ref_tail;
+    for (int r = 0; r < R; ++r) {
+        const float* lr = &logits_h[(size_t) r * K];
+        auto cols = unary_order(lr, K);   // stage 1 over the shortlist's columns
+        std::vector<std::pair<float, int>> by_id;
+        for (int c : cols) by_id.push_back({lr[c], map[(size_t) c]});
+        std::sort(by_id.begin(), by_id.end(), [](const auto& a, const auto& b) { return a.first > b.first || (a.first == b.first && a.second < b.second); });
+        by_id.resize(std::min<size_t>(by_id.size(), kDf2Rescore));
+        std::vector<std::pair<double, int>> rs;
+        for (const auto& p : by_id) rs.push_back({rescore_ref(h, r, p.second), p.second});
+        std::sort(rs.begin(), rs.end(), [](const auto& a, const auto& b) { return a.first > b.first || (a.first == b.first && a.second < b.second); });
+        double m_all = -INFINITY, l_all = 0;
+        for (int c = 0; c < K; ++c) m_all = std::max(m_all, cap * std::tanh((double) lr[c] / cap));
+        for (int c = 0; c < K; ++c) l_all += std::exp(cap * std::tanh((double) lr[c] / cap) - m_all);
+        for (int k = 0; k < kDf2TopK; ++k) {
+            const int32_t id = cand[(size_t) r * 32 + k];
+            float gv;
+            std::memcpy(&gv, &cand[(size_t) r * 32 + 16 + k], 4);
+            if (id != rs[(size_t) k].second) ids_ok = false;
+            got.push_back(gv);
+            ref.push_back(rs[(size_t) k].first);
+            for (const auto& p : by_id)
+                if (p.second == id) l_all -= std::exp(cap * std::tanh((double) p.first / cap) - m_all);
+        }
+        got_tail.push_back(tail[2 * r]);
+        ref_tail.push_back(m_all);
+        got_tail.push_back(tail[2 * r + 1]);
+        ref_tail.push_back(l_all);
+    }
+    std::printf("  %-44s %s\n", "top16 shortlist: kept ids", ids_ok ? "exact PASS" : "FAIL");
+    if (!ids_ok) ++failures;
+    check_close("top16 shortlist: values", got, ref, 1e-5);
+    check_close("top16 shortlist: tail LSE vs double", got_tail, ref_tail, 1e-2);
+    cudaFree(planes_d); cudaFree(hq_d); cudaFree(logits_d); cudaFree(map_d); cudaFree(scr_d); cudaFree(cand_d); cudaFree(tail_d);
+}
+
 // The selection's cutoffs, exact against the CPU. A 200,064-row head: in row 0 the 64th and 65th candidates tie on their
 // logit and their head rows are equal and far above the rest (only the lower id is rescored, and kept first), and the 16th
 // and 17th kept tie on their rescore (the lower id kept); row 1 has -inf logits. A 12,298-row head (a last chunk of 10
@@ -892,6 +961,7 @@ int main(int argc, char** argv) {
     test_top16_and_selector();
     test_top16_rescore(bench);
     test_top16_cutoffs();
+    test_top16_shortlist();
     test_select_empty();
     test_head_screen(bench);
     return failures ? 1 : 0;
