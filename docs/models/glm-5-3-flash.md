@@ -232,17 +232,42 @@ python3 tools/convert/convert.py --sections-from BASE.basalt --checkpoint NVFP4_
 
 `basalt-bench` on `GLM-5.3-Flash-NVFP4.basalt` (RTX 5090 32 GB at 475 W, `-p 16384 -t conv,struct,prose -r 1 --seed 7`):
 
-| test | t/s | ms a window | passes a second |
-| --- | ---: | ---: | ---: |
-| pp16384 | 23 | - | - |
-| tg conv | 16.6 | 60.2 | 16.6 |
-| tg struct | 15.9 | 62.9 | 15.9 |
-| tg prose | 18.8 | 53.2 | 18.8 |
+| test | before | now | ms a window | passes a second |
+| --- | ---: | ---: | ---: | ---: |
+| pp16384 | 24 | 23 | - | - |
+| tg conv | 14.9 | 16.6 | 60.2 | 16.6 |
+| tg struct | 14.1 | 16.8 | 59.5 | 16.8 |
+| tg prose | 16.9 | 19.0 | 52.6 | 19.0 |
 
-Decode is host-bound on this pack: a token is 57.3 ms of wall time (400 tokens, 17.4 tok/s), of which nsys attributes
-17.7 ms to kernels and the rest to the expert tier's promotions and the waits around them. One copy per promotion instead
-of one per 1 MB piece and the indexer key's LayerNorm moved on-device took the same 400 tokens from 64.3 to 57.3 ms; the
-promotions' placement is unchanged (matched-binary traces), so the packs see the same experts in the same order.
+`before` is the branch point. The pp16384 row runs last in that set, with three decode fixtures behind it; measured alone
+on an idle card the same stage is 25.2 t/s here against 24.3 at the branch point (15055 tokens, 598.5 s against 619.7 s),
+so prefill did not regress - the 23 is the state the full set leaves the card in, not the code.
+
+Decode is host-bound on this pack. A token is 58.1 ms of wall time (400 tokens, 17.2 tok/s); nsys traces the same 400 at
+59.1 ms/token, 17.9 ms of it kernels over 2,019 launches, and the rest is waiting: 14.8 ms in `cudaEventSynchronize` (123
+calls), 10.6 ms in `cudaStreamSynchronize` (43), 5.1 ms of launch calls, 2.5 ms of copies. The branch took those 400
+tokens from 64.3 ms/token to 58.1 by issuing one copy and one 4-byte memset per expert promotion instead of one of each per
+1 MB piece, and by moving the indexer key's LayerNorm on-device. Placement is unchanged: instrumented traces of every
+claim and every apply are byte-identical before and after on this pack at 100, 200 and 400 tokens and on Hy4-flash at 60,
+so the packs see the same experts in the same order.
+
+Those waits are not API overhead left on the table. A token promotes 1.53 GiB, the bus sustains 18.6 GB/s, so the copies
+themselves are most of it and the `eventSync`/`streamSync` time is the host blocked behind them; collapsing the waits does
+not shorten a transfer. Capping the merged copy, which is what a long transfer would otherwise hold up the small copies
+queued behind it, does not pay either: at 4 MB per transfer placement moved to 46.2% VRAM and 36.3% CPU from 53.2 and
+30.3 and decode cost 0.7 ms a token (23.89-24.19 s against 23.23 s per 400 tokens), so a 12.58 MB expert still goes in
+one transfer.
+
+Fusing the RMS norm with the q8_1 quantization behind it is exact - the kernels and `row_norm_parity` are in
+`src/kernels/cuda/row_norm.cu`, and the blocks match the two-call path byte for byte, including the reference kernel's
+fast-math division - but it is 0.9 ms a token slower (23.26-23.31 s against 22.94 s per 400 tokens): the barrier and the
+re-read of the row inside the norm cost more than the separate quantization launch it removes. Nothing calls it.
+
+`kda_attention` quantized `normed` once for six projections and handed the shared block to all of them, but two of those
+products quantize their own inputs in between, so `ssm_g_a` and `ssm_beta` read another activation's blocks. Running all
+six readers first fixes that. It changes the sampled tokens, and the corrected routing puts 0.6 points more lookups on the
+CPU tier (54.0 to 53.2% VRAM, 29.7 to 30.3% CPU at the same 141,914 lookups, 45,543 to 46,047 promotions): that is the
+0.7 ms a token between the stale-block path's 57.4 ms and the 58.1 ms here, and it is kept.
 
 T 1, 100 chunks, the tier pinned (`--diag-tier-vram 8`: a token's worth of slots on the card, 8 of the 288 experts a
 layer in 2.17 GiB, the whole 78.0 GiB pool in RAM), 18.5 tokens/s on an RTX 5080 at `--gpu 0 --vram-reserve-mib 512`,
