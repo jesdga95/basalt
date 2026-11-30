@@ -8,6 +8,8 @@
 
 #include <cuda_runtime.h>
 
+#include <cstring>
+
 namespace basalt::models::glm5next {
 namespace {
 
@@ -45,7 +47,7 @@ void weighted_sum_block(const RowPtrs& rows, const float* w, int n_tokens, int K
 
 void put_words(const void* src, void* dst, int n_words, cudaStream_t stream) {
     PutWords s;
-    __builtin_memcpy(s.w, src, (size_t) n_words * 4);
+    std::memcpy(s.w, src, (size_t) n_words * 4);
     k_put_words<<<1, kPutThreads, 0, stream>>>(s, (int*) dst, n_words);
 }
 
