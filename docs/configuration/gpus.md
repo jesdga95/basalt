@@ -147,9 +147,10 @@ What such a peer does:
   reads. A model that stages its prompts lets the peer read its experts' share of a prompt chunk too, under the
   slower-card rule (chunks up to 2,559 rows); a model that states no prompt chunk gives its peer no staging buffers.
 - It does not run the main card's work: the dense weights, the KV cache, the drafter, TMA and the FP4 tensor-core expert kernels stay
-  on the Blackwell card, so an NVFP4 pack's FP4 experts are main-card only.
-- Two models take an sm_89 peer: Qwen3.8-Flash-Next and GLM-5.3-Flash, whose peer kernels are among those this build
-  compiles for sm_89. The others refuse the card (`gpu-mode peer: GPU 1 (RTX 4060 Ti) is sm_89; Hy4-flash runs peer on sm_120 cards`).
+  on the Blackwell card. Hy4-flash's NVFP4 experts run on the peer through the integer NVFP4 rows (the per-16-scale dot of
+  `mmq_nvfp4`); another model's NVFP4 experts are main-card only.
+- Flash-Next, GLM-5.3-Flash, DeepSeek and Hy4-flash take an sm_89 peer (DeepSeek and Hy4-flash stage their prompt-share
+  activation there too); the 27B and Inkling refuse the card (`gpu-mode peer: GPU 1 (RTX 4060 Ti) is sm_89; Qwen3.8-27B runs peer on sm_120 cards`).
   Split and tensor need sm_120 cards
   (`gpu-mode split: GPU 1 (RTX 4060 Ti) is sm_89; split and tensor run on sm_120 cards`).
 

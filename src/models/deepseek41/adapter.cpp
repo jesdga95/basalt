@@ -74,7 +74,7 @@ public:
 
     /// Peer: the second cards hold experts, each a contiguous block of layers.
     int max_slots() const override { return kMaxT; }   // one row each of a window
-    program::GpuModes gpu_modes() const override { return {kMaxSecondCards + 1, 0, 0}; }
+    program::GpuModes gpu_modes() const override { return {kMaxSecondCards + 1, 0, 0, true}; }   // peer_ada: prefill_ffn.cu builds for sm_89
 
     const char* model_name(const core::Json&) const override { return "DeepSeek-V4.1-Flash"; }
     const char* community_kv() const override { return "fp8"; }
