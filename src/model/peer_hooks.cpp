@@ -82,7 +82,9 @@ std::string peer_part(const PeerPlacement& p, size_t card, int stage_layers) {
     }
     if (card > 0 && card < p.stage_first.size()) {
         const int e = card + 1 < p.stage_first.size() ? p.stage_first[card + 1] : stage_layers;
-        part += (part.empty() ? "" : ", ") + std::string("prompt layers ") + std::to_string(p.stage_first[card]) + "-" + std::to_string(e - 1);
+        if (e > p.stage_first[card])
+            part += (part.empty() ? "" : ", ") + std::string("prompt layers ") + std::to_string(p.stage_first[card]) + "-" +
+                    std::to_string(e - 1);
     }
     return part;
 }
