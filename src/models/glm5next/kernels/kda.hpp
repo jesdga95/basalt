@@ -29,4 +29,11 @@ namespace basalt::models::glm5next {
 void kda_step(const float* state, const float* q, const float* k, const float* v, const float* g, const float* beta,
               float* out, int n_heads, int dk, int dv, cudaStream_t stream);
 
+/// kda_step over `rows` consecutive tokens in one launch, the same bits as one kda_step a token: token t's q, k, v, g
+/// and beta are row t of `fronts` (kda_front_rows' layout, [rows][4 * n_heads * dk + n_heads], dv == dk), its read
+/// row t of `out` ([rows][n_heads][dv]). False, with nothing launched, when the head's state does not fit the block's
+/// shared memory or dk exceeds the block (dv rounded to a warp).
+bool kda_scan(float* state, const float* fronts, float* out, int rows, int n_heads, int dk, int dv,
+              cudaStream_t stream);
+
 }  // namespace basalt::models::glm5next

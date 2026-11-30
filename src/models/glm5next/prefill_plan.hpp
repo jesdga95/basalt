@@ -22,6 +22,7 @@ namespace basalt::models::glm5next::prefillp {
 constexpr int kMaxChunk = 8192;            // past this, a chunk is limited by the memory bound anyway
 constexpr int kMlaRows = 64;               // the rows one sparse-attention read covers: its workspace is a few MB a
                                            // row, so a window reads its attention this many rows at a time
+constexpr int kKdaRows = 256;              // the tokens one KDA run gathers and scans in a launch
 constexpr int kPromptTile = 128;           // the identity row map's slack past the last row, the widest MMQ tile
 constexpr uint64_t kMargin = 1ull << 26;   // slack beside a chunk for what the plan still does not count (a few MB of
                                            // mmq activation rows and cudaMalloc rounding; the sparse attention's
@@ -95,6 +96,15 @@ inline uint64_t window_units(const Geometry& g, uint64_t context, int tokens) {
     // cudaMalloc's per-block rounding, counted for every block grow() asks for.
     const uint64_t rounding = (T + 1 + (g.nextn > 0 ? 2 : 0)) * 64;
     return T * (per_token + n_pool) + context_rows + per_window + rounding;
+}
+
+/// The 4-byte units a window of `tokens` takes for its KDA runs: kKdaRows tokens' conv rows and fronts at most, and
+/// none for one token, which steps through the cache's window. The session books them beside window_units, as it books
+/// the sparse attention's workspace, since they stop growing with the window.
+inline uint64_t kda_units(const Geometry& g, int tokens) {
+    if (tokens <= 1) return 0;
+    const uint64_t R = (uint64_t) (tokens < kKdaRows ? tokens : kKdaRows), D = (uint64_t) g.n_head * g.kda_head_dim;
+    return ((uint64_t) g.conv - 1 + R) * 3 * D + R * (4 * D + (uint64_t) g.n_head) + 2 * 64;
 }
 
 /// The device bytes a window of `tokens` costs.

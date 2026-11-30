@@ -41,4 +41,11 @@ void kda_front(const float* x, size_t x_stride, const float* hist, const float* 
                const float* a_neg, const float* b_raw, float* qn, float* kn, float* vout, float* g, float* beta,
                int n_heads, int hc, cudaStream_t stream);
 
+/// The fronts of `rows` consecutive tokens in one launch, each token's the same bits as its own kda_front:
+///   ext    [3 + rows][3 * n_heads * hc] f32  the conv's 3 past positions, then the tokens' q|k|v rows, oldest first
+///   a      [rows][n_heads * hc], b_raw [rows][n_heads]   the tokens' decay and beta projections
+///   fronts [rows][4 * n_heads * hc + n_heads]            per token: qn, kn, vout, g, then beta
+void kda_front_rows(const float* ext, const float* conv, const float* a, const float* dt, const float* a_neg,
+                    const float* b_raw, float* fronts, int rows, int n_heads, int hc, cudaStream_t stream);
+
 }  // namespace basalt::models::glm5next

@@ -86,6 +86,8 @@ struct GlmForward::Scratch {
     float *front = nullptr;      // [5][D]: the recurrence's inputs for one token - qn, kn, vout, g, beta
     float *kda_o = nullptr;      // [T][D] the recurrence's read
     float *kda_n = nullptr;      // [T][D] after the gated norm
+    float *kda_ext = nullptr;    // [conv-1 + R][3D] a run of R tokens' conv window and q|k|v rows (R = kKdaRows at most)
+    float *kda_fr = nullptr;     // [R][4D + n_head] those tokens' fronts
 
     float *q_lat = nullptr;      // [T][q_lora]
     float *q_norm = nullptr;     // ... after its norm: the query's and the indexer's source
@@ -472,6 +474,11 @@ bool GlmForward::grow(int max_tokens, std::string& err) {
     head_wide_ = std::max(KV, geo_.v_dim);
     good &= alloc(&s->head_out, (size_t) T * head_wide_, "MLA per-head product rows");
     good &= alloc(&s->tmp, (size_t) T * wider, "scratch rows");
+    if (T > 1) {
+        const size_t R = (size_t) std::min(T, prefillp::kKdaRows);
+        good &= alloc(&s->kda_ext, ((size_t) geo_.conv - 1 + R) * 3 * D, "KDA conv rows");
+        good &= alloc(&s->kda_fr, R * (4 * (size_t) D + nH), "KDA fronts");
+    }
     good &= alloc(&s->stage_k, ((size_t) T / KP + 2) * KP * IDD, "pool staging");
     good &= alloc(&s->stage_g, ((size_t) T / KP + 2) * KP * IDD, "pool staging");
     good &= alloc(&s->mla_ws, mla_sparse_workspace_floats(std::min(T, prefillp::kMlaRows), nH, n_sel_max), "MLA workspace");
@@ -967,7 +974,32 @@ bool GlmForward::kda_attention(int layer, int kda_layer, float* normed, int T, s
     const float* convp = conv_pack_ + (size_t) kda_layer * 3 * CONV * D;
     const size_t win = (size_t) (CONV - 1) * 3 * D;
 
-    for (int t = 0; t < T; ++t) {
+    // A window of several tokens: kKdaRows at a time, their conv windows gathered once, their fronts in one launch and
+    // the recurrence in one more, each token's the same bits as its own launches.
+    for (int r0 = 0; T > 1 && r0 < T; r0 += prefillp::kKdaRows) {
+        const int R = std::min(prefillp::kKdaRows, T - r0);
+        if (!ck(cudaMemcpyAsync(s->kda_ext, hist, win * sizeof(float), cudaMemcpyDeviceToDevice, session_.stream()),
+                "conv window", err) ||
+            !ck(cudaMemcpy2DAsync(s->kda_ext + win, 3 * D * sizeof(float), s->qkv + (size_t) r0 * D, D * sizeof(float),
+                                  D * sizeof(float), R, cudaMemcpyDeviceToDevice, session_.stream()), "conv rows", err) ||
+            !ck(cudaMemcpy2DAsync(s->kda_ext + win + D, 3 * D * sizeof(float), s->qkv + TD + (size_t) r0 * D,
+                                  D * sizeof(float), D * sizeof(float), R, cudaMemcpyDeviceToDevice, session_.stream()),
+                "conv rows", err) ||
+            !ck(cudaMemcpy2DAsync(s->kda_ext + win + 2 * D, 3 * D * sizeof(float), s->qkv + 2 * TD + (size_t) r0 * D,
+                                  D * sizeof(float), D * sizeof(float), R, cudaMemcpyDeviceToDevice, session_.stream()),
+                "conv rows", err))
+            return false;
+        kda_front_rows(s->kda_ext, convp, s->a + (size_t) r0 * D, dt, ssm_a, s->b_raw + (size_t) r0 * nH, s->kda_fr, R, nH,
+                       HD, session_.stream());
+        if (!kda_scan(state, s->kda_fr, s->kda_o + (size_t) r0 * D, R, nH, HD, HD, session_.stream())) {
+            err = "glm5next forward: the KDA recurrence does not fit a block's shared memory";
+            return false;
+        }
+        if (!ck(cudaMemcpyAsync(hist, s->kda_ext + (size_t) R * 3 * D, win * sizeof(float), cudaMemcpyDeviceToDevice,
+                                session_.stream()), "conv window", err))
+            return false;
+    }
+    for (int t = 0; T == 1 && t < T; ++t) {
         kda_front(s->qkv + (size_t) t * D, TD, hist, convp, s->a + (size_t) t * D, dt, ssm_a,
                   s->b_raw + (size_t) t * nH, qn, kn, vout, gdec, beta, nH, HD, session_.stream());
         kda_step(state, qn, kn, vout, gdec, beta, s->kda_o + (size_t) t * D, nH, HD, HD, session_.stream());

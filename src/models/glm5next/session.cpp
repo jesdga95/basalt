@@ -79,19 +79,28 @@ uint64_t mla_scratch_units(const Geometry& g, uint64_t context) {
     return mla_sparse_workspace_floats(1, g.n_head, cell_expand_n_sel(g.kpool, n_top, true));
 }
 
-/// The longest window `avail` bytes carry, the attention's workspace included.
-int fit_window(const Geometry& g, uint64_t context, uint64_t avail) {
-    const uint64_t extra = mla_scratch_units(g, context);
-    const int short_cap = prefillp::max_chunk(g, context, avail, extra);
-    if (short_cap < prefillp::kMlaRows) return short_cap;
-    const uint64_t ws = 4ull * extra * prefillp::kMlaRows;
-    return avail > ws ? std::max(short_cap, prefillp::max_chunk(g, context, avail - ws)) : short_cap;
+/// The scratch a window of `tokens` takes beside window_units: the sparse attention's workspace for the rows one read
+/// covers, and the KDA runs' rows. Both stop growing at their run's length.
+uint64_t fixed_units(const Geometry& g, uint64_t context, int tokens) {
+    return mla_scratch_units(g, context) * (uint64_t) std::min(tokens, prefillp::kMlaRows) + prefillp::kda_units(g, tokens);
 }
 
-/// The bytes a window of `tokens` takes, the attention's workspace included.
+/// The longest window `avail` bytes carry, those included: a window past both runs pays them in full, a shorter one
+/// is sized as though they grew with it, which over-books it.
+int fit_window(const Geometry& g, uint64_t context, uint64_t avail) {
+    const int run = std::max(prefillp::kMlaRows, prefillp::kKdaRows);
+    const uint64_t full = 4ull * fixed_units(g, context, run);
+    if (avail > full) {
+        const int cap = prefillp::max_chunk(g, context, avail - full);
+        if (cap >= run) return cap;
+    }
+    const uint64_t per_token = (fixed_units(g, context, run) + (uint64_t) run - 1) / (uint64_t) run;
+    return prefillp::max_chunk(g, context, avail, per_token);
+}
+
+/// The bytes a window of `tokens` takes, those included.
 uint64_t window_cost(const Geometry& g, uint64_t context, int tokens) {
-    return prefillp::window_bytes(g, context, tokens) +
-           4ull * mla_scratch_units(g, context) * (uint64_t) std::min(tokens, prefillp::kMlaRows);
+    return prefillp::window_bytes(g, context, tokens) + 4ull * fixed_units(g, context, tokens);
 }
 }  // namespace
 

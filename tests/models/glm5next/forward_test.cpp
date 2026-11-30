@@ -365,7 +365,8 @@ int main() {
             const uint64_t bound =
                 basalt::models::glm5next::prefillp::window_units(geo, sess->context(), fwd->window_cap()) +
                 basalt::models::glm5next::mla_sparse_workspace_floats(
-                    std::min(fwd->window_cap(), basalt::models::glm5next::prefillp::kMlaRows), geo.n_head, n_sel);
+                    std::min(fwd->window_cap(), basalt::models::glm5next::prefillp::kMlaRows), geo.n_head, n_sel) +
+                basalt::models::glm5next::prefillp::kda_units(geo, fwd->window_cap());
             check(fwd->scratch_units() <= bound, "the scratch stays inside the prefill plan's bound");
             check(fwd->scratch_units() * 2 > bound, "the bound is close to the real allocation, not a fudge factor");
         }
