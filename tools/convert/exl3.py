@@ -171,3 +171,30 @@ def embedding_rows(rows: np.ndarray, signs: np.ndarray) -> np.ndarray:
     v = (v.astype(np.float64) @ hadamard(RING)).reshape(rows.shape[0], groups, RING) * signs.astype(np.float64)[None]
     return v.reshape(rows.shape[0], groups * RING).astype(np.float32)
 
+
+NGRAM_DIM = 160
+
+
+def ngram_bits(words: int) -> int:
+    """K of an n-gram row of `words` uint16."""
+    if (words - 1) % 10 or not 1 <= (words - 1) // 10 <= 8:
+        raise Exl3Error(f"n-gram rows of {words} uint16 are not a scale and a ring of {NGRAM_DIM} values")
+    return (words - 1) // 10
+
+
+def ngram_rows(rows: np.ndarray, bias: np.ndarray | None = None) -> np.ndarray:
+    """N-gram rows, uint16 [n, 1 + 10 K] (an fp16 scale, then a ring of 160 steps of K bits) -> float32 [n, 160]:
+    codebook value * scale, plus `bias` (float32 [n, 160] or [160], each row's head's) when given."""
+    r = np.ascontiguousarray(rows).view("<u2")
+    k = ngram_bits(r.shape[1])
+    scale = r[:, 0].copy().view("<f2").astype(np.float32)
+    stream = r[:, 1:].astype(np.int64)
+    words = stream.shape[1]
+    bit = np.arange(NGRAM_DIM) * k
+    window = stream[:, bit >> 4] | (stream[:, ((bit >> 4) + 1) % words] << 16)
+    sym = (window >> (bit & 15)) & ((1 << k) - 1)
+    st = np.zeros_like(sym)
+    for j in range((15 + k) // k):
+        st |= np.roll(sym, j, axis=1) << (j * k)
+    v = mul1_table()[st & 0xFFFF].astype(np.float32) * scale[:, None]
+    return v if bias is None else v + bias.astype(np.float32)
