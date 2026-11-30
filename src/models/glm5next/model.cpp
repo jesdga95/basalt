@@ -297,7 +297,7 @@ model::Result GlmModel::plan(const model::LoadRequest& req, core::LoadPlan& read
     req_ = req;
     req_.sessions = 1;
     cache_bytes_ = cache_bytes(dims, (uint64_t) context, 1);
-    footprint_ = forward_footprint_bytes(g, pack_);
+    footprint_ = forward_footprint_bytes(g, pack_, wide_windows_asked());
     if (!ensure_tier(reads, err)) return {model::Status::Error, "glm5next: " + err};
     // A drafter that cannot open its tier is a loss of speed, not of correctness: every draft the engine would verify
     // simply never happens, and the pass says so once at load.

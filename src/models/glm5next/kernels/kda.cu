@@ -58,7 +58,7 @@ __global__ void kda_step_kernel(float* __restrict__ state, const float* __restri
 // (st[j * dv + i] is row i's channel j) so a warp's threads read consecutive words, and each token runs kda_step's
 // operations in kda_step's order on the same values - the same bits as one launch a token.
 __global__ void kda_scan_kernel(float* __restrict__ state, const float* __restrict__ fronts, float* __restrict__ out,
-                                int rows, int n_heads, int dk, int dv) {
+                                float* __restrict__ first, int rows, int n_heads, int dk, int dv) {
     extern __shared__ float sm[];
     float* st = sm;                         // [dk][dv]
     float* sqg = st + (size_t) dk * dv;     // [dk]
@@ -98,6 +98,10 @@ __global__ void kda_scan_kernel(float* __restrict__ state, const float* __restri
             out[(size_t) t * nv + (size_t) head * dv + tid] = acc_o + u * dotqk;
         }
         __syncthreads();
+        if (t == 0 && first != nullptr) {
+            float* fs = first + (size_t) head * dv * dk;
+            for (int idx = tid; idx < dv * dk; idx += blockDim.x) fs[idx] = st[(size_t) (idx % dk) * dv + idx / dk];
+        }
     }
     for (int idx = tid; idx < dv * dk; idx += blockDim.x) hs[idx] = st[(size_t) (idx % dk) * dv + idx / dk];
 }
@@ -105,7 +109,7 @@ __global__ void kda_scan_kernel(float* __restrict__ state, const float* __restri
 }  // namespace
 
 bool kda_scan(float* state, const float* fronts, float* out, int rows, int n_heads, int dk, int dv,
-              cudaStream_t stream) {
+              cudaStream_t stream, float* first) {
     const int threads = ((dv + 31) / 32) * 32;
     if (rows <= 0 || n_heads <= 0 || dk <= 0 || dk > threads || dv <= 0) return false;
     const size_t smem = ((size_t) dk * dv + 4 * (size_t) dk) * sizeof(float);
@@ -113,7 +117,7 @@ bool kda_scan(float* state, const float* fronts, float* out, int rows, int n_hea
         cudaGetLastError();
         return false;
     }
-    kda_scan_kernel<<<n_heads, threads, smem, stream>>>(state, fronts, out, rows, n_heads, dk, dv);
+    kda_scan_kernel<<<n_heads, threads, smem, stream>>>(state, fronts, out, first, rows, n_heads, dk, dv);
     return true;
 }
 

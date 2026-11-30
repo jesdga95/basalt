@@ -379,7 +379,7 @@ int main() {
         std::string ferr;
         if (auto* fwd = sess->forward(ferr)) {
             const uint64_t held = fwd->memo_bytes();
-            const uint64_t charged = basalt::models::glm5next::forward_footprint_bytes(model.geo(), model.pack());
+            const uint64_t charged = basalt::models::glm5next::forward_footprint_bytes(model.geo(), model.pack(), model.wide_windows_asked());
             check(held <= charged, "what the pass keeps outside a window stays inside what it is charged for");
             std::printf("  unquantized pack: charged %llu KiB, the pass holds %llu KiB\n",
                         (unsigned long long) (charged >> 10), (unsigned long long) (held >> 10));
@@ -408,7 +408,7 @@ int main() {
             std::string ferr;
             if (auto* fwd = ws->forward(ferr)) {
                 const uint64_t held = fwd->memo_bytes();
-                const uint64_t charged = basalt::models::glm5next::forward_footprint_bytes(m.geo(), m.pack());
+                const uint64_t charged = basalt::models::glm5next::forward_footprint_bytes(m.geo(), m.pack(), m.wide_windows_asked());
                 check(held > 0, "the packed pack leaves the pass weight copies to compare");
                 check(held <= charged, "the packed pack's copies stay inside the footprint it is charged for");
                 std::printf("  packed pack: charged %llu KiB, the pass holds %llu KiB\n",

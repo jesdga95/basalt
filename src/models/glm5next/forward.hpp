@@ -36,7 +36,7 @@ struct DevTensor;
 /// packed weights it multiplies as rows. `prefillp::window_units` prices only what scales with the token count, so a
 /// window that ignores this runs the card out of memory part way through the first block; the session's window cap and
 /// the expert tier's reserve both ask here instead.
-uint64_t forward_footprint_bytes(const Geometry& g, const Pack& p);
+uint64_t forward_footprint_bytes(const Geometry& g, const Pack& p, bool wide);
 
 /// One session's forward pass. `run` takes a window of tokens, advances the caches over it and leaves the last row's
 /// logits in the session's logits buffer, which `copy_logits` brings back.
@@ -234,6 +234,12 @@ private:
     std::vector<const void*> mmq_src_; ///< packed weights copied out with a zeroed read-past tail
     std::vector<void*> mmq_pad_;       ///< those copies, owned here
     float* row_rows_ = nullptr;        ///< the drafted window's rows of logits, oldest first (`row_bytes_` of them)
+    /// The KDA state and conv window of every KDA layer as they stood after a drafted window's first row: the KDA caches
+    /// are not indexed by position, so a window the engine keeps only that row of goes on from these. [n_kda] blocks of
+    /// state then conv, allocated when the start asks for drafted windows.
+    float* kda_first_ = nullptr;
+    int64_t kda_first_pos_ = -1;       ///< the position the saved state continues at, -1 when none is saved
+    int64_t kda_end_ = -1;             ///< the position after the last window, where the KDA caches stand
     uint64_t row_bytes_ = 0;
     int logit_rows_ = 1;               ///< the rows the last run left there
     /// The bytes this pass has taken for the copies it keeps - the fp32 rows of packed weights and the padded MMQ

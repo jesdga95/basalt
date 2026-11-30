@@ -32,8 +32,10 @@ void kda_step(const float* state, const float* q, const float* k, const float* v
 /// kda_step over `rows` consecutive tokens in one launch, the same bits as one kda_step a token: token t's q, k, v, g
 /// and beta, and its heads' dot(q, k), are row t of `fronts` (kda_front_rows' layout, dv == dk), its read
 /// row t of `out` ([rows][n_heads][dv]). False, with nothing launched, when the head's state does not fit the block's
-/// shared memory or dk exceeds the block (dv rounded to a warp).
+/// shared memory or dk exceeds the block (dv rounded to a warp). A non-null `first` ([n_heads][dv][dk], the layout of
+/// `state`) also gets the state as it stood after the first token: the state a drafted window falls back to when the
+/// engine keeps only that token.
 bool kda_scan(float* state, const float* fronts, float* out, int rows, int n_heads, int dk, int dv,
-              cudaStream_t stream);
+              cudaStream_t stream, float* first = nullptr);
 
 }  // namespace basalt::models::glm5next

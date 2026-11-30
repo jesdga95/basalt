@@ -66,6 +66,12 @@ bool ck(cudaError_t e, const char* what, std::string& err) {
 
 }  // namespace
 
+/// One KDA layer's saved state and conv window, as kda_first_ keeps them.
+size_t kda_first_floats(const Geometry& g) {
+    const size_t D = (size_t) g.n_head * g.kda_head_dim;
+    return D * g.kda_head_dim + 3 * (size_t) (g.conv > 0 ? g.conv - 1 : 0) * D;
+}
+
 /// The per-window scratch, sized for a window of at most `cap` tokens. Every pointer is a device block.
 struct GlmForward::Scratch {
     float *streams[2] = {};      // the mHC streams [T][4][E], alternating between the two hc_posts' target
@@ -328,8 +334,15 @@ GlmForward::GlmForward(GlmSession& session, std::string& err)
                           "not run",
                           model_.has_draft_experts() ? "have no tier" : "have no grouped kernel for the card");
     }
+    if (ok_ && model_.wide_windows_asked()) {
+        const uint64_t b = (uint64_t) n_kda * kda_first_floats(geo_) * sizeof(float);
+        if (ck(cudaMalloc(reinterpret_cast<void**>(&kda_first_), b), "drafted window's KDA state", err))
+            held_bytes_ += b;
+    }
     ok_ = ok_ && err.empty();
     if (!ok_) {
+        cudaFree(kda_first_);
+        kda_first_ = nullptr;
         cudaFree(conv_pack_);
         conv_pack_ = nullptr;
         cudaFree(mtp_prev_h_);
@@ -358,6 +371,7 @@ GlmForward::~GlmForward() {
     if (mmq_ids_) cudaFree(mmq_ids_);
     if (mmq_bounds_) cudaFree(mmq_bounds_);
     if (row_rows_) cudaFree(row_rows_);
+    if (kda_first_) cudaFree(kda_first_);
     if (mtp_prev_h_) cudaFree(mtp_prev_h_);
     if (mtp_prev_ids_) cudaFree(mtp_prev_ids_);
     if (mtp_logits_) cudaFree(mtp_logits_);
@@ -973,6 +987,9 @@ bool GlmForward::kda_attention(int layer, int kda_layer, float* normed, int T, s
     float* hist = session_.caches().kda_conv(0, kda_layer);
     const float* convp = conv_pack_ + (size_t) kda_layer * 3 * CONV * D;
     const size_t win = (size_t) (CONV - 1) * 3 * D;
+    // A drafted window saves where its first row leaves the layer, for the engine keeping only that row.
+    float* first = kda_first_ && T > 1 && T <= kExpertRows ? kda_first_ + (size_t) kda_layer * kda_first_floats(geo_)
+                                                           : nullptr;
 
     // A window of several tokens: kKdaRows at a time, their conv windows gathered once, their fronts in one launch and
     // the recurrence in one more, each token's the same bits as its own launches.
@@ -991,7 +1008,12 @@ bool GlmForward::kda_attention(int layer, int kda_layer, float* normed, int T, s
             return false;
         kda_front_rows(s->kda_ext, convp, s->a + (size_t) r0 * D, dt, ssm_a, s->b_raw + (size_t) r0 * nH, s->kda_fr, R, nH,
                        HD, session_.stream());
-        if (!kda_scan(state, s->kda_fr, s->kda_o + (size_t) r0 * D, R, nH, HD, HD, session_.stream())) {
+        float* first_state = r0 == 0 ? first : nullptr;
+        if (first_state && CONV > 1 &&
+            !ck(cudaMemcpyAsync(first_state + (size_t) D * HD, s->kda_ext + (size_t) 3 * D, win * sizeof(float),
+                                cudaMemcpyDeviceToDevice, session_.stream()), "first row's conv window", err))
+            return false;
+        if (!kda_scan(state, s->kda_fr, s->kda_o + (size_t) r0 * D, R, nH, HD, HD, session_.stream(), first_state)) {
             err = "glm5next forward: the KDA recurrence does not fit a block's shared memory";
             return false;
         }
@@ -1607,6 +1629,24 @@ bool GlmForward::run(int seq, const int32_t* tokens, int n_tokens, int64_t pos, 
         return false;
     }
     if (n_tokens > cap_ && !grow(n_tokens, err)) return false;
+    // A window that starts one row into the last one: the engine kept only that window's first row, so the KDA caches
+    // go back to where that row left them. Every other cache is indexed by position and is written again in order.
+    if (kda_first_ && pos > 0 && pos != kda_end_ && pos == kda_first_pos_) {
+        const size_t lf = kda_first_floats(geo_), sf = (size_t) geo_.n_head * geo_.kda_head_dim * geo_.kda_head_dim;
+        int kl = 0;
+        for (int l = 0; l < geo_.n_model_layers(); ++l) {
+            if (geo_.is_mla(l)) continue;
+            const float* src = kda_first_ + (size_t) kl * lf;
+            if (!ck(cudaMemcpyAsync(session_.caches().kda_state(0, kl), src, sf * sizeof(float),
+                                    cudaMemcpyDeviceToDevice, session_.stream()), "KDA state back", err) ||
+                (lf > sf && !ck(cudaMemcpyAsync(session_.caches().kda_conv(0, kl), src + sf, (lf - sf) * sizeof(float),
+                                                cudaMemcpyDeviceToDevice, session_.stream()), "KDA conv back", err)))
+                return false;
+            ++kl;
+        }
+    }
+    kda_first_pos_ = kda_first_ && n_tokens > 1 && n_tokens <= kExpertRows ? pos + 1 : -1;
+    kda_end_ = pos + n_tokens;
     // The tier counts tokens for its placement bookkeeping; a window is one row per token.
     if (core::ExpertTier* tier = model_.tier()) {
         tier->begin_token(n_tokens);
@@ -1737,7 +1777,7 @@ bool GlmForward::copy_row_logits(float* out, std::string& err) {
               "row logits", err);
 }
 
-uint64_t forward_footprint_bytes(const Geometry& g, const Pack& p) {
+uint64_t forward_footprint_bytes(const Geometry& g, const Pack& p, bool wide) {
     // The widest packed input sets the q8_1 activation block; the constructor measures the same thing over the tensors
     // it accepts, and the pack's table is that set plus anything it refuses, so the answer here is never smaller.
     int kqmax = 0;
@@ -1760,6 +1800,7 @@ uint64_t forward_footprint_bytes(const Geometry& g, const Pack& p) {
     int n_kda = 0;
     for (int l = 0; l < g.n_model_layers(); ++l) if (!g.is_mla(l)) ++n_kda;
     if (D > 0) bytes += (uint64_t) n_kda * 3 * g.conv * D * sizeof(float);
+    if (wide) bytes += (uint64_t) n_kda * kda_first_floats(g) * sizeof(float);
     // A window wider than the narrow product's columns multiplies a packed weight through MMQ, which steps along its
     // rows 256 values at a time: a weight whose rows are shorter than a whole tile gets a padded copy of its own bytes,
     // kept for the rest of the session. Which of them that is comes from the same kernel's rule.
