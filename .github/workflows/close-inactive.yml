@@ -24,11 +24,12 @@ concurrency:
   group: close-inactive
   cancel-in-progress: false
 
+# Set as repository variables (Settings > Secrets and variables > Actions > Variables). Scheduled runs only log what they
+# would close unless CLOSE_INACTIVE_DRY_RUN is "false"; a missing or non-positive day count fails the run.
 env:
-  INACTIVE_DAYS: "5"
-  STALE_DAYS: "90"
-  # Scheduled runs only log what they would close while this is "true"; set it to "false" to let them close issues.
-  SCHEDULED_DRY_RUN: "true"
+  INACTIVE_DAYS: ${{ vars.CLOSE_INACTIVE_DAYS }}
+  STALE_DAYS: ${{ vars.CLOSE_STALE_DAYS }}
+  SCHEDULED_DRY_RUN: ${{ vars.CLOSE_INACTIVE_DRY_RUN }}
 
 jobs:
   close:
