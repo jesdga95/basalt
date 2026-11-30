@@ -117,7 +117,7 @@ int main() {
                 acc = fmaf(wv[2 * n + c], hs[2 * 3 * n + c], acc);
                 acc = fmaf(wv[1 * n + c], hs[1 * 3 * n + c], acc);
                 acc = fmaf(wv[0 * n + c], hs[0 * 3 * n + c], acc);
-                const float y = acc / (1.0f + std::expf(-acc));
+                const float y = acc / (1.0f + std::exp(-acc));
                 (s == 0 ? y0 : s == 1 ? y1 : y2)[ch] = y;
             }
         }
@@ -139,8 +139,8 @@ int main() {
             kn_cpu[c] = y1[ch] * norm_k;
             v_cpu[c] = y2[ch];
             const float gr = basalt::models::glm5next::kGateLowerBound /
-                             (1.0f + std::expf(a_neg[h] * (a[c] + dt[c])));  // lb * sigmoid(-(a_neg * S))
-            g_cpu[c] = std::expf(gr);
+                             (1.0f + std::exp(a_neg[h] * (a[c] + dt[c])));  // lb * sigmoid(-(a_neg * S))
+            g_cpu[c] = std::exp(gr);
         }
         beta_cpu[h] = 1.0f / (1.0f + std::exp(-b_raw[h]));
     }

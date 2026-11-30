@@ -96,7 +96,7 @@ int main() {
                 }
                 float den = 0.0f, acc = 0.0f;
                 for (int s = 0; s < kpool; ++s) {
-                    const float e = std::expf(sc[s] - m);
+                    const float e = std::exp(sc[s] - m);
                     den += e;
                     acc = std::fmaf(e, key[base + (size_t) s * hd], acc);
                 }

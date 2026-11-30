@@ -103,7 +103,7 @@ int main() {
             const float scale = 1.0f / std::sqrt(butterfly_fold(part) / (float) hd + kEps);
             for (int d = 0; d < hd; ++d) {
                 const size_t i = (size_t) r * hd + d;
-                out_cpu[i] = o[i] * scale * w[d] / (1.0f + std::expf(-z[i]));
+                out_cpu[i] = o[i] * scale * w[d] / (1.0f + std::exp(-z[i]));
             }
         }
 
