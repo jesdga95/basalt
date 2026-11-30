@@ -79,23 +79,29 @@ uint64_t mla_scratch_units(const Geometry& g, uint64_t context) {
 
 /// A window the free device memory cannot carry is refused with the number that would fit, rather than failing inside
 /// cudaMalloc halfway through a request. The caches are already allocated, so what is free now is what a window has,
-/// less what the pass holds outside one - the memory plan() made the expert tier promise to leave (model.cpp). When
-/// something else spent it anyway, the tier's card copies are the room to ask for: `lend` gives up the fewest slots,
-/// and a prompt this wide routes to most of a layer's experts and reaches them in RAM either way.
+/// less what the pass holds outside one - the memory plan() made the expert tier promise to leave (model.cpp). Two
+/// things already on the card are not spent: the window scratch the pass holds now, which a resize frees before it
+/// allocates the new one, and the part of the pass's footprint it has already taken, which `free` has paid for once.
+/// When something else spent the room anyway, the tier's card copies are the room to ask for: `lend` gives up the
+/// fewest slots, and a tier without a segmented arena gives up the slots beside it.
 int GlmSession::window_cap() {
     const Geometry& g = model_.geo();
-    const uint64_t extra = mla_scratch_units(g, context_), own = model_.footprint_bytes();
+    const uint64_t extra = mla_scratch_units(g, context_);
+    const uint64_t held = forward_ ? forward_->held_bytes() : 0, own_all = model_.footprint_bytes();
+    const uint64_t own = own_all > held ? own_all - held : 0;
+    const uint64_t scratch = forward_ ? forward_->scratch_units() * 4ull : 0;
     // One token's worth of window, the plan's own cost plus the attention's workspace, and the margin the plan leaves.
     const uint64_t one = prefillp::window_bytes(g, context_, 1) + 4ull * extra;
     for (int pass = 0;; ++pass) {
-        size_t free_bytes = 0, total_bytes = 0;
-        if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) return std::numeric_limits<int>::max();
+        size_t free_now = 0, total_bytes = 0;
+        if (cudaMemGetInfo(&free_now, &total_bytes) != cudaSuccess) return std::numeric_limits<int>::max();
+        const uint64_t free_bytes = (uint64_t) free_now + scratch;
         const int cap = prefillp::max_chunk(g, context_, free_bytes > own ? free_bytes - own : 0, extra);
         if (cap > 0) return cap;
         if (pass) {
             basalt::log::warn("basalt glm5next session",
-                              "no window fits: %.0f MiB free, the pass holds %.0f MiB outside a window and a token's "
-                              "window costs %.0f MiB",
+                              "no window fits: %.0f MiB free, the pass still takes %.0f MiB outside a window and a "
+                              "token's window costs %.0f MiB",
                               free_bytes / 1048576.0, own / 1048576.0, one / 1048576.0);
             return 0;
         }
@@ -103,11 +109,11 @@ int GlmSession::window_cap() {
         if (!t) return 0;
         const uint64_t need = own + one + prefillp::kMargin > free_bytes ? own + one + prefillp::kMargin - free_bytes : 1;
         if (!t->partial_lend()) {
+            t->shrink();
             basalt::log::warn("basalt glm5next session",
-                              "%.0f MiB short of a window, and the expert tier's card arena is one allocation it cannot "
-                              "lend part of",
+                              "%.0f MiB short of a window: the expert tier gives up the card copies beside its arena",
                               need / 1048576.0);
-            return 0;
+            continue;
         }
         if (!t->lend(need)) {
             basalt::log::warn("basalt glm5next session",
@@ -122,6 +128,8 @@ int GlmSession::window_cap() {
 }
 
 model::Result GlmSession::check_fits(int n_tokens) {
+    // A window the scratch already covers allocates nothing: a decode step after a prompt always runs.
+    if (forward_ && n_tokens <= forward_->window_cap()) return {model::Status::Ok, ""};
     const int cap = window_cap();
     if (n_tokens <= cap) return {model::Status::Ok, ""};
     return {model::Status::Refused,

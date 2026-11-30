@@ -78,6 +78,9 @@ public:
     /// for. `forward_footprint_bytes` bounds these for the window cap and the tier reserve; the forward test holds the
     /// two against each other, so a bound that stops covering them cannot pass unnoticed.
     uint64_t memo_bytes() const { return memo_bytes_ + (big_val_ ? big_values_ * sizeof(float) : 0); }
+    /// What of `forward_footprint_bytes` the pass has already taken: the buffers its constructor allocated and the
+    /// copies it has made so far. The window cap books only the rest of the footprint against the free memory.
+    uint64_t held_bytes() const { return held_bytes_ + memo_bytes(); }
 
     /// The 4-byte units of device scratch the current window actually allocated, and the window it is sized for. The
     /// prefill plan's bound is checked against these by the forward test, which is what keeps the two honest.
@@ -226,6 +229,7 @@ private:
     /// The bytes this pass has taken for the copies it keeps - the fp32 rows of packed weights and the padded MMQ
     /// copies, not the one big slot it reuses - so `memo_bytes` can say what it ended up holding.
     uint64_t memo_bytes_ = 0;
+    uint64_t held_bytes_ = 0;          ///< the constructor's buffers that the footprint counts
     std::vector<int32_t> host_bounds_; ///< {0, rows}, staged for the copy to mmq_bounds_
     void* ex_scr_ = nullptr;           ///< kernels::native_expert_grouped's scratch
     float* ex_rows_ = nullptr;         ///< the experts the card computed: kMaxSumRows rows of n_embd

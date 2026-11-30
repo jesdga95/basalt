@@ -210,6 +210,8 @@ GlmForward::GlmForward(GlmSession& session, std::string& err)
             !ck(cudaMemset(dq8_, 0, qbytes), "quantized projection activations", err)) {
             if (dq8_) cudaFree(dq8_);
             dq8_ = nullptr;
+        } else {
+            held_bytes_ += qbytes;
         }
     }
     // A window wider than those eight columns multiplies a packed weight through the engine's prefill MMQ path: the
@@ -236,6 +238,9 @@ GlmForward::GlmForward(GlmSession& session, std::string& err)
             !ck(cudaMalloc(reinterpret_cast<void**>(&plan_dev_[0]), sizeof(ExpertPlan)), "expert plan", err) ||
             !ck(cudaMalloc(reinterpret_cast<void**>(&plan_dev_[1]), sizeof(ExpertPlan)), "expert plan 2", err))
             return;
+        held_bytes_ += kernels::native_q8_1_bytes(E, kExpertRows) +
+                       kernels::native_expert_scratch_bytes(kMaxSumRows, geo_.n_ff_exp) +
+                       (uint64_t) kMaxSumRows * E * sizeof(float) + 2 * sizeof(ExpertPlan);
         // The word the sums of blocks whose rows the CPU pool or a second card fill queue behind. The card spins on
         // it in host memory, mapped like the rows those writers land.
         if (!ck(cudaHostAlloc(&h_join_, 64, cudaHostAllocMapped | cudaHostAllocPortable), "join word", err) ||
@@ -250,6 +255,7 @@ GlmForward::GlmForward(GlmSession& session, std::string& err)
     if (n_kda == 0) { ok_ = true; return; }
     if (!ck(cudaMalloc(reinterpret_cast<void**>(&conv_pack_),
                        (size_t) n_kda * 3 * geo_.conv * D * sizeof(float)), "packed KDA conv", err)) return;
+    held_bytes_ += (uint64_t) n_kda * 3 * geo_.conv * D * sizeof(float);
     std::vector<float> host, trans;
     int kl = 0;
     // err doubles as the stop flag: the first failure ends the pass, and the pack is rejected as a whole rather than
