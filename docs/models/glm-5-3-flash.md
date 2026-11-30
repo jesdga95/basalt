@@ -234,10 +234,15 @@ python3 tools/convert/convert.py --sections-from BASE.basalt --checkpoint NVFP4_
 
 | test | t/s | ms a window | passes a second |
 | --- | ---: | ---: | ---: |
-| pp16384 | 24 | - | - |
-| tg conv | 14.9 | 67.1 | 14.9 |
-| tg struct | 14.1 | 70.9 | 14.1 |
-| tg prose | 16.9 | 59.2 | 16.9 |
+| pp16384 | 23 | - | - |
+| tg conv | 16.6 | 60.2 | 16.6 |
+| tg struct | 15.9 | 62.9 | 15.9 |
+| tg prose | 18.8 | 53.2 | 18.8 |
+
+Decode is host-bound on this pack: a token is 57.3 ms of wall time (400 tokens, 17.4 tok/s), of which nsys attributes
+17.7 ms to kernels and the rest to the expert tier's promotions and the waits around them. One copy per promotion instead
+of one per 1 MB piece and the indexer key's LayerNorm moved on-device took the same 400 tokens from 64.3 to 57.3 ms; the
+promotions' placement is unchanged (matched-binary traces), so the packs see the same experts in the same order.
 
 T 1, 100 chunks, the tier pinned (`--diag-tier-vram 8`: a token's worth of slots on the card, 8 of the 288 experts a
 layer in 2.17 GiB, the whole 78.0 GiB pool in RAM), 18.5 tokens/s on an RTX 5080 at `--gpu 0 --vram-reserve-mib 512`,
