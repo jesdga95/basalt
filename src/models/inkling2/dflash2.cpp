@@ -86,6 +86,7 @@ void window_range(const Dflash2Geometry& d, int64_t pos, int64_t lo, int64_t& wi
 
 Dflash2Weights::~Dflash2Weights() {
     for (void* p : allocs_) cudaFree(p);
+    for (void* p : host_allocs_) cudaFreeHost(p);
 }
 
 void* Dflash2Weights::dev(size_t bytes, bool& ok) {
@@ -166,8 +167,6 @@ model::Result dflash2_plan(const Pack& pack, core::LoadPlan& reads, int file, in
     w->hidden_norm = f32("dflash2.hidden_norm.weight", kE);
     w->norm = f32("dflash2.norm.weight", kE);
     w->sel_h = bf16("dflash2.selector.hidden.weight", (uint64_t) kDf2Rank * kE);
-    w->pred = bf16("dflash2.selector.pred", (uint64_t) g.n_vocab * kDf2Rank);
-    w->succ = bf16("dflash2.selector.succ", (uint64_t) g.n_vocab * kDf2Rank);
     w->mask = (float*) w->dev((size_t) kE * 4, ok);
 
     w->layer.assign((size_t) d.n_layers, Dflash2Layer{});
@@ -216,6 +215,44 @@ model::Result dflash2_plan(const Pack& pack, core::LoadPlan& reads, int file, in
     w->head_fp4 = w->dev(bk::nvfp4p::bytes(w->head_rows, kE), ok);
     w->head_fp4_scale = (float*) w->dev(4, ok);
     if (!w->head_ids.empty()) w->head_map = (int32_t*) w->dev(w->head_ids.size() * 4, ok);
+    if (w->head_ids.empty()) {
+        w->pred = bf16("dflash2.selector.pred", (uint64_t) g.n_vocab * kDf2Rank);
+        w->succ = bf16("dflash2.selector.succ", (uint64_t) g.n_vocab * kDf2Rank);
+    } else {   // the card holds the shortlist's selector rows (gathered at finish); the whole tables load to mapped host memory
+        auto host_table = [&](const std::string& name, uint16_t*& host, const uint16_t*& dev_view) {
+            const uint64_t want = (uint64_t) g.n_vocab * kDf2Rank * 2;
+            const TensorRef* t = pack.find(name);
+            if (!ok) return;
+            if (!t || t->type != kTypeBF16 || t->bytes != want) {
+                err = name + (t ? " has another type or size" : " is missing");
+                ok = false;
+                return;
+            }
+            void* h = nullptr;
+            if (cudaHostAlloc(&h, want, cudaHostAllocMapped) != cudaSuccess) {
+                err = "out of pinned host memory for " + name;
+                ok = false;
+                return;
+            }
+            w->host_allocs_.push_back(h);
+            void* view = nullptr;
+            cudaHostGetDevicePointer(&view, h, 0);
+            host = static_cast<uint16_t*>(h);
+            dev_view = static_cast<const uint16_t*>(view);
+            core::LoadItem it;
+            it.file = file;
+            it.off = t->offset;
+            it.bytes = t->bytes;
+            it.host = static_cast<uint8_t*>(h);
+            it.conv = core::Conv::Copy;
+            reads.add(it);
+        };
+        host_table("dflash2.selector.pred", w->pred_host_, w->pred_all);
+        host_table("dflash2.selector.succ", w->succ_host_, w->succ_all);
+        w->pred = (uint16_t*) w->dev(w->head_ids.size() * kDf2Rank * 2, ok);
+        w->succ = (uint16_t*) w->dev(w->head_ids.size() * kDf2Rank * 2, ok);
+        w->col_of = (int32_t*) w->dev((size_t) g.n_vocab * 4, ok);
+    }
     if (!ok) return fail(err.empty() ? "out of device memory" : err);
     if (!w->head_ids.empty())
         basalt::log::info("basalt inkling2", "drafter head: %d of %d tokens (--draft-vocab %s)", w->head_cols, g.n_vocab,
@@ -274,6 +311,19 @@ model::Result Dflash2Weights::finish(const void* head_q8, const uint16_t* emb, c
                                 rb);
                 cudaFreeHost(whole);
                 cudaMemcpyAsync(head_map, head_ids.data(), head_ids.size() * 4, cudaMemcpyHostToDevice, s);
+                // the selector's shortlisted rows from the whole tables in host memory, and each token's row (-1: host)
+                const size_t sb = (size_t) kDf2Rank * 2;
+                std::vector<uint16_t> rows(head_ids.size() * kDf2Rank);
+                std::vector<int32_t> col((size_t) n_vocab, -1);
+                for (size_t c = 0; c < head_ids.size(); ++c) col[(size_t) head_ids[c]] = (int32_t) c;
+                for (const auto& [dst, src] : {std::pair<uint16_t*, const uint16_t*>{pred, pred_host_}, {succ, succ_host_}}) {
+                    for (size_t c = 0; c < head_ids.size(); ++c)
+                        std::memcpy(&rows[c * kDf2Rank], src + (size_t) head_ids[c] * kDf2Rank, sb);
+                    if (cudaMemcpy(dst, rows.data(), rows.size() * 2, cudaMemcpyHostToDevice) != cudaSuccess)
+                        throw std::runtime_error("copying the DFlash 2 selector shortlist failed");
+                }
+                if (cudaMemcpy(col_of, col.data(), col.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess)
+                    throw std::runtime_error("copying the DFlash 2 selector map failed");
             }
             void* dpad = nullptr;
             cudaHostGetDevicePointer(&dpad, padded, 0);
@@ -679,7 +729,7 @@ void Dflash2Hook::stage(int k, int n, void* stream) {
     dflash2_top16(s.logits, w.head, true, s.hq, n, w.n_vocab, shortlist ? w.head_rows : w.n_vocab, d.logit_softcap, s.top_scr,
                   s.cand, s.tail_lse, stream, w.head_map, w.head_cols);
     dflash2_select(meta_d_, 2, s.cand, s.tail_lse, s.g, w.pred, w.succ, 1, n, d.logit_softcap, ids_d_, kDf2Block,
-                   conf_d_, kDf2Block, stream);
+                   conf_d_, kDf2Block, stream, w.col_of, w.pred_all, w.succ_all);
     cudaMemcpyAsync(ids_h_, ids_d_, (size_t) n * 4, cudaMemcpyDeviceToHost, (cudaStream_t) stream);
     cudaMemcpyAsync(conf_h_, conf_d_, (size_t) n * 4, cudaMemcpyDeviceToHost, (cudaStream_t) stream);
 }
@@ -1158,7 +1208,8 @@ model::Result Dflash2Batch::draft(Dflash2Hook* const* hooks, const int32_t* anch
             dflash2_top16(logits_, w.head, true, hq_, D_rows, w.n_vocab, w.head_rows, d.logit_softcap, top_scr_, cand_, tail_lse_, st,
                           w.head_map, w.head_cols);
             dflash2_select(meta_d_ + 2 * s0, 2, cand_, tail_lse_, g_, w.pred, w.succ, cn, n_max, d.logit_softcap,
-                           ids_d_ + (size_t) s0 * kDf2Block, kDf2Block, conf_d_ + (size_t) s0 * kDf2Block, kDf2Block, st);
+                           ids_d_ + (size_t) s0 * kDf2Block, kDf2Block, conf_d_ + (size_t) s0 * kDf2Block, kDf2Block, st,
+                           w.col_of, w.pred_all, w.succ_all);
         }
         cudaMemcpyAsync(ids_h_, ids_d_, (size_t) B * kDf2Block * 4, cudaMemcpyDeviceToHost, st);
         cudaMemcpyAsync(conf_h_, conf_d_, (size_t) B * kDf2Block * 4, cudaMemcpyDeviceToHost, st);

@@ -87,8 +87,11 @@ void dflash2_top16(const float* logits, const void* head_q8, bool head_planes, c
 /// Walks the bilinear candidate selector across `n_drafts` steps for `count` slots using 16 warps (one warp per candidate,
 /// 128-bit uint4 codebook loads). Applies after-correction softcapping `cap * tanh(raw_sc / cap)`; when `tail_lse` is
 /// non-null, `conf_out` is the full-vocabulary calibrated probability `exp(top) / (sum_16 exp(capped) + Z_tail)`.
+/// With `col_of` ([n_vocab]: a token's row among the shortlisted `pred`/`succ` rows, or -1), an unlisted token's row is
+/// read from `pred_all` / `succ_all` (the whole tables, in mapped host memory).
 void dflash2_select(const int32_t* meta, int meta_stride, const int32_t* cand, const float* tail_lse, const float* g,
                     const uint16_t* pred, const uint16_t* succ, int count, int n_drafts, float cap, int32_t* ids_out,
-                    int ids_stride, float* conf_out, int conf_stride, void* stream);
+                    int ids_stride, float* conf_out, int conf_stride, void* stream, const int32_t* col_of = nullptr,
+                    const uint16_t* pred_all = nullptr, const uint16_t* succ_all = nullptr);
 
 }  // namespace basalt::models::inkling2

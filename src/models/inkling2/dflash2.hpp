@@ -63,6 +63,9 @@ public:
     int head_cols = 0;                   ///< the head's scored columns: n_vocab, or the shortlist's size (--draft-vocab)
     int32_t* head_map = nullptr;         ///< with a shortlist: column -> token id [head_cols] (device), else null
     std::vector<int32_t> head_ids;       ///< the shortlist's token ids in column order (host), empty without one
+    int32_t* col_of = nullptr;           ///< with a shortlist: token -> its row in `pred`/`succ` [n_vocab] or -1 (device)
+    const uint16_t* pred_all = nullptr;  ///< with a shortlist: the whole selector tables in mapped host memory (device
+    const uint16_t* succ_all = nullptr;  ///< pointers), read for a token the shortlist does not hold
     const void* head = nullptr;          ///< target's Q8 head (q8_planes at runtime after InklingModel::finish)
     const uint16_t* embedding = nullptr; ///< target's BF16 embedding rows (mapped host memory)
     const float* embed_norm = nullptr;   ///< target's F32 embedding RMSNorm weights
@@ -90,6 +93,8 @@ private:
     friend model::Result dflash2_plan(const Pack&, core::LoadPlan&, int, int, std::unique_ptr<Dflash2Weights>&);
     void* dev(size_t bytes, bool& ok);
     std::vector<void*> allocs_;
+    std::vector<void*> host_allocs_;     ///< pinned host buffers (the whole selector tables with a shortlist)
+    uint16_t *pred_host_ = nullptr, *succ_host_ = nullptr;
     uint64_t bytes_ = 0;
     bool finished_ = false;
 };

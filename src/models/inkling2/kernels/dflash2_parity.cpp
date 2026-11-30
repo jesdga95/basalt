@@ -793,6 +793,66 @@ void test_top16_shortlist() {
     cudaFree(planes_d); cudaFree(hq_d); cudaFree(logits_d); cudaFree(map_d); cudaFree(scr_d); cudaFree(cand_d); cudaFree(tail_d);
 }
 
+// The selector with a shortlist: the card holds the listed tokens' pred/succ rows, an unlisted token's row is read from
+// the whole tables in mapped host memory. Its ids and confidences bitwise those of the whole tables, with an unlisted
+// anchor and unlisted candidates among listed ones.
+void test_select_shortlist() {
+    const int n_dr = 7, V = 2048, count = 3;
+    const float cap = 30.0f;
+    const auto pred_h = bf16s(randn((size_t) V * kDf2Rank, 0.25f)), succ_h = bf16s(randn((size_t) V * kDf2Rank, 0.25f));
+    const auto g_h = randn((size_t) count * n_dr * kDf2Rank, 0.5f);
+    std::vector<int32_t> cand_h((size_t) count * n_dr * 32);
+    std::vector<float> tail_h((size_t) count * n_dr * 2);
+    for (int r = 0; r < count * n_dr; ++r) {
+        for (int c = 0; c < kDf2TopK; ++c) {
+            cand_h[(size_t) r * 32 + c] = (r * 131 + c * 97 + 11) % V;
+            const float lv = 4.0f - 0.3f * (float) c + 0.01f * (float) (r % 5);
+            std::memcpy(&cand_h[(size_t) r * 32 + 16 + c], &lv, 4);
+        }
+        tail_h[(size_t) 2 * r] = 2.0f;
+        tail_h[(size_t) 2 * r + 1] = 5.0f;
+    }
+    const std::vector<int32_t> meta_h = {1999, 0, 7, 0, 1500, 0};   // slot 0's and 2's anchors are not listed
+    std::vector<int32_t> col((size_t) V, -1), ids_list;
+    for (int t = 0; t < V; t += 2)
+        if (t != 1999 && t != 1500 && t % 6 != 4) ids_list.push_back(t);   // even tokens, a third of them left out
+    std::vector<uint16_t> pred_s(ids_list.size() * kDf2Rank), succ_s(ids_list.size() * kDf2Rank);
+    for (size_t c = 0; c < ids_list.size(); ++c) {
+        col[(size_t) ids_list[c]] = (int32_t) c;
+        std::memcpy(&pred_s[c * kDf2Rank], &pred_h[(size_t) ids_list[c] * kDf2Rank], kDf2Rank * 2);
+        std::memcpy(&succ_s[c * kDf2Rank], &succ_h[(size_t) ids_list[c] * kDf2Rank], kDf2Rank * 2);
+    }
+    uint16_t *pred_d = dev(pred_h), *succ_d = dev(succ_h), *pred_sd = dev(pred_s), *succ_sd = dev(succ_s);
+    void *pred_host = nullptr, *succ_host = nullptr, *pred_view = nullptr, *succ_view = nullptr;
+    cudaHostAlloc(&pred_host, pred_h.size() * 2, cudaHostAllocMapped);
+    cudaHostAlloc(&succ_host, succ_h.size() * 2, cudaHostAllocMapped);
+    std::memcpy(pred_host, pred_h.data(), pred_h.size() * 2);
+    std::memcpy(succ_host, succ_h.data(), succ_h.size() * 2);
+    cudaHostGetDevicePointer(&pred_view, pred_host, 0);
+    cudaHostGetDevicePointer(&succ_view, succ_host, 0);
+    float *g_d = dev(g_h), *tail_d = dev(tail_h);
+    int32_t *cand_d = dev(cand_h), *meta_d = dev(meta_h), *col_d = dev(col);
+    int32_t* ids_a = zeros<int32_t>((size_t) count * kDf2Block);
+    int32_t* ids_b = zeros<int32_t>((size_t) count * kDf2Block);
+    float* conf_a = zeros<float>((size_t) count * kDf2Block);
+    float* conf_b = zeros<float>((size_t) count * kDf2Block);
+    dflash2_select(meta_d, 2, cand_d, tail_d, g_d, pred_d, succ_d, count, n_dr, cap, ids_a, kDf2Block, conf_a, kDf2Block,
+                   nullptr);
+    dflash2_select(meta_d, 2, cand_d, tail_d, g_d, pred_sd, succ_sd, count, n_dr, cap, ids_b, kDf2Block, conf_b, kDf2Block,
+                   nullptr, col_d, static_cast<const uint16_t*>(pred_view), static_cast<const uint16_t*>(succ_view));
+    const auto ia = host(ids_a, (size_t) count * kDf2Block), ib = host(ids_b, (size_t) count * kDf2Block);
+    const auto ca = host(conf_a, (size_t) count * kDf2Block), cb = host(conf_b, (size_t) count * kDf2Block);
+    bool listed_unlisted = false;
+    for (int r = 0; r < count * n_dr; ++r)
+        for (int c = 0; c < kDf2TopK; ++c) listed_unlisted |= col[(size_t) cand_h[(size_t) r * 32 + c]] < 0;
+    const bool ok = ia == ib && std::memcmp(ca.data(), cb.data(), ca.size() * 4) == 0 && listed_unlisted;
+    std::printf("  %-44s %s\n", "select shortlist: ids + conf vs whole tables", ok ? "bitwise PASS" : "FAIL");
+    if (!ok) ++failures;
+    cudaFree(pred_d); cudaFree(succ_d); cudaFree(pred_sd); cudaFree(succ_sd); cudaFree(g_d); cudaFree(tail_d);
+    cudaFree(cand_d); cudaFree(meta_d); cudaFree(col_d); cudaFree(ids_a); cudaFree(ids_b); cudaFree(conf_a); cudaFree(conf_b);
+    cudaFreeHost(pred_host); cudaFreeHost(succ_host);
+}
+
 // The selection's cutoffs, exact against the CPU. A 200,064-row head: in row 0 the 64th and 65th candidates tie on their
 // logit and their head rows are equal and far above the rest (only the lower id is rescored, and kept first), and the 16th
 // and 17th kept tie on their rescore (the lower id kept); row 1 has -inf logits. A 12,298-row head (a last chunk of 10
@@ -962,6 +1022,7 @@ int main(int argc, char** argv) {
     test_top16_rescore(bench);
     test_top16_cutoffs();
     test_top16_shortlist();
+    test_select_shortlist();
     test_select_empty();
     test_head_screen(bench);
     return failures ? 1 : 0;
