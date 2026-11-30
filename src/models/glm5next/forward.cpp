@@ -36,6 +36,7 @@
 #include "models/glm5next/kernels/kpool.hpp"
 #include "models/glm5next/kernels/mla_sparse.hpp"
 #include "models/glm5next/model.hpp"
+#include "models/glm5next/prefill_plan.hpp"
 #include "models/glm5next/prompt_moe.hpp"
 #include "models/glm5next/session.hpp"
 
@@ -475,7 +476,7 @@ bool GlmForward::grow(int max_tokens, std::string& err) {
     good &= alloc(&s->tmp, (size_t) T * wider, "scratch rows");
     good &= alloc(&s->stage_k, ((size_t) T / KP + 2) * KP * IDD, "pool staging");
     good &= alloc(&s->stage_g, ((size_t) T / KP + 2) * KP * IDD, "pool staging");
-    good &= alloc(&s->mla_ws, mla_sparse_workspace_floats(T, nH, n_sel_max), "MLA workspace");
+    good &= alloc(&s->mla_ws, mla_sparse_workspace_floats(std::min(T, prefillp::kMlaRows), nH, n_sel_max), "MLA workspace");
     good &= alloc(&s->attn_out, TE, "attention output");
     good &= alloc(&s->ffn_out, TE, "FFN output");
     if (drafts_) {
@@ -1127,8 +1128,14 @@ bool GlmForward::mla_read(int layer, int T, float* latent, const int32_t* ids, i
         !ck(cudaMemcpyAsync(s->cache_len, host_len, (size_t) T * sizeof(int32_t), cudaMemcpyHostToDevice,
                             session_.stream()), "cache lengths", err))
         return false;
-    mla_sparse(s->q_abs, latent, ids, s->cache_len, s->attn_h, 1.0f / std::sqrt((float) QK), T, nH, n_sel, s->mla_ws,
-               session_.stream());
+    // kMlaRows rows a read: a row's attention is its own (its split partials are combined per row), so the rows come
+    // out the same however the window is cut, and the workspace stays the size of one read
+    for (int t0 = 0; t0 < T; t0 += prefillp::kMlaRows) {
+        const int nt = std::min(prefillp::kMlaRows, T - t0);
+        mla_sparse(s->q_abs + (size_t) t0 * nH * KV, latent, ids + (size_t) t0 * n_sel, s->cache_len + t0,
+                   s->attn_h + (size_t) t0 * nH * KV, 1.0f / std::sqrt((float) QK), nt, nH, n_sel, s->mla_ws,
+                   session_.stream());
+    }
     if (!ck(cudaGetLastError(), "mla_sparse", err)) return false;
     // The attention's per-head latents, each through its own [kv_lora][v_dim] matrix, into the [n_head*v_dim] row
     // the output projection reads. `attn_h` is [T][n_head][kv_lora], so this is the same per-head product as the key

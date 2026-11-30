@@ -20,6 +20,8 @@
 namespace basalt::models::glm5next::prefillp {
 
 constexpr int kMaxChunk = 8192;            // past this, a chunk is limited by the memory bound anyway
+constexpr int kMlaRows = 64;               // the rows one sparse-attention read covers: its workspace is a few MB a
+                                           // row, so a window reads its attention this many rows at a time
 constexpr int kPromptTile = 128;           // the identity row map's slack past the last row, the widest MMQ tile
 constexpr uint64_t kMargin = 1ull << 26;   // slack beside a chunk for what the plan still does not count (a few MB of
                                            // mmq activation rows and cudaMalloc rounding; the sparse attention's

@@ -68,12 +68,28 @@ GlmForward* GlmSession::forward(std::string& err) {
 }
 
 namespace {
-/// The scratch the sparse attention adds per token: the one part of a window's cost the plan cannot size, because the
-/// number belongs to that kernel (the contract prefill_plan.hpp spells out). Leaving it out under-books the window.
+/// The scratch the sparse attention adds per row it reads: the one part of a window's cost the plan cannot size, because
+/// the number belongs to that kernel (the contract prefill_plan.hpp spells out). A window reads its attention
+/// prefillp::kMlaRows rows at a time, so its workspace grows with the window up to that many rows and then stays.
 uint64_t mla_scratch_units(const Geometry& g, uint64_t context) {
     const int kp = g.kpool > 0 ? g.kpool : 1;
     const int n_top = std::max(1, std::min((int) (context / (uint64_t) kp), g.idx_top_k / kp));
     return mla_sparse_workspace_floats(1, g.n_head, cell_expand_n_sel(g.kpool, n_top, true));
+}
+
+/// The longest window `avail` bytes carry, the attention's workspace included.
+int fit_window(const Geometry& g, uint64_t context, uint64_t avail) {
+    const uint64_t extra = mla_scratch_units(g, context);
+    const int short_cap = prefillp::max_chunk(g, context, avail, extra);
+    if (short_cap < prefillp::kMlaRows) return short_cap;
+    const uint64_t ws = 4ull * extra * prefillp::kMlaRows;
+    return avail > ws ? std::max(short_cap, prefillp::max_chunk(g, context, avail - ws)) : short_cap;
+}
+
+/// The bytes a window of `tokens` takes, the attention's workspace included.
+uint64_t window_cost(const Geometry& g, uint64_t context, int tokens) {
+    return prefillp::window_bytes(g, context, tokens) +
+           4ull * mla_scratch_units(g, context) * (uint64_t) std::min(tokens, prefillp::kMlaRows);
 }
 }  // namespace
 
@@ -86,17 +102,16 @@ uint64_t mla_scratch_units(const Geometry& g, uint64_t context) {
 /// fewest slots, and a tier without a segmented arena gives up the slots beside it.
 int GlmSession::window_cap() {
     const Geometry& g = model_.geo();
-    const uint64_t extra = mla_scratch_units(g, context_);
     const uint64_t held = forward_ ? forward_->held_bytes() : 0, own_all = model_.footprint_bytes();
     const uint64_t own = own_all > held ? own_all - held : 0;
     const uint64_t scratch = forward_ ? forward_->scratch_units() * 4ull : 0;
     // One token's worth of window, the plan's own cost plus the attention's workspace, and the margin the plan leaves.
-    const uint64_t one = prefillp::window_bytes(g, context_, 1) + 4ull * extra;
+    const uint64_t one = window_cost(g, context_, 1);
     for (int pass = 0;; ++pass) {
         size_t free_now = 0, total_bytes = 0;
         if (cudaMemGetInfo(&free_now, &total_bytes) != cudaSuccess) return std::numeric_limits<int>::max();
         const uint64_t free_bytes = (uint64_t) free_now + scratch;
-        const int cap = prefillp::max_chunk(g, context_, free_bytes > own ? free_bytes - own : 0, extra);
+        const int cap = fit_window(g, context_, free_bytes > own ? free_bytes - own : 0);
         if (cap > 0) return cap;
         if (pass) {
             basalt::log::warn("basalt glm5next session",

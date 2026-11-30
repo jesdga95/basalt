@@ -357,14 +357,15 @@ int main() {
         if (!ferr.empty()) std::printf("  forward: %s\n", ferr.c_str());
         if (fwd) {
             // the planner counts the rows the pass allocates; the sparse attention's workspace is the kernel's own,
-            // so the two together have to cover what the pass really asked the device for
+            // sized for the rows one read covers, so the two together have to cover what the pass really asked the device for
             const auto& geo = model.geo();
             const uint64_t n_pool = sess->context() / (uint64_t) geo.kpool;
             const int n_top = std::max(1, std::min((int) n_pool, geo.idx_top_k / geo.kpool));
             const int n_sel = basalt::models::glm5next::cell_expand_n_sel(geo.kpool, n_top, true);
             const uint64_t bound =
                 basalt::models::glm5next::prefillp::window_units(geo, sess->context(), fwd->window_cap()) +
-                basalt::models::glm5next::mla_sparse_workspace_floats(fwd->window_cap(), geo.n_head, n_sel);
+                basalt::models::glm5next::mla_sparse_workspace_floats(
+                    std::min(fwd->window_cap(), basalt::models::glm5next::prefillp::kMlaRows), geo.n_head, n_sel);
             check(fwd->scratch_units() <= bound, "the scratch stays inside the prefill plan's bound");
             check(fwd->scratch_units() * 2 > bound, "the bound is close to the real allocation, not a fudge factor");
         }
