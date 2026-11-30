@@ -60,6 +60,15 @@ int main() {
         return std::equal(a, a + n_ids, b);
     };
     {
+        std::vector<FakeCk> checks;
+        check(basalt::program::serve::stopped_prompt_checkpoint(checks) == nullptr,
+              "a stop before any completed part offers no prefix to cache");
+        checks = {{{1, 2, 3, 4}, {7}}, {{1, 2}, {}}, {{}, {}}};
+        const FakeCk* ck = basalt::program::serve::stopped_prompt_checkpoint(checks);
+        check(ck == &checks[0] && ck->imgs == std::vector<int32_t>{7},
+              "a stopped prompt keeps its longest completed part and its image identity, regardless of checkpoint order");
+    }
+    {
         const std::vector<int32_t> live = {1, 2, 3, 4, 5};
         std::vector<FakeCk> checks = {
             {{1, 2}, {}},

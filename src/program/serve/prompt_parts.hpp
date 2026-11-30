@@ -9,6 +9,16 @@
 
 namespace basalt::program::serve {
 
+/// The last complete part of a stopped prompt. The session may have advanced past it, so its running state
+/// must be mounted before its tokens can become a live conversation again.
+template <class Checkpoint>
+const Checkpoint* stopped_prompt_checkpoint(const std::vector<Checkpoint>& checks) {
+    const Checkpoint* best = nullptr;
+    for (const Checkpoint& c : checks)
+        if (!c.ids.empty() && (best == nullptr || c.ids.size() > best->ids.size())) best = &c;
+    return best;
+}
+
 /// The chain's root of a prompt read from token 0: its first turn boundary below `below` (the end of the system prompt,
 /// with the tools), when at least `min_tokens` precede it; -1 for none.  A boundary whose role is `reply_role` opens
 /// the model's own reply: that is the new turn's header (a prompt with no system turn), which no other chat shares, so
