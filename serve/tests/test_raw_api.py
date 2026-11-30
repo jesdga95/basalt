@@ -85,6 +85,14 @@ class RawApi(unittest.TestCase):
 
 
 class Completions(RawApi):
+    def test_logit_bias_reaches_the_engine(self):
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                status, text = self.post("/v1/completions", {"prompt": "Hello", "max_tokens": 1, "stream": stream,
+                                                             "logit_bias": {"7": -100, "9": 2.5}})
+                self.assertEqual(status, 200, text)
+                self.assertIn("logit_bias=7:-100,9:2.5", self.engine.sampling_keys(self.asked()[1]).split())
+
     def test_the_text_the_finish_and_the_usage(self):
         status, body = self.completion()
         self.assertEqual(status, 200)
