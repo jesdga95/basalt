@@ -210,10 +210,13 @@ def make_handler(target: Service | Router):
                 if size < 0:
                     raise BadBody(400, "malformed chunk size in the request body")
                 if size == 0:
-                    for _ in range(64):                       # the trailers, up to the blank line
-                        if self._readline(8193).strip() == b"":
+                    for i in range(65):                      # at most 64 trailer fields and the terminator
+                        trailer = self._readline(8193)
+                        if trailer == b"\r\n":
+                            return b"".join(parts)
+                        if i == 64 or len(trailer) > 8192 or not trailer.endswith(b"\r\n"):
                             break
-                    return b"".join(parts)
+                    raise BadBody(400, "incomplete or oversized chunk trailers")
                 total += size
                 if total > limit:
                     self.close_connection = True
@@ -243,7 +246,10 @@ def make_handler(target: Service | Router):
             if length > limit:
                 self.close_connection = True
                 raise BadBody(413, f"the request body is larger than {_size_text(limit)}")
-            return self._read(length)
+            body = self._read(length)
+            if len(body) != length:
+                raise BadBody(400, "the request body ended before Content-Length bytes arrived")
+            return body
 
         def _is_json_content_type(self) -> bool:
             return (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower() == "application/json"
@@ -706,6 +712,7 @@ def make_handler(target: Service | Router):
                 else:
                     self._json(500, {"error": {"type": "server_error", "message": str(e)}})
             except BadBody as e:
+                self.close_connection = True
                 if path == "/v1/responses":
                     self._json(e.status, responses_error_body(str(e)))
                 else:
@@ -796,6 +803,7 @@ def make_handler(target: Service | Router):
                 else:
                     complete = len(self.rfile.read(length)) == length
             except BadBody as e:
+                self.close_connection = True
                 self._json(e.status, {"error": {"message": f"control request: {e}"}})
                 return False
             except OSError:
@@ -803,6 +811,7 @@ def make_handler(target: Service | Router):
             finally:
                 self.connection.settimeout(timeout)
             if not complete:
+                self.close_connection = True
                 self._json(400, {"error": {"message": "incomplete control request body"}})
             return complete
 
