@@ -967,7 +967,19 @@ def make_handler(target: Service | Router):
                 except ValueError as e:                      # the engine refused the request
                     err = ResponsesError(str(e), "input", "context_length_exceeded" if "context" in str(e) else None)
                     return self._json(err.status, err.body())
-                return self._json(200, result)
+                finally:
+                    try:
+                        items.close()
+                    finally:
+                        generation.close()
+                if result is None:
+                    return
+                try:
+                    return self._json(200, result)
+                except ConnectionError:
+                    if not cancel.is_set():
+                        raise
+                    return
             last = time.monotonic()
 
             def send(e):

@@ -5,7 +5,6 @@
 #include "models/inkling2/caches.hpp"
 #include "models/inkling2/model.hpp"
 
-#include "basalt/core/elastic_kv.hpp"
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/core/loader.hpp"
@@ -527,7 +526,6 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
                         for (int l = 0; l < g.n_layers; ++l)
                             for (int e = 0; e < g.n_expert; ++e)
                                 if (!on_card(l, e)) spill_order_.emplace_back(l, e);
-                    elastic_ = keep < 0 && want > core::kElasticKvBase;
                     std::vector<int> visits((size_t) g.n_layers, 0);
                     for (const Visit& v : g.visits) ++visits[(size_t) v.layer];
                     heat_.start((size_t) g.n_layers * g.n_expert, g.n_expert, spill_order_, visits);
@@ -987,7 +985,7 @@ model::Result InklingModel::attach(const model::LoadRequest&, std::vector<std::u
                         std::to_string(free_b / kMiB) + " MiB free; lower --max-context or --spec, or use a bigger card"};
         }
     }
-    if (copies()) {   // the sessions' buffers are in place (an elastic spill's caches back only their base): the RAM experts
+    if (copies()) {   // the sessions' buffers are in place (their caches back only what the pool gave them): the RAM experts
                       // come back while the card has room beyond its spare
         size_t was_b = 0, free_b = 0, total_b = 0;
         basalt::core::gpu_mem_info(&was_b, &total_b);
@@ -1000,15 +998,10 @@ model::Result InklingModel::attach(const model::LoadRequest&, std::vector<std::u
             return {model::Status::Error, "inkling2: expert copy placement failed"};
         }
         basalt::core::gpu_mem_info(&free_b, &total_b);
-        if (elastic_)
-            basalt::log::info("basalt inkling2", "elastic spill: %lld of %lld RAM experts copied back to the card (%.2f GiB), %.0f -> %.0f MiB "
-                              "free; they go back to RAM, the least routed first, as a conversation's caches grow",
-                              (long long) promoted(), (long long) spill_.spilled, (double) moved / (double) kGiB, (double) was_b / (double) kMiB,
-                              (double) free_b / (double) kMiB);
-        else
-            basalt::log::info("basalt inkling2", "static spill: %lld of %lld RAM experts copied back to the card (%.2f GiB), %.0f -> %.0f MiB free",
-                              (long long) promoted(), (long long) spill_.spilled, (double) moved / (double) kGiB, (double) was_b / (double) kMiB,
-                              (double) free_b / (double) kMiB);
+        basalt::log::info("basalt inkling2", "elastic spill: %lld of %lld RAM experts copied back to the card (%.2f GiB), %.0f -> %.0f MiB "
+                          "free; they go back to RAM, the least routed first, as a conversation's caches grow",
+                          (long long) promoted(), (long long) spill_.spilled, (double) moved / (double) kGiB, (double) was_b / (double) kMiB,
+                          (double) free_b / (double) kMiB);
         log_copy_change("startup", before);
     }
     return {};
@@ -1333,7 +1326,7 @@ bool InklingModel::demote(uint64_t bytes, uint64_t& freed) {
 }
 
 int InklingModel::rebalance(int max_swaps) {
-    if (!elastic_ || lent_ || wedged() || copies_retired_ || copy_slots_.empty() || max_swaps <= 0) return 0;
+    if (!copies() || lent_ || wedged() || copies_retired_ || copy_slots_.empty() || max_swaps <= 0) return 0;
     const size_t ne = geo().n_expert;
     const auto plan = plan_swaps(heat_, copy_slots_, copy_candidates(),
                                  [&](size_t pair) { return copy_stride(pair); }, max_swaps);
@@ -1381,7 +1374,7 @@ bool InklingModel::set_prompt_arena(uint8_t* base, uint64_t bytes) {
 // path's view of the staging) stay as they are.
 bool InklingModel::loan_ready() {
     if (loan_state_ != 0) return loan_state_ > 0;
-    if (!elastic_ || sessions() != 1 || cards() != 1 || !loan_arena_ || spill_order_.empty() || !core::vmm::supported()) return false;
+    if (!copies() || sessions() != 1 || cards() != 1 || !loan_arena_ || spill_order_.empty() || !core::vmm::supported()) return false;
     loan_state_ = -1;
     if (cudaHostAlloc((void**) &loan_addr_, spill_order_.size() * sizeof(unsigned long long), cudaHostAllocPortable) != cudaSuccess) {
         cudaGetLastError();

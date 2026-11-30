@@ -145,7 +145,7 @@ void usage() {
                  "                       filters and dynamic temperature; top_k 1..64).  Default off: such a request is refused\n"
                  "  --kv-pool on|off     a model with a KV pool backs every slot's cells from it as its conversation grows,\n"
                  "                       each slot reaching the whole --max-context (default on); off: every slot holds\n"
-                 "                       its own KV for the whole --max-context, fixed at start\n"
+                 "                       its own KV for the whole --max-context, fixed at start (needs --batch 2 or more)\n"
                  "  --mtp-max-t M        cap the MTP's windows at M tokens (0 = --spec; longer ones come from suffixes)\n"
                  "  --control-vector-scaled FILE:SCALE[,...]  a control vector GGUF on the residual stream (llama.cpp's\n"
                  "                       format; --control-vector FILE = scale 1).  --serve: requests switch it (cvec=0|1)\n"
