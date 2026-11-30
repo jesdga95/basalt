@@ -9,7 +9,10 @@ the Qwen3.8-Flash-Next-exl3 repository on Hugging Face), for tools/convert/conve
   dense, gguf      every other language-model tensor under checkpoint.CheckpointDense's names, order and forms:
                    an EXL3 matrix's weight computed in double and stored once as Q6_K or Q8_0, an EXL3 embedding
                    table as Q8_0, the rest as BF16, F32 or F16
-  gguf             the n-gram table (per_layer_token_embd.weight) is BASE's, as stored
+  gguf             the n-gram table: when the checkpoint directory holds ngram_embedding.safetensors, its rows (an fp16
+                   scale and a ring of 160 steps of K bits, 2 + 20 K bytes) byte for byte as per_layer_token_embd.weight,
+                   type 180 + K, and the heads' biases as per_layer_token_embd.head_bias (F16); else BASE's table, as
+                   stored
 
 Every expert of a layer must share one bitrate, gate and up one bitrate, and every matrix the mul1 codebook with
 fp16 suh / svh; anything else is refused.  Needs numpy.
@@ -95,8 +98,103 @@ def _expert_job(args):
     return b"".join(out)
 
 
-NGRAM_FILE = "ngram_embedding.safetensors"   # not read: the pack's n-gram table is BASE's
+NGRAM_FILE = "ngram_embedding.safetensors"
+NGRAM_TYPE_BASE = 180    # engine type id of an n-gram row of K bits per value: NGRAM_TYPE_BASE + K
+NGRAM_HEADS = 16         # hash heads of the n-gram table (the engine's PLE_N_HEADS)
 NGRAM_NAME = "per_layer_token_embd.weight"
+NGRAM_BIAS_NAME = "per_layer_token_embd.head_bias"
+
+
+class NgramTable:
+    """The n-gram table of an EXL3 checkpoint (format exl3_ngram_trellis): shards of rows that follow one another in
+    the file, copied as they are, and the per-head bias.  `kv` is the pack's GGUF metadata: its hash constants (head
+    offsets and vocabulary sizes, layer multipliers) must equal the file's, and `rows` is the table's row count in BASE."""
+
+    def __init__(self, path, kv: dict, rows: int):
+        self.path = pathlib.Path(path)
+        head, base = S.read_safetensors_header(self.path)
+        for k, v in head.items():   # every tensor's byte range is its shape's worth of values
+            if k == "__metadata__":
+                continue
+            size = ITEMSIZE.get(v.get("dtype"))
+            if size is None:
+                raise S.ConvertError(f"{k} in {self.path.name} is {v.get('dtype')}, a type this converter does not know the size of")
+            a, b = v["data_offsets"]
+            if b - a != size * int(np.prod(v["shape"], dtype=np.int64)):
+                raise S.ConvertError(f"{k} in {self.path.name} holds {b - a} bytes, but {v['dtype']} {v['shape']} is "
+                                     f"{size * int(np.prod(v['shape'], dtype=np.int64))}")
+        md = head.get("__metadata__") or {}
+        if (md.get("format"), md.get("codebook"), md.get("row_dim")) != ("exl3_ngram_trellis", "mul1", str(X.NGRAM_DIM)):
+            raise S.ConvertError(f"{self.path}: not an exl3_ngram_trellis table of mul1 rows of {X.NGRAM_DIM} values")
+
+        def one(suffix, dtype, shape):
+            found = [(k, v) for k, v in head.items() if k.endswith(suffix)]
+            if len(found) != 1 or found[0][1]["dtype"] != dtype or list(found[0][1]["shape"]) != shape:
+                raise S.ConvertError(f"{self.path}: expected one {dtype} {shape} tensor *{suffix}")
+            a, b = found[0][1]["data_offsets"]
+            return found[0][0], np.fromfile(self.path, dtype={"I64": "<i8", "F16": "<f2"}[dtype],
+                                            count=(b - a) // ITEMSIZE[dtype], offset=base + a)
+
+        arch = kv.get("general.architecture", "")
+        heads = NGRAM_HEADS
+        pairs = {}
+        for key in ("head_offsets", "head_vocab_sizes", "layer_multipliers"):
+            if not kv.get(f"{arch}.ple.{key}"):
+                raise S.ConvertError(f"the base pack's metadata has no {arch}.ple.{key}")
+        for suffix, key, n in ((".head_offsets", "head_offsets", heads), (".head_vocab_sizes", "head_vocab_sizes", heads),
+                               (".layer_multipliers", "layer_multipliers", len(kv.get(f"{arch}.ple.layer_multipliers", [])))):
+            _, v = one(suffix, "I64", [n])
+            pairs[key] = [int(x) for x in v]
+            if pairs[key] != [int(x) for x in kv.get(f"{arch}.ple.{key}", [])]:
+                raise S.ConvertError(f"{self.path}: {key} differs from the pack's {arch}.ple.{key}")
+        name, bias = one(".head_bias", "F16", [heads, X.NGRAM_DIM])
+        if pairs["head_offsets"] != [sum(pairs["head_vocab_sizes"][:h]) for h in range(heads)]:
+            raise S.ConvertError(f"{self.path}: head_offsets are not the running sum of head_vocab_sizes")
+        if not np.isfinite(bias).all():
+            raise S.ConvertError(f"{self.path}: head_bias has a non-finite value")
+        self.bias = bias.tobytes()
+        self.bias_shape = [X.NGRAM_DIM, heads]   # GGUF order: the fast axis first
+        stem = name[:-len(".head_bias")]
+        shards = {}
+        for k, v in head.items():
+            m = re.fullmatch(re.escape(stem) + r"\.shard_(\d+)\.trellis", k)
+            if m:
+                shards[int(m.group(1))] = v
+        if not shards or sorted(shards) != list(range(len(shards))):
+            raise S.ConvertError(f"{self.path}: the shards of {stem} are not numbered 0 .. n - 1")
+        words = shards[0]["shape"][1]
+        try:
+            self.k = X.ngram_bits(words)
+        except X.Exl3Error as e:
+            raise S.ConvertError(f"{self.path}: {e}") from None
+        self.row_bytes = 2 * words
+        self.rows = 0
+        end = shards[0]["data_offsets"][0]
+        for i in range(len(shards)):
+            v = shards[i]
+            a, b = v["data_offsets"]
+            if v["dtype"] != "I16" or len(v["shape"]) != 2 or v["shape"][1] != words or a != end or b - a != v["shape"][0] * self.row_bytes:
+                raise S.ConvertError(f"{self.path}: shard {i} is not int16 rows of {words} that follow shard {i - 1}")
+            end = b
+            self.rows += v["shape"][0]
+        if self.rows != rows or self.rows != sum(pairs["head_vocab_sizes"]):
+            raise S.ConvertError(f"{self.path}: {self.rows} rows, the pack's table has {rows} and the heads' vocabularies "
+                                 f"add up to {sum(pairs['head_vocab_sizes'])}")
+        self.offset = base + shards[0]["data_offsets"][0]
+        self.nbytes = self.rows * self.row_bytes
+        self.type_id = NGRAM_TYPE_BASE + self.k
+        self.type_name = f"EXL3R_{self.k}"
+
+    def part(self) -> tuple:
+        return (str(self.path), self.offset, self.nbytes)
+
+
+def ngram_source(ngram, ck_dir, base_name: str, base_type: str, from_base: bool = False) -> str:
+    """Which n-gram table the pack gets, in words: the checkpoint's rows (`ngram`, an NgramTable) or BASE's table."""
+    if ngram is not None:
+        return f"n-gram table: {NGRAM_FILE} of the checkpoint, EXL3 rows of {ngram.k} bits per value ({ngram.rows} rows)"
+    why = f"{NGRAM_FILE} is not used (--ngram-from-base)" if from_base else f"{ck_dir} has no {NGRAM_FILE}"
+    return f"n-gram table: {base_name}'s {base_type} table; {why}"
 
 
 def check_config(ck: Exl3Checkpoint, kv: dict) -> None:

@@ -55,6 +55,87 @@ def make(d: Path, k2=(4, 3), drop=None, extra=None, mismatch=None):
     return arrays
 
 
+NG_VOCAB = [1 + h % 3 for h in range(E.NGRAM_HEADS)]   # 16 heads of 1 .. 3 rows: 32 rows in all
+NG_OFFSETS = [sum(NG_VOCAB[:h]) for h in range(E.NGRAM_HEADS)]
+NG_ROWS = sum(NG_VOCAB)
+NG_KV = {"general.architecture": "m", "m.ple.head_offsets": NG_OFFSETS, "m.ple.head_vocab_sizes": NG_VOCAB,
+         "m.ple.layer_multipliers": [3, 5, 7]}
+
+
+def make_ngram(path: Path, k=3, shard_rows=(12, 12, 7), gap=False, offsets=None, fmt="exl3_ngram_trellis",
+               bias_value=None, cut=0):
+    """An n-gram table file of the given shards; returns (rows uint16 [n, 1 + 10 k], bias fp16 [16, 160]).
+    `cut` drops that many bytes of the last tensor's data while its header still claims them."""
+    rng = np.random.default_rng(11)
+    stem = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding."
+    bias = (rng.standard_normal((E.NGRAM_HEADS, X.NGRAM_DIM)) * 0.01).astype("<f2")
+    if bias_value is not None:
+        bias[3, 5] = bias_value
+    rows = rng.integers(0, 65536, size=(sum(shard_rows), 1 + 10 * k), dtype=np.uint16)
+    t = {stem + "head_bias": ("F16", bias.shape, bias.tobytes()),
+         stem + "head_offsets": ("I64", (E.NGRAM_HEADS,), np.array(offsets or NG_OFFSETS, "<i8").tobytes()),
+         stem + "head_vocab_sizes": ("I64", (E.NGRAM_HEADS,), np.array(NG_VOCAB, "<i8").tobytes()),
+         stem + "layer_multipliers": ("I64", (3,), np.array([3, 5, 7], "<i8").tobytes())}
+    at = 0
+    for i, n in enumerate(shard_rows):
+        if gap and i == 1:
+            t[stem + "pad"] = ("I16", (1,), b"\0\0")
+        t[stem + f"shard_{i}.trellis"] = ("I16", (n, rows.shape[1]), rows[at:at + n].tobytes())
+        at += n
+    write_safetensors(path, t)
+    raw = path.read_bytes()
+    n = int.from_bytes(raw[:8], "little")
+    head = json.loads(raw[8:8 + n])
+    head["__metadata__"] = {"format": fmt, "codebook": "mul1", "row_dim": "160", "K": str(k)}
+    hb = json.dumps(head).encode()
+    path.write_bytes(len(hb).to_bytes(8, "little") + hb + raw[8 + n:])
+    if cut:   # the last tensor's header says more bytes than it holds, and the file ends where its data does
+        last = [k for k in head if k != "__metadata__"][-1]
+        a, b = head[last]["data_offsets"]
+        head[last]["data_offsets"] = [a, b + cut]
+        hb = json.dumps(head).encode()
+        path.write_bytes(len(hb).to_bytes(8, "little") + hb + raw[8 + n:])
+    return rows, bias
+
+
+class NgramTableTest(unittest.TestCase):
+    def test_the_table_is_the_files_rows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / E.NGRAM_FILE
+            rows, bias = make_ngram(p, k=3)
+            ng = E.NgramTable(p, NG_KV, NG_ROWS)
+            self.assertEqual((ng.k, ng.rows, ng.row_bytes, ng.type_id, ng.type_name), (3, NG_ROWS, 62, 183, "EXL3R_3"))
+            src, off, size = ng.part()
+            self.assertEqual(Path(src).read_bytes()[off:off + size], rows.tobytes())
+            self.assertEqual(ng.bias, bias.tobytes())
+            self.assertEqual(ng.bias_shape, [160, 16])
+
+    def test_every_bitrate_is_a_row_type(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / E.NGRAM_FILE
+            for k in range(1, 9):
+                make_ngram(p, k=k)
+                ng = E.NgramTable(p, NG_KV, NG_ROWS)
+                self.assertEqual((ng.type_id, ng.row_bytes), (180 + k, 2 + 20 * k))
+
+    def test_other_tables_are_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / E.NGRAM_FILE
+            bad = [({"gap": True}, NG_ROWS), ({"offsets": [0] + NG_OFFSETS[1:-1] + [NG_OFFSETS[-1] + 1]}, NG_ROWS),
+                   ({"fmt": "other"}, NG_ROWS), ({}, NG_ROWS + 1), ({"bias_value": np.inf}, NG_ROWS),
+                   ({"bias_value": np.nan}, NG_ROWS), ({"cut": 8}, NG_ROWS), ({"k": 9}, NG_ROWS)]
+            for kw, rows in bad:
+                make_ngram(p, **kw)
+                with self.assertRaises(S.ConvertError, msg=str(kw)):
+                    E.NgramTable(p, NG_KV, rows)
+            make_ngram(p)
+            for key in ("head_offsets", "head_vocab_sizes", "layer_multipliers"):
+                with self.assertRaises(S.ConvertError, msg=key):
+                    E.NgramTable(p, {k: v for k, v in NG_KV.items() if not k.endswith(key)}, NG_ROWS)
+            with self.assertRaises(S.ConvertError):
+                E.NgramTable(p, {**NG_KV, "m.ple.head_vocab_sizes": NG_VOCAB[::-1]}, NG_ROWS)
+
+
 class DenseJobTest(unittest.TestCase):
     def test_rows_are_the_weight_as_q8_0_or_q6_k(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -170,6 +251,23 @@ class VocabularyTest(unittest.TestCase):
             {"added_tokens_decoder": {"3": {"content": "<|x|>"}}, "eos_token": "ab", "pad_token": "b"})})
 
 
+class NgramSourceTest(unittest.TestCase):
+    def test_the_line_names_the_table(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / E.NGRAM_FILE
+            make_ngram(p, k=3)
+            ng = E.NgramTable(p, NG_KV, NG_ROWS)
+            line = E.ngram_source(ng, tmp, "base.basalt", "Q8_0")
+            self.assertIn("3 bits per value", line)
+            self.assertIn(f"{NG_ROWS} rows", line)
+            self.assertNotIn("base.basalt", line)
+            line = E.ngram_source(None, tmp, "base.basalt", "Q8_0")
+            self.assertIn("base.basalt's Q8_0 table", line)
+            self.assertIn(f"has no {E.NGRAM_FILE}", line)
+            line = E.ngram_source(None, tmp, "base.basalt", "Q8_0", True)
+            self.assertIn("--ngram-from-base", line)
+
+
 class Exl3CheckpointTest(unittest.TestCase):
     def test_blobs_hold_the_checkpoint_weights(self):
         with tempfile.TemporaryDirectory() as tmp, multiprocessing.Pool(2) as pool:
@@ -223,7 +321,7 @@ class Exl3CheckpointTest(unittest.TestCase):
         self.refused("one bitrate per layer", mismatch=((0, 1, "down_proj"), 6))
         self.refused("not a known EXL3 bitrate", mismatch=((0, 0, "gate_proj"), 9))
 
-    def test_an_ngram_file_beside_the_shards_is_not_read(self):
+    def test_an_ngram_file_beside_the_shards_is_not_a_shard(self):
         with tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp)
             make(d)
