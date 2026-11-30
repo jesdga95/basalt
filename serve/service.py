@@ -107,12 +107,13 @@ class Service:
                  vision: Vision | None = None, sampling_defaults: dict | None = None,
                  fit_max_tokens: bool = False, grammar: bool = GRAMMAR_DEFAULT, grammar_engine: bool = True,
                  dialect: Dialect | None = None, video_max_tokens: int = VIDEO_MAX_TOKENS,
-                 more_samplers: bool = False, gbnf_grammar: bool = False):
+                 more_samplers: bool = False, gbnf_grammar: bool = False, video_fps: float = 2.0):
         self.engine, self.tok, self.template, self.model, self.vision = engine, tokenizer, template, model_name, vision
         self.dialect = dialect or dialect_for(None)      # how this model's prompts and replies are written
         self.literals = self.dialect.literal_tags(control_literals(tokenizer))   # control texts that stay text inside a message
         self.fit_max_tokens = fit_max_tokens          # clamp the output cap instead of a 400
         self.video_max_tokens = video_max_tokens      # one video's merged tokens over all its groups
+        self.video_fps = video_fps                     # default sampling for parts asking no fps (capped at the 256 MP wall)
         self.grammar = grammar                        # the `grammar` option: every tool or JSON request gets one
         self.grammar_engine = grammar_engine          # the engine understands the request key
         self.more_samplers = more_samplers            # --more-samplers on: requests may set the MORE_SAMPLERS keys
@@ -1272,6 +1273,57 @@ class Service:
             ids = self._expand_images(ids, [r for r in results if isinstance(r, int)])
         return self._fit(ids, kwargs, max_new)
 
+    def _video_opts(self, item: dict, data: bytes) -> dict:
+        """A video part's ENCV options: the configured budget, and the part's own dials (an explicit
+        `fps` always wins); a part asking for no `fps` gets the serve's default rate, capped so it
+        never crosses the 256 MP held-pixel wall."""
+        opts: dict = {"max_tokens": self.video_max_tokens}
+        if "fps" not in item:
+            fps = self._default_video_fps(data)
+            if fps:
+                opts["fps"] = fps
+        for k in ("fps", "max_frames"):
+            if k in item:
+                opts[k] = item[k]
+        return opts
+
+    def _default_video_fps(self, data: bytes) -> float:
+        """The `--video-fps` target as an effective rate: source cadence up to the 248-frame
+        full-res wall (256 MP of 768x1344 held pixels = ~10.3 s at 24 fps), then even full-res
+        sampling at `248/duration` on longer takes — the llama-era `--video-fps 24` semantics
+        (dense at source cadence, long takes downsampled evenly, never a 400) under the basalt
+        wall. A target of 2 or below passes through raw (the historical engine default)."""
+        target = self.video_fps
+        if target <= 2.0:
+            return target
+        duration = self._probe_duration(data)
+        if not duration:
+            return target
+        return min(target, 248.0 / duration)
+
+    def _probe_duration(self, data: bytes) -> float:
+        """The container's duration via ffprobe (a header read, milliseconds); 0.0 on any failure
+        (no ffprobe, unreadable container, timeout) — the caller then falls back to the raw target."""
+        vdir = getattr(getattr(self, "vision", None), "dir", None)
+        import os, subprocess, tempfile
+        path = None
+        try:
+            with tempfile.NamedTemporaryFile(suffix=".mp4", dir=str(vdir) if vdir else None,
+                                             delete=False) as f:
+                f.write(data)
+                path = f.name
+            out = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                                  "-of", "csv=p=0", path], capture_output=True, text=True, timeout=5)
+            return float((out.stdout or "").strip() or 0.0)
+        except Exception:
+            return 0.0
+        finally:
+            if path:
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+
     def _encode_media(self, media, images, videos, image_access) -> list:
         """The request's images and videos read and encoded into one embeddings file in prompt order
         (self.embeddings.path); per item its result: an image's token count, a video's VideoRows."""
@@ -1312,8 +1364,7 @@ class Service:
                     if not videos:
                         self.embeddings.path, counts = self.vision.encode(datas)
                         return counts
-                    jobs = [(item["type"], data, None if item["type"] == "image" else
-                             {"max_tokens": self.video_max_tokens, **{k: item[k] for k in ("fps", "max_frames") if k in item}})
+                    jobs = [(item["type"], data, None if item["type"] == "image" else self._video_opts(item, data))
                             for item, data in zip(media, datas)]
                     self.embeddings.path, results = self.vision.encode_media(jobs)
                     return results
