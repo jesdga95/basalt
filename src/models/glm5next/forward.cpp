@@ -362,6 +362,9 @@ void GlmForward::free_scratch() {
     scratch_blocks_.clear();
     scratch_units_ = 0;
     cap_ = 0;
+    pool_table_n_ = -1;   // the cell tables lived in the blocks just freed
+    tail_pos_ = -1;
+    tail_T_ = -1;
     delete s_;
     s_ = nullptr;
 }
