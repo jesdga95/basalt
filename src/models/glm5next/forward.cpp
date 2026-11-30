@@ -1320,8 +1320,10 @@ bool GlmForward::mlp(int layer, const float* normed, int T, std::string& err) {
     auto clamp_of = [](const std::vector<float>& v, int l) { return l < (int) v.size() ? v[(size_t) l] : 0.f; };
     const float clamp_exp = clamp_of(geo_.clamp_exp, layer), clamp_shexp = clamp_of(geo_.clamp_shexp, layer);
     if (layer < geo_.leading_dense) {
-        if (!proj(model_.tensor(layer, "ffn_gate.weight"), normed, s->g_d, T, geo_.n_ff, E, err)) return false;
-        if (!proj(model_.tensor(layer, "ffn_up.weight"), normed, s->u_d, T, geo_.n_ff, E, err)) return false;
+        const bool q8 = T <= kMmvqCols;   // the gate and the up projection read the same row
+        if (q8 && !quantize_act(normed, T, E, err)) return false;
+        if (!proj(model_.tensor(layer, "ffn_gate.weight"), normed, s->g_d, T, geo_.n_ff, E, err, q8)) return false;
+        if (!proj(model_.tensor(layer, "ffn_up.weight"), normed, s->u_d, T, geo_.n_ff, E, err, q8)) return false;
         if (clamp_exp > 0.f)
             kernels::swiglu_clamped(s->g_d, s->u_d, clamp_exp, s->h_d, T, geo_.n_ff, geo_.n_ff, session_.stream());
         else
@@ -1529,8 +1531,10 @@ bool GlmForward::mlp(int layer, const float* normed, int T, std::string& err) {
     }
     const int sh = geo_.shared_ffn() * geo_.n_shared;
     if (sh > 0) {
-        if (!proj(model_.tensor(layer, "ffn_gate_shexp.weight"), normed, s->sh_g, T, sh, E, err)) return false;
-        if (!proj(model_.tensor(layer, "ffn_up_shexp.weight"), normed, s->sh_u, T, sh, E, err)) return false;
+        const bool q8 = T <= kMmvqCols;   // the shared gate and up projection read the same row
+        if (q8 && !quantize_act(normed, T, E, err)) return false;
+        if (!proj(model_.tensor(layer, "ffn_gate_shexp.weight"), normed, s->sh_g, T, sh, E, err, q8)) return false;
+        if (!proj(model_.tensor(layer, "ffn_up_shexp.weight"), normed, s->sh_u, T, sh, E, err, q8)) return false;
         if (clamp_shexp > 0.f)
             kernels::swiglu_clamped(s->sh_g, s->sh_u, clamp_shexp, s->sh_h, T, sh, sh, session_.stream());
         else
