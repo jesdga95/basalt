@@ -128,6 +128,10 @@ bool dfly_check_shapes(const std::map<std::string, DflyTensor>& tensors, DflyDim
         err = "dfly: tensors final_norm, 0.mlp.gate_proj, 0.self_attn.q_a_proj, 0.self_attn.linear_gate or hidden_correction.gate_proj are missing";
         return false;
     }
+    if ((*fn)[0] == 0 || (*gp)[0] == 0 || (*qa)[0] == 0 || (*lg)[0] == 0 || (*lg)[0] % 256 != 0 || (*hg)[0] == 0) {
+        err = "dfly: one or more drafter dimensions are zero or not aligned";
+        return false;
+    }
     d.E = (int) (*fn)[0];
     d.ffn = (int) (*gp)[0];
     d.q_lora = (int) (*qa)[0];
@@ -165,7 +169,6 @@ bool dfly_parse_flag(const std::string& a, model::FlagArgs& args, program::Commo
         o.spec_given = true;
     } else if (a == "--spec-oracle") o.spec_oracle = args.next("--spec-oracle");
     else if (a == "--diag-teacher") o.diag_teacher = true;
-    else if (a == "--diag-tier-frozen") o.diag_tier_frozen = true;
     else if (a == "--draft-log") core::diagnostics().draft_log = args.next("--draft-log");
     else return false;
     return true;

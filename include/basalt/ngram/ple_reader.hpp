@@ -96,7 +96,7 @@ public:
     /// the window from `set_keepalive` still finds the SSD awake at the first request.
     void rearm_keepalive();
 
-    /// Fault injection for tests and for the plan's P2 exit check: every read completes no earlier than
+    /// Fault injection for tests: every read completes no earlier than
     /// `delay_us` after it was issued. 0 disables.
     void set_injected_delay_us(double delay_us);
 
@@ -112,5 +112,9 @@ private:
     struct Impl;
     Impl* impl_ = nullptr;
 };
+
+/// Asks the OS to start bringing `rows[0..count)` of a mapped table `[base, base + n_rows * row_bytes)` into memory in
+/// bounded batches, so scattered row reads do not fault one page at a time. Out-of-range rows are skipped.
+void prefetch_mapped_rows(const uint8_t* base, uint64_t n_rows, uint32_t row_bytes, const uint32_t* rows, size_t count);
 
 }  // namespace basalt::ngram

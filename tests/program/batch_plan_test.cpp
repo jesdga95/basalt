@@ -1,6 +1,7 @@
 // tests/program/batch_plan_test.cpp - a round's windows over a batch's rows: each slot's rows of the cap by its drafts'
 // chances or max-min fair over its own window, and the first-fit groups that run as one batch (CPU).
 #include "program/serve/batch_plan.hpp"
+#include "program/serve/prompt_window.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -12,6 +13,46 @@ void check(bool ok, const char* what) {
     std::printf("%s %s\n", ok ? "ok  " : "FAIL", what);
     if (!ok) ++failures;
 }
+struct TestClock {
+    using duration = std::chrono::milliseconds;
+    using time_point = std::chrono::time_point<TestClock>;
+    inline static time_point time{};
+    static time_point now() { return time; }
+};
+
+void prompt_windows() {
+    using basalt::program::serve::prompt_window_queue;
+    struct Slot { bool active, stop; };
+    std::vector<Slot> slots = {{true, false}, {false, false}};
+    std::deque<std::string> commands = {"BSTOP 0", "BSTOP 1"};
+    check(!prompt_window_queue(commands, slots) && slots[0].stop && !slots[1].stop &&
+          commands == std::deque<std::string>{"BSTOP 1"}, "a stop for the slot being admitted stays queued");
+    slots[0].stop = false;
+    commands = {"BGEN 1 4 3,4", "BSTOP 0"};
+    check(!prompt_window_queue(commands, slots) && commands.size() == 2 && !slots[0].stop,
+          "a later stop cannot overtake an admission");
+    commands.pop_front();
+    check(prompt_window_queue(commands, slots) && commands.empty() && slots[0].stop,
+          "an active slot's stop reaches the batch round before its next window");
+
+    using basalt::program::serve::prompt_decode_windows;
+    using namespace std::chrono_literals;
+    int windows = 0;
+    const auto next = [&] { ++windows; TestClock::time += 2ms; return true; };
+    const auto ready = [] { return true; };
+    auto start = TestClock::now();
+    TestClock::time += 12ms;
+    check(prompt_decode_windows(start, ready, next) && windows == 3, "a twelve-ms chunk gives three two-ms windows");
+    start = TestClock::now();
+    check(prompt_decode_windows(start, ready, next) && windows == 4, "a short chunk still gives a ready slot one window");
+    check(prompt_decode_windows(start, [] { return false; }, next) && windows == 4, "no ready slot takes no window");
+    start = TestClock::now();
+    TestClock::time += 12ms;
+    check(prompt_decode_windows(start, [&] { return windows < 5; }, next) && windows == 5,
+          "a slot that stopped during the first window takes no more");
+    check(!prompt_decode_windows(start, ready, [] { return false; }), "a failed batch window ends the read");
+}
+
 using Groups = std::vector<std::vector<size_t>>;
 
 // every window in exactly one group, and no group over the cap
@@ -32,11 +73,18 @@ bool sound(const std::vector<int>& rows, const Groups& g, int cap) {
 }  // namespace
 
 int main() {
+    prompt_windows();
     using basalt::program::serve::batch_groups;
     using basalt::program::serve::batch_fair_shares;
     using basalt::program::serve::batch_shares;
+    using basalt::program::serve::drafts_ahead;
     using Joint = std::vector<std::vector<double>>;
     using Rows = std::vector<int>;
+
+    check(drafts_ahead(1, 0) == 0 && drafts_ahead(1, 1) == 0 && drafts_ahead(4, 1) == 0,
+          "drafts_ahead returns 0 when max_window <= 1 without clamp UB");
+    check(drafts_ahead(1, 2) == 1 && drafts_ahead(1, 8) == 2 && drafts_ahead(5, 8) == 5 && drafts_ahead(10, 8) == 7,
+          "drafts_ahead clamps to [max(T, 2), most - 1]");
 
     check(batch_shares({{0.9, 0.8, 0.7}}, 8) == Rows{8}, "one slot: its drafts' rows, then the rest of the cap");
     check(batch_shares({{0.9, 0.8, 0.7}, {0.3, 0.1}}, 8) == Rows{5, 3},
@@ -99,6 +147,25 @@ int main() {
     check(batch_groups({10, 8, 6}, 16) == Groups{{0, 2}, {1}}, "first fit: a later window fills the first group");
     check(batch_groups({1, 16, 1}, 16) == Groups{{0, 2}, {1}}, "first fit skips a window that does not fit");
     check(batch_groups({}, 16).empty(), "no windows, no groups");
+    {
+        // More than kWindowSegsMax windows with room in `cap` must split so no group exceeds kWindowSegsMax segments.
+        const size_t kMax = (size_t) basalt::kernels::kWindowSegsMax;
+        const Rows many(kMax + 4, 1);
+        const int cap = (int) (kMax + 16);
+        const Groups g = batch_groups(many, cap);
+        const bool seg_ok = sound(many, g, cap) && g.size() == 2 && g[0].size() == kMax && g[1].size() == 4;
+        check(seg_ok, "batch_groups caps segments per group at kWindowSegsMax");
+        const Rows custom(20, 1);
+        const Groups gc = batch_groups(custom, 32, 16);
+        const bool custom_ok = sound(custom, gc, 32) && gc.size() == 2 && gc[0].size() == 16 && gc[1].size() == 4;
+        check(custom_ok, "batch_groups honors an explicit max_segs cap");
+    }
+    {
+        // Oversized windows (rows[i] > cap) run alone rather than being dropped or producing empty groups.
+        const Rows big = {20, 4, 20, 4};
+        const Groups g = batch_groups(big, 16);
+        check(g == Groups({{0}, {1, 3}, {2}}), "oversized windows run alone and are never dropped");
+    }
 
     bool all = true;
     for (int cap : {4, 9, 16})

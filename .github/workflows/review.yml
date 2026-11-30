@@ -1,6 +1,7 @@
 name: review
 
 # `/review [effort=low|medium|high] [model=M] [focus]` in a pull request comment by the owner: a model review of the diff, posted as one comment.
+# `/ask [effort=...] [model=M] question` is the same with a question: the model answers it from the diff and the files instead of reviewing.
 # The diff, the description and the changed files' whole text are read through the API as data; nothing from the
 # pull request is checked out or run.
 on:
@@ -13,7 +14,7 @@ jobs:
   review:
     if: >-
       github.event.issue.pull_request
-      && startsWith(github.event.comment.body, '/review')
+      && (startsWith(github.event.comment.body, '/review') || startsWith(github.event.comment.body, '/ask'))
       && github.event.comment.user.login == 'jesdga95'
       && github.event.comment.author_association == 'OWNER'
     runs-on: ubuntu-24.04
@@ -50,15 +51,20 @@ jobs:
         run: |
           set -euo pipefail
           first="$(printf '%s' "${BODY}" | head -n1 | awk '{print $1}')"
-          if [ "${first}" != "/review" ]; then echo "go=false" >> "${GITHUB_OUTPUT}"; exit 0; fi
+          case "${first}" in
+            /review) mode=review ;;
+            /ask) mode=ask ;;
+            *) echo "go=false" >> "${GITHUB_OUTPUT}"; exit 0 ;;
+          esac
           echo "go=true" >> "${GITHUB_OUTPUT}"
-          printf '%s' "${BODY}" | sed '1s|^[[:space:]]*/review||' > "${RUNNER_TEMP}/focus.txt"
+          echo "mode=${mode}" >> "${GITHUB_OUTPUT}"
+          printf '%s' "${BODY}" | sed "1s|^[[:space:]]*/${mode}||" > "${RUNNER_TEMP}/focus.txt"
           gh api -X POST "repos/${GITHUB_REPOSITORY}/issues/comments/${COMMENT_ID}/reactions" -f content=eyes >/dev/null
 
       # A fork pull request's CI waits for a maintainer's approval ("Approve and run workflows"); /review is that
-      # approval. Only runs of this pull request's head commit that are waiting (action_required) are approved.
+      # approval (/ask approves nothing). Only runs of this pull request's head commit that are waiting (action_required) are approved.
       - name: Approve the pull request's waiting CI runs
-        if: steps.cmd.outputs.go == 'true'
+        if: steps.cmd.outputs.mode == 'review'
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
@@ -94,12 +100,16 @@ jobs:
           LLM_DEFAULT_MODEL: ${{ vars.LLM_DEFAULT_MODEL }}
           LLM_REVIEW_MODELS: ${{ vars.LLM_REVIEW_MODELS }}
           LLM_REVIEW_EFFORT: ${{ vars.LLM_REVIEW_EFFORT }}
+          MODE: ${{ steps.cmd.outputs.mode }}
         run: |
           set -euo pipefail
+          flag=""
+          marker='<!-- basalt-code-review -->'
+          if [ "${MODE}" = ask ]; then flag="--ask"; marker='<!-- basalt-code-ask -->'; fi
           if [ "${diff_failed:-}" = true ]; then
-            printf '<!-- basalt-code-review -->\nThe diff could not be fetched (it may be over the API limit).' > "${RUNNER_TEMP}/review.md"
+            printf '%s\nThe diff could not be fetched (it may be over the API limit).' "${marker}" > "${RUNNER_TEMP}/review.md"
           else
-            python3 tools/code_review.py "${RUNNER_TEMP}/pr.diff" "${RUNNER_TEMP}/rules.md" "${RUNNER_TEMP}/review.md" "$(cat "${RUNNER_TEMP}/focus.txt")" "${RUNNER_TEMP}/pr.md" "${RUNNER_TEMP}/files.json"
+            python3 tools/code_review.py ${flag} "${RUNNER_TEMP}/pr.diff" "${RUNNER_TEMP}/rules.md" "${RUNNER_TEMP}/review.md" "$(cat "${RUNNER_TEMP}/focus.txt")" "${RUNNER_TEMP}/pr.md" "${RUNNER_TEMP}/files.json"
           fi
 
       - name: Post the review

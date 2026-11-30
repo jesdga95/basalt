@@ -5,7 +5,7 @@ to the others: [models](index.md). Rounding and quality: [precision](../precisio
 
 ## Pack
 
-One file, `Hy4-flash-NVFP4.basalt` (158.7 GB), built from Tencent's BF16 checkpoint (Tencent Hy License 1.0) with the vision
+The pack is `Hy4-flash-NVFP4.basalt` (158.7 GB), built from Tencent's BF16 checkpoint (Tencent Hy License 1.0) with the vision
 projector and the DFly2 drafter:
 
 - Routed experts: NVFP4, rounded once from BF16 (83.6 GB).
@@ -17,8 +17,8 @@ projector and the DFly2 drafter:
 
 Download it from [Hugging Face](https://huggingface.co/jesdga/Hy4-flash-Basalt)
 (`hf download jesdga/Hy4-flash-Basalt Hy4-flash-NVFP4.basalt --local-dir models`), or build the same file yourself:
-[model file](../model-file.md#hy4-flash-nvfp4-pack). A test pack from AngelSlim's Q4_K_M GGUF converts too
-([model file](../model-file.md#hy4-flash-test-pack)).
+[model file](../model-file/hy4-flash.md#hy4-flash-nvfp4-pack). A test pack from AngelSlim's Q4_K_M GGUF converts too
+([model file](../model-file/hy4-flash.md#hy4-flash-test-pack)).
 
 ## Architecture
 
@@ -42,6 +42,10 @@ The `hy4flash` architecture (code in `src/models/hy4flash`): 42 layers over four
   experts by the shipped routing profile `data/profiles/hy4flash-42x512.prof`, so the first request after a start finds the
   most routed ones resident. The early layers route more widely and get more of the main card's copies (layers 0 to 3 about
   1.4 times the mean, the quietest 0.73), the same total.
+- **Experts beyond RAM:** when RAM cannot take every expert (the start warns `N experts on SSD`), the least routed stay in the
+  pack. Decode reads the ones a token routes to into the RAM tier and the CPU computes them there; a prompt chunk reads its
+  file experts through two pinned buffers of 16 blobs straight to the card, one buffer filling while the other's copies run.
+  A long prompt rereads them every chunk, so it reads slower than with every expert in RAM.
 - **Copies give way by use:** an expert that earns a main card slot takes the one whose expert was looked up least lately (every
   lookup counts, up to 15; the counts halve every 256 tokens and start again with each prompt), the one used longest ago among
   equals. An expert that recurs every few tokens keeps its copy through runs of experts that come once, and the experts of an
@@ -116,7 +120,7 @@ basalt hy4flash: drafter: 5 layers reading target layers 25..41, 0.66 GiB on the
 ## Parallel slots
 
 `--parallel N` starts N sessions, each with its own caches, rings and drafter context, over the one expert tier and one forward
-scratch. The busy slots decode together, one pass of up to 8 rows ([batched decoding](../design/batching.md)); a request alone in
+scratch. The busy slots decode together, one pass of up to 8 rows ([batched decoding](../architecture/batching.md)); a request alone in
 its slot gives the tokens it gives with `--parallel 1`. Speed with several slots is not measured.
 
 ## Images

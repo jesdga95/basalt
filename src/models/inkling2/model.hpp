@@ -98,6 +98,7 @@ public:
     core::KvPool& kv_pool(int card) { return kv_pool_[card]; }
     const core::KvPool& kv_pool(int card) const { return kv_pool_[card]; }
     bool cache_int8() const { return int8_; }
+    bool cache_nvfp4() const { return nvfp4_; }
     /// [vision] The image encoder: staged with --vision, else it refuses pictures. One per model; ENC runs between requests
     /// and windows, so nothing reads the experts while it holds their memory (lend_room).
     ImageEncoder& encoder() const { return vis_; }
@@ -113,13 +114,9 @@ public:
     }
     bool on_loan(int l, int e) const { return !loan_flag_.empty() && loan_flag_[(size_t) l * geo().n_expert + e]; }
     const std::vector<size_t>& loaned_pairs() const { return loan_list_; }
-    /// The elastic spill: the experts the asked context sent to RAM come back to the card as copies while its caches back
-    /// only the positions in use. On with a spill the context made (not --expert-cache) and a context above the elastic
-    /// KV's base (core/elastic_kv.hpp).
     bool has_spill() const { return has_spill_; }
-    bool elastic() const { return elastic_; }
-    /// Whether the RAM experts come back to the card as copies while it has room beyond its spare: any spill the context
-    /// made (not --expert-cache), static or elastic.
+    /// The elastic spill: the experts the asked context sent to RAM come back to the card as copies while it has room beyond
+    /// its spare and the caches back only the positions in use. On with any spill the context made (not --expert-cache).
     bool copies() const { return has_spill_ && flags_.expert_cache <= 0; }
     /// Copies RAM experts to the card, the highest ranked first (copy_heat.hpp), while `keep_free` bytes stay free; their
     /// blob table entries point at the copies. A map the card refuses reads the card again, and copies go back, the lowest
@@ -202,7 +199,7 @@ public:
     /// A prompt chunk sends layer l's rows to the second card: it holds experts of the layer that the main card has no copy of.
     bool peer_runs(int l) const { return peer_n(l) > 0 && !all_copied(l); }
     const SpillPlan& spill() const { return spill_; }
-    /// gpu-mode peer (docs/design/multi-gpu.md): the experts that spilled from the main card and the second card holds in
+    /// gpu-mode peer (docs/architecture/multi-gpu.md): the experts that spilled from the main card and the second card holds in
     /// its VRAM, the hottest first as far as its room goes. The main card runs every layer; a decode window's pairs on
     /// these experts go to the card from the CPU experts' doorbell thread (cpu_experts.hpp), a prompt chunk's rows go to
     /// it layer by layer (prompt.cpp) and its partial sums come back. They have no RAM copy and no staging.
@@ -276,7 +273,7 @@ private:
     model::LoadRequest flags_;
     int device_ = 0, fd_ = -1;
     int ldev_ = 0;                           ///< the card the weights being planned load to
-    bool fp8_ = false, int8_ = false;
+    bool fp8_ = false, int8_ = false, nvfp4_ = false;
     int64_t ctx_ = kDefaultContext;
     core::KvPool kv_pool_[2];
     mutable ImageEncoder vis_;   // [vision]
@@ -295,7 +292,6 @@ private:
     uint8_t* spill_host_ = nullptr;
     // the elastic spill: the RAM experts the most routed first, each one's card copy (null: none)
     bool has_spill_ = false;
-    bool elastic_ = false;
     uint64_t reserve_ = 0;
     uint64_t spare_ = 0;   ///< --vram-reserve-mib: the free VRAM the copies leave (0: each step's own default)
     bool lent_ = false;
@@ -356,6 +352,7 @@ private:
     };
     std::vector<LentRange> lent_ranges_;
     int64_t lend_copies_ = 0;   ///< card copies demoted for the encoder
+    uint64_t lend_keep_ = 0;    ///< counted room before the first lend since the last refill (0: none)
     std::vector<size_t> wide_out_;   ///< the copies a long read's wider chunk sent back (take_room), until give_room
     // gpu-mode peer: the second card's experts, layer by layer in expert order in one cache (peer_first_ the layer's first slot)
     std::unique_ptr<core::PeerExperts> peer_;
@@ -373,10 +370,10 @@ std::unique_ptr<model::ModelSession> make_session(InklingModel& model, std::stri
 
 /// The device bytes a session holds of its own for `context` positions in the selected KV cache format, its drafter aside,
 /// on card `card` of a split at `cut` (0: one card, every visit): the sliding-window visits' rings and its fixed buffers.
-uint64_t session_bytes(const Geometry& g, int64_t context, bool fp8, bool int8, int cut = 0, int card = 0);
+uint64_t session_bytes(const Geometry& g, int64_t context, bool fp8, bool int8, bool nvfp4 = false, int cut = 0, int card = 0);
 /// The KV pool bytes of card `card` the full visits' caches of one session take at `positions` positions, the drafter aside,
 /// each cache's allocation granules of `gran` bytes counted whole.
-uint64_t pool_bytes(const Geometry& g, int64_t positions, bool fp8, bool int8, uint64_t gran, int cut = 0, int card = 0);
+uint64_t pool_bytes(const Geometry& g, int64_t positions, bool fp8, bool int8, bool nvfp4, uint64_t gran, int cut = 0, int card = 0);
 /// The device bytes every session shares once on a card: the forward's scratch, the prompt path, the drafter's tap (the
 /// first card's) and, on the card that draws (`head`), the sampler's list for a request without a top-k limit.
 uint64_t shared_bytes(const Geometry& g, bool drafter, bool head);

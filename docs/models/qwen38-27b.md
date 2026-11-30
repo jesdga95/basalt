@@ -17,7 +17,7 @@ DFlash 2 block drafter ([z-lab/Qwen3.8-27B-DFlash2](https://huggingface.co/z-lab
   the block drafter, 14.0 GiB without a drafter).
 
 Download it from [Hugging Face](https://huggingface.co/jesdga/Qwen3.8-27B-Basalt) (`hf download jesdga/Qwen3.8-27B-Basalt Qwen3.8-27B-QUASAR-NVFP4.basalt --local-dir models`),
-or build the same file yourself: [model file](../model-file.md#qwen38-27b-pack). NVIDIA's NVFP4 checkpoint converts with the
+or build the same file yourself: [model file](../model-file/qwen38-27b.md). NVIDIA's NVFP4 checkpoint converts with the
 same command; how each compares against BF16: [precision](../precision/qwen38-27b.md#quality-against-bf16).
 
 ## Architecture
@@ -43,7 +43,7 @@ width from the pack; the GDN and attention kernels are shared with Flash-Next.
   position for every token, so each decoded token reads all positions past N over the bus: decode slows with every position
   in RAM. A prompt chunk copies each layer's positions in RAM to the card once (one layer's worth of VRAM, kept for the run)
   while the layers before it run, so prompt reads stay close. The output is bitwise the same as with every position on the
-  card. With `--kv-resident` below the context the second card does not read prompts ([below](#long-prompts-on-two-cards)).
+  card. With `--kv-resident` below the context the second card does not read prompts ([below](#peer-long-prompts-on-a-second-card)).
   One RTX 5090 at 400 W on a PCIe 5.0 x8 link (28.8 GB/s measured host to card), `--kv int8`, a 250,038-token prompt
   (repeating text, which drafts well), 64 to 256 tokens decoded:
 
@@ -58,12 +58,12 @@ width from the pack; the GDN and attention kernels are shared with Flash-Next.
   Each position in RAM costs a token 33 KiB of bus reads (`--kv fp16`: 64 KiB; 60K positions at a 120K prompt decode at
   6.3 tok/s against 59.9). Decode reads them at about 24 GB/s of the link's 28.8, so the link sets the speed.
   With every position on the card, decode attention fetches each chunk of the cache while the one before it is computed. Decode
-  (default drafting, a book's summary, an RTX 5090 at 400 W, interleaved runs against the build before): 108 to 122 tok/s at
+  (default drafting, a book's summary, an RTX 5090 at 400 W, interleaved runs): 108 to 122 tok/s at
   131K and 70 to 86 at 250K with `--kv int8`, 107 to 116 at 131K with `--kv fp16`; `--spec 0` at 250K, 44 to 51. The tokens are
   identical.
 - **Slots:** `--parallel N` gives each slot its own cache and recurrent state (157 MiB). Slots share the weights.
 - **Cards:** one card by default; a second Blackwell card is `gpu-mode peer` (it reads long prompts) or `split` (it holds the
-  later layers) ([cards](#cards)).
+  later layers). `split` also runs on three to eight cards ([cards](#cards)).
 
 ## Drafting
 
@@ -79,8 +79,9 @@ model's distribution exactly, and more drafts are kept than the drafter's best g
 
 ## Cards
 
-`gpu` names two cards and `gpu-mode` what they do ([GPUs](../configuration/gpus.md)): `"gpu": "0,1", "gpu-mode": "peer"` or `"split"`.
-The model runs both on two cards and refuses `tensor` and a third card. With `gpu` unset and several cards visible, the model runs on GPU 0 and the start
+`gpu` names the cards and `gpu-mode` what they do ([GPUs](../configuration/gpus.md)): `"gpu": "0,1", "gpu-mode": "peer"` or
+`"gpu": "0,1,2", "gpu-mode": "split"`. Peer runs on two cards and refuses a third. Split runs on two to eight cards. The model refuses
+`tensor`. With `gpu` unset and several cards visible, the model runs on GPU 0 and the start
 warns once.
 
 | Mode | What the second card does | When to use it |
@@ -118,15 +119,20 @@ card), pictures and video (a picture's rows go through the main card; the text b
 its checkpoints, the thinking budget. A cancelled request is met within two chunks on either card (0.9 s into a 16K read and 1.4 s into a 40K one, against 0.5 and 0.8 s on one card)
 and the next request finds the state it would find after a cancel on one card.
 
-## Split: two cards when it does not fit one
+## Split: later layers when they do not fit one card
 
 With `gpu-mode split` the layers are cut by the shares (by default the cards' free VRAM): the main card keeps layers 0 to N-1 with the
-head, the drafter and the image encoder, the second card layers N to 63 with their own KV
-cache and recurrent state for every slot. The start line names the parts, then `layer split: layers 0-N-1 (... GiB) on CUDA0, N-63 (... GiB) on CUDA1`.
+head, the drafter and the image encoder, and each later card holds the next band of layers with their own KV
+cache and recurrent state for every slot. On two cards the start line names the parts, then `layer split: layers 0-N-1 (... GiB) on CUDA0, N-63 (... GiB) on CUDA1`.
+Three or more cards (up to eight) each hold one band; the residual is handed from one card to the next, and a prompt's chunks run as a pipeline across them.
 
-- **The cut** divides each layer's weights plus its cells and state at the context and slots by the shares. A part that does not fit
-  its card is refused with its numbers (lower the card's `gpu-share`, `--max-context` or `--parallel`). Nothing is priced: a model
-  that fits one card splits only when you say so.
+- **The cut** divides every byte by the cards' free VRAM: each layer's weights, cells and state, and what a card holds whatever
+  its layers (the head and the drafter on the main card). A cut that fits is the one two cards already used. When it does not
+  fit, layers move onto a card that has room. `gpu-share` and `--diag-gpu-cut` stay as given and are not moved. A part that
+  still does not fit is refused with its numbers (lower that card's `gpu-share`, `--max-context` or `--parallel`). Nothing is
+  priced: a model that fits one card splits only when you say so.
+- **Checkpoints** do not record which layers each card held. Restoring one after the cut has moved reads each card's GDN state
+  and the drafter rings at the sizes of the old cut, so those bytes are swapped.
 - **Decode:** each card runs its layers of every window as its own CUDA graph; the residual crosses through page-locked RAM that both
   graphs read and write with kernels, and the main card reads the block drafter's rows of the later layers back. Every product on the
   second card is planned as on the main card, so the output is the main card's alone to the bit, at every window width, with
@@ -169,4 +175,4 @@ for Flash-Next ([video](../running.md#video)); frames decode on the CPU.
 | Decode, `--parallel 2` / `--parallel 4`, every slot on the same chat, all slots together | 408 / 566 tok/s |
 | Prompt read, 8k / 16k / 32k / 64k, one card, then with an RTX 5060 Ti (180 W) as the prompt split's stage | 12,072 / 10,716 / 8,654 / 6,137, then 13,606 / 12,699 / 10,518 / 7,570 tok/s (+13% / +19% / +22% / +23%) |
 | The same with `--kv int8` | 12,822 / 12,070 / 10,644 / 8,637, then 14,610 / 14,828 / 13,214 / 10,991 tok/s (+14% / +23% / +24% / +27%) |
-| Prompt read, 4k / 16k / 32k / 64k, `--kv int8`, split across the RTX 5090 and an RTX 5060 Ti at layer 56, then 48 ([split](#two-cards-when-it-does-not-fit-one)) | 12,272 / 13,245 / 11,883 / 9,682, then 9,824 / 13,238 / 12,557 / 10,558 tok/s (a 4k prompt is one chunk: nothing overlaps) |
+| Prompt read, 4k / 16k / 32k / 64k, `--kv int8`, split across the RTX 5090 and an RTX 5060 Ti at layer 56, then 48 ([split](#split-later-layers-when-they-do-not-fit-one-card)) | 12,272 / 13,245 / 11,883 / 9,682, then 9,824 / 13,238 / 12,557 / 10,558 tok/s (a 4k prompt is one chunk: nothing overlaps) |

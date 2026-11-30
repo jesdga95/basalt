@@ -8,10 +8,12 @@
 // stages V in shared memory, then sums four output channels. For deep INT8 reads, a block instead shares its slice's K/V tiles
 // across consecutive rows of the same conversation. Both paths merge a row's slices with its sink, gate the heads and round to
 // the output projection's q8_1 blocks.
+#include "basalt/kernels/kv_fp4.cuh"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/q8_1_finite.hpp"
 #include "basalt/log.hpp"
 #include "basalt/models/inkling2/kernels.hpp"
+#include "window_plan.hpp"
 #include "attn_mma.cuh"
 #include "prep.cuh"
 #include "slices.hpp"
@@ -22,6 +24,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <mutex>
 #include <stdexcept>
@@ -40,6 +43,7 @@ constexpr int kUnit = kWarps * kTile;        // keys of one pass of the block's 
 constexpr int kGroup = kHeads / kKvHeads;    // 3 query heads a key/value head
 // the most slices a row takes (scratch, tables); a card's own count (slices.hpp, MmaDevice::slices) is at most this
 constexpr int kMaxSplits = 64;
+constexpr int kRegisterResident = 3;   // the register-staged window plans' blocks a multiprocessor (their launch bound)
 constexpr int kWindowMmaSplits = 32;
 constexpr int kMmaMinKeys = kMmaDeepMinKeys;
 constexpr bool kMmaSingleton = true;  // a deep row uses the same arithmetic alone and in a verify window
@@ -148,6 +152,51 @@ __device__ __forceinline__ void row_scales(const uint8_t* row, float (&s)[2]) {
     s[0] = __low2float(h);
     s[1] = __high2float(h);
 }
+// An NVFP4 row's eight E4M3 scale bytes (after its kHeadDim / 2 code bytes) and the two scales for quarter i (32 values).
+__device__ __forceinline__ uint2 nvfp4_scales(const uint8_t* row) {
+    return *reinterpret_cast<const uint2*>(row + kHeadDim / 2);
+}
+__device__ __forceinline__ uint32_t nvfp4_sc2(uint2 s8, int i) {
+    return (i < 2 ? s8.x : s8.y) >> (16 * (i & 1));
+}
+// Vectorized E2M1x8 -> fp16x8 decode with broadcast fp16x2 group scale (exact: every E2M1 * E4M3 product fits fp16).
+__device__ __forceinline__ uint4 decode8_nvfp4_h2(uint32_t codes, unsigned sc_h2) {
+    const __half2 k16384 = __half2half2(__ushort_as_half(0x7400u));
+    const __half2 sc = *reinterpret_cast<const __half2*>(&sc_h2);
+    uint32_t r[4];
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {
+        const uint32_t b = (codes >> (8 * e)) & 0xffu;
+        const uint32_t h14 = ((b & 0x08u) << 12) | ((b & 0x07u) << 9) |
+                             ((b & 0x80u) << 24) | ((b & 0x70u) << 21);
+        const __half2 v = __hmul2(__hmul2(*reinterpret_cast<const __half2*>(&h14), k16384), sc);
+        r[e] = *reinterpret_cast<const uint32_t*>(&v);
+    }
+    return make_uint4(r[0], r[1], r[2], r[3]);
+}
+__device__ __forceinline__ void nvfp4_sc2_h2(uint32_t sc2, unsigned& s0_h2, unsigned& s1_h2) {
+    const __half2_raw sh = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (sc2 & 0xFFFFu), __NV_E4M3);
+    const unsigned sh_u = *reinterpret_cast<const unsigned*>(&sh);
+    s0_h2 = __byte_perm(sh_u, sh_u, 0x1010u);
+    s1_h2 = __byte_perm(sh_u, sh_u, 0x3232u);
+}
+// 32 NVFP4 codes (two 16-value groups, scale bytes in sc2 bits 0..7 and 8..15) as fp32.
+__device__ __forceinline__ void unpack32_nvfp4(const uint4 u, uint32_t sc2, float (&f)[32]) {
+    unsigned s0_h2, s1_h2;
+    nvfp4_sc2_h2(sc2, s0_h2, s1_h2);
+    const uint4 h[4] = {decode8_nvfp4_h2(u.x, s0_h2), decode8_nvfp4_h2(u.y, s0_h2),
+                        decode8_nvfp4_h2(u.z, s1_h2), decode8_nvfp4_h2(u.w, s1_h2)};
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t w[4] = {h[i].x, h[i].y, h[i].z, h[i].w};
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float2 v = __half22float2(*reinterpret_cast<const __half2*>(&w[j]));
+            f[8 * i + 2 * j] = v.x;
+            f[8 * i + 2 * j + 1] = v.y;
+        }
+    }
+}
 
 struct Smem {
     float q[kGroup][kHeadDim];
@@ -176,7 +225,7 @@ __device__ __forceinline__ uint4 fp8x8_to_f16x8(uint2 u) {
     return *reinterpret_cast<const uint4*>(h);
 }
 
-template <bool FP8, bool INT8, bool SkipDeep = false>
+template <bool FP8, bool INT8, bool SkipDeep = false, bool NVFP4 = false>
 __global__ void __launch_bounds__(kWarps * 32, 2) attn_split_kernel(AttnArgs a, int z, float* __restrict__ part_ml,
                                                                  float* __restrict__ part_acc) {
     extern __shared__ __align__(16) unsigned char smem_raw[];
@@ -193,26 +242,29 @@ __global__ void __launch_bounds__(kWarps * 32, 2) attn_split_kernel(AttnArgs a, 
     const int span = span_of(n, INT8 ? c_slices : kMaxSplits);
     if (s * span >= n) return;   // past this row's slices
     const int s_lo = lo + s * span, s_hi = min(p + 1, s_lo + span);
-    constexpr int kRowBytes = FP8 ? kHeadDim : INT8 ? kKvInt8RowBytes : kHeadDim * 2;
-    constexpr int kLoads = (FP8 || INT8) ? kHeadDim / 16 : kHeadDim / 8;
+    constexpr int kRowBytes = NVFP4 ? kKvNvfp4RowBytes : FP8 ? kHeadDim : INT8 ? kKvInt8RowBytes : kHeadDim * 2;
+    constexpr int kLoads = NVFP4 ? kHeadDim / 32 : (FP8 || INT8) ? kHeadDim / 16 : kHeadDim / 8;
     const bk::WindowSegs& at = seg_table(a.seg);
     const SegCaches& sc = a.seg.c[bk::seg_of(at, r)];   // a batch window's row: its conversation's caches
     const uint8_t* kbase = static_cast<const uint8_t*>(at.n > 0 ? sc.k : a.k_cache) + (size_t) g * kRowBytes;
     const uint8_t* vbase = static_cast<const uint8_t*>(at.n > 0 ? sc.v : a.v_cache) + (size_t) g * kRowBytes;
     const bool cap_pow2 = a.cap > 0 && (a.cap & (a.cap - 1)) == 0;
     uint32_t* vrow = sm.v[w][lane];
-    constexpr int kVRegs = (FP8 || INT8) ? kLoads : 1;
-    const auto load_k_and_v = [&](int t0, uint4 (&kr)[kLoads], uint4 (&vr)[kVRegs], float (&ks)[2], float (&vs)[2]) {
+    constexpr int kVRegs = (NVFP4 || FP8 || INT8) ? kLoads : 1;
+    const auto load_k_and_v = [&](int t0, uint4 (&kr)[kLoads], uint4 (&vr)[kVRegs], float (&ks)[2], float (&vs)[2],
+                                  uint2& ks4, uint2& vs4) {
         const int key = t0 + lane;
         const bool valid = key < s_hi;
         ks[0] = ks[1] = vs[0] = vs[1] = 1.f;
+        ks4 = make_uint2(0, 0);
+        vs4 = make_uint2(0, 0);
         const size_t cell = valid ? (size_t) wrap_cap(key, a.cap, cap_pow2) * kKvHeads * kRowBytes : 0;
         const uint4* kp = reinterpret_cast<const uint4*>(kbase + cell);
         const uint4* vp = reinterpret_cast<const uint4*>(vbase + cell);
         if (valid) {
 #pragma unroll
             for (int i = 0; i < kLoads; ++i) kr[i] = __ldg(kp + i);
-            if constexpr (!FP8 && !INT8) {
+            if constexpr (!FP8 && !INT8 && !NVFP4) {
 #pragma unroll
                 for (int i = 0; i < kLoads; ++i) attn_cp16(vrow + 4 * i, vp + i, true);
                 asm volatile("cp.async.commit_group;" ::: "memory");
@@ -222,12 +274,15 @@ __global__ void __launch_bounds__(kWarps * 32, 2) attn_split_kernel(AttnArgs a, 
                 if constexpr (INT8) {
                     row_scales(kbase + cell, ks);
                     row_scales(vbase + cell, vs);
+                } else if constexpr (NVFP4) {
+                    ks4 = __ldg(reinterpret_cast<const uint2*>(kbase + cell + kHeadDim / 2));
+                    vs4 = __ldg(reinterpret_cast<const uint2*>(vbase + cell + kHeadDim / 2));
                 }
             }
         } else {
 #pragma unroll
             for (int i = 0; i < kLoads; ++i) kr[i] = make_uint4(0, 0, 0, 0);
-            if constexpr (!FP8 && !INT8) {
+            if constexpr (!FP8 && !INT8 && !NVFP4) {
 #pragma unroll
                 for (int i = 0; i < kLoads; ++i) attn_cp16(vrow + 4 * i, vbase, false);
                 asm volatile("cp.async.commit_group;" ::: "memory");
@@ -241,7 +296,8 @@ __global__ void __launch_bounds__(kWarps * 32, 2) attn_split_kernel(AttnArgs a, 
     uint4 kr[kLoads];
     uint4 vr[kVRegs];
     float ks[2], vs[2];
-    if (t_first < s_hi) load_k_and_v(t_first, kr, vr, ks, vs);
+    uint2 ks4 = make_uint2(0, 0), vs4 = make_uint2(0, 0);
+    if (t_first < s_hi) load_k_and_v(t_first, kr, vr, ks, vs, ks4, vs4);
     for (int i = threadIdx.x; i < kGroup * kHeadDim; i += blockDim.x)
         sm.q[i / kHeadDim][i % kHeadDim] = a.q[((size_t) r * kHeads + g * kGroup) * kHeadDim + i];
     for (int i = threadIdx.x; i < kGroup * kRel; i += blockDim.x)
@@ -258,11 +314,18 @@ __global__ void __launch_bounds__(kWarps * 32, 2) attn_split_kernel(AttnArgs a, 
     for (int t0 = t_first; t0 < s_hi; t0 += kUnit) {
         const int key = t0 + lane;
         const bool valid = key < s_hi;
-        if (t0 != t_first) load_k_and_v(t0, kr, vr, ks, vs);
+        if (t0 != t_first) load_k_and_v(t0, kr, vr, ks, vs, ks4, vs4);
         float sc[kGroup] = {0.f, 0.f, 0.f};
 #pragma unroll
         for (int i = 0; i < kLoads; ++i) {
-            if constexpr (FP8 || INT8) {
+            if constexpr (NVFP4) {
+                float f[32];
+                unpack32_nvfp4(kr[i], nvfp4_sc2(ks4, i), f);
+#pragma unroll
+                for (int d = 0; d < 32; ++d)
+#pragma unroll
+                    for (int h = 0; h < kGroup; ++h) sc[h] = fmaf(sm.q[h][32 * i + d], f[d], sc[h]);
+            } else if constexpr (FP8 || INT8) {
                 float f[16];
                 if constexpr (FP8) unpack16_fp8(kr[i], f);
                 else unpack16_int8(kr[i], ks[i / 4], f);
@@ -292,8 +355,18 @@ __global__ void __launch_bounds__(kWarps * 32, 2) attn_split_kernel(AttnArgs a, 
         }
 #pragma unroll
         for (int h = 0; h < kGroup; ++h) sc[h] = valid ? sc[h] * a.scale + b_acc[h] : -INFINITY;
-        // INT8 and FP8 convert V into sm.v[w][lane]; FP16 V is already streaming via cp.async
-        if constexpr (INT8) {
+        // NVFP4, INT8 and FP8 convert V into sm.v[w][lane]; FP16 V is already streaming via cp.async
+        if constexpr (NVFP4) {
+#pragma unroll
+            for (int i = 0; i < kLoads; ++i) {
+                unsigned s0_h2, s1_h2;
+                nvfp4_sc2_h2(nvfp4_sc2(vs4, i), s0_h2, s1_h2);
+                *reinterpret_cast<uint4*>(vrow + 16 * i + 0) = decode8_nvfp4_h2(vr[i].x, s0_h2);
+                *reinterpret_cast<uint4*>(vrow + 16 * i + 4) = decode8_nvfp4_h2(vr[i].y, s0_h2);
+                *reinterpret_cast<uint4*>(vrow + 16 * i + 8) = decode8_nvfp4_h2(vr[i].z, s1_h2);
+                *reinterpret_cast<uint4*>(vrow + 16 * i + 12) = decode8_nvfp4_h2(vr[i].w, s1_h2);
+            }
+        } else if constexpr (INT8) {
 #pragma unroll
             for (int i = 0; i < kLoads; ++i) {
                 uint32_t h[8];
@@ -328,7 +401,7 @@ __global__ void __launch_bounds__(kWarps * 32, 2) attn_split_kernel(AttnArgs a, 
             for (int u = 0; u < 4; ++u) acc[h][u] *= corr;
             m[h] = mn;
         }
-        if constexpr (!FP8 && !INT8) asm volatile("cp.async.wait_group 0;" ::: "memory");
+        if constexpr (!FP8 && !INT8 && !NVFP4) asm volatile("cp.async.wait_group 0;" ::: "memory");
         __syncwarp();
         for (int j = 0; j < kTile; ++j) {
             const uint2 u = *reinterpret_cast<const uint2*>(&sm.v[w][j][lane * 2]);
@@ -379,7 +452,7 @@ __global__ void __launch_bounds__(kWarps * 32, 2) attn_split_kernel(AttnArgs a, 
 // Tensor-core shared-KV split kernel for full-attention decode windows (a.window == 0).
 // One block handles up to BM query rows (BM=16: up to 5 verify rows; BM=32: up to 10 verify rows) per KV head and split,
 // reading K and V once per chunk of 64 cells with coalesced 128-bit loads and pipelined prefetch.
-template <bool FP8, int BM, int KH = 64>
+template <bool FP8, int BM, int KH = 64, bool NVFP4 = false>
 __global__ void __launch_bounds__(128, KH == 32 ? (BM == 16 ? 5 : 3) : (BM == 16 ? 3 : 2))
 attn_mma_kernel(AttnArgs a, int total_rows, int tiles_per_seg, int z, int z_stride,
                 float* __restrict__ part_ml, float* __restrict__ part_acc) {
@@ -458,11 +531,12 @@ attn_mma_kernel(AttnArgs a, int total_rows, int tiles_per_seg, int z, int z_stri
         }
     }
 
-    constexpr int kRowBytes = FP8 ? HD : HD * 2;
+    constexpr int kRowBytes = NVFP4 ? kKvNvfp4RowBytes : FP8 ? HD : HD * 2;
     const uint8_t* kbase = static_cast<const uint8_t*>(k_ptr) + (size_t) kvh * kRowBytes;
     const uint8_t* vbase = static_cast<const uint8_t*>(v_ptr) + (size_t) kvh * kRowBytes;
 
-    constexpr int kElems = FP8 ? 16 : 8;
+    // 16-byte coalesced loads: NVFP4 (32 elems/load, NI=2), FP8 (16 elems/load, NI=4), FP16 (8 elems/load, NI=8)
+    constexpr int kElems = NVFP4 ? 32 : FP8 ? 16 : 8;
     constexpr int NI = KH * HD / kElems / 128;
     const uint32_t cap32 = (uint32_t) a.cap;
 
@@ -474,6 +548,7 @@ attn_mma_kernel(AttnArgs a, int total_rows, int tiles_per_seg, int z, int z_stri
 
     if constexpr (KH == 64) {
         uint4 pk[NI], pv[NI];
+        uint2 ksc[NI], vsc[NI];
         unsigned pmask = 0;
         const auto fetch = [&](int c0) {
             pmask = 0;
@@ -486,19 +561,54 @@ attn_mma_kernel(AttnArgs a, int total_rows, int tiles_per_seg, int z, int z_stri
                 if (key >= lo_min && key <= p_max) {
                     uint32_t rkey = base_cell + (uint32_t) cell;
                     if (a.window > 0 && rkey >= cap32) rkey -= cap32;
-                    const size_t off = (size_t) rkey * kKvHeads * kRowBytes + (size_t) d0 * (FP8 ? 1 : 2);
-                    pk[j] = *reinterpret_cast<const uint4*>(kbase + off);
-                    pv[j] = *reinterpret_cast<const uint4*>(vbase + off);
+                    const size_t row_off = (size_t) rkey * kKvHeads * kRowBytes;
+                    if constexpr (NVFP4) {
+                        const int q = idx & 3;
+                        pk[j] = *reinterpret_cast<const uint4*>(kbase + row_off + (size_t) q * 16);
+                        pv[j] = *reinterpret_cast<const uint4*>(vbase + row_off + (size_t) q * 16);
+                        if (q == 0) {
+                            ksc[j] = *reinterpret_cast<const uint2*>(kbase + row_off + HD / 2);
+                            vsc[j] = *reinterpret_cast<const uint2*>(vbase + row_off + HD / 2);
+                        }
+                    } else {
+                        const size_t off = row_off + (size_t) d0 * (FP8 ? 1 : 2);
+                        pk[j] = *reinterpret_cast<const uint4*>(kbase + off);
+                        pv[j] = *reinterpret_cast<const uint4*>(vbase + off);
+                    }
                     pmask |= 1u << j;
+                } else if constexpr (NVFP4) {
+                    pk[j] = make_uint4(0, 0, 0, 0);
+                    pv[j] = make_uint4(0, 0, 0, 0);
+                    ksc[j] = make_uint2(0, 0);
+                    vsc[j] = make_uint2(0, 0);
                 }
             }
         };
-        const auto commit_buf = [&](const uint4 (&p)[NI]) {
+        const auto commit_buf = [&](const uint4 (&p)[NI], const uint2 (&sc_raw)[NI]) {
 #pragma unroll
             for (int j = 0; j < NI; ++j) {
                 const int idx = tid + j * 128;
                 const int cell = idx / (HD / kElems), d0 = (idx - cell * (HD / kElems)) * kElems;
-                if constexpr (FP8) {
+                if constexpr (NVFP4) {
+                    const int q = idx & 3, base_lane = lane & ~3;
+                    const uint32_t sx = __shfl_sync(0xffffffffu, sc_raw[j].x, base_lane);
+                    const uint32_t sy = __shfl_sync(0xffffffffu, sc_raw[j].y, base_lane);
+                    const uint32_t sc2 = ((q & 2) ? sy : sx) >> (16 * (q & 1));
+                    uint4 w0 = make_uint4(0, 0, 0, 0), w1 = make_uint4(0, 0, 0, 0);
+                    uint4 w2 = make_uint4(0, 0, 0, 0), w3 = make_uint4(0, 0, 0, 0);
+                    if ((pmask >> j) & 1u) {
+                        unsigned s0_h2, s1_h2;
+                        nvfp4_sc2_h2(sc2, s0_h2, s1_h2);
+                        w0 = decode8_nvfp4_h2(p[j].x, s0_h2);
+                        w1 = decode8_nvfp4_h2(p[j].y, s0_h2);
+                        w2 = decode8_nvfp4_h2(p[j].z, s1_h2);
+                        w3 = decode8_nvfp4_h2(p[j].w, s1_h2);
+                    }
+                    *reinterpret_cast<uint4*>(&kvs[cell][d0]) = w0;
+                    *reinterpret_cast<uint4*>(&kvs[cell][d0 + 8]) = w1;
+                    *reinterpret_cast<uint4*>(&kvs[cell][d0 + 16]) = w2;
+                    *reinterpret_cast<uint4*>(&kvs[cell][d0 + 24]) = w3;
+                } else if constexpr (FP8) {
                     uint4 w0 = make_uint4(0, 0, 0, 0), w1 = make_uint4(0, 0, 0, 0);
                     if ((pmask >> j) & 1u) {
                         w0 = fp8x8_to_f16x8(make_uint2(p[j].x, p[j].y));
@@ -518,7 +628,7 @@ attn_mma_kernel(AttnArgs a, int total_rows, int tiles_per_seg, int z, int z_stri
 
         for (int chunk = first_chunk; chunk < n_chunks; chunk += z) {
             const int c0 = chunk * CHUNK;
-            commit_buf(pk);
+            commit_buf(pk, ksc);
             __syncthreads();
 
             for (int nc = warp; nc < CHUNK / 8; nc += 4) {
@@ -540,7 +650,7 @@ attn_mma_kernel(AttnArgs a, int total_rows, int tiles_per_seg, int z, int z_stri
             }
             __syncthreads();
 
-            commit_buf(pv);
+            commit_buf(pv, vsc);
             if (chunk + z < n_chunks) fetch((chunk + z) * CHUNK);
 
             for (int i = warp; i < BM; i += 4) {
@@ -1146,8 +1256,10 @@ __device__ __forceinline__ void attn_mma_slice(const AttnArgs& a, int first, int
     __syncthreads();
 }
 
-template <int MaxSlabs, bool Narrow, bool Direct = false>
-__global__ void __launch_bounds__(kWarps * 32, 2) attn_mma_split_kernel(AttnArgs a, int rows, int min_keys, int z,
+// Registers: a window's tiles go through each thread's registers, as the direct plan's do, instead of a shared raw-copy
+// ring, so a block needs only the slice's tiles in shared memory (and three can share a multiprocessor).
+template <int MaxSlabs, bool Narrow, bool Direct = false, bool Registers = false>
+__global__ void __launch_bounds__(kWarps * 32, Registers ? kRegisterResident : 2) attn_mma_split_kernel(AttnArgs a, int rows, int min_keys, int z,
                                                                        int stages, bool ping_pong, int prime_span,
                                                                        float* part_ml, float* part_acc) {
     extern __shared__ __align__(16) unsigned char smem_raw[];
@@ -1163,7 +1275,7 @@ __global__ void __launch_bounds__(kWarps * 32, 2) attn_mma_split_kernel(AttnArgs
     const auto* kc = static_cast<const uint8_t*>(batched ? a.seg.c[seg].k : a.k_cache);
     const auto* vc = static_cast<const uint8_t*>(batched ? a.seg.c[seg].v : a.v_cache);
     int primed_tile = -1;
-    if constexpr (Narrow && !Direct) {
+    if constexpr (Narrow && !Direct && !Registers) {
         // Only the already committed, unwrapped prefix is safe to touch before the prepare wait.
         const int tile = blockIdx.z * prime_span;
         if (prime_span > 0 && tile + kTile < a.min_full_keys && tile + kTile <= a.cap) {
@@ -1207,14 +1319,15 @@ __global__ void __launch_bounds__(kWarps * 32, 2) attn_mma_split_kernel(AttnArgs
             primed_tile = -1;
             if constexpr (MaxSlabs == 2) {
                 if ((last - first) * kGroup > kMmaRows) {
-                    attn_mma_slice(a, first, last, g, lo, hi, s, z, kc, vc, *reinterpret_cast<MmaSmem<2>*>(smem_raw),
-                                   raw, alternate_v, stages, primed, part_ml, part_acc, threadIdx.x);
+                    attn_mma_slice<2, Registers>(a, first, last, g, lo, hi, s, z, kc, vc,
+                                                 *reinterpret_cast<MmaSmem<2>*>(smem_raw), raw, alternate_v, stages, primed,
+                                                 part_ml, part_acc, threadIdx.x);
                     first = last;
                     continue;
                 }
             }
-            attn_mma_slice(a, first, last, g, lo, hi, s, z, kc, vc, *reinterpret_cast<MmaSmem<1>*>(smem_raw),
-                           raw, alternate_v, stages, primed, part_ml, part_acc, threadIdx.x);
+            attn_mma_slice<1, Registers>(a, first, last, g, lo, hi, s, z, kc, vc, *reinterpret_cast<MmaSmem<1>*>(smem_raw),
+                                         raw, alternate_v, stages, primed, part_ml, part_acc, threadIdx.x);
             first = last;
         }
     }
@@ -1350,7 +1463,7 @@ struct FusedSmem {
     float pacc[kGroup][kHeadDim];
 };
 
-template <bool FP8, bool INT8, int ROWS>
+template <bool FP8, bool INT8, int ROWS, bool NVFP4 = false>
 __global__ void __cluster_dims__(1, 1, kClusterSplits) __launch_bounds__(kWarps * 32) attn_fused_kernel(AttnPrep pa, AttnArgs a) {
     namespace cg = cooperative_groups;
     extern __shared__ __align__(16) unsigned char smem_raw[];
@@ -1358,8 +1471,8 @@ __global__ void __cluster_dims__(1, 1, kClusterSplits) __launch_bounds__(kWarps 
     Smem& sm = fs.s;
     const int r = blockIdx.x, g = blockIdx.y, s = blockIdx.z;
     const int w = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    constexpr int kRowBytes = FP8 ? kHeadDim : INT8 ? kKvInt8RowBytes : kHeadDim * 2;
-    constexpr int kLoads = (FP8 || INT8) ? kHeadDim / 16 : kHeadDim / 8;
+    constexpr int kRowBytes = NVFP4 ? kKvNvfp4RowBytes : FP8 ? kHeadDim : INT8 ? kKvInt8RowBytes : kHeadDim * 2;
+    constexpr int kLoads = NVFP4 ? kHeadDim / 32 : (FP8 || INT8) ? kHeadDim / 16 : kHeadDim / 8;
     // before the wait: the positions (staged before the window), the slice, the warp's tile and what of it is older than
     // the window, and the weights
     int p, lo, n;
@@ -1373,10 +1486,11 @@ __global__ void __cluster_dims__(1, 1, kClusterSplits) __launch_bounds__(kWarps 
     const uint8_t* kbase = static_cast<const uint8_t*>(a.k_cache) + (size_t) g * kRowBytes;
     const uint8_t* vbase = static_cast<const uint8_t*>(a.v_cache) + (size_t) g * kRowBytes;
     const bool cap_pow2 = a.cap > 0 && (a.cap & (a.cap - 1)) == 0;
-    constexpr int kVRegs = (FP8 || INT8) ? kLoads : 1;
+    constexpr int kVRegs = (NVFP4 || FP8 || INT8) ? kLoads : 1;
     uint4 kr[kLoads];
     uint4 vr[kVRegs];
     float ks[2] = {1.f, 1.f}, vs[2] = {1.f, 1.f};
+    uint2 ks4 = make_uint2(0, 0), vs4 = make_uint2(0, 0);
     const bool old_kv = valid && key < p0;
     if (old_kv) {
         const size_t cell = (size_t) wrap_cap(key, a.cap, cap_pow2) * kKvHeads * kRowBytes;
@@ -1384,7 +1498,7 @@ __global__ void __cluster_dims__(1, 1, kClusterSplits) __launch_bounds__(kWarps 
         const uint4* vp = reinterpret_cast<const uint4*>(vbase + cell);
 #pragma unroll
         for (int i = 0; i < kLoads; ++i) kr[i] = __ldg(kp + i);
-        if constexpr (!FP8 && !INT8) {
+        if constexpr (!FP8 && !INT8 && !NVFP4) {
 #pragma unroll
             for (int i = 0; i < kLoads; ++i) attn_cp16(sm.v[w][lane] + 4 * i, vp + i, true);
             asm volatile("cp.async.commit_group;" ::: "memory");
@@ -1394,12 +1508,15 @@ __global__ void __cluster_dims__(1, 1, kClusterSplits) __launch_bounds__(kWarps 
             if constexpr (INT8) {
                 row_scales(kbase + cell, ks);
                 row_scales(vbase + cell, vs);
+            } else if constexpr (NVFP4) {
+                ks4 = __ldg(reinterpret_cast<const uint2*>(kbase + cell + kHeadDim / 2));
+                vs4 = __ldg(reinterpret_cast<const uint2*>(vbase + cell + kHeadDim / 2));
             }
         }
     } else {
 #pragma unroll
         for (int i = 0; i < kLoads; ++i) kr[i] = make_uint4(0, 0, 0, 0);
-        if constexpr (!FP8 && !INT8) {
+        if constexpr (!FP8 && !INT8 && !NVFP4) {
 #pragma unroll
             for (int i = 0; i < kLoads; ++i) attn_cp16(sm.v[w][lane] + 4 * i, vbase, false);
             asm volatile("cp.async.commit_group;" ::: "memory");
@@ -1437,14 +1554,22 @@ __global__ void __cluster_dims__(1, 1, kClusterSplits) __launch_bounds__(kWarps 
                     if (k >= nr) break;
                     const int rr = rr0 + k;
                     uint8_t* row = w ? fs.vw[rr] : fs.kw[rr];
+                    if constexpr (NVFP4) {
+                        prep::store_kv_nvfp4(row, val[k], f[k], w == 0, lane);
+                    } else {
 #pragma unroll
-                    for (int u = 0; u < 4; ++u) prep::store_kv(row, FP8, INT8, (size_t) lane * 4 + u, val[k][u] * f[k], scale[k], lane);
+                        for (int u = 0; u < 4; ++u) prep::store_kv(row, FP8, INT8, (size_t) lane * 4 + u, val[k][u] * f[k], scale[k], lane);
+                    }
                     if (rr == r) {   // the block's own row: into the cache and the ring
                         void* cache = w ? pa.v_cache : pa.k_cache;
                         const size_t row_bytes = (size_t) kRowBytes;
                         void* cache_row = static_cast<uint8_t*>(cache) + ((size_t) (p % pa.cap) * kKvHeads + g) * row_bytes;
+                        if constexpr (NVFP4) {
+                            prep::store_kv_nvfp4(cache_row, val[k], f[k], w == 0, lane);
+                        } else {
 #pragma unroll
-                        for (int u = 0; u < 4; ++u) prep::store_kv(cache_row, FP8, INT8, (size_t) lane * 4 + u, val[k][u] * f[k], scale[k], lane);
+                            for (int u = 0; u < 4; ++u) prep::store_kv(cache_row, FP8, INT8, (size_t) lane * 4 + u, val[k][u] * f[k], scale[k], lane);
+                        }
                         float* ring = w ? pa.v_ring : pa.k_ring;
                         *reinterpret_cast<float4*>(ring + (size_t) (p % kConvRing) * (kKvHeads * kHeadDim) + g * kHeadDim + lane * 4) =
                             make_float4(raw[k][0], raw[k][1], raw[k][2], raw[k][3]);
@@ -1458,13 +1583,13 @@ __global__ void __cluster_dims__(1, 1, kClusterSplits) __launch_bounds__(kWarps 
     // started at the wait they put those reads in front of the preparation's (2-3x its time in the window)
     bk::pdl_launch_dependents();
     if (active) {
-        if constexpr (!FP8 && !INT8) asm volatile("cp.async.wait_group 0;" ::: "memory");
+        if constexpr (!FP8 && !INT8 && !NVFP4) asm volatile("cp.async.wait_group 0;" ::: "memory");
         if (valid && key >= p0) {   // a row of this window, as prepared above
             const uint4* kp = reinterpret_cast<const uint4*>(fs.kw[key - p0]);
             const uint4* vp = reinterpret_cast<const uint4*>(fs.vw[key - p0]);
 #pragma unroll
             for (int i = 0; i < kLoads; ++i) kr[i] = kp[i];
-            if constexpr (!FP8 && !INT8) {
+            if constexpr (!FP8 && !INT8 && !NVFP4) {
 #pragma unroll
                 for (int i = 0; i < kLoads; ++i) *reinterpret_cast<uint4*>(sm.v[w][lane] + 4 * i) = vp[i];
             } else {
@@ -1473,6 +1598,9 @@ __global__ void __cluster_dims__(1, 1, kClusterSplits) __launch_bounds__(kWarps 
                 if constexpr (INT8) {
                     row_scales(fs.kw[key - p0], ks);
                     row_scales(fs.vw[key - p0], vs);
+                } else if constexpr (NVFP4) {
+                    ks4 = nvfp4_scales(fs.kw[key - p0]);
+                    vs4 = nvfp4_scales(fs.vw[key - p0]);
                 }
             }
         }
@@ -1488,7 +1616,14 @@ __global__ void __cluster_dims__(1, 1, kClusterSplits) __launch_bounds__(kWarps 
             float sc[kGroup] = {0.f, 0.f, 0.f};
 #pragma unroll
             for (int i = 0; i < kLoads; ++i) {
-                if constexpr (FP8 || INT8) {
+                if constexpr (NVFP4) {
+                    float f[32];
+                    unpack32_nvfp4(kr[i], nvfp4_sc2(ks4, i), f);
+#pragma unroll
+                    for (int d = 0; d < 32; ++d)
+#pragma unroll
+                        for (int h = 0; h < kGroup; ++h) sc[h] = fmaf(sm.q[h][32 * i + d], f[d], sc[h]);
+                } else if constexpr (FP8 || INT8) {
                     float f[16];
                     if constexpr (FP8) unpack16_fp8(kr[i], f);
                     else unpack16_int8(kr[i], ks[i / 4], f);
@@ -1513,7 +1648,17 @@ __global__ void __cluster_dims__(1, 1, kClusterSplits) __launch_bounds__(kWarps 
                 sc[h] = valid ? sc[h] * a.scale + b : -INFINITY;
             }
             uint32_t* vrow = sm.v[w][lane];
-            if constexpr (INT8) {
+            if constexpr (NVFP4) {
+#pragma unroll
+                for (int i = 0; i < kLoads; ++i) {
+                    const uint32_t sc2 = nvfp4_sc2(vs4, i);
+                    const uint32_t s0 = sc2 & 0xffu, s1 = (sc2 >> 8) & 0xffu;
+                    *reinterpret_cast<uint4*>(vrow + 16 * i + 0) = bk::kv4_decode8(vr[i].x, s0);
+                    *reinterpret_cast<uint4*>(vrow + 16 * i + 4) = bk::kv4_decode8(vr[i].y, s0);
+                    *reinterpret_cast<uint4*>(vrow + 16 * i + 8) = bk::kv4_decode8(vr[i].z, s1);
+                    *reinterpret_cast<uint4*>(vrow + 16 * i + 12) = bk::kv4_decode8(vr[i].w, s1);
+                }
+            } else if constexpr (INT8) {
 #pragma unroll
                 for (int i = 0; i < kLoads; ++i) {
                     uint32_t h[8];
@@ -1667,6 +1812,10 @@ struct MmaDevice {
     MmaLaunch plans[3][2];  // narrow, one slab, two slabs; L2-resident/streaming
     MmaLaunch two_stage_ring, three_stage_ring, one_stage_ping_pong;
     MmaLaunch singleton;
+    MmaLaunch register_ring[2][2];   // windows staged through registers: one slab, two slabs; without, with ping-pong V
+    // The plan a window of one slab, of two slabs, takes: its register-staged form with the most blocks a multiprocessor
+    // (ping-pong V on a tie), where that is more than the shared-ring plans of its slab count fit; else none (the rings).
+    MmaLaunch window[2];
 };
 
 void check_mma_probe(cudaError_t error) {
@@ -1717,11 +1866,20 @@ void mma_probe_plans(MmaDevice& device, int per_block, int per_sm, int reserved)
         throw std::runtime_error("inkling2: no resident attention MMA block");
 }
 
-MmaDevice& probed_device(int dev) {
-    static MmaDevice devices[kOptInDevices];
+MmaDevice mma_devices[kOptInDevices];
+
+void log_mma_plan(int dev, const MmaDevice& d, const char* geometry, const char* regime, const MmaLaunch& plan,
+                  bool registers = false) {
+    const char* name = registers ? (plan.ping_pong ? "registers-ping-pong" : "registers") :
+                       plan.stages == 0 ? "direct" : plan.ping_pong ? "ping-pong-ring" : "ring";
+    basalt::log::info("basalt inkling2", "INT8 MMA CUDA%d %s/%s plan=%s stages=%d shared=%zuB resident=%d CTAs/SM slots=%d",
+                      dev, geometry, regime, name, plan.stages, plan.shared, plan.resident, d.sms * plan.resident);
+}
+
+const MmaDevice& mma_device(int dev) {
     static std::once_flag probed[kOptInDevices];
     std::call_once(probed[dev], [dev] {
-        MmaDevice& d = devices[dev];
+        MmaDevice& d = mma_devices[dev];
         d.sms = mma_attribute(dev, cudaDevAttrMultiProcessorCount);
         d.l2 = mma_attribute(dev, cudaDevAttrL2CacheSize);
         const int per_block = mma_attribute(dev, cudaDevAttrMaxSharedMemoryPerBlockOptin);
@@ -1738,13 +1896,9 @@ MmaDevice& probed_device(int dev) {
             resident = std::min({resident, per_sm / (shared + reserved), 3});
             d.singleton = {shared, 0, resident, true};
         }
-        const auto log_plan = [&](const char* geometry, const char* regime, const MmaLaunch& plan) {
-            const char* name = plan.stages == 0 ? "direct" : plan.ping_pong ? "ping-pong-ring" : "ring";
-            basalt::log::info("basalt inkling2", "INT8 MMA CUDA%d %s/%s plan=%s stages=%d shared=%zuB resident=%d CTAs/SM slots=%d",
-                              dev, geometry, regime, name, plan.stages, plan.shared, plan.resident, d.sms * plan.resident);
-        };
-        // one slice count for every plan, so a row's slices do not depend on its window's width
-        std::vector<int> resident;
+        // one slice count for every plan, so a row's slices do not depend on its window's width; the register plans,
+        // probed at the first call they can serve, count with their launch bound
+        std::vector<int> resident = {kRegisterResident};
         for (const MmaLaunch& plan : {d.plans[0][1], d.plans[1][1], d.plans[2][1], d.singleton})
             if (plan.resident > 0 && std::find(resident.begin(), resident.end(), plan.resident) == resident.end())
                 resident.push_back(plan.resident);
@@ -1754,17 +1908,73 @@ MmaDevice& probed_device(int dev) {
         std::string per;
         for (const int r : resident) per += (per.empty() ? "" : "/") + std::to_string(r);
         basalt::log::info("basalt inkling2", "attention slices %d (SMs %d, resident %s)", d.slices, d.sms, per.c_str());
-        if (d.singleton.resident > 0) log_plan("singleton", "all", d.singleton);
+        if (d.singleton.resident > 0) log_mma_plan(dev, d, "singleton", "all", d.singleton);
         const char* geometries[] = {"narrow", "one-slab", "two-slab"};
         for (int g = 0; g < 3; ++g) {
-            log_plan(geometries[g], "L2", d.plans[g][0]);
-            log_plan(geometries[g], "streaming", d.plans[g][1]);
+            log_mma_plan(dev, d, geometries[g], "L2", d.plans[g][0]);
+            log_mma_plan(dev, d, geometries[g], "streaming", d.plans[g][1]);
         }
     });
-    return devices[dev];
+    return mma_devices[dev];
 }
 
-const MmaDevice& mma_device(int dev) { return probed_device(dev); }
+// The register-staged window plans, probed and chosen once per card (window_plan.hpp). Probed at the card's first call
+// that can take them, not at load: probing loads their code, which would otherwise sit on the card while the expert
+// placement sizes it. Not under capture (loading code then is not allowed): such a call takes the rings. An optional probe
+// that runs out of memory leaves the rings serving; any other error throws. True: d.register_ring and d.window are set.
+std::atomic<bool> mma_windows_probed[kOptInDevices];
+
+bool mma_windows(int dev, cudaStream_t stream) {
+    if (mma_windows_probed[dev].load(std::memory_order_acquire)) return true;
+    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+    check_mma_probe(cudaStreamIsCapturing(stream, &capture));
+    if (capture != cudaStreamCaptureStatusNone) return false;
+    static std::once_flag probed[kOptInDevices];
+    std::call_once(probed[dev], [dev] {
+        MmaDevice& d = mma_devices[dev];
+        const int per_block = mma_attribute(dev, cudaDevAttrMaxSharedMemoryPerBlockOptin);
+        const int per_sm = mma_attribute(dev, cudaDevAttrMaxSharedMemoryPerMultiprocessor);
+        const int reserved = mma_attribute(dev, cudaDevAttrReservedSharedMemoryPerBlock);
+        MmaLaunch found[2][2] = {};
+        // false: a probe ran out of memory (loading the kernel's code); anything else throws
+        const auto probe_registers = [&](auto kernel, size_t slab_bytes, MmaLaunch (&out)[2]) {
+            for (const bool ping_pong : {false, true}) {
+                const size_t bytes = slab_bytes + (ping_pong ? sizeof(MmaVTile) : 0);
+                if (bytes > (size_t) per_block) continue;
+                int resident = 0;
+                cudaError_t e = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) bytes);
+                if (e == cudaSuccess) e = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&resident, kernel, kWarps * 32, bytes);
+                if (e == cudaErrorMemoryAllocation) {
+                    cudaGetLastError();
+                    return false;
+                }
+                check_mma_probe(e);
+                out[ping_pong] = {bytes, 0, std::min(resident, per_sm / ((int) bytes + reserved)), ping_pong};
+            }
+            return true;
+        };
+        const bool ok = probe_registers(attn_mma_split_kernel<1, false, false, true>, sizeof(MmaSmem<1>), found[0]) &&
+                        probe_registers(attn_mma_split_kernel<2, false, false, true>, sizeof(MmaSmem<2>), found[1]);
+        if (!ok)
+            basalt::log::warn("basalt inkling2",
+                              "INT8 MMA CUDA%d windows: the register plans could not be loaded; the rings serve", dev);
+        const char* geometries[] = {"one-slab", "two-slab"};
+        for (int s = 0; s < 2; ++s) {
+            if (ok) d.register_ring[s][0] = found[s][0], d.register_ring[s][1] = found[s][1];
+            // one slab: the narrow and one-slab rings; two slabs: the two-slab rings (each L2-resident and streaming)
+            int rings = 0;
+            for (int g = s == 0 ? 0 : 2; g <= s + 1; ++g)
+                rings = std::max({rings, d.plans[g][0].resident, d.plans[g][1].resident});
+            const WindowPlan plan = window_plan(ok, found[s][0].resident, found[s][1].resident, rings);
+            if (plan != WindowPlan::Rings) {
+                d.window[s] = found[s][plan == WindowPlan::RegistersPingPong];
+                log_mma_plan(dev, d, geometries[s], "windows", d.window[s], true);
+            }
+        }
+        mma_windows_probed[dev].store(true, std::memory_order_release);
+    });
+    return mma_windows_probed[dev].load(std::memory_order_acquire);
+}
 
 // A row's slices as the shard model sees them: their count and the last one's share of a full slice's keys.
 struct SliceShape {
@@ -1887,7 +2097,7 @@ int mma_shards_cached(int z, int64_t fewest, int64_t widest, int blocks_per_shar
     return shards;
 }
 
-template <int Slabs, bool Narrow = false, bool Direct = false>
+template <int Slabs, bool Narrow = false, bool Direct = false, bool Registers = false>
 void launch_mma(const AttnArgs& a, int rows, int min_keys, int64_t max_keys, int z, float* part_ml,
                 float* part_acc, cudaStream_t stream, const MmaDevice& device, const MmaLaunch* forced,
                 Int8MmaPlanInfo* info, Int8MmaShards shard_rule, int shard_count) {
@@ -1912,8 +2122,9 @@ void launch_mma(const AttnArgs& a, int rows, int min_keys, int64_t max_keys, int
     const auto& pdl = bk::pdl_state();
     const int prime_span = Narrow && !Direct && pdl.on && pdl.plain == 0 && a.seg.at.n == 0 && a.seg.at_d == nullptr &&
                            a.min_full_keys >= min_keys && max_keys <= a.cap ? span_of((int) a.min_full_keys, device.slices) : 0;
+    if (info) info->prime_span = prime_span;
     const dim3 grid(segments, kKvHeads, shards);
-    bk::launch_pdl(attn_mma_split_kernel<Slabs, Narrow, Direct>, grid, dim3(kWarps * 32), plan.shared, stream,
+    bk::launch_pdl(attn_mma_split_kernel<Slabs, Narrow, Direct, Registers>, grid, dim3(kWarps * 32), plan.shared, stream,
                    a, rows, min_keys, z, plan.stages, plan.ping_pong, prime_span, part_ml, part_acc);
 }
 
@@ -1943,6 +2154,7 @@ static bool launch_attention_decode(const AttnArgs& a, int rows, int64_t max_key
         cudaFuncSetAttribute(attn_split_kernel<true, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(Smem));
         cudaFuncSetAttribute(attn_split_kernel<false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(Smem));
         cudaFuncSetAttribute(attn_split_kernel<false, true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(Smem));
+        cudaFuncSetAttribute(attn_split_kernel<false, false, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(Smem));
         set = true;
 
     }
@@ -1973,34 +2185,62 @@ static bool launch_attention_decode(const AttnArgs& a, int rows, int64_t max_key
         const dim3 grid((unsigned) (nseg * tiles_per_seg), kKvHeads, (unsigned) mma_z);
         if (bm == 32) {
             if (half_kv) {
-                if (a.fp8) bk::launch_pdl(attn_mma_kernel<true, 32, 32>, grid, dim3(128), 0, s, a, rows, tiles_per_seg, mma_z, z, part_ml, part_acc);
+                if (a.nvfp4) bk::launch_pdl(attn_mma_kernel<false, 32, 64, true>, grid, dim3(128), 0, s, a, rows, tiles_per_seg, mma_z, z, part_ml, part_acc);
+                else if (a.fp8) bk::launch_pdl(attn_mma_kernel<true, 32, 32>, grid, dim3(128), 0, s, a, rows, tiles_per_seg, mma_z, z, part_ml, part_acc);
                 else bk::launch_pdl(attn_mma_kernel<false, 32, 32>, grid, dim3(128), 0, s, a, rows, tiles_per_seg, mma_z, z, part_ml, part_acc);
             } else {
-                if (a.fp8) bk::launch_pdl(attn_mma_kernel<true, 32, 64>, grid, dim3(128), 0, s, a, rows, tiles_per_seg, mma_z, z, part_ml, part_acc);
+                if (a.nvfp4) bk::launch_pdl(attn_mma_kernel<false, 32, 64, true>, grid, dim3(128), 0, s, a, rows, tiles_per_seg, mma_z, z, part_ml, part_acc);
+                else if (a.fp8) bk::launch_pdl(attn_mma_kernel<true, 32, 64>, grid, dim3(128), 0, s, a, rows, tiles_per_seg, mma_z, z, part_ml, part_acc);
                 else bk::launch_pdl(attn_mma_kernel<false, 32, 64>, grid, dim3(128), 0, s, a, rows, tiles_per_seg, mma_z, z, part_ml, part_acc);
             }
         } else {
             if (half_kv) {
-                if (a.fp8) bk::launch_pdl(attn_mma_kernel<true, 16, 32>, grid, dim3(128), 0, s, a, rows, tiles_per_seg, mma_z, z, part_ml, part_acc);
+                if (a.nvfp4) bk::launch_pdl(attn_mma_kernel<false, 16, 64, true>, grid, dim3(128), 0, s, a, rows, tiles_per_seg, mma_z, z, part_ml, part_acc);
+                else if (a.fp8) bk::launch_pdl(attn_mma_kernel<true, 16, 32>, grid, dim3(128), 0, s, a, rows, tiles_per_seg, mma_z, z, part_ml, part_acc);
                 else bk::launch_pdl(attn_mma_kernel<false, 16, 32>, grid, dim3(128), 0, s, a, rows, tiles_per_seg, mma_z, z, part_ml, part_acc);
             } else {
-                if (a.fp8) bk::launch_pdl(attn_mma_kernel<true, 16, 64>, grid, dim3(128), 0, s, a, rows, tiles_per_seg, mma_z, z, part_ml, part_acc);
+                if (a.nvfp4) bk::launch_pdl(attn_mma_kernel<false, 16, 64, true>, grid, dim3(128), 0, s, a, rows, tiles_per_seg, mma_z, z, part_ml, part_acc);
+                else if (a.fp8) bk::launch_pdl(attn_mma_kernel<true, 16, 64>, grid, dim3(128), 0, s, a, rows, tiles_per_seg, mma_z, z, part_ml, part_acc);
                 else bk::launch_pdl(attn_mma_kernel<false, 16, 64>, grid, dim3(128), 0, s, a, rows, tiles_per_seg, mma_z, z, part_ml, part_acc);
             }
         }
     } else {
         const dim3 grid((unsigned) rows, kKvHeads, (unsigned) z);
         if (mma) {
+            const MmaDevice& device = mma_device(dev);
+            const bool direct = !seg_mode && rows == 1 && plan != Int8MmaPlan::NarrowRing && plan != Int8MmaPlan::SharedRing &&
+                                device.singleton.resident > 0;
+            const bool forced_registers = plan == Int8MmaPlan::RegisterRing || plan == Int8MmaPlan::RegisterPingPong;
+            // before any of the call's kernels is queued
+            const bool windows = (forced_registers || (plan == Int8MmaPlan::Auto && !direct)) && mma_windows(dev, s);
             if (scalar_prefix) {
                 bk::launch_pdl(attn_split_kernel<false, true, true>, grid, dim3(kWarps * 32), sizeof(Smem), s, a, z, part_ml, part_acc);
                 check("attention_decode/shallow");
             }
-            const MmaDevice& device = mma_device(dev);
             if (plan == Int8MmaPlan::Direct && device.singleton.resident == 0) return false;
-            if (!seg_mode && rows == 1 && plan != Int8MmaPlan::NarrowRing && device.singleton.resident > 0)
+            if (forced_registers) {
+                if (!windows) return false;
+                const bool one = rows * kGroup <= kMmaRows, ping_pong = plan == Int8MmaPlan::RegisterPingPong;
+                const MmaLaunch* forced = &device.register_ring[one ? 0 : 1][ping_pong];
+                if (forced->resident == 0) return false;
+                if (one)
+                    launch_mma<1, false, false, true>(a, rows, mma_min_keys, max_keys, z, part_ml, part_acc, s, device, forced,
+                                                      info, shards, shard_count);
+                else
+                    launch_mma<2, false, false, true>(a, rows, mma_min_keys, max_keys, z, part_ml, part_acc, s, device, forced,
+                                                      info, shards, shard_count);
+            } else if (direct) {
                 launch_mma<1, true, true>(a, rows, mma_min_keys, max_keys, z, part_ml, part_acc, s, device, nullptr, info, shards,
                                           shard_count);
-            else if (rows <= 2)
+            } else if (const int slabs = rows * kGroup <= kMmaRows ? 1 : 2;
+                       windows && plan == Int8MmaPlan::Auto && device.window[slabs - 1].resident > 0) {
+                if (slabs == 1)
+                    launch_mma<1, false, false, true>(a, rows, mma_min_keys, max_keys, z, part_ml, part_acc, s, device,
+                                                      &device.window[0], info, shards, shard_count);
+                else
+                    launch_mma<2, false, false, true>(a, rows, mma_min_keys, max_keys, z, part_ml, part_acc, s, device,
+                                                      &device.window[1], info, shards, shard_count);
+            } else if (rows <= 2)
                 launch_mma<1, true>(a, rows, mma_min_keys, max_keys, z, part_ml, part_acc, s, device, nullptr, info, shards,
                                     shard_count);
             else if (rows * kGroup <= kMmaRows)
@@ -2014,7 +2254,8 @@ static bool launch_attention_decode(const AttnArgs& a, int rows, int64_t max_key
                 if (forced && forced->resident == 0) return false;
                 launch_mma<2>(a, rows, mma_min_keys, max_keys, z, part_ml, part_acc, s, device, forced, info, shards, shard_count);
             }
-        } else if (a.int8) bk::launch_pdl(attn_split_kernel<false, true>, grid, dim3(kWarps * 32), sizeof(Smem), s, a, z, part_ml, part_acc);
+        } else if (a.nvfp4) bk::launch_pdl(attn_split_kernel<false, false, false, true>, grid, dim3(kWarps * 32), sizeof(Smem), s, a, z, part_ml, part_acc);
+        else if (a.int8) bk::launch_pdl(attn_split_kernel<false, true>, grid, dim3(kWarps * 32), sizeof(Smem), s, a, z, part_ml, part_acc);
         else if (a.fp8) bk::launch_pdl(attn_split_kernel<true, false>, grid, dim3(kWarps * 32), sizeof(Smem), s, a, z, part_ml, part_acc);
         else bk::launch_pdl(attn_split_kernel<false, false>, grid, dim3(kWarps * 32), sizeof(Smem), s, a, z, part_ml, part_acc);
     }
@@ -2036,7 +2277,9 @@ bool attention_decode_int8_test(const AttnArgs& a, int rows, int64_t max_keys, v
         throw std::invalid_argument("inkling2: test needs a full-cache INT8 decode window");
     if (plan != Int8MmaPlan::Auto) {
         const bool singleton_plan = plan == Int8MmaPlan::NarrowRing || plan == Int8MmaPlan::Direct;
-        if (!mma || (singleton_plan ? rows != 1 : rows * kGroup <= kMmaRows))
+        const bool register_plan = plan == Int8MmaPlan::RegisterRing || plan == Int8MmaPlan::RegisterPingPong ||
+                                   plan == Int8MmaPlan::SharedRing;
+        if (!mma || (register_plan ? rows < 2 : singleton_plan ? rows != 1 : rows * kGroup <= kMmaRows))
             throw std::invalid_argument("inkling2: forced MMA plan does not match the test window");
     }
     if (!mma && (shards != Int8MmaShards::Auto || shard_count != 0))
@@ -2051,7 +2294,9 @@ int attention_decode_int8_slices() { return mma_device(opt_in_device()).slices; 
 
 void attention_decode_int8_test_set_slices(int slices) {
     if (slices < kWindowMmaSplits || slices > kMaxSplits) throw std::invalid_argument("inkling2: test slice count out of range");
-    MmaDevice& d = probed_device(opt_in_device());
+    const int dev = opt_in_device();
+    (void) mma_device(dev);   // probed first, so the probe does not reset the count
+    MmaDevice& d = mma_devices[dev];
     d.slices = slices;
     check_mma_probe(cudaMemcpyToSymbol(c_slices, &d.slices, sizeof(int)));
 }
@@ -2080,18 +2325,22 @@ void attention_window(const AttnPrep& pa, const AttnArgs& a, int rows, int64_t m
         cudaFuncSetAttribute(attn_fused_kernel<false, false, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
         cudaFuncSetAttribute(attn_fused_kernel<true, false, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
         cudaFuncSetAttribute(attn_fused_kernel<false, true, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
+        cudaFuncSetAttribute(attn_fused_kernel<false, false, 2, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
         cudaFuncSetAttribute(attn_fused_kernel<false, false, 3>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(FusedSmem<3>));
         cudaFuncSetAttribute(attn_fused_kernel<true, false, 3>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(FusedSmem<3>));
         cudaFuncSetAttribute(attn_fused_kernel<false, true, 3>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(FusedSmem<3>));
+        cudaFuncSetAttribute(attn_fused_kernel<false, false, 3, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(FusedSmem<3>));
     }
     const dim3 grid((unsigned) rows, kKvHeads, kClusterSplits);
     cudaStream_t s = (cudaStream_t) stream;
     if (rows <= 2) {
-        if (a.int8) bk::launch_pdl(attn_fused_kernel<false, true, 2>, grid, dim3(kWarps * 32), smem, s, pa, a);
+        if (a.nvfp4) bk::launch_pdl(attn_fused_kernel<false, false, 2, true>, grid, dim3(kWarps * 32), smem, s, pa, a);
+        else if (a.int8) bk::launch_pdl(attn_fused_kernel<false, true, 2>, grid, dim3(kWarps * 32), smem, s, pa, a);
         else if (a.fp8) bk::launch_pdl(attn_fused_kernel<true, false, 2>, grid, dim3(kWarps * 32), smem, s, pa, a);
         else bk::launch_pdl(attn_fused_kernel<false, false, 2>, grid, dim3(kWarps * 32), smem, s, pa, a);
     } else {
-        if (a.int8) bk::launch_pdl(attn_fused_kernel<false, true, 3>, grid, dim3(kWarps * 32), sizeof(FusedSmem<3>), s, pa, a);
+        if (a.nvfp4) bk::launch_pdl(attn_fused_kernel<false, false, 3, true>, grid, dim3(kWarps * 32), sizeof(FusedSmem<3>), s, pa, a);
+        else if (a.int8) bk::launch_pdl(attn_fused_kernel<false, true, 3>, grid, dim3(kWarps * 32), sizeof(FusedSmem<3>), s, pa, a);
         else if (a.fp8) bk::launch_pdl(attn_fused_kernel<true, false, 3>, grid, dim3(kWarps * 32), sizeof(FusedSmem<3>), s, pa, a);
         else bk::launch_pdl(attn_fused_kernel<false, false, 3>, grid, dim3(kWarps * 32), sizeof(FusedSmem<3>), s, pa, a);
     }
