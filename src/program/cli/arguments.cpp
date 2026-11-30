@@ -92,9 +92,11 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
             o.pool_affinity_given = true;
             if (v == "auto") o.pool_affinity = basalt::kernels::cpu::PoolAffinity::Auto;
             else if (v == "p-cores" || v == "pcores") o.pool_affinity = basalt::kernels::cpu::PoolAffinity::PCores;
+            else if (v == "e-cores" || v == "ecores") o.pool_affinity = basalt::kernels::cpu::PoolAffinity::ECores;
             else if (v == "all") o.pool_affinity = basalt::kernels::cpu::PoolAffinity::All;
             else {
-                basalt::log::error("basalt generate", "unknown --pool-affinity value '%s' (expected auto, p-cores, or all)", v.c_str());
+                basalt::log::error("basalt generate",
+                             "unknown --pool-affinity value '%s' (expected auto, p-cores, e-cores, or all)", v.c_str());
                 return 2;
             }
         }

@@ -226,6 +226,7 @@ int resident_plan(Context& context) {
             gv.pool_affinity = true;
             gv.pool_affinity_value = o.pool_affinity == cpu::PoolAffinity::All    ? bp::AutoAffinity::All
                                      : o.pool_affinity == cpu::PoolAffinity::PCores ? bp::AutoAffinity::PCores
+                                     : o.pool_affinity == cpu::PoolAffinity::ECores ? bp::AutoAffinity::ECores
                                                                                     : bp::AutoAffinity::Auto;
         }
         if (o.pool_workers_given && o.pool_workers > 0) {
@@ -237,6 +238,7 @@ int resident_plan(Context& context) {
         if (plan.peer_exclusive_src == bp::AutoSource::Auto) o.peer_exclusive = plan.peer_exclusive;
         const cpu::PoolAffinity affinity = plan.pool_affinity == bp::AutoAffinity::All    ? cpu::PoolAffinity::All
                                            : plan.pool_affinity == bp::AutoAffinity::PCores ? cpu::PoolAffinity::PCores
+                                           : plan.pool_affinity == bp::AutoAffinity::ECores ? cpu::PoolAffinity::ECores
                                                                                             : cpu::PoolAffinity::Auto;
         const std::string line = bp::auto_flags_line(plan);
         if (!line.empty()) {

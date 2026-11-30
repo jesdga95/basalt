@@ -28,7 +28,11 @@ std::vector<int> physical_cores(bool skip_first, PoolAffinity affinity) {
 
 int auto_pool_workers(int worker_cores, int p_cores, int e_cores, bool hybrid, double cpu_quota, PoolAffinity affinity) {
     int n = worker_cores;
-    if (hybrid && affinity != PoolAffinity::All) {
+    if (hybrid && affinity == PoolAffinity::ECores) {
+        // Every efficient core takes a worker: the host loop keeps a performance core beside them, so none is dropped
+        // for it.
+        n = e_cores;
+    } else if (hybrid && affinity != PoolAffinity::All) {
         // The P-cores but the host's.  The auto affinity adds half the E-cores: they run the expert kernels slower, but a
         // layer's CPU share is split into many small tasks, so each one still shortens it.
         n = std::max(1, p_cores - 1);
@@ -44,10 +48,12 @@ int auto_pool_workers(int worker_cores, int p_cores, int e_cores, bool hybrid, d
 
 int start_pool_workers(int given, bool affinity_given, PoolAffinity affinity) {
     if (given > 0) return given;
-    const CpuTopology topo = detect_cpu_topology(true);
     const PoolAffinity pick = !affinity_given || affinity == PoolAffinity::Auto ? PoolAffinity::Auto
                               : affinity == PoolAffinity::PCores               ? PoolAffinity::PCores
+                              : affinity == PoolAffinity::ECores               ? PoolAffinity::ECores
                                                                                : PoolAffinity::All;
+    // The cores of the picked class, not of the machine: `e-cores` sizes the pool from the efficient cores.
+    const CpuTopology topo = detect_cpu_topology(true, pick);
     return auto_pool_workers((int) topo.worker_cores.size(), topo.p_cores, topo.e_cores, topo.is_hybrid, cgroup_cpu_quota(), pick);
 }
 
@@ -120,8 +126,19 @@ ExpertPool::ExpertPool(int n_workers, PoolAffinity affinity)
     split_multi_.resize((size_t) kMaxSplitMulti);
     fused_.reset(new FusedExpert[(size_t) kMaxSplitMulti]);
     threads_.reserve((size_t) n_);
+    // The affinity names the cores the pool runs on and the OS places the workers inside them.  Left to the whole
+    // machine, a hybrid CPU's workers gather on its fast cores and drift between its two classes in the middle of a
+    // layer, so until the workers are put there the affinity only sizes the pool.  A platform that places no thread
+    // within a set keeps the OS's placement and says so when the affinity would have restricted it.
+    bool placed = true;
     for (int i = 0; i < n_; ++i) {
         threads_.emplace_back([this, i] { worker(i); });
+        if (placed && !topo_.worker_cores.empty() &&
+            !basalt::platform::pin_thread_to_cpus(threads_[(size_t) i], topo_.worker_cores)) {
+            placed = false;
+            if (topo_.is_hybrid && affinity != PoolAffinity::All)
+                basalt::log::warn("basalt", "expert pool: this OS places no worker within a core set, running on every core");
+        }
     }
 }
 

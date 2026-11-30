@@ -42,7 +42,7 @@ int main() {
         check(skip.host_core == all.worker_cores.front(), "skip_first reserves the first core for the host");
         check(skip.worker_cores.size() + 1 == all.worker_cores.size(), "and takes it out of the workers");
     }
-    for (CpuAffinity a : {CpuAffinity::Auto, CpuAffinity::PCores}) {
+    for (CpuAffinity a : {CpuAffinity::Auto, CpuAffinity::PCores, CpuAffinity::ECores}) {
         const CpuTopology t = detect_cpu_topology(false, a);
         check(!t.worker_cores.empty(), "a hybrid-aware ordering still finds cores");
     }
@@ -51,6 +51,11 @@ int main() {
     if (all.is_hybrid) {
         check(all.p_cores > 0 && all.e_cores > 0, "a hybrid processor has cores of both classes");
         check(all.p_cores + all.e_cores == (int) all.worker_cores.size(), "and the two classes add up to its cores");
+        const CpuTopology e = detect_cpu_topology(false, CpuAffinity::ECores);
+        check((int) e.worker_cores.size() == all.e_cores, "e-cores lists the efficient cores and no other");
+        const CpuTopology es = detect_cpu_topology(true, CpuAffinity::ECores);
+        check(es.worker_cores == e.worker_cores && es.host_core != -1,
+              "and reserves a performance core for the host without dropping an efficient one");
     }
     // An x86 kernel names a hybrid processor's classes in its two hybrid PMUs' CPU lists (it has no cpu_capacity):
     // where this process may run on CPUs of both lists, the topology must say hybrid.

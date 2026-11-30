@@ -172,6 +172,15 @@ CpuTopology detect_cpu_topology(bool skip_first, CpuAffinity affinity) {
             for (int lp : c.lps) e_cores.push_back(lp);
         }
     }
+
+    if (affinity == CpuAffinity::ECores) {
+        // The efficient cores alone: reading expert bytes scales with how many cores read, not with how fast one
+        // of them runs, so the pool takes the cheap cores and leaves the fast ones to the threads that wait on the
+        // card.  The host keeps a fast core, so none of these is dropped for it.
+        topo.worker_cores = e_cores;
+        if (skip_first && !p_primaries.empty()) topo.host_core = p_primaries.front();
+        return topo;
+    }
     if (skip_first && !p_primaries.empty()) {
         topo.host_core = p_primaries.front();
         p_primaries.erase(p_primaries.begin());
@@ -407,6 +416,15 @@ CpuTopology detect_cpu_topology(bool skip_first, CpuAffinity affinity) {
         } else {
             e_cores.push_back(cl.cpu);
         }
+    }
+
+    if (affinity == CpuAffinity::ECores) {
+        // The efficient cores alone: reading expert bytes scales with how many cores read, not with how fast one
+        // of them runs, so the pool takes the cheap cores and leaves the fast ones to the threads that wait on the
+        // card.  The host keeps a fast core, so none of these is dropped for it.
+        topo.worker_cores = e_cores;
+        if (skip_first && !p_primaries.empty()) topo.host_core = p_primaries.front();
+        return topo;
     }
 
     if (skip_first && !p_primaries.empty()) {
