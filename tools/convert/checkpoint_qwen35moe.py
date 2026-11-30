@@ -38,10 +38,6 @@ MOE_RULES.update({
     "mlp.shared_expert_gate.weight": ("ffn_gate_inp_shexp.weight", "BF16", "id"),
 })
 EXPERT_KEYS = ("mlp.experts.gate_up_proj", "mlp.experts.down_proj")
-# This checkpoint's tokenizer.json splits letters as \p{L}+, the official Qwen3.5 files as [\p{L}\p{M}]+. The engine runs the
-# `qwen35` split (llama.cpp does too for this model), so the two differ only on combining marks.
-CHECKPOINT_SPLIT = (r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}"
-                    r"| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+")
 
 
 def _expert_job(args):
@@ -78,7 +74,7 @@ class MoePlan(Q.Plan):
     def keys(self, ck):
         """Every language-model tensor but the fused experts, the next-token block's (in its own file) after the layers."""
         mtp = [k for k in ck.t if k.startswith("mtp.")]
-        return [k for k in ck.order + mtp if not k.rpartition(".mlp.")[2].startswith("experts")]
+        return [k for k in [k for k in ck.order if not k.startswith("mtp.")] + mtp if not k.rpartition(".mlp.")[2].startswith("experts")]
 
     def __init__(self, ck, head=None):
         tc = ck.text
@@ -104,7 +100,7 @@ class MoePlan(Q.Plan):
 
     def make_kv(self, name):
         tc = self.ck.text
-        kv = Q.model_kv(self.ck, name, ARCH, CHECKPOINT_SPLIT)
+        kv = Q.model_kv(self.ck, name, ARCH)
         A = ARCH + "."
         kv.pop(A + "feed_forward_length", None)
         kv.update({

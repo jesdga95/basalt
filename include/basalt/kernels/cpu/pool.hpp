@@ -31,6 +31,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <mutex>
+#include <semaphore>
 #include <thread>
 #include <vector>
 
@@ -98,11 +99,17 @@ public:
     PoolAffinity affinity() const { return affinity_; }
 
     /// A native pack's layer (ggml-cpu arithmetic, `nact` activations): every expert split by rows across all threads.
+    /// The batch paths take turns: the protocol holds ONE batch at a time, so a pool shared by two tiers
+    /// (ExpertTierSpec::shared_pool, the split's two cards) has its drivers block until the other's batch is done -
+    /// which is what one worker budget for both cards means: all workers serve whichever card has CPU work.
     void run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n);
     /// run_split_multi_native in two halves: start publishes the layer's batch, which the workers take while the caller
     /// does other work; finish joins them and returns once every part is done. A layer of more than kMaxSplitMulti
-    /// experts runs whole in start. `jobs` and their buffers stay untouched until finish returns.
-    void start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n);
+    /// experts runs whole in start. Returns true iff the batch was left running and the caller owns the pool gate until
+    /// finish_split_multi_native (false for n <= 0 or n > kMaxSplitMulti, where the gate is not held). `jobs` and their
+    /// buffers stay untouched until finish returns. One driver holds the pool from start to finish; another driver's
+    /// batch waits for finish.
+    bool start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n);
     void finish_split_multi_native();
 
     /// Pins worker i to the logical processors of `groups[i % groups.size()]` (one L3 cache each, platform::cpu_l3_groups)
@@ -202,6 +209,12 @@ private:
     /// Bump `epoch_`, and wake the workers that went to sleep.  Every publish goes through here.
     void publish();
 
+    /// The batch paths' driver gate: the protocol holds ONE batch at a time (see run_split_multi_native).  A gate, not
+    /// a mutex, because a start/finish pair's release may land on another thread (a decode window's finish_cpu runs
+    /// on the joiner).  A pool shared by two tiers (ExpertTierSpec::shared_pool) has its drivers take turns.
+    std::binary_semaphore batch_gate_{1};
+    std::atomic<bool> batch_held_{false};   // a start/finish pair holds the gate
+    void run_split_multi_native_locked(const NativeFmt& f, ExpertJobMulti* jobs, int n);   // the caller holds the gate
     int n_ = 0;
     /// Workers with id < active_ take work; written only while every worker is parked, before the next publish.
     std::atomic<int> active_{0};
