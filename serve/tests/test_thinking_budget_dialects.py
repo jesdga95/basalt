@@ -248,6 +248,8 @@ class Inkling2Budget(unittest.TestCase):
         full = H + TH + THOUGHT + E + H + TX + ANSWER + E + ET
 
         def script(prompt, pass_n):
+            if prompt.endswith(E + H):
+                return TX + ANSWER + E + ET        # the wrap opened the model turn: the answer block follows
             if prompt.endswith(E) and TH in prompt:
                 return H + TX + ANSWER + E + ET
             idx = prompt.rfind(H + TH)
@@ -262,13 +264,15 @@ class Inkling2Budget(unittest.TestCase):
         msg = body["choices"][0]["message"]
         self.assertEqual(msg["content"], ANSWER)
         self.assertEqual(len(msg["reasoning_content"]), 19)     # <|content_thinking|> + 19 thinking bytes = budget 20
-        self.assertTrue(self.tok.decode(prompts[-1]).endswith(THOUGHT[:19] + E))
+        self.assertTrue(self.tok.decode(prompts[-1]).endswith(THOUGHT[:19] + E + H))
 
     def test_clipped_text_prompt_still_wraps_on_budget(self):
         H, TH, TX, E, ET = self.HEADER, self.THINK, self.TEXT, self.END, self.END_TURN
         full = H + TH + THOUGHT + E + H + TX + ANSWER + E + ET
 
         def script(prompt, pass_n):
+            if prompt.endswith(E + H):
+                return TX + ANSWER + E + ET        # the wrap opened the model turn: the answer block follows
             if prompt.endswith(E) and TH in prompt:
                 return H + TX + ANSWER + E + ET
             idx = prompt.rfind(H + TH)
@@ -287,7 +291,7 @@ class Inkling2Budget(unittest.TestCase):
                 msg = body["choices"][0]["message"]
                 self.assertEqual(msg["content"], ANSWER)
                 self.assertEqual(len(msg["reasoning_content"]), 19)
-                self.assertTrue(self.tok.decode(prompts[-1]).endswith(THOUGHT[:19] + E))
+                self.assertTrue(self.tok.decode(prompts[-1]).endswith(THOUGHT[:19] + E + H))
 
     def test_no_thinking_block_resumes_uncapped_on_pass2(self):
         H, TX, E, ET = self.HEADER, self.TEXT, self.END, self.END_TURN

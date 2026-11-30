@@ -272,10 +272,12 @@ class Tokens(unittest.TestCase):
         ids = svc.encode_prompt([{"role": "user", "content": "hi"}], None, {})
         evs = [x for k, x in svc.run(ids, True, None, 200, {"reasoning_budget_tokens": 10}, threading.Event())
                if k == "event"]
-        self.assertEqual(len(prompts), 2)
-        self.assertEqual(prompts[1][-len(lead_ids):], lead_ids)
+        # The budget pass, then the wrap (a short pass that writes the close), then the answer pass: the last prompt
+        # carries the open model turn and the ban; nothing was banned before the wrap.
+        self.assertGreaterEqual(len(prompts), 2)
+        self.assertEqual(prompts[-1][-len(lead_ids):], lead_ids)
         self.assertNotIn(BIAS_KEY, samplings[0])
-        self.assertEqual(samplings[1][BIAS_KEY][think_ids[0]], -100.0)
+        self.assertEqual(samplings[-1][BIAS_KEY][think_ids[0]], -100.0)
         self.assertIn(("content", "the answer"), merged(evs))
 
     def test_message_text_cannot_write_the_models_tokens(self):
