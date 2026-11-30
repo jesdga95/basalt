@@ -529,9 +529,10 @@ __global__ void __launch_bounds__(HDW) attn_qk_prepare_kernel(const In* q_full, 
         y = d < half ? y * cs - xs[d + half] * sn : y * cs + xs[d - half] * sn;
     }
     // an NVFP4 cache holds the keys turned by the Hadamard transform, so the queries read against it are turned too (the
-    // transform is orthonormal: every dot product is the same); the whole block takes this branch or none of it
+    // transform is orthonormal: every dot product is the same); K8V5 turns K, V and every query alike. The whole block
+    // takes this branch or none of it.
     if constexpr (HDW == 256) {
-        if (q8.fp4) y = kv4_hadamard256(y, xs, d);
+        if (q8.fp4 || q8.k8v5) y = kv4_hadamard256(y, xs, d);
     }
     if (is_q) {
         stf(q_out + (t * n_head + head) * HDW + d, y);
@@ -549,6 +550,22 @@ __global__ void __launch_bounds__(HDW) attn_qk_prepare_kernel(const In* q_full, 
         return;
     }
     if (fa) q8 = far_kv.q8;
+    if (q8.k8v5) {
+        // K8V5: K's Q8_0 block and V's Q5_1 block of this 32-value group; the warp is the group (d / 32), the lane the
+        // element. V was turned by the same transform as K and the query above, so the output is rotated back later.
+        const float vr = kv4_hadamard256(vv, xs, d);
+        const int64_t row = cell * n_kv + head;
+        const int b = d >> 5, lane = d & 31;
+        uint16_t kd;
+        const int8_t kq = kv8_q8_lane(y, kd);
+        kv8_store_q8(reinterpret_cast<block_q8_0_kv*>(q8.k + row * (int64_t) kv8_key_bytes(HDW)) + b, lane, kd, kq);
+        uint16_t vd, vm;
+        uint32_t qh;
+        const uint8_t byte = kv8_q5_lane(vr, vd, vm, qh);
+        kv8_store_q5(reinterpret_cast<block_q5_1_kv*>(q8.v + row * (int64_t) kv8_value_bytes(HDW)) + b, lane, vd, vm, qh,
+                     byte);
+        return;
+    }
     if (q8.fp4) {
         // NVFP4: per 16 values (16 lanes of a warp) the E4M3 scale amax / 6, each value the nearest E2M1 code against the
         // decoded scale; a lane pair packs its two codes into one byte, the even dim in the low nibble

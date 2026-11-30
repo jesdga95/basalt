@@ -28,8 +28,8 @@ def load_basalt(ref, files, binary=0, sel=None):
     Text rows (score_top=K>=1): `pos target lp_target lse id:lp id:lp ...`; binary rows (score_top=0, pass
     --basalt-vocab N): int64 pos, int32 target, N float32 log-probs. `pos` is matched either as the source
     position (target == tokens[pos+1]) or as the target index (target == tokens[pos]), detected on the first
-    row. Reference ids missing from a text row's top-K get that row's smallest listed log-prob (an upper
-    bound) and are counted; use K large enough to cover the reference ids."""
+    row. Missing reference ids are counted. The target has its own log-prob; other missing ids get
+    the smallest listed log-prob (an upper bound)."""
     t = load_file(ref); ro = t["row_off"]; conv_off = t["conv_off"]; tok = t["tokens"]
     rl = np.diff(ro); rows = np.nonzero(rl > 0)[0]
     convs = list(range(len(conv_off) - 1)) if sel is None else list(sel)
@@ -46,29 +46,31 @@ def load_basalt(ref, files, binary=0, sel=None):
                 if not w:
                     continue
                 pos, target = int(w[0]), int(w[1])
-                recs[pos] = (target, {int(x.split(":")[0]): float(x.split(":")[1]) for x in w[4:]})
+                recs[pos] = (target, {int(x.split(":")[0]): float(x.split(":")[1]) for x in w[4:]}, float(w[2]))
         else:
             rs = 8 + 4 + binary * 4
             raw = np.memmap(fn, dtype=np.uint8, mode="r")
             for r in range(len(raw) // rs):
                 b = np.asarray(raw[r * rs:(r + 1) * rs])
-                recs[int(b[:8].view(np.int64)[0])] = (int(b[8:12].view(np.int32)[0]), b[12:].view(np.float32))
+                recs[int(b[:8].view(np.int64)[0])] = (int(b[8:12].view(np.int32)[0]), b[12:].view(np.float32), None)
         if shift is None:
             p0 = min(recs); tg = recs[p0][0]
             shift = 1 if tok[a + p0 + 1] == tg else 0
             assert shift or tok[a + p0] == tg, "cannot align Basalt pos/target with the reference tokens"
         for i in crow:
             key = i - a if shift else i - a + 1
-            target, d = recs[key]
+            target, d, lp_target = recs[key]
             ids = t["topk_ids"][ro[i]:ro[i + 1]]
             if binary:
                 lp = d[ids].astype(np.float32); top1 = int(np.argmax(d))
             else:
-                mn = min(d.values()); lp = np.array([d.get(int(x), mn) for x in ids], np.float32)
-                missing += sum(int(x) not in d for x in ids); top1 = max(d, key=d.get)
+                mn = min(d.values()); top1 = max(d, key=d.get)
+                missing += sum(int(x) not in d for x in ids)
+                d.setdefault(target, lp_target)
+                lp = np.array([d.get(int(x), mn) for x in ids], np.float32)
             out_lp.append(lp); out_left.append(max(0.0, 1.0 - float(np.exp(lp.astype(np.float64)).sum()))); out_top1.append(top1)
     if missing:
-        print(f"WARNING: {missing} reference ids were not in the Basalt top-K rows (bounded by the row minimum)", file=sys.stderr)
+        print(f"WARNING: {missing} reference ids were not in the Basalt top-K rows (non-target ids bounded by the row minimum)", file=sys.stderr)
     conv = np.searchsorted(conv_off, rows, side="right") - 1
     return dict(t=t, rows=rows, k=rl[rows], starts=ro[rows], tlp=np.concatenate(out_lp), tleft=np.array(out_left, np.float32),
                 ttop1=np.array(out_top1, np.int32), conv=conv, role=t["roles"][rows + 1])
