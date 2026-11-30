@@ -284,7 +284,12 @@ void PleTable::wait_prefetches() {
 }
 
 void PleTable::prefetch_rows(const uint32_t* rows16) {
-    if (impl_->mode != PleIo::Direct || !impl_->reader.is_open()) return;
+    if (impl_->mode != PleIo::Direct) {
+        if (!impl_->locked)
+            basalt::ngram::prefetch_mapped_rows(impl_->data, impl_->n_rows, impl_->rb, rows16, PLE_N_HEADS);
+        return;
+    }
+    if (!impl_->reader.is_open()) return;
     for (;;) {
         {
             std::lock_guard<std::mutex> lk(impl_->ring_mu);
@@ -349,15 +354,20 @@ void PleTable::read_row(uint32_t row, float* out160) const {
 
 bool PleTable::issue(const uint32_t* rows16) {
     wait_prefetches();
-    std::lock_guard<std::mutex> lk(impl_->ring_mu);
-    std::memcpy(impl_->rows, rows16, sizeof impl_->rows);
-    if (impl_->mode == PleIo::Direct) {
-        if (impl_->pending) return false;              // one token in flight per table
-        impl_->ticket = impl_->reader.issue(impl_->rows, PLE_N_HEADS, impl_->raw);
+    {
+        std::lock_guard<std::mutex> lk(impl_->ring_mu);
+        if (impl_->mode == PleIo::Direct) {
+            if (impl_->pending) return false;              // one token in flight per table
+            std::memcpy(impl_->rows, rows16, sizeof impl_->rows);
+            impl_->ticket = impl_->reader.issue(impl_->rows, PLE_N_HEADS, impl_->raw);
+            impl_->pending = true;
+            return true;
+        }
+        std::memcpy(impl_->rows, rows16, sizeof impl_->rows);
         impl_->pending = true;
-        return true;
     }
-    impl_->pending = true;
+    if (!impl_->locked)
+        basalt::ngram::prefetch_mapped_rows(impl_->data, impl_->n_rows, impl_->rb, rows16, PLE_N_HEADS);
     return true;
 }
 
@@ -391,7 +401,15 @@ bool PleTable::gather_rows(const uint32_t* rows, size_t n_tokens, float* out, st
         impl_->bytes_read += (uint64_t) n * impl_->rb;
         return true;
     }
-    for (size_t i = 0; i < n; ++i) read_row(rows[i], out + i * PLE_HEAD_DIM);
+    constexpr size_t kStep = 256;
+    for (size_t i0 = 0; i0 < n; i0 += kStep) {
+        const size_t k = std::min(kStep, n - i0);
+        if (!impl_->locked) basalt::ngram::prefetch_mapped_rows(impl_->data, impl_->n_rows, impl_->rb, rows + i0, k);
+        for (size_t j = 0; j < k; ++j) {
+            const size_t i = i0 + j;
+            read_row(rows[i], out + i * PLE_HEAD_DIM);
+        }
+    }
     return true;
 }
 
@@ -487,6 +505,8 @@ void PleTable::gather(const uint32_t* rows16, float* out2560) const {
     // HEAD-SLOWEST, which is what `ggml_get_rows` does and what the source's own comment says: head h's 160
     // values occupy [h*160, (h+1)*160).  A head-fastest layout would put element (d, h) at d*16 + h and needs
     // a real transpose - a reshape of the same flat buffer compares equal and would make the check vacuous.
+    if (!impl_->locked)
+        basalt::ngram::prefetch_mapped_rows(impl_->data, impl_->n_rows, impl_->rb, rows16, PLE_N_HEADS);
     for (int h = 0; h < PLE_N_HEADS; ++h) read_row(rows16[h], out2560 + (size_t) h * PLE_HEAD_DIM);
 }
 

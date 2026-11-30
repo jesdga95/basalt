@@ -84,6 +84,8 @@ public:
     std::shared_ptr<void>& forward_scratch(int card = 0) const { return scratch_[(size_t) card]; }
     const model::LoadRequest& flags() const { return flags_; }
     const std::string& path() const { return path_; }
+    /// The pack, opened read-only through the file cache.
+    int fd() const { return fd_; }
     int sessions() const { return flags_.sessions > 0 ? flags_.sessions : 1; }
     int device() const { return device_; }
     /// The cards the run splits its layers over: 1, or 2 with gpu-mode split.

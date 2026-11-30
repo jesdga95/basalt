@@ -19,8 +19,8 @@ that cannot grow sits out until there is room; only when every running slot wait
 until first used, parking and trimming idle slots' elastic KV back down so `--parallel N` with a long `--max-context` does not pin
 unused VRAM up front ([Hy4-flash parallel slots](models/hy4-flash.md#parallel-slots)). Any other model gives each slot the whole
 context's cache, so N slots take N times its KV; lower `--max-context` when they do not fit. `--no-kv-pool` (config `"kv-pool": false`)
-gives every slot of a model
-with a KV pool its own KV for the whole `--max-context` too, fixed at start: no slot waits for room or parks, at N times the KV.
+gives every slot of a model with a KV pool its own KV for the whole `--max-context` too, fixed at start: no slot waits for room or parks,
+at N times the KV. It takes `--parallel` 2 or more; one slot keeps the pool, which backs only what its conversation reaches.
 
 Each slot keeps two checkpoints (end of the system prompt, last turn), so requests that share a long system prompt read it once.
 
