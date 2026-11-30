@@ -1,6 +1,11 @@
 // src/ngram/ple_reader.cpp - see include/basalt/ngram/ple_reader.hpp.
 #include "basalt/ngram/ple_reader.hpp"
 
+#include "basalt/core/load_progress.hpp"
+#include "basalt/log.hpp"
+#include "basalt/platform/mapped_file.hpp"
+#include "basalt/platform/memory.hpp"
+
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
@@ -8,6 +13,7 @@
 #include <deque>
 #include <exception>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -61,9 +67,11 @@ struct RowCache {
         return nullptr;
     }
     void insert(uint32_t row, const uint8_t* bytes) {
-        if (sets == 0 || find(row) != nullptr) return;
+        if (sets == 0) return;
         const uint64_t s = mix(row) % sets;
-        uint32_t w = next[s];
+        for (uint32_t w = 0; w < WAYS; ++w)
+            if (keys[s * WAYS + w] == row) return;
+        const uint32_t w = next[s];
         next[s] = (uint8_t) ((w + 1) % WAYS);
         if (keys[s * WAYS + w] == EMPTY) ++used;
         keys[s * WAYS + w] = row;
@@ -99,6 +107,10 @@ struct TicketState {
 // (plus `wake`, which is thread-safe).
 struct PleReader::Impl {
     DirectFile file;
+    std::optional<platform::MappedFile> mapped;
+    const uint8_t* mapped_data = nullptr;
+    bool ram_mode = false;
+    bool locked = false;
     uint64_t table_offset = 0;
     uint64_t n_rows = 0;
     uint32_t row_bytes = ROW_BYTES;
@@ -304,11 +316,43 @@ struct PleReader::Impl {
             }
             if (!busy()) { cv_done.notify_all(); continue; }
             // Block in the port WITHOUT the lock, so `issue` can queue work; `issue` wakes us with a packet.
-            const int timeout = delayed.empty() ? -1 : 0;
+            int timeout = -1;
+            double nap_us = 0.0;
+            if (!delayed.empty()) {
+                const double now = now_us();
+                double earliest = delay_us;
+                for (const Completion& c : delayed) {
+                    const double rem = delay_us - (now - inflight[(uint32_t) c.tag].issued_us);
+                    if (rem < earliest) earliest = rem;
+                }
+                if (earliest <= 0.0) timeout = 0;
+                else if (earliest >= 1000.0) timeout = (int) std::min<double>(earliest / 1000.0, 1000.0);
+                else { timeout = 0; nap_us = earliest; }
+            }
             lk.unlock();
             Completion got[64];
             const int n = file.wait(got, 64, timeout);
+            if (n == 0 && nap_us > 0.0)
+                std::this_thread::sleep_for(std::chrono::microseconds(std::max<int64_t>(50, (int64_t) nap_us)));
             lk.lock();
+            if (n < 0 || (timeout < 0 && n == 0)) {
+                if (error.empty()) error = "PleReader: I/O wait ended with reads in flight";
+                cancel_queued();
+                for (uint32_t s = 0; s < max_inflight; ++s) {
+                    Job& j = inflight[s];
+                    if (!j.uses.empty()) {
+                        auto it = tickets.find(j.ticket);
+                        if (it != tickets.end()) it->second.pending = 0;
+                        j.uses.clear();
+                    }
+                    j.keepalive = false;
+                }
+                delayed.clear();
+                free_slots.clear();
+                for (uint32_t s = max_inflight; s-- > 0;) free_slots.push_back(s);
+                cv_done.notify_all();
+                continue;
+            }
             if (!process(got, n) && error.empty()) error = "PleReader: read failed";
             cv_done.notify_all();
         }
@@ -329,7 +373,8 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
     // the table is a section of the model file, which the expert source maps and the loaders read
     if (!impl_->file.open(path, err, 0, /*mapped_elsewhere=*/true)) return false;
     impl_->row_bytes = row_bytes;
-    if (table_offset + n_rows * (uint64_t) row_bytes > impl_->file.size()) {
+    const uint64_t fsize = impl_->file.size();
+    if (table_offset > fsize || n_rows > (fsize - table_offset) / (uint64_t) row_bytes) {
         err = "PleReader: the table extends past the end of " + path;
         close();
         return false;
@@ -366,6 +411,65 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
     return true;
 }
 
+bool PleReader::open_ram(const std::string& path, uint64_t table_offset, uint64_t n_rows, std::string& err,
+                         uint32_t row_bytes, bool lock) {
+    close();
+    if (row_bytes == 0 || row_bytes > PAGE) { err = "PleReader: row_bytes must be 1..4096"; return false; }
+    if (n_rows > UINT64_MAX / (uint64_t) row_bytes) {
+        err = "PleReader: the table extends past the end of " + path;
+        return false;
+    }
+    const uint64_t need = n_rows * (uint64_t) row_bytes;
+    std::optional<platform::MappedFile> mapped = platform::MappedFile::open_ro(path, &err);
+    if (!mapped) return false;
+    if (table_offset > mapped->size() || need > mapped->size() - table_offset) {
+        err = "PleReader: the table extends past the end of " + path;
+        return false;
+    }
+    Impl& m = *impl_;
+    m.mapped = std::move(*mapped);
+    m.mapped_data = m.mapped->data() + table_offset;
+    m.table_offset = table_offset;
+    m.n_rows = n_rows;
+    m.row_bytes = row_bytes;
+    m.ram_mode = true;
+    m.locked = false;
+    m.error.clear();
+    reset_stats();
+    if (lock) lock_ram();
+    return true;
+}
+
+void PleReader::lock_ram() {
+    Impl& m = *impl_;
+    const uint64_t need = ram_bytes();
+    if (!m.ram_mode || m.mapped_data == nullptr || need == 0) return;
+    const uint64_t page = platform::system_page_size() ? platform::system_page_size() : (uint64_t) PAGE;
+    const uintptr_t a0 = (uintptr_t) m.mapped_data & ~(uintptr_t) (page - 1);
+    const uintptr_t a1 = (uintptr_t) m.mapped_data + (uintptr_t) need;
+    const uint64_t span = (uint64_t) (a1 - a0);
+    // Lock the table's pages in RAM; where the OS refuses (low ulimit -l or working-set quota), touch every page
+    // so the table lands in the OS page cache ahead of the first request.
+    core::LoadProgress prog("ngram", span);
+    uint64_t reported = 0;
+    const platform::LockResult lr = platform::lock_view(
+        (void*) a0, span, [&](uint64_t done) { prog.add(done - reported); reported = done; });
+    m.locked = lr.ok && lr.locked_bytes >= span;
+    if (!m.locked) {
+        basalt::log::warn("basalt", "PLE table lock incomplete (%s): touching its pages instead", lr.note.c_str());
+        volatile uint32_t sink = 0;
+        for (uintptr_t p = a0 + (uintptr_t) reported; p < a1; p += page) {
+            sink = sink + *(const volatile uint8_t*) p;
+            if (((p - a0) & ((256u << 20) - 1)) == 0) {
+                const uint64_t pos = (uint64_t) (p - a0);
+                if (pos > reported) { prog.add(pos - reported); reported = pos; }
+            }
+        }
+        (void) sink;
+    }
+    prog.finish();
+}
+
 void PleReader::close() {
     Impl& m = *impl_;
     if (m.worker.joinable()) {
@@ -390,6 +494,11 @@ void PleReader::close() {
         }
     }
     m.file.close();
+    m.mapped.reset();
+    m.mapped_data = nullptr;
+    m.ram_mode = false;
+    m.locked = false;
+    m.n_rows = 0;
     DirectFile::free_aligned(m.slab);
     m.slab = nullptr;
     m.queue.clear();
@@ -404,15 +513,56 @@ void PleReader::close() {
     m.last_issue_us = m.last_read_us = 0;
 }
 
-bool PleReader::is_open() const { return impl_->file.is_open(); }
+bool PleReader::is_open() const { return impl_->ram_mode || impl_->file.is_open(); }
 uint32_t PleReader::row_bytes() const { return impl_->row_bytes; }
+bool PleReader::locked() const { return impl_->locked; }
+uint64_t PleReader::ram_bytes() const { return impl_->ram_mode ? impl_->n_rows * (uint64_t) impl_->row_bytes : 0; }
+
+void prefetch_mapped_rows(const uint8_t* base, uint64_t n_rows, uint32_t row_bytes, const uint32_t* rows, size_t count) {
+    if (base == nullptr || rows == nullptr || row_bytes == 0 || count == 0) return;
+    constexpr size_t kBatch = 256;
+    const void* addrs[kBatch];
+    uint64_t sizes[kBatch];
+    size_t m = 0;
+    for (size_t i = 0; i < count; ++i) {
+        if (rows[i] >= n_rows) continue;
+        addrs[m] = base + (uint64_t) rows[i] * row_bytes;
+        sizes[m] = row_bytes;
+        if (++m == kBatch) {
+            platform::advise_willneed(addrs, sizes, m);
+            m = 0;
+        }
+    }
+    if (m > 0) platform::advise_willneed(addrs, sizes, m);
+}
 
 PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_raw) {
     Impl& m = *impl_;
+    if (m.ram_mode) {
+        const uint32_t rb = m.row_bytes;
+        const uint64_t nr = m.n_rows;
+        const uint8_t* base = m.mapped_data;
+        constexpr size_t kStep = 256;
+        for (size_t i0 = 0; i0 < n; i0 += kStep) {
+            const size_t k = std::min(kStep, n - i0);
+            if (!m.locked) prefetch_mapped_rows(base, nr, rb, rows + i0, k);
+            for (size_t j = 0; j < k; ++j) {
+                const size_t i = i0 + j;
+                uint8_t* dst = out_raw + i * rb;
+                if (rows[i] >= nr) std::memset(dst, 0, rb);
+                else std::memcpy(dst, base + (uint64_t) rows[i] * rb, rb);
+            }
+        }
+        std::lock_guard<std::mutex> lk(m.mu);
+        const uint32_t id = m.next_ticket++;
+        if (m.next_ticket == 0) m.next_ticket = 1;
+        m.stats.requests += n;
+        m.tickets[id].pending = 0;
+        return Ticket{id};
+    }
     // A row the cache misses, by the page it starts on.
     struct Miss {
         uint64_t first;
-        uint32_t length;
         uint32_t in_page;
         uint32_t row;
         uint8_t* dst;
@@ -439,49 +589,55 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
         }
         const uint64_t at = m.table_offset + (uint64_t) rows[i] * rb;
         const uint64_t first = at / PAGE * PAGE;
-        miss.push_back(Miss{first, (uint32_t) ((at + rb - 1) / PAGE * PAGE - first + PAGE), (uint32_t) (at - first),
-                            rows[i], dst});
+        miss.push_back(Miss{first, (uint32_t) (at - first), rows[i], dst});
+    }
+    if (miss.empty()) {
+        m.tickets[id].pending = 0;
+        lk.unlock();
+        if (rearm) m.cv_work.notify_one();   // the keep-alive had lapsed: start it again
+        return Ticket{id};
     }
     // the ticket is known before its reads are planned; it completes once every page it counts is read
     m.tickets[id].pending = 1;
     lk.unlock();
-    // Sorted by page (rows of one page in request order), so each page is read once. A row that straddles two
-    // pages is read as two parts: the second page is its own read, issued after every first page.
-    std::stable_sort(miss.begin(), miss.end(), [](const Miss& x, const Miss& y) { return x.first < y.first; });
-    std::vector<uint32_t> start;          // the first miss of each page, then the end
-    std::vector<uint32_t> tail;           // the misses that straddle, by their second page
+    // Expand every missed row into its 1 (or 2, when straddling a 4 KiB boundary) page slices, then sort and group
+    // by page offset so any second page of a straddling row coalesces with rows starting on that same page.
+    struct Part {
+        uint64_t page;
+        Use use;
+    };
+    std::vector<Part> parts;
+    parts.reserve(miss.size() + miss.size() / 16 + 1);
     std::vector<std::pair<uint32_t, uint8_t*>> split;
-    for (size_t i = 0; i < miss.size(); ++i) {
-        if (i == 0 || miss[i].first != miss[i - 1].first) start.push_back((uint32_t) i);
-        if (miss[i].length > PAGE) {
-            tail.push_back((uint32_t) i);
-            split.emplace_back(miss[i].row, miss[i].dst);
+    for (const Miss& x : miss) {
+        const uint32_t head_bytes = std::min(rb, PAGE - x.in_page);
+        parts.push_back(Part{x.first, Use{x.row, x.in_page, x.dst, head_bytes}});
+        if (head_bytes < rb) {
+            parts.push_back(Part{x.first + PAGE, Use{x.row, 0, x.dst + head_bytes, rb - head_bytes}});
+            split.emplace_back(x.row, x.dst);
         }
     }
-    std::vector<uint32_t> tail_start;     // the first entry of `tail` for each second page, then the end
-    for (size_t i = 0; i < tail.size(); ++i)
-        if (i == 0 || miss[tail[i]].first != miss[tail[i - 1]].first) tail_start.push_back((uint32_t) i);
-    const size_t heads = start.size(), pages = heads + tail_start.size();
-    start.push_back((uint32_t) miss.size());
-    tail_start.push_back((uint32_t) tail.size());
+    std::stable_sort(parts.begin(), parts.end(), [](const Part& a, const Part& b) { return a.page < b.page; });
+    std::vector<uint32_t> start;          // the first entry of `parts` for each unique page, then the end
+    start.reserve(parts.size() + 1);
+    for (size_t i = 0; i < parts.size(); ++i)
+        if (i == 0 || parts[i].page != parts[i - 1].page) start.push_back((uint32_t) i);
+    const size_t pages = start.size();
+    start.push_back((uint32_t) parts.size());
     // The reads go out in a pseudo-random order over the whole request: a drive serves scattered pages faster
     // than one ascending sweep, and two adjacent pages read together stall each other. The order depends only
-    // on the page counts (fixed-seed Fisher-Yates); every row still lands at its own `dst`.
+    // on the page count (fixed-seed Fisher-Yates); every row still lands at its own `dst`.
     std::vector<uint32_t> order(pages);
     for (size_t i = 0; i < pages; ++i) order[i] = (uint32_t) i;
     uint64_t seed = 0x9E3779B97F4A7C15ull;
-    auto shuffle = [&](uint32_t* v, size_t n) {
-        for (size_t i = n; i > 1; --i) {
-            seed += 0x9E3779B97F4A7C15ull;
-            uint64_t z = seed;
-            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
-            z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
-            z ^= z >> 31;
-            std::swap(v[i - 1], v[(size_t) (z % i)]);
-        }
-    };
-    shuffle(order.data(), heads);
-    shuffle(order.data() + heads, pages - heads);
+    for (size_t i = pages; i > 1; --i) {
+        seed += 0x9E3779B97F4A7C15ull;
+        uint64_t z = seed;
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+        z ^= z >> 31;
+        std::swap(order[i - 1], order[(size_t) (z % i)]);
+    }
     // Planned reads go to the worker in batches while the rest are planned, so the drive starts at once.
     constexpr size_t kBatch = 1024;
     std::vector<Job> jobs;
@@ -510,27 +666,15 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
             m.cv_done.notify_all();
         }
     };
-    const uint64_t dedup = miss.size() - heads;
+    const uint64_t dedup = parts.size() - pages;
     for (size_t p = 0; p < pages; ++p) {
         if (jobs.size() == kBatch) flush(false);
+        const uint32_t a = start[order[p]], b = start[order[p] + 1];
         Job j;
         j.ticket = id;
-        if (order[p] < heads) {
-            const uint32_t a = start[order[p]], b = start[order[p] + 1];
-            j.offset = miss[a].first;
-            j.uses.reserve(b - a);
-            for (uint32_t i = a; i < b; ++i)
-                j.uses.push_back(Use{miss[i].row, miss[i].in_page, miss[i].dst, std::min(rb, PAGE - miss[i].in_page)});
-        } else {
-            const uint32_t a = tail_start[order[p] - heads], b = tail_start[order[p] - heads + 1];
-            j.offset = miss[tail[a]].first + PAGE;
-            j.uses.reserve(b - a);
-            for (uint32_t i = a; i < b; ++i) {
-                const Miss& x = miss[tail[i]];
-                const uint32_t done = PAGE - x.in_page;
-                j.uses.push_back(Use{x.row, 0, x.dst + done, rb - done});
-            }
-        }
+        j.offset = parts[a].page;
+        j.uses.reserve(b - a);
+        for (uint32_t i = a; i < b; ++i) j.uses.push_back(parts[i].use);
         jobs.push_back(std::move(j));
     }
     flush(true);
@@ -538,7 +682,6 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
         std::lock_guard<std::mutex> g(m.mu);
         m.stats.dedup_rows += dedup;
     }
-    if (pages == 0 && rearm) m.cv_work.notify_one();   // the keep-alive had lapsed: start it again
     return Ticket{id};
 }
 
@@ -563,6 +706,7 @@ bool PleReader::collect(Ticket t, std::string& err) {
 
 void PleReader::set_keepalive(double period_ms, double window_s) {
     Impl& m = *impl_;
+    if (m.ram_mode) return;
     {
         std::lock_guard<std::mutex> lk(m.mu);
         m.keep_us = period_ms > 0 ? period_ms * 1000.0 : 0.0;
@@ -575,6 +719,7 @@ void PleReader::set_keepalive(double period_ms, double window_s) {
 
 void PleReader::rearm_keepalive() {
     Impl& m = *impl_;
+    if (m.ram_mode) return;
     {
         std::lock_guard<std::mutex> lk(m.mu);
         if (m.keep_us > 0) m.last_issue_us = now_us();

@@ -103,7 +103,7 @@ void iq4nl_dequant_row(const uint8_t* row, float* out160) {
 }
 
 // ---------------------------------------------------------------------------------------------------
-enum class PleFormat { IQ4_NL, Q5_0, Q8_0, BF16 };
+enum class PleFormat { IQ4_NL, Q5_0, Q5_1, Q8_0, BF16 };
 
 struct PleTable::Impl {
     GgufFile* file = nullptr;
@@ -134,6 +134,9 @@ struct PleTable::Impl {
         switch (fmt) {
         case PleFormat::Q5_0:
             for (int b = 0; b < PLE_HEAD_DIM / 32; ++b) basalt::dequantize_q5_0(row + (size_t) b * 22, out160 + b * 32);
+            break;
+        case PleFormat::Q5_1:
+            for (int b = 0; b < PLE_HEAD_DIM / 32; ++b) basalt::dequantize_q5_1(row + (size_t) b * 24, out160 + b * 32);
             break;
         case PleFormat::Q8_0:
             for (int b = 0; b < PLE_HEAD_DIM / 32; ++b) basalt::dequantize_q8_0(row + (size_t) b * 34, out160 + b * 32);
@@ -180,18 +183,20 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         close();
         return false;
     }
-    // IQ4_NL, Q5_0, Q8_0 or BF16 rows
+    // IQ4_NL, Q5_0, Q5_1, Q8_0 or BF16 rows
     if (std::strcmp(t->type_name(), "IQ4_NL") == 0) impl_->fmt = PleFormat::IQ4_NL;
     else if (std::strcmp(t->type_name(), "Q5_0") == 0) impl_->fmt = PleFormat::Q5_0;
+    else if (std::strcmp(t->type_name(), "Q5_1") == 0) impl_->fmt = PleFormat::Q5_1;
     else if (std::strcmp(t->type_name(), "Q8_0") == 0) impl_->fmt = PleFormat::Q8_0;
     else if (std::strcmp(t->type_name(), "BF16") == 0) impl_->fmt = PleFormat::BF16;
     else {
-        err = std::string("per_layer_token_embd.weight is ") + t->type_name() + ", not IQ4_NL, Q5_0, Q8_0 or BF16";
+        err = std::string("per_layer_token_embd.weight is ") + t->type_name() + ", not IQ4_NL, Q5_0, Q5_1, Q8_0 or BF16";
         close();
         return false;
     }
     impl_->rb = impl_->fmt == PleFormat::Q8_0 ? PLE_ROW_BYTES_Q8_0
               : impl_->fmt == PleFormat::Q5_0 ? PLE_ROW_BYTES_Q5_0
+              : impl_->fmt == PleFormat::Q5_1 ? PLE_ROW_BYTES_Q5_1
               : impl_->fmt == PleFormat::BF16 ? PLE_ROW_BYTES_BF16 : PLE_ROW_BYTES;
     // PleReader's row_bytes is a runtime parameter: every format's rows go through the same generic path
     // (ple_reader_test --selftest covers straddling, caching, in-flight tickets, keep-alive).
@@ -279,7 +284,12 @@ void PleTable::wait_prefetches() {
 }
 
 void PleTable::prefetch_rows(const uint32_t* rows16) {
-    if (impl_->mode != PleIo::Direct || !impl_->reader.is_open()) return;
+    if (impl_->mode != PleIo::Direct) {
+        if (!impl_->locked)
+            basalt::ngram::prefetch_mapped_rows(impl_->data, impl_->n_rows, impl_->rb, rows16, PLE_N_HEADS);
+        return;
+    }
+    if (!impl_->reader.is_open()) return;
     for (;;) {
         {
             std::lock_guard<std::mutex> lk(impl_->ring_mu);
@@ -314,6 +324,7 @@ bool PleTable::is_open() const { return impl_->data != nullptr || impl_->reader.
 bool PleTable::locked() const { return impl_->locked; }
 const char* PleTable::format() const {
     return impl_->fmt == PleFormat::Q8_0 ? "Q8_0" : impl_->fmt == PleFormat::Q5_0 ? "Q5_0"
+           : impl_->fmt == PleFormat::Q5_1 ? "Q5_1"
            : impl_->fmt == PleFormat::BF16 ? "BF16" : "IQ4_NL";
 }
 PleIo PleTable::mode() const { return impl_->mode; }
@@ -343,15 +354,20 @@ void PleTable::read_row(uint32_t row, float* out160) const {
 
 bool PleTable::issue(const uint32_t* rows16) {
     wait_prefetches();
-    std::lock_guard<std::mutex> lk(impl_->ring_mu);
-    std::memcpy(impl_->rows, rows16, sizeof impl_->rows);
-    if (impl_->mode == PleIo::Direct) {
-        if (impl_->pending) return false;              // one token in flight per table
-        impl_->ticket = impl_->reader.issue(impl_->rows, PLE_N_HEADS, impl_->raw);
+    {
+        std::lock_guard<std::mutex> lk(impl_->ring_mu);
+        if (impl_->mode == PleIo::Direct) {
+            if (impl_->pending) return false;              // one token in flight per table
+            std::memcpy(impl_->rows, rows16, sizeof impl_->rows);
+            impl_->ticket = impl_->reader.issue(impl_->rows, PLE_N_HEADS, impl_->raw);
+            impl_->pending = true;
+            return true;
+        }
+        std::memcpy(impl_->rows, rows16, sizeof impl_->rows);
         impl_->pending = true;
-        return true;
     }
-    impl_->pending = true;
+    if (!impl_->locked)
+        basalt::ngram::prefetch_mapped_rows(impl_->data, impl_->n_rows, impl_->rb, rows16, PLE_N_HEADS);
     return true;
 }
 
@@ -385,7 +401,15 @@ bool PleTable::gather_rows(const uint32_t* rows, size_t n_tokens, float* out, st
         impl_->bytes_read += (uint64_t) n * impl_->rb;
         return true;
     }
-    for (size_t i = 0; i < n; ++i) read_row(rows[i], out + i * PLE_HEAD_DIM);
+    constexpr size_t kStep = 256;
+    for (size_t i0 = 0; i0 < n; i0 += kStep) {
+        const size_t k = std::min(kStep, n - i0);
+        if (!impl_->locked) basalt::ngram::prefetch_mapped_rows(impl_->data, impl_->n_rows, impl_->rb, rows + i0, k);
+        for (size_t j = 0; j < k; ++j) {
+            const size_t i = i0 + j;
+            read_row(rows[i], out + i * PLE_HEAD_DIM);
+        }
+    }
     return true;
 }
 
@@ -481,6 +505,8 @@ void PleTable::gather(const uint32_t* rows16, float* out2560) const {
     // HEAD-SLOWEST, which is what `ggml_get_rows` does and what the source's own comment says: head h's 160
     // values occupy [h*160, (h+1)*160).  A head-fastest layout would put element (d, h) at d*16 + h and needs
     // a real transpose - a reshape of the same flat buffer compares equal and would make the check vacuous.
+    if (!impl_->locked)
+        basalt::ngram::prefetch_mapped_rows(impl_->data, impl_->n_rows, impl_->rb, rows16, PLE_N_HEADS);
     for (int h = 0; h < PLE_N_HEADS; ++h) read_row(rows16[h], out2560 + (size_t) h * PLE_HEAD_DIM);
 }
 

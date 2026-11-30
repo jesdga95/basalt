@@ -8,7 +8,8 @@ from __future__ import annotations
 class Dialect:
     name = ""
     stop_texts: tuple[str, ...] = ()        # texts that end the model's turn
-    reasoning_close = ""                    # closes thinking the model left open, or that reached its budget or repeats one token
+    reasoning_close = ""                    # closes thinking the model left open, or that repeats one token
+    reasoning_wrap_up = ""                  # closes thinking that reached its budget: a short wrap-up, then the close
     forced_call_ends_reply = False          # a named tool_choice ends the reply after its one call
     nothink_lead = ""                       # text between a no-thinking prompt and a forced call's opening
     call_newlines = 2                       # newlines the model writes between its thinking and a call
@@ -69,13 +70,19 @@ def dialect_for(arch: str | None) -> Dialect:
     if arch == "deepseek41":
         from serve.models.deepseek41 import DeepSeek41
         return DeepSeek41()
+    if arch == "gemma4":
+        from serve.models.gemma4 import Gemma4
+        return Gemma4()
+    if arch == "ernie55":
+        from serve.models.ernie55 import Ernie55
+        return Ernie55()
     if arch in ("hy4flash", "hy_v4_flash"):
         from serve.models.hy4flash import Hy4Flash
         return Hy4Flash()
     if arch == "inkling2":
         from serve.models.inkling2 import Inkling2
         return Inkling2()
-    if arch in ("qwen4exp", "qwen35", None):
+    if arch in ("qwen4exp", "qwen35", "qwen35moe", None):
         from serve.models.qwen import Qwen
         return Qwen()
     raise ValueError(f"no dialect for architecture {arch!r}")

@@ -68,7 +68,45 @@ void stall_report(std::FILE* f, uint64_t layers_during) {
 void Runtime::report_conversations(long long restored, double restored_ms) {
     if (!conversations) return;
     basalt::protocol::emit_text(basalt::protocol::conversation_line(conversations->size(), conversations->bytes(),
-                                                                    conversations->evictions(), restored, restored_ms));
+                                                                    conversations->evictions(), parking_refusals.total(),
+                                                                    restored, restored_ms));
+}
+
+bool Runtime::capture_admit(uint64_t need, uint64_t floor, basalt::core::Admission* verdict) {
+    uint64_t guard_floor = 0;
+    const bool guard_ok = basalt::platform::ram_guard_level(nullptr, &guard_floor) == basalt::platform::RamLevel::Ok;
+    const basalt::core::Admission a = basalt::core::conversation_admission(
+        guard_ok, guard_floor, basalt::core::conversation_available_memory(), need, floor);
+    if (verdict) *verdict = a;
+    return (bool) a;
+}
+
+void Runtime::refuse_parking(const basalt::core::Admission& why, const char* what, size_t tokens, uint64_t snapshot_bytes) {
+    if (parking_refusals.refused()) {
+        const bool ram = conversations && conversations->enabled();
+        basalt::log::warn("basalt serve", "conversation cache: %s refused for %zu tokens (snapshot %llu MiB): %s; %s closed "
+                          "until free RAM recovers", what, tokens,
+                          (unsigned long long) (snapshot_bytes >> 20), basalt::core::conversation_refusal(why).c_str(),
+                          ram && disk.enabled() ? "both tiers (RAM and disk)" : disk.enabled() ? "the disk tier" : "the RAM tier");
+    }
+    report_conversations();
+}
+
+void Runtime::parking_admitted() {
+    if (const uint64_t n = parking_refusals.admitted())
+        basalt::log::info("basalt serve", "conversation cache: RAM admission open again: %llu refusal%s while it was closed, "
+                          "%llu since startup", (unsigned long long) n, n == 1 ? "" : "s",
+                          (unsigned long long) parking_refusals.total());
+}
+
+bool Runtime::admit_parking(uint64_t need, uint64_t floor, const char* what, size_t tokens, uint64_t snapshot_bytes) {
+    basalt::core::Admission a;
+    if (capture_admit(need, floor, &a)) {
+        parking_admitted();
+        return true;
+    }
+    refuse_parking(a, what, tokens, snapshot_bytes);
+    return false;
 }
 
 bool Runtime::next_line(std::string& out) {
@@ -119,6 +157,7 @@ int Runtime::init_protocol() {
             std::string_view((const char*) cj.data(), cj.size()).find("\"pre\": \"" + std::string(pre_.name) + "\"") != std::string_view::npos) {
             text_tokenizer.set_pretokenize(pre_.split);
             text_tokenizer.set_ignore_merges(pre_.ignore_merges);
+            text_tokenizer.set_sentencepiece(pre_.sentencepiece);
             if (text_tokenizer.load(std::string_view((const char*) vj.data(), vj.size()),
                                     std::string_view((const char*) mj.data(), mj.size()),
                                     std::string_view((const char*) tj.data(), tj.size()), terr))
@@ -173,6 +212,7 @@ int Runtime::init_protocol() {
         auto read_exact = [&](size_t n, std::string& out) -> bool {
             while (buf.size() < n) {
                 const std::ptrdiff_t got = read_some();
+                if (got == -2) return false;
                 if (got < 0 && errno == EINTR) continue;
                 if (got <= 0) return false;
                 buf.append(chunk, (size_t) got);
@@ -196,11 +236,18 @@ int Runtime::init_protocol() {
             std::string head = tk[0] == "PROMPT" ? tk[0] : tk[0].substr(0, tk[0].size() - 1);
             long long nbytes = -1;
             std::string plain_text;
+            bool sp = true;   // sp=0: tokenize the payload as plain text (no special tokens; the raw-completion API)
             for (size_t i = 1; i < tk.size(); ++i) {
                 if (i < lead) head += " " + tk[i];
                 else if (tk[i].rfind("plain=", 0) == 0) plain_text = tk[i].substr(6);
+                else if (tk[i] == "sp=0") sp = false;
                 else if (tk[i].find('=') != std::string::npos) head += " " + tk[i];
-                else if (nbytes < 0) nbytes = std::atoll(tk[i].c_str());
+                else if (nbytes < 0) {
+                    char* nb_end = nullptr;
+                    errno = 0;
+                    const long long parsed = std::strtoll(tk[i].c_str(), &nb_end, 10);
+                    if (nb_end != tk[i].c_str() && *nb_end == '\0' && errno == 0) nbytes = parsed;
+                }
             }
             if (tk.size() < lead || nbytes < 0 || nbytes > (1LL << 31)) {
                 line_out = "ERR_GENT bad header: GENT <max_new> [k=v ...] <nbytes> [plain=a:b,...]";
@@ -222,7 +269,8 @@ int Runtime::init_protocol() {
             }
             std::vector<int32_t> tids;
             std::string terr;
-            if (!text_tokenizer.encode(payload, true, spans, tids, terr)) { line_out = "ERR_GENT tokenizer: " + terr; return true; }
+            if (!text_tokenizer.encode(payload, sp, spans, tids, terr)) { line_out = "ERR_GENT tokenizer: " + terr; return true; }
+            if (tids.empty()) { line_out = "ERR_GENT empty prompt"; return true; }
             if (tk[0] == "PROMPT") {
                 const size_t n = tids.size();
                 const uint64_t handle = hold_prompt({std::move(tids), false});
@@ -234,7 +282,8 @@ int Runtime::init_protocol() {
             std::lock_guard<std::mutex> lk(gent_mu);
             const uint64_t seq = ++gent_seq;
             gent_ids[seq] = std::move(tids);
-            while (gent_ids.size() > 8) gent_ids.erase(gent_ids.begin());   // a request that never claimed its ids
+            constexpr size_t kGentIdsMax = 256;
+            while (gent_ids.size() > kGentIdsMax) gent_ids.erase(gent_ids.begin());   // cap unclaimed requests
             line_out = head + " @" + std::to_string(seq);
             return true;
         };

@@ -61,6 +61,83 @@ static void test_parse() {
     CHECK(Grammar::parse("# comment\nroot ::= \"a\" # tail\n", err));
 }
 
+static void test_left_recursion_and_utf8() {
+    std::string err;
+    // Diamond DAG of 34 levels must be checked in linear time (not 2^34 DFS)
+    {
+        std::string gbnf = "root ::= r0\n";
+        for (int i = 0; i < 34; ++i) {
+            gbnf += "r" + std::to_string(i) + " ::= r" + std::to_string(i + 1) + " | r" + std::to_string(i + 1) + "\n";
+        }
+        gbnf += "r34 ::= \"a\"\n";
+        auto g = Grammar::parse(gbnf, err);
+        CHECK(g && full(g, "a") && !full(g, "b"));
+    }
+    // Transitive nullability indirect left recursion must be rejected
+    CHECK(!Grammar::parse("root ::= a\na ::= b a \"d\" | \"x\"\nb ::= c\nc ::= | \"y\"\n", err) &&
+          err.find("left recursion") != std::string::npos);
+    CHECK(!Grammar::parse("root ::= a\na ::= b c a \"d\" | \"x\"\nb ::= \"1\"?\nc ::= \"2\"?\n", err) &&
+          err.find("left recursion") != std::string::npos);
+    // Direct unguarded cycles must be rejected
+    CHECK(!Grammar::parse("root ::= root\n", err) && err.find("left recursion") != std::string::npos);
+    CHECK(!Grammar::parse("root ::= a\na ::= b\nb ::= a\n", err) && err.find("left recursion") != std::string::npos);
+    // Tail-recursive nullable loops (([x]*)* and ("" | "a")*) still parse and match
+    {
+        auto g1 = parse("root ::= ([x]*)*");
+        CHECK(g1 && full(g1, "") && full(g1, "x") && full(g1, "xx") && !full(g1, "y"));
+        auto g2 = parse("root ::= (\"\" | \"a\")*");
+        CHECK(g2 && full(g2, "") && full(g2, "a") && full(g2, "aa") && !full(g2, "b"));
+    }
+    // Inverted repetition bounds must be rejected without underflow/OOM
+    CHECK(!Grammar::parse("root ::= \"a\"{5,2}", err) && err.find("minimum") != std::string::npos);
+    CHECK(!Grammar::parse("root ::= [0-9]{16,15}", err));
+
+    // Overlong, surrogate, and >U+10FFFF UTF-8 must be rejected in Grammar::parse literals & classes
+    for (const char* bad : {"\xC0\xAF", "\xC1\xBF", "\xE0\x80\xAF", "\xE0\x9F\xBF", "\xED\xA0\x80", "\xED\xBF\xBF",
+                            "\xF0\x80\x80\xAF", "\xF0\x8F\xBF\xBF", "\xF4\x90\x80\x80"}) {
+        CHECK(!Grammar::parse(std::string("root ::= \"") + bad + "\"", err));
+        CHECK(!Grammar::parse(std::string("root ::= [") + bad + "]", err));
+    }
+    // Valid UTF-8 boundary sequences must parse and match
+    for (const char* good : {"\xC2\x80", "\xE0\xA0\x80", "\xED\x9F\xBF", "\xEE\x80\x80", "\xF0\x90\x80\x80", "\xF4\x8F\xBF\xBF"}) {
+        auto g = parse(std::string("root ::= \"") + good + "\"");
+        CHECK(g && full(g, good));
+    }
+    // Overlong UTF-8 sequences must be rejected by GrammarState::feed() (both whole and byte-by-byte)
+    auto any = parse("root ::= .+");
+    CHECK(any);
+    if (any) {
+        for (const char* bad : {"\xC0\xAF", "\xC1\xBF", "\xE0\x80\xAF", "\xE0\x9F\xBF", "\xED\xA0\x80", "\xED\xBF\xBF",
+                                "\xF0\x80\x80\xAF", "\xF0\x8F\xBF\xBF", "\xF4\x90\x80\x80"}) {
+            GrammarState s(any);
+            CHECK(!s.allows(bad));
+            CHECK(!full(any, bad));
+        }
+        // Partial overlong/surrogate/>U+10FFFF prefixes must fail immediately on the 2nd byte
+        {
+            GrammarState s(any);
+            CHECK(s.accept("\xE0") && !s.allows("\x80") && !s.allows("\x9F") && s.accept("\xA0") && s.accept("\x80") && s.accepting());
+        }
+        {
+            GrammarState s(any);
+            CHECK(s.accept("\xED") && !s.allows("\xA0") && !s.allows("\xBF") && s.accept("\x9F") && s.accept("\xBF") && s.accepting());
+        }
+        {
+            GrammarState s(any);
+            CHECK(s.accept("\xF0") && !s.allows("\x80") && !s.allows("\x8F") && s.accept("\x90") && s.accept("\x80") &&
+                  s.accept("\x80") && s.accepting());
+        }
+        {
+            GrammarState s(any);
+            CHECK(s.accept("\xF4") && !s.allows("\x90") && !s.allows("\xBF") && s.accept("\x8F") && s.accept("\xBF") &&
+                  s.accept("\xBF") && s.accepting());
+        }
+        for (const char* good : {"\xC2\x80", "\xE0\xA0\x80", "\xED\x9F\xBF", "\xEE\x80\x80", "\xF0\x90\x80\x80", "\xF4\x8F\xBF\xBF"}) {
+            CHECK(full(any, good));
+        }
+    }
+}
+
 static void test_basic() {
     auto g = parse("root ::= \"ab\" [0-9]+ (\"x\" | \"yz\")? \"!\"");
     CHECK(g);
@@ -383,6 +460,96 @@ static void test_partial_utf8() {
     // a continuation byte after a finished character, or a bad lead, is refused
     GrammarState u(any);
     CHECK(!u.accept("\x80") && !u.accept("\xC0\x80") && !u.accept("\xFF"));
+    // partial UTF-8 prefixes whose only completions are surrogates (0xED 0xA0..0xBF) or > U+10FFFF (0xF4 0x90..0xBF)
+    // must be rejected before the dead continuation byte so masked sampling cannot deadlock
+    CHECK(!u.allows("\xED\xA0") && !u.allows("\xED\xBF") && u.allows("\xED\x9F"));
+    CHECK(!u.allows("\xF4\x90") && !u.allows("\xF4\xBF") && u.allows("\xF4\x8F"));
+    // negated character class excluding a single non-ASCII code point (or a sub-range): lead bytes that still have
+    // valid unexcluded completions must be allowed across token boundaries and in fill_mask()
+    auto not_e = parse("root ::= [^\\u00e9]");
+    GrammarState ne(not_e);
+    CHECK(ne.allows("\xC3\xA0") && !ne.allows("\xC3\xA9"));
+    CHECK(ne.allows("\xC3"));
+    ne.fill_mask(voc, mask);
+    CHECK(mask[0xC3] && !mask[256]);
+    CHECK(ne.accept("\xC3") && !ne.allows("\xA9") && ne.accept("\xA0") && ne.accepting());
+    // negated class excluding C1 controls (0x80..0x9F): lead byte 0xC2 still allows 0xA0..0xBF
+    auto not_c1 = parse("root ::= [^\\x7f-\\u009f]");
+    GrammarState nc1(not_c1);
+    CHECK(nc1.allows("\xC2") && nc1.accept("\xC2") && !nc1.allows("\x80") && nc1.accept("\xA0") && nc1.accepting());
+    // negated class covering the entire range of lead byte 0xC3 (U+00C0..U+00FF) across two adjacent ranges must reject 0xC3
+    auto not_c3 = parse("root ::= [^\\u00c0-\\u00df\\u00e0-\\u00ff]");
+    GrammarState nc3(not_c3);
+    CHECK(!nc3.allows("\xC3") && nc3.allows("\xC2"));
+}
+
+// Bit-exact parity between walk() / fill_mask() and allows() across all 46 illegal UTF-8 continuation prefixes,
+// overlong, surrogate, >U+10FFFF, and boundary UTF-8 tokens on both wide_uniform and non-wide_uniform grammars.
+static void test_utf8_walk_parity() {
+    std::vector<std::string> toks;
+    for (int i = 0; i < 256; ++i) toks.push_back(std::string(1, (char) i));
+    // All 46 illegal 2-byte continuation prefixes & full overlong/surrogate/>U+10FFFF sequences
+    for (int b = 0x80; b <= 0x9F; ++b) toks.push_back(std::string("\xE0") + (char) b);
+    for (int b = 0xA0; b <= 0xBF; ++b) toks.push_back(std::string("\xED") + (char) b);
+    for (int b = 0x80; b <= 0x8F; ++b) toks.push_back(std::string("\xF0") + (char) b);
+    for (int b = 0x90; b <= 0xBF; ++b) toks.push_back(std::string("\xF4") + (char) b);
+    for (const char* s : {"\xC0\x80", "\xC0\xAF", "\xC1\xBF", "\xE0\x80\x80", "\xE0\x82\x80", "\xE0\x9F\xBF",
+                          "\xED\xA0\x80", "\xED\xBF\xBF", "\xF0\x80\x80\xAF", "\xF0\x80\x82\x80", "\xF0\x8F\xBF\xBF",
+                          "\xF4\x90\x80\x80", "\xF5\x80\x80\x80",
+                          "\xC2\x80", "\xC3\xA9", "\xE0\xA0", "\xE0\xA0\x80", "\xED\x9F", "\xED\x9F\xBF",
+                          "\xEE\x80\x80", "\xE4\xB8", "\xE4\xB8\xAD", "\xF0\x90", "\xF0\x90\x80", "\xF0\x90\x80\x80",
+                          "\xF4\x8F", "\xF4\x8F\xBF\xBF", "\xF0\x9F\x98\x80", "abc", "\"x\"", "{", "}"}) {
+        toks.push_back(s);
+    }
+    const int32_t eos = (int32_t) toks.size();
+    toks.push_back("");
+    Vocab voc(toks, {eos});
+
+    auto check_state = [&](const GrammarState& s, const char* label) {
+        std::vector<uint8_t> m_nocache, m_cache;
+        s.fill_mask(voc, m_nocache, false);
+        s.fill_mask(voc, m_cache, true);
+        CHECK(m_cache == m_nocache);
+        int bad = 0;
+        for (size_t t = 0; t < voc.size(); ++t) {
+            const bool want = (int32_t) t == eos ? s.accepting() : (!voc.bytes((int32_t) t).empty() && s.allows(voc.bytes((int32_t) t)));
+            if ((m_nocache[t] != 0) != want) ++bad;
+        }
+        if (bad) std::printf("utf8 walk parity mismatch (%s): %d\n", label, bad);
+        CHECK(bad == 0);
+    };
+
+    // wide_uniform == true grammars
+    auto g_any = parse("root ::= .+");
+    auto g_json = parse(kJson);
+    CHECK(g_any && g_any->wide_uniform());
+    CHECK(g_json && g_json->wide_uniform());
+    for (const char* pre : {"", "\xE0", "\xED", "\xF0", "\xF4", "\xF0\x90", "\xE4\xB8"}) {
+        GrammarState s(g_any);
+        CHECK(s.accept(pre));
+        check_state(s, "wide_uniform .+");
+    }
+    for (const char* pre : {"", "{", "{\"a\": \"", "{\"a\": \"\xE0", "{\"a\": \"\xED", "{\"a\": \"\xF0", "{\"a\": \"\xF4"}) {
+        GrammarState s(g_json);
+        CHECK(s.accept(pre));
+        check_state(s, "wide_uniform json");
+    }
+
+    // wide_uniform == false grammars (distinct non-ASCII classes)
+    auto g_not_e = parse("root ::= [^\\u00e9]+");
+    auto g_non_ascii = parse("root ::= [\\u0080-\\u08ff\\U00010000-\\U00010fff]+");
+    CHECK(g_not_e && !g_not_e->wide_uniform());
+    CHECK(g_non_ascii && !g_non_ascii->wide_uniform());
+    for (const char* pre : {"", "\xE0", "\xED", "\xF0", "\xF4", "\xC3"}) {
+        GrammarState s(g_not_e);
+        CHECK(s.accept(pre));
+        check_state(s, "non_uniform not_e");
+    }
+    for (const char* pre : {"", "\xE0", "\xF0", "\xF0\x90"}) {
+        GrammarState s(g_non_ascii);
+        CHECK(s.accept(pre));
+        check_state(s, "non_uniform range");
+    }
 }
 
 static double now_us() {
@@ -491,6 +658,7 @@ static void bench() {
 int main() {
     set_test_tool_form();
     test_parse();
+    test_left_recursion_and_utf8();
     test_basic();
     test_json();
     test_utf8_tokens();
@@ -500,6 +668,7 @@ int main() {
     test_token_refs();
     test_patterns();
     test_partial_utf8();
+    test_utf8_walk_parity();
     if (std::getenv("BASALT_GRAMMAR_BENCH")) bench();
     if (g_fail) { std::printf("grammar_test: %d failures\n", g_fail); return 1; }
     std::printf("grammar_test: ok\n");

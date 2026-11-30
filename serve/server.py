@@ -24,8 +24,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))   # also runnable as a script
 from serve import ROOT, service  # noqa: E402
 from serve.config import (build_parser, check_engine_flags,  # noqa: E402
-                          engine_flags_of, grammar_words, model_line, model_settings, sampling_defaults_from_config,
-                          sampling_items, shared_line, slot_share, slots_text, start_items, with_spec)
+                          engine_flags_of, grammar_words, model_line, model_settings, more_samplers_on,
+                          sampling_defaults_from_config, sampling_items, shared_line, slots_text,
+                          start_items, with_spec)
 from serve.engine import process as engine_process  # noqa: E402
 from serve.engine import suspend  # noqa: E402
 from serve.engine.errors import EngineStartError  # noqa: E402
@@ -76,6 +77,14 @@ def grammar_entry(on: bool, cli: list[str], used: list[str]) -> tuple[bool, str]
     names = ("--grammar", "--no-grammar")
     origin = "cli" if any(w in names for w in cli) else "config" if any(w in names for w in used) else ""
     return (on, origin) if origin else None
+
+
+def url_host(host: str) -> str:
+    """Format a bind host for an http:// URL: map wildcard addresses to loopback and bracket IPv6 literals."""
+    here = "127.0.0.1" if host in ("0.0.0.0", "", "::") else host
+    if ":" in here and not (here.startswith("[") and here.endswith("]")):
+        return f"[{here}]"
+    return here
 
 
 def open_when_ready(svc, url, now=False, opener=None):
@@ -171,12 +180,6 @@ def check_model(a, file_engine: list[str], cli_engine: list[str], used_argv: lis
                 lines.append(f"[server] warning: {plan['warning']}")
             cfg["gpu"] = plan["devices"]
             cfg["spec"] = plan.get("spec")
-            if getattr(a, "split_default", False) and plan.get("max_context"):
-                # the engine's default context, shared by the slots
-                a.shared_context = int(plan["max_context"])
-                part = ["--max-context", str(slot_share(a.shared_context, a.parallel))]
-                cfg["args"] += part
-                cli_engine += part
             cfg["gpu_smi"] = [c.get("smi", -1) for c in plan.get("cards") or []]
             cfg["args"] += ["--gpu", ",".join(str(i) for i in range(len(plan.get("cards") or [])))]
             for flag, value in (("--gpu-mode", gpu_text(a.gpu_mode)), ("--gpu-share", gpu_text(a.gpu_share))):
@@ -185,7 +188,6 @@ def check_model(a, file_engine: list[str], cli_engine: list[str], used_argv: lis
     for flag in a.skipped:
         lines.append(tagged("engine", f"{flag[2:]} from the top level: this model has no such flag, skipped"))
     cfg["items"] = start_items(file_engine, cli_engine,
-                               (a.shared_context, a.parallel) if getattr(a, "shared_context", None) else None,
                                grammar_entry(a.grammar, sys.argv[1:], used_argv), a.debug) if pack and not a.mock_engine else []
     cfg["items"] = with_spec(cfg["items"], cfg.get("spec"))
     if a.alias and not pack:
@@ -251,6 +253,7 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
         pre = json.loads(files["tokenizer.json"].decode("utf-8")).get("pre", "qwen35") if "tokenizer.json" in files else "qwen35"
         tok = ST.Tokenizer(tokens, merges, types, pre=pre)
     has_grammar = False
+    more_samplers, gbnf_grammar = a.more_samplers == "on", a.gbnf_grammar == "on"
     if not a.mock_engine:
         vision = None
         env = child_env(cfg)
@@ -267,14 +270,25 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
             if mode == "dynamic":
                 vision = EngineVision(cfg["vision"])
             else:
-                vision = Vision(cfg["vision"], log=open(cfg["log"], "a", encoding="utf-8") if cfg.get("log") else None,
-                                env=vision_env(env, mode), start=not multi)
+                vision = Vision(cfg["vision"], log=cfg.get("log"), env=vision_env(env, mode), start=not multi)
         if a.lazy and not multi:
             print(tagged("model", "unloaded, the first request loads it"), flush=True)
         has_grammar = known is not None and "--grammar" in known
         if a.grammar and not has_grammar:
             print(tagged("warning", "grammar is on but this engine has no --grammar; requests go without one"), flush=True)
         gwords = grammar_words(known)
+        if not more_samplers and more_samplers_on(sampling_defaults):
+            fail("--more-samplers is off: a default that sets " + ", ".join(more_samplers_on(sampling_defaults))
+                 + " needs --more-samplers on")
+        if more_samplers and (known is None or "--more-samplers" not in known):
+            print(tagged("warning", "--more-samplers is on but this engine has no --more-samplers; a request that sets "
+                         "one is refused"), flush=True)
+            more_samplers = False
+        if more_samplers:
+            gwords += ["--more-samplers", "on"]
+        if gbnf_grammar and not has_grammar:
+            print(tagged("warning", "--gbnf-grammar is on but this engine has no --grammar; a grammar request gets a 400"),
+                  flush=True)
         cdir = flag_value(engine_args(cfg), "--conversation-cache-dir")
         cmib = flag_value(engine_args(cfg), "--conversation-cache-disk-mib") or "0"
         if cdir and cmib != "0" and a.debug:
@@ -294,6 +308,7 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
     else:
         engine, vision, sampling_defaults = MockEngine(tok, a.script or [
             "Thinking about it.</think>\n\nHello from the mock engine."], batch=a.parallel or 0), None, dict(a.sampling_launch)
+        has_grammar = True
     # the model's exported template, else the bundled one
     dialect = dialect_for(cfg.get("arch"))
     template = files["chat_template.jinja"].decode("utf-8") if "chat_template.jinja" in files else \
@@ -301,7 +316,8 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
     svc = Service(engine, tok, dialect.template(template),
                   model_name=cfg.get("model_name", "basalt"), vision=vision,
                   sampling_defaults=sampling_defaults, fit_max_tokens=a.fit_max_tokens, grammar=a.grammar,
-                  grammar_engine=bool(a.mock_engine or has_grammar), dialect=dialect, video_max_tokens=a.video_max_tokens)
+                  grammar_engine=bool(a.mock_engine or has_grammar), dialect=dialect, video_max_tokens=a.video_max_tokens,
+                  more_samplers=more_samplers, gbnf_grammar=gbnf_grammar)
     svc.logs = logs
     svc.idle_unload_s = a.idle_unload or 0
     svc.idle_sleep_s = a.idle_sleep or 0
@@ -471,7 +487,7 @@ def main() -> int:
             s.totals_path = tp
             s.load_totals(pricing_cli)
     httpd = serve(router, host=a.host, port=a.port)
-    here = "127.0.0.1" if a.host in ("0.0.0.0", "", "::") else a.host
+    here = url_host(a.host)
 
     def announcer(s: Service, m):
         first_load, said_video = [True], [False]
@@ -484,8 +500,7 @@ def main() -> int:
                 if not a.mock_engine:
                     warn_tight_ram(engine.info.get("arena_mib"))
                 if getattr(engine, "batch", 0):
-                    shared = None if m.slot_full_context else getattr(m, "shared_context", None)
-                    print(tagged("slots", slots_text(engine.batch, engine.max_context, shared) + ", others queue"),
+                    print(tagged("slots", slots_text(engine.batch, engine.max_context, m.kv_pool) + ", others queue"),
                           flush=True)
             print(tagged("weights", f"loaded{f' {s.model}' if multi else ''}, ctx={engine.max_context} "
                                     f"images={'on' if s.vision else 'off'}"), flush=True)
@@ -501,7 +516,7 @@ def main() -> int:
     if router.cache is not None:
         router.start_guard()
     for s, m in zip(services, (x[0] for x in settings)):
-        s.start_idle_unload()
+        s.start_idle_unload(unloader=lambda idle_for=None, s=s: router.unload(s, idle_for=idle_for))
         s.start_idle_sleep(announce=not shared_sleep, name=s.model if multi else None)
         s.on_loaded = announcer(s, m)
 
@@ -515,7 +530,7 @@ def main() -> int:
         # reachable from other devices: print the addresses
         ips = lan_addresses()
         for ip in ips:
-            print(tagged("network", f"http://{ip}:{a.port}/v1"), flush=True)
+            print(tagged("network", f"http://{url_host(ip)}:{a.port}/v1"), flush=True)
         if not ips:
             print(tagged("network", f"port={a.port}"), flush=True)
         if exposed_without_key(a.host, svc.api_key):
@@ -526,8 +541,7 @@ def main() -> int:
         else:
             svc.start_load()                            # the page and the API are up; requests wait for the load
     if a.open:
-        open_when_ready(svc, f"http://{'127.0.0.1' if a.host in ('0.0.0.0', '') else a.host}:{a.port}/",
-                        now=bool(a.mock_engine or a.lazy))
+        open_when_ready(svc, f"http://{here}:{a.port}/", now=bool(a.mock_engine or a.lazy))
     # SIGTERM takes Ctrl+C's path (QUIT to the engine) so a container stop does not orphan it
     def on_sigterm(signum, frame):
         signal.signal(signal.SIGTERM, signal.SIG_IGN)   # one stop: a later TERM must not cut the engine's QUIT short
