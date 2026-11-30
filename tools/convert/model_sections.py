@@ -16,6 +16,7 @@ import re
 import struct
 import sys
 from collections import deque
+from uuid import uuid4
 
 import numpy as np
 import os
@@ -26,10 +27,38 @@ sys.path.insert(0, str(HERE))
 import ggufq  # noqa: E402
 from arch import for_architecture  # noqa: E402
 from gguf_reader import GGUFFile  # noqa: E402
+from model_file import ModelWriter  # noqa: E402
 
 
 class ConvertError(Exception):
     """An input that cannot be converted; the message says why."""
+
+
+def stage_pack(out: pathlib.Path) -> tuple[pathlib.Path, ModelWriter]:
+    """Give each converter its own staging file on the output filesystem."""
+    partial = out.with_name(f".{out.name}.{uuid4().hex}.partial")
+    try:
+        return partial, ModelWriter(str(partial), exclusive=True)
+    except FileExistsError:
+        raise                                  # this file belongs to someone else
+    except OSError:
+        partial.unlink(missing_ok=True)
+        raise
+
+
+def publish_pack(partial: pathlib.Path, out: pathlib.Path, force: bool) -> None:
+    """Publish a complete pack atomically and respect --force even when another writer finished first."""
+    try:
+        if force:
+            os.replace(partial, out)
+        elif os.name == "nt":
+            os.rename(partial, out)             # Windows refuses to replace an existing destination
+        else:
+            os.link(partial, out)               # create the destination name only if it is still absent
+    except FileExistsError:
+        raise SystemExit(f"convert: {out} exists (use --force to overwrite)") from None
+    finally:
+        partial.unlink(missing_ok=True)
 
 
 FLOAT = {"BF16", "F32", "F16"}

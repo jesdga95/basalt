@@ -39,7 +39,7 @@ import model_sections as S
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 from gguf_writer import GGUFWriter  # noqa: E402
-from model_file import TENSOR_ALIGN, ModelWriter, Stream  # noqa: E402
+from model_file import TENSOR_ALIGN, Stream  # noqa: E402
 
 ARCH = "inkling2"
 TYPE_ID = {"F32": 0, "Q8_0": 8, "BF16": 30, "NVFP4": 40, "MXFP8": 46}
@@ -741,10 +741,8 @@ def build(a, Job, fingerprint, die) -> None:
     def source_entry(p):
         return {"path": p.name, "size": p.stat().st_size, "fingerprint_sha256_first_last_64mib_and_size": fingerprint(p)}
 
-    import os
     import tokenizer
     out = pathlib.Path(a.out)
-    partial = pathlib.Path(str(out) + ".partial")
     if out.exists() and not a.force:
         die(f"{out} exists (use --force to overwrite)")
     dflash2_dir = getattr(a, "dflash2", None)
@@ -757,8 +755,7 @@ def build(a, Job, fingerprint, die) -> None:
         kv = model_kv(ck, name, dflash2=dflash2)
     except S.ConvertError as e:
         die(str(e))
-    partial.unlink(missing_ok=True)
-    w = ModelWriter(str(partial))
+    partial, w = S.stage_pack(out)
     job = Job(w)
     ok = False
     try:
@@ -826,7 +823,7 @@ def build(a, Job, fingerprint, die) -> None:
             except OSError:
                 pass
             partial.unlink(missing_ok=True)
-    os.replace(partial, out)
+    S.publish_pack(partial, out, a.force)
     print(f"done: {len(job.rows)} sections, {out.stat().st_size / (1 << 30):.3f} GiB, {time.time() - job.t0:.1f} s -> {out}")
 
 
