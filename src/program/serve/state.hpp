@@ -88,6 +88,12 @@ public:
     virtual ~Runtime() {
         reader_stop_.store(true);
         if (reader_.joinable()) reader_.join();
+        // a save still in flight lands before the chains it writes into are freed (members go in reverse order: `bs`
+        // before the deferrals); solo_out is nulled, its request is gone; skipped when the GPU never confirmed its work
+        if (!basalt::core::gpu_left_running().load()) {
+            solo_out = nullptr;
+            ckd_finish();
+        }
     }
     int execute();
     Flow dispatch();
