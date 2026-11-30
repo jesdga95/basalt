@@ -3,6 +3,7 @@
 #include "session_engine.hpp"
 
 #include "batch_plan.hpp"
+#include "prompt_window.hpp"
 #include "decode_loop.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/core/device.hpp"
@@ -18,6 +19,7 @@
 
 #include <algorithm>
 #include <iterator>
+#include <limits>
 #include <sstream>
 
 namespace basalt::program::serve {
@@ -130,6 +132,11 @@ public:
                                               : std::string();
         std::printf("INFO logit_bias=%lld context=%lld spec=%d mtp_max=0 lookup=0%s engine=" BASALT_VERSION "\n",
                     (long long) n_vocab, (long long) o.max_context, o.spec, slots.c_str());
+    }
+    bool prompt_window_ready() {
+        if (halted() || !batch_on()) return false;
+        std::lock_guard<std::mutex> lk(in_mu);
+        return prompt_window_queue(in_lines, bs);
     }
     bool next_batch_window() override;
     bool slot_ready(int b) override { return (size_t) b >= pool_ready_.size() || pool_ready_[(size_t) b]; }
@@ -460,7 +467,10 @@ public:
 
     /// The running state at `to`, kept in the chain; the oldest goes first past --prompt-cache.
     bool checkpoint_at(int64_t to, ConvCheckpoint::Source source, const std::vector<int64_t>& prompt) {
-        if (o.prompt_cache <= 0 || to < 1) return true;
+        // a session with no running state (running_bytes() == 0, adapter.hpp) has nothing to checkpoint;
+        // skip it the way reserve_checkpoints() already does, instead of failing the request with the
+        // adapter's "this model keeps no checkpoint"
+        if (o.prompt_cache <= 0 || to < 1 || session().running_bytes() == 0) return true;
         ckd_finish();   // the save before this one lands first; one that failed has left the chain
         if (touch_check(to, source)) return true;
         const std::vector<int32_t> ids(prompt.begin(), prompt.begin() + to);
@@ -492,6 +502,18 @@ public:
             const basalt::core::OnDevice on(rs.peer_device);
             if (!ckd_peer.restore({{at + rs.regions_bytes(), rs.peer_regions}}, (cudaStream_t) rs.peer_stream, e))
                 return {basalt::model::Status::Error, e};
+        }
+        size_t skip = rs.head.size() + rs.regions_bytes() + basalt::core::RunningState::sum(rs.peer_regions);
+        int fi = 0;
+        for (const basalt::core::RunningState::LaterCard& later : rs.further) {
+            if (later.regions.empty()) continue;
+            if (fi >= kFurtherCkpt) return {basalt::model::Status::Error, "a layer split runs on at most 8 cards"};
+            const basalt::core::OnDevice on(later.device);
+            const std::vector<basalt::core::RestoreSegment> later_seg{{from.data() + skip, later.regions}};
+            if (!ckd_further[fi].restore(later_seg, (cudaStream_t) later.stream, e))
+                return {basalt::model::Status::Error, e};
+            skip += basalt::core::RunningState::sum(later.regions);
+            ++fi;
         }
         return session().running_restored(pos, from.data());
     }
@@ -525,6 +547,17 @@ public:
             if (std::string e; !ckd_peer.reserve(basalt::core::RunningState::sum(rs.peer_regions), e))
                 basalt::log::warn("basalt serve", "deferred checkpoint copy off on the second card: %s", e.c_str());
         }
+        int fi = 0;
+        for (const basalt::core::RunningState::LaterCard& later : rs.further) {
+            if (later.regions.empty()) continue;
+            if (fi >= kFurtherCkpt) break;
+            const basalt::core::OnDevice on(later.device);
+            ckd_further_dev[fi] = later.device;
+            if (std::string e; !ckd_further[fi].reserve(basalt::core::RunningState::sum(later.regions), e))
+                basalt::log::warn("basalt serve", "deferred checkpoint copy off on CUDA%d: %s", later.device, e.c_str());
+            ++fi;
+        }
+        ckd_further_n = fi;
         return true;
     }
 
@@ -639,7 +672,7 @@ public:
     std::optional<basalt::spec::SuffixDrafter> sfx;
     /// --draft-log FILE, opened once.
     FILE* draft_log() {
-        static FILE* const f = std::fopen(basalt::core::diagnostics().draft_log.c_str(), "a");
+        static FILE* const f = basalt::platform::open_file_utf8(basalt::core::diagnostics().draft_log, "a");
         return f;
     }
 
@@ -690,6 +723,7 @@ public:
             rt_.sfx->sync(ids32.data(), ids32.size());
     }
     void decode_stats_begin() {
+        // the request begins: the baseline its expert counts are read against
         counts0_ = rt_.session().expert_counts();
         draft_log_ = basalt::core::diagnostics().draft_log.empty() ? nullptr : rt_.draft_log();
         if (draft_log_ != nullptr) {
@@ -727,7 +761,7 @@ public:
     }
     void fill_drafts(int T, bool from_sfx) {
         for (int i = 1; i < T; ++i) window[(size_t) i] = from_sfx ? sbuf_[(size_t) i - 1] : drafts_[(size_t) i - 1];
-        own_drafts_ = !from_sfx && !hybrid_drafts_;
+        own_drafts_ = !from_sfx;
     }
     // the window's positions backed from the KV pool; a pool that stays short ends the reply on kv_stop
     int before_window(int T, int64_t at) {
@@ -1061,24 +1095,34 @@ Flow SessionRequest::prepare_image() {
     if (const Flow flow = begin_quality_gate(runtime_.o.ppl_base, runtime_.o.ppl_out, max_verify_window()); flow != Flow::proceed) return flow;
     if (!geni) return Flow::proceed;
     std::string bad;
-    std::ifstream ef(emb_path, std::ios::binary);
-    if (!ef) bad = "cannot open " + emb_path;
+    if (n <= 0) bad = "empty prompt";
+    std::FILE* ef = bad.empty() ? basalt::platform::open_file_utf8(emb_path, "rb") : nullptr;
+    if (bad.empty() && ef == nullptr) bad = "cannot open " + emb_path;
     const int64_t vpad = runtime_.o.video_pad_id;
+    const int64_t expected_embd = rt_.desc().n_embd;
     const auto is_pad = [&](int64_t id) { return id == runtime_.o.image_pad_id || (vpad >= 0 && id == vpad); };
     for (int64_t i = 0; bad.empty() && i < n;) {
         if (!is_pad(ids[(size_t) i])) { ++i; continue; }
         int32_t hdr[5];
-        if (!ef.read((char*) hdr, sizeof hdr) || hdr[0] != kEmbeddingsMagic) { bad = "bad embeddings file"; break; }
+        if (std::fread(hdr, sizeof(int32_t), 5, ef) != 5 || hdr[0] != kEmbeddingsMagic || hdr[1] < 1 || hdr[4] < 1 ||
+            (expected_embd > 0 && (int64_t) hdr[4] != expected_embd)) {
+            bad = "bad embeddings file";
+            break;
+        }
         // a run is one record's rows: a picture, or one two-frame group of a video (groups sit between their times)
         int64_t run = 0;
         while (i + run < n && run < hdr[1] && ids[(size_t) (i + run)] == ids[(size_t) i]) ++run;
         if (hdr[1] != run || (i + run < n && ids[(size_t) (i + run)] == ids[(size_t) i])) { bad = "the prompt and its images do not match"; break; }
+        if ((uint64_t) hdr[1] > (std::numeric_limits<size_t>::max)() / sizeof(float) / (uint64_t) hdr[4]) {
+            bad = "bad embeddings file";
+            break;
+        }
         Block b;
         b.at = i;
         b.n_rows = hdr[1];
         if (hdr[2] > 0 && hdr[3] > 0 && (int64_t) hdr[2] * hdr[3] == hdr[1]) b.grid = {hdr[2], hdr[3]};
         b.rows.resize((size_t) hdr[1] * (size_t) hdr[4]);
-        if (!ef.read((char*) b.rows.data(), (std::streamsize) (b.rows.size() * sizeof(float)))) { bad = "short embeddings file"; break; }
+        if (std::fread(b.rows.data(), sizeof(float), b.rows.size(), ef) != b.rows.size()) { bad = "short embeddings file"; break; }
         const int64_t grid[3] = {hdr[1], hdr[2], hdr[3]};
         uint64_t h = fnv1a(grid, sizeof grid);
         h = fnv1a(b.rows.data(), b.rows.size() * sizeof(float), h);
@@ -1086,6 +1130,7 @@ Flow SessionRequest::prepare_image() {
         blocks_.push_back(std::move(b));
         i += run;
     }
+    if (ef != nullptr) std::fclose(ef);
     if (bad.empty() && is_pad(ids[(size_t) (n - 1)])) bad = "the prompt must end with text";
     if (!bad.empty()) {
         std::printf("ERR %s\n", bad.c_str());
@@ -1120,7 +1165,9 @@ Flow SessionRequest::read_to(int64_t to) {
             r = rt_.session().prefill_embeddings(b.rows.data(), b.n_rows, at, b.grid);
             at += b.n_rows;
         } else {
-            const int64_t end = next_block_ < blocks_.size() ? std::min(to, blocks_[next_block_].at) : to;
+            const int64_t text_end = next_block_ < blocks_.size() ? std::min(to, blocks_[next_block_].at) : to;
+            const int chunk = rt_.batch_on() && !rt_.bs[(size_t) rt_.active_slot()].active ? rt_.session().prefill_window_rows() : 0;
+            const int64_t end = chunk > 0 ? std::min(text_end, at + chunk) : text_end;
             basalt::model::PrefillRequest pr;
             pr.tokens = ids32.data() + at;
             pr.n_tokens = (int) (end - at);
@@ -1142,8 +1189,17 @@ Flow SessionRequest::read_to(int64_t to) {
                 progress_line("PL", base + k);
             };
             pr.stop = [this] { return runtime_.halted(); };
+            const auto start = end < text_end ? Clock::now() : Clock::time_point{};
             r = rt_.session().prefill_chunk(pr);
-            if (!runtime_.halted()) at = end;
+            if (!runtime_.halted()) {
+                at = end;
+                if (r.ok() && at < text_end) {
+                    if (!prompt_decode_windows(start, [&] { return rt_.prompt_window_ready(); },
+                                               [&] { return rt_.next_batch_window(); })) return Flow::error;
+                    if (runtime_.halted()) { cancelled = true; return Flow::quit; }
+                    continue;   // the synchronized chunk already reported its progress
+                }
+            }
         }
         if (r.status == basalt::model::Status::Refused) {   // no room for this prompt: the engine serves on
             basalt::log::warn("basalt serve", "%s", r.message.c_str());
@@ -1222,20 +1278,24 @@ void SessionRuntime::enc_command(const std::string& cmd) {
             std::vector<float> patches, rows;
             basalt::vision::patchify_video(v.frames, (int) v.indices.size(), v.canvas, geo, patches);
             const int groups = v.groups(), nx = v.canvas.w / 32, ny = v.canvas.h / 32;
-            const size_t per = patches.size() / (size_t) groups;
-            std::FILE* fo = std::fopen(opath.c_str(), "wb");
-            if (!fo) fail = "cannot write " + opath;
-            for (int gi = 0; fail.empty() && gi < groups; ++gi) {
-                const std::vector<float> part(patches.begin() + (ptrdiff_t) (gi * per), patches.begin() + (ptrdiff_t) ((gi + 1) * per));
-                const basalt::model::Result er = session().encode_patches(part, v.canvas.w, v.canvas.h, rows);
-                if (!er.ok()) fail = er.message;
-                else if (!write_record(fo, rows, nx * ny, {nx, ny})) fail = "short write to " + opath;
+            if (groups <= 0) {
+                fail = "video has no frames";
+            } else {
+                const size_t per = patches.size() / (size_t) groups;
+                std::FILE* fo = basalt::platform::open_file_utf8(opath, "wb");
+                if (!fo) fail = "cannot write " + opath;
+                for (int gi = 0; fail.empty() && gi < groups; ++gi) {
+                    const std::vector<float> part(patches.begin() + (ptrdiff_t) (gi * per), patches.begin() + (ptrdiff_t) ((gi + 1) * per));
+                    const basalt::model::Result er = session().encode_patches(part, v.canvas.w, v.canvas.h, rows);
+                    if (!er.ok()) fail = er.message;
+                    else if (!write_record(fo, rows, nx * ny, {nx, ny})) fail = "short write to " + opath;
+                }
+                if (fo) std::fclose(fo);
+                if (fail.empty())
+                    replies.push_back("ENC OK " + std::to_string(groups) + " " + std::to_string(nx) + " " + std::to_string(ny) + " " +
+                                      std::to_string(ms_since(te)) + " " +
+                                      basalt::vision::times_text(basalt::vision::group_times(v.indices, v.fps)));
             }
-            if (fo) std::fclose(fo);
-            if (fail.empty())
-                replies.push_back("ENC OK " + std::to_string(groups) + " " + std::to_string(nx) + " " + std::to_string(ny) + " " +
-                                  std::to_string(ms_since(te)) + " " +
-                                  basalt::vision::times_text(basalt::vision::group_times(v.indices, v.fps)));
         }
     } else {
         std::istringstream in(cmd);
@@ -1243,9 +1303,15 @@ void SessionRuntime::enc_command(const std::string& cmd) {
         in >> word;
         std::vector<std::string> words;
         while (in >> word) words.push_back(word);
+        if (words.empty() || words.size() % 2 != 0) fail = "expected: ENC <image> <out> ...";
         for (size_t i = 0; i + 1 < words.size() && fail.empty(); i += 2) {
-            std::ifstream f(words[i], std::ios::binary);
-            const std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+            std::vector<uint8_t> bytes;
+            if (std::FILE* fi = basalt::platform::open_file_utf8(words[i], "rb")) {
+                uint8_t buf[16384];
+                for (size_t got = 0; (got = std::fread(buf, 1, sizeof buf, fi)) > 0;)
+                    bytes.insert(bytes.end(), buf, buf + got);
+                std::fclose(fi);
+            }
             std::vector<float> rows;
             int rows_n = 0;
             basalt::model::ImageGrid grid;
@@ -1253,7 +1319,7 @@ void SessionRuntime::enc_command(const std::string& cmd) {
             const basalt::model::Result er = bytes.empty() ? basalt::model::Result{basalt::model::Status::Error, "cannot read the image " + words[i]}
                                                            : session().encode_image(bytes.data(), bytes.size(), rows, rows_n, grid);
             if (!er.ok()) { fail = er.message; break; }
-            std::FILE* fo = std::fopen(words[i + 1].c_str(), "wb");
+            std::FILE* fo = basalt::platform::open_file_utf8(words[i + 1], "wb");
             const bool ok = fo && write_record(fo, rows, rows_n, grid);
             if (fo) std::fclose(fo);
             if (!ok) { fail = "cannot write " + words[i + 1]; break; }

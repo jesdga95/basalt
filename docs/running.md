@@ -1,6 +1,6 @@
 # Running the server
 
-Settings: [configuration](configuration/index.md). Diagnostic flags: `bin/basalt --help`. Several models: [models and the router](configuration/models.md).
+Settings: [configuration](configuration/index.md). Diagnostic flags: `bin/basalt --help`. The engine version: `bin/basalt --version`. Several models: [models and the router](configuration/models.md).
 
 ## Start-up
 
@@ -17,7 +17,8 @@ move to the conversation cache first (the longest idle first), then a new reques
 that cannot grow sits out until there is room; only when every running slot waits does the newest one end with an error that says so
 (its conversation stays, so asking again continues it). Any other model gives each slot the whole context's cache, so N slots take N
 times its KV; lower `--max-context` when they do not fit. `--no-kv-pool` (config `"kv-pool": false`) gives every slot of a model
-with a KV pool its own KV for the whole `--max-context` too, fixed at start: no slot waits for room or parks, at N times the KV.
+with a KV pool its own KV for the whole `--max-context` too, fixed at start: no slot waits for room or parks, at N times the KV. It takes
+`--parallel` 2 or more; one slot keeps the pool, which backs only what its conversation reaches.
 
 Each slot keeps two checkpoints (end of the system prompt, last turn), so requests that share a long system prompt read it once.
 
@@ -157,7 +158,7 @@ Basalt refuses settings that would leave the machine without memory, and never s
   for the host memory the engine takes after they read the free RAM (CUDA graphs, the first request), so the free RAM settles
   above the guard, not on it. When some experts stay in the file, the
   tiers also leave the OS file cache they are read through a floor: one prompt chunk's file reads and two layers' share of
-  those experts, at least 4 GiB. Programs left idle beside a small reserve may be swapped out.
+  those experts, at least 4 GiB, and never more than the RAM the experts are short of. Programs left idle beside a small reserve may be swapped out.
 - While serving, the RAM guard holds the reserve: below it, it parks conversations to disk or drops them. A request waits up to 30 s
   for RAM to return. A running request stops with an error only when RAM is critical (under 1 GiB free, or half the reserve when smaller,
   or below the reserve under memory pressure). `--ram-reserve-mib 0` turns the guard off.

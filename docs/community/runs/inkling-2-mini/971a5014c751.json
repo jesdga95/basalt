@@ -1,0 +1,35 @@
+{
+  "submitter": "tselle",
+  "date": "2026-11-30",
+  "commit": "4eb74157a3",
+  "preset": "community-1",
+  "model": "Inkling-2-Mini",
+  "gpus": [
+    {
+      "name": "RTX 5060 Ti",
+      "vram_gib": 16,
+      "power_w": 180,
+      "pcie": "5.0 x8",
+      "h2d_gbps": 28.8
+    }
+  ],
+  "ram_gib": 59,
+  "cpu": "AMD Ryzen 5 9600X, 6 cores",
+  "ram_gbps": 56.6,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 4580.2,
+  "prefill_64k_tps": 3789.8,
+  "decode_tps": 175.5,
+  "decode_conv_tps": 108.7,
+  "decode_struct_tps": 215.3,
+  "decode_prose_tps": 89.6,
+  "accept_conv_pct": 54.8,
+  "accept_struct_pct": 90.0,
+  "accept_prose_pct": 40.7,
+  "draft_len_conv": 2.6,
+  "draft_len_struct": 7.5,
+  "draft_len_prose": 1.9,
+  "engine_args": "--gpu 0 --max-context 63233 --kv int8"
+}

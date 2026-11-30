@@ -21,7 +21,13 @@ constexpr int kHeads = 24;          ///< query heads
 constexpr int kKvHeads = 8;         ///< key/value heads
 constexpr int kHeadDim = 128;
 constexpr int kKvInt8RowBytes = (kHeadDim + 4 + 15) & ~15;   ///< INT8 values and two fp16 scales, zero-padded to 16 bytes
-constexpr int kv_cache_row_bytes(bool fp8, bool int8) { return fp8 ? kHeadDim : int8 ? kKvInt8RowBytes : 2 * kHeadDim; }
+constexpr int kKvNvfp4RowBytes = (kHeadDim / 2 + kHeadDim / 16 + 15) & ~15;   ///< E2M1 codes and eight E4M3 scales, zero-padded to 16 bytes
+#ifdef __CUDACC__
+__host__ __device__
+#endif
+constexpr int kv_cache_row_bytes(bool fp8, bool int8, bool nvfp4 = false) {
+    return nvfp4 ? kKvNvfp4RowBytes : fp8 ? kHeadDim : int8 ? kKvInt8RowBytes : 2 * kHeadDim;
+}
 constexpr int kRel = 16;            ///< relative state per head
 constexpr int kExtent = 1024;       ///< distances the relative bias covers (also the window)
 constexpr int kConv = 4;            ///< short convolution taps
@@ -111,6 +117,7 @@ struct AttnPrep {
     int64_t cap = 0;
     bool fp8 = false;                  ///< unit-scale E4M3 codes (keys are clipped and values normed, so they fit)
     bool int8 = false;                 ///< symmetric INT8 codes with two per-row FP16 scales
+    bool nvfp4 = false;                ///< E2M1 codes with an E4M3 scale per 16 channels; keys (and queries) Hadamard-rotated
     float* q = nullptr;                ///< out: the clipped (and scaled) queries [rows][kHeads][kHeadDim]
     float* r = nullptr;                ///< out: the relative states [rows][kHeads][kRel]
     float* sink = nullptr;             ///< out: [rows][kHeads]
@@ -133,6 +140,7 @@ struct AttnArgs {
     int64_t cap = 0;                   ///< the cache's cells (a ring when window is set)
     bool fp8 = false;
     bool int8 = false;
+    bool nvfp4 = false;
     int window = 0;                    ///< > 0: keys at distance < window only (the cache is then a ring of cap >= window + rows)
     float scale = 0.08838834764831845f;
     const float* gate = nullptr;       ///< set: the output is gated by sigmoid(gate[r * gate_ld + h * kHeadDim + d])
@@ -158,7 +166,11 @@ void attention_decode(const AttnArgs& a, int rows, int64_t max_keys, void* scrat
 /// Initialize the INT8 MMA plans and the INT8 slice count for the current device during model load.
 void attention_decode_int8_init();
 
-enum class Int8MmaPlan { Auto, TwoStageRing, ThreeStageRing, OneStagePingPong, NarrowRing, Direct };
+/// RegisterRing, RegisterPingPong: a window's tiles staged through registers, without and with a second V tile; SharedRing:
+/// the shared raw-copy ring plan a window of its rows takes where no register plan serves (forced plans: parity and bench).
+enum class Int8MmaPlan {
+    Auto, TwoStageRing, ThreeStageRing, OneStagePingPong, NarrowRing, Direct, RegisterRing, RegisterPingPong, SharedRing
+};
 /// Auto: the shard model; Previous: the halving rule the model falls back to.
 enum class Int8MmaShards { Auto, Previous };
 struct Int8MmaPlanInfo {
@@ -168,6 +180,7 @@ struct Int8MmaPlanInfo {
     int shards = 0, blocks = 0, slots = 0;
     int busy = 0;       ///< the blocks that hold a slice of the row at max_keys
     double units = 0.;  ///< that row's modeled time in slice times of one block
+    int prime_span = 0; ///< keys between the tiles consecutive shards copy before the preparation's wait (0: no priming)
 };
 
 /// Parity and microbenchmark entry point. Returns false if a forced MMA plan cannot run on this device. shard_count > 0
@@ -247,6 +260,9 @@ void heat_fold(const int32_t* ids, const int32_t* layer, int visits, int row_str
 /// Requests into L2 the first `bytes` of each of the *n blobs (moe_plan's record of a visit), 32 blocks each keeping one
 /// 128 KiB step in flight: run on a side stream while the glue before the experts runs; reads only.
 void expert_read_ahead(const unsigned long long* blobs, const int32_t* n, uint64_t bytes, void* stream);
+/// Reads [p, p + bytes) once through L2 with `blocks` blocks of 256 threads: a matrix the next kernel reads, while the card
+/// would otherwise wait. Nothing keeps the lines in L2 afterwards. Writes nothing but, at most, the word at `sink`.
+void l2_fill(const void* p, uint64_t bytes, int blocks, uint32_t* sink, void* stream);
 /// Requests into L2 the first `bytes` of the blobs of the distinct experts among ids[0..n) (blobs[e]: expert e's device
 /// address, 0 when it is not on the card: skipped; a guess at a visit's experts), by 16-byte loads over every block: run on a side stream while the attention and the glue
 /// before the experts run. Reads only; `sink` (4 bytes) is written on a 2^-32 chance so the loads are kept.

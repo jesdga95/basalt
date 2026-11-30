@@ -39,11 +39,20 @@ struct Q8xArgs {
     int n;
 };
 
-__device__ __forceinline__ int word_b2(const int8_t* qs, int i) {
-    const auto* p = reinterpret_cast<const uint16_t*>(qs);
-    int v = p[2 * i];
-    v |= p[2 * i + 1] << 16;
-    return v;
+__device__ __forceinline__ void load_q80_pair(const Q80B* __restrict__ b, int kqs, int& v0, int& v1, float& d0) {
+    const uintptr_t p = reinterpret_cast<uintptr_t>(b->qs + 4 * kqs);
+    if ((p & 2u) == 0u) {
+        const uint32_t* wp = reinterpret_cast<const uint32_t*>(p);
+        v0 = (int) wp[0];
+        v1 = (int) wp[1];
+        d0 = __half2float(b->d);
+    } else {
+        const uint32_t* wp = reinterpret_cast<const uint32_t*>(p - 2u);
+        const uint32_t w0 = wp[0], w1 = wp[1], w2 = wp[2];
+        v0 = (int) __byte_perm(w0, w1, 0x5432);
+        v1 = (int) __byte_perm(w1, w2, 0x5432);
+        d0 = (kqs == 0) ? __half2float(__ushort_as_half((unsigned short) (w0 & 0xffffu))) : __half2float(b->d);
+    }
 }
 
 __device__ __forceinline__ float bfly(float x) {
@@ -71,9 +80,7 @@ __global__ void __launch_bounds__(128) q8x_kernel(Q8xArgs a) {
 #pragma unroll
         for (int it = 0; it < IT; ++it) {
             const Q80B* b = w + (size_t) row * bpr + kbx0 + 32 * it;
-            v0[r][it] = word_b2(b->qs, kqs);
-            v1[r][it] = word_b2(b->qs, kqs + 1);
-            d0[r][it] = __half2float(b->d);
+            load_q80_pair(b, kqs, v0[r][it], v1[r][it], d0[r][it]);
         }
     }
     bk::pdl_launch_dependents();

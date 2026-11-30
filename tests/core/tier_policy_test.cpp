@@ -67,6 +67,54 @@ int main() {
             CHECK(n >= 0 && n <= bus_count(p, f) - n);   // the main card's link keeps at least as many
         }
 
+    // adaptive bus/CPU split: at the even share it is exactly bus_count, and the share only walks the split, never
+    // dropping a bus fetch as it grows, keeping every file-backed miss with the CPU and never fetching more than pinned
+    for (int p = 0; p <= 24; ++p)
+        for (int f = 0; f <= 12; ++f) {
+            CHECK(adaptive_bus_count(p, f, kBusShareInit) == bus_count(p, f));
+            CHECK(adaptive_bus_count(p, f, 0.0f) == adaptive_bus_count(p, f, kBusShareMin));   // shares below clamp to the floor
+            CHECK(adaptive_bus_count(p, f, 1.0f) == adaptive_bus_count(p, f, kBusShareMax));   // ... and above to the ceiling
+            int prev = -1;
+            for (int i = 0; i <= 100; ++i) {   // monotone and within bounds across every share
+                const int b = adaptive_bus_count(p, f, 0.01f * (float) i);
+                CHECK(b >= 0 && b <= p);
+                CHECK(p + f - b >= f);   // the CPU always takes every file-backed miss
+                CHECK(b >= prev);
+                prev = b;
+            }
+        }
+    CHECK(adaptive_bus_count(0, 5, kBusShareMax) == 0);   // no pinned miss: no bus fetch
+    CHECK(adaptive_bus_count(1, 0, kBusShareMin) == 0);   // single miss stays on the CPU (matches bus_count)
+    CHECK(adaptive_bus_count(6, 0, kBusShareMin) == 1);   // small-K T=1 window (e.g. deepseek41 K=6) still probes the bus at the floor
+    CHECK(adaptive_bus_count(2, 0, kBusShareMin) == 1);
+    CHECK(adaptive_bus_count(10, 0, kBusShareMin) >= 1);  // the floor share still keeps a pinned miss on the bus
+
+    // one fetch observation nudges one step toward the idle side and the share never leaves the band
+    CHECK(update_bus_share(kBusShareInit, true) == kBusShareInit - kBusShareStep);
+    CHECK(update_bus_share(kBusShareInit, false) == kBusShareInit + kBusShareStep);
+    CHECK(update_bus_share(kBusShareMin, true) == kBusShareMin);
+    CHECK(update_bus_share(kBusShareMax, false) == kBusShareMax);
+    {
+        float down = kBusShareInit;
+        for (int i = 0; i < 1000; ++i) down = update_bus_share(down, true);
+        CHECK(down == kBusShareMin);
+        float up = kBusShareInit;
+        for (int i = 0; i < 1000; ++i) up = update_bus_share(up, false);
+        CHECK(up == kBusShareMax);
+        for (int i = 1; i < 120; ++i) {   // every share with a whole step free on both sides moves exactly one, down when busy, up when idle
+            const float s = kBusShareMin + kBusShareStep * (float) i;
+            if (s - kBusShareStep < kBusShareMin || s + kBusShareStep > kBusShareMax) continue;
+            CHECK(update_bus_share(s, true) == s - kBusShareStep);
+            CHECK(update_bus_share(s, false) == s + kBusShareStep);
+        }
+    }
+
+    // the decode-window regimes: the small windows of at most kBusSmallMaxTokens, and the longer ones
+    CHECK(bus_regime(1) == 0);
+    CHECK(bus_regime(kBusSmallMaxTokens) == 0);
+    CHECK(bus_regime(kBusSmallMaxTokens + 1) == 1);
+    CHECK(bus_regime(8) == 1);
+
     // slots by layer weight: the uniform total, within the bounds, deterministic; no weights or equal ones: uniform
     {
         CHECK(layer_slots(141, {}, 16, 512).empty());
@@ -501,6 +549,54 @@ int main() {
         // admission at k = 2 on a miss stream: the second miss of an expert admits it
         uint16_t u = 0;
         CHECK(!count_use(u, 2) && count_use(u, 2));
+    }
+
+    // split_ram_share: a split card's tier owns only a slice of the model's layers and shares the machine's expert RAM
+    // room proportionally so ram_cap stays invariant with the whole-model tier instead of doubling on every card.
+    {
+        const uint64_t GiB = 1ull << 30;
+        const uint64_t whole = 206 * GiB;
+        // single-card / unset total_layers returns whole_room unchanged
+        CHECK(split_ram_share(whole, 40, 0) == whole);
+        CHECK(split_ram_share(whole, 40, 40) == whole);
+        CHECK(split_ram_share(whole, 40, 20) == whole);
+        CHECK(split_ram_share(whole, 0, 40) == whole);
+        // exact integer proportionality without overflow on large totals
+        CHECK(split_ram_share(whole, 20, 40) == whole / 2);
+        CHECK(split_ram_share(whole, 25, 40) + split_ram_share(whole, 15, 40) == whole);
+        CHECK(split_ram_share((1ull << 62) + 37, 1, 2) == (1ull << 61) + 18);
+
+        // invariance on uniform layers: 40-layer single-card, 20+20 split, and 25+15 split compute identical ram_cap
+        const uint64_t layer_blob = 12 * (1ull << 20);
+        auto cap_of = [&](int n_layers, int total_layers) {
+            const uint64_t one_each = (uint64_t) n_layers * layer_blob;
+            const uint64_t places = split_ram_share(whole, n_layers, total_layers) / one_each;
+            return (int) (places > 0 ? places - 1 : 0);
+        };
+        const int cap_single = cap_of(40, 0);
+        CHECK(cap_of(20, 40) == cap_single);
+        CHECK(cap_of(25, 40) == cap_single);
+        CHECK(cap_of(15, 40) == cap_single);
+
+        // 2x 96 GB + ~256 GB host RAM (whole_room ~206 GiB) on a 40-layer 384-expert UD-Q2_K_XL (81.8 + 96.2 GiB):
+        // each split card keeps its VRAM homes (377 / 324) and pins only the remainder (7 / 60) in RAM instead of
+        // falsely claiming the whole host RAM and pinning all 384/384 experts on both cards.
+        const uint64_t one_c0 = (81800ull << 20) / 384;
+        const uint64_t one_c1 = (96200ull << 20) / 384;
+        const int cap_c0 = (int) (split_ram_share(whole, 20, 40) / one_c0 - 1);
+        const int cap_c1 = (int) (split_ram_share(whole, 20, 40) / one_c1 - 1);
+        const Homes h0 = plan_homes(384, 377, 0, 384, cap_c0);
+        const Homes h1 = plan_homes(384, 324, 0, 384, cap_c1);
+        CHECK(h0.main == 377 && h0.ram == 7 && h0.file == 0);
+        CHECK(h1.main == 324 && h1.ram == 60 && h1.file == 0);
+
+        // 2x 16 GB + 192 GB host RAM (whole_room ~160 GiB) on a ~116 GiB model (36 main slots):
+        // RAM still leaves >= left + homed headroom per slice, so copies-only (and long-prompt lend_all) is preserved.
+        const uint64_t small_whole = 160 * GiB;
+        const uint64_t one_small = (58000ull << 20) / 384;
+        const int cap_small = (int) (split_ram_share(small_whole, 20, 40) / one_small - 1);
+        const Homes hs = plan_homes(384, 36, 0, 384, cap_small);
+        CHECK(hs.main == 0 && hs.ram == 384 && hs.file == 0);
     }
 
     if (g_fail) return 1;
