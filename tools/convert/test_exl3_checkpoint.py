@@ -135,6 +135,15 @@ class NgramTableTest(unittest.TestCase):
             with self.assertRaises(S.ConvertError):
                 E.NgramTable(p, {**NG_KV, "m.ple.head_vocab_sizes": NG_VOCAB[::-1]}, NG_ROWS)
 
+    def test_padding_rows_past_the_heads_are_kept_and_too_few_rows_are_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / E.NGRAM_FILE
+            make_ngram(p, shard_rows=(12, 12, 10))   # 3 rows past the heads' 31, as a real table pads its end
+            self.assertEqual(E.NgramTable(p, NG_KV, NG_ROWS + 3).rows, NG_ROWS + 3)
+            make_ngram(p, shard_rows=(12, 12, 5))
+            with self.assertRaises(S.ConvertError):
+                E.NgramTable(p, NG_KV, NG_ROWS - 2)
+
 
 class DenseJobTest(unittest.TestCase):
     def test_rows_are_the_weight_as_q8_0_or_q6_k(self):

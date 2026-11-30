@@ -177,7 +177,8 @@ class NgramTable:
                 raise S.ConvertError(f"{self.path}: shard {i} is not int16 rows of {words} that follow shard {i - 1}")
             end = b
             self.rows += v["shape"][0]
-        if self.rows != rows or self.rows != sum(pairs["head_vocab_sizes"]):
+        # the table may end in padding rows past the last head's vocabulary, as BASE's does
+        if self.rows != rows or self.rows < sum(pairs["head_vocab_sizes"]):
             raise S.ConvertError(f"{self.path}: {self.rows} rows, the pack's table has {rows} and the heads' vocabularies "
                                  f"add up to {sum(pairs['head_vocab_sizes'])}")
         self.offset = base + shards[0]["data_offsets"][0]
