@@ -866,6 +866,12 @@ if(BUILD_TESTING)
   set_tests_properties(file_expert_source_test PROPERTIES TIMEOUT 60)
   endif()
 
+  add_executable(peer_reassign_test tests/core/peer_reassign_test.cpp)
+  target_link_libraries(peer_reassign_test PRIVATE tiers)
+  basalt_embed_manifest(peer_reassign_test)
+  basalt_gpu_test(NAME peer_reassign_test COMMAND peer_reassign_test)
+  set_tests_properties(peer_reassign_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+
   add_executable(host_registration_test tests/core/host_registration_test.cpp)
   target_link_libraries(host_registration_test PRIVATE tiers)
   basalt_embed_manifest(host_registration_test)
@@ -1698,6 +1704,16 @@ add_executable(kv_hybrid_parity tests/models/qwen4exp/kernels/kv_hybrid_parity.c
 target_include_directories(kv_hybrid_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(kv_hybrid_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME kv_hybrid_parity COMMAND kv_hybrid_parity)
+# the dense stack's K8V5 cache: prepare writes, decode/prompt readers and the output un-rotation (GPU, synthetic).
+add_executable(dense_kv_k8v5_parity tests/kernels/dense_kv_k8v5_parity.cpp)
+target_include_directories(dense_kv_k8v5_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(dense_kv_k8v5_parity PRIVATE kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME dense_kv_k8v5_parity COMMAND dense_kv_k8v5_parity)
+# the K8V5 KV (rotated Q8_0 K + rotated Q5_1 V) vs host references (GPU, synthetic, no model).
+add_executable(kv_k8v5_parity tests/models/qwen4exp/kernels/kv_k8v5_parity.cpp)
+target_include_directories(kv_k8v5_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(kv_k8v5_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME kv_k8v5_parity COMMAND kv_k8v5_parity)
 # Q4_0 KV with Walsh-Hadamard rotation vs a host reference (GPU, synthetic, no model).
 add_executable(kv_q4_parity tests/models/qwen4exp/kernels/kv_q4_parity.cpp)
 target_include_directories(kv_q4_parity PRIVATE ${_gpu_include_directories})
@@ -1766,6 +1782,13 @@ foreach(_t cpu_test compiler_test region_test process_pipe_test system_test file
   basalt_cpu_test(NAME platform_${_t} COMMAND platform_${_t})
   set_tests_properties(platform_${_t} PROPERTIES TIMEOUT 120)
 endforeach()
+
+if(Python3_Interpreter_FOUND)
+  basalt_cpu_test(NAME platform_exec_interrupt_test
+                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/platform/exec_interrupt_test.py
+                          $<TARGET_FILE:platform_process_pipe_test>)
+  set_tests_properties(platform_exec_interrupt_test PROPERTIES TIMEOUT 30)
+endif()
 
 # the engine's load lines condensed for basalt-bench: lines, throttling, terminal mode (CPU only)
 add_executable(load_summary_test tests/program/load_summary_test.cpp)

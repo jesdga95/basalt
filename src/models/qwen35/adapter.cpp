@@ -99,6 +99,7 @@ dense::Options run_options(const GgufFile& gg, int64_t max_context, int sessions
     o.vision = vision;
     o.kv_int8 = kv == "int8" || kv == "nvfp4";
     o.kv_fp4 = kv == "nvfp4";
+    o.kv_k8v5 = kv == "k8v5";
     o.kv_resident = kv_resident;
     o.arch = is_moe(gg) ? "qwen35moe" : "qwen35";
     return o;
@@ -399,9 +400,10 @@ private:
         opt_ = &o;
         bd_ = &bd;
         req_ = &req;
-        if (o.kv_fp4) {   // neither the layer cut nor the stage copies NVFP4 cells between the cards
-            err = std::string("gpu-mode ") + (req.gpus.mode == program::GpuMode::Split ? "split" : "peer") +
-                  ": --kv nvfp4 keeps every cell on the main card, and the stage and the layer cut move fp16 and int8 cells; "
+        if (o.kv_fp4 || o.kv_k8v5) {   // neither the layer cut nor the stage copies quantized cells between the cards
+            err = std::string("gpu-mode ") + (req.gpus.mode == program::GpuMode::Split ? "split" : "peer") + ": --kv " +
+                  (o.kv_fp4 ? "nvfp4" : "k8v5") +
+                  " keeps every cell on the main card, and the stage and the layer cut move fp16 and int8 cells; "
                   "use one card (gpu 0) or --kv int8";
             return false;
         }
@@ -846,12 +848,12 @@ public:
     }
 
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
-        if (!o.kv.empty() && o.kv != "fp16" && o.kv != "int8" && o.kv != "nvfp4") {
-            basalt::log::error("basalt qwen35", "--kv %s: fp16 (the default), int8 or nvfp4", o.kv.c_str());
+        if (!o.kv.empty() && o.kv != "fp16" && o.kv != "int8" && o.kv != "nvfp4" && o.kv != "k8v5") {
+            basalt::log::error("basalt qwen35", "--kv %s: fp16 (the default), int8, nvfp4 or k8v5", o.kv.c_str());
             return 2;
         }
-        if (o.kv == "nvfp4" && o.kv_resident > 0) {
-            basalt::log::error("basalt qwen35", "--kv nvfp4 keeps every cell on the card: leave --kv-resident off");
+        if ((o.kv == "nvfp4" || o.kv == "k8v5") && o.kv_resident > 0) {
+            basalt::log::error("basalt qwen35", "--kv %s keeps every cell on the card: leave --kv-resident off", o.kv.c_str());
             return 2;
         }
         if (const auto code = model::check_rope_flags(o.rope, "basalt qwen35")) return code;

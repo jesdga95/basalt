@@ -43,6 +43,7 @@ int64_t first_scored_pos(const Reference& ref, int64_t conv_idx, RoleFilter role
 struct ParsedRow {
     int64_t pos = 0;
     int32_t target = 0;
+    float lp_target = 0.0f;
     int32_t top1_id = 0;
     float min_lp = 0.0f;
     std::vector<std::pair<int32_t, float>> entries;   // sorted by token id for binary search
