@@ -44,6 +44,7 @@ directory, stop the start too.
 A request's `model` is the alias or the file's name on every API. Any other name is a 404, and so is no name at all while several
 models are configured. With one model configured, a request may leave `model` out or send it as null and that model answers.
 `/v1/models` shows `loaded`, `loading`, `unloaded` or `failed`.
+Each `/v1/models` row also says what its model file is: `family` (from the model's dialect in `serve/models/`) and `meta.architecture` (the file's `general.architecture`).
 
 Clients wait through a swap; they do not get a 503 for it. A streamed response sends keep-alive comments every 10 s while it waits.
 
