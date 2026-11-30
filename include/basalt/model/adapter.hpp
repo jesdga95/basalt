@@ -173,6 +173,9 @@ public:
     /// decode_batch_stage0 runs on card 0 (main thread) while decode_batch_stage1 of an earlier microbatch runs
     /// concurrently on card 1 (worker thread). Default false: standard serial decode_batch.
     virtual bool split_pipeline_capable() const { return false; }
+    /// True when the drafter lives on card 1 (head card) rather than card 0,
+    /// so draft_batch runs while card 1 is idle before launching the next microbatch's stage 1.
+    virtual bool split_pipeline_draft_on_stage1() const { return false; }
     /// Stage 0 of a 2-card split-pipelined batch (card 0: reserve, stage, layers [0, cut), hand-off out) over n >= 1
     /// distinct sessions of this model (this one first).
     virtual Result decode_batch_stage0(ModelSession* const* sessions, const DecodeRequest* reqs, int n) {
