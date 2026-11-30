@@ -51,7 +51,8 @@ model).
 Configure with `-DBUILD_TESTING=ON`, build, and run `ctest --test-dir build`.
 
 - Kernel parity tests need the GPU. `expert_parity` and `pool_test` use a synthetic fixture; `--file experts.bin` checks real blobs.
-- Server tests: `python -m unittest discover -s serve/tests -t .` after `pip install -r requirements-test.txt`.
+- Python tests: from the repository root, run `python -m pip install -r requirements-test.txt`, then `python -m pytest -n auto -q -rs`.
+  This runs the server, tool, converter and migration tests. CTest runs drivers that take a native executable as an argument.
 - Tokenizer parity: register `tokenizer_parity` with `-DBASALT_TOKENIZER_DIR=<a pack's tokenizer/ directory>`.
 
 `basalt-bench` reads its prompts from `data/bench` (run from the repository root, or pass `--fixtures DIR`).
