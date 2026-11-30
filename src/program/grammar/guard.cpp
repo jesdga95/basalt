@@ -245,7 +245,7 @@ void Guard::mask_bias(const std::vector<float>& user_bias, bool use_cache, std::
     } else if (blocks_ && thinking_) {
         mask_.assign(n, (uint8_t) 1);
         for (int32_t e : pv_.vocab->end_ids())
-            if (is_end(e)) mask_[(size_t) e] = 0;
+            if (is_end(e) && e >= 0 && (size_t) e < n) mask_[(size_t) e] = 0;
     } else if (blocks_ && phase_ == Phase::between) {
         mask_.assign(n, (uint8_t) 0);
         allow(pv_.block_header);
@@ -303,8 +303,15 @@ Redraw Guard::redraw(const std::vector<float>& user_bias, const DrawFn& draw, co
     if (!logits(lg) || lg.size() != bias.size()) return done(Redraw::failed);
     std::vector<uint32_t> cand;
     for (size_t i = 0; i < bias.size(); ++i) {
+        if (!(bias[i] > -INFINITY)) continue;
         lg[i] += bias[i];
-        if (lg[i] > -INFINITY && lg[i] < INFINITY) cand.push_back((uint32_t) i);   // not -inf, not nan
+        if (lg[i] > -INFINITY) cand.push_back((uint32_t) i);   // finite or +inf (not -inf, not nan)
+    }
+    if (cand.empty()) {
+        basalt::log::error("basalt grammar", "every allowed token has a non-finite logit (%s); the reply ends",
+                           describe().c_str());
+        on_ = false;
+        return done(Redraw::dead);
     }
     const size_t k = std::min<size_t>(cand.size(), 8);
     std::partial_sort(cand.begin(), cand.begin() + (std::ptrdiff_t) k, cand.end(),

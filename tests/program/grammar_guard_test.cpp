@@ -203,6 +203,25 @@ int main() {
         CHECK(k.redraw({}, d4.draw(), d4.read(), tok) == Redraw::drawn && tok == 6);
         CHECK(d4.masks[0][0] == 0.0f && d4.masks[0][6] == 0.0f && d4.masks[0][7] == 0.0f && std::isinf(d4.masks[0][10]));
     }
+    {   // out-of-range end_ids (negative and >= n_vocab) must not write out of bounds in mask_bias()
+        ReplyForm rf;
+        rf.header = "<|message_model|>";
+        rf.think_open = "<|content_thinking|>";
+        rf.think_close = "<|end_message|>";
+        rf.answer_open = "<|content_text|>";
+        set_reply_form(rf);
+        PackVocab bv_oob;
+        CHECK(vocab_from_pack(kBlockVocab, kBlockTypes, 12, {-5, 9, 999}, bv_oob, err));
+        set_reply_form(ReplyForm());
+        Guard g(bv_oob);
+        CHECK(g.begin(jo, nullptr, 0, err));
+        const int32_t cut[] = {5, 6, 10, 9};   // turn's end during thinking triggers blocks_ && thinking_ mask_bias
+        CHECK(g.scan(cut, 4, 0) == 3);
+        Draws d{{10}, {}, {}};
+        int32_t tok = -1;
+        CHECK(g.redraw({}, d.draw(), d.read(), tok) == Redraw::drawn && tok == 10);
+        CHECK(d.masks[0].size() == 12 && std::isinf(d.masks[0][9]) && d.masks[0][10] == 0.0f);
+    }
     {   // "think": false: no thinking block; the header takes the answer
         const PackVocab bv = load_blocks();
         Guard g(bv);
@@ -347,6 +366,38 @@ int main() {
         int32_t tok = -7;
         CHECK(g.redraw(user, d.draw(), d.read(), tok) == Redraw::dead && tok == -7);
         CHECK(d.masks.empty() && !g.on());
+    }
+    {   // fallback picks +INFINITY allowed logits and distinguishes all-non-finite logits from empty mask
+        Guard g(pv);
+        CHECK(g.begin(jo, nullptr, 0, err));
+        const int32_t bad[] = {12};
+        CHECK(g.scan(bad, 1, 0) == 0);
+        std::vector<float> lg(pv.vocab->size(), 0.0f);
+        lg[12] = INFINITY;    // disallowed token with +inf must NOT be chosen
+        lg[0] = INFINITY;     // allowed `{` with +inf MUST be chosen
+        Draws d{{12}, {}, lg};
+        int32_t tok = -1;
+        CHECK(g.redraw({}, d.draw(), d.read(), tok) == Redraw::fallback && tok == 0 && g.on());
+
+        // All allowed logits non-finite (NaN / -inf): returns Redraw::dead cleanly without crashing or picking disallowed
+        Guard h(pv);
+        CHECK(h.begin(jo, nullptr, 0, err));
+        CHECK(h.scan(bad, 1, 0) == 0);
+        std::vector<float> bad_lg(pv.vocab->size(), 1.0f);
+        bad_lg[0] = NAN;
+        Draws d2{{12}, {}, bad_lg};
+        int32_t tok2 = -9;
+        CHECK(h.redraw({}, d2.draw(), d2.read(), tok2) == Redraw::dead && tok2 == -9 && !h.on());
+
+        // NaN in user_bias on the only allowed token rules it out immediately before draw()
+        Guard u(pv);
+        CHECK(u.begin(jo, nullptr, 0, err));
+        CHECK(u.scan(bad, 1, 0) == 0);
+        std::vector<float> nan_bias(pv.vocab->size(), 0.0f);
+        nan_bias[0] = NAN;
+        Draws d3{{12}, {}, std::vector<float>(pv.vocab->size(), 0.0f)};
+        int32_t tok3 = -11;
+        CHECK(u.redraw(nan_bias, d3.draw(), d3.read(), tok3) == Redraw::dead && tok3 == -11 && d3.masks.empty() && !u.on());
     }
     {   // a failed draw or logits read is a failure, not a verdict on the grammar
         Guard g(pv);
