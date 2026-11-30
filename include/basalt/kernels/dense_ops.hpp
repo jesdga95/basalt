@@ -31,6 +31,9 @@ void swiglu_scaled(const float* g, const float* u, const float* sg, const float*
 /// y[t][n] = x[t] . w[n]  for BF16 rows w [N][K]: the small BF16 projections of a prompt chunk. Few outputs over a long K
 /// run as 8-output tiles a warp (the same bits); `tiles` false keeps the one-warp form (the parity's reference).
 void bf16_rows_dot(const float* x, const uint16_t* w, float* y, int64_t T, int64_t N, int64_t K, void* stream, bool tiles = true);
+/// out[i] = the value of q8_1 activation i (32 values a block, fp16 scale): lets a kernel that wants fp32 activations
+/// multiply exactly the values the q8_1 path would have used.
+void dequant_q8_1_rows(const void* xq, float* out, int64_t n, void* stream);
 /// y[t][n] = x[t] . w[n]  for fp32 rows w [N][K] (a router's gate over a prompt chunk), in fp32, each output summed in k order
 /// (K a multiple of 16).
 void f32_rows_dot(const float* x, const float* w, float* y, int64_t T, int64_t N, int64_t K, void* stream);

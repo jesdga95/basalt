@@ -21,6 +21,8 @@
 #include "basalt/core/kv_pool.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/vmm.hpp"
+#include "basalt/kernels/bf16_gemv.hpp"
+#include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
@@ -93,6 +95,7 @@ struct Scratch {
     float *q_ = nullptr, *r_ = nullptr, *sink_ = nullptr, *o_ = nullptr, *resid_ = nullptr, *fin_ = nullptr;
     void* att_scr_ = nullptr;
     void* xq_[3] = {};                       // the products' q8_1 inputs of the hidden width
+    float* deq_[3] = {};                     // the same inputs dequantized to fp32, for a BF16 trunk's projections
     void* xh_ = nullptr;                     // the MLP input as the experts' activation rows
     void* xo_ = nullptr;                     // the output projection's
     float *rlog_ = nullptr, *rw_ = nullptr;
@@ -199,6 +202,7 @@ struct Shared {
         x.o_ = f(R * E); x.resid_ = f(R * E); x.fin_ = f(R * E);
         x.att_scr_ = alloc(attention_decode_scratch(max_rows, std::max<int64_t>(ctx, g.window)));
         for (void*& q : x.xq_) q = alloc(bk::native_q8_1_bytes((int) E, max_rows));
+        for (float*& d : x.deq_) d = f(R * E);
         x.xh_ = alloc((size_t) R * E * 2);
         x.xo_ = alloc(bk::native_q8_1_bytes(kOutRows, max_rows));
         x.rlog_ = f(R * g.n_expert); x.rw_ = f(R * g.n_used); x.ids_ = (int32_t*) alloc((size_t) R * g.n_used * 4);
@@ -1505,8 +1509,17 @@ private:
         }
         // the projections: one product over every row of the fused matrix when the three inputs are one
         AttnPrep ap;
+        // A BF16 trunk: the rows are multiplied as they are, against the same q8_1 activations the Q8_0 paths multiply
+        // (dequantized, so the only difference left is the weight's precision).
+        const bool bf16_trunk = w.proj_bf16 != nullptr;
+        const auto bf16_part = [&](int s, const uint16_t* wb, float* y, int n_out) {
+            bk::dequant_q8_1_rows(x.xq_[s], x.deq_[s], (int64_t) rows * E, k.stream);
+            if (rows <= 8) bk::bf16_gemv_fp32_mmvf_multi(x.deq_[s], E, wb, y, n_out, E, n_out, rows, k.stream);
+            else bk::bf16_rows_dot(x.deq_[s], wb, y, rows, n_out, E, k.stream);
+        };
         if (!full && !msgs) {
-            bk::native_q8_planes_mmvq(w.proj, x.xq_[0], x.y_, E, kProj, rows, k.stream);
+            if (bf16_trunk) bf16_part(0, w.proj_bf16, x.y_, kProj);
+            else bk::native_q8_planes_mmvq(w.proj, x.xq_[0], x.y_, E, kProj, rows, k.stream);
             ap.yq = x.y_;
             ap.yk = x.y_ + kProjQ;
             ap.yv = x.y_ + kProjQ + kProjKV;
@@ -1514,14 +1527,20 @@ private:
         } else {
             float* yk = x.y_ + (size_t) rows * kProjQ;
             float* yv = yk + (size_t) rows * kProjKV;
-            // the three products in one launch, each row range with its own input (the same bits as three calls)
-            bk::Q80Segments sg;
-            sg.n = 3;
-            sg.row0[0] = 0, sg.row0[1] = kRowK, sg.row0[2] = kRowV;
-            sg.n_out[0] = kProjQ, sg.n_out[1] = sg.n_out[2] = kProjKV;
-            sg.x[0] = x.xq_[0], sg.x[1] = x.xq_[1], sg.x[2] = x.xq_[2];
-            sg.y[0] = x.y_, sg.y[1] = yk, sg.y[2] = yv;
-            bk::native_q8_planes_mmvq_segments(w.proj, kProj, sg, E, rows, k.stream);
+            if (bf16_trunk) {
+                bf16_part(0, w.proj_bf16, x.y_, kProjQ);
+                bf16_part(1, w.proj_bf16 + (size_t) kRowK * E, yk, kProjKV);
+                bf16_part(2, w.proj_bf16 + (size_t) kRowV * E, yv, kProjKV);
+            } else {
+                // the three products in one launch, each row range with its own input (the same bits as three calls)
+                bk::Q80Segments sg;
+                sg.n = 3;
+                sg.row0[0] = 0, sg.row0[1] = kRowK, sg.row0[2] = kRowV;
+                sg.n_out[0] = kProjQ, sg.n_out[1] = sg.n_out[2] = kProjKV;
+                sg.x[0] = x.xq_[0], sg.x[1] = x.xq_[1], sg.x[2] = x.xq_[2];
+                sg.y[0] = x.y_, sg.y[1] = yk, sg.y[2] = yv;
+                bk::native_q8_planes_mmvq_segments(w.proj, kProj, sg, E, rows, k.stream);
+            }
             ap.yq = x.y_;
             ap.yk = yk;
             ap.yv = yv;
