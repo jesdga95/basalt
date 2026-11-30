@@ -355,6 +355,12 @@ __global__ void __launch_bounds__(kDsaTopkThreads) dsa_indexer_select_cached_ker
     const int swa_n = seq_len < win_size ? seq_len : win_size;
     const int keep_k = older_n < top_k ? older_n : top_k;
 
+    if (keep_k <= 0) {
+        for (int i = tid; i < width; i += kDsaTopkThreads) {
+            dst[i] = (i < swa_n) ? (seq_len - swa_n + i) : -1;
+        }
+        return;
+    }
     if (older_n <= top_k) {
         for (int i = tid; i < width; i += kDsaTopkThreads) {
             dst[i] = (i < seq_len) ? i : -1;

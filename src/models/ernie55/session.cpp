@@ -158,6 +158,7 @@ struct PromptFileReader {
     std::condition_variable cv_work, cv_done;
     bool stop = false;
     uint64_t gen = 0;
+    int active_workers = 0;
 
     int fd = -1;
     uint64_t base_off = 0;
@@ -167,7 +168,6 @@ struct PromptFileReader {
     Job jobs[kStageExperts]{};
     int n_jobs = 0;
     std::atomic<int> next_job{0};
-    std::atomic<int> done_jobs{0};
     std::atomic<int> fail_e{-1};
 
     void ensure_started() {
@@ -177,24 +177,26 @@ struct PromptFileReader {
             workers.emplace_back([this]() {
                 uint64_t my_gen = 0;
                 for (;;) {
+                    int local_n = 0;
                     {
                         std::unique_lock<std::mutex> lk(mu);
                         cv_work.wait(lk, [&]() { return stop || gen != my_gen; });
                         if (stop) return;
                         my_gen = gen;
+                        local_n = n_jobs;
                     }
                     for (;;) {
                         const int idx = next_job.fetch_add(1, std::memory_order_relaxed);
-                        if (idx >= n_jobs) break;
+                        if (idx >= local_n) break;
                         const Job j = jobs[idx];
                         const uint64_t off = base_off + (uint64_t) j.e * (uint64_t) blob_bytes;
                         if (!platform::pread_all(fd, dst_base + (size_t) j.q * stride, blob_bytes, off)) {
                             fail_e.store(j.e, std::memory_order_relaxed);
                         }
-                        if (done_jobs.fetch_add(1, std::memory_order_acq_rel) + 1 == n_jobs) {
-                            std::lock_guard<std::mutex> lk(mu);
-                            cv_done.notify_one();
-                        }
+                    }
+                    {
+                        std::lock_guard<std::mutex> lk(mu);
+                        if (--active_workers == 0) cv_done.notify_one();
                     }
                 }
             });
@@ -203,9 +205,11 @@ struct PromptFileReader {
 
     void start(int fd_, uint64_t base_off_, size_t blob_bytes_, size_t stride_, uint8_t* dst_,
                const Job* job_list, int count) {
+        if (count <= 0) return;
         ensure_started();
         {
-            std::lock_guard<std::mutex> lk(mu);
+            std::unique_lock<std::mutex> lk(mu);
+            cv_done.wait(lk, [&]() { return active_workers == 0; });
             fd = fd_;
             base_off = base_off_;
             blob_bytes = blob_bytes_;
@@ -214,21 +218,22 @@ struct PromptFileReader {
             n_jobs = count;
             for (int i = 0; i < count; ++i) jobs[i] = job_list[i];
             next_job.store(0, std::memory_order_relaxed);
-            done_jobs.store(0, std::memory_order_relaxed);
             fail_e.store(-1, std::memory_order_relaxed);
+            active_workers = kWorkers;
             ++gen;
         }
         cv_work.notify_all();
     }
 
     bool wait(std::string& err) {
-        if (n_jobs == 0) return true;
+        int fe = -1;
         {
             std::unique_lock<std::mutex> lk(mu);
-            cv_done.wait(lk, [&]() { return done_jobs.load(std::memory_order_acquire) >= n_jobs; });
+            cv_done.wait(lk, [&]() { return active_workers == 0; });
+            if (n_jobs == 0) return true;
+            fe = fail_e.load(std::memory_order_relaxed);
+            n_jobs = 0;
         }
-        const int fe = fail_e.load(std::memory_order_relaxed);
-        n_jobs = 0;
         if (fe >= 0) {
             err = "ernie55: cannot read expert " + std::to_string(fe) + " from the pack";
             return false;
@@ -239,7 +244,8 @@ struct PromptFileReader {
     void shutdown() {
         if (workers.empty()) return;
         {
-            std::lock_guard<std::mutex> lk(mu);
+            std::unique_lock<std::mutex> lk(mu);
+            cv_done.wait(lk, [&]() { return active_workers == 0; });
             stop = true;
         }
         cv_work.notify_all();
@@ -2528,6 +2534,18 @@ private:
         // (and 8-thread parallel file prefetch overlapped with PCIe H2D + GPU MMQ when spilled experts exist).
         const uint64_t layer_file_off = m_.pack().experts_range.offset + el.offset;
         bool bounce_busy[2] = {false, false};
+        struct BounceDrain {
+            PromptFileReader& reader;
+            PromptBufs& bufs;
+            bool (&busy)[2];
+            ~BounceDrain() {
+                std::string ign;
+                (void) reader.wait(ign);
+                for (int s = 0; s < 2; ++s) {
+                    if (busy[s] && bufs.stage[s].copied) (void) cudaEventSynchronize(bufs.stage[s].copied);
+                }
+            }
+        } bounce_drain{file_reader_, big_, bounce_busy};
         auto collect_file_jobs = [&](const LaunchPlan& lp, PromptFileReader::Job out_jobs[kStageExperts]) -> int {
             int nf = 0;
             for (int q = 0; q < lp.nb; ++q) {
@@ -2632,8 +2650,10 @@ private:
             if (li + 1 < plans.size() && !start_file_prefetch(nxt, plans[li + 1])) return false;
         }
         for (int s = 0; s < 2; ++s) {
-            if (bounce_busy[s] && !ck(cudaEventSynchronize(big_.stage[s].copied), "file bounce drain", err))
-                return false;
+            if (bounce_busy[s]) {
+                bounce_busy[s] = false;
+                if (!ck(cudaEventSynchronize(big_.stage[s].copied), "file bounce drain", err)) return false;
+            }
         }
 
         const double tw0 = now_ms();
@@ -2654,11 +2674,12 @@ private:
         return true;
     }
 
-    // Lazily allocates double-buffered pinned host staging for spilled prompt experts.
+    // Lazily allocates double-buffered portable pinned host staging for spilled prompt experts.
     bool ensure_file_bounce(std::string& err) {
         for (int i = 0; i < 2; ++i) {
             if (!file_bounce_[i] &&
-                !ck(cudaMallocHost((void**) &file_bounce_[i], (size_t) kStageExperts * stride_), "file bounce", err))
+                !ck(cudaHostAlloc((void**) &file_bounce_[i], (size_t) kStageExperts * stride_, cudaHostAllocPortable),
+                    "file bounce", err))
                 return false;
         }
         return true;
