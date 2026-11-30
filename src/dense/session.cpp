@@ -104,16 +104,22 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
         kernels::KvInt8 q8;
         st.far_kv.emplace_back();
         if (n_far > 0) far_view(st.far_kv.back());
-        if (m.o.kv_int8) {
+        if (m.o.kv_quantized()) {
             const bool f4 = m.o.kv_fp4;
             q8.fp4 = f4;
-            q8.k = st.arena.take<int8_t>(kernels::kv_code_bytes(n_near, f4));
-            q8.v = st.arena.take<int8_t>(kernels::kv_code_bytes(n_near, f4));
-            q8.ks = st.arena.take<uint16_t>(kernels::kv_scale_bytes(n_near, f4) / 2);
-            q8.vs = st.arena.take<uint16_t>(kernels::kv_scale_bytes(n_near, f4) / 2);
+            q8.k8v5 = m.o.kv_k8v5;
+            if (m.o.kv_k8v5) {
+                q8.k = st.arena.take<int8_t>(kernels::kv8_key_bytes(n_near));
+                q8.v = st.arena.take<int8_t>(kernels::kv8_value_bytes(n_near));
+            } else {
+                q8.k = st.arena.take<int8_t>(kernels::kv_code_bytes(n_near, f4));
+                q8.v = st.arena.take<int8_t>(kernels::kv_code_bytes(n_near, f4));
+                q8.ks = st.arena.take<uint16_t>(kernels::kv_scale_bytes(n_near, f4) / 2);
+                q8.vs = st.arena.take<uint16_t>(kernels::kv_scale_bytes(n_near, f4) / 2);
+            }
             st.kc.push_back(nullptr);
             st.vc.push_back(nullptr);
-            if (!q8.vs) {
+            if (!q8.v) {
                 err = m.o.arch + ": the KV cache does not fit the session's arena";
                 return false;
             }
@@ -159,7 +165,7 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
         st.picks = st.arena.take<int32_t>(kWindow);
     }
     st.n_keep = st.arena.take<int32_t>(4);
-    if (!st.n_keep || (ng && !st.gdn) || (!st.kc.empty() && !m.o.kv_int8 && !st.vc.back())) {
+    if (!st.n_keep || (ng && !st.gdn) || (!st.kc.empty() && !m.o.kv_quantized() && !st.vc.back())) {
         err = m.o.arch + ": a session's buffers do not fit its arena";
         return false;
     }
@@ -687,11 +693,18 @@ public:
     // a layer's cells: fp16 K and V (format 1), or int8 codes with fp16 scales per 64 values (format 2); the MTP
     // drafter's own layer is fp16 and comes last
     size_t row_bytes(bool int8) const { return (size_t) g_.n_kv * g_.head_dim * (int8 ? 1 : 2); }
-    // a quantized cache's code bytes per position, and how many code bytes one scale byte covers (int8: 32, NVFP4: 8)
-    size_t q_row() const { return kernels::kv_code_bytes((size_t) g_.n_kv * g_.head_dim, m_.o.kv_fp4); }
+    // a quantized cache's K bytes per position, and how many code bytes one scale byte covers (int8: 32, NVFP4: 8)
+    size_t q_row() const {
+        const size_t values = (size_t) g_.n_kv * g_.head_dim;
+        return m_.o.kv_k8v5 ? kernels::kv8_key_bytes(values) : kernels::kv_code_bytes(values, m_.o.kv_fp4);
+    }
+    // K8V5's V blocks are not the same size as its K blocks; every other format's V row matches its K row
+    size_t v_row() const {
+        return m_.o.kv_k8v5 ? kernels::kv8_value_bytes((size_t) g_.n_kv * g_.head_dim) : q_row();
+    }
     size_t q_per_scale() const { return m_.o.kv_fp4 ? 8 : 32; }
-    // the format a parked conversation's layer records: fp16 1, int8 2, NVFP4 3
-    int q_format() const { return m_.o.kv_fp4 ? 3 : 2; }
+    // the format a parked conversation's layer records: fp16 1, int8 2, NVFP4 3, K8V5 4
+    int q_format() const { return m_.o.kv_k8v5 ? 4 : m_.o.kv_fp4 ? 3 : 2; }
     // the conversation's attention layers: the main card's, then the second card's (a layer split); kv_state maps i to its
     // card's state and its index there
     size_t kv_layers() const {
@@ -708,7 +721,9 @@ public:
         return *s;
     }
     size_t cells_bytes(int64_t positions) const override {
-        const size_t main = m_.o.kv_int8 ? 2 * (q_row() + q_row() / q_per_scale()) : 2 * row_bytes(false);
+        const size_t main = m_.o.kv_k8v5 ? q_row() + v_row()
+                          : m_.o.kv_int8 ? 2 * (q_row() + q_row() / q_per_scale())
+                                         : 2 * row_bytes(false);
         return (size_t) positions * (kv_layers() * main + (drafter_ ? 2 * row_bytes(false) : 0));
     }
 
@@ -730,22 +745,27 @@ public:
             size_t j = i;
             const SessionState& ls = mtp ? st_ : kv_state(j);
             const core::OnDevice on(ls.dev);
-            const bool int8 = !mtp && m_.o.kv_int8;
+            const bool quant = !mtp && m_.o.kv_quantized();
+            const bool k5 = !mtp && m_.o.kv_k8v5;
             core::ConversationKv k;
-            k.format = int8 ? q_format() : 1;
+            k.format = quant ? (k5 ? 4 : q_format()) : 1;
             k.cells = positions;
             k.heads = g_.n_kv;
             k.head_dim = g_.head_dim;
             k.page_size = 1;
-            const size_t rows = (size_t) positions * (int8 ? q_row() : row_bytes(false));
+            const size_t rows = (size_t) positions * (quant ? q_row() : row_bytes(false));
+            const size_t vrows = (size_t) positions * (quant ? v_row() : row_bytes(false));
+            const size_t row_one = quant ? q_row() : row_bytes(false);
             const kernels::KvFar f = mtp ? kernels::KvFar{} : ls.far_kv[j];
-            const size_t split = (size_t) std::min<int64_t>(f.at, positions) * (int8 ? q_row() : row_bytes(false));
+            const size_t split = (size_t) std::min<int64_t>(f.at, positions) * row_one;
+            const size_t vsplit = (size_t) std::min<int64_t>(f.at, positions) * (quant ? v_row() : row_bytes(false));
             bool ok;
-            if (int8) {
+            if (quant) {
                 const kernels::KvInt8& q = ls.kq[j];
-                ok = down(q.k, f.q8.k, split, k.k, rows) && down(q.v, f.q8.v, split, k.v, rows) &&
-                     down(q.ks, f.q8.ks, split / q_per_scale(), k.k_scale, rows / q_per_scale()) &&
-                     down(q.vs, f.q8.vs, split / q_per_scale(), k.v_scale, rows / q_per_scale());
+                ok = down(q.k, f.q8.k, split, k.k, rows) && down(q.v, f.q8.v, vsplit, k.v, vrows);
+                if (ok && !k5)
+                    ok = down(q.ks, f.q8.ks, split / q_per_scale(), k.k_scale, rows / q_per_scale()) &&
+                         down(q.vs, f.q8.vs, split / q_per_scale(), k.v_scale, rows / q_per_scale());
             } else {
                 ok = down(mtp ? st_.mtp_kc : ls.kc[j], f.k, split, k.k, rows) && down(mtp ? st_.mtp_vc : ls.vc[j], f.v, split, k.v, rows);
             }
@@ -771,19 +791,24 @@ public:
             size_t j = i;
             const SessionState& ls = mtp ? st_ : kv_state(j);
             const core::OnDevice on(ls.dev);
-            const bool int8 = !mtp && m_.o.kv_int8;
+            const bool quant = !mtp && m_.o.kv_quantized();
+            const bool k5 = !mtp && m_.o.kv_k8v5;
             const core::ConversationKv& k = kv[i];
-            if (k.format != (int8 ? q_format() : 1) || k.heads != g_.n_kv || k.head_dim != g_.head_dim)
+            if (k.format != (quant ? (k5 ? 4 : q_format()) : 1) || k.heads != g_.n_kv || k.head_dim != g_.head_dim)
                 return fail(m_.o.arch + ": a parked conversation has other caches");
-            const size_t rows = (size_t) positions * (int8 ? q_row() : row_bytes(false));
+            const size_t rows = (size_t) positions * (quant ? q_row() : row_bytes(false));
+            const size_t vrows = (size_t) positions * (quant ? v_row() : row_bytes(false));
+            const size_t row_one = quant ? q_row() : row_bytes(false);
             const kernels::KvFar f = mtp ? kernels::KvFar{} : ls.far_kv[j];
-            const size_t split = (size_t) std::min<int64_t>(f.at, positions) * (int8 ? q_row() : row_bytes(false));
+            const size_t split = (size_t) std::min<int64_t>(f.at, positions) * row_one;
+            const size_t vsplit = (size_t) std::min<int64_t>(f.at, positions) * (quant ? v_row() : row_bytes(false));
             bool ok;
-            if (int8) {
+            if (quant) {
                 const kernels::KvInt8& q = ls.kq[j];
-                ok = up(q.k, f.q8.k, split, k.k, rows) && up(q.v, f.q8.v, split, k.v, rows) &&
-                     up(q.ks, f.q8.ks, split / q_per_scale(), k.k_scale, rows / q_per_scale()) &&
-                     up(q.vs, f.q8.vs, split / q_per_scale(), k.v_scale, rows / q_per_scale());
+                ok = up(q.k, f.q8.k, split, k.k, rows) && up(q.v, f.q8.v, vsplit, k.v, vrows);
+                if (ok && !k5)
+                    ok = up(q.ks, f.q8.ks, split / q_per_scale(), k.k_scale, rows / q_per_scale()) &&
+                         up(q.vs, f.q8.vs, split / q_per_scale(), k.v_scale, rows / q_per_scale());
             } else {
                 ok = up(mtp ? st_.mtp_kc : ls.kc[j], f.k, split, k.k, rows) && up(mtp ? st_.mtp_vc : ls.vc[j], f.v, split, k.v, rows);
             }
@@ -843,7 +868,7 @@ public:
     }
 
     std::string info_words() const override {
-        const std::string kv = m_.o.kv_fp4 ? "kv=nvfp4" : m_.o.kv_int8 ? "kv=int8" : "kv=fp16";
+        const std::string kv = m_.o.kv_k8v5 ? "kv=k8v5" : m_.o.kv_fp4 ? "kv=nvfp4" : m_.o.kv_int8 ? "kv=int8" : "kv=fp16";
         // a dense model has no routed experts, so none can sit on the SSD (the community check reads this)
         // host_weight_bytes: model weights held in host RAM, none for the dense stack (the community check refuses a row if
         // any). gpu_weight_bytes is what the load log calls "GiB on the GPU". The token embedding and the --vision dynamic encoder wait in host RAM by design and are told apart.
