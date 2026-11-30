@@ -3041,10 +3041,12 @@ private:
                 replayed_ = true;
                 return;
             }
-            // A pending non-joiner wait (file-spilled experts) holds wait_word_mark open on stream_;
-            // join before graph capture/instantiation so cudaGraphInstantiateWithFlags cannot deadlock
-            // waiting on the GPU while the GPU waits for the host to write h_words_[1].
-            if (s.pend_.on && !s.pend_.jdispatched) {
+            // Any pending decode join holds wait_word_mark open on stream_ until h_words_[1] is written:
+            // - if !jdispatched (e.g. file-spilled experts or !use_joiner_), nothing else will write h_words_[1];
+            // - if jdispatched, joiner_ calls cudaSetDevice() before writing h_words_[1], which can deadlock on
+            //   the CUDA driver lock held by cudaGraphInstantiateWithFlags() while the GPU waits in wait_word_mark.
+            // Joining before first-time capture (*ex == nullptr) eliminates both with zero steady-state replay cost.
+            if (s.pend_.on) {
                 ok_ = s.join_moe(err);
                 if (!ok_) return;
             }
