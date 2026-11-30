@@ -31,6 +31,10 @@ Registering it is one word: the id in `BASALT_BUILTIN_MODELS` (`cmake/models.cma
 
 The router then needs one config entry. Nothing in the server names a model.
 
+Its entry in [models.json](../models/models.json) states what it supports, under the name its adapter's `model_name` returns:
+`type` (`moe` or `dense`), `maxContext` (the trained length), `input` (`text`, `image`, `video`, `audio`), `maxGpus` (the most
+cards any `gpu-mode` takes), `expertsInRam`, `pack` (a Hugging Face URL, or `null`) and `guide`.
+
 ## Fixtures, flags and loading
 
 - Benchmark token ids go in `data/bench/<arch>`. Quality is measured against a BF16 reference with the [quality suite](../precision/quality-suite.md) (`basalt-bench --quality REF.safetensors`; `--kld --kld-base FILE` runs the wikitext KLD gate).
