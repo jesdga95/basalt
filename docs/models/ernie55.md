@@ -76,8 +76,15 @@ residuals, and hybrid attention:
   in page-locked RAM and run on the CPU pool (multi-row AVX2 / AVX-VNNI `vpdpbusd` MXFP4 kernels) in parallel with GPU 0.
 - **Peer (`"gpu": "0,1", "gpu-mode": "peer"`):** up to 4 cards (main + 3 peers). Each peer holds a contiguous block of MoE
   layers' experts, computes its resident experts and a multi-token-prioritized share of RAM experts over PCIe during decode, and
-  splits prompt MoE work 50/50 via `PeerShare` (with cross-layer `PeerShare::prepare()` read-ahead).
-- **`split` and `tensor`:** refused.
+  splits prompt MoE work 50/50 via `PeerShare` (with cross-layer `PeerShare::prepare()` read-ahead). Best for strongly asymmetric
+  pairs (such as a large main card with a smaller/slower peer) or 3 to 4 cards.
+- **Split (`"gpu": "0,1", "gpu-mode": "split"`):** two-card layer split. Card 0 runs embeddings and layers `0..cut-1`, Card 1 runs
+  layers `cut..42` together with the output head, sampling, and the DSpark drafter (`cut <= 40` when drafting); each card runs its
+  own expert tier and `DecodeMoe` graph over one shared CPU expert pool, and the 4-stream mHC state crosses the cut via P2P (or
+  pinned staging when non-P2P). The automatic cut weighs early MoE layers slightly higher from live free VRAM to equalize hit rates
+  across both cards. Best for two symmetric smaller cards (such as two 16 GB cards), where splitting dense weights and KV caches
+  replaces a small main-card LRU with deep dynamic LRU tiers on both cards; on strongly asymmetric pairs, `peer` remains faster.
+- **`tensor`:** refused.
 
 Example `basalt_config.json` for two 16 GB Blackwell cards and 192 GB RAM:
 

@@ -17,7 +17,8 @@ move to the conversation cache first (the longest idle first), then a new reques
 that cannot grow sits out until there is room; only when every running slot waits does the newest one end with an error that says so
 (its conversation stays, so asking again continues it). Any other model gives each slot the whole context's cache, so N slots take N
 times its KV; lower `--max-context` when they do not fit. `--no-kv-pool` (config `"kv-pool": false`) gives every slot of a model
-with a KV pool its own KV for the whole `--max-context` too, fixed at start: no slot waits for room or parks, at N times the KV.
+with a KV pool its own KV for the whole `--max-context` too, fixed at start: no slot waits for room or parks, at N times the KV. It takes
+`--parallel` 2 or more; one slot keeps the pool, which backs only what its conversation reaches.
 
 Each slot keeps two checkpoints (end of the system prompt, last turn), so requests that share a long system prompt read it once.
 

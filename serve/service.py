@@ -55,6 +55,7 @@ EFFORT_TEXT = {"low": "Reasoning effort is set to low. Keep your thinking brief 
                          "elaboration."}
 # the Qwen dialect's closer of thinking; other dialects carry their own
 REASONING_CLOSE = "\n</think>\n\n"
+REASONING_WRAP_UP = "\n\nI have thought about this long enough; time to give my answer.\n</think>\n\n"
 # Automatic answer room: thinking leaves the answer max(512, cap // 4) tokens, at most half the cap; a cap below
 # ANSWER_ROOM_MIN_CAP is too small to split and is left as it is.
 ANSWER_ROOM_MIN_CAP = 32
@@ -1879,12 +1880,16 @@ class Service:
                             print("[server] the model ended while thinking, closing it for an answer", flush=True)
                         elif wrap:
                             budget = None
-                            if self.dialect.thinks_in_blocks and force:
-                                close_ids = self.tok.encode(self.dialect.reasoning_close, parse_special=True)
-                                close_n = len(close_ids)
-                                extra = close_ids + self.tok.encode(force, parse_special=True)
-                            else:
-                                extra = self.tok.encode(self.dialect.reasoning_close + (force or ""), parse_special=True)
+                            close = self.dialect.reasoning_close if looped or asked else \
+                                (self.dialect.reasoning_wrap_up or self.dialect.reasoning_close)
+                            def closing(text):
+                                if self.dialect.thinks_in_blocks and force:
+                                    ids = self.tok.encode(text, parse_special=True)
+                                    return ids, len(ids), ids + self.tok.encode(force, parse_special=True)
+                                return [], 0, self.tok.encode(text + (force or ""), parse_special=True)
+                            close_ids, close_n, extra = closing(close)
+                            if close != self.dialect.reasoning_close and max_new - n - len(extra) < 1:
+                                close_ids, close_n, extra = closing(self.dialect.reasoning_close)   # the wrap-up must not cost the answer
                             force = None
                             if max_new - n - len(extra) < 1:
                                 break                   # no room to answer: "length"

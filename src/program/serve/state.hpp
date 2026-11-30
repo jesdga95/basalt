@@ -198,6 +198,12 @@ public:
     /// A model split across two cards: the second card's part of that save, on its device.
     basalt::core::CheckpointDeferral ckd_peer{};
     int ckd_peer_dev = -1;
+    /// Cards after the second: one spare each, so their part of a save does not wait on the copy. Six is the rest of an
+    /// 8-card split.
+    static constexpr int kFurtherCkpt = 6;
+    basalt::core::CheckpointDeferral ckd_further[kFurtherCkpt]{};
+    int ckd_further_dev[kFurtherCkpt] = {};
+    int ckd_further_n = 0;
     /// A checkpoint of `to` tokens already in the chain is used again (and keeps the higher `source`): true.
     bool touch_check(int64_t to, ConvCheckpoint::Source source);
     /// Adds a checkpoint to the chain; the least recently used one goes first past --prompt-cache, and past the pool
@@ -240,9 +246,10 @@ public:
     // GENT: the request text arrives as bytes and the reader thread turns it into ids, from the pack's tokenizer tables
     basalt::program::Tokenizer text_tokenizer{};
     std::string text_tokenizer_note{};
-    /// The raw bytes a token stands for; empty when the pack's tokenizer tables are not loaded or the id has none.
+    /// The raw bytes an ordinary token stands for; empty for special/control tokens or when the tokenizer is unavailable.
     std::string_view token_bytes(int32_t id) const {
-        return !text_tokenizer_note.empty() || id < 0 || (size_t) id >= text_tokenizer.vocab_size()
+        return !text_tokenizer_note.empty() || id < 0 || (size_t) id >= text_tokenizer.vocab_size() ||
+               text_tokenizer.is_special(id)
                    ? std::string_view() : std::string_view(text_tokenizer.token_bytes(id));
     }
     std::mutex gent_mu{};
