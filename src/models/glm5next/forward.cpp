@@ -1057,7 +1057,8 @@ bool GlmForward::dsa_cells(int layer, int idx_layer, int T, int64_t pos, int& n_
     float* pend = session_.caches().idx_pending(0, idx_layer);
     float* pooled = session_.caches().idx_pooled(0, idx_layer);
     const int pend_slots = KP - 1;
-    const size_t pend_rows = (size_t) kIndexerPendingRows / 2;   // the keys, then the gates
+    // the pending window's kpool-1 keys, then its kpool-1 gates: the gates start past the last key slot
+    const size_t pend_rows = (size_t) pend_slots;
     int n_new = 0;
     for (int t = 0; t < T; ++t) {
         const int64_t gi = pos + t;

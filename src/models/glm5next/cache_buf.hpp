@@ -55,7 +55,7 @@ public:
     float* draft_latent(int seq, int draft_mla_layer) const;
     /// Pool p of the sequence is at row p (stride idx_dim floats).
     float* idx_pooled(int seq, int idx_layer) const;
-    /// The pool being filled: its keys at slot s (stride idx_dim), its gates kIndexerPendingRows/2 slots further.
+    /// The pool being filled: its keys at slot s (stride idx_dim), its gates kpool-1 slots further.
     float* idx_pending(int seq, int idx_layer) const;
 
 private:
