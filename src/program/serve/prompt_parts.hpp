@@ -13,10 +13,13 @@ namespace basalt::program::serve {
 /// with the tools), when at least `min_tokens` precede it; -1 for none.  A boundary whose role is `reply_role` opens
 /// the model's own reply: that is the new turn's header (a prompt with no system turn), which no other chat shares, so
 /// it is no root and the read is not cut there.  `reply_role` -1: the template's turn token opens no reply.
+/// A turn token that also opens the reply opens every turn, so one at 1, after a token that opens the prompt (a BOS),
+/// opens the first turn and is no boundary.  A turn token that opens the user turn only ends the system prompt there.
 inline int64_t root_boundary(const std::vector<int64_t>& ids, int64_t below, int64_t turn_token, int64_t reply_role,
                              int64_t min_tokens) {
     if (turn_token < 0 || min_tokens <= 0) return -1;
-    for (int64_t i = 1; i < below && i < (int64_t) ids.size(); ++i)
+    const int64_t from = reply_role >= 0 && ids.size() > 1 && ids[1] == turn_token ? 2 : 1;
+    for (int64_t i = from; i < below && i < (int64_t) ids.size(); ++i)
         if (ids[(size_t) i] == turn_token) {
             const bool reply = reply_role >= 0 && i + 1 < (int64_t) ids.size() && ids[(size_t) i + 1] == reply_role;
             return i >= min_tokens && !reply ? i : -1;
