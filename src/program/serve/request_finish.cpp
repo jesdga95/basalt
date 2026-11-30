@@ -55,6 +55,25 @@ Flow Request::complete() {
         runtime_.live_ok = runtime_.o.prompt_cache > 0;
     }
     runtime_.ckd_finish();
+    // A stopped solo read still owns the cells before its completed checkpoints. Rewind its running state
+    // before caching the slot, rather than dropping those checkpoints with an invalid live conversation.
+    if (cancelled && solo_req && yielded_at < 0 && runtime_.o.prompt_cache > 0) {
+        if (const ConvCheckpoint* c = stopped_prompt_checkpoint(runtime_.checks)) {
+            if (!checkpoint_mount(*c)) {
+                basalt::log::warn("basalt serve", "restoring a stopped prompt checkpoint failed (%s); the slot's prefix is dropped",
+                                  runtime_.err.c_str());
+                runtime_.err.clear();
+                runtime_.live.clear();
+                runtime_.live_imgs.clear();
+                runtime_.live_ok = false;
+                runtime_.checks.clear();
+            } else {
+                runtime_.live = c->ids;
+                runtime_.live_imgs = c->imgs;
+                runtime_.live_ok = true;
+            }
+        }
+    }
     const DoneCounts dc = done_counts();
     // the prompt tokens this request read - all the fresh ones, or as far as the prompt pass got when a cancel
     // stopped it part-way
