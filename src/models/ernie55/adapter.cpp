@@ -76,6 +76,10 @@ public:
             o.spec_given = true;
             return true;
         }
+        if (a == "--suffix-draft") {
+            o.suffix_draft = std::max(0, std::atoi(args.next("--suffix-draft")));
+            return true;
+        }
         if (a == "--draft-log") {
             basalt::core::diagnostics().draft_log = args.next("--draft-log");
             return true;
@@ -107,10 +111,11 @@ public:
         const bool opened = !o.model.empty() && file.open(o.model, err);
         const bool drafter = opened && file.find("dspark") != nullptr;
         if (!o.spec_given) {
-            o.spec = drafter ? kDsparkBlock + 1 : 0;
-            if (opened && !drafter) basalt::log::info("basalt ernie55", "no dspark section: plain decode");
+            o.spec = (drafter || o.suffix_draft > 0) ? kDsparkBlock + 1 : 0;
+            if (opened && !drafter)
+                basalt::log::info("basalt ernie55", "no dspark section: %s", o.spec >= 2 ? "prompt lookup" : "plain decode");
         }
-        if (o.spec >= 2 && o.spec_oracle.empty() && !drafter) {
+        if (o.spec >= 2 && o.spec_oracle.empty() && !drafter && o.suffix_draft <= 0) {
             basalt::log::warn("basalt ernie55", "--spec %d off: the pack has no dspark section", o.spec);
             o.spec = 0;
         }

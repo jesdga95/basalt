@@ -662,6 +662,7 @@ public:
 
     // DFLY HOOK: --spec sets the window (DeepSeek's rule: 0 or 1 is plain decode), and the drafter's calls (dfly.hpp)
     int max_window() const override { return std::clamp(m_.spec(), 1, kMaxWindow); }
+    bool copy_drafts() const override { return max_window() > 1; }
     model::Result draft_begin(int32_t anchor, int64_t pos, int n) override {
         const core::OnDevice on(m_.device());
         const model::Result r = dfly_.draft_begin(anchor, pos, n, cache_, stream_, rope_on_ ? text_rope(pos) : pos);   // [vision]

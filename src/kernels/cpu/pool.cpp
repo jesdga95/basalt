@@ -559,9 +559,13 @@ void ExpertPool::native_quantize(int e) {
 
 int ExpertPool::set_active_workers(int k) {
     k = (std::min)((std::max)(k, 1), n_);
+    // Between batches only: with a shared pool a batch may be in flight on the OTHER card's driver, and the workers
+    // park at its end - the gate is the wait for that, so the count changes with everyone parked.
+    batch_gate_.acquire();
     idle_stop();
     wait_parked("before changing the active workers");
     active_.store(k, std::memory_order_release);
+    batch_gate_.release();
     return k;
 }
 
@@ -628,12 +632,19 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
     return nb * (fused_gu_parts_ + fused_d_parts_);
 }
 
-void ExpertPool::start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n) {
+bool ExpertPool::start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n) {
+    if (n <= 0) return false;
+    // One driver at a time (a pool shared by the split's two tiers): the gate is ours until finish. A layer that runs
+    // whole in start ends the batch there, and with it the hold. pend_tasks_ is only written under the gate so a
+    // waiting driver never clears an active batch's count before acquiring.
+    batch_gate_.acquire();
     pend_tasks_ = 0;
-    if (n <= 0) return;
+    batch_held_.store(true, std::memory_order_release);
     if (n > kMaxSplitMulti) {
-        run_split_multi_native(f, jobs, n);
-        return;
+        run_split_multi_native_locked(f, jobs, n);
+        batch_held_.store(false, std::memory_order_release);
+        batch_gate_.release();
+        return false;
     }
     pend_t0_ = std::chrono::steady_clock::now();
     int tasks = split_multi_batch(f, jobs, n, pend_gu_share_);
@@ -657,30 +668,42 @@ void ExpertPool::start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jo
         pend_epoch_ = ep;
         pend_tasks_ = tasks;
         pend_n_ = n;
-        return;
+        return true;
     }
     mode_ = 8;
     njobs_ = tasks;
     pend_epoch_ = begin_batch(tasks);
     pend_tasks_ = tasks;
     pend_n_ = n;
+    return true;
 }
 
 void ExpertPool::finish_split_multi_native() {
-    if (pend_tasks_ <= 0) return;
-    drain(-1, pend_epoch_);
-    wait_done(pend_tasks_);
-    hstate_.store(kIdle, std::memory_order_relaxed);
-    hstate_ms_.store(now_ms(), std::memory_order_relaxed);
-    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pend_t0_).count();
-    ms_multi_gu += ms * pend_gu_share_;
-    ms_multi_down += ms * (1.0 - pend_gu_share_);
-    multi_bytes += (int64_t) pend_n_ * (int64_t) nfmt_->bytes;
-    mode_ = 0;
-    pend_tasks_ = 0;
+    // Only the driver whose start_split_multi_native returned true should call finish: pend_tasks_ is read under that
+    // hold, and batch_held_ guards against a stray unshared finish releasing nothing.
+    if (!batch_held_.load(std::memory_order_acquire)) return;
+    if (pend_tasks_ > 0) {
+        drain(-1, pend_epoch_);
+        wait_done(pend_tasks_);
+        hstate_.store(kIdle, std::memory_order_relaxed);
+        hstate_ms_.store(now_ms(), std::memory_order_relaxed);
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pend_t0_).count();
+        ms_multi_gu += ms * pend_gu_share_;
+        ms_multi_down += ms * (1.0 - pend_gu_share_);
+        multi_bytes += (int64_t) pend_n_ * (int64_t) nfmt_->bytes;
+        mode_ = 0;
+        pend_tasks_ = 0;
+    }
+    if (batch_held_.exchange(false, std::memory_order_acq_rel)) batch_gate_.release();
 }
 
 void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n) {
+    batch_gate_.acquire();   // one batch at a time, whoever drives the pool
+    run_split_multi_native_locked(f, jobs, n);
+    batch_gate_.release();
+}
+
+void ExpertPool::run_split_multi_native_locked(const NativeFmt& f, ExpertJobMulti* jobs, int n) {
     if (n <= 0) return;
     // more distinct experts than buffers: run them in batches
     for (int b0 = 0; b0 < n; b0 += kMaxSplitMulti) {

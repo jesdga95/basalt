@@ -211,6 +211,7 @@ public:
     }
 
     int max_window() const override { return std::clamp(m_.tiers().spec, 1, kMaxWindow); }
+    bool copy_drafts() const override { return max_window() > 1; }
 
     model::Result draft_begin(int32_t anchor, int64_t pos, int n) override {
         if (!drafter_) return {model::Status::NotImplemented, "deepseek41: no drafter is loaded"};
@@ -268,6 +269,7 @@ public:
             core::ExpertTier* t = ops_ ? ops_->expert_tier(e) : nullptr;
             lossy_ = t && t->route_lossy() ? t : nullptr;
         }
+        in_prompt_ = false;
         if (r.n_tokens < 1) return {model::Status::Error, "deepseek41: empty decode window"};
         if (r.row_tokens) {
             if (r.n_tokens > kMaxWindow) return {model::Status::Error, "deepseek41: the decode window is too long"};
@@ -294,6 +296,8 @@ public:
             std::string fe;
             if (!flush_features(r.pos, fe)) return {model::Status::Error, fe};
         }
+        if (!in_prompt_ || r.pos == 0) forget_tier_use();   // the prompt's first chunk: its topic may differ from the last one's
+        in_prompt_ = r.more;
         if (r.n_tokens > 1 && std::max(r.total_tokens, r.n_tokens) > prefillp::kStepPrompt) {
             std::string err;
             const int batched = r.n_tokens;
@@ -333,7 +337,10 @@ public:
         }
         for (int i = 0; i < r.n_tokens; ++i) {
             std::string err;
-            if (!step(r.tokens + i, 1, r.pos + i, false, nullptr, nullptr, err)) return {model::Status::Error, err};
+            if (!step(r.tokens + i, 1, r.pos + i, false, nullptr, nullptr, err)) {
+                in_prompt_ = false;
+                return {model::Status::Error, err};
+            }
         }
         return {};
     }
@@ -463,6 +470,7 @@ public:
     }
 
     void end_prompt() override {
+        in_prompt_ = false;
         if (prefill_) close_prompt_path();
     }
 
@@ -590,6 +598,8 @@ public:
         settle_tier();
         std::string err;
         if (n_rows > prefillp::kShortPrompt) release_short_prompt();
+        if (!in_prompt_ || pos == 0) forget_tier_use();   // the prompt's first chunk: its topic may differ from the last one's
+        in_prompt_ = true;   // keep prompt state across text -> image -> text so trailing text chunks do not forget mid-prompt
         open_prompt_path(n_rows);
         if (!ops_->ensure_positions(pos + n_rows, err)) return prompt_failed(err);
         if (!prefill_ && !make_prefill_fit(n_rows, err)) {
@@ -601,7 +611,7 @@ public:
         }
         tap_features();
         if (!prefill_->run_embeddings(rows, n_rows, pos, hist_, err)) return prompt_failed(err);
-        close_prompt_path();
+        close_prompt_path(/*reset_prompt=*/false);
         return {};
     }
 
@@ -741,6 +751,7 @@ private:
     // A prompt that cannot run gives its workspaces back and lets the tier take the memory again, so the engine holds
     // nothing for it; the request fails with `err` and the next one starts clean.
     model::Result prompt_failed(const std::string& err) {
+        in_prompt_ = false;
         cudaStreamSynchronize(stream_);
         prefill_.reset();
         short_prompt_ = false;
@@ -764,6 +775,12 @@ private:
         std::string e;
         if (core::ExpertTier* t = ops_->expert_tier(e)) t->settle();
     }
+    // A prompt starts, which may change the topic: the lookup counts that pick the main card's victims start again
+    // (core::ExpertTier::forget_use; the slots keep their experts).
+    void forget_tier_use() {
+        std::string e;
+        if (core::ExpertTier* t = ops_->expert_tier(e)) t->forget_use();
+    }
     void release_short_prompt() {
         if (!short_prompt_) return;
         cudaStreamSynchronize(stream_);
@@ -771,7 +788,8 @@ private:
         short_prompt_ = false;
     }
     // A short read's workspaces stay for the next one: the tier planned for them.
-    void close_prompt_path() {
+    void close_prompt_path(bool reset_prompt = true) {
+        if (reset_prompt) in_prompt_ = false;
         std::string e;
         core::ExpertTier* t = ops_->expert_tier(e);
         if (!t) return;
@@ -1464,6 +1482,7 @@ private:
     std::unique_ptr<LayerOps> ops_;
     std::unique_ptr<Prefill> prefill_;
     bool short_prompt_ = false;   // prefill_ is a short read's and stays between reads
+    bool in_prompt_ = false;      // a multi-chunk prompt is in flight (more chunks follow)
     std::unique_ptr<VisionEncoder> vis_;
     int vis_merge_ = 3, vis_min_pixels_ = 0;
     bool vis_borrowed_ = false;

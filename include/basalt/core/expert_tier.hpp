@@ -71,7 +71,17 @@ struct ExpertTierSpec {
     int pool_workers = 0;
     kernels::cpu::PoolAffinity pool_affinity = kernels::cpu::PoolAffinity::All;
     bool pool_affinity_given = false;
+    // When set, the tier joins this CPU expert pool instead of starting its own: with a layer split the two cards'
+    // tiers share ONE pool (the machine's worker budget once), so both cards' CPU shares take turns on the same
+    // workers rather than each holding half of them idle. Default null: every other model starts its own pool, unchanged.
+    std::shared_ptr<kernels::cpu::ExpertPool> shared_pool;
     std::string expert_profile;   ///< the routing order of the experts (empty: the file's own)
+    /// When this tier covers only a slice of the model's layers (a `--gpu-mode split` card): the model's total MoE
+    /// layer count and this tier's first layer in it. Used both to slice a full-model expert profile in `load_rank`
+    /// (`core::build_expert_rank`) and to share the machine's RAM room proportionally across split tiers when
+    /// computing `plan_homes`'s `ram_cap` (`core::policy::split_ram_share`). 0/0: the tier owns every MoE layer.
+    int profile_layers = 0;
+    int profile_layer_lo = 0;
     /// CPU uses that earn a slot (policy::count_use) for every placement; 0: the repeat-miss rule with RAM holding all
     /// experts and kPromoteUses with the file's, the way the first model ran them.
     int admit_uses = 0;
@@ -289,6 +299,9 @@ public:
     int peer_take(int layer, const std::vector<int64_t>& ram_rows, int64_t main_rows, double main_bytes, int64_t peer_rows,
                   int tokens, double pre_route_cycles) const;
     kernels::cpu::ExpertPool* pool() const { return pool_.get(); }
+    /// The pool itself, shared: a second tier opens with ExpertTierSpec::shared_pool set to this and joins it (the
+    /// split's two cards run one CPU worker budget).
+    const std::shared_ptr<kernels::cpu::ExpertPool>& pool_shared() const { return pool_; }
     const kernels::cpu::NativeFmt& fmt(int layer) const { return fmt_[(size_t) layer]; }
 
     /// The VRAM slots open now, every layer's.
@@ -454,6 +467,11 @@ private:
     std::vector<int> free_events_;
     int claims_ = 0;                        ///< copies claimed since the last begin_token (at most claim_cap_)
     int claim_cap_ = 0;                     ///< what this window may claim
+    std::atomic<int> window_tokens_{1};     ///< the rows of the window being fetched (begin_token), at least one
+    /// [bus_regime] the bus's share of the misses (core::policy::kBusShare*): where the PCIe bus and the CPU experts
+    /// split a window, learned without a sync from finish_cpu's cudaEventQuery of fetch_ev_ (only with no second card)
+    std::atomic<float> bus_share_[core::policy::kBusRegimes] = {{core::policy::kBusShareInit}, {core::policy::kBusShareInit}};
+    std::atomic<bool> fetch_active_{false}; ///< the last fetch started bus copies; finish_cpu observes their event once
     cudaStream_t copy_stream_ = nullptr;    ///< promotions, off the token path
     cudaStream_t out_stream_ = nullptr;     ///< the homes they replace, out to RAM beside them
     cudaStream_t fetch_stream_ = nullptr;   ///< copies a layer waits for (high priority)
@@ -487,9 +505,10 @@ private:
     std::vector<int> layer_card_;           ///< [layer] its card in peers_ / shares_
     std::vector<prefill::ShareRates> rates_;    ///< [layer]
     std::vector<kernels::cpu::NativeFmt> fmt_;   ///< [layer]
-    std::unique_ptr<kernels::cpu::ExpertPool> pool_;
+    std::shared_ptr<kernels::cpu::ExpertPool> pool_;   // the tier's own, or ExpertTierSpec::shared_pool with a layer split
     uint8_t* act_ = nullptr;                ///< the quantized activation the CPU jobs share
     kernels::cpu::ExpertJobMulti cpu_jobs_[kMaxK];   ///< the CPU share started and not yet joined
+    bool cpu_batch_active_ = false;         ///< true iff this tier's start_cpu* holds pool_'s batch gate
 
     int route_tail_skip_ = 0;
     float route_prior_ = 0.0f;

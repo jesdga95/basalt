@@ -699,6 +699,10 @@ public:
                               std::string& err) override {
         const ExpertLayer& el = m_.pack().experts[(size_t) il];
         const int K = g_.n_used;
+        if (T * K > kLookupK) {
+            err = "deepseek41: decode window exceeds expert lookup capacity";
+            return false;
+        }
         const int n = g_.n_embd;
         const kernels::NativeExpertLayout L = kernels::native_expert_layout(el.gu_type, el.d_type, n, g_.n_ff_exp);
         if (L.bytes != el.blob_bytes) {
