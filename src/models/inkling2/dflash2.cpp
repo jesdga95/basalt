@@ -371,6 +371,11 @@ const Dflash2Weights::SharedScratch* Dflash2Weights::ensure_shared_scratch(std::
     s.hq = alloc_z(bk::native_q8_1_bytes(kE, (int) D));
     s.top_scr = alloc_z(dflash2_top16_scratch_bytes((int) D, n_vocab));
     s.cand = (int32_t*) alloc_z(D * 2 * kDf2TopK * 4);
+    if (!head_ids.empty()) {   // the shortlist's screen: the draft rows as NVFP4 against the shortlisted head
+        s.hd = f(D * E);
+        s.head_gs = f(D);
+        s.head_act = alloc_z(bp::fp4_dense::act_bytes((int) D, kE));
+    }
 
     if (!ok) {
         err = "out of device memory for the shared DFlash 2 scratch";
@@ -651,12 +656,19 @@ void Dflash2Hook::stage(int k, int n, void* stream) {
         return;
     }
 
-    dflash2_norm_draft_pack(s.x, w.norm, d.rms_eps, kDf2Block, 1, n, s.act_a, s.hq, nullptr, stream);
-    wg::Call hc;
-    hc.fmt = wg::Format::Q8;
-    hc.K = kE;
-    hc.m[0] = mat(w.head, w.n_vocab, nullptr, s.logits, w.n_vocab);
-    wg::gemm(hc, s.act_a, n, s.ws, stream);
+    const bool shortlist = !w.head_ids.empty();
+    dflash2_norm_draft_pack(s.x, w.norm, d.rms_eps, kDf2Block, 1, n, s.act_a, s.hq, shortlist ? s.hd : nullptr, stream);
+    if (shortlist) {   // the shortlist's rows screened on the FP4 tensor cores; dflash2_top16 rescores the best on the Q8 head
+        bp::fp4_dense::quantize(s.hd, n, kE, kE, s.head_act, s.head_gs, stream);
+        bp::fp4_dense::product(w.head_fp4, w.head_fp4_scale, w.head_rows, kE, s.head_act, s.head_gs, n, s.logits,
+                               w.head_rows, false, stream);
+    } else {
+        wg::Call hc;
+        hc.fmt = wg::Format::Q8;
+        hc.K = kE;
+        hc.m[0] = mat(w.head, w.n_vocab, nullptr, s.logits, w.n_vocab);
+        wg::gemm(hc, s.act_a, n, s.ws, stream);
+    }
 
     wg::Call sc_call;
     sc_call.fmt = wg::Format::Bf16;
@@ -664,7 +676,8 @@ void Dflash2Hook::stage(int k, int n, void* stream) {
     sc_call.m[0] = mat(w.sel_h, kDf2Rank, nullptr, s.g, kDf2Rank);
     wg::gemm(sc_call, s.act_a, n, s.ws, stream);
 
-    dflash2_top16(s.logits, w.head, true, s.hq, n, w.n_vocab, w.n_vocab, d.logit_softcap, s.top_scr, s.cand, s.tail_lse, stream);
+    dflash2_top16(s.logits, w.head, true, s.hq, n, w.n_vocab, shortlist ? w.head_rows : w.n_vocab, d.logit_softcap, s.top_scr,
+                  s.cand, s.tail_lse, stream, w.head_map, w.head_cols);
     dflash2_select(meta_d_, 2, s.cand, s.tail_lse, s.g, w.pred, w.succ, 1, n, d.logit_softcap, ids_d_, kDf2Block,
                    conf_d_, kDf2Block, stream);
     cudaMemcpyAsync(ids_h_, ids_d_, (size_t) n * 4, cudaMemcpyDeviceToHost, (cudaStream_t) stream);

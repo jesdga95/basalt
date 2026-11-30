@@ -79,6 +79,8 @@ public:
         float *logits = nullptr, *g = nullptr, *tail_lse = nullptr;
         void *hq = nullptr, *top_scr = nullptr;
         int32_t* cand = nullptr;
+        float *hd = nullptr, *head_gs = nullptr;   ///< with a shortlist: the normed draft rows (fp32) and their NVFP4 scales
+        void* head_act = nullptr;                  ///< with a shortlist: the draft rows as NVFP4 activations
     };
     const SharedScratch* ensure_shared_scratch(std::string& err) const;
 
