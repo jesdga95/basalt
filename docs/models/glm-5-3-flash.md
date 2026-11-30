@@ -47,10 +47,18 @@ Drafting does not pay while the routed experts live in CPU RAM. With a `Q4_K_M` 
 
 The tier is the model's, not a variant: experts are homed in RAM when RAM takes them all, and the main card
 fills the rest of its free memory with copies (`expert homes of 288 per layer: main card 0, ... RAM 288`,
-`VRAM expert tier 7.04 GiB, 26 of 288 experts per layer`). A window's routed experts are then split between
-the card's grouped kernels and the CPU pool, and the line `TIER final: N lookups: A% VRAM, B% bus copy, C%
+`VRAM expert tier 7.04 GiB, 26 of 288 experts per layer`). A decode window's routed experts are then split
+between the card's grouped kernels and the CPU pool, and the line `TIER final: N lookups: A% VRAM, B% bus copy, C%
 CPU` says how it went. `ModelSession::expert_counts()` also reports the per-request VRAM, peer/PCIe, and CPU
 routed-expert counts when a request finishes.
+
+A prompt chunk (a window of more than eight tokens) does not go through the tier's lookups: its pairs are grouped by
+expert, each expert is staged on the card once and multiplied over all of its rows through the MMQ products
+(`prompt_moe.hpp`), so every prompt row is a card row whatever the tier's placement. A prompt of 1,024 tokens or more
+reads its experts through a ring of two layer slots, the next layer's copied while this one multiplies; the room for
+the ring and an 8,192-token chunk is lent from the tier's copies and taken back when the prompt ends (`VRAM expert
+tier lends ...`, then `takes back ...`). The window reads its sparse attention 64 rows at a time and its KDA
+recurrence 256 tokens a launch, each row's arithmetic the same as a launch of its own.
 
 **The two paths are not the same numbers, and the tier's choice between them is not a function of the input.**
 The card multiplies a `q8_1` activation quantized on the device; the pool multiplies the activation
@@ -93,9 +101,9 @@ the card quantizes on the device, so its rows are card rows rather than pool row
 paths above is card-versus-pool, not one card versus another. Its share of a block goes out before the lookup, so the
 peer works while the main card's launches and the pool's rows are in flight, and its rows land in the same pinned
 block the pool writes into: `cudaDeviceCanAccessPeer` is 0 between consumer cards (checked on a GeForce RTX 4070 Ti
-SUPER and a 5080, both ways), so every row a peer computes comes home over the host. This model has one expert path,
-so a peer-held expert is computed in a prompt's blocks as it is in a decode window, and the peer gets no prompt
-staging buffers: the model reads no prompt stages.
+SUPER and a 5080, both ways), so every row a peer computes comes home over the host. In a prompt chunk the peer takes
+its own experts and, priced against its link, a share of the RAM ones, through the prompt share the other expert
+models use (`prefill::PeerShare`); its rows join the main card's before the weighted sum.
 
 An sm_89 (Ada) card is accepted as the peer of a `-DPEER_ADA=ON` build ([an older peer
 card](../configuration/gpus.md#an-older-peer-card)); the tier's kernels this path uses are among those it compiles for
