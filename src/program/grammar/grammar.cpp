@@ -1456,6 +1456,14 @@ void GrammarState::walk(const Vocab& v, int32_t root_set_id, const Utf8& u, std:
                 else { i = nd.skip; continue; }
             } else {
                 if ((b & 0xC0) != 0x80) { i = nd.skip; continue; }
+                if (nu.n_remain == 2 && ((nu.value == 0 && b < 0xA0) || (nu.value == 0x0D && b >= 0xA0))) {
+                    i = nd.skip;
+                    continue;
+                }
+                if (nu.n_remain == 3 && ((nu.value == 0 && b < 0x90) || (nu.value == 4 && b >= 0x90))) {
+                    i = nd.skip;
+                    continue;
+                }
                 nu.value = (nu.value << 6) | (b & 0x3F);
                 if (--nu.n_remain == 0) {
                     cp = nu.value;

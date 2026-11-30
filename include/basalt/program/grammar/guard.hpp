@@ -102,6 +102,7 @@ private:
     bool must_call_ = false;                // every block that opens is a call
     bool text_only_ = false;     // no grammar and no calls: every block of a reply of blocks is a text block
     bool allow_think_ = true;    // a reply of blocks may think
+    bool header_starts_call_ = false;  // a grammar of blocks also allows tool calls opening with block_header
     Phase phase_ = Phase::answer;
     int64_t windows_ = 0, misses_ = 0, fallbacks_ = 0, ns_ = 0;
 };

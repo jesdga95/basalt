@@ -22,3 +22,14 @@ The `qwen35moe` architecture: 40 layers (30 gated delta-net, 10 gated attention)
 ## Drafting
 
 On by default with the pack's MTP drafter (`--spec` default 8; `--spec 0` turns it off). Draft steps run as CUDA graphs, and the draft head scores a reduced candidate vocabulary. Output is bitwise identical to plain decoding.
+
+## Speed
+
+`basalt-bench --seed 1 -r 2` on an RTX 5090 at 400 W, `--kv int8`, the pack's MTP drafter at its default:
+
+| Test | tok/s | Draft acceptance | Tokens per draft |
+| --- | ---: | ---: | ---: |
+| Prompt read, 16K tokens | 25,517 | | |
+| Decode, conversation | 544 | 68.3% | 2.14 |
+| Decode, structured output | 1,005 | 98.3% | 6.41 |
+| Decode, prose | 503 | 62.3% | 1.94 |
