@@ -895,6 +895,51 @@ void bench(cudaStream_t s) {
     std::printf("bench: FP4 expert path, %d tokens x top %d over %d experts: quantize per row + plain gate/up + SwiGLU "
                 "%.1f us (%.1f TFLOP/s), token planes + fused SwiGLU %.1f us (%.1f TFLOP/s), x%.2f\n", T, K, E,
                 1e3 * ms4 / R, flop4 / (1e3 * ms4 / R) * 1e-6, 1e3 * msp / R, flop4 / (1e3 * msp / R) * 1e-6, ms4 / msp);
+    {
+        std::vector<float> p_dm(cmp_rows * N);
+        ck(cudaMemcpy(p_dm.data(), b.dm.p, p_dm.size() * 4, cudaMemcpyDeviceToHost), "p_dm");
+        Dev a4x_b(fp4::token_bytes(T, N)), gsx_b((size_t) T * 4);
+        Dev h_bf((size_t) rows * FF * 2);
+        Dev a4h_b(fp4::a4_bytes(rows, FF, E)), gsh_b(fp4::scale_count(rows, E) * 4);
+        Dev to_b((size_t) (E + 1) * 4), bo_b((size_t) (E + 1) * 4), dm_b((size_t) rows * N * 4);
+        std::vector<int32_t> bounds_all((size_t) (E + 1), 0);
+        for (size_t j = 0; j < L.order.size(); ++j) bounds_all[(size_t) L.order[j] + 1] = L.bh[j + 1] - L.bh[j];
+        for (int e = 0; e < E; ++e) bounds_all[(size_t) (e + 1)] += bounds_all[(size_t) e];
+        Dev bounds_dev((size_t) (E + 1) * 4);
+        ck(cudaMemcpy(bounds_dev.p, bounds_all.data(), (size_t) (E + 1) * 4, cudaMemcpyHostToDevice), "bounds");
+        auto run_batched = [&]() {
+            fp4::quantize_tokens(x_dev.as<float>(), T, N, N, a4x_b.p, gsx_b.as<float>(), s);
+            fp4::plan_blocks(bounds_dev.as<int32_t>(), E, to_b.as<int32_t>(), bo_b.as<int32_t>(), s);
+            for (int e0 = 0; e0 < E; e0 += fp4::kMaxBatch) {
+                const int n = std::min(fp4::kMaxBatch, E - e0);
+                fp4::Batch fb;
+                fb.n = n;
+                for (int i = 0; i < n; ++i) fb.blob[i] = blob[(size_t) (e0 + i)];
+                fb.bounds = bounds_dev.as<int32_t>() + e0;
+                fb.tile_off = to_b.as<int32_t>() + e0;
+                fb.blk_off = bo_b.as<int32_t>() + e0;
+                fb.ids = src_dev.as<int32_t>();
+                fb.a4x = a4x_b.p; fb.gsx = gsx_b.as<float>();
+                fb.tokens = T; fb.total_rows = rows;
+                fb.down_off = DOWN_OFF; fb.tail_off = TAIL_OFF;
+                fb.h_bf16 = h_bf.as<uint16_t>();
+                fb.a4h = a4h_b.p; fb.gsh = gsh_b.as<float>();
+                fb.dm = dm_b.as<float>();
+                fp4::run_batch(fb, s);
+            }
+        };
+        for (int w = 0; w < 2; ++w) run_batched();
+        cudaEventRecord(e0, s);
+        for (int r = 0; r < R; ++r) run_batched();
+        cudaEventRecord(e1, s);
+        ck(cudaEventSynchronize(e1), "bench batch");
+        float msb = 0;
+        cudaEventElapsedTime(&msb, e0, e1);
+        std::vector<float> b_dm(cmp_rows * N);
+        ck(cudaMemcpy(b_dm.data(), dm_b.p, b_dm.size() * 4, cudaMemcpyDeviceToHost), "b_dm");
+        std::printf("bench: FP4 flat batch (4x128, BF16 H): %.1f us (%.1f TFLOP/s), x%.2f vs group; rel rms vs group %.3e\n",
+                    1e3 * msb / R, flop4 / (1e3 * msb / R) * 1e-6, msp / msb, rel(b_dm, p_dm));
+    }
     std::printf("bench: NVFP4 MMQ layer, %d tokens x top %d over %d experts (%zu with rows): %.1f us, %.1f TFLOP/s "
                 "(gathers + q8_1 + gate/up + SwiGLU + down)\n", T, K, E, L.order.size(), us, flop / us * 1e-6);
 }
