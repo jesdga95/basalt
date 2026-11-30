@@ -344,23 +344,25 @@ struct DsparkDrafter::Impl {
             return false;
         }
 
-        // the main model's output matrix (the drafter has none of its own): read in place on its card, else copied from it
+        // the main model's output matrix (the drafter has none of its own): read in place on the card that runs the
+        // head, else copied from that card
         const DevTensor* h = main.tensor("output.weight");
         if (!h) {
             err = "dspark: the main model has no output matrix";
             return false;
         }
+        const int head_dev = main.card_device(main.head_card());
         head.type = h->type;
-        if (device == main.device()) {
+        if (device == head_dev) {
             head.p = h->ptr;
         } else {
             if (!alloc(&head.p, h->bytes)) {
                 err = "dspark: out of device memory (output matrix)";
                 return false;
             }
-            core::LoadItem it;   // copied from the main card once the pass has placed it there
+            core::LoadItem it;   // copied from the head card once the pass has placed it there
             it.from = (const uint8_t*) h->ptr;
-            it.from_device = main.device();
+            it.from_device = head_dev;
             it.bytes = h->bytes;
             it.dev = head.p;
             it.device = dev;

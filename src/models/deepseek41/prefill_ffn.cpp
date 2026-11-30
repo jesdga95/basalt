@@ -1,4 +1,5 @@
-// src/models/deepseek41/prefill_ffn.cpp - the routed and shared experts over a chunk of prompt tokens.
+// src/models/deepseek41/prefill_ffn.cpp - the routed and shared experts over a chunk of prompt tokens. With gpu-mode
+// split one instance runs one card's layers: its buffers live on that device and it stages experts from that card's tier.
 //
 // Routed: the (token, slot) pairs of the chunk are grouped by expert; each expert's blob is staged once (copied from the
 // VRAM tier or the pinned RAM tier, else read from the file) and runs over all its tokens on the MMQ products (gate/up,
@@ -59,8 +60,10 @@ ExpertTails tails_of(const ExpertLayer& el, const uint8_t* blobs, const int32_t*
 
 class Impl final : public PrefillFfn {
 public:
-    Impl(const DsModel& m, LayerOps& ops, int cap) : m_(m), g_(m.geo()), ops_(ops), cap_(cap) {}
+    Impl(const DsModel& m, LayerOps& ops, int cap, int card)
+        : m_(m), g_(m.geo()), ops_(ops), cap_(cap), device_(m.card_device(card)), tier_lo_(m.tier_lo(card)) {}
     ~Impl() override {
+        core::OnDevice here(device_);
         stop_prefetch();
         for (cudaEvent_t e : pf_events_) cudaEventDestroy(e);
         for (const auto& o : pf_out_) cudaEventDestroy(o.first);
@@ -73,6 +76,7 @@ public:
     }
 
     bool init(std::string& err) {
+        core::OnDevice here(device_);
         namespace mmq = basalt::prefill::mmq;
         for (const ExpertLayer& e : m_.pack().experts)
             if (!mmq::fits(e.gu_type, 2 * g_.n_ff_exp) || !mmq::fits(e.d_type, g_.n_embd)) {
@@ -145,6 +149,7 @@ public:
 
     bool routed(int il, int T, const float* x, const int32_t* ids, const float* w, float* out, void* stream,
                 std::string& err) override {
+        core::OnDevice here(device_);
         namespace mmq = basalt::prefill::mmq;
         const int K = g_.n_used;
         const ExpertLayer& el = m_.pack().experts[(size_t) il];
@@ -160,7 +165,7 @@ public:
             tier_ = ops_.expert_tier(terr);
             if (!tier_ && !terr.empty()) basalt::log::warn("basalt deepseek41", "prefill reads experts from the file (%s)", terr.c_str());
         }
-        if (il == 0) {
+        if (il == tier_lo_) {   // this card's first layer of the chunk: the read-ahead starts over
             stop_prefetch();
             ahead_ = false;
             if (tier_ && (int64_t) T * K >= prefillp::kAheadPairs) ahead_ = start_ahead();
@@ -204,7 +209,7 @@ public:
                 const int e = used[b0 + (size_t) q];
                 uint8_t* dst = B.blobs + staged_stride(el) * (size_t) q;
                 core::ExpertTier::Source src;
-                if (tier_) src = tier_->locate(il, e);
+                if (tier_) src = tier_->locate(il - tier_lo_, e);
                 if (src.dev) {
                     cudaMemcpyAsync(dst, src.dev, L.bytes, cudaMemcpyDeviceToDevice, copy_);
                 } else if (src.pinned) {
@@ -287,6 +292,8 @@ public:
             b0 += (size_t) nb;
             pos += rows;
         }
+        if (m_.cards() > 1 && il == tier_lo_ + run_layers_ - 1)   // the pinned staging is shared: the card's DMA out
+            cudaStreamSynchronize(copy_);                         // of it must end before the other card stages into it
         if (!finish_share(share, stream, err)) return false;
         cudaMemcpyAsync(map_, map_h_.data(), (size_t) T * K * 4, cudaMemcpyHostToDevice, st);
         weighted_sum_tokens(rows_, map_, w, T, K, g_.n_embd, out, stream);
@@ -294,6 +301,7 @@ public:
     }
 
     bool shared(int il, int T, const float* x, float* out, void* stream, std::string& err) override {
+        core::OnDevice here(device_);
         auto Tn = [&](const char* s) { return m_.tensor(il, s); };
         const DevTensor *gt = Tn("ffn_gate_shexp.weight"), *up = Tn("ffn_up_shexp.weight"), *dn = Tn("ffn_down_shexp.weight");
         if (!gt || !up || !dn) {
@@ -325,6 +333,7 @@ public:
     }
 
     bool dense_rows(const void* w, int type, int rows, int cols, const float* x, int T, float* out, void* stream) override {
+        core::OnDevice here(device_);
         namespace mmq = basalt::prefill::mmq;
         if (!mmq::fits(type, rows) || mmq::q8_bytes(kSharedRows, cols) > mmq::q8_bytes(max_rows_, g_.n_embd)) return false;
         for (int t0 = 0; t0 < T; t0 += kSharedRows) {
@@ -358,7 +367,7 @@ private:
         int cpu_rows = 0;
         int64_t cpu_at = 0;                      // the CPU rows' first row in the layer's rows
         bool peer = false;                       // the second card took a share
-        int layer = -1;                          // whose: the share of that layer's card joins it
+        int layer = -1;                          // whose (the tier's layer): the share of that card joins it
         std::thread cpu_thread;
         void join() {
             if (cpu_thread.joinable()) cpu_thread.join();
@@ -392,12 +401,13 @@ private:
     bool start_peer(int il, int T, const float* x, const std::vector<std::vector<int32_t>>& by, const std::vector<int>& peer,
                     int64_t at, int64_t& end, void* stream, std::string& err) {
         const int K = g_.n_used;
+        const int tl = il - tier_lo_;   // the card's tier knows its layers from 0
         std::vector<std::vector<int32_t>> tok(peer.size());
         std::vector<prefill::PeerShare::Expert> ex;
         end = at;
         for (size_t i = 0; i < peer.size(); ++i) {
             const int e = peer[i];
-            const core::ExpertTier::Source src = tier_->locate(il, e);
+            const core::ExpertTier::Source src = tier_->locate(tl, e);
             for (int32_t p : by[(size_t) e]) {
                 tok[i].push_back(p / K);
                 map_h_[(size_t) p] = (int32_t) end++;
@@ -409,29 +419,30 @@ private:
             x1.n = (int) tok[i].size();
             ex.push_back(x1);
         }
-        return tier_->share_for(il)->run(share_layer(il), x, T, ex, rows_ + (size_t) at * (size_t) g_.n_embd, stream, err);
+        return tier_->share_for(tl)->run(share_layer(il), x, T, ex, rows_ + (size_t) at * (size_t) g_.n_embd, stream, err);
     }
 
     // The second card's experts of layer `il` in a long chunk start their staging before its routing.
     void prepare_peer(int il) {
-        if (!tier_->share_for(il)) return;
+        const int tl = il - tier_lo_;   // the tier's and this card's own layer index
+        if (!tier_->share_for(tl)) return;
         std::vector<prefill::PeerShare::Expert> ex;
         for (int e = 0; e < g_.n_expert; ++e) {
-            if (!on_peer_[(size_t) il][(size_t) e]) continue;
-            const core::ExpertTier::Source src = tier_->locate(il, e);
+            if (!on_peer_[(size_t) tl][(size_t) e]) continue;
+            const core::ExpertTier::Source src = tier_->locate(tl, e);
             prefill::PeerShare::Expert x1;
             x1.blob = src.peer ? src.peer : src.pinned;
             x1.on_peer = src.peer != nullptr;
             ex.push_back(x1);
         }
-        if (!ex.empty()) tier_->share_for(il)->prepare(share_layer(il), ex);
+        if (!ex.empty()) tier_->share_for(tl)->prepare(share_layer(il), ex);
     }
 
     // Of the RAM experts `ram` (highest ids first, `rows` each), how many the second card takes beside its own experts. In a
-    // long chunk (`tokens` > 0) the main card's link reads ahead while the layer's attention runs.
-    int peer_count(int il, const std::vector<int64_t>& ram_rows, int64_t main_rows, double main_bytes, int64_t peer_rows,
+    // long chunk (`tokens` > 0) the main card's link reads ahead while the layer's attention runs. `layer` is the tier's.
+    int peer_count(int layer, const std::vector<int64_t>& ram_rows, int64_t main_rows, double main_bytes, int64_t peer_rows,
                    int tokens = 0) const {
-        return tier_->peer_take(il, ram_rows, main_rows, main_bytes, peer_rows, tokens, prefillp::kPreRouteCycles);
+        return tier_->peer_take(layer, ram_rows, main_rows, main_bytes, peer_rows, tokens, prefillp::kPreRouteCycles);
     }
 
     bool share_buffers(std::string& err) {
@@ -448,9 +459,10 @@ private:
     bool plan_share(int il, int T, const float* x, const std::vector<std::vector<int32_t>>& by, std::vector<int>& used, Share& s,
                     void* stream, std::string& err) {
         const int K = g_.n_used;
+        const int tl = il - tier_lo_;   // the card's tier knows its layers from 0
         if ((int64_t) T * K >= prefillp::kAheadPairs) return true;
         int pinned = 0;
-        for (int e : used) pinned += tier_->locate(il, e).pinned != nullptr;
+        for (int e : used) pinned += tier_->locate(tl, e).pinned != nullptr;
         if (pinned == 0 && !tier_->peer()) return true;
         if (!share_buffers(err)) return false;
         const size_t n = (size_t) g_.n_embd;
@@ -460,7 +472,7 @@ private:
         std::vector<int32_t> tok_row((size_t) T, -1);
         for (int c = 1; c <= kCpuRows; ++c) {
             for (int e : used) {
-                const core::ExpertTier::Source src = tier_->locate(il, e);
+                const core::ExpertTier::Source src = tier_->locate(tl, e);
                 if (!src.pinned || (int) by[(size_t) e].size() != c || stays[(size_t) e]) continue;
                 if (s.cpu_rows + c > pinned - (int) s.jobs.size() - 1 || rows + c > prefillp::kShareRows) break;
                 kernels::cpu::ExpertJobMulti j;
@@ -491,7 +503,7 @@ private:
             double main_bytes = 0;
             for (int e : used) {
                 if (stays[(size_t) e]) continue;
-                const core::ExpertTier::Source src = tier_->locate(il, e);
+                const core::ExpertTier::Source src = tier_->locate(tl, e);
                 const int64_t c = (int64_t) by[(size_t) e].size();
                 if (src.peer) {
                     peer.push_back(e);
@@ -506,7 +518,7 @@ private:
             std::reverse(ram.begin(), ram.end());   // the main card walks ids upward, the second card takes from the top
             std::vector<int64_t> ram_rows;
             for (int e : ram) ram_rows.push_back((int64_t) by[(size_t) e].size());
-            const int take = peer_count(il, ram_rows, main_rows, main_bytes, peer_rows);
+            const int take = peer_count(tl, ram_rows, main_rows, main_bytes, peer_rows);
             peer.insert(peer.end(), ram.begin(), ram.begin() + take);
             for (int e : peer) stays[(size_t) e] = 1;
         }
@@ -517,7 +529,7 @@ private:
         if (!peer.empty()) {
             if (!start_peer(il, T, x, by, peer, at, at, stream, err)) return false;
             s.peer = true;
-            s.layer = il;
+            s.layer = tl;
         }
         s.cpu_at = at;
         for (size_t i = 0; i < s.pair.size(); ++i) map_h_[(size_t) s.pair[i]] = (int32_t) (at + (int64_t) i);
@@ -526,8 +538,8 @@ private:
             err = "deepseek41: reading a short read's activations failed";
             return false;
         }
-        s.cpu_thread = std::thread([this, il, &s] {
-            const kernels::cpu::NativeFmt& f = tier_->fmt(il);
+        s.cpu_thread = std::thread([this, tl, &s] {
+            const kernels::cpu::NativeFmt& f = tier_->fmt(tl);
             for (size_t i = 0; i < s.act_tokens.size(); ++i)
                 kernels::cpu::native_quant_act(f, hx_ + (size_t) s.act_tokens[i] * g_.n_embd, act_ + i * kernels::cpu::kNativeActBytes);
             tier_->pool()->run_split_multi_native(f, s.jobs.data(), (int) s.jobs.size());
@@ -547,9 +559,9 @@ private:
 
     // Which experts of each layer the second card computes in a long chunk: its own, and the RAM ones it reads over its
     // own link where that prices lower, at the layer's tokens with every expert taking an even share of the rows (the
-    // groups are staged before the routing is known).
+    // groups are staged before the routing is known). The card's layers, in its order: l is the tier's index too.
     void plan_peer() {
-        const int nl = g_.n_layers, K = g_.n_used, NE = g_.n_expert;
+        const int nl = run_layers_, K = g_.n_used, NE = g_.n_expert;
         on_peer_.assign((size_t) nl, std::vector<uint8_t>((size_t) NE, 0));
         if (!tier_->peer_share()) return;
         for (int l = 0; l < run_layers_; ++l) {
@@ -566,7 +578,7 @@ private:
                     ram.push_back(e);
                 } else {
                     main_rows += each;
-                    if (!src.dev) main_bytes += (double) m_.pack().experts[(size_t) l].blob_bytes;
+                    if (!src.dev) main_bytes += (double) m_.pack().experts[(size_t) (tier_lo_ + l)].blob_bytes;
                 }
             }
             const int take = peer_count(l, std::vector<int64_t>(ram.size(), each), main_rows, main_bytes, peer_rows,
@@ -577,9 +589,9 @@ private:
 
     // Brings the experts only the file holds, in the order the products take them, a ring's worth ahead of them into
     // the pinned ring. Piece `seq` of that order sits in ring slot seq % ring_pieces_; a slot is read again once the copy
-    // out of it is done.
+    // out of it is done. The card's layers, in its order: l is the tier's index too.
     bool start_ahead() {
-        const int nl = g_.n_layers;
+        const int nl = run_layers_;
         plan_peer();
         pf_idx_.assign((size_t) nl, std::vector<int32_t>((size_t) g_.n_expert, -1));
         pf_list_.assign((size_t) nl, {});
@@ -611,7 +623,7 @@ private:
             pf_on_ = true;
             pf_th_ = std::thread([this] { prefetch_loop(run_layers_); });
         }
-        prepare_peer(0);
+        prepare_peer(tier_lo_);
         return true;
     }
 
@@ -673,9 +685,9 @@ private:
     // card's experts stay where they are.
     bool issue_next(std::string& err) {
         const int G = (g_.n_expert + kStageExperts - 1) / kStageExperts;
-        const int l = (int) (issued_ / G), g = (int) (issued_ % G);
+        const int l = (int) (issued_ / G), g = (int) (issued_ % G);   // the card's layer, in its order
         Stage& D = dstage_[issued_ % prefillp::kAheadSlots];
-        const ExpertLayer& el = m_.pack().experts[(size_t) l];
+        const ExpertLayer& el = m_.pack().experts[(size_t) (tier_lo_ + l)];
         int64_t last = -1;   // the group's last ring piece
         if (pf_on_)
             for (int q = 0; q < kStageExperts && g * kStageExperts + q < g_.n_expert; ++q)
@@ -741,7 +753,7 @@ private:
         }
         // the main card's rows first, expert by expert (the second card's experts take none here); the second card's block
         // after them
-        const std::vector<uint8_t>& away = on_peer_[(size_t) il];
+        const std::vector<uint8_t>& away = on_peer_[(size_t) (il - tier_lo_)];
         auto here = [&](int e) { return away[(size_t) e] ? (int64_t) 0 : (int64_t) by[(size_t) e].size(); };
         std::vector<int32_t> tok;
         std::vector<int64_t> start((size_t) NE + 1, 0);
@@ -760,7 +772,7 @@ private:
         cudaMemcpyAsync(tok_all_, tok.data(), tok.size() * 4, cudaMemcpyHostToDevice, st);
         int64_t end = 0;
         if (!peer.empty() && !start_peer(il, T, x, by, peer, (int64_t) tok.size(), end, st, err)) return false;
-        if (il + 1 < run_layers_) prepare_peer(il + 1);
+        if (il + 1 - tier_lo_ < run_layers_) prepare_peer(il + 1);
 
         for (int g = 0; g < G; ++g) {
             while (issued_ <= consumed_)
@@ -833,9 +845,13 @@ private:
             while (issued_ < std::min<int64_t>(consumed_ + prefillp::kAheadSlots, (int64_t) run_layers_ * G))
                 if (!issue_next(err)) return false;
         }
-        if (!peer.empty() && !tier_->share_for(il)->join(st, err)) return false;
+        if (!peer.empty() && !tier_->share_for(il - tier_lo_)->join(st, err)) return false;
         cudaMemcpyAsync(map_, map_h_.data(), (size_t) T * K * 4, cudaMemcpyHostToDevice, st);
         weighted_sum_tokens(rows_, map_, w, T, K, g_.n_embd, out, st);
+        if (m_.cards() > 1 && il == tier_lo_ + run_layers_ - 1) {   // the pinned ring is shared: this card leaves no
+            stop_prefetch();                                       // read of it queued for the other card's turn
+            cudaStreamSynchronize(copy_);
+        }
         return true;
     }
 
@@ -853,7 +869,7 @@ private:
 
     void prefetch_loop(int nl) {
         for (int l = 0; l < nl; ++l) {
-            const ExpertLayer& el = m_.pack().experts[(size_t) l];
+            const ExpertLayer& el = m_.pack().experts[(size_t) (tier_lo_ + l)];
             const std::vector<int>& list = pf_list_[(size_t) l];
             for (size_t i0 = 0; i0 < list.size();) {
                 const int64_t s0 = pf_base_[(size_t) l] + (int64_t) i0;
@@ -949,6 +965,8 @@ private:
     std::vector<std::vector<int>> pf_list_;
     std::vector<int64_t> pf_base_;             // [layer] the ring order's first piece of the layer
     int cap_;
+    const int device_;    // the card this runs on (the main device with one card)
+    const int tier_lo_;   // the global layer its tier's layer 0 covers: a tier call's index is il - tier_lo_
     int64_t max_rows_ = 0;               // (token, slot) rows one launch handles
     size_t slot_ = 0;
     std::vector<void*> dev_;
@@ -964,8 +982,10 @@ private:
 
 }  // namespace
 
-std::unique_ptr<PrefillFfn> make_prefill_ffn(const DsModel& model, LayerOps& ops, int max_tokens, std::string& err) {
-    auto p = std::make_unique<Impl>(model, ops, max_tokens);
+std::unique_ptr<PrefillFfn> make_prefill_ffn(const DsModel& model, LayerOps& ops, int max_tokens, std::string& err,
+                                             int card) {
+    core::OnDevice here(model.card_device(card));   // the launch context binds to the card that runs the products
+    auto p = std::make_unique<Impl>(model, ops, max_tokens, card);
     if (!p->init(err)) return nullptr;
     return p;
 }
