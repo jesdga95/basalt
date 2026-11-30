@@ -333,14 +333,20 @@ __device__ __forceinline__ uint32_t fp32_to_ordered(float f) {
     return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
 }
 
-// Fast exact top-K selection reading precomputed FP32 scores from scores_buf via 256-bin order-preserving radix
-// histogram (<= 4 histogram scans + 1 emit scan vs 23 scans in 20-step binary search, bit-exact on all finite FP32).
-__global__ void dsa_indexer_select_cached_kernel(const float* __restrict__ scores_buf, int scores_stride,
-                                                 const int32_t* __restrict__ pos, int top_k, int win_size,
-                                                 int32_t* __restrict__ out_idx) {
+constexpr int kDsaTopkThreads = 1024;
+constexpr int kDsaTopkMax = 2048;
+
+// Fast 1024-thread 2-pass float4 smem-compacted top-K selection reading precomputed FP32 scores from scores_buf.
+// Preserves exact ordering: strictly-above (> thr) indices ascending first, then lowest-index ties (== thr) ascending,
+// then trailing sliding window [seq_len - swa_n .. seq_len - 1], then -1 padding.
+__global__ void __launch_bounds__(kDsaTopkThreads) dsa_indexer_select_cached_kernel(
+    const float* __restrict__ scores_buf, int scores_stride, const int32_t* __restrict__ pos, int top_k, int win_size,
+    int32_t* __restrict__ out_idx) {
     bk::pdl_wait();
     const int t = blockIdx.x;
-    const int tid = threadIdx.x;   // blockDim.x == 256
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
     const int width = top_k + win_size;
     int32_t* dst = out_idx + (size_t) t * width;
     const int p = pos[t];
@@ -350,124 +356,252 @@ __global__ void dsa_indexer_select_cached_kernel(const float* __restrict__ score
     const int keep_k = older_n < top_k ? older_n : top_k;
 
     if (older_n <= top_k) {
-        for (int i = tid; i < width; i += blockDim.x) {
-            if (i < seq_len) dst[i] = i;
-            else dst[i] = -1;
+        for (int i = tid; i < width; i += kDsaTopkThreads) {
+            dst[i] = (i < seq_len) ? i : -1;
         }
         return;
     }
 
     const float* sc_row = scores_buf + (size_t) t * scores_stride;
-    __shared__ uint32_t s_hist[256];
+    constexpr int kHistBins = 2048;  // top 11 bits of ordered key (shift 21)
+    __shared__ uint32_t hist[kHistBins];
+    __shared__ int gt_ids[kDsaTopkMax];
+    __shared__ uint32_t eq_keys[kDsaTopkMax];
+    __shared__ int eq_ids[kDsaTopkMax];
+    __shared__ int wsum[32];
+    __shared__ int s_thr_bin, s_need, s_gt_cnt, s_eq_cnt, s_base;
     __shared__ uint32_t s_prefix;
-    __shared__ uint32_t s_mask;
-    __shared__ int s_gt_count;
-    __shared__ int s_done;
-    __shared__ int s_gt_pos;
-    __shared__ int s_eq_pos;
 
+    for (int i = tid; i < kHistBins; i += kDsaTopkThreads) hist[i] = 0u;
     if (tid == 0) {
-        s_prefix = 0u;
-        s_mask = 0u;
-        s_gt_count = 0;
-        s_done = 0;
+        s_thr_bin = 0;
+        s_need = keep_k;
+        s_gt_cnt = 0;
+        s_eq_cnt = 0;
+        s_base = 0;
     }
     __syncthreads();
 
-    for (int shift = 24; shift >= 0; shift -= 8) {
-        if (s_done) break;
-        const uint32_t cur_prefix = s_prefix;
-        const uint32_t cur_mask = s_mask;
-        s_hist[tid] = 0u;
-        __syncthreads();
+    const int misalign = (int) ((((uintptr_t) sc_row) >> 2) & 3u);
+    const int head = min(older_n, (4 - misalign) & 3);
+    const int n4 = (older_n - head) >> 2;
+    const int tail_start = head + (n4 << 2);
+    const float4* __restrict__ s4 = reinterpret_cast<const float4*>(sc_row + head);
 
-        for (int j = tid; j < older_n; j += blockDim.x) {
-            const uint32_t key = fp32_to_ordered(sc_row[j]);
-            if ((key & cur_mask) == cur_prefix) {
-                atomicAdd(&s_hist[(key >> shift) & 0xffu], 1u);
-            }
+    auto hist_add_warp = [&](bool valid, uint32_t bin) {
+        const uint32_t key = valid ? bin : 0xffffffffu;
+        const uint32_t m = __match_any_sync(0xffffffffu, key);
+        if (valid && lane == (__ffs(m) - 1)) atomicAdd(&hist[bin], (uint32_t) __popc(m));
+    };
+
+    // Pass 1: coalesced float4 scan -> 11-bit histogram.
+    if (tid < head) atomicAdd(&hist[fp32_to_ordered(sc_row[tid]) >> 21], 1u);
+    for (int base = 0; base < n4; base += kDsaTopkThreads) {
+        const int i4 = base + tid;
+        const bool in_b = i4 < n4;
+        const float4 fv = in_b ? s4[i4] : make_float4(0.f, 0.f, 0.f, 0.f);
+        hist_add_warp(in_b, in_b ? (fp32_to_ordered(fv.x) >> 21) : 0u);
+        hist_add_warp(in_b, in_b ? (fp32_to_ordered(fv.y) >> 21) : 0u);
+        hist_add_warp(in_b, in_b ? (fp32_to_ordered(fv.z) >> 21) : 0u);
+        hist_add_warp(in_b, in_b ? (fp32_to_ordered(fv.w) >> 21) : 0u);
+    }
+    if (tid < (older_n - tail_start)) atomicAdd(&hist[fp32_to_ordered(sc_row[tail_start + tid]) >> 21], 1u);
+    __syncthreads();
+
+    // Parallel reverse suffix scan over 2048 bins (2 bins/thread).
+    {
+        const int b0 = tid * 2, b1 = b0 + 1;
+        const int c0 = (int) hist[b0], c1 = (int) hist[b1];
+        int pair_above = c0 + c1;
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) {
+            const int y = __shfl_down_sync(0xffffffffu, pair_above, o);
+            if (lane + o < 32) pair_above += y;
+        }
+        if (lane == 0) wsum[warp] = pair_above;
+        __syncthreads();
+        int hi_warps = 0;
+#pragma unroll
+        for (int w = 0; w < 32; ++w) {
+            if (w > warp) hi_warps += wsum[w];
+        }
+        const int above_b0 = pair_above + hi_warps;
+        const int above_b1 = above_b0 - c0;
+        const int strict_b1 = above_b1 - c1;
+        if (above_b1 >= keep_k && strict_b1 < keep_k) {
+            s_thr_bin = b1;
+            s_need = keep_k - strict_b1;
+        } else if (above_b0 >= keep_k && above_b1 < keep_k) {
+            s_thr_bin = b0;
+            s_need = keep_k - above_b1;
         }
         __syncthreads();
+    }
 
-        if (tid == 0) {
-            int sum = s_gt_count;
-            uint32_t sel_b = 0u;
-            int bin_cnt = 0;
-            for (int b = 255; b >= 0; --b) {
-                const int c = (int) s_hist[b];
-                if (sum + c >= keep_k) {
-                    sel_b = (uint32_t) b;
-                    bin_cnt = c;
-                    break;
+    const uint32_t thr_bin = (uint32_t) s_thr_bin;
+
+    // Pass 2: coalesced float4 compaction of > thr_bin and == thr_bin entries.
+    auto emit_val = [&](float v, int idx) {
+        const uint32_t key = fp32_to_ordered(v);
+        const uint32_t bin = key >> 21;
+        if (bin > thr_bin) {
+            const int p_gt = atomicAdd(&s_gt_cnt, 1);
+            if (p_gt < kDsaTopkMax) gt_ids[p_gt] = idx;
+        } else if (bin == thr_bin) {
+            const int p_eq = atomicAdd(&s_eq_cnt, 1);
+            if (p_eq < kDsaTopkMax) {
+                eq_keys[p_eq] = key;
+                eq_ids[p_eq] = idx;
+            }
+        }
+    };
+
+    if (tid < head) emit_val(sc_row[tid], tid);
+    for (int i4 = tid; i4 < n4; i4 += kDsaTopkThreads) {
+        const float4 fv = s4[i4];
+        const int idx0 = head + (i4 << 2);
+        emit_val(fv.x, idx0);
+        emit_val(fv.y, idx0 + 1);
+        emit_val(fv.z, idx0 + 2);
+        emit_val(fv.w, idx0 + 3);
+    }
+    if (tid < (older_n - tail_start)) emit_val(sc_row[tail_start + tid], tail_start + tid);
+    __syncthreads();
+
+    const int need_in_bin = s_need;
+    const int eq_cnt = s_eq_cnt;
+    int gt_total = s_gt_cnt;
+    int exact_eq_cnt = 0;
+
+    if (eq_cnt <= kDsaTopkMax && keep_k <= kDsaTopkMax) {
+        int N = 1;
+        while (N < eq_cnt) N <<= 1;
+        for (int i = eq_cnt + tid; i < N; i += kDsaTopkThreads) {
+            eq_keys[i] = 0u;
+            eq_ids[i] = INT32_MAX;
+        }
+        __syncthreads();
+        for (int k = 2; k <= N; k <<= 1) {
+            for (int j = k >> 1; j > 0; j >>= 1) {
+                for (int i = tid; i < N; i += kDsaTopkThreads) {
+                    const int ix = i ^ j;
+                    if (ix > i) {
+                        const bool up = (i & k) == 0;
+                        const uint32_t ka = eq_keys[i], kb = eq_keys[ix];
+                        const int ia = eq_ids[i], ib = eq_ids[ix];
+                        const bool a_worse = (ka < kb) || (ka == kb && ia > ib);
+                        if (a_worse == up) {
+                            eq_keys[i] = kb; eq_keys[ix] = ka;
+                            eq_ids[i] = ib; eq_ids[ix] = ia;
+                        }
+                    }
                 }
-                sum += c;
+                __syncthreads();
             }
-            s_gt_count = sum;
-            s_prefix = cur_prefix | (sel_b << shift);
-            s_mask = cur_mask | (0xffu << shift);
-            if (sum + bin_cnt == keep_k) s_done = 1;
         }
-        __syncthreads();
-    }
-
-    const uint32_t prefix = s_prefix;
-    const uint32_t prefix_hi = prefix | ~s_mask;
-    __shared__ int s_warp_gt[8];
-    __shared__ int s_warp_eq[8];
-    if (tid == 0) {
-        s_gt_pos = 0;
-        s_eq_pos = s_gt_count;
-    }
-    __syncthreads();
-
-    // Deterministic compaction in ascending index order (ties at the k-th score break by lowest index).
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-    const uint32_t lane_lt = (1u << lane) - 1u;
-    for (int base = 0; base < older_n; base += blockDim.x) {
-        const int j = base + tid;
-        bool is_gt = false;
-        bool is_eq = false;
-        if (j < older_n) {
-            const uint32_t key = fp32_to_ordered(sc_row[j]);
-            is_gt = key > prefix_hi;
-            is_eq = !is_gt && (key >= prefix);
-        }
-        const uint32_t gt_mask = __ballot_sync(0xffffffffu, is_gt);
-        const uint32_t eq_mask = __ballot_sync(0xffffffffu, is_eq);
-        if (lane == 0) {
-            s_warp_gt[warp] = __popc(gt_mask);
-            s_warp_eq[warp] = __popc(eq_mask);
-        }
-        __syncthreads();
+        const uint32_t thr_key = eq_keys[need_in_bin - 1];
+        int split_hi = 0;
         if (tid == 0) {
-            int gp = s_gt_pos;
-            int ep = s_eq_pos;
-            for (int w = 0; w < 8; ++w) {
-                const int gc = s_warp_gt[w];
-                const int ec = s_warp_eq[w];
-                s_warp_gt[w] = gp;
-                s_warp_eq[w] = ep;
-                gp += gc;
-                ep += ec;
+            int lo = 0, hi = need_in_bin;
+            while (lo < hi) {
+                const int mid = (lo + hi) >> 1;
+                if (eq_keys[mid] > thr_key) lo = mid + 1;
+                else hi = mid;
             }
-            s_gt_pos = gp;
-            s_eq_pos = ep;
+            s_base = lo;
         }
         __syncthreads();
-        if (is_gt) {
-            const int slot = s_warp_gt[warp] + __popc(gt_mask & lane_lt);
-            if (slot < keep_k) dst[slot] = j;
-        } else if (is_eq) {
-            const int slot = s_warp_eq[warp] + __popc(eq_mask & lane_lt);
-            if (slot < keep_k) dst[slot] = j;
-        }
+        split_hi = s_base;
+        for (int i = tid; i < split_hi; i += kDsaTopkThreads) gt_ids[gt_total + i] = eq_ids[i];
+        gt_total += split_hi;
+        exact_eq_cnt = need_in_bin - split_hi;
         __syncthreads();
+
+        int Ng = 1;
+        while (Ng < gt_total) Ng <<= 1;
+        for (int i = gt_total + tid; i < Ng; i += kDsaTopkThreads) gt_ids[i] = INT32_MAX;
+        __syncthreads();
+        for (int k = 2; k <= Ng; k <<= 1) {
+            for (int j = k >> 1; j > 0; j >>= 1) {
+                for (int i = tid; i < Ng; i += kDsaTopkThreads) {
+                    const int ix = i ^ j;
+                    if (ix > i) {
+                        const bool up = (i & k) == 0;
+                        const int a = gt_ids[i], b = gt_ids[ix];
+                        if ((a > b) == up) { gt_ids[i] = b; gt_ids[ix] = a; }
+                    }
+                }
+                __syncthreads();
+            }
+        }
+        for (int i = tid; i < gt_total; i += kDsaTopkThreads) dst[i] = gt_ids[i];
+        for (int i = tid; i < exact_eq_cnt; i += kDsaTopkThreads) dst[gt_total + i] = eq_ids[split_hi + i];
+    } else {
+        if (tid == 0) s_prefix = thr_bin << 21;
+        __syncthreads();
+        for (int pass = 0; pass < 3; ++pass) {
+            const int shift = 14 - 7 * pass;
+            if (tid < 128) hist[tid] = 0u;
+            __syncthreads();
+            const uint32_t prefix = s_prefix;
+            for (int j = tid; j < older_n; j += kDsaTopkThreads) {
+                const uint32_t key = fp32_to_ordered(sc_row[j]);
+                if ((key >> (shift + 7)) == (prefix >> (shift + 7))) atomicAdd(&hist[(key >> shift) & 127u], 1u);
+            }
+            __syncthreads();
+            if (tid == 0) {
+                int need = s_need, cum = 0, sel = 0;
+                for (int b = 127; b >= 0; --b) {
+                    if (cum + (int) hist[b] >= need) { sel = b; break; }
+                    cum += (int) hist[b];
+                }
+                s_need = need - cum;
+                s_prefix = prefix | ((uint32_t) sel << shift);
+            }
+            __syncthreads();
+        }
+        const uint32_t thr = s_prefix;
+        const int need_eq = s_need;
+        const int gt_expected = keep_k - need_eq;
+        __shared__ int s_wgt[32], s_weq[32], s_gp, s_ep;
+        if (tid == 0) { s_gp = 0; s_ep = gt_expected; }
+        __syncthreads();
+        const uint32_t lane_lt = (1u << lane) - 1u;
+        for (int base = 0; base < older_n; base += kDsaTopkThreads) {
+            const int j = base + tid;
+            bool is_gt = false, is_eq = false;
+            if (j < older_n) {
+                const uint32_t key = fp32_to_ordered(sc_row[j]);
+                is_gt = key > thr;
+                is_eq = key == thr;
+            }
+            const uint32_t gm = __ballot_sync(0xffffffffu, is_gt);
+            const uint32_t em = __ballot_sync(0xffffffffu, is_eq);
+            if (lane == 0) { s_wgt[warp] = __popc(gm); s_weq[warp] = __popc(em); }
+            __syncthreads();
+            if (tid == 0) {
+                int gp = s_gp, ep = s_ep;
+                for (int w = 0; w < 32; ++w) {
+                    const int gc = s_wgt[w], ec = s_weq[w];
+                    s_wgt[w] = gp; s_weq[w] = ep;
+                    gp += gc; ep += ec;
+                }
+                s_gp = gp; s_ep = ep;
+            }
+            __syncthreads();
+            if (is_gt) {
+                const int slot = s_wgt[warp] + __popc(gm & lane_lt);
+                if (slot < keep_k) dst[slot] = j;
+            } else if (is_eq) {
+                const int slot = s_weq[warp] + __popc(em & lane_lt);
+                if (slot < keep_k) dst[slot] = j;
+            }
+            __syncthreads();
+        }
     }
 
-    for (int i = tid; i < width - keep_k; i += blockDim.x) {
-        if (i < swa_n) dst[keep_k + i] = seq_len - swa_n + i;
-        else dst[keep_k + i] = -1;
+    for (int i = tid; i < width - keep_k; i += kDsaTopkThreads) {
+        dst[keep_k + i] = (i < swa_n) ? (seq_len - swa_n + i) : -1;
     }
 }
 
@@ -1192,8 +1326,8 @@ void dsa_indexer_topk_merge(const float* iq, const float* iweights, const uint8_
         dsa_indexer_score_kernel<<<dim3(xblocks, n_tokens), 256, 0, st>>>(
             iq, iweights, idx_k_cache, pos, idx_heads, idx_dim, top_k, win_size, fp8, scores_buf, scores_stride);
     }
-    bk::launch_pdl(dsa_indexer_select_cached_kernel, dim3((unsigned) n_tokens), dim3(256), 0, st, scores_buf,
-                   scores_stride, pos, top_k, win_size, out_idx);
+    bk::launch_pdl(dsa_indexer_select_cached_kernel, dim3((unsigned) n_tokens), dim3(kDsaTopkThreads), 0, st,
+                   scores_buf, scores_stride, pos, top_k, win_size, out_idx);
 }
 
 void dsa_dequant_idx_k_bf16(const uint8_t* idx_k_cache, int k0, int n_keys, int idx_dim, bool fp8, uint16_t* k_bf16,
@@ -1213,7 +1347,7 @@ void dsa_indexer_reduce_tile(const float* dots, const float* iweights, const int
 void dsa_indexer_select_cached(const float* scores_buf, int scores_stride, const int32_t* pos, int n_tokens, int top_k,
                                int win_size, int32_t* out_idx, void* stream) {
     if (n_tokens <= 0) return;
-    dsa_indexer_select_cached_kernel<<<n_tokens, 256, 0, (cudaStream_t) stream>>>(
+    dsa_indexer_select_cached_kernel<<<n_tokens, kDsaTopkThreads, 0, (cudaStream_t) stream>>>(
         scores_buf, scores_stride, pos, top_k, win_size, out_idx);
 }
 
