@@ -1401,7 +1401,7 @@ void mtp_body(Model& m, SessionState& st, const float* hid, const int32_t* tok, 
         win_ffn(m, d.layer, n, s);
         // the head's first rows (scaled), of which the last is read: the drafter's pick is a proposal, so it scores fewer rows
         const int64_t nv = mtp_vocab(m);
-        Linear head = m.w.head;
+        Linear head = m.mtp_head.w ? m.mtp_head : m.w.head;   // (its NVFP4 copy has the nv rows alone)
         head.rows = nv;
         prod(m, head, wnorm(m, b.x, d.norm, b.xn, head.type, H, n, g.eps, s), b.hl, n, s);
         cudaMemcpyAsync(out, b.xn, (size_t) n * H * sizeof(float), cudaMemcpyDeviceToDevice, s);

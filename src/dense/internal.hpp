@@ -175,6 +175,7 @@ public:
     std::unique_ptr<vision::Mmproj> mmproj;
     std::unique_ptr<vision::CudaEncoder> encoder;
     BlockDrafter bd_dec;                         // the block drafter as decode windows run it (its products in Q8 planes)
+    Linear mtp_head;                             // the MTP drafter's head rows (mtp_vocab) as NVFP4 planes, when made (w null: none)
     std::vector<void*> owned;                    // device buffers the model allocated (Q8 plane copies, a wider workspace)
     std::vector<std::function<bool(void*)>> drafter_steps;   // bd_dec's forms, made once the weights have landed (attach_drafter)
     size_t drafter_tmp = 0;                      // the scratch they go through
