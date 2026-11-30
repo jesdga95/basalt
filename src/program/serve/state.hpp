@@ -128,6 +128,8 @@ public:
     /// Waits for the checkpoint save still on its way to the host, if any; a save that failed drops its checkpoint.  Every
     /// reader of a checkpoint's bytes (a restore, a copy, a park) calls it first.
     void ckd_finish();
+    /// Whether any card's save still in flight is keyed to these bytes (a checkpoint's `state_a`): they must not be freed.
+    bool ckd_inflight(const void* key) const;
     /// Writes the `CONV` line with the RAM tier's figures (a restore adds the tokens it returned and its ms), for
     /// every model after it parks or restores a conversation.
     void report_conversations(long long restored = -1, double restored_ms = 0);
