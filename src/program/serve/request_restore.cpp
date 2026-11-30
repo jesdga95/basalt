@@ -86,6 +86,10 @@ Flow Request::restore() {
     own_partial = false;
     own_partial_from0 = false;   // the slot holds a read that gave way (BYIELD)
     own_partial_chunk = 0;
+    const auto same_partial = [&](const BSlot& slot) {
+        return slot.partial && (slot.partial_prompt.empty() ||
+                                (slot.partial_prompt == ids32 && slot.partial_imgs == runtime_.req_imgs));
+    };
     if (in_slot) {
         slot_draft_out();
         solo_book = {std::move(runtime_.live), std::move(runtime_.live_imgs), runtime_.live_ok, runtime_.cvec_cached, std::move(runtime_.checks)};
@@ -103,13 +107,14 @@ Flow Request::restore() {
             runtime_.live_ok = runtime_.o.prompt_cache > 0;
             runtime_.checks = std::move(sb.checks);
             if (!slot_draft_in(slot_b)) runtime_.live_ok = false;
-            own_partial = sb.partial && (sb.partial_prompt.empty() || sb.partial_prompt == ids32);
+            own_partial = same_partial(sb);
             own_partial_from0 = sb.partial_from0;
             own_partial_chunk = sb.partial_chunk;
         }
         sb.cached = false;
         sb.partial = false;
         sb.partial_prompt.clear();
+        sb.partial_imgs.clear();
         sb.checks.clear();
         if (const Flow flow = slot_bind(); flow != Flow::proceed) return flow;
         slot_bound = true;
@@ -119,7 +124,7 @@ Flow Request::restore() {
     // slot 0 is the solo session: what an idle slot 0 holds is the live conversation, in place
     if (runtime_.slot0_solo() && !in_slot && !runtime_.bs.empty() && runtime_.bs[0].cached && !runtime_.bs[0].active) {
         BSlot& s0 = runtime_.bs[0];
-        own_partial = s0.partial && (s0.partial_prompt.empty() || s0.partial_prompt == ids32);
+        own_partial = same_partial(s0);
         own_partial_from0 = s0.partial_from0;
         own_partial_chunk = s0.partial_chunk;
         runtime_.live = std::move(s0.ids);
@@ -133,6 +138,7 @@ Flow Request::restore() {
         s0.cached = false;
         s0.partial = false;
         s0.partial_prompt.clear();
+        s0.partial_imgs.clear();
         if (!slot_draft_in(0)) runtime_.live_ok = false;   // the draft K/V with it
     }
     resume = 0;
@@ -152,6 +158,7 @@ Flow Request::restore() {
     // source too - its sessions are copied back below, so only the new part is read
     slot_source = -1;
     slot_tokens = 0;
+    resumed_partial = false;
     resumed_from0 = false;   // a prompt read parked in a slot (BYIELD) that had started at token 0
     resumed_chunk = 0;    // its chunk, if it was read beside decoding slots: its first part's plan
     slot_ck = nullptr;   // the slot's checkpoint the prompt continues from (else its end)
@@ -273,6 +280,7 @@ Flow Request::restore() {
     if (incoming) slot_source = -1;
     // a read that gave way in this slot, the same request again: on with it as if it had not stopped
     if (own_partial && from_live && !incoming && slot_source < 0) {
+        resumed_partial = true;
         resumed_from0 = own_partial_from0;
         resumed_chunk = own_partial_chunk;
     }
