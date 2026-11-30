@@ -1402,9 +1402,19 @@ void mtp_body(Model& m, SessionState& st, const float* hid, const int32_t* tok, 
         win_ffn(m, d.layer, n, s);
         // the head's first rows (scaled), of which the last is read: the drafter's pick is a proposal, so it scores fewer rows
         const int64_t nv = mtp_vocab(m);
-        Linear head = m.mtp_head.w ? m.mtp_head : m.w.head;   // (its NVFP4 copy has the nv rows alone)
-        head.rows = nv;
-        prod(m, head, wnorm(m, b.x, d.norm, b.xn, head.type, H, n, g.eps, s), b.hl, n, s);
+        const Linear& hd = m.mtp_head.w ? m.mtp_head : m.w.head;   // (its NVFP4 copy has the nv rows alone)
+        const void* hq = wnorm(m, b.x, d.norm, b.xn, hd.type, H, n, g.eps, s);
+        if (hd.type == kTypeNvfp4Planes && nv < hd.rows) {   // NVFP4 planes keep one scale plane behind all the rows
+            wg::Call c = wcall(hd);
+            c.m[0] = wmat(hd, b.hl);
+            c.m[0].rows = c.m[0].ld_y = nv;
+            c.m[0].scales = (const uint8_t*) hd.w + kernels::nvfp4p::scale_offset(hd.rows, hd.cols);
+            wg::gemm(c, hq, n, m.ws.w8, s);
+        } else {
+            Linear head = hd;
+            head.rows = nv;
+            prod(m, head, hq, b.hl, n, s);
+        }
         cudaMemcpyAsync(out, b.xn, (size_t) n * H * sizeof(float), cudaMemcpyDeviceToDevice, s);
         kernels::row_logprobs(b.hl + (size_t) (n - 1) * nv, 1, (int) nv, tok + n - 1, 1, lp_row, b.lp_scratch, s);
     }
