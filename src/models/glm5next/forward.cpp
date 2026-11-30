@@ -900,9 +900,11 @@ bool GlmForward::kda_attention(int layer, int kda_layer, float* normed, int T, s
     if (!ssm_a || !dt || !wnorm) return false;
     // One [T][D] slab per stream: the release pack keeps these three projections Q5_K, so each is its own product,
     // and kda_front walks the slabs by the window's token count rather than a contiguous q|k|v row.
-        const size_t TD = (size_t) T * D;
-    // Six projections read this one activation, so it is quantized once for all of them; the f_b/g_b products below
-    // read their own inputs and quantize those.
+    const size_t TD = (size_t) T * D;
+    // Six projections read this one activation, so it is quantized once for all of them - and all six of them run
+    // before any product over a_mid or z_mid, because those quantize their own input into the same block: run one of
+    // them in between and the next reader of `normed` silently takes the other activation's blocks. That is what
+    // ssm_g_a and ssm_beta did before this ordering.
     const bool q8 = T <= kMmvqCols;
     if (q8 && !quantize_act(normed, T, E, err)) return false;
     if (!proj(model_.tensor(layer, "attn_q.weight"), normed, s->qkv, T, D, E, err, q8) ||
@@ -910,10 +912,10 @@ bool GlmForward::kda_attention(int layer, int kda_layer, float* normed, int T, s
         !proj(model_.tensor(layer, "attn_v.weight"), normed, s->qkv + 2 * TD, T, D, E, err, q8)) return false;
 
     if (!proj(model_.tensor(layer, "ssm_f_a.weight"), normed, s->a_mid, T, HD, E, err, q8)) return false;
-    if (!proj(model_.tensor(layer, "ssm_f_b.weight"), s->a_mid, s->a, T, D, HD, err)) return false;
     if (!proj(model_.tensor(layer, "ssm_g_a.weight"), normed, s->z_mid, T, HD, E, err, q8)) return false;
-    if (!proj(model_.tensor(layer, "ssm_g_b.weight"), s->z_mid, s->z, T, D, HD, err)) return false;
     if (!proj(model_.tensor(layer, "ssm_beta.weight"), normed, s->b_raw, T, nH, E, err, q8)) return false;
+    if (!proj(model_.tensor(layer, "ssm_f_b.weight"), s->a_mid, s->a, T, D, HD, err)) return false;
+    if (!proj(model_.tensor(layer, "ssm_g_b.weight"), s->z_mid, s->z, T, D, HD, err)) return false;
 
     float* state = session_.caches().kda_state(0, kda_layer);
     float* hist = session_.caches().kda_conv(0, kda_layer);
