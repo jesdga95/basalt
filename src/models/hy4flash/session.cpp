@@ -1450,6 +1450,42 @@ private:
         if (R > kMaxWindow) return gemm(w, xn_, y, g_.n_embd, n_out, R);
         bk::native_mmvq(w->type, w->ptr, xq_n_, y, g_.n_embd, n_out, R, stream_);
     }
+    // Prefill helper: quantize `xn_` once per `arows_` slice and run all same-type MMQ projections against it.
+    void gemm_multi_n(const DevTensor* const* ws, float* const* ys, const int* outs, int nw, int R) {
+        namespace mmq = basalt::prefill::mmq;
+        const int n_in = g_.n_embd;
+        bool shared = R > kMaxWindow && nw > 1 && mmq::built();
+        const int t0 = shared ? ws[0]->type : -1;
+        for (int i = 0; shared && i < nw; ++i)
+            shared = ws[i]->type == t0 && mmq::fits(ws[i]->type, outs[i]);
+        if (!shared) {
+            for (int i = 0; i < nw; ++i) gemm_n(ws[i], ys[i], outs[i], R);
+            return;
+        }
+        for (int i = 0; i < nw; ++i)
+            if (loaded_.insert({ws[i]->type, outs[i]}).second) mmq::load(ws[i]->type, outs[i]);
+        for (int r0 = 0; r0 < R; r0 += arows_) {
+            const int nb = std::min(arows_, R - r0);
+            mmq::quantize(xn_ + (size_t) r0 * n_in, nullptr, mmq_xq_, t0, n_in, n_in, nb, stream_);
+            for (int i = 0; i < nw; ++i) {
+                mmq::Product p;
+                p.w = ws[i]->ptr;
+                p.type = ws[i]->type;
+                p.w_rows = outs[i];
+                p.w_cols = n_in;
+                p.expert_bytes = mmq::matrix_bytes(ws[i]->type, outs[i], n_in);
+                p.n = 1;
+                p.xq = mmq_xq_;
+                p.bounds = bounds_tab_ + 2 * nb;
+                p.ids = mmq_ident_;
+                p.total_rows = nb;
+                p.max_rows = nb;
+                p.dst = ys[i] + (size_t) r0 * outs[i];
+                p.ld_dst = outs[i];
+                mmq_.run(p, stream_);
+            }
+        }
+    }
     const DevTensor* T(int l, const char* s) const { return m_.tensor(l, s); }
     const float* F(int l, const char* s) const { return (const float*) m_.tensor(l, s)->ptr; }
 
@@ -1526,6 +1562,7 @@ private:
         const bool swa = g_.swa[(size_t) l];
         const int E = g_.n_embd, rank = g_.kv_lora;
         const MlaArgs a = mla_args(H, swa ? g_.rope_base_swa : g_.rope_base);
+        bool gate_done = false;
         if (phases & kQuery) {
             quant_n(R);
             const DevTensor* wqa = T(l, "attn_q_a.weight");
@@ -1536,6 +1573,14 @@ private:
                     {wkv->ptr, xq_n_, kvraw_, rank + g_.rope_dim},
                 };
                 q8x_mmvq(mats, 2, E, R, stream_);
+                bk::rms_norm_rows(qa_, F(l, "attn_q_a_norm.weight"), qan_, R, g_.q_lora, g_.rms_eps, stream_);
+                gemm(T(l, "attn_q_b.weight"), qan_, q_, g_.q_lora, H * g_.qk_dim, R);
+            } else if (R > kMaxWindow && (phases & kOutput)) {
+                const DevTensor* ws[3] = {wqa, wkv, T(l, "attn_gate.weight")};
+                float* ys[3] = {qa_, kvraw_, gate_};
+                const int outs[3] = {g_.q_lora, rank + g_.rope_dim, H * g_.v_dim};
+                gemm_multi_n(ws, ys, outs, 3, R);
+                gate_done = true;
                 bk::rms_norm_rows(qa_, F(l, "attn_q_a_norm.weight"), qan_, R, g_.q_lora, g_.rms_eps, stream_);
                 gemm(T(l, "attn_q_b.weight"), qan_, q_, g_.q_lora, H * g_.qk_dim, R);
             } else {
@@ -1657,7 +1702,7 @@ private:
         if (!(phases & kOutput)) return true;
         heads_product(T(l, "attn_v_b.weight"), olat_, rank, H * rank, H, g_.v_dim, rank, R, vout_);
         if (diag(l)) dump("attn_kqv-" + std::to_string(l), vout_, (int64_t) R * H * g_.v_dim);
-        gemm_n(T(l, "attn_gate.weight"), gate_, H * g_.v_dim, R);   // xn_ as the query phase quantized it
+        if (!gate_done) gemm_n(T(l, "attn_gate.weight"), gate_, H * g_.v_dim, R);   // xn_ as the query phase quantized it
         mul_sigmoid(gate_, vout_, R * H * g_.v_dim, stream_);
         if (diag(l)) dump("attn_gated-" + std::to_string(l), vout_, (int64_t) R * H * g_.v_dim);
         gemm(T(l, "attn_output.weight"), vout_, attn_raw_, H * g_.v_dim, E, R);
@@ -1707,7 +1752,7 @@ private:
         each_seg(pos0, R, [&](const Seg& sg) { idx_rope_heads(iq_ + (size_t) sg.row0 * a.heads * D, a, (int) sg.pos0, sg.rows, stream_); });
         f32_gemm_rows(xn_, F(l, "indexer.proj.weight"), a.heads, E, 1.0f / std::sqrt((float) (D * a.heads)), R, iw_, stream_);
         // each segment's rows that select over its own pooled keys, kIdxRows at a time
-        const int stride = (int) (m_.context() / P + 1);
+        const int max_stride = (int) (m_.context() / P + 1);
         each_seg(pos0, R, [&](const Seg& sg) {
             for (int t0 = sg.row0; t0 < sg.row0 + sg.rows; t0 += kIdxRows) {
                 const int n = std::min(kIdxRows, sg.row0 + sg.rows - t0);
@@ -1721,9 +1766,10 @@ private:
                     max_pool = std::max(max_pool, pools);
                 }
                 if (max_pool <= keep) continue;
+                const int row_stride = std::min(max_stride, (max_pool + 3) & ~3);
                 put_i32(iidx_meta_, meta, (size_t) n * 3);
-                idx_scores_rows(iq_ + (size_t) t0 * a.heads * D, iw_ + (size_t) t0 * a.heads, sg.s->ipool_[(size_t) l], iidx_meta_, max_pool, n, a, iscore_, stride, stream_);
-                idx_select_rows(iscore_, stride, iidx_meta_, n, keep, P, icells_ + (size_t) t0 * cells_stride_, cells_stride_, stream_);
+                idx_scores_rows(iq_ + (size_t) t0 * a.heads * D, iw_ + (size_t) t0 * a.heads, sg.s->ipool_[(size_t) l], iidx_meta_, max_pool, n, a, iscore_, row_stride, stream_);
+                idx_select_rows(iscore_, row_stride, iidx_meta_, n, keep, P, icells_ + (size_t) t0 * cells_stride_, cells_stride_, stream_);
             }
         });
     }
@@ -2652,20 +2698,28 @@ private:
                 bk::route_tail_skip(ids_ + (size_t) g0 * K, rw_ + (size_t) g0 * K, ra.held, std::min(kMaxWindow, R - g0) * K, K,
                                     lossy_->route_tail_skip(), g_.n_expert, lossy_->route_counts(), stream_);
         quant_n(R);
-        gemm_n(T(l, "ffn_routed_down.weight"), xlat_, L, R);
-        if (!prompt) publish(0, std::min(kMaxWindow, R));
         float *sg = gu_, *su = gu_ + (size_t) R * g_.n_ff_exp;
+        const DevTensor* wrd = T(l, "ffn_routed_down.weight");
         const DevTensor* wsg = T(l, "ffn_gate_shexp.weight");
         const DevTensor* wsu = T(l, "ffn_up_shexp.weight");
-        if (R <= kMaxWindow && E == 3072 && wsg->type == 8 && wsu->type == 8) {
-            const Q8xMat mats[2] = {
-                {wsg->ptr, xq_n_, sg, g_.n_ff_exp},
-                {wsu->ptr, xq_n_, su, g_.n_ff_exp},
-            };
-            q8x_mmvq(mats, 2, E, R, stream_);
+        if (prompt) {
+            const DevTensor* ws[3] = {wrd, wsg, wsu};
+            float* ys[3] = {xlat_, sg, su};
+            const int outs[3] = {L, g_.n_ff_exp, g_.n_ff_exp};
+            gemm_multi_n(ws, ys, outs, 3, R);
         } else {
-            gemm_n(wsg, sg, g_.n_ff_exp, R);
-            gemm_n(wsu, su, g_.n_ff_exp, R);
+            gemm_n(wrd, xlat_, L, R);
+            publish(0, std::min(kMaxWindow, R));
+            if (R <= kMaxWindow && E == 3072 && wsg->type == 8 && wsu->type == 8) {
+                const Q8xMat mats[2] = {
+                    {wsg->ptr, xq_n_, sg, g_.n_ff_exp},
+                    {wsu->ptr, xq_n_, su, g_.n_ff_exp},
+                };
+                q8x_mmvq(mats, 2, E, R, stream_);
+            } else {
+                gemm_n(wsg, sg, g_.n_ff_exp, R);
+                gemm_n(wsu, su, g_.n_ff_exp, R);
+            }
         }
         bk::swiglu_scaled(sg, su, nullptr, nullptr, h_, R, g_.n_ff_exp, g_.n_ff_exp, stream_);
         gemm(T(l, "ffn_down_shexp.weight"), h_, sh_, g_.n_ff_exp, E, R);
@@ -3215,7 +3269,7 @@ private:
             }
         core::ExpertTier::Lookup& lk = pd.lk;
         if (!tier_->lookup(tl, uniq, nu, lk, err)) return false;
-        const int n_fetched = tier_->fetch(tl, lk);
+        const int n_fetched = tier_->fetch(tl, lk, use);
         // the second card's plan first: its share waits for it, and its rows are the last of the two cards' to land
         if (peer) {
             int32_t kind[kLookupK] = {};
@@ -3269,6 +3323,7 @@ private:
                                                                       : d_rows_ + (size_t) r * L);
         put_words(&put, ex_plan_, (int) ((offsetof(WindowPut, rows) + (size_t) G * K * 8) / 4), st);
         if (nhits) launch(ex_plan_, nhits, ne);
+        (void) cudaStreamQuery(st);   // submit GPU hits while the CPU computes its share
         if (pd.word) read_ahead(l, pd.word, st);
         if (n_fetched) {
             WindowPlan p2;
@@ -3283,6 +3338,7 @@ private:
         const float* const* rows = (const float* const*) ((uint8_t*) ex_plan_ + offsetof(WindowPut, rows));
         weighted_sum_window(rows, rw_ + (size_t) g0 * K, G, K, L, lat_out_ + (size_t) g0 * L, st);
         if (pd.cpu && !pd.reading) tier_->mark_gap(st);   // the promotions' copies start behind the sum
+        (void) cudaStreamQuery(st);   // submit fetched experts and wait before joining the CPU
         // the rows land and the word is written on the joiner thread, while this thread queues the next layer's work: the
         // card goes on as soon as the CPU's and the second card's rows are in, not once the next launches are out
         if (use_joiner_ && pd.word && !pd.reading) {
