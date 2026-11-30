@@ -74,6 +74,20 @@ class ChunkedBody(unittest.TestCase):
         status, body = self.chat(b"Content-Length: %d" % len(self.REQ) + CRLF, self.REQ)
         self.assertEqual(status, 200, body)
 
+    def test_a_short_content_length_body_is_rejected_even_when_it_is_valid_json(self):
+        status, body = self.chat(b"Content-Length: %d" % (len(self.REQ) + 10) + CRLF, self.REQ)
+        self.assertEqual(status, 400, body)
+        self.assertIn("Content-Length", body["error"]["message"])
+
+    def test_chunked_trailers_require_a_blank_line_within_the_limit(self):
+        for trailers, status in ((b"X-Trailer: 1" + CRLF, 400), (b"", 400),
+                                 ((b"X-Trailer: 1" + CRLF) * 65 + CRLF, 400),
+                                 ((b"X-Trailer: 1" + CRLF) * 64 + CRLF, 200)):
+            with self.subTest(status=status, length=len(trailers)):
+                body = chunked(self.REQ)[:-len(CRLF)] + trailers
+                code, got = self.chat(b"Transfer-Encoding: chunked" + CRLF, body)
+                self.assertEqual(code, status, got)
+
     def test_every_body_route_reads_chunked(self):
         for path in (b"/v1/messages", b"/v1/messages/count_tokens", b"/v1/responses"):
             body = json.dumps({"model": "basalt", "max_tokens": 8, "input": "hi",

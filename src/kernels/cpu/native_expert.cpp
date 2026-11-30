@@ -5,6 +5,7 @@
 #include "basalt/kernels/cpu/expert.hpp"
 #include "basalt/kernels/cpu/iq_avx512.hpp"
 #include "basalt/kernels/cpu/iq_avx2.hpp"
+#include "basalt/kernels/cpu/iq1_avx2.hpp"
 #include "basalt/kernels/cpu/kq_avx2.hpp"
 #include "basalt/kernels/cpu/nvfp4_avx512.hpp"
 #include "basalt/kernels/cpu/nvfp4_avx2.hpp"
@@ -107,6 +108,26 @@ void gu_rows_kq(const NativeFmt& f, const uint8_t* blob, const void* const* act,
     }
 }
 
+void gu_rows_iq1_256(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff,
+                     int r0, int r1) {
+    const SwiGlu glu = glu_of(f);
+    constexpr int kTile = 64, kTok = 8;
+    float ub[kTok][kTile];
+    for (int t0 = 0; t0 < nt; t0 += kTok) {
+        const int m = nt - t0 < kTok ? nt - t0 : kTok;
+        for (int a = r0; a < r1; a += kTile) {
+            const int b = a + kTile < r1 ? a + kTile : r1;
+            float* up[kTok];
+            for (int t = 0; t < m; ++t) up[t] = ub[t];
+            iq1_256_rows(f.gu_type, blob, f.gu_row, (int) f.n_embd, act + t0, m, ff + t0, a, b);
+            iq1_256_rows(f.up_type, blob + f.up_off + (size_t) a * f.up_row, f.up_row, (int) f.n_embd, act + t0, m, up,
+                         0, b - a);
+            for (int t = 0; t < m; ++t)
+                for (int r = a; r < b; ++r) ff[t0 + t][r] = swiglu(glu, ff[t0 + t][r], ub[t][r - a]);
+        }
+    }
+}
+
 // MXFP8 (type 46) rows: each token's activation is converted once, a weight block decoded once for every token of the
 // call (the vec_dot of the table is single-token), and each token's dot is that vec_dot's bits.  `out[t][r]`, r in [r0, r1).
 constexpr int kMx8Tok = 8;
@@ -176,6 +197,18 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
     const ggml_type_traits_cpu* ad = traits(td->vec_dot_type);
     if (ag == nullptr || ag->from_float == nullptr || ad == nullptr || ad->from_float == nullptr) {
         err = "native experts: cannot quantize an activation for this layer";
+        return false;
+    }
+    if (n_embd <= 0 || n_ff <= 0) {
+        err = "native experts: invalid expert geometry";
+        return false;
+    }
+    if (n_ff > kNativeMaxFF) {
+        err = "native experts: intermediate width larger than the pool's buffers";
+        return false;
+    }
+    if ((gu_type == GGML_TYPE_Q2_0 && n_embd > kActMaxWidth) || (d_type == GGML_TYPE_Q2_0 && n_ff > kActMaxWidth)) {
+        err = "native experts: Q2_0 row width larger than the pool's buffers";
         return false;
     }
     // an MXFP8 down reads whole 128-value blocks: its rows end in zero columns past n_ff
@@ -281,6 +314,11 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
             gu_rows_kq(f, blob, act, nt, ff, r0, r1);
             return;
         }
+        if (!avx512 && avx2 && f.tail == 0 && nt >= 2 && iq1_256_supported(f.gu_type) &&
+            iq1_256_supported(f.up_type) && iq1_256_fits((int) f.n_embd)) {
+            gu_rows_iq1_256(f, blob, act, nt, ff, r0, r1);
+            return;
+        }
         gu_rows_ggml(f, blob, act, nt, ff, r0, r1, 1.f, 1.f);
         return;
     }
@@ -299,6 +337,10 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
         gu_rows_kq(f, blob, act, nt, ff, r0, r1);
         return;
     }
+    if (!avx512 && avx2 && f.tail == 0 && nt >= 2 && iq1_256_supported(f.gu_type) && iq1_256_fits((int) f.n_embd)) {
+        gu_rows_iq1_256(f, blob, act, nt, ff, r0, r1);
+        return;
+    }
     if (f.gu_type == GGML_TYPE_MXFP8 && f.up_type == GGML_TYPE_MXFP8 && f.n_ff <= kNativeMaxFF) {
         mx8_gu_rows(f, blob, act, nt, ff, r0, r1);
         return;
@@ -310,14 +352,13 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
         std::memcpy(&su, blob + f.bytes - f.tail + 4, 4);
     }
     // IQ1_S on AVX-512: bitwise equal per token to the ggml dot, the SwiGLU limit included.
-    if (avx512 && !soft && f.gu_type == GGML_TYPE_IQ1_S && iq1s_512_fits(n)) {
+    if (avx512 && !soft && !f.gelu && f.gu_type == GGML_TYPE_IQ1_S && iq1s_512_fits(n)) {
         iq1s_512_gu_rows(blob, f.gu_row, f.up_off, n, sg, su, f.tail != 0, f.swiglu_limit, act, nt, ff, r0, r1);
         return;
     }
     const bool exact_gu_nt =
         nt >= 2 || f.gu_type == GGML_TYPE_IQ1_M || f.gu_type == GGML_TYPE_IQ2_XXS || f.gu_type == GGML_TYPE_IQ2_XS;
-    if (avx512 && !soft && f.swiglu_limit > 0.f && iq_exact_512_supported(f.gu_type) && exact_gu_nt &&
-        iq1s_512_fits(n)) {
+    if (avx512 && !soft && iq_exact_512_supported(f.gu_type) && exact_gu_nt && iq1s_512_fits(n)) {
         iq_exact_512_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, n, sg, su, f.tail != 0, f.swiglu_limit, act, nt, ff, r0, r1);
         return;
     }
@@ -363,6 +404,10 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
     const ggml_vec_dot_t dot = traits(f.d_type)->vec_dot;
     float sd = 1.f;
     if (f.tail) std::memcpy(&sd, blob + f.bytes - f.tail + 8, 4);
+    if (!avx512 && avx2 && !f.tail && nt >= 2 && iq1_256_supported(f.d_type) && iq1_256_fits(n)) {
+        iq1_256_rows(f.d_type, blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
+        return;
+    }
     if (avx512 && f.d_type == GGML_TYPE_NVFP4 && nvfp4_512_fits((int) f.n_embd, (int) f.n_ff)) {
         nvfp4_512_down_rows(blob + f.down_off, f.d_row, n, sd, hq, nt, out, r0, r1);
         return;

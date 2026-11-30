@@ -6,6 +6,7 @@
 // (for the doubled codes) and the activation scale; the tensor scale applies once at the end.
 #include "basalt/kernels/moe_ffn.hpp"
 
+#include "basalt/kernels/pdl.hpp"
 #include "basalt/log.hpp"
 
 #include <cuda_bf16.h>
@@ -97,7 +98,11 @@ __device__ __forceinline__ void quantize_group(const float* __restrict__ x16, in
     *reinterpret_cast<uint4*>(q16) = make_uint4(out[0], out[1], out[2], out[3]);
 }
 
+// The routed experts' chain (router, top-k, quantize, gate/up, down) runs as programmatic dependents: each kernel waits for
+// the one before it first (the router after loading its constant weights), then lets the next start.
 __global__ void quantize_kernel(const float* __restrict__ x, int groups, int8_t* __restrict__ q, float* __restrict__ s) {
+    pdl_wait();
+    pdl_launch_dependents();
     const int g = blockIdx.x * blockDim.x + threadIdx.x;
     if (g < groups) quantize_group(x + (size_t) g * 16, q + (size_t) g * 16, s + g);
 }
@@ -106,6 +111,8 @@ __global__ void quantize_kernel(const float* __restrict__ x, int groups, int8_t*
 __global__ void __launch_bounds__(32 * kWarps) gate_up_kernel(Experts e, const int8_t* __restrict__ xq, const float* __restrict__ xs,
                                                               const int32_t* __restrict__ idx, int n_used, float* __restrict__ h) {
     extern __shared__ __align__(16) unsigned char smem[];
+    pdl_wait();
+    pdl_launch_dependents();
     int8_t* sq = reinterpret_cast<int8_t*>(smem);
     float* ss = reinterpret_cast<float*>(smem + e.hidden);
     const int p = blockIdx.y, t = p / n_used, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
@@ -130,6 +137,8 @@ __global__ void __launch_bounds__(32 * kWarps) gate_up_kernel(Experts e, const i
 __global__ void __launch_bounds__(32 * kWarps) down_kernel(Experts e, const float* __restrict__ h, const int32_t* __restrict__ idx,
                                                            float* __restrict__ y) {
     extern __shared__ __align__(16) unsigned char smem[];
+    pdl_wait();
+    pdl_launch_dependents();
     int8_t* sq = reinterpret_cast<int8_t*>(smem);
     float* ss = reinterpret_cast<float*>(smem + e.ff);
     const int p = blockIdx.y, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
@@ -163,6 +172,8 @@ __global__ void top_k_kernel(const float* __restrict__ logits, int ld, int n_exp
     __shared__ float red[32];
     __shared__ float top_v[kMaxUsed];
     __shared__ int top_i[kMaxUsed];
+    pdl_wait();
+    pdl_launch_dependents();
     const int t = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, nwarps = blockDim.x >> 5;
     const float* l = logits + (size_t) t * ld;
     float m = -INFINITY;
@@ -260,6 +271,8 @@ __global__ void __launch_bounds__(256) router_kernel(const float* __restrict__ x
             wr[8 * i + 2 * j + 1] = __uint_as_float(v[j] & 0xFFFF0000u);
         }
     }
+    pdl_wait();
+    pdl_launch_dependents();
     for (int t = 0; t < T; ++t) {
         float acc = 0.0f;
 #pragma unroll
@@ -313,7 +326,7 @@ void router(const float* x, const uint16_t* w, int T, int hidden, int rows, floa
         basalt::log::error("basalt", "moe router: hidden %d (the kernel is built for 2048)", hidden);
         std::abort();
     }
-    router_kernel<8><<<(unsigned) ((rows + 7) / 8), 256, 0, (cudaStream_t) stream>>>(x, w, T, rows, logits, ld);
+    launch_pdl(router_kernel<8>, dim3((unsigned) ((rows + 7) / 8)), dim3(256), 0, (cudaStream_t) stream, x, w, T, rows, logits, ld);
     check("moe router");
 }
 
@@ -323,7 +336,7 @@ void top_k(const float* logits, int ld, int T, int n_expert, int n_used, int32_t
         basalt::log::error("basalt", "moe top_k: %d experts, %d used", n_expert, n_used);
         std::abort();
     }
-    top_k_kernel<<<T, 256, 0, (cudaStream_t) stream>>>(logits, ld, n_expert, n_used, idx, wgt);
+    launch_pdl(top_k_kernel, dim3(T), dim3(256), 0, (cudaStream_t) stream, logits, ld, n_expert, n_used, idx, wgt);
     check("moe top_k");
 }
 
@@ -340,23 +353,23 @@ void group(const int32_t* idx, int T, int n_used, int n_expert, int32_t* bounds,
 void quantize(const float* x, int rows, int cols, int8_t* q, float* s, void* stream) {
     if (rows <= 0) return;
     const int groups = rows * (cols / 16);
-    quantize_kernel<<<(unsigned) ((groups + 127) / 128), 128, 0, (cudaStream_t) stream>>>(x, groups, q, s);
+    launch_pdl(quantize_kernel, dim3((unsigned) ((groups + 127) / 128)), dim3(128), 0, (cudaStream_t) stream, x, groups, q, s);
     check("moe quantize");
 }
 
 void gate_up(const Experts& e, const int8_t* xq, const float* xs, const int32_t* idx, int T, int n_used, float* h, void* stream) {
     if (T <= 0) return;
     const size_t smem = (size_t) e.hidden + (size_t) e.hidden / 16 * sizeof(float);
-    gate_up_kernel<<<dim3((unsigned) ((e.ff + kRowsPerBlock - 1) / kRowsPerBlock), (unsigned) (T * n_used)), 32 * kWarps, smem,
-                     (cudaStream_t) stream>>>(e, xq, xs, idx, n_used, h);
+    launch_pdl(gate_up_kernel, dim3((unsigned) ((e.ff + kRowsPerBlock - 1) / kRowsPerBlock), (unsigned) (T * n_used)), dim3(32 * kWarps),
+               smem, (cudaStream_t) stream, e, xq, xs, idx, n_used, h);
     check("moe gate_up");
 }
 
 void down(const Experts& e, const float* h, const int32_t* idx, int T, int n_used, float* y, void* stream) {
     if (T <= 0) return;
     const size_t smem = (size_t) e.ff + (size_t) e.ff / 16 * sizeof(float);
-    down_kernel<<<dim3((unsigned) ((e.hidden + kRowsPerBlock - 1) / kRowsPerBlock), (unsigned) (T * n_used)), 32 * kWarps, smem,
-                  (cudaStream_t) stream>>>(e, h, idx, y);
+    launch_pdl(down_kernel, dim3((unsigned) ((e.hidden + kRowsPerBlock - 1) / kRowsPerBlock), (unsigned) (T * n_used)), dim3(32 * kWarps),
+               smem, (cudaStream_t) stream, e, h, idx, y);
     check("moe down");
 }
 
