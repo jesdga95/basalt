@@ -313,6 +313,7 @@ public:
         // `chunk`: the chunk of a read beside decoding slots, whose rest is read beside them in it, else 0)
         bool partial = false, partial_from0 = false;
         int64_t partial_chunk = 0;
+        std::vector<int32_t> partial_prompt;   ///< a resumable partition belongs to this exact prompt, not a changed suffix
         // the request's grammar (the batch windows' form of the solo loop's `gguard`): the window's kept picks are
         // scanned, the first refused one is resampled under the mask, and the segment ends there
         std::unique_ptr<basalt::program::grammar::Guard> guard;

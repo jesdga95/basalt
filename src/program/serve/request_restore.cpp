@@ -103,12 +103,13 @@ Flow Request::restore() {
             runtime_.live_ok = runtime_.o.prompt_cache > 0;
             runtime_.checks = std::move(sb.checks);
             if (!slot_draft_in(slot_b)) runtime_.live_ok = false;
-            own_partial = sb.partial;
+            own_partial = sb.partial && (sb.partial_prompt.empty() || sb.partial_prompt == ids32);
             own_partial_from0 = sb.partial_from0;
             own_partial_chunk = sb.partial_chunk;
         }
         sb.cached = false;
         sb.partial = false;
+        sb.partial_prompt.clear();
         sb.checks.clear();
         if (const Flow flow = slot_bind(); flow != Flow::proceed) return flow;
         slot_bound = true;
@@ -118,6 +119,9 @@ Flow Request::restore() {
     // slot 0 is the solo session: what an idle slot 0 holds is the live conversation, in place
     if (runtime_.slot0_solo() && !in_slot && !runtime_.bs.empty() && runtime_.bs[0].cached && !runtime_.bs[0].active) {
         BSlot& s0 = runtime_.bs[0];
+        own_partial = s0.partial && (s0.partial_prompt.empty() || s0.partial_prompt == ids32);
+        own_partial_from0 = s0.partial_from0;
+        own_partial_chunk = s0.partial_chunk;
         runtime_.live = std::move(s0.ids);
         runtime_.live_imgs = std::move(s0.imgs);
         runtime_.live_ok = runtime_.o.prompt_cache > 0;
@@ -127,6 +131,8 @@ Flow Request::restore() {
                                    return basalt::core::conversation_ids_equal(a, n_ids, b);
                                });
         s0.cached = false;
+        s0.partial = false;
+        s0.partial_prompt.clear();
         if (!slot_draft_in(0)) runtime_.live_ok = false;   // the draft K/V with it
     }
     resume = 0;
