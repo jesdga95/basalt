@@ -258,10 +258,20 @@ queued behind it: at 4 MB per transfer placement moved to 46.2% VRAM and 36.3% C
 30.3 and decode cost 0.7 ms a token (23.89-24.19 s against 23.23 s per 400 tokens), so a 12.58 MB expert still goes in
 one transfer.
 
-Fusing the RMS norm with the q8_1 quantization behind it is exact - the kernels and `row_norm_parity` are in
-`src/kernels/cuda/row_norm.cu`, and the blocks match the two-call path byte for byte, including the reference kernel's
-fast-math division - but it is 0.9 ms a token slower (23.26-23.31 s against 22.94 s per 400 tokens): the barrier and the
-re-read of the row inside the norm cost more than the separate quantization launch it removes. Nothing calls it.
+The 30.3% the CPU pool serves is the tier's second link, not a leak. The card holds 39 of each layer's 288 experts, 14% of
+them and 53.2% of the lookups, as copies of the RAM tier, so 47% of lookups miss it; `bus_count` hands half of those
+misses to the link and half to the pool, and the copies the per-token claim cap refuses (31 a token) fall to the pool too,
+so the pool sits near twice the bus's 16.5%. The pool is exposed but small. Its 108 experts a token are about 50 ms of
+core time, 3.4 ms of wall at the 15 workers the start picks, and the sweep agrees: 4 workers cost 9.3 ms a token, 23 do
+not help, and 31 - more workers than the machine's 24 cores - cost 27. Re-splitting does not pay either: two thirds to
+the pool is 9% slower, and a third through a fifth is 2-3% faster only while the claim cap refuses two to three times as
+many copies (6,422 to 17,319 over a 200-token request).
+
+Fusing the RMS norm with the q8_1 quantization behind it is exact and still not worth it: the fused kernels wrote the
+two-call path's bytes, fp16 scales and sums included and with the reference kernel's fast-math division, but the barrier
+and the re-read of the row inside the norm cost 0.9 ms a token more than the separate quantization launch they removed
+(23.26-23.31 s against 22.94 s per 400 tokens). The kernels and their parity sections are gone rather than left unwired;
+`row_norm_parity` keeps the check the norm that stayed needs, that the device LayerNorm is the host loop's bits.
 
 `kda_attention` quantized `normed` once for six projections and handed the shared block to all of them, but two of those
 products quantize their own inputs in between, so `ssm_g_a` and `ssm_beta` read another activation's blocks. Running all
