@@ -233,8 +233,9 @@ uint32_t ExpertPool::begin_batch(int n) {
 }
 
 void ExpertPool::stalled() {
-    basalt::core::release_gpu_waits(basalt::log::stream());   // the GPU may be spinning on this layer's flag
-    std::abort();
+    // releases the GPU's wait on this layer's flag, then leaves: a fault report would hold the process and its device
+    // memory while it is written
+    basalt::core::end_engine(basalt::core::kStallExit);
 }
 
 void ExpertPool::wait_parked(const char* what) {
