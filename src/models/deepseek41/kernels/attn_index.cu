@@ -31,6 +31,7 @@
 #include <mma.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cfloat>
 #include <cmath>
 #include <stdexcept>
@@ -1466,10 +1467,12 @@ void indexer_select_batch(const IndexerArgs& a, const float* qr, const float* x,
                                                           a.block_size, w.blk_ok);
     // the fp16 cache and Level2's candidate mask keep idx_score_kernel
     if (a.format == CacheFormat::Fp8 && a.mode != IndexMode::Level2) {
-        static bool attr = false;
-        if (!attr) {
+        static std::atomic<bool> attr[64];   // the shared-memory opt-in is per device
+        int dev = 0;
+        cudaGetDevice(&dev);
+        if (dev < 0 || dev >= 64 || !attr[dev].load(std::memory_order_acquire)) {
             cudaFuncSetAttribute(idx_score_tc_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcSmem);
-            attr = true;
+            if (dev >= 0 && dev < 64) attr[dev].store(true, std::memory_order_release);
         }
         dim3 g(std::min((a.n_comp + kTcRows - 1) / kTcRows, kTcScoreBlocks), (n_tokens + kTcTok - 1) / kTcTok);
         idx_score_tc_kernel<<<g, kTcThreads, kTcSmem, s>>>(w.iq, w.iw, pos, n_tokens, a.comp_ik, a.n_comp, a.ratio, w_scale, w.scores);

@@ -1,4 +1,4 @@
-// tests/kernels/moe_ffn_parity.cpp - the routed-expert kernels of moe_ffn.hpp at the Qwen3.8-35B-A3B geometry (hidden 2048, expert
+// tests/kernels/moe_ffn_parity.cpp - the routed-expert kernels of moe_ffn.hpp at the Qwen3.6-35B-A3B geometry (hidden 2048, expert
 // width 512, 256 experts, 8 used) on random weights and activations, against a CPU reference in double precision.
 //
 //   - top_k, router, combine, group: against their definitions on the CPU.

@@ -54,12 +54,11 @@ the text model.
   those experts need to mapped memory, then rings the CPU coordinator. The CPU pool (`--pool-workers`) runs those pairs
   while the card runs the rest. The card takes the CPU's rows only when the completion ticket matches the visit. Visits
   with no RAM pairs skip the hand-off, and the watchdog can release a stalled wait. The
-  full visits' caches and the drafter's full layer then back their first 32,768 positions and grow as prompts need them, and
+  full visits' caches and the drafter's full layer back their positions from the card's KV pool as prompts need them, and
   the experts planned into RAM are copied back to the card while the caches leave room. A conversation that starts over, or
   resumes needing at most half the positions the caches back (a compacted one, or another on a shared prefix), trims them
   to what its prompt needs and copies experts back into the memory freed; a conversation's own turns never trim. A short chat at
-  `--max-context 1048576 --kv fp8` keeps every expert on the card. On a smaller card the spill is static: the caches are whole
-  from the start and the RAM experts are copied back while the card has room. Either way the copies leave the card's spare
+  `--max-context 1048576 --kv fp8` keeps every expert on the card. The copies leave the card's spare
   free: 1 GiB at the start and 512 MiB after a cache grow, or `--vram-reserve-mib N` for both (at least 128, 256 where the
   driver pages GPU memory); with the flag they also leave 256 MiB for what loads after them (kernels at their first launch,
   the windows' graphs). The flag is a load-time promise, not just a runtime floor: the load sizes the sessions and the
@@ -83,9 +82,9 @@ the text model.
   windows keep (rejected drafts do not count), decayed over 320 kept rows, discounted by the visits of the expert's layer: a
   visit waits for its RAM experts only while the CPU's share outlasts the card's, so a looped layer's counts are divided by
   its three visits to the power 0.75. The least looked up give way first when the caches
-  grow. With one session and an elastic spill, at a request's start and every 256 decode positions after it, up to 64 copies
+  grow. With one session and a spill, at a request's start and every 256 decode positions after it, up to 64 copies
   move to clearly hotter RAM experts of the same size.
-- **Prompt loan:** with an elastic spill, one session and one card, the prompt path's device memory that decode leaves idle (the
+- **Prompt loan:** with a spill, one session and one card, the prompt path's device memory that decode leaves idle (the
   chunk buffers' arena and the experts' prompt staging) holds copies of the next highest-ranked RAM experts, chosen after the
   turn's first decode window. Their uploads run beside the next windows, a bounded part after each, and the copies are used
   from 32 positions after that first window (that window waits for an upload still running), except those a copy of the

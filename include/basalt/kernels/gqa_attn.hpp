@@ -15,6 +15,7 @@
 //                     summed in fp16 per 32-cell tile.  Online softmax and the output in fp32.
 #pragma once
 
+#include "basalt/kernels/kv_k8v5.cuh"
 #include "basalt/kernels/window_segs.hpp"
 
 #include <cstddef>
@@ -35,6 +36,8 @@ struct KvInt8 {
     uint16_t* ks = nullptr;
     uint16_t* vs = nullptr;
     bool fp4 = false;
+    /// K8V5 instead: `k`/`v` point at block_q8_0_kv / block_q5_1_kv rows (kv_k8v5.cuh), `ks`/`vs` null.
+    bool k8v5 = false;
 };
 /// Bytes of a run of `values` cache values' codes, and of their scales, in either quantized format.
 constexpr size_t kv_code_bytes(size_t values, bool fp4) { return fp4 ? values / 2 : values; }
@@ -117,5 +120,9 @@ void gqa_prompt_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_
 /// The prompt chunk's form on an int8 cache: BF16 queries and BF16 output rows (the same arithmetic; the output rounded once).
 void gqa_prompt_attn_bf16(const uint16_t* q, int n_head, int n_kv, int64_t pos0, int64_t T, uint16_t* out, void* stream,
                           KvInt8 q8, float* split_scratch = nullptr, size_t split_floats = 0, KvFar far_kv = {});
+/// The normalized 256-point Hadamard transform of each row of a K8V5 attention output (rows of head_dim 256), applied
+/// once after attention: the values were stored rotated, so the mixed output is rotated back. Its own inverse.
+void kv8_rotate_rows(float* x, int64_t rows, void* stream);
+void kv8_rotate_rows(uint16_t* x, int64_t rows, void* stream);
 
 }  // namespace basalt::kernels

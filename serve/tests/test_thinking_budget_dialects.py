@@ -14,6 +14,7 @@ from serve.frontend import ChatTemplate
 from serve.handler import serve
 from serve.models import deepseek41 as ds
 from serve.models import deepseek41_encoding as enc
+from serve.models import glm5next as glm
 from serve.models.qwen import Qwen
 from serve.service import Service
 from serve.util.text import ByteTokenizer
@@ -49,6 +50,21 @@ class DeepseekCase:
     end = enc.eos_token
     call = (f'{ds.CALLS_GAP}{ds.CALLS_START}\n{ds.INVOKE_START} name="search">\n'
             f'{ds.PARAM_START} name="q" string="true">2+2{ds.PARAM_END}\n{ds.INVOKE_END}\n{ds.CALLS_END}')
+
+
+class GlmTokenizer(ByteTokenizer):
+    SPECIALS = ByteTokenizer.SPECIALS + ["<|user|>", "<|observation|>", "<|system|>", "<|assistant|>"] + [
+        glm.THINK, glm.THINK_END, glm.CALL, glm.CALL_END, glm.KEY, glm.KEY_END, glm.VALUE, glm.VALUE_END]
+
+
+class GlmCase:
+    dialect = glm.Glm5Next()
+    tok = GlmTokenizer()
+    template = ChatTemplate.from_file(ROOT / "serve/tests/fixtures/glm5next_chat_template.jinja")
+    opener = glm.THINK              # the template's generation prompt ends by opening the thinking itself
+    close = glm.THINK_END
+    end = "<|endoftext|>"
+    call = glm.CALL + "search" + glm.KEY + "q" + glm.KEY_END + glm.VALUE + "2+2" + glm.VALUE_END + glm.CALL_END
 
 
 class ScriptEngine(MockEngine):
@@ -103,7 +119,7 @@ class Budget:
         self.assertEqual(code, 200, b)
         self.assertEqual(self.engine.caps[0], 20)
         msg = b["choices"][0]["message"]
-        close = self.case.dialect.reasoning_close
+        close = self.case.dialect.reasoning_wrap_up or self.case.dialect.reasoning_close   # a budget cut writes the wrap-up
         self.assertEqual(msg["reasoning_content"], THOUGHT[:20] + close.split(self.case.close.strip())[0])
         self.assertEqual(msg["content"], ANSWER)
         self.assertEqual(b["choices"][0]["finish_reason"], "stop")
@@ -232,6 +248,8 @@ class Inkling2Budget(unittest.TestCase):
         full = H + TH + THOUGHT + E + H + TX + ANSWER + E + ET
 
         def script(prompt, pass_n):
+            if prompt.endswith(E + H):
+                return TX + ANSWER + E + ET        # the wrap opened the model turn: the answer block follows
             if prompt.endswith(E) and TH in prompt:
                 return H + TX + ANSWER + E + ET
             idx = prompt.rfind(H + TH)
@@ -246,13 +264,15 @@ class Inkling2Budget(unittest.TestCase):
         msg = body["choices"][0]["message"]
         self.assertEqual(msg["content"], ANSWER)
         self.assertEqual(len(msg["reasoning_content"]), 19)     # <|content_thinking|> + 19 thinking bytes = budget 20
-        self.assertTrue(self.tok.decode(prompts[-1]).endswith(THOUGHT[:19] + E))
+        self.assertTrue(self.tok.decode(prompts[-1]).endswith(THOUGHT[:19] + E + H))
 
     def test_clipped_text_prompt_still_wraps_on_budget(self):
         H, TH, TX, E, ET = self.HEADER, self.THINK, self.TEXT, self.END, self.END_TURN
         full = H + TH + THOUGHT + E + H + TX + ANSWER + E + ET
 
         def script(prompt, pass_n):
+            if prompt.endswith(E + H):
+                return TX + ANSWER + E + ET        # the wrap opened the model turn: the answer block follows
             if prompt.endswith(E) and TH in prompt:
                 return H + TX + ANSWER + E + ET
             idx = prompt.rfind(H + TH)
@@ -271,7 +291,7 @@ class Inkling2Budget(unittest.TestCase):
                 msg = body["choices"][0]["message"]
                 self.assertEqual(msg["content"], ANSWER)
                 self.assertEqual(len(msg["reasoning_content"]), 19)
-                self.assertTrue(self.tok.decode(prompts[-1]).endswith(THOUGHT[:19] + E))
+                self.assertTrue(self.tok.decode(prompts[-1]).endswith(THOUGHT[:19] + E + H))
 
     def test_no_thinking_block_resumes_uncapped_on_pass2(self):
         H, TX, E, ET = self.HEADER, self.TEXT, self.END, self.END_TURN
@@ -287,6 +307,8 @@ class Inkling2Budget(unittest.TestCase):
         self.assertEqual(caps[0], 15)
         self.assertEqual(caps[1], 2000 - 15)                    # uncapped once in content
         self.assertEqual(body["choices"][0]["message"]["content"], long_ans)
+class GlmBudget(Budget, unittest.TestCase):
+    case = GlmCase
 
 
 if __name__ == "__main__":
