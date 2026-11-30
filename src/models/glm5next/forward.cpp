@@ -1588,6 +1588,43 @@ void GlmForward::add_shared(int T) {
         kernels::add_scaled(s_->ffn_out, s_->g_d, nullptr, (int64_t) T * geo_.n_embd, session_.stream());
 }
 
+/// The KDA caches back to where the last drafted window's first row left them (kda_first_).
+bool GlmForward::first_row_back(std::string& err) {
+    const size_t lf = kda_first_floats(geo_), sf = (size_t) geo_.n_head * geo_.kda_head_dim * geo_.kda_head_dim;
+    int kl = 0;
+    for (int l = 0; l < geo_.n_model_layers(); ++l) {
+        if (geo_.is_mla(l)) continue;
+        const float* src = kda_first_ + (size_t) kl * lf;
+        if (!ck(cudaMemcpyAsync(session_.caches().kda_state(0, kl), src, sf * sizeof(float), cudaMemcpyDeviceToDevice,
+                                session_.stream()), "KDA state back", err) ||
+            (lf > sf && !ck(cudaMemcpyAsync(session_.caches().kda_conv(0, kl), src + sf, (lf - sf) * sizeof(float),
+                                            cudaMemcpyDeviceToDevice, session_.stream()), "KDA conv back", err)))
+            return false;
+        ++kl;
+    }
+    return true;
+}
+
+bool GlmForward::settle_at(int64_t pos, std::string& err) {
+    if (pos == kda_end_ || (pos == 0 && kda_end_ < 0)) return true;
+    if (kda_first_ && pos > 0 && pos == kda_first_pos_) {
+        if (!first_row_back(err)) return false;
+        kda_end_ = pos;
+        kda_first_pos_ = -1;
+        return true;
+    }
+    err = "glm5next: the recurrent state stands at position " + std::to_string(kda_end_) + ", not " +
+          std::to_string(pos);
+    return false;
+}
+
+void GlmForward::restored(int64_t pos) {
+    kda_end_ = pos;
+    kda_first_pos_ = -1;
+    mtp_keep_ = 0;
+    mtp_prev_pos_ = -1;
+}
+
 bool GlmForward::run(int seq, const int32_t* tokens, int n_tokens, int64_t pos, std::string& err, int logit_rows) {
     logit_rows_ = 1;
     if (!ok_) { err = "glm5next forward: this pack is not usable"; return false; }
@@ -1605,20 +1642,7 @@ bool GlmForward::run(int seq, const int32_t* tokens, int n_tokens, int64_t pos, 
     if (n_tokens > cap_ && !grow(n_tokens, err)) return false;
     // A window that starts one row into the last one: the engine kept only that window's first row, so the KDA caches
     // go back to where that row left them. Every other cache is indexed by position and is written again in order.
-    if (kda_first_ && pos > 0 && pos != kda_end_ && pos == kda_first_pos_) {
-        const size_t lf = kda_first_floats(geo_), sf = (size_t) geo_.n_head * geo_.kda_head_dim * geo_.kda_head_dim;
-        int kl = 0;
-        for (int l = 0; l < geo_.n_model_layers(); ++l) {
-            if (geo_.is_mla(l)) continue;
-            const float* src = kda_first_ + (size_t) kl * lf;
-            if (!ck(cudaMemcpyAsync(session_.caches().kda_state(0, kl), src, sf * sizeof(float),
-                                    cudaMemcpyDeviceToDevice, session_.stream()), "KDA state back", err) ||
-                (lf > sf && !ck(cudaMemcpyAsync(session_.caches().kda_conv(0, kl), src + sf, (lf - sf) * sizeof(float),
-                                                cudaMemcpyDeviceToDevice, session_.stream()), "KDA conv back", err)))
-                return false;
-            ++kl;
-        }
-    }
+    if (kda_first_ && pos > 0 && pos != kda_end_ && pos == kda_first_pos_ && !first_row_back(err)) return false;
     kda_first_pos_ = kda_first_ && n_tokens > 1 && n_tokens <= kExpertRows ? pos + 1 : -1;
     kda_end_ = pos + n_tokens;
     // The tier counts tokens for its placement bookkeeping; a window is one row per token.

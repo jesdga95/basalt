@@ -73,6 +73,13 @@ public:
     bool drafts() const { return drafts_; }
     /// The draft token after `anchor`, the token at position `pos`, and its probability under the drafter's head.
     bool draft(int32_t anchor, int64_t pos, int32_t& id, float& conf, std::string& err);
+    /// Whether a draft can follow position `pos`: the last window left the hidden of the position before it.
+    bool draft_ready(int64_t pos) const { return drafts_ && s_ && mtp_keep_row(pos - 1) >= 0; }
+    /// Brings the KDA caches to position `pos` for a checkpoint: where the last window left them, or one row into a
+    /// drafted window (its first row's saved state goes back). False when they are at neither.
+    bool settle_at(int64_t pos, std::string& err);
+    /// The caches were written back for a conversation at `pos`: the rollback and the drafter's kept rows are not its.
+    void restored(int64_t pos);
 
     /// What the pass has taken on the card for the weight copies it keeps: the fp32 rows of the packed weights it
     /// multiplies as rows, the padded copies the wide-window product makes, and the one big weight it reuses a slot
@@ -238,6 +245,7 @@ private:
     /// are not indexed by position, so a window the engine keeps only that row of goes on from these. [n_kda] blocks of
     /// state then conv, allocated when the start asks for drafted windows.
     float* kda_first_ = nullptr;
+    bool first_row_back(std::string& err);
     int64_t kda_first_pos_ = -1;       ///< the position the saved state continues at, -1 when none is saved
     int64_t kda_end_ = -1;             ///< the position after the last window, where the KDA caches stand
     uint64_t row_bytes_ = 0;

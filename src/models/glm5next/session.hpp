@@ -76,6 +76,19 @@ public:
     std::vector<CardExperts> experts_by_card() const override;
     /// Where each routed expert lives now, for that command's expert-map line.
     bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override;
+    /// A conversation's state that is not indexed by position - the KDA recurrent state and conv windows, the indexer's
+    /// pending window - for checkpoints and parked conversations; the positional part (latents, pooled keys) goes
+    /// through the cells below.
+    size_t running_bytes() const override;
+    model::Result running_state(int64_t pos, bool save, core::RunningState& s) override;
+    model::Result running_restored(int64_t pos, const uint8_t* head) override;
+    size_t cells_bytes(int64_t positions) const override;
+    model::Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override;
+    model::Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override;
+    int64_t disk_row_cells() const override;
+    /// A read of a few thousand tokens streams every expert over the bus, as on deepseek41, so a conversation that long
+    /// is worth keeping on disk.
+    int64_t disk_min_tokens() const override { return 2048; }
 
 private:
     /// How many tokens a window can carry in the device memory free right now: the plan's chunk for that much memory,

@@ -9,6 +9,9 @@
 
 #include "basalt/log.hpp"
 #include "basalt/core/expert_tier.hpp"          // lend(), the card room a window borrows back from the tier's copies
+#include "basalt/core/device_copy.hpp"          // device_copy, a parked conversation's cells
+#include "basalt/core/conversation_cache.hpp"   // ConversationKv, what a parked conversation keeps by position
+#include "basalt/core/checkpoint_regions.hpp"   // RunningState
 #include "basalt/kernels/sampler.hpp"
 #include "models/glm5next/forward.hpp"
 #include "models/glm5next/model.hpp"
@@ -263,6 +266,8 @@ model::Result GlmSession::draft_begin(int32_t anchor, int64_t pos, int n) {
     if (!f) return {model::Status::Error, err};
     if (!f->drafts())
         return {model::Status::NotImplemented, "glm5next: this pack's next-n block cannot run as a drafter"};
+    // a restored conversation has no kept hidden until its first window runs: no draft this time
+    if (!f->draft_ready(pos)) return {};
     int32_t id = -1;
     float conf = 0.f;
     if (!f->draft(anchor, pos, id, conf, err)) return {model::Status::Error, err};
@@ -395,6 +400,136 @@ model::Result GlmSession::decode_window(const model::DecodeRequest& r) {
         for (int i = 0; i < rows; ++i) r.row_tokens[i] = picks[(size_t) i];
     if (r.next_token) *r.next_token = picks[(size_t) rows - 1];
     return {model::Status::Ok, ""};
+}
+
+
+// ---- conversations: the KDA state, conv windows and pending indexer window by checkpoint (running_state), the MLA
+// latents, the drafter's latents and the indexer's pooled keys by position (save_cells / restore_cells), the way the
+// hy4flash session splits its own.
+
+size_t GlmSession::running_bytes() const {
+    size_t n = 0;
+    for (const auto& b : caches_.running_blocks(0)) n += b.second * sizeof(float);
+    return n;
+}
+
+model::Result GlmSession::running_state(int64_t pos, bool save, core::RunningState& st) {
+    if (pos < 0) return {model::Status::Error, "glm5next: a negative checkpoint position"};
+    if (save) {
+        std::string err;
+        GlmForward* f = forward_ ? forward(err) : nullptr;
+        if (forward_ && !f) return {model::Status::Error, err};
+        if (f && !f->settle_at(pos, err)) return {model::Status::Error, err};
+        if (!f && pos > 0) return {model::Status::Error, "glm5next: a checkpoint past a conversation that never ran"};
+    }
+    st.head.clear();
+    st.regions.clear();
+    st.peer_regions.clear();
+    st.further.clear();
+    for (const auto& b : caches_.running_blocks(0)) st.regions.push_back({b.first, b.second * sizeof(float)});
+    st.stream = stream_;
+    return {};
+}
+
+model::Result GlmSession::running_restored(int64_t pos, const uint8_t*) {
+    if (pos < 0) return {model::Status::Error, "glm5next: a negative restored position"};
+    if (forward_) forward_->restored(pos);
+    return {};
+}
+
+namespace {
+constexpr int kCellFormat = 2;   // fp32 rows
+/// The pooled rows a conversation of `positions` takes along: the store's count (a pool past the last complete one
+/// included), never more than the cache holds.
+int64_t pooled_rows_for(const CacheDims& d, uint64_t context, int64_t positions) {
+    const int64_t kp = d.kpool > 0 ? d.kpool : 1;
+    const int64_t cap = std::max<int64_t>(1, (int64_t) d.n_pools(context));
+    return std::min<int64_t>(positions / kp + 1, cap);
+}
+}  // namespace
+
+size_t GlmSession::cells_bytes(int64_t positions) const {
+    const CacheDims& d = caches_.dims();
+    const size_t lat = (size_t) positions * d.kv_lora * sizeof(float);
+    const size_t pool = (size_t) (positions / std::max(1, d.kpool) + 1) * d.idx_dim * sizeof(float);
+    return (size_t) d.n_mla * (lat + pool) + (size_t) d.n_mla_draft * lat;
+}
+
+int64_t GlmSession::disk_row_cells() const { return std::max(1, caches_.dims().kpool); }
+
+model::Result GlmSession::save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) {
+    const CacheDims& d = caches_.dims();
+    if (positions < 0 || (uint64_t) positions > context_) return {model::Status::Error, "glm5next: positions past the context"};
+    if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "glm5next: the window before a save failed"};
+    kv.clear();
+    const size_t rb = (size_t) d.kv_lora * sizeof(float), pb = (size_t) d.idx_dim * sizeof(float);
+    const int64_t pools = pooled_rows_for(d, context_, positions);
+    const auto down = [&](const float* dev, core::ConversationBuffer& to, size_t bytes) {
+        return to.visit(0, bytes, [&](uint8_t* p, size_t n, size_t at) {
+            return basalt::core::device_copy(p, (const uint8_t*) dev + at, n, cudaMemcpyDeviceToHost) == cudaSuccess;
+        });
+    };
+    const auto layer = [&](const float* latent, const float* pooled) {
+        core::ConversationKv k;
+        k.format = kCellFormat;
+        k.page_size = 1;
+        k.cells = positions;
+        k.k.resize_for_overwrite((size_t) positions * rb);
+        if (pooled) {
+            k.pooled_rows = d.n_pools(context_) ? pools : (positions / std::max(1, d.kpool) + 1);
+            k.idx_dim = d.idx_dim;
+            k.pooled.resize_for_overwrite((size_t) k.pooled_rows * pb);
+            // the rows past the cache's last pool (at the full context, the store's one extra) read as zeros
+            const size_t have = (size_t) std::min<int64_t>(k.pooled_rows, pools) * pb;
+            if (!down(pooled, k.pooled, have)) return false;
+            if (k.pooled.size() > have)
+                k.pooled.visit(have, k.pooled.size() - have, [](uint8_t* p, size_t n, size_t) {
+                    std::memset(p, 0, n);
+                    return true;
+                });
+        }
+        if (!down(latent, k.k, (size_t) positions * rb)) return false;
+        kv.push_back(std::move(k));
+        return true;
+    };
+    for (int l = 0; l < d.n_mla; ++l)
+        if (!layer(caches_.mla_latent(0, l), caches_.idx_pooled(0, l)))
+            return {model::Status::Error, "glm5next: reading a cache back failed"};
+    for (int l = 0; l < d.n_mla_draft; ++l)
+        if (!layer(caches_.draft_latent(0, l), nullptr))
+            return {model::Status::Error, "glm5next: reading the drafter's cache back failed"};
+    return {};
+}
+
+model::Result GlmSession::restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) {
+    const CacheDims& d = caches_.dims();
+    if (positions < 0 || (uint64_t) positions > context_) return {model::Status::Error, "glm5next: positions past the context"};
+    if (kv.size() != (size_t) (d.n_mla + d.n_mla_draft))
+        return {model::Status::Error, "glm5next: a parked conversation has other caches"};
+    if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "glm5next: the window before a restore failed"};
+    const size_t rb = (size_t) d.kv_lora * sizeof(float), pb = (size_t) d.idx_dim * sizeof(float);
+    const int64_t pools = pooled_rows_for(d, context_, positions);
+    const auto up = [&](float* dev, const core::ConversationBuffer& from, size_t bytes) {
+        return from.visit(0, bytes, [&](const uint8_t* p, size_t n, size_t at) {
+            return basalt::core::device_copy((uint8_t*) dev + at, p, n, cudaMemcpyHostToDevice) == cudaSuccess;
+        });
+    };
+    for (size_t i = 0; i < kv.size(); ++i) {
+        const bool draft = (int) i >= d.n_mla;
+        const core::ConversationKv& k = kv[i];
+        const size_t k_bytes = (size_t) positions * rb;
+        if (k.format != kCellFormat || k.page_size != 1 || k.cells != positions || k.k.size() < k_bytes ||
+            (!draft && (k.idx_dim != d.idx_dim || k.pooled_rows < std::min<int64_t>(positions / std::max(1, d.kpool), pools))))
+            return {model::Status::Error, "glm5next: a parked conversation has other caches"};
+        float* latent = draft ? caches_.draft_latent(0, (int) i - d.n_mla) : caches_.mla_latent(0, (int) i);
+        if (!up(latent, k.k, k_bytes)) return {model::Status::Error, "glm5next: writing a cache back failed"};
+        if (!draft) {
+            const size_t p_bytes = (size_t) std::min<int64_t>(k.pooled_rows, pools) * pb;
+            if (p_bytes > k.pooled.size() || !up(caches_.idx_pooled(0, (int) i), k.pooled, p_bytes))
+                return {model::Status::Error, "glm5next: writing a cache back failed"};
+        }
+    }
+    return {};
 }
 
 /// A prompt as one or more windows. The caches keep every layer's state for the whole context, so a window only needs
