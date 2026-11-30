@@ -2,6 +2,7 @@
 #include "models/ernie55/dspark.hpp"
 
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/core/on_device.hpp"
 #include "basalt/ggml/ggml.h"
 #include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
@@ -183,6 +184,7 @@ struct ErnieDsparkDrafter::Impl {
     double total_draft_ms = 0.0;
 
     ~Impl() {
+        core::OnDevice here(device);   // the drafter's tensors ride with its card (gpu-mode split: the head card)
         if (n_blocks > 0) {
             const double pct = cache_lookups > 0 ? 100.0 * (double) cache_hits / (double) cache_lookups : 0.0;
             basalt::log::info("basalt ernie55", "dspark stats: %lld blocks, %.2f ms/block, gpu-cache hit=%.1f%% (%lld/%lld)",
@@ -288,6 +290,8 @@ struct ErnieDsparkDrafter::Impl {
     }
 
     bool run_stage_experts(int s, int B, std::string& err) {
+        // the CPU pool: with a layer split both cards' tiers join the ONE pool card 0's tier owns (model.cpp's
+        // tier_spec), so shared_tier() (card 0) always has it
         auto& st = main->shared_tier();
         if (!st.tier || !st.tier->pool()) {
             err = "ernie55 dspark: CPU expert pool not ready";
@@ -444,8 +448,9 @@ std::unique_ptr<ErnieDsparkDrafter> ErnieDsparkDrafter::plan_load(const ErnieMod
     p->main = &main;
     p->g = pack.geo;
     p->dp = pack.dspark;
-    p->device = main.device();
-    cudaSetDevice(p->device);
+    // gpu-mode split: the drafter rides with the head card, whose layers' caches and selections it reads
+    p->device = main.card_device(main.head_card());
+    core::OnDevice here(p->device);
 
     if (p->dp.block_size <= 0 || p->dp.block_size > kDsparkBlock) {
         err = "ernie55 dspark: unsupported block_size " + std::to_string(p->dp.block_size);
@@ -648,6 +653,25 @@ std::unique_ptr<ErnieDsparkDrafter> ErnieDsparkDrafter::plan_load(const ErnieMod
     return std::unique_ptr<ErnieDsparkDrafter>(new ErnieDsparkDrafter(std::move(p)));
 }
 
+uint64_t ErnieDsparkDrafter::device_weight_bytes(const Pack& pack, int gpu_cache_per_stage) {
+    uint64_t bytes = 0;
+    for (const auto& [name, t] : pack.dspark.tensors) {
+        if (name == "markov_w1.weight") continue;   // that one stays in host RAM, as plan_load reads it
+        // routers load as BF16 when every F32 element is exact (plan_load checks; the split counts it as it loads)
+        const std::string_view suffix = "ffn_gate_inp.weight";
+        const bool router = t.type == kTypeF32 && name.size() > suffix.size() &&
+                            name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0;
+        bytes += router && t.bytes >= 2 ? t.bytes / 2 : t.bytes;
+    }
+    const int cap = std::clamp(gpu_cache_per_stage, 0, pack.dspark.n_expert);
+    if (cap > 0 && pack.dspark.n_stages > 0)
+        bytes += (uint64_t) pack.dspark.n_stages * (uint64_t) cap * pack.dspark.blob_bytes;
+    // its device scratch pool and per-window context rings (plan_load's d_* buffers and ctx_ring) ride beside the
+    // weights: count a fixed headroom for them, as deepseek41 prices its drafter's kDrafterScratch
+    constexpr uint64_t kDsparkScratchBytes = 256ull << 20;
+    return bytes + kDsparkScratchBytes;
+}
+
 int ErnieDsparkDrafter::open_window() {
     if (p_->next_win >= (int) p_->windows.size()) return -1;
     return p_->next_win++;
@@ -692,7 +716,7 @@ bool ErnieDsparkDrafter::inject_device(int w, int64_t pos0, int n_rows, const fl
         err = "ernie55 dspark: invalid window";
         return false;
     }
-    cudaSetDevice(p_->device);
+    core::OnDevice here(p_->device);
     cudaStream_t st = (cudaStream_t) stream;
     const DevTensor *fproj = p_->req("feature_proj.weight", err),
                     *fnorm = p_->req("feature_norm.weight", err);
@@ -731,7 +755,7 @@ bool ErnieDsparkDrafter::draft(int w, int32_t anchor, int64_t pos, int n_out, vo
         err = "ernie55 dspark: invalid window";
         return false;
     }
-    cudaSetDevice(p_->device);
+    core::OnDevice here(p_->device);
 
     // Order DSpark stream after caller_stream (e.g. inject_device)
     if (caller_stream && caller_stream != (void*) p_->stream) {

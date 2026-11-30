@@ -36,13 +36,14 @@ class DecodeMoe {
 public:
     ~DecodeMoe();
     /// `rows`: the mapped rows the tier gave its second cards (open), kMoeDecPairs of n_latent floats at least; the
-    /// host's pairs land there.
-    static std::unique_ptr<DecodeMoe> make(const ErnieModel& m, core::ExpertTier& tier, float* rows, std::string& err);
+    /// host's pairs land there. `card`: the model card whose tier and device this runs on (gpu-mode split).
+    static std::unique_ptr<DecodeMoe> make(const ErnieModel& m, core::ExpertTier& tier, float* rows, std::string& err,
+                                           int card = 0);
 
-    /// Layer l's device table (n_expert blob addresses on the main card, 0: off it).
-    const unsigned long long* tab(int l) const;
-    /// Layer l's log of the window's choices (device, kMoeDecPairs).
-    int32_t* log(int l) const;
+    /// Card-local MoE layer tl's device table (n_expert blob addresses on its card, 0: off it).
+    const unsigned long long* tab(int tl) const;
+    /// Card-local MoE layer tl's log of the window's choices (device, kMoeDecPairs).
+    int32_t* log(int tl) const;
 
     /// Before a window: when the placement may have changed outside the decode windows (`dirty`: a prompt), the tier
     /// settles and the tables are written again on `stream`. The doorbell's thread spins from here.
