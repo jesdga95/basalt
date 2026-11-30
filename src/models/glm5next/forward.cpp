@@ -344,7 +344,6 @@ GlmForward::~GlmForward() {
     if (x_q8_) cudaFree(x_q8_);
     if (dq8_) cudaFree(dq8_);
     if (hq8_) cudaFree(hq8_);
-    if (router_stage_) cudaFreeHost(router_stage_);
     if (mmq_xq_) cudaFree(mmq_xq_);
     if (mmq_ids_) cudaFree(mmq_ids_);
     if (mmq_bounds_) cudaFree(mmq_bounds_);
@@ -360,6 +359,8 @@ GlmForward::~GlmForward() {
     for (void* p : plan_dev_)
         if (p) cudaFree(p);
     if (h_join_) cudaFreeHost(h_join_);
+    if (h_ids_) cudaFreeHost(h_ids_);
+    if (h_x_) cudaFreeHost(h_x_);
     delete s_;
 }
 
@@ -373,6 +374,22 @@ void GlmForward::free_scratch() {
     tail_T_ = -1;
     delete s_;
     s_ = nullptr;
+}
+
+bool GlmForward::pin_rows(int T, std::string& err) {
+    if (T <= pin_cap_) return true;
+    if (h_ids_) cudaFreeHost(h_ids_);
+    if (h_x_) cudaFreeHost(h_x_);
+    h_ids_ = nullptr;
+    h_x_ = nullptr;
+    pin_cap_ = 0;
+    if (!ck(cudaHostAlloc(reinterpret_cast<void**>(&h_ids_), (size_t) T * geo_.n_used * sizeof(int32_t),
+                          cudaHostAllocDefault), "pinned expert ids", err) ||
+        !ck(cudaHostAlloc(reinterpret_cast<void**>(&h_x_), (size_t) T * geo_.n_embd * sizeof(float),
+                          cudaHostAllocDefault), "pinned expert activations", err))
+        return false;
+    pin_cap_ = T;
+    return true;
 }
 
 /// (Re)allocate the window scratch. Every block is one cudaMalloc in scratch_blocks_, so a resize frees the old set
@@ -1327,32 +1344,14 @@ bool GlmForward::mlp(int layer, const float* normed, int T, std::string& err) {
     // The tier takes its ids on the host and its CPU pool reads the activation there, so the router's ids and weights
     // and this window's rows come across once per layer. What each side writes stays where it was written: the pool's
     // rows in the pinned block, the card's in `ex_rows_`, and one kernel per block sums the two.
-    // One pinned staging block and one wait for the layer's three readbacks. Each blocking cudaMemcpy used to drain the
-    // stream on its own, so a layer paid three host waits for 16 KiB.
-    const size_t ids_bytes = (size_t) T * K * sizeof(int32_t);
-    const size_t w_bytes = (size_t) T * K * sizeof(float);
-    const size_t act_bytes = (size_t) T * E * sizeof(float);
-    const size_t stage_bytes = ids_bytes + w_bytes + act_bytes;
-    if (stage_bytes > router_stage_bytes_) {
-        if (router_stage_) cudaFreeHost(router_stage_);
-        router_stage_ = nullptr;
-        router_stage_bytes_ = 0;
-        if (!ck(cudaHostAlloc(&router_stage_, stage_bytes, cudaHostAllocPortable), "router readback", err))
-            return false;
-        router_stage_bytes_ = stage_bytes;
-    }
-    uint8_t* stage = (uint8_t*) router_stage_;
-    if (!ck(cudaMemcpyAsync(stage, s->rids, ids_bytes, cudaMemcpyDeviceToHost, session_.stream()), "expert ids", err) ||
-        !ck(cudaMemcpyAsync(stage + ids_bytes, s->rweights, w_bytes, cudaMemcpyDeviceToHost, session_.stream()),
-            "expert weights", err) ||
-        !ck(cudaMemcpyAsync(stage + ids_bytes + w_bytes, normed, act_bytes, cudaMemcpyDeviceToHost, session_.stream()),
+    // Both into pinned rows on the stream, and one wait for the two: the weights stay on the card, where the sum reads
+    // them, and every row of the sum is written by its block, so nothing is cleared first.
+    if (!pin_rows(T, err) ||
+        !ck(cudaMemcpyAsync(h_ids_, s->rids, (size_t) T * K * sizeof(int32_t), cudaMemcpyDeviceToHost,
+                            session_.stream()), "expert ids", err) ||
+        !ck(cudaMemcpyAsync(h_x_, normed, (size_t) T * E * sizeof(float), cudaMemcpyDeviceToHost, session_.stream()),
             "expert activation", err) ||
-        !ck(cudaStreamSynchronize(session_.stream()), "router readback", err))
-        return false;
-    host_rids_.assign((const int32_t*) stage, (const int32_t*) (stage + ids_bytes));
-    host_rweights_.assign((const float*) (stage + ids_bytes), (const float*) (stage + ids_bytes + w_bytes));
-    host_act_.assign((const float*) (stage + ids_bytes + w_bytes), (const float*) (stage + stage_bytes));
-    if (!ck(cudaMemsetAsync(s->ffn_out, 0, (size_t) T * E * sizeof(float), session_.stream()), "expert sum", err))
+        !ck(cudaStreamSynchronize(session_.stream()), "expert ids", err))
         return false;
     // The second card that holds this layer's experts, if the tier was dealt one. It computes its experts' rows with the
     // same grouped kernels the card's own experts use, reading this block's activations from the model's pinned block,
@@ -1371,7 +1370,7 @@ bool GlmForward::mlp(int layer, const float* normed, int T, std::string& err) {
         // while this block's lookups and the card's launches go out. Its activations are the block's rows, which the
         // pool reads from the pageable copy, so they are copied to the pinned block the peer's card maps.
         if (peer) {
-            std::memcpy(model_.host_act(), host_act_.data() + (size_t) t0 * E, (size_t) nt * E * sizeof(float));
+            std::memcpy(model_.host_act(), h_x_ + (size_t) t0 * E, (size_t) nt * E * sizeof(float));
             if (!peer->arm(playout, model_.host_act(), nt, K, core::policy::peer_groups(nt), err)) return false;
             armed.peer = peer;
         }
@@ -1386,7 +1385,7 @@ bool GlmForward::mlp(int layer, const float* normed, int T, std::string& err) {
         int nu = 0;
         for (int t = 0; t < nt; ++t)
             for (int k = 0; k < K; ++k) {
-                const int32_t e = host_rids_[(size_t) (t0 + t) * K + k];
+                const int32_t e = h_ids_[(size_t) (t0 + t) * K + k];
                 int u = 0;
                 while (u < nu && uniq[u] != e) ++u;
                 if (u == nu) {
@@ -1412,7 +1411,7 @@ bool GlmForward::mlp(int layer, const float* normed, int T, std::string& err) {
                 const int i = uidx[r];
                 kind[r] = !lk.peer[i] ? 0 : lk.fetched[i] ? 3 : 2;
             }
-            if (!peer->raise(tlayer, host_rids_.data() + (size_t) t0 * K, kind, err)) return false;
+            if (!peer->raise(tlayer, h_ids_ + (size_t) t0 * K, kind, err)) return false;
         }
         bool cpu = false, reading = false;
         for (int i = 0; i < nu; ++i) {
@@ -1420,7 +1419,7 @@ bool GlmForward::mlp(int layer, const float* normed, int T, std::string& err) {
             reading = reading || lk.reading[i];
         }
         // The pool's share goes first: it takes the longest, and its workers run while the card's share launches.
-        if (cpu) tier->start_cpu_window(tlayer, host_act_.data() + (size_t) t0 * E, lk, use, model_.host_rows());
+        if (cpu) tier->start_cpu_window(tlayer, h_x_ + (size_t) t0 * E, lk, use, model_.host_rows());
         // Where every row of the block will come from: the card's own experts, the pool's pinned rows (mapped, so one
         // launch reads both), or nothing at all for a pick the router dropped.
         RowPtrs rp{};
@@ -1485,7 +1484,7 @@ bool GlmForward::mlp(int layer, const float* normed, int T, std::string& err) {
         if (cpu) tier->finish_cpu();
         if (reading) {
             if (!tier->await_reads(err)) return false;
-            tier->start_cpu_window(tlayer, host_act_.data() + (size_t) t0 * E, lk, use, model_.host_rows(),
+            tier->start_cpu_window(tlayer, h_x_ + (size_t) t0 * E, lk, use, model_.host_rows(),
                                    /*reading=*/true);
             tier->finish_cpu();
         }

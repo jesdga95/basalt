@@ -199,17 +199,18 @@ private:
 
     std::vector<int32_t> host_pos_;    ///< this window's positions and cache lengths, in the int32 the kernels read
     std::vector<int32_t> host_len_;
-    std::vector<int32_t> host_rids_;   ///< the router's per-token expert choice, read back to drive the tier's lookup
-    std::vector<float> host_rweights_; ///< the router's per-token weights, which the sum reads off the card
-    std::vector<float> host_act_;      ///< the window's activations, which the CPU pool reads from the host
+    /// The router's per-token expert choice, read back to drive the tier's lookup, and the window's activations, which
+    /// the CPU pool reads from the host: pinned, so both come back on the stream behind one wait.
+    int32_t* h_ids_ = nullptr;
+    float* h_x_ = nullptr;
+    int pin_cap_ = 0;                  ///< the tokens they hold
+    bool pin_rows(int T, std::string& err);
 
     /// The routed experts of one block, allocated once with the pass (a block is the tier's window, not the chunk's).
     void* x_q8_ = nullptr;             ///< the block's activations, one q8_1 row per token
     void* dq8_ = nullptr;              ///< a packed dense projection's activations: one q8_1 row per window token
     void* hq8_ = nullptr;              ///< the same for a per-head product: one row a head, one column
     uint64_t hq8_bytes_ = 0;
-    void* router_stage_ = nullptr;     ///< the pinned block a layer's router ids, weights and activation come back in
-    uint64_t router_stage_bytes_ = 0;  ///< ... so the three copies are one wait, not three
     int pool_table_n_ = -1;            ///< the pool count `pool_idxs_` was built for, and its row stride
     int64_t tail_pos_ = -1;            ///< the position and width the tail cell table was built for
     int tail_T_ = -1;
