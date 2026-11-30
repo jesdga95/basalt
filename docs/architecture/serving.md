@@ -37,8 +37,8 @@ The session driver parks a solo read in its own slot with the prompt cache enabl
 to completion before a yield, including a checkpoint that ends at its boundary. The parked prefix carries the image
 keys for committed rows, and the chunk partition is reused only when all image keys and token IDs match.
 `INFO prefill_yield_media=1` allows the Python scheduler to request a yield for a prompt with embeddings.
-Before the parked read
-continues, newly admitted slots with zero or one output token get a turn of up to sixteen tokens, so framing tokens
+A resumed image admission can yield again if the first turn went to the image encoder.
+Before the parked read continues, newly admitted slots with zero or one output token get a turn of up to sixteen tokens, so framing tokens
 can pass through the server's stream parser too. A parked partition belongs to the exact
 prompt; a changed suffix can reuse its valid prefix but does not inherit the partition. The extra turn runs at most
 sixty-four batch rounds, applies leading active-slot stops, and gives pending control commands their place. It is

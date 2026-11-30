@@ -3,7 +3,7 @@
 
     prompt_yield_test.py ENGINE MODEL.basalt [ENGINE ARGS...]
 
---image also tests a yield at the end of a projected image block.
+--image also tests a yield at the end of a projected image block, then a second yield during admission.
 Requires a GPU. Exercises both slot zero and a secondary slot through the native protocol, without HTTP.
 The short admission may defer its first token or send it at admission: its BDONE must precede the long read's REUSED.
 """
@@ -42,8 +42,9 @@ def solo(eng: Engine, slot: int, ids: list[int], image: Path | None = None) -> t
             return reused, tokens
 
 
-def park(eng: Engine, slot: int, ids: list[int], image: Path | None = None, image_end: int = 0) -> int:
-    send(eng, "SGEN", slot, ids, image=image, yield_now=image is not None)
+def park(eng: Engine, slot: int, ids: list[int], image: Path | None = None, image_end: int = 0,
+         resumed_at: int = 0) -> int:
+    send(eng, "BGEN" if resumed_at else "SGEN", slot, ids, image=image, yield_now=image is not None)
     asked, yielded, resume = image is not None, -1, -1
     while True:
         f = eng.read().split()
@@ -60,11 +61,17 @@ def park(eng: Engine, slot: int, ids: list[int], image: Path | None = None, imag
         elif f[0] == "T":
             raise RuntimeError("the long prompt produced a token before giving way")
         elif f[0] == "DONE":
-            boundary = yielded == image_end if image else 12288 <= yielded < len(ids) - 1
-            if resume != 0 or not asked or not boundary or f[5] != "cancel":
+            minimum = resumed_at + 1 if resumed_at else 12288
+            boundary = yielded == image_end if image_end else minimum <= yielded < len(ids) - 1
+            if resume != resumed_at or not asked or not boundary or f[5] != "cancel":
                 raise RuntimeError(f"the cold prompt did not give way: resume={resume}, yielded={yielded}, {f}")
-            if int(f[14]) != yielded:
+            if int(f[14]) != yielded - resumed_at:
                 raise RuntimeError(f"the committed position differs from its reported read count: {yielded}, {f}")
+            if not resumed_at:
+                return yielded
+        elif f[0] == "BADM" and resumed_at:
+            if f[1:] != [str(slot), "0"] or yielded <= resumed_at:
+                raise RuntimeError(f"the yielding admission did not release its turn: {f}")
             return yielded
 
 
@@ -146,7 +153,9 @@ def main() -> int:
                     prompt[image_start:image_end] = [image_token] * (image_end - image_start)
                 short = [10 + slot] * 200 + [9, 13, 5]
                 solo(eng, 1 - slot, short)
-                at = park(eng, slot, prompt, image, image_end)
+                at = park(eng, slot, prompt, image, image_end if image else 0)
+                if image:
+                    at = park(eng, slot, prompt, image, resumed_at=at)
                 tokens = resume_beside_short(eng, slot, prompt, short, at, image)
                 reused, replay = solo(eng, slot, prompt, image)
                 if reused < len(prompt) - 1 or replay != tokens:

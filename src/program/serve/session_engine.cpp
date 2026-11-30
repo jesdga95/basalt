@@ -21,7 +21,6 @@
 #include <iterator>
 #include <limits>
 #include <sstream>
-#include <utility>
 
 namespace basalt::program::serve {
 
@@ -1123,7 +1122,7 @@ Flow SessionRequest::prepare_image() {
 // pictures as rows, then the checkpoint of a turn or root part.
 Flow SessionRequest::read_to(int64_t to) {
     // A shorter admitted request can still owe its first windows. Give it a bounded turn before the parked read.
-    if (std::exchange(resumed_partial, false) && rt_.session().prefill_yieldable()) {
+    if (at == read_from && resumed_partial && rt_.session().prefill_yieldable()) {
         if (!prompt_first_windows(rt_.bs, [&] { return runtime_.halted(); },
                                   [&] { return rt_.prompt_window_ready(); },
                                   [&] { return rt_.next_batch_window(); })) return Flow::error;
@@ -1143,14 +1142,17 @@ Flow SessionRequest::read_to(int64_t to) {
         }
         if (const Flow flow = read_windows(to, fw); flow != Flow::proceed) return flow;
     }
-    const bool can_yield = runtime_.solo_slot >= 0 && runtime_.o.prompt_cache > 0 && ppl == nullptr &&
-                           !rt_.bs[(size_t) runtime_.solo_slot].active && rt_.session().prefill_yieldable();
+    // A fresh picture may have used the first turn to encode. Its short prompt can ask again after that.
+    int yield_slot = runtime_.solo_slot;
+    if (yield_slot < 0 && geni && resumed_partial) yield_slot = runtime_.admit_slot;
+    const bool can_yield = yield_slot >= 0 && runtime_.o.prompt_cache > 0 && ppl == nullptr &&
+                           !rt_.bs[(size_t) yield_slot].active && rt_.session().prefill_yieldable();
     const auto yield_requested = [&] {
         std::lock_guard<std::mutex> lock(runtime_.in_mu);
-        return prompt_yield_queue(runtime_.in_lines, runtime_.solo_slot);
+        return prompt_yield_queue(runtime_.in_lines, yield_slot);
     };
     const auto park_prompt = [&](int64_t chunk_rows) {
-        BSlot& sl = rt_.bs[(size_t) runtime_.solo_slot];
+        BSlot& sl = rt_.bs[(size_t) yield_slot];
         sl.ids.assign(ids32.begin(), ids32.begin() + at);
         sl.cached = true;
         sl.partial = true;
@@ -1166,7 +1168,7 @@ Flow SessionRequest::read_to(int64_t to) {
         runtime_.live_ok = true;
         runtime_.pp_reached = at;
         yielded_at = at;
-        yielded_slot = runtime_.solo_slot;
+        yielded_slot = yield_slot;
         cancelled = true;
         basalt::log::info("basalt batch", "the prompt read gives way at %lld of %lld tokens; slot %d holds it",
                           (long long) at, (long long) n, yielded_slot);
