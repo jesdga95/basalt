@@ -584,13 +584,14 @@ def cost_rate(text: str) -> float:
 
 
 def video_tokens(text: str) -> int:
-    """argparse type: a video's token budget, a whole number from 64 to 65536."""
+    """argparse type: a video's token budget, a whole number from 64 to 262144 (the n_ctx ceiling;
+    raised from 65536, which capped the budget below the context window)."""
     try:
         n = int(text)
     except ValueError:
-        raise argparse.ArgumentTypeError(f"expected a whole number from 64 to 65536, not {text!r}") from None
-    if not 64 <= n <= 65536:
-        raise argparse.ArgumentTypeError(f"expected a whole number from 64 to 65536, not {n}")
+        raise argparse.ArgumentTypeError(f"expected a whole number from 64 to 262144, not {text!r}") from None
+    if not 64 <= n <= 262144:
+        raise argparse.ArgumentTypeError(f"expected a whole number from 64 to 262144, not {n}")
     return n
 
 
