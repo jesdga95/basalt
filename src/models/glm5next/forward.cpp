@@ -339,6 +339,7 @@ GlmForward::~GlmForward() {
     if (dq8_) cudaFree(dq8_);
     if (hq8_) cudaFree(hq8_);
     if (router_stage_) cudaFreeHost(router_stage_);
+    if (ln_pin_) cudaFreeHost(ln_pin_);
     if (mmq_xq_) cudaFree(mmq_xq_);
     if (mmq_ids_) cudaFree(mmq_ids_);
     if (mmq_bounds_) cudaFree(mmq_bounds_);
@@ -877,16 +878,42 @@ bool GlmForward::embed(const int32_t* tokens, int T, float* out, std::string& er
 
 bool GlmForward::layernorm_rows(const float* x, const float* w, const float* b, float* y, int T, int n, float eps,
                                 std::string& err) {
-    // Everything here is on the host, so the two norm vectors come over first: they live on the device like every
-    // other weight, and reading them where the arithmetic runs is what this function exists to avoid.
-    std::vector<float> h((size_t) T * n), o((size_t) T * n), ww((size_t) n), bb((size_t) n);
-    if (!ck(cudaMemcpy(ww.data(), w, ww.size() * sizeof(float), cudaMemcpyDeviceToHost), "indexer key norm", err) ||
-        !ck(cudaMemcpy(bb.data(), b, bb.size() * sizeof(float), cudaMemcpyDeviceToHost), "indexer key norm", err) ||
-        !ck(cudaMemcpy(h.data(), x, h.size() * sizeof(float), cudaMemcpyDeviceToHost), "indexer key", err))
+    // Everything here is on the host, so the input comes over first. A layer's two norm vectors are copied once and
+    // kept: they are the same bytes for every window, and they used to cost two stream drains a layer.
+    LnHost* lh = nullptr;
+    for (auto& e : ln_host_)
+        if (e.w == w && e.b == b) { lh = &e; break; }
+    if (!lh) {
+        ln_host_.emplace_back();
+        lh = &ln_host_.back();
+        lh->w = w;
+        lh->b = b;
+        lh->ww.resize(n);
+        lh->bb.resize(n);
+        if (!ck(cudaMemcpy(lh->ww.data(), w, (size_t) n * sizeof(float), cudaMemcpyDeviceToHost), "indexer key norm",
+                err) ||
+            !ck(cudaMemcpy(lh->bb.data(), b, (size_t) n * sizeof(float), cudaMemcpyDeviceToHost), "indexer key norm",
+                err))
+            return false;
+    }
+    const size_t row_bytes = (size_t) T * n * sizeof(float);
+    if (2 * row_bytes > ln_pin_bytes_) {
+        if (ln_pin_) cudaFreeHost(ln_pin_);
+        ln_pin_ = nullptr;
+        ln_pin_bytes_ = 0;
+        if (!ck(cudaHostAlloc(&ln_pin_, 2 * row_bytes, cudaHostAllocPortable), "indexer key", err)) return false;
+        ln_pin_bytes_ = 2 * row_bytes;
+    }
+    float* h = (float*) ln_pin_;
+    float* o = h + (size_t) T * n;
+    if (!ck(cudaMemcpyAsync(h, x, row_bytes, cudaMemcpyDeviceToHost, session_.stream()), "indexer key", err) ||
+        !ck(cudaStreamSynchronize(session_.stream()), "indexer key", err))
         return false;
+    const float* ww = lh->ww.data();
+    const float* bb = lh->bb.data();
     for (int t = 0; t < T; ++t) {
-        const float* r = h.data() + (size_t) t * n;
-        float* d = o.data() + (size_t) t * n;
+        const float* r = h + (size_t) t * n;
+        float* d = o + (size_t) t * n;
         double mean = 0, var = 0;
         for (int i = 0; i < n; ++i) mean += r[i];
         mean /= n;
@@ -895,7 +922,7 @@ bool GlmForward::layernorm_rows(const float* x, const float* w, const float* b, 
         const double inv = 1.0 / std::sqrt(var + eps);
         for (int i = 0; i < n; ++i) d[i] = (float) ((r[i] - mean) * inv * ww[i] + bb[i]);
     }
-    return ck(cudaMemcpy(y, o.data(), o.size() * sizeof(float), cudaMemcpyHostToDevice), "indexer key", err);
+    return ck(cudaMemcpyAsync(y, o, row_bytes, cudaMemcpyHostToDevice, session_.stream()), "indexer key", err);
 }
 
 /// The KDA (linear-attention) attention of one layer over a window. The recurrence is one token at a time, so the conv
@@ -1090,7 +1117,9 @@ bool GlmForward::mla_read(int layer, int T, float* latent, const int32_t* ids, i
     // Absorb the key projection into the query: q_abs[t][h] = W_kb[h] . q[t][h] over qk_dim, into kv_lora. W_kb is
     // [qk_dim][kv_lora][n_head], one matrix a head, so this is a per-head product, not one wide one.
     if (!proj_heads(model_.tensor(layer, "attn_k_b.weight"), s->q, s->q_abs, T, nH, KV, QK, err)) return false;
-    if (!ck(cudaMemcpyAsync(s->cache_len, host_len, (size_t) T * sizeof(int32_t), cudaMemcpyHostToDevice,
+    // run() uploads the window's lengths once; the drafter's own window still brings its own.
+    if (host_len != host_len_.data() &&
+        !ck(cudaMemcpyAsync(s->cache_len, host_len, (size_t) T * sizeof(int32_t), cudaMemcpyHostToDevice,
                             session_.stream()), "cache lengths", err))
         return false;
     mla_sparse(s->q_abs, latent, ids, s->cache_len, s->attn_h, 1.0f / std::sqrt((float) QK), T, nH, n_sel, s->mla_ws,
@@ -1537,9 +1566,12 @@ bool GlmForward::run(int seq, const int32_t* tokens, int n_tokens, int64_t pos, 
         host_pos_[t] = (int32_t) (pos + t);
         host_len_[t] = (int32_t) (pos + t + 1);
     }
-    // The window's positions, once for every sparse layer that reads them.
+    // The window's positions and cache lengths, once for every sparse layer that reads them.
     if (!ck(cudaMemcpyAsync(s->pos_i32, host_pos_.data(), (size_t) n_tokens * sizeof(int32_t), cudaMemcpyHostToDevice,
-                            session_.stream()), "positions", err)) return false;
+                            session_.stream()), "positions", err) ||
+        !ck(cudaMemcpyAsync(s->cache_len, host_len_.data(), (size_t) n_tokens * sizeof(int32_t),
+                            cudaMemcpyHostToDevice, session_.stream()), "cache lengths", err))
+        return false;
 
     if (!embed(tokens, n_tokens, s->normed, err)) return false;
     // The embedding seeds every stream, so the head of layer 0 (stream 0 of the row) sees the embedding itself. The
