@@ -100,12 +100,22 @@ class BudgetWrap(unittest.TestCase):
             self.assertGreaterEqual(len(prompt) - len(held), 0, "the next prompt is shorter than the engine's state")
             self.assertEqual(prompt[:len(held)], held, "the next prompt extends what the engine holds")
 
+    def thinking(self, msg):
+        """The model's thinking, without the server's closing text: the bare close's newline or the wrap-up sentence."""
+        said = msg["reasoning_content"]
+        wrap, close = self.svc.dialect.reasoning_wrap_up, self.svc.dialect.reasoning_close
+        if wrap and wrap.endswith(close):
+            kept = wrap[:-len(close)] + "\n"          # the sentence, plus the close's newline the reply keeps
+            if said.endswith(kept):
+                return said[:-len(kept)]
+        return said[:-1] if said.endswith("\n") else said
+
     def test_the_first_pass_stops_on_the_budget_token(self):
         self.start(WindowEngine)
         code, b = self.chat(max_tokens=300)                     # answer room auto: budget 150, not a window multiple
         self.assertEqual(code, 200, b)
         msg = b["choices"][0]["message"]
-        self.assertEqual(msg["reasoning_content"], WindowEngine.THOUGHT[:150] + "\n")
+        self.assertEqual(self.thinking(msg), WindowEngine.THOUGHT[:150])
         self.assertEqual(msg["content"], WindowEngine.ANSWER)
         self.assertEqual(len(self.engine.passes[0][1]) - len(self.engine.passes[0][0]), 150, "the pass was capped")
         self.assert_extends()
@@ -155,7 +165,7 @@ class BudgetWrap(unittest.TestCase):
         code, b = self.chat()
         self.assertEqual(code, 200, b)
         msg = b["choices"][0]["message"]
-        budget, kept = self.clipped_budget(), len(msg["reasoning_content"]) - 1
+        budget, kept = self.clipped_budget(), len(self.thinking(msg))
         self.assertTrue(budget < kept <= budget + WRAP_SOFT_MAX, (budget, kept))
         self.assertEqual(msg["content"], WindowEngine.ANSWER)
 
