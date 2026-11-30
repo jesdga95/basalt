@@ -1,6 +1,6 @@
 # Community benchmark auto-merge and /review
 
-Two workflows (community auto-merge and the `/review` comment) use one cheap OpenAI-compatible model through `tools/llm_review.py` (urllib, no dependencies).
+Two workflows (community auto-merge and the `/review` comment) call OpenAI-compatible models through `tools/llm_review.py` (urllib, no dependencies).
 
 ## Community auto-merge
 
@@ -18,7 +18,7 @@ Order, enforced by the workflow and by `llm_review.decide`:
    - `engine_args` holds only `--gpu`, `--gpu-mode`, `--gpu-share`, `--max-context` and `--kv` with valid values (the preset's own arguments; `basalt-bench --community` refuses any other flag);
    - `commit` is an ancestor of `origin/main`, so it is a build of this repository;
    - numbers, for each added or modified file: `decode_tps` and `prefill_16k_tps` within 2.5x outside the lowest and highest earlier row of the same model, GPU name and GPU count; decode at most 2000 and prefill at most 40000 tok/s; `prefill_64k_tps / prefill_16k_tps` between 0.3 and 6. A card or model with no earlier row has nothing to compare with, so it goes to a person without a model call.
-2. **Model review** (only after a pass, `tools/llm_review.py`). It sees the added and modified rows and the check results, temperature 0, with the rows declared untrusted data. It answers `{"verdict": "auto_merge" | "needs_human" | "reject", "reason": "..."}`; anything else, a timeout, an API error or a missing key is `needs_human`. It can only downgrade: the one merge needs a passing gate and `auto_merge`.
+2. **Model review** (only after a pass, `tools/llm_review.py`). It sees the added and modified rows and the check results, reasoning effort `none`, temperature 0, with the rows declared untrusted data. It answers `{"verdict": "auto_merge" | "needs_human" | "reject", "reason": "..."}`; anything else, a timeout, an API error or a missing key is `needs_human`. It can only downgrade: the one merge needs a passing gate and `auto_merge`.
 3. **Act** (`community_apply.py`, job `act`).
    - `auto_merge`: squash-merge, pinned to the reviewed head commit (`--match-head-commit`), with the App token.
    - `needs_human`: label `community-needs-review` and a review request to jesdga95.
@@ -30,38 +30,39 @@ Security model: the review runs from base code with secrets only in the one mode
 
 ### Setup (once, on GitHub)
 
-1. Secret `LLM_API_KEY` (repository secrets). Variables `LLM_BASE_URL` (the API root, such as `https://api.openai.com/v1`) and `LLM_DEFAULT_MODEL` (`gpt-6-luna`).
+1. Secret `LLM_API_KEY` (repository secrets). Variables `LLM_BASE_URL` (the API root, such as `https://api.openai.com/v1`), `CODE_REVIEW_MODEL` (the community review, `/review` and `/ask`) and `CODE_REVIEW_DEEP_MODEL` (`/review deep`).
 2. Variable `COMMUNITY_AUTOMERGE` = `test` (shadow). The workflow creates the labels itself.
 3. GitHub App (`basalt-code-review-bot`), which merges and also posts the community and `/review` comments (they fall back to `github-actions` while it is not configured): Settings, Developer settings, GitHub Apps, New. Name it such as `basalt-code-review-bot`, no webhook, repository permissions Contents: read and write, Pull requests: read and write, installable on this account only. Generate a private key. Install it on `jesdga95/basalt` only.
 4. Repository variable `BASALT_REVIEW_APP_CLIENT_ID` (the App's client ID) and secret `BASALT_REVIEW_APP_PRIVATE_KEY` (the whole `.pem`).
 5. Ruleset `main` (Settings, Rules, Rulesets): Bypass list, Add bypass, choose the App, mode "Always". The ruleset requires a pull request, which the merge API call would otherwise fail; the bypass lets the App's squash merge through while everyone else still needs a pull request. No status checks are required.
-6. Run `python3 tools/community_calibrate.py --review` with the three `LLM_*` values in the environment and look at the table.
+6. Run `python3 tools/community_calibrate.py --review` with `LLM_API_KEY`, `LLM_BASE_URL` and `CODE_REVIEW_MODEL` in the environment and look at the table.
 7. After shadow runs on real pull requests look right, set `COMMUNITY_AUTOMERGE` to `live`. Setting anything else turns merging off again.
 
 ## /review
 
-A comment on a pull request that starts with `/review` and is written by `jesdga95` with author association OWNER runs `review.yml`. The command takes optional settings before the focus text:
+A comment on a pull request that starts with `/review` and is written by `jesdga95` with author association OWNER runs `review.yml`. The command takes an optional mode before the focus text:
 
 ```
-/review                                    the defaults: LLM_REVIEW_EFFORT (medium if unset) and LLM_DEFAULT_MODEL (gpt-6-luna)
-/review effort=high                        low | medium | high (16k, 32k, 64k output tokens, reasoning included)
-/review effort=low model=gpt-6.2-sol check the locking in cpu_experts.cpp
+/review                                         the model in CODE_REVIEW_MODEL
+/review check the locking in cpu_experts.cpp
+/review deep                                    the smarter model in CODE_REVIEW_DEEP_MODEL
+/review deep check the locking in cpu_experts.cpp
 ```
 
-`model` must be `LLM_DEFAULT_MODEL` or listed in the variable `LLM_REVIEW_MODELS` (comma-separated, such as `gpt-6.1-terra,gpt-6.2-sol`); an unknown effort or model is answered with a one-line comment and no model call. Settings stop at the first word that is not one, so `check that x=5` stays focus text. The rest of the comment, newlines kept, is the focus. The footer names the model and the effort. It also approves the pull request's CI runs that wait for a maintainer (a fork's first runs, `action_required` on its head commit), so `/review` is the "Approve and run workflows" click too. The workflow reacts with 👀 while it runs, reads the diff with `gh pr diff` (data; no checkout of the pull request), and posts one comment.
+`deep` counts only as the first word. The rest of the comment, newlines kept, is the focus. The footer names the model. `/review`, `/review deep` and `/ask` run at `medium` reasoning effort. It also approves the pull request's CI runs that wait for a maintainer (a fork's first runs, `action_required` on its head commit), so `/review` is the "Approve and run workflows" click too. The workflow reacts with 👀 while it runs, reads the diff with `gh pr diff` (data; no checkout of the pull request), and posts one comment.
 
 `tools/code_review.py` splits the diff per file, skips generated, data and binary files (`data/`, `*.ids`, lock files, images, the community table), numbers the new-file lines, cuts a file past about 6k tokens at a hunk, sends chunks of about 7k tokens within a 40k token budget, and tells the model the rules of `AGENTS.md` and `CONTRIBUTING.md`. Replies must match the review schema (a two-to-three sentence plain summary, a verdict and the findings); the comment opens with the verdict in bold (**Merge**, **Merge with changes**, **Product decision** or **Needs additional review**; with several parts the worst one, and a part that failed makes it Needs additional review), then the summary, a **Product decision:** line naming any changed default, user-visible behavior, removed option or new dependency (flagged even when the code is right), then the validated findings ranked high to low with `file:line`, or `No findings.` Parts that failed or were skipped are named.
 
 ## /ask
 
-A comment that starts with `/ask`, from the same author as `/review`, runs the same `review.yml` with a question instead of a review. It takes the same `effort=` and `model=` settings, and everything after them is the question (up to 1,500 characters):
+A comment that starts with `/ask`, from the same author as `/review`, runs the same `review.yml` with a question instead of a review. It uses the model in `CODE_REVIEW_MODEL` and has no modes: everything after `/ask` is the question (up to 1,500 characters):
 
 ```
 /ask what does the /v1/models row look like for a dense model?
-/ask effort=high model=gpt-6.2-sol how does modelfile.py decide the quantization?
+/ask how does modelfile.py decide the quantization?
 ```
 
-`tools/code_review.py --ask` makes one request: the question, the pull request's title and description, the diff (the files the question names by path or file name come first, then the rest in order) and the changed files whole, within the size of one review request. The model answers in plain markdown, cites `file:line`, says what is missing when the material does not answer, and has no verdict and no findings. It runs nothing, so an example output (a payload, a log line) is built from the code and tests and labeled as constructed. Files that did not fit are named under the answer. The answer is posted as text with links, images, HTML and `@` mentions neutralized, cut at 8,000 characters, under the marker `<!-- basalt-code-ask -->` and a footer naming the model and the effort. Unlike `/review`, `/ask` does not approve the pull request's waiting CI runs. Each `/ask` stands alone: earlier comments are not given to the model.
+`tools/code_review.py --ask` makes one request: the question, the pull request's title and description, the diff (the files the question names by path or file name come first, then the rest in order) and the changed files whole, within the size of one review request. The model answers in plain markdown, cites `file:line`, says what is missing when the material does not answer, and has no verdict and no findings. It runs nothing, so an example output (a payload, a log line) is built from the code and tests and labeled as constructed. Files that did not fit are named under the answer. The answer is posted as text with links, images, HTML and `@` mentions neutralized, cut at 8,000 characters, under the marker `<!-- basalt-code-ask -->` and a footer naming the model. Unlike `/review`, `/ask` does not approve the pull request's waiting CI runs. Each `/ask` stands alone: earlier comments are not given to the model.
 
 ## Community table sync
 

@@ -7,6 +7,7 @@
 #include <cstdio>
 
 using basalt::model::StageTuner;
+using basalt::model::link_stage_cuts;
 
 static int g_fail = 0;
 #define CHECK(c)                                                              \
@@ -60,16 +61,15 @@ int main() {
         t.observe(24, chunks, total, stage);
         CHECK(t.cut() == 24);
     }
-    // a card far slower than any share: the cut ends with the stage a layer or a few, and the read is no longer than it
+    // a card far slower than any share: the tuner disables the split (cut == end) when main alone is shorter
     {
         StageTuner t(end, 32, true);
         double total, stage;
-        for (int i = 0; i < 3; ++i) {
-            measure(t, t.cut(), end, 0.05, 0.5, chunks, total, stage);
-            t.observe(t.cut(), chunks, total, stage);
-        }
-        CHECK(t.cut() >= 42);
-        CHECK(t.read_ms(end - t.cut(), 0.05, 0.5, chunks) <= t.read_ms(16, 0.05, 0.5, chunks));
+        measure(t, t.cut(), end, 0.05, 0.5, chunks, total, stage);
+        CHECK(t.observe(t.cut(), chunks, total, stage));
+        CHECK(t.cut() == end);
+        CHECK(t.read_ms(0, 0.05, 0.5, chunks) < t.read_ms(1, 0.05, 0.5, chunks));
+        CHECK(!t.observe(t.cut(), chunks, total, stage));
     }
     // too few chunks, or a share the user gave: nothing moves
     {
@@ -81,6 +81,40 @@ int main() {
         measure(given, 32, end, 0.07, 0.28, chunks, total, stage);
         CHECK(!given.observe(32, chunks, total, stage));
         CHECK(given.cut() == 32);
+    }
+    // link_stage_cuts: symmetric links and bandwidth-limited peers keep the bandwidth cut unchanged
+    {
+        const std::vector<int> bw = {0, 24};
+        CHECK(link_stage_cuts(bw, {0.5, 0.5}, {26.0, 26.0}, end, 2) == bw);
+        const std::vector<int> asym_bw = {0, 38};
+        CHECK(link_stage_cuts(asym_bw, {0.8, 0.2}, {52.0, 26.0}, end, 2) == asym_bw);
+    }
+    // link_stage_cuts: failed or missing probes keep the bandwidth cut
+    {
+        const std::vector<int> bw = {0, 24};
+        CHECK(link_stage_cuts(bw, {0.5, 0.5}, {-1.0, 14.0}, end, 2) == bw);
+        CHECK(link_stage_cuts(bw, {0.5, 0.5}, {52.0, 0.0}, end, 2) == bw);
+    }
+    // link_stage_cuts: narrow peer link shrinks layer count proportionally
+    {
+        // Equal VRAM bandwidth, 4.6x narrower peer link -> ~9 of 48 layers
+        const auto c = link_stage_cuts({0, 24}, {0.5, 0.5}, {14.3, 3.1}, end, 2);
+        CHECK(c.size() == 2 && c[0] == 0 && c[1] == 39);
+        // 10x narrower peer link -> 4 of 48 layers instead of 17
+        const auto c2 = link_stage_cuts({0, 31}, {0.65, 0.35}, {52.0, 5.3}, end, 2);
+        CHECK(c2.size() == 2 && c2[0] == 0 && c2[1] == 44);
+    }
+    // link_stage_cuts: extremely narrow peer link (< 2 layers) drops peer to 0 layers (experts-only)
+    {
+        const auto c = link_stage_cuts({0, 33}, {0.68, 0.32}, {56.0, 1.8}, end, 2);
+        CHECK(c.size() == 2 && c[0] == 0 && c[1] == end);
+    }
+    // link_stage_cuts: 3-card setup drops the extreme narrow peer while keeping a faster peer active
+    {
+        const auto c = link_stage_cuts({0, 24, 38}, {0.5, 0.3, 0.2}, {52.0, 1.8, 26.0}, end, 2);
+        CHECK(c.size() == 3 && c[0] == 0);
+        CHECK(c[1] == c[2]);         // card 1 gets 0 layers
+        CHECK(c[2] < end);           // card 2 keeps its layers
     }
     if (g_fail == 0) std::printf("stage_tuner_test: ok\n");
     return g_fail == 0 ? 0 : 1;
