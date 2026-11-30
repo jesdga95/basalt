@@ -164,6 +164,18 @@ class Completions(RawApi):
         self.assertEqual(events[-2]["choices"][0]["finish_reason"], "length")
         self.assertEqual("".join(c["choices"][0]["text"] for c in events[:-1]), SCRIPT[:3])
 
+    def test_the_stream_with_echo_holds_the_prompt_and_the_suffix(self):
+        prompt, suffix = "The hero opened the door and", ". Then he left."
+        for extra, want in (({}, prompt + SCRIPT), ({"suffix": suffix}, prompt + SCRIPT + suffix),
+                            ({"suffix": suffix, "stop": "Once"}, prompt + suffix)):     # no text before the stop
+            with self.subTest(**extra):
+                events = self.events("/v1/completions", {"prompt": prompt, "max_tokens": 256, "stream": True,
+                                                         "echo": True, **extra})
+                self.assertEqual(events[-1], "[DONE]")
+                self.assertEqual("".join(c["choices"][0]["text"] for c in events[:-1]), want)
+                self.assertTrue(events[0]["choices"][0]["text"].startswith(prompt))
+                self.assertEqual(events[-2]["choices"][0]["finish_reason"], "stop")
+
 
 class KoboldGenerate(RawApi):
     def test_the_text_and_what_the_engine_was_asked(self):
