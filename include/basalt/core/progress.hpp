@@ -72,4 +72,17 @@ inline void progress_at(const char* where, int64_t detail = -1, int64_t chunk = 
 inline void progress_beat() { progress().beats.fetch_add(1, std::memory_order_relaxed); }
 inline void progress_tick() { progress().ticks.fetch_add(1, std::memory_order_relaxed); }
 
+/// The exit code of an engine a watchdog stopped (a stall), so the server's death note says so.
+constexpr int kStallExit = 70;
+
+/// Ends the engine on purpose: the GPU's spin waits are released first, so no kernel outlives the process, and the
+/// exit is a return, not a fault.  A fault report of a process holding tens of GB of host and device memory is written
+/// from that process's own memory, so it stays - and keeps the device memory - until the report finishes or is dropped.
+[[noreturn]] inline void end_engine(int code) {
+    release_gpu_waits(basalt::log::stream());
+    std::fflush(stdout);
+    std::fflush(basalt::log::stream());
+    std::_Exit(code);
+}
+
 }  // namespace basalt::core
