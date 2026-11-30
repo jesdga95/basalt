@@ -20,6 +20,7 @@
 namespace basalt::models::glm5next::prefillp {
 
 constexpr int kMaxChunk = 8192;            // past this, a chunk is limited by the memory bound anyway
+constexpr int kPromptTile = 128;           // the identity row map's slack past the last row, the widest MMQ tile
 constexpr uint64_t kMargin = 1ull << 26;   // slack beside a chunk for what the plan still does not count (a few MB of
                                            // mmq activation rows and cudaMalloc rounding; the sparse attention's
                                            // workspace is no longer among them - check_fits carries it per token)
@@ -42,6 +43,10 @@ inline uint64_t window_units(const Geometry& g, uint64_t context, int tokens) {
     const uint64_t wide = (uint64_t) (g.n_ff > g.n_ff_exp ? g.n_ff : g.n_ff_exp);
     const uint64_t wider = (uint64_t) (g.kv_lora > g.n_head * g.v_dim ? g.kv_lora : g.n_head * g.v_dim);
     const uint64_t pend = g.kpool > 1 ? (uint64_t) (g.kpool - 1) : 1;
+    // a prompt chunk's routed experts (prompt_moe.hpp): q8_1 rows for MMQ are 144 bytes a 128 values of a row padded to
+    // 512 values, plus 128 rows' worth of blocks
+    auto pad512 = [](uint64_t c) { return (c + 511) / 512 * 512; };
+    const uint64_t K = (uint64_t) g.n_used, F = (uint64_t) g.n_ff_exp;
 
     const uint64_t per_token = 2ull * 4 * E                            // the streams, both buffers
                              + 3ull * E                                // collapsed, normed, head-collapsed
@@ -74,11 +79,16 @@ inline uint64_t window_units(const Geometry& g, uint64_t context, int tokens) {
                              + pend                                    // the tail cells
                              + 24 * 2                                  // the two sublayers' mixes
                              + 8 * 25                                  // the mixes' workspace (8 splits of coef+1)
-                             + 8;                                      // the two constant collapse rows
+                             + 8                                       // the two constant collapse rows
+                             + K * E + 3 * K                           // a prompt's expert rows, row map, identity, tokens
+                             + 3 * F                                   // ... a launch's gate/up and SwiGLU rows
+                             + (pad512(E) + pad512(F)) * 9 / 32 + 1;   // ... and both products' q8_1 activations
     // ... and the rows a window holds once, per window rather than per token
     const uint64_t per_window = (uint64_t) 3 * (g.conv - 1) * D        // the KDA conv window
                               + 4 * D + g.n_head                        // the recurrence's inputs for one token
-                              + 4 * g.kpool * idw;                     // the pool staging's slack
+                              + 4 * g.kpool * idw                      // the pool staging's slack
+                              + kPromptTile + 2 * 4608 + 8 * 64;       // the prompt path's tile slack, its q8_1 blocks'
+                                                                        // fixed part and its blocks' rounding
     // The per-token score row and the pool member table: what the context, not the chunk, decides.
     const uint64_t context_rows = n_pool * (T + (uint64_t) g.kpool);
     // cudaMalloc's per-block rounding, counted for every block grow() asks for.

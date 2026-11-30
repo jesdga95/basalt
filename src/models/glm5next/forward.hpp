@@ -27,6 +27,7 @@ namespace basalt::models::glm5next {
 
 class GlmModel;
 class GlmSession;
+class PromptMoe;
 struct Geometry;
 struct DevTensor;
 
@@ -137,6 +138,8 @@ private:
     bool layernorm_rows(const float* x, const float* w, const float* b, float* y, int T, int n, float eps,
                         std::string& err);
     bool mlp(int layer, const float* normed, int T, std::string& err);
+    /// The shared experts over the window, added to the routed experts' sum in `ffn_out`.
+    bool shared_experts(int layer, const float* normed, int T, float clamp_shexp, std::string& err);
 
     /// The MLA split where the indexer sits: the projections up to the cache write, then the read of the cache back.
     /// `latent` is the cache's rows and `first_pos` the position of the window's first row.
@@ -232,6 +235,7 @@ private:
     uint64_t memo_bytes_ = 0;
     uint64_t held_bytes_ = 0;          ///< the constructor's buffers that the footprint counts
     std::vector<int32_t> host_bounds_; ///< {0, rows}, staged for the copy to mmq_bounds_
+    PromptMoe* prompt_ = nullptr;      ///< a prompt chunk's experts batched per expert; null without the MMQ path
     void* ex_scr_ = nullptr;           ///< kernels::native_expert_grouped's scratch
     float* ex_rows_ = nullptr;         ///< the experts the card computed: kMaxSumRows rows of n_embd
     void* plan_dev_[2] = {};           ///< the grouped plan: the homed experts, then the ones still being copied in

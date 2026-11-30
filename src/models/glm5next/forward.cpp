@@ -36,6 +36,7 @@
 #include "models/glm5next/kernels/kpool.hpp"
 #include "models/glm5next/kernels/mla_sparse.hpp"
 #include "models/glm5next/model.hpp"
+#include "models/glm5next/prompt_moe.hpp"
 #include "models/glm5next/session.hpp"
 
 #include <cuda_runtime.h>
@@ -246,6 +247,13 @@ GlmForward::GlmForward(GlmSession& session, std::string& err)
         if (!ck(cudaHostAlloc(&h_join_, 64, cudaHostAllocMapped | cudaHostAllocPortable), "join word", err) ||
             !ck(cudaHostGetDevicePointer(&d_join_, h_join_, 0), "join word mapping", err))
             return;
+        // A prompt chunk's experts batched per expert, when the MMQ products cover every layer's formats; otherwise a
+        // chunk runs through the blocks a decode window does.
+        if (prompt_moe_usable(model_.pack())) {
+            prompt_ = new PromptMoe(model_, session_.stream());
+            if (!prompt_->init(err)) return;
+            held_bytes_ += prompt_moe_fixed_bytes(model_.pack());
+        }
     }
     // Pack the KDA conv taps once. They arrive as three [conv,1,D] tensors (D contiguous) and kda_front wants
     // [3][conv][D] (D contiguous), so each tap stream is transposed. The projections themselves are not packed:
@@ -359,6 +367,7 @@ GlmForward::~GlmForward() {
     for (void* p : plan_dev_)
         if (p) cudaFree(p);
     if (h_join_) cudaFreeHost(h_join_);
+    delete prompt_;
     if (h_ids_) cudaFreeHost(h_ids_);
     if (h_x_) cudaFreeHost(h_x_);
     delete s_;
@@ -372,6 +381,7 @@ void GlmForward::free_scratch() {
     pool_table_n_ = -1;   // the cell tables lived in the blocks just freed
     tail_pos_ = -1;
     tail_T_ = -1;
+    if (prompt_) prompt_->forget();
     delete s_;
     s_ = nullptr;
 }
@@ -496,6 +506,9 @@ bool GlmForward::grow(int max_tokens, std::string& err) {
     good &= alloc_i(&s->cache_len, (size_t) T, "cache lengths");
     good &= alloc_i(&s->pool_idxs, (size_t) KP * n_pool_max, "pool members");
     good &= alloc_i(&s->tail_idxs, (size_t) std::max(1, KP - 1) * T, "tail cells");
+    // a prompt chunk's routed experts, batched per expert: a decode window never takes that path
+    if (good && prompt_ && T > kExpertRows)
+        good = prompt_->size(T, [&](void** p, uint64_t units) { return alloc(reinterpret_cast<float**>(p), units, "prompt experts"); });
     if (!good) { free_scratch(); return false; }
 
     // The head takes the unweighted mean of the four streams: the pack carries no head mix of its own because there is
@@ -1341,6 +1354,17 @@ bool GlmForward::mlp(int layer, const float* normed, int T, std::string& err) {
     // that is its model's gate.
     ra.gate = kernels::RouterGate::Sigmoid;
     kernels::router(normed, gate, bias, T, ra, s->rlogits, s->rids, s->rweights, session_.stream());
+    // A prompt chunk: the experts batched per expert on the cards (prompt_moe.hpp), the ids read on the host to group
+    // the pairs; the weights stay on the card for the sum.
+    if (prompt_ && T > kExpertRows && layer != mtp_layer()) {
+        if (!pin_rows(T, err) ||
+            !ck(cudaMemcpyAsync(h_ids_, s->rids, (size_t) T * K * sizeof(int32_t), cudaMemcpyDeviceToHost,
+                                session_.stream()), "expert ids", err) ||
+            !ck(cudaStreamSynchronize(session_.stream()), "expert ids", err) ||
+            !prompt_->routed(layer, T, normed, h_ids_, s->rweights, clamp_exp, s->ffn_out, err))
+            return false;
+        return shared_experts(layer, normed, T, clamp_shexp, err);
+    }
     // The tier takes its ids on the host and its CPU pool reads the activation there, so the router's ids and weights
     // and this window's rows come across once per layer. What each side writes stays where it was written: the pool's
     // rows in the pinned block, the card's in `ex_rows_`, and one kernel per block sums the two.
@@ -1497,6 +1521,12 @@ bool GlmForward::mlp(int layer, const float* normed, int T, std::string& err) {
         if (cpu || reading) tier->promote(tlayer, lk);
         tier->mark_gap(session_.stream());   // the promotions' copies start behind the sum
     }
+    return shared_experts(layer, normed, T, clamp_shexp, err);
+}
+
+bool GlmForward::shared_experts(int layer, const float* normed, int T, float clamp_shexp, std::string& err) {
+    Scratch* s = s_;
+    const int E = geo_.n_embd;
     const int sh = geo_.shared_ffn() * geo_.n_shared;
     if (sh > 0) {
         const bool q8 = T <= kMmvqCols;   // the shared gate and up projection read the same row
@@ -1529,7 +1559,10 @@ bool GlmForward::run(int seq, const int32_t* tokens, int n_tokens, int64_t pos, 
     }
     if (n_tokens > cap_ && !grow(n_tokens, err)) return false;
     // The tier counts tokens for its placement bookkeeping; a window is one row per token.
-    if (core::ExpertTier* tier = model_.tier()) tier->begin_token(n_tokens);
+    if (core::ExpertTier* tier = model_.tier()) {
+        tier->begin_token(n_tokens);
+        if (prompt_ && n_tokens > kExpertRows) tier->settle();   // a prompt reads the places, so the copies land first
+    }
     Scratch* s = s_;
     const int E = geo_.n_embd;
     host_pos_.resize(n_tokens);
@@ -1671,6 +1704,7 @@ uint64_t forward_footprint_bytes(const Geometry& g, const Pack& p) {
     bytes += kernels::native_expert_scratch_bytes(kMaxSumRows, g.n_ff_exp);
     bytes += (uint64_t) kMaxSumRows * g.n_embd * sizeof(float);
     bytes += 2 * sizeof(ExpertPlan);
+    bytes += prompt_moe_fixed_bytes(p);
     int n_kda = 0;
     for (int l = 0; l < g.n_model_layers(); ++l) if (!g.is_mla(l)) ++n_kda;
     if (D > 0) bytes += (uint64_t) n_kda * 3 * g.conv * D * sizeof(float);
