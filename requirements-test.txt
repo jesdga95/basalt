@@ -1,3 +1,5 @@
-# What the serve tests need beyond the server.
+# Python suite dependencies beyond the server.
 -r requirements.txt
 safetensors==0.8.0   # tools/quality_suite tests
+pytest==8.3.5
+pytest-xdist==3.8.0
