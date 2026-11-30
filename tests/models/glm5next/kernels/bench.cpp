@@ -171,18 +171,18 @@ int main() {
         cudaFree(key); cudaFree(gate); cudaFree(ape); cudaFree(out);
     }
 
-    // --- idx_score: every pool scored against one token
-    {
-        const int n_tokens = 1;
+    // --- idx_score: every pool scored against one token, and against a prompt window's 256
+    for (const int n_tokens : {1, 256}) {
         float *iq = d_alloc((size_t) n_tokens * kIdxHeads * kIdxDim * 4), *w = d_alloc((size_t) n_tokens * kIdxHeads * 4),
               *pooled = d_alloc((size_t) kPools * kIdxDim * 4), *out = d_alloc((size_t) n_tokens * kPools * 4);
         int32_t *pos = (int32_t*) d_alloc(n_tokens * 4);
-        cudaMemcpy(pos, &kCells, n_tokens * 4, cudaMemcpyHostToDevice);
+        const std::vector<int32_t> at((size_t) n_tokens, kCells);
+        cudaMemcpy(pos, at.data(), n_tokens * 4, cudaMemcpyHostToDevice);
         const float w_scale = 1.0f / std::sqrt((float) (kIdxDim * kIdxHeads));
         const double us = microseconds_per_call(
             [&] { g::idx_score(iq, w, pooled, pos, out, n_tokens, kPools, kIdxHeads, kIdxDim, kKpool, w_scale, 0); },
             kItersBig);
-        report("idx_score", "1 tok x 8192 pools", us,
+        report("idx_score", n_tokens == 1 ? "1 tok x 8192 pools" : "256 tok x 8192 pools", us,
                ((double) n_tokens * kIdxHeads * kIdxDim + (double) kPools * kIdxDim + (double) n_tokens * kPools) * 4.0);
         cudaFree(iq); cudaFree(w); cudaFree(pooled); cudaFree(out); cudaFree(pos);
     }
