@@ -537,7 +537,7 @@ class ProcessEngine:
                         slot_q[int(line.split()[1])].put(line)
                         if line.startswith("BDONE "):       # a request that waits for KV room asks again
                             with self.slot_cv:
-                                if self.slot_q is slot_q:
+                                if self.proc is proc and self.slot_q is slot_q:
                                     self.slot_ends += 1
                                     self.slot_cv.notify_all()
                         continue
