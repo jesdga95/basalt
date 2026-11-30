@@ -817,6 +817,7 @@ public:
     // rest over every row. The host places the experts between the layers' graphs, so the forward runs directly every window
     // (batch_captured false) and replays its own graphs by row count. The cap is the experts' group (8 rows).
     int batch_rows() const override { return kMaxWindow; }
+    bool split_pipeline_draft_on_stage1() const override { return true; }
 
 protected:
     const char* batch_name() const override { return "hy4flash"; }
@@ -828,6 +829,14 @@ protected:
     cudaStream_t batch_stream() const override { return split_ ? cs_[(size_t) m_.head_card()].stream : stream_; }
     bool batch_captured() const override { return false; }
     bool batch_ready() const override { return !rope_on_ && m_.diag_dump().empty(); }   // [vision] a picture's rotary table: in turn
+    bool batch_stage0_capable() const override {
+        return split_ && m_.card_device(0) != m_.card_device(1) && active_state_ && !big_.rows && !cs_[1].big.rows &&
+               (int64_t) hist_.size() + kMaxWindow <= backed_;
+    }
+    cudaStream_t batch_stream_stage0() const override { return split_ && card_ == 1 ? cs_[0].stream : stream_; }
+    cudaStream_t batch_stream_stage1() const override {
+        return split_ ? (card_ == m_.head_card() ? stream_ : cs_[(size_t) m_.head_card()].stream) : stream_;
+    }
     bool batch_reserve(const model::DecodeRequest& r, std::string& err) override {
         const core::OnDevice on(m_.device());
         struct EndCall { Session& s; ~EndCall() { s.set_card(0); } } end_call{*this};   // the engine is served from card 0
@@ -838,6 +847,21 @@ protected:
             return false;
         }
         return ensure_positions(r.pos + r.n_tokens, err);
+    }
+    bool batch_reserve_stage0(const model::DecodeRequest& r, std::string& err) override {
+        if (!active_state_ || big_.rows || cs_[1].big.rows) {
+            err = "hy4flash: session not ready for split pipeline stage 0";
+            return false;
+        }
+        if (r.pos > (int64_t) hist_.size()) {
+            err = "position " + std::to_string(r.pos) + " does not follow the state's " + std::to_string(hist_.size());
+            return false;
+        }
+        if (r.pos + r.n_tokens > backed_) {
+            err = "hy4flash: position exceeds backed cache in stage 0";
+            return false;
+        }
+        return true;
     }
     bool batch_stage(const model::BatchView& v, model::GraphLru<core::CapturedGraph>::Key&, std::string& err) override {
         for (const int32_t t : v.w.tokens)
@@ -881,6 +905,60 @@ protected:
         bsegs_.clear();
         return ok;
     }
+    bool batch_forward_stage0(const model::BatchView& v, std::string& err) override {
+        const core::OnDevice on(m_.card_device(0));
+        set_card(0);
+        bsegs_.clear();
+        for (int i = 0; i < v.n; ++i) {
+            Session* s = static_cast<Session*>(v.ss[i]);
+            const model::DecodeRequest& r = v.reqs[i];
+            const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
+            bsegs_.push_back({s, sg.row0, sg.rows, r.pos, v.head[i]});
+            s->hist_.resize((size_t) r.pos);
+            s->hist_.insert(s->hist_.end(), r.tokens, r.tokens + r.n_tokens);
+            s->place_rope(r.pos, r.n_tokens);
+        }
+        lossy_ = tier_ && tier_->route_lossy() ? tier_.get() : nullptr;
+        graphs_ = use_graphs_;
+        const bool ok = run_body_stage0(v.w.tokens.data(), v.w.rows, v.reqs[0].pos, err);
+        lossy_ = nullptr;
+        graphs_ = false;
+        if (ok) {
+            pipe_counted_ = true;
+            for (int i = 0; i < v.n; ++i)
+                static_cast<Session*>(v.ss[i])->turn_count(v.reqs[i].n_tokens);
+        } else {
+            pipe_counted_ = false;
+            bsegs_.clear();
+            cudaStreamSynchronize(stream_);
+        }
+        return ok;
+    }
+    bool batch_forward_stage1(const model::BatchView& v, std::string& err) override {
+        const core::OnDevice on(m_.card_device(m_.head_card()));
+        set_card(m_.head_card());
+        for (int i = 0; i < v.n; ++i) {
+            Session* s = static_cast<Session*>(v.ss[i]);
+            const model::DecodeRequest& r = v.reqs[i];
+            s->dfly_.begin_window(r.pos);   // DFLY HOOK (host state; tap copies run on head card)
+            s->dfly_.run(0);
+        }
+        struct Lossy {
+            Session& s;
+            ~Lossy() { s.lossy_ = nullptr; }
+        } lossy{*this};
+        lossy_ = tier_ && tier_->route_lossy() ? tier_.get() : nullptr;
+        graphs_ = use_graphs_;
+        const bool ok = run_body_stage1(v.w.tokens.data(), v.w.rows, v.reqs[0].pos, v.w.rows, err);
+        graphs_ = false;
+        if (ok) {
+            for (const Seg& sg : bsegs_) sg.s->dfly_.run(-1);   // DFLY HOOK on head card
+        } else {
+            cudaStreamSynchronize(stream_);
+        }
+        bsegs_.clear();
+        return ok;
+    }
     void batch_take(const model::BatchView& v, int i) override {
         const core::OnDevice on(m_.device());
         const model::DecodeRequest& r = v.reqs[i];
@@ -888,7 +966,7 @@ protected:
         const Session* lead = static_cast<const Session*>(v.ss[0]);
         const int h = v.head[i];
         const size_t V = (size_t) g_.n_vocab;
-        turn_count(r.n_tokens);
+        if (!lead->pipe_counted_) turn_count(r.n_tokens);
         last_rows_ = h;
         if (h == 0) return;
         // logits_ is the head card's product (cs_[head] in a split): queue the copies there, on the batch's stream,
@@ -914,6 +992,11 @@ protected:
     // End every batch (successful or early) with card_ and the current device back on card 0: the engine is served
     // from there and the next call on this session must not start with a stale card_/device pair.
     bool batch_end(std::optional<cudaError_t> synced) override {
+        pipe_counted_ = false;
+        bsegs_.clear();
+        graphs_ = false;
+        lossy_ = nullptr;
+        if (split_) cs_[1].lossy = nullptr;
         set_card(0);
         if (cudaSetDevice(m_.card_device(0)) != cudaSuccess) return false;
         return synced == cudaSuccess;
@@ -1790,6 +1873,7 @@ private:
         int head;
     };
     std::vector<Seg> bsegs_;
+    bool pipe_counted_ = false;
     template <class Fn>
     void each_seg(int64_t pos0, int R, Fn&& fn) {
         if (bsegs_.empty()) fn(Seg{this, 0, R, pos0, 0});
@@ -3813,6 +3897,154 @@ private:
         return true;
     }
 
+    // Runs layers [l_lo, l_hi) of a batched decode window on the currently active card (used by both stage 0 and stage 1).
+    bool run_layers_range(const int32_t* tokens, int R, int64_t pos0, int l_lo, int l_hi, std::string& err) {
+        const int E = g_.n_embd;
+        bk::HcPlainArgs hc;
+        hc.n_embd = E;
+        hc.rms_eps = g_.rms_eps;
+        hc.hc_eps = g_.hc_eps;
+        hc.magnitude = g_.hc_magnitude;
+        for (int l = l_lo; l < l_hi; ++l) {
+            ring_ahead(l, R);
+            if (!engram(l, pos0, R, tokens, err)) return false;
+            if (graphs_ && l >= g_.n_dense) {
+                if (!layer_batched(l, pos0, R, hc, err)) return false;
+                continue;
+            }
+            bk::hc_mixes_plain(X_, F(l, "hc_attn_fn.weight"), F(l, "hc_attn_scale.weight"), F(l, "hc_attn_base.weight"), R, 8, hc, hcws_, coef_, stream_);
+            bk::hc_pre_rms_norm(X_, coef_, bk::kHcCoef, F(l, "attn_norm.weight"), R, E, g_.rms_eps, cur_, xn_, stream_);
+            const double ta = now_ms();
+            if (!attention(l, pos0, R, err)) return false;
+            t_att_ms_ += now_ms() - ta;
+            bk::hc_post(attn_, X_, coef_, bk::kHcCoef, R, E, Xn_, stream_);
+            std::swap(X_, Xn_);
+            bk::hc_mixes_plain(X_, F(l, "hc_ffn_fn.weight"), F(l, "hc_ffn_scale.weight"), F(l, "hc_ffn_base.weight"), R, 8, hc, hcws_, coef_, stream_);
+            bk::hc_pre_rms_norm(X_, coef_, bk::kHcCoef, F(l, "ffn_norm.weight"), R, E, g_.rms_eps, cur_, xn_, stream_);
+            const double tf = now_ms();
+            if (!ffn(l, R, err)) return false;
+            t_ffn_ms_ += now_ms() - tf;
+            bk::rms_norm_rows(mlp_, F(l, "post_ffw_norm.weight"), mlp2_, R, E, g_.rms_eps, stream_);
+            bk::hc_post(mlp2_, X_, coef_, bk::kHcCoef, R, E, Xn_, stream_);
+            std::swap(X_, Xn_);
+        }
+        return true;
+    }
+
+    // Split-pipeline stage 0 (card 0 only): embeddings, layers [0, cut_), hand_off_out, card-0 tier pump.
+    bool run_body_stage0(const int32_t* tokens, int R, int64_t pos0, std::string& err) {
+        if (tier_) tier_->begin_token(std::min(R, kMaxWindow));
+        if (lossy_) lossy_->publish_held(stream_);
+        const int E = g_.n_embd;
+        for (int t = 0; t < R; ++t)
+            if (!m_.embedding_row(tokens[t], h_e_ + (size_t) t * E)) {
+                err = "no embedding row";
+                return false;
+            }
+        put_f32(e_, h_e_, d_e_, (int64_t) R * E);
+        if (graphs_) {
+            *pos_h_ = (int32_t) pos0;
+            cudaMemcpyAsync(pos_d_, pos_h_, 4, cudaMemcpyHostToDevice, stream_);
+        }
+        fill_streams(e_, E, R, X_, stream_);
+        ring_wait_idle();
+        ring_layer_[0] = ring_layer_[1] = -1;
+        if (!run_layers_range(tokens, R, pos0, 0, cut_, err)) {
+            (void) join_moe(err);
+            return false;
+        }
+        if (!hand_off_out(R, err)) return false;
+        if (tier_) tier_->pump(-1, core::ExpertTier::kAllPieces);
+        const cudaError_t ce = cudaGetLastError();
+        if (ce != cudaSuccess) {
+            err = std::string("CUDA: ") + cudaGetErrorString(ce);
+            return false;
+        }
+        return true;
+    }
+
+    // Split-pipeline stage 1 (card 1 only): hand_off_in, layers [cut_, L), head, dfly_.hidden, card-1 tier pump.
+    bool run_body_stage1(const int32_t* tokens, int R, int64_t pos0, int head_rows, std::string& err) {
+        if (!hand_off_in(R, pos0, err)) return false;
+        if (!run_layers_range(tokens, R, pos0, cut_, g_.n_layers, err)) {
+            (void) join_moe(err);
+            return false;
+        }
+        if (!join_moe(err)) return false;
+        if (tier_) tier_->pump(-1, core::ExpertTier::kAllPieces);
+        if (head_rows > 0) {
+            const int E = g_.n_embd;
+            bk::HcPlainArgs hc;
+            hc.n_embd = E;
+            hc.rms_eps = g_.rms_eps;
+            hc.hc_eps = g_.hc_eps;
+            hc.magnitude = g_.hc_magnitude;
+            const float* x = X_ + (size_t) (R - head_rows) * 4 * E;
+            bk::hc_mixes_plain(x, (const float*) m_.tensor("output_hc_fn.weight")->ptr, (const float*) m_.tensor("output_hc_scale.weight")->ptr,
+                               (const float*) m_.tensor("output_hc_base.weight")->ptr, head_rows, 4, hc, hcws_, coef_, stream_);
+            bk::hc_pre(x, coef_, bk::hc_plain_coef_stride(4), head_rows, E, cur_, stream_);
+            bk::rms_norm_rows(cur_, (const float*) m_.tensor("output_norm.weight")->ptr, fin_, head_rows, E, g_.rms_eps, stream_);
+            for (const Seg& sg : bsegs_)
+                sg.s->dfly_.hidden(sg.rows - sg.head, sg.head, fin_ + (size_t) (sg.row0 + sg.rows - sg.head) * E, stream_);
+            const DevTensor* head = m_.tensor("output.weight");
+            gemm(head, fin_, logits_, E, g_.n_vocab, head_rows);
+            last_rows_ = head_rows;
+        }
+        const cudaError_t ce = cudaGetLastError();
+        if (ce != cudaSuccess) {
+            err = std::string("CUDA: ") + cudaGetErrorString(ce);
+            return false;
+        }
+        return true;
+    }
+
+    // Card-0 half of a split-pipeline hand-off (called with card 0 current): stages X_ into pinned hand_.h and drains card 0.
+    bool hand_off_out(int R, std::string& err) {
+        const int64_t floats = (int64_t) R * 4 * g_.n_embd;
+        if (hand_.floats < floats) {
+            if (hand_.h[0]) cudaFreeHost(hand_.h[0]);
+            if (hand_.h[1]) cudaFreeHost(hand_.h[1]);
+            hand_.h[0] = hand_.h[1] = nullptr;
+            hand_.floats = 0;
+            void* p = nullptr;
+            if (cudaMallocHost(&p, (size_t) floats * 4) != cudaSuccess) { err = "no pinned room for the hand-off"; return false; }
+            hand_.h[0] = (float*) p;
+            if (cudaMallocHost(&p, (size_t) floats * 4) != cudaSuccess) { err = "no pinned room for the hand-off"; return false; }
+            hand_.h[1] = (float*) p;
+            hand_.floats = floats;
+        }
+        float* const slot = hand_.h[hand_.slot];
+        hand_.last = slot;
+        hand_.slot ^= 1;
+        const bool copy_out = cudaMemcpyAsync(slot, X_, (size_t) floats * 4, cudaMemcpyDeviceToHost, stream_) == cudaSuccess;
+        if (!join_moe(err)) return false;
+        ring_join();
+        if (ra_st_) cudaStreamSynchronize(ra_st_);
+        if (!copy_out || cudaStreamSynchronize(stream_) != cudaSuccess) {
+            err = "the hand-off out failed";
+            return false;
+        }
+        return true;
+    }
+
+    // Card-1 half of a split-pipeline hand-off (called with card 1 current): pulls card 0's pinned hand_.last onto card 1.
+    bool hand_off_in(int R, int64_t pos0, std::string& err) {
+        const int64_t floats = (int64_t) R * 4 * g_.n_embd;
+        if (tier_) tier_->begin_token(std::min(R, kMaxWindow));
+        if (lossy_) lossy_->publish_held(stream_);
+        if (graphs_) {
+            *pos_h_ = (int32_t) pos0;
+            cudaMemcpyAsync(pos_d_, pos_h_, 4, cudaMemcpyHostToDevice, stream_);
+        }
+        ring_join();
+        ring_layer_[0] = ring_layer_[1] = -1;
+        if (cudaMemcpyAsync(X_, hand_.last, (size_t) floats * 4, cudaMemcpyHostToDevice, stream_) != cudaSuccess) {
+            err = "the hand-off in failed";
+            return false;
+        }
+        return true;
+    }
+
     // The cut between the cards: card 0's part of the chunk is done, and its X [R, 4E] travels to card 1 through pinned
     // staging (a GeForce pair has no peer access; the copy goes over the host either way). Two slots alternate, so the next
     // chunk's copy-out needs no wait for this one's copy-in, and card 0 stays free to run ahead of card 1's tail.
@@ -4221,6 +4453,7 @@ private:
     // no peer access): two slots, so the next chunk's copy-out needs no wait for this one's copy-in.
     struct Handoff {
         float* h[2] = {nullptr, nullptr};
+        float* last = nullptr;
         int64_t floats = 0;
         int slot = 0;
     } hand_;
