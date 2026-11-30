@@ -11,7 +11,7 @@
 // Checks: (1) byte geometry 2 + 20 K against gguf_reader's block_geometry for types 181 .. 188; (2) decoder vs the
 // oracle for every K, hand-built and random rows, with and without bias; (3) PleTable on a synthetic GGUF per K
 // through read_row, issue/collect, gather_rows and gather_batch, in the mapped and Direct modes, with rows at every
-// head's boundaries (the bias follows the head).
+// head's boundaries (the bias follows the head); (4) the decoder against checksums computed by tools/convert/exl3.py.
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
 
@@ -445,6 +445,31 @@ void check_bias_range(const char* dir) {
     }
 }
 
+// (4) checksums computed by tools/convert/exl3.py (ngram_rows, tested against the format in test_exl3.py): a fixed byte
+// pattern read as a row of K bits, sum of (i + 1) * bits(value i) mod 2^32, and the bias added in fp32
+void check_checksums() {
+    static const uint32_t want[8] = {0x65c72248u, 0xe38af004u, 0xc013affcu, 0x01541584u,
+                                     0x116b08d8u, 0xbc7c6740u, 0xe1eb33f8u, 0xeb39dcc8u};
+    float bias[k::PLE_HEAD_DIM];
+    for (int i = 0; i < k::PLE_HEAD_DIM; ++i) bias[i] = 0.001f * (float) (i - 80);
+    for (int K = 1; K <= 8; ++K) {
+        uint8_t row[k::PLE_ROW_BYTES_MAX];
+        for (int i = 0; i < k::ple_exl3_row_bytes(K); ++i) row[i] = (uint8_t) (((i * 37 + 11) & 0xff) ^ (((i * i) >> 3) & 0xff));
+        float v[k::PLE_HEAD_DIM], vb[k::PLE_HEAD_DIM];
+        k::exl3_ring_dequant_row(row, K, nullptr, v);
+        k::exl3_ring_dequant_row(row, K, bias, vb);
+        uint32_t sum = 0;
+        for (int i = 0; i < k::PLE_HEAD_DIM; ++i) {
+            sum += (uint32_t) (i + 1) * bits_of(v[i]);
+            if (vb[i] != v[i] + bias[i]) fail("checksum rows K=%d: bias not added in fp32", K);
+        }
+        if (sum != want[K - 1]) {
+            std::fprintf(stderr, "K=%d: checksum %08x, exl3.py has %08x\n", K, sum, want[K - 1]);
+            ++g_bad;
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -459,6 +484,11 @@ int main() {
         check_table(cb, dir.c_str(), K);
         std::printf("PleTable EXL3R_%d (mapped and Direct; read_row, issue/collect, gather_rows, gather_batch, out-of-range rows): %s\n", K,
                     g_bad != before ? "FAILED" : g_skipped ? "SKIPPED or OK (see above)" : "OK");
+    }
+    {
+        const int before = g_bad;
+        check_checksums();
+        std::printf("row decoder vs tools/convert/exl3.py (8 bitrates): %s\n", g_bad != before ? "DIFFER" : "equal");
     }
     check_bias_range(dir.c_str());
     std::printf("head_bias outside the file is refused at open: %s\n", g_bad ? "see above" : "OK");
