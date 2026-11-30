@@ -37,11 +37,33 @@ Both decode paths treat a transformed block of 128 inputs with `amax < 2^-100` a
 | Output head, token embedding | Q8_0. |
 | Indexer q/k projections, router, hyper-connection matrices, GDN alpha/beta, PLE key/value projections | BF16. |
 | Norms, GDN state tensors, convolution weights | F32 or F16. |
-| N-gram table, tokenizer, drafter, vision | Copied from the base pack. |
+| N-gram table | With `ngram_embedding.safetensors` in the checkpoint: its EXL3 rows and head biases, as stored ([below](#n-gram-table)). Otherwise, or with `--ngram-from-base`, the base pack's. |
+| Tokenizer, drafter, vision | Copied from the base pack. |
+
+## N-gram table
+
+A checkpoint's `ngram_embedding.safetensors` holds the table as EXL3 ring rows: an fp16 scale and 160 steps of K bits
+(K = 1 to 8, `2 + 20K` bytes), type `180 + K`, and one fp16 bias per hash head (`per_layer_token_embd.head_bias`). The
+converter copies the rows byte for byte after checking the file's byte ranges, its row count and its hash constants
+against the base pack; `meta.exl3.n_gram_table` records which table the pack has, and the conversion prints it.
+
+The CPU decodes a row as the mul1 codebook value at the step's state, times the scale, plus the head's bias, in fp32.
+Rows are read like any other table type.
 
 ## Measured
 
-The EXL3 packs were converted with the NVFP4-DQ8 pack as base and use its Q8_0 n-gram table.
+The EXL3 packs below were converted with the NVFP4-DQ8 pack as base and use its Q8_0 n-gram table, not the checkpoint's.
+
+### N-gram table rows
+
+Checkpoint's EXL3 rows against the base pack's Q8_0 table, same experts, wikitext KLD gate as above.
+
+| Pack | Mean KLD | Top-1 agreement | PPL | Table size |
+|---|---:|---:|---:|---:|
+| EXL3 3.18 bpw, base's Q8_0 table | 0.09678 | 90.00% | 3.3464 | TODO(measure) |
+| EXL3 3.18 bpw, checkpoint's table | TODO(measure) | TODO(measure) | TODO(measure) | TODO(measure) |
+
+Row decode per token (16 rows): TODO(measure) µs. `exl3_ngram_parity`: TODO(measure).
 
 ### Quality against BF16
 
