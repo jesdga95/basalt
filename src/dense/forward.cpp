@@ -1392,6 +1392,7 @@ void mtp_body(Model& m, SessionState& st, const float* hid, const int32_t* tok, 
     const Mtp& d = m.wd.mtp;
     WindowScratch& b = m.ws;
     const int H = g.n_embd;
+    kernels::PdlScope pdl(true, true);   // as a decode window's (its first launch follows the uploads)
     kernels::iq_embed_rows(30, m.w.embd, (size_t) H * 2, tok, n, H, b.tmp, s);
     mtp_input(m, b.tmp, hid, b.cat, n, s);
     prod(m, d.fc, wact(m, b.cat, d.fc.type, 2 * H, n, s), b.tmp, n, s);
