@@ -14,4 +14,18 @@ void rms_norm_rows(const float* x, const float* w, int n_tokens, int n, float ep
 void hc_pre_rms_norm(const float* x, const float* pre, int pre_stride, const float* w, int n_tokens, int n, float eps,
                      float* cur, float* out, void* stream);
 
+/// out[t][i] = (x[t][i] - mean) * rsqrt(var + eps) * w[i] + b[i], with mean and var over the row in double, in index
+/// order: the arithmetic a host reference does term for term. One thread a row (n up to 4096).
+void layernorm_affine_rows(const float* x, const float* w, const float* b, int n_tokens, int n, float eps, float* out,
+                           void* stream);
+
+/// rms_norm_rows and the q8_1 blocks of the row it writes, in one launch: `out` is that call's bytes, and
+/// `out_q8` is native_quantize_q8_1(out, out_q8, n, n_tokens)'s (row t at t * n / 32 blocks of 36 bytes).
+void rms_norm_rows_q8_1(const float* x, const float* w, int n_tokens, int n, float eps, float* out, void* out_q8,
+                        void* stream);
+
+/// The same for hc_pre_rms_norm: `cur` and `out` are that call's bytes, `out_q8` the q8_1 blocks of `out`.
+void hc_pre_rms_norm_q8_1(const float* x, const float* pre, int pre_stride, const float* w, int n_tokens, int n,
+                          float eps, float* cur, float* out, void* out_q8, void* stream);
+
 }  // namespace basalt::kernels

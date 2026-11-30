@@ -339,7 +339,6 @@ GlmForward::~GlmForward() {
     if (dq8_) cudaFree(dq8_);
     if (hq8_) cudaFree(hq8_);
     if (router_stage_) cudaFreeHost(router_stage_);
-    if (ln_pin_) cudaFreeHost(ln_pin_);
     if (mmq_xq_) cudaFree(mmq_xq_);
     if (mmq_ids_) cudaFree(mmq_ids_);
     if (mmq_bounds_) cudaFree(mmq_bounds_);
@@ -877,51 +876,11 @@ bool GlmForward::embed(const int32_t* tokens, int T, float* out, std::string& er
 
 bool GlmForward::layernorm_rows(const float* x, const float* w, const float* b, float* y, int T, int n, float eps,
                                 std::string& err) {
-    // Everything here is on the host, so the input comes over first. A layer's two norm vectors are copied once and
-    // kept: they are the same bytes for every window, and they used to cost two stream drains a layer.
-    LnHost* lh = nullptr;
-    for (auto& e : ln_host_)
-        if (e.w == w && e.b == b) { lh = &e; break; }
-    if (!lh) {
-        ln_host_.emplace_back();
-        lh = &ln_host_.back();
-        lh->w = w;
-        lh->b = b;
-        lh->ww.resize(n);
-        lh->bb.resize(n);
-        if (!ck(cudaMemcpy(lh->ww.data(), w, (size_t) n * sizeof(float), cudaMemcpyDeviceToHost), "indexer key norm",
-                err) ||
-            !ck(cudaMemcpy(lh->bb.data(), b, (size_t) n * sizeof(float), cudaMemcpyDeviceToHost), "indexer key norm",
-                err))
-            return false;
-    }
-    const size_t row_bytes = (size_t) T * n * sizeof(float);
-    if (2 * row_bytes > ln_pin_bytes_) {
-        if (ln_pin_) cudaFreeHost(ln_pin_);
-        ln_pin_ = nullptr;
-        ln_pin_bytes_ = 0;
-        if (!ck(cudaHostAlloc(&ln_pin_, 2 * row_bytes, cudaHostAllocPortable), "indexer key", err)) return false;
-        ln_pin_bytes_ = 2 * row_bytes;
-    }
-    float* h = (float*) ln_pin_;
-    float* o = h + (size_t) T * n;
-    if (!ck(cudaMemcpyAsync(h, x, row_bytes, cudaMemcpyDeviceToHost, session_.stream()), "indexer key", err) ||
-        !ck(cudaStreamSynchronize(session_.stream()), "indexer key", err))
-        return false;
-    const float* ww = lh->ww.data();
-    const float* bb = lh->bb.data();
-    for (int t = 0; t < T; ++t) {
-        const float* r = h + (size_t) t * n;
-        float* d = o + (size_t) t * n;
-        double mean = 0, var = 0;
-        for (int i = 0; i < n; ++i) mean += r[i];
-        mean /= n;
-        for (int i = 0; i < n; ++i) { const double dv = r[i] - mean; var += dv * dv; }
-        var /= n;
-        const double inv = 1.0 / std::sqrt(var + eps);
-        for (int i = 0; i < n; ++i) d[i] = (float) ((r[i] - mean) * inv * ww[i] + bb[i]);
-    }
-    return ck(cudaMemcpyAsync(y, o, row_bytes, cudaMemcpyHostToDevice, session_.stream()), "indexer key", err);
+    // One launch, the host loop's arithmetic term for term: one thread a row, double mean and variance in index order,
+    // one rounding to fp32 (row_norm_parity compares the bits at this width). It used to be three stream drains a layer
+    // and a host loop between them.
+    kernels::layernorm_affine_rows(x, w, b, T, n, eps, y, session_.stream());
+    return ck(cudaGetLastError(), "indexer key norm", err);
 }
 
 /// The KDA (linear-attention) attention of one layer over a window. The recurrence is one token at a time, so the conv

@@ -207,15 +207,6 @@ private:
     uint64_t hq8_bytes_ = 0;
     void* router_stage_ = nullptr;     ///< the pinned block a layer's router ids, weights and activation come back in
     uint64_t router_stage_bytes_ = 0;  ///< ... so the three copies are one wait, not three
-    /// The indexer key norm runs on the host: its per-layer vectors kept there once, and one pinned row block.
-    struct LnHost {
-        const float* w = nullptr;
-        const float* b = nullptr;
-        std::vector<float> ww, bb;
-    };
-    std::vector<LnHost> ln_host_;
-    void* ln_pin_ = nullptr;
-    size_t ln_pin_bytes_ = 0;
     int pool_table_n_ = -1;            ///< the pool count `pool_idxs_` was built for, and its row stride
     int64_t tail_pos_ = -1;            ///< the position and width the tail cell table was built for
     int tail_T_ = -1;
