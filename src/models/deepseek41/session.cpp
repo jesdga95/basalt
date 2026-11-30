@@ -1867,7 +1867,8 @@ private:
     };
 
     void set_card(int to) {
-        if (!split_ || to == card_) return;
+        if (!split_) return;
+        if (to == card_) { cudaSetDevice(cs_[(size_t) to].dev); return; }
         CardState& k = cs_[(size_t) card_];
         CardState& g = cs_[(size_t) to];
 #define CARRY(f)               \

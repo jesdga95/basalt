@@ -527,7 +527,8 @@ public:
     std::array<CardState, 2> cs_;
 
     void set_card(int to) {
-        if (!split_ || to == card_) return;
+        if (!split_) return;
+        if (to == card_) { cudaSetDevice(dev_); return; }
         ring_join();   // no ring thread may read this card's members while they rotate out
         CardState& k = cs_[(size_t) card_];
         CardState& g = cs_[(size_t) to];
