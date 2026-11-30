@@ -267,6 +267,17 @@ not help, and 31 - more workers than the machine's 24 cores - cost 27. Re-splitt
 the pool is 9% slower, and a third through a fifth is 2-3% faster only while the claim cap refuses two to three times as
 many copies (6,422 to 17,319 over a 200-token request).
 
+An nsys trace of the same 400 tokens puts the token on the host's memory rather than on the card. The GPU is busy 24% of
+the window and the link 75%; what moves is 2.96 GB a token - 1.36 GB read from the RAM tier for the CPU's 30%, 1.6 GB
+over the link for the fetched and promoted experts - in 58 ms, about 51 GB/s of host memory, which the pool's reads and
+the DMA both draw on. That shared ceiling is why re-splitting the two tiers is flat: the bytes only move between them.
+The card stalls where a block waits for a tier: 16.5 ms a token in `cudaEventSynchronize`, every promotion of a layer
+landed before a lookup that reads about 3% of them, and about 28 ms in the pool's `finish_cpu`. Those waits buy the
+placement that keeps the CPU's share at 30%, and the ways around them measured worse or unstable: landing a promotion
+only at the lookup that reads it, 24.08 s per 400 tokens; starting promotions before the sum's gap, 24.27 s; a per-token
+claim cap of 256, 24.26-25.08 s; against 23.28 s here. A version that skipped the wait whenever the copy happened to have
+landed read 21.8-22.5 s, but its placement, and so its sampled tokens, moved from run to run, so it is not taken.
+
 Fusing the RMS norm with the q8_1 quantization behind it is exact and still not worth it: the fused kernels wrote the
 two-call path's bytes, fp16 scales and sums included and with the reference kernel's fast-math division, but the barrier
 and the re-read of the row inside the norm cost 0.9 ms a token more than the separate quantization launch they removed
