@@ -140,8 +140,10 @@ private:
     bool layernorm_rows(const float* x, const float* w, const float* b, float* y, int T, int n, float eps,
                         std::string& err);
     bool mlp(int layer, const float* normed, int T, std::string& err);
-    /// The shared experts over the window, added to the routed experts' sum in `ffn_out`.
-    bool shared_experts(int layer, const float* normed, int T, float clamp_shexp, std::string& err);
+    /// The shared experts over the window, into the scratch's `g_d`; `add_shared` adds them to the routed experts' sum in
+    /// `ffn_out` once that is written.
+    bool shared_rows(int layer, const float* normed, int T, float clamp_shexp, std::string& err);
+    void add_shared(int T);
 
     /// The MLA split where the indexer sits: the projections up to the cache write, then the read of the cache back.
     /// `latent` is the cache's rows and `first_pos` the position of the window's first row.

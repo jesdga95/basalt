@@ -1367,9 +1367,11 @@ bool GlmForward::mlp(int layer, const float* normed, int T, std::string& err) {
             !ck(cudaMemcpyAsync(h_ids_, s->rids, (size_t) T * K * sizeof(int32_t), cudaMemcpyDeviceToHost,
                                 session_.stream()), "expert ids", err) ||
             !ck(cudaStreamSynchronize(session_.stream()), "expert ids", err) ||
+            !shared_rows(layer, normed, T, clamp_shexp, err) ||
             !prompt_->routed(layer, T, normed, h_ids_, s->rweights, clamp_exp, s->ffn_out, err))
             return false;
-        return shared_experts(layer, normed, T, clamp_shexp, err);
+        add_shared(T);
+        return true;
     }
     // The tier takes its ids on the host and its CPU pool reads the activation there, so the router's ids and weights
     // and this window's rows come across once per layer. What each side writes stays where it was written: the pool's
@@ -1495,6 +1497,9 @@ bool GlmForward::mlp(int layer, const float* normed, int T, std::string& err) {
         }
         // The experts the peer is fetching into its own scratch slots go behind their copies, on its card.
         if (peer && !peer->run_fetched(err)) return false;
+        // The shared expert goes out here, ahead of the sum's wait: the card multiplies it while the pool and the second
+        // card finish their rows, and it is added after the routed sum, as before.
+        if (t0 == 0 && !shared_rows(layer, normed, T, clamp_shexp, err)) return false;
         // The sum reads the pool's and the peer's rows too, so it goes out now, behind a word this thread raises once
         // those landed: the card starts it the moment the last row arrives, not when this thread gets back from
         // waiting for the writers. JoinWord raises the word on every way out of the block, so the stream never waits
@@ -1527,10 +1532,11 @@ bool GlmForward::mlp(int layer, const float* normed, int T, std::string& err) {
         if (cpu || reading) tier->promote(tlayer, lk);
         tier->mark_gap(session_.stream());   // the promotions' copies start behind the sum
     }
-    return shared_experts(layer, normed, T, clamp_shexp, err);
+    add_shared(T);
+    return true;
 }
 
-bool GlmForward::shared_experts(int layer, const float* normed, int T, float clamp_shexp, std::string& err) {
+bool GlmForward::shared_rows(int layer, const float* normed, int T, float clamp_shexp, std::string& err) {
     Scratch* s = s_;
     const int E = geo_.n_embd;
     const int sh = geo_.shared_ffn() * geo_.n_shared;
@@ -1544,9 +1550,13 @@ bool GlmForward::shared_experts(int layer, const float* normed, int T, float cla
         else
             kernels::swiglu_scaled(s->sh_g, s->sh_u, nullptr, nullptr, s->sh_h, T, sh, sh, session_.stream());
         if (!proj(model_.tensor(layer, "ffn_down_shexp.weight"), s->sh_h, s->g_d, T, E, sh, err)) return false;
-        kernels::add_scaled(s->ffn_out, s->g_d, nullptr, (int64_t) T * E, session_.stream());
     }
     return true;
+}
+
+void GlmForward::add_shared(int T) {
+    if (geo_.shared_ffn() * geo_.n_shared > 0)
+        kernels::add_scaled(s_->ffn_out, s_->g_d, nullptr, (int64_t) T * geo_.n_embd, session_.stream());
 }
 
 bool GlmForward::run(int seq, const int32_t* tokens, int n_tokens, int64_t pos, std::string& err, int logit_rows) {
