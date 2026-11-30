@@ -120,6 +120,19 @@ int main() {
         cudaFree(s); cudaFree(q); cudaFree(k); cudaFree(v); cudaFree(gg); cudaFree(b); cudaFree(o);
     }
 
+    // --- kda_scan: a prompt window's 256 tokens of the recurrence in one launch
+    {
+        constexpr int kRows = 256;
+        const size_t state = (size_t) kHeads * kHd * kHd, front = 4 * (size_t) kC + 2 * kHeads;
+        float *s = d_alloc(state * 4), *fr = d_alloc(kRows * front * 4), *o = d_alloc((size_t) kRows * kC * 4);
+        cudaMemset(s, 0, state * 4);
+        cudaMemset(fr, 0, kRows * front * 4);
+        const double us = microseconds_per_call(
+            [&] { g::kda_scan(s, fr, o, kRows, kHeads, kHd, kHd, 0); }, kItersBig);
+        report("kda_scan", "64x128x128, 256 tok", us, (2.0 * state + kRows * (front + kC)) * 4.0);
+        cudaFree(s); cudaFree(fr); cudaFree(o);
+    }
+
     // --- kda_front: the conv, the norms and the gates in front of the recurrence
     {
         float *x = d_alloc(3 * kC * 4), *hist = d_alloc(9 * kC * 4), *conv = d_alloc(12 * kC * 4),

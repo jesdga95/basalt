@@ -1014,7 +1014,7 @@ bool GlmForward::kda_attention(int layer, int kda_layer, float* normed, int T, s
                                 cudaMemcpyDeviceToDevice, session_.stream()), "first row's conv window", err))
             return false;
         if (!kda_scan(state, s->kda_fr, s->kda_o + (size_t) r0 * D, R, nH, HD, HD, session_.stream(), first_state)) {
-            err = "glm5next forward: the KDA recurrence does not fit a block's shared memory";
+            err = "glm5next forward: the KDA scan has no kernel for this head width";
             return false;
         }
         if (!ck(cudaMemcpyAsync(hist, s->kda_ext + (size_t) R * 3 * D, win * sizeof(float), cudaMemcpyDeviceToDevice,
