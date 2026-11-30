@@ -31,6 +31,13 @@ constexpr uint64_t kExpertLendSegment = 256ull << 20;
 /// The window a first or short request runs, which is what the tier prices in `beside_homes` (deepseek41's
 /// prefillp::kShortChunk is the same number for the same reason).
 constexpr int kShortWindow = 1024;
+// The main card's placement policy, the one deepseek41 and hy4flash run (core::ExpertTierSpec): copies a decode window
+// may claim per row; the tokens after which the lookup counts that choose the card's victims halve, so the experts that
+// recur over hundreds of tokens keep their slots through runs of experts that come once (a prompt clears the counts,
+// session.cpp); and how many more lookups an admitted miss needs over its victim before it is promoted.
+constexpr int kClaimsPerRow = 128;
+constexpr int kVictimHalfLife = 256;
+constexpr int kAdmitMargin = 2;
 const ExpertLayer kNoExperts{};                // a layer the pack's expert layout does not list
 }  // namespace
 
@@ -341,6 +348,9 @@ core::ExpertTierSpec GlmModel::tier_spec() const {
     s.pool_affinity_given = req_.pool_affinity_given;
     s.expert_profile = req_.expert_profile;
     s.lend_segment = kExpertLendSegment;
+    s.claims_per_row = kClaimsPerRow;
+    s.victim_half_life = kVictimHalfLife;
+    s.admit_margin = kAdmitMargin;
     // A prompt chunk's experts run batched per expert (prompt_moe.hpp), and a second card takes its share of them in
     // buffers of its own, sized for the longest chunk and the widest staged expert.
     if (prompt_moe_usable(pack_)) {

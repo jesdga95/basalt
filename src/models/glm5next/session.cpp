@@ -419,7 +419,11 @@ model::Result GlmSession::prefill_chunk(const model::PrefillRequest& r) {
     // checkpoint to restore, so the KDA state and conv window are the one thing that cannot start clean by itself.
     // Carried over, a conversation's first tokens run on the previous one's state; a later part of the same read has
     // pos past 0 and is left alone.
-    if (r.pos == 0) caches_.reset(0, stream_);
+    if (r.pos == 0) {
+        caches_.reset(0, stream_);
+        // a new conversation may change the topic: the counts that pick the card's victims start again
+        if (core::ExpertTier* t = model_.tier()) t->forget_use();
+    }
     for (int done = 0; done < r.n_tokens; done += cap) {
         const int piece = std::min(cap, r.n_tokens - done);
         if (!f->run(0, r.tokens + done, piece, r.pos + done, err)) return {model::Status::Error, err};
