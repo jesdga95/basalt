@@ -172,7 +172,7 @@ if __name__ == "__main__":
     print("rows with next token outside top-K (excluded from PPL):", info["rows_target_outside_topk"])
     res = dict(single=dict(stats={k: list(map(float, v)) for k, v in out.items()}, info=info))
     if a.test2:
-        d2 = load(a.ref, a.test2); pr2 = per_row(d2)
+        d2 = load(a.ref, a.test2, sel); pr2 = per_row(d2)
         assert (d2["rows"] == d["rows"]).all()
         pp = paired(d, pr, d2, pr2, mask, a.boot); res["paired"] = pp
         print("====== Paired A (test) vs B (test2), same positions ======")
