@@ -25,6 +25,8 @@ class GlmModel;
 /// Experts staged together for one launch of the products, and the staged sets in flight.
 inline constexpr int kPromptStageExperts = 8;
 inline constexpr int kPromptStages = 3;
+/// Ring places one launch covers: a run of a slot's experts, the ones without rows taking an empty bound.
+inline constexpr int kPromptRingLaunch = 16;
 
 /// The bytes between two staged experts, the same for every layer: the largest blob rounded up to whole blocks of every
 /// layer's formats and 16 bytes. The products find expert q at q times this stride counted in blocks of the matrix's
@@ -66,6 +68,17 @@ public:
     void forget() { cap_ = 0; }
     int cap() const { return cap_; }
 
+    /// The ring a long prompt reads its experts through: two slots, each holding one layer's experts that the main card
+    /// computes, the next layer's copied while this one multiplies and the next attention runs, so the main card's
+    /// link works through the whole chunk instead of only once a layer's routing is known. `ring_bytes` is what it takes
+    /// (the session makes the room); `open_ring` allocates it, false when it cannot, and the chunks stage per launch.
+    uint64_t ring_bytes() const;
+    bool open_ring();
+    void close_ring();
+    bool ring_on() const { return ring_ != nullptr; }
+    /// A chunk of `T` tokens starts: the ring forgets the layers it held and starts copying the first routed layer's.
+    void ring_begin(int T);
+
     /// out[t] = sum_k w[t][k] * expert(ids[t][k])(x[t]) over T <= cap() tokens of model layer `layer`: `x` and `w` on
     /// the device, `ids` on the host. Queued on the pass's stream.
     bool routed(int layer, int T, const float* x, const int32_t* ids, const float* w, float clamp, float* out,
@@ -77,6 +90,24 @@ private:
         uint64_t rows, map, ident, tok, gu, h, xq1, xq2;
     };
     Need rows_for(int tokens) const;
+    /// Which experts of layer `il` the second card takes in a chunk of `T` tokens before its routing is known: its own,
+    /// and the RAM ones its link prices lower with every expert taking an even share of the rows.
+    void plan_away(int il, int T, std::vector<uint8_t>& away) const;
+    /// Queues the copies of layer `il`'s main-card experts into its ring slot, behind the slot's last reader.
+    void ring_start(int il, int T);
+    bool routed_ring(int il, int T, const float* x, const int32_t* ids, const float* w, float clamp, float* out,
+                     std::string& err);
+    /// The second card's share of a layer: `experts` (with rows), its rows from row `at` of rows_ on.
+    bool start_peer(int il, int T, const float* x, const std::vector<int>& experts, int64_t& at, float clamp,
+                    std::string& err);
+    void group_pairs(int T, const int32_t* ids);
+    /// Queues the copy of (il, e) to `dst` on the copy stream, from wherever the tier keeps it.
+    bool copy_expert(int il, int e, uint8_t* dst, std::string& err);
+    /// One launch's products over the main card's rows [pos, pos + rows).
+    void products(int il, const float* x, const uint8_t* blobs, const int32_t* bounds, int nb, int64_t pos, int64_t rows,
+                  int64_t max_rows, float clamp);
+    /// The second card's rows joined, the map uploaded and the weighted sum queued.
+    bool finish(int il, int T, const float* w, float* out, bool peer, std::string& err);
 
     struct Stage {
         uint8_t* blobs = nullptr;    // kPromptStageExperts staged experts, stride_ apart, then a zeroed tail
@@ -106,6 +137,15 @@ private:
     int32_t* map_pin_ = nullptr;  // pinned [kMaxChunk * K]: the layer's pair -> row map
     std::vector<int32_t> start_, fill_, pairs_;   // the layer's pairs grouped by expert
     std::vector<std::vector<int32_t>> peer_tok_;  // the second card's experts' row tokens
+    // the ring
+    uint8_t* ring_ = nullptr;
+    int ring_cap_ = 0;                            // experts a slot holds
+    int ring_layer_[2] = {-1, -1};
+    std::vector<int32_t> ring_pos_[2];            // [slot][expert] its place in the slot, -1 not there
+    std::vector<uint8_t> ring_away_[2];           // [slot][expert] the second card computes it
+    cudaEvent_t ring_copied_[2] = {}, ring_done_[2] = {};
+    int32_t* rb_dev_ = nullptr;                   // a ring layer's launch bounds, uploaded once a layer
+    int32_t* rb_pin_ = nullptr;
 };
 
 }  // namespace basalt::models::glm5next

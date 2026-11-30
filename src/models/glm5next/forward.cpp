@@ -1584,7 +1584,10 @@ bool GlmForward::run(int seq, const int32_t* tokens, int n_tokens, int64_t pos, 
     // The tier counts tokens for its placement bookkeeping; a window is one row per token.
     if (core::ExpertTier* tier = model_.tier()) {
         tier->begin_token(n_tokens);
-        if (prompt_ && n_tokens > kExpertRows) tier->settle();   // a prompt reads the places, so the copies land first
+        if (prompt_ && n_tokens > kExpertRows) {
+            tier->settle();   // a prompt reads the places, so the copies land first
+            prompt_->ring_begin(n_tokens);
+        }
     }
     Scratch* s = s_;
     const int E = geo_.n_embd;

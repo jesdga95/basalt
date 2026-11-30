@@ -85,6 +85,9 @@ private:
     /// Refused when a window of `n_tokens` cannot fit in the device memory free right now, with what would fit in the
     /// message. Ok otherwise, including when the free-memory query itself fails.
     model::Result check_fits(int n_tokens);
+    /// A prompt of `total` tokens opens the prompt path's expert ring, the room for it and its chunk lent from the tier.
+    void open_ring(GlmForward* f, int total);
+    static constexpr int kRingTokens = 1024;   ///< the shortest prompt that reads its experts through the ring
 
     GlmModel& model_;
     int device_;
@@ -107,6 +110,7 @@ private:
     int32_t draft_id_ = -1;   ///< the block's guess, between draft_begin and draft_end
     float draft_conf_ = 0.f;  ///< ... and its probability under the drafter's head
     bool draft_ready_ = false;
+    bool lent_ = false;       ///< a window made the expert tier give up card copies, which end_prompt takes back
 };
 
 /// Factory mirroring ds41's `make_session_impl`: builds one ready session, or null with `err` set.

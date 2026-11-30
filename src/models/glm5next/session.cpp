@@ -13,6 +13,7 @@
 #include "models/glm5next/forward.hpp"
 #include "models/glm5next/model.hpp"
 #include "models/glm5next/prefill_plan.hpp"
+#include "models/glm5next/prompt_moe.hpp"
 
 #include <cuda_runtime.h>
 
@@ -48,6 +49,7 @@ GlmSession::GlmSession(GlmModel& model, const CacheDims& dims, uint64_t context,
 }
 
 GlmSession::~GlmSession() {
+    forward_.reset();   // the pass queues on this session's stream, so it goes before the stream does
     if (logits_) cudaFree(logits_);
     if (pick_) cudaFree(pick_);
     if (d_bias_) cudaFree(d_bias_);
@@ -123,6 +125,7 @@ int GlmSession::window_cap() {
         core::ExpertTier* t = model_.tier();
         if (!t) return 0;
         const uint64_t need = own + one + prefillp::kMargin > free_bytes ? own + one + prefillp::kMargin - free_bytes : 1;
+        lent_ = true;
         if (!t->partial_lend()) {
             t->shrink();
             basalt::log::warn("basalt glm5next session",
@@ -394,11 +397,15 @@ model::Result GlmSession::prefill_chunk(const model::PrefillRequest& r) {
     std::string err;
     GlmForward* f = forward(err);
     if (!f) return {model::Status::Error, err};
+    open_ring(f, std::max(r.total_tokens, r.n_tokens));
     const int cap = window_cap();
     if (cap <= 0)
         return {model::Status::Refused,
                 "glm5next: the free device memory does not carry even one prompt token's window; the glm5next session "
                 "log says what the card has left and what the pass needs of it"};
+    if (r.n_tokens > cap)
+        basalt::log::info("basalt glm5next session", "a %d-token prompt part reads in chunks of %d tokens%s", r.n_tokens, cap,
+                          f->prompt_moe() && f->prompt_moe()->ring_on() ? ", its experts through the ring" : "");
     // A prompt starting at position 0 is a new conversation, and the engine keeps this session across them with no
     // checkpoint to restore, so the KDA state and conv window are the one thing that cannot start clean by itself.
     // Carried over, a conversation's first tokens run on the previous one's state; a later part of the same read has
@@ -414,9 +421,44 @@ model::Result GlmSession::prefill_chunk(const model::PrefillRequest& r) {
     return {model::Status::Ok, ""};
 }
 
+void GlmSession::open_ring(GlmForward* f, int total) {
+    PromptMoe* pm = f->prompt_moe();
+    if (!pm || pm->ring_on() || total < kRingTokens) return;
+    // The ring and the chunk the prompt wants beside it, out of the tier's copies where the card has not that much free:
+    // the copies come back when the prompt ends. A tier that cannot lend part of its arena keeps it, and the chunks
+    // stage their experts per launch.
+    const Geometry& g = model_.geo();
+    const uint64_t held = f->held_bytes(), own_all = model_.footprint_bytes();
+    const uint64_t own = own_all > held ? own_all - held : 0, scratch = f->scratch_units() * 4ull;
+    core::ExpertTier* t = model_.tier();
+    if (t && t->partial_lend()) {
+        // the longest chunk the prompt can use whose room the tier can give, halving down to the ring's shortest
+        for (int want = std::min(total, prefillp::kMaxChunk); want >= kRingTokens; want /= 2) {
+            const uint64_t need = pm->ring_bytes() + window_cost(g, context_, want) + own + prefillp::kMargin;
+            const int64_t had = t->slots();
+            if (t->lend(need > scratch ? need - scratch : 0)) {
+                lent_ = lent_ || t->slots() < had;
+                break;
+            }
+        }
+    }
+    if (!pm->open_ring())
+        basalt::log::info("basalt glm5next session", "no room for the expert ring (%.2f GiB): the prompt stages its experts per launch",
+                          pm->ring_bytes() / 1073741824.0);
+}
+
 void GlmSession::end_prompt() {
+    if (forward_ && forward_->prompt_moe()) forward_->prompt_moe()->close_ring();
     if (forward_) forward_->release_wide_window();
-    if (core::ExpertTier* t = model_.tier()) t->grow();
+    core::ExpertTier* t = model_.tier();
+    if (!t) return;
+    // what a window borrowed comes back with the experts it held, the most recently used first
+    if (lent_) {
+        std::string e;
+        if (!t->reclaim(e, /*restore=*/true)) basalt::log::warn("basalt glm5next session", "the expert tier stays small: %s", e.c_str());
+        lent_ = false;
+    }
+    t->grow();
 }
 
 std::unique_ptr<model::ModelSession> make_session_impl(GlmModel& model, const CacheDims& dims,
