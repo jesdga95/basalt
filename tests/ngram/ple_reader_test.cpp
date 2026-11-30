@@ -79,9 +79,9 @@ bool check_rows(ng::PleReader& rd, const std::vector<uint32_t>& rows, uint32_t n
     return true;
 }
 
-// row_bytes: ng::ROW_BYTES (90, IQ4_NL) is the production default; 110 (Q5_0), 170 (Q8_0), 320 (BF16) and 176 (a Q5_K
-// deepseek41 Engram row) are run too, through the exact same generic row_bytes path -- nothing here is IQ4_NL-specific,
-// so a second row size is the correctness evidence for the generic path.
+// row_bytes: ng::ROW_BYTES (90, IQ4_NL) is the production default; 110 (Q5_0), 120 (Q5_1), 170 (Q8_0), 320 (BF16)
+// and 176 (a Q5_K deepseek41 Engram row) are run too, through the exact same generic row_bytes path -- nothing here
+// is IQ4_NL-specific, so a second row size is the correctness evidence for the generic path.
 int selftest(const std::string& dir, uint32_t rb) {
     const uint32_t N = 500000;                          // 45 MB: large enough for thousands of distinct pages
     const std::string path = dir + "/ple_reader_selftest_" + std::to_string(rb) + ".bin";
@@ -129,6 +129,25 @@ int selftest(const std::string& dir, uint32_t rb) {
             if (cache > 0) CHECK(rd.stats().cache_hits > 0, "the row cache never hit");
             CHECK(rd.cache_size() <= rd.cache_capacity(), "row cache exceeded its bound");
         }
+    }
+    // uint64 wraparound bounds checks in open() and straddle-tail page deduplication
+    {
+        ng::PleReader rd;
+        std::string err;
+        const uint64_t wrap_rows = (~0ull / (uint64_t) rb) + 2;
+        CHECK(!rd.open(path, HEADER, wrap_rows, 8, 0, err, rb), "open() must reject n_rows * row_bytes uint64 wrap");
+        CHECK(!rd.open(path, ~0ull - 16, 1, 8, 0, err, rb), "open() must reject table_offset + bytes uint64 wrap");
+        CHECK(rd.open(path, HEADER, N, 8, 0, err, rb), "open for straddle dedup: %s", err.c_str());
+        uint32_t strad_r = 0;
+        for (uint32_t r = 0; r + 1 < N; ++r) {
+            const uint64_t a = HEADER + (uint64_t) r * rb;
+            if (a / 4096 != (a + rb - 1) / 4096) { strad_r = r; break; }
+        }
+        // strad_r straddles pages P and P+1; strad_r+1 starts on page P+1 -> only 2 unique pages must be read, not 3.
+        rd.reset_stats();
+        check_rows(rd, {strad_r, strad_r + 1}, N, rb, "straddle+next dedup");
+        CHECK(rd.stats().reads == 2, "straddling row + next-page row issued %llu reads (expected 2)",
+              (unsigned long long) rd.stats().reads);
     }
     // fault injection: a 3 ms delay must be observed, and must not change the bytes
     {
@@ -347,6 +366,50 @@ int q8_decode_check() {
     return bad ? 1 : 0;
 }
 
+// A Q5_1 PLE row (5 blocks of {fp16 d, fp16 m, 4-byte qh, 16-byte qs}) decoded by the shared dequantizer against
+// a plain reference that assembles each code and the min term by hand, on random rows with finite d and m.
+// The code is 0..31 (no -16 offset) and the value is d * code + m; qh[j]'s bits are the high bits of element j and
+// element j+16, the split-half nibble layout.
+int q5_1_decode_check() {
+    std::mt19937 rng(13);
+    int bad = 0;
+    for (int t = 0; t < 2000; ++t) {
+        uint8_t row[k::PLE_ROW_BYTES_Q5_1];
+        for (auto& b : row) b = (uint8_t) rng();
+        for (int b = 0; b < k::PLE_HEAD_DIM / 32; ++b) {   // finite scales and mins only
+            const uint16_t d = (uint16_t) (0x2400 + (rng() % 0x1800));
+            const uint16_t m = (uint16_t) (0x2400 + (rng() % 0x1800));
+            std::memcpy(row + b * 24, &d, 2);
+            std::memcpy(row + b * 24 + 2, &m, 2);
+        }
+        float got[k::PLE_HEAD_DIM];
+        for (int b = 0; b < k::PLE_HEAD_DIM / 32; ++b) basalt::dequantize_q5_1(row + b * 24, got + b * 32);
+        for (int i = 0; i < k::PLE_HEAD_DIM; ++i) {
+            const uint8_t* blk = row + (i / 32) * 24;
+            uint16_t hd, hm;
+            std::memcpy(&hd, blk, 2);
+            std::memcpy(&hm, blk + 2, 2);
+            const int e = (hd >> 10) & 31, man = hd & 1023;
+            const float d = (e == 0 ? std::ldexp((float) man, -24) : std::ldexp((float) (man + 1024), e - 25)) *
+                            ((hd & 0x8000) ? -1.0f : 1.0f);
+            const int em = (hm >> 10) & 31, mm = hm & 1023;
+            const float m = (em == 0 ? std::ldexp((float) mm, -24) : std::ldexp((float) (mm + 1024), em - 25)) *
+                            ((hm & 0x8000) ? -1.0f : 1.0f);
+            const int j = i % 32;
+            const uint8_t* qh = blk + 4;
+            const uint8_t* qs = blk + 8;
+            const uint32_t h = (uint32_t) qh[0] | ((uint32_t) qh[1] << 8) | ((uint32_t) qh[2] << 16) |
+                               ((uint32_t) qh[3] << 24);
+            const int hi = j < 16 ? (int) (qs[j] & 0x0F) | (int) (((h >> j) & 1u) << 4)
+                                  : (int) (qs[j - 16] >> 4) | (int) (((h >> j) & 1u) << 4);
+            const float want = (float) hi * d + m;
+            if (got[i] != want) ++bad;
+        }
+    }
+    std::printf("Q5_1 PLE row decode: %s\n", bad ? "FAILED" : "OK");
+    return bad ? 1 : 0;
+}
+
 template <class T> void put(std::vector<uint8_t>& b, T v) {
     const auto n = b.size();
     b.resize(n + sizeof(T));
@@ -438,6 +501,20 @@ int warm_rows_check(const std::string& dir) {
     CHECK(now_us() - t0 >= 100000, "unwarmed rows were not read (%.0f us)", now_us() - t0);
     CHECK(mm.gather_rows(cold.data(), T, want.data(), err), "mmap gather: %s", err.c_str());
     CHECK(!std::memcmp(want.data(), got.data(), want.size() * sizeof(float)), "cold rows differ from the mapped table's");
+    // Mapped single-token prefetch_rows, issue + collect, gather, and out-of-range safety match Direct bit for bit.
+    direct.set_injected_delay_us(0);
+    uint32_t tok_rows[k::PLE_N_HEADS];
+    for (int h = 0; h < k::PLE_N_HEADS; ++h) tok_rows[h] = h == 15 ? N + 99u : (uint32_t) (rng() % N);
+    mm.prefetch_rows(tok_rows);
+    std::vector<float> mm_one(k::NG_N_EMBD, -1.f), mm_gath(k::NG_N_EMBD, -2.f), dir_one(k::NG_N_EMBD, -3.f);
+    CHECK(mm.issue(tok_rows) && mm.collect(mm_one.data(), err), "mmap issue/collect: %s", err.c_str());
+    mm.gather(tok_rows, mm_gath.data());
+    CHECK(direct.issue(tok_rows), "direct issue");
+    uint32_t bogus[k::PLE_N_HEADS] = {};
+    CHECK(!direct.issue(bogus), "second direct issue while pending must fail");
+    CHECK(direct.collect(dir_one.data(), err), "direct collect after rejected second issue: %s", err.c_str());
+    CHECK(!std::memcmp(mm_one.data(), dir_one.data(), mm_one.size() * sizeof(float)), "mmap issue/collect differs from direct");
+    CHECK(!std::memcmp(mm_gath.data(), dir_one.data(), mm_gath.size() * sizeof(float)), "mmap gather differs from direct");
     mm.close();
     direct.close();
     std::filesystem::remove(path);
@@ -469,18 +546,20 @@ int main(int argc, char** argv) {
         else { std::fprintf(stderr, "usage: ple_reader_test --selftest [--dir D] | --gguf SHARD2 [--rows N] [--tokens F] [--stress SECS]\n"); return 2; }
     }
     if (self) {
-        // ng::ROW_BYTES (90, IQ4_NL, production default), 110 (Q5_0), 170 (Q8_0), 320 (BF16) and 176 (a Q5_K
-        // deepseek41 Engram row) through the same generic row_bytes path -- see the comment on selftest().
+        // ng::ROW_BYTES (90, IQ4_NL, production default), 110 (Q5_0), 120 (Q5_1), 170 (Q8_0), 320 (BF16) and 176
+        // (a Q5_K deepseek41 Engram row) through the same generic row_bytes path -- see the comment on selftest().
         const int r90 = selftest(dir, ng::ROW_BYTES);
         const int r110 = selftest(dir, k::PLE_ROW_BYTES_Q5_0);
+        const int r120 = selftest(dir, k::PLE_ROW_BYTES_Q5_1);
         const int r170 = selftest(dir, k::PLE_ROW_BYTES_Q8_0);
         const int r320 = selftest(dir, k::PLE_ROW_BYTES_BF16);
         const int r176 = selftest(dir, 176);
         const int q8 = q8_decode_check();
+        const int q5_1 = q5_1_decode_check();
         const int bf16 = bf16_decode_check();
         const int warm = warm_rows_check(dir);
-        return r90 != 0 ? r90 : r110 != 0 ? r110 : r170 != 0 ? r170 : r320 != 0 ? r320 : r176 != 0 ? r176
-               : q8 != 0 ? q8 : bf16 != 0 ? bf16 : warm;
+        return r90 != 0 ? r90 : r110 != 0 ? r110 : r120 != 0 ? r120 : r170 != 0 ? r170 : r320 != 0 ? r320
+               : r176 != 0 ? r176 : q8 != 0 ? q8 : q5_1 != 0 ? q5_1 : bf16 != 0 ? bf16 : warm;
     }
     if (!gguf.empty()) return real(gguf, rows, tokens, inflight, direct_first, direct_only, stress_secs);
     std::fprintf(stderr, "nothing to do\n");

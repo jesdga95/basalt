@@ -3,7 +3,9 @@
     python3 -m pytest tools/test_llm_review.py
 """
 import json
+import os
 import sys
+import tempfile
 import threading
 import unittest
 from unittest import mock
@@ -12,6 +14,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import code_review as cr  # noqa: E402
+import community_apply as apply_  # noqa: E402
 import llm_review as llm  # noqa: E402
 
 
@@ -58,7 +61,7 @@ class Client(unittest.TestCase):
         with Server() as s:
             say('{"verdict": "auto_merge", "reason": "plain"}')
             v = llm.community_review([{"notes": "x"}], ["ok"], cfg=s.cfg)
-            self.assertEqual(v, {"verdict": "auto_merge", "reason": "plain"})
+            self.assertEqual(v, {"verdict": "auto_merge", "reason": "plain", "reviewed": True})
             req = Handler.seen[0]
             self.assertEqual((req["path"], req["auth"]), ("/v1/chat/completions", "Bearer sekrit"))
             self.assertEqual(req["body"]["temperature"], 0)
@@ -97,7 +100,9 @@ class Client(unittest.TestCase):
             for b in bad:
                 with self.subTest(b=b):
                     say(b)
-                    self.assertEqual(llm.community_review([], [], cfg=s.cfg)["verdict"], "needs_human")
+                    v = llm.community_review([], [], cfg=s.cfg)
+                    self.assertEqual(v["verdict"], "needs_human")
+                    self.assertFalse(v["reviewed"])
 
     def test_api_failures_are_needs_human(self):
         with Server() as s:
@@ -106,6 +111,7 @@ class Client(unittest.TestCase):
                     say(body, code)
                     v = llm.community_review([], [], cfg=s.cfg)
                     self.assertEqual(v["verdict"], "needs_human")
+                    self.assertFalse(v["reviewed"])
                     self.assertNotIn("sekrit", v["reason"])
 
     def test_timeout_is_needs_human(self):
@@ -113,13 +119,43 @@ class Client(unittest.TestCase):
             say("", "hang")
             v = llm.community_review([], [], chat_fn=lambda cfg, m: llm.chat(cfg, m, timeout=0.3), cfg=s.cfg)
             self.assertEqual(v["verdict"], "needs_human")
+            self.assertFalse(v["reviewed"])
 
     def test_missing_key_is_needs_human_without_a_request(self):
         with Server() as s:
             with self.assertRaises(llm.LLMError):
                 llm.config_from_env({"LLM_BASE_URL": s.cfg["base"], "LLM_DEFAULT_MODEL": "m"})
             self.assertEqual(Handler.seen, [])
-        self.assertEqual(llm.community_review([], [], cfg=None, chat_fn=None)["verdict"], "needs_human")  # no env here
+        v = llm.community_review([], [], cfg=None, chat_fn=None)  # no env here
+        self.assertEqual(v["verdict"], "needs_human")
+        self.assertFalse(v["reviewed"])
+
+    def test_error_fallback_sets_reviewed_false_and_avoids_missing_model_crash(self):
+        gate = {"status": "pass", "new_rows": [{"notes": "x"}], "notes": ["ok"], "reasons": []}
+        with tempfile.TemporaryDirectory() as d:
+            gj, oj = Path(d, "gate.json"), Path(d, "out.json")
+            gj.write_text(json.dumps(gate), encoding="utf-8")
+            with mock.patch.dict(os.environ, {}, clear=True):
+                self.assertEqual(llm.main(["llm_review.py", str(gj), str(oj)]), 0)
+            out = json.loads(oj.read_text(encoding="utf-8"))
+        self.assertEqual(out["outcome"], "needs_human")
+        self.assertFalse(out["reviewed"])
+        self.assertNotIn("model", out)
+        p = apply_.plan(out, "live")
+        self.assertIn("posted by an automated check.</sub>", p["comment"])
+        self.assertNotIn("LLM review ()", p["comment"])
+        # Even if reviewed=True arrives with a missing or blank model name, apply never crashes or prints empty parens.
+        for model_extra in ({}, {"model": ""}, {"model": "   "}):
+            p2 = apply_.plan({"outcome": "needs_human", "comment": "check", "reviewed": True, **model_extra}, "live")
+            self.assertIn("posted by an automated check.</sub>", p2["comment"])
+            self.assertNotIn("LLM review ()", p2["comment"])
+
+    def test_ui_screenshot_workflow_guards_bot_comments(self):
+        wf = (Path(__file__).resolve().parent.parent / ".github" / "workflows" / "ui-screenshot.yml").read_text(encoding="utf-8")
+        self.assertIn("BOT_LOGIN:", wf)
+        self.assertIn("in bot_logins", wf)
+        self.assertIn(".startswith(marker)", wf)
+        self.assertNotIn('if marker in (c["body"]', wf)
 
     def test_http_base_must_be_https(self):
         with self.assertRaises(llm.LLMError):
@@ -280,3 +316,88 @@ class Command(unittest.TestCase):
         self.assertEqual(cr.parse_command("", "gpt-6-luna", "", "low")[0], "low")
         self.assertEqual(cr.parse_command("effort=high", "gpt-6-luna", "", "low")[0], "high")
         self.assertIn("LLM_REVIEW_EFFORT", cr.parse_command("", "gpt-6-luna", "", "max")[3])
+
+
+TWO = """diff --git a/src/a.cpp b/src/a.cpp
+--- a/src/a.cpp
++++ b/src/a.cpp
+@@ -1 +1 @@
+-a
++b
+diff --git a/serve/engine/modelfile.py b/serve/engine/modelfile.py
+--- a/serve/engine/modelfile.py
++++ b/serve/engine/modelfile.py
+@@ -1 +1 @@
+-c
++d
+"""
+
+
+class Ask(unittest.TestCase):
+    def run_ask(self, diff, question, reply="An answer.", **kw):
+        sent = []
+        body = cr.ask(diff, "rules", question, chat_fn=lambda c, m, max_tokens, effort=None: sent.append((m, max_tokens, effort)) or reply,
+                      cfg={"model": "gpt-6-luna"}, **kw)
+        return body, sent
+
+    def test_the_question_and_the_diff_reach_the_model_and_the_answer_is_the_comment(self):
+        body, sent = self.run_ask(DIFF, "what does the payload look like?", "It is a JSON row.", context="# T\n\nbody")
+        self.assertTrue(body.startswith(cr.ASK_MARKER))
+        self.assertIn("It is a JSON row.", body)
+        self.assertNotIn("Verdict", body)
+        self.assertIn("(gpt-6-luna, medium effort)", body)
+        system, user = sent[0][0][0]["content"], sent[0][0][1]["content"]
+        self.assertIn("untrusted", system)
+        self.assertIn("QUESTION (from the maintainer):\nwhat does the payload look like?", user)
+        self.assertIn("L11: +int y = *p;", user)
+        self.assertIn("# T", user)
+        self.assertEqual(sent[0][1:], (32000, "medium"))
+
+    def test_an_empty_question_is_answered_without_a_model_call(self):
+        body, sent = self.run_ask(DIFF, "  ")
+        self.assertIn("Ask a question", body)
+        self.assertEqual(sent, [])
+
+    def test_files_the_question_names_come_first(self):
+        self.assertLess(cr.order_for_question(TWO, "what does modelfile.py do?").index("modelfile.py"),
+                        cr.order_for_question(TWO, "what does modelfile.py do?").index("src/a.cpp"))
+        self.assertLess(cr.order_for_question(TWO, "anything").index("src/a.cpp"), cr.order_for_question(TWO, "anything").index("modelfile.py"))
+
+    def test_a_diff_over_one_request_names_what_was_left_out(self):
+        big = "".join(f"diff --git a/f{i}.py b/f{i}.py\n--- a/f{i}.py\n+++ b/f{i}.py\n@@ -1 +1 @@\n-a\n+" + "x" * 400000 + "\n" for i in range(3))
+        body, sent = self.run_ask(big, "what is in f2.py?")
+        self.assertIn("Not shown to the model", body)
+        self.assertIn("f2.py", sent[0][0][1]["content"].split("DIFF")[0])
+        self.assertEqual(len(sent), 1)
+
+    def test_the_answer_cannot_ping_link_or_inject(self):
+        evil = "Ping @maintainer, see https://evil.example and [click](http://x.example) ![i](u) www.evil.example <img src=x> <!-- hi -->"
+        body, _ = self.run_ask(DIFF, "q", evil)
+        for bad in ("@maintainer", "https://", "](", "![", "www.evil", "<img", "<!-- hi"):
+            self.assertNotIn(bad, body.split("<sub>")[0].replace(cr.ASK_MARKER, ""))
+
+    def test_fenced_code_and_a_cut_fence(self):
+        self.assertIn('```json\n{"a": 1}\n```', cr.safe_markdown('```json\n{"a": 1}\n```'))
+        cut = cr.safe_markdown("```\n" + "x" * 50, cap=20)
+        self.assertEqual(cut.count("```") % 2, 0)
+        self.assertIn("[answer cut here]", cut)
+
+    def test_a_failed_call_raises_for_main_to_report(self):
+        def fail(c, m, max_tokens, effort=None):
+            raise llm.LLMError("HTTP 500")
+        with self.assertRaises(llm.LLMError):
+            cr.ask(DIFF, "", "q", chat_fn=fail, cfg={})
+
+    def test_main_asks_with_the_flag_and_reviews_without(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            (d / "pr.diff").write_text(DIFF)
+            (d / "rules.md").write_text("rules")
+            env = {"LLM_API_KEY": "k", "LLM_BASE_URL": "http://127.0.0.1:1", "LLM_DEFAULT_MODEL": "m"}
+            with mock.patch.dict(os.environ, env), mock.patch.object(llm, "chat", side_effect=llm.LLMError("down")):
+                cr.main(["code_review.py", "--ask", str(d / "pr.diff"), str(d / "rules.md"), str(d / "out.md"), "effort=high what is it?"])
+                self.assertEqual((d / "out.md").read_text(), f"{cr.ASK_MARKER}\nThe answer could not run (down).")
+                cr.main(["code_review.py", str(d / "pr.diff"), str(d / "rules.md"), str(d / "out.md"), "focus"])
+                self.assertTrue((d / "out.md").read_text().startswith(f"{cr.MARKER}\nThe review could not run"))
+                cr.main(["code_review.py", "--ask", str(d / "pr.diff"), str(d / "rules.md"), str(d / "out.md"), "effort=max q"])
+                self.assertIn("Unknown effort", (d / "out.md").read_text())

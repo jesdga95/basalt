@@ -130,6 +130,7 @@ public:
 private:
     std::map<std::string, void*> slots_;
     uint64_t bytes_ = 0;
+    int device_ = -1;
 };
 
 /// The pack's drafter queued onto `reads` (file `file`, device `device`) when `pack` has one: `out` is null otherwise.
@@ -164,7 +165,7 @@ public:
 
 private:
     DflyTap() = default;
-    int E_ = 0, cap_ = 0, layers_ = 0;
+    int E_ = 0, cap_ = 0, layers_ = 0, device_ = -1;
     std::vector<int> idx_layers_;
     float* hid_ = nullptr;
     int32_t* sel_ = nullptr;
@@ -179,7 +180,7 @@ class DflyRunner {
 public:
     struct Env {
         const DflyWeights* w = nullptr;
-        int device = 0;
+        int device = -1;
         std::function<bool(int32_t, float*)> embed;              ///< a token's embedding row (E floats, host)
         int sel_cap = 2056;                                      ///< cells of a selection
         bool fp8 = false;                                        ///< the target's caches hold --kv fp8 rows (kFp8RowBytes)
@@ -222,6 +223,7 @@ public:
     /// `fp8`: the target's sparse caches hold --kv fp8 rows.
     bool init(const DflyWeights* w, int sel_cap, int64_t ctx, std::function<bool(int32_t, float*)> embed,
               const std::string& dump, bool fp8, std::string& err);
+    void release() { tap_.reset(); runner_.reset(); row0_ = -1; pending_ = 0; }
     bool on() const { return runner_ != nullptr; }
     void begin_window(int64_t pos0) { if (tap_) tap_->begin_window(pos0); }
     void invalidate() { if (tap_) tap_->invalidate(); }

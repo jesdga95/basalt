@@ -1,4 +1,4 @@
-// src/program/serve/batch_round.cpp - the batch slots' rounds, for every model (docs/design/batching.md): each active slot's
+// src/program/serve/batch_round.cpp - the batch slots' rounds, for every model (docs/architecture/batching.md): each active slot's
 // window, the rows the windows share, the groups that run as one batch through the model's sessions, then each slot's
 // accepted drafts, grammar, logprobs, tokens out and next drafts.
 #include "batch_plan.hpp"
@@ -29,18 +29,37 @@ struct SlotWin {
     int want = 0;
     bool drafting = false;
     bool solo = true;
+    bool reading = false;    // the rows are prompt tokens the slot reads (BSlot::pend)
+    bool confident = false;   // a batch round's window of stated-chance drafts: the rows batch_confident_shares gave it
 };
 
-// The slot's next window: its anchor and the drafts its drafter left (as many as the draft policy takes, or as its drafter's
-// own length rule keeps).
+// The slot's next window: its anchor and the drafts its drafter left (as many as the draft policy takes, as its drafter's
+// own length rule keeps, or in a confident window as many as the limit).
 void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     BSlot& sl = bs[(size_t) b];
     basalt::model::ModelSession& s = slot_session(b);
+    w.reading = !sl.pend.empty();
+    if (w.reading) {   // forced rows as the solo request reads them (SessionRequest::read_windows): the anchor and the next ones
+        w.T = (int) std::min<int64_t>((int64_t) s.max_window(), (int64_t) sl.pend.size());
+        w.from_sfx = false;
+        w.match = 0;
+        w.win.assign((size_t) w.T, 0);
+        w.out.assign((size_t) w.T, -1);
+        w.win[0] = sl.x;
+        std::copy(sl.pend.begin(), sl.pend.begin() + (w.T - 1), w.win.begin() + 1);
+        w.history.clear();
+        w.d = {};
+        w.d.tokens = w.win.data();
+        w.d.n_tokens = w.T;
+        w.d.pos = sl.p;
+        w.d.next_token = &w.out[(size_t) w.T - 1];
+        return;
+    }
     const int own_limit = s.window_limit(sl.p);
     const int most = (int) std::min<int64_t>({(int64_t) s.max_window(), slot_context(b) - sl.p, (int64_t) std::size(sl.dr) + 1, (int64_t) limit,
                                               own_limit > 0 ? (int64_t) own_limit : INT64_MAX});
     const int own = s.own_window(sl.dprob, sl.n_dr);
-    w.T = std::max(1, std::min(own > 0 ? own : bpolicy->window(sl.dprob, sl.n_dr), most));
+    w.T = std::max(1, std::min(own > 0 ? own : w.confident ? sl.n_dr + 1 : bpolicy->window(sl.dprob, sl.n_dr), most));
     w.from_sfx = false;
     w.match = 0;
     if (sl.sfx && most >= 2) {   // a lookup proposal, as in the solo loop
@@ -100,6 +119,23 @@ bool Runtime::slot_window_finish(int b, SlotWin& w) {
 
 // The window's accepted drafts, grammar, logprobs and tokens; the rows it keeps (w.kept); whether drafts follow (w.want).
 bool Runtime::slot_window_accept(int b, SlotWin& w) {
+    if (w.reading) {   // every row stays; the slot's next token is the prompt's next one
+        BSlot& sl = bs[(size_t) b];
+        const int T = w.T;
+        sl.ids.insert(sl.ids.end(), w.win.begin(), w.win.end());
+        if (sl.sfx)
+            for (int i = 0; i < T; ++i) sl.sfx->append(sl.pend[(size_t) i]);
+        sl.p += T;
+        sl.x = sl.pend[(size_t) T - 1];
+        sl.pend.erase(sl.pend.begin(), sl.pend.begin() + T);
+        w.kept = T;
+        w.a = 0;
+        w.line.clear();
+        w.fin = nullptr;
+        w.want = 0;
+        w.drafting = false;
+        return true;
+    }
     std::vector<float> lp_rows;   // a logprobs slot's kept rows (row_logprobs)
     bool grammar_dead = false;    // the grammar allowed no token: the slot ends as an error after this window
     const auto failed = [&](const std::string& m) {
@@ -113,10 +149,20 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
     std::vector<int32_t>& out_ = w.out;
     int a = 0;
     while (a < T - 1 && win_[(size_t) a + 1] == out_[(size_t) a]) ++a;
+    const int64_t ctx = slot_context(b);
+    int emit_a = a;   // last row whose pick is emitted (-1 if grammar hits a dead end on row 0)
     if (sl.guard != nullptr && sl.guard->on()) {
+        // Only scan picks this window would actually emit (stop at EOS, cancel, max_new, or context limit).
+        int scan_rows = 0;
+        for (int i = 0; i <= a; ++i) {
+            ++scan_rows;
+            const int32_t y = out_[(size_t) i];
+            const bool eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
+            if (eos || sl.stop || sl.produced + scan_rows >= sl.max_new || sl.p + scan_rows + 2 > ctx) break;
+        }
         // the first pick the grammar refuses is drawn again under its mask, and the window ends there; with no token
-        // allowed at all the slot ends after it, as an error
-        const int miss = sl.guard->scan(out_.data(), a + 1, 0);
+        // allowed at all the slot ends after the valid picks before it, as an error
+        const int miss = sl.guard->scan(out_.data(), scan_rows, 0);
         if (miss >= 0) {
             int32_t y = -1;
             std::string why;
@@ -135,24 +181,28 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
                 },
                 y);
             if (verdict == basalt::program::grammar::Redraw::failed) return failed(why.empty() ? "the masked draw failed" : why);
-            if (verdict == basalt::program::grammar::Redraw::dead) grammar_dead = true;
-            else out_[(size_t) miss] = y;
-            a = miss;
+            if (verdict == basalt::program::grammar::Redraw::dead) {
+                grammar_dead = true;
+                emit_a = miss - 1;
+                a = std::max(0, miss - 1);
+            } else {
+                out_[(size_t) miss] = y;
+                emit_a = a = miss;
+            }
         }
     }
     sl.drafts_offered += T - 1;
-    sl.drafts_accepted += a;
+    sl.drafts_accepted += std::max(0, emit_a);
     ++sl.windows;
-    std::string line = "BT " + std::to_string(b);
+    std::string line = emit_a >= 0 ? ("BT " + std::to_string(b)) : std::string();
     const char* fin = nullptr;
     const int64_t sent0 = sl.produced;
-    if (sl.lp_top >= 0) {   // the kept rows' logprobs, read before the drafts touch the head
-        lp_rows.resize((size_t) (a + 1) * basalt::kernels::kLogprobStride);
-        if (const basalt::model::Result r = s.row_logprobs(0, a + 1, out_.data(), sl.lp_top, lp_rows.data()); !r.ok())
+    if (sl.lp_top >= 0 && emit_a >= 0) {   // the kept rows' logprobs, read before the drafts touch the head
+        lp_rows.resize((size_t) (emit_a + 1) * basalt::kernels::kLogprobStride);
+        if (const basalt::model::Result r = s.row_logprobs(0, emit_a + 1, out_.data(), sl.lp_top, lp_rows.data()); !r.ok())
             return failed(r.message);
     }
-    const int64_t ctx = slot_context(b);
-    for (int i = 0; i <= a && fin == nullptr; ++i) {
+    for (int i = 0; i <= emit_a && fin == nullptr; ++i) {
         const int32_t y = out_[(size_t) i];
         if (sl.lp_top >= 0)   // ahead of the BT line
             basalt::protocol::emit_text("BP " + std::to_string(b) +
@@ -166,9 +216,16 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
         const bool eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
         fin = eos ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new || sl.p + 2 > ctx ? "length" : nullptr;
     }
-    if (grammar_dead) fin = "error";
-    w.kept = (int) (sl.produced - sent0);
-    stats_window(b, T - 1, a, w.kept);
+    if (grammar_dead && fin == nullptr) fin = "error";
+    const int emitted = (int) (sl.produced - sent0);
+    w.kept = emitted;
+    if (w.kept == 0) {
+        // Grammar dead-ended on row 0: commit row 0 (the previously emitted token) without emitting the forbidden pick.
+        sl.ids.push_back(win_[0]);
+        ++sl.p;
+        w.kept = 1;
+    }
+    stats_window(b, T - 1, std::max(0, emit_a), emitted);
     sl.n_dr = 0;
     w.a = a;
     w.line = line;
@@ -184,11 +241,18 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
     basalt::model::ModelSession& s = slot_session(b);
     const int T = w.T, a = w.a;
     const char* fin = w.fin;
-    basalt::protocol::emit_text(w.line + "\n");
+    if (w.reading) {   // the prompt read: its turn checkpoint, as the solo request takes it
+        if (sl.pend.empty() && sl.pend_check && !slot_turn_checkpoint(b)) {
+            std::printf("ERR saving a conversation checkpoint failed: %s\n", err.c_str());
+            return false;
+        }
+        return true;
+    }
+    if (!w.line.empty()) basalt::protocol::emit_text(w.line + "\n");
     basalt::core::progress_beat();
     if (w.drafting) {
         const int max_n = std::min(s.max_window() - 1, (int) std::size(sl.dr));
-        const auto need = [&](const float* c, int j, int m) { return (j == 0 && sl.sfx) || bpolicy->may_verify(c, j, m); };
+        const auto need = [&](const float* c, int j, int m) { return (j == 0 && sl.sfx) || w.confident || bpolicy->may_verify(c, j, m); };
         if (const basalt::model::Result r = s.draft_end(sl.dr, sl.dprob, max_n, sl.n_dr, need); !r.ok()) {
             std::printf("ERR %s\n", r.message.c_str());
             return false;
@@ -197,19 +261,24 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
             const double ms = s.window_cold() ? 0.0 : std::chrono::duration<double, std::milli>(Clock::now() - w.round0).count();
             if (w.from_sfx) bpolicy->observe(true, T, a, w.match, ms);
             else bpolicy->observe_window(w.chance, T, a, ms);
+        } else if (!w.from_sfx) {
+            bpolicy->observe_chances(w.chance, T, a);
         }
     }
-    if (fin != nullptr) {
-        std::printf("BDONE %d %lld %s %.1f %lld %lld %lld\n", b, (long long) sl.produced, fin,
-                    std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count(),
-                    (long long) sl.drafts_accepted, (long long) sl.drafts_offered, (long long) sl.windows);
-        sl.active = false;
-        sl.cached = o.prompt_cache > 0;
-        sl.idle_busy = busy_now();
-        sl.guard.reset();
-    }
+    if (fin != nullptr) end_slot(b, fin);
     std::fflush(stdout);
     return true;
+}
+
+void Runtime::end_slot(int b, const char* fin) {
+    BSlot& sl = bs[(size_t) b];
+    std::printf("BDONE %d %lld %s %.1f %lld %lld %lld\n", b, (long long) sl.produced, fin,
+                std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count(),
+                (long long) sl.drafts_accepted, (long long) sl.drafts_offered, (long long) sl.windows);
+    sl.active = false;
+    sl.cached = o.prompt_cache > 0;
+    sl.idle_busy = busy_now();
+    sl.guard.reset();
 }
 
 // One window of every ready active slot.  A model that does not batch decodes them one session at a time: the slot's drafts
@@ -219,8 +288,16 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
 // slot then finishes as above.
 bool Runtime::batch_round() {
     std::vector<int> act;
-    for (int b = 0; b < (int) bs.size(); ++b)
+    for (int b = 0; b < (int) bs.size(); ++b) {
+        // a stopped request ends before another window feeds a token: the solo loop ends at the window boundary the same
+        // way, so what the slot keeps is the tokens its client saw (the client continues the conversation from there)
+        if (bs[(size_t) b].active && bs[(size_t) b].stop) {
+            end_slot(b, "cancel");
+            std::fflush(stdout);
+            continue;
+        }
         if (bs[(size_t) b].active && slot_ready(b)) act.push_back(b);
+    }
     if (act.empty()) return true;
     const auto failed = [&](const std::string& m) {
         std::printf("ERR %s\n", m.c_str());
@@ -239,22 +316,24 @@ bool Runtime::batch_round() {
         }
         return true;
     }
-    // the windows of a round share the batch's rows.  Drafts with stated chances: with no more slots than rows one pass
-    // serves all, the rows going to the drafts likeliest kept.  Drafters that set their own length: each window as it would
-    // run alone, shared max-min fairly when they do not fit (a window held to fewer takes its drafts again within its share)
+    // the windows of a round share the batch's rows.  Drafts with stated chances: each slot its leading drafts by
+    // batch_confident_shares (one slot: the policy's window).  Drafters that set their own length: each window as it would run alone, shared max-min fairly when
+    // they do not fit (a window held to fewer takes its drafts again within its share)
     constexpr int kShortSpecCap = 16;
     constexpr int kLongSpecCap = 96;
     const int n_act = (int) act.size();
-    int64_t max_pos = 0;
-    for (int i = 0; i < n_act; ++i) max_pos = std::max(max_pos, bs[(size_t) act[(size_t) i]].p);
-    const int spec_cap = max_pos >= 4096 ? std::min(cap, kLongSpecCap) : std::min(cap, kShortSpecCap);
-    const int row_cap = std::min(cap, std::max(n_act, spec_cap));
-    const int slot_cap_by_n = n_act >= 24 ? 2 : n_act >= 6 ? 3 : n_act >= 2 ? 5 : row_cap;
-    const int per_slot_cap = std::min(row_cap, slot_cap_by_n);
+    const int slot_cap_by_n = n_act >= 24 ? 2 : n_act >= 6 ? 3 : n_act >= 2 ? 5 : cap;
+    int spec_cap = cap, per_slot_cap = std::min(cap, slot_cap_by_n);
     std::vector<SlotWin> wins(act.size());
+    bool confident = false;
     std::vector<int> rows(act.size());
     const BSlot& s0 = bs[(size_t) act[0]];
     if (slot_session(act[0]).own_window(s0.dprob, s0.n_dr) > 0) {
+        int64_t max_pos = 0;
+        for (int i = 0; i < n_act; ++i) max_pos = std::max(max_pos, bs[(size_t) act[(size_t) i]].p);
+        spec_cap = max_pos >= 4096 ? std::min(cap, kLongSpecCap) : std::min(cap, kShortSpecCap);
+        const int row_cap = std::min(cap, std::max(n_act, spec_cap));
+        per_slot_cap = std::min(row_cap, slot_cap_by_n);
         for (int i = 0; i < n_act; ++i) {
             slot_window_begin(act[(size_t) i], wins[(size_t) i], per_slot_cap);
             rows[(size_t) i] = wins[(size_t) i].T;
@@ -266,6 +345,8 @@ bool Runtime::batch_round() {
                 rows[(size_t) i] = wins[(size_t) i].T;
             }
     } else {
+        confident = n_act > 1;
+        if (confident) per_slot_cap = std::min(cap, kSpecMax + 1);
         std::vector<std::vector<double>> joint(act.size());
         for (int i = 0; i < n_act; ++i) {
             const BSlot& sl = bs[(size_t) act[(size_t) i]];
@@ -273,13 +354,15 @@ bool Runtime::batch_round() {
             const int max_k = std::min(sl.n_dr, std::max(0, per_slot_cap - 1));
             for (int k = 0; k < max_k; ++k) joint[(size_t) i].push_back(all *= bpolicy->chance_rate(sl.dprob[k]));
         }
-        const std::vector<int> share = batch_shares(joint, row_cap);
+        const std::vector<int> share = confident ? batch_confident_shares(joint, (int) bs.size(), cap) : batch_shares(joint, cap);
         for (int i = 0; i < n_act; ++i) {
+            wins[(size_t) i].confident = confident;
             slot_window_begin(act[(size_t) i], wins[(size_t) i], std::min(share[(size_t) i], per_slot_cap));
             rows[(size_t) i] = wins[(size_t) i].T;
         }
     }
-    for (const std::vector<size_t>& group : batch_groups(rows, cap)) {
+    const std::vector<std::vector<size_t>> groups = batch_groups(rows, cap);
+    for (const std::vector<size_t>& group : groups) {
         const Clock::time_point t0 = Clock::now();
         stats_lookups_begin();
         std::vector<basalt::model::ModelSession*> ss;
@@ -303,8 +386,10 @@ bool Runtime::batch_round() {
             wins[i].solo = group.size() == 1;
             if (!slot_window_accept(act[i], wins[i])) return false;
             kept.push_back(wins[i].kept);
-            // bound drafted tokens to what a slot's share of the batch window can verify next round
-            wins[i].want = std::min(wins[i].want, std::min(per_slot_cap - 1, std::max(0, (spec_cap + n_act - 1) / n_act - 1)));
+            // bound drafted tokens to what a slot's share of the batch window can verify next round; a confident round's
+            // slots draft the most the rule may take
+            if (confident && wins[i].want > 0) wins[i].want = kSpecMax;
+            else wins[i].want = std::min(wins[i].want, std::min(per_slot_cap - 1, std::max(0, (spec_cap + n_act - 1) / n_act - 1)));
             if (wins[i].want > 0) {
                 const BSlot& sl = bs[(size_t) act[i]];
                 ds.push_back(&slot_session(act[i]));

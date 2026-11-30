@@ -15,6 +15,9 @@
 #include "basalt/core/device.hpp"
 #include "basalt/core/elastic_kv.hpp"
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/core/on_device.hpp"
+#include "basalt/core/progress.hpp"
+#include "basalt/core/file_reads.hpp"
 #include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
@@ -24,6 +27,7 @@
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/mhc.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/router.hpp"
 #include "basalt/kernels/row_norm.hpp"
 #include "basalt/kernels/sampler.hpp"
@@ -50,11 +54,11 @@
 #include <cstdio>
 #include <numeric>
 #include <cstring>
+#include <deque>
 #include <memory>
 #include <set>
 #include <utility>
 #include <string>
-#include <atomic>
 #include <thread>
 #include <vector>
 #include <condition_variable>
@@ -66,15 +70,13 @@ namespace {
 namespace bk = basalt::kernels;
 
 constexpr int kRowWidth = 576;                 // a cache row: 512 latent values and 64 rotated
-constexpr int kMaxChunk = 32768;               // rows a prompt chunk may carry (the residual streams and the experts' pairs)
 constexpr int kAttRows = 2048;                 // rows of one attention step inside a chunk (the rings are sized for it)
 constexpr int kStageExperts = 16;              // experts of one prompt launch (a blob each in the staging)
 constexpr int kMmqTile = 128;                  // the widest column tile of an MMQ product
 constexpr int kLaunchRows = 32768;              // most (row, expert) pairs of one prompt launch
-constexpr int kMaxWindow = 8;                  // rows of a decode window, and of one expert group
 constexpr int kRawRing = kAttRows + 16;        // the indexer's rows of the last positions (a multiple of the pool size)
 constexpr int64_t kGrowPositions = 16384;      // positions the caches are backed in
-constexpr uint64_t kModuleRoom = 7ull << 27;   // kernel modules still to load when the tier opens
+constexpr uint64_t kModuleRoom = 4ull << 27;   // kernel modules + graphs still to load when the tier opens (512 MiB)
 constexpr uint64_t kPromptRoom = 5ull << 29;   // the prompt path's workspaces beside the homes
 constexpr int kLookupK = core::ExpertTier::kMaxK;
 constexpr int kTypeNvfp4 = 40;                 // ggml's NVFP4: blobs end in the FP32 scales {s_gate, s_up, s_down, 0}
@@ -104,7 +106,8 @@ struct Bufs {
           *qabs = nullptr, *qcur = nullptr, *olat = nullptr, *vout = nullptr, *gate = nullptr, *ik = nullptr, *ikn = nullptr,
           *ivt = nullptr, *igt = nullptr, *iq = nullptr, *iw = nullptr, *gu = nullptr, *h = nullptr, *rlog = nullptr, *rw = nullptr,
           *xlat = nullptr, *lat_out = nullptr, *moe_out = nullptr, *sh = nullptr, *erows = nullptr, *ekv = nullptr, *evalid = nullptr,
-          *pair_rows = nullptr, *h_erows = nullptr, *h_e = nullptr, *h_evalid = nullptr;
+          *pair_rows = nullptr, *h_e = nullptr, *h_evalid = nullptr, *d_e = nullptr, *d_evalid = nullptr;
+    uint8_t *eraw = nullptr, *h_eraw = nullptr, *d_eraw = nullptr;
     int32_t *icells = nullptr, *meta_d = nullptr, *meta_h = nullptr, *ids = nullptr, *pair_map = nullptr, *pair_ident = nullptr,
             *mmq_ident = nullptr;
     void* mmq_xq = nullptr;
@@ -115,10 +118,11 @@ struct Bufs {
     }
 };
 
-// The forward scratch every session of a model shares (docs/design/batching.md, "Per-slot state and shared scratch"): the row
+// The forward scratch every session of a model shares (docs/architecture/batching.md, "Per-slot state and shared scratch"): the row
 // buffers of a decode window, the experts' staging and the products' workspaces. The engine runs one call at a time and each call
 // syncs its stream before it returns, so one set serves every session; only a conversation's own state is per session.
 struct Scratch {
+    int device = -1;
     Bufs dec;
     std::vector<void*> dev, pinned;
     float *iscore = nullptr, *ex_rows = nullptr;
@@ -133,6 +137,7 @@ struct Scratch {
     const float** h_rowptr = nullptr;
     void* h_plan = nullptr;
     ~Scratch() {
+        const core::OnDevice on(device);
         dec.release();
         for (void* p : dev) cudaFree(p);
         for (void* p : pinned) cudaFreeHost(p);
@@ -143,15 +148,12 @@ class Session final : public model::BatchSession {
 public:
     explicit Session(Hy4Model& m) : m_(m), g_(m.geo()) {}
     ~Session() override {
-        settle_early();
-        big_.release();
-        platform::free_aligned(cpu_act_);
+        const core::OnDevice on(m_.device());
+        ring_join();
+        drain_prefetch();
+        drain_next_engram();
         std::string e;
         join_moe(e);
-        for (cudaGraphExec_t g : gx_)
-            if (g) cudaGraphExecDestroy(g);
-        for (cudaGraphExec_t g : gbx_)
-            if (g) cudaGraphExecDestroy(g);
         if (joiner_.joinable()) {
             {
                 std::lock_guard<std::mutex> g(jm_);
@@ -160,17 +162,36 @@ public:
             jcv_.notify_one();
             joiner_.join();
         }
+        if (copy_) cudaStreamSynchronize(copy_);
+        if (stream_) cudaStreamSynchronize(stream_);
         if (ra_st_) cudaStreamSynchronize(ra_st_);
+        ring_close();
+        big_.release();
+        platform::free_aligned(cpu_act_);
+        cpu_act_ = nullptr;
+        release_slot_state();
+        file_close();
+        for (Stage& b : stage_) {
+            if (b.copied) cudaEventDestroy(b.copied);
+            if (b.done) cudaEventDestroy(b.done);
+        }
+        if (eng_ev_) cudaEventDestroy(eng_ev_);
+        if (ev_) cudaEventDestroy(ev_);
+        if (ra_ev_) cudaEventDestroy(ra_ev_);
+        if (copy_) cudaStreamDestroy(copy_);
+        if (ra_st_) cudaStreamDestroy(ra_st_);
+        if (stream_) cudaStreamDestroy(stream_);
         for (void* p : bufs_) cudaFree(p);
         if (d_hist_) cudaFree(d_hist_);
         for (void* p : pinned_) cudaFreeHost(p);
-        if (ev_) cudaEventDestroy(ev_);
-        if (ra_ev_) cudaEventDestroy(ra_ev_);
-        if (ra_st_) cudaStreamDestroy(ra_st_);
-        if (stream_) cudaStreamDestroy(stream_);
+        ea_.clear();
+        pea_.clear();
+        sc_.reset();
     }
 
-    bool init(std::string& err) {
+    bool init(std::string& err, bool secondary = false) {
+        const core::OnDevice on(m_.device());
+        secondary_ = secondary;
         if (cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking) != cudaSuccess ||
             cudaEventCreateWithFlags(&ev_, cudaEventDisableTiming) != cudaSuccess ||
             cudaStreamCreateWithFlags(&ra_st_, cudaStreamNonBlocking) != cudaSuccess ||
@@ -203,16 +224,16 @@ public:
         // host writes once the CPU's and the second card's rows landed
         {
             constexpr unsigned kMapped = cudaHostAllocPortable | cudaHostAllocMapped;
-            if (cudaHostAlloc((void**) &h_ids_, (size_t) kLookupK * 4, kMapped) != cudaSuccess ||
-                cudaHostAlloc((void**) &h_words_, 64, kMapped) != cudaSuccess)
-                ok = false;
+            if (cudaHostAlloc((void**) &h_ids_, (size_t) kLookupK * 4, kMapped) != cudaSuccess) ok = false;
             else {
                 pinned_.push_back(h_ids_);
+                if (cudaHostGetDevicePointer((void**) &d_ids_, h_ids_, 0) != cudaSuccess) ok = false;
+            }
+            if (cudaHostAlloc((void**) &h_words_, 64, kMapped) != cudaSuccess) ok = false;
+            else {
                 pinned_.push_back(h_words_);
                 h_words_[0] = h_words_[1] = 0;
-                if (cudaHostGetDevicePointer((void**) &d_ids_, h_ids_, 0) != cudaSuccess ||
-                    cudaHostGetDevicePointer((void**) &d_words_, h_words_, 0) != cudaSuccess)
-                    ok = false;
+                if (cudaHostGetDevicePointer((void**) &d_words_, h_words_, 0) != cudaSuccess) ok = false;
             }
             if (cudaHostAlloc((void**) &stage_h_, kStageInts * 4, kMapped) != cudaSuccess) ok = false;
             else {
@@ -230,6 +251,7 @@ public:
             std::shared_ptr<void>& slot = m_.forward_scratch();
             if (!slot) {
                 auto sc = std::make_shared<Scratch>();
+                sc->device = m_.device();
                 if (!build_scratch(*sc, err)) return false;
                 slot = sc;
             }
@@ -243,28 +265,25 @@ public:
         ea_.resize((size_t) g_.n_layers);
         pea_.resize((size_t) g_.n_layers);
         for (int l = 0; ok && l < g_.n_layers; ++l) {
-            if (g_.swa[(size_t) l]) {
-                cache_[(size_t) l] = (uint8_t*) alloc((size_t) swa_ring() * kRowWidth * elem(), ok);
-            } else {
+            if (!g_.swa[(size_t) l]) {
                 ea_[(size_t) l] = std::make_unique<core::ElasticArray>();
                 pea_[(size_t) l] = std::make_unique<core::ElasticArray>();
                 if (!ea_[(size_t) l]->open((uint64_t) ctx * sparse_row_bytes(), err) || !pea_[(size_t) l]->open((uint64_t) pools * g_.idx_dim * 2, err)) return false;
                 cache_[(size_t) l] = ea_[(size_t) l]->data();
                 ipool_[(size_t) l] = (uint16_t*) pea_[(size_t) l]->data();
-                ival_[(size_t) l] = f((int64_t) kRawRing * g_.idx_dim);
-                igate_[(size_t) l] = f((int64_t) kRawRing * g_.idx_dim);
             }
         }
         if (!ok) {
             err = "out of device memory for the session";
             return false;
         }
-        if (!ensure_positions(kv_base(), err)) return false;   // the elastic KV's base; the rest comes from the expert tier
         use(sc_->dec);
-        // DFLY HOOK: the drafter's tap and scratch (nothing without a drafter in the pack)
-        if (!dfly_.init(m_.dfly(), (int) (g_.idx_top_k + g_.idx_pool), ctx, [this](int32_t t, float* o) { return m_.embedding_row(t, o); }, m_.diag_dump(), fp8(), err))
-            return false;
-        dfly_.on_row([this](int j, int32_t tok) { early_draft_row(j, tok); });
+        // Secondary batch slots start dormant (0 physical VRAM for rings, elastic KV, and drafter) so solo operation
+        // keeps the full expert tier; ensure_slot_active() wakes them on demand in a few ms when a concurrent request arrives.
+        if (!secondary_) {
+            if (!alloc_slot_state(err)) return false;
+            if (!ensure_positions(kv_base(), err)) return false;
+        }
         return true;
     }
 
@@ -371,13 +390,40 @@ public:
             b.host.push_back(p);
             return (float*) p;
         };
+        auto map_pin = [&](int64_t n, float*& dev_out) {
+            void* p = nullptr;
+            void* dp = nullptr;
+            if (count) {
+                dev_out = counted;
+                return counted;
+            }
+            constexpr unsigned kMapped = cudaHostAllocPortable | cudaHostAllocMapped;
+            if (!ok || cudaHostAlloc(&p, std::max<size_t>((size_t) n * 4, 16), kMapped) != cudaSuccess) {
+                ok = false;
+                dev_out = nullptr;
+                return (float*) nullptr;
+            }
+            b.host.push_back(p);
+            if (cudaHostGetDevicePointer(&dp, p, 0) != cudaSuccess) {
+                ok = false;
+                dev_out = nullptr;
+                return (float*) nullptr;
+            }
+            dev_out = (float*) dp;
+            return (float*) p;
+        };
         const int A = std::min(R, kAttRows);
         b.rows = R;
         b.arows = A;
         b.X = f((int64_t) R * 4 * E); b.Xn = f((int64_t) R * 4 * E); b.coef = f((int64_t) R * bk::kHcCoef);
         b.hcws = f((int64_t) bk::hc_plain_workspace_floats(R));
-        b.e = f((int64_t) R * E); b.cur = f((int64_t) R * E); b.xn = f((int64_t) R * E); b.attn = f((int64_t) R * E);
-        b.attn_raw = f((int64_t) A * E); b.mlp = f((int64_t) R * E); b.mlp2 = f((int64_t) R * E);
+        // Three [R, E] buffers cover all eight disjoint row-buffer lifetimes:
+        //   cur  <- e (init only), cur (hc_pre scratch), sh (shared expert out, after hc_pre_rms_norm)
+        //   xn   <- xn (normed attn/ffn in), moe_out (after xn is dead in moe_head), mlp2 (post-norm out)
+        //   attn <- attn (attn out), mlp (ffn out, strictly after attn hc_post)
+        b.cur = f((int64_t) R * E); b.xn = f((int64_t) R * E); b.attn = f((int64_t) R * E);
+        b.e = b.cur; b.mlp = b.attn; b.mlp2 = b.xn;
+        b.attn_raw = f((int64_t) A * E);
         b.qa = f((int64_t) A * g_.q_lora); b.qan = f((int64_t) A * g_.q_lora); b.q = f((int64_t) A * max_heads_ * g_.qk_dim);
         b.kvraw = f((int64_t) A * kRowWidth); b.qabs = f((int64_t) A * max_heads_ * g_.kv_lora);
         b.qcur = f((int64_t) A * max_heads_ * kRowWidth); b.olat = f((int64_t) A * max_heads_ * g_.kv_lora);
@@ -396,13 +442,21 @@ public:
         const int64_t h_n = std::max<int64_t>({(int64_t) A * g_.n_ff, (int64_t) R * g_.n_ff_exp, launch_rows * g_.n_ff_exp});
         b.gu = f(gu_n); b.h = f(h_n);
         b.rlog = f((int64_t) R * g_.n_expert); b.rw = f((int64_t) R * 16); b.ids = (int32_t*) f((int64_t) R * 16);
-        b.xlat = f((int64_t) R * g_.n_latent); b.lat_out = f((int64_t) R * g_.n_latent); b.moe_out = f((int64_t) R * E); b.sh = f((int64_t) R * E);
+        b.xlat = f((int64_t) R * g_.n_latent); b.lat_out = f((int64_t) R * g_.n_latent); b.moe_out = b.xn; b.sh = b.cur;
+        const int64_t eraw_row = m_.pack().engram.present ? (int64_t) m_.pack().engram.n_cols() * m_.pack().engram.row_values : 0;
         b.erows = f((int64_t) A * g_.n_embd); b.ekv = f((int64_t) A * 5 * E); b.evalid = f(A);
+        b.eraw = eraw_row > 0 ? (uint8_t*) f(((int64_t) A * eraw_row + 3) / 4) : nullptr;
         b.pair_rows = f((int64_t) R * g_.n_used * g_.n_latent);
         b.pair_map = (int32_t*) f((int64_t) R * g_.n_used); // the identity maps are the ids of MMQ products: a tile reads the ids of its 128 columns, past the last row of the product
         b.pair_ident = (int32_t*) f((int64_t) R * g_.n_used + kMmqTile);
         b.mmq_ident = (int32_t*) f(A + kMmqTile);
-        b.h_erows = pin((int64_t) A * g_.n_embd); b.h_e = pin((int64_t) R * E); b.h_evalid = pin(A);
+        if (eraw_row > 0) {
+            float* d_eraw_f = nullptr;
+            b.h_eraw = (uint8_t*) map_pin(((int64_t) R * eraw_row + 3) / 4, d_eraw_f);
+            b.d_eraw = (uint8_t*) d_eraw_f;
+        }
+        b.h_e = map_pin((int64_t) R * E, b.d_e);
+        b.h_evalid = map_pin(R, b.d_evalid);
         if (count) {
             f((int64_t) (std::max(basalt::prefill::mmq::q8_bytes(A, 16384), basalt::prefill::mmq::q8_bytes((int64_t) A * max_heads_, std::max(g_.kv_lora, g_.qk_dim))) + 3) / 4);
             b = Bufs();
@@ -439,9 +493,10 @@ public:
         mlp_ = b.mlp; mlp2_ = b.mlp2; qa_ = b.qa; qan_ = b.qan; q_ = b.q; kvraw_ = b.kvraw; qabs_ = b.qabs; qcur_ = b.qcur;
         olat_ = b.olat; vout_ = b.vout; gate_ = b.gate; ik_ = b.ik; ikn_ = b.ikn; ivt_ = b.ivt; igt_ = b.igt; iq_ = b.iq; iw_ = b.iw;
         icells_ = b.icells; meta_d_ = b.meta_d; meta_h_ = b.meta_h; gu_ = b.gu; h_ = b.h; rlog_ = b.rlog; rw_ = b.rw; ids_ = b.ids;
-        xlat_ = b.xlat; lat_out_ = b.lat_out; moe_out_ = b.moe_out; sh_ = b.sh; erows_ = b.erows; ekv_ = b.ekv; evalid_ = b.evalid;
+        xlat_ = b.xlat; lat_out_ = b.lat_out; moe_out_ = b.moe_out; sh_ = b.sh; erows_ = b.erows; ekv_ = b.ekv; evalid_ = b.evalid; eraw_ = b.eraw;
         pair_rows_ = b.pair_rows; pair_map_ = b.pair_map; pair_ident_ = b.pair_ident; mmq_ident_ = b.mmq_ident; mmq_xq_ = b.mmq_xq;
-        h_erows_ = b.h_erows; h_e_ = b.h_e; h_evalid_ = b.h_evalid;
+        h_eraw_ = b.h_eraw; h_e_ = b.h_e; h_evalid_ = b.h_evalid;
+        d_eraw_ = b.d_eraw; d_e_ = b.d_e; d_evalid_ = b.d_evalid;
     }
 
     // A prompt of `total` rows and the row buffers of a chunk (up to kMaxChunk rows). A short prompt (below kRingRows: an agent
@@ -458,6 +513,8 @@ public:
         cudaStreamSynchronize(stream_);
         n_peer_rows_ = n_cpu_rows_ = n_stage_dev_ = n_stage_bus_ = n_stage_peer_ = n_cpu_exp_ = 0;
         t_cpu_run_ms_ = 0;
+        n_stage_file_ = 0;
+        t_file_ms_ = 0;
         t_cpu_wait_ms_ = t_peer_wait_ms_ = t_gpu_wait_ms_ = 0;
         t_pre_ms_ = t_moe_ms_ = t_build_ms_ = t_issue_ms_ = t_att_ms_ = t_ffn_ms_ = 0;
         t_eng_ms_ = 0;
@@ -498,6 +555,7 @@ public:
             want = std::min(want, cap);
         }
         const bool ringed = total >= kRingRows && tier_ && !ring_;
+        const int rcap = ringed ? ring_target_cap(want) : 0;
         // a bounded lend: the tier gives up only the slots the chunk's buffers and the ring need, and the rest keep their experts
         // (the ring stages those card to card, and the first turn after the prompt finds them); all of them when that is not enough
         if (tier_ && tier_->partial_lend()) {
@@ -505,11 +563,11 @@ public:
             uint64_t need = 0;
             std::string e;
             make_bufs(probe, want, e, &need);
-            if (ringed) need += expert_ring_bytes();
+            if (ringed) need += expert_ring_bytes(rcap);
             if ((tier_->lend(need) && make_bufs(big_, want, e)) ||
                 (tier_->lend(need + kExpertLendSegment) && make_bufs(big_, want, e))) {
-                if (!ringed || ring_open() ||
-                    (tier_->lend(expert_ring_bytes() + kExpertLendSegment) && ring_open())) {
+                if (!ringed || ring_open(rcap, false) ||
+                    (tier_->lend(expert_ring_bytes(rcap) + kExpertLendSegment) && ring_open(rcap, false))) {
                     use(big_);
                     return true;
                 }
@@ -517,12 +575,26 @@ public:
             }
         }
         if (tier_) tier_->lend_all();
+        // Prefer a large ringed chunk (>= 8192 rows) over an unringed larger chunk, without shrinking to tiny chunks
+        // whose repeated ring copies cost more than per-layer staging.
+        const int min_ring_chunk = std::max(kRingRows, 8192);
+        if (ringed && want >= min_ring_chunk) {
+            for (int R = want; R >= min_ring_chunk; R /= 2) {
+                std::string e;
+                if (!make_bufs(big_, R, e)) continue;
+                if (ring_open(ring_target_cap(R), false)) {
+                    use(big_);
+                    return true;
+                }
+                big_.release();
+            }
+        }
         for (int R = want; R >= kMaxWindow; R /= 2)
             if (make_bufs(big_, R, err)) {
                 use(big_);
-                if (ringed && !ring_open())
+                if (ringed && !ring_open(ring_target_cap(R), true))
                     basalt::log::info("basalt hy4flash", "cannot open the expert ring (%.1f GB): the prompt stages its experts per layer",
-                                      (double) expert_ring_bytes() / 1e9);
+                                      (double) expert_ring_bytes(ring_target_cap(R)) / 1e9);
                 return true;
             }
         if (tier_) {
@@ -548,6 +620,8 @@ public:
                           t_att_ms_, t_ffn_ms_, t_ring_ms_.load(), (long long) n_peer_rows_, (long long) n_cpu_rows_);
         basalt::log::info("basalt hy4flash", "prompt experts: staged from the card %lld, from RAM over the bus %lld, from the second card %lld, on the CPU %lld (its thread %.0f ms, waited for %.0f ms), second card's share waited for %.0f ms, the stream after the launches %.0f ms",
                           (long long) n_stage_dev_, (long long) n_stage_bus_, (long long) n_stage_peer_, (long long) n_cpu_exp_, t_cpu_run_ms_.load(), t_cpu_wait_ms_, t_peer_wait_ms_, t_gpu_wait_ms_);
+        if (n_stage_file_ > 0)
+            basalt::log::info("basalt hy4flash", "prompt experts read from the pack: %lld in %.0f ms", (long long) n_stage_file_.load(), t_file_ms_.load());
         use(sc_->dec);
         ring_close();
         big_.release();
@@ -559,7 +633,10 @@ public:
         lent_ = false;
     }
 
-    void end_prompt() override { release_prompt(); }
+    void end_prompt() override {
+        const core::OnDevice on(m_.device());
+        release_prompt();
+    }
 
     // The decode tier hits of the turn so far: the first kEarlyTokens tokens after a prompt and the rest, logged when the next
     // prompt starts (a turn that starts cold shows a low first share).
@@ -586,18 +663,22 @@ public:
     // DFLY HOOK: --spec sets the window (DeepSeek's rule: 0 or 1 is plain decode), and the drafter's calls (dfly.hpp)
     int max_window() const override { return std::clamp(m_.spec(), 1, kMaxWindow); }
     model::Result draft_begin(int32_t anchor, int64_t pos, int n) override {
+        const core::OnDevice on(m_.device());
         const model::Result r = dfly_.draft_begin(anchor, pos, n, cache_, stream_, rope_on_ ? text_rope(pos) : pos);   // [vision]
         early_window(anchor, pos);   // while the card runs the block
         return r;
     }
     model::Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed& need) override {
+        const core::OnDevice on(m_.device());
         return dfly_.draft_end(ids, conf, max_n, n, stream_, need);
     }
 
     model::Result decode_window(const model::DecodeRequest& r) override {
+        const core::OnDevice on(m_.device());
         if (r.n_tokens < 1) return {model::Status::Error, "hy4flash: an empty window"};
         std::string err;
         release_prompt();
+        if (!ensure_slot_active(err)) return {model::Status::Error, "hy4flash: " + err};
         // the lossy routing flags apply to decode windows only: prompts route as the model does
         struct Lossy {
             core::ExpertTier*& t;
@@ -628,7 +709,7 @@ public:
         return {};
     }
 
-    // ---- batch windows (docs/design/batching.md): several sessions' windows in one pass through the weights, on this
+    // ---- batch windows (docs/architecture/batching.md): several sessions' windows in one pass through the weights, on this
     // session's scratch and stream. Each conversation keeps its latent caches, rings, pooled keys, Engram history, drafter
     // context, logits and draws; the attention, the indexer and the Engram's lookups run per segment over its own state, the
     // rest over every row. The host places the experts between the layers' graphs, so the forward runs directly every window
@@ -643,7 +724,9 @@ protected:
     bool batch_captured() const override { return false; }
     bool batch_ready() const override { return !rope_on_ && m_.diag_dump().empty(); }   // [vision] a picture's rotary table: in turn
     bool batch_reserve(const model::DecodeRequest& r, std::string& err) override {
+        const core::OnDevice on(m_.device());
         release_prompt();
+        if (!ensure_slot_active(err)) return false;
         if (r.pos > (int64_t) hist_.size()) {
             err = "position " + std::to_string(r.pos) + " does not follow the state's " + std::to_string(hist_.size());
             return false;
@@ -659,6 +742,7 @@ protected:
         return true;
     }
     bool batch_forward(const model::BatchView& v, std::string& err) override {
+        const core::OnDevice on(m_.device());
         bsegs_.clear();
         for (int i = 0; i < v.n; ++i) {
             Session* s = static_cast<Session*>(v.ss[i]);
@@ -684,6 +768,7 @@ protected:
         return ok;
     }
     void batch_take(const model::BatchView& v, int i) override {
+        const core::OnDevice on(m_.device());
         const model::DecodeRequest& r = v.reqs[i];
         const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
         const Session* lead = static_cast<const Session*>(v.ss[0]);
@@ -698,6 +783,7 @@ protected:
         if (r.logits) cudaMemcpyAsync(r.logits, logits_ + (size_t) (h - 1) * V, V * 4, cudaMemcpyDeviceToHost, v.stream);
     }
     const int32_t* batch_draw(const model::BatchView& v, int i, std::string& err) override {
+        const core::OnDevice on(m_.device());
         if (!draw(v.reqs[i], 0, v.head[i], v.stream, err)) return nullptr;
         cudaMemcpyAsync(pick_h_, pick_, (size_t) v.head[i] * 4, cudaMemcpyDeviceToHost, v.stream);
         return pick_h_;
@@ -706,7 +792,9 @@ protected:
 public:
 
     model::Result prefill_chunk(const model::PrefillRequest& r) override {
+        const core::OnDevice on(m_.device());
         std::string err;
+        if (!ensure_slot_active(err)) return {model::Status::Error, "hy4flash: " + err};
         dfly_.invalidate();   // DFLY HOOK
         if (!big_.rows) {   // a prompt starts
             turn_report();
@@ -714,8 +802,9 @@ public:
         }
         if (!big_.rows && elastic()) {   // a prompt starts: its positions against what the caches back and can back
             const int64_t need = std::min<int64_t>(m_.context(), r.pos + std::max(r.total_tokens, r.n_tokens));
-            const int64_t keep = std::max(kv_base(), std::min<int64_t>(m_.context(), (need + kGrowPositions - 1) / kGrowPositions * kGrowPositions));
-            if (backed_ > keep) trim_positions(keep);
+            const int64_t keep = need <= kv_base() ? kv_base()
+                : std::min<int64_t>(m_.context(), (need + kGrowPositions - 1) / kGrowPositions * kGrowPositions);
+            if (backed_ > keep) trim_kv(keep);
             if (need > backed_) {
                 const int64_t ceiling = kv_ceiling();
                 if (need > ceiling)
@@ -730,10 +819,38 @@ public:
         if (!open_prompt(std::max(r.total_tokens, r.n_tokens), err)) return {model::Status::Error, "hy4flash: " + err};
         if (tier_) { turn_h0_ = tier_->hits(); turn_l0_ = tier_->lookups(); }
         const int chunk = m_.diag_rows() > 0 ? std::min(rows_, m_.diag_rows()) : rows_;
+        struct NextDrain {
+            Session* s;
+            ~NextDrain() {
+                s->drain_next_engram();
+                s->next_chunk_pos0_ = 0;
+                s->next_chunk_R_ = 0;
+                s->next_chunk_toks_ = nullptr;
+            }
+        } next_drain{this};
+        struct LiveGuard {
+            const std::function<void(int)>*& live;
+            int& t0;
+            int& n;
+            ~LiveGuard() { live = nullptr; t0 = 0; n = 0; }
+        } live_guard{prefill_live_, prefill_t0_, prefill_n_};
+        prefill_live_ = r.live ? &r.live : nullptr;
         for (int t0 = 0; t0 < r.n_tokens; t0 += chunk) {
             if (r.stop && r.stop()) break;
             const int n = std::min(chunk, r.n_tokens - t0);
+            prefill_t0_ = t0;
+            prefill_n_ = n;
+            if (t0 + chunk < r.n_tokens) {
+                next_chunk_pos0_ = r.pos + t0 + chunk;
+                next_chunk_R_ = std::min(chunk, r.n_tokens - (t0 + chunk));
+                next_chunk_toks_ = r.tokens + t0 + chunk;
+            } else {
+                next_chunk_pos0_ = 0;
+                next_chunk_R_ = 0;
+                next_chunk_toks_ = nullptr;
+            }
             if (!run_rows(r.tokens + t0, n, r.pos + t0, 0, err)) return {grow_failed_ ? model::Status::Refused : model::Status::Error, "hy4flash: " + err};
+            core::progress_beat();
             if (r.progress) {
                 cudaStreamSynchronize(stream_);
                 r.progress(t0 + n);
@@ -749,6 +866,7 @@ public:
     // contribution is masked (valid 0) and, to the rows after it, it is a padded history entry. The history therefore holds -1 for
     // an image row, which engram_ids reads as "no n-gram" on both counts.
     model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, model::ImageGrid& grid) override {
+        const core::OnDevice on(m_.device());
         ImageEncoder& enc = m_.encoder();
         if (!enc.staged()) return {model::Status::NotImplemented, "hy4flash: started without --vision"};
         vision::Image img;
@@ -775,6 +893,7 @@ public:
         return {};
     }
     void images_done() override {
+        const core::OnDevice on(m_.device());
         m_.encoder().release();
         if (!vis_shrunk_) return;
         std::string e;
@@ -784,11 +903,15 @@ public:
     }
     // The rows of a picture block (newline rows included) at positions pos..: chunks of the row pass with the rows as the embeddings.
     model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid grid) override {
-        if (grid.nx <= 0 || (int64_t) grid.nx * grid.ny != n_rows) return {model::Status::Error, "hy4flash: an image block needs its grid"};
+        const core::OnDevice on(m_.device());
+        if (pos < 0 || n_rows <= 0 || rows == nullptr || grid.nx <= 0 || grid.ny <= 0 || (int64_t) grid.nx * grid.ny != n_rows)
+            return {model::Status::Error, "hy4flash: an image block needs its grid"};
+        dfly_.invalidate();   // DFLY HOOK
         sync_rope(pos);
         img_start_ = rope_.next();
         img_nx_ = grid.nx;
         std::string err;
+        if (!ensure_slot_active(err)) return {model::Status::Error, "hy4flash: " + err};
         if (!open_prompt(n_rows, err)) return {model::Status::Error, "hy4flash: " + err};
         const std::vector<int32_t> dead((size_t) rows_, -1);
         for (int at = 0; at < n_rows; at += rows_) {
@@ -797,6 +920,7 @@ public:
             img_j_ = at;
             const bool ok = run_rows(dead.data(), n, pos + at, 0, err);
             emb_rows_ = nullptr;
+            core::progress_beat();
             if (!ok && grow_failed_) return {model::Status::Refused, "hy4flash: " + err};
             if (!ok) return {model::Status::Error, "hy4flash: " + err};
         }
@@ -805,18 +929,113 @@ public:
     }
 
     model::Result prepare() override {
+        const core::OnDevice on(m_.device());
         std::string e;
         if (!ensure_tier(e)) return {model::Status::Error, "hy4flash: " + e};
         if (elastic())
-            core::log_elastic_kv_ceiling(kv_ceiling(), m_.sessions(), (int64_t) m_.sessions() * m_.context(), (int64_t) (prompt_floor_bytes() / stride_));
+            core::log_elastic_kv_ceiling(kv_ceiling_total(), m_.sessions(), (int64_t) m_.sessions() * m_.context(), (int64_t) (prompt_floor_bytes() / stride_));
         return {};
     }
 
-    // ---- the elastic KV (core/elastic_kv.hpp): with a context above kElasticKvBase a session backs its first kElasticKvBase
-    // positions at start; more come out of the expert tier when a prompt or a generation needs them (ensure_positions), and a
-    // later prompt that needs fewer gives them back (trim_positions), so a short conversation decodes with the larger tier.
-    bool elastic() const { return m_.context() > core::kElasticKvBase; }
-    int64_t kv_base() const { return std::min<int64_t>(m_.context(), core::kElasticKvBase); }
+    // ---- the elastic KV (core/elastic_kv.hpp): with a context above kv_base_limit() a session backs its first kv_base()
+    // positions at start (kElasticKvBase solo, kElasticKvBaseBatch with --batch); more come out of the expert tier when a
+    // prompt or a generation needs them (ensure_positions), and a later prompt or idle park gives them back (trim_kv).
+    int64_t kv_base_limit() const { return m_.sessions() > 1 ? core::kElasticKvBaseBatch : core::kElasticKvBase; }
+    bool elastic() const { return m_.context() > kv_base_limit(); }
+    int64_t kv_base() const { return std::min<int64_t>(m_.context(), kv_base_limit()); }
+    bool kv_above_base() const override {
+        if (secondary_) return active_state_ || backed_ > 0;
+        return elastic() && backed_ > kv_base();
+    }
+    size_t slot_state_bytes() const {
+        size_t n = running_bytes();
+        if (m_.dfly()) n += 128ull << 20;
+        return n;
+    }
+    bool alloc_slot_state(std::string& err) {
+        bool ok = true;
+        auto alloc_ring = [&](size_t bytes) -> void* {
+            void* p = nullptr;
+            if (!ok || cudaMalloc(&p, std::max<size_t>(bytes, 16)) != cudaSuccess) {
+                ok = false;
+                return nullptr;
+            }
+            ring_allocs_.push_back(p);
+            return p;
+        };
+        for (int l = 0; ok && l < g_.n_layers; ++l) {
+            if (g_.swa[(size_t) l]) {
+                cache_[(size_t) l] = (uint8_t*) alloc_ring((size_t) swa_ring() * kRowWidth * elem());
+            } else {
+                ival_[(size_t) l] = (float*) alloc_ring((size_t) kRawRing * g_.idx_dim * 4);
+                igate_[(size_t) l] = (float*) alloc_ring((size_t) kRawRing * g_.idx_dim * 4);
+            }
+        }
+        if (ok) {
+            ok = dfly_.init(m_.dfly(), (int) (g_.idx_top_k + g_.idx_pool), m_.context(),
+                            [this](int32_t t, float* o) { return m_.embedding_row(t, o); }, m_.diag_dump(), fp8(), err);
+            if (ok) dfly_.on_row([this](int j, int32_t tok) { early_draft_row(j, tok); });
+        }
+        if (!ok) {
+            release_slot_state();
+            if (err.empty()) err = "out of device memory for the session";
+            return false;
+        }
+        active_state_ = true;
+        return true;
+    }
+    void release_slot_state() {
+        if (stream_ && (!ring_allocs_.empty() || dfly_.on())) cudaStreamSynchronize(stream_);
+        for (cudaGraphExec_t& g : gx_)
+            if (g) { cudaGraphExecDestroy(g); g = nullptr; }
+        for (cudaGraphExec_t& g : gbx_)
+            if (g) { cudaGraphExecDestroy(g); g = nullptr; }
+        dfly_.release();
+        for (void* p : ring_allocs_) cudaFree(p);
+        ring_allocs_.clear();
+        for (int l = 0; l < g_.n_layers; ++l) {
+            if (g_.swa[(size_t) l]) {
+                if ((size_t) l < cache_.size()) cache_[(size_t) l] = nullptr;
+            } else {
+                if ((size_t) l < ival_.size()) ival_[(size_t) l] = nullptr;
+                if ((size_t) l < igate_.size()) igate_[(size_t) l] = nullptr;
+            }
+        }
+        active_state_ = false;
+    }
+    bool ensure_slot_active(std::string& err) {
+        if (active_state_) return true;
+        if (!ensure_tier(err)) return false;
+        const double t0 = now_ms();
+        bool lent = false;
+        for (int attempt = 0; attempt < 4; ++attempt) {
+            std::string e;
+            if (alloc_slot_state(e)) {
+                if (lent && tier_) {
+                    std::string r;
+                    if (!tier_->reclaim(r)) basalt::log::warn("basalt hy4flash", "waking slot: tier reclaim: %s", r.c_str());
+                }
+                basalt::log::info("basalt hy4flash", "secondary slot woke in %.1f ms (%.0f MiB rings + drafter)",
+                                  now_ms() - t0, (double) running_bytes() / 1048576.0);
+                return true;
+            }
+            if (!tier_ || attempt == 3) {
+                if (lent && tier_) { std::string r; tier_->reclaim(r); }
+                err = e;
+                return false;
+            }
+            cudaStreamSynchronize(stream_);
+            if (attempt == 0) {
+                tier_->shrink();
+            } else if (attempt == 1 && tier_->partial_lend() && tier_->lend(slot_state_bytes() + kExpertLendSegment)) {
+                lent = true;
+            } else {
+                tier_->lend_all();
+                lent = true;
+            }
+        }
+        return false;
+    }
     // device bytes a position takes in the sparse layers' caches (its row and a quarter of a pooled key)
     double cell_bytes() const {
         int sparse = 0;
@@ -827,25 +1046,64 @@ public:
     // (open_prompt falls back to per-layer staging when it does not fit)
     static constexpr uint64_t kPromptFloorBuffers = 1ull << 30;
     uint64_t prompt_floor_bytes() const { return kPromptFloorBuffers; }
-    // the positions the caches can back before the expert tier's slots and the free memory above its floor would no longer hold
-    // a prompt chunk's needs
-    int64_t kv_ceiling() override {
-        if (!elastic() || !tier_) return -1;
+    double kv_spare_bytes() const {
         size_t free_b = 0, total_b = 0;
         basalt::core::gpu_mem_info(&free_b, &total_b);
-        const double spare = (double) free_b - (double) tier_->free_floor() + (double) tier_->slots() * (double) stride_ - (double) prompt_floor_bytes();
-        return std::min<int64_t>(m_.context(), backed_ + (int64_t) (std::max(0.0, spare) / cell_bytes()));
+        return (double) free_b - (double) tier_->free_floor() + (double) tier_->slots() * (double) stride_ - (double) prompt_floor_bytes();
     }
-    // the backing past `keep` positions goes back to the driver (the tier takes it at the prompt's end)
+    // the positions this session can back before the expert tier's slots and free memory above its floor would no longer
+    // hold a prompt chunk's needs
+    int64_t kv_ceiling() override {
+        const core::OnDevice on(m_.device());
+        if (!elastic() || !tier_) return -1;
+        return std::min<int64_t>(m_.context(), backed_ + (int64_t) (std::max(0.0, kv_spare_bytes()) / cell_bytes()));
+    }
+    // total positions across all sessions at start (for the startup ceiling line; secondary slots start dormant)
+    int64_t kv_ceiling_total() const {
+        if (!elastic() || !tier_) return -1;
+        const int64_t full = (int64_t) m_.sessions() * m_.context();
+        const double dormant_cost = (double) std::max(0, m_.sessions() - 1) * (double) slot_state_bytes();
+        return std::min<int64_t>(full, backed_ + (int64_t) (std::max(0.0, kv_spare_bytes() - dormant_cost) / cell_bytes()));
+    }
+    // the backing past `keep` positions goes back to the driver
     void trim_positions(int64_t keep) {
         cudaStreamSynchronize(stream_);
         for (int l = 0; l < g_.n_layers; ++l) {
             if (g_.swa[(size_t) l]) continue;
-            ea_[(size_t) l]->trim((uint64_t) keep * sparse_row_bytes());
-            pea_[(size_t) l]->trim((uint64_t) (keep / g_.idx_pool + 1) * g_.idx_dim * 2);
+            ea_[(size_t) l]->trim(keep <= 0 ? 0 : (uint64_t) keep * sparse_row_bytes());
+            pea_[(size_t) l]->trim(keep <= 0 ? 0 : (uint64_t) (keep / g_.idx_pool + 1) * g_.idx_dim * 2);
         }
         basalt::log::info("basalt hy4flash", "elastic KV: %lld -> %lld positions backed", (long long) backed_, (long long) keep);
         backed_ = keep;
+    }
+    int64_t trim_kv(int64_t keep) override {
+        const core::OnDevice on(m_.device());
+        if (!elastic()) return 0;
+        if (secondary_ && keep <= 0) {
+            const bool was_active = active_state_;
+            const int64_t freed = backed_;
+            if (backed_ > 0) trim_positions(0);
+            if (active_state_) release_slot_state();
+            if ((freed > 0 || was_active) && tier_ && !big_.rows) {
+                std::string e;
+                if (!tier_->reclaim(e, /*restore=*/true))
+                    basalt::log::warn("basalt hy4flash", "elastic KV trim: tier reclaim failed: %s", e.c_str());
+                tier_->grow();
+            }
+            return freed > 0 ? freed : (was_active ? 1 : 0);
+        }
+        const int64_t target = keep <= kv_base() ? kv_base()
+            : std::min<int64_t>(m_.context(), (keep + kGrowPositions - 1) / kGrowPositions * kGrowPositions);
+        if (backed_ <= target) return 0;
+        const int64_t freed = backed_ - target;
+        trim_positions(target);
+        if (tier_ && !big_.rows) {
+            std::string e;
+            if (!tier_->reclaim(e, /*restore=*/true))
+                basalt::log::warn("basalt hy4flash", "elastic KV trim: tier reclaim failed: %s", e.c_str());
+            tier_->grow();
+        }
+        return freed;
     }
 
     ExpertCounts expert_counts() const override {
@@ -877,6 +1135,7 @@ public:
     // SLEEP / WAKE: the tier's card slots go back to the card (every expert keeps its RAM copy and its slot is remembered), and
     // return at the wake. The latent caches, the rings and the drafter's rows are conversation state and stay.
     model::Result set_low_memory(bool low, int64_t& expert_slots) override {
+        const core::OnDevice on(m_.device());
         std::string e;
         if (!tier_) return {model::Status::Error, "hy4flash: the expert tier is not open"};
         cudaStreamSynchronize(stream_);
@@ -891,6 +1150,7 @@ public:
     }
 
     model::Result set_vram_reserve(int64_t mib, int64_t& expert_slots) override {
+        const core::OnDevice on(m_.device());
         std::string e;
         if (!tier_) return {model::Status::Error, "hy4flash: the expert tier is not open"};
         cudaStreamSynchronize(stream_);
@@ -914,6 +1174,13 @@ public:
     }
 
     model::Result running_state(int64_t pos, bool save, core::RunningState& st) override {
+        const core::OnDevice on(m_.device());
+        if (pos < 0) return {model::Status::Error, "hy4flash: negative checkpoint position"};
+        if (save && !active_state_) return {model::Status::Error, "hy4flash: dormant slot has no running state"};
+        if (!save) {
+            std::string e;
+            if (!ensure_slot_active(e)) return {model::Status::Error, "hy4flash: " + e};
+        }
         if (save && (int64_t) hist_.size() - pos > kAttRows)
             return {model::Status::Error, "hy4flash: the rings have moved on more than " + std::to_string(kAttRows) + " positions past the checkpoint"};
         if (save && pos > (int64_t) hist_.size()) return {model::Status::Error, "hy4flash: a checkpoint past the session's position"};
@@ -930,6 +1197,7 @@ public:
     }
 
     model::Result running_restored(int64_t pos, const uint8_t*) override {
+        if (pos < 0) return {model::Status::Error, "hy4flash: negative restored position"};
         if ((int64_t) hist_.size() > pos) hist_.resize((size_t) pos);
         rope_.rewind(pos);
         rope_on_ = rope_.has_image();
@@ -947,7 +1215,8 @@ public:
     int64_t disk_row_cells() const override { return g_.idx_pool; }
 
     model::Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override {
-        if (positions > backed_) return {model::Status::Error, "hy4flash: positions that were never run"};
+        const core::OnDevice on(m_.device());
+        if (positions < 0 || positions > backed_) return {model::Status::Error, "hy4flash: positions that were never run"};
         cudaStreamSynchronize(stream_);
         kv.clear();
         const size_t rb = (size_t) sparse_row_bytes(), pools = (size_t) (positions / g_.idx_pool + 1), pb = (size_t) g_.idx_dim * 2;
@@ -972,20 +1241,26 @@ public:
     }
 
     model::Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override {
+        const core::OnDevice on(m_.device());
+        if (positions < 0 || positions > m_.context()) return {model::Status::Error, "hy4flash: positions past the context"};
         std::string e;
-        if (!ensure_positions(positions, e)) return {model::Status::Error, "hy4flash: " + e};
+        if (!ensure_slot_active(e)) return {model::Status::Error, "hy4flash: " + e};
+        if (!ensure_positions(positions, e)) return {grow_failed_ ? model::Status::Refused : model::Status::Error, "hy4flash: " + e};
         cudaStreamSynchronize(stream_);
         const int64_t pools = positions / g_.idx_pool + 1;
+        const size_t k_bytes = (size_t) positions * (size_t) sparse_row_bytes();
+        const size_t p_bytes = (size_t) pools * (size_t) g_.idx_dim * 2;
         size_t i = 0;
         for (int l = 0; l < g_.n_layers; ++l) {
             if (g_.swa[(size_t) l]) continue;
             if (i >= kv.size() || kv[i].format != cell_format() || kv[i].page_size != 1 || kv[i].cells != positions ||
-                kv[i].pooled_rows != pools)
+                kv[i].pooled_rows != pools || kv[i].idx_dim != g_.idx_dim ||
+                kv[i].k.size() < k_bytes || kv[i].pooled.size() < p_bytes)
                 return {model::Status::Error, "hy4flash: a parked conversation has other caches"};
-            const auto up = [&](uint8_t* dev, const core::ConversationBuffer& from) {
-                return from.visit(0, from.size(), [&](const uint8_t* p, size_t n, size_t at) { return basalt::core::device_copy(dev + at, p, n, cudaMemcpyHostToDevice) == cudaSuccess; });
+            const auto up = [&](uint8_t* dev, const core::ConversationBuffer& from, size_t bytes) {
+                return from.visit(0, bytes, [&](const uint8_t* p, size_t n, size_t at) { return basalt::core::device_copy(dev + at, p, n, cudaMemcpyHostToDevice) == cudaSuccess; });
             };
-            if (!up(cache_[(size_t) l], kv[i].k) || !up((uint8_t*) ipool_[(size_t) l], kv[i].pooled))
+            if (!up(cache_[(size_t) l], kv[i].k, k_bytes) || !up((uint8_t*) ipool_[(size_t) l], kv[i].pooled, p_bytes))
                 return {model::Status::Error, "hy4flash: writing a cache back failed"};
             ++i;
         }
@@ -998,11 +1273,13 @@ public:
 
     // the tokens below `n` come back with a restored conversation: the Engram's history
     model::Result set_history(const int32_t* tokens, int64_t n) override {
+        if (n < 0 || (n > 0 && tokens == nullptr)) return {model::Status::Error, "hy4flash: invalid history"};
         hist_.assign(tokens, tokens + n);
         return {};
     }
 
     model::Result set_logit_bias(const float* bias) override {
+        const core::OnDevice on(m_.device());
         bias_on_ = bias != nullptr;
         if (!bias_on_) return {};
         std::string e;
@@ -1012,12 +1289,17 @@ public:
 
     // a draw of one row again, with the tokens the mask bans
     model::Result resample_row(int row, const float* bias, int32_t& token) override {
+        const core::OnDevice on(m_.device());
         std::string e;
         if (row < 0 || row >= last_rows_) return {model::Status::Error, "hy4flash: the row is not in the last window"};
         if (!device_bias(d_mask_, bias, e)) return {model::Status::Error, "hy4flash: " + e};
         bk::SamplerParams sp = sampling_;
         sp.logit_bias = d_mask_;
         sp.counter += (uint64_t) row;
+        if (!sp.greedy && sp.temperature > 0.f &&
+            bk::sampler_list_len(sp.top_k, g_.n_vocab) > bk::kSamplerNarrowMax &&
+            !bk::sampler_wide_reserve(g_.n_vocab, stream_))
+            return {model::Status::Error, "hy4flash: out of device memory for the sampler"};
         bk::sample_tokens(logits_ + (size_t) row * g_.n_vocab, 1, (int) g_.n_vocab, history_len_ > 0 ? d_hist_ + (size_t) row * history_len_ : nullptr,
                           history_len_, sp, pick_ + 24, stream_);
         int32_t t = 0;
@@ -1028,12 +1310,14 @@ public:
     }
 
     model::Result copy_logits(int row, float* out) override {
+        const core::OnDevice on(m_.device());
         if (row < 0 || row >= last_rows_) return {model::Status::Error, "hy4flash: the session keeps the last window's logits only"};
         basalt::core::device_copy(out, logits_ + (size_t) row * g_.n_vocab, (size_t) g_.n_vocab * 4, cudaMemcpyDeviceToHost);
         return {};
     }
 
     model::Result row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) override {
+        const core::OnDevice on(m_.device());
         if (row0 < 0 || n < 1 || row0 + n > last_rows_) return {model::Status::Error, "hy4flash: the session keeps the last window's logits only"};
         float* d_out = lp_ + bk::row_logprobs_scratch_floats(n, (int) g_.n_vocab);
         int32_t* d_pick = pick_ + 16;
@@ -1064,28 +1348,35 @@ private:
     // A prompt chunk's small inputs from the host: staged in mapped memory and copied by a kernel, so they do not wait on a copy
     // engine behind the expert ring's copies (one piece queued there holds every later copy). A window copies as before.
     void put_i32(int32_t* dst, const int32_t* src, size_t n) {
-        if (rows_ <= kMaxWindow || n == 0) {
+        if (n == 0) return;
+        if (rows_ <= kMaxWindow) {
             cudaMemcpyAsync(dst, src, n * 4, cudaMemcpyHostToDevice, stream_);
             return;
         }
-        if (stage_at_ + n > kStageInts) {   // full: wait until the kernels queued so far have read their rows
-            cudaStreamSynchronize(stream_);
-            stage_at_ = 0;
+        size_t off = 0;
+        while (off < n) {
+            const size_t take = std::min(kStageInts, n - off);
+            if (stage_at_ + take > kStageInts) {   // full: wait until the kernels queued so far have read their rows
+                cudaStreamSynchronize(stream_);
+                stage_at_ = 0;
+            }
+            std::memcpy(stage_h_ + stage_at_, src + off, take * 4);
+            bk::copy_i32x3_from_mapped(dst + off, stage_d_ + stage_at_, (int64_t) take, nullptr, nullptr, 0, nullptr, nullptr, 0, stream_);
+            stage_at_ += (take + 3) & ~(size_t) 3;
+            off += take;
         }
-        std::memcpy(stage_h_ + stage_at_, src, n * 4);
-        bk::copy_i32x3_from_mapped(dst, stage_d_ + stage_at_, (int64_t) n, nullptr, nullptr, 0, nullptr, nullptr, 0, stream_);
-        stage_at_ += (n + 3) & ~(size_t) 3;
     }
-    // n floats from pinned host memory the caller keeps until the stream has read it
-    void put_f32(float* dst, const float* src, int64_t n) {
+    // n floats from mapped pinned host memory the caller keeps until the stream has read it
+    void put_f32(float* dst, const float* host_src, const float* dev_src, int64_t n) {
+        if (n <= 0) return;
         if (rows_ <= kMaxWindow) {
-            cudaMemcpyAsync(dst, src, (size_t) n * 4, cudaMemcpyHostToDevice, stream_);
+            cudaMemcpyAsync(dst, host_src, (size_t) n * 4, cudaMemcpyHostToDevice, stream_);
             return;
         }
-        if (n % 4 || (uintptr_t) src % 16 || (uintptr_t) dst % 16)
-            bk::copy_i32x3_from_mapped((int32_t*) dst, (const int32_t*) src, n, nullptr, nullptr, 0, nullptr, nullptr, 0, stream_);
+        if (n % 4 || (uintptr_t) dev_src % 16 || (uintptr_t) dst % 16)
+            bk::copy_i32x3_from_mapped((int32_t*) dst, (const int32_t*) dev_src, n, nullptr, nullptr, 0, nullptr, nullptr, 0, stream_);
         else
-            bk::copy_from_mapped(dst, src, n, stream_);
+            bk::copy_from_mapped(dst, dev_src, n, stream_);
     }
 
     // y[r] = W x[r] for R rows, 8 at a time: a row's product does not depend on the rows beside it
@@ -1236,10 +1527,22 @@ private:
         const MlaArgs a = mla_args(H, swa ? g_.rope_base_swa : g_.rope_base);
         if (phases & kQuery) {
             quant_n(R);
-            gemm_n(T(l, "attn_q_a.weight"), qa_, g_.q_lora, R);
-            bk::rms_norm_rows(qa_, F(l, "attn_q_a_norm.weight"), qan_, R, g_.q_lora, g_.rms_eps, stream_);
-            gemm(T(l, "attn_q_b.weight"), qan_, q_, g_.q_lora, H * g_.qk_dim, R);
-            gemm_n(T(l, "attn_kv_a_mqa.weight"), kvraw_, rank + g_.rope_dim, R);
+            const DevTensor* wqa = T(l, "attn_q_a.weight");
+            const DevTensor* wkv = T(l, "attn_kv_a_mqa.weight");
+            if (R <= kMaxWindow && E == 3072 && wqa->type == 8 && wkv->type == 8) {
+                const Q8xMat mats[2] = {
+                    {wqa->ptr, xq_n_, qa_, g_.q_lora},
+                    {wkv->ptr, xq_n_, kvraw_, rank + g_.rope_dim},
+                };
+                q8x_mmvq(mats, 2, E, R, stream_);
+                bk::rms_norm_rows(qa_, F(l, "attn_q_a_norm.weight"), qan_, R, g_.q_lora, g_.rms_eps, stream_);
+                gemm(T(l, "attn_q_b.weight"), qan_, q_, g_.q_lora, H * g_.qk_dim, R);
+            } else {
+                gemm_n(wqa, qa_, g_.q_lora, R);
+                bk::rms_norm_rows(qa_, F(l, "attn_q_a_norm.weight"), qan_, R, g_.q_lora, g_.rms_eps, stream_);
+                gemm(T(l, "attn_q_b.weight"), qan_, q_, g_.q_lora, H * g_.qk_dim, R);
+                gemm_n(wkv, kvraw_, rank + g_.rope_dim, R);
+            }
         }
         if (!(phases & (kCells | kOutput | kAttend))) return true;
         // the cells each row attends
@@ -1433,6 +1736,16 @@ private:
             ok = engram_step(l, pos0 + off, std::min(arows_, R - off), tokens + off, err, off);
         }
         X_ = x0;
+        if (ok && R > kMaxWindow && !pf_.empty()) {
+            const EngramInfo& en = m_.pack().engram;
+            for (size_t e = 0; e < en.layers.size(); ++e) {
+                if (en.layers[e] != l) continue;
+                if (e + 1 < en.layers.size() && !pf_[e + 1].issued) issue_engram_layer(e + 1);
+                else if (e + 1 == en.layers.size() && next_chunk_R_ > 0 && next_chunk_toks_ && !next_pf_.issued)
+                    prefetch_next_chunk_engram();
+                break;
+            }
+        }
         return ok;
     }
 
@@ -1446,6 +1759,16 @@ private:
         bool issued = false, collected = false;
     };
     std::vector<Prefetch> pf_;
+    int64_t pf_pos0_ = 0;
+    int pf_R_ = 0;
+    std::vector<int> pf_own_;
+    // Next prompt chunk's first Engram layer pre-issued while the current chunk finishes layers after its last Engram layer.
+    Prefetch next_pf_;
+    int64_t next_pf_pos0_ = 0;
+    int next_pf_R_ = 0;
+    int64_t next_chunk_pos0_ = 0;
+    int next_chunk_R_ = 0;
+    const int32_t* next_chunk_toks_ = nullptr;
     // A decode window's rows are known before it runs: the anchor's when the drafter starts, each draft's as the heads make it.
     // Their Engram rows are asked for then (every Engram layer's rows of a window row in one ticket), so they land during the
     // draft instead of during layer 0; the window takes a row whose position, token and two tokens before match.
@@ -1466,12 +1789,20 @@ private:
     // its router: all of a layer's experts are copied into one of two slots of the ring while the layer before it computes.
     static constexpr int kRingRows = 1024;
     static constexpr int kShortChunk = 1024;  // the largest chunk of a short prompt, which keeps the card's expert slots
+    static constexpr int kRingMinExperts = 64;
     bool lent_ = false;                       // the open prompt lent the tier's slots
     uint8_t* ring_ = nullptr;
+    int ring_cap_ = 0;                        // experts per ring slot (<= g_.n_expert)
+    std::vector<int32_t> ring_pos_[2];        // [slot][expert] -> packed slot index in ring_, or -1
     cudaEvent_t ring_copied_[2] = {nullptr, nullptr}, ring_done_[2] = {nullptr, nullptr};
     int ring_layer_[2] = {-1, -1};
-    std::thread ring_thr_[2];
+    bool ring_done_flag_[2] = {true, true};
     bool ring_ok_[2] = {false, false};
+    std::thread ring_thr_;
+    std::mutex ring_m_;
+    std::condition_variable ring_cv_;
+    std::deque<int> ring_q_;
+    bool ring_stop_ = false, ring_busy_ = false;
 
     // The bytes the prompt products read past the last expert of a buffer of blobs: the last row of a matrix whose rows are not a
     // multiple of 256 values is read on to the next multiple (zeros there, as a stray scale could be a NaN)
@@ -1484,19 +1815,46 @@ private:
         }
         return past;
     }
-    size_t expert_ring_bytes() const { return 2 * (size_t) g_.n_expert * stride_ + expert_past(); }
-    bool ring_open() {
-        if (cudaMalloc((void**) &ring_, expert_ring_bytes()) != cudaSuccess) {
+    size_t expert_ring_bytes(int cap) const { return 2 * (size_t) cap * stride_ + expert_past(); }
+    size_t expert_ring_bytes() const { return expert_ring_bytes(g_.n_expert); }
+    int ring_target_cap(int R) const {
+        if (!tier_ || !tier_->share_for(0)) return g_.n_expert;
+        const std::vector<uint8_t> away = away_of(0, std::vector<int64_t>((size_t) g_.n_expert, std::max<int64_t>(1, (int64_t) R * g_.n_used / g_.n_expert)), R);
+        int local = 0;
+        for (uint8_t a : away) local += !a;
+        return std::clamp(local + kStageExperts, kRingMinExperts, g_.n_expert);
+    }
+    bool ring_open(int want_cap = 0, bool allow_shrink = false) {
+        const size_t past = expert_past();
+        int cap = std::clamp(want_cap > 0 ? want_cap : g_.n_expert, kRingMinExperts, g_.n_expert);
+        if (cudaMalloc((void**) &ring_, expert_ring_bytes(cap)) != cudaSuccess) {
             cudaGetLastError();
             ring_ = nullptr;
-            return false;
+            if (!allow_shrink) return false;
+            size_t free_b = 0, total_b = 0;
+            if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return false;
+            const uint64_t floor = (tier_ ? tier_->free_floor() : 0) + (64ull << 20);
+            if (free_b <= floor + past || stride_ == 0) return false;
+            int fit = (int) ((free_b - floor - past) / (2 * stride_));
+            fit = std::min(fit, cap) / kStageExperts * kStageExperts;
+            while (fit >= kRingMinExperts) {
+                if (cudaMalloc((void**) &ring_, expert_ring_bytes(fit)) == cudaSuccess) {
+                    cap = fit;
+                    break;
+                }
+                cudaGetLastError();
+                ring_ = nullptr;
+                fit -= kStageExperts;
+            }
+            if (!ring_) return false;
         }
-        if (cudaMemset((uint8_t*) ring_ + 2 * (size_t) g_.n_expert * stride_, 0, expert_past()) != cudaSuccess) {
+        if (cudaMemset((uint8_t*) ring_ + 2 * (size_t) cap * stride_, 0, past) != cudaSuccess) {
             cudaGetLastError();
             cudaFree(ring_);
             ring_ = nullptr;
             return false;
         }
+        ring_cap_ = cap;
         for (int i = 0; i < 2; ++i) {
             if (cudaEventCreateWithFlags(&ring_copied_[i], cudaEventDisableTiming) != cudaSuccess ||
                 cudaEventCreateWithFlags(&ring_done_[i], cudaEventDisableTiming) != cudaSuccess ||
@@ -1507,46 +1865,98 @@ private:
             }
         }
         ring_layer_[0] = ring_layer_[1] = -1;
+        ring_done_flag_[0] = ring_done_flag_[1] = true;
+        ring_ok_[0] = ring_ok_[1] = false;
+        away_.assign((size_t) (g_.n_layers - g_.n_dense), {});
+        if (ring_cap_ < g_.n_expert)
+            basalt::log::info("basalt hy4flash", "expert ring: %d of %d experts per layer (%.2f GiB)",
+                              ring_cap_, g_.n_expert, (double) expert_ring_bytes(ring_cap_) / 1073741824.0);
         return true;
     }
+    void ring_worker(int dev) {
+        cudaSetDevice(dev);
+        for (;;) {
+            int tl = -1;
+            {
+                std::unique_lock<std::mutex> lk(ring_m_);
+                ring_cv_.wait(lk, [this] { return !ring_q_.empty() || ring_stop_; });
+                if (ring_q_.empty() && ring_stop_) return;
+                tl = ring_q_.front();
+                ring_q_.pop_front();
+                ring_busy_ = true;
+            }
+            const int slot = tl & 1;
+            const double t0 = now_ms();
+            const bool ok = ring_copy(tl);
+            t_ring_ms_ += now_ms() - t0;
+            {
+                std::lock_guard<std::mutex> lk(ring_m_);
+                ring_ok_[slot] = ok;
+                ring_done_flag_[slot] = true;
+                ring_busy_ = false;
+            }
+            ring_cv_.notify_all();
+        }
+    }
+    void ring_wait_idle() {
+        if (!ring_thr_.joinable()) return;
+        std::unique_lock<std::mutex> lk(ring_m_);
+        ring_cv_.wait(lk, [this] { return ring_q_.empty() && !ring_busy_; });
+    }
     void ring_join() {
-        for (std::thread& t : ring_thr_)
-            if (t.joinable()) t.join();
+        if (!ring_thr_.joinable()) return;
+        {
+            std::lock_guard<std::mutex> lk(ring_m_);
+            ring_stop_ = true;
+        }
+        ring_cv_.notify_all();
+        ring_thr_.join();
+        ring_q_.clear();
+        ring_stop_ = false;
+        ring_busy_ = false;
+        ring_done_flag_[0] = ring_done_flag_[1] = true;
     }
     void ring_close() {
-        if (!ring_) return;
         ring_join();
-        cudaStreamSynchronize(copy_);
-        cudaStreamSynchronize(stream_);
+        if (!ring_) return;
+        if (copy_) cudaStreamSynchronize(copy_);
+        if (stream_) cudaStreamSynchronize(stream_);
         cudaFree(ring_);
         ring_ = nullptr;
+        ring_cap_ = 0;
+        ring_pos_[0].clear();
+        ring_pos_[1].clear();
         for (int i = 0; i < 2; ++i) {
             if (ring_copied_[i]) cudaEventDestroy(ring_copied_[i]);
             if (ring_done_[i]) cudaEventDestroy(ring_done_[i]);
             ring_copied_[i] = ring_done_[i] = nullptr;
+            ring_layer_[i] = -1;
         }
     }
-    // All the experts of tier layer `tl` into its slot, on the copy stream once the layer that used the slot is done.
+    // The main card's experts of tier layer `tl` packed into its slot, on the copy stream once the layer that used the slot is done.
     bool ring_copy(int tl) {
         const int slot = tl & 1;
         const ExpertLayer& el = m_.pack().experts[(size_t) (tl + g_.n_dense)];
-        uint8_t* base = ring_ + (size_t) slot * g_.n_expert * stride_;
+        uint8_t* base = ring_ + (size_t) slot * (size_t) ring_cap_ * stride_;
+        std::vector<int32_t>& pos = ring_pos_[slot];
+        pos.assign((size_t) g_.n_expert, -1);
         cudaStreamWaitEvent(copy_, ring_done_[slot], 0);
         // runs of experts in RAM at an even spacing go in one strided copy
         const std::vector<uint8_t>* away = (size_t) tl < away_.size() && !away_[(size_t) tl].empty() ? &away_[(size_t) tl] : nullptr;
         auto gone = [&](int x) { return away && (*away)[(size_t) x]; };   // the second card computes it
-        int e = 0;
-        while (e < g_.n_expert) {
+        std::vector<std::pair<int, uint8_t*>> file;   // only the pack holds them
+        int e = 0, p = 0;
+        while (e < g_.n_expert && p < ring_cap_) {
             if (gone(e)) {
                 ++e;
                 continue;
             }
             const core::ExpertTier::Source src = tier_->locate(tl, e);
-            uint8_t* dst = base + stride_ * (size_t) e;
+            uint8_t* dst = base + stride_ * (size_t) p;
             if (src.pinned) {
                 int n = 1;
                 ptrdiff_t gap = 0;
-                while (e + n < g_.n_expert) {
+                while (e + n < g_.n_expert && p + n < ring_cap_) {
                     if (gone(e + n)) break;
                     const core::ExpertTier::Source nx = tier_->locate(tl, e + n);
                     if (!nx.pinned) break;
@@ -1561,37 +1971,119 @@ private:
                 } else {
                     cudaMemcpyAsync(dst, src.pinned, el.blob_bytes, cudaMemcpyHostToDevice, copy_);
                 }
+                for (int j = 0; j < n; ++j) pos[(size_t) (e + j)] = p + j;
                 e += n;
+                p += n;
                 continue;
             }
             if (src.dev) cudaMemcpyAsync(dst, src.dev, el.blob_bytes, cudaMemcpyDeviceToDevice, copy_);
             else if (src.peer) cudaMemcpyPeerAsync(dst, m_.device(), src.peer, tier_->peer_for(tl)->device(), el.blob_bytes, copy_);
-            else return false;
+            else file.emplace_back(e, dst);
+            pos[(size_t) e] = p;
             ++e;
+            ++p;
+        }
+        if (!file.empty()) {
+            std::string err;
+            if (!copy_from_file(tl, file, copy_, err)) {
+                basalt::log::error("basalt hy4flash", "%s", err.c_str());
+                return false;
+            }
         }
         cudaEventRecord(ring_copied_[slot], copy_);
         return true;
     }
-    // The copy is issued from a thread of its own: hundreds of copy calls can hold the caller until the bus has taken most of them.
+
+    // Experts only the pack holds (a pack larger than RAM): read through core::FileReads into two pinned buffers of kStageExperts
+    // blobs and copied to the card on `s`. One buffer fills while the other's copies run; a buffer is refilled once its copies
+    // landed. Ring threads and the main thread take the buffers one at a time.
+    core::FileReads file_reads_;
+    uint8_t* file_host_[2] = {};
+    cudaEvent_t file_copied_[2] = {};
+    int file_next_ = 0;
+    std::mutex file_mu_;
+    std::atomic<int64_t> n_stage_file_{0};
+    std::atomic<double> t_file_ms_{0};
+    bool file_open(std::string& err) {
+        if (file_host_[0]) return true;
+        if (!file_reads_.open(m_.path(), m_.fd(), err)) return false;
+        for (int i = 0; i < 2; ++i) {
+            if (cudaMallocHost((void**) &file_host_[i], (size_t) kStageExperts * stride_) != cudaSuccess ||
+                cudaEventCreateWithFlags(&file_copied_[i], cudaEventDisableTiming) != cudaSuccess) {
+                err = "cannot allocate the pinned buffers for experts read from the pack";
+                return false;
+            }
+        }
+        return true;
+    }
+    void file_close() {
+        for (int i = 0; i < 2; ++i) {
+            if (file_copied_[i]) {
+                cudaEventSynchronize(file_copied_[i]);
+                cudaEventDestroy(file_copied_[i]);
+            }
+            if (file_host_[i]) cudaFreeHost(file_host_[i]);
+            file_copied_[i] = nullptr;
+            file_host_[i] = nullptr;
+        }
+    }
+    // `to` holds (expert, device destination) pairs of tier layer tl.
+    bool copy_from_file(int tl, const std::vector<std::pair<int, uint8_t*>>& to, cudaStream_t s, std::string& err) {
+        std::lock_guard<std::mutex> g(file_mu_);
+        if (!file_open(err)) return false;
+        const double t0 = now_ms();
+        const ExpertLayer& el = m_.pack().experts[(size_t) (tl + g_.n_dense)];
+        const uint64_t base = m_.pack().experts_range.offset + el.offset;
+        std::vector<core::FileReads::Blob> blobs;
+        for (size_t b0 = 0; b0 < to.size(); b0 += kStageExperts) {
+            const size_t n = std::min<size_t>(kStageExperts, to.size() - b0);
+            const int h = file_next_;
+            file_next_ ^= 1;
+            cudaEventSynchronize(file_copied_[h]);   // the buffer's copies before have landed
+            blobs.clear();
+            for (size_t i = 0; i < n; ++i)
+                blobs.push_back({base + (uint64_t) to[b0 + i].first * el.blob_bytes, el.blob_bytes, file_host_[h] + stride_ * i});
+            file_reads_.start(blobs);
+            if (!file_reads_.wait(err)) {
+                err = "reading experts of layer " + std::to_string(tl + g_.n_dense) + " from the pack failed: " + err;
+                return false;
+            }
+            for (size_t i = 0; i < n; ++i)
+                cudaMemcpyAsync(to[b0 + i].second, file_host_[h] + stride_ * i, el.blob_bytes, cudaMemcpyHostToDevice, s);
+            cudaEventRecord(file_copied_[h], s);
+        }
+        n_stage_file_ += (int64_t) to.size();
+        t_file_ms_ = t_file_ms_ + (now_ms() - t0);
+        return true;
+    }
+    // The copy is issued from one worker thread in layer order: hundreds of copy calls can hold the caller until the bus has taken most of them.
     void ring_start(int tl, int R) {
         const int slot = tl & 1;
-        if (ring_thr_[slot].joinable()) ring_thr_[slot].join();
+        if (!ring_thr_.joinable()) {
+            ring_stop_ = false;
+            const int dev = m_.device();
+            ring_thr_ = std::thread([this, dev] { ring_worker(dev); });
+        }
+        {
+            std::unique_lock<std::mutex> lk(ring_m_);
+            ring_cv_.wait(lk, [this, slot] { return ring_done_flag_[slot]; });
+        }
         ring_layer_[slot] = tl;
         prepare_away(tl, R);
-        ring_ok_[slot] = false;
-        const int dev = m_.device();
-        ring_thr_[slot] = std::thread([this, tl, slot, dev] {
-            cudaSetDevice(dev);
-            const double t0 = now_ms();
-            ring_ok_[slot] = ring_copy(tl);
-            t_ring_ms_ += now_ms() - t0;
-        });
+        {
+            std::lock_guard<std::mutex> lk(ring_m_);
+            ring_ok_[slot] = false;
+            ring_done_flag_[slot] = false;
+            ring_q_.push_back(tl);
+        }
+        ring_cv_.notify_all();
     }
-    // Layer `tl`'s experts are in their slot (waits for the thread that issued the copy); false when they could not be.
+    // Layer `tl`'s experts are in their slot (waits for the worker thread that issued the copy); false when they could not be.
     bool ring_ready(int tl, int R) {
         const int slot = tl & 1;
         if (ring_layer_[slot] != tl) ring_start(tl, R);
-        if (ring_thr_[slot].joinable()) ring_thr_[slot].join();
+        std::unique_lock<std::mutex> lk(ring_m_);
+        ring_cv_.wait(lk, [this, slot] { return ring_done_flag_[slot]; });
         return ring_ok_[slot];
     }
     // At the start of layer `l`: the next layer with routed experts starts its copy.
@@ -1605,8 +2097,8 @@ private:
     // A short chunk's experts the CPU computes: their jobs, (token, slot) pairs in row order, and the thread that runs them.
     static constexpr int kCpuRows = 8;          // a RAM expert with this few rows in a short chunk may go to the CPU
     static constexpr int kCpuMaxRows = 1024;    // the most rows the CPU takes of a layer
-    // The split's prices (prefill::cpu_take), measured on an RTX 5090 (x8 PCIe 5) with 15 pool workers over short turns: the CPU reads
-    // about 2.67 GB/s of expert weights a worker; the main card stages and runs RAM experts at 0.85 of its link's rate.
+    // The split's prices (prefill::cpu_take): the CPU's expert-weight read rate per pool worker, and the share of its link's
+    // rate at which the main card stages and runs RAM experts.
     static constexpr double kCpuWorkerBytesPerMs = 2.67e6, kCpuMsPerRow = 0.006, kCardLinkShare = 0.85;
     double link_bytes_ = -1;   // the main card's link (NVML), read once
     prefill::CpuBusRates cpu_rates() {
@@ -1628,11 +2120,11 @@ private:
         }
         ~CpuShare() { join(); }
     };
-    float *cpu_rows_ = nullptr, *cpu_x_ = nullptr;   // pinned: the CPU's output rows, a short chunk's latent rows
-    uint8_t* cpu_act_ = nullptr;                     // the latent rows quantised for the CPU's products
+    float *cpu_rows_ = nullptr, *d_cpu_rows_ = nullptr, *cpu_x_ = nullptr;   // mapped/pinned: the CPU's output rows, a short chunk's latent rows
+    uint8_t* cpu_act_ = nullptr;                                             // the latent rows quantised for the CPU's products
     // Takes out of `used` the RAM experts of tier layer tl the CPU computes, fewest rows first, while the bus would still carry as many
     // experts as the CPU has rows, and starts them.
-    bool plan_cpu(int tl, int R, const std::vector<std::vector<int32_t>>& by, std::vector<int>& used, CpuShare& s, std::string& err) {
+    bool plan_cpu(int tl, int R, const std::vector<int32_t>& by_off, const std::vector<int32_t>& by_pairs, std::vector<int>& used, CpuShare& s, std::string& err) {
         const int K = g_.n_used, L = g_.n_latent;
         if (!tier_ || !tier_->pool() || R > kRingRows) return true;
         int bus = 0;
@@ -1642,12 +2134,24 @@ private:
         }
         if (bus == 0) return true;
         if (!cpu_rows_) {
-            if (cudaMallocHost((void**) &cpu_rows_, (size_t) kCpuMaxRows * L * 4) != cudaSuccess ||
-                cudaMallocHost((void**) &cpu_x_, (size_t) kRingRows * L * 4) != cudaSuccess ||
-                !(cpu_act_ = (uint8_t*) platform::alloc_aligned((size_t) kRingRows * kernels::cpu::kNativeActBytes, 64))) {
+            constexpr unsigned kMapped = cudaHostAllocPortable | cudaHostAllocMapped;
+            float *rows = nullptr, *d_rows = nullptr, *x = nullptr;
+            uint8_t* act = nullptr;
+            if (cudaHostAlloc((void**) &rows, (size_t) kCpuMaxRows * L * 4, kMapped) != cudaSuccess ||
+                cudaHostGetDevicePointer((void**) &d_rows, rows, 0) != cudaSuccess ||
+                cudaMallocHost((void**) &x, (size_t) kRingRows * L * 4) != cudaSuccess ||
+                !(act = (uint8_t*) platform::alloc_aligned((size_t) kRingRows * kernels::cpu::kNativeActBytes, 64))) {
+                cudaGetLastError();
+                if (rows) cudaFreeHost(rows);
+                if (x) cudaFreeHost(x);
+                if (act) platform::free_aligned(act);
                 err = "cannot allocate the CPU share's rows";
                 return false;
             }
+            cpu_rows_ = rows;
+            d_cpu_rows_ = d_rows;
+            cpu_x_ = x;
+            cpu_act_ = act;
             pinned_.push_back(cpu_rows_);
             pinned_.push_back(cpu_x_);
         }
@@ -1657,7 +2161,8 @@ private:
         for (int c = 1; c <= kCpuRows; ++c)
             for (int e : used) {
                 const core::ExpertTier::Source src = tier_->locate(tl, e);
-                if (!src.pinned || src.dev || (int) by[(size_t) e].size() != c || crow + c > kCpuMaxRows) continue;
+                const int cnt = by_off[(size_t) e + 1] - by_off[(size_t) e];
+                if (!src.pinned || src.dev || cnt != c || crow + c > kCpuMaxRows) continue;
                 cand.push_back(e);
                 cand_rows.push_back(c);
                 crow += c;
@@ -1680,8 +2185,9 @@ private:
             kernels::cpu::ExpertJobMulti j;
             j.blob = src.pinned;
             j.nt = c;
+            const int32_t off0 = by_off[(size_t) e];
             for (int i = 0; i < c; ++i) {
-                const int32_t p = by[(size_t) e][(size_t) i], t = p / K;
+                const int32_t p = by_pairs[(size_t) (off0 + i)], t = p / K;
                 if (tok_row[(size_t) t] < 0) {
                     tok_row[(size_t) t] = (int32_t) s.act_tokens.size();
                     s.act_tokens.push_back(t);
@@ -1764,9 +2270,9 @@ private:
         return away;
     }
     // A short chunk: from its routing.
-    std::vector<uint8_t> plan_away(int tl, const std::vector<std::vector<int32_t>>& by) const {
+    std::vector<uint8_t> plan_away(int tl, const std::vector<int32_t>& by_off) const {
         std::vector<int64_t> rows((size_t) g_.n_expert);
-        for (int e = 0; e < g_.n_expert; ++e) rows[(size_t) e] = (int64_t) by[(size_t) e].size();
+        for (int e = 0; e < g_.n_expert; ++e) rows[(size_t) e] = (int64_t) (by_off[(size_t) e + 1] - by_off[(size_t) e]);
         return away_of(tl, rows);
     }
     // A ringed chunk of R rows routes to every expert: the plan takes an even share of the rows each, before the routing, so the ring
@@ -1799,11 +2305,66 @@ private:
     double t_cpu_wait_ms_ = 0, t_peer_wait_ms_ = 0, t_gpu_wait_ms_ = 0;
     int64_t n_peer_rows_ = 0, n_cpu_rows_ = 0;   // a prompt's expert rows the second card and the CPU computed   // [tier layer] the experts the second card computes in this chunk (ringed)
 
-    void prefetch_engram(int64_t pos0, int R) {
+    void issue_engram_layer(size_t e) {
         const EngramInfo& en = m_.pack().engram;
         const int n_cols = en.n_cols(), W = en.row_values;
+        Prefetch& p = pf_[e];
+        p.valid.assign((size_t) pf_R_, 1.f);
+        p.at.assign((size_t) pf_R_, -1);
+        for (int t = 0; t < pf_R_; ++t)
+            if (early_of_[(size_t) t] >= 0) p.valid[(size_t) t] = early_[(size_t) early_of_[(size_t) t]].valid;
+        std::vector<uint32_t> ids(pf_own_.size() * n_cols);
+        for (size_t i = 0; i < pf_own_.size(); ++i) {
+            const int t = pf_own_[i];
+            const int64_t pos = pf_pos0_ + t;
+            const int32_t p1 = pos >= 1 ? hist_[(size_t) pos - 1] : -1, p2 = pos >= 2 ? hist_[(size_t) pos - 2] : -1;
+            engram_ids(en, (int) e, hist_[(size_t) pos], p1, p2, pos, false, ids.data() + i * n_cols, p.valid[(size_t) t]);
+            p.at[(size_t) t] = (int) i;
+        }
+        if (pf_own_.empty()) return;
+        p.raw.resize(pf_own_.size() * n_cols * W);
+        p.tk = m_.engram_reader().issue(ids.data(), ids.size(), p.raw.data());
+        p.issued = true;
+    }
+
+    void prefetch_next_chunk_engram() {
+        const EngramInfo& en = m_.pack().engram;
+        if (en.layers.empty() || next_chunk_R_ <= 0 || !next_chunk_toks_) return;
+        const int n_cols = en.n_cols(), W = en.row_values, R = next_chunk_R_;
+        const int64_t pos0 = next_chunk_pos0_;
+        const int32_t* toks = next_chunk_toks_;
+        Prefetch& p = next_pf_;
+        p = Prefetch{};
+        p.valid.assign((size_t) R, 1.f);
+        p.at.resize((size_t) R);
+        std::vector<uint32_t> ids((size_t) R * n_cols);
+        for (int t = 0; t < R; ++t) {
+            const int64_t pos = pos0 + t;
+            const int32_t p1 = t >= 1 ? toks[t - 1] : (pos >= 1 && (size_t) (pos - 1) < hist_.size() ? hist_[(size_t) pos - 1] : -1);
+            const int32_t p2 = t >= 2 ? toks[t - 2] : (pos >= 2 && (size_t) (pos - 2) < hist_.size() ? hist_[(size_t) pos - 2] : -1);
+            engram_ids(en, 0, toks[t], p1, p2, pos, false, ids.data() + (size_t) t * n_cols, p.valid[(size_t) t]);
+            p.at[(size_t) t] = t;
+        }
+        p.raw.resize((size_t) R * n_cols * W);
+        p.tk = m_.engram_reader().issue(ids.data(), ids.size(), p.raw.data());
+        p.issued = true;
+        next_pf_pos0_ = pos0;
+        next_pf_R_ = R;
+    }
+
+    void drain_next_engram() {
+        std::string ignore;
+        if (next_pf_.issued && !next_pf_.collected) m_.engram_reader().collect(next_pf_.tk, ignore);
+        next_pf_ = Prefetch{};
+        next_pf_pos0_ = 0;
+        next_pf_R_ = 0;
+    }
+
+    void prefetch_engram(int64_t pos0, int R) {
+        const EngramInfo& en = m_.pack().engram;
         early_of_.assign((size_t) R, -1);
-        std::vector<int> own;   // the rows not asked for early
+        pf_own_.clear();
+        pf_own_.reserve((size_t) R);
         for (int t = 0; t < R; ++t) {
             const int64_t pos = pos0 + t;
             const int32_t tok = hist_[(size_t) pos], p1 = pos >= 1 ? hist_[(size_t) pos - 1] : -1, p2 = pos >= 2 ? hist_[(size_t) pos - 2] : -1;
@@ -1811,28 +2372,27 @@ private:
                 const EarlyRow& er = early_[k];
                 if (er.pos == pos && er.tok == tok && er.p1 == p1 && er.p2 == p2) early_of_[(size_t) t] = (int) k;
             }
-            if (early_of_[(size_t) t] < 0) own.push_back(t);
+            if (early_of_[(size_t) t] < 0) pf_own_.push_back(t);
         }
+        pf_pos0_ = pos0;
+        pf_R_ = R;
         pf_.assign(en.layers.size(), Prefetch());
-        for (size_t e = 0; e < en.layers.size(); ++e) {
-            Prefetch& p = pf_[e];
-            std::vector<uint32_t> ids(own.size() * n_cols);
-            p.valid.assign((size_t) R, 1.f);
-            p.at.assign((size_t) R, -1);
-            for (int t = 0; t < R; ++t)
-                if (early_of_[(size_t) t] >= 0) p.valid[(size_t) t] = early_[(size_t) early_of_[(size_t) t]].valid;
-            for (size_t i = 0; i < own.size(); ++i) {
-                const int t = own[i];
-                const int64_t pos = pos0 + t;
-                const int32_t p1 = pos >= 1 ? hist_[(size_t) pos - 1] : -1, p2 = pos >= 2 ? hist_[(size_t) pos - 2] : -1;
-                engram_ids(en, (int) e, hist_[(size_t) pos], p1, p2, pos, false, ids.data() + i * n_cols, p.valid[(size_t) t]);
-                p.at[(size_t) t] = (int) i;
+        if (en.layers.empty()) return;
+        if (R > kMaxWindow) {
+            // For prompt chunks, issue only the first Engram layer (layer 1) before layer 0 so layer 0 launches on the GPU
+            // immediately; later Engram layers (11, 21, 31) are staggered after the preceding Engram layer completes.
+            if (next_pf_.issued && next_pf_pos0_ == pos0 && next_pf_R_ == R && pf_own_.size() == (size_t) R) {
+                pf_[0] = std::move(next_pf_);
+                next_pf_ = Prefetch{};
+                next_pf_pos0_ = 0;
+                next_pf_R_ = 0;
+            } else {
+                if (next_pf_.issued) drain_next_engram();
+                issue_engram_layer(0);
             }
-            if (own.empty()) continue;
-            p.raw.resize(own.size() * n_cols * W);
-            p.tk = m_.engram_reader().issue(ids.data(), ids.size(), p.raw.data());
-            p.issued = true;
+            return;
         }
+        for (size_t e = 0; e < en.layers.size(); ++e) issue_engram_layer(e);
     }
     // Waits for the reads still in flight (their buffers are ours).
     void drain_prefetch() {
@@ -1901,15 +2461,18 @@ private:
             return m_.engram_reader().collect(ticket, err);
         };
         const int n_cols = en.n_cols(), W = en.row_values;
-        static const std::vector<float> lut = [] {
-            std::vector<float> t(256);
-            for (int i = 0; i < 256; ++i) t[(size_t) i] = e4m3_to_f32((uint8_t) i);
-            return t;
-        }();
-        if (eng_ev_) cudaEventSynchronize(eng_ev_);   // the last Engram layer's copies out of these host rows have landed
+        const size_t row_bytes = (size_t) n_cols * W;
+        // Each step writes its own slice of h_eraw_ / h_evalid_, so only the first step of an Engram layer waits on the
+        // previous Engram layer's upload (which ran several layers earlier and has already landed).
+        if (off == 0 && eng_ev_) cudaEventSynchronize(eng_ev_);
         Prefetch* pf = (size_t) e < pf_.size() ? &pf_[(size_t) e] : nullptr;
         std::vector<uint8_t> own_raw;
         const uint8_t* raw = nullptr;
+        float* h_val = h_evalid_ + off;
+        const float* d_val = d_evalid_ + off;
+        uint8_t* h_dst = h_eraw_ + (size_t) off * row_bytes;
+        const uint8_t* d_dst = d_eraw_ + (size_t) off * row_bytes;
+        bool all_pf = pf != nullptr;
         if (pf) {
             if (pf->issued && !pf->collected) {
                 if (!collect(pf->tk)) return false;
@@ -1917,11 +2480,14 @@ private:
             }
             for (int t = 0; t < R; ++t) {
                 const int k = early_of_[(size_t) (off + t)];
-                if (k >= 0 && !early_[(size_t) k].collected) {
-                    if (!collect(early_[(size_t) k].tk)) return false;
-                    early_[(size_t) k].collected = true;
+                if (k >= 0) {
+                    all_pf = false;
+                    if (!early_[(size_t) k].collected) {
+                        if (!collect(early_[(size_t) k].tk)) return false;
+                        early_[(size_t) k].collected = true;
+                    }
                 }
-                h_evalid_[t] = pf->valid[(size_t) (off + t)];
+                h_val[t] = pf->valid[(size_t) (off + t)];
             }
         } else {
             std::vector<uint32_t> ids((size_t) R * n_cols);
@@ -1931,48 +2497,36 @@ private:
                 const int32_t p1 = pos >= 1 ? hist[(size_t) pos - 1] : -1, p2 = pos >= 2 ? hist[(size_t) pos - 2] : -1;
                 float valid = 1.f;
                 engram_ids(en, e, tokens[t], p1, p2, pos, false, ids.data() + (size_t) t * n_cols, valid);
-                h_evalid_[t] = valid;
+                h_val[t] = valid;
             }
-            own_raw.resize((size_t) R * n_cols * W);
+            own_raw.resize((size_t) R * row_bytes);
             ngram::PleReader& rd = m_.engram_reader();
             const ngram::PleReader::Ticket tk = rd.issue(ids.data(), ids.size(), own_raw.data());
             if (!collect(tk)) return false;
             raw = own_raw.data();
         }
-        if (lookup_host_.empty()) lookup_host_.resize((size_t) n_cols * W * en.layers.size());
-        float* nrm = lookup_host_.data() + (size_t) e * n_cols * W;
-        if (lookup_loaded_.empty()) lookup_loaded_.assign(en.layers.size(), false);
-        if (!lookup_loaded_[(size_t) e]) {
-            basalt::core::device_copy(nrm, T(l, "engram_lookup_norm.weight")->ptr, (size_t) n_cols * W * 4, cudaMemcpyDeviceToHost);
-            lookup_loaded_[(size_t) e] = true;
-        }
-        // row t's n_cols rows: from the window's own reads or from its early ones
-        const auto rows_of = [&](int t) -> const uint8_t* {
-            if (!pf) return raw + (size_t) t * n_cols * W;
-            const int k = early_of_[(size_t) (off + t)];
-            return k >= 0 ? early_[(size_t) k].raw.data() + (size_t) e * n_cols * W : pf->raw.data() + (size_t) pf->at[(size_t) (off + t)] * n_cols * W;
-        };
+        // Pack the raw E4M3 rows into pinned staging (1/4 the bytes of fp32) and run E4M3 dequant + RMSNorm on the GPU.
         const double norm_start = time_prompt ? now_ms() : 0;
-        for (int t = 0; t < R; ++t) {
-            const float valid = h_evalid_[t];
-            const uint8_t* trow = rows_of(t);
-            for (int c = 0; c < n_cols; ++c) {
-                float* row = h_erows_ + ((size_t) t * n_cols + c) * W;
-                const uint8_t* src = trow + (size_t) c * W;
-                float ss = 0.f;
-                for (int d = 0; d < W; ++d) {
-                    row[d] = lut[src[d]];
-                    ss += row[d] * row[d];
-                }
-                const float r = 1.0f / std::sqrt(ss / (float) W + 1.1920929e-07f);
-                for (int d = 0; d < W; ++d) row[d] = row[d] * r * nrm[(size_t) c * W + d] * valid;
+        if (!pf) {
+            std::memcpy(h_dst, raw, (size_t) R * row_bytes);
+        } else if (all_pf && R > 0) {
+            std::memcpy(h_dst, pf->raw.data() + (size_t) pf->at[(size_t) off] * row_bytes, (size_t) R * row_bytes);
+        } else {
+            for (int t = 0; t < R; ++t) {
+                const int k = early_of_[(size_t) (off + t)];
+                const uint8_t* src = k >= 0 ? early_[(size_t) k].raw.data() + (size_t) e * row_bytes
+                                            : pf->raw.data() + (size_t) pf->at[(size_t) (off + t)] * row_bytes;
+                std::memcpy(h_dst + (size_t) t * row_bytes, src, row_bytes);
             }
         }
         if (time_prompt) t_eng_norm_ms_ += now_ms() - norm_start;
-        put_f32(erows_, h_erows_, (int64_t) R * n_cols * W);
-        put_f32(evalid_, h_evalid_, R);
+        const size_t copy_bytes = (size_t) R * row_bytes;
+        if (copy_bytes % 4 == 0) put_f32((float*) eraw_, (const float*) h_dst, (const float*) d_dst, (int64_t) (copy_bytes / 4));
+        else cudaMemcpyAsync(eraw_, h_dst, copy_bytes, cudaMemcpyHostToDevice, stream_);
+        put_f32(evalid_, h_val, d_val, R);
         if (!eng_ev_) cudaEventCreateWithFlags(&eng_ev_, cudaEventDisableTiming);
         cudaEventRecord(eng_ev_, stream_);
+        engram_norm_e4m3(eraw_, F(l, "engram_lookup_norm.weight"), evalid_, R, n_cols, W, erows_, stream_);
         gemm(T(l, "engram_kv.weight"), erows_, ekv_, n_cols * W, 5 * g_.n_embd, R);
         EngramArgs a;
         a.n_embd = g_.n_embd;
@@ -2009,8 +2563,9 @@ private:
         Hy4Model::SharedTier& shared = m_.shared_tier();
         constexpr unsigned kMapped = cudaHostAllocPortable | cudaHostAllocMapped;
         if (!shared.tier) {
-            if (cudaHostAlloc((void**) &shared.h_x, (size_t) kMaxWindow * g_.n_latent * 4, kMapped) != cudaSuccess ||
-                cudaHostAlloc((void**) &shared.h_rows, (size_t) kLookupK * g_.n_latent * 4, kMapped) != cudaSuccess) {
+            if ((!shared.h_x && cudaHostAlloc((void**) &shared.h_x, (size_t) kMaxWindow * g_.n_latent * 4, kMapped) != cudaSuccess) ||
+                (!shared.h_rows && cudaHostAlloc((void**) &shared.h_rows, (size_t) kLookupK * g_.n_latent * 4, kMapped) != cudaSuccess)) {
+                cudaGetLastError();
                 err = "cannot allocate the pinned expert staging";
                 return false;
             }
@@ -2086,7 +2641,11 @@ private:
             ra.held = lossy_->held_tabs(l - g_.n_dense);
             ra.prior = lossy_->route_prior();
         }
-        bk::router(xn_, F(l, "ffn_gate_inp.weight"), F(l, "exp_probs_b.bias"), R, ra, rlog_, ids_, rw_, stream_);
+        const DevTensor* gate = T(l, "ffn_gate_inp.weight");
+        if (gate->type == 30)
+            bk::router_bf16(xn_, (const uint16_t*) gate->ptr, F(l, "exp_probs_b.bias"), R, ra, rlog_, ids_, rw_, stream_);
+        else
+            bk::router(xn_, (const float*) gate->ptr, F(l, "exp_probs_b.bias"), R, ra, rlog_, ids_, rw_, stream_);
         if (lossy && lossy_->route_tail_skip() > 0)   // each group of rows the tier places together
             for (int g0 = 0; g0 < R; g0 += kMaxWindow)
                 bk::route_tail_skip(ids_ + (size_t) g0 * K, rw_ + (size_t) g0 * K, ra.held, std::min(kMaxWindow, R - g0) * K, K,
@@ -2095,8 +2654,18 @@ private:
         gemm_n(T(l, "ffn_routed_down.weight"), xlat_, L, R);
         if (!prompt) publish(0, std::min(kMaxWindow, R));
         float *sg = gu_, *su = gu_ + (size_t) R * g_.n_ff_exp;
-        gemm_n(T(l, "ffn_gate_shexp.weight"), sg, g_.n_ff_exp, R);
-        gemm_n(T(l, "ffn_up_shexp.weight"), su, g_.n_ff_exp, R);
+        const DevTensor* wsg = T(l, "ffn_gate_shexp.weight");
+        const DevTensor* wsu = T(l, "ffn_up_shexp.weight");
+        if (R <= kMaxWindow && E == 3072 && wsg->type == 8 && wsu->type == 8) {
+            const Q8xMat mats[2] = {
+                {wsg->ptr, xq_n_, sg, g_.n_ff_exp},
+                {wsu->ptr, xq_n_, su, g_.n_ff_exp},
+            };
+            q8x_mmvq(mats, 2, E, R, stream_);
+        } else {
+            gemm_n(wsg, sg, g_.n_ff_exp, R);
+            gemm_n(wsu, su, g_.n_ff_exp, R);
+        }
         bk::swiglu_scaled(sg, su, nullptr, nullptr, h_, R, g_.n_ff_exp, g_.n_ff_exp, stream_);
         gemm(T(l, "ffn_down_shexp.weight"), h_, sh_, g_.n_ff_exp, E, R);
     }
@@ -2117,11 +2686,17 @@ private:
         if (set.empty()) set.assign((size_t) kMaxWindow * g_.n_layers * 3, nullptr);
         cudaGraphExec_t& ex = set[((size_t) (R - 1) * g_.n_layers + l) * 3 + part];
         if (!ex) {
+            // instantiating can wait for the card, and a group whose rows only this thread delivers (experts read from the
+            // file) leaves the card waiting for its word: deliver it first
+            if (pend_.on && pend_.reading && !join_moe(err)) return false;
             if (cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed) != cudaSuccess) {
                 err = "cannot begin a graph capture";
                 return false;
             }
-            body();
+            {
+                bk::PdlScope pdl(true, /*first_plain=*/true);
+                body();
+            }
             cudaGraph_t g = nullptr;
             const cudaError_t ce = cudaStreamEndCapture(stream_, &g);
             const cudaError_t ci = ce == cudaSuccess ? cudaGraphInstantiateWithFlags(&ex, g, 0) : ce;
@@ -2258,63 +2833,91 @@ private:
         if (loaded_.insert({el.gu_type, 2 * F}).second) mmq::load(el.gu_type, 2 * F);
         if (loaded_.insert({el.d_type, L}).second) mmq::load(el.d_type, L);
         cudaStream_t st = stream_;
-        std::vector<int32_t> hid((size_t) R * K);
+        const size_t n_pairs = (size_t) R * K;
+        hid_.resize(n_pairs);
         const double t0 = now_ms();
         cudaStreamSynchronize(st);
         stage_at_ = 0;   // the stream has drained: what was staged is read
-        basalt::core::device_copy(hid.data(), ids_, hid.size() * 4, cudaMemcpyDeviceToHost);
+        basalt::core::device_copy(hid_.data(), ids_, n_pairs * 4, cudaMemcpyDeviceToHost);
         const double t1 = now_ms();
         t_pre_ms_ += t1 - t0;
-        std::vector<std::vector<int32_t>> by((size_t) g_.n_expert);   // pair = t * K + slot
-        for (int p = 0; p < R * K; ++p) {
-            if (hid[(size_t) p] < 0 || hid[(size_t) p] >= g_.n_expert) {
-                err = "the router returned expert " + std::to_string(hid[(size_t) p]);
+        const int NE = g_.n_expert;
+        by_off_.assign((size_t) NE + 1, 0);
+        for (size_t p = 0; p < n_pairs; ++p) {
+            const int32_t e = hid_[p];
+            if (e < 0 || e >= NE) {
+                err = "the router returned expert " + std::to_string(e);
                 return false;
             }
-            by[(size_t) hid[(size_t) p]].push_back(p);
+            ++by_off_[(size_t) e + 1];
         }
+        for (int e = 0; e < NE; ++e) by_off_[(size_t) e + 1] += by_off_[(size_t) e];
+        by_cur_ = by_off_;
+        by_pairs_.resize(n_pairs);
+        for (size_t p = 0; p < n_pairs; ++p) by_pairs_[(size_t) by_cur_[(size_t) hid_[p]]++] = (int32_t) p;
+        auto by_count = [&](int e) -> int64_t { return (int64_t) (by_off_[(size_t) e + 1] - by_off_[(size_t) e]); };
         bool ringed = ring_ && R >= kRingRows && tier_ && ring_ready(tl, R);
         // the second card's experts: in a ringed chunk the ones planned with the ring copy (their staging may have started), else
         // the ones its link prices lower for this routing
         prefill::PeerShare* share = tier_ ? tier_->share_for(tl) : nullptr;
         std::vector<uint8_t> away;
         if (share && ringed && (size_t) tl < away_.size()) away = away_[(size_t) tl];
-        else if (share) away = plan_away(tl, by);
+        else if (share) away = plan_away(tl, by_off_);
         std::vector<int> used, peer;
-        for (int e = 0; e < g_.n_expert; ++e) {
+        used.reserve((size_t) NE);
+        peer.reserve((size_t) NE);
+        for (int e = 0; e < NE; ++e) {
+            const bool any = by_count(e) > 0;
             if (!away.empty() && away[(size_t) e]) {
-                if (ringed || !by[(size_t) e].empty()) peer.push_back(e);
-            } else if (!by[(size_t) e].empty()) {
+                if (ringed || any) peer.push_back(e);
+            } else if (any) {
                 used.push_back(e);
             }
         }
         const double t2 = now_ms();
         t_build_ms_ += t2 - t1;
-        std::vector<int32_t> map_h((size_t) R * K);
+        map_h_.resize(n_pairs);
         int64_t pos = 0;
         // a short chunk: the CPU takes RAM experts with few rows (DeepSeek's prefill_ffn rule), their rows after the second card's
         CpuShare cpu;
-        if (!ringed && !plan_cpu(tl, R, by, used, cpu, err)) return false;
+        if (!ringed && !plan_cpu(tl, R, by_off_, by_pairs_, used, cpu, err)) return false;
         if (!cpu.jobs.empty()) {
             int64_t at = 0;
-            for (int e : used) at += (int64_t) by[(size_t) e].size();
-            for (int e : peer) at += (int64_t) by[(size_t) e].size();
+            for (int e : used) at += by_count(e);
+            for (int e : peer) at += by_count(e);
             cpu.at = at;
-            for (size_t i = 0; i < cpu.pair.size(); ++i) map_h[(size_t) cpu.pair[i]] = (int32_t) (at + (int64_t) i);
+            for (size_t i = 0; i < cpu.pair.size(); ++i) map_h_[(size_t) cpu.pair[i]] = (int32_t) (at + (int64_t) i);
             n_cpu_rows_ += (int64_t) cpu.pair.size();
         }
+        bool peer_running = false;
+        struct PeerGuard {
+            prefill::PeerShare* share;
+            bool& running;
+            cudaStream_t st;
+            ~PeerGuard() {
+                if (running && share) {
+                    std::string ignore;
+                    share->join(st, ignore);
+                    running = false;
+                }
+            }
+        } peer_guard{share, peer_running, st};
         if (!peer.empty()) {   // its rows after the main card's
             int64_t at = 0;
-            for (int e : used) at += (int64_t) by[(size_t) e].size();
+            for (int e : used) at += by_count(e);
             std::vector<std::vector<int32_t>> tok(peer.size());
             std::vector<prefill::PeerShare::Expert> ex;
+            ex.reserve(peer.size());
             int64_t end = at;
             for (size_t i = 0; i < peer.size(); ++i) {
                 const int e = peer[i];
                 const core::ExpertTier::Source src = tier_->locate(tl, e);
-                for (int32_t p : by[(size_t) e]) {
+                const int32_t i0 = by_off_[(size_t) e], i1 = by_off_[(size_t) e + 1];
+                tok[i].reserve((size_t) (i1 - i0));
+                for (int32_t idx = i0; idx < i1; ++idx) {
+                    const int32_t p = by_pairs_[(size_t) idx];
                     tok[i].push_back(p / K);
-                    map_h[(size_t) p] = (int32_t) end++;
+                    map_h_[(size_t) p] = (int32_t) end++;
                 }
                 prefill::PeerShare::Expert x1;
                 x1.blob = src.peer ? src.peer : src.pinned;
@@ -2324,6 +2927,7 @@ private:
                 ex.push_back(x1);
             }
             if (!share->run(share_layer(tl), xlat_, R, ex, pair_rows_ + (size_t) at * L, st, err)) return false;
+            peer_running = true;
             n_peer_rows_ += end - at;
         }
         if (ringed && tl + 1 < g_.n_layers - g_.n_dense && ring_layer_[(tl + 1) & 1] == tl + 1) stage_away(tl + 1);
@@ -2373,41 +2977,55 @@ private:
         if (ringed) {
             const int slot = tl & 1;
             cudaStreamWaitEvent(st, ring_copied_[slot], 0);
-            const uint8_t* base = ring_ + (size_t) slot * g_.n_expert * stride_;
-            for (size_t b0 = 0; b0 < used.size();) {
-                const int e0 = used[b0];
+            const uint8_t* base = ring_ + (size_t) slot * (size_t) ring_cap_ * stride_;
+            const std::vector<int32_t>& rpos = ring_pos_[slot];
+            std::vector<int> in_ring, rest;
+            in_ring.reserve(used.size());
+            for (int e : used) {
+                if ((size_t) e < rpos.size() && rpos[(size_t) e] >= 0) in_ring.push_back(e);
+                else rest.push_back(e);
+            }
+            for (size_t b0 = 0; b0 < in_ring.size();) {
+                const int p0 = rpos[(size_t) in_ring[b0]];
                 size_t b1 = b0;
                 int64_t rows = 0, max_rows = 0;
-                while (b1 < used.size() && used[b1] < e0 + kStageExperts) {
-                    const int64_t c = (int64_t) by[(size_t) used[b1]].size();
+                while (b1 < in_ring.size() && rpos[(size_t) in_ring[b1]] < p0 + kStageExperts) {
+                    const int64_t c = by_count(in_ring[b1]);
                     if (b1 > b0 && rows + c > kLaunchRows) break;
                     rows += c;
                     max_rows = std::max(max_rows, c);
                     ++b1;
                 }
-                const int nb = used[b1 - 1] - e0 + 1;
-                std::vector<int32_t> tok, bounds{0};
-                for (int e = e0; e < e0 + nb; ++e) {
-                    if (!away.empty() && away[(size_t) e]) {   // the second card's: no rows here
-                        bounds.push_back((int32_t) tok.size());
-                        continue;
+                const int nb = rpos[(size_t) in_ring[b1 - 1]] - p0 + 1;
+                tok_buf_.clear();
+                bounds_buf_.clear();
+                bounds_buf_.push_back(0);
+                size_t cur = b0;
+                for (int q = 0; q < nb; ++q) {
+                    if (cur < b1 && rpos[(size_t) in_ring[cur]] == p0 + q) {
+                        const int e = in_ring[cur];
+                        const int32_t i0 = by_off_[(size_t) e], i1 = by_off_[(size_t) e + 1];
+                        for (int32_t idx = i0; idx < i1; ++idx) {
+                            const int32_t p = by_pairs_[(size_t) idx];
+                            map_h_[(size_t) p] = (int32_t) (pos + (int64_t) tok_buf_.size());
+                            tok_buf_.push_back(p / K);
+                        }
+                        ++cur;
                     }
-                    for (int32_t p : by[(size_t) e]) {
-                        map_h[(size_t) p] = (int32_t) (pos + (int64_t) tok.size());
-                        tok.push_back(p / K);
-                    }
-                    bounds.push_back((int32_t) tok.size());
+                    bounds_buf_.push_back((int32_t) tok_buf_.size());
                 }
-                launch(stage_[launch_++ & 1], base + (size_t) e0 * stride_, nb, rows, max_rows, tok, bounds);
+                launch(stage_[launch_++ & 1], base + (size_t) p0 * stride_, nb, rows, max_rows, tok_buf_, bounds_buf_);
                 b0 = b1;
             }
             cudaEventRecord(ring_done_[slot], st);
-        } else
+            used = std::move(rest);
+        }
+        if (!used.empty() && ring_) ring_wait_idle();   // ensure the ring worker is not touching copy_ concurrently
         for (size_t b0 = 0; b0 < used.size();) {
             int nb = 0;
             int64_t rows = 0, max_rows = 0;
             while (b0 + (size_t) nb < used.size() && nb < kStageExperts) {
-                const int64_t c = (int64_t) by[(size_t) used[b0 + (size_t) nb]].size();
+                const int64_t c = by_count(used[b0 + (size_t) nb]);
                 if (nb > 0 && rows + c > kLaunchRows) break;
                 rows += c;
                 max_rows = std::max(max_rows, c);
@@ -2415,6 +3033,7 @@ private:
             }
             Stage& B = stage_[launch_++ & 1];
             cudaStreamWaitEvent(copy_, B.done, 0);   // the device buffers of the launch before last are free
+            std::vector<std::pair<int, uint8_t*>> file;   // only the pack holds them
             for (int q = 0; q < nb; ++q) {
                 const int e = used[b0 + (size_t) q];
                 uint8_t* dst = B.blobs + stride_ * (size_t) q;
@@ -2430,39 +3049,46 @@ private:
                     core::PeerExperts* pe = tier_->peer_for(tl);
                     cudaMemcpyPeerAsync(dst, m_.device(), src.peer, pe->device(), el.blob_bytes, copy_);
                 } else {
-                    err = "expert " + std::to_string(e) + " of layer " + std::to_string(l) + " is not in RAM (a pack larger than RAM is not run yet)";
-                    return false;
+                    file.emplace_back(e, dst);
                 }
             }
+            if (!file.empty() && !copy_from_file(tl, file, copy_, err)) return false;
             cudaEventRecord(B.copied, copy_);
-            std::vector<int32_t> tok, bounds{0};
+            tok_buf_.clear();
+            bounds_buf_.clear();
+            bounds_buf_.push_back(0);
             for (int q = 0; q < nb; ++q) {
-                for (int32_t p : by[(size_t) used[b0 + (size_t) q]]) {
-                    map_h[(size_t) p] = (int32_t) (pos + (int64_t) tok.size());
-                    tok.push_back(p / K);
+                const int e = used[b0 + (size_t) q];
+                const int32_t i0 = by_off_[(size_t) e], i1 = by_off_[(size_t) e + 1];
+                for (int32_t idx = i0; idx < i1; ++idx) {
+                    const int32_t p = by_pairs_[(size_t) idx];
+                    map_h_[(size_t) p] = (int32_t) (pos + (int64_t) tok_buf_.size());
+                    tok_buf_.push_back(p / K);
                 }
-                bounds.push_back((int32_t) tok.size());
+                bounds_buf_.push_back((int32_t) tok_buf_.size());
             }
             cudaStreamWaitEvent(st, B.copied, 0);
-            launch(B, B.blobs, nb, rows, max_rows, tok, bounds);
+            launch(B, B.blobs, nb, rows, max_rows, tok_buf_, bounds_buf_);
             b0 += (size_t) nb;
         }
         const double t3 = now_ms();
         t_issue_ms_ += t3 - t2;
         const double tw0 = now_ms();
-        if (!peer.empty() && !share->join(st, err)) return false;
+        if (peer_running) {
+            peer_running = false;
+            if (!share->join(st, err)) return false;
+        }
         const double tw1 = now_ms();
         t_peer_wait_ms_ += tw1 - tw0;
         if (!cpu.jobs.empty()) {
             cpu.join();
             t_cpu_wait_ms_ += now_ms() - tw1;
-            put_f32(pair_rows_ + (size_t) cpu.at * L, cpu_rows_, (int64_t) cpu.pair.size() * L);
+            put_f32(pair_rows_ + (size_t) cpu.at * L, cpu_rows_, d_cpu_rows_, (int64_t) cpu.pair.size() * L);
         }
-        put_i32(pair_map_, map_h.data(), (size_t) R * K);
+        // put_i32 copies map_h_ synchronously into mapped stage_h_ (and auto-drains only if stage_h_ wraps),
+        // so no stream sync is needed here — moe_tail and layer l+1 can queue immediately onto st.
+        put_i32(pair_map_, map_h_.data(), n_pairs);
         weighted_sum_tokens(pair_rows_, pair_map_, rw_, R, K, L, lat_out_, st);
-        const double tg = now_ms();
-        cudaStreamSynchronize(st);   // the host's map is read until the copy lands
-        t_gpu_wait_ms_ += now_ms() - tg;
         t_moe_ms_ += now_ms() - t1;
         return true;
     }
@@ -2480,6 +3106,11 @@ private:
     // The published ids have landed (the stream goes on meanwhile); a launch that failed never writes them.
     bool await_ids(std::string& err) {
         const volatile uint32_t* seq = h_words_;
+        if (*seq == seq_want_) {
+            std::atomic_thread_fence(std::memory_order_acquire);
+            return true;
+        }
+        (void) cudaStreamQuery(stream_);   // flush the driver queue before spinning
         for (int s = 0; s < (1 << 22); ++s) {
             if (*seq == seq_want_) {
                 std::atomic_thread_fence(std::memory_order_acquire);
@@ -2501,10 +3132,16 @@ private:
     static constexpr uint64_t kReadAheadBytes = 56ull << 20;
     void read_ahead(int l, uint32_t word, cudaStream_t st) {
         if (ra_.empty()) {   // every layer's ranges, once
+            // Cap read-ahead to 7/12 of the card's L2 cache
+            // so the tail of the prefetch does not evict its own head or active KV/expert lines.
+            int l2 = 0;
+            uint64_t cap = kReadAheadBytes;
+            if (cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, m_.device()) == cudaSuccess && l2 > 0)
+                cap = std::min<uint64_t>(kReadAheadBytes, ((uint64_t) l2 * 7 / 12) & ~15ull);
             ra_.resize((size_t) g_.n_layers);
             for (int k = 0; k < g_.n_layers; ++k) {
                 L2Ranges& r = ra_[(size_t) k];
-                uint64_t left = kReadAheadBytes;
+                uint64_t left = cap;
                 int n = 0;
                 const auto add = [&](const DevTensor* t) {
                     if (t == nullptr || n == kL2Ranges || ((uintptr_t) t->ptr & 15) != 0) return;
@@ -2540,6 +3177,9 @@ private:
         pd = Pending{};
         pd.on = true;
         pd.tl = tl;
+        // Submit pending promotions before arming the peer's wait kernel, so a
+        // peer copy is not submitted behind a GPU wait for this layer's plan.
+        tier_->pump(tl, 2 + G);
         // the second card's share goes out while the head runs: its kernels wait on the card for the plan
         core::PeerExperts* peer = tier_->peer_for(tl);
         if (peer) {
@@ -2548,7 +3188,6 @@ private:
             if (!peer->arm(limited, h_x_, G, K, core::policy::peer_groups(G), err)) return false;
             pd.peer = peer;
         }
-        tier_->pump(tl, 2 + G);   // what this layer's head leaves the bus of the promotions queued before it
         if (!await_ids(err)) return false;
         int32_t uniq[kLookupK];
         int uidx[kLookupK], nu = 0;
@@ -2652,6 +3291,7 @@ private:
                 jwork_ = true;
                 jdone_.store(false, std::memory_order_relaxed);
             }
+            pd.joiner = true;
             jcv_.notify_one();
         }
         return true;
@@ -2677,9 +3317,10 @@ private:
     // never waits for good.
     bool join_moe(std::string& err) {
         if (!pend_.on) return true;
-        if (use_joiner_ && pend_.word && !pend_.reading && joiner_.joinable()) {   // handed to the joiner: its result
+        if (pend_.joiner) {   // handed to the joiner: its result
             while (!jdone_.load(std::memory_order_acquire)) platform::cpu_relax();
             pend_.on = false;
+            pend_.joiner = false;
             if (!jok_ && err.empty()) err = jerr_;
             return jok_;
         }
@@ -2761,16 +3402,21 @@ private:
                 err = "no embedding row";
                 return false;
             }
-        put_f32(e_, h_e_, (int64_t) R * E);
+        put_f32(e_, h_e_, d_e_, (int64_t) R * E);
         if (graphs_) {   // the window's first position, for the graphs' row spans (sliding-window layers)
             *pos_h_ = (int32_t) pos0;
             cudaMemcpyAsync(pos_d_, pos_h_, 4, cudaMemcpyHostToDevice, stream_);
         }
         fill_streams(e_, E, R, X_, stream_);
         if (!m_.diag_dump().empty()) dump("hc_init", X_, (int64_t) R * 4 * E);
-        ring_join();
+        ring_wait_idle();
         ring_layer_[0] = ring_layer_[1] = -1;
+        const bool prefill = big_.rows != 0;
         for (int l = 0; l < g_.n_layers; ++l) {
+            if (prefill) {
+                core::progress_at("hy4flash prefill: layer", l, pos0);
+                core::progress_beat();
+            }
             ring_ahead(l, R);
             if (!engram(l, pos0, R, tokens, err)) return false;
             if (diag(l) && !g_.swa.empty() && l >= 1) dump("engram_out-" + std::to_string(l), X_, (int64_t) R * 4 * E);
@@ -2798,6 +3444,8 @@ private:
             bk::hc_post(mlp2_, X_, coef_, bk::kHcCoef, R, E, Xn_, stream_);
             std::swap(X_, Xn_);
             if (!m_.diag_dump().empty()) dump("l_out-" + std::to_string(l), X_, (int64_t) R * 4 * E);
+            if (prefill_live_ && *prefill_live_ && l + 1 < g_.n_layers)
+                (*prefill_live_)(prefill_t0_ + (int) ((int64_t) prefill_n_ * (l + 1) / g_.n_layers));
         }
         if (!join_moe(err)) return false;
         if (tier_) tier_->pump(-1, core::ExpertTier::kAllPieces);
@@ -2832,26 +3480,20 @@ private:
     // tried again, then lends all its slots and takes back what is left once the caches have grown (as DeepSeek's caches do).
     bool grow_failed_ = false;   // the last ensure_positions found no room (a refusal: nothing was run past `backed_`)
     // the exact remaining device bytes the sparse layers' caches will map to reach `target` positions
-    // (ElasticArray::ensure grows each array in steps of 4 granules = 8 MiB on 2 MiB VMM pages)
     uint64_t grow_bytes(int64_t target) const {
-        constexpr uint64_t kStep = 8ull << 20;
-        auto need = [&](const std::unique_ptr<core::ElasticArray>& a, uint64_t bytes) -> uint64_t {
-            if (!a || bytes <= a->backed()) return 0;
-            const uint64_t want = std::min(a->capacity(), (bytes + kStep - 1) / kStep * kStep);
-            return want > a->backed() ? want - a->backed() : 0;
-        };
         uint64_t total = 0;
         for (int l = 0; l < g_.n_layers; ++l) {
             if (g_.swa[(size_t) l]) continue;
-            total += need(ea_[(size_t) l], (uint64_t) target * sparse_row_bytes());
-            total += need(pea_[(size_t) l], (uint64_t) (target / g_.idx_pool + 1) * g_.idx_dim * 2);
+            if (ea_[(size_t) l]) total += ea_[(size_t) l]->growth((uint64_t) target * sparse_row_bytes());
+            if (pea_[(size_t) l]) total += pea_[(size_t) l]->growth((uint64_t) (target / g_.idx_pool + 1) * g_.idx_dim * 2);
         }
         return total;
     }
     bool ensure_positions(int64_t positions, std::string& err) {
         grow_failed_ = false;
         if (positions <= backed_) return true;
-        const int64_t target = std::min<int64_t>(m_.context(), (positions + kGrowPositions - 1) / kGrowPositions * kGrowPositions);
+        const int64_t target = positions <= kv_base() ? kv_base()
+            : std::min<int64_t>(m_.context(), (positions + kGrowPositions - 1) / kGrowPositions * kGrowPositions);
         const uint64_t keep = tier_ ? tier_->free_floor() : 256ull << 20;
         bool lent = false, lent_all = false;
         for (int attempt = 0; attempt < 4; ++attempt) {
@@ -2987,11 +3629,28 @@ private:
         if (history_len_ > 0) {   // the penalties' history of each row of the window
             const size_t n = (size_t) kMaxWindow * history_len_;
             if (d_hist_len_ < n) {
-                if (d_hist_) cudaFree(d_hist_);
-                if (cudaMalloc((void**) &d_hist_, n * 4) != cudaSuccess) { cudaGetLastError(); err = "out of device memory for the sampling history"; return false; }
+                if (d_hist_) {
+                    cudaStreamSynchronize(st);
+                    cudaFree(d_hist_);
+                    d_hist_ = nullptr;
+                    d_hist_len_ = 0;
+                }
+                int* next = nullptr;
+                if (cudaMalloc((void**) &next, n * 4) != cudaSuccess) {
+                    cudaGetLastError();
+                    err = "out of device memory for the sampling history";
+                    return false;
+                }
+                d_hist_ = next;
                 d_hist_len_ = n;
             }
             cudaMemcpyAsync(d_hist_, r.history + (size_t) t0 * (size_t) history_len_, (size_t) rows * history_len_ * 4, cudaMemcpyHostToDevice, st);
+        }
+        if (!sp.greedy && sp.temperature > 0.f &&
+            bk::sampler_list_len(sp.top_k, g_.n_vocab) > bk::kSamplerNarrowMax &&
+            !bk::sampler_wide_reserve(g_.n_vocab, st)) {
+            err = "out of device memory for the sampler";
+            return false;
         }
         sampling_ = sp;
         bk::sample_tokens(logits_, rows, (int) g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sp, pick_, st);
@@ -3042,7 +3701,12 @@ private:
     void* xq_n_ = nullptr;   // quant_n
     void *q8_ = nullptr, *ex_xq_ = nullptr, *ex_scr_ = nullptr, *ex_plan_ = nullptr, *ex_plan2_ = nullptr;
     float* ex_rows_ = nullptr;
-    float *h_x_ = nullptr, *d_x_ = nullptr, *h_rows_ = nullptr, *d_rows_ = nullptr, *h_e_ = nullptr, *h_erows_ = nullptr, *h_evalid_ = nullptr;
+    float *h_x_ = nullptr, *d_x_ = nullptr, *h_rows_ = nullptr, *d_rows_ = nullptr, *h_e_ = nullptr, *h_evalid_ = nullptr;
+    float *d_e_ = nullptr, *d_evalid_ = nullptr;
+    uint8_t *eraw_ = nullptr, *h_eraw_ = nullptr, *d_eraw_ = nullptr;
+    const std::function<void(int)>* prefill_live_ = nullptr;
+    int prefill_t0_ = 0, prefill_n_ = 0;
+    std::vector<int32_t> hid_, by_off_, by_cur_, by_pairs_, map_h_, tok_buf_, bounds_buf_;
     const float** rowptr_d_ = nullptr;
     const float** h_rowptr_ = nullptr;
     WindowPlan* h_plan_ = nullptr;
@@ -3068,7 +3732,7 @@ private:
     std::string jerr_;
     // the group whose CPU and second-card share is still running (join_moe ends it)
     struct Pending {
-        bool on = false, cpu = false, reading = false, peer_raised = false;
+        bool on = false, cpu = false, reading = false, peer_raised = false, joiner = false;
         int tl = 0;
         uint32_t word = 0;
         core::PeerExperts* peer = nullptr;
@@ -3076,12 +3740,13 @@ private:
         core::ExpertTier::Use use[kLookupK];
     } pend_;
     std::shared_ptr<core::ExpertTier> tier_;
-    std::vector<float> lookup_host_;
-    std::vector<bool> lookup_loaded_;
     std::vector<uint8_t*> cache_;   // a sparse layer's rows in the --kv format, a window layer's fp16
     std::vector<float*> ival_, igate_;
     std::vector<uint16_t*> ipool_;   // fp16 pooled keys
     DflyHook dfly_;   // DFLY HOOK
+    bool secondary_ = false;
+    bool active_state_ = false;
+    std::vector<void*> ring_allocs_;
     std::vector<std::unique_ptr<core::ElasticArray>> ea_, pea_;
     int64_t backed_ = 0;   // positions the sparse layers' caches are backed for
     std::vector<int32_t> hist_, picks_;
@@ -3111,9 +3776,9 @@ private:
 
 }  // namespace
 
-std::unique_ptr<model::ModelSession> make_session(Hy4Model& model, std::string& err) {
+std::unique_ptr<model::ModelSession> make_session(Hy4Model& model, std::string& err, bool secondary) {
     auto s = std::make_unique<Session>(model);
-    if (!s->init(err)) return nullptr;
+    if (!s->init(err, secondary)) return nullptr;
     return s;
 }
 

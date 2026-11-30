@@ -5,7 +5,7 @@ supports next to the others: [models](index.md). Rounding and quality: [precisio
 
 ## Pack
 
-The default download is `Inkling-2-Mini-NVFP4-MX8.basalt` (19.6 GB, needs 0.5.6 or later, SHA-256
+The default download is `Inkling-2-Mini-NVFP4-MX8.basalt` (19.6 GB, SHA-256
 `28ec70723feaa037942a02f55b9d5e898276f3e62a3b1fa083745f932a041b99`), built from the official release with its vision encoder
 and DSpark drafter:
 
@@ -16,9 +16,9 @@ and DSpark drafter:
   loop's small tensors F32; loop controllers BF16.
 - Vision encoder and projector (BF16, 0.6 GB) and the DSpark drafter (BF16, 0.6 GB), whole.
 
-`Inkling-2-Mini-NVFP4-DQ8.basalt` (19.7 GB), the 0.5.5 pack, stores layers 20 to 23 as Q8_0 of the release's MXFP8 values,
+`Inkling-2-Mini-NVFP4-DQ8.basalt` (19.7 GB) stores layers 20 to 23 as Q8_0 of the release's MXFP8 values,
 everything else as above. The MX8 pack reads a prompt about 5% faster on the card, with the release's native bits on
-block-scaled MXFP8 tensor cores, at level quality ([precision](../precision/inkling2.md#against-the-reference)). Both load.
+block-scaled MXFP8 tensor cores, at level quality ([precision](../precision/inkling2.md#against-the-reference)). Either loads.
 
 Build it from the release directory: `tools/convert/convert.py --checkpoint DIR` reads both safetensors files, the quant config,
 the tokenizer and the template, and writes the MX8 form.
@@ -45,19 +45,20 @@ the text model.
   embedding (0.86 GiB) stays in page-locked RAM and the card gathers its rows. Two cards: [peer or split](#two-cards).
 - **Context:** `--max-context` from 1,024 to 1,048,576, default 8,192.
 - **Per position:** the 8 full-attention visits keep every position, 32 KiB with `--kv fp16`, 18 KiB with `--kv int8`, 16 KiB
-  with `--kv fp8`, plus the drafter's full layer (fp16 in every mode); the window layers' rings do not grow.
+  with `--kv fp8`, or 10 KiB with `--kv nvfp4` (E2M1 codes with an E4M3 scale per 16 channels, keys and queries turned by a
+  normalized 128-point Hadamard transform; the 40 fixed-size sliding-window rings stay FP8 at 84.5 MiB total), plus the drafter's
+  full layer (4 KiB fp16, 2.06 KiB int8 with `--kv int8`); the window layers' rings do not grow.
 - **Experts in RAM when the context needs the room:** when the asked context does not fit beside every expert, the least
   routed experts (by the shipped profile `data/profiles/inkling2-24x128.prof`) are planned into page-locked RAM, just enough,
   and decode computes them on the CPU. After routing, a visit with RAM experts publishes its choices and the input rows
   those experts need to mapped memory, then rings the CPU coordinator. The CPU pool (`--pool-workers`) runs those pairs
   while the card runs the rest. The card takes the CPU's rows only when the completion ticket matches the visit. Visits
   with no RAM pairs skip the hand-off, and the watchdog can release a stalled wait. The
-  full visits' caches and the drafter's full layer then back their first 32,768 positions and grow as prompts need them, and
+  full visits' caches and the drafter's full layer back their positions from the card's KV pool as prompts need them, and
   the experts planned into RAM are copied back to the card while the caches leave room. A conversation that starts over, or
   resumes needing at most half the positions the caches back (a compacted one, or another on a shared prefix), trims them
   to what its prompt needs and copies experts back into the memory freed; a conversation's own turns never trim. A short chat at
-  `--max-context 1048576 --kv fp8` keeps every expert on the card. On a smaller card the spill is static: the caches are whole
-  from the start and the RAM experts are copied back while the card has room. Either way the copies leave the card's spare
+  `--max-context 1048576 --kv fp8` keeps every expert on the card. The copies leave the card's spare
   free: 1 GiB at the start and 512 MiB after a cache grow, or `--vram-reserve-mib N` for both (at least 128, 256 where the
   driver pages GPU memory); with the flag they also leave 256 MiB for what loads after them (kernels at their first launch,
   the windows' graphs). The flag is a load-time promise, not just a runtime floor: the load sizes the sessions and the
@@ -81,9 +82,9 @@ the text model.
   windows keep (rejected drafts do not count), decayed over 320 kept rows, discounted by the visits of the expert's layer: a
   visit waits for its RAM experts only while the CPU's share outlasts the card's, so a looped layer's counts are divided by
   its three visits to the power 0.75. The least looked up give way first when the caches
-  grow. With one session and an elastic spill, at a request's start and every 256 decode positions after it, up to 64 copies
+  grow. With one session and a spill, at a request's start and every 256 decode positions after it, up to 64 copies
   move to clearly hotter RAM experts of the same size.
-- **Prompt loan:** with an elastic spill, one session and one card, the prompt path's device memory that decode leaves idle (the
+- **Prompt loan:** with a spill, one session and one card, the prompt path's device memory that decode leaves idle (the
   chunk buffers' arena and the experts' prompt staging) holds copies of the next highest-ranked RAM experts, chosen after the
   turn's first decode window. Their uploads run beside the next windows, a bounded part after each, and the copies are used
   from 32 positions after that first window (that window waits for an upload still running), except those a copy of the
@@ -114,7 +115,7 @@ and the elastic copies bring them back while the caches leave room, so most runs
 small or held back (a desktop, another process).
 
 - **Peer:** the main card runs every layer, and the hottest experts that spilled from it live in the second card's VRAM (no RAM
-  copy). In decode the peer computes those experts' rows beside the CPU pool and the card merges them as before; in a prompt the
+  copy). In decode the peer computes those experts' rows beside the CPU pool and the card merges them; in a prompt the
   rows with an expert on the peer go to the peer and its partial sums come back. The elastic copies also bring a peer's experts to
   the main card while it has room, and a layer all of whose experts are copied runs on the main card alone. A peer that would hold
   nothing (the main card holds every expert) is refused with `use gpu 0`.
@@ -132,7 +133,7 @@ small or held back (a desktop, another process).
     At 1M tokens, where the elastic copies bring all 1,938 spilled experts back, one card reads 8,992 tok/s and decodes 365, 650 and
     313 (conversation, struct, prose) and the peer 8,895 and 357, 645 and 311: the peer buys nothing there.
   - Quality: with the experts on the peer the BF16 KLD is level with the CPU's (`--expert-cache 1500`: 0.00440 and 97.25% top-1
-    against 0.00444 and 97.15% on one card, 100 chunks). A peer's prompt differs from a resident card's at summation-order rounding
+    against 0.00444 and 97.15% on one card, 100 chunks of wikitext KLD). A peer's prompt differs from a resident card's at summation-order rounding
     (about 0.01 KLD on `--diag-gpu-check`, the same as reordering any expert sum); its decode rows are exact, and with every spilled
     expert copied back it is bitwise one card.
 - **Split:** the second card runs the layers from the cut on, with their experts, caches and rings; the first runs the rest, the
@@ -196,7 +197,7 @@ threshold stays 3.
 
 `--parallel N` starts N sessions, each with its own caches, rings and drafter context; the forward's scratch, the prompt path
 and the drafter's tap are one for all of them. The busy slots decode together, one pass through the weights of up to 8 rows
-([batched decoding](../design/batching.md)), the rows going to the drafts likeliest kept. A request alone in its slot gives the
+([batched decoding](../architecture/batching.md)), the rows going to the drafts likeliest kept. A request alone in its slot gives the
 same greedy tokens as with `--parallel 1`, and requests decoding together each give the tokens they give alone.
 
 ## Images
@@ -233,7 +234,7 @@ checkerboard (8 x 8 squares of 204 and 153), as the model saw in training; the m
 
 - Two cards: peer (the spilled experts on the second card) or split (never with experts in RAM), no third card. Experts in RAM run on the CPU,
   so a spilled card decodes slower than a full one: an RTX 5060 Ti alone at 180 W with a Ryzen 9 9950X and about 1,100 experts in RAM decodes conversation at 59 tok/s,
-  struct at 118 and prose at 53, about 2.6 times as fast as reading them over the bus; prompts read as before (2,430 tok/s
+  struct at 118 and prose at 53, about 2.6 times as fast as reading them over the bus; prompts read as on a full card (2,430 tok/s
   at 16K).
 - The server's `decode expert cache hit rate` counts a lookup as a hit when its expert was on a GPU when it ran, the second
   card's included (a copy that moves later leaves its past lookups where they were); the engine's `experts: ... on the card, ... on GPU 1, ... on the CPU` line at the end of a session splits them.

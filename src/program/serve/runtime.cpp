@@ -45,15 +45,23 @@ void Runtime::shed_if_low() {
 
 void Runtime::ckd_finish() {
     const void* dst = ckd.pending();
-    if (dst == nullptr) return;
     std::string ce;
-    bool ok = ckd.finish(ce);
+    bool ok = true;
+    bool any = dst != nullptr;
+    if (dst != nullptr) ok = ckd.finish(ce);
     if (ckd_peer.pending()) {
+        any = true;
         const basalt::core::OnDevice on(ckd_peer_dev);
         ok = ckd_peer.finish(ce) && ok;
     }
-    if (ok) return;
+    for (int i = 0; i < ckd_further_n; ++i) if (ckd_further[i].pending()) {
+        any = true;
+        const basalt::core::OnDevice on(ckd_further_dev[i]);
+        ok = ckd_further[i].finish(ce) && ok;
+    }
+    if (!any || ok) return;
     basalt::log::error("basalt serve", "%s", ce.c_str());
+    if (dst == nullptr) return;
     checks.erase(std::remove_if(checks.begin(), checks.end(),
                                 [&](const ConvCheckpoint& k) { return k.state_a.data() == dst; }), checks.end());
 }
@@ -81,6 +89,107 @@ void Runtime::keep_check(ConvCheckpoint&& c) {
             continue;
         }
         checks.erase(checks.begin() + (std::ptrdiff_t) victim);
+    }
+    trim_check_pool();
+}
+
+bool Runtime::capture_check(basalt::model::ModelSession& s, int64_t to, ConvCheckpoint::Source source, const int32_t* ids,
+                            std::vector<ImgKey> imgs, ConvCheckpoint& c) {
+    c.source = source;
+    c.ids.assign(ids, ids + to);
+    c.imgs = std::move(imgs);
+    basalt::core::RunningState rs;
+    if (const basalt::model::Result r = s.running_state(to, true, rs); !r.ok()) {
+        err = r.message;
+        return false;
+    }
+    c.state_a.resize(rs.bytes());
+    std::memcpy(c.state_a.data(), rs.head.data(), rs.head.size());
+    // each card's part on its own device
+    const std::vector<basalt::core::SaveSegment> seg{{c.state_a.data() + rs.head.size(), rs.regions}};
+    if (!ckd.save(seg, (cudaStream_t) rs.stream, c.state_a.data(), err)) return false;
+    if (!rs.peer_regions.empty()) {
+        const basalt::core::OnDevice on(rs.peer_device);
+        ckd_peer_dev = rs.peer_device;
+        const std::vector<basalt::core::SaveSegment> ps{{c.state_a.data() + rs.head.size() + rs.regions_bytes(), rs.peer_regions}};
+        if (!ckd_peer.save(ps, (cudaStream_t) rs.peer_stream, c.state_a.data(), err)) return false;
+    }
+    size_t skip = rs.head.size() + rs.regions_bytes() + basalt::core::RunningState::sum(rs.peer_regions);
+    int fi = 0;
+    for (const basalt::core::RunningState::LaterCard& later : rs.further) {
+        if (later.regions.empty()) continue;
+        if (fi >= kFurtherCkpt) {
+            ckd_further_n = fi;
+            err = "a layer split runs on at most 8 cards";
+            return false;
+        }
+        const basalt::core::OnDevice on(later.device);
+        ckd_further_dev[fi] = later.device;
+        const std::vector<basalt::core::SaveSegment> later_seg{{c.state_a.data() + skip, later.regions}};
+        if (!ckd_further[fi].save(later_seg, (cudaStream_t) later.stream, c.state_a.data(), err)) return false;
+        skip += basalt::core::RunningState::sum(later.regions);
+        ++fi;
+    }
+    for (int i = fi; i < ckd_further_n; ++i) if (ckd_further[i].pending()) {
+        const basalt::core::OnDevice on(ckd_further_dev[i]);
+        if (!ckd_further[i].finish(err)) return false;
+    }
+    ckd_further_n = fi;
+    return true;
+}
+
+bool Runtime::slot_turn_checkpoint(int b) {
+    BSlot& sl = bs[(size_t) b];
+    if (o.prompt_cache <= 0) return true;
+    ckd_finish();   // the save before this one lands first
+    ConvCheckpoint c;
+    if (!capture_check(slot_session(b), sl.p, ConvCheckpoint::kTurnEnd, sl.ids.data(), sl.imgs, c)) return false;
+    c.used = ++check_clock;
+    // the slot's shortest checkpoint stays (a system prompt other requests may share); its longest gives way to this one
+    if (sl.checks.size() > 1) {
+        size_t longest = 0;
+        for (size_t i = 1; i < sl.checks.size(); ++i)
+            if (sl.checks[i].ids.size() > sl.checks[longest].ids.size()) longest = i;
+        sl.checks.erase(sl.checks.begin() + (std::ptrdiff_t) longest);
+    }
+    sl.checks.push_back(std::move(c));
+    trim_check_pool();
+    return true;
+}
+
+namespace {
+// A checkpoint's running-state bytes, every card's part.
+uint64_t state_bytes(const ConvCheckpoint& c) {
+    uint64_t n = c.state_a.size() + c.state_b.size() + c.state_c.size() + c.state_d.size() + c.state_e.size();
+    for (const ConvCheckpoint& p : c.stage_parts) n += state_bytes(p);
+    return n;
+}
+}  // namespace
+
+void Runtime::trim_check_pool() {
+    for (;;) {   // the pool every chain shares: the solo session's, the one a request in another slot set aside, every slot's
+        std::vector<std::vector<ConvCheckpoint>*> chains{&checks};
+        if (solo_out != nullptr) chains.push_back(&solo_out->checks);
+        for (BSlot& s : bs) chains.push_back(&s.checks);
+        std::vector<std::vector<uint64_t>> stamps(chains.size());
+        size_t held = 0;
+        uint64_t held_bytes = 0;
+        for (size_t i = 0; i < chains.size(); ++i) {
+            for (const ConvCheckpoint& k : *chains[i]) {
+                stamps[i].push_back(k.used);
+                held_bytes += state_bytes(k);
+            }
+            held += chains[i]->size();
+        }
+        const size_t most = basalt::program::conv_cache::pool_most(o.prompt_cache, o.batch);
+        if (held <= most && (check_bytes == 0 || held_bytes <= check_pool * check_bytes)) return;
+        const auto [chain, at] = basalt::program::conv_cache::pool_victim(stamps);
+        std::vector<ConvCheckpoint>& ch = *chains[chain];
+        if (ch[at].state_a.data() == ckd.pending()) {
+            ckd_finish();   // a failed save drops its own checkpoint: look again
+            continue;
+        }
+        ch.erase(ch.begin() + (std::ptrdiff_t) at);
     }
 }
 
