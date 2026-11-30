@@ -253,8 +253,9 @@ Finish finish_of(const ExpertCall& e, const MoeFinish& mf, int rows) {
 
 void experts_finish(const ExpertCall& e, const MoeFinish& mf, int rows, void* stream) {
     if (rows <= 0 || rows > kBatchRows || mf.k * rows != e.pairs) throw std::runtime_error("inkling2 experts_finish: rows");
-    // few rows: a block a row (the rows side by side); more: a block a segment's channels (each row's sum formed once)
-    if (e.pairs < kSmallPairs) {
+    // two to a few rows: a block a row (the rows side by side); one row, or more: a block a segment's channels (each
+    // row's sum formed once; a single row gains nothing from the row split)
+    if (e.pairs < kSmallPairs && rows > 1) {
         bk::launch_pdl(finish_row_kernel, dim3((unsigned) rows, kWidth / 256), dim3(256), 0, (cudaStream_t) stream,
                        finish_of(e, mf, rows));
         check("experts_finish");
