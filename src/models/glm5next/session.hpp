@@ -64,6 +64,9 @@ public:
     /// only hands the token and its chance back.
     model::Result draft_begin(int32_t anchor, int64_t pos, int n) override;
     model::Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed& need) override;
+    /// The prompt is read: its wide window goes back, and the expert tier opens again the card copies a prompt's window
+    /// made it give up, so the turn's tokens find the card as full as the start planned it.
+    void end_prompt() override;
     /// What the expert tier has served since the session opened: the serve reporting layer's source for the stats
     /// line's expert split and for the `DONE` line a client counts decode experts from (`tools/ppl_gate.py`). The
     /// inherited answer is zeros, which reads as a request that touched no experts.

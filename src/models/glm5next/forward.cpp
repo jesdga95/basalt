@@ -402,6 +402,12 @@ bool GlmForward::pin_rows(int T, std::string& err) {
     return true;
 }
 
+void GlmForward::release_wide_window() {
+    if (cap_ <= kExpertRows) return;
+    cudaStreamSynchronize(session_.stream());
+    free_scratch();
+}
+
 /// (Re)allocate the window scratch. Every block is one cudaMalloc in scratch_blocks_, so a resize frees the old set
 /// exactly; the packed KDA weights are not in that list and outlive every resize.
 bool GlmForward::grow(int max_tokens, std::string& err) {

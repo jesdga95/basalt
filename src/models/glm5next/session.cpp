@@ -399,6 +399,11 @@ model::Result GlmSession::prefill_chunk(const model::PrefillRequest& r) {
     return {model::Status::Ok, ""};
 }
 
+void GlmSession::end_prompt() {
+    if (forward_) forward_->release_wide_window();
+    if (core::ExpertTier* t = model_.tier()) t->grow();
+}
+
 std::unique_ptr<model::ModelSession> make_session_impl(GlmModel& model, const CacheDims& dims,
                                                        uint64_t context, int n_seq, std::string& err) {
     auto s = std::make_unique<GlmSession>(model, dims, context, n_seq, err);
