@@ -1783,6 +1783,13 @@ foreach(_t cpu_test compiler_test region_test process_pipe_test system_test file
   set_tests_properties(platform_${_t} PROPERTIES TIMEOUT 120)
 endforeach()
 
+if(Python3_Interpreter_FOUND)
+  basalt_cpu_test(NAME platform_exec_interrupt_test
+                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/platform/exec_interrupt_test.py
+                          $<TARGET_FILE:platform_process_pipe_test>)
+  set_tests_properties(platform_exec_interrupt_test PROPERTIES TIMEOUT 30)
+endif()
+
 # the engine's load lines condensed for basalt-bench: lines, throttling, terminal mode (CPU only)
 add_executable(load_summary_test tests/program/load_summary_test.cpp)
 target_link_libraries(load_summary_test PRIVATE engine_session warnings)
