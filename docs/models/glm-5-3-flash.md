@@ -234,10 +234,10 @@ python3 tools/convert/convert.py --sections-from BASE.basalt --checkpoint NVFP4_
 
 | test | t/s | ms a window | passes a second |
 | --- | ---: | ---: | ---: |
-| pp16384 | 23 | - | - |
-| tg conv | 13.5 | 74.1 | 13.5 |
-| tg struct | 13.5 | 74.1 | 13.5 |
-| tg prose | 15.4 | 64.9 | 15.4 |
+| pp16384 | 24 | - | - |
+| tg conv | 14.9 | 67.1 | 14.9 |
+| tg struct | 14.1 | 70.9 | 14.1 |
+| tg prose | 16.9 | 59.2 | 16.9 |
 
 T 1, 100 chunks, the tier pinned (`--diag-tier-vram 8`: a token's worth of slots on the card, 8 of the 288 experts a
 layer in 2.17 GiB, the whole 78.0 GiB pool in RAM), 18.5 tokens/s on an RTX 5080 at `--gpu 0 --vram-reserve-mib 512`,

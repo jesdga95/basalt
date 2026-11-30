@@ -537,11 +537,10 @@ bool GlmForward::proj_at(const DevTensor* w, const float* x, float* y, int T, in
 /// One quantization for the projections of one input: native_mmvq's q8_1 block, which `proj` reads when its caller
 /// says the activation is already there.
 bool GlmForward::quantize_act(const float* x, int T, int K, std::string& err) {
-    if (!dq8_) {
-        err = "glm5next forward: no q8_1 block was allocated for a packed dense projection";
-        return false;
-    }
-    kernels::native_quantize_q8_1(x, dq8_, K, T, session_.stream());
+    (void) err;
+    // A pack whose dense weights are all fp32 never allocated the block: its projections read the activation as floats,
+    // so there is nothing to quantize and every caller's product takes the float path.
+    if (dq8_) kernels::native_quantize_q8_1(x, dq8_, K, T, session_.stream());
     return true;
 }
 
