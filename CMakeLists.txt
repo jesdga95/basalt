@@ -1571,6 +1571,13 @@ target_include_directories(elementwise_parity PRIVATE ${_gpu_include_directories
 target_link_libraries(elementwise_parity PRIVATE kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME elementwise_parity COMMAND elementwise_parity --selftest)
 
+# the device layernorm of a row, and the fused rms_norm_rows + q8_1, against the host loop and the two calls they
+# replace (bitwise; a one-ULP layernorm difference is reported with its distance)
+add_executable(row_norm_parity tests/kernels/row_norm_parity.cpp)
+target_include_directories(row_norm_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(row_norm_parity PRIVATE kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME row_norm_parity COMMAND row_norm_parity)
+
 if(BUILD_TESTING)
   add_executable(doorbell_abort_test tests/kernels/doorbell_abort_test.cu)
   target_link_libraries(doorbell_abort_test PRIVATE kernels ${_gpu_runtime_target})

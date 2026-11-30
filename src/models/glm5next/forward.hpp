@@ -91,10 +91,16 @@ private:
     void free_scratch();
 
     /// y[T][N] = x[T][K] . w[N][K]. `w` is a pack tensor, checked against the geometry's widths before it is read.
-    bool proj(const DevTensor* w, const float* x, float* y, int T, int N, int K, std::string& err);
+    /// `q8_ready` says the activation is already in `dq8_` (a layer's projections share one input), and the product
+    /// skips the quantization the caller did.
+    bool proj(const DevTensor* w, const float* x, float* y, int T, int N, int K, std::string& err,
+              bool q8_ready = false);
     /// The same product against a tensor this pass assembled rather than read from the pack, shape unchecked: MLA's
     /// per-head weights are slices of one bigger tensor, and a slice carries the same [N][K] layout.
-    bool proj_at(const DevTensor* w, const float* x, float* y, int T, int N, int K, std::string& err);
+    bool proj_at(const DevTensor* w, const float* x, float* y, int T, int N, int K, std::string& err,
+                 bool q8_ready = false);
+    /// x[T][K] into the pass's q8_1 block, for the projections of one input that follow.
+    bool quantize_act(const float* x, int T, int K, std::string& err);
     /// A per-head projection against a [K][N][H] weight: `x` is [T][H][K] and `y` comes back [T][H][N], each head's
     /// product taken over its own [N][K] matrix. A single token needs no reshaping; a window gets one head-major
     /// copy of `x` and then one ordinary `proj_at` per head.
@@ -197,6 +203,13 @@ private:
     /// The routed experts of one block, allocated once with the pass (a block is the tier's window, not the chunk's).
     void* x_q8_ = nullptr;             ///< the block's activations, one q8_1 row per token
     void* dq8_ = nullptr;              ///< a packed dense projection's activations: one q8_1 row per window token
+    void* hq8_ = nullptr;              ///< the same for a per-head product: one row a head, one column
+    uint64_t hq8_bytes_ = 0;
+    void* router_stage_ = nullptr;     ///< the pinned block a layer's router ids, weights and activation come back in
+    uint64_t router_stage_bytes_ = 0;  ///< ... so the three copies are one wait, not three
+    int pool_table_n_ = -1;            ///< the pool count `pool_idxs_` was built for, and its row stride
+    int64_t tail_pos_ = -1;            ///< the position and width the tail cell table was built for
+    int tail_T_ = -1;
     int kqmax_ = 0;                    ///< the widest input the pack's packed dense weights multiply over
     prefill::mmq::Context* mmq_ = nullptr;  ///< the wide-window product, null when this build has no MMQ path
     void* mmq_xq_ = nullptr;           ///< that product's activations, quantized the way MMQ reads them

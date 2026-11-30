@@ -25,6 +25,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <utility>
 #include <vector>
@@ -1157,32 +1158,37 @@ void ExpertTier::issue(int layer, int pieces) {
     // bus fetch, a window's rows, the drafter's result) would wait for every piece queued before it. A small operation
     // between two pieces lets it go first, after one piece at most. The home's bytes go out on a stream of their own, so
     // the pieces in do not wait for them, nor they for the copies in.
-    const auto out = [&](Queued& q) {   // every piece out of the home q replaces, and the event behind them
+    const auto out = [&](Queued& q) {   // the home q replaces, out to RAM, and the event behind it
         if (!q.home_to || q.home_off >= q.bytes) return;
-        for (; q.home_off < q.bytes; q.home_off += P) {
-            cudaMemcpyAsync(q.home_to + q.home_off, q.dst + q.home_off, std::min(P, q.bytes - q.home_off), cudaMemcpyDeviceToHost,
-                            out_stream_);
-            cudaMemsetAsync(q.dst + q.home_off, 0, 4, out_stream_);   // out already; the pieces in overwrite it
-        }
+        cudaMemcpyAsync(q.home_to + q.home_off, q.dst + q.home_off, q.bytes - q.home_off, cudaMemcpyDeviceToHost, out_stream_);
+        cudaMemsetAsync(q.dst + q.home_off, 0, 4, out_stream_);   // out already; the pieces in overwrite it
+        q.home_off = q.bytes;
         cudaEventRecord(out_events_[(size_t) q.p.event], out_stream_);
     };
-    const auto piece = [&](Queued& q) {   // one piece in, the first once the home's bytes are out
+    // One copy per run of a promotion's pieces, so the bytes reach the slot in the same order and the same total, in one
+    // transfer: a whole 12.58 MB expert goes over the bus faster than thirteen 1 MB pieces, and each piece was a call
+    // and a 4-byte memset of its own. `budget` is the pieces this call may issue (the window's gap or all of them).
+    const auto drain = [&](Queued& q, int budget) {
+        if (q.off >= q.bytes || budget <= 0) return 0;
         if (q.home_to && q.off == 0) {
             out(q);
             cudaStreamWaitEvent(copy_stream_, out_events_[(size_t) q.p.event], 0);
         }
-        cudaMemsetAsync(q.dst + q.off, 0, 4, copy_stream_);   // the piece overwrites it
-        cudaMemcpyAsync(q.dst + q.off, q.src + q.off, std::min(P, q.bytes - q.off), cudaMemcpyHostToDevice, copy_stream_);
-        q.off += P;
+        const uint64_t left = q.bytes - q.off;
+        const int n = (int) std::min<uint64_t>((left + P - 1) / P, (uint64_t) budget);
+        const uint64_t len = std::min<uint64_t>((uint64_t) n * P, left);
+        if (q.off == 0) cudaMemsetAsync(q.dst, 0, 4, copy_stream_);   // the copy overwrites it
+        cudaMemcpyAsync(q.dst + q.off, q.src + q.off, len, cudaMemcpyHostToDevice, copy_stream_);
+        q.off += len;
         if (q.off >= q.bytes) {
             cudaEventRecord(events_[(size_t) q.p.event], copy_stream_);
             pending_.push_back(q.p);
         }
+        return n;
     };
     // the layer's own copies whole: its lookup is next
     for (Queued& q : queue_)
-        if (q.p.layer == layer)
-            while (q.off < q.bytes) piece(q);
+        if (q.p.layer == layer) drain(q, std::numeric_limits<int>::max());
     for (size_t i = 0; i < queue_.size() && pieces > 0; ++i) {
         if (queue_[i].off < queue_[i].bytes)   // the next home goes out while this promotion comes in
             for (size_t j = i + 1; j < queue_.size(); ++j)
@@ -1190,7 +1196,7 @@ void ExpertTier::issue(int layer, int pieces) {
                     out(queue_[j]);
                     break;
                 }
-        for (Queued& q = queue_[i]; q.off < q.bytes && pieces > 0; --pieces) piece(q);
+        pieces -= drain(queue_[i], pieces);
     }
     queue_.erase(std::remove_if(queue_.begin(), queue_.end(), [](const Queued& q) { return q.off >= q.bytes; }), queue_.end());
 }
