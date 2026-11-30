@@ -9,6 +9,7 @@
 #include "models/glm5next/cache.hpp"
 #include "models/glm5next/prefill_plan.hpp"      // window_bytes/kMaxChunk: what a prompt's window costs beside the homes
 #include "models/glm5next/forward.hpp"             // forward_footprint_bytes, what the pass keeps off its window
+#include "models/glm5next/prompt_moe.hpp"          // the prompt path's staging, which a second card shares
 #include "models/glm5next/kernels/expert_sum.hpp"   // kMaxExpertsPerToken, the sum's own bound
 #include "models/glm5next/session.hpp"
 
@@ -340,6 +341,12 @@ core::ExpertTierSpec GlmModel::tier_spec() const {
     s.pool_affinity_given = req_.pool_affinity_given;
     s.expert_profile = req_.expert_profile;
     s.lend_segment = kExpertLendSegment;
+    // A prompt chunk's experts run batched per expert (prompt_moe.hpp), and a second card takes its share of them in
+    // buffers of its own, sized for the longest chunk and the widest staged expert.
+    if (prompt_moe_usable(pack_)) {
+        s.share_stride = prompt_stage_stride(pack_);
+        s.share_max_tokens = prefillp::kMaxChunk;
+    }
     return s;
 }
 
@@ -405,6 +412,7 @@ core::ExpertTierSpec GlmModel::draft_spec() const {
     // The drafter's tier runs on the main card alone: a peer would take its own buffers on the second card for the one
     // layer this tier knows, and a draft is a single row whose experts the RAM tier reads beside the model's anyway.
     s.gpus.mode = program::GpuMode::One;
+    s.share_max_tokens = 0;   // and it runs no prompt chunks: the drafter's rows go through its decode blocks
     s.area = "basalt glm5next drafter";
     s.name = "glm5next-mtp";
     s.n_layers = 1;   // the block is not a model layer, and it is the only one this tier places
