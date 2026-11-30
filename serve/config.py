@@ -292,6 +292,9 @@ def parse_settings(ap: argparse.ArgumentParser, cli: list[str], server_argv=(), 
                 raise ValueError(f"parallel and engine {flag} both set: use parallel")
         (cli_words if a_cli.parallel else file_words).extend(["--batch", str(a.parallel)])
     if not a.kv_pool:   # every slot's KV its own, fixed at start at the whole --max-context
+        if not (a.parallel and a.parallel > 1) and not any(f in file_words + cli_words for f in ("--batch", "--slots")):
+            raise ValueError("kv-pool off takes parallel 2 or more; with one slot leave it out (the default pool backs "
+                             "the slot's KV as its conversation grows)")
         (cli_words if a_cli.kv_pool is False else file_words).extend(["--kv-pool", "off"])
     return a, file_argv + cli, file_words, cli_words
 
@@ -607,7 +610,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--kv-pool", action=argparse.BooleanOptionalAction, default=True,
                     help="back every slot's KV cells from one pool as its conversation grows (on by default, for a model "
                          "that has one); --no-kv-pool gives each slot its own KV for the whole --max-context, fixed at "
-                         "start: N slots cost N times the KV cache")
+                         "start: N slots cost N times the KV cache (needs --parallel 2 or more)")
     ap.add_argument("--config", metavar="FILE",
                     help="a JSON file {\"server\": {...}, \"engine\": {...}, \"models\": [{\"model\": FILE, ...}]}: settings "
                          "named without the dashes. \"server\" holds what the server shares, \"engine\" what applies to "

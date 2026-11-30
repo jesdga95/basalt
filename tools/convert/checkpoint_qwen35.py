@@ -583,7 +583,7 @@ VISION_GLOBAL = {
 def mmproj(ck: C.Checkpoint, out: pathlib.Path, name: str) -> None:
     """The vision tower as the clip GGUF the engine's encoder reads (llama.cpp's qwen3vl_merger layout)."""
     vc = ck.config["vision_config"]
-    if vc.get("model_type") not in ("qwen3_5_vision", "qwen3_5_moe_vision", "qwen3_5") or vc.get("deepstack_visual_indexes"):
+    if vc.get("model_type") not in ("qwen3_5_vision", "qwen3_5_moe", "qwen3_5") or vc.get("deepstack_visual_indexes"):
         raise S.ConvertError("config.json: the vision tower is not the Qwen3-VL one without deepstack layers")
     pp = json.loads((ck.dir / "preprocessor_config.json").read_text(encoding="utf-8"))
     w = GGUFWriter()

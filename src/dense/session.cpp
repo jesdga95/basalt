@@ -121,7 +121,6 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
         st.hid = st.arena.take<float>((size_t) kWindow * g.n_embd);
         st.tail = st.arena.take<float>(g.n_embd);
         st.chain = st.arena.take<float>(2 * (size_t) g.n_embd);
-        st.dlogits = st.arena.take<float>(g.n_vocab);
         st.lp = st.arena.take<float>((size_t) kWindow * kernels::kLogprobStride);
         st.win_tok = st.arena.take<int32_t>(kWindow);
         if (!st.win_tok) {
@@ -159,17 +158,6 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
     if (ng && cudaMemsetAsync(st.gdn, 0, ng * st.gdn_floats * 4, st.stream) != cudaSuccess) {
         err = "clearing the recurrent state failed";
         return false;
-    }
-    if (mtp && st.dlogits) {   // the drafter scores the head's first rows only: its logits row is -inf beyond them
-        const int64_t nv = mtp_vocab(m);
-        if (nv < g.n_vocab) {
-            const std::vector<float> none((size_t) (g.n_vocab - nv), -INFINITY);
-            if (cudaMemcpyAsync(st.dlogits + nv, none.data(), none.size() * sizeof(float), cudaMemcpyHostToDevice, st.stream) != cudaSuccess ||
-                cudaStreamSynchronize(st.stream) != cudaSuccess) {
-                err = "setting the drafter's logits failed";
-                return false;
-            }
-        }
     }
     return cudaStreamSynchronize(st.stream) == cudaSuccess;
 }

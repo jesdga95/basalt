@@ -38,9 +38,9 @@ NVFP4, QAD and FP4-Local: [Flash-Next packs](model-file/qwen38-flash-next.md).
 
 Sections, both checkpoints and the `NVFP4_PLANES` tensor type: [Qwen3.8-27B pack](model-file/qwen38-27b.md).
 
-## Qwen3.8-35B-A3B pack
+## Qwen3.6-35B-A3B pack
 
-Built from the BF16 checkpoint with GPU-quantized NVFP4 routed experts: [Qwen3.8-35B-A3B pack](model-file/qwen38-35b-a3b.md).
+Built from the BF16 checkpoint with GPU-quantized NVFP4 routed experts: [Qwen3.6-35B-A3B pack](model-file/qwen36-35b-a3b.md).
 
 ## Hy4-flash NVFP4 pack
 
