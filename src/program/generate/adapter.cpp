@@ -482,7 +482,15 @@ int run_session_model(basalt::program::CommonOptions& o, const basalt::model::Mo
             std::printf("%s", bc.report.c_str());
             if (!r.ok()) return fatal_start_error(r.message);
             std::printf("batch check: %d windows compared, %d differ: %s\n", bc.compared, bc.differ, bc.differ ? "FAILED" : "PASSED");
-            return bc.differ ? 1 : 0;
+            if (bc.differ) return 1;
+            if (ss.size() < 3 || ss[0]->prefill_window_rows() <= 0) return 0;
+            // a prompt read beside decode windows: neither changes the other's bits
+            basalt::model::BatchCheck mc;
+            const basalt::model::Result mr = basalt::model::check_mixed(ss.data(), (int) ss.size(), prompt, started.model->desc().n_vocab, mc);
+            std::printf("%s", mc.report.c_str());
+            if (!mr.ok()) return fatal_start_error(mr.message);
+            std::printf("mixed-step check: %d windows compared, %d differ: %s\n", mc.compared, mc.differ, mc.differ ? "FAILED" : "PASSED");
+            return mc.differ ? 1 : 0;
         }
         if (o.diag_gpu_same) return fatal_start_error("--diag-gpu-same: this model does not run a layer split with both stages on one GPU");
         if (o.diag_gpu_check) {   // the prompt and its greedy steps recorded, and compared with a reference run's trace

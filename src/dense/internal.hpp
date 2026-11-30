@@ -1,6 +1,8 @@
 // src/dense/internal.hpp - the dense stack's model, session state and forward passes (see basalt/dense/model.hpp).
 #pragma once
 
+#include "basalt/core/elastic_array.hpp"
+#include "basalt/core/kv_pool.hpp"
 #include "basalt/dense/model.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/model/batch_driver.hpp"
@@ -10,6 +12,7 @@
 
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -33,6 +36,14 @@ constexpr int kAttnSplits = 3;    // key splits the prompt attention may use: th
 constexpr int kTypeF8 = 44;       // F8_E4M3 projections (Linear::type)
 constexpr int kTypeQ8P = 108;     // Q8_0 in planes (window_gemm Format::Q8), made at load for the decode window
 constexpr int kTypeNvfp4Planes = 45;   // NVFP4_PLANES matrices (Linear::type, nvfp4_planes.hpp)
+
+/// The priority of every stream a decode window runs on: the greatest, so a window beside a prompt chunk (pre_stream, the
+/// lowest) takes the card first.
+inline int decode_priority() {
+    int lo = 0, hi = 0;
+    cudaDeviceGetStreamPriorityRange(&lo, &hi);
+    return hi;
+}
 
 /// Device buffers carved from one allocation.
 class Arena {
@@ -86,9 +97,10 @@ struct WindowScratch {
     int32_t* bpos = nullptr;
 };
 
-/// A routed-expert layer's scratch for up to kMoeTile rows at a time.
+/// A routed-expert layer's scratch for up to kMoeTile rows at a time (a prompt chunk's) or kBatch rows (a decode window's).
+/// The rows' class picks the experts' arithmetic, never their count: a prompt chunk's rows always run as grouped FP4
+/// products, a decode window's always as per-pair INT8 products, so a row's bits do not depend on what shares its step.
 constexpr int kMoeTile = 4096;   // one prompt chunk: about 128 rows an expert, so the grouped products take a wide tile
-constexpr int kMoeGrouped = 64;               // rows from which a chunk's experts run as grouped FP4 products
 constexpr int kTypeNvfp4Blocks = 40;          // ggml NVFP4: 64 values in 36 bytes (the routed experts' matrices)
 struct MoeScratch {
     float* gu = nullptr;         // [tile * used][2 ff]: the grouped products' FP16 SwiGLU rows (in expert order)
@@ -148,8 +160,9 @@ public:
     Weights w;
     Weights wd;   // the weights decode windows read: w, with a routed-expert model's dense Q8_0 matrices as Q8 planes (copies)
     Options o;
-    Arena dec_arena, pre_arena, moe_arena;
-    MoeScratch moe;
+    Arena dec_arena, pre_arena, moe_arena, wmoe_arena;
+    MoeScratch moe;                              // a prompt chunk's routed experts (kMoeTile rows)
+    MoeScratch wmoe;                             // a decode window's (kBatch rows): a chunk and windows may run at once
     WindowScratch ws;
     ChunkScratch cs;
     bool chunk_ready = false;
@@ -161,7 +174,14 @@ public:
     kernels::KvInt8 kv8;
     cudaStream_t stage_side = nullptr;
     cudaEvent_t stage_free = nullptr, stage_ready = nullptr;
-    std::unique_ptr<prefill::mmq::Context> mmq;
+    core::KvPool kv_pool;                        // with Options::kv_pool: the bytes every session's cells are backed from
+    std::mutex kv_mu;                            // a prompt read's worker thread backs its cells beside the serving thread's
+    std::unique_ptr<prefill::mmq::Context> mmq;        // the decode windows' MMQ products
+    std::unique_ptr<prefill::mmq::Context> mmq_chunk;  // the prompt chunks' (their stream-k scratch apart from the windows')
+    // a prompt chunk runs on pre_stream, at the lowest priority: decode windows of other sessions (at the greatest) may run
+    // beside it, and take the card first wherever both wait for it
+    cudaStream_t pre_stream = nullptr;
+    cudaEvent_t pre_in = nullptr, pre_out = nullptr;
     int lb = 0, le = 0;                          // the layers this card runs: [lb, le)
     int n_gdn = 0, n_attn = 0;                   // the GDN and attention layers among them
     std::vector<int> gdn_index, attn_index;      // per layer: its index among the card's GDN or attention layers (-1)
@@ -264,6 +284,11 @@ struct SessionState {
     // and the device a second card's state lives on
     std::unique_ptr<SessionState, PeerStateDeleter> peer;
     int dev = -1;
+    // with the KV pool: each per-position cache's reserved range (the kc/vc/kq/mtp pointers point into them), its bytes per
+    // cell, and the positions they back
+    std::vector<std::unique_ptr<core::ElasticArray>> elastic;
+    std::vector<uint64_t> elastic_cell;
+    int64_t backed = 0;
 };
 
 /// One session's device state on the card of model `m` (its layers' cells and recurrent state; on the card that holds layer

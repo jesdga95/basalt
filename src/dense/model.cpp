@@ -1,5 +1,7 @@
 // src/dense/model.cpp - the dense stack's shared scratch and geometry checks.
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/on_device.hpp"
 #include "internal.hpp"
 
 #include "basalt/kernels/gdn_prompt.hpp"
@@ -385,6 +387,9 @@ model::SplitSpec split_spec(const Geometry& g, const Options& o, const BlockDraf
 }
 
 Model::~Model() {
+    if (pre_stream) cudaStreamDestroy(pre_stream);
+    if (pre_in) cudaEventDestroy(pre_in);
+    if (pre_out) cudaEventDestroy(pre_out);
     if (gate_side) cudaStreamDestroy(gate_side);
     if (gate_fork) cudaEventDestroy(gate_fork);
     if (gate_join) cudaEventDestroy(gate_join);
@@ -550,6 +555,15 @@ bool decode_planes(Model& m, std::string& err) {
 
 bool Model::ready_products(std::string& err) {
     mmq = std::make_unique<prefill::mmq::Context>();
+    mmq_chunk = std::make_unique<prefill::mmq::Context>();
+    int lo = 0, hi = 0;
+    cudaDeviceGetStreamPriorityRange(&lo, &hi);
+    if (cudaStreamCreateWithPriority(&pre_stream, cudaStreamNonBlocking, lo) != cudaSuccess ||
+        cudaEventCreateWithFlags(&pre_in, cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreateWithFlags(&pre_out, cudaEventDisableTiming) != cudaSuccess) {
+        err = o.arch + ": creating the prompt stream failed";
+        return false;
+    }
     std::vector<const Layer*> all;
     for (const Layer& L : w.layers) all.push_back(&L);
     if (o.drafter == Drafter::Mtp) all.push_back(&w.mtp.layer);
@@ -656,6 +670,67 @@ bool Model::ensure_chunk(std::string& err) {
     return true;
 }
 
+namespace {
+// A routed-expert layer's scratch for R rows at a time; `grouped`: also the grouped FP4 products' buffers (a prompt chunk's).
+bool moe_scratch(const Model& m, Arena& arena, MoeScratch& ms, size_t R, bool grouped) {
+    const Geometry& g = m.g;
+    const size_t E = (size_t) g.moe_experts, K = (size_t) g.moe_used, H = (size_t) g.n_embd;
+    const size_t F = (size_t) g.moe_ff, P = R * K;
+    const size_t floats = R * (E + 1) + P + P * F + P * H + (grouped ? P * 2 * F : 0);
+    const size_t a4x = grouped ? prefill::fp4::token_bytes((int64_t) R, 2 * (int64_t) H) : 0;
+    const size_t a4h = grouped ? prefill::fp4::a4_bytes((int64_t) P, 2 * (int64_t) F, (int) E) : 0;
+    const size_t gsx = grouped ? R : 0, gsh = grouped ? prefill::fp4::scale_count((int64_t) P, (int) E) : 0;
+    if (!arena.reserve(floats * 4 + 4 * P * 4 + 2 * (E + 1) * 4 + R * H + R * H / 4 + a4x + a4h + (gsx + gsh) * 4 + 16 * 256))
+        return false;
+    ms.logits = arena.take<float>(R * (E + 1));
+    ms.xq = arena.take<int8_t>(R * H);
+    ms.xs = arena.take<float>(R * H / 16);
+    ms.idx = arena.take<int32_t>(R * K);
+    ms.wgt = arena.take<float>(R * K);
+    ms.h = arena.take<float>(P * F);
+    ms.y = arena.take<float>(P * H);
+    if (grouped) {
+        ms.gu = arena.take<float>(P * 2 * F);
+        ms.a4x = arena.take_bytes(a4x);
+        ms.a4h = arena.take_bytes(a4h);
+        ms.gsx = arena.take<float>(gsx);
+        ms.gsh = arena.take<float>(gsh);
+    }
+    ms.bounds = arena.take<int32_t>(E + 1);
+    ms.tile_off = arena.take<int32_t>(E + 1);
+    ms.blk_off = arena.take<int32_t>(E + 1);
+    ms.tok = arena.take<int32_t>(P);
+    ms.dst = arena.take<int32_t>(P);
+    ms.exp = arena.take<int32_t>(P);
+    return ms.exp != nullptr;
+}
+}  // namespace
+
+bool size_kv_pool(Model& m, uint64_t reserve, std::string& err) {
+    if (!m.o.kv_pool) return true;
+    const core::OnDevice on(m.dev);
+    if (!m.ensure_chunk(err)) return false;   // the prompt workspaces before the pool takes what is left
+    size_t free_b = 0, total_b = 0;
+    core::gpu_mem_info(&free_b, &total_b);
+    // what is left past the reserve, less a spare for what the engine allocates later (the batch windows' graphs, the image
+    // encoder's per-request buffers)
+    const uint64_t spare = reserve + (m.o.vision ? (3ull << 29) : (1ull << 30));
+    const uint64_t budget = free_b > spare ? free_b - spare : 0;
+    const uint64_t pos_bytes = (uint64_t) m.n_attn * cell_bytes(m.g, m.o.kv_format()) +
+                               (m.o.drafter == Drafter::Mtp ? cell_bytes(m.g, 0) : 0);
+    const uint64_t full = pos_bytes * (uint64_t) m.o.max_context;
+    if (budget < full) {
+        err = m.o.arch + ": the KV pool's " + std::to_string(budget >> 20) + " MiB do not hold one conversation of the whole context (" +
+              std::to_string(full >> 20) + " MiB); lower --max-context or --max-running";
+        return false;
+    }
+    m.kv_pool.set_budget(budget);
+    basalt::log::info("basalt dense", "KV pool: %.2f GiB for every session's cells, %lld positions in all (%.1f KiB each); %d sessions",
+                      (double) budget / 1073741824.0, (long long) (budget / std::max<uint64_t>(pos_bytes, 1)), (double) pos_bytes / 1024.0,
+                      m.o.sessions);
+    return true;
+}
+
 ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::string& err) {
     ModelPtr m(new Model());
     cudaGetDevice(&m->dev);
@@ -714,35 +789,10 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
         basalt::log::info("basalt dense", "image encoder: %.2f GiB staged in page-locked RAM, on the card per request",
                           (double) m->encoder->weights_bytes() / 1073741824.0);
     }
-    if (g.moe_experts > 0) {   // the routed-expert layers' scratch, a tile of rows at a time
-        const size_t R = kMoeTile, E = (size_t) g.moe_experts, K = (size_t) g.moe_used, H = (size_t) g.n_embd;
-        const size_t F = (size_t) g.moe_ff, P = R * K;
-        const size_t floats = R * (E + 1) + P + P * F + P * H + P * 2 * F;
-        const size_t a4x = prefill::fp4::token_bytes((int64_t) R, 2 * (int64_t) H), a4h = prefill::fp4::a4_bytes((int64_t) P, 2 * (int64_t) F, (int) E);
-        const size_t gsx = R, gsh = prefill::fp4::scale_count((int64_t) P, (int) E);
-        if (!m->moe_arena.reserve(floats * 4 + 4 * P * 4 + 2 * (E + 1) * 4 + R * H + R * H / 4 + a4x + a4h + (gsx + gsh) * 4 + 16 * 256)) {
-            err = o.arch + ": out of device memory for the routed experts' scratch";
-            return nullptr;
-        }
-        MoeScratch& ms = m->moe;
-        ms.logits = m->moe_arena.take<float>(R * (E + 1));
-        ms.xq = m->moe_arena.take<int8_t>(R * H);
-        ms.xs = m->moe_arena.take<float>(R * H / 16);
-        ms.idx = m->moe_arena.take<int32_t>(R * K);
-        ms.wgt = m->moe_arena.take<float>(R * K);
-        ms.h = m->moe_arena.take<float>(P * F);
-        ms.y = m->moe_arena.take<float>(P * H);
-        ms.gu = m->moe_arena.take<float>(P * 2 * F);
-        ms.a4x = m->moe_arena.take_bytes(a4x);
-        ms.a4h = m->moe_arena.take_bytes(a4h);
-        ms.gsx = m->moe_arena.take<float>(gsx);
-        ms.gsh = m->moe_arena.take<float>(gsh);
-        ms.bounds = m->moe_arena.take<int32_t>(E + 1);
-        ms.tile_off = m->moe_arena.take<int32_t>(E + 1);
-        ms.blk_off = m->moe_arena.take<int32_t>(E + 1);
-        ms.tok = m->moe_arena.take<int32_t>(P);
-        ms.dst = m->moe_arena.take<int32_t>(P);
-        ms.exp = m->moe_arena.take<int32_t>(P);
+    if (g.moe_experts > 0 && (!moe_scratch(*m, m->moe_arena, m->moe, kMoeTile, true) ||
+                              !moe_scratch(*m, m->wmoe_arena, m->wmoe, kBatch, false))) {
+        err = o.arch + ": out of device memory for the routed experts' scratch";
+        return nullptr;
     }
     if (!m->dec_arena.reserve(window_bytes(g, o.drafter == Drafter::Block ? w.dflash : BlockDrafter{}, o.max_context))) {
         err = o.arch + ": out of device memory for the decode scratch";
@@ -799,7 +849,7 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
     if (g.gdn_layers() > 0) {
         b.rq = a.take<float>(W * (size_t) g.conv_channels());
         b.gab = a.take<float>(2 * W * (size_t) g.gdn_v_heads);
-        if (cudaStreamCreateWithFlags(&m->gate_side, cudaStreamNonBlocking) != cudaSuccess ||
+        if (cudaStreamCreateWithPriority(&m->gate_side, cudaStreamNonBlocking, decode_priority()) != cudaSuccess ||
             cudaEventCreateWithFlags(&m->gate_fork, cudaEventDisableTiming) != cudaSuccess ||
             cudaEventCreateWithFlags(&m->gate_join, cudaEventDisableTiming) != cudaSuccess) {
             err = o.arch + ": creating the GDN gate stream failed";
@@ -807,7 +857,7 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
         }
     }
     if (g.moe_experts > 0 &&
-        (cudaStreamCreateWithFlags(&m->ffn_side, cudaStreamNonBlocking) != cudaSuccess ||
+        (cudaStreamCreateWithPriority(&m->ffn_side, cudaStreamNonBlocking, decode_priority()) != cudaSuccess ||
          cudaEventCreateWithFlags(&m->ffn_fork, cudaEventDisableTiming) != cudaSuccess ||
          cudaEventCreateWithFlags(&m->ffn_join, cudaEventDisableTiming) != cudaSuccess)) {
         err = o.arch + ": creating the shared expert stream failed";

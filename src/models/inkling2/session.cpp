@@ -698,7 +698,7 @@ protected:
     }
 
 public:
-    int prefill_window_rows() const override { return sh_->prompt && m_.cards() == 1 ? kPromptChunk : 0; }
+    int prefill_interleave_rows() const override { return sh_->prompt && m_.cards() == 1 ? kPromptChunk : 0; }
     bool prefill_yieldable() const override { return sh_->prompt && m_.cards() == 1 && m_.peer_device() < 0; }
     model::Result prefill_chunk(const model::PrefillRequest& r) override {
         if (stale_ && r.pos > 0) return stale();

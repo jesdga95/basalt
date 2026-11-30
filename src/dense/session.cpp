@@ -37,8 +37,8 @@ bool sync_chain(const SessionState& st) {
 bool init_state(Model& m, SessionState& st, std::string& err) {
     cudaGetDevice(&st.dev);
     const Geometry& g = m.g;
-    if (cudaStreamCreateWithFlags(&st.stream, cudaStreamNonBlocking) != cudaSuccess ||
-        cudaStreamCreateWithFlags(&st.side, cudaStreamNonBlocking) != cudaSuccess ||
+    if (cudaStreamCreateWithPriority(&st.stream, cudaStreamNonBlocking, decode_priority()) != cudaSuccess ||
+        cudaStreamCreateWithPriority(&st.side, cudaStreamNonBlocking, decode_priority()) != cudaSuccess ||
         cudaEventCreateWithFlags(&st.fork, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&st.join, cudaEventDisableTiming) != cudaSuccess) {
         err = "cannot create a CUDA stream";
@@ -52,7 +52,9 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
         blockbytes = bd.layers.size() * 2 * (size_t) (bd.window + 256) * bd.n_kv * bd.head_dim * 2 +
                       (size_t) kWindow * (g.n_embd * 4 + 16) + 64 * 256;
     }
-    const uint64_t dev_bytes = session_bytes(g, m.o.max_context, mtp, m.o.kv_format(), m.o.kv_resident, m.lb, m.le);
+    // with the KV pool the arena holds no cells: each cache reserves the whole context's range and maps it as it is used
+    const bool pooled = m.o.kv_pool;
+    const uint64_t dev_bytes = session_bytes(g, pooled ? 0 : m.o.max_context, mtp, m.o.kv_format(), m.o.kv_resident, m.lb, m.le);
     if (!st.arena.reserve(dev_bytes + blockbytes)) {
         err = m.o.arch + ": out of device memory for a session of " + std::to_string((long long) m.o.max_context) +
               " cells (" + std::to_string((unsigned long long) (dev_bytes >> 20)) + " MiB); lower --max-context or --parallel";
@@ -100,6 +102,22 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
             host = (uint8_t*) (f.v + n_far);
         }
     };
+    // a per-position cache of `per_cell` bytes a cell: from the arena (its first n_near cells), or with the KV pool a range of
+    // the whole context backed on demand (kv_back)
+    bool reserved = true;
+    const auto cache = [&](uint64_t per_cell, uint64_t n_cells) -> void* {
+        if (!pooled) return st.arena.take_bytes((size_t) (per_cell * n_cells));
+        auto a = std::make_unique<core::ElasticArray>();
+        if (!a->open(per_cell * (uint64_t) m.o.max_context, err, 1)) {
+            reserved = false;
+            return nullptr;
+        }
+        void* p = a->data();
+        st.elastic.push_back(std::move(a));
+        st.elastic_cell.push_back(per_cell);
+        return p;
+    };
+    const uint64_t kv_row = (uint64_t) g.n_kv * g.head_dim;   // one cell's values
     for (int i = 0; i < m.n_attn; ++i) {
         kernels::KvInt8 q8;
         st.far_kv.emplace_back();
@@ -109,13 +127,13 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
             q8.fp4 = f4;
             q8.k8v5 = m.o.kv_k8v5;
             if (m.o.kv_k8v5) {
-                q8.k = st.arena.take<int8_t>(kernels::kv8_key_bytes(n_near));
-                q8.v = st.arena.take<int8_t>(kernels::kv8_value_bytes(n_near));
+                q8.k = (int8_t*) cache(kernels::kv8_key_bytes(kv_row), (uint64_t) near_cells);
+                q8.v = (int8_t*) cache(kernels::kv8_value_bytes(kv_row), (uint64_t) near_cells);
             } else {
-                q8.k = st.arena.take<int8_t>(kernels::kv_code_bytes(n_near, f4));
-                q8.v = st.arena.take<int8_t>(kernels::kv_code_bytes(n_near, f4));
-                q8.ks = st.arena.take<uint16_t>(kernels::kv_scale_bytes(n_near, f4) / 2);
-                q8.vs = st.arena.take<uint16_t>(kernels::kv_scale_bytes(n_near, f4) / 2);
+                q8.k = (int8_t*) cache(kernels::kv_code_bytes(kv_row, f4), (uint64_t) near_cells);
+                q8.v = (int8_t*) cache(kernels::kv_code_bytes(kv_row, f4), (uint64_t) near_cells);
+                q8.ks = (uint16_t*) cache(kernels::kv_scale_bytes(kv_row, f4), (uint64_t) near_cells);
+                q8.vs = (uint16_t*) cache(kernels::kv_scale_bytes(kv_row, f4), (uint64_t) near_cells);
             }
             st.kc.push_back(nullptr);
             st.vc.push_back(nullptr);
@@ -124,14 +142,16 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
                 return false;
             }
         } else {
-            st.kc.push_back(st.arena.take<uint16_t>(n_near));
-            st.vc.push_back(st.arena.take<uint16_t>(n_near));
+            st.kc.push_back((uint16_t*) cache(kv_row * 2, (uint64_t) near_cells));
+            st.vc.push_back((uint16_t*) cache(kv_row * 2, (uint64_t) near_cells));
         }
         st.kq.push_back(q8);
     }
+    if (!reserved) return false;
     if (mtp) {
-        st.mtp_kc = st.arena.take<uint16_t>(cells);
-        st.mtp_vc = st.arena.take<uint16_t>(cells);
+        st.mtp_kc = (uint16_t*) cache(kv_row * 2, (uint64_t) m.o.max_context);
+        st.mtp_vc = (uint16_t*) cache(kv_row * 2, (uint64_t) m.o.max_context);
+        if (!reserved) return false;
         st.hid = st.arena.take<float>((size_t) kWindow * g.n_embd);
         st.tail = st.arena.take<float>(g.n_embd);
         st.chain = st.arena.take<float>(2 * (size_t) g.n_embd);
@@ -230,6 +250,7 @@ public:
     // the anchor, each later step its own output with the draft before it; all on the stream, read by draft_end.
     Result draft_begin(int32_t anchor, int64_t pos, int n) override {
         n_draft_ = 0;
+        if (Result b = kv_back(std::min<int64_t>(pos + n + 1, m_.o.max_context)); !b.ok()) return b;
         if (block_) {
             // the GDN commit runs beside the drafter (which reads none of its rows); the stream waits for it after
             // the drafter's work, so whatever comes next sees the committed state
@@ -414,6 +435,7 @@ public:
     Result decode_window(const model::DecodeRequest& r) override {
         if (r.n_tokens < 1 || r.n_tokens > kWindow) return fail(m_.o.arch + ": a decode window of " + std::to_string(r.n_tokens) + " rows");
         if (r.pos + r.n_tokens > m_.o.max_context) return fail(m_.o.arch + ": the window passes the context");
+        if (Result b = kv_back(r.pos + r.n_tokens); !b.ok()) return b;
         if (Result s = settle(r.pos); !s.ok()) return s;
         const int T = r.n_tokens;
         int32_t pos3[kWindow * 3];
@@ -451,6 +473,10 @@ protected:
     bool batch_reserve(const model::DecodeRequest& r, std::string& err) override {
         if (r.n_tokens < 1 || r.n_tokens > kWindow) {
             err = "a decode window of " + std::to_string(r.n_tokens) + " rows";
+            return false;
+        }
+        if (Result b = kv_back(r.pos + r.n_tokens); !b.ok()) {
+            err = b.message;
             return false;
         }
         if (Result s = settle(r.pos, true); !s.ok()) {
@@ -530,6 +556,8 @@ public:
 
     Result prefill_chunk(const model::PrefillRequest& r) override {
         if (r.n_tokens == 0) return {};
+        const core::OnDevice on(m_.dev);   // the read may run on a worker thread (beside other sessions' windows)
+        if (Result b = kv_back(r.pos + r.n_tokens); !b.ok()) return b;
         if (r.n_tokens < 0 || r.pos < 0 || r.pos + r.n_tokens > m_.o.max_context) return fail(m_.o.arch + ": the prompt passes the context");
         if (Result s = settle(r.pos); !s.ok()) return s;
         if (m_.split && !drafter_) {   // the layer split: the chunks pipelined over the two cards
@@ -542,11 +570,28 @@ public:
             if (prompt_split_read(*m_.prompt_split, m_, st_, r.tokens, r.n_tokens, r.pos, r.progress, r.stop, err)) return {};
             if (!err.empty()) return fail(err);
         }
+        // the chunks run on the model's prompt stream (the lowest priority: decode windows of other sessions may run beside
+        // them), after whatever the session queued; the session's own stream waits for them
+        cudaEventRecord(m_.pre_in, st_.stream);
+        cudaStreamWaitEvent(m_.pre_stream, m_.pre_in, 0);
+        struct OnPrompt {
+            SessionState& st;
+            Model& m;
+            cudaStream_t own;
+            ~OnPrompt() {
+                cudaEventRecord(m.pre_out, m.pre_stream);
+                cudaStreamWaitEvent(own, m.pre_out, 0);
+                st.stream = own;
+            }
+        } on_prompt{st_, m_, st_.stream};
+        st_.stream = m_.pre_stream;
         std::vector<int32_t> pos3;
         if (std::string e; !m_.ensure_chunk(e)) return fail(e);   // sets m_.chunk
         for (int at = 0; at < r.n_tokens;) {
-            const int n = std::min(m_.chunk, r.n_tokens - at);
+            // the canonical chunk grid: a chunk ends at the next multiple of the chunk of the absolute position, or at the end of
+            // the read, so a prompt's chunks are the same however its reads are cut (a resumed read, a batch admission's)
             const int64_t p = r.pos + at;
+            const int n = (int) std::min<int64_t>(m_.chunk - p % m_.chunk, r.n_tokens - at);
             pos3.resize((size_t) n * 3);
             for (int t = 0; t < n; ++t) pos3[(size_t) t * 3] = pos3[(size_t) t * 3 + 1] = pos3[(size_t) t * 3 + 2] = (int32_t) (p + t + st_.rope_delta);
             std::string err;
@@ -590,6 +635,7 @@ public:
     Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid image_grid) override {
         if (n_rows == 0) return {};
         if (n_rows < 0 || pos < 0 || pos + n_rows > m_.o.max_context) return fail(m_.o.arch + ": the image passes the context");
+        if (Result b = kv_back(pos + n_rows); !b.ok()) return b;
         if (Result s = settle(pos); !s.ok()) return s;
         // one grid of merged rows: row j at (t, h, w) = (p, p + j / nx, p + j % nx), the text after it at p + max(nx, ny)
         const int64_t p = pos + st_.rope_delta;
@@ -722,6 +768,62 @@ public:
         }
         return *s;
     }
+    // ---- the KV pool (model/adapter.hpp): the caches' first `positions` cells backed from the model's pool
+    Result kv_back(int64_t positions) override {
+        if (st_.elastic.empty()) return {};
+        positions = std::min<int64_t>(positions, m_.o.max_context);
+        if (positions <= st_.backed) return {};
+        const core::OnDevice on(m_.dev);
+        const std::lock_guard<std::mutex> lk(m_.kv_mu);
+        uint64_t grow = 0;
+        for (size_t i = 0; i < st_.elastic.size(); ++i) grow += st_.elastic[i]->growth((uint64_t) positions * st_.elastic_cell[i]);
+        if (!m_.kv_pool.take(grow))
+            return {Status::Refused, m_.o.arch + ": the KV pool has no room for " + std::to_string((long long) positions) +
+                                         " positions in this session (" + std::to_string(m_.kv_pool.free() >> 20) + " MiB free, " +
+                                         std::to_string(grow >> 20) + " MiB needed)"};
+        uint64_t got = 0;
+        std::string err;
+        bool ok = true;
+        for (size_t i = 0; i < st_.elastic.size() && ok; ++i) {
+            core::ElasticArray& a = *st_.elastic[i];
+            const uint64_t before = a.backed();
+            ok = a.ensure((uint64_t) positions * st_.elastic_cell[i], 0, err);
+            got += a.backed() - before;
+        }
+        if (got < grow) m_.kv_pool.give(grow - got);
+        if (!ok) return {Status::Refused, m_.o.arch + ": the KV cells could not be mapped (" + err + ")"};
+        st_.backed = positions;
+        return {};
+    }
+    void kv_trim(int64_t positions) override {
+        if (st_.elastic.empty() || positions >= st_.backed) return;
+        const core::OnDevice on(m_.dev);
+        const std::lock_guard<std::mutex> lk(m_.kv_mu);
+        uint64_t freed = 0;
+        for (size_t i = 0; i < st_.elastic.size(); ++i) {
+            core::ElasticArray& a = *st_.elastic[i];
+            const uint64_t before = a.backed();
+            a.trim((uint64_t) std::max<int64_t>(positions, 0) * st_.elastic_cell[i]);
+            freed += before - a.backed();
+        }
+        m_.kv_pool.give(freed);
+        st_.backed = std::max<int64_t>(positions, 0);
+    }
+    uint64_t kv_backing() const {
+        uint64_t n = 0;
+        for (const auto& a : st_.elastic) n += a->backed();
+        return n;
+    }
+    std::string kv_pool_line() const override {
+        if (st_.elastic.empty()) return {};
+        char line[200];
+        std::snprintf(line, sizeof line, "KV pool %.0f of %.0f MiB free, this slot backs %lld positions (%.0f MiB)",
+                      (double) m_.kv_pool.free() / 1048576.0, (double) m_.kv_pool.budget() / 1048576.0, (long long) st_.backed,
+                      (double) kv_backing() / 1048576.0);
+        return line;
+    }
+    int64_t kv_bytes() const override { return st_.elastic.empty() ? -1 : (int64_t) kv_backing(); }
+
     size_t cells_bytes(int64_t positions) const override {
         const size_t main = m_.o.kv_k8v5 ? q_row() + v_row()
                           : m_.o.kv_int8 ? 2 * (q_row() + q_row() / q_per_scale())
@@ -781,6 +883,7 @@ public:
         if (!sync_chain(st_)) return fail(m_.o.arch + ": " + cudaGetErrorString(cudaGetLastError()));
         if (kv.size() != kv_layers() + (drafter_ ? 1 : 0)) return fail(m_.o.arch + ": a parked conversation has other caches");
         if (positions < 0 || positions > m_.o.max_context) return fail(m_.o.arch + ": a parked conversation is longer than the context");
+        if (Result b = kv_back(positions); !b.ok()) return b;
         const auto up = [&](void* dev, void* far_buf, size_t split, const core::ConversationBuffer& from, size_t bytes) {
             return from.size() >= bytes && from.visit(0, bytes, [&](const uint8_t* p, size_t n, size_t at) {
                 const size_t a = at < split ? std::min(n, split - at) : 0;

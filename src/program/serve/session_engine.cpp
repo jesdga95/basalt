@@ -18,9 +18,11 @@
 #include "basalt/vision/video.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <iterator>
 #include <limits>
 #include <sstream>
+#include <thread>
 
 namespace basalt::program::serve {
 
@@ -956,6 +958,7 @@ private:
     }
     Flow read_to(int64_t to) override;
     Flow read_windows(int64_t to, int fw);
+    basalt::model::Result read_beside(basalt::model::PrefillRequest& pr, bool& failed);
     Flow slot_bind() override { rt_.set_active(slot_b); return Flow::proceed; }
     // a slot's prompt lookup history: the conversation, then the token its first window feeds
     void slot_init(BSlot& sl) override {
@@ -1222,9 +1225,12 @@ Flow SessionRequest::read_to(int64_t to) {
             at += b.n_rows;
         } else {
             const int64_t text_end = next_block_ < blocks_.size() ? std::min(to, blocks_[next_block_].at) : to;
-            const int chunk = rt_.batch_on() && rt_.batch_running() && !rt_.bs[(size_t) rt_.active_slot()].active
-                                  ? rt_.session().prefill_window_rows() : 0;
-            const int64_t end = chunk > 0 ? std::min(text_end, at + chunk) : text_end;
+            // a batch admission of a model that reads beside the windows reads one chunk of the canonical grid at a time (it
+            // ends at the next multiple of the chunk); a model that interleaves reads synchronized chunks while slots decode
+            const bool admission = rt_.batch_on() && !rt_.bs[(size_t) rt_.active_slot()].active;
+            const int grid = admission ? rt_.session().prefill_window_rows() : 0;
+            const int chunk = grid > 0 ? grid : admission && rt_.batch_running() ? rt_.session().prefill_interleave_rows() : 0;
+            const int64_t end = grid > 0 ? std::min(text_end, (at / grid + 1) * grid) : chunk > 0 ? std::min(text_end, at + chunk) : text_end;
             basalt::model::PrefillRequest pr;
             pr.tokens = ids32.data() + at;
             pr.n_tokens = (int) (end - at);
@@ -1255,15 +1261,20 @@ Flow SessionRequest::read_to(int64_t to) {
                 pr.yield = &give_way;
             }
             const auto start = end < text_end ? Clock::now() : Clock::time_point{};
-            r = rt_.session().prefill_chunk(pr);
+            // beside running slots the chunk reads while their windows go on (read_beside); alone it reads at once
+            const bool beside = grid > 0 && rt_.batch_running();
+            bool failed = false;
+            r = beside ? read_beside(pr, failed) : rt_.session().prefill_chunk(pr);
+            if (failed) return Flow::error;
             if (r.ok() && give_way.tokens > 0 && !runtime_.halted()) {
                 at = base + give_way.tokens;
                 return park_prompt(give_way.chunk_rows);
             }
+            if (beside && r.ok()) progress_line("PP", end);
             if (!runtime_.halted()) {
                 at = end;
                 resumed_chunk = 0;
-                if (r.ok() && at < text_end) {
+                if (r.ok() && at < text_end && !beside) {
                     if (!prompt_decode_windows(start, [&] { return rt_.prompt_window_ready(); },
                                                [&] { return rt_.next_batch_window(); })) return Flow::error;
                     if (runtime_.halted()) { cancelled = true; return Flow::quit; }
@@ -1295,6 +1306,37 @@ Flow SessionRequest::read_to(int64_t to) {
     }
     if (after_image && can_yield && n - 1 - at > kWindowReadMax && !runtime_.halted() && yield_requested()) return park_prompt(0);
     return Flow::proceed;
+}
+
+// One chunk of a batch admission's prompt read beside the running slots: the chunk runs on a worker thread (its kernels on
+// the model's prompt stream, at the lowest priority) while this thread runs the slots' windows (at the greatest), so the
+// slots go on decoding and the chunk takes what the card has left. The chunk and the windows share no scratch and no
+// session, so every row's bits are those of the same work run alone. `failed`: a window failed (its ERR is out).
+basalt::model::Result SessionRequest::read_beside(basalt::model::PrefillRequest& pr, bool& failed) {
+    basalt::model::ModelSession& ses = rt_.session();
+    basalt::model::PrefillRequest req = pr;
+    std::atomic<int64_t> reached{-1};
+    const int64_t base = pr.pos;
+    req.progress = [&reached, base](int k) { reached.store(base + k); };
+    req.live = nullptr;
+    req.stop = nullptr;
+    std::atomic<bool> done{false};
+    basalt::model::Result res;
+    std::thread worker([&] {   // (a session makes its own card current for a prompt read, on any thread)
+        res = ses.prefill_chunk(req);
+        done.store(true, std::memory_order_release);
+    });
+    while (!done.load(std::memory_order_acquire)) {
+        if (!failed && rt_.batch_running() && rt_.prompt_window_ready()) {
+            if (!rt_.next_batch_window()) failed = true;
+            basalt::core::progress_beat();
+        } else {
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
+        }
+    }
+    worker.join();
+    if (const int64_t k = reached.load(); k >= 0) runtime_.pp_reached = std::max(runtime_.pp_reached, k);
+    return res;
 }
 
 // Positions at..to as decode windows of up to `fw` rows, every row a prompt token: the rows a batch slot reads for the

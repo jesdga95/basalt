@@ -213,7 +213,7 @@ void gemm(Model& m, const Linear& l, float* y, int T, cudaStream_t s) {
     p.max_rows = T;
     p.dst = y;
     p.ld_dst = l.rows;
-    m.mmq->run(p, s);
+    m.mmq_chunk->run(p, s);
 }
 
 // a prompt chunk's FP32 rows x readied for products of `type`: E4M3 (a scale per row) or MMQ's blocks in cs.xq; for NVFP4
@@ -315,21 +315,23 @@ void win_gdn(Model& m, SessionState& st, const Layer& L, int gi, int T, cudaStre
 
 // The routed-expert FFN's second half for T rows whose normed FP32 rows are xn and whose shared expert's output is `shared`
 // [T][hidden]: the router picks the experts, which run in tiles of kMoeTile rows, and their sum and the gated shared expert
-// join the BF16 residual.  `shared_ready`: the event the shared expert's output is complete at (made on another stream).
-void moe_apply(Model& m, const Layer& L, uint16_t* resid, const float* xn, const float* shared, int T, cudaStream_t s,
+// join the BF16 residual.  `chunk`: the rows are a prompt chunk's (grouped FP4 products on m.moe), else a decode window's
+// (per-pair INT8 products on m.wmoe), whatever their count.  `shared_ready`: the event the shared expert's output is
+// complete at (made on another stream).
+void moe_apply(Model& m, const Layer& L, uint16_t* resid, const float* xn, const float* shared, int T, bool chunk, cudaStream_t s,
                cudaEvent_t shared_ready = nullptr) {
     namespace mmq = prefill::mmq;
     const Geometry& g = m.g;
-    MoeScratch& ms = m.moe;
+    MoeScratch& ms = chunk ? m.moe : m.wmoe;
     const int H = g.n_embd, E = g.moe_experts, K = g.moe_used, F = g.moe_ff, ld = E + 1;
     const kernels::moe::Experts ex{L.experts, kernels::moe::blob_bytes(H, F), E, H, F};
     for (int t0 = 0; t0 < T; t0 += kMoeTile) {
         const int n = std::min(kMoeTile, T - t0);
         const float* x = xn + (size_t) t0 * H;
-        if (n >= kMoeGrouped) kernels::bf16_rows_dot(x, L.router, ms.logits, n, ld, H, s);   // a chunk: the tensor-core projection
+        if (chunk) kernels::bf16_rows_dot(x, L.router, ms.logits, n, ld, H, s);   // a chunk: the tensor-core projection
         else kernels::moe::router(x, L.router, n, H, ld, ms.logits, ld, s);
         kernels::moe::top_k(ms.logits, ld, n, E, K, ms.idx, ms.wgt, s);
-        if (n >= kMoeGrouped) {   // a chunk: the pairs by expert through two FP4 block-scaled products
+        if (chunk) {   // a chunk: the pairs by expert through two FP4 block-scaled products
             namespace fp4 = prefill::fp4;
             const int pairs = n * K;
             kernels::moe::group(ms.idx, n, K, E, ms.bounds, ms.tok, ms.dst, ms.exp, s);
@@ -396,7 +398,7 @@ void win_ffn(Model& m, const Layer& L, int T, cudaStream_t s) {
             prod(m, L.down, wact(m, b.h, L.down.type, g.n_ff, T, m.ffn_side), b.tmp, T, m.ffn_side);
         }
         cudaEventRecord(m.ffn_join, m.ffn_side);
-        moe_apply(m, L, b.x, b.xn, b.tmp, T, s, m.ffn_join);
+        moe_apply(m, L, b.x, b.xn, b.tmp, T, false, s, m.ffn_join);
         return;
     }
     const bool all_wg = on_wg(L.gate.type) && L.up.type == L.gate.type;
@@ -647,7 +649,7 @@ void chunk_ffn(Model& m, const Layer& L, int T, cudaStream_t s) {
         chunk_act(m, b.h, L.down.type, g.n_ff, T, s);
         gemm(m, L.down, b.tmp, T, s);
         if (L.down.scale) kernels::scale_values(b.tmp, L.down.scale, (int64_t) T * H, s);
-        moe_apply(m, L, residual(b), b.xn, b.tmp, T, s);
+        moe_apply(m, L, residual(b), b.xn, b.tmp, T, true, s);
         return;
     }
     if (all_nvfp4({&L.gate, &L.up, &L.down})) {

@@ -136,6 +136,10 @@ struct Options {
     /// read over the bus by every decode window and staged to the card for each prompt chunk (0, or at least max_context:
     /// all on the card)
     int64_t kv_resident = 0;
+    /// The KV pool: every session's per-position cells (the attention layers' and the MTP drafter's) are backed from one
+    /// pool on the card as its conversation grows (core::ElasticArray over the whole context, core::KvPool), so a session
+    /// costs its recurrent state and small buffers alone until it holds cells. One card, every cell on it.
+    bool kv_pool = false;
     /// The layers this card holds and runs, [layer_begin, layer_end) (layer_end 0: to the last); its sessions keep the cells
     /// and recurrent state of those layers only.
     int layer_begin = 0, layer_end = 0;
@@ -158,6 +162,9 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
 /// (the block drafter's planes and copies).
 bool attach_drafter(Model& m, std::string& err);
 std::unique_ptr<model::ModelSession> make_session(Model& m, std::string& err);
+/// With the KV pool, once every session is made: the prompt workspaces placed, then the pool sized from the device memory
+/// left past `reserve` bytes and the spare the batch windows' graphs take. Without it nothing.
+bool size_kv_pool(Model& m, uint64_t reserve, std::string& err);
 /// Layers a prompt split's card may hold (the last ones): the most its share's cut puts there.
 constexpr int kPromptSplitLayers = 20;
 /// The prompt split: CUDA device `dev` reads layers [l_min, n_layers) of long prompts' chunks while the main card reads the

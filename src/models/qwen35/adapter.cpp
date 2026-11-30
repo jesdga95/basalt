@@ -175,6 +175,8 @@ public:
             if (!s) return {model::Status::Error, err};
             sessions.push_back(std::move(s));
         }
+        if (std::string err; !dense::size_kv_pool(*model_, (uint64_t) std::max(req.vram_reserve_mib, 0) << 20, err))
+            return {model::Status::Error, err};
         return {};
     }
 
@@ -209,6 +211,8 @@ private:
         moe_ = is_moe(gg);
         dense::Options o = run_options(gg, req.max_context, req.sessions, req.spec, req.draft, req.vision, req.kv, req.kv_resident,
                                        req.diag_mtp_drafter);
+        // the routed-expert model on one card backs its sessions' cells from a pool (dense::Options::kv_pool)
+        o.kv_pool = moe_ && req.kv_pool && req.gpus.cards.size() < 2 && o.kv_resident == 0;
         const bool want_block = o.drafter == dense::Drafter::Block, want_mtp = o.drafter == dense::Drafter::Mtp;
         if (moe_ && (req.gpus.cards.size() > 1 || want_block)) {
             err = "qwen35moe: one card and the pack's MTP drafter only";
@@ -358,9 +362,12 @@ private:
             core::model_sources(file, srcs);
             o.mmproj = srcs.vision;
         }
+        // with the KV pool a session holds no cells: the sessions' own buffers and one conversation of the whole context
+        const bool mtp = o.drafter == dense::Drafter::Mtp;
+        const uint64_t full_s = dense::session_bytes(g, o.max_context, mtp, o.kv_format(), o.kv_resident, 0, split_at_);
+        const uint64_t own_s = o.kv_pool ? dense::session_bytes(g, 0, mtp, o.kv_format(), o.kv_resident, 0, split_at_) : full_s;
         const uint64_t need_b = dense::shared_bytes(g, o.max_context, o.kv_format(), o.kv_resident) +
-                                (uint64_t) o.sessions * dense::session_bytes(g, o.max_context, o.drafter == dense::Drafter::Mtp, o.kv_format(),
-                                                                             o.kv_resident, 0, split_at_) +
+                                (uint64_t) o.sessions * own_s + (full_s - own_s) +
                                 (req.gpus.cards.size() < 2 ? 0
                                  : split_at_ > 0           ? dense::stage_main_bytes(g, w.dflash)
                                                            : dense::prompt_split_main_bytes(g, w.dflash, o.max_context));
