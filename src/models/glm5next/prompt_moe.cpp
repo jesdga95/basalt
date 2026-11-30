@@ -508,13 +508,6 @@ bool PromptMoe::routed_ring(int il, int T, const float* x, const int32_t* ids, c
     const int K = g.n_used, NE = g.n_expert;
     const int slot = il & 1;
     if (ring_layer_[slot] != il) ring_start(il, T);
-    // the next routed layer's copies go out now, behind this layer's: they run while this layer multiplies and the
-    // next layer's attention reads
-    for (int l = il + 1; l < g.n_model_layers(); ++l)
-        if (m_.has_experts(l)) {
-            if (ring_layer_[l & 1] != l) ring_start(l, T);
-            break;
-        }
     auto n_rows = [&](int e) { return (int64_t) (start_[(size_t) e + 1] - start_[(size_t) e]); };
     const std::vector<int32_t>& pos = ring_pos_[slot];
     // the main card's rows in slot order, the second card's after them; an expert in neither (a slot too small for
@@ -574,6 +567,13 @@ bool PromptMoe::routed_ring(int il, int T, const float* x, const int32_t* ids, c
     for (const L& l : launches)
         products(il, x, base + stride_ * (size_t) l.p0, rb_dev_ + l.b, l.n, l.r0, l.rows, l.max_rows, clamp);
     cudaEventRecord(ring_done_[slot], stream_);
+    // The next routed layer's copies go out once this layer's products are queued, so the card has work while this
+    // thread issues them: they run behind this layer's copies, while it multiplies and the next attention reads.
+    for (int l = il + 1; l < g.n_model_layers(); ++l)
+        if (m_.has_experts(l)) {
+            if (ring_layer_[l & 1] != l) ring_start(l, T);
+            break;
+        }
     return finish(il, T, w, out, !peer_e.empty(), err);
 }
 

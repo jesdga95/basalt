@@ -65,9 +65,8 @@ __global__ void kda_scan_kernel(float* __restrict__ state, const float* __restri
     float* skg = sqg + dk;
     float* sk = skg + dk;
     float* sg = sk + dk;
-    __shared__ float sdotqk;
     const int head = blockIdx.x, tid = threadIdx.x;
-    const size_t n = (size_t) n_heads * dk, front = 4 * n + (size_t) n_heads, nv = (size_t) n_heads * dv;
+    const size_t n = (size_t) n_heads * dk, front = 4 * n + 2 * (size_t) n_heads, nv = (size_t) n_heads * dv;
     float* hs = state + (size_t) head * dv * dk;
     for (int idx = tid; idx < dv * dk; idx += blockDim.x) st[(size_t) (idx % dk) * dv + idx / dk] = hs[idx];
     __syncthreads();
@@ -86,12 +85,7 @@ __global__ void kda_scan_kernel(float* __restrict__ state, const float* __restri
             sg[tid] = gj;
         }
         __syncthreads();
-        if (tid == 0) {
-            float acc = 0.0f;
-            for (int j = 0; j < dk; ++j) acc = fmaf(q[j], k[j], acc);
-            sdotqk = acc;
-        }
-        __syncthreads();
+        const float dotqk = f[4 * n + n_heads + head];   // the front folded it, in the step's order
         if (tid < dv) {
             float acc_o = 0.0f, acc_v = 0.0f;
             for (int j = 0; j < dk; ++j) {
@@ -101,7 +95,7 @@ __global__ void kda_scan_kernel(float* __restrict__ state, const float* __restri
             }
             const float u = b * (v[tid] - acc_v);
             for (int j = 0; j < dk; ++j) st[(size_t) j * dv + tid] = fmaf(sk[j], u, st[(size_t) j * dv + tid] * sg[j]);
-            out[(size_t) t * nv + (size_t) head * dv + tid] = acc_o + u * sdotqk;
+            out[(size_t) t * nv + (size_t) head * dv + tid] = acc_o + u * dotqk;
         }
         __syncthreads();
     }

@@ -87,7 +87,7 @@ struct GlmForward::Scratch {
     float *kda_o = nullptr;      // [T][D] the recurrence's read
     float *kda_n = nullptr;      // [T][D] after the gated norm
     float *kda_ext = nullptr;    // [conv-1 + R][3D] a run of R tokens' conv window and q|k|v rows (R = kKdaRows at most)
-    float *kda_fr = nullptr;     // [R][4D + n_head] those tokens' fronts
+    float *kda_fr = nullptr;     // [R][4D + 2 n_head] those tokens' fronts
 
     float *q_lat = nullptr;      // [T][q_lora]
     float *q_norm = nullptr;     // ... after its norm: the query's and the indexer's source
@@ -477,7 +477,7 @@ bool GlmForward::grow(int max_tokens, std::string& err) {
     if (T > 1) {
         const size_t R = (size_t) std::min(T, prefillp::kKdaRows);
         good &= alloc(&s->kda_ext, ((size_t) geo_.conv - 1 + R) * 3 * D, "KDA conv rows");
-        good &= alloc(&s->kda_fr, R * (4 * (size_t) D + nH), "KDA fronts");
+        good &= alloc(&s->kda_fr, R * (4 * (size_t) D + 2 * (size_t) nH), "KDA fronts");
     }
     good &= alloc(&s->stage_k, ((size_t) T / KP + 2) * KP * IDD, "pool staging");
     good &= alloc(&s->stage_g, ((size_t) T / KP + 2) * KP * IDD, "pool staging");

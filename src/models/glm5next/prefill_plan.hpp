@@ -104,7 +104,7 @@ inline uint64_t window_units(const Geometry& g, uint64_t context, int tokens) {
 inline uint64_t kda_units(const Geometry& g, int tokens) {
     if (tokens <= 1) return 0;
     const uint64_t R = (uint64_t) (tokens < kKdaRows ? tokens : kKdaRows), D = (uint64_t) g.n_head * g.kda_head_dim;
-    return ((uint64_t) g.conv - 1 + R) * 3 * D + R * (4 * D + (uint64_t) g.n_head) + 2 * 64;
+    return ((uint64_t) g.conv - 1 + R) * 3 * D + R * (4 * D + 2 * (uint64_t) g.n_head) + 2 * 64;
 }
 
 /// The device bytes a window of `tokens` costs.
