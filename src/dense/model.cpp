@@ -352,7 +352,7 @@ uint64_t session_bytes(const Geometry& g, int64_t max_context, bool mtp, int kv,
     uint64_t b = 64 * 256;
     for (int il = lb; il < (le > 0 ? le : g.n_layers); ++il) b += session_layer_bytes(g, il, max_context, kv, kv_resident);
     if (lb > 0) return b;
-    const uint64_t drafter = mtp ? (uint64_t) max_context * cell_bytes(g, false) + ((uint64_t) (kWindow + 3) * g.n_embd + g.n_vocab + (uint64_t) kWindow * 64) * 4
+    const uint64_t drafter = mtp ? (uint64_t) max_context * cell_bytes(g, false) + ((uint64_t) (kWindow + 3) * g.n_embd + (uint64_t) kWindow * 64) * 4
                                  : 0;
     return b + drafter + (uint64_t) kWindow * g.n_vocab * 4;
 }
@@ -364,7 +364,7 @@ uint64_t block_session_bytes(const Geometry& g, const BlockDrafter& bd) {
 }
 
 model::SplitSpec split_spec(const Geometry& g, const Options& o, const BlockDrafter& bd, const std::vector<uint64_t>& layer_weights,
-                            uint64_t main_weights) {
+                            uint64_t main_weights, int n_cards) {
     model::SplitSpec s;
     const bool mtp = o.drafter == Drafter::Mtp;
     const uint64_t slots = (uint64_t) std::max(o.sessions, 1);
@@ -377,8 +377,9 @@ model::SplitSpec split_spec(const Geometry& g, const Options& o, const BlockDraf
     const uint64_t slot_rest = session_bytes(g, o.max_context, mtp, o.kv_format(), o.kv_resident) - layers +
                                (o.drafter == Drafter::Block ? block_session_bytes(g, bd) : 0);
     const uint64_t scratch = shared_bytes(g, o.max_context, o.kv_format(), o.kv_resident);
-    s.fixed = {main_weights + scratch + slots * slot_rest + stage_main_bytes(g, bd),
-               scratch + 2ull * kChunk * g.n_embd * 2};   // the second card: its own scratch and the landing residuals
+    const uint64_t later = scratch + 2ull * kChunk * g.n_embd * 2;   // a later card: its scratch and the landing residuals
+    s.fixed.assign((size_t) std::max(n_cards, 2), later);
+    s.fixed[0] = main_weights + scratch + slots * slot_rest + stage_main_bytes(g, bd);
     return s;
 }
 
@@ -386,6 +387,9 @@ Model::~Model() {
     if (gate_side) cudaStreamDestroy(gate_side);
     if (gate_fork) cudaEventDestroy(gate_fork);
     if (gate_join) cudaEventDestroy(gate_join);
+    if (ffn_side) cudaStreamDestroy(ffn_side);
+    if (ffn_fork) cudaEventDestroy(ffn_fork);
+    if (ffn_join) cudaEventDestroy(ffn_join);
     if (stage_side) cudaStreamDestroy(stage_side);
     if (stage_free) cudaEventDestroy(stage_free);
     if (stage_ready) cudaEventDestroy(stage_ready);
@@ -459,6 +463,33 @@ bool decode_planes(Model& m, std::string& err) {
     if (m.o.drafter == Drafter::Mtp) {
         conv(m.wd.mtp.fc);
         layer(m.wd.mtp.layer);
+        // the drafter's head rows from the F8 head as NVFP4 planes: the drafts' precision only (every draft is verified
+        // exactly, so the output does not change); a bit over half the bytes each draft step's head reads
+        const Linear& hd = m.w.head;
+        const int64_t nv = mtp_vocab(m);
+        if (hd.type == kTypeF8 && hd.row_scales && nv < m.g.n_vocab && kernels::nvfp4p::fits(nv, hd.cols)) {
+            void *p = nullptr, *sc = nullptr;
+            if (cudaMalloc(&p, kernels::nvfp4p::bytes(nv, hd.cols)) != cudaSuccess || cudaMalloc(&sc, 16) != cudaSuccess) {
+                if (p) cudaFree(p);
+                err = m.o.arch + ": out of device memory for the drafter's head";
+                return false;
+            }
+            m.owned.push_back(p);
+            m.owned.push_back(sc);
+            const void* w = hd.w;
+            const float* rs = hd.row_scales;
+            const int64_t cols = hd.cols;
+            steps.push_back([=](void*) {
+                kernels::nvfp4p::from_f8(w, rs, nv, cols, p, (float*) sc, nullptr);
+                return true;
+            });
+            m.mtp_head = hd;
+            m.mtp_head.w = p;
+            m.mtp_head.rows = nv;
+            m.mtp_head.type = kTypeNvfp4Planes;
+            m.mtp_head.scale = (const float*) sc;
+            m.mtp_head.row_scales = nullptr;
+        }
     }
     // the window gemm's workspace for these calls (each matrix alone and the groups a layer runs together)
     size_t need_p = m.ws.w8.partial_floats, need_t = m.ws.w8.tickets_n;
@@ -486,6 +517,16 @@ bool decode_planes(Model& m, std::string& err) {
     if (m.o.drafter == Drafter::Mtp) {
         need({&m.wd.mtp.fc});
         needs(m.wd.mtp.layer);
+    }
+    if (m.mtp_head.w) {
+        wg::Call c;
+        c.fmt = wg::Format::Nvfp4;
+        c.K = m.mtp_head.cols;
+        c.m[0].rows = m.mtp_head.rows;
+        size_t p, t;
+        wg::workspace_need(c, p, t);
+        need_p = std::max(need_p, p);
+        need_t = std::max(need_t, t);
     }
     if (need_p > m.ws.w8.partial_floats || need_t > m.ws.w8.tickets_n) {
         void *p = nullptr, *t = nullptr;
@@ -601,6 +642,8 @@ bool Model::ensure_chunk(std::string& err) {
 
 ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::string& err) {
     ModelPtr m(new Model());
+    cudaGetDevice(&m->dev);
+    m->home = m->dev;
     m->g = g;
     m->w = w;
     m->o = o;
@@ -742,6 +785,13 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
             err = o.arch + ": creating the GDN gate stream failed";
             return nullptr;
         }
+    }
+    if (g.moe_experts > 0 &&
+        (cudaStreamCreateWithFlags(&m->ffn_side, cudaStreamNonBlocking) != cudaSuccess ||
+         cudaEventCreateWithFlags(&m->ffn_fork, cudaEventDisableTiming) != cudaSuccess ||
+         cudaEventCreateWithFlags(&m->ffn_join, cudaEventDisableTiming) != cudaSuccess)) {
+        err = o.arch + ": creating the shared expert stream failed";
+        return nullptr;
     }
     b.btab = a.take<BatchTable>(1);
     if (!b.bounds) {
