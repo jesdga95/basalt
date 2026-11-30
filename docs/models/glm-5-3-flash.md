@@ -253,8 +253,8 @@ so the packs see the same experts in the same order.
 
 Those waits are not API overhead left on the table. A token promotes 1.53 GiB, the bus sustains 18.6 GB/s, so the copies
 themselves are most of it and the `eventSync`/`streamSync` time is the host blocked behind them; collapsing the waits does
-not shorten a transfer. Capping the merged copy, which is what a long transfer would otherwise hold up the small copies
-queued behind it, does not pay either: at 4 MB per transfer placement moved to 46.2% VRAM and 36.3% CPU from 53.2 and
+not shorten a transfer. Capping the merged copy does not pay either, even though a long transfer holds up the small copies
+queued behind it: at 4 MB per transfer placement moved to 46.2% VRAM and 36.3% CPU from 53.2 and
 30.3 and decode cost 0.7 ms a token (23.89-24.19 s against 23.23 s per 400 tokens), so a 12.58 MB expert still goes in
 one transfer.
 
