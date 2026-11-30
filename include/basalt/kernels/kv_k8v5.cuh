@@ -1,5 +1,5 @@
-// include/basalt/kernels/kv_k8v5.cuh - the K8V5 block layout and its pack/unpack rules, shared by every model's
-// cache (qwen4exp's QSA cache and the dense stack's attention layers).
+// include/basalt/kernels/kv_k8v5.cuh - the K8V5 block layout and its pack/unpack rules, shared by the model
+// caches (the QSA cache and the dense attention layers).
 //
 // K: ggml's block_q8_0, 32 values per block: fp16 d, 32 int8 codes (34 B).
 // V: ggml's block_q5_1, 32 values per block: fp16 d and m, four bytes of fifth bits, 16 bytes of nibbles (24 B).
