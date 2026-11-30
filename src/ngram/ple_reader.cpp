@@ -518,16 +518,40 @@ uint32_t PleReader::row_bytes() const { return impl_->row_bytes; }
 bool PleReader::locked() const { return impl_->locked; }
 uint64_t PleReader::ram_bytes() const { return impl_->ram_mode ? impl_->n_rows * (uint64_t) impl_->row_bytes : 0; }
 
+void prefetch_mapped_rows(const uint8_t* base, uint64_t n_rows, uint32_t row_bytes, const uint32_t* rows, size_t count) {
+    if (base == nullptr || rows == nullptr || row_bytes == 0 || count == 0) return;
+    constexpr size_t kBatch = 256;
+    const void* addrs[kBatch];
+    uint64_t sizes[kBatch];
+    size_t m = 0;
+    for (size_t i = 0; i < count; ++i) {
+        if (rows[i] >= n_rows) continue;
+        addrs[m] = base + (uint64_t) rows[i] * row_bytes;
+        sizes[m] = row_bytes;
+        if (++m == kBatch) {
+            platform::advise_willneed(addrs, sizes, m);
+            m = 0;
+        }
+    }
+    if (m > 0) platform::advise_willneed(addrs, sizes, m);
+}
+
 PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_raw) {
     Impl& m = *impl_;
     if (m.ram_mode) {
         const uint32_t rb = m.row_bytes;
         const uint64_t nr = m.n_rows;
         const uint8_t* base = m.mapped_data;
-        for (size_t i = 0; i < n; ++i) {
-            uint8_t* dst = out_raw + i * rb;
-            if (rows[i] >= nr) std::memset(dst, 0, rb);
-            else std::memcpy(dst, base + (uint64_t) rows[i] * rb, rb);
+        constexpr size_t kStep = 256;
+        for (size_t i0 = 0; i0 < n; i0 += kStep) {
+            const size_t k = std::min(kStep, n - i0);
+            if (!m.locked) prefetch_mapped_rows(base, nr, rb, rows + i0, k);
+            for (size_t j = 0; j < k; ++j) {
+                const size_t i = i0 + j;
+                uint8_t* dst = out_raw + i * rb;
+                if (rows[i] >= nr) std::memset(dst, 0, rb);
+                else std::memcpy(dst, base + (uint64_t) rows[i] * rb, rb);
+            }
         }
         std::lock_guard<std::mutex> lk(m.mu);
         const uint32_t id = m.next_ticket++;
