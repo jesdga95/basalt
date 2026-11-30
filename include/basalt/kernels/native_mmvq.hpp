@@ -65,6 +65,12 @@ struct Q80Segments {
 };
 void native_q8_0_mmvq_segments(const void* weights, const Q80Segments& seg, int n_in, int ncols, void* stream);
 
+// Q8_0 block-diagonal rows: n_heads matrices of n_out rows one after another in `weights` (head h's at h * n_out rows of
+// n_in values), each multiplied by its own activation row (head h's at x_q8_1 + h * n_in / 32 blocks) and written to
+// y + h * n_out. Head h is native_q8_0_mmvq's one-column call on its own slice, bit for bit.
+void native_q8_0_mmvq_heads(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int n_heads,
+                            void* stream);
+
 // Q8_0 MMVQ over plane-separated weights (wgemm::q8_planes: int8 codes [total_rows][n_in], then fp16 scales
 // [total_rows][n_in / 32]; shares the code plane zero-copy with prefill::q8), n_in a multiple of 128. One summation order
 // at every column count (each block's exact integer dot, then one fp32 chain over the blocks in order), so a column's
