@@ -19,6 +19,9 @@ def interrupt(pid):
 def main(binary):
     options = {}
     if os.name == "nt":
+        # Let both the launcher and its child receive Ctrl+C even if the runner ignores it.
+        if not ctypes.windll.kernel32.SetConsoleCtrlHandler(None, False):
+            raise ctypes.WinError()
         startup = subprocess.STARTUPINFO()
         startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
         options.update(creationflags=subprocess.CREATE_NEW_CONSOLE, startupinfo=startup)
