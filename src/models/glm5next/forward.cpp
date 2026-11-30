@@ -1059,37 +1059,10 @@ bool GlmForward::dsa_cells(int layer, int idx_layer, int T, int64_t pos, int& n_
     const int pend_slots = KP - 1;
     // the pending window's kpool-1 keys, then its kpool-1 gates: the gates start past the last key slot
     const size_t pend_rows = (size_t) pend_slots;
-    int n_new = 0;
-    for (int t = 0; t < T; ++t) {
-        const int64_t gi = pos + t;
-        // The kpool-th token of a pool is the one completing it, and it is not part of the pending window: its row is
-        // read from this window's own output when the pool is staged. Storing it would need a kpool-th slot, which the
-        // cache does not have, and would land in the gates' rows and past the block.
-        if ((gi + 1) % KP != 0) {
-            const int slot = (int) (gi % KP);   // 0..kpool-2, in order, because only the completing token is skipped
-            if (!ck(cudaMemcpyAsync(pend + (size_t) slot * IDD, s->ik + (size_t) t * IDD, (size_t) IDD * sizeof(float),
-                                    cudaMemcpyDeviceToDevice, session_.stream()), "indexer pending key", err))
-                return false;
-            if (!ck(cudaMemcpyAsync(pend + (pend_rows + slot) * IDD, s->ig + (size_t) t * IDD,
-                                    (size_t) IDD * sizeof(float), cudaMemcpyDeviceToDevice, session_.stream()),
-                    "indexer pending gate", err)) return false;
-            continue;
-        }
-        // the pool is complete: gather it (the pending window in order, then this token) and compress it into the cache
-        float* dk = s->stage_k + (size_t) n_new * KP * IDD;
-        float* dg = s->stage_g + (size_t) n_new * KP * IDD;
-        const size_t run = (size_t) pend_slots * IDD * sizeof(float);
-        const size_t one = (size_t) IDD * sizeof(float);
-        if (pend_slots > 0 &&
-            (!ck(cudaMemcpyAsync(dk, pend, run, cudaMemcpyDeviceToDevice, session_.stream()), "pool staging key", err) ||
-             !ck(cudaMemcpyAsync(dg, pend + pend_rows * IDD, run, cudaMemcpyDeviceToDevice, session_.stream()),
-                 "pool staging gate", err))) return false;
-        if (!ck(cudaMemcpyAsync(dk + (size_t) pend_slots * IDD, s->ik + (size_t) t * IDD, one,
-                                cudaMemcpyDeviceToDevice, session_.stream()), "pool staging key", err) ||
-            !ck(cudaMemcpyAsync(dg + (size_t) pend_slots * IDD, s->ig + (size_t) t * IDD, one,
-                                cudaMemcpyDeviceToDevice, session_.stream()), "pool staging gate", err)) return false;
-        ++n_new;
-    }
+    // The pools this window completes, gathered from the pending slots and the window's rows, and the pending slots
+    // moved on to the window's last tokens: two launches whatever the window's length.
+    kpool_stage(s->ik, s->ig, pend, pend_rows, s->stage_k, s->stage_g, pos, T, KP, IDD, session_.stream());
+    const int n_new = (int) ((pos + T) / KP - pos / KP);
     const int n_pool = (int) ((pos + T) / KP);
     if (n_new > 0) {
         const float* ape = weight(layer, "indexer_compressor_ape.weight", err);
