@@ -241,6 +241,34 @@ class MultiModelAndAuthMetrics(unittest.TestCase):
         self.assertEqual(status, 404)
 
 
+    def test_prometheus_only_counts_turns_waiting_for_the_scraped_model(self):
+        from serve.router import Turn
+
+        router = self.httpd.router
+        a, b = router.services
+        hdrs = {"Authorization": "Bearer secret-key"}
+        with router.cv:
+            router.current = a
+            router.queue.extend((Turn(b), Turn(b), Turn(a, holds=False)))
+        try:
+            status, _, text = self.get("/metrics?format=prometheus", hdrs)
+            self.assertEqual(status, 200)
+            assert_valid_prometheus(self, text)
+            waiting = [line for line in text.splitlines() if line.startswith("basalt_requests_waiting{")]
+            self.assertCountEqual(waiting, ['basalt_requests_waiting{model_name="ModelA"} 0',
+                                            'basalt_requests_waiting{model_name="ModelB"} 2'])
+            status, _, text = self.get("/metrics?format=prometheus&model=ModelB", hdrs)
+            self.assertEqual(status, 200)
+            self.assertIn('basalt_requests_waiting{model_name="ModelB"} 2', text)
+            self.assertNotIn('model_name="ModelA"', text)
+            status, _, raw = self.get("/metrics", hdrs)
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(raw)["live"]["queued"], 2)
+        finally:
+            with router.cv:
+                router.queue.clear()
+
+
 class SpillAndTelemetry(unittest.TestCase):
     def test_prometheus_renders_dict_spill(self):
         from serve.prometheus import PromStats, render_prometheus

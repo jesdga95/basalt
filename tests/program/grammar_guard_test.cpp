@@ -330,6 +330,29 @@ int main() {
         const int32_t rest[] = {1, 8};
         CHECK(g.scan(rest, 2, 0) == -1);   // the object is complete: enforcement went on
     }
+    {   // Repeated redraws reuse bias_ cleanly across empty and non-empty user_bias with no stale values
+        Guard g(pv);
+        CHECK(g.begin(jo, nullptr, 0, err));
+        const int32_t bad1[] = {12};
+        CHECK(g.scan(bad1, 1, 0) == 0);
+        std::vector<float> user(pv.vocab->size(), 0.0f);
+        user[0] = 3.5f;
+        Draws d1{{0}, {}, {}};
+        int32_t tok = -1;
+        CHECK(g.redraw(user, d1.draw(), d1.read(), tok) == Redraw::drawn && tok == 0);
+        CHECK(d1.masks[0][0] == 3.5f && std::isinf(d1.masks[0][1]) && std::isinf(d1.masks[0][12]));
+        // Second redraw with empty user_bias: previously allowed token 0 must be -inf and newly allowed 1 must be 0.0f
+        CHECK(g.scan(bad1, 1, 0) == 0);
+        Draws d2{{1}, {}, {}};
+        CHECK(g.redraw({}, d2.draw(), d2.read(), tok) == Redraw::drawn && tok == 1);
+        CHECK(std::isinf(d2.masks[0][0]) && d2.masks[0][1] == 0.0f && d2.masks[0][2] == 0.0f && std::isinf(d2.masks[0][12]));
+        // Third redraw with user_bias excluding every allowed token returns Redraw::dead without invoking draw()
+        CHECK(g.scan(bad1, 1, 0) == 0);
+        std::vector<float> all_ban(pv.vocab->size(), -INFINITY);
+        Draws d3{{8}, {}, {}};
+        int32_t tok3 = -5;
+        CHECK(g.redraw(all_ban, d3.draw(), d3.read(), tok3) == Redraw::dead && tok3 == -5 && d3.masks.empty() && !g.on());
+    }
     {   // refused twice: the highest logit among the tokens the grammar accepts, never a refused one
         Guard g(pv);
         CHECK(g.begin(jo, nullptr, 0, err));
