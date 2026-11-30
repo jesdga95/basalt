@@ -683,9 +683,9 @@ void test_mla_dsa() {
 // The decode windows' split DSA attention against the one-block-a-head-group kernel, at the model's geometry
 // (64 heads, nope 192, rope 64, lora 512, v 256), FP8 cache, for 1 and 3 rows with trailing -1 selections.
 void test_dsa_split() {
-    const int NH = 64, nope = 192, rope = 64, lora = 512, vd = 256, N = 700, width = 2176, T = 3;
+    const int NH = 64, nope = 192, rope = 64, lora = 512, vd = 256, N = 700, width = 2176, RW = 8;
     const int row_bytes = 656;
-    auto q = rand_vec((size_t) T * NH * (nope + rope), -0.5f, 0.5f, 501);
+    auto q = rand_vec((size_t) RW * NH * (nope + rope), -0.5f, 0.5f, 501);
     auto kv_b_f = rand_vec((size_t) NH * (nope + vd) * lora, -0.05f, 0.05f, 502);
     auto sink = rand_vec(NH, -1.0f, 1.0f, 503);
     std::vector<uint8_t> kv_b_q8;
@@ -712,31 +712,32 @@ void test_dsa_split() {
             std::memcpy(r + lora + 16 + 2 * i, &bf, 2);
         }
     }
-    std::vector<int32_t> sel((size_t) T * width, -1);
-    for (int t = 0; t < T; ++t)
+    std::vector<int32_t> sel((size_t) RW * width, -1);
+    for (int t = 0; t < RW; ++t)
         for (int i = 0; i < N - 50 * t; ++i) sel[(size_t) t * width + i] = (i * 7 + t) % N;
-    DevBuf<float> dq(q.size()), dsink(NH), da((size_t) T * NH * vd), db((size_t) T * NH * vd);
+    DevBuf<float> dq(q.size()), dsink(NH), da((size_t) RW * NH * vd), db((size_t) RW * NH * vd);
     DevBuf<float> dpart((size_t) kAttnSplitSlots * NH * kAttnPartFloats), dql((size_t) 8 * NH * lora);
     DevBuf<uint8_t> dkvb(kv_b_q8.size()), dcache(cache.size());
     DevBuf<int32_t> dsel(sel.size());
-    std::vector<int32_t> pos(T);   // a row's selection holds its first pos + 1 positions
-    for (int t = 0; t < T; ++t) pos[(size_t) t] = N - 50 * t - 1;
+    std::vector<int32_t> pos(RW);   // a row's selection holds its first pos + 1 positions
+    for (int t = 0; t < RW; ++t) pos[(size_t) t] = N - 50 * t - 1;
     DevBuf<int32_t> dpos(pos.size());
     dq.upload(q); dsink.upload(sink); dkvb.upload(kv_b_q8); dcache.upload(cache); dsel.upload(sel); dpos.upload(pos);
-    for (int rows : {1, T}) {
+    for (int rows : {1, 3, 8}) {
         dsa_mla_attention(dq.ptr, dcache.ptr, dkvb.ptr, dsink.ptr, dsel.ptr, rows, NH, nope, rope, lora, vd, width, true,
                           da.ptr, nullptr);
         const bool ok = dsa_mla_attention_split(dq.ptr, dcache.ptr, dkvb.ptr, dsink.ptr, dsel.ptr, dpos.ptr, rows, NH, nope,
                                                 rope, lora, vd, width, true, db.ptr, dpart.ptr, dql.ptr, nullptr);
         CUDA_CHECK(cudaDeviceSynchronize());
-        std::vector<float> ha((size_t) T * NH * vd), hb((size_t) T * NH * vd);
+        std::vector<float> ha((size_t) RW * NH * vd), hb((size_t) RW * NH * vd);
         da.download(ha);
         db.download(hb);
         ha.resize((size_t) rows * NH * vd);
         hb.resize((size_t) rows * NH * vd);
         std::vector<double> ref(ha.begin(), ha.end());
-        check_tol(rows == 1 ? "dsa_mla_attention_split (1 row)" : "dsa_mla_attention_split (3 rows)",
-                  ok ? rel_l2_err(hb, ref) : 1.0, 1e-5);
+        char name[64];
+        std::snprintf(name, sizeof(name), "dsa_mla_attention_split (%d rows)", rows);
+        check_tol(name, ok ? rel_l2_err(hb, ref) : 1.0, 1e-5);
     }
 }
 
@@ -902,6 +903,40 @@ void test_fused() {
             check_bits(name, same_bits(qa, qb2, qn));
             std::snprintf(name, sizeof name, "rms_norm_q8 weighted sum (T=%d, %d cols)", T, cols);
             check_bits(name, same_bits(qc, qd, qn));
+
+            // rms_norm_q8_ptrs: the same weighted sum with the pair rows read through a device array of pointers
+            std::vector<const float*> rp((size_t) T * K);
+            for (size_t p = 0; p < rp.size(); ++p) rp[p] = dv.ptr + p * (size_t) cols;
+            DevBuf<const float*> drp(rp.size());
+            drp.upload(rp.data(), rp.size());
+            DevBuf<uint8_t> qe(qn);
+            rms_norm_q8_ptrs(drp.ptr, dl.ptr, T, cols, rms_eps, nullptr, qe.ptr, st, dw.ptr, K);
+            CUDA_CHECK(cudaStreamSynchronize(st));
+            std::snprintf(name, sizeof name, "rms_norm_q8_ptrs weighted sum (T=%d, %d cols)", T, cols);
+            check_bits(name, same_bits(qd, qe, qn));
+        }
+        {   // rms_norm_q8_ptrs with top_k 8 over 2048 columns (the decode window's fused sum's shape)
+            const int cols = 2048, K = 8;
+            auto v = rand_vec((size_t) T * K * cols, -3.f, 3.f, 37 + T), wv = rand_vec((size_t) T * K, -1.f, 1.f, 38);
+            for (size_t i = 0; i < wv.size(); i += 5) wv[i] = 0.0f;
+            auto lw = rand_vec(cols, 0.5f, 1.5f, 39);
+            DevBuf<float> dv(v.size()), dw(wv.size()), dl(cols), sum((size_t) T * cols), nrm((size_t) T * cols);
+            dv.upload(v); dw.upload(wv); dl.upload(lw);
+            const size_t qn = bk::native_q8_1_bytes(cols, T);
+            DevBuf<uint8_t> qc(qn), qd(qn);
+            weighted_sum_f32(dv.ptr, dw.ptr, T, K, cols, sum.ptr, st);
+            bk::rms_norm_rows(sum.ptr, dl.ptr, T, cols, rms_eps, nrm.ptr, st);
+            bk::native_quantize_q8_1(nrm.ptr, qc.ptr, cols, T, st);
+            rms_norm_q8(dv.ptr, dl.ptr, T, cols, rms_eps, nullptr, qd.ptr, st, dw.ptr, K);
+            std::vector<const float*> rp((size_t) T * K);
+            for (size_t p = 0; p < rp.size(); ++p) rp[p] = dv.ptr + p * (size_t) cols;
+            DevBuf<const float*> drp(rp.size());
+            drp.upload(rp.data(), rp.size());
+            DevBuf<uint8_t> qe(qn);
+            rms_norm_q8_ptrs(drp.ptr, dl.ptr, T, cols, rms_eps, nullptr, qe.ptr, st, dw.ptr, K);
+            CUDA_CHECK(cudaStreamSynchronize(st));
+            std::snprintf(name, sizeof name, "rms_norm_q8_ptrs (T=%d, %d cols, top_k=%d)", T, cols, K);
+            check_bits(name, same_bits(qd, qe, qn) && same_bits(qc, qe, qn));
         }
 
         // situ_glu_q8

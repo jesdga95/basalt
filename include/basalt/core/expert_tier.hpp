@@ -107,6 +107,11 @@ struct ExpertTierSpec {
     /// Bytes of each segment the base arena of copies is mapped in, so a prompt or the caches can borrow part of it
     /// (ExpertTier::lend) and the rest keep their experts; 0: one allocation, which only lend_all gives up.
     uint64_t lend_segment = 0;
+    /// Per-tier device scratch blob slots reserved for non-evicting fetch() transfers of cold RAM misses (0: off,
+    /// fetch() claims permanent LRU slots as before). When > 0, all pinned RAM misses are eligible for PCIe fetch:
+    /// misses that satisfy admit_uses/admit_margin claim a permanent slot, while cold misses stage into scratch
+    /// without evicting hot resident experts. Callers must call release_fetch(main) after consuming fetched experts.
+    int fetch_scratch = 0;
     /// The prompt path's host buffers, which are allocated before the RAM tier is sized beside them. Each is optional.
     struct Host {
         std::function<bool(std::string&)> open;                 ///< before the RAM tier is sized
@@ -261,6 +266,9 @@ public:
     /// makes `main` wait for them.
     int fetch(int layer, Lookup& lk, const Use* use = nullptr);
     void await_fetch(cudaStream_t main);
+    /// Marks the point on `main` after which the last fetch()'s non-evicting scratch slots may be overwritten by a
+    /// subsequent layer's fetch(). No-op when fetch_scratch is 0 or the last fetch used no scratch slot.
+    void release_fetch(cudaStream_t main);
     /// Queues the pinned misses the CPU computed that missed before within kPromoteWindow tokens for a copy into the
     /// VRAM tier (side stream, off the token path, in pieces).
     void promote(int layer, const Lookup& lk);
@@ -476,6 +484,12 @@ private:
     cudaStream_t out_stream_ = nullptr;     ///< the homes they replace, out to RAM beside them
     cudaStream_t fetch_stream_ = nullptr;   ///< copies a layer waits for (high priority)
     cudaEvent_t fetch_ev_ = nullptr;
+    cudaEvent_t fetch_done_ev_ = nullptr;   ///< recorded on main after fetched scratch blobs are consumed
+    uint8_t* fetch_scratch_ = nullptr;      ///< non-evicting scratch blobs for cold RAM misses (ExpertTierSpec::fetch_scratch)
+    uint64_t fetch_scratch_stride_ = 0;
+    int fetch_scratch_cap_ = 0;
+    bool fetch_scratch_used_ = false;
+    bool fetch_scratch_released_ = false;
     cudaEvent_t gap_ev_ = nullptr;          ///< the main stream's point the pumped pieces start behind
     bool gap_marked_ = false;               ///< gap_ev_ was recorded for the next pump
     uint64_t tick_ = 0;

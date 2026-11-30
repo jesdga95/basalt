@@ -9,7 +9,6 @@
 #include "basalt/model/split_hooks.hpp"
 #include "basalt/platform/mapped_file.hpp"
 #include "models/ernie55/context_policy.hpp"
-#include "models/ernie55/decode_moe.hpp"
 #include "models/ernie55/dspark.hpp"
 #include "models/ernie55/pack.hpp"
 
@@ -94,7 +93,6 @@ public:
         std::shared_ptr<core::ExpertTier> tier;
         float* h_x = nullptr;
         float* h_rows = nullptr;
-        std::unique_ptr<DecodeMoe> dec;   ///< the decode windows' experts (after `tier`: it goes first)
     };
     /// The expert tier and the pinned rows it shares: one per model card of a layer split, whatever the sessions.
     SharedTier& shared_tier(int card = 0) const { return shared_tier_[(size_t) card]; }
