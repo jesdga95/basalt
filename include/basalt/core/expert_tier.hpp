@@ -30,7 +30,6 @@
 #include <cuda_runtime.h>
 
 #include <atomic>
-
 #include <cstdint>
 #include <chrono>
 #include <functional>
@@ -77,9 +76,10 @@ struct ExpertTierSpec {
     // workers rather than each holding half of them idle. Default null: every other model starts its own pool, unchanged.
     std::shared_ptr<kernels::cpu::ExpertPool> shared_pool;
     std::string expert_profile;   ///< the routing order of the experts (empty: the file's own)
-    /// When this tier covers only a slice of the model's layers (a `--gpu-mode split` card) but the profile ranks
-    /// them all: the full profile's layer count and this tier's first layer in it, so `load_rank` slices the
-    /// profile to this tier's layers (core::build_expert_rank). 0/0: the tier owns the whole profile.
+    /// When this tier covers only a slice of the model's layers (a `--gpu-mode split` card): the model's total MoE
+    /// layer count and this tier's first layer in it. Used both to slice a full-model expert profile in `load_rank`
+    /// (`core::build_expert_rank`) and to share the machine's RAM room proportionally across split tiers when
+    /// computing `plan_homes`'s `ram_cap` (`core::policy::split_ram_share`). 0/0: the tier owns every MoE layer.
     int profile_layers = 0;
     int profile_layer_lo = 0;
     /// CPU uses that earn a slot (policy::count_use) for every placement; 0: the repeat-miss rule with RAM holding all
@@ -129,6 +129,23 @@ struct ExpertTierSpec {
     /// table of the experts the GPUs hold that the model's decode windows route with (ExpertTier::publish_held).
     int route_tail_skip = 0;
     float route_prior = 0.0f;
+};
+
+// The word a model's weighted sum waits for on its own stream: armed with the value the sum was queued behind, the
+// host writes it once the CPU pool's and any second card's rows landed - or on any way out of the block, so a stream
+// never waits for good. The fence matters: what the host wrote before the word must be visible to the work queued
+// behind it.
+struct JoinWord {
+    uint32_t* word = nullptr;
+    uint32_t value = 0;
+    bool armed = false;
+    ~JoinWord() { raise(); }
+    void raise() {
+        if (!armed) return;
+        std::atomic_thread_fence(std::memory_order_release);   // the rows before the word
+        *(volatile uint32_t*) word = value;
+        armed = false;
+    }
 };
 
 /// The tier is the peer of every model that runs it (model/peer_hooks.hpp): each second card holds the second-card homes of
