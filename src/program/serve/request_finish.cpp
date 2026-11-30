@@ -26,6 +26,7 @@ bool Request::leave_in_slot() {
         ok = slot_leave();
     }
     if (slot_swapped) {
+        runtime_.ckd_finish();   // a checkpoint save of this request may still be landing in the chain about to be replaced
         slot_swapped = false;
         runtime_.solo_out = nullptr;
         runtime_.live = std::move(solo_book.live);
