@@ -371,6 +371,13 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
         }
     }
     stamp(a, 6);
+    if constexpr (SPLIT) {
+        if (a.single_in_place && T == 1) {   // this block's slice of the state after the row, where it was read
+            float* sb = const_cast<float*>(a.state) + ((size_t) (rg * RPG) * a.h_v + gh) * S + col;
+#pragma unroll
+            for (int r = 0; r < RPG; ++r) sb[r * row_stride] = s[r];
+        }
+    }
     if constexpr (!SPLIT) {
         if (a.state_out != nullptr) {   // every row kept: the commit's state and conv history, from registers
             float* ob = a.state_out + ((size_t) (rg * RPG) * a.h_v + gh) * S + col;

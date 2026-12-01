@@ -1052,6 +1052,7 @@ private:
             st_.dctx_from = 0;
             wide_ = false;
             st_.alt_ready = false;
+            st_.state_written = false;
             if (m_.n_gdn &&
                 cudaMemsetAsync(st_.gdn, 0, (size_t) m_.n_gdn * st_.gdn_floats * 4, st_.stream) != cudaSuccess)
                 return fail("clearing the recurrent state failed");
@@ -1059,6 +1060,7 @@ private:
             if (!each_later_card([&](Model& card, SessionState& ss, int dev) {
                 const core::OnDevice on(dev);
                 ss.alt_ready = false;
+                ss.state_written = false;
                 if (card.n_gdn &&
                     cudaMemsetAsync(ss.gdn, 0, (size_t) card.n_gdn * ss.gdn_floats * 4, ss.stream) != cudaSuccess)
                     cleared = false;
@@ -1087,10 +1089,15 @@ private:
         };
         const bool swapped = take_row(st_);
         st_.alt_ready = false;
+        // a batch window of one row wrote its state in place: the row is kept (it cannot be undone) and only the conv
+        // history is committed
+        const bool written = st_.state_written;
+        st_.state_written = false;
+        if (written && n != 1) return fail(m_.o.arch + ": a one-row window's state was written in place and its row is not kept");
         if (n > 0 && !swapped && m_.n_gdn) {
             cudaEventRecord(st_.fork, st_.stream);
             cudaStreamWaitEvent(st_.side, st_.fork, 0);
-            commit_window(m_, st_, (int) n, st_.side);
+            commit_window(m_, st_, (int) n, st_.side, written);
             cudaEventRecord(st_.join, st_.side);
             commit_pending_ = true;
         }
@@ -1098,10 +1105,12 @@ private:
             const core::OnDevice on(dev);
             const bool card_swapped = take_row(ss);
             ss.alt_ready = false;
+            const bool card_written = ss.state_written;
+            ss.state_written = false;
             if (n > 0 && !card_swapped && card.n_gdn) {
                 cudaEventRecord(ss.fork, ss.stream);
                 cudaStreamWaitEvent(ss.side, ss.fork, 0);
-                commit_window(card, ss, (int) n, ss.side);
+                commit_window(card, ss, (int) n, ss.side, card_written);
                 cudaEventRecord(ss.join, ss.side);
                 commit_pending_ = true;
             }

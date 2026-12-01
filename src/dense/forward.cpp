@@ -709,7 +709,7 @@ void mtp_input(Model& m, const float* emb, const float* hid, float* cat, int n, 
 
 }  // namespace
 
-void commit_window(Model& m, SessionState& st, int n, cudaStream_t s) {
+void commit_window(Model& m, SessionState& st, int n, cudaStream_t s, bool conv_only) {
     const Geometry& g = m.g;
     const int C = g.conv_channels();
     if (m.n_gdn == 0 || n <= 0) return;
@@ -728,6 +728,7 @@ void commit_window(Model& m, SessionState& st, int n, cudaStream_t s) {
     a.h_v = g.gdn_v_heads;
     a.n_layers = m.n_gdn;
     a.n_keep = st.n_keep;
+    a.conv_only = conv_only ? 1 : 0;
     kernels::gdn_commit_layers(a, s, 64, n);
 }
 
@@ -954,6 +955,7 @@ void batch_gdn(Model& m, const Layer& L, int gi, const BatchSeg* segs, int S, in
     const void* xq = wnorm(m, b.x, L.attn_norm, b.xn, L.qkv.type, H, rows, g.eps, s);
     kernels::DecRecArgs a = gdn_args(m, L);
     a.qkv = b.rq;
+    a.single_in_place = true;   // a one-row segment's state goes straight back (stage_batch marks its session)
     // the gates once per row and head (they read b.xn only), beside the qkv/z product
     cudaEventRecord(m.gate_fork, s);
     cudaStreamWaitEvent(m.gate_side, m.gate_fork, 0);
@@ -1031,7 +1033,8 @@ void stage_batch(Model& m, const BatchSeg* segs, int S, const int32_t* tokens, c
     for (int k = 0; k < S; ++k) {
         SessionState& st = *segs[k].st;
         const int T = segs[k].T;
-        st.alt_ready = false;   // the batch recurrence leaves its state to the commit
+        st.alt_ready = false;   // the batch recurrence leaves its state to the commit, but a one-row segment's
+        st.state_written = T == 1 && m.n_gdn > 0;   // state, which it writes in place (the commit keeps the conv history)
         tab.pos0[k] = (int32_t) segs[k].pos;
         tab.first[k] = {st.gdn, rows, 0, T, T, k, (int32_t) segs[k].pos};
         tab.sdst[k] = {st.rec_qkv, st.rec_h, st.rec_gate, st.rec_beta};

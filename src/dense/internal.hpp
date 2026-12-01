@@ -250,6 +250,7 @@ struct SessionState {
     float* gdn_alt = nullptr;
     float* gdn_first = nullptr;                  // the buffer gdn started as
     bool alt_ready = false;
+    bool state_written = false;                  // a batch window of one row wrote its state in place: the commit is the conv history's
     size_t gdn_floats = 0;                       // per layer
     std::vector<uint16_t*> kc, vc;               // per attention layer: [cell][n_kv][head_dim] fp16 (null with int8)
     std::vector<kernels::KvInt8> kq;             // per attention layer: the int8 cache ({} with fp16)
@@ -356,7 +357,7 @@ bool prompt_split_read(Stage& stage, Model& main, SessionState& st, const int32_
                       const std::function<void(int)>& progress, const std::function<bool()>& stop, std::string& err);
 
 /// The commit of the last window's first n rows into the recurrent state.
-void commit_window(Model& m, SessionState& st, int n, cudaStream_t s);
+void commit_window(Model& m, SessionState& st, int n, cudaStream_t s, bool conv_only = false);
 
 /// The block drafter's context from the last window's first n rows (st.dacc) at positions pos.. .
 bool block_ctx_window(Model& m, SessionState& st, int n, int64_t pos, std::string& err);
