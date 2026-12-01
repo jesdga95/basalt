@@ -611,7 +611,7 @@ __global__ void __launch_bounds__(HDW) attn_qk_prepare_kernel(const In* q_full, 
 }
 
 __global__ void dyn_conv2_kernel(const float* x, const float* dyn, int64_t ld_dyn, const float* __restrict__ base, float* out,
-                                 int64_t T, int64_t H, int group) {
+                                 int64_t T, int64_t H, int group, WindowSegs segs) {
     pdl_launch_dependents();
     pdl_wait();
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -620,7 +620,7 @@ __global__ void dyn_conv2_kernel(const float* x, const float* dyn, int64_t ld_dy
     const int64_t groups = H / group;
     const float* dr = dyn + t * ld_dyn;
     float acc = (base[c] + dr[c / group]) * x[i];
-    if (t > 0) acc += (base[H + c] + dr[groups + c / group]) * x[i - H];
+    if (t > seg_first(segs, (int) t)) acc += (base[H + c] + dr[groups + c / group]) * x[i - H];
     out[i] = acc;
 }
 
@@ -984,9 +984,10 @@ void attn_qk_prepare_bf16(const uint16_t* q_full, const uint16_t* k, const uint1
 }
 
 void dyn_conv2(const float* x, const float* dyn, int64_t ld_dyn, const float* base, float* out, int64_t T, int64_t H,
-               int group, void* stream) {
+               int group, void* stream, const WindowSegs* segs) {
     if (T <= 0) return;
-    launch_pdl(dyn_conv2_kernel, blocks_for(T * H), dim3(256), 0, (cudaStream_t) stream, x, dyn, ld_dyn, base, out, T, H, group);
+    launch_pdl(dyn_conv2_kernel, blocks_for(T * H), dim3(256), 0, (cudaStream_t) stream, x, dyn, ld_dyn, base, out, T, H, group,
+               segs ? *segs : WindowSegs{});
     check("dyn_conv2");
 }
 

@@ -6,6 +6,7 @@
 
 #include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/rope_scaling.hpp"
+#include "basalt/kernels/window_segs.hpp"
 
 #include <cstdint>
 
@@ -91,9 +92,10 @@ void attn_gate_bf16(const float* attn, const uint16_t* q_full, int64_t T, int n_
 
 /// A block drafter's two-tap grouped dynamic convolution along a block's rows (DFlash 2):
 /// out[t][c] = sum over o in {0, 1} of (base[o][c] + dyn[t][o * groups + c / group]) * x[t - o][c], x[-1] = 0.
-/// x, out [T][H]; base [2][H]; dyn rows `ld_dyn` floats apart.
+/// x, out [T][H]; base [2][H]; dyn rows `ld_dyn` floats apart. `segs`: the rows are several sequences' (x[-1] = 0 at each
+/// segment's first row), one launch.
 void dyn_conv2(const float* x, const float* dyn, int64_t ld_dyn, const float* base, float* out, int64_t T, int64_t H,
-               int group, void* stream);
+               int group, void* stream, const WindowSegs* segs = nullptr);
 /// How candidate_path picks: temperature <= 0 the best score; above 0 a draw from softmax(score / temperature) on
 /// Philox's draft stream at (seed, pos0 + position).  q_ids / q_p (optional, device [n][top]): the candidates and the
 /// distribution the pick came from (one-hot at the best for an argmax pick), what speculative sampling keeps drafts by.

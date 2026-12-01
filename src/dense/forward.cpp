@@ -1325,10 +1325,11 @@ bool block_draft_batch(Model& m, SessionState* const* sts, const int32_t* anchor
     embed_rows(m, b.tok, R, s);
     const kernels::RopeSpec rope = block_rope(bd);
     // the dynamic convolution runs along each block's own rows into b.bh
+    kernels::WindowSegs wsegs;
+    wsegs.n = S;
+    for (int k = 0; k <= S; ++k) wsegs.row0[k] = r0[k];
     const auto conv = [&](const float* x, const float* dyn, int64_t ld_dyn, const float* base) {
-        for (int k = 0; k < S; ++k)
-            kernels::dyn_conv2(x + (size_t) r0[k] * H, dyn + (size_t) r0[k] * ld_dyn, ld_dyn, base, b.bh + (size_t) r0[k] * H,
-                               widths[k], H, bd.conv_group, s);
+        kernels::dyn_conv2(x, dyn, ld_dyn, base, b.bh, R, H, bd.conv_group, s, &wsegs);
     };
     for (size_t l = 0; l < bd.layers.size(); ++l) {
         const BlockDrafter::Layer& D = bd.layers[l];
@@ -1336,6 +1337,8 @@ bool block_draft_batch(Model& m, SessionState* const* sts, const int32_t* anchor
         prod(m, D.conv_a, wnorm(m, b.x, D.attn_norm, b.xn, D.conv_a.type, H, R, bd.eps, s), b.dyn, R, s);
         conv(b.xn, b.dyn, D.conv_a.rows, D.base_a);
         prod_group(m, b.bh, wact(m, b.bh, D.q.type, H, R, s), D.q.type, {{&D.q, b.bq}, {&D.k, b.bk}, {&D.v, b.bv}}, R, s);
+        kernels::GqaWindowSeg gs[kernels::kWindowSegsMax];
+        int64_t cells = 0;
         for (int k = 0; k < S; ++k) {
             SessionState& st = *sts[k];
             const size_t q0 = (size_t) r0[k];
@@ -1343,10 +1346,18 @@ bool block_draft_batch(Model& m, SessionState* const* sts, const int32_t* anchor
             kernels::attn_qk_prepare(b.bq + q0 * AQ, b.bk + q0 * KV, b.bv + q0 * KV, D.q_norm, D.k_norm, bd.eps, rope,
                                      b.bpos + q0 * 3, B, bd.n_head, bd.n_kv, b.bqo + q0 * AQ, st.dk[l], st.dv[l], pos[k], s,
                                      bd.head_dim, false, st.dctx_cap);
-            const int64_t min_pos = std::clamp<int64_t>(st.dctx_from, 0, pos[k]);   // context below dctx_from is gone
-            kernels::gqa_window_attn(b.bqo + q0 * AQ, st.dk[l], st.dv[l], bd.n_head, bd.n_kv, bd.head_dim, pos[k], B, pos[k] + B,
-                                     bd.window, st.dctx_cap, b.battn, st.dctx_cap, b.bao + q0 * AQ, s, false, {}, min_pos);
+            gs[k].k_cache = st.dk[l];
+            gs[k].v_cache = st.dv[l];
+            gs[k].pos0 = pos[k];
+            gs[k].T = B;
+            gs[k].hi = pos[k] + B;
+            gs[k].window = bd.window;
+            gs[k].cap = st.dctx_cap;
+            gs[k].min_pos = std::clamp<int64_t>(st.dctx_from, 0, pos[k]);   // context below dctx_from is gone
+            cells = std::max<int64_t>(cells, st.dctx_cap);
         }
+        // every block's attention in one launch (a drafter's rows: the launch shape may differ from a lone block's)
+        kernels::gqa_window_attn_segs(b.bqo, bd.n_head, bd.n_kv, bd.head_dim, gs, S, b.battn, cells, b.bao, s, true);
         prod(m, D.o, wact(m, b.bao, D.o.type, AQ, R, s), b.tmp, R, s);
         conv(b.tmp, b.dyn + 2 * groups, D.conv_a.rows, D.base_a + 2 * H);
         kernels::add_scaled(b.x, b.bh, nullptr, (int64_t) R * H, s);
