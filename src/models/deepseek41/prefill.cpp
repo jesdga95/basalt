@@ -11,6 +11,7 @@
 
 #include "basalt/artifact/dequant.hpp"
 #include "models/deepseek41/engram_rows.hpp"
+#include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/deepseek41/attn_index.hpp"
 #include "basalt/models/deepseek41/kernels.hpp"
@@ -78,6 +79,7 @@ public:
                 if (e) cudaEventDestroy(e);
             if (cd_[c].stage_free) cudaEventDestroy(cd_[c].stage_free);
             if (cd_[c].stage_ready) cudaEventDestroy(cd_[c].stage_ready);
+            if (cd_[c].stage_raw) cudaFree(cd_[c].stage_raw);
             if (cd_[c].stage_st) cudaStreamDestroy(cd_[c].stage_st);
             cd_[c].ffn.reset();
         }
@@ -140,6 +142,14 @@ public:
             cudaEventRecord(cd.stage_host[0], cd.stage_st);
             cudaEventRecord(cd.stage_host[1], cd.stage_st);
             cudaEventRecord(cd.stage_free, st_[c]);
+            const EngramInfo& en0 = m_.pack().engram;
+            if (!en0.layers.empty()) {
+                cd.stage_raw_bytes = (size_t) cap_ * (size_t) en0.hash.n_cols() * en0.row_bytes;
+                if (cudaMalloc((void**) &cd.stage_raw, cd.stage_raw_bytes) != cudaSuccess) {
+                    err = "out of device memory for the Engram rows";
+                    return false;
+                }
+            }
             cd.wait_ev.assign(m_.pack().engram.layers.size() * 2, nullptr);
             for (cudaEvent_t& e : cd.wait_ev)
                 if (cudaEventCreate(&e) != cudaSuccess) {
@@ -293,10 +303,11 @@ private:
         r.open.clear();
     }
 
-    // Dequantizes one Engram layer's rows into `card`'s rows_all ahead of that layer and copies them on the card's
-    // staging stream, so the CPU dequant and the H2D land under the layers that run before it. Two host pieces
-    // alternate: a piece's slot is refilled only once its own copy is done. The layer's stream waits on stage_ready
-    // where it reads the rows; the copies wait on stage_free, the previous user of rows_all.
+    // Fills `card`'s rows_all with one Engram layer's rows ahead of that layer, on the card's staging stream, so the
+    // H2D and the dequant land under the layers that run before it. A raw format the card expands (`iq_dequant_f32`)
+    // crosses as its own bytes and is dequantized there; any other expands on the CPU into two pinned pieces, a piece's
+    // slot refilled only once its own copy is done. The layer's stream waits on stage_ready where it reads the rows;
+    // the work waits on stage_free, the previous user of rows_all.
     bool stage_engram(size_t k, int card, int T, const EngramInfo& en, int n_cols, EngramReads& cur, EngramTiming& t) {
         Card& cd = cd_[(size_t) card];
         core::OnDevice here(dev_[(size_t) card]);
@@ -307,7 +318,15 @@ private:
         const auto io0 = std::chrono::steady_clock::now();
         if (!m_.engram_reader().collect(cur.tickets[k], err_)) return false;
         t.io += ms_since(io0, std::chrono::steady_clock::now());
+        const size_t raw_bytes = nr * en.row_bytes;
         DS_CUDA(cudaStreamWaitEvent(cd.stage_st, cd.stage_free, 0));
+        if (nr > 0 && en.row_values == 256 && en.row_bytes == kernels::iq_row_bytes(en.type, 256) &&
+            kernels::embed_type_supported(en.type) && raw_bytes <= cd.stage_raw_bytes) {
+            DS_CUDA(cudaMemcpyAsync(cd.stage_raw, raw(cur, k), raw_bytes, cudaMemcpyHostToDevice, cd.stage_st));
+            kernels::iq_dequant_f32(en.type, cd.stage_raw, (int64_t) nr * 256, cd.rows_all, cd.stage_st);
+            DS_CUDA(cudaEventRecord(cd.stage_ready, cd.stage_st));
+            return true;
+        }
         for (size_t p0 = 0, q = 0; p0 < nr; p0 += piece, ++q) {
             const size_t np = std::min(piece, nr - p0);
             float* const rows_f = base + (q & 1) * piece * 256;
@@ -363,6 +382,8 @@ private:
         uint8_t* q8 = nullptr;
         cudaStream_t stage_st = nullptr;          // the Engram H2D copies of the layer ahead, beside this card's stream
         cudaEvent_t stage_host[2] = {nullptr, nullptr};   // a host piece's copy is done, so its slot may be refilled
+        uint8_t* stage_raw = nullptr;             // a chunk's raw Engram rows, expanded on the card
+        size_t stage_raw_bytes = 0;
         cudaEvent_t stage_ready = nullptr;        // the staged layer's last copy is done
         cudaEvent_t stage_free = nullptr;         // the last user of rows_all is done with it
         std::vector<cudaEvent_t> wait_ev;         // [2 per Engram layer] the layer's stream around its wait
@@ -609,12 +630,14 @@ private:
                 if (!bias) bias = wf(il, "exp_probs_b.bias");
                 const float* nx = cd.normed + (size_t) r1 * n;
                 router(nx, wf(il, "ffn_gate_inp.weight"), bias, Tf, ra, cd.rlogits, cd.ids, cd.rw, st);
-                const bool ok_r = cd.ffn ? cd.ffn->routed(il, Tf, nx, cd.ids, cd.rw, cd.moe, st, err)
-                                         : op_[card]->routed_experts_batch(il, pos0 + r1, Tf, nx, cd.ids, cd.rw, K, cd.moe, (int) n, st, err);
-                if (!ok_r) return fail(err);
-                const bool ok_s = cd.ffn ? cd.ffn->shared(il, Tf, nx, cd.sh, st, err)
-                                         : op_[card]->shared_expert_batch(il, pos0 + r1, Tf, nx, cd.sh, (int) n, st, err);
-                if (!ok_s) return fail(err);
+                if (cd.ffn) {
+                    cd.ffn->prepare_routed(il, Tf, cd.ids, st);
+                    if (!cd.ffn->shared(il, Tf, nx, cd.sh, st, err)) return fail(err);
+                    if (!cd.ffn->routed(il, Tf, nx, cd.ids, cd.rw, cd.moe, st, err)) return fail(err);
+                } else {
+                    if (!op_[card]->routed_experts_batch(il, pos0 + r1, Tf, nx, cd.ids, cd.rw, K, cd.moe, (int) n, st, err)) return fail(err);
+                    if (!op_[card]->shared_expert_batch(il, pos0 + r1, Tf, nx, cd.sh, (int) n, st, err)) return fail(err);
+                }
                 dump_rows("ffn_moe_out", il, pos0 + r1, Tf, cd.moe, n, card);
                 dump_rows("ffn_shexp", il, pos0 + r1, Tf, cd.sh, n, card);
                 add(cd.moe, cd.sh, cd.sum, (int) (Tf * n), st);

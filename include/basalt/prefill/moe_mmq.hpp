@@ -61,7 +61,24 @@ struct Product {
     int64_t ld_dst = 0;
     /// The rows MMQ sizes its tile against (it takes its smallest tile of at least this many); 0: max_rows.
     int64_t opt_rows = 0;
+    /// Optional device array of `n` weight matrix pointers (one per expert); when set, overrides `w` + `expert_bytes`.
+    const void* const* w_ptrs = nullptr;
 };
+
+/// Optional per-expert NVFP4 FP32 scale tails {s_gate, s_up, s_down, 0} for `swiglu_clamped_quantize`.
+struct ClampedTails {
+    const uint8_t* const* ptrs = nullptr;
+    const uint8_t* blobs = nullptr;
+    size_t stride = 0, tail_off = 0;
+    const int32_t* bounds = nullptr;
+    int n = 0;
+};
+
+/// Fused clamped SwiGLU + q8_1 MMQ quantization (requires `n_ff % 4 == 0`): if `up == nullptr`, `gate` is split
+/// [rows][2 * n_ff] (gate then up); otherwise `gate` and `up` are separate [rows][n_ff] matrices. Output `xq` is
+/// quantized for weights of `d_type`.
+void swiglu_clamped_quantize(const float* gate, const float* up, void* xq, int d_type, int64_t rows, int64_t n_ff,
+                             float limit, void* stream, const ClampedTails* tails = nullptr);
 
 /// Readies on the current device every tile `Context::run` may launch for weights of `ggml_type` with `w_rows` rows (its
 /// kernels loaded, their shared memory limit raised): done at a tile's first launch, that waits for the copies queued on
