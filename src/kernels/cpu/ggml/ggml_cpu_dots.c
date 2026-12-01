@@ -2092,35 +2092,18 @@ static inline void mxfp8_terms(__m256 acc, const float * q, int pr, __m128 ue2, 
 
 // Four tokens' lane sums reduced together via hadd, matching mxfp8_terms bit-for-bit:
 // (l0 + l1) + (l2 + l3) per sub-block, times 256, then (fp16 scale * UE8M0 scale) * sum, added to sum in sub-block order.
+// Both sub-blocks are multiplied in one 256-bit vector before 128-bit adds so FP contraction cannot fuse mul+add into FMA.
 static inline __m128 mxfp8_add_terms4(__m128 sum, __m256 a0, __m256 a1, __m256 a2, __m256 a3,
                                       __m128 dy0, __m128 dy1, __m128 ue0, __m128 ue1) {
     const __m256 dv = _mm256_mul_ps(_mm256_hadd_ps(_mm256_hadd_ps(a0, a1), _mm256_hadd_ps(a2, a3)), _mm256_set1_ps(256.0f));
-    const __m128 t0 = _mm_mul_ps(_mm_mul_ps(dy0, ue0), _mm256_castps256_ps128(dv));
-    const __m128 t1 = _mm_mul_ps(_mm_mul_ps(dy1, ue1), _mm256_extractf128_ps(dv, 1));
-    return _mm_add_ps(_mm_add_ps(sum, t0), t1);
+    const __m256 dy = _mm256_insertf128_ps(_mm256_castps128_ps256(dy0), dy1, 1);
+    const __m256 ue = _mm256_insertf128_ps(_mm256_castps128_ps256(ue0), ue1, 1);
+    const __m256 t = _mm256_mul_ps(_mm256_mul_ps(dy, ue), dv);
+    return _mm_add_ps(_mm_add_ps(sum, _mm256_castps256_ps128(t)), _mm256_extractf128_ps(t, 1));
 }
 
 static inline __m128 mxfp8_load_dy4(const float * const * pt, int base, size_t off) {
     return _mm_setr_ps(pt[base + 0][off], pt[base + 1][off], pt[base + 2][off], pt[base + 3][off]);
-}
-
-// Eight tokens' lane sums reduced into one __m256 running sum (keeping all 8 sums in a single ymm register).
-static inline __m256 mxfp8_add_terms8(__m256 sum,
-                                      __m256 a0, __m256 a1, __m256 a2, __m256 a3,
-                                      __m256 a4, __m256 a5, __m256 a6, __m256 a7,
-                                      const float * const * pt, size_t doff, __m256 ue0, __m256 ue1) {
-    const __m256 c256 = _mm256_set1_ps(256.0f);
-    const __m256 dv0 = _mm256_mul_ps(_mm256_hadd_ps(_mm256_hadd_ps(a0, a1), _mm256_hadd_ps(a2, a3)), c256);
-    const __m256 dv1 = _mm256_mul_ps(_mm256_hadd_ps(_mm256_hadd_ps(a4, a5), _mm256_hadd_ps(a6, a7)), c256);
-    const __m256 dva = _mm256_permute2f128_ps(dv0, dv1, 0x20);
-    const __m256 dvb = _mm256_permute2f128_ps(dv0, dv1, 0x31);
-    const __m256 dy0 = _mm256_setr_ps(pt[0][doff], pt[1][doff], pt[2][doff], pt[3][doff],
-                                      pt[4][doff], pt[5][doff], pt[6][doff], pt[7][doff]);
-    const __m256 dy1 = _mm256_setr_ps(pt[0][doff + 1], pt[1][doff + 1], pt[2][doff + 1], pt[3][doff + 1],
-                                      pt[4][doff + 1], pt[5][doff + 1], pt[6][doff + 1], pt[7][doff + 1]);
-    const __m256 t0 = _mm256_mul_ps(_mm256_mul_ps(dy0, ue0), dva);
-    const __m256 t1 = _mm256_mul_ps(_mm256_mul_ps(dy1, ue1), dvb);
-    return _mm256_add_ps(_mm256_add_ps(sum, t0), t1);
 }
 
 // 2-4 tokens: interleave both half-blocks (pr = 0, 1) across tokens so 4, 6, or 8 independent FMA chains hide FMA latency.
@@ -2168,12 +2151,12 @@ static void mxfp8_row_mt_##NT(const block_mxfp8 * xr, int nb, const float * cons
     for (int t = 0; t < NT; ++t) out_sum[t] = tmp[t]; \
 }
 
-// 5-6 tokens: NT independent FMA chains with all running sums packed into one __m256.
+// 5-6 tokens: NT independent FMA chains per half-block with running sums held in two __m128 registers.
 #define DEFINE_MXFP8_ROW_HI(NT) \
 static void mxfp8_row_mt_##NT(const block_mxfp8 * xr, int nb, const float * const * p, float * out_sum) { \
     const float * pt[8]; \
     for (int t = 0; t < 8; ++t) pt[t] = p[t < NT ? t : 0]; \
-    __m256 sum = _mm256_setzero_ps(); \
+    __m128 sum0 = _mm_setzero_ps(), sum1 = _mm_setzero_ps(); \
     for (int ib = 0; ib < nb; ++ib) { \
         const block_mxfp8 * x = xr + ib; \
         const size_t qoff = (size_t) ib * MXFP8_PREP_BLOCK; \
@@ -2192,15 +2175,18 @@ static void mxfp8_row_mt_##NT(const block_mxfp8 * xr, int nb, const float * cons
                 const __m256 w1 = _mm256_cvtph_ps(_mm256_extracti128_si256(h, 1)); \
                 for (int t = 0; t < NT; ++t) acc[t] = _mm256_fmadd_ps(w1, _mm256_loadu_ps(pt[t] + o + 8), acc[t]); \
             } \
-            const __m256 ue0 = _mm256_set1_ps(mxfp8_ue8m0_to_fp32(x->d[2 * pr])); \
-            const __m256 ue1 = _mm256_set1_ps(mxfp8_ue8m0_to_fp32(x->d[2 * pr + 1])); \
-            sum = mxfp8_add_terms8(sum, acc[0], acc[1], acc[2], acc[3], acc[4], \
-                                   acc[5 < NT ? 5 : 0], acc[0], acc[0], \
-                                   pt, qoff + 128 + 2 * pr, ue0, ue1); \
+            const __m128 ue0 = _mm_set1_ps(mxfp8_ue8m0_to_fp32(x->d[2 * pr])); \
+            const __m128 ue1 = _mm_set1_ps(mxfp8_ue8m0_to_fp32(x->d[2 * pr + 1])); \
+            const size_t doff = qoff + 128 + 2 * pr; \
+            sum0 = mxfp8_add_terms4(sum0, acc[0], acc[1], acc[2], acc[3], \
+                                    mxfp8_load_dy4(pt, 0, doff), mxfp8_load_dy4(pt, 0, doff + 1), ue0, ue1); \
+            sum1 = mxfp8_add_terms4(sum1, acc[4], acc[5 < NT ? 5 : 0], acc[0], acc[0], \
+                                    mxfp8_load_dy4(pt, 4, doff), mxfp8_load_dy4(pt, 4, doff + 1), ue0, ue1); \
         } \
     } \
     float tmp[8]; \
-    _mm256_storeu_ps(tmp, sum); \
+    _mm_storeu_ps(tmp, sum0); \
+    _mm_storeu_ps(tmp + 4, sum1); \
     for (int t = 0; t < NT; ++t) out_sum[t] = tmp[t]; \
 }
 
