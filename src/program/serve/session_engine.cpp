@@ -1180,7 +1180,8 @@ Flow SessionRequest::read_to(int64_t to) {
             at += b.n_rows;
         } else {
             const int64_t text_end = next_block_ < blocks_.size() ? std::min(to, blocks_[next_block_].at) : to;
-            const int chunk = rt_.batch_on() && !rt_.bs[(size_t) rt_.active_slot()].active ? rt_.session().prefill_window_rows() : 0;
+            const int chunk = rt_.batch_on() && rt_.batch_running() && !rt_.bs[(size_t) rt_.active_slot()].active
+                                  ? rt_.session().prefill_window_rows() : 0;
             const int64_t end = chunk > 0 ? std::min(text_end, at + chunk) : text_end;
             basalt::model::PrefillRequest pr;
             pr.tokens = ids32.data() + at;
