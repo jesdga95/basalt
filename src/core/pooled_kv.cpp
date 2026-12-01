@@ -132,6 +132,24 @@ uint64_t PooledKv::least_backing() const {
     return n + unmapped_;
 }
 
+uint64_t PooledKv::growth(int64_t positions) const {
+    uint64_t n = backed_ == 0 && positions > 0 ? unmapped_ : 0;
+    for (size_t i = 0; i < arrays_.size(); ++i) n += arrays_[i]->growth(want_bytes(cell_[i], fixed_[i], positions, arrays_[i]->capacity()));
+    return n;
+}
+
+bool PooledKv::usable() const {
+    for (const auto& a : arrays_)
+        if (!a->usable()) return false;
+    return true;
+}
+
+bool PooledKv::out_of_memory() const {
+    for (const auto& a : arrays_)
+        if (a->out_of_memory()) return true;
+    return false;
+}
+
 uint64_t PooledKv::position_bytes() const {
     uint64_t n = 0;
     for (uint64_t c : cell_) n += c;

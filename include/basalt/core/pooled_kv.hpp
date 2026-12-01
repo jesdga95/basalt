@@ -61,6 +61,12 @@ public:
     void set_unmapped(uint64_t bytes) { unmapped_ = bytes; }
     /// The device bytes back(1) maps from nothing: the fixed regions and one allocation step of every cache.
     uint64_t least_backing() const;
+    /// The device bytes back(positions) would map beyond what is mapped now (allocation rounding included).
+    uint64_t growth(int64_t positions) const;
+    /// False once a cache's map, clear or release could not be confirmed (ElasticArray::usable).
+    bool usable() const;
+    /// The last back() failed only because the device lacked the memory (nothing was mapped by the failing cache).
+    bool out_of_memory() const;
 
 private:
     std::vector<std::unique_ptr<ElasticArray>> arrays_;
