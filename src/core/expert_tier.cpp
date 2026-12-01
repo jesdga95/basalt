@@ -1247,7 +1247,7 @@ int ExpertTier::fetch(int layer, Lookup& lk, const Use* use) {
     for (int i = 0; i < lk.k; ++i)
         if (!lk.dev[i] && !lk.peer[i] && !lk.dropped[i]) ++(eligible(i) ? np : nf);
     // Learn the PCIe-bus vs. CPU split dynamically in both single-link (one/split) and dual-link (peer) modes so the
-    // machine's real PCIe bandwidth(s) and CPU DDR5 throughput stay balanced across narrow and wide windows.
+    // machine's real PCIe bandwidth(s) and CPU memory throughput stay balanced across narrow and wide windows.
     int left = core::policy::adaptive_bus_count(
         np, nf, bus_share_[core::policy::bus_regime(window_tokens_.load(std::memory_order_relaxed))].load(std::memory_order_relaxed));
     // A second card fetches a link-weighted share of the bus's misses over its own link into a scratch slot and computes

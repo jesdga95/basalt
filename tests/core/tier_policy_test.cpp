@@ -67,7 +67,7 @@ int main() {
         const int n = adaptive_peer_bus_count(b);
         CHECK(n >= 0 && n <= b - n);
     }
-    // asymmetric PCIe links: fast main (63 GB/s) + slow peer (7.8 GB/s) keeps misses on main; 2:1 gives 1/3 to peer;
+    // asymmetric PCIe links: fast main (8:1 link ratio) + slow peer keeps misses on main; 2:1 gives 1/3 to peer;
     // faster peer (1:4) shifts proportionally more misses to the peer without starving main
     CHECK(adaptive_peer_bus_count(4, 63.0, 7.8) == 0);
     CHECK(adaptive_peer_bus_count(6, 31.5, 15.75) == 2);
