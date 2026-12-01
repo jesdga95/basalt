@@ -979,6 +979,7 @@ private:
     Flow read_to(int64_t to) override;
     Flow read_windows(int64_t to, int fw);
     basalt::model::Result read_beside(basalt::model::PrefillRequest& pr, bool& failed);
+    bool yield_admission();
     Flow slot_bind() override { rt_.set_active(slot_b); return Flow::proceed; }
     // a slot's prompt lookup history: the conversation, then the token its first window feeds
     void slot_init(BSlot& sl) override {
@@ -1362,10 +1363,12 @@ Flow SessionRequest::read_to(int64_t to) {
         } else {
             const int64_t text_end = next_block_ < blocks_.size() ? std::min(to, blocks_[next_block_].at) : to;
             // a batch admission of a model that reads beside the windows reads one chunk of the canonical grid at a time (it
-            // ends at the next multiple of the chunk); a model that interleaves reads synchronized chunks while slots decode
-            const bool admission = rt_.batch_on() && !rt_.bs[(size_t) rt_.active_slot()].active;
-            const int grid = admission ? rt_.session().prefill_window_rows() : 0;
-            const int chunk = grid > 0 ? grid : admission && rt_.batch_running() ? rt_.session().prefill_interleave_rows() : 0;
+            // ends at the next multiple of the chunk), also with no slot decoding: a shorter request that arrives meanwhile
+            // may still have it give way (BYIELD); a model that interleaves reads synchronized chunks while slots decode
+            const auto idle = [&] { return !rt_.bs[(size_t) rt_.active_slot()].active; };
+            const int grid = (rt_.batch_on() || runtime_.admit_slot > 0) && idle() ? rt_.session().prefill_window_rows() : 0;
+            const int chunk = grid > 0 ? grid
+                              : rt_.batch_on() && rt_.batch_running() && idle() ? rt_.session().prefill_interleave_rows() : 0;
             const int64_t end = grid > 0 ? std::min(text_end, (at / grid + 1) * grid) : chunk > 0 ? std::min(text_end, at + chunk) : text_end;
             basalt::model::PrefillRequest pr;
             pr.tokens = ids32.data() + at;
@@ -1410,6 +1413,8 @@ Flow SessionRequest::read_to(int64_t to) {
             if (!runtime_.halted()) {
                 at = end;
                 resumed_chunk = 0;
+                // a shorter request waits (BYIELD): the read gives way at this chunk's end, its part kept in its slot
+                if (r.ok() && grid > 0 && at < text_end && yield_admission()) return Flow::quit;
                 if (r.ok() && at < text_end && !beside) {
                     if (!prompt_decode_windows(start, [&] { return rt_.prompt_window_ready(); },
                                                [&] { return rt_.next_batch_window(); })) return Flow::error;
@@ -1492,6 +1497,39 @@ basalt::model::Result SessionRequest::read_beside(basalt::model::PrefillRequest&
     credit.store(0);
     if (const int64_t k = reached.load(); k >= 0) runtime_.pp_reached = std::max(runtime_.pp_reached, k);
     return res;
+}
+
+// A batch admission's read gives way to a shorter waiting request when the server asks (BYIELD <slot>): the slot keeps the
+// prompt read so far (cells and running state at `at`, a chunk boundary of the canonical grid), marked partial, and the
+// same request goes on from there when it is admitted again (request_restore.cpp), reading the same chunks it would have.
+bool SessionRequest::yield_admission() {
+    const int b = runtime_.admit_slot;
+    if (b <= 0 || ppl != nullptr) return false;   // slot 0 is the solo session's
+    {
+        std::lock_guard<std::mutex> lk(runtime_.in_mu);
+        const std::string want = "BYIELD " + std::to_string(b);
+        auto it = std::find(runtime_.in_lines.begin(), runtime_.in_lines.end(), want);
+        if (it == runtime_.in_lines.end()) return false;
+        runtime_.in_lines.erase(it);
+    }
+    BSlot& sb = runtime_.bs[(size_t) b];
+    auto sfx = std::move(sb.sfx);
+    sb = BSlot{};
+    sb.sfx = std::move(sfx);
+    sb.ids.assign(ids32.begin(), ids32.begin() + at);
+    sb.imgs = runtime_.imgs_below(runtime_.req_imgs, at);
+    sb.cvec = runtime_.cvec_cached;
+    sb.cached = true;
+    sb.partial = true;
+    sb.partial_from0 = read_from == 0 || resumed_from0;
+    sb.checks = runtime_.checks;
+    sb.idle_busy = runtime_.busy_now();
+    yielded_at = at;
+    yielded_slot = b;
+    cancelled = true;
+    rt_.session().end_prompt();
+    basalt::log::info("basalt serve", "slot %d's read gives way at %lld of %lld tokens", b, (long long) at, (long long) n);
+    return true;
 }
 
 // Positions at..to as decode windows of up to `fw` rows, every row a prompt token: the rows a batch slot reads for the

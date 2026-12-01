@@ -1287,9 +1287,12 @@ class ProcessEngine:
                 with self.slot_cv:
                     turn = after_epoch is None or self.ctl_epoch > after_epoch or self.waiting <= 1
                 if turn and self.ctl.acquire(timeout=0.5):
-                    if self.alive():
+                    # a much shorter waiting request goes first: a decoder asking again is not held behind long reads
+                    with self.slot_cv:
+                        shorter = any(e is not entry and e[0] * 2 <= plen for e in self.wait_lens)
+                    if self.alive() and not shorter:
                         break
-                    self.ctl.release()                  # died or restarting while acquiring: not this request's engine
+                    self.ctl.release()                  # died or restarting while acquiring, or a shorter one goes first
                     turn = False
                 if not turn:
                     with self.slot_cv:
