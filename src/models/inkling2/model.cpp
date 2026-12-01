@@ -514,20 +514,24 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
                         !core::read_expert_profile(core::FileRange{req.expert_profile, 0, pb}, g.n_layers, g.n_expert, rank, slots, err))
                         return fail("expert profile " + req.expert_profile + ": " + err);
                 }
-                if (!plan_spill(g.n_layers, g.n_expert, stride, core::vmm::granularity(), rank, short_b, keep, spill_, err))
+                std::vector<int> visits((size_t) g.n_layers, 0);
+                for (const Visit& v : g.visits) ++visits[(size_t) v.layer];
+                if (!plan_spill(g.n_layers, g.n_expert, stride, core::vmm::granularity(), rank, short_b, keep, spill_, err, visits))
                     return fail(err + " (--max-context " + std::to_string(want) + ")");
                 has_spill_ = spill_.any();
                 if (has_spill_) {
-                    // the RAM experts, the most routed first (the profile's order; without one, layer by layer)
+                    // the RAM experts, the most routed first (the profile's order; without one, higher-visit layers first in turn)
                     for (const auto& [l, e] : rank)
                         if (!spill_.slot[(size_t) l].empty() && spill_.slot[(size_t) l][(size_t) e] >= g.n_expert - spill_.n_spill[(size_t) l])
                             spill_order_.emplace_back(l, e);
-                    if (rank.empty())
-                        for (int l = 0; l < g.n_layers; ++l)
-                            for (int e = 0; e < g.n_expert; ++e)
+                    if (rank.empty()) {
+                        for (int e = 0; e < g.n_expert; ++e)
+                            for (int l = g.n_layers - 1; l >= 0; --l)
                                 if (!on_card(l, e)) spill_order_.emplace_back(l, e);
-                    std::vector<int> visits((size_t) g.n_layers, 0);
-                    for (const Visit& v : g.visits) ++visits[(size_t) v.layer];
+                        std::stable_sort(spill_order_.begin(), spill_order_.end(), [&](const auto& a, const auto& b) {
+                            return std::max(1, visits[(size_t) a.first]) > std::max(1, visits[(size_t) b.first]);
+                        });
+                    }
                     heat_.start((size_t) g.n_layers * g.n_expert, g.n_expert, spill_order_, visits);
                     uint64_t ram = 0;
                     for (int l = 0; l < g.n_layers; ++l) ram += (uint64_t) spill_.n_spill[(size_t) l] * stride[(size_t) l];
