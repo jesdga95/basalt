@@ -18,6 +18,8 @@ struct ToolForm {
     /// The arguments as one JSON object of the tool's parameter schema (the param_* fields unused): fn_open NAME fn_mid
     /// ARGUMENTS fn_close, "{name}" in fn_mid standing for the name as a JSON string.
     bool json_args = false;
+    /// With json_args: the model writes the argument keys sorted, so they come in that order, the required ones in place.
+    bool sorted_args = false;
 };
 
 /// The running model's form; a tool grammar is refused until a model set it.
