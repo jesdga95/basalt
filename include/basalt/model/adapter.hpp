@@ -164,11 +164,11 @@ public:
     virtual Result prefill_chunk(const PrefillRequest& r) = 0;
     /// The canonical prompt chunk: a batch admission reads its prompt in chunks that end at multiples of it (absolute
     /// positions) or at the read's end, each on a worker thread beside the other sessions' decode windows, so the model's
-    /// prefill_chunk makes its card current itself and shares no scratch with decode windows; 0: prefill_interleave_rows().
+    /// prefill_chunk makes its card current itself and shares no scratch with decode windows; 0: reads stay exclusive.
     virtual int prefill_window_rows() const { return 0; }
-    /// A synchronized text chunk after which other sessions can decode (on the reading thread, between chunks); 0 keeps
-    /// the whole read exclusive.
-    virtual int prefill_interleave_rows() const { return 0; }
+    /// The fewest rows of such a chunk that read beside the windows; a shorter chunk is read on the serving thread between
+    /// rounds (a model that reads it as decode windows on the windows' scratch).
+    virtual int prefill_beside_rows() const { return 1; }
     /// A text read can return at a committed boundary, keeping the session's KV, running state and draft context.
     virtual bool prefill_yieldable() const { return false; }
     /// The rows a decode_batch call holds in all; 0: this model's sessions do not batch their windows.

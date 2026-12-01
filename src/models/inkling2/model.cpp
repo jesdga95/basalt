@@ -466,7 +466,7 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
                                                   std::to_string(per ? room / per : 0) + " positions" +
                                                   (fp8_ || int8_ || nvfp4_ ? ")" : "; --kv fp8 halves a position's bytes)")};
             }
-            kv_pool_[c].set_budget(free_b - kept);
+            kv_pool_[c].pool.set_budget(free_b - kept);
             return {};
         };
         if (cut_ > 0) {   // the layer split: each card holds its layers' experts (no spill), checked once they are placed
@@ -596,7 +596,7 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
                     int64_t lo = 0, hi = want;
                     while (lo < hi) {
                         const int64_t mid = lo + (hi - lo + 1) / 2;
-                        if (rest + (uint64_t) slots * one_on(c, mid, gran) <= kv_pool_[c].budget()) lo = mid;
+                        if (rest + (uint64_t) slots * one_on(c, mid, gran) <= kv_pool_[c].pool.budget()) lo = mid;
                         else hi = mid - 1;
                     }
                     return (long long) lo;
@@ -606,7 +606,7 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
                                   "KV pool%s: %.0f MiB, %lld positions across the %d slot%s (%lld a slot when all are full; one slot "
                                   "can reach %lld)",
                                   cards() > 1 ? (" on CUDA" + std::to_string(card_device(c))).c_str() : "",
-                                  (double) kv_pool_[c].budget() / (double) kMiB, each * n_sess, n_sess, n_sess == 1 ? "" : "s", each,
+                                  (double) kv_pool_[c].pool.budget() / (double) kMiB, each * n_sess, n_sess, n_sess == 1 ? "" : "s", each,
                                   reach(1));
             }
     }
@@ -1265,7 +1265,7 @@ uint64_t InklingModel::cpu_layers() const {
     return mask;
 }
 
-bool InklingModel::stage(int l, const uint8_t* want, void* stream, bool with_peer) const {
+bool InklingModel::stage(int l, const uint8_t* want, void* stream, bool with_peer, bool from_copies) const {
     const LayerWeights& w = layers_[(size_t) l];
     if (wedged() || loaned() > 0) return false;   // a loan lives in the staging: a read takes it back first
     if (w.n_spill == 0) return true;
@@ -1273,7 +1273,7 @@ bool InklingModel::stage(int l, const uint8_t* want, void* stream, bool with_pee
     const int n = with_peer ? w.n_spill : ram_n(l);   // the RAM experts' slots come first, the second card's last
     std::vector<const void*> card((size_t) w.n_spill, nullptr);   // [RAM slot] the expert's card copy, null: none
     std::vector<uint8_t> has((size_t) w.n_spill, 0);
-    if (layer_copies_[(size_t) l] > 0)
+    if (from_copies && layer_copies_[(size_t) l] > 0)
         for (int e = 0; e < ne; ++e)
             if (const int s = spill_.slot[(size_t) l][(size_t) e]; s >= keep) {
                 card[(size_t) (s - keep)] = copy_[(size_t) l * ne + e];
