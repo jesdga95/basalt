@@ -13,6 +13,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstdlib>
 
 namespace basalt::kernels::moe {
@@ -162,6 +163,188 @@ __global__ void __launch_bounds__(32 * kWarps) down_kernel(Experts e, const floa
         }
         sum = warp_sum(sum);
         if (lane == 0) y[(size_t) p * e.hidden + c] = sum * s_down;
+    }
+}
+
+// ---- the grouped forms: an expert's rows once against each of its pairs, every pair's sums as gate_up's and down's
+
+
+// a block: each expert's count, the first entry of its run and the active list (a warp scan), then each pair into its
+// expert's run (the order within a run is free: a pair's sums never meet another's)
+__global__ void __launch_bounds__(kMaxExperts) group_pairs_kernel(const int32_t* __restrict__ idx, int pairs, int n_expert,
+                                                                  int32_t* __restrict__ bounds, int32_t* __restrict__ pair,
+                                                                  int32_t* __restrict__ act) {
+    __shared__ int32_t cnt[kMaxExperts], cur[kMaxExperts], wsum[kMaxExperts / 32], wact[kMaxExperts / 32];
+    pdl_wait();
+    pdl_launch_dependents();
+    const int e = threadIdx.x, lane = e & 31, w = e >> 5;
+    cnt[e] = 0;
+    __syncthreads();
+    for (int i = e; i < pairs; i += blockDim.x) atomicAdd(&cnt[idx[i]], 1);
+    __syncthreads();
+    const int c = e < n_expert ? cnt[e] : 0, a = c > 0;
+    int incl = c, ai = a;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+        const int v = __shfl_up_sync(0xffffffffu, incl, o), u = __shfl_up_sync(0xffffffffu, ai, o);
+        if (lane >= o) { incl += v; ai += u; }
+    }
+    if (lane == 31) { wsum[w] = incl; wact[w] = ai; }
+    __syncthreads();
+    int base = 0, abase = 0;
+    for (int k = 0; k < w; ++k) { base += wsum[k]; abase += wact[k]; }
+    const int first = base + incl - c;
+    cur[e] = first;
+    if (e < n_expert) {
+        bounds[e] = first;
+        if (a) act[abase + ai - 1] = e;
+    }
+    if (e == n_expert - 1) {
+        bounds[n_expert] = first + c;
+        act[n_expert] = abase + ai;
+    }
+    __syncthreads();
+    for (int i = e; i < pairs; i += blockDim.x) pair[atomicAdd(&cur[idx[i]], 1)] = i;
+}
+
+// one 16-value group's integer dot product from its four converted weight words (group_dot's, the same order)
+__device__ __forceinline__ int group_dot_s8(const int (&w)[4], const int* __restrict__ xq4) {
+    int acc = __dp4a(w[0], xq4[0], 0);
+    acc = __dp4a(w[1], xq4[1], acc);
+    acc = __dp4a(w[2], xq4[2], acc);
+    return __dp4a(w[3], xq4[3], acc);
+}
+
+constexpr int kGroupEntries = 8;       // gate_up_grouped: an expert's pairs staged at a time
+constexpr int kDownEntries = 16;       // down_grouped's
+
+// gate_up for the pairs of expert act[blockIdx.y]: a block kRowsPerBlock output rows as gate_up_kernel's, each warp's rows'
+// words read and converted once for up to kGroupEntries pairs at a time; each pair's sums formed as gate_up_kernel forms
+// them (a lane its blocks' group terms in order, then the warp's butterfly)
+__global__ void __launch_bounds__(32 * kWarps) gate_up_grouped_kernel(Experts e, const int8_t* __restrict__ xq,
+                                                                      const float* __restrict__ xs, const int32_t* __restrict__ bounds,
+                                                                      const int32_t* __restrict__ pair, const int32_t* __restrict__ act,
+                                                                      int n_used, float* __restrict__ h) {
+    extern __shared__ __align__(16) unsigned char smem[];
+    pdl_wait();
+    pdl_launch_dependents();
+    if ((int) blockIdx.y >= act[e.n_expert]) return;
+    const int ex = act[blockIdx.y], b0 = bounds[ex], b1 = bounds[ex + 1];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int hq = e.hidden, hs = e.hidden / 16;
+    int8_t* sq = reinterpret_cast<int8_t*>(smem);
+    float* ss = reinterpret_cast<float*>(smem + (size_t) kGroupEntries * hq);
+    const uint8_t* blob = e.base + (size_t) ex * e.blob;
+    const size_t row_bytes = (size_t) (e.hidden / 64) * 36, mat = (size_t) e.ff * row_bytes;
+    const float* tail = reinterpret_cast<const float*>(blob + 3 * mat);
+    const float s_gate = tail[0], s_up = tail[1];
+    const int blocks = e.hidden / 64;
+    for (int c0 = b0; c0 < b1; c0 += kGroupEntries) {
+        const int n = min(kGroupEntries, b1 - c0);
+        __syncthreads();
+        for (int i = 0; i < n; ++i) {
+            const int t = pair[c0 + i] / n_used;
+            for (int j = threadIdx.x; j < hq / 16; j += blockDim.x)
+                reinterpret_cast<uint4*>(sq + (size_t) i * hq)[j] = reinterpret_cast<const uint4*>(xq + (size_t) t * hq)[j];
+            for (int j = threadIdx.x; j < hs; j += blockDim.x) ss[i * hs + j] = xs[(size_t) t * hs + j];
+        }
+        __syncthreads();
+#pragma unroll 1
+        for (int jr = 0; jr < kRowsPerWarp; ++jr) {
+            const int r = blockIdx.x * kRowsPerBlock + warp * kRowsPerWarp + jr;
+            if (r >= e.ff) break;
+            float sg[kGroupEntries], su[kGroupEntries];
+#pragma unroll
+            for (int i = 0; i < kGroupEntries; ++i) sg[i] = su[i] = 0.0f;
+            for (int b = lane; b < blocks; b += 32) {
+                const uint32_t* wg = reinterpret_cast<const uint32_t*>(blob + (size_t) r * row_bytes + (size_t) b * 36);
+                const uint32_t* wu = reinterpret_cast<const uint32_t*>(blob + mat + (size_t) r * row_bytes + (size_t) b * 36);
+                uint32_t vg[9], vu[9];
+#pragma unroll
+                for (int k = 0; k < 9; ++k) { vg[k] = wg[k]; vu[k] = wu[k]; }
+#pragma unroll
+                for (int s = 0; s < 4; ++s) {
+                    const int cg[4] = {e2m1x4_s8(vg[1 + 2 * s] & 0xFFFFu), e2m1x4_s8(vg[1 + 2 * s] >> 16),
+                                       e2m1x4_s8(vg[2 + 2 * s] & 0xFFFFu), e2m1x4_s8(vg[2 + 2 * s] >> 16)};
+                    const int cu[4] = {e2m1x4_s8(vu[1 + 2 * s] & 0xFFFFu), e2m1x4_s8(vu[1 + 2 * s] >> 16),
+                                       e2m1x4_s8(vu[2 + 2 * s] & 0xFFFFu), e2m1x4_s8(vu[2 + 2 * s] >> 16)};
+                    const float wsg = ue4m3((vg[0] >> (8 * s)) & 0xFF) * 0.5f, wsu = ue4m3((vu[0] >> (8 * s)) & 0xFF) * 0.5f;
+#pragma unroll
+                    for (int i = 0; i < kGroupEntries; ++i) {
+                        if (i >= n) break;
+                        const int* x4 = reinterpret_cast<const int*>(sq + (size_t) i * hq + 64 * b + 16 * s);
+                        const float xsv = ss[i * hs + 4 * b + s];
+                        const int gg = group_dot_s8(cg, x4), gu = group_dot_s8(cu, x4);
+                        sg[i] += (float) gg * (wsg * xsv);
+                        su[i] += (float) gu * (wsu * xsv);
+                    }
+                }
+            }
+#pragma unroll
+            for (int i = 0; i < kGroupEntries; ++i) {
+                if (i >= n) break;
+                const float g = warp_sum(sg[i]) * s_gate;
+                const float u = warp_sum(su[i]) * s_up;
+                if (lane == 0) h[(size_t) pair[c0 + i] * e.ff + r] = silu(g) * u;
+            }
+        }
+    }
+}
+
+// down for the pairs of expert act[blockIdx.y]: each pair's h rounded to INT8 as down_kernel does, a lane a group of 16 of
+// the ff inputs, each row's words read and converted once for up to kDownEntries pairs at a time
+__global__ void __launch_bounds__(32 * kWarps) down_grouped_kernel(Experts e, const float* __restrict__ h,
+                                                                   const int32_t* __restrict__ bounds, const int32_t* __restrict__ pair,
+                                                                   const int32_t* __restrict__ act, float* __restrict__ y) {
+    extern __shared__ __align__(16) unsigned char smem[];
+    pdl_wait();
+    pdl_launch_dependents();
+    if ((int) blockIdx.y >= act[e.n_expert]) return;
+    const int ex = act[blockIdx.y], b0 = bounds[ex], b1 = bounds[ex + 1];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int ng = e.ff / 16;
+    int8_t* sq = reinterpret_cast<int8_t*>(smem);
+    float* ss = reinterpret_cast<float*>(smem + (size_t) kDownEntries * e.ff);
+    const uint8_t* blob = e.base + (size_t) ex * e.blob;
+    const size_t gu_row = (size_t) (e.hidden / 64) * 36, row_bytes = (size_t) (e.ff / 64) * 36;
+    const uint8_t* down = blob + 2 * (size_t) e.ff * gu_row;
+    const float s_down = reinterpret_cast<const float*>(down + (size_t) e.hidden * row_bytes)[2];
+    for (int c0 = b0; c0 < b1; c0 += kDownEntries) {
+        const int n = min(kDownEntries, b1 - c0);
+        __syncthreads();
+        for (int j = threadIdx.x; j < n * ng; j += blockDim.x) {
+            const int i = j / ng, gq = j - i * ng;
+            quantize_group(h + (size_t) pair[c0 + i] * e.ff + 16 * gq, sq + (size_t) i * e.ff + 16 * gq, ss + i * ng + gq);
+        }
+        __syncthreads();
+#pragma unroll 1
+        for (int jr = 0; jr < kRowsPerWarp; ++jr) {
+            const int c = blockIdx.x * kRowsPerBlock + warp * kRowsPerWarp + jr;
+            if (c >= e.hidden) break;
+            float sum[kDownEntries];
+#pragma unroll
+            for (int i = 0; i < kDownEntries; ++i) sum[i] = 0.0f;
+            for (int g = lane; g < ng; g += 32) {
+                const uint8_t* blk = down + (size_t) c * row_bytes + (size_t) (g >> 2) * 36;
+                const unsigned sc = (unsigned) blk[g & 3];
+                const uint32_t* w = reinterpret_cast<const uint32_t*>(blk + 4 + 8 * (g & 3));
+                const uint32_t w0 = w[0], w1 = w[1];
+                const int cw[4] = {e2m1x4_s8(w0 & 0xFFFFu), e2m1x4_s8(w0 >> 16), e2m1x4_s8(w1 & 0xFFFFu), e2m1x4_s8(w1 >> 16)};
+                const float ws = ue4m3(sc) * 0.5f;
+#pragma unroll
+                for (int i = 0; i < kDownEntries; ++i) {
+                    if (i >= n) break;
+                    const int gi = group_dot_s8(cw, reinterpret_cast<const int*>(sq + (size_t) i * e.ff + 16 * g));
+                    sum[i] += (float) gi * (ws * ss[i * ng + g]);
+                }
+            }
+#pragma unroll
+            for (int i = 0; i < kDownEntries; ++i) {
+                if (i >= n) break;
+                const float v = warp_sum(sum[i]);
+                if (lane == 0) y[(size_t) pair[c0 + i] * e.hidden + c] = v * s_down;
+            }
+        }
     }
 }
 
@@ -374,6 +557,36 @@ void down(const Experts& e, const float* h, const int32_t* idx, int T, int n_use
     launch_pdl(down_kernel, dim3((unsigned) ((e.hidden + kRowsPerBlock - 1) / kRowsPerBlock), (unsigned) (T * n_used)), dim3(32 * kWarps),
                smem, (cudaStream_t) stream, e, h, idx, y);
     check("moe down");
+}
+
+void group_pairs(const int32_t* idx, int T, int n_used, int n_expert, int32_t* bounds, int32_t* pair, int32_t* act, void* stream) {
+    if (T <= 0) return;
+    if (n_expert > kMaxExperts) {
+        basalt::log::error("basalt", "moe group_pairs: %d experts, %d pairs", n_expert, T * n_used);
+        std::abort();
+    }
+    launch_pdl(group_pairs_kernel, dim3(1), dim3(kMaxExperts), 0, (cudaStream_t) stream, idx, T * n_used, n_expert, bounds, pair, act);
+    check("moe group_pairs");
+}
+
+void gate_up_grouped(const Experts& e, const int8_t* xq, const float* xs, const int32_t* bounds, const int32_t* pair,
+                     const int32_t* act, int T, int n_used, float* h, void* stream) {
+    if (T <= 0) return;
+    const size_t smem = (size_t) kGroupEntries * ((size_t) e.hidden + (size_t) e.hidden / 16 * sizeof(float));
+    const unsigned ny = (unsigned) std::min(e.n_expert, T * n_used);
+    launch_pdl(gate_up_grouped_kernel, dim3((unsigned) ((e.ff + kRowsPerBlock - 1) / kRowsPerBlock), ny), dim3(32 * kWarps), smem,
+               (cudaStream_t) stream, e, xq, xs, bounds, pair, act, n_used, h);
+    check("moe gate_up_grouped");
+}
+
+void down_grouped(const Experts& e, const float* h, const int32_t* bounds, const int32_t* pair, const int32_t* act, int T,
+                  int n_used, float* y, void* stream) {
+    if (T <= 0) return;
+    const size_t smem = (size_t) kDownEntries * ((size_t) e.ff + (size_t) e.ff / 16 * sizeof(float));
+    const unsigned ny = (unsigned) std::min(e.n_expert, T * n_used);
+    launch_pdl(down_grouped_kernel, dim3((unsigned) ((e.hidden + kRowsPerBlock - 1) / kRowsPerBlock), ny), dim3(32 * kWarps), smem,
+               (cudaStream_t) stream, e, h, bounds, pair, act, y);
+    check("moe down_grouped");
 }
 
 void combine(uint16_t* resid, const float* y, const float* wgt, const float* sgate, int ld, const float* shared, int T, int n_used,

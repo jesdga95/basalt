@@ -50,6 +50,16 @@ void gate_up(const Experts& e, const int8_t* xq, const float* xs, const int32_t*
 /// y[p][c] = down_e c . h_p for every pair p (h_p rounded to INT8 as quantize() does).  h [T * n_used][ff], y [T * n_used][hidden].
 void down(const Experts& e, const float* h, const int32_t* idx, int T, int n_used, float* y, void* stream);
 
+/// The same h and y with each expert's weights read once for all its pairs (a wide decode window's): the pairs by expert in
+/// pair order (group_pairs: bounds [n_expert + 1], pair [T * n_used], act [n_expert + 1] the experts that have pairs, in
+/// order, their count in act[n_expert]), then each expert's rows against every one of its pairs. A pair's sums are formed
+/// exactly as gate_up's and down's (the same operations in the same order), so h and y are bitwise theirs at any T.
+void group_pairs(const int32_t* idx, int T, int n_used, int n_expert, int32_t* bounds, int32_t* pair, int32_t* act, void* stream);
+void gate_up_grouped(const Experts& e, const int8_t* xq, const float* xs, const int32_t* bounds, const int32_t* pair,
+                     const int32_t* act, int T, int n_used, float* h, void* stream);
+void down_grouped(const Experts& e, const float* h, const int32_t* bounds, const int32_t* pair, const int32_t* act, int T,
+                  int n_used, float* y, void* stream);
+
 /// resid[t][c] (BF16) = resid[t][c] + sum_k wgt[t][k] y[t * n_used + k][c] + sigmoid(sgate[t * ld]) shared[t][c], in fp32,
 /// rounded once.
 void combine(uint16_t* resid, const float* y, const float* wgt, const float* sgate, int ld, const float* shared, int T, int n_used,

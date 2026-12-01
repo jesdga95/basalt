@@ -358,6 +358,80 @@ int main() {
     }
     fails += variants_bad != 0;
 
+    // ---- the grouped forms: bitwise gate_up's and down's at every width, experts shared by many pairs or few
+    std::printf("grouped gate_up and down against the per-pair kernels (bitwise):\n");
+    {
+        const int RW = 128;
+        std::vector<float> gx((size_t) RW * H);
+        for (float& v : gx) v = nd(rng);
+        for (int t = 0; t < RW; ++t) gx[(size_t) t * H + rng() % H] *= 12.0f;
+        float* dgx = up(gx);
+        int8_t* gq; float* gs; float *h1g, *h2g, *y1g, *y2g; int32_t *gb, *gp, *ga;
+        CK(cudaMalloc(&gq, (size_t) RW * H)); CK(cudaMalloc(&gs, (size_t) RW * H / 16 * 4));
+        CK(cudaMalloc(&h1g, (size_t) RW * K * F * 4)); CK(cudaMalloc(&h2g, (size_t) RW * K * F * 4));
+        CK(cudaMalloc(&y1g, (size_t) RW * K * H * 4)); CK(cudaMalloc(&y2g, (size_t) RW * K * H * 4));
+        CK(cudaMalloc(&gb, (E + 1) * 4)); CK(cudaMalloc(&gp, (size_t) RW * K * 4)); CK(cudaMalloc(&ga, (E + 1) * 4));
+        moe::quantize(dgx, RW, H, gq, gs, nullptr);
+        int bad_g = 0;
+        for (const int rows : {1, 3, 8, 17, 32, 64, 128}) {
+            for (const int spread : {E, 12}) {   // experts drawn from all of them, or from 12 (many pairs an expert)
+                std::vector<int32_t> gi((size_t) rows * K);
+                for (int t = 0; t < rows; ++t) {
+                    std::vector<int> all(E);
+                    std::iota(all.begin(), all.end(), 0);
+                    std::shuffle(all.begin(), all.begin() + spread, rng);
+                    for (int k = 0; k < K; ++k) gi[(size_t) t * K + k] = all[(size_t) k];
+                }
+                int32_t* dgi = up(gi);
+                moe::gate_up(ex, gq, gs, dgi, rows, K, h1g, nullptr);
+                moe::down(ex, h1g, dgi, rows, K, y1g, nullptr);
+                moe::group_pairs(dgi, rows, K, E, gb, gp, ga, nullptr);
+                moe::gate_up_grouped(ex, gq, gs, gb, gp, ga, rows, K, h2g, nullptr);
+                moe::down_grouped(ex, h1g, gb, gp, ga, rows, K, y2g, nullptr);
+                CK(cudaDeviceSynchronize());
+                const size_t nh = (size_t) rows * K * F, ny = (size_t) rows * K * H;
+                const bool same = down_(h1g, nh) == down_(h2g, nh) && !std::memcmp(down_(y1g, ny).data(), down_(y2g, ny).data(), ny * 4);
+                std::printf("  %3d rows, experts from %3d: %s\n", rows, spread, same ? "bitwise equal" : "DIFFER");
+                bad_g += !same;
+                cudaFree(dgi);
+            }
+        }
+        fails += bad_g != 0;
+        std::printf("microbench, per-pair vs grouped (group_pairs included), per call:\n");
+        for (const int rows : {8, 16, 32, 64, 128}) {
+            std::vector<int32_t> gi((size_t) rows * K);
+            for (int t = 0; t < rows; ++t) {
+                std::vector<int> all(E);
+                std::iota(all.begin(), all.end(), 0);
+                std::shuffle(all.begin(), all.end(), rng);
+                for (int k = 0; k < K; ++k) gi[(size_t) t * K + k] = all[(size_t) k];
+            }
+            int32_t* dgi = up(gi);
+            auto time = [&](auto&& fn) {
+                for (int i = 0; i < 5; ++i) fn();
+                cudaEvent_t a, b;
+                cudaEventCreate(&a); cudaEventCreate(&b);
+                cudaEventRecord(a);
+                for (int i = 0; i < 100; ++i) fn();
+                cudaEventRecord(b);
+                cudaEventSynchronize(b);
+                float ms;
+                cudaEventElapsedTime(&ms, a, b);
+                return 10.0 * ms;
+            };
+            const double pp = time([&] { moe::gate_up(ex, gq, gs, dgi, rows, K, h1g, nullptr); moe::down(ex, h1g, dgi, rows, K, y1g, nullptr); });
+            const double gg = time([&] {
+                moe::group_pairs(dgi, rows, K, E, gb, gp, ga, nullptr);
+                moe::gate_up_grouped(ex, gq, gs, gb, gp, ga, rows, K, h2g, nullptr);
+                moe::down_grouped(ex, h2g, gb, gp, ga, rows, K, y2g, nullptr);
+            });
+            std::printf("  %3d rows: per-pair %8.1f us   grouped %8.1f us\n", rows, pp, gg);
+            cudaFree(dgi);
+        }
+        cudaFree(dgx); cudaFree(gq); cudaFree(gs); cudaFree(h1g); cudaFree(h2g); cudaFree(y1g); cudaFree(y2g);
+        cudaFree(gb); cudaFree(gp); cudaFree(ga);
+    }
+
     // ---- microbench: microseconds a call and the weight bytes the pairs read a second
     std::printf("microbench (RTX power limit as set on the card), per call:\n");
     auto bench = [&](const char* name, int rows, auto&& fn, double bytes) {
