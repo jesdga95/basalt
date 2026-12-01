@@ -65,6 +65,20 @@ class VisibleAnswer(unittest.TestCase):
                 self.assertEqual(self.run_all(self.HEAD + body)[0], ("write",))
         self.assertEqual(self.run_all(self.HEAD + CALL + "\n" + CALL)[0], ("write", "write"))
 
+    def test_a_mentioned_tag_with_no_call_behind_it_is_text(self):
+        # the answer writes about the tag: a mention in a sentence, a line of its own, or prose behind the opener
+        for body in ("A tag like <tool_call> opens a call.", "plan\n<tool_call> is how the turn ends\nDone.",
+                     "Doing it.\n<tool_call> ...", "<tool_call>\nnot a call\n"):
+            with self.subTest(body=body[:30]):
+                got, text = self.run_all(self.HEAD + body)
+                self.assertEqual(got, ())
+                self.assertEqual(text, body)             # nothing lost
+
+    def test_an_opener_the_turn_ends_on_is_text(self):
+        got, text = self.run_all(self.HEAD + "Doing it.\n<tool_call>")
+        self.assertEqual(got, ())
+        self.assertEqual(text, "Doing it.\n<tool_call>")
+
     def test_without_thinking(self):
         p = OutputParser(thinking=False, tools=SCHEMA)
         evs = p.feed("```\n" + RM + "\n```") + p.finish()
