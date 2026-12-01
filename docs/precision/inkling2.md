@@ -238,9 +238,10 @@ chunks, the same for every block, alone or batched: a block's rows round the sam
 depths, but not as the target-shaped plan of more, shorter splits would round them. This moves only which tokens it drafts.
 
 With a draft vocabulary (`--draft-vocab`, or the shipped `data/draft-vocab/inkling2-dflash2.txt`), the DFlash 2 drafter
-proposes only listed tokens: its head screens the listed rows in NVFP4 (one session or batched alike), the best 64 are
-rescored on the target's Q8 head as before, and the selector holds the listed rows on the card (an unlisted anchor's row
-is read from host memory, bitwise the same values). The tail mass behind each draft's confidence covers the listed tokens
+proposes only listed tokens: its head screens the listed rows in NVFP4, the best of each 4,096-column chunk (up to 64)
+are rescored on the target's Q8 head as before, and the selector holds the listed rows on the card (an unlisted anchor's
+row is read from host memory, bitwise the same values). One session screens its head in NVFP4 as the batched drafter
+does, with or without the list (it ran a Q8 product over the whole head before), so its drafts can differ from before. The tail mass behind each draft's confidence covers the listed tokens
 only, so confidences read slightly higher and window widths can change. The target still verifies every token: greedy
 output equalled the whole-vocabulary drafter's at equal placement (8 prompts of 128 tokens, 20K context). The VRAM it
 frees (~370 MiB) goes to experts, so placement moves (at `--max-context 262144` on a 16 GB card, 1,993 experts in RAM

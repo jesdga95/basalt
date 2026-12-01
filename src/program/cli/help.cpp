@@ -124,8 +124,6 @@ void usage() {
                  "                       and 6 with a DSpark or DFly2 one; 0 without a drafter)\n"
                  "  --draft-experts N    a DSpark drafter keeps each stage's N most routed experts by the shipped ranking\n"
                  "                       (32, 64, 96 or 128; default 32; 0 = all)\n"
-                 "  --draft-vocab FILE   a DFlash 2 drafter scores only these tokens (ids, most used first; default\n"
-                 "                       data/draft-vocab/inkling2-dflash2.txt when shipped; none = the whole vocabulary)\n"
                  "  --relaxed-drafting [P]  sampled requests keep a draft the target gives probability >= P even when\n"
                  "                       the target's own draw differs: faster, but NOT the exact sampling distribution\n"
                  "                       (docs/precision/qwen38-flash-next.md#relaxed-drafting).\n"

@@ -727,8 +727,8 @@ void test_select_empty() {
 // The --draft-vocab shortlist: the head scores K columns, column c token map[c] (a scattered permutation of K of the
 // 200,064 ids). Against the CPU: stage 1's per-chunk best over the K columns, mapped to ids, the best 64 by (logit, id)
 // rescored on the whole Q8 head; the 16 kept ids exactly, their values, and the tail LSE over the shortlist's columns.
-void test_top16_shortlist() {
-    constexpr int V = kVocab, R = 3, K = 3 * 4096 + 1000;
+void test_top16_shortlist(bool bench) {
+    constexpr int V = kVocab, R = 3, K = 3 * 4096 + 1000, LD = (K + 127) / 128 * 128;
     const float cap = 30.0f;
     const RescoreHead h = make_rescore_head(V, R);
     std::vector<int32_t> map(V);
@@ -741,8 +741,11 @@ void test_top16_shortlist() {
         std::swap(map[(size_t) i], map[(size_t) (st % (uint64_t) (i + 1))]);
     }
     map.resize(K);
-    auto logits_h = randn((size_t) R * K, 3.0f);
-    logits_h[(size_t) K + 4096 + 5] = logits_h[(size_t) K + 2 * 4096 + 9] = 12.5f;   // a logit tie across chunks
+    // the head product's stride: whole 128-row tiles, the padding columns far above any real logit (top16 must not read them)
+    auto logits_h = randn((size_t) R * LD, 3.0f);
+    for (int r = 0; r < R; ++r)
+        for (int c = K; c < LD; ++c) logits_h[(size_t) r * LD + c] = 1e30f;
+    logits_h[(size_t) LD + 4096 + 5] = logits_h[(size_t) LD + 2 * 4096 + 9] = 12.5f;   // a logit tie across chunks
 
     uint8_t* planes_d = dev(h.planes);
     Q81h* hq_d = dev(h.hq);
@@ -751,7 +754,7 @@ void test_top16_shortlist() {
     uint8_t* scr_d = zeros<uint8_t>(dflash2_top16_scratch_bytes(R, K));
     int32_t* cand_d = zeros<int32_t>((size_t) R * 2 * kDf2TopK);
     float* tail_d = zeros<float>((size_t) R * 2);
-    dflash2_top16(logits_d, planes_d, true, hq_d, R, V, K, cap, scr_d, cand_d, tail_d, nullptr, map_d, K);
+    dflash2_top16(logits_d, planes_d, true, hq_d, R, V, LD, cap, scr_d, cand_d, tail_d, nullptr, map_d, K);
     const auto cand = host(cand_d, (size_t) R * 2 * kDf2TopK);
     const auto tail = host(tail_d, (size_t) R * 2);
 
@@ -759,7 +762,7 @@ void test_top16_shortlist() {
     std::vector<float> got, got_tail;
     std::vector<double> ref, ref_tail;
     for (int r = 0; r < R; ++r) {
-        const float* lr = &logits_h[(size_t) r * K];
+        const float* lr = &logits_h[(size_t) r * LD];
         auto cols = unary_order(lr, K);   // stage 1 over the shortlist's columns
         std::vector<std::pair<float, int>> by_id;
         for (int c : cols) by_id.push_back({lr[c], map[(size_t) c]});
@@ -790,6 +793,50 @@ void test_top16_shortlist() {
     if (!ids_ok) ++failures;
     check_close("top16 shortlist: values", got, ref, 1e-5);
     check_close("top16 shortlist: tail LSE vs double", got_tail, ref_tail, 1e-2);
+    if (bench) {   // us a call at 7 draft rows: a 32,768-token shortlist against the whole vocabulary, head rows out of L2
+        constexpr int D = kDf2Drafts, KS = 32768;
+        std::vector<int32_t> map32(map.begin(), map.end());
+        for (int i = (int) map32.size(); i < KS; ++i) map32.push_back((int32_t) ((size_t) i * 6151 % V));
+        std::vector<char> used((size_t) V, 0);
+        map32.clear();
+        for (int i = 0; (int) map32.size() < KS; ++i)
+            if (!used[(size_t) (i * 6151 % V)]) {
+                used[(size_t) (i * 6151 % V)] = 1;
+                map32.push_back(i * 6151 % V);
+            }
+        auto lg = randn((size_t) D * V, 3.0f);
+        auto hq7 = make_rescore_head(1, D).hq;
+        float* lg_d = dev(lg);
+        int32_t* m32_d = dev(map32);
+        Q81h* hq7_d = dev(hq7);
+        uint8_t* scr7 = zeros<uint8_t>(dflash2_top16_scratch_bytes(D, V));
+        int32_t* c7 = zeros<int32_t>((size_t) D * 2 * kDf2TopK);
+        float* t7 = zeros<float>((size_t) D * 2);
+        uint8_t* flush = zeros<uint8_t>((size_t) 192 << 20);
+        cudaEvent_t e0, e1;
+        cudaEventCreate(&e0);
+        cudaEventCreate(&e1);
+        for (const bool shortlist : {false, true}) {
+            const int iters = 20;
+            double us = 0;
+            for (int i = 0; i < iters + 2; ++i) {
+                cudaMemsetAsync(flush, i & 0xff, (size_t) 192 << 20);
+                cudaEventRecord(e0);
+                dflash2_top16(lg_d, planes_d, true, hq7_d, D, V, shortlist ? KS : V, cap, scr7, c7, t7, nullptr,
+                              shortlist ? m32_d : nullptr, KS);
+                cudaEventRecord(e1);
+                cudaEventSynchronize(e1);
+                float ms = 0;
+                cudaEventElapsedTime(&ms, e0, e1);
+                if (i >= 2) us += 1e3 * ms;
+            }
+            std::printf("  bench top16 %d rows x %d columns%s: %.1f us (head cold, logits in L2)\n", D, shortlist ? KS : V,
+                        shortlist ? " (shortlist)" : "", us / iters);
+        }
+        cudaEventDestroy(e0);
+        cudaEventDestroy(e1);
+        cudaFree(lg_d); cudaFree(m32_d); cudaFree(hq7_d); cudaFree(scr7); cudaFree(c7); cudaFree(t7); cudaFree(flush);
+    }
     cudaFree(planes_d); cudaFree(hq_d); cudaFree(logits_d); cudaFree(map_d); cudaFree(scr_d); cudaFree(cand_d); cudaFree(tail_d);
 }
 
@@ -812,7 +859,7 @@ void test_select_shortlist() {
         tail_h[(size_t) 2 * r] = 2.0f;
         tail_h[(size_t) 2 * r + 1] = 5.0f;
     }
-    const std::vector<int32_t> meta_h = {1999, 0, 7, 0, 1500, 0};   // slot 0's and 2's anchors are not listed
+    const std::vector<int32_t> meta_h = {1999, 0, 8, 0, 1500, 0};   // slots 0 and 2 start from unlisted anchors, slot 1 a listed one
     std::vector<int32_t> col((size_t) V, -1), ids_list;
     for (int t = 0; t < V; t += 2)
         if (t != 1999 && t != 1500 && t % 6 != 4) ids_list.push_back(t);   // even tokens, a third of them left out
@@ -1021,7 +1068,7 @@ int main(int argc, char** argv) {
     test_top16_and_selector();
     test_top16_rescore(bench);
     test_top16_cutoffs();
-    test_top16_shortlist();
+    test_top16_shortlist(bench);
     test_select_shortlist();
     test_select_empty();
     test_head_screen(bench);

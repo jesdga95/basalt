@@ -77,7 +77,8 @@ void dflash2_norm_draft_pack(const float* x, const float* norm_w, float eps, int
 size_t dflash2_top16_scratch_bytes(int max_rows, int n_vocab);
 
 /// Extracts the sorted Top-16 (token id, raw logit) pairs per draft row into `cand_out` ([rows][32]: 16 ids then 16 raw
-/// logit bit patterns, ties broken to lower token id) and writes each row's softcapped tail log-sum-exp `(m_tail, l_tail)`
+/// logit bit patterns, ties broken to lower token id; within a 4,096-column chunk, stage 1 breaks screen ties by column) and
+/// writes each row's softcapped tail log-sum-exp `(m_tail, l_tail)`
 /// over the remaining `n_vocab - 16` tokens into `tail_lse_out` ([rows * 2] floats, optional). Row r's logits at
 /// logits + r * ld. With `col_map`, the logits are a shortlist: `n_cols` columns, column c scoring token `col_map[c]`;
 /// candidates are mapped to token ids before the Q8 rescore, and the tail covers the shortlist only.
@@ -87,7 +88,8 @@ void dflash2_top16(const float* logits, const void* head_q8, bool head_planes, c
 
 /// Walks the bilinear candidate selector across `n_drafts` steps for `count` slots using 16 warps (one warp per candidate,
 /// 128-bit uint4 codebook loads). Applies after-correction softcapping `cap * tanh(raw_sc / cap)`; when `tail_lse` is
-/// non-null, `conf_out` is the full-vocabulary calibrated probability `exp(top) / (sum_16 exp(capped) + Z_tail)`.
+/// non-null, `conf_out` is the probability calibrated over the scored columns (the whole vocabulary, or a draft
+/// vocabulary's) `exp(top) / (sum_16 exp(capped) + Z_tail)`.
 /// With `col_of` ([n_vocab]: a token's row among the shortlisted `pred`/`succ` rows, or -1), an unlisted token's row is
 /// read from `pred_all` / `succ_all` (the whole tables, in mapped host memory).
 void dflash2_select(const int32_t* meta, int meta_stride, const int32_t* cand, const float* tail_lse, const float* g,
