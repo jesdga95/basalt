@@ -200,8 +200,11 @@ int main(int argc, char** argv) {
     const auto p_oob = ctxp::plan_context(2000000, 1048576, 6ull << 30, 37, 6, 128, 512, 512, 64, 128, ctxp::CacheFormat::Fp8);
     expect(!p_oob.error.empty(), "context past 1M rejected");
 
-    const auto p_oom = ctxp::plan_context(1048576, 1048576, 2ull << 30, 37, 6, 128, 512, 512, 64, 128, ctxp::CacheFormat::Fp8);
-    expect(!p_oom.error.empty(), "1M context exceeding half of 2 GiB free VRAM rejected");
+    const auto p_elastic = ctxp::plan_context(1048576, 1048576, 2ull << 30, 37, 6, 128, 512, 512, 64, 128, ctxp::CacheFormat::Fp8);
+    expect(p_elastic.error.empty() && p_elastic.context == 1048576, "1M elastic startup KV fits in 2 GiB free VRAM");
+
+    const auto p_oom = ctxp::plan_context(1048576, 1048576, 512ull << 20, 37, 6, 128, 512, 512, 64, 128, ctxp::CacheFormat::Fp8);
+    expect(!p_oom.error.empty(), "1M context startup KV exceeding half of 512 MiB free VRAM rejected");
 
     const uint64_t sample_prompt = 800ull << 20;
     const uint64_t sample_headroom = 160ull << 20;

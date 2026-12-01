@@ -11,7 +11,10 @@
 #include "basalt/core/checkpoint_regions.hpp"
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/elastic_array.hpp"
+#include "basalt/core/elastic_kv.hpp"
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/ggml/ggml.h"
@@ -74,6 +77,7 @@ constexpr int kCutSliceRows = 128;    ///< rows of a chunk the cut's pinned boun
 constexpr int kCpuMaxRowPerExp = 4;
 constexpr int kCpuMaxRows = 1024;
 constexpr int kHcaWinCap = 256;
+constexpr int64_t kGrowPositions = 4096;   ///< elastic MLA-DSA KV growth/trim granularity (matches hy4flash)
 constexpr int kHcaFp8RowBytes = layout::kHcaFp8RowBytes;
 constexpr int kDsaFp8RowBytes = layout::kDsaFp8RowBytes;
 constexpr int kIdxFp4RowBytes = layout::kIdxFp4RowBytes;
@@ -138,6 +142,8 @@ struct DsaLayerState {
     uint8_t* kv_cache = nullptr;
     uint8_t* idx_k_cache = nullptr;
     size_t kv_bytes = 0, idx_bytes = 0;
+    std::unique_ptr<core::ElasticArray> kv_ea;
+    std::unique_ptr<core::ElasticArray> idx_ea;
 };
 
 struct MmqStage {
@@ -273,6 +279,7 @@ public:
             if (!init_card(c, err)) return false;
         }
         set_card(0);
+        if (!ensure_positions(elastic() ? kv_base() : m_.context(), err)) return false;
         if (split_ && !ck(cudaEventCreateWithFlags(&cut_ev_, cudaEventDisableTiming), "cut event", err)) return false;
         return true;
     }
@@ -331,12 +338,15 @@ public:
                 auto& s = dsa_[(size_t) l];
                 s.kv_bytes = (size_t) ctx * dsa_row;
                 s.idx_bytes = (size_t) ctx * idx_row;
-                if (!ck(cudaMalloc(&s.kv_cache, s.kv_bytes), "dsa kv_cache", err) ||
-                    !ck(cudaMalloc(&s.idx_k_cache, s.idx_bytes), "dsa idx_k_cache", err))
+                s.kv_ea = std::make_unique<core::ElasticArray>();
+                s.idx_ea = std::make_unique<core::ElasticArray>();
+                if (!s.kv_ea->open(s.kv_bytes, err, /*step_granules=*/1) ||
+                    !s.idx_ea->open(s.idx_bytes, err, /*step_granules=*/1)) {
+                    err = "ernie55: elastic dsa cache open failed: " + err;
                     return false;
-                cudaMemsetAsync(s.kv_cache, 0, s.kv_bytes, stream_);
-                cudaMemsetAsync(s.idx_k_cache, 0, s.idx_bytes, stream_);
-                kv_bytes_ += (int64_t) (s.kv_bytes + s.idx_bytes);
+                }
+                s.kv_cache = s.kv_ea->data();
+                s.idx_k_cache = s.idx_ea->data();
             }
         }
 
@@ -713,6 +723,7 @@ public:
     model::Result prepare() override {
         EndCall end_call{*this};
         std::string err;
+        bool opened_tier = false;
         for (int c = 0; c < nc_; ++c) {
             set_card(c);
             auto& st = m_.shared_tier(c);
@@ -748,7 +759,12 @@ public:
             core::LoadPlan local_lp;
             if (!tier->open(res, st.h_rows, lp ? *lp : local_lp, err)) return {model::Status::Error, err};
             st.tier = std::move(tier);
+            opened_tier = true;
         }
+        set_card(0);
+        if (opened_tier && elastic())
+            core::log_elastic_kv_ceiling(kv_ceiling_total(), m_.sessions(), (int64_t) m_.sessions() * m_.context(),
+                                         stride_ > 0 ? (int64_t) (prompt_floor_bytes() / stride_) : 0);
         return {};
     }
 
@@ -835,6 +851,8 @@ public:
         if (r.pos < 0 || r.pos + r.n_tokens > m_.context())
             return {model::Status::Refused, "ernie55: context limit reached"};
         std::string err;
+        if (r.pos + r.n_tokens > backed_ && !ensure_positions(r.pos + r.n_tokens, err))
+            return {grow_failed_ ? model::Status::Refused : model::Status::Error, "ernie55: " + err};
         if (drafter_) {
             if (r.pos == 0) {
                 drafter_->reset(dwin_);   // the window's pending or held drafts go with the context
@@ -940,11 +958,13 @@ public:
         }
         if (r.next_token) *r.next_token = picks.back();
         if (r.row_tokens) std::memcpy(r.row_tokens, picks.data(), (size_t) r.n_tokens * sizeof(int32_t));
+        last_pos_ = r.pos + r.n_tokens;
         return {};
     }
 
     bool split_pipeline_capable() const override {
-        return split_ && !same_dev_ && !big_.ready && !cs_[(size_t) 1].big.ready;
+        return split_ && !same_dev_ && !big_.ready && !cs_[(size_t) 1].big.ready &&
+               last_pos_ + kMaxDecodeWindow <= backed_;
     }
     bool split_pipeline_draft_on_stage1() const override { return true; }
 
@@ -956,6 +976,8 @@ public:
             return {model::Status::Error, "ernie55: decode_window n_tokens out of range"};
         if (r.pos < 0 || r.pos + r.n_tokens > m_.context())
             return {model::Status::Refused, "ernie55: context limit reached"};
+        if (r.pos + r.n_tokens > backed_)
+            return {model::Status::Error, "ernie55: position exceeds backed cache in stage 0"};
         EndCall end_call{*this};
         set_card(0);
         const core::OnDevice on0(dev_);
@@ -1070,6 +1092,7 @@ public:
         if (!ck(cudaStreamSynchronize(stream_), "decode stage-1 sync", err)) return {model::Status::Error, err};
         if (r.next_token) *r.next_token = picks.back();
         if (r.row_tokens) std::memcpy(r.row_tokens, picks.data(), (size_t) r.n_tokens * sizeof(int32_t));
+        last_pos_ = r.pos + r.n_tokens;
         return {};
     }
 
@@ -1084,6 +1107,28 @@ public:
             if (auto* tier = m_.shared_tier(c).tier.get(); tier) tier->forget_use();
         }
         std::string err;
+        if (prompt_rows_ == 0 && elastic()) {
+            const int64_t need = std::min<int64_t>(m_.context(), r.pos + std::max(r.total_tokens, r.n_tokens));
+            const int64_t keep = need <= kv_base() ? kv_base()
+                : std::min<int64_t>(m_.context(), (need + kGrowPositions - 1) / kGrowPositions * kGrowPositions);
+            if (backed_ > keep) trim_kv(keep);
+            if (need > backed_) {
+                const int64_t ceiling = kv_ceiling();
+                if (ceiling >= 0 && need > ceiling) {
+                    const int64_t floor_slots = stride_ > 0 ? (int64_t) (prompt_floor_bytes() / stride_) : 0;
+                    return {model::Status::Refused,
+                            "ernie55: elastic KV: " + std::to_string(need) +
+                                " positions would take the expert tier below the " + std::to_string(floor_slots) +
+                                " slots a prompt chunk needs (about " + std::to_string(ceiling) +
+                                " fit; --kv fp8 halves a position's bytes)"};
+                }
+                if (!ensure_positions(need, err))
+                    return {grow_failed_ ? model::Status::Refused : model::Status::Error, "ernie55: " + err};
+            }
+        } else if (r.pos + r.n_tokens > backed_) {
+            if (!ensure_positions(r.pos + r.n_tokens, err))
+                return {grow_failed_ ? model::Status::Refused : model::Status::Error, "ernie55: " + err};
+        }
         if (drafter_) {
             if (r.pos == 0) {
                 drafter_->reset(dwin_);   // the window's pending or held drafts go with the context
@@ -1128,6 +1173,7 @@ public:
                 }
             }
             done += take;
+            last_pos_ = r.pos + done;
             if (r.progress) r.progress(done);
         }
         if (!r.more) release_prompt();
@@ -1222,6 +1268,7 @@ public:
 
     model::Result running_restored(int64_t pos, const uint8_t*) override {
         if (drafter_) drafter_->forget_from(dwin_, pos);
+        last_pos_ = pos;
         return {};
     }
 
@@ -1313,6 +1360,7 @@ public:
             if (drafter_) drafter_->reset(dwin_);
             draft_pending_ = false;
             draft_held_ = false;
+            last_pos_ = 0;
             return {};
         }
         if (kv.size() != (size_t) g_.n_layers)
@@ -1320,6 +1368,8 @@ public:
         EndCall end_call{*this};
         set_card(0);
         std::string err;
+        if (positions > backed_ && !ensure_positions(positions, err))
+            return {grow_failed_ ? model::Status::Refused : model::Status::Error, "ernie55: " + err};
         if (!ck(cudaStreamSynchronize(stream_), "restore_cells sync", err)) return {model::Status::Error, err};
         if (split_) {
             const ToCard there{*this, 1};
@@ -1357,7 +1407,185 @@ public:
         if (drafter_) drafter_->reset(dwin_);
         draft_pending_ = false;
         draft_held_ = false;
+        last_pos_ = positions;
         return {};
+    }
+
+    // ---- elastic MLA-DSA KV (core/elastic_kv.hpp): with context > kv_base_limit(), each session backs its first
+    // kv_base() positions at start (kElasticKvBase solo, kElasticKvBaseBatch batch); more come out of the expert tier
+    // in steps of kGrowPositions (4096) when a prompt or generation needs them (ensure_positions), and trim_kv() gives
+    // them back to the expert tier when a shorter prompt starts or a conversation is parked.
+    int64_t kv_base_limit() const { return m_.sessions() > 1 ? core::kElasticKvBaseBatch : core::kElasticKvBase; }
+    bool elastic() const { return m_.context() > kv_base_limit(); }
+    int64_t kv_base() const { return std::min<int64_t>(m_.context(), kv_base_limit()); }
+    bool kv_above_base() const override { return elastic() && backed_ > kv_base(); }
+
+    static constexpr uint64_t kPromptFloorBuffers = 1ull << 30;
+    uint64_t prompt_floor_bytes() const { return kPromptFloorBuffers; }
+
+    static size_t free_on_device(int device) {
+        int was = 0;
+        cudaGetDevice(&was);
+        cudaSetDevice(device);
+        size_t free_b = 0, total_b = 0;
+        if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) free_b = 0;
+        cudaSetDevice(was);
+        return free_b;
+    }
+
+    double card_dsa_cell_bytes(int c) const {
+        int dsa = 0;
+        for (int l = 0; l < g_.n_layers; ++l)
+            if (g_.is_dsa(l) && m_.card_of(l) == c) ++dsa;
+        return (double) dsa * (double) (dsa_row_bytes() + idx_row_bytes());
+    }
+
+    double card_spare_bytes(int c) const {
+        const core::ExpertTier* tier = m_.shared_tier(c).tier.get();
+        if (!tier) return 0.0;
+        return (double) free_on_device(m_.card_device(c)) - (double) tier->free_floor() +
+               (double) tier->slots() * (double) stride_ - (double) prompt_floor_bytes();
+    }
+
+    int64_t kv_ceiling() override {
+        if (!elastic()) return -1;
+        double spare[2] = {}, cells[2] = {};
+        for (int c = 0; c < nc_; ++c) {
+            if (!m_.shared_tier(c).tier) return -1;
+            spare[(size_t) c] = card_spare_bytes(c);
+            cells[(size_t) c] = card_dsa_cell_bytes(c);
+        }
+        return ctxp::split_ceiling(backed_, m_.context(), nc_, spare, cells);
+    }
+
+    int64_t kv_ceiling_total() const {
+        if (!elastic()) return -1;
+        double spare[2] = {}, cells[2] = {};
+        for (int c = 0; c < nc_; ++c) {
+            if (!m_.shared_tier(c).tier) return -1;
+            spare[(size_t) c] = card_spare_bytes(c);
+            cells[(size_t) c] = card_dsa_cell_bytes(c);
+        }
+        return ctxp::split_ceiling(backed_ * m_.sessions(), (int64_t) m_.sessions() * m_.context(), nc_, spare, cells);
+    }
+
+    uint64_t grow_bytes_card(int c, int64_t target) const {
+        uint64_t total = 0;
+        const size_t dsa_r = dsa_row_bytes(), idx_r = idx_row_bytes();
+        for (int l = 0; l < g_.n_layers; ++l) {
+            if (!g_.is_dsa(l) || m_.card_of(l) != c) continue;
+            const auto& s = dsa_[(size_t) l];
+            if (s.kv_ea) total += s.kv_ea->growth((uint64_t) target * dsa_r);
+            if (s.idx_ea) total += s.idx_ea->growth((uint64_t) target * idx_r);
+        }
+        return total;
+    }
+
+    bool ensure_positions(int64_t positions, std::string& err) {
+        grow_failed_ = false;
+        if (positions <= backed_) return true;
+        const int64_t target = !elastic() ? m_.context()
+            : positions <= kv_base() ? kv_base()
+            : std::min<int64_t>(m_.context(), (positions + kGrowPositions - 1) / kGrowPositions * kGrowPositions);
+        const size_t dsa_r = dsa_row_bytes(), idx_r = idx_row_bytes();
+        bool any_tier = false;
+        for (int c = 0; c < nc_; ++c) any_tier = any_tier || (m_.shared_tier(c).tier != nullptr);
+        bool lent[2] = {false, false};
+        bool lent_all = false;
+        auto reclaim_lent = [&]() {
+            if (prompt_rows_ > 0) return;
+            for (int c = 0; c < nc_; ++c) {
+                if (!lent[(size_t) c]) continue;
+                core::ExpertTier* tier = m_.shared_tier(c).tier.get();
+                if (!tier) continue;
+                ToCard tc{*this, c};
+                std::string r;
+                if (!tier->reclaim(r))
+                    basalt::log::warn("basalt ernie55", "elastic KV grow: card %d tier reclaim: %s", c, r.c_str());
+            }
+        };
+        for (int attempt = 0; attempt < 4; ++attempt) {
+            std::string e;
+            bool ok = true;
+            for (int l = 0; ok && l < g_.n_layers; ++l) {
+                if (!g_.is_dsa(l)) continue;
+                const int c = m_.card_of(l);
+                ToCard lc{*this, c};
+                const core::ExpertTier* tier = m_.shared_tier(c).tier.get();
+                const uint64_t keep = tier ? tier->free_floor() : (256ull << 20);
+                auto& s = dsa_[(size_t) l];
+                ok = s.kv_ea->ensure((uint64_t) target * dsa_r, keep, e) &&
+                     s.idx_ea->ensure((uint64_t) target * idx_r, keep, e);
+            }
+            if (ok) {
+                backed_ = target;
+                reclaim_lent();
+                return true;
+            }
+            if (!any_tier || attempt == 3 || lent_all) {
+                reclaim_lent();
+                err = "elastic KV cannot grow to " + std::to_string(target) + " positions: " + e +
+                      "; a smaller --max-context leaves more for the expert tier";
+                grow_failed_ = true;
+                return false;
+            }
+            for (int c = 0; c < nc_; ++c) {
+                core::ExpertTier* tier = m_.shared_tier(c).tier.get();
+                if (!tier) continue;
+                const uint64_t need_c = grow_bytes_card(c, target);
+                if (need_c == 0) continue;
+                ToCard tc{*this, c};
+                cudaStreamSynchronize(stream_);
+                if (attempt == 0) {
+                    if (ring_) ring_close();
+                    tier->shrink();
+                } else if (attempt == 1 && tier->partial_lend() && tier->lend(need_c)) {
+                    lent[(size_t) c] = true;
+                } else {
+                    tier->lend_all();
+                    lent[(size_t) c] = true;
+                    lent_all = true;
+                }
+            }
+        }
+        return false;
+    }
+
+    int64_t trim_kv(int64_t keep) override {
+        if (!elastic()) return 0;
+        const int64_t target = keep <= kv_base() ? kv_base()
+            : std::min<int64_t>(m_.context(), (keep + kGrowPositions - 1) / kGrowPositions * kGrowPositions);
+        if (backed_ <= target) return 0;
+        EndCall end_call{*this};
+        for (int c = 0; c < nc_; ++c) {
+            ToCard tc{*this, c};
+            cudaStreamSynchronize(stream_);
+        }
+        const size_t dsa_r = dsa_row_bytes(), idx_r = idx_row_bytes();
+        for (int l = 0; l < g_.n_layers; ++l) {
+            if (!g_.is_dsa(l)) continue;
+            ToCard lc{*this, m_.card_of(l)};
+            auto& s = dsa_[(size_t) l];
+            if (s.kv_ea) s.kv_ea->trim((uint64_t) target * dsa_r);
+            if (s.idx_ea) s.idx_ea->trim((uint64_t) target * idx_r);
+        }
+        const int64_t freed = backed_ - target;
+        basalt::log::info("basalt ernie55", "elastic KV: %lld -> %lld positions backed", (long long) backed_,
+                          (long long) target);
+        backed_ = target;
+        last_pos_ = std::min(last_pos_, backed_);
+        if (prompt_rows_ == 0) {
+            for (int c = 0; c < nc_; ++c) {
+                core::ExpertTier* tier = m_.shared_tier(c).tier.get();
+                if (!tier) continue;
+                ToCard tc{*this, c};
+                std::string e;
+                if (!tier->reclaim(e, /*restore_lent=*/true))
+                    basalt::log::warn("basalt ernie55", "elastic KV trim: card %d tier reclaim failed: %s", c, e.c_str());
+                tier->grow();
+            }
+        }
+        return freed;
     }
 
     // Every card of a split keeps its tier's counts of its own part of the layers: the totals answer for the run.
@@ -1384,7 +1612,16 @@ public:
         return out;
     }
 
-    int64_t kv_bytes() const override { return kv_bytes_; }
+    int64_t kv_bytes() const override {
+        int64_t tot = kv_bytes_;
+        for (int l = 0; l < g_.n_layers; ++l) {
+            if (!g_.is_dsa(l)) continue;
+            const auto& s = dsa_[(size_t) l];
+            if (s.kv_ea) tot += (int64_t) s.kv_ea->backed();
+            if (s.idx_ea) tot += (int64_t) s.idx_ea->backed();
+        }
+        return tot;
+    }
 
     // The two cards' tiers cover the MoE layers in one contiguous range each, so their maps join in order.
     bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override {
@@ -4159,7 +4396,10 @@ private:
         }
         for (auto& s : dsa_) {
             const core::OnDevice here(m_.card_device(m_.card_of((int) (&s - dsa_.data()))));
-            dfree(s.kv_cache); dfree(s.idx_k_cache);
+            s.kv_ea.reset();
+            s.idx_ea.reset();
+            s.kv_cache = nullptr;
+            s.idx_k_cache = nullptr;
         }
         if (cpu_rows_) { cudaFreeHost(cpu_rows_); cpu_rows_ = nullptr; }
         if (cpu_x_) { cudaFreeHost(cpu_x_); cpu_x_ = nullptr; }
@@ -4304,7 +4544,10 @@ private:
     std::vector<DsaLayerState> dsa_;
     size_t stride_ = 0;
     int win_cap_ = kHcaWinCap;
-    int64_t kv_bytes_ = 0;
+    int64_t kv_bytes_ = 0;   ///< fixed HCA KV + compressor state bytes (DSA elastic bytes added live in kv_bytes())
+    int64_t backed_ = 0;     ///< positions backed in the elastic MLA-DSA caches
+    int64_t last_pos_ = 0;   ///< last active context position (guards split_pipeline_capable before growth boundary)
+    bool grow_failed_ = false;
     int last_window_n_ = 0;
     bool bias_on_ = false;
     int history_len_ = 0;
