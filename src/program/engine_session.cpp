@@ -183,8 +183,13 @@ bool Engine::slot_request(const std::string& keys, long long max_new, const std:
     while (read_line(line)) {
         if (line.rfind("BT 0 ", 0) == 0 || line.rfind("T ", 0) == 0) {
             if (d.first_token_s < 0) d.first_token_s = secs(t0, Clock::now());
+        } else if (line.rfind("PP ", 0) == 0) {   // PP <read> <total> <ms> <tok/s>: the read's own time, as DONE gives it
+            std::istringstream is(line.substr(3));
+            long long read = 0, total = 0;
+            double ms = 0;
+            if (is >> read >> total >> ms) d.prompt_ms = ms;
         } else if (line.rfind("BADM 0 ", 0) == 0) {
-            d.prompt_ms = secs(t0, Clock::now()) * 1000.0;
+            if (d.prompt_ms <= 0) d.prompt_ms = secs(t0, Clock::now()) * 1000.0;
             if (line == "BADM 0 0") {   // done at its first token
                 d.wall_s = secs(t0, Clock::now());
                 d.generated = 1;

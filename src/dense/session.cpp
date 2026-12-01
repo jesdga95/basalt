@@ -237,6 +237,7 @@ public:
     }
 
     bool copy_drafts() const override { return max_window() > 1; }
+    MtpHist* hist_out_ = nullptr;   // set by a batched settle: the drafter's history is collected here, not run
 
     // The block drafter's width for n drafts: its own block, or wider (up to the window) right after a window that kept
     // most of a block, so a run of accepted drafts can grow past the block; the policy reads each draft's confidence.
@@ -309,16 +310,73 @@ public:
         for (int i = 0; i < count; ++i)
             if (!ss[(size_t) i]->done_ && cudaEventCreateWithFlags(&ss[(size_t) i]->done_, cudaEventDisableTiming) != cudaSuccess)
                 return fail(m_.o.arch + ": no event");
-        // each session's settle (the drafter's history through the shared scratch) starts after the previous one's
-        for (int i = 0; i < count; ++i) {
-            if (i > 0) cudaStreamWaitEvent(ss[(size_t) i]->st_.stream, ss[(size_t) i - 1]->done_, 0);
-            if (Result r = ss[(size_t) i]->settle(pos[i]); !r.ok()) return r;
-            cudaEventRecord(ss[(size_t) i]->done_, ss[(size_t) i]->st_.stream);
-        }
+        // each session's settle (its commit), its drafter history collected; then every history as one batch on the first
+        // session's stream, after every session's settle
         const cudaStream_t s0 = ss[0]->st_.stream;
-        cudaStreamWaitEvent(s0, ss[(size_t) count - 1]->done_, 0);
+        std::vector<MtpHist> hist((size_t) count);
+        for (int i = 0; i < count; ++i) {
+            ss[(size_t) i]->hist_out_ = &hist[(size_t) i];
+            const Result r = ss[(size_t) i]->settle(pos[i]);
+            ss[(size_t) i]->hist_out_ = nullptr;
+            if (!r.ok()) return r;
+            cudaEventRecord(ss[(size_t) i]->done_, ss[(size_t) i]->st_.stream);
+            cudaStreamWaitEvent(s0, ss[(size_t) i]->done_, 0);
+        }
+        {
+            std::vector<MtpHist> act;
+            for (const MtpHist& h : hist)
+                if (h.st) act.push_back(h);
+            std::string err;
+            for (size_t a = 0; a < act.size();) {   // passes of at most kBatch rows
+                size_t b = a;
+                int rows = 0;
+                while (b < act.size() && rows + act[b].n + 1 <= kBatch) rows += act[b++].n + 1;
+                if (b == a) ++b;
+                if (!mtp_history_batch(m_, act.data() + a, (int) (b - a), s0, err)) return fail(err);
+                a = b;
+            }
+            for (const MtpHist& h : act)   // the last kept row waits for the token after it
+                cudaMemcpyAsync(h.st->tail, h.st->hid + (size_t) (h.n - 1) * g_.n_embd, (size_t) g_.n_embd * sizeof(float),
+                                cudaMemcpyDeviceToDevice, s0);
+        }
+        // the chains step by step, every chain that goes on as one row of a batched drafter step (mtp_batch)
+        std::vector<int> want((size_t) count, 0);
+        int most = 0;
+        for (int i = 0; i < count; ++i) {
+            Session& se = *ss[(size_t) i];
+            se.n_draft_ = 0;
+            if (se.max_window() < 2 || pos[i] < 1 || m_.o.max_context - pos[i] <= 1) continue;
+            if (se.st_.tail_cell != pos[i] - 1) return fail(m_.o.arch + ": the drafter has no row before position " + std::to_string((long long) pos[i]));
+            want[(size_t) i] = (int) std::min<int64_t>(std::clamp(n[i], 1, se.max_window() - 1), m_.o.max_context - pos[i] - 1);
+            if (Result b = se.kv_back(pos[i] + want[(size_t) i] + 1); !b.ok()) return b;
+            cudaMemcpyAsync(se.st_.win_tok, &anchors[i], sizeof(int32_t), cudaMemcpyHostToDevice, s0);
+            most = std::max(most, want[(size_t) i]);
+        }
+        std::vector<MtpRow> rows;
+        std::string err;
+        for (int k = 0; k < most; ++k) {
+            rows.clear();
+            for (int i = 0; i < count; ++i) {
+                if (k >= want[(size_t) i]) continue;
+                SessionState& st = ss[(size_t) i]->st_;
+                const int H = g_.n_embd;
+                MtpRow r;
+                r.st = &st;
+                r.hid = k == 0 ? st.tail : st.chain + (size_t) ((k - 1) & 1) * H;
+                r.tok = k == 0 ? st.win_tok : reinterpret_cast<const int32_t*>(st.lp + (size_t) (k - 1) * kernels::kLogprobStride + 2);
+                r.c0 = pos[i] - 1 + k;
+                r.pos3 = k == 0 ? st.tail_pos3 : nullptr;
+                r.out = st.chain + (size_t) (k & 1) * H;
+                r.lp = st.lp + (size_t) k * kernels::kLogprobStride;
+                rows.push_back(r);
+            }
+            if (!mtp_batch(m_, rows.data(), (int) rows.size(), s0, err)) return fail(err);
+        }
         for (int i = 0; i < count; ++i)
-            if (Result r = ss[(size_t) i]->draft_chain(anchors[i], pos[i], n[i], s0); !r.ok()) return r;
+            if (want[(size_t) i] > 0) {
+                ss[(size_t) i]->st_.tail_cell = -1;   // cell pos - 1 holds the right pair now
+                ss[(size_t) i]->n_draft_ = want[(size_t) i];
+            }
         cudaEventRecord(ss[0]->done_, s0);
         for (int i = 1; i < count; ++i) cudaStreamWaitEvent(ss[(size_t) i]->st_.stream, ss[0]->done_, 0);
         return {};
@@ -1046,6 +1104,12 @@ private:
         if (block_ && n > 0) {   // the kept rows become the block drafter's context
             std::string err;
             if (!block_ctx_window(m_, st_, (int) n, pend_pos_, err)) return fail(err);
+        }
+        if (drafter_ && n > 0 && hist_out_ != nullptr) {   // the batched settle runs the history for several sessions at once
+            *hist_out_ = {&st_, (int) n, pend_pos_, st_.tail_cell == pend_pos_ - 1};
+            st_.tail_cell = pend_pos_ + n - 1;   // (the tail row moves once the batch has run)
+            st_.tail_pos3[0] = st_.tail_pos3[1] = st_.tail_pos3[2] = (int32_t) (st_.tail_cell + st_.rope_delta);
+            return {};
         }
         if (drafter_ && n > 0) {
             // the drafter's history: the waiting row with the window's first token, then each kept row with the next

@@ -375,6 +375,30 @@ bool mtp_window(Model& m, SessionState& st, const float* hid, const int32_t* tok
 /// run, whose positions come from the device like a decode window's.
 bool mtp_step(Model& m, SessionState& st, int k, const float* hid, const int32_t* tok, int64_t c0, float* out, float* lp_row,
               std::string& err, const int32_t* pos3 = nullptr, cudaStream_t stream = nullptr);
+/// One drafter step (mtp_step) for S sessions at once, a row each: row i reads `hid` (device [n_embd]) and the token at `tok`
+/// (device), at cell c0 of its session's drafter cache (`pos3`: its rope position, null: text), and leaves its output row
+/// in `out` and its pick in `lp` (row_logprobs layout). Each row's bits are its mtp_step's: the drafter's products, norms and
+/// experts are row-invariant and its attention reads the row's own session's cache. Runs on `s`.
+struct MtpRow {
+    SessionState* st = nullptr;
+    const float* hid = nullptr;
+    const int32_t* tok = nullptr;
+    int64_t c0 = 0;
+    const int32_t* pos3 = nullptr;
+    float* out = nullptr;
+    float* lp = nullptr;
+};
+bool mtp_batch(Model& m, const MtpRow* rows, int S, cudaStream_t s, std::string& err);
+/// The drafter's history of several sessions' kept windows at once (each session's mtp_window calls of its settle): session
+/// i's `n` kept rows of the window at `pos` (its hid rows and win_tok), after its waiting row (`tail`). KV only; each row's
+/// cells the bits its mtp_window writes.
+struct MtpHist {
+    SessionState* st = nullptr;
+    int n = 0;
+    int64_t pos = 0;
+    bool tail = false;
+};
+bool mtp_history_batch(Model& m, const MtpHist* hs, int S, cudaStream_t s, std::string& err);
 /// The drafter's history over a prompt chunk's pairs (n <= kChunk), KV only: hidden rows `hid`, next tokens `tok`
 /// (device ids) or next rows `emb` (device [n][n_embd]).  `pos3` (optional, [n][3]): explicit M-RoPE positions.
 bool mtp_chunk(Model& m, SessionState& st, const float* hid, const int32_t* tok, const float* emb, int n, int64_t c0,
