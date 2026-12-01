@@ -833,6 +833,29 @@ def exl3_meta(base_meta: dict) -> dict:
     return {k: v for k, v in base_meta.items() if k not in EXL3_DROPPED_META}
 
 
+def ngram_parts(ngram, base: ModelFile, base_tensors: dict, src: Path) -> tuple[list, list[str]]:
+    """The n-gram table's parts of the gguf section and their tensor names, the head bias first: the checkpoint's (`ngram`),
+    else BASE's own table and, when BASE has one, its head bias."""
+    import exl3_checkpoint as E
+    if ngram is not None:
+        return [ngram.bias, ngram.part()], [E.NGRAM_BIAS_NAME, E.NGRAM_NAME]
+    names = [n for n in (E.NGRAM_BIAS_NAME, E.NGRAM_NAME) if n in base_tensors]
+    gguf = base.section("gguf")[0]
+    return [(str(src), gguf + int(base_tensors[n]["offset"]), int(base_tensors[n]["bytes"])) for n in names], names
+
+
+def ngram_tensors(ngram, base_tensors: dict, offs: dict) -> dict:
+    """The tensor entries of the n-gram parts, at the offsets `add_parts` gave them."""
+    import exl3_checkpoint as E
+    if ngram is None:
+        return {n: {**base_tensors[n], "offset": offs[n]} for n in (E.NGRAM_BIAS_NAME, E.NGRAM_NAME) if n in base_tensors}
+    return {E.NGRAM_BIAS_NAME: {"type": "F16", "type_id": 1, "shape": ngram.bias_shape, "bytes": len(ngram.bias),
+                                "offset": offs[E.NGRAM_BIAS_NAME]},
+            E.NGRAM_NAME: {"type": ngram.type_name, "type_id": ngram.type_id,
+                           "shape": [base_tensors[E.NGRAM_NAME]["shape"][0], ngram.rows],
+                           "bytes": ngram.nbytes, "offset": offs[E.NGRAM_NAME]}}
+
+
 def from_exl3(a) -> None:
     """The language model from an EXL3 checkpoint: the routed experts in EXL3 form, every other tensor converted once
     to the forms the engine reads, the n-gram table's rows byte for byte when the checkpoint has its file (BASE's
@@ -885,7 +908,7 @@ def from_exl3(a) -> None:
         bt = base_tensors.get(n)
         if bt is None or [int(d) for d in bt["shape"] if int(d) > 1] != [int(d) for d in t.ne if int(d) > 1]:
             die(f"{n}: the checkpoint's is {list(t.ne)}, {src}'s {bt['shape'] if bt else 'missing'}")
-    extra = set(base_tensors) - set(dense_src.tensors) - {E.NGRAM_NAME}
+    extra = set(base_tensors) - set(dense_src.tensors) - {E.NGRAM_NAME, E.NGRAM_BIAS_NAME}
     if extra:
         die(f"{src} has tensors the checkpoint does not: " + ", ".join(sorted(extra)[:8]))
     ngram = None
@@ -922,14 +945,9 @@ def from_exl3(a) -> None:
                             parts.append(Stream(info.expected_bytes(), dense_src.chunks(n, pool)))
                         else:
                             parts.append(dense_src.bytes(n).tobytes())
-                    if ngram is not None:   # the checkpoint's rows and their heads' biases
-                        parts += [ngram.bias, ngram.part()]
-                        names += [E.NGRAM_BIAS_NAME, E.NGRAM_NAME]
-                    else:   # BASE's table, as stored
-                        n = E.NGRAM_NAME
-                        parts.append((str(src), base.section("gguf")[0] + int(base_tensors[n]["offset"]),
-                                      int(base_tensors[n]["bytes"])))
-                        names.append(n)
+                    ngram_part, ngram_names = ngram_parts(ngram, base, base_tensors, src)
+                    parts += ngram_part
+                    names += ngram_names
                     offs = dict(zip(names, w.add_parts("gguf", parts, TENSOR_ALIGN)))
                     job._report("gguf", w.entries[-1][2], time.time() - t)
                 elif name == "tokenizer/chat_template.jinja" and template is not None:
@@ -945,14 +963,7 @@ def from_exl3(a) -> None:
                     die(f"section {name}: the copy's SHA-256 differs from {src}'s")
             tensors = {n: {"type": i.type_name, "type_id": i.type_id, "shape": [int(d) for d in i.ne],
                            "bytes": i.expected_bytes(), "offset": offs[n]} for n, i in dense_src.tensors.items()}
-            if ngram is not None:
-                tensors[E.NGRAM_BIAS_NAME] = {"type": "F16", "type_id": 1, "shape": ngram.bias_shape,
-                                              "bytes": len(ngram.bias), "offset": offs[E.NGRAM_BIAS_NAME]}
-                tensors[E.NGRAM_NAME] = {"type": ngram.type_name, "type_id": ngram.type_id,
-                                         "shape": [base_tensors[E.NGRAM_NAME]["shape"][0], ngram.rows],
-                                         "bytes": ngram.nbytes, "offset": offs[E.NGRAM_NAME]}
-            else:
-                tensors[E.NGRAM_NAME] = {**base_tensors[E.NGRAM_NAME], "offset": offs[E.NGRAM_NAME]}
+            tensors.update(ngram_tensors(ngram, base_tensors, offs))
             kv["general.file_type"] = 18 if any(t.type_name == "Q6_K" for t in dense_src.tensors.values()) else 7
             if a.name:
                 kv["general.name"] = a.name

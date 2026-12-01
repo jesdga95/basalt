@@ -22,12 +22,16 @@ from __future__ import annotations
 import json
 import pathlib
 import re
+import sys
 
 import numpy as np
 
 import checkpoint as C
 import exl3 as X
 import model_sections as S
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
+from model_file import COPY_CHUNK, Stream  # noqa: E402
 
 TYPE_BASE = 160          # engine type id of an EXL3 mul1 matrix: TYPE_BASE + 2 K
 ROLES = ("gate_proj", "up_proj", "down_proj")
@@ -181,13 +185,35 @@ class NgramTable:
         if self.rows != rows or self.rows < sum(pairs["head_vocab_sizes"]):
             raise S.ConvertError(f"{self.path}: {self.rows} rows, the pack's table has {rows} and the heads' vocabularies "
                                  f"add up to {sum(pairs['head_vocab_sizes'])}")
+        # the file's own record of its geometry, when it has one, is what was derived
+        for key, got in (("K", self.k), ("rows", self.rows)):
+            if key in md and str(md[key]) != str(got):
+                raise S.ConvertError(f"{self.path}: its metadata says {key} = {md[key]}, its tensors make {got}")
         self.offset = base + shards[0]["data_offsets"][0]
         self.nbytes = self.rows * self.row_bytes
         self.type_id = NGRAM_TYPE_BASE + self.k
         self.type_name = f"EXL3R_{self.k}"
 
-    def part(self) -> tuple:
-        return (str(self.path), self.offset, self.nbytes)
+    def part(self) -> "Stream":
+        """The rows as a stream of whole rows, each row's fp16 scale checked finite on the way (the copy reads them once)."""
+        return Stream(self.nbytes, self._chunks())
+
+    def _chunks(self, chunk: int = COPY_CHUNK):
+        step = max(1, chunk // self.row_bytes) * self.row_bytes
+        left, row = self.nbytes, 0
+        with open(self.path, "rb") as f:
+            f.seek(self.offset)
+            while left > 0:
+                b = f.read(min(step, left))
+                if len(b) % self.row_bytes:
+                    raise S.ConvertError(f"{self.path}: short read of the table")
+                scales = np.frombuffer(b, dtype="<u2").reshape(-1, self.row_bytes // 2)[:, 0]
+                bad = np.flatnonzero((scales & 0x7C00) == 0x7C00)
+                if len(bad):
+                    raise S.ConvertError(f"{self.path}: row {row + int(bad[0])} has a non-finite scale")
+                row += len(b) // self.row_bytes
+                left -= len(b)
+                yield b
 
 
 def ngram_source(ngram, ck_dir, base_name: str, base_type: str, from_base: bool = False) -> str:
