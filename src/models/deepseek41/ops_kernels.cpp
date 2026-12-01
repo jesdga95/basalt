@@ -12,7 +12,7 @@
 #include "basalt/models/deepseek41/attn.hpp"
 #include "basalt/models/deepseek41/attn_index.hpp"
 #include "models/deepseek41/attn_batch.hpp"
-#include "basalt/core/elastic_array.hpp"
+#include "basalt/core/pooled_kv.hpp"
 #include "models/deepseek41/layer_ops.hpp"
 #include "models/deepseek41/model.hpp"
 #include "models/deepseek41/prefill_plan.hpp"
@@ -132,8 +132,7 @@ public:
         ring_.assign((size_t) nl, nullptr);
         comp_kv_.assign((size_t) nl, nullptr);
         comp_ik_.assign((size_t) nl, nullptr);
-        el_kv_.resize((size_t) nl);
-        el_ik_.resize((size_t) nl);
+        pk_.resize((size_t) nl);
         st_kv_.assign((size_t) nl, nullptr);
         st_sc_.assign((size_t) nl, nullptr);
         cws_l_.assign((size_t) nl, nullptr);
@@ -142,14 +141,12 @@ public:
             if (!alloc((void**) &ring_[il], (size_t) kWindowSlots * win_row_bytes(fmt_))) return oom(err);
             if (g_.compress_ratio[(size_t) il] && kv_source(il) == il) {
                 const int ratio = g_.compress_ratio[(size_t) il];
-                // the caches reserve the address range of the whole context and are backed as positions arrive
-                const size_t cap = (size_t) ctx_ / ratio + 1;
-                el_kv_[il] = std::make_unique<core::ElasticArray>();
-                el_ik_[il] = std::make_unique<core::ElasticArray>();
-                if (!el_kv_[il]->open(cap * lat_b_, err) || !el_ik_[il]->open(cap * idx_b_, err))
-                    return false;
-                comp_kv_[il] = el_kv_[il]->data();
-                comp_ik_[il] = el_ik_[il]->data();
+                // the caches reserve the address range of the whole context and are backed from the model's KV pool as
+                // positions arrive, a row at a time (a layer's PooledKv counts its rows)
+                const int64_t cap = (int64_t) ctx_ / ratio + 1;
+                comp_kv_[il] = static_cast<uint8_t*>(pk_[il].add(lat_b_, cap, err));
+                comp_ik_[il] = comp_kv_[il] ? static_cast<uint8_t*>(pk_[il].add(idx_b_, cap, err)) : nullptr;
+                if (!comp_ik_[il]) return false;
                 if (!alloc((void**) &st_kv_[il], (size_t) ratio * kLatent * 4) ||
                     !alloc((void**) &st_sc_[il], (size_t) ratio * kLatent * 4) || !alloc(&cws_l_[il], compress_workspace_bytes()))
                     return oom(err);
@@ -192,10 +189,10 @@ public:
     template <class Fn>
     void each_cache(int64_t positions, Fn fn) const {
         for (int il = 0; il < g_.n_layers; ++il) {
-            if (!el_kv_[(size_t) il]) continue;
+            if (pk_[(size_t) il].empty()) continue;
             const uint64_t rows = (uint64_t) positions / (uint64_t) g_.compress_ratio[(size_t) il] + 1;
-            fn(el_kv_[(size_t) il]->data(), rows * lat_b_);
-            fn(el_ik_[(size_t) il]->data(), rows * idx_b_);
+            fn(comp_kv_[(size_t) il], rows * lat_b_);
+            fn(comp_ik_[(size_t) il], rows * idx_b_);
         }
     }
 
@@ -212,7 +209,7 @@ public:
         cudaStreamSynchronize((cudaStream_t) stream);
         kv.clear();
         for (int il = 0; il < g_.n_layers; ++il) {
-            if (!el_kv_[(size_t) il]) continue;
+            if (pk_[(size_t) il].empty()) continue;
             const int64_t ratio = g_.compress_ratio[(size_t) il];
             if (lat_b_ % (uint64_t) ratio || idx_b_ % (uint64_t) ratio) {
                 err = "deepseek41: compress ratio " + std::to_string(ratio) + " does not divide a cache row";
@@ -230,7 +227,7 @@ public:
                     return basalt::core::device_copy(p, dev + at, n, cudaMemcpyDeviceToHost) == cudaSuccess;
                 });
             };
-            if (!down(el_kv_[(size_t) il]->data(), k.k) || !down(el_ik_[(size_t) il]->data(), k.v)) {
+            if (!down(comp_kv_[(size_t) il], k.k) || !down(comp_ik_[(size_t) il], k.v)) {
                 err = "deepseek41: reading a cache back failed";
                 return false;
             }
@@ -244,7 +241,7 @@ public:
         cudaStreamSynchronize((cudaStream_t) stream);
         size_t i = 0;
         for (int il = 0; il < g_.n_layers; ++il) {
-            if (!el_kv_[(size_t) il]) continue;
+            if (pk_[(size_t) il].empty()) continue;
             if (i >= kv.size() || kv[i].page_size != g_.compress_ratio[(size_t) il] || kv[i].format != ctxp::cell_format(fmt_)) {
                 err = "deepseek41: a parked conversation has other caches";
                 return false;
@@ -254,7 +251,7 @@ public:
                     return basalt::core::device_copy(dev + at, p, n, cudaMemcpyHostToDevice) == cudaSuccess;
                 });
             };
-            if (!up(el_kv_[(size_t) il]->data(), kv[i].k) || !up(el_ik_[(size_t) il]->data(), kv[i].v)) {
+            if (!up(comp_kv_[(size_t) il], kv[i].k) || !up(comp_ik_[(size_t) il], kv[i].v)) {
                 err = "deepseek41: writing a cache back failed";
                 return false;
             }
@@ -388,25 +385,39 @@ public:
     }
     bool graph_capable() const override { return true; }
 
-    // Backs the compressed caches up to `positions`. When the card is full the expert tier gives back its loan of
-    // spare slots and the mapping is tried again; when that is not enough (a step maps 4 granules on every layer at
-    // once) it lends all its slots, as a long prompt read does, and stage_token takes back what is left.
+    // Backs the compressed caches up to `positions` from the model's KV pool: refused, with nothing changed, when the pool
+    // is short (kv_pool_short). When the card is full the expert tier gives back its loan of spare slots and the mapping is
+    // tried again; when that is not enough (a step maps a granule on every layer at once) it lends all its slots, as a long
+    // prompt read does, and stage_token takes back what is left.
     bool ensure_positions(int64_t positions, std::string& err) override {
+        pool_short_ = false;
         if (positions <= backed_positions_) return true;
         if (positions > ctx_) {
             err = "deepseek41: the position exceeds the context (" + std::to_string(ctx_) + " tokens)";
             return false;
         }
         core::OnDevice here(dev_);   // the mappings and the tier's slots are the card's own
+        core::SharedKvPool& pool = m_.kv_pool(card_);
+        {
+            uint64_t need = 0;
+            for (int il = 0; il < g_.n_layers; ++il)
+                if (!pk_[(size_t) il].empty()) need += pk_[(size_t) il].growth(rows_of(il, positions));
+            const std::lock_guard<std::mutex> lk(pool.mu);
+            if (need > pool.pool.free()) {
+                pool_short_ = true;
+                err = "deepseek41: the KV pool has no room for " + std::to_string(positions) + " positions in this session (" +
+                      std::to_string(pool.pool.free() >> 20) + " MiB free, " + std::to_string(need >> 20) + " MiB needed)";
+                return false;
+            }
+        }
         for (int attempt = 0; attempt < 3; ++attempt) {
             std::string e;
             bool ok = true;
             const uint64_t keep = tier_ ? tier_->free_floor() : 0;
             for (int il = 0; il < g_.n_layers && ok; ++il) {
-                if (!el_kv_[(size_t) il]) continue;
-                const uint64_t rows = (uint64_t) positions / (uint64_t) g_.compress_ratio[(size_t) il] + 1;
-                ok = el_kv_[(size_t) il]->ensure(rows * lat_b_, keep, e) &&
-                     el_ik_[(size_t) il]->ensure(rows * idx_b_, keep, e);
+                if (pk_[(size_t) il].empty()) continue;
+                bool refused = false;
+                ok = pk_[(size_t) il].back(rows_of(il, positions), pool, nullptr, refused, e, keep);
             }
             if (ok) {
                 backed_positions_ = positions;
@@ -434,18 +445,22 @@ public:
         }
         return false;
     }
+    bool kv_pool_short() const override { return pool_short_; }
 
-    void trim_positions() override {
-        core::OnDevice here(dev_);
-        const int64_t keep = m_.keep_positions(backed_positions_, card_);
+    void trim_positions() override { trim_to(m_.keep_positions(backed_positions_, card_)); }
+
+    void trim_to(int64_t keep) override {
         if (keep >= backed_positions_) return;
-        for (int il = 0; il < g_.n_layers; ++il) {
-            if (!el_kv_[(size_t) il]) continue;
-            const uint64_t rows = (uint64_t) keep / (uint64_t) g_.compress_ratio[(size_t) il] + 1;
-            el_kv_[(size_t) il]->trim(rows * lat_b_);
-            el_ik_[(size_t) il]->trim(rows * idx_b_);
-        }
+        core::OnDevice here(dev_);
+        for (int il = 0; il < g_.n_layers; ++il)
+            if (!pk_[(size_t) il].empty()) pk_[(size_t) il].trim(keep > 0 ? rows_of(il, keep) : 0, m_.kv_pool(card_));
         backed_positions_ = keep;
+    }
+
+    uint64_t kv_backing() const override {
+        uint64_t n = 0;
+        for (const core::PooledKv& p : pk_) n += p.backing();
+        return n;
     }
 
     bool stage_positions(int64_t pos0, int T, void* stream) {
@@ -1031,6 +1046,8 @@ public:
     }
 
 private:
+    /// The rows layer `il`'s caches hold for `positions` positions.
+    int64_t rows_of(int il, int64_t positions) const { return (int64_t) ctxp::cache_rows(positions, g_.compress_ratio[(size_t) il]); }
     /// What `to` queues from now on runs after what `from` has queued so far (a branch's fork or join).
     static bool after(cudaStream_t from, cudaStream_t to, cudaEvent_t ev) {
         return cudaEventRecord(ev, from) == cudaSuccess && cudaStreamWaitEvent(to, ev, 0) == cudaSuccess;
@@ -1055,8 +1072,9 @@ private:
     std::unique_ptr<AttnBatch> batch_;
     std::vector<void*> allocs_;
     std::vector<uint8_t*> ring_, comp_kv_, comp_ik_;
-    std::vector<std::unique_ptr<core::ElasticArray>> el_kv_, el_ik_;   // backing of comp_kv_ / comp_ik_ per kv-source layer
+    std::vector<core::PooledKv> pk_;   // [layer] a kv-source layer's comp_kv_ and comp_ik_, counted in rows
     int64_t backed_positions_ = 0;
+    bool pool_short_ = false;          // the last ensure_positions found the KV pool short
     bool lent_here_ = false;   // ensure_positions lent the tier's slots; stage_token takes back what is left
     int ctx_ = 0;
     CacheFormat fmt_ = CacheFormat::Fp8;   // the caches' rows (--kv)

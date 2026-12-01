@@ -109,6 +109,17 @@ uint64_t session_bytes(const Geometry& g, int64_t context, bool fp8, bool int8, 
     return own;
 }
 
+uint64_t session_ring_bytes(const Geometry& g, int64_t context, bool fp8, bool int8, bool nvfp4, int cut, int card) {
+    // the window caches and the four convolution rings of the visits on `card`: with the KV pool a fixed region of it
+    uint64_t n = 0;
+    for (const Visit& v : g.visits) {
+        if ((cut > 0 && v.layer >= cut ? 1 : 0) != card) continue;
+        if (g.swa[(size_t) v.layer]) n += visit_cache_bytes(g, v.layer, context, fp8, int8, nvfp4);
+        n += (uint64_t) kConvRing * (2ull * kKvHeads * kHeadDim + 2ull * (uint64_t) g.n_embd) * 4;
+    }
+    return n;
+}
+
 uint64_t pool_bytes(const Geometry& g, int64_t positions, bool fp8, bool int8, bool nvfp4, uint64_t gran, int cut, int card) {
     const uint64_t cells = (uint64_t) kKvHeads * kv_cache_row_bytes(fp8, int8, nvfp4) * (uint64_t) positions;
     uint64_t n = 0;
@@ -432,17 +443,20 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
         if (!core::vmm::supported()) return fail("the KV pool needs virtual memory management, which this card does not offer");
         const uint64_t gran = core::vmm::granularity();
         // DSPARK HOOK: a session's drafter beside its own buffers, its full layers' cells in the main card's pool
-        const auto own_on = [&](int c) { return session_bytes(g, want, fp8_, int8_, nvfp4_, cut_, c) + (c == 0 && dspark_ ? dspark_session_bytes(pack_) : 0); };
+        // with the pool a session's rings are a fixed region of it (ring_on), mapped while it holds a conversation
+        const auto ring_on = [&](int c) { return req.kv_pool ? session_ring_bytes(g, want, fp8_, int8_, nvfp4_, cut_, c) : 0; };
+        const auto own_on = [&](int c) {
+            return session_bytes(g, want, fp8_, int8_, nvfp4_, cut_, c) - ring_on(c) + (c == 0 && dspark_ ? dspark_session_bytes(pack_) : 0);
+        };
         // a pool of `positions` positions of one session (its granules rounded as `round` says)
         const auto one_on = [&](int c, int64_t positions, uint64_t round) {
             return pool_bytes(g, positions, fp8_, int8_, nvfp4_, round, cut_, c) + (c == 0 && dspark_ ? dspark_pool_bytes(pack_, positions, round, int8_) : 0);
         };
-        // the least pool: one session at the whole context or every session at its first granule, whichever is more (the pool
-        // takes what is left after the experts, and the card's idle room holds expert copies that give way as caches grow; a
-        // conversation beyond the pool waits for room or is refused); with --kv-pool off every session holds the whole context
+        // the least pool: one session at the whole context with its rings (the pool takes what is left after the experts, and
+        // the card's idle room holds expert copies that give way as caches grow; a conversation beyond the pool waits for room
+        // or is refused); with --kv-pool off every session holds the whole context
         const auto pool_at = [&](int c, int64_t positions) {
-            return req.kv_pool ? std::max(one_on(c, positions, gran), (uint64_t) n_sess * one_on(c, 1, gran))
-                               : (uint64_t) n_sess * one_on(c, positions, gran);
+            return req.kv_pool ? one_on(c, positions, gran) + ring_on(c) : (uint64_t) n_sess * one_on(c, positions, gran);
         };
         const auto pool_on = [&](int c) { return pool_at(c, want); };
         // a position's bytes in card c's pool, granules aside
@@ -466,7 +480,7 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
                                                   std::to_string(per ? room / per : 0) + " positions" +
                                                   (fp8_ || int8_ || nvfp4_ ? ")" : "; --kv fp8 halves a position's bytes)")};
             }
-            kv_pool_[c].set_budget(free_b - kept);
+            kv_pool_[c].pool.set_budget(free_b - kept);
             return {};
         };
         if (cut_ > 0) {   // the layer split: each card holds its layers' experts (no spill), checked once they are placed
@@ -590,11 +604,10 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
                 // the positions a slot backs when `slots` slots back as many and the rest one granule each, the caches'
                 // granules counted whole (each grow maps a granule of every cache, the drafter's rings too)
                 const auto reach = [&](int64_t slots) {
-                    const uint64_t rest = (uint64_t) (n_sess - slots) * one_on(c, 1, gran);
                     int64_t lo = 0, hi = want;
                     while (lo < hi) {
                         const int64_t mid = lo + (hi - lo + 1) / 2;
-                        if (rest + (uint64_t) slots * one_on(c, mid, gran) <= kv_pool_[c].budget()) lo = mid;
+                        if ((uint64_t) slots * (one_on(c, mid, gran) + ring_on(c)) <= kv_pool_[c].pool.budget()) lo = mid;
                         else hi = mid - 1;
                     }
                     return (long long) lo;
@@ -604,7 +617,7 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
                                   "KV pool%s: %.0f MiB, %lld positions across the %d slot%s (%lld a slot when all are full; one slot "
                                   "can reach %lld)",
                                   cards() > 1 ? (" on CUDA" + std::to_string(card_device(c))).c_str() : "",
-                                  (double) kv_pool_[c].budget() / (double) kMiB, each * n_sess, n_sess, n_sess == 1 ? "" : "s", each,
+                                  (double) kv_pool_[c].pool.budget() / (double) kMiB, each * n_sess, n_sess, n_sess == 1 ? "" : "s", each,
                                   reach(1));
             }
     }
@@ -1296,7 +1309,7 @@ uint64_t InklingModel::cpu_layers() const {
     return mask;
 }
 
-bool InklingModel::stage(int l, const uint8_t* want, void* stream, bool with_peer) const {
+bool InklingModel::stage(int l, const uint8_t* want, void* stream, bool with_peer, bool from_copies) const {
     const LayerWeights& w = layers_[(size_t) l];
     if (wedged() || loaned() > 0) return false;   // a loan lives in the staging: a read takes it back first
     if (w.n_spill == 0) return true;
@@ -1304,7 +1317,7 @@ bool InklingModel::stage(int l, const uint8_t* want, void* stream, bool with_pee
     const int n = with_peer ? w.n_spill : ram_n(l);   // the RAM experts' slots come first, the second card's last
     std::vector<const void*> card((size_t) w.n_spill, nullptr);   // [RAM slot] the expert's card copy, null: none
     std::vector<uint8_t> has((size_t) w.n_spill, 0);
-    if (layer_copies_[(size_t) l] > 0)
+    if (from_copies && layer_copies_[(size_t) l] > 0)
         for (int e = 0; e < ne; ++e)
             if (const int s = spill_.slot[(size_t) l][(size_t) e]; s >= keep) {
                 card[(size_t) (s - keep)] = copy_[(size_t) l * ne + e];

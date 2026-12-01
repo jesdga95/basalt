@@ -4,7 +4,7 @@
 // holds the later layers' weights, experts and caches instead (cards(), card_of()).
 #pragma once
 
-#include "basalt/core/kv_pool.hpp"
+#include "basalt/core/pooled_kv.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/model/adapter.hpp"
@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -95,8 +96,12 @@ public:
     const model::LoadRequest& flags() const { return flags_; }
     bool cache_fp8() const { return fp8_; }
     /// Card `card`'s KV pool: the full visits' cells of every session on it (the drafter's full layers on the main card).
-    core::KvPool& kv_pool(int card) { return kv_pool_[card]; }
-    const core::KvPool& kv_pool(int card) const { return kv_pool_[card]; }
+    core::SharedKvPool& kv_pool(int card) { return kv_pool_[card]; }
+    /// Held over every change of the copies' placement and of the caches' backing, and by a decode window from its
+    /// admission to its closing sync: a prompt read beside the windows (on another thread) changes neither while a window
+    /// runs, and a window's grow none while the read changes them.
+    std::recursive_mutex& placement_mu() { return placement_mu_; }
+    const core::SharedKvPool& kv_pool(int card) const { return kv_pool_[card]; }
     bool cache_int8() const { return int8_; }
     bool cache_nvfp4() const { return nvfp4_; }
     /// [vision] The image encoder: staged with --vision, else it refuses pictures. One per model; ENC runs between requests
@@ -198,8 +203,9 @@ public:
     /// A prompt chunk's staging of layer l's RAM experts into their slots: each from its card copy while the elastic spill
     /// holds one, from RAM otherwise, a run of adjacent slots with no copy in one copy (spill.hpp stage_plan). `want`
     /// [slot]: only the slots set (null: every one). `with_peer`: the second card's experts' slots too, from their card
-    /// copies (all_copied). False when a copy could not be queued.
-    bool stage(int l, const uint8_t* want, void* stream, bool with_peer) const;
+    /// copies (all_copied). `from_copies` false: every one from RAM (a read beside decode windows, whose grows may move the
+    /// copies meanwhile). False when a copy could not be queued.
+    bool stage(int l, const uint8_t* want, void* stream, bool with_peer, bool from_copies) const;
     /// Every expert of layer l that left the card has a copy on it again (the elastic spill): the layer runs on the main card alone.
     bool all_copied(int l) const { return !layer_copies_.empty() && layers_[(size_t) l].n_spill > 0 && layer_copies_[(size_t) l] >= layers_[(size_t) l].n_spill; }
     /// A prompt chunk sends layer l's rows to the second card: it holds experts of the layer that the main card has no copy of.
@@ -281,7 +287,8 @@ private:
     int ldev_ = 0;                           ///< the card the weights being planned load to
     bool fp8_ = false, int8_ = false, nvfp4_ = false;
     int64_t ctx_ = kDefaultContext;
-    core::KvPool kv_pool_[2];
+    core::SharedKvPool kv_pool_[2];
+    std::recursive_mutex placement_mu_;
     mutable ImageEncoder vis_;   // [vision]
     std::unique_ptr<DsparkWeights> dspark_;   // DSPARK HOOK
     std::weak_ptr<void> shared_;

@@ -5,6 +5,18 @@
 
 namespace basalt::program::serve {
 
+Runtime::~Runtime() {
+    stop_split_pipeline();
+    reader_stop_.store(true);
+    if (reader_.joinable()) reader_.join();
+    // a save still in flight lands before the chains it writes into are freed (members go in reverse order: `bs`
+    // before the deferrals); solo_out is nulled, its request is gone; skipped when the GPU never confirmed its work
+    if (!basalt::core::gpu_left_running().load()) {
+        solo_out = nullptr;
+        ckd_finish();
+    }
+}
+
 void Runtime::start_guard() {
     basalt::platform::stop_memory_watchdog();
     guard_floor = basalt::platform::ram_reserve();
@@ -295,6 +307,8 @@ int Runtime::shutdown() {
         std::fflush(stdout);
         std::_Exit(1);
     }
+    (void) drain_split_pipeline();
+    stop_split_pipeline();
     // the conversations this process holds go to the disk tier before it ends
     if (disk.enabled()) {
         const auto t0 = Clock::now();
