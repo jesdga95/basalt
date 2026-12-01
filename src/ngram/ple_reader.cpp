@@ -685,6 +685,13 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
     return Ticket{id};
 }
 
+bool PleReader::ready(Ticket t) const {
+    Impl& m = *impl_;
+    std::lock_guard<std::mutex> lk(m.mu);
+    const auto it = m.tickets.find(t.id);
+    return it == m.tickets.end() || it->second.pending == 0 || !m.error.empty();
+}
+
 bool PleReader::collect(Ticket t, std::string& err) {
     Impl& m = *impl_;
     const double start = now_us();
