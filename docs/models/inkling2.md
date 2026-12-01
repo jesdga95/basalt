@@ -65,8 +65,10 @@ the text model.
   resumes needing at most half the positions the caches back (a compacted one, or another on a shared prefix), trims them
   to what its prompt needs and copies experts back into the memory freed; a conversation's own turns never trim. A short chat at
   `--max-context 1048576 --kv fp8` keeps every expert on the card. The copies leave the card's spare
-  free: 1 GiB at the start and 512 MiB after a cache grow, or `--vram-reserve-mib N` for both (at least 128, 256 where the
-  driver pages GPU memory); with the flag they also leave 256 MiB for what loads after them (kernels at their first launch,
+  free: 1 GiB at the start and, after a cache grow, what loads later and placement does not count (each slot's window
+  graphs at their cap of 16 x 10 MiB, a batch's graphs with two slots or more, 32 MiB for kernels at their first launch)
+  over the floor below which the driver pages GPU memory (128 MiB, 256 where the driver pages it): 320 MiB with one slot
+  on Linux. `--vram-reserve-mib N` sets both (at least that floor); with the flag they also leave 256 MiB for what loads after them (kernels at their first launch,
   the windows' graphs). The flag is a load-time promise, not just a runtime floor: the load sizes the sessions and the
   spill so the card holds the asked reserve after loading — the fit check refuses a `--max-context` that cannot leave it
   room, and a load that still leaves less than the asked reserve is refused with an error naming the knobs (lower

@@ -963,17 +963,6 @@ public:
         if (dspark_.on()) backed_ = std::min(backed_, std::max<int64_t>(0, dspark_.backed_cells() - kDsBlock));
     }
 
-    // The KV pool: before a run reaches `positions`, the full visits' caches and the drafter's full layers back them from
-    // their card's pool (in steps of an allocation granule of the visits' caches), and when the card has no room the RAM
-    // experts' card copies go back to RAM first, the lowest ranked first. False when the pool is short (nothing changes
-    // then), or when even without any copy the card has no room.
-    static constexpr uint64_t kElasticKeep = 512ull << 20;   // free bytes a grow leaves (the driver, the graphs)
-    // A slot's window graphs: past kWindowGraphs the least recently run goes. A handle cap for each slot, not a device
-    // budget: it holds one launch bound's widths with room to spare, and at kWindowGraphBytes, the largest graph a window
-    // of this model has taken, one slot's graphs stay within a third of what a grow leaves free. Each slot keeps its own.
-    static constexpr size_t kWindowGraphs = 16;
-    static constexpr uint64_t kWindowGraphBytes = 10ull << 20;
-    static_assert(kWindowGraphs * kWindowGraphBytes <= kElasticKeep / 3, "one slot's window graphs leave the driver its room");
     // The copies' placement changes at positions the token stream fixes (window_limit): a rebalance every kRebalanceRows
     // positions of a turn, the prompt loan kLoanLagRows positions after the turn's first window (its uploads overlap the
     // windows before).
@@ -999,12 +988,16 @@ public:
     model::Result grow_failed(const std::string& err) const {
         return {m_.wedged() ? model::Status::Error : model::Status::Refused, "inkling2: " + err};
     }
+    // The KV pool: before a run reaches `positions`, the full visits' caches and the drafter's full layers back them from
+    // their card's pool (in steps of an allocation granule of the visits' caches), and when the card has no room the RAM
+    // experts' card copies go back to RAM first, the lowest ranked first, until the grow leaves the model's elastic_keep()
+    // free. False when the pool is short (nothing changes then), or when even without any copy the card has no room.
     bool ensure_positions(int64_t positions, std::string& err) {
         if (positions <= backed_) return true;
         const int64_t target = std::min<int64_t>(m_.context(), (positions + kv_step() - 1) / kv_step() * kv_step());
         const uint64_t bytes = cell_bytes() * (uint64_t) target;
         uint64_t grow = grow_bytes(target, positions);
-        const uint64_t keep_free = m_.held_free(kElasticKeep);
+        const uint64_t keep_free = m_.held_free(m_.elastic_keep());
         const int64_t at = backed_;
         // the pool first: a short pool changes nothing
         uint64_t taken[2] = {}, base[2] = {};
@@ -1237,7 +1230,7 @@ public:
         if (m_.promoted() < m_.spill().spilled && !m_.lent()) {
             const int64_t before = m_.card_copies();
             const uint64_t grow = grow_bytes(keep, keep);
-            m_.promote(m_.held_free(kElasticKeep) + grow);
+            m_.promote(m_.held_free(m_.elastic_keep()) + grow);
             m_.note_shortage("position " + std::to_string(at));
             m_.log_copy_change(at == 0 ? "new conversation" : ("resume at " + std::to_string(at)).c_str(), before, grow);
         }
@@ -2254,7 +2247,7 @@ private:
     Walk walk_;
     // a window's shape: the layers with experts on the CPU; rows, head rows and the full visits' launch bound
     using Shape = std::pair<uint64_t, uint64_t>;
-    model::GraphLru<core::CapturedGraph, Shape> graphs_{kWindowGraphs};   // by window shape, the least recently run going first
+    model::GraphLru<core::CapturedGraph, Shape> graphs_{InklingModel::kWindowGraphs};   // by window shape, the least recently run going first
     std::set<Shape> direct_;                           // the shapes whose first window has run
     std::set<Shape> graphless_;                        // the shapes whose graph found no device memory: always direct
     uint64_t cpu_ = 0;                                 // the window in flight's layers with experts on the CPU
