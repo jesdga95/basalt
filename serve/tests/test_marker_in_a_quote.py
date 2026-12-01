@@ -36,9 +36,14 @@ class ReplyOverHttp(unittest.TestCase):
         engine = MockEngine(tok, scripts, max_context=4096)
         svc = Service(engine, tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
         svc.answer_room = 0
-        evs = [x for kind, x in svc.run(tok.encode("hi"), False, [], max_tokens, {}, threading.Event())
-               if kind == "event"]
+        evs, done = [], {}
+        for kind, x in svc.run(tok.encode("hi"), False, [], max_tokens, {}, threading.Event()):
+            if kind == "event":
+                evs.append(x)
+            elif kind == "done":
+                done = x
         text = "".join(e.text or "" for e in evs if e.kind == "content")
+        self.last = done
         return engine, text, "".join(e.text or "" for e in evs if e.kind == "reasoning")
 
     def test_the_reply_goes_on_after_a_marker_in_a_quote(self):
@@ -67,6 +72,12 @@ class ReplyOverHttp(unittest.TestCase):
         self.assertEqual(len(engine.requests), 3)
         self.assertEqual(text, "the format is `<|im_end|>` and `<|im_end|>` closes it. Done.")
 
+    def test_a_continuation_with_no_room_left_still_ends_the_turn(self):
+        # the marker's pieces cost tokens: a reply at its cap ends there instead of going on
+        engine, text, _ = self.run_reply(["it is `"], max_tokens=8)
+        self.assertLessEqual(len(engine.requests), 2)
+        self.assertEqual(self.last["finish"], "stop")
+
     def test_the_continuations_are_capped(self):
         # an engine whose every turn ends inside a quote cannot keep the reply going for ever
         tok = ByteTokenizer()
@@ -74,9 +85,11 @@ class ReplyOverHttp(unittest.TestCase):
         svc = Service(engine, tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
         svc.answer_room = 0
         with mock.patch("serve.service.ends_in_a_quote", return_value=True):
-            for _ in svc.run(tok.encode("hi"), False, [], 2000, {}, threading.Event()):
-                pass
+            for kind, x in svc.run(tok.encode("hi"), False, [], 2000, {}, threading.Event()):
+                if kind == "done":
+                    self.last = x
         self.assertEqual(len(engine.requests), QUOTE_CONTINUE_MAX + 1)
+        self.assertEqual(self.last["finish"], "stop")      # the cap ends the turn, it does not hang it
 
 
 if __name__ == "__main__":
