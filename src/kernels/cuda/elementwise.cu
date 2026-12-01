@@ -1,6 +1,7 @@
 // src/kernels/cuda/elementwise.cu - the glue kernels.  See the header for why each exists.
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/dp4a.hpp"
+#include "basalt/kernels/doorbell.cuh"
 
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/f16_bits.hpp"
@@ -39,13 +40,11 @@ __global__ void embedding_gather_kernel(const uint8_t* __restrict__ codes,
 __device__ __forceinline__ float softplus_dev(float x) { return x > 20.0f ? x : log1pf(expf(x)); }
 
 __global__ void gdn_gate_kernel(const float* __restrict__ alpha, const float* __restrict__ dt,
-                                const float* __restrict__ ssm_a, float* __restrict__ gate, int64_t h_v) {
+                                const float* __restrict__ ssm_a, float* __restrict__ gate, int64_t n, int64_t h_v) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= h_v) return;
-    const int64_t t = i / h_v;      // `n_tokens` is the leading dim; the real call has one token
+    if (i >= n) return;
     const int64_t h = i % h_v;
     gate[i] = softplus_dev(alpha[i] + dt[h]) * ssm_a[h];
-    (void) t;
 }
 
 __global__ void scale_kernel(float* __restrict__ x, int64_t n, float s) {
@@ -95,8 +94,8 @@ __global__ void rms_norm_weighted_kernel(float* __restrict__ x, const float* __r
     // whole 4-warp blocks, so a call with `rows` = 2 - the QSA k-norm, the only non-multiple-of-4 row count in
     // the engine - runs EIGHT warps: rows 0 and 1 are the data, and rows 2 and 3 write 2*cols floats PAST the
     // end of `b.kcur`, which in the arena is exactly where `b.vcur` begins.  `b.vcur` was therefore silently
-    // replaced by two rows of `rms_norm(...) * attn_k_norm`: a normalized vector with l2 ~20.6 against V's
-    // ~5.7, which the attention then attended to.  `rope_neox_kernel` has had this guard all along.
+    // replaced by two rows of `rms_norm(...) * attn_k_norm`, which the attention then attended to.
+    // `rope_neox_kernel` has the same guard.
     if (row >= rows) return;
     float* r = x + row * cols;
     float acc = 0.0f;
@@ -144,7 +143,7 @@ void gdn_gate(const float* alpha, const float* dt, const float* ssm_a, float* ga
               int64_t h_v, void* stream) {
     if (n_tokens <= 0 || h_v <= 0) return;
     const int64_t n = n_tokens * h_v;
-    gdn_gate_kernel<<<grid_for(n), THREADS, 0, (cudaStream_t) stream>>>(alpha, dt, ssm_a, gate, h_v);
+    gdn_gate_kernel<<<grid_for(n), THREADS, 0, (cudaStream_t) stream>>>(alpha, dt, ssm_a, gate, n, h_v);
     check_launch("gdn_gate");
     sync_if_needed(stream, "gdn_gate");
 }
@@ -196,6 +195,47 @@ void doorbell_wait(const uint32_t* d_flag, const uint32_t* d_seq, void* stream) 
     check_launch("doorbell_wait");
 }
 
+__global__ void doorbell_abort_wait_kernel(const uint32_t* flag, const uint32_t* seq, const uint32_t* abort) {
+    doorbell_spin(flag, *seq, abort, 1);
+}
+
+void doorbell_wait(const uint32_t* d_flag, const uint32_t* d_seq, const uint32_t* d_abort, void* stream) {
+    if (d_flag == nullptr || d_seq == nullptr) return;
+    doorbell_abort_wait_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(d_flag, d_seq, d_abort);
+    check_launch("doorbell_wait");
+}
+
+__global__ void wait_word_kernel(const volatile uint32_t* word, uint32_t value) {
+    while (*word != value) spin_pause();
+    __threadfence_system();
+}
+
+void wait_word(const uint32_t* word, uint32_t value, void* stream) {
+    wait_word_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(word, value);
+    check_launch("wait_word");
+}
+
+__global__ void wait_flag_ge_kernel(const volatile uint32_t* flag, uint32_t value) {
+    while (*flag < value) spin_pause();
+    __threadfence_system();
+}
+
+void wait_flag_ge(const uint32_t* flag, uint32_t value, void* stream) {
+    wait_flag_ge_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(flag, value);
+    check_launch("wait_flag_ge");
+}
+
+__global__ void signal_flag_kernel(volatile uint32_t* flag, uint32_t value) {
+    __threadfence_system();
+    *flag = value;
+    __threadfence_system();
+}
+
+void signal_flag(uint32_t* flag, uint32_t value, void* stream) {
+    signal_flag_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(flag, value);
+    check_launch("signal_flag");
+}
+
 __global__ void copy_from_mapped_kernel(float4* __restrict__ dst, const volatile float4* src, int64_t n4) {
     for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += (int64_t) gridDim.x * blockDim.x) {
         const float4 v = const_cast<const float4*>(src)[i];
@@ -226,20 +266,23 @@ __global__ void copy_rows_from_mapped_kernel(float4* __restrict__ dst, const vol
 }
 namespace {
 __global__ void scatter_rows_kernel(const float4* __restrict__ src, float4* dst, const int32_t* __restrict__ rows,
-                                    int64_t w4) {
+                                    int64_t w4, const int32_t* __restrict__ count) {
     const int64_t r = blockIdx.x;
+    if (count && r >= *count) return;
     const float4* s = src + r * w4;
     float4* d = dst + (int64_t) rows[r] * w4;
     for (int64_t i = threadIdx.x; i < w4; i += blockDim.x) d[i] = s[i];
 }
 }  // namespace
-void scatter_rows_f32(const float* src, float* dst, const int32_t* rows, int64_t n, int64_t width, void* stream) {
+void scatter_rows_f32(const float* src, float* dst, const int32_t* rows, int64_t n, int64_t width, void* stream,
+                      const int32_t* count) {
     if (n <= 0) return;
     if ((width & 3) != 0 || ((uintptr_t) dst & 15) != 0 || ((uintptr_t) src & 15) != 0) {
         basalt::log::error("basalt", "scatter_rows_f32: width must be a multiple of 4 and both pointers 16-byte aligned");
         std::exit(1);
     }
-    scatter_rows_kernel<<<(unsigned) n, 128, 0, (cudaStream_t) stream>>>((const float4*) src, (float4*) dst, rows, width / 4);
+    scatter_rows_kernel<<<(unsigned) n, 128, 0, (cudaStream_t) stream>>>((const float4*) src, (float4*) dst, rows, width / 4,
+                                                                         count);
 }
 void copy_rows_from_mapped(float* dst, const float* src, int64_t rows, int64_t width, const int32_t* hit_rows,
                            const int32_t* count, void* stream) {
@@ -313,14 +356,6 @@ __global__ void doorbell_publish_value_kernel(const float* __restrict__ x, const
         *(volatile uint32_t*) seq = value;
         __threadfence_system();
     }
-}
-
-void doorbell_publish_value(const float* x, const int32_t* ids, const float* weights, int64_t n, int64_t k,
-                            float* x_out, int32_t* ids_out, float* weights_out, uint32_t* d_seq, uint32_t value,
-                            void* stream) {
-    if (k > 1024) { basalt::log::error("basalt", "doorbell_publish: k too large"); std::exit(1); }
-    doorbell_publish_value_kernel<<<1, 1024, 0, (cudaStream_t) stream>>>(x, ids, weights, (int) n, (int) k, x_out,
-                                                                          ids_out, weights_out, d_seq, value);
 }
 
 void doorbell_publish(const float* x, const int32_t* ids, const float* weights, int64_t n, int64_t k, float* x_out,

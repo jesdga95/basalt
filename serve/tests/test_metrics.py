@@ -30,7 +30,7 @@ TEMPLATE = Path(__file__).resolve().parents[1] / "chat_template.jinja"
 class Clocked(MockEngine):
     """The mock engine with a DONE line's figures, as ProcessEngine keeps them."""
 
-    def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+    def generate(self, ids, max_new, sampling, cancel, embeddings=None, session=None):
         n = 0
         try:
             for t in super().generate(ids, max_new, sampling, cancel, embeddings):
@@ -47,7 +47,7 @@ class Http(unittest.TestCase):
         tok = ByteTokenizer()
         self.engine = Clocked(tok, "Thought.</think>\n\nHello.", max_context=16384)
         self.engine.info = {"version": "1.2.3", "kv": "fp8", "expert_slots": 100}
-        self.svc = Service(self.engine, tok, ChatTemplate(TEMPLATE))
+        self.svc = Service(self.engine, tok, ChatTemplate.from_file(TEMPLATE))
         self.httpd = serve(self.svc, port=0)
         self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
 
@@ -66,28 +66,67 @@ class Http(unittest.TestCase):
                 return e.code, json.loads(e.read())
 
     def ask(self, path):
-        body = {"model": "qwen3.8-flash-next", "max_tokens": 64, "messages": [{"role": "user", "content": "hi"}]}
+        body = {"model": "basalt", "max_tokens": 64, "messages": [{"role": "user", "content": "hi"}]}
         if path == "/v1/responses":
-            body = {"model": "qwen3.8-flash-next", "input": "hi"}
+            body = {"model": "basalt", "input": "hi"}
         self.assertEqual(self.call(path, body)[0], 200)
 
     # --- /metrics
     def test_the_contract(self):
         code, m = self.call("/metrics")
         self.assertEqual(code, 200)
-        self.assertEqual(set(m), {"engine", "live", "requests", "best", "hardware", "hardware_static", "history"})
+        self.assertEqual(set(m), {"engine", "live", "requests", "best", "totals", "conversation", "experts_map", "hardware", "hardware_static",
+                                 "history", "models", "swap"})
         self.assertEqual(m["best"], {})
         self.assertEqual((m["engine"]["model"], m["engine"]["max_context"]), (self.svc.model, 16384))
         self.assertEqual((m["engine"]["version"], m["engine"]["kv"], m["engine"]["expert_slots"]), ("1.2.3", "fp8", 100))
         self.assertEqual(set(m["live"]), {"state", "load", "queued", "slots", "queue", "prompt_tokens", "generated", "elapsed_s",
-                                          "tok_s", "prefill_tok_s_mean"})
+                                          "tok_s", "phase", "prefill_tok_s_mean"})
         self.assertEqual(m["live"]["queue"], [])
         self.assertEqual((m["live"]["state"], m["live"]["queued"]), ("idle", 0))
         self.assertEqual(m["requests"], [])
-        self.assertEqual(set(m["hardware"]), {"gpus", "cpu", "ram_used", "ram_total", "disk_read_mb"})
+        self.assertEqual(set(m["hardware"]), {"gpus", "cpu", "ram_used", "ram_total", "disk_read_mb", "disk_hist", "cpu_ccd",
+                                              "ram_parts"})
         self.assertIsInstance(m["hardware"]["gpus"], list)
         self.assertEqual(set(m["hardware_static"]), {"gpus", "cpu_name", "cores", "threads", "driver", "cuda"})
         self.assertEqual(set(m["history"]), {"tok_s", "prefill_tok_s_mean", "slot_tok_s", "gpus"})
+
+    def test_the_expert_total_is_reported_with_or_without_spill(self):
+        self.engine.info = {"expert_slots": 24576, "spill_experts": 0, "spill_total": 24576, "spill_bytes": 0}
+        e = self.call("/metrics")[1]["engine"]
+        self.assertEqual((e["expert_slots"], e["expert_total"], e["spill"]), (24576, 24576, None))
+        self.engine.info = {"expert_slots": 9, "spill_experts": 320, "spill_total": 15360, "spill_bytes": 5}
+        e = self.call("/metrics")[1]["engine"]
+        self.assertEqual((e["expert_total"], e["spill"]["experts"]), (15360, 320))
+        self.engine.info = {"expert_slots": 9}                       # an engine that reports no total
+        self.assertIsNone(self.call("/metrics")[1]["engine"]["expert_total"])
+
+    def test_a_dense_model_reports_its_host_weights(self):
+        self.engine.info = {"gpu_weight_bytes": 19756849562, "host_weight_bytes": 0, "host_embedding_bytes": 2576980378, "host_vision_bytes": 900000000, "spill_experts": 0, "spill_total": 0, "spill_bytes": 0}
+        e = self.call("/metrics")[1]["engine"]
+        self.assertEqual((e["host_weight_bytes"], e["host_embedding_bytes"], e["expert_total"], e["spill"]), (0, 2576980378, 0, None))
+        js = (TEMPLATE.parent / "web/app.js").read_text(encoding="utf-8")
+        self.assertIn("num(eng.host_weight_bytes)", js)          # the page tells a dense model by the field only it reports
+        self.assertIn("function drawWeights", js)
+        self.assertEqual(self.call("/metrics")[1]["engine"]["host_vision_bytes"], 900000000)
+        self.assertEqual(self.call("/metrics")[1]["engine"]["gpu_weight_bytes"], 19756849562)
+        self.assertIn("eng.gpu_weight_bytes", js)                # the VRAM segment of the Weights bar
+        self.assertIn('"On the GPU"', js)
+        self.assertNotIn("Vision encoder in RAM", js)
+
+    def test_the_experts_card_reads_the_engine_when_there_is_no_ledger(self):
+        js = (TEMPLATE.parent / "web/app.js").read_text(encoding="utf-8")
+        self.assertIn("eng.expert_slots >= eng.expert_total", js)
+        self.assertIn("All in VRAM", js)
+
+    def test_the_context_stays_through_a_restart(self):
+        self.engine.max_context, self.engine.known_ctx = 0, 16384    # a start under way: no READY yet
+        self.assertEqual(self.call("/metrics")[1]["engine"]["max_context"], 16384)
+        self.engine.max_context = 32768                              # the new READY wins
+        self.assertEqual(self.call("/metrics")[1]["engine"]["max_context"], 32768)
+        self.engine.max_context = 0
+        del self.engine.known_ctx                                    # never started: nothing to report
+        self.assertEqual(self.call("/metrics")[1]["engine"]["max_context"], 0)
 
     def test_requests_have_an_id_and_the_path(self):
         paths = ["/v1/chat/completions", "/v1/messages", "/v1/responses", "/v1/chat/completions"]
@@ -98,7 +137,7 @@ class Http(unittest.TestCase):
         self.assertEqual([r["path"] for r in rows], paths[::-1])
         self.assertEqual(set(rows[0]), {"id", "path", "slot", "time", "duration_s", "finish", "prompt_tokens", "reused",
                                         "output_tokens", "decode_tok_s", "prompt_ms", "hit_rate",
-                                        "pcie_share", "drafts_offered", "drafts_accepted", "ttft_s", "draft_len"})
+                                        "pcie_share", "ssd_share", "drafts_offered", "drafts_accepted", "ttft_s", "draft_len"})
         self.assertEqual((rows[0]["reused"], rows[0]["hit_rate"], rows[0]["drafts_accepted"]), (3, 0.9, 2))
         self.assertEqual(rows[0]["slot"], 0)
         self.assertGreaterEqual(rows[0]["ttft_s"], 0)
@@ -118,16 +157,25 @@ class Http(unittest.TestCase):
                 {"id": "r_0002", "time": 2.0, "output_tokens": 100, "decode_tok_s": 500.0, "prompt_tokens": 5000,
                  "reused": 2000, "prompt_ms": 100.0},                      # too short for either
                 {"id": "r_0003", "time": 3.0, "output_tokens": 256, "decode_tok_s": 120.0, "prompt_tokens": 100,
-                 "reused": None, "prompt_ms": 10.0}]
+                 "reused": None, "prompt_ms": 10.0},
+                {"id": "r_0004", "time": 4.0, "output_tokens": 0, "decode_tok_s": None, "prompt_tokens": 197798,
+                 "reused": 0, "prompt_ms": 9.1}]          # a whole prompt beside one run's read time: no record
         for r in rows:
             self.svc._note_best(r)
         best = self.call("/metrics")[1]["best"]
         self.assertEqual(best["decode"], {"tok_s": 120.0, "id": "r_0003", "time": 3.0, "output_tokens": 256})
         self.assertEqual(best["prefill"], {"tok_s": 4000.0, "id": "r_0001", "time": 1.0, "read_tokens": 8000})
 
+    def test_best_belongs_to_the_engine_that_made_it(self):
+        self.svc._note_best({"id": "r_0001", "time": 1.0, "output_tokens": 300, "decode_tok_s": 400.0,
+                             "prompt_tokens": 9000, "reused": 0, "prompt_ms": 1000.0})
+        self.assertEqual(set(self.call("/metrics")[1]["best"]), {"decode", "prefill"})
+        self.engine.gen = 2                       # a restarted engine: another model, other flags, a crash
+        self.assertEqual(self.call("/metrics")[1]["best"], {})
+
     def test_a_request_waiting_for_the_single_stream_is_queued(self):
         self.engine.delay = 0.05
-        body = {"model": "qwen3.8-flash-next", "max_tokens": 64, "messages": [{"role": "user", "content": "hi"}]}
+        body = {"model": "basalt", "max_tokens": 64, "messages": [{"role": "user", "content": "hi"}]}
         ts = [threading.Thread(target=self.call, args=(p, body)) for p in ("/v1/chat/completions", "/v1/messages")]
         ts[0].start()
         end = time.time() + 5
@@ -140,7 +188,7 @@ class Http(unittest.TestCase):
             time.sleep(0.01)
         q = self.call("/metrics")[1]["live"]["queue"]
         self.assertEqual(len(q), 1)
-        self.assertEqual((q[0]["api"], q[0]["model"]), ("anthropic", "qwen3.8-flash-next"))
+        self.assertEqual((q[0]["api"], q[0]["model"]), ("anthropic", "basalt"))
         self.assertGreater(q[0]["prompt_tokens"], 0)
         for t in ts:
             t.join(20)
@@ -148,10 +196,152 @@ class Http(unittest.TestCase):
         self.assertEqual(self.svc.waiting, {})
 
     def test_the_removed_endpoints_are_gone(self):
-        for path in ("/api/requests", "/api-monitor", "/settings", "/config", "/mcp"):
+        for path in ("/api/requests", "/settings", "/config", "/mcp"):
             self.assertEqual(self.call(path)[0], 404, path)
 
+    def test_api_monitor_shell_and_empty_trace(self):
+        with urllib.request.urlopen(self.base + "/api-monitor", timeout=10) as r:
+            self.assertEqual(r.status, 200)
+            self.assertIn(b"monitor.js", r.read())          # the page is inert without the API, hence no auth
+        status, body = self.call("/api/monitor")
+        self.assertEqual(status, 200)
+        self.assertIsInstance(body["requests"], list)       # always on: no switch and no off state
+        self.assertNotIn("enabled", body)
+        self.assertNotIn("api_monitor", self.call("/health")[1])
+        self.assertEqual(self.call("/api/monitor?id=deadbeef0000")[0], 404)
+
     # --- /api/logs
+    def state_event(self, response):
+        self.assertEqual(response.readline(), b"event: state\n")
+        data = json.loads(response.readline().removeprefix(b"data: "))
+        self.assertEqual(response.readline(), b"\n")
+        return data
+
+    def test_ui_stream_combines_metrics_and_slots(self):
+        with urllib.request.urlopen(self.base + "/api/state/stream", timeout=3) as r:
+            self.assertEqual(r.headers["Content-Type"], "text/event-stream")
+            first = self.state_event(r)
+            self.assertEqual(first["slots"], self.call("/slots")[1])
+            self.assertEqual(first["engine"], self.call("/metrics")[1]["engine"])
+            self.assertIn("models", first)
+            self.assertIn("history", first)
+            self.state_event(r)  # periodic snapshot on the same connection
+            self.httpd.ui_state.close()
+            self.assertEqual(r.read(), b"")
+
+    def test_ui_stream_publishes_request_changes_before_periodic_tick(self):
+        state = self.httpd.ui_state
+        with urllib.request.urlopen(self.base + "/api/state/stream", timeout=3) as r:
+            self.state_event(r)
+            with self.svc.status_lock:
+                self.svc.status["queued"] = 1
+            started = time.monotonic()
+            data = self.state_event(r)
+            self.assertEqual(data["live"]["queued"], 1)
+            self.assertLess(time.monotonic() - started, .8)
+            with state.cv:
+                version = state.version
+            with urllib.request.urlopen(self.base + "/api/state/stream", timeout=3) as other:
+                self.assertEqual(self.state_event(other)["live"]["queued"], 1)
+                with state.cv:
+                    self.assertEqual(state.version, version)  # clients share the published frame
+
+    def test_ui_stream_auth_and_client_limit(self):
+        self.svc.api_key = "secret"
+        self.assertEqual(self.call("/api/state/stream")[0], 401)
+        state = self.httpd.ui_state
+        self.assertIsNone(state.worker)
+        for _ in range(8):
+            self.assertTrue(state.clients.acquire(blocking=False))
+        try:
+            self.assertEqual(self.call("/api/state/stream", headers={"Authorization": "Bearer secret"})[0], 503)
+        finally:
+            for _ in range(8):
+                state.clients.release()
+        req = urllib.request.Request(self.base + "/api/state/stream", headers={"Authorization": "Bearer secret"})
+        with urllib.request.urlopen(req, timeout=3) as r:
+            self.state_event(r)
+
+    def test_ui_stream_reconnect_gets_latest_snapshot(self):
+        with urllib.request.urlopen(self.base + "/api/state/stream", timeout=3) as r:
+            self.state_event(r)
+        with self.svc.status_lock:
+            self.svc.status["queued"] = 2
+        state = self.httpd.ui_state
+        deadline = time.monotonic() + 3
+        with state.cv:
+            while json.loads(state.frame.split(b"data: ", 1)[1])["live"]["queued"] != 2:
+                remaining = deadline - time.monotonic()
+                self.assertGreater(remaining, 0)
+                state.cv.wait(remaining)
+        with urllib.request.urlopen(self.base + "/api/state/stream", timeout=3) as r:
+            self.assertEqual(self.state_event(r)["live"]["queued"], 2)
+
+    def test_ui_state_key_tracks_model_and_request_transitions(self):
+        state = self.httpd.ui_state
+        before = state._key()
+        self.svc.loading = True
+        self.assertNotEqual(state._key(), before)
+        self.svc.loading = False
+        self.assertEqual(state._key(), before)
+        with self.svc.status_lock:
+            self.svc.status.update(busy=True, started=time.time(), first_token=None)
+        reading = state._key()
+        self.assertNotEqual(reading, before)
+        with self.svc.status_lock:
+            self.svc.status["first_token"] = time.time()
+        self.assertNotEqual(state._key(), reading)
+
+    def log_event(self, response):
+        self.assertEqual(response.readline(), b"event: logs\n")
+        data = json.loads(response.readline().removeprefix(b"data: "))
+        self.assertEqual(response.readline(), b"\n")
+        return data
+
+    def test_log_stream_backlog_live_and_resume(self):
+        self.svc.logs.add("srv", "first")
+        with urllib.request.urlopen(self.base + "/api/logs/stream", timeout=3) as r:
+            self.assertEqual(r.headers["Content-Type"], "text/event-stream")
+            self.assertEqual(r.headers["X-Accel-Buffering"], "no")
+            first = self.log_event(r)
+            self.assertEqual([x["msg"] for x in first["lines"]], ["first"])
+            self.svc.logs.add("eng", "basalt: warning: live")
+            self.assertEqual([x["id"] for x in self.log_event(r)["lines"]], [2])
+        with urllib.request.urlopen(self.base + "/api/logs/stream?after=1", timeout=3) as r:
+            self.assertEqual([x["id"] for x in self.log_event(r)["lines"]], [2])
+
+    def test_log_stream_empty_and_restart(self):
+        with urllib.request.urlopen(self.base + "/api/logs/stream?after=5&instance=old", timeout=3) as r:
+            data = self.log_event(r)
+            self.assertTrue(data["reset"])
+            self.assertEqual((data["lines"], data["next"]), ([], 0))
+
+    def test_log_stream_shutdown_releases_client(self):
+        with urllib.request.urlopen(self.base + "/api/logs/stream", timeout=3) as r:
+            self.log_event(r)
+            self.httpd.log_stop.set()
+            self.assertEqual(r.read(), b"")
+        for _ in range(8):
+            self.assertTrue(self.svc.logs.clients.acquire(blocking=False))
+        for _ in range(8):
+            self.svc.logs.clients.release()
+
+    def test_log_stream_validation_auth_and_limit(self):
+        for query in ("after=-1", "after=x", "limit=0", "limit=501", "limit="):
+            self.assertEqual(self.call("/api/logs/stream?" + query)[0], 400)
+        self.svc.api_key = "secret"
+        self.assertEqual(self.call("/api/logs/stream")[0], 401)
+        for _ in range(8):
+            self.assertTrue(self.svc.logs.clients.acquire(blocking=False))
+        try:
+            self.assertEqual(self.call("/api/logs/stream", headers={"Authorization": "Bearer secret"})[0], 503)
+        finally:
+            for _ in range(8):
+                self.svc.logs.clients.release()
+        req = urllib.request.Request(self.base + "/api/logs/stream", headers={"Authorization": "Bearer secret"})
+        with urllib.request.urlopen(req, timeout=3) as r:
+            self.assertEqual(self.log_event(r)["next"], 0)
+
     def test_logs(self):
         self.assertEqual(self.call("/api/logs")[1], {"lines": [], "last": 0})
         for i in range(5):
@@ -210,10 +400,39 @@ class FakeGpu:
                 "pcie_width": 16, "pcie_rx_mb": 1.5, "pcie_tx_mb": 0.5, "unlisted": 1}
 
 
+class SamplerLifetime(unittest.TestCase):
+    def test_closing_the_server_stops_its_sampler(self):
+        tok = ByteTokenizer()
+        svc = Service(MockEngine(tok, "ok"), tok, ChatTemplate.from_file(Path(__file__).resolve().parents[2] / "serve/chat_template.jinja"))
+        httpd = serve(svc, port=0)
+        sampler = svc.telemetry
+        self.assertFalse(sampler.stopped())
+        httpd.shutdown()
+        httpd.server_close()
+        self.assertTrue(sampler.stopped())
+
+
 class PerGpu(unittest.TestCase):
+    def sampler(self, **kw):
+        """A Telemetry whose thread ends with the test."""
+        tel = Telemetry(**kw)
+        self.addCleanup(tel.stop)
+        return tel
+
     def telemetry(self, indices, factories=None):
         factories = factories or {}
-        return Telemetry(gpu_indices=indices, gpu_factory=lambda i: factories.get(i) or FakeGpu(i))
+        return self.sampler(gpu_indices=indices, gpu_factory=lambda i: factories.get(i) or FakeGpu(i))
+
+    def test_stop_ends_the_sampling_thread(self):
+        before = set(threading.enumerate())
+        tel = Telemetry(gpu_indices=[0], gpu_factory=FakeGpu)
+        (thread,) = set(threading.enumerate()) - before
+        self.assertTrue(thread.is_alive())
+        tel.stop()
+        thread.join(5)
+        self.assertFalse(thread.is_alive())
+        self.assertTrue(tel.stopped())
+        self.assertIn("now", tel.snapshot())
 
     def test_one_entry_per_card_with_its_own_figures(self):
         s = self.telemetry([0, 1]).sample()
@@ -233,14 +452,16 @@ class PerGpu(unittest.TestCase):
     def test_static_and_snapshot(self):
         tel = self.telemetry([0, 1])
         snap = tel.snapshot()
-        self.assertEqual(snap["static"]["gpus"], [{"index": 0, "name": "Card 0"}, {"index": 1, "name": "Card 1"}])
+        self.assertEqual(snap["static"]["gpus"], [{"index": 0, "name": "Card 0", "bus": None},
+                                                  {"index": 1, "name": "Card 1", "bus": None}])
         self.assertEqual((snap["static"]["driver"], snap["static"]["cuda"]), ("610.57.04", "13.3"))
         self.assertEqual(set(snap["static"]), {"gpus", "cpu_name", "cores", "threads", "driver", "cuda"})
         self.assertEqual(set(snap["history"]), {"tok_s", "prefill_tok_s_mean", "slot_tok_s", "gpus"})
-        self.assertEqual(set(snap["now"]), {"gpus", "cpu", "ram_used", "ram_total", "disk_read_mb"})
+        self.assertEqual(set(snap["now"]), {"gpus", "cpu", "cpu_cores", "ram_used", "ram_total", "ram_cached", "disk_read_mb",
+                                            "disk_hist"})
 
     def test_history_keeps_the_speeds_slots_and_cards(self):
-        tel = Telemetry(extra=lambda: {"tok_s": 12.3456, "prefill_tok_s_mean": None, "tok_s_mean": 9,
+        tel = self.sampler(extra=lambda: {"tok_s": 12.3456, "prefill_tok_s_mean": None, "tok_s_mean": 9,
                                        "slot_tok_s": [1.234, 0.0]},
                         gpu_indices=[0, 1], gpu_factory=FakeGpu)
         for _ in range(70):
@@ -257,7 +478,7 @@ class PerGpu(unittest.TestCase):
         self.assertNotIn("slot_tok_s", snap["now"])
 
     def test_a_slot_series_starts_when_the_slot_appears(self):
-        tel = Telemetry(gpu_indices=[0], gpu_factory=FakeGpu)
+        tel = self.sampler(gpu_indices=[0], gpu_factory=FakeGpu)
         for rates in ([5.0], [5.0], [6.0, 2.0]):
             tel.record({"gpus": [], "slot_tok_s": rates})
         self.assertEqual(tel.snapshot()["history"]["slot_tok_s"], [[5.0, 5.0, 6.0], [None, None, 2.0]])
@@ -267,7 +488,7 @@ class PerGpu(unittest.TestCase):
         s = tel.sample()
         self.assertEqual([g["index"] for g in s["gpus"]], [0, 2])                           # card 1 cannot be read
         self.assertTrue(all(g[k] is None for g in s["gpus"][1:] for k in GPU_KEYS))
-        none = Telemetry(gpu_indices=[0], gpu_factory=lambda i: FakeGpu(i, ok=False))
+        none = self.sampler(gpu_indices=[0], gpu_factory=lambda i: FakeGpu(i, ok=False))
         self.assertEqual(none.sample()["gpus"], [])
         self.assertEqual(none.snapshot()["static"]["gpus"], [])
         self.assertIsNone(none.snapshot()["static"]["driver"])
@@ -284,6 +505,133 @@ class PerGpu(unittest.TestCase):
         nv.lib = object()
         self.assertIsNone(nv.cuda_version())
         self.assertIsNone(nv.driver_version())
+
+    def test_nvml_initializes_once_across_repeated_instantiations(self):
+        from unittest import mock
+        from serve.util import vram
+
+        calls = {"init": 0, "handle": 0}
+
+        class FakeLib:
+            def nvmlInit_v2(self):
+                calls["init"] += 1
+                return 0
+
+            def nvmlDeviceGetHandleByIndex_v2(self, idx, ref):
+                calls["handle"] += 1
+                if idx.value < 2:
+                    ref._obj.value = idx.value + 1
+                    return 0
+                return 6
+
+        saved = (telemetry._nvml_lib, telemetry._nvml_ready)
+        telemetry._nvml_lib, telemetry._nvml_ready = None, False
+        try:
+            with mock.patch.object(ctypes, "CDLL", return_value=FakeLib()) as cdll:
+                self.assertTrue(telemetry._Nvml(0).ok())
+                self.assertTrue(telemetry._Nvml(1).ok())
+                self.assertEqual(vram.gpu_count(), 2)
+                self.assertEqual(cdll.call_count, 1)
+                self.assertEqual(calls["init"], 1)
+                self.assertGreaterEqual(calls["handle"], 4)
+        finally:
+            telemetry._nvml_lib, telemetry._nvml_ready = saved
+
+    def test_nvml_prefers_memory_info_v2_and_falls_back_to_v1(self):
+        expected_ver = ctypes.sizeof(telemetry._Nvml.MemV2) | (2 << 24)
+        self.assertEqual(ctypes.sizeof(telemetry._Nvml.MemV2), 40)
+
+        # 1) v2 exported and succeeds -> uses m2.used (excluding driver-reserved) and does not call v1.
+        seen = {}
+
+        class LibV2:
+            def nvmlDeviceGetMemoryInfo_v2(self, dev, ref):
+                seen["version"] = ref._obj.version
+                ref._obj.total = 32 << 30
+                ref._obj.reserved = 550 << 20
+                ref._obj.used = 20 << 30
+                ref._obj.free = ref._obj.total - ref._obj.reserved - ref._obj.used
+                return 0
+
+            def nvmlDeviceGetMemoryInfo(self, dev, ref):
+                seen["v1_called"] = True
+                return 0
+
+        nv = telemetry._Nvml.__new__(telemetry._Nvml)
+        nv.lib, nv.dev = LibV2(), ctypes.c_void_p(1)
+        r = nv.read()
+        self.assertEqual(seen.get("version"), expected_ver)
+        self.assertNotIn("v1_called", seen)
+        self.assertEqual((r["mem_used"], r["mem_total"]), (20 << 30, 32 << 30))
+
+        # 2) v2 returns error -> falls back to v1 cleanly.
+        class LibV2Fail:
+            def nvmlDeviceGetMemoryInfo_v2(self, dev, ref):
+                return 3
+
+            def nvmlDeviceGetMemoryInfo(self, dev, ref):
+                ref._obj.total = 24 << 30
+                ref._obj.used = 12 << 30
+                ref._obj.free = 12 << 30
+                return 0
+
+        nv.lib = LibV2Fail()
+        r = nv.read()
+        self.assertEqual((r["mem_used"], r["mem_total"]), (12 << 30, 24 << 30))
+
+        # 3) v2 missing -> falls back to v1 cleanly.
+        class LibV1Only:
+            def nvmlDeviceGetMemoryInfo(self, dev, ref):
+                ref._obj.total = 16 << 30
+                ref._obj.used = 8 << 30
+                ref._obj.free = 8 << 30
+                return 0
+
+        nv.lib = LibV1Only()
+        r = nv.read()
+        self.assertEqual((r["mem_used"], r["mem_total"]), (8 << 30, 16 << 30))
+
+    def test_disk_uses_monotonic_clock_and_clamps_counter_wrap(self):
+        from types import SimpleNamespace
+        from unittest import mock
+
+        tel = Telemetry.__new__(Telemetry)
+        readings = iter([SimpleNamespace(read_bytes=10 << 20),
+                         SimpleNamespace(read_bytes=14 << 20),
+                         SimpleNamespace(read_bytes=2 << 20)])
+        tel.ps = SimpleNamespace(disk_io_counters=lambda: next(readings))
+        tel._disk_prev = None
+        mono = iter([100.0, 102.0, 104.0])
+        with mock.patch.object(telemetry.time, "monotonic", lambda: next(mono)), \
+                mock.patch.object(telemetry.time, "time", side_effect=[1000.0, 900.0, 800.0]):
+            self.assertIsNone(tel._disk())
+            self.assertAlmostEqual(tel._disk(), 2.0, places=3)
+            self.assertEqual(tel._disk(), 0.0)
+
+    def test_proc_fallbacks_close_file_handles(self):
+        import builtins
+        import io
+        from unittest import mock
+
+        opened = []
+
+        def fake_open(path, *args, **kwargs):
+            content = {
+                "/proc/cpuinfo": "model name\t: Test CPU\n",
+                "/proc/stat": "cpu  10 20 30 40 50 0 0 0\n",
+                "/proc/meminfo": "MemTotal: 1000 kB\nMemAvailable: 400 kB\n",
+            }[path]
+            fp = io.StringIO(content)
+            opened.append((path, fp))
+            return fp
+
+        with mock.patch.object(os.path, "exists", lambda p: p == "/proc/cpuinfo"), \
+                mock.patch.object(builtins, "open", fake_open):
+            self.assertEqual(telemetry._cpu_name(), "Test CPU")
+            fb = telemetry._CpuRamFallback()
+            self.assertEqual(fb.ram(), (600 * 1024, 1000 * 1024))
+        self.assertEqual([p for p, _ in opened], ["/proc/cpuinfo", "/proc/stat", "/proc/meminfo"])
+        self.assertTrue(all(fp.closed for _, fp in opened))
 
 
 class EngineStderr(unittest.TestCase):
@@ -331,7 +679,7 @@ class GpusInPlay(unittest.TestCase):
     def test_defaults(self):
         self.assertEqual(gpus_in_play({}), [0])
         self.assertEqual(gpus_in_play({"gpu": 2}), [2])
-        self.assertEqual(gpus_in_play({"gpu": "auto"}), [0])
+        self.assertEqual(gpus_in_play({"gpu": "all"}), [0])
 
 
 

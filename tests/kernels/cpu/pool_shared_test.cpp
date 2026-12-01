@@ -1,0 +1,177 @@
+// tests/kernels/cpu/pool_shared_test.cpp - one pool, several drivers (the layer split's shared CPU budget).
+//
+// With a layer split the two cards' tiers join ONE ExpertPool (ExpertTierSpec::shared_pool): the CPU shares of both
+// cards are driven at once, from different threads, and the pool's protocol holds one batch at a time.  This hammers
+// one pool from four run_split_multi_native drivers and from three start/finish pairs (the decode window's pair,
+// whose finish may land on another thread than its start), checks the >kMaxSplitMulti batch that ends inside start
+// leaves the pool free again, and that a batch's outputs are the ones a lone run writes.  A watchdog turns a hang
+// (a gate that was never given back) into a failure.
+//
+//   pool_shared_test [seconds-per-driver]   (default 40 iterations per driver)
+#include "basalt/ggml/ggml.h"
+#include "basalt/kernels/cpu/pool.hpp"
+#include "basalt/kernels/cpu/expert.hpp"
+#include "basalt/kernels/cpu/expert_layout.hpp"
+#include "basalt/kernels/cpu/native_expert.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <random>
+#include <thread>
+#include <vector>
+
+namespace cpu = basalt::kernels::cpu;
+
+constexpr int kWidth = 2560, kFF = 640, NJ = 4;
+
+int main(int argc, char** argv) {
+    const int iters = argc > 1 ? std::atoi(argv[1]) : 40;
+    if (!cpu::cpu_avx2_ok()) {
+        std::printf("CPU lacks AVX2: pool_shared_test SKIPPED\n");
+        return 0;
+    }
+    cpu::NativeFmt fmt;
+    std::string err;
+    if (!cpu::native_fmt(GGML_TYPE_IQ2_S, GGML_TYPE_IQ4_NL, kWidth, kFF, fmt, err)) {
+        std::printf("pool_shared_test: native_fmt: %s\n", err.c_str());
+        return 1;
+    }
+    std::vector<std::vector<uint8_t>> blobs(NJ);
+    std::mt19937_64 brng(7);
+    for (int e = 0; e < NJ; ++e) {
+        std::vector<uint8_t>& b = blobs[(size_t) e];
+        b.resize(fmt.bytes);
+        for (auto& v : b) v = (uint8_t) brng();
+        auto scales = [&](size_t off, size_t len, int type) {   // a small valid fp16 scale at each block start
+            const size_t bs = ggml_type_size((ggml_type) type);
+            for (size_t o = 0; o + bs <= len; o += bs) {
+                const uint16_t d = (uint16_t) (0x2800 + (b[off + o] & 0xff));
+                std::memcpy(b.data() + off + o, &d, 2);
+            }
+        };
+        scales(0, 2 * fmt.up_off, fmt.gu_type);
+        scales(fmt.down_off, fmt.bytes - fmt.down_off, fmt.d_type);
+    }
+    std::vector<float> x(kWidth, 0.25f);
+    std::vector<uint8_t> nact((size_t) 2 * cpu::kNativeActBytes);
+    for (int t = 0; t < 2; ++t) {
+        for (int i = 0; i < kWidth; ++i) x[(size_t) i] = 0.25f * (float) ((i * (t + 3)) % 17 - 8);
+        cpu::native_quant_act(fmt, x.data(), nact.data() + (size_t) t * cpu::kNativeActBytes);
+    }
+    // helper that binds a job array to a driver's own private output buffers so every driver verifies its own outputs
+    // immediately after run/finish (catching any premature gate release or pend_tasks_ clobber)
+    using Outs = std::vector<std::vector<float>>;
+    auto alloc_outs = [&]() -> Outs { return Outs((size_t) NJ, std::vector<float>((size_t) 2 * kWidth, 0.f)); };
+    auto make_jobs = [&](std::vector<cpu::ExpertJobMulti>& jobs, Outs& dst) {
+        jobs.assign((size_t) NJ, cpu::ExpertJobMulti{});
+        for (int e = 0; e < NJ; ++e) {
+            cpu::ExpertJobMulti& j = jobs[(size_t) e];
+            j.blob = blobs[(size_t) e].data();
+            j.nt = 1 + (e & 1);
+            for (int t = 0; t < j.nt; ++t) {
+                j.nact[t] = nact.data() + (size_t) t * cpu::kNativeActBytes;
+                j.out[t] = dst[(size_t) e].data() + (size_t) t * kWidth;
+            }
+        }
+    };
+
+    cpu::ExpertPool pool(8);
+    std::printf("pool_shared_test: %d workers + host, %d iterations per driver\n", pool.workers(), iters);
+
+    std::atomic<long long> beat{0};
+    std::atomic<bool> finished{false};
+    std::thread dog([&] {   // a batch that never returns is a hang, not a frozen test
+        long long last = -1;
+        auto since = std::chrono::steady_clock::now();
+        while (!finished.load()) {
+            const long long b = beat.load();
+            if (b != last) { last = b; since = std::chrono::steady_clock::now(); }
+            if (std::chrono::steady_clock::now() - since > std::chrono::seconds(30)) {
+                std::printf("pool_shared_test: HANG (watchdog)\n");
+                std::exit(2);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+    });
+
+    // a lone run's outputs, for the per-iteration comparison on every driver
+    Outs want = alloc_outs();
+    {
+        std::vector<cpu::ExpertJobMulti> jobs;
+        make_jobs(jobs, want);
+        pool.run_split_multi_native(fmt, jobs.data(), NJ);
+    }
+
+    std::atomic<int> done{0}, pairs{0}, bad{0};
+    std::vector<std::thread> th;
+    for (int d = 0; d < 4; ++d)
+        th.emplace_back([&] {
+            Outs my = alloc_outs();
+            std::vector<cpu::ExpertJobMulti> jobs;
+            make_jobs(jobs, my);
+            for (int i = 0; i < iters; ++i) {
+                for (auto& v : my) std::fill(v.begin(), v.end(), 0.f);
+                pool.run_split_multi_native(fmt, jobs.data(), NJ);
+                for (int e = 0; e < NJ; ++e)
+                    if (my[(size_t) e] != want[(size_t) e]) bad.fetch_add(1);
+                beat.fetch_add(1);
+                done.fetch_add(1);
+            }
+        });
+    for (int d = 0; d < 3; ++d)
+        th.emplace_back([&] {
+            Outs my = alloc_outs();
+            std::vector<cpu::ExpertJobMulti> jobs;
+            make_jobs(jobs, my);
+            for (int i = 0; i < (std::max)(1, iters / 2); ++i) {
+                for (auto& v : my) std::fill(v.begin(), v.end(), 0.f);
+                const bool held = pool.start_split_multi_native(fmt, jobs.data(), NJ);   // the decode window's pair
+                if (!held) bad.fetch_add(1);
+                std::this_thread::sleep_for(std::chrono::microseconds(30));
+                if (held) pool.finish_split_multi_native();
+                for (int e = 0; e < NJ; ++e)
+                    if (my[(size_t) e] != want[(size_t) e]) bad.fetch_add(1);
+                beat.fetch_add(1);
+                pairs.fetch_add(1);
+            }
+        });
+    for (auto& t : th) t.join();
+    std::printf("  %d batches and %d start/finish pairs through one pool\n", done.load(), pairs.load());
+
+    // n == 0 and >kMaxSplitMulti batches do not leave the gate held; an unmatched finish is a no-op
+    pool.finish_split_multi_native();
+    if (pool.start_split_multi_native(fmt, nullptr, 0)) bad.fetch_add(1);
+    {
+        const int NBIG = cpu::ExpertPool::kMaxSplitMulti + 1;
+        std::vector<cpu::ExpertJobMulti> big((size_t) NBIG);
+        std::vector<std::vector<uint8_t>> bigblob((size_t) NBIG, std::vector<uint8_t>((size_t) fmt.bytes, 7));
+        std::vector<std::vector<float>> bigout((size_t) NBIG, std::vector<float>((size_t) kWidth, 0.f));
+        for (int e = 0; e < NBIG; ++e) {
+            cpu::ExpertJobMulti& j = big[(size_t) e];
+            j.blob = bigblob[(size_t) e].data();
+            j.nt = 1;
+            j.nact[0] = nact.data();
+            j.out[0] = bigout[(size_t) e].data();
+        }
+        if (pool.start_split_multi_native(fmt, big.data(), NBIG)) bad.fetch_add(1);
+        pool.finish_split_multi_native();
+        pool.finish_split_multi_native();
+    }
+
+    {
+        Outs my = alloc_outs();
+        std::vector<cpu::ExpertJobMulti> jobs;
+        make_jobs(jobs, my);
+        pool.run_split_multi_native(fmt, jobs.data(), NJ);   // the gate is free: this would hang if it were not
+        for (int e = 0; e < NJ; ++e)
+            if (my[(size_t) e] != want[(size_t) e]) bad.fetch_add(1);
+    }
+    finished.store(true);
+    dog.join();
+    std::printf("pool_shared_test: %s\n", bad.load() ? "FAILED (outputs differ)" : "ok");
+    return bad.load() ? 1 : 0;
+}

@@ -20,7 +20,7 @@ from serve.service import Service  # noqa: E402
 from serve.util.text import ByteTokenizer  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
-TEMPLATE = ChatTemplate(ROOT / "serve/chat_template.jinja")
+TEMPLATE = ChatTemplate.from_file(ROOT / "serve/chat_template.jinja")
 
 CALL = ("Let me look.\n</think>\n\nChecking.\n\n<tool_call>\n<function=exec_command>\n<parameter=cmd>\ncat a.txt\n"
         "</parameter>\n</function>\n</tool_call>")
@@ -32,7 +32,7 @@ TOOLS = [{"type": "function", "name": "exec_command", "description": "Runs a com
 # ------------------------------------------------------------------------------------------------ parsing
 class Parsing(unittest.TestCase):
     def test_a_string_input_is_one_user_message(self):
-        self.assertEqual(input_messages({"model": "qwen3.8-flash-next", "input": "hi", "instructions": "Be brief."}),
+        self.assertEqual(input_messages({"model": "basalt", "input": "hi", "instructions": "Be brief."}),
                          [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "hi"}])
 
     def test_leading_developer_messages_join_the_system_message_later_ones_become_user(self):
@@ -92,7 +92,7 @@ class Parsing(unittest.TestCase):
         for items, param in (([{"type": "item_reference", "id": "msg_1"}], "input[0]"),
                              ([{"type": "web_search_call"}], "input[0].type"),
                              ([{"role": "user", "content": [{"type": "input_file", "file_id": "f"}]}],
-                              "input[0].content[0].type"),
+                              "input[0].content[0].file_id"),
                              ([{"role": "robot", "content": "x"}], "input[0].role")):
             with self.assertRaises(ResponsesError) as e:
                 input_messages({"input": items})
@@ -125,14 +125,54 @@ class Parsing(unittest.TestCase):
         self.assertEqual([t["parameters"]["type"] for t in tools], ["object", "object"])
 
     def test_effort_and_text_format(self):
-        self.assertEqual(template_kwargs({"reasoning": {"effort": "minimal"}}), {"enable_thinking": False})
-        self.assertEqual(template_kwargs({"reasoning": {"effort": "high"}}), {"reasoning_effort": "xhigh"})
+        self.assertEqual(template_kwargs({"reasoning": {"effort": "minimal"}}), {"reasoning_effort": "minimal"})
+        self.assertEqual(template_kwargs({"reasoning": {"effort": "none"}}), {"enable_thinking": False})
+        self.assertEqual(template_kwargs({"reasoning": {"effort": "high"}}), {"reasoning_effort": "high"})
+        self.assertEqual(template_kwargs({"reasoning": {"effort": "max"}}), {"reasoning_effort": "max"})
+        self.assertEqual(template_kwargs({"reasoning": {"effort": 40}}), {"reasoning_effort": 40})
         self.assertEqual(template_kwargs({"reasoning": {"summary": "auto"}}), {})      # the default
         with self.assertRaises(ResponsesError):
             template_kwargs({"reasoning": {"effort": "huge"}})
         self.assertEqual(text_format({"text": {"format": {"type": "json_schema", "name": "n", "schema": {}}}}),
                          {"type": "json_schema", "json_schema": {"name": "n", "schema": {}}})
         self.assertIsNone(text_format({"text": {"format": {"type": "text"}}}))
+
+    def test_malformed_field_types_raise_responses_error(self):
+        bad_enc = ENCRYPTED_PREFIX + base64.b64encode(json.dumps({"text": 123}).encode()).decode()
+        bad_inputs = (
+            ([{"role": "user", "content": [{"type": "input_text", "text": 123}]}], "input[0].content[0].text"),
+            ([{"role": "assistant", "content": [{"type": "refusal", "refusal": ["no"]}]}], "input[0].content[0].refusal"),
+            ([{"role": "user", "content": [{"type": "input_image", "image_url": 123}]}], "input[0].content[0]"),
+            ([{"type": "reasoning", "content": 5}], "input[0].content"),
+            ([{"type": "reasoning", "content": [{"type": "reasoning_text", "text": 42}]}], "input[0].content[0].text"),
+            ([{"type": "reasoning", "encrypted_content": bad_enc}], "input[0].encrypted_content"),
+            ([{"type": "function_call", "name": "f", "call_id": ["bad"]}], "input[0].call_id"),
+            ([{"type": "function_call", "name": "f", "namespace": 7}], "input[0].namespace"),
+            ([{"type": "function_call_output", "call_id": {"x": 1}, "output": "ok"}], "input[0].call_id"),
+        )
+        for items, param in bad_inputs:
+            with self.subTest(param=param), self.assertRaises(ResponsesError) as e:
+                input_messages({"input": items})
+            self.assertEqual(e.exception.param, param)
+        bad_tools = (
+            ([{"type": "function", "name": "f", "description": 123}], "tools[0].description"),
+            ([{"type": "custom", "name": "c", "description": ["x"]}], "tools[0].description"),
+            ([{"type": "custom", "name": "c", "format": {"type": "grammar", "definition": 5}}], "tools[0].format"),
+            ([{"type": "namespace", "name": 7, "tools": []}], "tools[0].name"),
+            ([{"type": "namespace", "name": "", "tools": []}], "tools[0].name"),
+            ([{"type": "namespace", "name": "ns", "description": 9, "tools": []}], "tools[0].description"),
+            ([{"type": "namespace", "name": "ns", "tools": "bad"}], "tools[0].tools"),
+        )
+        for tools, param in bad_tools:
+            with self.subTest(param=param), self.assertRaises(ResponsesError) as e:
+                request_tools({"tools": tools})
+            self.assertEqual(e.exception.param, param)
+        # _order_tool_results itself tolerates unhashable _call_id values defensively
+        from serve.api.responses import _order_tool_results
+        msgs = [{"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "f", "arguments": {}}, "_call_id": ["a"]}]},
+                {"role": "tool", "content": "r", "_call_id": {"k": 1}}]
+        _order_tool_results(msgs)
+        self.assertEqual(msgs[1]["content"], "r")
 
 
 # ------------------------------------------------------------------------------------------------ over HTTP
@@ -178,7 +218,7 @@ class Server(unittest.TestCase):
 
 class OverHttp(Server):
     def test_non_streaming_text_with_reasoning(self):
-        code, r = self.post({"model": "qwen3.8-flash-next", "input": "hi", "store": False})
+        code, r = self.post({"model": "basalt", "input": "hi", "store": False})
         self.assertEqual(code, 200)
         self.assertEqual((r["object"], r["status"], r["error"]), ("response", "completed", None))
         rs, msg = r["output"]
@@ -195,7 +235,7 @@ class OverHttp(Server):
         self.assertEqual(r["store"], False)
 
     def test_stream_event_order(self):
-        code, events = self.post({"model": "qwen3.8-flash-next", "input": "hi", "stream": True,
+        code, events = self.post({"model": "basalt", "input": "hi", "stream": True,
                                   "include": ["reasoning.encrypted_content"]})
         self.assertEqual(code, 200)
         types = [e["type"] for e in events]
@@ -226,25 +266,31 @@ class OverHttp(Server):
         self.assertEqual(replay[1]["reasoning_content"], "Read it.\n")
 
     def test_max_output_tokens_ends_incomplete(self):
-        code, r = self.post({"model": "qwen3.8-flash-next", "input": "hi", "max_output_tokens": 5})
+        code, r = self.post({"model": "basalt", "input": "hi", "max_output_tokens": 5})
         self.assertEqual(code, 200)
         self.assertEqual(r["status"], "incomplete")
         self.assertEqual(r["incomplete_details"], {"reason": "max_output_tokens"})
         self.assertEqual(r["output"][0]["status"], "incomplete")
-        code, events = self.post({"model": "qwen3.8-flash-next", "input": "hi", "max_output_tokens": 5, "stream": True})
+        code, events = self.post({"model": "basalt", "input": "hi", "max_output_tokens": 5, "stream": True})
         self.assertEqual(events[-1]["type"], "response.incomplete")
 
     def test_effort_none_does_not_think(self):
         self.engine.scripts = [self.tok.encode("Hello.<|im_end|>", parse_special=True)]
         self.engine.script = self.engine.scripts[0]
-        code, r = self.post({"model": "qwen3.8-flash-next", "input": "hi", "reasoning": {"effort": "none"}})
+        code, r = self.post({"model": "basalt", "input": "hi", "reasoning": {"effort": "none"}})
         self.assertEqual([o["type"] for o in r["output"]], ["message"])
         self.assertIn("<think>\n\n</think>", self.tok.decode(self.engine.last_prompt))
 
     def test_errors_use_the_responses_format(self):
-        for body, param in (({"model": "qwen3.8-flash-next"}, "input"), ({"model": "qwen3.8-flash-next", "input": "x", "previous_response_id": "r"},
+        for body, param in (({"model": "basalt"}, "input"), ({"model": "basalt", "input": "x", "previous_response_id": "r"},
                                                          "previous_response_id"),
-                            ({"model": "qwen3.8-flash-next", "input": "x", "reasoning": {"effort": "huge"}}, "reasoning.effort")):
+                            ({"model": "basalt", "input": "x", "reasoning": {"effort": "huge"}}, "reasoning.effort"),
+                            ({"model": "basalt", "input": [{"role": "user", "content": [{"type": "input_text", "text": 5}]}]},
+                             "input[0].content[0].text"),
+                            ({"model": "basalt", "input": [{"type": "function_call", "name": "f", "call_id": ["x"]}]},
+                             "input[0].call_id"),
+                            ({"model": "basalt", "input": "x", "tools": [{"type": "namespace", "name": "ns", "tools": 3}]},
+                             "tools[0].tools")):
             code, r = self.post(body)
             self.assertEqual(code, 400)
             self.assertEqual(set(r["error"]), {"message", "type", "param", "code"})
@@ -260,16 +306,16 @@ class OverHttp(Server):
         self.assertEqual((r.status, err["type"], err["param"]), (400, "invalid_request_error", None))
 
     def test_too_long_for_the_context(self):
-        code, r = self.post({"model": "qwen3.8-flash-next", "input": "x" * 20000})
+        code, r = self.post({"model": "basalt", "input": "x" * 20000})
         self.assertEqual(code, 400)
         self.assertEqual(r["error"]["code"], "context_length_exceeded")
 
     def test_api_key_and_foreign_pages(self):
         self.svc.api_key = "s3cret"
-        self.assertEqual(self.post({"model": "qwen3.8-flash-next", "input": "hi"})[0], 401)
-        self.assertEqual(self.post({"model": "qwen3.8-flash-next", "input": "hi"}, headers={"Authorization": "Bearer s3cret"})[0], 200)
+        self.assertEqual(self.post({"model": "basalt", "input": "hi"})[0], 401)
+        self.assertEqual(self.post({"model": "basalt", "input": "hi"}, headers={"Authorization": "Bearer s3cret"})[0], 200)
         self.svc.api_key = None
-        code, r = self.post({"model": "qwen3.8-flash-next", "input": "hi"}, headers={"Origin": "https://evil.example.com"})
+        code, r = self.post({"model": "basalt", "input": "hi"}, headers={"Origin": "https://evil.example.com"})
         self.assertEqual(code, 403)
 
     def test_json_schema_text_format(self):
@@ -277,17 +323,74 @@ class OverHttp(Server):
         self.engine.script = self.engine.scripts[0]
         fmt = {"type": "json_schema", "name": "num", "strict": True,
                "schema": {"type": "object", "properties": {"n": {"type": "integer"}}, "required": ["n"]}}
-        code, r = self.post({"model": "qwen3.8-flash-next", "input": "a number", "text": {"format": fmt}})
+        code, r = self.post({"model": "basalt", "input": "a number", "text": {"format": fmt}})
         self.assertEqual(code, 200, r)
         self.assertEqual(r["output"][-1]["content"][0]["text"], "{\"n\": 3}")
-        code, events = self.post({"model": "qwen3.8-flash-next", "input": "a number", "text": {"format": fmt}, "stream": True})
+        code, events = self.post({"model": "basalt", "input": "a number", "text": {"format": fmt}, "stream": True})
         self.assertEqual("".join(e["delta"] for e in events if e["type"] == "response.output_text.delta"), "{\"n\": 3}")
         self.assertEqual(events[-1]["type"], "response.completed")
 
     def test_status_lists_the_dialect(self):
-        self.post({"model": "qwen3.8-flash-next", "input": "hi", "stream": True})
+        self.post({"model": "basalt", "input": "hi", "stream": True})
         self.assertIn("/v1/responses", self.svc.v1_status()["dialects"])
         self.assertEqual(self.svc.history[-1]["path"], "/v1/responses")
+
+    def test_non_streaming_cancel_after_delta_does_not_crash(self):
+        import socket
+        import threading
+        import time
+        from serve.api.responses import Assembler, collect
+        from serve.frontend import Event
+
+        # Unit check: collect() tracks the latest event with a "response" key even when truncated after a delta.
+        asm = Assembler({"input": "hi"}, "basalt", 4, {}, False)
+        evts = asm.start() + asm.feed(Event("content", "partial"))
+        res = collect(evts)
+        self.assertIsInstance(res, dict)
+        self.assertEqual(res["status"], "in_progress")
+        self.assertIsNone(collect([]))
+
+        # HTTP check: non-streaming POST /v1/responses cancelled mid-generation after emitting a delta must not raise KeyError.
+        first_tok = threading.Event()
+        unblock = threading.Event()
+        orig_gen = self.engine.generate
+
+        def slow_gen(ids, max_new, sampling, cancel, embeddings=None, session=None, **kw):
+            for t in self.tok.encode("</think>\n\nHello"):
+                yield t
+            first_tok.set()
+            while not cancel.is_set() and not unblock.is_set():
+                time.sleep(0.01)
+                yield None
+
+        self.engine.generate = slow_gen
+        errors = []
+        orig_handle_error = self.httpd.handle_error
+
+        def capture_error(req, addr):
+            errors.append(sys.exc_info()[1])
+            orig_handle_error(req, addr)
+
+        self.httpd.handle_error = capture_error
+        try:
+            body = json.dumps({"model": "basalt", "input": "hi"}).encode()
+            s = socket.create_connection(("127.0.0.1", self.port), timeout=5)
+            s.sendall(f"POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
+                      f"Content-Length: {len(body)}\r\n\r\n".encode() + body)
+            self.assertTrue(first_tok.wait(5))
+            s.close()
+            # Wait for the handler to finish cleaning up, then verify zero KeyError and a working follow-up request.
+            deadline = time.monotonic() + 5
+            while self.svc.status.get("busy") and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertEqual(errors, [])
+        finally:
+            unblock.set()
+            self.engine.generate = orig_gen
+            self.httpd.handle_error = orig_handle_error
+        code, r = self.post({"model": "basalt", "input": "after cancel"})
+        self.assertEqual(code, 200)
+        self.assertEqual(r["status"], "completed")
 
 
 class ToolRoundTrip(Server):
@@ -295,7 +398,7 @@ class ToolRoundTrip(Server):
 
     def test_function_call_round_trip(self):
         user = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "what is in a.txt?"}]}
-        code, events = self.post({"model": "qwen3.8-flash-next", "instructions": "You are a coding agent.", "input": [user],
+        code, events = self.post({"model": "basalt", "instructions": "You are a coding agent.", "input": [user],
                                   "tools": TOOLS, "store": False, "stream": True,
                                   "include": ["reasoning.encrypted_content"], "reasoning": {"summary": "auto"},
                                   "parallel_tool_calls": True, "tool_choice": "auto"})
@@ -319,7 +422,7 @@ class ToolRoundTrip(Server):
                      and e["item"]["type"] == "function_call")
         self.assertEqual((added["item"]["call_id"], added["item"]["arguments"]), (fc["call_id"], ""))
         # the client sends everything back plus the result: the prompt continues where the model stopped
-        code, r = self.post({"model": "qwen3.8-flash-next", "instructions": "You are a coding agent.", "tools": TOOLS, "store": False,
+        code, r = self.post({"model": "basalt", "instructions": "You are a coding agent.", "tools": TOOLS, "store": False,
                              "input": [user, *output, {"type": "function_call_output", "call_id": fc["call_id"],
                                                        "output": "before"}]})
         self.assertEqual(code, 200, r)
@@ -338,7 +441,7 @@ class ToolRoundTrip(Server):
             {"type": "function", "name": "spawn_agent", "strict": False,
              "parameters": {"type": "object", "properties": {"message": {"type": "string"}}}}]},
             {"type": "custom", "name": "apply_patch", "description": "Edit files."}]
-        code, r = self.post({"model": "qwen3.8-flash-next", "input": "go", "tools": tools})
+        code, r = self.post({"model": "basalt", "input": "go", "tools": tools})
         self.assertEqual(code, 200, r)
         ns, custom = r["output"]
         self.assertEqual((ns["type"], ns["namespace"], ns["name"], json.loads(ns["arguments"])),
