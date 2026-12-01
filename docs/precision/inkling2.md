@@ -237,6 +237,16 @@ The DFlash 2 drafter's window attention deals a block's 32-cell key chunks over 
 chunks, the same for every block, alone or batched: a block's rows round the same at any depth, slot count and mix of
 depths, but not as the target-shaped plan of more, shorter splits would round them. This moves only which tokens it drafts.
 
+With a draft vocabulary (`--draft-vocab`, or the shipped `data/draft-vocab/inkling2-dflash2.txt`), the DFlash 2 drafter
+proposes only listed tokens: its head screens the listed rows in NVFP4 (one session or batched alike), the best 64 are
+rescored on the target's Q8 head as before, and the selector holds the listed rows on the card (an unlisted anchor's row
+is read from host memory, bitwise the same values). The tail mass behind each draft's confidence covers the listed tokens
+only, so confidences read slightly higher and window widths can change. The target still verifies every token: greedy
+output equalled the whole-vocabulary drafter's at equal placement (8 prompts of 128 tokens, 20K context). The VRAM it
+frees (~370 MiB) goes to experts, so placement moves (at `--max-context 262144` on a 16 GB card, 1,993 experts in RAM
+instead of 2,074): an expert computed on the card instead of the CPU rounds as the card does
+([Where each stage rounds](#where-each-stage-rounds)).
+
 The prompt attention and the FP4 experts round a row the same at any chunk width (the parity test checks both, the experts
 in an 8,192-row chunk against a 256-row one); Q8_0 experts through MMQ do not, since MMQ splits K by the chunk. The
 drafter's context of a chunk's rows comes from MMQ products over the whole chunk, so its last bits follow the chunk's width:

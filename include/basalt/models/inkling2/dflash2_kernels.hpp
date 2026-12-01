@@ -26,6 +26,7 @@ constexpr int kDf2Dyn = 4 * kDf2ConvGroups;          // 576
 constexpr int kDf2Rank = 256;
 constexpr int kDf2TopK = 16;
 constexpr int kDf2Rescore = 64;
+constexpr int kDf2TopChunk = 4096;   ///< top16's columns a chunk (each chunk elects its best kDf2TopK)
 
 /// Gathers the four slot-major target feature taps (tap + k * tap_stride + r * kWidth, k = 0..3) of `rows` rows
 /// directly into BF16 [rows][4 * kWidth] activations for Tensor Core wgemm.

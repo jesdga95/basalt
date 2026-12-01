@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 
@@ -99,6 +100,64 @@ void* Dflash2Weights::dev(size_t bytes, bool& ok) {
     bytes_ += bytes;
     return p;
 }
+
+namespace {
+
+// The drafter's token shortlist: --draft-vocab FILE, else the engine's data/draft-vocab/inkling2-dflash2.txt when it ships
+// one; "none" or no file scores the whole vocabulary. A file holds token ids most used first (whitespace-separated; `#`
+// lines are comments, `# n_vocab=N` names the vocabulary it was made for). The ids are dealt over top16's chunks in turn,
+// so each chunk holds an equal share of the most used tokens. `ids` gets them in column order, empty for none.
+model::Result read_draft_vocab(int n_vocab, std::vector<int32_t>& ids) {
+    ids.clear();
+    std::string path = dflash2_vocab_file();
+    const bool given = !path.empty();
+    if (path == "none") return {};
+    if (!given) path = basalt::platform::install_root() + "/data/draft-vocab/inkling2-dflash2.txt";
+    auto fail = [&](const std::string& e) {
+        return model::Result{model::Status::Error, "inkling2: dflash2 drafter: --draft-vocab " + path + ": " + e};
+    };
+    FILE* f = basalt::platform::open_file_utf8(path, "r");
+    if (!f) return given ? fail("cannot open") : model::Result{};
+    std::vector<int32_t> rank;
+    std::vector<char> seen((size_t) n_vocab, 0);
+    long made_for = -1;
+    char line[512];
+    while (std::fgets(line, sizeof line, f)) {
+        if (line[0] == '#') {
+            if (const char* p = std::strstr(line, "n_vocab=")) made_for = std::strtol(p + 8, nullptr, 10);
+            continue;
+        }
+        char* p = line;
+        for (char* end = nullptr;; p = end) {
+            const long id = std::strtol(p, &end, 10);
+            if (end == p) break;
+            if (id < 0 || id >= n_vocab || seen[(size_t) id]) {
+                std::fclose(f);
+                return fail("token " + std::to_string(id) + " is out of range or repeated");
+            }
+            seen[(size_t) id] = 1;
+            rank.push_back((int32_t) id);
+        }
+    }
+    std::fclose(f);
+    if (made_for >= 0 && made_for != n_vocab)
+        return fail("made for a vocabulary of " + std::to_string(made_for) + " tokens, this pack has " + std::to_string(n_vocab));
+    if (rank.size() < (size_t) kDf2Rescore) return fail("fewer than " + std::to_string(kDf2Rescore) + " tokens");
+    const int K = (int) rank.size(), chunks = (K + kDf2TopChunk - 1) / kDf2TopChunk;
+    const auto cap = [&](int k) { return k + 1 < chunks ? kDf2TopChunk : K - kDf2TopChunk * (chunks - 1); };
+    std::vector<int> fill((size_t) chunks, 0);
+    ids.assign((size_t) K, 0);
+    int c = 0;
+    for (int i = 0; i < K; ++i) {
+        while (fill[(size_t) c] >= cap(c)) c = (c + 1) % chunks;
+        ids[(size_t) c * kDf2TopChunk + (size_t) fill[(size_t) c]++] = rank[(size_t) i];
+        c = (c + 1) % chunks;
+    }
+    basalt::log::info("basalt inkling2", "drafter head: %d of %d tokens (%s)", K, n_vocab, path.c_str());
+    return {};
+}
+
+}  // namespace
 
 std::string& dflash2_vocab_file() {
     static std::string path;
@@ -193,23 +252,7 @@ model::Result dflash2_plan(const Pack& pack, core::LoadPlan& reads, int file, in
         L.fp4_scale = (float*) w->dev(kFp4Mats * 4, ok);
     }
 
-    if (!dflash2_vocab_file().empty()) {   // a shortlist: the head scores only these tokens' rows, in this order
-        FILE* f = basalt::platform::open_file_utf8(dflash2_vocab_file(), "r");
-        if (!f) return fail("--draft-vocab " + dflash2_vocab_file() + ": cannot open");
-        std::vector<char> seen((size_t) g.n_vocab, 0);
-        long id = 0;
-        while (std::fscanf(f, "%ld", &id) == 1) {
-            if (id < 0 || id >= g.n_vocab || seen[(size_t) id]) {
-                std::fclose(f);
-                return fail("--draft-vocab: token " + std::to_string(id) + " is out of range or repeated");
-            }
-            seen[(size_t) id] = 1;
-            w->head_ids.push_back((int32_t) id);
-        }
-        std::fclose(f);
-        if (w->head_ids.size() < (size_t) kDf2Rescore)
-            return fail("--draft-vocab: fewer than " + std::to_string(kDf2Rescore) + " tokens");
-    }
+    if (model::Result r = read_draft_vocab(g.n_vocab, w->head_ids); !r.ok()) return r;
     w->head_cols = w->head_ids.empty() ? g.n_vocab : (int) w->head_ids.size();
     w->head_rows = ((int64_t) w->head_cols + 127) / 128 * 128;
     w->head_fp4 = w->dev(bk::nvfp4p::bytes(w->head_rows, kE), ok);
@@ -254,9 +297,6 @@ model::Result dflash2_plan(const Pack& pack, core::LoadPlan& reads, int file, in
         w->col_of = (int32_t*) w->dev((size_t) g.n_vocab * 4, ok);
     }
     if (!ok) return fail(err.empty() ? "out of device memory" : err);
-    if (!w->head_ids.empty())
-        basalt::log::info("basalt inkling2", "drafter head: %d of %d tokens (--draft-vocab %s)", w->head_cols, g.n_vocab,
-                          dflash2_vocab_file().c_str());
 
     basalt::log::info("basalt inkling2",
                       "drafter: DFlash 2, %d non-causal sliding-window layers (window %d) reading target visits %d, %d, %d, "

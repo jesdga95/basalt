@@ -29,7 +29,7 @@ constexpr int kPer = kWidth / kThreads;   // 9
 constexpr int kQ8Block = 34;
 constexpr int kHeadNb = kWidth / 32;      // 72
 constexpr int kQ8Row = kHeadNb * kQ8Block;
-constexpr int kTopChunk = 4096;
+constexpr int kTopChunk = kDf2TopChunk;
 
 struct Q81 {
     half2 ds;

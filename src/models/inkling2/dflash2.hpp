@@ -100,7 +100,8 @@ private:
 };
 
 model::Result dflash2_plan(const Pack& pack, core::LoadPlan& reads, int file, int device, std::unique_ptr<Dflash2Weights>& out);
-/// --draft-vocab FILE: token ids (one a line) the drafter's head scores instead of the whole vocabulary; empty = all.
+/// --draft-vocab FILE | none: the token shortlist the drafter's head and selector keep (most used first); unset = the
+/// engine's data/draft-vocab/inkling2-dflash2.txt when it ships one.
 std::string& dflash2_vocab_file();
 uint64_t dflash2_session_bytes(const Pack& pack);
 /// The KV pool bytes one session's rings back for `positions` positions (granules of `gran`).
