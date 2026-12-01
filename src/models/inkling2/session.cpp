@@ -969,11 +969,11 @@ public:
     // then), or when even without any copy the card has no room.
     static constexpr uint64_t kElasticKeep = 512ull << 20;   // free bytes a grow leaves (the driver, the graphs)
     // A slot's window graphs: past kWindowGraphs the least recently run goes. A handle cap for each slot, not a device
-    // budget: it holds one launch bound's widths with room to spare, and at kWindowGraphBytes, the largest graph a window
-    // of this model has taken, one slot's graphs stay within a third of what a grow leaves free. Each slot keeps its own.
-    static constexpr size_t kWindowGraphs = 16;
+    // budget: it holds two adjacent launch bounds' widths, and at kWindowGraphBytes, the largest graph a window of this
+    // model has taken, one slot's graphs stay within half of what a grow leaves free. Each slot keeps its own.
+    static constexpr size_t kWindowGraphs = 24;
     static constexpr uint64_t kWindowGraphBytes = 10ull << 20;
-    static_assert(kWindowGraphs * kWindowGraphBytes <= kElasticKeep / 3, "one slot's window graphs leave the driver its room");
+    static_assert(kWindowGraphs * kWindowGraphBytes <= kElasticKeep / 2, "one slot's window graphs leave the driver its room");
     // The copies' placement changes at positions the token stream fixes (window_limit): a rebalance every kRebalanceRows
     // positions of a turn, the prompt loan kLoanLagRows positions after the turn's first window (its uploads overlap the
     // windows before).

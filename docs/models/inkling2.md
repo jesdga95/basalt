@@ -80,7 +80,7 @@ the text model.
   and goes on; a grow that does not fit even then refuses its request, as when the context does not fit. The log says
   `placement changed by a memory shortage at` the position (or the start, wake or resize) where it happened. The copies
   lie back to back in one address range; a demote packs the survivors together so whole pages go back. A slot keeps the
-  graphs of its 16 most recently run window shapes: the least recently run goes before the next is captured. A window whose
+  graphs of its 24 most recently run window shapes: the least recently run goes before the next is captured. A window whose
   graph finds no device memory lets one more go and tries once again, then runs direct, and windows of its shape keep
   running without a graph (no copy moves); a batched
   window's graph has no such fallback. A VRAM resize the copies cannot meet is refused before any copy moves. A
