@@ -157,6 +157,7 @@ public:
         drain_next_engram();
         std::string e;
         join_moe(e);
+        close_split_shares();
         if (joiner_.joinable()) {   // its thread reads the pending layer's tier and streams: stopped before the swap
             {
                 std::lock_guard<std::mutex> g(jm_);
@@ -692,6 +693,10 @@ public:
             set_card(0);
             return open_prompt(total, err);
         }
+        // In --gpu-mode split, borrow the idle partner card for prompt MoE via prefill::PeerShare when the prompt is
+        // large enough to amortize opening its ~150-190 MiB staging buffers (closed in release_prompt so decode keeps
+        // 100% of VRAM). Opening before open_prompt lets ring_target_cap() halve each card's expert ring automatically.
+        if (!big_.rows && !split_share_[0] && !split_share_[1]) open_split_shares(total);
         // Open the tighter card first (smallest free VRAM + lendable tier bytes) so it picks a chunk width the other
         // card can match on the first pass; if the second card still cannot fit that width, release and halve down to
         // kMaxWindow so both cards agree on a chunk that fits both.
@@ -709,6 +714,7 @@ public:
         for (;;) {
             set_card(first);
             if (!open_prompt(total, err, /*forced_rows=*/0, cap)) {
+                close_split_shares();
                 set_card(0);
                 return false;
             }
@@ -718,7 +724,7 @@ public:
             const bool ok = open_prompt(total, e2, chosen);
             set_card(0);
             if (ok) return true;
-            release_prompt();   // closes what either card opened
+            release_prompt();   // closes what either card opened (including split_share_)
             if (chosen <= kMaxWindow) {
                 err = e2.empty() ? ("card " + std::to_string(second) + " cannot take the " + std::to_string(chosen) +
                                     "-row chunk: the split is unbalanced")
@@ -729,6 +735,7 @@ public:
         }
     }
     void release_prompt() {
+        close_split_shares();   // free helper staging on both cards BEFORE tier_->reclaim() restores decode slots
         for (int c = 0; c < (split_ ? 2 : 1); ++c) {
             set_card(c);
             release_prompt_card();
@@ -2275,7 +2282,7 @@ private:
     size_t expert_ring_bytes(int cap) const { return 2 * (size_t) cap * stride_ + expert_past(); }
     size_t expert_ring_bytes() const { return expert_ring_bytes(g_.n_expert); }
     int ring_target_cap(int R) const {
-        if (!tier_ || !tier_->share_for(0)) return g_.n_expert;
+        if (!tier_ || !active_share(0)) return g_.n_expert;
         const std::vector<uint8_t> away = away_of(0, std::vector<int64_t>((size_t) g_.n_expert, std::max<int64_t>(1, (int64_t) R * g_.n_used / g_.n_expert)), R);
         int local = 0;
         for (uint8_t a : away) local += !a;
@@ -2682,6 +2689,69 @@ private:
         return true;
     }
 
+    static constexpr int kMinSplitShareTokens = 128;
+
+    prefill::PeerShare* active_share(int tl) const {
+        if (tier_)
+            if (prefill::PeerShare* s = tier_->share_for(tl)) return s;
+        return split_ ? split_share_[(size_t) card_].get() : nullptr;
+    }
+    int share_peer_take(int tl, const std::vector<int64_t>& ram_rows, int64_t main_rows, double main_bytes,
+                        int64_t peer_rows, int tokens) const {
+        if (tier_ && tier_->share_for(tl))
+            return tier_->peer_take(tl, ram_rows, main_rows, main_bytes, peer_rows, tokens, kPreRouteCycles);
+        if (!split_ || !split_share_[(size_t) card_]) return 0;
+        const ExpertLayer& el = m_.pack().experts[(size_t) (tl + tier_lo_c_)];
+        const prefill::ShareRates& r = split_share_rates_[(size_t) card_];
+        const double lead = r.sm_hz0 > 0 ? (double) tokens * kPreRouteCycles / r.sm_hz0 : 0.0;
+        const double in_row = (double) (prefill::mmq::q8_bytes(2, g_.n_latent) - prefill::mmq::q8_bytes(1, g_.n_latent));
+        const double out_row = 4.0 * (double) g_.n_latent;
+        return prefill::peer_take(r, ram_rows, main_rows, main_bytes, peer_rows, (double) el.blob_bytes, in_row, out_row, lead);
+    }
+    void open_split_shares(int total) {
+        if (!split_ || total < kMinSplitShareTokens || m_.card_device(0) == m_.card_device(1)) return;
+        const double macs = 3.0 * (double) g_.n_latent * (double) g_.n_ff_exp;
+        const core::DeviceRates r[2] = {core::device_rates(m_.card_device(0)), core::device_rates(m_.card_device(1))};
+        for (int c = 0; c < 2; ++c) {
+            const core::DeviceRates &rm = r[c], &rp = r[1 - c];
+            split_share_rates_[c].link0 = rm.link_bytes;
+            split_share_rates_[c].link1 = rp.link_bytes;
+            split_share_rates_[c].rows0 = rm.sm_hz * prefill::kMmqMacsPerSmCycle / macs;
+            split_share_rates_[c].rows1 = rp.sm_hz * prefill::kMmqMacsPerSmCycle / macs;
+            split_share_rates_[c].sm_hz0 = rm.sm_hz;
+        }
+        const int cap_tok = std::min(std::max(total, kMaxWindow), kMaxChunk);
+        const auto try_open = [&](int c, int lrows, int bufs) -> bool {
+            prefill::PeerShare::Dims d;
+            d.n_embd = g_.n_latent;
+            d.n_ff = g_.n_ff_exp;
+            d.launch_experts = 6;
+            d.launch_rows = lrows;
+            d.stage_bufs = bufs;
+            d.bufs = bufs;
+            d.group_bytes = stride_ * (size_t) d.launch_experts;
+            d.act_bytes = prefill::mmq::q8_bytes(cap_tok, g_.n_latent);
+            d.max_tokens = cap_tok;
+            d.max_rows = (int64_t) cap_tok * g_.n_used;
+            d.n_expert = g_.n_expert;
+            auto sh = std::make_unique<prefill::PeerShare>();
+            std::string ignore;
+            if (!sh->open(m_.card_device(c), m_.card_device(1 - c), d, ignore)) return false;
+            split_share_[(size_t) c] = std::move(sh);
+            return true;
+        };
+        for (int c = 0; c < 2; ++c) {
+            if (!try_open(c, 2048, 3)) (void) try_open(c, 1024, 2);
+        }
+        if (split_share_[0] || split_share_[1])
+            basalt::log::info("basalt hy4flash", "split prompt PeerShare: card 0->1 %s, card 1->0 %s (up to %d tokens)",
+                              split_share_[0] ? "active" : "off", split_share_[1] ? "active" : "off", cap_tok);
+    }
+    void close_split_shares() {
+        split_share_[0].reset();
+        split_share_[1].reset();
+    }
+
     // The second card's share of tier layer `tl` (prefill::PeerShare): its formats and the clamped SwiGLU with an NVFP4 blob's scales.
     prefill::PeerShare::Layer share_layer(int tl) const {
         const int l = tl + tier_lo_c_;
@@ -2729,7 +2799,7 @@ private:
                 if (!src.dev) main_bytes += (double) el.blob_bytes;
             }
         }
-        const int take = tier_->peer_take(tl, ram_rows, main_rows, main_bytes, peer_rows, tokens, kPreRouteCycles);
+        const int take = share_peer_take(tl, ram_rows, main_rows, main_bytes, peer_rows, tokens);
         for (int i = 0; i < take; ++i) away[(size_t) ram[(size_t) i]] = 1;
         return away;
     }
@@ -2742,7 +2812,7 @@ private:
     // A ringed chunk of R rows routes to every expert: the plan takes an even share of the rows each, before the routing, so the ring
     // copy leaves the second card's experts out.
     void prepare_away(int tl, int R) {
-        prefill::PeerShare* share = tier_ ? tier_->share_for(tl) : nullptr;
+        prefill::PeerShare* share = active_share(tl);
         if (away_.size() != (size_t) tier_n_c_) away_.assign((size_t) tier_n_c_, {});
         away_[(size_t) tl].clear();
         if (!share) return;
@@ -2750,7 +2820,7 @@ private:
     }
     // The second card starts staging tier layer tl's planned experts (after the layer before it has run its share).
     void stage_away(int tl) {
-        prefill::PeerShare* share = tier_ ? tier_->share_for(tl) : nullptr;
+        prefill::PeerShare* share = active_share(tl);
         if (!share || (size_t) tl >= away_.size() || away_[(size_t) tl].empty()) return;
         std::vector<prefill::PeerShare::Expert> ex;
         for (int e = 0; e < g_.n_expert; ++e) {
@@ -3441,7 +3511,17 @@ private:
         bool ringed = ring_ && R >= kRingRows && tier_ && ring_ready(tl, R);
         // the second card's experts: in a ringed chunk the ones planned with the ring copy (their staging may have started), else
         // the ones its link prices lower for this routing
-        prefill::PeerShare* share = tier_ ? tier_->share_for(tl) : nullptr;
+        prefill::PeerShare* share = active_share(tl);
+        if (split_ && share && share == split_share_[(size_t) card_].get()) {
+            const int helper = 1 - card_;
+            const bool need_gu = loaded_.insert({el.gu_type + 100 * helper, 2 * F}).second;
+            const bool need_d = loaded_.insert({el.d_type + 100 * helper, L}).second;
+            if (need_gu || need_d) {
+                const core::OnDevice oh(m_.card_device(helper));
+                if (need_gu) mmq::load(el.gu_type, 2 * F);
+                if (need_d) mmq::load(el.d_type, L);
+            }
+        }
         std::vector<uint8_t> away;
         if (share && ringed && (size_t) tl < away_.size()) away = away_[(size_t) tl];
         else if (share) away = plan_away(tl, by_off_);
@@ -4057,6 +4137,12 @@ private:
         ring_wait_idle();
         ring_layer_[0] = ring_layer_[1] = -1;
         const bool prefill = big_.rows != 0;
+        // On multi-chunk split prompts with PeerShare borrowing, ensure card 1 finished the previous chunk's
+        // split_share_[1] (which ran on card 0) before card 0 starts the next chunk.
+        if (split_ && prefill && split_share_[1] && cs_[1].stream) {
+            const core::OnDevice on1(m_.card_device(1));
+            cudaStreamSynchronize(cs_[1].stream);
+        }
         for (int l = 0; l < g_.n_layers; ++l) {
             if (prefill) {
                 core::progress_at("hy4flash prefill: layer", l, pos0);
@@ -4787,6 +4873,8 @@ private:
     int cut_ = 0;         // the first layer card 1 runs (0 without a split)
     bool split_ = false;
     int pend_card_ = 0;   // the card the layer with a pending MoE ran on (its joiner binds to that device)
+    std::unique_ptr<prefill::PeerShare> split_share_[2];   // [0]: card 0->1, [1]: card 1->0 prompt MoE helper
+    prefill::ShareRates split_share_rates_[2];
 
     // The X of the last layer card 0 ran, handed to card 1's first layer through pinned host memory (a GeForce pair has
     // no peer access): two slots, so the next chunk's copy-out needs no wait for this one's copy-in.
