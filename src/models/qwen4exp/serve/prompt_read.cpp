@@ -66,10 +66,9 @@ bool QfnRequest::read_part(int64_t a0, int64_t b0, std::string& e) {
         std::thread th([&] {
             const basalt::core::OnDevice on(0);
             ok = runtime_.sp.run(ids.data() + a0, b0 - a0, a0, terr);
-            if (ok && runtime_.ov_post) {   // (the checkpoint's copy to the host beside the windows)
+            if (ok && runtime_.ov_post) {   // (the lent slots' experts back beside the windows)
                 ok = runtime_.ov_post();
-                runtime_.ov_post_done = ok;
-                if (!ok) terr = "saving a conversation checkpoint failed" + runtime_.ckpt_why;
+                if (!ok) terr = "returning the lent slots their experts failed" + runtime_.ckpt_why;
             }
             std::lock_guard<std::mutex> lk(mail.mu);
             mail.fin = true;
@@ -136,7 +135,11 @@ bool QfnRequest::read_part(int64_t a0, int64_t b0, std::string& e) {
                 runtime_.rsp->ple_prev[0] = (int32_t) ids[(size_t) yield_q - 2];
                 runtime_.rsp->ple_prev[1] = (int32_t) ids[(size_t) yield_q - 1];
             }
-            if (!park_read(yield_q, yield_slot, ye, runtime_.sp.chunk())) {
+            // the park backs the slot's cells out of free VRAM, so the read's own buffers go back first: the side
+            // thread has been joined above, and `free_own` leaves the chunk alone (taken here all the same)
+            const int64_t park_chunk = runtime_.sp.chunk();
+            for (PfPart& p : runtime_.pf_parts) free_own(p);
+            if (!park_read(yield_q, yield_slot, ye, park_chunk)) {
                 e = "BYIELD: parking the prompt read failed: " + ye;
                 return false;
             }

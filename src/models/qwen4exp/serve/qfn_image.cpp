@@ -1,5 +1,6 @@
 // src/models/qwen4exp/serve/qfn_image.cpp - a request's image positions and the quality gate's chunk.
 #include "basalt/core/device_copy.hpp"
+#include "basalt/log.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_request.hpp"
 #include "basalt/vision/mrope_positions.hpp"
@@ -13,6 +14,16 @@ Flow QfnRequest::prepare_image() {
     if (const Flow flow = begin_quality_gate(runtime_.ppl_base, runtime_.ppl_out, runtime_.S); flow != Flow::proceed) return flow;
     if (geni || !runtime_.mrope_identity) {
         if (runtime_.batch_on()) {
+            if (runtime_.admit_slot >= 0) {
+                basalt::log::info("basalt serve",
+                                  "M-RoPE: slot %d waits for active batch slots to finish before switching image table",
+                                  runtime_.admit_slot);
+                std::printf("BWAIT %d\n", runtime_.admit_slot);
+                std::fflush(stdout);
+                runtime_.admit_slot = -1;
+                runtime_.admit_hold = false;
+                return Flow::next;
+            }
             std::printf("ERR cannot switch image M-RoPE table while another batch slot is actively decoding\n");
             std::fflush(stdout);
             return Flow::next;

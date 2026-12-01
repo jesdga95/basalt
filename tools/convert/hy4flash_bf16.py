@@ -33,7 +33,7 @@ import checkpoint as C  # noqa: E402
 import checkpoint_qwen35 as Q  # noqa: E402
 import model_sections as S  # noqa: E402
 from arch.hy4flash import ENGRAM_SECTION, ENGRAM_TENSOR, F8_E4M3_RAW, Hy4Flash  # noqa: E402
-from model_file import SECTION_ALIGN, TENSOR_ALIGN, ModelFile, ModelWriter, Stream  # noqa: E402
+from model_file import SECTION_ALIGN, TENSOR_ALIGN, ModelFile, Stream  # noqa: E402
 
 TYPE_ID = {"F32": 0, "Q8_0": 8, "Q6_K": 14, "BF16": 30, "NVFP4": 40}
 ROLES = ("gate", "up", "down")
@@ -331,7 +331,6 @@ def check_tokenizer(kv: dict, hf_dir: Path) -> None:
 def build(a, Job, DryWriter, fingerprint, source_record, source_tensors, export_tokenizer) -> None:
     from dfly_attach import SECTION as DFLY, dfly_record
     out = Path(a.out)
-    partial = Path(str(out) + ".partial")
     dry = getattr(a, "dry_run", False)
     q6k = bool(a.dense_q6k)
     if out.exists() and not a.force:
@@ -363,10 +362,8 @@ def build(a, Job, DryWriter, fingerprint, source_record, source_tensors, export_
         if head[:4] != b"GGUF" or ARCH.projector_type.encode() not in head:
             raise SystemExit(f"convert: {mmproj} is not a {ARCH.projector_type} projector GGUF")
     dfly_meta = dfly_record(dfly, hf_meta["hf_config"]) if dfly is not None else None
-    if partial.exists():
-        partial.unlink()
     name = a.name or DEFAULT_NAME + (" Q6K" if q6k else "")
-    w = DryWriter() if dry else ModelWriter(str(partial))
+    partial, w = (None, DryWriter()) if dry else S.stage_pack(out)
     job = Job(w)
     hist = [None]
     ok = False
@@ -461,7 +458,7 @@ def build(a, Job, DryWriter, fingerprint, source_record, source_tensors, export_
             print(f"         {n:<28} {off:>16} {size:>16}")
         print(f"dry run: {len(w.entries)} sections, {end} bytes ({end / (1 << 30):.3f} GiB) -> {out}")
         return
-    os.replace(partial, out)
+    S.publish_pack(partial, out, a.force)
     print(f"done: {len(job.rows)} sections, {out.stat().st_size / (1 << 30):.3f} GiB, {time.time() - job.t0:.1f} s -> {out}")
 
 

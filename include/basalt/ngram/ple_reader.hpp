@@ -83,6 +83,9 @@ public:
 
     /// Block until every row of the ticket is in `out_raw`. Returns false on an I/O error (message in `err`).
     bool collect(Ticket t, std::string& err);
+    /// Whether every row of the ticket has landed, without waiting: `collect` would return at once. True for a ticket
+    /// the reader does not know and while a read has failed, so the `collect` that follows reports either.
+    bool ready(Ticket t) const;
 
     /// Keep the SSD awake while the table is in use (call after `open`): when no read has
     /// gone out for `period_ms`, the worker reads one page of the table, until `window_s` after the last `issue`
@@ -112,5 +115,9 @@ private:
     struct Impl;
     Impl* impl_ = nullptr;
 };
+
+/// Asks the OS to start bringing `rows[0..count)` of a mapped table `[base, base + n_rows * row_bytes)` into memory in
+/// bounded batches, so scattered row reads do not fault one page at a time. Out-of-range rows are skipped.
+void prefetch_mapped_rows(const uint8_t* base, uint64_t n_rows, uint32_t row_bytes, const uint32_t* rows, size_t count);
 
 }  // namespace basalt::ngram

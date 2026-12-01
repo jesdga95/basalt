@@ -1,0 +1,36 @@
+{
+  "submitter": "RecklessactN",
+  "date": "2026-11-29",
+  "commit": "111b050dac",
+  "preset": "community-1",
+  "model": "Inkling-2-Mini",
+  "gpus": [
+    {
+      "name": "RTX 5060 Ti",
+      "vram_gib": 16,
+      "power_w": 180,
+      "pcie": "5.0 x8",
+      "h2d_gbps": 28.7
+    }
+  ],
+  "ram_gib": 62,
+  "cpu": "Intel Core Ultra 7 270K Plus, 24 cores",
+  "ram_gbps": 90.0,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 4762.6,
+  "prefill_64k_tps": 3936.5,
+  "decode_tps": 166.2,
+  "decode_conv_tps": 108.5,
+  "decode_struct_tps": 204.9,
+  "decode_prose_tps": 89.3,
+  "accept_conv_pct": 60.7,
+  "accept_struct_pct": 86.0,
+  "accept_prose_pct": 43.9,
+  "draft_len_conv": 2.0,
+  "draft_len_struct": 6.2,
+  "draft_len_prose": 1.4,
+  "engine_args": "--gpu 0 --max-context 63233 --kv int8",
+  "notes": "Basalt v0.6.0 (111b050), Docker build. NAS with other apps running, GPU free. Pack Inkling-2-Mini-NVFP4-MX8."
+}

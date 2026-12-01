@@ -515,16 +515,21 @@ class SlotContext(unittest.TestCase):
 
     def test_kv_pool_setting(self):
         """On by default (no engine word); --no-kv-pool or "kv-pool": false asks the engine for --kv-pool off, and the
-        context stays per slot as given."""
+        context stays per slot as given; off with one slot is refused."""
         _, _, file_words, cli_words = parse(["--parallel", "4", "--max-context", "65536"])
         self.assertNotIn("--kv-pool", file_words + cli_words)
         a, _, file_words, cli_words = parse(["--parallel", "4", "--max-context", "65536", "--no-kv-pool"])
         self.assertFalse(a.kv_pool)
         self.assertEqual(flag_value(cli_words, "--kv-pool"), "off")
         self.assertEqual(flag_value(cli_words, "--max-context"), "65536")
-        (a, _, file_words, _), = model_settings(build_parser(), ["--config", conf({"models": [{"model": "a.basalt", "kv-pool": False}]})])
+        (a, _, file_words, _), = model_settings(build_parser(), ["--config", conf({"models": [{"model": "a.basalt", "parallel": 2, "kv-pool": False}]})])
         self.assertFalse(a.kv_pool)
         self.assertEqual(flag_value(file_words, "--kv-pool"), "off")
+        # one slot: refused (its pool already backs only what the conversation reaches)
+        with self.assertRaisesRegex(ValueError, "kv-pool off takes parallel 2 or more"):
+            parse(["--max-context", "65536", "--no-kv-pool"])
+        with self.assertRaisesRegex(ValueError, "kv-pool off takes parallel 2 or more"):
+            model_settings(build_parser(), ["--config", conf({"models": [{"model": "a.basalt", "kv-pool": False}]})])
         from serve.config import slots_text
         self.assertEqual(slots_text(4, 65536, True), "slots 4 \u00d7 up to 65536 ctx")
         self.assertEqual(slots_text(4, 65536, False), "slots 4 \u00d7 65536 ctx")
@@ -575,8 +580,8 @@ class EveryOption(unittest.TestCase):
     def test_every_server_option_by_both_paths(self):
         ap = build_parser()
         for name, act in server_options(ap).items():
-            # grammar and kv-pool are on by default: their no- forms differ (test_grammar, test_kv_pool_setting)
-            if name in ("api-key", "api-key-file", "engine-bin", "grammar", "kv-pool"):
+            # grammar and kv-pool are on by default: their no- forms differ (test_grammar, test_kv_pool_setting); --no-kv-pool also needs parallel 2 or more
+            if name in ("api-key", "api-key-file", "engine-bin", "grammar", "kv-pool", "no-kv-pool"):
                 continue
             v = "localhost" if name == "host" else self.sample(act)
             if isinstance(act, argparse._AppendAction):

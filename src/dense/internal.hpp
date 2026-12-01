@@ -26,7 +26,9 @@ constexpr int kNarrow = 8;        // the narrower MMQ tile for windows of up to 
 constexpr int kDraftQ = 20;       // candidates a block drafter's position keeps at most (its selector's top_k)
 constexpr int64_t kDraftVocab = 131072;   // vocabulary rows the block drafter's head scores (a multiple of 128)
 constexpr int64_t kMtpVocab = 65536;      // and the MTP drafter's: its picks are proposals the full head verifies
-constexpr int kChunk = 4096;      // tokens a prompt chunk reads at once
+constexpr int kChunk = 4096;      // tokens a prompt chunk reads at once (at most: see Model::chunk)
+constexpr int kMinChunk = 512;    // the fewest a chunk is cut down to on a card short of memory
+constexpr size_t kChunkHeadroom = 256ull << 20;   // device memory a cut-down chunk leaves for the windows' graphs
 constexpr int kAttnSplits = 3;    // key splits the prompt attention may use: the most its plan picks for a full chunk
 constexpr int kTypeF8 = 44;       // F8_E4M3 projections (Linear::type)
 constexpr int kTypeQ8P = 108;     // Q8_0 in planes (window_gemm Format::Q8), made at load for the decode window
@@ -151,6 +153,7 @@ public:
     WindowScratch ws;
     ChunkScratch cs;
     bool chunk_ready = false;
+    int chunk = kChunk;                          // rows a prompt chunk reads at once, set by ensure_chunk
     // K/V streaming: the VRAM copy of one attention layer's far cells a prompt chunk reads (at = the resident cells; at
     // INT64_MAX without streaming), filled on stage_side from stage_free (the stage's last reader done) to stage_ready
     kernels::KvFar stage;
@@ -168,10 +171,14 @@ public:
     // a batch window's GDN gates run on gate_side beside the qkv/z product, from gate_fork to gate_join
     cudaStream_t gate_side = nullptr;
     cudaEvent_t gate_fork = nullptr, gate_join = nullptr;
+    // a decode window's shared expert runs on ffn_side beside the router and the routed experts, from ffn_fork to ffn_join
+    cudaStream_t ffn_side = nullptr;
+    cudaEvent_t ffn_fork = nullptr, ffn_join = nullptr;
     cudaEvent_t ws_done = nullptr;               // orders non-captured multi-stream accesses to shared ws
     std::unique_ptr<vision::Mmproj> mmproj;
     std::unique_ptr<vision::CudaEncoder> encoder;
     BlockDrafter bd_dec;                         // the block drafter as decode windows run it (its products in Q8 planes)
+    Linear mtp_head;                             // the MTP drafter's head rows (mtp_vocab) as NVFP4 planes, when made (w null: none)
     std::vector<void*> owned;                    // device buffers the model allocated (Q8 plane copies, a wider workspace)
     std::vector<std::function<bool(void*)>> drafter_steps;   // bd_dec's forms, made once the weights have landed (attach_drafter)
     size_t drafter_tmp = 0;                      // the scratch they go through
@@ -182,6 +189,8 @@ public:
     SplitHand* hand = nullptr;                   // the layer split's decode hand-off, on both cards' models (null: none)
     Model* split_model = nullptr;                // the split's second card's model, and its CUDA device
     int split_dev = -1;
+    int dev = 0;                                 // the CUDA device this card's weights live on
+    int home = 0;                                // the device of the card that holds layer 0; later cards' products plan as it
     ~Model();
     bool ensure_chunk(std::string& err);
     /// llama.cpp's MMQ readied for every product of the model (its kernels loaded for each format and height).
@@ -235,7 +244,7 @@ struct SessionState {
     // token after it (cell tail_cell, -1 none)
     uint16_t *mtp_kc = nullptr, *mtp_vc = nullptr;
     float *hid = nullptr, *tail = nullptr, *chain = nullptr;   // chain: [2][n_embd]
-    float *dlogits = nullptr, *lp = nullptr;     // the drafter's head row and its picks [kWindow][kLogprobStride]
+    float* lp = nullptr;                         // the drafter's picks [kWindow][kLogprobStride]
     int32_t* win_tok = nullptr;                  // the last window's tokens (device)
     int64_t tail_cell = -1;
     int32_t tail_pos3[3] = {};                   // 3D M-RoPE coordinates of tail_cell

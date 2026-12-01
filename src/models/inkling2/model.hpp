@@ -114,13 +114,9 @@ public:
     }
     bool on_loan(int l, int e) const { return !loan_flag_.empty() && loan_flag_[(size_t) l * geo().n_expert + e]; }
     const std::vector<size_t>& loaned_pairs() const { return loan_list_; }
-    /// The elastic spill: the experts the asked context sent to RAM come back to the card as copies while its caches back
-    /// only the positions in use. On with a spill the context made (not --expert-cache) and a context above the elastic
-    /// KV's base (core/elastic_kv.hpp).
     bool has_spill() const { return has_spill_; }
-    bool elastic() const { return elastic_; }
-    /// Whether the RAM experts come back to the card as copies while it has room beyond its spare: any spill the context
-    /// made (not --expert-cache), static or elastic.
+    /// The elastic spill: the experts the asked context sent to RAM come back to the card as copies while it has room beyond
+    /// its spare and the caches back only the positions in use. On with any spill the context made (not --expert-cache).
     bool copies() const { return has_spill_ && flags_.expert_cache <= 0; }
     /// Copies RAM experts to the card, the highest ranked first (copy_heat.hpp), while `keep_free` bytes stay free; their
     /// blob table entries point at the copies. A map the card refuses reads the card again, and copies go back, the lowest
@@ -296,7 +292,6 @@ private:
     uint8_t* spill_host_ = nullptr;
     // the elastic spill: the RAM experts the most routed first, each one's card copy (null: none)
     bool has_spill_ = false;
-    bool elastic_ = false;
     uint64_t reserve_ = 0;
     uint64_t spare_ = 0;   ///< --vram-reserve-mib: the free VRAM the copies leave (0: each step's own default)
     bool lent_ = false;
@@ -380,7 +375,8 @@ uint64_t session_bytes(const Geometry& g, int64_t context, bool fp8, bool int8, 
 /// each cache's allocation granules of `gran` bytes counted whole.
 uint64_t pool_bytes(const Geometry& g, int64_t positions, bool fp8, bool int8, bool nvfp4, uint64_t gran, int cut = 0, int card = 0);
 /// The device bytes every session shares once on a card: the forward's scratch, the prompt path, the drafter's tap (the
-/// first card's) and, on the card that draws (`head`), the sampler's list for a request without a top-k limit.
-uint64_t shared_bytes(const Geometry& g, bool drafter, bool head);
+/// first card's) and, on the card that draws (`head`), the sampler's list for a request without a top-k limit. The
+/// batch-width part of the scratch follows `sessions`, the rows one window of the run can hold (plan_charge.hpp).
+uint64_t shared_bytes(const Geometry& g, bool drafter, bool head, int sessions);
 
 }  // namespace basalt::models::inkling2

@@ -10,6 +10,7 @@
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/model/multi_gpu.hpp"
 #include "basalt/model/peer_hooks.hpp"
+#include "basalt/model/prefill_yield.hpp"
 #include "basalt/model/rope_flags.hpp"
 #include "basalt/model/route_flags.hpp"
 #include "basalt/program/gpu_select.hpp"
@@ -30,6 +31,7 @@ namespace basalt::core {
 struct ConversationKv;
 struct Json;
 class LoadPlan;
+class ModelFile;
 }
 namespace basalt::program {
 struct CommonOptions;
@@ -111,6 +113,7 @@ struct LoadRequest {
     int64_t kv_resident = 0;          ///< --kv-resident: K/V cells per attention layer kept in VRAM (0: all)
     bool kv_pool = true;              ///< --kv-pool: a model with a KV pool backs every session's cells from it (false: each its own, fixed)
     int diag_rows = 0;                ///< diagnostic: rows of one forward call of a prompt (0: the model's own chunk)
+    bool diag_mtp_drafter = false;    ///< diagnostic: a dense pack's MTP layer drafts even where it also has a block drafter
 };
 
 struct DecodeRequest {
@@ -142,6 +145,8 @@ struct PrefillRequest {
     std::function<bool()> stop;          ///< optional: true ends the read at a chunk's end; nothing can continue from there
     int total_tokens = 0;                ///< what the whole prompt still has to read, this part included: sizes the workspaces
     bool more = false;                   ///< another part follows: the workspaces stay until end_prompt()
+    PrefillYield* yield = nullptr;       ///< optional cooperative return, only when prefill_yieldable() is true
+    int chunk_rows = 0;                  ///< the original chunk partition of a cooperatively resumed part
 };
 
 /// The merged tokens of an encoded picture or video group: `nx` across, `ny` down (0: placed as a sequence).
@@ -157,6 +162,8 @@ public:
     virtual Result prefill_chunk(const PrefillRequest& r) = 0;
     /// A synchronized text chunk after which other sessions can decode; 0 keeps the whole read exclusive.
     virtual int prefill_window_rows() const { return 0; }
+    /// A text read can return at a committed boundary, keeping the session's KV, running state and draft context.
+    virtual bool prefill_yieldable() const { return false; }
     /// The rows a decode_batch call holds in all; 0: this model's sessions do not batch their windows.
     virtual int batch_rows() const { return 0; }
     /// The windows reqs[0..n) of the distinct sessions[0..n) (sessions of one model, this one among them) as one batch, the
@@ -259,9 +266,6 @@ public:
     /// read from the file.
     struct ExpertCounts { int64_t hits = 0, lookups = 0, offloaded = 0, files = 0; };
     virtual ExpertCounts expert_counts() const { return {}; }
-    /// Start the expert accounting over.  The hit rate the server reports is per request; a cumulative tally read against
-    /// a per-request denominator reads over 100% once promotion has moved experts between VRAM and RAM mid-session.
-    virtual void reset_expert_counts() {}
     /// The experts each GPU holds now (CUDA ordinal, slots, their VRAM bytes); empty without routed experts.
     struct CardExperts { int device = 0; int64_t slots = 0; uint64_t bytes = 0; };
     virtual std::vector<CardExperts> experts_by_card() const { return {}; }
@@ -419,8 +423,12 @@ public:
     };
     virtual PreTokenizer pretokenizer() const = 0;
     virtual program::grammar::ToolForm tool_form() const = 0;
+    /// Pack-aware tool form (for models whose special tags carry a pack-specific suffix); defaults to tool_form().
+    virtual program::grammar::ToolForm tool_form(const core::ModelFile& /*file*/) const { return tool_form(); }
     /// Where the model's reply holds its thinking, for the grammar guard (the default: a <think> block).
     virtual program::grammar::ReplyForm reply_form() const { return {}; }
+    /// Pack-aware reply form; defaults to reply_form().
+    virtual program::grammar::ReplyForm reply_form(const core::ModelFile& /*file*/) const { return reply_form(); }
     /// The options object of this model: the common flags and its own.
     virtual std::unique_ptr<program::CommonOptions> make_options() const;
     /// Takes a flag outside the common set; false when this model has no such flag. `code`: an exit code for a bad value.

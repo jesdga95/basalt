@@ -102,6 +102,27 @@ hc_pre_rms_norm_kernel(const float* __restrict__ x, const float* __restrict__ pr
     rms_scale_store(v, n, w, eps, out + (size_t) t * n, red);
 }
 
+// One thread a row, in double and in index order: the arithmetic of the host loop this replaced, term for term.
+__global__ void layernorm_affine_rows_kernel(const float* __restrict__ x, const float* __restrict__ w,
+                                            const float* __restrict__ b, int n_tokens, int n, float eps,
+                                            float* __restrict__ out) {
+    const int t = int(blockIdx.x) * int(blockDim.x) + int(threadIdx.x);
+    if (t >= n_tokens) return;
+    const float* r = x + (size_t) t * n;
+    float* d = out + (size_t) t * n;
+    double mean = 0;
+    for (int i = 0; i < n; ++i) mean += r[i];
+    mean /= n;
+    double var = 0;
+    for (int i = 0; i < n; ++i) {
+        const double dv = (double) r[i] - mean;
+        var += dv * dv;
+    }
+    var /= n;
+    const double inv = 1.0 / sqrt(var + (double) eps);
+    for (int i = 0; i < n; ++i) d[i] = (float) (((double) r[i] - mean) * inv * (double) w[i] + (double) b[i]);
+}
+
 void check_geometry(int n) {
     if (n % 4 || n > 4 * kMaxVec * kThreads) throw std::invalid_argument("row norm: unsupported width");
 }
@@ -118,6 +139,14 @@ void hc_pre_rms_norm(const float* x, const float* pre, int pre_stride, const flo
                      float* cur, float* out, void* stream) {
     check_geometry(n);
     hc_pre_rms_norm_kernel<<<n_tokens, kThreads, 0, (cudaStream_t) stream>>>(x, pre, pre_stride, w, n, eps, cur, out);
+    if (!stream) cudaStreamSynchronize(nullptr);
+}
+
+void layernorm_affine_rows(const float* x, const float* w, const float* b, int n_tokens, int n, float eps, float* out,
+                           void* stream) {
+    if (n <= 0 || n > 4096) throw std::invalid_argument("layernorm: unsupported width");
+    const int threads = 128, blocks = (n_tokens + threads - 1) / threads;
+    layernorm_affine_rows_kernel<<<blocks, threads, 0, (cudaStream_t) stream>>>(x, w, b, n_tokens, n, eps, out);
     if (!stream) cudaStreamSynchronize(nullptr);
 }
 

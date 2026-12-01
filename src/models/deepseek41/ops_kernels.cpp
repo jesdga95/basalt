@@ -1,9 +1,11 @@
 // src/models/deepseek41/ops_kernels.cpp - the layer ops built from the kernel groups' entry points: attention
-// (window ring, compressor, indexer, query path, sparse MQA, grouped output) with per-layer state owned here.
+// (window ring, compressor, indexer, query path, sparse MQA, grouped output) with per-layer state owned here. With
+// gpu-mode split one instance runs one card: it allocates only its own layers' state, on that card's device.
 #include "basalt/core/device_copy.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/log.hpp"
+#include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/platform/compiler.hpp"
 #include "basalt/platform/file.hpp"
@@ -16,6 +18,7 @@
 #include "models/deepseek41/prefill_plan.hpp"
 #include "models/deepseek41/ops.hpp"
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/core/on_device.hpp"
 
 #include <cuda_runtime.h>
 
@@ -55,20 +58,8 @@ struct CpuJoin {
     }
 };
 
-// The word a layer's weighted sum waits for: armed with the value the sum was queued behind, the host writes it once
-// the CPU's and the second card's rows landed, or on any way out, so the stream never waits for good.
-struct JoinWord {
-    uint32_t* word = nullptr;
-    uint32_t value = 0;
-    bool armed = false;
-    ~JoinWord() { raise(); }
-    void raise() {
-        if (!armed) return;
-        std::atomic_thread_fence(std::memory_order_release);   // the rows before the word
-        *(volatile uint32_t*) word = value;
-        armed = false;
-    }
-};
+// The word a layer's weighted sum waits for is core::JoinWord: the host raises it once the CPU's and the second
+// card's rows landed, or on any way out, so the stream never waits for good.
 
 // Raises an armed second-card share on every way out before its plan, so the card never waits for good (the share
 // then has nothing to do).
@@ -90,13 +81,13 @@ struct WindowPlan {
 };
 static_assert(sizeof(WindowPlan) <= 4 * kPutWords && sizeof(ExpertPlan) <= 4 * kPutWords, "a plan fits put_words");
 
-// Layer roles: the kv source whose compressed rows a layer reads, and the latest index source at or below it.
+// Layer roles: the kv source whose compressed rows a layer reads (derived from ctxp::kSplitCuts so split cuts and
+// kv_source cannot drift), and the latest index source at or below it.
 int kv_source(int il) {
-    if (il < 2) return -1;
-    if (il < 8) return 2;
-    if (il < 14) return 8;
-    if (il < 20) return 14;
-    return 20;
+    int s = -1;
+    for (int b : ctxp::kSplitCuts)
+        if (b <= il) s = b;
+    return s;
 }
 int index_source(int il) {
     int s = -1;
@@ -108,10 +99,12 @@ IndexMode index_mode(int il) { return il == 20 ? IndexMode::Level1 : il > 20 ? I
 
 class KernelOps final : public LayerOps {
 public:
-    explicit KernelOps(const DsModel& m)
-        : m_(m), g_(m.geo()), ctx_((int) m.context()), fmt_(m.cache_format()), lat_b_(ctxp::latent_row_bytes(fmt_)),
-          idx_b_(ctxp::index_row_bytes(fmt_)) {}
+    KernelOps(const DsModel& m, int card)
+        : m_(m), card_(card), dev_(m.card_device(card)), tier_lo_(m.tier_lo(card)), g_(m.geo()), ctx_((int) m.context()),
+          fmt_(m.cache_format()), lat_b_(ctxp::latent_row_bytes(fmt_)), idx_b_(ctxp::index_row_bytes(fmt_)) {}
     ~KernelOps() override {
+        core::OnDevice here(dev_);
+        batch_.reset();
         for (cudaGraphExec_t e : share_g_)
             if (e) cudaGraphExecDestroy(e);
         for (cudaEvent_t e : br_ev_)
@@ -122,6 +115,7 @@ public:
     }
 
     bool init(std::string& err) {
+        core::OnDevice here(dev_);
         const int nl = g_.n_layers;
         int least = 0, greatest = 0;   // the branches can hold the chain up (the compressor, the selection): the top priority
         cudaDeviceGetStreamPriorityRange(&least, &greatest);
@@ -144,6 +138,7 @@ public:
         st_sc_.assign((size_t) nl, nullptr);
         cws_l_.assign((size_t) nl, nullptr);
         for (int il = 0; il < nl; ++il) {
+            if (m_.card_of(il) != card_) continue;   // a card allocates only the layers it runs (and its streams above)
             if (!alloc((void**) &ring_[il], (size_t) kWindowSlots * win_row_bytes(fmt_))) return oom(err);
             if (g_.compress_ratio[(size_t) il] && kv_source(il) == il) {
                 const int ratio = g_.compress_ratio[(size_t) il];
@@ -213,6 +208,7 @@ public:
     // Each kv-source layer as a K/V entry: its latents and index keys by row, a row being `ratio` cells, tagged with
     // the rows' format.
     bool save_cache(void* stream, int64_t positions, std::vector<core::ConversationKv>& kv, std::string& err) override {
+        core::OnDevice here(dev_);
         cudaStreamSynchronize((cudaStream_t) stream);
         kv.clear();
         for (int il = 0; il < g_.n_layers; ++il) {
@@ -244,6 +240,7 @@ public:
     }
 
     bool restore_cache(void* stream, const std::vector<core::ConversationKv>& kv, std::string& err) override {
+        core::OnDevice here(dev_);
         cudaStreamSynchronize((cudaStream_t) stream);
         size_t i = 0;
         for (int il = 0; il < g_.n_layers; ++il) {
@@ -291,6 +288,7 @@ public:
     void turn_restored() override { win_n_ = 0; }
 
     void reset() override {
+        core::OnDevice here(dev_);   // the memsets name no device: they stand where the card's state lives
         for (size_t il = 0; il < st_kv_.size(); ++il) {
             if (!st_kv_[il]) continue;
             const size_t n = (size_t) g_.compress_ratio[il] * kLatent * 4;
@@ -315,6 +313,7 @@ public:
     }
 
     bool open_batch(int max_tokens, std::string& err) override {
+        core::OnDevice here(dev_);   // the batch attention's workspaces live on this card
         batch_.reset();
         AttnCaches c;
         c.ring = &ring_;
@@ -329,7 +328,10 @@ public:
         batch_ = make_attn_batch(m_, c, max_tokens, ctx_, err);
         return batch_ != nullptr;
     }
-    void close_batch() override { batch_.reset(); }
+    void close_batch() override {
+        core::OnDevice here(dev_);
+        batch_.reset();
+    }
     bool batch_open(std::string& err) const {
         if (!batch_) err = "deepseek41: the batched attention runs only inside a prompt read";
         return batch_ != nullptr;
@@ -340,6 +342,7 @@ public:
     }
 
     bool stage_token(int64_t pos, int T, void* stream, std::string& err) override {
+        core::OnDevice here(dev_);   // the sync and the tier's reclaim below stand on this card
         if (pos + T > ctx_) {
             err = "deepseek41: the position exceeds the context (" + std::to_string(ctx_) + " tokens)";
             return false;
@@ -368,7 +371,7 @@ public:
         const int q = (int) std::clamp<int64_t>(next_pos - win_pos0_, 0, win_n_);
         win_n_ = 0;
         for (int il = 0; il < g_.n_layers; ++il)
-            if (g_.compress_ratio[(size_t) il] && kv_source(il) == il)
+            if (m_.card_of(il) == card_ && g_.compress_ratio[(size_t) il] && kv_source(il) == il)
                 compress_window_commit(compress_args(il), dpos_ + il * kPosStride, q, cws_l_[il], stream);
     }
 
@@ -394,6 +397,7 @@ public:
             err = "deepseek41: the position exceeds the context (" + std::to_string(ctx_) + " tokens)";
             return false;
         }
+        core::OnDevice here(dev_);   // the mappings and the tier's slots are the card's own
         for (int attempt = 0; attempt < 3; ++attempt) {
             std::string e;
             bool ok = true;
@@ -432,7 +436,8 @@ public:
     }
 
     void trim_positions() override {
-        const int64_t keep = m_.keep_positions(backed_positions_);
+        core::OnDevice here(dev_);
+        const int64_t keep = m_.keep_positions(backed_positions_, card_);
         if (keep >= backed_positions_) return;
         for (int il = 0; il < g_.n_layers; ++il) {
             if (!el_kv_[(size_t) il]) continue;
@@ -605,9 +610,10 @@ public:
         return true;
     }
 
-    /// The expert staging and the tier, built on first use.
+    /// The expert staging and the card's tier, built on first use.
     bool ensure_tier(std::string& err) {
         if (tier_) return true;
+        core::OnDevice here(dev_);
         constexpr int kRows = kLookupK;   // routed outputs of a window: tokens x slots
         constexpr size_t kPlanBytes = std::max(sizeof(ExpertPlan), sizeof(WindowPlan));
         share_g_.assign((size_t) g_.n_layers * (kMaxK + 1), nullptr);
@@ -631,8 +637,8 @@ public:
         }
         for (int k = 0; k < 64; ++k) h_ids_[k] = kIdPending;
         *h_join_ = 0;
-        DsModel::SharedTier& shared = m_.shared_tier();
-        if (shared.tier) {   // another session opened it: the sessions run one at a time over the same rows
+        DsModel::SharedTier& shared = m_.shared_tier(card_);
+        if (shared.tier) {   // another session opened this card's tier: the sessions run one at a time over the same rows
             tier_ = shared.tier;
             h_x_ = shared.h_x;
             h_rows_ = shared.h_rows;
@@ -650,16 +656,18 @@ public:
             err = "deepseek41: cannot allocate the pinned expert staging";
             return false;
         }
-        auto t = std::make_shared<core::ExpertTier>(m_.tier_spec());
+        auto t = std::make_shared<core::ExpertTier>(m_.tier_spec(card_));
         const prefillp::Dims d = m_.prompt_dims();
         core::ExpertTier::Reserve r;
-        // the caches of a full context grow into the reserve beside the copies; a prompt borrows the copies
-        r.copies = m_.context_bytes() * (uint64_t) m_.sessions() + kModuleRoom;
+        // the caches of a full context grow into the reserve beside the copies; a prompt borrows the copies; a card of a
+        // split counts only its own layers' caches, and the image encoder opens with the first card's tier alone
+        r.copies = m_.context_bytes(card_) * (uint64_t) m_.sessions() + kModuleRoom;
         // beside the homes a prompt keeps the full context's caches and a kHomeChunk chunk, and a shorter prompt (whose
         // caches are small) the largest chunk the context allows
-        const uint64_t prompt_room = std::max(m_.context_bytes() * (uint64_t) m_.sessions() + prefillp::workspace_bytes(d, prefillp::kHomeChunk),
+        const uint64_t prompt_room = std::max(m_.context_bytes(card_) * (uint64_t) m_.sessions() + prefillp::workspace_bytes(d, prefillp::kHomeChunk),
                                               prefillp::workspace_bytes(d, std::min(prefillp::kMaxChunk, ctx_)));
-        r.homes = prompt_room + prefillp::ahead_bytes(d) + prefillp::kMargin + kModuleRoom + (m_.pack().vision.bytes ? kVisionRoom : 0);
+        r.homes = prompt_room + prefillp::ahead_bytes(d) + prefillp::kMargin + kModuleRoom +
+                  (card_ == 0 && m_.pack().vision.bytes ? kVisionRoom : 0);
         r.beside_homes = prefillp::workspace_bytes(d, prefillp::kShortChunk) + prefillp::kShortMargin;
         r.modules = kModuleRoom;
         // the tier is opened once, in the start's plan, which reads its experts in the start's pass
@@ -708,8 +716,13 @@ public:
     // over every row that routed to it, the CPU does the same for the rest.
     bool routed_shared_window(int il, int T, const float* w, float* out, float* shared_out, void* stream,
                               std::string& err) override {
+        const int tl = il - tier_lo_;   // the card's tier knows its layers from 0
         const ExpertLayer& el = m_.pack().experts[(size_t) il];
         const int K = g_.n_used;
+        if (T * K > kLookupK) {
+            err = "deepseek41: decode window exceeds expert lookup capacity";
+            return false;
+        }
         const int n = g_.n_embd;
         const kernels::NativeExpertLayout L = kernels::native_expert_layout(el.gu_type, el.d_type, n, g_.n_ff_exp);
         if (L.bytes != el.blob_bytes) {
@@ -718,7 +731,7 @@ public:
         }
         cudaStream_t st = (cudaStream_t) stream;
         // the second card's share goes out while the head runs: its kernels wait on the card for the plan
-        core::PeerExperts* peer = tier_->peer_for(il);   // the card that holds this layer's second-card homes
+        core::PeerExperts* peer = tier_->peer_for(tl);   // the card that holds this layer's second-card homes
         PeerArm armed;
         if (peer) {
             kernels::NativeExpertLayout limited = L;
@@ -726,7 +739,7 @@ public:
             if (!peer->arm(limited, h_x_, T, K, core::policy::peer_groups(T), err)) return false;
             armed.peer = peer;
         }
-        tier_->pump(il, 2 + T);   // what this layer's head leaves the bus of the promotions queued before it
+        tier_->pump(tl, 2 + T);   // what this layer's head leaves the bus of the promotions queued before it
         await_ids(st, T * K);
         int32_t uniq[kLookupK];
         int nu = 0;
@@ -749,14 +762,14 @@ public:
                 ++us.nt;
             }
         core::ExpertTier::Lookup lk;
-        if (!tier_->lookup(il, uniq, nu, lk, err)) return false;
-        const int n_fetched = tier_->fetch(il, lk, use);
+        if (!tier_->lookup(tl, uniq, nu, lk, err)) return false;
+        const int n_fetched = tier_->fetch(tl, lk, use);
         // the second card's plan first: its share waits for it, and its rows are the last of the two cards' to land; the
         // experts it fetched over its own link are planned beside the ones it holds
         if (peer) {
             int32_t kind[kLookupK] = {};
             for (int r = 0; r < T * K; ++r) kind[r] = !lk.peer[uidx[r]] ? 0 : lk.fetched[uidx[r]] ? 3 : 2;
-            if (!peer->raise(il, h_ids_, kind, err)) return false;
+            if (!peer->raise(tl, h_ids_, kind, err)) return false;
         }
         // then the CPU's share: it takes longest, and the pool's workers run it while the main card's share launches;
         // the experts still being read from the file follow it
@@ -766,10 +779,10 @@ public:
             reading = reading || lk.reading[i];
             on_peer = on_peer || lk.peer[i];
         }
-        JoinWord jw;
+        core::JoinWord jw;
         CpuJoin join;
         if (cpu) {
-            tier_->start_cpu_window(il, h_x_, lk, use, h_rows_);
+            tier_->start_cpu_window(tl, h_x_, lk, use, h_rows_);
             join.tier = tier_.get();
         }
 
@@ -825,11 +838,11 @@ public:
         if (cpu) join.now();
         if (reading) {
             if (!tier_->await_reads(err)) return false;
-            tier_->start_cpu_window(il, h_x_, lk, use, h_rows_, /*reading=*/true);
+            tier_->start_cpu_window(tl, h_x_, lk, use, h_rows_, /*reading=*/true);
             join.tier = tier_.get();
             join.now();
         }
-        if (cpu || reading) tier_->promote(il, lk);
+        if (cpu || reading) tier_->promote(tl, lk);
         if (peer && !peer->finish(nullptr, err)) return false;
         jw.raise();
         tier_->mark_gap(st);   // the promotions' copies start behind the sum
@@ -846,6 +859,7 @@ public:
             return;
         }
         ids_read_ = true;
+        (void) cudaStreamQuery(st);   // submit the publish before polling its host word
         constexpr int kSpins = 1 << 22;
         const volatile int32_t* ids = h_ids_;
         for (int s = 0; s < kSpins; ++s) {
@@ -863,6 +877,7 @@ public:
     // With `shared_out` set, the head has queued the shared expert, and the weighted sum adds its result.
     bool routed_run(int il, const float* w, float* out, float* shared_out, void* stream,
                     std::string& err) {
+        const int tl = il - tier_lo_;   // the card's tier knows its layers from 0
         const ExpertLayer& el = m_.pack().experts[(size_t) il];
         const int K = g_.n_used;
         const kernels::NativeExpertLayout L =
@@ -873,7 +888,7 @@ public:
         }
         cudaStream_t st = (cudaStream_t) stream;
         // the second card's share goes out while the head runs: its kernels wait on the card for the plan
-        core::PeerExperts* peer = tier_->peer_for(il);   // the card that holds this layer's second-card homes
+        core::PeerExperts* peer = tier_->peer_for(tl);   // the card that holds this layer's second-card homes
         PeerArm armed;
         if (peer) {
             kernels::NativeExpertLayout limited = L;
@@ -881,18 +896,18 @@ public:
             if (!peer->arm(limited, h_x_, 1, K, core::policy::peer_groups(1), err)) return false;
             armed.peer = peer;
         }
-        tier_->pump(il, 3);
+        tier_->pump(tl, 3);
         if (shared_out) await_ids(st, K);
         else cudaStreamSynchronize(st);
         core::ExpertTier::Lookup lk;
-        if (!tier_->lookup(il, h_ids_, K, lk, err)) return false;
-        const int n_fetched = tier_->fetch(il, lk);
+        if (!tier_->lookup(tl, h_ids_, K, lk, err)) return false;
+        const int n_fetched = tier_->fetch(tl, lk);
         // the second card's plan first: its share waits for it, and its rows are the last of the two cards' to land; the
         // experts it fetched over its own link are planned beside the ones it holds
         if (peer) {
             int32_t kind[kLookupK] = {};
             for (int k = 0; k < K; ++k) kind[k] = !lk.peer[k] ? 0 : lk.fetched[k] ? 3 : 2;
-            if (!peer->raise(il, lk.experts, kind, err)) return false;
+            if (!peer->raise(tl, lk.experts, kind, err)) return false;
         }
         // then the CPU's share: it takes longest, and the pool's workers run it while the main card's share launches;
         // the experts still being read from the file follow it
@@ -902,10 +917,10 @@ public:
             reading = reading || lk.reading[k];
             on_peer = on_peer || lk.peer[k];
         }
-        JoinWord jw;
+        core::JoinWord jw;
         CpuJoin join;
         if (cpu) {
-            tier_->start_cpu(il, h_x_, lk, h_rows_);
+            tier_->start_cpu(tl, h_x_, lk, h_rows_);
             join.tier = tier_.get();
         }
 
@@ -983,11 +998,11 @@ public:
         if (cpu) join.now();
         if (reading) {
             if (!tier_->await_reads(err)) return false;
-            tier_->start_cpu(il, h_x_, lk, h_rows_, /*reading=*/true);
+            tier_->start_cpu(tl, h_x_, lk, h_rows_, /*reading=*/true);
             join.tier = tier_.get();
             join.now();
         }
-        if (cpu || reading) tier_->promote(il, lk);
+        if (cpu || reading) tier_->promote(tl, lk);
         if (peer && !peer->finish(nullptr, err)) return false;
         jw.raise();
         tier_->mark_gap(st);
@@ -1009,7 +1024,7 @@ public:
         kernels::native_quantize_q8_1(x, sh_q1_, kAttnEmbd, T, stream);
         kernels::native_mmvq(gt->type, gt->ptr, sh_q1_, sh_g_, kAttnEmbd, nf, T, stream);
         kernels::native_mmvq(up->type, up->ptr, sh_q1_, sh_u_, kAttnEmbd, nf, T, stream);
-        swiglu_clamped(sh_g_, sh_u_, nf * T, g_.clamp_shexp[(size_t) il], sh_h_, stream);
+        kernels::swiglu_clamped(sh_g_, sh_u_, g_.clamp_shexp[(size_t) il], sh_h_, 1, nf * T, nf * T, stream);
         kernels::native_quantize_q8_1(sh_h_, sh_q2_, nf, T, stream);
         kernels::native_mmvq(dn->type, dn->ptr, sh_q2_, out, nf, kAttnEmbd, T, stream);
         return true;
@@ -1034,6 +1049,8 @@ private:
     }
 
     const DsModel& m_;
+    const int card_, dev_;      // the card this instance runs, and its CUDA device (0 and the main device with one card)
+    const int tier_lo_;         // the global layer its tier's layer 0 covers: a call's tier index is il - tier_lo_
     const Geometry& g_;
     std::unique_ptr<AttnBatch> batch_;
     std::vector<void*> allocs_;
@@ -1078,8 +1095,8 @@ private:
 
 }  // namespace
 
-std::unique_ptr<LayerOps> make_kernel_ops(const DsModel& model, std::string& err) {
-    auto o = std::make_unique<KernelOps>(model);
+std::unique_ptr<LayerOps> make_kernel_ops(const DsModel& model, std::string& err, int card) {
+    auto o = std::make_unique<KernelOps>(model, card);
     if (!o->init(err)) return nullptr;
     return o;
 }

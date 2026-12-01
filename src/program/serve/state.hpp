@@ -88,6 +88,12 @@ public:
     virtual ~Runtime() {
         reader_stop_.store(true);
         if (reader_.joinable()) reader_.join();
+        // a save still in flight lands before the chains it writes into are freed (members go in reverse order: `bs`
+        // before the deferrals); solo_out is nulled, its request is gone; skipped when the GPU never confirmed its work
+        if (!basalt::core::gpu_left_running().load()) {
+            solo_out = nullptr;
+            ckd_finish();
+        }
     }
     int execute();
     Flow dispatch();
@@ -128,6 +134,8 @@ public:
     /// Waits for the checkpoint save still on its way to the host, if any; a save that failed drops its checkpoint.  Every
     /// reader of a checkpoint's bytes (a restore, a copy, a park) calls it first.
     void ckd_finish();
+    /// Whether any card's save still in flight is keyed to these bytes (a checkpoint's `state_a`): they must not be freed.
+    bool ckd_inflight(const void* key) const;
     /// Writes the `CONV` line with the RAM tier's figures (a restore adds the tokens it returned and its ms), for
     /// every model after it parks or restores a conversation.
     void report_conversations(long long restored = -1, double restored_ms = 0);
@@ -167,6 +175,7 @@ public:
         int64_t kv_bytes = -1;
     };
     virtual std::vector<CardFacts> card_facts() { return {}; }
+    virtual void stats_peer_slots() {}
     std::string cards_sent_{};
     /// A decode window of `slot` (see ConsoleStats::window); around a window or a batch round, its lookups.
     void stats_window(int slot, int offered, int accepted, int tokens) {
@@ -198,6 +207,12 @@ public:
     /// A model split across two cards: the second card's part of that save, on its device.
     basalt::core::CheckpointDeferral ckd_peer{};
     int ckd_peer_dev = -1;
+    /// Cards after the second: one spare each, so their part of a save does not wait on the copy. Six is the rest of an
+    /// 8-card split.
+    static constexpr int kFurtherCkpt = 6;
+    basalt::core::CheckpointDeferral ckd_further[kFurtherCkpt]{};
+    int ckd_further_dev[kFurtherCkpt] = {};
+    int ckd_further_n = 0;
     /// A checkpoint of `to` tokens already in the chain is used again (and keeps the higher `source`): true.
     bool touch_check(int64_t to, ConvCheckpoint::Source source);
     /// Adds a checkpoint to the chain; the least recently used one goes first past --prompt-cache, and past the pool
@@ -207,6 +222,12 @@ public:
     /// the device now, it moves to the host while the work goes on (ckd).
     bool capture_check(basalt::model::ModelSession& s, int64_t to, ConvCheckpoint::Source source, const int32_t* ids,
                        std::vector<ImgKey> imgs, ConvCheckpoint& c);
+    /// The session's running state was refused (a model that keeps no checkpoint, or none at that position) by the last
+    /// capture_check or conversation capture: the caller goes on without that checkpoint or parked copy instead of
+    /// failing the request, and the conversation is read again when it returns.
+    bool state_refused = false;
+    /// Says once per reason that a conversation goes on without its checkpoint or parked copy.
+    void note_state_refused(const char* what, const std::string& why);
     /// Past the pool (check_pool x check_bytes, or more checkpoints than the chains hold), the least recently used
     /// checkpoint of every chain goes.
     void trim_check_pool();
@@ -240,9 +261,10 @@ public:
     // GENT: the request text arrives as bytes and the reader thread turns it into ids, from the pack's tokenizer tables
     basalt::program::Tokenizer text_tokenizer{};
     std::string text_tokenizer_note{};
-    /// The raw bytes a token stands for; empty when the pack's tokenizer tables are not loaded or the id has none.
+    /// The raw bytes an ordinary token stands for; empty for special/control tokens or when the tokenizer is unavailable.
     std::string_view token_bytes(int32_t id) const {
-        return !text_tokenizer_note.empty() || id < 0 || (size_t) id >= text_tokenizer.vocab_size()
+        return !text_tokenizer_note.empty() || id < 0 || (size_t) id >= text_tokenizer.vocab_size() ||
+               text_tokenizer.is_special(id)
                    ? std::string_view() : std::string_view(text_tokenizer.token_bytes(id));
     }
     std::mutex gent_mu{};
@@ -312,6 +334,9 @@ public:
         // `chunk`: the chunk of a read beside decoding slots, whose rest is read beside them in it, else 0)
         bool partial = false, partial_from0 = false;
         int64_t partial_chunk = 0;
+        // A resumable partition belongs to the exact prompt, including the image rows behind its pad tokens.
+        std::vector<int32_t> partial_prompt;
+        std::vector<ImgKey> partial_imgs;
         // the request's grammar (the batch windows' form of the solo loop's `gguard`): the window's kept picks are
         // scanned, the first refused one is resampled under the mask, and the segment ends there
         std::unique_ptr<basalt::program::grammar::Guard> guard;

@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 
 import numpy as np
-from safetensors.numpy import save_file
+from safetensors.numpy import load_file, save_file
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import common  # noqa: E402
@@ -62,6 +62,47 @@ class ScorerTest(unittest.TestCase):
         out, info = score.summarize(d, pr, d["role"] == 1, boot)
         return pr, out, info
 
+    def test_basalt_refuses_a_later_target_mismatch_for_text_and_binary(self):
+        for binary in (0, 16):
+            with self.subTest(binary=binary):
+                path = Path(self.dir.name) / "conv.out"
+                if binary:
+                    lp = np.zeros(binary, dtype=np.float32).tobytes()
+                    path.write_bytes(b"".join(np.int64(i).tobytes() + np.int32(t).tobytes() + lp
+                                              for i, t in enumerate((10, 99, 12))))
+                else:
+                    path.write_text("0 10 0 0 10:-1\n1 99 0 0 10:-1\n2 12 0 0 10:-1\n")
+                with self.assertRaisesRegex(ValueError, r"conversation 0.*position 1 has target 99, expected 11"):
+                    score.load_basalt(self.ref, [path], binary=binary, sel=[0])
+
+    def test_basalt_refuses_incomplete_binary_and_duplicate_positions(self):
+        path = Path(self.dir.name) / "conv.out"
+        path.write_bytes(b"partial")
+        with self.assertRaisesRegex(ValueError, "incomplete binary record"):
+            score.load_basalt(self.ref, [path], binary=16, sel=[0])
+        path.write_text("0 10 0 0 10:-1\n0 10 0 0 10:-1\n")
+        with self.assertRaisesRegex(ValueError, "duplicate position 0"):
+            score.load_basalt(self.ref, [path], sel=[0])
+
+    def test_basalt_detects_target_indices(self):
+        path = Path(self.dir.name) / "conv.out"
+        path.write_text("1 10 0 0 10:-1\n2 11 0 0 10:-1\n3 12 0 0 10:-1\n")
+        data = score.load_basalt(self.ref, [path], sel=[0])
+        self.assertEqual(data["rows"].tolist(), [0, 1, 2])
+
+    def test_basalt_requires_an_explicit_position_when_both_match(self):
+        ref = load_file(str(self.ref))
+        ref["tokens"][:4] = 10
+        save_file(ref, str(self.ref))
+        path = Path(self.dir.name) / "conv.out"
+        path.write_text("".join(f"{i} 10 0 0 10:-1 11:-2\n" for i in range(4)))
+        with self.assertRaisesRegex(ValueError, "ambiguous positions"):
+            score.load_basalt(self.ref, [path], sel=[0])
+        for position in ("source", "target"):
+            with self.subTest(position=position):
+                data = score.load_basalt(self.ref, [path], sel=[0], position=position)
+                self.assertEqual(data["rows"].tolist(), [0, 1, 2])
+
     def test_identical_model_has_zero_kld_and_full_top1(self):
         test = Path(self.dir.name) / "same.bin"
         write_test_bin(test, [REF_P] * 5, [0.1] * 5, [10] * 5)
@@ -100,6 +141,19 @@ class ScorerTest(unittest.TestCase):
         self.assertAlmostEqual(res["KLD"]["diff"], res["KLD"]["A"] - res["KLD"]["B"], places=9)
         self.assertAlmostEqual(res["top1"]["A"], 1.0)
         self.assertAlmostEqual(res["top1"]["B"], 0.6)
+
+    def test_basalt_target_below_test_topk(self):
+        path = Path(self.dir.name) / "conv_0.txt"
+        lines = [f"{i} {target} {np.log(prob):.9f} 0 99:{np.log(0.4):.9f} 11:{np.log(0.35):.9f}"
+                 for i, (target, prob) in enumerate([(10, 0.01), (11, 0.35), (12, 0.01)])]
+        path.write_text("\n".join(lines) + "\n")
+        d = score.load_basalt(str(self.ref), [path], sel=[0])
+        pr = score.per_row(d)
+        self.assertAlmostEqual(pr["kld"][0], kld(REF_P, 0.1, (0.01, 0.35), 0.64), places=6)
+        self.assertAlmostEqual(pr["nllq"][0], -np.log(0.01), places=6)
+        np.testing.assert_allclose(np.exp(d["tlp"][::2]), [0.01, 0.35, 0.35], rtol=1e-6)
+        self.assertEqual(d["ttop1"].tolist(), [99] * 3)
+        self.assertEqual(pr["has"].tolist(), [True, True, False])
 
     def test_basalt_rows_match_the_binary_path(self):
         q = [(0.5, 0.3)] * 3 + [(0.6, 0.25)] * 2

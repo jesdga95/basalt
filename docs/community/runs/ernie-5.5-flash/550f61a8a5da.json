@@ -1,0 +1,36 @@
+{
+  "submitter": "ApexArray",
+  "date": "2026-11-30",
+  "commit": "ff07848436",
+  "preset": "community-1",
+  "model": "ERNIE-5.5-Flash",
+  "gpus": [
+    {
+      "name": "RTX PRO 6000 Blackwell Max-Q Workstation Edition",
+      "vram_gib": 96,
+      "power_w": 300,
+      "pcie": "3.0 x16",
+      "h2d_gbps": 13.8
+    }
+  ],
+  "ram_gib": 118,
+  "cpu": "Intel Xeon CPU E5-2660 v4, 10 cores",
+  "ram_gbps": 66.5,
+  "os": "Linux",
+  "quant": "MXFP4",
+  "kv": "fp8",
+  "prefill_16k_tps": 1528.5,
+  "prefill_64k_tps": 1581.5,
+  "decode_tps": 127.2,
+  "decode_conv_tps": 63.5,
+  "decode_struct_tps": 174.8,
+  "decode_prose_tps": 61.5,
+  "accept_conv_pct": 56.7,
+  "accept_struct_pct": 99.7,
+  "accept_prose_pct": 36.3,
+  "draft_len_conv": 2.2,
+  "draft_len_struct": 6.7,
+  "draft_len_prose": 3.4,
+  "engine_args": "--gpu 0 --max-context 66407 --kv fp8",
+  "notes": "ESXi 8.0.2 VM on a PowerEdge R730xd; GPU via PCI passthrough, 10 vCPUs pinned to one socket on the NUMA node with the GPU."
+}
