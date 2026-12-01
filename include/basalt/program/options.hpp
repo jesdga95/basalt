@@ -25,6 +25,11 @@ struct CommonOptions {
     std::vector<int64_t> tokens;      // the prompt, PRE-TOKENIZED
     int64_t max_new = 16;
     int64_t max_context = kDefaultContext;
+    /// `--stall-seconds N`: how long a served request's heartbeat (tokens, prompt chunks, verify windows) may stand
+    /// still before the engine is ended so the server starts it again, instead of a spin kernel holding the GPU
+    /// forever.  A prompt layer that reads its experts from the pack can take longer than a decode step, so a pack
+    /// that spills raises it (#1076).  0 = never.
+    int stall_seconds = 60;
     bool greedy = true;
     uint64_t seed = 0;
     int top_k = 20;

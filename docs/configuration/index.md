@@ -154,6 +154,12 @@ Unless `relaxed-drafting` is on, output is exactly plain decoding's.
 | `parallel` | entry | 1..64 | 1 | Serve N requests at once, each slot up to the whole `max-context` (running.md). Sets the engine's `batch`; a model that batches fewer slots stops the start, naming its limit (Inkling 2 Mini 64, Qwen3.8-27B 32, DeepSeek, Hy4-flash and Flash-Next 8). Flash-Next needs `kv` `int8` for N above 1 (another format stops the start, naming it). With `kv-resident`, each slot keeps only those cells in VRAM. |
 | `kv-pool` | entry | switch | on | A model with a KV pool (Inkling 2 Mini) backs every slot's cells from one pool as its conversation grows; off (`--no-kv-pool`): each slot holds its own KV for the whole `max-context`, fixed at start (the engine's `--kv-pool off`). Off takes `parallel` 2 or more (one slot's pool already grows with its conversation). |
 
+## Stalled requests
+
+| Setting | Where | Type, values | Default | What it does |
+| --- | --- | --- | --- | --- |
+| `stall-seconds` | engine | seconds | 60 (`0` = never) | End the engine when a served request's heartbeat (a token, a prompt chunk, a verify window) stops for this long, so the server starts it again instead of a stuck kernel holding the GPU. Raise it on a pack whose prompt layers read experts from the SSD: such a layer can take longer than a decode step, and at the default it is ended mid-read (#1076). |
+
 ## Conversation cache
 
 | Setting | Where | Type, values | Default | What it does |
