@@ -1617,6 +1617,10 @@ bool ExpertTier::lend(uint64_t bytes) {
 // room and the reserve when what the prompt left (caches that grew) takes some of theirs; a later reclaim opens the
 // planned size again once it fits.
 bool ExpertTier::reclaim(std::string& err, bool restore_lent) {
+    // A copies-only tier (homes_.main == 0) has no fixed homes that prompts must fit beside: prompts borrow/lend from
+    // this arena directly, so reclaiming down to free_floor_ keeps ~1 GiB/card of expert slots alive instead of
+    // stranding reserve_ (beside_homes) unused whenever KV growth trims a few slots below the initial plan.
+    const uint64_t reclaim_room = homes_.main > 0 ? reserve_ : 0;
     if (partial_lend() && lent_per_layer_ == 0 && cache_.mapped_bytes() < cache_.full_bytes()) {   // a bounded lend: map the tail again
         uint64_t free_b = 0, total_b = 0;
         std::string why;
@@ -1626,7 +1630,7 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent) {
         }
         const int64_t mapped = cache_.mapped_bytes(), lent = cache_.full_bytes() - mapped;
         const bool all = free_b >= free_floor_ + (uint64_t) lent;
-        const int64_t room = all ? lent : free_b > free_floor_ ? (int64_t) (free_b - free_floor_) : 0;
+        const int64_t room = all ? lent : free_b > reclaim_room + free_floor_ ? (int64_t) (free_b - reclaim_room - free_floor_) : 0;
         std::string e;
         const bool ok = cache_.grow(all ? INT64_MAX : mapped + room, e);
         count_live();
@@ -1642,7 +1646,7 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent) {
         std::string why;
         if (core::device_memory(-1, free_b, total_b, why)) {
             const uint64_t avail = free_b + (uint64_t) cache_.mapped_bytes();
-            const int64_t could = core::policy::reclaim_slots(avail, reserve_, free_floor_, one_each_, planned_per_layer_);
+            const int64_t could = core::policy::reclaim_slots(avail, reclaim_room, free_floor_, one_each_, planned_per_layer_);
             if (could > per_layer_) lend_all();
         }
     }
@@ -1654,7 +1658,7 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent) {
         err = s_.name + ": cannot query the free device memory: " + why;
         return false;
     }
-    const int64_t n = core::policy::reclaim_slots(free_b, reserve_, free_floor_, one_each_, want);
+    const int64_t n = core::policy::reclaim_slots(free_b, reclaim_room, free_floor_, one_each_, want);
     if (n < 1) {
         err = s_.name + ": the VRAM expert tier cannot take back any of its " + std::to_string(want) + " slots per layer (" +
               std::to_string(free_b >> 20) + " MiB free)";
