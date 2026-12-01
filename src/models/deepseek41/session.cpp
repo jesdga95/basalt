@@ -34,6 +34,7 @@
 #include <array>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -407,12 +408,17 @@ public:
             std::string fe;
             if (!flush_features(r.pos, fe)) return {model::Status::Error, fe};
         }
-        if (!in_prompt_ || r.pos == 0) forget_tier_use();   // the prompt's first chunk: its topic may differ from the last one's
+        if (!in_prompt_ || r.pos == 0) {
+            forget_tier_use();   // the prompt's first chunk: its topic may differ from the last one's
+            reopen_plan_ = 0;
+        }
         in_prompt_ = r.more;
         if (r.n_tokens > 1 && std::max(r.total_tokens, r.n_tokens) > prefillp::kStepPrompt) {
             std::string err;
             const int batched = r.n_tokens;
-            const int plan_tokens = std::max(r.total_tokens, r.n_tokens);
+            // a read closed between chunks for the windows opens again as it was planned
+            const int plan_tokens = reopen_plan_ > 0 ? reopen_plan_ : std::max(r.total_tokens, r.n_tokens);
+            reopen_plan_ = 0;
             {
                 if (plan_tokens > prefillp::kShortPrompt) release_short_prompt();
                 open_prompt_path(plan_tokens);
@@ -438,10 +444,17 @@ public:
                 tap_features();
                 if (!prefill_->run(r.tokens, batched, r.pos, r.rows_after, hist_, err)) return prompt_failed(err);
                 if (prefill_->left_rows()) whole_from_ = prefillp::whole_from(r.pos + r.n_tokens + r.rows_after, kWindow);
-                if (!r.more) close_prompt_path();
+                if (!r.more) {
+                    close_prompt_path();
+                } else if (r.between) {   // the windows run on the whole tier between the chunks
+                    reopen_plan_ = plan_tokens;
+                    close_prompt_path(/*reset_prompt=*/false);
+                }
             }
             return {};
         }
+        // a short tail of a read in chunks takes the decode path on the whole tier, as after a read that closed for the windows
+        if (prefill_ && !short_prompt_) close_prompt_path(/*reset_prompt=*/false);
         for (int i = 0; i < r.n_tokens; ++i) {
             std::string err;
             if (!step(r.tokens + i, 1, r.pos + i, false, nullptr, nullptr, err)) {
@@ -663,6 +676,7 @@ public:
 
     void end_prompt() override {
         in_prompt_ = false;
+        reopen_plan_ = 0;
         if (prefill_) close_prompt_path();
     }
 
@@ -800,6 +814,7 @@ public:
         std::string err;
         if (n_rows > prefillp::kShortPrompt) release_short_prompt();
         if (!in_prompt_ || pos == 0) forget_tier_use();   // the prompt's first chunk: its topic may differ from the last one's
+        reopen_plan_ = 0;
         in_prompt_ = true;   // keep prompt state across text -> image -> text so trailing text chunks do not forget mid-prompt
         open_prompt_path(n_rows);
         if (!ensure_positions(pos + n_rows, err)) return prompt_failed(err);
@@ -814,6 +829,39 @@ public:
         close_prompt_path(/*reset_prompt=*/false);
         return {};
     }
+
+    // ---- the KV pool (model/adapter.hpp): each card's compressed caches back from that card's pool (DsModel::kv_pool)
+    model::Result kv_back(int64_t positions) override {
+        if (positions > m_.context()) return {model::Status::Refused, "deepseek41: positions past the context"};
+        std::string e;
+        if (ensure_positions(positions, e)) return {};
+        for (int c = 0; c < nc_; ++c)
+            if (op_[(size_t) c]->kv_pool_short()) return {model::Status::Refused, e};
+        return {model::Status::Error, e};
+    }
+    void kv_trim(int64_t positions) override {
+        for (int c = 0; c < nc_; ++c) {
+            core::OnDevice here(cs_[(size_t) c].dev);
+            op_[(size_t) c]->trim_to(positions);
+        }
+    }
+    std::string kv_pool_line() const override {
+        char line[200];
+        const core::KvPool& p = m_.kv_pool(0).pool;
+        std::snprintf(line, sizeof line, "KV pool %.0f of %.0f MiB free, this slot backs %.0f MiB", (double) p.free() / 1048576.0,
+                      (double) p.budget() / 1048576.0, (double) kv_bytes() / 1048576.0);
+        return line;
+    }
+    int64_t kv_bytes() const override {
+        uint64_t n = 0;
+        for (int c = 0; c < nc_; ++c)
+            if (op_[(size_t) c]) n += op_[(size_t) c]->kv_backing();
+        return (int64_t) n;
+    }
+    // A slot's prompt reads in chunks of the canonical grid. The prompt path shares the expert tier, the CPU pool and the
+    // second cards' shares with the windows, so every chunk reads on the serving thread and the windows run between chunks.
+    int prefill_window_rows() const override { return prefillp::kGridChunk; }
+    int prefill_beside_rows() const override { return std::numeric_limits<int>::max(); }
 
     // ---- batch windows (docs/architecture/batching.md): several sessions' windows in one pass through the weights, on this
     // session's scratch and stream. Each conversation keeps its caches, window ring and compressor state (its layer ops),
@@ -1052,6 +1100,7 @@ private:
     // nothing for it; the request fails with `err` and the next one starts clean.
     model::Result prompt_failed(const std::string& err) {
         in_prompt_ = false;
+        reopen_plan_ = 0;
         for (int c = 0; c < nc_; ++c) cudaStreamSynchronize(stream_on(c));
         prefill_.reset();
         short_prompt_ = false;
@@ -2161,6 +2210,7 @@ private:
     std::unique_ptr<Prefill> prefill_;
     bool short_prompt_ = false;   // prefill_ is a short read's and stays between reads
     bool in_prompt_ = false;      // a multi-chunk prompt is in flight (more chunks follow)
+    int reopen_plan_ = 0;         // a read closed between its chunks for the windows: the tokens its path was planned for
     std::unique_ptr<VisionEncoder> vis_;
     int vis_merge_ = 3, vis_min_pixels_ = 0;
     bool vis_borrowed_ = false;
