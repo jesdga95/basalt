@@ -17,8 +17,9 @@ Sizes are on the card. The layout, and how to build a pack: [model file](../mode
 
 ## Memory
 
-- **Context:** `--max-context`, default 8,192. The KV cache grows with it. `--kv fp16` (default), `int8` (half the VRAM), `q4_0`
-  and `k8v4` trade precision for VRAM ([precision](../precision/qwen38-flash-next.md#measured-costs)).
+- **Context:** `--max-context`, default 8,192. The KV cache grows with it. `--kv fp16` (default), `int8` (half the VRAM), `q4_0`,
+  `k8v4` and the experimental `k8v5` (928 bytes per cell against `int8`'s 1,056 and `k8v4`'s 816) trade precision for VRAM
+  ([precision](../precision/qwen38-flash-next.md#measured-costs)).
 - **Experts:** the main card's cache holds the most routed ones, system RAM the rest, and an adaptive tier moves them as the
   conversation changes ([adaptive tier](../configuration/adaptive.md)).
 - **RAM:** before the RAM copy, the checkpoint blocks of every slot are allocated (page-locked, so a checkpoint saves and
@@ -66,6 +67,16 @@ and prose least.
 
 `--vision dynamic`, a GPU number or `cpu` ([vision](../running.md#vision---vision)). Video works with images on and FFmpeg on the
 machine; frames decode on the GPU with NVDEC ([video](../running.md#video)).
+
+## Chat, thinking and tools
+
+- **Template and calls:** the checkpoint's template (`serve/chat_template.jinja` shape) with
+  `<tool_call><function=NAME><parameter=K>V</parameter></function></tool_call>` calls, several per turn.
+- **A call inside the thinking:** the model may write the call before its own `</think>`. The call ends the thinking and is a
+  call, as Qwen's own parsers read one anywhere in the turn, so the turn is never continued to close the thinking for it. A
+  call written inside a code fence or an inline span stays thinking text.
+- **Replayed thinking:** an earlier turn's thinking goes back into the prompt with its tags as text, so a call written there is
+  never a marker.
 
 ## Lossy flags
 

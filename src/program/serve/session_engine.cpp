@@ -468,7 +468,10 @@ public:
 
     /// The running state at `to`, kept in the chain; the oldest goes first past --prompt-cache.
     bool checkpoint_at(int64_t to, ConvCheckpoint::Source source, const std::vector<int64_t>& prompt) {
-        if (o.prompt_cache <= 0 || to < 1) return true;
+        // a session with no running state (running_bytes() == 0, adapter.hpp) has nothing to checkpoint;
+        // skip it the way reserve_checkpoints() already does, instead of failing the request with the
+        // adapter's "this model keeps no checkpoint"
+        if (o.prompt_cache <= 0 || to < 1 || session().running_bytes() == 0) return true;
         ckd_finish();   // the save before this one lands first; one that failed has left the chain
         if (touch_check(to, source)) return true;
         const std::vector<int32_t> ids(prompt.begin(), prompt.begin() + to);
@@ -500,6 +503,18 @@ public:
             const basalt::core::OnDevice on(rs.peer_device);
             if (!ckd_peer.restore({{at + rs.regions_bytes(), rs.peer_regions}}, (cudaStream_t) rs.peer_stream, e))
                 return {basalt::model::Status::Error, e};
+        }
+        size_t skip = rs.head.size() + rs.regions_bytes() + basalt::core::RunningState::sum(rs.peer_regions);
+        int fi = 0;
+        for (const basalt::core::RunningState::LaterCard& later : rs.further) {
+            if (later.regions.empty()) continue;
+            if (fi >= kFurtherCkpt) return {basalt::model::Status::Error, "a layer split runs on at most 8 cards"};
+            const basalt::core::OnDevice on(later.device);
+            const std::vector<basalt::core::RestoreSegment> later_seg{{from.data() + skip, later.regions}};
+            if (!ckd_further[fi].restore(later_seg, (cudaStream_t) later.stream, e))
+                return {basalt::model::Status::Error, e};
+            skip += basalt::core::RunningState::sum(later.regions);
+            ++fi;
         }
         return session().running_restored(pos, from.data());
     }
@@ -533,6 +548,17 @@ public:
             if (std::string e; !ckd_peer.reserve(basalt::core::RunningState::sum(rs.peer_regions), e))
                 basalt::log::warn("basalt serve", "deferred checkpoint copy off on the second card: %s", e.c_str());
         }
+        int fi = 0;
+        for (const basalt::core::RunningState::LaterCard& later : rs.further) {
+            if (later.regions.empty()) continue;
+            if (fi >= kFurtherCkpt) break;
+            const basalt::core::OnDevice on(later.device);
+            ckd_further_dev[fi] = later.device;
+            if (std::string e; !ckd_further[fi].reserve(basalt::core::RunningState::sum(later.regions), e))
+                basalt::log::warn("basalt serve", "deferred checkpoint copy off on CUDA%d: %s", later.device, e.c_str());
+            ++fi;
+        }
+        ckd_further_n = fi;
         return true;
     }
 

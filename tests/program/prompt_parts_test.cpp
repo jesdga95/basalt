@@ -12,7 +12,7 @@ void check(bool ok, const char* what) {
     std::printf("%s %s\n", ok ? "ok  " : "FAIL", what);
     if (!ok) ++failures;
 }
-constexpr int64_t kTurn = 9, kSystem = 1, kUser = 2, kReply = 3, kText = 5;
+constexpr int64_t kTurn = 9, kSystem = 1, kUser = 2, kReply = 3, kText = 5, kBos = 7;
 // a turn: the turn token, its role, `len` tokens of text
 void turn(std::vector<int64_t>& ids, int64_t role, int len) {
     ids.push_back(kTurn);
@@ -43,12 +43,32 @@ int main() {
     check(root_boundary(lone, (int64_t) lone.size() - 1, kTurn, -1, 2048) == 5002,
           "a template whose turn token opens no reply: the first boundary is the root");
 
+    // Gemma 4 and ERNIE-5.5: a token opens the prompt (a BOS), then the turn token opens every turn
+    std::vector<int64_t> gemma{kBos};
+    turn(gemma, kSystem, 3000);
+    const int64_t gemma_user_at = (int64_t) gemma.size();
+    turn(gemma, kUser, 500);
+    turn(gemma, kReply, 4);
+    check(root_boundary(gemma, (int64_t) gemma.size() - 1, kTurn, kReply, 2048) == gemma_user_at,
+          "a BOS before the system turn: the root at the system prompt's end");
+    std::vector<int64_t> gemma_lone{kBos};
+    turn(gemma_lone, kUser, 5000);
+    turn(gemma_lone, kReply, 4);
+    check(root_boundary(gemma_lone, (int64_t) gemma_lone.size() - 1, kTurn, kReply, 2048) == -1,
+          "a BOS and no system turn: the reply's header is no root");
+
     // DeepSeek: the turn token opens the user's turn only, so a first chat's root is the system prompt's end
     std::vector<int64_t> ds(3000, kText);
     ds.push_back(kTurn);
     ds.insert(ds.end(), 400, kText);
     ds.push_back(kReply);
     check(root_boundary(ds, (int64_t) ds.size() - 1, kTurn, -1, 2048) == 3000, "a user-turn token: the root at the system prompt's end");
+    std::vector<int64_t> ds_bos{kBos, kTurn};   // a BOS, an empty system prompt, then two user turns
+    ds_bos.insert(ds_bos.end(), 5000, kText);
+    ds_bos.push_back(kTurn);
+    ds_bos.insert(ds_bos.end(), 400, kText);
+    check(root_boundary(ds_bos, (int64_t) ds_bos.size() - 1, kTurn, -1, 2048) == -1,
+          "a BOS and a user-turn token at 1: an empty system prompt, no root");
 
     // Batch-slot checkpoint admission: an in_slot admission leaves live at n - 1 (no decode step yet), which equals
     // the turn checkpoint taken at n - 1; the slot must keep that checkpoint so a later thinking-budget wrap-up matches.
@@ -59,6 +79,15 @@ int main() {
     auto eq = [](const int32_t* a, size_t n_ids, const int32_t* b) {
         return std::equal(a, a + n_ids, b);
     };
+    {
+        std::vector<FakeCk> checks;
+        check(basalt::program::serve::stopped_prompt_checkpoint(checks) == nullptr,
+              "a stop before any completed part offers no prefix to cache");
+        checks = {{{1, 2, 3, 4}, {7}}, {{1, 2}, {}}, {{}, {}}};
+        const FakeCk* ck = basalt::program::serve::stopped_prompt_checkpoint(checks);
+        check(ck == &checks[0] && ck->imgs == std::vector<int32_t>{7},
+              "a stopped prompt keeps its longest completed part and its image identity, regardless of checkpoint order");
+    }
     {
         const std::vector<int32_t> live = {1, 2, 3, 4, 5};
         std::vector<FakeCk> checks = {

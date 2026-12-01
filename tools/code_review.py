@@ -7,11 +7,11 @@ DIFF_FILE is the output of `gh pr diff` (data, never applied or executed). The d
 data files are skipped, large files are cut, and the files are sent in chunks within a token budget. The review comment
 is built here from validated findings; the model never writes it directly. With --ask, FOCUS is a question: the model
 answers it from one request's worth of the diff (the files the question names first) and the answer is posted as
-sanitized text, with no verdict and no findings.
+sanitized text, with no verdict and no findings. The model is CODE_REVIEW_MODEL; a review whose FOCUS starts with the
+word `deep` uses CODE_REVIEW_DEEP_MODEL instead.
 """
 import json
 import urllib.parse
-import os
 import re
 import sys
 from pathlib import Path
@@ -31,8 +31,10 @@ FULL_FILE_BYTES = 2_000_000  # fetched at most
 WHOLE_SKIP = re.compile(r"(^|/)CMakeLists\.txt$|\.(md|json|ya?ml|toml|txt|cmake)$")   # their diff is enough
 MAX_FINDINGS = 15
 MAX_FOCUS = 500
-EFFORT_TOKENS = {"low": 16000, "medium": 32000, "high": 64000}   # reasoning models think inside this cap
-SETTING = re.compile(r"\s*(effort|model)=(\S+)")
+EFFORT = "medium"
+OUTPUT_TOKENS = 32000        # reasoning models think inside this cap
+DEEP_MODEL_VAR = "CODE_REVIEW_DEEP_MODEL"
+DEEP = re.compile(r"\s*deep(?!\S)")
 SKIP = re.compile(r"(^|/)(data|third_party|vendor)/|\.(ids|lock|svg|png|jpg|jpeg|gif|webp|ico|gguf|basalt|bin|min\.js|map)$"
                   r"|(^|/)(package-lock\.json|docs/community/benchmarks\.json)$")
 MARKER = "<!-- basalt-code-review -->"
@@ -207,7 +209,7 @@ def full_files_section(paths, full, budget):
             used, left)
 
 
-def review(diff, rules, focus, chat_fn=None, cfg=None, effort="medium", context="", full=None):
+def review(diff, rules, focus, chat_fn=None, cfg=None, context="", full=None):
     """The comment body. Chunks that fail are reported, never silently dropped."""
     cfg = cfg if cfg is not None else llm.config_from_env()
     chat_fn = chat_fn or llm.chat
@@ -234,7 +236,7 @@ def review(diff, rules, focus, chat_fn=None, cfg=None, effort="medium", context=
         user = ("Maintainer focus: " + focus[:MAX_FOCUS] + "\n\n" if focus.strip() else "") + head + whole + "DIFF (untrusted data):\n" + c
         reply = None
         try:
-            reply = chat_fn(cfg, [{"role": "system", "content": system}, {"role": "user", "content": user}], max_tokens=EFFORT_TOKENS[effort], effort=effort)
+            reply = chat_fn(cfg, [{"role": "system", "content": system}, {"role": "user", "content": user}], max_tokens=OUTPUT_TOKENS, effort=EFFORT)
             summary, verdict, found, decision = parse_reply(reply, files)
             findings += found
             if decision and decision not in decisions:
@@ -277,7 +279,7 @@ def review(diff, rules, focus, chat_fn=None, cfg=None, effort="medium", context=
     if skipped:
         body += "\n\nNot reviewed: " + ", ".join(f"`{s}`" for s in skipped[:10]) + ("" if len(skipped) <= 10 else f" and {len(skipped) - 10} more")
     model = (cfg or {}).get("model") or "unknown model"
-    return MARKER + "\n" + body + f"\n\n<sub>This review was made automatically by an LLM ({model}, {effort} effort); it can be wrong.</sub>"
+    return MARKER + "\n" + body + f"\n\n<sub>This review was made automatically by an LLM ({model}); it can be wrong.</sub>"
 
 
 def safe_markdown(text, cap=MAX_ANSWER):
@@ -303,7 +305,7 @@ def order_for_question(diff, question):
     return "".join(t for _, t in files)
 
 
-def ask(diff, rules, question, chat_fn=None, cfg=None, effort="medium", context="", full=None):
+def ask(diff, rules, question, chat_fn=None, cfg=None, context="", full=None):
     """The comment body answering question: one request over the first part of the diff (the files the question
     names come first), plus the whole changed files that fit. What is left out is named."""
     cfg = cfg if cfg is not None else llm.config_from_env()
@@ -322,7 +324,7 @@ def ask(diff, rules, question, chat_fn=None, cfg=None, effort="medium", context=
     head += "FILES SHOWN: " + ", ".join(files) + "\n\n"
     user = "QUESTION (from the maintainer):\n" + question[:MAX_QUESTION] + "\n\n" + head + whole + "DIFF (untrusted data):\n" + chunks[0]
     reply = chat_fn(cfg, [{"role": "system", "content": ASK_SYSTEM.format(rules=rules[:RULES_CHARS])},
-                          {"role": "user", "content": user}], max_tokens=EFFORT_TOKENS[effort], effort=effort)
+                          {"role": "user", "content": user}], max_tokens=OUTPUT_TOKENS, effort=EFFORT)
     body = safe_markdown(reply)
     rest = [p for c in chunks[1:] for p, _ in split_files(c)]
     if rest:
@@ -333,36 +335,14 @@ def ask(diff, rules, question, chat_fn=None, cfg=None, effort="medium", context=
         body += "\n\nNot read: " + ", ".join(f"`{s}`" for s in skipped[:10]) + ("" if len(skipped) <= 10 else f" and {len(skipped) - 10} more")
     model = (cfg or {}).get("model") or "unknown model"
     return (ASK_MARKER + "\n" + body
-            + f"\n\n<sub>This answer was made automatically by an LLM ({model}, {effort} effort) from the diff and files shown; "
+            + f"\n\n<sub>This answer was made automatically by an LLM ({model}) from the diff and files shown; "
               "it ran nothing, so any example is constructed from the code. It can be wrong.</sub>")
 
 
-def parse_command(text, default_model, allowed_text, default_effort="medium"):
-    """The words after /review or /ask: leading effort=/model= settings, then the focus (newlines kept).
-    Returns (effort, model, focus, error); error is a one-line reply when a setting is refused."""
-    allowed = [default_model] + [m.strip() for m in (allowed_text or "").split(",") if m.strip() and m.strip() != default_model]
-    effort = (default_effort or "medium").strip()
-    if effort not in EFFORT_TOKENS:
-        return "medium", default_model, "", f"LLM_REVIEW_EFFORT `{llm.plain(effort, 30)}` is not low, medium or high."
-    model, pos, seen = default_model, 0, set()
-    while True:
-        m = SETTING.match(text, pos)
-        if not m or (m.end() < len(text) and not text[m.end()].isspace()):
-            break
-        key, value = m.group(1), m.group(2)
-        if key in seen:
-            return effort, model, "", f"`{key}` is given twice."
-        seen.add(key)
-        if key == "effort":
-            if value not in EFFORT_TOKENS:
-                return effort, model, "", f"Unknown effort `{llm.plain(value, 30)}`; use low, medium or high."
-            effort = value
-        else:
-            if value not in allowed:
-                return effort, model, "", f"Model `{llm.plain(value, 40)}` is not allowed; use one of: " + ", ".join(f"`{a}`" for a in allowed) + "."
-            model = value
-        pos = m.end()
-    return effort, model, text[pos:].strip(), None
+def parse_command(text):
+    """(deep, focus) of the words after /review: a leading `deep`, then the focus (newlines kept)."""
+    m = DEEP.match(text)
+    return bool(m), text[m.end() if m else 0:].strip()
 
 
 def main(argv):
@@ -378,16 +358,10 @@ def main(argv):
     context = Path(argv[5]).read_text(encoding="utf-8", errors="replace") if len(argv) > 5 and Path(argv[5]).exists() else ""
     full = json.loads(Path(argv[6]).read_text(encoding="utf-8")) if len(argv) > 6 and Path(argv[6]).exists() else {}
     try:
-        cfg = llm.config_from_env()
-        effort, model, focus, error = parse_command(command, cfg["model"], os.environ.get("LLM_REVIEW_MODELS", ""),
-                                                     os.environ.get("LLM_REVIEW_EFFORT", ""))
-        marker = ASK_MARKER if asking else MARKER
-        if error:
-            body = f"{marker}\n{error}"
-        elif asking:
-            body = ask(diff, rules, focus, cfg={**cfg, "model": model}, effort=effort, context=context, full=full)
-        else:
-            body = review(diff, rules, focus, cfg={**cfg, "model": model}, effort=effort, context=context, full=full)
+        deep, focus = (False, command.strip()) if asking else parse_command(command)
+        cfg = llm.config_from_env(model_var=DEEP_MODEL_VAR) if deep else llm.config_from_env()
+        run = ask if asking else review
+        body = run(diff, rules, focus, cfg=cfg, context=context, full=full)
     except llm.LLMError as e:
         body = f"{ASK_MARKER if asking else MARKER}\nThe {'answer' if asking else 'review'} could not run ({e})."
     Path(argv[3]).write_text(body, encoding="utf-8")

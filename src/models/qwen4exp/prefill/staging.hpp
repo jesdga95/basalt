@@ -125,6 +125,7 @@ struct Stager {
                     std::memcpy(buf[b], jb.src, jb.bytes);
                 }
                 ready[(size_t) j].store(1, std::memory_order_release);
+                core::progress_beat();   // an expert's blob is on its way: the drive is behind us, not stopped
                 active.fetch_sub(1, std::memory_order_acq_rel);
             }
         }
