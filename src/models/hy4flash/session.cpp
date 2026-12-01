@@ -1927,7 +1927,9 @@ private:
     bool attn_q8x_base(int l, int R) const {
         return R <= kMaxWindow && g_.n_embd == 3072 && T(l, "attn_q_a.weight")->type == 8 && T(l, "attn_kv_a_mqa.weight")->type == 8;
     }
-    bool attn_gate_fused(int l, int R) const { return attn_q8x_base(l, R) && T(l, "attn_gate.weight")->type == 8; }
+    // Fuse attn_gate into q8x_mmvq only for narrow windows (R <= 2): at wider verify windows (R >= 3),
+    // native_mmvq's higher occupancy on the wide 3072->16384 gate matrix outperforms hy4_q8x_kernel.
+    bool attn_gate_fused(int l, int R) const { return R <= 2 && attn_q8x_base(l, R) && T(l, "attn_gate.weight")->type == 8; }
     bool indexer_k_fused(int l, int R) const { return !g_.swa[(size_t) l] && attn_q8x_base(l, R) && T(l, "indexer.attn_k.weight")->type == 8; }
 
     static constexpr int kTail = 64;      // with kOutput: the output alone, the attention over the cells already run
