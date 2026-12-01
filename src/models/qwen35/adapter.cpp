@@ -169,13 +169,21 @@ public:
             if (!dense::warm_prompt_split(*model_, err)) return {model::Status::Error, err};
             core::log_prompt_split("basalt qwen35", {stage_});
         }
+        const uint64_t reserve = (uint64_t) std::max(req.vram_reserve_mib, 0) << 20;
         for (int i = 0; i < std::max(req.sessions, 1); ++i) {
             std::string err;
+            // with the KV pool a slot is its recurrent state: slots past the first are made while the pool keeps room for
+            // one conversation of the whole context (the engine runs the slots made)
+            if (i > 0 && !dense::room_for_session(*model_, reserve)) {
+                basalt::log::info("basalt qwen35", "%d slots of %d: the next would leave the KV pool short of one conversation of "
+                                  "the whole context", i, req.sessions);
+                break;
+            }
             std::unique_ptr<model::ModelSession> s = dense::make_session(*model_, err);
             if (!s) return {model::Status::Error, err};
             sessions.push_back(std::move(s));
         }
-        if (std::string err; !dense::size_kv_pool(*model_, (uint64_t) std::max(req.vram_reserve_mib, 0) << 20, err))
+        if (std::string err; !dense::size_kv_pool(*model_, reserve, err))
             return {model::Status::Error, err};
         return {};
     }
@@ -362,12 +370,12 @@ private:
             core::model_sources(file, srcs);
             o.mmproj = srcs.vision;
         }
-        // with the KV pool a session holds no cells: the sessions' own buffers and one conversation of the whole context
+        // with the KV pool a session holds no cells and the slots are made as the memory allows (attach): one slot and one
+        // conversation of the whole context must fit
         const bool mtp = o.drafter == dense::Drafter::Mtp;
         const uint64_t full_s = dense::session_bytes(g, o.max_context, mtp, o.kv_format(), o.kv_resident, 0, split_at_);
-        const uint64_t own_s = o.kv_pool ? dense::session_bytes(g, 0, mtp, o.kv_format(), o.kv_resident, 0, split_at_) : full_s;
         const uint64_t need_b = dense::shared_bytes(g, o.max_context, o.kv_format(), o.kv_resident) +
-                                (uint64_t) o.sessions * own_s + (full_s - own_s) +
+                                (o.kv_pool ? full_s : (uint64_t) o.sessions * full_s) +
                                 (req.gpus.cards.size() < 2 ? 0
                                  : split_at_ > 0           ? dense::stage_main_bytes(g, w.dflash)
                                                            : dense::prompt_split_main_bytes(g, w.dflash, o.max_context));
@@ -833,7 +841,9 @@ public:
     PreTokenizer pretokenizer() const override { return {"qwen35", program::tokenizer::pretok_qwen35}; }
     model::TokenNames token_names() const override { return program::qwen_token_names(); }
     program::grammar::ToolForm tool_form() const override { return program::qwen_tool_form(); }
-    int max_slots() const override { return dense::kBatch; }   // rows of a batch window
+    // rows of a batch window; with the KV pool (the routed-expert model on one card) the slots are state slots, as many
+    // as kMaxRunning, their windows packed into batch windows of kBatch rows
+    int max_slots() const override { return moe_ ? kMaxRunning : dense::kBatch; }
     program::GpuModes gpu_modes() const override { return {2, 8, 0}; }   // peer: one prompt stage; split: up to 8 cards
 
     bool parse_flag(const std::string& a, model::FlagArgs& args, program::CommonOptions& o, int& code) const override {
@@ -873,6 +883,9 @@ public:
             basalt::log::error("basalt qwen35", "--spec %d: 0 (off) to 16", o.spec);
             return 2;
         }
+        // a served routed-expert model on one card runs many requests at once with no --batch: its slots cost their
+        // recurrent state alone (the KV pool), so up to kRunningDefault run and the rest queue
+        if (moe_ && o.serve && o.batch == 0 && o.kv_pool && o.gpus.cards.size() < 2 && o.kv_resident == 0) o.batch = kRunningDefault;
         if (!o.spec_given) o.spec = has_drafter(o.model) ? default_spec() : 0;
         if (o.spec >= 2 && !has_drafter(o.model)) {
             basalt::log::warn("basalt qwen35", "--spec %d off: the pack has no drafter layer", o.spec);
@@ -882,6 +895,7 @@ public:
     }
 
 private:
+    static constexpr int kMaxRunning = 64, kRunningDefault = 32;
     // a routed-expert layer reads a different expert set for each row of a window, so its best window is shorter
     int default_spec() const { return moe_ ? 8 : 16; }
     static bool has_drafter(const std::string& path) {

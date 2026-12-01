@@ -18,6 +18,8 @@
 #include "basalt/kernels/elementwise.hpp"
 
 #include <algorithm>
+#include <chrono>
+#include <thread>
 #include <atomic>
 #include <initializer_list>
 #include <cstddef>
@@ -1198,11 +1200,22 @@ bool chunk_finish(Model& m, SessionState& st, int T, int64_t pos, std::string& e
 }
 
 bool forward_chunk(Model& m, SessionState& st, const int32_t* tokens, const float* rows, int T, int64_t pos,
-                   const int32_t* pos3, std::string& err) {
+                   const int32_t* pos3, std::string& err, bool paced) {
     if (m.split) return split_chunk(m, st, tokens, rows, T, pos, pos3, err);
     if (!m.ensure_chunk(err)) return false;
     chunk_start(m, st, tokens, rows, T, pos3);
-    chunk_layers(m, st, T, pos, 0, m.g.n_layers, m.o.drafter == Drafter::Block ? &m.w.dflash : nullptr);
+    const BlockDrafter* taps = m.o.drafter == Drafter::Block ? &m.w.dflash : nullptr;
+    if (!paced) {
+        chunk_layers(m, st, T, pos, 0, m.g.n_layers, taps);
+    } else {
+        constexpr int kSlice = 2;   // layers a slice launches
+        for (int l0 = 0, i = 0; l0 < m.g.n_layers; l0 += kSlice, ++i) {
+            if (i >= 2) cudaEventSynchronize(m.pace[i % 2]);   // the slice before the last has run
+            while (model::beside_yield().load(std::memory_order_acquire)) std::this_thread::sleep_for(std::chrono::microseconds(50));
+            chunk_layers(m, st, T, pos, l0, std::min(m.g.n_layers, l0 + kSlice), taps);
+            cudaEventRecord(m.pace[i % 2], st.stream);
+        }
+    }
     return chunk_finish(m, st, T, pos, err, pos3);
 }
 

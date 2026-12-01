@@ -54,18 +54,20 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
     }
     // with the KV pool the arena holds no cells: each cache reserves the whole context's range and maps it as it is used
     const bool pooled = m.o.kv_pool;
-    const uint64_t dev_bytes = session_bytes(g, pooled ? 0 : m.o.max_context, mtp, m.o.kv_format(), m.o.kv_resident, m.lb, m.le);
+    const bool alt = !pooled || m.sessions_made++ == 0;
+    const size_t C = (size_t) g.conv_channels(), HV = (size_t) g.gdn_v_heads;
+    st.gdn_floats = (size_t) g.gdn_state * HV * g.gdn_state + C * 3;
+    const size_t ng = (size_t) m.n_gdn;
+    const uint64_t dev_bytes = session_bytes(g, pooled ? 0 : m.o.max_context, mtp, m.o.kv_format(), m.o.kv_resident, m.lb, m.le) -
+                               (alt ? 0 : ng * st.gdn_floats * 4);
     if (!st.arena.reserve(dev_bytes + blockbytes)) {
         err = m.o.arch + ": out of device memory for a session of " + std::to_string((long long) m.o.max_context) +
               " cells (" + std::to_string((unsigned long long) (dev_bytes >> 20)) + " MiB); lower --max-context or --parallel";
         return false;
     }
-    const size_t C = (size_t) g.conv_channels(), HV = (size_t) g.gdn_v_heads;
-    st.gdn_floats = (size_t) g.gdn_state * HV * g.gdn_state + C * 3;
-    const size_t ng = (size_t) m.n_gdn;
     if (ng) {
         st.gdn = st.gdn_first = st.arena.take<float>(ng * st.gdn_floats);
-        st.gdn_alt = st.arena.take<float>(ng * st.gdn_floats);
+        st.gdn_alt = alt ? st.arena.take<float>(ng * st.gdn_floats) : nullptr;
         st.rec_qkv = st.arena.take<float>(ng * kWindow * C);
         st.rec_h = st.arena.take<float>(ng * kWindow * C);
         st.rec_gate = st.arena.take<float>(ng * kWindow * HV);
@@ -107,14 +109,8 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
     bool reserved = true;
     const auto cache = [&](uint64_t per_cell, uint64_t n_cells) -> void* {
         if (!pooled) return st.arena.take_bytes((size_t) (per_cell * n_cells));
-        auto a = std::make_unique<core::ElasticArray>();
-        if (!a->open(per_cell * (uint64_t) m.o.max_context, err, 1)) {
-            reserved = false;
-            return nullptr;
-        }
-        void* p = a->data();
-        st.elastic.push_back(std::move(a));
-        st.elastic_cell.push_back(per_cell);
+        void* p = st.pooled.add(per_cell, m.o.max_context, err);
+        if (!p) reserved = false;
         return p;
     };
     const uint64_t kv_row = (uint64_t) g.n_kv * g.head_dim;   // one cell's values
@@ -572,19 +568,20 @@ public:
         }
         // the chunks run on the model's prompt stream (the lowest priority: decode windows of other sessions may run beside
         // them), after whatever the session queued; the session's own stream waits for them
+        const cudaStream_t ps = m_.pre_stream;
         cudaEventRecord(m_.pre_in, st_.stream);
-        cudaStreamWaitEvent(m_.pre_stream, m_.pre_in, 0);
+        cudaStreamWaitEvent(ps, m_.pre_in, 0);
         struct OnPrompt {
             SessionState& st;
             Model& m;
-            cudaStream_t own;
+            cudaStream_t own, ps;
             ~OnPrompt() {
-                cudaEventRecord(m.pre_out, m.pre_stream);
+                cudaEventRecord(m.pre_out, ps);
                 cudaStreamWaitEvent(own, m.pre_out, 0);
                 st.stream = own;
             }
-        } on_prompt{st_, m_, st_.stream};
-        st_.stream = m_.pre_stream;
+        } on_prompt{st_, m_, st_.stream, ps};
+        st_.stream = ps;
         std::vector<int32_t> pos3;
         if (std::string e; !m_.ensure_chunk(e)) return fail(e);   // sets m_.chunk
         for (int at = 0; at < r.n_tokens;) {
@@ -595,7 +592,7 @@ public:
             pos3.resize((size_t) n * 3);
             for (int t = 0; t < n; ++t) pos3[(size_t) t * 3] = pos3[(size_t) t * 3 + 1] = pos3[(size_t) t * 3 + 2] = (int32_t) (p + t + st_.rope_delta);
             std::string err;
-            if (!forward_chunk(m_, st_, r.tokens + at, nullptr, n, p, pos3.data(), err)) return fail(err);
+            if (!forward_chunk(m_, st_, r.tokens + at, nullptr, n, p, pos3.data(), err, r.beside)) return fail(err);
             if (cudaStreamSynchronize(st_.stream) != cudaSuccess) return fail(m_.o.arch + ": " + cudaGetErrorString(cudaGetLastError()));
             at += n;
             if (r.progress) r.progress(at);
@@ -768,61 +765,29 @@ public:
         }
         return *s;
     }
-    // ---- the KV pool (model/adapter.hpp): the caches' first `positions` cells backed from the model's pool
+    // ---- the KV pool (model/adapter.hpp, core/pooled_kv.hpp): the caches' first `positions` cells backed from the model's pool
     Result kv_back(int64_t positions) override {
-        if (st_.elastic.empty()) return {};
-        positions = std::min<int64_t>(positions, m_.o.max_context);
-        if (positions <= st_.backed) return {};
+        if (st_.pooled.empty()) return {};
         const core::OnDevice on(m_.dev);
-        const std::lock_guard<std::mutex> lk(m_.kv_mu);
-        uint64_t grow = 0;
-        for (size_t i = 0; i < st_.elastic.size(); ++i) grow += st_.elastic[i]->growth((uint64_t) positions * st_.elastic_cell[i]);
-        if (!m_.kv_pool.take(grow))
-            return {Status::Refused, m_.o.arch + ": the KV pool has no room for " + std::to_string((long long) positions) +
-                                         " positions in this session (" + std::to_string(m_.kv_pool.free() >> 20) + " MiB free, " +
-                                         std::to_string(grow >> 20) + " MiB needed)"};
-        uint64_t got = 0;
+        bool refused = false;
         std::string err;
-        bool ok = true;
-        for (size_t i = 0; i < st_.elastic.size() && ok; ++i) {
-            core::ElasticArray& a = *st_.elastic[i];
-            const uint64_t before = a.backed();
-            ok = a.ensure((uint64_t) positions * st_.elastic_cell[i], 0, err);
-            got += a.backed() - before;
-        }
-        if (got < grow) m_.kv_pool.give(grow - got);
-        if (!ok) return {Status::Refused, m_.o.arch + ": the KV cells could not be mapped (" + err + ")"};
-        st_.backed = positions;
-        return {};
+        // new pages are cleared on the session's side stream (the greatest priority): not behind a prompt chunk read beside it
+        if (st_.pooled.back(std::min<int64_t>(positions, m_.o.max_context), m_.kv_pool, st_.side, refused, err)) return {};
+        return {refused ? Status::Refused : Status::Error, m_.o.arch + ": " + err};
     }
     void kv_trim(int64_t positions) override {
-        if (st_.elastic.empty() || positions >= st_.backed) return;
         const core::OnDevice on(m_.dev);
-        const std::lock_guard<std::mutex> lk(m_.kv_mu);
-        uint64_t freed = 0;
-        for (size_t i = 0; i < st_.elastic.size(); ++i) {
-            core::ElasticArray& a = *st_.elastic[i];
-            const uint64_t before = a.backed();
-            a.trim((uint64_t) std::max<int64_t>(positions, 0) * st_.elastic_cell[i]);
-            freed += before - a.backed();
-        }
-        m_.kv_pool.give(freed);
-        st_.backed = std::max<int64_t>(positions, 0);
-    }
-    uint64_t kv_backing() const {
-        uint64_t n = 0;
-        for (const auto& a : st_.elastic) n += a->backed();
-        return n;
+        st_.pooled.trim(positions, m_.kv_pool);
     }
     std::string kv_pool_line() const override {
-        if (st_.elastic.empty()) return {};
+        if (st_.pooled.empty()) return {};
         char line[200];
         std::snprintf(line, sizeof line, "KV pool %.0f of %.0f MiB free, this slot backs %lld positions (%.0f MiB)",
-                      (double) m_.kv_pool.free() / 1048576.0, (double) m_.kv_pool.budget() / 1048576.0, (long long) st_.backed,
-                      (double) kv_backing() / 1048576.0);
+                      (double) m_.kv_pool.pool.free() / 1048576.0, (double) m_.kv_pool.pool.budget() / 1048576.0,
+                      (long long) st_.pooled.backed(), (double) st_.pooled.backing() / 1048576.0);
         return line;
     }
-    int64_t kv_bytes() const override { return st_.elastic.empty() ? -1 : (int64_t) kv_backing(); }
+    int64_t kv_bytes() const override { return st_.pooled.empty() ? -1 : (int64_t) st_.pooled.backing(); }
 
     size_t cells_bytes(int64_t positions) const override {
         const size_t main = m_.o.kv_k8v5 ? q_row() + v_row()

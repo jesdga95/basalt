@@ -1,8 +1,7 @@
 // src/dense/internal.hpp - the dense stack's model, session state and forward passes (see basalt/dense/model.hpp).
 #pragma once
 
-#include "basalt/core/elastic_array.hpp"
-#include "basalt/core/kv_pool.hpp"
+#include "basalt/core/pooled_kv.hpp"
 #include "basalt/dense/model.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/model/batch_driver.hpp"
@@ -174,14 +173,16 @@ public:
     kernels::KvInt8 kv8;
     cudaStream_t stage_side = nullptr;
     cudaEvent_t stage_free = nullptr, stage_ready = nullptr;
-    core::KvPool kv_pool;                        // with Options::kv_pool: the bytes every session's cells are backed from
-    std::mutex kv_mu;                            // a prompt read's worker thread backs its cells beside the serving thread's
+    core::SharedKvPool kv_pool;                  // with Options::kv_pool: the bytes every session's cells are backed from
+    int sessions_made = 0;                       // with the KV pool only the first session keeps the one-row windows' second
+                                                 // GDN buffer (batch windows commit instead), so a slot costs less
     std::unique_ptr<prefill::mmq::Context> mmq;        // the decode windows' MMQ products
     std::unique_ptr<prefill::mmq::Context> mmq_chunk;  // the prompt chunks' (their stream-k scratch apart from the windows')
     // a prompt chunk runs on pre_stream, at the lowest priority: decode windows of other sessions (at the greatest) may run
     // beside it, and take the card first wherever both wait for it
     cudaStream_t pre_stream = nullptr;
     cudaEvent_t pre_in = nullptr, pre_out = nullptr;
+    cudaEvent_t pace[2] = {};                    // a paced chunk's last two slices of layers
     int lb = 0, le = 0;                          // the layers this card runs: [lb, le)
     int n_gdn = 0, n_attn = 0;                   // the GDN and attention layers among them
     std::vector<int> gdn_index, attn_index;      // per layer: its index among the card's GDN or attention layers (-1)
@@ -284,11 +285,8 @@ struct SessionState {
     // and the device a second card's state lives on
     std::unique_ptr<SessionState, PeerStateDeleter> peer;
     int dev = -1;
-    // with the KV pool: each per-position cache's reserved range (the kc/vc/kq/mtp pointers point into them), its bytes per
-    // cell, and the positions they back
-    std::vector<std::unique_ptr<core::ElasticArray>> elastic;
-    std::vector<uint64_t> elastic_cell;
-    int64_t backed = 0;
+    // with the KV pool: the per-position caches' reserved ranges (the kc/vc/kq/mtp pointers point into them)
+    core::PooledKv pooled;
 };
 
 /// One session's device state on the card of model `m` (its layers' cells and recurrent state; on the card that holds layer
@@ -324,8 +322,10 @@ void stage_batch(Model& m, const BatchSeg* segs, int S, const int32_t* tokens, c
 void batch_body(Model& m, const BatchSeg* segs, int S);
 bool forward_batch(Model& m, const BatchSeg* segs, int S, const int32_t* tokens, const int32_t* pos3, std::string& err);
 /// Runs a prompt chunk; rows are token embeddings, or `rows` (fp32 [T][n_embd]) when given.  `pos3` [T][3].
+/// `paced`: decode windows run beside it (PrefillRequest::beside): its layers go out a few at a time, at most two slices in
+/// flight, and none while model::beside_yield() is set.
 bool forward_chunk(Model& m, SessionState& st, const int32_t* tokens, const float* rows, int T, int64_t pos,
-                   const int32_t* pos3, std::string& err);
+                   const int32_t* pos3, std::string& err, bool paced = false);
 /// A prompt chunk in phases (forward_chunk runs them in turn).  chunk_start: the bounds (host [2], null: {0, T}) and
 /// positions, then the input rows into the BF16 residual (token embeddings, or `rows`; neither: the caller places it).
 void chunk_start(Model& m, SessionState& st, const int32_t* tokens, const float* rows, int T, const int32_t* pos3,

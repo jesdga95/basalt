@@ -390,6 +390,8 @@ Model::~Model() {
     if (pre_stream) cudaStreamDestroy(pre_stream);
     if (pre_in) cudaEventDestroy(pre_in);
     if (pre_out) cudaEventDestroy(pre_out);
+    for (cudaEvent_t e : pace)
+        if (e) cudaEventDestroy(e);
     if (gate_side) cudaStreamDestroy(gate_side);
     if (gate_fork) cudaEventDestroy(gate_fork);
     if (gate_join) cudaEventDestroy(gate_join);
@@ -564,6 +566,11 @@ bool Model::ready_products(std::string& err) {
         err = o.arch + ": creating the prompt stream failed";
         return false;
     }
+    for (cudaEvent_t& e : pace)
+        if (cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) {
+            err = o.arch + ": creating the prompt stream failed";
+            return false;
+        }
     std::vector<const Layer*> all;
     for (const Layer& L : w.layers) all.push_back(&L);
     if (o.drafter == Drafter::Mtp) all.push_back(&w.mtp.layer);
@@ -706,28 +713,45 @@ bool moe_scratch(const Model& m, Arena& arena, MoeScratch& ms, size_t R, bool gr
 }
 }  // namespace
 
+namespace {
+// with the KV pool: one position's cells across the session's caches, and the device memory the pool may take now (what is
+// left past the reserve, the prompt workspaces still to be placed, and a spare for what the engine allocates later: the
+// batch windows' graphs, the image encoder's per-request buffers)
+uint64_t pool_position_bytes(const Model& m) {
+    return (uint64_t) m.n_attn * cell_bytes(m.g, m.o.kv_format()) + (m.o.drafter == Drafter::Mtp ? cell_bytes(m.g, 0) : 0);
+}
+uint64_t pool_room(const Model& m, uint64_t reserve) {
+    size_t free_b = 0, total_b = 0;
+    core::gpu_mem_info(&free_b, &total_b);
+    const uint64_t spare = reserve + (m.o.vision ? (3ull << 29) : (1ull << 30)) + (m.chunk_ready ? 0 : chunk_bytes(m.g));
+    return free_b > spare ? free_b - spare : 0;
+}
+}  // namespace
+
+bool room_for_session(Model& m, uint64_t reserve) {
+    if (!m.o.kv_pool) return true;
+    const core::OnDevice on(m.dev);
+    const uint64_t own = session_bytes(m.g, 0, m.o.drafter == Drafter::Mtp, m.o.kv_format(), m.o.kv_resident, m.lb, m.le) -
+                         (m.sessions_made > 0 ? (uint64_t) m.n_gdn * ((uint64_t) m.g.gdn_state * m.g.gdn_v_heads * m.g.gdn_state +
+                                                                      (uint64_t) m.g.conv_channels() * 3) * 4 : 0);
+    return pool_room(m, reserve) >= own + pool_position_bytes(m) * (uint64_t) m.o.max_context;
+}
+
 bool size_kv_pool(Model& m, uint64_t reserve, std::string& err) {
     if (!m.o.kv_pool) return true;
     const core::OnDevice on(m.dev);
     if (!m.ensure_chunk(err)) return false;   // the prompt workspaces before the pool takes what is left
-    size_t free_b = 0, total_b = 0;
-    core::gpu_mem_info(&free_b, &total_b);
-    // what is left past the reserve, less a spare for what the engine allocates later (the batch windows' graphs, the image
-    // encoder's per-request buffers)
-    const uint64_t spare = reserve + (m.o.vision ? (3ull << 29) : (1ull << 30));
-    const uint64_t budget = free_b > spare ? free_b - spare : 0;
-    const uint64_t pos_bytes = (uint64_t) m.n_attn * cell_bytes(m.g, m.o.kv_format()) +
-                               (m.o.drafter == Drafter::Mtp ? cell_bytes(m.g, 0) : 0);
+    const uint64_t budget = pool_room(m, reserve);
+    const uint64_t pos_bytes = pool_position_bytes(m);
     const uint64_t full = pos_bytes * (uint64_t) m.o.max_context;
     if (budget < full) {
         err = m.o.arch + ": the KV pool's " + std::to_string(budget >> 20) + " MiB do not hold one conversation of the whole context (" +
               std::to_string(full >> 20) + " MiB); lower --max-context or --max-running";
         return false;
     }
-    m.kv_pool.set_budget(budget);
-    basalt::log::info("basalt dense", "KV pool: %.2f GiB for every session's cells, %lld positions in all (%.1f KiB each); %d sessions",
-                      (double) budget / 1073741824.0, (long long) (budget / std::max<uint64_t>(pos_bytes, 1)), (double) pos_bytes / 1024.0,
-                      m.o.sessions);
+    m.kv_pool.pool.set_budget(budget);
+    basalt::log::info("basalt dense", "KV pool: %.2f GiB for every session's cells, %lld positions in all (%.1f KiB each)",
+                      (double) budget / 1073741824.0, (long long) (budget / std::max<uint64_t>(pos_bytes, 1)), (double) pos_bytes / 1024.0);
     return true;
 }
 
