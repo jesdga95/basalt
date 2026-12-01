@@ -71,10 +71,12 @@ machine; frames decode on the GPU with NVDEC ([video](../running.md#video)).
 ## Chat, thinking and tools
 
 - **Template and calls:** the checkpoint's template (`serve/chat_template.jinja` shape) with
-  `<tool_call><function=NAME><parameter=K>V</parameter></function></tool_call>` calls, several per turn.
-- **A call inside the thinking:** the model may write the call before its own `</think>`. The call ends the thinking and is a
-  call, as Qwen's own parsers read one anywhere in the turn, so the turn is never continued to close the thinking for it. A
-  call written inside a code fence or an inline span stays thinking text.
+  `<tool_call><function=NAME><parameter=K>V</parameter></function></tool_call>` calls, several per turn. A
+  `<tool_call>` with no `<function=` behind it is text, in the answer as in the thinking.
+- **A call inside the thinking:** the model may write the call before its own `</think>`. A call there ends the thinking
+  and is a call, as Qwen's own parsers take one: at the start of a line, outside code. A tag the thinking mentions in a
+  sentence, on a line with no name behind it, or inside a code fence or an inline span stays thinking text, so a turn
+  that reads or quotes call markup keeps its thinking.
 - **Replayed thinking:** an earlier turn's thinking goes back into the prompt with its tags as text, so a call written there is
   never a marker.
 
