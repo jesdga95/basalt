@@ -138,6 +138,7 @@ Result check_mixed(ModelSession* const* ss, int n, const std::vector<int32_t>& p
                 p.pos = at;
                 p.total_tokens = (int) ((int64_t) lp.size() - 1 - at);
                 p.more = end < (int64_t) lp.size() - 1;
+                p.beside = beside != nullptr;
                 res = s->prefill_chunk(p);
                 at = end;
             }

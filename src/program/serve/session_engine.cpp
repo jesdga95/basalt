@@ -9,6 +9,7 @@
 #include "basalt/core/device.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/progress.hpp"
+#include "basalt/model/batch_driver.hpp"
 #include "basalt/program/community_row.hpp"
 #include "basalt/program/conv_cache.hpp"
 #include "basalt/program/probe_rates.hpp"
@@ -130,8 +131,12 @@ public:
         return 0;
     }
     void print_info() override {
+        // continuous: the slots are state slots over a KV pool; every request runs in a slot, a lone one too (its window is
+        // the solo window), so no request moves between the solo session and a slot
+        const bool continuous = o.batch > 0 && !sessions_[0]->kv_pool_line().empty();
         const std::string slots = o.batch > 0 ? " batch_slots=" + std::to_string(o.batch) + " slot_cache=" +
-                                                    std::to_string(o.prompt_cache > 0 ? 1 : 0) + " slot0_solo=1 solo_any_slot=1"
+                                                    std::to_string(o.prompt_cache > 0 ? 1 : 0) + " slot0_solo=1 solo_any_slot=1" +
+                                                    (continuous ? " continuous=1" : "")
                                               : std::string();
         std::printf("INFO logit_bias=%lld context=%lld spec=%d mtp_max=0 lookup=0%s engine=" BASALT_VERSION "\n",
                     (long long) n_vocab, (long long) o.max_context, o.spec, slots.c_str());
@@ -142,6 +147,11 @@ public:
         return prompt_window_queue(in_lines, bs);
     }
     bool next_batch_window() override;
+    bool swap_out(int b);
+    bool swap_in(int b);
+    void sched_note();
+    int sched_running_ = -1, sched_swapped_ = -1;
+    int64_t preempted_total_ = 0;
     bool slot_ready(int b) override { return (size_t) b >= pool_ready_.size() || pool_ready_[(size_t) b]; }
     basalt::model::ModelSession& slot_session(int b) override { return *sessions_[(size_t) b]; }
     void probe_command(const std::string& line, std::string& e) override {
@@ -1036,21 +1046,95 @@ Flow SessionRuntime::run_request() {
     return request.execute();
 }
 
-// Every active slot's next window backed from the KV pool, the longest running first; a slot the pool cannot back sits out
-// the round. When none can run, the newest such request ends (finish `room`): its conversation stays cached, so the
-// next round's room comes from it.
+// Slot `b` preempted: its cells to RAM and its pool pages back (swap preemption); false when they could not be saved.
+bool SessionRuntime::swap_out(int b) {
+    BSlot& sl = bs[(size_t) b];
+    basalt::model::ModelSession& s = *sessions_[(size_t) b];
+    if (const basalt::model::Result r = s.save_cells(sl.swap, sl.p); !r.ok()) {
+        basalt::log::warn("basalt serve", "KV pool: slot %d could not be preempted (%s)", b, r.message.c_str());
+        sl.swap.clear();
+        return false;
+    }
+    s.kv_trim(0);
+    sl.swapped = true;
+    ++preempted_total_;
+    basalt::log::info("basalt serve", "KV pool: slot %d preempted at %lld positions, its cells in RAM (%s)", b, (long long) sl.p,
+                      s.kv_pool_line().c_str());
+    return true;
+}
+// A preempted slot back on the card when the pool backs its cells and its next window; false while it cannot.
+bool SessionRuntime::swap_in(int b) {
+    BSlot& sl = bs[(size_t) b];
+    basalt::model::ModelSession& s = *sessions_[(size_t) b];
+    const int64_t want = std::min<int64_t>(sl.p + s.max_window(), o.max_context);
+    // idle conversations leave VRAM for it first (pool_back), as for any running slot
+    if (pool_back(b, want, true).status == basalt::model::Status::Refused) return false;
+    if (const basalt::model::Result r = s.restore_cells(sl.swap, sl.p); !r.ok()) {
+        basalt::log::warn("basalt serve", "KV pool: slot %d could not resume (%s)", b, r.message.c_str());
+        return false;
+    }
+    sl.swap.clear();
+    sl.swapped = false;
+    basalt::log::info("basalt serve", "KV pool: slot %d resumes at %lld positions (%s)", b, (long long) sl.p, s.kv_pool_line().c_str());
+    return true;
+}
+void SessionRuntime::sched_note() {
+    int running = 0, swapped = 0;
+    std::string which;
+    for (size_t b = 0; b < bs.size(); ++b) {
+        const BSlot& sl = bs[b];
+        running += sl.active && !sl.swapped;
+        if (sl.active && sl.swapped) {
+            ++swapped;
+            which += (which.empty() ? "" : ",") + std::to_string(b);
+        }
+    }
+    if (running == sched_running_ && swapped == sched_swapped_) return;
+    sched_running_ = running;
+    sched_swapped_ = swapped;
+    std::printf("INFO running=%d preempted=%d preemptions=%lld preempted_slots=%s\n", running, swapped, (long long) preempted_total_,
+                which.empty() ? "-" : which.c_str());
+    std::fflush(stdout);
+}
+
+// Every active slot's next window backed from the KV pool, the longest running first. Preempted slots resume first, oldest
+// first, as the pool has room. A slot the pool cannot back preempts the newest running slot (its cells to RAM) and asks
+// again; when nothing newer is left to preempt it sits out the round. When none can run, the newest such request ends
+// (finish `room`): its conversation stays cached, so the next round's room comes from it.
 bool SessionRuntime::next_batch_window() {
     std::vector<int> order;
     for (int b = 0; b < (int) bs.size(); ++b)
         if (bs[(size_t) b].active) order.push_back(b);
     std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return bs[(size_t) a].t0 < bs[(size_t) b].t0; });
+    for (const int b : order) {   // preempted slots resume oldest first; a younger one waits behind an older one
+        BSlot& sl = bs[(size_t) b];
+        if (!sl.swapped) continue;
+        if (sl.stop) {   // a stopped request ends without coming back
+            sl.swap.clear();
+            sl.swapped = false;
+            end_slot(b, "cancel");
+            continue;
+        }
+        if (!swap_in(b)) break;
+    }
     std::vector<uint8_t> was = std::move(pool_ready_);
     pool_ready_.assign(bs.size(), 1);
     int ready = 0, newest = -1;
     for (const int b : order) {
         const BSlot& sl = bs[(size_t) b];
+        if (!sl.active) continue;
+        if (sl.swapped) {
+            pool_ready_[(size_t) b] = 0;
+            continue;
+        }
         const int64_t want = std::min<int64_t>(sl.p + sessions_[(size_t) b]->max_window(), o.max_context);
-        const basalt::model::Result r = pool_back(b, want, true);
+        basalt::model::Result r = pool_back(b, want, true);
+        // swap preemption: the newest running slot (younger than this one) gives its pages back, until this one fits
+        for (auto it = order.rbegin(); r.status == basalt::model::Status::Refused && it != order.rend() && *it != b; ++it) {
+            const BSlot& y = bs[(size_t) *it];
+            if (!y.active || y.swapped || !swap_out(*it)) continue;
+            r = pool_back(b, want, true);
+        }
         const bool waited = (size_t) b < was.size() && !was[(size_t) b];
         if (r.ok()) {
             if (waited) basalt::log::info("basalt serve", "KV pool: slot %d goes on at %lld positions", b, (long long) sl.p);
@@ -1076,9 +1160,12 @@ bool SessionRuntime::next_batch_window() {
         end_slot(newest, "room");
         pool_ready_[(size_t) newest] = 1;
         std::fflush(stdout);
+        sched_note();
         return true;
     }
-    return batch_round();
+    const bool ok = batch_round();
+    sched_note();
+    return ok;
 }
 
 // A request's prompt and first window backed from the KV pool before anything moves for it. A batch admission the pool
@@ -1320,12 +1407,17 @@ basalt::model::Result SessionRequest::read_beside(basalt::model::PrefillRequest&
     req.progress = [&reached, base](int k) { reached.store(base + k); };
     req.live = nullptr;
     req.stop = nullptr;
+    req.beside = true;
     std::atomic<bool> done{false};
     basalt::model::Result res;
     std::thread worker([&] {   // (a session makes its own card current for a prompt read, on any thread)
         res = ses.prefill_chunk(req);
         done.store(true, std::memory_order_release);
     });
+    basalt::model::batch_capture_held().store(true);
+    struct Release {
+        ~Release() { basalt::model::batch_capture_held().store(false); }
+    } release;
     while (!done.load(std::memory_order_acquire)) {
         if (!failed && rt_.batch_running() && rt_.prompt_window_ready()) {
             if (!rt_.next_batch_window()) failed = true;

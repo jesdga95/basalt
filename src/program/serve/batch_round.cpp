@@ -5,6 +5,7 @@
 #include "logprobs.hpp"
 #include "state.hpp"
 
+#include "basalt/model/batch_driver.hpp"
 #include "basalt/protocol.hpp"
 
 #include <iterator>
@@ -399,6 +400,11 @@ bool Runtime::batch_round() {
             }
         }
         if (const basalt::model::Result r = ss[0]->decode_kept(ss.data(), kept.data(), (int) ss.size()); !r.ok()) return failed(r.message);
+        // the drafts and their reads are many short launches: a prompt chunk reading beside holds its next layers meanwhile
+        basalt::model::beside_yield().store(true, std::memory_order_release);
+        struct Resume {
+            ~Resume() { basalt::model::beside_yield().store(false, std::memory_order_release); }
+        } resume;
         if (!ds.empty()) {
             const basalt::model::Result r = ds[0]->draft_batch(ds.data(), anchors.data(), dpos.data(), dn.data(), (int) ds.size());
             if (!r.ok() && r.status != basalt::model::Status::NotImplemented) return failed(r.message);
@@ -407,6 +413,7 @@ bool Runtime::batch_round() {
         stats_lookups_end();
         for (const size_t i : group)
             if (!slot_window_end(act[i], wins[i])) return false;
+        basalt::model::beside_yield().store(false, std::memory_order_release);
     }
     return true;
 }

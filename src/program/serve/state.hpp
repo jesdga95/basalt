@@ -355,6 +355,10 @@ public:
         // rows, then the turn checkpoint at the prompt's last token when `pend_check`
         std::vector<int32_t> pend;
         bool pend_check = false;
+        // preempted: the KV pool ran short, so the slot's cells went to RAM (`swap`, its `p` cells) and its pool pages back;
+        // its recurrent state stays in its session. It resumes, oldest first, once the pool backs its cells again.
+        bool swapped = false;
+        std::vector<basalt::core::ConversationKv> swap;
     };
     std::vector<BSlot> bs{};
     // ---- --batch: the slots' rounds (batch_round.cpp), the same for every model
