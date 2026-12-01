@@ -1517,7 +1517,7 @@ class ProcessEngine:
                                     cur_meets = meets()
                                     slot = self.pick_slot(cur_meets, size(), session)
                                     if (ticket is not None and slot is not None
-                                            and self.admission.may_go(ticket, self._resumes(slot, cur_meets, size()))):
+                                            and self.admission.may_go(ticket)):
                                         self.slot_busy[slot] = True
                                         self.claim_slot(slot, session)
                                         slot_gen = self.gen
@@ -1787,11 +1787,6 @@ class ProcessEngine:
             return
         self._hold(slot, run_size + len(gen) - 1 if gen else 0)
         self.slot_used[slot] = time.time()
-
-    @staticmethod
-    def _resumes(slot: int, meet: list[int], size: int) -> bool:
-        """Whether `slot` holds the start of a prompt of `size` tokens (`meet`: what each slot covers of it)."""
-        return 0 < meet[slot] < size
 
     def _hold_prompt(self, ids, embeddings):
         """Hand the engine the prompt once: its text to tokenize, or its ids (a picture's request, a continued one).

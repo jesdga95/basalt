@@ -314,12 +314,11 @@ class Admission(unittest.TestCase):
         q.leave(a)
         self.assertTrue(q.may_go(b))
 
-    def test_overtaking_is_bounded(self):
-        q = AdmissionQueue(overtake_max=2)
+    def test_no_overtaking(self):
+        q = AdmissionQueue()
         head = q.join()
         rest = [q.join() for _ in range(3)]
-        self.assertEqual([q.may_go(w, hit=True) for w in rest], [True, True, False])
-        self.assertFalse(q.may_go(rest[0]))             # without a hit it still waits its turn
+        self.assertEqual([q.may_go(w) for w in rest], [False, False, False])
         self.assertTrue(q.may_go(head))
 
 
