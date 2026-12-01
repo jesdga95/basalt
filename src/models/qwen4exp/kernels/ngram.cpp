@@ -5,6 +5,7 @@
 #include "basalt/core/load_progress.hpp"
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/artifact/dequant.hpp"
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/ngram/ple_reader.hpp"
 #include "basalt/platform/mapped_file.hpp"
@@ -15,6 +16,7 @@
 #include <cstdio>
 #include <cstring>
 #include <atomic>
+#include <bit>
 #include <mutex>
 #include <vector>
 #include <stdexcept>
@@ -103,13 +105,11 @@ void iq4nl_dequant_row(const uint8_t* row, float* out160) {
 }
 
 namespace {
-// The mul1 codebook by byte sum (0 .. 1020): fp16(fma(1024 + S, k_inv, k_bias)) as float.
+// The mul1 codebook by byte sum (0 .. 1020), the one the CPU EXL3 kernels use.
 struct Mul1BySum {
     float v[1021];
     Mul1BySum() {
-        const double k_inv = (double) f32_from_f16(0x1eee), k_bias = (double) f32_from_f16(0xc931);
-        // the product and the sum are exact in double, so the conversions round once, as the fma does
-        for (int s = 0; s <= 1020; ++s) v[s] = f32_from_f16(f16_from_f32((float) ((double) (1024 + s) * k_inv + k_bias)));
+        for (int s = 0; s <= 1020; ++s) v[s] = cpu::exl3_mul1_of_sum(s);
     }
 };
 }  // namespace
@@ -118,7 +118,8 @@ void exl3_ring_dequant_row(const uint8_t* row, int k, const float* bias160, floa
     static const Mul1BySum cb;
     uint16_t w[1 + PLE_HEAD_DIM * 8 / 16];
     const int words = PLE_HEAD_DIM * k / 16;
-    std::memcpy(w, row, (size_t) 2 * (1 + words));   // x86 is little-endian
+    static_assert(std::endian::native == std::endian::little, "the row's uint16 words are little-endian");
+    std::memcpy(w, row, (size_t) 2 * (1 + words));
     const float scale = f32_from_f16(w[0]);
     const uint16_t* st = w + 1;
     const uint32_t mask = (1u << k) - 1;
@@ -131,8 +132,7 @@ void exl3_ring_dequant_row(const uint8_t* row, int k, const float* bias160, floa
     for (int i = PLE_HEAD_DIM - (15 + k) / k; i < PLE_HEAD_DIM; ++i) state = (state << k) | symbol(i);
     for (int i = 0; i < PLE_HEAD_DIM; ++i) {
         state = ((state << k) | symbol(i)) & 0xffffu;
-        const uint32_t x = state * 0x83DCD12Du;
-        const float v = cb.v[(x & 0xff) + ((x >> 8) & 0xff) + ((x >> 16) & 0xff) + (x >> 24)] * scale;
+        const float v = cb.v[cpu::exl3_bytesum(state)] * scale;
         out160[i] = bias160 != nullptr ? v + bias160[i] : v;
     }
 }

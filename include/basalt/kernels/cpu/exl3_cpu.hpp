@@ -60,7 +60,9 @@ inline int exl3_bytesum(uint32_t state) noexcept {
     const uint32_t x = state * kExl3Mul1;
     return (int) ((x & 0xff) + ((x >> 8) & 0xff) + ((x >> 16) & 0xff) + (x >> 24));
 }
-/// The fp16 weight of a state, as ExLlamaV3 computes it.
+/// The fp16 weight of a state whose bytesum is `sum` (0 .. 1020), as ExLlamaV3 computes it.
+float exl3_mul1_of_sum(int sum) noexcept;
+/// The fp16 weight of a state.
 float exl3_mul1_value(uint32_t state) noexcept;
 /// The reference: an output-major trellis decoded to its inner matrix, out[r * n_in + k] (row r = output).
 void exl3_dequant_inner(int type, const uint8_t* w, int n_in, int n_out, float* out);
