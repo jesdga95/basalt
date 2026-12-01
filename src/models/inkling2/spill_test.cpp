@@ -151,6 +151,14 @@ int main() {
     for (int64_t cap : {(int64_t) L * E, (int64_t) L * E + 100})
         expect(plan_spill(L, E, stride, gran, rank, 0, cap, q, err) && !q.any() && q.device == q.full,
                "a cap at or above every expert, nothing needed: none leave");
+    {   // the refusal's shortfall in whole MiB, rounded up: 1000 bytes short is 1 MiB, not 0
+        SpillPlan all;
+        expect(plan_spill(L, E, stride, gran, rank, 0, 0, all, err), "every expert in RAM");
+        const uint64_t most = all.full - all.device;   // what every expert in RAM frees
+        expect(!plan_spill(L, E, stride, gran, rank, most + 1000, -1, q, err) &&
+                   err.find(" 1 MiB short") != std::string::npos,
+               "a shortfall under one MiB reads 1 MiB");
+    }
     // the staging plan against a slot-by-slot model, over random copies and routing: every slot a chunk reads holds its
     // expert, every slot the products can read into (after a read or kept one) is staged or guarded, adjacent RAM slots go
     // in one copy, and a slot neither read nor reachable is left alone

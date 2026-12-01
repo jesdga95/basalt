@@ -73,8 +73,9 @@ bool plan_spill(int n_layers, int n_expert, const std::vector<uint64_t>& stride,
         }
     }
     if (!met) {
-        err = "spill plan: even with every expert in RAM the card is " +
-              std::to_string((out.device + need - std::min(out.full, out.device + need)) >> 20) + " MiB short";
+        // whole MiB, rounded up: a shortfall under one MiB is still one
+        const uint64_t short_b = out.device + need - std::min(out.full, out.device + need);
+        err = "spill plan: even with every expert in RAM the card is " + std::to_string((short_b + (1u << 20) - 1) >> 20) + " MiB short";
         return false;
     }
     out.ram.assign(std::make_reverse_iterator(order.begin() + out.spilled), order.rend());
