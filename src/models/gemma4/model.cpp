@@ -477,7 +477,7 @@ model::Result Gemma4Model::attach(const model::LoadRequest& req, std::vector<std
     for (int i = 0; i < std::max(req.sessions, 1); ++i) {
         // with the KV pool a slot costs only its own small buffers idle: slots past the first are made while the pool keeps
         // one conversation of the whole context (running slots share it; a long conversation preempts the newest)
-        if (i > 0 && pooled_ && pool_room() < least_ + position_bytes() * (uint64_t) ctx_ + kSessionOwn) {
+        if (i > 0 && pooled_ && pool_room() < least_ + position_bytes() * (uint64_t) ctx_ + rings_bytes() + kSessionOwn) {
             basalt::log::info("basalt gemma4", "%d slots of %d: the next would leave the KV pool short of one conversation of the "
                               "whole context", i, req.sessions);
             break;
@@ -490,12 +490,12 @@ model::Result Gemma4Model::attach(const model::LoadRequest& req, std::vector<std
     for (auto& s : sessions)
         if (model::Result r = s->prepare(); !r.ok()) return r;
     if (pooled_) {
-        const uint64_t budget = pool_room(), full = least_ + position_bytes() * (uint64_t) ctx_;
+        const uint64_t budget = pool_room(), full = least_ + position_bytes() * (uint64_t) ctx_ + rings_bytes();
         if (budget < full)
             return {model::Status::Error, "gemma4: the KV pool's " + std::to_string(budget >> 20) + " MiB do not hold one conversation of " +
                                               "the whole context (" + std::to_string(full >> 20) + " MiB); lower --max-context"};
         kv_pool_.pool.set_budget(budget);
-        basalt::log::info("basalt gemma4", "KV pool: %.2f GiB for the running slots' rings, logits (%.0f MiB each at least) and cells, "
+        basalt::log::info("basalt gemma4", "KV pool: %.2f GiB for the running slots' logits (%.0f MiB each at least), rings and cells, "
                           "%lld positions in all (%.1f KiB each)", (double) budget / (double) kGiB, (double) least_ / (double) kMiB,
                           (long long) (budget / std::max<uint64_t>(position_bytes(), 1)), (double) position_bytes() / 1024.0);
     }
@@ -509,6 +509,17 @@ uint64_t Gemma4Model::position_bytes() const {
         if (!g.swa[(size_t) l]) {
             const LayerShape s = g.shape(l);
             n += (uint64_t) s.n_kv * s.hd * kv_elem_bytes(kv_) * (s.one ? 1 : 2);
+        }
+    return n;
+}
+
+uint64_t Gemma4Model::rings_bytes() const {
+    const Geometry& g = pack_.geo;
+    uint64_t n = 0;
+    for (int l = 0; l < g.n_layers; ++l)
+        if (g.swa[(size_t) l]) {
+            const LayerShape s = g.shape(l);
+            n += ((uint64_t) s.window + kChunk) * s.n_kv * s.hd * kv_elem_bytes(kv_) * (s.one ? 1 : 2);
         }
     return n;
 }

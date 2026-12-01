@@ -282,7 +282,7 @@ void PromptPath::layers(int rows, int64_t pos0, bool span, const std::vector<Seg
         if (s.one) {   // its keys rotated once into fp16, read in place with the values
             const bool f8 = m.kv_type() == KvType::F8;
             derive_keys(a.kv, w.k_norm, w.rope, s, m.kv_type(), pos0 + rows, k16_, f8 ? v16_ : nullptr, st);
-            a.kv = {k16_, f8 ? v16_ : a.kv.k, a.kv.cap};
+            a.kv = {k16_, f8 ? v16_ : a.kv.k, a.kv.cap, 0, f8 ? 0 : a.kv.cs};
             a.sh.one = false;
             a.kv_type = KvType::F16;
         }

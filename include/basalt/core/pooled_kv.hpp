@@ -23,17 +23,22 @@ struct SharedKvPool {
     std::mutex mu;
 };
 
+/// Bytes [at, at + n) of a cache's cells laid end to end (`row` bytes a cell) between host memory and the card, where cell c
+/// lives at dev + c * cs (cs 0: end to end there too). Synchronous.
+bool cells_copy(uint8_t* host, uint8_t* dev, size_t at, size_t n, size_t row, int64_t cs, bool to_host);
+
 class PooledKv {
 public:
     /// A cache of `per_cell` bytes a position over `cells` positions, reserved on the current device and backed on demand;
     /// its fixed address (null with `err` when the range cannot be reserved).
     void* add(uint64_t per_cell, int64_t cells, std::string& err);
     /// Caches of `per_cell[i]` bytes a position over `cells` positions in one range, a position's cells side by side (each
-    /// at a 16-byte offset): cache i's cell p at at[i] + p * stride(). The range maps whole allocation granules as the
-    /// conversation grows, so a sequence's cells cost one granule of every position_bytes() x granule positions, not a
-    /// granule of every cache. False with `err` when the range cannot be reserved.
-    bool add_cells(const std::vector<uint64_t>& per_cell, int64_t cells, std::vector<void*>& at, std::string& err);
-    /// The bytes from one position's cells to the next in add_cells' range (0: none).
+    /// at a 16-byte offset): cache i's cell p at at[i] + p * stride. The range maps whole allocation granules as the
+    /// conversation grows, so a sequence's cells cost one granule of every stride x granule positions, not a granule of
+    /// every cache. A range of fewer cells than the context (a sliding window's ring, cell p % cells) maps at most its
+    /// cells. Returns the stride, 0 with `err` when the range cannot be reserved.
+    int64_t add_cells(const std::vector<uint64_t>& per_cell, int64_t cells, std::vector<void*>& at, std::string& err);
+    /// The stride of the first add_cells range (0: none).
     int64_t stride() const { return stride_; }
     /// A region of `bytes` (a session's recurrent state and window buffers) backed whole while any position is: by the
     /// first back(), given back by trim(0). Its fixed address (null with `err`).

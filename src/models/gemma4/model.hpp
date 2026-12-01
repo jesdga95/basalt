@@ -123,6 +123,8 @@ public:
     void set_least(uint64_t bytes) { least_ = bytes; }
     /// The full layers' bytes of one position.
     uint64_t position_bytes() const;
+    /// One conversation's window rings, whole (the KV pool maps them as far as the conversation reaches).
+    uint64_t rings_bytes() const;
 
 private:
     bool mxfp8_experts_ = false;

@@ -183,19 +183,36 @@ public:
         bool ok = true;
         caches_.assign((size_t) g_.n_layers, SegKv{});
         const int eb = kv_elem_bytes(m_.kv_type());
-        // with the KV pool a full layer's cells come from it as the conversation grows, and the rings and the logits are
-        // one fixed region of it, mapped while the session holds a conversation
+        // with the KV pool the caches come from it as the conversation grows: the full layers' cells side by side in one
+        // range of the context, the window layers' rings side by side in one range of the ring (mapped as far as the
+        // conversation reaches, like vLLM's sliding-window blocks); the logits are a fixed region, mapped while the session
+        // holds a conversation
         const bool pooled = m_.pooled();
         const size_t logit_bytes = (size_t) kRows * g_.n_vocab * 4, tap_bytes = m_.drafter() ? (size_t) kRows * g_.n_embd * 4 : 0;
         uint8_t* fixed = nullptr;
+        std::vector<void*> full_at, ring_at;
+        int64_t full_cs = 0, ring_cs = 0, ring_cap = 0;
+        size_t full_next = 0, ring_next = 0;
         if (pooled) {
-            size_t total = logit_bytes + tap_bytes;
+            fixed = (uint8_t*) pooled_.add_fixed(logit_bytes + tap_bytes + 1024, err);
+            if (!fixed) return false;
+            std::vector<uint64_t> full, ring;
             for (int l = 0; l < g_.n_layers; ++l) {
                 const LayerShape s = g_.shape(l);
-                if (s.window > 0) total += (s.one ? 1 : 2) * ((((size_t) s.window + kChunk) * s.n_kv * s.hd * eb + 255) & ~(size_t) 255);
+                const uint64_t cell = (uint64_t) s.n_kv * s.hd * eb;
+                std::vector<uint64_t>& to = s.window > 0 ? ring : full;
+                to.push_back(cell);
+                if (!s.one) to.push_back(cell);
+                if (s.window > 0) {
+                    if (ring_cap != 0 && ring_cap != (int64_t) s.window + kChunk) {
+                        err = "gemma4: window layers of different windows";
+                        return false;
+                    }
+                    ring_cap = (int64_t) s.window + kChunk;
+                }
             }
-            fixed = (uint8_t*) pooled_.add_fixed(total, err);
-            if (!fixed) return false;
+            if (!full.empty() && (full_cs = pooled_.add_cells(full, m_.context(), full_at, err)) == 0) return false;
+            if (!ring.empty() && (ring_cs = pooled_.add_cells(ring, ring_cap, ring_at, err)) == 0) return false;
         }
         const auto carve = [&](size_t bytes) {
             void* p = fixed;
@@ -211,12 +228,13 @@ public:
                 c.k = alloc(bytes, ok);
                 if (!s.one) c.v = alloc(bytes, ok);
             } else if (s.window > 0) {
-                c.k = carve(bytes);
-                if (!s.one) c.v = carve(bytes);
+                c.k = ring_at[ring_next++];
+                if (!s.one) c.v = ring_at[ring_next++];
+                c.cs = c.vcs = ring_cs;
             } else {
-                c.k = pooled_.add(cell, c.cap, err);
-                if (!s.one) c.v = pooled_.add(cell, c.cap, err);
-                if (!c.k || (!s.one && !c.v)) return false;
+                c.k = full_at[full_next++];
+                if (!s.one) c.v = full_at[full_next++];
+                c.cs = c.vcs = full_cs;
             }
         }
         logits_ = (float*) (pooled ? carve(logit_bytes) : alloc(logit_bytes, ok));
@@ -580,7 +598,11 @@ public:
     size_t running_bytes() const override {
         size_t n = 0;
         for (int l = 0; l < g_.n_layers; ++l)
-            if (g_.swa[(size_t) l]) n += 2 * (size_t) g_.shape(l).window * cell_bytes(l);
+            if (g_.swa[(size_t) l]) {
+                const SegKv c = (size_t) l < caches_.size() ? caches_[(size_t) l] : SegKv{};
+                if (c.cs != 0) return (size_t) g_.shape(l).window * (size_t) c.cs;   // every ring in one range (running_state)
+                n += 2 * (size_t) g_.shape(l).window * cell_bytes(l);
+            }
         return n;
     }
     model::Result running_state(int64_t pos, bool save, core::RunningState& st) override {
@@ -588,12 +610,28 @@ public:
         if (save && (int64_t) hist_.size() - pos > kChunk)
             return {model::Status::Error, "gemma4: the rings have moved on more than " + std::to_string(kChunk) + " positions past the checkpoint"};
         if (save && pos > (int64_t) hist_.size()) return {model::Status::Error, "gemma4: a checkpoint past the session's position"};
+        bool rings_done = false;
         for (int l = 0; l < g_.n_layers; ++l)
             if (g_.swa[(size_t) l]) {
                 // cells pos - window .. pos - 1 in ring order: a run to the ring's end, then its start (two pieces at every
                 // position; the second is empty when the run does not wrap). Before the window fills, the cells of the
-                // negative positions are ones a later row writes before it reads them.
+                // negative positions are ones a later row writes before it reads them. Rings side by side in one range (the
+                // KV pool): the same two runs hold every window layer's cells.
                 const SegKv& c = caches_[(size_t) l];
+                if (c.cs != 0) {
+                    if (rings_done) continue;
+                    rings_done = true;
+                    uint8_t* base = static_cast<uint8_t*>(c.k);   // the range's first cache
+                    if (pos < g_.shape(l).window) {   // (the ring maps only the positions held: cells 0 .. pos - 1)
+                        st.regions.push_back({base, (size_t) pos * c.cs});
+                        continue;
+                    }
+                    const int64_t w = g_.shape(l).window, first = ((pos - w) % c.cap + c.cap) % c.cap;
+                    const int64_t run = std::min(w, c.cap - first);
+                    st.regions.push_back({base + (size_t) first * c.cs, (size_t) run * c.cs});
+                    st.regions.push_back({base, (size_t) (w - run) * c.cs});
+                    continue;
+                }
                 const int64_t w = g_.shape(l).window, first = ((pos - w) % c.cap + c.cap) % c.cap;
                 const int64_t run = std::min(w, c.cap - first);
                 const size_t cb = cell_bytes(l);
@@ -639,9 +677,11 @@ public:
             k.cells = positions;
             k.heads = s.n_kv;
             k.head_dim = s.hd;
-            const auto down = [](const void* dev, core::ConversationBuffer& to) {
+            const int64_t cs = caches_[(size_t) l].cs;
+            const size_t row = cell_bytes(l);
+            const auto down = [&](const void* dev, core::ConversationBuffer& to) {
                 return to.visit(0, to.size(), [&](uint8_t* p, size_t n, size_t at) {
-                    return core::device_copy(p, (const uint8_t*) dev + at, n, cudaMemcpyDeviceToHost) == cudaSuccess;
+                    return core::cells_copy(p, (uint8_t*) dev, at, n, row, cs, true);
                 });
             };
             k.k.resize_for_overwrite(run);
@@ -664,9 +704,11 @@ public:
             if (i >= kv.size() || kv[i].format != cell_format() || kv[i].cells != positions || kv[i].heads != s.n_kv ||
                 kv[i].head_dim != s.hd || kv[i].k.size() < run || (!s.one && kv[i].v.size() < run))
                 return {model::Status::Error, "gemma4: a parked conversation has other caches"};
+            const int64_t cs = caches_[(size_t) l].cs;
+            const size_t row = cell_bytes(l);
             const auto up = [&](void* dev, const core::ConversationBuffer& from) {
                 return from.visit(0, run, [&](const uint8_t* p, size_t n, size_t at) {
-                    return core::device_copy((uint8_t*) dev + at, p, n, cudaMemcpyHostToDevice) == cudaSuccess;
+                    return core::cells_copy(const_cast<uint8_t*>(p), (uint8_t*) dev, at, n, row, cs, false);
                 });
             };
             if (!up(caches_[(size_t) l].k, kv[i].k) || (!s.one && !up(caches_[(size_t) l].v, kv[i].v)))

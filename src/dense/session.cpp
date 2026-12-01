@@ -23,28 +23,6 @@ using model::Status;
 
 Result fail(const std::string& m) { return {Status::Error, m}; }
 
-// bytes [at, at + n) of a cache's cells laid end to end (`row` bytes a cell) between host memory and the card, where cell c
-// lives at dev + c * cs (cs 0: the cells end to end there too)
-bool cells_copy(uint8_t* host, uint8_t* dev, size_t at, size_t n, size_t row, int64_t cs, bool to_host) {
-    const auto one = [&](uint8_t* h, uint8_t* d, size_t k) {
-        return basalt::core::device_copy(to_host ? h : d, to_host ? d : h, k, to_host ? cudaMemcpyDeviceToHost : cudaMemcpyHostToDevice) == cudaSuccess;
-    };
-    if (cs == 0) return one(host, dev + at, n);
-    const auto addr = [&](size_t x) { return dev + (x / row) * (size_t) cs + x % row; };
-    if (at % row != 0) {   // the rest of a cell
-        const size_t k = std::min(n, row - at % row);
-        if (!one(host, addr(at), k)) return false;
-        host += k, at += k, n -= k;
-    }
-    if (const size_t rows = n / row; rows > 0) {
-        const cudaError_t e = to_host ? cudaMemcpy2D(host, row, addr(at), (size_t) cs, row, rows, cudaMemcpyDeviceToHost)
-                                      : cudaMemcpy2D(addr(at), (size_t) cs, host, row, row, rows, cudaMemcpyHostToDevice);
-        if (e != cudaSuccess) return false;
-        host += rows * row, at += rows * row, n -= rows * row;
-    }
-    return n == 0 || one(host, addr(at), n);
-}
-
 bool sync_chain(const SessionState& st) {
     if (cudaStreamSynchronize(st.stream) != cudaSuccess) return false;
     for (const SessionState* p = st.peer.get(); p != nullptr; p = p->peer.get())
@@ -143,7 +121,7 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
             else per.insert(per.end(), {kv_row * 2, kv_row * 2});
         }
         if (mtp) per.insert(per.end(), {kv_row * 2, kv_row * 2});
-        if (!st.pooled.add_cells(per, m.o.max_context, cells_at, err)) return false;
+        if (!per.empty() && st.pooled.add_cells(per, m.o.max_context, cells_at, err) == 0) return false;
     }
     // a per-position cache of `per_cell` bytes a cell: from the arena (its first n_near cells), or the pool range's next
     const auto cache = [&](uint64_t per_cell, uint64_t n_cells) -> void* {
@@ -932,7 +910,7 @@ public:
             to.resize_for_overwrite(bytes);
             return to.visit(0, to.size(), [&](uint8_t* p, size_t n, size_t at) {
                 const size_t a = at < split ? std::min(n, split - at) : 0;
-                return (a == 0 || cells_copy(p, (uint8_t*) dev, at, a, row, cs_now, true)) &&
+                return (a == 0 || core::cells_copy(p, (uint8_t*) dev, at, a, row, cs_now, true)) &&
                        (a == n || basalt::core::device_copy(p + a, (const uint8_t*) far_buf + (at + a - split), n - a, cudaMemcpyDefault) == cudaSuccess);
             });
         };
@@ -982,7 +960,7 @@ public:
         const auto up = [&](void* dev, void* far_buf, size_t split, const core::ConversationBuffer& from, size_t bytes, size_t row) {
             return from.size() >= bytes && from.visit(0, bytes, [&](const uint8_t* p, size_t n, size_t at) {
                 const size_t a = at < split ? std::min(n, split - at) : 0;
-                return (a == 0 || cells_copy(const_cast<uint8_t*>(p), (uint8_t*) dev, at, a, row, cs_now, false)) &&
+                return (a == 0 || core::cells_copy(const_cast<uint8_t*>(p), (uint8_t*) dev, at, a, row, cs_now, false)) &&
                        (a == n || basalt::core::device_copy((uint8_t*) far_buf + (at + a - split), p + a, n - a, cudaMemcpyDefault) == cudaSuccess);
             });
         };
