@@ -195,8 +195,11 @@ public:
     /// The rows a teacher-forced verify window (ppl= / score=) may hold, including all rows copy_logits() can read;
     /// defaults to max_window().
     virtual int max_verify_window() const { return max_window(); }
-    /// True when the last decode_window ran uncaptured or instantiated a new CUDA graph.
+    /// True when the last decode_window ran uncaptured: its time is not what a window of its shape costs.
     virtual bool window_cold() const { return false; }
+    /// Host milliseconds the last decode_window spent capturing and instantiating CUDA graphs; its time less these is what
+    /// a window of its shape costs once captured.
+    virtual double window_capture_ms() const { return 0.0; }
     virtual int prompt_fold_window() const { return 1; }
     /// The most rows a decode window starting at `pos` may hold, so that it ends at a position where the session changes
     /// state between windows (0: no limit). Only drafted windows are shortened; a row gives the same bits in any window.

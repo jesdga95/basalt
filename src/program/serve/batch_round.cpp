@@ -258,7 +258,7 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
             return false;
         }
         if (w.solo) {
-            const double ms = s.window_cold() ? 0.0 : std::chrono::duration<double, std::milli>(Clock::now() - w.round0).count();
+            const double ms = s.window_cold() ? 0.0 : std::chrono::duration<double, std::milli>(Clock::now() - w.round0).count() - s.window_capture_ms();
             if (w.from_sfx) bpolicy->observe(true, T, a, w.match, ms);
             else bpolicy->observe_window(w.chance, T, a, ms);
         } else if (!w.from_sfx) {

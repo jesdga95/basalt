@@ -44,6 +44,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <map>
 #include <memory>
@@ -539,6 +540,7 @@ public:
         const Admitted held{*this};
         hist_.resize((size_t) r.pos);
         if (r.pos == 0) stale_ = true;
+        capture_ms_ = 0.0;
         for (int t0 = 0; t0 < r.n_tokens; t0 += kWindowRows) {
             const int n = std::min(kWindowRows, r.n_tokens - t0);
             const bool last = t0 + n == r.n_tokens;
@@ -878,6 +880,7 @@ public:
     // DSPARK HOOK: the drafter's windows (the anchor and up to seven drafts) and blocks
     int max_window() const override { return dspark_.on() ? std::clamp(m_.flags().spec, 1, kWindowRows) : 1; }
     bool window_cold() const override { return window_cold_; }
+    double window_capture_ms() const override { return capture_ms_; }
     int prompt_fold_window() const override { return kWindowRows; }
     bool copy_drafts() const override { return max_window() > 1; }   // prompt lookup: any window's rows verify alike
     model::Result draft_begin(int32_t anchor, int64_t pos, int n) override {
@@ -1866,6 +1869,9 @@ private:
             body(rows, head, full_keys);
             return true;
         }
+        // a captured window is timed less its capture, so a shape whose graph was evicted gives the draft policy the
+        // same reading as a replayed one
+        const auto start = std::chrono::steady_clock::now();
         graphs_.make_room();
         for (bool retried = false;; retried = true) {
             core::CapturedGraph g;
@@ -1879,7 +1885,11 @@ private:
                 cudaGetLastError();
                 throw;
             }
-            if (g.end(stream_, err)) return graphs_.insert(key, std::move(g)).launch(stream_, err);
+            if (g.end(stream_, err)) {
+                capture_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+                window_cold_ = false;
+                return graphs_.insert(key, std::move(g)).launch(stream_, err);
+            }
             // the graph's own device memory can be what the card is short of when the experts' copies fill it to its spare:
             // once, the least recently run graph goes and the capture is tried again; then the window runs direct and its
             // shape keeps running without a graph. No copy moves: which shape meets the shortage first depends on the
@@ -2249,7 +2259,8 @@ private:
     std::set<Shape> graphless_;                        // the shapes whose graph found no device memory: always direct
     uint64_t cpu_ = 0;                                 // the window in flight's layers with experts on the CPU
     bool admitted_ = false;                            // holds admission to the CPU experts' windows (admit)
-    bool window_cold_ = false;                         // the last window ran direct or was captured, not replayed (window_cold)
+    bool window_cold_ = false;                         // the last window ran direct (window_cold)
+    double capture_ms_ = 0.0;                          // host ms the last decode_window spent capturing graphs (window_capture_ms)
     bool fork_open_ = false;                           // a start whose finish has not queued its join
     const model::BatchView* view_ = nullptr;           // the batch window in flight, while batch_forward runs it
     float* logits_ = nullptr;                // slice in blog_ of the last window's head rows
