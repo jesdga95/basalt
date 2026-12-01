@@ -10,6 +10,7 @@
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/model/multi_gpu.hpp"
 #include "basalt/model/peer_hooks.hpp"
+#include "basalt/model/prefill_yield.hpp"
 #include "basalt/model/rope_flags.hpp"
 #include "basalt/model/route_flags.hpp"
 #include "basalt/program/gpu_select.hpp"
@@ -144,6 +145,8 @@ struct PrefillRequest {
     std::function<bool()> stop;          ///< optional: true ends the read at a chunk's end; nothing can continue from there
     int total_tokens = 0;                ///< what the whole prompt still has to read, this part included: sizes the workspaces
     bool more = false;                   ///< another part follows: the workspaces stay until end_prompt()
+    PrefillYield* yield = nullptr;       ///< optional cooperative return, only when prefill_yieldable() is true
+    int chunk_rows = 0;                  ///< the original chunk partition of a cooperatively resumed part
 };
 
 /// The merged tokens of an encoded picture or video group: `nx` across, `ny` down (0: placed as a sequence).
@@ -159,6 +162,8 @@ public:
     virtual Result prefill_chunk(const PrefillRequest& r) = 0;
     /// A synchronized text chunk after which other sessions can decode; 0 keeps the whole read exclusive.
     virtual int prefill_window_rows() const { return 0; }
+    /// A text read can return at a committed boundary, keeping the session's KV, running state and draft context.
+    virtual bool prefill_yieldable() const { return false; }
     /// The rows a decode_batch call holds in all; 0: this model's sessions do not batch their windows.
     virtual int batch_rows() const { return 0; }
     /// The windows reqs[0..n) of the distinct sessions[0..n) (sessions of one model, this one among them) as one batch, the
