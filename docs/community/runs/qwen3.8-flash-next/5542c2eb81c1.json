@@ -1,0 +1,25 @@
+{
+  "submitter": "Kemerd",
+  "date": "2026-11-14",
+  "commit": "d10ccd4bc2",
+  "preset": "community-1",
+  "model": "Qwen3.8-Flash-Next",
+  "gpus": [
+    {
+      "name": "RTX 5090",
+      "vram_gib": 32,
+      "power_w": 546,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 33.3
+    }
+  ],
+  "ram_gib": 160,
+  "cpu": "Intel Core i9-14900K, 24 cores",
+  "ram_gbps": 67.7,
+  "os": "Windows",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 5726.8,
+  "prefill_64k_tps": 7486.7,
+  "decode_tps": 297.7
+}

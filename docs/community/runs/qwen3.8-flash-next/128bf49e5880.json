@@ -1,0 +1,43 @@
+{
+  "submitter": "Kemerd",
+  "date": "2026-12-01",
+  "commit": "9652c66425",
+  "preset": "community-1",
+  "model": "Qwen3.8-Flash-Next",
+  "gpus": [
+    {
+      "name": "RTX 5090",
+      "vram_gib": 32,
+      "power_w": 575,
+      "pcie": "5.0 x8",
+      "h2d_gbps": 27.0
+    },
+    {
+      "name": "RTX 5060 Ti",
+      "vram_gib": 16,
+      "power_w": 180,
+      "pcie": "5.0 x8",
+      "h2d_gbps": 27.6
+    }
+  ],
+  "ram_gib": 160,
+  "cpu": "Intel Core i9-14900K, 24 cores",
+  "ram_gbps": 75.9,
+  "os": "Windows",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 4855.6,
+  "prefill_64k_tps": 7869.9,
+  "decode_tps": 465.2,
+  "decode_conv_tps": 299.8,
+  "decode_struct_tps": 578.5,
+  "decode_prose_tps": 279.3,
+  "accept_conv_pct": 69.6,
+  "accept_struct_pct": 98.6,
+  "accept_prose_pct": 66.7,
+  "draft_len_conv": 2.7,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 2.0,
+  "engine_args": "--gpu 0,1 --gpu-mode peer --max-context 66661 --kv int8",
+  "notes": "Fork build (Kemerd/basalt-dfly 9652c66, drafted with the pack MTP, no DFly2); 5090 main + 5060 Ti peer, both Gen5 x8 (slots bifurcated)."
+}
