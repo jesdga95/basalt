@@ -198,7 +198,7 @@ class UIStateWorkerResilience(unittest.TestCase):
         self.assertGreaterEqual(version, 1)
         self.assertTrue(frame.startswith(b"event: state\ndata: "))
         payload = json.loads(frame.removeprefix(b"event: state\ndata: "))
-        self.assertEqual(payload, {"ok": True, "calls": 3, "slots": []})
+        self.assertEqual(payload, {"ok": True, "calls": 3, "slots": [], "ui_poll_ms": 1000})
         warnings = [line for line in buf.getvalue().splitlines() if "UI state update failed" in line]
         self.assertEqual(warnings, ["[server] warning: UI state update failed (transient metrics failure)"])
 
@@ -224,7 +224,7 @@ class UIStateWorkerResilience(unittest.TestCase):
             state.close()
 
         self.assertGreaterEqual(version, 1)
-        self.assertEqual(json.loads(frame.removeprefix(b"event: state\ndata: ")), {"ok": True, "slots": []})
+        self.assertEqual(json.loads(frame.removeprefix(b"event: state\ndata: ")), {"ok": True, "slots": [], "ui_poll_ms": 1000})
         self.assertIn("[server] warning: UI state update failed (transient key error)", buf.getvalue())
 
     def test_start_restarts_dead_worker_and_ignores_after_close(self):
@@ -243,7 +243,7 @@ class UIStateWorkerResilience(unittest.TestCase):
         self.assertTrue(live.is_alive())
         frame, version = self.wait_version(state, 1)
         self.assertGreaterEqual(version, 1)
-        self.assertEqual(json.loads(frame.removeprefix(b"event: state\ndata: ")), {"ok": True, "slots": []})
+        self.assertEqual(json.loads(frame.removeprefix(b"event: state\ndata: ")), {"ok": True, "slots": [], "ui_poll_ms": 1000})
 
         state.start()
         self.assertIs(state.worker, live)

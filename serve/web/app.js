@@ -11,7 +11,9 @@ const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ESC[c]);
 const drawn = new WeakMap();
 const html = (el, h) => { if (drawn.get(el) !== h) { el.innerHTML = h; drawn.set(el, h); } };   // skip unchanged redraws
 const text = (el, v) => { if (el.textContent !== v) el.textContent = v; };
-const HIST = 60;
+const HIST = 60;      // the per-slot acceptance history: that many windows
+// Time series cover the same 60 s at any --ui-poll-ms: the server names the rate in every frame, and keeps 60 s of samples
+const TS = () => num(M && M.ui_poll_ms) ? Math.max(10, Math.round(60000 / M.ui_poll_ms)) : HIST;
 const kt = n => n >= 100000 ? `${Math.round(n / 1000)}k` : n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n);   // 41.2k, 262k
 const lim = n => n >= 10000 ? kt(n) : fmt(n);   // token limit: 8,192, 41.2k, 262k
 const tick = n => n >= 1000 ? `${+(n / 1000).toFixed(1)}k` : String(Math.round(n));
@@ -33,8 +35,8 @@ const PENDING = {
 const ahead = (o, k) => o == null ? undefined : o[k];
 
 /* ---- series and charts ---- */
-// the last HIST samples, padded at the start with null (no line) so the newest sample sits at the right edge
-const tail = a => { const v = (a || []).slice(-HIST).map(x => num(x) ? x : null); while (v.length < HIST) v.unshift(null); return v; };
+// the last n samples (HIST unless the caller says), padded at the start with null (no line) so the newest sample sits at the right edge
+const tail = (a, n = HIST) => { const v = (a || []).slice(-n).map(x => num(x) ? x : null); while (v.length < n) v.unshift(null); return v; };
 const stats = a => {
   const v = a.filter(num);
   return v.length ? { min: Math.min(...v), max: Math.max(...v), avg: v.reduce((t, x) => t + x, 0) / v.length, last: v[v.length - 1] } : null;
@@ -148,7 +150,7 @@ function drawHero(live, hist, reqs, best, slots, total) {
   html($("#dec-v"), num(dec) ? `${dec.toFixed(1)}<small>tok/s</small>` : "-");
   $("#dec-v").classList.toggle("idle", !liveDec);
   $("#dec-v").style.color = liveDec ? heatAt(Math.max(.56, clamp(dec / heatTop(best.decode && best.decode.tok_s, dec), 0, 1))) : "";
-  html($("#dec-chart"), miniChart(tail(hist.tok_s), liveDec ? "var(--accent)" : "var(--fg-2)", liveDec ? "rgba(255,122,61,.14)" : "rgba(154,164,173,.08)", dec));
+  html($("#dec-chart"), miniChart(tail(hist.tok_s, TS()), liveDec ? "var(--accent)" : "var(--fg-2)", liveDec ? "rgba(255,122,61,.14)" : "rgba(154,164,173,.08)", dec));
   const bd = best.decode, bp = bestRead(best, reqs), conv = M.conversation;
   const act = slots.filter(x => x.is_processing).length;
   text($("#dec-sub"), total > 1 ? `${total} slots · ${act ? `${act} busy` : "idle"}` : act ? "1 slot · busy" : "1 slot · idle");
@@ -164,7 +166,7 @@ function drawHero(live, hist, reqs, best, slots, total) {
   html($("#pre-v"), num(pre) ? `${fmt(pre)}<small>tok/s</small>` : "-");
   $("#pre-v").classList.toggle("idle", !livePre);
   $("#pre-v").style.color = livePre ? heatAt(Math.max(.56, clamp(pre / heatTop(bp && bp.tok_s, pre), 0, 1))) : "";
-  const pa = tail(hist.prefill_tok_s_mean).map(v => v > 0 ? v : v === 0 ? 0 : null);
+  const pa = tail(hist.prefill_tok_s_mean, TS()).map(v => v > 0 ? v : v === 0 ? 0 : null);
   html($("#pre-chart"), miniChart(pa, livePre ? "var(--accent)" : "var(--fg-2)", "rgba(154,164,173,.08)", pre));
   const lp = r && num(r.prompt_tokens) ? `${fmt(r.prompt_tokens)} tok${num(r.prompt_ms) ? ` in ${(r.prompt_ms / 1000).toFixed(2)} s` : ""}` : "";
   const hit = r && r.prompt_tokens > 0 && num(r.reused) ? Math.round(r.reused / r.prompt_tokens * 100) : null;
@@ -559,7 +561,7 @@ const gpuMeta = g => `${num(g.temp) ? `<b>${Math.round(g.temp)}</b> °C` : ""}${
 const vramRow = g => `<div class="sb-met">${sbRow("VRAM", num(g.mem_used) ? `${gib(g.mem_used)} / ${gib(g.mem_total)}` : "-", "GiB")}${bar(num(g.mem_total) ? g.mem_used / g.mem_total : 0)}</div>`;
 function sbGpu(g, h, name, short, foot) {
   return `<div class="gpu"><div class="gh" title="${esc(name)}"><span class="gn">${esc(short || name)}</span><span class="gm">${gpuMeta(g)}</span></div>`
-    + vramRow(g) + `<div class="gch">${sbLoad(tail(h.util), g.util)}${sbPower(tail(h.power), g.power, g.power_limit)}${sbTemp(tail(h.temp), g.temp)}</div>`
+    + vramRow(g) + `<div class="gch">${sbLoad(tail(h.util, TS()), g.util)}${sbPower(tail(h.power, TS()), g.power, g.power_limit)}${sbTemp(tail(h.temp, TS()), g.temp)}</div>`
     + (foot ? `<div class="gfoot" title="SM clock · measured host-to-device bandwidth · experts held">${foot}</div>` : "") + `</div>`;
 }
 function sbTable(G, H, names) {
@@ -570,8 +572,8 @@ function sbTable(G, H, names) {
       + `<div class="c">${r0(g.power)}<span class="u">/${r0(g.power_limit)}</span></div><div class="c">${r0(g.temp)}</div><div class="c dim">${esc(link(g))}</div>`;
   });
   // the mean load and total power of all cards, sample by sample
-  const series = k => tail(H[0] ? H[0][k] : []).map((_, i) => {
-    const v = H.map(x => tail(x[k])[i]).filter(num);
+  const series = k => tail(H[0] ? H[0][k] : [], TS()).map((_, i) => {
+    const v = H.map(x => tail(x[k], TS())[i]).filter(num);
     return v.length ? v.reduce((t, x) => t + x, 0) / (k === "util" ? v.length : 1) : null;
   });
   const sum = k => G.reduce((t, g) => t + (num(g[k]) ? g[k] : 0), 0);
@@ -609,7 +611,7 @@ function gpuDetail(g) {
 }
 function gpuRich(g, h, name, cls) {
   return `<div class="gpu ${cls}"><div class="gh"><span class="gn">${esc(name)}</span><span class="gm">${gpuMeta(g)}</span></div>`
-    + `<div class="gch3">${sbLoad(tail(h.util), g.util)}${sbPower(tail(h.power), g.power, g.power_limit)}${sbTemp(tail(h.temp), g.temp)}</div>`
+    + `<div class="gch3">${sbLoad(tail(h.util, TS()), g.util)}${sbPower(tail(h.power, TS()), g.power, g.power_limit)}${sbTemp(tail(h.temp, TS()), g.temp)}</div>`
     + `<section class="vb"><h4>VRAM <span>${gib(g.mem_used)} / ${gib(g.mem_total)} GiB</span></h4>${vramSplit(g, cls === "one" ? 960 : 455)}</section>${gpuDetail(g)}</div>`;
 }
 function gpuFoot(g) {
@@ -629,7 +631,7 @@ function drawHw(hw, st, hist, eng) {
   const ccd = (hw.cpu_ccd || []).map((v, i) => `<div class="ccd"><span>CCD ${i}</span>${bar(num(v) ? v / 100 : 0)}<b>${num(v) ? `${Math.round(v)}%` : "-"}</b></div>`).join("");
   const ram = R ? labelledBar([["Experts", "var(--t-cpu)", R.experts], ["Cache", "var(--fg-3)", R.page_cache], ["Other", "var(--raised)", R.other],
     ["Free", "var(--basalt-800)", Math.max(0, T - hw.ram_used - R.page_cache)]], T, 340) : bar(num(hw.ram_total) ? hw.ram_used / T : 0);
-  const disk = dh ? `<div class="dsk">${spark(tail(dh), nice(Math.max(10, ...dh.filter(num))))}</div>` : "<span></span>";
+  const disk = dh ? `<div class="dsk">${spark(tail(dh, TS()), nice(Math.max(10, ...dh.filter(num))))}</div>` : "<span></span>";
   const held = num(eng.expert_slots) && num(eng.expert_total) && eng.expert_total > 0 ? `${fmt(eng.expert_slots)} <span class="u">of ${fmt(eng.expert_total)}</span>` : null;
   // four blocks spread over the column's height, so a block without its pending rows leaves no hole
   const sys = `<div class="blk"><h4 title="${esc(st.cpu_name || "")}">${esc(shortCpu(st.cpu_name) || "CPU")} <span>${num(hw.cpu) ? `${Math.round(hw.cpu)}%` : ""}</span></h4>${ccd}</div>`
@@ -836,7 +838,7 @@ function draw() {
   drawTabs(live, reqs, slots, total, (M.hardware || {}).gpus || []);
   // only the open pane is drawn; the others are drawn when opened
   if (tab === "req") drawReq(live, reqs, total);
-  else if (tab === "slots") drawSlots(slots, slots.map((_, k) => tail((hist.slot_tok_s || [])[k])), reqs, total);
+  else if (tab === "slots") drawSlots(slots, slots.map((_, k) => tail((hist.slot_tok_s || [])[k], TS())), reqs, total);
   else if (tab === "hw") drawHw(M.hardware || {}, M.hardware_static || {}, hist, eng);
 }
 

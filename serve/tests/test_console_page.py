@@ -33,7 +33,7 @@ class PageContract(unittest.TestCase):
         return set(re.findall(rf"\b{var}\.([a-z_]+)", text))
 
     def test_the_top_level_fields(self):
-        top = self.reads("M") - {"slots", "models", "swap"}          # /slots, and the router's
+        top = self.reads("M") - {"slots", "models", "swap", "ui_poll_ms"}   # /slots, and the router's; the frame's own rate
         self.assertTrue({"live", "engine", "history", "requests", "best", "hardware", "totals", "conversation"} <= top)
         self.assertEqual(top - set(self.m), set())
 

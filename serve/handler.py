@@ -1457,13 +1457,15 @@ class Server(ThreadingHTTPServer):
             super().handle_error(request, client_address)
 
 
-def serve(target: Service | Router, host="127.0.0.1", port=8080) -> ThreadingHTTPServer:
+def serve(target: Service | Router, host="127.0.0.1", port=8080, ui_poll_ms: int = 1000) -> ThreadingHTTPServer:
+    """`ui_poll_ms`: the dashboard's publish period (a state change publishes sooner) and the hardware sample rate, in milliseconds."""
     router = target if isinstance(target, Router) else Router([target])
+    router.ui_poll_ms = ui_poll_ms
     svc = router.front
     svc.host_names = host_names_for(host, svc.allowed_hosts, svc.trusted_origins)
     router.start_telemetry()
     httpd = Server((host, port), make_handler(router))
     httpd.router = router
-    httpd.ui_state = UIState(router)
+    httpd.ui_state = UIState(router, poll_ms=ui_poll_ms)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     return httpd

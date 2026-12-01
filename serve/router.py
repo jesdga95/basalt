@@ -69,6 +69,7 @@ class Router:
         self.errors: dict[int, str] = {}                # id(service) -> its last load's failure, until one succeeds
         self.stopping = False
         self.worker = None
+        self.ui_poll_ms = 1000                          # the dashboard's rate: set by serve() before the sampler starts
         self.live = LiveRequests()                      # the running requests, for answer now
 
     @property
@@ -285,7 +286,8 @@ class Router:
         if current is None or current.stopped():
             from serve.util.telemetry import Telemetry
             cards = list(dict.fromkeys(i for svc in self.services for i in (getattr(svc, "gpu_indices", None) or [0])))
-            sampler = Telemetry(extra=lambda: self.shown().telemetry_extra(), gpu_indices=cards)
+            sampler = Telemetry(extra=lambda: self.shown().telemetry_extra(), gpu_indices=cards,
+                                interval=self.ui_poll_ms / 1000.0)
             for svc in self.services:
                 svc.telemetry = sampler
 

@@ -5,8 +5,10 @@ import time
 
 
 class UIState:
-    def __init__(self, router):
+    def __init__(self, router, poll_ms: int = 1000):
+        """`poll_ms`: the longest wait between state frames, in milliseconds: a change publishes at once (#1019)."""
         self.router = router
+        self.poll_ms = max(50, int(poll_ms))
         self.cv = threading.Condition()
         self.stop = threading.Event()
         self.clients = threading.BoundedSemaphore(8)
@@ -41,12 +43,13 @@ class UIState:
                 key = self._key()
                 if key != previous or time.monotonic() >= deadline:
                     data = self.router.metrics(self.router.shown(), include_slots=True)
+                    data["ui_poll_ms"] = self.poll_ms          # the page sizes its 60 s charts from this
                     frame = b"event: state\ndata: " + json.dumps(data, ensure_ascii=False).encode() + b"\n\n"
                     with self.cv:
                         self.frame = frame
                         self.version += 1
                         self.cv.notify_all()
-                    previous, deadline = key, time.monotonic() + 1
+                    previous, deadline = key, time.monotonic() + self.poll_ms / 1000.0
                 last_error = None
             except Exception as e:
                 err = (type(e), str(e))

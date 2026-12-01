@@ -537,6 +537,17 @@ def image_url_host(text: str) -> str:
     return text.strip()
 
 
+def ui_poll_ms(text: str) -> int:
+    """argparse type: the longest wait, in milliseconds, between the dashboard's state publishes (100..5000)."""
+    try:
+        n = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"expected a whole number 100..5000, not {text!r}") from None
+    if not 100 <= n <= 5000:
+        raise argparse.ArgumentTypeError(f"expected 100..5000, not {n}")
+    return n
+
+
 def parallel_count(text: str) -> int:
     """argparse type: a whole number of request slots, 1..PARALLEL_MAX."""
     try:
@@ -675,6 +686,10 @@ def build_parser() -> argparse.ArgumentParser:
                     help="log one line per request and the raw model text after each reply")
     ap.add_argument("--request-lines", action="store_true",
                     help="echo the engine's per-request summary on stdout, for a supervisor that only sees this output")
+    ap.add_argument("--ui-poll-ms", type=ui_poll_ms, default=1000, metavar="MS",
+                    help="the longest the dashboard's live state goes unpublished, in ms (100..5000, default 1000); "
+                         "a change publishes at once, an idle dashboard on this period; the hardware samples follow "
+                         "the same rate and the history keeps 60 s of them, so the charts show the same minute at any rate")
     ap.add_argument("--lazy", action="store_true", help="start the API unloaded; load on first request; a sidecar image encoder is dropped, --vision dynamic stays")
     ap.add_argument("--idle-unload", type=float, default=None, metavar="SECONDS",
                     help="unload the model after this many seconds without requests; the next request loads it again")
