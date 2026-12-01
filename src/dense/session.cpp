@@ -4,6 +4,7 @@
 
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/log.hpp"
@@ -428,7 +429,7 @@ public:
         if (r.logits) cudaMemcpyAsync(r.logits, st_.logits + (size_t) (T - 1) * g_.n_vocab, (size_t) g_.n_vocab * 4,
                                       cudaMemcpyDeviceToHost, st_.stream);
         cudaMemcpyAsync(h_picks_, st_.picks, (size_t) T * sizeof(int32_t), cudaMemcpyDeviceToHost, st_.stream);
-        if (cudaStreamSynchronize(st_.stream) != cudaSuccess) return fail(m_.o.arch + ": " + cudaGetErrorString(cudaGetLastError()));
+        if (core::window_sync::host_sync(st_.stream) != cudaSuccess) return fail(m_.o.arch + ": " + cudaGetErrorString(cudaGetLastError()));
         if (r.row_tokens) std::copy(h_picks_, h_picks_ + T, r.row_tokens);
         if (r.next_token) *r.next_token = h_picks_[T - 1];
         return {};
@@ -462,7 +463,7 @@ protected:
             return false;
         }
         for (const SessionState* p = st_.peer.get(); p != nullptr; p = p->peer.get())
-            if (cudaStreamSynchronize(p->stream) != cudaSuccess) {
+            if (core::window_sync::host_sync(p->stream) != cudaSuccess) {
             err = cudaGetErrorString(cudaGetLastError());
             return false;
         }
@@ -1046,7 +1047,7 @@ private:
         if (history_len_ > 0) {
             const size_t need = (size_t) std::max(history_len_, kHistoryCap) * kWindow;
             if (need > d_hist_cap_) {
-                cudaStreamSynchronize(st_.stream);
+                core::window_sync::host_sync(st_.stream);
                 void* v = nullptr;
                 if (cudaMalloc(&v, need * sizeof(int32_t)) != cudaSuccess) {
                     (void) cudaGetLastError();

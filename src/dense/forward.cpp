@@ -15,6 +15,7 @@
 #include "basalt/prefill/fp8_gemm.hpp"
 
 #include "basalt/core/on_device.hpp"
+#include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/elementwise.hpp"
 
 #include <algorithm>
@@ -834,7 +835,7 @@ bool launch_window(Model& m, SessionState& st, const int32_t* tokens, int T, int
     st.alt_ready = T == 1 && st.gdn_alt != nullptr;
     cudaGraphExec_t& wg = st.wg[st.gdn != st.gdn_first ? 1 : 0][T];
     if (wg) {
-        if (const cudaError_t e = cudaGraphLaunch(wg, s); e != cudaSuccess) return cuda_fail("dense window graph", e);
+        if (const cudaError_t e = core::window_sync::timed_graph_launch(wg, s); e != cudaSuccess) return cuda_fail("dense window graph", e);
         return cuda_ok("dense window", err);
     }
     // The first window of T rows runs as launched, then is captured for the next ones.  A layer split's window waits on the
@@ -858,7 +859,7 @@ bool launch_window(Model& m, SessionState& st, const int32_t* tokens, int T, int
     }
     cudaGraphDestroy(graph);
     if (split) {
-        if (const cudaError_t e = cudaGraphLaunch(wg, s); e != cudaSuccess) return cuda_fail("dense window graph", e);
+        if (const cudaError_t e = core::window_sync::timed_graph_launch(wg, s); e != cudaSuccess) return cuda_fail("dense window graph", e);
     }
     return cuda_ok("dense window", err);
 }
