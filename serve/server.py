@@ -486,7 +486,7 @@ def main() -> int:
                     print(tagged("totals", f"reset {s.model}, previous saved to {prev}"), flush=True)
             s.totals_path = tp
             s.load_totals(pricing_cli)
-    httpd = serve(router, host=a.host, port=a.port)
+    httpd = serve(router, host=a.host, port=a.port, ui_poll_ms=a.ui_poll_ms)
     here = url_host(a.host)
 
     def announcer(s: Service, m):

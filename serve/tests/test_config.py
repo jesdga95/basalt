@@ -36,6 +36,7 @@ from serve.config import (  # noqa: E402
     model_line,
     server_options,
     split_engine_extras,
+    ui_poll_ms,
     vision_setting,
     video_tokens,
 )
@@ -563,6 +564,8 @@ class EveryOption(unittest.TestCase):
             return [c for c in act.choices][-1]
         if act.type is int or act.type is parallel_count or act.type is budget_count:
             return 7
+        if act.type is ui_poll_ms:                          # --ui-poll-ms: 7 is outside the rate it accepts
+            return 500
         if act.dest == "answer_room":
             return 7
         if act.type is vision_setting:                      # --vision: a GPU number is a valid sample

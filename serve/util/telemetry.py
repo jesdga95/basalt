@@ -1,4 +1,4 @@
-"""Hardware readings for GET /metrics, sampled once a second on a background thread.
+"""Hardware readings for GET /metrics, sampled on a background thread (once a second unless the dashboard asks faster).
 
 GPU readings come from NVML through ctypes; CPU, RAM and disk from psutil, falling back to /proc (no disk rate).
 Unreadable values are None and never stop the server.
@@ -13,7 +13,7 @@ import sys
 import threading
 import time
 
-HISTORY = 60
+WINDOW_S = 60           # the series cover this many seconds of samples, whatever the rate they are taken at
 
 
 # ------------------------------------------------------------------------------------------------ NVML
@@ -266,18 +266,21 @@ def _r2(v):
 
 
 class Telemetry:
-    def __init__(self, extra=None, gpu_indices=None, gpu_factory=gpu_reader):
-        """`extra()` returns the server's own speeds, recorded each second. `gpu_indices`: the engine's cards
+    def __init__(self, extra=None, gpu_indices=None, gpu_factory=gpu_reader, interval: float = 1.0):
+        """`extra()` returns the server's own speeds, recorded at each sample. `gpu_indices`: the engine's cards
         (NVML numbering); `gpu_factory(index)` returns a reader with ok(), read(), name() and optionally
-        driver_version(), cuda_version()."""
+        driver_version(), cuda_version(). `interval`: seconds between samples; the history keeps WINDOW_S / interval
+        of them, so the charts keep their window at any rate."""
         self.extra = extra
+        self.interval = max(0.05, float(interval))
+        self.points = max(2, round(WINDOW_S / self.interval))
         self.lock = threading.Lock()
         self.now: dict = {"gpus": [], "cpu": None, "cpu_cores": None, "ram_used": None, "ram_total": None, "ram_cached": None,
                           "disk_read_mb": None}       # a sample's keys, before the first sample
-        self.hist = {k: collections.deque(maxlen=HISTORY) for k in SERIES}
-        self.slot_hist = collections.deque(maxlen=HISTORY)     # per sample: each slot's tok/s
+        self.hist = {k: collections.deque(maxlen=self.points) for k in SERIES}
+        self.slot_hist = collections.deque(maxlen=self.points)    # per sample: each slot's tok/s
         self.gpus = [(i, g) for i, g in ((i, gpu_factory(i)) for i in dict.fromkeys(gpu_indices or [0])) if g.ok()]
-        self.gpu_hist = {i: {k: collections.deque(maxlen=HISTORY) for k in GPU_SERIES} for i, _ in self.gpus}
+        self.gpu_hist = {i: {k: collections.deque(maxlen=self.points) for k in GPU_SERIES} for i, _ in self.gpus}
         try:
             import psutil  # noqa: F401
             self.ps = sys.modules["psutil"]
@@ -368,7 +371,7 @@ class Telemetry:
     def _loop(self):
         while not self._stopped.is_set():
             self.record(self.sample())
-            self._stopped.wait(1.0)
+            self._stopped.wait(self.interval)
 
     def snapshot(self):
         with self.lock:
