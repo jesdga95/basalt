@@ -146,6 +146,14 @@ public:
         std::lock_guard<std::mutex> lk(in_mu);
         return prompt_window_queue(in_lines, bs);
     }
+    /// The windows beside a prompt read go on whatever waits behind the read (the next request's command is taken once
+    /// the read is done either way); the stops at the front of the queue apply first.
+    bool beside_window_ready() {
+        if (halted() || !batch_on()) return false;
+        std::lock_guard<std::mutex> lk(in_mu);
+        prompt_window_queue(in_lines, bs);
+        return true;
+    }
     bool next_batch_window() override;
     bool swap_out(int b);
     bool swap_in(int b);
@@ -1423,7 +1431,7 @@ basalt::model::Result SessionRequest::read_beside(basalt::model::PrefillRequest&
     credit.store(basalt::model::step_tokens(rt_.last_round_rows));
     basalt::model::beside_waiting().store(false);
     while (!done.load(std::memory_order_acquire)) {
-        if (!failed && rt_.batch_running() && rt_.prompt_window_ready()) {
+        if (!failed && rt_.batch_running() && rt_.beside_window_ready()) {
             // the next round once the chunk has spent most of this step's share (or waits for credit): its last slices
             // overlap the round
             if (!basalt::model::beside_waiting().load(std::memory_order_acquire) &&
