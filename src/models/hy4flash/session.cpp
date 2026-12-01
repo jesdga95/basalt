@@ -203,7 +203,6 @@ public:
         if (split_ && cs_[1].d_hist) cudaFree(cs_[1].d_hist);
         for (void* p : pinned_) cudaFreeHost(p);
         if (h_ids_prompt_) cudaFreeHost(h_ids_prompt_);
-        if (h_rw_prompt_) cudaFreeHost(h_rw_prompt_);
         for (int i = 0; i < 2; ++i) {
             if (hand_.out_ev[i]) {
                 const core::OnDevice on0(m_.card_device(0));
@@ -581,7 +580,7 @@ public:
     // beside them: first in what the tier left free, then in the slots beside the base arena (shrink: the base keeps its
     // experts). A long prompt routes to every expert anyway: the tier lends all its slots for the chunk buffers and the ring.
     // With a split the second card opens with the first's row count (forced_rows): the chunk must run on both cards whole.
-    bool open_prompt(int total, std::string& err, int forced_rows = 0, int max_rows = 0) {
+    bool open_prompt(int total, std::string& err, int forced_rows = 0, int max_rows = 0, uint64_t share_room = 0) {
         const double to = now_ms();
         struct L2 { double t; ~L2() { basalt::log::info("basalt hy4flash", "open_prompt %.0f ms", now_ms() - t); } } l2{to};
         if (big_.rows) {
@@ -599,6 +598,11 @@ public:
         t_eng_ms_ = 0;
         t_eng_read_ms_ = t_eng_norm_ms_ = 0;
         t_ring_ms_ = 0;
+        auto has_share_room = [&]() -> bool {
+            if (share_room == 0) return true;
+            size_t free_b = 0, total_b = 0;
+            return cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b >= share_room;
+        };
         if (tier_ && total < kMinRingPrompt) {
             int want = floor_R ? floor_R : std::max(kMaxWindow, std::min(total, kShortChunk));
             if (!floor_R && max_rows > 0) want = std::min(want, max_rows);
@@ -609,17 +613,23 @@ public:
             for (int pass = 0; pass < 2; ++pass) {
                 if (pass == 1) tier_->shrink();
                 if (make_bufs(big_, want, e)) {
-                    use(big_);
-                    lent_ = false;
-                    return true;
+                    if (has_share_room()) {
+                        use(big_);
+                        lent_ = false;
+                        return true;
+                    }
+                    big_.release();
                 }
             }
             if (!tier_->partial_lend()) {
                 for (int R = floor_R ? want : want / 2; R >= (floor_R ? want : std::min(want, 2 * kMaxWindow)); R /= 2)
                     if (make_bufs(big_, R, e)) {
-                        use(big_);
-                        lent_ = false;
-                        return true;
+                        if (has_share_room()) {
+                            use(big_);
+                            lent_ = false;
+                            return true;
+                        }
+                        big_.release();
                     }
             }
         }
@@ -637,22 +647,25 @@ public:
         if (floor_R) want = floor_R;   // with a split: the chunk runs on both cards whole, so this card takes the other's size
         else if (max_rows > 0) want = std::min(want, max_rows);
         const bool ringed = total >= kMinRingPrompt && tier_ && !ring_;
-        const int rcap = ringed ? ring_target_cap(want) : 0;
+        const int rcap = ringed ? ring_target_cap(want, share_room > 0) : 0;
         // a bounded lend: the tier gives up only the slots the chunk's buffers and the ring need, and the rest keep their experts
         // (the ring stages those card to card, and the first turn after the prompt finds them); all of them when that is not enough
         if (tier_ && tier_->partial_lend()) {
             Bufs probe;
-            uint64_t need = 0;
+            uint64_t need = share_room;
             std::string e;
             make_bufs(probe, want, e, &need);
             if (ringed) need += expert_ring_bytes(rcap);
             if ((tier_->lend(need) && make_bufs(big_, want, e)) ||
                 (tier_->lend(need + kExpertLendSegment) && make_bufs(big_, want, e))) {
-                if (!ringed || ring_open(rcap, false) ||
-                    (tier_->lend(expert_ring_bytes(rcap) + kExpertLendSegment) && ring_open(rcap, false))) {
+                const bool ring_ok = !ringed || ring_open(rcap, false, share_room) ||
+                                     (tier_->lend(expert_ring_bytes(rcap) + share_room + kExpertLendSegment) &&
+                                      ring_open(rcap, false, share_room));
+                if (ring_ok && (has_share_room() || (tier_->lend(share_room + kExpertLendSegment) && has_share_room()))) {
                     use(big_);
                     return true;
                 }
+                ring_close();
                 big_.release();
             }
         }
@@ -664,7 +677,7 @@ public:
             for (int R = want; R >= min_ring_chunk; R /= 2) {
                 std::string e;
                 if (!make_bufs(big_, R, e)) continue;
-                if (ring_open(ring_target_cap(R), false)) {
+                if (ring_open(ring_target_cap(R, share_room > 0), false, share_room)) {
                     use(big_);
                     return true;
                 }
@@ -674,9 +687,9 @@ public:
         for (int R = want; R >= (floor_R ? floor_R : kMaxWindow); R /= 2)
             if (make_bufs(big_, R, err)) {
                 use(big_);
-                if (ringed && !ring_open(ring_target_cap(R), true))
+                if (ringed && !ring_open(ring_target_cap(R, share_room > 0), true, share_room))
                     basalt::log::info("basalt hy4flash", "cannot open the expert ring (%.1f GB): the prompt stages its experts per layer",
-                                      (double) expert_ring_bytes(ring_target_cap(R)) / 1e9);
+                                      (double) expert_ring_bytes(ring_target_cap(R, share_room > 0)) / 1e9);
                 return true;
             }
         if (tier_) {
@@ -695,10 +708,13 @@ public:
             set_card(0);
             return open_prompt(total, err);
         }
-        // In --gpu-mode split, borrow the idle partner card for prompt MoE via prefill::PeerShare when the prompt is
-        // large enough to amortize opening its ~150-190 MiB staging buffers (closed in release_prompt so decode keeps
-        // 100% of VRAM). Opening before open_prompt lets ring_target_cap() halve each card's expert ring automatically.
-        if (!big_.rows && !split_share_[0] && !split_share_[1]) open_split_shares(total);
+        const bool want_share = !big_.rows && !split_share_[0] && !split_share_[1] && total >= kMinSplitShareTokens &&
+                                m_.card_device(0) != m_.card_device(1);
+        uint64_t share_room = 0;
+        if (want_share) {
+            init_split_share_rates();
+            share_room = split_share_room(std::min(std::max(total, kMaxWindow), kMaxChunk));
+        }
         // Open the tighter card first (smallest free VRAM + lendable tier bytes) so it picks a chunk width the other
         // card can match on the first pass; if the second card still cannot fit that width, release and halve down to
         // kMaxWindow so both cards agree on a chunk that fits both.
@@ -715,7 +731,7 @@ public:
         int cap = 0;
         for (;;) {
             set_card(first);
-            if (!open_prompt(total, err, /*forced_rows=*/0, cap)) {
+            if (!open_prompt(total, err, /*forced_rows=*/0, cap, share_room)) {
                 close_split_shares();
                 set_card(0);
                 return false;
@@ -723,9 +739,12 @@ public:
             const int chosen = rows_;
             set_card(second);
             std::string e2;
-            const bool ok = open_prompt(total, e2, chosen);
+            const bool ok = open_prompt(total, e2, chosen, 0, share_room);
             set_card(0);
-            if (ok) return true;
+            if (ok) {
+                if (want_share) open_split_shares(std::min(total, chosen));
+                return true;
+            }
             release_prompt();   // closes what either card opened (including split_share_)
             if (chosen <= kMaxWindow) {
                 err = e2.empty() ? ("card " + std::to_string(second) + " cannot take the " + std::to_string(chosen) +
@@ -2283,23 +2302,26 @@ private:
     }
     size_t expert_ring_bytes(int cap) const { return 2 * (size_t) cap * stride_ + expert_past(); }
     size_t expert_ring_bytes() const { return expert_ring_bytes(g_.n_expert); }
-    int ring_target_cap(int R) const {
-        if (!tier_ || !active_share(0)) return g_.n_expert;
-        const std::vector<uint8_t> away = away_of(0, std::vector<int64_t>((size_t) g_.n_expert, std::max<int64_t>(1, (int64_t) R * g_.n_used / g_.n_expert)), R, /*ring_probe=*/split_);
+    int ring_target_cap(int R, bool expect_split_share = false) const {
+        if (!tier_ || (!active_share(0) && !expect_split_share)) return g_.n_expert;
+        const std::vector<uint8_t> away = away_of(0, std::vector<int64_t>((size_t) g_.n_expert, std::max<int64_t>(1, (int64_t) R * g_.n_used / g_.n_expert)), R, /*ring_probe=*/split_ || expect_split_share);
         int local = 0;
         for (uint8_t a : away) local += !a;
         return std::clamp(local + kStageExperts, kRingMinExperts, g_.n_expert);
     }
-    bool ring_open(int want_cap = 0, bool allow_shrink = false) {
+    bool ring_open(int want_cap = 0, bool allow_shrink = false, uint64_t reserve_bytes = 0) {
         const size_t past = expert_past();
         int cap = std::clamp(want_cap > 0 ? want_cap : g_.n_expert, kRingMinExperts, g_.n_expert);
-        if (cudaMalloc((void**) &ring_, expert_ring_bytes(cap)) != cudaSuccess) {
+        size_t pre_free = 0, pre_total = 0;
+        const bool room_ok = reserve_bytes == 0 ||
+                             (cudaMemGetInfo(&pre_free, &pre_total) == cudaSuccess && pre_free >= expert_ring_bytes(cap) + reserve_bytes);
+        if (!room_ok || cudaMalloc((void**) &ring_, expert_ring_bytes(cap)) != cudaSuccess) {
             cudaGetLastError();
             ring_ = nullptr;
             if (!allow_shrink) return false;
             size_t free_b = 0, total_b = 0;
             if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return false;
-            const uint64_t floor = (tier_ ? tier_->free_floor() : 0) + (64ull << 20);
+            const uint64_t floor = (tier_ ? tier_->free_floor() : 0) + (64ull << 20) + reserve_bytes;
             if (free_b <= floor + past || stride_ == 0) return false;
             int fit = (int) ((free_b - floor - past) / (2 * stride_));
             fit = std::min(fit, cap) / kStageExperts * kStageExperts;
@@ -2694,6 +2716,7 @@ private:
     }
 
     static constexpr int kMinSplitShareTokens = 128;
+    static constexpr uint64_t kSplitShareMmqHeadroom = 64ull << 20;
 
     prefill::PeerShare* active_share(int tl) const {
         if (tier_)
@@ -2701,20 +2724,37 @@ private:
         return split_ ? split_share_[(size_t) card_].get() : nullptr;
     }
     int share_peer_take(int tl, const std::vector<int64_t>& ram_rows, int64_t main_rows, double main_bytes,
-                        int64_t peer_rows, int tokens) const {
+                        int64_t peer_rows, int tokens, bool force_split = false) const {
         if (tier_ && tier_->share_for(tl))
             return tier_->peer_take(tl, ram_rows, main_rows, main_bytes, peer_rows, tokens, kPreRouteCycles);
-        if (!split_ || !split_share_[(size_t) card_]) return 0;
+        if (!split_ || (!split_share_[(size_t) card_] && !force_split)) return 0;
         const ExpertLayer& el = m_.pack().experts[(size_t) (tl + tier_lo_c_)];
         const prefill::ShareRates& r = split_share_rates_[(size_t) card_];
         const double in_row = (double) (prefill::mmq::q8_bytes(2, g_.n_latent) - prefill::mmq::q8_bytes(1, g_.n_latent));
-        // With weighted_sum enabled on split_share_, peer returns only [R, L] once per layer (~K/2x less PCIe return).
-        const double out_row = 4.0 * (double) g_.n_latent / (double) std::max(1, g_.n_used / 2);
+        const double out_row = 4.0 * (double) g_.n_latent;
         const double lead = r.sm_hz0 > 0 ? (double) tokens * kPreRouteCycles / r.sm_hz0 : 0.0;
         return prefill::peer_take(r, ram_rows, main_rows, main_bytes, peer_rows, (double) el.blob_bytes, in_row, out_row, lead);
     }
-    void open_split_shares(int total) {
-        if (!split_ || total < kMinSplitShareTokens || m_.card_device(0) == m_.card_device(1)) return;
+    prefill::PeerShare::Dims split_share_dims(int cap_tok, int lrows, int bufs) const {
+        prefill::PeerShare::Dims d;
+        d.n_embd = g_.n_latent;
+        d.n_ff = g_.n_ff_exp;
+        d.launch_experts = 6;
+        d.launch_rows = lrows;
+        d.stage_bufs = bufs;
+        d.bufs = bufs;
+        d.group_bytes = stride_ * (size_t) d.launch_experts;
+        d.act_bytes = prefill::mmq::q8_bytes(cap_tok, g_.n_latent);
+        d.max_tokens = cap_tok;
+        d.max_rows = (int64_t) cap_tok * g_.n_used;
+        d.n_expert = g_.n_expert;
+        return d;
+    }
+    uint64_t split_share_room(int cap_tok) const {
+        const prefill::PeerShare::Dims d = split_share_dims(cap_tok, 2048, 3);
+        return prefill::PeerShare::peer_bytes(d) + (uint64_t) d.act_bytes + kSplitShareMmqHeadroom;
+    }
+    void init_split_share_rates() {
         const double macs = 3.0 * (double) g_.n_latent * (double) g_.n_ff_exp;
         const core::DeviceRates r[2] = {core::device_rates(m_.card_device(0)), core::device_rates(m_.card_device(1))};
         for (int c = 0; c < 2; ++c) {
@@ -2725,21 +2765,13 @@ private:
             split_share_rates_[c].rows1 = rp.sm_hz * prefill::kMmqMacsPerSmCycle / macs;
             split_share_rates_[c].sm_hz0 = rm.sm_hz;
         }
+    }
+    void open_split_shares(int total) {
+        if (!split_ || total < kMinSplitShareTokens || m_.card_device(0) == m_.card_device(1)) return;
+        init_split_share_rates();
         const int cap_tok = std::min(std::max(total, kMaxWindow), kMaxChunk);
         const auto try_open = [&](int c, int lrows, int bufs) -> bool {
-            prefill::PeerShare::Dims d;
-            d.n_embd = g_.n_latent;
-            d.n_ff = g_.n_ff_exp;
-            d.launch_experts = 6;
-            d.launch_rows = lrows;
-            d.stage_bufs = bufs;
-            d.bufs = bufs;
-            d.weighted_sum = true;
-            d.group_bytes = stride_ * (size_t) d.launch_experts;
-            d.act_bytes = prefill::mmq::q8_bytes(cap_tok, g_.n_latent);
-            d.max_tokens = cap_tok;
-            d.max_rows = (int64_t) cap_tok * g_.n_used;
-            d.n_expert = g_.n_expert;
+            const prefill::PeerShare::Dims d = split_share_dims(cap_tok, lrows, bufs);
             auto sh = std::make_unique<prefill::PeerShare>();
             std::string ignore;
             if (!sh->open(m_.card_device(c), m_.card_device(1 - c), d, ignore)) return false;
@@ -2822,7 +2854,7 @@ private:
                 if (!src.dev) main_bytes += (double) el.blob_bytes;
             }
         }
-        const int take = share_peer_take(tl, ram_rows, main_rows, main_bytes, peer_rows, tokens);
+        const int take = share_peer_take(tl, ram_rows, main_rows, main_bytes, peer_rows, tokens, ring_probe);
         for (int i = 0; i < take; ++i) away[(size_t) ram[(size_t) i]] = 1;
         return away;
     }
@@ -3287,16 +3319,11 @@ private:
             if (ok && !ids_done_ && cudaEventCreateWithFlags(&ids_done_, cudaEventDisableTiming) != cudaSuccess) ok = false;
             if (ok && h_ids_prompt_cap_ < n_pairs) {
                 if (h_ids_prompt_) cudaFreeHost(h_ids_prompt_);
-                if (h_rw_prompt_) cudaFreeHost(h_rw_prompt_);
                 h_ids_prompt_ = nullptr;
-                h_rw_prompt_ = nullptr;
                 h_ids_prompt_cap_ = 0;
-                if (cudaMallocHost((void**) &h_ids_prompt_, n_pairs * 4) == cudaSuccess &&
-                    cudaMallocHost((void**) &h_rw_prompt_, n_pairs * 4) == cudaSuccess) {
+                if (cudaMallocHost((void**) &h_ids_prompt_, n_pairs * 4) == cudaSuccess) {
                     h_ids_prompt_cap_ = n_pairs;
                 } else {
-                    if (h_ids_prompt_) { cudaFreeHost(h_ids_prompt_); h_ids_prompt_ = nullptr; }
-                    if (h_rw_prompt_) { cudaFreeHost(h_rw_prompt_); h_rw_prompt_ = nullptr; }
                     ok = false;
                 }
             }
@@ -3304,7 +3331,6 @@ private:
                 cudaEventRecord(ids_ready_, stream_) == cudaSuccess &&
                 cudaStreamWaitEvent(ids_st_, ids_ready_, 0) == cudaSuccess &&
                 cudaMemcpyAsync(h_ids_prompt_, ids_, n_pairs * 4, cudaMemcpyDeviceToHost, ids_st_) == cudaSuccess &&
-                cudaMemcpyAsync(h_rw_prompt_, rw_, n_pairs * 4, cudaMemcpyDeviceToHost, ids_st_) == cudaSuccess &&
                 cudaEventRecord(ids_done_, ids_st_) == cudaSuccess) {
                 ids_overlapped_ = true;
             } else {
@@ -3510,23 +3536,18 @@ private:
         if (xq_tok_) mmq::quantize(xlat_, nullptr, xq_tok_, el.gu_type, L, L, R, st);
         const double t0 = now_ms();
         const int32_t* hids = nullptr;
-        const float* hrw = nullptr;
         if (ids_overlapped_) {
             ids_overlapped_ = false;
             cudaEventSynchronize(ids_done_);
             hids = h_ids_prompt_;
-            hrw = h_rw_prompt_;
         } else {
             hid_.resize(n_pairs);
-            hrw_prompt_.resize(n_pairs);
             cudaStreamSynchronize(st);
             stage_at_ = 0;   // the stream has drained: what was staged is read
             stage_lim_ = kStageInts / 2;
             stage_half_ = 0;
             basalt::core::device_copy(hid_.data(), ids_, n_pairs * 4, cudaMemcpyDeviceToHost);
-            basalt::core::device_copy(hrw_prompt_.data(), rw_, n_pairs * 4, cudaMemcpyDeviceToHost);
             hids = hid_.data();
-            hrw = hrw_prompt_.data();
         }
         const double t1 = now_ms();
         t_pre_ms_ += t1 - t0;
@@ -3604,12 +3625,10 @@ private:
                 }
             }
         } peer_guard{share, peer_running, st};
-        const bool peer_weighted = !peer.empty() && split_ && share && share == split_share_[(size_t) card_].get();
-        if (!peer.empty()) {   // its rows after the main card's (or accumulated directly into lat_out_ when peer_weighted)
+        if (!peer.empty()) {   // its rows after the main card's
             int64_t at = 0;
             for (int e : used) at += by_count(e);
             std::vector<std::vector<int32_t>> tok(peer.size());
-            std::vector<std::vector<float>> wt(peer_weighted ? peer.size() : 0);
             std::vector<prefill::PeerShare::Expert> ex;
             ex.reserve(peer.size());
             int64_t end = at;
@@ -3618,28 +3637,19 @@ private:
                 const core::ExpertTier::Source src = tier_->locate(tl, e);
                 const int32_t i0 = by_off_[(size_t) e], i1 = by_off_[(size_t) e + 1];
                 tok[i].reserve((size_t) (i1 - i0));
-                if (peer_weighted) wt[i].reserve((size_t) (i1 - i0));
                 for (int32_t idx = i0; idx < i1; ++idx) {
                     const int32_t p = by_pairs_[(size_t) idx];
                     tok[i].push_back(p / K);
-                    if (peer_weighted) {
-                        wt[i].push_back(hrw[p]);
-                        map_h_[(size_t) p] = -1;
-                        ++end;
-                    } else {
-                        map_h_[(size_t) p] = (int32_t) end++;
-                    }
+                    map_h_[(size_t) p] = (int32_t) end++;
                 }
                 prefill::PeerShare::Expert x1;
                 x1.blob = src.peer ? src.peer : src.pinned;
                 x1.on_peer = src.peer != nullptr;
                 x1.tok = tok[i].data();
-                x1.w = peer_weighted ? wt[i].data() : nullptr;
                 x1.n = (int) tok[i].size();
                 ex.push_back(x1);
             }
-            float* peer_dst = peer_weighted ? lat_out_ : (pair_rows_ + (size_t) at * L);
-            if (!share->run(share_layer(tl), xlat_, R, ex, peer_dst, st, err)) return false;
+            if (!share->run(share_layer(tl), xlat_, R, ex, pair_rows_ + (size_t) at * L, st, err)) return false;
             peer_running = true;
             n_peer_rows_ += end - at;
         }
@@ -3840,7 +3850,7 @@ private:
         // put_i32 copies map_h_ synchronously into mapped stage_h_ (and auto-drains only if stage_h_ wraps),
         // so no stream sync is needed here — moe_tail and layer l+1 can queue immediately onto st.
         put_i32(pair_map_, map_h_.data(), n_pairs);
-        weighted_sum_tokens(pair_rows_, pair_map_, rw_, R, K, L, lat_out_, st, peer_weighted ? lat_out_ : nullptr);
+        weighted_sum_tokens(pair_rows_, pair_map_, rw_, R, K, L, lat_out_, st);
         // Flip between the two halves of mapped stage_h_ across layers so put_i32 never wraps and stalls mid-MoE
         // when overlapped router D2H skips the per-layer cudaStreamSynchronize.
         if (stage_ev_[stage_half_] || cudaEventCreateWithFlags(&stage_ev_[stage_half_], cudaEventDisableTiming) == cudaSuccess) {
@@ -4813,7 +4823,6 @@ private:
     cudaEvent_t ids_ready_ = nullptr, ids_done_ = nullptr;
     bool ids_overlapped_ = false;
     int32_t* h_ids_prompt_ = nullptr;
-    float* h_rw_prompt_ = nullptr;
     size_t h_ids_prompt_cap_ = 0;
     size_t stride_ = 0;
     uint64_t launch_ = 0;
@@ -4839,7 +4848,6 @@ private:
     const std::function<void(int)>* prefill_live_ = nullptr;
     int prefill_t0_ = 0, prefill_n_ = 0;
     std::vector<int32_t> hid_, by_off_, by_cur_, by_pairs_, map_h_, tok_buf_, bounds_buf_;
-    std::vector<float> hrw_prompt_;
     const float** rowptr_d_ = nullptr;
     const float** h_rowptr_ = nullptr;
     WindowPlan* h_plan_ = nullptr;
