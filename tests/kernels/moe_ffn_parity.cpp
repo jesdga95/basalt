@@ -370,7 +370,7 @@ int main() {
         CK(cudaMalloc(&gq, (size_t) RW * H)); CK(cudaMalloc(&gs, (size_t) RW * H / 16 * 4));
         CK(cudaMalloc(&h1g, (size_t) RW * K * F * 4)); CK(cudaMalloc(&h2g, (size_t) RW * K * F * 4));
         CK(cudaMalloc(&y1g, (size_t) RW * K * H * 4)); CK(cudaMalloc(&y2g, (size_t) RW * K * H * 4));
-        CK(cudaMalloc(&gb, (E + 1) * 4)); CK(cudaMalloc(&gp, (size_t) RW * K * 4)); CK(cudaMalloc(&ga, (E + 1) * 4));
+        CK(cudaMalloc(&gb, (E + 1) * 4)); CK(cudaMalloc(&gp, (size_t) RW * K * 4)); CK(cudaMalloc(&ga, (size_t) (1 + moe::group_items_max(E, RW, K)) * 4));
         moe::quantize(dgx, RW, H, gq, gs, nullptr);
         int bad_g = 0;
         for (const int rows : {1, 3, 8, 17, 32, 64, 128}) {
@@ -398,12 +398,12 @@ int main() {
         }
         fails += bad_g != 0;
         std::printf("microbench, per-pair vs grouped (group_pairs included), per call:\n");
-        for (const int rows : {8, 16, 32, 64, 128}) {
+        for (const auto& [rows, spread] : {std::pair<int, int>{8, E}, {16, E}, {32, E}, {64, E}, {128, E}, {64, 24}, {128, 24}}) {
             std::vector<int32_t> gi((size_t) rows * K);
             for (int t = 0; t < rows; ++t) {
                 std::vector<int> all(E);
                 std::iota(all.begin(), all.end(), 0);
-                std::shuffle(all.begin(), all.end(), rng);
+                std::shuffle(all.begin(), all.begin() + spread, rng);
                 for (int k = 0; k < K; ++k) gi[(size_t) t * K + k] = all[(size_t) k];
             }
             int32_t* dgi = up(gi);
@@ -425,7 +425,7 @@ int main() {
                 moe::gate_up_grouped(ex, gq, gs, gb, gp, ga, rows, K, h2g, nullptr);
                 moe::down_grouped(ex, h2g, gb, gp, ga, rows, K, y2g, nullptr);
             });
-            std::printf("  %3d rows: per-pair %8.1f us   grouped %8.1f us\n", rows, pp, gg);
+            std::printf("  %3d rows, experts from %3d: per-pair %8.1f us   grouped %8.1f us\n", rows, spread, pp, gg);
             cudaFree(dgi);
         }
         cudaFree(dgx); cudaFree(gq); cudaFree(gs); cudaFree(h1g); cudaFree(h2g); cudaFree(y1g); cudaFree(y2g);

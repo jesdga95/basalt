@@ -111,6 +111,7 @@ struct MoeScratch {
     float* gsh = nullptr;
     int32_t *tile_off = nullptr, *blk_off = nullptr;   // [experts + 1] each: the tiles and GEMM blocks by expert
     int32_t *bounds = nullptr, *tok = nullptr, *dst = nullptr, *exp = nullptr;   // the pairs by expert
+    int32_t* items = nullptr;    // a wide decode window's grouped work items (moe::group_pairs)
     float* logits = nullptr;     // [tile][experts + 1]: the router's outputs, then the shared expert's gate
     int8_t* xq = nullptr;        // [tile][hidden]: the normed rows rounded to INT8 for the experts
     float* xs = nullptr;         // [tile][hidden / 16]: their scales

@@ -51,13 +51,14 @@ void gate_up(const Experts& e, const int8_t* xq, const float* xs, const int32_t*
 void down(const Experts& e, const float* h, const int32_t* idx, int T, int n_used, float* y, void* stream);
 
 /// The same h and y with each expert's weights read once for all its pairs (a wide decode window's): the pairs by expert in
-/// pair order (group_pairs: bounds [n_expert + 1], pair [T * n_used], act [n_expert + 1] the experts that have pairs, in
-/// order, their count in act[n_expert]), then each expert's rows against every one of its pairs. A pair's sums are formed
-/// exactly as gate_up's and down's (the same operations in the same order), so h and y are bitwise theirs at any T.
-void group_pairs(const int32_t* idx, int T, int n_used, int n_expert, int32_t* bounds, int32_t* pair, int32_t* act, void* stream);
+/// pair order (group_pairs: bounds [n_expert + 1], pair [T * n_used], and `items` [1 + group_items_max] the work items, up
+/// to eight pairs of one expert each), then each item's expert rows against its pairs. A pair's sums are formed exactly as
+/// gate_up's and down's (the same operations in the same order), so h and y are bitwise theirs at any T.
+int group_items_max(int n_expert, int T, int n_used);
+void group_pairs(const int32_t* idx, int T, int n_used, int n_expert, int32_t* bounds, int32_t* pair, int32_t* items, void* stream);
 void gate_up_grouped(const Experts& e, const int8_t* xq, const float* xs, const int32_t* bounds, const int32_t* pair,
-                     const int32_t* act, int T, int n_used, float* h, void* stream);
-void down_grouped(const Experts& e, const float* h, const int32_t* bounds, const int32_t* pair, const int32_t* act, int T,
+                     const int32_t* items, int T, int n_used, float* h, void* stream);
+void down_grouped(const Experts& e, const float* h, const int32_t* bounds, const int32_t* pair, const int32_t* items, int T,
                   int n_used, float* y, void* stream);
 
 /// resid[t][c] (BF16) = resid[t][c] + sum_k wgt[t][k] y[t * n_used + k][c] + sigmoid(sgate[t * ld]) shared[t][c], in fp32,

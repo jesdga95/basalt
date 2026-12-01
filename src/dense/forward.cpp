@@ -379,9 +379,9 @@ void moe_apply(Model& m, const Layer& L, uint16_t* resid, const float* xn, const
         } else {
             kernels::moe::quantize(x, n, H, ms.xq, ms.xs, s);
             if (n >= kMoeGroupedRows) {   // a wide window: each expert's weights read once for its pairs (the same bits)
-                kernels::moe::group_pairs(ms.idx, n, K, E, ms.bounds, ms.dst, ms.tile_off, s);
-                kernels::moe::gate_up_grouped(ex, ms.xq, ms.xs, ms.bounds, ms.dst, ms.tile_off, n, K, ms.h, s);
-                kernels::moe::down_grouped(ex, ms.h, ms.bounds, ms.dst, ms.tile_off, n, K, ms.y, s);
+                kernels::moe::group_pairs(ms.idx, n, K, E, ms.bounds, ms.dst, ms.items, s);
+                kernels::moe::gate_up_grouped(ex, ms.xq, ms.xs, ms.bounds, ms.dst, ms.items, n, K, ms.h, s);
+                kernels::moe::down_grouped(ex, ms.h, ms.bounds, ms.dst, ms.items, n, K, ms.y, s);
             } else {
                 kernels::moe::gate_up(ex, ms.xq, ms.xs, ms.idx, n, K, ms.h, s);
                 kernels::moe::down(ex, ms.h, ms.idx, n, K, ms.y, s);

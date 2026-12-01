@@ -7,6 +7,7 @@
 #include "basalt/kernels/gdn_prompt.hpp"
 #include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/logprobs.hpp"
+#include "basalt/kernels/moe_ffn.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/prefill/moe_fp4.hpp"
 #include "basalt/prefill/fp4_dense.hpp"
@@ -690,7 +691,8 @@ bool moe_scratch(const Model& m, Arena& arena, MoeScratch& ms, size_t R, bool gr
     const size_t a4x = grouped ? prefill::fp4::token_bytes((int64_t) R, 2 * (int64_t) H) : 0;
     const size_t a4h = grouped ? prefill::fp4::a4_bytes((int64_t) P, 2 * (int64_t) F, (int) E) : 0;
     const size_t gsx = grouped ? R : 0, gsh = grouped ? prefill::fp4::scale_count((int64_t) P, (int) E) : 0;
-    if (!arena.reserve(floats * 4 + 4 * P * 4 + 2 * (E + 1) * 4 + R * H + R * H / 4 + a4x + a4h + (gsx + gsh) * 4 + 16 * 256))
+    const size_t items = 1 + (size_t) kernels::moe::group_items_max((int) E, (int) R, (int) K);
+    if (!arena.reserve(floats * 4 + 4 * P * 4 + 2 * (E + 1) * 4 + items * 4 + R * H + R * H / 4 + a4x + a4h + (gsx + gsh) * 4 + 17 * 256))
         return false;
     ms.logits = arena.take<float>(R * (E + 1));
     ms.xq = arena.take<int8_t>(R * H);
@@ -712,7 +714,8 @@ bool moe_scratch(const Model& m, Arena& arena, MoeScratch& ms, size_t R, bool gr
     ms.tok = arena.take<int32_t>(P);
     ms.dst = arena.take<int32_t>(P);
     ms.exp = arena.take<int32_t>(P);
-    return ms.exp != nullptr;
+    ms.items = arena.take<int32_t>(items);
+    return ms.items != nullptr;
 }
 }  // namespace
 

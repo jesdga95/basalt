@@ -39,6 +39,37 @@ __device__ __forceinline__ float warp_sum(float v) {
     return v;
 }
 
+// warp_sum of N values at once (N a power of two up to 32), every sum's tree warp_sum's (lane l with l ^ 16, then ^ 8,
+// ^ 4, ^ 2, ^ 1; each add the same pair of operands): while values remain, a level's lanes keep half of them, the half
+// their bit picks, and add the partner's; past that the one value goes on as in warp_sum. Lane l ends with the sum of
+// value sum_index<N>(l).
+template <int N> __device__ __forceinline__ float warp_sums(float (&v)[N]) {
+    const int lane = threadIdx.x & 31;
+    int n = N;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        if (n > 1) {
+            const bool hi = lane & o;
+#pragma unroll
+            for (int j = 0; j < N / 2; ++j) {
+                if (j >= n / 2) break;
+                const float send = hi ? v[j] : v[j + n / 2], keep = hi ? v[j + n / 2] : v[j];
+                v[j] = keep + __shfl_xor_sync(0xffffffffu, send, o);
+            }
+            n /= 2;
+        } else {
+            v[0] += __shfl_xor_sync(0xffffffffu, v[0], o);
+        }
+    }
+    return v[0];
+}
+template <int N> __device__ __forceinline__ int sum_index(int lane) {
+    int j = 0, n = N;
+    for (int o = 16; o > 0 && n > 1; o >>= 1, n /= 2)
+        if (lane & o) j += n / 2;
+    return j;
+}
+
 // four E2M1 codes (the nibbles of the low 16 bits of h, the lowest first) as four INT8 holding twice their values
 __device__ __forceinline__ int e2m1x4_s8(unsigned h) {
     const unsigned mag = __byte_perm(0x03020100u, 0x0C080604u, h & 0x7777u);                    // 0 1 2 3 | 4 6 8 12
@@ -169,12 +200,15 @@ __global__ void __launch_bounds__(32 * kWarps) down_kernel(Experts e, const floa
 // ---- the grouped forms: an expert's rows once against each of its pairs, every pair's sums as gate_up's and down's
 
 
-// a block: each expert's count, the first entry of its run and the active list (a warp scan), then each pair into its
-// expert's run (the order within a run is free: a pair's sums never meet another's)
+constexpr int kPairChunk = 8;          // the grouped kernels' work item: up to this many pairs of one expert
+
+// a block: each expert's count and the first entry of its run, then each pair into its expert's run (the order within a
+// run is free: a pair's sums never meet another's) and the work items: chunk q of expert e as e | q << 9, every expert's
+// chunks in expert order, their count first
 __global__ void __launch_bounds__(kMaxExperts) group_pairs_kernel(const int32_t* __restrict__ idx, int pairs, int n_expert,
                                                                   int32_t* __restrict__ bounds, int32_t* __restrict__ pair,
-                                                                  int32_t* __restrict__ act) {
-    __shared__ int32_t cnt[kMaxExperts], cur[kMaxExperts], wsum[kMaxExperts / 32], wact[kMaxExperts / 32];
+                                                                  int32_t* __restrict__ items) {
+    __shared__ int32_t cnt[kMaxExperts], cur[kMaxExperts], wsum[kMaxExperts / 32], wch[kMaxExperts / 32];
     pdl_wait();
     pdl_launch_dependents();
     const int e = threadIdx.x, lane = e & 31, w = e >> 5;
@@ -182,26 +216,26 @@ __global__ void __launch_bounds__(kMaxExperts) group_pairs_kernel(const int32_t*
     __syncthreads();
     for (int i = e; i < pairs; i += blockDim.x) atomicAdd(&cnt[idx[i]], 1);
     __syncthreads();
-    const int c = e < n_expert ? cnt[e] : 0, a = c > 0;
-    int incl = c, ai = a;
+    const int c = e < n_expert ? cnt[e] : 0, ch = (c + kPairChunk - 1) / kPairChunk;
+    int incl = c, ci = ch;
 #pragma unroll
     for (int o = 1; o < 32; o <<= 1) {
-        const int v = __shfl_up_sync(0xffffffffu, incl, o), u = __shfl_up_sync(0xffffffffu, ai, o);
-        if (lane >= o) { incl += v; ai += u; }
+        const int v = __shfl_up_sync(0xffffffffu, incl, o), u = __shfl_up_sync(0xffffffffu, ci, o);
+        if (lane >= o) { incl += v; ci += u; }
     }
-    if (lane == 31) { wsum[w] = incl; wact[w] = ai; }
+    if (lane == 31) { wsum[w] = incl; wch[w] = ci; }
     __syncthreads();
-    int base = 0, abase = 0;
-    for (int k = 0; k < w; ++k) { base += wsum[k]; abase += wact[k]; }
-    const int first = base + incl - c;
+    int base = 0, cbase = 0;
+    for (int k = 0; k < w; ++k) { base += wsum[k]; cbase += wch[k]; }
+    const int first = base + incl - c, cfirst = cbase + ci - ch;
     cur[e] = first;
     if (e < n_expert) {
         bounds[e] = first;
-        if (a) act[abase + ai - 1] = e;
+        for (int q = 0; q < ch; ++q) items[1 + cfirst + q] = e | (q << 9);
     }
     if (e == n_expert - 1) {
         bounds[n_expert] = first + c;
-        act[n_expert] = abase + ai;
+        items[0] = cfirst + ch;
     }
     __syncthreads();
     for (int i = e; i < pairs; i += blockDim.x) pair[atomicAdd(&cur[idx[i]], 1)] = i;
@@ -215,32 +249,31 @@ __device__ __forceinline__ int group_dot_s8(const int (&w)[4], const int* __rest
     return __dp4a(w[3], xq4[3], acc);
 }
 
-constexpr int kGroupEntries = 8;       // gate_up_grouped: an expert's pairs staged at a time
-constexpr int kDownEntries = 16;       // down_grouped's
 
-// gate_up for the pairs of expert act[blockIdx.y]: a block kRowsPerBlock output rows as gate_up_kernel's, each warp's rows'
-// words read and converted once for up to kGroupEntries pairs at a time; each pair's sums formed as gate_up_kernel forms
+// gate_up for work item blockIdx.y (up to kPairChunk pairs of one expert): a block kRowsPerBlock output rows as
+// gate_up_kernel's, each warp's rows' words read and converted once for the item's pairs; each pair's sums formed as gate_up_kernel forms
 // them (a lane its blocks' group terms in order, then the warp's butterfly)
 __global__ void __launch_bounds__(32 * kWarps) gate_up_grouped_kernel(Experts e, const int8_t* __restrict__ xq,
                                                                       const float* __restrict__ xs, const int32_t* __restrict__ bounds,
-                                                                      const int32_t* __restrict__ pair, const int32_t* __restrict__ act,
+                                                                      const int32_t* __restrict__ pair, const int32_t* __restrict__ items,
                                                                       int n_used, float* __restrict__ h) {
     extern __shared__ __align__(16) unsigned char smem[];
     pdl_wait();
     pdl_launch_dependents();
-    if ((int) blockIdx.y >= act[e.n_expert]) return;
-    const int ex = act[blockIdx.y], b0 = bounds[ex], b1 = bounds[ex + 1];
+    if ((int) blockIdx.y >= items[0]) return;
+    const int item = items[1 + blockIdx.y], ex = item & 511;
+    const int b0 = bounds[ex] + (item >> 9) * kPairChunk, b1 = min(b0 + kPairChunk, bounds[ex + 1]);
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int hq = e.hidden, hs = e.hidden / 16;
     int8_t* sq = reinterpret_cast<int8_t*>(smem);
-    float* ss = reinterpret_cast<float*>(smem + (size_t) kGroupEntries * hq);
+    float* ss = reinterpret_cast<float*>(smem + (size_t) kPairChunk * hq);
     const uint8_t* blob = e.base + (size_t) ex * e.blob;
     const size_t row_bytes = (size_t) (e.hidden / 64) * 36, mat = (size_t) e.ff * row_bytes;
     const float* tail = reinterpret_cast<const float*>(blob + 3 * mat);
     const float s_gate = tail[0], s_up = tail[1];
     const int blocks = e.hidden / 64;
-    for (int c0 = b0; c0 < b1; c0 += kGroupEntries) {
-        const int n = min(kGroupEntries, b1 - c0);
+    for (int c0 = b0; c0 < b1; c0 += kPairChunk) {
+        const int n = min(kPairChunk, b1 - c0);
         __syncthreads();
         for (int i = 0; i < n; ++i) {
             const int t = pair[c0 + i] / n_used;
@@ -253,9 +286,9 @@ __global__ void __launch_bounds__(32 * kWarps) gate_up_grouped_kernel(Experts e,
         for (int jr = 0; jr < kRowsPerWarp; ++jr) {
             const int r = blockIdx.x * kRowsPerBlock + warp * kRowsPerWarp + jr;
             if (r >= e.ff) break;
-            float sg[kGroupEntries], su[kGroupEntries];
+            float sg[kPairChunk], su[kPairChunk];
 #pragma unroll
-            for (int i = 0; i < kGroupEntries; ++i) sg[i] = su[i] = 0.0f;
+            for (int i = 0; i < kPairChunk; ++i) sg[i] = su[i] = 0.0f;
             for (int b = lane; b < blocks; b += 32) {
                 const uint32_t* wg = reinterpret_cast<const uint32_t*>(blob + (size_t) r * row_bytes + (size_t) b * 36);
                 const uint32_t* wu = reinterpret_cast<const uint32_t*>(blob + mat + (size_t) r * row_bytes + (size_t) b * 36);
@@ -270,7 +303,7 @@ __global__ void __launch_bounds__(32 * kWarps) gate_up_grouped_kernel(Experts e,
                                        e2m1x4_s8(vu[2 + 2 * s] & 0xFFFFu), e2m1x4_s8(vu[2 + 2 * s] >> 16)};
                     const float wsg = ue4m3((vg[0] >> (8 * s)) & 0xFF) * 0.5f, wsu = ue4m3((vu[0] >> (8 * s)) & 0xFF) * 0.5f;
 #pragma unroll
-                    for (int i = 0; i < kGroupEntries; ++i) {
+                    for (int i = 0; i < kPairChunk; ++i) {
                         if (i >= n) break;
                         const int* x4 = reinterpret_cast<const int*>(sq + (size_t) i * hq + 64 * b + 16 * s);
                         const float xsv = ss[i * hs + 4 * b + s];
@@ -280,37 +313,40 @@ __global__ void __launch_bounds__(32 * kWarps) gate_up_grouped_kernel(Experts e,
                     }
                 }
             }
+            float v[2 * kPairChunk];   // the gate sums, then the up sums
 #pragma unroll
-            for (int i = 0; i < kGroupEntries; ++i) {
-                if (i >= n) break;
-                const float g = warp_sum(sg[i]) * s_gate;
-                const float u = warp_sum(su[i]) * s_up;
-                if (lane == 0) h[(size_t) pair[c0 + i] * e.ff + r] = silu(g) * u;
+            for (int i = 0; i < kPairChunk; ++i) { v[i] = sg[i]; v[kPairChunk + i] = su[i]; }
+            const float mine = warp_sums<2 * kPairChunk>(v), other = __shfl_xor_sync(0xffffffffu, mine, 16);
+            const int i = sum_index<2 * kPairChunk>(lane);   // i < kPairChunk: a gate sum, its up sum in lane ^ 16
+            if (i < n && (lane & 1) == 0) {
+                const float g = mine * s_gate, u = other * s_up;
+                h[(size_t) pair[c0 + i] * e.ff + r] = silu(g) * u;
             }
         }
     }
 }
 
-// down for the pairs of expert act[blockIdx.y]: each pair's h rounded to INT8 as down_kernel does, a lane a group of 16 of
-// the ff inputs, each row's words read and converted once for up to kDownEntries pairs at a time
+// down for work item blockIdx.y: each pair's h rounded to INT8 as down_kernel does, a lane a group of 16 of the ff
+// inputs, each row's words read and converted once for the item's pairs
 __global__ void __launch_bounds__(32 * kWarps) down_grouped_kernel(Experts e, const float* __restrict__ h,
                                                                    const int32_t* __restrict__ bounds, const int32_t* __restrict__ pair,
-                                                                   const int32_t* __restrict__ act, float* __restrict__ y) {
+                                                                   const int32_t* __restrict__ items, float* __restrict__ y) {
     extern __shared__ __align__(16) unsigned char smem[];
     pdl_wait();
     pdl_launch_dependents();
-    if ((int) blockIdx.y >= act[e.n_expert]) return;
-    const int ex = act[blockIdx.y], b0 = bounds[ex], b1 = bounds[ex + 1];
+    if ((int) blockIdx.y >= items[0]) return;
+    const int item = items[1 + blockIdx.y], ex = item & 511;
+    const int b0 = bounds[ex] + (item >> 9) * kPairChunk, b1 = min(b0 + kPairChunk, bounds[ex + 1]);
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int ng = e.ff / 16;
     int8_t* sq = reinterpret_cast<int8_t*>(smem);
-    float* ss = reinterpret_cast<float*>(smem + (size_t) kDownEntries * e.ff);
+    float* ss = reinterpret_cast<float*>(smem + (size_t) kPairChunk * e.ff);
     const uint8_t* blob = e.base + (size_t) ex * e.blob;
     const size_t gu_row = (size_t) (e.hidden / 64) * 36, row_bytes = (size_t) (e.ff / 64) * 36;
     const uint8_t* down = blob + 2 * (size_t) e.ff * gu_row;
     const float s_down = reinterpret_cast<const float*>(down + (size_t) e.hidden * row_bytes)[2];
-    for (int c0 = b0; c0 < b1; c0 += kDownEntries) {
-        const int n = min(kDownEntries, b1 - c0);
+    for (int c0 = b0; c0 < b1; c0 += kPairChunk) {
+        const int n = min(kPairChunk, b1 - c0);
         __syncthreads();
         for (int j = threadIdx.x; j < n * ng; j += blockDim.x) {
             const int i = j / ng, gq = j - i * ng;
@@ -321,9 +357,9 @@ __global__ void __launch_bounds__(32 * kWarps) down_grouped_kernel(Experts e, co
         for (int jr = 0; jr < kRowsPerWarp; ++jr) {
             const int c = blockIdx.x * kRowsPerBlock + warp * kRowsPerWarp + jr;
             if (c >= e.hidden) break;
-            float sum[kDownEntries];
+            float sum[kPairChunk];
 #pragma unroll
-            for (int i = 0; i < kDownEntries; ++i) sum[i] = 0.0f;
+            for (int i = 0; i < kPairChunk; ++i) sum[i] = 0.0f;
             for (int g = lane; g < ng; g += 32) {
                 const uint8_t* blk = down + (size_t) c * row_bytes + (size_t) (g >> 2) * 36;
                 const unsigned sc = (unsigned) blk[g & 3];
@@ -332,18 +368,15 @@ __global__ void __launch_bounds__(32 * kWarps) down_grouped_kernel(Experts e, co
                 const int cw[4] = {e2m1x4_s8(w0 & 0xFFFFu), e2m1x4_s8(w0 >> 16), e2m1x4_s8(w1 & 0xFFFFu), e2m1x4_s8(w1 >> 16)};
                 const float ws = ue4m3(sc) * 0.5f;
 #pragma unroll
-                for (int i = 0; i < kDownEntries; ++i) {
+                for (int i = 0; i < kPairChunk; ++i) {
                     if (i >= n) break;
                     const int gi = group_dot_s8(cw, reinterpret_cast<const int*>(sq + (size_t) i * e.ff + 16 * g));
                     sum[i] += (float) gi * (ws * ss[i * ng + g]);
                 }
             }
-#pragma unroll
-            for (int i = 0; i < kDownEntries; ++i) {
-                if (i >= n) break;
-                const float v = warp_sum(sum[i]);
-                if (lane == 0) y[(size_t) pair[c0 + i] * e.hidden + c] = v * s_down;
-            }
+            const float v = warp_sums<kPairChunk>(sum);
+            const int i = sum_index<kPairChunk>(lane);
+            if (i < n && (lane & 3) == 0) y[(size_t) pair[c0 + i] * e.hidden + c] = v * s_down;
         }
     }
 }
@@ -559,33 +592,35 @@ void down(const Experts& e, const float* h, const int32_t* idx, int T, int n_use
     check("moe down");
 }
 
-void group_pairs(const int32_t* idx, int T, int n_used, int n_expert, int32_t* bounds, int32_t* pair, int32_t* act, void* stream) {
+int group_items_max(int n_expert, int T, int n_used) { return std::min(n_expert, T * n_used) + (T * n_used + kPairChunk - 1) / kPairChunk; }
+
+void group_pairs(const int32_t* idx, int T, int n_used, int n_expert, int32_t* bounds, int32_t* pair, int32_t* items, void* stream) {
     if (T <= 0) return;
     if (n_expert > kMaxExperts) {
         basalt::log::error("basalt", "moe group_pairs: %d experts, %d pairs", n_expert, T * n_used);
         std::abort();
     }
-    launch_pdl(group_pairs_kernel, dim3(1), dim3(kMaxExperts), 0, (cudaStream_t) stream, idx, T * n_used, n_expert, bounds, pair, act);
+    launch_pdl(group_pairs_kernel, dim3(1), dim3(kMaxExperts), 0, (cudaStream_t) stream, idx, T * n_used, n_expert, bounds, pair, items);
     check("moe group_pairs");
 }
 
 void gate_up_grouped(const Experts& e, const int8_t* xq, const float* xs, const int32_t* bounds, const int32_t* pair,
-                     const int32_t* act, int T, int n_used, float* h, void* stream) {
+                     const int32_t* items, int T, int n_used, float* h, void* stream) {
     if (T <= 0) return;
-    const size_t smem = (size_t) kGroupEntries * ((size_t) e.hidden + (size_t) e.hidden / 16 * sizeof(float));
-    const unsigned ny = (unsigned) std::min(e.n_expert, T * n_used);
+    const size_t smem = (size_t) kPairChunk * ((size_t) e.hidden + (size_t) e.hidden / 16 * sizeof(float));
+    const unsigned ny = (unsigned) group_items_max(e.n_expert, T, n_used);
     launch_pdl(gate_up_grouped_kernel, dim3((unsigned) ((e.ff + kRowsPerBlock - 1) / kRowsPerBlock), ny), dim3(32 * kWarps), smem,
-               (cudaStream_t) stream, e, xq, xs, bounds, pair, act, n_used, h);
+               (cudaStream_t) stream, e, xq, xs, bounds, pair, items, n_used, h);
     check("moe gate_up_grouped");
 }
 
-void down_grouped(const Experts& e, const float* h, const int32_t* bounds, const int32_t* pair, const int32_t* act, int T,
+void down_grouped(const Experts& e, const float* h, const int32_t* bounds, const int32_t* pair, const int32_t* items, int T,
                   int n_used, float* y, void* stream) {
     if (T <= 0) return;
-    const size_t smem = (size_t) kDownEntries * ((size_t) e.ff + (size_t) e.ff / 16 * sizeof(float));
-    const unsigned ny = (unsigned) std::min(e.n_expert, T * n_used);
+    const size_t smem = (size_t) kPairChunk * ((size_t) e.ff + (size_t) e.ff / 16 * sizeof(float));
+    const unsigned ny = (unsigned) group_items_max(e.n_expert, T, n_used);
     launch_pdl(down_grouped_kernel, dim3((unsigned) ((e.hidden + kRowsPerBlock - 1) / kRowsPerBlock), ny), dim3(32 * kWarps), smem,
-               (cudaStream_t) stream, e, h, bounds, pair, act, y);
+               (cudaStream_t) stream, e, h, bounds, pair, items, y);
     check("moe down_grouped");
 }
 
