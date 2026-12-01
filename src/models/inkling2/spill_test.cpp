@@ -61,6 +61,16 @@ int main() {
     expect(plan_spill(L, E, stride, gran, rank, 0, 40, p, err) && L * E - p.spilled <= 40, "the keep cap");
     // no profile: the highest numbered experts of every layer in turn
     expect(plan_spill(L, E, stride, gran, {}, 0, L * E - 8, p, err) && p.n_spill[0] == 2 && p.n_spill[3] == 2, "no profile: turns");
+    // looped visit counts without a profile: single-visit layers spill before looped layers; a profile keeps its own order
+    const std::vector<int> visits = {1, 1, 1, 3};
+    expect(plan_spill(L, E, stride, gran, rank, need, -1, p, err, visits) && p.n_spill[3] > 0 && p.n_spill[0] == 0,
+           "visits with profile: the profile's own cold order stands");
+    expect(plan_spill(L, E, stride, gran, {}, 0, L * E - 9, p, err, visits) &&
+               p.n_spill[0] == 3 && p.n_spill[1] == 3 && p.n_spill[2] == 3 && p.n_spill[3] == 0,
+           "visits without profile: single-visit layers take turns first");
+    expect(plan_spill(L, E, stride, gran, {}, 0, 10, p, err, visits) &&
+               p.n_spill[0] == E && p.n_spill[1] == E && p.n_spill[2] == E && p.n_spill[3] == E - 10,
+           "visits without profile: looped layer spills once single-visit layers are all in RAM");
     // more than the experts can give
     SpillPlan q;
     expect(!plan_spill(L, E, stride, gran, rank, p.full + 1, -1, q, err) && !err.empty(), "an impossible need fails");
