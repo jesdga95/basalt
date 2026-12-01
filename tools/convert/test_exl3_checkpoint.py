@@ -5,6 +5,7 @@ import contextlib
 import io
 import json
 import multiprocessing
+import os
 import subprocess
 import sys
 import tempfile
@@ -158,6 +159,16 @@ class NgramTableTest(unittest.TestCase):
             make_ngram(p, scale_bits=0x7BFF)   # the largest finite fp16
             ng = E.NgramTable(p, NG_KV, NG_ROWS)
             self.assertEqual(b"".join(ng._chunks(chunk=1)), b"".join(ng.part().chunks))
+
+    def test_a_table_cut_short_after_its_header_check_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / E.NGRAM_FILE
+            make_ngram(p)
+            ng = E.NgramTable(p, NG_KV, NG_ROWS)
+            os.truncate(p, ng.offset + ng.row_bytes)   # one row left of the table
+            with self.assertRaises(S.ConvertError):
+                for _ in ng._chunks(chunk=ng.row_bytes):
+                    pass
 
     def test_padding_rows_past_the_heads_are_kept_and_too_few_rows_are_refused(self):
         with tempfile.TemporaryDirectory() as tmp:

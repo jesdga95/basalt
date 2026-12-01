@@ -205,7 +205,7 @@ class NgramTable:
             f.seek(self.offset)
             while left > 0:
                 b = f.read(min(step, left))
-                if len(b) % self.row_bytes:
+                if not b or len(b) % self.row_bytes:   # the file shrank after its header was checked
                     raise S.ConvertError(f"{self.path}: short read of the table")
                 scales = np.frombuffer(b, dtype="<u2").reshape(-1, self.row_bytes // 2)[:, 0]
                 bad = np.flatnonzero((scales & 0x7C00) == 0x7C00)
