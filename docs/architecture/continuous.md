@@ -62,8 +62,9 @@ no CPU lookup.
 The placement changes only between windows: `InklingModel::placement_mu` is held over every move of a copy and every grow or
 trim of the caches, and by each window from its admission to its closing sync. A prompt chunk read beside the windows holds it
 while it settles its own caches, then reads without it and stages its RAM experts from RAM, never from the copies a window's
-grow may move meanwhile; it never widens its chunk (the wider chunk takes its memory from the copies). A served pack makes 8
-slots with no `--parallel`: a slot's own buffers stay on the card, and the placement plans the copies beside them.
+grow may move meanwhile; it never widens its chunk (the wider chunk takes its memory from the copies). A slot's window
+rings and convolution rings are a fixed region of the pool, mapped with its first position, so a served pack makes 64 slots
+with no `--parallel` and an idle one costs its counters alone; a lone conversation's placement is the one-slot placement.
 
 ## Row classes
 

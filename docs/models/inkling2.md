@@ -201,8 +201,9 @@ threshold stays 3.
 
 ## Parallel slots
 
-A served pack runs 8 slots (`--parallel N` sets another count), each with its own caches, rings and drafter context; the
-forward's scratch, the prompt path and the drafter's tap are one for all of them. Each slot drafts as the solo loop does
+A served pack runs up to 64 slots (`--parallel N` sets another count), each with its own caches, rings and drafter context;
+the forward's scratch, the prompt path and the drafter's tap are one for all of them. A slot's rings come from the KV pool
+while it holds a conversation, so idle slots leave the card to the expert copies. A slot alone drafts as the solo loop does
 (prompt lookup beside the drafter, a long match taking the window, confident drafts continued from the conversation). The busy slots decode together, one pass through the weights of up to 8 rows
 ([batched decoding](../architecture/batching.md)), the rows going to the drafts likeliest kept. Their full visits' cells come
 from the card's KV pool as each conversation grows, and a new request's prompt reads in 4,096-row chunks of the canonical
