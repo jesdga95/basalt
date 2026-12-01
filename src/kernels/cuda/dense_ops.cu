@@ -11,6 +11,8 @@
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
+#include <type_traits>
+
 #include <cmath>
 #include <cstdlib>
 #include "basalt/log.hpp"
@@ -494,19 +496,35 @@ __device__ __forceinline__ float ldf(const float* p) { return *p; }
 __device__ __forceinline__ float ldf(const __nv_bfloat16* p) { return __bfloat162float(*p); }
 __device__ __forceinline__ void stf(float* p, float v) { *p = v; }
 __device__ __forceinline__ void stf(__nv_bfloat16* p, float v) { *p = __float2bfloat16_rn(v); }
-template <int HDW, class In = float, class QO = float>
+// no segment table: the call's rows are one window's
+struct NoPrepSegs {};
+template <int HDW, class In = float, class QO = float, class Segs = NoPrepSegs>
 // (launched through launch_pdl: the earlier kernels' outputs are read after pdl_wait, so they are not __restrict__)
 __global__ void __launch_bounds__(HDW) attn_qk_prepare_kernel(const In* q_full, const In* k, const In* v,
                                                             const float* __restrict__ q_norm,
                                                             const float* __restrict__ k_norm, float eps, RopeSpec rope,
                                                             const int32_t* pos, int n_head, int n_kv, QO* q_out,
                                                             __half* k_cache, __half* v_cache, int64_t cell0, int q_stride,
-                                                            int64_t cap, const int32_t* cell0_dev, KvInt8 q8, KvFar far_kv) {
+                                                            int64_t cap, const int32_t* cell0_dev, KvInt8 q8, KvFar far_kv,
+                                                            Segs segs) {
     pdl_launch_dependents();
     pdl_wait();
     __shared__ float red[HDW / 32];
     __shared__ float xs[HDW], ks8[HDW], vs8[HDW];
-    const int64_t t = blockIdx.x;
+    int64_t t = blockIdx.x;
+    // a batch window's row t: its inputs and outputs at row t, its cells those of its segment's session from the segment's
+    // first position (the same arithmetic as the segment's own launch)
+    int64_t seg_t = t;
+    if constexpr (!std::is_same_v<Segs, NoPrepSegs>) {
+        int sk = 0;
+        while (sk + 1 < segs.n && t >= segs.row0[sk + 1]) ++sk;
+        seg_t = t - segs.row0[sk];
+        k_cache = (__half*) segs.kc[sk];
+        v_cache = (__half*) segs.vc[sk];
+        cell0_dev = segs.cell0[sk];
+        q8 = segs.q8[sk];
+        far_kv = segs.far[sk];
+    }
     const int j = blockIdx.y, d = threadIdx.x;
     const bool is_q = j < n_head;
     const int head = is_q ? j : j - n_head;
@@ -539,7 +557,7 @@ __global__ void __launch_bounds__(HDW) attn_qk_prepare_kernel(const In* q_full, 
         return;
     }
     const int64_t c0 = cell0_dev ? (int64_t) *cell0_dev : cell0;
-    int64_t cell = cap > 0 ? (c0 + t) % cap : c0 + t;
+    int64_t cell = cap > 0 ? (c0 + seg_t) % cap : c0 + seg_t;
     const bool fa = cell >= far_kv.at;   // a split cache's far cell: its row in the far buffers
     if (fa) cell -= far_kv.at;
     const int64_t at = (cell * n_kv + head) * HDW + d;
@@ -957,11 +975,28 @@ void attn_qk_prepare(const float* q_full, const float* k, const float* v, const 
     const RopeSpec r = rope_tables(rope);
     if (hd == 256)
         launch_pdl(attn_qk_prepare_kernel<256>, grid, dim3(256), 0, (cudaStream_t) stream, q_full, k, v, q_norm, k_norm, eps, r,
-                   pos, n_head, n_kv, q_out, (__half*) k_cache, (__half*) v_cache, cell0, qs, cap, cell0_dev, q8, far_kv);
+                   pos, n_head, n_kv, q_out, (__half*) k_cache, (__half*) v_cache, cell0, qs, cap, cell0_dev, q8, far_kv,
+                   NoPrepSegs{});
     else
         launch_pdl(attn_qk_prepare_kernel<128>, grid, dim3(128), 0, (cudaStream_t) stream, q_full, k, v, q_norm, k_norm, eps, r,
-                   pos, n_head, n_kv, q_out, (__half*) k_cache, (__half*) v_cache, cell0, qs, cap, cell0_dev, q8, far_kv);
+                   pos, n_head, n_kv, q_out, (__half*) k_cache, (__half*) v_cache, cell0, qs, cap, cell0_dev, q8, far_kv,
+                   NoPrepSegs{});
     check("attn_qk_prepare");
+}
+
+void attn_qk_prepare_segs(const float* q_full, const float* k, const float* v, const float* q_norm, const float* k_norm,
+                          float eps, const RopeSpec& rope, const int32_t* pos, int n_head, int n_kv, float* q_out,
+                          const PrepSegs& segs, void* stream) {
+    if (segs.n < 1 || segs.n > kWindowSegsMax || segs.row0[segs.n] <= 0 || rope.rot <= 0 || rope.rot > 256 || rope.rot % 2) {
+        basalt::log::error("basalt", "attn_qk_prepare_segs: invalid arguments");
+        std::exit(1);
+    }
+    const dim3 grid((unsigned) segs.row0[segs.n], (unsigned) (n_head + n_kv));
+    const RopeSpec r = rope_tables(rope);
+    launch_pdl(attn_qk_prepare_kernel<256, float, float, PrepSegs>, grid, dim3(256), 0, (cudaStream_t) stream, q_full, k, v, q_norm,
+               k_norm, eps, r, pos, n_head, n_kv, q_out, (__half*) nullptr, (__half*) nullptr, (int64_t) 0, 512, (int64_t) 0,
+               (const int32_t*) nullptr, KvInt8{}, KvFar{}, segs);
+    check("attn_qk_prepare_segs");
 }
 
 void attn_qk_prepare_bf16(const uint16_t* q_full, const uint16_t* k, const uint16_t* v, const float* q_norm, const float* k_norm,
@@ -979,7 +1014,7 @@ void attn_qk_prepare_bf16(const uint16_t* q_full, const uint16_t* k, const uint1
     const __nv_bfloat16* vv = reinterpret_cast<const __nv_bfloat16*>(v);
     launch_pdl(attn_qk_prepare_kernel<256, __nv_bfloat16, __nv_bfloat16>, grid, dim3(256), 0, (cudaStream_t) stream, qf, kk, vv,
                q_norm, k_norm, eps, r, pos, n_head, n_kv, reinterpret_cast<__nv_bfloat16*>(q_out), (__half*) k_cache, (__half*) v_cache, cell0, 512, (int64_t) 0,
-               (const int32_t*) nullptr, q8, far_kv);
+               (const int32_t*) nullptr, q8, far_kv, NoPrepSegs{});
     check("attn_qk_prepare_bf16");
 }
 

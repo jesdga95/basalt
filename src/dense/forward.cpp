@@ -913,21 +913,26 @@ SegCaches seg_caches(SessionState& st, int ai) {
 void batch_attn(Model& m, const Layer& L, int ai, const BatchSeg* segs, int S, int rows, cudaStream_t s) {
     const Geometry& g = m.g;
     WindowScratch& b = m.ws;
-    const int H = g.n_embd, AQ = g.n_head * g.head_dim, KV = g.n_kv * g.head_dim;
+    const int H = g.n_embd;
     const bool all_wg = on_wg(L.q.type) && L.k.type == L.q.type && L.v.type == L.q.type;
     const void* xq = wnorm(m, b.x, L.attn_norm, all_wg ? nullptr : b.xn, L.q.type, H, rows, g.eps, s);
     prod_group(m, all_wg ? nullptr : b.xn, xq, L.q.type, {{&L.q, b.qfull}, {&L.k, b.k}, {&L.v, b.v}}, rows, s);
-    // each segment's queries and cache cells, then every segment's attention in one launch
+    // every segment's queries and cache cells in one launch, then every segment's attention in one launch
     int row = 0;
     kernels::GqaSeg as[kBatch];
+    kernels::PrepSegs ps;
+    ps.n = S;
     for (int k = 0; k < S; ++k) {
         SessionState& st = *segs[k].st;
         const int T = segs[k].T;
         const int32_t* p0 = batch_pos0(m) + k;
         const SegCaches c = seg_caches(st, ai);
-        kernels::attn_qk_prepare(b.qfull + (size_t) row * 2 * AQ, b.k + (size_t) row * KV, b.v + (size_t) row * KV, L.q_norm,
-                                 L.k_norm, g.eps, g.rope, b.pos + (size_t) row * 3, T, g.n_head, g.n_kv,
-                                 b.qo + (size_t) row * AQ, c.kc, c.vc, segs[k].pos, s, 256, true, 0, p0, c.q8, c.far_kv);
+        ps.row0[k + 1] = row + T;
+        ps.kc[k] = c.kc;
+        ps.vc[k] = c.vc;
+        ps.cell0[k] = p0;
+        ps.q8[k] = c.q8;
+        ps.far[k] = c.far_kv;
         as[k].T = T;
         as[k].k_cache = c.kc;
         as[k].v_cache = c.vc;
@@ -937,6 +942,7 @@ void batch_attn(Model& m, const Layer& L, int ai, const BatchSeg* segs, int S, i
         as[k].far_kv = c.far_kv;
         row += T;
     }
+    kernels::attn_qk_prepare_segs(b.qfull, b.k, b.v, L.q_norm, L.k_norm, g.eps, g.rope, b.pos, g.n_head, g.n_kv, b.qo, ps, s);
     const bool k5 = ai >= 0 && m.o.kv_k8v5;   // the MTP drafter's own cache is fp16
     const bool gated = on_wg(L.o.type) && !k5;
     kernels::gqa_decode_attn_segs(b.qo, g.n_head, g.n_kv, as, S, b.attn, m.o.max_context, gated ? nullptr : b.ao, s,
