@@ -342,6 +342,7 @@ __global__ void __launch_bounds__(128, HD == 128 ? 3 : 1)
         hi_max = max(hi_max, tile_hi[j]);
     }
     const int64_t first_c0 = (int64_t) (r.base + blockIdx.x) * CHUNK;
+    if (first_c0 >= hi_max) return;   // a split past every row's cells: the merge reads none of its rows
     const int64_t own = row_pos0(r);   // cells from the window's first position on are this window's (written just before)
     const int pre = (int) max((int64_t) 0, min((int64_t) CHUNK, own - first_c0));
     if ((int) blockIdx.x < n_chunks && first_c0 < hi_max && pre > 0) load_kv(first_c0, hi_max, 0, pre);
