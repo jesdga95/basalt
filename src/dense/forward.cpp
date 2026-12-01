@@ -948,7 +948,7 @@ void batch_attn(Model& m, const Layer& L, int ai, const BatchSeg* segs, int S, i
         ps.vc[k] = c.vc;
         ps.cell0[k] = p0;
         ps.q8[k] = c.q8;
-        ps.far[k] = c.far_kv;
+        ps.far_kv[k] = c.far_kv;
         as[k].T = T;
         as[k].k_cache = c.kc;
         as[k].v_cache = c.vc;

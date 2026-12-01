@@ -80,7 +80,7 @@ struct PrepSegs {
     uint16_t* vc[kWindowSegsMax] = {};
     const int32_t* cell0[kWindowSegsMax] = {};
     KvInt8 q8[kWindowSegsMax] = {};
-    KvFar far[kWindowSegsMax] = {};
+    KvFar far_kv[kWindowSegsMax] = {};
 };
 void attn_qk_prepare_segs(const float* q_full, const float* k, const float* v, const float* q_norm, const float* k_norm,
                           float eps, const RopeSpec& rope, const int32_t* pos, int n_head, int n_kv, float* q_out,

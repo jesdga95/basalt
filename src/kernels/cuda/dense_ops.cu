@@ -524,7 +524,7 @@ __global__ void __launch_bounds__(HDW) attn_qk_prepare_kernel(const In* q_full, 
         v_cache = (__half*) segs.vc[sk];
         cell0_dev = segs.cell0[sk];
         q8 = segs.q8[sk];
-        far_kv = segs.far[sk];
+        far_kv = segs.far_kv[sk];
     }
     const int j = blockIdx.y, d = threadIdx.x;
     const bool is_q = j < n_head;
