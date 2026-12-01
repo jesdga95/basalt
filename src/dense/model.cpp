@@ -83,7 +83,9 @@ int64_t widest_input(const Geometry& g) {
     return (int64_t) std::max<size_t>({(size_t) g.n_embd, (size_t) g.n_ff, (size_t) g.value_width(), AQ, 2 * (size_t) g.n_embd});
 }
 // a window's activation buffers for the widest input: the window gemm's bf16 rows, MMQ's q8_1 rows
-size_t act_slot(const Geometry& g) { return (kernels::wgemm::act_bytes(widest_input(g)) + 255) / 256 * 256; }
+size_t act_slot(const Geometry& g) {
+    return (kernels::wgemm::act_bytes(widest_input(g)) * (kBatch / kernels::wgemm::kRows) + 255) / 256 * 256;
+}
 size_t q8_slot(const Geometry& g) { return (prefill::mmq::q8_bytes(kBatch, widest_input(g)) + 255) / 256 * 256; }
 
 // The window gemm's split-K workspace for every call a window makes (forward.cpp): the groups and each matrix alone, in
@@ -127,8 +129,8 @@ void wgemm_need(const Geometry& g, size_t& partial, size_t& tickets) {
             if (!ok || (f != wg::Format::Nvfp4 && sh.epi == wg::Epilogue::SwiGLU)) continue;
             size_t p, t;
             wg::workspace_need(c, p, t);
-            partial = std::max(partial, p);
-            tickets = std::max(tickets, t);
+            partial = std::max(partial, p * (kBatch / wg::kRows));   // a batch window's row groups each have their own part
+            tickets = std::max(tickets, t * (kBatch / wg::kRows));
         }
 }
 

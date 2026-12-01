@@ -22,9 +22,9 @@
 
 namespace basalt::dense {
 
-// rows a batch window (several sessions' windows) holds: the window products' group (wgemm::kRows), so many sessions' windows
-// share one read of the weights
-constexpr int kBatch = 64;
+// rows a batch window (several sessions' windows) holds: two of the window products' groups (wgemm::kRows), so many sessions'
+// windows share one read of the weights
+constexpr int kBatch = 128;
 
 enum class Mixer { Gdn, Attention };
 

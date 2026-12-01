@@ -279,7 +279,17 @@ void workspace_need(const Call& c, std::size_t& partial_floats, std::size_t& tic
 void gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stream) {
     if (T <= 0) return;
     const int groups = (T + kRows - 1) / kRows;
-    if (groups > 1 && c.fmt == Format::F8) refuse("an FP8 product of more rows than a window holds", c);
+    if (groups > 1 && c.fmt == Format::F8) {   // FP8 slices K inside a block: its row groups run as calls of their own
+        for (int r0 = 0; r0 < T; r0 += kRows) {
+            Call g = c;
+            for (int i = 0; i < c.n; ++i) {
+                if (g.m[i].y) g.m[i].y += (int64_t) r0 * c.m[i].ld_y;
+                if (g.m[i].y16) g.m[i].y16 += (int64_t) r0 * c.m[i].ld_y;
+            }
+            gemm(g, static_cast<const uint16_t*>(act) + (int64_t) r0 * c.K, std::min(kRows, T - r0), ws, stream);
+        }
+        return;
+    }
     const Plan p = plan_for(c, groups);
     if (c.n < 1 || c.n > kMaxMatrices || (c.epi == Epilogue::SwiGLU && (c.n != 2 || c.m[1].rows != c.m[0].rows)))
         refuse("matrices", c);

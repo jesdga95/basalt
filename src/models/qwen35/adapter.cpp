@@ -895,7 +895,7 @@ public:
     }
 
 private:
-    static constexpr int kMaxRunning = 64, kRunningDefault = 32;
+    static constexpr int kMaxRunning = 64, kRunningDefault = 64;
     // a routed-expert layer reads a different expert set for each row of a window, so its best window is shorter
     int default_spec() const { return moe_ ? 8 : 16; }
     static bool has_drafter(const std::string& path) {
