@@ -23,7 +23,9 @@ one batching path, no model-specific batching mode.
 
 - **Sessions are slots.** A model makes one `ModelSession` per slot (`LoadRequest::sessions`). A session owns its
   conversation's state: caches, rings, recurrent state, the drafter's context, its sampler and its last logits.
-- **`int batch_rows()`** is the rows one batched pass holds in all, 0 for a model that does not batch.
+- **`int batch_rows()`** is the rows one batched pass holds in all, 0 for a model that does not batch;
+  **`round_rows(slots)`** the rows a round of that many slots shares among drafts (batch_rows() by default): with one
+  row a slot no slot drafts, and a one-row segment's recurrent state is written in place (no state commit).
 - **`decode_batch(sessions, reqs, n)`** runs the windows `reqs[i]` of the distinct sessions `sessions[i]` as one pass. Each
   session ends exactly as after its own `decode_window(reqs[i])`: its picks, its last logits, its drafter's context.
 - **`decode_kept(sessions, kept, n)`**, after the accept and before any drafts: the rows each window keeps. A model that

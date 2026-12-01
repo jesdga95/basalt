@@ -51,7 +51,7 @@ beside windows returns 0 from `prefill_window_rows`: its reads stay exclusive.
 | `save_cells(kv, positions)`, `restore_cells(kv, positions)` | swap preemption, the conversation cache |
 | `running_state(pos, save, rs)`, `running_restored(pos, head)` | the recurrent state's checkpoints |
 | `prefill_window_rows()`, `prefill_chunk(r)` with `r.beside` | the canonical grid and reads beside windows |
-| `batch_rows()`, `ModelAdapter::max_slots()` | the rows a batch window holds, the most slots |
+| `batch_rows()`, `round_rows(slots)`, `ModelAdapter::max_slots()` | the rows a batch window holds, the draft rows a round of that many slots fills, the most slots |
 | `BatchSession` hooks (`batch_stage`, `batch_forward`, ...) | the decode rows, as in [batched decoding](batching.md) |
 | `draft_batch(peers, anchors, pos, n, count)` | every slot's drafts in one pass where the drafter can |
 
