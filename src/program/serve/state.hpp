@@ -222,6 +222,12 @@ public:
     /// the device now, it moves to the host while the work goes on (ckd).
     bool capture_check(basalt::model::ModelSession& s, int64_t to, ConvCheckpoint::Source source, const int32_t* ids,
                        std::vector<ImgKey> imgs, ConvCheckpoint& c);
+    /// The session's running state was refused (a model that keeps no checkpoint, or none at that position) by the last
+    /// capture_check or conversation capture: the caller goes on without that checkpoint or parked copy instead of
+    /// failing the request, and the conversation is read again when it returns.
+    bool state_refused = false;
+    /// Says once per reason that a conversation goes on without its checkpoint or parked copy.
+    void note_state_refused(const char* what, const std::string& why);
     /// Past the pool (check_pool x check_bytes, or more checkpoints than the chains hold), the least recently used
     /// checkpoint of every chain goes.
     void trim_check_pool();
