@@ -19,6 +19,7 @@
 #include "models/deepseek41/ops.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/core/window_sync.hpp"
 
 #include <cuda_runtime.h>
 
@@ -855,22 +856,25 @@ public:
     // A launch that failed never writes them.
     void await_ids(cudaStream_t st, int n_ids) {
         if (ids_read_) {   // a layer that failed left its ids behind
-            cudaStreamSynchronize(st);
+            core::window_sync::host_sync(st);
             return;
         }
         ids_read_ = true;
         constexpr int kSpins = 1 << 22;
         const volatile int32_t* ids = h_ids_;
-        for (int s = 0; s < kSpins; ++s) {
-            bool all = true;
-            for (int k = 0; k < n_ids; ++k) all = all && ids[k] != kIdPending;
-            if (all) {
-                std::atomic_thread_fence(std::memory_order_acquire);
-                return;
+        {   // the spin counts as the window's gpu_wait; the fallback sync below times itself
+            core::window_sync::HostSpin spin;
+            for (int s = 0; s < kSpins; ++s) {
+                bool all = true;
+                for (int k = 0; k < n_ids; ++k) all = all && ids[k] != kIdPending;
+                if (all) {
+                    std::atomic_thread_fence(std::memory_order_acquire);
+                    return;
+                }
+                platform::cpu_relax();
             }
-            platform::cpu_relax();
         }
-        cudaStreamSynchronize(st);
+        core::window_sync::host_sync(st);
     }
 
     // With `shared_out` set, the head has queued the shared expert, and the weighted sum adds its result.
@@ -897,7 +901,7 @@ public:
         }
         tier_->pump(tl, 3);
         if (shared_out) await_ids(st, K);
-        else cudaStreamSynchronize(st);
+        else core::window_sync::host_sync(st);
         core::ExpertTier::Lookup lk;
         if (!tier_->lookup(tl, h_ids_, K, lk, err)) return false;
         const int n_fetched = tier_->fetch(tl, lk);
@@ -963,7 +967,7 @@ public:
                     return false;
                 }
             }
-            if (cudaGraphLaunch(exec, st) != cudaSuccess) {
+            if (core::window_sync::timed_graph_launch(exec, st) != cudaSuccess) {
                 err = "deepseek41: launching a layer's experts failed";
                 return false;
             }
