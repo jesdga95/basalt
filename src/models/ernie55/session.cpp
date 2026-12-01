@@ -10,6 +10,7 @@
 
 #include "basalt/core/checkpoint_regions.hpp"
 #include "basalt/core/conversation_cache.hpp"
+#include "basalt/core/device.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/elastic_array.hpp"
 #include "basalt/core/elastic_kv.hpp"
@@ -73,6 +74,8 @@ constexpr int kLaunchRows = 2048;      ///< max token-expert rows per MMQ launch
 constexpr int kMmqTile = 128;          ///< MMQ tile alignment padding for identity row tables
 constexpr int kCpuShortLimit = 256;    ///< prompts <= this may offload 1..4-row RAM experts to CPU pool
 constexpr int kPeerPrepareRows = 1024; ///< long chunks pre-stage next layer's GPU-1 resident experts during attention
+constexpr int kMinSplitShareTokens = 128;   ///< smallest split-mode prompt worth opening temporary PeerShare staging
+constexpr uint64_t kSplitShareRoom = 280ull << 20;   ///< VRAM headroom lent per card for temporary split PeerShare staging
 constexpr int kCutSliceRows = 128;    ///< rows of a chunk the cut's pinned bounce carries per pass (no peer link)
 constexpr int kCpuMaxRowPerExp = 4;
 constexpr int kCpuMaxRows = 1024;
@@ -1854,6 +1857,71 @@ private:
         return false;
     }
 
+    // Temporary PeerShare helpers borrowing the idle partner card during --gpu-mode split prompts (closed in
+    // release_prompt before tier->reclaim so decode keeps 100% of VRAM).
+    prefill::PeerShare* active_share(int moe_l, core::ExpertTier* tier) const {
+        if (tier)
+            if (prefill::PeerShare* s = tier->share_for(moe_l)) return s;
+        return split_ ? split_share_[(size_t) card_].get() : nullptr;
+    }
+
+    int share_peer_take(int moe_l, core::ExpertTier* tier, const std::vector<int64_t>& ram_rows,
+                        int64_t main_rows, double main_bytes, int64_t peer_rows) const {
+        if (tier && tier->share_for(moe_l))
+            return tier->peer_take(moe_l, ram_rows, main_rows, main_bytes, peer_rows, /*tokens=*/0, 0.0);
+        if (!split_ || !split_share_[(size_t) card_]) return 0;
+        const ExpertLayer& el = m_.pack().experts[(size_t) (moe_l + m_.tier_lo(card_))];
+        const prefill::ShareRates& r = split_share_rates_[(size_t) card_];
+        const double in_row = (double) (prefill::mmq::q8_bytes(2, g_.n_latent) - prefill::mmq::q8_bytes(1, g_.n_latent));
+        const double out_row = 4.0 * (double) g_.n_latent;
+        return prefill::peer_take(r, ram_rows, main_rows, main_bytes, peer_rows, (double) el.blob_bytes, in_row, out_row, 0.0);
+    }
+
+    void open_split_shares(int total) {
+        if (!split_ || same_dev_ || total < kMinSplitShareTokens) return;
+        const double macs = 3.0 * (double) g_.n_latent * (double) g_.n_ff_exp;
+        const core::DeviceRates r[2] = {core::device_rates(m_.card_device(0)), core::device_rates(m_.card_device(1))};
+        for (int c = 0; c < 2; ++c) {
+            const core::DeviceRates &rm = r[c], &rp = r[1 - c];
+            split_share_rates_[c].link0 = rm.link_bytes;
+            split_share_rates_[c].link1 = rp.link_bytes;
+            split_share_rates_[c].rows0 = rm.sm_hz * prefill::kMmqMacsPerSmCycle / macs;
+            split_share_rates_[c].rows1 = rp.sm_hz * prefill::kMmqMacsPerSmCycle / macs;
+            split_share_rates_[c].sm_hz0 = rm.sm_hz;
+        }
+        const int cap_tok = std::min(std::max(total, kMaxDecodeWindow), prompt_rows_ > 0 ? prompt_rows_ : kMaxPromptChunk);
+        const auto try_open = [&](int c, int lrows, int bufs) -> bool {
+            prefill::PeerShare::Dims d;
+            d.n_embd = g_.n_latent;
+            d.n_ff = g_.n_ff_exp;
+            d.launch_experts = 6;
+            d.launch_rows = lrows;
+            d.stage_bufs = bufs;
+            d.bufs = bufs;
+            d.group_bytes = stride_ * (size_t) d.launch_experts;
+            d.act_bytes = prefill::mmq::q8_bytes(cap_tok, g_.n_latent);
+            d.max_tokens = cap_tok;
+            d.max_rows = (int64_t) cap_tok * g_.n_used;
+            d.n_expert = g_.n_expert;
+            auto sh = std::make_unique<prefill::PeerShare>();
+            std::string ignore;
+            if (!sh->open(m_.card_device(c), m_.card_device(1 - c), d, ignore)) return false;
+            split_share_[(size_t) c] = std::move(sh);
+            return true;
+        };
+        for (int c = 0; c < 2; ++c) {
+            if (!try_open(c, 2048, 3)) (void) try_open(c, 1024, 2);
+        }
+        if (split_share_[0] || split_share_[1])
+            basalt::log::info("basalt ernie55", "split prompt PeerShare: card 0->1 %s, card 1->0 %s (up to %d tokens)",
+                              split_share_[0] ? "active" : "off", split_share_[1] ? "active" : "off", cap_tok);
+    }
+
+    void close_split_shares() {
+        split_share_[0].reset();
+        split_share_[1].reset();
+    }
+
     // A prompt chunk every card of the split can run: each opens its own buffers beside its tier, or none runs the
     // MMQ path at all. prompt_rows_ is the width all of them hold (the same doubling plan usually gives them all one).
     bool open_prompt(int total, std::string& err) {
@@ -1867,6 +1935,7 @@ private:
             rows = rows == 0 ? big_.rows : std::min(rows, big_.rows);
         }
         prompt_rows_ = rows;
+        if (split_ && !same_dev_ && !split_share_[0] && !split_share_[1]) open_split_shares(total);
         return true;
     }
 
@@ -1946,12 +2015,13 @@ private:
             if (ring_need > 0) tries.push_back({want, 0});   // the ring is what a long chunk pays for, R is not
             else
                 for (int R = want / 2; R >= kMaxDecodeWindow * 2; R /= 2) tries.push_back({R, 0});
+            const uint64_t share_room = (split_ && !same_dev_ && total >= kMinSplitShareTokens) ? kSplitShareRoom : 0;
             for (const Try& t : tries) {
                 PromptBufs probe;
                 uint64_t need = 0;
                 std::string pe;
                 make_prompt_bufs(probe, t.r, pe, &need);
-                if (!tier->lend(need + t.ring + kMmqHeadroom)) {
+                if (!tier->lend(need + t.ring + kMmqHeadroom + share_room)) {
                     if (m_.flags().diag_rows > 0 && t.ring == 0) break;   // --diag-rows tests exactly the width it asked for
                     continue;
                 }
@@ -1962,7 +2032,7 @@ private:
                     // MMQ allocates its stream-k buffers on its first launches: a chunk that left the card no room
                     // for them ended the engine
                     size_t free_b = 0, total_b = 0;
-                    if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b >= kMmqHeadroom) {
+                    if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b >= kMmqHeadroom + share_room) {
                         open_prompt_ring(total, t.r);
                         return true;
                     }
@@ -2010,6 +2080,11 @@ private:
     void release_prompt() {
         const int rows = prompt_rows_;
         prompt_rows_ = 0;
+        for (int c = 0; c < nc_; ++c) {
+            ToCard there{*this, c};
+            if (stream_) cudaStreamSynchronize(stream_);
+        }
+        close_split_shares();   // free partner-card PeerShare buffers before tier->reclaim() so decode gets 100% VRAM
         for (int c = 0; c < nc_; ++c) {
             ToCard there{*this, c};
             release_prompt_card();
@@ -2501,7 +2576,7 @@ private:
         // Plan GPU 1 (PeerShare) split: GPU 1 takes its own resident experts + balanced RAM share via peer_take.
         // Interleave heavy and light RAM experts so every prefix [0..k) has the same average row density as the
         // remaining suffix, letting peer_take balance BOTH compute rows and PCIe blob bytes 50/50 across both GPUs.
-        prefill::PeerShare* share = tier->share_for(moe_l);
+        prefill::PeerShare* share = active_share(moe_l, tier);
         const bool had_prepared = (share != nullptr && peer_prepared_ == moe_l);
         peer_prepared_ = -1;
         std::vector<uint8_t> away((size_t) NE, 0);
@@ -2541,7 +2616,7 @@ private:
                     ram_rows.push_back((int64_t) h_cnt_[(size_t) e_lo]);
                 }
             }
-            const int take = tier->peer_take(moe_l, ram_rows, main_rows, main_bytes, peer_rows, /*tokens=*/0, 0.0);
+            const int take = share_peer_take(moe_l, tier, ram_rows, main_rows, main_bytes, peer_rows);
             for (int i = 0; i < take; ++i) away[(size_t) ram[(size_t) i]] = 1;
         }
 
@@ -4339,6 +4414,7 @@ private:
             jcv_.notify_one();
             joiner_.join();
         }
+        close_split_shares();
         for (int c = 0; c < nc_; ++c) {
             set_card(c);   // the card's state stands in the members, its device is current
             ring_close();  // belt and braces: the ring and its threads die before the streams they use
@@ -4578,6 +4654,8 @@ private:
     std::vector<int32_t> h_pos_, h_ids_, h_grp_start_, h_ent_dst_, h_ent_tok_;
     std::vector<int32_t> h_cnt_, h_off_, h_cur_, h_pairs_, peer_tok_flat_;
     std::vector<unsigned long long> h_grp_ptr_;
+    std::unique_ptr<prefill::PeerShare> split_share_[2];
+    prefill::ShareRates split_share_rates_[2]{};
 };
 
 }  // namespace
