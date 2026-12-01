@@ -17,8 +17,9 @@ Sizes are on the card. The layout, and how to build a pack: [model file](../mode
 
 ## Memory
 
-- **Context:** `--max-context`, default 8,192. The KV cache grows with it. `--kv fp16` (default), `int8` (half the VRAM), `q4_0`
-  and `k8v4` trade precision for VRAM ([precision](../precision/qwen38-flash-next.md#measured-costs)).
+- **Context:** `--max-context`, default 8,192. The KV cache grows with it. `--kv fp16` (default), `int8` (half the VRAM), `q4_0`,
+  `k8v4` and the experimental `k8v5` (928 bytes per cell against `int8`'s 1,056 and `k8v4`'s 816) trade precision for VRAM
+  ([precision](../precision/qwen38-flash-next.md#measured-costs)).
 - **Experts:** the main card's cache holds the most routed ones, system RAM the rest, and an adaptive tier moves them as the
   conversation changes ([adaptive tier](../configuration/adaptive.md)).
 - **RAM:** before the RAM copy, the checkpoint blocks of every slot are allocated (page-locked, so a checkpoint saves and
@@ -31,9 +32,8 @@ Sizes are on the card. The layout, and how to build a pack: [model file](../mode
   start warns when `gpu` is unset and more are visible.
   - `peer` (up to four cards): the main card runs every layer; each peer holds experts the main card does not, computes their rows
     in every decode window and their share of each prompt chunk, and reads a share of the layers of long prompts. A peer faster
-    than the main card also takes a share of each GDN mixer and of the head. With the peer, 64K prefill speed is level with the
-    path before the multi-GPU rework (9,823 against 9,835 tok/s) and the normal peer run scores BF16 KLD 0.06174 against
-    0.06221 on one card, top-1 91.84% against 91.80%.
+    than the main card also takes a share of each GDN mixer and of the head. The peer run scores BF16 KLD 0.06174 against
+    0.06221 on one card, top-1 91.84% against 91.80% ([wikitext KLD](../precision/quality.md#wikitext-kld)).
   - `split` (up to eight cards): the layers are cut by `gpu-share` (free VRAM by default), each card holding its layers' dense
     weights, caches and experts; windows overlap on two cards ([GPUs](../configuration/gpus.md#split-mode)).
   - `tensor` is refused.
@@ -67,6 +67,16 @@ and prose least.
 
 `--vision dynamic`, a GPU number or `cpu` ([vision](../running.md#vision---vision)). Video works with images on and FFmpeg on the
 machine; frames decode on the GPU with NVDEC ([video](../running.md#video)).
+
+## Chat, thinking and tools
+
+- **Template and calls:** the checkpoint's template (`serve/chat_template.jinja` shape) with
+  `<tool_call><function=NAME><parameter=K>V</parameter></function></tool_call>` calls, several per turn.
+- **A call inside the thinking:** the model may write the call before its own `</think>`. The call ends the thinking and is a
+  call, as Qwen's own parsers read one anywhere in the turn, so the turn is never continued to close the thinking for it. A
+  call written inside a code fence or an inline span stays thinking text.
+- **Replayed thinking:** an earlier turn's thinking goes back into the prompt with its tags as text, so a call written there is
+  never a marker.
 
 ## Lossy flags
 

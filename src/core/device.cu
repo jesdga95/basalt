@@ -1,5 +1,8 @@
 // src/core/device.cu - the CUDA side of the runtime core.
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device.hpp"
+#include "basalt/core/cuda_cc.hpp"
+#include "basalt/core/on_device.hpp"
 #include "basalt/platform/dynlib.hpp"
 
 #include <cuda_runtime.h>
@@ -8,6 +11,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 
 namespace basalt::core {
 
@@ -139,7 +143,7 @@ bool device_memory(int ordinal, uint64_t& free_bytes, uint64_t& total_bytes, std
     size_t f = 0, t = 0;
     if (e == cudaSuccess) {
         call = "cudaMemGetInfo";
-        e = cudaMemGetInfo(&f, &t);
+        e = basalt::core::gpu_mem_info(&f, &t);
         if (ordinal >= 0 && ordinal != prev) cudaSetDevice(prev);
     }
     if (e != cudaSuccess) {
@@ -234,7 +238,7 @@ DeviceInfo device_info(int ordinal) {
     int count = 0;
     check(cudaGetDeviceCount(&count), "cudaGetDeviceCount");
     if (count == 0) {
-        throw CudaError("no CUDA device is present; basalt needs an NVIDIA GPU of compute capability 12.0", -1);
+        throw CudaError("no CUDA device is present; this build needs an NVIDIA GPU of compute capability " + cuda_cc_dotted(), -1);
     }
     if (ordinal < 0 || ordinal >= count) {
         throw CudaError("device ordinal " + std::to_string(ordinal) + " is out of range (have " +
@@ -253,7 +257,7 @@ DeviceInfo device_info(int ordinal) {
     d.multi_processor_count = p.multiProcessorCount;
 
     size_t free_b = 0, total_b = 0;
-    check(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
+    check(basalt::core::gpu_mem_info(&free_b, &total_b), "cudaMemGetInfo");
     d.free_bytes = free_b;
     d.total_bytes = total_b;
 
@@ -262,9 +266,10 @@ DeviceInfo device_info(int ordinal) {
 
     // The binary holds code for one compute capability only; a card of another compute capability is refused here rather than failing
     // at its first kernel launch.
-    if (d.cc_major != 12 || d.cc_minor != 0) {
+    if (!cuda_cc_is_ours(d.cc_major, d.cc_minor)) {
         throw CudaError("device " + d.name + " reports compute capability " + std::to_string(d.cc_major) + "." +
-                            std::to_string(d.cc_minor) + "; basalt needs an NVIDIA GPU of compute capability 12.0",
+                            std::to_string(d.cc_minor) + "; this build needs an NVIDIA GPU of compute capability " +
+                            cuda_cc_dotted(),
                         -1);
     }
     return d;
@@ -278,23 +283,32 @@ DeviceArena::DeviceArena(uint64_t bytes, int ordinal, bool poison)
     // happens once, here, before anything depends on it.
     check(cudaMalloc(&base_, (size_t) bytes), "cudaMalloc");
     if (poison_) {
-        const int threads = 256;
-        const uint64_t n = bytes / sizeof(float);
-        const uint64_t blocks = (n + threads - 1) / threads;
-        // gridDim.x is 32-bit, so a large region needs a loop.  12 GB of floats is 3e9 elements = 1.2e7
-        // blocks, which fits, but the loop keeps it correct for any size rather than for today's sizes.
-        const uint64_t max_blocks = 0x7FFFFFFFull;
-        for (uint64_t b = 0; b < blocks; b += max_blocks) {
-            const uint64_t chunk = (blocks - b < max_blocks) ? (blocks - b) : max_blocks;
-            poison_kernel<<<(unsigned) chunk, threads>>>((float*) base_ + b * threads, n - b * threads);
-            check(cudaGetLastError(), "poison_kernel");
+        try {
+            const int threads = 256;
+            const uint64_t n = bytes / sizeof(float);
+            const uint64_t blocks = (n + threads - 1) / threads;
+            // gridDim.x is 32-bit, so a large region needs a loop.  12 GB of floats is 3e9 elements = 1.2e7
+            // blocks, which fits, but the loop keeps it correct for any size rather than for today's sizes.
+            const uint64_t max_blocks = 0x7FFFFFFFull;
+            for (uint64_t b = 0; b < blocks; b += max_blocks) {
+                const uint64_t chunk = (blocks - b < max_blocks) ? (blocks - b) : max_blocks;
+                poison_kernel<<<(unsigned) chunk, threads>>>((float*) base_ + b * threads, n - b * threads);
+                check(cudaGetLastError(), "poison_kernel");
+            }
+            check(cudaDeviceSynchronize(), "poison sync");
+        } catch (...) {
+            (void) cudaDeviceSynchronize();
+            cudaFree(base_);
+            base_ = nullptr;
+            throw;
         }
-        check(cudaDeviceSynchronize(), "poison sync");
     }
 }
 
 DeviceArena::~DeviceArena() {
-    if (base_) cudaFree(base_);          // best effort: a destructor must not throw
+    if (!base_) return;
+    const OnDevice on(ordinal_);
+    cudaFree(base_);          // best effort: a destructor must not throw
 }
 
 void* DeviceArena::alloc(uint64_t bytes, uint64_t align) {
@@ -302,14 +316,15 @@ void* DeviceArena::alloc(uint64_t bytes, uint64_t align) {
     if (align == 0 || (align & (align - 1)) != 0) {
         throw CudaError("DeviceArena::alloc alignment must be a power of two", -1);
     }
-    const uint64_t start = (used_ + align - 1) & ~(align - 1);
-    if (start + bytes > capacity_) {
+    const bool align_overflow = used_ > std::numeric_limits<uint64_t>::max() - (align - 1);
+    const uint64_t start = align_overflow ? 0 : (used_ + align - 1) & ~(align - 1);
+    if (align_overflow || start > capacity_ || bytes > capacity_ - start) {
         char msg[256];
         std::snprintf(msg, sizeof(msg),
                       "DeviceArena out of memory: asked for %llu B at offset %llu (align %llu) in a %llu B "
                       "region - the memory plan did not close",
-                      (unsigned long long) bytes, (unsigned long long) start, (unsigned long long) align,
-                      (unsigned long long) capacity_);
+                      (unsigned long long) bytes, (unsigned long long) (align_overflow ? used_ : start),
+                      (unsigned long long) align, (unsigned long long) capacity_);
         throw CudaError(msg, -1);
     }
     used_ = start + bytes;

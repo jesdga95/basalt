@@ -10,12 +10,16 @@ uint64_t round_up(uint64_t v, uint64_t g) { return g ? (v + g - 1) / g * g : v; 
 
 bool plan_spill(int n_layers, int n_expert, const std::vector<uint64_t>& stride, uint64_t gran,
                 const std::vector<std::pair<int32_t, int32_t>>& rank, uint64_t need, int64_t keep, SpillPlan& out,
-                std::string& err) {
+                std::string& err, const std::vector<int>& visits) {
     out = SpillPlan{};
     out.slot.assign((size_t) n_layers, {});
     out.n_spill.assign((size_t) n_layers, 0);
     if ((int) stride.size() != n_layers) {
         err = "spill plan: a stride per layer is needed";
+        return false;
+    }
+    if (!visits.empty() && (int) visits.size() != n_layers) {
+        err = "spill plan: a visit count per layer is needed";
         return false;
     }
     for (int l = 0; l < n_layers; ++l) out.full += (uint64_t) n_expert * stride[(size_t) l];
@@ -33,6 +37,11 @@ bool plan_spill(int n_layers, int n_expert, const std::vector<uint64_t>& stride,
     } else {
         for (int e = n_expert - 1; e >= 0; --e)
             for (int l = 0; l < n_layers; ++l) order.emplace_back(l, e);
+        if (!visits.empty()) {
+            std::stable_sort(order.begin(), order.end(), [&](const auto& a, const auto& b) {
+                return std::max(1, visits[(size_t) a.first]) < std::max(1, visits[(size_t) b.first]);
+            });
+        }
     }
     std::vector<std::vector<uint8_t>> away((size_t) n_layers, std::vector<uint8_t>((size_t) n_expert, 0));
     // a spilled layer's device bytes: its kept slots, rounded up; the rest of its range is the shared staging
@@ -82,6 +91,39 @@ bool plan_spill(int n_layers, int n_expert, const std::vector<uint64_t>& stride,
                 if (away[(size_t) l][(size_t) e] == pass) s[(size_t) e] = next++;
     }
     return true;
+}
+
+std::vector<StageOp> stage_plan(int n_spill, const uint8_t* card, const uint8_t* want, bool kept) {
+    std::vector<StageOp> out;
+    const auto staged = [&](int j) { return !want || want[j]; };
+    for (int j = 0; j < n_spill;) {
+        if (!staged(j)) {
+            if (j > 0 ? staged(j - 1) : kept) out.push_back({StageOp::Guard, j, 1});
+            ++j;
+        } else if (card[j]) {
+            out.push_back({StageOp::Card, j, 1});
+            ++j;
+        } else {
+            int n = 1;
+            while (j + n < n_spill && staged(j + n) && !card[j + n]) ++n;
+            out.push_back({StageOp::Ram, j, n});
+            j += n;
+        }
+    }
+    return out;
+}
+
+CopyLayout copy_layout(const std::vector<uint64_t>& strides, uint64_t gran) {
+    CopyLayout c;
+    c.gran = gran;
+    for (uint64_t stride : strides) c.append(stride);
+    return c;
+}
+
+int64_t CopyLayout::keep_for(int64_t n, uint64_t mapped, uint64_t bytes) const {
+    int64_t m = n;
+    while (m > 0 && (mapped - std::min(mapped, pages(m))) * gran < bytes) --m;
+    return m;
 }
 
 }  // namespace basalt::models::inkling2

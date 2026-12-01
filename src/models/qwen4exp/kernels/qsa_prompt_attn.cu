@@ -4,6 +4,8 @@
 #include "basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_k8v5.hpp"
+#include "basalt/kernels/kv_fp4.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -55,13 +57,15 @@ __device__ __forceinline__ uint32_t pack_h2(float lo_k, float hi_k) {   // eleme
 // gather; the caller un-rotates the output.
 // KV_MODE 4 (Q4_0 K and V, `--kv q4_0`): a scale per 32 values - each q4_0 block's codes enter as exact int8
 // (code - 8) and its fp16 scale is applied in FP32; the caller rotates q and un-rotates the output (kv_q4.hpp).
+// KV_MODE 7 (K8V5): K's Q8_0 blocks enter as exact int8 with their per-32 scale, V's Q5_1 blocks are dequantized to
+// fp16 tiles (d*code + m); the caller rotates q and un-rotates the output (kv_k8v5.hpp).
 template <int KV_MODE>
 struct Smem {
     using KElem = int8_t;
-    using VElem = typename std::conditional<KV_MODE == 4, int8_t, __half>::type;
+    using VElem = typename std::conditional<KV_MODE == 4 || KV_MODE == 5, int8_t, __half>::type;
     static constexpr int KROW = HD + 16;   // elements; 16-byte aligned rows, banks spread
-    static constexpr int VROW = KV_MODE == 4 ? HD + 16 : HD + 8;
-    static constexpr int NG = KV_MODE == 4 ? HD / QK4_0 : 4;      // scale groups per row (q4_0: 8 of 32, else 4 of 64)
+    static constexpr int VROW = (KV_MODE == 4 || KV_MODE == 5) ? HD + 16 : HD + 8;
+    static constexpr int NG = KV_MODE == 5 ? HD / 16 : (KV_MODE == 4 || KV_MODE == 7 ? HD / QK4_0 : 4);
     __half qh[16][QS];
     __half ql[16][QS];
     KElem k[CH][KROW];
@@ -132,7 +136,73 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
         __syncthreads();   // rows ready; the previous chunk's p.v is done with k, v, s
         // gather the chunk's K and V rows (16-byte pieces; K8V4's V as q4_0 blocks dequantized to fp16)
         // and their scales
-        if constexpr (KV_MODE == 4) {
+        if constexpr (KV_MODE == 5) {
+            // NVFP4 K and V: two 16-value groups per 18-byte block_q4_0; each E2M1 code * 2 is an exact int8 in [-12, 12]
+            constexpr int BLKS = HD / QK4_0;
+            constexpr int BYTES = BLKS * (int) sizeof(block_q4_0);
+            constexpr int8_t kE2M1x2[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+            for (int i = t; i < 2 * CH * BLKS; i += THREADS) {
+                const int kv = i / (CH * BLKS), rem = i % (CH * BLKS), c = rem / BLKS, b = rem % BLKS;
+                const long long r = S.row[c];
+                int8_t* dst = kv == 0 ? &S.k[c][b * QK4_0] : &S.v[c][b * QK4_0];
+                float d0 = 0.0f, d1 = 0.0f;
+                if (r >= 0) {
+                    const block_q4_0* blk = reinterpret_cast<const block_q4_0*>((kv == 0 ? p.k_q4 : p.v_q4) + r * BYTES) + b;
+                    const uint16_t db = __ldg(&blk->d);
+                    d0 = kv4_e4m3_value(db & 0xffu) * 0.5f;
+                    d1 = kv4_e4m3_value(db >> 8) * 0.5f;
+#pragma unroll
+                    for (int j = 0; j < 16; ++j) {
+                        const uint8_t q = __ldg(&blk->qs[j]);
+                        dst[j] = kE2M1x2[q & 0x0Fu];
+                        dst[j + 16] = kE2M1x2[q >> 4];
+                    }
+                } else {
+                    reinterpret_cast<uint4*>(dst)[0] = make_uint4(0, 0, 0, 0);
+                    reinterpret_cast<uint4*>(dst)[1] = make_uint4(0, 0, 0, 0);
+                }
+                auto& sc = (kv == 0 ? S.ks : S.vs)[c];
+                sc[2 * b] = d0;
+                sc[2 * b + 1] = d1;
+            }
+        } else if constexpr (KV_MODE == 7) {
+            // K8V5: K from its Q8_0 blocks (exact int8 codes, a scale per 32); V from its Q5_1 blocks dequantized to
+            // fp16 (d*code + m: the affine min cannot fold into p, so it is applied here and vs stays 1)
+            constexpr int KB = HD / K8V5_BLOCK;
+            constexpr int KBYTES = KB * (int) sizeof(block_q8_0_kv);
+            constexpr int VBYTES = KB * (int) sizeof(block_q5_1_kv);
+            for (int i = t; i < CH * KB; i += THREADS) {
+                const int c = i / KB, b = i % KB;
+                const long long r = S.row[c];
+                int8_t* kd = &S.k[c][b * K8V5_BLOCK];
+                __half* vd = &S.v[c][b * K8V5_BLOCK];
+                float ks = 0.0f;
+                if (r >= 0) {
+                    const block_q8_0_kv* kb = reinterpret_cast<const block_q8_0_kv*>(p.k_q80 + r * KBYTES) + b;
+                    ks = __half2float(__ushort_as_half(__ldg(&kb->d)));
+#pragma unroll
+                    for (int j = 0; j < K8V5_BLOCK; ++j) kd[j] = kb->qs[j];
+                    const block_q5_1_kv* vb = reinterpret_cast<const block_q5_1_kv*>(p.v_q51 + r * VBYTES) + b;
+                    const float vdd = __half2float(__ushort_as_half(__ldg(&vb->d)));
+                    const float vm = __half2float(__ushort_as_half(__ldg(&vb->m)));
+                    uint32_t qh = 0;
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) qh |= (uint32_t) __ldg(&vb->qh[j]) << (8 * j);
+#pragma unroll
+                    for (int j = 0; j < K8V5_BLOCK; ++j) {
+                        const int code = ((vb->qs[j & 15] >> (j < 16 ? 0 : 4)) & 15) | (int) ((qh >> j) & 1u) << 4;
+                        vd[j] = __float2half_rn(vdd * (float) code + vm);
+                    }
+                } else {
+                    reinterpret_cast<uint4*>(kd)[0] = make_uint4(0, 0, 0, 0);
+                    reinterpret_cast<uint4*>(kd)[1] = make_uint4(0, 0, 0, 0);
+#pragma unroll
+                    for (int j = 0; j < K8V5_BLOCK; ++j) vd[j] = __half(0);
+                }
+                S.ks[c][b] = ks;
+                S.vs[c][b] = 1.0f;
+            }
+        } else if constexpr (KV_MODE == 4) {
             // q4_0 K and V: one (K or V, cell, block) per item - the block's 16 code bytes (2-byte aligned: eight
             // 16-bit loads) become 32 exact int8 codes (element j in the low nibble of byte j, j + 16 in the high
             // one), its fp16 scale goes to ks/vs
@@ -323,7 +393,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
                     const int j = gi * JPG + jj;
                     const int d = warp * 64 + j * 8 + gid;
                     uint32_t b[2];
-                    if constexpr (KV_MODE == 4) {
+                    if constexpr (KV_MODE == 4 || KV_MODE == 5) {
                         const uint32_t x0 = (uint8_t) S.v[cA][d] | ((uint32_t) (uint8_t) S.v[cA + 1][d] << 8);
                         const uint32_t x1 = (uint8_t) S.v[cB][d] | ((uint32_t) (uint8_t) S.v[cB + 1][d] << 8);
                         b[0] = i8x2_to_h2(x0);
@@ -895,9 +965,14 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
     if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !ids || !steps || !pools.page_table)
         return false;
     cudaStream_t st = (cudaStream_t) stream;
-    if (pools.k_q4 != nullptr) {   // Q4_0 K and V (--kv q4_0): mode 4
+    if (pools.k_q80 != nullptr) {   // K8V5: Q8_0 K blocks + Q5_1 V blocks
+        if (pools.v_q51 == nullptr) return false;
+        return launch<7>(q, pools, ids, steps, cap, s, attn, n_q, st);
+    }
+    if (pools.k_q4 != nullptr) {   // Q4_0 / NVFP4 K and V: mode 4 / 5
         if (pools.v_q4 == nullptr) return false;
-        return launch<4>(q, pools, ids, steps, cap, s, attn, n_q, st);
+        return pools.kv_fp4 ? launch<5>(q, pools, ids, steps, cap, s, attn, n_q, st)
+                            : launch<4>(q, pools, ids, steps, cap, s, attn, n_q, st);
     }
     if (pools.k_q != nullptr && pools.v_q4 != nullptr) {   // hybrid K8V4: int8 K + dequantized-q4 V
         if (!pools.k_scale) return false;

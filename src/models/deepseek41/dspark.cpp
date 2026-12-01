@@ -3,12 +3,15 @@
 // experts, the latent rotation and the Markov and confidence heads are in dspark_kernels.cu.
 //
 // The stage structure follows llama.cpp's DeepSeek-V4.1 DSpark graph (MIT, Copyright (c) 2023-2026 The ggml authors).
+#include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/device_copy.hpp"
 #include "models/deepseek41/dspark.hpp"
 
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
@@ -146,6 +149,8 @@ struct DsparkDrafter::Impl {
     explicit Impl(const DsModel& m) : main(m) {}
     ~Impl() {
         core::OnDevice g(device);
+        if (stage_st) cudaStreamSynchronize(stage_st);
+        if (st) cudaStreamSynchronize(st);
         for (void* p : allocs) cudaFree(p);
         if (h_feat) cudaFreeHost(h_feat);
         if (h_pos) cudaFreeHost(h_pos);
@@ -180,14 +185,14 @@ struct DsparkDrafter::Impl {
 
     bool upload(const void* src, size_t bytes, void** dst, size_t pad = 0) {
         if (bytes == 0 || !alloc(dst, bytes + pad)) return false;
-        return cudaMemcpy(*dst, src, bytes, cudaMemcpyHostToDevice) == cudaSuccess;
+        return basalt::core::device_copy(*dst, src, bytes, cudaMemcpyHostToDevice) == cudaSuccess;
     }
 
     bool load(const core::FileRange& section, const std::string& ranking, int keep, std::string& err) {
         size_t free0 = 0, free1 = 0, total_b = 0;
-        cudaMemGetInfo(&free0, &total_b);
+        basalt::core::gpu_mem_info(&free0, &total_b);
         const bool ok = read(section, ranking, keep, err);
-        cudaMemGetInfo(&free1, &total_b);
+        basalt::core::gpu_mem_info(&free1, &total_b);
         bytes_taken = free0 > free1 ? (uint64_t) (free0 - free1) : 0;
         return ok;
     }
@@ -339,23 +344,25 @@ struct DsparkDrafter::Impl {
             return false;
         }
 
-        // the main model's output matrix (the drafter has none of its own): read in place on its card, else copied from it
+        // the main model's output matrix (the drafter has none of its own): read in place on the card that runs the
+        // head, else copied from that card
         const DevTensor* h = main.tensor("output.weight");
         if (!h) {
             err = "dspark: the main model has no output matrix";
             return false;
         }
+        const int head_dev = main.card_device(main.head_card());
         head.type = h->type;
-        if (device == main.device()) {
+        if (device == head_dev) {
             head.p = h->ptr;
         } else {
             if (!alloc(&head.p, h->bytes)) {
                 err = "dspark: out of device memory (output matrix)";
                 return false;
             }
-            core::LoadItem it;   // copied from the main card once the pass has placed it there
+            core::LoadItem it;   // copied from the head card once the pass has placed it there
             it.from = (const uint8_t*) h->ptr;
-            it.from_device = main.device();
+            it.from_device = head_dev;
             it.bytes = h->bytes;
             it.dev = head.p;
             it.device = dev;
@@ -412,7 +419,7 @@ struct DsparkDrafter::Impl {
         {
             std::vector<float> rows((size_t) 4 * (kT - 1) * kN);
             for (size_t r = 0; r < (size_t) 4 * (kT - 1); ++r) std::memcpy(rows.data() + r * kN, mask_emb.data(), (size_t) kN * 4);
-            if (cudaMemcpy(x_mask, rows.data(), rows.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
+            if (basalt::core::device_copy(x_mask, rows.data(), rows.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
                 err = "dspark: cannot upload the mask rows";
                 return false;
             }
@@ -536,7 +543,7 @@ struct DsparkDrafter::Impl {
             dspark_moe_down(s.down_exps.p, kFF, kN, moe_hq, ids, kT, kUsed, live, moe_d, st);
             kernels::native_mmvq(s.sh_gate.type, s.sh_gate.p, sh_q1, sh_g, kN, kFF, kT, st);
             kernels::native_mmvq(s.sh_up.type, s.sh_up.p, sh_q1, sh_u, kN, kFF, kT, st);
-            swiglu_clamped(sh_g, sh_u, kT * kFF, 10.f, sh_h, st);
+            kernels::swiglu_clamped(sh_g, sh_u, 10.f, sh_h, 1, kT * kFF, kT * kFF, st);
             kernels::native_quantize_q8_1(sh_h, sh_q2, kFF, kT, st);
             kernels::native_mmvq(s.sh_down.type, s.sh_down.p, sh_q2, sh_out, kFF, kN, kT, st);
             dspark_moe_combine(moe_d, rw, sh_out, kT, kUsed, kN, ffn_sum, st);
@@ -732,8 +739,21 @@ void DsparkDrafter::after_staging(void* stream) {
 bool DsparkDrafter::draft_begin(int w, int32_t anchor, int64_t pos, int n_out, std::string& err) {
     core::OnDevice g(p_->device);
     Impl& d = *p_;
+    if (w < 0 || (size_t) w >= d.ring_pos.size()) {
+        err = "dspark draft: window out of range";
+        return false;
+    }
     const std::vector<int64_t>& ring_pos = d.ring_pos[(size_t) w];
     n_out = std::clamp(n_out, 1, kT);
+    // An abandoned block may still be reading the mapped host staging on d.st.
+    if (d.block_live) {
+        const cudaError_t se = cudaStreamSynchronize(d.st);
+        d.block_live = false;
+        if (se != cudaSuccess) {
+            err = std::string("dspark draft: ") + cudaGetErrorString(se);
+            return false;
+        }
+    }
     try {
         // the block's host inputs: the anchor's embedding (the block copies it into the four hyper-connection streams),
         // then the index arrays (the last block, which read them, has ended; an inject before this block may still run)

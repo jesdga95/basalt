@@ -1,4 +1,5 @@
 // src/models/qwen4exp/serve/verify.cpp - verify operations for the persistent engine.
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_state.hpp"
 #include "basalt/core/load_progress.hpp"
@@ -23,6 +24,7 @@ bool QfnRuntime::fixed_experts(basalt::core::VerifyHits& h, int dev) {
     const basalt::core::OnDevice on(dev);
     int32_t* p = nullptr;
     if (cudaMalloc((void**) &p, le * 4) != cudaSuccess || cudaMemset(p, 0xff, le * 4) != cudaSuccess) {
+        if (p != nullptr) cudaFree(p);
         basalt::log::error("basalt serve", "--diag-fixed-experts: the residency table on CUDA%d", dev);
         return false;
     }
@@ -63,8 +65,12 @@ int QfnRuntime::init_verify() {
         std::vector<float*> hand((size_t) n_stages - 1, nullptr);
         for (float*& h : hand) {
             float* hh = nullptr;
-            if (cudaHostAlloc((void**) &hh, hb, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
-                cudaHostGetDevicePointer((void**) &h, hh, 0) != cudaSuccess) {
+            if (cudaHostAlloc((void**) &hh, hb, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
+                basalt::log::error("basalt serve", "the layer-split hand-off allocation failed");
+                return 1;
+            }
+            hand_hosts.push_back(hh);
+            if (cudaHostGetDevicePointer((void**) &h, hh, 0) != cudaSuccess) {
                 basalt::log::error("basalt serve", "the layer-split hand-off allocation failed");
                 return 1;
             }
@@ -110,7 +116,6 @@ int QfnRuntime::init_verify() {
         for (int st = 0; st + 1 < n_stages; ++st) stage_ver(st).set_next(&stage_ver(st + 1), &split_drive);
         if (pipe_on) {
             GpuStage& gs = *stages[0];
-            float* hb_host = nullptr;
             float* hand_b = nullptr;
             if (cudaHostAlloc((void**) &hb_host, hb, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
                 cudaHostGetDevicePointer((void**) &hand_b, hb_host, 0) != cudaSuccess ||
@@ -200,7 +205,7 @@ int QfnRuntime::capture_windows() {
     if (o.serve && slot0_is_solo && o.batch > 1) {
         const auto tw = Clock::now();
         size_t free0 = 0, total0 = 0;
-        cudaMemGetInfo(&free0, &total0);
+        basalt::core::gpu_mem_info(&free0, &total0);
         for (int b = 1; b < o.batch; ++b) {
             make_view(rviews[(size_t) b], b);
             if (!ver.warm_session(&rviews[(size_t) b], err)) {
@@ -209,7 +214,7 @@ int QfnRuntime::capture_windows() {
             }
         }
         size_t free1 = 0;
-        cudaMemGetInfo(&free1, &total0);
+        basalt::core::gpu_mem_info(&free1, &total0);
         basalt::log::info("basalt serve", "solo windows of %d more slot sessions captured in %.0f ms (%.1f MiB of VRAM)",
                      o.batch - 1, std::chrono::duration<double, std::milli>(Clock::now() - tw).count(),
                      (double) ((int64_t) free0 - (int64_t) free1) / 1048576.0);

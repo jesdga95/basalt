@@ -5,9 +5,11 @@
 // against native_expert_grouped, and the NVFP4 experts on the FP4 tensor cores (moe_fp4, activations as two FP4 terms)
 // against a CPU reference that rounds the activations the same way. Rows are checked for not depending on the chunk's width or their place in it, and timed.
 // Exit 77 without a GPU.
+#include "basalt/core/device_copy.hpp"
 #include "basalt/ggml/ggml.h"
 #include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/dense_ops.hpp"
+#include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/router.hpp"
@@ -43,6 +45,7 @@ namespace {
 constexpr int E = kWidth;
 std::mt19937 rng(29);
 int failures = 0;
+bool g_no_bench = false;
 cudaStream_t S = nullptr;   // every launch's stream (a blocking one: the copies back wait for it)
 
 std::vector<float> randn(size_t n, float s = 1.f, float mean = 0.f) {
@@ -54,12 +57,12 @@ std::vector<float> randn(size_t n, float s = 1.f, float mean = 0.f) {
 template <class T> T* dev(const std::vector<T>& h) {
     T* p = nullptr;
     cudaMalloc(&p, h.size() * sizeof(T) + 16);
-    cudaMemcpy(p, h.data(), h.size() * sizeof(T), cudaMemcpyHostToDevice);
+    basalt::core::device_copy(p, h.data(), h.size() * sizeof(T), cudaMemcpyHostToDevice);
     return p;
 }
 template <class T> std::vector<T> host(const T* d, size_t n) {
     std::vector<T> h(n);
-    cudaMemcpy(h.data(), d, n * sizeof(T), cudaMemcpyDeviceToHost);
+    basalt::core::device_copy(h.data(), d, n * sizeof(T), cudaMemcpyDeviceToHost);
     return h;
 }
 template <class T> T* zeros(size_t n) {
@@ -115,13 +118,48 @@ double sig(double x) { return 1.0 / (1.0 + std::exp(-x)); }
 
 // ---- attention -----------------------------------------------------------------------------------------------------------
 
-// The cache formats: fp16, E4M3 codes (fp8), INT8 codes with an fp16 scale per 64 channels (int8).
-enum Kv { kF16, kE4M3, kI8 };
-size_t kv_bytes(Kv kv) { return (size_t) kv_cache_row_bytes(kv == kE4M3, kv == kI8); }
-const char* kv_name(Kv kv) { return kv == kE4M3 ? "e4m3" : kv == kI8 ? "int8" : "fp16"; }
+// The cache formats: fp16, E4M3 codes (fp8), INT8 codes with an fp16 scale per 64 channels (int8), NVFP4 E2M1 codes with
+// an E4M3 scale per 16 channels (nvfp4).
+enum Kv { kF16, kE4M3, kI8, kNvfp4 };
+size_t kv_bytes(Kv kv) { return (size_t) kv_cache_row_bytes(kv == kE4M3, kv == kI8, kv == kNvfp4); }
+const char* kv_name(Kv kv) { return kv == kE4M3 ? "e4m3" : kv == kI8 ? "int8" : kv == kNvfp4 ? "nvfp4" : "fp16"; }
+uint32_t e2m1_code(double v) {
+    const double a = std::fabs(v);
+    uint32_t m;
+    if (a <= 0.25) m = 0;
+    else if (a < 0.75) m = 1;
+    else if (a <= 1.25) m = 2;
+    else if (a < 1.75) m = 3;
+    else if (a <= 2.5) m = 4;
+    else if (a < 3.5) m = 5;
+    else if (a <= 5.0) m = 6;
+    else m = 7;
+    return m | (std::signbit(v) ? 8u : 0u);
+}
+double e2m1_value(uint32_t c) {
+    static const double mag[8] = {0., .5, 1., 1.5, 2., 3., 4., 6.};
+    return (c & 8u) ? -mag[c & 7u] : mag[c & 7u];
+}
 // One head row of kHeadDim values `x` written in format kv to `row` (kv_bytes(kv) bytes); `got` takes the values the row
 // holds. INT8: each 64 channels' scale the fp16 rounding of their max |x| / 127, codes x / scale rounded to nearest even.
 void put_row(Kv kv, const float* x, uint8_t* row, double* got) {
+    if (kv == kNvfp4) {
+        for (int grp = 0; grp < 8; ++grp) {
+            float m = 0.f;
+            for (int d = grp * 16; d < grp * 16 + 16; ++d) m = std::max(m, std::fabs(x[d]));
+            const uint32_t sb = (uint32_t) __nv_cvt_float_to_fp8(std::max(m, 6.0f * 0.001953125f) / 6.0f, __NV_SATFINITE, __NV_E4M3);
+            row[kHeadDim / 2 + grp] = (uint8_t) sb;
+            const double s = e42d((uint8_t) sb);
+            for (int d = grp * 16; d < grp * 16 + 16; ++d) {
+                const double scaled = std::min(std::max((double) x[d] / s, -6.0), 6.0);
+                const uint32_t q = e2m1_code(scaled);
+                if (d % 2 == 0) row[d / 2] = (uint8_t) ((row[d / 2] & 0xf0) | q);
+                else row[d / 2] = (uint8_t) ((q << 4) | (row[d / 2] & 0x0f));
+                got[d] = e2m1_value(q) * s;
+            }
+        }
+        return;
+    }
     if (kv == kI8) {
         for (int grp = 0; grp < 2; ++grp) {
             float m = 0.f;
@@ -185,7 +223,7 @@ struct KeyBank {
 };
 
 void test_attention_prompt() {
-    for (const Kv kv : {kF16, kE4M3, kI8})
+    for (const Kv kv : {kF16, kE4M3, kI8, kNvfp4})
         for (const bool window : {true, false}) {
             const int R = 300;
             const int64_t pos0 = window ? 2500 : 3000;
@@ -223,6 +261,7 @@ void test_attention_prompt() {
             a.chunk_cap = window ? stage_cap : full_cap;
             a.fp8 = kv == kE4M3;
             a.int8 = kv == kI8;
+            a.nvfp4 = kv == kNvfp4;
             a.window = window ? kExtent : 0;
             attention_prompt(a, R, out, S);
             const std::vector<float> got = host(out, (size_t) R * kHeads * kHeadDim);
@@ -283,6 +322,7 @@ void test_attention_prompt() {
                 d.cap = cap;
                 d.fp8 = a.fp8;
                 d.int8 = a.int8;
+                d.nvfp4 = a.nvfp4;
                 d.window = a.window;
                 const int64_t max_keys = window ? kExtent : pos0 + R;
                 void* scr = zeros<uint8_t>(attention_decode_scratch(8, max_keys));
@@ -335,8 +375,150 @@ void test_attention_prompt() {
             cudaFree(dt);
             cudaFree(out);
         }
+    // long-context correctness: a 2,048-row chunk across the 4-stage far-tile pipeline and LPT tile order, in each format,
+    // with non-wrapping cache capacities against CPU FP64, attention_decode (all 2,048 rows), and sub-chunk invariance
+    for (const Kv kv : {kF16, kE4M3, kI8, kNvfp4})
+        for (const bool window : {true, false}) {
+            const int R = 2048;
+            const int sub = 137;
+            const int64_t pos0 = window ? 8192 : 16384;
+            KeyBank kb;
+            kb.make(kv, pos0 + R);
+            const std::vector<float> q = randn((size_t) R * kHeads * kHeadDim, 0.8f), rs = randn((size_t) R * kHeads * kRel, 1.0f);
+            const std::vector<float> sink = randn((size_t) R * kHeads, 2.0f), table = randn((size_t) kRel * kExtent, 0.3f);
+            const int64_t ring_cap = kExtent + 256, stage_cap = 2048, full_cap = 32768;
+            std::vector<uint8_t> kc, vc, ks, vs;
+            if (window) {
+                kc = kb.cache(true, ring_cap, std::max<int64_t>(0, pos0 + sub - ring_cap), pos0 + sub);
+                vc = kb.cache(false, ring_cap, std::max<int64_t>(0, pos0 + sub - ring_cap), pos0 + sub);
+                ks = kb.cache(true, stage_cap, pos0, pos0 + R);
+                vs = kb.cache(false, stage_cap, pos0, pos0 + R);
+            } else {
+                kc = kb.cache(true, full_cap, 0, pos0 + R);
+                vc = kb.cache(false, full_cap, 0, pos0 + R);
+            }
+            uint8_t *dkc = dev(kc), *dvc = dev(vc), *dks = window ? dev(ks) : dkc, *dvs = window ? dev(vs) : dvc;
+            float *dq = dev(q), *drs = dev(rs), *dsink = dev(sink), *dt = dev(table);
+            float* out = zeros<float>((size_t) R * kHeads * kHeadDim);
+            AttnPromptArgs a;
+            a.q = dq;
+            a.r = drs;
+            a.sink = dsink;
+            a.rel_table = dt;
+            a.pos0 = pos0;
+            a.k_cache = dkc;
+            a.v_cache = dvc;
+            a.cap = window ? ring_cap : full_cap;
+            a.k_chunk = dks;
+            a.v_chunk = dvs;
+            a.chunk_cap = window ? stage_cap : full_cap;
+            a.fp8 = kv == kE4M3;
+            a.int8 = kv == kI8;
+            a.nvfp4 = kv == kNvfp4;
+            a.window = window ? kExtent : 0;
+            attention_prompt(a, R, out, S);
+            const std::vector<float> got = host(out, (size_t) R * kHeads * kHeadDim);
+            // CPU FP64 reference across boundary, interior, and tail rows of the 2,048-row chunk
+            std::vector<float> gsub;
+            std::vector<double> ref;
+            for (const int r : {0, sub, 511, 1023, 1535, R - 1})
+                for (int h = 0; h < kHeads; ++h) {
+                    const int g = h / 3;
+                    const int64_t p = pos0 + r, lo = window ? std::max<int64_t>(0, p - kExtent + 1) : 0;
+                    std::vector<double> sc;
+                    sc.reserve((size_t) (p - lo + 1));
+                    double m = sink[(size_t) r * kHeads + h];
+                    for (int64_t key = lo; key <= p; ++key) {
+                        double d = 0;
+                        for (int i = 0; i < kHeadDim; ++i) d += (double) q[((size_t) r * kHeads + h) * kHeadDim + i] * kb.key(g, key, i);
+                        d *= a.scale;
+                        const int64_t dist = p - key;
+                        if (dist < kExtent)
+                            for (int i = 0; i < kRel; ++i) d += (double) rs[((size_t) r * kHeads + h) * kRel + i] * table[(size_t) i * kExtent + dist];
+                        sc.push_back(d);
+                        m = std::max(m, d);
+                    }
+                    double den = std::exp(sink[(size_t) r * kHeads + h] - m);
+                    for (double& s : sc) den += (s = std::exp(s - m));
+                    for (int i = 0; i < kHeadDim; ++i) {
+                        double acc = 0;
+                        for (int64_t key = lo; key <= p; ++key) acc += sc[(size_t) (key - lo)] * kb.val(g, key, i);
+                        ref.push_back(acc / den);
+                        gsub.push_back(got[((size_t) r * kHeads + h) * kHeadDim + i]);
+                    }
+                }
+            char name[112];
+            std::snprintf(name, sizeof name, "attention_prompt 2048-row %s %s (pos0=%lld) vs CPU",
+                          window ? "window" : "full", kv_name(kv), (long long) pos0);
+            report(name, gsub, ref, 4e-3);
+            {
+                const int64_t cap = window ? kExtent + R + 64 : full_cap;
+                std::vector<uint8_t> dk = kb.cache(true, cap, window ? std::max<int64_t>(0, pos0 - kExtent) : 0, pos0 + R);
+                std::vector<uint8_t> dv = kb.cache(false, cap, window ? std::max<int64_t>(0, pos0 - kExtent) : 0, pos0 + R);
+                uint8_t *ddk = dev(dk), *ddv = dev(dv);
+                std::vector<int32_t> pos(R);
+                for (int r = 0; r < R; ++r) pos[r] = (int32_t) (pos0 + r);
+                int32_t* dpos = dev(pos);
+                AttnArgs d;
+                d.q = dq;
+                d.r = drs;
+                d.sink = dsink;
+                d.rel_table = dt;
+                d.pos = dpos;
+                d.k_cache = ddk;
+                d.v_cache = ddv;
+                d.cap = cap;
+                d.fp8 = a.fp8;
+                d.int8 = a.int8;
+                d.nvfp4 = a.nvfp4;
+                d.window = a.window;
+                const int64_t max_keys = window ? kExtent : pos0 + R;
+                void* scr = zeros<uint8_t>(attention_decode_scratch(8, max_keys));
+                float* dout = zeros<float>((size_t) R * kHeads * kHeadDim);
+                for (int r0 = 0; r0 < R; r0 += 8) {
+                    AttnArgs w = d;
+                    w.q = dq + (size_t) r0 * kHeads * kHeadDim;
+                    w.r = drs + (size_t) r0 * kHeads * kRel;
+                    w.sink = dsink + (size_t) r0 * kHeads;
+                    w.pos = dpos + r0;
+                    attention_decode(w, std::min(8, R - r0), max_keys, scr, dout + (size_t) r0 * kHeads * kHeadDim, S);
+                }
+                const std::vector<float> dec = host(dout, (size_t) R * kHeads * kHeadDim);
+                std::snprintf(name, sizeof name, "  vs attention_decode (all %d rows)", R);
+                report(name, got, dec, 4e-3);
+                cudaFree(ddk);
+                cudaFree(ddv);
+                cudaFree(dpos);
+                cudaFree(scr);
+                cudaFree(dout);
+            }
+            {
+                AttnPromptArgs b = a;
+                b.pos0 = pos0 + sub;
+                b.q = dq + (size_t) sub * kHeads * kHeadDim;
+                b.r = drs + (size_t) sub * kHeads * kRel;
+                b.sink = dsink + (size_t) sub * kHeads;
+                float* out2 = zeros<float>((size_t) (R - sub) * kHeads * kHeadDim);
+                attention_prompt(b, R - sub, out2, S);
+                const std::vector<float> g2 = host(out2, (size_t) (R - sub) * kHeads * kHeadDim);
+                same_bits("  rows 137.. as a chunk of their own", g2.data(), &got[(size_t) sub * kHeads * kHeadDim], g2.size() * 4);
+                cudaFree(out2);
+            }
+            if (window) {
+                cudaFree(dks);
+                cudaFree(dvs);
+            }
+            cudaFree(dkc);
+            cudaFree(dvc);
+            cudaFree(dq);
+            cudaFree(drs);
+            cudaFree(dsink);
+            cudaFree(dt);
+            cudaFree(out);
+        }
+    if (g_no_bench) return;
     // timing: a 2,048-row chunk of a window layer, and of a full layer after 8K, 32K and 128K positions, in each format
-    for (const Kv kv : {kF16, kE4M3, kI8})
+    for (const Kv kv : {kF16, kE4M3, kI8, kNvfp4})
         for (const int64_t ctx : {(int64_t) 0, (int64_t) 8192, (int64_t) 32768, (int64_t) 131072}) {
             const int R = 2048;
             const bool window = ctx == 0;
@@ -362,6 +544,7 @@ void test_attention_prompt() {
             a.chunk_cap = window ? R : cap;
             a.fp8 = kv == kE4M3;
             a.int8 = kv == kI8;
+            a.nvfp4 = kv == kNvfp4;
             a.window = window ? kExtent : 0;
             const double us = time_us([&] { attention_prompt(a, R, out, S); }, 10);
             double pairs = 0;   // (query, key) pairs
@@ -385,7 +568,7 @@ void test_attention_prompt() {
 // A chunk's staged rows into the window ring (stage_to_ring): the last `keep` positions of the chunk, cell for cell, in each
 // format, past the ring's wrap; the ring's other cells untouched.
 void test_stage_to_ring() {
-    for (const Kv kv : {kF16, kE4M3, kI8}) {
+    for (const Kv kv : {kF16, kE4M3, kI8, kNvfp4}) {
         const int R = 3000, keep = kExtent;
         const int64_t pos0 = 5000, stage_cap = 4096, ring_cap = kExtent + 8;
         KeyBank kb;
@@ -466,8 +649,8 @@ void test_sort() {
     }
     int32_t* dids = dev(ids);
     int32_t *bounds = zeros<int32_t>(NE + 1), *tok = zeros<int32_t>(P), *dst = zeros<int32_t>(P), *ex = zeros<int32_t>(P);
-    void* scr = zeros<uint8_t>(moe_sort_scratch(P, NE));
-    moe_sort(dids, R, K, NE, scr, bounds, tok, dst, ex, S);
+    void* scr = zeros<uint8_t>(bk::moe_sort_scratch(P, NE));
+    bk::moe_sort(dids, R, K, NE, scr, bounds, tok, dst, ex, S);
     std::vector<int32_t> rb(NE + 1, 0), rt, rd, re;
     for (int e = 0; e < NE; ++e) {
         rb[e] = (int32_t) rt.size();
@@ -482,14 +665,14 @@ void test_sort() {
     const bool ok = host(bounds, NE + 1) == rb && host(tok, P) == rt && host(dst, P) == rd && host(ex, P) == re;
     std::printf("%-44s %s\n", "moe_sort vs CPU stable sort (2,048 rows)", ok ? "exact" : "FAIL");
     failures += !ok;
-    const double us = time_us([&] { moe_sort(dids, R, K, NE, scr, bounds, tok, dst, ex, S); });
+    const double us = time_us([&] { bk::moe_sort(dids, R, K, NE, scr, bounds, tok, dst, ex, S); });
     std::printf("  moe_sort 2,048 rows x 8: %.1f us\n", us);
 
     // pairs another card computes (id -1) are left out; bounds[NE] counts the rest
     std::vector<int32_t> part = ids;
     for (size_t i = 0; i < part.size(); ++i)
         if (part[i] % 3 == 0) part[i] = -1;
-    moe_sort(dev(part), R, K, NE, scr, bounds, tok, dst, ex, S);
+    bk::moe_sort(dev(part), R, K, NE, scr, bounds, tok, dst, ex, S);
     std::vector<int32_t> pb(NE + 1, 0), pt, pd, pe;
     for (int e = 0; e < NE; ++e) {
         pb[e] = (int32_t) pt.size();
@@ -603,7 +786,7 @@ void test_experts(int type) {
     float *dw = dev(w), *dx = dev(x);
     // the prompt path: sort, q8_1 rows by expert, gate/up, softcapped SwiGLU, q8_1 H, down, the weighted sum
     int32_t *bounds = zeros<int32_t>(NE + 1), *tok = zeros<int32_t>(P), *dst = zeros<int32_t>(P), *rexp = zeros<int32_t>(P), *ident = zeros<int32_t>(P);
-    void* scr = zeros<uint8_t>(moe_sort_scratch(P, NE));
+    void* scr = zeros<uint8_t>(bk::moe_sort_scratch(P, NE));
     void* xq = zeros<uint8_t>(mmq::q8_bytes(P, E));
     float *gu = zeros<float>((size_t) P * 2 * F), *h = zeros<float>((size_t) P * F), *y = zeros<float>((size_t) R * E);
     mmq::iota(ident, P, S);
@@ -612,7 +795,7 @@ void test_experts(int type) {
     mmq::Context ctx;
     const auto prompt = [&](int rows, const int32_t* ids_r, const float* x_r, const float* w_r, float* y_r) {
         const int pairs = rows * K;
-        moe_sort(ids_r, rows, K, NE, scr, bounds, tok, dst, rexp, S);
+        bk::moe_sort(ids_r, rows, K, NE, scr, bounds, tok, dst, rexp, S);
         mmq::quantize(x_r, tok, xq, type, E, E, pairs, S);
         mmq::Product p;
         p.w = blobs;
@@ -662,7 +845,7 @@ void test_experts(int type) {
         void* dscr = zeros<uint8_t>(bk::native_expert_scratch_bytes(WP, F));
         float *rows = zeros<float>((size_t) WP * E), *yd = zeros<float>((size_t) R * E);
         for (int r0 = 0; r0 < R; r0 += W) {
-            moe_plan(dids + (size_t) r0 * K, W, K, NE, dtable, ptr, start, ng, ddst, dtok, S);
+            basalt::kernels::moe_plan(dids + (size_t) r0 * K, W, K, NE, dtable, ptr, start, ng, ddst, dtok, S);
             bk::native_quantize_q8_1(dx + (size_t) r0 * E, dxq, E, W, S);
             bk::native_expert_grouped(ex.L, ptr, start, ng, ddst, dtok, std::min(WP, NE), WP, dxq, dscr, rows, S);
             moe_combine(rows, dw + (size_t) r0 * K, W, K, yd + (size_t) r0 * E, S);
@@ -724,11 +907,11 @@ void test_experts(int type) {
             for (int s = 0; s < K; ++s) big[(size_t) r * K + s] = perm[s];
         }
         int32_t *bids = dev(big), *bb = zeros<int32_t>(NE + 1), *bt = zeros<int32_t>(PP), *bd = zeros<int32_t>(PP), *be = zeros<int32_t>(PP), *bi = zeros<int32_t>(PP);
-        void* bscr = zeros<uint8_t>(moe_sort_scratch(PP, NE));
+        void* bscr = zeros<uint8_t>(bk::moe_sort_scratch(PP, NE));
         void* bxq = zeros<uint8_t>(mmq::q8_bytes(PP, E));
         float *bgu = zeros<float>((size_t) PP * 2 * F), *bh = zeros<float>((size_t) PP * F), *bx = dev(randn((size_t) RR * E, 1.f));
         mmq::iota(bi, PP, S);
-        moe_sort(bids, RR, K, NE, bscr, bb, bt, bd, be, S);
+        bk::moe_sort(bids, RR, K, NE, bscr, bb, bt, bd, be, S);
         mmq::quantize(bx, bt, bxq, type, E, E, PP, S);
         mmq::Product p;
         p.w = blobs;
@@ -844,17 +1027,17 @@ void test_experts_fp4() {
     uint8_t* blobs = dev(ex.blobs);
     int32_t* dids = dev(ids);
     float *dw = dev(w), *dx = dev(x);
-    const int RMAX = 2048, PMAX = RMAX * K;
+    const int RMAX = 8192, PMAX = RMAX * K;   // the longest prompt chunk (prompt.hpp kSpillPromptChunk)
     int32_t *bounds = zeros<int32_t>(NE + 1), *tok = zeros<int32_t>(PMAX), *dst = zeros<int32_t>(PMAX), *rexp = zeros<int32_t>(PMAX);
     int32_t *toff = zeros<int32_t>(NE + 1), *boff = zeros<int32_t>(NE + 1);
-    void* scr = zeros<uint8_t>(moe_sort_scratch(PMAX, NE));
+    void* scr = zeros<uint8_t>(bk::moe_sort_scratch(PMAX, NE));
     void* a4x = zeros<uint8_t>(fp4::token_bytes(RMAX, 2 * E));   // two terms a row
     void* a4h = zeros<uint8_t>(fp4::a4_bytes(PMAX, 2 * F, NE));
     float *gsx = zeros<float>(RMAX), *gsh = zeros<float>(fp4::scale_count(PMAX, NE));
     float *h = zeros<float>((size_t) PMAX * F), *o = zeros<float>((size_t) PMAX * E), *y = zeros<float>((size_t) R * E);
     const auto run = [&](int rows, const int32_t* ids_r, const float* x_r, const float* w_r, float* y_r, bool combine) {
         const int pairs = rows * K;
-        moe_sort(ids_r, rows, K, NE, scr, bounds, tok, dst, rexp, S);
+        bk::moe_sort(ids_r, rows, K, NE, scr, bounds, tok, dst, rexp, S);
         fp4::plan_blocks(bounds, NE, toff, boff, S);
         fp4::quantize_tokens(x_r, rows, E, E, a4x, gsx, S, true);
         fp4::Product gu;
@@ -937,10 +1120,27 @@ void test_experts_fp4() {
     run(100, dids, dx, dw, y2, true);
     const std::vector<float> g2 = host(y2, (size_t) 100 * E);
     same_bits("  rows 0..99 as a chunk of their own", g2.data(), got.data(), g2.size() * 4);
+    {   // the same rows first in a chunk of the longest width
+        std::vector<int32_t> ids_w((size_t) RMAX * K);
+        std::copy(ids.begin(), ids.end(), ids_w.begin());
+        for (int r = R; r < RMAX; ++r) {
+            std::shuffle(perm.begin(), perm.end(), rng);
+            for (int s = 0; s < K; ++s) ids_w[(size_t) r * K + s] = perm[s];
+        }
+        std::vector<float> w_w = randn((size_t) RMAX * K, 0.5f, 1.f), x_w = randn((size_t) RMAX * E, 1.0f);
+        std::copy(w.begin(), w.end(), w_w.begin());
+        std::copy(x.begin(), x.end(), x_w.begin());
+        int32_t* dids_w = dev(ids_w);
+        float *dw_w = dev(w_w), *dx_w = dev(x_w), *yw = zeros<float>((size_t) RMAX * E);
+        run(RMAX, dids_w, dx_w, dw_w, yw, true);
+        const std::vector<float> gw = host(yw, (size_t) R * E);
+        same_bits("  rows 0..255 first in a 8,192-row chunk", gw.data(), got.data(), gw.size() * 4);
+        for (void* q : {(void*) dids_w, (void*) dw_w, (void*) dx_w, (void*) yw}) cudaFree(q);
+    }
     // deterministic fp16 intermediate pipeline matches fp32 down + moe_combine and CPU double
     {
         float* yf = zeros<float>((size_t) R * E);
-        moe_sort(dids, R, K, NE, scr, bounds, tok, dst, rexp, S);
+        bk::moe_sort(dids, R, K, NE, scr, bounds, tok, dst, rexp, S);
         fp4::plan_blocks(bounds, NE, toff, boff, S);
         fp4::quantize_tokens(dx, R, E, E, a4x, gsx, S, true);
         fp4::Product gu;
@@ -961,7 +1161,7 @@ void test_experts_fp4() {
         report("  fp16 H + fp16 down + combine_f16 vs CPU", std::vector<float>(gf.begin(), gf.begin() + 8 * E), ref, 2e-2);
         // Chunk invariance of the fp16 pipeline: rows 0..99 alone must be bitwise identical
         float* yf2 = zeros<float>((size_t) 100 * E);
-        moe_sort(dids, 100, K, NE, scr, bounds, tok, dst, rexp, S);
+        bk::moe_sort(dids, 100, K, NE, scr, bounds, tok, dst, rexp, S);
         fp4::plan_blocks(bounds, NE, toff, boff, S);
         fp4::quantize_tokens(dx, 100, E, E, a4x, gsx, S, true);
         gu.blocks = fp4::max_blocks(100 * K, NE); gu.tokens = 100;
@@ -976,15 +1176,16 @@ void test_experts_fp4() {
     }
     // timing at a 2,048-row chunk's shape: 16,384 pairs over the 128 experts
     {
-        std::vector<int32_t> big((size_t) PMAX);
-        for (int r = 0; r < RMAX; ++r) {
+        const int RT = 2048, PT = RT * K;
+        std::vector<int32_t> big((size_t) PT);
+        for (int r = 0; r < RT; ++r) {
             std::shuffle(perm.begin(), perm.end(), rng);
             for (int s = 0; s < K; ++s) big[(size_t) r * K + s] = perm[s];
         }
         int32_t* bids = dev(big);
-        float *bx = dev(randn((size_t) RMAX * E, 1.f)), *bw = dev(randn((size_t) PMAX, 0.5f, 1.f)), *by = zeros<float>((size_t) RMAX * E);
-        const double us = time_us([&] { run(RMAX, bids, bx, bw, by, true); }, 10);
-        const double fl = 2.0 * PMAX * 3 * F * E;
+        float *bx = dev(randn((size_t) RT * E, 1.f)), *bw = dev(randn((size_t) PT, 0.5f, 1.f)), *by = zeros<float>((size_t) RT * E);
+        const double us = time_us([&] { run(RT, bids, bx, bw, by, true); }, 10);
+        const double fl = 2.0 * PT * 3 * F * E;
         std::printf("  FP4 experts, 2,048 rows: sort + quantize + gate/up + H + down + sum %.0f us (%.0f TOP/s)\n", us, fl / us / 1e6);
         cudaFree(bids);
         cudaFree(bx);
@@ -1281,13 +1482,22 @@ void test_dense() {
 }
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    bool attn_only = false;
+    for (int i = 1; i < argc; ++i)
+        if (std::string(argv[i]) == "--attention-only") attn_only = true;
+        else if (std::string(argv[i]) == "--no-bench") g_no_bench = true;
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) {
         std::printf("no GPU\n");
         return 77;
     }
     cudaStreamCreate(&S);
+    if (attn_only) {
+        test_attention_prompt();
+        std::printf("inkling2_prompt_parity (attention): %d failures\n", failures);
+        return failures ? 1 : 0;
+    }
     test_dense();
     test_attention_prompt();
     test_stage_to_ring();

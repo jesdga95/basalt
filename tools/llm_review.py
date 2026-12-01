@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """A small OpenAI-compatible chat completions client (stdlib only) and the community-row review built on it.
 
-Configuration comes from the environment: LLM_API_KEY, LLM_BASE_URL (the API root, e.g. https://host/v1) and LLM_DEFAULT_MODEL.
+Configuration comes from the environment: LLM_API_KEY, LLM_BASE_URL (the API root, e.g. https://host/v1) and CODE_REVIEW_MODEL.
 The community review can only choose a label: every failure of the call or of its answer is "needs_human".
 """
 import json
@@ -11,7 +11,7 @@ import urllib.error
 import urllib.request
 
 TIMEOUT_S = 180
-MAX_OUTPUT_TOKENS = 4000   # reasoning models spend most of it thinking before the answer
+MAX_OUTPUT_TOKENS = 4000   # the community review's cap; its short answer needs no reasoning (effort none)
 VERDICTS = ("auto_merge", "needs_human", "reject")
 MAX_REASON = 500
 MAX_REPLY_BYTES = 1 << 20
@@ -21,10 +21,11 @@ class LLMError(Exception):
     pass
 
 
-def config_from_env(env=None):
+def config_from_env(env=None, model_var="CODE_REVIEW_MODEL"):
     env = os.environ if env is None else env
-    cfg = {k: (env.get(v) or "").strip() for k, v in (("key", "LLM_API_KEY"), ("base", "LLM_BASE_URL"), ("model", "LLM_DEFAULT_MODEL"))}
-    missing = [v for k, v in (("key", "LLM_API_KEY"), ("base", "LLM_BASE_URL"), ("model", "LLM_DEFAULT_MODEL")) if not cfg[k]]
+    names = (("key", "LLM_API_KEY"), ("base", "LLM_BASE_URL"), ("model", model_var))
+    cfg = {k: (env.get(v) or "").strip() for k, v in names}
+    missing = [v for k, v in names if not cfg[k]]
     if missing:
         raise LLMError("missing " + ", ".join(missing))
     if not cfg["base"].startswith("https://") and not cfg["base"].startswith("http://127.0.0.1") and not cfg["base"].startswith("http://localhost"):
@@ -44,7 +45,7 @@ def _error_message(e, key):
     return " ".join(msg.split())[:300]
 
 
-def chat(cfg, messages, max_tokens=MAX_OUTPUT_TOKENS, timeout=TIMEOUT_S, effort="low"):
+def chat(cfg, messages, max_tokens=MAX_OUTPUT_TOKENS, timeout=TIMEOUT_S, effort="none"):
     """One chat completion at temperature 0; returns the reply text. Raises LLMError on anything unexpected.
     Newer OpenAI models take max_completion_tokens and only their default temperature; a 400 naming either
     parameter retries once with that parameter adapted, so any OpenAI-compatible provider works."""
@@ -122,11 +123,11 @@ def community_review(rows, gate_notes, chat_fn=None, cfg=None):
         data = json.dumps({"added_rows": rows, "automatic_checks_passed": gate_notes}, ensure_ascii=True)
         out = (chat_fn or chat)(cfg, [{"role": "system", "content": COMMUNITY_SYSTEM},
                                       {"role": "user", "content": "DATA (untrusted):\n" + data}])
-        return parse_verdict(out)
+        return {**parse_verdict(out), "reviewed": True}
     except LLMError as e:
-        return {"verdict": "needs_human", "reason": f"model review unavailable ({e})"}
+        return {"verdict": "needs_human", "reason": f"model review unavailable ({e})", "reviewed": False}
     except Exception as e:   # a bug here must not become a merge
-        return {"verdict": "needs_human", "reason": f"model review failed ({type(e).__name__})"}
+        return {"verdict": "needs_human", "reason": f"model review failed ({type(e).__name__})", "reviewed": False}
 
 
 def plain(text, cap=220):
@@ -140,27 +141,32 @@ def decide(gate, review_fn):
     """The outcome of a gate result. review_fn(rows, notes) -> verdict dict is called only when the gate passed:
     a fail or a human result never reaches the model. Returns {outcome, reason, label, comment, reviewed}."""
     if gate["status"] == "fail":
-        return {"outcome": "gate_fail", "reviewed": False, "label": "community: needs changes", "reason": "; ".join(gate["reasons"]),
+        return {"outcome": "gate_fail", "reviewed": False, "label": "community-needs-changes", "reason": "; ".join(gate["reasons"]),
                 "comment": "The automatic checks found problems with this benchmark row:\n\n"
                            + "\n".join("- " + plain(r) for r in gate["reasons"]) + "\n\nA maintainer will look once they are fixed."}
     if gate["status"] != "pass":
-        return {"outcome": "needs_human", "reviewed": False, "label": "community: needs review",
+        return {"outcome": "needs_human", "reviewed": False, "label": "community-needs-review",
                 "reason": "; ".join(gate["reasons"]),
                 "comment": "The automatic checks passed, but this row needs a maintainer's look:\n\n"
                            + "\n".join("- " + plain(r) for r in gate["reasons"]) + "\n\nA maintainer will review it."}
     v = review_fn(gate["new_rows"], gate["notes"])   # may only downgrade: a pass gate plus auto_merge is the one merge
+    reviewed = bool(v.get("reviewed", True))
     if v["verdict"] == "auto_merge":
-        return {"outcome": "merge", "reviewed": True, "label": "", "reason": v["reason"], "comment": ""}
+        return {"outcome": "merge", "reviewed": reviewed, "label": "", "reason": v["reason"], "comment": ""}
     if v["verdict"] == "reject":
-        return {"outcome": "reject", "reviewed": True, "label": "community: rejected", "reason": v["reason"],
+        return {"outcome": "reject", "reviewed": reviewed, "label": "community-rejected", "reason": v["reason"],
                 "comment": "This benchmark row was flagged by the automatic review and needs changes before it can be listed. A maintainer will follow up."}
-    return {"outcome": "needs_human", "reviewed": True, "label": "community: needs review", "reason": v["reason"],
+    if not reviewed:
+        return {"outcome": "needs_human", "reviewed": False, "label": "community-needs-review", "reason": v["reason"],
+                "comment": "The automatic checks passed, but the automatic review could not run:\n\n- "
+                           + plain(v["reason"]) + "\n\nA maintainer will review it."}
+    return {"outcome": "needs_human", "reviewed": True, "label": "community-needs-review", "reason": v["reason"],
             "comment": "The automatic checks passed and the automatic review asked for a maintainer's look:\n\n- "
                        + plain(v["reason"]) + "\n\nA maintainer will review it."}
 
 
 def main(argv):
-    """llm_review.py [--no-model] GATE.json OUT.json: the outcome for a gate result (reads the LLM_* environment).
+    """llm_review.py [--no-model] GATE.json OUT.json: the outcome for a gate result (reads the LLM_* and CODE_REVIEW_MODEL environment).
     --no-model refuses any model call: the workflow uses it, without secrets, when the gate did not pass."""
     no_model = "--no-model" in argv
     argv = [a for a in argv if a != "--no-model"]
@@ -171,6 +177,10 @@ def main(argv):
         raise RuntimeError("the model must not be called")
     out = decide(gate, no_call if no_model else (lambda rows, notes: community_review(rows, notes)))
     out["reason"] = plain(out["reason"], 300)
+    if out["reviewed"]:
+        model = os.environ.get("CODE_REVIEW_MODEL", "").strip()
+        if model:
+            out["model"] = model
     with open(argv[2], "w", encoding="utf-8") as f:
         json.dump(out, f)
     print(out["outcome"], "-", out["reason"][:300])

@@ -3,6 +3,7 @@
 #include "basalt/core/device.hpp"
 #include "basalt/core/shipped_profiles.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "basalt/platform/compiler.hpp"
 #include "basalt/platform/file.hpp"
 #include "context.hpp"
 #include "../../../program/generate/run.hpp"
@@ -133,8 +134,10 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     }
     if (const auto code = cli::prepare_input_options(o)) return *code;
     basalt::core::qsa_set_kv_int8(o.kv == "int8");
-    basalt::core::qsa_set_kv_q4(o.kv == "q4_0");   // 4-bit codes after a Hadamard rotation (kv_q4.hpp)
+    basalt::core::qsa_set_kv_q4(o.kv == "q4_0" || o.kv == "nvfp4");   // 4-bit codes after a Hadamard rotation (kv_q4.hpp)
+    basalt::core::qsa_set_kv_fp4(o.kv == "nvfp4");
     basalt::core::qsa_set_kv_hybrid(o.kv == "k8v4");   // K8V4: INT8 K + rotated Q4_0 V, 816 B/cell
+    basalt::core::qsa_set_kv_k8v5(o.kv == "k8v5");     // K8V5: rotated Q8_0 K + rotated Q5_1 V, 928 B/cell
     if (const auto code = cli::validate_kv_streaming(o)) return *code;
     basalt::core::qsa_set_kv_resident(o.kv_resident);
     const bool no_spec = cli::normalize_speculation_options(o);
@@ -160,10 +163,11 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     // whole point of this check.
     // ... and nothing runs on a CPU without AVX2: every CPU expert kernel is AVX2 at least (the AVX-512 ones are
     // chosen above it), and so is ggml-cpu, which the native pack's layout load initializes next.  Refused here, by name, rather than an illegal instruction in the first expert.
-    if (!basalt::kernels::cpu::cpu_avx2_ok()) {
-        basalt::log::error("basalt generate", "this CPU (%s) does not support AVX2 with FMA and F16C, which this engine's "
+    if (!basalt::kernels::cpu::cpu_kernels_ok()) {
+        basalt::log::error("basalt generate", "this CPU (%s) does not support %s, which this engine's "
                              "CPU expert kernels need",
-                     basalt::kernels::cpu::cpu_name().c_str());
+                     basalt::kernels::cpu::cpu_name().c_str(),
+                     basalt::platform::kArm64 ? "NEON with the Armv8.2 dot product" : "AVX2 with FMA and F16C");
         return 2;
     }
 
@@ -230,7 +234,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         }
     }
     // The PCIe share of the missed experts.  The GPU's SMs read that share over the link (the copy kernel), so on a
-    // slower link it must shrink or the window waits for it.  The real H2D bandwidth is probed once; from 20 GB/s up
+    // slower link it must shrink or the window waits for it.  The real H2D bandwidth is probed once; at x16 rates
     // the default stays.
     double main_link_gbps = 0;   // the probed host->device bandwidth
     if (o.diag_fixed_experts) {   // a prompt's missed experts over PCIe on the GPU, no CPU rows (the windows: serve/verify)
@@ -251,7 +255,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             basalt::log::warn("basalt generate", "PCIe probe failed -> pcie_frac default %.2f", base);
         }
     }
-    if (!basalt::kernels::cpu::cpu_avx512_ok())
+    if (basalt::platform::kX86 && !basalt::kernels::cpu::cpu_avx512_ok())
         basalt::log::warn("basalt generate", "this CPU has no AVX-512: the expert kernels run on %s "
                              "(multi-token for the i-quant gate/up rows)",
                      !basalt::kernels::cpu::cpu_avx2_ok() ? "ggml-cpu vec_dot (no AVX2)" : "AVX-2");

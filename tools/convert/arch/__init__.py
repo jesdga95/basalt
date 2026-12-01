@@ -24,6 +24,11 @@ class Arch:
     not_in_dense: frozenset = frozenset()
     # tensor name -> section that holds it alone (2 MiB aligned); such tensors are left out of `gguf`
     own_sections: dict[str, str] = {}
+
+    def own_section_bytes(self, name, tensor):
+        """Bytes of a tensor that gets a section of its own (default: the GGUF block geometry)."""
+        return tensor.expected_bytes()
+
     # drafter, hc8 and vision sections
     side_sections = True
     # only the vision projector section (vision/mmproj), written when --mmproj is given
@@ -75,5 +80,5 @@ def register(arch: Arch, *names: str) -> None:
 
 def for_architecture(name) -> Arch:
     """The rules for `general.architecture`; an architecture without its own entry is converted as Flash-Next."""
-    from . import qwen4exp, deepseek41, hy4flash  # noqa: F401  (register themselves)
+    from . import qwen4exp, deepseek41, hy4flash, glm5next  # noqa: F401  (register themselves)
     return REGISTRY.get(name) or REGISTRY["qwen4exp"]

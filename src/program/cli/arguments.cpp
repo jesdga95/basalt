@@ -9,6 +9,8 @@
 
 #include <algorithm>
 #include <charconv>
+#include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <sstream>
 
@@ -40,6 +42,7 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
         else if (a == "--diag-dump") o.diag_dump = next("--diag-dump");
         else if (a == "--diag-tier-ram") o.diag_tier_ram = std::atoi(next("--diag-tier-ram"));
         else if (a == "--diag-tier-vram") o.diag_tier_vram = std::atoi(next("--diag-tier-vram"));
+        else if (a == "--diag-tier-frozen") o.diag_tier_frozen = true;
         else if (a == "--diag-serial-prompt") o.diag_serial_prompt = true;
         else if (a == "--diag-logits") o.diag_logits = next("--diag-logits");
         else if (a == "--diag-batch-check") o.diag_batch_check = true;
@@ -51,10 +54,38 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
         else if (a == "--image-at") o.image_at.push_back(std::atoll(next("--image-at")));
         else if (a == "--image-pad-id") { o.image_pad_id = std::atoll(next("--image-pad-id")); o.image_pad_given = true; }
         else if (a == "--greedy") o.greedy = true;
-        else if (a == "--seed") { o.seed = (uint64_t) std::atoll(next("--seed")); o.greedy = false; }
+        else if (a == "--seed") {
+            const std::string value = next("--seed");
+            uint64_t s = 0;
+            const auto res = std::from_chars(value.data(), value.data() + value.size(), s);
+            if (res.ec != std::errc{} || res.ptr != value.data() + value.size()) {
+                basalt::log::error("basalt", "--seed needs an unsigned 64-bit integer");
+                return 2;
+            }
+            o.seed = s;
+            o.greedy = false;
+        }
         else if (a == "--top-k") o.top_k = std::atoi(next("--top-k"));
-        else if (a == "--top-p") o.top_p = (float) std::atof(next("--top-p"));
-        else if (a == "--temperature") o.temperature = (float) std::atof(next("--temperature"));
+        else if (a == "--top-p") {
+            const char* raw = next("--top-p");
+            char* end = nullptr;
+            const float v = std::strtof(raw, &end);
+            if (end == raw || *end != '\0' || !std::isfinite(v) || !(v > 0.0f && v <= 1.0f)) {
+                basalt::log::error("basalt", "--top-p needs a finite number in (0, 1]");
+                return 2;
+            }
+            o.top_p = v;
+        }
+        else if (a == "--temperature") {
+            const char* raw = next("--temperature");
+            char* end = nullptr;
+            const float v = std::strtof(raw, &end);
+            if (end == raw || *end != '\0' || !std::isfinite(v) || v < 0.0f) {
+                basalt::log::error("basalt", "--temperature needs a finite number >= 0");
+                return 2;
+            }
+            o.temperature = v;
+        }
         else if (a == "--pool-workers") { o.pool_workers = std::atoi(next("--pool-workers")); o.pool_workers_given = true; }
         else if (a == "--pool-affinity") {
             const std::string v = next("--pool-affinity");
@@ -89,6 +120,16 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
             if (v != "on" && v != "off") { basalt::log::error("basalt", "--grammar: on or off"); return 2; }
             o.grammar = v == "on";
         }
+        else if (a == "--more-samplers") {
+            const std::string v = next("--more-samplers");
+            if (v != "on" && v != "off") { basalt::log::error("basalt", "--more-samplers: on or off"); return 2; }
+            o.more_samplers = v == "on";
+        }
+        else if (a == "--kv-pool") {
+            const std::string v = next("--kv-pool");
+            if (v != "on" && v != "off") { basalt::log::error("basalt", "--kv-pool: on or off"); return 2; }
+            o.kv_pool = v == "on";
+        }
         else if (a == "--stop-eos") o.stop_eos = true;
         else if (a == "--serve") o.serve = true;
         else if (a == "--vision") { o.vision = true; o.vision_in_engine = true; }
@@ -97,7 +138,7 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
         else if (a == "--conversation-cache-dir") o.conversation_cache_dir = next("--conversation-cache-dir");
         else if (a == "--conversation-cache-mib" || a == "--conversation-cache-slots" ||
                  a == "--conversation-cache-min-free-mib" || a == "--conversation-cache-disk-mib" ||
-                 a == "--conversation-cache-min-tokens" || a == "--ram-reserve-mib") {
+                 a == "--conversation-cache-min-tokens" || a == "--ram-reserve-mib" || a == "--checkpoint-pool-mib") {
             const std::string value = next(a.c_str());
             int64_t number = 0;
             const auto result = std::from_chars(value.data(), value.data() + value.size(), number);
@@ -112,6 +153,7 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
             else if (a == "--conversation-cache-disk-mib") o.conversation_cache_disk_mib = number;
             else if (a == "--conversation-cache-min-tokens") o.conversation_cache_min_tokens = (int) number;
             else if (a == "--ram-reserve-mib") o.ram_reserve_mib = number;
+            else if (a == "--checkpoint-pool-mib") o.checkpoint_pool_mib = number;
             else o.conversation_cache_slots = (int) number;
         }
         else if (a == "--prompt-cache-root") o.prompt_cache_root = std::max(0LL, std::atoll(next("--prompt-cache-root")));
@@ -125,8 +167,13 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
         else if (a == "--peer-reserve-mib") o.peer_reserve_mib = std::atoi(next("--peer-reserve-mib"));
         else if (a == "--expert-profile") o.expert_profile = next("--expert-profile");
         else if (a == "--resident-budget-gib") {
-            const double gib = std::atof(next("--resident-budget-gib"));
-            if (!(gib > 0.0)) { basalt::log::error("basalt generate", "--resident-budget-gib needs N > 0"); return 2; }
+            const char* raw = next("--resident-budget-gib");
+            char* end = nullptr;
+            const double gib = std::strtod(raw, &end);
+            if (end == raw || *end != '\0' || !std::isfinite(gib) || !(gib > 0.0) || gib > (double) (UINT64_MAX >> 30)) {
+                basalt::log::error("basalt generate", "--resident-budget-gib needs a finite number > 0");
+                return 2;
+            }
             o.resident_budget = (uint64_t) (gib * 1073741824.0);
             o.resident_budget_given = true;
         }
@@ -149,6 +196,15 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
         basalt::log::warn("basalt", "RAM guard off (--ram-reserve-mib 0): low RAM can stop the engine or the machine");
     if (adapter != nullptr)
         if (const std::optional<int> code = adapter->finish_flags(o)) return code;
+    if (adapter != nullptr && o.batch > adapter->max_slots()) {
+        basalt::log::error("basalt", "--batch %d: %s batches at most %d slots", o.batch, adapter->arch(), adapter->max_slots());
+        return 2;
+    }
+    if (!o.kv_pool && o.batch <= 1) {
+        basalt::log::error("basalt", "--kv-pool off takes --batch 2 or more; with one slot leave it out (the default pool "
+                                     "backs the slot's KV as its conversation grows)");
+        return 2;
+    }
     if (!o.lossy.empty()) {
         basalt::log::warn("basalt", "lossy flags enabled, these flags will affect the accuracy of the served model");
         for (const auto& f : o.lossy) basalt::log::warn("basalt", "%s", f.effect.c_str());

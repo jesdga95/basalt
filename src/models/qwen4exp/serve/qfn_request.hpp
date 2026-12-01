@@ -1,6 +1,7 @@
 // src/models/qwen4exp/serve/qfn_request.hpp - a Flash-Next request: its state and its phases.
 #pragma once
 
+#include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "../../../program/serve/request.hpp"
 #include "qfn_state.hpp"
@@ -18,6 +19,7 @@ public:
     void decode_state_begin();
     void decode_stats_begin();
     int max_window() const { return runtime_.S; }
+    int max_verify_window() const { return max_window(); }
     int draft_window();
     void lookup_window(int& T, bool& from_sfx, int& sfx_match);
     void fill_drafts(int T, bool from_sfx);
@@ -25,7 +27,7 @@ public:
     int32_t* history_stage() { return runtime_.hist_stage.data(); }
     void upload_history(int T) {
         const basalt::core::OnDevice on_h(runtime_.hist_dev);
-        cudaMemcpy(runtime_.d_hist, runtime_.hist_stage.data(), (size_t) T * (size_t) hist_n * sizeof(int32_t),
+        basalt::core::device_copy(runtime_.d_hist, runtime_.hist_stage.data(), (size_t) T * (size_t) hist_n * sizeof(int32_t),
                    cudaMemcpyHostToDevice);
     }
     void mark_before_run() {
@@ -51,6 +53,7 @@ public:
     bool run_window(int T, int e0, int& TB);
     bool take_held(int T);
     bool window_failed() const { return runtime_.drive.d.failed; }
+    bool window_refused() const { return false; }
     const char* window_error() const {
         return runtime_.drive.d.failed && runtime_.drive.d.fail ? runtime_.drive.d.fail : runtime_.err.c_str();
     }
@@ -113,12 +116,6 @@ private:
     bool kv_ok{};
     // `copied`: the copies already ran (and were waited for) on the overlapped read's thread, so only the table is left
     bool ov_copied{};
-    // --batch: a prompt read while slots are decoding goes one prompt chunk at a time (the same chunks as one
-    // run: each run starts where the last ended, at a multiple of the chunk), and between two chunks the slots
-    // decode for a share of the time the chunk took (half), so a long prompt does not stop the others.  The
-    // slots' windows then see the cache without the slots this prompt borrowed (marked missing: those experts
-    // run on the CPU), never a prompt buffer.
-    static constexpr double decode_share = 0.5;
     bool beside_{};   ///< this part is read beside the decoding slots: lend() found a chunk worth sharing the card
     bool batch_fatal{};
     int64_t il_parts{};
@@ -183,6 +180,7 @@ private:
     bool refill_issue(PfPart& p, std::string& e, bool assign = true);
     bool refill_wait(PfPart& p, std::string& e);
     bool refill_one(PfPart& p, std::string& e);
+    void free_own(PfPart& p);   // the memory a read beside the decoding slots holds its buffers in, given back
     bool refill(std::string& e);
     bool lend(int64_t tokens, std::string& e, int64_t chunk = 0, int64_t head = 0);
     bool can_yield(int64_t q, int64_t b0, int ys, bool beside = false);

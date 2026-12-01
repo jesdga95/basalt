@@ -7,10 +7,13 @@
 // windows beat; the stage is two relaxed stores per layer, which the token path does not notice.
 #pragma once
 
+#include "basalt/log.hpp"
+
 #include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 
 namespace basalt::core {
 
@@ -42,6 +45,16 @@ inline void release_gpu_waits(std::FILE* f) {
 /// Set when a release's GPU did not finish: the CUDA teardown of an ending engine would wait for that work forever,
 /// so an engine ending on an error leaves without it.
 inline std::atomic<bool>& gpu_left_running() { static std::atomic<bool> f{false}; return f; }
+/// Declared after the GPU's owners: a scope left (a return or an exception) with gpu_left_running() set ends the engine
+/// there, before their teardown runs.
+struct GpuLeftRunningExit {
+    ~GpuLeftRunningExit() {
+        if (!gpu_left_running().load()) return;
+        basalt::log::error("basalt", "the GPU did not finish its work: ending without the CUDA teardown");
+        std::fflush(stdout);
+        std::_Exit(1);
+    }
+};
 
 inline Progress& progress() {
     static Progress p;
@@ -58,5 +71,18 @@ inline void progress_at(const char* where, int64_t detail = -1, int64_t chunk = 
 
 inline void progress_beat() { progress().beats.fetch_add(1, std::memory_order_relaxed); }
 inline void progress_tick() { progress().ticks.fetch_add(1, std::memory_order_relaxed); }
+
+/// The exit code of an engine a watchdog stopped (a stall), so the server's death note says so.
+constexpr int kStallExit = 70;
+
+/// Ends the engine on purpose: the GPU's spin waits are released first, so no kernel outlives the process, and the
+/// exit is a return, not a fault.  A fault report of a process holding tens of GB of host and device memory is written
+/// from that process's own memory, so it stays - and keeps the device memory - until the report finishes or is dropped.
+[[noreturn]] inline void end_engine(int code) {
+    release_gpu_waits(basalt::log::stream());
+    std::fflush(stdout);
+    std::fflush(basalt::log::stream());
+    std::_Exit(code);
+}
 
 }  // namespace basalt::core
