@@ -884,8 +884,11 @@ public:
             return 2;
         }
         // a served model on one card runs many requests at once with no --batch: its slots cost their recurrent state
-        // alone (the KV pool), so up to kRunningDefault run and the rest queue
-        if (o.serve && o.batch == 0 && o.kv_pool && o.gpus.cards.size() < 2 && o.kv_resident == 0) o.batch = kRunningDefault;
+        // alone (the KV pool), so up to kRunningDefault run and the rest queue (cli::select_gpus drops them on several cards)
+        if (o.serve && o.batch == 0 && o.kv_pool && o.kv_resident == 0) {
+            o.batch = kRunningDefault;
+            o.batch_auto = true;
+        }
         if (!o.spec_given) o.spec = has_drafter(o.model) ? default_spec() : 0;
         if (o.spec >= 2 && !has_drafter(o.model)) {
             basalt::log::warn("basalt qwen35", "--spec %d off: the pack has no drafter layer", o.spec);

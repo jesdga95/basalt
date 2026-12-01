@@ -113,7 +113,10 @@ public:
         const bool moe = kv != nullptr && kv->get("gemma4.expert_count") != nullptr;
         // a served dense pack on one card runs many requests at once with no --batch (the KV pool's slots); one with experts
         // keeps at most kRows
-        if (o.serve && o.batch == 0 && o.kv_pool && !moe && o.gpus.cards.size() < 2) o.batch = kRunningDefault;
+        if (o.serve && o.batch == 0 && o.kv_pool && !moe) {   // (cli::select_gpus drops them on several cards)
+            o.batch = kRunningDefault;
+            o.batch_auto = true;
+        }
         if (moe) o.batch = std::min(o.batch, kRows);
         if (!o.spec_given) o.spec = n ? std::min(kRows, (int) n->num() + 1) : 0;
         if (o.spec >= 2 && !n) {
