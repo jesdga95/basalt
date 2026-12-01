@@ -1,8 +1,9 @@
 // tests/program/decode_gaps_test.cpp - the decode-gap warnings (decode_gaps.hpp): the cause picker with every cause
-// the largest once and `other` as the remainder, the records that count nothing, the counters that run with gap warnings
-// off, the per-(slot, cause) line limit and its suppressed count, `all`, the 1000 lines an hour, their capped line
-// and the next hour's dropped count, the kv gaps that count but never speak, the request summaries, the parts
-// difference over a window, the exact XGAP text and its due rule.
+// the largest once and `other` as the remainder, a batch round's other work and its other groups' offload, the
+// records that count nothing, the counters that run with gap warnings off, the per-(slot, cause) line limit and its
+// suppressed count, `all`, the 1000 lines an hour, their capped line and the next hour's dropped count, the kv gaps
+// that count but never speak, the request summaries, the parts difference over a window, the exact XGAP text and its
+// due rule.
 #include "decode_gaps.hpp"
 
 #include <chrono>
@@ -107,6 +108,7 @@ void batch_rounds() {
             r.window_ms = 25;
             r.round_ms = 50;
             r.emit_ms = 0.9;   // every slot's token line written since the slot's previous emit
+            r.round_offload_ms = 0;   // parts unknown here: 0 leaves every cause of a plain round standing
             CHECK(h.on_window(r));
             CHECK(pick_cause(r) == GapCause::window_gpu);   // the round's other work is GPU time too: the whole gap
         }
@@ -127,6 +129,24 @@ void batch_rounds() {
     c.gap_ms = 55;
     c.command_ms = 30;                               // between the credited 25 and the counted 40
     CHECK(pick_cause(c) == GapCause::command);       // ... so the 40 never carries a gap on its own
+    WindowRecord o;   // a round whose other group computed CPU experts: its offload is host work inside round_ms too
+    o.have_parts = true;
+    o.gap_ms = 110;
+    o.window_ms = 25;
+    o.round_ms = 80;
+    o.parts.cpu_offload_ms = 5;
+    o.round_offload_ms = 75;
+    CHECK(pick_cause(o) == GapCause::cpu_offload);   // 5 + 75 credited, the GPU keeps 25 of the 110: not the other group's window
+    o.round_offload_ms = 0;
+    CHECK(pick_cause(o) == GapCause::window_gpu);    // without it the round's other work is GPU time again
+    o.window_ms = 100;
+    o.parts.cpu_offload_ms = 0;
+    o.round_offload_ms = 200;                        // more offload than the round's wall time: credited up to round_ms
+    CHECK(pick_cause(o) == GapCause::window_gpu);    // the GPU keeps its own 100, the offload its 80
+    o.window_ms = 25;
+    o.round_offload_ms = 75;
+    o.have_parts = false;                            // parts unknown: the round's offload is not split off either
+    CHECK(pick_cause(o) == GapCause::window_gpu);
     GapWarnings w;
     w.configure(true);
     WindowRecord v;   // a batch round's warning line carries the round's work

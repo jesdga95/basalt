@@ -1026,7 +1026,7 @@ public:
                 err = e;
                 return false;
             }
-            cudaStreamSynchronize(stream_);
+            core::window_sync::host_sync(stream_);   // inside a decode window the wait is the window's gpu_wait; elsewhere (prefill, restore, init) it is side time
             if (attempt == 0) {
                 tier_->shrink();
             } else if (attempt == 1 && tier_->partial_lend() && tier_->lend(slot_state_bytes() + kExpertLendSegment)) {
@@ -3526,7 +3526,7 @@ private:
                 grow_failed_ = true;
                 return false;
             }
-            cudaStreamSynchronize(stream_);
+            core::window_sync::host_sync(stream_);   // inside a decode window the wait is the window's gpu_wait; elsewhere (prefill, restore, init) it is side time
             if (attempt == 0) {
                 if (ring_) ring_close();
                 tier_->shrink();
@@ -3635,7 +3635,7 @@ private:
             const size_t n = (size_t) kMaxWindow * history_len_;
             if (d_hist_len_ < n) {
                 if (d_hist_) {
-                    cudaStreamSynchronize(st);
+                    core::window_sync::host_sync(st);   // inside the window: freeing the history ends its queued draws
                     cudaFree(d_hist_);
                     d_hist_ = nullptr;
                     d_hist_len_ = 0;

@@ -91,10 +91,12 @@ Flow Request::decode_loop(B& b) {
         bool ran;
         {
             const basalt::core::window_clock::Owner owner;   // this thread owns the window: its timers fill the parts
-            const basalt::core::trace::Scope ts(basalt::core::trace::Site::decode_window, &rec.window_ms);
-            ran = b.run_window(T, e0, TB);
+            {
+                const basalt::core::trace::Scope ts(basalt::core::trace::Site::decode_window, &rec.window_ms);
+                ran = b.run_window(T, e0, TB);
+            }
+            if (have_parts) b.window_parts(wp1);   // while the window is still owned: the parts are this thread's own
         }
-        if (have_parts) b.window_parts(wp1);
         const bool paired = TB > 0;
         bool held_run = false;
         if constexpr (kSpec) held_run = b.take_held(T);

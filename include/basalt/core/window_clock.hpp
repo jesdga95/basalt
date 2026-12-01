@@ -6,11 +6,13 @@
 // another thread - and each window's parts count only its own thread's work, never another owner's.  fill() and
 // read() see the parts of the thread that calls them, so they must run on the thread that owns the window (the serve
 // code does).  A helper thread doing work for someone else's window takes no Owner, so its work goes to the side
-// totals instead.
-// The side totals (side_gpu_wait, side_cpu) stay process-wide and overlap every window, so they are informational
-// only: they describe no one window and never count into the parts.
-// An owner Timer now costs two steady_clock reads and one plain add per call (a side thread's add stays a relaxed
-// atomic): no allocation, locks, strings or syscalls (the hot-path rules of trace.hpp).  NVTX sees every span (a
+// totals - and so does the owner thread's OWN work outside its Owner scope: a KV-room sync before the window, a
+// drafter launch after it.  What a Timer adds to is decided by the t_owner flag, never by which thread runs.
+// The side totals (side_gpu_wait, side_cpu) gather exactly that work done outside any window's Owner scope, on
+// another thread or on the serve thread between windows, process-wide over every window, so they are informational
+// only: they describe no one window, never count into a window's parts and never pick a cause.
+// An owner Timer now costs two steady_clock reads and one plain add per call (an add with no Owner open stays a
+// relaxed atomic): no allocation, locks, strings or syscalls (the hot-path rules of trace.hpp).  NVTX sees every span (a
 // trace::Range is always open when BASALT_NVTX is on), but the flight recorder gets a ring event only for spans of
 // at least kRingMinNs: one short span per layer per window on a MoE model would crowd the recorder's history with
 // events no one looks at.
@@ -36,10 +38,10 @@ inline constexpr int64_t kRingMinNs = 200000;
 inline thread_local int64_t gpu_wait{0};      ///< this thread waiting for the GPU
 inline thread_local int64_t cpu_offload{0};   ///< this thread computing offloaded work
 inline thread_local int64_t launch{0};        ///< this thread launching graphs/kernels
-// process-wide side totals in nanoseconds: work on any thread that is not an owner, overlapping every window;
-// informational only, so they only ever grow
-inline std::atomic<int64_t> side_gpu_wait{0};  ///< waiting for the GPU on a non-owner thread
-inline std::atomic<int64_t> side_cpu{0};       ///< offload and launch work on a non-owner thread
+// process-wide side totals in nanoseconds: work done outside any window's Owner scope - another thread's work, or a
+// thread's own between its windows; informational only, so they only ever grow
+inline std::atomic<int64_t> side_gpu_wait{0};  ///< waiting for the GPU outside any Owner scope
+inline std::atomic<int64_t> side_cpu{0};       ///< offload and launch work outside any Owner scope
 
 inline thread_local bool t_owner = false;   // this thread owns the window being timed
 
@@ -55,8 +57,9 @@ private:
     bool prev;
 };
 
-/// an owner thread adds to its own thread-local part, any other thread to the process-wide side totals: gpu_wait on
-/// the side stays gpu_wait, offloaded work and launches on the side are both host work and go to one side_cpu total
+/// an open Owner adds to its thread's own part, no Owner adds to the process-wide side totals whichever thread runs
+/// it (the owner thread's own work outside its Owner scope is side work too): gpu_wait on the side stays gpu_wait,
+/// offloaded work and launches on the side are both host work and go to one side_cpu total
 inline void add(Part p, int64_t ns) {
     if (t_owner) {
         switch (p) {
@@ -67,11 +70,11 @@ inline void add(Part p, int64_t ns) {
     } else if (p == Part::gpu_wait) {
         side_gpu_wait.fetch_add(ns, std::memory_order_relaxed);
     } else {
-        side_cpu.fetch_add(ns, std::memory_order_relaxed);   // offloaded work and launches on another thread
+        side_cpu.fetch_add(ns, std::memory_order_relaxed);   // offloaded work and launches outside any Owner scope
     }
 }
 
-/// one span of one part: two clock reads and one add (plain on an owner thread, a relaxed atomic on a side thread);
+/// one span of one part: two clock reads and one add (plain with an Owner open, a relaxed atomic outside it);
 /// the trace::Range keeps NVTX seeing every span, and the flight recorder gets a ring event only when the span
 /// reaches kRingMinNs and the rings are on
 class Timer {
