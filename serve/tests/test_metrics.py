@@ -485,7 +485,7 @@ class PerGpu(unittest.TestCase):
         self.assertEqual(set(snap["static"]), {"gpus", "cpu_name", "cores", "threads", "driver", "cuda"})
         self.assertEqual(set(snap["history"]), {"tok_s", "prefill_tok_s_mean", "slot_tok_s", "gpus"})
         self.assertEqual(set(snap["now"]), {"gpus", "cpu", "cpu_cores", "ram_used", "ram_total", "ram_cached", "disk_read_mb",
-                                            "disk_hist"})
+                                            "disk_hist", "ram_kernel"})
 
     def test_history_keeps_the_speeds_slots_and_cards(self):
         tel = self.sampler(extra=lambda: {"tok_s": 12.3456, "prefill_tok_s_mean": None, "tok_s_mean": 9,

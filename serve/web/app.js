@@ -756,8 +756,14 @@ function drawHw(hw, st, hist, eng) {
     : `<div class="gpus n${G.length}">${G.map(g => sbGpu(g, H[g.index] || {}, title(g), named[g.index], gpuFoot(g))).join("")}</div>`;
   const R = hw.ram_parts, T = hw.ram_total || 1, dh = hw.disk_hist, bw = ahead(hw, "ram_bw_gbs"), commit = eng.commit;
   const ccd = (hw.cpu_ccd || []).map((v, i) => `<div class="ccd"><span>CCD ${i}</span>${bar(num(v) ? v / 100 : 0)}<b>${num(v) ? `${Math.round(v)}%` : "-"}</b></div>`).join("");
-  const ram = R ? labelledBar([["Experts", "var(--t-cpu)", R.experts], ["Cache", "var(--fg-3)", R.page_cache], ["Other", "var(--raised)", R.other],
-    ["Free", "var(--basalt-800)", Math.max(0, T - hw.ram_used - R.page_cache)]], T, 340) : bar(num(hw.ram_total) ? hw.ram_used / T : 0);
+  // RAM: the engine's expert tier, the page cache, the kernel's own bytes and the processes around them; while the
+  // kernel sample is missing its bytes sit in a lump still named "Other" (an engine-side roll keeps it honest)
+  const kr = R && R.kernel > 0, ap = R && (R.apps != null ? R.apps : R.other);
+  const ram = R ? labelledBar([["Experts", "var(--t-cpu)", R.experts, "Engine's expert tier in RAM"],
+    ["Cache", "var(--fg-3)", R.page_cache, "Page cache"], kr ? ["Kern", "var(--fg-2)", R.kernel, "Kernel: slab, page tables, vmalloc, per-cpu"] : null,
+    [kr ? "Apps" : "Other", "var(--raised)", ap, kr ? "Processes, pinned buffers and the engine's own footprint" : "Everything else in use"],
+    ["Free", "var(--basalt-800)", Math.max(0, T - hw.ram_used - R.page_cache)]].filter(Boolean), T, 340)
+    : bar(num(hw.ram_total) ? hw.ram_used / T : 0);
   const disk = dh ? `<div class="dsk">${spark(tail(dh), nice(Math.max(10, ...dh.filter(num))))}</div>` : "<span></span>";
   const held = num(eng.expert_slots) && num(eng.expert_total) && eng.expert_total > 0 ? `${fmt(eng.expert_slots)} <span class="u">of ${fmt(eng.expert_total)}</span>` : null;
   // four blocks spread over the column's height, so a block without its pending rows leaves no hole

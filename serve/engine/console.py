@@ -358,7 +358,7 @@ def hardware_view(now: dict, static: dict, info: dict, cards: dict, l3: list[lis
     """The sampler's reading with what needs the engine: each card's experts, measured link and VRAM split (the expert
     slots, the KV cache when the engine says, the card's fixed weights when it counts them, and the rest of what is in
     use: the CUDA context, workspaces and other processes), the load of each L3 group of processors (a CCD), and RAM
-    split into the engine's expert tier, the page cache and the rest."""
+    split into the engine's expert tier, the page cache, the kernel's own bytes and the processes around them."""
     hw = dict(now)
     bus = {g.get("index"): norm_bus(g.get("bus")) for g in static.get("gpus") or []}
     gpus = []
@@ -380,8 +380,11 @@ def hardware_view(now: dict, static: dict, info: dict, cards: dict, l3: list[lis
         loads = [[cores[i] for i in g if i < len(cores)] for g in l3]
         hw["cpu_ccd"] = [round(sum(v) / len(v), 1) if v else None for v in loads]
     cached, used = hw.pop("ram_cached", None), hw.get("ram_used")
+    kern = hw.pop("ram_kernel", None)
+    kern = kern if isinstance(kern, int) else None
     hw["ram_parts"] = None
     if isinstance(cached, int) and isinstance(used, int):
         experts = min(used, int(info.get("ram_experts_mib") or 0) << 20)
-        hw["ram_parts"] = {"experts": experts, "page_cache": cached, "other": used - experts}
+        hw["ram_parts"] = {"experts": experts, "page_cache": cached, "kernel": kern,
+                           "apps": used - experts - (kern or 0)}
     return hw
