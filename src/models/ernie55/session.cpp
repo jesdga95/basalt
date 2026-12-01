@@ -2707,6 +2707,11 @@ private:
     // writes them.
     bool await_ids(std::string& err) {
         const volatile uint32_t* seq = h_words_;
+        if (*seq == seq_want_) {
+            std::atomic_thread_fence(std::memory_order_acquire);
+            return true;
+        }
+        (void) cudaStreamQuery(stream_);   // flush the driver queue before spinning
         for (int s = 0; s < (1 << 22); ++s) {
             if (*seq == seq_want_) {
                 std::atomic_thread_fence(std::memory_order_acquire);
@@ -3035,6 +3040,15 @@ private:
                 ok_ = ck(cudaGraphLaunch(*ex, s.stream_), "a decode window graph", err);
                 replayed_ = true;
                 return;
+            }
+            // Any pending decode join holds wait_word_mark open on stream_ until h_words_[1] is written:
+            // - if !jdispatched (e.g. file-spilled experts or !use_joiner_), nothing else will write h_words_[1];
+            // - if jdispatched, joiner_ calls cudaSetDevice() before writing h_words_[1], which can deadlock on
+            //   the CUDA driver lock held by cudaGraphInstantiateWithFlags() while the GPU waits in wait_word_mark.
+            // Joining before first-time capture (*ex == nullptr) eliminates both with zero steady-state replay cost.
+            if (s.pend_.on) {
+                ok_ = s.join_moe(err);
+                if (!ok_) return;
             }
             ok_ = ck(cudaStreamBeginCapture(s.stream_, cudaStreamCaptureModeRelaxed), "the graph capture", err);
             if (!ok_) return;
