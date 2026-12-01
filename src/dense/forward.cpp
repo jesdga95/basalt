@@ -275,6 +275,12 @@ kernels::DecRecArgs gdn_args(Model& m, const Layer& L) {
     return a;
 }
 
+// the next window waits for every GDN commit since the last one (they read the window scratch's GDN rows it writes)
+void rec_wait(Model& m, cudaStream_t s) {
+    for (size_t i = 0; i < m.commit_n; ++i) cudaStreamWaitEvent(s, m.commit_ev[i], 0);
+    m.commit_n = 0;
+}
+
 // the drafter's fp16 cache: its cells' stride (a pooled session's range)
 kernels::KvInt8 mtp_cells(const SessionState& st) {
     kernels::KvInt8 q;
@@ -307,14 +313,14 @@ void win_gdn(Model& m, SessionState& st, const Layer& L, int gi, int T, cudaStre
     WindowScratch& b = m.ws;
     const int H = g.n_embd, C = g.conv_channels();
     const void* xq = wnorm(m, b.x, L.attn_norm, b.xn, L.qkv.type, H, T, g.eps, s);
-    float* qkv = st.rec_qkv + (size_t) gi * kWindow * C;
+    float* qkv = b.rec_qkv + (size_t) gi * kBatch * C;   // a lone window's rows from row 0 (rec_row)
     prod_group(m, b.xn, xq, L.qkv.type, {{&L.qkv, qkv}, {&L.z, b.z}}, T, s);
     kernels::DecRecArgs a = gdn_args(m, L);
     a.state = st.gdn + (size_t) gi * st.gdn_floats;
     a.qkv = qkv;
-    a.h = st.rec_h + (size_t) gi * kWindow * C;
-    a.gate = st.rec_gate + (size_t) gi * kWindow * g.gdn_v_heads;
-    a.beta = st.rec_beta + (size_t) gi * kWindow * g.gdn_v_heads;
+    a.h = b.rec_h + (size_t) gi * kBatch * C;
+    a.gate = b.rec_gate + (size_t) gi * kBatch * g.gdn_v_heads;
+    a.beta = b.rec_beta + (size_t) gi * kBatch * g.gdn_v_heads;
     if (on_wg(L.out.type)) a.y16 = (uint16_t*) b.xq;   // the out product's rows
     if (T == 1 && st.gdn_alt) a.state_out = st.gdn_alt + (size_t) gi * st.gdn_floats;   // the state after the row
     kernels::dec_gdn_rec(a, T, s);
@@ -718,13 +724,14 @@ void commit_window(Model& m, SessionState& st, int n, cudaStream_t s, bool conv_
     cudaMemcpyAsync(st.n_keep, &n, sizeof(int32_t), cudaMemcpyHostToDevice, s);
     kernels::GdnCommitLayers a;
     a.state = st.gdn;
-    a.h = st.rec_h;
-    a.qkv = st.rec_qkv;
-    a.gate = st.rec_gate;
-    a.beta = st.rec_beta;
+    const WindowScratch& b = m.ws;
+    a.h = b.rec_h + (size_t) st.rec_row * C;
+    a.qkv = b.rec_qkv + (size_t) st.rec_row * C;
+    a.gate = b.rec_gate + (size_t) st.rec_row * g.gdn_v_heads;
+    a.beta = b.rec_beta + (size_t) st.rec_row * g.gdn_v_heads;
     a.state_stride = st.gdn_floats;
-    a.h_stride = (size_t) kWindow * C;
-    a.gb_stride = (size_t) kWindow * g.gdn_v_heads;
+    a.h_stride = (size_t) kBatch * C;
+    a.gb_stride = (size_t) kBatch * g.gdn_v_heads;
     a.C = C;
     a.h_k = g.gdn_k_heads;
     a.h_v = g.gdn_v_heads;
@@ -732,6 +739,8 @@ void commit_window(Model& m, SessionState& st, int n, cudaStream_t s, bool conv_
     a.n_keep = st.n_keep;
     a.conv_only = conv_only ? 1 : 0;
     kernels::gdn_commit_layers(a, s, 64, n);
+    if (m.commit_n < m.commit_ev.size()) cudaEventRecord(m.commit_ev[m.commit_n++], s);
+    else cudaStreamSynchronize(s);   // (more commits than events between two windows: this one lands before the next)
 }
 
 namespace {
@@ -838,6 +847,7 @@ bool launch_window(Model& m, SessionState& st, const int32_t* tokens, int T, int
         return false;
     };
     if (m.ws_done) cudaStreamWaitEvent(s, m.ws_done, 0);
+    rec_wait(m, s);
     const int32_t bounds[2] = {0, T}, first[2] = {(int32_t) pos, 0};
     cudaMemcpyAsync(b.bounds, bounds, sizeof bounds, cudaMemcpyHostToDevice, s);
     cudaMemcpyAsync(b.pos0, first, sizeof first, cudaMemcpyHostToDevice, s);
@@ -845,6 +855,7 @@ bool launch_window(Model& m, SessionState& st, const int32_t* tokens, int T, int
     cudaMemcpyAsync(b.pos, pos3, (size_t) T * 3 * sizeof(int32_t), cudaMemcpyHostToDevice, s);
     // a one-row window writes the other state buffer (st.alt_ready); the graph is the one of the buffer in use
     st.alt_ready = T == 1 && st.gdn_alt != nullptr;
+    st.rec_row = 0;   // a lone window's GDN rows from the window scratch's first row
     cudaGraphExec_t& wg = st.wg[st.gdn != st.gdn_first ? 1 : 0][T];
     if (wg) {
         if (const cudaError_t e = cudaGraphLaunch(wg, s); e != cudaSuccess) return cuda_fail("dense window graph", e);
@@ -985,7 +996,7 @@ void batch_gdn(Model& m, const Layer& L, int gi, const BatchSeg* segs, int S, in
     {
         kernels::PdlScope p(true, cap != cudaStreamCaptureStatusActive);
         kernels::dec_gdn_rec_seg_split(a, b.btab->first, (size_t) gi * segs[0].st->gdn_floats, S, max_n, rows, s,
-                                       b.btab->sdst, (size_t) gi * kWindow * C, (size_t) gi * kWindow * g.gdn_v_heads, b.gab);
+                                       b.btab->sdst, (size_t) gi * kBatch * C, (size_t) gi * kBatch * g.gdn_v_heads, b.gab);
     }
     prod_add(m, L.out, on_wg(L.out.type) ? b.xq : wact(m, b.y, L.out.type, g.value_width(), rows, s), b.x, rows, s);
 }
@@ -1036,6 +1047,7 @@ void stage_batch(Model& m, const BatchSeg* segs, int S, const int32_t* tokens, c
     WindowScratch& b = m.ws;
     const cudaStream_t s = segs[0].st->stream;
     if (m.ws_done) cudaStreamWaitEvent(s, m.ws_done, 0);
+    rec_wait(m, s);
     int rows = 0;
     BatchTable tab{};
     for (int k = 0; k < S; ++k) {
@@ -1045,7 +1057,9 @@ void stage_batch(Model& m, const BatchSeg* segs, int S, const int32_t* tokens, c
         st.state_written = T == 1 && m.n_gdn > 0;   // state, which it writes in place (the commit keeps the conv history)
         tab.pos0[k] = (int32_t) segs[k].pos;
         tab.first[k] = {st.gdn, rows, 0, T, T, k, (int32_t) segs[k].pos};
-        tab.sdst[k] = {st.rec_qkv, st.rec_h, st.rec_gate, st.rec_beta};
+        const size_t C = (size_t) m.g.conv_channels(), HV = (size_t) m.g.gdn_v_heads;
+        if (m.n_gdn > 0) tab.sdst[k] = {b.rec_qkv + rows * C, b.rec_h + rows * C, b.rec_gate + rows * HV, b.rec_beta + rows * HV};
+        st.rec_row = rows;
         rows += T;
     }
     const int32_t bounds[2] = {0, rows};

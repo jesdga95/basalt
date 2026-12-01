@@ -93,6 +93,9 @@ struct WindowScratch {
     // a batch window's: the packed GDN rows of the layer in hand (before they go to each session), its table
     float* rq = nullptr;
     float* gab = nullptr;                        // its GDN gates (dec_gdn_gates): alpha [rows][h_v], then beta
+    // a window's GDN rows per layer until each session's commit ([layer][kBatch][...]): a session's rows start at its
+    // SessionState::rec_row (a window commits before the next one runs, so no session holds rows of its own)
+    float *rec_qkv = nullptr, *rec_h = nullptr, *rec_gate = nullptr, *rec_beta = nullptr;
     BatchTable* btab = nullptr;
     // the block drafter's: its rows' q, k, v, attention and convolution coefficients, the selector's projection
     float *bq = nullptr, *bk = nullptr, *bv = nullptr, *bqo = nullptr, *bao = nullptr, *dyn = nullptr, *bh = nullptr;
@@ -206,6 +209,10 @@ public:
     cudaStream_t ffn_side = nullptr;
     cudaEvent_t ffn_fork = nullptr, ffn_join = nullptr;
     cudaEvent_t ws_done = nullptr;               // orders non-captured multi-stream accesses to shared ws
+    // the GDN commits since the last window (each on its session's side stream, reading the window scratch's GDN rows): the
+    // next window waits for them before it writes those rows again (rec_wait), the commits themselves run side by side
+    std::vector<cudaEvent_t> commit_ev;
+    size_t commit_n = 0;
     std::unique_ptr<vision::Mmproj> mmproj;
     std::unique_ptr<vision::CudaEncoder> encoder;
     BlockDrafter bd_dec;                         // the block drafter as decode windows run it (its products in Q8 planes)
@@ -264,8 +271,8 @@ struct SessionState {
     // (device-mapped); {} without.  kc/vc/kq then hold only the first kv_resident cells
     std::vector<kernels::KvFar> far_kv;
     void* far_host = nullptr;
-    // the last window's rows per GDN layer, until its commit
-    float *rec_qkv = nullptr, *rec_h = nullptr, *rec_gate = nullptr, *rec_beta = nullptr;
+    // the row of the window scratch's GDN rows (WindowScratch::rec_qkv ...) where the last window put its rows, until its commit
+    int rec_row = 0;
     int32_t* n_keep = nullptr;                   // device
     float* logits = nullptr;                     // [kWindow][n_vocab]
     int32_t* picks = nullptr;                    // device [kWindow]

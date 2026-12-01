@@ -96,10 +96,6 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
     if (ng) {
         st.gdn = st.gdn_first = st.arena.take<float>(ng * st.gdn_floats);
         st.gdn_alt = alt ? st.arena.take<float>(ng * st.gdn_floats) : nullptr;
-        st.rec_qkv = st.arena.take<float>(ng * kWindow * C);
-        st.rec_h = st.arena.take<float>(ng * kWindow * C);
-        st.rec_gate = st.arena.take<float>(ng * kWindow * HV);
-        st.rec_beta = st.arena.take<float>(ng * kWindow * HV);
     }
     const size_t cells = (size_t) m.o.max_context * g.n_kv * g.head_dim;
     // with K/V streaming each layer keeps its first `near` cells here and the rest in page-locked host memory
