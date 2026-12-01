@@ -166,9 +166,13 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
 bool attach_drafter(Model& m, std::string& err);
 std::unique_ptr<model::ModelSession> make_session(Model& m, std::string& err);
 /// With the KV pool, once every session is made: the prompt workspaces placed, then the pool sized from the device memory
-/// left past `reserve` bytes and the spare the batch windows' graphs take. Without it nothing.
+/// left past `reserve` bytes and the spare the batch windows' graphs take; it holds one session of the whole context or
+/// fails. Without it nothing.
 bool size_kv_pool(Model& m, uint64_t reserve, std::string& err);
-/// With the KV pool: whether one more session leaves the pool room for one conversation of the whole context (true without).
+/// With the KV pool: whether one more session leaves the pool room for every session made running at once beside one
+/// conversation of kKeptPositions (true without). A longer conversation takes its room from the others (preemption); a
+/// lone one of the whole context always fits (size_kv_pool).
+constexpr int64_t kKeptPositions = 65536;
 bool room_for_session(Model& m, uint64_t reserve);
 /// Layers a prompt split's card may hold (the last ones): the most its share's cut puts there.
 constexpr int kPromptSplitLayers = 20;

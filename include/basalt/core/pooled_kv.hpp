@@ -1,6 +1,7 @@
 // include/basalt/core/pooled_kv.hpp - a session's per-position caches backed from a model's KV pool (kv_pool.hpp): each cache
 // reserves the address range of the whole context (ElasticArray) and maps it as the conversation grows, so kernels, cache
-// addresses and captured graphs are those of contiguous caches and a row's bits do not change. The shared piece a model's
+// addresses and captured graphs are those of contiguous caches and a row's bits do not change. A session's fixed regions
+// (add_fixed) come from the same pool while it holds any position, so an idle slot costs nothing. The shared piece a model's
 // session builds its ModelSession::kv_back / kv_trim / kv_bytes on.
 #pragma once
 
@@ -27,6 +28,9 @@ public:
     /// A cache of `per_cell` bytes a position over `cells` positions, reserved on the current device and backed on demand;
     /// its fixed address (null with `err` when the range cannot be reserved).
     void* add(uint64_t per_cell, int64_t cells, std::string& err);
+    /// A region of `bytes` (a session's recurrent state and window buffers) backed whole while any position is: by the
+    /// first back(), given back by trim(0). Its fixed address (null with `err`).
+    void* add_fixed(uint64_t bytes, std::string& err);
     /// The first `positions` positions of every cache backed from `shared` (new pages zeroed on `stream`). False with nothing
     /// counted when the pool is short (`refused`) or a map failed (`err`).
     bool back(int64_t positions, SharedKvPool& shared, void* stream, bool& refused, std::string& err);
@@ -38,11 +42,19 @@ public:
     uint64_t backing() const;
     /// One position's bytes across the caches.
     uint64_t position_bytes() const;
+    /// The fixed regions' bytes (backed once anything is).
+    uint64_t fixed_bytes() const;
+    /// Bytes the session takes from the pool's budget while it backs anything, beyond what it maps: device memory it
+    /// allocates otherwise meanwhile (its own window graphs, given back with trim(0)).
+    void set_unmapped(uint64_t bytes) { unmapped_ = bytes; }
+    /// The device bytes back(1) maps from nothing: the fixed regions and one allocation step of every cache.
+    uint64_t least_backing() const;
 
 private:
     std::vector<std::unique_ptr<ElasticArray>> arrays_;
-    std::vector<uint64_t> cell_;
+    std::vector<uint64_t> cell_, fixed_;   // per array: its bytes a position, or (cell 0) its whole bytes
     int64_t backed_ = 0;
+    uint64_t unmapped_ = 0;
 };
 
 }  // namespace basalt::core

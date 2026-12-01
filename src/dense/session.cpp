@@ -60,7 +60,13 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
     const size_t ng = (size_t) m.n_gdn;
     const uint64_t dev_bytes = session_bytes(g, pooled ? 0 : m.o.max_context, mtp, m.o.kv_format(), m.o.kv_resident, m.lb, m.le) -
                                (alt ? 0 : ng * st.gdn_floats * 4);
-    if (!st.arena.reserve(dev_bytes + blockbytes)) {
+    // with the KV pool the session's own buffers are a fixed region of the pool too, mapped while the slot holds a
+    // conversation (kv_back), so an idle slot costs nothing
+    if (pooled) {
+        void* base = st.pooled.add_fixed(dev_bytes + blockbytes, err);
+        if (!base) return false;
+        st.arena.adopt(base, dev_bytes + blockbytes);
+    } else if (!st.arena.reserve(dev_bytes + blockbytes)) {
         err = m.o.arch + ": out of device memory for a session of " + std::to_string((long long) m.o.max_context) +
               " cells (" + std::to_string((unsigned long long) (dev_bytes >> 20)) + " MiB); lower --max-context or --parallel";
         return false;
@@ -185,20 +191,36 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
         err = m.o.arch + ": a session's buffers do not fit its arena";
         return false;
     }
-    if (ng && cudaMemsetAsync(st.gdn, 0, ng * st.gdn_floats * 4, st.stream) != cudaSuccess) {
+    if (pooled) {   // what a running slot takes from the pool at least: its own region, a step of every cache, its graphs
+        st.pooled.set_unmapped(kSessionGraphs);
+        m.last_fixed = st.pooled.least_backing();
+    }
+    // (a pooled region is cleared as it is mapped)
+    if (!pooled && ng && cudaMemsetAsync(st.gdn, 0, ng * st.gdn_floats * 4, st.stream) != cudaSuccess) {
         err = "clearing the recurrent state failed";
         return false;
     }
     return cudaStreamSynchronize(st.stream) == cudaSuccess;
 }
 
-// What init_state made, on the current device (the arena frees itself).
-void free_state(SessionState& st) {
+// The session's own window graphs gone (captured again on their next run, at the same addresses).
+void drop_graphs(SessionState& st) {
     for (cudaGraphExec_t& e : st.mtp_wg)
-        if (e) cudaGraphExecDestroy(e);
+        if (e) {
+            cudaGraphExecDestroy(e);
+            e = nullptr;
+        }
     for (auto& per_buffer : st.wg)
         for (cudaGraphExec_t& e : per_buffer)
-            if (e) cudaGraphExecDestroy(e);
+            if (e) {
+                cudaGraphExecDestroy(e);
+                e = nullptr;
+            }
+}
+
+// What init_state made, on the current device (the arena frees itself).
+void free_state(SessionState& st) {
+    drop_graphs(st);
     if (st.stream) cudaStreamDestroy(st.stream);
     if (st.side) cudaStreamDestroy(st.side);
     if (st.fork) cudaEventDestroy(st.fork);
@@ -845,8 +867,13 @@ public:
         if (st_.pooled.back(std::min<int64_t>(positions, m_.o.max_context), m_.kv_pool, m_.clear_stream, refused, err)) return {};
         return {refused ? Status::Refused : Status::Error, m_.o.arch + ": " + err};
     }
+    // a slot that holds nothing gives back its own buffers and its window graphs (their memory is counted in the pool's)
     void kv_trim(int64_t positions) override {
         const core::OnDevice on(m_.dev);
+        if (positions <= 0 && !st_.pooled.empty()) {
+            if (!sync_chain(st_)) return;
+            drop_graphs(st_);
+        }
         st_.pooled.trim(positions, m_.kv_pool);
     }
     std::string kv_pool_line() const override {

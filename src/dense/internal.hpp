@@ -50,6 +50,8 @@ class Arena {
 public:
     ~Arena();
     bool reserve(size_t bytes);
+    /// The arena over `bytes` at `base`, memory it does not own (a session's pooled region).
+    void adopt(void* base, size_t bytes);
     template <class T> T* take(size_t n) { return static_cast<T*>(take_bytes(n * sizeof(T))); }
     void* take_bytes(size_t n);
     void rewind(size_t mark) { used_ = mark; }
@@ -58,6 +60,7 @@ public:
 private:
     uint8_t* base_ = nullptr;
     size_t size_ = 0, used_ = 0;
+    bool owned_ = true;
 };
 
 /// A batch window's device table: per window row its GDN segment, where its GDN rows go in its session, per segment its
@@ -100,6 +103,9 @@ struct WindowScratch {
 /// A routed-expert layer's scratch for up to kMoeTile rows at a time (a prompt chunk's) or kBatch rows (a decode window's).
 /// The rows' class picks the experts' arithmetic, never their count: a prompt chunk's rows always run as grouped FP4
 /// products, a decode window's always as W4A16 tensor-core products, so a row's bits do not depend on what shares its step.
+/// With the KV pool: the device memory a slot's own window graphs take while it runs (one per window length it runs
+/// alone, a few MiB each), counted in the pool's budget (core::PooledKv::set_unmapped).
+constexpr uint64_t kSessionGraphs = 32ull << 20;
 constexpr int kMoeTile = 4096;   // one prompt chunk: about 128 rows an expert, so the grouped products take a wide tile
 constexpr int kTypeNvfp4Blocks = 40;          // ggml NVFP4: 64 values in 36 bytes (the routed experts' matrices)
 struct MoeScratch {
@@ -178,6 +184,7 @@ public:
     core::SharedKvPool kv_pool;                  // with Options::kv_pool: the bytes every session's cells are backed from
     int sessions_made = 0;                       // with the KV pool only the first session keeps the one-row windows' second
                                                  // GDN buffer (batch windows commit instead), so a slot costs less
+    uint64_t last_fixed = 0;                     // with the KV pool: what a running slot takes from it at least
     std::unique_ptr<prefill::mmq::Context> mmq;        // the decode windows' MMQ products
     std::unique_ptr<prefill::mmq::Context> mmq_chunk;  // the prompt chunks' (their stream-k scratch apart from the windows')
     // a prompt chunk runs on pre_stream, at the greatest priority: decode windows of other sessions (at the lowest) run

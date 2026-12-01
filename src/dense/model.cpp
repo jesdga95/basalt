@@ -23,11 +23,20 @@
 namespace basalt::dense {
 
 Arena::~Arena() {
-    if (base_) cudaFree(base_);
+    if (base_ && owned_) cudaFree(base_);
+}
+
+void Arena::adopt(void* base, size_t bytes) {
+    if (base_ && owned_) cudaFree(base_);
+    base_ = static_cast<uint8_t*>(base);
+    size_ = bytes;
+    used_ = 0;
+    owned_ = false;
 }
 
 bool Arena::reserve(size_t bytes) {
-    if (base_) cudaFree(base_);
+    if (base_ && owned_) cudaFree(base_);
+    owned_ = true;
     base_ = nullptr;
     size_ = used_ = 0;
     if (bytes == 0) return true;
@@ -763,10 +772,8 @@ uint64_t pool_room(const Model& m, uint64_t reserve) {
 bool room_for_session(Model& m, uint64_t reserve) {
     if (!m.o.kv_pool) return true;
     const core::OnDevice on(m.dev);
-    const uint64_t own = session_bytes(m.g, 0, m.o.drafter == Drafter::Mtp, m.o.kv_format(), m.o.kv_resident, m.lb, m.le) -
-                         (m.sessions_made > 0 ? (uint64_t) m.n_gdn * ((uint64_t) m.g.gdn_state * m.g.gdn_v_heads * m.g.gdn_state +
-                                                                      (uint64_t) m.g.conv_channels() * 3) * 4 : 0);
-    return pool_room(m, reserve) >= own + pool_position_bytes(m) * (uint64_t) m.o.max_context;
+    const uint64_t kept = pool_position_bytes(m) * (uint64_t) std::min<int64_t>(m.o.max_context, kKeptPositions);
+    return pool_room(m, reserve) >= m.last_fixed + kept;
 }
 
 bool size_kv_pool(Model& m, uint64_t reserve, std::string& err) {
@@ -775,15 +782,16 @@ bool size_kv_pool(Model& m, uint64_t reserve, std::string& err) {
     if (!m.ensure_chunk(err)) return false;   // the prompt workspaces before the pool takes what is left
     const uint64_t budget = pool_room(m, reserve);
     const uint64_t pos_bytes = pool_position_bytes(m);
-    const uint64_t full = pos_bytes * (uint64_t) m.o.max_context;
+    const uint64_t full = m.last_fixed + pos_bytes * (uint64_t) m.o.max_context;
     if (budget < full) {
         err = m.o.arch + ": the KV pool's " + std::to_string(budget >> 20) + " MiB do not hold one conversation of the whole context (" +
               std::to_string(full >> 20) + " MiB); lower --max-context or --max-running";
         return false;
     }
     m.kv_pool.pool.set_budget(budget);
-    basalt::log::info("basalt dense", "KV pool: %.2f GiB for every session's cells, %lld positions in all (%.1f KiB each)",
-                      (double) budget / 1073741824.0, (long long) (budget / std::max<uint64_t>(pos_bytes, 1)), (double) pos_bytes / 1024.0);
+    basalt::log::info("basalt dense", "KV pool: %.2f GiB for the running slots' own buffers (%.0f MiB each at least) and cells, %lld positions in all (%.1f KiB each)",
+                      (double) budget / 1073741824.0, (double) m.last_fixed / 1048576.0,
+                      (long long) (budget / std::max<uint64_t>(pos_bytes, 1)), (double) pos_bytes / 1024.0);
     return true;
 }
 

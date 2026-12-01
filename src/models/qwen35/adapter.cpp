@@ -172,11 +172,11 @@ public:
         const uint64_t reserve = (uint64_t) std::max(req.vram_reserve_mib, 0) << 20;
         for (int i = 0; i < std::max(req.sessions, 1); ++i) {
             std::string err;
-            // with the KV pool a slot is its recurrent state: slots past the first are made while the pool keeps room for
-            // one conversation of the whole context (the engine runs the slots made)
+            // with the KV pool a slot costs nothing idle: slots past the first are made while the pool holds them all running
+            // beside one conversation of dense::kKeptPositions (the engine runs the slots made)
             if (i > 0 && !dense::room_for_session(*model_, reserve)) {
-                basalt::log::info("basalt qwen35", "%d slots of %d: the next would leave the KV pool short of one conversation of "
-                                  "the whole context", i, req.sessions);
+                basalt::log::info("basalt qwen35", "%d slots of %d: the next would leave the KV pool short of every slot running "
+                                  "beside one conversation of %lld positions", i, req.sessions, (long long) dense::kKeptPositions);
                 break;
             }
             std::unique_ptr<model::ModelSession> s = dense::make_session(*model_, err);
