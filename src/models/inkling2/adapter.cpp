@@ -16,6 +16,8 @@
 namespace basalt::models::inkling2 {
 namespace {
 
+constexpr int kSlotsDefault = 8;   // slots of a served pack with no --batch
+
 class Adapter final : public model::ModelAdapter {
 public:
     const char* arch() const override { return kArch; }
@@ -67,6 +69,12 @@ public:
             return 2;
         }
         dspark_finish_flags(o);   // DSPARK HOOK
+        // a served pack runs requests in slots on its KV pool with no --batch: a slot's own buffers stay on the card, so the
+        // default is the slots whose buffers the expert placement plans beside (cli::select_gpus drops them on several cards)
+        if (o.serve && o.batch == 0 && o.kv_pool) {
+            o.batch = kSlotsDefault;
+            o.batch_auto = true;
+        }
         return std::nullopt;
     }
 

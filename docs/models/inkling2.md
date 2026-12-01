@@ -201,8 +201,9 @@ threshold stays 3.
 
 ## Parallel slots
 
-`--parallel N` starts N sessions, each with its own caches, rings and drafter context; the forward's scratch, the prompt path
-and the drafter's tap are one for all of them. The busy slots decode together, one pass through the weights of up to 8 rows
+A served pack runs 8 slots (`--parallel N` sets another count), each with its own caches, rings and drafter context; the
+forward's scratch, the prompt path and the drafter's tap are one for all of them. Each slot drafts as the solo loop does
+(prompt lookup beside the drafter, a long match taking the window, confident drafts continued from the conversation). The busy slots decode together, one pass through the weights of up to 8 rows
 ([batched decoding](../architecture/batching.md)), the rows going to the drafts likeliest kept. Their full visits' cells come
 from the card's KV pool as each conversation grows, and a new request's prompt reads in 4,096-row chunks of the canonical
 grid beside the other slots' windows ([continuous batching](../architecture/continuous.md)), staging its RAM experts from RAM.
