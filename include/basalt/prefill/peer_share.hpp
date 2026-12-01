@@ -33,6 +33,9 @@ public:
         int64_t launch_rows = 1024;    ///< rows of one launch; a group with more takes several
         int stage_bufs = kMaxBufs;     ///< groups staged at once (1 to 3)
         int bufs = kMaxBufs;           ///< launches in flight (2 or 3)
+        /// When true, the peer accumulates `w[r] * expert_out[r]` into a [n_tokens, n_embd] partial sum on the peer GPU
+        /// and copies only [n_tokens, n_embd] back once per layer (cutting PCIe return traffic by ~K/2x).
+        bool weighted_sum = false;
     };
     /// Device bytes on the second card, and pinned host bytes, `open` takes.
     static uint64_t peer_bytes(const Dims& d);
@@ -69,13 +72,17 @@ public:
         std::function<void(const std::vector<std::pair<const uint8_t*, bool>>& blobs, uint8_t* stage, void* stream)> stage;
         /// The step between the MMQ products: gu [rows][2 n_ff] -> h [rows][n_ff].
         std::function<void(const float* gu, float* h, const Launch& l, void* stream)> act;
+        /// Optional fused activation + Q8_1 quantization: gu [rows][2 n_ff] -> hq (skips h write/read when set).
+        std::function<void(const float* gu, void* hq, const Launch& l, void* stream)> act_quant;
     };
     /// An expert (or a piece of one) the second card computes: its blob on the second card, or in pinned portable host
-    /// memory; its row i reads row tok[i] of x (it may have none). `group`: it starts a new group, and so a new launch.
+    /// memory; its row i reads row tok[i] of x (it may have none). `w[i]` is the router weight when Dims::weighted_sum
+    /// is enabled. `group`: it starts a new group, and so a new launch.
     struct Expert {
         const uint8_t* blob = nullptr;
         bool on_peer = false;
         const int32_t* tok = nullptr;
+        const float* w = nullptr;
         int n = 0;
         bool group = false;
     };

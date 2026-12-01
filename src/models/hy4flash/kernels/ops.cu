@@ -140,12 +140,16 @@ __global__ void swiglu_split_kernel(const float* __restrict__ gu, float* __restr
     else h[i] = g / (1.f + expf(-g)) * u;
 }
 
-__global__ void wsum_tokens_kernel(const float* __restrict__ rows, const int32_t* __restrict__ map, const float* __restrict__ w, int K, int n,
+__global__ void wsum_tokens_kernel(const float* __restrict__ rows, const int32_t* __restrict__ map,
+                                   const float* __restrict__ w, int K, int n, const float* __restrict__ base,
                                    float* __restrict__ out) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
     if (i >= n) return;
-    float acc = 0.f;
-    for (int k = 0; k < K; ++k) acc += w[t * K + k] * rows[(size_t) map[t * K + k] * n + i];
+    float acc = base ? base[(size_t) t * n + i] : 0.f;
+    for (int k = 0; k < K; ++k) {
+        const int32_t m = map[t * K + k];
+        if (m >= 0) acc += w[t * K + k] * rows[(size_t) m * n + i];
+    }
     out[(size_t) t * n + i] = acc;
 }
 
@@ -380,9 +384,10 @@ void swiglu_split_clamped(const float* gu, float* h, int64_t rows, int n_ff, flo
     if (!stream) cudaStreamSynchronize(nullptr);
 }
 
-void weighted_sum_tokens(const float* rows, const int32_t* map, const float* w, int n_tok, int K, int n, float* out, void* stream) {
+void weighted_sum_tokens(const float* rows, const int32_t* map, const float* w, int n_tok, int K, int n, float* out,
+                         void* stream, const float* base) {
     if (n_tok <= 0 || n <= 0) return;
-    wsum_tokens_kernel<<<dim3((n + 255) / 256, n_tok), 256, 0, (cudaStream_t) stream>>>(rows, map, w, K, n, out);
+    wsum_tokens_kernel<<<dim3((n + 255) / 256, n_tok), 256, 0, (cudaStream_t) stream>>>(rows, map, w, K, n, base, out);
     if (!stream) cudaStreamSynchronize(nullptr);
 }
 

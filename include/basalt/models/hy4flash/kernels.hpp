@@ -190,7 +190,9 @@ struct ExpertTails {
 void swiglu_split_clamped(const float* gu, float* h, int64_t rows, int n_ff, float limit, void* stream,
                           const ExpertTails* tails = nullptr);
 /// out[t][i] = sum_k w[t * K + k] * rows[map[t * K + k]][i] for k < K, in that order.
-void weighted_sum_tokens(const float* rows, const int32_t* map, const float* w, int n_tok, int K, int n, float* out, void* stream);
+/// out[t][i] = (base ? base[t][i] : 0) + sum_{k, map[t,k] >= 0} w[t,k] * rows[map[t,k]][i], t < n_tok, i < n.
+void weighted_sum_tokens(const float* rows, const int32_t* map, const float* w, int n_tok, int K, int n, float* out,
+                         void* stream, const float* base = nullptr);
 
 // ---- hyper-connection streams -------------------------------------------------------------------------------------
 

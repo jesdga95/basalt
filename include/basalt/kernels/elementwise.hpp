@@ -108,6 +108,9 @@ void copy_from_mapped(float* dst, const float* src, int64_t n, void* stream);
 /// `count` (device), only r < *count: n is then the most there can be.
 void scatter_rows_f32(const float* src, float* dst, const int32_t* rows, int64_t n, int64_t width, void* stream,
                       const int32_t* count = nullptr);
+/// multi-GPU prompt PeerShare: dst[tok[r] * width + c] += w[r] * src[r * width + c] for r < rows, c < width (atomic FP32).
+void scatter_weighted_add_f32(const float* src, const int32_t* tok, const float* w, int64_t rows, int64_t width,
+                              float* dst, void* stream);
 void copy_rows_from_mapped(float* dst, const float* src, int64_t rows, int64_t width, const int32_t* hit_rows,
                            const int32_t* count, void* stream);
 

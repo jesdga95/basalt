@@ -404,6 +404,24 @@ void copy_i32x3_from_mapped(int32_t* d0, const int32_t* s0, int64_t n0, int32_t*
     check_launch("copy_i32x3_from_mapped");
 }
 
+__global__ void scatter_weighted_add_f32_kernel(const float* __restrict__ src, const int32_t* __restrict__ tok,
+                                                const float* __restrict__ w, int64_t rows, int64_t width,
+                                                float* __restrict__ dst) {
+    const int64_t c = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t r = (int64_t) blockIdx.y;
+    if (c >= width || r >= rows) return;
+    const int32_t t = tok[r];
+    atomicAdd(&dst[(int64_t) t * width + c], w[r] * src[r * width + c]);
+}
+
+void scatter_weighted_add_f32(const float* src, const int32_t* tok, const float* w, int64_t rows, int64_t width,
+                              float* dst, void* stream) {
+    if (rows <= 0 || width <= 0) return;
+    const dim3 grid((unsigned) ((width + 255) / 256), (unsigned) rows);
+    scatter_weighted_add_f32_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(src, tok, w, rows, width, dst);
+    check_launch("scatter_weighted_add_f32");
+}
+
 void rms_norm_weighted(float* x, const float* w, int64_t rows, int64_t cols, float eps, void* stream) {
     if (rows <= 0 || cols <= 0) return;
     // 4 warps per block, so a row count that is not a multiple of 4 wastes at most 3 warps rather than

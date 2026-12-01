@@ -202,6 +202,7 @@ public:
         if (split_ && cs_[1].d_hist) cudaFree(cs_[1].d_hist);
         for (void* p : pinned_) cudaFreeHost(p);
         if (h_ids_prompt_) cudaFreeHost(h_ids_prompt_);
+        if (h_rw_prompt_) cudaFreeHost(h_rw_prompt_);
         for (int i = 0; i < 2; ++i) {
             if (hand_.out_ev[i]) {
                 const core::OnDevice on0(m_.card_device(0));
@@ -2283,7 +2284,7 @@ private:
     size_t expert_ring_bytes() const { return expert_ring_bytes(g_.n_expert); }
     int ring_target_cap(int R) const {
         if (!tier_ || !active_share(0)) return g_.n_expert;
-        const std::vector<uint8_t> away = away_of(0, std::vector<int64_t>((size_t) g_.n_expert, std::max<int64_t>(1, (int64_t) R * g_.n_used / g_.n_expert)), R);
+        const std::vector<uint8_t> away = away_of(0, std::vector<int64_t>((size_t) g_.n_expert, std::max<int64_t>(1, (int64_t) R * g_.n_used / g_.n_expert)), R, /*ring_probe=*/split_);
         int local = 0;
         for (uint8_t a : away) local += !a;
         return std::clamp(local + kStageExperts, kRingMinExperts, g_.n_expert);
@@ -2569,7 +2570,7 @@ private:
     static constexpr int kCpuMaxRows = 1024;    // the most rows the CPU takes of a layer
     // The split's prices (prefill::cpu_take): the CPU's expert-weight read rate per pool worker, and the share of its link's
     // rate at which the main card stages and runs RAM experts.
-    static constexpr double kCpuWorkerBytesPerMs = 2.67e6, kCpuMsPerRow = 0.006, kCardLinkShare = 0.85;
+    static constexpr double kCpuWorkerBytesPerMs = 1.35e6, kCpuMsPerRow = 0.008, kCardLinkShare = 0.85;
     double link_bytes_ = -1;   // the main card's link (NVML), read once
     prefill::CpuBusRates cpu_rates() {
         if (link_bytes_ < 0) link_bytes_ = core::device_rates(m_.device()).link_bytes;
@@ -2703,9 +2704,10 @@ private:
         if (!split_ || !split_share_[(size_t) card_]) return 0;
         const ExpertLayer& el = m_.pack().experts[(size_t) (tl + tier_lo_c_)];
         const prefill::ShareRates& r = split_share_rates_[(size_t) card_];
-        const double lead = r.sm_hz0 > 0 ? (double) tokens * kPreRouteCycles / r.sm_hz0 : 0.0;
         const double in_row = (double) (prefill::mmq::q8_bytes(2, g_.n_latent) - prefill::mmq::q8_bytes(1, g_.n_latent));
-        const double out_row = 4.0 * (double) g_.n_latent;
+        // With weighted_sum enabled on split_share_, peer returns only [R, L] once per layer (~K/2x less PCIe return).
+        const double out_row = 4.0 * (double) g_.n_latent / (double) std::max(1, g_.n_used / 2);
+        const double lead = r.sm_hz0 > 0 ? (double) tokens * kPreRouteCycles / r.sm_hz0 : 0.0;
         return prefill::peer_take(r, ram_rows, main_rows, main_bytes, peer_rows, (double) el.blob_bytes, in_row, out_row, lead);
     }
     void open_split_shares(int total) {
@@ -2729,6 +2731,7 @@ private:
             d.launch_rows = lrows;
             d.stage_bufs = bufs;
             d.bufs = bufs;
+            d.weighted_sum = true;
             d.group_bytes = stride_ * (size_t) d.launch_experts;
             d.act_bytes = prefill::mmq::q8_bytes(cap_tok, g_.n_latent);
             d.max_tokens = cap_tok;
@@ -2771,13 +2774,30 @@ private:
             const ExpertTails t{x.stage + stride * (size_t) x.q0, stride, tail, x.bounds, x.n};
             swiglu_split_clamped(gu, h, x.rows, F, limit, stream, fp4 ? &t : nullptr);
         };
+        if (limit > 0.0f && (F % 4) == 0) {
+            const int d_type = el.d_type;
+            sl.act_quant = [=](const float* gu, void* hq, const prefill::PeerShare::Launch& x, void* stream) {
+                basalt::prefill::mmq::ClampedTails ct;
+                if (fp4) {
+                    ct.blobs = x.stage + stride * (size_t) x.q0;
+                    ct.stride = stride;
+                    ct.tail_off = tail;
+                    ct.bounds = x.bounds;
+                    ct.n = x.n;
+                }
+                basalt::prefill::mmq::swiglu_clamped_quantize(gu, nullptr, hq, d_type, x.rows, F, limit, stream,
+                                                              fp4 ? &ct : nullptr);
+            };
+        }
         return sl;
     }
     // Of tier layer `tl`'s experts with rows[e] rows each, those the second card computes: its own, and the RAM ones (highest
     // ids first) its link and products price lower than the main card's (ExpertTier::peer_take).
     // In a ringed chunk of `tokens` rows the main card's link reads ahead while the layer's attention runs (kPreRouteCycles a token).
     static constexpr double kPreRouteCycles = 1.7e6;   // main card SM-cycles a row takes in a layer before its routing (measured)
-    std::vector<uint8_t> away_of(int tl, const std::vector<int64_t>& rows, int tokens = 0) const {
+    // When `ring_probe` is true (sizing ring_target_cap before tier_->lend()), treat all experts as RAM-backed since
+    // most copies will be lent to fit the chunk buffers and expert ring.
+    std::vector<uint8_t> away_of(int tl, const std::vector<int64_t>& rows, int tokens = 0, bool ring_probe = false) const {
         const int NE = g_.n_expert;
         std::vector<uint8_t> away((size_t) NE, 0);
         const ExpertLayer& el = m_.pack().experts[(size_t) (tl + tier_lo_c_)];
@@ -2791,7 +2811,7 @@ private:
             if (src.peer) {
                 away[(size_t) e] = 1;
                 peer_rows += rows[(size_t) e];
-            } else if (src.pinned) {
+            } else if (src.pinned || (ring_probe && src.dev)) {
                 ram.push_back(e);
                 ram_rows.push_back(rows[(size_t) e]);
             } else {
@@ -3264,15 +3284,24 @@ private:
             if (ok && !ids_done_ && cudaEventCreateWithFlags(&ids_done_, cudaEventDisableTiming) != cudaSuccess) ok = false;
             if (ok && h_ids_prompt_cap_ < n_pairs) {
                 if (h_ids_prompt_) cudaFreeHost(h_ids_prompt_);
+                if (h_rw_prompt_) cudaFreeHost(h_rw_prompt_);
                 h_ids_prompt_ = nullptr;
+                h_rw_prompt_ = nullptr;
                 h_ids_prompt_cap_ = 0;
-                if (cudaMallocHost((void**) &h_ids_prompt_, n_pairs * 4) == cudaSuccess) h_ids_prompt_cap_ = n_pairs;
-                else ok = false;
+                if (cudaMallocHost((void**) &h_ids_prompt_, n_pairs * 4) == cudaSuccess &&
+                    cudaMallocHost((void**) &h_rw_prompt_, n_pairs * 4) == cudaSuccess) {
+                    h_ids_prompt_cap_ = n_pairs;
+                } else {
+                    if (h_ids_prompt_) { cudaFreeHost(h_ids_prompt_); h_ids_prompt_ = nullptr; }
+                    if (h_rw_prompt_) { cudaFreeHost(h_rw_prompt_); h_rw_prompt_ = nullptr; }
+                    ok = false;
+                }
             }
             if (ok &&
                 cudaEventRecord(ids_ready_, stream_) == cudaSuccess &&
                 cudaStreamWaitEvent(ids_st_, ids_ready_, 0) == cudaSuccess &&
                 cudaMemcpyAsync(h_ids_prompt_, ids_, n_pairs * 4, cudaMemcpyDeviceToHost, ids_st_) == cudaSuccess &&
+                cudaMemcpyAsync(h_rw_prompt_, rw_, n_pairs * 4, cudaMemcpyDeviceToHost, ids_st_) == cudaSuccess &&
                 cudaEventRecord(ids_done_, ids_st_) == cudaSuccess) {
                 ids_overlapped_ = true;
             } else {
@@ -3478,18 +3507,23 @@ private:
         if (xq_tok_) mmq::quantize(xlat_, nullptr, xq_tok_, el.gu_type, L, L, R, st);
         const double t0 = now_ms();
         const int32_t* hids = nullptr;
+        const float* hrw = nullptr;
         if (ids_overlapped_) {
             ids_overlapped_ = false;
             cudaEventSynchronize(ids_done_);
             hids = h_ids_prompt_;
+            hrw = h_rw_prompt_;
         } else {
             hid_.resize(n_pairs);
+            hrw_prompt_.resize(n_pairs);
             cudaStreamSynchronize(st);
             stage_at_ = 0;   // the stream has drained: what was staged is read
             stage_lim_ = kStageInts / 2;
             stage_half_ = 0;
             basalt::core::device_copy(hid_.data(), ids_, n_pairs * 4, cudaMemcpyDeviceToHost);
+            basalt::core::device_copy(hrw_prompt_.data(), rw_, n_pairs * 4, cudaMemcpyDeviceToHost);
             hids = hid_.data();
+            hrw = hrw_prompt_.data();
         }
         const double t1 = now_ms();
         t_pre_ms_ += t1 - t0;
@@ -3540,9 +3574,12 @@ private:
         t_build_ms_ += t2 - t1;
         map_h_.resize(n_pairs);
         int64_t pos = 0;
-        // a short chunk: the CPU takes RAM experts with few rows (DeepSeek's prefill_ffn rule), their rows after the second card's
+        // a short chunk: the CPU takes RAM experts with few rows (DeepSeek's prefill_ffn rule), their rows after the second card's.
+        // When a split-mode PeerShare helper GPU is already running in parallel on its own PCIe link, skip the slower CPU
+        // fallback once R >= 512 so neither RTX GPU sits idle waiting for cpu.join() (500+ ms stall on AGENT2K).
         CpuShare cpu;
-        if (!ringed && !plan_cpu(tl, R, by_off_, by_pairs_, used, cpu, err)) return false;
+        const bool skip_cpu = share && split_ && R >= 512;
+        if (!ringed && !skip_cpu && !plan_cpu(tl, R, by_off_, by_pairs_, used, cpu, err)) return false;
         if (!cpu.jobs.empty()) {
             int64_t at = 0;
             for (int e : used) at += by_count(e);
@@ -3564,10 +3601,12 @@ private:
                 }
             }
         } peer_guard{share, peer_running, st};
-        if (!peer.empty()) {   // its rows after the main card's
+        const bool peer_weighted = !peer.empty() && split_ && share && share == split_share_[(size_t) card_].get();
+        if (!peer.empty()) {   // its rows after the main card's (or accumulated directly into lat_out_ when peer_weighted)
             int64_t at = 0;
             for (int e : used) at += by_count(e);
             std::vector<std::vector<int32_t>> tok(peer.size());
+            std::vector<std::vector<float>> wt(peer_weighted ? peer.size() : 0);
             std::vector<prefill::PeerShare::Expert> ex;
             ex.reserve(peer.size());
             int64_t end = at;
@@ -3576,19 +3615,28 @@ private:
                 const core::ExpertTier::Source src = tier_->locate(tl, e);
                 const int32_t i0 = by_off_[(size_t) e], i1 = by_off_[(size_t) e + 1];
                 tok[i].reserve((size_t) (i1 - i0));
+                if (peer_weighted) wt[i].reserve((size_t) (i1 - i0));
                 for (int32_t idx = i0; idx < i1; ++idx) {
                     const int32_t p = by_pairs_[(size_t) idx];
                     tok[i].push_back(p / K);
-                    map_h_[(size_t) p] = (int32_t) end++;
+                    if (peer_weighted) {
+                        wt[i].push_back(hrw[p]);
+                        map_h_[(size_t) p] = -1;
+                        ++end;
+                    } else {
+                        map_h_[(size_t) p] = (int32_t) end++;
+                    }
                 }
                 prefill::PeerShare::Expert x1;
                 x1.blob = src.peer ? src.peer : src.pinned;
                 x1.on_peer = src.peer != nullptr;
                 x1.tok = tok[i].data();
+                x1.w = peer_weighted ? wt[i].data() : nullptr;
                 x1.n = (int) tok[i].size();
                 ex.push_back(x1);
             }
-            if (!share->run(share_layer(tl), xlat_, R, ex, pair_rows_ + (size_t) at * L, st, err)) return false;
+            float* peer_dst = peer_weighted ? lat_out_ : (pair_rows_ + (size_t) at * L);
+            if (!share->run(share_layer(tl), xlat_, R, ex, peer_dst, st, err)) return false;
             peer_running = true;
             n_peer_rows_ += end - at;
         }
@@ -3789,7 +3837,7 @@ private:
         // put_i32 copies map_h_ synchronously into mapped stage_h_ (and auto-drains only if stage_h_ wraps),
         // so no stream sync is needed here — moe_tail and layer l+1 can queue immediately onto st.
         put_i32(pair_map_, map_h_.data(), n_pairs);
-        weighted_sum_tokens(pair_rows_, pair_map_, rw_, R, K, L, lat_out_, st);
+        weighted_sum_tokens(pair_rows_, pair_map_, rw_, R, K, L, lat_out_, st, peer_weighted ? lat_out_ : nullptr);
         // Flip between the two halves of mapped stage_h_ across layers so put_i32 never wraps and stalls mid-MoE
         // when overlapped router D2H skips the per-layer cudaStreamSynchronize.
         if (stage_ev_[stage_half_] || cudaEventCreateWithFlags(&stage_ev_[stage_half_], cudaEventDisableTiming) == cudaSuccess) {
@@ -4762,6 +4810,7 @@ private:
     cudaEvent_t ids_ready_ = nullptr, ids_done_ = nullptr;
     bool ids_overlapped_ = false;
     int32_t* h_ids_prompt_ = nullptr;
+    float* h_rw_prompt_ = nullptr;
     size_t h_ids_prompt_cap_ = 0;
     size_t stride_ = 0;
     uint64_t launch_ = 0;
@@ -4787,6 +4836,7 @@ private:
     const std::function<void(int)>* prefill_live_ = nullptr;
     int prefill_t0_ = 0, prefill_n_ = 0;
     std::vector<int32_t> hid_, by_off_, by_cur_, by_pairs_, map_h_, tok_buf_, bounds_buf_;
+    std::vector<float> hrw_prompt_;
     const float** rowptr_d_ = nullptr;
     const float** h_rowptr_ = nullptr;
     WindowPlan* h_plan_ = nullptr;
