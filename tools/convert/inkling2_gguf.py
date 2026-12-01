@@ -35,7 +35,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 from gguf_reader import GGUFFile, TensorInfo  # noqa: E402
 from gguf_writer import GGUFWriter  # noqa: E402
-from model_file import ModelFile, TENSOR_ALIGN, ModelWriter, Stream  # noqa: E402
+from model_file import ModelFile, TENSOR_ALIGN, Stream  # noqa: E402
 
 ARCH = "inkling2"
 TYPE_ID = {"F32": 0, "Q8_0": 8, "BF16": 30, "NVFP4": 40}
@@ -253,7 +253,6 @@ def _target_form(dst_name: str, src_type: str) -> str:
 
 def build(a, Job, source_paths, export_tokenizer, fingerprint, die) -> None:
     out = pathlib.Path(a.out)
-    partial = pathlib.Path(str(out) + ".partial")
     if out.exists() and not a.force:
         die(f"{out} exists (use --force to overwrite)")
     try:
@@ -332,7 +331,7 @@ def build(a, Job, source_paths, export_tokenizer, fingerprint, die) -> None:
         tmp_dir = pathlib.Path(tmp)
         tok_files = export_tokenizer(paths[0], tmp_dir)
 
-        mw = ModelWriter(str(partial))
+        partial, mw = S.stage_pack(out)
         try:
             job = Job(mw)
             for p in tok_files:
@@ -470,9 +469,11 @@ def build(a, Job, source_paths, export_tokenizer, fingerprint, die) -> None:
             job.bytes("meta", json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
             mw.close()
         except BaseException:
-            if partial.exists():
-                partial.unlink()
+            try:
+                mw.f.close()
+            finally:
+                partial.unlink(missing_ok=True)
             raise
 
-        partial.replace(out)
+        S.publish_pack(partial, out, a.force)
     print(f"done: {out} ({out.stat().st_size / (1 << 30):.2f} GiB) in {time.monotonic() - t0:.1f} s")

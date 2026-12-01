@@ -369,7 +369,6 @@ def source_paths(given) -> list[Path]:
 
 def convert(a) -> None:
     out = Path(a.out)
-    partial = Path(str(out) + ".partial")
     if out.exists() and not a.force:
         die(f"{out} exists (use --force to overwrite)")
     base = None
@@ -468,9 +467,7 @@ def convert(a) -> None:
 
     if out.parent and not out.parent.exists():
         die(f"{out.parent} does not exist")
-    if partial.exists():
-        partial.unlink()
-    w = DryWriter() if dry else ModelWriter(str(partial))
+    partial, w = (None, DryWriter()) if dry else S.stage_pack(out)
     job = Job(w)
     ok = False
     try:
@@ -640,7 +637,7 @@ def convert(a) -> None:
             print(f"         {name:<28} {off:>16} {size:>16}")
         print(f"dry run: {len(w.entries)} sections, {end} bytes ({end / (1 << 30):.3f} GiB) -> {out}")
         return
-    os.replace(partial, out)
+    S.publish_pack(partial, out, a.force)
     total = out.stat().st_size
     print(f"done: {len(job.rows)} sections, {total / (1 << 30):.3f} GiB, {time.time() - job.t0:.1f} s -> {out}")
 
@@ -678,7 +675,6 @@ def from_checkpoint(a) -> None:
         return
     if a.stream_shards:
         die("--stream-shards takes a deepseek41 BASE")
-    partial = Path(str(out) + ".partial")
     if out.exists() and not a.force:
         die(f"{out} exists (use --force to overwrite)")
     if not src.is_file():
@@ -703,9 +699,7 @@ def from_checkpoint(a) -> None:
             f"of {experts.n_expert}")
     if base_meta.get("gguf_kv", {}).get("tokenizer.ggml.tokens") != kv["tokenizer.ggml.tokens"]:
         die(f"{src}'s vocabulary differs from the checkpoint's; its drafter and vision sections would not fit")
-    if partial.exists():
-        partial.unlink()
-    w = ModelWriter(str(partial))
+    partial, w = S.stage_pack(out)
     job = Job(w)
     ok = False
     try:
@@ -801,7 +795,7 @@ def from_checkpoint(a) -> None:
             except OSError:
                 pass
             partial.unlink(missing_ok=True)
-    os.replace(partial, out)
+    S.publish_pack(partial, out, a.force)
     print(f"done: {len(job.rows)} sections, {out.stat().st_size / (1 << 30):.3f} GiB, {time.time() - job.t0:.1f} s -> {out}")
 
 
@@ -809,7 +803,6 @@ def requant_dense(a) -> None:
     """BASE with its Q8_0 dense projections written as Q6_K; every other section and tensor is copied byte for byte."""
     import multiprocessing
     out, src = Path(a.out), Path(a.requant_dense_q6k)
-    partial = Path(str(out) + ".partial")
     if out.exists() and not a.force:
         die(f"{out} exists (use --force to overwrite)")
     if not src.is_file():
@@ -828,9 +821,7 @@ def requant_dense(a) -> None:
     if not plan.plan:
         die(f"{src} has no Q8_0 dense projection to requantize")
     order = sorted(gguf_tensors, key=lambda n: gguf_tensors[n]["offset"])
-    if partial.exists():
-        partial.unlink()
-    w = ModelWriter(str(partial))
+    partial, w = S.stage_pack(out)
     job = Job(w)
     ok = False
     try:
@@ -879,7 +870,7 @@ def requant_dense(a) -> None:
             except OSError:
                 pass
             partial.unlink(missing_ok=True)
-    os.replace(partial, out)
+    S.publish_pack(partial, out, a.force)
     print(f"done: {len(job.rows)} sections, {len(plan.plan)} tensors to Q6_K, {out.stat().st_size / (1 << 30):.3f} GiB,"
           f" max BF16-to-Q8_0 distance {plan.worst:.3f} steps -> {out}")
 

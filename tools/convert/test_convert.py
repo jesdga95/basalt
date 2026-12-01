@@ -220,6 +220,28 @@ class ConvertTest(unittest.TestCase):
         m = self.model()
         self.assertEqual(planned, {k: m.sections[k][1] for k in m.names()})
 
+    def test_dry_run_leaves_an_existing_partial_alone(self):
+        partial = self.t / "out.basalt.partial"
+        partial.write_bytes(b"other conversion")
+        self.assertTrue(self.planned())
+        self.assertEqual(partial.read_bytes(), b"other conversion")
+        self.assertFalse((self.t / "out.basalt").exists())
+
+    def test_two_staged_writers_do_not_overwrite_each_other_without_force(self):
+        out = self.t / "shared.basalt"
+        first, w1 = S.stage_pack(out)
+        second, w2 = S.stage_pack(out)
+        self.assertNotEqual(first, second)
+        w1.add_bytes("data", b"first")
+        w2.add_bytes("data", b"second")
+        w1.close()
+        w2.close()
+        S.publish_pack(first, out, force=False)
+        with self.assertRaisesRegex(SystemExit, "exists"):
+            S.publish_pack(second, out, force=False)
+        self.assertEqual(ModelFile(str(out)).read("data"), b"first")
+        self.assertFalse(first.exists() or second.exists())
+
     # ---------------------------------------------------------------- refusals and options
     def test_no_vision_and_overwrite(self):
         convert.convert(self.args(no_vision=True))

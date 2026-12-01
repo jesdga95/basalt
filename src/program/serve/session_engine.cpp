@@ -121,7 +121,8 @@ public:
         start_guard();
         // whether the in-engine encoder reads video: FFmpeg found, for a model that reads the shared patches
         if (o.vision_in_engine && sessions_[0]->reads_patches()) std::printf("%s\n", basalt::vision::video_line().c_str());
-        std::printf("INFO %s\n", (identity_words() + sessions_[0]->info_words()).c_str());
+        std::printf("INFO %s%s\n", (identity_words() + sessions_[0]->info_words()).c_str(),
+                    sessions_[0]->prefill_yieldable() ? " prefill_yield_media=1" : "");
         kv_ceiling_note();
         std::printf("READY %lld stop\n", (long long) o.max_context);
         std::fflush(stdout);
@@ -1160,6 +1161,13 @@ Flow SessionRequest::prepare_image() {
 // Positions at..to: text through the model's prompt path, or a short part before the last token as decode windows,
 // pictures as rows, then the checkpoint of a turn or root part.
 Flow SessionRequest::read_to(int64_t to) {
+    // A shorter admitted request can still owe its first windows. Give it a bounded turn before the parked read.
+    if (at == read_from && resumed_partial && rt_.session().prefill_yieldable()) {
+        if (!prompt_first_windows(rt_.bs, [&] { return runtime_.halted(); },
+                                  [&] { return rt_.prompt_window_ready(); },
+                                  [&] { return rt_.next_batch_window(); })) return Flow::error;
+        if (runtime_.halted()) { cancelled = true; return Flow::quit; }
+    }
     if (at == read_from)
         for (next_block_ = 0; next_block_ < blocks_.size() && blocks_[next_block_].at < at;) ++next_block_;
     const int fw = rt_.session().prompt_fold_window();
@@ -1174,8 +1182,42 @@ Flow SessionRequest::read_to(int64_t to) {
         }
         if (const Flow flow = read_windows(to, fw); flow != Flow::proceed) return flow;
     }
+    // A fresh picture may have used the first turn to encode. Its short prompt can ask again after that.
+    int yield_slot = runtime_.solo_slot;
+    if (yield_slot < 0 && geni && resumed_partial) yield_slot = runtime_.admit_slot;
+    const bool can_yield = yield_slot >= 0 && runtime_.o.prompt_cache > 0 && ppl == nullptr &&
+                           !rt_.bs[(size_t) yield_slot].active && rt_.session().prefill_yieldable();
+    const auto yield_requested = [&] {
+        std::lock_guard<std::mutex> lock(runtime_.in_mu);
+        return prompt_yield_queue(runtime_.in_lines, yield_slot);
+    };
+    const auto park_prompt = [&](int64_t chunk_rows) {
+        BSlot& sl = rt_.bs[(size_t) yield_slot];
+        sl.ids.assign(ids32.begin(), ids32.begin() + at);
+        sl.cached = true;
+        sl.partial = true;
+        sl.partial_from0 = read_from == 0 || resumed_from0;
+        sl.partial_chunk = chunk_rows;
+        sl.partial_prompt = ids32;
+        sl.partial_imgs = runtime_.req_imgs;
+        sl.cvec = runtime_.cvec_cached;
+        sl.imgs = runtime_.imgs_below(runtime_.req_imgs, at);
+        sl.checks = runtime_.checks;
+        runtime_.live = sl.ids;
+        runtime_.live_imgs = sl.imgs;
+        runtime_.live_ok = true;
+        runtime_.pp_reached = at;
+        yielded_at = at;
+        yielded_slot = yield_slot;
+        cancelled = true;
+        basalt::log::info("basalt batch", "the prompt read gives way at %lld of %lld tokens; slot %d holds it",
+                          (long long) at, (long long) n, yielded_slot);
+        return Flow::quit;
+    };
+    bool after_image = false;
     while (at < to) {
         const bool image = next_block_ < blocks_.size() && blocks_[next_block_].at == at;
+        after_image = image;
         basalt::model::Result r;
         if (image) {
             const Block& b = blocks_[next_block_++];
@@ -1183,7 +1225,8 @@ Flow SessionRequest::read_to(int64_t to) {
             at += b.n_rows;
         } else {
             const int64_t text_end = next_block_ < blocks_.size() ? std::min(to, blocks_[next_block_].at) : to;
-            const int chunk = rt_.batch_on() && !rt_.bs[(size_t) rt_.active_slot()].active ? rt_.session().prefill_window_rows() : 0;
+            const int chunk = rt_.batch_on() && rt_.batch_running() && !rt_.bs[(size_t) rt_.active_slot()].active
+                                  ? rt_.session().prefill_window_rows() : 0;
             const int64_t end = chunk > 0 ? std::min(text_end, at + chunk) : text_end;
             basalt::model::PrefillRequest pr;
             pr.tokens = ids32.data() + at;
@@ -1206,13 +1249,26 @@ Flow SessionRequest::read_to(int64_t to) {
                 progress_line("PL", base + k);
             };
             pr.stop = [this] { return runtime_.halted(); };
+            basalt::model::PrefillYield give_way;
+            pr.chunk_rows = (int) resumed_chunk;
+            if (can_yield) {
+                give_way.requested = [&](int read, int chunk_rows) {
+                    return end - base - read > std::max<int64_t>(chunk_rows, kWindowReadMax) && yield_requested();
+                };
+                pr.yield = &give_way;
+            }
             const auto start = end < text_end ? Clock::now() : Clock::time_point{};
             {
                 const basalt::core::trace::Scope cs(basalt::core::trace::Site::prefill_chunk);
                 r = rt_.session().prefill_chunk(pr);
             }
+            if (r.ok() && give_way.tokens > 0 && !runtime_.halted()) {
+                at = base + give_way.tokens;
+                return park_prompt(give_way.chunk_rows);
+            }
             if (!runtime_.halted()) {
                 at = end;
+                resumed_chunk = 0;
                 if (r.ok() && at < text_end) {
                     if (!prompt_decode_windows(start, [&] { return rt_.prompt_window_ready(); },
                                                [&] { return rt_.next_batch_window(); })) return Flow::error;
@@ -1235,12 +1291,15 @@ Flow SessionRequest::read_to(int64_t to) {
         if (runtime_.halted()) { cancelled = true; return Flow::quit; }
         runtime_.pp_reached = std::max(runtime_.pp_reached, at);
         progress_line("PP", at);
+        // The full projected block has landed. Keep the image and its state together.
+        if (image && at < to && can_yield && n - 1 - at > kWindowReadMax && yield_requested()) return park_prompt(0);
     }
     if (part_checkpoint(to) &&
         !rt_.checkpoint_at(to, to == root_at ? ConvCheckpoint::kRoot : ConvCheckpoint::kTurnEnd, ids)) {
         std::printf("ERR saving a conversation checkpoint failed: %s\n", runtime_.err.c_str());
         return Flow::error;
     }
+    if (after_image && can_yield && n - 1 - at > kWindowReadMax && !runtime_.halted() && yield_requested()) return park_prompt(0);
     return Flow::proceed;
 }
 
