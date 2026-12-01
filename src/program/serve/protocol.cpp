@@ -397,8 +397,8 @@ int Runtime::announce() {
                                          "the engine so the server starts it again",
                                  limit, stage_text().c_str());
                     stall_report(basalt::log::stream(), p.ticks.load() - ticks_at);
-                    basalt::core::release_gpu_waits(basalt::log::stream());   // no spin kernel outlives the process
-                    std::abort();
+                    basalt::core::end_engine(basalt::core::kStallExit);   // no spin kernel outlives the process, and no
+                                                                          // fault report holds the process's memory
                 }
             }).detach();
     }

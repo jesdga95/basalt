@@ -9,6 +9,7 @@
 #include "models/ernie55/pack.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -38,6 +39,11 @@ public:
     static std::unique_ptr<ErnieDsparkDrafter> plan_load(const ErnieModel& main, int file_handle, core::LoadPlan& reads,
                                                          int max_windows, int gpu_cache_per_stage, std::string& err);
 
+    /// Bytes the drafter's device tensors and its per-stage hot-expert caches would take on the card that runs it
+    /// (its markov_w1 and stage experts stay in host RAM): what the split's cut counts beside the head card before
+    /// plan_load allocates anything.
+    static uint64_t device_weight_bytes(const Pack& pack, int gpu_cache_per_stage);
+
     int open_window();
     int feature_slot(int layer) const;
     int feature_floats() const;
@@ -52,7 +58,13 @@ public:
 
     /// Runs the DSpark block pass + autoregressive Markov/multimax/confidence chain for window `w` after `anchor` at
     /// position `pos`, producing `n_out` drafts (1..block_size). Waits for `caller_stream` (e.g. inject_device).
+    /// The split pair does the same in two moves: `draft_begin` runs the stages, the confidence's head side and the
+    /// LM head asynchronously and returns at once; `draft_end` follows the markov chain (its per-token confidence
+    /// computed on the host, pruned where `need` rules a token out before its launch) and reports the drafts.
+    /// `draft_end` without a pending `draft_begin` reports an error; `draft` is the pair in one call.
     bool draft(int w, int32_t anchor, int64_t pos, int n_out, void* caller_stream, DsparkDraft& out, std::string& err);
+    bool draft_begin(int w, int32_t anchor, int64_t pos, int n_out, void* caller_stream, std::string& err);
+    bool draft_end(DsparkDraft& out, const std::function<bool(const float*, int, int)>& need, std::string& err);
 
     void forget_from(int w, int64_t pos);
     void reset(int w);

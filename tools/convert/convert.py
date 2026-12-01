@@ -48,7 +48,8 @@ From an NVFP4 checkpoint (--sections-from with --checkpoint)
                      experts) likewise to Q6_K or Q8_0, and BF16 where the checkpoint has BF16. Each form goes to Q6_K
                      where rows are whole 256-value blocks, Q8_0 elsewhere and for the output head and token embedding;
                      the other tensors keep BF16 or become F32/F16 as the engine reads them; the n-gram table is FP8
-                     code x scale as Q8_0. The GGUF metadata and the tokenizer come from the checkpoint's files.
+                     code x scale as Q8_0, or as IQ4_NL with --ple-q. The GGUF metadata and the tokenizer come from the
+                     checkpoint's files.
                      Model Optimizer's FP4-Local layout is read too: the shards in tensors/, expert scales as CSF stream
                      pairs (decoded bit for bit), MXFP8 projections, F32 norm weights, and an NVFP4 n-gram table (E2M1
                      code x UE4M3 block scale x weight_scale_2 as Q8_0)
@@ -369,7 +370,6 @@ def source_paths(given) -> list[Path]:
 
 def convert(a) -> None:
     out = Path(a.out)
-    partial = Path(str(out) + ".partial")
     if out.exists() and not a.force:
         die(f"{out} exists (use --force to overwrite)")
     base = None
@@ -435,7 +435,9 @@ def convert(a) -> None:
         mtp_gguf = None
         if mtp_ids:
             # the drafter's layers come from the GGUF itself: its own dense pool and experts, the main sections without them
-            tensors = [x for x in tensors if not in_mtp(x[0])]
+            # the drafter's float tensors move to mtp/dense; its quantized ones stay where every other quantized
+            # tensor is served from, the `gguf` section, and are listed as kind-0 rows of mtp/dense.index
+            tensors = [x for x in tensors if not in_mtp(x[0]) or x[4].type_name not in S.FLOAT]
             dense = S.Dense(model, a.compat_bf16, arch, only=lambda n: not in_mtp(n))
             experts = S.Experts(model, [l for l in range(min(mtp_ids)) if f"blk.{l}.ffn_gate_exps.weight" in model.where])
             mtp_gguf = (S.Dense(model, a.compat_bf16, arch, only=in_mtp), S.Experts(model, mtp_ids))
@@ -466,9 +468,7 @@ def convert(a) -> None:
 
     if out.parent and not out.parent.exists():
         die(f"{out.parent} does not exist")
-    if partial.exists():
-        partial.unlink()
-    w = DryWriter() if dry else ModelWriter(str(partial))
+    partial, w = (None, DryWriter()) if dry else S.stage_pack(out)
     job = Job(w)
     ok = False
     try:
@@ -638,7 +638,7 @@ def convert(a) -> None:
             print(f"         {name:<28} {off:>16} {size:>16}")
         print(f"dry run: {len(w.entries)} sections, {end} bytes ({end / (1 << 30):.3f} GiB) -> {out}")
         return
-    os.replace(partial, out)
+    S.publish_pack(partial, out, a.force)
     total = out.stat().st_size
     print(f"done: {len(job.rows)} sections, {total / (1 << 30):.3f} GiB, {time.time() - job.t0:.1f} s -> {out}")
 
@@ -670,9 +670,12 @@ def from_checkpoint(a) -> None:
         import checkpoint_deepseek41 as D
         D.build(a, Job, fingerprint, source_record)
         return
+    if src.is_file() and json.loads(ModelFile(str(src)).read("meta")).get("arch") == "glm5next":
+        import checkpoint_glm5next as G
+        G.build(a, Job, source_record)
+        return
     if a.stream_shards:
         die("--stream-shards takes a deepseek41 BASE")
-    partial = Path(str(out) + ".partial")
     if out.exists() and not a.force:
         die(f"{out} exists (use --force to overwrite)")
     if not src.is_file():
@@ -684,7 +687,7 @@ def from_checkpoint(a) -> None:
         ck = C.Checkpoint(a.checkpoint)
         experts = C.CheckpointExperts(ck)
         dense_src = C.CheckpointDense(ck, q6k)
-        ple = C.ple_table(ck)
+        ple = C.ple_table(ck, quant=a.ple_q)
         kv = C.model_kv(ck, S.PLE_DIM, 18 if q6k else 7, a.name)
         dense = S.Dense(dense_src, False)
     except S.ConvertError as e:
@@ -697,9 +700,7 @@ def from_checkpoint(a) -> None:
             f"of {experts.n_expert}")
     if base_meta.get("gguf_kv", {}).get("tokenizer.ggml.tokens") != kv["tokenizer.ggml.tokens"]:
         die(f"{src}'s vocabulary differs from the checkpoint's; its drafter and vision sections would not fit")
-    if partial.exists():
-        partial.unlink()
-    w = ModelWriter(str(partial))
+    partial, w = S.stage_pack(out)
     job = Job(w)
     ok = False
     try:
@@ -749,7 +750,7 @@ def from_checkpoint(a) -> None:
                     die(f"section {name}: the copy's SHA-256 differs from {src}'s")
             tens = {n: {"type": t.type_name, "type_id": t.type_id, "shape": [int(d) for d in t.ne],
                         "bytes": t.expected_bytes(), "offset": tensor_offsets[n]} for n, t in dense_src.tensors.items()}
-            tens["per_layer_token_embd.weight"] = {"type": "Q8_0", "type_id": 8, "shape": [S.PLE_DIM, ple.rows],
+            tens["per_layer_token_embd.weight"] = {"type": ple.type_name, "type_id": ple.type_id, "shape": [S.PLE_DIM, ple.rows],
                                                   "bytes": ple.nbytes, "offset": tensor_offsets["per_layer_token_embd.weight"]}
             ck_files = sorted(set(ck.shards) | set(ple.paths))
             meta = {
@@ -795,7 +796,7 @@ def from_checkpoint(a) -> None:
             except OSError:
                 pass
             partial.unlink(missing_ok=True)
-    os.replace(partial, out)
+    S.publish_pack(partial, out, a.force)
     print(f"done: {len(job.rows)} sections, {out.stat().st_size / (1 << 30):.3f} GiB, {time.time() - job.t0:.1f} s -> {out}")
 
 
@@ -803,7 +804,6 @@ def requant_dense(a) -> None:
     """BASE with its Q8_0 dense projections written as Q6_K; every other section and tensor is copied byte for byte."""
     import multiprocessing
     out, src = Path(a.out), Path(a.requant_dense_q6k)
-    partial = Path(str(out) + ".partial")
     if out.exists() and not a.force:
         die(f"{out} exists (use --force to overwrite)")
     if not src.is_file():
@@ -822,9 +822,7 @@ def requant_dense(a) -> None:
     if not plan.plan:
         die(f"{src} has no Q8_0 dense projection to requantize")
     order = sorted(gguf_tensors, key=lambda n: gguf_tensors[n]["offset"])
-    if partial.exists():
-        partial.unlink()
-    w = ModelWriter(str(partial))
+    partial, w = S.stage_pack(out)
     job = Job(w)
     ok = False
     try:
@@ -873,7 +871,7 @@ def requant_dense(a) -> None:
             except OSError:
                 pass
             partial.unlink(missing_ok=True)
-    os.replace(partial, out)
+    S.publish_pack(partial, out, a.force)
     print(f"done: {len(job.rows)} sections, {len(plan.plan)} tensors to Q6_K, {out.stat().st_size / (1 << 30):.3f} GiB,"
           f" max BF16-to-Q8_0 distance {plan.worst:.3f} steps -> {out}")
 
@@ -914,6 +912,9 @@ def main():
     ap.add_argument("--compat-bf16", action="store_true",
                     help="convert small projections stored in another form to BF16 (rounds)")
     ap.add_argument("--no-vision", action="store_true")
+    ap.add_argument("--ple-q", choices=("iq4_nl", "q8_0"), default="q8_0",
+                    help="the PLE n-gram table's rows: iq4_nl (90 B/row, what the engine calls the model's own format "
+                         "and 24 GiB smaller) or q8_0 (170 B/row, the default; the FP8 source is re-rounded either way)")
     ap.add_argument("--requant-dense-q6k", metavar="PACK.basalt",
                     help="copy PACK with its Q8_0 dense projections requantized to Q6_K")
     ap.add_argument("--checkpoint", metavar="DIR",

@@ -15,6 +15,10 @@ Each model has one page for what it computes in and what each rounding costs. Th
   its experts dequantized to BF16, not a true BF16 model).
 - [Gemma 4](gemma4.md): weights, stages, the attention caches, quality against its BF16 reference (the CPU experts included).
 - [ERNIE-5.5-Flash](ernie55.md): weights, stages, the HCA/MLA-DSA attention caches, drafting and the lossy routing flags.
+- [GLM-5.3-Flash](../models/glm-5-3-flash.md): what it computes in and what each rounding costs, in its guide rather than a page of
+  its own - quality against the BF16 base, the engine measured against llama.cpp reading the same IQ1_S bytes, and the tensor audit of
+  the pack beside both ([parity](../models/glm-5-3-flash.md#parity), [against the BF16
+  reference](../models/glm-5-3-flash.md#against-the-bf16-reference)).
 - [How quality is measured](quality.md): the suite in brief, the lossy routing flags, greedy identity and wikitext KLD
   (its BF16 bases and reproduction commands).
 - [Quality suite](quality-suite.md): the quality measure. A stored BF16 reference on chat conversations, scored by KLD, top-1

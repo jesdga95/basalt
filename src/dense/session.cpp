@@ -23,11 +23,19 @@ using model::Status;
 
 Result fail(const std::string& m) { return {Status::Error, m}; }
 
+bool sync_chain(const SessionState& st) {
+    if (cudaStreamSynchronize(st.stream) != cudaSuccess) return false;
+    for (const SessionState* p = st.peer.get(); p != nullptr; p = p->peer.get())
+        if (cudaStreamSynchronize(p->stream) != cudaSuccess) return false;
+    return true;
+}
+
 }  // namespace
 
 // One session's device state on the card of model `m` (its layers' cells and recurrent state; on the card that holds layer 0
 // also the logits, the picks and the drafter's state), on the current device.
 bool init_state(Model& m, SessionState& st, std::string& err) {
+    cudaGetDevice(&st.dev);
     const Geometry& g = m.g;
     if (cudaStreamCreateWithFlags(&st.stream, cudaStreamNonBlocking) != cudaSuccess ||
         cudaStreamCreateWithFlags(&st.side, cudaStreamNonBlocking) != cudaSuccess ||
@@ -96,16 +104,22 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
         kernels::KvInt8 q8;
         st.far_kv.emplace_back();
         if (n_far > 0) far_view(st.far_kv.back());
-        if (m.o.kv_int8) {
+        if (m.o.kv_quantized()) {
             const bool f4 = m.o.kv_fp4;
             q8.fp4 = f4;
-            q8.k = st.arena.take<int8_t>(kernels::kv_code_bytes(n_near, f4));
-            q8.v = st.arena.take<int8_t>(kernels::kv_code_bytes(n_near, f4));
-            q8.ks = st.arena.take<uint16_t>(kernels::kv_scale_bytes(n_near, f4) / 2);
-            q8.vs = st.arena.take<uint16_t>(kernels::kv_scale_bytes(n_near, f4) / 2);
+            q8.k8v5 = m.o.kv_k8v5;
+            if (m.o.kv_k8v5) {
+                q8.k = st.arena.take<int8_t>(kernels::kv8_key_bytes(n_near));
+                q8.v = st.arena.take<int8_t>(kernels::kv8_value_bytes(n_near));
+            } else {
+                q8.k = st.arena.take<int8_t>(kernels::kv_code_bytes(n_near, f4));
+                q8.v = st.arena.take<int8_t>(kernels::kv_code_bytes(n_near, f4));
+                q8.ks = st.arena.take<uint16_t>(kernels::kv_scale_bytes(n_near, f4) / 2);
+                q8.vs = st.arena.take<uint16_t>(kernels::kv_scale_bytes(n_near, f4) / 2);
+            }
             st.kc.push_back(nullptr);
             st.vc.push_back(nullptr);
-            if (!q8.vs) {
+            if (!q8.v) {
                 err = m.o.arch + ": the KV cache does not fit the session's arena";
                 return false;
             }
@@ -151,7 +165,7 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
         st.picks = st.arena.take<int32_t>(kWindow);
     }
     st.n_keep = st.arena.take<int32_t>(4);
-    if (!st.n_keep || (ng && !st.gdn) || (!st.kc.empty() && !m.o.kv_int8 && !st.vc.back())) {
+    if (!st.n_keep || (ng && !st.gdn) || (!st.kc.empty() && !m.o.kv_quantized() && !st.vc.back())) {
         err = m.o.arch + ": a session's buffers do not fit its arena";
         return false;
     }
@@ -358,6 +372,8 @@ public:
         }
         cudaEventRecord(done_, s0);
         for (int i = 1; i < n_act; ++i) cudaStreamWaitEvent(act_sts[(size_t) i]->stream, done_, 0);
+        for (int i = 0; i < count; ++i)
+            if (!ss[(size_t) i]->join_commit()) return fail(m_.o.arch + ": a layer split runs on at most 8 cards");
         for (int i = 0; i < n_act; ++i) act_ss[(size_t) i]->n_draft_ = std::min(share, act_width[(size_t) i] - 1);   // all the block's, as solo
         return {};
     }
@@ -441,8 +457,12 @@ protected:
             err = s.message;
             return false;
         }
-        join_commit();
-        if (st_.peer && cudaStreamSynchronize(st_.peer->stream) != cudaSuccess) {
+        if (!join_commit()) {
+            err = m_.o.arch + ": a layer split runs on at most 8 cards";
+            return false;
+        }
+        for (const SessionState* p = st_.peer.get(); p != nullptr; p = p->peer.get())
+            if (cudaStreamSynchronize(p->stream) != cudaSuccess) {
             err = cudaGetErrorString(cudaGetLastError());
             return false;
         }
@@ -523,8 +543,9 @@ public:
             if (!err.empty()) return fail(err);
         }
         std::vector<int32_t> pos3;
+        if (std::string e; !m_.ensure_chunk(e)) return fail(e);   // sets m_.chunk
         for (int at = 0; at < r.n_tokens;) {
-            const int n = std::min(kChunk, r.n_tokens - at);
+            const int n = std::min(m_.chunk, r.n_tokens - at);
             const int64_t p = r.pos + at;
             pos3.resize((size_t) n * 3);
             for (int t = 0; t < n; ++t) pos3[(size_t) t * 3] = pos3[(size_t) t * 3 + 1] = pos3[(size_t) t * 3 + 2] = (int32_t) (p + t + st_.rope_delta);
@@ -575,8 +596,9 @@ public:
         const int nx = image_grid.nx > 0 ? image_grid.nx : 0, ny = image_grid.ny > 0 ? image_grid.ny : 0;
         const bool grid = nx > 0 && ny > 0 && (int64_t) nx * ny == n_rows;
         std::vector<int32_t> pos3;
+        if (std::string e; !m_.ensure_chunk(e)) return fail(e);   // sets m_.chunk
         for (int at = 0; at < n_rows;) {
-            const int n = std::min(kChunk, n_rows - at);
+            const int n = std::min(m_.chunk, n_rows - at);
             pos3.resize((size_t) n * 3);
             for (int t = 0; t < n; ++t) {
                 const int j = at + t;
@@ -601,7 +623,9 @@ public:
     static constexpr size_t kHeadBytes = 4 * sizeof(int64_t);
     size_t block_ring_bytes() const { return (size_t) st_.dctx_cap * m_.w.dflash.n_kv * m_.w.dflash.head_dim * sizeof(uint16_t); }
     size_t running_bytes() const override {
-        return kHeadBytes + (size_t) (m_.n_gdn + (st_.peer ? m_.split_model->n_gdn : 0)) * st_.gdn_floats * 4 + (drafter_ ? (size_t) g_.n_embd * 4 : 0) +
+        size_t ng = (size_t) m_.n_gdn;
+        for (const Model* c = m_.split_model; c != nullptr; c = c->split_model) ng += (size_t) c->n_gdn;
+        return kHeadBytes + ng * st_.gdn_floats * 4 + (drafter_ ? (size_t) g_.n_embd * 4 : 0) +
                (block_ ? st_.dk.size() * 2 * block_ring_bytes() : 0);
     }
 
@@ -625,11 +649,24 @@ public:
             }
         s.stream = st_.stream;
         s.peer_regions.clear();
-        if (st_.peer) {   // the second card's layers' state
-            if (const size_t n = (size_t) m_.split_model->n_gdn * st_.gdn_floats * 4) s.peer_regions.push_back({st_.peer->gdn, n});
-            s.peer_stream = st_.peer->stream;
-            s.peer_device = m_.split_dev;
-        }
+        s.further.clear();
+        bool first_later = true;
+        if (!each_later_card([&](Model& card, SessionState& ss, int dev) {
+            if (card.n_gdn == 0) return;
+            const core::DeviceRegion region{ss.gdn, (size_t) card.n_gdn * ss.gdn_floats * 4};
+            if (first_later) {
+                s.peer_regions.push_back(region);
+                s.peer_stream = ss.stream;
+                s.peer_device = dev;
+                first_later = false;
+                return;
+            }
+            core::RunningState::LaterCard later;
+            later.regions.push_back(region);
+            later.stream = ss.stream;
+            later.device = dev;
+            s.further.push_back(std::move(later));
+        })) return fail(m_.o.arch + ": a layer split runs on at most 8 cards");
         return {};
     }
 
@@ -651,36 +688,50 @@ public:
 
     // No cache to lend: all it holds is state the driver moves to host memory. Both cards' work is finished first.
     Result set_low_memory(bool, int64_t&) override {
-        cudaStreamSynchronize(st_.stream);
-        if (st_.peer) cudaStreamSynchronize(st_.peer->stream);
+        if (!sync_chain(st_)) return fail(m_.o.arch + ": " + cudaGetErrorString(cudaGetLastError()));
         return {};
     }
 
     // a layer's cells: fp16 K and V (format 1), or int8 codes with fp16 scales per 64 values (format 2); the MTP
     // drafter's own layer is fp16 and comes last
     size_t row_bytes(bool int8) const { return (size_t) g_.n_kv * g_.head_dim * (int8 ? 1 : 2); }
-    // a quantized cache's code bytes per position, and how many code bytes one scale byte covers (int8: 32, NVFP4: 8)
-    size_t q_row() const { return kernels::kv_code_bytes((size_t) g_.n_kv * g_.head_dim, m_.o.kv_fp4); }
+    // a quantized cache's K bytes per position, and how many code bytes one scale byte covers (int8: 32, NVFP4: 8)
+    size_t q_row() const {
+        const size_t values = (size_t) g_.n_kv * g_.head_dim;
+        return m_.o.kv_k8v5 ? kernels::kv8_key_bytes(values) : kernels::kv_code_bytes(values, m_.o.kv_fp4);
+    }
+    // K8V5's V blocks are not the same size as its K blocks; every other format's V row matches its K row
+    size_t v_row() const {
+        return m_.o.kv_k8v5 ? kernels::kv8_value_bytes((size_t) g_.n_kv * g_.head_dim) : q_row();
+    }
     size_t q_per_scale() const { return m_.o.kv_fp4 ? 8 : 32; }
-    // the format a parked conversation's layer records: fp16 1, int8 2, NVFP4 3
-    int q_format() const { return m_.o.kv_fp4 ? 3 : 2; }
+    // the format a parked conversation's layer records: fp16 1, int8 2, NVFP4 3, K8V5 4
+    int q_format() const { return m_.o.kv_k8v5 ? 4 : m_.o.kv_fp4 ? 3 : 2; }
     // the conversation's attention layers: the main card's, then the second card's (a layer split); kv_state maps i to its
     // card's state and its index there
-    size_t kv_layers() const { return st_.kc.size() + (st_.peer ? st_.peer->kc.size() : 0); }
+    size_t kv_layers() const {
+        size_t n = st_.kc.size();
+        for (const SessionState* p = st_.peer.get(); p != nullptr; p = p->peer.get()) n += p->kc.size();
+        return n;
+    }
     const SessionState& kv_state(size_t& i) const {
-        if (i < st_.kc.size()) return st_;
-        i -= st_.kc.size();
-        return *st_.peer;
+        const SessionState* s = &st_;
+        while (s->peer && i >= s->kc.size()) {
+            i -= s->kc.size();
+            s = s->peer.get();
+        }
+        return *s;
     }
     size_t cells_bytes(int64_t positions) const override {
-        const size_t main = m_.o.kv_int8 ? 2 * (q_row() + q_row() / q_per_scale()) : 2 * row_bytes(false);
+        const size_t main = m_.o.kv_k8v5 ? q_row() + v_row()
+                          : m_.o.kv_int8 ? 2 * (q_row() + q_row() / q_per_scale())
+                                         : 2 * row_bytes(false);
         return (size_t) positions * (kv_layers() * main + (drafter_ ? 2 * row_bytes(false) : 0));
     }
 
     Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override {
         if (positions < 0 || positions > m_.o.max_context) return fail(m_.o.arch + ": invalid cell count");
-        cudaStreamSynchronize(st_.stream);
-        if (st_.peer) cudaStreamSynchronize(st_.peer->stream);
+        if (!sync_chain(st_)) return fail(m_.o.arch + ": " + cudaGetErrorString(cudaGetLastError()));
         kv.clear();
         // a layer's array: its first `split` bytes on the card (`dev`), the rest streamed (`far`, host memory)
         const auto down = [&](const void* dev, const void* far_buf, size_t split, core::ConversationBuffer& to, size_t bytes) {
@@ -695,23 +746,28 @@ public:
             const bool mtp = i == kv_layers();
             size_t j = i;
             const SessionState& ls = mtp ? st_ : kv_state(j);
-            const core::OnDevice on(&ls == &st_ ? -1 : m_.split_dev);
-            const bool int8 = !mtp && m_.o.kv_int8;
+            const core::OnDevice on(ls.dev);
+            const bool quant = !mtp && m_.o.kv_quantized();
+            const bool k5 = !mtp && m_.o.kv_k8v5;
             core::ConversationKv k;
-            k.format = int8 ? q_format() : 1;
+            k.format = quant ? (k5 ? 4 : q_format()) : 1;
             k.cells = positions;
             k.heads = g_.n_kv;
             k.head_dim = g_.head_dim;
             k.page_size = 1;
-            const size_t rows = (size_t) positions * (int8 ? q_row() : row_bytes(false));
+            const size_t rows = (size_t) positions * (quant ? q_row() : row_bytes(false));
+            const size_t vrows = (size_t) positions * (quant ? v_row() : row_bytes(false));
+            const size_t row_one = quant ? q_row() : row_bytes(false);
             const kernels::KvFar f = mtp ? kernels::KvFar{} : ls.far_kv[j];
-            const size_t split = (size_t) std::min<int64_t>(f.at, positions) * (int8 ? q_row() : row_bytes(false));
+            const size_t split = (size_t) std::min<int64_t>(f.at, positions) * row_one;
+            const size_t vsplit = (size_t) std::min<int64_t>(f.at, positions) * (quant ? v_row() : row_bytes(false));
             bool ok;
-            if (int8) {
+            if (quant) {
                 const kernels::KvInt8& q = ls.kq[j];
-                ok = down(q.k, f.q8.k, split, k.k, rows) && down(q.v, f.q8.v, split, k.v, rows) &&
-                     down(q.ks, f.q8.ks, split / q_per_scale(), k.k_scale, rows / q_per_scale()) &&
-                     down(q.vs, f.q8.vs, split / q_per_scale(), k.v_scale, rows / q_per_scale());
+                ok = down(q.k, f.q8.k, split, k.k, rows) && down(q.v, f.q8.v, vsplit, k.v, vrows);
+                if (ok && !k5)
+                    ok = down(q.ks, f.q8.ks, split / q_per_scale(), k.k_scale, rows / q_per_scale()) &&
+                         down(q.vs, f.q8.vs, split / q_per_scale(), k.v_scale, rows / q_per_scale());
             } else {
                 ok = down(mtp ? st_.mtp_kc : ls.kc[j], f.k, split, k.k, rows) && down(mtp ? st_.mtp_vc : ls.vc[j], f.v, split, k.v, rows);
             }
@@ -722,8 +778,7 @@ public:
     }
 
     Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override {
-        cudaStreamSynchronize(st_.stream);
-        if (st_.peer) cudaStreamSynchronize(st_.peer->stream);
+        if (!sync_chain(st_)) return fail(m_.o.arch + ": " + cudaGetErrorString(cudaGetLastError()));
         if (kv.size() != kv_layers() + (drafter_ ? 1 : 0)) return fail(m_.o.arch + ": a parked conversation has other caches");
         if (positions < 0 || positions > m_.o.max_context) return fail(m_.o.arch + ": a parked conversation is longer than the context");
         const auto up = [&](void* dev, void* far_buf, size_t split, const core::ConversationBuffer& from, size_t bytes) {
@@ -737,20 +792,25 @@ public:
             const bool mtp = i == kv_layers();
             size_t j = i;
             const SessionState& ls = mtp ? st_ : kv_state(j);
-            const core::OnDevice on(&ls == &st_ ? -1 : m_.split_dev);
-            const bool int8 = !mtp && m_.o.kv_int8;
+            const core::OnDevice on(ls.dev);
+            const bool quant = !mtp && m_.o.kv_quantized();
+            const bool k5 = !mtp && m_.o.kv_k8v5;
             const core::ConversationKv& k = kv[i];
-            if (k.format != (int8 ? q_format() : 1) || k.heads != g_.n_kv || k.head_dim != g_.head_dim)
+            if (k.format != (quant ? (k5 ? 4 : q_format()) : 1) || k.heads != g_.n_kv || k.head_dim != g_.head_dim)
                 return fail(m_.o.arch + ": a parked conversation has other caches");
-            const size_t rows = (size_t) positions * (int8 ? q_row() : row_bytes(false));
+            const size_t rows = (size_t) positions * (quant ? q_row() : row_bytes(false));
+            const size_t vrows = (size_t) positions * (quant ? v_row() : row_bytes(false));
+            const size_t row_one = quant ? q_row() : row_bytes(false);
             const kernels::KvFar f = mtp ? kernels::KvFar{} : ls.far_kv[j];
-            const size_t split = (size_t) std::min<int64_t>(f.at, positions) * (int8 ? q_row() : row_bytes(false));
+            const size_t split = (size_t) std::min<int64_t>(f.at, positions) * row_one;
+            const size_t vsplit = (size_t) std::min<int64_t>(f.at, positions) * (quant ? v_row() : row_bytes(false));
             bool ok;
-            if (int8) {
+            if (quant) {
                 const kernels::KvInt8& q = ls.kq[j];
-                ok = up(q.k, f.q8.k, split, k.k, rows) && up(q.v, f.q8.v, split, k.v, rows) &&
-                     up(q.ks, f.q8.ks, split / q_per_scale(), k.k_scale, rows / q_per_scale()) &&
-                     up(q.vs, f.q8.vs, split / q_per_scale(), k.v_scale, rows / q_per_scale());
+                ok = up(q.k, f.q8.k, split, k.k, rows) && up(q.v, f.q8.v, vsplit, k.v, vrows);
+                if (ok && !k5)
+                    ok = up(q.ks, f.q8.ks, split / q_per_scale(), k.k_scale, rows / q_per_scale()) &&
+                         up(q.vs, f.q8.vs, split / q_per_scale(), k.v_scale, rows / q_per_scale());
             } else {
                 ok = up(mtp ? st_.mtp_kc : ls.kc[j], f.k, split, k.k, rows) && up(mtp ? st_.mtp_vc : ls.vc[j], f.v, split, k.v, rows);
             }
@@ -810,7 +870,7 @@ public:
     }
 
     std::string info_words() const override {
-        const std::string kv = m_.o.kv_fp4 ? "kv=nvfp4" : m_.o.kv_int8 ? "kv=int8" : "kv=fp16";
+        const std::string kv = m_.o.kv_k8v5 ? "kv=k8v5" : m_.o.kv_fp4 ? "kv=nvfp4" : m_.o.kv_int8 ? "kv=int8" : "kv=fp16";
         // a dense model has no routed experts, so none can sit on the SSD (the community check reads this)
         // host_weight_bytes: model weights held in host RAM, none for the dense stack (the community check refuses a row if
         // any). gpu_weight_bytes is what the load log calls "GiB on the GPU". The token embedding and the --vision dynamic encoder wait in host RAM by design and are told apart.
@@ -822,15 +882,33 @@ public:
     int64_t disk_min_tokens() const override { return 4096; }
 
 private:
-    // The last window's accepted rows go into the recurrent state once the next call says where it starts.
-    void join_commit() {
-        if (!commit_pending_) return;
-        if (m_.n_gdn) cudaStreamWaitEvent(st_.stream, st_.join, 0);
-        if (st_.peer && m_.split_model->n_gdn) {
-            const core::OnDevice on(m_.split_dev);
-            cudaStreamWaitEvent(st_.peer->stream, st_.peer->join, 0);
+    // Every card after the one that holds layer 0: its model, its session, and the device that session lives on.
+    // False when the chain is longer than 8 cards.
+    template <class Fn>
+    bool each_later_card(Fn fn) {
+        Model* model = m_.split_model;
+        SessionState* st = st_.peer.get();
+        int dev = m_.split_dev;
+        for (int n = 0; model != nullptr && st != nullptr; ++n) {
+            if (n >= 7) return false;   // seven cards after the main one is an 8-card split
+            fn(*model, *st, dev);
+            dev = model->split_dev;
+            model = model->split_model;
+            st = st->peer.get();
         }
+        return true;
+    }
+    // The last window's accepted rows go into the recurrent state once the next call says where it starts.
+    bool join_commit() {
+        if (!commit_pending_) return true;
+        if (m_.n_gdn) cudaStreamWaitEvent(st_.stream, st_.join, 0);
+        if (!each_later_card([&](Model& card, SessionState& ss, int dev) {
+                if (card.n_gdn == 0) return;
+                const core::OnDevice on(dev);
+                cudaStreamWaitEvent(ss.stream, ss.join, 0);
+            })) return false;
         commit_pending_ = false;
+        return true;
     }
     // `defer`: the commit's join is left to the caller (join_commit), which queues work beside it first
     Result settle(int64_t pos, bool defer = false) {
@@ -845,17 +923,21 @@ private:
             if (m_.n_gdn &&
                 cudaMemsetAsync(st_.gdn, 0, (size_t) m_.n_gdn * st_.gdn_floats * 4, st_.stream) != cudaSuccess)
                 return fail("clearing the recurrent state failed");
-            if (SessionState* p = st_.peer.get()) {
-                const core::OnDevice on(m_.split_dev);
-                p->alt_ready = false;
-                if (cudaMemsetAsync(p->gdn, 0, (size_t) m_.split_model->n_gdn * p->gdn_floats * 4, p->stream) != cudaSuccess)
-                    return fail("clearing the recurrent state failed");
-            }
+            bool cleared = true;
+            if (!each_later_card([&](Model& card, SessionState& ss, int dev) {
+                const core::OnDevice on(dev);
+                ss.alt_ready = false;
+                if (card.n_gdn &&
+                    cudaMemsetAsync(ss.gdn, 0, (size_t) card.n_gdn * ss.gdn_floats * 4, ss.stream) != cudaSuccess)
+                    cleared = false;
+            })) return fail(m_.o.arch + ": a layer split runs on at most 8 cards");
+            if (!cleared) return fail("clearing the recurrent state failed");
             return {};
         }
         if (pend_T_ == 0) {
             st_.alt_ready = false;
-            if (st_.peer) st_.peer->alt_ready = false;
+            if (!each_later_card([&](Model&, SessionState& ss, int) { ss.alt_ready = false; }))
+                return fail(m_.o.arch + ": a layer split runs on at most 8 cards");
             return {};
         }
         const int64_t n = pos - pend_pos_;
@@ -864,28 +946,35 @@ private:
         pend_T_ = 0;
         if (n < 0 || n > T) return fail(m_.o.arch + ": position " + std::to_string((long long) pos) + " is not reachable from the last window");
         wide_ = n >= std::max(2, m_.w.dflash.block - 2);
-        const bool swap = st_.alt_ready && T == 1 && n == 1;
+        // a one-row window wrote the state after the row into the other buffer; keeping the row swaps it in
+        const bool keep_row = T == 1 && n == 1;
+        const auto take_row = [&](SessionState& s) {
+            if (!(keep_row && s.alt_ready)) return false;
+            std::swap(s.gdn, s.gdn_alt);
+            return true;
+        };
+        const bool swapped = take_row(st_);
         st_.alt_ready = false;
-        // the window left its state after the row: nothing to commit (on both cards of a split, which ran it alike)
-        if (swap) std::swap(st_.gdn, st_.gdn_alt);
-        if (SessionState* p = st_.peer.get(); p && swap) std::swap(p->gdn, p->gdn_alt);
-        if (st_.peer) st_.peer->alt_ready = false;
-        if (n > 0 && !swap) {
-            const auto commit = [&](Model& m, SessionState& s) {
-                if (m.n_gdn == 0) return;
-                cudaEventRecord(s.fork, s.stream);
-                cudaStreamWaitEvent(s.side, s.fork, 0);
-                commit_window(m, s, (int) n, s.side);
-                cudaEventRecord(s.join, s.side);
-                commit_pending_ = true;
-            };
-            commit(m_, st_);
-            if (st_.peer) {
-                const core::OnDevice on(m_.split_dev);
-                commit(*m_.split_model, *st_.peer);
-            }
-            if (!defer) join_commit();
+        if (n > 0 && !swapped && m_.n_gdn) {
+            cudaEventRecord(st_.fork, st_.stream);
+            cudaStreamWaitEvent(st_.side, st_.fork, 0);
+            commit_window(m_, st_, (int) n, st_.side);
+            cudaEventRecord(st_.join, st_.side);
+            commit_pending_ = true;
         }
+        if (!each_later_card([&](Model& card, SessionState& ss, int dev) {
+            const core::OnDevice on(dev);
+            const bool card_swapped = take_row(ss);
+            ss.alt_ready = false;
+            if (n > 0 && !card_swapped && card.n_gdn) {
+                cudaEventRecord(ss.fork, ss.stream);
+                cudaStreamWaitEvent(ss.side, ss.fork, 0);
+                commit_window(card, ss, (int) n, ss.side);
+                cudaEventRecord(ss.join, ss.side);
+                commit_pending_ = true;
+            }
+        })) return fail(m_.o.arch + ": a layer split runs on at most 8 cards");
+        if (commit_pending_ && !defer && !join_commit()) return fail(m_.o.arch + ": a layer split runs on at most 8 cards");
         if (block_ && n > 0) {   // the kept rows become the block drafter's context
             std::string err;
             if (!block_ctx_window(m_, st_, (int) n, pend_pos_, err)) return fail(err);

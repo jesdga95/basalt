@@ -90,19 +90,29 @@ Flow Runtime::dispatch() {
         // another admission is on its way: its lines come before the next round (bounded, should the request go away)
         int hold_r = 0;
         if (admit_hold) hold_r = next_line_within(line, kAdmitHoldMs);
-        if (hold_r < 0) { basalt::log::info("basalt serve", "input pipe closed"); return Flow::quit; }
+        if (hold_r < 0) {
+            if (!drain_split_pipeline()) return Flow::error;
+            basalt::log::info("basalt serve", "input pipe closed");
+            return Flow::quit;
+        }
         const bool held = hold_r == 1;
         admit_hold = admit_hold && held;
         if (!held && !try_next_line(line)) {
-            if (stdin_lost.load()) { basalt::log::info("basalt serve", "input pipe closed"); return Flow::quit; }
+            if (stdin_lost.load()) {
+                if (!drain_split_pipeline()) return Flow::error;
+                basalt::log::info("basalt serve", "input pipe closed");
+                return Flow::quit;
+            }
             const BusyScope busy_scope("batch window");
             const BusyClock busy(busy_s, busy_on, busy_from);
             const size_t active = (size_t) std::count_if(bs.begin(), bs.end(), [](const BSlot& b) { return b.active; });
             if (!next_batch_window()) return Flow::error;
             // a slot that ended its request has its last figures out with its BDONE
             stats_tick(active != (size_t) std::count_if(bs.begin(), bs.end(), [](const BSlot& b) { return b.active; }));
+            if (!batch_on()) stats_peer_slots();
             return Flow::next;
         }
+        if (!drain_split_pipeline()) return Flow::error;
     } else {
         kv_ceiling_note();   // between requests too: the free VRAM also moves without the KV
         // idle: once no line has come for a second (a client's next turn usually comes sooner), what a crash would
@@ -184,6 +194,7 @@ Flow Runtime::dispatch() {
     if (line == "STATS") {   // the server's console: XSLOT and XMAP lines from now on (console_stats.hpp)
         stats.on = true;
         stats_tick(true);
+        if (!batch_on()) stats_peer_slots();
         return Flow::next;
     }
     if (line.rfind("PMATCH ", 0) == 0 || line.rfind("PFREE ", 0) == 0) {   // a prompt held by handle, between requests and windows

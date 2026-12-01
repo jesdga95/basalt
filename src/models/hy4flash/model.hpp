@@ -1,15 +1,19 @@
-// src/models/hy4flash/model.hpp - a loaded Hy4-flash pack: the dense tensors on the main card, the token embedding in
-// host memory, every routed expert in a RAM tier run by the CPU, and the Engram table read from the file by row.
+// src/models/hy4flash/model.hpp - a loaded Hy4-flash pack: the dense tensors on the card that runs their layers, the token
+// embedding in host memory, every routed expert in a RAM tier run by the CPU (its VRAM homes on the card of their layer), and
+// the Engram table read from the file by row. gpu-mode split (model/split_hooks.hpp) divides the layers between two cards:
+// card 0 runs the first layers, card 1 the rest with the output head and the drafter (cards(), card_of()).
 #pragma once
 
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/batch_driver.hpp"
+#include "basalt/model/split_hooks.hpp"
 #include "basalt/ngram/ple_reader.hpp"
 #include "models/hy4flash/dfly.hpp"   // DFLY HOOK
 #include "models/hy4flash/pack.hpp"
 #include "models/hy4flash/vision_encoder.hpp"   // [vision]
 
+#include <array>
 #include <map>
 #include <memory>
 #include <string>
@@ -21,6 +25,7 @@ struct DevTensor {
     void* ptr = nullptr;
     int type = 0;
     uint64_t bytes = 0;
+    int device = 0;
     std::vector<uint64_t> shape;
 };
 
@@ -31,7 +36,7 @@ constexpr int kMaxChunk = 32768;   // rows a prompt chunk may carry (the residua
 constexpr int64_t kDefaultContext = 8192;
 constexpr uint64_t kExpertLendSegment = 256ull << 20;
 
-class Hy4Model final : public model::LoadedModel {
+class Hy4Model final : public model::LoadedModel, private model::SplitHooks {
 public:
     Hy4Model();
     ~Hy4Model() override;
@@ -42,6 +47,8 @@ public:
     int64_t context() const override { return ctx_; }
     /// The second cards are the expert tier's (model/peer_hooks.hpp).
     model::PeerHooks* peer() const override;
+    /// What each card holds of a split, for the start line (model/multi_gpu.hpp gpu_parts_line).
+    std::string gpu_report(int card) const override;
 
     const Pack& pack() const { return pack_; }
     const Geometry& geo() const { return pack_.geo; }
@@ -52,28 +59,45 @@ public:
     bool embedding_row(int32_t token, float* out) const;
     ngram::PleReader& engram_reader() const { return *engram_; }
     /// The tier's descriptor: the MoE layers only (the tier's layer 0 is the first of them), over the 1536-wide latent.
-    core::ExpertTierSpec tier_spec() const;
+    /// With a layer split, card `card`'s own part of them: its MoE layers, whose first global layer tier_lo() names.
+    core::ExpertTierSpec tier_spec(int card = 0) const;
+    /// The global layer index card `card`'s tier layer 0 covers (g_.n_dense with one card).
+    int tier_lo(int card = 0) const { return tier_lo_[(size_t) card]; }
+    /// The MoE layer count of card `card`'s tier (every MoE layer with one card).
+    int tier_layers(int card = 0) const { return tier_n_[(size_t) card]; }
     /// Bytes between two staged experts of the prompt path: the largest blob rounded to every matrix type's block size, as MMQ
     /// steps from expert to expert in whole blocks (the main card's launches and the second card's share alike).
     size_t expert_stride() const;
     /// The start's reads while it plans (null after): what the first session's tier queues into.
     core::LoadPlan* planning() const { return planning_; }
-    /// The expert tier and the pinned rows it shares with a second card: one per model, whatever the sessions.
+    /// The expert tier and the pinned rows it shares with a second card: one per model card of a layer split, whatever the sessions.
     struct SharedTier {
         std::shared_ptr<core::ExpertTier> tier;
         float* h_x = nullptr;
         float* h_rows = nullptr;
     };
-    SharedTier& shared_tier() const { return shared_tier_; }
+    SharedTier& shared_tier(int card = 0) const { return shared_tier_[(size_t) card]; }
     /// What every session's batch windows share (model/batch_driver.hpp).
     model::BatchShared& batch_shared() const { return batch_; }
     /// The forward scratch every session shares (session.cpp's Scratch, allocated by the first session): row buffers, expert
-    /// staging and workspaces. Sessions hold only their conversation's state.
-    std::shared_ptr<void>& forward_scratch() const { return scratch_; }
+    /// staging and workspaces. Sessions hold only their conversation's state. One per card of a layer split.
+    std::shared_ptr<void>& forward_scratch(int card = 0) const { return scratch_[(size_t) card]; }
     const model::LoadRequest& flags() const { return flags_; }
     const std::string& path() const { return path_; }
+    /// The pack, opened read-only through the file cache.
+    int fd() const { return fd_; }
     int sessions() const { return flags_.sessions > 0 ? flags_.sessions : 1; }
     int device() const { return device_; }
+    /// The cards the run splits its layers over: 1, or 2 with gpu-mode split.
+    int cards() const { return cut_ > 0 ? 2 : 1; }
+    /// The card that runs layer `l` and owns its caches (0 with one card).
+    int card_of(int l) const { return cut_ > 0 && l >= cut_ ? 1 : 0; }
+    /// The CUDA device card `card` runs on (the main device with one card, and with --diag-gpu-same for both).
+    int card_device(int card) const { return card == 0 || second_ < 0 ? device_ : second_; }
+    /// The layer card 1's part starts at (0: no split).
+    int split_at() const { return cut_; }
+    /// The card that runs the output head, the logits, the sampling and the drafter: the second one with a split.
+    int head_card() const { return cut_ > 0 ? 1 : 0; }
     /// --kv fp8: the sparse layers' latent rows as FP8 (default fp16).
     bool cache_fp8() const { return fp8_; }
     /// --kv f32 (diagnostic): every latent row as fp32, the reference's own precision.
@@ -88,13 +112,19 @@ public:
     ImageEncoder& encoder() const { return vis_; }
 
 private:
+    // ---- gpu-mode split: the layer split's hooks (model/split_hooks.hpp)
+    model::SplitSpec split_spec(const model::GpuCards& c) const override;
+    bool split_place(const model::SplitCut& cut, const std::vector<int>& devices, std::string& err) override;
+    std::string split_part(size_t card) const override;
+
     Pack pack_;
     model::ModelDesc desc_;
     std::map<std::string, DevTensor> dev_;
     core::LoadPlan* planning_ = nullptr;
-    mutable SharedTier shared_tier_;
+    mutable std::array<SharedTier, 2> shared_tier_;
+    mutable std::shared_ptr<kernels::cpu::ExpertPool> split_pool_;   // gpu-mode split: one CPU pool both cards' tiers join
     mutable model::BatchShared batch_;
-    mutable std::shared_ptr<void> scratch_;
+    mutable std::array<std::shared_ptr<void>, 2> scratch_;
     model::GpuCards gpus_;                    ///< the cards the load received
     model::LoadRequest flags_;
     std::string path_;
@@ -103,6 +133,13 @@ private:
     std::string diag_dump_;
     std::unique_ptr<ngram::PleReader> engram_;
     int device_ = 0, fd_ = -1;
+    int cut_ = 0, second_ = -1;               ///< the split: card 1's first layer and its CUDA device (-1: no split)
+    std::array<int, 2> tier_lo_ {0, 0};       ///< the first global layer each card's tier covers
+    std::array<int, 2> tier_n_ {0, 0};        ///< the MoE layers each card's tier holds
+    std::vector<uint64_t> split_need_;        ///< the split's bytes on each card, as the cut counted them (re-counted when split_place moves the cut)
+    mutable std::vector<uint64_t> split_room_;   ///< what each card had for the model at the cut
+    mutable model::SplitSpec split_spec_;     ///< the spec split_spec built, kept so a moved cut can re-count both cards' bytes
+    const model::LoadRequest* req_ = nullptr; ///< what split_spec reads while plan runs
     bool fp8_ = false, f32_ = false;
     int diag_rows_ = 0;
     mutable ImageEncoder vis_;   // [vision]
