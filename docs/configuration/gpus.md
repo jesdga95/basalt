@@ -41,11 +41,11 @@ the shares, and checks the model's modes without loading it.
 | Model | peer | split | tensor |
 | --- | --- | --- | --- |
 | [Qwen3.8-Flash-Next](../models/qwen38-flash-next.md#memory) | up to 4 cards: experts and prompt layers | up to 8 cards | refused |
-| [DeepSeek-V4.1-Flash](../models/deepseek41.md#cards) | up to 5 cards: experts, a block of layers each | refused | refused |
+| [DeepSeek-V4.1-Flash](../models/deepseek41.md#cards) | up to 5 cards: experts, a block of layers each | 2 cards | refused |
 | [Hy4-flash](../models/hy4-flash.md#cards) | up to 4 cards: experts, a block of layers each | refused | refused |
-| [Qwen3.8-27B](../models/qwen38-27b.md#cards) | 2 cards: the last layers of long prompts | 2 cards | refused |
+| [Qwen3.8-27B](../models/qwen38-27b.md#cards) | 2 cards: the last layers of long prompts | up to 8 cards | refused |
 | [Inkling 2 Mini](../models/inkling2.md#two-cards) | 2 cards: the experts that spill from the main card | 2 cards | refused |
-| [ERNIE-5.5-Flash](../models/ernie55.md#cards) | up to 4 cards: experts, a block of layers each | refused | refused |
+| [ERNIE-5.5-Flash](../models/ernie55.md#cards) | up to 4 cards: experts, a block of layers each | 2 cards | refused |
 | [GLM-5.3-Flash](../models/glm-5-3-flash.md#two-cards) | 2 cards: experts, a block of layers sized to the peer's room; an sm_89 peer with `-DPEER_ADA=ON` | refused | refused |
 
 A mode a model refuses is an error that names the modes it runs, for example `gpu-mode split: Hy4-flash does not run it; it runs
@@ -57,14 +57,15 @@ Shares are normalized to sum to 1 and stay fixed for the run. What a share divid
 
 | Mode, part | What the share divides | Default without `gpu-share` |
 | --- | --- | --- |
-| split | each card's bytes: its layers' weights plus their KV and state at the context and slots; the cut is the layer nearest the shares | free VRAM at start |
+| split | each card's bytes: its layers' weights plus their KV and state at the context and slots, and what the card holds whatever its layers; the cut is the layer nearest the shares. Without `gpu-share`, a part that does not fit moves layers onto a card with room. With `gpu-share`, a part that does not fit is refused | free VRAM at start |
 | peer, experts | the experts the main card does not hold, dealt hottest first to the peers; the main card fills first | free VRAM of the peers |
 | peer, prompt layers | the layers of a long prompt's chunk: the main card reads the first part, each card the next by share | memory bandwidth |
 | peer, the main card's hot share | only with `gpu-share`: Flash-Next interleaves the hottest experts between the main card and a peer by share | off: the main card keeps the hottest |
 
-A part that does not fit its card is refused with the numbers (what it needs, what is free); lower that card's `gpu-share`,
-`max-context` or `parallel`. A peer that would hold nothing (the main card holds every expert, or its room is gone) is refused too,
-with `use gpu 0`.
+A part that still does not fit its card is refused with the numbers (what it needs, what is free); lower that card's `gpu-share`,
+`max-context` or `parallel`. A split cut that already fits is left as the share of every byte. Without `gpu-share`, one that does
+not fit moves layers onto a card with room before the refusal. A peer that would hold nothing (the main card holds every expert,
+or its room is gone) is refused too, with `use gpu 0`.
 
 ## Peer mode
 
@@ -146,9 +147,10 @@ What such a peer does:
   reads. A model that stages its prompts lets the peer read its experts' share of a prompt chunk too, under the
   slower-card rule (chunks up to 2,559 rows); a model that states no prompt chunk gives its peer no staging buffers.
 - It does not run the main card's work: the dense weights, the KV cache, the drafter, TMA and the FP4 tensor-core expert kernels stay
-  on the Blackwell card, so an NVFP4 pack's FP4 experts are main-card only.
-- Two models take an sm_89 peer: Qwen3.8-Flash-Next and GLM-5.3-Flash, whose peer kernels are among those this build
-  compiles for sm_89. The others refuse the card (`gpu-mode peer: GPU 1 (RTX 4060 Ti) is sm_89; Hy4-flash runs peer on sm_120 cards`).
+  on the Blackwell card. Hy4-flash's NVFP4 experts run on the peer through the integer NVFP4 rows (the per-16-scale dot of
+  `mmq_nvfp4`); another model's NVFP4 experts are main-card only.
+- Flash-Next, GLM-5.3-Flash, DeepSeek and Hy4-flash take an sm_89 peer (DeepSeek and Hy4-flash stage their prompt-share
+  activation there too); the 27B and Inkling refuse the card (`gpu-mode peer: GPU 1 (RTX 4060 Ti) is sm_89; Qwen3.8-27B runs peer on sm_120 cards`).
   Split and tensor need sm_120 cards
   (`gpu-mode split: GPU 1 (RTX 4060 Ti) is sm_89; split and tensor run on sm_120 cards`).
 

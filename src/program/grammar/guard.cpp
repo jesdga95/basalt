@@ -289,8 +289,30 @@ int Guard::scan(const int32_t* out, int rows, int first) {
     return miss;
 }
 
-void Guard::mask_bias(const std::vector<float>& user_bias, bool use_cache, std::vector<float>& bias) {
+bool Guard::mask_bias(const std::vector<float>& user_bias, bool use_cache, std::vector<float>& bias) {
     const size_t n = pv_.vocab->size();
+    if (!ban_think_ && !blocks_) {
+        const uint8_t* m = st_.fill_mask_view(*pv_.vocab, mask_, use_cache);
+        bias.resize(n);
+        bool any = false;
+        if (user_bias.size() == n) {
+            for (size_t i = 0; i < n; ++i) {
+                const float v = m[i] ? user_bias[i] : -INFINITY;
+                bias[i] = v;
+                if (v > -INFINITY) any = true;
+            }
+        } else {
+            for (size_t i = 0; i < n; ++i) {
+                if (m[i]) {
+                    bias[i] = 0.0f;
+                    any = true;
+                } else {
+                    bias[i] = -INFINITY;
+                }
+            }
+        }
+        return any;
+    }
     const auto allow = [&](int32_t t) { if (t >= 0 && (size_t) t < n) mask_[(size_t) t] = 1; };
     if (ban_think_) {
         if (has_grammar_) st_.fill_mask(*pv_.vocab, mask_, use_cache);
@@ -338,7 +360,13 @@ void Guard::mask_bias(const std::vector<float>& user_bias, bool use_cache, std::
     }
     bias.resize(n);
     const bool u = user_bias.size() == n;
-    for (size_t i = 0; i < n; ++i) bias[i] = mask_[i] ? (u ? user_bias[i] : 0.0f) : -INFINITY;
+    bool any = false;
+    for (size_t i = 0; i < n; ++i) {
+        const float v = mask_[i] ? (u ? user_bias[i] : 0.0f) : -INFINITY;
+        bias[i] = v;
+        if (v > -INFINITY) any = true;
+    }
+    return any;
 }
 
 std::string Guard::describe() const {
@@ -354,24 +382,19 @@ Redraw Guard::redraw(const std::vector<float>& user_bias, const DrawFn& draw, co
         ns_ += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
         return r;
     };
-    const auto allowed = [](const std::vector<float>& b) {
-        return std::any_of(b.begin(), b.end(), [](float v) { return v > -INFINITY; });
-    };
     const auto dead = [&] {
         basalt::log::error("basalt grammar", "no token is allowed here (%s); the reply ends", describe().c_str());
         on_ = false;
         return done(Redraw::dead);
     };
-    std::vector<float> bias;
-    mask_bias(user_bias, true, bias);
-    if (!allowed(bias)) return dead();
+    std::vector<float>& bias = bias_;
+    if (!mask_bias(user_bias, true, bias)) return dead();
     int32_t t = 0;
     if (!draw(bias, t)) return done(Redraw::failed);
     if (feed(t)) { token = t; return done(Redraw::drawn); }
     basalt::log::warn("basalt grammar", "a masked draw was refused by the grammar (token %d, %s); drawing again", (int) t,
                       describe().c_str());
-    mask_bias(user_bias, false, bias);
-    if (!allowed(bias)) return dead();
+    if (!mask_bias(user_bias, false, bias)) return dead();
     if (!draw(bias, t)) return done(Redraw::failed);
     if (feed(t)) { token = t; return done(Redraw::drawn); }
     // still refused: the likeliest token the grammar accepts, tried best first (a few, in case the mask and accept differ)

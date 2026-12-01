@@ -1,7 +1,8 @@
 # Models
 
 A model is one `.basalt` file, mixture-of-experts or dense. The server reads the architecture from the
-file and picks the chat format, tool syntax and thinking switch. Several models can share one address ([router](../configuration/models.md)). What each model supports:
+file and picks the chat format, tool syntax and thinking switch. Several models can share one address ([router](../configuration/models.md)).
+[models.json](models.json) lists the same models for programs to read. What each model supports:
 
 | | Qwen3.8-Flash-Next | DeepSeek-V4.1-Flash | Qwen3.8-27B | Qwen3.6-35B-A3B | Hy4-flash | Inkling 2 Mini | ERNIE-5.5-Flash | Gemma 4 | GLM-5.3-Flash |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -14,9 +15,9 @@ file and picks the chat format, tool syntax and thinking switch. Several models 
 | Reasoning effort | `none`, `low`, `medium`, `high`, `max` (`high` = `max`); a number is refused | `none`, `low` (50), `medium` and `high` (75), `max` (100), or 1 to 100 | as Flash-Next | as Flash-Next | `none`, `low`, `medium`, `high`, `max` (all but `none` and `max` are `high`); a number is refused | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or 1 to 100 | `none`, `low`, `medium`, `high`, `max` (`high` = `max`); a number is refused | thinking on, or off with `none` | not measured |
 | Images | `--vision dynamic`, a GPU number or `cpu` | `--vision dynamic` only | `--vision dynamic` | `--vision dynamic` | `--vision dynamic` only | `--vision dynamic` only | no (text-only preview) | `--vision dynamic` only (26B A4B, 31B; the 12B pack reads text only) | not ported |
 | Video | with images, and FFmpeg on the machine ([video](../running.md#video)) | no | with images, and FFmpeg on the machine | with images, and FFmpeg on the machine | no | no | no | no | no |
-| `--kv` | fp16 (default), int8, q4_0, k8v4 | fp8 (default: FP8 window, FP4 compressed rows), fp16 | fp16 (default), int8, nvfp4 | fp16 (default), int8, nvfp4 | fp16 (default), fp8 | fp16 (default), fp8, int8, nvfp4 | fp8 (default: compressed HCA, FP8 MLA-DSA, MXFP4 indexer), fp16 | fp16 (default), fp8 | fp16; alternatives not measured |
+| `--kv` | fp16 (default), int8, q4_0, k8v4, k8v5 | fp8 (default: FP8 window, FP4 compressed rows), fp16 | fp16 (default), int8, nvfp4, k8v5 | fp16 (default), int8, nvfp4, k8v5 | fp16 (default), fp8 | fp16 (default), fp8, int8, nvfp4 | fp8 (default: compressed HCA, FP8 MLA-DSA, MXFP4 indexer), fp16 | fp16 (default), fp8 | fp16; alternatives not measured |
 | `gpu-mode peer` | up to 4 cards: experts and prompt layers | up to 5 cards: experts | 2 cards: the last layers of long prompts | refused (one card) | up to 4 cards: experts | 2 cards: the experts that spill from the main card | up to 4 cards: experts, a block of layers each | refused | 2 cards: experts, an sm_89 peer with `-DPEER_ADA=ON` |
-| `gpu-mode split` | up to 8 cards | refused | 2 cards | refused (one card) | refused | 2 cards | refused | refused | not measured |
+| `gpu-mode split` | up to 8 cards | refused | up to 8 cards | refused (one card) | refused | 2 cards | refused | refused | not measured |
 | Cards by default | the main card alone | the main card alone | the main card alone | the main card alone | the main card alone | the main card, experts in RAM when the context needs their room | the main card alone | the main card; the 26B A4B's experts in RAM when the card cannot hold them | the main card alone; experts in RAM, with as many copies a layer as the card's free memory takes |
 | Parallel slots | yes; each slot drafts | yes; each slot drafts | yes; each slot drafts | yes; each slot drafts | not measured | not measured | sequential (1 slot per pass) | not measured | no: one sequence, the KDA state is per sequence |
 | Lossy flags | `--relaxed-drafting`, `--route-prior`, `--route-tail-skip` (off) | none | none | none | none | none | `--route-prior`, `--route-tail-skip` (off) | none | `--route-prior`, `--route-tail-skip` (off) |

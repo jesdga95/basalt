@@ -127,8 +127,11 @@ struct Options {
     bool vision = false;                ///< requests may carry images
     bool kv_int8 = false;               ///< the attention layers' K/V as int8 codes with a scale per 64 values
     bool kv_fp4 = false;                ///< with kv_int8: NVFP4 codes in those buffers instead (kernels::KvInt8::fp4)
-    /// The cache format the size helpers take: 0 fp16, 1 int8, 2 NVFP4.
-    int kv_format() const { return kv_fp4 ? 2 : kv_int8 ? 1 : 0; }
+    bool kv_k8v5 = false;               ///< rotated Q8_0 K + rotated Q5_1 V blocks (kernels::KvInt8::k8v5)
+    /// The attention cache is quantized (int8, NVFP4 or K8V5) instead of fp16.
+    bool kv_quantized() const { return kv_int8 || kv_k8v5; }
+    /// The cache format the size helpers take: 0 fp16, 1 int8, 2 NVFP4, 3 K8V5.
+    int kv_format() const { return kv_k8v5 ? 3 : kv_fp4 ? 2 : kv_int8 ? 1 : 0; }
     /// K/V streaming: each attention layer keeps its first kv_resident cells on the card and the rest in page-locked RAM,
     /// read over the bus by every decode window and staged to the card for each prompt chunk (0, or at least max_context:
     /// all on the card)
@@ -165,11 +168,15 @@ bool plan_prompt_split(Model& m, int dev, int l_min, const Weights& w, std::stri
 /// Once the stage's weights have landed: one chunk of zero rows through its layers, so that its kernels are loaded before the first
 /// prompt reads them (a lazily loaded kernel stalls the main card's queue).  Its state is left empty.  True with no stage.
 bool warm_prompt_split(Model& m, std::string& err);
-/// The layer split: CUDA device `dev` holds layers [cut, n) of `w` (their weights already on `dev`, the others empty) with
-/// their cells and recurrent state, and runs them in every decode window and prompt chunk of `m`, which holds layers
-/// [0, cut).  The second card plans its products as the main card, so the output is the main card's alone to the bit.
-/// Called with the main card current, before any session is made.
-bool attach_split(Model& m, int dev, int cut, const Weights& w, std::string& err);
+/// The layer split: CUDA device `dev` holds layers [cut, end) of `w` (their weights already on `dev`, the others empty) with
+/// their cells and recurrent state, and runs them in every decode window and prompt chunk of `m`, which holds the layers
+/// before `cut`.  `end` 0 runs through the last layer.  A card that already forwards to another keeps that hand-off; the
+/// card attached here takes the new one.  Called with the parent card current (the main card, for the first stage), before
+/// any session is made.  Products are planned as the card that holds layer 0, so every stage matches that card to the bit.
+bool attach_split(Model& m, int dev, int cut, const Weights& w, std::string& err, int layer_end = 0);
+/// Layers across `n_cards` (3 or more). `bounds` has `n_cards + 1` entries (0 .. n_layers), `devs[c]` is the CUDA device of
+/// card c (`devs[0]` is the main card), and `ws[c]` holds that card's layers. Card 0 is `m`, already built.
+bool attach_split_chain(Model& m, const int* devs, const int* bounds, const Weights* ws, int n_cards, std::string& err);
 /// Main-card bytes a second card's stage keeps (its hand-off buffers and the drafter features it holds back).
 uint64_t stage_main_bytes(const Geometry& g, const BlockDrafter& drafter);
 /// Main-card bytes a prompt split keeps (its hand-off buffers and the drafter features it holds back); 0 when a context of
@@ -194,6 +201,6 @@ uint64_t block_session_bytes(const Geometry& g, const BlockDrafter& bd);
 /// norms, drafter), the shared scratch, each slot's rest and the hand-off buffers, the second card its scratch and landing
 /// residuals. The rooms are the caller's.
 model::SplitSpec split_spec(const Geometry& g, const Options& o, const BlockDrafter& bd, const std::vector<uint64_t>& layer_weights,
-                            uint64_t main_weights);
+                            uint64_t main_weights, int n_cards = 2);
 
 }  // namespace basalt::dense

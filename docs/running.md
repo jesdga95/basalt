@@ -116,6 +116,10 @@ The engine's own figures, which the server asks for with `STATS` once the engine
   `expert_slots` and `h2d_gbps` (the host-to-device link as the start measured it; Flash-Next measures it, the other models
   leave it out); `cpu_ccd` (the load of each group of cores that share an L3 cache), `ram_parts` (`experts` the engine holds in
   RAM, `page_cache`, `other`; Linux only) and `disk_hist` (the read rate's last 60 s).
+- A Flash-Next peer card's `hardware.gpus[].peer_slots` reports allocated, mapped, in-flight and loaned expert slots at the
+  last request boundary. An eviction can still be mapped, and a refill can own a slot before its mapping is published.
+  `unaccounted` subtracts the union of mapped and transferring slots and the loaned slots from the allocation. The cumulative
+  `skipped_refills` counts cover refusals during primary-to-peer reassignment and reset with the engine.
 - **Prometheus:** `GET /metrics` returns Prometheus text exposition format (`text/plain; version=0.0.4`) when `Accept` asks for `text/plain` or `application/openmetrics-text`, or with `?format=prometheus` (JSON otherwise, so the stats page is unchanged). Every metric is named `basalt_*` (requests, tokens, latency histograms, draft acceptance, engine state, GPU and RAM); a dashboard made for another engine's names can use Prometheus relabeling.
 
 The header word reads `Thinking`, `Answering` or `Tool call` (`live.phase`) while exactly one request runs. The conversation cache
@@ -136,6 +140,25 @@ RAM copy of the experts stay (a dense model has no cache to give back first: the
 free RAM with 8 GiB to spare. `--idle-unload` ends the process instead.
 
 With several models, [`--model-cache-mib`](configuration/models.md#parking-models-in-ram) keeps a model the router switches away from asleep in RAM in the same way, so its next turn wakes it instead of loading it.
+
+### External GPU ownership: `POST /sleep` and `POST /wake`
+
+Send an empty JSON object (`{}`), with `Content-Type: application/json` and the configured API key. These controls use
+same-origin/trusted-origin checks as `/load`. `/sleep` checkpoints the current model through the same Linux driver
+suspend path as idle sleep and stops its vision sidecar. `200 {"status": "asleep"}` confirms that both have released
+their VRAM. Its process, RAM and conversations remain. Repeated sleep/wake calls are idempotent.
+
+After explicit sleep, inference, automatic model swaps and `/load` return `503` until `/wake` succeeds. Idle sleep alone
+continues to wake on the next request. An external GPU owner must wait for sleep's `200` before taking the cards and
+release the cards before waking. `/wake` restores the model, its expert cache and its sidecar before replying
+`200 {"status": "awake"}`. It can reload if the process ended; a failed wake retains the external ownership hold.
+With several configured models the hold covers the router, and wake returns to the model that was explicitly slept.
+
+`409 {"status": "busy"}` means a request or transition is in progress; retry after it finishes. `501` means suspend
+is unsupported; `503` means insufficient RAM, an unloaded model, or an engine operation failure. Neither confirms
+release. A lost HTTP response leaves ownership uncertain: retry the same control before using the cards. `/v1/status` reports `external_sleep` and disables `auto_load` while held. Unload, idle unload and
+shutdown discard an externally suspended process without restoring its GPU state; after unload only an explicit
+wake permits loading it again. These routes run no external commands.
 
 ## Lending VRAM: `POST /v1/vram`
 

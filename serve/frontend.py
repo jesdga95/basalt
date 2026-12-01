@@ -481,7 +481,8 @@ def _keep_tool_result_wrap(content, tags: dict[str, str], matcher=None):
 
 def mark_think_literals(messages: list[dict], tools: list[dict] | None, tags: dict[str, str] = LITERAL_TAGS):
     """(messages, tools, changed) with literal tags in their text swapped for `tags`' marks; unchanged objects come
-    back when there are none. An assistant message opening with a whole <think>...</think> block keeps it."""
+    back when there are none. An assistant message opening with a whole <think>...</think> block keeps it, and its
+    answer keeps the tool tags of a call a client replays; its thinking keeps every tag as text."""
     tags_m = _matcher_for(tags)
     pat, prefix, single_pass = tags_m
     if pat is None or (not _has_tag_with(messages, pat, prefix) and not _has_tag_with(tools, pat, prefix)):
@@ -492,14 +493,19 @@ def mark_think_literals(messages: list[dict], tools: list[dict] | None, tags: di
     for m in messages:
         m = dict(m)
         content = m.get("content")
-        if m.get("role") == "assistant":
+        assistant = m.get("role") == "assistant"
+        if assistant:
             if own_m is None:
                 own_m = _matcher_for(own)
             mine, m_pat, m_pref, m_sp = own, *own_m
         else:
             mine, m_pat, m_pref, m_sp = tags, pat, prefix, single_pass
         for k, v in m.items():
-            if k != "role":
+            if k == "role":
+                continue
+            if assistant and k == "reasoning_content":      # its thinking is private text, never markup
+                m[k] = _mark_deep_with(v, tags, pat, prefix, single_pass)
+            else:
                 m[k] = _mark_deep_with(v, mine, m_pat, m_pref, m_sp)
         if m.get("role") == "user":
             kept = _keep_tool_result_wrap(content, tags, tags_m)
@@ -1621,8 +1627,11 @@ class OutputParser(CodeTracker):
         return out
 
     def _reasoning(self, text: str) -> Event:
-        """A reasoning event for text going out; remembers its last characters for the mention check."""
+        """A reasoning event for text going out; remembers its last characters for the mention check, and tracks its
+        fences and inline spans: the thinking's own code decides whether a call opener in it is a quotation."""
         self.rtail = (self.rtail + text)[-THINK_QUOTE_WINDOW:] if text else self.rtail
+        if text:
+            self._track(text)
         return Event("reasoning", text)
 
     def _quoted_think_end(self, i: int) -> bool | None:
@@ -1696,8 +1705,27 @@ class OutputParser(CodeTracker):
         while True:
             if self.state == "reasoning":
                 i = self.buf.find(THINK_END)
+                c = self.buf.find(CALL_START)
+                if 0 <= c and (i < 0 or c < i):
+                    # A call written inside the thinking ends it: the model's template puts calls at the end of the
+                    # turn and reads them wherever the turn's text holds them. A quoted one stays thinking text when
+                    # the code before its opener leaves the next character inside a fence or an inline span.
+                    snap = self._snap()
+                    self._track(self.buf[:c])
+                    in_code = self._in_code()
+                    self._restore(snap)
+                    if in_code:
+                        out.append(self._reasoning(self.buf[:c + len(CALL_START)]))
+                        self.buf = self.buf[c + len(CALL_START):]
+                        continue
+                    if c:
+                        out.append(self._reasoning(self.buf[:c]))
+                    self.buf = self.buf[c:]
+                    self.state, self.lead = "content", False     # the call is the answer's own text from here
+                    self._reset_track()
+                    continue
                 if i < 0:
-                    keep = self._hold(self.buf, (THINK_END,))
+                    keep = self._hold(self.buf, (THINK_END, CALL_START))
                     if len(self.buf) > keep:
                         out.append(self._reasoning(self.buf[:len(self.buf) - keep]))
                         self.buf = self.buf[len(self.buf) - keep:]

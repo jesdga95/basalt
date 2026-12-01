@@ -232,12 +232,63 @@ python3 tools/convert/convert.py --sections-from BASE.basalt --checkpoint NVFP4_
 
 `basalt-bench` on `GLM-5.3-Flash-NVFP4.basalt` (RTX 5090 32 GB at 475 W, `-p 16384 -t conv,struct,prose -r 1 --seed 7`):
 
-| test | t/s | ms a window | passes a second |
-| --- | ---: | ---: | ---: |
-| pp16384 | 23 | - | - |
-| tg conv | 13.5 | 74.1 | 13.5 |
-| tg struct | 13.5 | 74.1 | 13.5 |
-| tg prose | 15.4 | 64.9 | 15.4 |
+| test | before | now | ms a window | passes a second |
+| --- | ---: | ---: | ---: | ---: |
+| pp16384 | 24 | 23 | - | - |
+| tg conv | 14.9 | 16.6 | 60.2 | 16.6 |
+| tg struct | 14.1 | 16.8 | 59.5 | 16.8 |
+| tg prose | 16.9 | 19.0 | 52.6 | 19.0 |
+
+`before` is the branch point. The pp16384 row runs last in that set, with three decode fixtures behind it; measured alone
+on an idle card the same stage is 25.2 t/s here against 24.3 at the branch point (15055 tokens, 598.5 s against 619.7 s),
+so prefill did not regress - the 23 is the state the full set leaves the card in, not the code.
+
+Decode is host-bound on this pack. A token is 58.1 ms of wall time (400 tokens, 17.2 tok/s); nsys traces the same 400 at
+59.1 ms/token, 17.9 ms of it kernels over 2,019 launches, and the rest is waiting: 14.8 ms in `cudaEventSynchronize` (123
+calls), 10.6 ms in `cudaStreamSynchronize` (43), 5.1 ms of launch calls, 2.5 ms of copies. The branch took those 400
+tokens from 64.3 ms/token to 58.1 by issuing one copy and one 4-byte memset per expert promotion instead of one of each per
+1 MB piece, and by moving the indexer key's LayerNorm on-device. Placement is unchanged: instrumented traces of every
+claim and every apply are byte-identical before and after on this pack at 100, 200 and 400 tokens and on Hy4-flash at 60,
+so the packs see the same experts in the same order.
+
+Those waits are not API overhead left on the table. A token promotes 1.53 GiB, the bus sustains 18.6 GB/s, so the copies
+themselves are most of it and the `eventSync`/`streamSync` time is the host blocked behind them; collapsing the waits does
+not shorten a transfer. Capping the merged copy does not pay either, even though a long transfer holds up the small copies
+queued behind it: at 4 MB per transfer placement moved to 46.2% VRAM and 36.3% CPU from 53.2 and
+30.3 and decode cost 0.7 ms a token (23.89-24.19 s against 23.23 s per 400 tokens), so a 12.58 MB expert still goes in
+one transfer.
+
+The 30.3% the CPU pool serves is the tier's second link, not a leak. The card holds 39 of each layer's 288 experts, 14% of
+them and 53.2% of the lookups, as copies of the RAM tier, so 47% of lookups miss it; `bus_count` hands half of those
+misses to the link and half to the pool, and the copies the per-token claim cap refuses (31 a token) fall to the pool too,
+so the pool sits near twice the bus's 16.5%. The pool is exposed but small. Its 108 experts a token are about 50 ms of
+core time, 3.4 ms of wall at the 15 workers the start picks, and the sweep agrees: 4 workers cost 9.3 ms a token, 23 do
+not help, and 31 - more workers than the machine's 24 cores - cost 27. Re-splitting does not pay either: two thirds to
+the pool is 9% slower, and a third through a fifth is 2-3% faster only while the claim cap refuses two to three times as
+many copies (6,422 to 17,319 over a 200-token request).
+
+An nsys trace of the same 400 tokens puts the token on the host's memory rather than on the card. The GPU is busy 24% of
+the window and the link 75%; what moves is 2.96 GB a token - 1.36 GB read from the RAM tier for the CPU's 30%, 1.6 GB
+over the link for the fetched and promoted experts - in 58 ms, about 51 GB/s of host memory, which the pool's reads and
+the DMA both draw on. That shared ceiling is why re-splitting the two tiers is flat: the bytes only move between them.
+The card stalls where a block waits for a tier: 16.5 ms a token in `cudaEventSynchronize`, every promotion of a layer
+landed before a lookup that reads about 3% of them, and about 28 ms in the pool's `finish_cpu`. Those waits buy the
+placement that keeps the CPU's share at 30%, and the ways around them measured worse or unstable: landing a promotion
+only at the lookup that reads it, 24.08 s per 400 tokens; starting promotions before the sum's gap, 24.27 s; a per-token
+claim cap of 256, 24.26-25.08 s; against 23.28 s here. A version that skipped the wait whenever the copy happened to have
+landed read 21.8-22.5 s, but its placement, and so its sampled tokens, moved from run to run, so it is not taken.
+
+Fusing the RMS norm with the q8_1 quantization behind it is exact and still not worth it: the fused kernels wrote the
+two-call path's bytes, fp16 scales and sums included and with the reference kernel's fast-math division, but the barrier
+and the re-read of the row inside the norm cost 0.9 ms a token more than the separate quantization launch they removed
+(23.26-23.31 s against 22.94 s per 400 tokens). The kernels and their parity sections are gone rather than left unwired;
+`row_norm_parity` keeps the check the norm that stayed needs, that the device LayerNorm is the host loop's bits.
+
+`kda_attention` quantized `normed` once for six projections and handed the shared block to all of them, but two of those
+products quantize their own inputs in between, so `ssm_g_a` and `ssm_beta` read another activation's blocks. Running all
+six readers first fixes that. It changes the sampled tokens, and the corrected routing puts 0.6 points more lookups on the
+CPU tier (54.0 to 53.2% VRAM, 29.7 to 30.3% CPU at the same 141,914 lookups, 45,543 to 46,047 promotions): that is the
+0.7 ms a token between the stale-block path's 57.4 ms and the 58.1 ms here, and it is kept.
 
 T 1, 100 chunks, the tier pinned (`--diag-tier-vram 8`: a token's worth of slots on the card, 8 of the 288 experts a
 layer in 2.17 GiB, the whole 78.0 GiB pool in RAM), 18.5 tokens/s on an RTX 5080 at `--gpu 0 --vram-reserve-mib 512`,

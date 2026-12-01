@@ -89,6 +89,7 @@ public:
     const PeerPlacement& peer_placement() const { return placed_; }
     /// The prompt stages dealt are not read after all (their buffers do not fit): the start line shows none.
     void peer_drop_stages() { placed_.stage_first.clear(); }
+    void peer_set_stages(std::vector<int> first) { placed_.stage_first = std::move(first); }
 
 protected:
     // ---- the hooks a model writes (docs/architecture/multi-gpu.md, "Peer")

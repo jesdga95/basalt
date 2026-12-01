@@ -265,6 +265,92 @@ static void test_mask() {
     CHECK(mask[(size_t) eos] && mask[' ']);
 }
 
+// Lossless parity between fill_mask_view(), fill_mask(), wide_uniform walk(), and allows(), plus LRU cache eviction.
+static void test_mask_view_and_wide_uniform() {
+    std::vector<std::string> toks;
+    for (int i = 0; i < 256; ++i) toks.push_back(std::string(1, (char) i));
+    for (int b = 0x80; b <= 0x9F; ++b) toks.push_back(std::string("\xE0") + (char) b);
+    for (int b = 0xA0; b <= 0xBF; ++b) toks.push_back(std::string("\xED") + (char) b);
+    for (int b = 0x80; b <= 0x8F; ++b) toks.push_back(std::string("\xF0") + (char) b);
+    for (int b = 0x90; b <= 0xBF; ++b) toks.push_back(std::string("\xF4") + (char) b);
+    for (const char* s : {"\xC0\x80", "\xC0\xAF", "\xC1\xBF", "\xE0\x80\x80", "\xE0\x82\x80", "\xE0\x9F\xBF",
+                          "\xED\xA0\x80", "\xED\xBF\xBF", "\xF0\x80\x80\xAF", "\xF0\x80\x82\x80", "\xF0\x8F\xBF\xBF",
+                          "\xF4\x90\x80\x80", "\xF5\x80\x80\x80",
+                          "\xC2\x80", "\xC3\xA9", "\xE0\xA0", "\xE0\xA0\x80", "\xED\x9F", "\xED\x9F\xBF",
+                          "\xEE\x80\x80", "\xE4\xB8", "\xE4\xB8\xAD", "\xF0\x90", "\xF0\x90\x80", "\xF0\x90\x80\x80",
+                          "\xF4\x8F", "\xF4\x8F\xBF\xBF", "\xF0\x9F\x98\x80", "abc", "\"x\"", "{", "}"}) {
+        toks.push_back(s);
+    }
+    const int32_t eos = (int32_t) toks.size();
+    toks.push_back("");
+    Vocab voc(toks, {eos});
+
+    auto check_view = [&](const GrammarState& s, bool check_allows, const char* label) {
+        std::vector<uint8_t> m_nocache, m_cache, scratch1, scratch2;
+        s.fill_mask(voc, m_nocache, false);
+        s.fill_mask(voc, m_cache, true);
+        const uint8_t* v_hit = s.fill_mask_view(voc, scratch1, true);
+        const uint8_t* v_nc = s.fill_mask_view(voc, scratch2, false);
+        CHECK(m_cache == m_nocache);
+        CHECK(std::vector<uint8_t>(v_hit, v_hit + voc.size()) == m_nocache);
+        CHECK(std::vector<uint8_t>(v_nc, v_nc + voc.size()) == m_nocache);
+        if (!check_allows) return;
+        int bad = 0;
+        for (size_t t = 0; t < voc.size(); ++t) {
+            const bool want = (int32_t) t == eos ? s.accepting() : (!voc.bytes((int32_t) t).empty() && s.allows(voc.bytes((int32_t) t)));
+            if ((m_nocache[t] != 0) != want) ++bad;
+        }
+        if (bad) std::printf("mask_view wide_uniform mismatch (%s): %d\n", label, bad);
+        CHECK(bad == 0);
+    };
+
+    // wide_uniform == true grammars: bit-exact parity against allows() across all valid & illegal UTF-8 tokens
+    auto g_any = parse("root ::= .+");
+    auto g_json = parse(kJson);
+    CHECK(g_any && g_any->wide_uniform());
+    CHECK(g_json && g_json->wide_uniform());
+    for (const char* pre : {"", "\xE0", "\xED", "\xF0", "\xF4", "\xF0\x90", "\xE4\xB8"}) {
+        GrammarState s(g_any);
+        CHECK(s.accept(pre));
+        check_view(s, true, "wide_uniform .+");
+    }
+    for (const char* pre : {"", "{", "{\"a\": \"", "{\"a\": \"\xE0", "{\"a\": \"\xED", "{\"a\": \"\xF0", "{\"a\": \"\xF4"}) {
+        GrammarState s(g_json);
+        CHECK(s.accept(pre));
+        check_view(s, true, "wide_uniform json");
+    }
+
+    // wide_uniform == false grammars: fill_mask_view matches fill_mask identically
+    auto g_not_e = parse("root ::= [^\\u00e9]+");
+    auto g_non_ascii = parse("root ::= [\\u0080-\\u08ff\\U00010000-\\U00010fff]+");
+    CHECK(g_not_e && !g_not_e->wide_uniform());
+    CHECK(g_non_ascii && !g_non_ascii->wide_uniform());
+    for (const char* pre : {"", "\xE0", "\xC3"}) {
+        GrammarState s(g_not_e);
+        CHECK(s.accept(pre));
+        check_view(s, false, "non_uniform not_e");
+    }
+    for (const char* pre : {"", "\xE0", "\xF0\x90"}) {
+        GrammarState s(g_non_ascii);
+        CHECK(s.accept(pre));
+        check_view(s, false, "non_uniform range");
+    }
+
+    // Cache-hit view returns direct cache pointer (not scratch) and survives >32 LRU evictions
+    auto g_chain = parse("root ::= [a-z]{40}");
+    CHECK(g_chain);
+    GrammarState st(g_chain);
+    for (int step = 0; step < 40; ++step) {
+        std::vector<uint8_t> sc1, sc2, nc;
+        const uint8_t* p1 = st.fill_mask_view(voc, sc1, true);
+        const uint8_t* p2 = st.fill_mask_view(voc, sc2, true);
+        CHECK(p1 == p2 && sc2.empty());   // second call hit cache without touching sc2
+        st.fill_mask(voc, nc, false);
+        CHECK(std::vector<uint8_t>(p2, p2 + voc.size()) == nc);
+        CHECK(st.accept("a"));
+    }
+}
+
 static void test_lazy() {
     auto g = parse("root ::= \"<c>\" [a-z]+ \"</c>\"");
     Triggers tr;
@@ -664,6 +750,7 @@ int main() {
     test_utf8_tokens();
     test_clone_rewind();
     test_mask();
+    test_mask_view_and_wide_uniform();
     test_lazy();
     test_token_refs();
     test_patterns();

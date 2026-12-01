@@ -101,6 +101,19 @@ class ScorerTest(unittest.TestCase):
         self.assertAlmostEqual(res["top1"]["A"], 1.0)
         self.assertAlmostEqual(res["top1"]["B"], 0.6)
 
+    def test_basalt_target_below_test_topk(self):
+        path = Path(self.dir.name) / "conv_0.txt"
+        lines = [f"{i} {target} {np.log(prob):.9f} 0 99:{np.log(0.4):.9f} 11:{np.log(0.35):.9f}"
+                 for i, (target, prob) in enumerate([(10, 0.01), (11, 0.35), (12, 0.01)])]
+        path.write_text("\n".join(lines) + "\n")
+        d = score.load_basalt(str(self.ref), [path], sel=[0])
+        pr = score.per_row(d)
+        self.assertAlmostEqual(pr["kld"][0], kld(REF_P, 0.1, (0.01, 0.35), 0.64), places=6)
+        self.assertAlmostEqual(pr["nllq"][0], -np.log(0.01), places=6)
+        np.testing.assert_allclose(np.exp(d["tlp"][::2]), [0.01, 0.35, 0.35], rtol=1e-6)
+        self.assertEqual(d["ttop1"].tolist(), [99] * 3)
+        self.assertEqual(pr["has"].tolist(), [True, True, False])
+
     def test_basalt_rows_match_the_binary_path(self):
         q = [(0.5, 0.3)] * 3 + [(0.6, 0.25)] * 2
         left = [0.2] * 3 + [0.15] * 2

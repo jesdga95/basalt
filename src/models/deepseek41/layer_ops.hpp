@@ -112,7 +112,9 @@ public:
     virtual bool graph_capable() const { return false; }
 };
 
-/// Ops built from the kernel groups' entry points (ops_kernels.cpp).
-std::unique_ptr<LayerOps> make_kernel_ops(const DsModel& model, std::string& err);
+/// Ops built from the kernel groups' entry points (ops_kernels.cpp). With gpu-mode split, `card` says which card's layers
+/// the ops run: it owns their rings, caches and workspaces on its device and opens that card's expert tier. Default 0:
+/// every layer, the way a single card runs them.
+std::unique_ptr<LayerOps> make_kernel_ops(const DsModel& model, std::string& err, int card = 0);
 
 }  // namespace basalt::models::deepseek41
