@@ -363,6 +363,8 @@ bool Runtime::batch_round() {
         }
     }
     const std::vector<std::vector<size_t>> groups = batch_groups(rows, cap);
+    last_round_rows = 0;
+    for (const int r : rows) last_round_rows += r;
     for (const std::vector<size_t>& group : groups) {
         const Clock::time_point t0 = Clock::now();
         stats_lookups_begin();

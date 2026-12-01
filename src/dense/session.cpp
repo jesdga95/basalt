@@ -829,8 +829,8 @@ public:
         const core::OnDevice on(m_.dev);
         bool refused = false;
         std::string err;
-        // new pages are cleared on the session's side stream (the greatest priority): not behind a prompt chunk read beside it
-        if (st_.pooled.back(std::min<int64_t>(positions, m_.o.max_context), m_.kv_pool, st_.side, refused, err)) return {};
+        // new pages are cleared on the model's clear stream (the greatest priority, nothing queued on it)
+        if (st_.pooled.back(std::min<int64_t>(positions, m_.o.max_context), m_.kv_pool, m_.clear_stream, refused, err)) return {};
         return {refused ? Status::Refused : Status::Error, m_.o.arch + ": " + err};
     }
     void kv_trim(int64_t positions) override {

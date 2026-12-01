@@ -1418,15 +1418,29 @@ basalt::model::Result SessionRequest::read_beside(basalt::model::PrefillRequest&
     struct Release {
         ~Release() { basalt::model::batch_capture_held().store(false); }
     } release;
+    // each step: the running slots' round first, then the chunk takes the step's budget (model::step_tokens)
+    auto& credit = basalt::model::beside_credit();
+    credit.store(basalt::model::step_tokens(rt_.last_round_rows));
+    basalt::model::beside_waiting().store(false);
     while (!done.load(std::memory_order_acquire)) {
         if (!failed && rt_.batch_running() && rt_.prompt_window_ready()) {
+            // the next round once the chunk has spent most of this step's share (or waits for credit): its last slices
+            // overlap the round
+            if (!basalt::model::beside_waiting().load(std::memory_order_acquire) &&
+                credit.load(std::memory_order_acquire) > basalt::model::step_tokens(rt_.last_round_rows) / 4) {
+                std::this_thread::sleep_for(std::chrono::microseconds(50));
+                continue;
+            }
             if (!rt_.next_batch_window()) failed = true;
+            credit.fetch_add(basalt::model::step_tokens(rt_.last_round_rows));
             basalt::core::progress_beat();
         } else {
+            credit.store(INT64_MAX / 2);   // nothing decodes: the chunk runs on unpaced
             std::this_thread::sleep_for(std::chrono::microseconds(100));
         }
     }
     worker.join();
+    credit.store(0);
     if (const int64_t k = reached.load(); k >= 0) runtime_.pp_reached = std::max(runtime_.pp_reached, k);
     return res;
 }

@@ -389,6 +389,7 @@ model::SplitSpec split_spec(const Geometry& g, const Options& o, const BlockDraf
 
 Model::~Model() {
     if (pre_stream) cudaStreamDestroy(pre_stream);
+    if (clear_stream) cudaStreamDestroy(clear_stream);
     if (pre_in) cudaEventDestroy(pre_in);
     if (pre_out) cudaEventDestroy(pre_out);
     for (cudaEvent_t e : pace)
@@ -561,7 +562,8 @@ bool Model::ready_products(std::string& err) {
     mmq_chunk = std::make_unique<prefill::mmq::Context>();
     int lo = 0, hi = 0;
     cudaDeviceGetStreamPriorityRange(&lo, &hi);
-    if (cudaStreamCreateWithPriority(&pre_stream, cudaStreamNonBlocking, lo) != cudaSuccess ||
+    if (cudaStreamCreateWithPriority(&pre_stream, cudaStreamNonBlocking, hi) != cudaSuccess ||
+        cudaStreamCreateWithPriority(&clear_stream, cudaStreamNonBlocking, hi) != cudaSuccess ||
         cudaEventCreateWithFlags(&pre_in, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&pre_out, cudaEventDisableTiming) != cudaSuccess) {
         err = o.arch + ": creating the prompt stream failed";

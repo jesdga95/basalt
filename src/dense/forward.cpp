@@ -1222,7 +1222,14 @@ bool forward_chunk(Model& m, SessionState& st, const int32_t* tokens, const floa
         constexpr int kSlice = 2;   // layers a slice launches
         for (int l0 = 0, i = 0; l0 < m.g.n_layers; l0 += kSlice, ++i) {
             if (i >= 2) cudaEventSynchronize(m.pace[i % 2]);   // the slice before the last has run
-            while (model::beside_yield().load(std::memory_order_acquire)) std::this_thread::sleep_for(std::chrono::microseconds(50));
+            // the slice's share of the step budget: its rows times its part of the layers
+            const int64_t cost = ((int64_t) T * std::min(kSlice, m.g.n_layers - l0) + m.g.n_layers - 1) / m.g.n_layers;
+            while (model::beside_yield().load(std::memory_order_acquire) || model::beside_credit().load(std::memory_order_acquire) < cost) {
+                model::beside_waiting().store(true, std::memory_order_release);
+                std::this_thread::sleep_for(std::chrono::microseconds(50));
+            }
+            model::beside_waiting().store(false, std::memory_order_release);
+            model::beside_credit().fetch_sub(cost, std::memory_order_acq_rel);
             chunk_layers(m, st, T, pos, l0, std::min(m.g.n_layers, l0 + kSlice), taps);
             cudaEventRecord(m.pace[i % 2], st.stream);
         }

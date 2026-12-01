@@ -361,6 +361,7 @@ public:
         std::vector<basalt::core::ConversationKv> swap;
     };
     std::vector<BSlot> bs{};
+    int last_round_rows = 0;   ///< the rows the last batch round ran (a prompt read beside takes the step budget's rest)
     // ---- --batch: the slots' rounds (batch_round.cpp), the same for every model
     /// The session slot `b` decodes in.
     virtual basalt::model::ModelSession& slot_session(int b) = 0;

@@ -36,12 +36,13 @@ constexpr int kTypeF8 = 44;       // F8_E4M3 projections (Linear::type)
 constexpr int kTypeQ8P = 108;     // Q8_0 in planes (window_gemm Format::Q8), made at load for the decode window
 constexpr int kTypeNvfp4Planes = 45;   // NVFP4_PLANES matrices (Linear::type, nvfp4_planes.hpp)
 
-/// The priority of every stream a decode window runs on: the greatest, so a window beside a prompt chunk (pre_stream, the
-/// lowest) takes the card first.
+/// The priority of every stream a decode window runs on: the lowest. A prompt chunk read beside windows (pre_stream, the
+/// greatest) takes the card first, so a newcomer's prompt reads about as fast as alone; the windows run in what it leaves,
+/// and the chunk holds its next layers while a round's drafts run (model::beside_yield), so decoding never stalls.
 inline int decode_priority() {
     int lo = 0, hi = 0;
     cudaDeviceGetStreamPriorityRange(&lo, &hi);
-    return hi;
+    return lo;
 }
 
 /// Device buffers carved from one allocation.
@@ -178,9 +179,10 @@ public:
                                                  // GDN buffer (batch windows commit instead), so a slot costs less
     std::unique_ptr<prefill::mmq::Context> mmq;        // the decode windows' MMQ products
     std::unique_ptr<prefill::mmq::Context> mmq_chunk;  // the prompt chunks' (their stream-k scratch apart from the windows')
-    // a prompt chunk runs on pre_stream, at the lowest priority: decode windows of other sessions (at the greatest) may run
-    // beside it, and take the card first wherever both wait for it
+    // a prompt chunk runs on pre_stream, at the greatest priority: decode windows of other sessions (at the lowest) run
+    // beside it in what it leaves
     cudaStream_t pre_stream = nullptr;
+    cudaStream_t clear_stream = nullptr;         // new KV pages are cleared here, at the greatest priority, behind nothing
     cudaEvent_t pre_in = nullptr, pre_out = nullptr;
     cudaEvent_t pace[2] = {};                    // a paced chunk's last two slices of layers
     int lb = 0, le = 0;                          // the layers this card runs: [lb, le)

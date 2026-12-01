@@ -11,6 +11,7 @@
 #include "basalt/log.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/batch_window.hpp"
+#include "basalt/model/beside.hpp"
 
 #include <cuda_runtime.h>
 
@@ -30,14 +31,6 @@ class BatchSession;
 inline std::atomic<bool>& batch_capture_held() {
     static std::atomic<bool> held{false};
     return held;
-}
-
-/// Set while the serving thread runs a round's short serial work (each session's drafts and their reads): a prompt chunk
-/// reading beside (on another thread) launches no further layers until it clears, so those small launches find the card
-/// free instead of queueing behind the chunk's long blocks. The chunk's bits do not change: the same launches, later.
-inline std::atomic<bool>& beside_yield() {
-    static std::atomic<bool> yield{false};
-    return yield;
 }
 
 /// A batch window in flight: its segments, its sessions (the leader, whose scratch and stream it runs on, first), their
