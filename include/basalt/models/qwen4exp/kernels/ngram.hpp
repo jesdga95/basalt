@@ -133,6 +133,9 @@ struct PleIoOptions {
     /// (see PleReader::set_keepalive).
     double keepalive_ms = 0;
     double keepalive_window_s = 60;
+    /// The heads' row ranges, which pick an EXL3 row's bias: the same constants the hash is given. The default is
+    /// the artifact's.
+    PleConsts consts = ple_artifact_consts();
 };
 
 /// The PLE table.  Held by pointer-to-impl so this header does not drag the file reader and the I/O ring into every

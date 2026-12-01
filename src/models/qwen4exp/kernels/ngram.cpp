@@ -168,7 +168,7 @@ struct PleTable::Impl {
     // EXL3 rows: bits per value, the name, and each head's bias
     int exl3_k = 0;
     char exl3_name[8] = {};
-    PleConsts consts = ple_artifact_consts();
+    PleConsts consts{};
     std::vector<float> head_bias;
     const float* bias_of(uint32_t row) const {
         int h = PLE_N_HEADS - 1;
@@ -215,6 +215,7 @@ bool PleTable::open(const std::string& gguf_path, std::string& err) {
 
 bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoOptions& io) {
     close();
+    impl_->consts = io.consts;
     try {
         impl_->file = new GgufFile(gguf_path);
     } catch (const std::exception& e) {
