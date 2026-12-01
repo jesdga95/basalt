@@ -165,9 +165,8 @@ struct PleTable::Impl {
     uint32_t prefetch_keys[kMaxPrefetch][PLE_N_HEADS] = {};
     uint8_t prefetch_raw[kMaxPrefetch][PLE_N_HEADS * PLE_ROW_BYTES_MAX] = {};
     uint32_t rb = PLE_ROW_BYTES;      // bytes per row
-    // EXL3 rows: bits per value, the name, and each head's bias
+    // EXL3 rows: bits per value and each head's bias
     int exl3_k = 0;
-    char exl3_name[8] = {};
     PleConsts consts{};
     std::vector<float> head_bias;
     const float* bias_of(uint32_t row) const {
@@ -258,7 +257,6 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         }
         impl_->fmt = PleFormat::EXL3;
         impl_->exl3_k = (int) t->type - PLE_EXL3_TYPE_BASE;
-        std::snprintf(impl_->exl3_name, sizeof impl_->exl3_name, "EXL3R_%d", impl_->exl3_k);
         impl_->head_bias.resize((size_t) PLE_N_HEADS * PLE_HEAD_DIM);
         const uint8_t* bd = impl_->file->tensor_data(*b);
         for (size_t i = 0; i < impl_->head_bias.size(); ++i) {
@@ -403,7 +401,7 @@ void PleTable::close() {
 bool PleTable::is_open() const { return impl_->data != nullptr || impl_->reader.is_open(); }
 bool PleTable::locked() const { return impl_->locked; }
 const char* PleTable::format() const {
-    return impl_->fmt == PleFormat::EXL3 ? impl_->exl3_name
+    return impl_->fmt == PleFormat::EXL3 ? ggml_type_name((uint32_t) (PLE_EXL3_TYPE_BASE + impl_->exl3_k))
          : impl_->fmt == PleFormat::Q8_0 ? "Q8_0" : impl_->fmt == PleFormat::Q5_0 ? "Q5_0"
            : impl_->fmt == PleFormat::Q5_1 ? "Q5_1"
            : impl_->fmt == PleFormat::BF16 ? "BF16" : "IQ4_NL";
