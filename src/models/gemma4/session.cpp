@@ -275,7 +275,7 @@ public:
         sh_ = std::static_pointer_cast<Shared>(m_.shared().lock());
         if (!sh_) {
             sh_ = std::make_shared<Shared>();
-            if (!sh_->init(m_, m_.geo().moe() ? kRows : kBatchRows, true, err)) return false;
+            if (!sh_->init(m_, m_.window_rows(), true, err)) return false;
             m_.shared() = sh_;
         }
         x_ = sh_.get();
@@ -746,7 +746,7 @@ public:
                       (long long) pooled_.backed(), (double) pooled_.backing() / 1048576.0);
         return line;
     }
-    int prefill_window_rows() const override { return pooled_.empty() ? 0 : kChunk; }
+    int prefill_window_rows() const override { return pooled_.empty() || m_.experts_off() ? 0 : kChunk; }
 
     int64_t kv_bytes() const override {
         if (!pooled_.empty()) return (int64_t) pooled_.backing();
