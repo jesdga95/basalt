@@ -121,4 +121,30 @@ int run_length(const Group& g, int i0, int64_t row_cap);
 /// The whole group as runs of at most `row_cap` rows each (H holds a run's rows); returns the number of runs.
 int run_group(const Group& g, int64_t row_cap, void* stream);
 
+/// Experts per host-sync-free flat NVFP4 batch (blob pointers travel in kernel params, 1 KB).
+constexpr int kMaxBatch = 128;
+
+/// GPU-grouped flat NVFP4 batch of up to kMaxBatch consecutive experts [e0, e0 + n):
+/// zero host syncs, zero per-group rebase/plan, packed blk_off grid (zero wasted empty blocks),
+/// BF16 intermediate H (full FP32 dynamic range, 2x less H traffic) with single-pass BF16->FP4 quantization.
+struct Batch {
+    int n = 0;                              ///< experts in this batch (1..kMaxBatch)
+    const uint8_t* blob[kMaxBatch] = {};    ///< device blob pointers for experts [e0, e0 + n)
+    const int32_t* bounds = nullptr;        ///< device bounds + e0 (n + 1 absolute row offsets)
+    const int32_t* tile_off = nullptr;      ///< device tile_off + e0 (n + 1 absolute tile offsets)
+    const int32_t* blk_off = nullptr;       ///< device blk_off + e0 (n + 1 absolute block offsets)
+    const int32_t* ids = nullptr;           ///< row -> token (for gate/up)
+    const void* a4x = nullptr;              ///< layer's token planes (quantize_tokens)
+    const float* gsx = nullptr;
+    int64_t tokens = 0;                     ///< chunk tokens T
+    int64_t total_rows = 0;                 ///< T * K (upper bound for grid sizing)
+    size_t down_off = 0, tail_off = 0;
+    uint16_t* h_bf16 = nullptr;             ///< [T * K][ff] BF16 intermediate H (absolute rows)
+    void* a4h = nullptr;                    ///< H FP4 planes sized for (T * K, ff, E)
+    float* gsh = nullptr;                   ///< H token scales sized for (T * K, E)
+    float* dm = nullptr;                    ///< [T * K][H] FP32 down output (absolute rows)
+};
+/// Runs gate/up (SwiGLU -> BF16 H), single-pass BF16->FP4 quantize, and down for the batch on GPU.
+void run_batch(const Batch& b, void* stream);
+
 }  // namespace basalt::prefill::fp4
