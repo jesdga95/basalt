@@ -43,8 +43,9 @@ Drafting does not pay while the routed experts live in CPU RAM. With the UD-IQ3_
 `--max-context 32768`, `--spec 2` gives 31.7 / 35.6 tok/s on the `conv` / `prose` fixtures against 35.5 / 40.7 without
 it, with 84-87% of the drafts accepted: a drafted window's second row routes to other experts, so the window reads
 about twice the RAM-resident experts a plain token does, and only the dense part and the per-layer handshake are
-shared. A rejected draft takes the KDA state and conv window back to where the window's first row left them, so
-drafted output is plain decoding's.
+shared. A rejected draft takes the KDA state and conv window back to where the window's first row left them, but a
+two-row window's arithmetic can still differ from a one-row step, so drafted output is not token-exact against plain
+decoding.
 
 ## Conversations
 
