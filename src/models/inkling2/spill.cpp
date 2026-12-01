@@ -11,7 +11,7 @@ uint64_t round_up(uint64_t v, uint64_t g) { return g ? (v + g - 1) / g * g : v; 
 
 bool plan_spill(int n_layers, int n_expert, const std::vector<uint64_t>& stride, uint64_t gran,
                 const std::vector<std::pair<int32_t, int32_t>>& rank, uint64_t need, int64_t keep, SpillPlan& out,
-                std::string& err, const std::vector<int>& visits) {
+                std::string& err, const std::vector<int>& visits, const std::vector<uint64_t>& resident) {
     out = SpillPlan{};
     out.slot.assign((size_t) n_layers, {});
     out.n_spill.assign((size_t) n_layers, 0);
@@ -23,7 +23,13 @@ bool plan_spill(int n_layers, int n_expert, const std::vector<uint64_t>& stride,
         err = "spill plan: a visit count per layer is needed";
         return false;
     }
-    for (int l = 0; l < n_layers; ++l) out.full += (uint64_t) n_expert * stride[(size_t) l];
+    if (!resident.empty() && (int) resident.size() != n_layers) {
+        err = "spill plan: a resident size per layer is needed";
+        return false;
+    }
+    // a layer's bytes while it keeps every expert
+    const auto kept_b = [&](int l) { return resident.empty() ? (uint64_t) n_expert * stride[(size_t) l] : resident[(size_t) l]; };
+    for (int l = 0; l < n_layers; ++l) out.full += kept_b(l);
     out.device = out.full;
     const int64_t total = (int64_t) n_layers * n_expert;
     // nothing to free and a cap every expert meets: none leave (a spill frees nothing until it covers the staging)
@@ -61,7 +67,7 @@ bool plan_spill(int n_layers, int n_expert, const std::vector<uint64_t>& stride,
             return false;
         }
         away[at] = 1;
-        layers_b -= out.n_spill[(size_t) l] ? own(l) : (uint64_t) n_expert * stride[(size_t) l];
+        layers_b -= out.n_spill[(size_t) l] ? own(l) : kept_b(l);
         ++out.n_spill[(size_t) l];
         ++out.spilled;
         layers_b += own(l);

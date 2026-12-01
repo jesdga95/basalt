@@ -494,13 +494,16 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
             const bool vmm = core::vmm::supported();
             const uint64_t vg = vmm ? core::vmm::granularity() : 0;
             uint64_t full = 0;
+            std::vector<uint64_t> resident;   // [layer] what load_experts maps for a layer that keeps every expert
+            resident.reserve((size_t) g.n_layers);
             for (int l = 0; l < g.n_layers; ++l) {
                 const ExpertLayer& el = pack_.experts[(size_t) l];
                 const uint64_t eb = (uint64_t) g.n_expert * stride[(size_t) l];
                 const uint64_t past = std::max<uint64_t>(
                     16, std::max(prefill::mmq::read_past_bytes(el.gu_type, g.n_embd),
                                  prefill::mmq::read_past_bytes(el.d_type, g.n_ff_exp)));
-                full += vg ? (eb + past + vg - 1) / vg * vg : eb + past;
+                resident.push_back(vg ? (eb + past + vg - 1) / vg * vg : eb + past);
+                full += resident.back();
             }
             // include the margin for tables, maps and driver rounding before deciding whether anything must spill: it
             // follows the bytes the pool backs, so a small run is not charged a big card's figure
@@ -524,10 +527,10 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
                 }
                 std::vector<int> visits((size_t) g.n_layers, 0);
                 for (const Visit& v : g.visits) ++visits[(size_t) v.layer];
-                if (!plan_spill(g.n_layers, g.n_expert, stride, vg, rank, short_b, keep, spill_, err, visits)) {
+                if (!plan_spill(g.n_layers, g.n_expert, stride, vg, rank, short_b, keep, spill_, err, visits, resident)) {
                     // say what would fit: with every expert in RAM the card keeps the staging and the slots, and the pool
-                    // and its margin must fit what is left, less the rounding `full` charges each layer over the plan's own
-                    const uint64_t kept = kept_on(0) + (full - spill_.full);
+                    // and its margin must fit what is left
+                    const uint64_t kept = kept_on(0);
                     const uint64_t room = free_b > kept + spill_.device ? free_b - kept - spill_.device : 0;
                     const int64_t step = 1024;
                     const int64_t fits = fit_context(want, room, step, [&](int64_t positions) { return pool_at(0, positions); });

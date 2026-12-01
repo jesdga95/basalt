@@ -151,6 +151,35 @@ int main() {
     for (int64_t cap : {(int64_t) L * E, (int64_t) L * E + 100})
         expect(plan_spill(L, E, stride, gran, rank, 0, cap, q, err) && !q.any() && q.device == q.full,
                "a cap at or above every expert, nothing needed: none leave");
+    {   // resident sizes as the loader maps a layer that keeps every expert (rounded, with its read-past bytes): the plan's
+        // bytes are the mapped bytes, and it frees no more than the need asks (unrounded sizes undercount what a spilled
+        // layer frees, so they spill more)
+        const uint64_t past = 4096;
+        std::vector<uint64_t> res((size_t) L);
+        uint64_t all = 0;
+        for (int l = 0; l < L; ++l) all += res[(size_t) l] = ((uint64_t) E * stride[(size_t) l] + past + gran - 1) / gran * gran;
+        bool exact = true, never_more = true, fewer = false;
+        for (uint64_t need_mib = 8; need_mib <= 200; need_mib += 4) {
+            SpillPlan a, b;
+            const uint64_t need_b = need_mib << 20;
+            const bool ok_a = plan_spill(L, E, stride, gran, rank, need_b, -1, a, err, {}, res);
+            const bool ok_b = plan_spill(L, E, stride, gran, rank, need_b, -1, b, err);
+            if (!ok_a) continue;
+            uint64_t mapped = a.staging;
+            for (int l = 0; l < L; ++l)
+                mapped += a.n_spill[(size_t) l] ? ((uint64_t) (E - a.n_spill[(size_t) l]) * stride[(size_t) l] + gran - 1) / gran * gran
+                                                : res[(size_t) l];
+            exact = exact && a.full == all && a.device == mapped && all >= mapped + need_b;
+            if (ok_b) {
+                never_more = never_more && a.spilled <= b.spilled;
+                fewer = fewer || a.spilled < b.spilled;
+            }
+        }
+        expect(exact, "resident sizes: the plan's bytes are the mapped bytes and free the need");
+        expect(never_more && fewer, "resident sizes: never more experts in RAM than unrounded sizes, fewer for some needs");
+        SpillPlan bad;
+        expect(!plan_spill(L, E, stride, gran, rank, 0, 0, bad, err, {}, std::vector<uint64_t>(3, 1)), "a resident size per layer");
+    }
     {   // the refusal's shortfall in whole MiB, rounded up: 1000 bytes short is 1 MiB, not 0
         SpillPlan all;
         expect(plan_spill(L, E, stride, gran, rank, 0, 0, all, err), "every expert in RAM");
