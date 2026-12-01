@@ -18,14 +18,12 @@ inline std::atomic<bool>& beside_yield() {
 }
 
 /// The step budget of a prompt read beside decode windows, in prompt tokens: vLLM's chunked-prefill policy (each step
-/// serves every running request's window first, then prompt tokens up to max_num_batched_tokens, 2048 on a card of this
-/// class). After each round the chunk may read step_tokens(rows) less the round's rows, then the next round runs: a
-/// newcomer's prompt reads faster than beside exclusive chunks, and no decoder waits longer than one step. A chunk reading
-/// beside spends a slice of its layers' share of its rows from the credit and waits while it is spent.
+/// serves every running request's rows first, drafts included, then prompt tokens up to max_num_batched_tokens, 2048 on a
+/// card of this class). After each round of `rows` rows the chunk may read step_tokens(rows) prompt tokens, then the next
+/// round runs, so no decoder waits longer than one step. A chunk reading beside spends a slice of its layers' share of its
+/// rows from the credit and waits while it is spent.
 constexpr int64_t kStepTokens = 2048;
-/// Basalt's round of many slots costs more than vLLM's decode rows in a fused step (each slot drafts too), so the chunk's
-/// share grows by 32 prompt tokens a row.
-inline int64_t step_tokens(int rows) { return kStepTokens + 32 * (int64_t) rows; }
+inline int64_t step_tokens(int rows) { return kStepTokens > rows ? kStepTokens - rows : 0; }
 inline std::atomic<int64_t>& beside_credit() {
     static std::atomic<int64_t> credit{0};
     return credit;
