@@ -700,13 +700,20 @@ function sbTable(G, H, names) {
   return h + `</div><div class="gpu agg"><div class="gh"><span class="gn">All ${G.length} GPUs</span></div><div class="gch">`
     + sbLoad(series("util"), mean, "Mean load") + sbPower(series("power"), sum("power"), sum("power_limit") || null) + `</div></div>`;
 }
-// a labelled stacked bar: every segment's name and value sit under the bar. Each starts at its slice and is pushed
-// just far enough to never overlap the neighbour's text; when that would leave the row, the row slides back as one
-// unit (a packed tail, at worst a label starting a little left of its slice). parts: [label, colour, bytes, tooltip
-// name?] - the tooltip carries the whole term, so the drawn labels stay short
+// a labelled stacked bar: every segment's name and value sit under the bar. The whole term is drawn when the slice
+// can hold its text and the short form only when it cannot; each label then slides right just enough to never
+// overlap the neighbour's text, and a row that would leave the bar slides back as one unit (a packed tail, at worst
+// a label starting a little left of its slice). parts: [short, colour, bytes, whole term?] - hovering either the
+// slice or the label names it fully
 function labelledBar(parts, T, px) {
+  const need = w => (Math.max(w.length, 4) * 7 + 10) / px * 100;
   let at = 0;
-  const segs = parts.map(p => { const w = p[2] / T * 100, c = { ...p, at, w, need: (Math.max(p[0].length, 4) * 7 + 10) / px * 100 }; c.pos = at; at += w; return c; });
+  const segs = parts.map(p => {
+    const w = p[2] / T * 100, term = p[3] || p[0];
+    let name = term, nw = need(term);
+    if (w < nw) { name = p[0]; nw = need(p[0]); }                    // no room: the short form carries the label
+    const c = { ...p, at, w, name, need: nw, pos: at }; at += w; return c;
+  });
   for (let i = 1; i < segs.length; ++i) segs[i].pos = Math.max(segs[i].pos, segs[i - 1].pos + segs[i - 1].need + 1);
   let back = segs.length ? segs[segs.length - 1].pos + segs[segs.length - 1].need - 100 : 0;   // the row left the bar?
   for (let i = segs.length - 1; i > 0 && back > 0; --i) {                                       // slide it back as
@@ -715,13 +722,13 @@ function labelledBar(parts, T, px) {
   }
   if (segs.length && back > 0) segs[0].pos = Math.max(0, segs[0].pos - back);
   return `<div class="lbar"><div class="sbar">${segs.map(c => `<i style="width:${c.w.toFixed(2)}%;background:${c[1]}" title="${esc(c[3] || c[0])} ${gib(c[2])} GiB"></i>`).join("")}</div>`
-    + `<div class="lb">${segs.map(c => `<span style="left:${c.pos.toFixed(2)}%"><em>${c[0]}</em><b>${gib(c[2])}</b></span>`).join("")}</div></div>`;
+    + `<div class="lb">${segs.map(c => `<span style="left:${c.pos.toFixed(2)}%" title="${esc(c[3] || c[0])} ${gib(c[2])} GiB"><em>${c.name}</em><b>${gib(c[2])}</b></span>`).join("")}</div></div>`;
 }
 // the expert slots, the KV cache (when the engine says), the card's fixed weights (when it counts them) and the rest
 // in use: the CUDA context and workspaces. Without a weight count the engine's own bytes stay under the "Other" name.
-const VP = w => [["experts", "Exp", "var(--t-vram)", "Experts in VRAM slots"], ["kv", "KV", "var(--t-peer)", "KV cache"]]
-  .concat(w ? [["weights", "Wts", "var(--fg-3)", "Fixed weights on this card"]] : [])
-  .concat([["other", w ? "Ctx" : "Other", "var(--fg-2)", w ? "CUDA context and workspaces" : "Weights, workspaces, other processes"]]);
+const VP = w => [["experts", "Exp", "var(--t-vram)", "Experts"], ["kv", "KV", "var(--t-peer)", "KV cache"]]
+  .concat(w ? [["weights", "Wts", "var(--fg-3)", "Weights"]] : [])
+  .concat([["other", w ? "Ctx" : "Other", "var(--fg-2)", w ? "CUDA context" : "Other"]]);
 function vramSplit(g, px) {
   const v = g.vram_parts, T = g.mem_total || 1;
   // always draw the labelled bar: the label row is part of the column's height, so a card without
@@ -766,9 +773,9 @@ function drawHw(hw, st, hist, eng) {
   // RAM: the engine's expert tier, the page cache, the kernel's own bytes and the processes around them; while the
   // kernel sample is missing its bytes sit in a lump still named "Other" (an engine-side roll keeps it honest)
   const kr = R && R.kernel > 0, ap = R && (R.apps != null ? R.apps : R.other);
-  const ram = R ? labelledBar([["Experts", "var(--t-cpu)", R.experts, "Engine's expert tier in RAM"],
-    ["Cache", "var(--fg-3)", R.page_cache, "Page cache"], kr ? ["Kern", "var(--fg-2)", R.kernel, "Kernel: slab, page tables, vmalloc, per-cpu"] : null,
-    [kr ? "Apps" : "Other", "var(--raised)", ap, kr ? "Processes, pinned buffers and the engine's own footprint" : "Everything else in use"],
+  const ram = R ? labelledBar([["Experts", "var(--t-cpu)", R.experts, "Experts"],
+    ["Cache", "var(--fg-3)", R.page_cache, "Page cache"], kr ? ["Kern", "var(--fg-2)", R.kernel, "Kernel"] : null,
+    [kr ? "Apps" : "Other", "var(--raised)", ap, kr ? "Processes" : "Other"],
     ["Free", "var(--basalt-800)", Math.max(0, T - hw.ram_used - R.page_cache)]].filter(Boolean), T, 340)
     : bar(num(hw.ram_total) ? hw.ram_used / T : 0);
   const disk = dh ? `<div class="dsk">${spark(tail(dh), nice(Math.max(10, ...dh.filter(num))))}</div>` : "<span></span>";
