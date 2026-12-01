@@ -48,10 +48,11 @@ cublasHandle_t g_prepared[16] = {};
 // its K split from the whole problem shape, T included, so the same token row got different bits from a 37-row chunk
 // than from a 512-row one.  One algorithm is therefore chosen per weight shape (types, N, K, ldy) at the width a full
 // window is read with, with split-K 1 so the K reduction stays one pass, and every width of that shape runs it through
-// cublasLt.  A shape whose algorithm is not valid at every width the prompt path has produced so far takes
-// cublasGemmEx at every width instead: never one width the pinned algorithm and another the heuristic.  The plan is
-// shared by every stage's Gemm, so a peer prompt stage that --diag-main-card-bits asks to match the main card runs it
-// too, at every width.
+// cublasLt.  A shape whose algorithm is not valid at every probed width takes cublasGemmEx at every width instead:
+// never one width the pinned algorithm and another the heuristic.  A width the probe did not cover can still reject the
+// algorithm at run time; that width alone falls back to cublasGemmEx and says so once per shape, because its bits can
+// then differ from a pinned width's.  The plan is shared by every stage's Gemm, so a peer prompt stage that
+// --diag-main-card-bits asks to match the main card runs it too, at every width.
 constexpr int64_t PIN_T = 512;
 const int64_t PIN_PROBE[] = {1, 7, 37, 64, 128, 300, 511, PIN_T, 700, 1024, 2048, 4096};
 
@@ -62,6 +63,7 @@ struct Pinned {
     cublasLtMatmulDesc_t op = nullptr;
     cublasLtMatrixLayout_t a = nullptr;   // W: K x N
     cublasLtMatmulAlgo_t algo{};
+    bool warned = false;              // a width rejected the pinned algorithm and took cublasGemmEx: said once
     std::map<int64_t, std::pair<cublasLtMatrixLayout_t, cublasLtMatrixLayout_t>> bc;   // T -> (X, Y)
 };
 
@@ -148,6 +150,17 @@ std::pair<cublasLtMatrixLayout_t, cublasLtMatrixLayout_t> pinned_layouts(Pinned&
         return {nullptr, nullptr};
     }
     return p.bc.emplace(T, std::make_pair(b, c)).first->second;
+}
+
+// The pinned algorithm was valid at every probed width but not at this one: cublasGemmEx runs the chunk, so its bits can
+// differ from a pinned width's.  Warn once per shape instead of leaving the mixed case silent.
+void warn_width_fallback(Pinned& p, int64_t T, int64_t N, int64_t K) {
+    std::lock_guard<std::mutex> lk(g_pin_mu);
+    if (p.warned) return;
+    p.warned = true;
+    basalt::log::warn("basalt", "prefill gemm: the pinned algorithm is not valid at a %lld-row chunk of a %lld x %lld "
+                                "product: that width takes cublasGemmEx, so its bits may differ from a pinned width's",
+                     (long long) T, (long long) N, (long long) K);
 }
 
 }  // namespace
@@ -268,6 +281,7 @@ void Gemm::product(int type, const uint16_t* X, const uint16_t* W, float* Y, int
                    "cublasLtMatmul");
                 return;
             }
+            warn_width_fallback(p, T, N, K);
         }
     }
     // Column-major view: Y^T[N, T] = W[N, K] (stored K x N col-major, transposed) . X^T[K, T].
