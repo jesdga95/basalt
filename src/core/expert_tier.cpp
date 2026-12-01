@@ -1335,6 +1335,7 @@ int ExpertTier::fetch(int layer, Lookup& lk, const Use* use) {
     if (started) {
         cudaEventRecord(fetch_ev_, fetch_stream_);
         (void) cudaStreamQuery(fetch_stream_);   // submit the copies now: the driver can hold queued work until a query
+        cudaStreamWaitEvent(copy_stream_, fetch_ev_, 0);   // keep background promotions behind this layer's critical-path fetch
     }
     if (started > 0 || far_started > 0) {
         fetch_main_ = started > 0;

@@ -3590,9 +3590,10 @@ private:
         pd.tl = tl;
         pd.tier = tier_.get();   // the joiner reads these two as they are here, not as a later set_card leaves them
         pd.stream = stream_;
-        // Submit pending promotions before arming the peer's wait kernel, so a
-        // peer copy is not submitted behind a GPU wait for this layer's plan.
-        tier_->pump(tl, 2 + G);
+        // Drain and land this layer's own pending promotions before arming the peer's wait kernel and looking up the
+        // router's ids; background promotion pieces for other layers are pumped behind mark_gap() after the sum so
+        // copy_stream_ uses the inter-layer attention/head gap instead of contending with this layer's fetch_stream_.
+        tier_->pump(tl, 0);
         // the second card's share goes out while the head runs: its kernels wait on the card for the plan
         core::PeerExperts* peer = tier_->peer_for(tl);
         if (peer) {
@@ -3695,7 +3696,10 @@ private:
         if (pd.word) wait_word_mark(d_words_ + 1, pd.word, ra_mark_, st);
         const float* const* rows = (const float* const*) ((uint8_t*) ex_plan_ + offsetof(WindowPut, rows));
         weighted_sum_window(rows, rw_ + (size_t) g0 * K, G, K, L, lat_out_ + (size_t) g0 * L, st);
-        if (pd.cpu && !pd.reading) tier_->mark_gap(st);   // the promotions' copies start behind the sum
+        if (!pd.reading) {
+            tier_->mark_gap(st);   // the promotions' copies start behind the sum, using the next layer's attention/head gap
+            tier_->pump(-1, 2 + G);
+        }
         // the rows land and the word is written on the joiner thread, while this thread queues the next layer's work: the
         // card goes on as soon as the CPU's and the second card's rows are in, not once the next launches are out
         if (use_joiner_ && pd.word && !pd.reading) {

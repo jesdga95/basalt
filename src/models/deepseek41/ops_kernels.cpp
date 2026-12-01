@@ -755,7 +755,7 @@ public:
             if (!peer->arm(limited, h_x_, T, K, core::policy::peer_groups(T), err)) return false;
             armed.peer = peer;
         }
-        tier_->pump(tl, 2 + T);   // what this layer's head leaves the bus of the promotions queued before it
+        tier_->pump(tl, 0);   // retire finished promotions before lookup; new copies start behind the layer's sum
         await_ids(st, T * K);
         int32_t uniq[kLookupK];
         int nu = 0;
@@ -861,7 +861,8 @@ public:
         if (cpu || reading) tier_->promote(tl, lk);
         if (peer && !peer->finish(nullptr, err)) return false;
         jw.raise();
-        tier_->mark_gap(st);   // the promotions' copies start behind the sum
+        tier_->mark_gap(st);   // the promotions' copies start behind the sum, overlapping the next layer's attention/head
+        tier_->pump(-1, 2 + T);
         for (int r = 0; r < T * K; ++r) h_ids_[r] = kIdPending;
         ids_read_ = false;
         return true;
@@ -912,7 +913,7 @@ public:
             if (!peer->arm(limited, h_x_, 1, K, core::policy::peer_groups(1), err)) return false;
             armed.peer = peer;
         }
-        tier_->pump(tl, 3);
+        tier_->pump(tl, 0);
         if (shared_out) await_ids(st, K);
         else cudaStreamSynchronize(st);
         core::ExpertTier::Lookup lk;
@@ -1022,6 +1023,7 @@ public:
         if (peer && !peer->finish(nullptr, err)) return false;
         jw.raise();
         tier_->mark_gap(st);
+        tier_->pump(-1, 3);
         for (int k = 0; k < K; ++k) h_ids_[k] = kIdPending;
         ids_read_ = false;
         return true;
