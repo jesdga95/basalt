@@ -2353,8 +2353,8 @@ class Service:
         finally:
             if emb:
                 Path(emb).unlink(missing_ok=True)
-        if stops is not None and stops.hit is not None and stops.held:
-            yield "piece", stops.flush()
+        if stops is not None and stops.hit is None and stops.held:
+            yield "piece", stops.flush()                # the held tail was not a stop string
         done = {"finish": finish, "completion_tokens": n, "reused": (timings or {}).get("cache_n", 0),
                 "timings": timings, "prompt_tokens": len(ids)}
         if stops is not None and stops.hit is not None:
