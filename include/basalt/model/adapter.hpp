@@ -187,6 +187,29 @@ public:
             if (Result r = sessions[i]->decode_window(reqs[i]); !r.ok()) return r;
         return {};
     }
+    /// True when this session's decode_batch can overlap two disjoint microbatches across a 2-card layer split:
+    /// decode_batch_stage0 runs on card 0 (main thread) while decode_batch_stage1 of an earlier microbatch runs
+    /// concurrently on card 1 (worker thread). Default false: standard serial decode_batch.
+    virtual bool split_pipeline_capable() const { return false; }
+    /// True when the drafter lives on card 1 (head card) rather than card 0,
+    /// so draft_batch runs while card 1 is idle before launching the next microbatch's stage 1.
+    virtual bool split_pipeline_draft_on_stage1() const { return false; }
+    /// Stage 0 of a 2-card split-pipelined batch (card 0: reserve, stage, layers [0, cut), hand-off out) over n >= 1
+    /// distinct sessions of this model (this one first).
+    virtual Result decode_batch_stage0(ModelSession* const* sessions, const DecodeRequest* reqs, int n) {
+        (void) sessions; (void) reqs; (void) n;
+        return {Status::NotImplemented, "split pipeline not supported"};
+    }
+    /// Stage 1 of a 2-card split-pipelined batch (card 1: hand-off in, layers [cut, L), head, take, draw, sync) for
+    /// the group that just finished decode_batch_stage0. May run on a dedicated worker thread concurrently with
+    /// decode_batch_stage0 or card-0 drafting of a disjoint microbatch.
+    virtual Result decode_batch_stage1(ModelSession* const* sessions, const DecodeRequest* reqs, int n) {
+        (void) sessions; (void) reqs; (void) n;
+        return {Status::NotImplemented, "split pipeline not supported"};
+    }
+    /// Marks whether another microbatch's card-1 stage 1 is concurrently in flight, so card-0 drafting skips
+    /// card-1 work that stage 1 owns.
+    virtual void set_split_pipeline_overlap(bool) {}
     /// After the batch rounds' last decode_batch over sessions[0..n) (this one first; a lone decode_window, n = 1) and before
     /// any of them drafts: the rows each window keeps (its accepted drafts and the pick after them, fewer where its request
     /// ended). A model that settles a window's state at once (a verifier that rolls the rejected rows back) does it here;

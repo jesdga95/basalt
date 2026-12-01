@@ -84,17 +84,8 @@ public:
     Runtime(basalt::program::CommonOptions& options, basalt::core::ModelFile& file, std::string& error, const int64_t& vocab,
             std::optional<basalt::program::grammar::PackVocab>& vocab_tables)
         : o(options), model_file(file), err(error), n_vocab(vocab), grammar_vocab(vocab_tables) {}
-    // the stdin reader thread uses this object's state: it ends before the object does
-    virtual ~Runtime() {
-        reader_stop_.store(true);
-        if (reader_.joinable()) reader_.join();
-        // a save still in flight lands before the chains it writes into are freed (members go in reverse order: `bs`
-        // before the deferrals); solo_out is nulled, its request is gone; skipped when the GPU never confirmed its work
-        if (!basalt::core::gpu_left_running().load()) {
-            solo_out = nullptr;
-            ckd_finish();
-        }
-    }
+    // the stdin reader thread and split-pipeline worker use this object's state: they end before the object does
+    virtual ~Runtime();
     int execute();
     Flow dispatch();
     int run_requests();
@@ -376,6 +367,17 @@ public:
     /// One window of every ready active slot: the windows share batch_rows() rows, each group runs as one batch
     /// (decode_batch) or a lone window (decode_window), then every slot takes its tokens and drafts its next window.
     bool batch_round();
+    /// True while active slot `b` is currently executing card-1 stage 1 in the split-pipeline worker thread.
+    bool pipeline_slot_inflight(int b) const;
+    /// Completes any in-flight card-1 stage-1 microbatch (accept, kept, draft, emit) before control boundaries.
+    bool drain_split_pipeline();
+    /// Drains and joins the background split-pipeline worker thread (shutdown / teardown).
+    void stop_split_pipeline();
+    struct SplitPipe;
+    struct SplitPipeDeleter {
+        void operator()(SplitPipe* p) const;
+    };
+    std::unique_ptr<SplitPipe, SplitPipeDeleter> split_pipe_{};
     /// The batch windows' draft policy, which the runtime sets up, and each slot's sampling (slot_set_sampling).
     std::optional<basalt::spec::DraftPolicy> bpolicy{};
     std::vector<basalt::kernels::SamplerParams> slot_sampling{};
