@@ -43,9 +43,11 @@ Both decode paths treat a transformed block of 128 inputs with `amax < 2^-100` a
 ## N-gram table
 
 A checkpoint's `ngram_embedding.safetensors` holds the table as EXL3 ring rows: an fp16 scale and 160 steps of K bits
-(K = 1 to 8, `2 + 20K` bytes), type `180 + K`, and one fp16 bias per hash head (`per_layer_token_embd.head_bias`). The
-converter copies the rows byte for byte after checking the file's byte ranges, its row count and its hash constants
-against the base pack; `meta.exl3.n_gram_table` records which table the pack has, and the conversion prints it.
+(K = 1 to 8, `2 + 20K` bytes), type `180 + K`, and a vector of 160 fp16 biases per hash head, 16 heads
+(`per_layer_token_embd.head_bias`). The converter copies the rows byte for byte after checking the file's byte ranges, its
+row count and its hash constants against the base pack; the table may end in padding rows past the last head's
+vocabulary, which take the last head's bias and which no hash reaches. `meta.exl3.n_gram_table` records which table the
+pack has, and the conversion prints it.
 
 The CPU decodes a row as the mul1 codebook value at the step's state, times the scale, plus the head's bias, in fp32.
 Rows are read like any other table type.
@@ -56,14 +58,17 @@ The EXL3 packs below were converted with the NVFP4-DQ8 pack as base and use its 
 
 ### N-gram table rows
 
-Checkpoint's EXL3 rows against the base pack's Q8_0 table, same experts, wikitext KLD gate as above.
+The 3.68 bpw pack with the base pack's Q8_0 table (Qwen3.8-FN-EXL3-3.68) against the same pack with the checkpoint's
+EXL3R_8 table (Qwen3.8-FN-EXL3-3.68-ng8). Speed is `basalt-bench -t conv,struct,prose -p 16384 --seed 1` at a 396 W power
+limit on an RTX 5080, one build and session, two alternating rounds (first / second).
 
-| Pack | Mean KLD | Top-1 agreement | PPL | Table size |
-|---|---:|---:|---:|---:|
-| EXL3 3.18 bpw, base's Q8_0 table | 0.09678 | 90.00% | 3.3464 | TODO(measure) |
-| EXL3 3.18 bpw, checkpoint's table | TODO(measure) | TODO(measure) | TODO(measure) | TODO(measure) |
+| Table | Table size (B) | Mean KLD | Top-1 agreement | PPL | 16K prompt (tok/s) | conv (tok/s) | struct (tok/s) | prose (tok/s) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Base's Q8_0 | 54,400,261,120 | TODO(measure) | TODO(measure) | TODO(measure) | 2,971 / 2,977 | 69 / 70 | 106 / 108 | 75 / 74 |
+| Checkpoint's EXL3R_8 | 51,840,248,832 | TODO(measure) | TODO(measure) | TODO(measure) | 2,948 / 2,951 | 73 / 72 | 108 / 108 | 73 / 73 |
 
-Row decode per token (16 rows): TODO(measure) µs. `exl3_ngram_parity`: TODO(measure).
+Row decode per token (16 rows): TODO(measure) µs. `exl3_ngram_parity` (bit-identical to its oracle at K = 1 to 8, and to
+`tools/convert/exl3.py`'s checksums): passes.
 
 ### Quality against BF16
 
