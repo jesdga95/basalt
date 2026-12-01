@@ -111,6 +111,7 @@ struct Bufs {
     int32_t *icells = nullptr, *meta_d = nullptr, *meta_h = nullptr, *ids = nullptr, *pair_map = nullptr, *pair_ident = nullptr,
             *mmq_ident = nullptr;
     void* mmq_xq = nullptr;
+    void* xq_tok = nullptr;
     void release() {
         for (void* p : dev) cudaFree(p);
         for (void* p : host) cudaFreeHost(p);
@@ -132,6 +133,7 @@ struct Scratch {
     struct Staged {
         uint8_t* blobs = nullptr;
         int32_t *tok = nullptr, *bounds = nullptr;
+        const void **w_gu = nullptr, **w_dn = nullptr;
     } stage[2];
     const float** rowptr_d = nullptr;
     const float** h_rowptr = nullptr;
@@ -166,6 +168,7 @@ public:
         for (int c = 0; c < (split_ ? 2 : 1); ++c) {   // the card-bound products, each on its own card: the chunk buffers
             set_card(c);                              // and ring, the slot state and graphs, the streams and events
             if (copy_) cudaStreamSynchronize(copy_);
+            if (ids_st_) cudaStreamSynchronize(ids_st_);
             if (stream_) cudaStreamSynchronize(stream_);
             if (ra_st_) cudaStreamSynchronize(ra_st_);
             ring_close();
@@ -176,9 +179,14 @@ public:
                 if (b.copied) cudaEventDestroy(b.copied);
                 if (b.done) cudaEventDestroy(b.done);
             }
+            if (ids_ready_) cudaEventDestroy(ids_ready_);
+            if (ids_done_) cudaEventDestroy(ids_done_);
+            if (stage_ev_[0]) cudaEventDestroy(stage_ev_[0]);
+            if (stage_ev_[1]) cudaEventDestroy(stage_ev_[1]);
             if (eng_ev_) cudaEventDestroy(eng_ev_);
             if (ev_) cudaEventDestroy(ev_);
             if (ra_ev_) cudaEventDestroy(ra_ev_);
+            if (ids_st_) cudaStreamDestroy(ids_st_);
             if (copy_) cudaStreamDestroy(copy_);
             if (ra_st_) cudaStreamDestroy(ra_st_);
             if (stream_) cudaStreamDestroy(stream_);
@@ -192,6 +200,7 @@ public:
         if (d_hist_) cudaFree(d_hist_);   // the sampler's buffers: card 1's while split (the head card is current at use)
         if (split_ && cs_[1].d_hist) cudaFree(cs_[1].d_hist);
         for (void* p : pinned_) cudaFreeHost(p);
+        if (h_ids_prompt_) cudaFreeHost(h_ids_prompt_);
         for (int i = 0; i < 2; ++i) {
             if (hand_.out_ev[i]) {
                 const core::OnDevice on0(m_.card_device(0));
@@ -366,6 +375,8 @@ public:
             if (ok) cudaMemset(b.blobs + stride * kStageExperts, 0, expert_past());
             b.tok = (int32_t*) alloc((size_t) kLaunchRows * 4, ok);
             b.bounds = (int32_t*) alloc((kStageExperts + 1) * 4, ok);
+            b.w_gu = (const void**) alloc((size_t) kStageExperts * sizeof(void*), ok);
+            b.w_dn = (const void**) alloc((size_t) kStageExperts * sizeof(void*), ok);
         }
         sc.xq1 = alloc(mmq::q8_bytes(kLaunchRows, g_.n_latent), ok);
         sc.xq2 = alloc(mmq::q8_bytes(kLaunchRows, g_.n_ff_exp), ok);
@@ -403,6 +414,8 @@ public:
             stage_[i].blobs = sc.stage[i].blobs;
             stage_[i].tok = sc.stage[i].tok;
             stage_[i].bounds = sc.stage[i].bounds;
+            stage_[i].w_gu = sc.stage[i].w_gu;
+            stage_[i].w_dn = sc.stage[i].w_dn;
         }
         xq1_ = sc.xq1; xq2_ = sc.xq2; heads_ids_ = sc.heads_ids; heads_bounds_ = sc.heads_bounds; rowptr_d_ = sc.rowptr_d;
         h_rowptr_ = sc.h_rowptr; bounds_tab_ = sc.bounds_tab; h_plan_ = (WindowPlan*) sc.h_plan;
@@ -504,8 +517,12 @@ public:
         }
         b.h_e = map_pin((int64_t) R * E, b.d_e);
         b.h_evalid = map_pin(R, b.d_evalid);
+        const size_t xq_tok_bytes = (R > kMaxWindow && basalt::prefill::mmq::built())
+                                        ? basalt::prefill::mmq::q8_bytes(R, g_.n_latent)
+                                        : 0;
         if (count) {
             f((int64_t) (std::max(basalt::prefill::mmq::q8_bytes(A, 16384), basalt::prefill::mmq::q8_bytes((int64_t) A * max_heads_, std::max(g_.kv_lora, g_.qk_dim))) + 3) / 4);
+            if (xq_tok_bytes > 0) f((int64_t) (xq_tok_bytes + 3) / 4);
             b = Bufs();
             return true;
         }
@@ -515,6 +532,14 @@ public:
             else {
                 b.dev.push_back(q);
                 b.mmq_xq = q;
+            }
+        }
+        if (ok && xq_tok_bytes > 0) {
+            void* q = nullptr;
+            if (cudaMalloc(&q, xq_tok_bytes) != cudaSuccess) ok = false;
+            else {
+                b.dev.push_back(q);
+                b.xq_tok = q;
             }
         }
         if (!ok) {
@@ -543,6 +568,7 @@ public:
         icells_ = b.icells; meta_d_ = b.meta_d; meta_h_ = b.meta_h; gu_ = b.gu; h_ = b.h; rlog_ = b.rlog; rw_ = b.rw; ids_ = b.ids;
         xlat_ = b.xlat; lat_out_ = b.lat_out; moe_out_ = b.moe_out; sh_ = b.sh; erows_ = b.erows; ekv_ = b.ekv; evalid_ = b.evalid; eraw_ = b.eraw;
         pair_rows_ = b.pair_rows; pair_map_ = b.pair_map; pair_ident_ = b.pair_ident; mmq_ident_ = b.mmq_ident; mmq_xq_ = b.mmq_xq;
+        xq_tok_ = b.xq_tok;
         h_eraw_ = b.h_eraw; h_e_ = b.h_e; h_evalid_ = b.h_evalid;
         d_eraw_ = b.d_eraw; d_e_ = b.d_e; d_evalid_ = b.d_evalid;
     }
@@ -1771,10 +1797,12 @@ private:
         }
         size_t off = 0;
         while (off < n) {
-            const size_t take = std::min(kStageInts, n - off);
-            if (stage_at_ + take > kStageInts) {   // full: wait until the kernels queued so far have read their rows
+            const size_t base = stage_lim_ - (kStageInts / 2);
+            const size_t cap = kStageInts / 2;
+            const size_t take = std::min(cap, n - off);
+            if (stage_at_ + take > stage_lim_) {   // full: wait until the kernels queued so far have read their rows
                 cudaStreamSynchronize(stream_);
-                stage_at_ = 0;
+                stage_at_ = base;
             }
             std::memcpy(stage_h_ + stage_at_, src + off, take * 4);
             bk::copy_i32x3_from_mapped(dst + off, stage_d_ + stage_at_, (int64_t) take, nullptr, nullptr, 0, nullptr, nullptr, 0, stream_);
@@ -2637,7 +2665,8 @@ private:
         }
         if (s.jobs.empty()) return true;
         used.erase(std::remove_if(used.begin(), used.end(), [&](int e) { return takes[(size_t) e] != 0; }), used.end());
-        if (basalt::core::device_copy(cpu_x_, xlat_, (size_t) R * L * 4, cudaMemcpyDeviceToHost) != cudaSuccess) {
+        if (cudaMemcpyAsync(cpu_x_, xlat_, (size_t) R * L * 4, cudaMemcpyDeviceToHost, stream_) != cudaSuccess ||
+            cudaStreamSynchronize(stream_) != cudaSuccess) {
             err = "reading the chunk's latent rows for the CPU failed";
             return false;
         }
@@ -3156,6 +3185,30 @@ private:
             bk::router_bf16(xn_, (const uint16_t*) gate->ptr, F(l, "exp_probs_b.bias"), R, ra, rlog_, ids_, rw_, stream_);
         else
             bk::router(xn_, (const float*) gate->ptr, F(l, "exp_probs_b.bias"), R, ra, rlog_, ids_, rw_, stream_);
+        ids_overlapped_ = false;
+        if (prompt) {
+            const size_t n_pairs = (size_t) R * K;
+            bool ok = true;
+            if (!ids_st_ && cudaStreamCreateWithFlags(&ids_st_, cudaStreamNonBlocking) != cudaSuccess) ok = false;
+            if (ok && !ids_ready_ && cudaEventCreateWithFlags(&ids_ready_, cudaEventDisableTiming) != cudaSuccess) ok = false;
+            if (ok && !ids_done_ && cudaEventCreateWithFlags(&ids_done_, cudaEventDisableTiming) != cudaSuccess) ok = false;
+            if (ok && h_ids_prompt_cap_ < n_pairs) {
+                if (h_ids_prompt_) cudaFreeHost(h_ids_prompt_);
+                h_ids_prompt_ = nullptr;
+                h_ids_prompt_cap_ = 0;
+                if (cudaMallocHost((void**) &h_ids_prompt_, n_pairs * 4) == cudaSuccess) h_ids_prompt_cap_ = n_pairs;
+                else ok = false;
+            }
+            if (ok &&
+                cudaEventRecord(ids_ready_, stream_) == cudaSuccess &&
+                cudaStreamWaitEvent(ids_st_, ids_ready_, 0) == cudaSuccess &&
+                cudaMemcpyAsync(h_ids_prompt_, ids_, n_pairs * 4, cudaMemcpyDeviceToHost, ids_st_) == cudaSuccess &&
+                cudaEventRecord(ids_done_, ids_st_) == cudaSuccess) {
+                ids_overlapped_ = true;
+            } else {
+                cudaGetLastError();
+            }
+        }
         if (lossy && lossy_->route_tail_skip() > 0)   // each group of rows the tier places together
             for (int g0 = 0; g0 < R; g0 += kMaxWindow)
                 bk::route_tail_skip(ids_ + (size_t) g0 * K, rw_ + (size_t) g0 * K, ra.held, std::min(kMaxWindow, R - g0) * K, K,
@@ -3344,17 +3397,36 @@ private:
         if (loaded_.insert({el.d_type + 100 * card_, L}).second) mmq::load(el.d_type, L);
         cudaStream_t st = stream_;
         const size_t n_pairs = (size_t) R * K;
-        hid_.resize(n_pairs);
+        const bool can_fuse = g_.clamp_exp[(size_t) l] > 0.0f && (F % 4) == 0;
+        // Enable zero-copy VRAM w_ptrs on the staged (unringed) path where skipping D2D copies of resident experts
+        // wins cleanly (+3-6% on 1K-4K turns); keep the ringed path contiguous strided (p.w) so it stays on fast
+        // global LDG.E without depending on upstream #1100 (__isGlobal in mmq.cuh).
+        const bool staged_zc = mmq::read_past_bytes(el.gu_type, L) == 0 &&
+                               mmq::read_past_bytes(el.d_type, F) == 0 &&
+                               (el.gu_type != kTypeNvfp4 || can_fuse);
+        // Quantize all R latent rows once per layer on st while the router ids finish landing on ids_st_.
+        if (xq_tok_) mmq::quantize(xlat_, nullptr, xq_tok_, el.gu_type, L, L, R, st);
         const double t0 = now_ms();
-        cudaStreamSynchronize(st);
-        stage_at_ = 0;   // the stream has drained: what was staged is read
-        basalt::core::device_copy(hid_.data(), ids_, n_pairs * 4, cudaMemcpyDeviceToHost);
+        const int32_t* hids = nullptr;
+        if (ids_overlapped_) {
+            ids_overlapped_ = false;
+            cudaEventSynchronize(ids_done_);
+            hids = h_ids_prompt_;
+        } else {
+            hid_.resize(n_pairs);
+            cudaStreamSynchronize(st);
+            stage_at_ = 0;   // the stream has drained: what was staged is read
+            stage_lim_ = kStageInts / 2;
+            stage_half_ = 0;
+            basalt::core::device_copy(hid_.data(), ids_, n_pairs * 4, cudaMemcpyDeviceToHost);
+            hids = hid_.data();
+        }
         const double t1 = now_ms();
         t_pre_ms_ += t1 - t0;
         const int NE = g_.n_expert;
         by_off_.assign((size_t) NE + 1, 0);
         for (size_t p = 0; p < n_pairs; ++p) {
-            const int32_t e = hid_[p];
+            const int32_t e = hids[p];
             if (e < 0 || e >= NE) {
                 err = "the router returned expert " + std::to_string(e);
                 return false;
@@ -3364,7 +3436,7 @@ private:
         for (int e = 0; e < NE; ++e) by_off_[(size_t) e + 1] += by_off_[(size_t) e];
         by_cur_ = by_off_;
         by_pairs_.resize(n_pairs);
-        for (size_t p = 0; p < n_pairs; ++p) by_pairs_[(size_t) by_cur_[(size_t) hid_[p]]++] = (int32_t) p;
+        for (size_t p = 0; p < n_pairs; ++p) by_pairs_[(size_t) by_cur_[(size_t) hids[p]]++] = (int32_t) p;
         auto by_count = [&](int e) -> int64_t { return (int64_t) (by_off_[(size_t) e + 1] - by_off_[(size_t) e]); };
         bool ringed = ring_ && R >= kRingRows && tier_ && ring_ready(tl, R);
         // the second card's experts: in a ringed chunk the ones planned with the ring copy (their staging may have started), else
@@ -3441,13 +3513,20 @@ private:
             n_peer_rows_ += end - at;
         }
         if (ringed && tl + 1 < tier_n_c_ && ring_layer_[(tl + 1) & 1] == tl + 1) stage_away(tl + 1);
-        auto launch = [&](Stage& B, const uint8_t* blobs, int nb, int64_t rows, int64_t max_rows, const std::vector<int32_t>& tok,
-                          const std::vector<int32_t>& bounds) {
+        auto launch = [&](Stage& B, const uint8_t* blobs, const void* const* h_w_gu, const void* const* h_w_dn, int nb,
+                          int64_t rows, int64_t max_rows, const std::vector<int32_t>& tok, const std::vector<int32_t>& bounds) {
             put_i32(B.tok, tok.data(), tok.size());
             put_i32(B.bounds, bounds.data(), bounds.size());
-            mmq::quantize(xlat_, B.tok, xq1_, el.gu_type, L, L, rows, st);
+            const bool use_ptrs = h_w_gu != nullptr;
+            if (use_ptrs) {
+                put_words(h_w_gu, B.w_gu, nb * (int) (sizeof(void*) / 4), st);
+                put_words(h_w_dn, B.w_dn, nb * (int) (sizeof(void*) / 4), st);
+            }
+            if (xq_tok_) mmq::gather_q8(xq_tok_, R, B.tok, xq1_, rows, L, st);
+            else mmq::quantize(xlat_, B.tok, xq1_, el.gu_type, L, L, rows, st);
             mmq::Product p;
-            p.w = blobs;
+            p.w = use_ptrs ? nullptr : blobs;
+            p.w_ptrs = use_ptrs ? B.w_gu : nullptr;
             p.type = el.gu_type;
             p.w_rows = 2 * (int64_t) F;
             p.w_cols = L;
@@ -3461,13 +3540,28 @@ private:
             p.dst = gu_;
             p.ld_dst = p.w_rows;
             mmq_->run(p, st);
-            // an NVFP4 blob's per-expert scales (its last 16 bytes), which the MMQ products leave out
-            ExpertTails tails;
-            if (el.gu_type == kTypeNvfp4) tails = ExpertTails{blobs, stride_, (size_t) el.blob_bytes - 16, B.bounds, nb};
-            swiglu_split_clamped(gu_, h_, rows, F, g_.clamp_exp[(size_t) l], st, el.gu_type == kTypeNvfp4 ? &tails : nullptr);
-            mmq::quantize(h_, nullptr, xq2_, el.d_type, F, F, rows, st);
+            if (can_fuse) {
+                mmq::ClampedTails ct;
+                if (el.gu_type == kTypeNvfp4) {
+                    ct.ptrs = use_ptrs ? reinterpret_cast<const uint8_t* const*>(B.w_gu) : nullptr;
+                    ct.blobs = use_ptrs ? nullptr : blobs;
+                    ct.stride = stride_;
+                    ct.tail_off = (size_t) el.blob_bytes - 16;
+                    ct.bounds = B.bounds;
+                    ct.n = nb;
+                }
+                mmq::swiglu_clamped_quantize(gu_, nullptr, xq2_, el.d_type, rows, F, g_.clamp_exp[(size_t) l], st,
+                                             el.gu_type == kTypeNvfp4 ? &ct : nullptr);
+            } else {
+                // an NVFP4 blob's per-expert scales (its last 16 bytes), which the MMQ products leave out
+                ExpertTails tails;
+                if (el.gu_type == kTypeNvfp4) tails = ExpertTails{blobs, stride_, (size_t) el.blob_bytes - 16, B.bounds, nb};
+                swiglu_split_clamped(gu_, h_, rows, F, g_.clamp_exp[(size_t) l], st, el.gu_type == kTypeNvfp4 ? &tails : nullptr);
+                mmq::quantize(h_, nullptr, xq2_, el.d_type, F, F, rows, st);
+            }
             mmq::Product d;
-            d.w = blobs + lay.down_off;
+            d.w = use_ptrs ? nullptr : (blobs + lay.down_off);
+            d.w_ptrs = use_ptrs ? B.w_dn : nullptr;
             d.type = el.d_type;
             d.w_rows = L;
             d.w_cols = F;
@@ -3524,13 +3618,15 @@ private:
                     }
                     bounds_buf_.push_back((int32_t) tok_buf_.size());
                 }
-                launch(stage_[launch_++ & 1], base + (size_t) p0 * stride_, nb, rows, max_rows, tok_buf_, bounds_buf_);
+                launch(stage_[launch_++ & 1], base + (size_t) p0 * stride_, nullptr, nullptr, nb, rows, max_rows, tok_buf_, bounds_buf_);
                 b0 = b1;
             }
             cudaEventRecord(ring_done_[slot], st);
             used = std::move(rest);
         }
         if (!used.empty() && ring_) ring_wait_idle();   // ensure the ring worker is not touching copy_ concurrently
+        const void* h_w_gu[kStageExperts];
+        const void* h_w_dn[kStageExperts];
         for (size_t b0 = 0; b0 < used.size();) {
             int nb = 0;
             int64_t rows = 0, max_rows = 0;
@@ -3544,26 +3640,41 @@ private:
             Stage& B = stage_[launch_++ & 1];
             cudaStreamWaitEvent(copy_, B.done, 0);   // the device buffers of the launch before last are free
             std::vector<std::pair<int, uint8_t*>> file;   // only the pack holds them
+            bool any_copy = false, any_zc = false;
             for (int q = 0; q < nb; ++q) {
                 const int e = used[b0 + (size_t) q];
                 uint8_t* dst = B.blobs + stride_ * (size_t) q;
                 const core::ExpertTier::Source src = tier_->locate(tl, e);
+                if (staged_zc && src.dev) {
+                    const uint8_t* dp = (const uint8_t*) src.dev;
+                    h_w_gu[q] = dp;
+                    h_w_dn[q] = dp + lay.down_off;
+                    ++n_stage_dev_;
+                    any_zc = true;
+                    continue;
+                }
                 if (src.dev) {
                     cudaMemcpyAsync(dst, src.dev, el.blob_bytes, cudaMemcpyDeviceToDevice, copy_);
                     ++n_stage_dev_;
+                    any_copy = true;
                 } else if (src.pinned) {
                     cudaMemcpyAsync(dst, src.pinned, el.blob_bytes, cudaMemcpyHostToDevice, copy_);
                     ++n_stage_bus_;
+                    any_copy = true;
                 } else if (src.peer) {
                     ++n_stage_peer_;
                     core::PeerExperts* pe = tier_->peer_for(tl);
                     cudaMemcpyPeerAsync(dst, m_.device(), src.peer, pe->device(), el.blob_bytes, copy_);
+                    any_copy = true;
                 } else {
                     file.emplace_back(e, dst);
+                    any_copy = true;
                 }
+                h_w_gu[q] = dst;
+                h_w_dn[q] = dst + lay.down_off;
             }
             if (!file.empty() && !copy_from_file(tl, file, copy_, err)) return false;
-            cudaEventRecord(B.copied, copy_);
+            if (any_copy) cudaEventRecord(B.copied, copy_);
             tok_buf_.clear();
             bounds_buf_.clear();
             bounds_buf_.push_back(0);
@@ -3577,8 +3688,8 @@ private:
                 }
                 bounds_buf_.push_back((int32_t) tok_buf_.size());
             }
-            cudaStreamWaitEvent(st, B.copied, 0);
-            launch(B, B.blobs, nb, rows, max_rows, tok_buf_, bounds_buf_);
+            if (any_copy) cudaStreamWaitEvent(st, B.copied, 0);
+            launch(B, B.blobs, any_zc ? h_w_gu : nullptr, any_zc ? h_w_dn : nullptr, nb, rows, max_rows, tok_buf_, bounds_buf_);
             b0 += (size_t) nb;
         }
         const double t3 = now_ms();
@@ -3599,6 +3710,15 @@ private:
         // so no stream sync is needed here — moe_tail and layer l+1 can queue immediately onto st.
         put_i32(pair_map_, map_h_.data(), n_pairs);
         weighted_sum_tokens(pair_rows_, pair_map_, rw_, R, K, L, lat_out_, st);
+        // Flip between the two halves of mapped stage_h_ across layers so put_i32 never wraps and stalls mid-MoE
+        // when overlapped router D2H skips the per-layer cudaStreamSynchronize.
+        if (stage_ev_[stage_half_] || cudaEventCreateWithFlags(&stage_ev_[stage_half_], cudaEventDisableTiming) == cudaSuccess) {
+            cudaEventRecord(stage_ev_[stage_half_], st);
+            stage_half_ ^= 1;
+            if (stage_ev_[stage_half_]) cudaEventSynchronize(stage_ev_[stage_half_]);
+            stage_at_ = stage_half_ * (kStageInts / 2);
+            stage_lim_ = (stage_half_ + 1) * (kStageInts / 2);
+        }
         t_moe_ms_ += now_ms() - t1;
         return true;
     }
@@ -4536,7 +4656,9 @@ private:
     int cells_stride_ = 0, rows_ = 0, arows_ = 0, steps_ = 0, max_heads_ = 0;
     static constexpr size_t kStageInts = (size_t) 4 << 20;   // the mapped staging of a prompt's small inputs
     int32_t *stage_h_ = nullptr, *stage_d_ = nullptr, *bounds_tab_ = nullptr;
-    size_t stage_at_ = 0;
+    size_t stage_at_ = 0, stage_lim_ = kStageInts / 2;
+    int stage_half_ = 0;
+    cudaEvent_t stage_ev_[2] = {nullptr, nullptr};
     Bufs big_;   // a window's row buffers, and a prompt chunk's while one runs
     float *gu_ = nullptr, *h_ = nullptr, *rlog_ = nullptr, *rw_ = nullptr;
     int32_t* ids_ = nullptr;
@@ -4546,9 +4668,15 @@ private:
     struct Stage {
         uint8_t* blobs = nullptr;
         int32_t *tok = nullptr, *bounds = nullptr;
+        const void **w_gu = nullptr, **w_dn = nullptr;
         cudaEvent_t copied = nullptr, done = nullptr;
     } stage_[2];
     cudaStream_t copy_ = nullptr;
+    cudaStream_t ids_st_ = nullptr;
+    cudaEvent_t ids_ready_ = nullptr, ids_done_ = nullptr;
+    bool ids_overlapped_ = false;
+    int32_t* h_ids_prompt_ = nullptr;
+    size_t h_ids_prompt_cap_ = 0;
     size_t stride_ = 0;
     uint64_t launch_ = 0;
     float* pair_rows_ = nullptr;
@@ -4562,6 +4690,7 @@ private:
     bool big_bufs_ = false;   // the row buffers in use are big_'s (a prompt chunk), not the decode ones
     int tier_lo_c_ = 0, tier_n_c_ = 0;   // the current card's tier span: tl = l - tier_lo_c_, count tier_n_c_
     void *mmq_xq_ = nullptr;
+    void *xq_tok_ = nullptr;
     int32_t *mmq_ident_ = nullptr, *heads_ids_ = nullptr, *heads_bounds_ = nullptr;
     void* xq_n_ = nullptr;   // quant_n
     void *q8_ = nullptr, *ex_xq_ = nullptr, *ex_scr_ = nullptr, *ex_plan_ = nullptr, *ex_plan2_ = nullptr;
@@ -4622,8 +4751,8 @@ private:
     // current, so every launch runs on the device that owns the buffers it reads. Everything else is host state, or
     // per-layer state both cards index by the global layer.
     struct CardState {
-        cudaStream_t stream = nullptr, copy = nullptr, ra_st = nullptr;
-        cudaEvent_t ev = nullptr, eng_ev = nullptr, ra_ev = nullptr;
+        cudaStream_t stream = nullptr, copy = nullptr, ra_st = nullptr, ids_st = nullptr;
+        cudaEvent_t ev = nullptr, eng_ev = nullptr, ra_ev = nullptr, ids_ready = nullptr, ids_done = nullptr;
         std::shared_ptr<Scratch> sc;
         std::shared_ptr<core::ExpertTier> tier;
         Stage stage[2];
@@ -4641,7 +4770,9 @@ private:
         int tier_lo = 0, tier_n = 0;   // the MoE layers this card's tier covers: its tl is the global l - tier_lo
         std::vector<std::vector<uint8_t>> away;   // the ring's away set, per tier layer
         int32_t *stage_h = nullptr, *stage_d = nullptr;   // the mapped staging of this card's prompt inputs
-        size_t stage_at = 0;
+        size_t stage_at = 0, stage_lim = kStageInts / 2;
+        int stage_half = 0;
+        cudaEvent_t stage_ev[2] = {nullptr, nullptr};
         Bufs big;   // this card's chunk buffers (both cards open the same row count, so the chunks run in lockstep)
         // the expert ring: its bytes, its two slots and what they are doing
         uint8_t* ring = nullptr;
@@ -4671,7 +4802,8 @@ private:
     } hand_;
 
     void store_card(CardState& a) {
-        a.stream = stream_; a.copy = copy_; a.ra_st = ra_st_; a.ev = ev_; a.eng_ev = eng_ev_; a.ra_ev = ra_ev_;
+        a.stream = stream_; a.copy = copy_; a.ra_st = ra_st_; a.ids_st = ids_st_;
+        a.ev = ev_; a.eng_ev = eng_ev_; a.ra_ev = ra_ev_; a.ids_ready = ids_ready_; a.ids_done = ids_done_;
         a.ra_mark = ra_mark_; a.rope_dev = rope_dev_;
         a.fin = fin_; a.logits = logits_; a.lp = lp_; a.pick = pick_; a.pick_h = pick_h_;
         a.h_x = h_x_; a.h_rows = h_rows_; a.d_x = d_x_; a.d_rows = d_rows_;
@@ -4679,6 +4811,8 @@ private:
         a.mmq = mmq_; a.lossy = lossy_; a.lent = lent_; a.tier_lo = tier_lo_c_; a.tier_n = tier_n_c_;
         std::swap(a.sc, sc_); std::swap(a.tier, tier_); std::swap(a.away, away_); std::swap(a.big, big_);
         std::swap(a.stage_h, stage_h_); std::swap(a.stage_d, stage_d_); std::swap(a.stage_at, stage_at_);
+        std::swap(a.stage_lim, stage_lim_); std::swap(a.stage_half, stage_half_);
+        std::swap(a.stage_ev[0], stage_ev_[0]); std::swap(a.stage_ev[1], stage_ev_[1]);
         for (int i = 0; i < 2; ++i) {
             std::swap(a.stage[i], stage_[i]);
             std::swap(a.ring_pos[i], ring_pos_[i]);
@@ -4690,7 +4824,8 @@ private:
         std::swap(a.ring, ring_); std::swap(a.ring_cap, ring_cap_);
     }
     void load_card(CardState& b) {
-        stream_ = b.stream; copy_ = b.copy; ra_st_ = b.ra_st; ev_ = b.ev; eng_ev_ = b.eng_ev; ra_ev_ = b.ra_ev;
+        stream_ = b.stream; copy_ = b.copy; ra_st_ = b.ra_st; ids_st_ = b.ids_st;
+        ev_ = b.ev; eng_ev_ = b.eng_ev; ra_ev_ = b.ra_ev; ids_ready_ = b.ids_ready; ids_done_ = b.ids_done;
         ra_mark_ = b.ra_mark; rope_dev_ = b.rope_dev;
         fin_ = b.fin; logits_ = b.logits; lp_ = b.lp; pick_ = b.pick; pick_h_ = b.pick_h;
         h_x_ = b.h_x; h_rows_ = b.h_rows; d_x_ = b.d_x; d_rows_ = b.d_rows;
@@ -4698,6 +4833,8 @@ private:
         mmq_ = b.mmq; lossy_ = b.lossy; lent_ = b.lent; tier_lo_c_ = b.tier_lo; tier_n_c_ = b.tier_n;
         std::swap(b.sc, sc_); std::swap(b.tier, tier_); std::swap(b.away, away_); std::swap(b.big, big_);
         std::swap(b.stage_h, stage_h_); std::swap(b.stage_d, stage_d_); std::swap(b.stage_at, stage_at_);
+        std::swap(b.stage_lim, stage_lim_); std::swap(b.stage_half, stage_half_);
+        std::swap(b.stage_ev[0], stage_ev_[0]); std::swap(b.stage_ev[1], stage_ev_[1]);
         for (int i = 0; i < 2; ++i) {
             std::swap(b.stage[i], stage_[i]);
             std::swap(b.ring_pos[i], ring_pos_[i]);
