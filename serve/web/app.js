@@ -700,15 +700,22 @@ function sbTable(G, H, names) {
   return h + `</div><div class="gpu agg"><div class="gh"><span class="gn">All ${G.length} GPUs</span></div><div class="gch">`
     + sbLoad(series("util"), mean, "Mean load") + sbPower(series("power"), sum("power"), sum("power_limit") || null) + `</div></div>`;
 }
-// a labelled stacked bar: each segment's name and value sit under its start, and show only when the segment is at
-// least as wide as that text (a narrower one keeps its full name and bytes in the tooltip); parts: [label, colour,
-// bytes, tooltip name?] — the abbreviated label is measured, the tooltip carries the whole term
+// a labelled stacked bar: every segment's name and value sit under the bar. Each starts at its slice and is pushed
+// just far enough to never overlap the neighbour's text; when that would leave the row, the row slides back as one
+// unit (a packed tail, at worst a label starting a little left of its slice). parts: [label, colour, bytes, tooltip
+// name?] - the tooltip carries the whole term, so the drawn labels stay short
 function labelledBar(parts, T, px) {
   let at = 0;
-  const segs = parts.map(p => { const w = p[2] / T * 100, c = { ...p, at, w }; at += w; return c; });
-  segs.forEach(c => { c.show = c.w >= (Math.max(c[0].length, 4) * 7 + 10) / px * 100; });
+  const segs = parts.map(p => { const w = p[2] / T * 100, c = { ...p, at, w, need: (Math.max(p[0].length, 4) * 7 + 10) / px * 100 }; c.pos = at; at += w; return c; });
+  for (let i = 1; i < segs.length; ++i) segs[i].pos = Math.max(segs[i].pos, segs[i - 1].pos + segs[i - 1].need + 1);
+  let back = segs.length ? segs[segs.length - 1].pos + segs[segs.length - 1].need - 100 : 0;   // the row left the bar?
+  for (let i = segs.length - 1; i > 0 && back > 0; --i) {                                       // slide it back as
+    segs[i].pos -= back;                                                                        // one unit, pack
+    back = Math.max(0, segs[i - 1].pos + segs[i - 1].need + 1 - segs[i].pos);                  // against the left edge
+  }
+  if (segs.length && back > 0) segs[0].pos = Math.max(0, segs[0].pos - back);
   return `<div class="lbar"><div class="sbar">${segs.map(c => `<i style="width:${c.w.toFixed(2)}%;background:${c[1]}" title="${esc(c[3] || c[0])} ${gib(c[2])} GiB"></i>`).join("")}</div>`
-    + `<div class="lb">${segs.filter(c => c.show).map(c => `<span style="left:${c.at.toFixed(2)}%"><em>${c[0]}</em><b>${gib(c[2])}</b></span>`).join("")}</div></div>`;
+    + `<div class="lb">${segs.map(c => `<span style="left:${c.pos.toFixed(2)}%"><em>${c[0]}</em><b>${gib(c[2])}</b></span>`).join("")}</div></div>`;
 }
 // the expert slots, the KV cache (when the engine says), the card's fixed weights (when it counts them) and the rest
 // in use: the CUDA context and workspaces. Without a weight count the engine's own bytes stay under the "Other" name.
