@@ -80,12 +80,11 @@ uint64_t shared_bytes(const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, int64
     const uint64_t qmax = (uint64_t) g.n_head * std::max(g.hd_swa, g.hd_full);
     const uint64_t rowbuf = R * (4 * E + 3 * qmax + 3 * (uint64_t) n_ff_pad) * 4;
     const uint64_t experts = g.moe() ? R * (uint64_t) g.n_used * (E * 4 + (uint64_t) g.n_ff_exp * 16) + (64ull << 20) : 0;
-    // (a dense pack: the batch window's rows, and a decode window's for a short prompt chunk beside it)
-    const uint64_t attn = attn_scratch_floats((int) R, g.n_head, std::max(g.hd_swa, g.hd_full)) * 4;
+    const uint64_t attn = attn_scratch_floats(kRows, g.n_head, std::max(g.hd_swa, g.hd_full)) * 4;   // (in groups of kRows rows)
     size_t ws_p = 0, ws_t = 0;
     mlp_workspace(g, n_ff_pad, mlp_nvfp4, ws_p, ws_t);
-    const uint64_t side = g.moe() ? 0 : kRows * ((4 * E + 3 * qmax + 3 * (uint64_t) n_ff_pad) * 4 + (uint64_t) g.n_vocab * 4) +
-                                           attn_scratch_floats(kRows, g.n_head, std::max(g.hd_swa, g.hd_full)) * 4 + (ws_p + ws_t) * 4;
+    // a dense pack: a decode window's rows for a short prompt piece read beside the batch windows (no head)
+    const uint64_t side = g.moe() ? 0 : kRows * (4 * E + 3 * qmax + 3 * (uint64_t) n_ff_pad) * 4 + attn + (ws_p + ws_t) * 4;
     return rowbuf + experts + attn + side + (ws_p + ws_t) * 4 + R * (uint64_t) g.n_vocab * 4 + 256 * kMiB +
            PromptPath::bytes(g, n_ff_pad, mlp_nvfp4, context, kv, mxfp8);
 }
@@ -423,7 +422,8 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
     // with the KV pool (a dense pack on one card) a session costs nothing idle: the pool holds one of the whole context
     pooled_ = req.kv_pool && !g.moe();
     pool_spare_ = spare;
-    const uint64_t need = pooled_ ? shared_bytes(g, n_ff_pad_, mlp_nvfp4_, want, kv_, mxfp8_experts_) + spare + kSessionOwn * n_sess +
+    // (slots past the first are made in attach while the card has room for them)
+    const uint64_t need = pooled_ ? shared_bytes(g, n_ff_pad_, mlp_nvfp4_, want, kv_, mxfp8_experts_) + spare + kSessionOwn +
                                         (session_bytes(g, want, kv_) - kSessionFixed)
                                   : session_bytes(g, want, kv_) * n_sess + shared_bytes(g, n_ff_pad_, mlp_nvfp4_, want, kv_, mxfp8_experts_) + spare;
     if (pooled_ && need > free_b)
@@ -474,13 +474,12 @@ model::Result Gemma4Model::attach(const model::LoadRequest& req, std::vector<std
         if (cudaStreamCreateWithPriority(&clear_stream_, cudaStreamNonBlocking, hi) != cudaSuccess)
             return {model::Status::Error, "gemma4: cannot create a stream"};
     }
-    const uint64_t kept = position_bytes() * (uint64_t) std::min<int64_t>(ctx_, 65536);
     for (int i = 0; i < std::max(req.sessions, 1); ++i) {
-        // with the KV pool slots past the first are made while the pool holds one running beside a conversation of 65536
-        // positions (a longer one takes its room from the others)
-        if (i > 0 && pooled_ && pool_room() < least_ + kept) {
-            basalt::log::info("basalt gemma4", "%d slots of %d: the next would leave the KV pool short of a slot running beside one "
-                              "conversation of 65536 positions", i, req.sessions);
+        // with the KV pool a slot costs only its own small buffers idle: slots past the first are made while the pool keeps
+        // one conversation of the whole context (running slots share it; a long conversation preempts the newest)
+        if (i > 0 && pooled_ && pool_room() < least_ + position_bytes() * (uint64_t) ctx_ + kSessionOwn) {
+            basalt::log::info("basalt gemma4", "%d slots of %d: the next would leave the KV pool short of one conversation of the "
+                              "whole context", i, req.sessions);
             break;
         }
         std::string err;

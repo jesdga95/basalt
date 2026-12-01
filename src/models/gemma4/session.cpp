@@ -104,8 +104,8 @@ struct Shared {
         q = f(R * qmax), k = f(R * kmax), v = f(R * kmax), qp = f(R * qmax);
         g_alloc(f, R, F);
         act = a(wg::act_bytes(std::max({E, qmax, F})));
-        attn_scr = f((int64_t) attn_scratch_floats(rows, g.n_head, std::max(g.hd_swa, g.hd_full)));
-        blog = f(R * g.n_vocab);
+        attn_scr = f((int64_t) attn_scratch_floats(kRows, g.n_head, std::max(g.hd_swa, g.hd_full)));   // (attn_rows' groups)
+        blog = main ? f(R * g.n_vocab) : nullptr;   // a batch window's logits (the side scratch reads prompts: no head)
         io = (int32_t*) a(2 * R * 4);
         mlp_workspace(g, F, m.mlp_nvfp4(), ws.partial_floats, ws.tickets_n);
         if (ws.tickets_n) {
@@ -819,6 +819,29 @@ private:
         return s;
     }
 
+    // The attention of `rows` rows in groups of up to kRows (its split scratch holds kRows rows), each group's segments
+    // those of its rows: a row's arithmetic does not depend on the rows beside it.
+    void attn_rows(const Attn& a, int64_t qd, int rows) {
+        for (int r0 = 0; r0 < rows; r0 += kRows) {
+            const int n = std::min(kRows, rows - r0);
+            Attn g = a;
+            g.q = a.q + (size_t) r0 * qd;
+            g.pos = a.pos + r0;
+            g.act = static_cast<uint16_t*>(a.act) + (size_t) r0 * qd;
+            if (a.kv.at.n > 0) {   // the segments that hold rows r0 .. r0 + n - 1, their first rows from r0
+                g.kv.at.n = 0;
+                for (int k = 0; k < a.kv.at.n; ++k) {
+                    const int b = std::max(a.kv.at.row0[k], r0), e = std::min(a.kv.at.row0[k + 1], r0 + n);
+                    if (b >= e) continue;
+                    g.kv.c[g.kv.at.n] = a.kv.c[k];
+                    g.kv.at.row0[g.kv.at.n++] = b - r0;
+                }
+                g.kv.at.row0[g.kv.at.n] = n;
+            }
+            attn_decode(g, n, stream_);
+        }
+    }
+
     void product(const Mat& m, float* y, int64_t ld_y, int rows) {
         wg::Call c;
         c.fmt = m.fmt;
@@ -871,7 +894,7 @@ private:
             a.max_keys = s.window > 0 ? s.window : full_keys;
             a.scratch = x.attn_scr;
             a.act = x.act;
-            attn_decode(a, rows, stream_);
+            attn_rows(a, qd, rows);
             product(w.o, x.tmp, E, rows);
             // the MLP
             add_norm(x.x, x.tmp, w.post_attn, g_.rms_eps, rows, E, stream_);
