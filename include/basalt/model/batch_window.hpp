@@ -96,7 +96,8 @@ public:
         return true;
     }
 
-    /// Room for one more entry within `cap`, made before its graph is instantiated so the two never hold memory together.
+    /// Room for one more entry within `cap`, made before its graph is instantiated: the evicted handle is released first.
+    /// Work it launched that is still in flight may retire its memory later.
     void make_room() {
         while (entries_.size() >= cap_ && evict_oldest()) {}
     }
