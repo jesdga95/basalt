@@ -3502,7 +3502,7 @@ private:
         const bool can_fuse = g_.clamp_exp[(size_t) l] > 0.0f && (F % 4) == 0;
         // Enable zero-copy VRAM w_ptrs on the staged (unringed) path where skipping D2D copies of resident experts
         // wins cleanly (+3-6% on 1K-4K turns); keep the ringed path contiguous strided (p.w) so it stays on fast
-        // global LDG.E without depending on upstream #1100 (__isGlobal in mmq.cuh).
+        // global LDG.E without relying on compiler address-space specialization.
         const bool staged_zc = mmq::read_past_bytes(el.gu_type, L) == 0 &&
                                mmq::read_past_bytes(el.d_type, F) == 0 &&
                                (el.gu_type != kTypeNvfp4 || can_fuse);
