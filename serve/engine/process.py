@@ -1418,7 +1418,9 @@ class ProcessEngine:
                     # would copy its conversation into slot 0 over the one that slot holds) and a lone request is a
                     # batch of one.
                     any_slot = bool(self.info.get("solo_any_slot"))
-                    alone = not any(self.slot_busy) and self.waiting == 0 and (any_slot or not self.info.get("slot0_solo"))
+                    # a continuous engine runs every request in a slot (a lone one's window is the solo window)
+                    alone = not any(self.slot_busy) and self.waiting == 0 and (any_slot or not self.info.get("slot0_solo")) \
+                        and not self.info.get("continuous")
                     if alone and left > 1 and any_slot:
                         solo_slot = self.pick_slot(meets(), size(), session)   # the slot holding the longest start, else a free one
                         if solo_slot is None:
