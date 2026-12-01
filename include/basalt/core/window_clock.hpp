@@ -1,14 +1,19 @@
 // include/basalt/core/window_clock.hpp - header-only timers that say where a decode window's host time went, for
-// every model: a Timer around each span adds its nanoseconds to a process-wide total, and fill() hands those totals
-// to the serve code as WindowParts.
-// The owner rule: only the window-owner thread (the serve thread, holding an Owner around the window) adds to the
-// part totals.  The same kinds of work on any other thread - a pool doorbell thread, a second card's worker thread,
-// the drafter - run at the same time as the owner's own work, so they go to the side totals instead; counting them
-// into the parts would make the parts add up to more than the window they describe.
-// A Timer costs two steady_clock reads and one relaxed atomic add per call: no allocation, locks, strings or
-// syscalls (the hot-path rules of trace.hpp).  NVTX sees every span (a trace::Range is always open when
-// BASALT_NVTX is on), but the flight recorder gets a ring event only for spans of at least kRingMinNs: one short
-// span per layer per window on a MoE model would crowd the recorder's history with events no one looks at.
+// every model: a Timer around each span adds its nanoseconds to that thread's own part total, and fill() hands the
+// calling thread's parts (plus the process-wide side totals) to the serve code as WindowParts.
+// The parts (gpu_wait, cpu_offload, launch) are per owner thread: only a thread holding an Owner adds to its own
+// part totals, so several threads can own windows at the same time - a pool worker per card, a pipeline stage on
+// another thread - and each window's parts count only its own thread's work, never another owner's.  fill() and
+// read() see the parts of the thread that calls them, so they must run on the thread that owns the window (the serve
+// code does).  A helper thread doing work for someone else's window takes no Owner, so its work goes to the side
+// totals instead.
+// The side totals (side_gpu_wait, side_cpu) stay process-wide and overlap every window, so they are informational
+// only: they describe no one window and never count into the parts.
+// An owner Timer now costs two steady_clock reads and one plain add per call (a side thread's add stays a relaxed
+// atomic): no allocation, locks, strings or syscalls (the hot-path rules of trace.hpp).  NVTX sees every span (a
+// trace::Range is always open when BASALT_NVTX is on), but the flight recorder gets a ring event only for spans of
+// at least kRingMinNs: one short span per layer per window on a MoE model would crowd the recorder's history with
+// events no one looks at.
 #pragma once
 
 #include <atomic>
@@ -26,12 +31,15 @@ enum class Part : uint8_t { gpu_wait, cpu_offload, launch };
 // recorder's history - on a MoE model a Timer runs on every layer of every window, one event per layer per window
 inline constexpr int64_t kRingMinNs = 200000;
 
-// process-wide running totals in nanoseconds; they only ever grow
-inline std::atomic<int64_t> gpu_wait{0};      ///< the owner thread waiting for the GPU
-inline std::atomic<int64_t> cpu_offload{0};   ///< the owner thread computing offloaded work
-inline std::atomic<int64_t> launch{0};        ///< the owner thread launching graphs/kernels
-inline std::atomic<int64_t> side_gpu_wait{0};  ///< waiting for the GPU on another thread
-inline std::atomic<int64_t> side_cpu{0};       ///< offload and launch work on another thread
+// this thread's own running part totals in nanoseconds: per owner thread so concurrent owners don't cross-count;
+// only the owning thread reads and writes them, so they need no atomics
+inline thread_local int64_t gpu_wait{0};      ///< this thread waiting for the GPU
+inline thread_local int64_t cpu_offload{0};   ///< this thread computing offloaded work
+inline thread_local int64_t launch{0};        ///< this thread launching graphs/kernels
+// process-wide side totals in nanoseconds: work on any thread that is not an owner, overlapping every window;
+// informational only, so they only ever grow
+inline std::atomic<int64_t> side_gpu_wait{0};  ///< waiting for the GPU on a non-owner thread
+inline std::atomic<int64_t> side_cpu{0};       ///< offload and launch work on a non-owner thread
 
 inline thread_local bool t_owner = false;   // this thread owns the window being timed
 
@@ -47,14 +55,14 @@ private:
     bool prev;
 };
 
-/// an owner thread adds to its part, any other thread to the side totals: gpu_wait on the side stays gpu_wait,
-/// offloaded work and launches on the side are both host work and go to one side_cpu total
+/// an owner thread adds to its own thread-local part, any other thread to the process-wide side totals: gpu_wait on
+/// the side stays gpu_wait, offloaded work and launches on the side are both host work and go to one side_cpu total
 inline void add(Part p, int64_t ns) {
     if (t_owner) {
         switch (p) {
-            case Part::gpu_wait: gpu_wait.fetch_add(ns, std::memory_order_relaxed); break;
-            case Part::cpu_offload: cpu_offload.fetch_add(ns, std::memory_order_relaxed); break;
-            case Part::launch: launch.fetch_add(ns, std::memory_order_relaxed); break;
+            case Part::gpu_wait: gpu_wait += ns; break;
+            case Part::cpu_offload: cpu_offload += ns; break;
+            case Part::launch: launch += ns; break;
         }
     } else if (p == Part::gpu_wait) {
         side_gpu_wait.fetch_add(ns, std::memory_order_relaxed);
@@ -63,8 +71,9 @@ inline void add(Part p, int64_t ns) {
     }
 }
 
-/// one span of one part: two clock reads and one relaxed atomic add; the trace::Range keeps NVTX seeing every
-/// span, and the flight recorder gets a ring event only when the span reaches kRingMinNs and the rings are on
+/// one span of one part: two clock reads and one add (plain on an owner thread, a relaxed atomic on a side thread);
+/// the trace::Range keeps NVTX seeing every span, and the flight recorder gets a ring event only when the span
+/// reaches kRingMinNs and the rings are on
 class Timer {
 public:
     explicit Timer(Part p) : part(p), site(site_of(p)), range(site), t0(trace::Clock::now()) {}
@@ -95,18 +104,20 @@ private:
 
 struct Totals { int64_t gpu_wait, cpu_offload, launch, side_gpu_wait, side_cpu; };
 
+/// the calling thread's own part totals plus the process-wide side totals; the parts are only meaningful on the
+/// thread that owns a window
 inline Totals read() {
-    return {gpu_wait.load(std::memory_order_relaxed), cpu_offload.load(std::memory_order_relaxed),
-            launch.load(std::memory_order_relaxed), side_gpu_wait.load(std::memory_order_relaxed),
+    return {gpu_wait, cpu_offload, launch, side_gpu_wait.load(std::memory_order_relaxed),
             side_cpu.load(std::memory_order_relaxed)};
 }
 
-/// the owner's part totals and the side totals in milliseconds; host_ms is left alone (nothing times it yet)
+/// this thread's part totals and the process-wide side totals in milliseconds; host_ms is left alone (nothing times
+/// it yet).  Call this on the thread that owns the window: the parts are per owner thread (the serve code does)
 inline void fill(basalt::core::WindowParts& p) {
     constexpr double kNsPerMs = 1e6;
-    p.gpu_wait_ms = (double) gpu_wait.load(std::memory_order_relaxed) / kNsPerMs;
-    p.cpu_offload_ms = (double) cpu_offload.load(std::memory_order_relaxed) / kNsPerMs;
-    p.launch_ms = (double) launch.load(std::memory_order_relaxed) / kNsPerMs;
+    p.gpu_wait_ms = (double) gpu_wait / kNsPerMs;
+    p.cpu_offload_ms = (double) cpu_offload / kNsPerMs;
+    p.launch_ms = (double) launch / kNsPerMs;
     p.side_gpu_wait_ms = (double) side_gpu_wait.load(std::memory_order_relaxed) / kNsPerMs;
     p.side_cpu_ms = (double) side_cpu.load(std::memory_order_relaxed) / kNsPerMs;
 }

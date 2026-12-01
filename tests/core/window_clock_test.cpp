@@ -1,10 +1,12 @@
 // tests/core/window_clock_test.cpp - the shared window timers (core/window_clock.hpp): add() on an owner thread
-// lands in its part while a plain thread's work lands in the side totals (also with an Owner of its own, and the
-// main thread both ways), Owner nesting restores the previous flag, a Timer around a ~2 ms sleep adds at least
-// 1.5 ms to its part (and to the side totals off the owner thread), the totals only ever grow, fill() converts
-// the owner's totals to milliseconds, and a Timer pushes a ring event only when its span reaches kRingMinNs:
-// shorter pushes nothing, longer pushes exactly one.  Every check compares before/after differences: the totals
-// are process-wide running sums.
+// lands in that thread's own part while a plain thread's work lands in the process-wide side totals (also with an
+// Owner of its own, and the main thread both ways); the parts are per owner thread, so two threads that each hold an
+// Owner see only their own parts and never each other's, while a non-owner thread's side adds are seen by every
+// thread.  Owner nesting restores the previous flag, a Timer around a ~2 ms sleep adds at least 1.5 ms to its part
+// (and to the side totals off the owner thread), the totals only ever grow, fill() converts the calling thread's
+// totals to milliseconds, and a Timer pushes a ring event only when its span reaches kRingMinNs: shorter pushes
+// nothing, longer pushes exactly one.  The single-thread checks compare before/after differences (the totals are
+// running sums); the two-owners checks use fresh threads whose parts start at 0, so they read exact amounts.
 #include "basalt/core/window_clock.hpp"
 
 #include <atomic>
@@ -57,7 +59,8 @@ void add_lands_where_the_thread_says() {
     CHECK(off.side_cpu - after.side_cpu == 55);             // offloaded work and launches are one side total
     CHECK(off.gpu_wait == after.gpu_wait && off.cpu_offload == after.cpu_offload && off.launch == after.launch);
 
-    // a thread that takes an Owner of its own counts into the parts: the flag is per thread, not process-wide
+    // a thread that takes an Owner of its own counts into its OWN parts: the parts are per thread, so its owner work
+    // is invisible to this thread (the flag is per thread too, not process-wide)
     std::thread owner([&] {
         const wc::Totals b = wc::read();
         wc::Owner o;
@@ -65,14 +68,72 @@ void add_lands_where_the_thread_says() {
         wc::add(wc::Part::gpu_wait, 44);
         wc::add(wc::Part::launch, 55);
         const wc::Totals a = wc::read();
-        CHECK(a.gpu_wait - b.gpu_wait == 44 && a.launch - b.launch == 55);
+        CHECK(a.gpu_wait - b.gpu_wait == 44 && a.launch - b.launch == 55);   // its own parts moved
         CHECK(a.side_gpu_wait == b.side_gpu_wait && a.side_cpu == b.side_cpu);
     });
     owner.join();
     const wc::Totals on = wc::read();
-    CHECK(on.gpu_wait - off.gpu_wait == 44);
-    CHECK(on.launch - off.launch == 55);
+    CHECK(on.gpu_wait == off.gpu_wait && on.launch == off.launch);   // this thread saw none of the other's parts
     CHECK(on.side_gpu_wait == off.side_gpu_wait && on.side_cpu == off.side_cpu);
+}
+
+void two_owners_only_see_their_own_parts() {
+    // two threads own windows at once; each fresh thread's parts start at 0, so the amounts it reads back are only
+    // the ones it added itself - neither owner sees the other's parts
+    wc::Totals r1{}, r2{};
+    basalt::core::WindowParts wp1{}, wp2{};
+    std::thread a([&] {
+        wc::Owner o;
+        wc::add(wc::Part::gpu_wait, 1111);
+        wc::add(wc::Part::cpu_offload, 2222);
+        wc::add(wc::Part::launch, 3333);
+        r1 = wc::read();
+        wc::fill(wp1);
+    });
+    std::thread b([&] {
+        wc::Owner o;
+        wc::add(wc::Part::gpu_wait, 4444);
+        wc::add(wc::Part::cpu_offload, 5555);
+        wc::add(wc::Part::launch, 6666);
+        r2 = wc::read();
+        wc::fill(wp2);
+    });
+    a.join();
+    b.join();
+    CHECK(r1.gpu_wait == 1111 && r1.cpu_offload == 2222 && r1.launch == 3333);
+    CHECK(r2.gpu_wait == 4444 && r2.cpu_offload == 5555 && r2.launch == 6666);
+    CHECK(wp1.gpu_wait_ms == 1111 / 1e6 && wp1.cpu_offload_ms == 2222 / 1e6 && wp1.launch_ms == 3333 / 1e6);
+    CHECK(wp2.gpu_wait_ms == 4444 / 1e6 && wp2.cpu_offload_ms == 5555 / 1e6 && wp2.launch_ms == 6666 / 1e6);
+}
+
+void side_adds_from_a_third_thread_are_seen_by_both() {
+    // a non-owner thread's side work is process-wide: two owners on other threads both see it, each still seeing
+    // only its own parts
+    const wc::Totals before = wc::read();   // main is idle here, so the side totals are stable to read
+    std::thread side([&] {
+        wc::add(wc::Part::gpu_wait, 77);
+        wc::add(wc::Part::cpu_offload, 88);
+        wc::add(wc::Part::launch, 99);   // no Owner: all three land on the side totals
+    });
+    side.join();
+    wc::Totals r1{}, r2{};
+    std::thread a([&] {
+        wc::Owner o;
+        wc::add(wc::Part::launch, 10);
+        r1 = wc::read();
+    });
+    std::thread b([&] {
+        wc::Owner o;
+        wc::add(wc::Part::launch, 20);
+        r2 = wc::read();
+    });
+    a.join();
+    b.join();
+    CHECK(r1.side_gpu_wait == before.side_gpu_wait + 77);   // the side gpu_wait add is seen by both owners
+    CHECK(r2.side_gpu_wait == before.side_gpu_wait + 77);
+    CHECK(r1.side_cpu == before.side_cpu + 88 + 99);         // offload and launch are one side_cpu total
+    CHECK(r2.side_cpu == before.side_cpu + 88 + 99);
+    CHECK(r1.launch == 10 && r2.launch == 20);               // each owner sees only its own launch, not the other's
 }
 
 void main_thread_with_and_without_an_owner() {
@@ -182,6 +243,8 @@ void ring_events_respect_the_min_span() {
 
 int main() {
     add_lands_where_the_thread_says();
+    two_owners_only_see_their_own_parts();
+    side_adds_from_a_third_thread_are_seen_by_both();
     main_thread_with_and_without_an_owner();
     owner_nesting();
     timer_times_its_span();
