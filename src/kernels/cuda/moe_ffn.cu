@@ -305,7 +305,8 @@ __global__ void __launch_bounds__(32 * kWarps) gate_up_grouped_kernel(Experts e,
 #pragma unroll
                     for (int i = 0; i < kPairChunk; ++i) {
                         if (i >= n) break;
-                        const int* x4 = reinterpret_cast<const int*>(sq + (size_t) i * hq + 64 * b + 16 * s);
+                        const int4 xv = *reinterpret_cast<const int4*>(sq + (size_t) i * hq + 64 * b + 16 * s);   // one 16-byte load
+                        const int x4[4] = {xv.x, xv.y, xv.z, xv.w};
                         const float xsv = ss[i * hs + 4 * b + s];
                         const int gg = group_dot_s8(cg, x4), gu = group_dot_s8(cu, x4);
                         sg[i] += (float) gg * (wsg * xsv);
@@ -370,7 +371,9 @@ __global__ void __launch_bounds__(32 * kWarps) down_grouped_kernel(Experts e, co
 #pragma unroll
                 for (int i = 0; i < kPairChunk; ++i) {
                     if (i >= n) break;
-                    const int gi = group_dot_s8(cw, reinterpret_cast<const int*>(sq + (size_t) i * e.ff + 16 * g));
+                    const int4 xv = *reinterpret_cast<const int4*>(sq + (size_t) i * e.ff + 16 * g);   // one 16-byte load
+                    const int x4[4] = {xv.x, xv.y, xv.z, xv.w};
+                    const int gi = group_dot_s8(cw, x4);
                     sum[i] += (float) gi * (ws * ss[i * ng + g]);
                 }
             }
