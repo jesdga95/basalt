@@ -192,6 +192,18 @@ public:
         if (d_hist_) cudaFree(d_hist_);   // the sampler's buffers: card 1's while split (the head card is current at use)
         if (split_ && cs_[1].d_hist) cudaFree(cs_[1].d_hist);
         for (void* p : pinned_) cudaFreeHost(p);
+        for (int i = 0; i < 2; ++i) {
+            if (hand_.out_ev[i]) {
+                const core::OnDevice on0(m_.card_device(0));
+                cudaEventDestroy(hand_.out_ev[i]);
+                hand_.out_ev[i] = nullptr;
+            }
+            if (hand_.in_ev[i] && split_) {
+                const core::OnDevice on1(m_.card_device(1));
+                cudaEventDestroy(hand_.in_ev[i]);
+                hand_.in_ev[i] = nullptr;
+            }
+        }
         if (hand_.h[0]) cudaFreeHost(hand_.h[0]);
         if (hand_.h[1]) cudaFreeHost(hand_.h[1]);
         if (rope_pin_) cudaFreeHost(rope_pin_);
@@ -3938,6 +3950,26 @@ private:
                 if (!(bsegs_.empty() ? layer_replayed(l, pos0, R, hc, err) : layer_batched(l, pos0, R, hc, err))) return false;
                 continue;
             }
+            if (graphs_ && bsegs_.empty() && l < g_.n_dense && g_.swa[(size_t) l]) {
+                float *xa = X_, *xb = Xn_;
+                if (!replay(l, R, 0, [&] {
+                        bk::hc_mixes_plain(xa, F(l, "hc_attn_fn.weight"), F(l, "hc_attn_scale.weight"), F(l, "hc_attn_base.weight"), R, 8, hc, hcws_, coef_, stream_);
+                        bk::hc_pre_rms_norm(xa, coef_, bk::kHcCoef, F(l, "attn_norm.weight"), R, E, g_.rms_eps, cur_, xn_, stream_);
+                        std::string e;
+                        attention_step(l, pos0, R, 0, e, kQuery | kCells | kDevMeta | kOutput | kRaw);
+                        add_norm_hc_post(attn_raw_, nullptr, F(l, "post_attention_norm.weight"), g_.rms_eps, xa, coef_, bk::kHcCoef, R, E, xb, stream_);
+                        bk::hc_mixes_plain(xb, F(l, "hc_ffn_fn.weight"), F(l, "hc_ffn_scale.weight"), F(l, "hc_ffn_base.weight"), R, 8, hc, hcws_, coef_, stream_);
+                        bk::hc_pre_rms_norm(xb, coef_, bk::kHcCoef, F(l, "ffn_norm.weight"), R, E, g_.rms_eps, cur_, xn_, stream_);
+                        float *gate = gu_, *up = gu_ + (size_t) R * g_.n_ff;
+                        gemm(T(l, "ffn_gate.weight"), xn_, gate, E, g_.n_ff, R);
+                        gemm(T(l, "ffn_up.weight"), xn_, up, E, g_.n_ff, R);
+                        bk::swiglu_scaled(gate, up, nullptr, nullptr, h_, R, g_.n_ff, g_.n_ff, stream_);
+                        gemm(T(l, "ffn_down.weight"), h_, mlp_, g_.n_ff, E, R);
+                        add_norm_hc_post(mlp_, nullptr, F(l, "post_ffw_norm.weight"), g_.rms_eps, xb, coef_, bk::kHcCoef, R, E, xa, stream_);
+                    }, err))
+                    return false;
+                continue;
+            }
             bk::hc_mixes_plain(X_, F(l, "hc_attn_fn.weight"), F(l, "hc_attn_scale.weight"), F(l, "hc_attn_base.weight"), R, 8, hc, hcws_, coef_, stream_);
             bk::hc_pre_rms_norm(X_, coef_, bk::kHcCoef, F(l, "attn_norm.weight"), R, E, g_.rms_eps, cur_, xn_, stream_);
             if (diag(l)) dump("attn_norm-" + std::to_string(l), xn_, (int64_t) R * E);
@@ -4103,24 +4135,56 @@ private:
         return true;
     }
 
-    // Card-0 half of a split-pipeline hand-off (called with card 0 current): stages X_ into pinned hand_.h and drains card 0.
+    bool ensure_handoff(int64_t floats, std::string& err) {
+        if (hand_.floats >= floats) return true;
+        for (int i = 0; i < 2; ++i) {
+            if (hand_.out_ev[i]) cudaEventSynchronize(hand_.out_ev[i]);
+            if (hand_.in_ev[i] && hand_.in_used[i]) cudaEventSynchronize(hand_.in_ev[i]);
+            hand_.in_used[i] = false;
+        }
+        if (hand_.h[0]) cudaFreeHost(hand_.h[0]);
+        if (hand_.h[1]) cudaFreeHost(hand_.h[1]);
+        hand_.h[0] = hand_.h[1] = nullptr;
+        hand_.floats = 0;
+        void* p = nullptr;
+        if (cudaMallocHost(&p, (size_t) floats * 4) != cudaSuccess) { err = "no pinned room for the hand-off"; return false; }
+        hand_.h[0] = (float*) p;
+        if (cudaMallocHost(&p, (size_t) floats * 4) != cudaSuccess) { err = "no pinned room for the hand-off"; return false; }
+        hand_.h[1] = (float*) p;
+        hand_.floats = floats;
+        return true;
+    }
+
+    // Card-0 half of a split-pipeline hand-off (called with card 0 current): stages X_ into pinned hand_.h.
+    // For decode windows (R <= kMaxWindow), cross-device events decouple card 0's copy-out from card 1's copy-in without
+    // stalling the host thread on cudaStreamSynchronize(card0_stream).
     bool hand_off_out(int R, std::string& err) {
         const int64_t floats = (int64_t) R * 4 * g_.n_embd;
-        if (hand_.floats < floats) {
-            if (hand_.h[0]) cudaFreeHost(hand_.h[0]);
-            if (hand_.h[1]) cudaFreeHost(hand_.h[1]);
-            hand_.h[0] = hand_.h[1] = nullptr;
-            hand_.floats = 0;
-            void* p = nullptr;
-            if (cudaMallocHost(&p, (size_t) floats * 4) != cudaSuccess) { err = "no pinned room for the hand-off"; return false; }
-            hand_.h[0] = (float*) p;
-            if (cudaMallocHost(&p, (size_t) floats * 4) != cudaSuccess) { err = "no pinned room for the hand-off"; return false; }
-            hand_.h[1] = (float*) p;
-            hand_.floats = floats;
-        }
-        float* const slot = hand_.h[hand_.slot];
+        if (!ensure_handoff(floats, err)) return false;
+        const int s = hand_.slot;
+        float* const slot = hand_.h[s];
         hand_.last = slot;
+        hand_.last_slot = s;
         hand_.slot ^= 1;
+        if (R <= kMaxWindow) {
+            if (!hand_.out_ev[s] && cudaEventCreateWithFlags(&hand_.out_ev[s], cudaEventDisableTiming) != cudaSuccess) {
+                err = "cannot create hand-off event";
+                return false;
+            }
+            if (hand_.in_ev[s] && hand_.in_used[s]) cudaStreamWaitEvent(stream_, hand_.in_ev[s], 0);
+            const bool copy_out = cudaMemcpyAsync(slot, X_, (size_t) floats * 4, cudaMemcpyDeviceToHost, stream_) == cudaSuccess &&
+                                  cudaEventRecord(hand_.out_ev[s], stream_) == cudaSuccess;
+            if (!join_moe(err)) return false;
+            if (!copy_out) {
+                err = "the hand-off out failed";
+                return false;
+            }
+            return true;
+        }
+        if (hand_.in_ev[s] && hand_.in_used[s]) {
+            cudaStreamWaitEvent(stream_, hand_.in_ev[s], 0);
+            hand_.in_used[s] = false;
+        }
         const bool copy_out = cudaMemcpyAsync(slot, X_, (size_t) floats * 4, cudaMemcpyDeviceToHost, stream_) == cudaSuccess;
         if (!join_moe(err)) return false;
         ring_join();
@@ -4143,6 +4207,21 @@ private:
         }
         ring_join();
         ring_layer_[0] = ring_layer_[1] = -1;
+        if (R <= kMaxWindow) {
+            const int s = hand_.last_slot;
+            if (!hand_.in_ev[s] && cudaEventCreateWithFlags(&hand_.in_ev[s], cudaEventDisableTiming) != cudaSuccess) {
+                err = "cannot create hand-off in event";
+                return false;
+            }
+            if (hand_.out_ev[s]) cudaStreamWaitEvent(stream_, hand_.out_ev[s], 0);
+            if (cudaMemcpyAsync(X_, hand_.last, (size_t) floats * 4, cudaMemcpyHostToDevice, stream_) != cudaSuccess ||
+                cudaEventRecord(hand_.in_ev[s], stream_) != cudaSuccess) {
+                err = "the hand-off in failed";
+                return false;
+            }
+            hand_.in_used[s] = true;
+            return true;
+        }
         if (cudaMemcpyAsync(X_, hand_.last, (size_t) floats * 4, cudaMemcpyHostToDevice, stream_) != cudaSuccess) {
             err = "the hand-off in failed";
             return false;
@@ -4155,22 +4234,50 @@ private:
     // chunk's copy-out needs no wait for this one's copy-in, and card 0 stays free to run ahead of card 1's tail.
     bool hand_off(int R, int64_t pos0, std::string& err) {
         const int64_t floats = (int64_t) R * 4 * g_.n_embd;
-        if (hand_.floats < floats) {
-            if (hand_.h[0]) cudaFreeHost(hand_.h[0]);
-            if (hand_.h[1]) cudaFreeHost(hand_.h[1]);
-            hand_.h[0] = hand_.h[1] = nullptr;
-            hand_.floats = 0;
-            void* p = nullptr;
-            if (cudaMallocHost(&p, (size_t) floats * 4) != cudaSuccess) { err = "no pinned room for the hand-off"; return false; }
-            hand_.h[0] = (float*) p;
-            if (cudaMallocHost(&p, (size_t) floats * 4) != cudaSuccess) { err = "no pinned room for the hand-off"; return false; }
-            hand_.h[1] = (float*) p;
-            hand_.floats = floats;
-        }
-        // the copy-out goes on card 0's stream behind its last kernel: no sync before it, and the host's joins run while
-        // it crosses the bus - the one wait after it covers kernel, copy and joins alike
-        float* const slot = hand_.h[hand_.slot];
+        if (!ensure_handoff(floats, err)) return false;
+        const int s = hand_.slot;
+        float* const slot = hand_.h[s];
         hand_.slot ^= 1;
+        if (R <= kMaxWindow) {
+            // Decode window: decouple card 0's copy-out from card 1's copy-in with cross-device events so the host can
+            // queue card 1's first layers immediately without stalling on card 0's routed_up + D2H copy.
+            if (!hand_.out_ev[s] && cudaEventCreateWithFlags(&hand_.out_ev[s], cudaEventDisableTiming) != cudaSuccess) {
+                err = "cannot create hand-off event";
+                return false;
+            }
+            if (hand_.in_ev[s] && hand_.in_used[s]) cudaStreamWaitEvent(stream_, hand_.in_ev[s], 0);
+            const bool copy_out = cudaMemcpyAsync(slot, X_, (size_t) floats * 4, cudaMemcpyDeviceToHost, stream_) == cudaSuccess &&
+                                  cudaEventRecord(hand_.out_ev[s], stream_) == cudaSuccess;
+            if (!join_moe(err)) return false;   // closes card 0's last MoE layer on card 0
+            if (!copy_out) {
+                err = "the hand-off out failed";
+                return false;
+            }
+            set_card(1);
+            if (tier_) tier_->begin_token(std::min(R, kMaxWindow));
+            if (lossy_) lossy_->publish_held(stream_);
+            if (graphs_) {
+                *pos_h_ = (int32_t) pos0;
+                cudaMemcpyAsync(pos_d_, pos_h_, 4, cudaMemcpyHostToDevice, stream_);
+            }
+            if (!hand_.in_ev[s] && cudaEventCreateWithFlags(&hand_.in_ev[s], cudaEventDisableTiming) != cudaSuccess) {
+                err = "cannot create hand-off in event";
+                return false;
+            }
+            cudaStreamWaitEvent(stream_, hand_.out_ev[s], 0);
+            if (cudaMemcpyAsync(X_, slot, (size_t) floats * 4, cudaMemcpyHostToDevice, stream_) != cudaSuccess ||
+                cudaEventRecord(hand_.in_ev[s], stream_) != cudaSuccess) {
+                err = "the hand-off in failed";
+                return false;
+            }
+            hand_.in_used[s] = true;
+            return true;
+        }
+        // Prompt chunk: drain card 0 (and its ring/read-ahead) and card 1's previous chunk before reusing staging/tier slots.
+        if (hand_.in_ev[s] && hand_.in_used[s]) {
+            cudaStreamWaitEvent(stream_, hand_.in_ev[s], 0);
+            hand_.in_used[s] = false;
+        }
         const bool copy_out = cudaMemcpyAsync(slot, X_, (size_t) floats * 4, cudaMemcpyDeviceToHost, stream_) == cudaSuccess;
         if (!join_moe(err)) return false;                    // card 0's last layer's MoE closes on its own card
         ring_join();                                         // its ring threads read card 0's tier: in before the swap
@@ -4180,10 +4287,6 @@ private:
             return false;
         }
         set_card(1);
-        // The pipeline boundary: card 1 may still run the previous chunk's part while card 0 has already run this one's.
-        // Nothing below may touch what that part still reads - its tier slots (the claims here evict), its mapped stage,
-        // the pinned staging re-written per chunk - so drain it here. With balanced cards it waits nothing: card 1 had
-        // all of card 0's stage to finish; with a slow card 1 it waits the imbalance, which no queueing can hide.
         if (cudaStreamSynchronize(stream_) != cudaSuccess) { err = "the hand-off in failed"; return false; }
         if (tier_) tier_->begin_token(std::min(R, kMaxWindow));   // card 1's tier sees the chunk like card 0's
         if (lossy_) lossy_->publish_held(stream_);
@@ -4561,6 +4664,10 @@ private:
         float* last = nullptr;
         int64_t floats = 0;
         int slot = 0;
+        int last_slot = 0;
+        cudaEvent_t out_ev[2] = {nullptr, nullptr};
+        cudaEvent_t in_ev[2] = {nullptr, nullptr};
+        bool in_used[2] = {false, false};
     } hand_;
 
     void store_card(CardState& a) {
