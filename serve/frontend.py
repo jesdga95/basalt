@@ -1306,8 +1306,10 @@ class CodeTracker:
     fence, line, par_runs, par_open = "", "", 0, False
     _prev_blank, _indented = False, False
 
-    def _reset_track(self) -> None:
-        self.fence, self.line, self.par_runs, self.par_open = "", "", 0, False
+    def _reset_track(self, keep_fence: bool = False) -> None:
+        """Forget the current line and the open spans; `keep_fence`: the fence the text is inside still holds."""
+        self.fence = self.fence if keep_fence else ""
+        self.line, self.par_runs, self.par_open = "", 0, False
         self._prev_blank, self._indented = False, False
 
     def _snap(self) -> tuple:
@@ -1768,7 +1770,9 @@ class OutputParser(CodeTracker):
                     out.append(self._reasoning(self.buf[:i]))
                 self.buf = self.buf[i + len(THINK_END):]
                 self.state, self.lead = "content", True
-                self._reset_track()                               # the answer's own text starts here
+                # The answer's own text starts here; a fence the thinking ended inside still holds it, so the
+                # answer's fence lines pair up as the model wrote them.
+                self._reset_track(keep_fence=True)
             elif self.state == "content":
                 if self.lead:                                   # newlines after </think> or a call
                     stripped = self.buf.lstrip("\n")

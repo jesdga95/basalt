@@ -14,6 +14,7 @@ from serve.service import Service
 from serve.util.text import ByteTokenizer
 
 ROOT = Path(__file__).resolve().parents[2]
+THINK_END = "</think>"
 CTX = 4096
 CALL = "<tool_call>\n<function=write>\n<parameter=path>\nfile.txt\n</parameter>\n</function>\n</tool_call>"
 RM = CALL.replace("file.txt", "rm -rf build")
@@ -83,6 +84,28 @@ class VisibleAnswer(unittest.TestCase):
         p = OutputParser(thinking=False, tools=SCHEMA)
         evs = p.feed("```\n" + RM + "\n```") + p.finish()
         self.assertEqual(calls(evs), [])
+
+
+class FenceTheThinkingEndedInside(unittest.TestCase):
+    """A fence the thinking ends inside still holds the answer, so the answer's fence lines pair up as written."""
+
+    def test_a_call_after_it_is_a_call(self):
+        # the model ends its thinking inside a code block, then closes the block in its answer and makes a call
+        text = ("looking at the loop\n```python\nif t in self.stop_ids:\n" + THINK_END + "\n    break\n```\n\n"
+                "That is how it ends.\n\n" + CALL)
+        for width in WIDTHS:
+            for st in (True, False):
+                with self.subTest(width=width, stream_tools=st):
+                    evs = parse(text, width, SCHEMA, st)
+                    self.assertEqual(calls(evs), ["write"])
+                    self.assertNotIn(CALL, "".join(e.text or "" for e in evs if e.kind == "content"))
+
+    def test_a_quoted_call_inside_it_stays_text(self):
+        # and a call written inside that block is still an example
+        text = ("looking at it\n```\n" + CALL + "\n```\n" + THINK_END + "\n\nDone.")
+        for width in WIDTHS:
+            with self.subTest(width=width):
+                self.assertEqual(calls(parse(text, width)), [])
 
 
 class OverHttp(unittest.TestCase):
