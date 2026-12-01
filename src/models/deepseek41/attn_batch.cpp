@@ -38,9 +38,8 @@ int index_source(int il) {
 IndexMode index_mode(int il) { return il == 20 ? IndexMode::Level1 : il > 20 ? IndexMode::Level2 : IndexMode::Full; }
 
 constexpr int kSub = 1024;   // tokens per dense sub-chunk
-constexpr int kMqaT = 64;    // tokens per sparse-attention launch
+constexpr int kMqaT = kSub;  // single fused sparse-attention launch per sub-chunk (zero workspace)
 constexpr int kStageSlots = kSub + kWindow;   // staged window ring: a sub-chunk plus the rows before it
-constexpr int kMqaChunks = (kWindow + kAttnChunk - 1) / kAttnChunk + (kTopK + kAttnChunk - 1) / kAttnChunk;
 constexpr size_t kIndexBudget = 160u << 20;   // bytes of indexer workspace
 
 // Device bytes of the buffers that do not grow with the chunk, in the order init allocates them.
@@ -60,7 +59,7 @@ Sizes sizes(CacheFormat f) {
     z.oa = S * kAttnGroups * kAttnOutRank * 4;
     z.ident = S * 4;
     z.stage = (size_t) kStageSlots * win_row_bytes(f);
-    z.mws = ((size_t) kMqaT * kAttnHeads * kMqaChunks * (kAttnHeadDim + 2) + 64) * 4;
+    z.mws = 256;
     z.cws = compress_batch_workspace_bytes(kSub);
     z.iws = kIndexBudget;
     z.fixed = (size_t) (kAttnGroups * S + 16) * 4;   // each of the two sub-chunk sizes' index arrays
