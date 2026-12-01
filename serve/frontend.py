@@ -1387,6 +1387,18 @@ class CodeTracker:
             return line_runs % 2 == 0
         return line_runs % 2 == 1
 
+def ends_in_a_quote(parser) -> bool:
+    """The answer so far ends just inside a quote the model opened: one quote character whose count on its line is
+    odd, from the parser's `line` (a parser without one never ends in a quote). A turn-end marker coming there is
+    the text the model writes about, not the end of its turn."""
+    line = getattr(parser, "line", "")
+    if not line or line[-1] not in ('"', "'", "`"):
+        return False
+    quote = line[-1]
+    if len(line) - len(line.rstrip(quote)) != 1:
+        return False                                          # ``` or "" is no opening quote
+    return line.count(quote) % 2 == 1
+
 
 class OutputParser(CodeTracker):
     """Incremental parser of model text: feed deltas, get events; a split tag is held until complete."""

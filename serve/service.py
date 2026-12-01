@@ -16,7 +16,8 @@ from serve.engine.console import engine_facts, hardware_view
 from serve.engine.mock import Engine
 from serve.api.grammar import GPROMPT_KEY, REQUEST_KEY as GRAMMAR_KEY
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY
-from serve.frontend import ChatTemplate, Event, effort_kwargs, images_of, mark_think_literals, media_of, unmark_think_literals
+from serve.frontend import (ChatTemplate, Event, effort_kwargs, ends_in_a_quote, images_of, mark_think_literals,
+                            media_of, unmark_think_literals)
 from serve.util import vram
 from serve.util.logbuf import LogBuffer
 from serve.security import LOOPBACK_NAMES
@@ -62,6 +63,7 @@ REASONING_WRAP_UP = "\n\nI have thought about this long enough; time to give my 
 ANSWER_ROOM_MIN_CAP = 32
 ANSWER_RESERVE_MIN = 512
 WRAP_SOFT_MAX = 32          # tokens a budget wrap that stops the engine softly may keep past the budget
+QUOTE_CONTINUE_MAX = 8      # markers the answer may end on inside a quote that the reply goes on past
 QUEUE_BEAT_S = 10.0         # a request waiting for the single turn sends a keep-alive this often
 KEEPALIVE_S = 10.0          # a stream quiet this long (a held-back tool argument) gets a keep-alive
 # live tok/s is a windowed rate: a mean since the first token spikes at the start of an answer
@@ -1660,6 +1662,7 @@ class Service:
                     # answer now stops an engine that takes `stop_soon` at its own pace (see the pass below)
                     soft_stops = "stop_soon" in inspect.signature(self.engine.generate).parameters
                     closed_early = False                # the thinking was already closed once
+                    quoted, quoted_n, marker = False, 0, ""   # the answer ended inside a quote: its marker is text
                     pt_settled = False                  # the engine's PT line was applied to the total cap
                     run_id, run_n = None, 0             # the token the thinking is repeating, and how often in a row
                     reply_at = None                     # the prompt's token count where this reply's own tokens begin (once a pass continues it)
@@ -1748,6 +1751,15 @@ class Service:
                                             and not detok.pending() and parser.state in ("between", "content")):
                                         n -= 1              # the end token is not part of the reply
                                         opens = True
+                                        break
+                                    if (parser.state == "content" and quoted_n < QUOTE_CONTINUE_MAX and not detok.pending()
+                                            and not parser.buf.strip("\n") and ends_in_a_quote(parser)):
+                                        # The marker is the text the model writes about, not the end of its turn: the
+                                        # engine ends the turn on the marker wherever it stands, so the reply goes on
+                                        # with it as text.
+                                        n -= 1              # the end token is not part of the reply
+                                        quoted, marker = True, self.tok.decode([t])
+                                        quoted_n += 1
                                         break
                                     finish = "stop"
                                     raw_ids.append(t)
@@ -1892,7 +1904,7 @@ class Service:
                                 asked = not over
                             else:                       # a split tag or character, or the thinking ended meanwhile
                                 resumed = True
-                        if not (wrap or opens or ended_thinking or resumed) or cancel.is_set():
+                        if not (wrap or opens or ended_thinking or resumed or quoted) or cancel.is_set():
                             break
                         # budget reached or turn ended in thinking: close it and continue; the next prompt extends this
                         # one, so the engine keeps its prefix
@@ -1935,6 +1947,13 @@ class Service:
                                 print(f"[server] thinking budget reached ({thought} tokens), wrapping up", flush=True)
                         elif resumed:
                             extra = []
+                        elif quoted:
+                            # the marker as text, so the prompt does not hand the model its own turn-end token
+                            extra = self.tok.encode(marker, parse_special=False)
+                            if max_new - n - len(extra) < 1:
+                                finish = "stop"
+                                break
+                            print(f"[server] the answer ended inside a quote, continuing after {marker}", flush=True)
                         else:
                             # the thinking closed itself: the call opens after the blank line the template puts
                             # before a call (or after closing an open block on a block-structured dialect)
@@ -1988,7 +2007,7 @@ class Service:
                         reply_at = base_len if reply_at is None else reply_at
                         sampling = {**(sampling or {}), REPLY_KEY: reply_at}
                         if has_grammar:
-                            if resumed:
+                            if resumed or quoted:
                                 gprompt0 = gprompt0 if gprompt0 is not None else base_len
                             elif opens or forced_here:
                                 gprompt0 = base_len + len(seg) + close_n
@@ -1998,6 +2017,7 @@ class Service:
                                 sampling = {**(sampling or {}), GPROMPT_KEY: gprompt0}
                             elif sampling and GPROMPT_KEY in sampling:
                                 sampling = {k: v for k, v in sampling.items() if k != GPROMPT_KEY}
+                        quoted = False                  # one continuation per marker, not one per pass
                     if cancel.is_set():
                         finish = "cancel"
                     elif finish == "length" and n < max_new and self.stopping.is_set():
