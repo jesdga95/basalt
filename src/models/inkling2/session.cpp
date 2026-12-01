@@ -965,6 +965,12 @@ public:
     // experts' card copies go back to RAM first, the lowest ranked first. False when the pool is short (nothing changes
     // then), or when even without any copy the card has no room.
     static constexpr uint64_t kElasticKeep = 512ull << 20;   // free bytes a grow leaves (the driver, the graphs)
+    // A slot's window graphs: past kWindowGraphs the least recently run goes. A handle cap for each slot, not a device
+    // budget: it holds one launch bound's widths with room to spare, and at kWindowGraphBytes, the largest graph a window
+    // of this model has taken, one slot's graphs stay within a third of what a grow leaves free. Each slot keeps its own.
+    static constexpr size_t kWindowGraphs = 16;
+    static constexpr uint64_t kWindowGraphBytes = 10ull << 20;
+    static_assert(kWindowGraphs * kWindowGraphBytes <= kElasticKeep / 3, "one slot's window graphs leave the driver its room");
     // The copies' placement changes at positions the token stream fixes (window_limit): a rebalance every kRebalanceRows
     // positions of a turn, the prompt loan kLoanLagRows positions after the turn's first window (its uploads overlap the
     // windows before).
@@ -1851,41 +1857,43 @@ private:
             return true;
         }
         const Shape key{cpu_, ((uint64_t) full_keys << 16) | ((uint64_t) head << 8) | (uint64_t) rows};
-        auto it = graphs_.find(key);
-        if (it != graphs_.end()) {
+        if (const core::CapturedGraph* g = graphs_.find(key)) {
             window_cold_ = false;
-            return it->second.launch(stream_, err);
+            return g->launch(stream_, err);
         }
         window_cold_ = true;
         if (direct_.insert(key).second || graphless_.count(key)) {
             body(rows, head, full_keys);
             return true;
         }
-        core::CapturedGraph g;
-        if (!g.begin(stream_, err)) return false;
-        try {
-            body(rows, head, full_keys);
-        } catch (...) {   // the stream leaves the capture before the call's cleanup syncs it
-            cudaGraph_t dropped = nullptr;
-            cudaStreamEndCapture(stream_, &dropped);
-            if (dropped) cudaGraphDestroy(dropped);
-            cudaGetLastError();
-            throw;
-        }
-        if (!g.end(stream_, err)) {
+        graphs_.make_room();
+        for (bool retried = false;; retried = true) {
+            core::CapturedGraph g;
+            if (!g.begin(stream_, err)) return false;
+            try {
+                body(rows, head, full_keys);
+            } catch (...) {   // the stream leaves the capture before the call's cleanup syncs it
+                cudaGraph_t dropped = nullptr;
+                cudaStreamEndCapture(stream_, &dropped);
+                if (dropped) cudaGraphDestroy(dropped);
+                cudaGetLastError();
+                throw;
+            }
+            if (g.end(stream_, err)) return graphs_.insert(key, std::move(g)).launch(stream_, err);
             // the graph's own device memory can be what the card is short of when the experts' copies fill it to its spare:
-            // the window runs direct and its shape keeps running without a graph. No copy moves: which shape meets the
-            // shortage first depends on the windows' widths, and the placement must not. Any other failure fails the window.
+            // once, the least recently run graph goes and the capture is tried again; then the window runs direct and its
+            // shape keeps running without a graph. No copy moves: which shape meets the shortage first depends on the
+            // windows' widths, and the placement must not. Any other failure fails the window.
             if (g.status() != cudaErrorMemoryAllocation) return false;
             (void) cudaGetLastError();
             err.clear();
+            if (!retried && graphs_.evict_oldest()) continue;
             if (graphless_.empty())
                 basalt::log::warn("basalt inkling2", "a window's graph found no device memory: windows of its shape run without one");
             graphless_.insert(key);
             body(rows, head, full_keys);
             return true;
         }
-        return graphs_.emplace(key, std::move(g)).first->second.launch(stream_, err);
     }
 
     // Launches only: the visits, then the head. Each kernel may start while the one before it finishes (it waits for it
@@ -2236,12 +2244,12 @@ private:
     Walk walk_;
     // a window's shape: the layers with experts on the CPU; rows, head rows and the full visits' launch bound
     using Shape = std::pair<uint64_t, uint64_t>;
-    std::map<Shape, core::CapturedGraph> graphs_;      // by window shape
+    model::GraphLru<core::CapturedGraph, Shape> graphs_{kWindowGraphs};   // by window shape, the least recently run going first
     std::set<Shape> direct_;                           // the shapes whose first window has run
     std::set<Shape> graphless_;                        // the shapes whose graph found no device memory: always direct
     uint64_t cpu_ = 0;                                 // the window in flight's layers with experts on the CPU
-    bool admitted_ = false;
-    bool window_cold_ = false;                            // holds admission to the CPU experts' windows (admit)
+    bool admitted_ = false;                            // holds admission to the CPU experts' windows (admit)
+    bool window_cold_ = false;                         // the last window ran direct or was captured, not replayed (window_cold)
     bool fork_open_ = false;                           // a start whose finish has not queued its join
     const model::BatchView* view_ = nullptr;           // the batch window in flight, while batch_forward runs it
     float* logits_ = nullptr;                // slice in blog_ of the last window's head rows
