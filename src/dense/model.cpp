@@ -772,8 +772,7 @@ uint64_t pool_room(const Model& m, uint64_t reserve) {
 bool room_for_session(Model& m, uint64_t reserve) {
     if (!m.o.kv_pool) return true;
     const core::OnDevice on(m.dev);
-    const uint64_t kept = pool_position_bytes(m) * (uint64_t) std::min<int64_t>(m.o.max_context, kKeptPositions);
-    return pool_room(m, reserve) >= m.last_fixed + kept;
+    return pool_room(m, reserve) >= m.last_fixed + pool_position_bytes(m) * (uint64_t) m.o.max_context;
 }
 
 bool size_kv_pool(Model& m, uint64_t reserve, std::string& err) {
