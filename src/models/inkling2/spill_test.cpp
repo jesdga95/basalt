@@ -109,6 +109,40 @@ int main() {
         expect(ok, "the RAM pairs, the most routed first");
         expect(plan_spill(L, E, stride, gran, rank, 0, -1, p, err) && p.ram.empty(), "no spill, no RAM pairs");
     }
+    // the plan's device bytes and staging, against the sum over every layer, with mixed strides that round differently: a
+    // cap at each count stops the plan at each step it can stop at (the rounding and the staging can keep it going past
+    // the cap, or to every expert and a refusal, which leaves the plan's bytes as well)
+    {
+        std::mt19937 g(99);
+        bool ok = true;
+        for (int trial = 0; trial < 6 && ok; ++trial) {
+            const int tl = 3 + (int) (g() % 6), te = 4 + (int) (g() % 13);
+            std::vector<uint64_t> st((size_t) tl);
+            for (uint64_t& s : st) s = 100000 + g() % 9000000;
+            std::vector<std::pair<int32_t, int32_t>> pr;
+            for (int l = 0; l < tl; ++l)
+                for (int e = 0; e < te; ++e) pr.emplace_back(l, e);
+            std::shuffle(pr.begin(), pr.end(), g);
+            for (int profile = 0; profile < 2 && ok; ++profile)
+                for (int64_t cap = tl * te - 1; cap >= 0 && ok; --cap) {
+                    SpillPlan s;
+                    plan_spill(tl, te, st, gran, profile ? pr : std::vector<std::pair<int32_t, int32_t>>{}, 0, cap, s, err);
+                    uint64_t d = 0, staging = 0;
+                    for (int l = 0; l < tl; ++l) {
+                        const uint64_t all = (uint64_t) te * st[(size_t) l];
+                        if (!s.n_spill[(size_t) l]) {
+                            d += all;
+                            continue;
+                        }
+                        const uint64_t own = ((uint64_t) (te - s.n_spill[(size_t) l]) * st[(size_t) l] + gran - 1) / gran * gran;
+                        d += own;
+                        staging = std::max(staging, (all + kSlotGuard + gran - 1) / gran * gran - own);
+                    }
+                    ok = s.spilled >= tl * te - cap && s.staging == staging && s.device == d + staging;
+                }
+        }
+        expect(ok, "the running device bytes and staging match the sum over every layer at every step");
+    }
     // more than the experts can give
     SpillPlan q;
     expect(!plan_spill(L, E, stride, gran, rank, p.full + 1, -1, q, err) && !err.empty(), "an impossible need fails");

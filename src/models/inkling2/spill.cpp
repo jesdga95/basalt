@@ -44,34 +44,28 @@ bool plan_spill(int n_layers, int n_expert, const std::vector<uint64_t>& stride,
             });
         }
     }
-    std::vector<std::vector<uint8_t>> away((size_t) n_layers, std::vector<uint8_t>((size_t) n_expert, 0));
+    std::vector<uint8_t> away((size_t) n_layers * n_expert, 0);
     // a spilled layer's device bytes: its kept slots, rounded up; the rest of its range is the shared staging
     const auto own = [&](int l) { return round_up((uint64_t) (n_expert - out.n_spill[(size_t) l]) * stride[(size_t) l], gran); };
     const auto tail = [&](int l) { return round_up((uint64_t) n_expert * stride[(size_t) l] + kSlotGuard, gran) - own(l); };
-    const auto device = [&](uint64_t& staging) {
-        uint64_t d = 0;
-        staging = 0;
-        for (int l = 0; l < n_layers; ++l) {
-            if (!out.n_spill[(size_t) l]) {
-                d += (uint64_t) n_expert * stride[(size_t) l];
-                continue;
-            }
-            d += own(l);
-            staging = std::max(staging, tail(l));
-        }
-        return d + staging;
-    };
+    // each pair changes only its own layer's bytes, and a layer's tail only grows as it gives experts up (its own bytes
+    // shrink), so the layers' bytes are a running sum and the staging a running maximum
+    uint64_t layers_b = out.full;
     const int64_t total = (int64_t) n_layers * n_expert;
     bool met = false;
     for (const auto& [l, e] : order) {
-        if (l < 0 || l >= n_layers || e < 0 || e >= n_expert || away[(size_t) l][(size_t) e]) {
+        const size_t at = (size_t) l * n_expert + e;
+        if (l < 0 || l >= n_layers || e < 0 || e >= n_expert || away[at]) {
             err = "spill plan: the profile ranks a pair twice or out of range";
             return false;
         }
-        away[(size_t) l][(size_t) e] = 1;
+        away[at] = 1;
+        layers_b -= out.n_spill[(size_t) l] ? own(l) : (uint64_t) n_expert * stride[(size_t) l];
         ++out.n_spill[(size_t) l];
         ++out.spilled;
-        out.device = device(out.staging);
+        layers_b += own(l);
+        out.staging = std::max(out.staging, tail(l));
+        out.device = layers_b + out.staging;
         if (out.full >= out.device + need && (keep < 0 || total - out.spilled <= keep)) {
             met = true;
             break;
@@ -90,7 +84,7 @@ bool plan_spill(int n_layers, int n_expert, const std::vector<uint64_t>& stride,
         int32_t next = 0;
         for (int pass = 0; pass < 2; ++pass)
             for (int e = 0; e < n_expert; ++e)
-                if (away[(size_t) l][(size_t) e] == pass) s[(size_t) e] = next++;
+                if (away[(size_t) l * n_expert + e] == pass) s[(size_t) e] = next++;
     }
     return true;
 }
