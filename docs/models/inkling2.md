@@ -73,14 +73,17 @@ the text model.
   `--max-context` or `--spec`, or use a bigger card) — so a reserve that cannot be met is never silently served at a
   smaller one. The spare is where the copies stop, not a floor: a cache grow with no copy left to send back, or
   another program, can take it. Placement counts the card's free memory itself: it reads it when the copies are first
-  placed, at a VRAM resize and at a wake, and counts every map and release of the copies and the caches after that (what
+  placed, once more before the first request (the server's own buffers, such as the checkpoint spare, are in place
+  then), at a VRAM resize and at a wake, and counts every map and release of the copies and the caches after that (what
   loads later comes out of the spare and the 256 MiB). A grow or a copy that cannot map what was counted (another
   program took the memory, or graphs and modules needed more than the spare) reads the card again, sends copies back for it
   and goes on; a grow that does not fit even then refuses its request, as when the context does not fit. The log says
   `placement changed by a memory shortage at` the position (or the start, wake or resize) where it happened. The copies
-  lie back to back in one address range; a demote packs the survivors together so whole pages go back. A window whose
-  graph finds no device memory runs direct, and windows of its shape keep running without a graph (no copy moves); a
-  batched window's graph has no such fallback. A VRAM resize the copies cannot meet is refused before any copy moves. A
+  lie back to back in one address range; a demote packs the survivors together so whole pages go back. A slot keeps the
+  graphs of its 16 most recently run window shapes: the least recently run goes before the next is captured. A window whose
+  graph finds no device memory lets one more go and tries once again, then runs direct, and windows of its shape keep
+  running without a graph (no copy moves); a batched
+  window's graph has no such fallback. A VRAM resize the copies cannot meet is refused before any copy moves. A
   copy table update, a copy's upload, or a map or cache backing that fails for any reason but a clean lack of memory (a
   CUDA failure) stops the engine: every later request is refused. With one session, a refused decode window ends its
   request with an error and the engine serves the next. Nothing changes when everything fits.
