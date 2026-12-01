@@ -1,6 +1,7 @@
 // src/kernels/cuda/dense_ops.cu - see include/basalt/kernels/dense_ops.hpp.
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/gqa_attn.hpp"
+#include "basalt/kernels/kv_cells.cuh"
 #include "basalt/kernels/kv_fp4.cuh"
 #include "basalt/kernels/pdl.hpp"
 #include "philox.cuh"
@@ -560,11 +561,10 @@ __global__ void __launch_bounds__(HDW) attn_qk_prepare_kernel(const In* q_full, 
     int64_t cell = cap > 0 ? (c0 + seg_t) % cap : c0 + seg_t;
     const bool fa = cell >= far_kv.at;   // a split cache's far cell: its row in the far buffers
     if (fa) cell -= far_kv.at;
-    const int64_t at = (cell * n_kv + head) * HDW + d;
     const float vv = ldf(v + (t * n_kv + head) * HDW + d);
     if (!q8.k) {
-        (fa ? (__half*) far_kv.k : k_cache)[at] = __float2half_rn(y);
-        (fa ? (__half*) far_kv.v : v_cache)[at] = __float2half_rn(vv);
+        kv_head(fa ? (__half*) far_kv.k : k_cache, fa ? 0 : q8.cs, cell, n_kv, head, HDW)[d] = __float2half_rn(y);
+        kv_head(fa ? (__half*) far_kv.v : v_cache, fa ? 0 : q8.cs, cell, n_kv, head, HDW)[d] = __float2half_rn(vv);
         return;
     }
     if (fa) q8 = far_kv.q8;
@@ -572,32 +572,31 @@ __global__ void __launch_bounds__(HDW) attn_qk_prepare_kernel(const In* q_full, 
         // K8V5: K's Q8_0 block and V's Q5_1 block of this 32-value group; the warp is the group (d / 32), the lane the
         // element. V was turned by the same transform as K and the query above, so the output is rotated back later.
         const float vr = kv4_hadamard256(vv, xs, d);
-        const int64_t row = cell * n_kv + head;
         const int b = d >> 5, lane = d & 31;
         uint16_t kd;
         const int8_t kq = kv8_q8_lane(y, kd);
-        kv8_store_q8(reinterpret_cast<block_q8_0_kv*>(q8.k + row * (int64_t) kv8_key_bytes(HDW)) + b, lane, kd, kq);
+        kv8_store_q8(kv_head(reinterpret_cast<block_q8_0_kv*>(q8.k), q8.cs, cell, n_kv, head,
+                             (int64_t) (kv8_key_bytes(HDW) / sizeof(block_q8_0_kv))) + b, lane, kd, kq);
         uint16_t vd, vm;
         uint32_t qh;
         const uint8_t byte = kv8_q5_lane(vr, vd, vm, qh);
-        kv8_store_q5(reinterpret_cast<block_q5_1_kv*>(q8.v + row * (int64_t) kv8_value_bytes(HDW)) + b, lane, vd, vm, qh,
-                     byte);
+        kv8_store_q5(kv_head(reinterpret_cast<block_q5_1_kv*>(q8.v), q8.cs, cell, n_kv, head,
+                             (int64_t) (kv8_value_bytes(HDW) / sizeof(block_q5_1_kv))) + b, lane, vd, vm, qh, byte);
         return;
     }
     if (q8.fp4) {
         // NVFP4: per 16 values (16 lanes of a warp) the E4M3 scale amax / 6, each value the nearest E2M1 code against the
         // decoded scale; a lane pair packs its two codes into one byte, the even dim in the low nibble
-        const int64_t row = cell * n_kv + head;
         const uint32_t sk = kv4_group_scale(kv4_amax16(y)), sv = kv4_group_scale(kv4_amax16(vv));
         const uint32_t ck = kv4_group_code(y, kv4_e4m3_value(sk)), cv = kv4_group_code(vv, kv4_e4m3_value(sv));
         const uint32_t nk = __shfl_down_sync(0xffffffffu, ck, 1), nv = __shfl_down_sync(0xffffffffu, cv, 1);
         if ((d & 1) == 0) {
-            reinterpret_cast<uint8_t*>(q8.k)[row * (HDW / 2) + d / 2] = (uint8_t) (ck | (nk << 4));
-            reinterpret_cast<uint8_t*>(q8.v)[row * (HDW / 2) + d / 2] = (uint8_t) (cv | (nv << 4));
+            kv_head(reinterpret_cast<uint8_t*>(q8.k), q8.cs, cell, n_kv, head, HDW / 2)[d / 2] = (uint8_t) (ck | (nk << 4));
+            kv_head(reinterpret_cast<uint8_t*>(q8.v), q8.cs, cell, n_kv, head, HDW / 2)[d / 2] = (uint8_t) (cv | (nv << 4));
         }
         if ((d & 15) == 0) {
-            reinterpret_cast<uint8_t*>(q8.ks)[row * (HDW / 16) + d / 16] = (uint8_t) sk;
-            reinterpret_cast<uint8_t*>(q8.vs)[row * (HDW / 16) + d / 16] = (uint8_t) sv;
+            kv_head(reinterpret_cast<uint8_t*>(q8.ks), q8.cs, cell, n_kv, head, HDW / 16)[d / 16] = (uint8_t) sk;
+            kv_head(reinterpret_cast<uint8_t*>(q8.vs), q8.cs, cell, n_kv, head, HDW / 16)[d / 16] = (uint8_t) sv;
         }
         return;
     }
@@ -620,11 +619,11 @@ __global__ void __launch_bounds__(HDW) attn_qk_prepare_kernel(const In* q_full, 
     const __half hk = __float2half_rn(ak / 127.0f), hv = __float2half_rn(av / 127.0f);
     const float sk = __half2float(hk), sv = __half2float(hv);
     const float qk = sk > 0.0f ? rintf(y / sk) : 0.0f, qv = sv > 0.0f ? rintf(vv / sv) : 0.0f;
-    q8.k[at] = (int8_t) fmaxf(-127.0f, fminf(127.0f, qk));
-    q8.v[at] = (int8_t) fmaxf(-127.0f, fminf(127.0f, qv));
+    kv_head(q8.k, q8.cs, cell, n_kv, head, HDW)[d] = (int8_t) fmaxf(-127.0f, fminf(127.0f, qk));
+    kv_head(q8.v, q8.cs, cell, n_kv, head, HDW)[d] = (int8_t) fmaxf(-127.0f, fminf(127.0f, qv));
     if ((d & 63) == 0) {
-        q8.ks[(cell * n_kv + head) * (HDW / 64) + d / 64] = __half_as_ushort(hk);
-        q8.vs[(cell * n_kv + head) * (HDW / 64) + d / 64] = __half_as_ushort(hv);
+        kv_head(q8.ks, q8.cs, cell, n_kv, head, HDW / 64)[d / 64] = __half_as_ushort(hk);
+        kv_head(q8.vs, q8.cs, cell, n_kv, head, HDW / 64)[d / 64] = __half_as_ushort(hv);
     }
 }
 

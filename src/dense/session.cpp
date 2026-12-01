@@ -23,6 +23,28 @@ using model::Status;
 
 Result fail(const std::string& m) { return {Status::Error, m}; }
 
+// bytes [at, at + n) of a cache's cells laid end to end (`row` bytes a cell) between host memory and the card, where cell c
+// lives at dev + c * cs (cs 0: the cells end to end there too)
+bool cells_copy(uint8_t* host, uint8_t* dev, size_t at, size_t n, size_t row, int64_t cs, bool to_host) {
+    const auto one = [&](uint8_t* h, uint8_t* d, size_t k) {
+        return basalt::core::device_copy(to_host ? h : d, to_host ? d : h, k, to_host ? cudaMemcpyDeviceToHost : cudaMemcpyHostToDevice) == cudaSuccess;
+    };
+    if (cs == 0) return one(host, dev + at, n);
+    const auto addr = [&](size_t x) { return dev + (x / row) * (size_t) cs + x % row; };
+    if (at % row != 0) {   // the rest of a cell
+        const size_t k = std::min(n, row - at % row);
+        if (!one(host, addr(at), k)) return false;
+        host += k, at += k, n -= k;
+    }
+    if (const size_t rows = n / row; rows > 0) {
+        const cudaError_t e = to_host ? cudaMemcpy2D(host, row, addr(at), (size_t) cs, row, rows, cudaMemcpyDeviceToHost)
+                                      : cudaMemcpy2D(addr(at), (size_t) cs, host, row, row, rows, cudaMemcpyHostToDevice);
+        if (e != cudaSuccess) return false;
+        host += rows * row, at += rows * row, n -= rows * row;
+    }
+    return n == 0 || one(host, addr(at), n);
+}
+
 bool sync_chain(const SessionState& st) {
     if (cudaStreamSynchronize(st.stream) != cudaSuccess) return false;
     for (const SessionState* p = st.peer.get(); p != nullptr; p = p->peer.get())
@@ -110,16 +132,28 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
             host = (uint8_t*) (f.v + n_far);
         }
     };
-    // a per-position cache of `per_cell` bytes a cell: from the arena (its first n_near cells), or with the KV pool a range of
-    // the whole context backed on demand (kv_back)
-    bool reserved = true;
+    const uint64_t kv_row = (uint64_t) g.n_kv * g.head_dim;   // one cell's values
+    // with the KV pool every per-position cache of the session shares one range of the whole context, a position's cells
+    // side by side (core::PooledKv::add_cells), backed on demand (kv_back); the caches in the order the loop below takes them
+    std::vector<void*> cells_at;
+    size_t cell_next = 0;
+    if (pooled) {
+        std::vector<uint64_t> per;
+        for (int i = 0; i < m.n_attn; ++i) {
+            if (m.o.kv_k8v5) per.insert(per.end(), {kernels::kv8_key_bytes(kv_row), kernels::kv8_value_bytes(kv_row)});
+            else if (m.o.kv_quantized())
+                per.insert(per.end(), {kernels::kv_code_bytes(kv_row, m.o.kv_fp4), kernels::kv_code_bytes(kv_row, m.o.kv_fp4),
+                                       kernels::kv_scale_bytes(kv_row, m.o.kv_fp4), kernels::kv_scale_bytes(kv_row, m.o.kv_fp4)});
+            else per.insert(per.end(), {kv_row * 2, kv_row * 2});
+        }
+        if (mtp) per.insert(per.end(), {kv_row * 2, kv_row * 2});
+        if (!st.pooled.add_cells(per, m.o.max_context, cells_at, err)) return false;
+    }
+    // a per-position cache of `per_cell` bytes a cell: from the arena (its first n_near cells), or the pool range's next
     const auto cache = [&](uint64_t per_cell, uint64_t n_cells) -> void* {
         if (!pooled) return st.arena.take_bytes((size_t) (per_cell * n_cells));
-        void* p = st.pooled.add(per_cell, m.o.max_context, err);
-        if (!p) reserved = false;
-        return p;
+        return cells_at[cell_next++];
     };
-    const uint64_t kv_row = (uint64_t) g.n_kv * g.head_dim;   // one cell's values
     for (int i = 0; i < m.n_attn; ++i) {
         kernels::KvInt8 q8;
         st.far_kv.emplace_back();
@@ -147,13 +181,12 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
             st.kc.push_back((uint16_t*) cache(kv_row * 2, (uint64_t) near_cells));
             st.vc.push_back((uint16_t*) cache(kv_row * 2, (uint64_t) near_cells));
         }
+        q8.cs = st.pooled.stride();   // (the fp16 caches' too)
         st.kq.push_back(q8);
     }
-    if (!reserved) return false;
     if (mtp) {
         st.mtp_kc = (uint16_t*) cache(kv_row * 2, (uint64_t) m.o.max_context);
         st.mtp_vc = (uint16_t*) cache(kv_row * 2, (uint64_t) m.o.max_context);
-        if (!reserved) return false;
         st.hid = st.arena.take<float>((size_t) kWindow * g.n_embd);
         st.tail = st.arena.take<float>(g.n_embd);
         st.chain = st.arena.take<float>(2 * (size_t) g.n_embd);
@@ -897,12 +930,13 @@ public:
         if (positions < 0 || positions > m_.o.max_context) return fail(m_.o.arch + ": invalid cell count");
         if (!sync_chain(st_)) return fail(m_.o.arch + ": " + cudaGetErrorString(cudaGetLastError()));
         kv.clear();
-        // a layer's array: its first `split` bytes on the card (`dev`), the rest streamed (`far`, host memory)
-        const auto down = [&](const void* dev, const void* far_buf, size_t split, core::ConversationBuffer& to, size_t bytes) {
+        // a layer's array: its first `split` bytes on the card (`dev`, cells cs_now apart), the rest streamed (`far`, host memory)
+        int64_t cs_now = 0;
+        const auto down = [&](const void* dev, const void* far_buf, size_t split, core::ConversationBuffer& to, size_t bytes, size_t row) {
             to.resize_for_overwrite(bytes);
             return to.visit(0, to.size(), [&](uint8_t* p, size_t n, size_t at) {
                 const size_t a = at < split ? std::min(n, split - at) : 0;
-                return (a == 0 || basalt::core::device_copy(p, (const uint8_t*) dev + at, a, cudaMemcpyDeviceToHost) == cudaSuccess) &&
+                return (a == 0 || cells_copy(p, (uint8_t*) dev, at, a, row, cs_now, true)) &&
                        (a == n || basalt::core::device_copy(p + a, (const uint8_t*) far_buf + (at + a - split), n - a, cudaMemcpyDefault) == cudaSuccess);
             });
         };
@@ -911,6 +945,7 @@ public:
             size_t j = i;
             const SessionState& ls = mtp ? st_ : kv_state(j);
             const core::OnDevice on(ls.dev);
+            cs_now = ls.pooled.stride();
             const bool quant = !mtp && m_.o.kv_quantized();
             const bool k5 = !mtp && m_.o.kv_k8v5;
             core::ConversationKv k;
@@ -928,12 +963,13 @@ public:
             bool ok;
             if (quant) {
                 const kernels::KvInt8& q = ls.kq[j];
-                ok = down(q.k, f.q8.k, split, k.k, rows) && down(q.v, f.q8.v, vsplit, k.v, vrows);
+                ok = down(q.k, f.q8.k, split, k.k, rows, q_row()) && down(q.v, f.q8.v, vsplit, k.v, vrows, v_row());
                 if (ok && !k5)
-                    ok = down(q.ks, f.q8.ks, split / q_per_scale(), k.k_scale, rows / q_per_scale()) &&
-                         down(q.vs, f.q8.vs, split / q_per_scale(), k.v_scale, rows / q_per_scale());
+                    ok = down(q.ks, f.q8.ks, split / q_per_scale(), k.k_scale, rows / q_per_scale(), q_row() / q_per_scale()) &&
+                         down(q.vs, f.q8.vs, split / q_per_scale(), k.v_scale, rows / q_per_scale(), q_row() / q_per_scale());
             } else {
-                ok = down(mtp ? st_.mtp_kc : ls.kc[j], f.k, split, k.k, rows) && down(mtp ? st_.mtp_vc : ls.vc[j], f.v, split, k.v, rows);
+                ok = down(mtp ? st_.mtp_kc : ls.kc[j], f.k, split, k.k, rows, row_bytes(false)) &&
+                     down(mtp ? st_.mtp_vc : ls.vc[j], f.v, split, k.v, rows, row_bytes(false));
             }
             if (!ok) return fail("reading the KV cells back failed");
             kv.push_back(std::move(k));
@@ -946,10 +982,11 @@ public:
         if (kv.size() != kv_layers() + (drafter_ ? 1 : 0)) return fail(m_.o.arch + ": a parked conversation has other caches");
         if (positions < 0 || positions > m_.o.max_context) return fail(m_.o.arch + ": a parked conversation is longer than the context");
         if (Result b = kv_back(positions); !b.ok()) return b;
-        const auto up = [&](void* dev, void* far_buf, size_t split, const core::ConversationBuffer& from, size_t bytes) {
+        int64_t cs_now = 0;
+        const auto up = [&](void* dev, void* far_buf, size_t split, const core::ConversationBuffer& from, size_t bytes, size_t row) {
             return from.size() >= bytes && from.visit(0, bytes, [&](const uint8_t* p, size_t n, size_t at) {
                 const size_t a = at < split ? std::min(n, split - at) : 0;
-                return (a == 0 || basalt::core::device_copy((uint8_t*) dev + at, p, a, cudaMemcpyHostToDevice) == cudaSuccess) &&
+                return (a == 0 || cells_copy(const_cast<uint8_t*>(p), (uint8_t*) dev, at, a, row, cs_now, false)) &&
                        (a == n || basalt::core::device_copy((uint8_t*) far_buf + (at + a - split), p + a, n - a, cudaMemcpyDefault) == cudaSuccess);
             });
         };
@@ -958,6 +995,7 @@ public:
             size_t j = i;
             const SessionState& ls = mtp ? st_ : kv_state(j);
             const core::OnDevice on(ls.dev);
+            cs_now = ls.pooled.stride();
             const bool quant = !mtp && m_.o.kv_quantized();
             const bool k5 = !mtp && m_.o.kv_k8v5;
             const core::ConversationKv& k = kv[i];
@@ -972,12 +1010,13 @@ public:
             bool ok;
             if (quant) {
                 const kernels::KvInt8& q = ls.kq[j];
-                ok = up(q.k, f.q8.k, split, k.k, rows) && up(q.v, f.q8.v, vsplit, k.v, vrows);
+                ok = up(q.k, f.q8.k, split, k.k, rows, q_row()) && up(q.v, f.q8.v, vsplit, k.v, vrows, v_row());
                 if (ok && !k5)
-                    ok = up(q.ks, f.q8.ks, split / q_per_scale(), k.k_scale, rows / q_per_scale()) &&
-                         up(q.vs, f.q8.vs, split / q_per_scale(), k.v_scale, rows / q_per_scale());
+                    ok = up(q.ks, f.q8.ks, split / q_per_scale(), k.k_scale, rows / q_per_scale(), q_row() / q_per_scale()) &&
+                         up(q.vs, f.q8.vs, split / q_per_scale(), k.v_scale, rows / q_per_scale(), q_row() / q_per_scale());
             } else {
-                ok = up(mtp ? st_.mtp_kc : ls.kc[j], f.k, split, k.k, rows) && up(mtp ? st_.mtp_vc : ls.vc[j], f.v, split, k.v, rows);
+                ok = up(mtp ? st_.mtp_kc : ls.kc[j], f.k, split, k.k, rows, row_bytes(false)) &&
+                     up(mtp ? st_.mtp_vc : ls.vc[j], f.v, split, k.v, rows, row_bytes(false));
             }
             if (!ok) return fail(m_.o.arch + ": a parked conversation has other caches");
         }

@@ -13,6 +13,26 @@ void* PooledKv::add(uint64_t per_cell, int64_t cells, std::string& err) {
     return p;
 }
 
+bool PooledKv::add_cells(const std::vector<uint64_t>& per_cell, int64_t cells, std::vector<void*>& at, std::string& err) {
+    if (stride_ != 0) {
+        err = "a session's cells are laid out once";
+        return false;
+    }
+    std::vector<uint64_t> off;
+    uint64_t pos = 0;
+    for (const uint64_t c : per_cell) {
+        off.push_back(pos);
+        pos += (c + 15) & ~(uint64_t) 15;
+    }
+    if (pos == 0) return true;
+    uint8_t* base = static_cast<uint8_t*>(add(pos, cells, err));
+    if (!base) return false;
+    stride_ = (int64_t) pos;
+    at.clear();
+    for (const uint64_t o : off) at.push_back(base + o);
+    return true;
+}
+
 void* PooledKv::add_fixed(uint64_t bytes, std::string& err) {
     auto a = std::make_unique<ElasticArray>();
     if (!a->open(bytes, err, 1)) return nullptr;

@@ -275,6 +275,13 @@ kernels::DecRecArgs gdn_args(Model& m, const Layer& L) {
     return a;
 }
 
+// the drafter's fp16 cache: its cells' stride (a pooled session's range)
+kernels::KvInt8 mtp_cells(const SessionState& st) {
+    kernels::KvInt8 q;
+    q.cs = st.pooled.stride();
+    return q;
+}
+
 void win_attn(Model& m, const Layer& L, uint16_t* kc, uint16_t* vc, int T, int64_t pos, cudaStream_t s,
               kernels::KvInt8 q8 = {}, kernels::KvFar far_kv = {}) {
     const Geometry& g = m.g;
@@ -904,7 +911,7 @@ struct SegCaches {
     kernels::KvFar far_kv;
 };
 SegCaches seg_caches(SessionState& st, int ai) {
-    if (ai < 0) return {st.mtp_kc, st.mtp_vc, {}, {}};
+    if (ai < 0) return {st.mtp_kc, st.mtp_vc, mtp_cells(st), {}};
     return {st.kc[(size_t) ai], st.vc[(size_t) ai], st.kq[(size_t) ai], st.far_kv[(size_t) ai]};
 }
 
@@ -1439,7 +1446,7 @@ bool mtp_chunk(Model& m, SessionState& st, const float* hid, const int32_t* tok,
     chunk_act(m, cat, d.fc.type, 2 * H, n, s);
     gemm(m, d.fc, b.tmp, n, s);
     kernels::to_bf16(b.tmp, residual(b), (int64_t) n * H, s);   // the chunk path's residual is BF16
-    chunk_attn(m, d.layer, st.mtp_kc, st.mtp_vc, n, c0, s, {}, true);
+    chunk_attn(m, d.layer, st.mtp_kc, st.mtp_vc, n, c0, s, mtp_cells(st), true);
     return cuda_ok("drafter history", err);
 }
 
@@ -1467,7 +1474,7 @@ void mtp_body(Model& m, SessionState& st, const float* hid, const int32_t* tok, 
     mtp_input(m, b.tmp, hid, b.cat, n, s);
     prod(m, d.fc, wact(m, b.cat, d.fc.type, 2 * H, n, s), b.tmp, n, s);
     kernels::to_bf16(b.tmp, b.x, (int64_t) n * H, s);
-    win_attn(m, d.layer, st.mtp_kc, st.mtp_vc, n, c0, s);
+    win_attn(m, d.layer, st.mtp_kc, st.mtp_vc, n, c0, s, mtp_cells(st));
     if (out) {
         win_ffn(m, d.layer, n, s);
         // the head's first rows (scaled), of which the last is read: the drafter's pick is a proposal, so it scores fewer rows

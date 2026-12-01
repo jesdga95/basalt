@@ -28,6 +28,13 @@ public:
     /// A cache of `per_cell` bytes a position over `cells` positions, reserved on the current device and backed on demand;
     /// its fixed address (null with `err` when the range cannot be reserved).
     void* add(uint64_t per_cell, int64_t cells, std::string& err);
+    /// Caches of `per_cell[i]` bytes a position over `cells` positions in one range, a position's cells side by side (each
+    /// at a 16-byte offset): cache i's cell p at at[i] + p * stride(). The range maps whole allocation granules as the
+    /// conversation grows, so a sequence's cells cost one granule of every position_bytes() x granule positions, not a
+    /// granule of every cache. False with `err` when the range cannot be reserved.
+    bool add_cells(const std::vector<uint64_t>& per_cell, int64_t cells, std::vector<void*>& at, std::string& err);
+    /// The bytes from one position's cells to the next in add_cells' range (0: none).
+    int64_t stride() const { return stride_; }
     /// A region of `bytes` (a session's recurrent state and window buffers) backed whole while any position is: by the
     /// first back(), given back by trim(0). Its fixed address (null with `err`).
     void* add_fixed(uint64_t bytes, std::string& err);
@@ -53,7 +60,7 @@ public:
 private:
     std::vector<std::unique_ptr<ElasticArray>> arrays_;
     std::vector<uint64_t> cell_, fixed_;   // per array: its bytes a position, or (cell 0) its whole bytes
-    int64_t backed_ = 0;
+    int64_t backed_ = 0, stride_ = 0;
     uint64_t unmapped_ = 0;
 };
 
