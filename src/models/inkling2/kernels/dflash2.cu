@@ -29,7 +29,7 @@ constexpr int kPer = kWidth / kThreads;   // 9
 constexpr int kQ8Block = 34;
 constexpr int kHeadNb = kWidth / 32;      // 72
 constexpr int kQ8Row = kHeadNb * kQ8Block;
-constexpr int kTopChunk = 4096;
+constexpr int kTopChunk = kDf2TopChunk;
 
 struct Q81 {
     half2 ds;
@@ -579,7 +579,8 @@ __global__ void __launch_bounds__(256) top16_part_kernel(const float* logits, in
 __global__ void __launch_bounds__(512) top16_rescore_kernel(const float2* part, const float2* part_lse, int chunks,
                                                             const void* __restrict__ head_q8, bool head_planes,
                                                             const Q81* hq, int n_vocab, float cap, int32_t* cand_out,
-                                                            float* tail_lse_out) {
+                                                            float* tail_lse_out, const int32_t* __restrict__ col_map,
+                                                            int n_cols) {
     constexpr int kSlots = 64 * kDf2TopK;   // 1024: every chunk's 16, then empty slots
     __shared__ float all_v[kSlots];
     __shared__ int all_id[kSlots];
@@ -603,7 +604,8 @@ __global__ void __launch_bounds__(512) top16_rescore_kernel(const float2* part, 
         int io = 0x7fffffff;
         if (idx < n_cand) {
             const float2 p = src[idx];
-            const int id = __float_as_int(p.y);
+            const int col = __float_as_int(p.y);
+            const int id = col_map ? (col >= 0 && col < n_cols ? __ldg(col_map + col) : -1) : col;
             if (id >= 0 && id < n_vocab) {
                 vo = p.x;
                 io = id;
@@ -736,11 +738,23 @@ __global__ void __launch_bounds__(512) top16_rescore_kernel(const float2* part, 
 // A token id, not an empty slot of top16 (id 0x7fffffff, logit -inf) or no previous token (< 0).
 __device__ __forceinline__ bool token_id(int32_t id) { return id >= 0 && id != 0x7fffffff; }
 
+// A selector row of token `id`: with a shortlist (col_of), its row among the card's shortlisted rows, or the whole table's
+// row in mapped host memory when the token is not listed; without one, the table's own row.
+__device__ __forceinline__ const uint16_t* sel_row(const uint16_t* rows, const uint16_t* all, const int32_t* col_of,
+                                                   int32_t id) {
+    if (!col_of) return rows + (int64_t) id * kDf2Rank;
+    const int32_t c = __ldg(col_of + id);
+    return c >= 0 ? rows + (int64_t) c * kDf2Rank : all + (int64_t) id * kDf2Rank;
+}
+
 __global__ void __launch_bounds__(512) select_kernel(const int32_t* meta, int meta_stride, const int32_t* cand,
                                                      const float* tail_lse, const float* g,
                                                      const uint16_t* __restrict__ pred,
                                                      const uint16_t* __restrict__ succ, int n_drafts, float cap,
-                                                     int32_t* ids_out, int ids_stride, float* conf_out, int conf_stride) {
+                                                     int32_t* ids_out, int ids_stride, float* conf_out, int conf_stride,
+                                                     const int32_t* __restrict__ col_of,
+                                                     const uint16_t* __restrict__ pred_all,
+                                                     const uint16_t* __restrict__ succ_all) {
     __shared__ __align__(16) float pg[kDf2Rank];
     __shared__ float sc_sh[kDf2TopK];
     __shared__ int32_t prev_s;
@@ -753,14 +767,14 @@ __global__ void __launch_bounds__(512) select_kernel(const int32_t* meta, int me
         const int r = s * n_drafts + d;
         const int32_t prev = d == 0 ? meta[s * meta_stride] : prev_s;
         if (tid < kDf2Rank)
-            pg[tid] = token_id(prev) ? bf16f(__ldg(pred + (int64_t) prev * kDf2Rank + tid)) * g[(int64_t) r * kDf2Rank + tid]
+            pg[tid] = token_id(prev) ? bf16f(__ldg(sel_row(pred, pred_all, col_of, prev) + tid)) * g[(int64_t) r * kDf2Rank + tid]
                                 : 0.f;
         __syncthreads();
 
         const int32_t id = cand[r * 2 * kDf2TopK + warp];
         float dot = 0.f;
         if (token_id(id)) {
-            const uint4 sv = __ldg(reinterpret_cast<const uint4*>(succ + (int64_t) id * kDf2Rank) + lane);
+            const uint4 sv = __ldg(reinterpret_cast<const uint4*>(sel_row(succ, succ_all, col_of, id)) + lane);
             const float4 p0 = reinterpret_cast<const float4*>(pg)[2 * lane];
             const float4 p1 = reinterpret_cast<const float4*>(pg)[2 * lane + 1];
             dot += p0.x * bf16f((uint16_t) (sv.x & 0xffffu));
@@ -912,26 +926,29 @@ size_t dflash2_top16_scratch_bytes(int max_rows, int n_vocab) {
 }
 
 void dflash2_top16(const float* logits, const void* head_q8, bool head_planes, const void* hq, int rows, int n_vocab,
-                   int64_t ld, float cap, void* scratch, int32_t* cand_out, float* tail_lse_out, void* stream) {
+                   int64_t ld, float cap, void* scratch, int32_t* cand_out, float* tail_lse_out, void* stream,
+                   const int32_t* col_map, int n_cols) {
     if (rows <= 0) return;
-    const int chunks = (n_vocab + kTopChunk - 1) / kTopChunk;
+    const int cols = col_map ? n_cols : n_vocab;   // the scored columns: the shortlist's, else the whole vocabulary
+    const int chunks = (cols + kTopChunk - 1) / kTopChunk;
     if (chunks > 64) throw std::runtime_error("inkling2 dflash2 top16: vocabulary exceeds 64 * 4096");
     auto* part = static_cast<float2*>(scratch);
     float2* part_lse = tail_lse_out ? part + (size_t) rows * chunks * kDf2TopK : nullptr;
     launch_pdl(top16_part_kernel, dim3((unsigned) rows, (unsigned) chunks), dim3(256), 0, (cudaStream_t) stream, logits,
-               n_vocab, ld, cap, part, part_lse);
+               cols, ld, cap, part, part_lse);
     launch_pdl(top16_rescore_kernel, dim3((unsigned) rows), dim3(512), 0, (cudaStream_t) stream, part, part_lse, chunks,
-               head_q8, head_planes, static_cast<const Q81*>(hq), n_vocab, cap, cand_out, tail_lse_out);
+               head_q8, head_planes, static_cast<const Q81*>(hq), n_vocab, cap, cand_out, tail_lse_out, col_map, cols);
     if (!stream) cudaDeviceSynchronize();
     check("top16");
 }
 
 void dflash2_select(const int32_t* meta, int meta_stride, const int32_t* cand, const float* tail_lse, const float* g,
                     const uint16_t* pred, const uint16_t* succ, int count, int n_drafts, float cap, int32_t* ids_out,
-                    int ids_stride, float* conf_out, int conf_stride, void* stream) {
+                    int ids_stride, float* conf_out, int conf_stride, void* stream, const int32_t* col_of,
+                    const uint16_t* pred_all, const uint16_t* succ_all) {
     if (count <= 0 || n_drafts <= 0) return;
     launch_pdl(select_kernel, dim3((unsigned) count), dim3(512), 0, (cudaStream_t) stream, meta, meta_stride, cand,
-               tail_lse, g, pred, succ, n_drafts, cap, ids_out, ids_stride, conf_out, conf_stride);
+               tail_lse, g, pred, succ, n_drafts, cap, ids_out, ids_stride, conf_out, conf_stride, col_of, pred_all, succ_all);
     if (!stream) cudaDeviceSynchronize();
     check("select");
 }

@@ -724,6 +724,185 @@ void test_select_empty() {
     cudaFree(ids_d); cudaFree(conf_d);
 }
 
+// The --draft-vocab shortlist: the head scores K columns, column c token map[c] (a scattered permutation of K of the
+// 200,064 ids). Against the CPU: stage 1's per-chunk best over the K columns, mapped to ids, the best 64 by (logit, id)
+// rescored on the whole Q8 head; the 16 kept ids exactly, their values, and the tail LSE over the shortlist's columns.
+void test_top16_shortlist(bool bench) {
+    constexpr int V = kVocab, R = 3, K = 3 * 4096 + 1000, LD = (K + 127) / 128 * 128;
+    const float cap = 30.0f;
+    const RescoreHead h = make_rescore_head(V, R);
+    std::vector<int32_t> map(V);
+    for (int i = 0; i < V; ++i) map[(size_t) i] = i;
+    uint64_t st = 0x2545f4914f6cdd1dull;
+    for (int i = V - 1; i > 0; --i) {   // Fisher-Yates, the first K kept
+        st ^= st << 13;
+        st ^= st >> 7;
+        st ^= st << 17;
+        std::swap(map[(size_t) i], map[(size_t) (st % (uint64_t) (i + 1))]);
+    }
+    map.resize(K);
+    // the head product's stride: whole 128-row tiles, the padding columns far above any real logit (top16 must not read them)
+    auto logits_h = randn((size_t) R * LD, 3.0f);
+    for (int r = 0; r < R; ++r)
+        for (int c = K; c < LD; ++c) logits_h[(size_t) r * LD + c] = 1e30f;
+    logits_h[(size_t) LD + 4096 + 5] = logits_h[(size_t) LD + 2 * 4096 + 9] = 12.5f;   // a logit tie across chunks
+
+    uint8_t* planes_d = dev(h.planes);
+    Q81h* hq_d = dev(h.hq);
+    float* logits_d = dev(logits_h);
+    int32_t* map_d = dev(map);
+    uint8_t* scr_d = zeros<uint8_t>(dflash2_top16_scratch_bytes(R, K));
+    int32_t* cand_d = zeros<int32_t>((size_t) R * 2 * kDf2TopK);
+    float* tail_d = zeros<float>((size_t) R * 2);
+    dflash2_top16(logits_d, planes_d, true, hq_d, R, V, LD, cap, scr_d, cand_d, tail_d, nullptr, map_d, K);
+    const auto cand = host(cand_d, (size_t) R * 2 * kDf2TopK);
+    const auto tail = host(tail_d, (size_t) R * 2);
+
+    bool ids_ok = true;
+    std::vector<float> got, got_tail;
+    std::vector<double> ref, ref_tail;
+    for (int r = 0; r < R; ++r) {
+        const float* lr = &logits_h[(size_t) r * LD];
+        auto cols = unary_order(lr, K);   // stage 1 over the shortlist's columns
+        std::vector<std::pair<float, int>> by_id;
+        for (int c : cols) by_id.push_back({lr[c], map[(size_t) c]});
+        std::sort(by_id.begin(), by_id.end(), [](const auto& a, const auto& b) { return a.first > b.first || (a.first == b.first && a.second < b.second); });
+        by_id.resize(std::min<size_t>(by_id.size(), kDf2Rescore));
+        std::vector<std::pair<double, int>> rs;
+        for (const auto& p : by_id) rs.push_back({rescore_ref(h, r, p.second), p.second});
+        std::sort(rs.begin(), rs.end(), [](const auto& a, const auto& b) { return a.first > b.first || (a.first == b.first && a.second < b.second); });
+        double m_all = -INFINITY, l_all = 0;
+        for (int c = 0; c < K; ++c) m_all = std::max(m_all, cap * std::tanh((double) lr[c] / cap));
+        for (int c = 0; c < K; ++c) l_all += std::exp(cap * std::tanh((double) lr[c] / cap) - m_all);
+        for (int k = 0; k < kDf2TopK; ++k) {
+            const int32_t id = cand[(size_t) r * 32 + k];
+            float gv;
+            std::memcpy(&gv, &cand[(size_t) r * 32 + 16 + k], 4);
+            if (id != rs[(size_t) k].second) ids_ok = false;
+            got.push_back(gv);
+            ref.push_back(rs[(size_t) k].first);
+            for (const auto& p : by_id)
+                if (p.second == id) l_all -= std::exp(cap * std::tanh((double) p.first / cap) - m_all);
+        }
+        got_tail.push_back(tail[2 * r]);
+        ref_tail.push_back(m_all);
+        got_tail.push_back(tail[2 * r + 1]);
+        ref_tail.push_back(l_all);
+    }
+    std::printf("  %-44s %s\n", "top16 shortlist: kept ids", ids_ok ? "exact PASS" : "FAIL");
+    if (!ids_ok) ++failures;
+    check_close("top16 shortlist: values", got, ref, 1e-5);
+    check_close("top16 shortlist: tail LSE vs double", got_tail, ref_tail, 1e-2);
+    if (bench) {   // us a call at 7 draft rows: a 32,768-token shortlist against the whole vocabulary, head rows out of L2
+        constexpr int D = kDf2Drafts, KS = 32768;
+        std::vector<int32_t> map32(map.begin(), map.end());
+        for (int i = (int) map32.size(); i < KS; ++i) map32.push_back((int32_t) ((size_t) i * 6151 % V));
+        std::vector<char> used((size_t) V, 0);
+        map32.clear();
+        for (int i = 0; (int) map32.size() < KS; ++i)
+            if (!used[(size_t) (i * 6151 % V)]) {
+                used[(size_t) (i * 6151 % V)] = 1;
+                map32.push_back(i * 6151 % V);
+            }
+        auto lg = randn((size_t) D * V, 3.0f);
+        auto hq7 = make_rescore_head(1, D).hq;
+        float* lg_d = dev(lg);
+        int32_t* m32_d = dev(map32);
+        Q81h* hq7_d = dev(hq7);
+        uint8_t* scr7 = zeros<uint8_t>(dflash2_top16_scratch_bytes(D, V));
+        int32_t* c7 = zeros<int32_t>((size_t) D * 2 * kDf2TopK);
+        float* t7 = zeros<float>((size_t) D * 2);
+        uint8_t* flush = zeros<uint8_t>((size_t) 192 << 20);
+        cudaStream_t st = nullptr;
+        cudaStreamCreate(&st);
+        cudaEvent_t e0, e1;
+        cudaEventCreate(&e0);
+        cudaEventCreate(&e1);
+        for (const bool shortlist : {false, true}) {
+            const int iters = 20;
+            double us = 0;
+            for (int i = 0; i < iters + 2; ++i) {
+                cudaMemsetAsync(flush, i & 0xff, (size_t) 192 << 20, st);   // head rows and logits out of L2
+                cudaEventRecord(e0, st);
+                dflash2_top16(lg_d, planes_d, true, hq7_d, D, V, shortlist ? KS : V, cap, scr7, c7, t7, st,
+                              shortlist ? m32_d : nullptr, KS);
+                cudaEventRecord(e1, st);
+                cudaEventSynchronize(e1);
+                float ms = 0;
+                cudaEventElapsedTime(&ms, e0, e1);
+                if (i >= 2) us += 1e3 * ms;
+            }
+            std::printf("  bench top16 %d rows x %d columns%s: %.1f us (after a 192 MiB flush)\n", D, shortlist ? KS : V,
+                        shortlist ? " (shortlist)" : "", us / iters);
+        }
+        cudaEventDestroy(e0);
+        cudaEventDestroy(e1);
+        cudaStreamDestroy(st);
+        cudaFree(lg_d); cudaFree(m32_d); cudaFree(hq7_d); cudaFree(scr7); cudaFree(c7); cudaFree(t7); cudaFree(flush);
+    }
+    cudaFree(planes_d); cudaFree(hq_d); cudaFree(logits_d); cudaFree(map_d); cudaFree(scr_d); cudaFree(cand_d); cudaFree(tail_d);
+}
+
+// The selector with a shortlist: the card holds the listed tokens' pred/succ rows, an unlisted token's row is read from
+// the whole tables in mapped host memory. Its ids and confidences bitwise those of the whole tables, with an unlisted
+// anchor and unlisted candidates among listed ones.
+void test_select_shortlist() {
+    const int n_dr = 7, V = 2048, count = 3;
+    const float cap = 30.0f;
+    const auto pred_h = bf16s(randn((size_t) V * kDf2Rank, 0.25f)), succ_h = bf16s(randn((size_t) V * kDf2Rank, 0.25f));
+    const auto g_h = randn((size_t) count * n_dr * kDf2Rank, 0.5f);
+    std::vector<int32_t> cand_h((size_t) count * n_dr * 32);
+    std::vector<float> tail_h((size_t) count * n_dr * 2);
+    for (int r = 0; r < count * n_dr; ++r) {
+        for (int c = 0; c < kDf2TopK; ++c) {
+            cand_h[(size_t) r * 32 + c] = (r * 131 + c * 97 + 11) % V;
+            const float lv = 4.0f - 0.3f * (float) c + 0.01f * (float) (r % 5);
+            std::memcpy(&cand_h[(size_t) r * 32 + 16 + c], &lv, 4);
+        }
+        tail_h[(size_t) 2 * r] = 2.0f;
+        tail_h[(size_t) 2 * r + 1] = 5.0f;
+    }
+    const std::vector<int32_t> meta_h = {1999, 0, 8, 0, 1500, 0};   // slots 0 and 2 start from unlisted anchors, slot 1 a listed one
+    std::vector<int32_t> col((size_t) V, -1), ids_list;
+    for (int t = 0; t < V; t += 2)
+        if (t != 1999 && t != 1500 && t % 6 != 4) ids_list.push_back(t);   // even tokens, a third of them left out
+    std::vector<uint16_t> pred_s(ids_list.size() * kDf2Rank), succ_s(ids_list.size() * kDf2Rank);
+    for (size_t c = 0; c < ids_list.size(); ++c) {
+        col[(size_t) ids_list[c]] = (int32_t) c;
+        std::memcpy(&pred_s[c * kDf2Rank], &pred_h[(size_t) ids_list[c] * kDf2Rank], kDf2Rank * 2);
+        std::memcpy(&succ_s[c * kDf2Rank], &succ_h[(size_t) ids_list[c] * kDf2Rank], kDf2Rank * 2);
+    }
+    uint16_t *pred_d = dev(pred_h), *succ_d = dev(succ_h), *pred_sd = dev(pred_s), *succ_sd = dev(succ_s);
+    void *pred_host = nullptr, *succ_host = nullptr, *pred_view = nullptr, *succ_view = nullptr;
+    cudaHostAlloc(&pred_host, pred_h.size() * 2, cudaHostAllocMapped);
+    cudaHostAlloc(&succ_host, succ_h.size() * 2, cudaHostAllocMapped);
+    std::memcpy(pred_host, pred_h.data(), pred_h.size() * 2);
+    std::memcpy(succ_host, succ_h.data(), succ_h.size() * 2);
+    cudaHostGetDevicePointer(&pred_view, pred_host, 0);
+    cudaHostGetDevicePointer(&succ_view, succ_host, 0);
+    float *g_d = dev(g_h), *tail_d = dev(tail_h);
+    int32_t *cand_d = dev(cand_h), *meta_d = dev(meta_h), *col_d = dev(col);
+    int32_t* ids_a = zeros<int32_t>((size_t) count * kDf2Block);
+    int32_t* ids_b = zeros<int32_t>((size_t) count * kDf2Block);
+    float* conf_a = zeros<float>((size_t) count * kDf2Block);
+    float* conf_b = zeros<float>((size_t) count * kDf2Block);
+    dflash2_select(meta_d, 2, cand_d, tail_d, g_d, pred_d, succ_d, count, n_dr, cap, ids_a, kDf2Block, conf_a, kDf2Block,
+                   nullptr);
+    dflash2_select(meta_d, 2, cand_d, tail_d, g_d, pred_sd, succ_sd, count, n_dr, cap, ids_b, kDf2Block, conf_b, kDf2Block,
+                   nullptr, col_d, static_cast<const uint16_t*>(pred_view), static_cast<const uint16_t*>(succ_view));
+    const auto ia = host(ids_a, (size_t) count * kDf2Block), ib = host(ids_b, (size_t) count * kDf2Block);
+    const auto ca = host(conf_a, (size_t) count * kDf2Block), cb = host(conf_b, (size_t) count * kDf2Block);
+    bool listed_unlisted = false;
+    for (int r = 0; r < count * n_dr; ++r)
+        for (int c = 0; c < kDf2TopK; ++c) listed_unlisted |= col[(size_t) cand_h[(size_t) r * 32 + c]] < 0;
+    const bool ok = ia == ib && std::memcmp(ca.data(), cb.data(), ca.size() * 4) == 0 && listed_unlisted;
+    std::printf("  %-44s %s\n", "select shortlist: ids + conf vs whole tables", ok ? "bitwise PASS" : "FAIL");
+    if (!ok) ++failures;
+    cudaFree(pred_d); cudaFree(succ_d); cudaFree(pred_sd); cudaFree(succ_sd); cudaFree(g_d); cudaFree(tail_d);
+    cudaFree(cand_d); cudaFree(meta_d); cudaFree(col_d); cudaFree(ids_a); cudaFree(ids_b); cudaFree(conf_a); cudaFree(conf_b);
+    cudaFreeHost(pred_host); cudaFreeHost(succ_host);
+}
+
 // The selection's cutoffs, exact against the CPU. A 200,064-row head: in row 0 the 64th and 65th candidates tie on their
 // logit and their head rows are equal and far above the rest (only the lower id is rescored, and kept first), and the 16th
 // and 17th kept tie on their rescore (the lower id kept); row 1 has -inf logits. A 12,298-row head (a last chunk of 10
@@ -892,6 +1071,8 @@ int main(int argc, char** argv) {
     test_top16_and_selector();
     test_top16_rescore(bench);
     test_top16_cutoffs();
+    test_top16_shortlist(bench);
+    test_select_shortlist();
     test_select_empty();
     test_head_screen(bench);
     return failures ? 1 : 0;
