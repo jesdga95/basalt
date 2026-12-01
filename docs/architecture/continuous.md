@@ -9,15 +9,21 @@ one. It builds on [batched decoding](batching.md): the rounds, the driver and th
 - **Slots are state slots.** A model whose sessions back their cells from a pool (`ModelSession::kv_back`) has slots that
   cost their recurrent state and small buffers alone. Such an engine says `continuous=1` and runs every request in a slot,
   a lone one too (its window is the solo window), so no request moves between the solo session and a slot.
-- **A slot costs nothing idle.** A session's own device buffers (the dense stack's recurrent state and window buffers, Gemma 4's
-  window rings and logits) are a fixed region of the pool (`core::PooledKv::add_fixed`), mapped with its first position and
-  given back with its last; its window graphs go with them and are counted in the pool's budget meanwhile
-  (`PooledKv::set_unmapped`). A running slot costs at least its region and one allocation step of every cache.
-- **No `--parallel` needed.** A model makes up to 64 slots (`--max-running` caps them) while the pool keeps room for a slot
-  running beside a conversation of 65536 positions (the dense stack) or for one conversation of the whole context (Gemma 4);
-  the pool always holds one conversation of the whole context. Requests past the slots, or past the pool, queue.
-- **Admission by pages.** A request is admitted when the pool backs its prompt and first window (`admit_room`); otherwise it
-  waits (`BWAIT`) for a slot's end. Idle conversations leave VRAM for it first, to RAM or disk.
+- **A slot costs nothing idle.** A session's own device buffers (the dense stack's recurrent state, Gemma 4's window rings
+  and logits) are a fixed region of the pool (`core::PooledKv::add_fixed`), mapped with its first position and given back
+  with its last; its window graphs go with them and are counted in the pool's budget meanwhile (`PooledKv::set_unmapped`).
+  Rows that live only until a window's commit (the dense stack's GDN rows) sit in the model-wide window scratch.
+- **Cells in one range.** The dense stack lays a session's per-position caches out side by side in one range
+  (`PooledKv::add_cells`): every KV kernel takes the cell stride (`kernels::KvInt8::cs`, `kv_cells.cuh`), and the range maps
+  one allocation granule for every granule's worth of positions, not one granule of every cache. A running slot costs its
+  region and one granule.
+- **No `--parallel` needed.** A model makes up to 64 slots (`--max-running` caps them, the batch window's segments bound
+  them) while the pool still holds one conversation of the whole context: single-stream context never shrinks for slots.
+  Requests past the slots, or past the pool, queue.
+- **Admission by pages.** A request is admitted when the pool backs its whole prompt and first window (`admit_room`, vLLM's
+  full-prompt check); otherwise it waits (`BWAIT`). The server's lines are first come, first served (vLLM's FCFS): once a
+  request waits for room only the oldest asks again, and no request passes an older one for a slot. Idle conversations
+  leave VRAM for it first, to RAM or disk.
 - **Swap preemption.** When the pool cannot back a running slot's next window, the newest running slot is preempted: its
   cells (`save_cells`) and its running state (`running_state`) go to RAM and its pages back. A request longer than every
   running conversation that the pool cannot back preempts the newest running slots; a shorter one waits for a slot's end.
@@ -47,8 +53,9 @@ the prompt path.
 A batch admission reads its prompt one grid chunk at a time on a worker thread while the serving thread runs the other
 slots' rounds. The model's `prefill_chunk` makes its card current itself (`PrefillRequest::beside` says windows run beside
 it) and shares no scratch, stream or session with decode windows. The step policy is vLLM's chunked prefill: after each
-round the chunk may read `model::step_tokens(rows)` prompt tokens' worth of its layers (`model/beside.hpp`), then the next
-round runs. The chunk runs at the greatest stream priority and the windows at the lowest; the chunk holds its next layers
+round of `rows` rows the chunk may read `model::step_tokens(rows)` = 2048 less those rows of prompt tokens' worth of its
+layers (`model/beside.hpp`), then the next round runs. A read gives way at a chunk boundary to a much shorter waiting
+request when the server asks (`BYIELD`): its slot keeps the part read, and the same request goes on from there. The chunk runs at the greatest stream priority and the windows at the lowest; the chunk holds its next layers
 while a round's drafts run (`beside_yield`), so short launches never queue behind its long blocks. The rounds go on whatever
 waits in the engine's queue behind the read (the next request's command is taken once the read is done either way). A model
 spends the budget between slices of its layers with `model::beside_take`; Gemma 4's short pieces beside windows run on a
