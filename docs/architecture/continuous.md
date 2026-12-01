@@ -66,6 +66,15 @@ grow may move meanwhile; it never widens its chunk (the wider chunk takes its me
 rings and convolution rings are a fixed region of the pool, mapped with its first position, so a served pack makes 64 slots
 with no `--parallel` and an idle one costs its counters alone; a lone conversation's placement is the one-slot placement.
 
+DeepSeek-V4.1-Flash keeps most experts in RAM and in the file, and its tier adapts as windows run: a window's CPU experts take
+a kernel by the window's rows and a batch's rows reach other experts than one slot's, so its requests are not the same alone
+and batched, before this scheduler as after it (with `--diag-tier-frozen` too). It keeps that behavior: its compressed caches
+come from a per-card `core::SharedKvPool` (a layer's `core::PooledKv` counts rows), sized from what the weights and sessions
+leave, and the expert tier still gives its copies way to the caches as they grow. Its prompt path shares the tier, the CPU
+pool and the second cards' shares with the windows, so a slot's read takes the canonical grid on the serving thread and the
+windows run between its chunks (`PrefillRequest::between`): such a chunk gives the tier back at its end, so the windows run on
+the whole tier, and the next chunk opens the prompt path as the read planned it.
+
 ## Row classes
 
 A step holds two classes of rows, and each class keeps one arithmetic whatever the rows beside it:
@@ -95,7 +104,8 @@ spends the budget between slices of its layers with `model::beside_take`; Gemma 
 side scratch of their own. A model that cannot read
 beside windows returns 0 from `prefill_window_rows`, and its reads stay exclusive. A chunk shorter than the model's
 `prefill_beside_rows` (one it reads as decode windows, on the windows' own scratch) is read on the serving thread between
-rounds, as is every chunk of a model that returns more rows than its grid.
+rounds, as is every chunk of a model that returns more rows than its grid (`PrefillRequest::between` says the windows run
+between its chunks).
 
 ## The hooks a model provides
 
