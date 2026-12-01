@@ -50,6 +50,7 @@ private:
         uint32_t skip = 0;        ///< bytes of the read before the wanted ones
         uint32_t copy = 0;        ///< wanted bytes
         uint8_t* dst = nullptr;
+        bool direct = false;      ///< lands in dst without a staging copy (offset, length and dst are 4096-aligned)
     };
     void run();
     bool read_direct(const std::vector<Blob>& blobs);
