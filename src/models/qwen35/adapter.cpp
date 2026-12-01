@@ -219,8 +219,8 @@ private:
         moe_ = is_moe(gg);
         dense::Options o = run_options(gg, req.max_context, req.sessions, req.spec, req.draft, req.vision, req.kv, req.kv_resident,
                                        req.diag_mtp_drafter);
-        // the routed-expert model on one card backs its sessions' cells from a pool (dense::Options::kv_pool)
-        o.kv_pool = moe_ && req.kv_pool && req.gpus.cards.size() < 2 && o.kv_resident == 0;
+        // on one card, with every cell on it, the sessions' cells come from a pool (dense::Options::kv_pool)
+        o.kv_pool = req.kv_pool && req.gpus.cards.size() < 2 && o.kv_resident == 0;
         const bool want_block = o.drafter == dense::Drafter::Block, want_mtp = o.drafter == dense::Drafter::Mtp;
         if (moe_ && (req.gpus.cards.size() > 1 || want_block)) {
             err = "qwen35moe: one card and the pack's MTP drafter only";
@@ -841,9 +841,9 @@ public:
     PreTokenizer pretokenizer() const override { return {"qwen35", program::tokenizer::pretok_qwen35}; }
     model::TokenNames token_names() const override { return program::qwen_token_names(); }
     program::grammar::ToolForm tool_form() const override { return program::qwen_tool_form(); }
-    // rows of a batch window; with the KV pool (the routed-expert model on one card) the slots are state slots, as many
-    // as kMaxRunning, their windows packed into batch windows of kBatch rows
-    int max_slots() const override { return moe_ ? kMaxRunning : dense::kBatch; }
+    // with the KV pool the slots are state slots, as many as kMaxRunning, their windows packed into batch windows of
+    // kBatch rows
+    int max_slots() const override { return kMaxRunning; }
     program::GpuModes gpu_modes() const override { return {2, 8, 0}; }   // peer: one prompt stage; split: up to 8 cards
 
     bool parse_flag(const std::string& a, model::FlagArgs& args, program::CommonOptions& o, int& code) const override {
@@ -883,9 +883,9 @@ public:
             basalt::log::error("basalt qwen35", "--spec %d: 0 (off) to 16", o.spec);
             return 2;
         }
-        // a served routed-expert model on one card runs many requests at once with no --batch: its slots cost their
-        // recurrent state alone (the KV pool), so up to kRunningDefault run and the rest queue
-        if (moe_ && o.serve && o.batch == 0 && o.kv_pool && o.gpus.cards.size() < 2 && o.kv_resident == 0) o.batch = kRunningDefault;
+        // a served model on one card runs many requests at once with no --batch: its slots cost their recurrent state
+        // alone (the KV pool), so up to kRunningDefault run and the rest queue
+        if (o.serve && o.batch == 0 && o.kv_pool && o.gpus.cards.size() < 2 && o.kv_resident == 0) o.batch = kRunningDefault;
         if (!o.spec_given) o.spec = has_drafter(o.model) ? default_spec() : 0;
         if (o.spec >= 2 && !has_drafter(o.model)) {
             basalt::log::warn("basalt qwen35", "--spec %d off: the pack has no drafter layer", o.spec);
