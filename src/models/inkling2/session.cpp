@@ -511,6 +511,12 @@ public:
         return true;
     }
 
+    // The server's own buffers are in place: the copies' count takes them in, once (InklingModel::settle_start).
+    model::Result prepare() override {
+        if (model::Result r = m_.settle_start(); !r.ok()) return r;
+        return m_.wedged() ? wedged() : model::Result{};
+    }
+
     model::Result decode_window(const model::DecodeRequest& r) override {
         if (r.n_tokens < 1) return {model::Status::Error, "inkling2: an empty window"};
         if (stale_ && r.pos > 0) return stale();

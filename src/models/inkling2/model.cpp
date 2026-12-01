@@ -1028,6 +1028,7 @@ model::Result InklingModel::attach(const model::LoadRequest&, std::vector<std::u
                           (double) free_b / (double) kMiB);
         log_copy_change("startup", before);
     }
+    loaded_ = true;
     return {};
 }
 
@@ -1064,6 +1065,35 @@ bool InklingModel::trim_copies() {
 }
 
 uint64_t InklingModel::late_room() const { return spare_ ? kLateRoom : 0; }
+
+model::Result InklingModel::settle_start() {
+    if (!loaded_ || start_settled_ || wedged()) return {};
+    start_settled_ = true;
+    const bool recount = copies() && !lent_ && !copies_retired_ && loaned() == 0;
+    if (!recount && !spare_) return {};
+    size_t free_b = 0, total_b = 0;
+    if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {   // the count stays as it was
+        (void) cudaGetLastError();
+        return {model::Status::Error, "inkling2: the card's free memory could not be read after the server took its buffers"};
+    }
+    uint64_t free_now = free_b;
+    if (recount) {
+        const int64_t before = card_copies();
+        room_ = (int64_t) free_b;
+        if (!give_back(held_free(kCardSpare) + late_room(), [&] { return room(); }, [&] { return promoted(); },
+                       [&](uint64_t bytes, uint64_t& freed) { return demote(bytes, freed); })) {
+            log_copy_change("serving start failed", before);
+            return {model::Status::Error, "inkling2: expert copies could not go back to RAM for the server's buffers"};
+        }
+        log_copy_change("serving start", before, 0, true);
+        free_now = room();
+    }
+    if (spare_ && free_now < spare_)
+        return {model::Status::Error, "inkling2: --vram-reserve-mib " + std::to_string(spare_ / kMiB) +
+                                          " MiB cannot be met beside the server's buffers: only " + std::to_string(free_now / kMiB) +
+                                          " MiB free; lower --max-context or --spec, or use a bigger card"};
+    return {};
+}
 
 void InklingModel::sync_room() {
     size_t free_b = 0, total_b = 0;

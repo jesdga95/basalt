@@ -165,6 +165,11 @@ public:
     uint64_t room() const { return room_ > 0 ? (uint64_t) room_ : 0; }
     void account(int64_t mapped) { room_ -= mapped; }
     void sync_room();
+    /// Once a model, at the sessions' prepare after loading: what the server took on the card since (its checkpoint spare),
+    /// before any request, comes into the count. The count reads the card again and copies go back until the card's spare is
+    /// free, as at startup; an asked --vram-reserve-mib is checked against what is free then. Later calls change nothing.
+    /// An error when the card cannot be read, a copy could not go back, or the asked reserve is not met.
+    model::Result settle_start();
     /// Resizes the card's copies so that `free_bytes` are free: copies go back to RAM when short, return while there is
     /// room. False, with nothing moved, when even no copy at all leaves that much; false when the copies could not go back.
     bool resize_reserve(uint64_t free_bytes);
@@ -296,6 +301,8 @@ private:
     uint64_t spare_ = 0;   ///< --vram-reserve-mib: the free VRAM the copies leave (0: each step's own default)
     bool lent_ = false;
     bool wedged_ = false;
+    bool loaded_ = false;          ///< attach finished: settle_start may run
+    bool start_settled_ = false;   ///< settle_start ran
     std::vector<std::pair<int32_t, int32_t>> spill_order_;
     std::vector<void*> copy_;
     CopyHeat heat_;
