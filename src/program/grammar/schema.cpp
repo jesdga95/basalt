@@ -393,6 +393,34 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
                     .push_back(literal(form.param_open + m.first + (raw ? form.param_mid_text : form.param_mid_value)) + " " + value + " " + literal(form.param_close));
             }
         }
+        // An open object takes free-form parameters after the declared ones: no `properties`, an empty one, or an
+        // `additionalProperties` that is not `false`.  Without this the XML form could write only the declared tags, so
+        // a proxy or deferred tool (no properties) could only be called with no arguments at all (#995).
+        std::string extra_item;
+        const JsonValue* addl = params && params->is(Type::Object) ? params->get("additionalProperties") : nullptr;
+        const bool open = (addl && !(addl->is(Type::Bool) && !addl->b)) || !props ||
+                          (props->is(Type::Object) && props->members.empty());
+        if (open) {
+            const std::string name = c.add_rule(fn_id + "-param-name", "[a-zA-Z_] [a-zA-Z0-9_.-]*");
+            bool raw_extra = true;
+            std::string value;
+            if (addl && addl->is(Type::Object)) {   // additionalProperties as a schema types the free-form values
+                try {
+                    SchemaDocument d = build_schema_document(*addl, params);
+                    value = c.add_schema(fn_id + "-param-value", *d.root);
+                    raw_extra = false;
+                } catch (const std::exception& e) {
+                    err = "tools: " + nm->s + ": additionalProperties: " + e.what();
+                    return "";
+                }
+            }
+            if (raw_extra) {
+                if (text_rule.empty()) text_rule = add_free_text(c, form.text_end);
+                value = text_rule;
+            }
+            extra_item = literal(form.param_open) + " " + name + " " + literal(raw_extra ? form.param_mid_text : form.param_mid_value) +
+                         " " + value + " " + literal(form.param_close);
+        }
         // As llama.cpp's Qwen3-Coder parser (common/chat-peg-parser.cpp permute, parsers/qwen3-coder.cpp): the required
         // parameters in any order, each once (one rule per set still to write; past max_permute they keep the declared
         // order), then the optional ones in any order, repeatable.
@@ -414,6 +442,7 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
             body = req_rule[((size_t) 1 << n) - 1] + " ";
         }
         if (!opt_items.empty()) body += "(" + c.add_rule(fn_id + "-opt", join(opt_items, " | ")) + ")* ";
+        if (!extra_item.empty()) body += "(" + extra_item + ")* ";
         fns.push_back(c.add_rule(fn_id, literal(form.fn_open + nm->s + form.fn_mid) + " " + body + literal(form.fn_close)));
     }
     const std::string one = "(" + join(fns, " | ") + ")";

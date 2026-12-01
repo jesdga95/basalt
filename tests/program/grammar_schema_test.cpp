@@ -112,7 +112,11 @@ static const char* kTools = R"([
       "unit":{"type":"string","enum":["c","f"]},"tags":{"type":"array","items":{"type":"string"}}},
     "required":["city","metric"]}},
   {"name":"ping","parameters":{"type":"object","properties":{}}},
-  {"type":"function","function":{"name":"set_flag","parameters":{"type":"object","properties":{"on":{"type":"boolean"},"note":{}},"required":["on"]}}}
+  {"type":"function","function":{"name":"set_flag","parameters":{"type":"object","properties":{"on":{"type":"boolean"},"note":{}},"required":["on"]}}},
+  {"name":"cronjob_manage","parameters":{"type":"object","additionalProperties":true}},
+  {"name":"deferred","parameters":{"type":"object"}},
+  {"name":"typed_open","parameters":{"type":"object","properties":{"a":{"type":"string"}},"required":["a"],"additionalProperties":{"type":"integer"}}},
+  {"name":"strict","parameters":{"type":"object","properties":{"on":{"type":"boolean"}},"required":["on"],"additionalProperties":false}}
 ])";
 
 static bool call_ok(const std::shared_ptr<const Grammar>& g, const std::string& t) { return ok(g, t); }
@@ -159,6 +163,24 @@ static void test_tools() {
     CHECK(call_ok(g, "<tool_call>\n<function=set_flag>\n<parameter=on>\nfalse\n</parameter>\n<parameter=note>\nhi there\n</parameter>\n</function>\n</tool_call>"));
     // two calls
     CHECK(call_ok(g, "<tool_call>\n<function=ping>\n</function>\n</tool_call>\n<tool_call>\n<function=ping>\n</function>\n</tool_call>"));
+    // an open object takes free-form parameters: no properties at all, or additionalProperties not false (#995)
+    const std::string open_call = "<tool_call>\n<function=cronjob_manage>\n<parameter=action>\nlist\n</parameter>\n</function>\n</tool_call>";
+    CHECK(call_ok(g, open_call));
+    CHECK(call_ok(g, "<tool_call>\n<function=cronjob_manage>\n</function>\n</tool_call>"));
+    CHECK(call_ok(g, "<tool_call>\n<function=cronjob_manage>\n<parameter=action>\nlist\n</parameter>\n<parameter=limit>\n2\n</parameter>\n</function>\n</tool_call>"));
+    CHECK(call_ok(g, "<tool_call>\n<function=deferred>\n<parameter=action>\nlist\n</parameter>\n</function>\n</tool_call>"));
+    // a free-form name may carry the dots and dashes MCP and proxy tools use
+    CHECK(call_ok(g, "<tool_call>\n<function=cronjob_manage>\n<parameter=a.b_c-1>\nx y\n</parameter>\n</function>\n</tool_call>"));
+    CHECK(!pre(g, "<tool_call>\n<function=cronjob_manage>\n<parameter=>\nx"));
+    // additionalProperties as a schema types the free-form values, and the declared ones still come first
+    const std::string typed = "<tool_call>\n<function=typed_open>\n<parameter=a>\nx\n</parameter>\n";
+    CHECK(call_ok(g, typed + "<parameter=n>\n3\n</parameter>\n</function>\n</tool_call>"));
+    CHECK(call_ok(g, typed + "</function>\n</tool_call>"));
+    CHECK(!pre(g, typed + "<parameter=n>\n\"3"));
+    CHECK(!pre(g, "<tool_call>\n<function=typed_open>\n<parameter=n>\n3"));   // a is required
+    // additionalProperties false stays closed
+    CHECK(call_ok(g, "<tool_call>\n<function=strict>\n<parameter=on>\ntrue\n</parameter>\n</function>\n</tool_call>"));
+    CHECK(!pre(g, "<tool_call>\n<function=strict>\n<parameter=on>\ntrue\n</parameter>\n<parameter=extra>\n1"));
     // stays inactive until the trigger
     Triggers tr;
     tr.words = {basalt::program::grammar::tool_form().trigger};
@@ -276,7 +298,9 @@ static void test_request() {
     CHECK(r.grammar && err.empty() && r.triggers.words.size() == 1);
     GrammarState s(r.grammar, r.triggers);
     CHECK(!s.active() && s.accept("ok <tool_call>\n<function=ping>\n<parameter=n>\n5\n</parameter>\n</function>\n</tool_call>") && s.accepting());
-    CHECK(!s.allows("<tool_call>\n<function=pong>\n<parameter=n>"));
+    // a tool that declares no properties is free-form: the model names its parameters (#995)
+    GrammarState p(r.grammar, r.triggers);
+    CHECK(p.accept("<tool_call>\n<function=pong>\n<parameter=n>\n5\n</parameter>\n</function>\n</tool_call>") && p.accepting());
     auto named = grammar_from_request(R"({"kind":"tools","tool_choice":{"type":"function","function":{"name":"pong"}},"tools":[{"type":"function","function":{"name":"ping"}},{"type":"function","function":{"name":"pong"}}]})", err);
     GrammarState n(named.grammar, named.triggers);
     CHECK(named.grammar && !n.allows("<tool_call>\n<function=ping>") && n.allows("<tool_call>\n<function=pong>"));
