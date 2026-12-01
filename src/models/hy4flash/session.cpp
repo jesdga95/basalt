@@ -19,6 +19,7 @@
 #include "basalt/core/progress.hpp"
 #include "basalt/core/file_reads.hpp"
 #include "basalt/kernels/bf16_gemv.hpp"
+#include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/kernels/dense_ops.hpp"
@@ -2570,13 +2571,15 @@ private:
     static constexpr int kCpuMaxRows = 1024;    // the most rows the CPU takes of a layer
     // The split's prices (prefill::cpu_take): the CPU's expert-weight read rate per pool worker, and the share of its link's
     // rate at which the main card stages and runs RAM experts.
-    static constexpr double kCpuWorkerBytesPerMs = 1.35e6, kCpuMsPerRow = 0.008, kCardLinkShare = 0.85;
+    static constexpr double kCpuWorkerBytesPerMsAvx512 = 2.67e6, kCpuWorkerBytesPerMsAvx2 = 1.35e6;
+    static constexpr double kCpuMsPerRowAvx512 = 0.006, kCpuMsPerRowAvx2 = 0.008, kCardLinkShare = 0.85;
     double link_bytes_ = -1;   // the main card's link (NVML), read once
     prefill::CpuBusRates cpu_rates() {
         if (link_bytes_ < 0) link_bytes_ = core::device_rates(m_.device()).link_bytes;
+        const bool avx512 = kernels::cpu::cpu_avx512_ok();
         prefill::CpuBusRates r;
-        r.cpu_bytes_per_ms = kCpuWorkerBytesPerMs * tier_->pool()->workers();
-        r.cpu_ms_per_row = kCpuMsPerRow;
+        r.cpu_bytes_per_ms = (avx512 ? kCpuWorkerBytesPerMsAvx512 : kCpuWorkerBytesPerMsAvx2) * tier_->pool()->workers();
+        r.cpu_ms_per_row = avx512 ? kCpuMsPerRowAvx512 : kCpuMsPerRowAvx2;
         r.card_bytes_per_ms = link_bytes_ / 1000.0 * kCardLinkShare;
         return r;
     }
