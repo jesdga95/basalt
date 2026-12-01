@@ -113,10 +113,6 @@ Flow Request::parse() {
         }
     }
 
-    // a fixed-text replay judges the drafts exactly: relaxed drafting would keep a draft the target's draw disagreed
-    // with, which would make two drafting rules look alike
-    if (req_ppl_force != 0) req_relax = 0.0f;
-
     // a sampling value out of range is refused, never changed (the server refuses it first: config.checked_sampling)
     const char* bad = nullptr;
     if (!std::isfinite(req_temperature) || req_temperature < 0.0f) bad = "temperature: a number >= 0";
