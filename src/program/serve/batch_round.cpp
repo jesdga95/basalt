@@ -63,10 +63,10 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     w.T = std::max(1, std::min(own > 0 ? own : w.confident ? sl.n_dr + 1 : bpolicy->window(sl.dprob, sl.n_dr), most));
     w.from_sfx = false;
     w.match = 0;
-    if (sl.sfx && most >= 2) {   // a lookup proposal, as in the solo loop: a long match may take the window from the drafts
+    if (sl.sfx && most >= 2) {   // a lookup proposal, as in the solo loop; a lone slot's long match may take the window from the drafts
         const int k = sl.sfx->propose(most - 1, sl.sbuf);
         w.match = sl.sfx->last_match();
-        const bool allow_override = w.match >= basalt::spec::SuffixDrafter::LONG_ORDER && (sl.n_dr == 0 || sl.dprob[0] < 0.85f);
+        const bool allow_override = lone_round && w.match >= basalt::spec::SuffixDrafter::LONG_ORDER && (sl.n_dr == 0 || sl.dprob[0] < 0.85f);
         if (k > 0 && (sl.n_dr == 0 || sl.sbuf[0] == sl.dr[0] || allow_override)) {
             const basalt::spec::DraftPolicy::Pick pk = own > 0 ? bpolicy->choose(w.T, k, w.match)
                                                            : bpolicy->choose_window(sl.dprob, std::min(sl.n_dr, most - 1), k, w.match);
@@ -233,8 +233,8 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
     w.line = line;
     w.fin = fin;
     w.want = fin == nullptr && s.max_window() > 1 ? drafts_ahead(T, s.max_window()) : 0;
-    // as in the solo loop: no drafter pass when prompt lookup already holds a long, reliable match at the new tail
-    if (w.want > 0 && sl.sfx) {
+    // a lone slot as the solo loop: no drafter pass when prompt lookup already holds a long, reliable match at the new tail
+    if (w.want > 0 && sl.sfx && lone_round) {
         const int k = sl.sfx->propose(s.max_window() - 1, sl.sbuf);
         const int m = sl.sfx->last_match();
         if (m >= 2 * basalt::spec::SuffixDrafter::LONG_ORDER && k >= basalt::spec::SuffixDrafter::LONG_ORDER && bpolicy->lookup_rate(m) >= 0.90)
@@ -266,8 +266,8 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
             std::printf("ERR %s\n", r.message.c_str());
             return false;
         }
-        // as in the solo loop: confident drafts that re-enter text the conversation holds go on from it (prompt lookup)
-        if (sl.sfx && sl.n_dr >= 4 && sl.n_dr < max_n) {
+        // a lone slot as the solo loop: confident drafts that re-enter text the conversation holds go on from it (prompt lookup)
+        if (lone_round && sl.sfx && sl.n_dr >= 4 && sl.n_dr < max_n) {
             double joint = 1.0;
             for (int i = 0; i < sl.n_dr; ++i) joint *= (double) sl.dprob[i];
             if (joint >= 0.60) {
@@ -323,6 +323,7 @@ bool Runtime::batch_round() {
         if (bs[(size_t) b].active && slot_ready(b)) act.push_back(b);
     }
     if (act.empty()) return true;
+    lone_round = act.size() == 1;
     const auto failed = [&](const std::string& m) {
         std::printf("ERR %s\n", m.c_str());
         return false;
