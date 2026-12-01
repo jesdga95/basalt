@@ -24,7 +24,7 @@
   "cpu": "Intel Core Ultra 5 250K Plus, 18 cores",
   "ram_gbps": 71.6,
   "os": "Linux",
-  "quant": "NVFP4-DQ6_K",
+  "quant": "NVFP4",
   "kv": "int8",
   "prefill_16k_tps": 5331.5,
   "prefill_64k_tps": 6717.7,
