@@ -1045,6 +1045,10 @@ bool SessionRuntime::next_batch_window() {
     pool_ready_.assign(bs.size(), 1);
     int ready = 0, newest = -1;
     for (const int b : order) {
+        if (pipeline_slot_inflight(b)) {   // already backed before stage 0 and currently running on card 1
+            ++ready;
+            continue;
+        }
         const BSlot& sl = bs[(size_t) b];
         const int64_t want = std::min<int64_t>(sl.p + sessions_[(size_t) b]->max_window(), o.max_context);
         const basalt::model::Result r = pool_back(b, want, true);
@@ -1266,6 +1270,7 @@ Flow SessionRequest::read_to(int64_t to) {
                 if (r.ok() && at < text_end) {
                     if (!prompt_decode_windows(start, [&] { return rt_.prompt_window_ready(); },
                                                [&] { return rt_.next_batch_window(); })) return Flow::error;
+                    if (!rt_.drain_split_pipeline()) return Flow::error;
                     if (runtime_.halted()) { cancelled = true; return Flow::quit; }
                     continue;   // the synchronized chunk already reported its progress
                 }
