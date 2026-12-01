@@ -93,9 +93,13 @@ std::string chrome_json(const Event* ev, size_t n, int pid, const char* reason, 
     return out;
 }
 
+// Leaked on purpose and never destroyed: a std::exit with the recorder on then neither meets a joinable std::thread
+// in a destructor (std::terminate, an abort and a core dump) nor destroys the mutex, the condition variable and the
+// rings under a thread that may still be waiting or draining - the OS ends that thread with the process.  A clean
+// exit stops the thread anyway: serve's ~Runtime (program/serve/state.hpp) calls stop().
 Recorder& Recorder::get() {
-    static Recorder r;
-    return r;
+    static Recorder* const r = new Recorder();
+    return *r;
 }
 
 std::string Recorder::clean_reason(const char* reason) {

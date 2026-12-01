@@ -83,9 +83,12 @@ constexpr uint8_t kUnbound = 0xFF;                    ///< thread_lane before bi
 inline thread_local uint8_t thread_lane = kUnbound;   ///< the calling thread's lane (bind_lane)
 inline std::atomic<uint64_t> unbound_drops{0};        ///< events dropped because their thread bound no lane
 
+/// the table, never destroyed, for the reason given at Recorder::get(): an exit with the recorder on must not free it
+/// under the thread that may still be draining it or under a producer that may still push.  disable_rings() still
+/// frees the rings themselves on a normal stop.
 inline std::array<std::unique_ptr<Ring>, kLanes>& rings() {
-    static std::array<std::unique_ptr<Ring>, kLanes> table;
-    return table;
+    static auto* const table = new std::array<std::unique_ptr<Ring>, kLanes>();
+    return *table;
 }
 
 /// the lane's ring, or nullptr (no such lane, or the rings are not enabled)
