@@ -294,16 +294,18 @@ def norm_bus(bus) -> str:
 
 
 def parse_cards(words) -> dict[str, dict]:
-    """INFO cards=<bus>/<expert slots>/<GB/s or ->/<expert MiB>/<KV MiB or ->;... as
-    {bus: {expert_slots, h2d_gbps, experts, kv}} (experts and kv in bytes; kv None when the engine does not say)."""
+    """INFO cards=<bus>/<expert slots>/<GB/s or ->/<expert MiB>/<KV MiB or ->/<fixed weights MiB or ->;... as
+    {bus: {expert_slots, h2d_gbps, experts, kv, weights}} (experts, kv and weights in bytes; kv None when the engine
+    does not say; weights None when the line is the old five fields or the engine does not count the card's bytes)."""
     out = {}
     for part in str(words or "").split(";"):
         f = part.split("/")
-        if len(f) != 5:
+        if len(f) not in (5, 6):
             continue
         try:
             out[norm_bus(f[0])] = {"expert_slots": int(f[1]), "h2d_gbps": None if f[2] == "-" else float(f[2]),
-                                   "experts": int(f[3]) << 20, "kv": None if f[4] == "-" else int(f[4]) << 20}
+                                   "experts": int(f[3]) << 20, "kv": None if f[4] == "-" else int(f[4]) << 20,
+                                   "weights": None if len(f) < 6 or f[5] == "-" else int(f[5]) << 20}
         except ValueError:
             continue
     return out
@@ -354,8 +356,9 @@ def engine_facts(info: dict) -> tuple[dict, list[list[int]]]:
 
 def hardware_view(now: dict, static: dict, info: dict, cards: dict, l3: list[list[int]]) -> dict:
     """The sampler's reading with what needs the engine: each card's experts, measured link and VRAM split (the expert
-    slots, the KV cache when the engine says, and the rest of what is in use: weights, workspaces, other processes), the
-    load of each L3 group of processors (a CCD), and RAM split into the engine's expert tier, the page cache and the rest."""
+    slots, the KV cache when the engine says, the card's fixed weights when it counts them, and the rest of what is in
+    use: the CUDA context, workspaces and other processes), the load of each L3 group of processors (a CCD), and RAM
+    split into the engine's expert tier, the page cache and the rest."""
     hw = dict(now)
     bus = {g.get("index"): norm_bus(g.get("bus")) for g in static.get("gpus") or []}
     gpus = []
@@ -363,8 +366,9 @@ def hardware_view(now: dict, static: dict, info: dict, cards: dict, l3: list[lis
         c = cards.get(bus.get(g.get("index")), {})
         used, parts = g.get("mem_used"), None
         if c and isinstance(used, int):
-            kv = c["kv"] or 0
-            parts = {"experts": c["experts"], "kv": c["kv"], "other": max(0, used - c["experts"] - kv)}
+            kv, wt = c["kv"] or 0, c["weights"] or 0
+            parts = {"experts": c["experts"], "kv": c["kv"], "weights": c["weights"],
+                     "other": max(0, used - c["experts"] - kv - wt)}
         gpu = {**g, "expert_slots": c.get("expert_slots"), "h2d_gbps": c.get("h2d_gbps"), "vram_parts": parts}
         if "peer_slots" in c:
             gpu["peer_slots"] = c["peer_slots"]

@@ -17,6 +17,7 @@ int dispatch(Context& context) {
     auto& no_spec = *context.no_spec;
     auto& err = *context.err;
     auto& main_link_gbps = *context.main_link_gbps;
+    auto& cuda0_fixed_bytes = *context.cuda0_fixed_bytes;
     auto& g = *context.g;
     auto& K = *context.K;
     auto& profile = *context.profile;
@@ -159,6 +160,7 @@ int dispatch(Context& context) {
             .no_spec = no_spec,
             .err = err,
             .main_link_gbps = main_link_gbps,
+            .cuda0_fixed_bytes = cuda0_fixed_bytes,
             .g = g,
             .K = K,
             .profile = profile,

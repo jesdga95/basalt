@@ -192,11 +192,13 @@ class Hardware(unittest.TestCase):
                                              "missing_host_copy": 4, "destination_in_flight": 5}})
 
     def test_cards_and_groups(self):
-        self.assertEqual(parse_cards("0000:01:00.0/9052/52.1/23869/512;0000:08:00.0/5497/-/14500/0;bad/1/2"),
-                         {"0:1:0.0": {"expert_slots": 9052, "h2d_gbps": 52.1, "experts": 23869 << 20, "kv": 512 << 20},
-                          "0:8:0.0": {"expert_slots": 5497, "h2d_gbps": None, "experts": 14500 << 20, "kv": 0}})
+        self.assertEqual(parse_cards("0000:01:00.0/9052/52.1/23869/512/8320;0000:08:00.0/5497/-/14500/0;bad/1/2"),
+                         {"0:1:0.0": {"expert_slots": 9052, "h2d_gbps": 52.1, "experts": 23869 << 20, "kv": 512 << 20,
+                                       "weights": 8320 << 20},
+                          "0:8:0.0": {"expert_slots": 5497, "h2d_gbps": None, "experts": 14500 << 20, "kv": 0,
+                                      "weights": None}})
         self.assertEqual(parse_l3("0-2,8;3-4"), [[0, 1, 2, 8], [3, 4]])
-        info = {"cards": "0000:01:00.0/9052/52.1/20480/-;0000:08:00.0/5497/-/10240/0", "cpu_l3": "0-1;2-3", "expert_slots": 388}
+        info = {"cards": "0000:01:00.0/9052/52.1/20480/-/8192;0000:08:00.0/5497/-/10240/0/0", "cpu_l3": "0-1;2-3", "expert_slots": 388}
         cards, l3 = engine_facts(info)
         self.assertEqual(info, {"expert_slots": 14549})                      # every card's experts, one count
         now = {"gpus": [{"index": 0, "mem_used": 30 << 30}, {"index": 1, "mem_used": 12 << 30}], "cpu_cores": [10.0, 30.0, 50.0, 50.0], "ram_used": 100 << 30,
@@ -204,8 +206,10 @@ class Hardware(unittest.TestCase):
         static = {"gpus": [{"index": 0, "bus": "0000:01:00.0"}, {"index": 1, "bus": "00000000:08:00.0"}]}
         hw = hardware_view(now, static, {"ram_experts_mib": 60 << 10}, cards, l3)
         self.assertEqual([(g["expert_slots"], g["h2d_gbps"]) for g in hw["gpus"]], [(9052, 52.1), (5497, None)])
-        self.assertEqual([g["vram_parts"] for g in hw["gpus"]], [{"experts": 20 << 30, "kv": None, "other": 10 << 30},
-                                                                 {"experts": 10 << 30, "kv": 0, "other": 2 << 30}])
+        self.assertEqual([g["vram_parts"] for g in hw["gpus"]], [{"experts": 20 << 30, "kv": None, "weights": 8 << 30,
+                                                                  "other": 2 << 30},
+                                                                 {"experts": 10 << 30, "kv": 0, "weights": 0,
+                                                                  "other": 2 << 30}])
         self.assertEqual(hw["cpu_ccd"], [20.0, 50.0])
         self.assertEqual(hw["ram_parts"], {"experts": 60 << 30, "page_cache": 20 << 30, "other": 40 << 30})
         self.assertNotIn("cpu_cores", hw)

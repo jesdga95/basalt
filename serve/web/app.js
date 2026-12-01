@@ -700,21 +700,26 @@ function sbTable(G, H, names) {
   return h + `</div><div class="gpu agg"><div class="gh"><span class="gn">All ${G.length} GPUs</span></div><div class="gch">`
     + sbLoad(series("util"), mean, "Mean load") + sbPower(series("power"), sum("power"), sum("power_limit") || null) + `</div></div>`;
 }
-// a labelled stacked bar: each segment's name and value sit under its start; one too narrow for its label keeps only a tooltip
+// a labelled stacked bar: each segment's name and value sit under its start, and show only when the segment is at
+// least as wide as that text (a narrower one keeps its full name and bytes in the tooltip); parts: [label, colour,
+// bytes, tooltip name?] — the abbreviated label is measured, the tooltip carries the whole term
 function labelledBar(parts, T, px) {
-  let at = 0, end = -1;
+  let at = 0;
   const segs = parts.map(p => { const w = p[2] / T * 100, c = { ...p, at, w }; at += w; return c; });
-  segs.forEach(c => { const need = (Math.max(c[0].length, 4) * 7 + 10) / px * 100; c.show = c.at >= end && c.at + need <= 101; c.right = !c.show && c.at + c.w >= 99.9 && 100 - need >= end; if (c.show) end = c.at + need; });
-  return `<div class="lbar"><div class="sbar">${segs.map(c => `<i style="width:${c.w.toFixed(2)}%;background:${c[1]}" title="${c[0]} ${gib(c[2])} GiB"></i>`).join("")}</div>`
-    + `<div class="lb">${segs.filter(c => c.show || c.right).map(c => `<span style="${c.right ? "right:0;align-items:flex-end" : `left:${c.at.toFixed(2)}%`}"><em>${c[0]}</em><b>${gib(c[2])}</b></span>`).join("")}</div></div>`;
+  segs.forEach(c => { c.show = c.w >= (Math.max(c[0].length, 4) * 7 + 10) / px * 100; });
+  return `<div class="lbar"><div class="sbar">${segs.map(c => `<i style="width:${c.w.toFixed(2)}%;background:${c[1]}" title="${esc(c[3] || c[0])} ${gib(c[2])} GiB"></i>`).join("")}</div>`
+    + `<div class="lb">${segs.filter(c => c.show).map(c => `<span style="left:${c.at.toFixed(2)}%"><em>${c[0]}</em><b>${gib(c[2])}</b></span>`).join("")}</div></div>`;
 }
-// the expert slots, the KV cache (when the engine says) and the rest in use: weights, workspaces, other processes
-const VP = [["experts", "Experts", "var(--t-vram)"], ["kv", "KV", "var(--t-peer)"], ["other", "Other", "var(--fg-2)"]];
+// the expert slots, the KV cache (when the engine says), the card's fixed weights (when it counts them) and the rest
+// in use: the CUDA context and workspaces. Without a weight count the engine's own bytes stay under the "Other" name.
+const VP = w => [["experts", "Exp", "var(--t-vram)", "Experts in VRAM slots"], ["kv", "KV", "var(--t-peer)", "KV cache"]]
+  .concat(w ? [["weights", "Wts", "var(--fg-3)", "Fixed weights on this card"]] : [])
+  .concat([["other", w ? "Ctx" : "Other", "var(--fg-2)", w ? "CUDA context and workspaces" : "Weights, workspaces, other processes"]]);
 function vramSplit(g, px) {
   const v = g.vram_parts, T = g.mem_total || 1;
   // always draw the labelled bar: the label row is part of the column's height, so a card without
   // a component breakdown must not stretch its graphs and drop its VRAM bar relative to its peer
-  const parts = (v ? VP.filter(p => v[p[0]] > 0).map(p => [p[1], p[2], v[p[0]]])
+  const parts = (v ? VP(v.weights != null).filter(p => v[p[0]] > 0).map(p => [p[1], p[2], v[p[0]], p[3]])
                    : [["In use", "var(--fg-2)", g.mem_used || 0]])
     .concat([["Free", "var(--basalt-800)", Math.max(0, T - g.mem_used)]]);
   return labelledBar(parts, T, px);

@@ -179,6 +179,7 @@ public:
         double h2d_gbps = 0;
         uint64_t expert_bytes = 0;
         int64_t kv_bytes = -1;
+        int64_t weights_bytes = -1;   // the card’s fixed weight bytes, -1 while the model does not count them
     };
     virtual std::vector<CardFacts> card_facts() { return {}; }
     virtual void stats_peer_slots() {}

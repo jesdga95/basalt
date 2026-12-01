@@ -450,7 +450,7 @@ public:
     std::vector<CardFacts> card_facts() override {
         std::vector<CardFacts> out;
         for (const basalt::model::ModelSession::CardExperts& c : sessions_[0]->experts_by_card())
-            out.push_back({c.device, c.slots, 0.0, c.bytes, out.empty() ? -1 : 0});
+            out.push_back({c.device, c.slots, 0.0, c.bytes, out.empty() ? -1 : 0, c.weights_bytes});
         // every session's KV is on the main card; a second card holds experts only
         int64_t kv = 0;
         for (const auto& s : sessions_) kv = kv < 0 || s->kv_bytes() < 0 ? -1 : kv + s->kv_bytes();

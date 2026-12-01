@@ -141,7 +141,8 @@ void Runtime::stats_tick(bool force) {
         if (cudaDeviceGetPCIBusId(bus, sizeof bus, c.device) != cudaSuccess) continue;
         if (c.h2d_gbps > 0) std::snprintf(gbps, sizeof gbps, "%.1f", c.h2d_gbps);
         cards += (cards.empty() ? "" : ";") + std::string(bus) + "/" + std::to_string(c.expert_slots) + "/" + gbps + "/" +
-                 std::to_string(c.expert_bytes >> 20) + "/" + (c.kv_bytes >= 0 ? std::to_string(c.kv_bytes >> 20) : "-");
+                 std::to_string(c.expert_bytes >> 20) + "/" + (c.kv_bytes >= 0 ? std::to_string(c.kv_bytes >> 20) : "-") +
+                 "/" + (c.weights_bytes >= 0 ? std::to_string(c.weights_bytes >> 20) : "-");
     }
     if (!cards.empty() && cards != cards_sent_) {
         cards_sent_ = cards;
