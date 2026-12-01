@@ -120,6 +120,13 @@ uint64_t PooledKv::backing() const {
     return n;
 }
 
+uint64_t PooledKv::cell_backing() const {
+    uint64_t n = 0;
+    for (size_t i = 0; i < arrays_.size(); ++i)
+        if (cell_[i] > 0) n += arrays_[i]->backed();
+    return n;
+}
+
 uint64_t PooledKv::fixed_bytes() const {
     uint64_t n = 0;
     for (uint64_t f : fixed_) n += f;

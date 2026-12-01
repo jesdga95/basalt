@@ -52,6 +52,8 @@ public:
     int64_t backed() const { return backed_; }
     /// The device bytes the caches map now.
     uint64_t backing() const;
+    /// ... of them the per-position caches (the fixed regions left out).
+    uint64_t cell_backing() const;
     /// One position's bytes across the caches.
     uint64_t position_bytes() const;
     /// The fixed regions' bytes (backed once anything is).
