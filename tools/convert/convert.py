@@ -5,7 +5,7 @@
     python3 tools/convert/convert.py --gguf MODEL-00001-of-0000N.gguf --sections-from BASE.basalt --out MODEL.basalt [--name NAME] [--force]
     python3 tools/convert/convert.py --gguf MODEL-00001-of-0000N.gguf --hf-dir HF_DIR --out MODEL.basalt [--name NAME] [--force]
     python3 tools/convert/convert.py --gguf Hy4-flash-BF16.gguf --nvfp4 --hf-dir HF_DIR --mmproj MMPROJ.gguf [--dfly FILE] --out MODEL.basalt \\
-        [--dense-q6k] [--name NAME] [--workers N] [--force]
+        [--experts-q6k LAYERS] [--dense-q6k] [--name NAME] [--workers N] [--force]
     python3 tools/convert/convert.py --verify PACK.basalt --gguf MODEL-00001-of-0000N.gguf
     python3 tools/convert/convert.py --dspark FILE --into PACK.basalt --undo-dir DIR
     python3 tools/convert/convert.py --sections-from BASE.basalt --checkpoint DIR --out MODEL.basalt [--dense-q8-0] [--mtp-dense FILE] \\
@@ -26,8 +26,9 @@ Inputs
   --hf-dir DIR       hy_v4_flash only: the tencent/Hy4-flash directory (LICENSE and config.json are embedded, the
                      weights are not read); the pack is the GGUF's tensors as they are, with the next-n block as mtp/*
   --nvfp4            hy4flash: the release pack from the BF16 GGUF (tools/convert/hy4flash_bf16.py): routed experts rounded
-                     to NVFP4, projections to Q8_0 (--dense-q6k: Q6_K where rows are whole blocks), the Engram table to
-                     E4M3; needs --hf-dir (its tokenizer files must equal the GGUF's); --dfly FILE adds the drafter
+                     to NVFP4 (--experts-q6k LAYERS: Q6_K on selected MoE layers, e.g. 1-8,17-33 or all), projections to
+                     Q8_0 (--dense-q6k: Q6_K where rows are whole blocks), the Engram table to E4M3; needs --hf-dir (its
+                     tokenizer files must equal the GGUF's); --dfly FILE adds the drafter
   --verify PACK      read PACK back against its source --gguf: every section's SHA-256, and every source tensor's
                      bytes (type, shape and SHA-256) at the place the pack's index and layout name; writes nothing.
                      A pack made with --nvfp4 is checked by repeating its roundings
@@ -900,6 +901,8 @@ def main():
                     help="gemma4: the layers (e.g. 0,5,10-12) whose routed experts are MXFP8; the others are NVFP4")
     ap.add_argument("--nvfp4", action="store_true",
                     help="hy4flash: from the BF16 GGUF, the routed experts as NVFP4, projections Q8_0, the Engram table E4M3 (needs --hf-dir)")
+    ap.add_argument("--experts-q6k", metavar="LAYERS",
+                    help="with --nvfp4: the MoE layers (e.g. 1-8,17-33 or all) whose routed experts are Q6_K; the others are NVFP4")
     ap.add_argument("--dense-q6k", action="store_true", help="with --nvfp4: the attention, shared-expert and dense FFN projections as Q6_K")
     ap.add_argument("--into", metavar="PACK.basalt", help="with --dspark or --dfly: add it to this pack, whose other sections stay as they are")
     ap.add_argument("--undo-dir", metavar="DIR", help="with --into: a new directory for what --roll-back restores")
@@ -956,6 +959,8 @@ def main():
         ap.error("--dfly takes --into and --undo-dir, or --nvfp4")
     if a.dense_q6k and not a.nvfp4:
         ap.error("--dense-q6k needs --nvfp4")
+    if a.experts_q6k and not a.nvfp4:
+        ap.error("--experts-q6k needs --nvfp4")
     if a.verify:
         if not a.gguf or a.out or a.sections_from or a.checkpoint or a.dspark or a.dflash2:
             ap.error("--verify takes --gguf and nothing else")
@@ -1036,7 +1041,7 @@ def main():
         ap.error(f"missing input: {a.gguf[0]}")
     if a.nvfp4:
         if a.sections_from or a.mtp_source or a.mtp_dense or a.draft_vocab or a.dspark:
-            ap.error("--nvfp4 takes --gguf, --hf-dir, --mmproj, --dfly, --dense-q6k, --name, --workers, --dry-run, --no-vision and --force")
+            ap.error("--nvfp4 takes --gguf, --hf-dir, --mmproj, --dfly, --experts-q6k, --dense-q6k, --name, --workers, --dry-run, --no-vision and --force")
         if source_architecture(Path(a.gguf[0])) != "hy_v4_flash" or not a.hf_dir:
             ap.error("--nvfp4 takes a hy_v4_flash BF16 GGUF and --hf-dir")
         if not a.mmproj and not a.no_vision:

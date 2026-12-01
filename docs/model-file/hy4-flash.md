@@ -16,7 +16,10 @@ python3 tools/convert/convert.py --verify Hy4-flash-NVFP4.basalt --gguf Hy4-flas
 ```
 
 - Routed experts (layers 1 to 41) NVFP4 (type 40): blobs `[gate | up | down]` and an FP32 tail `{s_gate, s_up, s_down, 0}`; per matrix the tensor scale amax / (6 x 448), per 16 values the UE4M3 scale with the least squared error among half
-  to four times amax / 6 (the 27B pack's rounding).
+  to four times amax / 6 (the 27B pack's rounding). Passing `--experts-q6k LAYERS` (for example `--experts-q6k 1-8,17-33` for
+  the `25L Q6_K / 16L NVFP4` hybrid pack, or `--experts-q6k all` for uniform `41L Q6_K`) rounds those MoE layers to `Q6_K`
+  (type 14, least-squares 16-value group scales, blobs `[gate | up | down]` with no tail, `5,806,080` bytes/expert vs
+  `3,981,328` for `NVFP4`) and records `experts_q6k_layers` in `meta.quantized_from` so `--verify` repeats the mixed rounding.
 - The BF16 projections (attention, latent, shared expert, dense FFN, Engram key/value, indexer, embedding) Q8_0 in ggml's reference
   rounding; `--dense-q6k` makes the projections with whole 256-value rows Q6_K. The head stays BF16 (the engine rounds it to Q8_0 as it
   loads); norms, hc, router and biases F32 as stored.

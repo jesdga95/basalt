@@ -2,7 +2,9 @@
 
   experts / experts.layout  the routed experts rounded once to NVFP4 (ggml type 40), the 27B pack's rounding: per matrix
                             the tensor scale amax / (6 x 448), per 16 values the UE4M3 scale of least squared error
-                            near amax / 6; blobs [gate | up | down] plus the FP32 tail {s_gate, s_up, s_down, 0}
+                            near amax / 6; blobs [gate | up | down] plus the FP32 tail {s_gate, s_up, s_down, 0}. With
+                            `--experts-q6k LAYERS` (e.g. `1-8,17-33` or `all`), those MoE layers are rounded to Q6_K
+                            (type 14, least-squares 16-value group scales, blobs [gate | up | down] with no tail).
   gguf / dense / dense.index  every other tensor: BF16 projections as Q8_0 (Q6_K with --dense-q6k where rows are whole
                             256-value blocks and the tensor is one of Q6K_TARGETS), F32 tensors as stored, the head
                             (F32 holding BF16 values) as BF16
@@ -94,21 +96,29 @@ def bf16_values(buf) -> np.ndarray:
 
 
 def _expert_job(args):
-    """Blobs of experts [e0, e1) of one layer: each [gate | up | down] NVFP4 blocks and the FP32 scale tail."""
-    mats, e0, e1 = args             # mats: three (path, offset, rows, cols) of the whole [expert, rows, cols] tensors
+    """Blobs of experts [e0, e1) of one layer: NVFP4 ([gate | up | down] + FP32 tail) or Q6_K ([gate | up | down])."""
+    mats, e0, e1, ty = args         # mats: three (path, offset, rows, cols) of the whole [expert, rows, cols] tensors
     out = []
     for e in range(e0, e1):
-        tail = []
-        for path, off, rows, cols in mats:
-            nb = rows * cols * 2
-            x = bf16_values(pread(path, off + e * nb, nb)).reshape(rows, cols)
-            if not np.isfinite(x).all():
-                return f"expert {e}: a non-finite value"
-            gs = Q.fp4q_global(float(np.abs(x).max()))
-            codes, sc = Q.fp4q_rows(x, gs)
-            out.append(C.nvfp4_rows(codes, sc).tobytes())
-            tail.append(gs)
-        out.append(np.array(tail + [0.0], dtype="<f4").tobytes())
+        if ty == "Q6_K":
+            for path, off, rows, cols in mats:
+                nb = rows * cols * 2
+                x = bf16_values(pread(path, off + e * nb, nb))
+                if not np.isfinite(x).all():
+                    return f"expert {e}: a non-finite value"
+                out.append(S.q6_k(x))
+        else:
+            tail = []
+            for path, off, rows, cols in mats:
+                nb = rows * cols * 2
+                x = bf16_values(pread(path, off + e * nb, nb)).reshape(rows, cols)
+                if not np.isfinite(x).all():
+                    return f"expert {e}: a non-finite value"
+                gs = Q.fp4q_global(float(np.abs(x).max()))
+                codes, sc = Q.fp4q_rows(x, gs)
+                out.append(C.nvfp4_rows(codes, sc).tobytes())
+                tail.append(gs)
+            out.append(np.array(tail + [0.0], dtype="<f4").tobytes())
     return b"".join(out)
 
 
@@ -178,10 +188,40 @@ def die_on(x):
     return x
 
 
+def parse_expert_layers(spec: str | None, available: list[int]) -> frozenset[int]:
+    """Parse `--experts-q6k` layer spec (`1-8,17-33`, `1,3,5`, or `all`) against the model's MoE layer ids."""
+    if not spec or not spec.strip():
+        return frozenset()
+    s = spec.strip()
+    if s.lower() == "all":
+        return frozenset(available)
+    avail = set(available)
+    out: set[int] = set()
+    for part in s.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        lo_s, sep, hi_s = part.partition("-")
+        try:
+            lo = int(lo_s)
+            hi = int(hi_s) if sep else lo
+        except ValueError:
+            raise S.ConvertError(f"--experts-q6k: invalid layer spec {part!r} (expected e.g. 1-8,17-33 or all)")
+        if hi < lo:
+            raise S.ConvertError(f"--experts-q6k: inverted range {part!r}")
+        for l in range(lo, hi + 1):
+            if l not in avail:
+                raise S.ConvertError(f"--experts-q6k: layer {l} is not an MoE layer (available: {available[0]}..{available[-1]})")
+            out.add(l)
+    if not out:
+        raise S.ConvertError(f"--experts-q6k: empty layer spec {spec!r}")
+    return frozenset(out)
+
+
 class Plan:
     """What the pack holds, from the BF16 GGUF's tensor table alone."""
 
-    def __init__(self, model: S.SourceModel, q6k: bool):
+    def __init__(self, model: S.SourceModel, q6k: bool, expert_q6k: str | frozenset[int] | None = None):
         self.model, self.q6k = model, q6k
         T = {n: w[1] for n, w in model.where.items()}
         self.paths = {n: w[2] for n, w in model.where.items()}
@@ -203,10 +243,30 @@ class Plan:
             if self.dims not in (None, dims):
                 raise S.ConvertError(f"layer {l}: the expert matrices differ in shape from layer {exps[0]}'s")
             self.dims = dims
+        if isinstance(expert_q6k, str):
+            self.expert_q6k_layers = parse_expert_layers(expert_q6k, exps)
+        else:
+            self.expert_q6k_layers = frozenset(expert_q6k or ())
+            unknown = self.expert_q6k_layers - set(exps)
+            if unknown:
+                raise S.ConvertError(f"--experts-q6k: layers {sorted(unknown)} are not MoE layers")
+        if self.expert_q6k_layers:
+            for r, (_rows, cols) in zip(ROLES, self.dims):
+                if cols % S.Q6K_BLOCK:
+                    raise S.ConvertError(f"--experts-q6k: expert {r} rows of {cols} values are not whole Q6_K blocks (256)")
         self.blob = sum(rows * S.nvfp4_row_bytes(cols) for rows, cols in self.dims) + S.NVFP4_TAIL
-        self.expert_bytes = len(exps) * self.n_expert * self.blob
-        self.layout = [(l, TYPE_ID["NVFP4"], TYPE_ID["NVFP4"], i * self.n_expert * self.blob, self.blob)
-                       for i, l in enumerate(exps)]
+        self.q6k_blob = (sum(rows * (cols // S.Q6K_BLOCK) * S.Q6K_BYTES for rows, cols in self.dims)
+                         if self.expert_q6k_layers else 0)
+        self.layout = []
+        off = 0
+        for l in exps:
+            if l in self.expert_q6k_layers:
+                ty_id, blob = TYPE_ID["Q6_K"], self.q6k_blob
+            else:
+                ty_id, blob = TYPE_ID["NVFP4"], self.blob
+            self.layout.append((l, ty_id, ty_id, off, blob))
+            off += self.n_expert * blob
+        self.expert_bytes = off
         # every other tensor: name -> (how, stored type)
         self.how: dict[str, tuple[str, str]] = {}
         for n, t in T.items():
@@ -240,13 +300,18 @@ class Plan:
         names = [f"blk.{l}.ffn_{r}_exps.weight" for r in ROLES]
         mats = [(self.model.abs_range(n)[0], self.model.abs_range(n)[1], rows, cols)
                 for n, (rows, cols) in zip(names, self.dims)]
-        return [(mats, e, min(e + EXPERTS_PER_JOB, self.n_expert)) for e in range(0, self.n_expert, EXPERTS_PER_JOB)]
+        ty = "Q6_K" if l in self.expert_q6k_layers else "NVFP4"
+        return [(mats, e, min(e + EXPERTS_PER_JOB, self.n_expert), ty) for e in range(0, self.n_expert, EXPERTS_PER_JOB)]
 
     def expert_chunks(self, pool):
         for l in self.layers:
             for b in S.bounded_imap(pool, _expert_job, self.expert_jobs(l), 64):
                 yield die_on(b)
-            print(f"  layer {l} experts", flush=True)
+            if self.expert_q6k_layers:
+                ty = "Q6_K" if l in self.expert_q6k_layers else "NVFP4"
+                print(f"  layer {l} experts ({ty})", flush=True)
+            else:
+                print(f"  layer {l} experts", flush=True)
 
     # -- the `gguf` section's tensors, in file order
     def parts(self, pool):
@@ -333,6 +398,7 @@ def build(a, Job, DryWriter, fingerprint, source_record, source_tensors, export_
     out = Path(a.out)
     dry = getattr(a, "dry_run", False)
     q6k = bool(a.dense_q6k)
+    experts_q6k = getattr(a, "experts_q6k", None)
     if out.exists() and not a.force:
         raise SystemExit(f"convert: {out} exists (use --force to overwrite)")
     paths = S.expand_shards(Path(a.gguf[0])) if len(a.gguf) == 1 else [Path(p) for p in a.gguf]
@@ -349,7 +415,7 @@ def build(a, Job, DryWriter, fingerprint, source_record, source_tensors, export_
         ARCH.check(kv, own)
         hf_meta = ARCH.hf_meta(hf_dir)
         check_tokenizer(kv, hf_dir)
-        plan = Plan(model, q6k)
+        plan = Plan(model, q6k, experts_q6k)
         dense = plan.dense()
     except (S.ConvertError, KeyError) as e:
         raise SystemExit(f"convert: {e}")
@@ -362,7 +428,14 @@ def build(a, Job, DryWriter, fingerprint, source_record, source_tensors, export_
         if head[:4] != b"GGUF" or ARCH.projector_type.encode() not in head:
             raise SystemExit(f"convert: {mmproj} is not a {ARCH.projector_type} projector GGUF")
     dfly_meta = dfly_record(dfly, hf_meta["hf_config"]) if dfly is not None else None
-    name = a.name or DEFAULT_NAME + (" Q6K" if q6k else "")
+    if a.name:
+        name = a.name
+    elif plan.expert_q6k_layers and len(plan.expert_q6k_layers) == len(plan.layers):
+        name = "Hy4-flash Q6_K" + (" dense-Q6K" if q6k else "")
+    elif plan.expert_q6k_layers:
+        name = "Hy4-flash Hybrid Q6_K/NVFP4" + (" Q6K" if q6k else "")
+    else:
+        name = DEFAULT_NAME + (" Q6K" if q6k else "")
     partial, w = (None, DryWriter()) if dry else S.stage_pack(out)
     job = Job(w)
     hist = [None]
@@ -428,6 +501,9 @@ def build(a, Job, DryWriter, fingerprint, source_record, source_tensors, export_
                     "source": "BF16 GGUF", "experts": "NVFP4: per matrix tensor scale amax / (6 x 448), per 16 values the "
                     "UE4M3 scale of least squared error among half to four times amax / 6 (as the 27B pack); blobs "
                     "[gate | up | down] and the FP32 tail {s_gate, s_up, s_down, 0}",
+                    **({"experts_q6k_layers": sorted(plan.expert_q6k_layers),
+                        "experts_q6k": "Q6_K (least-squares 16-value group scales), blobs [gate | up | down] with no tail"}
+                       if plan.expert_q6k_layers else {}),
                     "dense": "Q6_K (least-squares 16-value group scales) where Q6K_TARGETS names the tensor and rows are whole "
                     "256-value blocks, else Q8_0 (ggml reference rounding)" if q6k else "Q8_0 (ggml reference rounding)",
                     "dense_variant": "Q6_K" if q6k else "Q8_0", "head": "BF16 (the F32 values are BF16 numbers)",
@@ -492,7 +568,7 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
         ggufs = [Path(p) for p in first_gguf]
         paths = S.expand_shards(ggufs[0]) if len(ggufs) == 1 else ggufs
     model = S.SourceModel(paths, frozenset())
-    plan = Plan(model, q["dense_variant"] == "Q6_K")
+    plan = Plan(model, q["dense_variant"] == "Q6_K", frozenset(q.get("experts_q6k_layers") or ()))
     print(f"{pack}: {len(m.names())} sections, {Path(pack).stat().st_size} bytes; source {len(paths)} GGUFs, {len(model.where)} tensors")
     for n in m.names():
         off, size = m.section(n)

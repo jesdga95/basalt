@@ -103,6 +103,32 @@ The base was built with FP32's epsilon in the llama.cpp port's Engram gate ([bel
 base (sha abab2c9f…, base PPL 18.572) kept bf16's. The tables below that were measured against it (`--kv fp8`, the output
 head, the lossy routing flags) compare their rows with each other, not with the table above.
 
+### Hybrid Q6_K and NVFP4 routed experts
+
+A 5-block layer-sensitivity sweep against `hy4flash-bf16-base.kld` shows that ~95% of the `Q6_K` KLD reduction comes from
+25 of the 41 MoE layers (`L01–08` and `L17–33`), while `L09–16` and `L34–41` stay close to lossless in `NVFP4`:
+
+- `L17–24`: `-0.0434` KLD
+- `L01–08`: `-0.0372` KLD (`L05–08`: `-0.0330`)
+- `L25–33`: `-0.0250` KLD (largest median and top-1 gain)
+- `L09–16`: `+0.0047` KLD (kept in `NVFP4`)
+- `L34–41`: `+0.0014` KLD (kept in `NVFP4`)
+
+Against the current FP32-epsilon base (`hy4flash-bf16-base.kld`, `sha 8502b5d2…`, `base PPL 18.416`, 100 chunks, 25,500 rows,
+T 1), upgrading those 25 layers directly from BF16 to `Q6_K` (weight RMS error `0.0177` vs `0.081` in `NVFP4`) gives:
+
+| Pack | Pack size | KV | PPL | `ln(PPL/base)` | KLD mean | Median | p99 | Top-1 |
+|---|---:|---|---:|---:|---:|---:|---:|---:|
+| Stock `Hy4-flash-NVFP4.basalt` | 147.8 GiB | `fp16` | 17.484 | `-0.052` (-5.1%) | 0.209 | — | — | 86.14% |
+| Hybrid `25L Q6_K / 16L NVFP4` (direct BF16→`Q6_K`) | 169.6 GiB | `fp16` | 19.198 | `+0.042` (+4.2%) | 0.13512 | 0.01543 | 2.2204 | 89.20% |
+| Hybrid `25L Q6_K / 16L NVFP4` (direct BF16→`Q6_K`) | 169.6 GiB | `fp8` | 19.182 | `+0.041` (+4.2%) | 0.13973 | 0.01590 | 2.4752 | 89.29% |
+
+As noted under [Lossy routing flags](#lossy-routing-flags), Hy4-flash's WikiText-2 PPL falls below BF16 as quantization error
+grows (stock `NVFP4` sits `-5.1%` below BF16's `18.416`, whereas the hybrid sits `+4.2%` above BF16, closer in
+`|ln(PPL/base)|` while cutting mean KLD by `-35.3%` in `fp16` and lifting top-1 by `+3.06 pp`; switching the hybrid to
+`--kv fp8` costs `+0.0046` KLD, matching the `+0.0043` `fp8` KV delta measured on stock). For comparison, a uniform
+`41L Q6_K` pack is `~183.5 GiB` (`--experts-q6k all`).
+
 ### The Engram gate's epsilon
 
 The gate norms the stream and the key with FP32's machine epsilon, as Maya and Strata do. bf16's

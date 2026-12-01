@@ -20,6 +20,20 @@ Download it from [Hugging Face](https://huggingface.co/jesdga/Hy4-flash-Basalt)
 [model file](../model-file/hy4-flash.md#hy4-flash-nvfp4-pack). A test pack from AngelSlim's Q4_K_M GGUF converts too
 ([model file](../model-file/hy4-flash.md#hy4-flash-test-pack)).
 
+A higher-precision **Hybrid `25L Q6_K / 16L NVFP4`** pack (`Hy4-flash-Hybrid-Q6_K-NVFP4.basalt`, `169.60 GiB` / `182.1 GB`,
+SHA-256 `dc7e7747f81ef6578cb238a69f82ee18c23e2d4753b1d01fd0583a4038d67319`) upgrades the 25 most quality-sensitive MoE layers
+(`L01–08`, `L17–33`) directly from Tencent's BF16 weights to `Q6_K` (weight RMS error `0.018` vs `0.081` in `NVFP4`) while
+keeping `L09–16`, `L34–41`, and every non-expert section identical to `Hy4-flash-NVFP4.basalt`. It is aimed at systems with
+at least 192 GiB RAM (`99.6 GiB` of routed experts vs `77.8 GiB` in `NVFP4`, cutting mean KLD against BF16 by `-35%` and
+raising top-1 by `+3.1 pp`; [precision](../precision/hy4-flash.md#hybrid-q6_k-and-nvfp4-routed-experts)):
+
+```sh
+hf download florian862-art/Hy4-flash-Hybrid-Q6_K-NVFP4-Basalt Hy4-flash-Hybrid-Q6_K-NVFP4.basalt --local-dir models
+```
+
+Or build a hybrid (or uniform `41L Q6_K`, `~183.5 GiB`) pack directly from the BF16 GGUF with `--experts-q6k 1-8,17-33`
+([model file](../model-file/hy4-flash.md#hy4-flash-nvfp4-pack)).
+
 ## Architecture
 
 The `hy4flash` architecture (code in `src/models/hy4flash`): 42 layers over four identity hyper-connection streams.

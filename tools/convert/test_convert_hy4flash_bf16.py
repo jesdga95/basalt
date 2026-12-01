@@ -393,5 +393,96 @@ class Hy4FlashBf16Test(unittest.TestCase):
         self.assertFalse((self.t / "never.basalt.partial").exists())
 
 
+    def test_experts_q6k_hybrid_and_all(self):
+        # 1. Layer spec parser edge cases
+        self.assertEqual(H.parse_expert_layers(None, [1, 2, 3]), frozenset())
+        self.assertEqual(H.parse_expert_layers("1,3", [1, 2, 3]), frozenset({1, 3}))
+        self.assertEqual(H.parse_expert_layers("1-2", [1, 2, 3]), frozenset({1, 2}))
+        self.assertEqual(H.parse_expert_layers("all", [1, 2, 3]), frozenset({1, 2, 3}))
+        for bad in ("0", "4", "3-1", "abc", ","):
+            with self.assertRaises(S.ConvertError, msg=bad):
+                H.parse_expert_layers(bad, [1, 2, 3])
+
+        # 2. Default fixture has COLS=128 (not a multiple of 256) -> must be rejected cleanly
+        with self.assertRaises(SystemExit):
+            convert.convert_bf16(self.args(experts_q6k="1", out=str(self.t / "bad-cols.basalt")))
+
+        # 3. Build a tiny BF16 GGUF with COLS=256 so experts are whole Q6_K blocks
+        from gguf_reader import GGUFFile
+        cols256 = 256
+        g0 = GGUFFile(self.gguf)
+        raw_gguf = self.gguf.read_bytes()
+        gw = GGUFWriter()
+        for k, v in g0.metadata.items():
+            if isinstance(v, list) and not v:
+                gw.add(k, v, "array:string")
+            elif isinstance(v, int) and not isinstance(v, bool):
+                gw.add(k, v, "u32")
+            elif isinstance(v, list) and isinstance(v[0], int):
+                ty = "array:u64" if any(k.endswith(s) for s in ("multipliers", "offsets", "sizes")) else "array:u32"
+                gw.add(k, v, ty)
+            else:
+                gw.add(k, v)
+        exp_src = {}
+        for t in g0.tensors:
+            if S.is_expert(t.name):
+                x = (self.rng.standard_normal((N_EXPERT, ROWS, cols256)) * 0.05).astype(np.float32)
+                data = bf16_bytes(x)
+                exp_src[t.name] = data
+                gw.add_raw(t.name, [cols256, ROWS, N_EXPERT], "BF16", data)
+            else:
+                nb = t.expected_bytes()
+                gw.add_raw(t.name, t.shape, t.type_name, raw_gguf[g0.data_start + t.offset:g0.data_start + t.offset + nb])
+        g256 = gw.write(self.t / "hy-bf16-256.gguf")
+
+        # 4. Hybrid build: layer 1 Q6_K (type 14), layer 2 NVFP4 (type 40)
+        hyb_path = self.t / "hybrid.basalt"
+        convert.convert_bf16(self.args(gguf=[str(g256)], out=str(hyb_path), experts_q6k="1"))
+        m = ModelFile(str(hyb_path))
+        meta = json.loads(m.read("meta"))
+        self.assertEqual(meta["name"], "Hy4-flash Hybrid Q6_K/NVFP4")
+        self.assertEqual(meta["quantized_from"]["experts_q6k_layers"], [1])
+
+        q6k_blob = 3 * ROWS * (cols256 // 256 * 210)
+        nv_blob = 3 * ROWS * (cols256 // 64 * 36) + 16
+        lines = m.read("experts.layout").decode().splitlines()
+        self.assertEqual(lines[1:], [f"1 14 14 0 {q6k_blob}", f"2 40 40 {N_EXPERT * q6k_blob} {nv_blob}"])
+        exps = m.read("experts")
+        self.assertEqual(len(exps), N_EXPERT * (q6k_blob + nv_blob))
+
+        # Decode layer 1 Q6_K experts and verify tight RMS error vs BF16
+        q6k_mat = ROWS * (cols256 // 256 * 210)
+        worst_q6k = 0.0
+        for e in range(N_EXPERT):
+            b = exps[e * q6k_blob:(e + 1) * q6k_blob]
+            for k, r in enumerate(H.ROLES):
+                x = bf16_to_f32(exp_src[f"blk.1.ffn_{r}_exps.weight"])[e * ROWS * cols256:(e + 1) * ROWS * cols256]
+                got = ggufq.dequantize(np.frombuffer(b[k * q6k_mat:(k + 1) * q6k_mat], np.uint8),
+                                       ggufq.GGMLQuantizationType.Q6_K).astype(np.float32)
+                worst_q6k = max(worst_q6k, float(np.sqrt(((got - x) ** 2).sum() / (x ** 2).sum())))
+        self.assertLess(worst_q6k, 0.03)
+
+        # Verify passes and catches a flipped byte in a Q6_K expert layer
+        self.assertTrue(verify_pack.verify(str(hyb_path), str(g256), 2))
+        off, _ = m.section("experts")
+        with open(hyb_path, "r+b") as f:
+            f.seek(off + 17)
+            orig = f.read(1)
+            f.seek(off + 17)
+            f.write(bytes([orig[0] ^ 1]))
+        self.assertFalse(verify_pack.verify(str(hyb_path), str(g256), 2))
+
+        # 5. Full Q6_K build (`--experts-q6k all`)
+        all_path = self.t / "all-q6k.basalt"
+        convert.convert_bf16(self.args(gguf=[str(g256)], out=str(all_path), experts_q6k="all"))
+        m_all = ModelFile(str(all_path))
+        meta_all = json.loads(m_all.read("meta"))
+        self.assertEqual(meta_all["name"], "Hy4-flash Q6_K")
+        self.assertEqual(meta_all["quantized_from"]["experts_q6k_layers"], [1, 2])
+        self.assertEqual(m_all.read("experts.layout").decode().splitlines()[1:],
+                         [f"1 14 14 0 {q6k_blob}", f"2 14 14 {N_EXPERT * q6k_blob} {q6k_blob}"])
+        self.assertTrue(verify_pack.verify(str(all_path), str(g256), 2))
+
+
 if __name__ == "__main__":
     unittest.main()
