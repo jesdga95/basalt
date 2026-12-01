@@ -511,7 +511,8 @@ bool Runtime::batch_round() {
                 const int max_k = std::min(sl.n_dr, std::max(0, per_slot_cap - 1));
                 for (int k = 0; k < max_k; ++k) joint[(size_t) i].push_back(all *= bpolicy->chance_rate(sl.dprob[k]));
             }
-            const std::vector<int> share = confident ? batch_confident_shares(joint, (int) bs.size(), cap) : batch_shares(joint, cap);
+            const std::vector<int> share =
+                confident ? batch_confident_shares(joint, (int) bs.size(), cap, total_act) : batch_shares(joint, cap);
             for (int i = 0; i < n_local; ++i) {
                 wins[(size_t) i].confident = confident;
                 slot_window_begin(slots_in[(size_t) i], wins[(size_t) i], std::min(share[(size_t) i], per_slot_cap));
@@ -640,7 +641,8 @@ bool Runtime::batch_round() {
             std::vector<int> rows;
             int spec_cap = 0, per_slot_cap = 0;
             bool confident = false;
-            plan_windows(avail, total_act, cap, wins, rows, spec_cap, per_slot_cap, confident);
+            const int micro_cap = std::max((int) avail.size(), (cap * (int) avail.size() + total_act - 1) / total_act);
+            plan_windows(avail, total_act, micro_cap, wins, rows, spec_cap, per_slot_cap, confident);
             const std::vector<std::vector<size_t>> groups = batch_groups(rows, cap);
             if (groups.size() == 1) {
                 auto next_job = make_job(avail, wins, groups[0], spec_cap, per_slot_cap, total_act, confident);

@@ -276,6 +276,10 @@ int main() {
                             pipe_all = pipe_all && std::is_sorted(grp.begin(), grp.end());
                     }
         check(pipe_all, "split_pipeline_groups: sound and slot-ordered across all 3-window cases");
+        // Half-batch planning in a 2-stage pipeline keeps full-round confidence threshold via active_slots
+        const std::vector<std::vector<double>> half = {{0.8, 0.7, 0.35, 0.2}, {0.8, 0.7, 0.35, 0.2}};
+        check(batch_confident_shares(half, 4, 8, 4) == Rows({3, 3}),
+              "batch_confident_shares: active_slots preserves full-round theta (0.50 vs 0.25)");
     }
 
     std::printf("%s\n", failures ? "FAILED" : "all passed");

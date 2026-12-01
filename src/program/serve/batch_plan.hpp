@@ -54,11 +54,13 @@ constexpr int kSpecMin = 2, kSpecMax = 4;
 /// batch slots there are), within `cap`: past it the least likely drafts beyond each slot's first kSpecMin come off first,
 /// then a row at a time from the slot with most, the later slot on a tie, down to one each. With more slots than rows
 /// each may take the cap.
-inline std::vector<int> batch_confident_shares(const std::vector<std::vector<double>>& joint, int slots, int cap) {
+inline std::vector<int> batch_confident_shares(const std::vector<std::vector<double>>& joint, int slots, int cap,
+                                               int active_slots = 0) {
     const size_t n = joint.size();
     if (n == 0) return {};
     if ((int) n > cap) return std::vector<int>(n, cap);
-    const double theta = std::max(0.05, kConfident * (double) n / (double) std::max<size_t>(n, (size_t) slots));
+    const size_t busy = active_slots > 0 ? std::max<size_t>(n, (size_t) active_slots) : n;
+    const double theta = std::max(0.05, kConfident * (double) busy / (double) std::max<size_t>(busy, (size_t) slots));
     std::vector<int> rows(n, 1);
     int total = 0;
     for (size_t i = 0; i < n; ++i) {
