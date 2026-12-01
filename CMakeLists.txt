@@ -460,6 +460,7 @@ add_library(model_glm5next STATIC src/models/glm5next/adapter.cpp src/models/glm
                                   src/models/glm5next/model.cpp src/models/glm5next/cache.cpp
                                   src/models/glm5next/cache_buf.cpp
                                   src/models/glm5next/session.cpp
+                                  src/models/glm5next/prompt_moe.cpp
                                   src/models/glm5next/forward.cpp
                                   src/models/glm5next/kernels/kda.cu
                                   src/models/glm5next/kernels/kda_front.cu src/models/glm5next/kernels/kda_norm.cu

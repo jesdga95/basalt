@@ -415,8 +415,11 @@ public:
         const int64_t positions = (int64_t) ids.size();
         image.live.ids = ids;
         image.live.imgs = imgs;
+        state_refused = false;
         basalt::model::Result r = save_running_now(image.live.state_a, positions);
+        if (!r.ok()) state_refused = true;   // a model that keeps no running state, or none at this position
         if (r.ok()) r = session().save_cells(image.kv, positions);
+        if (!r.ok() && r.status == basalt::model::Status::NotImplemented) state_refused = true;
         if (!r.ok()) { e = r.message; return false; }
         image.checkpoints = cks;
         image.cvec = cvec;
@@ -448,7 +451,13 @@ public:
         const uint64_t floor = std::max<uint64_t>((uint64_t) o.conversation_cache_min_free_mib << 20, disk.enabled() ? disk_floor : 0);
         if (!admit_parking(estimate, floor, "parking", live.size(), estimate)) return true;
         basalt::core::SavedConversation image;
-        if (!capture(image, live, live_imgs, checks, cvec_cached, err)) return false;
+        if (!capture(image, live, live_imgs, checks, cvec_cached, err)) {
+            if (!state_refused) return false;
+            // not a failure of the request: the conversation is read again if it comes back
+            note_state_refused("parking a conversation", err);
+            err.clear();
+            return true;
+        }
         (void) (to_disk ? disk.put(std::move(image), kDiskQueueCap) : conversations->put(std::move(image), held));
         report_conversations();
         for (auto& s : conversations->take_spilled())
@@ -476,7 +485,12 @@ public:
         if (touch_check(to, source)) return true;
         const std::vector<int32_t> ids(prompt.begin(), prompt.begin() + to);
         ConvCheckpoint c;
-        if (!capture_check(session(), to, source, ids.data(), imgs_below(req_imgs, to), c)) return false;
+        if (!capture_check(session(), to, source, ids.data(), imgs_below(req_imgs, to), c)) {
+            if (!state_refused) return false;
+            note_state_refused("a prompt-cache checkpoint", err);
+            err.clear();
+            return true;
+        }
         keep_check(std::move(c));
         return true;
     }

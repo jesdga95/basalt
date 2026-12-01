@@ -860,6 +860,7 @@ public:
             return;
         }
         ids_read_ = true;
+        (void) cudaStreamQuery(st);   // submit the publish before polling its host word
         constexpr int kSpins = 1 << 22;
         const volatile int32_t* ids = h_ids_;
         {   // the spin counts as the window's gpu_wait; the fallback sync below times itself

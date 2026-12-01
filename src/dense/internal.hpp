@@ -26,7 +26,9 @@ constexpr int kNarrow = 8;        // the narrower MMQ tile for windows of up to 
 constexpr int kDraftQ = 20;       // candidates a block drafter's position keeps at most (its selector's top_k)
 constexpr int64_t kDraftVocab = 131072;   // vocabulary rows the block drafter's head scores (a multiple of 128)
 constexpr int64_t kMtpVocab = 65536;      // and the MTP drafter's: its picks are proposals the full head verifies
-constexpr int kChunk = 4096;      // tokens a prompt chunk reads at once
+constexpr int kChunk = 4096;      // tokens a prompt chunk reads at once (at most: see Model::chunk)
+constexpr int kMinChunk = 512;    // the fewest a chunk is cut down to on a card short of memory
+constexpr size_t kChunkHeadroom = 256ull << 20;   // device memory a cut-down chunk leaves for the windows' graphs
 constexpr int kAttnSplits = 3;    // key splits the prompt attention may use: the most its plan picks for a full chunk
 constexpr int kTypeF8 = 44;       // F8_E4M3 projections (Linear::type)
 constexpr int kTypeQ8P = 108;     // Q8_0 in planes (window_gemm Format::Q8), made at load for the decode window
@@ -151,6 +153,7 @@ public:
     WindowScratch ws;
     ChunkScratch cs;
     bool chunk_ready = false;
+    int chunk = kChunk;                          // rows a prompt chunk reads at once, set by ensure_chunk
     // K/V streaming: the VRAM copy of one attention layer's far cells a prompt chunk reads (at = the resident cells; at
     // INT64_MAX without streaming), filled on stage_side from stage_free (the stage's last reader done) to stage_ready
     kernels::KvFar stage;

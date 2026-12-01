@@ -12,6 +12,8 @@ using namespace detail;
 bool Prefill::Run::Chunk::Experts::execute() {
     if (fused_l) {
         if (!fused()) return false;
+    } else if (fp4_fused_l) {
+        if (!fp4_fused()) return false;
     } else {
         Group group(*this);
         if (!group.execute()) {

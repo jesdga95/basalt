@@ -11,6 +11,7 @@
 
 #include "basalt/artifact/dequant.hpp"
 #include "models/deepseek41/engram_rows.hpp"
+#include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/deepseek41/attn_index.hpp"
 #include "basalt/models/deepseek41/kernels.hpp"
@@ -24,6 +25,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <thread>
 #include <type_traits>
@@ -37,6 +39,10 @@ namespace {
         cudaError_t e_ = (call);                                                                        \
         if (e_ != cudaSuccess) return fail(std::string(#call) + ": " + cudaGetErrorString(e_));         \
     } while (0)
+
+double ms_since(std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) {
+    return std::chrono::duration<double, std::milli>(b - a).count();
+}
 
 class PrefillImpl final : public Prefill {
 public:
@@ -65,7 +71,16 @@ public:
         for (int c = 0; c < nc_; ++c) {
             core::OnDevice here(dev_[c]);
             if (cd_[c].batch_open) op_[c]->close_batch();
+            if (cd_[c].stage_st) cudaStreamSynchronize(cd_[c].stage_st);   // a copy still landing reads rows_all
             for (void* p : cd_[c].allocs) cudaFree(p);
+            for (cudaEvent_t e : cd_[c].wait_ev)
+                if (e) cudaEventDestroy(e);
+            for (cudaEvent_t e : cd_[c].stage_host)
+                if (e) cudaEventDestroy(e);
+            if (cd_[c].stage_free) cudaEventDestroy(cd_[c].stage_free);
+            if (cd_[c].stage_ready) cudaEventDestroy(cd_[c].stage_ready);
+            if (cd_[c].stage_raw) cudaFree(cd_[c].stage_raw);
+            if (cd_[c].stage_st) cudaStreamDestroy(cd_[c].stage_st);
             cd_[c].ffn.reset();
         }
         if (ev_link_) {
@@ -117,10 +132,30 @@ public:
                       buf(cd.hc_ws, hc_mixes_workspace_floats(cap_)) && buf(cd.rlogits, C * (size_t) g_.n_expert) &&
                       buf(cd.rw, C * 8) && buf(cd.ids, C * 8) &&
                       buf(cd.kv_dev, C * 5 * n) && buf(cd.q8, q8) && buf(cd.rows_all, C * (cols ? cols : 1));
-            if (!ok) {
-                err = "out of device memory for the prefill buffers";
+            if (!ok || cudaStreamCreateWithFlags(&cd.stage_st, cudaStreamNonBlocking) != cudaSuccess ||
+                cudaEventCreate(&cd.stage_host[0]) != cudaSuccess || cudaEventCreate(&cd.stage_host[1]) != cudaSuccess ||
+                cudaEventCreate(&cd.stage_ready) != cudaSuccess || cudaEventCreate(&cd.stage_free) != cudaSuccess) {
+                err = ok ? "cannot create the Engram staging stream" : "out of device memory for the prefill buffers";
                 return false;
             }
+            // the host slots and rows_all start out free
+            cudaEventRecord(cd.stage_host[0], cd.stage_st);
+            cudaEventRecord(cd.stage_host[1], cd.stage_st);
+            cudaEventRecord(cd.stage_free, st_[c]);
+            const EngramInfo& en0 = m_.pack().engram;
+            if (!en0.layers.empty()) {
+                cd.stage_raw_bytes = (size_t) cap_ * (size_t) en0.hash.n_cols() * en0.row_bytes;
+                if (cudaMalloc((void**) &cd.stage_raw, cd.stage_raw_bytes) != cudaSuccess) {
+                    err = "out of device memory for the Engram rows";
+                    return false;
+                }
+            }
+            cd.wait_ev.assign(m_.pack().engram.layers.size() * 2, nullptr);
+            for (cudaEvent_t& e : cd.wait_ev)
+                if (cudaEventCreate(&e) != cudaSuccess) {
+                    err = "cannot create a CUDA event";
+                    return false;
+                }
         }
         ev_.assign((size_t) g_.n_layers * 3 + 1, nullptr);
         for (int il = 0; il < g_.n_layers; ++il) {
@@ -225,6 +260,13 @@ private:
         std::vector<ngram::PleReader::Ticket> tickets;
         std::vector<uint8_t> open;
     };
+
+    /// Where a chunk's Engram staging went: the SSD wait, the CPU dequant, the CPU's copy and slot waits, and the GPU's
+    /// wait at the layer that reads the rows.
+    struct EngramTiming {
+        double io = 0, dequant = 0, host = 0, wait = 0;
+    };
+
     uint8_t* raw(const EngramReads& r, size_t layer) const {
         return host_->engram_raw[r.set].data() + layer * host_->engram_layer;
     }
@@ -261,6 +303,58 @@ private:
         r.open.clear();
     }
 
+    // Fills `card`'s rows_all with one Engram layer's rows ahead of that layer, on the card's staging stream, so the
+    // H2D and the dequant land under the layers that run before it. A raw format the card expands (`iq_dequant_f32`)
+    // crosses as its own bytes and is dequantized there; any other expands on the CPU into two pinned pieces, a piece's
+    // slot refilled only once its own copy is done. The layer's stream waits on stage_ready where it reads the rows;
+    // the work waits on stage_free, the previous user of rows_all.
+    bool stage_engram(size_t k, int card, int T, const EngramInfo& en, int n_cols, EngramReads& cur, EngramTiming& t) {
+        Card& cd = cd_[(size_t) card];
+        core::OnDevice here(dev_[(size_t) card]);
+        const size_t nr = (size_t) T * (size_t) n_cols;
+        const size_t piece = (size_t) (prefillp::kEngramRows / 2) * (size_t) n_cols;   // rows one host piece holds
+        float* const base = host_->engram_rows;
+        cur.open[k] = 0;
+        const auto io0 = std::chrono::steady_clock::now();
+        if (!m_.engram_reader().collect(cur.tickets[k], err_)) return false;
+        t.io += ms_since(io0, std::chrono::steady_clock::now());
+        const size_t raw_bytes = nr * en.row_bytes;
+        DS_CUDA(cudaStreamWaitEvent(cd.stage_st, cd.stage_free, 0));
+        if (nr > 0 && en.row_values == 256 && en.row_bytes == kernels::iq_row_bytes(en.type, 256) &&
+            kernels::embed_type_supported(en.type) && raw_bytes <= cd.stage_raw_bytes) {
+            DS_CUDA(cudaMemcpyAsync(cd.stage_raw, raw(cur, k), raw_bytes, cudaMemcpyHostToDevice, cd.stage_st));
+            kernels::iq_dequant_f32(en.type, cd.stage_raw, (int64_t) nr * 256, cd.rows_all, cd.stage_st);
+            DS_CUDA(cudaEventRecord(cd.stage_ready, cd.stage_st));
+            return true;
+        }
+        for (size_t p0 = 0, q = 0; p0 < nr; p0 += piece, ++q) {
+            const size_t np = std::min(piece, nr - p0);
+            float* const rows_f = base + (q & 1) * piece * 256;
+            const auto slot0 = std::chrono::steady_clock::now();
+            DS_CUDA(cudaEventSynchronize(cd.stage_host[q & 1]));
+            auto dequant = [&](size_t r0, size_t r1) {
+                for (size_t r = r0; r < r1; ++r)
+                    engram_row_f32(en.type, en.row_values, raw(cur, k) + (p0 + r) * en.row_bytes, rows_f + r * 256);
+            };
+            const auto dq0 = std::chrono::steady_clock::now();
+            {
+                std::vector<std::thread> th;
+                const size_t step = np / kEngramThreads + 1;
+                for (size_t r0 = step; r0 < np; r0 += step) th.emplace_back(dequant, r0, std::min(np, r0 + step));
+                dequant(0, std::min(np, step));
+                for (std::thread& th0 : th) th0.join();
+            }
+            const auto dq1 = std::chrono::steady_clock::now();
+            t.dequant += ms_since(dq0, dq1);
+            DS_CUDA(cudaMemcpyAsync(cd.rows_all + p0 * 256, rows_f, np * 256 * sizeof(float), cudaMemcpyHostToDevice,
+                                    cd.stage_st));
+            DS_CUDA(cudaEventRecord(cd.stage_host[q & 1], cd.stage_st));
+            t.host += ms_since(slot0, std::chrono::steady_clock::now()) - ms_since(dq0, dq1);
+        }
+        DS_CUDA(cudaEventRecord(cd.stage_ready, cd.stage_st));
+        return true;
+    }
+
     struct Tick {
         const std::function<void(int)>* fn = nullptr;
         int tokens = 0;
@@ -286,6 +380,13 @@ private:
               *rlogits = nullptr, *rw = nullptr, *kv_dev = nullptr, *rows_all = nullptr;
         int32_t* ids = nullptr;
         uint8_t* q8 = nullptr;
+        cudaStream_t stage_st = nullptr;          // the Engram H2D copies of the layer ahead, beside this card's stream
+        cudaEvent_t stage_host[2] = {nullptr, nullptr};   // a host piece's copy is done, so its slot may be refilled
+        uint8_t* stage_raw = nullptr;             // a chunk's raw Engram rows, expanded on the card
+        size_t stage_raw_bytes = 0;
+        cudaEvent_t stage_ready = nullptr;        // the staged layer's last copy is done
+        cudaEvent_t stage_free = nullptr;         // the last user of rows_all is done with it
+        std::vector<cudaEvent_t> wait_ev;         // [2 per Engram layer] the layer's stream around its wait
     };
 
     bool fail(const std::string& s) {
@@ -419,6 +520,23 @@ private:
                 cd_[1].ffn->chunk_layers(std::vector<int>(layer_tokens.begin() + xcut_, layer_tokens.end()));
         }
 
+        EngramTiming timing;   // the chunk's Engram staging: SSD wait, CPU dequant, and the GPU's wait at its layer
+        // The Engram layers this run reaches, in layer order (the meta need not list them so), and the next one staged.
+        std::vector<size_t> eng_order;
+        for (size_t k = 0; k < en.layers.size(); ++k)
+            if (en.layers[k] >= 0 && en.layers[k] < n_run) eng_order.push_back(k);
+        std::sort(eng_order.begin(), eng_order.end(), [&](size_t a, size_t b) { return en.layers[a] < en.layers[b]; });
+        std::vector<uint8_t> staged(en.layers.size(), 0);
+        const auto next_unstaged = [&]() {
+            for (size_t i : eng_order)
+                if (!staged[i]) return i;
+            return en.layers.size();
+        };
+        const auto stage_one = [&](size_t k) -> bool {
+            if (!stage_engram(k, m_.card_of(en.layers[k]), T, en, n_cols, cur, timing)) return false;
+            staged[k] = 1;
+            return true;
+        };
         float* pre_prev = nullptr;
         HcArgs hca;
         hca.n_embd = (int) n;
@@ -447,30 +565,20 @@ private:
             Card& cd = cd_[(size_t) card];
             cudaStream_t st = st_[(size_t) card];
             if (nc_ > 1 && il == xcut_ && !hand_off(T, pre_prev)) return false;   // the layers from here run on card 1
+            // A later Engram layer's rows are dequantized and copied as soon as their reads have landed, under the
+            // layers before it: the CPU never waits on the SSD to start them, and the layer only waits for the rest.
+            if (!embd) {
+                const size_t nk = next_unstaged();
+                if (nk < en.layers.size() && en.layers[nk] != il && m_.engram_reader().ready(cur.tickets[nk]) &&
+                    !stage_one(nk))
+                    return false;
+            }
             for (size_t k = 0; k < en.layers.size(); ++k) {
                 if (en.layers[k] != il || embd) continue;   // picture rows get no Engram contribution
-                cur.open[k] = 0;
-                if (!m_.engram_reader().collect(cur.tickets[k], err)) return fail(err);
-                // dequantized kEngramRows tokens at a time into one host piece, each piece copied on
-                const size_t nr = (size_t) T * n_cols, piece = (size_t) prefillp::kEngramRows * n_cols;
-                float* const rows_f = host_->engram_rows.data();
-                for (size_t p0 = 0; p0 < nr; p0 += piece) {
-                    const size_t np = std::min(piece, nr - p0);
-                    auto dequant = [&](size_t r0, size_t r1) {
-                        for (size_t r = r0; r < r1; ++r)
-                            engram_row_f32(en.type, en.row_values, raw(cur, k) + (p0 + r) * en.row_bytes, rows_f + r * 256);
-                    };
-                    {
-                        std::vector<std::thread> th;
-                        const size_t step = np / kEngramThreads + 1;
-                        for (size_t r0 = step; r0 < np; r0 += step) th.emplace_back(dequant, r0, std::min(np, r0 + step));
-                        dequant(0, std::min(np, step));
-                        for (std::thread& t : th) t.join();
-                    }
-                    DS_CUDA(cudaMemcpyAsync(cd.rows_all + p0 * 256, rows_f, np * 256 * sizeof(float),
-                                            cudaMemcpyHostToDevice, st));
-                    DS_CUDA(cudaStreamSynchronize(st));
-                }
+                if (!staged[k] && !stage_one(k)) return false;   // the reads had not landed yet: wait here
+                cudaEventRecord(cd.wait_ev[2 * k], st);
+                DS_CUDA(cudaStreamWaitEvent(st, cd.stage_ready, 0));   // the rows are whole before this layer reads them
+                cudaEventRecord(cd.wait_ev[2 * k + 1], st);
                 const DevTensor* kvw = m_.tensor(il, "engram_kv.weight");
                 const DevTensor* gw = m_.tensor(il, "engram_gate.weight");
                 if (!kvw || !gw) return fail("layer " + std::to_string(il) + " has no Engram tensors");
@@ -484,6 +592,7 @@ private:
                 EngramArgs ea;
                 ea.n_embd = (int) n;
                 engram_apply(cd.kv_dev, (const float*) gw->ptr, nullptr, T, ea, cd.x, st);
+                DS_CUDA(cudaEventRecord(cd.stage_free, st));   // rows_all is free once this layer's use runs
             }
 
             // past layer yl only the rows from the cut on; at it every row reaches the attention sublayer's input
@@ -521,12 +630,14 @@ private:
                 if (!bias) bias = wf(il, "exp_probs_b.bias");
                 const float* nx = cd.normed + (size_t) r1 * n;
                 router(nx, wf(il, "ffn_gate_inp.weight"), bias, Tf, ra, cd.rlogits, cd.ids, cd.rw, st);
-                const bool ok_r = cd.ffn ? cd.ffn->routed(il, Tf, nx, cd.ids, cd.rw, cd.moe, st, err)
-                                         : op_[card]->routed_experts_batch(il, pos0 + r1, Tf, nx, cd.ids, cd.rw, K, cd.moe, (int) n, st, err);
-                if (!ok_r) return fail(err);
-                const bool ok_s = cd.ffn ? cd.ffn->shared(il, Tf, nx, cd.sh, st, err)
-                                         : op_[card]->shared_expert_batch(il, pos0 + r1, Tf, nx, cd.sh, (int) n, st, err);
-                if (!ok_s) return fail(err);
+                if (cd.ffn) {
+                    cd.ffn->prepare_routed(il, Tf, cd.ids, st);
+                    if (!cd.ffn->shared(il, Tf, nx, cd.sh, st, err)) return fail(err);
+                    if (!cd.ffn->routed(il, Tf, nx, cd.ids, cd.rw, cd.moe, st, err)) return fail(err);
+                } else {
+                    if (!op_[card]->routed_experts_batch(il, pos0 + r1, Tf, nx, cd.ids, cd.rw, K, cd.moe, (int) n, st, err)) return fail(err);
+                    if (!op_[card]->shared_expert_batch(il, pos0 + r1, Tf, nx, cd.sh, (int) n, st, err)) return fail(err);
+                }
                 dump_rows("ffn_moe_out", il, pos0 + r1, Tf, cd.moe, n, card);
                 dump_rows("ffn_shexp", il, pos0 + r1, Tf, cd.sh, n, card);
                 add(cd.moe, cd.sh, cd.sum, (int) (Tf * n), st);
@@ -542,6 +653,13 @@ private:
         }
         DS_CUDA(cudaStreamSynchronize(st_[0]));
         if (nc_ > 1) DS_CUDA(cudaStreamSynchronize(st_[1]));
+        for (size_t i : eng_order) {   // the GPU's wait for each Engram layer's rows, from the marks at the layer
+            const int c = m_.card_of(en.layers[i]);
+            core::OnDevice there(dev_[(size_t) c]);
+            float ms = 0;
+            if (cudaEventElapsedTime(&ms, cd_[(size_t) c].wait_ev[2 * i], cd_[(size_t) c].wait_ev[2 * i + 1]) == cudaSuccess)
+                timing.wait += ms;
+        }
         if (chunk_done && !chunk_done(T, pos0, err)) return fail(err);
         {
             float attn_ms = 0, ffn_ms = 0, all_ms = 0, t = 0;
@@ -565,9 +683,10 @@ private:
             const float pass_ms = n_run > 1 ? rest_ms * (float) n_run / (float) (n_run - 1) : all_ms;
             char far[48] = "";
             if (cut > 0) std::snprintf(far, sizeof far, ", %d of them to layer %d", cut, yl);
-            basalt::log::info("basalt deepseek41", "prefill chunk of %d tokens%s: attention %.0f ms, ffn %.0f ms, other %.0f ms; "
-                         "layers 1.. %.0f ms (%.0f ms per pass)\n", T, far, attn_ms, ffn_ms, all_ms - attn_ms - ffn_ms, rest_ms,
-                         pass_ms);
+            basalt::log::info("basalt deepseek41", "prefill chunk of %d tokens%s: attention %.0f ms, ffn %.0f ms, engram %.0f ms "
+                         "(wait %.0f, io %.0f, dequant %.0f, host %.0f), other %.0f ms; layers 1.. %.0f ms (%.0f ms per pass)\n",
+                         T, far, attn_ms, ffn_ms, timing.wait + timing.io + timing.dequant + timing.host, timing.wait, timing.io,
+                         timing.dequant, timing.host, all_ms - attn_ms - ffn_ms, rest_ms, pass_ms);
         }
         rollback.commit = true;
         return true;

@@ -115,8 +115,10 @@ bool Runtime::capture_check(basalt::model::ModelSession& s, int64_t to, ConvChec
     c.ids.assign(ids, ids + to);
     c.imgs = std::move(imgs);
     basalt::core::RunningState rs;
+    state_refused = false;
     if (const basalt::model::Result r = s.running_state(to, true, rs); !r.ok()) {
         err = r.message;
+        state_refused = true;
         return false;
     }
     c.state_a.resize(rs.bytes());
@@ -183,12 +185,26 @@ bool Runtime::capture_check(basalt::model::ModelSession& s, int64_t to, ConvChec
     return true;
 }
 
+void Runtime::note_state_refused(const char* what, const std::string& why) {
+    static std::vector<std::string> said;
+    const std::string key = std::string(what) + ": " + why;
+    for (const std::string& k : said)
+        if (k == key) return;
+    said.push_back(key);
+    basalt::log::warn("basalt serve", "%s skipped: %s (the conversation is read again when it returns)", what, why.c_str());
+}
+
 bool Runtime::slot_turn_checkpoint(int b) {
     BSlot& sl = bs[(size_t) b];
     if (o.prompt_cache <= 0) return true;
     ckd_finish();   // the save before this one lands first
     ConvCheckpoint c;
-    if (!capture_check(slot_session(b), sl.p, ConvCheckpoint::kTurnEnd, sl.ids.data(), sl.imgs, c)) return false;
+    if (!capture_check(slot_session(b), sl.p, ConvCheckpoint::kTurnEnd, sl.ids.data(), sl.imgs, c)) {
+        if (!state_refused) return false;
+        note_state_refused("a turn checkpoint", err);
+        err.clear();
+        return true;
+    }
     c.used = ++check_clock;
     // the slot's shortest checkpoint stays (a system prompt other requests may share); its longest gives way to this one
     if (sl.checks.size() > 1) {
