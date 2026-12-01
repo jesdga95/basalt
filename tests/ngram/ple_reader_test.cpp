@@ -154,6 +154,16 @@ int selftest(const std::string& dir, uint32_t rb) {
         ng::PleReader rd;
         std::string err;
         CHECK(rd.open(path, HEADER, N, 16, 0, err, rb), "open: %s", err.c_str());
+        // ready(): false while a ticket's reads are held back, true once they are collected
+        rd.set_injected_delay_us(50000);
+        {
+            std::vector<uint32_t> held = {0, 1, 2, 3};
+            std::vector<uint8_t> out(held.size() * rb);
+            const auto th = rd.issue(held.data(), held.size(), out.data());
+            CHECK(!rd.ready(th), "a ticket with reads in flight reports ready");
+            CHECK(rd.collect(th, err), "held ticket: %s", err.c_str());
+            CHECK(rd.ready(th), "a collected ticket does not report ready");
+        }
         rd.set_injected_delay_us(3000);
         std::vector<uint32_t> rows(16);
         for (auto& r : rows) r = rng() % N;

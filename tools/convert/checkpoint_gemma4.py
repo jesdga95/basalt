@@ -47,7 +47,7 @@ import model_sections as S
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 from gguf_writer import GGUFWriter  # noqa: E402
-from model_file import TENSOR_ALIGN, ModelWriter, Stream  # noqa: E402
+from model_file import TENSOR_ALIGN, Stream  # noqa: E402
 
 ARCH = "gemma4"
 TYPE_ID = {"F32": 0, "BF16": 30, "NVFP4": 40, "F8_E4M3": 44, "NVFP4_PLANES": 45}
@@ -727,10 +727,8 @@ def parse_layers(text: str | None) -> list[int]:
 
 
 def build(a, Job, fingerprint, die) -> None:
-    import os
     import tokenizer
     out = pathlib.Path(a.out)
-    partial = pathlib.Path(str(out) + ".partial")
     if out.exists() and not a.force:
         die(f"{out} exists (use --force to overwrite)")
     try:
@@ -747,8 +745,7 @@ def build(a, Job, fingerprint, die) -> None:
                       flush=True)
     except S.ConvertError as e:
         die(str(e))
-    partial.unlink(missing_ok=True)
-    w = ModelWriter(str(partial))
+    partial, w = S.stage_pack(out)
     job = Job(w)
     ok = False
     try:
@@ -819,5 +816,5 @@ def build(a, Job, fingerprint, die) -> None:
             except OSError:
                 pass
             partial.unlink(missing_ok=True)
-    os.replace(partial, out)
+    S.publish_pack(partial, out, a.force)
     print(f"done: {len(job.rows)} sections, {out.stat().st_size / (1 << 30):.3f} GiB, {time.time() - job.t0:.1f} s -> {out}")

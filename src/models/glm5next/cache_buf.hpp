@@ -19,6 +19,8 @@
 
 #include <cstdint>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace basalt::models::glm5next {
 
@@ -55,8 +57,15 @@ public:
     float* draft_latent(int seq, int draft_mla_layer) const;
     /// Pool p of the sequence is at row p (stride idx_dim floats).
     float* idx_pooled(int seq, int idx_layer) const;
-    /// The pool being filled: its keys at slot s (stride idx_dim), its gates kIndexerPendingRows/2 slots further.
+    /// The pool being filled: its keys at slot s (stride idx_dim), its gates kpool-1 slots further.
     float* idx_pending(int seq, int idx_layer) const;
+    /// Sequence `seq`'s state that is not indexed by position, as (device block, floats): every KDA layer's recurrent
+    /// state, every KDA layer's conv window, every indexer layer's pending window - what a checkpoint keeps.
+    std::vector<std::pair<float*, size_t>> running_blocks(int seq) const;
+    /// Floats per (sequence, layer) of one MLA latent block and of one indexer pooled block.
+    size_t latent_floats() const { return mla_stride_; }
+    size_t pooled_floats() const { return pooled_stride_; }
+    const CacheDims& dims() const { return dims_; }
 
 private:
     float* state_ = nullptr;

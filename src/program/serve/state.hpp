@@ -261,6 +261,12 @@ public:
     /// the device now, it moves to the host while the work goes on (ckd).
     bool capture_check(basalt::model::ModelSession& s, int64_t to, ConvCheckpoint::Source source, const int32_t* ids,
                        std::vector<ImgKey> imgs, ConvCheckpoint& c);
+    /// The session's running state was refused (a model that keeps no checkpoint, or none at that position) by the last
+    /// capture_check or conversation capture: the caller goes on without that checkpoint or parked copy instead of
+    /// failing the request, and the conversation is read again when it returns.
+    bool state_refused = false;
+    /// Says once per reason that a conversation goes on without its checkpoint or parked copy.
+    void note_state_refused(const char* what, const std::string& why);
     /// Past the pool (check_pool x check_bytes, or more checkpoints than the chains hold), the least recently used
     /// checkpoint of every chain goes.
     void trim_check_pool();
@@ -367,6 +373,9 @@ public:
         // `chunk`: the chunk of a read beside decoding slots, whose rest is read beside them in it, else 0)
         bool partial = false, partial_from0 = false;
         int64_t partial_chunk = 0;
+        // A resumable partition belongs to the exact prompt, including the image rows behind its pad tokens.
+        std::vector<int32_t> partial_prompt;
+        std::vector<ImgKey> partial_imgs;
         // the request's grammar (the batch windows' form of the solo loop's `gguard`): the window's kept picks are
         // scanned, the first refused one is resampled under the mask, and the segment ends there
         std::unique_ptr<basalt::program::grammar::Guard> guard;

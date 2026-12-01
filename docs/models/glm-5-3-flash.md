@@ -39,18 +39,37 @@ own latents, and its experts get a tier of their own; a card that cannot compute
 every token as a full forward rather than failing the start. `--batch` takes one slot: there is no batch window,
 and the KDA state and conv window belong to one sequence, so a start asking for more is refused.
 
-Drafting does not pay while the routed experts live in CPU RAM. With a `Q4_K_M` pack on an RTX 5090 at 475 W,
-`--spec 0` gives 13.4 / 15.0 tok/s on the `conv` / `prose` fixtures, `--spec 2` 13.3 / 14.2 and `--spec 5`
-13.3 / 14.4 - the next-n block's row costs more than the token it predicts.
+Drafting does not pay while the routed experts live in CPU RAM. With the UD-IQ3_XXS pack, `--gpu-mode peer` and
+`--max-context 32768`, `--spec 2` gives 31.7 / 35.6 tok/s on the `conv` / `prose` fixtures against 35.5 / 40.7 without
+it, with 84-87% of the drafts accepted: a drafted window's second row routes to other experts, so the window reads
+about twice the RAM-resident experts a plain token does, and only the dense part and the per-layer handshake are
+shared. A rejected draft takes the KDA state and conv window back to where the window's first row left them, so
+drafted output is plain decoding's.
+
+## Conversations
+
+A parked conversation (`--conversation-cache-mib`, `--conversation-cache-disk-mib`) and a prompt-cache checkpoint keep
+the KDA recurrent state, the conv windows and the indexer's pending window as the running state, and the MLA
+latents, the drafter's latents and the indexer's pooled keys by position. A conversation read back goes on exactly
+as one that never left the card: the same greedy picks after a park to RAM as without it, on a frozen tier. The disk
+tier keeps a conversation from 2,048 tokens on.
 
 ## Memory and the expert tier
 
 The tier is the model's, not a variant: experts are homed in RAM when RAM takes them all, and the main card
 fills the rest of its free memory with copies (`expert homes of 288 per layer: main card 0, ... RAM 288`,
-`VRAM expert tier 7.04 GiB, 26 of 288 experts per layer`). A window's routed experts are then split between
-the card's grouped kernels and the CPU pool, and the line `TIER final: N lookups: A% VRAM, B% bus copy, C%
+`VRAM expert tier 7.04 GiB, 26 of 288 experts per layer`). A decode window's routed experts are then split
+between the card's grouped kernels and the CPU pool, and the line `TIER final: N lookups: A% VRAM, B% bus copy, C%
 CPU` says how it went. `ModelSession::expert_counts()` also reports the per-request VRAM, peer/PCIe, and CPU
 routed-expert counts when a request finishes.
+
+A prompt chunk (a window of more than eight tokens) does not go through the tier's lookups: its pairs are grouped by
+expert, each expert is staged on the card once and multiplied over all of its rows through the MMQ products
+(`prompt_moe.hpp`), so every prompt row is a card row whatever the tier's placement. A prompt of 1,024 tokens or more
+reads its experts through a ring of two layer slots, the next layer's copied while this one multiplies; the room for
+the ring and an 8,192-token chunk is lent from the tier's copies and taken back when the prompt ends (`VRAM expert
+tier lends ...`, then `takes back ...`). The window reads its sparse attention 64 rows at a time and its KDA
+recurrence 256 tokens a launch, each row's arithmetic the same as a launch of its own.
 
 **The two paths are not the same numbers, and the tier's choice between them is not a function of the input.**
 The card multiplies a `q8_1` activation quantized on the device; the pool multiplies the activation
@@ -93,9 +112,9 @@ the card quantizes on the device, so its rows are card rows rather than pool row
 paths above is card-versus-pool, not one card versus another. Its share of a block goes out before the lookup, so the
 peer works while the main card's launches and the pool's rows are in flight, and its rows land in the same pinned
 block the pool writes into: `cudaDeviceCanAccessPeer` is 0 between consumer cards (checked on a GeForce RTX 4070 Ti
-SUPER and a 5080, both ways), so every row a peer computes comes home over the host. This model has one expert path,
-so a peer-held expert is computed in a prompt's blocks as it is in a decode window, and the peer gets no prompt
-staging buffers: the model reads no prompt stages.
+SUPER and a 5080, both ways), so every row a peer computes comes home over the host. In a prompt chunk the peer takes
+its own experts and, priced against its link, a share of the RAM ones, through the prompt share the other expert
+models use (`prefill::PeerShare`); its rows join the main card's before the weighted sum.
 
 An sm_89 (Ada) card is accepted as the peer of a `-DPEER_ADA=ON` build ([an older peer
 card](../configuration/gpus.md#an-older-peer-card)); the tier's kernels this path uses are among those it compiles for
@@ -149,16 +168,9 @@ arms alternated one card, peer, peer, one card, both at the engine's defaults (`
 54 of the 288 a layer over layers 0-44 - and the RAM tier down from 78.0 to 63.4 GiB. tok/s and passes a second are
 the same figure in these rows: `--spec` is 0 for this arch (Drafting), so a window is one row.
 
-The pinned arm, `--diag-tier-vram 8`, reads the same way in the same alternating order: conv 12.53 (12.51, 12.55)
-against **16.72** (16.71, 16.73) and prose 13.21 (13.19, 13.23) against **19.74** (19.72, 19.76), +33.5% and +49.4%.
-Two processes of one pinned arm land 0.3% apart and their `TIER final` lines come out byte-identical - the cap makes
-the whole trajectory repeatable, as the section above claims - and that 0.3% is the floor these deltas clear by two
-orders of magnitude. So the cap is not what makes the peer look good: conv gains 33.5% capped against 32.1%
-unpinned. It reads larger on prose only because the cap costs the one-card run 18-21% - conv falls from 15.22 to
-12.53, since the cap keeps 8 of the 288 a layer on the card where the default tier keeps 26 (`TIER final` 19.4%
-against 46.9% VRAM on one card) - and a lower base makes a gain look larger. At the default tier the placement does
-move between processes (46.9% against 48.0% of the lookups on the card) while the throughput does not, by the same
-0.3%.
+The pinned arm, `--diag-tier-vram 8`, reads the same way: conv 12.53 against **16.72** and prose 13.21 against
+**19.74**, +33.5% and +49.4%, two processes of one arm 0.3% apart with byte-identical `TIER final` lines. So the cap is
+not what makes the peer look good; prose reads larger only because the cap costs the one-card run 18-21%.
 
 ## Parity
 
@@ -220,6 +232,7 @@ engine's own base column reproduces.
 | Pack | PPL | KLD mean | KLD median | KLD p99 | Top-1 |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | UD-IQ1_S (100 chunks, base 3.2260) | 6.3141 ± 0.0958 | 0.75052 | 0.26630 | 6.0599 | 69.35% |
+| UD-IQ3_XXS (20 chunks, base 2.2714, peer, `--diag-tier-frozen`) | 2.9342 ± 0.0821 | 0.34626 | 0.05611 | 3.9366 | 83.10% |
 | Q4_K_M (20 chunks, base 2.2714) | 2.3693 ± 0.0609 | 0.08056 | 0.00806 | 1.1767 | 92.75% |
 | NVFP4 (`nvidia/GLM-5.3-Flash-NVFP4`, 20 chunks, base 2.2714) | 2.4069 ± 0.0618 | 0.10742 | 0.01206 | 1.4997 | 91.49% |
 
@@ -229,66 +242,6 @@ An NVFP4 pack (170.1 GiB, 159.5 GiB routed experts) can be built from `nvidia/GL
 ```sh
 python3 tools/convert/convert.py --sections-from BASE.basalt --checkpoint NVFP4_DIR --out GLM-5.3-Flash-NVFP4.basalt
 ```
-
-`basalt-bench` on `GLM-5.3-Flash-NVFP4.basalt` (RTX 5090 32 GB at 475 W, `-p 16384 -t conv,struct,prose -r 1 --seed 7`):
-
-| test | before | now | ms a window | passes a second |
-| --- | ---: | ---: | ---: | ---: |
-| pp16384 | 24 | 23 | - | - |
-| tg conv | 14.9 | 16.6 | 60.2 | 16.6 |
-| tg struct | 14.1 | 16.8 | 59.5 | 16.8 |
-| tg prose | 16.9 | 19.0 | 52.6 | 19.0 |
-
-`before` is the branch point. The pp16384 row runs last in that set, with three decode fixtures behind it; measured alone
-on an idle card the same stage is 25.2 t/s here against 24.3 at the branch point (15055 tokens, 598.5 s against 619.7 s),
-so prefill did not regress - the 23 is the state the full set leaves the card in, not the code.
-
-Decode is host-bound on this pack. A token is 58.1 ms of wall time (400 tokens, 17.2 tok/s); nsys traces the same 400 at
-59.1 ms/token, 17.9 ms of it kernels over 2,019 launches, and the rest is waiting: 14.8 ms in `cudaEventSynchronize` (123
-calls), 10.6 ms in `cudaStreamSynchronize` (43), 5.1 ms of launch calls, 2.5 ms of copies. The branch took those 400
-tokens from 64.3 ms/token to 58.1 by issuing one copy and one 4-byte memset per expert promotion instead of one of each per
-1 MB piece, and by moving the indexer key's LayerNorm on-device. Placement is unchanged: instrumented traces of every
-claim and every apply are byte-identical before and after on this pack at 100, 200 and 400 tokens and on Hy4-flash at 60,
-so the packs see the same experts in the same order.
-
-Those waits are not API overhead left on the table. A token promotes 1.53 GiB, the bus sustains 18.6 GB/s, so the copies
-themselves are most of it and the `eventSync`/`streamSync` time is the host blocked behind them; collapsing the waits does
-not shorten a transfer. Capping the merged copy does not pay either, even though a long transfer holds up the small copies
-queued behind it: at 4 MB per transfer placement moved to 46.2% VRAM and 36.3% CPU from 53.2 and
-30.3 and decode cost 0.7 ms a token (23.89-24.19 s against 23.23 s per 400 tokens), so a 12.58 MB expert still goes in
-one transfer.
-
-The 30.3% the CPU pool serves is the tier's second link, not a leak. The card holds 39 of each layer's 288 experts, 14% of
-them and 53.2% of the lookups, as copies of the RAM tier, so 47% of lookups miss it; `bus_count` hands half of those
-misses to the link and half to the pool, and the copies the per-token claim cap refuses (31 a token) fall to the pool too,
-so the pool sits near twice the bus's 16.5%. The pool is exposed but small. Its 108 experts a token are about 50 ms of
-core time, 3.4 ms of wall at the 15 workers the start picks, and the sweep agrees: 4 workers cost 9.3 ms a token, 23 do
-not help, and 31 - more workers than the machine's 24 cores - cost 27. Re-splitting does not pay either: two thirds to
-the pool is 9% slower, and a third through a fifth is 2-3% faster only while the claim cap refuses two to three times as
-many copies (6,422 to 17,319 over a 200-token request).
-
-An nsys trace of the same 400 tokens puts the token on the host's memory rather than on the card. The GPU is busy 24% of
-the window and the link 75%; what moves is 2.96 GB a token - 1.36 GB read from the RAM tier for the CPU's 30%, 1.6 GB
-over the link for the fetched and promoted experts - in 58 ms, about 51 GB/s of host memory, which the pool's reads and
-the DMA both draw on. That shared ceiling is why re-splitting the two tiers is flat: the bytes only move between them.
-The card stalls where a block waits for a tier: 16.5 ms a token in `cudaEventSynchronize`, every promotion of a layer
-landed before a lookup that reads about 3% of them, and about 28 ms in the pool's `finish_cpu`. Those waits buy the
-placement that keeps the CPU's share at 30%, and the ways around them measured worse or unstable: landing a promotion
-only at the lookup that reads it, 24.08 s per 400 tokens; starting promotions before the sum's gap, 24.27 s; a per-token
-claim cap of 256, 24.26-25.08 s; against 23.28 s here. A version that skipped the wait whenever the copy happened to have
-landed read 21.8-22.5 s, but its placement, and so its sampled tokens, moved from run to run, so it is not taken.
-
-Fusing the RMS norm with the q8_1 quantization behind it is exact and still not worth it: the fused kernels wrote the
-two-call path's bytes, fp16 scales and sums included and with the reference kernel's fast-math division, but the barrier
-and the re-read of the row inside the norm cost 0.9 ms a token more than the separate quantization launch they removed
-(23.26-23.31 s against 22.94 s per 400 tokens). The kernels and their parity sections are gone rather than left unwired;
-`row_norm_parity` keeps the check the norm that stayed needs, that the device LayerNorm is the host loop's bits.
-
-`kda_attention` quantized `normed` once for six projections and handed the shared block to all of them, but two of those
-products quantize their own inputs in between, so `ssm_g_a` and `ssm_beta` read another activation's blocks. Running all
-six readers first fixes that. It changes the sampled tokens, and the corrected routing puts 0.6 points more lookups on the
-CPU tier (54.0 to 53.2% VRAM, 29.7 to 30.3% CPU at the same 141,914 lookups, 45,543 to 46,047 promotions): that is the
-0.7 ms a token between the stale-block path's 57.4 ms and the 58.1 ms here, and it is kept.
 
 T 1, 100 chunks, the tier pinned (`--diag-tier-vram 8`: a token's worth of slots on the card, 8 of the 288 experts a
 layer in 2.17 GiB, the whole 78.0 GiB pool in RAM), 18.5 tokens/s on an RTX 5080 at `--gpu 0 --vram-reserve-mib 512`,
@@ -310,6 +263,50 @@ Reproduce it with
 and the engine's own flags after it, `--gpu 0 --vram-reserve-mib 512 --diag-tier-vram 8`. Over the first 20 chunks these
 same rows give PPL 5.5217, the perplexity the pack scores against the llama.cpp IQ1_S base above: a pack's own nll does
 not depend on which base it is read against, so the two runs reproduce to the last digit.
+
+## Speed
+
+`basalt-bench` on `GLM5.3-Flash-UD-IQ3_XXS.basalt`, RTX 5090 at 400 W with an RTX 5060 Ti at 180 W as `--gpu-mode peer`,
+`--max-context 32768 -p 16384 -t conv,prose --seed 7`, one run, the routed experts 52.6% main card, 24.6% second card,
+8.5% bus copy and 14.3% CPU over the decode fixtures:
+
+| test | t/s |
+| --- | ---: |
+| pp16384 | 1275 |
+| tg conv | 35.2 |
+| tg prose | 40.2 |
+
+`GLM-5.3-Flash-NVFP4.basalt` on an RTX 5090 alone at 475 W, `-t conv,struct,prose -r 1 --seed 7`, decode only (its
+prompt speed on the prompt path above is not measured here):
+
+| test | t/s | ms a window |
+| --- | ---: | ---: |
+| tg conv | 16.6 | 60.2 |
+| tg struct | 16.8 | 59.5 |
+| tg prose | 19.0 | 52.6 |
+
+Decode is bound by the experts that live in RAM, not by the card. On the NVFP4 pack a token is 58.1 ms of wall time,
+17.9 ms of it kernels and most of the rest the host waiting behind expert copies: a token promotes 1.53 GiB over a bus
+that sustains 18.6 GB/s, so collapsing the waits would not shorten a transfer, and capping the merged copy at 4 MB moved
+placement toward the CPU and cost 0.7 ms a token, so a 12.58 MB expert goes in one transfer. What moves is host memory:
+2.96 GB a token on that pack (1.36 GB read by the CPU pool, 1.6 GB over the link) at about 51 GB/s, and on the IQ3_XXS
+pack with a peer about 700 MB of RAM-resident experts a token whichever path computes them, against about 55 GB/s of host
+reads at the CPU's 88 W cap. That shared ceiling is why re-splitting the pool and the bus is flat (two thirds to the pool
+is 9% slower), and why landing a promotion only at the lookup that reads it, starting promotions before the sum's gap or
+a per-token claim cap of 256 all measured slower. Skipping the wait whenever a copy happened to have landed was faster,
+but its placement, and so its sampled tokens, moved from run to run.
+
+The CPU pool's share is the tier's second link, not a leak: `bus_count` hands half of the card's misses to the link and
+half to the pool, and the copies the per-token claim cap refuses fall to the pool too. Its 108 experts a token on the
+NVFP4 pack are about 3.4 ms of wall at the 15 workers the start picks; 4 workers cost 9.3 ms a token and 23 do not help.
+
+Fusing the RMS norm with the q8_1 quantization behind it is exact and still not worth it: the barrier and the re-read of
+the row inside the norm cost 0.9 ms a token more than the separate quantization launch they removed. `row_norm_parity`
+keeps the check that the device LayerNorm is the host loop's bits.
+
+A layer's projections of one input share one q8_1 quantization, and every reader of it runs before any product that
+quantizes its own input into the same block; a product in between would hand the next reader another activation's
+blocks.
 
 ## Not measured
 

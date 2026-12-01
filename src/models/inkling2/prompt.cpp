@@ -516,10 +516,15 @@ private:
             tap_bind.orig_rows = ds_->tap_rows();
             ds_->use_tap(lane_[0].b.tap, chunk_);
         }
-        const int chunks = (n + chunk_ - 1) / chunk_;
-        const int per = (n + chunks - 1) / chunks;
+        const int per = model::prefill_chunk_rows(n, chunk_, r.chunk_rows);
+        if (per > chunk_) return {model::Status::Error, "inkling2: the resumed prompt chunk no longer fits"};
+        int paused = 0;
         for (int t0 = 0; go && t0 < n; t0 += per, ++k) {
             if (k > 0 && r.stop && r.stop()) break;
+            if (t0 > 0 && r.yield && r.yield->requested && r.yield->requested(t0, per)) {
+                paused = t0;
+                break;
+            }
             const int rows = std::min(per, n - t0);
             next_long_ = t0 + per < n && std::min(per, n - t0 - per) > kRoutedRows;
             if (!chunk(tokens ? tokens + t0 : nullptr, emb ? emb + (size_t) t0 * g_.n_embd : nullptr, rows, pos + t0, err))
@@ -540,6 +545,10 @@ private:
         if (!narrow(true)) return {model::Status::Error, "inkling2: a long prompt read's borrowed memory did not all come back"};
         guard.armed = false;
         if (r.progress && reported > 0) r.progress(reported);
+        if (paused > 0) {
+            r.yield->tokens = paused;
+            r.yield->chunk_rows = per;
+        }
         return {};
     }
     // A failed read: every stream it queued work on runs out before the staging, the chunk buffers or a card copy it reads

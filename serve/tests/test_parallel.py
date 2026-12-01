@@ -1425,7 +1425,8 @@ class RestartRaces(unittest.TestCase):
         e.slot_held = [0]
         e.slot_epoch = [0]
         e.slot_drafts = [None]
-        e._send = lambda line: None
+        e.wlock = threading.Lock()
+        e._send = lambda line, **kw: None
         e.alive = lambda: True
 
         def send_bdone():
@@ -1440,6 +1441,32 @@ class RestartRaces(unittest.TestCase):
         self.assertIsNotNone(f)
         self.assertFalse(e.slot_busy[0])
         self.assertEqual(e.slot_held[0], 41)
+
+    def test_old_slot_drain_cannot_update_a_restarted_engine(self):
+        for held, terminal in (([42], None), ([42], "BDONE 0 10 cancel 1.0 1 2"), ([], None)):
+            with self.subTest(held=held, terminal=terminal):
+                e = ProcessEngine("unused", [], lazy=True)
+                e.wlock = threading.Lock()
+                e.gen = 1
+                e._send = mock.Mock()
+                old_q = mock.Mock()
+                e.slot_q, e.slot_busy = [old_q], [True]
+                e.slot_held, e.slot_epoch = [4], [1]
+
+                def get(timeout):
+                    with e.slot_cv:
+                        e.gen = 2
+                        e.slot_q, e.slot_busy = [mock.Mock() for _ in held], [True] * len(held)
+                        e.slot_held, e.slot_epoch = list(held), [7] * len(held)
+                        e.slot_drafts = {}
+                    return terminal
+
+                old_q.get.side_effect = get
+                self.assertIsNone(e._release_slot_when_done(0, wait_s=1, born=1))
+                self.assertEqual(e.slot_held, held)
+                self.assertEqual(e.slot_epoch, [7] * len(held))
+                self.assertEqual(e.slot_busy, [True] * len(held))
+                self.assertEqual(e.slot_drafts, {})
 
     def test_budget_capped_pass_drains_natural_bdone_without_bstop(self):
         """When a thinking-budget pass is capped at max_new=budget, Service drains natural BDONE instead of sending BSTOP."""
