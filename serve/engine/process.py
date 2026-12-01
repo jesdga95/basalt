@@ -537,8 +537,9 @@ class ProcessEngine:
                         slot_q[int(line.split()[1])].put(line)
                         if line.startswith("BDONE "):       # a request that waits for KV room asks again
                             with self.slot_cv:
-                                self.slot_ends += 1
-                                self.slot_cv.notify_all()
+                                if self.proc is proc and self.slot_q is slot_q:
+                                    self.slot_ends += 1
+                                    self.slot_cv.notify_all()
                         continue
                     except (IndexError, ValueError):
                         pass
@@ -684,7 +685,8 @@ class ProcessEngine:
     def restart(self, tries: int = 3):
         """Start the engine again after it died; a start that exits before READY is retried."""
         info = dict(self.info)
-        self.starting = True                     # prepare() answers 503 meanwhile
+        with self.slot_cv:
+            self.starting = True                 # prepare() answers 503 meanwhile
         self.loading, self.load_status = True, {}
         try:
             self.close()
@@ -707,9 +709,9 @@ class ProcessEngine:
                           f"{self.RESTART_RETRY_S:g} s", flush=True)
                     time.sleep(self.RESTART_RETRY_S)
         finally:
-            self.starting = False
             self.loading = False
             with self.slot_cv:                   # wake the requests that waited through the restart
+                self.starting = False
                 self.slot_cv.notify_all()
         self.info = {**info, **self.info}
 
@@ -979,11 +981,12 @@ class ProcessEngine:
         on = sampling.get("experimental_speed_projection")
         return f" cvec={int(on)}" if isinstance(on, bool) else ""
 
-    def _send(self, text: str):
+    def _send(self, text: str, *, target=None):
         try:
-            with self.wlock:
-                self.proc.stdin.write(text + "\n")
-                self.proc.stdin.flush()
+            proc, lock = (self.proc, self.wlock) if target is None else target
+            with lock:
+                proc.stdin.write(text + "\n")
+                proc.stdin.flush()
         except (OSError, ValueError, AttributeError):    # the pipe is gone
             raise self._died() from None
 
@@ -1115,18 +1118,22 @@ class ProcessEngine:
             if line.startswith(until) or line.startswith("ERR"):
                 return line
 
-    def _release_slot_when_done(self, slot: int, stream: int | None = None, wait_s: float = 0.0, cancel=None):
+    def _release_slot_when_done(self, slot: int, stream: int | None = None, wait_s: float = 0.0, cancel=None,
+                                born: int | None = None):
         """BSTOP a slot whose consumer left and free it at BDONE; `stream` (the tokens of the prompt and the tokens so
         far) becomes what the slot holds. Waits up to `wait_s` for the BDONE (or, while `cancel` is unset, until the
         slot finishes or `cancel` fires) and returns its fields (None when it has not come: the rest is freed in the
         background)."""
-        if slot >= len(self.slot_q):                    # the engine restarted with fewer slots
-            return None
+        with self.slot_cv:
+            if getattr(self, "starting", False) or (born is not None and self.gen != born) or slot >= len(self.slot_q):
+                return None
+            slots = self.slot_q
+            target = (self.proc, self.wlock)
         try:
-            self._send(f"BSTOP {slot}")
+            self._send(f"BSTOP {slot}", target=target)
         except EngineDied:
             pass
-        proc, q, busy = getattr(self, "proc", None), self.slot_q[slot], self.slot_busy
+        proc, q = target[0], slots[slot]
         silence = float(self.silence_s or 0)
         heard = time.monotonic()
         tail = [stream or 0]                            # the tokens the slot holds so far, one counted past the fed ones
@@ -1134,6 +1141,8 @@ class ProcessEngine:
         def drain(end, stop_ev=None):   # "done" (fields) | "gone" (engine ended) | "wait" (not yet)
             nonlocal heard
             while time.monotonic() < end:
+                if self.slot_q is not slots or getattr(self, "starting", False):
+                    return "gone", None
                 if stop_ev is not None and stop_ev.is_set():
                     return "wait", None
                 step = 0.2 if stop_ev is not None else 5.0
@@ -1159,27 +1168,30 @@ class ProcessEngine:
                     tail[0] += len(line.split()) - 2
                 if line.startswith("BDONE "):
                     f = line.split()
-                    self._note_bdone(slot, f)
                     return "done", f
             return "wait", None
 
-        def free():
-            self._hold(slot, tail[0] - 1 if stream and tail[0] else 0)
+        def free(fields):
             with self.slot_cv:
-                busy[slot] = False
+                if self.slot_q is not slots or getattr(self, "starting", False):
+                    return None
+                if fields is not None:
+                    self._note_bdone(slot, fields)
+                self._hold(slot, tail[0] - 1 if stream and tail[0] else 0)
+                self.slot_busy[slot] = False
                 self.slot_cv.notify_all()
+                return fields
 
         if cancel is not None and not cancel.is_set():
             state, fields = drain(float("inf"), stop_ev=cancel)
         else:
             state, fields = drain(time.monotonic() + wait_s) if wait_s > 0 else ("wait", None)
         if state != "wait":
-            free()
-            return fields
+            return free(fields)
 
         def wait():
-            drain(float("inf"))
-            free()
+            _, fields = drain(float("inf"))
+            free(fields)
         threading.Thread(target=wait, daemon=True).start()
         return None
 
@@ -1743,7 +1755,8 @@ class ProcessEngine:
                 if phase == "slot":
                     self._hold(slot, 0)
                     stream = size() + len(out) - gen0 if gen0 is not None and len(out) > gen0 else None
-                    f = self._release_slot_when_done(slot, stream, wait_s=self.BDONE_WAIT_S, cancel=cancel)
+                    f = self._release_slot_when_done(slot, stream, wait_s=self.BDONE_WAIT_S, cancel=cancel,
+                                                     born=slot_gen)
                     if f is not None:
                         self._bdone_last(f)
                         self._carry_run(carry, first, last0, True)
