@@ -524,8 +524,6 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
                 }
                 std::vector<int> visits((size_t) g.n_layers, 0);
                 for (const Visit& v : g.visits) ++visits[(size_t) v.layer];
-                if (!plan_spill(g.n_layers, g.n_expert, stride, core::vmm::granularity(), rank, short_b, keep, spill_, err, visits))
-                    return fail(err + " (--max-context " + std::to_string(want) + ")");
                 if (!plan_spill(g.n_layers, g.n_expert, stride, core::vmm::granularity(), rank, short_b, keep, spill_, err, visits)) {
                     // say what would fit: with every expert in RAM the card keeps the staging and the slots, and the pool
                     // and its margin must fit what is left
