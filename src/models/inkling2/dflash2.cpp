@@ -690,10 +690,10 @@ model::Result Dflash2Hook::draft_begin(int32_t anchor, int64_t pos, int n, void*
                 int64_t win = d.window;
                 bool block_win = false;
                 window_range(d, pos, lo_, win, block_win);
-                const int64_t cells = pos + kDf2Block - std::max<int64_t>(0, pos - win + 1) + 64;
-                bk::gqa_window_attn(s.qr, c.k, c.v, kDf2Heads, kDf2KvHeads, kDf2HeadDim, pos, kDf2Block,
-                                    pos + kDf2Block, win, c.cap, s.att_scr, std::min(s.att_cells, cells), s.attn,
-                                    stream, block_win);
+                // the ring's cells set the splits, so a block rounds alike at any depth and in any batch
+                const bk::GqaWindowSeg seg = {c.k, c.v, pos, kDf2Block, pos + kDf2Block, win, c.cap, block_win};
+                bk::gqa_window_attn_segs(s.qr, kDf2Heads, kDf2KvHeads, kDf2HeadDim, &seg, 1, s.att_scr, s.att_cells,
+                                         s.attn, stream, true);
             }
             if (!graphs_ || !stage_graph(k, n, stream)) {
                 graphs_ = false;
@@ -722,7 +722,8 @@ model::Result Dflash2Hook::draft_end(int32_t* ids, float* conf, int max_n, int& 
     if (cudaStreamSynchronize((cudaStream_t) stream) != cudaSuccess)
         return {model::Status::Error, std::string("inkling2: dflash2 drafter: ") + cudaGetErrorString(cudaGetLastError())};
     const int lim = std::min(pending_, max_n);
-    for (int i = 0; i < lim; ++i) {
+    // the drafts end at the first id that is no token
+    for (int i = 0; i < lim && ids_h_[i] >= 0 && ids_h_[i] < w_->n_vocab; ++i) {
         ids[i] = ids_h_[i];
         conf[i] = conf_h_[i];
         ++n;
@@ -1061,20 +1062,17 @@ model::Result Dflash2Batch::draft(Dflash2Hook* const* hooks, const int32_t* anch
             }
             dflash2_block_qk_prep_batch(q_, kb_, vb_, L.q_norm, L.k_norm, d.rms_eps, d.rope_base, meta_d_, blk, B, qr_, kv,
                                         cap, st);
-            {   // every slot's block in one launch
+            {   // every slot's block in one launch, split by the ring's cells as a solo block is
                 bk::GqaWindowSeg gsegs[bk::kWindowSegsMax] = {};
-                int64_t max_cells = 0;
                 for (int c = 0; c < B; ++c) {
                     const Dflash2Hook::Cache& cc = act[c]->cache_[(size_t) l];
                     const int64_t p0 = act_pos[c];
                     int64_t win = d.window;
                     bool block_win = false;
                     window_range(d, p0, act[c]->lo_, win, block_win);
-                    const int64_t cells = p0 + blk - std::max<int64_t>(0, p0 - win + 1) + 64;
-                    max_cells = std::max(max_cells, std::min(att_cells_, cells));
                     gsegs[c] = {cc.k, cc.v, p0, blk, p0 + blk, win, cc.cap, block_win};
                 }
-                bk::gqa_window_attn_segs(qr_, kDf2Heads, kDf2KvHeads, kDf2HeadDim, gsegs, B, att_scr_, max_cells, attn_, st, true);
+                bk::gqa_window_attn_segs(qr_, kDf2Heads, kDf2KvHeads, kDf2HeadDim, gsegs, B, att_scr_, att_cells_, attn_, st, true);
             }
 
             bp::fp4_dense::quantize(attn_, R, kDf2Q, kDf2Q, a4_, gs4_, st);
@@ -1148,7 +1146,8 @@ model::Result Dflash2Batch::take(int slot, int pending, int32_t* ids, float* con
     const int lim = std::min(pending, max_n);
     const int32_t* si = ids_h_ + (size_t) slot * kDf2Block;
     const float* sc = conf_h_ + (size_t) slot * kDf2Block;
-    for (int i = 0; i < lim; ++i) {
+    // the drafts end at the first id that is no token
+    for (int i = 0; i < lim && si[i] >= 0 && si[i] < w_->n_vocab; ++i) {
         ids[i] = si[i];
         conf[i] = sc[i];
         ++n;
