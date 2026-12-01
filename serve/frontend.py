@@ -1707,14 +1707,17 @@ class OutputParser(CodeTracker):
                 i = self.buf.find(THINK_END)
                 c = self.buf.find(CALL_START)
                 if 0 <= c and (i < 0 or c < i):
-                    # A call written inside the thinking ends it: the model's template puts calls at the end of the
-                    # turn and reads them wherever the turn's text holds them. A quoted one stays thinking text when
-                    # the code before its opener leaves the next character inside a fence or an inline span.
+                    # A call the model wrote inside its thinking ends the thinking, as Qwen's own parsers take one:
+                    # at the start of a line, outside code, with the `\n<function=` behind it. A tag the thinking
+                    # mentions in a sentence, in code, or without a name behind it is text the model writes about.
                     snap = self._snap()
                     self._track(self.buf[:c])
-                    in_code = self._in_code()
+                    opens = not self._in_code() and not self.line.strip()
                     self._restore(snap)
-                    if in_code:
+                    rest = self.buf[c + len(CALL_START):].lstrip() if opens else ""
+                    if opens and len(rest) < len(FUNC_START) and FUNC_START.startswith(rest):
+                        return out                  # the name has not arrived: hold until it does
+                    if not (opens and rest.startswith(FUNC_START)):
                         out.append(self._reasoning(self.buf[:c + len(CALL_START)]))
                         self.buf = self.buf[c + len(CALL_START):]
                         continue
