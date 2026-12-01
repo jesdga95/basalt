@@ -137,4 +137,36 @@ inline std::vector<std::vector<size_t>> batch_groups(const std::vector<int>& row
     return out;
 }
 
+/// Splits `rows` (with >= 2 windows) into two row-balanced microbatches of at most `cap` rows and `max_segs` segments
+/// each for 2-card split pipelining, keeping slot order inside each microbatch. Falls back to `batch_groups` when
+/// fewer than 2 windows exist or the windows do not fit into two groups.
+inline std::vector<std::vector<size_t>> split_pipeline_groups(const std::vector<int>& rows, int cap,
+                                                              size_t max_segs = basalt::kernels::kWindowSegsMax) {
+    if (rows.size() < 2) return batch_groups(rows, cap, max_segs);
+    const size_t seg_cap = std::max<size_t>(1, max_segs);
+    std::vector<size_t> ord(rows.size());
+    for (size_t i = 0; i < rows.size(); ++i) ord[i] = i;
+    std::stable_sort(ord.begin(), ord.end(), [&](size_t a, size_t b) { return rows[a] > rows[b]; });
+    std::vector<size_t> g[2];
+    int sum[2] = {0, 0};
+    for (const size_t idx : ord) {
+        const int r = rows[idx];
+        const int first = (sum[0] <= sum[1]) ? 0 : 1;
+        const int second = 1 - first;
+        if (g[first].size() < seg_cap && sum[first] + r <= cap) {
+            g[first].push_back(idx);
+            sum[first] += r;
+        } else if (g[second].size() < seg_cap && sum[second] + r <= cap) {
+            g[second].push_back(idx);
+            sum[second] += r;
+        } else {
+            return batch_groups(rows, cap, max_segs);
+        }
+    }
+    if (g[0].empty() || g[1].empty()) return batch_groups(rows, cap, max_segs);
+    std::sort(g[0].begin(), g[0].end());
+    std::sort(g[1].begin(), g[1].end());
+    return {std::move(g[0]), std::move(g[1])};
+}
+
 }  // namespace basalt::program::serve
