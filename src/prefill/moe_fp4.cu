@@ -879,7 +879,7 @@ __global__ void tails_kernel(GemmArgs a, size_t off, int n, float* dst) {
     if (j < n) ((float4*) dst)[j] = *(const float4*) (a.blob[j] + off);
 }
 
-// ----------------------------------------------------------------- host-sync-free flat NVFP4 batch (qwen4exp)
+// ----------------------------------------------------------------- host-sync-free flat NVFP4 batch
 
 struct BatchGemmArgs {
     const uint8_t* blob[kMaxBatch];

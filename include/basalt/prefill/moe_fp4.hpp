@@ -139,10 +139,10 @@ struct Batch {
     int64_t tokens = 0;                     ///< chunk tokens T
     int64_t total_rows = 0;                 ///< T * K (upper bound for grid sizing)
     size_t down_off = 0, tail_off = 0;
-    uint16_t* h_bf16 = nullptr;             ///< [T * K][640] BF16 intermediate H (absolute rows)
-    void* a4h = nullptr;                    ///< H FP4 planes sized for (T * K, 640, E)
+    uint16_t* h_bf16 = nullptr;             ///< [T * K][ff] BF16 intermediate H (absolute rows)
+    void* a4h = nullptr;                    ///< H FP4 planes sized for (T * K, ff, E)
     float* gsh = nullptr;                   ///< H token scales sized for (T * K, E)
-    float* dm = nullptr;                    ///< [T * K][2560] FP32 down output (absolute rows)
+    float* dm = nullptr;                    ///< [T * K][H] FP32 down output (absolute rows)
 };
 /// Runs gate/up (SwiGLU -> BF16 H), single-pass BF16->FP4 quantize, and down for the batch on GPU.
 void run_batch(const Batch& b, void* stream);
