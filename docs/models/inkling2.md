@@ -179,7 +179,7 @@ windows, because a chunk's fixed cost there is more than eight windows. The draf
 chunk stages each spilled layer's experts on the card, each from its card copy while the spill still holds one and from RAM
 where the caches' growth sent it back; a chunk of at most 1,024 rows (a tool result, a short turn) stages only the experts its
 rows route to; a longer chunk copies a layer's experts on a second stream once the spilled visit before it has read the
-staging, under the kernels in between. A read of more than 4,096 tokens with experts in RAM runs chunks of up to 8,192 rows,
+staging, under the kernels in between. A single session's read of more than 4,096 tokens with experts in RAM runs chunks of up to 8,192 rows,
 half the stagings, when the card's copies can make room for the wider buffers (about 1 GiB, and the drafter's 288 MiB tap):
 the lowest-ranked copies go back to RAM for the read and the same copies return after it, so shorter reads and decode keep
 the placement they had. At `--max-context 1048576 --kv fp8` on an RTX 5090, needles at 131K and 400K are found; decode runs
@@ -203,8 +203,12 @@ threshold stays 3.
 
 `--parallel N` starts N sessions, each with its own caches, rings and drafter context; the forward's scratch, the prompt path
 and the drafter's tap are one for all of them. The busy slots decode together, one pass through the weights of up to 8 rows
-([batched decoding](../architecture/batching.md)), the rows going to the drafts likeliest kept. A request alone in its slot gives the
-same greedy tokens as with `--parallel 1`, and requests decoding together each give the tokens they give alone.
+([batched decoding](../architecture/batching.md)), the rows going to the drafts likeliest kept. Their full visits' cells come
+from the card's KV pool as each conversation grows, and a new request's prompt reads in 4,096-row chunks of the canonical
+grid beside the other slots' windows ([continuous batching](../architecture/continuous.md)), staging its RAM experts from RAM.
+A request alone in its slot gives the same greedy tokens as with `--parallel 1`, and requests decoding together each give the
+tokens they give alone while their decode finds every expert it routes to on the card; a conversation whose cache grow sends
+copies a request routes to back to RAM ends that ([where invariance ends](../architecture/continuous.md#experts-in-ram)).
 
 ## Images
 

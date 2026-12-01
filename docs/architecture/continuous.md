@@ -48,6 +48,23 @@ newest-first preemption with preempted requests resuming before new ones) with t
 
 Swap preemption stands in for vLLM's recompute: the tokens are the same and nothing is read again.
 
+## Experts in RAM
+
+A model whose experts spill to RAM computes a routed expert on the card when the card holds a copy of it and on the CPU
+otherwise, and the two round differently. Inkling 2 is such a model: a batch window's rows take each expert where a window of
+their own would at the same placement, so a request's tokens are the same alone and batched while every expert its decode
+routes to has its card copy in both runs. That is where invariance ends. Copies give way to KV cells: a conversation's cache
+grow sends the lowest-ranked copies back to RAM, so beside conversations long enough to evict copies a request routes to,
+those rows run on the CPU where they ran on the card alone, and its tokens can differ
+(`tests/program/copy_eviction_test.py` shows it). The console's decode hit rate says which case a request was in: 100 % is
+no CPU lookup.
+
+The placement changes only between windows: `InklingModel::placement_mu` is held over every move of a copy and every grow or
+trim of the caches, and by each window from its admission to its closing sync. A prompt chunk read beside the windows holds it
+while it settles its own caches, then reads without it and stages its RAM experts from RAM, never from the copies a window's
+grow may move meanwhile; it never widens its chunk (the wider chunk takes its memory from the copies). The slots keep the
+`--parallel` count: their own buffers are fixed, and what they leave holds the copies.
+
 ## Row classes
 
 A step holds two classes of rows, and each class keeps one arithmetic whatever the rows beside it:
@@ -75,8 +92,9 @@ while a round's drafts run (`beside_yield`), so short launches never queue behin
 waits in the engine's queue behind the read (the next request's command is taken once the read is done either way). A model
 spends the budget between slices of its layers with `model::beside_take`; Gemma 4's short pieces beside windows run on a
 side scratch of their own. A model that cannot read
-beside windows returns 0 from `prefill_window_rows`: with `prefill_interleave_rows` its reading thread runs the slots'
-windows between synchronized chunks, else its reads stay exclusive.
+beside windows returns 0 from `prefill_window_rows`, and its reads stay exclusive. A chunk shorter than the model's
+`prefill_beside_rows` (one it reads as decode windows, on the windows' own scratch) is read on the serving thread between
+rounds, as is every chunk of a model that returns more rows than its grid.
 
 ## The hooks a model provides
 
@@ -85,7 +103,7 @@ windows between synchronized chunks, else its reads stay exclusive.
 | `kv_back(positions)`, `kv_trim(positions)`, `kv_pool_line()`, `kv_bytes()` | the session's cells from the model's pool; `core::PooledKv` (`add_cells`: every per-position cache in one range, the kernels reading cells `KvInt8::cs` apart; `add_fixed`: the state) and `core::SharedKvPool` do the work |
 | `save_cells(kv, positions)`, `restore_cells(kv, positions)` | swap preemption, the conversation cache |
 | `running_state(pos, save, rs)`, `running_restored(pos, head)` | the recurrent state's checkpoints |
-| `prefill_window_rows()`, `prefill_chunk(r)` with `r.beside` | the canonical grid and reads beside windows |
+| `prefill_window_rows()`, `prefill_beside_rows()`, `prefill_chunk(r)` with `r.beside` | the canonical grid, the shortest chunk read beside windows, and reads beside windows |
 | `batch_rows()`, `round_rows(slots)`, `ModelAdapter::max_slots()` | the rows a batch window holds, the draft rows a round of that many slots fills, the most slots |
 | `BatchSession` hooks (`batch_stage`, `batch_forward`, ...) | the decode rows, as in [batched decoding](batching.md) |
 | `draft_batch(peers, anchors, pos, n, count)` | every slot's drafts in one pass where the drafter can |
