@@ -1206,6 +1206,16 @@ if(BASALT_BATCH_IDENTITY_MODEL AND Python3_Interpreter_FOUND)
   set_tests_properties(batch_spec_identity_test PROPERTIES TIMEOUT 1500)
 endif()
 
+# where batch invariance ends for a model with experts in RAM: a short request alone, then beside a conversation whose cache
+# grow evicts card copies (configure with -DBASALT_COPY_EVICTION_MODEL=/path/to/inkling2.basalt and optional
+# -DBASALT_COPY_EVICTION_ARGS=...)
+if(BASALT_COPY_EVICTION_MODEL AND Python3_Interpreter_FOUND)
+  basalt_gpu_test(NAME copy_eviction_test
+                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/copy_eviction_test.py
+                          $<TARGET_FILE:basalt> ${BASALT_COPY_EVICTION_MODEL} -- ${BASALT_COPY_EVICTION_ARGS})
+  set_tests_properties(copy_eviction_test PROPERTIES TIMEOUT 2400 SKIP_RETURN_CODE 77)
+endif()
+
 # a batch slot stopped by its client holds what the client saw, so the conversation continues without a re-read (same model
 # variable as above)
 if(BASALT_BATCH_IDENTITY_MODEL AND Python3_Interpreter_FOUND)
