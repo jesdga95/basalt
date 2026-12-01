@@ -6,8 +6,9 @@ Method: [wikitext KLD](quality.md#wikitext-kld); the [quality suite](quality-sui
 
 Test setup: RTX 5080 16 GB (PCIe 4.0 x16) at 396 W, Ryzen 9 5900X, 62 GB of system RAM, one card, default flags. Each number names its pack.
 
-EXL3 packs run the host-planned decode tail. The device-planned tail has no EXL3 formats, so `--route-tail-skip` and
-`--route-prior`, which need it, are off on these packs.
+EXL3 layers run the device-planned decode tail on the main card, as the other native formats do. A single-stream window
+has no PCIe share, so the experts the card does not hold run on the CPU; batch windows and the route flags
+(`--route-tail-skip`, `--route-prior`) apply. EXL3 packs have no staged share and no CPU warm-up.
 
 ## Routed experts
 
@@ -86,19 +87,32 @@ and to `tools/convert/exl3.py`'s checksums): passes.
 
 ### Speed
 
-`basalt-bench -t conv,struct,prose -p 16384 --seed 1` at a 396 W power limit, default flags, so each pack places its
-expert tiers as it would for a user. Each run is a fresh engine; two alternating rounds (first / second).
+`basalt-bench -t conv,struct,prose --seed 1` and `-p 16384` at a 396 W power limit, so each pack places its expert
+tiers as it would for a user. The EXL3 rows use `--kv int8`, and their 16K prompt and decode numbers come from separate
+commands. Each run is a fresh engine; two alternating rounds (first / second).
 
 | Pack | 16K prompt (tok/s) | conv (tok/s) | struct (tok/s) | prose (tok/s) | Experts on the SSD |
 |---|---:|---:|---:|---:|---:|
-| EXL3 3.18 bpw | 2,978 / 2,974 | 84 / 84 | 128 / 128 | 83 / 83 | none |
-| EXL3 3.68 bpw | 2,950 / 2,957 | 70 / 70 | 104 / 104 | 71 / 69 | none |
+| EXL3 3.18 bpw | 3,017 / 3,131 | 104 / 104 | 171 / 172 | 107 / 109 | none |
+| EXL3 3.68 bpw | 2,952 / 3,104 | 87 / 88 | 136 / 136 | 92 / 92 | none |
 | UD-IQ4_XS | 887 / 916 | 74 / 74 | 107 / 107 | 77 / 78 | 0.7 GiB |
 | NVFP4-DQ8 | 1,103 / 1,203 | 52 / 51 | 74 / 72 | 49 / 47 | 13 GiB |
 
 With about 57 GiB of RAM free at start, both EXL3 packs hold every expert the GPU does not in RAM. The 3.68 bpw pack is
 at the limit: with a little less, the RAM budget has no room for the adaptive tier's swap places (the start log says
 so), the VRAM hit rate falls from about 80% to 20-55%, and decode drops by about a third.
+
+The route flags run on EXL3 packs, and both are lossy. On 3.18 bpw, conv / struct / prose: `--route-tail-skip 9`
+118 / 191 / 118 tok/s; `--route-prior 0.5` 136 / 392 / 138 tok/s; 108 / 172 / 109 tok/s without (one run each, quality
+not measured).
+
+### Device-planned tail quality
+
+EXL3 3.18 bpw, [wikitext KLD](quality.md#wikitext-kld) gate, 100 chunks, `--t 3`. The device-planned tail moves the
+experts that the host-planned path read over PCIe to the CPU, so the GPU and CPU kernels round different experts.
+Paired against that path, with the same placement: the device-planned tail has mean KLD 0.09752, top-1 agreement
+89.87% and PPL 3.3501. The paired difference (device-planned minus host-planned) is KLD +0.0003 (95% interval -0.0006
+to +0.0014) and top-1 +0.12 points (-0.09 to +0.33).
 
 ### Kernel parity
 
