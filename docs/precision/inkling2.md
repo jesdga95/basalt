@@ -243,7 +243,8 @@ are rescored on the target's Q8 head as before, and the selector holds the liste
 row is read from host memory, bitwise the same values). One session screens its head in NVFP4 as the batched drafter
 does, with or without the list (it ran a Q8 product over the whole head before), so its drafts can differ from before. The tail mass behind each draft's confidence covers the listed tokens
 only, so confidences read slightly higher and window widths can change. The target still verifies every token: greedy
-output equalled the whole-vocabulary drafter's at equal placement (8 prompts of 128 tokens, 20K context). The VRAM it
+output equals the whole-vocabulary drafter's when the expert placement is the same (checked on 8 prompts of 128 tokens
+at 20K context, both builds held to one expert map). The VRAM it
 frees (~370 MiB) goes to experts, so placement moves (at `--max-context 262144` on a 16 GB card, 1,993 experts in RAM
 instead of 2,074): an expert computed on the card instead of the CPU rounds as the card does
 ([Where each stage rounds](#where-each-stage-rounds)).

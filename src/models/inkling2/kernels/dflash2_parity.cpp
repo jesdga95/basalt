@@ -813,6 +813,8 @@ void test_top16_shortlist(bool bench) {
         int32_t* c7 = zeros<int32_t>((size_t) D * 2 * kDf2TopK);
         float* t7 = zeros<float>((size_t) D * 2);
         uint8_t* flush = zeros<uint8_t>((size_t) 192 << 20);
+        cudaStream_t st = nullptr;
+        cudaStreamCreate(&st);
         cudaEvent_t e0, e1;
         cudaEventCreate(&e0);
         cudaEventCreate(&e1);
@@ -820,21 +822,22 @@ void test_top16_shortlist(bool bench) {
             const int iters = 20;
             double us = 0;
             for (int i = 0; i < iters + 2; ++i) {
-                cudaMemsetAsync(flush, i & 0xff, (size_t) 192 << 20);
-                cudaEventRecord(e0);
-                dflash2_top16(lg_d, planes_d, true, hq7_d, D, V, shortlist ? KS : V, cap, scr7, c7, t7, nullptr,
+                cudaMemsetAsync(flush, i & 0xff, (size_t) 192 << 20, st);   // head rows and logits out of L2
+                cudaEventRecord(e0, st);
+                dflash2_top16(lg_d, planes_d, true, hq7_d, D, V, shortlist ? KS : V, cap, scr7, c7, t7, st,
                               shortlist ? m32_d : nullptr, KS);
-                cudaEventRecord(e1);
+                cudaEventRecord(e1, st);
                 cudaEventSynchronize(e1);
                 float ms = 0;
                 cudaEventElapsedTime(&ms, e0, e1);
                 if (i >= 2) us += 1e3 * ms;
             }
-            std::printf("  bench top16 %d rows x %d columns%s: %.1f us (head cold, logits in L2)\n", D, shortlist ? KS : V,
+            std::printf("  bench top16 %d rows x %d columns%s: %.1f us (after a 192 MiB flush)\n", D, shortlist ? KS : V,
                         shortlist ? " (shortlist)" : "", us / iters);
         }
         cudaEventDestroy(e0);
         cudaEventDestroy(e1);
+        cudaStreamDestroy(st);
         cudaFree(lg_d); cudaFree(m32_d); cudaFree(hq7_d); cudaFree(scr7); cudaFree(c7); cudaFree(t7); cudaFree(flush);
     }
     cudaFree(planes_d); cudaFree(hq_d); cudaFree(logits_d); cudaFree(map_d); cudaFree(scr_d); cudaFree(cand_d); cudaFree(tail_d);

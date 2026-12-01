@@ -23,7 +23,6 @@
 #include <cctype>
 #include <cmath>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 
@@ -46,7 +45,7 @@ uint64_t q8_bytes(uint64_t rows, uint64_t n_in) { return rows * (n_in / 32) * 34
 
 int64_t ring_cells(const Dflash2Geometry& d) { return (int64_t) d.window + kRingExtra; }
 
-void ws_need(const Dflash2Geometry& d, int n_vocab, size_t& partial, size_t& tickets) {
+void ws_need(const Dflash2Geometry& d, size_t& partial, size_t& tickets) {
     namespace wg = bk::wgemm;
     partial = tickets = 0;
     const auto need = [&](wg::Format fmt, int64_t K, std::initializer_list<int64_t> rows, wg::Epilogue epi) {
@@ -68,7 +67,6 @@ void ws_need(const Dflash2Geometry& d, int n_vocab, size_t& partial, size_t& tic
     need(wg::Format::Nvfp4, kDf2Q, {kE}, wg::Epilogue::Store);
     need(wg::Format::Nvfp4, kE, {d.n_ff, d.n_ff}, wg::Epilogue::SwiGLU);
     need(wg::Format::Nvfp4, d.n_ff, {kE}, wg::Epilogue::Store);
-    need(wg::Format::Q8, kE, {n_vocab}, wg::Epilogue::Store);
     need(wg::Format::Bf16, kE, {kDf2Rank}, wg::Epilogue::Store);
 }
 
@@ -125,18 +123,46 @@ model::Result read_draft_vocab(int n_vocab, std::vector<int32_t>& ids) {
     const bool read_ok = std::ferror(f) == 0;
     std::fclose(f);
     if (!read_ok) return fail("read error");
-    std::vector<int32_t> rank;
-    std::vector<char> seen((size_t) n_vocab, 0);
-    long made_for = -1;
+    // a word is a token id when it is a whole decimal span: digits only, at most 9 of them
+    auto decimal = [](const std::string& w, long& v) {
+        if (w.empty() || w.size() > 9) return false;
+        v = 0;
+        for (const char ch : w) {
+            if (ch < '0' || ch > '9') return false;
+            v = v * 10 + (ch - '0');
+        }
+        return true;
+    };
+    std::vector<std::string> lines;
     for (size_t at = 0; at < text.size();) {
         const size_t eol = std::min(text.find('\n', at), text.size());
-        const std::string line = text.substr(at, eol - at);
+        lines.push_back(text.substr(at, eol - at));
         at = eol + 1;
-        if (!line.empty() && line[0] == '#') {
-            if (const size_t p = line.find("n_vocab="); p != std::string::npos)
-                made_for = std::strtol(line.c_str() + p + 8, nullptr, 10);
-            continue;
+    }
+    long made_for = -1;   // the vocabulary the list names (# n_vocab=N), read before any id is judged against this pack
+    for (const std::string& line : lines) {
+        if (line.empty() || line[0] != '#') continue;
+        const size_t p = line.find("n_vocab=");
+        if (p == std::string::npos) continue;
+        size_t q = p + 8;
+        while (q < line.size() && line[q] >= '0' && line[q] <= '9') ++q;
+        long v = -1;
+        if (!decimal(line.substr(p + 8, q - p - 8), v) || (made_for >= 0 && v != made_for))
+            return fail("its n_vocab header is not one whole number");
+        made_for = v;
+    }
+    if (made_for >= 0 && made_for != n_vocab) {
+        if (!given) {   // the shipped list is for another vocabulary: this pack drafts over the whole one
+            basalt::log::info("basalt inkling2", "drafter head: whole vocabulary (%s is for %ld tokens, the pack has %d)",
+                              path.c_str(), made_for, n_vocab);
+            return {};
         }
+        return fail("made for a vocabulary of " + std::to_string(made_for) + " tokens, this pack has " + std::to_string(n_vocab));
+    }
+    std::vector<int32_t> rank;
+    std::vector<char> seen((size_t) n_vocab, 0);
+    for (const std::string& line : lines) {
+        if (!line.empty() && line[0] == '#') continue;
         for (size_t i = 0; i < line.size();) {
             if (std::isspace((unsigned char) line[i])) {
                 ++i;
@@ -146,22 +172,12 @@ model::Result read_draft_vocab(int n_vocab, std::vector<int32_t>& ids) {
             while (j < line.size() && !std::isspace((unsigned char) line[j])) ++j;
             const std::string word = line.substr(i, j - i);
             i = j;
-            char* end = nullptr;
-            const long id = std::strtol(word.c_str(), &end, 10);
-            if (word.empty() || *end != '\0' || !std::isdigit((unsigned char) word[0]))
-                return fail("'" + word + "' is not a token id");
+            long id = -1;
+            if (!decimal(word, id)) return fail("'" + word + "' is not a token id");
             if (id >= n_vocab || seen[(size_t) id]) return fail("token " + word + " is out of range or repeated");
             seen[(size_t) id] = 1;
             rank.push_back((int32_t) id);
         }
-    }
-    if (made_for >= 0 && made_for != n_vocab) {
-        if (!given) {   // the shipped list is for another vocabulary: this pack drafts over the whole one
-            basalt::log::info("basalt inkling2", "drafter head: whole vocabulary (%s is for %ld tokens, the pack has %d)",
-                              path.c_str(), made_for, n_vocab);
-            return {};
-        }
-        return fail("made for a vocabulary of " + std::to_string(made_for) + " tokens, this pack has " + std::to_string(n_vocab));
     }
     if (rank.size() < (size_t) kDf2Rescore) return fail("fewer than " + std::to_string(kDf2Rescore) + " tokens");
     const int K = (int) rank.size(), chunks = (K + kDf2TopChunk - 1) / kDf2TopChunk;
@@ -345,13 +361,25 @@ model::Result Dflash2Weights::finish(const void* head_q8, const uint16_t* emb, c
         const size_t tmp_bytes = std::max<size_t>({q8_bytes(kE, (uint64_t) kDf2Targets * kE),
                                                    q8_bytes(ff, kE),
                                                    q8_bytes(kDf2Q, kE)});
-        void* tmp = nullptr;
-        if (cudaMalloc(&tmp, tmp_bytes) != cudaSuccess)
-            throw std::runtime_error("out of device memory converting DFlash 2 planes");
+        auto check = [](cudaError_t e, const char* what) {
+            if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
+        };
+        struct Scratch {   // the conversions' scratch, freed once the stream has finished with it, however finish() ends
+            void* p = nullptr;
+            cudaStream_t st = nullptr;
+            ~Scratch() {
+                if (!p) return;
+                (void) cudaStreamSynchronize(st);
+                cudaFree(p);
+            }
+        } scratch{nullptr, s};
+        check(cudaMalloc(&scratch.p, tmp_bytes), "out of device memory converting DFlash 2 planes");
+        void* const tmp = scratch.p;
 
         // fc_p gets Q8 planes [2304][9216] for Tensor Core wgemm; fc_q8 becomes 4 [2304][2304] Q8_0 slices for prompt MMQ.
         bk::wgemm::q8_planes(fc_q8, kE, (int64_t) kDf2Targets * kE, fc_p, s);
-        cudaMemcpyAsync(tmp, fc_q8, q8_bytes(kE, (uint64_t) kDf2Targets * kE), cudaMemcpyDeviceToDevice, s);
+        check(cudaMemcpyAsync(tmp, fc_q8, q8_bytes(kE, (uint64_t) kDf2Targets * kE), cudaMemcpyDeviceToDevice, s),
+              "converting DFlash 2 planes");
         dflash2_split_fc_q8(tmp, fc_q8, s);
 
         {   // the head's planes from a copy padded with zero rows to whole tiles, in mapped host memory (read once); with a
@@ -364,9 +392,6 @@ model::Result Dflash2Weights::finish(const void* head_q8, const uint16_t* emb, c
                     (void) cudaStreamSynchronize(st);
                     cudaFreeHost(p);
                 }
-            };
-            auto check = [](cudaError_t e, const char* what) {
-                if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
             };
             const size_t rb = q8_bytes(1, kE);
             Pinned padded{nullptr, s};
@@ -409,9 +434,9 @@ model::Result Dflash2Weights::finish(const void* head_q8, const uint16_t* emb, c
             bk::nvfp4p::from_q8(L.wk_q8, kDf2KV, kE, L.wk, L.fp4_scale + 1, s);
             bk::nvfp4p::from_q8(L.wv_q8, kDf2KV, kE, L.wv, L.fp4_scale + 2, s);
 
-            cudaMemcpyAsync(tmp, L.conv_a, q8_bytes(kDf2Dyn, kE), cudaMemcpyDeviceToDevice, s);
+            check(cudaMemcpyAsync(tmp, L.conv_a, q8_bytes(kDf2Dyn, kE), cudaMemcpyDeviceToDevice, s), "converting DFlash 2 planes");
             bk::wgemm::q8_planes(tmp, kDf2Dyn, kE, L.conv_a, s);
-            cudaMemcpyAsync(tmp, L.conv_f, q8_bytes(kDf2Dyn, kE), cudaMemcpyDeviceToDevice, s);
+            check(cudaMemcpyAsync(tmp, L.conv_f, q8_bytes(kDf2Dyn, kE), cudaMemcpyDeviceToDevice, s), "converting DFlash 2 planes");
             bk::wgemm::q8_planes(tmp, kDf2Dyn, kE, L.conv_f, s);
 
             const struct {
@@ -420,13 +445,11 @@ model::Result Dflash2Weights::finish(const void* head_q8, const uint16_t* emb, c
                 int sc_idx;
             } fp4[5] = {{L.wq, kDf2Q, kE, 0}, {L.wo, kE, kDf2Q, 3}, {L.gate, ff, kE, 4}, {L.up, ff, kE, 5}, {L.down, kE, ff, 6}};
             for (const auto& m : fp4) {
-                cudaMemcpyAsync(tmp, m.w, q8_bytes(m.rows, m.K), cudaMemcpyDeviceToDevice, s);
+                check(cudaMemcpyAsync(tmp, m.w, q8_bytes(m.rows, m.K), cudaMemcpyDeviceToDevice, s), "converting DFlash 2 planes");
                 bk::nvfp4p::from_q8(tmp, (int64_t) m.rows, (int64_t) m.K, m.w, L.fp4_scale + m.sc_idx, s);
             }
         }
-        const cudaError_t e = cudaStreamSynchronize(s);
-        cudaFree(tmp);
-        if (e != cudaSuccess) throw std::runtime_error("converting DFlash 2 planes failed");
+        check(cudaStreamSynchronize(s), "converting DFlash 2 planes");
     } catch (const std::exception& e) {
         return {model::Status::Error, std::string("inkling2: dflash2 drafter: ") + e.what()};
     }
@@ -481,7 +504,7 @@ const Dflash2Weights::SharedScratch* Dflash2Weights::ensure_shared_scratch(std::
     s.act_h = alloc_z(bk::wgemm::act_bytes((int64_t) ff));
     {
         size_t pf = 0, tk = 0;
-        ws_need(geo, n_vocab, pf, tk);
+        ws_need(geo, pf, tk);
         s.ws.partial = f(std::max<size_t>(pf, 1));
         s.ws.tickets = (int32_t*) alloc_z(std::max<size_t>(tk, 1) * 4);
         s.ws.partial_floats = pf;
@@ -1061,7 +1084,7 @@ bool Dflash2Batch::init(const Dflash2Weights* w, int max_sessions, int max_rows,
     amax4_ = f((size_t) CR);
     {
         size_t pf = 0, tk = 0;
-        ws_need(d, w->n_vocab, pf, tk);
+        ws_need(d, pf, tk);
         pf *= (size_t) CG;
         tk *= (size_t) CG;
         ws_.partial = f(std::max<size_t>(pf, 1));
