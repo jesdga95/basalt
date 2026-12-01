@@ -1405,6 +1405,7 @@ Flow SessionRequest::read_to(int64_t to) {
             // beside running slots the chunk reads while their windows go on (read_beside); alone, or a chunk shorter than
             // the model reads beside, it reads at once and the windows run after it
             const bool beside = grid > 0 && rt_.batch_running() && end - at >= rt_.session().prefill_beside_rows();
+            pr.between = grid > 0 && rt_.batch_running() && !beside;
             bool failed = false;
             r = beside ? read_beside(pr, failed) : rt_.session().prefill_chunk(pr);
             if (failed) return Flow::error;

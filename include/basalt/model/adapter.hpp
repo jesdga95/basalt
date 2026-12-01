@@ -149,6 +149,7 @@ struct PrefillRequest {
     int chunk_rows = 0;                  ///< the original chunk partition of a cooperatively resumed part
     bool beside = false;                 ///< other sessions' decode windows run while this reads (read_beside): the read may
                                          ///< leave them part of the card
+    bool between = false;                ///< other sessions' decode windows run between this read's chunks (on the same thread)
 };
 
 /// The merged tokens of an encoded picture or video group: `nx` across, `ny` down (0: placed as a sequence).
