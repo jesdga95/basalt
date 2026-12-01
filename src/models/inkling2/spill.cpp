@@ -2,6 +2,7 @@
 #include "models/inkling2/spill.hpp"
 
 #include <algorithm>
+#include <iterator>
 
 namespace basalt::models::inkling2 {
 namespace {
@@ -81,6 +82,7 @@ bool plan_spill(int n_layers, int n_expert, const std::vector<uint64_t>& stride,
               std::to_string((out.device + need - std::min(out.full, out.device + need)) >> 20) + " MiB short";
         return false;
     }
+    out.ram.assign(std::make_reverse_iterator(order.begin() + out.spilled), order.rend());
     for (int l = 0; l < n_layers; ++l) {
         if (!out.n_spill[(size_t) l]) continue;
         std::vector<int32_t>& s = out.slot[(size_t) l];

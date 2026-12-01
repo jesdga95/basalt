@@ -296,7 +296,6 @@ private:
     uint64_t spare_ = 0;   ///< --vram-reserve-mib: the free VRAM the copies leave (0: each step's own default)
     bool lent_ = false;
     bool wedged_ = false;
-    std::vector<std::pair<int32_t, int32_t>> spill_order_;
     std::vector<void*> copy_;
     CopyHeat heat_;
     std::vector<size_t> copy_slots_;   ///< the paid copies' pairs in range order

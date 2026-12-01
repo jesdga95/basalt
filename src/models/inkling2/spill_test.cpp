@@ -72,6 +72,43 @@ int main() {
     expect(plan_spill(L, E, stride, gran, {}, 0, 10, p, err, visits) &&
                p.n_spill[0] == E && p.n_spill[1] == E && p.n_spill[2] == E && p.n_spill[3] == E - 10,
            "visits without profile: looped layer spills once single-visit layers are all in RAM");
+    // the RAM pairs, the most routed first: the profile's order of the ones in RAM; without one, expert by expert with the
+    // last layer first, more-visit layers ahead
+    {
+        const auto in_ram = [&](const SpillPlan& s, int l, int e) {
+            return !s.slot[(size_t) l].empty() && s.slot[(size_t) l][(size_t) e] >= E - s.n_spill[(size_t) l];
+        };
+        const auto by_profile = [&](const SpillPlan& s, const std::vector<std::pair<int32_t, int32_t>>& r) {
+            std::vector<std::pair<int32_t, int32_t>> o;
+            for (const auto& [l, e] : r)
+                if (in_ram(s, l, e)) o.emplace_back(l, e);
+            return o;
+        };
+        const auto in_turn = [&](const SpillPlan& s, const std::vector<int>& v) {
+            std::vector<std::pair<int32_t, int32_t>> o;
+            for (int e = 0; e < E; ++e)
+                for (int l = L - 1; l >= 0; --l)
+                    if (in_ram(s, l, e)) o.emplace_back(l, e);
+            std::stable_sort(o.begin(), o.end(), [&](const auto& a, const auto& b) {
+                const int va = v.empty() ? 1 : std::max(1, v[(size_t) a.first]), vb = v.empty() ? 1 : std::max(1, v[(size_t) b.first]);
+                return va > vb;
+            });
+            return o;
+        };
+        std::vector<std::pair<int32_t, int32_t>> shuffled = rank;
+        std::shuffle(shuffled.begin(), shuffled.end(), std::mt19937(7));
+        bool ok = true;
+        for (int64_t k : {1, 9, 23, 40, 63}) {
+            const int64_t cap = L * E - k;
+            ok = ok && plan_spill(L, E, stride, gran, rank, 0, cap, p, err) && (int64_t) p.ram.size() == p.spilled &&
+                 p.ram == by_profile(p, rank);
+            ok = ok && plan_spill(L, E, stride, gran, shuffled, 0, cap, p, err, visits) && p.ram == by_profile(p, shuffled);
+            ok = ok && plan_spill(L, E, stride, gran, {}, 0, cap, p, err) && p.ram == in_turn(p, {});
+            ok = ok && plan_spill(L, E, stride, gran, {}, 0, cap, p, err, visits) && p.ram == in_turn(p, visits);
+        }
+        expect(ok, "the RAM pairs, the most routed first");
+        expect(plan_spill(L, E, stride, gran, rank, 0, -1, p, err) && p.ram.empty(), "no spill, no RAM pairs");
+    }
     // more than the experts can give
     SpillPlan q;
     expect(!plan_spill(L, E, stride, gran, rank, p.full + 1, -1, q, err) && !err.empty(), "an impossible need fails");

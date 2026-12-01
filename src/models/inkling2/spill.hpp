@@ -28,6 +28,8 @@ struct SpillPlan {
     /// Empty for a layer that keeps every expert.
     std::vector<std::vector<int32_t>> slot;
     std::vector<int32_t> n_spill;   ///< [layer] experts in RAM
+    /// The (layer, expert) pairs in RAM, the most routed first: the order they left in, reversed.
+    std::vector<std::pair<int32_t, int32_t>> ram;
     uint64_t staging = 0;           ///< bytes of the shared staging allocation (0: nothing leaves)
     uint64_t device = 0;            ///< device bytes of every layer's experts, the staging included
     uint64_t full = 0;              ///< what they take with every expert on the card
