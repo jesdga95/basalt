@@ -1068,9 +1068,11 @@ uint64_t InklingModel::late_room() const { return spare_ ? kLateRoom : 0; }
 
 model::Result InklingModel::settle_start() {
     if (!loaded_ || start_settled_ || wedged()) return {};
-    start_settled_ = true;
     const bool recount = copies() && !lent_ && !copies_retired_ && loaned() == 0;
-    if (!recount && !spare_) return {};
+    if (!recount && !spare_) {
+        start_settled_ = true;
+        return {};
+    }
     size_t free_b = 0, total_b = 0;
     if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {   // the count stays as it was
         (void) cudaGetLastError();
@@ -1092,6 +1094,7 @@ model::Result InklingModel::settle_start() {
         return {model::Status::Error, "inkling2: --vram-reserve-mib " + std::to_string(spare_ / kMiB) +
                                           " MiB cannot be met beside the server's buffers: only " + std::to_string(free_now / kMiB) +
                                           " MiB free; lower --max-context or --spec, or use a bigger card"};
+    start_settled_ = true;   // only a start that succeeded: a failed one reads the card again when called again
     return {};
 }
 
