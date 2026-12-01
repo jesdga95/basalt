@@ -1315,6 +1315,9 @@ class ProcessEngine:
         def gen_keys() -> str:      # a run that continues after tokens were generated tells the grammar where the prompt ends
             return keys + (f" gprompt={n}" if out and " grammar=" in keys and " gprompt=" not in keys else "")
 
+        def can_yield() -> bool:
+            return not embeddings or self.info.get("prefill_yield_media") == 1
+
         def size() -> int:
             return n + len(extra)
 
@@ -1386,7 +1389,7 @@ class ProcessEngine:
                             out.append(t)
                             yield t
                         if x is None:                       # heartbeat
-                            if (not yield_sent and not out and not embeddings and yields < self.YIELDS_MAX and
+                            if (not yield_sent and not out and can_yield() and yields < self.YIELDS_MAX and
                                     self._shorter_waiting(size(), 2 if solo_slot is None else 1)):
                                 if solo_slot is None:
                                     with self.slot_cv:      # slot the partial read will wait in
@@ -1524,7 +1527,7 @@ class ProcessEngine:
 
                         def ask_yield():    # a shorter request waits: the read gives way at its next chunk boundary
                             nonlocal asked
-                            if (not asked and not embeddings and yields < self.YIELDS_MAX and
+                            if (not asked and can_yield() and yields < self.YIELDS_MAX and
                                     self._shorter_waiting(size())):
                                 self._send(f"BYIELD {slot}")
                                 asked = True
