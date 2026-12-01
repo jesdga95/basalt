@@ -177,10 +177,9 @@ const Kernel& kernel_for(const Call& c, int nt) {
     return swiglu ? detail::nvfp4_swiglu(nt) : detail::nvfp4(nt);
 }
 
-// The slice count from the call's shapes, its row groups and the device alone (the T = 1..8 kernel's residency for every
-// T): the fewest rounds of items over the resident blocks times the chunks an item streams, plus its share of the slices'
-// sums.  A call of several groups takes no more slices than one group would (its workspace), so its rows' bits are those
-// of any call of as many groups.
+// The slice count from the call's shapes and the device alone (the T = 1..8 kernel's residency for every T and one group of
+// rows): the fewest rounds of items over the resident blocks times the chunks an item streams, plus its share of the
+// slices' sums.  A call of several groups takes the same slices, so a row's bits are those of a call of one group.
 Plan plan_for(const Call& c, int groups = 1) {
     Plan p;
     p.k = &kernel_for(c, 1);
@@ -198,7 +197,12 @@ Plan plan_for(const Call& c, int groups = 1) {
     const int64_t R = resident(*p.k);
     const int cb = c.fmt == Format::Q8 ? p.k->ch : c.fmt == Format::Bf16 ? 2 * p.k->ch : p.k->ch / 2;   // weight bytes per row per chunk
     const double sums = 1.0 + 64.0 / cb;   // an item's fixed cost in chunks: its pipeline turn and its slice's sums
-    const int ks_max = groups > 1 ? plan_for(c).ks : std::min(p.nchunks, 64);
+    if (groups > 1) {   // one group's slices: a row's sums do not depend on the rows beside it
+        Plan one = plan_for(c);
+        one.grid = (int) std::min<int64_t>((int64_t) one.tiles * one.ks * groups, R);
+        return one;
+    }
+    const int ks_max = std::min(p.nchunks, 64);
     double best = 1e30;
     for (int ks = 1; ks <= ks_max; ++ks) {
         const int cps = (p.nchunks + ks - 1) / ks, kse = (p.nchunks + cps - 1) / cps;
