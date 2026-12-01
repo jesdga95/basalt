@@ -65,15 +65,18 @@ the text model.
   resumes needing at most half the positions the caches back (a compacted one, or another on a shared prefix), trims them
   to what its prompt needs and copies experts back into the memory freed; a conversation's own turns never trim. A short chat at
   `--max-context 1048576 --kv fp8` keeps every expert on the card. The copies leave the card's spare
-  free: 1 GiB at the start and, after a cache grow, what loads later and placement does not count (each slot's window
-  graphs at their cap of 16 x 10 MiB, a batch's graphs with two slots or more, 32 MiB for kernels at their first launch)
-  over the floor below which the driver pages GPU memory (128 MiB, 256 where the driver pages it): 320 MiB with one slot
-  on Linux. `--vram-reserve-mib N` sets both (at least that floor); with the flag they also leave 256 MiB for what loads after them (kernels at their first launch,
-  the windows' graphs). The flag is a load-time promise, not just a runtime floor: the load sizes the sessions and the
-  spill so the card holds the asked reserve after loading — the fit check refuses a `--max-context` that cannot leave it
-  room, and a load that still leaves less than the asked reserve is refused with an error naming the knobs (lower
-  `--max-context` or `--spec`, or use a bigger card) — so a reserve that cannot be met is never silently served at a
-  smaller one. The spare is where the copies stop, not a floor: a cache grow with no copy left to send back, or
+  free: 1 GiB at the start, and after a cache grow a counted headroom for what loads later that placement does not
+  count. That headroom is a target built from estimates, not a bound: each slot's 16 window graphs at an estimated
+  10 MiB each, a batch's 128 graphs at an estimated 3 MiB each with two slots or more, and 32 MiB for kernels at their
+  first launch, over the free VRAM below which the driver pages GPU memory (128 MiB on native Linux, 256 MiB on Windows
+  and WSL2). One slot keeps 320 MiB on native Linux and 448 MiB on Windows and WSL2; two slots keep 864 and 992 MiB.
+  `--vram-reserve-mib N` sets both (at least that floor); with the flag they also leave 256 MiB for what loads after
+  them (kernels at their first launch, the windows' graphs), a promotion policy of the flag alone. The flag is a
+  load-time promise, not just a runtime floor: the load sizes the sessions and the spill so the card holds the asked
+  reserve after loading — the fit check refuses a `--max-context` that cannot leave it room, and a load that still
+  leaves less than the asked reserve is refused with an error naming the knobs (lower `--max-context` or `--spec`, or
+  use a bigger card) — so a reserve that cannot be met is never silently served at a smaller one. The spare is where the
+  copies stop, not a floor: a cache grow with no copy left to send back, or
   another program, can take it. Placement counts the card's free memory itself: it reads it when the copies are first
   placed, once more before the first request (the server's own buffers, such as the checkpoint spare, are in place
   then), at a VRAM resize and at a wake, and counts every map and release of the copies and the caches after that (what
