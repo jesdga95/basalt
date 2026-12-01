@@ -158,13 +158,8 @@ public:
     }
     bool wedged() const { return wedged_; }
     uint64_t held_free(uint64_t base) const { return std::max(spare_ ? spare_ : base, reserve_); }
-    /// A slot's window graphs: past kWindowGraphs the least recently run goes (a handle cap for each slot).
-    /// kWindowGraphBytes: the largest graph a window of this model takes.
-    static constexpr size_t kWindowGraphs = 16;
-    static constexpr uint64_t kWindowGraphBytes = 10ull << 20;
-    /// The free VRAM a cache grow and a promote leave without --vram-reserve-mib: what loads after placement and placement
-    /// does not count (each slot's window graphs at their cap, a batch's graphs with two slots or more, kernels at their
-    /// first launch) over the floor below which the driver pages GPU memory.
+    /// The counted free VRAM a cache grow and a promote aim to leave without --vram-reserve-mib (plan_charge.hpp
+    /// elastic_keep: a target from estimates, not a bound).
     uint64_t elastic_keep() const { return elastic_keep_; }
     /// The card's free bytes as placement counts them: read when the copies are first placed, at a VRAM resize and at a
     /// wake, and moved by every map and release of the copies and the sessions' caches (account). What else allocates

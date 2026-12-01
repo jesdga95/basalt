@@ -38,6 +38,7 @@
 #include "models/inkling2/expert_map.hpp"
 #include "models/inkling2/fill_drain.hpp"
 #include "models/inkling2/model.hpp"
+#include "models/inkling2/plan_charge.hpp"
 #include "models/inkling2/prompt.hpp"
 #include "models/inkling2/walk.hpp"
 
@@ -990,8 +991,9 @@ public:
     }
     // The KV pool: before a run reaches `positions`, the full visits' caches and the drafter's full layers back them from
     // their card's pool (in steps of an allocation granule of the visits' caches), and when the card has no room the RAM
-    // experts' card copies go back to RAM first, the lowest ranked first, until the grow leaves the model's elastic_keep()
-    // free. False when the pool is short (nothing changes then), or when even without any copy the card has no room.
+    // experts' card copies go back to RAM first, the lowest ranked first, until the grow leaves the effective reserve
+    // (held_free) free by the counted room, as far as copies remain: best effort. False when the pool is short (nothing
+    // changes then), or when even without any copy the card has no room.
     bool ensure_positions(int64_t positions, std::string& err) {
         if (positions <= backed_) return true;
         const int64_t target = std::min<int64_t>(m_.context(), (positions + kv_step() - 1) / kv_step() * kv_step());
@@ -2247,7 +2249,7 @@ private:
     Walk walk_;
     // a window's shape: the layers with experts on the CPU; rows, head rows and the full visits' launch bound
     using Shape = std::pair<uint64_t, uint64_t>;
-    model::GraphLru<core::CapturedGraph, Shape> graphs_{InklingModel::kWindowGraphs};   // by window shape, the least recently run going first
+    model::GraphLru<core::CapturedGraph, Shape> graphs_{kWindowGraphs};   // by window shape, the least recently run going first
     std::set<Shape> direct_;                           // the shapes whose first window has run
     std::set<Shape> graphless_;                        // the shapes whose graph found no device memory: always direct
     uint64_t cpu_ = 0;                                 // the window in flight's layers with experts on the CPU
