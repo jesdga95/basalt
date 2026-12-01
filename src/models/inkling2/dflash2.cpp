@@ -1,5 +1,6 @@
 // src/models/inkling2/dflash2.cpp - Inkling 2's embedded DFlash 2 block-diffusion drafter (see dflash2.hpp).
 #include "models/inkling2/dflash2.hpp"
+#include "models/inkling2/draft_vocab.hpp"
 
 #include "basalt/core/device_copy.hpp"
 #include "basalt/kernels/dense_ops.hpp"
@@ -103,94 +104,20 @@ void* Dflash2Weights::dev(size_t bytes, bool& ok) {
 namespace {
 
 // The drafter's token shortlist: --draft-vocab FILE, else the engine's data/draft-vocab/inkling2-dflash2.txt when it ships
-// one; "none" or no file scores the whole vocabulary. A file holds token ids most used first (whitespace-separated; `#`
-// lines are comments, `# n_vocab=N` names the vocabulary it was made for). The ids are dealt over top16's chunks in turn,
-// so each chunk holds an equal share of the most used tokens. `ids` gets them in column order, empty for none.
-model::Result read_draft_vocab(int n_vocab, std::vector<int32_t>& ids) {
+// one (a shipped list for another vocabulary is skipped); "none" or no file scores the whole vocabulary.
+model::Result load_draft_vocab(int n_vocab, std::vector<int32_t>& ids) {
     ids.clear();
     std::string path = dflash2_vocab_file();
     const bool given = !path.empty();
     if (path == "none") return {};
     if (!given) path = basalt::platform::install_root() + "/data/draft-vocab/inkling2-dflash2.txt";
-    auto fail = [&](const std::string& e) {
-        return model::Result{model::Status::Error, "inkling2: dflash2 drafter: --draft-vocab " + path + ": " + e};
-    };
-    FILE* f = basalt::platform::open_file_utf8(path, "rb");
-    if (!f) return given ? fail("cannot open") : model::Result{};
-    std::string text;
-    char buf[1 << 16];
-    for (size_t got; (got = std::fread(buf, 1, sizeof buf, f)) > 0;) text.append(buf, got);
-    const bool read_ok = std::ferror(f) == 0;
-    std::fclose(f);
-    if (!read_ok) return fail("read error");
-    // a word is a token id when it is a whole decimal span: digits only, at most 9 of them
-    auto decimal = [](const std::string& w, long& v) {
-        if (w.empty() || w.size() > 9) return false;
-        v = 0;
-        for (const char ch : w) {
-            if (ch < '0' || ch > '9') return false;
-            v = v * 10 + (ch - '0');
-        }
-        return true;
-    };
-    std::vector<std::string> lines;
-    for (size_t at = 0; at < text.size();) {
-        const size_t eol = std::min(text.find('\n', at), text.size());
-        lines.push_back(text.substr(at, eol - at));
-        at = eol + 1;
-    }
-    long made_for = -1;   // the vocabulary the list names (# n_vocab=N), read before any id is judged against this pack
-    for (const std::string& line : lines) {
-        if (line.empty() || line[0] != '#') continue;
-        const size_t p = line.find("n_vocab=");
-        if (p == std::string::npos) continue;
-        size_t q = p + 8;
-        while (q < line.size() && line[q] >= '0' && line[q] <= '9') ++q;
-        long v = -1;
-        if (!decimal(line.substr(p + 8, q - p - 8), v) || (made_for >= 0 && v != made_for))
-            return fail("its n_vocab header is not one whole number");
-        made_for = v;
-    }
-    if (made_for >= 0 && made_for != n_vocab) {
-        if (!given) {   // the shipped list is for another vocabulary: this pack drafts over the whole one
-            basalt::log::info("basalt inkling2", "drafter head: whole vocabulary (%s is for %ld tokens, the pack has %d)",
-                              path.c_str(), made_for, n_vocab);
-            return {};
-        }
-        return fail("made for a vocabulary of " + std::to_string(made_for) + " tokens, this pack has " + std::to_string(n_vocab));
-    }
-    std::vector<int32_t> rank;
-    std::vector<char> seen((size_t) n_vocab, 0);
-    for (const std::string& line : lines) {
-        if (!line.empty() && line[0] == '#') continue;
-        for (size_t i = 0; i < line.size();) {
-            if (std::isspace((unsigned char) line[i])) {
-                ++i;
-                continue;
-            }
-            size_t j = i;
-            while (j < line.size() && !std::isspace((unsigned char) line[j])) ++j;
-            const std::string word = line.substr(i, j - i);
-            i = j;
-            long id = -1;
-            if (!decimal(word, id)) return fail("'" + word + "' is not a token id");
-            if (id >= n_vocab || seen[(size_t) id]) return fail("token " + word + " is out of range or repeated");
-            seen[(size_t) id] = 1;
-            rank.push_back((int32_t) id);
-        }
-    }
-    if (rank.size() < (size_t) kDf2Rescore) return fail("fewer than " + std::to_string(kDf2Rescore) + " tokens");
-    const int K = (int) rank.size(), chunks = (K + kDf2TopChunk - 1) / kDf2TopChunk;
-    const auto cap = [&](int k) { return k + 1 < chunks ? kDf2TopChunk : K - kDf2TopChunk * (chunks - 1); };
-    std::vector<int> fill((size_t) chunks, 0);
-    ids.assign((size_t) K, 0);
-    int c = 0;
-    for (int i = 0; i < K; ++i) {
-        while (fill[(size_t) c] >= cap(c)) c = (c + 1) % chunks;
-        ids[(size_t) c * kDf2TopChunk + (size_t) fill[(size_t) c]++] = rank[(size_t) i];
-        c = (c + 1) % chunks;
-    }
-    basalt::log::info("basalt inkling2", "drafter head: %d of %d tokens (%s)", K, n_vocab, path.c_str());
+    std::string note;
+    const std::string err = inkling2::read_draft_vocab(path, given, n_vocab, kDf2TopChunk, kDf2Rescore, ids, note);
+    if (!err.empty()) return {model::Status::Error, "inkling2: dflash2 drafter: --draft-vocab " + path + ": " + err};
+    if (!note.empty())
+        basalt::log::info("basalt inkling2", "drafter head: whole vocabulary (%s is %s)", path.c_str(), note.c_str());
+    else if (!ids.empty())
+        basalt::log::info("basalt inkling2", "drafter head: %d of %d tokens (%s)", (int) ids.size(), n_vocab, path.c_str());
     return {};
 }
 
@@ -289,7 +216,7 @@ model::Result dflash2_plan(const Pack& pack, core::LoadPlan& reads, int file, in
         L.fp4_scale = (float*) w->dev(kFp4Mats * 4, ok);
     }
 
-    if (model::Result r = read_draft_vocab(g.n_vocab, w->head_ids); !r.ok()) return r;
+    if (model::Result r = load_draft_vocab(g.n_vocab, w->head_ids); !r.ok()) return r;
     w->head_cols = w->head_ids.empty() ? g.n_vocab : (int) w->head_ids.size();
     w->head_rows = ((int64_t) w->head_cols + 127) / 128 * 128;
     w->head_fp4 = w->dev(bk::nvfp4p::bytes(w->head_rows, kE), ok);
