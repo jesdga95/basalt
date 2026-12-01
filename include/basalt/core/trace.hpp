@@ -1,5 +1,6 @@
 // include/basalt/core/trace.hpp - NVTX ranges and marks in the "basalt" domain for profiling tools.
-// A Scope opens a range around a span of host code, mark drops a point event.  Everything is built only when
+// A Scope opens a range around a span of host code, mark drops a point event, and a Range is the NVTX push/pop
+// alone (no ring event) for spans whose caller decides for itself what the flight recorder gets.  Everything is built only when
 // BASALT_NVTX is on (CMake turns it off when the CUDA toolkit has no <nvtx3/nvToolsExt.h>); otherwise
 // every call below compiles to nothing, except a Scope given an out_ms or a Scope/mark with the trace rings on,
 // which still reads the clock.  Hot-path rules: no strings, allocation, locks, syscalls or formatting per call (the one-time
@@ -23,7 +24,13 @@ namespace basalt::core::trace {
 
 using Clock = std::chrono::steady_clock;
 
-enum class Site : uint8_t { decode_window = 0, batch_window, prefill_chunk, emit, gap_over_bar, kGeneric,
+/// steady_clock ns since its epoch, the form the ring events carry their times in
+inline uint64_t ns_of(Clock::time_point tp) {
+    return (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(tp.time_since_epoch()).count();
+}
+
+enum class Site : uint8_t { decode_window = 0, batch_window, prefill_chunk, emit, gap_over_bar,
+                            gpu_wait, cpu_offload, launch, kGeneric,
                             kModel = 16,     // 16..31: a model's own sites
                             kReserved = 32,  // 32..47: reserved for extensions, unused here
                             kCount = 48 };
@@ -35,6 +42,9 @@ inline const char* site_name(Site s) {
         case Site::prefill_chunk: return "prefill_chunk";
         case Site::emit: return "emit";
         case Site::gap_over_bar: return "gap_over_bar";
+        case Site::gpu_wait: return "gpu_wait";
+        case Site::cpu_offload: return "cpu_offload";
+        case Site::launch: return "launch";
         default: return "other";
     }
 }
@@ -94,15 +104,33 @@ public:
     }
 
 private:
-    static uint64_t ns_of(Clock::time_point tp) {
-        return (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(tp.time_since_epoch()).count();
-    }
     Clock::time_point t0;
     Site site;
     double* out_ms;
     int64_t payload;
     int32_t slot;
     bool ring_;   // the ctor saw the rings on; a range opened before an enable pushes nothing (no unread t0)
+};
+
+/// an NVTX-only RAII range: pushes and pops the site's registered string in the basalt domain, touches no ring,
+/// and compiles to nothing without BASALT_NVTX (window_clock's Timer uses it and pushes its own ring events)
+class Range {
+public:
+    explicit Range(Site s) {
+#if BASALT_TRACE_NVTX
+        const nvtxEventAttributes_t a = attrs(s, 0);
+        nvtxDomainRangePushEx(domain(), &a);
+#else
+        (void) s;
+#endif
+    }
+    Range(const Range&) = delete;
+    Range& operator=(const Range&) = delete;
+    ~Range() {
+#if BASALT_TRACE_NVTX
+        nvtxDomainRangePop(domain());
+#endif
+    }
 };
 
 inline void mark(Site s, int64_t payload = 0, int32_t slot = -1) {

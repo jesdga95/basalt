@@ -14,6 +14,10 @@ struct WindowParts {
     double cpu_offload_ms = 0;  ///< host computing offloaded work (CPU experts)
     double host_ms = 0;         ///< host work between GPU steps (the GPU idles)
     double launch_ms = 0;       ///< host time launching graphs/kernels
+    // the two below are work done on threads other than the window's owner, overlapping it, so they are not part
+    // of the window's own time and never count into the parts above
+    double side_gpu_wait_ms = 0;  ///< another thread waiting for the GPU while the window runs
+    double side_cpu_ms = 0;       ///< another thread's offload and launch work while the window runs
 };
 
 }  // namespace basalt::core
