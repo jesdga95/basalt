@@ -1774,6 +1774,14 @@ class OutputParser(CodeTracker):
                     out.append(Event("content", self._track(self.buf[:i + len(CALL_START)])))
                     self.buf = self.buf[i + len(CALL_START):]
                     continue
+                rest = self.buf[i + len(CALL_START):].lstrip()
+                if len(rest) < len(FUNC_START) and FUNC_START.startswith(rest):
+                    return out                      # the name has not arrived: hold until it does
+                if not rest.startswith(FUNC_START):
+                    # a tag the answer names but no call follows: the text it writes, like a quoted one
+                    out.append(Event("content", self._track(self.buf[:i + len(CALL_START)])))
+                    self.buf = self.buf[i + len(CALL_START):]
+                    continue
                 if i and self.buf[:i].strip():
                     out.append(Event("content", self._track(self.buf[:i].rstrip("\n"))))
                 self.buf = self.buf[i + len(CALL_START):]
