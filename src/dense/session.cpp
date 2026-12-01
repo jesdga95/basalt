@@ -543,8 +543,9 @@ public:
             if (!err.empty()) return fail(err);
         }
         std::vector<int32_t> pos3;
+        if (std::string e; !m_.ensure_chunk(e)) return fail(e);   // sets m_.chunk
         for (int at = 0; at < r.n_tokens;) {
-            const int n = std::min(kChunk, r.n_tokens - at);
+            const int n = std::min(m_.chunk, r.n_tokens - at);
             const int64_t p = r.pos + at;
             pos3.resize((size_t) n * 3);
             for (int t = 0; t < n; ++t) pos3[(size_t) t * 3] = pos3[(size_t) t * 3 + 1] = pos3[(size_t) t * 3 + 2] = (int32_t) (p + t + st_.rope_delta);
@@ -595,8 +596,9 @@ public:
         const int nx = image_grid.nx > 0 ? image_grid.nx : 0, ny = image_grid.ny > 0 ? image_grid.ny : 0;
         const bool grid = nx > 0 && ny > 0 && (int64_t) nx * ny == n_rows;
         std::vector<int32_t> pos3;
+        if (std::string e; !m_.ensure_chunk(e)) return fail(e);   // sets m_.chunk
         for (int at = 0; at < n_rows;) {
-            const int n = std::min(kChunk, n_rows - at);
+            const int n = std::min(m_.chunk, n_rows - at);
             pos3.resize((size_t) n * 3);
             for (int t = 0; t < n; ++t) {
                 const int j = at + t;
