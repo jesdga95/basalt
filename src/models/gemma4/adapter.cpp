@@ -65,8 +65,9 @@ public:
     }
     // one card holds every weight; a second card has nothing to take yet
     program::GpuModes gpu_modes() const override { return {0, 0, 0}; }
-    // each slot's window takes at least one row of a batch window; each slot keeps its own caches
-    int max_slots() const override { return kRows; }
+    // a dense pack's slots back their caches from the KV pool and pack into batch windows of kBatchRows rows; a pack with
+    // experts keeps kRows slots, each with its own caches
+    int max_slots() const override { return kMaxSlots; }
     // one architecture for every size: the pack's experts and layer count name it
     const char* model_name(const core::Json& kv) const override {
         if (kv.get("gemma4.expert_count") != nullptr) return "Gemma-4-26B-A4B";
@@ -109,6 +110,11 @@ public:
         std::string err;
         const core::Json* kv = !o.model.empty() && file.open(o.model, err) && file.load_meta(err) ? file.meta().get("gguf_kv") : nullptr;
         const core::Json* n = kv ? kv->get("gemma4.assistant.draft_tokens") : nullptr;
+        const bool moe = kv != nullptr && kv->get("gemma4.expert_count") != nullptr;
+        // a served dense pack on one card runs many requests at once with no --batch (the KV pool's slots); one with experts
+        // keeps at most kRows
+        if (o.serve && o.batch == 0 && o.kv_pool && !moe && o.gpus.cards.size() < 2) o.batch = kRunningDefault;
+        if (moe) o.batch = std::min(o.batch, kRows);
         if (!o.spec_given) o.spec = n ? std::min(kRows, (int) n->num() + 1) : 0;
         if (o.spec >= 2 && !n) {
             basalt::log::warn("basalt gemma4", "--spec %d off: the pack has no drafter", o.spec);
@@ -122,6 +128,9 @@ public:
     model::TokenNames token_names() const override {
         return {{"<turn|>", "<eos>", "<|tool_response>"}, "<|turn>", "<|image|>", "<|video|>", "model"};
     }
+
+private:
+    static constexpr int kMaxSlots = 64, kRunningDefault = 64;
 };
 
 }  // namespace

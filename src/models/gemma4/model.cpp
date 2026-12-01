@@ -37,6 +37,8 @@ constexpr int kTypeNvfp4Planes = 45;
 // modules and the driver
 constexpr uint64_t kSessionFixed = 96 * kMiB;
 constexpr uint64_t kCardSpare = 1024 * kMiB;
+// with the KV pool: what a session keeps beside the pool (the drafter's chain buffers, the sampling buffers)
+constexpr uint64_t kSessionOwn = 16 * kMiB;
 
 uint64_t layer_cache_bytes(const Geometry& g, int l, int64_t context, KvType kv) {
     const LayerShape s = g.shape(l);
@@ -74,14 +76,17 @@ void mlp_workspace(const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, size_t& 
 }
 
 uint64_t shared_bytes(const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, int64_t context, KvType kv, bool mxfp8) {
-    const uint64_t R = kRows, E = (uint64_t) g.n_embd;
+    const uint64_t R = g.moe() ? kRows : kBatchRows, E = (uint64_t) g.n_embd;
     const uint64_t qmax = (uint64_t) g.n_head * std::max(g.hd_swa, g.hd_full);
     const uint64_t rowbuf = R * (4 * E + 3 * qmax + 3 * (uint64_t) n_ff_pad) * 4;
     const uint64_t experts = g.moe() ? R * (uint64_t) g.n_used * (E * 4 + (uint64_t) g.n_ff_exp * 16) + (64ull << 20) : 0;
-    const uint64_t attn = attn_scratch_floats(kRows, g.n_head, std::max(g.hd_swa, g.hd_full)) * 4;
+    // (a dense pack: the batch window's rows, and a decode window's for a short prompt chunk beside it)
+    const uint64_t attn = attn_scratch_floats((int) R, g.n_head, std::max(g.hd_swa, g.hd_full)) * 4;
     size_t ws_p = 0, ws_t = 0;
     mlp_workspace(g, n_ff_pad, mlp_nvfp4, ws_p, ws_t);
-    return rowbuf + experts + attn + (ws_p + ws_t) * 4 + R * (uint64_t) g.n_vocab * 4 + 256 * kMiB +
+    const uint64_t side = g.moe() ? 0 : kRows * ((4 * E + 3 * qmax + 3 * (uint64_t) n_ff_pad) * 4 + (uint64_t) g.n_vocab * 4) +
+                                           attn_scratch_floats(kRows, g.n_head, std::max(g.hd_swa, g.hd_full)) * 4 + (ws_p + ws_t) * 4;
+    return rowbuf + experts + attn + side + (ws_p + ws_t) * 4 + R * (uint64_t) g.n_vocab * 4 + 256 * kMiB +
            PromptPath::bytes(g, n_ff_pad, mlp_nvfp4, context, kv, mxfp8);
 }
 
@@ -160,6 +165,7 @@ bool Gemma4Model::open_tier(const model::LoadRequest& req, uint64_t need, uint64
 Gemma4Model::~Gemma4Model() {
     experts_.reset();   // its thread first, then the tier it reads
     tier_.reset();
+    if (clear_stream_) cudaStreamDestroy(clear_stream_);
     if (tier_rows_) cudaFreeHost(tier_rows_);
     for (void* p : dev_) cudaFree(p);
     if (embd_host_) cudaFreeHost(embd_host_);
@@ -414,8 +420,16 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
     // the experts' least: top-k slots in every layer and a prompt's staging of every expert (two layers' worth)
     const ExpertRoom room = expert_room();
     const uint64_t least = g.moe() ? (uint64_t) g.n_used * room.one_each + 2 * (uint64_t) g.n_expert * room.slot : 0;
-    const uint64_t need = session_bytes(g, want, kv_) * n_sess + shared_bytes(g, n_ff_pad_, mlp_nvfp4_, want, kv_, mxfp8_experts_) + spare;
-    if (need + least > free_b) {
+    // with the KV pool (a dense pack on one card) a session costs nothing idle: the pool holds one of the whole context
+    pooled_ = req.kv_pool && !g.moe();
+    pool_spare_ = spare;
+    const uint64_t need = pooled_ ? shared_bytes(g, n_ff_pad_, mlp_nvfp4_, want, kv_, mxfp8_experts_) + spare + kSessionOwn * n_sess +
+                                        (session_bytes(g, want, kv_) - kSessionFixed)
+                                  : session_bytes(g, want, kv_) * n_sess + shared_bytes(g, n_ff_pad_, mlp_nvfp4_, want, kv_, mxfp8_experts_) + spare;
+    if (pooled_ && need > free_b)
+        return fail("--max-context " + std::to_string(want) + " needs " + std::to_string(need >> 20) + " MiB beside the weights for one " +
+                    "conversation of the whole context, " + std::to_string(free_b >> 20) + " MiB are free (a smaller --max-context or --kv fp8)");
+    if (!pooled_ && need + least > free_b) {
         const uint64_t per = (session_bytes(g, 2, kv_) - session_bytes(g, 1, kv_)) * n_sess +
                              shared_bytes(g, n_ff_pad_, mlp_nvfp4_, 2, kv_, mxfp8_experts_) -
                              shared_bytes(g, n_ff_pad_, mlp_nvfp4_, 1, kv_, mxfp8_experts_);
@@ -454,7 +468,21 @@ model::Result Gemma4Model::attach(const model::LoadRequest& req, std::vector<std
         if (!tier_->attach(err) || !(experts_ = TierExperts::make(*this, *tier_, tier_rows_, err)))
             return {model::Status::Error, "gemma4: " + err};
     }
+    if (pooled_) {
+        int lo = 0, hi = 0;
+        cudaDeviceGetStreamPriorityRange(&lo, &hi);
+        if (cudaStreamCreateWithPriority(&clear_stream_, cudaStreamNonBlocking, hi) != cudaSuccess)
+            return {model::Status::Error, "gemma4: cannot create a stream"};
+    }
+    const uint64_t kept = position_bytes() * (uint64_t) std::min<int64_t>(ctx_, 65536);
     for (int i = 0; i < std::max(req.sessions, 1); ++i) {
+        // with the KV pool slots past the first are made while the pool holds one running beside a conversation of 65536
+        // positions (a longer one takes its room from the others)
+        if (i > 0 && pooled_ && pool_room() < least_ + kept) {
+            basalt::log::info("basalt gemma4", "%d slots of %d: the next would leave the KV pool short of a slot running beside one "
+                              "conversation of 65536 positions", i, req.sessions);
+            break;
+        }
         std::string err;
         auto s = make_session(*this, err);
         if (!s) return {model::Status::Error, "gemma4: " + err};
@@ -462,7 +490,34 @@ model::Result Gemma4Model::attach(const model::LoadRequest& req, std::vector<std
     }
     for (auto& s : sessions)
         if (model::Result r = s->prepare(); !r.ok()) return r;
+    if (pooled_) {
+        const uint64_t budget = pool_room(), full = least_ + position_bytes() * (uint64_t) ctx_;
+        if (budget < full)
+            return {model::Status::Error, "gemma4: the KV pool's " + std::to_string(budget >> 20) + " MiB do not hold one conversation of " +
+                                              "the whole context (" + std::to_string(full >> 20) + " MiB); lower --max-context"};
+        kv_pool_.pool.set_budget(budget);
+        basalt::log::info("basalt gemma4", "KV pool: %.2f GiB for the running slots' rings, logits (%.0f MiB each at least) and cells, "
+                          "%lld positions in all (%.1f KiB each)", (double) budget / (double) kGiB, (double) least_ / (double) kMiB,
+                          (long long) (budget / std::max<uint64_t>(position_bytes(), 1)), (double) position_bytes() / 1024.0);
+    }
     return {};
+}
+
+uint64_t Gemma4Model::position_bytes() const {
+    const Geometry& g = pack_.geo;
+    uint64_t n = 0;
+    for (int l = 0; l < g.n_layers; ++l)
+        if (!g.swa[(size_t) l]) {
+            const LayerShape s = g.shape(l);
+            n += (uint64_t) s.n_kv * s.hd * kv_elem_bytes(kv_) * (s.one ? 1 : 2);
+        }
+    return n;
+}
+
+uint64_t Gemma4Model::pool_room() const {
+    size_t free_b = 0, total_b = 0;
+    basalt::core::gpu_mem_info(&free_b, &total_b);
+    return free_b > pool_spare_ ? free_b - pool_spare_ : 0;
 }
 
 // [vision] ENC runs between calls, each of which syncs its stream: nothing reads the prompt path's buffers until refill.

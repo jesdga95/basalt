@@ -16,6 +16,7 @@
 namespace basalt::models::gemma4 {
 
 constexpr int kRows = 16;          ///< rows of a decode window (one conversation's or a batch's): the products' columns
+constexpr int kBatchRows = 64;     ///< rows of a batch window of a dense pack's slots (a pack with experts keeps kRows)
 constexpr int kMaxHeads = 32;      ///< query heads a layer may have
 constexpr int kMaxGroup = 16;      ///< query heads per key/value head
 

@@ -9,6 +9,7 @@
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/graph.hpp"
+#include "basalt/core/on_device.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/logprobs.hpp"
@@ -29,9 +30,11 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <vector>
@@ -43,10 +46,15 @@ namespace bk = basalt::kernels;
 namespace wg = basalt::kernels::wgemm;
 
 constexpr int kStage = 4;   // pinned staging slots for a call's tokens and positions
+// with the KV pool: the device memory a slot's own graphs take while it runs, counted in the pool's budget
+constexpr uint64_t kSessionGraphs = 48ull << 20;
 
 // The forward scratch every session of the model shares (one call at a time: each call syncs its stream before it
-// returns, and a batch window syncs every session's stream before it starts), and the batch windows' graphs.
+// returns, and a batch window syncs every session's stream before it starts) for R rows, and the batch windows' graphs.
+// The main one holds a batch window's rows and the prompt path; `side` a decode window's, for a slot's short prompt chunk
+// read beside the batch windows (on the reading thread).
 struct Shared {
+    int R = kRows;
     float *x = nullptr, *tmp = nullptr, *mlp = nullptr, *xr = nullptr, *xn = nullptr;   // [R][E]
     float *q = nullptr, *k = nullptr, *v = nullptr, *qp = nullptr;                      // [R][qmax] / [R][kmax]
     float *g = nullptr, *u = nullptr;                                                   // [R][n_ff_pad]
@@ -64,15 +72,17 @@ struct Shared {
     int32_t* io = nullptr;                                                              // tokens [R], positions [R]
     model::BatchShared batch;
     PromptPath prompt;
+    std::unique_ptr<Shared> side;
     const Gemma4Model* owner = nullptr;   // registered the prompt path as the image encoder's lender
     std::vector<void*> bufs;
     ~Shared() {
         if (owner) owner->set_prompt(nullptr);
         for (void* p : bufs) cudaFree(p);
     }
-    bool init(const Gemma4Model& m, std::string& err) {
+    bool init(const Gemma4Model& m, int rows, bool main, std::string& err) {
+        R = rows;
         const Geometry& g = m.geo();
-        const int64_t R = kRows, E = g.n_embd, F = m.n_ff_pad();
+        const int64_t E = g.n_embd, F = m.n_ff_pad();
         int64_t qmax = 0, kmax = 0;
         for (int l = 0; l < g.n_layers; ++l) {
             const LayerShape s = g.shape(l);
@@ -94,7 +104,7 @@ struct Shared {
         q = f(R * qmax), k = f(R * kmax), v = f(R * kmax), qp = f(R * qmax);
         g_alloc(f, R, F);
         act = a(wg::act_bytes(std::max({E, qmax, F})));
-        attn_scr = f((int64_t) attn_scratch_floats(kRows, g.n_head, std::max(g.hd_swa, g.hd_full)));
+        attn_scr = f((int64_t) attn_scratch_floats(rows, g.n_head, std::max(g.hd_swa, g.hd_full)));
         blog = f(R * g.n_vocab);
         io = (int32_t*) a(2 * R * 4);
         mlp_workspace(g, F, m.mlp_nvfp4(), ws.partial_floats, ws.tickets_n);
@@ -121,9 +131,14 @@ struct Shared {
             err = "out of device memory for the forward's scratch";
             return false;
         }
+        if (!main) return true;
         if (!prompt.init(m, err)) return false;
         owner = &m;
         m.set_prompt(&prompt);
+        if (m.pooled()) {   // a slot's short prompt chunk beside the batch windows
+            side = std::make_unique<Shared>();
+            if (!side->init(m, kRows, false, err)) return false;
+        }
         return true;
     }
     template <class F>
@@ -168,17 +183,49 @@ public:
         bool ok = true;
         caches_.assign((size_t) g_.n_layers, SegKv{});
         const int eb = kv_elem_bytes(m_.kv_type());
+        // with the KV pool a full layer's cells come from it as the conversation grows, and the rings and the logits are
+        // one fixed region of it, mapped while the session holds a conversation
+        const bool pooled = m_.pooled();
+        const size_t logit_bytes = (size_t) kRows * g_.n_vocab * 4, tap_bytes = m_.drafter() ? (size_t) kRows * g_.n_embd * 4 : 0;
+        uint8_t* fixed = nullptr;
+        if (pooled) {
+            size_t total = logit_bytes + tap_bytes;
+            for (int l = 0; l < g_.n_layers; ++l) {
+                const LayerShape s = g_.shape(l);
+                if (s.window > 0) total += (s.one ? 1 : 2) * ((((size_t) s.window + kChunk) * s.n_kv * s.hd * eb + 255) & ~(size_t) 255);
+            }
+            fixed = (uint8_t*) pooled_.add_fixed(total, err);
+            if (!fixed) return false;
+        }
+        const auto carve = [&](size_t bytes) {
+            void* p = fixed;
+            fixed += (bytes + 255) & ~(size_t) 255;
+            return p;
+        };
         for (int l = 0; l < g_.n_layers; ++l) {
             const LayerShape s = g_.shape(l);
             SegKv& c = caches_[(size_t) l];
             c.cap = s.window > 0 ? (int64_t) s.window + kChunk : m_.context();
-            const size_t bytes = (size_t) c.cap * s.n_kv * s.hd * eb;
-            c.k = alloc(bytes, ok);
-            if (!s.one) c.v = alloc(bytes, ok);
+            const size_t cell = (size_t) s.n_kv * s.hd * eb, bytes = (size_t) c.cap * cell;
+            if (!pooled) {
+                c.k = alloc(bytes, ok);
+                if (!s.one) c.v = alloc(bytes, ok);
+            } else if (s.window > 0) {
+                c.k = carve(bytes);
+                if (!s.one) c.v = carve(bytes);
+            } else {
+                c.k = pooled_.add(cell, c.cap, err);
+                if (!s.one) c.v = pooled_.add(cell, c.cap, err);
+                if (!c.k || (!s.one && !c.v)) return false;
+            }
         }
-        logits_ = (float*) alloc((size_t) kRows * g_.n_vocab * 4, ok);
+        logits_ = (float*) (pooled ? carve(logit_bytes) : alloc(logit_bytes, ok));
+        if (pooled) {   // what a running slot takes from the pool at least, its window graphs counted in it
+            pooled_.set_unmapped(kSessionGraphs);
+            m_.set_least(pooled_.least_backing());
+        }
         if (const DrafterWeights* dw = m_.drafter()) {
-            tap_ = (float*) alloc((size_t) kRows * g_.n_embd * 4, ok);
+            tap_ = (float*) (pooled ? carve(tap_bytes) : alloc(tap_bytes, ok));
             const int64_t E = g_.n_embd, DE = dw->n_embd, F = dw->n_ff_pad;
             int64_t qmax = 0;
             for (const DrafterLayer& l : dw->layers) qmax = std::max<int64_t>(qmax, (int64_t) l.sh.n_head * l.sh.hd);
@@ -198,7 +245,7 @@ public:
         lp_ = (float*) alloc((bk::row_logprobs_scratch_floats(kRows, g_.n_vocab) + (size_t) kRows * bk::kLogprobStride) * 4, ok);
         if (ok && cudaMallocHost((void**) &pick_h_, 4 * 32) != cudaSuccess) ok = false;
         else if (ok) pinned_.push_back(pick_h_);
-        if (ok && cudaMallocHost((void**) &io_h_, (size_t) kStage * 2 * kRows * 4) != cudaSuccess) ok = false;
+        if (ok && cudaMallocHost((void**) &io_h_, (size_t) kStage * 2 * kBatchRows * 4) != cudaSuccess) ok = false;
         else if (ok) pinned_.push_back(io_h_);
         for (cudaEvent_t& e : stage_ev_)
             if (ok && cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) ok = false;
@@ -210,9 +257,10 @@ public:
         sh_ = std::static_pointer_cast<Shared>(m_.shared().lock());
         if (!sh_) {
             sh_ = std::make_shared<Shared>();
-            if (!sh_->init(m_, err)) return false;
+            if (!sh_->init(m_, m_.geo().moe() ? kRows : kBatchRows, true, err)) return false;
             m_.shared() = sh_;
         }
+        x_ = sh_.get();
         return true;
     }
 
@@ -220,6 +268,7 @@ public:
         if (r.n_tokens < 1) return {model::Status::Error, "gemma4: an empty window"};
         if (stale_ && r.pos > 0) return stale();
         if (r.pos + r.n_tokens > m_.context()) return {model::Status::Refused, "gemma4: the window runs past the context"};
+        if (model::Result b = kv_back(r.pos + r.n_tokens); !b.ok()) return b;
         std::string err;
         hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
         for (int t0 = 0; t0 < r.n_tokens; t0 += kRows) {
@@ -249,7 +298,7 @@ public:
         return {};
     }
 
-    int batch_rows() const override { return kRows; }
+    int batch_rows() const override { return sh_->R; }
 
 protected:
     // the hooks of the shared driver (model/batch_driver.hpp)
@@ -257,9 +306,13 @@ protected:
     int64_t batch_context() const override { return m_.context(); }
     model::BatchShared& batch_shared() override { return sh_->batch; }
     cudaStream_t batch_stream() const override { return stream_; }
-    bool batch_reserve(const model::DecodeRequest&, std::string& err) override {
+    bool batch_reserve(const model::DecodeRequest& r, std::string& err) override {
         if (stale_) {
             err = stale().message;
+            return false;
+        }
+        if (model::Result b = kv_back(r.pos + r.n_tokens); !b.ok()) {
+            err = b.message;
             return false;
         }
         return true;
@@ -301,49 +354,63 @@ protected:
     }
 
 public:
+    // A prompt read in pieces of the canonical grid (each ends at the next multiple of kChunk of the absolute position): a
+    // piece of more rows than a decode window runs the prompt path, a shorter one decode windows, so a prompt's rows take
+    // the same arithmetic in one call or one call a piece. A piece read beside batch windows (r.beside, on a worker thread)
+    // runs on the prompt path's stream, paced, or (a decode window's rows) on the side scratch launched direct: it shares
+    // no scratch, stream or graph with the windows.
     model::Result prefill_chunk(const model::PrefillRequest& r) override {
+        std::optional<core::OnDevice> on;
+        if (r.beside) on.emplace(m_.device());
         if (stale_ && r.pos > 0) return stale();
         if (r.pos + r.n_tokens > m_.context()) return {model::Status::Refused, "gemma4: the prompt runs past the context"};
+        if (model::Result b = kv_back(r.pos + r.n_tokens); !b.ok()) return b;
         hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
         stale_ = true;   // until the rows are in (an error or an exception leaves it set)
         std::string err;
-        if (r.n_tokens > kRows) {   // the prompt path, chunk by chunk
-            if (!sh_->prompt.begin(stream_, err)) return {model::Status::Error, "gemma4: " + err};
-            struct End {
-                PromptPath& p;
-                ~End() { p.end(); }
-            } end{sh_->prompt};
-            try {
-                for (int t0 = 0; t0 < r.n_tokens; t0 += kChunk) {
-                    if (r.stop && r.stop()) break;
-                    const int n = std::min(kChunk, r.n_tokens - t0);
-                    sh_->prompt.chunk(r.tokens + t0, n, r.pos + t0, caches_, stream_);
-                    if (!check(err)) return {model::Status::Error, "gemma4: " + err};
-                    hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
-                    if (r.progress) {
-                        cudaStreamSynchronize(stream_);
-                        r.progress(t0 + n);
-                    }
-                }
-            } catch (const std::exception& e) {
-                return {model::Status::Error, std::string("gemma4: the prompt: ") + e.what()};
-            }
-            win_rows_ = 0;     // no drafter state and no logits for these rows
-            head_rows_ = 0;
-            if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "gemma4: the prompt failed"};
-            stale_ = false;
-            return {};
-        }
-        for (int t0 = 0; t0 < r.n_tokens; t0 += kRows) {
+        const cudaStream_t ps = r.beside ? sh_->prompt.beside_stream() : stream_;
+        if (r.beside) cudaStreamSynchronize(stream_);   // after the session's own work
+        int windows = 0;
+        for (int t0 = 0; t0 < r.n_tokens;) {
             if (r.stop && r.stop()) break;
-            const int n = std::min(kRows, r.n_tokens - t0);
-            if (!forward(r.tokens + t0, n, r.pos + t0, 0, err)) return {model::Status::Error, "gemma4: " + err};
-            for (int i = 0; i < n; ++i) hist_.push_back(r.tokens[t0 + i]);
-            win_pos_ = r.pos + t0;
-            win_rows_ = n;
-            if (r.progress && ((t0 / kRows) % 64 == 63 || t0 + n == r.n_tokens)) {
+            const int64_t at = r.pos + t0;
+            const int n = (int) std::min<int64_t>(r.n_tokens - t0, (at / kChunk + 1) * kChunk - at);
+            if (n > kRows) {   // the prompt path
+                if (!sh_->prompt.begin(ps, err)) return {model::Status::Error, "gemma4: " + err};
+                struct End {
+                    PromptPath& p;
+                    ~End() { p.end(); }
+                } end{sh_->prompt};
+                try {
+                    sh_->prompt.chunk(r.tokens + t0, n, at, caches_, ps, r.beside);
+                } catch (const std::exception& e) {
+                    return {model::Status::Error, std::string("gemma4: the prompt: ") + e.what()};
+                }
+                if (!check(err)) return {model::Status::Error, "gemma4: " + err};
+                if (cudaStreamSynchronize(ps) != cudaSuccess) return {model::Status::Error, "gemma4: the prompt failed"};
+                hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
+                win_rows_ = 0;     // no drafter state and no logits for these rows
+                head_rows_ = 0;
+            } else if (r.beside) {   // the side scratch, launched direct (a graph holds the scratch it was captured on)
+                x_ = sh_->side.get();
+                const int64_t keys = stage(r.tokens + t0, n, at, nullptr);
+                body(n, 0, keys, logits_, tap_);
+                x_ = sh_.get();
+                if (!check(err) || cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "gemma4: the prompt failed"};
+                hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
+                win_pos_ = at;
+                win_rows_ = n;
+            } else {
+                if (!forward(r.tokens + t0, n, at, 0, err)) return {model::Status::Error, "gemma4: " + err};
+                hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
+                win_pos_ = at;
+                win_rows_ = n;
+                ++windows;
+            }
+            t0 += n;
+            if (r.progress && (n > kRows || windows % 64 == 0 || t0 == r.n_tokens)) {
                 cudaStreamSynchronize(stream_);
-                r.progress(t0 + n);
+                r.progress(t0);
             }
         }
         if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "gemma4: the prompt failed"};
@@ -366,6 +433,7 @@ public:
         if (stale_ && pos > 0) return stale();
         if (n_rows < 1 || n_rows > kChunk) return {model::Status::Error, "gemma4: a picture of more rows than a prompt chunk"};
         if (pos + n_rows > m_.context()) return {model::Status::Refused, "gemma4: the prompt runs past the context"};
+        if (model::Result b = kv_back(pos + n_rows); !b.ok()) return b;
         hist_.resize((size_t) std::min<int64_t>(pos, (int64_t) hist_.size()));
         stale_ = true;   // until the rows are in
         std::string berr;
@@ -586,6 +654,7 @@ public:
     }
     model::Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override {
         if (positions < 0 || positions > m_.context()) return {model::Status::Error, "gemma4: positions past the context"};
+        if (model::Result b = kv_back(positions); !b.ok()) return b;
         cudaStreamSynchronize(stream_);
         size_t i = 0;
         for (int l = 0; l < g_.n_layers; ++l) {
@@ -607,7 +676,38 @@ public:
         return {};
     }
 
+    // ---- the KV pool (model/adapter.hpp, core/pooled_kv.hpp)
+    model::Result kv_back(int64_t positions) override {
+        if (pooled_.empty()) return {};
+        bool refused = false;
+        std::string err;
+        if (pooled_.back(std::min<int64_t>(positions, m_.context()), m_.kv_pool(), m_.clear_stream(), refused, err)) return {};
+        return {refused ? model::Status::Refused : model::Status::Error, "gemma4: " + err};
+    }
+    // a slot that holds nothing gives back its rings, logits and window graphs (their memory is counted in the pool's)
+    void kv_trim(int64_t positions) override {
+        if (pooled_.empty()) return;
+        if (positions <= 0) {
+            cudaStreamSynchronize(stream_);
+            graphs_.clear();
+            direct_.clear();
+            ds_.graphs.clear();
+            ds_.direct.clear();
+        }
+        pooled_.trim(positions, m_.kv_pool());
+    }
+    std::string kv_pool_line() const override {
+        if (pooled_.empty()) return {};
+        char line[200];
+        std::snprintf(line, sizeof line, "KV pool %.0f of %.0f MiB free, this slot backs %lld positions (%.0f MiB)",
+                      (double) m_.kv_pool().pool.free() / 1048576.0, (double) m_.kv_pool().pool.budget() / 1048576.0,
+                      (long long) pooled_.backed(), (double) pooled_.backing() / 1048576.0);
+        return line;
+    }
+    int prefill_window_rows() const override { return pooled_.empty() ? 0 : kChunk; }
+
     int64_t kv_bytes() const override {
+        if (!pooled_.empty()) return (int64_t) pooled_.backing();
         int64_t n = 0;
         for (int l = 0; l < g_.n_layers; ++l) n += (int64_t) (g_.swa[(size_t) l] ? 2 * ring_bytes(l) : cells_bytes_layer(l));
         return n;
@@ -655,14 +755,15 @@ private:
     int64_t stage(const int32_t* tokens, int rows, int64_t pos0, const int32_t* positions) {
         const int slot = (int) (stage_n_++ % kStage);
         cudaEventSynchronize(stage_ev_[slot]);
-        int32_t* io = io_h_ + (size_t) slot * 2 * kRows;
+        const int R = x_->R;
+        int32_t* io = io_h_ + (size_t) slot * 2 * kBatchRows;
         int64_t last = 0;
         for (int i = 0; i < rows; ++i) {
             io[i] = tokens[i];
-            io[kRows + i] = positions ? positions[i] : (int32_t) (pos0 + i);
-            last = std::max<int64_t>(last, io[kRows + i]);
+            io[R + i] = positions ? positions[i] : (int32_t) (pos0 + i);
+            last = std::max<int64_t>(last, io[R + i]);
         }
-        cudaMemcpyAsync(sh_->io, io, (size_t) 2 * kRows * 4, cudaMemcpyHostToDevice, stream_);
+        cudaMemcpyAsync(x_->io, io, (size_t) 2 * R * 4, cudaMemcpyHostToDevice, stream_);
         cudaEventRecord(stage_ev_[slot], stream_);
         return full_keys_of(last);
     }
@@ -724,17 +825,17 @@ private:
         c.K = m.K;
         c.m[0] = {m.w, m.rows, m.scale, y, ld_y};
         c.n = 1;
-        wg::gemm(c, sh_->act, rows, sh_->ws, stream_);
+        wg::gemm(c, x_->act, rows, x_->ws, stream_);
     }
 
     // The layers and the head over `rows` rows (tokens and positions staged): every row's final normed state into x.xn
     // (and `tap`, when set: the drafter's input), the head over the last `head` rows into `logits` ([head][V], softcapped).
     void body(int rows, int head, int64_t full_keys, float* logits, float* tap) {
-        Shared& x = *sh_;
+        Shared& x = *x_;
         const int E = g_.n_embd;
         const int64_t F = m_.n_ff_pad();
         const int32_t* tok = x.io;
-        const int32_t* pos = x.io + kRows;
+        const int32_t* pos = x.io + x.R;
         bk::PdlScope pdl(true, true);
         embed_rows(m_.embedding(), tok, rows, E, g_.embed_scale, x.x, stream_);
         wg::norm_pack(x.x, m_.layer(0).attn_norm, g_.rms_eps, E, rows, x.act, nullptr, stream_);
@@ -753,7 +854,7 @@ private:
                     c.m[2] = {w.v.w, w.v.rows, w.v.scale, x.v, kd};
                     c.n = 3;
                 }
-                wg::gemm(c, x.act, rows, sh_->ws, stream_);
+                wg::gemm(c, x.act, rows, x.ws, stream_);
             }
             Prep p;
             p.q = x.q, p.k = x.k, p.v = x.v, p.ldq = qd, p.ldk = kd, p.ldv = kd;
@@ -782,7 +883,7 @@ private:
                 c.m[0] = {w.gate.w, w.gate.rows, w.gate.scale, x.g, F};
                 c.m[1] = {w.up.w, w.up.rows, w.up.scale, x.u, F};
                 c.n = 2;
-                wg::gemm(c, x.act, rows, sh_->ws, stream_);
+                wg::gemm(c, x.act, rows, x.ws, stream_);
             }
             gelu_pack(x.g, x.u, rows, g_.n_ff, F, F, x.act, stream_);
             product(w.down, x.mlp, E, rows);
@@ -823,7 +924,7 @@ private:
             c.m[0] = {hm.w, hm.rows, nullptr, logits, (int64_t) g_.n_vocab};
             c.m[0].row_scales = hm.scale;
             c.n = 1;
-            wg::gemm(c, x.act, head, sh_->ws, stream_);
+            wg::gemm(c, x.act, head, x.ws, stream_);
         }
         softcap(logits, (int64_t) head * g_.n_vocab, g_.softcap, stream_);
     }
@@ -952,7 +1053,9 @@ private:
     std::vector<void*> bufs_;
     std::vector<void*> pinned_;
     std::vector<SegKv> caches_;              // [layer]
+    core::PooledKv pooled_;                  // with the KV pool: the full layers' cells, the rings and the logits
     std::shared_ptr<Shared> sh_;
+    Shared* x_ = nullptr;                    // the scratch this session's forward runs on: sh_'s, or its side one
     std::map<uint64_t, core::CapturedGraph> graphs_;   // by window shape: full layers' bound, head rows, rows
     std::set<uint64_t> direct_;                        // the shapes whose first window has run
     const model::BatchView* view_ = nullptr;

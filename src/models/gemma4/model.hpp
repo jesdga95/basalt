@@ -4,6 +4,7 @@
 #pragma once
 
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/core/pooled_kv.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/model/batch_driver.hpp"
@@ -113,6 +114,15 @@ public:
     /// and the bytes of each.
     int stage_experts() const { return stage_experts_; }
     uint64_t stage_slot() const { return stage_slot_; }
+    /// A dense pack served on one card backs every session from a KV pool (model/adapter.hpp kv_back): its full layers'
+    /// cells as its conversation grows, its rings and logits while it holds one.
+    bool pooled() const { return pooled_; }
+    core::SharedKvPool& kv_pool() { return kv_pool_; }
+    cudaStream_t clear_stream() const { return clear_stream_; }   ///< new pool pages are cleared here (the greatest priority)
+    /// What a running session takes from the pool at least (set by each session made).
+    void set_least(uint64_t bytes) { least_ = bytes; }
+    /// The full layers' bytes of one position.
+    uint64_t position_bytes() const;
 
 private:
     bool mxfp8_experts_ = false;
@@ -125,6 +135,11 @@ private:
     ExpertRoom expert_room() const;
     bool open_tier(const model::LoadRequest& req, uint64_t need, uint64_t free_b, core::LoadPlan& reads, std::string& err);
     std::unique_ptr<core::ExpertTier> tier_;
+    bool pooled_ = false;
+    core::SharedKvPool kv_pool_;
+    cudaStream_t clear_stream_ = nullptr;
+    uint64_t least_ = 0, pool_spare_ = 0;
+    uint64_t pool_room() const;   ///< the device memory the pool may take now
     std::unique_ptr<TierExperts> experts_;
     float* tier_rows_ = nullptr;   ///< mapped [kMoePairs][n_embd]: the host's expert rows
     int stage_experts_ = 0;
