@@ -1458,7 +1458,7 @@ class Server(ThreadingHTTPServer):
 
 
 def serve(target: Service | Router, host="127.0.0.1", port=8080, ui_poll_ms: int = 1000) -> ThreadingHTTPServer:
-    """`ui_poll_ms`: the dashboard's poll rate: state frames and hardware samples, in milliseconds."""
+    """`ui_poll_ms`: the dashboard's publish period (a state change publishes sooner) and the hardware sample rate, in milliseconds."""
     router = target if isinstance(target, Router) else Router([target])
     router.ui_poll_ms = ui_poll_ms
     svc = router.front

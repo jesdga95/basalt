@@ -6,7 +6,7 @@ import time
 
 class UIState:
     def __init__(self, router, poll_ms: int = 1000):
-        """`poll_ms`: how often a state frame is published, in milliseconds (#1019)."""
+        """`poll_ms`: the longest wait between state frames, in milliseconds: a change publishes at once (#1019)."""
         self.router = router
         self.poll_ms = max(50, int(poll_ms))
         self.cv = threading.Condition()

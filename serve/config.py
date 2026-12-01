@@ -538,7 +538,7 @@ def image_url_host(text: str) -> str:
 
 
 def ui_poll_ms(text: str) -> int:
-    """argparse type: how often the dashboard's state is published, in milliseconds, 100..5000."""
+    """argparse type: the longest wait, in milliseconds, between the dashboard's state publishes (100..5000)."""
     try:
         n = int(text)
     except ValueError:
@@ -687,9 +687,9 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--request-lines", action="store_true",
                     help="echo the engine's per-request summary on stdout, for a supervisor that only sees this output")
     ap.add_argument("--ui-poll-ms", type=ui_poll_ms, default=1000, metavar="MS",
-                    help="how often the dashboard's live state is published, in ms (100..5000, default 1000); the "
-                         "hardware samples follow the same rate and the history keeps 60 s of them, so the charts "
-                         "show the same minute at any rate")
+                    help="the longest the dashboard's live state goes unpublished, in ms (100..5000, default 1000); "
+                         "a change publishes at once, an idle dashboard on this period; the hardware samples follow "
+                         "the same rate and the history keeps 60 s of them, so the charts show the same minute at any rate")
     ap.add_argument("--lazy", action="store_true", help="start the API unloaded; load on first request; a sidecar image encoder is dropped, --vision dynamic stays")
     ap.add_argument("--idle-unload", type=float, default=None, metavar="SECONDS",
                     help="unload the model after this many seconds without requests; the next request loads it again")
