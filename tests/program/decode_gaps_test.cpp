@@ -77,6 +77,22 @@ void pick_causes() {
     CHECK(pick_cause(t) == GapCause::window_gpu);
     t.command_ms = 0;                               // other 50, tied with window_gpu
     CHECK(pick_cause(t) == GapCause::window_gpu);
+    WindowRecord z;                                 // all parts zero with have_parts: the same causes as without parts
+    z.gap_ms = 100;
+    z.window_ms = 60;
+    z.have_parts = true;
+    CHECK(pick_cause(z) == GapCause::window_gpu);
+    z.gap_ms = 300;
+    z.window_ms = 50;
+    z.command_ms = 10;
+    CHECK(pick_cause(z) == GapCause::other);
+    z.parts.side_gpu_wait_ms = 500;                 // side work overlaps the window but is never its time
+    z.parts.side_cpu_ms = 500;
+    CHECK(pick_cause(z) == GapCause::other);        // numbers this large change nothing
+    z.window_ms = 60;
+    z.command_ms = 0;
+    z.kv_ms = 200;
+    CHECK(pick_cause(z) == GapCause::kv);           // nor on another cause
 }
 
 void batch_rounds() {
@@ -155,13 +171,16 @@ void lines_and_limits() {
     r.parts.gpu_wait_ms = 85;   // window_gpu 90, other 70
     r.parts.host_ms = 7;
     r.parts.launch_ms = 3;
+    r.parts.side_gpu_wait_ms = 12;
+    r.parts.side_cpu_ms = 4;
     CHECK(h.on_window(r));
     const std::vector<std::string> l = h.take_lines();
     CHECK(l.size() == 1);
     CHECK(l.empty() ||
           l[0] == "basalt gap: warning: slot=0 cause=window_gpu gap_ms=200.0 bar_ms=50 site=decode_window "
                   "window_ms=120.0 round_ms=0.0 emit_ms=10.0 kv_ms=0.0 idle_ms=0.0 command_ms=0.0 gpu_wait_ms=85.0 "
-                  "cpu_offload_ms=30.0 host_ms=7.0 launch_ms=3.0 t=1000 suppressed=0\n");
+                  "cpu_offload_ms=30.0 host_ms=7.0 launch_ms=3.0 side_gpu_wait_ms=12.0 side_cpu_ms=4.0 "
+                  "t=1000 suppressed=0\n");
     WindowRecord s = rec(0, 100, tp(1500));
     s.window_ms = 100;   // cause window_gpu again: the same (slot, cause) pair as the line above
     CHECK(h.on_window(s));
@@ -249,15 +268,21 @@ void parts_difference() {
     before.cpu_offload_ms = 40;
     before.host_ms = 60;
     before.launch_ms = 20;
+    before.side_gpu_wait_ms = 10;
+    before.side_cpu_ms = 8;
     const basalt::core::WindowParts d1 = parts_diff(basalt::core::WindowParts{}, before);   // a smaller total: reset
-    CHECK(d1.gpu_wait_ms == 0 && d1.cpu_offload_ms == 0 && d1.host_ms == 0 && d1.launch_ms == 0);
+    CHECK(d1.gpu_wait_ms == 0 && d1.cpu_offload_ms == 0 && d1.host_ms == 0 && d1.launch_ms == 0 &&
+          d1.side_gpu_wait_ms == 0 && d1.side_cpu_ms == 0);
     basalt::core::WindowParts now = before;
     now.gpu_wait_ms = 130;
     now.cpu_offload_ms = 10;   // below before: the model reset it, the window starts from the newer value
     now.host_ms = 75;
     now.launch_ms = 5;         // below before too
+    now.side_gpu_wait_ms = 25;
+    now.side_cpu_ms = 3;       // below before: reset like the others
     const basalt::core::WindowParts d2 = parts_diff(now, before);
-    CHECK(d2.gpu_wait_ms == 30 && d2.cpu_offload_ms == 10 && d2.host_ms == 15 && d2.launch_ms == 5);
+    CHECK(d2.gpu_wait_ms == 30 && d2.cpu_offload_ms == 10 && d2.host_ms == 15 && d2.launch_ms == 5 &&
+          d2.side_gpu_wait_ms == 15 && d2.side_cpu_ms == 3);
 }
 
 void xgap_text() {

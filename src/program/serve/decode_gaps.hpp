@@ -73,6 +73,8 @@ inline basalt::core::WindowParts parts_diff(const basalt::core::WindowParts& now
     p.cpu_offload_ms = d(now.cpu_offload_ms, before.cpu_offload_ms);
     p.host_ms = d(now.host_ms, before.host_ms);
     p.launch_ms = d(now.launch_ms, before.launch_ms);
+    p.side_gpu_wait_ms = d(now.side_gpu_wait_ms, before.side_gpu_wait_ms);
+    p.side_cpu_ms = d(now.side_cpu_ms, before.side_cpu_ms);
     return p;
 }
 
@@ -306,10 +308,12 @@ private:
                        ? basalt::log::render(basalt::log::Level::warning, "basalt gap",
                                              "slot=%d cause=%s gap_ms=%.1f bar_ms=%g site=%s window_ms=%.1f round_ms=%.1f "
                                              "emit_ms=%.1f kv_ms=%.1f idle_ms=%.1f command_ms=%.1f gpu_wait_ms=%.1f "
-                                             "cpu_offload_ms=%.1f host_ms=%.1f launch_ms=%.1f t=%lld suppressed=%lld",
+                                             "cpu_offload_ms=%.1f host_ms=%.1f launch_ms=%.1f side_gpu_wait_ms=%.1f "
+                                             "side_cpu_ms=%.1f t=%lld suppressed=%lld",
                                              r.slot, cause_name(cause), r.gap_ms, bar_ms_, site, r.window_ms, r.round_ms,
                                              r.emit_ms, r.kv_ms, r.idle_ms, r.command_ms, r.parts.gpu_wait_ms,
                                              r.parts.cpu_offload_ms, r.parts.host_ms, r.parts.launch_ms,
+                                             r.parts.side_gpu_wait_ms, r.parts.side_cpu_ms,
                                              (long long) now, (long long) sup)
                        : basalt::log::render(basalt::log::Level::warning, "basalt gap",
                                              "slot=%d cause=%s gap_ms=%.1f bar_ms=%g site=%s window_ms=%.1f round_ms=%.1f "

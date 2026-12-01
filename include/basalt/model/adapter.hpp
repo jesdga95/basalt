@@ -6,6 +6,7 @@
 #pragma once
 
 #include "basalt/core/checkpoint_regions.hpp"
+#include "basalt/core/window_clock.hpp"
 #include "basalt/core/window_parts.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/kernels/sampler.hpp"
@@ -193,8 +194,9 @@ public:
     virtual int max_verify_window() const { return max_window(); }
     /// True when the last decode_window ran uncaptured or instantiated a new CUDA graph.
     virtual bool window_cold() const { return false; }
-    /// The running totals behind a window's time (core/window_parts.hpp); false when the model keeps none.
-    virtual bool window_parts(core::WindowParts& parts) const { (void) parts; return false; }
+    /// The running totals behind a window's time (core/window_parts.hpp); false when the model keeps none.  The
+    /// default reports the shared window clock (core/window_clock.hpp), so every model reports its window's parts.
+    virtual bool window_parts(core::WindowParts& parts) const { core::window_clock::fill(parts); return true; }
     virtual int prompt_fold_window() const { return 1; }
     /// The most rows a decode window starting at `pos` may hold, so that it ends at a position where the session changes
     /// state between windows (0: no limit). Only drafted windows are shortened; a row gives the same bits in any window.

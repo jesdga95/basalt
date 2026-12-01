@@ -6,6 +6,7 @@
 #include "state.hpp"
 
 #include "basalt/core/trace.hpp"
+#include "basalt/core/window_clock.hpp"
 #include "basalt/protocol.hpp"
 
 #include <iterator>
@@ -375,6 +376,7 @@ bool Runtime::batch_round() {
             w.have_parts = slot_session(b).window_parts(wp0);
             double win_ms = 0;
             {
+                const basalt::core::window_clock::Owner owner;   // this thread owns the window: its timers fill the parts
                 const basalt::core::trace::Scope ws(basalt::core::trace::Site::batch_window, &win_ms);
                 if (const basalt::model::Result r = slot_session(b).decode_window(w.d); !r.ok()) return failed(r.message);
             }
@@ -442,14 +444,17 @@ bool Runtime::batch_round() {
         basalt::core::WindowParts wp0{}, wp1{};
         const bool have_parts = ss[0]->window_parts(wp0);
         double win_ms = 0;
-        if (group.size() == 1) {
-            const basalt::core::trace::Scope ws(basalt::core::trace::Site::batch_window, &win_ms);
-            if (const basalt::model::Result r = ss[0]->decode_window(wins[group[0]].d); !r.ok()) return failed(r.message);
-        } else {
-            std::vector<basalt::model::DecodeRequest> rq;
-            for (const size_t i : group) rq.push_back(wins[i].d);
-            const basalt::core::trace::Scope ws(basalt::core::trace::Site::batch_window, &win_ms);
-            if (const basalt::model::Result r = ss[0]->decode_batch(ss.data(), rq.data(), (int) group.size()); !r.ok()) return failed(r.message);
+        {
+            const basalt::core::window_clock::Owner owner;   // this thread owns the group's window: its timers fill the parts
+            if (group.size() == 1) {
+                const basalt::core::trace::Scope ws(basalt::core::trace::Site::batch_window, &win_ms);
+                if (const basalt::model::Result r = ss[0]->decode_window(wins[group[0]].d); !r.ok()) return failed(r.message);
+            } else {
+                std::vector<basalt::model::DecodeRequest> rq;
+                for (const size_t i : group) rq.push_back(wins[i].d);
+                const basalt::core::trace::Scope ws(basalt::core::trace::Site::batch_window, &win_ms);
+                if (const basalt::model::Result r = ss[0]->decode_batch(ss.data(), rq.data(), (int) group.size()); !r.ok()) return failed(r.message);
+            }
         }
         if (have_parts) ss[0]->window_parts(wp1);
         bool group_busy = false;
