@@ -9,14 +9,21 @@ one. It builds on [batched decoding](batching.md): the rounds, the driver and th
 - **Slots are state slots.** A model whose sessions back their cells from a pool (`ModelSession::kv_back`) has slots that
   cost their recurrent state and small buffers alone. Such an engine says `continuous=1` and runs every request in a slot,
   a lone one too (its window is the solo window), so no request moves between the solo session and a slot.
-- **No `--parallel` needed.** A model may make as many slots as fit (`--max-running` caps them); the start makes slots while
-  the pool keeps room for one conversation of the whole context. Requests past the slots, or past the pool, queue.
+- **A slot costs nothing idle.** A session's own device buffers (the dense stack's recurrent state and window buffers, Gemma 4's
+  window rings and logits) are a fixed region of the pool (`core::PooledKv::add_fixed`), mapped with its first position and
+  given back with its last; its window graphs go with them and are counted in the pool's budget meanwhile
+  (`PooledKv::set_unmapped`). A running slot costs at least its region and one allocation step of every cache.
+- **No `--parallel` needed.** A model makes up to 64 slots (`--max-running` caps them) while the pool keeps room for a slot
+  running beside a conversation of 65536 positions (the dense stack) or for one conversation of the whole context (Gemma 4);
+  the pool always holds one conversation of the whole context. Requests past the slots, or past the pool, queue.
 - **Admission by pages.** A request is admitted when the pool backs its prompt and first window (`admit_room`); otherwise it
   waits (`BWAIT`) for a slot's end. Idle conversations leave VRAM for it first, to RAM or disk.
 - **Swap preemption.** When the pool cannot back a running slot's next window, the newest running slot is preempted: its
-  cells go to RAM (`save_cells`) and its pages back, its recurrent state stays in its session. Preempted slots resume oldest
-  first once the pool backs them (`restore_cells`), and no admission runs while one waits. A swapped slot's tokens are the
-  ones it gives unpreempted: the cells come back as they were, and nothing is read again.
+  cells (`save_cells`) and its running state (`running_state`) go to RAM and its pages back. A request longer than every
+  running conversation that the pool cannot back preempts the newest running slots; a shorter one waits for a slot's end.
+  Preempted slots resume oldest first once the pool backs them (`restore_cells`, the state written back and
+  `running_restored`), and no admission runs while one waits. A swapped slot's tokens are the ones it gives unpreempted:
+  the cells and the state come back as they were, and nothing is read again.
 - **Counts.** After each round the engine says `INFO running=N preempted=N preemptions=N preempted_slots=...`; the server
   shows running, queued and preempted in `/v1/status` and marks a preempted slot in `/slots`.
 
@@ -31,7 +38,9 @@ A step holds two classes of rows, and each class keeps one arithmetic whatever t
   recurrences.
 
 A kernel never picks its arithmetic by row count when that would change a row's bits: the dense stack's routed experts run
-grouped FP4 products for prompt rows and W4A16 tensor-core products for decode rows at any count.
+grouped FP4 products for prompt rows and W4A16 tensor-core products for decode rows at any count. Gemma 4 reads a prompt in
+pieces of the grid in one call or one call a piece: a piece of a decode window's rows (16) runs decode windows, a longer one
+the prompt path.
 
 ## Reading beside decode windows
 
@@ -40,7 +49,10 @@ slots' rounds. The model's `prefill_chunk` makes its card current itself (`Prefi
 it) and shares no scratch, stream or session with decode windows. The step policy is vLLM's chunked prefill: after each
 round the chunk may read `model::step_tokens(rows)` prompt tokens' worth of its layers (`model/beside.hpp`), then the next
 round runs. The chunk runs at the greatest stream priority and the windows at the lowest; the chunk holds its next layers
-while a round's drafts run (`beside_yield`), so short launches never queue behind its long blocks. A model that cannot read
+while a round's drafts run (`beside_yield`), so short launches never queue behind its long blocks. The rounds go on whatever
+waits in the engine's queue behind the read (the next request's command is taken once the read is done either way). A model
+spends the budget between slices of its layers with `model::beside_take`; Gemma 4's short pieces beside windows run on a
+side scratch of their own. A model that cannot read
 beside windows returns 0 from `prefill_window_rows`: its reads stay exclusive.
 
 ## The hooks a model provides
