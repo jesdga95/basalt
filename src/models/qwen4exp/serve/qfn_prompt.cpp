@@ -114,13 +114,15 @@ Flow QfnRequest::read_to(int64_t to) {
         // device, and the main thread may be capturing a window graph meanwhile, which a device-wide sync from
         // another thread invalidates (dense_tc then fails with "a previous error during capture").
         // the lent slots get their experts back here, beside the windows; the table follows on the main thread
+        bool copied = false;   // a read that lent nothing must not tell a later refill to skip copying the rows back
         for (PfPart& p : runtime_.pf_parts) {
             if (p.lent.empty()) continue;
             std::string re;
             const basalt::core::OnDevice on(p.dev);
             if (!refill_issue(p, re, false) || !p.cache->sync_queued(re)) { runtime_.ckpt_why = ": " + re; return false; }
+            copied = true;
         }
-        ov_copied = true;
+        if (copied) ov_copied = true;
         return true;
     };
     runtime_.pp_part_ckpt = part_checkpoint(to) ? to : -1;
@@ -166,6 +168,10 @@ Flow QfnRequest::prompt_end() {
         std::printf("ERR refilling a lent slot failed: %s\n", runtime_.err.c_str());
         return Flow::error;
     }
+    // A read beside the decoding slots gives its own memory back here: the elastic KV prices its ceiling on the free
+    // VRAM (`kv_ceiling`), so between requests the region must not hold any.  The prompt path uses its buffers up to
+    // here and no more (its route history is an allocation of its own).
+    for (PfPart& p : runtime_.pf_parts) free_own(p);
     if (il_parts > 0)
         basalt::log::info("basalt batch", "the prompt was read in %lld parts, the slots decoding %.0f ms between "
                              "them", (long long) il_parts + 1, il_ms);

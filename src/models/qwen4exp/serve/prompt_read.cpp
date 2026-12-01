@@ -135,7 +135,11 @@ bool QfnRequest::read_part(int64_t a0, int64_t b0, std::string& e) {
                 runtime_.rsp->ple_prev[0] = (int32_t) ids[(size_t) yield_q - 2];
                 runtime_.rsp->ple_prev[1] = (int32_t) ids[(size_t) yield_q - 1];
             }
-            if (!park_read(yield_q, yield_slot, ye, runtime_.sp.chunk())) {
+            // the park backs the slot's cells out of free VRAM, so the read's own buffers go back first: the side
+            // thread has been joined above, and `free_own` leaves the chunk alone (taken here all the same)
+            const int64_t park_chunk = runtime_.sp.chunk();
+            for (PfPart& p : runtime_.pf_parts) free_own(p);
+            if (!park_read(yield_q, yield_slot, ye, park_chunk)) {
                 e = "BYIELD: parking the prompt read failed: " + ye;
                 return false;
             }
