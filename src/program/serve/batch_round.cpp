@@ -278,6 +278,7 @@ void Runtime::end_slot(int b, const char* fin) {
                 (long long) sl.drafts_accepted, (long long) sl.drafts_offered, (long long) sl.windows);
     sl.active = false;
     sl.cached = o.prompt_cache > 0;
+    if (!sl.cached) slot_session(b).kv_trim(0);   // nothing keeps the conversation: its cells go back to the KV pool
     sl.idle_busy = busy_now();
     sl.guard.reset();
 }

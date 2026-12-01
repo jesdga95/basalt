@@ -247,7 +247,9 @@ public:
     // the anchor, each later step its own output with the draft before it; all on the stream, read by draft_end.
     Result draft_begin(int32_t anchor, int64_t pos, int n) override {
         n_draft_ = 0;
-        if (Result b = kv_back(std::min<int64_t>(pos + n + 1, m_.o.max_context)); !b.ok()) return b;
+        // drafts need cells past the next window's: a pool too short for them leaves this window undrafted
+        if (Result b = kv_back(std::min<int64_t>(pos + n + 1, m_.o.max_context)); !b.ok())
+            return b.status == Status::Refused ? Result{} : b;
         if (block_) {
             // the GDN commit runs beside the drafter (which reads none of its rows); the stream waits for it after
             // the drafter's work, so whatever comes next sees the committed state
@@ -348,7 +350,11 @@ public:
             if (se.max_window() < 2 || pos[i] < 1 || m_.o.max_context - pos[i] <= 1) continue;
             if (se.st_.tail_cell != pos[i] - 1) return fail(m_.o.arch + ": the drafter has no row before position " + std::to_string((long long) pos[i]));
             want[(size_t) i] = (int) std::min<int64_t>(std::clamp(n[i], 1, se.max_window() - 1), m_.o.max_context - pos[i] - 1);
-            if (Result b = se.kv_back(pos[i] + want[(size_t) i] + 1); !b.ok()) return b;
+            if (Result b = se.kv_back(pos[i] + want[(size_t) i] + 1); !b.ok()) {   // a pool too short for drafts: none
+                if (b.status != Status::Refused) return b;
+                want[(size_t) i] = 0;
+                continue;
+            }
             cudaMemcpyAsync(se.st_.win_tok, &anchors[i], sizeof(int32_t), cudaMemcpyHostToDevice, s0);
             most = std::max(most, want[(size_t) i]);
         }

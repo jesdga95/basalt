@@ -125,7 +125,10 @@ bool Engine::request(const std::string& keys, long long max_new, const std::vect
     d = Done{};
     // a continuous engine (INFO continuous=1) runs every request in a slot, a lone one too: the bench measures that path
     const auto it = info.find("continuous");
-    if (it != info.end() && it->second == "1") return slot_request(keys, max_new, ids, d);
+    // (a scoring request, the quality suite's or the KLD gate's, stays a GEN: the engine scores only the solo session, whose
+    // windows give a slot's bits)
+    if (it != info.end() && it->second == "1" && keys.find(" score=") == std::string::npos && keys.find(" ppl") == std::string::npos)
+        return slot_request(keys, max_new, ids, d);
     std::string msg = "GEN " + std::to_string(max_new) + keys + " ";
     msg.reserve(msg.size() + ids.size() * 7 + 2);
     for (size_t i = 0; i < ids.size(); ++i) {
