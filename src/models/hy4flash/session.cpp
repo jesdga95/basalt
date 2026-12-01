@@ -558,7 +558,7 @@ public:
         t_eng_ms_ = 0;
         t_eng_read_ms_ = t_eng_norm_ms_ = 0;
         t_ring_ms_ = 0;
-        if (tier_ && total < kRingRows) {
+        if (tier_ && total < kMinRingPrompt) {
             int want = floor_R ? floor_R : std::max(kMaxWindow, std::min(total, kShortChunk));
             if (!floor_R && max_rows > 0) want = std::min(want, max_rows);
             std::string e;
@@ -584,8 +584,8 @@ public:
         }
         lent_ = true;
         int want = kMaxWindow;
-        if (total < kRingRows) {
-            want = std::max(kMaxWindow, total);
+        if (total < kMinRingPrompt) {
+            want = std::max(kMaxWindow, std::min(total, kShortChunk));
         } else {
             // 32k chunks at up to 128k tokens; above that the attention inside a chunk is the cost, and above
             // 262,144 per slot a ~15k-row chunk faults in the NVFP4 moe-down launch (8k there).
@@ -595,7 +595,7 @@ public:
         }
         if (floor_R) want = floor_R;   // with a split: the chunk runs on both cards whole, so this card takes the other's size
         else if (max_rows > 0) want = std::min(want, max_rows);
-        const bool ringed = total >= kRingRows && tier_ && !ring_;
+        const bool ringed = total >= kMinRingPrompt && tier_ && !ring_;
         const int rcap = ringed ? ring_target_cap(want) : 0;
         // a bounded lend: the tier gives up only the slots the chunk's buffers and the ring need, and the rest keep their experts
         // (the ring stages those card to card, and the first turn after the prompt finds them); all of them when that is not enough
@@ -742,11 +742,18 @@ public:
         turn_tokens_ += n;
     }
     void turn_report() {
-        if (early_l_ + late_l_ > 0)
-            basalt::log::info("basalt hy4flash", "turn decode hits: first %d tokens %.1f%% (%lld lookups), later %.1f%% (%lld lookups)", kEarlyTokens,
-                              early_l_ ? 100.0 * early_h_ / early_l_ : 0.0, (long long) early_l_, late_l_ ? 100.0 * late_h_ / late_l_ : 0.0,
-                              (long long) late_l_);
+        if (early_l_ + late_l_ > 0) {
+            if (t_dec_eng_ms_ > 0.0)
+                basalt::log::info("basalt hy4flash", "turn decode hits: first %d tokens %.1f%% (%lld lookups), later %.1f%% (%lld lookups); decode engram %.1f ms (wait %.1f ms)",
+                                  kEarlyTokens, early_l_ ? 100.0 * early_h_ / early_l_ : 0.0, (long long) early_l_,
+                                  late_l_ ? 100.0 * late_h_ / late_l_ : 0.0, (long long) late_l_, t_dec_eng_ms_, t_dec_eng_read_ms_);
+            else
+                basalt::log::info("basalt hy4flash", "turn decode hits: first %d tokens %.1f%% (%lld lookups), later %.1f%% (%lld lookups)", kEarlyTokens,
+                                  early_l_ ? 100.0 * early_h_ / early_l_ : 0.0, (long long) early_l_, late_l_ ? 100.0 * late_h_ / late_l_ : 0.0,
+                                  (long long) late_l_);
+        }
         turn_tokens_ = early_h_ = early_l_ = late_h_ = late_l_ = 0;
+        t_dec_eng_ms_ = t_dec_eng_read_ms_ = 0;
         if (tier_) { turn_h0_ = tier_->hits(); turn_l0_ = tier_->lookups(); }
     }
 
@@ -1766,7 +1773,7 @@ private:
     // n floats from mapped pinned host memory the caller keeps until the stream has read it
     void put_f32(float* dst, const float* host_src, const float* dev_src, int64_t n) {
         if (n <= 0) return;
-        if (rows_ <= kMaxWindow) {
+        if (!dev_src) {
             cudaMemcpyAsync(dst, host_src, (size_t) n * 4, cudaMemcpyHostToDevice, stream_);
             return;
         }
@@ -1917,6 +1924,12 @@ private:
     static constexpr int kRaw = 8;   // with kOutput: leave the output projection un-normed in attn_raw_ (add_norm_hc_post norms it)
     static constexpr int kDevMeta = 16;   // with kCells on a sliding-window layer: the row spans from pos_d_ on the card (capturable)
     static constexpr int kAttend = 32;    // the attention over the cells alone (a batch runs it per segment, between its graphs)
+    bool attn_q8x_base(int l, int R) const {
+        return R <= kMaxWindow && g_.n_embd == 3072 && T(l, "attn_q_a.weight")->type == 8 && T(l, "attn_kv_a_mqa.weight")->type == 8;
+    }
+    bool attn_gate_fused(int l, int R) const { return attn_q8x_base(l, R) && T(l, "attn_gate.weight")->type == 8; }
+    bool indexer_k_fused(int l, int R) const { return !g_.swa[(size_t) l] && attn_q8x_base(l, R) && T(l, "indexer.attn_k.weight")->type == 8; }
+
     static constexpr int kTail = 64;      // with kOutput: the output alone, the attention over the cells already run
     bool attention_step(int l, int64_t pos0, int R, int step, std::string& err, int phases = kAll) {
         const int H = g_.heads[(size_t) l];
@@ -1927,12 +1940,14 @@ private:
             quant_n(R);
             const DevTensor* wqa = T(l, "attn_q_a.weight");
             const DevTensor* wkv = T(l, "attn_kv_a_mqa.weight");
-            if (R <= kMaxWindow && E == 3072 && wqa->type == 8 && wkv->type == 8) {
-                const Q8xMat mats[2] = {
-                    {wqa->ptr, xq_n_, qa_, g_.q_lora},
-                    {wkv->ptr, xq_n_, kvraw_, rank + g_.rope_dim},
-                };
-                q8x_mmvq(mats, 2, E, R, stream_);
+            if (attn_q8x_base(l, R)) {
+                Q8xMat mats[kQ8xMats];
+                int nm = 0;
+                mats[nm++] = {wqa->ptr, xq_n_, qa_, g_.q_lora};
+                mats[nm++] = {wkv->ptr, xq_n_, kvraw_, rank + g_.rope_dim};
+                if (attn_gate_fused(l, R)) mats[nm++] = {T(l, "attn_gate.weight")->ptr, xq_n_, gate_, H * g_.v_dim};
+                if (indexer_k_fused(l, R)) mats[nm++] = {T(l, "indexer.attn_k.weight")->ptr, xq_n_, ik_, g_.idx_dim};
+                q8x_mmvq(mats, nm, E, R, stream_);
                 bk::rms_norm_rows(qa_, F(l, "attn_q_a_norm.weight"), qan_, R, g_.q_lora, g_.rms_eps, stream_);
                 gemm(T(l, "attn_q_b.weight"), qan_, q_, g_.q_lora, H * g_.qk_dim, R);
             } else {
@@ -2054,7 +2069,7 @@ private:
         if (!(phases & kOutput)) return true;
         heads_product(T(l, "attn_v_b.weight"), olat_, rank, H * rank, H, g_.v_dim, rank, R, vout_);
         if (diag(l)) dump("attn_kqv-" + std::to_string(l), vout_, (int64_t) R * H * g_.v_dim);
-        gemm_n(T(l, "attn_gate.weight"), gate_, H * g_.v_dim, R);   // xn_ as the query phase quantized it
+        if (!attn_gate_fused(l, R)) gemm_n(T(l, "attn_gate.weight"), gate_, H * g_.v_dim, R);   // xn_ as the query phase quantized it
         mul_sigmoid(gate_, vout_, R * H * g_.v_dim, stream_);
         if (diag(l)) dump("attn_gated-" + std::to_string(l), vout_, (int64_t) R * H * g_.v_dim);
         gemm(T(l, "attn_output.weight"), vout_, attn_raw_, H * g_.v_dim, E, R);
@@ -2078,7 +2093,7 @@ private:
         a.cell_rope = rope_on_ ? rope_dev_ : nullptr;   // [vision]
         a.sec_h = kMropeH;
         a.sec_w = kMropeW;
-        gemm(T(l, "indexer.attn_k.weight"), xn_, ik_, E, D, R);
+        if (!indexer_k_fused(l, R)) gemm_n(T(l, "indexer.attn_k.weight"), ik_, D, R);
         bk::rms_norm_rows(ik_, F(l, "indexer.k_norm.weight"), ikn_, R, D, g_.rms_eps, stream_);
         gemm(T(l, "indexer_compressor_value.weight"), ikn_, ivt_, D, D, R);
         gemm(T(l, "indexer_compressor_gate.weight"), ikn_, igt_, D, D, R);
@@ -2179,14 +2194,16 @@ private:
         bool collected = false;
     };
     std::vector<EarlyRow> early_;
-    std::vector<int> early_of_;      // [window row] its early row, or -1
-    int64_t early_pos_ = -1;         // the window the drafter is making
+    std::vector<int> early_of_;          // [window row] its early row, or -1
+    std::vector<Session*> early_sess_;   // [window row] owning session of early_of_[t] (this in solo, segment owner in batch)
+    int64_t early_pos_ = -1;             // the window the drafter is making
     int32_t early_tok_[kMaxWindow] = {};
 
     // A prompt chunk of kRingRows rows or more routes to every expert of every layer, so the next layer's experts do not wait for
     // its router: all of a layer's experts are copied into one of two slots of the ring while the layer before it computes.
     static constexpr int kRingRows = 1024;
-    static constexpr int kShortChunk = 1024;  // the largest chunk of a short prompt, which keeps the card's expert slots
+    static constexpr int kShortChunk = 1024;       // the largest chunk of a short prompt, which keeps the card's expert slots
+    static constexpr int kMinRingPrompt = 4096;    // prompts shorter than this skip the multi-GiB expert ring to avoid lend_all()
     static constexpr int kRingMinExperts = 64;
     bool lent_ = false;                       // the open prompt lent the tier's slots
     uint8_t* ring_ = nullptr;
@@ -2767,6 +2784,7 @@ private:
     void prefetch_engram(int64_t pos0, int R) {
         const EngramInfo& en = m_.pack().engram;
         early_of_.assign((size_t) R, -1);
+        early_sess_.assign((size_t) R, nullptr);
         pf_own_.clear();
         pf_own_.reserve((size_t) R);
         for (int t = 0; t < R; ++t) {
@@ -2774,7 +2792,10 @@ private:
             const int32_t tok = hist_[(size_t) pos], p1 = pos >= 1 ? hist_[(size_t) pos - 1] : -1, p2 = pos >= 2 ? hist_[(size_t) pos - 2] : -1;
             for (size_t k = 0; k < early_.size() && early_of_[(size_t) t] < 0; ++k) {
                 const EarlyRow& er = early_[k];
-                if (er.pos == pos && er.tok == tok && er.p1 == p1 && er.p2 == p2) early_of_[(size_t) t] = (int) k;
+                if (er.pos == pos && er.tok == tok && er.p1 == p1 && er.p2 == p2) {
+                    early_of_[(size_t) t] = (int) k;
+                    early_sess_[(size_t) t] = this;
+                }
             }
             if (early_of_[(size_t) t] < 0) pf_own_.push_back(t);
         }
@@ -2798,13 +2819,79 @@ private:
         }
         for (size_t e = 0; e < en.layers.size(); ++e) issue_engram_layer(e);
     }
+    // Batch/split-pipeline Engram prefetch for layers in [l_lo, l_hi): reuses each segment session's early draft reads
+    // and issues the remaining rows asynchronously before the first layer of the stage runs.
+    void prefetch_engram_batch(const int32_t* tokens, int R, int l_lo, int l_hi) {
+        const EngramInfo& en = m_.pack().engram;
+        early_of_.assign((size_t) R, -1);
+        early_sess_.assign((size_t) R, nullptr);
+        pf_own_.clear();
+        pf_own_.reserve((size_t) R);
+        pf_.clear();
+        if (en.layers.empty()) return;
+        for (int t = 0; t < R; ++t) {
+            Session* owner = this;
+            int64_t pos = 0;
+            for (const Seg& sg : bsegs_) {
+                if (t >= sg.row0 && t < sg.row0 + sg.rows) {
+                    owner = sg.s;
+                    pos = sg.pos0 + (t - sg.row0);
+                    break;
+                }
+            }
+            const int32_t tok = tokens[t];
+            const int32_t p1 = pos >= 1 ? owner->hist_[(size_t) pos - 1] : -1;
+            const int32_t p2 = pos >= 2 ? owner->hist_[(size_t) pos - 2] : -1;
+            for (size_t k = 0; k < owner->early_.size() && early_of_[(size_t) t] < 0; ++k) {
+                const EarlyRow& er = owner->early_[k];
+                if (er.pos == pos && er.tok == tok && er.p1 == p1 && er.p2 == p2) {
+                    early_of_[(size_t) t] = (int) k;
+                    early_sess_[(size_t) t] = owner;
+                }
+            }
+            if (early_of_[(size_t) t] < 0) pf_own_.push_back(t);
+        }
+        pf_pos0_ = 0;
+        pf_R_ = R;
+        pf_.assign(en.layers.size(), Prefetch());
+        const int n_cols = en.n_cols(), W = en.row_values;
+        for (size_t e = 0; e < en.layers.size(); ++e) {
+            const int l = en.layers[e];
+            if (l < l_lo || l >= l_hi) continue;
+            Prefetch& p = pf_[e];
+            p.valid.assign((size_t) R, 1.f);
+            p.at.assign((size_t) R, -1);
+            for (int t = 0; t < R; ++t)
+                if (early_of_[(size_t) t] >= 0) p.valid[(size_t) t] = early_sess_[(size_t) t]->early_[(size_t) early_of_[(size_t) t]].valid;
+            std::vector<uint32_t> ids(pf_own_.size() * n_cols);
+            for (size_t i = 0; i < pf_own_.size(); ++i) {
+                const int t = pf_own_[i];
+                const int64_t pos = row_pos(0, t);
+                const std::vector<int32_t>& hist = row_hist(t);
+                const int32_t p1 = pos >= 1 ? hist[(size_t) pos - 1] : -1;
+                const int32_t p2 = pos >= 2 ? hist[(size_t) pos - 2] : -1;
+                engram_ids(en, (int) e, tokens[t], p1, p2, pos, false, ids.data() + i * n_cols, p.valid[(size_t) t]);
+                p.at[(size_t) t] = (int) i;
+            }
+            if (pf_own_.empty()) continue;
+            p.raw.resize(pf_own_.size() * n_cols * W);
+            p.tk = m_.engram_reader().issue(ids.data(), ids.size(), p.raw.data());
+            p.issued = true;
+        }
+    }
     // Waits for the reads still in flight (their buffers are ours).
-    void drain_prefetch() {
+    void drain_prefetch(bool settle_early_rows = true) {
         std::string ignore;
         for (Prefetch& p : pf_)
             if (p.issued && !p.collected) m_.engram_reader().collect(p.tk, ignore);
         pf_.clear();
-        settle_early();
+        early_of_.clear();
+        early_sess_.clear();
+        if (settle_early_rows) {
+            if (bsegs_.empty()) settle_early();
+            else
+                for (const Seg& sg : bsegs_) sg.s->settle_early();
+        }
     }
     // Every Engram layer's rows of window row (pos, tok) after p1 and p2, in one ticket.
     void issue_early(int64_t pos, int32_t tok, int32_t p1, int32_t p2) {
@@ -2853,15 +2940,15 @@ private:
         for (size_t k = 0; k < en.layers.size(); ++k)
             if (en.layers[k] == l) e = (int) k;
         if (e < 0) return true;
-        // The prompt line reports a prompt, so a decode that follows one adds nothing to it.
+        // Track prompt and decode Engram wall/read time separately so decode wait is visible in turn_report().
         const bool time_prompt = big_.rows != 0;
         struct Lap {
             double* acc;
             double start;
             ~Lap() { if (acc) *acc += now_ms() - start; }
-        } lap{time_prompt ? &t_eng_ms_ : nullptr, time_prompt ? now_ms() : 0};
+        } lap{time_prompt ? &t_eng_ms_ : &t_dec_eng_ms_, now_ms()};
         const auto collect = [&](ngram::PleReader::Ticket ticket) {
-            Lap wait{time_prompt ? &t_eng_read_ms_ : nullptr, time_prompt ? now_ms() : 0};
+            Lap wait{time_prompt ? &t_eng_read_ms_ : &t_dec_eng_read_ms_, now_ms()};
             return m_.engram_reader().collect(ticket, err);
         };
         const int n_cols = en.n_cols(), W = en.row_values;
@@ -2869,7 +2956,7 @@ private:
         // Each step writes its own slice of h_eraw_ / h_evalid_, so only the first step of an Engram layer waits on the
         // previous Engram layer's upload (which ran several layers earlier and has already landed).
         if (off == 0 && eng_ev_) cudaEventSynchronize(eng_ev_);
-        Prefetch* pf = (size_t) e < pf_.size() ? &pf_[(size_t) e] : nullptr;
+        Prefetch* pf = ((size_t) e < pf_.size() && !pf_[(size_t) e].valid.empty()) ? &pf_[(size_t) e] : nullptr;
         std::vector<uint8_t> own_raw;
         const uint8_t* raw = nullptr;
         float* h_val = h_evalid_ + off;
@@ -2886,9 +2973,10 @@ private:
                 const int k = early_of_[(size_t) (off + t)];
                 if (k >= 0) {
                     all_pf = false;
-                    if (!early_[(size_t) k].collected) {
-                        if (!collect(early_[(size_t) k].tk)) return false;
-                        early_[(size_t) k].collected = true;
+                    Session* es = ((size_t) (off + t) < early_sess_.size() && early_sess_[(size_t) (off + t)]) ? early_sess_[(size_t) (off + t)] : this;
+                    if (!es->early_[(size_t) k].collected) {
+                        if (!collect(es->early_[(size_t) k].tk)) return false;
+                        es->early_[(size_t) k].collected = true;
                     }
                 }
                 h_val[t] = pf->valid[(size_t) (off + t)];
@@ -2918,7 +3006,8 @@ private:
         } else {
             for (int t = 0; t < R; ++t) {
                 const int k = early_of_[(size_t) (off + t)];
-                const uint8_t* src = k >= 0 ? early_[(size_t) k].raw.data() + (size_t) e * row_bytes
+                Session* es = k >= 0 && (size_t) (off + t) < early_sess_.size() && early_sess_[(size_t) (off + t)] ? early_sess_[(size_t) (off + t)] : this;
+                const uint8_t* src = k >= 0 ? es->early_[(size_t) k].raw.data() + (size_t) e * row_bytes
                                             : pf->raw.data() + (size_t) pf->at[(size_t) (off + t)] * row_bytes;
                 std::memcpy(h_dst + (size_t) t * row_bytes, src, row_bytes);
             }
@@ -3807,9 +3896,10 @@ private:
         if (lossy_) lossy_->publish_held(stream_);   // ahead of the rows' first router
         struct Drain {
             Session* s;
-            ~Drain() { s->drain_prefetch(); }
+            ~Drain() { s->drain_prefetch(true); }
         } drain{this};
         if (bsegs_.empty()) prefetch_engram(pos0, R);   // every Engram layer's rows are asked for before the first layer runs
+        else prefetch_engram_batch(tokens, R, 0, g_.n_layers);
         const int E = g_.n_embd;
         bk::HcPlainArgs hc;
         hc.n_embd = E;
@@ -3935,6 +4025,13 @@ private:
     bool run_body_stage0(const int32_t* tokens, int R, int64_t pos0, std::string& err) {
         if (tier_) tier_->begin_token(std::min(R, kMaxWindow));
         if (lossy_) lossy_->publish_held(stream_);
+        bool stage0_ok = false;
+        struct DrainStage0 {
+            Session* s;
+            bool& ok;
+            ~DrainStage0() { s->drain_prefetch(/*settle_early_rows=*/!ok); }
+        } drain{this, stage0_ok};
+        prefetch_engram_batch(tokens, R, 0, cut_);
         const int E = g_.n_embd;
         for (int t = 0; t < R; ++t)
             if (!m_.embedding_row(tokens[t], h_e_ + (size_t) t * E)) {
@@ -3960,11 +4057,17 @@ private:
             err = std::string("CUDA: ") + cudaGetErrorString(ce);
             return false;
         }
+        stage0_ok = true;
         return true;
     }
 
     // Split-pipeline stage 1 (card 1 only): hand_off_in, layers [cut_, L), head, dfly_.hidden, card-1 tier pump.
     bool run_body_stage1(const int32_t* tokens, int R, int64_t pos0, int head_rows, std::string& err) {
+        struct DrainStage1 {
+            Session* s;
+            ~DrainStage1() { s->drain_prefetch(true); }
+        } drain{this};
+        prefetch_engram_batch(tokens, R, cut_, g_.n_layers);
         if (!hand_off_in(R, pos0, err)) return false;
         if (!run_layers_range(tokens, R, pos0, cut_, g_.n_layers, err)) {
             (void) join_moe(err);
@@ -4544,6 +4647,7 @@ private:
     // prompt timing (host wall time at the sync points): the work queued before a layer's MoE, the MoE itself, the Engram's reads
     double t_pre_ms_ = 0, t_moe_ms_ = 0, t_eng_ms_ = 0, t_build_ms_ = 0, t_issue_ms_ = 0, t_att_ms_ = 0, t_ffn_ms_ = 0;
     double t_eng_read_ms_ = 0, t_eng_norm_ms_ = 0;
+    double t_dec_eng_ms_ = 0, t_dec_eng_read_ms_ = 0;
     std::atomic<double> t_ring_ms_{0};
     static double now_ms() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 };

@@ -340,10 +340,6 @@ struct RowF16 {
     static __device__ __forceinline__ void cvtr(const RawR& v, float k[2]) { f16x2(v, k); }
 };
 // the FP8 row: a code times its group's scale (load4's j is its group: values 4 (lane + 32 j)..)
-__device__ __forceinline__ float fp8_value(uint32_t code, float scale) {
-    const __half_raw h = __nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) code, __NV_E4M3);
-    return __half2float(__half(h)) * scale;
-}
 struct RowFp8 {
     using Raw4 = uint32_t;
     using Raw2 = uint2;   // two codes, the scale's bits
@@ -358,13 +354,18 @@ struct RowFp8 {
     static __device__ __forceinline__ RawR loadr(const uint8_t* r, int i) { return reinterpret_cast<const uint32_t*>(r + kFp8RopeOff)[i]; }
     static __device__ __forceinline__ void cvt4(const Raw4& v, const Scales& s, int j, float k[4]) {
         const float sc = j == 0 ? s.x : j == 1 ? s.y : j == 2 ? s.z : s.w;
-#pragma unroll
-        for (int e = 0; e < 4; ++e) k[e] = fp8_value((v >> (8 * e)) & 0xffu, sc);
+        const float2 f0 = __half22float2(__half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (v & 0xffffu), __NV_E4M3)));
+        const float2 f1 = __half22float2(__half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (v >> 16), __NV_E4M3)));
+        k[0] = f0.x * sc;
+        k[1] = f0.y * sc;
+        k[2] = f1.x * sc;
+        k[3] = f1.y * sc;
     }
     static __device__ __forceinline__ void cvt2(const Raw2& v, float k[2]) {
         const float sc = __uint_as_float(v.y);
-        k[0] = fp8_value(v.x & 0xffu, sc);
-        k[1] = fp8_value((v.x >> 8) & 0xffu, sc);
+        const float2 f = __half22float2(__half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (v.x & 0xffffu), __NV_E4M3)));
+        k[0] = f.x * sc;
+        k[1] = f.y * sc;
     }
     static __device__ __forceinline__ void cvtr(const RawR& v, float k[2]) { bf16x2(v, k); }
 };
