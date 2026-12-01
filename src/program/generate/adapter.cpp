@@ -484,8 +484,9 @@ int run_session_model(basalt::program::CommonOptions& o, const basalt::model::Mo
             if (!r.ok()) return fatal_start_error(r.message);
             std::printf("batch check: %d windows compared, %d differ: %s\n", bc.compared, bc.differ, bc.differ ? "FAILED" : "PASSED");
             if (bc.differ) return 1;
-            if (ss.size() < 3 || ss[0]->prefill_window_rows() <= 0) return 0;
-            // a prompt read beside decode windows: neither changes the other's bits
+            // a prompt read beside decode windows: neither changes the other's bits (a model whose grid chunks read between the
+            // rounds, not beside them, has no such step)
+            if (ss.size() < 3 || ss[0]->prefill_window_rows() <= 0 || ss[0]->prefill_beside_rows() > ss[0]->prefill_window_rows()) return 0;
             basalt::model::BatchCheck mc;
             const basalt::model::Result mr = basalt::model::check_mixed(ss.data(), (int) ss.size(), prompt, started.model->desc().n_vocab, mc);
             std::printf("%s", mc.report.c_str());
