@@ -12,6 +12,7 @@
 // dependency wait (the window never writes the state).
 #include "basalt/kernels/gdn_window.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/window_segs.hpp"
 #include "basalt/kernels/q8_1_finite.hpp"
 
 #include <cooperative_groups.h>
@@ -586,7 +587,7 @@ void dec_gdn_rec_seg(const DecRecArgs& a, const SegRow* rows, size_t state_off, 
 }
 
 void dec_gdn_gates(const DecRecArgs& a, int n_tok, float* gates, void* stream) {
-    if (n_tok < 1 || n_tok > 2 * kDecMaxT || !gates || !dec_gdn_rec_supported(a.n_embd) || a.h_v < 1) {
+    if (n_tok < 1 || n_tok > kWindowSegsMax || !gates || !dec_gdn_rec_supported(a.n_embd) || a.h_v < 1) {
         basalt::log::error("basalt", "dec_gdn_gates: invalid arguments");
         std::exit(1);
     }
@@ -601,7 +602,7 @@ void dec_gdn_gates(const DecRecArgs& a, int n_tok, float* gates, void* stream) {
 
 void dec_gdn_rec_seg_split(const DecRecArgs& a, const SegRow* rows, size_t state_off, int n_rows, int max_n, int n_tok,
                            void* stream, const SegDst* dst, size_t off_c, size_t off_hv, const float* gates) {
-    if (n_rows < 1 || max_n < 1 || max_n > kDecMaxT || n_tok < 1 || n_tok > 2 * kDecMaxT || !rows || !a.o || !gates ||
+    if (n_rows < 1 || max_n < 1 || max_n > kDecMaxT || n_tok < 1 || n_tok > kWindowSegsMax || !rows || !a.o || !gates ||
         !dec_gdn_rec_supported(a.n_embd) || a.h_k <= 0 || a.h_v % a.h_k != 0 || a.nk != 0) {
         basalt::log::error("basalt", "dec_gdn_rec_seg_split: invalid arguments");
         std::exit(1);

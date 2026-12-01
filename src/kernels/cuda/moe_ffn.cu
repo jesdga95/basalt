@@ -273,7 +273,8 @@ __global__ void __launch_bounds__(256) router_kernel(const float* __restrict__ x
     }
     pdl_wait();
     pdl_launch_dependents();
-    for (int t = 0; t < T; ++t) {
+    // block row y takes tokens y, y + gridDim.y, ...: a token's sum is the same whatever the split
+    for (int t = blockIdx.y; t < T; t += gridDim.y) {
         float acc = 0.0f;
 #pragma unroll
         for (int i = 0; i < NC; ++i) {
@@ -326,7 +327,9 @@ void router(const float* x, const uint16_t* w, int T, int hidden, int rows, floa
         basalt::log::error("basalt", "moe router: hidden %d (the kernel is built for 2048)", hidden);
         std::abort();
     }
-    launch_pdl(router_kernel<8>, dim3((unsigned) ((rows + 7) / 8)), dim3(256), 0, (cudaStream_t) stream, x, w, T, rows, logits, ld);
+    // a window's tokens over block rows of about four each, so many rows do not walk one block's tokens in turn
+    launch_pdl(router_kernel<8>, dim3((unsigned) ((rows + 7) / 8), (unsigned) ((T + 3) / 4)), dim3(256), 0, (cudaStream_t) stream, x, w, T,
+               rows, logits, ld);
     check("moe router");
 }
 
