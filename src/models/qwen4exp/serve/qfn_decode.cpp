@@ -117,7 +117,7 @@ inline int QfnRequest::draft_window() {
 }
 
 inline void QfnRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match) {
-        if (runtime_.o.suffix_draft > 0 && !first_window && ppl == nullptr && !held.on) {
+        if (runtime_.o.suffix_draft > 0 && !first_window && (ppl == nullptr || req_ppl_force != 0) && !held.on) {
             const int k = runtime_.sfx->propose(runtime_.S - 1, sbuf.data());
             sfx_match = runtime_.sfx->last_match();
             if (k > 0 && sbuf[0] == drafts[0]) {
