@@ -3,7 +3,9 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <thread>
 
 namespace basalt::model {
 
@@ -32,6 +34,17 @@ inline std::atomic<int64_t>& beside_credit() {
 inline std::atomic<bool>& beside_waiting() {
     static std::atomic<bool> waiting{false};
     return waiting;
+}
+
+/// A slice of a chunk read beside decode windows: waits while a round's short work runs (beside_yield) or the step's credit
+/// holds less than `cost` prompt tokens (beside_waiting set meanwhile), then spends them.
+inline void beside_take(int64_t cost) {
+    while (beside_yield().load(std::memory_order_acquire) || beside_credit().load(std::memory_order_acquire) < cost) {
+        beside_waiting().store(true, std::memory_order_release);
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
+    }
+    beside_waiting().store(false, std::memory_order_release);
+    beside_credit().fetch_sub(cost, std::memory_order_acq_rel);
 }
 
 }  // namespace basalt::model
