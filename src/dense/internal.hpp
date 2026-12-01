@@ -101,7 +101,6 @@ struct WindowScratch {
 /// The rows' class picks the experts' arithmetic, never their count: a prompt chunk's rows always run as grouped FP4
 /// products, a decode window's always as W4A16 tensor-core products, so a row's bits do not depend on what shares its step.
 constexpr int kMoeTile = 4096;   // one prompt chunk: about 128 rows an expert, so the grouped products take a wide tile
-constexpr int kMoeGroupedRows = 32;          // a decode window's rows from which its experts run per expert (moe_ffn.hpp)
 constexpr int kTypeNvfp4Blocks = 40;          // ggml NVFP4: 64 values in 36 bytes (the routed experts' matrices)
 struct MoeScratch {
     float* gu = nullptr;         // [tile * used][2 ff]: the grouped products' FP16 SwiGLU rows (in expert order)
@@ -111,12 +110,9 @@ struct MoeScratch {
     float* gsh = nullptr;
     int32_t *tile_off = nullptr, *blk_off = nullptr;   // [experts + 1] each: the tiles and GEMM blocks by expert
     int32_t *bounds = nullptr, *tok = nullptr, *dst = nullptr, *exp = nullptr;   // the pairs by expert
-    int32_t* items = nullptr;    // a wide decode window's grouped work items (moe::group_pairs)
     float* logits = nullptr;     // [tile][experts + 1]: the router's outputs, then the shared expert's gate
-    int8_t* xq = nullptr;        // [tile][hidden]: the normed rows rounded to INT8 for the experts
-    float* xs = nullptr;         // [tile][hidden / 16]: their scales
     int32_t* idx = nullptr;      // [tile][used]
-    float *wgt = nullptr, *h = nullptr, *y = nullptr;   // [tile][used], [tile * used][ff], [tile * used][hidden]
+    float *wgt = nullptr, *y = nullptr;   // [tile][used], [tile * used][hidden]
     uint16_t *xh = nullptr, *h16 = nullptr;   // a decode window's tensor-core experts: [tile][hidden] f16 rows, [tile * used][ff] f16 h
     unsigned long long* ptr = nullptr;   // moe_plan's groups: [tile * used] blobs, start [tile * used + 2], n_groups [1]
     int32_t *start = nullptr, *n_groups = nullptr;
