@@ -1652,6 +1652,15 @@ class OutputParser(CodeTracker):
         the model writes about the tag and the real end is elsewhere. A quote that closes a sentence precedes the
         real end. None while the character after it has not arrived."""
         context = self.buf[:i] if i >= 2 else self.rtail + self.buf[:i]
+        # A tag inside a quoted string the thinking opened on its line, as in a quoted test string, can sit far from
+        # its opening quote. A backtick is no such sign: a real close often follows a stray one.
+        line = (self.line + self.buf[:i]).split("\n")[-1]
+        if line.strip(" \t") and not self.fence and any(line.count(q) % 2 == 1 for q in ('"', "'")):
+            after_here = self.buf[i + len(THINK_END):]
+            if not after_here or "\\n".startswith(after_here):
+                return None                      # the typed escape, or the character behind it, has not arrived
+            if after_here[0] in "\r\n" or after_here.startswith("\\n"):
+                return True
         before = context[-1:]
         if before not in ('"', "'", "`"):
             # a real end is followed by a line break, never by a typed escape
