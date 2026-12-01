@@ -1629,9 +1629,9 @@ bool ExpertTier::lend(uint64_t bytes) {
 // planned size again once it fits.
 bool ExpertTier::reclaim(std::string& err, bool restore_lent) {
     // A copies-only tier (homes_.main == 0) has no fixed homes that prompts must fit beside: prompts borrow/lend from
-    // this arena directly, so reclaiming down to free_floor_ keeps ~1 GiB/card of expert slots alive instead of
-    // stranding reserve_ (beside_homes) unused whenever KV growth trims a few slots below the initial plan.
-    const uint64_t reclaim_room = homes_.main > 0 ? reserve_ : 0;
+    // this arena directly, so reclaiming down to modules_ + free_floor_ keeps ~0.5-1 GiB/card of expert slots alive
+    // without starving CUDA graph capture or kernel module loading when vram-reserve-mib is 0.
+    const uint64_t reclaim_room = homes_.main > 0 ? reserve_ : (modules_ > 0 ? std::min(reserve_, modules_) : reserve_);
     if (partial_lend() && lent_per_layer_ == 0 && cache_.mapped_bytes() < cache_.full_bytes()) {   // a bounded lend: map the tail again
         uint64_t free_b = 0, total_b = 0;
         std::string why;
