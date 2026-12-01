@@ -68,6 +68,9 @@ using ConvCheckpoint = basalt::core::ConversationCheckpoint;
 uint64_t fnv1a(const void* data, size_t n, uint64_t h = 1469598103934665603ull);
 std::string stage_text();
 void stall_report(std::FILE* f, uint64_t layers_during);
+/// The last look every abrupt exit runs through core::last_look (protocol.cpp): the recorder's bounded dump, `why`
+/// naming it ("stall", "error").  Registered on the recorder; does nothing without one.
+void last_look_dump(const char* why);
 
 enum class Flow { proceed, next, quit, error };
 

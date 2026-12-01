@@ -65,38 +65,38 @@ void stall_report(std::FILE* f, uint64_t layers_during) {
     }
 }
 
-// the recorder's last look at a stalled engine, asked for before the watchdog stops it: the recorder's own
-// thread writes the file, so this works while the command thread is stuck.  Bounded: it must never keep the
-// engine from ending.  Nothing on stdout.
-void stall_dump() {
+// the recorder's last look at an engine that is ending (a stall the watchdog found, or any other abrupt exit):
+// the recorder's own thread writes the file, so this works while the command thread is stuck.  Bounded: it must
+// never keep the engine from ending.  Nothing on stdout.  `why` names the dump and the log line ("stall", "error").
+void last_look_dump(const char* why) {
     auto& rec = basalt::core::trace::Recorder::get();
     if (!rec.running()) return;   // no recorder running: nothing to ask for
     int slices = 100;   // 20 ms slices: the asking and the waiting together stay within 2 s
     uint64_t ticket = 0;
-    while (slices > 0 && (ticket = rec.request_dump("stall")) == 0) {   // refused while a dump is being written:
-        if (!rec.running()) break;                                      // ask again every 20 ms; a recorder that
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));     // ended is not asked for again
+    while (slices > 0 && (ticket = rec.request_dump(why)) == 0) {   // refused while a dump is being written:
+        if (!rec.running()) break;                                  // ask again every 20 ms; a recorder that
+        std::this_thread::sleep_for(std::chrono::milliseconds(20)); // ended is not asked for again
         --slices;
     }
     if (ticket == 0) {
-        basalt::log::error("basalt serve", "no stall dump: the recorder refused one");
+        basalt::log::error("basalt serve", "no %s dump: the recorder refused one", why);
         return;
     }
     std::string path, err;
     for (int i = 0; i < slices; ++i) {   // 20 ms polls, what is left of the 2 s
         const auto st = rec.take_result(ticket, path, err);
         if (st == basalt::core::trace::DumpState::done) {
-            if (err.empty()) basalt::log::error("basalt serve", "stall dump %s", path.c_str());
-            else basalt::log::error("basalt serve", "stall dump failed: %s", err.c_str());
+            if (err.empty()) basalt::log::error("basalt serve", "%s dump %s", why, path.c_str());
+            else basalt::log::error("basalt serve", "%s dump failed: %s", why, err.c_str());
             return;
         }
         if (st == basalt::core::trace::DumpState::gone) {
-            basalt::log::error("basalt serve", "no stall dump: its result is gone");
+            basalt::log::error("basalt serve", "no %s dump: its result is gone", why);
             return;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
-    basalt::log::error("basalt serve", "no stall dump: still being written after 2 s");
+    basalt::log::error("basalt serve", "no %s dump: still being written after 2 s", why);
 }
 
 void Runtime::report_conversations(long long restored, double restored_ms) {
@@ -446,9 +446,9 @@ int Runtime::announce() {
                                          "the engine so the server starts it again",
                                  limit, stage_text().c_str());
                     stall_report(basalt::log::stream(), p.ticks.load() - ticks_at);
-                    stall_dump();   // the recorder's last look, on its own thread, at most 2 s
-                    basalt::core::end_engine(basalt::core::kStallExit);   // no spin kernel outlives the process, and no
-                                                                          // fault report holds the process's memory
+                    basalt::core::end_engine(basalt::core::kStallExit);   // its last look first (last_look -> the
+                        // recorder's own thread, at most 2 s), then: no spin kernel outlives the process, and no
+                        // fault report holds the process's memory
                 }
             }).detach();
     }
