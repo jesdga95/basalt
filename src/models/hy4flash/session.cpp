@@ -3627,7 +3627,7 @@ private:
             }
         core::ExpertTier::Lookup& lk = pd.lk;
         if (!tier_->lookup(tl, uniq, nu, lk, err)) return false;
-        const int n_fetched = tier_->fetch(tl, lk);
+        const int n_fetched = tier_->fetch(tl, lk, use);
         // the second card's plan first: its share waits for it, and its rows are the last of the two cards' to land
         if (peer) {
             int32_t kind[kLookupK] = {};
@@ -3688,6 +3688,7 @@ private:
             tier_->await_fetch(st);
             put_words(&p2, ex_plan2_, (int) (sizeof(WindowPlan) / 4), st);
             launch(ex_plan2_, ng, ne);
+            tier_->release_fetch(st);
         }
         // the second card's fetched experts run once their copies land, long after these launches
         if (peer && !peer->run_fetched(err)) return false;
