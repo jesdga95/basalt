@@ -16,8 +16,10 @@ What the `qwen35moe` model computes in, where it rounds, and how far that is fro
 
 ## Where the experts round
 
-- **Decode windows, and prompts under 64 rows:** each token's normed row is rounded to INT8 with a scale per 16 values. Each
-  (token, expert) pair runs its gate/up and down products on INT8 dot products.
+- **Decode windows, and prompts under 64 rows:** each token's normed row is rounded to FP16. Each (token, expert) pair runs its
+  gate/up and down products on the FP16 tensor cores with FP32 accumulation: every NVFP4 weight decodes exactly to FP16 (code
+  times its UE4M3 scale), the SwiGLU output rounds to FP16 for the down product, and a sum is four FP32 chains over K in a
+  fixed order, so a pair's bits do not depend on how many pairs share the call.
 - **Prompt chunks of 64 rows or more:** the experts run on the FP4 block-scaled tensor cores, read in place from the blob.
   - A token's row is rounded to FP4 in two steps: the row, then the error that step leaves. Both terms share one FP32 scale for
     the token (E2M1 codes, UE4M3 scale per 16 values). That is about 8 bits, and the product runs over both terms.
@@ -33,12 +35,12 @@ What the `qwen35moe` model computes in, where it rounds, and how far that is fro
 Real experts from the first layer, random tokens routed as in a chunk, against a double-precision reference (dequantize the blob,
 add in double). Relative RMS of the routed output (`qwen35_moe_parity_test`):
 
-| Path | Against the double reference | Against the per-pair INT8 path |
+| Path | Against the double reference | Against the decode path |
 | --- | --- | --- |
-| Per-pair INT8 (decode) | 0.8% | |
-| FP4, two terms (prompt chunks) | 1.5% | 1.7% |
+| FP16 activations, tensor cores (decode) | 0.035% | |
+| FP4, two terms (prompt chunks) | 1.5% | 1.5% |
 
-The FP4 path is noisier per product than the INT8 path. The quality suite's conversations are read as prompts of 64 or more rows in a layer,
+The FP4 path is noisier per product than the decode path. The quality suite's conversations are read as prompts of 64 or more rows in a layer,
 so its scores include it.
 
 Rounding to one FP4 term instead of two is not used: it is no faster here and it loses quality.

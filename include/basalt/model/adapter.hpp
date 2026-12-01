@@ -147,6 +147,9 @@ struct PrefillRequest {
     bool more = false;                   ///< another part follows: the workspaces stay until end_prompt()
     PrefillYield* yield = nullptr;       ///< optional cooperative return, only when prefill_yieldable() is true
     int chunk_rows = 0;                  ///< the original chunk partition of a cooperatively resumed part
+    bool beside = false;                 ///< other sessions' decode windows run while this reads (read_beside): the read may
+                                         ///< leave them part of the card
+    bool between = false;                ///< other sessions' decode windows run between this read's chunks (on the same thread)
 };
 
 /// The merged tokens of an encoded picture or video group: `nx` across, `ny` down (0: placed as a sequence).
@@ -160,12 +163,23 @@ public:
     virtual ~ModelSession() = default;
     virtual Result decode_window(const DecodeRequest& r) = 0;
     virtual Result prefill_chunk(const PrefillRequest& r) = 0;
-    /// A synchronized text chunk after which other sessions can decode; 0 keeps the whole read exclusive.
+    /// The canonical prompt chunk: a batch admission reads its prompt in chunks that end at multiples of it (absolute
+    /// positions) or at the read's end, each on a worker thread beside the other sessions' decode windows, so the model's
+    /// prefill_chunk makes its card current itself and shares no scratch with decode windows; 0: reads stay exclusive.
     virtual int prefill_window_rows() const { return 0; }
+    /// The fewest rows of such a chunk that read beside the windows; a shorter chunk is read on the serving thread between
+    /// rounds (a model that reads it as decode windows on the windows' scratch).
+    virtual int prefill_beside_rows() const { return 1; }
     /// A text read can return at a committed boundary, keeping the session's KV, running state and draft context.
     virtual bool prefill_yieldable() const { return false; }
     /// The rows a decode_batch call holds in all; 0: this model's sessions do not batch their windows.
     virtual int batch_rows() const { return 0; }
+    /// The rows a round of `slots` running windows fills at most (up to batch_rows()): a model whose rows cost more than
+    /// drafts return when many slots run returns fewer (with one row a slot, no slot drafts).
+    virtual int round_rows(int slots) const {
+        (void) slots;
+        return batch_rows();
+    }
     /// The windows reqs[0..n) of the distinct sessions[0..n) (sessions of one model, this one among them) as one batch, the
     /// model's weights read once: each session ends as after its own decode_window(reqs[i]). The windows' rows total at most
     /// batch_rows().

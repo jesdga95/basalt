@@ -346,8 +346,16 @@ public:
         // rows, then the turn checkpoint at the prompt's last token when `pend_check`
         std::vector<int32_t> pend;
         bool pend_check = false;
+        // preempted: the KV pool ran short, so the slot's cells and running state went to RAM (`swap`, its `p` cells;
+        // `swap_state`, the state's head then its regions) and its pool pages back. It resumes, oldest first, once the pool
+        // backs it again.
+        bool swapped = false;
+        std::vector<basalt::core::ConversationKv> swap;
+        std::vector<uint8_t> swap_state;
     };
     std::vector<BSlot> bs{};
+    int last_round_rows = 0;   ///< the rows the last batch round ran (a prompt read beside takes the step budget's rest)
+    bool lone_round = false;   ///< the round runs one slot: its window and drafts as the solo loop takes them
     // ---- --batch: the slots' rounds (batch_round.cpp), the same for every model
     /// The session slot `b` decodes in.
     virtual basalt::model::ModelSession& slot_session(int b) = 0;

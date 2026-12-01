@@ -15,6 +15,7 @@
 #include "basalt/kernels/router.hpp"
 #include "basalt/kernels/row_norm.hpp"
 #include "basalt/log.hpp"
+#include "basalt/model/beside.hpp"
 #include "basalt/models/inkling2/kernels.hpp"
 #include "basalt/models/inkling2/prompt_kernels.hpp"
 #include "basalt/prefill/moe_fp4.hpp"
@@ -47,6 +48,7 @@ constexpr int kTypeMxfp8 = 46;
 constexpr int kOut = kHeads * kHeadDim;    // the attention output's width
 constexpr uint64_t kMmqSpare = 32ull << 20;   // MMQ's stream-k fixup pool
 constexpr int kRoutedRows = 1024;          // a chunk of at most this many rows stages only the RAM experts it routes to
+constexpr size_t kBesideSteps = 4;         // a chunk read beside decode windows takes the step budget every this many visits
 
 // One allocation carved into the chunk's buffers; with no base it only counts, so the sizing and the allocation agree.
 struct Carve {
@@ -410,6 +412,11 @@ public:
     model::Result read(const model::PrefillRequest& r, std::vector<int32_t>& hist, const std::vector<VisitCache>& caches,
                        DsparkHook& dspark, void* stream, const Prepare& prepare) override {
         bind(caches, dspark, stream);
+        beside_ = r.beside;
+        struct Alone {
+            bool& b;
+            ~Alone() { b = false; }
+        } alone{beside_};
         return run(r.tokens, nullptr, r.n_tokens, r.pos, r, hist, 0, prepare);
     }
 
@@ -611,6 +618,9 @@ private:
             if (gi > 0) cross(segs_[gi - 1].card, sg, rows);
             for (size_t si = sg.s0; si < sg.s1; ++si) {
                 const Step& s = walk_.steps[si];
+                if (beside_ && si % kBesideSteps == 0)   // a slice's share of the step budget (model/beside.hpp)
+                    model::beside_take(((int64_t) rows * std::min<int64_t>(kBesideSteps, (int64_t) walk_.steps.size() - (int64_t) si) +
+                                        (int64_t) walk_.steps.size() - 1) / (int64_t) walk_.steps.size());
                 if (const int k = ds_->slot_of_visit(s.visit); k >= 0) {   // the drafter's features: the visit's input rows
                     if (cur_ == 0) cudaMemcpyAsync(ds_->tap(k), buf(s.hid), (size_t) rows * E * 4, cudaMemcpyDeviceToDevice, strm());
                     else tap_across(k, buf(s.hid), rows);
@@ -804,7 +814,7 @@ private:
             if (!ahead_) {   // else the copy stream stages it (stage_ahead) and the first product waits (staged_ready)
                 const uint8_t* want = nullptr;
                 if (rows <= kRoutedRows && !(want = routed(pairs))) return false;
-                if (!m_.stage(l, want, strm(), !peer) ||
+                if (!m_.stage(l, want, strm(), !peer, !beside_) ||
                     !ok(cudaMemsetAsync(w.experts + (uint64_t) g_.n_expert * w.expert_stride, 0, kSlotGuard, strm())))
                     return false;   // the guard after the last slot: spill.hpp
             }
@@ -914,7 +924,7 @@ private:
         Lane& k = lane();
         const int l = g_.visits[(size_t) walk_.steps[(size_t) si].visit].layer;
         const LayerWeights& w = m_.layer(l);
-        return ok(cudaEventRecord(k.freed, k.stream)) && ok(cudaStreamWaitEvent(k.copy, k.freed, 0)) && m_.stage(l, nullptr, k.copy, !m_.peer_runs(l)) &&
+        return ok(cudaEventRecord(k.freed, k.stream)) && ok(cudaStreamWaitEvent(k.copy, k.freed, 0)) && m_.stage(l, nullptr, k.copy, !m_.peer_runs(l), !beside_) &&
                ok(cudaMemsetAsync(w.experts + (uint64_t) g_.n_expert * w.expert_stride, 0, kSlotGuard, k.copy)) &&
                ok(cudaEventRecord(k.staged, k.copy));
     }
@@ -1051,6 +1061,7 @@ private:
     InklingModel& m_;
     const Geometry& g_;
     int chunk_ = kPromptChunk;   // rows of one chunk forward
+    bool beside_ = false;        // the read runs beside decode windows: paced, its staging from RAM
     // the first card's arena when a long read may widen its chunk: the range, its two backings, the wide read's tap
     uint8_t* wide_va_ = nullptr;
     uint64_t narrow_bytes_ = 0, wide_bytes_ = 0;

@@ -6,6 +6,7 @@
 
 #include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/rope_scaling.hpp"
+#include "basalt/kernels/window_segs.hpp"
 
 #include <cstdint>
 
@@ -70,6 +71,20 @@ void attn_qk_prepare(const float* q_full, const float* k, const float* v, const 
                      float eps, const RopeSpec& rope, const int32_t* pos, int64_t T, int n_head, int n_kv,
                      float* q_out, uint16_t* k_cache, uint16_t* v_cache, int64_t cell0, void* stream, int hd = 256,
                      bool gated = true, int64_t cap = 0, const int32_t* cell0_dev = nullptr, KvInt8 q8 = {}, KvFar far_kv = {});
+/// attn_qk_prepare for a batch window's segments in one launch (gated, hd 256): rows row0[k] .. row0[k + 1] are segment k's,
+/// written to its caches (kc/vc or q8, far) from cell *cell0[k] on; the same bits as one call a segment.
+struct PrepSegs {
+    int n = 0;
+    int row0[kWindowSegsMax + 1] = {};
+    uint16_t* kc[kWindowSegsMax] = {};
+    uint16_t* vc[kWindowSegsMax] = {};
+    const int32_t* cell0[kWindowSegsMax] = {};
+    KvInt8 q8[kWindowSegsMax] = {};
+    KvFar far_kv[kWindowSegsMax] = {};
+};
+void attn_qk_prepare_segs(const float* q_full, const float* k, const float* v, const float* q_norm, const float* k_norm,
+                          float eps, const RopeSpec& rope, const int32_t* pos, int n_head, int n_kv, float* q_out,
+                          const PrepSegs& segs, void* stream);
 /// The prompt chunk's form: BF16 q_full (gated, hd 256), k and v; BF16 q_out; the cache at cells cell0 + t.
 void attn_qk_prepare_bf16(const uint16_t* q_full, const uint16_t* k, const uint16_t* v, const float* q_norm, const float* k_norm,
                           float eps, const RopeSpec& rope, const int32_t* pos, int64_t T, int n_head, int n_kv, uint16_t* q_out,
@@ -91,9 +106,10 @@ void attn_gate_bf16(const float* attn, const uint16_t* q_full, int64_t T, int n_
 
 /// A block drafter's two-tap grouped dynamic convolution along a block's rows (DFlash 2):
 /// out[t][c] = sum over o in {0, 1} of (base[o][c] + dyn[t][o * groups + c / group]) * x[t - o][c], x[-1] = 0.
-/// x, out [T][H]; base [2][H]; dyn rows `ld_dyn` floats apart.
+/// x, out [T][H]; base [2][H]; dyn rows `ld_dyn` floats apart. `segs`: the rows are several sequences' (x[-1] = 0 at each
+/// segment's first row), one launch.
 void dyn_conv2(const float* x, const float* dyn, int64_t ld_dyn, const float* base, float* out, int64_t T, int64_t H,
-               int group, void* stream);
+               int group, void* stream, const WindowSegs* segs = nullptr);
 /// How candidate_path picks: temperature <= 0 the best score; above 0 a draw from softmax(score / temperature) on
 /// Philox's draft stream at (seed, pos0 + position).  q_ids / q_p (optional, device [n][top]): the candidates and the
 /// distribution the pick came from (one-hot at the best for an argmax pick), what speculative sampling keeps drafts by.

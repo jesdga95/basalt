@@ -5,6 +5,7 @@
 #include "logprobs.hpp"
 #include "state.hpp"
 
+#include "basalt/model/batch_driver.hpp"
 #include "basalt/protocol.hpp"
 
 #include <iterator>
@@ -62,10 +63,11 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     w.T = std::max(1, std::min(own > 0 ? own : w.confident ? sl.n_dr + 1 : bpolicy->window(sl.dprob, sl.n_dr), most));
     w.from_sfx = false;
     w.match = 0;
-    if (sl.sfx && most >= 2) {   // a lookup proposal, as in the solo loop
+    if (sl.sfx && most >= 2) {   // a lookup proposal, as in the solo loop; a lone slot's long match may take the window from the drafts
         const int k = sl.sfx->propose(most - 1, sl.sbuf);
         w.match = sl.sfx->last_match();
-        if (k > 0 && (sl.n_dr == 0 || sl.sbuf[0] == sl.dr[0])) {
+        const bool allow_override = lone_round && w.match >= basalt::spec::SuffixDrafter::LONG_ORDER && (sl.n_dr == 0 || sl.dprob[0] < 0.85f);
+        if (k > 0 && (sl.n_dr == 0 || sl.sbuf[0] == sl.dr[0] || allow_override)) {
             const basalt::spec::DraftPolicy::Pick pk = own > 0 ? bpolicy->choose(w.T, k, w.match)
                                                            : bpolicy->choose_window(sl.dprob, std::min(sl.n_dr, most - 1), k, w.match);
             if (pk.lookup) {
@@ -231,6 +233,13 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
     w.line = line;
     w.fin = fin;
     w.want = fin == nullptr && s.max_window() > 1 ? drafts_ahead(T, s.max_window()) : 0;
+    // a lone slot as the solo loop: no drafter pass when prompt lookup already holds a long, reliable match at the new tail
+    if (w.want > 0 && sl.sfx && lone_round) {
+        const int k = sl.sfx->propose(s.max_window() - 1, sl.sbuf);
+        const int m = sl.sfx->last_match();
+        if (m >= 2 * basalt::spec::SuffixDrafter::LONG_ORDER && k >= basalt::spec::SuffixDrafter::LONG_ORDER && bpolicy->lookup_rate(m) >= 0.90)
+            w.want = 0;
+    }
     w.drafting = false;
     return true;
 }
@@ -257,6 +266,20 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
             std::printf("ERR %s\n", r.message.c_str());
             return false;
         }
+        // a lone slot as the solo loop: confident drafts that re-enter text the conversation holds go on from it (prompt lookup)
+        if (lone_round && sl.sfx && sl.n_dr >= 4 && sl.n_dr < max_n) {
+            double joint = 1.0;
+            for (int i = 0; i < sl.n_dr; ++i) joint *= (double) sl.dprob[i];
+            if (joint >= 0.60) {
+                int tail_match = 0;
+                const int ext = sl.sfx->propose_after(sl.dr, (size_t) sl.n_dr, max_n - sl.n_dr, sl.dr + sl.n_dr, &tail_match);
+                if (ext > 0 && tail_match >= 6) {
+                    const float q = (float) bpolicy->lookup_rate(tail_match);
+                    for (int j = 0; j < ext; ++j) sl.dprob[sl.n_dr + j] = q;
+                    sl.n_dr += ext;
+                }
+            }
+        }
         if (w.solo) {
             const double ms = s.window_cold() ? 0.0 : std::chrono::duration<double, std::milli>(Clock::now() - w.round0).count();
             if (w.from_sfx) bpolicy->observe(true, T, a, w.match, ms);
@@ -277,6 +300,7 @@ void Runtime::end_slot(int b, const char* fin) {
                 (long long) sl.drafts_accepted, (long long) sl.drafts_offered, (long long) sl.windows);
     sl.active = false;
     sl.cached = o.prompt_cache > 0;
+    if (!sl.cached) slot_session(b).kv_trim(0);   // nothing keeps the conversation: its cells go back to the KV pool
     sl.idle_busy = busy_now();
     sl.guard.reset();
 }
@@ -684,11 +708,12 @@ bool Runtime::batch_round() {
         }
     }
     if (act.empty()) return true;
+    lone_round = act.size() == 1;
     const auto all_act_pipe_ok = [&] {
         return std::all_of(act.begin(), act.end(), [&](int b) { return slot_session(b).split_pipeline_capable(); });
     };
-    const int cap = slot_session(act[0]).batch_rows();
-    if (cap <= 0) {
+    const int batch_cap = slot_session(act[0]).batch_rows();
+    if (batch_cap <= 0) {
         if (act.size() >= 2 && !any_reading && all_act_pipe_ok()) {
             if (!split_pipe_) split_pipe_.reset(new SplitPipe());
             std::vector<int> sa{act[0]}, sb{act[1]};
@@ -728,6 +753,9 @@ bool Runtime::batch_round() {
         return true;
     }
     const int n_act = (int) act.size();
+    // `cap`: the drafts' rows (round_rows); the groups take up to batch_cap rows, so a slot reading its prompt's forced rows
+    // is not held to a draft share
+    const int cap = std::min(batch_cap, slot_session(act[0]).round_rows(n_act));
     std::vector<SlotWin> wins;
     std::vector<int> rows;
     int spec_cap = 0, per_slot_cap = 0;
@@ -736,7 +764,7 @@ bool Runtime::batch_round() {
 
     // Prime the 2-card split pipeline when >= 2 decoding slots can split into two balanced microbatches.
     if (n_act >= 2 && !any_reading && all_act_pipe_ok()) {
-        const std::vector<std::vector<size_t>> pgroups = split_pipeline_groups(rows, cap);
+        const std::vector<std::vector<size_t>> pgroups = split_pipeline_groups(rows, batch_cap);
         if (pgroups.size() == 2) {
             if (!split_pipe_) split_pipe_.reset(new SplitPipe());
             auto job_a = make_job(act, wins, pgroups[0], spec_cap, per_slot_cap, n_act, confident);
@@ -765,7 +793,9 @@ bool Runtime::batch_round() {
         }
     }
 
-    const std::vector<std::vector<size_t>> groups = batch_groups(rows, cap);
+    const std::vector<std::vector<size_t>> groups = batch_groups(rows, batch_cap);
+    last_round_rows = 0;
+    for (const int r : rows) last_round_rows += r;
     for (const std::vector<size_t>& group : groups) {
         const Clock::time_point t0 = Clock::now();
         stats_lookups_begin();
@@ -791,8 +821,10 @@ bool Runtime::batch_round() {
             if (!slot_window_accept(act[i], wins[i])) return false;
             kept.push_back(wins[i].kept);
             // bound drafted tokens to what a slot's share of the batch window can verify next round; a confident round's
-            // slots draft the most the rule may take
-            if (confident && wins[i].want > 0) wins[i].want = kSpecMax;
+            // slots draft the most the rule may take, or, when every slot's least drafts pass the cap, the even share
+            // batch_confident_shares leaves each
+            if (confident && wins[i].want > 0)
+                wins[i].want = n_act * (kSpecMin + 1) > cap ? std::max(0, (cap + n_act - 1) / n_act - 1) : kSpecMax;
             else wins[i].want = std::min(wins[i].want, std::min(per_slot_cap - 1, std::max(0, (spec_cap + n_act - 1) / n_act - 1)));
             if (wins[i].want > 0) {
                 const BSlot& sl = bs[(size_t) act[i]];
@@ -803,6 +835,11 @@ bool Runtime::batch_round() {
             }
         }
         if (const basalt::model::Result r = ss[0]->decode_kept(ss.data(), kept.data(), (int) ss.size()); !r.ok()) return failed(r.message);
+        // the drafts and their reads are many short launches: a prompt chunk reading beside holds its next layers meanwhile
+        basalt::model::beside_yield().store(true, std::memory_order_release);
+        struct Resume {
+            ~Resume() { basalt::model::beside_yield().store(false, std::memory_order_release); }
+        } resume;
         if (!ds.empty()) {
             const basalt::model::Result r = ds[0]->draft_batch(ds.data(), anchors.data(), dpos.data(), dn.data(), (int) ds.size());
             if (!r.ok() && r.status != basalt::model::Status::NotImplemented) return failed(r.message);
@@ -811,6 +848,7 @@ bool Runtime::batch_round() {
         stats_lookups_end();
         for (const size_t i : group)
             if (!slot_window_end(act[i], wins[i])) return false;
+        basalt::model::beside_yield().store(false, std::memory_order_release);
     }
     return true;
 }

@@ -470,6 +470,7 @@ int run_session_model(basalt::program::CommonOptions& o, const basalt::model::Mo
         std::vector<int64_t> stop;
         if (o.stop_eos) stop = o.eos_ids;
         if (started.model->context() != 0) o.max_context = started.model->context();
+        if (o.batch > 0) o.batch = (int) started.sessions.size();   // a model may make fewer slots than asked (the memory left)
         if (o.serve) return basalt::program::serve::run_session(o, model_file, *adapter, started);
         if (o.diag_batch_check) {   // every session's windows alone against the same windows batched, bitwise
             if (o.tokens.empty()) return fatal_start_error("empty prompt: supply --tokens or --tokens-file");
@@ -482,7 +483,16 @@ int run_session_model(basalt::program::CommonOptions& o, const basalt::model::Mo
             std::printf("%s", bc.report.c_str());
             if (!r.ok()) return fatal_start_error(r.message);
             std::printf("batch check: %d windows compared, %d differ: %s\n", bc.compared, bc.differ, bc.differ ? "FAILED" : "PASSED");
-            return bc.differ ? 1 : 0;
+            if (bc.differ) return 1;
+            // a prompt read beside decode windows: neither changes the other's bits (a model whose grid chunks read between the
+            // rounds, not beside them, has no such step)
+            if (ss.size() < 3 || ss[0]->prefill_window_rows() <= 0 || ss[0]->prefill_beside_rows() > ss[0]->prefill_window_rows()) return 0;
+            basalt::model::BatchCheck mc;
+            const basalt::model::Result mr = basalt::model::check_mixed(ss.data(), (int) ss.size(), prompt, started.model->desc().n_vocab, mc);
+            std::printf("%s", mc.report.c_str());
+            if (!mr.ok()) return fatal_start_error(mr.message);
+            std::printf("mixed-step check: %d windows compared, %d differ: %s\n", mc.compared, mc.differ, mc.differ ? "FAILED" : "PASSED");
+            return mc.differ ? 1 : 0;
         }
         if (o.diag_gpu_same) return fatal_start_error("--diag-gpu-same: this model does not run a layer split with both stages on one GPU");
         if (o.diag_gpu_check) {   // the prompt and its greedy steps recorded, and compared with a reference run's trace

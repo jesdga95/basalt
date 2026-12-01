@@ -1,6 +1,8 @@
 // src/models/gemma4/prompt.cpp - the prompt path of a Gemma 4 session (prompt.hpp).
 #include "models/gemma4/prompt.hpp"
 
+#include "basalt/model/beside.hpp"
+
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
@@ -84,9 +86,10 @@ uint64_t PromptPath::bytes(const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, 
 
 PromptPath::~PromptPath() {
     end();
-    for (cudaEvent_t e : {copied_[0], copied_[1], done_[0], done_[1]})
+    for (cudaEvent_t e : {copied_[0], copied_[1], done_[0], done_[1], pace_[0], pace_[1]})
         if (e) cudaEventDestroy(e);
     if (copy_) cudaStreamDestroy(copy_);
+    if (beside_) cudaStreamDestroy(beside_);
     if (staged_) cudaEventDestroy(staged_);
     if (io_h_) cudaFreeHost(io_h_);
     if (base_) cudaFree(base_);
@@ -100,9 +103,18 @@ bool PromptPath::init(const Gemma4Model& m, std::string& err) {
         cudaEventCreateWithFlags(&copied_[0], cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&copied_[1], cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&done_[0], cudaEventDisableTiming) != cudaSuccess ||
-        cudaEventCreateWithFlags(&done_[1], cudaEventDisableTiming) != cudaSuccess) {
+        cudaEventCreateWithFlags(&done_[1], cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreateWithFlags(&pace_[0], cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreateWithFlags(&pace_[1], cudaEventDisableTiming) != cudaSuccess) {
         cudaGetLastError();
         err = "out of memory for the prompt path\x27s staging";
+        return false;
+    }
+    int lo = 0, hi = 0;
+    cudaDeviceGetStreamPriorityRange(&lo, &hi);
+    if (cudaStreamCreateWithPriority(&beside_, cudaStreamNonBlocking, hi) != cudaSuccess) {
+        cudaGetLastError();
+        err = "cannot create the prompt path\x27s stream";
         return false;
     }
     return unpark(err);
@@ -221,11 +233,11 @@ void PromptPath::stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream
     cudaEventRecord(staged_, st);
 }
 
-void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st) {
+void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, bool paced) {
     const Geometry& g = m_->geo();
     stage(tokens, rows, pos0, st);
     embed_rows(m_->embedding(), io_, rows, g.n_embd, g.embed_scale, x_, st);
-    layers(rows, pos0, false, caches, st);
+    layers(rows, pos0, false, caches, st, paced);
 }
 
 void PromptPath::picture(const float* emb, int rows, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st) {
@@ -234,7 +246,7 @@ void PromptPath::picture(const float* emb, int rows, int64_t pos0, const std::ve
     layers(rows, pos0, true, caches, st);
 }
 
-void PromptPath::layers(int rows, int64_t pos0, bool span, const std::vector<SegKv>& caches, cudaStream_t st) {
+void PromptPath::layers(int rows, int64_t pos0, bool span, const std::vector<SegKv>& caches, cudaStream_t st, bool paced) {
     const Gemma4Model& m = *m_;
     const Geometry& g = m.geo();
     const int E = g.n_embd;
@@ -243,7 +255,13 @@ void PromptPath::layers(int rows, int64_t pos0, bool span, const std::vector<Seg
     const int32_t* pos = io_ + kChunk;
     if (staging_)
         for (int l = 0; l < std::min(2, g.n_layers); ++l) issue(l);
+    constexpr int kSlice = 4;   // layers a paced slice launches
     for (int l = 0; l < g.n_layers; ++l) {
+        if (paced && l % kSlice == 0) {   // the slice's share of the step budget: its rows times its part of the layers
+            const int i = l / kSlice;
+            if (i >= 2) cudaEventSynchronize(pace_[i % 2]);   // the slice before the last has run
+            model::beside_take(((int64_t) rows * std::min(kSlice, g.n_layers - l) + g.n_layers - 1) / g.n_layers);
+        }
         const LayerWeights& w = m.layer(l);
         const LayerShape& s = w.sh;
         const int64_t qd = (int64_t) s.n_head * s.hd, kd = (int64_t) s.n_kv * s.hd;
@@ -264,7 +282,7 @@ void PromptPath::layers(int rows, int64_t pos0, bool span, const std::vector<Seg
         if (s.one) {   // its keys rotated once into fp16, read in place with the values
             const bool f8 = m.kv_type() == KvType::F8;
             derive_keys(a.kv, w.k_norm, w.rope, s, m.kv_type(), pos0 + rows, k16_, f8 ? v16_ : nullptr, st);
-            a.kv = {k16_, f8 ? v16_ : a.kv.k, a.kv.cap};
+            a.kv = {k16_, f8 ? v16_ : a.kv.k, a.kv.cap, 0, f8 ? 0 : a.kv.cs};
             a.sh.one = false;
             a.kv_type = KvType::F16;
         }
@@ -338,6 +356,7 @@ void PromptPath::layers(int rows, int64_t pos0, bool span, const std::vector<Seg
             fe.experts = ex_, fe.weights = rw_, fe.k = k, fe.n1 = w.post_ffw1, fe.n2 = w.post_ffw2;
         }
         ffn_end(fe, rows, E, st);
+        if (paced && (l % kSlice == kSlice - 1 || l + 1 == g.n_layers)) cudaEventRecord(pace_[(l / kSlice) % 2], st);
     }
 }
 

@@ -11,10 +11,12 @@
 #include "basalt/log.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/batch_window.hpp"
+#include "basalt/model/beside.hpp"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -23,6 +25,13 @@
 namespace basalt::model {
 
 class BatchSession;
+
+/// Set while a prompt chunk reads beside the batch windows (on another thread): a window of a composition with no graph yet
+/// runs as launched and is not captured, since building a graph waits for the work already on the card.
+inline std::atomic<bool>& batch_capture_held() {
+    static std::atomic<bool> held{false};
+    return held;
+}
 
 /// A batch window in flight: its segments, its sessions (the leader, whose scratch and stream it runs on, first), their
 /// requests and each one's head rows (the last `head[i]` rows of segment i take the head: every row for row_tokens, the
@@ -109,7 +118,7 @@ public:
         } else if (uint8_t* seen = sh.seen.find(key); seen == nullptr) {
             sh.seen.insert(std::move(key), uint8_t(BatchShared::kSeenOnce));
             if (!batch_forward(v, err)) return {Status::Error, who + ": " + err};
-        } else if (*seen == BatchShared::kGraphless) {
+        } else if (*seen == BatchShared::kGraphless || batch_capture_held().load(std::memory_order_relaxed)) {
             if (!batch_forward(v, err)) return {Status::Error, who + ": " + err};
         } else {
             // a composition's first window runs as launched, then is captured for the next ones: the graph is built while
