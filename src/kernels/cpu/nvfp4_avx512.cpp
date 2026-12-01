@@ -88,8 +88,8 @@ inline void rows_dot(const block_nvfp4* const* w, int nb, const block_q8_0* cons
         for (int t = 0; t < NT; ++t) acc[k][t] = _mm512_setzero_ps();
     const __m512i zero = _mm512_setzero_si512();
     for (int ib = 0; ib < nb; ++ib) {
-        // the sign mask is taken from the weights where it is used: a 64-bit mask kept across the tokens' loop can be
-        // spilled as 32 bits
+        // the sign mask is taken from the weights where it is used: one mask per row kept live across the tokens' loop
+        // is not kept apart from the other rows' by every compiler
         __m512i sw[R], aw[R];
         __m512 ws[R];
         for (int k = 0; k < R; ++k) decode(w[k] + ib, sw[k], aw[k], ws[k]);
