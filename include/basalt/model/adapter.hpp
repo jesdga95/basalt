@@ -173,6 +173,12 @@ public:
     virtual bool prefill_yieldable() const { return false; }
     /// The rows a decode_batch call holds in all; 0: this model's sessions do not batch their windows.
     virtual int batch_rows() const { return 0; }
+    /// The rows a round of `slots` running windows fills at most (up to batch_rows()): a model whose rows cost more than
+    /// drafts return when many slots run returns fewer (with one row a slot, no slot drafts).
+    virtual int round_rows(int slots) const {
+        (void) slots;
+        return batch_rows();
+    }
     /// The windows reqs[0..n) of the distinct sessions[0..n) (sessions of one model, this one among them) as one batch, the
     /// model's weights read once: each session ends as after its own decode_window(reqs[i]). The windows' rows total at most
     /// batch_rows().

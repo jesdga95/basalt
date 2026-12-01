@@ -305,8 +305,8 @@ bool Runtime::batch_round() {
         std::printf("ERR %s\n", m.c_str());
         return false;
     };
-    const int cap = slot_session(act[0]).batch_rows();
-    if (cap <= 0) {
+    const int batch_cap = slot_session(act[0]).batch_rows();
+    if (batch_cap <= 0) {
         SlotWin w;
         for (const int b : act) {
             w.round0 = Clock::now();
@@ -324,6 +324,9 @@ bool Runtime::batch_round() {
     constexpr int kShortSpecCap = 16;
     constexpr int kLongSpecCap = 96;
     const int n_act = (int) act.size();
+    // `cap`: the drafts' rows (round_rows); the groups take up to batch_cap rows, so a slot reading its prompt's forced rows
+    // is not held to a draft share
+    const int cap = std::min(batch_cap, slot_session(act[0]).round_rows(n_act));
     const int slot_cap_by_n = n_act >= 24 ? 2 : n_act >= 6 ? 3 : n_act >= 2 ? 5 : cap;
     int spec_cap = cap, per_slot_cap = std::min(cap, slot_cap_by_n);
     std::vector<SlotWin> wins(act.size());
@@ -363,7 +366,7 @@ bool Runtime::batch_round() {
             rows[(size_t) i] = wins[(size_t) i].T;
         }
     }
-    const std::vector<std::vector<size_t>> groups = batch_groups(rows, cap);
+    const std::vector<std::vector<size_t>> groups = batch_groups(rows, batch_cap);
     last_round_rows = 0;
     for (const int r : rows) last_round_rows += r;
     for (const std::vector<size_t>& group : groups) {
@@ -394,7 +397,7 @@ bool Runtime::batch_round() {
             // slots draft the most the rule may take, or, when every slot's least drafts pass the cap, the even share
             // batch_confident_shares leaves each
             if (confident && wins[i].want > 0)
-                wins[i].want = n_act * (kSpecMin + 1) > cap ? std::max(1, (cap + n_act - 1) / n_act - 1) : kSpecMax;
+                wins[i].want = n_act * (kSpecMin + 1) > cap ? std::max(0, (cap + n_act - 1) / n_act - 1) : kSpecMax;
             else wins[i].want = std::min(wins[i].want, std::min(per_slot_cap - 1, std::max(0, (spec_cap + n_act - 1) / n_act - 1)));
             if (wins[i].want > 0) {
                 const BSlot& sl = bs[(size_t) act[i]];

@@ -517,6 +517,9 @@ public:
     }
 
     int batch_rows() const override { return kBatch; }
+    // the dense stack's products are compute-bound past a few rows: from kOneRowSlots slots a round takes one row a slot
+    // (no drafts, and a one-row window writes its state in place, so no state commit either)
+    int round_rows(int slots) const override { return g_.moe_experts == 0 && slots >= kOneRowSlots ? slots : kBatch; }
 
 protected:
     // ---- several sessions' windows as one batch, on model/batch_driver.hpp: each session is settled (its commit on its side
@@ -1227,6 +1230,7 @@ private:
     };
 
     static constexpr int kHistoryCap = 4096;
+    static constexpr int kOneRowSlots = 16;
     Model& m_;
     const Geometry& g_;
     SessionState st_;
