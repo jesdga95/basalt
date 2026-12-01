@@ -69,7 +69,7 @@ uint64_t want_bytes(uint64_t per_cell, uint64_t fixed, int64_t positions, uint64
 }
 }  // namespace
 
-bool PooledKv::back(int64_t positions, SharedKvPool& shared, void* stream, bool& refused, std::string& err) {
+bool PooledKv::back(int64_t positions, SharedKvPool& shared, void* stream, bool& refused, std::string& err, uint64_t keep_free) {
     refused = false;
     if (arrays_.empty() || positions <= backed_) return true;
     const std::lock_guard<std::mutex> lk(shared.mu);
@@ -86,7 +86,7 @@ bool PooledKv::back(int64_t positions, SharedKvPool& shared, void* stream, bool&
     bool ok = true;
     for (size_t i = 0; i < arrays_.size() && ok; ++i) {
         const uint64_t before = arrays_[i]->backed();
-        ok = arrays_[i]->ensure(want_bytes(cell_[i], fixed_[i], positions, arrays_[i]->capacity()), 0, err, stream);
+        ok = arrays_[i]->ensure(want_bytes(cell_[i], fixed_[i], positions, arrays_[i]->capacity()), keep_free, err, stream);
         got += arrays_[i]->backed() - before;
     }
     if (got + extra < grow) shared.pool.give(grow - got - extra);

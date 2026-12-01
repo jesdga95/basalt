@@ -43,9 +43,9 @@ public:
     /// A region of `bytes` (a session's recurrent state and window buffers) backed whole while any position is: by the
     /// first back(), given back by trim(0). Its fixed address (null with `err`).
     void* add_fixed(uint64_t bytes, std::string& err);
-    /// The first `positions` positions of every cache backed from `shared` (new pages zeroed on `stream`). False with nothing
-    /// counted when the pool is short (`refused`) or a map failed (`err`).
-    bool back(int64_t positions, SharedKvPool& shared, void* stream, bool& refused, std::string& err);
+    /// The first `positions` positions of every cache backed from `shared` (new pages zeroed on `stream`), each map leaving
+    /// `keep_free` device bytes free. False with nothing counted when the pool is short (`refused`) or a map failed (`err`).
+    bool back(int64_t positions, SharedKvPool& shared, void* stream, bool& refused, std::string& err, uint64_t keep_free = 0);
     /// Every cache past `positions` given back to `shared` (the device is synchronised first: ElasticArray::trim).
     void trim(int64_t positions, SharedKvPool& shared);
     bool empty() const { return arrays_.empty(); }
