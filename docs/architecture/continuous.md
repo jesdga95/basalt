@@ -33,6 +33,21 @@ one. It builds on [batched decoding](batching.md): the rounds, the driver and th
 - **Counts.** After each round the engine says `INFO running=N preempted=N preemptions=N preempted_slots=...`; the server
   shows running, queued and preempted in `/v1/status` and marks a preempted slot in `/slots`.
 
+## Where it differs from vLLM
+
+The scheduler follows vLLM's v1 scheduler (FCFS, whole-prompt admission, a 2048-token step with running requests first,
+newest-first preemption with preempted requests resuming before new ones) with three exceptions:
+
+- **Bitwise batch invariance.** A request's tokens are the same alone, batched, drafted or not: row classes (below), the
+  canonical prompt grid and row-invariant kernels. vLLM's batch-shape-dependent kernels give no such guarantee.
+- **Single-stream full context.** The pool always holds one conversation of `--max-context`; slots are only made beside it,
+  and their memory gives way to a request the pool cannot otherwise hold (preemption), never the reverse.
+- **Skip-ahead.** A long prompt read gives way at its next chunk boundary to a much shorter waiting request (`BYIELD`), so a
+  client's next short turn does not wait for another client's whole read; vLLM's running partial prefill takes the whole
+  leftover budget. The server and the shared engine do it for every model alike.
+
+Swap preemption stands in for vLLM's recompute: the tokens are the same and nothing is read again.
+
 ## Row classes
 
 A step holds two classes of rows, and each class keeps one arithmetic whatever the rows beside it:
@@ -60,7 +75,8 @@ while a round's drafts run (`beside_yield`), so short launches never queue behin
 waits in the engine's queue behind the read (the next request's command is taken once the read is done either way). A model
 spends the budget between slices of its layers with `model::beside_take`; Gemma 4's short pieces beside windows run on a
 side scratch of their own. A model that cannot read
-beside windows returns 0 from `prefill_window_rows`: its reads stay exclusive.
+beside windows returns 0 from `prefill_window_rows`: with `prefill_interleave_rows` its reading thread runs the slots'
+windows between synchronized chunks, else its reads stay exclusive.
 
 ## The hooks a model provides
 
