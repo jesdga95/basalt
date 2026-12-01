@@ -486,4 +486,28 @@ int main() {
         }
     }
     std::printf("conversation_cache_test: %d checks passed\n", checks);
+    {
+        // RAM-pressure shedding: the container has budget room, the caller's
+        // physical check does not pass until two parks are gone.
+        const size_t one = 1u << 20;
+        ConversationCache cache(one * 8, 4);
+        auto padded = [](std::initializer_list<int32_t> ids) {
+            SavedConversation s;
+            s.live.ids = ids;
+            s.live.state_a.resize(one, 3);
+            s.cvec = true;
+            return s;
+        };
+        check(cache.put(padded({1, 2, 3})), "RAM-shed: park A");
+        check(cache.put(padded({4, 5, 6})), "RAM-shed: park B");
+        check(cache.put(padded({7, 8, 9})), "RAM-shed: park C");
+        cache.put_slot(padded({10, 11}), 4);            // an idle slot's park
+        const size_t slot_pinned = cache.slot_size();
+        size_t calls = 0;
+        const size_t shed = cache.evict_until_fits([&] { ++calls; return calls >= 3; });
+        check(shed == 2, "RAM-shed: two oldest parks shed before the caller passes");
+        check(cache.evictions() == 2, "RAM-shed: the sheds count as evictions");
+        check(cache.slot_size() == slot_pinned, "RAM-shed: idle-slot parks are never shed here");
+        check(cache.size() == 2, "RAM-shed: newest park and the slot survive");
+    }
 }

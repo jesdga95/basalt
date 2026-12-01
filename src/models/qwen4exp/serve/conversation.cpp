@@ -161,6 +161,18 @@ bool QfnRuntime::park_current(size_t held, int64_t kept) {
         const size_t retained = reuse.bytes() + stage_retained;
         const size_t additional = estimate > retained ? estimate - retained : 0;
         if (!capture_admit(additional, floor)) {
+            // A refusal by RAM must be able to shed parks the way a refusal
+            // by the container budget does in make_room(): the loop rechecks
+            // physical RAM after each eviction (pages handed back first).
+            const size_t shed = conversations->evict_until_fits([&] {
+                basalt::platform::release_free_heap();
+                return capture_admit(additional, floor);
+            });
+            if (shed)
+                basalt::log::info("basalt serve", "conversation cache: RAM admission short, shed %zu parked conversation%s and retried (need %zu MiB plus %lld MiB floor)",
+                             shed, shed == 1 ? "" : "s", additional >> 20, (long long) o.conversation_cache_min_free_mib);
+        }
+        if (!capture_admit(additional, floor)) {
             basalt::log::info("basalt serve", "conversation cache: skip parking (physical RAM admission; need %zu MiB plus %lld MiB floor, or telemetry unavailable, or RAM below the guard)",
                          additional >> 20, (long long) o.conversation_cache_min_free_mib);
             return true;
