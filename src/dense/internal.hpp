@@ -99,7 +99,7 @@ struct WindowScratch {
 
 /// A routed-expert layer's scratch for up to kMoeTile rows at a time (a prompt chunk's) or kBatch rows (a decode window's).
 /// The rows' class picks the experts' arithmetic, never their count: a prompt chunk's rows always run as grouped FP4
-/// products, a decode window's always as per-pair INT8 products, so a row's bits do not depend on what shares its step.
+/// products, a decode window's always as W4A16 tensor-core products, so a row's bits do not depend on what shares its step.
 constexpr int kMoeTile = 4096;   // one prompt chunk: about 128 rows an expert, so the grouped products take a wide tile
 constexpr int kMoeGroupedRows = 32;          // a decode window's rows from which its experts run per expert (moe_ffn.hpp)
 constexpr int kTypeNvfp4Blocks = 40;          // ggml NVFP4: 64 values in 36 bytes (the routed experts' matrices)
@@ -117,6 +117,9 @@ struct MoeScratch {
     float* xs = nullptr;         // [tile][hidden / 16]: their scales
     int32_t* idx = nullptr;      // [tile][used]
     float *wgt = nullptr, *h = nullptr, *y = nullptr;   // [tile][used], [tile * used][ff], [tile * used][hidden]
+    uint16_t *xh = nullptr, *h16 = nullptr;   // a decode window's tensor-core experts: [tile][hidden] f16 rows, [tile * used][ff] f16 h
+    unsigned long long* ptr = nullptr;   // moe_plan's groups: [tile * used] blobs, start [tile * used + 2], n_groups [1]
+    int32_t *start = nullptr, *n_groups = nullptr;
 };
 
 /// The prompt chunk's scratch (kChunk rows), its mixer and FFN buffers sharing memory.

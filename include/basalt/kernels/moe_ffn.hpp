@@ -61,6 +61,22 @@ void gate_up_grouped(const Experts& e, const int8_t* xq, const float* xs, const 
 void down_grouped(const Experts& e, const float* h, const int32_t* bounds, const int32_t* pair, const int32_t* items, int T,
                   int n_used, float* y, void* stream);
 
+/// A decode window's experts on tensor cores (W4A16, FP32 accumulation; kernels/cuda/expert_tile.cuh), hidden 2048 and width
+/// 512: the normed rows as f16 at xt::xh_pos (expert_rows), moe_plan's groups (expert_plan.hpp; blobs: each expert's
+/// address), then h [entry][ff] (f16, at xh_pos) and y [pair][hidden] (FP32, the pair p = t * n_used + k). A pair's sums
+/// are the same at any pair count, tile shape or company.
+struct TilePlan {
+    const unsigned long long* ptr = nullptr;
+    const int32_t* start = nullptr;
+    const int32_t* n_groups = nullptr;
+    const int32_t* dst = nullptr;
+    const int32_t* tok = nullptr;
+    int pairs = 0;
+};
+void expert_rows(const float* x, int rows, int cols, uint16_t* xh, void* stream);
+void gate_up_tile(const Experts& e, const TilePlan& p, const uint16_t* xh, uint16_t* h, void* stream);
+void down_tile(const Experts& e, const TilePlan& p, const uint16_t* h, float* y, void* stream);
+
 /// resid[t][c] (BF16) = resid[t][c] + sum_k wgt[t][k] y[t * n_used + k][c] + sigmoid(sgate[t * ld]) shared[t][c], in fp32,
 /// rounded once.
 void combine(uint16_t* resid, const float* y, const float* wgt, const float* sgate, int ld, const float* shared, int T, int n_used,

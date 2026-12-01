@@ -31,7 +31,7 @@ A step holds two classes of rows, and each class keeps one arithmetic whatever t
   recurrences.
 
 A kernel never picks its arithmetic by row count when that would change a row's bits: the dense stack's routed experts run
-grouped FP4 products for prompt rows and per-pair INT8 products for decode rows at any count.
+grouped FP4 products for prompt rows and W4A16 tensor-core products for decode rows at any count.
 
 ## Reading beside decode windows
 

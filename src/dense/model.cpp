@@ -444,6 +444,29 @@ void Model::vision_detach() {
 // models read the weights as they are.
 namespace {
 bool decode_planes(Model& m, std::string& err) {
+    if (m.g.moe_experts > 0) {   // each routed-expert layer's blob addresses, for the decode windows' expert plans
+        const size_t E = (size_t) m.g.moe_experts, blob = kernels::moe::blob_bytes(m.g.n_embd, m.g.moe_ff);
+        auto table = [&](Layer& L) {
+            if (!L.experts) return true;
+            std::vector<unsigned long long> t(E);
+            for (size_t e = 0; e < E; ++e) t[e] = (unsigned long long) (uintptr_t) (L.experts + e * blob);
+            void* p = nullptr;
+            if (cudaMalloc(&p, E * 8) != cudaSuccess || cudaMemcpy(p, t.data(), E * 8, cudaMemcpyHostToDevice) != cudaSuccess) {
+                if (p) cudaFree(p);
+                return false;
+            }
+            m.owned.push_back(p);
+            L.expert_blobs = (const unsigned long long*) p;
+            return true;
+        };
+        bool ok = true;
+        for (Layer& L : m.w.layers) ok = ok && table(L);
+        if (m.w.mtp.present) ok = ok && table(m.w.mtp.layer);
+        if (!ok) {
+            err = m.o.arch + ": out of device memory for the experts' tables";
+            return false;
+        }
+    }
     m.wd = m.w;
     if (m.g.moe_experts <= 0) return true;
     namespace wg = kernels::wgemm;
@@ -692,7 +715,8 @@ bool moe_scratch(const Model& m, Arena& arena, MoeScratch& ms, size_t R, bool gr
     const size_t a4h = grouped ? prefill::fp4::a4_bytes((int64_t) P, 2 * (int64_t) F, (int) E) : 0;
     const size_t gsx = grouped ? R : 0, gsh = grouped ? prefill::fp4::scale_count((int64_t) P, (int) E) : 0;
     const size_t items = 1 + (size_t) kernels::moe::group_items_max((int) E, (int) R, (int) K);
-    if (!arena.reserve(floats * 4 + 4 * P * 4 + 2 * (E + 1) * 4 + items * 4 + R * H + R * H / 4 + a4x + a4h + (gsx + gsh) * 4 + 17 * 256))
+    const size_t tile = R * H * 2 + P * F * 2 + P * 8 + (P + 3) * 4;
+    if (!arena.reserve(floats * 4 + 4 * P * 4 + 2 * (E + 1) * 4 + items * 4 + R * H + R * H / 4 + a4x + a4h + (gsx + gsh) * 4 + tile + 22 * 256))
         return false;
     ms.logits = arena.take<float>(R * (E + 1));
     ms.xq = arena.take<int8_t>(R * H);
@@ -715,7 +739,12 @@ bool moe_scratch(const Model& m, Arena& arena, MoeScratch& ms, size_t R, bool gr
     ms.dst = arena.take<int32_t>(P);
     ms.exp = arena.take<int32_t>(P);
     ms.items = arena.take<int32_t>(items);
-    return ms.items != nullptr;
+    ms.xh = arena.take<uint16_t>(R * H);
+    ms.h16 = arena.take<uint16_t>(P * F);
+    ms.ptr = arena.take<unsigned long long>(P);
+    ms.start = arena.take<int32_t>(P + 2);
+    ms.n_groups = arena.take<int32_t>(1);
+    return ms.n_groups != nullptr;
 }
 }  // namespace
 

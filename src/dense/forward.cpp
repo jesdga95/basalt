@@ -5,6 +5,7 @@
 #include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/logprobs.hpp"
+#include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/moe_ffn.hpp"
 #include "basalt/prefill/moe_fp4.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
@@ -318,7 +319,7 @@ void win_gdn(Model& m, SessionState& st, const Layer& L, int gi, int T, cudaStre
 // The routed-expert FFN's second half for T rows whose normed FP32 rows are xn and whose shared expert's output is `shared`
 // [T][hidden]: the router picks the experts, which run in tiles of kMoeTile rows, and their sum and the gated shared expert
 // join the BF16 residual.  `chunk`: the rows are a prompt chunk's (grouped FP4 products on m.moe), else a decode window's
-// (INT8 products on m.wmoe, per pair or, from kMoeGroupedRows rows, per expert: the same bits), whatever their count.
+// (W4A16 tensor-core products on m.wmoe, a pair's bits the same at any count), whatever their count.
 // `shared_ready`: the event the shared expert's output is complete at (made on another stream).
 void moe_apply(Model& m, const Layer& L, uint16_t* resid, const float* xn, const float* shared, int T, bool chunk, cudaStream_t s,
                cudaEvent_t shared_ready = nullptr) {
@@ -377,15 +378,11 @@ void moe_apply(Model& m, const Layer& L, uint16_t* resid, const float* xn, const
             if (shared_ready) cudaStreamWaitEvent(s, shared_ready, 0);
             kernels::moe::combine_f16(resid + (size_t) t0 * H, d.dst_f16, ms.wgt, ms.logits + E, ld, shared + (size_t) t0 * H, n, K, H, s);
         } else {
-            kernels::moe::quantize(x, n, H, ms.xq, ms.xs, s);
-            if (n >= kMoeGroupedRows) {   // a wide window: each expert's weights read once for its pairs (the same bits)
-                kernels::moe::group_pairs(ms.idx, n, K, E, ms.bounds, ms.dst, ms.items, s);
-                kernels::moe::gate_up_grouped(ex, ms.xq, ms.xs, ms.bounds, ms.dst, ms.items, n, K, ms.h, s);
-                kernels::moe::down_grouped(ex, ms.h, ms.bounds, ms.dst, ms.items, n, K, ms.y, s);
-            } else {
-                kernels::moe::gate_up(ex, ms.xq, ms.xs, ms.idx, n, K, ms.h, s);
-                kernels::moe::down(ex, ms.h, ms.idx, n, K, ms.y, s);
-            }
+            kernels::moe::expert_rows(x, n, H, ms.xh, s);
+            kernels::moe_plan(ms.idx, n, K, E, L.expert_blobs, ms.ptr, ms.start, ms.n_groups, ms.dst, ms.tok, s);
+            const kernels::moe::TilePlan tp{ms.ptr, ms.start, ms.n_groups, ms.dst, ms.tok, n * K};
+            kernels::moe::gate_up_tile(ex, tp, ms.xh, ms.h16, s);
+            kernels::moe::down_tile(ex, tp, ms.h16, ms.y, s);
             if (shared_ready) cudaStreamWaitEvent(s, shared_ready, 0);
             kernels::moe::combine(resid + (size_t) t0 * H, ms.y, ms.wgt, ms.logits + E, ld, shared + (size_t) t0 * H, n, K, H, s);
         }
