@@ -1,5 +1,6 @@
 // src/models/inkling2/dflash2.cpp - Inkling 2's embedded DFlash 2 block-diffusion drafter (see dflash2.hpp).
 #include "models/inkling2/dflash2.hpp"
+#include "models/inkling2/draft_vocab.hpp"
 
 #include "basalt/core/device_copy.hpp"
 #include "basalt/kernels/dense_ops.hpp"
@@ -11,6 +12,7 @@
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/prefill/fp4_dense.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/file.hpp"
 #include "basalt/models/inkling2/dflash2_kernels.hpp"
 #include "basalt/models/inkling2/dspark_kernels.hpp"
 #include "basalt/models/inkling2/kernels.hpp"
@@ -19,7 +21,9 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <stdexcept>
 
@@ -42,7 +46,7 @@ uint64_t q8_bytes(uint64_t rows, uint64_t n_in) { return rows * (n_in / 32) * 34
 
 int64_t ring_cells(const Dflash2Geometry& d) { return (int64_t) d.window + kRingExtra; }
 
-void ws_need(const Dflash2Geometry& d, int n_vocab, size_t& partial, size_t& tickets) {
+void ws_need(const Dflash2Geometry& d, size_t& partial, size_t& tickets) {
     namespace wg = bk::wgemm;
     partial = tickets = 0;
     const auto need = [&](wg::Format fmt, int64_t K, std::initializer_list<int64_t> rows, wg::Epilogue epi) {
@@ -64,7 +68,6 @@ void ws_need(const Dflash2Geometry& d, int n_vocab, size_t& partial, size_t& tic
     need(wg::Format::Nvfp4, kDf2Q, {kE}, wg::Epilogue::Store);
     need(wg::Format::Nvfp4, kE, {d.n_ff, d.n_ff}, wg::Epilogue::SwiGLU);
     need(wg::Format::Nvfp4, d.n_ff, {kE}, wg::Epilogue::Store);
-    need(wg::Format::Q8, kE, {n_vocab}, wg::Epilogue::Store);
     need(wg::Format::Bf16, kE, {kDf2Rank}, wg::Epilogue::Store);
 }
 
@@ -84,6 +87,7 @@ void window_range(const Dflash2Geometry& d, int64_t pos, int64_t lo, int64_t& wi
 
 Dflash2Weights::~Dflash2Weights() {
     for (void* p : allocs_) cudaFree(p);
+    for (void* p : host_allocs_) cudaFreeHost(p);
 }
 
 void* Dflash2Weights::dev(size_t bytes, bool& ok) {
@@ -95,6 +99,33 @@ void* Dflash2Weights::dev(size_t bytes, bool& ok) {
     allocs_.push_back(p);
     bytes_ += bytes;
     return p;
+}
+
+namespace {
+
+// The drafter's token shortlist: --draft-vocab FILE, else the engine's data/draft-vocab/inkling2-dflash2.txt when it ships
+// one (a shipped list for another vocabulary is skipped); "none" or no file scores the whole vocabulary.
+model::Result load_draft_vocab(int n_vocab, std::vector<int32_t>& ids) {
+    ids.clear();
+    std::string path = dflash2_vocab_file();
+    const bool given = !path.empty();
+    if (path == "none") return {};
+    if (!given) path = basalt::platform::install_root() + "/data/draft-vocab/inkling2-dflash2.txt";
+    std::string note;
+    const std::string err = inkling2::read_draft_vocab(path, given, n_vocab, kDf2TopChunk, kDf2Rescore, ids, note);
+    if (!err.empty()) return {model::Status::Error, "inkling2: dflash2 drafter: --draft-vocab " + path + ": " + err};
+    if (!note.empty())
+        basalt::log::info("basalt inkling2", "drafter head: whole vocabulary (%s is %s)", path.c_str(), note.c_str());
+    else if (!ids.empty())
+        basalt::log::info("basalt inkling2", "drafter head: %d of %d tokens (%s)", (int) ids.size(), n_vocab, path.c_str());
+    return {};
+}
+
+}  // namespace
+
+std::string& dflash2_vocab_file() {
+    static std::string path;
+    return path;
 }
 
 model::Result dflash2_plan(const Pack& pack, core::LoadPlan& reads, int file, int device, std::unique_ptr<Dflash2Weights>& out) {
@@ -159,8 +190,6 @@ model::Result dflash2_plan(const Pack& pack, core::LoadPlan& reads, int file, in
     w->hidden_norm = f32("dflash2.hidden_norm.weight", kE);
     w->norm = f32("dflash2.norm.weight", kE);
     w->sel_h = bf16("dflash2.selector.hidden.weight", (uint64_t) kDf2Rank * kE);
-    w->pred = bf16("dflash2.selector.pred", (uint64_t) g.n_vocab * kDf2Rank);
-    w->succ = bf16("dflash2.selector.succ", (uint64_t) g.n_vocab * kDf2Rank);
     w->mask = (float*) w->dev((size_t) kE * 4, ok);
 
     w->layer.assign((size_t) d.n_layers, Dflash2Layer{});
@@ -187,9 +216,54 @@ model::Result dflash2_plan(const Pack& pack, core::LoadPlan& reads, int file, in
         L.fp4_scale = (float*) w->dev(kFp4Mats * 4, ok);
     }
 
-    w->head_rows = ((int64_t) g.n_vocab + 127) / 128 * 128;
+    if (model::Result r = load_draft_vocab(g.n_vocab, w->head_ids); !r.ok()) return r;
+    w->head_cols = w->head_ids.empty() ? g.n_vocab : (int) w->head_ids.size();
+    w->head_rows = ((int64_t) w->head_cols + 127) / 128 * 128;
     w->head_fp4 = w->dev(bk::nvfp4p::bytes(w->head_rows, kE), ok);
     w->head_fp4_scale = (float*) w->dev(4, ok);
+    if (!w->head_ids.empty()) w->head_map = (int32_t*) w->dev(w->head_ids.size() * 4, ok);
+    if (w->head_ids.empty()) {
+        w->pred = bf16("dflash2.selector.pred", (uint64_t) g.n_vocab * kDf2Rank);
+        w->succ = bf16("dflash2.selector.succ", (uint64_t) g.n_vocab * kDf2Rank);
+    } else {   // the card holds the shortlist's selector rows (gathered at finish); the whole tables load to mapped host memory
+        auto host_table = [&](const std::string& name, uint16_t*& host, const uint16_t*& dev_view) {
+            const uint64_t want = (uint64_t) g.n_vocab * kDf2Rank * 2;
+            const TensorRef* t = pack.find(name);
+            if (!ok) return;
+            if (!t || t->type != kTypeBF16 || t->bytes != want) {
+                err = name + (t ? " has another type or size" : " is missing");
+                ok = false;
+                return;
+            }
+            void* h = nullptr;
+            if (cudaHostAlloc(&h, want, cudaHostAllocMapped) != cudaSuccess) {
+                err = "out of pinned host memory for " + name;
+                ok = false;
+                return;
+            }
+            w->host_allocs_.push_back(h);
+            void* view = nullptr;
+            if (cudaHostGetDevicePointer(&view, h, 0) != cudaSuccess || !view) {
+                err = "cannot map " + name + " for the card";
+                ok = false;
+                return;
+            }
+            host = static_cast<uint16_t*>(h);
+            dev_view = static_cast<const uint16_t*>(view);
+            core::LoadItem it;
+            it.file = file;
+            it.off = t->offset;
+            it.bytes = t->bytes;
+            it.host = static_cast<uint8_t*>(h);
+            it.conv = core::Conv::Copy;
+            reads.add(it);
+        };
+        host_table("dflash2.selector.pred", w->pred_host_, w->pred_all);
+        host_table("dflash2.selector.succ", w->succ_host_, w->succ_all);
+        w->pred = (uint16_t*) w->dev(w->head_ids.size() * kDf2Rank * 2, ok);
+        w->succ = (uint16_t*) w->dev(w->head_ids.size() * kDf2Rank * 2, ok);
+        w->col_of = (int32_t*) w->dev((size_t) g.n_vocab * 4, ok);
+    }
     if (!ok) return fail(err.empty() ? "out of device memory" : err);
 
     basalt::log::info("basalt inkling2",
@@ -211,7 +285,12 @@ model::Result Dflash2Weights::finish(const void* head_q8, const uint16_t* emb, c
     try {
         dflash2_make_mask(emb, geo.mask_id, en, target_eps, mask, s);
         const uint64_t ff = (uint64_t) geo.n_ff;
-        const size_t tmp_bytes = std::max(q8_bytes(kE, (uint64_t) kDf2Targets * kE), q8_bytes(kDf2Dyn, kE));
+        const size_t tmp_bytes = std::max<size_t>({q8_bytes(kE, (uint64_t) kDf2Targets * kE),
+                                                   q8_bytes(ff, kE),
+                                                   q8_bytes(kDf2Q, kE)});
+        auto check = [](cudaError_t e, const char* what) {
+            if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
+        };
         struct Scratch {   // the conversions' scratch, freed once the stream has finished with it, however finish() ends
             void* p = nullptr;
             cudaStream_t st = nullptr;
@@ -221,27 +300,61 @@ model::Result Dflash2Weights::finish(const void* head_q8, const uint16_t* emb, c
                 cudaFree(p);
             }
         } scratch{nullptr, s};
-        if (cudaMalloc(&scratch.p, tmp_bytes) != cudaSuccess)
-            throw std::runtime_error("out of device memory converting DFlash 2 planes");
+        check(cudaMalloc(&scratch.p, tmp_bytes), "out of device memory converting DFlash 2 planes");
         void* const tmp = scratch.p;
 
         // fc_p gets Q8 planes [2304][9216] for Tensor Core wgemm; fc_q8 becomes 4 [2304][2304] Q8_0 slices for prompt MMQ.
         bk::wgemm::q8_planes(fc_q8, kE, (int64_t) kDf2Targets * kE, fc_p, s);
-        cudaMemcpyAsync(tmp, fc_q8, q8_bytes(kE, (uint64_t) kDf2Targets * kE), cudaMemcpyDeviceToDevice, s);
+        check(cudaMemcpyAsync(tmp, fc_q8, q8_bytes(kE, (uint64_t) kDf2Targets * kE), cudaMemcpyDeviceToDevice, s),
+              "converting DFlash 2 planes");
         dflash2_split_fc_q8(tmp, fc_q8, s);
 
-        {   // the head's planes from a copy padded with zero rows to whole tiles, in mapped host memory (read once)
+        {   // the head's planes from a copy padded with zero rows to whole tiles, in mapped host memory (read once); with a
+            // shortlist, its rows gathered from a copy of the whole head
+            struct Pinned {   // a pinned host buffer freed once the stream has finished with it, however finish() ends
+                void* p = nullptr;
+                cudaStream_t st = nullptr;
+                ~Pinned() {
+                    if (!p) return;
+                    (void) cudaStreamSynchronize(st);
+                    cudaFreeHost(p);
+                }
+            };
             const size_t rb = q8_bytes(1, kE);
-            void* padded = nullptr;
-            if (cudaHostAlloc(&padded, rb * (size_t) head_rows, cudaHostAllocMapped) != cudaSuccess)
-                throw std::runtime_error("out of host memory converting the DFlash 2 head");
-            std::memset(static_cast<uint8_t*>(padded) + rb * (size_t) n_vocab, 0, rb * (size_t) (head_rows - n_vocab));
-            cudaMemcpyAsync(padded, head_q8, rb * (size_t) n_vocab, cudaMemcpyDeviceToHost, s);
+            Pinned padded{nullptr, s};
+            check(cudaHostAlloc(&padded.p, rb * (size_t) head_rows, cudaHostAllocMapped), "pinning the DFlash 2 head copy");
+            std::memset(static_cast<uint8_t*>(padded.p) + rb * (size_t) head_cols, 0, rb * (size_t) (head_rows - head_cols));
+            if (head_ids.empty()) {
+                check(cudaMemcpyAsync(padded.p, head_q8, rb * (size_t) n_vocab, cudaMemcpyDeviceToHost, s),
+                      "copying the DFlash 2 head");
+            } else {
+                Pinned whole{nullptr, s};
+                check(cudaMallocHost(&whole.p, rb * (size_t) n_vocab), "pinning the DFlash 2 head for the shortlist");
+                check(cudaMemcpyAsync(whole.p, head_q8, rb * (size_t) n_vocab, cudaMemcpyDeviceToHost, s),
+                      "copying the DFlash 2 head");
+                check(cudaStreamSynchronize(s), "copying the DFlash 2 head");
+                for (size_t c = 0; c < head_ids.size(); ++c)
+                    std::memcpy(static_cast<uint8_t*>(padded.p) + c * rb,
+                                static_cast<const uint8_t*>(whole.p) + (size_t) head_ids[c] * rb, rb);
+                check(cudaMemcpy(head_map, head_ids.data(), head_ids.size() * 4, cudaMemcpyHostToDevice),
+                      "copying the DFlash 2 head map");
+                // the selector's shortlisted rows from the whole tables in host memory, and each token's row (-1: host)
+                const size_t sb = (size_t) kDf2Rank * 2;
+                std::vector<uint16_t> rows(head_ids.size() * kDf2Rank);
+                std::vector<int32_t> col((size_t) n_vocab, -1);
+                for (size_t c = 0; c < head_ids.size(); ++c) col[(size_t) head_ids[c]] = (int32_t) c;
+                for (const auto& [dst, src] : {std::pair<uint16_t*, const uint16_t*>{pred, pred_host_}, {succ, succ_host_}}) {
+                    for (size_t c = 0; c < head_ids.size(); ++c)
+                        std::memcpy(&rows[c * kDf2Rank], src + (size_t) head_ids[c] * kDf2Rank, sb);
+                    check(cudaMemcpy(dst, rows.data(), rows.size() * 2, cudaMemcpyHostToDevice),
+                          "copying the DFlash 2 selector shortlist");
+                }
+                check(cudaMemcpy(col_of, col.data(), col.size() * 4, cudaMemcpyHostToDevice), "copying the DFlash 2 selector map");
+            }
             void* dpad = nullptr;
-            cudaHostGetDevicePointer(&dpad, padded, 0);
+            check(cudaHostGetDevicePointer(&dpad, padded.p, 0), "mapping the DFlash 2 head copy");
             bk::nvfp4p::from_q8(dpad, head_rows, kE, head_fp4, head_fp4_scale, s);
-            cudaStreamSynchronize(s);
-            cudaFreeHost(padded);
+            check(cudaStreamSynchronize(s), "converting the DFlash 2 head");
         }
 
         // the block products' NVFP4 planes in allocations of their own size, one at a time; each one's loaded Q8_0 is freed
@@ -251,9 +364,9 @@ model::Result Dflash2Weights::finish(const void* head_q8, const uint16_t* emb, c
             bk::nvfp4p::from_q8(L.wk_q8, kDf2KV, kE, L.wk, L.fp4_scale + 1, s);
             bk::nvfp4p::from_q8(L.wv_q8, kDf2KV, kE, L.wv, L.fp4_scale + 2, s);
 
-            cudaMemcpyAsync(tmp, L.conv_a, q8_bytes(kDf2Dyn, kE), cudaMemcpyDeviceToDevice, s);
+            check(cudaMemcpyAsync(tmp, L.conv_a, q8_bytes(kDf2Dyn, kE), cudaMemcpyDeviceToDevice, s), "converting DFlash 2 planes");
             bk::wgemm::q8_planes(tmp, kDf2Dyn, kE, L.conv_a, s);
-            cudaMemcpyAsync(tmp, L.conv_f, q8_bytes(kDf2Dyn, kE), cudaMemcpyDeviceToDevice, s);
+            check(cudaMemcpyAsync(tmp, L.conv_f, q8_bytes(kDf2Dyn, kE), cudaMemcpyDeviceToDevice, s), "converting DFlash 2 planes");
             bk::wgemm::q8_planes(tmp, kDf2Dyn, kE, L.conv_f, s);
 
             const struct {
@@ -266,8 +379,9 @@ model::Result Dflash2Weights::finish(const void* head_q8, const uint16_t* emb, c
                 bool ok = true;
                 void* planes = dev(fp4_b, ok);
                 if (!ok) throw std::runtime_error("out of device memory converting DFlash 2 planes");
-                bk::nvfp4p::from_q8(*m.w, (int64_t) m.rows, (int64_t) m.K, planes, L.fp4_scale + m.sc_idx, s);
-                if (cudaStreamSynchronize(s) != cudaSuccess) throw std::runtime_error("converting DFlash 2 planes failed");
+                check(cudaMemcpyAsync(tmp, *m.w, q8_b, cudaMemcpyDeviceToDevice, s), "converting DFlash 2 planes");
+                bk::nvfp4p::from_q8(tmp, (int64_t) m.rows, (int64_t) m.K, planes, L.fp4_scale + m.sc_idx, s);
+                check(cudaStreamSynchronize(s), "converting DFlash 2 planes failed");
                 allocs_.erase(std::find(allocs_.begin(), allocs_.end(), *m.w));
                 cudaFree(*m.w);
                 bytes_ -= q8_b;
@@ -275,7 +389,7 @@ model::Result Dflash2Weights::finish(const void* head_q8, const uint16_t* emb, c
                 freed += q8_b - fp4_b;
             }
         }
-        if (cudaStreamSynchronize(s) != cudaSuccess) throw std::runtime_error("converting DFlash 2 planes failed");
+        check(cudaStreamSynchronize(s), "converting DFlash 2 planes failed");
         basalt::log::info("basalt inkling2", "drafter: DFlash 2 block products in NVFP4 planes, %.1f MiB freed",
                           (double) freed / (double) (1ull << 20));
     } catch (const std::exception& e) {
@@ -332,19 +446,22 @@ const Dflash2Weights::SharedScratch* Dflash2Weights::ensure_shared_scratch(std::
     s.act_h = alloc_z(bk::wgemm::act_bytes((int64_t) ff));
     {
         size_t pf = 0, tk = 0;
-        ws_need(geo, n_vocab, pf, tk);
+        ws_need(geo, pf, tk);
         s.ws.partial = f(std::max<size_t>(pf, 1));
         s.ws.tickets = (int32_t*) alloc_z(std::max<size_t>(tk, 1) * 4);
         s.ws.partial_floats = pf;
         s.ws.tickets_n = tk;
     }
     s.att_scr = f(bk::gqa_decode_scratch_floats(cells, kDf2Block, kDf2Heads, kDf2HeadDim));
-    s.logits = f(D * (size_t) n_vocab);
+    s.logits = f(D * (size_t) head_rows);
     s.g = f(D * kDf2Rank);
     s.tail_lse = f(D * 2);
     s.hq = alloc_z(bk::native_q8_1_bytes(kE, (int) D));
-    s.top_scr = alloc_z(dflash2_top16_scratch_bytes((int) D, n_vocab));
+    s.top_scr = alloc_z(dflash2_top16_scratch_bytes((int) D, head_cols));
     s.cand = (int32_t*) alloc_z(D * 2 * kDf2TopK * 4);
+    s.hd = f(D * E);   // the head's screen: the draft rows as NVFP4 against the NVFP4 head
+    s.head_gs = f(D);
+    s.head_act = alloc_z(bp::fp4_dense::act_bytes((int) D, kE));
 
     if (!ok) {
         err = "out of device memory for the shared DFlash 2 scratch";
@@ -625,12 +742,12 @@ void Dflash2Hook::stage(int k, int n, void* stream) {
         return;
     }
 
-    dflash2_norm_draft_pack(s.x, w.norm, d.rms_eps, kDf2Block, 1, n, s.act_a, s.hq, nullptr, stream);
-    wg::Call hc;
-    hc.fmt = wg::Format::Q8;
-    hc.K = kE;
-    hc.m[0] = mat(w.head, w.n_vocab, nullptr, s.logits, w.n_vocab);
-    wg::gemm(hc, s.act_a, n, s.ws, stream);
+    // the head's rows (the draft vocabulary's, else every token's) screened on the FP4 tensor cores, as the batched
+    // drafter screens them; dflash2_top16 rescores the best on the Q8 head
+    dflash2_norm_draft_pack(s.x, w.norm, d.rms_eps, kDf2Block, 1, n, s.act_a, s.hq, s.hd, stream);
+    bp::fp4_dense::quantize(s.hd, n, kE, kE, s.head_act, s.head_gs, stream);
+    bp::fp4_dense::product(w.head_fp4, w.head_fp4_scale, w.head_rows, kE, s.head_act, s.head_gs, n, s.logits, w.head_rows,
+                           false, stream);
 
     wg::Call sc_call;
     sc_call.fmt = wg::Format::Bf16;
@@ -638,9 +755,10 @@ void Dflash2Hook::stage(int k, int n, void* stream) {
     sc_call.m[0] = mat(w.sel_h, kDf2Rank, nullptr, s.g, kDf2Rank);
     wg::gemm(sc_call, s.act_a, n, s.ws, stream);
 
-    dflash2_top16(s.logits, w.head, true, s.hq, n, w.n_vocab, w.n_vocab, d.logit_softcap, s.top_scr, s.cand, s.tail_lse, stream);
+    dflash2_top16(s.logits, w.head, true, s.hq, n, w.n_vocab, w.head_rows, d.logit_softcap, s.top_scr, s.cand, s.tail_lse,
+                  stream, w.head_map, w.head_cols);
     dflash2_select(meta_d_, 2, s.cand, s.tail_lse, s.g, w.pred, w.succ, 1, n, d.logit_softcap, ids_d_, kDf2Block,
-                   conf_d_, kDf2Block, stream);
+                   conf_d_, kDf2Block, stream, w.col_of, w.pred_all, w.succ_all);
     cudaMemcpyAsync(ids_h_, ids_d_, (size_t) n * 4, cudaMemcpyDeviceToHost, (cudaStream_t) stream);
     cudaMemcpyAsync(conf_h_, conf_d_, (size_t) n * 4, cudaMemcpyDeviceToHost, (cudaStream_t) stream);
 }
@@ -908,7 +1026,7 @@ bool Dflash2Batch::init(const Dflash2Weights* w, int max_sessions, int max_rows,
     amax4_ = f((size_t) CR);
     {
         size_t pf = 0, tk = 0;
-        ws_need(d, w->n_vocab, pf, tk);
+        ws_need(d, pf, tk);
         pf *= (size_t) CG;
         tk *= (size_t) CG;
         ws_.partial = f(std::max<size_t>(pf, 1));
@@ -926,7 +1044,7 @@ bool Dflash2Batch::init(const Dflash2Weights* w, int max_sessions, int max_rows,
     g_ = f((size_t) CD * kDf2Rank);
     tail_lse_ = f((size_t) CD * 2);
     hq_ = dev(bk::native_q8_1_bytes(kE, CD), ok);
-    top_scr_ = dev(dflash2_top16_scratch_bytes(CD, w->n_vocab), ok);
+    top_scr_ = dev(dflash2_top16_scratch_bytes(CD, w->head_cols), ok);
     cand_ = (int32_t*) dev((size_t) CD * 2 * kDf2TopK * 4, ok);
 
     meta_d_ = (int32_t*) dev((size_t) S_all * 2 * 4, ok);
@@ -1104,8 +1222,8 @@ model::Result Dflash2Batch::draft(Dflash2Hook* const* hooks, const int32_t* anch
             const int cn = std::min(head_slots, B - s0);
             const int D_rows = cn * n_max;
             dflash2_norm_draft_pack(x_ + (size_t) s0 * blk * kE, w.norm, d.rms_eps, blk, cn, n_max, act_a_, hq_, hd_, st);
-            // the 200K-row screen on the FP4 block-scaled tensor cores (the rows as NVFP4 with a scale a row); the top
-            // candidates are rescored on the Q8 head by dflash2_top16
+            // the head's rows (the draft vocabulary's, else every token's) screened on the FP4 block-scaled tensor cores
+            // (the rows as NVFP4 with a scale a row); the top candidates are rescored on the Q8 head by dflash2_top16
             bp::fp4_dense::quantize(hd_, D_rows, kE, kE, head_act_, head_gs_, st);
             bp::fp4_dense::product(w.head_fp4, w.head_fp4_scale, w.head_rows, kE, head_act_, head_gs_, D_rows, logits_,
                                    w.head_rows, false, st);
@@ -1116,9 +1234,11 @@ model::Result Dflash2Batch::draft(Dflash2Hook* const* hooks, const int32_t* anch
             sc_call.m[0] = mat(w.sel_h, kDf2Rank, nullptr, g_, kDf2Rank);
             wg::gemm(sc_call, act_a_, D_rows, ws_, st);
 
-            dflash2_top16(logits_, w.head, true, hq_, D_rows, w.n_vocab, w.head_rows, d.logit_softcap, top_scr_, cand_, tail_lse_, st);
+            dflash2_top16(logits_, w.head, true, hq_, D_rows, w.n_vocab, w.head_rows, d.logit_softcap, top_scr_, cand_,
+                          tail_lse_, st, w.head_map, w.head_cols);
             dflash2_select(meta_d_ + 2 * s0, 2, cand_, tail_lse_, g_, w.pred, w.succ, cn, n_max, d.logit_softcap,
-                           ids_d_ + (size_t) s0 * kDf2Block, kDf2Block, conf_d_ + (size_t) s0 * kDf2Block, kDf2Block, st);
+                           ids_d_ + (size_t) s0 * kDf2Block, kDf2Block, conf_d_ + (size_t) s0 * kDf2Block, kDf2Block, st,
+                           w.col_of, w.pred_all, w.succ_all);
         }
         cudaMemcpyAsync(ids_h_, ids_d_, (size_t) B * kDf2Block * 4, cudaMemcpyDeviceToHost, st);
         cudaMemcpyAsync(conf_h_, conf_d_, (size_t) B * kDf2Block * 4, cudaMemcpyDeviceToHost, st);
