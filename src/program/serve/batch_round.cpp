@@ -63,10 +63,11 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     w.T = std::max(1, std::min(own > 0 ? own : w.confident ? sl.n_dr + 1 : bpolicy->window(sl.dprob, sl.n_dr), most));
     w.from_sfx = false;
     w.match = 0;
-    if (sl.sfx && most >= 2) {   // a lookup proposal, as in the solo loop
+    if (sl.sfx && most >= 2) {   // a lookup proposal, as in the solo loop: a long match may take the window from the drafts
         const int k = sl.sfx->propose(most - 1, sl.sbuf);
         w.match = sl.sfx->last_match();
-        if (k > 0 && (sl.n_dr == 0 || sl.sbuf[0] == sl.dr[0])) {
+        const bool allow_override = w.match >= basalt::spec::SuffixDrafter::LONG_ORDER && (sl.n_dr == 0 || sl.dprob[0] < 0.85f);
+        if (k > 0 && (sl.n_dr == 0 || sl.sbuf[0] == sl.dr[0] || allow_override)) {
             const basalt::spec::DraftPolicy::Pick pk = own > 0 ? bpolicy->choose(w.T, k, w.match)
                                                            : bpolicy->choose_window(sl.dprob, std::min(sl.n_dr, most - 1), k, w.match);
             if (pk.lookup) {
@@ -232,6 +233,13 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
     w.line = line;
     w.fin = fin;
     w.want = fin == nullptr && s.max_window() > 1 ? drafts_ahead(T, s.max_window()) : 0;
+    // as in the solo loop: no drafter pass when prompt lookup already holds a long, reliable match at the new tail
+    if (w.want > 0 && sl.sfx) {
+        const int k = sl.sfx->propose(s.max_window() - 1, sl.sbuf);
+        const int m = sl.sfx->last_match();
+        if (m >= 2 * basalt::spec::SuffixDrafter::LONG_ORDER && k >= basalt::spec::SuffixDrafter::LONG_ORDER && bpolicy->lookup_rate(m) >= 0.90)
+            w.want = 0;
+    }
     w.drafting = false;
     return true;
 }
@@ -257,6 +265,20 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
         if (const basalt::model::Result r = s.draft_end(sl.dr, sl.dprob, max_n, sl.n_dr, need); !r.ok()) {
             std::printf("ERR %s\n", r.message.c_str());
             return false;
+        }
+        // as in the solo loop: confident drafts that re-enter text the conversation holds go on from it (prompt lookup)
+        if (sl.sfx && sl.n_dr >= 4 && sl.n_dr < max_n) {
+            double joint = 1.0;
+            for (int i = 0; i < sl.n_dr; ++i) joint *= (double) sl.dprob[i];
+            if (joint >= 0.60) {
+                int tail_match = 0;
+                const int ext = sl.sfx->propose_after(sl.dr, (size_t) sl.n_dr, max_n - sl.n_dr, sl.dr + sl.n_dr, &tail_match);
+                if (ext > 0 && tail_match >= 6) {
+                    const float q = (float) bpolicy->lookup_rate(tail_match);
+                    for (int j = 0; j < ext; ++j) sl.dprob[sl.n_dr + j] = q;
+                    sl.n_dr += ext;
+                }
+            }
         }
         if (w.solo) {
             const double ms = s.window_cold() ? 0.0 : std::chrono::duration<double, std::milli>(Clock::now() - w.round0).count();
