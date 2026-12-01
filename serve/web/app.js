@@ -1177,6 +1177,7 @@ function openPricing() {
 <div class="price-sum"><div class="cost" id="p-cost">$0</div><div class="meta" id="p-meta"></div></div><div class="price-since" id="p-since"></div>
 <div class="price-grid">${field("p-in", "Input", "0")}${field("p-out", "Output", "0")}${field("p-cw", "Cache write")}${field("p-ch", "Cache hit")}
 <div class="price-note">Leave a cache price empty to charge it like input.</div></div>
+<div class="price-all" id="p-all" hidden></div>
 <div class="price-foot"><button type="button" class="price-reset" id="p-reset">Reset totals</button><span class="price-msg" id="p-msg"></span>
 <span class="grow"></span><button type="button" class="price-ghost" id="p-close">Cancel</button><button type="submit" class="price-save">Save</button></div></form>`;
     document.body.append(d);
@@ -1198,10 +1199,34 @@ function openPricing() {
   pricePreview();
   d.showModal();
   $("#p-in").focus();
+  fillLifetime();
 }
 // the summary card's right side, two lines: requests, then tokens in and out, short (2.4M, 1.28B)
 const short = v => v >= 1e9 ? `${(v / 1e9).toFixed(2)}B` : v >= 1e6 ? `${(v / 1e6).toFixed(1)}M` : v >= 1e3 ? `${(v / 1e3).toFixed(1)}K` : String(v);
 const priceMeta = t => `<b>${short(t.requests || 0)}</b> requests<br><b>${short(t.prompt || 0)}</b> in · <b>${short(t.written || 0)}</b> out`;
+// lifetime counts of every model this server knows, each read from its own counters (metrics?model=);
+// the ribbon's figure is one model, this table adds its siblings and the sum of them all
+async function fillLifetime() {
+  const el = $("#p-all");
+  el.innerHTML = ""; el.hidden = true;
+  const ids = ((M && M.models) || []).map(m => m && m.id).filter(Boolean);
+  if (ids.length < 2) return;
+  const rows = (await Promise.all(ids.map(id => get(`metrics?model=${encodeURIComponent(id)}`)
+    .then(d => d && d.totals ? { id, t: d.totals } : null).catch(() => null)))).filter(Boolean);
+  if (rows.length < 2) return;
+  rows.sort((a, b) => (b.t.prompt || 0) - (a.t.prompt || 0));
+  const sum = k => rows.reduce((n, r) => n + (r.t[k] || 0), 0);
+  const ever = rows.map(r => r.t.since).filter(Boolean);
+  const day = s => s ? new Date(s * 1000).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" }) : "";
+  const row = (id, t, cls) => `<div class="pa-row${cls ? ` ${cls}` : ""}" title="${esc(id)}${t.since ? `, counting since ${day(t.since)}` : ""}">`
+    + `<span class="pa-m">${esc(id)}</span><span>${fmt(t.requests || 0)}</span><span>${short(t.prompt || 0)}</span><span>${short(t.written || 0)}</span></div>`;
+  el.innerHTML = `<div class="pa-head">Lifetime across all models</div>`
+    + `<div class="pa-row pa-cols"><span></span><span>req</span><span>in</span><span>out</span></div>`
+    + rows.map(r => row(r.id, r.t)).join("")
+    + row("All models", { requests: sum("requests"), prompt: sum("prompt"), written: sum("written"),
+                          since: ever.length ? Math.min(...ever) : 0 }, "pa-sum");
+  el.hidden = false;
+}
 function priceMsg(text, kind = "") { const m = $("#p-msg"); m.textContent = text; m.className = "price-msg" + (kind ? " " + kind : ""); }
 const authHeaders = () => ({ "Content-Type": "application/json", ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}) });
 async function savePricing() {
