@@ -25,7 +25,9 @@ bool plan_spill(int n_layers, int n_expert, const std::vector<uint64_t>& stride,
     }
     for (int l = 0; l < n_layers; ++l) out.full += (uint64_t) n_expert * stride[(size_t) l];
     out.device = out.full;
-    if (need == 0 && keep < 0) return true;
+    const int64_t total = (int64_t) n_layers * n_expert;
+    // nothing to free and a cap every expert meets: none leave (a spill frees nothing until it covers the staging)
+    if (need == 0 && (keep < 0 || keep >= total)) return true;
 
     // the coldest pair first
     std::vector<std::pair<int32_t, int32_t>> order;
@@ -51,7 +53,6 @@ bool plan_spill(int n_layers, int n_expert, const std::vector<uint64_t>& stride,
     // each pair changes only its own layer's bytes, and a layer's tail only grows as it gives experts up (its own bytes
     // shrink), so the layers' bytes are a running sum and the staging a running maximum
     uint64_t layers_b = out.full;
-    const int64_t total = (int64_t) n_layers * n_expert;
     bool met = false;
     for (const auto& [l, e] : order) {
         const size_t at = (size_t) l * n_expert + e;
