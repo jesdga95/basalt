@@ -3,6 +3,7 @@
 #include "models/inkling2/draft_vocab.hpp"
 
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -15,8 +16,10 @@ int failures = 0;
 std::string fixture(const std::string& name, const std::string& body) {
     const std::string path = "draft_vocab_test_" + name + ".txt";
     std::FILE* f = std::fopen(path.c_str(), "wb");
-    std::fwrite(body.data(), 1, body.size(), f);
-    std::fclose(f);
+    if (!f || std::fwrite(body.data(), 1, body.size(), f) != body.size() || std::fclose(f) != 0) {
+        std::printf("inkling2_draft_vocab_test: cannot write the fixture %s\n", path.c_str());
+        std::exit(1);
+    }
     return path;
 }
 
