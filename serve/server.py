@@ -334,14 +334,23 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
 
 
 def check_models(services: list[Service]) -> None:
-    """Refuse model names that answer for two entries, and one conversation folder shared by two: each model's chats keep
-    their own budget."""
+    """Refuse a model name that answers for two entries, and one conversation folder shared by two: each model's chats
+    keep their own budget."""
     seen: dict[str, Service] = {}
     folders: dict[str, str] = {}
     for svc in services:
-        for name in svc.served_names():
-            if seen.setdefault(name, svc) is not svc:
-                fail(f"--config: {name!r} names two models: give each its own alias")
+        if svc.model in seen:
+            fail(f"--config: {svc.model!r} names two models: give each its own alias")
+        seen[svc.model] = svc
+    # A model file's own name is a convenience beside the alias: when two entries read one file (a text profile and a
+    # vision one, say, or two memory limits), that name reaches the first entry and the others stay reachable by alias
+    # (#985).  It is a warning, not a refusal: the alias is what names a model.
+    files: dict[str, Service] = {}
+    for svc in services:
+        for name in svc.served_names()[1:]:
+            first = files.setdefault(name, svc)
+            if first is not svc:
+                print(tagged("warning", f"{name} names {first.model} and {svc.model}: it reaches {first.model}"), flush=True)
         args = getattr(svc.engine, "spawn", (None, []))[1]
         where = flag_value(args, "--conversation-cache-dir")
         if where and (flag_value(args, "--conversation-cache-disk-mib") or "0") != "0" and \

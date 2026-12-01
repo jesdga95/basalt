@@ -7,6 +7,7 @@ import json
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from serve.frontend import ChatTemplate  # noqa: E402
@@ -130,6 +131,54 @@ class ModelName(Base):
             _, raw = self.post("/v1/responses", {"model": FILE, "stream": stream, **PATHS["/v1/responses"]})
             self.assertIn(f'"model": "{ALIAS}"', raw)
             self.assertNotIn(FILE, raw)
+
+
+class SameFileTwice(Base):
+    """Two profiles of one pack: each alias reaches its own entry, and the file's name reaches the first (#985)."""
+    MODELS = (("qwen-text", "same.basalt"), ("qwen-vision", "same.basalt"))
+
+    def test_each_alias_reaches_its_own_profile(self):
+        for path, body in PATHS.items():
+            for name in ("qwen-text", "qwen-vision"):
+                with self.subTest(path=path, name=name):
+                    status, raw = self.post(path, {"model": name, **body})
+                    self.assertEqual(status, 200, raw)
+                    if path != "/v1/messages/count_tokens":     # it answers a count, not a message
+                        self.assertIn(f'"model": "{name}"', raw)
+
+    def test_the_files_own_name_reaches_the_first_profile(self):
+        _, raw = self.post("/v1/chat/completions", {"model": "same.basalt", **PATHS["/v1/chat/completions"]})
+        self.assertIn('"model": "qwen-text"', raw)
+
+    def test_an_alias_wins_over_a_file_that_carries_that_name(self):
+        # a second model whose basename happens to be another entry's alias: the alias still settles it
+        _, raw = self.post("/v1/chat/completions", {"model": "qwen-vision", **PATHS["/v1/chat/completions"]})
+        self.assertIn('"model": "qwen-vision"', raw)
+
+
+class SameFileCheck(unittest.TestCase):
+    def service(self, tok, alias, path="/packs/same.basalt"):
+        engine = MockEngine(tok, ["Hello."], max_context=4096)
+        engine.model_path = path
+        return Service(engine, tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"), model_name=alias)
+
+    def test_the_start_accepts_two_profiles_of_one_file(self):
+        import io
+        from serve import server
+        tok = ByteTokenizer()
+        svcs = [self.service(tok, "qwen-text"), self.service(tok, "qwen-vision")]
+        with mock.patch("sys.stdout", io.StringIO()) as out:
+            server.check_models(svcs)                       # no SystemExit
+        self.assertIn("same.basalt names qwen-text and qwen-vision", out.getvalue())
+
+    def test_two_entries_without_their_own_alias_are_still_refused(self):
+        import io
+        from serve import server
+        tok = ByteTokenizer()
+        # what the server computes for two entries of one file with no alias: the file's name for both
+        with mock.patch("sys.stderr", io.StringIO()) as err, self.assertRaises(SystemExit):
+            server.check_models([self.service(tok, "same.basalt"), self.service(tok, "same.basalt")])
+        self.assertIn("names two models", err.getvalue())
 
 
 class SeveralModels(Base):

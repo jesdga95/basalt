@@ -81,7 +81,10 @@ class Router:
         if name is None:
             return None if self.multi else self.front
         if isinstance(name, str):
-            for svc in self.services:
+            for svc in self.services:      # the alias is the model's own name, and settles a shared file's name
+                if svc.model == name:
+                    return svc
+            for svc in self.services:      # then the model file's name, as before
                 if name in svc.served_names():
                     return svc
         return None
