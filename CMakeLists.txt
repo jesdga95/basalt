@@ -970,6 +970,11 @@ if(BUILD_TESTING)
   target_link_libraries(conversation_store_test PRIVATE model_qwen4exp_engine)
   basalt_cpu_test(NAME conversation_store_test COMMAND conversation_store_test)
   set_tests_properties(conversation_store_test PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1" TIMEOUT 120)
+  # the looped adapter's state slots in session_bytes and the snapshot's carve check (host only)
+  add_executable(qwen4exp_loop_session_test tests/models/qwen4exp/loop_session_test.cpp)
+  target_link_libraries(qwen4exp_loop_session_test PRIVATE model_qwen4exp_engine)
+  basalt_cpu_test(NAME qwen4exp_loop_session_test COMMAND qwen4exp_loop_session_test)
+  set_tests_properties(qwen4exp_loop_session_test PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1" TIMEOUT 60)
   # The transfer-failure paths are reached by GNU ld's --wrap, which symbolizes the runtime calls. The Windows
   # linker has no equivalent, so that one program is not built here; the same source builds the ordinary snapshot
   # test above, which does port.
