@@ -39,7 +39,7 @@ width from the pack; the GDN and attention kernels are shared with Flash-Next.
   of `--max-context`); it and `--kv k8v5` run on one card (a second card in either `gpu-mode` is refused with the reason) and
   not with `--kv-resident`. The start refuses a context that does not fit and names the free memory.
 - **K/V streaming:** `--kv-resident N` (default 0, off) keeps each attention layer's first N positions on the card and the
-  rest in page-locked RAM, so a context or `--parallel` whose cache does not fit the card still starts. Attention reads every
+  rest in page-locked RAM, so a context or slots whose cache does not fit the card still starts. Attention reads every
   position for every token, so each decoded token reads all positions past N over the bus: decode slows with every position
   in RAM. A prompt chunk copies each layer's positions in RAM to the card once (one layer's worth of VRAM, kept for the run)
   while the layers before it run, so prompt reads stay close. The output is bitwise the same as with every position on the
@@ -61,7 +61,9 @@ width from the pack; the GDN and attention kernels are shared with Flash-Next.
   (default drafting, a book's summary, an RTX 5090 at 400 W, interleaved runs): 108 to 122 tok/s at
   131K and 70 to 86 at 250K with `--kv int8`, 107 to 116 at 131K with `--kv fp16`; `--spec 0` at 250K, 44 to 51. The tokens are
   identical.
-- **Slots:** `--parallel N` gives each slot its own cache and recurrent state (157 MiB). Slots share the weights.
+- **Slots:** served on one card or with a peer, up to 64 requests run at once with no setting: a slot's cells and recurrent state come
+  from the KV pool while it holds a conversation, beside one conversation of the whole context ([running](../running.md#concurrent-requests);
+  `--max-running` caps them). With `split` each slot holds the whole context's cells on every card: `--max-running N` sets the slots.
 - **Cards:** one card by default; a second Blackwell card is `gpu-mode peer` (it reads long prompts) or `split` (it holds the
   later layers). `split` also runs on three to eight cards ([cards](#cards)).
 
@@ -114,8 +116,8 @@ would read nothing is refused with the reason, instead of idling: a context of 8
 would read (raise `--max-context`), `--kv-resident` below the context keeps part of the cache in RAM, or the card has no room for its
 layers.
 
-The line works with everything a read on the main card does: `--parallel` slots (a slot's read runs while the others wait, as on one
-card), pictures and video (a picture's rows go through the main card; the text before and after reads across the cards), the conversation cache and
+The line works with everything a read on the main card does: the KV pool's slots (a slot's read runs while the others wait: the line
+reads a whole prompt across the cards, not the canonical grid's chunks beside windows), pictures and video (a picture's rows go through the main card; the text before and after reads across the cards), the conversation cache and
 its checkpoints, the thinking budget. A cancelled request is met within two chunks on either card (0.9 s into a 16K read and 1.4 s into a 40K one, against 0.5 and 0.8 s on one card)
 and the next request finds the state it would find after a cancel on one card.
 
@@ -129,14 +131,14 @@ Three or more cards (up to eight) each hold one band; the residual is handed fro
 - **The cut** divides every byte by the cards' free VRAM: each layer's weights, cells and state, and what a card holds whatever
   its layers (the head and the drafter on the main card). A cut that fits is the one two cards already used. When it does not
   fit, layers move onto a card that has room. `gpu-share` and `--diag-gpu-cut` stay as given and are not moved. A part that
-  still does not fit is refused with its numbers (lower that card's `gpu-share`, `--max-context` or `--parallel`). Nothing is
+  still does not fit is refused with its numbers (lower that card's `gpu-share`, `--max-context` or `--max-running`). Nothing is
   priced: a model that fits one card splits only when you say so.
 - **Checkpoints** do not record which layers each card held. Restoring one after the cut has moved reads each card's GDN state
   and the drafter rings at the sizes of the old cut, so those bytes are swapped.
 - **Decode:** each card runs its layers of every window as its own CUDA graph; the residual crosses through page-locked RAM that both
   graphs read and write with kernels, and the main card reads the block drafter's rows of the later layers back. Every product on the
   second card is planned as on the main card, so the output is the main card's alone to the bit, at every window width, with
-  `--parallel`, checkpoints and parked conversations.
+  several slots, checkpoints and parked conversations.
 - **Prompts:** chunks run as a pipeline, the second card reading a chunk's later layers while the main card reads the next chunk's
   first layers. With the MTP drafter (no block drafter in the pack) a prompt runs chunk by chunk.
 - **`--kv-resident`** applies on both cards: each keeps the first N positions of its attention layers in VRAM.

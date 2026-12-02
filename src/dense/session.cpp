@@ -37,8 +37,8 @@ bool sync_chain(const SessionState& st) {
 bool init_state(Model& m, SessionState& st, std::string& err) {
     cudaGetDevice(&st.dev);
     const Geometry& g = m.g;
-    if (cudaStreamCreateWithFlags(&st.stream, cudaStreamNonBlocking) != cudaSuccess ||
-        cudaStreamCreateWithFlags(&st.side, cudaStreamNonBlocking) != cudaSuccess ||
+    if (cudaStreamCreateWithPriority(&st.stream, cudaStreamNonBlocking, decode_priority()) != cudaSuccess ||
+        cudaStreamCreateWithPriority(&st.side, cudaStreamNonBlocking, decode_priority()) != cudaSuccess ||
         cudaEventCreateWithFlags(&st.fork, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&st.join, cudaEventDisableTiming) != cudaSuccess) {
         err = "cannot create a CUDA stream";
@@ -52,22 +52,28 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
         blockbytes = bd.layers.size() * 2 * (size_t) (bd.window + 256) * bd.n_kv * bd.head_dim * 2 +
                       (size_t) kWindow * (g.n_embd * 4 + 16) + 64 * 256;
     }
-    const uint64_t dev_bytes = session_bytes(g, m.o.max_context, mtp, m.o.kv_format(), m.o.kv_resident, m.lb, m.le);
-    if (!st.arena.reserve(dev_bytes + blockbytes)) {
-        err = m.o.arch + ": out of device memory for a session of " + std::to_string((long long) m.o.max_context) +
-              " cells (" + std::to_string((unsigned long long) (dev_bytes >> 20)) + " MiB); lower --max-context or --parallel";
-        return false;
-    }
+    // with the KV pool the arena holds no cells: each cache reserves the whole context's range and maps it as it is used
+    const bool pooled = m.o.kv_pool;
+    const bool alt = !pooled || m.sessions_made++ == 0;
     const size_t C = (size_t) g.conv_channels(), HV = (size_t) g.gdn_v_heads;
     st.gdn_floats = (size_t) g.gdn_state * HV * g.gdn_state + C * 3;
     const size_t ng = (size_t) m.n_gdn;
+    const uint64_t dev_bytes = session_bytes(g, pooled ? 0 : m.o.max_context, mtp, m.o.kv_format(), m.o.kv_resident, m.lb, m.le) -
+                               (alt ? 0 : ng * st.gdn_floats * 4);
+    // with the KV pool the session's own buffers are a fixed region of the pool too, mapped while the slot holds a
+    // conversation (kv_back), so an idle slot costs nothing
+    if (pooled) {
+        void* base = st.pooled.add_fixed(dev_bytes + blockbytes, err);
+        if (!base) return false;
+        st.arena.adopt(base, dev_bytes + blockbytes);
+    } else if (!st.arena.reserve(dev_bytes + blockbytes)) {
+        err = m.o.arch + ": out of device memory for a session of " + std::to_string((long long) m.o.max_context) +
+              " cells (" + std::to_string((unsigned long long) (dev_bytes >> 20)) + " MiB); lower --max-context or --max-running";
+        return false;
+    }
     if (ng) {
         st.gdn = st.gdn_first = st.arena.take<float>(ng * st.gdn_floats);
-        st.gdn_alt = st.arena.take<float>(ng * st.gdn_floats);
-        st.rec_qkv = st.arena.take<float>(ng * kWindow * C);
-        st.rec_h = st.arena.take<float>(ng * kWindow * C);
-        st.rec_gate = st.arena.take<float>(ng * kWindow * HV);
-        st.rec_beta = st.arena.take<float>(ng * kWindow * HV);
+        st.gdn_alt = alt ? st.arena.take<float>(ng * st.gdn_floats) : nullptr;
     }
     const size_t cells = (size_t) m.o.max_context * g.n_kv * g.head_dim;
     // with K/V streaming each layer keeps its first `near` cells here and the rest in page-locked host memory
@@ -80,7 +86,7 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
             cudaGetLastError();
             st.far_host = nullptr;
             err = m.o.arch + ": out of page-locked memory for the streamed K/V (" + std::to_string((unsigned long long) (hb >> 20)) +
-                  " MiB); raise --kv-resident or lower --max-context or --parallel";
+                  " MiB); raise --kv-resident or lower --max-context or --max-running";
             return false;
         }
         host = (uint8_t*) st.far_host;
@@ -100,6 +106,28 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
             host = (uint8_t*) (f.v + n_far);
         }
     };
+    const uint64_t kv_row = (uint64_t) g.n_kv * g.head_dim;   // one cell's values
+    // with the KV pool every per-position cache of the session shares one range of the whole context, a position's cells
+    // side by side (core::PooledKv::add_cells), backed on demand (kv_back); the caches in the order the loop below takes them
+    std::vector<void*> cells_at;
+    size_t cell_next = 0;
+    if (pooled) {
+        std::vector<uint64_t> per;
+        for (int i = 0; i < m.n_attn; ++i) {
+            if (m.o.kv_k8v5) per.insert(per.end(), {kernels::kv8_key_bytes(kv_row), kernels::kv8_value_bytes(kv_row)});
+            else if (m.o.kv_quantized())
+                per.insert(per.end(), {kernels::kv_code_bytes(kv_row, m.o.kv_fp4), kernels::kv_code_bytes(kv_row, m.o.kv_fp4),
+                                       kernels::kv_scale_bytes(kv_row, m.o.kv_fp4), kernels::kv_scale_bytes(kv_row, m.o.kv_fp4)});
+            else per.insert(per.end(), {kv_row * 2, kv_row * 2});
+        }
+        if (mtp) per.insert(per.end(), {kv_row * 2, kv_row * 2});
+        if (!per.empty() && st.pooled.add_cells(per, m.o.max_context, cells_at, err) == 0) return false;
+    }
+    // a per-position cache of `per_cell` bytes a cell: from the arena (its first n_near cells), or the pool range's next
+    const auto cache = [&](uint64_t per_cell, uint64_t n_cells) -> void* {
+        if (!pooled) return st.arena.take_bytes((size_t) (per_cell * n_cells));
+        return cells_at[cell_next++];
+    };
     for (int i = 0; i < m.n_attn; ++i) {
         kernels::KvInt8 q8;
         st.far_kv.emplace_back();
@@ -109,13 +137,13 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
             q8.fp4 = f4;
             q8.k8v5 = m.o.kv_k8v5;
             if (m.o.kv_k8v5) {
-                q8.k = st.arena.take<int8_t>(kernels::kv8_key_bytes(n_near));
-                q8.v = st.arena.take<int8_t>(kernels::kv8_value_bytes(n_near));
+                q8.k = (int8_t*) cache(kernels::kv8_key_bytes(kv_row), (uint64_t) near_cells);
+                q8.v = (int8_t*) cache(kernels::kv8_value_bytes(kv_row), (uint64_t) near_cells);
             } else {
-                q8.k = st.arena.take<int8_t>(kernels::kv_code_bytes(n_near, f4));
-                q8.v = st.arena.take<int8_t>(kernels::kv_code_bytes(n_near, f4));
-                q8.ks = st.arena.take<uint16_t>(kernels::kv_scale_bytes(n_near, f4) / 2);
-                q8.vs = st.arena.take<uint16_t>(kernels::kv_scale_bytes(n_near, f4) / 2);
+                q8.k = (int8_t*) cache(kernels::kv_code_bytes(kv_row, f4), (uint64_t) near_cells);
+                q8.v = (int8_t*) cache(kernels::kv_code_bytes(kv_row, f4), (uint64_t) near_cells);
+                q8.ks = (uint16_t*) cache(kernels::kv_scale_bytes(kv_row, f4), (uint64_t) near_cells);
+                q8.vs = (uint16_t*) cache(kernels::kv_scale_bytes(kv_row, f4), (uint64_t) near_cells);
             }
             st.kc.push_back(nullptr);
             st.vc.push_back(nullptr);
@@ -124,14 +152,15 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
                 return false;
             }
         } else {
-            st.kc.push_back(st.arena.take<uint16_t>(n_near));
-            st.vc.push_back(st.arena.take<uint16_t>(n_near));
+            st.kc.push_back((uint16_t*) cache(kv_row * 2, (uint64_t) near_cells));
+            st.vc.push_back((uint16_t*) cache(kv_row * 2, (uint64_t) near_cells));
         }
+        q8.cs = st.pooled.stride();   // (the fp16 caches' too)
         st.kq.push_back(q8);
     }
     if (mtp) {
-        st.mtp_kc = st.arena.take<uint16_t>(cells);
-        st.mtp_vc = st.arena.take<uint16_t>(cells);
+        st.mtp_kc = (uint16_t*) cache(kv_row * 2, (uint64_t) m.o.max_context);
+        st.mtp_vc = (uint16_t*) cache(kv_row * 2, (uint64_t) m.o.max_context);
         st.hid = st.arena.take<float>((size_t) kWindow * g.n_embd);
         st.tail = st.arena.take<float>(g.n_embd);
         st.chain = st.arena.take<float>(2 * (size_t) g.n_embd);
@@ -169,20 +198,36 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
         err = m.o.arch + ": a session's buffers do not fit its arena";
         return false;
     }
-    if (ng && cudaMemsetAsync(st.gdn, 0, ng * st.gdn_floats * 4, st.stream) != cudaSuccess) {
+    if (pooled) {   // what a running slot takes from the pool at least: its own region, a step of every cache, its graphs
+        st.pooled.set_unmapped(kSessionGraphs);
+        m.last_fixed = st.pooled.least_backing();
+    }
+    // (a pooled region is cleared as it is mapped)
+    if (!pooled && ng && cudaMemsetAsync(st.gdn, 0, ng * st.gdn_floats * 4, st.stream) != cudaSuccess) {
         err = "clearing the recurrent state failed";
         return false;
     }
     return cudaStreamSynchronize(st.stream) == cudaSuccess;
 }
 
-// What init_state made, on the current device (the arena frees itself).
-void free_state(SessionState& st) {
+// The session's own window graphs gone (captured again on their next run, at the same addresses).
+void drop_graphs(SessionState& st) {
     for (cudaGraphExec_t& e : st.mtp_wg)
-        if (e) cudaGraphExecDestroy(e);
+        if (e) {
+            cudaGraphExecDestroy(e);
+            e = nullptr;
+        }
     for (auto& per_buffer : st.wg)
         for (cudaGraphExec_t& e : per_buffer)
-            if (e) cudaGraphExecDestroy(e);
+            if (e) {
+                cudaGraphExecDestroy(e);
+                e = nullptr;
+            }
+}
+
+// What init_state made, on the current device (the arena frees itself).
+void free_state(SessionState& st) {
+    drop_graphs(st);
     if (st.stream) cudaStreamDestroy(st.stream);
     if (st.side) cudaStreamDestroy(st.side);
     if (st.fork) cudaEventDestroy(st.fork);
@@ -221,6 +266,7 @@ public:
     }
 
     bool copy_drafts() const override { return max_window() > 1; }
+    MtpHist* hist_out_ = nullptr;   // set by a batched settle: the drafter's history is collected here, not run
 
     // The block drafter's width for n drafts: its own block, or wider (up to the window) right after a window that kept
     // most of a block, so a run of accepted drafts can grow past the block; the policy reads each draft's confidence.
@@ -230,6 +276,9 @@ public:
     // the anchor, each later step its own output with the draft before it; all on the stream, read by draft_end.
     Result draft_begin(int32_t anchor, int64_t pos, int n) override {
         n_draft_ = 0;
+        // drafts need cells past the next window's: a pool too short for them leaves this window undrafted
+        if (Result b = kv_back(std::min<int64_t>(pos + n + 1, m_.o.max_context)); !b.ok())
+            return b.status == Status::Refused ? Result{} : b;
         if (block_) {
             // the GDN commit runs beside the drafter (which reads none of its rows); the stream waits for it after
             // the drafter's work, so whatever comes next sees the committed state
@@ -292,16 +341,77 @@ public:
         for (int i = 0; i < count; ++i)
             if (!ss[(size_t) i]->done_ && cudaEventCreateWithFlags(&ss[(size_t) i]->done_, cudaEventDisableTiming) != cudaSuccess)
                 return fail(m_.o.arch + ": no event");
-        // each session's settle (the drafter's history through the shared scratch) starts after the previous one's
-        for (int i = 0; i < count; ++i) {
-            if (i > 0) cudaStreamWaitEvent(ss[(size_t) i]->st_.stream, ss[(size_t) i - 1]->done_, 0);
-            if (Result r = ss[(size_t) i]->settle(pos[i]); !r.ok()) return r;
-            cudaEventRecord(ss[(size_t) i]->done_, ss[(size_t) i]->st_.stream);
-        }
+        // each session's settle (its commit), its drafter history collected; then every history as one batch on the first
+        // session's stream, after every session's settle
         const cudaStream_t s0 = ss[0]->st_.stream;
-        cudaStreamWaitEvent(s0, ss[(size_t) count - 1]->done_, 0);
+        std::vector<MtpHist> hist((size_t) count);
+        for (int i = 0; i < count; ++i) {
+            ss[(size_t) i]->hist_out_ = &hist[(size_t) i];
+            const Result r = ss[(size_t) i]->settle(pos[i]);
+            ss[(size_t) i]->hist_out_ = nullptr;
+            if (!r.ok()) return r;
+            cudaEventRecord(ss[(size_t) i]->done_, ss[(size_t) i]->st_.stream);
+            cudaStreamWaitEvent(s0, ss[(size_t) i]->done_, 0);
+        }
+        {
+            std::vector<MtpHist> act;
+            for (const MtpHist& h : hist)
+                if (h.st) act.push_back(h);
+            std::string err;
+            for (size_t a = 0; a < act.size();) {   // passes of at most kBatch rows
+                size_t b = a;
+                int rows = 0;
+                while (b < act.size() && rows + act[b].n + 1 <= kBatch) rows += act[b++].n + 1;
+                if (b == a) ++b;
+                if (!mtp_history_batch(m_, act.data() + a, (int) (b - a), s0, err)) return fail(err);
+                a = b;
+            }
+            for (const MtpHist& h : act)   // the last kept row waits for the token after it
+                cudaMemcpyAsync(h.st->tail, h.st->hid + (size_t) (h.n - 1) * g_.n_embd, (size_t) g_.n_embd * sizeof(float),
+                                cudaMemcpyDeviceToDevice, s0);
+        }
+        // the chains step by step, every chain that goes on as one row of a batched drafter step (mtp_batch)
+        std::vector<int> want((size_t) count, 0);
+        int most = 0;
+        for (int i = 0; i < count; ++i) {
+            Session& se = *ss[(size_t) i];
+            se.n_draft_ = 0;
+            if (se.max_window() < 2 || pos[i] < 1 || m_.o.max_context - pos[i] <= 1) continue;
+            if (se.st_.tail_cell != pos[i] - 1) return fail(m_.o.arch + ": the drafter has no row before position " + std::to_string((long long) pos[i]));
+            want[(size_t) i] = (int) std::min<int64_t>(std::clamp(n[i], 1, se.max_window() - 1), m_.o.max_context - pos[i] - 1);
+            if (Result b = se.kv_back(pos[i] + want[(size_t) i] + 1); !b.ok()) {   // a pool too short for drafts: none
+                if (b.status != Status::Refused) return b;
+                want[(size_t) i] = 0;
+                continue;
+            }
+            cudaMemcpyAsync(se.st_.win_tok, &anchors[i], sizeof(int32_t), cudaMemcpyHostToDevice, s0);
+            most = std::max(most, want[(size_t) i]);
+        }
+        std::vector<MtpRow> rows;
+        std::string err;
+        for (int k = 0; k < most; ++k) {
+            rows.clear();
+            for (int i = 0; i < count; ++i) {
+                if (k >= want[(size_t) i]) continue;
+                SessionState& st = ss[(size_t) i]->st_;
+                const int H = g_.n_embd;
+                MtpRow r;
+                r.st = &st;
+                r.hid = k == 0 ? st.tail : st.chain + (size_t) ((k - 1) & 1) * H;
+                r.tok = k == 0 ? st.win_tok : reinterpret_cast<const int32_t*>(st.lp + (size_t) (k - 1) * kernels::kLogprobStride + 2);
+                r.c0 = pos[i] - 1 + k;
+                r.pos3 = k == 0 ? st.tail_pos3 : nullptr;
+                r.out = st.chain + (size_t) (k & 1) * H;
+                r.lp = st.lp + (size_t) k * kernels::kLogprobStride;
+                rows.push_back(r);
+            }
+            if (!mtp_batch(m_, rows.data(), (int) rows.size(), s0, err)) return fail(err);
+        }
         for (int i = 0; i < count; ++i)
-            if (Result r = ss[(size_t) i]->draft_chain(anchors[i], pos[i], n[i], s0); !r.ok()) return r;
+            if (want[(size_t) i] > 0) {
+                ss[(size_t) i]->st_.tail_cell = -1;   // cell pos - 1 holds the right pair now
+                ss[(size_t) i]->n_draft_ = want[(size_t) i];
+            }
         cudaEventRecord(ss[0]->done_, s0);
         for (int i = 1; i < count; ++i) cudaStreamWaitEvent(ss[(size_t) i]->st_.stream, ss[0]->done_, 0);
         return {};
@@ -414,6 +524,7 @@ public:
     Result decode_window(const model::DecodeRequest& r) override {
         if (r.n_tokens < 1 || r.n_tokens > kWindow) return fail(m_.o.arch + ": a decode window of " + std::to_string(r.n_tokens) + " rows");
         if (r.pos + r.n_tokens > m_.o.max_context) return fail(m_.o.arch + ": the window passes the context");
+        if (Result b = kv_back(r.pos + r.n_tokens); !b.ok()) return b;
         if (Result s = settle(r.pos); !s.ok()) return s;
         const int T = r.n_tokens;
         int32_t pos3[kWindow * 3];
@@ -435,6 +546,12 @@ public:
     }
 
     int batch_rows() const override { return kBatch; }
+    // the dense stack's products are compute-bound past a few rows: from kOneRowSlots slots a round takes one row a slot
+    // (no drafts, and a one-row window writes its state in place, so no state commit either)
+    int round_rows(int slots) const override {
+        if (g_.moe_experts == 0) return slots >= kOneRowSlots ? slots : kRoundRows;
+        return std::min(kBatch, std::max(kRoundRows, 2 * slots));   // past 32 slots two rows a slot (a draft each)
+    }
 
 protected:
     // ---- several sessions' windows as one batch, on model/batch_driver.hpp: each session is settled (its commit on its side
@@ -451,6 +568,10 @@ protected:
     bool batch_reserve(const model::DecodeRequest& r, std::string& err) override {
         if (r.n_tokens < 1 || r.n_tokens > kWindow) {
             err = "a decode window of " + std::to_string(r.n_tokens) + " rows";
+            return false;
+        }
+        if (Result b = kv_back(r.pos + r.n_tokens); !b.ok()) {
+            err = b.message;
             return false;
         }
         if (Result s = settle(r.pos, true); !s.ok()) {
@@ -530,6 +651,8 @@ public:
 
     Result prefill_chunk(const model::PrefillRequest& r) override {
         if (r.n_tokens == 0) return {};
+        const core::OnDevice on(m_.dev);   // the read may run on a worker thread (beside other sessions' windows)
+        if (Result b = kv_back(r.pos + r.n_tokens); !b.ok()) return b;
         if (r.n_tokens < 0 || r.pos < 0 || r.pos + r.n_tokens > m_.o.max_context) return fail(m_.o.arch + ": the prompt passes the context");
         if (Result s = settle(r.pos); !s.ok()) return s;
         if (m_.split && !drafter_) {   // the layer split: the chunks pipelined over the two cards
@@ -542,15 +665,33 @@ public:
             if (prompt_split_read(*m_.prompt_split, m_, st_, r.tokens, r.n_tokens, r.pos, r.progress, r.stop, err)) return {};
             if (!err.empty()) return fail(err);
         }
+        // the chunks run on the model's prompt stream (the lowest priority: decode windows of other sessions may run beside
+        // them), after whatever the session queued; the session's own stream waits for them
+        const cudaStream_t ps = m_.pre_stream;
+        cudaEventRecord(m_.pre_in, st_.stream);
+        cudaStreamWaitEvent(ps, m_.pre_in, 0);
+        struct OnPrompt {
+            SessionState& st;
+            Model& m;
+            cudaStream_t own, ps;
+            ~OnPrompt() {
+                cudaEventRecord(m.pre_out, ps);
+                cudaStreamWaitEvent(own, m.pre_out, 0);
+                st.stream = own;
+            }
+        } on_prompt{st_, m_, st_.stream, ps};
+        st_.stream = ps;
         std::vector<int32_t> pos3;
         if (std::string e; !m_.ensure_chunk(e)) return fail(e);   // sets m_.chunk
         for (int at = 0; at < r.n_tokens;) {
-            const int n = std::min(m_.chunk, r.n_tokens - at);
+            // the canonical chunk grid: a chunk ends at the next multiple of the chunk of the absolute position, or at the end of
+            // the read, so a prompt's chunks are the same however its reads are cut (a resumed read, a batch admission's)
             const int64_t p = r.pos + at;
+            const int n = (int) std::min<int64_t>(m_.chunk - p % m_.chunk, r.n_tokens - at);
             pos3.resize((size_t) n * 3);
             for (int t = 0; t < n; ++t) pos3[(size_t) t * 3] = pos3[(size_t) t * 3 + 1] = pos3[(size_t) t * 3 + 2] = (int32_t) (p + t + st_.rope_delta);
             std::string err;
-            if (!forward_chunk(m_, st_, r.tokens + at, nullptr, n, p, pos3.data(), err)) return fail(err);
+            if (!forward_chunk(m_, st_, r.tokens + at, nullptr, n, p, pos3.data(), err, r.beside)) return fail(err);
             if (cudaStreamSynchronize(st_.stream) != cudaSuccess) return fail(m_.o.arch + ": " + cudaGetErrorString(cudaGetLastError()));
             at += n;
             if (r.progress) r.progress(at);
@@ -590,6 +731,7 @@ public:
     Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid image_grid) override {
         if (n_rows == 0) return {};
         if (n_rows < 0 || pos < 0 || pos + n_rows > m_.o.max_context) return fail(m_.o.arch + ": the image passes the context");
+        if (Result b = kv_back(pos + n_rows); !b.ok()) return b;
         if (Result s = settle(pos); !s.ok()) return s;
         // one grid of merged rows: row j at (t, h, w) = (p, p + j / nx, p + j % nx), the text after it at p + max(nx, ny)
         const int64_t p = pos + st_.rope_delta;
@@ -722,6 +864,35 @@ public:
         }
         return *s;
     }
+    // ---- the KV pool (model/adapter.hpp, core/pooled_kv.hpp): the caches' first `positions` cells backed from the model's pool
+    Result kv_back(int64_t positions) override {
+        if (st_.pooled.empty()) return {};
+        const core::OnDevice on(m_.dev);
+        bool refused = false;
+        std::string err;
+        // new pages are cleared on the model's clear stream (the greatest priority, nothing queued on it)
+        if (st_.pooled.back(std::min<int64_t>(positions, m_.o.max_context), m_.kv_pool, m_.clear_stream, refused, err)) return {};
+        return {refused ? Status::Refused : Status::Error, m_.o.arch + ": " + err};
+    }
+    // a slot that holds nothing gives back its own buffers and its window graphs (their memory is counted in the pool's)
+    void kv_trim(int64_t positions) override {
+        const core::OnDevice on(m_.dev);
+        if (positions <= 0 && !st_.pooled.empty()) {
+            if (!sync_chain(st_)) return;
+            drop_graphs(st_);
+        }
+        st_.pooled.trim(positions, m_.kv_pool);
+    }
+    std::string kv_pool_line() const override {
+        if (st_.pooled.empty()) return {};
+        char line[200];
+        std::snprintf(line, sizeof line, "KV pool %.0f of %.0f MiB free, this slot backs %lld positions (%.0f MiB)",
+                      (double) m_.kv_pool.pool.free() / 1048576.0, (double) m_.kv_pool.pool.budget() / 1048576.0,
+                      (long long) st_.pooled.backed(), (double) st_.pooled.backing() / 1048576.0);
+        return line;
+    }
+    int64_t kv_bytes() const override { return st_.pooled.empty() ? -1 : (int64_t) st_.pooled.backing(); }
+
     size_t cells_bytes(int64_t positions) const override {
         const size_t main = m_.o.kv_k8v5 ? q_row() + v_row()
                           : m_.o.kv_int8 ? 2 * (q_row() + q_row() / q_per_scale())
@@ -733,12 +904,13 @@ public:
         if (positions < 0 || positions > m_.o.max_context) return fail(m_.o.arch + ": invalid cell count");
         if (!sync_chain(st_)) return fail(m_.o.arch + ": " + cudaGetErrorString(cudaGetLastError()));
         kv.clear();
-        // a layer's array: its first `split` bytes on the card (`dev`), the rest streamed (`far`, host memory)
-        const auto down = [&](const void* dev, const void* far_buf, size_t split, core::ConversationBuffer& to, size_t bytes) {
+        // a layer's array: its first `split` bytes on the card (`dev`, cells cs_now apart), the rest streamed (`far`, host memory)
+        int64_t cs_now = 0;
+        const auto down = [&](const void* dev, const void* far_buf, size_t split, core::ConversationBuffer& to, size_t bytes, size_t row) {
             to.resize_for_overwrite(bytes);
             return to.visit(0, to.size(), [&](uint8_t* p, size_t n, size_t at) {
                 const size_t a = at < split ? std::min(n, split - at) : 0;
-                return (a == 0 || basalt::core::device_copy(p, (const uint8_t*) dev + at, a, cudaMemcpyDeviceToHost) == cudaSuccess) &&
+                return (a == 0 || core::cells_copy(p, (uint8_t*) dev, at, a, row, cs_now, true)) &&
                        (a == n || basalt::core::device_copy(p + a, (const uint8_t*) far_buf + (at + a - split), n - a, cudaMemcpyDefault) == cudaSuccess);
             });
         };
@@ -747,6 +919,7 @@ public:
             size_t j = i;
             const SessionState& ls = mtp ? st_ : kv_state(j);
             const core::OnDevice on(ls.dev);
+            cs_now = ls.pooled.stride();
             const bool quant = !mtp && m_.o.kv_quantized();
             const bool k5 = !mtp && m_.o.kv_k8v5;
             core::ConversationKv k;
@@ -764,12 +937,13 @@ public:
             bool ok;
             if (quant) {
                 const kernels::KvInt8& q = ls.kq[j];
-                ok = down(q.k, f.q8.k, split, k.k, rows) && down(q.v, f.q8.v, vsplit, k.v, vrows);
+                ok = down(q.k, f.q8.k, split, k.k, rows, q_row()) && down(q.v, f.q8.v, vsplit, k.v, vrows, v_row());
                 if (ok && !k5)
-                    ok = down(q.ks, f.q8.ks, split / q_per_scale(), k.k_scale, rows / q_per_scale()) &&
-                         down(q.vs, f.q8.vs, split / q_per_scale(), k.v_scale, rows / q_per_scale());
+                    ok = down(q.ks, f.q8.ks, split / q_per_scale(), k.k_scale, rows / q_per_scale(), q_row() / q_per_scale()) &&
+                         down(q.vs, f.q8.vs, split / q_per_scale(), k.v_scale, rows / q_per_scale(), q_row() / q_per_scale());
             } else {
-                ok = down(mtp ? st_.mtp_kc : ls.kc[j], f.k, split, k.k, rows) && down(mtp ? st_.mtp_vc : ls.vc[j], f.v, split, k.v, rows);
+                ok = down(mtp ? st_.mtp_kc : ls.kc[j], f.k, split, k.k, rows, row_bytes(false)) &&
+                     down(mtp ? st_.mtp_vc : ls.vc[j], f.v, split, k.v, rows, row_bytes(false));
             }
             if (!ok) return fail("reading the KV cells back failed");
             kv.push_back(std::move(k));
@@ -781,10 +955,12 @@ public:
         if (!sync_chain(st_)) return fail(m_.o.arch + ": " + cudaGetErrorString(cudaGetLastError()));
         if (kv.size() != kv_layers() + (drafter_ ? 1 : 0)) return fail(m_.o.arch + ": a parked conversation has other caches");
         if (positions < 0 || positions > m_.o.max_context) return fail(m_.o.arch + ": a parked conversation is longer than the context");
-        const auto up = [&](void* dev, void* far_buf, size_t split, const core::ConversationBuffer& from, size_t bytes) {
+        if (Result b = kv_back(positions); !b.ok()) return b;
+        int64_t cs_now = 0;
+        const auto up = [&](void* dev, void* far_buf, size_t split, const core::ConversationBuffer& from, size_t bytes, size_t row) {
             return from.size() >= bytes && from.visit(0, bytes, [&](const uint8_t* p, size_t n, size_t at) {
                 const size_t a = at < split ? std::min(n, split - at) : 0;
-                return (a == 0 || basalt::core::device_copy((uint8_t*) dev + at, p, a, cudaMemcpyHostToDevice) == cudaSuccess) &&
+                return (a == 0 || core::cells_copy(const_cast<uint8_t*>(p), (uint8_t*) dev, at, a, row, cs_now, false)) &&
                        (a == n || basalt::core::device_copy((uint8_t*) far_buf + (at + a - split), p + a, n - a, cudaMemcpyDefault) == cudaSuccess);
             });
         };
@@ -793,6 +969,7 @@ public:
             size_t j = i;
             const SessionState& ls = mtp ? st_ : kv_state(j);
             const core::OnDevice on(ls.dev);
+            cs_now = ls.pooled.stride();
             const bool quant = !mtp && m_.o.kv_quantized();
             const bool k5 = !mtp && m_.o.kv_k8v5;
             const core::ConversationKv& k = kv[i];
@@ -807,12 +984,13 @@ public:
             bool ok;
             if (quant) {
                 const kernels::KvInt8& q = ls.kq[j];
-                ok = up(q.k, f.q8.k, split, k.k, rows) && up(q.v, f.q8.v, vsplit, k.v, vrows);
+                ok = up(q.k, f.q8.k, split, k.k, rows, q_row()) && up(q.v, f.q8.v, vsplit, k.v, vrows, v_row());
                 if (ok && !k5)
-                    ok = up(q.ks, f.q8.ks, split / q_per_scale(), k.k_scale, rows / q_per_scale()) &&
-                         up(q.vs, f.q8.vs, split / q_per_scale(), k.v_scale, rows / q_per_scale());
+                    ok = up(q.ks, f.q8.ks, split / q_per_scale(), k.k_scale, rows / q_per_scale(), q_row() / q_per_scale()) &&
+                         up(q.vs, f.q8.vs, split / q_per_scale(), k.v_scale, rows / q_per_scale(), q_row() / q_per_scale());
             } else {
-                ok = up(mtp ? st_.mtp_kc : ls.kc[j], f.k, split, k.k, rows) && up(mtp ? st_.mtp_vc : ls.vc[j], f.v, split, k.v, rows);
+                ok = up(mtp ? st_.mtp_kc : ls.kc[j], f.k, split, k.k, rows, row_bytes(false)) &&
+                     up(mtp ? st_.mtp_vc : ls.vc[j], f.v, split, k.v, rows, row_bytes(false));
             }
             if (!ok) return fail(m_.o.arch + ": a parked conversation has other caches");
         }
@@ -920,6 +1098,7 @@ private:
             st_.dctx_from = 0;
             wide_ = false;
             st_.alt_ready = false;
+            st_.state_written = false;
             if (m_.n_gdn &&
                 cudaMemsetAsync(st_.gdn, 0, (size_t) m_.n_gdn * st_.gdn_floats * 4, st_.stream) != cudaSuccess)
                 return fail("clearing the recurrent state failed");
@@ -927,6 +1106,7 @@ private:
             if (!each_later_card([&](Model& card, SessionState& ss, int dev) {
                 const core::OnDevice on(dev);
                 ss.alt_ready = false;
+                ss.state_written = false;
                 if (card.n_gdn &&
                     cudaMemsetAsync(ss.gdn, 0, (size_t) card.n_gdn * ss.gdn_floats * 4, ss.stream) != cudaSuccess)
                     cleared = false;
@@ -955,10 +1135,15 @@ private:
         };
         const bool swapped = take_row(st_);
         st_.alt_ready = false;
+        // a batch window of one row wrote its state in place: the row is kept (it cannot be undone) and only the conv
+        // history is committed
+        const bool written = st_.state_written;
+        st_.state_written = false;
+        if (written && n != 1) return fail(m_.o.arch + ": a one-row window's state was written in place and its row is not kept");
         if (n > 0 && !swapped && m_.n_gdn) {
             cudaEventRecord(st_.fork, st_.stream);
             cudaStreamWaitEvent(st_.side, st_.fork, 0);
-            commit_window(m_, st_, (int) n, st_.side);
+            commit_window(m_, st_, (int) n, st_.side, written);
             cudaEventRecord(st_.join, st_.side);
             commit_pending_ = true;
         }
@@ -966,10 +1151,12 @@ private:
             const core::OnDevice on(dev);
             const bool card_swapped = take_row(ss);
             ss.alt_ready = false;
+            const bool card_written = ss.state_written;
+            ss.state_written = false;
             if (n > 0 && !card_swapped && card.n_gdn) {
                 cudaEventRecord(ss.fork, ss.stream);
                 cudaStreamWaitEvent(ss.side, ss.fork, 0);
-                commit_window(card, ss, (int) n, ss.side);
+                commit_window(card, ss, (int) n, ss.side, card_written);
                 cudaEventRecord(ss.join, ss.side);
                 commit_pending_ = true;
             }
@@ -978,6 +1165,12 @@ private:
         if (block_ && n > 0) {   // the kept rows become the block drafter's context
             std::string err;
             if (!block_ctx_window(m_, st_, (int) n, pend_pos_, err)) return fail(err);
+        }
+        if (drafter_ && n > 0 && hist_out_ != nullptr) {   // the batched settle runs the history for several sessions at once
+            *hist_out_ = {&st_, (int) n, pend_pos_, st_.tail_cell == pend_pos_ - 1};
+            st_.tail_cell = pend_pos_ + n - 1;   // (the tail row moves once the batch has run)
+            st_.tail_pos3[0] = st_.tail_pos3[1] = st_.tail_pos3[2] = (int32_t) (st_.tail_cell + st_.rope_delta);
+            return {};
         }
         if (drafter_ && n > 0) {
             // the drafter's history: the waiting row with the window's first token, then each kept row with the next
@@ -1080,6 +1273,8 @@ private:
     };
 
     static constexpr int kHistoryCap = 4096;
+    static constexpr int kOneRowSlots = 16;
+    static constexpr int kRoundRows = 64;   // the rows a round of few slots fills (one window gemm group)
     Model& m_;
     const Geometry& g_;
     SessionState st_;

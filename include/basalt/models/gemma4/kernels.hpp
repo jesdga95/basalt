@@ -16,6 +16,7 @@
 namespace basalt::models::gemma4 {
 
 constexpr int kRows = 16;          ///< rows of a decode window (one conversation's or a batch's): the products' columns
+constexpr int kBatchRows = 64;     ///< rows of a batch window of a dense pack's slots (a pack with experts keeps kRows)
 constexpr int kMaxHeads = 32;      ///< query heads a layer may have
 constexpr int kMaxGroup = 16;      ///< query heads per key/value head
 
@@ -50,7 +51,18 @@ struct SegKv {
     void* k = nullptr;
     void* v = nullptr;
     int64_t cap = 0;
+    /// Bytes from one cell to the next in `k` and in `v`: a conversation's caches in one range, a position's cells side by
+    /// side (core::PooledKv::add_cells). 0: [cap][n_kv][hd] alone.
+    int64_t cs = 0, vcs = 0;
 };
+/// Head `h`'s first element (of `eb` bytes) in cell `cell` of a cache of n_kv heads of `hd` elements, cells `cs` bytes apart
+/// (0: end to end).
+#if defined(__CUDACC__)
+__host__ __device__
+#endif
+inline int64_t kv_elem(int64_t cs, int64_t cell, int n_kv, int h, int hd, int eb) {
+    return cs ? cell * (cs / eb) + (int64_t) h * hd : (cell * n_kv + h) * hd;
+}
 /// The caches of the rows of one call: segment i's rows (at.row0[i]..) take c[i]'s; at.n = 0: every row takes c[0].
 struct KvSegs {
     basalt::kernels::WindowSegs at;

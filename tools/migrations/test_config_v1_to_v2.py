@@ -72,6 +72,16 @@ class Migration(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Basalt requires v2 config"):
                 load_config_file(str(src), build_parser())
 
+    def test_parallel_is_kept_with_a_note(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = Path(d) / "old.json"
+            src.write_text(json.dumps(OLD))
+            code, printed, err = self.run_it(str(src))
+            self.assertEqual((code, json.loads(printed)["models"][0]["parallel"]), (0, 4))
+            self.assertIn("max-running", err)
+            src.write_text(json.dumps({"server": {"model": "m.basalt"}}))
+            self.assertEqual(self.run_it(str(src))[2], "")
+
     def test_an_output_file_must_be_new(self):
         with tempfile.TemporaryDirectory() as d:
             src = Path(d) / "old.json"

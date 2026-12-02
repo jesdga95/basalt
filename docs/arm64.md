@@ -1,8 +1,8 @@
 # Arm64 and the integrated Blackwell GPU
 
-Basalt builds for Arm64 Linux with an integrated Blackwell GPU of compute capability 12.1: the GB10 of the DGX Spark and the
-machines built on it. A build is for one CPU architecture and one compute capability. x86-64 with 12.0 is the default and is
-described in [platforms](platforms.md). Windows on Arm is not supported.
+Basalt builds for Arm64 with an integrated Blackwell GPU of compute capability 12.1: on Linux, the GB10 of the DGX Spark and the
+machines built on it; on Windows on Arm, the N1X of the RTX Spark laptops. A build is for one CPU architecture and one compute
+capability. x86-64 with 12.0 is the default and is described in [platforms](platforms.md).
 
 ## Building
 
@@ -25,6 +25,11 @@ ctest --test-dir build -L cpu -LE avx512 -j 8 --output-on-failure
 A binary holds the code of one capability and refuses a card of another at start.
 
 The tests that need a GPU run on the machine as they do on x86. The AVX tests and benches of the x86 kernels are not built on Arm64.
+
+### Windows on Arm
+
+No release archive: build as in [building on Windows](platforms.md#building-on-windows), from an Arm64 developer prompt
+(`vcvarsarm64.bat`) with the CUDA 13 toolkit for Windows on Arm (13.5 and MSVC 19.52 tested), and serve with an Arm64 Python.
 
 ## What an Arm64 build changes
 
@@ -55,6 +60,12 @@ The planner sizes the weights and caches from what is available and keeps the re
 comes out of the same pool, so `--vram-reserve-mib` and `--ram-reserve-mib` together are the room left for the rest of the system.
 The reserve has no integrated-GPU default: set it to what the OS and anything else on the machine need (a few GiB).
 
+Under Windows the GPU has memory of its own: a carve-out sized in the NVIDIA Control Panel, which Windows does not see; a larger
+one holds more experts on the GPU and leaves Windows less RAM. `cudaMemGetInfo` adds a shared segment of Windows' RAM to the
+carve-out and leaves out what the virtual memory API maps (the elastic KV, a segmented expert cache), so the planners read each
+figure as at most NVML's, which counts the carve-out alone. The GPU has no DXGI non-local budget: host registrations take what the
+driver grants, as on Linux.
+
 ## Benchmarks
 
 NVML reads an integrated GPU's name only: no memory size, power limit or PCIe link. `basalt-bench --hardware` shows it as
@@ -69,8 +80,12 @@ experts are not bit-identical to an x86 build.
 
 ## Limits
 
-- Linux only. The platform seams have no Windows-on-Arm body.
+- Windows on Arm has no release archive or CI, and its quality is not measured. `basalt-bench --community` writes no row there:
+  NVML gives the N1X a memory size, so the bench takes it for a discrete card, whose power limit NVML cannot read.
+- Windows on Arm: with the display off (Modern Standby) the driver moves the GPU's memory out to RAM and the page file, and a
+  running engine stalls. Keep the display on while Basalt serves.
 - The GPU kernels are the ones of the discrete card, compiled for 12.1; nothing is tuned for the integrated GPU's memory.
 - Output of the NEON kernels is not bit-identical to the x86 kernels: greedy tokens can differ from an x86 build of the same pack
   when experts run on the CPU.
+- No NEON EXL3 kernels: an EXL3 pack is refused on Arm64.
 - No NEON MXFP4 dot: a pack with MXFP4 experts (DeepSeek UD-Q2_K_XL) needs them on the GPU on Arm64.

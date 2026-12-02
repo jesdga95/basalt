@@ -118,7 +118,7 @@ public:
 
     PreTokenizer pretokenizer() const override { return {"hy_v4", pretok_hy4}; }
     int max_slots() const override { return kMaxWindow; }   // one row each of a window
-    program::GpuModes gpu_modes() const override { return {kMaxSecondCards + 1, 0, 0, true}; }   // peer: experts by layer block; peer_ada: ops.cu builds for sm_89
+    program::GpuModes gpu_modes() const override { return {kMaxSecondCards + 1, 2, 0, true}; }   // peer: experts by layer block; split: the layer split; peer_ada: ops.cu builds for sm_89
     const char* model_name(const core::Json&) const override { return "Hy4-flash"; }
 
     // --kv (the sparse layers' latent rows, fp16 by default or fp8), --ple-io (Engram table reads) and, DFLY HOOK, --spec and its companions as DeepSeek's

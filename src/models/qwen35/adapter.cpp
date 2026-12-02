@@ -169,12 +169,22 @@ public:
             if (!dense::warm_prompt_split(*model_, err)) return {model::Status::Error, err};
             core::log_prompt_split("basalt qwen35", {stage_});
         }
+        const uint64_t reserve = (uint64_t) std::max(req.vram_reserve_mib, 0) << 20;
         for (int i = 0; i < std::max(req.sessions, 1); ++i) {
             std::string err;
+            // with the KV pool a slot costs nothing idle: slots past the first are made while the pool still holds one
+            // conversation of the whole context (running slots are admitted by its pages)
+            if (i > 0 && !dense::room_for_session(*model_, reserve)) {
+                basalt::log::info("basalt qwen35", "%d slots of %d: the next would leave the KV pool short of one conversation "
+                                  "of the whole context", i, req.sessions);
+                break;
+            }
             std::unique_ptr<model::ModelSession> s = dense::make_session(*model_, err);
             if (!s) return {model::Status::Error, err};
             sessions.push_back(std::move(s));
         }
+        if (std::string err; !dense::size_kv_pool(*model_, reserve, err))
+            return {model::Status::Error, err};
         return {};
     }
 
@@ -209,6 +219,9 @@ private:
         moe_ = is_moe(gg);
         dense::Options o = run_options(gg, req.max_context, req.sessions, req.spec, req.draft, req.vision, req.kv, req.kv_resident,
                                        req.diag_mtp_drafter);
+        // with every cell on the main card (one card, or a peer that only reads prompts' last layers), the sessions' cells
+        // come from a pool (dense::Options::kv_pool); a layer split's later layers keep their cells on the cards that hold them
+        o.kv_pool = req.kv_pool && req.gpus.mode != program::GpuMode::Split && o.kv_resident == 0;
         const bool want_block = o.drafter == dense::Drafter::Block, want_mtp = o.drafter == dense::Drafter::Mtp;
         if (moe_ && (req.gpus.cards.size() > 1 || want_block)) {
             err = "qwen35moe: one card and the pack's MTP drafter only";
@@ -358,9 +371,12 @@ private:
             core::model_sources(file, srcs);
             o.mmproj = srcs.vision;
         }
+        // with the KV pool a session holds no cells and the slots are made as the memory allows (attach): one slot and one
+        // conversation of the whole context must fit
+        const bool mtp = o.drafter == dense::Drafter::Mtp;
+        const uint64_t full_s = dense::session_bytes(g, o.max_context, mtp, o.kv_format(), o.kv_resident, 0, split_at_);
         const uint64_t need_b = dense::shared_bytes(g, o.max_context, o.kv_format(), o.kv_resident) +
-                                (uint64_t) o.sessions * dense::session_bytes(g, o.max_context, o.drafter == dense::Drafter::Mtp, o.kv_format(),
-                                                                             o.kv_resident, 0, split_at_) +
+                                (o.kv_pool ? full_s : (uint64_t) o.sessions * full_s) +
                                 (req.gpus.cards.size() < 2 ? 0
                                  : split_at_ > 0           ? dense::stage_main_bytes(g, w.dflash)
                                                            : dense::prompt_split_main_bytes(g, w.dflash, o.max_context));
@@ -372,7 +388,7 @@ private:
         if (need_b + reserve + (512ull << 20) > free_b) {
             err = "qwen35: " + std::to_string((long long) o.sessions) + " session(s) of " + std::to_string((long long) o.max_context) +
                   " cells need " + std::to_string((unsigned long long) (need_b >> 20)) + " MiB, " +
-                  std::to_string((unsigned long long) (free_b >> 20)) + " MiB are free; lower --max-context or --parallel";
+                  std::to_string((unsigned long long) (free_b >> 20)) + " MiB are free; lower --max-context or --max-running";
             return false;
         }
         model_ = dense::make_model(g, w, o, err);
@@ -413,7 +429,7 @@ private:
         for (uint64_t b : s.layer) all += b;
         if (all > s.room[0]) {
             err = "gpu-mode peer: Qwen3.8-27B and its cells need " + model::gib(all) + " on " + req.gpus.cards[0].label + ", " +
-                  model::gib(s.room[0]) + " free; use gpu-mode split or lower --max-context or --parallel";
+                  model::gib(s.room[0]) + " free; use gpu-mode split or lower --max-context or --max-running";
             return false;
         }
         if (dense::resident_cells(o.max_context, o.kv_resident) < o.max_context) {   // the stage copies cells between the cards' caches
@@ -826,7 +842,18 @@ public:
     PreTokenizer pretokenizer() const override { return {"qwen35", program::tokenizer::pretok_qwen35}; }
     model::TokenNames token_names() const override { return program::qwen_token_names(); }
     program::grammar::ToolForm tool_form() const override { return program::qwen_tool_form(); }
-    int max_slots() const override { return dense::kBatch; }   // rows of a batch window
+    // with the KV pool the slots are state slots, as many as kMaxRunning, their windows packed into batch windows of
+    // kBatch rows
+    int max_slots() const override { return kMaxRunning; }
+    // the slots cost their recurrent state alone while every cell backs from the KV pool (not with --kv-resident, nor on a
+    // layer split, whose later layers' cells sit on the cards that hold them)
+    int pool_slots(const program::CommonOptions& o) const override {
+        const size_t b = o.gpu_mode.find_first_not_of(" \t"), e = o.gpu_mode.find_last_not_of(" \t");
+        const bool split = b != std::string::npos && o.gpu_mode.compare(b, e - b + 1, "split") == 0;   // (--gpu-mode, as given)
+        return o.kv_pool && o.kv_resident == 0 && !split ? kMaxRunning : 1;
+    }
+    // with a second card (a peer's prompt split or a layer split) a prompt reads alone (dense prefill_window_rows)
+    bool reads_beside(const program::CommonOptions& o) const override { return o.gpu_mode.find_first_not_of(" \t") == std::string::npos; }
     program::GpuModes gpu_modes() const override { return {2, 8, 0}; }   // peer: one prompt stage; split: up to 8 cards
 
     bool parse_flag(const std::string& a, model::FlagArgs& args, program::CommonOptions& o, int& code) const override {
@@ -875,6 +902,7 @@ public:
     }
 
 private:
+    static constexpr int kMaxRunning = 64;
     // a routed-expert layer reads a different expert set for each row of a window, so its best window is shorter
     int default_spec() const { return moe_ ? 8 : 16; }
     static bool has_drafter(const std::string& path) {

@@ -42,13 +42,13 @@ the shares, and checks the model's modes without loading it.
 | --- | --- | --- | --- |
 | [Qwen3.8-Flash-Next](../models/qwen38-flash-next.md#memory) | up to 4 cards: experts and prompt layers | up to 8 cards | refused |
 | [DeepSeek-V4.1-Flash](../models/deepseek41.md#cards) | up to 5 cards: experts, a block of layers each | 2 cards | refused |
-| [Hy4-flash](../models/hy4-flash.md#cards) | up to 4 cards: experts, a block of layers each | refused | refused |
+| [Hy4-flash](../models/hy4-flash.md#cards) | up to 4 cards: experts, a block of layers each | 2 cards: layers up to a cut, the rest with the head | refused |
 | [Qwen3.8-27B](../models/qwen38-27b.md#cards) | 2 cards: the last layers of long prompts | up to 8 cards | refused |
 | [Inkling 2 Mini](../models/inkling2.md#two-cards) | 2 cards: the experts that spill from the main card | 2 cards | refused |
 | [ERNIE-5.5-Flash](../models/ernie55.md#cards) | up to 4 cards: experts, a block of layers each | 2 cards | refused |
 | [GLM-5.3-Flash](../models/glm-5-3-flash.md#two-cards) | 2 cards: experts, a block of layers sized to the peer's room; an sm_89 peer with `-DPEER_ADA=ON` | refused | refused |
 
-A mode a model refuses is an error that names the modes it runs, for example `gpu-mode split: Hy4-flash does not run it; it runs
+A mode a model refuses is an error that names the modes it runs, for example `gpu-mode split: DeepSeek-V4.1-Flash does not run it; it runs
 peer`. More cards than a mode takes is refused with the most it takes. One mode per run.
 
 ## Shares
@@ -63,7 +63,7 @@ Shares are normalized to sum to 1 and stay fixed for the run. What a share divid
 | peer, the main card's hot share | only with `gpu-share`: Flash-Next interleaves the hottest experts between the main card and a peer by share | off: the main card keeps the hottest |
 
 A part that still does not fit its card is refused with the numbers (what it needs, what is free); lower that card's `gpu-share`,
-`max-context` or `parallel`. A split cut that already fits is left as the share of every byte. Without `gpu-share`, one that does
+`max-context`, `max-running` or `parallel`. A split cut that already fits is left as the share of every byte. Without `gpu-share`, one that does
 not fit moves layers onto a card with room before the refusal. A peer that would hold nothing (the main card holds every expert,
 or its room is gone) is refused too, with `use gpu 0`.
 
@@ -122,11 +122,16 @@ model's experts or caches.
   the first card starts window K+1 on the guess that K is accepted whole while the second card verifies K; a guess that fails puts the
   first card's state back and runs the window again, so the text is the same either way (`pipelined windows: N launched, M held` per
   request).
+- **Hy4-flash:** two cards divide the layers (dense weights, KV caches, and one expert tier per card) over one shared CPU expert pool,
+  including with `--parallel N`. On two equal-sized, equal-speed smaller cards (such as two 16 GB Blackwell cards), splitting raises
+  per-layer expert VRAM residency and can beat `peer` on decode; on strongly asymmetric pairs (such as a 32 GB main card with a 16 GB
+  second card) or where one card already holds most experts, `peer` (or one card) stays faster because the slower card paces the
+  split ([Hy4-flash](../models/hy4-flash.md#cards)).
 - **Qwen3.8-27B:** the output is the main card's alone to the bit ([27B](../models/qwen38-27b.md#cards)).
 - **Inkling 2 Mini:** a split holds every expert of its layers on its card; it is slower than one card at the contexts where
   one card holds or copies back its experts ([Inkling](../models/inkling2.md#two-cards)).
-- A split costs a fixed part of a window per crossing: use it for a model or context that does not fit one card, and a peer where it
-  does.
+- A split costs a fixed part of a window per crossing: use it for a model or context that does not fit one card (or for Hy4-flash on
+  two symmetric 16 GB cards), and a peer where one card is much larger or faster.
 
 ## Two 16 GB cards
 
@@ -134,6 +139,8 @@ model's experts or caches.
 engine sizes the second card to leave room for its prompt buffers (about 200 MiB, computed) and `peer-reserve-mib` more (default
 600 MiB, at least 128). If the start prints `prefill peer: the peer's buffers do not fit`, raise `peer-reserve-mib` (a display or
 another program may be using the card) and its experts shrink by the same amount. `peer GPU 1: N experts` says how many it holds.
+For Hy4-flash on two equal 16 GB Blackwell cards, `gpu-mode "split"` is an alternative that splits both the layers' dense/KV footprint
+and the expert tiers across both cards.
 
 ## An older peer card
 
