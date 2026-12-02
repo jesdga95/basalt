@@ -893,6 +893,9 @@ public:
         for (int i = 1; i < T; ++i) window[(size_t) i] = from_sfx ? sbuf_[(size_t) i - 1] : drafts_[(size_t) i - 1];
         own_drafts_ = !from_sfx;
     }
+    bool window_held() const { return false; }
+    bool can_grammar_draft() const { return rt_.session().copy_drafts(); }
+    void note_grammar_draft(bool added) { if (added) own_drafts_ = false; }
     // the window's positions backed from the KV pool; a pool that stays short ends the reply on kv_stop
     int before_window(int T, int64_t at) {
         const int b = rt_.active_slot();
@@ -956,7 +959,7 @@ public:
     bool row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) {
         return rt_.session().row_logprobs(row0, n, picks, top, out).ok();
     }
-    bool after_accept(int, int&, int, bool, bool, bool, bool& hold) {
+    bool after_accept(int, int&, int, bool, bool, bool, bool, bool& hold) {
         hold = false;
         return true;
     }

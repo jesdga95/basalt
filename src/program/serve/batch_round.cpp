@@ -19,6 +19,7 @@ namespace basalt::program::serve {
 struct SlotWin {
     int T = 1;
     bool from_sfx = false;   // the drafts are a lookup proposal behind a match of `match` tokens
+    bool from_grammar = false;   // the drafts were pruned or extended by the request's grammar
     int match = 0;
     std::vector<int32_t> win, out, history;
     float chance[basalt::spec::DraftPolicy::kMaxT] = {};
@@ -51,6 +52,7 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     if (w.reading) {   // forced rows as the solo request reads them (SessionRequest::read_windows): the anchor and the next ones
         w.T = (int) std::min<int64_t>((int64_t) s.max_window(), (int64_t) sl.pend.size());
         w.from_sfx = false;
+        w.from_grammar = false;
         w.match = 0;
         w.win.assign((size_t) w.T, 0);
         w.out.assign((size_t) w.T, -1);
@@ -71,6 +73,7 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     const bool is_tree = sl.n_dr > 0 && sl.dprob[0] > 1.5f;
     w.T = std::max(1, std::min(is_tree ? sl.n_dr + 1 : own > 0 ? own : w.confident ? sl.n_dr + 1 : bpolicy->window(sl.dprob, sl.n_dr), most));
     w.from_sfx = false;
+    w.from_grammar = false;
     w.match = 0;
     if (sl.sfx && most >= 2) {   // a lookup proposal, as in the solo loop; a lone slot's long match may take the window from the drafts
         const int k = sl.sfx->propose(most - 1, sl.sbuf);
@@ -85,13 +88,27 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
             }
         }
     }
-    const int T = w.T;
-    std::copy(sl.dprob, sl.dprob + (T - 1), w.chance);
-    w.win.assign((size_t) T, 0);
-    w.out.assign((size_t) T, -1);
+    int T = w.T;
+    std::copy(sl.dprob, sl.dprob + std::min(T - 1, sl.n_dr), w.chance);
+    w.win.assign((size_t) std::max(T, most), 0);
     w.win[0] = sl.x;
     std::copy(w.from_sfx ? sl.sbuf : sl.dr, (w.from_sfx ? sl.sbuf : sl.dr) + (T - 1), w.win.begin() + 1);
     basalt::kernels::SamplerParams& sp = slot_sampling[(size_t) b];
+    bool grammar_added = false;
+    if (sl.guard != nullptr && sl.guard->on() && most >= 2) {
+        const int n_in = T - 1;
+        const int cap = (int) std::min<int64_t>((int64_t) (most - 1), std::max<int64_t>(0, sl.max_new - sl.produced - 1));
+        const int max_k = std::max(n_in, cap);
+        const bool allow_extend = w.from_sfx || sp.greedy || sp.temperature <= 0.0f;
+        const auto gr = sl.guard->refine_drafts(w.win.data() + 1, n_in, max_k, s.copy_drafts(), allow_extend);
+        if (gr.pruned || gr.added) {
+            T = w.T = gr.n + 1;
+            w.from_grammar = true;
+            grammar_added = gr.added;
+        }
+    }
+    w.win.resize((size_t) T);
+    w.out.assign((size_t) T, -1);
     w.d = {};
     w.d.tokens = w.win.data();
     w.d.n_tokens = T;
@@ -100,7 +117,7 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     w.tree_acc = -1;
     if (T > 1 && !w.from_sfx) w.d.tree_accepted = &w.tree_acc;
     w.d.sampling = &sp;
-    w.d.drawn_drafts = !w.from_sfx && T > 1;
+    w.d.drawn_drafts = !w.from_sfx && !grammar_added && T > 1;
     if (sl.pen_n > 0) {
         w.history.resize((size_t) T * sl.pen_n);
         basalt::kernels::penalty_rows(sl.ids.data(), (int64_t) sl.ids.size(), w.win.data(), T, sl.pen_n, w.history.data());
@@ -331,12 +348,14 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
                 }
             }
         }
-        if (w.solo) {
-            const double ms = s.window_cold() ? 0.0 : std::chrono::duration<double, std::milli>(Clock::now() - w.round0).count() - s.window_capture_ms();
-            if (w.from_sfx) bpolicy->observe(true, T, a, w.match, ms);
-            else bpolicy->observe_window(w.chance, T, a, ms);
-        } else if (!w.from_sfx) {
-            bpolicy->observe_chances(w.chance, T, a);
+        if (!w.from_grammar) {
+            if (w.solo) {
+                const double ms = s.window_cold() ? 0.0 : std::chrono::duration<double, std::milli>(Clock::now() - w.round0).count() - s.window_capture_ms();
+                if (w.from_sfx) bpolicy->observe(true, T, a, w.match, ms);
+                else bpolicy->observe_window(w.chance, T, a, ms);
+            } else if (!w.from_sfx) {
+                bpolicy->observe_chances(w.chance, T, a);
+            }
         }
     } else {
         sl.n_dr = 0;   // drafts are the next window's only: a round that drafted nothing leaves none behind
