@@ -164,6 +164,9 @@ public:
     }
     bool wedged() const { return wedged_; }
     uint64_t held_free(uint64_t base) const { return std::max(spare_ ? spare_ : base, reserve_); }
+    /// The counted free VRAM a cache grow and a promote aim to leave without --vram-reserve-mib (plan_charge.hpp
+    /// elastic_keep: a target from estimates, not a bound).
+    uint64_t elastic_keep() const { return elastic_keep_; }
     /// The card's free bytes as placement counts them: read when the copies are first placed, at a VRAM resize and at a
     /// wake, and moved by every map and release of the copies and the sessions' caches (account). What else allocates
     /// (kernels, graphs) is left to the spare and the late room. Placement reads this, never a fresh query, so it follows
@@ -311,6 +314,7 @@ private:
     bool has_spill_ = false;
     uint64_t reserve_ = 0;
     uint64_t spare_ = 0;   ///< --vram-reserve-mib: the free VRAM the copies leave (0: each step's own default)
+    uint64_t elastic_keep_ = 0;   ///< elastic_keep(), set by plan
     bool lent_ = false;
     bool wedged_ = false;
     bool loaded_ = false;          ///< attach finished: settle_start may run
