@@ -669,7 +669,7 @@ class FromExl3Test(unittest.TestCase):
             (self.ck / E.NGRAM_FILE).unlink(missing_ok=True)
         (self.ck / "model-00001-of-00001.safetensors").write_bytes(b"shard")
         a = types.SimpleNamespace(out=str(self.t / out), sections_from=str(base), exl3=str(self.ck), force=True, dense_q8_0=False,
-                                  ngram_from_base=ngram_from_base, name=None, workers=1)
+                                  ngram_from_base=ngram_from_base, chat_template=None, name=None, workers=1)
         with contextlib.ExitStack() as st:
             for obj, attr, val in ((E, "Exl3Checkpoint", FakeCheckpoint), (E, "Exl3Experts", FakeExperts),
                                    (E, "Exl3Dense", FakeDense), (E, "check_config", lambda ck, kv: None),
