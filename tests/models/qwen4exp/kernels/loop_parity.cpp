@@ -6,8 +6,14 @@
 //   3. the cross-pass mixer
 //   4. the LoRA at every target shape
 //   5. a row's output is bitwise the same alone and at every position of windows of 1..8 rows
+//   6. the shared expert's LoRA hook (shared_expert_multi with Q8_0 weights) against a double reference that rounds
+//      x and the SwiGLU rows to q8_1 as the kernels do, with and without the LoRAs
 // All kernels are new: there is no current Basalt kernel to compare with.  --bench prints µs per call and GB/s.
 #include "basalt/models/qwen4exp/kernels/loop.hpp"
+#include "basalt/models/qwen4exp/kernels/shared_expert.hpp"
+#include "basalt/kernels/bf16_bits.hpp"
+#include "basalt/kernels/f16_bits.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
 
 #include <cuda_runtime.h>
 
@@ -169,6 +175,118 @@ bool window_independent(const std::vector<float>& rows, int64_t row_floats, int6
     return true;
 }
 
+// q8_1 rounding of a row (blocks of 32: d = amax / 127 stored as f16, q = round(x / d)), dequantized
+std::vector<double> q8_1_row(const float* x, int64_t n) {
+    std::vector<double> r((size_t) n);
+    for (int64_t b = 0; b < n; b += 32) {
+        float amax = 0.0f;
+        for (int i = 0; i < 32; ++i) amax = std::max(amax, std::fabs(x[b + i]));
+        const float d = amax / 127.0f, id = d != 0.0f ? 1.0f / d : 0.0f;
+        const double dh = basalt::kernels::f32_from_f16(basalt::kernels::f16_from_f32(d));
+        for (int i = 0; i < 32; ++i) r[(size_t) (b + i)] = std::roundf(x[b + i] * id) * dh;
+    }
+    return r;
+}
+
+// a random [rows, cols] matrix as Q8_0 blocks (f16 d, 32 int8) and its dequantized values
+struct Q80 {
+    std::vector<uint8_t> blocks;
+    std::vector<double> w;
+};
+Q80 make_q80(int64_t rows, int64_t cols, float scale) {
+    Q80 q;
+    q.blocks.resize((size_t) (rows * cols / 32 * 34));
+    q.w.resize((size_t) (rows * cols));
+    const std::vector<float> v = randn((size_t) (rows * cols), scale);
+    for (int64_t b = 0; b < rows * cols / 32; ++b) {
+        float amax = 0.0f;
+        for (int i = 0; i < 32; ++i) amax = std::max(amax, std::fabs(v[(size_t) (b * 32 + i)]));
+        const uint16_t dh = basalt::kernels::f16_from_f32(amax / 127.0f);
+        const float d = basalt::kernels::f32_from_f16(dh);
+        uint8_t* blk = q.blocks.data() + b * 34;
+        std::memcpy(blk, &dh, 2);
+        for (int i = 0; i < 32; ++i) {
+            const int qi = d != 0.0f ? (int) std::lround(v[(size_t) (b * 32 + i)] / d) : 0;
+            blk[2 + i] = (uint8_t) (int8_t) std::max(-127, std::min(127, qi));
+            q.w[(size_t) (b * 32 + i)] = (int8_t) blk[2 + i] * (double) d;
+        }
+    }
+    return q;
+}
+
+// the shared expert's LoRA hook: shared_expert_multi on n rows, Q8_0 weights, against the double reference
+void shared_lora(int64_t n) {
+    constexpr int64_t E = 2560, F = 640;
+    const Q80 wg = make_q80(F, E, 0.03f), wu = make_q80(F, E, 0.03f), wd = make_q80(E, F, 0.05f);
+    const std::vector<float> x = randn((size_t) (n * E), 1.0f), ginp = randn(E, 0.02f);
+    std::vector<uint16_t> ginp_bf((size_t) E);
+    for (int64_t j = 0; j < E; ++j) ginp_bf[(size_t) j] = basalt::kernels::bf16_from_f32(ginp[(size_t) j]);
+    const std::vector<float> ga = randn((size_t) (LR * E), 0.02f), gb = randn((size_t) (F * LR), 0.5f);
+    const std::vector<float> ua = randn((size_t) (LR * E), 0.02f), ub = randn((size_t) (F * LR), 0.5f);
+    const std::vector<float> da = randn((size_t) (LR * F), 0.05f), db = randn((size_t) (E * LR), 0.5f);
+    auto dev = [](const void* h, size_t bytes) { void* d = nullptr; ck(cudaMalloc(&d, bytes), "malloc"); ck(cudaMemcpy(d, h, bytes, cudaMemcpyHostToDevice), "up"); return d; };
+    void *d_wg = dev(wg.blocks.data(), wg.blocks.size()), *d_wu = dev(wu.blocks.data(), wu.blocks.size()),
+         *d_wd = dev(wd.blocks.data(), wd.blocks.size()), *d_gi = dev(ginp_bf.data(), ginp_bf.size() * 2);
+    float *d_x = (float*) dev(x.data(), x.size() * 4), *d_ga = (float*) dev(ga.data(), ga.size() * 4),
+          *d_gb = (float*) dev(gb.data(), gb.size() * 4), *d_ua = (float*) dev(ua.data(), ua.size() * 4),
+          *d_ub = (float*) dev(ub.data(), ub.size() * 4), *d_da = (float*) dev(da.data(), da.size() * 4),
+          *d_db = (float*) dev(db.data(), db.size() * 4);
+    float *d_gate = dalloc((size_t) (n * F)), *d_up = dalloc((size_t) (n * F)), *d_g = dalloc((size_t) n + 4),
+          *d_out = dalloc((size_t) (n * E)), *d_tmp = dalloc(8 * LR);
+    void* d_q = nullptr;
+    ck(cudaMalloc(&d_q, k::native_q8_1_bytes((int) E, (int) n)), "q8_1");
+    cudaStream_t st = nullptr;
+    ck(cudaStreamCreate(&st), "stream");
+    k::NativeSharedWeights nsw;
+    nsw.gate_type = 8; nsw.gate_data = d_wg; nsw.up_type = 8; nsw.up_data = d_wu; nsw.down_type = 8; nsw.down_data = d_wd;
+    nsw.q8_1 = d_q;
+    const k::LoopLora lg{d_ga, d_gb, (int) E, (int) F, (int) LR}, lu{d_ua, d_ub, (int) E, (int) F, (int) LR},
+                      ld{d_da, d_db, (int) F, (int) E, (int) LR};
+    const k::LoopSharedLora sl{&lg, &lu, &ld, d_tmp};
+    for (const bool with : {false, true}) {
+        std::vector<double> ref((size_t) (n * E));
+        for (int64_t t = 0; t < n; ++t) {
+            const float* xr = x.data() + t * E;
+            const std::vector<double> xq = q8_1_row(xr, E);
+            auto lora = [&](const std::vector<float>& a, const std::vector<float>& b, const float* in, int64_t nin, int64_t o) {
+                double s = 0;
+                for (int64_t r = 0; r < LR; ++r) {
+                    double ar = 0;
+                    for (int64_t j = 0; j < nin; ++j) ar += (double) a[(size_t) (r * nin + j)] * in[j];
+                    s += (double) b[(size_t) (o * LR + r)] * ar;
+                }
+                return s;
+            };
+            std::vector<float> h((size_t) F);
+            for (int64_t o = 0; o < F; ++o) {
+                double gv = 0, uv = 0;
+                for (int64_t j = 0; j < E; ++j) {
+                    gv += xq[(size_t) j] * wg.w[(size_t) (o * E + j)];
+                    uv += xq[(size_t) j] * wu.w[(size_t) (o * E + j)];
+                }
+                if (with) { gv += lora(ga, gb, xr, E, o); uv += lora(ua, ub, xr, E, o); }
+                h[(size_t) o] = (float) (gv / (1.0 + std::exp(-gv)) * uv);
+            }
+            const std::vector<double> hq = q8_1_row(h.data(), F);
+            double gs = 0;
+            for (int64_t j = 0; j < E; ++j) gs += (double) xr[j] * basalt::kernels::f32_from_bf16(ginp_bf[(size_t) j]);
+            const double sg = 1.0 / (1.0 + std::exp(-gs));
+            for (int64_t o = 0; o < E; ++o) {
+                double v = 0;
+                for (int64_t j = 0; j < F; ++j) v += hq[(size_t) j] * wd.w[(size_t) (o * F + j)];
+                if (with) v += lora(da, db, h.data(), F, o);
+                ref[(size_t) (t * E + o)] = v * sg;
+            }
+        }
+        k::shared_expert_multi((int) n, d_x, nsw, (const uint16_t*) d_gi, d_gate, d_up, d_g, d_out, E, F, st, with ? &sl : nullptr);
+        ck(cudaStreamSynchronize(st), "sync");
+        char what[96];
+        std::snprintf(what, sizeof what, "shared expert n=%lld %s", (long long) n, with ? "with LoRAs" : "without (default path)");
+        report(what, compare(down(d_out, (size_t) (n * E)), ref), 2e-3);
+    }
+    cudaStreamDestroy(st);
+}
+
 double time_us(const std::function<void()>& f) {
     for (int i = 0; i < 3; ++i) f();
     ck(cudaDeviceSynchronize(), "sync");
@@ -302,6 +420,10 @@ int main(int argc, char** argv) {
                   }), std::string("lora ") + sh.name + ": a row alone = the row at every position of 1..8");
         }
     }
+
+    std::printf("loop_parity: shared expert LoRA hook\n");
+    shared_lora(1);
+    shared_lora(4);
 
     if (bench) {
         std::printf("loop_parity --bench\n");
