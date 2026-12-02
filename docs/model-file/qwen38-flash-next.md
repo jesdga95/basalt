@@ -65,5 +65,9 @@ which must be of the same model.
 python3 tools/convert/convert.py --sections-from Qwen3.8-FN-NVFP4-DQ8.basalt --exl3 DIR --out Qwen3.8-FN-EXL3.basalt
 ```
 
+The tokenizer section, and with it the chat template, is the base pack's. A tuned template of the same model goes in with
+`--chat-template FILE`: it is written as `tokenizer/chat_template.jinja`, repeated in `tokenizer.chat_template`, and its
+digest recorded in the pack's metadata. The tokenizer and vocabulary are still the base's.
+
 `experts.layout` v5 types are `160 + 2K` (K = 1 to 8, 1.5, 2.5, 3.5); a blob is the gate, up and down trellises, then
 their six fp16 vectors.
