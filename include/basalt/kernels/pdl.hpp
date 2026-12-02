@@ -98,7 +98,9 @@ inline bool pdl_kernel_ok(const void* func) {
             (void) cudaGetLastError();
             ok = false;
         } else {
-            ok = fa.ptxVersion >= 90 && fa.binaryVersion >= 90;
+            // the build's griddepcontrol PTX is gated by BASALT_CUDA_CC (pdl_wait below); CUDA 13's sm_110a image
+            // carries legacy ptxVersion/binaryVersion stamps, so the compile-time floor decides, not those fields.
+            ok = BASALT_CUDA_CC >= 90 && fa.binaryVersion >= 90;
         }
     }
     known[key] = ok;

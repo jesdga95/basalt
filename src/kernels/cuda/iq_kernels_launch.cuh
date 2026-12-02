@@ -78,7 +78,7 @@ bool sm90_usable(const void* func) {
         const bool q = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
                        major >= 9 && cudaFuncGetAttributes(&fa, func) == cudaSuccess;
         if (!q) (void) cudaGetLastError();
-        v = q && fa.ptxVersion >= 90 && fa.binaryVersion >= 90 ? 1 : 2;
+        v = q && BASALT_CUDA_CC >= 90 && fa.binaryVersion >= 90 ? 1 : 2;   // the build's griddepcontrol PTX is gated by BASALT_CUDA_CC in pdl.hpp; CUDA 13's sm_110a image carries legacy ptxVersion stamps
         ok[dev].store(v, std::memory_order_release);
     }
     return v == 1;
@@ -223,7 +223,9 @@ void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, con
         }
     }
     if constexpr (TG == 39) {
-        if (allow_mma && !g_old_kernels && mxfp4_cpasync && mxfp4_gu_cpasync_usable(L)) {
+        if (allow_mma && !g_old_kernels && mxfp4_cpasync && BASALT_CUDA_CC >= 120 && mxfp4_gu_cpasync_usable(L)) {
+            // sm_110a stages the group rows via cp.async ahead of any grid-dependency wait; until the DEP staging is
+            // re-audited for tcgen05-family scheduling, MXFP4 gate/up takes the audited multi/legacy paths.
             const dim3 g2((unsigned) ((2 * L.n_ff + 2 * GU_ROWS - 1) / (2 * GU_ROWS)), grid.y);
             native_gu_mxfp4_cpasync_kernel<<<g2, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
             return;
@@ -280,7 +282,7 @@ void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, c
                  float* out, bool dep = false, bool mxfp4_cpasync = false) {
     if constexpr (!kSplit<TD>) native_down_kernel<TD><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     else if (g_old_kernels) native_down_kernel<TD><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
-    else if (!g_grouped_v1 && down_sub8<TD>(L)) {
+    else if (!g_grouped_v1 && BASALT_CUDA_CC >= 120 && down_sub8<TD>(L)) { // thor-6: sm_110a uses audited multi path
         const dim3 g8((unsigned) ((L.n_embd + kDownSub8Rows - 1) / kDownSub8Rows), grid.y);
         if constexpr (TD == 40) {
             if (L.n_ff == 512) {   // 32 calls a row

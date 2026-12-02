@@ -28,6 +28,10 @@ bool Verifier::capture_batch_rows(int R, std::string& err) {
 }
 
 bool Verifier::capture_batch(int R, std::string& err) {
+    if (basalt::kernels::loop_adapter().on()) {   // a batch window's per-slot tables hold the stored layers' states only
+        err = "verify: batch windows (several requests at once) do not run with a loop adapter yet";
+        return false;
+    }
     const uint64_t key = bkey(R);
     cudaGraphExec_t& ex = exec_bm_[key];
     if (ex != nullptr) return true;

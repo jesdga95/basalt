@@ -320,14 +320,13 @@ set(_iq_candidates "")
 if(IQ_FIXTURE_PYTHON)
   list(APPEND _iq_candidates ${IQ_FIXTURE_PYTHON})
 else()
-  if(Python3_Interpreter_FOUND)
-    list(APPEND _iq_candidates ${Python3_EXECUTABLE})
-  endif()
   if(WIN32)
     list(APPEND _iq_candidates "${CMAKE_CURRENT_SOURCE_DIR}/.venv/Scripts/python.exe"
+                                ${Python3_EXECUTABLE}
                                 python)
   else()
     list(APPEND _iq_candidates "${CMAKE_CURRENT_SOURCE_DIR}/.venv/bin/python"
+                                ${Python3_EXECUTABLE}
                                 /usr/bin/python3
                                 python3)
   endif()
@@ -400,6 +399,13 @@ basalt_gpu_test(NAME mx_vhead_2048_parity COMMAND mx_vhead_parity 65536 5 2048)
 basalt_gpu_test(NAME mx_vhead_3072_parity COMMAND mx_vhead_parity 65536 5 3072)
 basalt_gpu_test(NAME mx_vhead_4096_parity COMMAND mx_vhead_parity 65536 5 4096)
 if(BASALT_MODEL_QWEN4EXP)
+# the looped Flash-Next adapter's kernels against an FP64 CPU transcription of NInfer's reference, and the looped
+# schedule's state ordinals (synthetic, GPU, no model)
+add_executable(loop_adapter_parity tests/models/qwen4exp/kernels/loop_adapter_parity.cpp)
+target_include_directories(loop_adapter_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(loop_adapter_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME loop_adapter_parity COMMAND loop_adapter_parity)
+
 # the decode GDN block against the per-stage verify kernels, bitwise (synthetic, GPU, no model; --bench)
 add_executable(dec_gdn_parity
     tests/models/qwen4exp/kernels/dec_gdn_parity.cpp

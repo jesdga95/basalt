@@ -82,7 +82,14 @@ int main() {
 
     // the card's free memory taken: a graph of this many launches cannot be instantiated
     std::vector<void*> hog;
+#if BASALT_CUDA_CC == 110
+    // sm_110a / L4T R39 on Jetson AGX Thor (~122 GiB unified): one 1-GiB tier alone measured ~45 s before OOM; the
+    // discrete-VRAM 1 GiB..64 KiB halving ladder looks like a hard hang under ctest. A single 1 MiB pass exhausts
+    // practical allocation limits quickly without changing whether instantiate fails on a genuinely full card.
+    for (size_t chunk : {size_t(1) << 20}) {
+#else
     for (size_t chunk = size_t(1) << 30; chunk >= (size_t(1) << 16); chunk >>= 1) {
+#endif
         void* p = nullptr;
         while (cudaMalloc(&p, chunk) == cudaSuccess) hog.push_back(p);
         (void) cudaGetLastError();

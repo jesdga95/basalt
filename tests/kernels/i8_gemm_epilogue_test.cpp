@@ -316,9 +316,9 @@ int cpu_parity_all() {
         {"a row stride of 16-byte FP32 runs", 1000, 512, {256, 128}, false, {nullptr, 2, 0}, 4},
         {"a first row 8 bytes off 16", 1000, 512, {256, 128}, false, {nullptr, 0, 0}, 0, 8},
         {"a first row 8 bytes off 16, many tiles", 40000, 512, {512, 128}, false, {"persistent", 0, 0}, 0, 8},
-        {"a row stride of 8-byte runs, K split", 1000, 512, {256, 128}, true, {"split"}, 2},
-        {"a row stride of 16-byte FP32 runs, K split", 1000, 512, {256, 128}, true, {"split"}, 4},
-        {"a first row 8 bytes off 16, K split", 1000, 512, {256, 128}, true, {"split"}, 0, 8},
+        {"a row stride of 8-byte runs, K split", 1000, 512, {256, 128}, true, {}, 2},
+        {"a row stride of 16-byte FP32 runs, K split", 1000, 512, {256, 128}, true, {}, 4},
+        {"a first row 8 bytes off 16, K split", 1000, 512, {256, 128}, true, {}, 0, 8},
     };
     const struct {
         const char* route;

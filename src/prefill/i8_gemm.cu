@@ -736,7 +736,8 @@ Plan plan_of(const Segment* seg, int nseg, int64_t w_cols, int64_t tokens, int64
     if (tokens < 128)
         return {Small::BT, Small::BR,
                 split_of(tiles_of<Small>(seg, nseg) * ((tokens + Small::BT - 1) / Small::BT), Small::BT, Small::BR)};
-    // NInfer's routing: the 128 x 256 tile, or 128 x 128 where it fills the card in fewer waves, and K split (the splits'
+    // sm_110a (20 SMs): t_mid == 2 * t_big forces waves(t_mid) >= 2 * waves(t_big); the stock 0.77 stage-cost ratio cannot cross 1.
+    const double kMidCost = BASALT_CUDA_CC == 110 ? 0.65 : 0.77;   // empirical sm_110a sweet spot: >=0.68 misses mid on 20-SM wave quantization, <=0.55 mispicks mid for persistent cases (all bit-exact either way)
     // int32 sums in ws) where the tiles leave SMs idle. The cost in a 128 x 256 tile's stage times: the waves
     // times the stages a CTA runs (plus one to fill its ring); a 128 x 128 stage takes about 0.77 of one.
     const int64_t tok_big = (tokens + Big::BT - 1) / Big::BT;
@@ -744,14 +745,15 @@ Plan plan_of(const Segment* seg, int nseg, int64_t w_cols, int64_t tokens, int64
     double best = (double) waves(t_big) * (double) (k_tiles + 1);
     int split = 1;
     bool mid = false;
-    if (const double c = 0.77 * (double) waves(t_mid) * (double) (k_tiles + 1); c < best) { best = c; mid = true; }
+    if (const double c = kMidCost * (double) waves(t_mid) * (double) (k_tiles + 1); c < best) { best = c; mid = true; }
     if (ws_bytes > 0)
         for (int s = 2; s <= 16; s *= 2) {
             if (k_tiles % s != 0 || k_tiles / s < 2 || (size_t) s * (size_t) tokens * (size_t) rows * 4 > ws_bytes) continue;
             const double c = (double) waves(t_big * s) * (double) (k_tiles / s + 1);
             if (c < 0.85 * best) { best = c; split = s; mid = false; }
         }
-    // stream-K where the tiles leave a part wave: the whole waves' token tiles as tiles, the rest shared evenly by every
+    // sm_110a: the ring-fill / zeroing fixed costs dominate the marginal-wave saving at low SM counts; keep a real win but relax 0.85 -> 0.92.
+    const double kStreamKGain = BASALT_CUDA_CC == 110 ? 0.92 : 0.85;
     // SM (the stages over the SMs, plus the ring's fill and the zeroing and finishing of the shared tiles' sums)
     StreamK sk;
     if (nseg == 1 && ws_bytes > 0) {
@@ -760,7 +762,7 @@ Plan plan_of(const Segment* seg, int nseg, int64_t w_cols, int64_t tokens, int64
         if (dp_tok > 0 && sk_tiles > 0 && (size_t) sk_tok * (size_t) rows * 4 <= ws_bytes) {
             const double c = (double) waves(dp_tok * rt) * (double) (k_tiles + 1) +
                              std::ceil((double) (sk_tiles * k_tiles) / (double) sms) + 2.0 + 8.0 * (double) sk_tiles / (double) sms;
-            if (c < 0.85 * best) {
+            if (c < kStreamKGain * best) {
                 best = c;
                 split = 1;
                 mid = false;
