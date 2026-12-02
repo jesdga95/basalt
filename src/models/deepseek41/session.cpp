@@ -852,6 +852,31 @@ public:
                       (double) p.budget() / 1048576.0, (double) kv_bytes() / 1048576.0);
         return line;
     }
+    // Each card's expert tier wants the slots that caches closed back (core::ExpertTier::closed_wanted).
+    uint64_t kv_room_wanted(int64_t) override {
+        uint64_t want = 0;
+        std::string e;
+        for (int c = 0; c < nc_; ++c) {
+            core::OnDevice here(cs_[(size_t) c].dev);
+            core::ExpertTier* t = op_[(size_t) c]->expert_tier(e);
+            size_t free_b = 0, total_b = 0;
+            if (t && cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) want += t->closed_wanted(free_b);
+        }
+        return want;
+    }
+    // Caches gave room back (idle conversations left VRAM, a request's start trimmed its cells): the tiers' closed slots
+    // open again.
+    void kv_room_take() override {
+        std::string e;
+        for (int c = 0; c < nc_; ++c) {
+            core::OnDevice here(cs_[(size_t) c].dev);
+            core::ExpertTier* t = op_[(size_t) c]->expert_tier(e);
+            if (!t || t->closed_wanted(0) == 0) continue;
+            cudaDeviceSynchronize();
+            if (!t->reclaim(e)) basalt::log::warn("basalt deepseek41", "VRAM expert tier stays closed: %s", e.c_str());
+            t->grow();
+        }
+    }
     int64_t kv_bytes() const override {
         uint64_t n = 0;
         for (int c = 0; c < nc_; ++c)

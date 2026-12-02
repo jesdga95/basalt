@@ -1762,6 +1762,16 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
 
 bool ExpertTier::await_reads(std::string& err) { return reads_.wait(err); }
 
+uint64_t ExpertTier::closed_wanted(uint64_t free_bytes) const {
+    uint64_t closed = 0;
+    if (lent_per_layer_ > 0) closed += (uint64_t) std::max(lent_per_layer_, planned_per_layer_) * one_each_;
+    else if (partial_lend() && cache_.mapped_bytes() < cache_.full_bytes()) closed += (uint64_t) (cache_.full_bytes() - cache_.mapped_bytes());
+    else if (per_layer_ < planned_per_layer_) closed += (uint64_t) (planned_per_layer_ - per_layer_) * one_each_;
+    if (ext_per_layer_ == 0 && ext_n_ > 0) closed += (uint64_t) ext_n_ * one_each_;
+    if (closed == 0) return 0;
+    return closed + free_floor_ > free_bytes ? closed + free_floor_ - free_bytes : 0;
+}
+
 void ExpertTier::set_free_floor(int64_t mib) { free_floor_ = mib < 0 ? start_floor_ : (uint64_t) mib << 20; }
 
 void ExpertTier::report(const char* tag) const {

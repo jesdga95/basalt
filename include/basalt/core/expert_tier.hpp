@@ -221,6 +221,9 @@ public:
     /// Main card bytes the tier, the caches and the prompt path leave free: --vram-reserve-mib, or `mib` once set
     /// (`mib` < 0: back to the start's). The arena is not resized here.
     void set_free_floor(int64_t mib);
+    /// The bytes beyond `free_bytes` (the card's free memory) that the slots a shrink, a lend or a cache's grow closed
+    /// need to open again (reclaim, then grow) above the floor; 0 when every planned slot is open.
+    uint64_t closed_wanted(uint64_t free_bytes) const;
     uint64_t free_floor() const { return free_floor_; }
 
     /// Called before each token or window. The copies queued during the previous one (promotions, second card exchanges)
