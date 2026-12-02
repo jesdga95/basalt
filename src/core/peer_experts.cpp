@@ -3,6 +3,7 @@
 #include "basalt/core/load_progress.hpp"
 #include "basalt/core/peer_experts.hpp"
 
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
@@ -165,6 +166,12 @@ uint64_t PeerExperts::slot_bytes(int64_t layer) {
 bool PeerExperts::prepare(int device, ExpertSource& src, int64_t n_layers, int64_t n_expert, int64_t n_embd, int64_t n_ff,
                           std::string& err) {
     close();
+    // the peer path feeds q8_1 activations and has no EXL3 kernels (the load refuses these packs earlier)
+    for (const auto& f : basalt::kernels::cpu::expert_layout().fmt)
+        if (basalt::kernels::cpu::exl3_supported(f.gu_type) || basalt::kernels::cpu::exl3_supported(f.d_type)) {
+            err = "peer experts: EXL3 experts are not supported";
+            return false;
+        }
     int count = 0;
     if (!ck(cudaGetDeviceCount(&count), "cudaGetDeviceCount", err)) return false;
     if (device < 1 || device >= count) {
@@ -284,6 +291,11 @@ bool PeerExperts::read_until(int64_t m, std::string& err) {
     if (m < 0 || m + (int64_t) marks_.size() <= marks_made_) return read_wait(err);   // no mark, or its event was taken again
     On on(device_);
     return ck(cudaEventSynchronize(marks_[(size_t) (m % (int64_t) marks_.size())]), "reading experts", err);
+}
+
+bool PeerExperts::prepare_for_copy_pump(std::string& err) {
+    if (armed_) { err = "peer experts: previous share is still armed before copy pump"; return false; }
+    return !queued_ || idle(err);
 }
 
 bool PeerExperts::fill(const std::vector<std::pair<int32_t, int32_t>>& pick, LoadPlan& reads, std::string& err) {

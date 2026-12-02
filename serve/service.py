@@ -16,7 +16,8 @@ from serve.engine.console import engine_facts, hardware_view
 from serve.engine.mock import Engine
 from serve.api.grammar import GPROMPT_KEY, REQUEST_KEY as GRAMMAR_KEY
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY
-from serve.frontend import ChatTemplate, Event, effort_kwargs, images_of, mark_think_literals, media_of, unmark_think_literals
+from serve.frontend import (ChatTemplate, Event, effort_kwargs, ends_in_a_quote, images_of, mark_think_literals,
+                            media_of, unmark_think_literals)
 from serve.util import vram
 from serve.util.logbuf import LogBuffer
 from serve.security import LOOPBACK_NAMES
@@ -62,6 +63,7 @@ REASONING_WRAP_UP = "\n\nI have thought about this long enough; time to give my 
 ANSWER_ROOM_MIN_CAP = 32
 ANSWER_RESERVE_MIN = 512
 WRAP_SOFT_MAX = 32          # tokens a budget wrap that stops the engine softly may keep past the budget
+QUOTE_CONTINUE_MAX = 8      # markers the answer may end on inside a quote that the reply goes on past
 QUEUE_BEAT_S = 10.0         # a request waiting for the single turn sends a keep-alive this often
 KEEPALIVE_S = 10.0          # a stream quiet this long (a held-back tool argument) gets a keep-alive
 # live tok/s is a windowed rate: a mean since the first token spikes at the start of an answer
@@ -950,6 +952,8 @@ class Service:
                      for st in waiting + sorted(self.waiting.values(), key=lambda w: w["started"])]
             last = {k: dict(v) for k, v in self.slot_last.items()}
         reading = [i for i, (st, _) in by_slot.items() if st.get("first_token") is None]
+        pre = str((getattr(self.engine, "info", {}) or {}).get("preempted_slots") or "")
+        preempted = {int(x) for x in pre.split(",") if x.strip().isdigit()}
         progress = getattr(self.engine, "progress", None)
         console = getattr(self.engine, "console", None)
         with self.status_lock:      # each slot's last request's start, for an idle slot's console figures
@@ -993,6 +997,8 @@ class Service:
                            # a running request's own drafts (the engine's XSLOT counts), none before its first window
                            drafts_offered=row.get("drafts_offered") if console is None or "drafts_offered" in cons else None,
                            drafts_accepted=row.get("drafts_accepted") if console is None or "drafts_accepted" in cons else None)
+            if i in preempted:                          # its cells wait in RAM for the KV pool's room
+                row["state"] = "preempted"
             rows.append(row)
         return rows, queue
 
@@ -1095,6 +1101,15 @@ class Service:
             if rate <= BEST_MAX_READ_TOK_S and rate > self.best.get("prefill", {}).get("tok_s", 0):
                 self.best["prefill"] = {"tok_s": rate, "id": r["id"], "time": r["time"], "read_tokens": read}
 
+    def scheduler(self) -> dict:
+        """The requests that run, wait for admission and sit preempted (their cells in RAM until the KV pool has room)."""
+        info = getattr(self.engine, "info", {}) or {}
+        base = self.slot_stats()
+        queued = int(base.get("queue_depth") or 0)
+        preempted = int(info.get("preempted") or 0)
+        return {"running": max(0, int(base.get("active") or 0) - preempted), "queued": queued, "preempted": preempted,
+                "preemptions": int(info.get("preemptions") or 0)}
+
     def v1_status(self) -> dict:
         """GET /v1/status: model, context, APIs, activity and last timings, for clients that poll status."""
         with self.status_lock:
@@ -1124,7 +1139,8 @@ class Service:
             "context": {"native": ctx, "max_positions": ctx,
                         "elastic_kv_ceiling": (getattr(self.engine, "info", {}) or {}).get("elastic_kv_ceiling")},
             "concurrency": {"serving": max(1, int(getattr(self.engine, "batch", 0) or 0)),
-                            "requested": max(1, int(getattr(self.engine, "batch", 0) or 0))},
+                            "requested": max(1, int(getattr(self.engine, "batch", 0) or 0)),
+                            **self.scheduler()},
             "dialects": ["/v1/chat/completions", "/v1/messages", "/v1/responses"],
             "vision": {"enabled": images, "available": images, "error": None},
             "activity": {"requests": self.requests_done + int(busy), "in_flight": int(busy) + int(s.get("queued") or 0),
@@ -1169,6 +1185,14 @@ class Service:
         if not changed:
             return prompt, []
         return unmark_think_literals(prompt, self.literals)
+
+    def thinking_on(self, kwargs: dict) -> bool:
+        """Whether the reply may open a thinking block. A request's thinking off bans it, except on a template with
+        its own `none` level (Inkling 2): there the level turns thinking down and the model still opens a short block,
+        so banning the block as well changes the reply (a call turn opens as text and ends, #980)."""
+        if kwargs.get("enable_thinking", True) is not False:
+            return True
+        return self.dialect.none_effort
 
     def minimal_off(self, kwargs: dict) -> dict:
         """`minimal` as thinking off, for a template without that level."""
@@ -1281,7 +1305,7 @@ class Service:
             max_new = ctx - CTX_SLACK
         prompt = PromptText(self.tok, text + tail, plain, tail, clip=unset or self.fit_max_tokens)
         prompt.max_new = max_new
-        return prompt, kwargs.get("enable_thinking", True) is not False, max_new
+        return prompt, self.thinking_on(kwargs), max_new
 
     def _check_images(self, messages, images) -> None:
         """Refuse, before rendering, a request whose images cannot reach the prompt."""
@@ -1405,7 +1429,7 @@ class Service:
             if not self.fit_max_tokens:
                 raise overflow_error(len(ids), max_new, ctx)
             max_new = max(1, room)          # fit_max_tokens: shorten rather than 400
-        return ids, kwargs.get("enable_thinking", True) is not False, max_new
+        return ids, self.thinking_on(kwargs), max_new
 
     def _note(self, n, evs, st=None, rate=None):
         with self.status_lock:
@@ -1668,6 +1692,7 @@ class Service:
                     # answer now stops an engine that takes `stop_soon` at its own pace (see the pass below)
                     soft_stops = "stop_soon" in inspect.signature(self.engine.generate).parameters
                     closed_early = False                # the thinking was already closed once
+                    quoted, quoted_n, marker = False, 0, ""   # the answer ended inside a quote: its marker is text
                     pt_settled = False                  # the engine's PT line was applied to the total cap
                     run_id, run_n = None, 0             # the token the thinking is repeating, and how often in a row
                     reply_at = None                     # the prompt's token count where this reply's own tokens begin (once a pass continues it)
@@ -1756,6 +1781,15 @@ class Service:
                                             and not detok.pending() and parser.state in ("between", "content")):
                                         n -= 1              # the end token is not part of the reply
                                         opens = True
+                                        break
+                                    if (parser.state == "content" and quoted_n < QUOTE_CONTINUE_MAX and not detok.pending()
+                                            and not parser.buf.strip("\n") and ends_in_a_quote(parser)):
+                                        # The marker is the text the model writes about, not the end of its turn: the
+                                        # engine ends the turn on the marker wherever it stands, so the reply goes on
+                                        # with it as text.
+                                        n -= 1              # the end token is not part of the reply
+                                        quoted, marker = True, self.tok.decode([t])
+                                        quoted_n += 1
                                         break
                                     finish = "stop"
                                     raw_ids.append(t)
@@ -1900,7 +1934,7 @@ class Service:
                                 asked = not over
                             else:                       # a split tag or character, or the thinking ended meanwhile
                                 resumed = True
-                        if not (wrap or opens or ended_thinking or resumed) or cancel.is_set():
+                        if not (wrap or opens or ended_thinking or resumed or quoted) or cancel.is_set():
                             break
                         # budget reached or turn ended in thinking: close it and continue; the next prompt extends this
                         # one, so the engine keeps its prefix
@@ -1943,6 +1977,13 @@ class Service:
                                 print(f"[server] thinking budget reached ({thought} tokens), wrapping up", flush=True)
                         elif resumed:
                             extra = []
+                        elif quoted:
+                            # the marker as text, so the prompt does not hand the model its own turn-end token
+                            extra = self.tok.encode(marker, parse_special=False)
+                            if max_new - n - len(extra) < 1:
+                                finish = "stop"
+                                break
+                            print(f"[server] the answer ended inside a quote, continuing after {marker}", flush=True)
                         else:
                             # the thinking closed itself: the call opens after the blank line the template puts
                             # before a call (or after closing an open block on a block-structured dialect)
@@ -1996,7 +2037,7 @@ class Service:
                         reply_at = base_len if reply_at is None else reply_at
                         sampling = {**(sampling or {}), REPLY_KEY: reply_at}
                         if has_grammar:
-                            if resumed:
+                            if resumed or quoted:
                                 gprompt0 = gprompt0 if gprompt0 is not None else base_len
                             elif opens or forced_here:
                                 gprompt0 = base_len + len(seg) + close_n
@@ -2006,6 +2047,7 @@ class Service:
                                 sampling = {**(sampling or {}), GPROMPT_KEY: gprompt0}
                             elif sampling and GPROMPT_KEY in sampling:
                                 sampling = {k: v for k, v in sampling.items() if k != GPROMPT_KEY}
+                        quoted = False                  # one continuation per marker, not one per pass
                     if cancel.is_set():
                         finish = "cancel"
                     elif finish == "length" and n < max_new and self.stopping.is_set():
@@ -2361,8 +2403,8 @@ class Service:
         finally:
             if emb:
                 Path(emb).unlink(missing_ok=True)
-        if stops is not None and stops.hit is not None and stops.held:
-            yield "piece", stops.flush()
+        if stops is not None and stops.hit is None and stops.held:
+            yield "piece", stops.flush()                # the held tail was not a stop string
         done = {"finish": finish, "completion_tokens": n, "reused": (timings or {}).get("cache_n", 0),
                 "timings": timings, "prompt_tokens": len(ids)}
         if stops is not None and stops.hit is not None:

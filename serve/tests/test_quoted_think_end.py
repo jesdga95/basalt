@@ -97,6 +97,35 @@ class EscapedMention(MentionCase):
                    "the marker \\n", "\\n appears\n" + THINK_END + "\n\nanswer")
 
 
+class QuotedString(MentionCase):
+    """A tag inside a string the thinking quotes can sit far from the opening quote, as in a quoted test string."""
+
+    THOUGHT = ('Test B2b earlier: "plan\\n<tool_call>\\nand then write the name\\n' + THINK_END
+               + '\\n\\nanswer" -> in Strata, output resumed at the close, so yes, held.\n\n')
+
+    def test_a_quoted_string_holds_the_tag_as_a_mention(self):
+        self.check(self.THOUGHT + "the real end follows\n" + THINK_END + "\n\nanswer",
+                   self.THOUGHT + "the real end follows\n", "answer")
+
+    def test_a_closed_quote_leads_to_a_real_end(self):
+        # the quotes pair up on the line, so the tag is the thinking's own end
+        self.check('he said "yes" then' + THINK_END + "\n\nanswer", 'he said "yes" then', "answer")
+
+    def test_a_tag_at_the_end_of_a_line_is_the_real_end(self):
+        # the thinking's own close written at the end of a line: an apostrophe or a quote on that line is no sign that
+        # the tag is inside a string, or every turn whose last thought line holds "what's" would lose its answer
+        for thought in ("Let me check what's there.", 'He said "hello', "It's done, isn't it."):
+            for width in WIDTHS:
+                with self.subTest(thought=thought[:20], width=width):
+                    r, c = split(thought + THINK_END + "\n\nanswer", width)
+                    self.assertEqual(r, thought)
+                    self.assertEqual(c, "answer")
+
+    def test_a_backtick_is_no_such_sign(self):
+        # a real close often follows a stray backtick: only a quote of a quoted string holds the tag
+        self.check("the flag `\n" + THINK_END + "\n\nanswer", "the flag `\n", "answer")
+
+
 class QuoteBeforeTheTag(MentionCase):
     """Which side of the tag a quote is on decides whether it quotes the tag or closes a sentence."""
 

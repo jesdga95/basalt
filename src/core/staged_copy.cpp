@@ -127,6 +127,41 @@ bool StagedCopy::copy(void* dst, const void* src, uint64_t bytes, std::string& e
     return true;
 }
 
+bool StagedCopy::copy_rows(void* dst, const void* src, size_t width, size_t rows, size_t src_pitch, std::string& err) {
+    if (src_pitch == width) return copy(dst, src, (uint64_t) width * rows, err);
+    const size_t per = width > 0 ? piece_ / width : 0;   // whole rows a buffer takes
+    if (rows > 0 && per == 0) {
+        err = "a staged copy between two cards: a row wider than its pinned buffers";
+        return false;
+    }
+    for (size_t at = 0; at < rows;) {
+        const size_t n = std::min(per, rows - at);
+        const int b = next_;
+        next_ = (next_ + 1) % kBufs;
+        bool ok = true;
+        {
+            const OnDevice on(src_dev_);
+            if (live_[b]) ok = cudaStreamWaitEvent(src_stream_, h2d_[b], 0) == cudaSuccess;   // the buffer's last upload
+            ok = ok && cudaMemcpy2DAsync(buf_[b], width, (const uint8_t*) src + at * src_pitch, src_pitch, width, n,
+                                         cudaMemcpyDeviceToHost, src_stream_) == cudaSuccess &&
+                 cudaEventRecord(d2h_[b], src_stream_) == cudaSuccess;
+        }
+        {
+            const OnDevice on(dst_dev_);
+            ok = ok && cudaStreamWaitEvent(dst_stream_, d2h_[b], 0) == cudaSuccess &&
+                 cudaMemcpyAsync((uint8_t*) dst + at * width, buf_[b], n * width, cudaMemcpyHostToDevice, dst_stream_) == cudaSuccess &&
+                 cudaEventRecord(h2d_[b], dst_stream_) == cudaSuccess;
+        }
+        if (!ok) {
+            err = std::string("a staged copy between two cards: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+        live_[b] = true;
+        at += n;
+    }
+    return true;
+}
+
 bool StagedCopy::wait(std::string& err) {
     const OnDevice on(dst_dev_);
     if (cudaStreamSynchronize(dst_stream_) != cudaSuccess) {

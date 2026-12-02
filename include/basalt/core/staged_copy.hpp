@@ -26,6 +26,8 @@ public:
     bool ready() const { return dst_stream_ != nullptr; }
     /// Queues `bytes` from `src` (on the source card) to `dst` (on the destination card).
     bool copy(void* dst, const void* src, uint64_t bytes, std::string& err);
+    /// Queues `rows` rows of `width` bytes, `src_pitch` apart from `src` (on the source card), to `dst` side by side.
+    bool copy_rows(void* dst, const void* src, size_t width, size_t rows, size_t src_pitch, std::string& err);
     /// Waits until every queued copy has landed.
     bool wait(std::string& err);
 

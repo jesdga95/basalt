@@ -88,11 +88,34 @@ class CallInsideTheThinking(unittest.TestCase):
                 self.assertEqual(joined(evs, "reasoning"), "plan\n")
                 self.assertEqual([c.name for c in calls(evs)], ["bash"])
 
-    def test_an_unquoted_mention_opens_a_call_too(self):
-        # the answer's rule applies to the thinking as well: only code quotes a tag, so a bare mention reads as a call
-        _, evs = parse("plan <tool_call> is the tag\n</think>\n\nanswer", 1)
-        self.assertEqual(joined(evs, "reasoning"), "plan ")
-        self.assertEqual(calls(evs), [])
+    def test_a_mid_line_mention_stays_thinking(self):
+        # the shape a run against a code-reading task produces: the thinking writes about the tag, mid-sentence
+        thought = ("the template reads a `<tool_call>` before its own `</think>`; a call in the middle of"
+                   " a sentence is the text it writes about")
+        for width in WIDTHS:
+            with self.subTest(width=width):
+                _, evs = parse(thought + "\n</think>\n\nanswer", width)
+                self.assertEqual(calls(evs), [])
+                self.assertEqual(joined(evs, "reasoning"), thought + "\n")
+                self.assertEqual(joined(evs, "content"), "answer")
+
+    def test_a_line_start_mention_without_a_name_stays_thinking(self):
+        # a line of its own, but no `\n<function=` behind it: still what the thinking writes about
+        text = "plan\n<tool_call> is how the turn ends\n</think>\n\nanswer"
+        for width in WIDTHS:
+            with self.subTest(width=width):
+                _, evs = parse(text, width)
+                self.assertEqual(calls(evs), [])
+                self.assertEqual(joined(evs, "reasoning"), "plan\n<tool_call> is how the turn ends\n")
+                self.assertEqual(joined(evs, "content"), "answer")
+
+    def test_a_mention_then_the_real_call_at_a_line_start(self):
+        text = "I will use <tool_call> here\n" + CALL
+        for width in WIDTHS:
+            with self.subTest(width=width):
+                _, evs = parse(text, width)
+                self.assertEqual([c.name for c in calls(evs)], ["bash"])
+                self.assertEqual(joined(evs, "reasoning"), "I will use <tool_call> here\n")
 
 
 class ReplyThatEndsInItsCall(unittest.TestCase):

@@ -23,7 +23,7 @@
 
 namespace basalt::kernels {
 
-constexpr int kGqaMaxWindow = 64;
+constexpr int kGqaMaxWindow = 128;
 
 /// An int8 K/V cache in place of the fp16 one: codes [cell][n_kv][256], fp16 scales [cell][n_kv][4] (one per 64 values,
 /// amax / 127, codes rounded to nearest).  `k` null: the fp16 cache.
@@ -38,6 +38,9 @@ struct KvInt8 {
     bool fp4 = false;
     /// K8V5 instead: `k`/`v` point at block_q8_0_kv / block_q5_1_kv rows (kv_k8v5.cuh), `ks`/`vs` null.
     bool k8v5 = false;
+    /// Bytes from one cell to the next in every buffer of this cache, the fp16 one too (`k` null): a sequence's caches in
+    /// one range, a position's cells side by side (core::PooledKv). 0: each buffer holds its cells alone.
+    int64_t cs = 0;
 };
 /// Bytes of a run of `values` cache values' codes, and of their scales, in either quantized format.
 constexpr size_t kv_code_bytes(size_t values, bool fp4) { return fp4 ? values / 2 : values; }

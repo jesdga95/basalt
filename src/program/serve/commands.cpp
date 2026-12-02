@@ -157,7 +157,11 @@ Flow Runtime::dispatch() {
         // another admission is on its way: its lines come before the next round (bounded, should the request go away)
         int hold_r = 0;
         if (admit_hold) hold_r = next_line_within(line, kAdmitHoldMs);
-        if (hold_r < 0) { basalt::log::info("basalt serve", "input pipe closed"); return Flow::quit; }
+        if (hold_r < 0) {
+            if (!drain_split_pipeline()) return Flow::error;
+            basalt::log::info("basalt serve", "input pipe closed");
+            return Flow::quit;
+        }
         bool held = hold_r == 1;
         if (held && line == "TRACE") {   // a TRACE is not the awaited admission: it is answered here (no wait,
             trace_reply(false);          // the slots decode; gaps_flush answers the dump once it ends) and the
@@ -165,7 +169,11 @@ Flow Runtime::dispatch() {
         }
         admit_hold = admit_hold && held;
         if (!held && !try_next_line(line)) {
-            if (stdin_lost.load()) { basalt::log::info("basalt serve", "input pipe closed"); return Flow::quit; }
+            if (stdin_lost.load()) {
+                if (!drain_split_pipeline()) return Flow::error;
+                basalt::log::info("basalt serve", "input pipe closed");
+                return Flow::quit;
+            }
             const BusyScope busy_scope("batch window");
             const BusyClock busy(busy_s, busy_on, busy_from);
             const size_t active = (size_t) std::count_if(bs.begin(), bs.end(), [](const BSlot& b) { return b.active; });
@@ -175,6 +183,7 @@ Flow Runtime::dispatch() {
             if (!batch_on()) stats_peer_slots();
             return Flow::next;
         }
+        if (!drain_split_pipeline()) return Flow::error;
     } else {
         if (trace_state_.load() != 0) trace_reply(true);   // a TRACE taken while slots decoded, its dump not
                                                            // finished then: idle now, so wait for it here
