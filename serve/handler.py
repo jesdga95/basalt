@@ -1262,6 +1262,8 @@ def make_handler(target: Service | Router):
                         d, full = done
                         last = chunk(head + tail, finish=d["finish"])
                         last["choices"][0]["stop_reason"] = d.get("stop_sequence")
+                        last["usage"] = {"prompt_tokens": d["prompt_tokens"], "completion_tokens": d["completion_tokens"],
+                                         "total_tokens": d["prompt_tokens"] + d["completion_tokens"]}
                         self.wfile.write(b"data: " + json.dumps(last).encode() + b"\n\n")
                         self.wfile.write(b"data: [DONE]\n\n")
                     else:
