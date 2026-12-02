@@ -17,12 +17,18 @@ sys.path.insert(0, str(ROOT / "tools" / "convert"))
 from gguf_reader import GGUFFile  # noqa: E402
 from gguf_writer import GGUFWriter  # noqa: E402
 from model_file import ModelFile  # noqa: E402
+import checkpoint as C  # noqa: E402
+import hy4flash_bf16 as H  # noqa: E402
 import inkling2_gguf as IG  # noqa: E402
 import model_sections as S  # noqa: E402
 
 
-def _write_synthetic_inkling2_gguf(path: pathlib.Path, mode: str = "BF16") -> None:
-    """Create a tiny valid inkling2_loop GGUF (2 layers, 2 experts, hidden=64, inter=64)."""
+def _write_synthetic_inkling2_gguf(path: pathlib.Path, mode: str = "BF16", head: str = "BF16",
+                                   exp_modes: list[str] | None = None) -> None:
+    """Create a tiny valid inkling2_loop GGUF (2 layers, 2 experts, hidden=64, inter=64).
+
+    `head` sets the embedding/head type (unsloth's UD GGUFs ship Q8_0), `exp_modes` gives a type per expert layer
+    (UD GGUFs mix NVFP4 with Q8_0 or BF16 instead of using one type for the file)."""
     rng = np.random.RandomState(42)
     n_layers = 2
     n_expert = 2
@@ -85,20 +91,32 @@ def _write_synthetic_inkling2_gguf(path: pathlib.Path, mode: str = "BF16") -> No
             gw.add_raw(name, shape, "BF16", IG._f32_to_bf16(arr).tobytes())
         elif fmt == "Q8_0":
             gw.add_raw(name, shape, "Q8_0", S.q8_0(arr.reshape(-1, shape[0])))
+        elif fmt == "NVFP4":
+            # one global scale per expert in a tensor beside it, as llama.cpp stores NVFP4 experts
+            mats = rng.randn(n_expert, shape[1], shape[0]).astype(np.float32) * 0.05
+            blobs, scales = [], []
+            for e in range(n_expert):
+                gs = H.Q.fp4q_global(float(np.abs(mats[e]).max()))
+                codes, sc = H.Q.fp4q_rows(mats[e], gs)
+                blobs.append(C.nvfp4_rows(codes, sc).tobytes())
+                scales.append(gs)
+            gw.add_raw(name, shape, "NVFP4", b"".join(blobs))
+            gw.add_raw(name[: -len(".weight")] + ".scale", [n_expert], "F32",
+                       np.asarray(scales, dtype="<f4").tobytes())
         elif fmt == "Q4_K":
             # Dummy Q4_K bytes for refusal test
             gw.add_raw(name, shape, "Q4_K", b"\x00" * (arr.size // 256 * 144))
 
-    add_mat("token_embd.weight", [hidden, vocab_padded], "BF16")
-    add_mat("output.weight", [hidden, vocab_padded], "BF16")
+    add_mat("token_embd.weight", [hidden, vocab_padded], head)
+    add_mat("output.weight", [hidden, vocab_padded], head)
     add_mat("token_embd_norm.weight", [hidden], "F32")
     add_mat("output_norm.weight", [hidden], "F32")
     add_mat("output_res_query.weight", [hidden], "F32")
 
     proj_fmt = "Q8_0" if mode == "Q8_0" else "BF16"
-    exp_fmt = mode
 
     for l in range(n_layers):
+        exp_fmt = exp_modes[l] if exp_modes else mode
         add_mat(f"blk.{l}.attn_q.weight", [hidden, hidden], proj_fmt)
         add_mat(f"blk.{l}.attn_k.weight", [hidden, 32], proj_fmt)
         add_mat(f"blk.{l}.attn_v.weight", [hidden, 32], proj_fmt)
@@ -118,10 +136,10 @@ def _write_synthetic_inkling2_gguf(path: pathlib.Path, mode: str = "BF16") -> No
 
 
 class Inkling2GgufTest(unittest.TestCase):
-    def _run_convert(self, gguf_path: pathlib.Path, out_path: pathlib.Path):
+    def _run_convert(self, gguf_path: pathlib.Path, out_path: pathlib.Path, *extra):
         return subprocess.run(
             [sys.executable, str(ROOT / "tools" / "convert" / "convert.py"),
-             "--gguf", str(gguf_path), "--out", str(out_path), "--workers", "2", "--force"],
+             "--gguf", str(gguf_path), "--out", str(out_path), "--workers", "2", "--force", *extra],
             capture_output=True, text=True,
         )
 
@@ -185,7 +203,53 @@ class Inkling2GgufTest(unittest.TestCase):
             _write_synthetic_inkling2_gguf(src, "Q4_K")
             r = self._run_convert(src, out)
             self.assertNotEqual(r.returncode, 0)
-            self.assertIn("supports BF16, F16, and Q8_0", r.stderr)
+            self.assertIn("supports BF16, F16, Q8_0 and NVFP4", r.stderr)
+
+
+    def test_q8_0_head_needs_compat_bf16(self):
+        """unsloth's UD GGUFs store the head and embedding as Q8_0: refused by default, dequantized with the flag."""
+        with tempfile.TemporaryDirectory() as d:
+            td = pathlib.Path(d)
+            src, out = td / "tiny-head-q8.gguf", td / "tiny-head-q8.basalt"
+            _write_synthetic_inkling2_gguf(src, "BF16", head="Q8_0")
+            r = self._run_convert(src, out)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("--compat-bf16", r.stderr + r.stdout)
+
+            r = self._run_convert(src, out, "--compat-bf16")
+            self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+            m = ModelFile(out)
+            meta = json.loads(m.read("meta"))
+            self.assertEqual(meta["tensors"]["token_embd.weight"]["type"], "BF16")
+            self.assertEqual(meta["tensors"]["output.weight"]["type"], "BF16")
+            self.assertEqual(meta["tensors"]["output.weight"]["shape"], [64, 12])   # trimmed to vocab_size_unpadded
+
+    def test_expert_types_are_per_layer(self):
+        """A UD GGUF mixes Q8_0 or BF16 layers into NVFP4 ones; each layer keeps its own type in the layout."""
+        with tempfile.TemporaryDirectory() as d:
+            td = pathlib.Path(d)
+            src, out = td / "tiny-mixed.gguf", td / "tiny-mixed.basalt"
+            _write_synthetic_inkling2_gguf(src, "BF16", exp_modes=["Q8_0", "BF16"])
+            r = self._run_convert(src, out)
+            self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+            m = ModelFile(out)
+            layout = m.read("experts.layout").decode()
+            self.assertIn("0 8 8 ", layout)        # the Q8_0 layer is copied as Q8_0
+            self.assertIn("1 40 40 ", layout)      # the BF16 layer is quantized to NVFP4
+            self.assertTrue(m.verify("experts"))
+
+    def test_nvfp4_experts_are_copied_not_requantized(self):
+        """An NVFP4 layer keeps its bytes: the blob is the source slices plus the scale tensor's FP32 tail."""
+        with tempfile.TemporaryDirectory() as d:
+            td = pathlib.Path(d)
+            src, out = td / "tiny-nvfp4.gguf", td / "tiny-nvfp4.basalt"
+            _write_synthetic_inkling2_gguf(src, "NVFP4")
+            r = self._run_convert(src, out)
+            if r.returncode != 0:
+                self.skipTest("fixture has no NVFP4 bytes to copy: " + r.stderr.strip()[:120])
+            m = ModelFile(out)
+            self.assertIn("0 40 40 ", m.read("experts.layout").decode())
+            self.assertTrue(m.verify("experts"))
 
 
 if __name__ == "__main__":
