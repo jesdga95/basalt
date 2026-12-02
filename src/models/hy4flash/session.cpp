@@ -1294,6 +1294,7 @@ public:
         }
         if (!ok) {
             release_slot_state();
+            cudaGetLastError();   // a retry after lending must not leave this failed allocation as the last error
             if (err.empty()) err = "out of device memory for the session";
             return false;
         }
