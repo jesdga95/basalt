@@ -111,68 +111,50 @@ router_logits_kernel(const float* __restrict__ x, const W* __restrict__ gate, in
                       n_expert, row, red);
 }
 
-// Activation-stationary logits for long prompts: NT token vectors stay in registers across a stripe of gate rows so x
-// is read once and the small gate matrix stays L2-resident. Each (row, token) sum runs in exactly router_logits_row's
-// order (thread columns, then the warp tree, then the warps in order), so the bits are identical; for
+// The same logits, G gate rows a block: a token's float4 is read once for the G rows. Each (row, token) sum runs in exactly
+// router_logits_row's order (thread columns, then the warp tree, then the warps in order), so the bits are the same; for
 // n_embd = 4 * NV * kLogitThreads.
-template <typename W, int NV, int NT>
+template <typename W, int NV, int G>
 __global__ void __launch_bounds__(kLogitThreads)
-router_logits_xstat_kernel(const float* __restrict__ x, const W* __restrict__ gate, int n_embd, int n_expert,
-                           int n_tokens, int exp_blk, float* __restrict__ logits) {
-    constexpr int kExpSub = kLogitThreads / NT;
-    static_assert(kExpSub * NT == kLogitThreads, "each (lt, ge) maps 1-to-1 to a thread");
-    __shared__ float red[kExpSub][NT * (kLogitThreads / 32) + 1];
-    const int t0 = blockIdx.x * NT, nt = min(NT, n_tokens - t0);
-    const int blk_e0 = blockIdx.y * exp_blk, blk_e1 = min(n_expert, blk_e0 + exp_blk);
+router_logits_rows_kernel(const float* __restrict__ x, const W* __restrict__ gate, int n_embd, int n_expert, int n_tokens,
+                          float* __restrict__ logits) {
+    __shared__ float red[G][kMaxTok * (kLogitThreads / 32)];
+    const int r0 = blockIdx.x * G, t0 = blockIdx.y * kMaxTok, nt = min(kMaxTok, n_tokens - t0);
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-    float4 xv[NT][NV];
+    float4 w[G][NV];
 #pragma unroll
-    for (int t = 0; t < NT; ++t) {
-        if (t < nt) {
-            const float4* xr = reinterpret_cast<const float4*>(x + (size_t) (t0 + t) * n_embd);
+    for (int g = 0; g < G; ++g)
 #pragma unroll
-            for (int c = 0; c < NV; ++c) xv[t][c] = xr[threadIdx.x + c * kLogitThreads];
-        } else {
+        for (int c = 0; c < NV; ++c) w[g][c] = load_w4(gate + (size_t) (r0 + g) * n_embd, threadIdx.x + c * kLogitThreads);
+    for (int t = 0; t < nt; ++t) {
+        const float4* xv = reinterpret_cast<const float4*>(x + (size_t) (t0 + t) * n_embd);
+        float acc[G];
 #pragma unroll
-            for (int c = 0; c < NV; ++c) xv[t][c] = make_float4(0.f, 0.f, 0.f, 0.f);
+        for (int g = 0; g < G; ++g) acc[g] = 0.f;
+#pragma unroll
+        for (int c = 0; c < NV; ++c) {
+            const float4 v = xv[threadIdx.x + c * kLogitThreads];
+#pragma unroll
+            for (int g = 0; g < G; ++g) {
+                acc[g] = fmaf(w[g][c].x, v.x, acc[g]);
+                acc[g] = fmaf(w[g][c].y, v.y, acc[g]);
+                acc[g] = fmaf(w[g][c].z, v.z, acc[g]);
+                acc[g] = fmaf(w[g][c].w, v.w, acc[g]);
+            }
+        }
+#pragma unroll
+        for (int g = 0; g < G; ++g) {
+            const float sum = warp_sum(acc[g]);
+            if (lane == 0) red[g][t * (kLogitThreads / 32) + warp] = sum;
         }
     }
-    for (int e0 = blk_e0; e0 < blk_e1; e0 += kExpSub) {
-        const int ne = min(kExpSub, blk_e1 - e0);
-        for (int ge = 0; ge < ne; ++ge) {
-            float acc[NT];
+    __syncthreads();
+    const int g = threadIdx.x / kMaxTok, t = threadIdx.x % kMaxTok;
+    if (g < G && t < nt) {
+        float s = 0.f;
 #pragma unroll
-            for (int t = 0; t < NT; ++t) acc[t] = 0.f;
-#pragma unroll
-            for (int c = 0; c < NV; ++c) {
-                const float4 w = load_w4(gate + (size_t) (e0 + ge) * n_embd, threadIdx.x + c * kLogitThreads);
-#pragma unroll
-                for (int t = 0; t < NT; ++t) {
-                    acc[t] = fmaf(w.x, xv[t][c].x, acc[t]);
-                    acc[t] = fmaf(w.y, xv[t][c].y, acc[t]);
-                    acc[t] = fmaf(w.z, xv[t][c].z, acc[t]);
-                    acc[t] = fmaf(w.w, xv[t][c].w, acc[t]);
-                }
-            }
-#pragma unroll
-            for (int m = 16; m; m >>= 1) {
-#pragma unroll
-                for (int t = 0; t < NT; ++t) acc[t] += __shfl_xor_sync(0xffffffffu, acc[t], m);
-            }
-            if (lane == 0) {
-#pragma unroll
-                for (int t = 0; t < NT; ++t) red[ge][t * (kLogitThreads / 32) + warp] = acc[t];
-            }
-        }
-        __syncthreads();
-        const int lt = threadIdx.x / kExpSub, ge = threadIdx.x % kExpSub;
-        if (lt < nt && ge < ne) {
-            float s = 0.f;
-#pragma unroll
-            for (int i = 0; i < kLogitThreads / 32; ++i) s += red[ge][lt * (kLogitThreads / 32) + i];
-            logits[(size_t) (t0 + lt) * n_expert + e0 + ge] = s;
-        }
-        if (e0 + kExpSub < blk_e1) __syncthreads();
+        for (int i = 0; i < kLogitThreads / 32; ++i) s += red[g][t * (kLogitThreads / 32) + i];
+        logits[(size_t) (t0 + t) * n_expert + r0 + g] = s;
     }
 }
 
@@ -442,24 +424,21 @@ void router_logits_impl(const float* x, const W* gate, int n_tokens, const Route
         throw std::invalid_argument("router: unsupported geometry");
     cudaStream_t st = (cudaStream_t) stream;
     constexpr int kLaunchTok = kMaxTok * 65535;   // grid.y limit
-    // a prompt's many tokens: keep NT token vectors in registers across a stripe of gate rows (reads x once per stripe)
-    const bool xstat3 = n_tokens >= kRowsMinTok && a.n_embd == 4 * 3 * kLogitThreads;
-    const bool xstat5 = n_tokens >= kRowsMinTok && a.n_embd == 4 * 5 * kLogitThreads;
+    // a prompt's many tokens: gate rows four to a block where a thread's columns fit (the same bits, a quarter of the reads of x)
+    constexpr int kRowsG = 4;
+    const bool rows4 = n_tokens >= kRowsMinTok && a.n_embd == 4 * 3 * kLogitThreads && a.n_expert % kRowsG == 0;
+    const bool rows4w = n_tokens >= kRowsMinTok && a.n_embd == 4 * 5 * kLogitThreads && a.n_expert % kRowsG == 0;
     const bool rows2_2304 = n_tokens >= 2 && a.n_embd == 2304 && a.n_expert % 2 == 0;
     for (int t0 = 0; t0 < n_tokens; t0 += kLaunchTok) {
         const int nt = n_tokens - t0 < kLaunchTok ? n_tokens - t0 : kLaunchTok;
-        if (xstat3) {
-            constexpr int kNT = 8;
-            const int exp_blk = nt >= 512 || a.n_expert <= 64 ? a.n_expert : 64;
-            router_logits_xstat_kernel<W, 3, kNT><<<dim3((nt + kNT - 1) / kNT, (a.n_expert + exp_blk - 1) / exp_blk), kLogitThreads, 0, st>>>(
-                x + (size_t) t0 * a.n_embd, gate, a.n_embd, a.n_expert, nt, exp_blk, logits + (size_t) t0 * a.n_expert);
+        if (rows4) {
+            router_logits_rows_kernel<W, 3, kRowsG><<<dim3(a.n_expert / kRowsG, (nt + kMaxTok - 1) / kMaxTok), kLogitThreads, 0, st>>>(
+                x + (size_t) t0 * a.n_embd, gate, a.n_embd, a.n_expert, nt, logits + (size_t) t0 * a.n_expert);
             continue;
         }
-        if (xstat5) {
-            constexpr int kNT = 4;
-            const int exp_blk = nt >= 256 || a.n_expert <= 64 ? a.n_expert : 64;
-            router_logits_xstat_kernel<W, 5, kNT><<<dim3((nt + kNT - 1) / kNT, (a.n_expert + exp_blk - 1) / exp_blk), kLogitThreads, 0, st>>>(
-                x + (size_t) t0 * a.n_embd, gate, a.n_embd, a.n_expert, nt, exp_blk, logits + (size_t) t0 * a.n_expert);
+        if (rows4w) {
+            router_logits_rows_kernel<W, 5, kRowsG><<<dim3(a.n_expert / kRowsG, (nt + kMaxTok - 1) / kMaxTok), kLogitThreads, 0, st>>>(
+                x + (size_t) t0 * a.n_embd, gate, a.n_embd, a.n_expert, nt, logits + (size_t) t0 * a.n_expert);
             continue;
         }
         if constexpr (std::is_same_v<W, float>) {
