@@ -60,14 +60,9 @@ inline float hsum8(__m256 x) {
     return _mm_cvtss_f32(res);
 }
 
-// One decoded pair of block_mxfp4 (64 values): |w| bytes in [0..12], 64-bit sign mask, and 16-lane E8M0 half-scales.
-struct BlkPair512 {
-    __m512i aw;
-    __mmask64 m;
-    __m512 ws;
-};
-
-inline BlkPair512 decode_pair(const block_mxfp4* x, const __m512i values, const __m256i m4b) {
+// One decoded pair of block_mxfp4 (64 values): signed weights (for sign mask), |w| bytes in [0..12], and 16-lane E8M0 half-scales.
+inline void decode_pair(const block_mxfp4* x, const __m512i values, const __m256i m4b,
+                        __m512i& sw, __m512i& aw, __m512& ws) {
     const __m128i q0 = _mm_loadu_si128((const __m128i*) x[0].qs);
     const __m128i q1 = _mm_loadu_si128((const __m128i*) x[1].qs);
     const __m256i q = _mm256_inserti128_si256(_mm256_castsi128_si256(q0), q1, 1);
@@ -76,14 +71,11 @@ inline BlkPair512 decode_pair(const block_mxfp4* x, const __m512i values, const 
     // [lo0 | lo1 | hi0 | hi1] -> [lo0 | hi0 | lo1 | hi1]
     const __m512i lh = _mm512_inserti64x4(_mm512_castsi256_si512(lo), hi, 1);
     const __m512i codes = _mm512_shuffle_i64x2(lh, lh, _MM_SHUFFLE(3, 1, 2, 0));
-    const __m512i w = _mm512_shuffle_epi8(values, codes);
-    BlkPair512 b;
-    b.aw = _mm512_abs_epi8(w);
-    b.m = _mm512_movepi8_mask(w);
+    sw = _mm512_shuffle_epi8(values, codes);
+    aw = _mm512_abs_epi8(sw);
     const __m256 s0 = _mm256_set1_ps(kE8m0Lut.v[x[0].e]);
     const __m256 s1 = _mm256_set1_ps(kE8m0Lut.v[x[1].e]);
-    b.ws = _mm512_insertf32x8(_mm512_castps256_ps512(s0), s1, 1);
-    return b;
+    ws = _mm512_insertf32x8(_mm512_castps256_ps512(s0), s1, 1);
 }
 
 template <int NT>
@@ -112,25 +104,17 @@ inline void rows_dot(const block_mxfp4* const* w, int npairs, const TokPair512* 
         for (int t = 0; t < NT; ++t) acc[k][t] = _mm512_setzero_ps();
 
     for (int ip = 0; ip < npairs; ++ip) {
-        BlkPair512 b[R];
-        for (int k = 0; k < R; ++k) {
-            if constexpr (platform::kPreferMemberwiseVectorAssignment) {
-                const BlkPair512 decoded = decode_pair(w[k] + 2 * ip, values, m4b);
-                b[k].aw = decoded.aw;
-                b[k].m = decoded.m;
-                b[k].ws = decoded.ws;
-            } else {
-                b[k] = decode_pair(w[k] + 2 * ip, values, m4b);
-            }
-        }
+        __m512i sw[R], aw[R];
+        __m512 ws[R];
+        for (int k = 0; k < R; ++k) decode_pair(w[k] + 2 * ip, values, m4b, sw[k], aw[k], ws[k]);
         const TokPair512* tk = tb + (size_t) ip * NT;
         for (int t = 0; t < NT; ++t) {
             const __m512i a = tk[t].a;
             const __m512 d = tk[t].d;
             for (int k = 0; k < R; ++k) {
-                const __m512i sa = _mm512_mask_sub_epi8(a, b[k].m, zero, a);
-                const __m512i p = _mm512_dpbusd_epi32(zero, b[k].aw, sa);
-                acc[k][t] = _mm512_fmadd_ps(_mm512_mul_ps(d, b[k].ws), _mm512_cvtepi32_ps(p), acc[k][t]);
+                const __m512i sa = _mm512_mask_sub_epi8(a, _mm512_movepi8_mask(sw[k]), zero, a);
+                const __m512i p = _mm512_dpbusd_epi32(zero, aw[k], sa);
+                acc[k][t] = _mm512_fmadd_ps(_mm512_mul_ps(d, ws[k]), _mm512_cvtepi32_ps(p), acc[k][t]);
             }
         }
     }
