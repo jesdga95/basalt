@@ -915,15 +915,13 @@ if(BUILD_TESTING)
   basalt_cpu_test(NAME expert_layout_test COMMAND expert_layout_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/native_experts)
   set_tests_properties(expert_layout_test PROPERTIES TIMEOUT 60)
   endif()
-  # the conversation cache: retention bookkeeping (header-only), the memory budget, the snapshot's validation (host
-  # only: CUDA is linked but never initialized) and its transfer-failure paths, and a snapshot round trip on a device
-  add_executable(conversation_cache_test tests/core/conversation_cache_test.cpp)
-  target_include_directories(conversation_cache_test PRIVATE include)
-  basalt_cpu_test(NAME conversation_cache_test COMMAND conversation_cache_test)
-  # the RAM copy's pack bound beside the adaptive swaps' free places (header-only sizing, no GPU, no file)
-  add_executable(resident_pack_room_test tests/core/resident_pack_room_test.cpp)
-  target_include_directories(resident_pack_room_test PRIVATE include)
-  basalt_cpu_test(NAME resident_pack_room_test COMMAND resident_pack_room_test)
+  # header-only core sizing/retention tests (CPU, no GPU, no file)
+  add_executable(core_header_tests
+    tests/core/core_header_suite_main.cpp
+    tests/core/conversation_cache_test.cpp
+    tests/core/resident_pack_room_test.cpp)
+  target_include_directories(core_header_tests PRIVATE include)
+  basalt_cpu_test(NAME core_header_tests COMMAND core_header_tests)
   # conversation_memory.cpp asks the platform layer for the free RAM, so the probe comes along; it needs the system
   # allocator and the OS memory query, and nothing from the GPU runtime.
   add_executable(conversation_memory_test tests/core/conversation_memory_test.cpp src/core/conversation_memory.cpp)
@@ -1974,36 +1972,21 @@ basalt_embed_manifest(auto_plan_test)
 basalt_cpu_test(NAME auto_plan_test COMMAND auto_plan_test)
 set_tests_properties(auto_plan_test PROPERTIES TIMEOUT 60)
 
-# the grammar engine: parse, accept/reject, UTF-8 across tokens, clone, lazy triggers and the vocabulary mask (CPU only)
-add_executable(grammar_test tests/program/grammar_test.cpp)
-target_link_libraries(grammar_test PRIVATE grammar warnings)
-basalt_embed_manifest(grammar_test)
-basalt_cpu_test(NAME grammar_test COMMAND grammar_test)
-set_tests_properties(grammar_test PROPERTIES TIMEOUT 120)
-
-# the pack vocabulary reader and the per-request window check (CPU only)
-add_executable(grammar_guard_test tests/program/grammar_guard_test.cpp)
-target_link_libraries(grammar_guard_test PRIVATE grammar warnings)
-basalt_embed_manifest(grammar_guard_test)
-basalt_cpu_test(NAME grammar_guard_test COMMAND grammar_guard_test)
-set_tests_properties(grammar_guard_test PROPERTIES TIMEOUT 120)
-
-# schema-to-grammar and the tool-call grammar (CPU only)
-add_executable(grammar_schema_test tests/program/grammar_schema_test.cpp)
-target_link_libraries(grammar_schema_test PRIVATE grammar warnings)
-basalt_embed_manifest(grammar_schema_test)
-basalt_cpu_test(NAME grammar_schema_test COMMAND grammar_schema_test)
-set_tests_properties(grammar_schema_test PROPERTIES TIMEOUT 120)
-
-# llama.cpp's own grammar tests (parser, accept/reject, state, schema-to-grammar) run against the grammar library (CPU only)
-foreach(_t grammar_llama_parser_test grammar_llama_state_test grammar_llama_accept_test grammar_llama_schema_test)
-  add_executable(${_t} tests/program/${_t}.cpp)
-  target_link_libraries(${_t} PRIVATE grammar warnings)
-  basalt_embed_manifest(${_t})
-  basalt_cpu_test(NAME ${_t} COMMAND ${_t})
-  set_tests_properties(${_t} PROPERTIES TIMEOUT 300)
-endforeach()
-target_include_directories(grammar_llama_schema_test PRIVATE src/program/grammar)
+# the grammar engine, guard, schema-to-grammar, and llama.cpp grammar tests (CPU only)
+add_executable(grammar_tests
+  tests/program/grammar_suite_main.cpp
+  tests/program/grammar_test.cpp
+  tests/program/grammar_guard_test.cpp
+  tests/program/grammar_schema_test.cpp
+  tests/program/grammar_llama_parser_test.cpp
+  tests/program/grammar_llama_state_test.cpp
+  tests/program/grammar_llama_accept_test.cpp
+  tests/program/grammar_llama_schema_test.cpp)
+target_include_directories(grammar_tests PRIVATE src/program/grammar)
+target_link_libraries(grammar_tests PRIVATE grammar warnings)
+basalt_embed_manifest(grammar_tests)
+basalt_cpu_test(NAME grammar_tests COMMAND grammar_tests)
+set_tests_properties(grammar_tests PROPERTIES TIMEOUT 300)
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   add_executable(pinned_shared_test tests/core/pinned_shared_test.cpp)
@@ -2015,14 +1998,13 @@ add_executable(loader_test tests/core/loader_test.cpp)
 target_link_libraries(loader_test PRIVATE core ${_gpu_runtime_target})
 basalt_embed_manifest(loader_test)
 basalt_cpu_test(NAME loader_test COMMAND loader_test)
-add_executable(load_progress_test tests/core/load_progress_test.cpp)
-target_link_libraries(load_progress_test PRIVATE platform warnings)
-target_include_directories(load_progress_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-basalt_cpu_test(NAME load_progress_test COMMAND load_progress_test)
-add_executable(load_progress_two_starts_test tests/core/load_progress_two_starts_test.cpp)
-target_link_libraries(load_progress_two_starts_test PRIVATE platform warnings)
-target_include_directories(load_progress_two_starts_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-basalt_cpu_test(NAME load_progress_two_starts_test COMMAND load_progress_two_starts_test)
+add_executable(load_progress_tests
+  tests/core/load_progress_suite_main.cpp
+  tests/core/load_progress_test.cpp
+  tests/core/load_progress_two_starts_test.cpp)
+target_link_libraries(load_progress_tests PRIVATE platform warnings)
+target_include_directories(load_progress_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+basalt_cpu_test(NAME load_progress_tests COMMAND load_progress_tests)
 add_executable(device_memory_test tests/core/device_memory_test.cpp)
 target_link_libraries(device_memory_test PRIVATE core ${_gpu_runtime_target})
 basalt_gpu_test(NAME device_memory_test COMMAND device_memory_test)
