@@ -200,9 +200,14 @@ public:
         return run_rows(tokens, nullptr, n, pos0, hist, err, next_tokens, next_n);
     }
     bool run_embeddings(const float* rows, int n, int64_t pos0, std::vector<int32_t>& hist, std::string& err) override {
+        cancel_ahead();
         cut_ = 0;
         left_rows_ = false;
         return run_rows(nullptr, rows, n, pos0, hist, err);
+    }
+    void cancel_ahead() override {
+        finish_reads(ahead_);
+        ahead_ = EngramReads{};
     }
 
     bool left_rows() const override { return left_rows_; }
@@ -224,6 +229,7 @@ public:
     bool run_rows(const int32_t* tokens, const float* embd, int n, int64_t pos0, std::vector<int32_t>& hist,
                   std::string& err, const int32_t* next_tokens = nullptr, int next_n = 0) {
         if (pos0 == 0) {
+            cancel_ahead();
             hist.clear();
             for (int c = 0; c < nc_; ++c) op_[c]->reset();
         }
@@ -268,10 +274,30 @@ private:
     struct EngramReads {
         int64_t pos0 = -1;
         int T = 0;
+        uint64_t hash = 0;
         int set = -1;
         std::vector<ngram::PleReader::Ticket> tickets;
         std::vector<uint8_t> open;
     };
+
+    static uint64_t engram_window_hash(int n_gram, const int32_t* tokens, int T, int64_t pos0,
+                                       const std::vector<int32_t>& hist) {
+        uint64_t h = 14695981039346656037ull;
+        auto mix = [&](uint64_t v) {
+            h ^= v;
+            h *= 1099511628211ull;
+        };
+        mix((uint64_t) pos0);
+        mix((uint64_t) T);
+        const int np = n_gram - 1;
+        for (int j = 0; j < np; ++j) {
+            const int64_t q = pos0 - np + j;
+            const int32_t p = (q >= 0 && q < (int64_t) hist.size()) ? hist[(size_t) q] : 0;
+            mix((uint32_t) p);
+        }
+        for (int t = 0; t < T; ++t) mix((uint32_t) tokens[t]);
+        return h;
+    }
 
     /// Where a chunk's Engram staging went: the SSD wait, the CPU dequant, the CPU's copy and slot waits, and the GPU's
     /// wait at the layer that reads the rows.
@@ -291,6 +317,7 @@ private:
         finish_reads(r);
         r.pos0 = pos0;
         r.T = T;
+        r.hash = engram_window_hash(en.hash.n_gram, tokens, T, pos0, hist);
         r.set = other.set == 0 ? 1 : 0;
         r.tickets.assign(en.layers.size(), {});
         r.open.assign(en.layers.size(), 1);
@@ -508,7 +535,8 @@ private:
             ~Close() { s->finish_reads(*r); }
         } close_reads{this, &cur};
         if (!en.layers.empty() && !embd) {
-            if (ahead_.pos0 == pos0 && ahead_.T == T) {
+            const uint64_t cur_hash = engram_window_hash(en.hash.n_gram, tokens, T, pos0, hist);
+            if (ahead_.pos0 == pos0 && ahead_.T == T && ahead_.hash == cur_hash) {
                 cur = std::move(ahead_);
                 ahead_ = EngramReads{};
             } else {

@@ -671,6 +671,7 @@ public:
     }
 
     model::Result set_history(const int32_t* tokens, int64_t n) override {
+        if (prefill_) prefill_->cancel_ahead();
         hist_.assign(tokens, tokens + n);
         return {};
     }
@@ -678,7 +679,10 @@ public:
     void end_prompt() override {
         in_prompt_ = false;
         reopen_plan_ = 0;
-        if (prefill_) close_prompt_path();
+        if (prefill_) {
+            prefill_->cancel_ahead();
+            close_prompt_path();
+        }
     }
 
     model::Result set_logit_bias(const float* bias) override {
@@ -1605,6 +1609,7 @@ private:
     // than `pos` drops out of the n-gram history.
     void sync_rewind(int64_t pos) {
         if (pos == 0) whole_from_ = 0;
+        if (prefill_ && (pos == 0 || (int64_t) hist_.size() > pos)) prefill_->cancel_ahead();
         for (int c = 0; c < nc_; ++c) {   // the window bookkeeping runs on the card whose caches it commits
             ToCard there(*this, c);
             if (!op_[(size_t) c]) continue;
