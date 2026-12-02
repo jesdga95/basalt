@@ -96,6 +96,17 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
             o.cvec_files.push_back({item.substr(0, colon), sc});
         }
     }
+    else if (a == "--loop-adapter") o.loop_adapter = args.next("--loop-adapter");
+    else if (a == "--loop-passes") {   // the upper bound is the adapter's max_passes, checked at load
+        const char* v = args.next("--loop-passes");
+        char* e = nullptr;
+        const long n = std::strtol(v, &e, 10);
+        if (e == v || *e != '\0' || n < 2 || n > 64) {
+            basalt::log::error("basalt generate", "--loop-passes: 2 or more, got '%s'", v);
+            { code = 2; return true; }
+        }
+        o.loop_passes = (int) n;
+    }
     else if (a == "--control-vector-layer-range") {
         o.cvec_first = std::atoi(args.next("--control-vector-layer-range"));
         o.cvec_last = std::atoi(args.next("--control-vector-layer-range"));

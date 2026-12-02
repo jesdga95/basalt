@@ -1,4 +1,5 @@
 // src/models/qwen4exp/serve/conversation.cpp - conversation operations for the persistent engine.
+#include "basalt/models/qwen4exp/loop.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/protocol.hpp"
 #include "qfn_state.hpp"
@@ -33,7 +34,7 @@ bool checkpoint_restore(const ConvCheckpoint& c, basalt::core::SessionState& ss,
 
 /// The identity parked conversations on disk are written under (conversation_store.hpp): the model file
 /// (its size and samples of its bytes) and the settings that change a state's bytes - the K/V type, the rope, the draft
-/// layer, the image encoder, control vectors.  A file of another identity is never restored.
+/// layer, the image encoder, control vectors, the looped adapter.  A file of another identity is never restored.
 uint64_t conversation_identity(const Options& o, const basalt::core::ModelGeometry& g) {
     using basalt::core::conversation_store_hash;
     char num[512];
@@ -43,7 +44,9 @@ uint64_t conversation_identity(const Options& o, const basalt::core::ModelGeomet
     std::string text = std::string("basalt conversation state kv ") + o.kv + " rope " +
                        o.rope.type + num + " mtp " + o.mtp + " vision_in_engine " + (o.vision_in_engine ? "1" : "0");
     for (const auto& [path, scale] : o.cvec_files) text += " cvec " + path + " " + std::to_string(scale);
+    if (!o.loop_adapter.empty()) text += " loop " + o.loop_adapter + " " + std::to_string(basalt::core::loop_config().passes);
     uint64_t h = conversation_store_hash(text.data(), text.size(), 1);
+    if (!o.loop_adapter.empty()) h = basalt::core::conversation_store_hash_file(o.loop_adapter, h);
     const int64_t geo[] = {g.n_embd, g.n_layers, g.qsa_interval, g.ssm_state_size, g.ssm_v_heads, g.n_head_kv,
                            g.head_dim, g.idx_key_dim, g.n_expert, g.n_ff};
     h = conversation_store_hash(geo, sizeof geo, h);
