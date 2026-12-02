@@ -15,10 +15,12 @@ backs every slot's cells from one pool as its conversation grows, so one long ag
 beside it; the start log's `KV pool` line states its size and the positions it holds. When the pool runs short, idle conversations
 move to the conversation cache first (the longest idle first), then a new request waits for a running one to end, and a running slot
 that cannot grow sits out until there is room; only when every running slot waits does the newest one end with an error that says so
-(its conversation stays, so asking again continues it). Any other model gives each slot the whole context's cache, so N slots take N
-times its KV; lower `--max-context` when they do not fit. `--no-kv-pool` (config `"kv-pool": false`) gives every slot of a model
-with a KV pool its own KV for the whole `--max-context` too, fixed at start: no slot waits for room or parks, at N times the KV. It takes
-`--parallel` 2 or more; one slot keeps the pool, which backs only what its conversation reaches.
+(its conversation stays, so asking again continues it). Hy4-flash backs its sparse KV elastically and keeps secondary slots dormant
+until first used, parking and trimming idle slots' elastic KV back down so `--parallel N` with a long `--max-context` does not pin
+unused VRAM up front ([Hy4-flash parallel slots](models/hy4-flash.md#parallel-slots)). Any other model gives each slot the whole
+context's cache, so N slots take N times its KV; lower `--max-context` when they do not fit. `--no-kv-pool` (config `"kv-pool": false`)
+gives every slot of a model with a KV pool its own KV for the whole `--max-context` too, fixed at start: no slot waits for room or parks,
+at N times the KV. It takes `--parallel` 2 or more; one slot keeps the pool, which backs only what its conversation reaches.
 
 Each slot keeps two checkpoints (end of the system prompt, last turn), so requests that share a long system prompt read it once.
 
@@ -39,6 +41,9 @@ takes an unowned one first; with every slot owned, the session's own least recen
 
 A prompt of up to 16,384 tokens is read at once, and the slots wait a few seconds. A longer one is read beside them, on its own thread,
 while the slots keep decoding. A short request that arrives meanwhile goes first at the end of the current chunk.
+When the card has free memory for the read's buffers, the read keeps them outside the expert cache, which leaves the
+decoding slots' experts where they are, so it does not change their replies. On a card without that room the read
+borrows the cache's last slots, and a reply decoding beside it can then differ by near-ties.
 
 ## The console log
 

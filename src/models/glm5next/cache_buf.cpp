@@ -106,4 +106,14 @@ float* GlmCaches::idx_pending(int seq, int idx_layer) const {
     return pend_ + ((size_t) seq * dims_.n_idx + idx_layer) * pend_stride_;
 }
 
+std::vector<std::pair<float*, size_t>> GlmCaches::running_blocks(int seq) const {
+    std::vector<std::pair<float*, size_t>> out;
+    if (!state_ || seq < 0 || seq >= n_seq_) return out;
+    const size_t n_kda = (size_t) dims_.n_kda, n_idx = (size_t) dims_.n_idx;
+    if (n_kda) out.push_back({state_ + (size_t) seq * n_kda * state_stride_, n_kda * state_stride_});
+    if (n_kda && conv_stride_) out.push_back({conv_ + (size_t) seq * n_kda * conv_stride_, n_kda * conv_stride_});
+    if (n_idx && pend_stride_) out.push_back({pend_ + (size_t) seq * n_idx * pend_stride_, n_idx * pend_stride_});
+    return out;
+}
+
 }  // namespace basalt::models::glm5next

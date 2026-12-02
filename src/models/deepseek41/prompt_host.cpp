@@ -27,7 +27,7 @@ uint64_t staged_stride(const ExpertLayer& e) {
 }
 
 PromptHost::~PromptHost() {
-    for (void* p : {(void*) ring, (void*) stage[0], (void*) stage[1], (void*) hx, (void*) hrows})
+    for (void* p : {(void*) ring, (void*) stage[0], (void*) stage[1], (void*) hx, (void*) hrows, (void*) engram_rows})
         if (p) cudaFreeHost(p);
     platform::free_aligned(act);
 }
@@ -67,7 +67,13 @@ bool PromptHost::open(const DsModel& m, int pieces, int slots, bool vision, std:
     const EngramInfo& en = m.pack().engram;
     if (!en.layers.empty()) {
         const size_t cols = (size_t) en.hash.n_cols();
-        take(engram_rows, (size_t) prefillp::kEngramRows * cols * en.row_values);
+        // pinned: the staging pieces' H2D copies must be able to run under the layers beside them
+        const size_t rows_bytes = (size_t) prefillp::kEngramRows * cols * en.row_values * sizeof(float);
+        if (!pin(engram_rows, rows_bytes, kPortable)) {
+            err = "deepseek41: out of host memory for the Engram staging pieces";
+            return false;
+        }
+        bytes_ += rows_bytes;
         engram_layer = (size_t) prefillp::kMaxChunk * cols * en.row_bytes;
         for (std::vector<uint8_t>& r : engram_raw) take(r, engram_layer * en.layers.size());
     }

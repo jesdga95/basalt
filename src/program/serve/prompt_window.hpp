@@ -1,14 +1,44 @@
 // src/program/serve/prompt_window.hpp - scheduling batch windows between synchronized prompt chunks.
 #pragma once
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <deque>
 #include <string>
 #include <vector>
 
 namespace basalt::program::serve {
+
+/// A prompt may release control without consuming the serving loop's other commands.
+inline bool prompt_yield_queue(std::deque<std::string>& lines, int slot) {
+    for (auto it = lines.begin(); it != lines.end();) {
+        if (it->rfind("BYIELD ", 0) != 0) { ++it; continue; }
+        const int b = std::atoi(it->c_str() + 7);
+        it = lines.erase(it);
+        if (b == slot) return true;
+    }
+    return false;
+}
+
+/// Admission can defer a short prompt's tail. Newly admitted slots get a bounded turn before a parked read resumes.
+template <class Slots, class Halted, class Ready, class Next>
+bool prompt_first_windows(Slots& slots, Halted halted, Ready ready, Next next) {
+    std::vector<bool> newly_admitted;
+    for (const auto& s : slots) newly_admitted.push_back(s.active && s.produced <= 1);
+    for (int round = 0; round < 64 && !halted(); ++round) {
+        bool first = false;
+        for (size_t b = 0; b < slots.size(); ++b) {
+            const auto& s = slots[b];
+            first = first || (newly_admitted[b] && s.active && s.produced < std::min<int64_t>(s.max_new, 16));
+        }
+        if (!first || !ready()) return true;
+        if (!next()) return false;
+    }
+    return true;
+}
 
 /// Apply leading stops for active slots. Any other command keeps its place before the next window.
 template <class Slot>
@@ -21,7 +51,9 @@ bool prompt_window_queue(std::deque<std::string>& lines, std::vector<Slot>& slot
         slots[(size_t) b].stop = true;
         lines.pop_front();
     }
-    return true;
+    for (const Slot& s : slots)
+        if (s.active) return true;
+    return false;
 }
 
 /// Between two prompt chunks, run at least one ready window. Start another while less than half the chunk time has elapsed.

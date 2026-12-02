@@ -23,7 +23,7 @@
 
 namespace basalt::kernels {
 
-constexpr int kGqaMaxWindow = 64;
+constexpr int kGqaMaxWindow = 128;
 
 /// An int8 K/V cache in place of the fp16 one: codes [cell][n_kv][256], fp16 scales [cell][n_kv][4] (one per 64 values,
 /// amax / 127, codes rounded to nearest).  `k` null: the fp16 cache.
@@ -38,6 +38,9 @@ struct KvInt8 {
     bool fp4 = false;
     /// K8V5 instead: `k`/`v` point at block_q8_0_kv / block_q5_1_kv rows (kv_k8v5.cuh), `ks`/`vs` null.
     bool k8v5 = false;
+    /// Bytes from one cell to the next in every buffer of this cache, the fp16 one too (`k` null): a sequence's caches in
+    /// one range, a position's cells side by side (core::PooledKv). 0: each buffer holds its cells alone.
+    int64_t cs = 0;
 };
 /// Bytes of a run of `values` cache values' codes, and of their scales, in either quantized format.
 constexpr size_t kv_code_bytes(size_t values, bool fp4) { return fp4 ? values / 2 : values; }
@@ -101,8 +104,9 @@ struct GqaWindowSeg {
 };
 /// gqa_window_attn for up to kWindowSegsMax segments of any rows in one launch (segment k's rows after segment k - 1's in
 /// q and out), each row what its segment alone gives; `scratch` holds gqa_decode_scratch_floats(scratch_cells, the rows of
-/// every segment, n_head, head_dim).  `wide` (a drafter, whose rows need not match a lone segment's bits): a launch of
-/// many segments splits each segment's keys less, so the splits depend on the segment count.
+/// every segment, n_head, head_dim).  `wide` (a drafter, whose rows need not match gqa_window_attn's bits): each
+/// segment's keys split in a quarter as many splits, set by `scratch_cells` alone; a caller that passes the same
+/// `scratch_cells` for every call gets a segment's rows alike at any segment count and with any other segments.
 void gqa_window_attn_segs(const float* q, int n_head, int n_kv, int head_dim, const GqaWindowSeg* segs, int n_seg,
                           float* scratch, int64_t scratch_cells, float* out, void* stream, bool wide = false);
 /// The device whose SM count plans the int8 prompt attention's launch (its key splits, so its rounding); -1 (the default):

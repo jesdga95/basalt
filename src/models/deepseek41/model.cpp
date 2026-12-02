@@ -296,6 +296,7 @@ prefillp::Dims DsModel::prompt_dims() const {
     d.n_expert = g.n_expert;
     d.n_ff_exp = g.n_ff_exp;
     d.engram_cols = (int64_t) pack_.engram.hash.n_cols() * 256;
+    d.engram_row_bytes = (uint64_t) pack_.engram.hash.n_cols() * pack_.engram.row_bytes;
     for (const ExpertLayer& e : pack_.experts) {
         d.expert_blob_bytes = std::max<uint64_t>(d.expert_blob_bytes, e.blob_bytes);
     }
@@ -665,6 +666,18 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
         std::unique_ptr<model::ModelSession> s = make_session_impl(*this, err);
         if (!s) r = {model::Status::Error, err};
         else sessions.push_back(std::move(s));
+    }
+    // the KV pool: what the weights and the sessions leave each card above the reserve and one long chunk's prompt
+    // workspaces, which holds a whole-context conversation (resolve_context); the tier, sized next, gives its copies
+    // way to the caches as they grow
+    for (int c = 0; r.ok() && c < cards(); ++c) {
+        core::OnDevice here(card_device(c));
+        uint64_t free_b = 0, total_b = 0;
+        std::string why;
+        if (!core::device_memory(-1, free_b, total_b, why)) r = {model::Status::Error, "deepseek41: cannot query the free device memory: " + why};
+        const uint64_t keep = ((uint64_t) std::max<int64_t>(tiers_.vram_reserve_mib, 0) << 20) +
+                              prefillp::chunk_bytes(prompt_dims(), prefillp::kGridChunk, prefillp::kGridChunk) + prefillp::kMargin;
+        kv_pool_[(size_t) c].pool.set_budget(free_b > keep ? free_b - keep : 0);
     }
     if (r.ok()) r = sessions.front()->prepare();
     planning_ = nullptr;

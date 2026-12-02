@@ -290,6 +290,14 @@ QfnRuntime::~QfnRuntime() {
         const basalt::core::OnDevice on(st->dev);
         (void) cudaDeviceSynchronize();
     }
+    for (PfPart& p : pf_parts) {   // a read beside the decoding slots that ended with its own memory still held
+        if (p.own == nullptr) continue;
+        const basalt::core::OnDevice on(p.dev);
+        (void) cudaDeviceSynchronize();
+        cudaFree(p.own);
+        p.own = nullptr;
+        p.own_bytes = 0;
+    }
     for (float* hh : hand_hosts)
         if (hh != nullptr) cudaFreeHost(hh);
     hand_hosts.clear();

@@ -203,6 +203,11 @@ bool expert_layout_load_text(const std::string& text, int64_t n_layers, int64_t 
             err = "expert layout: duplicate layer " + std::to_string(l);
             return false;
         }
+        // a type id past int would wrap onto a real one (160 + 2 K, an EXL3 type) in the narrowing below
+        if (gt != (int) gt || dt != (int) dt || ut != (int) ut) {
+            err = "expert layout: a type id out of range: " + line;
+            return false;
+        }
         NativeFmt f;
         if (!native_fmt((int) gt, (int) dt, n_embd, n_ff, f, err, swiglu_limit, (int) ut)) return false;
         if (f.bytes != blob) {

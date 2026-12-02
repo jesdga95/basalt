@@ -23,7 +23,9 @@ one batching path, no model-specific batching mode.
 
 - **Sessions are slots.** A model makes one `ModelSession` per slot (`LoadRequest::sessions`). A session owns its
   conversation's state: caches, rings, recurrent state, the drafter's context, its sampler and its last logits.
-- **`int batch_rows()`** is the rows one batched pass holds in all, 0 for a model that does not batch.
+- **`int batch_rows()`** is the rows one batched pass holds in all, 0 for a model that does not batch;
+  **`round_rows(slots)`** the rows a round of that many slots shares among drafts (batch_rows() by default): with one
+  row a slot no slot drafts, and a one-row segment's recurrent state is written in place (no state commit).
 - **`decode_batch(sessions, reqs, n)`** runs the windows `reqs[i]` of the distinct sessions `sessions[i]` as one pass. Each
   session ends exactly as after its own `decode_window(reqs[i])`: its picks, its last logits, its drafter's context.
 - **`decode_kept(sessions, kept, n)`**, after the accept and before any drafts: the rows each window keeps. A model that
@@ -106,7 +108,10 @@ active slot's next window before each round (`next_batch_window`). A short pool 
 idle first, into the RAM tier (`ConversationCache::put_slot`) or only on disk, else they are dropped; then a batch admission
 answers `BWAIT <slot>` and the server asks again after the next `BDONE`, no admission runs while a slot waits, and a slot
 that cannot grow sits out (`slot_ready`). When every running slot waits, the newest ends with finish `room` and keeps its
-conversation, which the next round parks.
+conversation, which the next round parks. Cached KV also gives way to experts: before a session backs cells, while
+`kv_room_wanted` says experts that gave their room to caches (expert copies, an expert tier's slots) want it, or the grow
+would send some back, idle conversations park the same way and `kv_room_take` puts the experts back on the card; a request's
+start also gives the pool the cells past its prompt and first window.
 
 With `--kv-pool off` (the server's `--no-kv-pool`) the model sizes the pool as every session at the whole context and each
 session backs all of it when it starts and never trims it: dedicated, fixed per-slot KV, the same cells and bits as a model
@@ -137,7 +142,9 @@ whose pool already grows with its conversation and lends the rest of the card to
 
 Every model batches through the shared driver and the shared rounds: no separate batching path.
 
-- **Qwen3.8-27B** (the dense stack, `src/dense`) is on the driver. A window holds up to 32 rows (`kBatch`); its kernels read
+- **Qwen3.8-27B and Qwen3.6-35B-A3B** (the dense stack, `src/dense`) are on the driver. A window holds up to 128 rows
+  (`kBatch`, two of the window gemm's 64-row groups); a decode window's routed experts run on tensor cores whatever its rows
+  (W4A16, FP32 chains, `moe_tile.cu`); its kernels read
   their own segment tables (the attention's `GqaSeg` per segment, GDN's `BatchTable` through `dec_gdn_rec_seg_split`), which
   carry each segment's cache and recurrent-state addresses beside its rows. `batch_reserve` settles a session (the last
   window's GDN commit on its side stream; the driver readies every session before it waits on any, so the commits run side by
@@ -146,6 +153,9 @@ Every model batches through the shared driver and the shared rounds: no separate
   or MTP rows into its session (`batch_body`); `batch_take` its bookkeeping, `batch_draw` its sampler. The window scratch is the
   model's, shared by every session. A layer split runs its two cards' graphs itself (`batch_captured` false: `forward_batch`
   keeps each card's in its model's `BatchShared`). The block drafter's batched pass (`draft_batch`) stays the model's.
+- **Gemma 4** (`src/models/gemma4`) is on the driver. A dense pack's window holds up to 64 rows (`kBatchRows`), a pack with
+  experts 16 (`kRows`); the attention runs a window's rows in groups of 16 (its split scratch), each group with its rows'
+  segments (`KvSegs`).
 - **Qwen3.8-Flash-Next** (`src/models/qwen4exp`) keeps its own serving runtime (prompt split, elastic KV arena, peer
   expert tier, conversation cache); its slots batch through the shared rounds and driver (see Retrofits).
 

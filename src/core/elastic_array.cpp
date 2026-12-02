@@ -14,9 +14,9 @@ namespace basalt::core {
 
 namespace {
 // The new bytes are zero before any other stream can read them.
-bool clear_extent(void* data, uint64_t bytes, bool& idle) {
-    const cudaError_t clear = cudaMemsetAsync(data, 0, bytes, nullptr);
-    idle = cudaStreamSynchronize(nullptr) == cudaSuccess;
+bool clear_extent(void* data, uint64_t bytes, bool& idle, cudaStream_t stream = nullptr) {
+    const cudaError_t clear = cudaMemsetAsync(data, 0, bytes, stream);
+    idle = cudaStreamSynchronize(stream) == cudaSuccess;
     return clear == cudaSuccess && idle;
 }
 }  // namespace
@@ -85,7 +85,7 @@ uint64_t ElasticArray::growth(uint64_t bytes) const {
     return target > backed_ ? target - backed_ : 0;
 }
 
-bool ElasticArray::ensure(uint64_t bytes, uint64_t keep_free, std::string& err) {
+bool ElasticArray::ensure(uint64_t bytes, uint64_t keep_free, std::string& err, void* stream) {
     out_of_memory_ = false;
     if (unusable_) {
         err = "the array's backing is uncertain";
@@ -119,7 +119,7 @@ bool ElasticArray::ensure(uint64_t bytes, uint64_t keep_free, std::string& err) 
         return false;
     }
     bool idle = false;
-    if (!clear_extent(base_ + backed_, n, idle)) {
+    if (!clear_extent(base_ + backed_, n, idle, (cudaStream_t) stream)) {
         if (!idle) extents_.push_back({backed_, n, h});
         unusable_ = !idle || !vmm::unmap(base_ + backed_, n, h);
         err = "cannot initialize the array's new backing";
