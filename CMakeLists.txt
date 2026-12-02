@@ -5,7 +5,7 @@ cmake_minimum_required(VERSION 3.24)
 if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
   set(_basalt_cuda_arch_default ON)
 endif()
-project(basalt VERSION 0.6.0 LANGUAGES C CXX CUDA)
+project(basalt VERSION 0.6.1 LANGUAGES C CXX CUDA)
 include(cmake/target_arch.cmake)
 add_compile_definitions(BASALT_VERSION="${PROJECT_VERSION}")
 
@@ -717,7 +717,7 @@ endif()
 # Defined in cmake/platform.cmake, included above with `warnings`.
 
 # ---- core (GPU runtime) ---------------------------------------------
-add_library(core STATIC src/core/device.cu src/core/pinned.cu src/core/region_copy.cu src/core/ram_load.cpp src/core/vmm.cpp src/core/elastic_array.cpp src/core/file_reads.cpp src/core/graph.cpp src/core/weights.cpp src/core/loader.cpp
+add_library(core STATIC src/core/device.cu src/core/pinned.cu src/core/region_copy.cu src/core/ram_load.cpp src/core/vmm.cpp src/core/elastic_array.cpp src/core/pooled_kv.cpp src/core/file_reads.cpp src/core/graph.cpp src/core/weights.cpp src/core/loader.cpp
                              src/core/host_plan.cpp src/core/checkpoint_transfer.cpp src/core/staged_copy.cpp src/core/prompt_stage.cpp src/core/card_link.cpp)
 target_include_directories(core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 # The selected runtime is PUBLIC because graph.cpp is a HOST translation unit that calls cudaGraphLaunch and
@@ -807,7 +807,12 @@ add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/route_tail_skip.cu
                         src/kernels/cuda/row_norm.cu
                         src/ngram/ple_reader.cpp)
-target_link_libraries(kernels PUBLIC core artifact)
+# the dense stack's decode-window experts on tensor cores (the E2M1 codes convert with sm_120a instructions)
+add_library(kernels_tile STATIC src/kernels/cuda/moe_tile.cu)
+set_target_properties(kernels_tile PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
+target_include_directories(kernels_tile PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(kernels_tile PUBLIC core ${_gpu_runtime_target})
+target_link_libraries(kernels PUBLIC core artifact kernels_tile)
 if(BASALT_MODEL_QWEN4EXP)
 # the tensor-core prompt attention vs the FP32 kernel and FP64 (GPU, synthetic, no model); with
 if(BUILD_TESTING)
@@ -1199,6 +1204,16 @@ if(BASALT_BATCH_IDENTITY_MODEL AND Python3_Interpreter_FOUND)
                   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/batch_spec_identity_test.py
                           $<TARGET_FILE:basalt> ${BASALT_BATCH_IDENTITY_MODEL} ${BASALT_BATCH_IDENTITY_ARGS})
   set_tests_properties(batch_spec_identity_test PROPERTIES TIMEOUT 1500)
+endif()
+
+# where batch invariance ends for a model with experts in RAM: a short request alone, then beside a conversation whose cache
+# grow evicts card copies (configure with -DBASALT_COPY_EVICTION_MODEL=/path/to/inkling2.basalt and optional
+# -DBASALT_COPY_EVICTION_ARGS=...)
+if(BASALT_COPY_EVICTION_MODEL AND Python3_Interpreter_FOUND)
+  basalt_gpu_test(NAME copy_eviction_test
+                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/copy_eviction_test.py
+                          $<TARGET_FILE:basalt> ${BASALT_COPY_EVICTION_MODEL} -- ${BASALT_COPY_EVICTION_ARGS})
+  set_tests_properties(copy_eviction_test PROPERTIES TIMEOUT 2400 SKIP_RETURN_CODE 77)
 endif()
 
 # a batch slot stopped by its client holds what the client saw, so the conversation continues without a re-read (same model

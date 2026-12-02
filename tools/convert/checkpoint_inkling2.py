@@ -88,6 +88,17 @@ LAYER = {
 for _src, _dst in (("attn", "q"), ("k", "k"), ("v", "v"), ("mlp", "ffn")):
     for _part in ("down", "gain", "forget"):
         LAYER[f"controllers.{_src}.{_part}_weight"] = (f"loop_{_dst}_ctrl_{_part}.weight", "BF16", "id")
+
+
+def set_trunk_bf16(on: bool) -> None:
+    """--trunk bf16: store the fused attention projections BF16 instead of Q8_0, so the pack carries the trunk
+    losslessly (rounding to Q8_0 instead loses the source's low bits). The engine rounds the Q8_0 copy it needs
+    as the pack loads."""
+    if not on:
+        return
+    for key, (dst, form, how) in list(LAYER.items()):
+        if form == "Q8":
+            LAYER[key] = (dst, "BF16", how)
 GLOBAL = {
     "model.llm.embed.weight": ("token_embd.weight", "BF16", "vocab"),
     "model.llm.embed_norm.weight": ("token_embd_norm.weight", "F32", "id"),
@@ -746,6 +757,8 @@ def build(a, Job, fingerprint, die) -> None:
     if out.exists() and not a.force:
         die(f"{out} exists (use --force to overwrite)")
     dflash2_dir = getattr(a, "dflash2", None)
+    trunk_bf16 = bool(getattr(a, "trunk_bf16", False))
+    set_trunk_bf16(trunk_bf16)
     try:
         ck = C.Checkpoint(a.checkpoint, side={"mtp.safetensors": "mtp."})
         dflash2 = Dflash2(dflash2_dir, ck) if dflash2_dir else None
@@ -808,7 +821,9 @@ def build(a, Job, fingerprint, die) -> None:
                                      "the odd), FP32 tail amax / outer_scale_denominator (rounded once)",
                     **({"experts_mxfp8": "layers " + ", ".join(map(str, mx)) + ": native MXFP8 (type 46: 4 UE8M0 scales + "
                                          "128 E4M3 codes per 132-byte block, codes and scales as stored)"} if mx else {}),
-                    "bf16_projections": "Q8_0 (ggml reference rounding)",
+                    "bf16_projections": ("BF16 as stored (--trunk bf16: the trunk is lossless in the pack and the "
+                                         "engine rounds the Q8_0 copy it reads)" if trunk_bf16
+                                         else "Q8_0 (ggml reference rounding)"),
                     "transforms": {k: METHODS[k] for k in sorted({t_.how for t_ in every.values()})}},
             }
             job.bytes("meta", json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))

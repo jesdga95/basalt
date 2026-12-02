@@ -17,7 +17,7 @@ RTX 5090 alone.
 
 | Pack | Conversations, rows | KLD mean | KLD median | KLD p99 | Top-1 | PPL ratio |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| NVFP4 experts, Q8_0 attention, FP8 head | 417, 190,794 | 0.0119 ± 0.0004 | 0.0002 | 0.147 | 96.82 ± 0.10% | 1.0113 |
+| NVFP4 experts, Q8_0 attention, FP8 head | 417, 190,794 | 0.0119 ± 0.0004 | 0.0002 | 0.146 | 96.85 ± 0.09% | 1.0113 |
 
 The reference and its corpus are in [jesdga/basalt-quality-v2](https://huggingface.co/datasets/jesdga/basalt-quality-v2)
 (`qwen36-35b-a3b/`).
