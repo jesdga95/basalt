@@ -2077,45 +2077,32 @@ endif()
 add_library(spec STATIC src/spec/suffix_drafter.cpp src/spec/controller.cpp src/spec/draft_policy.cpp)
 target_include_directories(spec PUBLIC include)
 if(BUILD_TESTING)
-  add_executable(suffix_drafter_test tests/spec/suffix_drafter_test.cpp)
-  target_link_libraries(suffix_drafter_test PRIVATE spec)
-  basalt_cpu_test(NAME suffix_drafter_test COMMAND suffix_drafter_test)
-  add_executable(controller_test tests/spec/controller_test.cpp)
-  target_link_libraries(controller_test PRIVATE spec)
-  basalt_cpu_test(NAME controller_test COMMAND controller_test)
-  add_executable(draft_policy_test tests/spec/draft_policy_test.cpp)
-  target_link_libraries(draft_policy_test PRIVATE spec)
-  basalt_cpu_test(NAME draft_policy_test COMMAND draft_policy_test)
+  add_executable(spec_tests
+    tests/spec/spec_suite_main.cpp
+    tests/spec/suffix_drafter_test.cpp
+    tests/spec/controller_test.cpp
+    tests/spec/draft_policy_test.cpp)
+  target_link_libraries(spec_tests PRIVATE spec)
+  basalt_cpu_test(NAME spec_tests COMMAND spec_tests)
 endif()
 if(BUILD_TESTING)
-  # the serve loop's conversation-cache retention policy (header-only, no library to link)
-  add_executable(conv_cache_test tests/program/conv_cache_test.cpp)
-  target_include_directories(conv_cache_test PRIVATE include)
-  basalt_cpu_test(NAME conv_cache_test COMMAND conv_cache_test)
-  # a held conversation met against a prompt, the model's own pieces standing for the same bytes (header-only, CPU)
-  add_executable(prefix_anchor_test tests/program/prefix_anchor_test.cpp)
-  target_include_directories(prefix_anchor_test PRIVATE src)
-  target_link_libraries(prefix_anchor_test PRIVATE warnings)
-  basalt_cpu_test(NAME prefix_anchor_test COMMAND prefix_anchor_test)
-  # where a prompt read from token 0 places the chain's root: the system prompt's end, never the reply's header (CPU)
-  add_executable(prompt_parts_test tests/program/prompt_parts_test.cpp)
-  target_include_directories(prompt_parts_test PRIVATE src)
-  target_link_libraries(prompt_parts_test PRIVATE warnings)
-  basalt_cpu_test(NAME prompt_parts_test COMMAND prompt_parts_test)
-  # a round's windows over a batch's rows: each slot's share and the first-fit groups (header-only, CPU)
-  add_executable(batch_plan_test tests/program/batch_plan_test.cpp)
-  target_include_directories(batch_plan_test PRIVATE src include)
-  target_link_libraries(batch_plan_test PRIVATE warnings)
-  basalt_cpu_test(NAME batch_plan_test COMMAND batch_plan_test)
-  # which part of a held DeepSeek sequence the next prompt keeps (header-only, CPU)
-  # the f32 -> bf16 rounding against ggml's, NaN included, over every f32 bit pattern (header-only, CPU)
-  add_executable(bf16_bits_test tests/kernels/bf16_bits_test.cpp)
-  target_include_directories(bf16_bits_test PRIVATE include)
-  basalt_cpu_test(NAME bf16_bits_test COMMAND bf16_bits_test)
-  # the tail skip's rule (rank, residency, drop) against hand-made and random windows (header-only, CPU)
-  add_executable(route_lossy_test tests/kernels/route_lossy_test.cpp)
-  target_include_directories(route_lossy_test PRIVATE include)
-  basalt_cpu_test(NAME route_lossy_test COMMAND route_lossy_test)
+  # header-only serve/program policy tests (CPU)
+  add_executable(program_header_tests
+    tests/program/program_header_suite_main.cpp
+    tests/program/conv_cache_test.cpp
+    tests/program/prefix_anchor_test.cpp
+    tests/program/prompt_parts_test.cpp
+    tests/program/batch_plan_test.cpp)
+  target_include_directories(program_header_tests PRIVATE src include)
+  target_link_libraries(program_header_tests PRIVATE warnings)
+  basalt_cpu_test(NAME program_header_tests COMMAND program_header_tests)
+  # header-only kernel bit/rule tests (CPU)
+  add_executable(kernels_header_tests
+    tests/kernels/kernels_header_suite_main.cpp
+    tests/kernels/bf16_bits_test.cpp
+    tests/kernels/route_lossy_test.cpp)
+  target_include_directories(kernels_header_tests PRIVATE include)
+  basalt_cpu_test(NAME kernels_header_tests COMMAND kernels_header_tests)
 endif()
 
 add_library(kernels_cpu STATIC src/kernels/cpu/expert.cpp src/kernels/cpu/pool.cpp

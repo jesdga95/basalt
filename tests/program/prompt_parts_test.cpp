@@ -21,7 +21,7 @@ void turn(std::vector<int64_t>& ids, int64_t role, int len) {
 }
 }  // namespace
 
-int main() {
+int run_prompt_parts_test() {
     // Qwen: the turn token opens every turn, the reply's too
     std::vector<int64_t> chat;
     turn(chat, kSystem, 3000);
