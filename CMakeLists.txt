@@ -162,6 +162,7 @@ add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwe
   src/models/qwen4exp/load/model.cpp
   src/models/qwen4exp/load/layer_plan.cpp
   src/models/qwen4exp/load/weights.cpp
+  src/models/qwen4exp/loop/adapter.cpp
   src/models/qwen4exp/load/vision.cpp
   src/models/qwen4exp/load/sessions.cpp
   src/models/qwen4exp/load/sources.cpp
@@ -211,6 +212,11 @@ if(BUILD_TESTING)
   target_include_directories(qwen4exp_kv_batch_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(qwen4exp_kv_batch_test PRIVATE warnings)
   basalt_cpu_test(NAME qwen4exp_kv_batch_test COMMAND qwen4exp_kv_batch_test)
+  # the looped adapter's schedule, slots and fold (host only)
+  add_executable(qwen4exp_loop_schedule_test tests/models/qwen4exp/loop_schedule_test.cpp src/models/qwen4exp/loop/loop.cpp)
+  target_include_directories(qwen4exp_loop_schedule_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(qwen4exp_loop_schedule_test PRIVATE warnings)
+  basalt_cpu_test(NAME qwen4exp_loop_schedule_test COMMAND qwen4exp_loop_schedule_test)
 endif()
 endif()
 
