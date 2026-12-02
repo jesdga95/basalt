@@ -295,19 +295,17 @@ bool Guard::mask_bits(const std::vector<float>& user_bias, bool use_cache, const
     n_words = GrammarState::bitmask_words(n);
     auto fill_all = [&] {
         mask_bits_.assign(n_words, ~0u);
-        if ((n & 31u) != 0u) mask_bits_.back() &= (1u << (n & 31u)) - 1u;
+        if ((n & 31u) != 0u) mask_bits_.back() &= (1u << (unsigned) (n & 31u)) - 1u;
     };
     auto copy_st_bits = [&] {
-        std::vector<uint32_t> tmp;
-        const uint32_t* p = st_.fill_bitmask_view(*pv_.vocab, tmp, use_cache);
-        if (p == tmp.data()) mask_bits_ = std::move(tmp);
-        else mask_bits_.assign(p, p + n_words);
+        const uint32_t* p = st_.fill_bitmask_view(*pv_.vocab, mask_bits_, use_cache);
+        if (p != mask_bits_.data()) mask_bits_.assign(p, p + n_words);
     };
     auto allow = [&](int32_t t) {
-        if (t >= 0 && (size_t) t < n) mask_bits_[(size_t) t >> 5] |= 1u << ((uint32_t) t & 31u);
+        if (t >= 0 && (size_t) t < n) mask_bits_[(size_t) t >> 5] |= 1u << (unsigned) ((uint32_t) t & 31u);
     };
     auto forbid = [&](int32_t t) {
-        if (t >= 0 && (size_t) t < n) mask_bits_[(size_t) t >> 5] &= ~(1u << ((uint32_t) t & 31u));
+        if (t >= 0 && (size_t) t < n) mask_bits_[(size_t) t >> 5] &= ~(1u << (unsigned) ((uint32_t) t & 31u));
     };
 
     if (!ban_think_ && !blocks_) {
@@ -321,7 +319,7 @@ bool Guard::mask_bits(const std::vector<float>& user_bias, bool use_cache, const
             if (!text_only_) {
                 build_first_mask();
                 for (size_t i = 0; i < n; ++i)
-                    if (first_mask_[i]) mask_bits_[i >> 5] |= 1u << (i & 31u);
+                    if (first_mask_[i]) mask_bits_[i >> 5] |= 1u << (unsigned) (i & 31u);
             }
         }
         forbid(pv_.think_open);

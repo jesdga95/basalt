@@ -732,23 +732,28 @@ static void bench() {
         int ok = 0;
         for (int i = 0; i < reps; ++i) ok += s.allows(" the") ? 1 : 0;
         double allows_us = (now_us() - t0) / reps;
-        std::vector<uint8_t> mask;
-        s.fill_mask(voc, mask, false);     // first call builds the memo tables
+        std::vector<uint32_t> scratch;
+        s.fill_bitmask_view(voc, scratch, false);     // first call builds the memo tables
         double best = 1e18, cached = 1e18;
         size_t allowed = 0;
+        const size_t n_words = GrammarState::bitmask_words(N);
+        const uint32_t* bits = nullptr;
         for (int i = 0; i < 5; ++i) {
             double a = now_us();
-            s.fill_mask(voc, mask, false);
+            bits = s.fill_bitmask_view(voc, scratch, false);
             best = (std::min)(best, now_us() - a);
         }
-        s.fill_mask(voc, mask);
+        s.fill_bitmask_view(voc, scratch, true);
         for (int i = 0; i < 5; ++i) {
             double a = now_us();
-            s.fill_mask(voc, mask);
+            bits = s.fill_bitmask_view(voc, scratch, true);
             cached = (std::min)(cached, now_us() - a);
         }
-        for (uint8_t m : mask) allowed += m;
-        std::printf("bench grammar: %-40s allows(1 token) %.2f us (%d/%d)  fill_mask(%zu tokens) %.2f ms, repeated position %.3f ms  allowed %zu\n",
+        for (size_t w = 0; w < n_words; ++w) {
+            uint32_t m = bits[w];
+            while (m) { m &= m - 1u; ++allowed; }
+        }
+        std::printf("bench grammar: %-40s allows(1 token) %.2f us (%d/%d)  fill_bitmask(%zu tokens) %.2f ms, repeated position %.3f ms  allowed %zu\n",
                     c.where, allows_us, ok, reps, N, best / 1000.0, cached / 1000.0, allowed);
     }
 }

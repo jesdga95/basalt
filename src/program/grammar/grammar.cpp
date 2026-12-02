@@ -1525,7 +1525,7 @@ const uint32_t* GrammarState::fill_bitmask_view(const Vocab& vocab, std::vector<
     const size_t n_words = bitmask_words(n);
     if (!active_ || !g_) {
         scratch.assign(n_words, ~0u);
-        if ((n & 31u) != 0u) scratch.back() &= (1u << (n & 31u)) - 1u;
+        if ((n & 31u) != 0u) scratch.back() &= (1u << (unsigned) (n & 31u)) - 1u;
         return scratch.data();
     }
     Arena& a = *arena_;
@@ -1560,11 +1560,11 @@ const uint32_t* GrammarState::fill_bitmask_view(const Vocab& vocab, std::vector<
             if (s == 0 || !a.is_token(a.nodes[s].elem)) continue;
             const Element& t = a.el(a.nodes[s].elem);
             if (t.type == ElemType::Token) {
-                if (t.value < n) dst[(size_t) t.value >> 5] |= 1u << (t.value & 31u);
+                if (t.value < n) dst[(size_t) t.value >> 5] |= 1u << (unsigned) (t.value & 31u);
             } else {
                 for (size_t id = 0; id < n; ++id) {
                     if (id != t.value && !vocab.bytes((int32_t) id).empty())
-                        dst[id >> 5] |= 1u << (id & 31u);
+                        dst[id >> 5] |= 1u << (unsigned) (id & 31u);
                 }
             }
         }
@@ -1572,7 +1572,7 @@ const uint32_t* GrammarState::fill_bitmask_view(const Vocab& vocab, std::vector<
     const bool end_ok = accepting();
     for (int32_t e : vocab.end_ids()) {
         if (e < 0 || (size_t) e >= n) continue;
-        const uint32_t bit = 1u << ((uint32_t) e & 31u);
+        const uint32_t bit = 1u << (unsigned) ((uint32_t) e & 31u);
         if (end_ok) dst[(size_t) e >> 5] |= bit;
         else dst[(size_t) e >> 5] &= ~bit;
     }
@@ -1584,8 +1584,18 @@ void GrammarState::fill_mask(const Vocab& vocab, std::vector<uint8_t>& out, bool
     const uint32_t* bits = fill_bitmask_view(vocab, scratch, use_cache);
     const size_t n = vocab.size();
     out.resize(n);
-    for (size_t id = 0; id < n; ++id)
-        out[id] = (uint8_t) ((bits[id >> 5] >> (id & 31u)) & 1u);
+    const size_t full = n >> 5;
+    for (size_t w = 0; w < full; ++w) {
+        const uint32_t m = bits[w];
+        uint8_t* dst = out.data() + (w << 5);
+        for (unsigned b = 0; b < 32u; ++b) dst[b] = (uint8_t) ((m >> b) & 1u);
+    }
+    if ((n & 31u) != 0u) {
+        const uint32_t m = bits[full];
+        uint8_t* dst = out.data() + (full << 5);
+        const unsigned rem = (unsigned) (n & 31u);
+        for (unsigned b = 0; b < rem; ++b) dst[b] = (uint8_t) ((m >> b) & 1u);
+    }
 }
 
 std::vector<std::vector<Element>> GrammarState::stack_elements() const {

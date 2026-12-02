@@ -824,7 +824,7 @@ sampler_split_part_kernel(const float* __restrict__ logits, int n_vocab, const i
 #pragma unroll
         for (int j = 0; j < kSplitPerLane; ++j) {
             const int v = lo + 32 * j + lane, b = v - blo;
-            if (v < n_vocab && token_allowed(p, v) && (bits[b >> 5] & (1u << (b & 31))))
+            if (v < n_vocab && (bits[b >> 5] & (1u << (b & 31))) && token_allowed(p, v))
                 s[j] = apply_penalties(s[j], history_count(hrow, hlen, v), p);
         }
     }
@@ -932,7 +932,7 @@ sampler_fused_kernel(const float* __restrict__ logits, int n_vocab, const int* _
 #pragma unroll
         for (int j = 0; j < kPer; ++j) {
             const int v = lo + 32 * j + lane, b = v - blo;
-            if (v < n_vocab && token_allowed(p, v) && (bits[b >> 5] & (1u << (b & 31))))
+            if (v < n_vocab && (bits[b >> 5] & (1u << (b & 31))) && token_allowed(p, v))
                 s[j] = apply_penalties(s[j], history_count(hrow, hlen, v), p);
         }
     }
@@ -1288,7 +1288,7 @@ sampler_sort_kernel(const float* __restrict__ logits, int n_vocab, const int* __
         float s = v < n_vocab ? masked_logit(l, v, p) : __int_as_float(0xff800000);
         if (use_bits) {
             const int b = v - blo;
-            if (v < n_vocab && token_allowed(p, v) && (bits[b >> 5] & (1u << (b & 31)))) s = apply_penalties(s, history_count(hrow, hlen, v), p);
+            if (v < n_vocab && (bits[b >> 5] & (1u << (b & 31))) && token_allowed(p, v)) s = apply_penalties(s, history_count(hrow, hlen, v), p);
         }
         c[j] = s > __int_as_float(0xff800000) ? Cand{s, v} : Cand{__int_as_float(0xff800000), n_vocab};
     }
@@ -1491,7 +1491,7 @@ sampler_wide_keys_kernel(const float* __restrict__ logits, int n_vocab, const in
     for (int b = threadIdx.x; b < kWideBlockSpan && blo + b < n_vocab; b += blockDim.x) {
         const int v = blo + b;
         float s = masked_logit(l, v, p);
-        if (use_bits && token_allowed(p, v) && (bits[b >> 5] & (1u << (b & 31)))) s = apply_penalties(s, history_count(hrow, hlen, v), p);
+        if (use_bits && (bits[b >> 5] & (1u << (b & 31))) && token_allowed(p, v)) s = apply_penalties(s, history_count(hrow, hlen, v), p);
         kr[v] = wide_key(s);
         ir[v] = v;
     }
