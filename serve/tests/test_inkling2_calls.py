@@ -211,6 +211,50 @@ class Xml(unittest.TestCase):
                          [("tool_call", "edit_file"), ("content", "Done now.")])
 
 
+class JsonText(unittest.TestCase):
+    """The call written as text in the answer when the model does not open a call block (#577): a JSON object holding
+    the name and the arguments (bare or in a <tool_call> wrapper), and the <functions.edit_file> XML form. An object
+    that names no declared tool, or carries only parameters, stays text."""
+
+    def body(self, key="arguments"):
+        return json.dumps({"name": "edit_file", key: ARGS}, separators=(",", ":"))
+
+    def test_a_json_call_is_a_call_whole_and_streamed(self):
+        for key in ("arguments", "args"):
+            body = self.body(key)
+            for reply, want in ((body, [CALL]), ("<tool_call>\n" + body + "\n</tool_call>", [CALL]),
+                                ("On it.\n\n" + body, [("content", "On it."), CALL])):
+                for width in WIDTHS:
+                    for stream in (True, False):
+                        got = [g for g in merged(run(reply, width, TOOLS, stream)) if g[0] != "args"]
+                        self.assertEqual(got, want, (key, reply, width, stream))
+
+    def test_a_json_call_inside_the_answer_block(self):
+        body = self.body()
+        for width in WIDTHS:
+            got = [g for g in merged(run(HEADER + TEXT + body + END, width)) if g[0] != "args"]
+            self.assertEqual(got, [CALL], width)
+
+    def test_the_functions_dot_form(self):
+        body = "<functions.edit_file>" + "".join(
+            f'<parameter name="{k}" string="true">{v}</parameter>' for k, v in ARGS.items()) + "</functions.edit_file>"
+        for width in WIDTHS:
+            for stream in (True, False):
+                got = [g for g in merged(run(body, width, TOOLS, stream)) if g[0] != "args"]
+                self.assertEqual(got, [CALL], (width, stream))
+
+    def test_an_object_that_is_not_a_call_stays_text(self):
+        for text in (self.body("args").replace('"edit_file"', '"other_tool"'),
+                     json.dumps(ARGS, separators=(",", ":")),
+                     'The args are {"path": "a"} so we go.'):
+            for width in WIDTHS:
+                self.assertEqual(merged(run(text, width)), [("content", text)], (text, width))
+
+    def test_a_json_call_cut_off_is_text(self):
+        text = '{"name":"edit_file","arguments":{"path":"a'
+        self.assertEqual(merged(run(text)), [("content", text)])
+
+
 class Routes(unittest.TestCase):
     """The same replies through the server: OpenAI and Anthropic, whole and streamed."""
 
@@ -278,6 +322,17 @@ class Routes(unittest.TestCase):
                         text, calls = read(self.ask(reply, route, stream), stream)
                         self.assertEqual(calls, [("edit_file", ARGS)])
                         self.assertEqual(text.strip(), "")
+
+    def test_the_pack_reply_that_wrote_the_call_as_json(self):
+        """Inkling-2-Mini-NVFP4-MX8, #577 probe at temperature 1.0: the reply recorded before the fix, which came back
+        as `content` with no `tool_calls`."""
+        reply = (HEADER + TEXT + "<tool_call>\n" + json.dumps({"name": "edit_file", "arguments": ARGS},
+                                                             separators=(",", ":")) + "\n</tool_call>" + END)
+        for route, read in ((self.OPENAI, self.openai), (self.ANTHROPIC, self.anthropic)):
+            for stream in (False, True):
+                with self.subTest(route=route[0], stream=stream):
+                    text, calls = read(self.ask(reply, route, stream), stream)
+                    self.assertEqual((text, calls), ("", [("edit_file", ARGS)]))
 
     def test_a_mention_is_content_on_both_routes(self):
         talk = "Use <invoke name=\"edit_file\"> for that, inside <tool_call> tags."
