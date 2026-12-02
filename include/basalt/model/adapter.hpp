@@ -327,6 +327,13 @@ public:
     virtual void kv_trim(int64_t positions) { (void) positions; }
     /// The pool's figures for the log, empty without a pool: its bytes, what is free and what this session backs.
     virtual std::string kv_pool_line() const { return {}; }
+    /// The device bytes the model's experts want beyond what the cards have free once this session's cells back
+    /// `positions` positions: experts (an expert tier's slots, expert copies) that gave their room to caches, or that the
+    /// grow would send back; 0 when none. While it is above 0, idle conversations leave VRAM before the session backs
+    /// them (kv_back): cached KV gives way to experts.
+    virtual uint64_t kv_room_wanted(int64_t positions) { (void) positions; return 0; }
+    /// Between windows, once caches gave room back: the experts take what is free.
+    virtual void kv_room_take() {}
     /// An elastic KV's ceiling (core/elastic_kv.hpp): the positions the session can back before the expert cache would go below
     /// the slots a prompt chunk needs; -1 without an elastic KV.
     virtual int64_t kv_ceiling() { return -1; }

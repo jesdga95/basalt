@@ -664,11 +664,13 @@ public:
                           sessions_[0]->kv_pool_line().c_str());
         if (to_ram) report_conversations();
     }
-    /// Slot `b`'s session backs `positions` positions; while the pool is short, idle conversations (other than b's, the solo
-    /// one only with `solo`) leave VRAM. Refused when none is left to go.
+    /// Slot `b`'s session backs `positions` positions; while the experts want room back (pool_yield) or the pool is short,
+    /// idle conversations (other than b's, the solo one only with `solo`) leave VRAM. Refused when none is left to go.
     basalt::model::Result pool_back(int b, int64_t positions, bool solo) {
         basalt::model::ModelSession& s = *sessions_[(size_t) b];
+        const bool yielded = pool_yield(b, positions, solo);
         basalt::model::Result r = s.kv_back(positions);
+        if (r.ok() && yielded) s.kv_room_take();
         if (r.status != basalt::model::Status::Refused) return r;
         bool noted = false;
         for (const auto& idle : pool_idle(b, solo)) {
@@ -681,6 +683,24 @@ public:
             if (r.status != basalt::model::Status::Refused) return r;
         }
         return r;
+    }
+    /// Before slot `b` backs `positions` positions: while the model's experts want room back (kv_room_wanted), idle
+    /// conversations other than b's leave VRAM, the longest idle first, so that cached KV never holds the card that the
+    /// experts give up to running conversations. True when one left: the experts then take the room the back leaves.
+    bool pool_yield(int b, int64_t positions, bool solo) {
+        const auto idle = pool_idle(b, solo);
+        if (idle.empty()) return false;
+        basalt::model::ModelSession& s = *sessions_[(size_t) b];
+        int parked = 0;
+        for (const auto& it : idle) {
+            if (s.kv_room_wanted(positions) == 0) break;
+            pool_park(it.second);
+            ++parked;
+        }
+        if (parked > 0)
+            basalt::log::info("basalt serve", "KV pool: %d idle conversations left VRAM for the experts (%s)", parked,
+                              s.kv_pool_line().c_str());
+        return parked > 0;
     }
     /// The active slots that sat out the last round for want of room (none: a new batch request is admitted).
     int pool_waiting() const {
