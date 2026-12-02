@@ -321,6 +321,11 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
             std::string args;
             try {
                 SchemaDocument d = build_schema_document(*schema);
+                if (form.sorted_args && d.root->kind == SchemaNode::Object) {
+                    std::stable_sort(d.root->properties.begin(), d.root->properties.end(),
+                                     [](const SchemaProperty& a, const SchemaProperty& b) { return a.name < b.name; });
+                    d.root->keys_in_order = true;
+                }
                 args = c.add_schema(fn_id + "-args", *d.root);
             } catch (const std::exception& e) {
                 err = "tools: " + nm->s + ": " + e.what();

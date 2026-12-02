@@ -476,6 +476,31 @@ static void test_json_args() {
         GrammarState t(r.grammar, r.triggers);
         CHECK(t.accept("<|m|>") && !t.allows("pong<|j|>"));
     }
+    // A model that writes the argument keys sorted: they come in that order, the required ones in place.
+    f.sorted_args = true;
+    set_tool_form(f);
+    const char* sorted = R"([{"name":"search","parameters":{"type":"object","properties":{"query":{"type":"string"},"num_results":{"type":"integer"}},"required":["query"]}},)"
+                         R"({"name":"window","parameters":{"type":"object","properties":{"time_min":{"type":"string"},"time_max":{"type":"string"}}}},)"
+                         R"({"name":"doc","parameters":{"type":"object","properties":{"title":{"type":"string"},"content":{"type":"string"},"folder":{"type":"string"}},"required":["title","content"]}}])";
+    auto sg = Grammar::parse(tool_call_gbnf(sorted, ToolGrammarOptions{}, err), err);
+    CHECK(sg);
+    if (sg) {
+        const std::string s = "<|m|>search<|j|>{\"name\":\"search\",\"args\":";
+        CHECK(call_ok(sg, s + "{\"num_results\":3,\"query\":\"x\"}}<|e|>"));
+        CHECK(call_ok(sg, s + "{\"query\":\"x\"}}<|e|>"));
+        CHECK(!pre(sg, s + "{\"num_results\":3}"));                             // query is required
+        CHECK(!pre(sg, s + "{\"query\":\"x\",\"num_results\""));               // out of order
+        const std::string w = "<|m|>window<|j|>{\"name\":\"window\",\"args\":";
+        CHECK(call_ok(sg, w + "{\"time_max\":\"b\",\"time_min\":\"a\"}}<|e|>"));
+        CHECK(call_ok(sg, w + "{\"time_min\":\"a\"}}<|e|>"));
+        CHECK(call_ok(sg, w + "{}}<|e|>"));
+        CHECK(!pre(sg, w + "{\"time_min\":\"a\",\"time_max\""));
+        const std::string d = "<|m|>doc<|j|>{\"name\":\"doc\",\"args\":";
+        CHECK(call_ok(sg, d + "{\"content\":\"c\",\"folder\":\"f\",\"title\":\"t\"}}<|e|>"));
+        CHECK(call_ok(sg, d + "{\"content\":\"c\",\"title\":\"t\"}}<|e|>"));
+        CHECK(!pre(sg, d + "{\"folder\":\"f\",\"title\""));                      // content is required
+        CHECK(!ok(sg, d + "{\"content\":\"c\"}}<|e|>"));                         // title is required
+    }
     set_tool_form(saved);
 }
 
