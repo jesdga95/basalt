@@ -452,6 +452,7 @@ struct PleReader::Impl {
                 prog.finish();
                 if (!ok) {
                     platform::free_region(map_base, map_bytes);
+                    basalt::log::error("basalt", "%s", rerr.c_str());
                     std::lock_guard<std::mutex> lk(mu);
                     error = std::move(rerr);
                     return;
@@ -472,13 +473,16 @@ struct PleReader::Impl {
                 std::string merr;
                 std::optional<platform::MappedFile> mf = platform::MappedFile::open_ro(ram_path, &merr);
                 if (!mf) {
+                    basalt::log::error("basalt", "%s", merr.c_str());
                     std::lock_guard<std::mutex> lk(mu);
                     error = std::move(merr);
                     return;
                 }
                 if (table_offset > mf->size() || need > mf->size() - table_offset) {
+                    const std::string oob = "PleReader: the table extends past the end of " + ram_path;
+                    basalt::log::error("basalt", "%s", oob.c_str());
                     std::lock_guard<std::mutex> lk(mu);
-                    error = "PleReader: the table extends past the end of " + ram_path;
+                    error = oob;
                     return;
                 }
                 mapped = std::move(*mf);
@@ -497,7 +501,7 @@ struct PleReader::Impl {
                 return;
             }
             const uint64_t span = ram_mapping_bytes ? ram_mapping_bytes : need;
-            const platform::LockResult lr = platform::lock_view(ram_region, span);
+            const platform::LockResult lr = platform::lock_resident(ram_region, span);
             locked = lr.ok && lr.locked_bytes >= span;
             if (!locked) {
                 basalt::log::warn("basalt", "PLE table lock incomplete (%s): anonymous pages remain resident but unlocked",
