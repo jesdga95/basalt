@@ -15,6 +15,7 @@ from serve.engine.errors import EngineDied, EngineError, EngineSilent, EngineSta
 from serve.engine.console import engine_facts, hardware_view
 from serve.engine.mock import Engine
 from serve.api.grammar import GPROMPT_KEY, REQUEST_KEY as GRAMMAR_KEY
+from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY
 from serve.frontend import ChatTemplate, Event, effort_kwargs, images_of, mark_think_literals, media_of, unmark_think_literals
 from serve.util import vram
 from serve.util.logbuf import LogBuffer
@@ -55,6 +56,7 @@ EFFORT_TEXT = {"low": "Reasoning effort is set to low. Keep your thinking brief 
                          "elaboration."}
 # the Qwen dialect's closer of thinking; other dialects carry their own
 REASONING_CLOSE = "\n</think>\n\n"
+REASONING_WRAP_UP = "\n\nI have thought about this long enough; time to give my answer.\n</think>\n\n"
 # Automatic answer room: thinking leaves the answer max(512, cap // 4) tokens, at most half the cap; a cap below
 # ANSWER_ROOM_MIN_CAP is too small to split and is left as it is.
 ANSWER_ROOM_MIN_CAP = 32
@@ -81,6 +83,7 @@ class Service:
     loading = booting = False                      # a load or wake runs; the start-up load runs
     load_kind = "weights"                               # what the running load is: "weights" or "wake"
     on_loaded = None                                    # called after each weights load or wake this service ran
+    external_sleep = False                              # only an explicit wake may take the GPU back
     boot_error = None                                   # the start-up load's failure, for the requests queued behind it
     start_tries = None                                  # tries of a load other than the start-up's (None: the engine's)
 
@@ -328,6 +331,8 @@ class Service:
 
     def ensure_loaded(self):
         """Start the engine if it is not running, after the before_load hook and VRAM check. Caller holds fifo."""
+        if self.external_sleep:
+            raise GpuBusy("the model was put to sleep externally; POST /wake before using it")
         if self.boot_error is not None:
             raise EngineStartError(str(self.boot_error), self.boot_error.log)
         if self.loaded() and not self._vision_down() and getattr(self.engine, "asleep", False) is not True:
@@ -573,7 +578,7 @@ class Service:
         """Start the engine if unloaded (POST /load and every generation request); may raise GpuBusy."""
         # keeps the idle thread from unloading before this request starts
         self.last_request_at = time.time()
-        if self.loaded() and not self._vision_down() and getattr(self.engine, "asleep", False) is not True:
+        if not self.external_sleep and self.loaded() and not self._vision_down() and getattr(self.engine, "asleep", False) is not True:
             return
         with self.fifo:
             self.ensure_loaded()
@@ -678,9 +683,9 @@ class Service:
     sleep_refused_at = None                              # the request an idle sleep was last refused after
     SLEEP_RAM_MARGIN_MIB = 8192                          # RAM left free once the GPU state is in host memory
 
-    def sleep(self, idle_for: float | None = None, fits=None) -> str:
+    def sleep(self, idle_for: float | None = None, fits=None, external: bool = False) -> str:
         """Put the engine to sleep between requests: its VRAM released, its process and RAM state kept, the next
-        request wakes it. `fits()` replaces the RAM check (it says why the state may not be held, None if it may).
+        request wakes it unless `external` holds it until POST /wake. `fits()` replaces the RAM check (it says why the state may not be held, None if it may).
         "asleep", "not loaded", "busy", "no ram" or "unsupported"."""
         if not hasattr(self.engine, "sleep") or not self.engine.can_sleep():
             return "unsupported"
@@ -696,6 +701,10 @@ class Service:
             if not self.engine.alive():
                 return "not loaded"
             if getattr(self.engine, "asleep", False) is True:
+                if external:
+                    self.external_sleep = True
+                    if self.vision is not None and hasattr(self.vision, "unload"):
+                        self.vision.unload()
                 return "asleep"
             with self.status_lock:
                 if self.live_reqs or self.status.get("busy") or self.status.get("queued"):
@@ -713,12 +722,33 @@ class Service:
                     self.sleep_refused_at = self.last_request_at or self.started_at
                 print(f"[server] warning: the model stays awake ({e})", flush=True)
                 return "no ram" if "RAM" in str(e) else "unsupported"
+            if external:
+                self.external_sleep = True
+                if self.vision is not None and hasattr(self.vision, "unload"):
+                    self.vision.unload()
+            next_action = "POST /wake reclaims it" if external else "the next request wakes it"
             print(f"[server] model asleep{f' after {idle_for:.0f} s idle' if idle_for else ''} in {time.time() - t:.1f} s: "
-                  "its VRAM is free, the next request wakes it", flush=True)
+                  f"its VRAM is free, {next_action}", flush=True)
             return "asleep"
         finally:
             if ctl is not None:
                 ctl.release()
+            self.fifo.release()
+
+    def wake(self) -> str:
+        """Explicitly reclaim the GPU. A failed wake leaves automatic loads blocked."""
+        if self.stopping.is_set() or not self.fifo.acquire(blocking=False):
+            return "busy"
+        held = self.external_sleep
+        try:
+            self.external_sleep = False
+            self.ensure_loaded()
+            self.last_request_at = time.time()
+            return "awake"
+        except Exception:
+            self.external_sleep = held
+            raise
+        finally:
             self.fifo.release()
 
     def _sleep_fits(self) -> str | None:
@@ -789,7 +819,10 @@ class Service:
                     return "busy"
             if idle_for is not None and time.time() - (self.last_request_at or self.started_at) < idle_for:
                 return "busy"
-            self.engine.unload()                        # a sleeping engine is resumed (or killed) by its close()
+            if self.external_sleep and getattr(self.engine, "asleep", False) is True:
+                self.engine.discard()                    # its VRAM may now belong to another process
+            else:
+                self.engine.unload()
             if self.vision is not None and hasattr(self.vision, "unload"):
                 self.vision.unload()
             print(f"[server] model unloaded{f' after {idle_for:.0f} s idle' if idle_for else ''}, the next request loads it", flush=True)
@@ -910,6 +943,8 @@ class Service:
                      for st in waiting + sorted(self.waiting.values(), key=lambda w: w["started"])]
             last = {k: dict(v) for k, v in self.slot_last.items()}
         reading = [i for i, (st, _) in by_slot.items() if st.get("first_token") is None]
+        pre = str((getattr(self.engine, "info", {}) or {}).get("preempted_slots") or "")
+        preempted = {int(x) for x in pre.split(",") if x.strip().isdigit()}
         progress = getattr(self.engine, "progress", None)
         console = getattr(self.engine, "console", None)
         with self.status_lock:      # each slot's last request's start, for an idle slot's console figures
@@ -953,6 +988,8 @@ class Service:
                            # a running request's own drafts (the engine's XSLOT counts), none before its first window
                            drafts_offered=row.get("drafts_offered") if console is None or "drafts_offered" in cons else None,
                            drafts_accepted=row.get("drafts_accepted") if console is None or "drafts_accepted" in cons else None)
+            if i in preempted:                          # its cells wait in RAM for the KV pool's room
+                row["state"] = "preempted"
             rows.append(row)
         return rows, queue
 
@@ -1054,6 +1091,15 @@ class Service:
             if rate <= BEST_MAX_READ_TOK_S and rate > self.best.get("prefill", {}).get("tok_s", 0):
                 self.best["prefill"] = {"tok_s": rate, "id": r["id"], "time": r["time"], "read_tokens": read}
 
+    def scheduler(self) -> dict:
+        """The requests that run, wait for admission and sit preempted (their cells in RAM until the KV pool has room)."""
+        info = getattr(self.engine, "info", {}) or {}
+        base = self.slot_stats()
+        queued = int(base.get("queue_depth") or 0)
+        preempted = int(info.get("preempted") or 0)
+        return {"running": max(0, int(base.get("active") or 0) - preempted), "queued": queued, "preempted": preempted,
+                "preemptions": int(info.get("preemptions") or 0)}
+
     def v1_status(self) -> dict:
         """GET /v1/status: model, context, APIs, activity and last timings, for clients that poll status."""
         with self.status_lock:
@@ -1072,7 +1118,8 @@ class Service:
         return {
             "service": "basalt", "model": self.model,
             "loaded": self.loaded(), "loading": self.loading, "load": self.load_progress(), "asleep": getattr(self.engine, "asleep", False) is True,
-            "auto_load": hasattr(self.engine, "restart"),
+            "auto_load": hasattr(self.engine, "restart") and not self.external_sleep,
+            "external_sleep": self.external_sleep,
             "structured_output": {"formats": ["json_object", "json_schema"], "method": "grammar",
                                   "constrained_decoding": bool(self.grammar_engine), "stream_buffered": False},
             "engine": (getattr(self.engine, "info", {}) or {}).get("version"),
@@ -1082,7 +1129,8 @@ class Service:
             "context": {"native": ctx, "max_positions": ctx,
                         "elastic_kv_ceiling": (getattr(self.engine, "info", {}) or {}).get("elastic_kv_ceiling")},
             "concurrency": {"serving": max(1, int(getattr(self.engine, "batch", 0) or 0)),
-                            "requested": max(1, int(getattr(self.engine, "batch", 0) or 0))},
+                            "requested": max(1, int(getattr(self.engine, "batch", 0) or 0)),
+                            **self.scheduler()},
             "dialects": ["/v1/chat/completions", "/v1/messages", "/v1/responses"],
             "vision": {"enabled": images, "available": images, "error": None},
             "activity": {"requests": self.requests_done + int(busy), "in_flight": int(busy) + int(s.get("queued") or 0),
@@ -1871,7 +1919,8 @@ class Service:
                                 close_n = len(close_ids)
                                 extra = close_ids + self.tok.encode(force, parse_special=True)
                             else:
-                                extra = self.tok.encode(self.dialect.reasoning_close + (force or ""), parse_special=True)
+                                extra = self.tok.encode(self.dialect.reasoning_close + (force or self.dialect.answer_lead),
+                                                        parse_special=True)
                             force = None
                             if max_new - n - len(extra) < 1:
                                 finish = "stop"
@@ -1879,12 +1928,16 @@ class Service:
                             print("[server] the model ended while thinking, closing it for an answer", flush=True)
                         elif wrap:
                             budget = None
-                            if self.dialect.thinks_in_blocks and force:
-                                close_ids = self.tok.encode(self.dialect.reasoning_close, parse_special=True)
-                                close_n = len(close_ids)
-                                extra = close_ids + self.tok.encode(force, parse_special=True)
-                            else:
-                                extra = self.tok.encode(self.dialect.reasoning_close + (force or ""), parse_special=True)
+                            close = self.dialect.reasoning_close if looped or asked else \
+                                (self.dialect.reasoning_wrap_up or self.dialect.reasoning_close)
+                            def closing(text):
+                                if self.dialect.thinks_in_blocks and force:
+                                    ids = self.tok.encode(text, parse_special=True)
+                                    return ids, len(ids), ids + self.tok.encode(force, parse_special=True)
+                                return [], 0, self.tok.encode(text + (force or self.dialect.answer_lead), parse_special=True)
+                            close_ids, close_n, extra = closing(close)
+                            if close != self.dialect.reasoning_close and max_new - n - len(extra) < 1:
+                                close_ids, close_n, extra = closing(self.dialect.reasoning_close)   # the wrap-up must not cost the answer
                             force = None
                             if max_new - n - len(extra) < 1:
                                 break                   # no room to answer: "length"
@@ -1923,6 +1976,19 @@ class Service:
                             self._note(n, evs, st, rate)
                             for ev in evs:
                                 yield "event", ev
+                        # After a forced close the answer block is open, but the model can still write the thinking
+                        # header itself and refill the whole window with thought (issue #588).  Ban it for the rest of
+                        # the turn.  Not for a batched engine (one bias map serves every slot of the batch) and not
+                        # for an engine that reports a context without logit_bias (an older engine ignores it).
+                        if (ended_thinking or wrap) and self.dialect.reasoning_ban and not getattr(self.engine, "batch", 0):
+                            einfo = getattr(self.engine, "info", None)
+                            if not (isinstance(einfo, dict) and "context" in einfo and not einfo.get("logit_bias")):
+                                ban_ids = self.tok.encode(self.dialect.reasoning_ban, parse_special=True)
+                                if ban_ids:
+                                    bias = dict(sampling.get(BIAS_KEY) or {})
+                                    for tid in ban_ids:
+                                        bias[tid] = -100.0
+                                    sampling = {**sampling, BIAS_KEY: bias}
                         if live is not None:
                             live.state = "thinking" if (
                                 parser.state == "reasoning"

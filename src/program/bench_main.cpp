@@ -1298,7 +1298,7 @@ int main(int argc, char** argv) {
                     if (ok) {
                         quality.missing_ref_ids = scorer.missing_ref_ids();
                         if (quality.missing_ref_ids > 0) {
-                            basalt::log::warn("basalt-bench", "%lld reference ids were not in the engine top-K rows (bounded by row minimum)",
+                            basalt::log::warn("basalt-bench", "%lld reference ids were not in the engine top-K rows (non-target ids bounded by row minimum)",
                                               (long long) quality.missing_ref_ids);
                         }
                         if (!basalt::program::quality::summarize(scorer.scored_rows(), o.quality_role, o.quality_boot, 0, quality, quality.err)) {
@@ -1604,7 +1604,7 @@ int main(int argc, char** argv) {
             if (quality.rows_target_outside_topk > 0)
                 rep += fmt("rows with next token outside top-K (excluded from PPL): %lld\n", (long long) quality.rows_target_outside_topk);
             if (quality.missing_ref_ids > 0)
-                rep += fmt("warning: %lld reference ids missing from top-K rows (bounded by row minimum)\n", (long long) quality.missing_ref_ids);
+                rep += fmt("warning: %lld reference ids missing from top-K rows (non-target ids bounded by row minimum)\n", (long long) quality.missing_ref_ids);
         }
     }
     if (o.format == "md" && do_kld) {

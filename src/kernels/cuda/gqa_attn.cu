@@ -1,5 +1,6 @@
 // src/kernels/cuda/gqa_attn.cu - see include/basalt/kernels/gqa_attn.hpp.
 #include "basalt/kernels/gqa_attn.hpp"
+#include "basalt/kernels/kv_cells.cuh"
 #include "basalt/kernels/kv_fp4.cuh"
 #include "basalt/kernels/pdl.hpp"
 
@@ -20,7 +21,6 @@ namespace {
 constexpr int GMAX = 8;               // query heads per KV head
 constexpr int CHUNK = 32;             // cells per decode chunk
 constexpr int kDecSplits = 64;        // a decode row's blocks per KV head (its chunks dealt round robin)
-constexpr int kManySegs = 16;         // segments of a decode launch that fill the card with few splits
 constexpr int HD = 256;              // the prompt kernel's head width
 constexpr float kScaleLog2 = 0.0625f * 1.4426950408889634f;   // 1/sqrt(256) * log2(e)
 constexpr float kNeg = -1e30f;
@@ -205,22 +205,36 @@ __global__ void __launch_bounds__(128, HD == 128 ? 3 : 1)
                 int64_t ce = cell0 + cell;
                 if (ce >= r.cap) ce -= r.cap;
                 const bool far_kv = kv_far(fr, ce);
-                const int64_t row = ce * n_kv + kvh;
-                if constexpr (F4) {
+                if (q8.k8v5) {
                     const KvInt8& c8 = far_kv ? fr.q8 : q8;
-                    const uint8_t* kb = reinterpret_cast<const uint8_t*>(c8.k) + row * (HD / 2) + d8 / 2;
-                    const uint8_t* vb = reinterpret_cast<const uint8_t*>(c8.v) + row * (HD / 2) + d8 / 2;
+                    const auto* kb = kv_head(reinterpret_cast<const block_q8_0_kv*>(c8.k), c8.cs, ce, n_kv, kvh,
+                                             (int64_t) (kv8_key_bytes(HD) / sizeof(block_q8_0_kv))) + d8 / 32;
+                    const auto* vb = kv_head(reinterpret_cast<const block_q5_1_kv*>(c8.v), c8.cs, ce, n_kv, kvh,
+                                             (int64_t) (kv8_value_bytes(HD) / sizeof(block_q5_1_kv))) + d8 / 32;
+                    const int at = d8 % K8V5_BLOCK;
+                    __half kh[8], vh[8];
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) {
+                        kh[e] = __float2half_rn(kv8_q8_value(*kb, at + e));
+                        vh[e] = __float2half_rn(kv8_q5_value(*vb, at + e));
+                    }
+                    kw = *reinterpret_cast<uint4*>(kh);
+                    vw = *reinterpret_cast<uint4*>(vh);
+                } else if constexpr (F4) {
+                    const KvInt8& c8 = far_kv ? fr.q8 : q8;
+                    const uint8_t* kb = kv_head(reinterpret_cast<const uint8_t*>(c8.k), c8.cs, ce, n_kv, kvh, HD / 2) + d8 / 2;
+                    const uint8_t* vb = kv_head(reinterpret_cast<const uint8_t*>(c8.v), c8.cs, ce, n_kv, kvh, HD / 2) + d8 / 2;
                     kw = kv4_decode8(*reinterpret_cast<const uint32_t*>(kb),
-                                     reinterpret_cast<const uint8_t*>(c8.ks)[row * (HD / 16) + d8 / 16]);
+                                     kv_head(reinterpret_cast<const uint8_t*>(c8.ks), c8.cs, ce, n_kv, kvh, HD / 16)[d8 / 16]);
                     vw = kv4_decode8(*reinterpret_cast<const uint32_t*>(vb),
-                                     reinterpret_cast<const uint8_t*>(c8.vs)[row * (HD / 16) + d8 / 16]);
+                                     kv_head(reinterpret_cast<const uint8_t*>(c8.vs), c8.cs, ce, n_kv, kvh, HD / 16)[d8 / 16]);
                 } else if constexpr (I8) {
                     const KvInt8& c8 = far_kv ? fr.q8 : q8;
-                    const float sk = __half2float(__ushort_as_half(c8.ks[row * (HD / 64) + d8 / 64]));
-                    const float sv = __half2float(__ushort_as_half(c8.vs[row * (HD / 64) + d8 / 64]));
+                    const float sk = __half2float(__ushort_as_half(kv_head((const uint16_t*) c8.ks, c8.cs, ce, n_kv, kvh, HD / 64)[d8 / 64]));
+                    const float sv = __half2float(__ushort_as_half(kv_head((const uint16_t*) c8.vs, c8.cs, ce, n_kv, kvh, HD / 64)[d8 / 64]));
                     int8_t kb[8], vb[8];
-                    *reinterpret_cast<int2*>(kb) = *reinterpret_cast<const int2*>(c8.k + row * HD + d8);
-                    *reinterpret_cast<int2*>(vb) = *reinterpret_cast<const int2*>(c8.v + row * HD + d8);
+                    *reinterpret_cast<int2*>(kb) = *reinterpret_cast<const int2*>(kv_head((const int8_t*) c8.k, c8.cs, ce, n_kv, kvh, HD) + d8);
+                    *reinterpret_cast<int2*>(vb) = *reinterpret_cast<const int2*>(kv_head((const int8_t*) c8.v, c8.cs, ce, n_kv, kvh, HD) + d8);
                     __half2 kh[4], vh[4];
 #pragma unroll
                     for (int e = 0; e < 4; ++e) {
@@ -230,8 +244,8 @@ __global__ void __launch_bounds__(128, HD == 128 ? 3 : 1)
                     kw = *reinterpret_cast<uint4*>(kh);
                     vw = *reinterpret_cast<uint4*>(vh);
                 } else {
-                    kw = *reinterpret_cast<const uint4*>((far_kv ? (const __half*) fr.k : kc) + row * HD + d8);
-                    vw = *reinterpret_cast<const uint4*>((far_kv ? (const __half*) fr.v : vc) + row * HD + d8);
+                    kw = *reinterpret_cast<const uint4*>(kv_head(far_kv ? (const __half*) fr.k : kc, far_kv ? 0 : q8.cs, ce, n_kv, kvh, HD) + d8);
+                    vw = *reinterpret_cast<const uint4*>(kv_head(far_kv ? (const __half*) fr.v : vc, far_kv ? 0 : q8.cs, ce, n_kv, kvh, HD) + d8);
                 }
             }
             *reinterpret_cast<uint4*>(&ks[cell][d8]) = kw;
@@ -255,22 +269,21 @@ __global__ void __launch_bounds__(128, HD == 128 ? 3 : 1)
                 int64_t ce = cell0 + cell;
                 if (ce >= r.cap) ce -= r.cap;
                 const bool far_kv = kv_far(fr, ce);
-                const int64_t row = ce * n_kv + kvh;
                 if constexpr (F4) {
                     const KvInt8& c8 = far_kv ? fr.q8 : q8;
-                    psk[j] = reinterpret_cast<const uint8_t*>(c8.ks)[row * (HD / 16) + d8 / 16];
-                    psv[j] = reinterpret_cast<const uint8_t*>(c8.vs)[row * (HD / 16) + d8 / 16];
-                    pk[j].x = *reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(c8.k) + row * (HD / 2) + d8 / 2);
-                    pv[j].x = *reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(c8.v) + row * (HD / 2) + d8 / 2);
+                    psk[j] = kv_head(reinterpret_cast<const uint8_t*>(c8.ks), c8.cs, ce, n_kv, kvh, HD / 16)[d8 / 16];
+                    psv[j] = kv_head(reinterpret_cast<const uint8_t*>(c8.vs), c8.cs, ce, n_kv, kvh, HD / 16)[d8 / 16];
+                    pk[j].x = *reinterpret_cast<const uint32_t*>(kv_head(reinterpret_cast<const uint8_t*>(c8.k), c8.cs, ce, n_kv, kvh, HD / 2) + d8 / 2);
+                    pv[j].x = *reinterpret_cast<const uint32_t*>(kv_head(reinterpret_cast<const uint8_t*>(c8.v), c8.cs, ce, n_kv, kvh, HD / 2) + d8 / 2);
                 } else if constexpr (I8) {
                     const KvInt8& c8 = far_kv ? fr.q8 : q8;
-                    psk[j] = c8.ks[row * (HD / 64) + d8 / 64];
-                    psv[j] = c8.vs[row * (HD / 64) + d8 / 64];
-                    pk[j] = *reinterpret_cast<const uint2*>(c8.k + row * HD + d8);
-                    pv[j] = *reinterpret_cast<const uint2*>(c8.v + row * HD + d8);
+                    psk[j] = kv_head((const uint16_t*) c8.ks, c8.cs, ce, n_kv, kvh, HD / 64)[d8 / 64];
+                    psv[j] = kv_head((const uint16_t*) c8.vs, c8.cs, ce, n_kv, kvh, HD / 64)[d8 / 64];
+                    pk[j] = *reinterpret_cast<const uint2*>(kv_head((const int8_t*) c8.k, c8.cs, ce, n_kv, kvh, HD) + d8);
+                    pv[j] = *reinterpret_cast<const uint2*>(kv_head((const int8_t*) c8.v, c8.cs, ce, n_kv, kvh, HD) + d8);
                 } else {
-                    pk[j] = *reinterpret_cast<const uint4*>((far_kv ? (const __half*) fr.k : kc) + row * HD + d8);
-                    pv[j] = *reinterpret_cast<const uint4*>((far_kv ? (const __half*) fr.v : vc) + row * HD + d8);
+                    pk[j] = *reinterpret_cast<const uint4*>(kv_head(far_kv ? (const __half*) fr.k : kc, far_kv ? 0 : q8.cs, ce, n_kv, kvh, HD) + d8);
+                    pv[j] = *reinterpret_cast<const uint4*>(kv_head(far_kv ? (const __half*) fr.v : vc, far_kv ? 0 : q8.cs, ce, n_kv, kvh, HD) + d8);
                 }
                 pmask |= 1u << j;
             }
@@ -328,6 +341,7 @@ __global__ void __launch_bounds__(128, HD == 128 ? 3 : 1)
         hi_max = max(hi_max, tile_hi[j]);
     }
     const int64_t first_c0 = (int64_t) (r.base + blockIdx.x) * CHUNK;
+    if (first_c0 >= hi_max) return;   // a split past every row's cells: the merge reads none of its rows
     const int64_t own = row_pos0(r);   // cells from the window's first position on are this window's (written just before)
     const int pre = (int) max((int64_t) 0, min((int64_t) CHUNK, own - first_c0));
     if ((int) blockIdx.x < n_chunks && first_c0 < hi_max && pre > 0) load_kv(first_c0, hi_max, 0, pre);
@@ -352,7 +366,7 @@ __global__ void __launch_bounds__(128, HD == 128 ? 3 : 1)
         else load_kv(c0, hi_max, chunk == (int) blockIdx.x ? pre : 0, CHUNK);   // the first chunk's earlier cells are in
         staged = false;
         __syncthreads();
-        if (chunk + gx < n_chunks) {   // the chunk after this one, in flight while this one is computed
+        if (!q8.k8v5 && chunk + gx < n_chunks) {   // the chunk after this one, in flight while this one is computed
             const int64_t c02 = (int64_t) (r.base + chunk + gx) * CHUNK;
             if (c02 < hi_max) {
                 fetch(c02, hi_max);
@@ -574,18 +588,18 @@ __global__ void __launch_bounds__(128, HD == 128 ? 3 : 1)
 // segs.n and segs.row0 set: the blocks' tiles from the rows, then both kernels over every segment.  At head width 128 a
 // block takes two tiles of a segment (K and V staged once for 32 rows) when its split holds at least 4 chunks: below
 // that the second tile's latency costs more than the reads it saves.  At 256 one tile (the static shared-memory budget).
-// `wide` (a drafter's call, whose rows need not match a lone segment's bits): many segments fill the card by themselves,
-// so a split then takes four chunks at least and a block both tiles of a segment's rows, reading their keys once.
+// `wide` (a drafter's call, whose rows need not match gqa_window_attn's bits): a split takes four chunks at least
+// and a block both tiles of a segment's rows, reading their keys once; the splits follow n_chunks alone, so at a fixed
+// n_chunks a segment's rows are the same in a launch of any segments.
 template <int HD>
 void launch_segs(const float* q, int n_head, int n_kv, DecSegs& segs, float* scratch, int n_chunks, float* out, cudaStream_t s,
                  const float* gate_q = nullptr, uint16_t* gated16 = nullptr, bool wide = false) {
     const float scale = 1.4426950408889634f / sqrtf((float) HD);
-    const bool many = wide && segs.n >= kManySegs;
-    const int gx = decode_splits(many ? std::max(1, n_chunks / 4) : n_chunks);
+    const int gx = decode_splits(wide ? std::max(1, n_chunks / 4) : n_chunks);
     int tiles_max = 0;
     for (int k = 0; k < segs.n; ++k)
         tiles_max = std::max(tiles_max, ((segs.row0[k + 1] - segs.row0[k]) * (n_head / n_kv) + 15) / 16);
-    const int ntl = HD == 128 && tiles_max > 1 && (many || n_chunks >= 4 * gx) ? 2 : 1;
+    const int ntl = HD == 128 && tiles_max > 1 && (wide || n_chunks >= 4 * gx) ? 2 : 1;
     for (int k = 0; k < segs.n; ++k) {
         const int tiles = ((segs.row0[k + 1] - segs.row0[k]) * (n_head / n_kv) + 15) / 16;
         segs.tile0[k + 1] = segs.tile0[k] + (tiles + ntl - 1) / ntl;
@@ -679,7 +693,8 @@ struct PromptSmem16 {
 
 __global__ void __launch_bounds__(PNW * 32) prompt_f16_kernel(const float* __restrict__ q, const __half* __restrict__ kc,
                                                               const __half* __restrict__ vc, int n_head, int n_kv,
-                                                              int64_t pos0, int64_t T, float* __restrict__ out, KvFar far_kv) {
+                                                              int64_t pos0, int64_t T, float* __restrict__ out, KvFar far_kv,
+                                                              int64_t cs) {
     extern __shared__ __align__(16) unsigned char smem_raw[];
     PromptSmem16& sm = *reinterpret_cast<PromptSmem16*>(smem_raw);
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
@@ -717,9 +732,8 @@ __global__ void __launch_bounds__(PNW * 32) prompt_f16_kernel(const float* __res
             const bool ok = c0 + r < cells;
             int64_t cell = ok ? c0 + r : 0;
             const bool fa = kv_far(far_kv, cell);
-            const int64_t row = cell * n_kv + kvh;
-            cp16(&sm.k[r][c], (fa ? (const __half*) far_kv.k : kc) + row * HD + c, ok);
-            cp16(&sm.v[r][c], (fa ? (const __half*) far_kv.v : vc) + row * HD + c, ok);
+            cp16(&sm.k[r][c], kv_head(fa ? (const __half*) far_kv.k : kc, fa ? 0 : cs, cell, n_kv, kvh, HD) + c, ok);
+            cp16(&sm.v[r][c], kv_head(fa ? (const __half*) far_kv.v : vc, fa ? 0 : cs, cell, n_kv, kvh, HD) + c, ok);
         }
         asm volatile("cp.async.commit_group;\ncp.async.wait_group 0;\n" ::: "memory");
         __syncthreads();
@@ -844,6 +858,183 @@ __device__ __forceinline__ void io_st4(__nv_bfloat16* p, float4 v) {
 }
 __device__ __forceinline__ void io_st1(float* p, float v) { *p = v; }
 __device__ __forceinline__ void io_st1(__nv_bfloat16* p, float v) { *p = __float2bfloat16_rn(v); }
+__device__ __forceinline__ void io_st2(float* p, float2 v) { *reinterpret_cast<float2*>(p) = v; }
+__device__ __forceinline__ void io_st2(__nv_bfloat16* p, float2 v) {
+    const __nv_bfloat162 h = __floats2bfloat162_rn(v.x, v.y);
+    *reinterpret_cast<unsigned*>(p) = *reinterpret_cast<const unsigned*>(&h);
+}
+
+template <class IO>
+__global__ void __launch_bounds__(PNW * 32) prompt_k8v5_kernel(const IO* __restrict__ q, KvInt8 q8, int n_head, int n_kv,
+                                                              int64_t pos0, int64_t T, IO* __restrict__ out) {
+    extern __shared__ __align__(16) unsigned char smem_raw[];
+    PromptSmem16& sm = *reinterpret_cast<PromptSmem16*>(smem_raw);
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int G = n_head / n_kv, PB = PROWS / G;   // query heads per KV head, positions per tile
+    const int kvh = blockIdx.y;
+    const int64_t q0 = (int64_t) (gridDim.x - 1 - blockIdx.x) * PB;   // the longest tiles first
+    const int64_t last_pos = min(T, q0 + PB) - 1;
+    const int64_t cells = pos0 + last_pos + 1;
+    const int g = lane >> 2, tq = lane & 3;
+    const int ra = warp * 16 + g, rb = ra + 8;                         // this thread's two rows
+    const int64_t pos_a = q0 + ra / G, pos_b = q0 + rb / G;
+    const int head_a = kvh * G + ra % G, head_b = kvh * G + rb % G;
+
+    for (int i = tid; i < PROWS * HD / 4; i += PNW * 32) {
+        const int r = i / (HD / 4), c = (i % (HD / 4)) * 4;
+        const int64_t pos = q0 + r / G;
+        const int head = kvh * G + r % G;
+        float v[4] = {0.f, 0.f, 0.f, 0.f};
+        if (pos < T) {
+            const IO* src = q + (pos * n_head + head) * HD + c;
+            if constexpr (std::is_same<IO, float>::value) {
+                const float4 t = *reinterpret_cast<const float4*>(src);
+                v[0] = t.x; v[1] = t.y; v[2] = t.z; v[3] = t.w;
+            } else {
+                const uint2 raw = *reinterpret_cast<const uint2*>(src);
+                const __nv_bfloat162* h = reinterpret_cast<const __nv_bfloat162*>(&raw);
+                v[0] = __low2float(h[0]); v[1] = __high2float(h[0]);
+                v[2] = __low2float(h[1]); v[3] = __high2float(h[1]);
+            }
+        }
+        *reinterpret_cast<__half2*>(&sm.q[r][c]) = __floats2half2_rn(v[0], v[1]);
+        *reinterpret_cast<__half2*>(&sm.q[r][c + 2]) = __floats2half2_rn(v[2], v[3]);
+    }
+
+    float o[HD / 8][4];
+#pragma unroll
+    for (int n = 0; n < HD / 8; ++n) o[n][0] = o[n][1] = o[n][2] = o[n][3] = 0.0f;
+    float m_a = kNeg, m_b = kNeg, l_a = 0.0f, l_b = 0.0f;
+    const int n_tiles = (int) ((cells + PBN - 1) / PBN);
+
+    for (int ti = 0; ti < n_tiles; ++ti) {
+        const int64_t c0 = (int64_t) ti * PBN;
+        __syncthreads();   // the previous tile is consumed (and the query tile is written)
+        // the cells' K and V blocks decoded to fp16 tiles (K's Q8_0 code x scale; V's Q5_1 d*code + m). One 32-value
+        // block per item, so its header (scale, min, fifth bits) is read once for all 32 values.
+        constexpr int KBLK = HD / K8V5_BLOCK;
+        for (int i = tid; i < PBN * KBLK; i += PNW * 32) {
+            const int r = i / KBLK, b = i % KBLK;
+            const bool ok = c0 + r < cells;
+            if (!ok) {
+#pragma unroll
+                for (int j = 0; j < K8V5_BLOCK / 2; ++j) {
+                    *reinterpret_cast<__half2*>(&sm.k[r][b * K8V5_BLOCK + 2 * j]) = __floats2half2_rn(0.f, 0.f);
+                    *reinterpret_cast<__half2*>(&sm.v[r][b * K8V5_BLOCK + 2 * j]) = __floats2half2_rn(0.f, 0.f);
+                }
+                continue;
+            }
+            const auto* kb = kv_head(reinterpret_cast<const block_q8_0_kv*>(q8.k), q8.cs, c0 + r, n_kv, kvh,
+                                     (int64_t) (kv8_key_bytes(HD) / sizeof(block_q8_0_kv))) + b;
+            const auto* vb = kv_head(reinterpret_cast<const block_q5_1_kv*>(q8.v), q8.cs, c0 + r, n_kv, kvh,
+                                     (int64_t) (kv8_value_bytes(HD) / sizeof(block_q5_1_kv))) + b;
+            const float kd = f32_from_f16(kb->d);
+            const float vd = f32_from_f16(vb->d), vm = f32_from_f16(vb->m);
+            uint32_t qh = 0;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) qh |= (uint32_t) vb->qh[j] << (8 * j);
+#pragma unroll
+            for (int e = 0; e < K8V5_BLOCK / 2; ++e) {
+                const int e0 = 2 * e, e1 = e0 + 1;
+                const int c0v = (e0 < 16) ? (int) (vb->qs[e0] & 15) : (int) (vb->qs[e0 - 16] >> 4);
+                const int c1v = (e1 < 16) ? (int) (vb->qs[e1] & 15) : (int) (vb->qs[e1 - 16] >> 4);
+                const int code0 = c0v | (int) ((qh >> e0) & 1u) << 4;
+                const int code1 = c1v | (int) ((qh >> e1) & 1u) << 4;
+                *reinterpret_cast<__half2*>(&sm.k[r][b * K8V5_BLOCK + e0]) =
+                    __floats2half2_rn((float) kb->qs[e0] * kd, (float) kb->qs[e1] * kd);
+                *reinterpret_cast<__half2*>(&sm.v[r][b * K8V5_BLOCK + e0]) =
+                    __floats2half2_rn(vd * (float) code0 + vm, vd * (float) code1 + vm);
+            }
+        }
+        __syncthreads();
+
+        // S = Q K^T for the warp's 16 rows and the tile's 32 cells (four 8-cell tiles)
+        float s[PBN / 8][4];
+#pragma unroll
+        for (int n = 0; n < PBN / 8; ++n) s[n][0] = s[n][1] = s[n][2] = s[n][3] = 0.0f;
+#pragma unroll
+        for (int k = 0; k < HD; k += 16) {
+            unsigned a0, a1, a2, a3;
+            ldsm_x4(a0, a1, a2, a3, &sm.q[warp * 16 + (lane & 15)][k + (lane >> 4) * 8]);
+#pragma unroll
+            for (int n = 0; n < PBN / 8; n += 2) {
+                unsigned b0, b1, b2, b3;
+                ldsm_x4(b0, b1, b2, b3, &sm.k[n * 8 + (lane & 7) + ((lane >> 4) << 3)][k + ((lane >> 3) & 1) * 8]);
+                mma16816(s[n], a0, a1, a2, a3, b0, b1);
+                mma16816(s[n + 1], a0, a1, a2, a3, b2, b3);
+            }
+        }
+        // mask and online softmax: thread holds rows ra (s[n][0..1]) and rb (s[n][2..3])
+        float mx_a = m_a, mx_b = m_b;
+#pragma unroll
+        for (int n = 0; n < PBN / 8; ++n)
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int64_t cell = c0 + n * 8 + tq * 2 + (i & 1);
+                const int64_t pos = i < 2 ? pos_a : pos_b;
+                const bool vis = cell <= pos0 + pos && cell < cells;
+                s[n][i] = vis ? s[n][i] * kScaleLog2 : kNeg;
+                if (i < 2) mx_a = fmaxf(mx_a, s[n][i]);
+                else mx_b = fmaxf(mx_b, s[n][i]);
+            }
+        mx_a = quad_max(mx_a);
+        mx_b = quad_max(mx_b);
+        const float sc_a = exp2f(m_a - mx_a), sc_b = exp2f(m_b - mx_b);
+        m_a = mx_a;
+        m_b = mx_b;
+        float ps_a = 0.0f, ps_b = 0.0f;
+#pragma unroll
+        for (int n = 0; n < PBN / 8; ++n) {
+            s[n][0] = s[n][0] <= kNeg ? 0.0f : exp2f(s[n][0] - m_a);
+            s[n][1] = s[n][1] <= kNeg ? 0.0f : exp2f(s[n][1] - m_a);
+            s[n][2] = s[n][2] <= kNeg ? 0.0f : exp2f(s[n][2] - m_b);
+            s[n][3] = s[n][3] <= kNeg ? 0.0f : exp2f(s[n][3] - m_b);
+            ps_a += s[n][0] + s[n][1];
+            ps_b += s[n][2] + s[n][3];
+        }
+        l_a = l_a * sc_a + ps_a;
+        l_b = l_b * sc_b + ps_b;
+        // O = O * scale + P V, the tile's P V summed in fp16 on the tensor cores
+        unsigned pa[PBN / 16][4];
+#pragma unroll
+        for (int j = 0; j < PBN / 16; ++j) {
+            pa[j][0] = pack_h2(s[2 * j][0], s[2 * j][1]);
+            pa[j][1] = pack_h2(s[2 * j][2], s[2 * j][3]);
+            pa[j][2] = pack_h2(s[2 * j + 1][0], s[2 * j + 1][1]);
+            pa[j][3] = pack_h2(s[2 * j + 1][2], s[2 * j + 1][3]);
+        }
+#pragma unroll
+        for (int n = 0; n < HD / 8; n += 2) {
+            unsigned d0[2] = {0u, 0u}, d1[2] = {0u, 0u};
+#pragma unroll
+            for (int j = 0; j < PBN / 16; ++j) {
+                unsigned b0, b1, b2, b3;
+                // V rows are cells (k), columns dims (n): transposed loads give the col-major B of dims n*8.., n*8+8..
+                ldsm_x4_t(b0, b1, b2, b3, &sm.v[j * 16 + (lane & 15)][n * 8 + (lane >> 4) * 8]);
+                mma16816_h(d0, pa[j][0], pa[j][1], pa[j][2], pa[j][3], b0, b1);
+                mma16816_h(d1, pa[j][0], pa[j][1], pa[j][2], pa[j][3], b2, b3);
+            }
+            const float2 e0 = __half22float2(*reinterpret_cast<const __half2*>(&d0[0]));
+            const float2 e1 = __half22float2(*reinterpret_cast<const __half2*>(&d0[1]));
+            const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&d1[0]));
+            const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&d1[1]));
+            o[n][0] = fmaf(o[n][0], sc_a, e0.x); o[n][1] = fmaf(o[n][1], sc_a, e0.y);
+            o[n][2] = fmaf(o[n][2], sc_b, e1.x); o[n][3] = fmaf(o[n][3], sc_b, e1.y);
+            o[n + 1][0] = fmaf(o[n + 1][0], sc_a, f0.x); o[n + 1][1] = fmaf(o[n + 1][1], sc_a, f0.y);
+            o[n + 1][2] = fmaf(o[n + 1][2], sc_b, f1.x); o[n + 1][3] = fmaf(o[n + 1][3], sc_b, f1.y);
+        }
+    }
+    l_a = quad_sum(l_a);
+    l_b = quad_sum(l_b);
+    const float ia = l_a > 0.0f ? 1.0f / l_a : 0.0f, ib = l_b > 0.0f ? 1.0f / l_b : 0.0f;
+#pragma unroll
+    for (int n = 0; n < HD / 8; ++n) {
+        const int col = n * 8 + tq * 2;
+        if (pos_a < T) io_st2(out + (pos_a * n_head + head_a) * HD + col, make_float2(o[n][0] * ia, o[n][1] * ia));
+        if (pos_b < T) io_st2(out + (pos_b * n_head + head_b) * HD + col, make_float2(o[n][2] * ib, o[n][3] * ib));
+    }
+}
+
 
 template <int W, bool Split, class IO = float>
 __global__ void __launch_bounds__(W * 32, 1) prompt_i8_kernel(const IO* __restrict__ q, int n_head, int n_kv, int pos0,
@@ -912,19 +1103,17 @@ __global__ void __launch_bounds__(W * 32, 1) prompt_i8_kernel(const IO* __restri
             const bool ok = key < valid;
             int64_t cell = (int64_t) kb * I8BC + (ok ? key : 0);
             const KvInt8& c8 = kv_far(far_kv, cell) ? far_kv.q8 : q8;
-            const int64_t src = (cell * n_kv + kvh) * HD + c * 16;
             const int dst = key * HD + ((c ^ (key & 7)) << 4);
-            cp16(k_s + dst, c8.k + src, ok);
-            cp16(v_s + dst, c8.v + src, ok);
+            cp16(k_s + dst, kv_head((const int8_t*) c8.k, c8.cs, cell, n_kv, kvh, HD) + c * 16, ok);
+            cp16(v_s + dst, kv_head((const int8_t*) c8.v, c8.cs, cell, n_kv, kvh, HD) + c * 16, ok);
         }
         if (tid < 2 * I8BC) {
             const int key = tid & (I8BC - 1);
             const bool ok = key < valid;
             int64_t cell = (int64_t) kb * I8BC + (ok ? key : 0);
             const KvInt8& c8 = kv_far(far_kv, cell) ? far_kv.q8 : q8;
-            const int64_t src = (cell * n_kv + kvh) * G4;
-            if (tid < I8BC) cp8(ks_s + key * G4, c8.ks + src, ok);
-            else cp8(vs_s + key * G4, c8.vs + src, ok);
+            if (tid < I8BC) cp8(ks_s + key * G4, kv_head((const uint16_t*) c8.ks, c8.cs, cell, n_kv, kvh, G4), ok);
+            else cp8(vs_s + key * G4, kv_head((const uint16_t*) c8.vs, c8.cs, cell, n_kv, kvh, G4), ok);
         }
         asm volatile("cp.async.commit_group;\n" ::: "memory");
     };
@@ -1186,6 +1375,69 @@ void launch_prompt_i8(const IO* q, int n_head, int n_kv, int pos0, int T, IO* ou
     }
 }
 
+template <class IO>
+void launch_prompt_k8v5(const IO* q, KvInt8 q8, int n_head, int n_kv, int64_t pos0, int64_t T, IO* out, cudaStream_t st) {
+    static std::atomic<bool> raised[64];   // the shared-memory opt-in is per device
+    const int dev = opt_in_device();
+    if (!raised[dev].load(std::memory_order_acquire)) {
+        if (cudaFuncSetAttribute(prompt_k8v5_kernel<IO>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                 (int) sizeof(PromptSmem16)) != cudaSuccess) {
+            basalt::log::error("basalt", "gqa_prompt_attn: shared-memory opt-in failed");
+            std::exit(1);
+        }
+        raised[dev].store(true, std::memory_order_release);
+    }
+    const int pb = PROWS / (n_head / n_kv);
+    const dim3 grid((unsigned) ((T + pb - 1) / pb), (unsigned) n_kv);
+    prompt_k8v5_kernel<IO><<<grid, PNW * 32, sizeof(PromptSmem16), st>>>(q, q8, n_head, n_kv, pos0, T, out);
+    check("gqa_prompt_attn");
+}
+
+// The normalized 256-point Hadamard transform of each row: K8V5's attention output is a mix of rotated values, so it is
+// turned once here (orthonormal, its own inverse). One warp per row, 8 values per lane.
+template <class IO>
+__global__ void kv8_rotate_rows_kernel(IO* __restrict__ x, int64_t rows) {
+    constexpr int N = 256, EW = N / 32;
+    const int64_t r = (int64_t) blockIdx.x * blockDim.y + threadIdx.y;
+    if (r >= rows) return;
+    const int lane = threadIdx.x;
+    IO* row = x + r * N;
+    float reg[EW];
+#pragma unroll
+    for (int i = 0; i < EW; ++i) reg[i] = io_ld(row + i * 32 + lane);
+#pragma unroll
+    for (int h = 1; h < 32; h <<= 1)
+#pragma unroll
+        for (int j = 0; j < EW; ++j) {
+            const float v = reg[j], o = __shfl_xor_sync(0xffffffffu, v, h);
+            reg[j] = (lane & h) == 0 ? v + o : o - v;
+        }
+#pragma unroll
+    for (int h = 32; h < N; h <<= 1) {
+        const int step = h / 32;
+#pragma unroll
+        for (int j = 0; j < EW; j += 2 * step)
+#pragma unroll
+            for (int k = 0; k < step; ++k) {
+                const float u = reg[j + k], w = reg[j + k + step];
+                reg[j + k] = u + w;
+                reg[j + k + step] = u - w;
+            }
+    }
+#pragma unroll
+    for (int i = 0; i < EW; ++i) io_st1(row + i * 32 + lane, reg[i] * 0.0625f);
+}
+
+template <class IO>
+void rotate_rows(IO* x, int64_t rows, cudaStream_t st) {
+    if (rows <= 0) return;
+    const int per_block = 4;
+    const dim3 grid((unsigned) ((rows + per_block - 1) / per_block));
+    const dim3 block(32, per_block);
+    kv8_rotate_rows_kernel<IO><<<grid, block, 0, st>>>(x, rows);
+    check("kv8 rotate rows");
+}
+
 // The int8 launch's block shape and key splits, as Infernix plans them (int8_fast_prompt_plan): a launch takes about
 // (waves) x (visible cells / splits) sweeps of one cell by an 8-warp block; a 4-warp block covers half the rows in 0.8 of
 // that time, unsplit; a split launch also writes and merges every split's rows, about half a cell's sweep per row, split
@@ -1219,14 +1471,18 @@ I8Plan plan_prompt_i8(int n_head, int64_t T, int64_t cells, size_t split_floats)
 
 // A thread per 16-value NVFP4 group, four threads per int8 group of 64: the decoded values (code x scale, exact in fp32)
 // rounded by the int8 cache's write rule.  K and V alike.
-__global__ void __launch_bounds__(256) kv4_to_int8_kernel(KvInt8 f4, KvInt8 o, int64_t groups) {
+__global__ void __launch_bounds__(256) kv4_to_int8_kernel(KvInt8 f4, KvInt8 o, int64_t groups, int n_kv) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     const bool ok = i < groups;   // groups is a multiple of 4: a quad is whole or past the end
     const int64_t at = ok ? i : 0;
+    // group `at` is group gi of head h of cell `cell` in the NVFP4 cache (its own buffer or a sequence's range)
+    constexpr int GH = HD / 16;
+    const int64_t cell = at / ((int64_t) n_kv * GH);
+    const int h = (int) (at / GH % n_kv), gi = (int) (at % GH);
 #pragma unroll
     for (int t = 0; t < 2; ++t) {
-        const uint2 c = *reinterpret_cast<const uint2*>((t ? f4.v : f4.k) + at * 8);
-        const float s = kv4_e4m3_value(reinterpret_cast<const uint8_t*>(t ? f4.vs : f4.ks)[at]) * 16384.0f;
+        const uint2 c = *reinterpret_cast<const uint2*>(kv_head(reinterpret_cast<const uint8_t*>(t ? f4.v : f4.k), f4.cs, cell, n_kv, h, HD / 2) + gi * 8);
+        const float s = kv4_e4m3_value(kv_head(reinterpret_cast<const uint8_t*>(t ? f4.vs : f4.ks), f4.cs, cell, n_kv, h, GH)[gi]) * 16384.0f;
         float x[16], a = 0.0f;
 #pragma unroll
         for (int j = 0; j < 16; ++j) {
@@ -1260,7 +1516,7 @@ __global__ void __launch_bounds__(256) kv4_to_int8_kernel(KvInt8 f4, KvInt8 o, i
 void kv4_to_int8(const KvInt8& f4, const KvInt8& out, int64_t cells, int n_kv, void* stream) {
     const int64_t groups = cells * n_kv * (HD / 16);
     if (groups <= 0) return;
-    kv4_to_int8_kernel<<<(unsigned) ((groups + 255) / 256), 256, 0, (cudaStream_t) stream>>>(f4, out, groups);
+    kv4_to_int8_kernel<<<(unsigned) ((groups + 255) / 256), 256, 0, (cudaStream_t) stream>>>(f4, out, groups, n_kv);
     check("kv4_to_int8");
 }
 
@@ -1399,6 +1655,10 @@ void gqa_prompt_attn_bf16(const uint16_t* q, int n_head, int n_kv, int64_t pos0,
     const cudaStream_t st = (cudaStream_t) stream;
     const __nv_bfloat16* qb = reinterpret_cast<const __nv_bfloat16*>(q);
     __nv_bfloat16* ob = reinterpret_cast<__nv_bfloat16*>(out);
+    if (q8.k8v5) {
+        launch_prompt_k8v5(qb, q8, n_head, n_kv, pos0, T, ob, st);
+        return;
+    }
     const I8Plan p = plan_prompt_i8(n_head, T, pos0 + T, split_scratch ? split_floats : 0);
     if (p.warps == 4) launch_prompt_i8<4, false>(qb, n_head, n_kv, (int) pos0, (int) T, ob, q8, 1, nullptr, st, far_kv);
     else if (p.splits == 1) launch_prompt_i8<8, false>(qb, n_head, n_kv, (int) pos0, (int) T, ob, q8, 1, nullptr, st, far_kv);
@@ -1415,7 +1675,9 @@ void gqa_prompt_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_
         std::exit(1);
     }
     const cudaStream_t st = (cudaStream_t) stream;
-    if (q8.k) {
+    if (q8.k8v5) {
+        launch_prompt_k8v5(q, q8, n_head, n_kv, pos0, T, out, st);
+    } else if (q8.k) {
         const I8Plan p = plan_prompt_i8(n_head, T, pos0 + T, split_scratch ? split_floats : 0);
         if (p.warps == 4) launch_prompt_i8<4, false>(q, n_head, n_kv, (int) pos0, (int) T, out, q8, 1, nullptr, st, far_kv);
         else if (p.splits == 1) launch_prompt_i8<8, false>(q, n_head, n_kv, (int) pos0, (int) T, out, q8, 1, nullptr, st, far_kv);
@@ -1434,9 +1696,16 @@ void gqa_prompt_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_
         const int pb = PROWS / (n_head / n_kv);
         const dim3 grid((unsigned) ((T + pb - 1) / pb), (unsigned) n_kv);
         prompt_f16_kernel<<<grid, PNW * 32, sizeof(PromptSmem16), st>>>(q, (const __half*) k_cache, (const __half*) v_cache,
-                                                                         n_head, n_kv, pos0, T, out, far_kv);
+                                                                         n_head, n_kv, pos0, T, out, far_kv, q8.cs);
     }
     check("gqa_prompt_attn");
+}
+
+void kv8_rotate_rows(float* x, int64_t rows, void* stream) {
+    rotate_rows(x, rows, (cudaStream_t) stream);
+}
+void kv8_rotate_rows(uint16_t* x, int64_t rows, void* stream) {
+    rotate_rows(reinterpret_cast<__nv_bfloat16*>(x), rows, (cudaStream_t) stream);
 }
 
 }  // namespace basalt::kernels

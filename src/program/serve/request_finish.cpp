@@ -26,6 +26,7 @@ bool Request::leave_in_slot() {
         ok = slot_leave();
     }
     if (slot_swapped) {
+        runtime_.ckd_finish();   // a checkpoint save of this request may still be landing in the chain about to be replaced
         slot_swapped = false;
         runtime_.solo_out = nullptr;
         runtime_.live = std::move(solo_book.live);
@@ -55,6 +56,25 @@ Flow Request::complete() {
         runtime_.live_ok = runtime_.o.prompt_cache > 0;
     }
     runtime_.ckd_finish();
+    // A stopped solo read still owns the cells before its completed checkpoints. Rewind its running state
+    // before caching the slot, rather than dropping those checkpoints with an invalid live conversation.
+    if (cancelled && solo_req && yielded_at < 0 && runtime_.o.prompt_cache > 0) {
+        if (const ConvCheckpoint* c = stopped_prompt_checkpoint(runtime_.checks)) {
+            if (!checkpoint_mount(*c)) {
+                basalt::log::warn("basalt serve", "restoring a stopped prompt checkpoint failed (%s); the slot's prefix is dropped",
+                                  runtime_.err.c_str());
+                runtime_.err.clear();
+                runtime_.live.clear();
+                runtime_.live_imgs.clear();
+                runtime_.live_ok = false;
+                runtime_.checks.clear();
+            } else {
+                runtime_.live = c->ids;
+                runtime_.live_imgs = c->imgs;
+                runtime_.live_ok = true;
+            }
+        }
+    }
     const DoneCounts dc = done_counts();
     // the prompt tokens this request read - all the fresh ones, or as far as the prompt pass got when a cancel
     // stopped it part-way
@@ -94,11 +114,12 @@ Flow Request::complete() {
                 (long long) dc.ram_blobs, (long long) dc.file_blobs, dc.file_mb, (long long) read_n,
                 (long long) dc.offloaded, (long long) windows);
     std::fflush(stdout);
-    // no swap stays in flight between requests: the last round's copies land once the reply is out
+    // Drain the main adaptive pipeline once the reply is out. A peer refill can still own an unpublished slot.
     if (!tiers_settle()) {
         std::printf("ERR an adaptive refill failed\n");
         return Flow::error;
     }
+    if (!runtime_.batch_on()) runtime_.stats_peer_slots();
     if (runtime_.admit_slot >= 0) {   // --batch: BADM <slot> <1 = continues in the batch windows | 0 = done>
         bool cont = ram_out ? false : batch_first ? !cancelled && (int64_t) runtime_.live.size() == p
                             : !cancelled && produced_n == 1 && runtime_.admit_max_new > 1 && std::strcmp(finish, "length") == 0 &&

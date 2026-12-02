@@ -67,7 +67,7 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
         for (int64_t m = 0; m < l; ++m) qi += is_qsa_layer(*g_, m) ? 1 : 0;
         for (SessionState* x : slots) {
             const QsaState& st = x->qsa_states[qi];
-            if (st.kv_mode > 1 || st.kv_rot || st.kv_hybrid || st.kv_q4) {
+            if (st.kv_mode > 1 || st.kv_rot || st.kv_hybrid || st.kv_k8v5 || st.kv_q4) {
                 err = "verify: batch windows need INT8 K/V without rotation, resident or streamed (--kv int8)";
                 return false;
             }

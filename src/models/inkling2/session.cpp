@@ -16,9 +16,8 @@
 // RAM (consumer cards have no peer access). The whole window, both cards' launches and the crossings, is one graph.
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/conversation_cache.hpp"
-#include "basalt/core/elastic_array.hpp"
 #include "basalt/core/graph.hpp"
-#include "basalt/core/kv_pool.hpp"
+#include "basalt/core/pooled_kv.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/kernels/bf16_gemv.hpp"
@@ -46,6 +45,8 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <chrono>
+#include <climits>
 #include <cstring>
 #include <map>
 #include <memory>
@@ -380,21 +381,31 @@ public:
                                    align256(g_.visits.size() * kAheadExperts * 8) +
                                    align256(g_.visits.size() * 4);
             need[0] += tally_b + align256(4 * 32);
-            if (m_.copies())
-                need[0] += align256((size_t) expert_pairs() * 4) +
-                           align256(g_.visits.size() * (size_t) call_rows * g_.n_used * 4) +
-                           align256(g_.visits.size() * 4);
+            const size_t heat_b = m_.copies() ? align256((size_t) expert_pairs() * 4) +
+                                                    align256(g_.visits.size() * (size_t) call_rows * g_.n_used * 4) +
+                                                    align256(g_.visits.size() * 4)
+                                              : 0;
+            need[0] += heat_b;
             if (lane_[1].stream) need[1] += tally_b;
+            // with the KV pool the window rings and convolution rings are a fixed region of the card's pool, mapped while the
+            // session holds a conversation (an idle slot costs nothing); the counters stay allocated (cudaMalloc below)
+            const size_t rings[2] = {need[0] - (pooled_rings() ? tally_b + align256(4 * 32) + heat_b : 0),
+                                     need[1] - (pooled_rings() && lane_[1].stream ? tally_b : 0)};
             for (int c = 0; c < 2; ++c) {
-                if (!need[c]) continue;
+                if (!need[c] || (pooled_rings() && !rings[c])) continue;
                 const int dev = c == 0 ? m_.device() : lane_[1].device;
                 cudaSetDevice(dev);
                 void* slab = nullptr;
-                if (cudaMalloc(&slab, need[c]) != cudaSuccess) { ok = false; break; }
-                bufs_.emplace_back(dev, slab);
+                if (pooled_rings()) {
+                    if (!(slab = pooled_[c].add_fixed(rings[c], err))) { ok = false; break; }
+                    arena_rem_[c] = rings[c];
+                } else {
+                    if (cudaMalloc(&slab, need[c]) != cudaSuccess) { ok = false; break; }
+                    bufs_.emplace_back(dev, slab);
+                    arena_rem_[c] = need[c];
+                }
                 arena_dev_[c] = dev;
                 arena_ptr_[c] = static_cast<uint8_t*>(slab);
-                arena_rem_[c] = need[c];
             }
             cudaSetDevice(m_.device());
         }
@@ -410,13 +421,9 @@ public:
             c.cap = visit_cells(c.ring, (int64_t) g_.window, ctx);
             const size_t bytes = (size_t) kKvHeads * (size_t) c.cap * visit_row_bytes(c.ring);
             if (!c.ring) {   // the range of the whole context reserved, backed from the card's KV pool as the conversation grows
-                for (int j = 0; j < 2; ++j) {
-                    auto a = std::make_unique<core::ElasticArray>();
-                    if (ok && !a->open(bytes, err, 1)) ok = false;
-                    (j ? c.v : c.k) = a->data();
-                    elastic_.push_back(std::move(a));
-                    elastic_card_.push_back(slot_card_[(size_t) v.slot]);
-                }
+                core::PooledKv& pk = pooled_[slot_card_[(size_t) v.slot]];
+                for (int j = 0; j < 2 && ok; ++j)
+                    if (!((j ? c.v : c.k) = pk.add(bytes / (size_t) c.cap, c.cap, err))) ok = false;
             } else {
                 c.k = alloc(bytes, ok);
                 c.v = alloc(bytes, ok);
@@ -426,6 +433,7 @@ public:
             c.a_ring = f((int64_t) kConvRing * E);
             c.m_ring = f((int64_t) kConvRing * E);
         }
+        if (pooled_rings()) arena_rem_[0] = arena_rem_[1] = 0;   // the counters below are allocated, not pooled
         if (Lane& k = lane_[1]; k.stream) {   // the second card's running counts
             cudaSetDevice(k.device);
             k.ex_tally = (uint32_t*) alloc((size_t) expert_pairs() * 4, ok);
@@ -434,7 +442,7 @@ public:
             if (ok) cudaMemset(k.ex_tally, 0, (size_t) expert_pairs() * 4);
             if (ok) cudaMemset(k.rec_n, 0, (size_t) g_.visits.size() * 4);
             for (const VisitCache& c : vc_)
-                if (ok && slot_card_[(size_t) (&c - vc_.data())] == 1) {
+                if (ok && !pooled_rings() && slot_card_[(size_t) (&c - vc_.data())] == 1) {
                     cudaMemset(c.k_ring, 0, (size_t) kConvRing * kKvHeads * kHeadDim * 4);
                     cudaMemset(c.v_ring, 0, (size_t) kConvRing * kKvHeads * kHeadDim * 4);
                     cudaMemset(c.a_ring, 0, (size_t) kConvRing * E * 4);
@@ -490,8 +498,8 @@ public:
         if (first) basalt::log::info("basalt inkling2", "projection fill: %d blocks", lane_[0].fl_blocks);
         lane_[0].guess_pf = guess_prefetch_fits(lane_[0].device);
         lane_[1].x = &sh_->x1;
-        for (const VisitCache& c : vc_) {
-            if (slot_card_[(size_t) (&c - vc_.data())] != 0) continue;
+        for (const VisitCache& c : vc_) {   // (a pooled region's pages come zeroed when it is mapped)
+            if (pooled_rings() || slot_card_[(size_t) (&c - vc_.data())] != 0) continue;
             cudaMemsetAsync(c.k_ring, 0, (size_t) kConvRing * kKvHeads * kHeadDim * 4, stream_);
             cudaMemsetAsync(c.v_ring, 0, (size_t) kConvRing * kKvHeads * kHeadDim * 4, stream_);
             cudaMemsetAsync(c.a_ring, 0, (size_t) kConvRing * E * 4, stream_);
@@ -508,11 +516,16 @@ public:
                           m_.cache_int8(), err))
             return false;
         count_backed();
-        // the caches backed at start: with the pool a grow step of each (a short conversation's admission maps nothing, and
-        // a trim keeps it), without it the whole context, held
-        if (!ensure_positions(m_.flags().kv_pool ? 1 : m_.context(), err)) return false;
+        // without the pool the caches back the whole context at start, held; with it nothing until a conversation comes
+        if (!m_.flags().kv_pool && !ensure_positions(m_.context(), err)) return false;
         if (heat_tally_) sh_->heat_sessions.push_back(this);
         return true;
+    }
+
+    // The server's own buffers are in place: the copies' count takes them in, once (InklingModel::settle_start).
+    model::Result prepare() override {
+        if (model::Result r = m_.settle_start(); !r.ok()) return r;
+        return m_.wedged() ? wedged() : model::Result{};
     }
 
     model::Result decode_window(const model::DecodeRequest& r) override {
@@ -520,6 +533,7 @@ public:
         if (stale_ && r.pos > 0) return stale();
         if (m_.wedged()) return wedged();
         if (r.pos + r.n_tokens > m_.context()) return {model::Status::Refused, "inkling2: the window runs past the context"};
+        const std::lock_guard<std::recursive_mutex> place(m_.placement_mu());
         std::string err;
         const int64_t loaned_before = m_.loaned();
         if (heat_tally_) settle_window(r.pos);
@@ -537,6 +551,7 @@ public:
         const Admitted held{*this};
         hist_.resize((size_t) r.pos);
         if (r.pos == 0) stale_ = true;
+        capture_ms_ = 0.0;
         for (int t0 = 0; t0 < r.n_tokens; t0 += kWindowRows) {
             const int n = std::min(kWindowRows, r.n_tokens - t0);
             const bool last = t0 + n == r.n_tokens;
@@ -702,13 +717,32 @@ protected:
     }
 
 public:
+    // With several slots a prompt reads in pieces of the canonical grid (each ends at the next multiple of kPromptChunk of
+    // the absolute position, in one call or one call a piece): a piece of more rows than window_read() runs the prompt path
+    // in one chunk, a shorter one decode windows, so a prompt's rows take the same arithmetic alone or beside other
+    // requests; no read widens its chunk. A prompt-path piece reads beside the windows (r.beside, on a worker thread): it
+    // holds the placement only while it settles its caches, and stages the RAM experts from RAM, never from the card's
+    // copies, which a window's grow may move meanwhile. A shorter piece (the windows' scratch) reads between rounds, and
+    // under gpu-mode peer every piece does (its rows cross to the second card beside the windows' own). One session reads
+    // a prompt as one call's chunks, widened when the copies make room.
+    int prefill_window_rows() const override { return sh_->prompt && m_.cards() == 1 && m_.sessions() > 1 ? kPromptChunk : 0; }
+    int prefill_beside_rows() const override { return m_.peer_device() < 0 ? window_read() + 1 : INT_MAX; }
+    bool prefill_yieldable() const override { return sh_->prompt && m_.cards() == 1 && m_.peer_device() < 0; }
     model::Result prefill_chunk(const model::PrefillRequest& r) override {
+        std::optional<core::OnDevice> on;
+        if (r.beside) on.emplace(m_.device());
+        std::unique_lock<std::recursive_mutex> place(m_.placement_mu());
         if (stale_ && r.pos > 0) return stale();
         if (m_.wedged()) return wedged();
         if (r.pos + r.n_tokens > m_.context()) return {model::Status::Refused, "inkling2: the prompt runs past the context"};
-        const bool staged = sh_->prompt && r.n_tokens > (m_.has_spill() ? kSpillWindowRead : kChunkRead);
+        const int grid = prefill_window_rows();
+        // the piece ending at `at` + up to `left` rows: the grid's, or the whole read
+        const auto piece = [&](int64_t at, int64_t left) { return (int) (grid > 0 ? std::min<int64_t>(left, (at / grid + 1) * grid - at) : left); };
+        const bool staged = sh_->prompt && r.n_tokens > window_read();
+        if (r.beside && (piece(r.pos, r.n_tokens) != r.n_tokens || !staged))
+            return {model::Status::Error, "inkling2: a read beside the windows is one prompt-path piece of the grid"};
         if (heat_tally_) settle_window(r.pos);
-        if (!restart_positions(r.pos == 0 ? r.n_tokens : r.pos + std::max(r.n_tokens, r.total_tokens), r.pos)) return wedged();
+        if (!restart_positions(r.pos + std::max(r.n_tokens, r.total_tokens), r.pos)) return wedged();
         if (std::string e; !ensure_positions(r.pos + r.n_tokens, e)) return grow_failed(e);
         // a request's start: the copies follow the lookups so far (a staged read takes the loan's memory back first)
         if (heat_tally_ && !staged) rebalance_copies(r.pos + r.n_tokens, true);
@@ -716,36 +750,76 @@ public:
         hist_.resize((size_t) r.pos);
         stale_ = true;   // until the rows are in (an error or an exception leaves it set)
         tally_dirty_ = true;
-        if (staged) {   // PROMPT HOOK; a failed read's rows are no prefix to go on from
-            PromptRunner::Prepare prepare;
-            if (heat_tally_)
-                prepare = [&] {
-                    if (!recall_loan(r.pos)) return false;
-                    rebalance_copies(r.pos + r.n_tokens, true);
-                    return !m_.wedged();
-                };
-            const model::Result res = sh_->prompt->read(r, hist_, vc_, dspark_, stream_, prepare);
-            stale_ = !res.ok();
-            if (!res.ok()) hist_.resize((size_t) r.pos);
-            return res;
+        int done = 0;
+        while (done < r.n_tokens) {
+            if (done > 0 && r.stop && r.stop()) break;
+            const int64_t at = r.pos + done;
+            const int n = piece(at, r.n_tokens - done);
+            if (done > 0 && r.yield && r.yield->requested && r.yield->requested(done, n)) {   // a grid boundary gives way
+                r.yield->tokens = done;
+                r.yield->chunk_rows = 0;
+                break;
+            }
+            model::Result res;
+            if (sh_->prompt && n > window_read()) {   // PROMPT HOOK; a failed read's rows are no prefix to go on from
+                model::PrefillRequest q = r;
+                q.tokens = r.tokens + done;
+                q.n_tokens = n;
+                q.pos = at;
+                q.total_tokens = r.total_tokens - done;
+                if (grid > 0) {   // one chunk: the call reports and gives way between pieces
+                    q.yield = nullptr;
+                    q.chunk_rows = 0;
+                    q.progress = nullptr;
+                }
+                PromptRunner::Prepare prepare;
+                if (heat_tally_)
+                    prepare = [&] {
+                        const std::lock_guard<std::recursive_mutex> held(m_.placement_mu());
+                        if (!recall_loan(at)) return false;
+                        rebalance_copies(at + n, true);
+                        return !m_.wedged();
+                    };
+                if (r.beside) {   // the piece runs while the windows do: the placement is theirs meanwhile
+                    if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "inkling2: the session stream failed"};
+                    place.unlock();
+                }
+                res = sh_->prompt->read(q, hist_, vc_, dspark_, stream_, prepare);
+                if (grid == 0) {   // the call's own yield and progress
+                    stale_ = !res.ok();
+                    if (!res.ok()) hist_.resize((size_t) r.pos);
+                    return res;
+                }
+            } else {
+                res = read_windows(r, done, n);
+            }
+            if (!res.ok()) {
+                hist_.resize((size_t) r.pos);
+                return res;
+            }
+            done += n;
+            if (grid > 0 && r.progress) r.progress(done);
         }
+        stale_ = false;
+        return {};
+    }
+    // Rows [t0, t0 + n) of a read as decode windows on the session's scratch.
+    model::Result read_windows(const model::PrefillRequest& r, int t0, int n) {
         std::string err;
         if (!admit(err)) return {model::Status::Error, "inkling2: " + err};
         const Admitted held{*this};
-        for (int t0 = 0; t0 < r.n_tokens; t0 += kWindowRows) {
+        for (int t = t0; t < t0 + n; t += kWindowRows) {
             if (r.stop && r.stop()) break;
-            const int n = std::min(kWindowRows, r.n_tokens - t0);
-            if (!forward(r.tokens + t0, nullptr, n, r.pos + t0, 0, err, false)) return {model::Status::Error, "inkling2: " + err};
-            if (heat_tally_) fold_rows(n);
-            for (int i = 0; i < n; ++i) hist_.push_back(r.tokens[t0 + i]);
-            if (r.progress && ((t0 / kWindowRows) % 64 == 63 || t0 + n == r.n_tokens)) {
+            const int k = std::min(kWindowRows, t0 + n - t);
+            if (!forward(r.tokens + t, nullptr, k, r.pos + t, 0, err, false)) return {model::Status::Error, "inkling2: " + err};
+            if (heat_tally_) fold_rows(k);
+            for (int i = 0; i < k; ++i) hist_.push_back(r.tokens[t + i]);
+            if (r.progress && (((t - t0) / kWindowRows) % 64 == 63 || t + k == t0 + n)) {
                 cudaStreamSynchronize(stream_);
-                r.progress(t0 + n);
+                r.progress(t + k);
             }
         }
-        const model::Result res = end_call("the prompt failed");
-        if (res.ok()) stale_ = false;
-        return res;
+        return end_call("the prompt failed");
     }
 
     // ---- [vision] images (vision.hpp, vision_encoder.hpp): a picture's rows stand in for its pad tokens' embeddings, taken
@@ -754,6 +828,7 @@ public:
         if (m_.wedged()) return wedged();
         ImageEncoder& enc = m_.encoder();
         if (!enc.staged()) return {model::Status::NotImplemented, "inkling2: started without --vision"};
+        const std::lock_guard<std::recursive_mutex> place(m_.placement_mu());
         std::string err;
         if (!feed_heat()) return wedged();   // the encoder's room sends the lowest-ranked copies back
         if (!enc.encode(data, bytes, rows, n_rows, grid, err)) return {model::Status::Error, "inkling2: " + err};
@@ -762,6 +837,7 @@ public:
         return {};
     }
     void images_done() override {
+        const std::lock_guard<std::recursive_mutex> place(m_.placement_mu());
         for (Session* o : sh_->heat_sessions) o->settle_hits();   // the refill places copies again
         m_.encoder().release();
     }
@@ -769,6 +845,7 @@ public:
         if (stale_ && pos > 0) return stale();
         if (m_.wedged()) return wedged();
         if (pos + n_rows > m_.context()) return {model::Status::Refused, "inkling2: the picture runs past the context"};
+        const std::lock_guard<std::recursive_mutex> place(m_.placement_mu());
         if (heat_tally_) settle_window(pos);
         if (std::string e; !ensure_positions(pos + n_rows, e)) return grow_failed(e);
         hist_.resize((size_t) pos);
@@ -837,6 +914,7 @@ public:
     model::Result set_low_memory(bool low, int64_t& expert_slots) override {
         if (m_.wedged()) return wedged();
         if (!m_.copies()) return {};
+        const std::lock_guard<std::recursive_mutex> place(m_.placement_mu());
         if (cudaStreamSynchronize(stream_) != cudaSuccess || !feed_heat()) return wedged();
         if (low && !recall_loan(-1)) return wedged();
         if (!m_.lend(low))
@@ -850,6 +928,7 @@ public:
     // no copies to resize: refused unless it already leaves that much.
     model::Result set_vram_reserve(int64_t mib, int64_t& expert_slots) override {
         if (m_.wedged()) return wedged();
+        const std::lock_guard<std::recursive_mutex> place(m_.placement_mu());
         if (cudaStreamSynchronize(stream_) != cudaSuccess)
             return {model::Status::Error, "inkling2: the session stream failed before resizing VRAM"};
         if (!feed_heat()) return wedged();
@@ -874,6 +953,7 @@ public:
     // DSPARK HOOK: the drafter's windows (the anchor and up to seven drafts) and blocks
     int max_window() const override { return dspark_.on() ? std::clamp(m_.flags().spec, 1, kWindowRows) : 1; }
     bool window_cold() const override { return window_cold_; }
+    double window_capture_ms() const override { return capture_ms_; }
     int prompt_fold_window() const override { return kWindowRows; }
     bool copy_drafts() const override { return max_window() > 1; }   // prompt lookup: any window's rows verify alike
     model::Result draft_begin(int32_t anchor, int64_t pos, int n) override {
@@ -941,7 +1021,7 @@ public:
     // False once a cache's backing could not be confirmed (a clear or a release): the model stops then.
     bool caches_usable() {
         bool ok = dspark_.usable();   // DSPARK HOOK
-        for (const auto& a : elastic_) ok = ok && a->usable();
+        for (const core::PooledKv& p : pooled_) ok = ok && p.usable();
         if (!ok && !m_.wedged()) {
             m_.wedge();
             basalt::log::error("basalt inkling2", "a cache's device memory could not be confirmed: every later request is refused");
@@ -952,7 +1032,8 @@ public:
     // The positions every full-attention cache backs: the visits' and the drafter's full layers'.
     void count_backed() {
         backed_ = m_.context();
-        for (const auto& a : elastic_) backed_ = std::min(backed_, (int64_t) (a->backed() / cell_bytes()));
+        for (const core::PooledKv& p : pooled_)   // the positions the mapped granules hold
+            if (!p.empty()) backed_ = std::min(backed_, (int64_t) (p.cell_backing() / p.position_bytes()));
         if (dspark_.on()) backed_ = std::min(backed_, std::max<int64_t>(0, dspark_.backed_cells() - kDsBlock));
     }
 
@@ -961,6 +1042,12 @@ public:
     // experts' card copies go back to RAM first, the lowest ranked first. False when the pool is short (nothing changes
     // then), or when even without any copy the card has no room.
     static constexpr uint64_t kElasticKeep = 512ull << 20;   // free bytes a grow leaves (the driver, the graphs)
+    // A slot's window graphs: past kWindowGraphs the least recently run goes. A handle cap for each slot, not a device
+    // budget: it holds one launch bound's widths with room to spare, and at kWindowGraphBytes, the largest graph a window
+    // of this model has taken, one slot's graphs stay within a third of what a grow leaves free. Each slot keeps its own.
+    static constexpr size_t kWindowGraphs = 16;
+    static constexpr uint64_t kWindowGraphBytes = 10ull << 20;
+    static_assert(kWindowGraphs * kWindowGraphBytes <= kElasticKeep / 3, "one slot's window graphs leave the driver its room");
     // The copies' placement changes at positions the token stream fixes (window_limit): a rebalance every kRebalanceRows
     // positions of a turn, the prompt loan kLoanLagRows positions after the turn's first window (its uploads overlap the
     // windows before).
@@ -988,35 +1075,18 @@ public:
     }
     bool ensure_positions(int64_t positions, std::string& err) {
         if (positions <= backed_) return true;
+        const std::lock_guard<std::recursive_mutex> place(m_.placement_mu());
         const int64_t target = std::min<int64_t>(m_.context(), (positions + kv_step() - 1) / kv_step() * kv_step());
-        const uint64_t bytes = cell_bytes() * (uint64_t) target;
         uint64_t grow = grow_bytes(target, positions);
         const uint64_t keep_free = m_.held_free(kElasticKeep);
         const int64_t at = backed_;
         // the pool first: a short pool changes nothing
-        uint64_t taken[2] = {}, base[2] = {};
-        for (int c = 0; c < m_.cards(); ++c) {
-            base[c] = backing_on(c);
-            taken[c] = grow_on(c, target, positions);
-            if (!m_.kv_pool(c).take(taken[c])) {
-                for (int k = 0; k < c; ++k) m_.kv_pool(k).give(taken[k]);
+        for (int c = 0; c < m_.cards(); ++c)
+            if (const uint64_t need = grow_on(c, target, positions); need > m_.kv_pool(c).pool.free()) {
                 err = "the KV pool has no room for " + std::to_string(target) + " positions in this slot (" +
-                      std::to_string(m_.kv_pool(c).free() >> 20) + " MiB free, " + std::to_string(taken[c] >> 20) + " MiB needed)";
+                      std::to_string(m_.kv_pool(c).pool.free() >> 20) + " MiB free, " + std::to_string(need >> 20) + " MiB needed)";
                 return false;
             }
-        }
-        // what the maps did not take goes back to the pool, however they end
-        struct Settle {
-            Session& s;
-            const uint64_t* taken;
-            const uint64_t* base;
-            ~Settle() {
-                for (int c = 0; c < s.m_.cards(); ++c) {
-                    const uint64_t got = s.backing_on(c) - base[c];
-                    if (got < taken[c]) s.m_.kv_pool(c).give(taken[c] - got);
-                }
-            }
-        } settle{*this, taken, base};
         // the copies go back until the grow leaves the reserve free by the counted room (the caches take the reserve itself
         // only once no copy is left: the reserve is the copies' target, not a floor the caches stop at)
         const int64_t before = m_.card_copies();
@@ -1039,14 +1109,31 @@ public:
         uint64_t backing0 = backing_bytes();
         bool out_of_memory = false;   // the failure was the device lacking the memory, nothing left half done
         const auto map = [&] {
-            for (size_t i = 0; i < elastic_.size(); ++i) {
-                const core::OnDevice on(m_.card_device(elastic_card_[i]));
-                if (!elastic_[i]->ensure(bytes, 0, err)) {
-                    out_of_memory = elastic_[i]->out_of_memory();
+            for (int c = 0; c < m_.cards(); ++c) {
+                if (pooled_[c].empty()) continue;
+                const core::OnDevice on(m_.card_device(c));
+                bool refused = false;
+                if (!pooled_[c].back(target, m_.kv_pool(c), nullptr, refused, err)) {
+                    out_of_memory = pooled_[c].out_of_memory();
                     return false;
                 }
             }
-            if (dspark_.ensure(target, positions, err)) return true;   // DSPARK HOOK
+            // DSPARK HOOK: the drafter's full layers, counted in the main card's pool
+            core::SharedKvPool& p0 = m_.kv_pool(0);
+            const uint64_t want = dspark_.grow_bytes(target, positions), d0 = dspark_.backing_bytes();
+            {
+                const std::lock_guard<std::mutex> lk(p0.mu);
+                if (!p0.pool.take(want)) {
+                    err = "the KV pool has no room for the drafter's cells";
+                    return false;
+                }
+            }
+            const bool ok = dspark_.ensure(target, positions, err);
+            if (const uint64_t got = dspark_.backing_bytes() - d0; got < want) {
+                const std::lock_guard<std::mutex> lk(p0.mu);
+                p0.pool.give(want - got);
+            }
+            if (ok) return true;
             out_of_memory = dspark_.out_of_memory();
             return false;
         };
@@ -1079,25 +1166,21 @@ public:
         err = "the caches do not back the requested positions";
         return false;
     }
+    // The most rows a prompt read takes as decode windows (a longer one runs the prompt path).
+    int window_read() const { return m_.has_spill() ? kSpillWindowRead : kChunkRead; }
     // The positions a grow maps at once: an allocation granule of a full visit's cache.
     int64_t kv_step() const { return std::max<int64_t>(1, (int64_t) (core::vmm::granularity() / cell_bytes())); }
     // The positions the caches stay backed for from start to end: one grow step (the pool counts one a slot).
     int64_t kv_floor() const { return std::min<int64_t>(kv_step(), m_.context()); }
     // The device bytes the pooled caches (the visits' and the drafter's) back now, on card `card` or on every card.
     uint64_t backing_on(int card) const {
-        uint64_t n = card == 0 ? dspark_.backing_bytes() : 0;   // DSPARK HOOK
-        for (size_t i = 0; i < elastic_.size(); ++i)
-            if (elastic_card_[i] == card) n += elastic_[i]->backed();
-        return n;
+        return (card == 0 ? dspark_.backing_bytes() : 0) + pooled_[card].backing();   // DSPARK HOOK
     }
     uint64_t backing_bytes() const { return backing_on(0) + (m_.cards() > 1 ? backing_on(1) : 0); }
     // The device bytes the caches map to back `positions` positions (ensure_positions), the allocation rounding included.
     // (the visits' caches for `positions`, the drafter's for `dpos`: its rings back the positions themselves)
     uint64_t grow_on(int card, int64_t positions, int64_t dpos) const {
-        uint64_t n = card == 0 ? dspark_.grow_bytes(positions, dpos) : 0;   // DSPARK HOOK
-        for (size_t i = 0; i < elastic_.size(); ++i)
-            if (elastic_card_[i] == card) n += elastic_[i]->growth(cell_bytes() * (uint64_t) positions);
-        return n;
+        return (card == 0 ? dspark_.grow_bytes(positions, dpos) : 0) + pooled_[card].growth(positions);   // DSPARK HOOK
     }
     uint64_t grow_bytes(int64_t positions, int64_t dpos) const {
         return grow_on(0, positions, dpos) + (m_.cards() > 1 ? grow_on(1, positions, dpos) : 0);
@@ -1105,20 +1188,20 @@ public:
     // The caches give their pools back what lies past `keep` positions.
     bool trim_to(int64_t keep) {
         if (!m_.flags().kv_pool) return caches_usable();   // --kv-pool off: a slot keeps its whole context
-        uint64_t base[2] = {backing_on(0), m_.cards() > 1 ? backing_on(1) : 0};
-        const int64_t backed_keep = std::max(keep, kv_floor());
-        for (size_t i = 0; i < elastic_.size(); ++i) {
-            const core::OnDevice on(m_.card_device(elastic_card_[i]));
-            elastic_[i]->trim(cell_bytes() * (uint64_t) backed_keep);
-        }
+        const std::lock_guard<std::recursive_mutex> place(m_.placement_mu());
+        const uint64_t base = backing_bytes(), d0 = dspark_.backing_bytes();
+        const int64_t backed_keep = keep <= 0 ? 0 : std::max(keep, kv_floor());   // 0: the conversation left, the rings too
+        for (int c = 0; c < m_.cards(); ++c)
+            if (!pooled_[c].empty()) {
+                const core::OnDevice on(m_.card_device(c));
+                pooled_[c].trim(backed_keep, m_.kv_pool(c));
+            }
         dspark_.trim(keep);
-        int64_t moved = 0;
-        for (int c = 0; c < m_.cards(); ++c) {
-            const uint64_t now = backing_on(c);
-            if (now < base[c]) m_.kv_pool(c).give(base[c] - now);
-            moved += (int64_t) now - (int64_t) base[c];
+        if (const uint64_t d1 = dspark_.backing_bytes(); d1 < d0) {   // DSPARK HOOK
+            const std::lock_guard<std::mutex> lk(m_.kv_pool(0).mu);
+            m_.kv_pool(0).pool.give(d0 - d1);
         }
-        m_.account(moved);
+        m_.account((int64_t) backing_bytes() - (int64_t) base);
         count_backed();
         if ((int64_t) hist_.size() > keep) hist_.resize((size_t) keep);
         return caches_usable();
@@ -1344,9 +1427,10 @@ public:
     }
 
     int64_t kv_bytes() const override {
-        int64_t n = (int64_t) backing_bytes();
-        for (const VisitCache& c : vc_)
-            if (c.ring) n += 2 * (int64_t) kv_bytes_of(c);
+        int64_t n = (int64_t) backing_bytes();   // with the pool the rings are in it
+        if (!pooled_rings())
+            for (const VisitCache& c : vc_)
+                if (c.ring) n += 2 * (int64_t) kv_bytes_of(c);
         return n;
     }
 
@@ -1362,7 +1446,7 @@ public:
     }
     std::string kv_pool_line() const override {
         char line[200];
-        const core::KvPool& p = m_.kv_pool(0);
+        const core::KvPool& p = m_.kv_pool(0).pool;
         std::snprintf(line, sizeof line, "KV pool %.0f of %.0f MiB free, this slot backs %lld positions (%.0f MiB)",
                       (double) p.free() / 1048576.0, (double) p.budget() / 1048576.0, (long long) backed_,
                       (double) backing_bytes() / 1048576.0);
@@ -1407,6 +1491,8 @@ public:
 
 private:
     int64_t expert_pairs() const { return (int64_t) g_.n_layers * g_.n_expert; }
+    // The rings are a fixed region of the KV pool (with --kv-pool), not the session's own allocation.
+    bool pooled_rings() const { return m_.flags().kv_pool; }
 
     // On the current device.
     void* alloc(size_t bytes, bool& ok) {
@@ -1862,41 +1948,50 @@ private:
             return true;
         }
         const Shape key{cpu_, ((uint64_t) full_keys << 16) | ((uint64_t) head << 8) | (uint64_t) rows};
-        auto it = graphs_.find(key);
-        if (it != graphs_.end()) {
+        if (const core::CapturedGraph* g = graphs_.find(key)) {
             window_cold_ = false;
-            return it->second.launch(stream_, err);
+            return g->launch(stream_, err);
         }
         window_cold_ = true;
         if (direct_.insert(key).second || graphless_.count(key)) {
             body(rows, head, full_keys);
             return true;
         }
-        core::CapturedGraph g;
-        if (!g.begin(stream_, err)) return false;
-        try {
-            body(rows, head, full_keys);
-        } catch (...) {   // the stream leaves the capture before the call's cleanup syncs it
-            cudaGraph_t dropped = nullptr;
-            cudaStreamEndCapture(stream_, &dropped);
-            if (dropped) cudaGraphDestroy(dropped);
-            cudaGetLastError();
-            throw;
-        }
-        if (!g.end(stream_, err)) {
+        // a captured window is timed less its capture, so a shape whose graph was evicted gives the draft policy the
+        // same reading as a replayed one
+        const auto start = std::chrono::steady_clock::now();
+        graphs_.make_room();
+        for (bool retried = false;; retried = true) {
+            core::CapturedGraph g;
+            if (!g.begin(stream_, err)) return false;
+            try {
+                body(rows, head, full_keys);
+            } catch (...) {   // the stream leaves the capture before the call's cleanup syncs it
+                cudaGraph_t dropped = nullptr;
+                cudaStreamEndCapture(stream_, &dropped);
+                if (dropped) cudaGraphDestroy(dropped);
+                cudaGetLastError();
+                throw;
+            }
+            if (g.end(stream_, err)) {
+                capture_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+                window_cold_ = false;
+                return graphs_.insert(key, std::move(g)).launch(stream_, err);
+            }
             // the graph's own device memory can be what the card is short of when the experts' copies fill it to its spare:
-            // the window runs direct and its shape keeps running without a graph. No copy moves: which shape meets the
-            // shortage first depends on the windows' widths, and the placement must not. Any other failure fails the window.
+            // once, the least recently run graph goes and the capture is tried again; then the window runs direct and its
+            // shape keeps running without a graph. No copy moves: which shape meets the shortage first depends on the
+            // windows' widths, and the placement must not. Any other failure fails the window.
             if (g.status() != cudaErrorMemoryAllocation) return false;
             (void) cudaGetLastError();
             err.clear();
+            if (!retried && graphs_.evict_oldest()) continue;
             if (graphless_.empty())
                 basalt::log::warn("basalt inkling2", "a window's graph found no device memory: windows of its shape run without one");
             graphless_.insert(key);
             body(rows, head, full_keys);
             return true;
         }
-        return graphs_.emplace(key, std::move(g)).first->second.launch(stream_, err);
     }
 
     // Launches only: the visits, then the head. Each kernel may start while the one before it finishes (it waits for it
@@ -2090,9 +2185,11 @@ private:
 
     // Admission to the CPU experts' windows (CpuExperts::enter): held from before a call's first window until the sync
     // that ends them, so an abort waits for the calls in flight, and a call it interrupted discards its results.
+    // Admission also holds the placement (InklingModel::placement_mu) until complete().
     bool admit(std::string& err) {
-        if (!sh_->cpu) return true;
-        if (!sh_->cpu->enter()) {
+        m_.placement_mu().lock();
+        if (sh_->cpu && !sh_->cpu->enter()) {
+            m_.placement_mu().unlock();
             err = "the CPU experts were stopped";
             return false;
         }
@@ -2105,6 +2202,11 @@ private:
         const bool fills = drain_fills();   // an unconfirmed fill counts as an unjoined fork
         if (!admitted_) return synced == cudaSuccess && fills;
         admitted_ = false;
+        struct Unlock {
+            std::recursive_mutex& mu;
+            ~Unlock() { mu.unlock(); }
+        } unlock{m_.placement_mu()};
+        if (!sh_->cpu) return synced == cudaSuccess && fills;
         if (synced == cudaSuccess && lane_[1].stream) synced = cudaStreamSynchronize(lane_[1].stream);
         const bool joined = !fork_open_ && fills;
         fork_open_ = false;
@@ -2247,12 +2349,13 @@ private:
     Walk walk_;
     // a window's shape: the layers with experts on the CPU; rows, head rows and the full visits' launch bound
     using Shape = std::pair<uint64_t, uint64_t>;
-    std::map<Shape, core::CapturedGraph> graphs_;      // by window shape
+    model::GraphLru<core::CapturedGraph, Shape> graphs_{kWindowGraphs};   // by window shape, the least recently run going first
     std::set<Shape> direct_;                           // the shapes whose first window has run
     std::set<Shape> graphless_;                        // the shapes whose graph found no device memory: always direct
     uint64_t cpu_ = 0;                                 // the window in flight's layers with experts on the CPU
-    bool admitted_ = false;
-    bool window_cold_ = false;                            // holds admission to the CPU experts' windows (admit)
+    bool admitted_ = false;                            // holds admission to the CPU experts' windows (admit)
+    bool window_cold_ = false;                         // the last window ran direct (window_cold)
+    double capture_ms_ = 0.0;                          // host ms the last decode_window spent capturing graphs (window_capture_ms)
     bool fork_open_ = false;                           // a start whose finish has not queued its join
     const model::BatchView* view_ = nullptr;           // the batch window in flight, while batch_forward runs it
     float* logits_ = nullptr;                // slice in blog_ of the last window's head rows
@@ -2291,9 +2394,8 @@ private:
     SettledShare hits_;                         // the lookups by where they were served (settle_hits)
     ResidentExpertMap map_;
     int64_t lookups_ = 0;                    // decode's routed lookups so far
-    // the full visits' caches, each on its visit's card (elastic_card_), back their first backed_ cells from the card's KV pool
-    std::vector<std::unique_ptr<core::ElasticArray>> elastic_;
-    std::vector<int> elastic_card_;
+    // the full visits' caches on each card, backed for their first backed_ cells from the card's KV pool
+    core::PooledKv pooled_[2];
     int64_t backed_ = 0;
     int32_t *pick_ = nullptr, *pick_h_ = nullptr, *io_h_ = nullptr;
     int32_t *pick_all_ = nullptr, *pick_all_h_ = nullptr;   // a greedy batch window's picks of every row (the leader's)

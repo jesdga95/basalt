@@ -34,6 +34,20 @@ struct Plan {
     std::string error;     ///< set when refused
 };
 
+/// Positions the split's two cards can back together: a position costs the sparse layers of BOTH cards (one row each),
+/// so the ceiling is the smaller of the two cards' room in positions. `dormant[c]` is what every secondary slot's rings
+/// (and, on the head card, its drafter) already spend on that card. Free of CUDA so a CPU test can drive the rule.
+inline int64_t split_ceiling(int64_t backed, int64_t full, int n_cards, const double* spare,
+                             const double* cell_bytes, const double* dormant) {
+    int64_t room = 0;
+    for (int c = 0; c < n_cards; ++c) {
+        const double cells = std::max(1.0, cell_bytes[c]);
+        const int64_t n = backed + (int64_t) (std::max(0.0, spare[c] - dormant[c]) / cells);
+        room = c == 0 ? n : std::min(room, n);
+    }
+    return std::min(full, room);
+}
+
 /// The context from --max-context (`requested`), the model's native maximum and the free device memory once the dense weights
 /// are resident: below kMinContext or past the native maximum is refused. The caches are elastic (core/elastic_kv.hpp): a session
 /// backs its first kElasticKvBase positions at start, refused when they need more than half the free memory; the rest comes from

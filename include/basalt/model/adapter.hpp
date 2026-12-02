@@ -10,6 +10,7 @@
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/model/multi_gpu.hpp"
 #include "basalt/model/peer_hooks.hpp"
+#include "basalt/model/prefill_yield.hpp"
 #include "basalt/model/rope_flags.hpp"
 #include "basalt/model/route_flags.hpp"
 #include "basalt/program/gpu_select.hpp"
@@ -30,6 +31,7 @@ namespace basalt::core {
 struct ConversationKv;
 struct Json;
 class LoadPlan;
+class ModelFile;
 }
 namespace basalt::program {
 struct CommonOptions;
@@ -111,6 +113,7 @@ struct LoadRequest {
     int64_t kv_resident = 0;          ///< --kv-resident: K/V cells per attention layer kept in VRAM (0: all)
     bool kv_pool = true;              ///< --kv-pool: a model with a KV pool backs every session's cells from it (false: each its own, fixed)
     int diag_rows = 0;                ///< diagnostic: rows of one forward call of a prompt (0: the model's own chunk)
+    bool diag_mtp_drafter = false;    ///< diagnostic: a dense pack's MTP layer drafts even where it also has a block drafter
 };
 
 struct DecodeRequest {
@@ -142,6 +145,11 @@ struct PrefillRequest {
     std::function<bool()> stop;          ///< optional: true ends the read at a chunk's end; nothing can continue from there
     int total_tokens = 0;                ///< what the whole prompt still has to read, this part included: sizes the workspaces
     bool more = false;                   ///< another part follows: the workspaces stay until end_prompt()
+    PrefillYield* yield = nullptr;       ///< optional cooperative return, only when prefill_yieldable() is true
+    int chunk_rows = 0;                  ///< the original chunk partition of a cooperatively resumed part
+    bool beside = false;                 ///< other sessions' decode windows run while this reads (read_beside): the read may
+                                         ///< leave them part of the card
+    bool between = false;                ///< other sessions' decode windows run between this read's chunks (on the same thread)
 };
 
 /// The merged tokens of an encoded picture or video group: `nx` across, `ny` down (0: placed as a sequence).
@@ -155,10 +163,23 @@ public:
     virtual ~ModelSession() = default;
     virtual Result decode_window(const DecodeRequest& r) = 0;
     virtual Result prefill_chunk(const PrefillRequest& r) = 0;
-    /// A synchronized text chunk after which other sessions can decode; 0 keeps the whole read exclusive.
+    /// The canonical prompt chunk: a batch admission reads its prompt in chunks that end at multiples of it (absolute
+    /// positions) or at the read's end, each on a worker thread beside the other sessions' decode windows, so the model's
+    /// prefill_chunk makes its card current itself and shares no scratch with decode windows; 0: reads stay exclusive.
     virtual int prefill_window_rows() const { return 0; }
+    /// The fewest rows of such a chunk that read beside the windows; a shorter chunk is read on the serving thread between
+    /// rounds (a model that reads it as decode windows on the windows' scratch).
+    virtual int prefill_beside_rows() const { return 1; }
+    /// A text read can return at a committed boundary, keeping the session's KV, running state and draft context.
+    virtual bool prefill_yieldable() const { return false; }
     /// The rows a decode_batch call holds in all; 0: this model's sessions do not batch their windows.
     virtual int batch_rows() const { return 0; }
+    /// The rows a round of `slots` running windows fills at most (up to batch_rows()): a model whose rows cost more than
+    /// drafts return when many slots run returns fewer (with one row a slot, no slot drafts).
+    virtual int round_rows(int slots) const {
+        (void) slots;
+        return batch_rows();
+    }
     /// The windows reqs[0..n) of the distinct sessions[0..n) (sessions of one model, this one among them) as one batch, the
     /// model's weights read once: each session ends as after its own decode_window(reqs[i]). The windows' rows total at most
     /// batch_rows().
@@ -167,6 +188,29 @@ public:
             if (Result r = sessions[i]->decode_window(reqs[i]); !r.ok()) return r;
         return {};
     }
+    /// True when this session's decode_batch can overlap two disjoint microbatches across a 2-card layer split:
+    /// decode_batch_stage0 runs on card 0 (main thread) while decode_batch_stage1 of an earlier microbatch runs
+    /// concurrently on card 1 (worker thread). Default false: standard serial decode_batch.
+    virtual bool split_pipeline_capable() const { return false; }
+    /// True when the drafter lives on card 1 (head card) rather than card 0,
+    /// so draft_batch runs while card 1 is idle before launching the next microbatch's stage 1.
+    virtual bool split_pipeline_draft_on_stage1() const { return false; }
+    /// Stage 0 of a 2-card split-pipelined batch (card 0: reserve, stage, layers [0, cut), hand-off out) over n >= 1
+    /// distinct sessions of this model (this one first).
+    virtual Result decode_batch_stage0(ModelSession* const* sessions, const DecodeRequest* reqs, int n) {
+        (void) sessions; (void) reqs; (void) n;
+        return {Status::NotImplemented, "split pipeline not supported"};
+    }
+    /// Stage 1 of a 2-card split-pipelined batch (card 1: hand-off in, layers [cut, L), head, take, draw, sync) for
+    /// the group that just finished decode_batch_stage0. May run on a dedicated worker thread concurrently with
+    /// decode_batch_stage0 or card-0 drafting of a disjoint microbatch.
+    virtual Result decode_batch_stage1(ModelSession* const* sessions, const DecodeRequest* reqs, int n) {
+        (void) sessions; (void) reqs; (void) n;
+        return {Status::NotImplemented, "split pipeline not supported"};
+    }
+    /// Marks whether another microbatch's card-1 stage 1 is concurrently in flight, so card-0 drafting skips
+    /// card-1 work that stage 1 owns.
+    virtual void set_split_pipeline_overlap(bool) {}
     /// After the batch rounds' last decode_batch over sessions[0..n) (this one first; a lone decode_window, n = 1) and before
     /// any of them drafts: the rows each window keeps (its accepted drafts and the pick after them, fewer where its request
     /// ended). A model that settles a window's state at once (a verifier that rolls the rejected rows back) does it here;
@@ -188,8 +232,11 @@ public:
     /// The rows a teacher-forced verify window (ppl= / score=) may hold, including all rows copy_logits() can read;
     /// defaults to max_window().
     virtual int max_verify_window() const { return max_window(); }
-    /// True when the last decode_window ran uncaptured or instantiated a new CUDA graph.
+    /// True when the last decode_window ran uncaptured: its time is not what a window of its shape costs.
     virtual bool window_cold() const { return false; }
+    /// Host milliseconds the last decode_window spent capturing and instantiating CUDA graphs; its time less these is what
+    /// a window of its shape costs once captured.
+    virtual double window_capture_ms() const { return 0.0; }
     virtual int prompt_fold_window() const { return 1; }
     /// The most rows a decode window starting at `pos` may hold, so that it ends at a position where the session changes
     /// state between windows (0: no limit). Only drafted windows are shortened; a row gives the same bits in any window.
@@ -416,8 +463,12 @@ public:
     };
     virtual PreTokenizer pretokenizer() const = 0;
     virtual program::grammar::ToolForm tool_form() const = 0;
+    /// Pack-aware tool form (for models whose special tags carry a pack-specific suffix); defaults to tool_form().
+    virtual program::grammar::ToolForm tool_form(const core::ModelFile& /*file*/) const { return tool_form(); }
     /// Where the model's reply holds its thinking, for the grammar guard (the default: a <think> block).
     virtual program::grammar::ReplyForm reply_form() const { return {}; }
+    /// Pack-aware reply form; defaults to reply_form().
+    virtual program::grammar::ReplyForm reply_form(const core::ModelFile& /*file*/) const { return reply_form(); }
     /// The options object of this model: the common flags and its own.
     virtual std::unique_ptr<program::CommonOptions> make_options() const;
     /// Takes a flag outside the common set; false when this model has no such flag. `code`: an exit code for a bad value.

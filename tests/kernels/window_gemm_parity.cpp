@@ -557,7 +557,7 @@ void bench_call(const char* name, wg::Format fmt, int64_t rows, int64_t K, bool 
     cudaEvent_t e0, e1;
     cudaEventCreate(&e0);
     cudaEventCreate(&e1);
-    for (int T : {1, 8, 16, 32}) {
+    for (int T : {1, 8, 16, 32, 48, 64}) {
         int it = 0;
         for (int i = 0; i < copies; ++i) {
             set(it++ % copies);
@@ -574,7 +574,8 @@ void bench_call(const char* name, wg::Format fmt, int64_t rows, int64_t K, bool 
         float ms;
         cudaEventElapsedTime(&ms, e0, e1);
         const double us = 1000.0 * ms / n;
-        std::printf("%-24s %6.1f MB  T=%2d %7.1f us (%5.0f GB/s)\n", name, per / 1e6, T, us, per / us / 1e3);
+        const double flop = 2.0 * (double) rows * (double) K * T * (swiglu ? 2 : 1);
+        std::printf("%-24s %6.1f MB  T=%2d %7.1f us (%5.0f GB/s, %5.1f TFLOPS)\n", name, per / 1e6, T, us, per / us / 1e3, flop / us / 1e6);
     }
     for (auto p : d_w) cudaFree(p);
     cudaFree(d_x); cudaFree(act); cudaFree(d_y);
@@ -585,6 +586,13 @@ void bench_call(const char* name, wg::Format fmt, int64_t rows, int64_t K, bool 
 int main(int argc, char** argv) {
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) return 77;
+    if (argc > 1 && std::strcmp(argv[1], "--bench27") == 0) {
+        bench_call("FP4 GDN qkv 10240x5120", wg::Format::Nvfp4, 10240, 5120, false);
+        bench_call("FP4 out 5120x6144", wg::Format::Nvfp4, 5120, 6144, false);
+        bench_call("FP4 gate+up SwiGLU", wg::Format::Nvfp4, 17408, 5120, true);
+        bench_call("FP4 down 5120x17408", wg::Format::Nvfp4, 5120, 17408, false);
+        return 0;
+    }
     if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) {
         for (const Shape& sh : kShapes) bench_call(sh.name, sh.fmt, sh.rows, sh.K, false);
         bench_call("FP4 gate+up SwiGLU", wg::Format::Nvfp4, 17408, 5120, true);

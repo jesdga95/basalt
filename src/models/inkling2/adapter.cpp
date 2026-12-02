@@ -67,6 +67,12 @@ public:
             return 2;
         }
         dspark_finish_flags(o);   // DSPARK HOOK
+        // a served pack runs requests in slots on its KV pool with no --batch, as many as a batch window's segments: an idle
+        // slot costs its counters alone (cli::select_gpus drops them on several cards)
+        if (o.serve && o.batch == 0 && o.kv_pool) {
+            o.batch = basalt::kernels::kWindowSegsMax;
+            o.batch_auto = true;
+        }
         return std::nullopt;
     }
 

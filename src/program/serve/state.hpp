@@ -84,11 +84,8 @@ public:
     Runtime(basalt::program::CommonOptions& options, basalt::core::ModelFile& file, std::string& error, const int64_t& vocab,
             std::optional<basalt::program::grammar::PackVocab>& vocab_tables)
         : o(options), model_file(file), err(error), n_vocab(vocab), grammar_vocab(vocab_tables) {}
-    // the stdin reader thread uses this object's state: it ends before the object does
-    virtual ~Runtime() {
-        reader_stop_.store(true);
-        if (reader_.joinable()) reader_.join();
-    }
+    // the stdin reader thread and split-pipeline worker use this object's state: they end before the object does
+    virtual ~Runtime();
     int execute();
     Flow dispatch();
     int run_requests();
@@ -128,6 +125,8 @@ public:
     /// Waits for the checkpoint save still on its way to the host, if any; a save that failed drops its checkpoint.  Every
     /// reader of a checkpoint's bytes (a restore, a copy, a park) calls it first.
     void ckd_finish();
+    /// Whether any card's save still in flight is keyed to these bytes (a checkpoint's `state_a`): they must not be freed.
+    bool ckd_inflight(const void* key) const;
     /// Writes the `CONV` line with the RAM tier's figures (a restore adds the tokens it returned and its ms), for
     /// every model after it parks or restores a conversation.
     void report_conversations(long long restored = -1, double restored_ms = 0);
@@ -167,6 +166,7 @@ public:
         int64_t kv_bytes = -1;
     };
     virtual std::vector<CardFacts> card_facts() { return {}; }
+    virtual void stats_peer_slots() {}
     std::string cards_sent_{};
     /// A decode window of `slot` (see ConsoleStats::window); around a window or a batch round, its lookups.
     void stats_window(int slot, int offered, int accepted, int tokens) {
@@ -198,6 +198,12 @@ public:
     /// A model split across two cards: the second card's part of that save, on its device.
     basalt::core::CheckpointDeferral ckd_peer{};
     int ckd_peer_dev = -1;
+    /// Cards after the second: one spare each, so their part of a save does not wait on the copy. Six is the rest of an
+    /// 8-card split.
+    static constexpr int kFurtherCkpt = 6;
+    basalt::core::CheckpointDeferral ckd_further[kFurtherCkpt]{};
+    int ckd_further_dev[kFurtherCkpt] = {};
+    int ckd_further_n = 0;
     /// A checkpoint of `to` tokens already in the chain is used again (and keeps the higher `source`): true.
     bool touch_check(int64_t to, ConvCheckpoint::Source source);
     /// Adds a checkpoint to the chain; the least recently used one goes first past --prompt-cache, and past the pool
@@ -207,6 +213,12 @@ public:
     /// the device now, it moves to the host while the work goes on (ckd).
     bool capture_check(basalt::model::ModelSession& s, int64_t to, ConvCheckpoint::Source source, const int32_t* ids,
                        std::vector<ImgKey> imgs, ConvCheckpoint& c);
+    /// The session's running state was refused (a model that keeps no checkpoint, or none at that position) by the last
+    /// capture_check or conversation capture: the caller goes on without that checkpoint or parked copy instead of
+    /// failing the request, and the conversation is read again when it returns.
+    bool state_refused = false;
+    /// Says once per reason that a conversation goes on without its checkpoint or parked copy.
+    void note_state_refused(const char* what, const std::string& why);
     /// Past the pool (check_pool x check_bytes, or more checkpoints than the chains hold), the least recently used
     /// checkpoint of every chain goes.
     void trim_check_pool();
@@ -313,6 +325,9 @@ public:
         // `chunk`: the chunk of a read beside decoding slots, whose rest is read beside them in it, else 0)
         bool partial = false, partial_from0 = false;
         int64_t partial_chunk = 0;
+        // A resumable partition belongs to the exact prompt, including the image rows behind its pad tokens.
+        std::vector<int32_t> partial_prompt;
+        std::vector<ImgKey> partial_imgs;
         // the request's grammar (the batch windows' form of the solo loop's `gguard`): the window's kept picks are
         // scanned, the first refused one is resampled under the mask, and the segment ends there
         std::unique_ptr<basalt::program::grammar::Guard> guard;
@@ -331,8 +346,16 @@ public:
         // rows, then the turn checkpoint at the prompt's last token when `pend_check`
         std::vector<int32_t> pend;
         bool pend_check = false;
+        // preempted: the KV pool ran short, so the slot's cells and running state went to RAM (`swap`, its `p` cells;
+        // `swap_state`, the state's head then its regions) and its pool pages back. It resumes, oldest first, once the pool
+        // backs it again.
+        bool swapped = false;
+        std::vector<basalt::core::ConversationKv> swap;
+        std::vector<uint8_t> swap_state;
     };
     std::vector<BSlot> bs{};
+    int last_round_rows = 0;   ///< the rows the last batch round ran (a prompt read beside takes the step budget's rest)
+    bool lone_round = false;   ///< the round runs one slot: its window and drafts as the solo loop takes them
     // ---- --batch: the slots' rounds (batch_round.cpp), the same for every model
     /// The session slot `b` decodes in.
     virtual basalt::model::ModelSession& slot_session(int b) = 0;
@@ -344,6 +367,17 @@ public:
     /// One window of every ready active slot: the windows share batch_rows() rows, each group runs as one batch
     /// (decode_batch) or a lone window (decode_window), then every slot takes its tokens and drafts its next window.
     bool batch_round();
+    /// True while active slot `b` is currently executing card-1 stage 1 in the split-pipeline worker thread.
+    bool pipeline_slot_inflight(int b) const;
+    /// Completes any in-flight card-1 stage-1 microbatch (accept, kept, draft, emit) before control boundaries.
+    bool drain_split_pipeline();
+    /// Drains and joins the background split-pipeline worker thread (shutdown / teardown).
+    void stop_split_pipeline();
+    struct SplitPipe;
+    struct SplitPipeDeleter {
+        void operator()(SplitPipe* p) const;
+    };
+    std::unique_ptr<SplitPipe, SplitPipeDeleter> split_pipe_{};
     /// The batch windows' draft policy, which the runtime sets up, and each slot's sampling (slot_set_sampling).
     std::optional<basalt::spec::DraftPolicy> bpolicy{};
     std::vector<basalt::kernels::SamplerParams> slot_sampling{};

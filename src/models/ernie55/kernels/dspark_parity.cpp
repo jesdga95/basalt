@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <random>
 #include <vector>
 
@@ -238,12 +239,129 @@ void test_markov_multimax_argmax_and_conf() {
     cudaFree(d_cw); cudaFree(d_hc); cudaFree(d_me); cudaFree(d_cf);
 }
 
+// The Q8_0 rows the runtime would carry: { fp16 d ; int8 qs[32] } per 32 columns, the ggml rounding (kernels_parity's).
+void quantize_q8_0_rows(const std::vector<float>& src, int rows, int cols, std::vector<uint8_t>& dst) {
+    const int nb = cols / 32;
+    dst.resize((size_t) rows * nb * 34);
+    for (int r = 0; r < rows; ++r) {
+        for (int b = 0; b < nb; ++b) {
+            const float* x = src.data() + (size_t) r * cols + b * 32;
+            float am = 0.0f;
+            for (int k = 0; k < 32; ++k) am = std::max(am, std::abs(x[k]));
+            const float d = am / 127.0f;
+            const float inv = d > 0.0f ? 1.0f / d : 0.0f;
+            uint8_t* out = dst.data() + ((size_t) r * nb + b) * 34;
+            const __half dh = __float2half_rn(d);
+            std::memcpy(out, &dh, 2);
+            int8_t* qs = reinterpret_cast<int8_t*>(out + 2);
+            for (int k = 0; k < 32; ++k) {
+                int q = (int) std::lrint(x[k] * inv);
+                qs[k] = (int8_t) std::max(-127, std::min(127, q));
+            }
+        }
+    }
+}
+
+// The two fused pieces of the drafter's markov chain, against the FP64 reference of the same math: dspark_conf_h
+// (the confidence's head side) and dspark_markov_q8_multimax_argmax (markov_w2 read as its runtime Q8_0 rows).
+void test_conf_h_and_fused_markov() {
+    std::mt19937 rng(414);
+    std::uniform_real_distribution<float> dist(-5.f, 5.f);
+    const int V = 1027, H = 512, R = 256;   // V not a multiple of the stride: the grid's tail rows stay idle
+    std::vector<float> base(V), cw(H + R), me(R), hcout((size_t) 3 * H);
+    std::vector<float> mmr = {-2.f, 2.f, -4.f, 4.f}, mmt = {0.1f, -0.05f, 0.02f, -0.01f};
+    for (float& v : base) v = dist(rng);
+    for (float& v : cw) v = dist(rng) * 0.02f;
+    for (float& v : me) v = dist(rng) * 0.2f;
+    for (float& v : hcout) v = dist(rng) * 0.2f;
+    base[640] = 24.0f;   // clear winner, and a masked token the bend must leave at -inf
+    base[9] = -INFINITY;
+
+    // markov_w2 as Q8_0 rows of R columns (the runtime's quantization and layout), dequantized for the reference
+    const int nb = R / 32;
+    std::vector<float> mw2_f((size_t) V * R);
+    for (float& v : mw2_f) v = dist(rng) * 0.5f;
+    std::vector<uint8_t> mw2_q8;
+    quantize_q8_0_rows(mw2_f, V, R, mw2_q8);
+    std::vector<double> mw2_dq((size_t) V * R);
+    for (int v = 0; v < V; ++v) {
+        for (int b = 0; b < nb; ++b) {
+            const uint8_t* blk = mw2_q8.data() + (size_t) v * nb * 34 + (size_t) b * 34;
+            __half hd;
+            std::memcpy(&hd, blk, 2);
+            const double d = __half2float(hd);
+            for (int k = 0; k < 32; ++k) mw2_dq[(size_t) v * R + b * 32 + k] = d * (double) (int8_t) blk[2 + k];
+        }
+    }
+
+    // the fused argmax's FP64 reference: base + dot(me, dequantized row), bent, argmax (lowest index a tie)
+    double best_v = -1e300;
+    int32_t best_i = 0;
+    for (int i = 0; i < V; ++i) {
+        double mb = 0.0;
+        for (int j = 0; j < R; ++j) mb += (double) me[j] * mw2_dq[(size_t) i * R + j];
+        double x = (double) base[i] + mb;
+        if (!std::isinf(x)) {
+            double d0 = std::max((double) mmr[0] - x, 0.0);
+            double d1 = std::max(x - (double) mmr[1], 0.0);
+            double d2 = std::max((double) mmr[2] - x, 0.0);
+            double d3 = std::max(x - (double) mmr[3], 0.0);
+            x = x + mmt[0] * d0 + mmt[1] * d1 + mmt[2] * d2 * d2 + mmt[3] * d3 * d3;
+        }
+        if (x > best_v || (x == best_v && i < best_i)) { best_v = x; best_i = i; }
+    }
+
+    float *d_base = nullptr, *d_me = nullptr, *d_mmr = nullptr, *d_mmt = nullptr, *d_sv = nullptr, *d_hcout = nullptr,
+          *d_cw = nullptr, *d_ch = nullptr;
+    void* d_mw2 = nullptr;
+    int32_t *d_si = nullptr, *d_tok = nullptr;
+    cudaMalloc(&d_base, V * sizeof(float));
+    cudaMalloc(&d_mw2, mw2_q8.size());
+    cudaMalloc(&d_me, R * sizeof(float));
+    cudaMalloc(&d_mmr, 4 * sizeof(float));
+    cudaMalloc(&d_mmt, 4 * sizeof(float));
+    cudaMalloc(&d_sv, 256 * sizeof(float));
+    cudaMalloc(&d_si, 256 * sizeof(int32_t));
+    cudaMalloc(&d_tok, sizeof(int32_t));
+    cudaMalloc(&d_hcout, hcout.size() * sizeof(float));
+    cudaMalloc(&d_cw, cw.size() * sizeof(float));
+    cudaMalloc(&d_ch, 3 * sizeof(float));
+    cudaMemcpy(d_base, base.data(), V * sizeof(float), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_mw2, mw2_q8.data(), mw2_q8.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_me, me.data(), R * sizeof(float), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_mmr, mmr.data(), 4 * sizeof(float), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_mmt, mmt.data(), 4 * sizeof(float), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_hcout, hcout.data(), hcout.size() * sizeof(float), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_cw, cw.data(), cw.size() * sizeof(float), cudaMemcpyHostToDevice);
+
+    dspark_markov_q8_multimax_argmax(d_base, d_mw2, d_me, d_mmr, d_mmt, V, R, d_sv, d_si, d_tok, nullptr);
+    int32_t got_tok = -1;
+    cudaMemcpy(&got_tok, d_tok, sizeof(int32_t), cudaMemcpyDeviceToHost);
+    check_err("dspark_markov_q8_multimax_argmax", std::abs(got_tok - best_i), 0.0);
+
+    // the head side of the confidence, for three rows
+    dspark_conf_h(d_cw, d_hcout, 3, H, d_ch, nullptr);
+    float got_ch[3] = {-1.f, -1.f, -1.f};
+    cudaMemcpy(got_ch, d_ch, sizeof(got_ch), cudaMemcpyDeviceToHost);
+    double ch_err = 0.0;
+    for (int i = 0; i < 3; ++i) {
+        double dot = 0.0;
+        for (int c = 0; c < H; ++c) dot += (double) cw[c] * hcout[(size_t) i * H + c];
+        ch_err = std::max(ch_err, std::abs((double) got_ch[i] - dot));
+    }
+    check_err("dspark_conf_h", ch_err, 1e-5);
+
+    cudaFree(d_base); cudaFree(d_mw2); cudaFree(d_me); cudaFree(d_mmr); cudaFree(d_mmt); cudaFree(d_sv);
+    cudaFree(d_si); cudaFree(d_tok); cudaFree(d_hcout); cudaFree(d_cw); cudaFree(d_ch);
+}
+
 }  // namespace
 
 int main() {
     test_mhc_stream_mean();
     test_dspark_ctx_and_swa_attn();
     test_markov_multimax_argmax_and_conf();
+    test_conf_h_and_fused_markov();
     if (g_fail) {
         std::printf("FAILED: %d check(s)\n", g_fail);
         return 1;
