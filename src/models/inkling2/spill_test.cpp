@@ -385,6 +385,26 @@ int main() {
         expect(fit_context(94208, 0, 1024, pool_at) == 0, "charge: no room, no context");
         expect(fit_context(94208, room + (64ull << 20), 1024, pool_at) == 94208, "charge: room for the asked context");
     }
+    {   // the counted room a grow keeps, and an image lend's clamp
+        const uint64_t M = kPlanMiB, batch = 128 * kBatchGraphMiB * M;   // a batch's graphs at their handle cap
+        expect(elastic_keep(1, 0, 128 * M) == 320 * M, "keep: one slot, the driver's floor");
+        expect(elastic_keep(0, 0, 128 * M) == elastic_keep(1, 0, 128 * M), "keep: no slots count as one");
+        expect(elastic_keep(2, batch, 128 * M) == 864 * M, "keep: two slots and their batch graphs");
+        expect(elastic_keep(1, 0, 256 * M) == 448 * M && elastic_keep(2, batch, 256 * M) == 992 * M,
+               "keep: a driver that pages GPU memory");
+        // --vram-reserve-mib 700: the step holds the reserve, the clamp stays the fixed image keep at any slot count
+        const uint64_t reserve = 700 * M, fixed = kImageLendKeepMiB * M;
+        expect(image_lend_clamp(true, elastic_keep(1, 0, 128 * M)) == fixed &&
+                   image_lend_clamp(true, elastic_keep(2, batch, 128 * M)) == fixed, "lend: a reserve keeps the fixed clamp");
+        expect(image_lend_keep(reserve, 200 * M, fixed) == fixed, "lend: a reserve, little room: the fixed clamp");
+        expect(image_lend_keep(reserve, 600 * M, fixed) == 600 * M, "lend: a reserve, the room the card had");
+        expect(image_lend_keep(reserve, 900 * M, fixed) == reserve, "lend: a reserve, never above what the step holds");
+        // no reserve: the clamp is the elastic keep
+        const uint64_t one = elastic_keep(1, 0, 128 * M), two = elastic_keep(2, batch, 128 * M);
+        expect(image_lend_clamp(false, one) == one, "lend: no reserve, the elastic keep");
+        expect(image_lend_keep(one, 200 * M, one) == one && image_lend_keep(one, 900 * M, one) == one, "lend: one slot");
+        expect(image_lend_keep(two, 500 * M, two) == two, "lend: two slots, below the keep");
+    }
     if (failures) return 1;
     std::printf("spill plan: ok\n");
     return 0;

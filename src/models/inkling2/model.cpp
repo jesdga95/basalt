@@ -55,11 +55,13 @@ constexpr uint64_t kSessionMargin = 12 * kMiB;   // a session's small buffers an
 constexpr uint64_t kCardSpare = 1024 * kMiB;
 // a batch window's graph on the main card (its kernel nodes): a batch of slots keeps up to BatchShared::kGraphs of them,
 // instantiated as compositions come, so the plan holds them beside the KV pool
-constexpr uint64_t kBatchGraphBytes = 3 * kMiB;
+constexpr uint64_t kBatchGraphBytes = kBatchGraphMiB * kMiB;
 uint64_t batch_graphs_bytes(int n_sess) { return n_sess > 1 ? kBatchGraphBytes * model::BatchShared::kGraphs : 0; }
 // with --vram-reserve-mib: what loads after the copies are placed (kernels at their first launch, the windows' graphs),
 // kept free beside the reserve until that much has loaded
 constexpr uint64_t kLateRoom = 256 * kMiB;
+// free VRAM below which the driver pages GPU memory
+uint64_t driver_floor() { return (platform::gpu_memory_pages() ? 256 : 128) * kMiB; }
 
 // A log line that cannot be written (out of host memory) is left out: the placement step it reports stands.
 template <class F>
@@ -225,8 +227,9 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
     const std::string& path = req.paths.front();
     if (!open_pack(path, pack_, err)) return {model::Status::Error, "inkling2: " + err};
     flags_ = req;
+    elastic_keep_ = inkling2::elastic_keep(req.sessions, batch_graphs_bytes(std::max(req.sessions, 1)), driver_floor());
     if (req.vram_reserve_mib > 0) {
-        const int floor = platform::gpu_memory_pages() ? 256 : 128;   // less makes the driver page GPU memory
+        const int floor = (int) (driver_floor() / kMiB);
         if (req.vram_reserve_mib < floor)
             return {model::Status::Error, "inkling2: --vram-reserve-mib " + std::to_string(req.vram_reserve_mib) + " is below " +
                                               std::to_string(floor) + " MiB"};
@@ -1666,10 +1669,6 @@ bool InklingModel::give_room(uint64_t bytes) noexcept {
     return back;
 }
 
-namespace {
-constexpr uint64_t kElasticKeep = 512 * kMiB;
-}  // namespace
-
 // [vision] ENC runs between requests and windows: once every stream is idle, nothing reads the experts until refill.
 bool InklingModel::lend_room(uint64_t bytes, std::string& err) {
     const auto t0 = std::chrono::steady_clock::now();
@@ -1681,7 +1680,8 @@ bool InklingModel::lend_room(uint64_t bytes, std::string& err) {
     // (the copies go by the counted room, the layers below by the card's own free memory: those come back byte for byte)
     const uint64_t room0 = room();
     if (lend_keep_ == 0) lend_keep_ = std::max<uint64_t>(room0, 1);
-    const uint64_t want = bytes + std::min<uint64_t>(held_free(kElasticKeep), std::max<uint64_t>(room0, kElasticKeep));
+    const uint64_t clamp = image_lend_clamp(spare_ != 0, elastic_keep());
+    const uint64_t want = bytes + image_lend_keep(held_free(clamp), room0, clamp);
     size_t free_b = 0, total_b = 0;
     basalt::core::gpu_mem_info(&free_b, &total_b);
     if (has_spill_ && room0 < want && promoted() > 0) {
@@ -1743,7 +1743,7 @@ void InklingModel::refill() {
         const int64_t before_total = card_copies();
         // back to the room the card had before the lend (a grow may have left less than the start spare), never below
         // the reserve a VRAM request holds; subtract late_room() because promote() adds it
-        uint64_t keep = held_free(kElasticKeep);
+        uint64_t keep = held_free(elastic_keep());
         if (lend_keep_) {
             const uint64_t late = late_room();
             const uint64_t prior = lend_keep_ > late ? lend_keep_ - late : 0;
