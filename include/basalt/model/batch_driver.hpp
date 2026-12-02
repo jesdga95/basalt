@@ -104,7 +104,8 @@ public:
             for (int i = 0; i < n; ++i)
                 key.insert(key.end(), {(uint64_t) (uintptr_t) ss[(size_t) i], (uint64_t) w.segs[(size_t) i].rows, (uint64_t) head[(size_t) i]});
         } else {
-            for (int i = 0; i < n; ++i) key.push_back((uint64_t) (uintptr_t) ss[(size_t) i]);
+            if (batch_key_sessions())
+                for (int i = 0; i < n; ++i) key.push_back((uint64_t) (uintptr_t) ss[(size_t) i]);
             key.push_back((uint64_t) w.rows);
         }
         BatchShared& sh = batch_shared();
@@ -306,6 +307,8 @@ protected:
     virtual bool batch_captured() const { return true; }
     /// False when batch_forward's launches depend only on the total row count (segment boundaries read from device memory).
     virtual bool batch_key_per_seg() const { return true; }
+    /// False when batch_forward's launches do not bake any session pointers (every session address read from device memory).
+    virtual bool batch_key_sessions() const { return true; }
     /// False while this session holds state its batch path does not cover: the batch's windows run in turn.
     virtual bool batch_ready() const { return true; }
     /// On session i, queued on v.stream: segment i's head rows into its own logits (what row_logprobs, copy_logits and
