@@ -148,6 +148,18 @@ waits for the CPU pool, `ring | 0x40000000` for the peers' rows) and ends when t
 the pool wait: 64 µs against NVFP4's 35 on a launch of the same kernel, the same binary and the same count. A fix has to
 make the CPU decode cheaper or rarer; nothing that reorders the GPU side moves it.
 
+#### Can the pool wait be hidden?
+
+No, on one sequence. `--wait-stats` on EXL3 conv, 200 windows: 48 layers a window, the wait kernel waits on 68.8%
+of layers, 123.15 µs a layer when it does (122.67 of that the pool), 5.911 ms a window, and CUDA0's work is done
+52.05 µs after the doorbell. So the wait is exposed in front of the GPU, not queued behind it.
+
+The chain a layer cannot break is `attention + hc + router` -> the pool's rows -> the combine -> the next layer.
+`start_split_multi_native` would only buy overlap with GPU work that does not read those rows, and the hit path is
+the only such work; `HitPhase::Launch` already puts it in front of the pool, which is the 52 µs above. Removing the
+wait would take conv from 5.03 to 2.46 ms a token (about 400 tok/s), and there is nothing on the GPU to put beside
+it; moving the doorbell to a device word only moves the wait.
+
 ### Device-planned tail quality
 
 EXL3 3.18 bpw, [wikitext KLD](quality.md#wikitext-kld) gate, 100 chunks, `--t 3`. The device-planned tail moves the
