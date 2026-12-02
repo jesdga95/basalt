@@ -110,6 +110,44 @@ The route flags run on EXL3 packs, and both are lossy. On 3.18 bpw, conv / struc
 118 / 191 / 118 tok/s; `--route-prior 0.5` 136 / 392 / 138 tok/s; 108 / 172 / 109 tok/s without (one run each, quality
 not measured).
 
+### Where decode time goes
+
+`--decode-timing` on the serve engine the bench drives (conv and prose, `--seed 1`, RTX 5090 at 475 W), ms per token,
+from the per-window line divided by its tokens: `pool` is the host's expert-pool call for a layer (the non-resident
+experts' CPU decode), `wait` is the host waiting for the GPU to reach the next layer, `draft` is the MTP window. Every
+ms of a window is one of these: the host alternates between the pool and waiting for the GPU.
+
+| Pack | fixture | ms/token | pool | wait | draft | tokens/window |
+|---|---|---:|---:|---:|---:|---:|
+| EXL3 3.68 | conv | 5.00 | 2.58 | 1.91 | 0.23 | 2.48 of 3.23 rows |
+| NVFP4-DQ8 | conv | 4.68 | 2.45 | 1.62 | 0.21 | 2.82 of 3.46 rows |
+| EXL3 3.68 | prose | 4.90 | 2.16 | 2.21 | 0.24 | 2.21 of 2.94 rows |
+| NVFP4-DQ8 | prose | 4.09 | 1.55 | 1.96 | 0.24 | 2.25 of 2.87 rows |
+
+The pool is at least half of every row, and it is where EXL3 loses. Two things scale it: how many experts a layer must
+decode on the CPU, and what one costs.
+
+| Pack | cache | bytes per slot | misses per layer-window (conv / prose) | pool per miss (conv / prose) |
+|---|---:|---:|---:|---:|
+| EXL3 3.68 | 10,575 slots, 21.84 GiB | 2.21 MB | 1.95 / 1.36 | 68 / 73 µs |
+| NVFP4-DQ8 | 8,743 slots, 22.51 GiB | 2.64 MB | 2.97 / 1.57 | 48 / 46 µs |
+
+EXL3's blobs are *smaller* and it misses *less*, and it still pays 1.5 to 1.6x per miss: 32 GB/s of blob against
+NVFP4's 55 GB/s, because a trellis expert costs about 550 µs of one core (see [CPU kernel time](#cpu-kernel-time))
+while an i-quant one is a shift-and-multiply, and this class of CPU has no AVX-512 to widen either. The pool is
+therefore compute-bound in the trellis decode, not memory-bound, and with 1-2 experts per layer it reaches only about
+half of the 15-worker ideal (550 µs / 15).
+
+That is the whole gap: `--adapt-swaps`, which trades nothing but residency, moves it end to end on EXL3 conv. Hit rate
+83.3% (4.38 misses a layer-window, 11.71 ms/window of pool) gives 161 tok/s; the default 96 swaps, 92.7% and 6.41 ms,
+gives 200; 256 swaps, 93.1% and 6.02 ms, gives 208. Every miss bought back is about 0.4 ms a token.
+
+`gdn_commit_lazy` is not a cost of its own. It runs on a second stream beside the MoE block, and once its commit
+items are claimed its L2 prefetch loop turns on the combine's `cseen` markers (`ring | 0x80000000` while the combine
+waits for the CPU pool, `ring | 0x40000000` for the peers' rows) and ends when they clear, so its launch time measures
+the pool wait: 64 µs against NVFP4's 35 on a launch of the same kernel, the same binary and the same count. A fix has to
+make the CPU decode cheaper or rarer; nothing that reorders the GPU side moves it.
+
 ### Device-planned tail quality
 
 EXL3 3.18 bpw, [wikitext KLD](quality.md#wikitext-kld) gate, 100 chunks, `--t 3`. The device-planned tail moves the
