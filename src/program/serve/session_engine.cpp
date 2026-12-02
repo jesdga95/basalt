@@ -599,6 +599,7 @@ public:
             ++fi;
         }
         ckd_further_n = fi;
+        // A reserve failure above is handled by its own path; this stops the load only for a fault still pending on the device.
         if (const cudaError_t e = cudaDeviceSynchronize(); e != cudaSuccess) {
             basalt::log::error("basalt serve", "startup: the GPU reported %s after the checkpoint pool "
                                "(%llu MiB page-locked, %llu MiB of host RAM free)",
