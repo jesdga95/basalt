@@ -73,9 +73,15 @@ def step_ends(k2: int) -> np.ndarray:
 
 
 def mul1_bytesum(state: np.ndarray) -> np.ndarray:
-    """bytesum(state * 0x83DCD12D mod 2^32), 0..1020."""
-    x = (state.astype(np.uint64) * MUL1_MULT) & 0xFFFFFFFF
-    return ((x & 0xFF) + ((x >> 8) & 0xFF) + ((x >> 16) & 0xFF) + (x >> 24)).astype(np.int64)
+    """bytesum(state * 0x83DCD12D mod 2^32), 0..1020.
+
+    The four bytes are read little-endian and summed as bytes. A shift-and-mask chain over the uint64 product gives the
+    same numbers but not everywhere: numpy 1.26 on CPython 3.14 returned the low byte alone for the 65,536-element call,
+    which made mul1_table() wrong for 65,535 of its 65,536 states and nothing said so. The bytes do not depend on the
+    ufunc path.
+    """
+    x = ((state.astype(np.uint64) * MUL1_MULT) & 0xFFFFFFFF).astype("<u4")
+    return x.view(np.uint8).reshape(-1, 4).sum(axis=1, dtype=np.int64)
 
 
 @functools.lru_cache(maxsize=None)
