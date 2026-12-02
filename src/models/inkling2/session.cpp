@@ -137,6 +137,7 @@ struct Shared {
     float* tap = nullptr;                   // DSPARK HOOK: the drafter's features of a call's rows (dspark_tap_bytes)
     model::BatchShared batch;
     std::vector<Session*> heat_sessions;    // with copies: the sessions whose kept rows rank them (a batch counts on its leader)
+    int64_t kept_since_rebalance = 0;       // rows the slots' windows kept since the copies were last rebalanced (decode_kept)
     std::vector<std::pair<int, void*>> bufs;   // (device, allocation)
     ~Shared() {
         ds_batch.reset();
@@ -599,6 +600,21 @@ public:
                 if (b.s == &s) fold_rows(std::clamp(kept[i], 0, b.rows), nullptr, b.row0);
         }
         batch_segs_.clear();
+        // Several sessions (one alone rebalances in its windows): the copies follow the slots' lookups too, between windows,
+        // after each kRebalanceRows a slot of kept rows. A request's first grows rank by the rows before it, which may be
+        // another conversation's; what that ranking sent back returns once the slots' own rows route to it.
+        if (heat_tally_ && !rebalances() && m_.copies() && !m_.lent() && m_.promoted() > 0 && m_.promoted() < m_.spill().spilled) {
+            for (int i = 0; i < n; ++i) sh_->kept_since_rebalance += std::max(0, kept[i]);
+            if (sh_->kept_since_rebalance >= kRebalanceRows * n) {
+                sh_->kept_since_rebalance = 0;
+                const std::lock_guard<std::recursive_mutex> place(m_.placement_mu());
+                if (!feed_heat()) return wedged();
+                const int64_t held = m_.card_copies();
+                if (const int swaps = m_.rebalance(kRebalanceSwaps); swaps > 0 || m_.wedged())
+                    m_.log_copy_change(("rebalance between windows (" + std::to_string(swaps) + " swaps)").c_str(), held, 0, true);
+                if (m_.wedged()) return wedged();
+            }
+        }
         return {};
     }
 
