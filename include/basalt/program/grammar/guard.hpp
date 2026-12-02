@@ -80,8 +80,8 @@ public:
 
     /// Validates drafts[0..n_in) against a lightweight copy of the current parse state without mutating it:
     /// truncates before the first token the grammar refuses, and when `allow_append` is true (and either no draft
-    /// survived or `allow_extend` is true) appends uniquely forced grammar tokens up to `max_k`. Set `record_stats`
-    /// false when calling speculatively for row-budget sizing that may rerun for the same window.
+    /// survived or `allow_extend` is true) appends uniquely forced grammar tokens while total drafts < `max_k`.
+    /// Set `record_stats` false when calling speculatively for row-budget sizing that may rerun for the same window.
     DraftRefinement refine_drafts(int32_t* drafts, int n_in, int max_k, bool allow_append = true,
                                   bool allow_extend = true, bool record_stats = true);
 

@@ -333,10 +333,10 @@ int Guard::propose_drafts(int max_k, int32_t* out) const {
 
 Guard::DraftRefinement Guard::refine_drafts(int32_t* drafts, int n_in, int max_k, bool allow_append,
                                             bool allow_extend, bool record_stats) {
-    DraftRefinement res{n_in, false, false};
-    if (!on_ || max_k <= 0 || drafts == nullptr) return res;
     if (n_in < 0) n_in = 0;
-    if (n_in > max_k) n_in = max_k;
+    if (max_k < 0) max_k = 0;
+    DraftRefinement res{n_in, false, false};
+    if (!on_ || drafts == nullptr || (n_in == 0 && max_k == 0)) return res;
     auto check_ban_only = [&]() -> int {
         bool after = state_.after_header;
         int kept = 0;

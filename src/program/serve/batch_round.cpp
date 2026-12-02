@@ -98,9 +98,8 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     if (sl.guard != nullptr && sl.guard->on() && most >= 2) {
         const int n_in = T - 1;
         const int cap = (int) std::min<int64_t>((int64_t) (most - 1), std::max<int64_t>(0, sl.max_new - sl.produced - 1));
-        const int max_k = std::max(n_in, cap);
         const bool allow_extend = w.from_sfx || sp.greedy || sp.temperature <= 0.0f;
-        const auto gr = sl.guard->refine_drafts(w.win.data() + 1, n_in, max_k, s.copy_drafts(), allow_extend, false);
+        const auto gr = sl.guard->refine_drafts(w.win.data() + 1, n_in, cap, s.copy_drafts(), allow_extend, false);
         if (gr.pruned || gr.added) {
             T = w.T = gr.n + 1;
             w.from_grammar = true;
