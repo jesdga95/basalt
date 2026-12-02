@@ -17,7 +17,7 @@
 
 namespace basalt::kernels {
 
-constexpr int kDecMaxT = 32;   // rows a GDN window kernel takes (a dense decode window's)
+constexpr int kDecMaxT = 16;   // rows supported by the general and segmented GDN window kernels
 constexpr int kDecBatchRows = 256;   // rows a batched GDN call (gates, segmented recurrence) takes in all
 
 /// The activation on z in the closing gated RMS norm: y = rms_norm(o) * gamma * act(z).

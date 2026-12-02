@@ -810,9 +810,11 @@ public:
         if (most < 2) return;
         const int k = rt_.sfx->propose(most - 1, sbuf_.data());
         sfx_match = rt_.sfx->last_match();
-        const bool allow_override = sfx_match >= basalt::spec::SuffixDrafter::LONG_ORDER && (n_draft_ == 0 || conf_[0] < 0.85f);
+        const bool is_tree = n_draft_ > 0 && conf_[0] > 1.5f;
+        const bool allow_override = sfx_match >= basalt::spec::SuffixDrafter::LONG_ORDER && (is_tree || n_draft_ == 0 || conf_[0] < 0.85f);
         if (k <= 0 || (n_draft_ > 0 && sbuf_[0] != drafts_[0] && !allow_override)) return;
-        const basalt::spec::DraftPolicy::Pick pk = rt_.policy->choose_window(conf_.data(), n_draft_, k, sfx_match);
+        const basalt::spec::DraftPolicy::Pick pk = is_tree ? rt_.policy->choose(T, k, sfx_match)
+                                                        : rt_.policy->choose_window(conf_.data(), n_draft_, k, sfx_match);
         if (pk.lookup) {
             T = std::min(pk.t, most);
             from_sfx = true;
@@ -855,8 +857,10 @@ public:
         d.history_len = hist_n;
         req_sp.counter = draws_;
         tree_acc_ = -1;
-        if (T > 1 && !tail_only) d.tree_accepted = &tree_acc_;
+        if (T > 1 && !tail_only && own_drafts_ && ppl == nullptr) d.tree_accepted = &tree_acc_;
         const basalt::model::Result r = rt_.session().decode_window(d);
+        if (r.ok() && tree_acc_ >= 0)
+            for (int i = 1; i <= tree_acc_; ++i) window[(size_t) i] = outv[(size_t) i - 1];
         refused_ = r.status == basalt::model::Status::Refused;
         if (refused_) basalt::log::warn("basalt serve", "%s", r.message.c_str());
         if (!r.ok()) error_ = r.message;
@@ -910,7 +914,7 @@ public:
     bool draft_next(int T, int a, int e0, int, bool, bool, bool will_draft, After& after_launch) {
         n_draft_ = 0;
         hybrid_drafts_ = false;
-        if (!will_draft || max_window() < 2) return true;
+        if (!will_draft || max_window() < 2 || ppl != nullptr) return true;
         // Skip launching the GPU drafter when prompt lookup already has a long high-confidence exact match at the new tail.
         if (rt_.sfx && ppl == nullptr && a >= e0) {
             int pre_match = 0;

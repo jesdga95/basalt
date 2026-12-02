@@ -356,8 +356,6 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
     // ---- the recurrence: gdn_step_norm_multi_kernel's sums (or exact factorized tree recurrence)
     [[maybe_unused]] float wsum_t = 0.0f;   // lane t of warp 0: this rank's sum of squares of token t
     if (is_tree) {
-        float G[MAXT];
-        float delta_arr[MAXT];
         auto dot128 = [&](const float* x, const float* y) {
             float acc = 0.0f;
 #pragma unroll
@@ -378,9 +376,10 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
             rec_sync<SUB>();
             if (rg == 0) {
                 const int p = a.tree_parent[t];
-                const float gp = p >= 0 ? G[p] : 0.0f;
+                const float gp = p >= 0 ? sm.part[0][p][0] : 0.0f;
                 const float gt = gp + sm.g[t];
-                G[t] = gt;
+                // The L2 partials are dead here; each consumed value row becomes its update delta.
+                if (lane == 0) sm.part[0][t][0] = gt;
                 const float kv_base = sm.red_kv[0][lane] + sm.red_kv[1][lane] + sm.red_kv[2][lane] + sm.red_kv[3][lane];
                 const float o_base = sm.red_o[0][lane] + sm.red_o[1][lane] + sm.red_o[2][lane] + sm.red_o[3][lane];
                 float kv_col = __expf(gp) * kv_base;
@@ -388,11 +387,11 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
                 for (int u = p; u >= 0; u = a.tree_parent[u]) {
                     const float kk = dot128(sm.kn[u], sm.kn[t]);
                     const float kq = dot128(sm.kn[u], sm.qn[t]);
-                    kv_col = fmaf(__expf(gp - G[u]) * kk, delta_arr[u], kv_col);
-                    o_col = fmaf(__expf(gt - G[u]) * kq, delta_arr[u], o_col);
+                    kv_col = fmaf(__expf(gp - sm.part[0][u][0]) * kk, sm.v[u][lane], kv_col);
+                    o_col = fmaf(__expf(gt - sm.part[0][u][0]) * kq, sm.v[u][lane], o_col);
                 }
                 const float dt_val = (sm.v[t][lane] - __expf(sm.g[t]) * kv_col) * sm.b[t];
-                delta_arr[t] = dt_val;
+                sm.v[t][lane] = dt_val;
                 o_col = fmaf(dot128(sm.kn[t], sm.qn[t]), dt_val, o_col);
                 const float oc = o_col * rsqrtf((float) S);
                 if constexpr (SPLIT) {
@@ -403,6 +402,8 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
                     if (lane == t) wsum_t = sq_part;
                 }
             }
+            // All warps reuse red_kv/red_o for the next node; wait for warp zero's reads.
+            rec_sync<SUB>();
         }
     } else {
     for (int t = 0; t < T; ++t) {
@@ -639,7 +640,8 @@ template<int MAXT, int NJ> struct SegK { static constexpr auto f = rec_seg_kerne
 template<int MAXT, int NJ> struct SplitSegK { static constexpr auto f = rec_split_seg_kernel<MAXT, NJ>; };
 
 void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream) {
-    if (n_tok < 1 || n_tok > kDecMaxT || !dec_gdn_rec_supported(a.n_embd) || a.h_k <= 0 || a.h_v % a.h_k != 0 ||
+    const bool wide_dense = a.n_embd == 5120 && n_tok <= 32;
+    if (n_tok < 1 || (n_tok > kDecMaxT && !wide_dense) || !dec_gdn_rec_supported(a.n_embd) || a.h_k <= 0 || a.h_v % a.h_k != 0 ||
         mapped_heads(a) < 1) {
         basalt::log::error("basalt", "dec_gdn_rec: invalid arguments");
         std::exit(1);

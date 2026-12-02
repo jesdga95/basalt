@@ -1050,10 +1050,12 @@ __global__ void candidate_tree_kernel(const float* __restrict__ lp_rows, int str
                                       DraftTree* __restrict__ out, const float* __restrict__ u_scale,
                                       const float* __restrict__ c_scale) {
     extern __shared__ float ph[];   // [rank]
-    __shared__ float edge_s[32];
-    __shared__ float pool_score[32 * 20];
-    __shared__ int32_t pool_tok[32 * 20];
-    __shared__ uint8_t pool_active[32 * 20];
+    __shared__ float edge_s[64];
+    __shared__ float best_score[32];
+    __shared__ int best_index[32];
+    __shared__ float pool_score[32 * 64];
+    __shared__ int32_t pool_tok[32 * 64];
+    __shared__ uint8_t pool_active[32 * 64];
     __shared__ float node_score[32];
     __shared__ int32_t node_tok[32];
     __shared__ int32_t node_par[32];
@@ -1125,13 +1127,35 @@ __global__ void candidate_tree_kernel(const float* __restrict__ lp_rows, int str
     if (max_depth > 0 && n_nodes > 1) expand_node(0);
 
     for (int node = 1; node < n_nodes; ++node) {
+        float score = -INFINITY;
+        int index = -1;
+        for (int idx = r; idx < node * top; idx += blockDim.x) {
+            if (pool_active[idx] && pool_score[idx] > score) {
+                score = pool_score[idx];
+                index = idx;
+            }
+        }
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            const float other_score = __shfl_xor_sync(0xffffffffu, score, offset);
+            const int other_index = __shfl_xor_sync(0xffffffffu, index, offset);
+            if (other_index >= 0 && (other_score > score || (other_score == score && (index < 0 || other_index < index)))) {
+                score = other_score;
+                index = other_index;
+            }
+        }
+        if (lane == 0) {
+            best_score[warp] = score;
+            best_index[warp] = index;
+        }
+        __syncthreads();
         if (r == 0) {
             int best_idx = -1;
             float best_s = -INFINITY;
-            const int limit = node * top;
-            for (int idx = 0; idx < limit; ++idx) {
-                if (pool_active[idx] && pool_score[idx] > best_s) {
-                    best_s = pool_score[idx];
+            for (int w = 0; w < warps; ++w) {
+                const int idx = best_index[w];
+                if (idx >= 0 && (best_score[w] > best_s || (best_score[w] == best_s && (best_idx < 0 || idx < best_idx)))) {
+                    best_s = best_score[w];
                     best_idx = idx;
                 }
             }
@@ -1172,7 +1196,7 @@ __global__ void candidate_tree_kernel(const float* __restrict__ lp_rows, int str
 void candidate_tree(const float* lp_rows, int stride, int top, const float* h, const uint16_t* pred, const uint16_t* succ,
                     int rank, const int32_t* anchor, int max_depth, int n_nodes, DraftTree* out, void* stream,
                     const float* u_scale, const float* c_scale) {
-    if (n_nodes <= 0 || n_nodes > 32 || top <= 0 || top > 20 || rank <= 0 || rank % 32 || rank > 1024) {
+    if (n_nodes <= 0 || n_nodes > 32 || top <= 0 || top > 64 || rank <= 0 || rank % 32 || rank > 1024) {
         basalt::log::error("basalt", "candidate_tree: invalid n_nodes=%d top=%d rank=%d", n_nodes, top, rank);
         std::exit(1);
     }

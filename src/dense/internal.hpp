@@ -297,9 +297,10 @@ struct SessionState {
     float* dconf = nullptr;
     int32_t* dq_ids = nullptr;
     float* dq_p = nullptr;
-    kernels::DraftTree* dtree = nullptr;   // UBTree draft proposal (node 0 = anchor, up to 16 nodes)
+    kernels::DraftTree* dtree = nullptr;   // UBTree draft proposal (node 0 = anchor, up to kWindow nodes)
     // how the block drafter picks (temperature 0: its best candidates; above, drawn), set by the request's sampling
     float dtemp = 0.0f;
+    bool dgreedy = true;   // sampled requests verify a causal chain so draws stay indexed by token position
     uint64_t dseed = 0;
     // the layer split: the second card's state of this conversation (its layers' cells and recurrent state; null: none),
     // and the device a second card's state lives on

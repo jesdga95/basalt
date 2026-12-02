@@ -56,7 +56,7 @@ bool block_meta(const GgufFile& gg, dense::BlockDrafter& d, int H, int n_layers,
     const bool conv_ok = (ck == 0 && d.conv_group == 0) || (ck == 2 && d.conv_group > 0 && H % d.conv_group == 0);
     if (d.block < 2 || d.block > 16 || !targets_ok || !conv_ok || n_blocks <= 0 ||
         d.n_kv <= 0 || d.n_head <= 0 || d.n_head % d.n_kv != 0 || d.n_head / d.n_kv > 8 ||
-        (d.head_dim != 128 && d.head_dim != 256) || d.top_k <= 0 || d.top_k > 20 || d.rank <= 0 ||
+        (d.head_dim != 128 && d.head_dim != 256) || d.top_k <= 0 || d.top_k > 64 || d.rank <= 0 ||
         d.window <= 0) {
         err = "qwen35: the pack's block drafter has a shape the engine does not run";
         return false;
@@ -197,6 +197,10 @@ private:
         desc_ = describe_meta(gg);
         dense::Geometry g = geometry(gg, err);
         if (!err.empty()) return false;
+        if (req.spec > 16 && g.n_embd != 5120) {
+            err = "qwen35: verification windows past 16 rows require embedding width 5120";
+            return false;
+        }
         // the rope scaling of the run (rope_flags.hpp): the model's own base and trained context, the pack's keys, the flags
         g.rope.scaling.freq_base = g.rope.theta;
         g.rope.scaling.orig_ctx = (double) (g.context_length > 0 ? g.context_length : 262144);
@@ -232,6 +236,7 @@ private:
         if (moe_ && !plan_experts(path, g, want_mtp, err)) return false;
         dense::BlockDrafter bd_meta;
         if (want_block && !block_meta(gg, bd_meta, g.n_embd, g.n_layers, err)) return false;
+        if (want_block) bd_meta.window = (int) std::min<int64_t>(bd_meta.window, req.max_context);
         if (req.gpus.cards.size() > 1 && !plan_cards(gg, g, o, bd_meta, req, err)) return false;
         plan_file_ = plan_.file(path);
         stage_file_ = stage_plan_.file(path);
@@ -333,6 +338,7 @@ private:
             dev_bytes_ = before;
         }
         if (want_block && !block_drafter(gg, w.dflash, H, g.n_layers, err)) return false;
+        if (want_block) w.dflash.window = (int) std::min<int64_t>(w.dflash.window, req.max_context);
         if (want_mtp) {   // the pack's drafter layer, for --spec
             dense::Mtp& d = w.mtp;
             dense::Layer& L = d.layer;
@@ -858,6 +864,7 @@ public:
     // with the KV pool the slots are state slots, as many as kMaxRunning, their windows packed into batch windows of
     // kBatch rows
     int max_slots() const override { return kMaxRunning; }
+    int quality_window() const override { return 0; }
     // the slots cost their recurrent state alone while every cell backs from the KV pool (not with --kv-resident, nor on a
     // layer split, whose later layers' cells sit on the cards that hold them)
     int pool_slots(const program::CommonOptions& o) const override {
@@ -877,6 +884,7 @@ public:
         else if (a == "--kv-resident") o.kv_resident = std::atoll(args.next("--kv-resident"));
         else if (a == "--suffix-draft") o.suffix_draft = std::max(0, std::atoi(args.next("--suffix-draft")));
         else if (a == "--draft-log") basalt::core::diagnostics().draft_log = args.next("--draft-log");
+        else if (a == "--diag-tree-verify") basalt::core::diagnostics().exp["dense-tree-check"] = 1.0;
         else return false;
         return true;
     }
@@ -902,8 +910,17 @@ public:
                                (long long) o.kv_resident);
             return 2;
         }
-        if (o.spec_given && (o.spec < 0 || o.spec > 16)) {
-            basalt::log::error("basalt qwen35", "--spec %d: 0 (off) to 16", o.spec);
+        int spec_limit = 16;
+        if (o.spec_given && o.spec > 16 && !moe_) {
+            core::ModelFile file;
+            std::string err;
+            if (file.open(o.model, err) && file.load_meta(err)) {
+                const core::Json* tensors = file.meta().get("tensors");
+                if (tensors && tensors->get("dflash.selector.unary_scale")) spec_limit = 32;
+            }
+        }
+        if (o.spec_given && (o.spec < 0 || o.spec > spec_limit)) {
+            basalt::log::error("basalt qwen35", "--spec %d: 0 (off) to %d", o.spec, spec_limit);
             return 2;
         }
         if (!o.spec_given) o.spec = has_drafter(o.model) ? default_spec() : 0;

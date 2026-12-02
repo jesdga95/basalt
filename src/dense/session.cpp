@@ -3,6 +3,7 @@
 #include "internal.hpp"
 
 #include "basalt/core/conversation_cache.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/sampler.hpp"
@@ -248,6 +249,7 @@ class Session final : public model::BatchSession {
 public:
     explicit Session(Model& m) : m_(m), g_(m.g) {}
     ~Session() override {
+        if (shape_windows_) basalt::log::info("basalt dense tree", "windows %lld, nodes %lld, branches %lld", shape_windows_, shape_nodes_, shape_branches_);
         st_.peer.reset();
         free_state(st_);
         if (done_) cudaEventDestroy(done_);
@@ -269,7 +271,6 @@ public:
     }
 
     int max_window() const override {
-        if (block_ && m_.w.dflash.sel_u_scale != nullptr && m_.o.spec >= 2) return kWindow;
         return block_ || drafter_ ? std::clamp(m_.o.spec, 1, kWindow) : 1;
     }
 
@@ -278,7 +279,10 @@ public:
 
     // The block drafter's width for n drafts: its own block, or wider (up to the window) right after a window that kept
     // most of a block, so a run of accepted drafts can grow past the block; the policy reads each draft's confidence.
-    int block_width(int n) const { return wide_ ? std::clamp(n + 1, m_.w.dflash.block, kWindow) : m_.w.dflash.block; }
+    int block_width(int n) const {
+        if (m_.w.dflash.sel_u_scale) return m_.w.dflash.block;
+        return wide_ ? std::clamp(n + 1, m_.w.dflash.block, kWindow) : m_.w.dflash.block;
+    }
 
     // The drafter's chain after `anchor` (the token at `pos`): step 0 pairs main's last normed row (cell pos - 1) with
     // the anchor, each later step its own output with the draft before it; all on the stream, read by draft_end.
@@ -498,7 +502,7 @@ public:
 
     Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed&) override {
         if (block_) {
-            if (m_.w.dflash.sel_u_scale != nullptr && st_.dtree != nullptr) {
+            if (m_.w.dflash.sel_u_scale != nullptr && st_.dtree != nullptr && st_.dgreedy) {
                 if (n_draft_ <= 0) {
                     n = 0;
                     has_tree_ = false;
@@ -507,6 +511,29 @@ public:
                 if (cudaMemcpyAsync(&h_dtree_, st_.dtree, sizeof(kernels::DraftTree), cudaMemcpyDeviceToHost, st_.stream) != cudaSuccess ||
                     cudaStreamSynchronize(st_.stream) != cudaSuccess)
                     return fail(m_.o.arch + ": the UBTree drafter failed");
+                if (h_dtree_.n_nodes < 2 || h_dtree_.n_nodes > kWindow)
+                    return fail(m_.o.arch + ": invalid UBTree node count");
+                if (h_dtree_.parent[0] != -1 || h_dtree_.depth[0] != 0)
+                    return fail(m_.o.arch + ": invalid UBTree root");
+                int leaf = 0;
+                for (int t = 0; t < h_dtree_.n_nodes; ++t) {
+                    const int pnode = h_dtree_.parent[t];
+                    if (t > 0 && (pnode < 0 || pnode >= t || h_dtree_.depth[t] != h_dtree_.depth[pnode] + 1))
+                        return fail(m_.o.arch + ": invalid UBTree ancestry");
+                    if (h_dtree_.depth[t] > h_dtree_.depth[leaf]) leaf = t;
+                }
+                const int length = std::clamp(h_dtree_.depth[leaf] + 1, 1, kWindow);
+                // Sparse alternatives do not pay for a tree pass when almost the whole proposal is one causal path.
+                if (length < h_dtree_.n_nodes && length * 8 >= h_dtree_.n_nodes * 7) {
+                    int32_t path[kWindow];
+                    for (int t = length - 1, u = leaf; t >= 0; --t, u = h_dtree_.parent[u]) path[t] = h_dtree_.tokens[u];
+                    h_dtree_.n_nodes = length;
+                    for (int t = 0; t < length; ++t) {
+                        h_dtree_.tokens[t] = path[t];
+                        h_dtree_.parent[t] = t - 1;
+                        h_dtree_.depth[t] = t;
+                    }
+                }
                 n = std::min(h_dtree_.n_nodes - 1, max_n);
                 for (int i = 0; i < n; ++i) {
                     ids[i] = h_dtree_.tokens[i + 1];
@@ -515,6 +542,7 @@ public:
                 has_tree_ = (n > 0);
                 return {};
             }
+            has_tree_ = false;
             n = std::min(n_draft_, max_n);
             if (n <= 0) {
                 n = 0;
@@ -553,6 +581,14 @@ public:
         if (Result s = settle(r.pos); !s.ok()) return s;
         const int T = r.n_tokens;
         const bool use_tree = has_tree_ && r.tree_accepted != nullptr && T >= 2 && T <= h_dtree_.n_nodes && r.tokens[0] == h_dtree_.tokens[0];
+        bool branch_tree = false;
+        if (use_tree)
+            for (int t = 1; t < T; ++t) branch_tree = branch_tree || h_dtree_.parent[t] != t - 1;
+        if (use_tree && !core::diagnostics().draft_log.empty()) {
+            ++shape_windows_;
+            shape_nodes_ += T;
+            for (int t = 1; t < T; ++t) shape_branches_ += h_dtree_.parent[t] != t - 1;
+        }
         has_tree_ = false;
         int32_t pos3[kWindow * 3];
         for (int t = 0; t < T; ++t) {
@@ -561,12 +597,41 @@ public:
         }
         std::string err;
         model::DecodeRequest r_draw = r;
-        if (use_tree) r_draw.drawn_drafts = false;
+        std::vector<int32_t> tree_history;
+        if (use_tree) {
+            r_draw.drawn_drafts = false;
+            if (r.history && r.history_len > 0) {
+                const int h = r.history_len;
+                tree_history.resize((size_t) T * h);
+                std::copy_n(r.history, h, tree_history.data());
+                for (int t = 1; t < T; ++t) {
+                    const int32_t* parent = tree_history.data() + (size_t) h_dtree_.parent[t] * h;
+                    int32_t* row = tree_history.data() + (size_t) t * h;
+                    std::copy_n(parent + 1, h - 1, row);
+                    row[h - 1] = h_dtree_.tokens[t];
+                }
+                r_draw.history = tree_history.data();
+            }
+        }
         if (!prepare_draw(r_draw, err)) return fail(err);
         if (drafter_) cudaMemcpyAsync(st_.win_tok, r.tokens, (size_t) T * sizeof(int32_t), cudaMemcpyHostToDevice, st_.stream);
-        if (!forward_window(m_, st_, r.tokens, T, r.pos, pos3, err, use_tree ? st_.dtree : nullptr)) return fail(err);
+        const bool check_tree = !use_tree && st_.dtree && T > 1 && core::exp_flag("dense-tree-check") > 0;
+        kernels::DraftTree chain{};
+        if (check_tree) {
+            chain.n_nodes = T;
+            for (int t = 0; t < T; ++t) {
+                chain.tokens[t] = r.tokens[t];
+                chain.parent[t] = t - 1;
+                chain.depth[t] = t;
+                chain.mask[t] = t == 31 ? ~0u : (1u << (t + 1)) - 1;
+            }
+            if (cudaMemcpyAsync(st_.dtree, &chain, sizeof(chain), cudaMemcpyHostToDevice, st_.stream) != cudaSuccess)
+                return fail(m_.o.arch + ": copying the diagnostic tree failed");
+        }
+        // A tree whose every node extends its predecessor is the ordinary causal window.
+        if (!forward_window(m_, st_, r.tokens, T, r.pos, pos3, err, branch_tree || check_tree ? st_.dtree : nullptr)) return fail(err);
         draw(T);
-        if (r.logits) cudaMemcpyAsync(r.logits, st_.logits + (size_t) (T - 1) * g_.n_vocab, (size_t) g_.n_vocab * 4,
+        if (r.logits && !use_tree) cudaMemcpyAsync(r.logits, st_.logits + (size_t) (T - 1) * g_.n_vocab, (size_t) g_.n_vocab * 4,
                                       cudaMemcpyDeviceToHost, st_.stream);
         cudaMemcpyAsync(h_picks_, st_.picks, (size_t) T * sizeof(int32_t), cudaMemcpyDeviceToHost, st_.stream);
         if (cudaStreamSynchronize(st_.stream) != cudaSuccess) return fail(m_.o.arch + ": " + cudaGetErrorString(cudaGetLastError()));
@@ -636,6 +701,11 @@ public:
             }
             pend_pos_ = r.pos;
             pend_T_ = L;
+            for (int k = 0; k < L; ++k) output_row_[k] = path[k];
+            if (r.logits && (cudaMemcpyAsync(r.logits, st_.logits + (size_t) path[L - 1] * g_.n_vocab,
+                                              (size_t) g_.n_vocab * sizeof(float), cudaMemcpyDeviceToHost, st_.stream) != cudaSuccess ||
+                             cudaStreamSynchronize(st_.stream) != cudaSuccess))
+                return fail(m_.o.arch + ": the accepted tree logits copy failed");
             *r.tree_accepted = L - 1;
             if (r.row_tokens) std::copy(out_tok, out_tok + L, r.row_tokens);
             if (r.next_token) *r.next_token = out_tok[L - 1];
@@ -662,6 +732,7 @@ protected:
     // session's stream, each session draws from its own logits
 
     const char* batch_name() const override { return m_.o.arch.c_str(); }
+    bool batch_ready() const override { return !has_tree_ && max_window() <= kernels::kDecMaxT; }
     int64_t batch_context() const override { return m_.o.max_context; }
     model::BatchShared& batch_shared() override { return m_.batch; }
     cudaStream_t batch_stream() const override { return st_.stream; }
@@ -1111,6 +1182,7 @@ public:
 
     Result resample_row(int row, const float* bias, int32_t& token) override {
         if (row < 0 || row >= kWindow) return fail("resample_row: row out of range");
+        row = output_row_[row];
         std::string e;
         if (!device_bias(d_mask_, bias, e)) return fail(e);
         kernels::SamplerParams sp = sampling_;
@@ -1135,7 +1207,15 @@ public:
         int32_t* d_picks = reinterpret_cast<int32_t*>(d_out + (size_t) kWindow * kernels::kLogprobStride);
         if (cudaMemcpyAsync(d_picks, picks, (size_t) n * sizeof(int32_t), cudaMemcpyHostToDevice, st_.stream) != cudaSuccess)
             return fail("row_logprobs: the picks copy failed");
-        kernels::row_logprobs(st_.logits + (size_t) row0 * g_.n_vocab, n, g_.n_vocab, d_picks, top, d_out, lp_buf_, st_.stream);
+        bool contiguous = true;
+        for (int i = 1; i < n; ++i) contiguous = contiguous && output_row_[row0 + i] == output_row_[row0] + i;
+        if (contiguous) {
+            kernels::row_logprobs(st_.logits + (size_t) output_row_[row0] * g_.n_vocab, n, g_.n_vocab, d_picks, top, d_out, lp_buf_, st_.stream);
+        } else {
+            for (int i = 0; i < n; ++i)
+                kernels::row_logprobs(st_.logits + (size_t) output_row_[row0 + i] * g_.n_vocab, 1, g_.n_vocab,
+                                      d_picks + i, top, d_out + (size_t) i * kernels::kLogprobStride, lp_buf_, st_.stream);
+        }
         if (cudaMemcpyAsync(out, d_out, (size_t) n * kernels::kLogprobStride * sizeof(float), cudaMemcpyDeviceToHost,
                             st_.stream) != cudaSuccess || cudaStreamSynchronize(st_.stream) != cudaSuccess)
             return fail("row_logprobs: the kernel failed");
@@ -1145,7 +1225,7 @@ public:
     Result copy_logits(int row, float* out) override {
         if (row < 0 || row >= kWindow) return fail("copy_logits: row out of range");
         cudaStreamSynchronize(st_.stream);
-        if (basalt::core::device_copy(out, st_.logits + (size_t) row * g_.n_vocab, (size_t) g_.n_vocab * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess)
+        if (basalt::core::device_copy(out, st_.logits + (size_t) output_row_[row] * g_.n_vocab, (size_t) g_.n_vocab * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess)
             return fail("the logits copy failed");
         return {};
     }
@@ -1315,6 +1395,7 @@ private:
 
     // How the window's picks are drawn: the shared sampler (greedy when the request does not sample).
     bool prepare_draw(const model::DecodeRequest& r, std::string& err) {
+        for (int t = 0; t < kWindow; ++t) output_row_[t] = t;
         history_len_ = 0;
         sampling_ = kernels::SamplerParams{};
         sampling_.greedy = true;
@@ -1322,6 +1403,7 @@ private:
         sampling_.logit_bias = bias_on_ ? d_bias_ : nullptr;
         history_len_ = r.history != nullptr ? r.history_len : 0;
         const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
+        st_.dgreedy = !sampled;
         const bool narrow = kernels::sampler_list_len(sampling_.top_k, g_.n_vocab) <= kernels::kSamplerNarrowMax;
         if (sampled && !narrow && !kernels::sampler_wide_reserve(g_.n_vocab, st_.stream)) {
             err = "out of device memory for the sampler";
@@ -1386,6 +1468,8 @@ private:
     int n_draft_ = 0;
     kernels::DraftTree h_dtree_{};
     bool has_tree_ = false;
+    long long shape_windows_ = 0, shape_nodes_ = 0, shape_branches_ = 0;
+    int output_row_[kWindow]{};
     cudaEvent_t done_ = nullptr;   // a batched drafter pass, for the other sessions' streams
     bool commit_pending_ = false;  // the GDN commit runs on st_.side, not yet joined to st_.stream
     bool wide_ = false;            // the last settled window kept most of a block (block - 2 rows or more)

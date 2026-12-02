@@ -141,7 +141,7 @@ struct DraftTree {
     int32_t n_nodes;      // total nodes in [1, 32]
 };
 
-/// Build a best-first `n_nodes`-node UBTree (<= 32) from `max_depth` candidate rows (top <= 20) and depth scales.
+/// Build a best-first `n_nodes`-node UBTree (<= 32) from `max_depth` candidate rows (top <= 64) and depth scales.
 void candidate_tree(const float* lp_rows, int stride, int top, const float* h, const uint16_t* pred, const uint16_t* succ,
                     int rank, const int32_t* anchor, int max_depth, int n_nodes, DraftTree* out, void* stream,
                     const float* u_scale = nullptr, const float* c_scale = nullptr);
