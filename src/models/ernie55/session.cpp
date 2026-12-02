@@ -1967,19 +1967,22 @@ private:
             want = std::min(want, kMaxPromptChunk);
             // Cap `want` to what fits in free VRAM plus this card's lendable tier slots so a wide prompt on a tight
             // card stays in partial lend at the largest width that fits instead of falling through to lend_all().
+            const uint64_t cap_share_room =
+                (split_ && !same_dev_ && total >= kMinSplitShareTokens) ? kSplitShareRoom : 0;
             size_t free_b = 0, total_b = 0;
             if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
                 const uint64_t floor_b = tier ? tier->free_floor() : 0;
                 uint64_t room = (uint64_t) free_b > floor_b ? (uint64_t) free_b - floor_b : 0;
+                const int cur_dev = m_.card_device(card_);
                 if (tier)
                     for (const core::ExpertTier::CardSlots& cs : tier->slots_by_card())
-                        if (cs.device == m_.device()) room += cs.bytes;
+                        if (cs.device == cur_dev) room += cs.bytes;
                 while (want > kMaxDecodeWindow * 2) {
                     PromptBufs probe;
                     uint64_t need = 0;
                     std::string pe;
                     make_prompt_bufs(probe, want, pe, &need);
-                    if (need + kMmqHeadroom <= room) break;
+                    if (need + kMmqHeadroom + cap_share_room <= room) break;
                     want /= 2;
                 }
             }
