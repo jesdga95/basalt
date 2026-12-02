@@ -1448,6 +1448,24 @@ public:
         return line;
     }
 
+    // The RAM experts want the card back (InklingModel::copy_room_wanted), this slot's caches grown to `positions` first.
+    uint64_t kv_room_wanted(int64_t positions) override {
+        if (!m_.flags().kv_pool) return 0;   // the caches are held whole: an idle one frees nothing
+        const int64_t target = std::min<int64_t>(m_.context(), (positions + kv_step() - 1) / kv_step() * kv_step());
+        return m_.copy_room_wanted(m_.held_free(m_.elastic_keep()) + (target > backed_ ? grow_bytes(target, positions) : 0));
+    }
+    // Caches gave room back (idle conversations left VRAM, a request's start trimmed its cells): the copies come back while
+    // the card has room.
+    void kv_room_take() override {
+        const std::lock_guard<std::recursive_mutex> place(m_.placement_mu());   // between windows
+        const uint64_t keep = m_.held_free(m_.elastic_keep());
+        if (m_.wedged() || m_.room() <= keep || m_.copy_room_wanted(keep) == 0 || !feed_heat()) return;
+        const int64_t before = m_.card_copies();
+        m_.promote(keep);
+        m_.note_shortage("caches gave room back");
+        m_.log_copy_change("caches gave room back", before);
+    }
+
     // ---- the console's experts: a lookup is a hit when its expert is on a GPU (the main card or the peer). With every expert
     // resident that is each window's rows times the experts a row takes at each of its visits; with a spill the card's running
     // counts say which experts the lookups went to, and those whose experts are in RAM are no hits

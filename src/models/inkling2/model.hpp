@@ -128,6 +128,10 @@ public:
     /// blob table entries point at the copies. A map the card refuses reads the card again, and copies go back, the lowest
     /// ranked first, until `keep_free` is free. Bytes copied.
     uint64_t promote(uint64_t keep_free);
+    /// The bytes beyond the counted room that every RAM expert needs to be on the card with `keep_free` still free (a
+    /// grow's bytes in it: what the grow would send back); 0 when that fits or none may come back (a lend, a retired
+    /// range, a wedge).
+    uint64_t copy_room_wanted(uint64_t keep_free) const;
     /// One warning when the last promote found less free memory than counted: placement then follows a fresh reading of
     /// the card, not the requests alone.
     void note_shortage(const std::string& where);

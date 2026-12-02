@@ -1184,6 +1184,16 @@ uint64_t InklingModel::promote(uint64_t keep_free) {
     return promote_pairs(by_score_desc(heat_, copy_candidates()), keep_free + late_room());
 }
 
+uint64_t InklingModel::copy_room_wanted(uint64_t keep_free) const {
+    if (!copies() || lent_ || copies_retired_ || wedged()) return 0;
+    uint64_t need = keep_free + late_room();
+    if (const std::vector<size_t> missing = copy_candidates(); !missing.empty()) {
+        need += copy_lay_.gran;   // the last granule's rounding
+        for (const size_t pair : missing) need += copy_stride(pair);
+    }
+    return need > room() ? need - room() : 0;
+}
+
 uint64_t InklingModel::promote_pairs(const std::vector<size_t>& pairs, uint64_t keep_free) {
     if (copies_retired_ || wedged() || pairs.empty()) return 0;
     if (!copy_range()) {   // no address range for the copies (with virtual memory management): placement leaves its rule
