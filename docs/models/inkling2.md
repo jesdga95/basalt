@@ -241,8 +241,9 @@ checkerboard (8 x 8 squares of 204 and 153), as the model saw in training; the m
   The server also reads the forms the model drifts into: a call whose header has no name, or has no header at all (the name
   is in its JSON), a call written after a block it left open or cut off before its end, and a call written as XML
   (`<invoke name="..."><parameter name="...">...</parameter></invoke>`, bare or inside `<tool_call><function_calls>`, with
-  or without `string="true"`) when it names one of the request's tools. Tags quoted in code, or naming no tool of the
-  request, stay text. A call cut off by `max_tokens` is not a call (the finish is `length`), but the arguments it streamed
+  or without `string="true"`, or the same parameters under `<functions.name>`) or as a JSON object holding the name and
+  the arguments (`{"name": "...", "arguments" | "args": {...}}`, bare or inside `<tool_call>`) when it names one of the
+  request's tools. Tags quoted in code, or naming no tool of the request, stay text. A call cut off by `max_tokens` is not a call (the finish is `length`), but the arguments it streamed
   are closed into valid JSON.
 
 ## Limits
