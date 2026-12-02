@@ -144,7 +144,8 @@ class Exl3Test(unittest.TestCase):
             i = np.arange(2 + 20 * k)
             row = (((i * 37 + 11) & 0xFF) ^ (((i * i) >> 3) & 0xFF)).astype(np.uint8)
             v = X.ngram_rows(row.view("<u2")[None])[0]
-            s = int((np.arange(1, X.NGRAM_DIM + 1, dtype=np.uint64) * v.view(np.uint32)).sum() & 0xFFFFFFFF)
+            weights = np.arange(1, X.NGRAM_DIM + 1, dtype=np.uint64) * v.view(np.uint32).astype(np.uint64)
+            s = int(weights.sum()) & 0xFFFFFFFF
             self.assertEqual(s, want[k - 1], f"K {k}: {s:#010x}")
 
 
