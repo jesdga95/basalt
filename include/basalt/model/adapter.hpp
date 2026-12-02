@@ -464,6 +464,14 @@ public:
         (void) o;
         return 0;
     }
+    /// Whether a start with these flags may read a prompt on a worker thread beside other slots' windows (its sessions'
+    /// prefill_window_rows above 0 and prefill_beside_rows within it). Batched serving then loads every kernel at start
+    /// (a lazy load on that thread can wait on a window kernel that waits on the load); a model that reads between
+    /// windows or alone keeps lazy loading, so its start loads what one slot's start loads.
+    virtual bool reads_beside(const program::CommonOptions& o) const {
+        (void) o;
+        return true;
+    }
     /// What the model runs with several cards: the most cards each mode takes, 0 for a mode it does not run.
     virtual program::GpuModes gpu_modes() const = 0;
     virtual TokenNames token_names() const = 0;

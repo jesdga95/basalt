@@ -852,6 +852,8 @@ public:
         const bool split = b != std::string::npos && o.gpu_mode.compare(b, e - b + 1, "split") == 0;   // (--gpu-mode, as given)
         return o.kv_pool && o.kv_resident == 0 && !split ? kMaxRunning : 1;
     }
+    // with a second card (a peer's prompt split or a layer split) a prompt reads alone (dense prefill_window_rows)
+    bool reads_beside(const program::CommonOptions& o) const override { return o.gpu_mode.find_first_not_of(" \t") == std::string::npos; }
     program::GpuModes gpu_modes() const override { return {2, 8, 0}; }   // peer: one prompt stage; split: up to 8 cards
 
     bool parse_flag(const std::string& a, model::FlagArgs& args, program::CommonOptions& o, int& code) const override {

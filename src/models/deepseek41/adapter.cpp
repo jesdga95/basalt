@@ -76,6 +76,8 @@ public:
     int max_slots() const override { return kMaxT; }   // one row each of a window
     // the compressed caches always back from each card's pool (--kv-pool off is refused at the flags)
     int pool_slots(const program::CommonOptions&) const override { return kMaxT; }
+    // a prompt reads on the serving thread with the windows between its chunks (Session::prefill_beside_rows)
+    bool reads_beside(const program::CommonOptions&) const override { return false; }
     program::GpuModes gpu_modes() const override { return {kMaxSecondCards + 1, 2, 0, true}; }   // peer/split; peer_ada: prefill_ffn.cu builds for sm_89
 
     const char* model_name(const core::Json&) const override { return "DeepSeek-V4.1-Flash"; }

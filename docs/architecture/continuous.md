@@ -22,7 +22,9 @@ one. It builds on [batched decoding](batching.md): the rounds, the driver and th
   them (vLLM's `max_num_seqs`), on one card or several alike, while the pool still holds one conversation of the whole context:
   single-stream context never shrinks for slots. Requests past the slots, or past the pool, queue. A slot's own memory comes
   from the pool when it first holds a position, never at start, so a start's placement (the expert tiers, the RAM floor) is the
-  one-slot placement.
+  one-slot placement. Several slots of a model that reads beside windows load every kernel at start (a lazy load on the
+  read's thread can wait on a window kernel); a model that reads between windows or alone says so (`ModelAdapter::reads_beside`)
+  and keeps lazy loading.
 - **Admission by pages.** A request is admitted when the pool backs its whole prompt and first window (`admit_room`, vLLM's
   full-prompt check); otherwise it waits (`BWAIT`). The server's lines are first come, first served (vLLM's FCFS): once a
   request waits for room only the oldest asks again, and no request passes an older one for a slot. Idle conversations
