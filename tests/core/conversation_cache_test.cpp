@@ -505,7 +505,39 @@ int main() {
               spilled[1].live.ids == std::vector<int32_t>{13, 14, 15},
               "put_slot(keep=0) with spill evicts existing slots and spills incoming image");
     }
-    std::printf("conversation_cache_test: %d checks passed\n", checks);
+    {
+        // With spilling ON, an evicted park only moves into the in-memory spill queue:
+        // unless the shed hands it to the tier below, the RAM the caller is short of never
+        // comes back and the loop can empty the park tier while freeing nothing (#1131).
+        const size_t one = 1u << 20;
+        ConversationCache cache(one * 8, 4);
+        cache.set_spill(true);
+        auto padded = [](std::initializer_list<int32_t> ids) {
+            SavedConversation s;
+            s.live.ids = ids;
+            s.live.state_a.resize(one, 3);
+            s.cvec = true;
+            return s;
+        };
+        check(cache.put(padded({1, 2, 3})), "spill-shed: park A");
+        check(cache.put(padded({4, 5, 6})), "spill-shed: park B");
+        check(cache.put(padded({7, 8, 9})), "spill-shed: park C");
+        size_t calls = 0, drains = 0, handed = 0;
+        const size_t shed = cache.evict_until_fits(
+            [&] { ++calls; return calls >= 3; },
+            [&] {
+                ++drains;
+                for (const auto& sc : cache.take_spilled()) {
+                    ++handed;
+                    check(!sc.live.ids.empty(), "spill-shed: a handed park still names its conversation");
+                }
+            });
+        check(shed == 2, "spill-shed: two oldest parks shed before the caller passes");
+        check(drains == 2, "spill-shed: the tier below is asked once per shed park");
+        check(handed == 2, "spill-shed: both shed parks reached the tier below");
+        check(cache.take_spilled().empty(), "spill-shed: nothing stays queued in RAM");
+        check(cache.size() == 1, "spill-shed: the newest park survives the shed");
+    }
     {
         // RAM-pressure shedding: the container has budget room, the caller's
         // physical check does not pass until two parks are gone.
@@ -530,4 +562,6 @@ int main() {
         check(cache.slot_size() == slot_pinned, "RAM-shed: idle-slot parks are never shed here");
         check(cache.size() == 2, "RAM-shed: newest park and the slot survive");
     }
+    std::printf("conversation_cache_test: %d checks passed\n", checks);
 }
+

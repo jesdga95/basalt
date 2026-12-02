@@ -495,11 +495,19 @@ public:
     /// make_room evicts this way for the CONTAINER budget; without this loop
     /// the RAM gate refuses every new session while every old park stays.
     template <class Fits>
-    size_t evict_until_fits(Fits fits) {
+    size_t evict_until_fits(Fits fits) { return evict_until_fits(fits, [] {}); }
+
+    /// With spilling on, evict_oldest only MOVES the park into spilled_ (which otherwise
+    /// waits for the RAM guard to drain it), so the RAM this gate is short of comes back
+    /// only once drain() hands those parks to the tier below; without that the loop can
+    /// empty the park tier and free nothing.
+    template <class Fits, class Drain>
+    size_t evict_until_fits(Fits fits, Drain drain) {
         size_t n = 0;
         while (!fits()) {
             if (!evict_oldest(false)) break;
             ++n;
+            if (spill_) drain();
         }
         return n;
     }
