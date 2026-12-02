@@ -34,6 +34,7 @@ constexpr int kStreams = 4;
 
 struct LayerWeights {
     uint8_t* proj = nullptr;                 ///< Q8_0 planes [kProj][n_embd] codes then fp16 scales (wgemm::q8_planes)
+    uint16_t* proj_bf16 = nullptr;           ///< BF16 [kProj][n_embd], a pack converted with --trunk bf16 (decode)
     uint8_t* out = nullptr;                  ///< Q8_0 planes [n_embd][3072] codes then fp16 scales (wgemm::q8_planes)
     uint16_t* proj_q_sc_t = nullptr;         ///< coalesced [n_embd/32][ld(kProjQ)] fp16 scales for prefill::q8
     uint16_t* proj_k_sc_t = nullptr;         ///< coalesced [n_embd/32][ld(kProjKV)] fp16 scales for prefill::q8
@@ -250,6 +251,8 @@ public:
     bool give_room(uint64_t bytes) noexcept;
 
 private:
+    /// true when the pack carries the fused projections in BF16 (converter --trunk bf16)
+    bool pack_trunk_bf16() const;
     float* small(const std::string& name, uint64_t floats, core::LoadPlan& reads, int file, std::string& err,
                  float* dst = nullptr);
     uint16_t* small_bf16(const std::string& name, uint64_t values, core::LoadPlan& reads, int file, std::string& err,
@@ -286,6 +289,7 @@ private:
     int device_ = 0, fd_ = -1;
     int ldev_ = 0;                           ///< the card the weights being planned load to
     bool fp8_ = false, int8_ = false, nvfp4_ = false;
+    bool trunk_bf16_ = false;                ///< the pack's fused projections are BF16 (converter --trunk bf16)
     int64_t ctx_ = kDefaultContext;
     core::SharedKvPool kv_pool_[2];
     std::recursive_mutex placement_mu_;

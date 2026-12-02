@@ -13,7 +13,7 @@
     python3 tools/convert/convert.py --sections-from DEEPSEEK.basalt --checkpoint DIR --out MODEL.basalt [--stream-shards] \\
         [--name NAME] [--workers N] [--force]
     python3 tools/convert/convert.py --checkpoint QWEN35_DIR --out MODEL.basalt [--drafter DFLASH2_DIR] [--head nvfp4] [--name NAME] [--workers N] [--force]
-    python3 tools/convert/convert.py --checkpoint INKLING2_DIR --out MODEL.basalt [--dflash2 DFLASH2_DIR] [--name NAME] [--workers N] [--force]
+    python3 tools/convert/convert.py --checkpoint INKLING2_DIR --out MODEL.basalt [--dflash2 DFLASH2_DIR] [--trunk bf16] [--name NAME] [--workers N] [--force]
     python3 tools/convert/convert.py --checkpoint ERNIE55_DIR --out MODEL.basalt [--name NAME] [--workers N] [--force]
 
 Inputs
@@ -81,6 +81,8 @@ From an Inkling 2 checkpoint (no --sections-from; tools/convert/checkpoint_inkli
                      tower, mtp.safetensors beside the shards)
   --dflash2 DIR      a DFlash 2 block drafter for Inkling 2 (incoai/Inkling-2-Mini-DFlash2), embedded as dflash2.*
                      tensors in place of dspark.*
+  --trunk bf16       store the fused attention projections (q, k, v, output, gate, rel, sink) BF16 instead of Q8_0:
+                     the trunk is then lossless in the pack (decode reads twice the trunk bytes)
 
 From an ERNIE-5.5-Flash checkpoint (no --sections-from; tools/convert/checkpoint_ernie55.py)
   --checkpoint DIR   Baidu's ERNIE-5.5-Flash-Preview checkpoint (baidu/ERNIE-5.5-Flash-Preview): MXFP4 routed experts
@@ -930,6 +932,10 @@ def main():
                     "--checkpoint: Google's assistant drafter added as assistant.* tensors")
     ap.add_argument("--dflash2", metavar="DIR", help="with an inkling2 --checkpoint: a DFlash 2 block drafter "
                     "(DFlash2DraftModel safetensors and config.json) embedded as dflash2.* tensors in place of dspark.*")
+    ap.add_argument("--trunk", choices=("q8", "bf16"),
+                    help="with an inkling2 --checkpoint: store the fused attention projections (q, k, v, output, gate, "
+                         "rel, sink) as BF16 instead of Q8_0, so the pack carries the trunk losslessly; decode then "
+                         "reads twice the trunk bytes")
     ap.add_argument("--head", choices=("fp8", "nvfp4"),
                     help="with a qwen35 --checkpoint whose head is BF16: round it to FP8 rows with a scale per row "
                          "(default) or to NVFP4")
@@ -943,6 +949,7 @@ def main():
         ap.error("--mlp-nvfp4 goes with a gemma4 --checkpoint")
     if a.experts_mxfp8 and (not a.checkpoint or a.sections_from):
         ap.error("--experts-mxfp8 goes with a gemma4 --checkpoint")
+    a.trunk_bf16 = (a.trunk == "bf16")
     if a.into or a.roll_back or a.undo_dir:
         if not a.into or not a.undo_dir or bool(a.dspark) + bool(a.dfly) + a.roll_back != 1 or a.out or a.gguf or a.sections_from or a.checkpoint or a.requant_dense_q6k or a.dflash2:
             ap.error("--into takes --undo-dir and one of --dspark, --dfly or --roll-back, and nothing else")
@@ -1013,6 +1020,8 @@ def main():
             return
         if a.dflash2:
             ap.error("--dflash2 goes with an inkling2 checkpoint; use --drafter for qwen35")
+        if a.trunk:
+            ap.error("--trunk goes with an inkling2 checkpoint")
         if checkpoint_model_type(Path(a.checkpoint)) == "ernie5_5_moe":
             if a.drafter or a.head:
                 ap.error("--drafter and --head go with a qwen35 checkpoint")

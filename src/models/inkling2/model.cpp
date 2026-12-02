@@ -310,6 +310,11 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
         if (!(msg_queries_[c] = reinterpret_cast<float*>(device_buf((uint64_t) (g.loop_end - g.loop_start) * msg_floats * 4))))
             return fail("out of device memory loading the loop's message queries");
     }
+    // A pack converted with --trunk bf16 carries the fused projections in BF16. The pack says so itself — the probe is
+    // the first layer's q rows — and decode may then read them as they are (session.cpp), while every other path keeps
+    // the Q8_0 copy the loader rounds from the same tensor.
+    trunk_bf16_ = pack_trunk_bf16();
+    if (trunk_bf16_) log::info("basalt inkling2", "trunk: BF16 in the pack, decode reads it as BF16");
     for (int l = 0; l < g.n_layers; ++l) {
         LayerWeights& w = layers_[(size_t) l];
         ldev_ = card_device(card_of(l));   // the layer's weights on its card
@@ -319,23 +324,39 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
         // the fused projection
         if (!(w.proj = device_buf((uint64_t) kProj * kQ8Row))) return fail("out of device memory loading layer " + std::to_string(l));
         cudaMemset(w.proj, 0, (size_t) kProj * kQ8Row);
+        if (trunk_bf16_ && !(w.proj_bf16 = reinterpret_cast<uint16_t*>(device_buf((uint64_t) kProj * kWidth * 2))))
+            return fail("out of device memory loading the BF16 trunk of layer " + std::to_string(l));
+        if (w.proj_bf16 != nullptr) cudaMemset(w.proj_bf16, 0, (size_t) kProj * kWidth * 2);
         for (const ProjPart& part : kProjParts) {
             if (part.full_only && !full) continue;
             const TensorRef* t = pack_.find(b + part.suffix);
-            if (!t || t->type != kTypeQ8_0 || t->bytes != (uint64_t) part.rows * kQ8Row)
-                return fail(b + part.suffix + (t ? " is not Q8_0 of the expected rows" : " is missing"));
+            // A pack converted with --trunk bf16 carries the fused projections in BF16: keep the rows as they are for
+            // decode and round the Q8_0 copy every other path reads.
+            const bool bf16_rows = t != nullptr && t->type == kTypeBF16 &&
+                                   t->bytes == (uint64_t) part.rows * kWidth * 2;
+            if (!bf16_rows && (!t || t->type != kTypeQ8_0 || t->bytes != (uint64_t) part.rows * kQ8Row))
+                return fail(b + part.suffix + (t ? " is not Q8_0 or BF16 of the expected rows" : " is missing"));
             core::LoadItem it;
             it.file = file;
             it.off = t->offset;
             it.bytes = t->bytes;
             it.dev = w.proj + (uint64_t) part.row0 * kQ8Row;
             it.device = ldev_;
+            if (bf16_rows) it.conv = core::Conv::Bf16ToQ8_0;
             reads.add(it);
+            if (bf16_rows && w.proj_bf16 != nullptr) {
+                core::LoadItem ib = it;
+                ib.dev = reinterpret_cast<uint8_t*>(w.proj_bf16) + (uint64_t) part.row0 * kWidth * 2;
+                ib.conv = core::Conv::Copy;
+                reads.add(ib);
+            }
         }
         {
             const TensorRef* t = pack_.find(b + "attn_output.weight");
             const uint64_t want = n_embd * (3072 / 32 * 34);
-            if (!t || t->type != kTypeQ8_0 || t->bytes != want) return fail(b + "attn_output.weight is not Q8_0 [3072][n_embd]");
+            const bool out_bf16 = t != nullptr && t->type == kTypeBF16 && t->bytes == (uint64_t) 3072 * n_embd * 2;
+            if (!out_bf16 && (!t || t->type != kTypeQ8_0 || t->bytes != want))
+                return fail(b + "attn_output.weight is not Q8_0 or BF16 [3072][n_embd]");
             if (!(w.out = device_buf(want))) return fail("out of device memory loading layer " + std::to_string(l));
             core::LoadItem it;
             it.file = file;
@@ -343,6 +364,7 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
             it.bytes = t->bytes;
             it.dev = w.out;
             it.device = ldev_;
+            if (out_bf16) it.conv = core::Conv::Bf16ToQ8_0;
             reads.add(it);
         }
         const uint64_t q_sc_b = prefill::q8::scale_plane_bytes(kProjQ, (int64_t) n_embd);
@@ -354,6 +376,7 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
             !(w.out_sc_t = reinterpret_cast<uint16_t*>(device_buf(o_sc_b))))
             return fail("out of device memory loading layer " + std::to_string(l) + " scale planes");
         dense += (uint64_t) kProj * kQ8Row + n_embd * (3072 / 32 * 34) + q_sc_b + 2 * kv_sc_b + o_sc_b;
+        if (w.proj_bf16 != nullptr) dense += (uint64_t) kProj * kWidth * 2;   // the trunk's BF16 copy, beside the Q8_0 one
         auto S = [&](const char* suffix, uint64_t floats) { return small(b + suffix, floats, reads, file, err); };
         if (full) {
             if (!(w.q_norm = S("attn_q_inp_norm.weight", n_embd)) || !(w.k_norm = S("attn_k_inp_norm.weight", n_embd)) ||
@@ -789,6 +812,11 @@ model::Result InklingModel::plan_cards(const model::LoadRequest& req) {
     return {};
 }
 
+bool InklingModel::pack_trunk_bf16() const {
+    const TensorRef* probe = pack_.find("blk.0.attn_q.weight");
+    return probe != nullptr && probe->type == kTypeBF16;
+}
+
 model::SplitSpec InklingModel::split_spec(const model::GpuCards& c) const {
     const model::LoadRequest& req = *req_;
     const Geometry& g = pack_.geo;
@@ -807,7 +835,8 @@ model::SplitSpec InklingModel::split_spec(const model::GpuCards& c) const {
         const uint64_t dense = (uint64_t) kProj * kQ8Row + (uint64_t) g.n_embd * (3072 / 32 * 34) +
                                prefill::q8::scale_plane_bytes(kProjQ, (int64_t) g.n_embd) +
                                2 * prefill::q8::scale_plane_bytes(kProjKV, (int64_t) g.n_embd) +
-                               prefill::q8::scale_plane_bytes((int64_t) g.n_embd, 3072);
+                               prefill::q8::scale_plane_bytes((int64_t) g.n_embd, 3072) +
+                               (pack_trunk_bf16() ? (uint64_t) kProj * (uint64_t) g.n_embd * 2 : 0);   // the trunk's BF16 copy
         // a sliding-window visit's rings in every slot; a full visit's cells in the card's KV pool, at least one slot at the
         // whole context or every slot at one granule (with --kv-pool off, every slot at the whole context)
         const uint64_t cells = (uint64_t) kKvHeads * kv_cache_row_bytes(fp8, int8, nvfp4) * (uint64_t) want;

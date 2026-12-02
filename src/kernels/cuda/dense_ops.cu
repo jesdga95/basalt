@@ -4,6 +4,8 @@
 #include "basalt/kernels/kv_cells.cuh"
 #include "basalt/kernels/kv_fp4.cuh"
 #include "basalt/kernels/pdl.hpp"
+#define GGML_COMMON_DECL_CUDA
+#include "basalt/ggml/ggml_common.h"
 #include "philox.cuh"
 
 #include <cooperative_groups.h>
@@ -1096,6 +1098,25 @@ void attn_gate_bf16(const float* attn, const uint16_t* q_full, int64_t T, int n_
         attn, reinterpret_cast<const __nv_bfloat16*>(q_full), n_head, nullptr, nullptr,
         reinterpret_cast<__nv_bfloat16*>(out), rowmax);
     check("attn_gate_bf16");
+}
+
+// ---- q8_1 activations back to fp32 ------------------------------------------------------------------------------
+// A projection that multiplies fp32 activations by BF16 rows needs the values the q8_1 paths multiply, not the mix's
+// own fp32 output: dequantizing the blocks keeps a BF16-weight path comparable with a Q8_0 one bit for bit, at the
+// cost of one pass over the rows.
+__global__ void dequant_q8_1_rows_kernel(const block_q8_1* __restrict__ xq, float* __restrict__ out, long long n) {
+    const long long i = (long long) blockIdx.x * (long long) blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const block_q8_1* b = xq + (i >> 5);
+    out[i] = __half2float(b->data.d) * (float) b->qs[i & 31];
+}
+
+void dequant_q8_1_rows(const void* xq, float* out, int64_t n, void* stream) {
+    if (xq == nullptr || out == nullptr || n <= 0) return;
+    const unsigned blocks = (unsigned) ((n + 255) / 256);
+    dequant_q8_1_rows_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>(
+        reinterpret_cast<const block_q8_1*>(xq), out, (long long) n);
+    check("dequant_q8_1_rows");
 }
 
 }  // namespace basalt::kernels
