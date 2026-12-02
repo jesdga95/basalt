@@ -1661,8 +1661,8 @@ class OutputParser(CodeTracker):
             after_here = self.buf[i + len(THINK_END):]
             if not after_here or "\\n".startswith(after_here):
                 return None                      # the typed escape, or the character behind it, has not arrived
-            if after_here[0] in "\r\n" or after_here.startswith("\\n"):
-                return True
+            if after_here.startswith("\\n"):
+                return True                      # a typed escape inside the string: the tag is the model writing about it
         before = context[-1:]
         if before not in ('"', "'", "`"):
             # a real end is followed by a line break, never by a typed escape
