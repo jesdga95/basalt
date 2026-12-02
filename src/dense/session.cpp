@@ -619,6 +619,7 @@ public:
             }
         }
         if (!prepare_draw(r_draw, err)) return fail(err);
+        if (use_tree) sampling_.row_offsets = st_.dtree->depth;
         if (drafter_) cudaMemcpyAsync(st_.win_tok, r.tokens, (size_t) T * sizeof(int32_t), cudaMemcpyHostToDevice, st_.stream);
         const bool check_tree = !use_tree && st_.dtree && T > 1 && core::exp_flag("dense-tree-check") > 0;
         kernels::DraftTree chain{};
@@ -1409,8 +1410,8 @@ private:
         sampling_.logit_bias = bias_on_ ? d_bias_ : nullptr;
         history_len_ = r.history != nullptr ? r.history_len : 0;
         const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
-        st_.dgreedy = !sampled;
         const bool narrow = kernels::sampler_list_len(sampling_.top_k, g_.n_vocab) <= kernels::kSamplerNarrowMax;
+        st_.dgreedy = !sampled || !sampling_.draw_drafts || !narrow;
         if (sampled && !narrow && !kernels::sampler_wide_reserve(g_.n_vocab, st_.stream)) {
             err = "out of device memory for the sampler";
             return false;
