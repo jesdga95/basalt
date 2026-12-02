@@ -1,5 +1,5 @@
 """Scorer for quality suite v2.
-  score.py ref.safetensors test.bin [--role assistant|other|all] [--test2 other.bin] [--boot 2000]
+  score.py ref.safetensors test.bin [--role assistant|other|all] [--test2 other.bin | --basalt2 FILES] [--boot 2000]
 test.bin: llama_project output (per scored row: float lp[k] at the reference ids, float leftover, int32 top1), in
 reference order. Everything is computed over scored rows; error bars bootstrap whole conversations."""
 import argparse, json, sys
@@ -188,6 +188,7 @@ def fmt(name, v):
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(); ap.add_argument("ref"); ap.add_argument("test", nargs="?"); ap.add_argument("--test2")
+    ap.add_argument("--basalt2", nargs="+", help="Basalt --ppl-out files of the second build, read like --basalt, instead of --test2")
     ap.add_argument("--role", default="assistant", choices=["assistant", "other", "all"]); ap.add_argument("--boot", type=int, default=2000)
     ap.add_argument("--smoke", action="store_true", help="only the fixed smoke slice of conversations (common.smoke_convs); test files must cover exactly those"); ap.add_argument("--json"); ap.add_argument("--basalt", nargs="+", help="Basalt --ppl-out files, one per conversation, instead of test.bin"); ap.add_argument("--basalt-vocab", type=int, default=0, help="n_vocab for binary (score_top=0) files")
     ap.add_argument("--basalt-position", choices=("source", "target"), help="position convention for ambiguous --basalt rows")
@@ -214,8 +215,12 @@ if __name__ == "__main__":
     print(fmt("ln(PPL Q/base)", out["ln_ppl_ratio"])); print(fmt("PPL(Q)/PPL(base)", out["ppl_ratio"]))
     print("rows with next token outside top-K (excluded from PPL):", info["rows_target_outside_topk"])
     res = dict(single=dict(stats={k: list(map(float, v)) for k, v in out.items()}, info=info))
-    if a.test2:
-        d2 = load(a.ref, a.test2, sel); pr2 = per_row(d2)
+    if a.test2 or a.basalt2:
+        try:
+            d2 = load_basalt(a.ref, a.basalt2, a.basalt_vocab, sel, a.basalt_position) if a.basalt2 else load(a.ref, a.test2, sel)
+        except ValueError as e:
+            ap.error(str(e))
+        pr2 = per_row(d2)
         assert (d2["rows"] == d["rows"]).all()
         pp = paired(d, pr, d2, pr2, mask, a.boot); res["paired"] = pp
         print("====== Paired A (test) vs B (test2), same positions ======")
