@@ -1345,6 +1345,14 @@ bool block_draft_batch(Model& m, SessionState* const* sts, const int32_t* anchor
     cudaMemcpyAsync(b.bounds, bounds, sizeof bounds, cudaMemcpyHostToDevice, s);
     cudaMemcpyAsync(b.tok, tok, (size_t) R * sizeof(int32_t), cudaMemcpyHostToDevice, s);
     cudaMemcpyAsync(b.bpos, p3, (size_t) R * 3 * sizeof(int32_t), cudaMemcpyHostToDevice, s);
+    const bool use_tree0 = S == 1 && bd.sel_u_scale != nullptr && sts[0]->dtree != nullptr && sts[0]->dgreedy;
+    const bool can_capture = S == 1 && on_wg(m.w.head.type) && bd.window >= m.o.max_context && sts[0]->dctx_from == 0 &&
+                             widths[0] == bd.block && sts[0]->dtemp == 0.0f;
+    if (can_capture) {
+        const int32_t first[2] = {(int32_t) pos[0], 0};
+        cudaMemcpyAsync(b.pos0, first, sizeof first, cudaMemcpyHostToDevice, s);
+    }
+    auto run_body = [&](bool captured) {
     kernels::PdlScope pdl(true, true);   // after the uploads: each product stages its weights during the kernel before
     embed_rows(m, b.tok, R, s);
     const kernels::RopeSpec rope = block_rope(bd);
@@ -1374,7 +1382,7 @@ bool block_draft_batch(Model& m, SessionState* const* sts, const int32_t* anchor
             const int B = widths[k];
             kernels::attn_qk_prepare(b.bq + q0 * AQ, b.bk + q0 * KV, b.bv + q0 * KV, D.q_norm, D.k_norm, bd.eps, rope,
                                      b.bpos + q0 * 3, B, bd.n_head, bd.n_kv, b.bqo + q0 * AQ, st.dk[l], st.dv[l], pos[k], s,
-                                     bd.head_dim, false, st.dctx_cap);
+                                     bd.head_dim, false, st.dctx_cap, captured ? b.pos0 : nullptr);
             gs[k].k_cache = st.dk[l];
             gs[k].v_cache = st.dv[l];
             gs[k].pos0 = pos[k];
@@ -1383,6 +1391,7 @@ bool block_draft_batch(Model& m, SessionState* const* sts, const int32_t* anchor
             gs[k].window = bd.window;
             gs[k].cap = st.dctx_cap;
             gs[k].min_pos = std::clamp<int64_t>(st.dctx_from, 0, pos[k]);   // context below dctx_from is gone
+            gs[k].pos_dev = captured ? b.pos0 : nullptr;
             cells = std::max<int64_t>(cells, st.dctx_cap);
         }
         // every block's attention in one launch (a drafter's rows: the launch shape may differ from a lone block's)
@@ -1460,6 +1469,29 @@ bool block_draft_batch(Model& m, SessionState* const* sts, const int32_t* anchor
             kernels::candidate_path(b.blp, kernels::kLogprobStride, bd.top_k, b.bsel + h0 * (size_t) bd.rank, bd.pred, bd.succ, bd.rank,
                                     sts[k]->win_tok, B - 1, sts[k]->dids, sts[k]->dconf, draw, s, bd.sel_u_scale, bd.sel_c_scale);
         }
+    }
+    };
+    if (can_capture) {
+        cudaGraphExec_t& ge = sts[0]->bd_wg[use_tree0 ? 1 : 0];
+        if (ge) {
+            if (cudaGraphLaunch(ge, s) != cudaSuccess) return cuda_ok("block drafter graph", err) && false;
+            if (m.ws_done) cudaEventRecord(m.ws_done, s);
+            return cuda_ok("block drafter", err);
+        }
+        run_body(true);
+        if (!cuda_ok("block drafter", err)) return false;
+        cudaGraph_t graph = nullptr;
+        if (cudaStreamBeginCapture(s, cudaStreamCaptureModeRelaxed) == cudaSuccess) {
+            run_body(true);
+            if (cudaStreamEndCapture(s, &graph) == cudaSuccess && cudaGraphInstantiate(&ge, graph, 0) == cudaSuccess) {
+                cudaGraphDestroy(graph);
+            } else {
+                if (graph) cudaGraphDestroy(graph);
+                ge = nullptr;
+            }
+        }
+    } else {
+        run_body(false);
     }
     if (m.ws_done) cudaEventRecord(m.ws_done, s);
     return cuda_ok("block drafter", err);

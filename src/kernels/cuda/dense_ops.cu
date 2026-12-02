@@ -1248,6 +1248,37 @@ void compact_tree_rec(float* dacc, int H, float* rec_h, float* rec_qkv, float* r
     check("compact_tree_rec");
 }
 
+__global__ void compact_tree_kv_kernel(KvCompactPlan plan, int64_t pos0, TreePath path) {
+    const int bi = (int) blockIdx.x;
+    const int tid = (int) threadIdx.x;
+    uint8_t* base = plan.ptr[bi];
+    const size_t st = plan.stride[bi];
+    const uint32_t nb = plan.bytes[bi];
+    const bool aligned4 = (((uintptr_t) base | st | nb) & 3u) == 0;
+    for (int k = 1; k < path.len; ++k) {
+        const int src = path.idx[k];
+        if (src != k) {
+            uint8_t* dst_p = base + (size_t) (pos0 + k) * st;
+            const uint8_t* src_p = base + (size_t) (pos0 + src) * st;
+            if (aligned4) {
+                uint32_t* d4 = reinterpret_cast<uint32_t*>(dst_p);
+                const uint32_t* s4 = reinterpret_cast<const uint32_t*>(src_p);
+                const uint32_t n4 = nb >> 2;
+                for (uint32_t i = (uint32_t) tid; i < n4; i += (uint32_t) blockDim.x) d4[i] = s4[i];
+            } else {
+                for (uint32_t i = (uint32_t) tid; i < nb; i += (uint32_t) blockDim.x) dst_p[i] = src_p[i];
+            }
+        }
+        __syncthreads();
+    }
+}
+
+void compact_tree_kv(const KvCompactPlan& plan, int64_t pos0, TreePath path, void* stream) {
+    if (path.len <= 1 || plan.n_planes <= 0) return;
+    compact_tree_kv_kernel<<<(unsigned) plan.n_planes, 256, 0, (cudaStream_t) stream>>>(plan, pos0, path);
+    check("compact_tree_kv");
+}
+
 void attn_gate(const float* attn, const float* q_full, float* out, int64_t T, int n_head, void* stream) {
     const int64_t n = T * n_head * HD;
     if (n <= 0) return;

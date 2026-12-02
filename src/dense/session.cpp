@@ -231,6 +231,11 @@ void drop_graphs(SessionState& st) {
                 cudaGraphExecDestroy(e);
                 e = nullptr;
             }
+    for (cudaGraphExec_t& e : st.bd_wg)
+        if (e) {
+            cudaGraphExecDestroy(e);
+            e = nullptr;
+        }
 }
 
 // What init_state made, on the current device (the arena frees itself).
@@ -666,38 +671,39 @@ public:
                 for (int k = 0; k < L; ++k) tp.idx[k] = path[k];
                 kernels::compact_tree_rec(st_.dacc, H, b.rec_h, b.rec_qkv, b.rec_gate, b.rec_beta, m_.n_gdn, kBatch, C, HV, tp, s);
                 const uint64_t kv_row = (uint64_t) g_.n_kv * g_.head_dim;
-                for (int k = 1; k < L; ++k) {
-                    if (path[k] == k) continue;
-                    const int src = path[k];
-                    for (int ai = 0; ai < m_.n_attn; ++ai) {
-                        const int64_t dst_c = r.pos + k, src_c = r.pos + src;
-                        if (m_.o.kv_quantized()) {
-                            const kernels::KvInt8& q8 = st_.kq[(size_t) ai];
-                            const size_t cs = q8.cs;
-                            if (q8.k8v5) {
-                                const size_t kb = kernels::kv8_key_bytes(kv_row), vb = kernels::kv8_value_bytes(kv_row);
-                                const size_t ks_st = cs ? cs : kb, vs_st = cs ? cs : vb;
-                                cudaMemcpyAsync(q8.k + (size_t) dst_c * ks_st, q8.k + (size_t) src_c * ks_st, kb, cudaMemcpyDeviceToDevice, s);
-                                cudaMemcpyAsync(q8.v + (size_t) dst_c * vs_st, q8.v + (size_t) src_c * vs_st, vb, cudaMemcpyDeviceToDevice, s);
-                            } else {
-                                const size_t cb = kernels::kv_code_bytes(kv_row, q8.fp4);
-                                const size_t sb = kernels::kv_scale_bytes(kv_row, q8.fp4);
-                                const size_t c_st = cs ? cs : cb, s_st = cs ? cs : sb;
-                                cudaMemcpyAsync((uint8_t*) q8.k + (size_t) dst_c * c_st, (uint8_t*) q8.k + (size_t) src_c * c_st, cb, cudaMemcpyDeviceToDevice, s);
-                                cudaMemcpyAsync((uint8_t*) q8.v + (size_t) dst_c * c_st, (uint8_t*) q8.v + (size_t) src_c * c_st, cb, cudaMemcpyDeviceToDevice, s);
-                                cudaMemcpyAsync((uint8_t*) q8.ks + (size_t) dst_c * s_st, (uint8_t*) q8.ks + (size_t) src_c * s_st, sb, cudaMemcpyDeviceToDevice, s);
-                                cudaMemcpyAsync((uint8_t*) q8.vs + (size_t) dst_c * s_st, (uint8_t*) q8.vs + (size_t) src_c * s_st, sb, cudaMemcpyDeviceToDevice, s);
-                            }
+                kernels::KvCompactPlan plan{};
+                auto add_plane = [&](void* ptr, size_t st_b, size_t nb) {
+                    if (plan.n_planes < kernels::KvCompactPlan::kMaxPlanes) {
+                        const int idx = plan.n_planes++;
+                        plan.ptr[idx] = (uint8_t*) ptr;
+                        plan.stride[idx] = st_b;
+                        plan.bytes[idx] = (uint32_t) nb;
+                    }
+                };
+                for (int ai = 0; ai < m_.n_attn; ++ai) {
+                    if (m_.o.kv_quantized()) {
+                        const kernels::KvInt8& q8 = st_.kq[(size_t) ai];
+                        const size_t cs = q8.cs;
+                        if (q8.k8v5) {
+                            const size_t kb = kernels::kv8_key_bytes(kv_row), vb = kernels::kv8_value_bytes(kv_row);
+                            add_plane(q8.k, cs ? cs : kb, kb);
+                            add_plane(q8.v, cs ? cs : vb, vb);
                         } else {
-                            const size_t rb = (size_t) kv_row * 2;
-                            const size_t st_b = st_.pooled.stride() ? st_.pooled.stride() : rb;
-                            cudaMemcpyAsync((uint8_t*) st_.kc[(size_t) ai] + (size_t) dst_c * st_b,
-                                            (uint8_t*) st_.kc[(size_t) ai] + (size_t) src_c * st_b, rb, cudaMemcpyDeviceToDevice, s);
-                            cudaMemcpyAsync((uint8_t*) st_.vc[(size_t) ai] + (size_t) dst_c * st_b,
-                                            (uint8_t*) st_.vc[(size_t) ai] + (size_t) src_c * st_b, rb, cudaMemcpyDeviceToDevice, s);
+                            const size_t cb = kernels::kv_code_bytes(kv_row, q8.fp4);
+                            const size_t sb = kernels::kv_scale_bytes(kv_row, q8.fp4);
+                            add_plane(q8.k, cs ? cs : cb, cb);
+                            add_plane(q8.v, cs ? cs : cb, cb);
+                            add_plane(q8.ks, cs ? cs : sb, sb);
+                            add_plane(q8.vs, cs ? cs : sb, sb);
                         }
+                    } else {
+                        const size_t rb = (size_t) kv_row * 2;
+                        const size_t st_b = st_.pooled.stride() ? st_.pooled.stride() : rb;
+                        add_plane(st_.kc[(size_t) ai], st_b, rb);
+                        add_plane(st_.vc[(size_t) ai], st_b, rb);
                     }
                 }
+                kernels::compact_tree_kv(plan, r.pos, tp, s);
             }
             pend_pos_ = r.pos;
             pend_T_ = L;

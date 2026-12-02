@@ -81,7 +81,9 @@ __device__ __forceinline__ int seg_of(const int* first, int n, int i) {
     while (k + 1 < n && i >= first[k + 1]) ++k;
     return k;
 }
-__device__ __forceinline__ int64_t row_hi(const Range& r, int t) { return r.causal ? row_pos0(r) + t + 1 : r.hi; }
+__device__ __forceinline__ int64_t row_hi(const Range& r, int t) {
+    return r.causal ? row_pos0(r) + t + 1 : (r.pos_dev ? row_pos0(r) + r.hi : r.hi);
+}
 __device__ __forceinline__ int64_t row_lo(const Range& r, int t) {
     return r.window > 0 ? max(r.min_pos, row_pos0(r) + (r.block ? 0 : t) - r.window + 1) : 0;
 }
@@ -1629,15 +1631,16 @@ void gqa_window_attn_segs(const float* q, int n_head, int n_kv, int head_dim, co
         d.q8[k] = g.q8;
         Range& r = d.r[k];
         r.pos0 = g.pos0;
-        r.hi = g.hi;
+        r.hi = g.pos_dev ? g.T : g.hi;
         r.window = g.window;
         r.cap = g.cap;
         r.min_pos = g.min_pos;
         r.causal = 0;
         r.block = g.block ? 1 : 0;
-        const int64_t lo = std::max<int64_t>(g.min_pos, g.pos0 - g.window + 1);
+        r.pos_dev = g.pos_dev;
+        const int64_t lo = g.pos_dev ? 0 : std::max<int64_t>(g.min_pos, g.pos0 - g.window + 1);
         r.base = (int) (lo / CHUNK);
-        const int used = (int) ((g.hi + CHUNK - 1) / CHUNK) - r.base;
+        const int used = g.pos_dev ? n_chunks : (int) ((g.hi + CHUNK - 1) / CHUNK) - r.base;
         if (used > n_chunks) {
             basalt::log::error("basalt", "gqa_window_attn_segs: the window passes its scratch");
             std::exit(1);
