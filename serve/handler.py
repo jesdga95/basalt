@@ -57,6 +57,7 @@ OWN_PAGE_ROUTES = {
     "/api/pricing": "pricing can be changed",
     "/api/totals-reset": "totals can be reset",
     "/v1/vram": "the VRAM reserve can be changed",
+    "/v1/trace": "a trace dump can be written",
 }
 _CORS_HEADER_RE = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z, ]+")
 # What this server offers beyond the OpenAI, Anthropic and llama.cpp APIs, listed under /props "basalt"
@@ -672,6 +673,16 @@ def make_handler(target: Service | Router):
                         self._json(202 if out.get("status") == "pending" else 200, out)
                     except EngineDied as e:
                         self._json(503, {"error": {"type": "server_error", "message": str(e)}})
+                    return
+                if path == "/v1/trace":                      # a flight recorder dump (--trace-ring), also mid-decode
+                    try:
+                        self._json(200, router.trace())
+                    except TimeoutError as e:
+                        self._json(504, {"error": {"type": "server_error", "message": str(e)}})
+                    except EngineDied as e:
+                        self._json(503, {"error": {"type": "server_error", "message": str(e)}})
+                    except ValueError as e:
+                        self._json(409, {"error": {"type": "server_error", "message": str(e)}})
                     return
                 requested = req.get("model")
                 # llama.cpp's tokenizer routes name no model: the shown one's tokenizer, as /props describes it

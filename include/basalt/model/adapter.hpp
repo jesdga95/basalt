@@ -6,6 +6,7 @@
 #pragma once
 
 #include "basalt/core/checkpoint_regions.hpp"
+#include "basalt/core/window_parts.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/model/multi_gpu.hpp"
@@ -234,6 +235,8 @@ public:
     virtual int max_verify_window() const { return max_window(); }
     /// True when the last decode_window ran uncaptured: its time is not what a window of its shape costs.
     virtual bool window_cold() const { return false; }
+    /// The running totals behind a window's time (core/window_parts.hpp); false when the model keeps none.
+    virtual bool window_parts(core::WindowParts& parts) const { (void) parts; return false; }
     /// Host milliseconds the last decode_window spent capturing and instantiating CUDA graphs; its time less these is what
     /// a window of its shape costs once captured.
     virtual double window_capture_ms() const { return 0.0; }
