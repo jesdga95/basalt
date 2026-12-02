@@ -1,0 +1,35 @@
+{
+  "submitter": "thisvip2",
+  "date": "2026-12-02",
+  "commit": "5d7ebe38f8",
+  "preset": "community-1",
+  "model": "Hy4-flash",
+  "gpus": [
+    {
+      "name": "GB10",
+      "vram_gib": 122,
+      "power_w": 140,
+      "h2d_gbps": 59.3
+    }
+  ],
+  "ram_gib": 122,
+  "cpu": "10x Cortex-A725 + 10x Cortex-X925, 20 cores",
+  "ram_gbps": 103.4,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "fp16",
+  "prefill_16k_tps": 836.5,
+  "prefill_64k_tps": 841.8,
+  "decode_tps": 46.0,
+  "decode_conv_tps": 34.1,
+  "decode_struct_tps": 56.9,
+  "decode_prose_tps": 27.4,
+  "accept_conv_pct": 65.1,
+  "accept_struct_pct": 99.1,
+  "accept_prose_pct": 53.5,
+  "draft_len_conv": 2.4,
+  "draft_len_struct": 5.2,
+  "draft_len_prose": 1.6,
+  "engine_args": "--gpu 0 --max-context 56544",
+  "notes": "DGX Spark GB10, 121 GiB unified memory; 140 W SoC TDP passed via --power-label; built from v0.6.1 (5d7ebe38f8); all experts resident, no SSD reads."
+}
