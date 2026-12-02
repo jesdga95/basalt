@@ -2,14 +2,11 @@
 //
 // See include/basalt/models/qwen4exp/kernels/ngram.hpp for the semantics, the rival readings, and the note on MADV_RANDOM.
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
-#include "basalt/core/load_progress.hpp"
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/artifact/dequant.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/ngram/ple_reader.hpp"
-#include "basalt/platform/mapped_file.hpp"
-#include "basalt/platform/memory.hpp"
 
 #include <cerrno>
 #include <cmath>
@@ -319,28 +316,20 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         impl_->n_rows = n_rows;
     }
     if (io.mode == PleIo::Mmap && io.lock && impl_->data != nullptr) {
-        const uint64_t page = 4096;
-        const uintptr_t a0 = (uintptr_t) impl_->data & ~(uintptr_t) (page - 1);
-        const uintptr_t a1 = (uintptr_t) impl_->data + (uintptr_t) need;
-        // The pages are asked for ahead and locked; where the OS refuses, touching them gets them resident, which is
-        // what the decode path needs.
-        // The bytes placed go out as the engine's load lines, under their own target (outside the model total).
-        basalt::core::LoadProgress prog("ngram", a1 - a0);
-        uint64_t reported = 0;
-        const basalt::platform::LockResult lr = basalt::platform::lock_view(
-            (void*) a0, a1 - a0, [&](uint64_t done) { prog.add(done - reported); reported = done; });
-        impl_->locked = lr.ok && lr.locked_bytes >= a1 - a0;
-        if (!impl_->locked) {
-            basalt::log::warn("basalt", "PLE table lock incomplete (%s): touching its pages instead",
-                         lr.note.c_str());
-            volatile uint8_t sink = 0;
-            for (uintptr_t p = a0 + (uintptr_t) reported; p < a1; p += page) {
-                sink = sink + *(const volatile uint8_t*) p;
-                if (((p - a0) & ((256u << 20) - 1)) == 0) { prog.add((p - a0) - reported); reported = p - a0; }
-            }
-            (void) sink;
+        // Stage through PleReader::open_ram so --ple-io ram gets 2 MiB-aligned anonymous THP backing (with
+        // file-mapping fallback) instead of a 4 KiB-stuck mlocked file view, shared with DeepSeek-V4.1 and Hy4-flash.
+        const uint64_t table_offset = impl_->file->data_start() + t->offset;
+        const uint64_t n_rows = impl_->n_rows;
+        delete impl_->file;
+        impl_->file = nullptr;
+        impl_->data = nullptr;
+        if (!impl_->reader.open_ram(gguf_path, table_offset, n_rows, err, impl_->rb, /*lock=*/true)) {
+            close();
+            return false;
         }
-        prog.finish();
+        impl_->n_rows = n_rows;
+        impl_->data = impl_->reader.ram_data();
+        impl_->locked = impl_->reader.locked();
     }
     impl_->mode = io.mode;
     return true;
@@ -445,7 +434,7 @@ bool PleTable::issue(const uint32_t* rows16) {
         std::memcpy(impl_->rows, rows16, sizeof impl_->rows);
         impl_->pending = true;
     }
-    if (!impl_->locked)
+    if (!impl_->locked && !impl_->reader.ram_staged())
         basalt::ngram::prefetch_mapped_rows(impl_->data, impl_->n_rows, impl_->rb, rows16, PLE_N_HEADS);
     return true;
 }
@@ -483,7 +472,8 @@ bool PleTable::gather_rows(const uint32_t* rows, size_t n_tokens, float* out, st
     constexpr size_t kStep = 256;
     for (size_t i0 = 0; i0 < n; i0 += kStep) {
         const size_t k = std::min(kStep, n - i0);
-        if (!impl_->locked) basalt::ngram::prefetch_mapped_rows(impl_->data, impl_->n_rows, impl_->rb, rows + i0, k);
+        if (!impl_->locked && !impl_->reader.ram_staged())
+            basalt::ngram::prefetch_mapped_rows(impl_->data, impl_->n_rows, impl_->rb, rows + i0, k);
         for (size_t j = 0; j < k; ++j) {
             const size_t i = i0 + j;
             read_row(rows[i], out + i * PLE_HEAD_DIM);
