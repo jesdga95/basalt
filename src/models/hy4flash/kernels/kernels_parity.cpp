@@ -270,7 +270,7 @@ void test_router() {
     std::printf("%-30s %s\n", "router ids", same ? "equal" : "FAIL");
     failures += !same;
     // BF16 router must be bit-for-bit identical to FP32 router on BF16-exact weights (both decode and prefill paths).
-    for (int T : {1, 6, 128}) {
+    for (int T : {1, 6, 128, 2048}) {
         std::vector<float> xt = randn((size_t) T * E), g32((size_t) NE * E);
         std::vector<uint16_t> g16((size_t) NE * E);
         for (size_t i = 0; i < g32.size(); ++i) {
@@ -293,12 +293,84 @@ void test_router() {
         const std::vector<float> l32 = host(dl32, (size_t) T * NE), l16 = host(dl16, (size_t) T * NE);
         const std::vector<float> w32 = host(dw32, (size_t) T * K), w16 = host(dw16, (size_t) T * K);
         const std::vector<int32_t> i32 = host(di32, (size_t) T * K), i16 = host(di16, (size_t) T * K);
-        const bool eq = l32 == l16 && w32 == w16 && i32 == i16;
+        bool eq = l32 == l16 && w32 == w16 && i32 == i16;
+        // Also verify prefill T-invariance against single-token decode (exact same FP32 reduction bits).
+        if (T >= 128) {
+            const int check_rows[3] = {0, T / 2, T - 1};
+            float* dl1 = devf(NE);
+            for (int r : check_rows) {
+                bk::router_logits_bf16(dxt + (size_t) r * E, dg16, 1, ra, dl1, nullptr);
+                const std::vector<float> one = host(dl1, NE);
+                eq = eq && std::memcmp(one.data(), l16.data() + (size_t) r * NE, (size_t) NE * 4) == 0;
+            }
+            cudaFree(dl1);
+        }
         std::printf("router_bf16 bit-exact T=%-5d  %s\n", T, eq ? "equal" : "FAIL");
         failures += !eq;
         cudaFree(dxt); cudaFree(dg32); cudaFree(dg16); cudaFree(dl32); cudaFree(dl16);
         cudaFree(dw32); cudaFree(dw16); cudaFree(di32); cudaFree(di16);
     }
+}
+
+void bench_hc_router() {
+    const int E = 3072, NE = 512, K = 16, TMAX = 16384;
+    cudaStream_t st;
+    cudaStreamCreate(&st);
+    cudaEvent_t e0, e1;
+    cudaEventCreate(&e0);
+    cudaEventCreate(&e1);
+    auto time_us = [&](int iters, auto&& fn) {
+        fn();
+        cudaStreamSynchronize(st);
+        cudaEventRecord(e0, st);
+        for (int i = 0; i < iters; ++i) fn();
+        cudaEventRecord(e1, st);
+        cudaEventSynchronize(e1);
+        float ms = 0.f;
+        cudaEventElapsedTime(&ms, e0, e1);
+        return (double) ms * 1e3 / iters;
+    };
+    // hc_mixes_plain (8 mixes, 4 * 3072 = 12288 floats/tok)
+    {
+        bk::HcPlainArgs a;
+        const int n_mix = 8, stride = bk::hc_plain_coef_stride(n_mix);
+        float *dx = devf((size_t) TMAX * 4 * E), *dfn = devf((size_t) n_mix * 4 * E), *ds = devf(2), *db = devf(n_mix);
+        float *ws = devf(bk::hc_plain_workspace_floats(TMAX, n_mix)), *coef = devf((size_t) TMAX * stride);
+        cudaMemset(dx, 0, (size_t) TMAX * 4 * E * 4);
+        cudaMemset(dfn, 0, (size_t) n_mix * 4 * E * 4);
+        for (int T : {1, 2, 6, 128, 2048, 16384}) {
+            const int iters = T >= 2048 ? 10 : 50;
+            const double us = time_us(iters, [&] { bk::hc_mixes_plain(dx, dfn, ds, db, T, n_mix, a, ws, coef, st); });
+            const double bytes = ((double) T * 4 * E + (double) n_mix * 4 * E) * 4.0;
+            std::printf("bench: hc_mixes_plain T=%-5d: %8.1f us (%.1f GB/s)\n", T, us, bytes / (us * 1e3));
+        }
+        cudaFree(dx); cudaFree(dfn); cudaFree(ds); cudaFree(db); cudaFree(ws); cudaFree(coef);
+    }
+    // router_logits_bf16 & router_logits (3072 -> 512)
+    {
+        bk::RouterArgs ra;
+        ra.n_expert = NE;
+        ra.n_embd = E;
+        ra.k = K;
+        float *dx = devf((size_t) TMAX * E), *dg32 = devf((size_t) NE * E), *dl = devf((size_t) TMAX * NE);
+        uint16_t* dg16 = nullptr;
+        cudaMalloc(&dg16, (size_t) NE * E * 2);
+        cudaMemset(dx, 0, (size_t) TMAX * E * 4);
+        cudaMemset(dg32, 0, (size_t) NE * E * 4);
+        cudaMemset(dg16, 0, (size_t) NE * E * 2);
+        for (int T : {1, 6, 64, 128, 2048, 16384}) {
+            const int iters = T >= 2048 ? 10 : 50;
+            const double us16 = time_us(iters, [&] { bk::router_logits_bf16(dx, dg16, T, ra, dl, st); });
+            const double us32 = time_us(iters, [&] { bk::router_logits(dx, dg32, T, ra, dl, st); });
+            const double flops = 2.0 * T * NE * E;
+            std::printf("bench: router_logits  T=%-5d: bf16 %8.1f us (%.2f TF/s), f32 %8.1f us (%.2f TF/s)\n",
+                        T, us16, flops / (us16 * 1e6), us32, flops / (us32 * 1e6));
+        }
+        cudaFree(dx); cudaFree(dg32); cudaFree(dg16); cudaFree(dl);
+    }
+    cudaEventDestroy(e0);
+    cudaEventDestroy(e1);
+    cudaStreamDestroy(st);
 }
 
 // The kernel's own arithmetic on the CPU: the q8_1 rounding of each 32 values, exact integer block sums, the blocks added in
@@ -1625,6 +1697,7 @@ int main() {
     test_mmq_expert(14, "mmq experts Q6_K");
     test_prompt_vs_decode_nvfp4();
     test_read_ahead();
+    bench_hc_router();
     bench_mla();
     std::printf(failures ? "FAILED\n" : "all ok\n");
     return failures ? 1 : 0;
