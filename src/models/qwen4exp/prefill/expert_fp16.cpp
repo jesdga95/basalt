@@ -56,6 +56,7 @@ bool Prefill::Run::Chunk::Experts::Group::compute_fp16(size_t j, const uint8_t* 
                     dn[i] = m.dq_d[qi];
                     cudaStreamWaitEvent(m.dq_s, m.dq_free[qi], 0);   // an unrecorded event is no wait
                 }
+                if (slot >= 0) cudaStreamWaitEvent(m.dq_s, m.copied[slot], 0);   // wait for the staged blob's H2D copy
                 basalt::kernels::exl3_dequant_gu_f16_multi(L, bd, gu, run, m.dq_s);
                 basalt::kernels::exl3_dequant_down_f16_multi(L, bd, dn, run, m.dq_s);
                 for (int i = 0; i < run; ++i) {
