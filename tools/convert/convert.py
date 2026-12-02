@@ -95,6 +95,9 @@ From an ERNIE-5.5-Flash checkpoint (no --sections-from; tools/convert/checkpoint
 From an EXL3 checkpoint (--sections-from with --exl3)
   --exl3 DIR         an ExLlamaV3 EXL3 checkpoint of the model (config.json and the model-NNNNN-of-NNNNN shards). The
                      routed experts keep their trellis words and fp16 scale vectors (tools/convert/exl3_checkpoint.py).
+  --chat-template FILE  with --exl3: FILE becomes the pack's chat template (tokenizer/chat_template.jinja and the
+                     tokenizer.chat_template metadata), instead of the one --sections-from carries. For a tuned template
+                     of the same model; its tokenizer and vocabulary are unchanged.
                      Every other language-model tensor is computed from its EXL3 form in double and stored once in
                      the form the engine reads: projections and shared experts as Q6_K where the source matrix has at most
                      6 bits per weight and its rows are whole 256-value blocks, else Q8_0; output head and token
@@ -858,6 +861,12 @@ def from_exl3(a) -> None:
         die(f"{src} has {n_layers} layers of {m.group(1) if m else '?'} experts, the checkpoint {experts.n_layers} "
             f"of {experts.n_expert}")
     kv = dict(base_meta.get("gguf_kv", {}))
+    # BASE's tokenizer section carries its chat template; a tuned template of the same model replaces it whole, and the
+    # metadata's copy with it (serve reads both, the section first)
+    template = None
+    if a.chat_template:
+        template = Path(a.chat_template).read_text(encoding="utf-8")
+        kv["tokenizer.chat_template"] = template
     arch = kv.get("general.architecture", "")
     if (kv.get(arch + ".embedding_length"), kv.get(arch + ".expert_feed_forward_length")) != (experts.h, experts.ff):
         die(f"{src}'s experts are not {experts.h} x {experts.ff}")
@@ -885,6 +894,8 @@ def from_exl3(a) -> None:
     w = ModelWriter(str(partial))
     job = Job(w)
     replaced = ("experts", "experts.layout", "meta", "dense", "dense.index", "gguf", "hc8")
+    if template is not None:
+        replaced += ("tokenizer/chat_template.jinja",)
     copied = [n for n in base.names() if n not in replaced]
     ok = False
     try:
@@ -911,6 +922,8 @@ def from_exl3(a) -> None:
                     names.append(n)
                     offs = dict(zip(names, w.add_parts("gguf", parts, TENSOR_ALIGN)))
                     job._report("gguf", w.entries[-1][2], time.time() - t)
+                elif name == "tokenizer/chat_template.jinja" and template is not None:
+                    job.bytes(name, template.encode("utf-8"))
                 elif name not in replaced:
                     off, size = base.section(name)
                     job.file(name, src, off, size)
@@ -932,6 +945,9 @@ def from_exl3(a) -> None:
                                 "fingerprint_sha256_first_last_64mib_and_size": fingerprint(p)}
                                for p in ck.shards]
             meta["gguf_kv"] = kv
+            if template is not None:
+                meta["chat_template"] = {"from": Path(a.chat_template).name,
+                                         "sha256": hashlib.sha256(template.encode("utf-8")).hexdigest()}
             meta["tensors"] = tensors
             meta["conversions"] = {"compat_bf16": False, "tensors": []}
             meta["exl3"] = {
@@ -1094,6 +1110,8 @@ def main():
                     help="with --checkpoint and a deepseek41 --sections-from: shards arrive in file order and are deleted once used")
     ap.add_argument("--exl3", metavar="DIR",
                     help="an EXL3 checkpoint: with --sections-from, the language model is read from it")
+    ap.add_argument("--chat-template", metavar="FILE",
+                    help="with --exl3: FILE becomes the pack's chat template instead of --sections-from's")
     ap.add_argument("--workers", type=int, default=16, help="with --checkpoint or --exl3: converter processes")
     ap.add_argument("--drafter", metavar="DIR", help="with a qwen35 --checkpoint: a DFlash 2 block drafter (z-lab's "
                     "DFlash2DraftModel safetensors and config.json) added as dflash.* tensors; with a gemma4 "
@@ -1115,7 +1133,8 @@ def main():
     a = ap.parse_args()
     if a.exl3 and (a.verify or a.dspark or a.dfly or a.into or a.undo_dir or a.roll_back or a.requant_dense_q6k
                    or a.experts_mxfp8 or a.mlp_nvfp4 or a.dense_q6k):
-        ap.error("--exl3 takes --sections-from, --out, --dense-q8-0, --name, --workers and --force, and no other operation")
+        ap.error("--exl3 takes --sections-from, --out, --dense-q8-0, --chat-template, --name, --workers and --force, "
+                         "and no other operation")
     if a.mlp_nvfp4 and (not a.checkpoint or a.sections_from or a.requant_dense_q6k):
         ap.error("--mlp-nvfp4 goes with a gemma4 --checkpoint")
     if a.experts_mxfp8 and (not a.checkpoint or a.sections_from):
@@ -1156,9 +1175,11 @@ def main():
         if not a.sections_from or a.checkpoint or a.gguf or a.mmproj or a.mtp_source or a.mtp_dense or a.draft_vocab \
                 or a.compat_bf16 or a.no_vision or a.stream_shards or a.drafter or a.head or a.dry_run or a.dflash2 \
                 or a.nvfp4 or a.hf_dir:
-            ap.error("--exl3 takes --sections-from, --out, --dense-q8-0, --name, --workers and --force")
+            ap.error("--exl3 takes --sections-from, --out, --dense-q8-0, --chat-template, --name, --workers and --force")
         if not Path(a.exl3).is_dir():
             ap.error(f"missing input: {a.exl3}")
+        if a.chat_template and not Path(a.chat_template).is_file():
+            ap.error(f"missing input: {a.chat_template}")
         from_exl3(a)
         return
     if a.sections_from and a.checkpoint:
