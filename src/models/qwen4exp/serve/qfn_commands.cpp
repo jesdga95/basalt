@@ -294,6 +294,9 @@ void QfnRuntime::governor_start() {
         // The share of what the pool asked for that has to go un-given before a worker is given up, and the share
         // that lets the ladder climb back.
         constexpr double kRefusedShed = 0.25, kRefusedCalm = 0.10;
+        // The held windows (in samples) that move one rung: load that starves the pool, quiet that serves it, and the
+        // slow windows for a worker owed back; `kBeat` repeats the readings to the log.
+        constexpr int kShedWindow = 3, kFastWindow = 17, kSlowWindow = 150, kBeat = 50;
         // A worker is worth giving up to someone else. Refusal alone cannot tell the two cases apart: when it is the
         // process itself that fills the machine -- a long prompt's prefill beside two decodes, its GPU waiters
         // spinning -- its pool workers wait for CPU too, and handing a core to another of its own threads slows the
@@ -306,7 +309,7 @@ void QfnRuntime::governor_start() {
         double s1 = 0, s2 = 0, s3 = 0;   // external busy cores
         double g1 = 0, g2 = 0, g3 = 0;   // cores refused of the workers taking work, or -1 where there is no record
         std::vector<int> wids;           // those workers' thread ids, rebuilt whenever the ladder moves
-        int ticks = 0, over = 0, under = 0, roomy = 0, calm = 0;
+        int ticks = 0, over = 0, under = 0, roomy = 0, calm = 0, beat = 0;
         while (!gov_quit_.load()) {
             std::this_thread::sleep_for(std::chrono::milliseconds(600));
             // Reading and demand are the same threads: `asked` counts the workers that take work now, and the refusal
@@ -340,20 +343,29 @@ void QfnRuntime::governor_start() {
             // rung and be told to give it back every half minute or so, which is a shed stall every half minute.
             roomy = served && ext <= cores - (asked + 1) ? roomy + 1 : 0;
             calm = ext < hi && served ? calm + 1 : 0;
-            if (over >= 3 && cur > floor_k) {   // load held across the window: yield one rung; each further one needs its own
+            if (over >= kShedWindow && cur > floor_k) {   // load held across the window: yield one rung; each further one needs its own
                 const int want = pool.set_active_workers(cur - 1);
                 basalt::log::info("basalt serve",
                                   "cpu governor: %.1f external busy cores > %.1f, %.1f of the %.1f cores the pool asked for refused: pool workers %d -> %d",
                                   ext, hi, refused, asked, cur, want);
                 over = 0; under = 0; roomy = 0;
-            } else if (cur < n && (under >= 17 || roomy >= 150 || calm >= 150)) {   // one rung back per held window
+            } else if (cur < n && (under >= kFastWindow || roomy >= kSlowWindow || calm >= kSlowWindow)) {   // one rung back per held window
                 const int want = pool.set_active_workers(cur + 1);
                 basalt::log::info("basalt serve", "cpu governor: %.1f external busy cores, %s: pool workers %d -> %d", ext,
-                                  under >= 17 ? "below the fast floor held ~10s"
-                                              : roomy >= 150 ? "room for it beside the machine's owner held ~90s"
-                                                             : "below the shed trigger held ~90s",
+                                  under >= kFastWindow ? "below the fast floor held ~10s"
+                                                       : roomy >= kSlowWindow ? "room for it beside the machine's owner held ~90s"
+                                                                              : "below the shed trigger held ~90s",
                                   cur, want);
                 over = 0; under = 0; roomy = 0; calm = 0;
+            }
+            if (++beat >= kBeat) {   // the readings the ladder judges on, repeated: a pool that never moves leaves no trace otherwise
+                beat = 0;
+                basalt::log::info("basalt serve",
+                                  "cpu governor: %.1f external busy cores, %.1f of the %.1f the pool asked for refused, "
+                                  "pool at %d of %d workers (floor %d): a worker goes above %.1f crowded cores and %.1f "
+                                  "refused, one back below %.2f; held %d/%d to shed, %d/%d fast back, %d/%d for room",
+                                  ext, refused, asked, cur, n, floor_k, cores - asked, kRefusedShed * asked, lo,
+                                  over, kShedWindow, under, kFastWindow, roomy, kSlowWindow);
             }
         }
     });
