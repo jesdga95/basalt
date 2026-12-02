@@ -615,7 +615,12 @@ protected:
         }
     }
 
-    bool batch_stage(const model::BatchView& v, model::GraphLru<core::CapturedGraph>::Key& key, std::string&) override {
+    bool batch_stage(const model::BatchView& v, model::GraphLru<core::CapturedGraph>::Key& key, std::string& err) override {
+        if (v.n < 1 || v.n > kernels::kWindowSegsMax) {
+            err = "dense batch window of " + std::to_string(v.n) + " segments exceeds kWindowSegsMax (" +
+                  std::to_string(kernels::kWindowSegsMax) + ")";
+            return false;
+        }
         for (int i = 0; i < v.n; ++i) {
             Session& se = *static_cast<Session*>(v.ss[i]);
             if (se.drafter_)

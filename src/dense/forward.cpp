@@ -1045,6 +1045,7 @@ void batch_body(Model& m, const BatchSeg* segs, int S) {
 }
 
 void stage_batch(Model& m, const BatchSeg* segs, int S, const int32_t* tokens, const int32_t* pos3) {
+    if (S < 1 || S > kernels::kWindowSegsMax) return;
     WindowScratch& b = m.ws;
     const cudaStream_t s = segs[0].st->stream;
     if (m.ws_done) cudaStreamWaitEvent(s, m.ws_done, 0);
@@ -1107,6 +1108,11 @@ bool launch_batch(Model& m, const BatchSeg* segs, int S, const int32_t* tokens, 
 }  // namespace
 
 bool forward_batch(Model& m, const BatchSeg* segs, int S, const int32_t* tokens, const int32_t* pos3, std::string& err) {
+    if (S < 1 || S > kernels::kWindowSegsMax) {
+        err = "dense batch window of " + std::to_string(S) + " segments exceeds kWindowSegsMax (" +
+              std::to_string(kernels::kWindowSegsMax) + ")";
+        return false;
+    }
     if (m.split) {   // the later cards' sessions, their graphs first: each waits for the residual from the card before it
         lower_flags(*m.hand);
         if (m.split_model->hand != nullptr && m.split_model->hand != m.hand) lower_flags(*m.split_model->hand);
