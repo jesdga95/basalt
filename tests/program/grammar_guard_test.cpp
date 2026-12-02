@@ -1024,6 +1024,57 @@ int run_grammar_guard_test() {
             CHECK(seqn_off == target && seqn_on == target); // 100% bitwise identical with noisy drafter too!
             CHECK(wn_on < wn_off && rn_on < rn_off);        // fewer windows AND fewer total verify rows!
         }
+        {   // Fast paths: thinking passthrough + mid-window think_close, inactive regex trigger with long prose,
+            // ban_think-only pruning, and record_stats=false.
+            // 1. Thinking block with eager JSON grammar: pure think drafts pass through untouched; mid-window
+            //    think_close followed by illegal JSON draft prunes and appends forced '{'.
+            Guard gt(pv);
+            const int64_t think_prompt[] = {6};   // <think>
+            CHECK(gt.begin(jo, think_prompt, 1, err));
+            int32_t td[6] = {12, 12, 12};
+            auto r1 = gt.refine_drafts(td, 3, 6, true, true);
+            CHECK(r1.n == 3 && !r1.pruned && !r1.added);
+            int32_t out_p[4] = {};
+            CHECK(gt.propose_drafts(4, out_p) == 0);   // nothing proposed while thinking
+            int32_t td2[6] = {12, 7, 12};   // text, </think>, illegal 'hello' (grammar expects '{')
+            auto r2 = gt.refine_drafts(td2, 3, 6, true, true);
+            CHECK(r2.pruned && r2.added && r2.n == 3 && td2[0] == 12 && td2[1] == 7 && td2[2] == 0);
+
+            // 2. record_stats=false leaves drafts_pruned() and drafts_proposed() untouched.
+            const int64_t p0 = gt.drafts_pruned(), a0 = gt.drafts_proposed();
+            int32_t td3[6] = {12, 7, 12};
+            auto r3 = gt.refine_drafts(td3, 3, 6, true, true, false);
+            CHECK(r3.pruned && r3.added && gt.drafts_pruned() == p0 && gt.drafts_proposed() == a0);
+
+            // 3. Inactive lazy regex trigger with >64 bytes of prose: drafts pass cleanly without copying tail_.
+            ToolForm rtf = saved_tf;
+            rtf.trigger_pattern = R"(<tool_call>\s*)";
+            set_tool_form(rtf);
+            Guard gr(pv);
+            const std::string regex_g =
+                R"({"kind":"tools","tools":[{"name":"f","parameters":{"type":"object","properties":{"a":{"type":"integer"}},"required":["a"]}}],"tool_choice":"auto"})";
+            CHECK(gr.begin(regex_g, nullptr, 0, err));
+            std::vector<int32_t> long_prose(32, 12);   // 32 * "hello" = 160 bytes in tail_
+            CHECK(gr.scan(long_prose.data(), (int) long_prose.size(), 0) == -1);
+            int32_t rd[4] = {12, 12, 12};
+            auto rr = gr.refine_drafts(rd, 3, 4, true, true);
+            CHECK(rr.n == 3 && !rr.pruned && !rr.added);
+            CHECK(gr.propose_drafts(4, out_p) == 0);
+
+            // 4. ban_think-only (!has_grammar_): prunes <think> without cloning GrammarState.
+            set_reply_form({"<|thought|>", "<|end_block|>", "<|start|>", "<|answer|>"});
+            const std::string bvocab =
+                R"({"<|start|>":0,"<|thought|>":1,"<|end_block|>":2,"<|answer|>":3,"hello":4,"<|end|>":5})";
+            const std::string btypes = "[3,3,3,3,1,3]";
+            PackVocab bpv;
+            CHECK(vocab_from_pack(bvocab, btypes, 6, {5}, bpv, err));
+            Guard gb(bpv);
+            CHECK(gb.begin(R"({"kind":"text","think":false})", nullptr, 0, err));
+            CHECK(gb.on());
+            int32_t bd[4] = {4, 1, 4};   // hello, <|thought|> (banned), hello
+            auto rb = gb.refine_drafts(bd, 3, 4, true, true);
+            CHECK(rb.pruned && !rb.added && rb.n == 1 && bd[0] == 4);
+        }
         set_tool_form(saved_tf);
         set_reply_form(saved_rf);
     }

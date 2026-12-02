@@ -71,7 +71,7 @@ Flow Request::decode_loop(B& b) {
                     const int n_in = T - 1;
                     const int cap = (int) std::min<int64_t>((int64_t) (most - 1), std::max<int64_t>(0, max_new - produced_n - 1));
                     const int max_k = std::max(n_in, cap);
-                    const bool allow_extend = from_sfx || req_temperature <= 0.0f;
+                    const bool allow_extend = from_sfx || req_sp.greedy || req_temperature <= 0.0f;
                     const auto gr = gguard->refine_drafts(window.data() + 1, n_in, max_k, b.can_grammar_draft(), allow_extend);
                     if (gr.pruned || gr.added) {
                         T = gr.n + 1;

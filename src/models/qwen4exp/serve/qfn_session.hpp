@@ -23,7 +23,7 @@ public:
     basalt::model::Result decode_kept(basalt::model::ModelSession* const* sessions, const int* kept, int n) override;
     int max_window() const override;
     int own_window(const float* chance, int n) const override;
-    bool copy_drafts() const override { return true; }
+    bool copy_drafts() const override { return max_window() > 1; }   // a window of one row has nothing to copy
     basalt::model::Result draft_begin(int32_t anchor, int64_t pos, int n) override;
     void set_draft_launch_hook(const std::function<void()>* hook) override { e_.solo_hook_ = hook; }
     basalt::model::Result draft_batch(basalt::model::ModelSession* const* peers, const int32_t* anchors, const int64_t* pos,
