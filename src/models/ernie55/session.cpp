@@ -1926,6 +1926,7 @@ private:
     // MMQ path at all. prompt_rows_ is the width all of them hold (the same doubling plan usually gives them all one).
     bool open_prompt(int total, std::string& err) {
         int rows = 0;
+        bool share_room_ok = split_ && !same_dev_ && total >= kMinSplitShareTokens;
         for (int c = 0; c < nc_; ++c) {
             ToCard there{*this, c};
             if (!big_.ready && !open_prompt_card(total, err)) {
@@ -1933,9 +1934,14 @@ private:
                 return false;
             }
             rows = rows == 0 ? big_.rows : std::min(rows, big_.rows);
+            if (share_room_ok) {
+                size_t free_b = 0, total_b = 0;
+                if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b < kMmqHeadroom + kSplitShareRoom)
+                    share_room_ok = false;
+            }
         }
         prompt_rows_ = rows;
-        if (split_ && !same_dev_ && !split_share_[0] && !split_share_[1]) open_split_shares(total);
+        if (share_room_ok && !split_share_[0] && !split_share_[1]) open_split_shares(total);
         return true;
     }
 
@@ -1967,8 +1973,8 @@ private:
             want = std::min(want, kMaxPromptChunk);
             // Cap `want` to what fits in free VRAM plus this card's lendable tier slots so a wide prompt on a tight
             // card stays in partial lend at the largest width that fits instead of falling through to lend_all().
-            const uint64_t cap_share_room =
-                (split_ && !same_dev_ && total >= kMinSplitShareTokens) ? kSplitShareRoom : 0;
+            // Never halve `want` (e.g. 32K -> 16K) just to fit optional split PeerShare staging: one 32K expert sweep
+            // beats two 16K sweeps with PeerShare.
             size_t free_b = 0, total_b = 0;
             if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
                 const uint64_t floor_b = tier ? tier->free_floor() : 0;
@@ -1982,7 +1988,7 @@ private:
                     uint64_t need = 0;
                     std::string pe;
                     make_prompt_bufs(probe, want, pe, &need);
-                    if (need + kMmqHeadroom + cap_share_room <= room) break;
+                    if (need + kMmqHeadroom <= room) break;
                     want /= 2;
                 }
             }
@@ -2002,7 +2008,8 @@ private:
         if (tier && tier->partial_lend()) {
             struct Try {
                 int r;
-                uint64_t ring;   ///< ring bytes to leave room for beside the chunk
+                uint64_t ring;    ///< ring bytes to leave room for beside the chunk
+                uint64_t share;   ///< optional split PeerShare headroom beside the chunk
             };
             std::vector<Try> tries;
             uint64_t want_need = 0;
@@ -2014,18 +2021,28 @@ private:
             const int rcap =
                 (!split_ && total >= kRingRows && want >= kRingRows) ? ring_target_cap(want_need + kMmqHeadroom) : 0;
             const uint64_t ring_need = rcap > 0 ? expert_ring_bytes(rcap) : 0;
-            tries.push_back({want, ring_need});
-            if (ring_need > 0) tries.push_back({want, 0});   // the ring is what a long chunk pays for, R is not
-            else
-                for (int R = want / 2; R >= kMaxDecodeWindow * 2; R /= 2) tries.push_back({R, 0});
             const uint64_t share_room = (split_ && !same_dev_ && total >= kMinSplitShareTokens) ? kSplitShareRoom : 0;
+            if (share_room > 0) {
+                // Prefer full `want` with PeerShare, then full `want` without PeerShare before ever halving `want`.
+                tries.push_back({want, 0, share_room});
+                tries.push_back({want, 0, 0});
+                for (int R = want / 2; R >= kMaxDecodeWindow * 2; R /= 2) {
+                    tries.push_back({R, 0, share_room});
+                    tries.push_back({R, 0, 0});
+                }
+            } else {
+                tries.push_back({want, ring_need, 0});
+                if (ring_need > 0) tries.push_back({want, 0, 0});   // the ring is what a long chunk pays for, R is not
+                else
+                    for (int R = want / 2; R >= kMaxDecodeWindow * 2; R /= 2) tries.push_back({R, 0, 0});
+            }
             for (const Try& t : tries) {
                 PromptBufs probe;
                 uint64_t need = 0;
                 std::string pe;
                 make_prompt_bufs(probe, t.r, pe, &need);
-                if (!tier->lend(need + t.ring + kMmqHeadroom + share_room)) {
-                    if (m_.flags().diag_rows > 0 && t.ring == 0) break;   // --diag-rows tests exactly the width it asked for
+                if (!tier->lend(need + t.ring + kMmqHeadroom + t.share)) {
+                    if (m_.flags().diag_rows > 0 && t.ring == 0 && t.share == 0) break;   // --diag-rows tests exactly the width it asked for
                     continue;
                 }
                 // From the byte lend() gives up, `lent_` says the tier owns VRAM again: every way out of this function
@@ -2035,7 +2052,7 @@ private:
                     // MMQ allocates its stream-k buffers on its first launches: a chunk that left the card no room
                     // for them ended the engine
                     size_t free_b = 0, total_b = 0;
-                    if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b >= kMmqHeadroom + share_room) {
+                    if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b >= kMmqHeadroom) {
                         open_prompt_ring(total, t.r);
                         return true;
                     }
