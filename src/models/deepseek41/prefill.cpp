@@ -537,6 +537,18 @@ private:
             staged[k] = 1;
             return true;
         };
+        // rows_all (and the raw staging beside it) holds one layer's rows per card: the next layer is staged ahead only
+        // once the staged one has been used, or its copies would land under the layer still reading them.
+        bool held[2] = {false, false};
+        const auto stage_ahead = [&](int il) -> bool {
+            const size_t nk = next_unstaged();
+            if (nk >= en.layers.size() || en.layers[nk] == il) return true;
+            const int c = m_.card_of(en.layers[nk]);
+            if (held[c] || !m_.engram_reader().ready(cur.tickets[nk])) return true;
+            if (!stage_one(nk)) return false;
+            held[c] = true;
+            return true;
+        };
         float* pre_prev = nullptr;
         HcArgs hca;
         hca.n_embd = (int) n;
@@ -567,12 +579,7 @@ private:
             if (nc_ > 1 && il == xcut_ && !hand_off(T, pre_prev)) return false;   // the layers from here run on card 1
             // A later Engram layer's rows are dequantized and copied as soon as their reads have landed, under the
             // layers before it: the CPU never waits on the SSD to start them, and the layer only waits for the rest.
-            if (!embd) {
-                const size_t nk = next_unstaged();
-                if (nk < en.layers.size() && en.layers[nk] != il && m_.engram_reader().ready(cur.tickets[nk]) &&
-                    !stage_one(nk))
-                    return false;
-            }
+            if (!embd && !stage_ahead(il)) return false;
             for (size_t k = 0; k < en.layers.size(); ++k) {
                 if (en.layers[k] != il || embd) continue;   // picture rows get no Engram contribution
                 if (!staged[k] && !stage_one(k)) return false;   // the reads had not landed yet: wait here
@@ -593,6 +600,8 @@ private:
                 ea.n_embd = (int) n;
                 engram_apply(cd.kv_dev, (const float*) gw->ptr, nullptr, T, ea, cd.x, st);
                 DS_CUDA(cudaEventRecord(cd.stage_free, st));   // rows_all is free once this layer's use runs
+                held[card] = false;
+                if (!stage_ahead(il)) return false;
             }
 
             // past layer yl only the rows from the cut on; at it every row reaches the attention sublayer's input
