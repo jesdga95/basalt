@@ -112,7 +112,7 @@ public:
     /// Whether a capture or a read of `need` bytes of RAM may go ahead: only while the RAM guard reads its level as ok,
     /// and with `floor` left free after it (the disk tier's floor sits above the guard's). `verdict` gets the check
     /// that decided and the host RAM available at that instant.
-    bool capture_admit(uint64_t need, uint64_t floor, basalt::core::Admission* verdict = nullptr);
+    virtual bool capture_admit(uint64_t need, uint64_t floor, basalt::core::Admission* verdict = nullptr);
     /// The refusal of a capture of `tokens` tokens (a snapshot of `snapshot_bytes`): counted, and said in the log once
     /// per episode, at warn level, while admission stays closed. `what` names the step ("parking", "disk write").
     void refuse_parking(const basalt::core::Admission& why, const char* what, size_t tokens, uint64_t snapshot_bytes);
@@ -134,6 +134,11 @@ public:
     /// when it is on and holds no copy of them yet, the others are dropped), the checkpoint blocks kept for reuse are
     /// freed and the heap's free pages return to the OS. The checkpoints stay: a request may already resume from one.
     void shed_if_low();
+    /// capture_admit for a step of the disk tier that takes no whole image (a write from a session, a read with the
+    /// K/V left in its files).  When RAM refuses it while the RAM tier holds conversations, those leave for the disk
+    /// tier until RAM admits it or none is left to go (conversation_cache_to_store), and the caller waits for the
+    /// writer.  The disk tier's index may change.
+    bool admit_streamed(uint64_t need, uint64_t floor);
     /// From READY on the RAM guard watches MemAvailable against the reserve (--ram-reserve-mib); with 0 it never
     /// starts. The disk tier keeps a GiB above that floor either way.
     void start_guard();
@@ -392,9 +397,9 @@ public:
     // expert-cache slots its cells hold have then cost that work about what moving it out and back costs, both
     // in proportion to its tokens.  From then on, the VRAM a session is short of comes from it before the expert
     // cache's slots, and an idle engine moves it out to regrow the cache.  It goes to the RAM tier outside its
-    // budget when RAM admits it, else it stays only on the disk tier when that holds it, else in VRAM; its next
-    // turn reads it back like any parked conversation.  Before a prompt is refused for want of VRAM, any idle
-    // conversation goes.
+    // budget when RAM admits it, else to the disk tier (nothing is copied when that holds it), else it stays in
+    // VRAM; its next turn reads it back like any parked conversation.  Before a prompt is refused for want of VRAM,
+    // any idle conversation goes.
     static constexpr double kParkAfterBusy = 15.0;
     /// the solo session's conversation while a request works in another slot (that request's, moved out of `live`)
     struct SoloBook {
