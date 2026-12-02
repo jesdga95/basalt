@@ -315,7 +315,6 @@ private:
     bool wedged_ = false;
     bool loaded_ = false;          ///< attach finished: settle_start may run
     bool start_settled_ = false;   ///< settle_start succeeded
-    std::vector<std::pair<int32_t, int32_t>> spill_order_;
     std::vector<void*> copy_;
     CopyHeat heat_;
     std::vector<size_t> copy_slots_;   ///< the paid copies' pairs in range order

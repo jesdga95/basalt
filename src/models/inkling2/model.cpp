@@ -531,13 +531,16 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
             const bool vmm = core::vmm::supported();
             const uint64_t vg = vmm ? core::vmm::granularity() : 0;
             uint64_t full = 0;
+            std::vector<uint64_t> resident;   // [layer] what load_experts maps for a layer that keeps every expert
+            resident.reserve((size_t) g.n_layers);
             for (int l = 0; l < g.n_layers; ++l) {
                 const ExpertLayer& el = pack_.experts[(size_t) l];
                 const uint64_t eb = (uint64_t) g.n_expert * stride[(size_t) l];
                 const uint64_t past = std::max<uint64_t>(
                     16, std::max(prefill::mmq::read_past_bytes(el.gu_type, g.n_embd),
                                  prefill::mmq::read_past_bytes(el.d_type, g.n_ff_exp)));
-                full += vg ? (eb + past + vg - 1) / vg * vg : eb + past;
+                resident.push_back(vg ? (eb + past + vg - 1) / vg * vg : eb + past);
+                full += resident.back();
             }
             // include the margin for tables, maps and driver rounding before deciding whether anything must spill: it
             // follows the bytes the pool backs, so a small run is not charged a big card's figure
@@ -561,7 +564,7 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
                 }
                 std::vector<int> visits((size_t) g.n_layers, 0);
                 for (const Visit& v : g.visits) ++visits[(size_t) v.layer];
-                if (!plan_spill(g.n_layers, g.n_expert, stride, core::vmm::granularity(), rank, short_b, keep, spill_, err, visits)) {
+                if (!plan_spill(g.n_layers, g.n_expert, stride, vg, rank, short_b, keep, spill_, err, visits, resident)) {
                     // say what would fit: with every expert in RAM the card keeps the staging and the slots, and the pool
                     // and its margin must fit what is left
                     const uint64_t kept = kept_on(0);
@@ -574,19 +577,7 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
                 }
                 has_spill_ = spill_.any();
                 if (has_spill_) {
-                    // the RAM experts, the most routed first (the profile's order; without one, higher-visit layers first in turn)
-                    for (const auto& [l, e] : rank)
-                        if (!spill_.slot[(size_t) l].empty() && spill_.slot[(size_t) l][(size_t) e] >= g.n_expert - spill_.n_spill[(size_t) l])
-                            spill_order_.emplace_back(l, e);
-                    if (rank.empty()) {
-                        for (int e = 0; e < g.n_expert; ++e)
-                            for (int l = g.n_layers - 1; l >= 0; --l)
-                                if (!on_card(l, e)) spill_order_.emplace_back(l, e);
-                        std::stable_sort(spill_order_.begin(), spill_order_.end(), [&](const auto& a, const auto& b) {
-                            return std::max(1, visits[(size_t) a.first]) > std::max(1, visits[(size_t) b.first]);
-                        });
-                    }
-                    heat_.start((size_t) g.n_layers * g.n_expert, g.n_expert, spill_order_, visits);
+                    heat_.start((size_t) g.n_layers * g.n_expert, g.n_expert, spill_.ram, visits);
                     uint64_t ram = 0;
                     for (int l = 0; l < g.n_layers; ++l) ram += (uint64_t) spill_.n_spill[(size_t) l] * stride[(size_t) l];
                     basalt::log::info("basalt inkling2",
@@ -903,7 +894,7 @@ uint64_t InklingModel::peer_room(size_t) const { return peer_->room(); }
 model::PeerSpec InklingModel::peer_spec() const {
     model::PeerSpec s;
     s.deal = model::PeerDeal::Experts;
-    for (const auto& [l, e] : spill_order_) s.unit.push_back((layers_[(size_t) l].expert_stride + 255) / 256 * 256);
+    for (const auto& [l, e] : spill_.ram) s.unit.push_back((layers_[(size_t) l].expert_stride + 255) / 256 * 256);
     s.reserve = prompt_bytes(pack_.geo) + kPeerSpare;
     return s;
 }
@@ -913,10 +904,10 @@ bool InklingModel::peer_place(const model::PeerPlacement& p, std::string& err) {
     const int ne = g.n_expert;
     std::vector<uint8_t> mine((size_t) g.n_layers * ne, 0);
     peer_n_.assign((size_t) g.n_layers, 0);
-    for (size_t i = 0; i < spill_order_.size(); ++i)
+    for (size_t i = 0; i < spill_.ram.size(); ++i)
         if (p.owner[i] >= 1) {
-            mine[(size_t) spill_order_[i].first * ne + spill_order_[i].second] = 1;
-            ++peer_n_[(size_t) spill_order_[i].first];
+            mine[(size_t) spill_.ram[i].first * ne + spill_.ram[i].second] = 1;
+            ++peer_n_[(size_t) spill_.ram[i].first];
         }
     // the slots: layer by layer, the layer's experts in expert order, then a zeroed guard (the products read past the last
     // expert's down rows, as kSlotGuard says)
@@ -1075,9 +1066,9 @@ model::Result InklingModel::attach(const model::LoadRequest&, std::vector<std::u
 bool InklingModel::copy_range() {
     if (copies_va_) return true;
     const uint64_t gran = core::vmm::granularity();
-    if (spill_order_.empty() || !gran) return false;
+    if (spill_.ram.empty() || !gran) return false;
     std::vector<uint64_t> strides;
-    for (const auto& [l, e] : spill_order_) strides.push_back(layers_[(size_t) l].expert_stride);
+    for (const auto& [l, e] : spill_.ram) strides.push_back(layers_[(size_t) l].expert_stride);
     copy_lay_.gran = gran;
     copy_reserved_ = copy_layout(strides, gran).bytes();
     copy_slots_.reserve(strides.size());
@@ -1146,7 +1137,7 @@ void InklingModel::sync_room() {
 std::vector<size_t> InklingModel::copy_candidates() const {
     const size_t ne = geo().n_expert;
     std::vector<size_t> pairs;
-    for (const auto& [l, e] : spill_order_) {
+    for (const auto& [l, e] : spill_.ram) {
         const size_t pair = (size_t) l * ne + e;
         if (!copy_[pair]) pairs.push_back(pair);
     }
@@ -1186,7 +1177,7 @@ bool InklingModel::publish_copy(size_t pair, const void* ptr) {
 }
 
 uint64_t InklingModel::promote(uint64_t keep_free) {
-    if (copies_retired_ || wedged() || (size_t) promoted() == spill_order_.size()) return 0;
+    if (copies_retired_ || wedged() || (size_t) promoted() == spill_.ram.size()) return 0;
     return promote_pairs(by_score_desc(heat_, copy_candidates()), keep_free + late_room());
 }
 
@@ -1471,9 +1462,9 @@ bool InklingModel::set_prompt_arena(uint8_t* base, uint64_t bytes) {
 // path's view of the staging) stay as they are.
 bool InklingModel::loan_ready() {
     if (loan_state_ != 0) return loan_state_ > 0;
-    if (!copies() || sessions() != 1 || cards() != 1 || !loan_arena_ || spill_order_.empty() || !core::vmm::supported()) return false;
+    if (!copies() || sessions() != 1 || cards() != 1 || !loan_arena_ || spill_.ram.empty() || !core::vmm::supported()) return false;
     loan_state_ = -1;
-    if (cudaHostAlloc((void**) &loan_addr_, spill_order_.size() * sizeof(unsigned long long), cudaHostAllocPortable) != cudaSuccess) {
+    if (cudaHostAlloc((void**) &loan_addr_, spill_.ram.size() * sizeof(unsigned long long), cudaHostAllocPortable) != cudaSuccess) {
         cudaGetLastError();
         loan_addr_ = nullptr;
         return false;

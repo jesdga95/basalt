@@ -72,9 +72,122 @@ int main() {
     expect(plan_spill(L, E, stride, gran, {}, 0, 10, p, err, visits) &&
                p.n_spill[0] == E && p.n_spill[1] == E && p.n_spill[2] == E && p.n_spill[3] == E - 10,
            "visits without profile: looped layer spills once single-visit layers are all in RAM");
+    // the RAM pairs, the most routed first: the profile's order of the ones in RAM; without one, expert by expert with the
+    // last layer first, more-visit layers ahead
+    {
+        const auto in_ram = [&](const SpillPlan& s, int l, int e) {
+            return !s.slot[(size_t) l].empty() && s.slot[(size_t) l][(size_t) e] >= E - s.n_spill[(size_t) l];
+        };
+        const auto by_profile = [&](const SpillPlan& s, const std::vector<std::pair<int32_t, int32_t>>& r) {
+            std::vector<std::pair<int32_t, int32_t>> o;
+            for (const auto& [l, e] : r)
+                if (in_ram(s, l, e)) o.emplace_back(l, e);
+            return o;
+        };
+        const auto in_turn = [&](const SpillPlan& s, const std::vector<int>& v) {
+            std::vector<std::pair<int32_t, int32_t>> o;
+            for (int e = 0; e < E; ++e)
+                for (int l = L - 1; l >= 0; --l)
+                    if (in_ram(s, l, e)) o.emplace_back(l, e);
+            std::stable_sort(o.begin(), o.end(), [&](const auto& a, const auto& b) {
+                const int va = v.empty() ? 1 : std::max(1, v[(size_t) a.first]), vb = v.empty() ? 1 : std::max(1, v[(size_t) b.first]);
+                return va > vb;
+            });
+            return o;
+        };
+        std::vector<std::pair<int32_t, int32_t>> shuffled = rank;
+        std::shuffle(shuffled.begin(), shuffled.end(), std::mt19937(7));
+        bool ok = true;
+        for (int64_t k : {1, 9, 23, 40, 63}) {
+            const int64_t cap = L * E - k;
+            ok = ok && plan_spill(L, E, stride, gran, rank, 0, cap, p, err) && (int64_t) p.ram.size() == p.spilled &&
+                 p.ram == by_profile(p, rank);
+            ok = ok && plan_spill(L, E, stride, gran, shuffled, 0, cap, p, err, visits) && p.ram == by_profile(p, shuffled);
+            ok = ok && plan_spill(L, E, stride, gran, {}, 0, cap, p, err) && p.ram == in_turn(p, {});
+            ok = ok && plan_spill(L, E, stride, gran, {}, 0, cap, p, err, visits) && p.ram == in_turn(p, visits);
+        }
+        expect(ok, "the RAM pairs, the most routed first");
+        expect(plan_spill(L, E, stride, gran, rank, 0, -1, p, err) && p.ram.empty(), "no spill, no RAM pairs");
+    }
+    // the plan's device bytes and staging, against the sum over every layer, with mixed strides that round differently: a
+    // cap at each count stops the plan at each step it can stop at (the rounding and the staging can keep it going past
+    // the cap, or to every expert and a refusal, which leaves the plan's bytes as well)
+    {
+        std::mt19937 g(99);
+        bool ok = true;
+        for (int trial = 0; trial < 6 && ok; ++trial) {
+            const int tl = 3 + (int) (g() % 6), te = 4 + (int) (g() % 13);
+            std::vector<uint64_t> st((size_t) tl);
+            for (uint64_t& s : st) s = 100000 + g() % 9000000;
+            std::vector<std::pair<int32_t, int32_t>> pr;
+            for (int l = 0; l < tl; ++l)
+                for (int e = 0; e < te; ++e) pr.emplace_back(l, e);
+            std::shuffle(pr.begin(), pr.end(), g);
+            for (int profile = 0; profile < 2 && ok; ++profile)
+                for (int64_t cap = tl * te - 1; cap >= 0 && ok; --cap) {
+                    SpillPlan s;
+                    plan_spill(tl, te, st, gran, profile ? pr : std::vector<std::pair<int32_t, int32_t>>{}, 0, cap, s, err);
+                    uint64_t d = 0, staging = 0;
+                    for (int l = 0; l < tl; ++l) {
+                        const uint64_t all = (uint64_t) te * st[(size_t) l];
+                        if (!s.n_spill[(size_t) l]) {
+                            d += all;
+                            continue;
+                        }
+                        const uint64_t own = ((uint64_t) (te - s.n_spill[(size_t) l]) * st[(size_t) l] + gran - 1) / gran * gran;
+                        d += own;
+                        staging = std::max(staging, (all + kSlotGuard + gran - 1) / gran * gran - own);
+                    }
+                    ok = s.spilled >= tl * te - cap && s.staging == staging && s.device == d + staging;
+                }
+        }
+        expect(ok, "the running device bytes and staging match the sum over every layer at every step");
+    }
     // more than the experts can give
     SpillPlan q;
     expect(!plan_spill(L, E, stride, gran, rank, p.full + 1, -1, q, err) && !err.empty(), "an impossible need fails");
+    // a cap every expert meets, with nothing to free: none leave (one that left would free nothing until it covered the
+    // staging, so the plan used to move several)
+    for (int64_t cap : {(int64_t) L * E, (int64_t) L * E + 100})
+        expect(plan_spill(L, E, stride, gran, rank, 0, cap, q, err) && !q.any() && q.device == q.full,
+               "a cap at or above every expert, nothing needed: none leave");
+    {   // resident sizes as the loader maps a layer that keeps every expert (rounded, with its read-past bytes): the plan's
+        // bytes are the mapped bytes, and it frees no more than the need asks (unrounded sizes undercount what a spilled
+        // layer frees, so they spill more)
+        const uint64_t past = 4096;
+        std::vector<uint64_t> res((size_t) L);
+        uint64_t all = 0;
+        for (int l = 0; l < L; ++l) all += res[(size_t) l] = ((uint64_t) E * stride[(size_t) l] + past + gran - 1) / gran * gran;
+        bool exact = true, never_more = true, fewer = false;
+        for (uint64_t need_mib = 8; need_mib <= 200; need_mib += 4) {
+            SpillPlan a, b;
+            const uint64_t need_b = need_mib << 20;
+            const bool ok_a = plan_spill(L, E, stride, gran, rank, need_b, -1, a, err, {}, res);
+            const bool ok_b = plan_spill(L, E, stride, gran, rank, need_b, -1, b, err);
+            if (!ok_a) continue;
+            uint64_t mapped = a.staging;
+            for (int l = 0; l < L; ++l)
+                mapped += a.n_spill[(size_t) l] ? ((uint64_t) (E - a.n_spill[(size_t) l]) * stride[(size_t) l] + gran - 1) / gran * gran
+                                                : res[(size_t) l];
+            exact = exact && a.full == all && a.device == mapped && all >= mapped + need_b;
+            if (ok_b) {
+                never_more = never_more && a.spilled <= b.spilled;
+                fewer = fewer || a.spilled < b.spilled;
+            }
+        }
+        expect(exact, "resident sizes: the plan's bytes are the mapped bytes and free the need");
+        expect(never_more && fewer, "resident sizes: never more experts in RAM than unrounded sizes, fewer for some needs");
+        SpillPlan bad;
+        expect(!plan_spill(L, E, stride, gran, rank, 0, 0, bad, err, {}, std::vector<uint64_t>(3, 1)), "a resident size per layer");
+    }
+    {   // the refusal's shortfall in whole MiB, rounded up: 1000 bytes short is 1 MiB, not 0
+        SpillPlan all;
+        expect(plan_spill(L, E, stride, gran, rank, 0, 0, all, err), "every expert in RAM");
+        const uint64_t most = all.full - all.device;   // what every expert in RAM frees
+        expect(!plan_spill(L, E, stride, gran, rank, most + 1000, -1, q, err) &&
+                   err.find(" 1 MiB short") != std::string::npos,
+               "a shortfall under one MiB reads 1 MiB");
+    }
     // the staging plan against a slot-by-slot model, over random copies and routing: every slot a chunk reads holds its
     // expert, every slot the products can read into (after a read or kept one) is staged or guarded, adjacent RAM slots go
     // in one copy, and a slot neither read nor reachable is left alone
