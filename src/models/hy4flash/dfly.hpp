@@ -55,6 +55,7 @@ struct Pack;
 
 constexpr int kDflyBlock = 6;       ///< rows of a full block: the anchor and five masks
 constexpr int kDflyDrafts = kDflyBlock - 1;
+constexpr int kDflyMaxWindow = 8;   ///< widest decode window the model verifies (prompt lookup may exceed kDflyBlock)
 constexpr int kDflyTapRows = 16;    ///< rows of a window the tap keeps (the draft policy's widest window)
 constexpr int kDflyMaxLayers = 8;
 
@@ -130,11 +131,20 @@ public:
 private:
     std::map<std::string, void*> slots_;
     uint64_t bytes_ = 0;
+    int device_ = -1;
 };
 
 /// The pack's drafter queued onto `reads` (file `file`, device `device`) when `pack` has one: `out` is null otherwise.
 /// An error when it has one that does not fit the target (`geometry`).
 model::Result dfly_plan(const Pack& pack, core::LoadPlan& reads, int file, int device, std::unique_ptr<DflyWeights>& out);
+
+/// The target layers the pack's drafter reads (its KV and selection shares), false when the pack has none or the meta is
+/// broken. The layer split places every one of them on the drafter's card.
+bool dfly_target_layers(const Pack& pack, std::vector<int>& kv, std::vector<int>& idx, std::string& err);
+
+/// The device bytes the pack's drafter would take (its head screen and converted projections), false when the pack has one
+/// that does not parse. A split counts them for the head card before the weights are allocated.
+bool dfly_weight_bytes(const Pack& pack, uint64_t& bytes, std::string& err);
 
 /// The window row whose output chose the token at `pos`: row pos - 1 - pos0 of a window that began at `pos0`, when its hidden
 /// state (bit r of `hid_ok`) and every one of the `layers` selections (bits of sel_ok[r]) were kept; else -1.
@@ -164,7 +174,7 @@ public:
 
 private:
     DflyTap() = default;
-    int E_ = 0, cap_ = 0, layers_ = 0;
+    int E_ = 0, cap_ = 0, layers_ = 0, device_ = -1;
     std::vector<int> idx_layers_;
     float* hid_ = nullptr;
     int32_t* sel_ = nullptr;
@@ -179,7 +189,7 @@ class DflyRunner {
 public:
     struct Env {
         const DflyWeights* w = nullptr;
-        int device = 0;
+        int device = -1;
         std::function<bool(int32_t, float*)> embed;              ///< a token's embedding row (E floats, host)
         int sel_cap = 2056;                                      ///< cells of a selection
         bool fp8 = false;                                        ///< the target's caches hold --kv fp8 rows (kFp8RowBytes)
@@ -222,6 +232,7 @@ public:
     /// `fp8`: the target's sparse caches hold --kv fp8 rows.
     bool init(const DflyWeights* w, int sel_cap, int64_t ctx, std::function<bool(int32_t, float*)> embed,
               const std::string& dump, bool fp8, std::string& err);
+    void release() { tap_.reset(); runner_.reset(); row0_ = -1; pending_ = 0; }
     bool on() const { return runner_ != nullptr; }
     void begin_window(int64_t pos0) { if (tap_) tap_->begin_window(pos0); }
     void invalidate() { if (tap_) tap_->invalidate(); }

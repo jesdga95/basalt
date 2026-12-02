@@ -148,7 +148,7 @@ void seed_usage_from_prompt(std::vector<float>& usage, const std::vector<uint32_
 class QfnRequest;
 class QfnRuntime;
 
-// A batch slot as a session of the shared batch driver (docs/design/batching.md): its windows run on the runtime's
+// A batch slot as a session of the shared batch driver (docs/architecture/batching.md): its windows run on the runtime's
 // verifier over the slot's own state (Verifier::run_slot_segs), a window's kept rows are committed at once (decode_kept),
 // and its drafts come from the drafter's store of the slot, by the drafter's own length rule.
 class QfnSlotSession final : public basalt::model::BatchSession {
@@ -207,6 +207,7 @@ class QfnRuntime final : public Runtime, private Context {
 public:
     explicit QfnRuntime(Context& context)
         : Runtime(context.o, context.model_file, context.err, context.n_vocab, context.grammar_vocab), Context(context) {}
+    ~QfnRuntime() override;
     int init_before_input() override;
     int init_after_input() override;
     void after_input_start() override;
@@ -216,6 +217,8 @@ public:
     basalt::program::serve::LookupCounts lookup_counts() override;
     bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override;
     std::vector<CardFacts> card_facts() override;
+    void stats_peer_slots() override;
+    std::string peer_slots_sent;
     void at_exit() override;
     bool next_batch_window() override;
     basalt::model::ModelSession& slot_session(int b) override { return *slot_ss[(size_t) b]; }
@@ -258,12 +261,21 @@ private:
         int32_t first_now = -1;        // where its buffers are laid out now
         int64_t lent_chunk = 0;
         std::vector<std::pair<int32_t, int32_t>> lent;
+        // A read beside the decoding slots lays its buffers in memory of its own when the card has room for them:
+        // then no cache slot is lent, no table entry changes, and every window computes the experts where they lie.
+        void* own = nullptr;             // the buffers of a read beside decoding slots, null when the card had no room
+        uint64_t own_bytes = 0;          // the bytes `own` holds
+        bool own_now = false;            // the prompt path's layout sits in `own` now
     };
     std::vector<PfPart> pf_parts{};
     // A prompt read beside decoding slots lends at most this many cache slots, so their experts stay in the
     // cache, and its streamed ring is this deep (the loan shrinks with it); otherwise the ring is full depth.
     static constexpr int64_t kLendCapDecoding = 1216;
     static constexpr int kRingDecoding = 64;
+    // The free VRAM a read beside the decoding slots leaves above the reserve when it takes memory of its own: the
+    // cells the slots back while it runs (beside a read the elastic KV grows only out of free memory) and whatever
+    // else allocates meanwhile.
+    static constexpr uint64_t kOwnHeadroom = 1ull << 30;
     // A read of at most this many tokens runs alone even while slots decode: they wait for it (a few seconds at
     // most) and it lends and reads as on an idle engine.  A longer read goes beside them, within the limits above,
     // and so does the rest of one that gave way to a shorter request (in its chunk).
@@ -299,6 +311,8 @@ private:
     SplitDrive split_drive_b{};
     basalt::core::Verifier ver_b{};   // pipelined windows: the second chain over the same sessions (stage 0)
     void* pair_snap{};
+    std::vector<float*> hand_hosts{};
+    float* hb_host{};
     int n_stages{};
     bool pipe_on{};
     basalt::core::PoolMultiFn win_pool_fn{};
@@ -362,6 +376,9 @@ private:
     cudaEvent_t p2p_ev{};
     bool xq_unsettled{};
     std::vector<std::pair<int32_t, int32_t>> xq_released{};
+    std::vector<std::pair<int32_t, int32_t>> xq_spare_released{};
+    std::vector<uint8_t> xq_copy_ok{};
+    bool xq_word_failed{};
     int S{};
     int S_mtp{};
     std::vector<int32_t> res_at_start{};
@@ -433,7 +450,6 @@ private:
     Clock::time_point bt_start{};
     bool ov_active{};
     std::function<bool ()> ov_post{};   // what the overlapped read's thread does right after its last chunk
-    bool ov_post_done{};
 
     int64_t part_slots(const PfPart& p, int64_t c);
     uint64_t part_bytes(const PfPart& p, int32_t first);
@@ -443,7 +459,6 @@ private:
     int pcie_num_of(double f);
     basalt::core::Verifier& stage_verb(int st);
     bool fixed_experts(basalt::core::VerifyHits& h, int dev);
-    bool capture_admit(uint64_t need, uint64_t floor) override;
     bool park_current(size_t held, int64_t kept) override;
     bool gpu_sync_ok();
     bool checkpoint_at(int64_t L, std::vector<ConvCheckpoint>* parts = nullptr, bool defer = false,

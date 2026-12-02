@@ -2,20 +2,25 @@
 // See the header.  The activation quantizers and the row dot products here are ggml's (src/kernels/cpu/ggml), so an
 // IQ expert computes what llama.cpp's CPU backend computes for it.
 #include "basalt/kernels/cpu/native_expert.hpp"
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/expert.hpp"
 #include "basalt/kernels/cpu/iq_avx512.hpp"
 #include "basalt/kernels/cpu/iq_avx2.hpp"
+#include "basalt/kernels/cpu/iq1_avx2.hpp"
 #include "basalt/kernels/cpu/kq_avx2.hpp"
 #include "basalt/kernels/cpu/nvfp4_avx512.hpp"
 #include "basalt/kernels/cpu/nvfp4_avx2.hpp"
+#include "basalt/kernels/cpu/mxfp4_avx2.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/cpu/swiglu.hpp"
+#include "basalt/log.hpp"
 #include "basalt/platform/compiler.hpp"
 
 #include "basalt/ggml/ggml.h"
 
 #include <cmath>
 #include <cstdlib>
+#include <algorithm>
 #include <cstring>
 #include <vector>
 
@@ -24,7 +29,7 @@ namespace {
 
 const ggml_type_traits_cpu* traits(int type) { return ggml_get_type_traits_cpu((ggml_type) type); }
 
-SwiGlu glu_of(const NativeFmt& f) { return {f.swiglu_limit, f.gate_softcap, f.up_softcap}; }
+SwiGlu glu_of(const NativeFmt& f) { return {f.swiglu_limit, f.gate_softcap, f.up_softcap, f.gelu}; }
 
 // The gate/up rows through ggml's single-token dot, then the layer's SwiGLU.
 void gu_rows_ggml(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff, int r0,
@@ -72,6 +77,26 @@ void gu_rows_mixed(Rows rows, const NativeFmt& f, const uint8_t* blob, const voi
     }
 }
 
+void gu_rows_iq1_256(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff,
+                     int r0, int r1) {
+    const SwiGlu glu = glu_of(f);
+    constexpr int kTile = 64, kTok = 8;
+    float ub[kTok][kTile];
+    for (int t0 = 0; t0 < nt; t0 += kTok) {
+        const int m = nt - t0 < kTok ? nt - t0 : kTok;
+        for (int a = r0; a < r1; a += kTile) {
+            const int b = a + kTile < r1 ? a + kTile : r1;
+            float* up[kTok];
+            for (int t = 0; t < m; ++t) up[t] = ub[t];
+            iq1_256_rows(f.gu_type, blob, f.gu_row, (int) f.n_embd, act + t0, m, ff + t0, a, b);
+            iq1_256_rows(f.up_type, blob + f.up_off + (size_t) a * f.up_row, f.up_row, (int) f.n_embd, act + t0, m, up,
+                         0, b - a);
+            for (int t = 0; t < m; ++t)
+                for (int r = a; r < b; ++r) ff[t0 + t][r] = swiglu(glu, ff[t0 + t][r], ub[t][r - a]);
+        }
+    }
+}
+
 // MXFP8 (type 46) rows: each token's activation is converted once, a weight block decoded once for every token of the
 // call (the vec_dot of the table is single-token), and each token's dot is that vec_dot's bits.  `out[t][r]`, r in [r0, r1).
 constexpr int kMx8Tok = 8;
@@ -107,7 +132,7 @@ void mx8_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* act
 
 void mx8_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt, float* const* out, int r0,
                    int r1) {
-    const int n = (int) f.n_ff;
+    const int n = (int) f.n_ffk;
     for (int t0 = 0; t0 < nt; t0 += kMx8Tok) {
         const int m = nt - t0 < kMx8Tok ? nt - t0 : kMx8Tok;
         Mx8Act a(hq + t0, m, n);
@@ -120,6 +145,56 @@ void mx8_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const* h
 bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err,
                 float swiglu_limit, int up_type) {
     if (up_type < 0) up_type = gu_type;
+    if (exl3_supported(gu_type) || exl3_supported(d_type)) {
+        if constexpr (platform::kArm64) {
+            err = "native experts: EXL3 experts need an x86-64 build (no NEON kernels)";
+            return false;
+        }
+        if (!exl3_supported(gu_type) || !exl3_supported(d_type) || up_type != gu_type) {
+            err = "native experts: an EXL3 layer needs EXL3 gate, up and down of one gate/up type";
+            return false;
+        }
+        if (swiglu_limit > 0.f) {   // the EXL3 gate/up kernel has the plain SwiGLU built in
+            err = "native experts: the EXL3 types take no SwiGLU limit";
+            return false;
+        }
+        if (n_embd <= 0 || n_ff <= 0) {
+            err = "native experts: EXL3 expert geometry " + std::to_string(n_embd) + " x " + std::to_string(n_ff) +
+                  " is empty";
+            return false;
+        }
+        if (n_embd % kExl3Had || n_ff % kExl3Had) {
+            err = "native experts: EXL3 expert geometry is not whole 128-value blocks";
+            return false;
+        }
+        if (n_embd > kExl3MaxN || n_ff > kExl3MaxN) {
+            err = "native experts: EXL3 experts take at most " + std::to_string(kExl3MaxN) + " inputs per matrix";
+            return false;
+        }
+        f.gu_type = gu_type;
+        f.up_type = gu_type;
+        f.d_type = d_type;
+        f.gu_act = f.d_act = kNativeActF32;
+        f.n_embd = n_embd;
+        f.n_ff = f.n_ffk = n_ff;
+        f.swiglu_limit = 0.f;
+        f.gate_softcap = f.up_softcap = 0.f;
+        f.gu_row = exl3_matrix_bytes(gu_type, n_embd, 1);
+        f.up_row = f.gu_row;
+        f.d_row = exl3_matrix_bytes(d_type, n_ff, 1);
+        f.up_off = f.gu_row * (size_t) n_ff;
+        f.down_off = 2 * f.up_off;
+        f.tail = exl3_vec_bytes(n_embd, n_ff);
+        f.bytes = f.down_off + f.d_row * (size_t) n_embd + f.tail;
+        f.act_bytes = sizeof(float) * (size_t) n_embd;
+        f.h_bytes = sizeof(float) * (size_t) n_ff;
+        // the activation has no fixed buffer here (n_embd <= kExl3MaxN above): callers size it by native_act_stride()
+        if (f.h_bytes > kNativeHBytes) {
+            err = "native experts: activation larger than the pool's buffers";
+            return false;
+        }
+        return true;
+    }
     const ggml_type_traits_cpu* tg = traits(gu_type);
     const ggml_type_traits_cpu* tu = traits(up_type);
     const ggml_type_traits_cpu* td = traits(d_type);
@@ -143,8 +218,22 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
         err = "native experts: cannot quantize an activation for this layer";
         return false;
     }
-    if (n_embd % ggml_blck_size((ggml_type) gu_type) || n_ff % ggml_blck_size((ggml_type) d_type) ||
-        n_embd % ggml_blck_size(tg->vec_dot_type) || n_ff % ggml_blck_size(td->vec_dot_type)) {
+    if (n_embd <= 0 || n_ff <= 0) {
+        err = "native experts: invalid expert geometry";
+        return false;
+    }
+    if (n_ff > kNativeMaxFF) {
+        err = "native experts: intermediate width larger than the pool's buffers";
+        return false;
+    }
+    if ((gu_type == GGML_TYPE_Q2_0 && n_embd > kActMaxWidth) || (d_type == GGML_TYPE_Q2_0 && n_ff > kActMaxWidth)) {
+        err = "native experts: Q2_0 row width larger than the pool's buffers";
+        return false;
+    }
+    // an MXFP8 down reads whole 128-value blocks: its rows end in zero columns past n_ff
+    const int64_t n_ffk = d_type == GGML_TYPE_MXFP8 ? (n_ff + 127) / 128 * 128 : n_ff;
+    if (n_embd % ggml_blck_size((ggml_type) gu_type) || n_ffk % ggml_blck_size((ggml_type) d_type) ||
+        n_embd % ggml_blck_size(tg->vec_dot_type) || n_ffk % ggml_blck_size(td->vec_dot_type)) {
         err = "native experts: expert geometry is not whole blocks";
         return false;
     }
@@ -154,12 +243,13 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
     f.d_act = (int) td->vec_dot_type;
     f.n_embd = n_embd;
     f.n_ff = n_ff;
+    f.n_ffk = n_ffk;
     f.swiglu_limit = swiglu_limit;
     f.gate_softcap = f.up_softcap = 0.f;
     f.up_type = up_type;
     f.gu_row = ggml_row_size((ggml_type) gu_type, n_embd);
     f.up_row = ggml_row_size((ggml_type) up_type, n_embd);
-    f.d_row = ggml_row_size((ggml_type) d_type, n_ff);
+    f.d_row = ggml_row_size((ggml_type) d_type, n_ffk);
     f.up_off = f.gu_row * (size_t) n_ff;
     f.down_off = f.up_off + f.up_row * (size_t) n_ff;
     f.bytes = f.down_off + f.d_row * (size_t) n_embd;
@@ -172,7 +262,7 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
     f.tail = gu_type == GGML_TYPE_NVFP4 ? kNvfp4Tail : 0;
     f.bytes += f.tail;
     f.act_bytes = ggml_row_size(tg->vec_dot_type, n_embd);
-    f.h_bytes = ggml_row_size(td->vec_dot_type, n_ff);
+    f.h_bytes = ggml_row_size(td->vec_dot_type, n_ffk);
     if (f.act_bytes > kNativeActBytes || f.h_bytes > kNativeHBytes) {
         err = "native experts: activation larger than the pool's buffers";
         return false;
@@ -180,29 +270,67 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
     return true;
 }
 
-void native_quant_act(const NativeFmt& f, const float* x, void* dst) {
+size_t native_act_stride() {
+    size_t n = kNativeActBytes;
+    for (const NativeFmt& f : expert_layout().fmt) n = std::max(n, f.act_bytes);
+    return (n + 63) / 64 * 64;
+}
+
+namespace {
+
+void quantize_act(int act_type, const float* x, void* dst, int64_t n) {
     if constexpr (platform::kArm64) {   // every activation format through the NEON build's quantizer
-        traits(f.gu_act)->from_float(x, dst, f.n_embd);
+        traits(act_type)->from_float(x, dst, n);
         return;
     }
     static const bool avx512 = cpu_avx512_ok();
-    if (f.gu_act == GGML_TYPE_Q8_K) {   // ggml's reference quantizer is scalar
+    if (act_type == GGML_TYPE_Q8_K) {   // ggml's reference quantizer is scalar
         if (avx512) {
-            quantize_q8_K_avx512(x, dst, f.n_embd);
+            quantize_q8_K_avx512(x, dst, n);
             return;
         }
-        quantize_q8_K_avx2(x, dst, f.n_embd);   // the engine runs on AVX2 CPUs at least
+        quantize_q8_K_avx2(x, dst, n);   // the engine runs on AVX2 CPUs at least
         return;
     }
-    traits(f.gu_act)->from_float(x, dst, f.n_embd);
+    traits(act_type)->from_float(x, dst, n);
+}
+
+}  // namespace
+
+void native_quant_act(const NativeFmt& f, const float* x, void* dst) {
+    if (f.gu_act == kNativeActF32) {   // EXL3: transformed per expert, inside the row kernels
+        std::memcpy(dst, x, f.act_bytes);
+        return;
+    }
+    quantize_act(f.gu_act, x, dst, f.n_embd);
 }
 
 void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
-    traits(f.d_act)->from_float(h, dst, f.n_ff);
+    if (f.d_act == kNativeActF32) {
+        std::memcpy(dst, h, f.h_bytes);
+        return;
+    }
+    if (f.n_ffk > f.n_ff) {   // the padded columns' zeros
+        thread_local std::vector<float> hk;
+        hk.assign((size_t) f.n_ffk, 0.f);
+        std::memcpy(hk.data(), h, (size_t) f.n_ff * sizeof(float));
+        quantize_act(f.d_act, hk.data(), dst, f.n_ffk);
+        return;
+    }
+    quantize_act(f.d_act, h, dst, f.n_ff);
 }
 
 void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff,
                     int r0, int r1) {
+    if (exl3_supported(f.gu_type)) {
+        // no loader sets a softcap or limit on an EXL3 layer; the kernels have none, so this guards a caller bug
+        if (f.gate_softcap > 0.f || f.up_softcap > 0.f || f.swiglu_limit > 0.f || f.gelu) {
+            basalt::log::error("basalt", "native_gu_rows: the EXL3 types take no GELU gate, SwiGLU softcap or limit");
+            std::abort();
+        }
+        exl3_gu_rows(exl3_isa(), f, blob, (const float* const*) act, nt, ff, r0, r1);
+        return;
+    }
     // The multi-token kernels decode the weights once for all tokens; the single-token ggml dot below serves the
     // formats without one.  A token's rows round the same alone as in a group, so greedy output does not depend on
     // the number of drafts in a window.  A format with only an AVX-2 kernel (IQ4_XS) takes it on AVX-2 CPUs
@@ -223,6 +351,11 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
                 return;
             }
         }
+        if (!avx512 && avx2 && f.tail == 0 && nt >= 2 && iq1_256_supported(f.gu_type) &&
+            iq1_256_supported(f.up_type) && iq1_256_fits((int) f.n_embd)) {
+            gu_rows_iq1_256(f, blob, act, nt, ff, r0, r1);
+            return;
+        }
         gu_rows_ggml(f, blob, act, nt, ff, r0, r1, 1.f, 1.f);
         return;
     }
@@ -237,6 +370,10 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
             return;
         }
     }
+    if (!avx512 && avx2 && f.tail == 0 && nt >= 2 && iq1_256_supported(f.gu_type) && iq1_256_fits((int) f.n_embd)) {
+        gu_rows_iq1_256(f, blob, act, nt, ff, r0, r1);
+        return;
+    }
     if (f.gu_type == GGML_TYPE_MXFP8 && f.up_type == GGML_TYPE_MXFP8 && f.n_ff <= kNativeMaxFF) {
         mx8_gu_rows(f, blob, act, nt, ff, r0, r1);
         return;
@@ -248,11 +385,13 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
         std::memcpy(&su, blob + f.bytes - f.tail + 4, 4);
     }
     // IQ1_S on AVX-512: bitwise equal per token to the ggml dot, the SwiGLU limit included.
-    if (avx512 && !soft && f.gu_type == GGML_TYPE_IQ1_S && iq1s_512_fits(n)) {
+    if (avx512 && !soft && !f.gelu && f.gu_type == GGML_TYPE_IQ1_S && iq1s_512_fits(n)) {
         iq1s_512_gu_rows(blob, f.gu_row, f.up_off, n, sg, su, f.tail != 0, f.swiglu_limit, act, nt, ff, r0, r1);
         return;
     }
-    if (avx512 && !soft && f.swiglu_limit > 0.f && iq_exact_512_supported(f.gu_type) && iq1s_512_fits(n)) {
+    const bool exact_gu_nt =
+        nt >= 2 || f.gu_type == GGML_TYPE_IQ1_M || f.gu_type == GGML_TYPE_IQ2_XXS || f.gu_type == GGML_TYPE_IQ2_XS;
+    if (avx512 && !soft && iq_exact_512_supported(f.gu_type) && exact_gu_nt && iq1s_512_fits(n)) {
         iq_exact_512_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, n, sg, su, f.tail != 0, f.swiglu_limit, act, nt, ff, r0, r1);
         return;
     }
@@ -267,11 +406,20 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
         nvfp4_256_gu_rows(blob, f.gu_row, f.up_off, n, sg, su, glu_of(f), act, nt, ff, r0, r1);
         return;
     }
+    // MXFP4 multi-token AVX2 / AVX-VNNI kernel (bitwise equal per token to ggml_vec_dot_mxfp4_q8_0, incl. SiTU-GLU).
+    if (avx2 && f.gu_type == GGML_TYPE_MXFP4 && mxfp4_256_fits((int) f.n_embd, (int) f.n_ff)) {
+        mxfp4_256_gu_rows(blob, f.gu_row, f.up_off, n, glu_of(f), act, nt, ff, r0, r1);
+        return;
+    }
     gu_rows_ggml(f, blob, act, nt, ff, r0, r1, sg, su);
 }
 
 void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt, float* const* out,
                       int r0, int r1) {
+    if (exl3_supported(f.d_type)) {
+        exl3_down_rows(exl3_isa(), f, blob, (const float* const*) hq, nt, out, r0, r1);
+        return;
+    }
     // IQ4_NL down rows: the AVX-2 multi-token kernel decodes the nibbles once per block instead of once per token;
     // the ggml dot is single-token.
     if (cpu_avx2_ok() && f.d_type == 20 && iq4nl256_fits((int) f.n_ff)) {   // the same rule as the gate/up rows
@@ -292,6 +440,10 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
     float sd = 1.f;
     if (f.tail) std::memcpy(&sd, blob + f.bytes - f.tail + 8, 4);
     static const bool avx512 = cpu_avx512_ok();
+    if (!avx512 && cpu_avx2_ok() && !f.tail && nt >= 2 && iq1_256_supported(f.d_type) && iq1_256_fits(n)) {
+        iq1_256_rows(f.d_type, blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
+        return;
+    }
     if (avx512 && f.d_type == GGML_TYPE_NVFP4 && nvfp4_512_fits((int) f.n_embd, (int) f.n_ff)) {
         nvfp4_512_down_rows(blob + f.down_off, f.d_row, n, sd, hq, nt, out, r0, r1);
         return;
@@ -300,12 +452,23 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
         nvfp4_256_down_rows(blob + f.down_off, f.d_row, n, sd, hq, nt, out, r0, r1);
         return;
     }
+    if (cpu_avx2_ok() && f.d_type == GGML_TYPE_MXFP4 && mxfp4_256_fits((int) f.n_embd, (int) f.n_ff)) {
+        mxfp4_256_down_rows(blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
+        return;
+    }
     if (avx512 && f.d_type == GGML_TYPE_IQ1_S && !f.tail && iq1s_512_fits(n)) {
         iq1s_512_rows(blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
         return;
     }
-    if (avx512 && f.swiglu_limit > 0.f && !f.tail && iq_exact_512_supported(f.d_type) && iq1s_512_fits(n)) {
+    // IQ1_M wins at nt == 1 (IQ1_S already took iq1s_512_rows above); the IQ2/IQ3 multi-token kernels only pay off
+    // once weight decode is amortized across two or more tokens.
+    if (avx512 && !f.tail && iq_exact_512_supported(f.d_type) && (f.d_type == GGML_TYPE_IQ1_M || nt >= 2) &&
+        iq1s_512_fits(n)) {
         iq_exact_512_rows(f.d_type, blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
+        return;
+    }
+    if (!avx512 && cpu_avx2_ok() && !f.tail && nt >= 2 && iq256_supported(f.d_type) && n > 0 && n % 256 == 0) {
+        iq_exact_256_rows(f.d_type, blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
         return;
     }
     for (int r = r0; r < r1; ++r) {
