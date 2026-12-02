@@ -133,8 +133,9 @@ decode on the CPU, and what one costs.
 | NVFP4-DQ8 | 8,743 slots, 22.51 GiB | 2.64 MB | 2.97 / 1.57 | 48 / 46 µs |
 
 EXL3's blobs are *smaller* and it misses *less*, and it still pays 1.5 to 1.6x per miss: 32 GB/s of blob against
-NVFP4's 55 GB/s, because a trellis expert costs about 550 µs of one core (see [CPU kernel time](#cpu-kernel-time))
-while an i-quant one is a shift-and-multiply, and this class of CPU has no AVX-512 to widen either. The pool is
+NVFP4's 55 GB/s, because a trellis expert costs about 550 µs of one core (see [CPU kernel time](#cpu-kernel-time);
+331 µs when the expert serves a single token, see below) while an i-quant one is a shift-and-multiply, and this class
+of CPU has no AVX-512 to widen either. The pool is
 therefore compute-bound in the trellis decode, not memory-bound, and with 1-2 experts per layer it reaches only about
 half of the 15-worker ideal (550 µs / 15).
 
@@ -159,6 +160,42 @@ The chain a layer cannot break is `attention + hc + router` -> the pool's rows -
 the only such work; `HitPhase::Launch` already puts it in front of the pool, which is the 52 µs above. Removing the
 wait would take conv from 5.03 to 2.46 ms a token (about 400 tok/s), and there is nothing on the GPU to put beside
 it; moving the doorbell to a device word only moves the wait.
+
+#### What one miss costs, instruction by instruction
+
+`perf` over the whole engine under the conv bench (`--seed 1`, 475 W), so the shares cover prefill and load too and
+say where the pool's cycles go rather than what a window costs: the trellis rows kernel is 85% of the pool's work
+(`rows_nt1` 25.7% of every cycle the process spent, `rows_nt<2>` 5.5%, `rows_nt<3>` 1.4%), `prep_avx2` 1.1%, the
+activation and output rows moving as `memmove` 3.2%, `wait_ready` 9.1%, and the worker's own claim-and-park time
+38.5%. Everything else is under the noise: the quantize of the expert's down input and the per-expert dispatch are
+0.5% each.
+
+`exl3_cpu_parity --bench` on this machine (Core Ultra 9 285K, no AVX-512), 3.5 bpw, one thread, one expert:
+
+| tokens | µs per expert | GB/s of weights | marginal µs a token |
+|---:|---:|---:|---:|
+| 1 | 330.7 | 6.56 | 331 |
+| 2 | 393.1 | 5.52 | 62 |
+| 3 | 448.0 | 4.84 | 55 |
+| 4 | 500.9 | 4.33 | 53 |
+
+The first token costs 331 µs and every further one only 53 to 62, so **83% of a one-token miss is the per-expert
+trellis state decode** — the part that does not depend on how many tokens the expert serves: 276 µs shared, 55 µs a
+token. A decode window has 2.5 tokens and 1.95 misses a layer, so most of what the pool does is the shared part.
+
+That shared part cannot be made cheaper by a kernel change. `perf stat` over the bench: 196.6 G instructions in 42.3 G
+cycles, **4.64 instructions a cycle**, L1 load misses 0.011% of loads, 1.2 M LLC misses across those instructions. The
+kernel is issue-bound with no memory stall left to remove, so a wider gather, an aligned window in place of a
+`boff`-offset one, one pass over a tile instead of eight, or a copy avoided would buy nothing: none of them is where a
+cycle goes. An issue-bound trellis decode can only be cut by issuing fewer instructions per weight, and both routes
+are closed — a layout that feeds the madds directly is a different pack, and the same expert bits have to decode to
+the same values, so the bytes cannot change; AVX-512, which would halve the instructions per 16 weights, does not
+exist on this CPU class. What is left is 2 window loads, a `palignr`/`pshufb` pair and 4 `mullo`/`maddubs`/`madd`
+triples per 16 weights per group, 8 groups a tile. That is the format, not waste.
+
+So the miss stays: 645 µs of core time a layer-window (1.95 experts at 330.7) turned into 123 µs of wall time, a 5.2x
+speedup where a perfect split of one expert alone is 22 µs. The rest of that gap is the pool's scheduling, which
+[the section above](#can-the-pool-wait-be-hidden) shows no ordering can hide.
 
 ### Device-planned tail quality
 
