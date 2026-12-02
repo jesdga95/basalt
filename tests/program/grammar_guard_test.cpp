@@ -917,6 +917,11 @@ int run_grammar_guard_test() {
             const int32_t wtok[] = {5};
             CHECK(g.scan(wtok, 1, 0) == -1);
             int32_t d4[8] = {15, 11};
+            const auto r4_cap0 = g.refine_drafts(d4, 2, 0, true, true, false);
+            CHECK(r4_cap0.pruned && !r4_cap0.added && r4_cap0.n == 0);
+            int32_t d4_cap1[8] = {15, 11};
+            const auto r4_cap1 = g.refine_drafts(d4_cap1, 2, 1, true, true, false);
+            CHECK(r4_cap1.pruned && r4_cap1.added && r4_cap1.n == 1 && d4_cap1[0] == 7);
             const auto r4 = g.refine_drafts(d4, 2, 8, true, false);
             CHECK(r4.pruned && r4.added && r4.n == 4);
             CHECK(d4[0] == 7 && d4[1] == 8 && d4[2] == 9 && d4[3] == 7);
