@@ -398,6 +398,39 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
                     .push_back(literal(form.param_open + m.first + (raw ? form.param_mid_text : form.param_mid_value)) + " " + value + " " + literal(form.param_close));
             }
         }
+        // A tool whose parameter schema is open takes parameters it does not declare, as in the JSON-schema path: one
+        // with no properties, or whose additionalProperties is true or a schema.  One that declares properties and does
+        // not allow more rejects them (#995).
+        const JsonValue* addl = params && params->is(Type::Object) ? params->get("additionalProperties") : nullptr;
+        bool extra = false, extra_raw = true;
+        std::string extra_value;
+        if (addl && addl->is(Type::Bool)) {
+            extra = addl->b;
+        } else if (addl && addl->is(Type::Object)) {
+            extra = true;
+            extra_raw = false;
+            try {
+                SchemaDocument d = build_schema_document(*addl, params);
+                extra_value = c.add_schema(fn_id + "-extra", *d.root);
+            } catch (const std::exception& e) {
+                err = "tools: " + nm->s + ".additionalProperties: " + e.what();
+                return "";
+            }
+            if (extra_value.empty()) {
+                err = "tools: " + nm->s + ".additionalProperties: no rule";
+                return "";
+            }
+        } else if (addl) {
+            err = "tools: " + nm->s + ": additionalProperties must be a boolean or a schema";
+            return "";
+        } else if (!props) {
+            extra = true;               // {"type":"object"} (or no parameters at all) accepts any parameter; as in
+                                        // json_schema.cpp, a "properties" key (even {}) keeps it closed
+        }
+        if (extra && extra_raw) {
+            if (text_rule.empty()) text_rule = add_free_text(c, form.text_end);
+            extra_value = text_rule;    // an untyped addition takes free text, like an untyped parameter
+        }
         // As llama.cpp's Qwen3-Coder parser (common/chat-peg-parser.cpp permute, parsers/qwen3-coder.cpp): the required
         // parameters in any order, each once (one rule per set still to write; past max_permute they keep the declared
         // order), then the optional ones in any order, repeatable.
@@ -419,6 +452,13 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
             body = req_rule[((size_t) 1 << n) - 1] + " ";
         }
         if (!opt_items.empty()) body += "(" + c.add_rule(fn_id + "-opt", join(opt_items, " | ")) + ")* ";
+        if (extra) {
+            const std::string name = c.add_rule(fn_id + "-extra-name", "[a-zA-Z_][a-zA-Z0-9_.-]*");
+            body += "(" + c.add_rule(fn_id + "-extra-param",
+                                     literal(form.param_open) + " " + name + " " +
+                                         literal(extra_raw ? form.param_mid_text : form.param_mid_value) + " " + extra_value + " " +
+                                         literal(form.param_close)) + ")* ";
+        }
         fns.push_back(c.add_rule(fn_id, literal(form.fn_open + nm->s + form.fn_mid) + " " + body + literal(form.fn_close)));
     }
     const std::string one = "(" + join(fns, " | ") + ")";

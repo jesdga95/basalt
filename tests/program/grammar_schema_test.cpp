@@ -912,6 +912,53 @@ static void test_shared_block_tool_form() {
     CHECK(hgg && !ok(hgg, "<tool_calls:opensource>" + c1 + "</tool_calls:opensource><tool_calls:opensource>" + c2 + "</tool_calls:opensource>"));
 }
 
+// A tool whose parameter schema is open takes <parameter=NAME> items it does not declare, as the JSON-schema path does:
+// additionalProperties true (free text), a schema (a value of it), or a schema that declares no properties at all.
+// A tool that declares properties and says nothing about additionalProperties stays closed (#995).
+static void test_open_parameters() {
+    std::string err;
+    auto tool = [&](const std::string& params) {
+        return Grammar::parse(tool_call_gbnf(R"([{"name":"run","parameters":)" + params + "}]", ToolGrammarOptions{}, err), err);
+    };
+    const std::string head = "<tool_call>\n<function=run>\n";
+    const std::string tail = "</function>\n</tool_call>";
+    auto par = [](const std::string& k, const std::string& v) {
+        return "<parameter=" + k + ">\n" + v + "\n</parameter>\n";
+    };
+    // {"type":"object"} declares no properties: any parameter, any value
+    auto any = tool(R"({"type":"object"})");
+    CHECK(any && call_ok(any, head + par("action", "list") + tail));
+    CHECK(any && call_ok(any, head + par("action", "list") + par("filter", "a b") + tail));
+    CHECK(any && call_ok(any, head + tail));
+    // the same when it says additionalProperties: true explicitly
+    auto open = tool(R"({"type":"object","properties":{},"additionalProperties":true})");
+    CHECK(open && call_ok(open, head + par("anything", "goes") + tail));
+    // declared parameters first, then the ones it does not declare
+    auto declared_open = tool(R"({"type":"object","properties":{"mode":{"type":"string"}},"required":["mode"],
+        "additionalProperties":true})");
+    CHECK(declared_open && call_ok(declared_open, head + par("mode", "x") + tail));
+    CHECK(declared_open && call_ok(declared_open, head + par("mode", "x") + par("detail", "all of it") + tail));
+    CHECK(declared_open && !pre(declared_open, head + par("detail", "early")));
+    // a schema for additionalProperties types the values it takes
+    auto typed = tool(R"({"type":"object","additionalProperties":{"type":"integer"}})");
+    CHECK(typed && call_ok(typed, head + par("start", "3") + par("count", "10") + tail));
+    CHECK(typed && !pre(typed, head + par("start", "three")));
+    // a "properties" key, even {}, keeps it closed, as in the JSON path: the tool takes no parameter
+    auto empty = tool(R"({"type":"object","properties":{}})");
+    CHECK(empty && call_ok(empty, head + tail));
+    CHECK(empty && !pre(empty, head + par("action", "list")));
+    // ... unless it says additionalProperties: true
+    auto empty_open = tool(R"({"type":"object","properties":{},"additionalProperties":true})");
+    CHECK(empty_open && call_ok(empty_open, head + par("action", "list") + tail));
+    // closed when it declares properties and additionalProperties: false, or declares properties and says nothing
+    auto closed = tool(R"({"type":"object","properties":{"mode":{"type":"string"}},"required":["mode"],
+        "additionalProperties":false})");
+    CHECK(closed && call_ok(closed, head + par("mode", "x") + tail));
+    CHECK(closed && !pre(closed, head + par("mode", "x") + par("extra", "1")));
+    auto declared = tool(R"({"type":"object","properties":{"mode":{"type":"string"}},"required":["mode"]})");
+    CHECK(declared && !pre(declared, head + par("mode", "x") + par("extra", "1")));
+}
+
 int main() {
     set_test_tool_form();
     test_json_args();
@@ -926,6 +973,7 @@ int main() {
     test_shared_block_tool_form();
     test_text_unions();
     test_union_parameters();
+    test_open_parameters();
     test_control_escapes();
     test_multibyte_text_end();
     test_boolean_schemas();
