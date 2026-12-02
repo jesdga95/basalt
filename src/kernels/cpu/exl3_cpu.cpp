@@ -145,11 +145,13 @@ void exl3_tile_states(const uint8_t* tile, int k2, uint16_t st[256]) {
     }
 }
 
-float exl3_mul1_value(uint32_t state) noexcept {
+float exl3_mul1_of_sum(int sum) noexcept {
     // the product and the sum are exact in double, so the conversions round once, as the fma does
-    const double v = (double) (1024 + exl3_bytesum(state & 0xffffu)) * (double) kExl3KInv + (double) kExl3KBias;
+    const double v = (double) (1024 + sum) * (double) kExl3KInv + (double) kExl3KBias;
     return f32_from_f16(f16_from_f32((float) v));
 }
+
+float exl3_mul1_value(uint32_t state) noexcept { return exl3_mul1_of_sum(exl3_bytesum(state & 0xffffu)); }
 
 void exl3_dequant_inner(int type, const uint8_t* w, int n_in, int n_out, float* out) {
     const int k2 = exl3_k2(type), kt_n = n_in / 16;

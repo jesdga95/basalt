@@ -131,6 +131,23 @@ inline const char* ggml_type_name(uint32_t t) {
         return "EXL3_7";
     case 176:
         return "EXL3_8";
+    // EXL3 n-gram rows (kernels/ngram.hpp): 180 + K
+    case 181:
+        return "EXL3R_1";
+    case 182:
+        return "EXL3R_2";
+    case 183:
+        return "EXL3R_3";
+    case 184:
+        return "EXL3R_4";
+    case 185:
+        return "EXL3R_5";
+    case 186:
+        return "EXL3R_6";
+    case 187:
+        return "EXL3R_7";
+    case 188:
+        return "EXL3R_8";
     default:
         return "?";
     }
@@ -259,6 +276,10 @@ inline bool block_geometry(uint32_t t, int& elems, int& bytes) {
     case 46:   // MXFP8: 128 values in four 32-value sub-blocks (4 UE8M0 scales + 128 E4M3 codes)
         elems = 128;
         bytes = 132;
+        return true;
+    case 181: case 182: case 183: case 184: case 185: case 186: case 187: case 188:   // EXL3 n-gram row: fp16 scale + 160 steps of K bits
+        elems = 160;
+        bytes = 2 + 20 * (int) (t - 180);
         return true;
     default:
         return false;
