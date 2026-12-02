@@ -188,6 +188,7 @@ add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwe
   src/models/qwen4exp/measure/dump_set.cpp
   src/models/qwen4exp/cli/options.cpp
   src/models/qwen4exp/cli/control_vectors.cpp
+  src/models/qwen4exp/cli/refusal.cpp
   src/models/qwen4exp/cli/report.cpp
   src/models/qwen4exp/load/qfn_run.cpp)
 target_include_directories(model_qwen4exp PRIVATE ${_gpu_include_directories})
@@ -831,6 +832,14 @@ if(BUILD_TESTING)
   target_link_libraries(qsa_topk_active_parity PRIVATE model_qwen4exp_kernels CUDA::cudart)
   basalt_gpu_test(NAME qsa_topk_active_parity COMMAND qsa_topk_active_parity)
   set_tests_properties(qsa_topk_active_parity PROPERTIES SKIP_RETURN_CODE 77)
+endif()
+if(BUILD_TESTING)
+  # the refusal-direction bank kernel against the FP64 reference (random unit rows, the real geometry)
+  add_executable(refusal_parity src/models/qwen4exp/kernels/refusal_parity.cpp)
+  target_include_directories(refusal_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+  target_link_libraries(refusal_parity PRIVATE model_qwen4exp_kernels CUDA::cudart)
+  basalt_gpu_test(NAME refusal_parity COMMAND refusal_parity)
+  set_tests_properties(refusal_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 endif()
 endif()
 # Match the pinned llama.cpp CUDA arithmetic contract for this adapter only.

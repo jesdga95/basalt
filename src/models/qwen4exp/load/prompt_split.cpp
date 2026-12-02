@@ -6,6 +6,7 @@
 #include "basalt/core/model_file.hpp"
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/models/qwen4exp/kernels/cvec.hpp"
+#include "basalt/models/qwen4exp/kernels/refusal.hpp"
 
 namespace basalt::models::qwen4exp::generate {
 
@@ -38,6 +39,11 @@ int split_plan(Context& context) {
                 basalt::log::warn("basalt generate", "prompt split: off (CUDA%d's control vector: %s)", st->dev, err.c_str());
                 err.clear();
                 off = "the control vector's tables on a tier card";
+            }
+            if (off == nullptr && !basalt::kernels::refusal_replicate(err)) {   // this stage applies the bank on its card
+                basalt::log::warn("basalt generate", "prompt split: off (CUDA%d's refusal bank: %s)", st->dev, err.c_str());
+                err.clear();
+                off = "the refusal bank's tables on a tier card";
             }
             if (off == nullptr) pstages.push_back(std::move(st));
         }

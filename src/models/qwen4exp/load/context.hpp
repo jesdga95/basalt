@@ -57,6 +57,7 @@ struct Context {
     int32_t ** d_mrope = nullptr;
     std::vector<int32_t>* mrope_host = nullptr;
     std::string* cvec_summary = nullptr;
+    std::string* ablate_summary = nullptr;
     basalt::core::SessionState* ss = nullptr;
     void ** sbuf = nullptr;
     cudaStream_t* main_stream = nullptr;

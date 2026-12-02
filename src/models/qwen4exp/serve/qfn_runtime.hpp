@@ -48,6 +48,7 @@ struct Context {
     int32_t*& d_mrope;
     std::vector<int32_t>& mrope_host;
     std::string& cvec_summary;
+    std::string& ablate_summary;
     basalt::core::SessionState& ss;
     cudaStream_t& main_stream;
     void* const& main_cs;
