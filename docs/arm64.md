@@ -73,4 +73,5 @@ experts are not bit-identical to an x86 build.
 - The GPU kernels are the ones of the discrete card, compiled for 12.1; nothing is tuned for the integrated GPU's memory.
 - Output of the NEON kernels is not bit-identical to the x86 kernels: greedy tokens can differ from an x86 build of the same pack
   when experts run on the CPU.
+- No NEON EXL3 kernels: an EXL3 pack is refused on Arm64.
 - No NEON MXFP4 dot: a pack with MXFP4 experts (DeepSeek UD-Q2_K_XL) needs them on the GPU on Arm64.

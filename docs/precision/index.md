@@ -4,6 +4,7 @@ Each model has one page for what it computes in and what each rounding costs. Th
 [quality suite](quality-suite.md).
 
 - [Qwen3.8-Flash-Next](qwen38-flash-next.md): stages, prefill, the measured costs, drafting and the lossy flags.
+- [Flash-Next EXL3 packs](exl3.md): the expert format, kernel parity, and measured quality and speed.
 - [DeepSeek-V4.1-Flash](deepseek41.md): stages, the prompt path, verify windows, quality against its BF16 reference and the lossy
   routing flags.
 - [Qwen3.8-27B](qwen38-27b.md): the dense stack's roundings and quality against its BF16 reference.

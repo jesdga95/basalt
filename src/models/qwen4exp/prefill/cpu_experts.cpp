@@ -111,7 +111,8 @@ bool Prefill::Run::Chunk::Experts::Group::cpu_start() {
         namespace kc = basalt::kernels::cpu;
         const bool q2 = kc::q2_native_kernels(cf.gu_type);
         if (q2 && m.cpu_actq.size() < (size_t) T) m.cpu_actq.resize((size_t) T);
-        if (!q2 && m.cpu_nact.size() < (size_t) T * kc::kNativeActBytes) m.cpu_nact.resize((size_t) T * kc::kNativeActBytes);
+        const size_t act_stride = kc::native_act_stride();   // an EXL3 layer's activation is its floats
+        if (!q2 && m.cpu_nact.size() < (size_t) T * act_stride) m.cpu_nact.resize((size_t) T * act_stride);
         // the jobs are built here: the source's blob() is not for two threads at once
         m.cpu_need.assign((size_t) T, 0);   // the tokens the CPU's experts read
         m.cpu_jobs.clear();
@@ -126,19 +127,19 @@ bool Prefill::Run::Chunk::Experts::Group::cpu_start() {
                 const int32_t tk = src_h[(size_t) pr];
                 m.cpu_need[(size_t) tk] = 1;
                 if (q2) j.act[r] = &m.cpu_actq[(size_t) tk];
-                else j.nact[r] = m.cpu_nact.data() + (size_t) tk * kc::kNativeActBytes;
+                else j.nact[r] = m.cpu_nact.data() + (size_t) tk * act_stride;
                 j.out[r] = m.cpu_rows + (size_t) (pr - r0c) * N;
             }
             m.cpu_jobs.push_back(j);
         }
-        cpu_fut = std::async(std::launch::async, [&m = m, &cf, &cpu_ms = cpu_ms, q2, T = T, &owner = owner]() -> bool {
+        cpu_fut = std::async(std::launch::async, [&m = m, &cf, &cpu_ms = cpu_ms, q2, T = T, &owner = owner, act_stride]() -> bool {
             const core::OnDevice od(m.device);
             const auto t0 = Clock::now();
             cudaEventSynchronize(m.cpu_ev_x);   // the activations are on the host
             for (int64_t t = 0; t < T; ++t) {
                 if (!m.cpu_need[(size_t) t]) continue;
                 if (q2) kc::act_quant_any(m.cpu_x + (size_t) t * N, (int) N, m.cpu_actq[(size_t) t]);
-                else kc::native_quant_act(cf, m.cpu_x + (size_t) t * N, m.cpu_nact.data() + (size_t) t * kc::kNativeActBytes);
+                else kc::native_quant_act(cf, m.cpu_x + (size_t) t * N, m.cpu_nact.data() + (size_t) t * act_stride);
             }
             owner.cpu_pool_->run_split_multi_native(cf, m.cpu_jobs.data(), (int) m.cpu_jobs.size());
             cpu_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();

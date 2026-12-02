@@ -34,6 +34,8 @@ Built from NVIDIA's checkpoint: [DeepSeek packs](model-file/deepseek.md#deepseek
 
 NVFP4, QAD and FP4-Local: [Flash-Next packs](model-file/qwen38-flash-next.md).
 
+EXL3 (converted from an ExLlamaV3 checkpoint): [Flash-Next EXL3 pack](model-file/qwen38-flash-next.md#flash-next-exl3-pack).
+
 ## Qwen3.8-27B pack
 
 Sections, both checkpoints and the `NVFP4_PLANES` tensor type: [Qwen3.8-27B pack](model-file/qwen38-27b.md).

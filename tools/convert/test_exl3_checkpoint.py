@@ -1,0 +1,442 @@
+"""Tests for exl3_checkpoint.py on a small synthetic EXL3 checkpoint.
+
+    python3 -m unittest discover -s tools/convert -p 'test_exl3_checkpoint.py'"""
+import json
+import multiprocessing
+import subprocess
+import sys
+import tempfile
+import types
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import exl3 as X  # noqa: E402
+import exl3_checkpoint as E  # noqa: E402
+import checkpoint as C  # noqa: E402
+import convert  # noqa: E402
+import model_sections as S  # noqa: E402
+from test_checkpoint import write_safetensors  # noqa: E402
+
+H, FF, NL, NE = 256, 128, 2, 3
+
+
+def make(d: Path, k2=(4, 3), drop=None, extra=None, mismatch=None):
+    """A checkpoint of NL layers of NE experts, layer l at k2[l] half-bits; returns name -> array."""
+    rng = np.random.default_rng(7)
+    cfg = {"text_config": {"num_hidden_layers": NL, "num_experts": NE, "hidden_size": H, "moe_intermediate_size": FF},
+           "quantization_config": {"quant_method": "exl3", "bits": 2.0, "codebook": "mul1"}}
+    (d / "config.json").write_text(json.dumps(cfg))
+    t, arrays = {}, {}
+    for l in range(NL):
+        for e in range(NE):
+            for r, (k, n) in (("gate_proj", (H, FF)), ("up_proj", (H, FF)), ("down_proj", (FF, H))):
+                p = f"model.language_model.layers.{l}.mlp.experts.{e}.{r}."
+                words = 8 * (mismatch[1] if mismatch and mismatch[0] == (l, e, r) else k2[l])
+                tr = rng.integers(0, 65536, size=(k // 16, n // 16, words), dtype=np.uint16)
+                suh = (rng.standard_normal(k) * 0.02).astype("<f2")
+                svh = rng.standard_normal(n).astype("<f2")
+                arrays[p + "trellis"], arrays[p + "suh"], arrays[p + "svh"] = tr, suh, svh
+                t[p + "trellis"] = ("I16", tr.shape, tr.tobytes())
+                t[p + "suh"] = ("F16", suh.shape, suh.tobytes())
+                t[p + "svh"] = ("F16", svh.shape, svh.tobytes())
+                t[p + "mul1"] = ("I32", (), np.array(X.MUL1_MULT, dtype="<u4").tobytes())
+    t["lm_head.suh"] = ("F16", (4,), np.zeros(4, "<f2").tobytes())   # non-expert tensors are ignored here
+    for k in drop or ():
+        del t[k]
+    t.update(extra or {})
+    names = list(t)
+    half = len(names) // 2
+    write_safetensors(d / "model-00001-of-00002.safetensors", {k: t[k] for k in names[:half]})
+    write_safetensors(d / "model-00002-of-00002.safetensors", {k: t[k] for k in names[half:]})
+    return arrays
+
+
+class DenseJobTest(unittest.TestCase):
+    def test_rows_are_the_weight_as_q8_0_or_q6_k(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rng = np.random.default_rng(5)
+            k_in, n_out = 256, 256
+            tr = rng.integers(0, 65536, size=(k_in // 16, n_out // 16, 32), dtype=np.uint16)
+            suh = (rng.standard_normal(k_in) * 0.02).astype("<f2")
+            svh = rng.standard_normal(n_out).astype("<f2")
+            p = Path(tmp) / "m.safetensors"
+            write_safetensors(p, {"trellis": ("I16", tr.shape, tr.tobytes()), "suh": ("F16", suh.shape, suh.tobytes()),
+                                  "svh": ("F16", svh.shape, svh.tobytes())})
+            head, base = S.read_safetensors_header(p)
+            part = lambda k: (p, base + head[k]["data_offsets"][0], head[k]["dtype"], head[k]["shape"], 0)
+            parts = (part("trellis"), part("suh"), part("svh"))
+            want = X.weight(tr, suh, svh).T[128:256].astype(np.float32)
+            for ty, tol in (("Q8_0", 1 / 127), ("Q6_K", 1 / 31)):
+                raw = np.frombuffer(E._dense_job(("rows", parts, 128, 128, None, ty)), dtype=np.uint8)
+                got = S._dequantize(raw, ty).reshape(128, k_in)
+                self.assertLess(np.abs(got - want).max(), tol * np.abs(want).max(), ty)
+            self.assertEqual(len(E._dense_job(("rows", parts, 128, 128, None, "Q6_K"))), 128 * k_in // 256 * 210)
+
+
+class MatTypeTest(unittest.TestCase):
+    """The stored type of a projection: Q6_K up to 6 bits per weight where rows are whole 256-value blocks."""
+
+    @staticmethod
+    def dense(q6k=True):
+        d = E.Exl3Dense.__new__(E.Exl3Dense)
+        d.q6k = q6k
+        # a matrix of k2 half-bits: parts = (trellis, suh, svh), the trellis's shape [k / 16, n / 16, 8 k2]
+        d.ck = types.SimpleNamespace(parts={f"m{k2}": (("p", 0, "I16", [16, 8, 8 * k2], 0), None, None) for k2 in (6, 7, 8, 12, 14, 16)})
+        return d
+
+    def test_rule(self):
+        d = self.dense()
+        for k2, ne0, want in ((6, 2560, "Q6_K"), (7, 2560, "Q6_K"), (8, 2560, "Q6_K"), (12, 2560, "Q6_K"),
+                              (14, 2560, "Q8_0"), (16, 2560, "Q8_0"), (8, 2688, "Q8_0"), (14, 2688, "Q8_0")):
+            self.assertEqual(d._mat_type(f"m{k2}", [ne0, 64]), want, (k2, ne0))
+        self.assertEqual(d._mat_type("not an exl3 matrix", [2560, 64]), "Q6_K")
+
+    def test_dense_q8_0_forces_q8_0(self):
+        d = self.dense(q6k=False)
+        for k2 in (6, 8, 12, 14):
+            self.assertEqual(d._mat_type(f"m{k2}", [2560, 64]), "Q8_0")
+
+
+class VocabularyTest(unittest.TestCase):
+    def tokenizer(self, d: Path, **over):
+        files = {"vocab.json": json.dumps({"a": 0, "b": 1, "ab": 2}), "merges.txt": "a b\n",
+                 "tokenizer_config.json": json.dumps({"added_tokens_decoder": {"3": {"content": "<|x|>"}},
+                                                      "eos_token": "<|x|>", "pad_token": "b"}),
+                 "config.json": json.dumps({"text_config": {"bos_token_id": 1}})}
+        files.update(over)
+        for n, text in files.items():
+            (d / n).write_text(text)
+
+    KV = {"tokenizer.ggml.tokens": ["a", "b", "ab", "<|x|>", "[PAD4]"], "tokenizer.ggml.merges": ["a b"],
+          "tokenizer.ggml.eos_token_id": 3, "tokenizer.ggml.padding_token_id": 1, "tokenizer.ggml.bos_token_id": 1,
+          "tokenizer.ggml.add_bos_token": False}
+
+    def test_the_base_pack_must_have_the_checkpoints_tokenizer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            self.tokenizer(d)
+            kv = self.KV
+            E.check_vocabulary(d, kv)
+            for bad in ({**kv, "tokenizer.ggml.tokens": ["a", "b", "ba", "<|x|>"]},
+                        {**kv, "tokenizer.ggml.tokens": ["a", "b", "ab"]},
+                        {**kv, "tokenizer.ggml.merges": ["b a"]}, {}):
+                with self.assertRaises(S.ConvertError):
+                    E.check_vocabulary(d, bad)
+            (d / "vocab.json").unlink()
+            with self.assertRaises(S.ConvertError):
+                E.check_vocabulary(d, kv)
+
+    def refused(self, why, kv, **over):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            self.tokenizer(d, **over)
+            with self.assertRaises(S.ConvertError) as cm:
+                E.check_vocabulary(d, kv)
+            self.assertIn(why, str(cm.exception))
+
+    def test_an_id_only_the_base_assigns_is_refused_unless_it_is_padding(self):
+        kv = self.KV
+        # the base assigns id 4 a real token the checkpoint lacks
+        self.refused("assigns token 'extra' to id 4", {**kv, "tokenizer.ggml.tokens": kv["tokenizer.ggml.tokens"][:4] + ["extra"]})
+        # ids past the checkpoint's last one that are `[PADn]` in the base are padding
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            self.tokenizer(d)
+            E.check_vocabulary(d, {**kv, "tokenizer.ggml.tokens": kv["tokenizer.ggml.tokens"] + ["[PAD5]"]})
+            self.refused("assigns token", {**kv, "tokenizer.ggml.tokens": kv["tokenizer.ggml.tokens"] + ["[PAD9]"]})
+
+    def test_merges_must_match_when_either_side_has_them(self):
+        kv = self.KV
+        self.refused("merges", {k: v for k, v in kv.items() if k != "tokenizer.ggml.merges"})   # the base has none
+        self.refused("merges", {**kv, "tokenizer.ggml.merges": []})
+        no = {k: v for k, v in kv.items() if k != "tokenizer.ggml.merges"}
+        with tempfile.TemporaryDirectory() as tmp:   # neither has any
+            d = Path(tmp)
+            self.tokenizer(d, **{"merges.txt": "#version: 0.2\n"})
+            E.check_vocabulary(d, no)
+        self.refused("merges", kv, **{"merges.txt": "#version: 0.2\n"})   # only the base has them
+
+    def test_the_special_token_ids_must_match(self):
+        kv = self.KV
+        for key, v in (("eos_token_id", 2), ("padding_token_id", 0), ("bos_token_id", 3)):
+            self.refused("tokenizer.ggml." + key, {**kv, "tokenizer.ggml." + key: v})
+        self.refused("tokenizer.ggml.bos_token_id", {k: v for k, v in kv.items() if k != "tokenizer.ggml.bos_token_id"})
+        self.refused("add_bos_token", {**kv, "tokenizer.ggml.add_bos_token": True})
+        self.refused("tokenizer.ggml.eos_token_id is 2", kv, **{"tokenizer_config.json": json.dumps(
+            {"added_tokens_decoder": {"3": {"content": "<|x|>"}}, "eos_token": "ab", "pad_token": "b"})})
+
+
+class Exl3CheckpointTest(unittest.TestCase):
+    def test_blobs_hold_the_checkpoint_weights(self):
+        with tempfile.TemporaryDirectory() as tmp, multiprocessing.Pool(2) as pool:
+            d = Path(tmp)
+            arrays = make(d)
+            ex = E.Exl3Experts(E.Exl3Checkpoint(d))
+            data = b"".join(ex.chunks(pool, group=2))
+            self.assertEqual(len(data), ex.total)
+            text = ex.layout_text().decode()
+            self.assertTrue(text.startswith("# experts v5: "))
+            self.assertIn("(n_expert 3, total %d)" % ex.total, text)
+            rows = [[int(v) for v in ln.split()] for ln in text.splitlines()[1:]]
+            self.assertEqual([r[1:3] for r in rows], [[164, 164], [163, 163]])
+            for l, gt, dt, off, blob in rows:
+                self.assertEqual(blob, 3 * H * FF * (gt - 160) // 16 + 6 * (H + FF))
+                for e in range(NE):
+                    b = np.frombuffer(data, np.uint8, blob, off + e * blob)
+                    at = 0
+                    vec = b[blob - 6 * (H + FF):].view("<f2")
+                    vat = 0
+                    for r, (k, n) in (("gate_proj", (H, FF)), ("up_proj", (H, FF)), ("down_proj", (FF, H))):
+                        p = f"model.language_model.layers.{l}.mlp.experts.{e}.{r}."
+                        nb = k * n * (gt - 160) // 16
+                        tr = b[at:at + nb].view("<u2").reshape(n // 16, k // 16, -1).transpose(1, 0, 2)
+                        at += nb
+                        self.assertTrue(np.array_equal(tr, arrays[p + "trellis"]), p)
+                        suh, svh = vec[vat:vat + k], vec[vat + k:vat + k + n]
+                        vat += k + n
+                        self.assertTrue(np.array_equal(suh, arrays[p + "suh"]) and np.array_equal(svh, arrays[p + "svh"]), p)
+            self.assertEqual(ex.bitrates(), {"2/2": [0], "1.5/1.5": [1]})
+
+    def refused(self, why, **kw):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            make(d, **kw)
+            with self.assertRaises(S.ConvertError) as cm:
+                E.Exl3Experts(E.Exl3Checkpoint(d))
+            self.assertIn(why, str(cm.exception))
+
+    def test_refusals(self):
+        p = "model.language_model.layers.1.mlp.experts.2."
+        self.refused("only the mul1 codebook", drop=[p + "up_proj.mul1"])
+        self.refused("has no", drop=[p + "down_proj.svh"])
+        self.refused("unexpected expert tensor", extra={p + "gate_proj.mcg": ("I32", (), b"\0" * 4)})
+        self.refused("unexpected expert tensor", extra={p + "gate_proj.su": ("I16", (16,), b"\0" * 32)})
+        self.refused("unexpected expert tensor",
+                     extra={"model.language_model.layers.2.mlp.experts.0.gate_proj.suh": ("F16", (H,), b"\0" * 2 * H)})
+        self.refused("holds 0xcbac1fed, expected 0x83dcd12d", extra={p + "gate_proj.mul1": ("I32", (), np.array(0xCBAC1FED, "<u4").tobytes())})
+        self.refused("expected an I32 scalar", extra={p + "gate_proj.mul1": ("I32", (1,), np.array([X.MUL1_MULT], "<u4").tobytes())})
+        self.refused("gate is 2.0 bpw and up 1.5", mismatch=((0, 1, "up_proj"), 3))
+        self.refused("one bitrate per layer", mismatch=((0, 1, "down_proj"), 6))
+        self.refused("not a known EXL3 bitrate", mismatch=((0, 0, "gate_proj"), 9))
+
+    def test_an_ngram_file_beside_the_shards_is_not_read(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            make(d)
+            write_safetensors(d / E.NGRAM_FILE, {"model.language_model.layers.1.ple.ple_embedding.ngram_embedding.head_bias":
+                                                 ("F16", (2, 160), np.zeros((2, 160), "<f2").tobytes())})
+            ck = E.Exl3Checkpoint(d)
+            self.assertFalse(any("ngram" in k for k in ck.order))
+            E.Exl3Experts(ck)
+            self.assertNotIn("per_layer_token_embd.weight", E.DenseView(ck).t)
+
+    def test_a_missing_shard_or_other_format_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            make(d)
+            (d / "model-00002-of-00002.safetensors").unlink()
+            with self.assertRaises(S.ConvertError):
+                E.Exl3Checkpoint(d)
+            make(d)
+            cfg = json.loads((d / "config.json").read_text())
+            cfg["quantization_config"]["quant_method"] = "awq"
+            (d / "config.json").write_text(json.dumps(cfg))
+            with self.assertRaises(S.ConvertError):
+                E.Exl3Checkpoint(d)
+
+
+class ExtentTest(unittest.TestCase):
+    """A tensor's bytes are its shape's worth, wherever it lies in a shard."""
+
+    def refused(self, name, **kw):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            make(d, **kw)
+            with self.assertRaises(S.ConvertError) as cm:
+                E.Exl3Checkpoint(d)
+            self.assertIn(name, str(cm.exception))
+            self.assertIn("bytes", str(cm.exception))
+
+    def test_a_short_tensor_followed_by_valid_data_is_refused(self):
+        p = "model.language_model.layers.0.mlp.experts.1."
+        # replaced in place, so more tensors follow it in its shard
+        self.refused(p + "up_proj.svh", extra={p + "up_proj.svh": ("F16", (FF,), b"\0\0")})
+        self.refused(p + "gate_proj.suh", extra={p + "gate_proj.suh": ("F16", (H,), b"\0" * 2 * H + b"\0\0")})
+        self.refused(p + "down_proj.trellis", extra={p + "down_proj.trellis": (
+            "I16", (FF // 16, H // 16, 32), np.zeros((FF // 16, H // 16, 16), "<u2").tobytes())})
+        self.refused("lm_head.weight", extra={"lm_head.weight": ("BF16", (4, 4), b"\0" * 8), "z.weight": ("F32", (2,), b"\0" * 8)})
+        self.refused("model.signs", extra={"model.signs": ("F16", (2, 256), b"\0" * 512)})
+        with tempfile.TemporaryDirectory() as tmp:   # the unmodified one is read
+            make(Path(tmp))
+            E.Exl3Checkpoint(Path(tmp))
+
+
+class ConfigTest(unittest.TestCase):
+    TEXT = {"num_hidden_layers": 4, "hidden_size": 64, "num_attention_heads": 4, "num_key_value_heads": 2,
+            "head_dim": 16, "rms_norm_eps": 1e-6, "num_experts": 8, "num_experts_per_tok": 3, "eos_token_id": 9,
+            "partial_rotary_factor": 0.25,
+            "rope_parameters": {"rope_theta": 1e7, "rope_type": "default", "mrope_section": [2, 1, 1]}}
+
+    @staticmethod
+    def kv(text, image=7):
+        ck = types.SimpleNamespace(config={"text_config": text, "image_token_id": image}, text=text)
+        return C.inference_kv(ck)
+
+    def check(self, base, mine, image=7):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            make(d)
+            cfg = json.loads((d / "config.json").read_text())
+            cfg["text_config"].update(mine)
+            cfg["image_token_id"] = image
+            (d / "config.json").write_text(json.dumps(cfg))
+            E.check_config(E.Exl3Checkpoint(d), self.kv({**self.TEXT, **base}))
+
+    def mine(self, **over):
+        return {**self.TEXT, **over}
+
+    def test_a_matching_config_passes(self):
+        self.check({}, self.mine())
+
+    def test_a_mismatch_names_both_values(self):
+        rope = lambda **kw: {**self.TEXT["rope_parameters"], **kw}
+        for over, key, mine, base in (({"num_experts_per_tok": 8}, "expert_used_count", "8", "3"),
+                                      ({"num_experts": 16}, "expert_count", "16", "8"),
+                                      ({"rope_parameters": rope(rope_theta=5e5)}, "rope.freq_base", "500000.0", "10000000.0"),
+                                      ({"rope_parameters": rope(mrope_section=[1, 1, 2])}, "rope.dimension_sections", "[1, 1, 2, 0]", "[2, 1, 1, 0]")):
+            with self.assertRaises(S.ConvertError) as cm:
+                self.check({}, self.mine(**over))
+            msg = str(cm.exception)
+            self.assertIn(key, msg)
+            self.assertIn(f"{mine} in the checkpoint", msg)
+            self.assertIn(f"{base} in the base", msg)
+
+    def test_rope_scaling_is_refused(self):
+        scaled = {**self.TEXT["rope_parameters"], "rope_type": "yarn", "factor": 4.0}
+        with self.assertRaises(S.ConvertError) as cm:
+            self.check({}, self.mine(rope_parameters=scaled))
+        self.assertIn("yarn", str(cm.exception))
+        with self.assertRaises(S.ConvertError) as cm:
+            self.check({}, self.mine(), image=8)   # the token ids too
+        self.assertIn("ple.image_token_id", str(cm.exception))
+
+
+class RangeTest(unittest.TestCase):
+    def refused(self, why, **kw):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            make(d, **kw)
+            with self.assertRaises(S.ConvertError) as cm:
+                E.Exl3Experts(E.Exl3Checkpoint(d))
+            self.assertIn(why, str(cm.exception))
+
+    def test_scales_that_can_overflow_fp16_are_refused(self):
+        p = "model.language_model.layers.1.mlp.experts.2.down_proj."
+        big = lambda n: ("F16", (n,), np.full(n, 16, "<f2").tobytes())
+        # 3.453125 x 16 x 16 x 128 = 113152
+        self.refused("layer 1 expert 2 down_proj: its weights can reach 113152", extra={p + "suh": big(FF), p + "svh": big(H)})
+        # either vector alone at 16 with the other at 1 is 7076 and passes
+        with tempfile.TemporaryDirectory() as tmp:
+            make(Path(tmp), extra={p + "suh": big(FF), p + "svh": ("F16", (H,), np.ones(H, "<f2").tobytes())})
+            E.Exl3Experts(E.Exl3Checkpoint(Path(tmp)))
+
+    def test_the_bound_covers_the_weights(self):
+        # an all-zero trellis decodes to the codebook's value at state 0, which is its largest magnitude
+        tr = np.zeros((8, 8, 16), "<u2")
+        w = X.weight(tr, np.full(128, 16, "<f2"), np.full(128, 16, "<f2"))
+        self.assertGreater(np.abs(w).max(), 65504)
+        self.assertLessEqual(np.abs(w).max(), np.abs(X.mul1_table().astype(np.float32)).max() * 16 * 16 * 128 * (1 + 1e-9))
+
+
+class PlainTensorTest(unittest.TestCase):
+    """A dense tensor stored as plain F16 or F32 (an output head) is quantized from its float rows."""
+
+    @staticmethod
+    def dense(tmp, dt, rows=70, cols=64, ty="Q8_0", how="id"):
+        rng = np.random.default_rng(3)
+        x = (rng.standard_normal((rows, cols)) * 2).astype("<f2" if dt == "F16" else "<f4")
+        p = Path(tmp) / "m.safetensors"
+        write_safetensors(p, {"pad": ("F32", (3,), b"\0" * 12), "lm_head.weight": (dt, x.shape, x.tobytes())})
+        head, base = S.read_safetensors_header(p)
+        d = E.Exl3Dense.__new__(E.Exl3Dense)
+        d.q6k = True
+        d.ck = types.SimpleNamespace(t={"lm_head.weight": (p, base + head["lm_head.weight"]["data_offsets"][0], dt, [rows, cols], x.nbytes)}, parts={})
+        d.tensors = {"output.weight": C.Tensor("output.weight", ty, "lm_head.weight", how, [cols, rows])}
+        return d, x.astype(np.float32)
+
+    def test_rows_are_quantized_like_bf16_ones(self):
+        with tempfile.TemporaryDirectory() as tmp, multiprocessing.Pool(2) as pool:
+            for dt in ("F16", "F32"):
+                d, x = self.dense(tmp, dt)
+                d._check_sources()
+                C.VALUES_PER_JOB, saved = 64 * 16, C.VALUES_PER_JOB   # several jobs
+                try:
+                    jobs = list(d.jobs("output.weight"))
+                    got = b"".join(d.chunks("output.weight", pool))
+                finally:
+                    C.VALUES_PER_JOB = saved
+                self.assertGreater(len(jobs), 1)
+                self.assertEqual(got, S.q8_0(x.reshape(-1)), dt)
+                self.assertEqual(len(got), d.tensors["output.weight"].expected_bytes())
+
+    def test_unreadable_sources_are_refused_before_anything_is_written(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d, _ = self.dense(tmp, "F16")
+            d.ck.t["lm_head.weight"] = d.ck.t["lm_head.weight"][:2] + ("F8_E4M3",) + d.ck.t["lm_head.weight"][3:]
+            with self.assertRaises(S.ConvertError) as cm:
+                d._check_sources()
+            self.assertIn("lm_head.weight is F8_E4M3", str(cm.exception))
+            d, _ = self.dense(tmp, "F32", how="vcols")
+            with self.assertRaises(S.ConvertError) as cm:
+                d._check_sources()
+            self.assertIn("lm_head.weight is F32", str(cm.exception))
+
+
+class EmbeddingGroupsTest(unittest.TestCase):
+    def test_an_embedding_without_groups_names_its_tensor(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            stem = "model.language_model.embed_tokens"
+            make(d, extra={stem + ".trellis": ("I16", (4, 16), b"\0" * 128), stem + ".signs": ("F16", (0, 256), b"")})
+            with self.assertRaises(S.ConvertError) as cm:
+                E.DenseView(E.Exl3Checkpoint(d))
+            self.assertIn(stem + ".trellis", str(cm.exception))
+            self.assertIn("0 rings", str(cm.exception))
+
+
+class ConvertDispatchTest(unittest.TestCase):
+    def run_convert(self, *args):
+        return subprocess.run([sys.executable, str(Path(convert.__file__)), *args], capture_output=True, text=True)
+
+    def test_exl3_with_another_operation_is_refused_before_it_runs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            (t / "ck").mkdir()
+            base, out = t / "base.basalt", t / "out.basalt"
+            base.write_bytes(b"")
+            for other in (["--requant-dense-q6k", str(base)], ["--verify", str(base), "--gguf", str(base)],
+                          ["--into", str(base), "--undo-dir", str(t / "u"), "--roll-back"],
+                          ["--into", str(base), "--undo-dir", str(t / "u"), "--dspark", str(base)],
+                          ["--dspark", str(base), "--gguf", str(base)], ["--dfly", str(base), "--nvfp4"],
+                          ["--mlp-nvfp4"], ["--experts-mxfp8", "1"]):
+                r = self.run_convert(*other, "--out", str(out), "--exl3", str(t / "ck"))
+                self.assertEqual(r.returncode, 2, other)
+                self.assertIn("--exl3 takes", r.stderr, other)
+                self.assertFalse(out.exists() or Path(str(out) + ".partial").exists())
+            self.assertEqual(base.read_bytes(), b"")
+
+
+class MetaTest(unittest.TestCase):
+    def test_the_replaced_sections_provenance_is_dropped(self):
+        base = {"format": 2, "name": "n", "checkpoint": {"dir": "x"}, "exl3": {"dir": "y"}, "sections_from": {"path": "z"},
+                "dense_requant": {"to": "Q6_K", "tensors": ["a"]}, "mtp": {"layers": [1]}, "license": {}, "dspark": {}}
+        self.assertEqual(convert.exl3_meta(base), {k: base[k] for k in ("format", "name", "mtp", "license", "dspark")})
+
+
+
+if __name__ == "__main__":
+    unittest.main()

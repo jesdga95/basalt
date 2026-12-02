@@ -294,7 +294,7 @@ void step_cpu_expert(Probe& P, int original_workers) {
     std::normal_distribution<float> nd(0.f, 1.f);
     std::vector<float> x((size_t) f.n_embd);
     for (auto& v : x) v = nd(rng);
-    std::vector<uint8_t> act(C::kNativeActBytes);
+    std::vector<uint8_t> act(std::max(C::kNativeActBytes, f.act_bytes));   // an EXL3 layer's fp32 activation is wider
     C::native_quant_act(f, x.data(), act.data());
     std::vector<std::vector<float>> outs(kMaxN, std::vector<float>((size_t) f.n_embd));
     std::vector<int> ks = worker_counts(pool.workers());
