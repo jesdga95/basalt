@@ -255,12 +255,16 @@ drafter's context of a chunk's rows comes from MMQ products over the whole chunk
 a read that runs 8,192-row chunks (more than 4,096 tokens, experts in RAM) gives the drafter other bits than 4,096-row
 chunks would, and its drafts can differ (the target still checks every one).
 
-## External direction bank
+## External direction bank (off-by-default experiment)
 
-`--ablate FILE --ablate-quant NAME` loads a `controlvector` GGUF outside the pack and projects the post-MoE stream at
-the visits it steers. No bank is loaded by default; the default path is unchanged. The bank used for the checks below is
-`Inkling-2-Mini-GSQ-RCO-IQ3_S-refusal-direction.gguf`, SHA256 `1e7a5d6e…a229`, from the
-`alesha-pro/Inkling-2-Mini-GSQ-RCO-Uncensored-GGUF` bank; its own license and authorship stay with that file.
+`--ablate FILE --ablate-quant NAME` is an off-by-default experiment, not a documented setting: it loads a `controlvector`
+GGUF outside the pack and projects the post-MoE stream at the visits it steers. No bank is loaded by default; the default
+path is unchanged. The bank used for the checks below is `Inkling-2-Mini-GSQ-RCO-IQ3_S-refusal-direction.gguf`, SHA256
+`1e7a5d6e…a229`, from the
+[Inkling-2-Mini-GSQ-RCO-Uncensored-GGUF](https://huggingface.co/alesha-pro/Inkling-2-Mini-GSQ-RCO-Uncensored-GGUF) bank,
+in its [refusal-directions](https://huggingface.co/alesha-pro/Inkling-2-Mini-GSQ-RCO-Uncensored-GGUF/tree/main/refusal-directions)
+folder; its own license and authorship stay with that file. Nothing in the tree produces or vendors a bank: the checks
+use the bank that repo carries, downloaded and checked by SHA256.
 
 The file's `directions` tensor is F32 `[2304, 2, 48]` in GGUF order, i.e. 48 visit points of two unit rows of width 2304.
 The engine refuses a bank unless `maya.ablate.scope=visit`, `maya.ablate.site=stream_moe`, version 2, width 2304, 48

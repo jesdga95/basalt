@@ -196,13 +196,3 @@ or a peer's prompt stage keeps it on every card: each stage applies the vector t
 | `control-vector-layer-range` | engine | `A B` | 1 to last layer | Flash-Next only. Layers it applies to, inclusive. |
 | `cvec-mode` | engine | `add`, `project` | `add` | Flash-Next only. `add`: h += s v. `project`: h -= s (h.v) v. |
 | `cvec-dir` | engine | `per-layer`, `single:L` | `per-layer` | Flash-Next only. Each layer's own direction, or layer L's everywhere. |
-
-## Refusal-direction bank
-
-An external GGUF of unit directions applied to Inkling 2 Mini's post-MoE stream at the visits the bank steers. It changes
-the model's output; no bank is loaded unless both settings are given, and switching banks needs a restart.
-
-| Setting | Where | Type, values | Default | What it does |
-| --- | --- | --- | --- | --- |
-| `ablate` | engine | file | off | Inkling 2 Mini only. A `controlvector` GGUF with a `directions` tensor at `site=stream_moe`. |
-| `ablate-quant` | engine | quant name | required with `ablate` | The quant the bank was fitted on; the bank's `fitted_on` must name it. |
