@@ -53,6 +53,9 @@ bool Verifier::WindowRecorder::post(int64_t l) {
         stamp(l, 19);
         const auto& f = lay.fmt[(size_t) l];
         const NativeExpertLayout L = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type);
+        // the grouped call's activation: the layer input's float rows (the route kernel's xm) or the q8_1 rows, by the
+        // layer's activation kind (as native_expert_act_rows)
+        const void* gx = f.gu_act == basalt::kernels::cpu::kNativeActF32 ? (const void*) v_.mixed_ : (const void*) v_.nat_xq_;
         DmPlan* P = v_.dm_->plan;
         // the next GDN layer's commit (and later ones while this layer waits for the CPU), and the next layer's
         // projection weights into L2 while this layer's combine waits
@@ -113,19 +116,19 @@ bool Verifier::WindowRecorder::post(int64_t l) {
                 ga.landed_stop = v_.dm_->m_w + 60;
             }
             dec_moe_glue(L, ga, v_.hit_scratch_, parts_out, (int) cap, cs);
-        } else if (v_.dm_->vram >= 0) {
+        } else if (v_.dm_->vram >= 0 && f.gu_act != basalt::kernels::cpu::kNativeActF32) {   // the persistent kernel reads q8_1 rows
             v_.landed_glue_ = false;
             dec_moe_vram(L, P, v_.nat_xq_, v_.dm_->vscr, parts_out, v_.dm_->vsync, cs, v_.dm_->vram,
                          (int) cap);
         } else {
             v_.landed_glue_ = false;
             native_expert_grouped(L, P->ptr, P->start, P->counts, P->dst, P->tok, cap, cap,
-                                  v_.nat_xq_, v_.hit_scratch_, parts_out, cs);
+                                  gx, v_.hit_scratch_, parts_out, cs);
         }
         if (v_.dm_->stage_src != nullptr && v_.batch_rec_) {   // the staged share, once its copy is in staging
             cudaStreamWaitEvent(cs, v_.dm_->st_join, 0);
             PdlScope pst(false);
-            native_expert_grouped(L, P->sptr, P->sstart, P->scounts, P->sdst, P->stok, cap, cap, v_.nat_xq_,
+            native_expert_grouped(L, P->sptr, P->sstart, P->scounts, P->sdst, P->stok, cap, cap, gx,
                                   v_.hit_scratch_, parts_out, cs, kPcieGroupRows);
         }
         stamp(l, 20);

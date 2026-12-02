@@ -446,6 +446,7 @@ int run_session_model(basalt::program::CommonOptions& o, const basalt::model::Mo
         lreq.peer_reserve_mib = o.peer_reserve_mib;
         lreq.prompt_skip = !o.no_prompt_skip;
         lreq.vram_reserve_mib = o.vram_reserve_given ? o.vram_reserve_mib : 0;
+        lreq.vram_reserve_given = o.vram_reserve_given;
         lreq.spec = o.spec;
         lreq.draft = o.spec >= 2 && o.spec_oracle.empty();
         lreq.drafter_device = o.drafter_device;

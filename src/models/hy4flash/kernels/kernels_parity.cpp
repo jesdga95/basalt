@@ -301,6 +301,45 @@ void test_router() {
     }
 }
 
+void bench_hc_plain() {
+    const int E = 3072, TMAX = 16384;
+    cudaStream_t st;
+    cudaStreamCreate(&st);
+    cudaEvent_t e0, e1;
+    cudaEventCreate(&e0);
+    cudaEventCreate(&e1);
+    auto time_us = [&](int iters, auto&& fn) {
+        fn();
+        cudaStreamSynchronize(st);
+        cudaEventRecord(e0, st);
+        for (int i = 0; i < iters; ++i) fn();
+        cudaEventRecord(e1, st);
+        cudaEventSynchronize(e1);
+        float ms = 0.f;
+        cudaEventElapsedTime(&ms, e0, e1);
+        return (double) ms * 1e3 / iters;
+    };
+    // hc_mixes_plain (8 mixes, 4 * 3072 = 12288 floats/tok)
+    {
+        bk::HcPlainArgs a;
+        const int n_mix = 8, stride = bk::hc_plain_coef_stride(n_mix);
+        float *dx = devf((size_t) TMAX * 4 * E), *dfn = devf((size_t) n_mix * 4 * E), *ds = devf(2), *db = devf(n_mix);
+        float *ws = devf(bk::hc_plain_workspace_floats(TMAX, n_mix)), *coef = devf((size_t) TMAX * stride);
+        cudaMemset(dx, 0, (size_t) TMAX * 4 * E * 4);
+        cudaMemset(dfn, 0, (size_t) n_mix * 4 * E * 4);
+        for (int T : {1, 2, 6, 128, 2048, 16384}) {
+            const int iters = T >= 2048 ? 10 : 50;
+            const double us = time_us(iters, [&] { bk::hc_mixes_plain(dx, dfn, ds, db, T, n_mix, a, ws, coef, st); });
+            const double bytes = ((double) T * 4 * E + (double) n_mix * 4 * E) * 4.0;
+            std::printf("bench: hc_mixes_plain T=%-5d: %8.1f us (%.1f GB/s)\n", T, us, bytes / (us * 1e3));
+        }
+        cudaFree(dx); cudaFree(dfn); cudaFree(ds); cudaFree(db); cudaFree(ws); cudaFree(coef);
+    }
+    cudaEventDestroy(e0);
+    cudaEventDestroy(e1);
+    cudaStreamDestroy(st);
+}
+
 // The kernel's own arithmetic on the CPU: the q8_1 rounding of each 32 values, exact integer block sums, the blocks added in
 // order with fmaf. Equal bits are expected.
 std::vector<float> gemv_emulated(const Q8& w, const std::vector<float>& x, int xs, int tok, int heads, int rows, int k, int T) {
@@ -1625,6 +1664,7 @@ int main() {
     test_mmq_expert(14, "mmq experts Q6_K");
     test_prompt_vs_decode_nvfp4();
     test_read_ahead();
+    bench_hc_plain();
     bench_mla();
     std::printf(failures ? "FAILED\n" : "all ok\n");
     return failures ? 1 : 0;

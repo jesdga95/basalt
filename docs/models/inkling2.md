@@ -66,10 +66,12 @@ the text model.
   to what its prompt needs and copies experts back into the memory freed; a conversation's own turns never trim. A short chat at
   `--max-context 1048576 --kv fp8` keeps every expert on the card. The copies leave the card's spare
   free: 1 GiB at the start, and after a cache grow a counted headroom for what loads later that placement does not
-  count. That headroom is a target built from estimates, not a bound: each slot's 16 window graphs at an estimated
+  count. That headroom is a target built from estimates, not a bound: one slot's 16 window graphs at an estimated
   10 MiB each, a batch's 128 graphs at an estimated 3 MiB each with two slots or more, and 32 MiB for kernels at their
   first launch, over the free VRAM below which the driver pages GPU memory (128 MiB on native Linux, 256 MiB on Windows
-  and WSL2). One slot keeps 320 MiB on native Linux and 448 MiB on Windows and WSL2; two slots keep 864 and 992 MiB.
+  and WSL2): 320 MiB on native Linux and 448 MiB on Windows and WSL2 with one slot, 704 and 832 MiB with more. Each slot
+  that takes a conversation beside another one counts its own window graphs (160 MiB) while it holds it, and drops them
+  when its conversation leaves the card, so the start's placement does not depend on how many slots it made.
   `--vram-reserve-mib N` sets both (at least that floor); with the flag they also leave 256 MiB for what loads after
   them (kernels at their first launch, the windows' graphs), a promotion policy of the flag alone. The flag is a
   load-time promise, not just a runtime floor: the load sizes the sessions and the spill so the card holds the asked
@@ -209,14 +211,14 @@ threshold stays 3.
 
 ## Parallel slots
 
-A served pack runs up to 64 slots (`--parallel N` sets another count), each with its own caches, rings and drafter context;
+A served pack runs up to 64 slots on one card or two (`--max-running N` caps them), each with its own caches, rings and drafter context;
 the forward's scratch, the prompt path and the drafter's tap are one for all of them. A slot's rings come from the KV pool
 while it holds a conversation, so idle slots leave the card to the expert copies. A slot alone drafts as the solo loop does
 (prompt lookup beside the drafter, a long match taking the window, confident drafts continued from the conversation). The busy slots decode together, one pass through the weights of up to 8 rows
 ([batched decoding](../architecture/batching.md)), the rows going to the drafts likeliest kept. Their full visits' cells come
 from the card's KV pool as each conversation grows, and a new request's prompt reads in 4,096-row chunks of the canonical
 grid beside the other slots' windows ([continuous batching](../architecture/continuous.md)), staging its RAM experts from RAM.
-A request alone in its slot gives the same greedy tokens as with `--parallel 1`, and requests decoding together each give the
+A request alone in its slot gives the same greedy tokens as with one slot, and requests decoding together each give the
 tokens they give alone while their decode finds every expert it routes to on the card; a conversation whose cache grow sends
 copies a request routes to back to RAM ends that ([where invariance ends](../architecture/continuous.md#experts-in-ram)).
 

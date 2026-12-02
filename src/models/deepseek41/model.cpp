@@ -410,26 +410,25 @@ bool DsModel::open_mmproj(vision::Mmproj& mp, std::string& err) const {
 
 model::SplitSpec DsModel::split_spec(const model::GpuCards& c) const {
     const Geometry& g = pack_.geo;
-    // the cut is planned at the context the run will size: --max-context, or the shared default; every session runs
-    // its own ops, so a layer's ring and caches count once per session
+    // the cut is planned at the context the run will size: --max-context, or the shared default; a layer's ring and caches
+    // count for one conversation (the slots beside it take theirs from each card's KV pool as they run)
     const int64_t want = req_ && req_->max_context > 0 ? req_->max_context : ctxp_default();
-    const uint64_t sessions = (uint64_t) std::max(req_ ? req_->sessions : 1, 1);
     model::SplitSpec s;
     for (int l = 0; l < g.n_layers; ++l) {
         uint64_t bytes = 0;
         for (const auto& [name, t] : pack_.tensors)
             if (tensor_layer(name) == l) bytes += tensor_dev_bytes(name, t);
-        bytes += layer_cache_bytes(g, l, want, cache_format_) * sessions;
+        bytes += layer_cache_bytes(g, l, want, cache_format_);
         s.layer.push_back(bytes);
     }
-    // what each card holds whatever its layers: the head side's global tensors, per-session decode indexer workspace,
+    // what each card holds whatever its layers: the head side's global tensors, the decode indexer workspace,
     // the drafter on its card, and the prompt buffers' floor on both
     uint64_t head_side = 0;
     uint64_t card0_side = 0;
     for (const auto& [name, t] : pack_.tensors)
         if (tensor_layer(name) < 0 && name != "token_embd.weight" && name != "per_layer_token_embd.weight")
             head_side += tensor_dev_bytes(name, t);
-    const uint64_t ws_bytes = ctxp::workspace_bytes(want) * sessions;
+    const uint64_t ws_bytes = ctxp::workspace_bytes(want);
     split_dsp_head_ = split_dsp_card0_ = 0;
     if (req_ && req_->draft && !pack_.dspark.empty()) {
         uint64_t dsp = 0;
@@ -658,28 +657,50 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     if (!split_ok) return {model::Status::Error, "deepseek41: " + err};
     if (!load(reads, req.ple_io == "ram", err)) return {model::Status::Error, "deepseek41: " + err};
     if (!resolve_context(req.max_context, err)) return {model::Status::Error, err};
-    // the sessions first (the drafter takes its memory with the first), then the expert tier, sized from what they leave,
-    // opened by the first session; what those share queues its reads in the start's plan
+    // the first session (the drafter takes its memory with it), then the KV pool and the expert tier, sized from what it
+    // leaves, opened by the first session; what those share queues its reads in the start's plan. The slots beside it are
+    // made once the tier is placed: the start's placement is the one-slot placement, and their own buffers come out of
+    // the pool's budget
     planning_ = &reads;
     model::Result r;
-    for (int i = 0; r.ok() && i < std::max(req.sessions, 1); ++i) {
+    {
         std::unique_ptr<model::ModelSession> s = make_session_impl(*this, err);
         if (!s) r = {model::Status::Error, err};
         else sessions.push_back(std::move(s));
     }
-    // the KV pool: what the weights and the sessions leave each card above the reserve and one long chunk's prompt
+    // the KV pool: what the weights and the session leave each card above the reserve and one long chunk's prompt
     // workspaces, which holds a whole-context conversation (resolve_context); the tier, sized next, gives its copies
     // way to the caches as they grow
-    for (int c = 0; r.ok() && c < cards(); ++c) {
+    const auto card_free = [&](int c, uint64_t& free_b) {
         core::OnDevice here(card_device(c));
-        uint64_t free_b = 0, total_b = 0;
+        uint64_t total_b = 0;
         std::string why;
-        if (!core::device_memory(-1, free_b, total_b, why)) r = {model::Status::Error, "deepseek41: cannot query the free device memory: " + why};
+        if (core::device_memory(-1, free_b, total_b, why)) return true;
+        r = {model::Status::Error, "deepseek41: cannot query the free device memory: " + why};
+        return false;
+    };
+    for (int c = 0; r.ok() && c < cards(); ++c) {
+        uint64_t free_b = 0;
+        if (!card_free(c, free_b)) break;
         const uint64_t keep = ((uint64_t) std::max<int64_t>(tiers_.vram_reserve_mib, 0) << 20) +
                               prefillp::chunk_bytes(prompt_dims(), prefillp::kGridChunk, prefillp::kGridChunk) + prefillp::kMargin;
         kv_pool_[(size_t) c].pool.set_budget(free_b > keep ? free_b - keep : 0);
     }
     if (r.ok()) r = sessions.front()->prepare();
+    std::array<uint64_t, 2> before{};
+    for (int c = 0; r.ok() && c < cards(); ++c) card_free(c, before[(size_t) c]);
+    for (int i = 1; r.ok() && i < std::max(req.sessions, 1); ++i) {
+        std::unique_ptr<model::ModelSession> s = make_session_impl(*this, err);
+        if (!s) r = {model::Status::Error, err};
+        else sessions.push_back(std::move(s));
+    }
+    for (int c = 0; r.ok() && c < cards() && sessions.size() > 1; ++c) {   // the slots' buffers out of the pool's budget
+        uint64_t after = 0;
+        if (!card_free(c, after)) break;
+        core::KvPool& p = kv_pool_[(size_t) c].pool;
+        const uint64_t took = before[(size_t) c] > after ? before[(size_t) c] - after : 0;
+        p.set_budget(p.budget() > took ? p.budget() - took : 0);
+    }
     planning_ = nullptr;
     return r;
 }

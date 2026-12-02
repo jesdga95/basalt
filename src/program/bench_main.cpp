@@ -1043,7 +1043,11 @@ int main(int argc, char** argv) {
         } else {
             sessions.push_back({o.decode, o.depths});
         }
-        std::mt19937_64 rng((uint64_t) std::chrono::steady_clock::now().time_since_epoch().count() ^ ((uint64_t) basalt::platform::process_id() << 32));
+        // --seed also seeds the prompts' random part, so two runs of a depth send the same tokens (the nonce below is the
+        // only random part of a prefill prompt); without it the prompts differ between invocations as before
+        std::mt19937_64 rng(o.seed > 0 ? (uint64_t) o.seed * 0x9E3779B97F4A7C15ull
+                                       : (uint64_t) std::chrono::steady_clock::now().time_since_epoch().count() ^
+                                             ((uint64_t) basalt::platform::process_id() << 32));
         int n_requests = 0, n_decode_requests = 0;
         bool failed = false;
         for (size_t si = 0; si < sessions.size() && !failed; ++si) {

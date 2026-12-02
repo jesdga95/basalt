@@ -11,6 +11,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import exl3 as X  # noqa: E402
 
 
+NGRAM_SUMS = (0x65c72248, 0xe38af004, 0xc013affc, 0x01541584, 0x116b08d8, 0xbc7c6740, 0xe1eb33f8, 0xeb39dcc8)
+
+
 def slow_states(tile: np.ndarray, k2: int) -> list:
     """One tile's states read bit by bit: the stream is the uint32 words, most significant bit first."""
     words = tile.view("<u4")
@@ -109,6 +112,41 @@ class Exl3Test(unittest.TestCase):
             self.assertLess(np.abs(got - want.reshape(n, -1)).max(), 1e-6, f"K {k}")
         with self.assertRaises(X.Exl3Error):
             X.ring_bits(650, 9)
+
+    def test_ngram_rows_are_scaled_rings_plus_a_bias(self):
+        rng = np.random.default_rng(4)
+        for k in range(1, 9):
+            n = 5
+            sym = rng.integers(0, 1 << k, size=(n, X.NGRAM_DIM))
+            scale = (rng.random(n) * 0.05 + 0.01).astype(np.float16)
+            bias = (rng.standard_normal((n, X.NGRAM_DIM)) * 0.01).astype(np.float16)
+            rows = np.zeros((n, 1 + 10 * k), np.uint16)
+            rows[:, 0] = scale.view(np.uint16)
+            for i in range(X.NGRAM_DIM):
+                for b in range(k):
+                    bit = i * k + b
+                    rows[:, 1 + bit // 16] |= (((sym[:, i] >> b) & 1) << (bit % 16)).astype(np.uint16)
+            want = np.empty((n, X.NGRAM_DIM), np.float32)
+            for i in range(X.NGRAM_DIM):
+                st = np.zeros(n, np.int64)
+                for j in range((15 + k) // k):
+                    st |= sym[:, (i - j) % X.NGRAM_DIM] << (j * k)
+                want[:, i] = X.mul1_table()[st & 0xFFFF].astype(np.float32) * scale.astype(np.float32)
+            self.assertTrue(np.array_equal(X.ngram_rows(rows), want), f"K {k}")
+            self.assertTrue(np.array_equal(X.ngram_rows(rows, bias), want + bias.astype(np.float32)), f"K {k}")
+        with self.assertRaises(X.Exl3Error):
+            X.ngram_rows(np.zeros((1, 92), np.uint16))
+
+    def test_ngram_row_checksums(self):
+        # the values tests/kernels/exl3_ngram_parity.cpp expects of the engine's decoder
+        want = NGRAM_SUMS
+        for k in range(1, 9):
+            i = np.arange(2 + 20 * k)
+            row = (((i * 37 + 11) & 0xFF) ^ (((i * i) >> 3) & 0xFF)).astype(np.uint8)
+            v = X.ngram_rows(row.view("<u2")[None])[0]
+            weights = np.arange(1, X.NGRAM_DIM + 1, dtype=np.uint64) * v.view(np.uint32).astype(np.uint64)
+            s = int(weights.sum()) & 0xFFFFFFFF
+            self.assertEqual(s, want[k - 1], f"K {k}: {s:#010x}")
 
 
 if __name__ == "__main__":

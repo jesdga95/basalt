@@ -279,6 +279,10 @@ class Router:
                 svc.vram_reserve = reserve_mib
         return active.vram(reserve_mib)
 
+    def trace(self):
+        """POST /v1/trace: the shown model's flight recorder dump."""
+        return self.shown().trace()
+
     def start_telemetry(self) -> None:
         """One hardware sampler over the cards of every model; the speeds are the shown model's."""
         current = getattr(self.front, "telemetry", None)
