@@ -152,6 +152,17 @@ class Completions(RawApi):
                          (200, "stop", None))
         self.assertEqual(body["choices"][0]["text"], SCRIPT)
 
+    def test_a_completion_that_ends_on_the_start_of_a_stop_string_keeps_that_text(self):
+        # the end token comes after "cat.", max_tokens after "Once": text that could still begin the stop string
+        for extra, want in (({"stop": "cat. The end"}, SCRIPT), ({"stop": "Once more", "max_tokens": 4}, SCRIPT[:4])):
+            with self.subTest(**extra):
+                status, body = self.completion(**extra)
+                choice = body["choices"][0]
+                self.assertEqual((status, choice["text"], choice["stop_reason"]), (200, want, None))
+                events = self.events("/v1/completions", {"prompt": "Tell me a story.", "max_tokens": 256,
+                                                         "stream": True, **extra})
+                self.assertEqual("".join(c["choices"][0]["text"] for c in events[:-1]), want)
+
     def test_the_stream_is_the_completion_in_chunks_then_done(self):
         events = self.events("/v1/completions", {"prompt": "Tell me a story.", "max_tokens": 256, "stream": True})
         self.assertEqual(events[-1], "[DONE]")
@@ -198,6 +209,10 @@ class KoboldGenerate(RawApi):
     def test_trim_stop_false_keeps_the_stop_string(self):
         status, body = self.kobold(stop_sequence=[STOP], trim_stop=False)
         self.assertEqual((status, body["results"][0]["text"]), (200, BEFORE + STOP))
+
+    def test_a_text_that_ends_on_the_start_of_a_stop_sequence_keeps_it(self):
+        status, body = self.kobold(stop_sequence=["cat. The end"])
+        self.assertEqual((status, body["results"][0]["text"]), (200, SCRIPT))
 
     def test_trim_stop_must_be_a_boolean(self):
         self.assertEqual(self.kobold(trim_stop="yes")[0], 400)
