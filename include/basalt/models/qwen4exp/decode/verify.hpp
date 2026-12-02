@@ -642,6 +642,12 @@ private:
     float *qfull_ = nullptr, *qcur_ = nullptr, *kcur_ = nullptr, *vcur_ = nullptr, *idx_raw_L_ = nullptr;
     float *qidx_ = nullptr, *scores_ = nullptr, *attn_ = nullptr, *attn32_ = nullptr, *attn_scratch_ = nullptr;
     float* tail_snap_ = nullptr;                              // per QSA layer
+    // the looped adapter (loop.hpp): its steps' layers, the kept residuals, the entry/mixer scratch, the a/b rows of a
+    // LoRA step and one LoRA scratch per target (the shared expert's on its own stream)
+    bool loop_ = false;
+    std::vector<int64_t> step_layer_;
+    float *R_anchor_ = nullptr, *R_mprev_ = nullptr, *loop_ns_ = nullptr, *loop_na_ = nullptr, *loop_rms_ = nullptr;
+    float *loop_tmp_ = nullptr, *ab_ = nullptr, *lora_tmp_ = nullptr;
     int32_t* sel_ = nullptr;
     float *logits_ = nullptr, *w_ = nullptr, *shared_ = nullptr, *parts_ = nullptr, *hit_out_ = nullptr;
     int32_t *ids_ = nullptr, *hit_slot_ = nullptr, *hit_dst_ = nullptr, *hit_count_ = nullptr;

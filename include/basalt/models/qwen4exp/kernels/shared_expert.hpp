@@ -14,6 +14,7 @@
 // contract. Optional native projection weights select the pinned CUDA Q8_1 MMVQ contract independently.
 #pragma once
 
+#include "basalt/models/qwen4exp/kernels/loop.hpp"
 #include <cstdint>
 
 #include "basalt/models/qwen4exp/kernels/s_gemv.hpp"
@@ -26,6 +27,14 @@ namespace basalt::kernels {
 /// Caller owns device weights and Q8_1 scratch for the largest active input
 /// (n_embd for gate/up, n_ff for down), sized by native_q8_1_bytes. All storage
 /// must survive graph execution; use one ordered nonnull stream with no overlap.
+/// The looped adapter's shared-expert LoRAs; `tmp` holds 8 * kLoopLoraMaxRank floats.
+struct LoopSharedLora {
+    const LoopLora* gate = nullptr;
+    const LoopLora* up = nullptr;
+    const LoopLora* down = nullptr;
+    float* tmp = nullptr;
+};
+
 struct NativeSharedWeights {
     int gate_type = -1, up_type = -1, down_type = -1;
     const void* gate_data = nullptr;
@@ -61,9 +70,11 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const SForm& gat
 /// multi-column MMVQ, so the weights are read once; every token is bitwise `shared_expert` on that token.
 /// `x` (n_tok, n_embd) f32, `gate`/`up`
 /// (n_tok, n_ff) scratch, `g` n_tok floats, `out` (n_tok, n_embd).  `nw.q8_1` must hold n_tok columns of n_embd.
+/// With `lora` (the looped adapter's pairs, any of them null) each LoRA is added after its projection, and the
+/// SwiGLU runs unfused so the down LoRA reads its float rows.
 void shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& nw,
                          const uint16_t* gate_inp_bf16, float* gate, float* up, float* g, float* out, int64_t n_embd,
-                         int64_t n_ff, void* stream);
+                         int64_t n_ff, void* stream, const LoopSharedLora* lora = nullptr);
 
 /// shared_expert_multi's projections alone, for a caller that has x's q8_1 rows (native_quantize_q8_1's) in
 /// `nw.q8_1` and applies the per-token gate itself: `out` = down(swiglu(gate, up)), bitwise shared_expert_multi's

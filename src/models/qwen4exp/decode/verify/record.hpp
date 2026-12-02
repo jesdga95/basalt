@@ -10,6 +10,7 @@
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
+#include "basalt/models/qwen4exp/loop.hpp"
 #include <string>
 #include <vector>
 
@@ -21,16 +22,22 @@ struct Verifier::WindowRecorder {
     bool run();
     bool inputs();
     bool ple_fork();
-    bool pre(int64_t l);
+    bool pre(size_t k);
     bool gdn(int64_t l, const LayerView& v, bool read_q8, bool gs_split);
     bool qsa(int64_t l, const LayerView& v, bool read_q8);
-    bool post(int64_t l);
+    bool post(size_t k);
     bool head();
     float* Rt(int t) const { return v_.R_ + (size_t) t * HC * N; }
     void stamp(int64_t l, int i) const {
         if (v_.prof_on_) kernels::gpu_stamp(v_.prof_, (int) (l * kProfPer + i), cs);
     }
     bool lazy_layer(int64_t l) const { return lazy && l < v_.le_ && gdn_idx[(size_t) l] > gdn_first; }
+    // the looped adapter: the step's LoRA for `target`, if it has one, added to y (each target its own scratch)
+    void lora(int target, const float* x, int64_t ldx, float* y, int64_t ldy) const {
+        if (const kernels::LoopLora* w = loop_lora(*cur, target))
+            kernels::loop_lora_rows(*w, x, ldx, y, ldy, T, lora_tmp(target), cs);
+    }
+    float* lora_tmp(int target) const { return v_.lora_tmp_ + (size_t) target * MT * kernels::kLoopLoraMaxRank; }
 
     Verifier& v_;
     int T;
@@ -64,6 +71,8 @@ struct Verifier::WindowRecorder {
     const int32_t* pos_k = nullptr;
     const int32_t* pos_i = nullptr;
     std::vector<int64_t> gdn_idx, qsa_idx;
+    std::vector<LoopStep> steps;   // the window's layer steps (loop.hpp): each layer once without the looped adapter
+    const LoopStep* cur = nullptr;   // the step pre/post record
     int64_t gdn_first = -1;
     bool lazy = false;
     kernels::GdnCommitLayers lazy_args{};

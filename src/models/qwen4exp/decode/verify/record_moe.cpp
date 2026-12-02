@@ -23,10 +23,12 @@ namespace basalt::core {
 using namespace verify_detail;
 
 // post(l, group): experts, combine
-bool Verifier::WindowRecorder::post(int64_t l) {
+bool Verifier::WindowRecorder::post(size_t k) {
     using namespace basalt::kernels;
     const int n = T;
-    const uint32_t ring = (uint32_t) (l - v_.lb_ + 1);
+    cur = &steps[k];
+    const int64_t l = cur->layer;
+    const uint32_t ring = (uint32_t) (k + 1);   // one ring per step
     const int64_t cap = (int64_t) n * K, capx = (int64_t) v_.max_t_ * K;
     int32_t* pl = v_.plan_;
     const int32_t* p_counts = pl;
@@ -210,6 +212,17 @@ bool Verifier::WindowRecorder::post(int64_t l) {
         if (!fuse_head_gr) {
             for (int t = 0; t < T; ++t) gr_write(Rt(t), v_.bo_ + t * N, v_.inj2_ + t * HC, gs, Rt(t), cs);
             if (cvec().covers(l)) cvec_apply(Rt(0), l, n, HC * N, nullptr, 0, nullptr, 0, false, cs);
+        }
+    } else if (cur->materialize) {   // the looped adapter: R whole for the next step's mixer, and the kept residuals
+        for (int t = 0; t < T; ++t) gr_write(Rt(t), v_.bo_ + t * N, v_.inj2_ + t * HC, gs, Rt(t), cs);
+        const size_t bytes = (size_t) T * HC * N * sizeof(float);
+        if (cur->save_anchor && cudaMemcpyAsync(v_.R_anchor_, Rt(0), bytes, cudaMemcpyDeviceToDevice, cs) != cudaSuccess) {
+            err = "verify loop: the anchor copy";
+            return false;
+        }
+        if (cur->save_mprev && cudaMemcpyAsync(v_.R_mprev_, Rt(0), bytes, cudaMemcpyDeviceToDevice, cs) != cudaSuccess) {
+            err = "verify loop: the pass output copy";
+            return false;
         }
     } else if (cvec().covers(l)) {
         cvec_apply(Rt(0), l, n, HC * N, v_.bo_, N, v_.inj2_, HC, true, cs);
