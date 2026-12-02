@@ -91,6 +91,10 @@ and to `tools/convert/exl3.py`'s checksums): passes.
 tiers as it would for a user. The EXL3 rows use `--kv int8`, and their 16K prompt and decode numbers come from separate
 commands. Each run is a fresh engine; two alternating rounds (first / second).
 
+The EXL3 rows below predate the prompt dequantizer's four-expert launch, which on an RTX 5090 at 475 W raised the 16K
+prompt from 4,830 to 5,108 tok/s at the default chunk and from 4,058 to 4,403 with `--prefill 8192`, leaving decode as
+it was. Their prompt column is therefore low by about 5%.
+
 | Pack | 16K prompt (tok/s) | conv (tok/s) | struct (tok/s) | prose (tok/s) | Experts on the SSD |
 |---|---:|---:|---:|---:|---:|
 | EXL3 3.18 bpw | 3,017 / 3,131 | 104 / 104 | 171 / 172 | 107 / 109 | none |
