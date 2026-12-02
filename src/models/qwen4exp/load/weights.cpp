@@ -1,6 +1,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "basalt/models/qwen4exp/loop_adapter_load.hpp"
 #include "context.hpp"
 
 namespace basalt::models::qwen4exp::generate {
@@ -137,6 +138,27 @@ int weights(Context& context) {
             return 1;
         }
         basalt::kernels::mrope_table_set(d_mrope);
+    }
+    // the loop adapter before session_init: the session's state slots and every captured graph follow its schedule
+    if (!o.loop_adapter.empty()) {
+        if (!o.cvec_files.empty()) {
+            basalt::log::error("basalt generate", "--loop-adapter cannot run with a control vector");
+            return 2;
+        }
+        LoopLoadOptions lo;
+        lo.path = o.loop_adapter;
+        lo.passes = o.loop_passes;
+        lo.cd_omega = o.loop_cd_omega;
+        lo.cd_ref = o.loop_cd_ref;
+        std::string summary, le;
+        if (!loop_adapter_load(lo, g.n_layers, g.n_embd, g.hc, summary, le)) {
+            basalt::log::error("basalt generate", "%s", le.c_str());
+            return 2;
+        }
+        basalt::log::info("basalt generate", "%s", summary.c_str());
+    } else if (o.loop_passes > 0 || o.loop_cd_omega >= 0.0f || o.loop_cd_ref >= 0) {
+        basalt::log::error("basalt generate", "--loop-passes / --loop-cd-* need --loop-adapter");
+        return 2;
     }
     // before session_init: every graph captured from here on has the vector's kernels where it applies
     std::string cvec_summary = "0";

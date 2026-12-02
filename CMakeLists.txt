@@ -1409,6 +1409,13 @@ target_link_libraries(q80_screen_parity PRIVATE kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME q80_screen_parity COMMAND q80_screen_parity)
 if(BASALT_MODEL_QWEN4EXP)
 # the decode GDN block against the per-stage verify kernels, bitwise (synthetic, GPU, no model; --bench)
+# the looped Flash-Next adapter's kernels against an FP64 CPU transcription of NInfer's reference, and the looped
+# schedule's state ordinals (synthetic, GPU, no model)
+add_executable(loop_adapter_parity tests/models/qwen4exp/kernels/loop_adapter_parity.cpp)
+target_include_directories(loop_adapter_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(loop_adapter_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME loop_adapter_parity COMMAND loop_adapter_parity)
+
 add_executable(dec_gdn_parity tests/models/qwen4exp/kernels/dec_gdn_parity.cpp)
 target_include_directories(dec_gdn_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(dec_gdn_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
