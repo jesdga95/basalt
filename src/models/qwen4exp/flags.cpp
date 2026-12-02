@@ -4,6 +4,7 @@
 #include "basalt/core/diag.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/flags.hpp"
+#include "basalt/platform/file.hpp"
 #include "basalt/model/rope_flags.hpp"
 #include "basalt/model/route_flags.hpp"
 #include "basalt/models/qwen4exp/options.hpp"
@@ -130,6 +131,7 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
     else if (a == "--profile") basalt::core::diagnostics().profile = true;
     else if (a == "--wait-stats") basalt::core::diagnostics().wait_stats = true;
     else if (a == "--force-zero-doorbell") basalt::core::diagnostics().zero_doorbell = true;
+    else if (a == "--ablate") o.ablate_file = args.next("--ablate");
     else if (a == "--decode-timing") basalt::core::diagnostics().decode_timing = true;
     else if (a == "--draft-log") basalt::core::diagnostics().draft_log = args.next("--draft-log");
     else if (a == "--exp") {
@@ -149,6 +151,13 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
 }
 
 std::optional<int> finish_flags(Options& o) {
+    if (!o.ablate_file.empty()) {
+        uint64_t bytes = 0;
+        if (!basalt::platform::file_size(o.ablate_file, bytes) || bytes == 0) {
+            basalt::log::error("basalt generate", "--ablate %s: cannot read the bank file", o.ablate_file.c_str());
+            return 2;
+        }
+    }
     if (o.diag_gpu_check) {
         basalt::log::error("basalt generate", "--diag-gpu-check does not run in Qwen3.8-Flash-Next's serving engine; tools/gpu_identity.py compares its greedy tokens");
         return 2;
