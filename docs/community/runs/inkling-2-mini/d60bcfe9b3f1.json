@@ -1,0 +1,35 @@
+{
+  "submitter": "ky36ac",
+  "date": "2026-12-02",
+  "commit": "5d7ebe38f8",
+  "preset": "community-1",
+  "model": "Inkling-2-Mini",
+  "gpus": [
+    {
+      "name": "RTX 5060 Ti",
+      "vram_gib": 16,
+      "power_w": 180,
+      "pcie": "3.0 x8"
+    }
+  ],
+  "ram_gib": 62,
+  "cpu": "AMD Ryzen 7 5700G, 7 cores",
+  "ram_gbps": 42.2,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 3487.6,
+  "prefill_64k_tps": 2991.0,
+  "decode_tps": 180.9,
+  "decode_conv_tps": 105.8,
+  "decode_struct_tps": 221.6,
+  "decode_prose_tps": 90.1,
+  "accept_conv_pct": 50.2,
+  "accept_struct_pct": 88.3,
+  "accept_prose_pct": 37.1,
+  "draft_len_conv": 2.3,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 2.0,
+  "engine_args": "--gpu 0 --max-context 63233 --kv int8",
+  "notes": "Proxmox LXC container, GPU passed through by device. PCIe 3.0 x8 slot; host-to-device speed not measured."
+}
