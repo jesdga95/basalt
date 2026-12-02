@@ -5,7 +5,7 @@ Every setting: server options, engine flags, and the sampling fields. Effects on
 
 - [How settings are given](#how-settings-are-given) · [Automatic settings](#automatic-settings) · [Server](#server) · [Model and GPUs](#model-and-gpus)
 - [Context and KV](#context-and-kv-cache) · [Expert cache](#expert-cache-and-memory) · [Prompt](#prompt-processing) · [Drafting](#drafting)
-- [Slots](#slots) · [Conversation cache](#conversation-cache) · [Vision](#vision) · [Control vectors](#control-vectors)
+- [Slots](#slots) · [Conversation cache](#conversation-cache) · [Vision](#vision) · [Control vectors](#control-vectors) · [Looped adapter](#looped-adapter)
 - Pages: [models and the router](models.md), [sampling](sampling.md), [adaptive tier](adaptive.md), [examples](examples.md), [diagnostics](diagnostics.md)
 
 ## How settings are given
@@ -196,3 +196,19 @@ or a peer's prompt stage keeps it on every card: each stage applies the vector t
 | `control-vector-layer-range` | engine | `A B` | 1 to last layer | Flash-Next only. Layers it applies to, inclusive. |
 | `cvec-mode` | engine | `add`, `project` | `add` | Flash-Next only. `add`: h += s v. `project`: h -= s (h.v) v. |
 | `cvec-dir` | engine | `per-layer`, `single:L` | `per-layer` | Flash-Next only. Each layer's own direction, or layer L's everywhere. |
+
+## Looped adapter
+
+Flash-Next only, opt-in. A looped adapter runs the model's core layers again: each extra pass has its own LoRAs, a
+cross-pass mixer and GDN/QSA state of its own, and a workspace entry starts each pass from the core's input and the
+previous pass's output. The file is a `.safetensors` checkpoint with its `.json` beside it, which gives the core range
+and the passes it was trained at. Every extra pass adds the core's state (KV and GDN) and its compute to each token.
+
+| Setting | Where | Type, values | Default | What it does |
+| --- | --- | --- | --- | --- |
+| `loop-adapter` | engine | file | off | The adapter's `.safetensors`. |
+| `loop-passes` | engine | 2 to the adapter's `max_passes` | its `num_passes` | Passes of the core. |
+
+It decodes through the verify windows: `--serve`, or the CLI with `--spec N` and `--prefill`. It runs one slot on one
+card or with `gpu-mode peer` (the peer's prompt split and GDN head split are then off), and it is refused with
+`gpu-mode split`, `parallel` above 1, a control vector and `--profile`.
