@@ -67,9 +67,15 @@ public:
         (void) positions; (void) err;
         return true;
     }
+    /// The last ensure_positions failed because the model's KV pool had no room (nothing changed).
+    virtual bool kv_pool_short() const { return false; }
     /// A new sequence starts: gives back the cache memory a long earlier one left mapped (`ensure_positions` maps it
     /// again as positions arrive).
     virtual void trim_positions() {}
+    /// Gives the KV pool back the caches past `positions` (0: every row).
+    virtual void trim_to(int64_t positions) { (void) positions; }
+    /// The device bytes the caches map now.
+    virtual uint64_t kv_backing() const { return 0; }
     /// The compressed caches below `positions`, to and from the host; ensure_positions backs them first.
     virtual size_t cache_bytes(int64_t positions) const { (void) positions; return 0; }
     virtual bool save_cache(void* stream, int64_t positions, std::vector<core::ConversationKv>& kv, std::string& err) { (void) stream; (void) positions; (void) kv; (void) err; return true; }
@@ -112,7 +118,9 @@ public:
     virtual bool graph_capable() const { return false; }
 };
 
-/// Ops built from the kernel groups' entry points (ops_kernels.cpp).
-std::unique_ptr<LayerOps> make_kernel_ops(const DsModel& model, std::string& err);
+/// Ops built from the kernel groups' entry points (ops_kernels.cpp). With gpu-mode split, `card` says which card's layers
+/// the ops run: it owns their rings, caches and workspaces on its device and opens that card's expert tier. Default 0:
+/// every layer, the way a single card runs them.
+std::unique_ptr<LayerOps> make_kernel_ops(const DsModel& model, std::string& err, int card = 0);
 
 }  // namespace basalt::models::deepseek41

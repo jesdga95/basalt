@@ -1,7 +1,9 @@
 #include "experts.hpp"
+#include "basalt/core/progress.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/core/progress.hpp"
+#include "basalt/core/on_device.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/models/qwen4exp/geometry.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
@@ -22,6 +24,9 @@ bool Prefill::Run::Chunk::Experts::Group::cpu_download() {
     if (cpu_maybe) {
         const size_t want = (size_t) T * N;
         if (m.cpu_x_n < want) {
+            // a page-locked buffer of this size under host memory pressure: the watchdog names it here, not the layer
+            core::progress_at("reading the prompt (batched): the CPU share's activations, page-locked at layer", l, p0);
+            if (m.cpu_s != nullptr) cudaStreamSynchronize(m.cpu_s);
             if (m.cpu_x) cudaFreeHost(m.cpu_x);
             m.cpu_x = nullptr;
             m.cpu_x_n = 0;
@@ -32,16 +37,20 @@ bool Prefill::Run::Chunk::Experts::Group::cpu_download() {
             m.cpu_x_n = want;
         }
         if (m.cpu_s == nullptr) {
-            cudaStreamCreateWithFlags(&m.cpu_s, cudaStreamNonBlocking);
-            cudaEventCreateWithFlags(&m.cpu_ev_in, cudaEventDisableTiming);
-            cudaEventCreateWithFlags(&m.cpu_ev_x, cudaEventDisableTiming);
-            cudaEventCreate(&m.cpu_gev[0]);
-            cudaEventCreate(&m.cpu_gev[1]);
+            if (cudaStreamCreateWithFlags(&m.cpu_s, cudaStreamNonBlocking) != cudaSuccess ||
+                cudaEventCreateWithFlags(&m.cpu_ev_in, cudaEventDisableTiming) != cudaSuccess ||
+                cudaEventCreateWithFlags(&m.cpu_ev_x, cudaEventDisableTiming) != cudaSuccess ||
+                cudaEventCreate(&m.cpu_gev[0]) != cudaSuccess ||
+                cudaEventCreate(&m.cpu_gev[1]) != cudaSuccess) {
+                err = "prefill: cannot create the CPU experts' stream or events";
+                return false;
+            }
         }
         cudaEventRecord(m.cpu_ev_in, m.cs);
         cudaStreamWaitEvent(m.cpu_s, m.cpu_ev_in, 0);
         cudaMemcpyAsync(m.cpu_x, m.mixed, want * sizeof(float), cudaMemcpyDeviceToHost, m.cpu_s);
         cudaEventRecord(m.cpu_ev_x, m.cpu_s);
+        core::progress_at("reading the prompt (batched): layer", l, p0);
     }
     return true;
 }
@@ -83,6 +92,9 @@ bool Prefill::Run::Chunk::Experts::Group::cpu_start() {
     if (rows_cpu > 0) {
         const size_t want = (size_t) rows_cpu * N;
         if (m.cpu_rows_n < want) {
+            // same as the activations above: the name goes on the page-locked allocation, not on the layer
+            core::progress_at("reading the prompt (batched): the CPU share's rows, page-locked at layer", l, p0);
+            if (m.cs != nullptr) cudaStreamSynchronize(m.cs);
             if (m.cpu_rows) cudaFreeHost(m.cpu_rows);
             m.cpu_rows = nullptr;
             m.cpu_rows_n = 0;
@@ -92,6 +104,7 @@ bool Prefill::Run::Chunk::Experts::Group::cpu_start() {
                 return false;
             }
             m.cpu_rows_n = cap;
+            core::progress_at("reading the prompt (batched): layer", l, p0);
         }
         const int64_t r0c = T * K - rows_cpu;
         const basalt::kernels::cpu::NativeFmt& cf = lay.fmt[(size_t) l];
@@ -119,6 +132,7 @@ bool Prefill::Run::Chunk::Experts::Group::cpu_start() {
             m.cpu_jobs.push_back(j);
         }
         cpu_fut = std::async(std::launch::async, [&m = m, &cf, &cpu_ms = cpu_ms, q2, T = T, &owner = owner]() -> bool {
+            const core::OnDevice od(m.device);
             const auto t0 = Clock::now();
             cudaEventSynchronize(m.cpu_ev_x);   // the activations are on the host
             for (int64_t t = 0; t < T; ++t) {

@@ -37,7 +37,7 @@ std::optional<int> resolve_model_options(Options& o, bool multi_gpu) {
     if (!o.spec_given && !o.mtp.empty()) o.spec = 8;
     if (!o.prefill_given) {
         o.prefill_auto = o.prefill_auto_fit = true;
-        o.prefill_auto_max = 32768;
+        o.prefill_auto_max = 65536;
         o.prefill_chunk = o.prefill_auto_max;
     }
     if (!o.mmap_experts && !o.resident_cpu_experts && o.shared_expert_arena.empty() && !o.expert_profile.empty()) {
@@ -82,8 +82,8 @@ std::optional<int> prepare_input_options(Options& o) {
     }
     if (o.kv.empty()) o.kv = "fp16";
     if (o.kv == "q4") o.kv = "q4_0";
-    if (o.kv != "fp16" && o.kv != "int8" && o.kv != "q4_0" && o.kv != "k8v4") {
-        basalt::log::error("basalt generate", "--kv must be fp16, int8, q4_0 or k8v4");
+    if (o.kv != "fp16" && o.kv != "int8" && o.kv != "q4_0" && o.kv != "nvfp4" && o.kv != "k8v4" && o.kv != "k8v5") {
+        basalt::log::error("basalt generate", "--kv must be fp16, int8, q4_0, nvfp4, k8v4 or k8v5");
         return 2;
     }
     return std::nullopt;
@@ -142,8 +142,8 @@ std::optional<int> validate_kv_streaming(const Options& o) {
         basalt::log::error("basalt generate", "--kv-resident must be >= 0");
         return 2;
     }
-    if (o.kv == "k8v4" && o.kv_resident > 0) {
-        basalt::log::error("basalt generate", "--kv k8v4 does not support --kv-resident streaming (yet)");
+    if ((o.kv == "k8v4" || o.kv == "k8v5") && o.kv_resident > 0) {
+        basalt::log::error("basalt generate", "--kv %s does not support --kv-resident streaming (yet)", o.kv.c_str());
         return 2;
     }
     return std::nullopt;

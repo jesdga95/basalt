@@ -79,7 +79,9 @@ public:
 private:
     // 1: fed, 0: not allowed
     bool feed(int32_t token);
-    void mask_bias(const std::vector<float>& user_bias, bool use_cache, std::vector<float>& bias);
+    void build_first_mask();
+    bool opens_block(int32_t token);
+    bool mask_bias(const std::vector<float>& user_bias, bool use_cache, std::vector<float>& bias);
     std::string describe() const;
 
     // a reply of blocks, outside a thinking block: where it is before (and after) the answer
@@ -89,10 +91,19 @@ private:
     PackVocab pv_;
     GrammarState st_;
     std::vector<uint8_t> mask_;
+    std::vector<float> bias_;
     bool on_ = false;
     bool thinking_ = false;
     bool blocks_ = false;        // this request's reply is read as blocks
+    bool ban_think_ = false;     // a reply of blocks that may not think, outside a grammar of blocks: no thinking block opens
+    bool after_header_ = false;  // the last token opened a block
+    bool has_grammar_ = false;
+    std::vector<std::string> call_names_;   // the tools a reply may call, when known
+    std::vector<uint8_t> first_mask_;       // the tokens that start one of their names
+    bool must_call_ = false;                // every block that opens is a call
+    bool text_only_ = false;     // no grammar and no calls: every block of a reply of blocks is a text block
     bool allow_think_ = true;    // a reply of blocks may think
+    bool header_starts_call_ = false;  // a grammar of blocks also allows tool calls opening with block_header
     Phase phase_ = Phase::answer;
     int64_t windows_ = 0, misses_ = 0, fallbacks_ = 0, ns_ = 0;
 };

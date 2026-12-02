@@ -6,6 +6,7 @@
 // by name rather than computing something. This keeps the dispatch files the x86 build's text.
 #include "basalt/kernels/cpu/expert.hpp"
 #include "basalt/kernels/cpu/iq_avx2.hpp"
+#include "basalt/kernels/cpu/iq1_avx2.hpp"
 #include "basalt/kernels/cpu/iq_avx512.hpp"
 #include "basalt/kernels/cpu/kq_avx2.hpp"
 #include "basalt/kernels/cpu/nvfp4_avx2.hpp"
@@ -29,6 +30,8 @@ bool iq512_supported(int) noexcept { return false; }
 bool iq256_supported(int) noexcept { return false; }
 bool iq_exact_512_supported(int) noexcept { return false; }
 bool iq1s_512_fits(int) noexcept { return false; }
+bool iq1_256_supported(int) noexcept { return false; }
+bool iq1_256_fits(int) noexcept { return false; }
 bool iq4nl256_fits(int) noexcept { return false; }
 bool nvfp4_512_fits(int, int) noexcept { return false; }
 bool nvfp4_256_fits(int, int) noexcept { return false; }
@@ -46,6 +49,9 @@ void iq256_gu_rows(int, const uint8_t*, size_t, size_t, int, const void* const*,
     absent("iq256_gu_rows");
 }
 void iq256_rows(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) { absent("iq256_rows"); }
+void iq_exact_256_rows(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {
+    absent("iq_exact_256_rows");
+}
 void iq1s_512_gu_rows(const uint8_t*, size_t, size_t, int, float, float, bool, float, const void* const*, int, float* const*,
                       int, int) {
     absent("iq1s_512_gu_rows");
@@ -60,6 +66,9 @@ void iq_exact_512_rows(int, const uint8_t*, size_t, int, const void* const*, int
 }
 void iq4nl256_down_rows(const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {
     absent("iq4nl256_down_rows");
+}
+void iq1_256_rows(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {
+    absent("iq1_256_rows");
 }
 void nvfp4_512_gu_rows(const uint8_t*, size_t, size_t, int, float, float, const SwiGlu&, const void* const*, int, float* const*,
                        int, int) {

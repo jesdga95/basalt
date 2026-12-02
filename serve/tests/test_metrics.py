@@ -196,8 +196,19 @@ class Http(unittest.TestCase):
         self.assertEqual(self.svc.waiting, {})
 
     def test_the_removed_endpoints_are_gone(self):
-        for path in ("/api/requests", "/api-monitor", "/settings", "/config", "/mcp"):
+        for path in ("/api/requests", "/settings", "/config", "/mcp"):
             self.assertEqual(self.call(path)[0], 404, path)
+
+    def test_api_monitor_shell_and_empty_trace(self):
+        with urllib.request.urlopen(self.base + "/api-monitor", timeout=10) as r:
+            self.assertEqual(r.status, 200)
+            self.assertIn(b"monitor.js", r.read())          # the page is inert without the API, hence no auth
+        status, body = self.call("/api/monitor")
+        self.assertEqual(status, 200)
+        self.assertIsInstance(body["requests"], list)       # always on: no switch and no off state
+        self.assertNotIn("enabled", body)
+        self.assertNotIn("api_monitor", self.call("/health")[1])
+        self.assertEqual(self.call("/api/monitor?id=deadbeef0000")[0], 404)
 
     # --- /api/logs
     def state_event(self, response):
@@ -525,6 +536,60 @@ class PerGpu(unittest.TestCase):
                 self.assertGreaterEqual(calls["handle"], 4)
         finally:
             telemetry._nvml_lib, telemetry._nvml_ready = saved
+
+    def test_nvml_prefers_memory_info_v2_and_falls_back_to_v1(self):
+        expected_ver = ctypes.sizeof(telemetry._Nvml.MemV2) | (2 << 24)
+        self.assertEqual(ctypes.sizeof(telemetry._Nvml.MemV2), 40)
+
+        # 1) v2 exported and succeeds -> uses m2.used (excluding driver-reserved) and does not call v1.
+        seen = {}
+
+        class LibV2:
+            def nvmlDeviceGetMemoryInfo_v2(self, dev, ref):
+                seen["version"] = ref._obj.version
+                ref._obj.total = 32 << 30
+                ref._obj.reserved = 550 << 20
+                ref._obj.used = 20 << 30
+                ref._obj.free = ref._obj.total - ref._obj.reserved - ref._obj.used
+                return 0
+
+            def nvmlDeviceGetMemoryInfo(self, dev, ref):
+                seen["v1_called"] = True
+                return 0
+
+        nv = telemetry._Nvml.__new__(telemetry._Nvml)
+        nv.lib, nv.dev = LibV2(), ctypes.c_void_p(1)
+        r = nv.read()
+        self.assertEqual(seen.get("version"), expected_ver)
+        self.assertNotIn("v1_called", seen)
+        self.assertEqual((r["mem_used"], r["mem_total"]), (20 << 30, 32 << 30))
+
+        # 2) v2 returns error -> falls back to v1 cleanly.
+        class LibV2Fail:
+            def nvmlDeviceGetMemoryInfo_v2(self, dev, ref):
+                return 3
+
+            def nvmlDeviceGetMemoryInfo(self, dev, ref):
+                ref._obj.total = 24 << 30
+                ref._obj.used = 12 << 30
+                ref._obj.free = 12 << 30
+                return 0
+
+        nv.lib = LibV2Fail()
+        r = nv.read()
+        self.assertEqual((r["mem_used"], r["mem_total"]), (12 << 30, 24 << 30))
+
+        # 3) v2 missing -> falls back to v1 cleanly.
+        class LibV1Only:
+            def nvmlDeviceGetMemoryInfo(self, dev, ref):
+                ref._obj.total = 16 << 30
+                ref._obj.used = 8 << 30
+                ref._obj.free = 8 << 30
+                return 0
+
+        nv.lib = LibV1Only()
+        r = nv.read()
+        self.assertEqual((r["mem_used"], r["mem_total"]), (8 << 30, 16 << 30))
 
     def test_disk_uses_monotonic_clock_and_clamps_counter_wrap(self):
         from types import SimpleNamespace
