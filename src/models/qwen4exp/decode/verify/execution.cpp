@@ -197,6 +197,10 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     fl_.T = T;
     fl_.pos0 = pos0;
     fl_.k = 0;
+    if (fl_.visits.empty()) {   // the window's rings, one per visit (the layers themselves without a loop adapter)
+        for (const basalt::kernels::LoopStep& s : basalt::kernels::loop_schedule(g.n_layers, g.qsa_interval, lb_, le_))
+            fl_.visits.push_back(s.layer);
+    }
     fl_.waiting = false;
     fl_.do_ple = do_ple;
     fl_.sampled = sampled;
@@ -254,10 +258,10 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
     const uint32_t* const ple_rows = fl_.ple_rows.data();
     volatile uint32_t* const seq = h_seq_;
     volatile uint32_t* const flag = h_flag_;
-    const int64_t steps = le_ - lb_;
+    const int64_t steps = (int64_t) fl_.visits.size();
     while (fl_.k < steps) {
         const int64_t k = fl_.k;
-        const int64_t l = lb_ + k;
+        const int64_t l = fl_.visits[(size_t) k];
         const uint32_t want = (uint32_t) (k + 1);
         if (!fl_.waiting) {
             fl_.waiting = true;
@@ -334,7 +338,7 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
             ms_host += ms_since(tp);
         }
         *flag = want;
-        if (dm_ != nullptr && dm_->warm != nullptr && l + 1 < le_) {   // the next layer's warm-up
+        if (dm_ != nullptr && dm_->warm != nullptr && k + 1 < steps) {   // the next layer's warm-up
             CpuWarm& w = *dm_->warm;
             warm_pool_->idle_stop();
             w.layer = (int) (l + 1);

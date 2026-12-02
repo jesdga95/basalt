@@ -33,14 +33,28 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 
 bool Verifier::WindowRecorder::run() {
     using namespace basalt::kernels;
+    plan = loop_schedule(g.n_layers, g.qsa_interval, v_.lb_, v_.le_);
+    loop = loop_adapter().on();
+    if (loop && (v_.lb_ != 0 || v_.le_ != g.n_layers)) {   // the extra passes' state ordinals follow the whole model's
+        err = "verify: a loop adapter runs on one card holding every layer (no layer split yet)";
+        return false;
+    }
     if (!inputs()) return false;
     fuse_head_gr = (v_.le_ == g.n_layers) && (v_.head_ != nullptr && v_.head_->loaded()) &&
                               !cvec().covers(g.n_layers - 1);
-    if (!pre(v_.lb_)) return false;
-    for (int64_t l = v_.lb_; l < v_.le_; ++l) {
-        if (!post(l)) return false;
-        if (l + 1 < v_.le_ && !pre(l + 1)) return false;
+    // one pre / post per visit: the layers themselves without an adapter
+    si = 0;
+    if (!pre(plan[0].layer)) return false;
+    for (size_t i = 0; i < plan.size(); ++i) {
+        si = i;
+        if (!post(plan[i].layer)) return false;
+        if (loop) loop_after(plan[i].layer);
+        if (i + 1 < plan.size()) {
+            si = i + 1;
+            if (!pre(plan[i + 1].layer)) return false;
+        }
     }
+    si = plan.size() - 1;
     if (lz_open) cudaStreamWaitEvent(cs, v_.lz_join_, 0);
     if (v_.le_ < g.n_layers) {   // a layer split's earlier stage: hand the residual on, no head
         float* hout = v_.hand_out_;
@@ -51,6 +65,26 @@ bool Verifier::WindowRecorder::run() {
         return true;
     }
     return head();
+}
+
+// The end of a loop visit whose residual the next visit or a checkpoint reads: the FFN write lands in R (the fused
+// read would have folded it into the next layer's read), then the anchor or the pass's core exit is kept, with
+// LoopCD-Hidden on the last pass's exit.
+void Verifier::WindowRecorder::loop_after(int64_t l) {
+    using namespace basalt::kernels;
+    const LoopStep& s = step();
+    if (!s.materialize_after || l == g.n_layers - 1) return;
+    for (int t = 0; t < T; ++t) gr_write(Rt(t), v_.bo_ + t * N, v_.inj2_ + t * HC, gs, Rt(t), cs);
+    const size_t bytes = (size_t) T * HC * N * sizeof(float);
+    if (s.save_anchor_after) cudaMemcpyAsync(v_.loop_anchor_, v_.R_, bytes, cudaMemcpyDeviceToDevice, cs);
+    if (s.save_exit_after) {
+        const LoopAdapter& la = loop_adapter();
+        if (s.cd_after)   // the reference: pass 0's exit, or the pass before the last (still in loop_exit_)
+            loop_cd(v_.R_, la.cd_ref_first ? v_.loop_m0_ : v_.loop_exit_, v_.R_, la.cd_omega, T, cs);
+        if (s.pass == 0 && la.cd_ref_first && la.cd_omega != 0.0f)
+            cudaMemcpyAsync(v_.loop_m0_, v_.R_, bytes, cudaMemcpyDeviceToDevice, cs);
+        cudaMemcpyAsync(v_.loop_exit_, v_.R_, bytes, cudaMemcpyDeviceToDevice, cs);
+    }
 }
 
 }  // namespace basalt::core

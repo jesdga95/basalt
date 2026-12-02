@@ -1,5 +1,6 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "context.hpp"
+#include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
 
 namespace basalt::models::qwen4exp::generate {
 
@@ -228,6 +229,39 @@ int decode(Context& context) {
         if (use_mtp && !mtp.prewarm(err)) {
             basalt::log::error("basalt", "mtp: capturing the draft graphs failed: %s", err.c_str());
             return 1;
+        }
+        // a loop adapter's prompt (prefill.cpp left it to the windows): [0, p) read S at a time, every token committed
+        if (basalt::kernels::loop_adapter().on() && p > 0) {
+            const Clock::time_point tw = Clock::now();
+            ver.set_head_sampling(false);
+            std::vector<int32_t> win((size_t) o.spec), nxt((size_t) o.spec);
+            for (int64_t q = 0; q < p;) {
+                const int Tw = (int) std::min<int64_t>(o.spec, p - q);
+                for (int t = 0; t < Tw; ++t) {
+                    win[(size_t) t] = (int32_t) o.tokens[(size_t) (q + t)];
+                    nxt[(size_t) t] = (int32_t) o.tokens[(size_t) (q + t + 1)];
+                }
+                drive.d.layers = 0;
+                drive.d.experts = 0;
+                drive.d.failed = false;
+                apply_pending(true);
+                if (!ver.run(Tw, win.data(), q, &drive_pool_multi, &drive, outv.data(), err) || drive.d.failed) {
+                    if (drive.d.failed && drive.d.fail) err = drive.d.fail;
+                    ver.set_head_sampling(true);
+                    return fatal_start_error(err);
+                }
+                if (!ver.commit(Tw, err) || (use_mtp && !mtp.prefill(ver.final_R_all(), nxt.data(), Tw, q, err))) {
+                    ver.set_head_sampling(true);
+                    return fatal_start_error(err);
+                }
+                q += Tw;
+            }
+            ver.set_head_sampling(true);
+            if (!ver.wait_commit(err)) return fatal_start_error(err);
+            const double ms = std::chrono::duration<double, std::milli>(Clock::now() - tw).count();
+            prefill_ms += ms;
+            basalt::log::info("basalt generate", "--loop-adapter: prompt of %lld tokens in the windows, %.1f ms (%.1f tok/s)",
+                              (long long) p, ms, ms > 0 ? 1000.0 * (double) p / ms : 0.0);
         }
         basalt::spec::SuffixDrafter sfx(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
         basalt::spec::DraftPolicy policy(o.spec, 0.03, false);   // MTP or lookup window (see draft_policy.hpp)

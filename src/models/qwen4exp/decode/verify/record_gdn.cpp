@@ -2,6 +2,7 @@
 #include "record.hpp"
 #include "expert_plan.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
+#include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/gdn_window.hpp"
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
@@ -25,7 +26,9 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
     if (!native_of(wqkv, v.name("attn_qkv.weight"), err) || !native_of(wg, v.name("attn_gate.weight"), err) ||
         !native_of(wout, v.name("ssm_out.weight"), err))
         return false;
-    const int64_t gi = gdn_idx[(size_t) l];
+    const int64_t gi = gslot(l);
+    // a loop visit with low-rank updates on its projections takes the plain path below
+    const bool lora_on = lora_any(l, LoopTarget::GdnQkv, LoopTarget::GdnOut);
     float* state = ss.gdn_state + (size_t) (gi - ss.gdn_ord0) * gdn_floats;
     float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
     float* qkv = v_.qkv_L_ + (size_t) gi * MT * C;
@@ -33,6 +36,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
     float* gate = v_.gate_L_ + (size_t) gi * MT * HV;
     float* beta = v_.beta_L_ + (size_t) gi * MT * HV;
     PdlScope ps(pdl);   // the layer's GDN kernels, after the hc read
+    if (lora_on) goto gdn_plain;
     if (gs_split) {   // CUDA0's key heads in place (dec_gdn_rec's head map); the peer's arrive in the combine
         const GsLayer& GL = v_.gs_layers_[(size_t) (gi - gdn_first)];
         const int C0 = (int) (C / HK * v_.gs_nk0_), Z0 = (int) (ZV / HK * v_.gs_nk0_);
@@ -152,6 +156,33 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
         }
         goto gdn_done;
     }
+    }
+    gdn_plain:
+    if (lora_on) {   // the plain path with the updates: qkv, the gates from raw rows, z, then the output
+        if (!read_q8) native_quantize_q8_1(xm, v_.xq_, (int) N, n, cs);
+        dense_proj(1, wqkv->native_type, wqkv->native_data, v_.xq_, qkv, (int) N, (int) C, n, cs);
+        loop_lora_add(xm, N, qkv, C, lora(l, LoopTarget::GdnQkv), n, false, cs);
+        gdn_conv_l2_multi(conv, qkv, (const float*) wc->data, hb, (int) C, (int) (2 * HK), EPS, n, cs, 0);
+        const LoopLora *la = lora(l, LoopTarget::GdnA), *lb = lora(l, LoopTarget::GdnB);
+        if (la != nullptr || lb != nullptr) {
+            bf16_gemv_fp32_mmvf_multi(xm, N, (const uint16_t*) wa->data, v_.loop_alpha_, HV, N, HV, n, cs);
+            bf16_gemv_fp32_mmvf_multi(xm, N, (const uint16_t*) wb->data, v_.loop_beta_, HV, N, HV, n, cs);
+            loop_lora_add(xm, N, v_.loop_alpha_, HV, la, n, false, cs);
+            loop_lora_add(xm, N, v_.loop_beta_, HV, lb, n, false, cs);
+            loop_gdn_ab(v_.loop_alpha_, v_.loop_beta_, (const float*) wdt->data, (const float*) wsa->data, gate, beta,
+                        (int) HV, n, cs);
+        } else {
+            gdn_ab_multi(xm, (const uint16_t*) wa->data, (const uint16_t*) wb->data, (const float*) wdt->data,
+                         (const float*) wsa->data, gate, beta, (int) N, (int) HV, n, cs);
+        }
+        dense_proj(2, wg->native_type, wg->native_data, v_.xq_, v_.z_, (int) N, (int) ZV, n, cs);
+        loop_lora_add(xm, N, v_.z_, ZV, lora(l, LoopTarget::GdnZ), n, false, cs);
+        gdn_step_norm_multi(state, hb, (int) C, gate, beta, v_.z_, (const float*) wnm->data, EPS, v_.y_, (int) HK,
+                            (int) HV, T, nullptr, cs, 0);
+        native_quantize_q8_1(v_.y_, v_.xq_, (int) ZV, n, cs);
+        dense_proj(4, wout->native_type, wout->native_data, v_.xq_, v_.bo_, (int) ZV, (int) N, n, cs);
+        loop_lora_add(v_.y_, ZV, v_.bo_, N, lora(l, LoopTarget::GdnOut), n, false, cs);
+        goto gdn_done;
     }
     if (v_.batch_rec_) {   // each row from its segment's conv history, the slots read from the table
         gdn_conv_l2_seg(v_.segb_, (size_t) gi * gdn_floats + (size_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size,

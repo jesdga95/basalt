@@ -19,6 +19,7 @@
 // input and uses the BF16 MMVF plus an FP32 sigmoid. Native projection overrides independently select CUDA Q8_1
 // MMVQ and FP32 SwiGLU.
 #include "basalt/models/qwen4exp/kernels/shared_expert.hpp"
+#include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
 #include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/f16_bits.hpp"
@@ -123,6 +124,30 @@ void shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& n
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) throw std::runtime_error(std::string("shared_expert_multi: ") + cudaGetErrorString(e));
+}
+
+void shared_expert_multi_loop(int n_tok, const float* x, const NativeSharedWeights& nw, const uint16_t* gate_inp_bf16,
+                              float* gate, float* up, float* g, float* out, float* h, int64_t n_embd, int64_t n_ff,
+                              const LoopLora* lora_gate, const LoopLora* lora_up, const LoopLora* lora_down,
+                              void* stream) {
+    if (n_tok < 1 || n_tok > 8 || !nw.q8_1 || !nw.gate_data || !nw.up_data || !nw.down_data || !stream || !h)
+        throw std::invalid_argument("shared_expert_multi_loop: needs 1..8 tokens, native weights, scratch and a stream");
+    cudaStream_t cs = (cudaStream_t) stream;
+    native_quantize_q8_1(x, nw.q8_1, (int) n_embd, n_tok, stream);
+    native_mmvq(nw.gate_type, nw.gate_data, nw.q8_1, gate, (int) n_embd, (int) n_ff, n_tok, stream);
+    native_mmvq(nw.up_type, nw.up_data, nw.q8_1, up, (int) n_embd, (int) n_ff, n_tok, stream);
+    loop_lora_add(x, n_embd, gate, n_ff, lora_gate, n_tok, true, stream);
+    loop_lora_add(x, n_embd, up, n_ff, lora_up, n_tok, true, stream);
+    const int nh = (int) (n_ff * n_tok);
+    native_swiglu_kernel<<<(unsigned) ((nh + THREADS - 1) / THREADS), THREADS, 0, cs>>>(gate, up, h, nh);
+    native_quantize_q8_1(h, nw.q8_1, (int) n_ff, n_tok, stream);
+    native_mmvq(nw.down_type, nw.down_data, nw.q8_1, out, (int) n_ff, (int) n_embd, n_tok, stream);
+    loop_lora_add(h, n_ff, out, n_embd, lora_down, n_tok, true, stream);
+    bf16_gemv_fp32_mmvf_multi(x, n_embd, gate_inp_bf16, g, 1, n_embd, 1, n_tok, stream);
+    sigmoid_scale_rows_kernel<<<dim3((unsigned) ((n_embd + THREADS - 1) / THREADS), (unsigned) n_tok), THREADS, 0, cs>>>(
+        out, g, (int) n_embd);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) throw std::runtime_error(std::string("shared_expert_multi_loop: ") + cudaGetErrorString(e));
 }
 
 void shared_expert_multi_rows(int n_tok, const NativeSharedWeights& nw, float* gate, float* up, float* out,
