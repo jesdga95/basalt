@@ -981,6 +981,10 @@ private:
     }
     bool release_room() override {
         if (rt_.session().trim_kv(n + 4096) > 0) rt_.kv_ceiling_note();
+        // a pooled session's cells past this request's prompt and first window go back to the pool, and the experts
+        // take the room they leave
+        rt_.session().kv_trim(std::min<int64_t>(n + max_window(), runtime_.o.max_context));
+        rt_.session().kv_room_take();
         return true;
     }
     bool checkpoint_mount(const ConvCheckpoint& c) override {

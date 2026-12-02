@@ -108,7 +108,10 @@ active slot's next window before each round (`next_batch_window`). A short pool 
 idle first, into the RAM tier (`ConversationCache::put_slot`) or only on disk, else they are dropped; then a batch admission
 answers `BWAIT <slot>` and the server asks again after the next `BDONE`, no admission runs while a slot waits, and a slot
 that cannot grow sits out (`slot_ready`). When every running slot waits, the newest ends with finish `room` and keeps its
-conversation, which the next round parks.
+conversation, which the next round parks. Cached KV also gives way to experts: before a session backs cells, while
+`kv_room_wanted` says experts that gave their room to caches (expert copies, an expert tier's slots) want it, or the grow
+would send some back, idle conversations park the same way and `kv_room_take` puts the experts back on the card; a request's
+start also gives the pool the cells past its prompt and first window.
 
 With `--kv-pool off` (the server's `--no-kv-pool`) the model sizes the pool as every session at the whole context and each
 session backs all of it when it starts and never trims it: dedicated, fixed per-slot KV, the same cells and bits as a model
