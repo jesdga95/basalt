@@ -63,6 +63,24 @@ Flow Request::decode_loop(B& b) {
         if (p + T > runtime_.o.max_context) break;
         window[0] = x;
         if constexpr (kSpec) b.fill_drafts(T, from_sfx);
+        bool from_grammar = false;
+        if constexpr (kSpec) {
+            if (gguard != nullptr && gguard->on() && !first_window && ppl == nullptr && !b.window_held()) {
+                const int most = (int) std::min<int64_t>({(int64_t) b.max_window(), b.most_rows(), runtime_.o.max_context - p});
+                if (most >= 2) {
+                    const int n_in = T - 1;
+                    const int cap = (int) std::min<int64_t>((int64_t) (most - 1), std::max<int64_t>(0, max_new - produced_n - 1));
+                    const int max_k = std::max(n_in, cap);
+                    const bool allow_extend = from_sfx || req_temperature <= 0.0f;
+                    const auto gr = gguard->refine_drafts(window.data() + 1, n_in, max_k, b.can_grammar_draft(), allow_extend);
+                    if (gr.pruned || gr.added) {
+                        T = gr.n + 1;
+                        from_grammar = true;
+                        b.note_grammar_draft(gr.added);
+                    }
+                }
+            }
+        }
         if (e0 > 0)
             for (int i = 1; i < T; ++i) window[(size_t) i] = (int32_t) ids[(size_t) (p + i)];
         if (ppl != nullptr)
@@ -84,7 +102,7 @@ Flow Request::decode_loop(B& b) {
         b.mark_before_run();
         runtime_.stats_lookups_begin();
         typename B::TierStep tier(b);
-        tier.before_window(T, e0, from_sfx);
+        tier.before_window(T, e0, from_sfx || from_grammar);
         const Clock::time_point tw0 = Clock::now();
         const bool have_parts = b.window_parts(wp0);
         bool ran;
@@ -163,7 +181,7 @@ Flow Request::decode_loop(B& b) {
         }
         bool hold = false;
         if constexpr (kSpec) {
-            if (!b.after_accept(T, a, e0, from_sfx, held_run, paired, hold)) {
+            if (!b.after_accept(T, a, e0, from_sfx, from_grammar, held_run, paired, hold)) {
                 std::printf("ERR %s\n", runtime_.err.c_str());
                 return Flow::error;
             }
@@ -175,7 +193,7 @@ Flow Request::decode_loop(B& b) {
         const int keep = grammar_dead ? std::max(e0 + 1, rr.keep) : rr.keep;
         // the draft launches first; the commit, the adaptive round and the output go in its shadow
         const bool will_draft = !grammar_dead && !rr.ends && produced_n + rr.emit < max_new;
-        if constexpr (kSpec) b.note_draft_probs(from_sfx);
+        if constexpr (kSpec) b.note_draft_probs(from_sfx || from_grammar);
         b.stamp_before_commit();
         if (!hold && !b.commit(keep, runtime_.err, 2)) {
             std::printf("ERR %s\n", runtime_.err.c_str());
@@ -212,11 +230,11 @@ Flow Request::decode_loop(B& b) {
         const Clock::time_point tw2 = Clock::now();
         bool drafted = true;
         if constexpr (kSpec) {
-            drafted = b.draft_next(T, a, e0, TB, from_sfx, hold, will_draft, after_launch);
+            drafted = b.draft_next(T, a, e0, TB, from_sfx || from_grammar, hold, will_draft, after_launch);
             if (!drafted && b.draft_fatal()) return Flow::error;
         }
         if (!after_ran) after_launch();
-        b.window_timing(T, a, from_sfx, round0, tw0, tw1, tw2);
+        b.window_timing(T, a, from_sfx || from_grammar, round0, tw0, tw1, tw2);
         // the decode gap warnings: judge this window's gap since the last emit, and keep this slot's baselines
         rec.slot = slot_b < 0 ? 0 : slot_b;   // a plain solo GEN has no slot: the ConsoleStats mapping
         rec.site = "decode_window";
@@ -256,7 +274,7 @@ Flow Request::decode_loop(B& b) {
             return Flow::error;
         }
         if constexpr (kSpec) {
-            if (timed_round && !eos && !grammar_dead) b.observe_policy(from_sfx, T, a, sfx_match, round0);
+            if (timed_round && !eos && !grammar_dead && !from_grammar) b.observe_policy(from_sfx, T, a, sfx_match, round0);
         }
         b.mark_loop_end();
         if (eos) { finish = "stop"; break; }
@@ -268,9 +286,11 @@ Flow Request::decode_loop(B& b) {
         b.stamp_loop_end();
     }
     if (gguard != nullptr)
-        basalt::log::info("basalt grammar", "%lld windows checked, %lld masked resamples, %.3f ms in grammar code (%.2f us/window)",
-                     (long long) gguard->windows(), (long long) grammar_resamples, gguard->ms(),
-                     gguard->windows() > 0 ? gguard->ms() * 1000.0 / (double) gguard->windows() : 0.0);
+        basalt::log::info("basalt grammar",
+                          "%lld windows checked, %lld masked resamples, %lld drafts pruned, %lld forced, %.3f ms in grammar code (%.2f us/window)",
+                          (long long) gguard->windows(), (long long) grammar_resamples,
+                          (long long) gguard->drafts_pruned(), (long long) gguard->drafts_proposed(), gguard->ms(),
+                          gguard->windows() > 0 ? gguard->ms() * 1000.0 / (double) gguard->windows() : 0.0);
     b.decode_end();
     if (ppl != nullptr && !ppl->finish(runtime_.err)) {
         std::printf("ERR %s\n", runtime_.err.c_str());

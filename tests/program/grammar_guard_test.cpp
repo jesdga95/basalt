@@ -830,6 +830,203 @@ int run_grammar_guard_test() {
         CHECK(scan_text(name, other) == (int) char_ids(other).size() - 1);
         set_tool_form(saved_tf);
     }
+
+    {   // Guard::propose_drafts & Guard::refine_drafts: pruning, forced completion, lazy triggers, thinking, blocks, and verify-loop parity
+        const ToolForm saved_tf = tool_form();
+        const ReplyForm saved_rf = reply_form();
+        ToolForm tf;
+        tf.call_open = "<tool_call>\n";
+        tf.call_close = "</tool_call>";
+        tf.fn_open = "<function=";
+        tf.fn_mid = ">\n";
+        tf.fn_close = "</function>\n";
+        tf.param_open = "<parameter=";
+        tf.param_mid_text = ">\n";
+        tf.param_mid_value = ">\n";
+        tf.param_close = "\n</parameter>\n";
+        tf.text_end = "\n</parameter>";
+        tf.trigger = "<tool_call>";
+        set_tool_form(tf);
+        set_reply_form(ReplyForm());
+
+        // Vocab ids:
+        //  0: <tool_call>   1: </tool_call>  2: "\n"         3: <function=   4: get_
+        //  5: weather       6: time          7: >\n          8: <parameter=  9: city
+        // 10: unit         11: Paris        12: celsius     13: \n</parameter>\n
+        // 14: </function>\n 15: hello       16: <think>     17: </think>    18: <eos>
+        // 19: "get"        20: "_"          21: "wea"       22: "ther"      23: "{"
+        // 24: "}"          25: "\""         26: "summary"   27: ":"         28: "ok"
+        std::vector<std::string> vbytes = {
+            "<tool_call>", "</tool_call>", "\n", "<function=", "get_",
+            "weather", "time", ">\n", "<parameter=", "city",
+            "unit", "Paris", "celsius", "\n</parameter>\n",
+            "</function>\n", "hello", "<think>", "</think>", "",
+            "get", "_", "wea", "ther", "{",
+            "}", "\"", "summary", ":", "ok"
+        };
+        PackVocab dpv;
+        dpv.vocab = std::make_shared<const Vocab>(vbytes, std::vector<int32_t>{18});
+        dpv.think_open = 16;
+        dpv.think_close = 17;
+
+        const std::string two_tools =
+            R"({"kind":"tools","tools":[)"
+            R"({"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"],"additionalProperties":false}}},)"
+            R"({"type":"function","function":{"name":"get_time","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"],"additionalProperties":false}}})"
+            R"(],"tool_choice":"auto"})";
+
+        // 1) Lazy trigger in lookahead: neural draft [<tool_call>] fires trigger on clone and appends "\n", "<function=", "get_"
+        {
+            Guard g(dpv);
+            CHECK(g.begin(two_tools, nullptr, 0, err) && g.on());
+            int32_t prop[8] = {};
+            CHECK(g.propose_drafts(8, prop) == 0);   // inactive before trigger
+            int32_t drafts[8] = {0};                 // [<tool_call>]
+            const auto r = g.refine_drafts(drafts, 1, 8, true, true);
+            CHECK(!r.pruned && r.added && r.n == 4);
+            CHECK(drafts[0] == 0 && drafts[1] == 2 && drafts[2] == 3 && drafts[3] == 4);
+            CHECK(g.drafts_pruned() == 0 && g.drafts_proposed() == 3);
+            // Guard state itself was NOT mutated (still inactive, allows free text "hello")
+            const int32_t free_tok[] = {15};
+            CHECK(g.scan(free_tok, 1, 0) == -1);
+        }
+        // 2) Pre-verify pruning + forced completion; allow_append=false prunes only; allow_extend=false preserves valid drafts
+        {
+            Guard g(dpv);
+            CHECK(g.begin(two_tools, nullptr, 0, err));
+            const int32_t opened[] = {0, 2, 3, 4};   // <tool_call>\n<function=get_
+            CHECK(g.scan(opened, 4, 0) == -1);
+            // Drafts: ["weather", "hello"(illegal!), "Paris"] -> prune at 1, complete with ">\n", "<parameter=", "city", ">\n"
+            int32_t d1[8] = {5, 15, 11};
+            const auto r1 = g.refine_drafts(d1, 3, 8, true, true);
+            CHECK(r1.pruned && r1.added && r1.n == 5);
+            CHECK(d1[0] == 5 && d1[1] == 7 && d1[2] == 8 && d1[3] == 9 && d1[4] == 7);
+            CHECK(g.drafts_pruned() == 2 && g.drafts_proposed() == 4);
+
+            // allow_append=false: prunes illegal tail without appending
+            int32_t d2[8] = {5, 15, 11};
+            const auto r2 = g.refine_drafts(d2, 3, 8, false, true);
+            CHECK(r2.pruned && !r2.added && r2.n == 1 && d2[0] == 5);
+
+            // allow_extend=false (stochastic drawn_drafts): keeps valid draft [5] without appending,
+            // but when draft 0 is illegal (kept == 0) still appends forced tokens if any.
+            int32_t d3[8] = {5};
+            const auto r3 = g.refine_drafts(d3, 1, 8, true, false);
+            CHECK(!r3.pruned && !r3.added && r3.n == 1 && d3[0] == 5);
+            // Advance past "weather" so forced prefix exists right at state 0: illegal draft 0 -> pruned to 0 -> appends forced!
+            const int32_t wtok[] = {5};
+            CHECK(g.scan(wtok, 1, 0) == -1);
+            int32_t d4[8] = {15, 11};
+            const auto r4 = g.refine_drafts(d4, 2, 8, true, false);
+            CHECK(r4.pruned && r4.added && r4.n == 4);
+            CHECK(d4[0] == 7 && d4[1] == 8 && d4[2] == 9 && d4[3] == 7);
+            // Every proposed token is accepted by Guard::scan
+            CHECK(g.scan(d4, r4.n, 0) == -1);
+        }
+        // 3) Thinking block defers forced proposals; drafts crossing </think> prune illegal post-think tokens
+        {
+            const std::string jreq =
+                R"({"kind":"json_schema","schema":{"type":"object","properties":{"summary":{"type":"string"}},"required":["summary"],"additionalProperties":false}})";
+            const int64_t prompt[] = {16};   // open <think>
+            Guard g(dpv);
+            CHECK(g.begin(jreq, prompt, 1, err));
+            int32_t prop[8] = {};
+            CHECK(g.propose_drafts(8, prop) == 0);
+            int32_t d[8] = {15, 17, 15, 23};   // hello, </think>, hello(illegal after </think>!), {
+            const auto r = g.refine_drafts(d, 4, 8, true, true);
+            // After </think>, '{' is strictly forced!
+            CHECK(r.pruned && r.added && r.n == 3 && d[0] == 15 && d[1] == 17 && d[2] == 23);
+        }
+        // 4) Block-reply Phase::between forces block_header and stops at Phase::opened
+        {
+            ReplyForm rf;
+            rf.header = "<|hdr|>";
+            rf.think_open = "<|th|>";
+            rf.think_close = "<|end|>";
+            rf.answer_open = "<|txt|>";
+            set_reply_form(rf);
+            std::vector<std::string> bb = {"{", "}", "", "", "", "", ""};
+            PackVocab bpv;
+            bpv.vocab = std::make_shared<const Vocab>(bb, std::vector<int32_t>{6});
+            bpv.block_header = 2;
+            bpv.think_open = 3;
+            bpv.think_close = 4;
+            bpv.answer_open = 5;
+            Guard g(bpv);
+            CHECK(g.begin(jo, nullptr, 0, err));
+            int32_t prop[4] = {};
+            CHECK(g.propose_drafts(4, prop) == 1 && prop[0] == 2);
+            set_reply_form(ReplyForm());
+        }
+        // 5) End-to-end simulated verify loop: 100% bitwise-identical token output with grammar drafting ON vs OFF,
+        //    including BPE-split disagreement (target emits "get"+"_"+"wea"+"ther" while longest_match drafts "get_"+"weather")
+        //    and noisy neural drafts that propose illegal tokens!
+        {
+            // Target token sequence (complete tool call with deliberate alternative BPE split "get"+"_"+"wea"+"ther")
+            const std::vector<int32_t> target = {
+                15, 0, 2, 3, 19, 20, 21, 22, 7, 8, 9, 7, 11, 13, 14, 1, 18
+            };
+            auto run_sim = [&](bool use_grammar_draft, bool noisy_drafter, int& windows_out, int& total_rows_out) {
+                Guard g(dpv);
+                CHECK(g.begin(two_tools, nullptr, 0, err));
+                std::vector<int32_t> emitted;
+                size_t pos = 0;
+                windows_out = 0;
+                total_rows_out = 0;
+                const int max_win = 6;
+                while (pos < target.size()) {
+                    std::vector<int32_t> win(1, pos == 0 ? 15 : emitted.back());
+                    // Optional noisy drafter: offers 3 drafts (sometimes wrong/illegal token 15)
+                    if (noisy_drafter) {
+                        for (int k = 0; k < 3; ++k) {
+                            const size_t idx = pos + (size_t) k;
+                            win.push_back((idx % 3 == 1) ? 15 : (idx < target.size() ? target[idx] : 18));
+                        }
+                    }
+                    if (use_grammar_draft) {
+                        const int n_in = (int) win.size() - 1;
+                        win.resize((size_t) max_win, 0);
+                        const auto gr = g.refine_drafts(win.data() + 1, n_in, max_win - 1, true, true);
+                        win.resize((size_t) gr.n + 1);
+                    }
+                    const int T = (int) win.size();
+                    ++windows_out;
+                    total_rows_out += T;
+                    // Target verify: row j predicts target[pos + j] if prefix win[1..j] matched target[pos..pos+j-1]
+                    std::vector<int32_t> out(T, 18);
+                    for (int j = 0; j < T; ++j) {
+                        if (j > 0 && win[(size_t) j] != out[(size_t) j - 1]) {
+                            out[(size_t) j] = 15;   // arbitrary divergent prediction after mismatch
+                            continue;
+                        }
+                        out[(size_t) j] = (pos + (size_t) j < target.size()) ? target[pos + (size_t) j] : 18;
+                    }
+                    int a = 0;
+                    while (a < T - 1 && win[(size_t) a + 1] == out[(size_t) a]) ++a;
+                    CHECK(g.scan(out.data(), a + 1, 0) == -1);
+                    for (int j = 0; j <= a; ++j) {
+                        emitted.push_back(out[(size_t) j]);
+                        ++pos;
+                        if (out[(size_t) j] == 18) break;
+                    }
+                }
+                return emitted;
+            };
+            int w_off = 0, r_off = 0, w_on = 0, r_on = 0;
+            const auto seq_off = run_sim(false, false, w_off, r_off);
+            const auto seq_on = run_sim(true, false, w_on, r_on);
+            CHECK(seq_off == target && seq_on == target);   // 100% bitwise identical despite BPE split disagreement!
+            CHECK(w_on < w_off);                            // strictly fewer decode windows!
+
+            int wn_off = 0, rn_off = 0, wn_on = 0, rn_on = 0;
+            const auto seqn_off = run_sim(false, true, wn_off, rn_off);
+            const auto seqn_on = run_sim(true, true, wn_on, rn_on);
+            CHECK(seqn_off == target && seqn_on == target); // 100% bitwise identical with noisy drafter too!
+            CHECK(wn_on < wn_off && rn_on < rn_off);        // fewer windows AND fewer total verify rows!
+        }
+        set_tool_form(saved_tf);
+        set_reply_form(saved_rf);
+    }
     if (g_fail == 0) std::printf("grammar_guard_test: ok\n");
     return g_fail == 0 ? 0 : 1;
 }
