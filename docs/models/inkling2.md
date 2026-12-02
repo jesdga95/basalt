@@ -66,10 +66,12 @@ the text model.
   to what its prompt needs and copies experts back into the memory freed; a conversation's own turns never trim. A short chat at
   `--max-context 1048576 --kv fp8` keeps every expert on the card. The copies leave the card's spare
   free: 1 GiB at the start, and after a cache grow a counted headroom for what loads later that placement does not
-  count. That headroom is a target built from estimates, not a bound: each slot's 16 window graphs at an estimated
+  count. That headroom is a target built from estimates, not a bound: one slot's 16 window graphs at an estimated
   10 MiB each, a batch's 128 graphs at an estimated 3 MiB each with two slots or more, and 32 MiB for kernels at their
   first launch, over the free VRAM below which the driver pages GPU memory (128 MiB on native Linux, 256 MiB on Windows
-  and WSL2). One slot keeps 320 MiB on native Linux and 448 MiB on Windows and WSL2; two slots keep 864 and 992 MiB.
+  and WSL2): 320 MiB on native Linux and 448 MiB on Windows and WSL2 with one slot, 704 and 832 MiB with more. Each slot
+  that takes a conversation beside another one counts its own window graphs (160 MiB) while it holds it, and drops them
+  when its conversation leaves the card, so the start's placement does not depend on how many slots it made.
   `--vram-reserve-mib N` sets both (at least that floor); with the flag they also leave 256 MiB for what loads after
   them (kernels at their first launch, the windows' graphs), a promotion policy of the flag alone. The flag is a
   load-time promise, not just a runtime floor: the load sizes the sessions and the spill so the card holds the asked
