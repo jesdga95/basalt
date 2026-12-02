@@ -324,33 +324,88 @@ int Guard::propose_from(State& cur, int max_add, int32_t* out) const {
 }
 
 int Guard::propose_drafts(int max_k, int32_t* out) const {
-    if (!on_ || max_k <= 0 || out == nullptr) return 0;
+    if (!on_ || max_k <= 0 || out == nullptr || state_.thinking) return 0;
+    const bool block_hdr = state_.blocks && state_.phase == Phase::between;
+    if (!block_hdr && (!has_grammar_ || !state_.st.active() || state_.st.dead() || state_.st.accepting())) return 0;
     State cur = state_;
     return propose_from(cur, max_k, out);
 }
 
 Guard::DraftRefinement Guard::refine_drafts(int32_t* drafts, int n_in, int max_k, bool allow_append,
-                                            bool allow_extend) {
+                                            bool allow_extend, bool record_stats) {
     DraftRefinement res{n_in, false, false};
     if (!on_ || max_k <= 0 || drafts == nullptr) return res;
     if (n_in < 0) n_in = 0;
     if (n_in > max_k) n_in = max_k;
+    auto check_ban_only = [&]() -> int {
+        bool after = state_.after_header;
+        int kept = 0;
+        for (; kept < n_in; ++kept) {
+            const int32_t tok = drafts[kept];
+            if (tok == pv_.think_open) break;
+            if (after && !(tok == pv_.answer_open && !must_call_) && !opens_block(tok)) break;
+            after = tok == pv_.block_header;
+        }
+        return kept;
+    };
+    // Fast paths that avoid cloning GrammarState (whose inactive trigger tail/pieces can be large):
+    // 1. ban_think_-only (no grammar attached)
+    if (!has_grammar_) {
+        if (!ban_think_ || n_in == 0) return res;
+        const int kept = check_ban_only();
+        res.n = kept;
+        res.pruned = kept < n_in;
+        if (record_stats && res.pruned) drafts_pruned_ += (int64_t) (n_in - kept);
+        return res;
+    }
+    // 2. Inside a thinking block: unless a draft closes the block (or opens a new block / ends the reply), every
+    //    draft passes untouched and no grammar token can be forced.
+    if (state_.thinking) {
+        if (n_in == 0) return res;
+        bool need_full = false;
+        if (ban_think_) {
+            need_full = true;
+        } else {
+            for (int i = 0; i < n_in; ++i) {
+                const int32_t tok = drafts[i];
+                if (tok == pv_.think_close || (state_.blocks && (tok == pv_.block_header || is_end(tok)))) {
+                    need_full = true;
+                    break;
+                }
+            }
+        }
+        if (!need_full) return res;
+    }
+    // 3. Inactive lazy grammar: nothing can be proposed while inactive, and copying unbounded regex trigger tails
+    //    on every free-text window would scale with generated length.
+    if (!state_.st.active() && !state_.blocks) {
+        if (n_in == 0) return res;
+        if (state_.st.has_patterns() || state_.st.tail_size() > 64) {
+            if (!ban_think_) return res;
+            const int kept = check_ban_only();
+            res.n = kept;
+            res.pruned = kept < n_in;
+            if (record_stats && res.pruned) drafts_pruned_ += (int64_t) (n_in - kept);
+            return res;
+        }
+    }
     const auto t0 = std::chrono::steady_clock::now();
     State cur = state_;
     int kept = 0;
     while (kept < n_in && feed_state(cur, drafts[kept])) ++kept;
     res.pruned = kept < n_in;
-    if (res.pruned) drafts_pruned_ += (int64_t) (n_in - kept);
+    if (record_stats && res.pruned) drafts_pruned_ += (int64_t) (n_in - kept);
     int added = 0;
     if (allow_append && kept < max_k && (kept == 0 || allow_extend)) {
         added = propose_from(cur, max_k - kept, drafts + kept);
         if (added > 0) {
             res.added = true;
-            drafts_proposed_ += (int64_t) added;
+            if (record_stats) drafts_proposed_ += (int64_t) added;
         }
     }
     res.n = kept + added;
-    ns_ += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+    if (record_stats)
+        ns_ += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
     return res;
 }
 

@@ -141,6 +141,10 @@ public:
     bool accepting() const;
     /// No continuation exists.
     bool dead() const { return active_ && set_id_ == 0; }
+    /// Whether this state carries regex trigger patterns (whose inactive tail buffer can grow unboundedly).
+    bool has_patterns() const { return !triggers_.patterns.empty(); }
+    /// Bytes currently buffered in the inactive trigger tail.
+    size_t tail_size() const { return tail_.size(); }
 
     /// Advances over a token's bytes. False, with the state unchanged, if the bytes leave the language. `token_id`
     /// is checked against the trigger tokens while inactive, and against <[id]> references while active.
