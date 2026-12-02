@@ -95,6 +95,12 @@ struct Prefill::Impl {
     uint16_t* dq_gu[DQ] = {};
     uint16_t* dq_d[DQ] = {};
     int dq_of[DQ] = {};   // the expert each ring buffer holds, -1 when it holds none
+    // The dequantizer runs on its own stream: `dq_done[s]` is recorded when slot s's fp16 weights are made, and the
+    // compute stream waits on it before the slot's first GEMM; `dq_free[s]` is recorded after the slot's last GEMM, and
+    // the dequantizer waits on it before writing s again.
+    cudaStream_t dq_s = nullptr;
+    cudaEvent_t dq_done[DQ] = {}, dq_free[DQ] = {};
+    bool dq_live = false;
     uint8_t* stage_dev[RING_MAX] = {};
     int ring = STAGE;                        // the slots of this layout's ring (ring_slots)
     std::unique_ptr<Stager> stager;          // the unpinned experts' host copies

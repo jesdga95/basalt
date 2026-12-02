@@ -197,6 +197,22 @@ So the miss stays: 645 µs of core time a layer-window (1.95 experts at 330.7) t
 speedup where a perfect split of one expert alone is 22 µs. The rest of that gap is the pool's scheduling, which
 [the section above](#can-the-pool-wait-be-hidden) shows no ordering can hide.
 
+#### The dequantizer runs beside the GEMMs
+
+The prompt path turns each routed expert's trellis into fp16 before its GEMMs (13 MB of gate/up and 3.3 MB of down a
+expert). That transform used to sit on the compute stream between the previous expert's GEMMs and its own, so none of it
+was hidden. The dequantized ring is now two batches deep (`DQ = 8`) and the dequantizer runs on its own stream: a
+batch's slots are made while the batch before still reads the other half of the ring, the compute stream waits on a
+slot's `dq_done` event before that slot's first GEMM, and the dequantizer waits on its `dq_free` event, recorded after
+the slot's last GEMM, before writing the slot again — so no launch reads a slot before it is written, or writes one
+that is still being read.
+
+`--prefill 16384`, EXL3 3.68, interleaved A/B, six pairs, `--seed 1`: **6,379 6,383 6,384 6,408 6,414 6,411** with the
+overlap against **6,223 6,213 6,231 6,253 6,242 6,246** serial — +2.6%, and every pair separates: the slowest overlap
+run beats the fastest serial one. Decode is untouched, as a prefill change should leave it: 68.4 against 66.5 ms a conv
+window, 65.9 against 64.2 prose, 100.0 against 98.8 struct. Prompt processing is still about a third behind an i-quant
+pack's (9,367 and 9,471 in the same session), so the overlap narrows EXL3's own prompt time rather than the format gap.
+
 ### Device-planned tail quality
 
 EXL3 3.18 bpw, [wikitext KLD](quality.md#wikitext-kld) gate, 100 chunks, `--t 3`. The device-planned tail moves the

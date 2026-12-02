@@ -29,25 +29,42 @@ bool Prefill::Run::Chunk::Experts::Group::compute_fp16(size_t j, const uint8_t* 
         if (lay.native) {
             const auto& f = lay.fmt[(size_t) l];
             if (basalt::kernels::cpu::exl3_supported(f.gu_type)) {
-                // EXL3: both transforms and the scale vectors go into the fp16 weights, so the inputs stay as they are
+                // EXL3: both transforms and the scale vectors go into the fp16 weights, so the inputs stay as they are.
+                // The trellis is turned into fp16 by the dequantizer on its own stream, so the GEMMs of the batch
+                // before still reading their half of the ring run beside it instead of ahead of it.
                 const auto L = basalt::kernels::native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
-                const void* bd[DQ] = {blob_dev};
+                if (!m.dq_live) {
+                    if (cudaStreamCreateWithFlags(&m.dq_s, cudaStreamNonBlocking) != cudaSuccess) return false;
+                    for (int i = 0; i < DQ; ++i)
+                        if (cudaEventCreateWithFlags(&m.dq_done[i], cudaEventDisableTiming) != cudaSuccess ||
+                            cudaEventCreateWithFlags(&m.dq_free[i], cudaEventDisableTiming) != cudaSuccess)
+                            return false;
+                    m.dq_live = true;
+                }
+                const void* bd[DQB] = {blob_dev};
                 int run = 1;
-                while (run < DQ && j + (size_t) run < order.size() && stage_of[j + run] < 0) {
+                while (run < DQB && j + (size_t) run < order.size() && stage_of[j + run] < 0) {
                     const uint8_t* nb = resident_blob(j + (size_t) run);
                     if (nb == nullptr) break;
                     bd[run++] = nb;
                 }
-                uint16_t* gu[DQ];
-                uint16_t* dn[DQ];
+                uint16_t* gu[DQB];
+                uint16_t* dn[DQB];
                 for (int i = 0; i < run; ++i) {
                     const int qi = (int) ((j + (size_t) i) % DQ);
                     gu[i] = m.dq_gu[qi];
                     dn[i] = m.dq_d[qi];
+                    cudaStreamWaitEvent(m.dq_s, m.dq_free[qi], 0);   // an unrecorded event is no wait
                 }
-                basalt::kernels::exl3_dequant_gu_f16_multi(L, bd, gu, run, m.cs);
-                basalt::kernels::exl3_dequant_down_f16_multi(L, bd, dn, run, m.cs);
-                for (int i = 0; i < run; ++i) m.dq_of[(int) ((j + (size_t) i) % DQ)] = (int) (j + (size_t) i);
+                basalt::kernels::exl3_dequant_gu_f16_multi(L, bd, gu, run, m.dq_s);
+                basalt::kernels::exl3_dequant_down_f16_multi(L, bd, dn, run, m.dq_s);
+                for (int i = 0; i < run; ++i) {
+                    const int qi = (int) ((j + (size_t) i) % DQ);
+                    cudaEventRecord(m.dq_done[qi], m.dq_s);
+                    m.dq_of[qi] = (int) (j + (size_t) i);
+                }
+                if (slot >= 0) { cudaEventRecord(m.used[slot], m.dq_s); m.used_of[slot] = slot; }
+                slot = -1;   // the blob is released by the dequantizer's stream, above
             } else {
                 // NVFP4: the tail's FP32 scales {s_gate, s_up, s_down} go into the fp16 weights
                 const float* tail = f.tail ? (const float*) (blob_dev + f.bytes - f.tail) : nullptr;
@@ -62,10 +79,12 @@ bool Prefill::Run::Chunk::Experts::Group::compute_fp16(size_t j, const uint8_t* 
         m.dq_of[q] = (int) j;
     }
     if (slot >= 0) { cudaEventRecord(m.used[slot], m.cs); m.used_of[slot] = slot; }
+    if (m.dq_live) cudaStreamWaitEvent(m.cs, m.dq_done[q], 0);   // this slot's fp16 weights are made
     const int64_t o0 = m.off[(size_t) e], ne = m.cnt[(size_t) e];
     m.gemm.f16(m.Xs + o0 * N, m.dq_gu[q], m.GU + o0 * 1280, ne, 1280, N);
     swiglu_interleaved(m.GU + o0 * 1280, m.Hh + o0 * 640, ne, m.cs);
     m.gemm.f16(m.Hh + o0 * 640, m.dq_d[q], m.Dm + o0 * N, ne, N, 640);
+    if (m.dq_live) cudaEventRecord(m.dq_free[q], m.cs);   // both of this slot's weights are read
     return true;
 }
 
