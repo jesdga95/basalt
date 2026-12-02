@@ -358,10 +358,11 @@ public:
             for (const MtpHist& h : hist)
                 if (h.st) act.push_back(h);
             std::string err;
-            for (size_t a = 0; a < act.size();) {   // passes of at most kBatch rows
+            for (size_t a = 0; a < act.size();) {   // passes of at most kBatch rows and kWindowSegsMax segments
                 size_t b = a;
                 int rows = 0;
-                while (b < act.size() && rows + act[b].n + 1 <= kBatch) rows += act[b++].n + 1;
+                while (b < act.size() && (int) (b - a) < kernels::kWindowSegsMax && rows + act[b].n + 1 <= kBatch)
+                    rows += act[b++].n + 1;
                 if (b == a) ++b;
                 if (!mtp_history_batch(m_, act.data() + a, (int) (b - a), s0, err)) return fail(err);
                 a = b;
@@ -405,7 +406,10 @@ public:
                 r.lp = st.lp + (size_t) k * kernels::kLogprobStride;
                 rows.push_back(r);
             }
-            if (!mtp_batch(m_, rows.data(), (int) rows.size(), s0, err)) return fail(err);
+            for (size_t a = 0; a < rows.size(); a += (size_t) kernels::kWindowSegsMax) {
+                const int chunk = (int) std::min<size_t>((size_t) kernels::kWindowSegsMax, rows.size() - a);
+                if (!mtp_batch(m_, rows.data() + a, chunk, s0, err)) return fail(err);
+            }
         }
         for (int i = 0; i < count; ++i)
             if (want[(size_t) i] > 0) {

@@ -1567,7 +1567,7 @@ bool mtp_batch(Model& m, const MtpRow* rows, int S, cudaStream_t s, std::string&
     const Mtp& d = m.wd.mtp;
     WindowScratch& b = m.ws;
     const int H = g.n_embd;
-    if (S < 1 || S > kBatch) {
+    if (S < 1 || S > kernels::kWindowSegsMax) {
         err = "a batched drafter step of " + std::to_string(S) + " rows";
         return false;
     }
@@ -1633,8 +1633,8 @@ bool mtp_history_batch(Model& m, const MtpHist* hs, int S, cudaStream_t s, std::
         SessionState& st = *h.st;
         const int T = h.n - 1 + (h.tail ? 1 : 0);
         if (T <= 0) continue;
-        if (rows + T > kBatch) {
-            err = "a batched drafter history of more than " + std::to_string(kBatch) + " rows";
+        if (rows + T > kBatch || (int) segs.size() >= kernels::kWindowSegsMax) {
+            err = "a batched drafter history exceeds batch limits";
             return false;
         }
         const int64_t c0 = h.tail ? h.pos - 1 : h.pos;

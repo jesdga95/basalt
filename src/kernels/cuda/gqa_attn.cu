@@ -641,18 +641,18 @@ void launch_segs(const float* q, int n_head, int n_kv, DecSegs& segs, float* scr
     const bool i8 = segs.q8[0].k != nullptr, f4 = i8 && segs.q8[0].fp4;
     if constexpr (HD == 128) {
         if (ntl == 2) {
-            if (f4) run(decode_mma_kernel<HD, true, true, 2>);
-            else if (i8) run(decode_mma_kernel<HD, true, false, 2>);
-            else run(decode_mma_kernel<HD, false, false, 2>);
+            if (f4) run(decode_mma_kernel<HD, true, true, 2, DecSegs>);
+            else if (i8) run(decode_mma_kernel<HD, true, false, 2, DecSegs>);
+            else run(decode_mma_kernel<HD, false, false, 2, DecSegs>);
         }
     }
     if (ntl == 1) {
-        if (f4) run(decode_mma_kernel<HD, true, true, 1>);
-        else if (i8) run(decode_mma_kernel<HD, true, false, 1>);
-        else run(decode_mma_kernel<HD, false, false, 1>);
+        if (f4) run(decode_mma_kernel<HD, true, true, 1, DecSegs>);
+        else if (i8) run(decode_mma_kernel<HD, true, false, 1, DecSegs>);
+        else run(decode_mma_kernel<HD, false, false, 1, DecSegs>);
     }
     check("gqa decode attention");
-    launch_pdl(decode_merge_kernel<HD>, dim3((unsigned) n_head, (unsigned) segs.row0[segs.n]), dim3(HD), 0, s,
+    launch_pdl(decode_merge_kernel<HD, DecSegs>, dim3((unsigned) n_head, (unsigned) segs.row0[segs.n]), dim3(HD), 0, s,
                (const float*) scratch, n_head, gx, out, gate_q, gated16, segs);
     check("gqa decode attention/merge");
 }

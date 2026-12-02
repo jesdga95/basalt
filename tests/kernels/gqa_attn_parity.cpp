@@ -547,6 +547,40 @@ int main(int argc, char** argv) {
             const bool same_dev = std::memcmp(solo.data(), seg_dev.data(), seg_dev.size() * 4) == 0;
             std::printf("gqa_decode_attn_segs_dev: fp16 device table bitwise solo launches: %s\n", same_dev ? "yes" : "NO");
             if (!same_dev) ++fails;
+            // capture once with [TA, TB], swap metadata to [TB, TA] (same rows and total_tiles), replay the same graph
+            cudaStream_t cap_st = nullptr;
+            ck(cudaStreamCreateWithFlags(&cap_st, cudaStreamNonBlocking), "create stream");
+            cudaGraph_t gr = nullptr;
+            cudaGraphExec_t ge = nullptr;
+            ck(cudaStreamBeginCapture(cap_st, cudaStreamCaptureModeRelaxed), "begin capture");
+            basalt::kernels::gqa_decode_attn_segs_dev(d_q, NH, NKV, TA + TB, hmeta.tile0[2], d_meta, d_kv + layer, stride,
+                                                      false, false, d_s2, cap2, d_out, cap_st);
+            ck(cudaStreamEndCapture(cap_st, &gr), "end capture");
+            ck(cudaGraphInstantiate(&ge, gr, 0), "instantiate graph");
+            cudaGraphDestroy(gr);
+            basalt::kernels::AttnBatchMeta hswap{};
+            hswap.n = 2;
+            hswap.row0[1] = TB;
+            hswap.row0[2] = TB + TA;
+            hswap.tile0[1] = (TB * G + 15) / 16;
+            hswap.tile0[2] = hswap.tile0[1] + (TA * G + 15) / 16;
+            hswap.pos0[0] = (int32_t) (at - TB);
+            hswap.pos0[1] = 3000;
+            ck(cudaMemcpyAsync(d_meta, &hswap, sizeof hswap, cudaMemcpyHostToDevice, cap_st), "copy swap meta");
+            ck(cudaGraphLaunch(ge, cap_st), "launch graph");
+            ck(cudaStreamSynchronize(cap_st), "sync graph");
+            std::vector<float> swap_got(solo.size()), swap_ref(solo.size());
+            ck(cudaMemcpy(swap_got.data(), d_out, swap_got.size() * 4, cudaMemcpyDeviceToHost), "copy swap got");
+            basalt::kernels::gqa_decode_attn(d_q, d_k2, d_v2, NH, NKV, at - TB, TB, d_s2, cap2, d_out, nullptr);
+            ck(cudaMemcpy(swap_ref.data(), d_out, (size_t) TB * NH * HD * 4, cudaMemcpyDeviceToHost), "copy swap ref0");
+            basalt::kernels::gqa_decode_attn(d_q + (size_t) TB * NH * HD, d_k2, d_v2, NH, NKV, 3000, TA, d_s2, cap2, d_out, nullptr);
+            ck(cudaMemcpy(swap_ref.data() + (size_t) TB * NH * HD, d_out, (size_t) TA * NH * HD * 4, cudaMemcpyDeviceToHost), "copy swap ref1");
+            const bool same_swap = std::memcmp(swap_ref.data(), swap_got.data(), swap_ref.size() * 4) == 0;
+            std::printf("gqa_decode_attn_segs_dev: captured graph replayed with swapped segments bitwise solo: %s\n",
+                        same_swap ? "yes" : "NO");
+            if (!same_swap) ++fails;
+            cudaGraphExecDestroy(ge);
+            cudaStreamDestroy(cap_st);
             cudaFree(d_meta);
             cudaFree(d_kv);
             ck(cudaMemcpy(d_at, at2, sizeof at2, cudaMemcpyHostToDevice), "copy");
