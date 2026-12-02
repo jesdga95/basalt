@@ -1135,6 +1135,8 @@ def main():
                    or a.experts_mxfp8 or a.mlp_nvfp4 or a.dense_q6k):
         ap.error("--exl3 takes --sections-from, --out, --dense-q8-0, --chat-template, --name, --workers and --force, "
                          "and no other operation")
+    if a.chat_template and not a.exl3:
+        ap.error("--chat-template goes with --exl3; a --checkpoint pack takes the checkpoint's own chat_template.jinja")
     if a.mlp_nvfp4 and (not a.checkpoint or a.sections_from or a.requant_dense_q6k):
         ap.error("--mlp-nvfp4 goes with a gemma4 --checkpoint")
     if a.experts_mxfp8 and (not a.checkpoint or a.sections_from):
