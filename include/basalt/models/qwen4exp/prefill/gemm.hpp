@@ -54,6 +54,10 @@ public:
     void native(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
                 int64_t ldy = 0, float beta = 0.0f);
 
+    /// Y[T, N] (row stride ldy) = X[T, K] (row stride ldx) . W[N, K]^T (row stride ldw), all FP32, FP32 accumulation.
+    void f32(const float* X, int64_t ldx, const float* W, int64_t ldw, float* Y, int64_t ldy, int64_t T, int64_t N, int64_t K,
+             float beta = 0.0f);
+
     /// Caller-owned buffers only: the scratch and workspace moved (the prompt path laid its buffers out again).
     void rebind(uint16_t* scratch, int64_t scratch_elems, void* workspace, size_t ws_bytes);
 

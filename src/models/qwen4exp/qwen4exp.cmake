@@ -121,6 +121,7 @@ add_library(model_qwen4exp_prefill STATIC src/models/qwen4exp/prefill/gemm.cu sr
   src/models/qwen4exp/prefill/stream.cpp
   src/models/qwen4exp/prefill/ahead.cpp
   src/models/qwen4exp/prefill/layer.cpp
+  src/models/qwen4exp/prefill/loop.cpp
   src/models/qwen4exp/prefill/gdn.cpp
   src/models/qwen4exp/prefill/qsa.cpp
   src/models/qwen4exp/prefill/shared_expert.cpp

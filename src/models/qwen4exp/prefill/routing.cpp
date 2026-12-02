@@ -24,6 +24,7 @@ bool Prefill::Run::Chunk::moe(int64_t l, const core::LayerView& v) {
                           *wsd = need(v, "ffn_down_shexp.weight", err);
     if (!wr || !wgi || !wsg || !wsu || !wsd) return false;
     if (!bf16_proj(m.gemm, wr, m.mixed_bf, m.logits, T, v.name("ffn_gate_inp.weight"), err)) return false;
+    lora(core::kLoopGate, m.mixed, N, m.logits, m.g->n_expert);
     route(m.logits, m.ids, m.w, T, m.g->n_expert, m.cs);
     if (m.hist_on) route_count(m.ids, T * K, m.hist + l * m.g->n_expert, (int) m.g->n_expert, m.cs);
     if (!publish_route(l)) return false;

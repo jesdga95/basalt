@@ -189,6 +189,16 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
     product(CUDA_R_16BF, X, W, Y, T, N, K, ldy, beta, "cublasGemmEx");
 }
 
+void Gemm::f32(const float* X, int64_t ldx, const float* W, int64_t ldw, float* Y, int64_t ldy, int64_t T, int64_t N,
+               int64_t K, float beta) {
+    if (T <= 0 || N <= 0) return;
+    const float alpha = 1.0f;
+    ck(cublasGemmEx((cublasHandle_t) handle_, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) T, (int) K, &alpha, W, CUDA_R_32F,
+                    (int) ldw, X, CUDA_R_32F, (int) ldx, &beta, Y, CUDA_R_32F, (int) ldy, CUBLAS_COMPUTE_32F,
+                    CUBLAS_GEMM_DEFAULT),
+       "cublasGemmEx f32");
+}
+
 void Gemm::product(int type, const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
                    float beta, const char* what) {
     const float alpha = 1.0f;

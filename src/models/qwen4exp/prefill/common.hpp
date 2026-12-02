@@ -15,6 +15,7 @@ using Clock = std::chrono::steady_clock;
 constexpr float EPS = 1e-6f;
 constexpr int64_t N = basalt::kernels::cpu::H, HC = 4, D = N * HC, LR = 320, K = basalt::kernels::cpu::K, NE = basalt::kernels::cpu::NE;
 constexpr int64_t C = 10240, ZV = 6144, HV = 48;
+constexpr int64_t kLoopRows = 256;   // rows per looped-adapter entry/mixer pass (its scratch)
 // staging holds the largest blob of the pack (a native pack's blobs differ per layer)
 inline int64_t MAXBLOB() { return (int64_t) basalt::kernels::cpu::expert_layout().max_blob; }
 // host->device expert staging ring of a chunk below stream_all_min(): two groups of MMQ_GROUP experts, so a slot is

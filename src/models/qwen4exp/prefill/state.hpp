@@ -43,6 +43,10 @@ struct Prefill::Impl {
     float* mixed = nullptr;
     uint16_t *mixed_bf = nullptr, *mixed_h = nullptr;
     float* bo = nullptr;
+    // the looped adapter (loop.hpp): the kept residuals, the entry/mixer scratch of loop_rows rows, the LoRA scratch
+    float *R_anchor = nullptr, *R_mprev = nullptr, *loop_ns = nullptr, *loop_na = nullptr, *loop_rms = nullptr;
+    float *loop_tmp = nullptr, *lora_tmp = nullptr;
+    int64_t loop_rows = 0;
     // GDN
     float *qkv = nullptr, *z = nullptr, *ab = nullptr, *gate = nullptr, *beta = nullptr, *hbuf = nullptr, *y = nullptr;
     uint16_t* y_h = nullptr;
