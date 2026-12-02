@@ -118,7 +118,7 @@ public:
     /// its conversation grows, its rings and logits while it holds one.
     bool pooled() const { return pooled_; }
     /// Some routed expert is off the card: a window's pairs then fit the host hand-off (kMoePairs) and a prompt stages the
-    /// experts through the tier, so windows stay at kRows rows and prompts read alone.
+    /// experts through the tier, so windows stay at kRows rows and prompt chunks read between windows.
     bool experts_off() const;
     /// The rows of a batch window: kBatchRows (kRows for a pack with experts without the KV pool or with experts off the
     /// card).

@@ -48,6 +48,7 @@ public:
         f.param_close = "</parameter>";
         f.text_end = "</parameter>";
         f.calls_share_block = true;
+        f.sorted_args = true;
         f.trigger = "<ernie:tool_call>";
         return f;
     }

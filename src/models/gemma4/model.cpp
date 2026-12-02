@@ -441,7 +441,7 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
         const int64_t fits = free_b > base ? (int64_t) ((free_b - base) / per) : 0;
         return fail("--max-context " + std::to_string(want) + " needs " + std::to_string((need + least) >> 20) +
                     " MiB beside the weights, " + std::to_string(free_b >> 20) + " MiB are free: at most about " + std::to_string(fits) +
-                    " positions fit (a smaller --max-context, --kv fp8 or fewer --batch slots)");
+                    " positions fit (a smaller --max-context, --kv fp8 or a lower --max-running)");
     }
     ctx_ = want;
     uint64_t experts = 0;

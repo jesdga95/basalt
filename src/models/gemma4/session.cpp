@@ -32,6 +32,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -747,7 +748,10 @@ public:
                       (long long) pooled_.backed(), (double) pooled_.backing() / 1048576.0);
         return line;
     }
-    int prefill_window_rows() const override { return pooled_.empty() || m_.experts_off() ? 0 : kChunk; }
+    int prefill_window_rows() const override { return pooled_.empty() ? 0 : kChunk; }
+    // with experts off the card a chunk's prompt path takes the tier's copies for its staging (PromptPath::begin shrinks
+    // it): its chunks read between the windows, which run on the whole tier
+    int prefill_beside_rows() const override { return m_.experts_off() ? std::numeric_limits<int>::max() : 1; }
 
     int64_t kv_bytes() const override {
         if (!pooled_.empty()) return (int64_t) pooled_.backing();

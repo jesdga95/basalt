@@ -105,6 +105,9 @@ public:
         float* h_rows = nullptr;
     };
     SharedTier& shared_tier(int card = 0) const { return shared_tier_[(size_t) card]; }
+    /// Card `card`'s decode indexer workspace (it grows with the context): one call's scratch, so every session's ops share it
+    /// (a session call syncs before it returns); allocated by the first session's ops on the card.
+    std::shared_ptr<void>& decode_iws(int card) const { return decode_iws_[(size_t) card]; }
     /// Card `card`'s KV pool: the compressed caches of every session whose layers stand on it, sized at the start from what
     /// the weights and the sessions leave (the expert tier gives its copies way to the caches as before).
     core::SharedKvPool& kv_pool(int card) const { return kv_pool_[(size_t) card]; }
@@ -187,6 +190,7 @@ private:
     mutable PromptHost prompt_host_;   // before the tier: the tier goes first
     mutable uint32_t split_ram_only_mask_ = 0;   // bits of cards whose tiers reported 0 file-backed experts
     mutable std::array<SharedTier, 2> shared_tier_;
+    mutable std::array<std::shared_ptr<void>, 2> decode_iws_;
     mutable std::shared_ptr<kernels::cpu::ExpertPool> split_pool_;   // gpu-mode split: one CPU pool both cards' tiers join
     mutable std::weak_ptr<DsparkDrafter> shared_drafter_;
     mutable model::BatchShared batch_;

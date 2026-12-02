@@ -513,16 +513,16 @@ void write_crash_backtrace() noexcept {
 
 void on_terminate() noexcept {
     if (!g_crash_logged.exchange(true, std::memory_order_relaxed)) {
-        const char* what = "unknown exception";
-        try {
-            if (const std::exception_ptr ep = std::current_exception()) std::rethrow_exception(ep);
-        } catch (const std::exception& e) {
-            what = e.what();
-        } catch (...) {
-        }
         CrashBuf b;
         b.puts("basalt crash: error: unhandled exception (");
-        b.puts(what);
+        try {
+            if (const std::exception_ptr ep = std::current_exception()) std::rethrow_exception(ep);
+            b.puts("unknown exception");
+        } catch (const std::exception& e) {
+            b.puts(e.what());   // inside the catch: the object rethrown can be a copy that ends with it
+        } catch (...) {
+            b.puts("unknown exception");
+        }
         b.putc(')');
         append_crash_stage(b, true);
         b.putc('\n');

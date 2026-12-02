@@ -151,7 +151,10 @@ core::ExpertTierSpec Hy4Model::tier_spec(int card) const {
     s.diag_tier_frozen = flags_.diag_tier_frozen;
     s.route_tail_skip = flags_.route.tail_skip;
     s.route_prior = flags_.route.prior;
-    s.vram_reserve_mib = flags_.vram_reserve_mib;
+    // When --vram-reserve-mib is omitted, adapter.cpp passes 0 (not the 700 MiB global option default), leaving only
+    // kModuleRoom (512 MiB) free — too tight on a single card for 41-layer graph capture + mmq scratch (#1165).
+    // Honour explicit --vram-reserve-mib as requested, and avoid stacking 1536 MiB on every card of a layer split.
+    s.vram_reserve_mib = ctxp::tier_vram_reserve_mib(flags_.vram_reserve_mib, flags_.vram_reserve_given, cards());
     s.peer_reserve_mib = flags_.peer_reserve_mib;
     s.expert_cache = flags_.expert_cache;
     s.resident_budget = flags_.resident_budget;

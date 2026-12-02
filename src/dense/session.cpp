@@ -68,7 +68,7 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
         st.arena.adopt(base, dev_bytes + blockbytes);
     } else if (!st.arena.reserve(dev_bytes + blockbytes)) {
         err = m.o.arch + ": out of device memory for a session of " + std::to_string((long long) m.o.max_context) +
-              " cells (" + std::to_string((unsigned long long) (dev_bytes >> 20)) + " MiB); lower --max-context or --parallel";
+              " cells (" + std::to_string((unsigned long long) (dev_bytes >> 20)) + " MiB); lower --max-context or --max-running";
         return false;
     }
     if (ng) {
@@ -86,7 +86,7 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
             cudaGetLastError();
             st.far_host = nullptr;
             err = m.o.arch + ": out of page-locked memory for the streamed K/V (" + std::to_string((unsigned long long) (hb >> 20)) +
-                  " MiB); raise --kv-resident or lower --max-context or --parallel";
+                  " MiB); raise --kv-resident or lower --max-context or --max-running";
             return false;
         }
         host = (uint8_t*) st.far_host;

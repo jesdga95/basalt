@@ -6,6 +6,7 @@
 #pragma once
 
 #include "basalt/core/checkpoint_regions.hpp"
+#include "basalt/core/window_parts.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/model/multi_gpu.hpp"
@@ -100,6 +101,7 @@ struct LoadRequest {
     int peer_reserve_mib = 600;       ///< VRAM a second card leaves free
     bool prompt_skip = true;          ///< a prompt's far rows may stop at the layer a model says is the last they matter to
     int vram_reserve_mib = 0;         ///< VRAM the main card leaves free beyond what the model needs (0: none)
+    bool vram_reserve_given = false;  ///< --vram-reserve-mib passed on the command line (honour even below a model's default floor)
     int spec = 0;                     ///< rows a decode window may hold (0 or 1: one)
     bool draft = false;               ///< run the drafter the pack carries, if any
     int drafter_device = -1;          ///< diagnostic: the CUDA device it runs on (-1: the main card)
@@ -235,6 +237,8 @@ public:
     virtual int max_verify_window() const { return max_window(); }
     /// True when the last decode_window ran uncaptured: its time is not what a window of its shape costs.
     virtual bool window_cold() const { return false; }
+    /// The running totals behind a window's time (core/window_parts.hpp); false when the model keeps none.
+    virtual bool window_parts(core::WindowParts& parts) const { (void) parts; return false; }
     /// Host milliseconds the last decode_window spent capturing and instantiating CUDA graphs; its time less these is what
     /// a window of its shape costs once captured.
     virtual double window_capture_ms() const { return 0.0; }
@@ -453,9 +457,26 @@ public:
     }
     /// The widest window the gate scores on this model; 0 takes what the request asks.
     virtual int quality_window() const { return 1; }
-    /// The most parallel slots (--batch) the model batches: each slot's window takes at least one row of a batch window. A
-    /// start asking for more is refused.
+    /// The most slots the model batches: each slot's window takes at least one row of a batch window. A start asking for
+    /// more (--batch, --max-running) is refused.
     virtual int max_slots() const = 0;
+    /// The slots a served start with these flags makes when the model's slots come from its KV pool (continuous.md), else
+    /// 0. Such a model takes no slot count: it refuses --batch, makes up to this many slots while the pool holds one
+    /// conversation of the whole context beside them, and --max-running caps them (vLLM's max_num_seqs). 1: a start whose
+    /// sessions hold their own cells (--kv-pool off), which serves one request at a time unless --max-running asks for
+    /// more. 0: the model runs the slots --batch asks for.
+    virtual int pool_slots(const program::CommonOptions& o) const {
+        (void) o;
+        return 0;
+    }
+    /// Whether a start with these flags may read a prompt on a worker thread beside other slots' windows (its sessions'
+    /// prefill_window_rows above 0 and prefill_beside_rows within it). Batched serving then loads every kernel at start
+    /// (a lazy load on that thread can wait on a window kernel that waits on the load); a model that reads between
+    /// windows or alone keeps lazy loading, so its start loads what one slot's start loads.
+    virtual bool reads_beside(const program::CommonOptions& o) const {
+        (void) o;
+        return true;
+    }
     /// What the model runs with several cards: the most cards each mode takes, 0 for a mode it does not run.
     virtual program::GpuModes gpu_modes() const = 0;
     virtual TokenNames token_names() const = 0;

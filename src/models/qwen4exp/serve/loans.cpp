@@ -57,7 +57,11 @@ int64_t plan_lend(int64_t& chunk, const basalt::core::ExpertCache& xc, const bas
         // The scan bisects on the 256-token grid `request_chunk` rounds to: `bytes_needed` is a sum of (T x positive
         // constant) terms plus a max of such sums, so it rises monotonically with T and so does every test below.
 
-        const int64_t c = basalt::models::qwen4exp::engine_local::biggest_chunk(auto_ceiling, [&](int64_t t) -> bool {
+        // The ceiling rounds up to the grid the scan works on: a chunk is read in whole grid steps, so a ceiling a few
+        // tokens under a prompt's length would split that prompt in two, and the tail chunk streams every expert of
+        // every layer again for a few dozen tokens.
+        const int64_t ceiling = (auto_ceiling + 255) / 256 * 256;
+        const int64_t c = basalt::models::qwen4exp::engine_local::biggest_chunk(ceiling, [&](int64_t t) -> bool {
             const int64_t k = slots_for(t);
             return k + 128 <= xc.slots() && k * 100 <= auto_lend_pct * xc.slots();
         });

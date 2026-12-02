@@ -1,4 +1,5 @@
 // src/models/qwen4exp/serve/qfn_prompt.cpp - how Flash-Next reads a prompt's parts: sampling setup, windows, loans, the split.
+#include "basalt/core/progress.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_request.hpp"
 
@@ -144,6 +145,7 @@ Flow QfnRequest::read_to(int64_t to) {
             // a CUDA fault (an illegal address) poisons the context for the whole process, and unwinding
             // the destructors on it could hang until the watchdog: leave at once
             if (cudaPeekAtLastError() != cudaSuccess) {
+                basalt::core::last_look("error");   // the recorder's last look before the process is gone
                 std::fflush(stdout);
                 std::_Exit(1);
             }

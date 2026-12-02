@@ -488,6 +488,30 @@ public:
         ++slot_count_;
     }
 
+    /// The caller's own PHYSICAL-RAM admission of a snapshot `need` it knows
+    /// and the cache does not: shed the oldest parked conversations (never the
+    /// idle slots' -- those answer to their own keep rule) until the caller's
+    /// recheck passes or the park tier is gone; returns how many were shed.
+    /// make_room evicts this way for the CONTAINER budget; without this loop
+    /// the RAM gate refuses every new session while every old park stays.
+    template <class Fits>
+    size_t evict_until_fits(Fits fits) { return evict_until_fits(fits, [] {}); }
+
+    /// With spilling on, evict_oldest only MOVES the park into spilled_ (which otherwise
+    /// waits for the RAM guard to drain it), so the RAM this gate is short of comes back
+    /// only once drain() hands those parks to the tier below; without that the loop can
+    /// empty the park tier and free nothing.
+    template <class Fits, class Drain>
+    size_t evict_until_fits(Fits fits, Drain drain) {
+        size_t n = 0;
+        while (!fits()) {
+            if (!evict_oldest(false)) break;
+            ++n;
+            if (spill_) drain();
+        }
+        return n;
+    }
+
     /// With spilling on, what make_room evicts waits in take_spilled() for the tier below (the disk) instead of going.
     void set_spill(bool on) { spill_ = on; }
     std::vector<SavedConversation> take_spilled() { return std::exchange(spilled_, {}); }

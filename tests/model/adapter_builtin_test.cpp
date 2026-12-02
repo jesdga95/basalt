@@ -5,6 +5,9 @@
 #include "basalt/model/flags.hpp"
 #include "basalt/models/builtin.hpp"
 #include "basalt/program/options.hpp"
+#include "basalt/program/grammar/grammar.hpp"
+#include "basalt/program/grammar/schema.hpp"
+#include "basalt/program/grammar/tool_form.hpp"
 
 #include <cstdio>
 #include <memory>
@@ -153,6 +156,23 @@ int main() {
         check(rf.think_open == "<ernie:think>" && rf.think_close == "</ernie:think>" &&
                   rf.header.empty() && rf.answer_open.empty(),
               "ernie55 reply_form uses <ernie:think> / </ernie:think>");
+    }
+    if (const model::ModelAdapter* k = model::find_adapter("inkling2")) {
+        namespace gr = program::grammar;
+        const gr::ToolForm saved = gr::tool_form();
+        gr::set_tool_form(k->tool_form());
+        std::string err;
+        const auto g = gr::Grammar::parse(gr::tool_call_gbnf(
+            R"([{"name":"search","parameters":{"type":"object","properties":{"query":{"type":"string"},"num_results":{"type":"integer"}},"required":["query"]}}])",
+            gr::ToolGrammarOptions{}, err), err);
+        bool takes = false;
+        if (g) {
+            gr::GrammarState s(g);
+            takes = s.accept("<|message_model|>search<|content_invoke_tool_json|>{\"name\":\"search\",\"args\":"
+                             "{\"num_results\":3,\"query\":\"x\"}}<|end_message|>") && s.accepting();
+        }
+        check(takes, "inkling2: a call with its argument keys sorted, as the template writes them, passes the tool grammar");
+        gr::set_tool_form(saved);
     }
     return failures ? 1 : 0;
 }

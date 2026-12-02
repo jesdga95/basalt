@@ -109,6 +109,8 @@ public:
     }
 
     size_t size() const { return entries_.size(); }
+    /// Every entry goes (a session whose conversation left: its graphs' memory with it).
+    void clear() { entries_.clear(); }
 
 private:
     struct Entry {
