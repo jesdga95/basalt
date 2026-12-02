@@ -219,8 +219,9 @@ private:
         moe_ = is_moe(gg);
         dense::Options o = run_options(gg, req.max_context, req.sessions, req.spec, req.draft, req.vision, req.kv, req.kv_resident,
                                        req.diag_mtp_drafter);
-        // on one card, with every cell on it, the sessions' cells come from a pool (dense::Options::kv_pool)
-        o.kv_pool = req.kv_pool && req.gpus.cards.size() < 2 && o.kv_resident == 0;
+        // with every cell on the main card (one card, or a peer that only reads prompts' last layers), the sessions' cells
+        // come from a pool (dense::Options::kv_pool); a layer split's later layers keep their cells on the cards that hold them
+        o.kv_pool = req.kv_pool && req.gpus.mode != program::GpuMode::Split && o.kv_resident == 0;
         const bool want_block = o.drafter == dense::Drafter::Block, want_mtp = o.drafter == dense::Drafter::Mtp;
         if (moe_ && (req.gpus.cards.size() > 1 || want_block)) {
             err = "qwen35moe: one card and the pack's MTP drafter only";

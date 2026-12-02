@@ -384,7 +384,8 @@ model::SplitSpec split_spec(const Geometry& g, const Options& o, const BlockDraf
                             uint64_t main_weights, int n_cards) {
     model::SplitSpec s;
     const bool mtp = o.drafter == Drafter::Mtp;
-    const uint64_t slots = (uint64_t) std::max(o.sessions, 1);
+    // with the KV pool one conversation of the whole context counts: the slots beside it are made as the pool allows
+    const uint64_t slots = o.kv_pool ? 1 : (uint64_t) std::max(o.sessions, 1);
     uint64_t layers = 0;
     for (int il = 0; il < g.n_layers; ++il) {
         const uint64_t per_slot = session_layer_bytes(g, il, o.max_context, o.kv_format(), o.kv_resident);
