@@ -1368,8 +1368,9 @@ public:
             std::vector<core::DeviceRegion>& to = slot_card_[i] ? st.peer_regions : st.regions;
             if (c.ring) {   // the cells the positions up to pos + kWindowRows sit in: the ring's first ones until it wraps
                 const size_t cells = (size_t) std::min<int64_t>(c.cap, pos + kWindowRows);
-                to.push_back({c.k, (size_t) kKvHeads * cells * row_bytes()});
-                to.push_back({c.v, (size_t) kKvHeads * cells * row_bytes()});
+                const size_t rb = visit_row_bytes(true);
+                to.push_back({c.k, (size_t) kKvHeads * cells * rb});
+                to.push_back({c.v, (size_t) kKvHeads * cells * rb});
             }
             to.push_back({c.k_ring, kv_ring});
             to.push_back({c.v_ring, kv_ring});
@@ -1407,11 +1408,14 @@ public:
         if (stale_) return stale();
         if (m_.wedged()) return wedged();
         if (positions < 0 || positions > backed_) return {model::Status::Error, "inkling2: positions past the backed caches"};
+        const core::OnDevice on_main(m_.device());
         cudaStreamSynchronize(stream_);
+        if (lane_[1].stream) cudaStreamSynchronize(lane_[1].stream);   // the second card's caches stand on its stream
         kv.clear();
         const size_t run = (size_t) positions * cell_bytes();
         for (const VisitCache& c : vc_) {
             if (c.ring) continue;
+            const core::OnDevice here(m_.card_device(slot_card_[(size_t) (&c - vc_.data())]));   // the visit's caches stand on its own card
             core::ConversationKv k;
             k.format = cell_format();
             k.page_size = 1;
@@ -1436,11 +1440,14 @@ public:
         if (m_.wedged()) return wedged();
         if (positions < 0 || positions > m_.context()) return {model::Status::Error, "inkling2: positions past the context"};
         if (std::string e; !ensure_positions(positions, e)) return grow_failed(e);
+        const core::OnDevice on_main(m_.device());
         cudaStreamSynchronize(stream_);
+        if (lane_[1].stream) cudaStreamSynchronize(lane_[1].stream);   // the second card's caches stand on its stream
         const size_t run = (size_t) positions * cell_bytes();
         size_t i = 0;
         for (const VisitCache& c : vc_) {
             if (c.ring) continue;
+            const core::OnDevice here(m_.card_device(slot_card_[(size_t) (&c - vc_.data())]));   // the visit's caches stand on its own card
             if (i >= kv.size() || kv[i].format != cell_format() || kv[i].cells != positions || kv[i].heads != kKvHeads ||
                 kv[i].k.size() < run || kv[i].v.size() < run)
                 return {model::Status::Error, "inkling2: a parked conversation has other caches"};

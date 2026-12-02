@@ -65,6 +65,40 @@ void stall_report(std::FILE* f, uint64_t layers_during) {
     }
 }
 
+// the recorder's last look at an engine that is ending (a stall the watchdog found, or any other abrupt exit):
+// the recorder's own thread writes the file, so this works while the command thread is stuck.  Bounded: it must
+// never keep the engine from ending.  Nothing on stdout.  `why` names the dump and the log line ("stall", "error").
+void last_look_dump(const char* why) {
+    auto& rec = basalt::core::trace::Recorder::get();
+    if (!rec.running()) return;   // no recorder running: nothing to ask for
+    int slices = 100;   // 20 ms slices: the asking and the waiting together stay within 2 s
+    uint64_t ticket = 0;
+    while (slices > 0 && (ticket = rec.request_dump(why)) == 0) {   // refused while a dump is being written:
+        if (!rec.running()) break;                                  // ask again every 20 ms; a recorder that
+        std::this_thread::sleep_for(std::chrono::milliseconds(20)); // ended is not asked for again
+        --slices;
+    }
+    if (ticket == 0) {
+        basalt::log::error("basalt serve", "no %s dump: the recorder refused one", why);
+        return;
+    }
+    std::string path, err;
+    for (int i = 0; i < slices; ++i) {   // 20 ms polls, what is left of the 2 s
+        const auto st = rec.take_result(ticket, path, err);
+        if (st == basalt::core::trace::DumpState::done) {
+            if (err.empty()) basalt::log::error("basalt serve", "%s dump %s", why, path.c_str());
+            else basalt::log::error("basalt serve", "%s dump failed: %s", why, err.c_str());
+            return;
+        }
+        if (st == basalt::core::trace::DumpState::gone) {
+            basalt::log::error("basalt serve", "no %s dump: its result is gone", why);
+            return;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    basalt::log::error("basalt serve", "no %s dump: still being written after 2 s", why);
+}
+
 void Runtime::report_conversations(long long restored, double restored_ms) {
     if (!conversations) return;
     basalt::protocol::emit_text(basalt::protocol::conversation_line(conversations->size(), conversations->bytes(),
@@ -110,8 +144,10 @@ bool Runtime::admit_parking(uint64_t need, uint64_t floor, const char* what, siz
 }
 
 bool Runtime::next_line(std::string& out) {
+    const Clock::time_point t0 = Clock::now();
     std::unique_lock<std::mutex> lk(in_mu);
     in_cv.wait(lk, [&] { return !in_lines.empty() || in_eof; });
+    gap_idle_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();   // idle (decode_gaps.hpp)
     if (in_lines.empty()) return false;
     out = std::move(in_lines.front());
     in_lines.pop_front();
@@ -120,9 +156,11 @@ bool Runtime::next_line(std::string& out) {
 
 // the same, waiting at most `ms`: 1 a line, 0 none came, -1 the input ended
 int Runtime::next_line_within(std::string& out, int ms) {
+    const Clock::time_point t0 = Clock::now();
     std::unique_lock<std::mutex> lk(in_mu);
-    if (!in_cv.wait_for(lk, std::chrono::milliseconds(ms), [&] { return !in_lines.empty() || in_eof; }))
-        return 0;
+    const bool came = in_cv.wait_for(lk, std::chrono::milliseconds(ms), [&] { return !in_lines.empty() || in_eof; });
+    gap_idle_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();   // idle (decode_gaps.hpp)
+    if (!came) return 0;
     if (in_lines.empty()) return -1;
     out = std::move(in_lines.front());
     in_lines.pop_front();
@@ -290,6 +328,17 @@ int Runtime::init_protocol() {
         while (getline_fd(l)) {
             if (!l.empty() && l.back() == '\r') l.pop_back();
             if (l == "STOP") { stop_req.store(true); continue; }
+            if (l == "TRACE") {   // a flight-recorder dump on request: the recorder's ticket is taken here (its
+                // calls are thread-safe), the one answer line comes from the command thread; a TRACE while one
+                // is outstanding is dropped (the server sends one at a time).  The reader writes nothing.
+                if (trace_state_.load() != 0) continue;
+                auto& rec = basalt::core::trace::Recorder::get();
+                if (!rec.running()) trace_state_.store(3);
+                else if (const uint64_t t = rec.request_dump("command")) {
+                    trace_ticket_.store(t);   // the ticket before state 1, so the command thread finds it
+                    trace_state_.store(1);
+                } else trace_state_.store(2);
+            }
             if (l.rfind("PROMPTI", 0) == 0) {
                 take_prompt_ids(l);
                 continue;
@@ -397,8 +446,9 @@ int Runtime::announce() {
                                          "the engine so the server starts it again",
                                  limit, stage_text().c_str());
                     stall_report(basalt::log::stream(), p.ticks.load() - ticks_at);
-                    basalt::core::end_engine(basalt::core::kStallExit);   // no spin kernel outlives the process, and no
-                                                                          // fault report holds the process's memory
+                    basalt::core::end_engine(basalt::core::kStallExit);   // its last look first (last_look -> the
+                        // recorder's own thread, at most 2 s), then: no spin kernel outlives the process, and no
+                        // fault report holds the process's memory
                 }
             }).detach();
     }

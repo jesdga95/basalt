@@ -3025,11 +3025,12 @@ private:
         pend_.tier = tier;
         pend_.stream = stream_;
         core::PeerExperts* peer = tier->peer_for(moe_l);
+        if (peer && !peer->prepare_for_copy_pump(err)) return false;
+        tier->pump(moe_l, 2 + T);
         if (peer) {
             if (!peer->arm(dec_layout_, st.h_x, T, K, core::policy::peer_groups(T), err)) return false;
             pend_.peer = peer;
         }
-        tier->pump(moe_l, 2 + T);   // what this layer leaves the bus of the promotions queued before it
         if (!await_ids(err)) return false;
         int32_t uniq[kLookupK];
         int uidx[kLookupK];   // a pair's distinct expert, -1 for a pair the routing dropped

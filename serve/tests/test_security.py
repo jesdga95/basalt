@@ -308,7 +308,7 @@ class OverHttp(unittest.TestCase):
     def test_control_routes_check_csrf_before_reading_body_and_cap_size(self):
         self.start()
         for path in ("/v1/load", "/v1/unload", "/models/load", "/models/unload",
-                     "/api/pricing", "/api/totals-reset", "/v1/vram"):
+                     "/api/pricing", "/api/totals-reset", "/v1/vram", "/v1/trace"):
             # non-JSON form POST must get 415 (not 400 from JSON parse)
             self.assertEqual(self.req("POST", path, b"a=1",
                                       {"Content-Type": "application/x-www-form-urlencoded"})[0], 415, path)

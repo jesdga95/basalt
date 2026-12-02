@@ -57,6 +57,7 @@ OWN_PAGE_ROUTES = {
     "/api/pricing": "pricing can be changed",
     "/api/totals-reset": "totals can be reset",
     "/v1/vram": "the VRAM reserve can be changed",
+    "/v1/trace": "a trace dump can be written",
 }
 _CORS_HEADER_RE = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z, ]+")
 # What this server offers beyond the OpenAI, Anthropic and llama.cpp APIs, listed under /props "basalt"
@@ -673,6 +674,16 @@ def make_handler(target: Service | Router):
                     except EngineDied as e:
                         self._json(503, {"error": {"type": "server_error", "message": str(e)}})
                     return
+                if path == "/v1/trace":                      # a flight recorder dump (--trace-ring), also mid-decode
+                    try:
+                        self._json(200, router.trace())
+                    except TimeoutError as e:
+                        self._json(504, {"error": {"type": "server_error", "message": str(e)}})
+                    except EngineDied as e:
+                        self._json(503, {"error": {"type": "server_error", "message": str(e)}})
+                    except ValueError as e:
+                        self._json(409, {"error": {"type": "server_error", "message": str(e)}})
+                    return
                 requested = req.get("model")
                 # llama.cpp's tokenizer routes name no model: the shown one's tokenizer, as /props describes it
                 raw_model_optional = requested is None and path in (
@@ -1251,14 +1262,19 @@ def make_handler(target: Service | Router):
                                  "total_tokens": d["prompt_tokens"] + d["completion_tokens"]}}
                 return self._json(200, out)
             self._sse()
+            head = prompt if echo else ""                  # with echo the prompt leads the stream and the suffix closes it
+            tail = suffix if echo and suffix else ""
             try:
                 for piece, done in pieces():
                     if piece:
-                        self.wfile.write(b"data: " + json.dumps(chunk(piece)).encode() + b"\n\n")
+                        self.wfile.write(b"data: " + json.dumps(chunk(head + piece)).encode() + b"\n\n")
+                        head = ""
                     elif done is not None:
                         d, full = done
-                        last = chunk("", finish=d["finish"])
+                        last = chunk(head + tail, finish=d["finish"])
                         last["choices"][0]["stop_reason"] = d.get("stop_sequence")
+                        last["usage"] = {"prompt_tokens": d["prompt_tokens"], "completion_tokens": d["completion_tokens"],
+                                         "total_tokens": d["prompt_tokens"] + d["completion_tokens"]}
                         self.wfile.write(b"data: " + json.dumps(last).encode() + b"\n\n")
                         self.wfile.write(b"data: [DONE]\n\n")
                     else:

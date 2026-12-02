@@ -114,6 +114,7 @@ class Vision:
         self.cache_bytes = 0
         self.pinned: dict[str, int] = {}                # image -> requests using it
         self.videos: dict[str, VideoRows] = {}          # a cached video's groups, beside its cache entry
+        self.raw_keys: dict[str, str] = {}              # raw image sha256 -> normalized cache key
         if start:
             try:
                 self._start()
@@ -221,9 +222,29 @@ class Vision:
         turn, so a slow source holds up only its own request."""
         seen: dict[str, bytes] = {}
         out, total = [], 0
+        lock = getattr(self, "lock", None)
+        raw_keys = getattr(self, "raw_keys", None)
+        cache = getattr(self, "cache", None)
         for source in sources:
             if not isinstance(source, str) or source not in seen:
-                data = self.normalize(load_image(source, allowed))
+                raw = load_image(source, allowed)
+                hit = False
+                rkey = None
+                if lock is not None and raw_keys is not None and cache is not None:
+                    rkey = hashlib.sha256(raw).hexdigest()[:32]
+                    with lock:
+                        nkey = raw_keys.get(rkey)
+                        hit = nkey is not None and nkey in cache
+                if hit:
+                    data = raw
+                else:
+                    data = self.normalize(raw)
+                    if data is not raw and rkey is not None and lock is not None and raw_keys is not None:
+                        nkey = hashlib.sha256(data).hexdigest()[:32]
+                        with lock:
+                            raw_keys[rkey] = nkey
+                            if len(raw_keys) > 256:
+                                raw_keys.pop(next(iter(raw_keys)))
                 total += len(data)
                 if total > IMAGE_REQUEST_BYTES:
                     raise ValueError(f"the request's images are larger than {IMAGE_REQUEST_BYTES >> 20} MiB")
@@ -290,7 +311,7 @@ class Vision:
         elif im.mode != "RGB":
             im = im.convert("RGB")
         out = io.BytesIO()
-        im.save(out, format="PNG")
+        im.save(out, format="PNG", compress_level=1)
         return out.getvalue()
 
     def encode(self, images: list[bytes]) -> tuple[Path, list[int]]:
@@ -402,7 +423,18 @@ class Vision:
         return [self._encode_one(data, pins) for data in images]
 
     def _encode_one(self, data: bytes, pins: list[str]) -> tuple[Path, int, int]:
-        key = hashlib.sha256(data).hexdigest()[:32]
+        rkey = hashlib.sha256(data).hexdigest()[:32]
+        raw_keys = getattr(self, "raw_keys", {})
+        with self.lock:
+            nkey = raw_keys.get(rkey)
+            if nkey is not None and nkey in self.cache:
+                self._pin(nkey, pins)
+                return self.cache[nkey]
+        if nkey is not None:
+            data = self.normalize(data)
+            key = hashlib.sha256(data).hexdigest()[:32]
+        else:
+            key = rkey
         with self.lock:
             self._pin(key, pins)
             if key in self.cache:
@@ -503,6 +535,7 @@ class EngineVision(Vision):
         self.cache_bytes = 0
         self.pinned: dict[str, int] = {}
         self.videos: dict[str, VideoRows] = {}
+        self.raw_keys: dict[str, str] = {}
 
     def attach(self, engine) -> None:
         self.engine = engine
@@ -531,11 +564,28 @@ class EngineVision(Vision):
     def _encode_pinned(self, images: list[bytes], pins: list[str]) -> list[tuple[Path, int, int]]:
         """Every image not cached yet goes to the engine in one ENC, so it borrows its slots once."""
         keys, datas = [], {}
-        for data in images:
-            key = hashlib.sha256(data).hexdigest()[:32]
-            keys.append(key)
-            datas[key] = data
+        raw_keys = getattr(self, "raw_keys", {})
+        rkeys = [hashlib.sha256(data).hexdigest()[:32] for data in images]
+        need_norm = []
         with self.lock:
+            for i, (data, rkey) in enumerate(zip(images, rkeys)):
+                nkey = raw_keys.get(rkey)
+                if nkey is not None and nkey in self.cache:
+                    keys.append(nkey)
+                    datas[nkey] = data
+                elif nkey is not None:
+                    keys.append(None)
+                    need_norm.append((i, data, rkey))
+                else:
+                    keys.append(rkey)
+                    datas[rkey] = data
+        normalized = [(i, rkey, self.normalize(data)) for i, data, rkey in need_norm]
+        with self.lock:
+            for i, rkey, data in normalized:
+                key = hashlib.sha256(data).hexdigest()[:32]
+                raw_keys[rkey] = key
+                keys[i] = key
+                datas[key] = data
             for k in keys:
                 self._pin(k, pins)
             todo = [k for k in dict.fromkeys(keys) if k not in self.cache]
