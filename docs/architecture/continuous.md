@@ -17,9 +17,12 @@ one. It builds on [batched decoding](batching.md): the rounds, the driver and th
   (`PooledKv::add_cells`): every KV kernel takes the cell stride (`kernels::KvInt8::cs`, `kv_cells.cuh`), and the range maps
   one allocation granule for every granule's worth of positions, not one granule of every cache. A running slot costs its
   region and one granule.
-- **No `--parallel` needed.** A model makes up to 64 slots (`--max-running` caps them, the batch window's segments bound
-  them) while the pool still holds one conversation of the whole context: single-stream context never shrinks for slots.
-  Requests past the slots, or past the pool, queue.
+- **No slot count.** A model whose slots come from its pool returns its most slots from `ModelAdapter::pool_slots` and takes
+  no slot count (it refuses `--batch`, the server's `parallel`). The engine makes up to that many slots, `--max-running` capping
+  them (vLLM's `max_num_seqs`), on one card or several alike, while the pool still holds one conversation of the whole context:
+  single-stream context never shrinks for slots. Requests past the slots, or past the pool, queue. A slot's own memory comes
+  from the pool when it first holds a position, never at start, so a start's placement (the expert tiers, the RAM floor) is the
+  one-slot placement.
 - **Admission by pages.** A request is admitted when the pool backs its whole prompt and first window (`admit_room`, vLLM's
   full-prompt check); otherwise it waits (`BWAIT`). The server's lines are first come, first served (vLLM's FCFS): once a
   request waits for room only the oldest asks again, and no request passes an older one for a slot. Idle conversations
@@ -64,16 +67,36 @@ trim of the caches, and by each window from its admission to its closing sync. A
 while it settles its own caches, then reads without it and stages its RAM experts from RAM, never from the copies a window's
 grow may move meanwhile; it never widens its chunk (the wider chunk takes its memory from the copies). A slot's window
 rings and convolution rings are a fixed region of the pool, mapped with its first position, so a served pack makes 64 slots
-with no `--parallel` and an idle one costs its counters alone; a lone conversation's placement is the one-slot placement.
+and an idle one costs its counters alone; a lone conversation's placement is the one-slot placement.
 
 DeepSeek-V4.1-Flash keeps most experts in RAM and in the file, and its tier adapts as windows run: a window's CPU experts take
 a kernel by the window's rows and a batch's rows reach other experts than one slot's, so its requests are not the same alone
 and batched, before this scheduler as after it (with `--diag-tier-frozen` too). It keeps that behavior: its compressed caches
-come from a per-card `core::SharedKvPool` (a layer's `core::PooledKv` counts rows), sized from what the weights and sessions
-leave, and the expert tier still gives its copies way to the caches as they grow. Its prompt path shares the tier, the CPU
+come from a per-card `core::SharedKvPool` (a layer's `core::PooledKv` counts rows), sized from what the weights and the
+first session leave; the tier keeps room for one conversation's caches and gives its copies way to the caches as they grow.
+The slots beside the first are made once the tier is placed, their buffers out of the pool's budget (one decode indexer
+workspace a card serves them all), so the start's placement is the one-slot placement. Its prompt path shares the tier, the CPU
 pool and the second cards' shares with the windows, so a slot's read takes the canonical grid on the serving thread and the
 windows run between its chunks (`PrefillRequest::between`): such a chunk gives the tier back at its end, so the windows run on
 the whole tier, and the next chunk opens the prompt path as the read planned it.
+
+## What a model keeps behind the hooks
+
+The scheduler is one for every model; a model states only what its kernels and memory allow, through the hooks below.
+These are the limits a model states today, and why:
+
+| Model | What it states | Why |
+| --- | --- | --- |
+| DeepSeek-V4.1-Flash | prompt chunks between windows (`prefill_beside_rows` past its grid) | the prompt path takes the expert tier's copies, the CPU pool and the second cards' shares that the windows use; a chunk gives them back at its end |
+| DeepSeek-V4.1-Flash | windows of 8 rows, 8 slots (`batch_rows`, `max_slots`) | a decode window's attention, compressor and expert lookups are sized for 8 rows (`kMaxT`, `kLookupK`) |
+| Gemma 4 26B A4B, experts off the card | windows of 16 rows, prompt chunks between windows | the host hand-off of a window's expert pairs holds 16 rows (`kMoePairs`); a chunk's staging shrinks the tier (`PromptPath::begin`) |
+| Qwen3.8-27B with a peer | reads alone (`prefill_window_rows` 0) | the prompt split reads a whole prompt as a pipeline over both cards (two chunks in flight); a grid chunk a call leaves the second card idle |
+| Qwen3.8-27B layer split | no pool: `--max-running N` slots, each with the whole context | each card's sessions hold their own layers' cells; the pool is one card's |
+| Inkling 2 Mini on two cards | reads alone | under a peer a chunk's rows cross to the second card beside the windows' own; the split reads its chunks as a pipeline |
+
+`--diag-batch-check`'s mixed-step check (a read beside a round) runs only for a model that reads beside windows. A lone slot
+takes the solo loop's lookup rules (a long match taking the window, no drafter pass behind a reliable match) for every model:
+`batch_round.cpp`'s `lone_round`.
 
 ## Row classes
 

@@ -63,7 +63,7 @@ Shares are normalized to sum to 1 and stay fixed for the run. What a share divid
 | peer, the main card's hot share | only with `gpu-share`: Flash-Next interleaves the hottest experts between the main card and a peer by share | off: the main card keeps the hottest |
 
 A part that still does not fit its card is refused with the numbers (what it needs, what is free); lower that card's `gpu-share`,
-`max-context` or `parallel`. A split cut that already fits is left as the share of every byte. Without `gpu-share`, one that does
+`max-context`, `max-running` or `parallel`. A split cut that already fits is left as the share of every byte. Without `gpu-share`, one that does
 not fit moves layers onto a card with room before the refusal. A peer that would hold nothing (the main card holds every expert,
 or its room is gone) is refused too, with `use gpu 0`.
 

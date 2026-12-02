@@ -63,7 +63,7 @@ and prose least.
 
 ## Parallel slots
 
-`--parallel N` (1 to 8) serves N requests at once ([running](../running.md#concurrent-requests---parallel-n)).
+`--parallel N` (1 to 8) serves N requests at once ([running](../running.md#concurrent-requests)).
 
 ## Images and video
 
