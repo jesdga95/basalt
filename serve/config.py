@@ -21,7 +21,7 @@ CONFIG_PATHS = ("model", "tokenizer", "image-dir")       # relative to the confi
 # a model entry's own, and what it may also inherit from the top-level "engine"; other server options are the server's
 ENTRY_OPTIONS = frozenset({"model", "alias"})
 MODEL_OPTIONS = frozenset({
-    "gpu", "gpu-mode", "gpu-share", "vision", "parallel", "kv-pool", "idle-sleep", "idle-unload", "min-free-vram-mib", "fit-max-tokens",
+    "gpu", "gpu-mode", "gpu-share", "vision", "parallel", "max-running", "kv-pool", "idle-sleep", "idle-unload", "min-free-vram-mib", "fit-max-tokens",
     "grammar", "reasoning-effort", "reasoning-budget-tokens", "thinking-loop-tokens", "answer-room", "temperature", "top-p", "top-k", "min-p",
     "presence-penalty", "frequency-penalty", "repetition-penalty", "penalty-last-n", "seed", "video-max-tokens"})
 GRAMMAR_DEFAULT = True                      # the `grammar` option when neither the file nor the command line sets it
@@ -286,6 +286,10 @@ def parse_settings(ap: argparse.ArgumentParser, cli: list[str], server_argv=(), 
     for act in ap._actions:                                # a repeatable command-line option replaces the file's
         if isinstance(act, argparse._AppendAction) and getattr(a_cli, act.dest) != act.default:
             setattr(a, act.dest, getattr(a_cli, act.dest))
+    if a.max_running:   # the soft cap of a model that runs many requests at once (its slots are state slots)
+        if a.parallel or any(f in file_words + cli_words for f in ("--batch", "--slots")):
+            raise ValueError("max-running and parallel (or engine --batch) both set: use max-running")
+        (cli_words if a_cli.max_running else file_words).extend(["--batch", str(a.max_running)])
     if a.parallel and a.parallel > 1:
         for flag in ("--batch", "--slots"):
             if flag in file_words or flag in cli_words:
@@ -607,6 +611,10 @@ def build_parser() -> argparse.ArgumentParser:
                          "their turn. Every slot can reach the whole --max-context: a model with a KV pool backs the "
                          "slots' cells from it as their conversations grow (the start log states its size), any other, "
                          "or any with --no-kv-pool, gives each slot the whole context's cache")
+    ap.add_argument("--max-running", type=parallel_count, metavar="N",
+                    help="for a model whose slots are state slots over one KV pool (Qwen3.6-35B-A3B on one card): the most "
+                         f"requests that run at once, 1..{PARALLEL_MAX} (default: the model's, as many as fit); the rest queue "
+                         "and are admitted as the KV pool has room. No --parallel is needed for such a model")
     ap.add_argument("--kv-pool", action=argparse.BooleanOptionalAction, default=True,
                     help="back every slot's KV cells from one pool as its conversation grows (on by default, for a model "
                          "that has one); --no-kv-pool gives each slot its own KV for the whole --max-context, fixed at "

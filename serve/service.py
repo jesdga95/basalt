@@ -943,6 +943,8 @@ class Service:
                      for st in waiting + sorted(self.waiting.values(), key=lambda w: w["started"])]
             last = {k: dict(v) for k, v in self.slot_last.items()}
         reading = [i for i, (st, _) in by_slot.items() if st.get("first_token") is None]
+        pre = str((getattr(self.engine, "info", {}) or {}).get("preempted_slots") or "")
+        preempted = {int(x) for x in pre.split(",") if x.strip().isdigit()}
         progress = getattr(self.engine, "progress", None)
         console = getattr(self.engine, "console", None)
         with self.status_lock:      # each slot's last request's start, for an idle slot's console figures
@@ -986,6 +988,8 @@ class Service:
                            # a running request's own drafts (the engine's XSLOT counts), none before its first window
                            drafts_offered=row.get("drafts_offered") if console is None or "drafts_offered" in cons else None,
                            drafts_accepted=row.get("drafts_accepted") if console is None or "drafts_accepted" in cons else None)
+            if i in preempted:                          # its cells wait in RAM for the KV pool's room
+                row["state"] = "preempted"
             rows.append(row)
         return rows, queue
 
@@ -1087,6 +1091,15 @@ class Service:
             if rate <= BEST_MAX_READ_TOK_S and rate > self.best.get("prefill", {}).get("tok_s", 0):
                 self.best["prefill"] = {"tok_s": rate, "id": r["id"], "time": r["time"], "read_tokens": read}
 
+    def scheduler(self) -> dict:
+        """The requests that run, wait for admission and sit preempted (their cells in RAM until the KV pool has room)."""
+        info = getattr(self.engine, "info", {}) or {}
+        base = self.slot_stats()
+        queued = int(base.get("queue_depth") or 0)
+        preempted = int(info.get("preempted") or 0)
+        return {"running": max(0, int(base.get("active") or 0) - preempted), "queued": queued, "preempted": preempted,
+                "preemptions": int(info.get("preemptions") or 0)}
+
     def v1_status(self) -> dict:
         """GET /v1/status: model, context, APIs, activity and last timings, for clients that poll status."""
         with self.status_lock:
@@ -1116,7 +1129,8 @@ class Service:
             "context": {"native": ctx, "max_positions": ctx,
                         "elastic_kv_ceiling": (getattr(self.engine, "info", {}) or {}).get("elastic_kv_ceiling")},
             "concurrency": {"serving": max(1, int(getattr(self.engine, "batch", 0) or 0)),
-                            "requested": max(1, int(getattr(self.engine, "batch", 0) or 0))},
+                            "requested": max(1, int(getattr(self.engine, "batch", 0) or 0)),
+                            **self.scheduler()},
             "dialects": ["/v1/chat/completions", "/v1/messages", "/v1/responses"],
             "vision": {"enabled": images, "available": images, "error": None},
             "activity": {"requests": self.requests_done + int(busy), "in_flight": int(busy) + int(s.get("queued") or 0),

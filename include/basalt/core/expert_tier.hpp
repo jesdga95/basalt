@@ -221,6 +221,9 @@ public:
     /// Main card bytes the tier, the caches and the prompt path leave free: --vram-reserve-mib, or `mib` once set
     /// (`mib` < 0: back to the start's). The arena is not resized here.
     void set_free_floor(int64_t mib);
+    /// The bytes beyond `free_bytes` (the card's free memory) that the slots a shrink, a lend or a cache's grow closed
+    /// need to open again (reclaim, then grow) above the floor; 0 when every planned slot is open.
+    uint64_t closed_wanted(uint64_t free_bytes) const;
     uint64_t free_floor() const { return free_floor_; }
 
     /// Called before each token or window. The copies queued during the previous one (promotions, second card exchanges)
@@ -520,7 +523,8 @@ private:
     std::vector<prefill::ShareRates> rates_;    ///< [layer]
     std::vector<kernels::cpu::NativeFmt> fmt_;   ///< [layer]
     std::shared_ptr<kernels::cpu::ExpertPool> pool_;   // the tier's own, or ExpertTierSpec::shared_pool with a layer split
-    uint8_t* act_ = nullptr;                ///< the quantized activation the CPU jobs share
+    uint8_t* act_ = nullptr;                ///< the quantized activation the CPU jobs share, kMaxWindow rows of act_stride_
+    size_t act_stride_ = 0;                 ///< bytes per token's activation (native_act_stride)
     kernels::cpu::ExpertJobMulti cpu_jobs_[kMaxK];   ///< the CPU share started and not yet joined
     bool cpu_batch_active_ = false;         ///< true iff this tier's start_cpu* holds pool_'s batch gate
 

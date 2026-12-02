@@ -5,6 +5,18 @@
 
 namespace basalt::program::serve {
 
+Runtime::~Runtime() {
+    stop_split_pipeline();
+    reader_stop_.store(true);
+    if (reader_.joinable()) reader_.join();
+    // a save still in flight lands before the chains it writes into are freed (members go in reverse order: `bs`
+    // before the deferrals); solo_out is nulled, its request is gone; skipped when the GPU never confirmed its work
+    if (!basalt::core::gpu_left_running().load()) {
+        solo_out = nullptr;
+        ckd_finish();
+    }
+}
+
 void Runtime::start_guard() {
     basalt::platform::stop_memory_watchdog();
     guard_floor = basalt::platform::ram_reserve();
@@ -114,8 +126,10 @@ bool Runtime::capture_check(basalt::model::ModelSession& s, int64_t to, ConvChec
     c.ids.assign(ids, ids + to);
     c.imgs = std::move(imgs);
     basalt::core::RunningState rs;
+    state_refused = false;
     if (const basalt::model::Result r = s.running_state(to, true, rs); !r.ok()) {
         err = r.message;
+        state_refused = true;
         return false;
     }
     c.state_a.resize(rs.bytes());
@@ -182,12 +196,26 @@ bool Runtime::capture_check(basalt::model::ModelSession& s, int64_t to, ConvChec
     return true;
 }
 
+void Runtime::note_state_refused(const char* what, const std::string& why) {
+    static std::vector<std::string> said;
+    const std::string key = std::string(what) + ": " + why;
+    for (const std::string& k : said)
+        if (k == key) return;
+    said.push_back(key);
+    basalt::log::warn("basalt serve", "%s skipped: %s (the conversation is read again when it returns)", what, why.c_str());
+}
+
 bool Runtime::slot_turn_checkpoint(int b) {
     BSlot& sl = bs[(size_t) b];
     if (o.prompt_cache <= 0) return true;
     ckd_finish();   // the save before this one lands first
     ConvCheckpoint c;
-    if (!capture_check(slot_session(b), sl.p, ConvCheckpoint::kTurnEnd, sl.ids.data(), sl.imgs, c)) return false;
+    if (!capture_check(slot_session(b), sl.p, ConvCheckpoint::kTurnEnd, sl.ids.data(), sl.imgs, c)) {
+        if (!state_refused) return false;
+        note_state_refused("a turn checkpoint", err);
+        err.clear();
+        return true;
+    }
     c.used = ++check_clock;
     // the slot's shortest checkpoint stays (a system prompt other requests may share); its longest gives way to this one
     if (sl.checks.size() > 1) {
@@ -279,6 +307,8 @@ int Runtime::shutdown() {
         std::fflush(stdout);
         std::_Exit(1);
     }
+    (void) drain_split_pipeline();
+    stop_split_pipeline();
     // the conversations this process holds go to the disk tier before it ends
     if (disk.enabled()) {
         const auto t0 = Clock::now();

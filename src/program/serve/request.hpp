@@ -85,6 +85,7 @@ protected:
     bool from_live{};
     int slot_source{};
     int64_t slot_tokens{};
+    bool resumed_partial{};
     bool resumed_from0{};
     int64_t resumed_chunk{};
     const ConvCheckpoint* slot_ck{};

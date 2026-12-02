@@ -4,6 +4,7 @@
 // balance leaves the larger slots (cards(), card_of()).
 #pragma once
 
+#include "basalt/core/pooled_kv.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/batch_driver.hpp"
@@ -104,6 +105,9 @@ public:
         float* h_rows = nullptr;
     };
     SharedTier& shared_tier(int card = 0) const { return shared_tier_[(size_t) card]; }
+    /// Card `card`'s KV pool: the compressed caches of every session whose layers stand on it, sized at the start from what
+    /// the weights and the sessions leave (the expert tier gives its copies way to the caches as before).
+    core::SharedKvPool& kv_pool(int card) const { return kv_pool_[(size_t) card]; }
     /// What the sessions' batch windows share (model/batch_driver.hpp).
     model::BatchShared& batch_shared() const { return batch_; }
     /// The drafter the sessions share, while one holds it.
@@ -186,6 +190,7 @@ private:
     mutable std::shared_ptr<kernels::cpu::ExpertPool> split_pool_;   // gpu-mode split: one CPU pool both cards' tiers join
     mutable std::weak_ptr<DsparkDrafter> shared_drafter_;
     mutable model::BatchShared batch_;
+    mutable std::array<core::SharedKvPool, 2> kv_pool_;
     mutable VisionBlas vision_blas_;
     int64_t ctx_ = 0;
     static int64_t ctxp_default();

@@ -28,6 +28,11 @@ struct RowPtrs {
 void weighted_sum_block(const RowPtrs& rows, const float* w, int n_tokens, int K, int n, float* out,
                         cudaStream_t stream);
 
+/// The same sum over a prompt chunk's rows in one block: token t's k-th pick is row map[t * K + k] of `rows` (n floats
+/// apart), and a pick whose map is negative adds nothing. Every operand is device memory.
+void weighted_sum_map(const float* rows, const int32_t* map, const float* w, int n_tokens, int K, int n, float* out,
+                      cudaStream_t stream);
+
 /// The grouped experts of one block, in the shape kernels::native_expert_grouped reads: group g's blob sits at the
 /// device address ptr[g] and covers the entries [start[g], start[g + 1]); entry e reads token tok[e]'s q8_1 activation
 /// and writes row dst[e] of the kernel's output. The counts are read on the device.

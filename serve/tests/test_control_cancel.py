@@ -1,13 +1,16 @@
 """A Stop that arrives while the engine reads the prompt is sent at once, not after the first token."""
+import io
 import os
 import queue
 import sys
 import threading
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
-from serve.engine.process import ProcessEngine  # noqa: E402
+from serve.engine.errors import EngineSilent  # noqa: E402
+from serve.engine.process import ProcessEngine, time  # noqa: E402
 
 
 class ControlCancelTest(unittest.TestCase):
@@ -43,6 +46,65 @@ class ControlCancelTest(unittest.TestCase):
         for _ in eng._control(threading.Event(), lambda t: None):
             pass
         self.assertEqual(eng.sent, [])
+
+    def test_drain_timeout_measures_silence_between_replies(self):
+        eng = self._engine([])
+        eng.proc = mock.Mock()
+        eng.proc.poll.return_value = None
+        eng.slot_cv = threading.Condition()
+        eng.silence_s = 1.5
+        eng.gen = 1
+        now = 0.0
+        replies = iter(["PP 256 512 1 256.0", "PL 256 512", "BWAIT 0"])
+
+        def get(timeout):
+            nonlocal now
+            now += timeout
+            try:
+                return next(replies)
+            except StopIteration:
+                raise queue.Empty from None
+
+        eng.lines.get = get
+        with mock.patch.object(time, "monotonic", lambda: now):
+            self.assertEqual(eng._drain_control(("BADM", "BWAIT"), born=1), "BWAIT 0")
+            self.assertGreater(now, eng.silence_s)
+            eng.proc.kill.assert_not_called()
+            with self.assertRaises(EngineSilent):
+                eng._drain_control("PMATCH", born=1)
+        eng.proc.kill.assert_called_once()
+
+    def test_batch_control_retires_the_silent_child(self):
+        eng = self._engine([])
+        eng.proc = mock.Mock()
+        eng.proc.poll.return_value = None
+        eng.slot_cv = threading.Condition()
+        eng.silence_s = 0.01
+        eng._ctl_mode = "batch"
+        with self.assertRaises(EngineSilent):
+            list(eng._control(threading.Event(), lambda t: None))
+        eng.proc.kill.assert_called_once()
+        self.assertTrue(eng.ended)
+
+    def test_held_prompt_and_slot_cleanup_retire_a_silent_child(self):
+        for phase in ("prompt", "slot"):
+            with self.subTest(phase=phase):
+                eng = ProcessEngine("unused", [], lazy=True)
+                eng.proc = mock.Mock(stdin=io.StringIO())
+                eng.proc.poll.return_value = None
+                eng.ended, eng.gen, eng.silence_s = False, 1, 0.01
+                eng.prompt_lock, eng.wlock = threading.Lock(), threading.Lock()
+                if phase == "prompt":
+                    eng.prompt_q = queue.Queue()
+                    with self.assertRaises(EngineSilent):
+                        eng._hold_prompt([1], None)
+                    self.assertFalse(eng.prompt_lock.locked())
+                else:
+                    eng.slot_q, eng.slot_busy = [queue.Queue()], [True]
+                    eng.slot_held, eng.slot_epoch = [0], [0]
+                    self.assertIsNone(eng._release_slot_when_done(0, cancel=threading.Event()))
+                    self.assertEqual(eng.slot_busy, [False])
+                eng.proc.kill.assert_called_once()
 
 
 if __name__ == "__main__":

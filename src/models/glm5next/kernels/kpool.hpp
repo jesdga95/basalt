@@ -27,4 +27,11 @@ constexpr int kPoolMax = 8;
 void kpool_compress(const float* key, const float* gate, const float* ape, float* out, int n_pools, int kpool,
                     int head_dim, cudaStream_t stream);
 
+/// A window's pool bookkeeping for tokens pos .. pos+T-1: every pool the window completes (a position p with
+/// (p + 1) % kpool == 0) gathered into stage_k / stage_g [n_new][kpool][head_dim] - its rows before the window from the
+/// pending slots, the rest from the window's `key` / `gate` [T][head_dim] - and then each pending slot s < kpool - 1
+/// set to the window's last token in it. `pend` holds the keys' kpool - 1 slots and the gates' `pend_rows` rows on.
+void kpool_stage(const float* key, const float* gate, float* pend, size_t pend_rows, float* stage_k, float* stage_g,
+                 long long pos, int T, int kpool, int head_dim, cudaStream_t stream);
+
 }  // namespace basalt::models::glm5next
