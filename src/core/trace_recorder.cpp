@@ -121,9 +121,9 @@ bool Recorder::start(double window_s, const std::string& dir, std::string& err) 
     window_s_ = window_s;
     // --trace-ring's range is (0, 60] (arguments.cpp): clamped before the size_t cast, a value past the range can
     // never wrap the history size into something
-    const double sized = std::min(window_s, 60.0);
-    const size_t cap = std::min<std::size_t>(std::max<std::size_t>((size_t) (sized * 8192.0), 65536),
-                                             2u * 1024u * 1024u);
+    const double sized = (std::min)(window_s, 60.0);
+    const size_t cap = (std::min<std::size_t>)((std::max<std::size_t>)((size_t) (sized * 8192.0), 65536),
+                                               2u * 1024u * 1024u);
     hist_.assign(cap, Event{});
     hist_cap_ = cap;
     hist_pos_ = 0;
