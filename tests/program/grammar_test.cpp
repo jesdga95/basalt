@@ -285,15 +285,26 @@ static void test_mask_view_and_wide_uniform() {
     toks.push_back("");
     Vocab voc(toks, {eos});
 
+    auto unpack_bits = [&](const uint32_t* bits, size_t n_vocab) {
+        std::vector<uint8_t> out(n_vocab);
+        for (size_t i = 0; i < n_vocab; ++i) out[i] = (uint8_t) ((bits[i >> 5] >> (i & 31u)) & 1u);
+        if ((n_vocab & 31u) != 0u) {
+            const uint32_t tail_mask = (1u << (n_vocab & 31u)) - 1u;
+            CHECK((bits[n_vocab >> 5] & ~tail_mask) == 0u);
+        }
+        return out;
+    };
+
     auto check_view = [&](const GrammarState& s, bool check_allows, const char* label) {
-        std::vector<uint8_t> m_nocache, m_cache, scratch1, scratch2;
+        std::vector<uint8_t> m_nocache, m_cache;
+        std::vector<uint32_t> scratch1, scratch2;
         s.fill_mask(voc, m_nocache, false);
         s.fill_mask(voc, m_cache, true);
-        const uint8_t* v_hit = s.fill_mask_view(voc, scratch1, true);
-        const uint8_t* v_nc = s.fill_mask_view(voc, scratch2, false);
+        const uint32_t* v_hit = s.fill_bitmask_view(voc, scratch1, true);
+        const uint32_t* v_nc = s.fill_bitmask_view(voc, scratch2, false);
         CHECK(m_cache == m_nocache);
-        CHECK(std::vector<uint8_t>(v_hit, v_hit + voc.size()) == m_nocache);
-        CHECK(std::vector<uint8_t>(v_nc, v_nc + voc.size()) == m_nocache);
+        CHECK(unpack_bits(v_hit, voc.size()) == m_nocache);
+        CHECK(unpack_bits(v_nc, voc.size()) == m_nocache);
         if (!check_allows) return;
         int bad = 0;
         for (size_t t = 0; t < voc.size(); ++t) {
@@ -320,7 +331,7 @@ static void test_mask_view_and_wide_uniform() {
         check_view(s, true, "wide_uniform json");
     }
 
-    // wide_uniform == false grammars: fill_mask_view matches fill_mask identically
+    // wide_uniform == false grammars: fill_bitmask_view matches fill_mask identically
     auto g_not_e = parse("root ::= [^\\u00e9]+");
     auto g_non_ascii = parse("root ::= [\\u0080-\\u08ff\\U00010000-\\U00010fff]+");
     CHECK(g_not_e && !g_not_e->wide_uniform());
@@ -341,12 +352,13 @@ static void test_mask_view_and_wide_uniform() {
     CHECK(g_chain);
     GrammarState st(g_chain);
     for (int step = 0; step < 40; ++step) {
-        std::vector<uint8_t> sc1, sc2, nc;
-        const uint8_t* p1 = st.fill_mask_view(voc, sc1, true);
-        const uint8_t* p2 = st.fill_mask_view(voc, sc2, true);
+        std::vector<uint32_t> sc1, sc2;
+        std::vector<uint8_t> nc;
+        const uint32_t* p1 = st.fill_bitmask_view(voc, sc1, true);
+        const uint32_t* p2 = st.fill_bitmask_view(voc, sc2, true);
         CHECK(p1 == p2 && sc2.empty());   // second call hit cache without touching sc2
         st.fill_mask(voc, nc, false);
-        CHECK(std::vector<uint8_t>(p2, p2 + voc.size()) == nc);
+        CHECK(unpack_bits(p2, voc.size()) == nc);
         CHECK(st.accept("a"));
     }
 }

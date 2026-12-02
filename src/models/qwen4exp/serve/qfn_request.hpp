@@ -59,8 +59,8 @@ public:
     }
     void relax_note_forced(int a);
     int accept_drafts(int T);
-    bool resample_row(int row, int64_t pos, const std::vector<float>& bias, int32_t& tok, std::string& e) {
-        return cv->resample_row(row, pos, bias, tok, e);
+    bool resample_row(int row, int64_t pos, const uint32_t* allow_mask, size_t n_words, int32_t& tok, std::string& e) {
+        return cv->resample_row(row, pos, allow_mask, n_words, tok, e);
     }
     bool copy_logits(int row, float* out) { return cv->copy_logits(row, out); }
     bool row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) {
