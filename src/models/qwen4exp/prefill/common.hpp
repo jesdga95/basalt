@@ -48,7 +48,7 @@ inline int ring_slots(size_t T) {
     const bool deep = (int64_t) T >= kDeepRingTokens && !fused_ring();
     return std::min(g_ring_depth, deep ? kPrefillRingDeep : kPrefillRing);
 }
-constexpr int DQ = 2;              // dequantized-expert ring (FP16 gate/up + down)
+constexpr int DQ = 4;              // dequantized-expert ring (FP16 gate/up + down)
 inline double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
 
 void up_mix(Gemm& gm, const uint16_t* w_up, const uint16_t* lo16, float* gated, const float* R, const float* rs,
