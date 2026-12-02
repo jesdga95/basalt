@@ -4,6 +4,7 @@
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/dense/model.hpp"
 #include "basalt/kernels/window_gemm.hpp"
+#include "basalt/kernels/kv_select.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 
@@ -271,6 +272,9 @@ struct SessionState {
     // (device-mapped); {} without.  kc/vc/kq then hold only the first kv_resident cells
     std::vector<kernels::KvFar> far_kv;
     void* far_host = nullptr;
+    // per attention layer, with K/V streaming and kv_select_config().blocks: its blocks' boxes and the session's selection
+    // scratch (shared by the layers); empty without
+    std::vector<kernels::KvSelect> sel;
     // the row of the window scratch's GDN rows (WindowScratch::rec_qkv ...) where the last window put its rows, until its commit
     int rec_row = 0;
     int32_t* n_keep = nullptr;                   // device

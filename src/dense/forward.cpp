@@ -288,8 +288,24 @@ kernels::KvInt8 mtp_cells(const SessionState& st) {
     return q;
 }
 
+// A streamed cache read sparsely (kv_select.hpp): the layer's block cache brought up to date, then the window's cells in
+// the boxes (from the copy on the card); the attention reads the cache's rows from `at` on, at the window's place there
+// (sel.pos_eff).  It is launched plainly: its early reads of the cells before the window would race the copy otherwise.
+struct SparseRead {
+    kernels::KvFar far;
+    const int32_t* pos = nullptr;
+    int64_t cells = 0;
+};
+SparseRead sparse_read(Model& m, const kernels::KvSelect& sel, const kernels::KvFar& far_kv, const float* q, int T,
+                       const int32_t* pos_dev, cudaStream_t s) {
+    const Geometry& g = m.g;
+    kernels::kv_select_gather(q, T, g.n_head, g.n_kv, far_kv, sel, pos_dev, s);
+    kernels::kv_index_update(far_kv, sel, g.n_kv, 0, T, pos_dev, T / sel.block + 2, s);
+    return {sel.compact, sel.pos_eff, far_kv.at + sel.compact_rows};
+}
+
 void win_attn(Model& m, const Layer& L, uint16_t* kc, uint16_t* vc, int T, int64_t pos, cudaStream_t s,
-              kernels::KvInt8 q8 = {}, kernels::KvFar far_kv = {}) {
+              kernels::KvInt8 q8 = {}, kernels::KvFar far_kv = {}, const kernels::KvSelect* sel = nullptr) {
     const Geometry& g = m.g;
     WindowScratch& b = m.ws;
     const int H = g.n_embd;
@@ -302,8 +318,15 @@ void win_attn(Model& m, const Layer& L, uint16_t* kc, uint16_t* vc, int T, int64
     // The MTP drafter's own cache is fp16 and takes no part in this.
     const bool k5 = q8.k8v5;
     const bool gated = on_wg(L.o.type) && !k5;
-    kernels::gqa_decode_attn(b.qo, kc, vc, g.n_head, g.n_kv, pos, T, b.attn, m.o.max_context, gated ? nullptr : b.ao, s, b.pos0, q8,
-                             gated ? b.qfull : nullptr, gated ? (uint16_t*) b.xq : nullptr, far_kv);
+    if (sel && sel->on()) {
+        const SparseRead r = sparse_read(m, *sel, far_kv, b.qo, T, b.pos0, s);
+        kernels::PdlScope plain(false);
+        kernels::gqa_decode_attn(b.qo, kc, vc, g.n_head, g.n_kv, 0, T, b.attn, r.cells, gated ? nullptr : b.ao, s, r.pos, q8,
+                                 gated ? b.qfull : nullptr, gated ? (uint16_t*) b.xq : nullptr, r.far);
+    } else {
+        kernels::gqa_decode_attn(b.qo, kc, vc, g.n_head, g.n_kv, pos, T, b.attn, m.o.max_context, gated ? nullptr : b.ao, s, b.pos0,
+                                 q8, gated ? b.qfull : nullptr, gated ? (uint16_t*) b.xq : nullptr, far_kv);
+    }
     if (k5) kernels::kv8_rotate_rows(b.ao, (int64_t) T * g.n_head, s);
     win_attn_out(m, L, T, s, k5);
 }
@@ -822,7 +845,8 @@ void window_body(Model& m, SessionState& st, int T, int64_t pos) {
             win_gdn(m, st, L, m.gdn_index[(size_t) il], T, s);
         } else {
             const int ai = m.attn_index[(size_t) il];
-            win_attn(m, L, st.kc[(size_t) ai], st.vc[(size_t) ai], T, pos, s, st.kq[(size_t) ai], st.far_kv[(size_t) ai]);
+            win_attn(m, L, st.kc[(size_t) ai], st.vc[(size_t) ai], T, pos, s, st.kq[(size_t) ai], st.far_kv[(size_t) ai],
+                     st.sel.empty() ? nullptr : &st.sel[(size_t) ai]);
         }
         win_ffn(m, L, T, s);
     }, s);
@@ -935,6 +959,7 @@ void batch_attn(Model& m, const Layer& L, int ai, const BatchSeg* segs, int S, i
     prod_group(m, all_wg ? nullptr : b.xn, xq, L.q.type, {{&L.q, b.qfull}, {&L.k, b.k}, {&L.v, b.v}}, rows, s);
     // every segment's queries and cache cells in one launch, then every segment's attention in one launch
     int row = 0;
+    int64_t sparse_cells = 0;
     kernels::GqaSeg as[kBatch];
     kernels::PrepSegs ps;
     ps.n = S;
@@ -959,10 +984,23 @@ void batch_attn(Model& m, const Layer& L, int ai, const BatchSeg* segs, int S, i
         row += T;
     }
     kernels::attn_qk_prepare_segs(b.qfull, b.k, b.v, L.q_norm, L.k_norm, g.eps, g.rope, b.pos, g.n_head, g.n_kv, b.qo, ps, s);
+    if (ai >= 0 && !segs[0].st->sel.empty()) {   // sparse reads: every segment's compact rows (the sessions share one plan)
+        const int AQ = g.n_head * g.head_dim;
+        for (int k = 0, r0 = 0; k < S; r0 += segs[k].T, ++k) {
+            SessionState& st = *segs[k].st;
+            const SparseRead r = sparse_read(m, st.sel[(size_t) ai], st.far_kv[(size_t) ai], b.qo + (size_t) r0 * AQ, segs[k].T,
+                                             batch_pos0(m) + k, s);
+            as[k].far_kv = r.far;
+            as[k].pos0 = 0;
+            as[k].pos_dev = r.pos;
+            sparse_cells = r.cells;
+        }
+    }
     const bool k5 = ai >= 0 && m.o.kv_k8v5;   // the MTP drafter's own cache is fp16
     const bool gated = on_wg(L.o.type) && !k5;
-    kernels::gqa_decode_attn_segs(b.qo, g.n_head, g.n_kv, as, S, b.attn, m.o.max_context, gated ? nullptr : b.ao, s,
-                                  gated ? b.qfull : nullptr, gated ? (uint16_t*) b.xq : nullptr);
+    kernels::PdlScope plain(sparse_cells == 0 && kernels::pdl_state().on);
+    kernels::gqa_decode_attn_segs(b.qo, g.n_head, g.n_kv, as, S, b.attn, sparse_cells ? sparse_cells : m.o.max_context,
+                                  gated ? nullptr : b.ao, s, gated ? b.qfull : nullptr, gated ? (uint16_t*) b.xq : nullptr);
     if (k5) kernels::kv8_rotate_rows(b.ao, (int64_t) rows * g.n_head, s);
     win_attn_out(m, L, rows, s, k5);
 }
@@ -1158,6 +1196,11 @@ void chunk_layers(Model& m, SessionState& st, int T, int64_t pos, int l0, int l1
         } else {
             const int ai = m.attn_index[(size_t) il];
             chunk_attn(m, L, st.kc[(size_t) ai], st.vc[(size_t) ai], T, pos, s, st.kq[(size_t) ai], unread, st.far_kv[(size_t) ai]);
+            if (!st.sel.empty()) {   // the chunk's far cells into their blocks' boxes; the block cache starts over
+                const kernels::KvSelect& sel = st.sel[(size_t) ai];
+                kernels::kv_index_update(st.far_kv[(size_t) ai], sel, g.n_kv, pos, T, nullptr, T / sel.block + 2, s);
+                kernels::kv_select_reset(sel, s);
+            }
             if (!unread) prefetch_from(il + 1);
         }
         if (unread) break;

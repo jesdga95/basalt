@@ -158,6 +158,62 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
         q8.cs = st.pooled.stride();   // (the fp16 caches' too)
         st.kq.push_back(q8);
     }
+    // sparse reads of the streamed cells: per layer the blocks' boxes and its block cache, per session the scratch the
+    // layers share
+    if (n_far > 0 && m.n_attn > 0 && kv_select_config().blocks > 0) {
+        const KvSelectConfig& c = kv_select_config();
+        kernels::KvSelect base;
+        base.block = c.block;
+        base.blocks = c.blocks;
+        base.local = c.local;
+        base.alpha = c.alpha;
+        base.max_blocks = kernels::kv_select_max_blocks(m.o.max_context, near_cells, c.block);
+        base.max_rows = kWindow;
+        base.list_cap = kernels::kv_select_list_cap(g.n_kv, c.blocks);
+        base.slots = kernels::kv_select_slots(g.n_kv, c.blocks, c.block, c.local);
+        base.compact_rows = kernels::kv_select_compact_rows(g.n_kv, c.blocks, c.block, c.local, kWindow);
+        if (near_cells + base.compact_rows > m.o.max_context) {
+            err = m.o.arch + ": --kv-select " + std::to_string(c.blocks) + " would hold more cells than the " +
+                  std::to_string((long long) (m.o.max_context - near_cells)) + " kept in RAM; lower it or leave it off";
+            return false;
+        }
+        base.score = st.arena.take<float>((size_t) base.max_blocks * g.n_kv * kWindow);
+        base.flag = st.arena.take<uint32_t>((size_t) base.max_blocks);
+        base.list = st.arena.take<int32_t>((size_t) base.slots);
+        base.work = st.arena.take<int32_t>(3 * (size_t) base.slots);
+        base.pos_eff = st.arena.take<int32_t>(4);
+        base.compact.at = near_cells;
+        const size_t rv = (size_t) base.compact_rows * g.n_kv * g.head_dim;
+        const size_t box = (size_t) base.max_blocks * g.n_kv * g.head_dim;
+        bool fit = base.pos_eff != nullptr;
+        for (int i = 0; i < m.n_attn && fit; ++i) {
+            kernels::KvSelect s = base;
+            s.kmin = st.arena.take<uint16_t>(box);
+            s.kmax = st.arena.take<uint16_t>(box);
+            s.slot_of = st.arena.take<int32_t>((size_t) base.max_blocks);
+            s.slot_block = st.arena.take<int32_t>((size_t) base.slots);
+            s.slot_stamp = st.arena.take<uint32_t>((size_t) base.slots);
+            s.state = st.arena.take<int32_t>(8);
+            if (m.o.kv_int8) {
+                s.compact.q8.k = st.arena.take<int8_t>(rv);
+                s.compact.q8.v = st.arena.take<int8_t>(rv);
+                s.compact.q8.ks = st.arena.take<uint16_t>(rv / 64);
+                s.compact.q8.vs = st.arena.take<uint16_t>(rv / 64);
+            } else {
+                s.compact.k = st.arena.take<uint16_t>(rv);
+                s.compact.v = st.arena.take<uint16_t>(rv);
+            }
+            fit = s.state && (m.o.kv_int8 ? (void*) s.compact.q8.vs : (void*) s.compact.v);
+            if (fit) {
+                st.sel.push_back(s);
+                kernels::kv_select_reset(s, st.stream);
+            }
+        }
+        if (!fit) {
+            err = m.o.arch + ": the K/V selection's buffers do not fit the session's arena";
+            return false;
+        }
+    }
     if (mtp) {
         st.mtp_kc = (uint16_t*) cache(kv_row * 2, (uint64_t) m.o.max_context);
         st.mtp_vc = (uint16_t*) cache(kv_row * 2, (uint64_t) m.o.max_context);
@@ -993,6 +1049,13 @@ public:
                      up(mtp ? st_.mtp_vc : ls.vc[j], f.v, split, k.v, rows, row_bytes(false));
             }
             if (!ok) return fail(m_.o.arch + ": a parked conversation has other caches");
+            if (!mtp && !ls.sel.empty() && positions > f.at) {   // the restored far cells' boxes
+                const kernels::KvSelect& sel = ls.sel[j];
+                const int64_t n = positions - f.at;
+                kernels::kv_index_update(f, sel, g_.n_kv, f.at, (int) n, nullptr, (int) (n / sel.block + 2), ls.stream);
+                kernels::kv_select_reset(sel, ls.stream);
+                if (cudaStreamSynchronize(ls.stream) != cudaSuccess) return fail(m_.o.arch + ": rebuilding the K/V selection failed");
+            }
         }
         pend_T_ = 0;
         return {};
