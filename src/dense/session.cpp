@@ -183,6 +183,7 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
         st.dconf = st.arena.take<float>(kWindow);
         st.dq_ids = st.arena.take<int32_t>((size_t) kWindow * kDraftQ);
         st.dq_p = st.arena.take<float>((size_t) kWindow * kDraftQ);
+        st.dtree = st.arena.take<kernels::DraftTree>(1);
         st.win_tok = st.arena.take<int32_t>(kWindow);
         if (!st.win_tok) {
             err = m.o.arch + ": the block drafter's buffers do not fit the session's arena";
@@ -218,6 +219,12 @@ void drop_graphs(SessionState& st) {
             e = nullptr;
         }
     for (auto& per_buffer : st.wg)
+        for (cudaGraphExec_t& e : per_buffer)
+            if (e) {
+                cudaGraphExecDestroy(e);
+                e = nullptr;
+            }
+    for (auto& per_buffer : st.tree_wg)
         for (cudaGraphExec_t& e : per_buffer)
             if (e) {
                 cudaGraphExecDestroy(e);
@@ -262,6 +269,7 @@ public:
     }
 
     int max_window() const override {
+        if (block_ && m_.w.dflash.sel_u_scale != nullptr && m_.o.spec >= 2) return kWindow;
         return block_ || drafter_ ? std::clamp(m_.o.spec, 1, kWindow) : 1;
     }
 
@@ -490,6 +498,23 @@ public:
 
     Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed&) override {
         if (block_) {
+            if (m_.w.dflash.sel_u_scale != nullptr && st_.dtree != nullptr) {
+                if (n_draft_ <= 0) {
+                    n = 0;
+                    has_tree_ = false;
+                    return {};
+                }
+                if (cudaMemcpyAsync(&h_dtree_, st_.dtree, sizeof(kernels::DraftTree), cudaMemcpyDeviceToHost, st_.stream) != cudaSuccess ||
+                    cudaStreamSynchronize(st_.stream) != cudaSuccess)
+                    return fail(m_.o.arch + ": the UBTree drafter failed");
+                n = std::min(h_dtree_.n_nodes - 1, max_n);
+                for (int i = 0; i < n; ++i) {
+                    ids[i] = h_dtree_.tokens[i + 1];
+                    conf[i] = 2.0f;
+                }
+                has_tree_ = (n > 0);
+                return {};
+            }
             n = std::min(n_draft_, max_n);
             if (n <= 0) {
                 n = 0;
@@ -527,19 +552,97 @@ public:
         if (Result b = kv_back(r.pos + r.n_tokens); !b.ok()) return b;
         if (Result s = settle(r.pos); !s.ok()) return s;
         const int T = r.n_tokens;
+        const bool use_tree = has_tree_ && r.tree_accepted != nullptr && T >= 2 && T <= h_dtree_.n_nodes && r.tokens[0] == h_dtree_.tokens[0];
+        has_tree_ = false;
         int32_t pos3[kWindow * 3];
-        for (int t = 0; t < T; ++t) pos3[t * 3] = pos3[t * 3 + 1] = pos3[t * 3 + 2] = (int32_t) (r.pos + t + st_.rope_delta);
+        for (int t = 0; t < T; ++t) {
+            const int32_t p = (int32_t) (r.pos + (use_tree ? h_dtree_.depth[t] : t) + st_.rope_delta);
+            pos3[t * 3] = pos3[t * 3 + 1] = pos3[t * 3 + 2] = p;
+        }
         std::string err;
-        if (!prepare_draw(r, err)) return fail(err);
+        model::DecodeRequest r_draw = r;
+        if (use_tree) r_draw.drawn_drafts = false;
+        if (!prepare_draw(r_draw, err)) return fail(err);
         if (drafter_) cudaMemcpyAsync(st_.win_tok, r.tokens, (size_t) T * sizeof(int32_t), cudaMemcpyHostToDevice, st_.stream);
-        if (!forward_window(m_, st_, r.tokens, T, r.pos, pos3, err)) return fail(err);
+        if (!forward_window(m_, st_, r.tokens, T, r.pos, pos3, err, use_tree ? st_.dtree : nullptr)) return fail(err);
         draw(T);
-        pend_pos_ = r.pos;
-        pend_T_ = T;
         if (r.logits) cudaMemcpyAsync(r.logits, st_.logits + (size_t) (T - 1) * g_.n_vocab, (size_t) g_.n_vocab * 4,
                                       cudaMemcpyDeviceToHost, st_.stream);
         cudaMemcpyAsync(h_picks_, st_.picks, (size_t) T * sizeof(int32_t), cudaMemcpyDeviceToHost, st_.stream);
         if (cudaStreamSynchronize(st_.stream) != cudaSuccess) return fail(m_.o.arch + ": " + cudaGetErrorString(cudaGetLastError()));
+        if (use_tree) {
+            int path[kWindow];
+            int32_t out_tok[kWindow];
+            int cur = 0, L = 0;
+            while (L < T) {
+                path[L] = cur;
+                const int32_t tok = h_picks_[cur];
+                out_tok[L] = tok;
+                ++L;
+                int child = -1;
+                for (int c = cur + 1; c < T; ++c) {
+                    if (h_dtree_.parent[c] == cur && h_dtree_.tokens[c] == tok) {
+                        child = c;
+                        break;
+                    }
+                }
+                if (child < 0) break;
+                cur = child;
+            }
+            // Compact accepted tree path slots (path[k] -> k) for k = 1..L-1 so settle() commits cleanly.
+            bool need_compact = false;
+            for (int k = 1; k < L; ++k) need_compact = need_compact || (path[k] != k);
+            if (need_compact) {
+                const cudaStream_t s = st_.stream;
+                const int H = g_.n_embd, C = g_.conv_channels(), HV = g_.gdn_v_heads;
+                WindowScratch& b = m_.ws;
+                kernels::TreePath tp{};
+                tp.len = L;
+                for (int k = 0; k < L; ++k) tp.idx[k] = path[k];
+                kernels::compact_tree_rec(st_.dacc, H, b.rec_h, b.rec_qkv, b.rec_gate, b.rec_beta, m_.n_gdn, kBatch, C, HV, tp, s);
+                const uint64_t kv_row = (uint64_t) g_.n_kv * g_.head_dim;
+                for (int k = 1; k < L; ++k) {
+                    if (path[k] == k) continue;
+                    const int src = path[k];
+                    for (int ai = 0; ai < m_.n_attn; ++ai) {
+                        const int64_t dst_c = r.pos + k, src_c = r.pos + src;
+                        if (m_.o.kv_quantized()) {
+                            const kernels::KvInt8& q8 = st_.kq[(size_t) ai];
+                            const size_t cs = q8.cs;
+                            if (q8.k8v5) {
+                                const size_t kb = kernels::kv8_key_bytes(kv_row), vb = kernels::kv8_value_bytes(kv_row);
+                                const size_t ks_st = cs ? cs : kb, vs_st = cs ? cs : vb;
+                                cudaMemcpyAsync(q8.k + (size_t) dst_c * ks_st, q8.k + (size_t) src_c * ks_st, kb, cudaMemcpyDeviceToDevice, s);
+                                cudaMemcpyAsync(q8.v + (size_t) dst_c * vs_st, q8.v + (size_t) src_c * vs_st, vb, cudaMemcpyDeviceToDevice, s);
+                            } else {
+                                const size_t cb = kernels::kv_code_bytes(kv_row, q8.fp4);
+                                const size_t sb = kernels::kv_scale_bytes(kv_row, q8.fp4);
+                                const size_t c_st = cs ? cs : cb, s_st = cs ? cs : sb;
+                                cudaMemcpyAsync((uint8_t*) q8.k + (size_t) dst_c * c_st, (uint8_t*) q8.k + (size_t) src_c * c_st, cb, cudaMemcpyDeviceToDevice, s);
+                                cudaMemcpyAsync((uint8_t*) q8.v + (size_t) dst_c * c_st, (uint8_t*) q8.v + (size_t) src_c * c_st, cb, cudaMemcpyDeviceToDevice, s);
+                                cudaMemcpyAsync((uint8_t*) q8.ks + (size_t) dst_c * s_st, (uint8_t*) q8.ks + (size_t) src_c * s_st, sb, cudaMemcpyDeviceToDevice, s);
+                                cudaMemcpyAsync((uint8_t*) q8.vs + (size_t) dst_c * s_st, (uint8_t*) q8.vs + (size_t) src_c * s_st, sb, cudaMemcpyDeviceToDevice, s);
+                            }
+                        } else {
+                            const size_t rb = (size_t) kv_row * 2;
+                            const size_t st_b = st_.pooled.stride() ? st_.pooled.stride() : rb;
+                            cudaMemcpyAsync((uint8_t*) st_.kc[(size_t) ai] + (size_t) dst_c * st_b,
+                                            (uint8_t*) st_.kc[(size_t) ai] + (size_t) src_c * st_b, rb, cudaMemcpyDeviceToDevice, s);
+                            cudaMemcpyAsync((uint8_t*) st_.vc[(size_t) ai] + (size_t) dst_c * st_b,
+                                            (uint8_t*) st_.vc[(size_t) ai] + (size_t) src_c * st_b, rb, cudaMemcpyDeviceToDevice, s);
+                        }
+                    }
+                }
+            }
+            pend_pos_ = r.pos;
+            pend_T_ = L;
+            *r.tree_accepted = L - 1;
+            if (r.row_tokens) std::copy(out_tok, out_tok + L, r.row_tokens);
+            if (r.next_token) *r.next_token = out_tok[L - 1];
+            return {};
+        }
+        pend_pos_ = r.pos;
+        pend_T_ = T;
         if (r.row_tokens) std::copy(h_picks_, h_picks_ + T, r.row_tokens);
         if (r.next_token) *r.next_token = h_picks_[T - 1];
         return {};
@@ -1281,6 +1384,8 @@ private:
     int32_t* h_picks_ = nullptr;
     bool drafter_ = false, block_ = false;
     int n_draft_ = 0;
+    kernels::DraftTree h_dtree_{};
+    bool has_tree_ = false;
     cudaEvent_t done_ = nullptr;   // a batched drafter pass, for the other sessions' streams
     bool commit_pending_ = false;  // the GDN commit runs on st_.side, not yet joined to st_.stream
     bool wide_ = false;            // the last settled window kept most of a block (block - 2 rows or more)

@@ -621,7 +621,8 @@ bool Model::ready_products(std::string& err) {
     if (o.drafter == Drafter::Block) {
         for (const Linear& l : w.dflash.fc) ls.push_back(&l);
         for (const BlockDrafter::Layer& D : w.dflash.layers)
-            for (const Linear* l : {&D.q, &D.k, &D.v, &D.o, &D.gate, &D.up, &D.down, &D.conv_a, &D.conv_f}) ls.push_back(l);
+            for (const Linear* l : {&D.q, &D.k, &D.v, &D.o, &D.gate, &D.up, &D.down, &D.conv_a, &D.conv_f})
+                if (l->w) ls.push_back(l);
     }
     for (const Layer* Lp : all)
         for (const Linear* l : {&Lp->qkv, &Lp->z, &Lp->out, &Lp->q, &Lp->k, &Lp->v, &Lp->o, &Lp->gate, &Lp->up, &Lp->down})

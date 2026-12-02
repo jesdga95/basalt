@@ -17,7 +17,7 @@
 
 namespace basalt::kernels {
 
-constexpr int kDecMaxT = 16;   // rows a GDN window kernel takes (a dense decode window's)
+constexpr int kDecMaxT = 32;   // rows a GDN window kernel takes (a dense decode window's)
 constexpr int kDecBatchRows = 256;   // rows a batched GDN call (gates, segmented recurrence) takes in all
 
 /// The activation on z in the closing gated RMS norm: y = rms_norm(o) * gamma * act(z).
@@ -59,6 +59,7 @@ struct DecRecArgs {
     unsigned long long* stamps = nullptr;   // bench: 10 per-phase timestamps per block
     bool early_trigger = true;   // let the next kernel launch once the constants are loaded
     GdnGate gate_act = GdnGate::Sigmoid;
+    const int32_t* tree_parent = nullptr;   // optional [n_tok] parent index per node (-1 for root) for tree verify
 };
 /// The block widths dec_gdn_rec is built for.
 bool dec_gdn_rec_supported(int n_embd);

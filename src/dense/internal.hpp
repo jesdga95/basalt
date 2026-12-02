@@ -23,7 +23,7 @@ class CudaEncoder;
 
 namespace basalt::dense {
 
-constexpr int kWindow = 16;       // rows one session's decode window holds
+constexpr int kWindow = 32;       // rows one session's decode window holds
 constexpr int kNarrow = 8;        // the narrower MMQ tile for windows of up to 8 rows
 constexpr int kDraftQ = 20;       // candidates a block drafter's position keeps at most (its selector's top_k)
 constexpr int64_t kDraftVocab = 131072;   // vocabulary rows the block drafter's head scores (a multiple of 128)
@@ -278,6 +278,7 @@ struct SessionState {
     int32_t* picks = nullptr;                    // device [kWindow]
     int64_t rope_delta = 0;                      // rope position - cell index for the next text token
     cudaGraphExec_t wg[2][kWindow + 1] = {};     // the decode window of T rows, captured once per T and state buffer
+    cudaGraphExec_t tree_wg[2][kWindow + 1] = {}; // same for UBTree tree-verify windows
     cudaGraphExec_t mtp_wg[kWindow] = {};        // the drafter chain's step k (one row), captured on its first run
     // the drafter (null without one): its KV, the last window's normed hidden rows, and the row waiting for the
     // token after it (cell tail_cell, -1 none)
@@ -296,6 +297,7 @@ struct SessionState {
     float* dconf = nullptr;
     int32_t* dq_ids = nullptr;
     float* dq_p = nullptr;
+    kernels::DraftTree* dtree = nullptr;   // UBTree draft proposal (node 0 = anchor, up to 16 nodes)
     // how the block drafter picks (temperature 0: its best candidates; above, drawn), set by the request's sampling
     float dtemp = 0.0f;
     uint64_t dseed = 0;
@@ -325,7 +327,7 @@ bool split_chunk(Model& m, SessionState& st, const int32_t* tokens, const float*
 /// Runs a decode window of T rows at cells pos..pos+T-1 (`pos3` [T][3] their rope positions); leaves the logits in
 /// st.logits and the GDN rows for the commit.
 bool forward_window(Model& m, SessionState& st, const int32_t* tokens, int T, int64_t pos, const int32_t* pos3,
-                    std::string& err);
+                    std::string& err, const kernels::DraftTree* tree = nullptr);
 /// One window of S sessions as one batch: segment k is segs[k].T rows (tokens and pos3 [row][3] packed in segment order, at
 /// most kBatch rows in all) at cells segs[k].pos.. of its session.  Each session is left as after its own forward_window
 /// (logits, the GDN rows for its commit, the drafter's rows); runs on the first session's stream.  stage_batch puts the rows'

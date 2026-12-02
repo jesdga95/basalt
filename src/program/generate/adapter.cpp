@@ -309,6 +309,8 @@ int adapter_generate(basalt::model::ModelSession* sess, const std::vector<int64_
         dr.sampling = &window_sp;
         window_sp.counter = (uint64_t) made;   // row 0 draws token number `made`, so a seed gives one text at any window
         (T > 1 ? dr.row_tokens : dr.next_token) = rows.data();
+        int tree_acc = -1;
+        if (T > 1) dr.tree_accepted = &tree_acc;
         if (g_diag_logits && T == 1) {
             diag_rows.resize((size_t) g_n_vocab);
             dr.logits = diag_rows.data();
@@ -322,7 +324,11 @@ int adapter_generate(basalt::model::ModelSession* sess, const std::vector<int64_
         ms_draft += std::chrono::duration<double, std::milli>(w1 - w0).count();
         ms_verify += std::chrono::duration<double, std::milli>(w2 - w1).count();
         int a = 0;
-        while (a < T - 1 && window[(size_t) a + 1] == rows[(size_t) a]) ++a;
+        if (tree_acc >= 0) {
+            a = tree_acc;
+        } else {
+            while (a < T - 1 && window[(size_t) a + 1] == rows[(size_t) a]) ++a;
+        }
         ++windows;
         offered += T - 1;
         accepted += a;

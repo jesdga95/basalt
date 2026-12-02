@@ -59,9 +59,9 @@ void gdn_gating_proj(const uint16_t* x, const uint16_t* w_ab, const float* dt, c
 struct RopeSpec {
     int rot = 0;
     float theta = 0.0f;
-    int8_t axis[64] = {};      // per rotated pair
+    int8_t axis[128] = {};     // per rotated pair (up to rot = 256)
     RopeScaling scaling;       // its freq_base is theta's
-    float inv_freq[64] = {};   // filled by attn_qk_prepare from theta, rot and scaling (the kernels read the table)
+    float inv_freq[128] = {};  // filled by attn_qk_prepare from theta, rot and scaling (the kernels read the table)
     float mscale = 1.0f;       // likewise: the magnitude correction
 };
 
@@ -130,6 +130,29 @@ struct CandidateDraw {
 /// score's softmax share at temperature 1, whichever is picked).
 void candidate_path(const float* lp_rows, int stride, int top, const float* h, const uint16_t* pred, const uint16_t* succ,
                     int rank, const int32_t* anchor, int n, int32_t* ids, float* conf, const CandidateDraw& draw,
-                    void* stream);
+                    void* stream, const float* u_scale = nullptr, const float* c_scale = nullptr);
+
+/// Compact UBTree proposal (up to 32 nodes, node 0 = anchor) built on the GPU from depth-conditioned bigram scores.
+struct DraftTree {
+    int32_t tokens[32];   // node 0 = anchor, nodes 1..n_nodes-1 = drafted tree tokens
+    int32_t parent[32];   // parent[0] = -1, parent[i] in [0, i-1]
+    int32_t depth[32];    // depth[0] = 0, depth[i] = depth[parent[i]] + 1
+    uint32_t mask[32];    // bit j set iff j is an ancestor of i (including i)
+    int32_t n_nodes;      // total nodes in [1, 32]
+};
+
+/// Build a best-first `n_nodes`-node UBTree (<= 32) from `max_depth` candidate rows (top <= 20) and depth scales.
+void candidate_tree(const float* lp_rows, int stride, int top, const float* h, const uint16_t* pred, const uint16_t* succ,
+                    int rank, const int32_t* anchor, int max_depth, int n_nodes, DraftTree* out, void* stream,
+                    const float* u_scale = nullptr, const float* c_scale = nullptr);
+
+/// Compact accepted tree path rows (`path[k] -> k` for `k = 1..L-1`, `path[k] >= k`) in `dacc` and all GDN `rec_*` buffers
+/// in a single kernel launch.
+struct TreePath {
+    int32_t idx[32];
+    int32_t len;
+};
+void compact_tree_rec(float* dacc, int H, float* rec_h, float* rec_qkv, float* rec_gate, float* rec_beta, int n_gdn,
+                      int batch_stride, int C, int HV, TreePath path, void* stream);
 
 }  // namespace basalt::kernels

@@ -52,10 +52,12 @@ bool block_meta(const GgufFile& gg, dense::BlockDrafter& d, int H, int n_layers,
         for (const MetaValue& x : t->items) d.target_layers.push_back((int) x.u);
     bool targets_ok = !d.target_layers.empty();
     for (int tl : d.target_layers) targets_ok = targets_ok && tl >= 0 && tl < n_layers;
-    if (d.block < 2 || d.block > 8 || !targets_ok || u("conv_kernel") != 2 || n_blocks <= 0 ||
+    const int ck = u("conv_kernel");
+    const bool conv_ok = (ck == 0 && d.conv_group == 0) || (ck == 2 && d.conv_group > 0 && H % d.conv_group == 0);
+    if (d.block < 2 || d.block > 16 || !targets_ok || !conv_ok || n_blocks <= 0 ||
         d.n_kv <= 0 || d.n_head <= 0 || d.n_head % d.n_kv != 0 || d.n_head / d.n_kv > 8 ||
         (d.head_dim != 128 && d.head_dim != 256) || d.top_k <= 0 || d.top_k > 20 || d.rank <= 0 ||
-        d.window <= 0 || d.conv_group <= 0 || H % d.conv_group != 0) {
+        d.window <= 0) {
         err = "qwen35: the pack's block drafter has a shape the engine does not run";
         return false;
     }
@@ -620,7 +622,8 @@ private:
             err = "qwen35: the pack's block drafter has an invalid feed_forward_length";
             return false;
         }
-        const int AQ = d.n_head * d.head_dim, KV = d.n_kv * d.head_dim, conv = 2 * 2 * (H / d.conv_group);
+        const int AQ = d.n_head * d.head_dim, KV = d.n_kv * d.head_dim;
+        const int conv = d.conv_group > 0 ? 2 * 2 * (H / d.conv_group) : 0;
         for (size_t j = 0; j < d.target_layers.size(); ++j) {
             d.fc.emplace_back();
             if (!linear(gg, "dflash.fc." + std::to_string(j), H, H, d.fc.back(), err)) return false;
@@ -635,14 +638,19 @@ private:
             L.ffn_norm = floats(gg, p + "post_attention_norm.weight", H, err);
             L.q_norm = floats(gg, p + "attn_q_norm.weight", d.head_dim, err);
             L.k_norm = floats(gg, p + "attn_k_norm.weight", d.head_dim, err);
-            L.base_a = floats(gg, p + "attn_conv.base", 4 * (int64_t) H, err);
-            L.base_f = floats(gg, p + "ffn_conv.base", 4 * (int64_t) H, err);
-            if (!L.attn_norm || !L.ffn_norm || !L.q_norm || !L.k_norm || !L.base_a || !L.base_f ||
+            if (conv > 0) {
+                L.base_a = floats(gg, p + "attn_conv.base", 4 * (int64_t) H, err);
+                L.base_f = floats(gg, p + "ffn_conv.base", 4 * (int64_t) H, err);
+                if (!L.base_a || !L.base_f ||
+                    !linear(gg, p + "attn_conv", conv, H, L.conv_a, err) ||
+                    !linear(gg, p + "ffn_conv", conv, H, L.conv_f, err))
+                    return false;
+            }
+            if (!L.attn_norm || !L.ffn_norm || !L.q_norm || !L.k_norm ||
                 !linear(gg, p + "attn_q", AQ, H, L.q, err) || !linear(gg, p + "attn_k", KV, H, L.k, err) ||
                 !linear(gg, p + "attn_v", KV, H, L.v, err) || !linear(gg, p + "attn_output", H, AQ, L.o, err) ||
                 !linear(gg, p + "ffn_gate", ff, H, L.gate, err) || !linear(gg, p + "ffn_up", ff, H, L.up, err) ||
-                !linear(gg, p + "ffn_down", H, ff, L.down, err) || !linear(gg, p + "attn_conv", conv, H, L.conv_a, err) ||
-                !linear(gg, p + "ffn_conv", conv, H, L.conv_f, err))
+                !linear(gg, p + "ffn_down", H, ff, L.down, err))
                 return false;
             d.layers.push_back(L);
         }
@@ -650,6 +658,11 @@ private:
         d.pred = bf16(gg, "dflash.selector.pred", (int64_t) d.rank * desc_.n_vocab, err);
         d.succ = bf16(gg, "dflash.selector.succ", (int64_t) d.rank * desc_.n_vocab, err);
         if (!d.sel_h || !d.pred || !d.succ) return false;
+        if (gg.find("dflash.selector.unary_scale") != nullptr) {
+            d.sel_u_scale = floats(gg, "dflash.selector.unary_scale", d.block - 1, err);
+            d.sel_c_scale = floats(gg, "dflash.selector.corr_scale", d.block - 1, err);
+            if (!d.sel_u_scale || !d.sel_c_scale) return false;
+        }
         d.present = true;
         return true;
     }

@@ -791,6 +791,8 @@ public:
     int max_window() const { return rt_.session().max_window(); }
     int max_verify_window() const { return std::max({1, rt_.session().max_window(), rt_.session().max_verify_window()}); }
     int draft_window() {
+        if (n_draft_ > 0 && conf_[0] > 1.5f)
+            return (int) std::max<int64_t>(1, std::min<int64_t>(n_draft_ + 1, most_rows()));
         const int T = rt_.policy->window(conf_.data(), n_draft_);
         return (int) std::max<int64_t>(1, std::min<int64_t>(T, most_rows()));
     }
@@ -852,6 +854,8 @@ public:
         d.history = hist_n > 0 ? history_.data() + (tail_only ? (size_t) e0 * hist_n : 0) : nullptr;
         d.history_len = hist_n;
         req_sp.counter = draws_;
+        tree_acc_ = -1;
+        if (T > 1 && !tail_only) d.tree_accepted = &tree_acc_;
         const basalt::model::Result r = rt_.session().decode_window(d);
         refused_ = r.status == basalt::model::Status::Refused;
         if (refused_) basalt::log::warn("basalt serve", "%s", r.message.c_str());
@@ -864,10 +868,12 @@ public:
     const char* window_error() const { return error_.c_str(); }
     void relax_note_forced(int) {}
     int accept_drafts(int T) {
+        if (tree_acc_ >= 0) return tree_acc_;
         int a = 0;
         while (a < T - 1 && window[(size_t) a + 1] == outv[(size_t) a]) ++a;
         return a;
     }
+    int tree_acc_ = -1;
     bool resample_row(int row, int64_t, const std::vector<float>& bias, int32_t& tok, std::string& e) {
         const basalt::model::Result r = rt_.session().resample_row(row, bias.data(), tok);
         if (!r.ok()) e = r.message;

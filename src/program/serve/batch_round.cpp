@@ -25,6 +25,7 @@ struct SlotWin {
     // drafts to start next
     int a = 0;
     int kept = 0;
+    int tree_acc = -1;
     std::string line;
     const char* fin = nullptr;
     int want = 0;
@@ -60,7 +61,8 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     const int most = (int) std::min<int64_t>({(int64_t) s.max_window(), slot_context(b) - sl.p, (int64_t) std::size(sl.dr) + 1, (int64_t) limit,
                                               own_limit > 0 ? (int64_t) own_limit : INT64_MAX});
     const int own = s.own_window(sl.dprob, sl.n_dr);
-    w.T = std::max(1, std::min(own > 0 ? own : w.confident ? sl.n_dr + 1 : bpolicy->window(sl.dprob, sl.n_dr), most));
+    const bool is_tree = sl.n_dr > 0 && sl.dprob[0] > 1.5f;
+    w.T = std::max(1, std::min(is_tree ? sl.n_dr + 1 : own > 0 ? own : w.confident ? sl.n_dr + 1 : bpolicy->window(sl.dprob, sl.n_dr), most));
     w.from_sfx = false;
     w.match = 0;
     if (sl.sfx && most >= 2) {   // a lookup proposal, as in the solo loop; a lone slot's long match may take the window from the drafts
@@ -88,6 +90,8 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     w.d.n_tokens = T;
     w.d.pos = sl.p;
     (T > 1 ? w.d.row_tokens : w.d.next_token) = w.out.data();
+    w.tree_acc = -1;
+    if (T > 1 && !w.from_sfx) w.d.tree_accepted = &w.tree_acc;
     w.d.sampling = &sp;
     w.d.drawn_drafts = !w.from_sfx && T > 1;
     if (sl.pen_n > 0) {
@@ -150,7 +154,8 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
     std::vector<int32_t>& win_ = w.win;
     std::vector<int32_t>& out_ = w.out;
     int a = 0;
-    while (a < T - 1 && win_[(size_t) a + 1] == out_[(size_t) a]) ++a;
+    if (w.tree_acc >= 0) a = w.tree_acc;
+    else while (a < T - 1 && win_[(size_t) a + 1] == out_[(size_t) a]) ++a;
     const int64_t ctx = slot_context(b);
     int emit_a = a;   // last row whose pick is emitted (-1 if grammar hits a dead end on row 0)
     if (sl.guard != nullptr && sl.guard->on()) {
@@ -209,7 +214,7 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
         if (sl.lp_top >= 0)   // ahead of the BT line
             basalt::protocol::emit_text("BP " + std::to_string(b) +
                                         logprob_fields(lp_rows.data() + (size_t) i * basalt::kernels::kLogprobStride, y, sl.lp_top) + "\n");
-        sl.ids.push_back(win_[(size_t) i]);
+        sl.ids.push_back(i == 0 ? win_[0] : (w.tree_acc >= 0 ? out_[(size_t) i - 1] : win_[(size_t) i]));
         ++sl.produced;
         ++sl.p;
         sl.x = y;
