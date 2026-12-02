@@ -369,13 +369,17 @@ struct PleReader::Impl {
     }
 
     // Streams `bytes` starting at `offset` from `path` into `dst` (allocated by `platform::alloc_region`) in 16 MiB
-    // chunks, using unbuffered I/O when offset and destination are block-aligned so the OS page cache does not
-    // double-buffer the table alongside anonymous RAM. Falls back to buffered `pread_all` + `advise_dontneed` for
-    // unaligned offsets, tail bytes, or filesystems that refuse O_DIRECT.
+    // chunks across up to 4 concurrent workers, using unbuffered I/O when offset and destination are block-aligned so
+    // the OS page cache does not double-buffer the table alongside anonymous RAM while keeping enough queue depth to
+    // saturate NVMe and cloud block storage. Falls back to buffered `pread_all` + `advise_dontneed` for unaligned
+    // offsets, tail bytes, or filesystems that refuse O_DIRECT.
     static bool read_table_into_region(const std::string& path, uint64_t offset, uint8_t* dst, uint64_t bytes,
                                        core::LoadProgress& prog, bool& used_direct, std::string& err) {
+        used_direct = false;
+        if (bytes == 0) return true;
         constexpr uint64_t kAlign = DirectFile::alignment();
         constexpr uint64_t kChunk = 16ull << 20;   // whole multiple of both 4 KiB direct blocks and 2 MiB huge pages
+        constexpr uint64_t kMaxWorkers = 4;        // 64 MiB in flight: keeps NVMe / cloud block queues fed
         struct FdGuard {
             int fd = -1;
             ~FdGuard() {
@@ -383,41 +387,72 @@ struct PleReader::Impl {
             }
         };
         FdGuard ufd, bfd;
-        const bool align_ok = (offset % kAlign) == 0 && (reinterpret_cast<uintptr_t>(dst) & (kAlign - 1)) == 0;
-        if (align_ok && bytes >= kAlign) ufd.fd = platform::open_unbuffered(path);
-        used_direct = false;
-        uint64_t done = 0;
-        while (ufd.fd >= 0 && done + kAlign <= bytes) {
-            const uint64_t rem_aligned = (bytes - done) / kAlign * kAlign;
-            const uint64_t step = std::min(kChunk, rem_aligned);
-            if (platform::pread_all(ufd.fd, dst + done, (size_t) step, offset + done)) {
-                used_direct = true;
-                done += step;
-                prog.add(step);
-            } else {
-                // Some filesystems accept O_DIRECT open but reject aligned pread (e.g. EINVAL); finish buffered.
-                platform::close_fd(ufd.fd);
-                ufd.fd = -1;
-                break;
-            }
+        bfd.fd = platform::open_fd_utf8(path);
+        if (bfd.fd < 0) {
+            err = "PleReader: cannot open " + path + " for RAM staging";
+            return false;
         }
-        while (done < bytes) {
-            if (bfd.fd < 0) {
-                bfd.fd = platform::open_fd_utf8(path);
-                if (bfd.fd < 0) {
-                    err = "PleReader: cannot open " + path + " for RAM staging";
-                    return false;
+        const bool align_ok = (offset % kAlign) == 0 && (reinterpret_cast<uintptr_t>(dst) & (kAlign - 1)) == 0;
+        const uint64_t bulk_bytes = align_ok ? (bytes / kAlign * kAlign) : bytes;
+        const uint64_t tail_bytes = bytes - bulk_bytes;
+        if (align_ok && bulk_bytes >= kAlign) ufd.fd = platform::open_unbuffered(path);
+
+        const uint64_t n_chunks = (bulk_bytes + kChunk - 1) / kChunk;
+        std::atomic<uint64_t> next_chunk{0};
+        std::atomic<bool> direct_ok{ufd.fd >= 0};
+        std::atomic<bool> any_direct{false};
+        std::atomic<bool> failed{false};
+
+        auto run_worker = [&]() {
+            for (;;) {
+                if (failed.load(std::memory_order_relaxed)) break;
+                const uint64_t c = next_chunk.fetch_add(1, std::memory_order_relaxed);
+                if (c >= n_chunks) break;
+                const uint64_t pos = c * kChunk;
+                const uint64_t step = std::min(kChunk, bulk_bytes - pos);
+                bool ok = false;
+                if (direct_ok.load(std::memory_order_acquire)) {
+                    if (platform::pread_all(ufd.fd, dst + pos, step, offset + pos)) {
+                        any_direct.store(true, std::memory_order_relaxed);
+                        ok = true;
+                    } else {
+                        // Some filesystems accept O_DIRECT open but reject aligned pread (e.g. EINVAL); finish buffered.
+                        direct_ok.store(false, std::memory_order_release);
+                    }
                 }
+                if (!ok) {
+                    if (!platform::pread_all(bfd.fd, dst + pos, step, offset + pos)) {
+                        failed.store(true, std::memory_order_release);
+                        break;
+                    }
+                    platform::advise_dontneed(bfd.fd, offset + pos, step);
+                }
+                prog.add(step);
             }
-            const uint64_t step = std::min(kChunk, bytes - done);
-            if (!platform::pread_all(bfd.fd, dst + done, (size_t) step, offset + done)) {
+        };
+
+        if (n_chunks > 0) {
+            const unsigned hw = std::thread::hardware_concurrency();
+            const uint64_t n_workers = std::min<uint64_t>({kMaxWorkers, n_chunks, hw > 0 ? (uint64_t) hw : 1ull});
+            std::vector<std::thread> workers;
+            workers.reserve(n_workers > 1 ? (size_t) (n_workers - 1) : 0);
+            for (uint64_t w = 1; w < n_workers; ++w) workers.emplace_back(run_worker);
+            run_worker();
+            for (std::thread& t : workers) t.join();
+        }
+        if (failed.load(std::memory_order_acquire)) {
+            err = "PleReader: reading table into RAM failed (" + path + ")";
+            return false;
+        }
+        if (tail_bytes > 0) {
+            if (!platform::pread_all(bfd.fd, dst + bulk_bytes, tail_bytes, offset + bulk_bytes)) {
                 err = "PleReader: reading table into RAM failed (" + path + ")";
                 return false;
             }
-            platform::advise_dontneed(bfd.fd, offset + done, step);
-            done += step;
-            prog.add(step);
+            platform::advise_dontneed(bfd.fd, offset + bulk_bytes, tail_bytes);
+            prog.add(tail_bytes);
         }
+        used_direct = any_direct.load(std::memory_order_relaxed);
         return true;
     }
 

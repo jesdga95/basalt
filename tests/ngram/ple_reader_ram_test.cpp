@@ -247,6 +247,59 @@ void test_aligned_huge_and_lazy(const std::filesystem::path& dir) {
     rd.close();
 }
 
+// Exercises the multi-worker parallel streaming path across multiple 16 MiB chunks plus a non-4 KiB tail.
+void test_parallel_multichunk(const std::filesystem::path& dir) {
+    constexpr uint64_t kAlignedOff = 4096;
+    constexpr uint32_t kRb = 144;
+    constexpr uint32_t kRows = 247553;   // 35,647,632 B (~34.0 MiB: 3 x 16 MiB chunks + non-4 KiB tail)
+    const std::filesystem::path path = dir / "ple_reader_ram_test_34m.bin";
+    struct Guard {
+        std::filesystem::path p;
+        ~Guard() {
+            std::error_code ec;
+            std::filesystem::remove(p, ec);
+        }
+    } guard{path};
+
+    {
+        std::ofstream f(path, std::ios::binary);
+        std::vector<uint8_t> head(kAlignedOff, 0x3C);
+        f.write((const char*) head.data(), (std::streamsize) head.size());
+        std::vector<uint8_t> buf((size_t) kRows * kRb);
+        for (uint32_t i = 0; i < kRows; ++i) expected_row(i, kRb, buf.data() + (size_t) i * kRb);
+        f.write((const char*) buf.data(), (std::streamsize) buf.size());
+        CHECK((bool) f, "parallel 34 MiB: write temp table");
+    }
+
+    // Probe start, 16 MiB boundary (row 116508..116509), 32 MiB boundary (row 233016..233017), and unaligned tail.
+    const std::vector<uint32_t> probe = {
+        0, 1, 116507, 116508, 116509, 233015, 233016, 233017, kRows - 2, kRows - 1, kRows
+    };
+    ng::PleReader rd;
+    std::string err;
+    CHECK(rd.open_ram(path.string(), kAlignedOff, kRows, err, kRb, /*lock=*/true),
+          "parallel 34 MiB: open_ram: %s", err.c_str());
+    CHECK(rd.ram_staged() && rd.ram_bytes() == (uint64_t) kRows * kRb, "parallel 34 MiB: state");
+    check_batch(rd, probe, kRows, kRb, nullptr, "parallel 34 MiB aligned");
+
+    // Also exercise unaligned offset across multiple 16 MiB chunks (parallel buffered + advise_dontneed path).
+    CHECK(rd.open_ram(path.string(), kAlignedOff + 144, kRows - 1, err, kRb, /*lock=*/false),
+          "parallel 34 MiB unaligned: open_ram: %s", err.c_str());
+    rd.lock_ram();
+    CHECK(rd.ram_staged() && rd.ram_bytes() == (uint64_t) (kRows - 1) * kRb, "parallel 34 MiB unaligned: state");
+    const std::vector<uint32_t> probe_u = {0, 116507, 116508, 233015, 233016, kRows - 2};
+    std::vector<uint8_t> raw(probe_u.size() * kRb, 0xCC);
+    auto tk = rd.issue(probe_u.data(), probe_u.size(), raw.data());
+    CHECK(rd.collect(tk, err), "parallel 34 MiB unaligned: collect: %s", err.c_str());
+    std::vector<uint8_t> exp(kRb);
+    for (size_t i = 0; i < probe_u.size(); ++i) {
+        expected_row(probe_u[i] + 1, kRb, exp.data());
+        CHECK(std::memcmp(raw.data() + i * kRb, exp.data(), kRb) == 0,
+              "parallel 34 MiB unaligned: row %u mismatch", probe_u[i]);
+    }
+    rd.close();
+}
+
 void test_errors(const std::filesystem::path& dir) {
     const std::filesystem::path path = dir / "ple_reader_ram_test_err.bin";
     struct Guard {
@@ -291,6 +344,7 @@ int main() {
 
     for (uint32_t rb : {ng::ROW_BYTES, 96u, 176u}) test_row_size(dir, rb);
     test_aligned_huge_and_lazy(dir);
+    test_parallel_multichunk(dir);
     test_errors(dir);
 
     std::filesystem::remove_all(dir, ec);
