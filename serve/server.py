@@ -307,7 +307,7 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
             vision.attach(engine)
     else:
         engine, vision, sampling_defaults = MockEngine(tok, a.script or [
-            "Thinking about it.</think>\n\nHello from the mock engine."], batch=a.parallel or 0), None, dict(a.sampling_launch)
+            "Thinking about it.</think>\n\nHello from the mock engine."], batch=a.parallel or a.max_running or 0), None, dict(a.sampling_launch)
         has_grammar = True
     # the model's exported template, else the bundled one
     dialect = dialect_for(cfg.get("arch"))

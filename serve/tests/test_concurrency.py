@@ -337,6 +337,15 @@ class ParallelOption(unittest.TestCase):
         _, _, _, cli_engine = self.parse("--mock-engine", "--parallel", "4")
         self.assertEqual(cli_engine[:2], ["--batch", "4"])
 
+    def test_max_running_maps_to_its_engine_flag(self):
+        """The engine takes --max-running (a model whose slots come from its KV pool) or --batch (fixed slots) and refuses
+        the other, so both pass through as given."""
+        _, _, _, cli_engine = self.parse("--mock-engine", "--max-running", "8")
+        self.assertEqual(cli_engine[:2], ["--max-running", "8"])
+        self.assertNotIn("--batch", cli_engine)
+        _, _, _, cli_engine = self.parse("--mock-engine", "--max-running", "8", "--parallel", "4")
+        self.assertEqual(cli_engine, ["--max-running", "8", "--batch", "4"])
+
     def test_range(self):
         for bad in ("0", "65", "x"):
             with self.assertRaises(SystemExit):
