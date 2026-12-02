@@ -5,6 +5,8 @@
 # rebase, with a NOTICE naming it: the commit stays in the reflog, so an
 # agent can still diff it against upstream before the patch is treated as
 # properly merged. Only what upstream still lacks rides on along.
+# quick-build.bash (a Release build for sm_120 of qwen4exp and deepseek41)
+# rides along the same way: run it after an update.
 # On a conflict: resolve the files git names, `git rebase --continue`, or
 # `git rebase --abort` to back out.
 # UPDATE_BASH_DROP_ONLY=1 skips fetch/pull and runs only the drop pass.
