@@ -190,13 +190,14 @@ public:
         return true;
     }
 
-    bool run(const int32_t* tokens, int n, int64_t pos0, int64_t rows_after, std::vector<int32_t>& hist, std::string& err) override {
+    bool run(const int32_t* tokens, int n, int64_t pos0, int64_t rows_after, std::vector<int32_t>& hist,
+             std::string& err, const int32_t* next_tokens = nullptr, int next_n = 0) override {
         // the layers past the first ratio-1 layer read earlier positions through its compressed rows only, and each looks
         // back one window more than the one before: rows further from the prompt's last token than that need nothing else
         const int yl = skip_layer();
         cut_ = yl > 0 && rows_after >= 0 ? prefillp::far_below(pos0 + n + rows_after, g_.n_layers, yl, kWindow) : 0;
         left_rows_ = cut_ > pos0;
-        return run_rows(tokens, nullptr, n, pos0, hist, err);
+        return run_rows(tokens, nullptr, n, pos0, hist, err, next_tokens, next_n);
     }
     bool run_embeddings(const float* rows, int n, int64_t pos0, std::vector<int32_t>& hist, std::string& err) override {
         cut_ = 0;
@@ -221,7 +222,7 @@ public:
     }
 
     bool run_rows(const int32_t* tokens, const float* embd, int n, int64_t pos0, std::vector<int32_t>& hist,
-                  std::string& err) {
+                  std::string& err, const int32_t* next_tokens = nullptr, int next_n = 0) {
         if (pos0 == 0) {
             hist.clear();
             for (int c = 0; c < nc_; ++c) op_[c]->reset();
@@ -233,9 +234,20 @@ public:
         for (int off = 0; off < n; off += cap_) {
             const int T = std::min(cap_, n - off);
             err_.clear();
-            const int next_T = std::min(cap_, n - off - T);
+            const int rem = n - off - T;
+            const int32_t* next_ptr = nullptr;
+            int next_T = 0;
+            if (tokens) {
+                if (rem > 0) {
+                    next_ptr = tokens + off + T;
+                    next_T = std::min(cap_, rem);
+                } else if (next_tokens && next_n > 0) {
+                    next_ptr = next_tokens;
+                    next_T = std::min(cap_, next_n);
+                }
+            }
             if (!chunk(tokens ? tokens + off : nullptr, embd ? embd + (size_t) off * g_.n_embd : nullptr, T, pos0 + off,
-                       off, hist, tokens ? tokens + off + T : nullptr, next_T)) {
+                       off, hist, next_ptr, next_T)) {
                 sync_streams();   // the layer ticks queued so far still point at this object
                 err = err_.empty() ? "deepseek41: prefill failed" : err_;
                 return false;
@@ -500,6 +512,8 @@ private:
                 cur = std::move(ahead_);
                 ahead_ = EngramReads{};
             } else {
+                finish_reads(ahead_);
+                ahead_ = EngramReads{};
                 issue_reads(cur, ahead_, tokens, T, pos0, hist);
             }
             if (next && next_T > 0) issue_reads(ahead_, cur, next, next_T, pos0 + T, hist);

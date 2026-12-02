@@ -442,7 +442,8 @@ public:
                 prefill_->live = r.live;
                 prefill_->stop = r.stop;
                 tap_features();
-                if (!prefill_->run(r.tokens, batched, r.pos, r.rows_after, hist_, err)) return prompt_failed(err);
+                if (!prefill_->run(r.tokens, batched, r.pos, r.rows_after, hist_, err, r.next_tokens, r.next_n))
+                    return prompt_failed(err);
                 if (prefill_->left_rows()) whole_from_ = prefillp::whole_from(r.pos + r.n_tokens + r.rows_after, kWindow);
                 if (!r.more) {
                     close_prompt_path();
@@ -885,7 +886,10 @@ public:
     }
     // A slot's prompt reads in chunks of the canonical grid. The prompt path shares the expert tier, the CPU pool and the
     // second cards' shares with the windows, so every chunk reads on the serving thread and the windows run between chunks.
+    // While no other slot is decoding, keep the wider kHomeChunk grid (8192) so solo reads on slots >= 1 do not stream
+    // RAM experts twice as often while still honouring BYIELD boundaries.
     int prefill_window_rows() const override { return prefillp::kGridChunk; }
+    int prefill_alone_rows() const override { return prefillp::kHomeChunk; }
     int prefill_beside_rows() const override { return std::numeric_limits<int>::max(); }
 
     // ---- batch windows (docs/architecture/batching.md): several sessions' windows in one pass through the weights, on this
