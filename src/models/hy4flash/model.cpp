@@ -151,7 +151,9 @@ core::ExpertTierSpec Hy4Model::tier_spec(int card) const {
     s.diag_tier_frozen = flags_.diag_tier_frozen;
     s.route_tail_skip = flags_.route.tail_skip;
     s.route_prior = flags_.route.prior;
-    s.vram_reserve_mib = flags_.vram_reserve_mib;
+    // Hy4-flash needs headroom for CUDA graph capture and mmq prefill scratch; the 700 MiB global default leaves
+    // <500 MiB free and OOMs on the first serve request.
+    s.vram_reserve_mib = std::max<int64_t>(flags_.vram_reserve_mib, 1536);
     s.peer_reserve_mib = flags_.peer_reserve_mib;
     s.expert_cache = flags_.expert_cache;
     s.resident_budget = flags_.resident_budget;
