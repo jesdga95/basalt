@@ -388,7 +388,7 @@ private:
         if (need_b + reserve + (512ull << 20) > free_b) {
             err = "qwen35: " + std::to_string((long long) o.sessions) + " session(s) of " + std::to_string((long long) o.max_context) +
                   " cells need " + std::to_string((unsigned long long) (need_b >> 20)) + " MiB, " +
-                  std::to_string((unsigned long long) (free_b >> 20)) + " MiB are free; lower --max-context or --parallel";
+                  std::to_string((unsigned long long) (free_b >> 20)) + " MiB are free; lower --max-context or --max-running";
             return false;
         }
         model_ = dense::make_model(g, w, o, err);
@@ -429,7 +429,7 @@ private:
         for (uint64_t b : s.layer) all += b;
         if (all > s.room[0]) {
             err = "gpu-mode peer: Qwen3.8-27B and its cells need " + model::gib(all) + " on " + req.gpus.cards[0].label + ", " +
-                  model::gib(s.room[0]) + " free; use gpu-mode split or lower --max-context or --parallel";
+                  model::gib(s.room[0]) + " free; use gpu-mode split or lower --max-context or --max-running";
             return false;
         }
         if (dense::resident_cells(o.max_context, o.kv_resident) < o.max_context) {   // the stage copies cells between the cards' caches
@@ -845,6 +845,13 @@ public:
     // with the KV pool the slots are state slots, as many as kMaxRunning, their windows packed into batch windows of
     // kBatch rows
     int max_slots() const override { return kMaxRunning; }
+    // the slots cost their recurrent state alone while every cell backs from the KV pool (not with --kv-resident, nor on a
+    // layer split, whose later layers' cells sit on the cards that hold them)
+    int pool_slots(const program::CommonOptions& o) const override {
+        const size_t b = o.gpu_mode.find_first_not_of(" \t"), e = o.gpu_mode.find_last_not_of(" \t");
+        const bool split = b != std::string::npos && o.gpu_mode.compare(b, e - b + 1, "split") == 0;   // (--gpu-mode, as given)
+        return o.kv_pool && o.kv_resident == 0 && !split ? kMaxRunning : 1;
+    }
     program::GpuModes gpu_modes() const override { return {2, 8, 0}; }   // peer: one prompt stage; split: up to 8 cards
 
     bool parse_flag(const std::string& a, model::FlagArgs& args, program::CommonOptions& o, int& code) const override {
@@ -884,12 +891,6 @@ public:
             basalt::log::error("basalt qwen35", "--spec %d: 0 (off) to 16", o.spec);
             return 2;
         }
-        // a served model on one card runs many requests at once with no --batch: its slots cost their recurrent state
-        // alone (the KV pool), so up to kRunningDefault run and the rest queue (cli::select_gpus drops them on several cards)
-        if (o.serve && o.batch == 0 && o.kv_pool && o.kv_resident == 0) {
-            o.batch = kRunningDefault;
-            o.batch_auto = true;
-        }
         if (!o.spec_given) o.spec = has_drafter(o.model) ? default_spec() : 0;
         if (o.spec >= 2 && !has_drafter(o.model)) {
             basalt::log::warn("basalt qwen35", "--spec %d off: the pack has no drafter layer", o.spec);
@@ -899,7 +900,7 @@ public:
     }
 
 private:
-    static constexpr int kMaxRunning = 64, kRunningDefault = 64;
+    static constexpr int kMaxRunning = 64;
     // a routed-expert layer reads a different expert set for each row of a window, so its best window is shorter
     int default_spec() const { return moe_ ? 8 : 16; }
     static bool has_drafter(const std::string& path) {

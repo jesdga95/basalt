@@ -452,9 +452,18 @@ public:
     }
     /// The widest window the gate scores on this model; 0 takes what the request asks.
     virtual int quality_window() const { return 1; }
-    /// The most parallel slots (--batch) the model batches: each slot's window takes at least one row of a batch window. A
-    /// start asking for more is refused.
+    /// The most slots the model batches: each slot's window takes at least one row of a batch window. A start asking for
+    /// more (--batch, --max-running) is refused.
     virtual int max_slots() const = 0;
+    /// The slots a served start with these flags makes when the model's slots come from its KV pool (continuous.md), else
+    /// 0. Such a model takes no slot count: it refuses --batch, makes up to this many slots while the pool holds one
+    /// conversation of the whole context beside them, and --max-running caps them (vLLM's max_num_seqs). 1: a start whose
+    /// sessions hold their own cells (--kv-pool off), which serves one request at a time unless --max-running asks for
+    /// more. 0: the model runs the slots --batch asks for.
+    virtual int pool_slots(const program::CommonOptions& o) const {
+        (void) o;
+        return 0;
+    }
     /// What the model runs with several cards: the most cards each mode takes, 0 for a mode it does not run.
     virtual program::GpuModes gpu_modes() const = 0;
     virtual TokenNames token_names() const = 0;

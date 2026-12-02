@@ -48,6 +48,8 @@ public:
     PreTokenizer pretokenizer() const override { return {"inkling2", pretok_inkling2, kIgnoreMerges}; }
     // peer: the second card holds and computes experts the main card cannot (model.hpp peer_held); split: it runs the later layers (card_of)
     int max_slots() const override { return basalt::kernels::kWindowSegsMax; }   // segments of one batch window
+    // an idle slot on the KV pool costs its counters alone
+    int pool_slots(const program::CommonOptions& o) const override { return o.kv_pool ? max_slots() : 1; }
     program::GpuModes gpu_modes() const override { return {2, 2, 0}; }
     const char* model_name(const core::Json&) const override { return "Inkling-2-Mini"; }
     const char* community_quant(const core::Json&) const override { return "NVFP4"; }   // NVFP4 experts, Q8_0 dense
@@ -67,12 +69,6 @@ public:
             return 2;
         }
         dspark_finish_flags(o);   // DSPARK HOOK
-        // a served pack runs requests in slots on its KV pool with no --batch, as many as a batch window's segments: an idle
-        // slot costs its counters alone (cli::select_gpus drops them on several cards)
-        if (o.serve && o.batch == 0 && o.kv_pool) {
-            o.batch = basalt::kernels::kWindowSegsMax;
-            o.batch_auto = true;
-        }
         return std::nullopt;
     }
 
