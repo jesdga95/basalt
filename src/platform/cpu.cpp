@@ -415,19 +415,20 @@ CpuTopology detect_cpu_topology(bool skip_first, CpuAffinity affinity) {
         cl.is_sibling = cl.cpu < 0 || (size_t) cl.cpu >= owner_of.size() || !owner_of[(size_t) cl.cpu];
     }
 
-    // x86 kernels publish no cpu_capacity (the file comes from the arch_topology driver, which x86 does not build), so
-    // a hybrid Intel processor read as one class of cores. Its classes are the CPU lists of the kernel's two hybrid
-    // PMUs instead (Linux 5.13 and later): cpu_core names the performance cores' CPUs, cpu_atom the efficient ones.
-    // They stand in as two capacities for the rule below. A CPU in neither list keeps none and counts as efficient.
-    if (max_cap == 0) {
+    // Where the capacities separate no classes (none published, or the same value on every CPU), an x86 hybrid
+    // processor's classes are the CPU lists of the kernel's two hybrid PMUs: cpu_core names the performance cores'
+    // CPUs, cpu_atom the efficient ones. They replace the capacities as 1024 and 512 for the rule below. A CPU in
+    // neither list gets none and counts as efficient.
+    if (!(max_cap > 0 && (long long) max_cap * 10 > (long long) min_cap * 11)) {
         std::vector<char> in_core, in_atom;
         if (read_cpu_list("/sys/devices/cpu_core/cpus", in_core) && read_cpu_list("/sys/devices/cpu_atom/cpus", in_atom)) {
             const auto has = [](const std::vector<char>& mark, int cpu) {
                 return cpu >= 0 && (size_t) cpu < mark.size() && mark[(size_t) cpu] != 0;
             };
+            max_cap = 0;
+            min_cap = 1000000;
             for (auto& cl : all_cpus) {
-                if (has(in_core, cl.cpu)) cl.cap = 1024;
-                else if (has(in_atom, cl.cpu)) cl.cap = 512;
+                cl.cap = has(in_core, cl.cpu) ? 1024 : has(in_atom, cl.cpu) ? 512 : 0;
                 if (cl.cap > 0) {
                     max_cap = (std::max)(max_cap, cl.cap);
                     min_cap = (std::min)(min_cap, cl.cap);
