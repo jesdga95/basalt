@@ -109,6 +109,32 @@ class UnitPrometheus(unittest.TestCase):
         del m["conversation"]
         self.assertNotIn("parking_refused", render_prometheus([(m, p)]))
 
+    def test_the_decode_gap_metrics(self):
+        p = PromStats().snapshot()
+        m = {"engine": {"model": "M", "max_context": 4096}, "live": {"state": "idle"}, "totals": {},
+             "gaps": {"v": 1, "enabled": True, "bar_ms": 50.0,
+                      "counts": {"window_gpu": 3, "cpu_offload": 1, "kv": 7, "emit": 0, "idle": 2, "command": 0,
+                                 "other": 0},
+                      "gap_max_ms": 12.5,
+                      "last": [{"slot": 2, "card": None, "t": 999.0, "gap_ms": 60.0, "cause": "window_gpu",
+                                "site": "decode_window"}],
+                      "slots": {"0": 12.5, "2": 9.0}, "decode_busy_s": 3.25, "decode_tokens": 812,
+                      "engine_start": 996.0}}
+        text = render_prometheus([(m, p)])
+        assert_valid_prometheus(self, text)
+        self.assertIn('basalt_decode_gaps_over_bar_total{model_name="M",cause="window_gpu"} 3', text)
+        self.assertIn('basalt_decode_gaps_over_bar_total{model_name="M",cause="other"} 0', text)
+        self.assertEqual(len(re.findall(r"^basalt_decode_gaps_over_bar_total\{", text, re.M)), 7)
+        self.assertIn('basalt_decode_gap_last_ms{model_name="M",slot="0"} 12.5', text)
+        self.assertIn('basalt_decode_gap_last_ms{model_name="M",slot="2"} 9', text)
+        self.assertIn('basalt_decode_gap_max_ms{model_name="M"} 12.5', text)
+        self.assertIn('basalt_engine_decode_busy_seconds_total{model_name="M"} 3.25', text)
+        self.assertIn('basalt_engine_decode_tokens_total{model_name="M"} 812', text)
+        del m["gaps"]
+        self.assertNotIn("decode_gap", render_prometheus([(m, p)]))
+        m["gaps"] = None
+        self.assertNotIn("engine_decode", render_prometheus([(m, p)]))
+
     def test_large_counters_keep_subsecond_precision(self):
         stats = PromStats()
         stats.e2e.observe(100000.0)
@@ -239,6 +265,30 @@ class MultiModelAndAuthMetrics(unittest.TestCase):
 
         status, _, _ = self.get("/metrics?format=prometheus&model=NoSuch", hdrs)
         self.assertEqual(status, 404)
+
+    def test_multi_model_waiting_queue_is_not_double_counted(self):
+        router = self.httpd.router
+        svc_a, svc_b = router.services
+        hdrs = {"Authorization": "Bearer secret-key"}
+        # Simulate two requests queued for ModelB while ModelA is current.
+        from serve.router import Turn
+        with router.cv:
+            router.current = svc_a
+            t1, t2 = Turn(svc_b), Turn(svc_b)
+            router.queue.extend([t1, t2])
+        try:
+            status, _, text = self.get("/metrics?format=prometheus", hdrs)
+            self.assertEqual(status, 200)
+            assert_valid_prometheus(self, text)
+            self.assertIn('basalt_requests_waiting{model_name="ModelA"} 0', text)
+            self.assertIn('basalt_requests_waiting{model_name="ModelB"} 2', text)
+            # JSON /metrics still reports the router-wide queue on the shown model for the WebUI.
+            status, _, raw = self.get("/metrics", hdrs)
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(raw)["live"]["queued"], 2)
+        finally:
+            with router.cv:
+                router.queue.clear()
 
 
     def test_prometheus_only_counts_turns_waiting_for_the_scraped_model(self):

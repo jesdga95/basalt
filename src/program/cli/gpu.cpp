@@ -69,12 +69,6 @@ std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_ca
         gc.cards.push_back(c);
         chosen_cards.push_back(c.info);
     }
-    // a model's default slots live on its KV pool, which one card holds: on several cards it serves one request at a time
-    // unless --batch says otherwise
-    if (o.batch_auto && gc.cards.size() > 1) {
-        o.batch = 0;
-        o.batch_auto = false;
-    }
     int drv = 0, rt = 0;
     (void) cudaDriverGetVersion(&drv);
     (void) cudaRuntimeGetVersion(&rt);

@@ -1,7 +1,7 @@
 # Batched decoding
 
 How several conversations share one pass through the weights, for engine contributors. A model that follows this page gets
-`--parallel N` batching from the shared engine; the rest of it is the model's state and its stateful kernels.
+batched slots from the shared engine; the rest of it is the model's state and its stateful kernels.
 
 ## The idea
 
@@ -50,7 +50,7 @@ row counts. A model captures one graph per composition and keeps the most recent
 ### Scheduling slots x draft rows
 
 The shared engine schedules; a model only states its cap and its most slots (`ModelAdapter::max_slots`, the segments of one
-window): a start with `--batch` above it is refused, naming the model and the limit. Each round, every busy slot drafts its next window. With no more
+window): a start asking for more slots (`--batch`, `--max-running`) is refused, naming the model and the limit. Each round, every busy slot drafts its next window. With no more
 slots than rows one pass serves every slot (`batch_confident_shares`, after ingine-batch): each slot verifies its leading drafts
 while the joint of their calibrated chances stays above half the busy share of the slots, at least 2 and at most 4; past the cap
 the least likely drafts beyond each slot's first 2 come off first. A lone slot takes the policy's window (`batch_shares`). A
@@ -115,7 +115,7 @@ start also gives the pool the cells past its prompt and first window.
 
 With `--kv-pool off` (the server's `--no-kv-pool`) the model sizes the pool as every session at the whole context and each
 session backs all of it when it starts and never trims it: dedicated, fixed per-slot KV, the same cells and bits as a model
-without a pool, and `kv_back` never refuses. It takes `--batch` 2 or more (the engine and the server refuse it with one slot,
+without a pool, and `kv_back` never refuses. It takes `--max-running` 2 or more (the engine refuses it with one slot,
 whose pool already grows with its conversation and lends the rest of the card to expert copies).
 
 ### Adding batching to a model
@@ -134,7 +134,8 @@ whose pool already grows with its conversation and lends the rest of the card to
    graphs of the stretches between. A session whose state the batch path does not cover yet returns false from
    `batch_ready`, and the batch's windows run in turn. `batch_end` (optional) runs once on every exit after `batch_stage`,
    with the status of the stream's sync after every draw (none on an earlier exit); false withholds the window's results.
-4. Run the checks: `basalt --model FILE --batch 4 --tokens-file PROMPT --diag-batch-check` (every row of every composition
+4. Run the checks: `basalt --model FILE --batch 4 --tokens-file PROMPT --diag-batch-check` (`--max-running 4` once the
+   model's slots come from its KV pool) (every row of every composition
    bitwise its solo window), then `tools/batch_identity.py ENGINE --model FILE --slots 1,2,4,8` (every slot's tokens, alone
    and together, equal to a one-slot engine's).
 
@@ -267,7 +268,7 @@ rows.
   whatever the column count; experts compute per (row, expert) entry; attention splits a row's keys by its own key count,
   never by the launch's bound; convolutions read only their own segment.
 - **A request alone in its slot** runs the solo path: one busy slot is a group of one, which runs `decode_window`, the same
-  code as `--parallel 1`. Its tokens are bitwise those of `--parallel 1`.
+  code as one slot. Its tokens are bitwise those of one slot.
 - **Concurrent requests** each give the tokens they give alone, greedy: their rows' logits are bitwise the same, and verify
   keeps exactly the greedy tokens, whatever drafts a smaller row share left in the window.
 - **Sampling:** each session draws with its own sampler, counter and history, so a seeded request draws the same alone or
@@ -282,9 +283,9 @@ rows.
   rows of several sessions alone, then batched in order, in reverse order and in pairs; every row's pick and each window's
   last logits bitwise the solo window's.
 - **CLI identity:** greedy tokens of the branch against main, plain and drafted (`--spec 1` and default), short and 16K
-  prompts: `--parallel 1` is unchanged.
-- **Serve identity** (`tools/batch_identity.py`): each prompt first in a one-slot engine (`--batch 1`), then in an engine
-  with `--batch N` alone in slot 0 and all together, one per slot; every slot's tokens must equal the one-slot run's, greedy,
+  prompts: one slot is unchanged.
+- **Serve identity** (`tools/batch_identity.py`): each prompt first in a one-slot engine, then in an engine
+  of N slots (`--batch N`, or `--max-running N` for a model whose slots come from its KV pool) alone in slot 0 and all together, one per slot; every slot's tokens must equal the one-slot run's, greedy,
   at 2, 4 and 8 slots; `--prompt-tokens N` cuts the prompts short, so they take the windowed read.
 - **Throughput:** the same tool's aggregate tokens per second (every slot's tokens over the wall time from the first slot's
   start to the last one's end) at 1, 2, 4 and 8 slots, drafting on and with `--spec 1`, main against the branch, the bench

@@ -171,7 +171,7 @@ public:
             !alloc((void**) &q_, (size_t) kMaxT * kAttnHeads * kAttnHeadDim * 4) ||
             !alloc((void**) &attn_, (size_t) kMaxT * kAttnHeads * kAttnHeadDim * 4) ||
             !alloc((void**) &oa_, attn_out_scratch_floats(kMaxT) * 4) || !alloc((void**) &mws_, ws_f * 4) ||
-            !alloc(&cws_, compress_workspace_bytes()) || !alloc(&iws_, indexer_workspace_bytes((int) max_rows)) ||
+            !alloc(&cws_, compress_workspace_bytes()) || !shared_iws(indexer_workspace_bytes((int) max_rows)) ||
             !alloc((void**) &dpos_, (size_t) nl * kPosStride * 4) || !alloc((void**) &ids_, (size_t) kMaxT * kTopK * 4) ||
             !alloc((void**) &idn_, (size_t) kMaxT * 4) || !alloc((void**) &cand_, (size_t) kMaxT * kMaxCandBlocks * 4) ||
             !alloc((void**) &cand_n_, (size_t) kMaxT * 4))
@@ -674,12 +674,13 @@ public:
         auto t = std::make_shared<core::ExpertTier>(m_.tier_spec(card_));
         const prefillp::Dims d = m_.prompt_dims();
         core::ExpertTier::Reserve r;
-        // the caches of a full context grow into the reserve beside the copies; a prompt borrows the copies; a card of a
+        // the caches of one full-context conversation grow into the reserve beside the copies (the slots' caches beside it
+        // come from the KV pool as they grow, the tier giving its copies way); a prompt borrows the copies; a card of a
         // split counts only its own layers' caches, and the image encoder opens with the first card's tier alone
-        r.copies = m_.context_bytes(card_) * (uint64_t) m_.sessions() + kModuleRoom;
+        r.copies = m_.context_bytes(card_) + kModuleRoom;
         // beside the homes a prompt keeps the full context's caches and a kHomeChunk chunk, and a shorter prompt (whose
         // caches are small) the largest chunk the context allows
-        const uint64_t prompt_room = std::max(m_.context_bytes(card_) * (uint64_t) m_.sessions() + prefillp::workspace_bytes(d, prefillp::kHomeChunk),
+        const uint64_t prompt_room = std::max(m_.context_bytes(card_) + prefillp::workspace_bytes(d, prefillp::kHomeChunk),
                                               prefillp::workspace_bytes(d, std::min(prefillp::kMaxChunk, ctx_)));
         r.homes = prompt_room + prefillp::ahead_bytes(d) + prefillp::kMargin + kModuleRoom +
                   (card_ == 0 && m_.pack().vision.bytes ? kVisionRoom : 0);
@@ -1052,6 +1053,23 @@ private:
     static bool after(cudaStream_t from, cudaStream_t to, cudaEvent_t ev) {
         return cudaEventRecord(ev, from) == cudaSuccess && cudaStreamWaitEvent(to, ev, 0) == cudaSuccess;
     }
+    // the card's decode indexer workspace, one for every session (DsModel::decode_iws)
+    bool shared_iws(size_t bytes) {
+        std::shared_ptr<void>& w = m_.decode_iws(card_);
+        if (!w) {
+            void* v = nullptr;
+            if (cudaMalloc(&v, bytes) != cudaSuccess) return false;
+            cudaMemset(v, 0, bytes);
+            const int dev = dev_;
+            w = std::shared_ptr<void>(v, [dev](void* q) {
+                core::OnDevice here(dev);
+                cudaFree(q);
+            });
+        }
+        iws_hold_ = w;
+        iws_ = w.get();
+        return true;
+    }
     bool alloc(void** p, size_t bytes) {
         void* v = nullptr;
         if (cudaMalloc(&v, bytes) != cudaSuccess) return false;
@@ -1087,6 +1105,7 @@ private:
     cudaStream_t br_[2] = {nullptr, nullptr};
     cudaEvent_t br_ev_[6] = {};
     void *xq_ = nullptr, *xq2_ = nullptr, *cws_ = nullptr, *iws_ = nullptr;
+    std::shared_ptr<void> iws_hold_;   // the card's shared workspace iws_ points into
     float *kvraw_ = nullptr, *qr_ = nullptr, *q_ = nullptr, *attn_ = nullptr, *oa_ = nullptr, *mws_ = nullptr;
     void *ex_plan_ = nullptr, *d_plan_host_ = nullptr, *ex_xq_ = nullptr, *ex_scr_ = nullptr;
     void* ex_plan2_ = nullptr;

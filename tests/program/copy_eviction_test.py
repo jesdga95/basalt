@@ -6,7 +6,7 @@
 A model with an elastic spill (Inkling 2) computes a routed expert on the card when the card holds a copy of it and on the
 CPU otherwise; the two round differently. A request's tokens are the same alone and batched while its decode finds every
 expert it routes to on the card in both runs (docs/architecture/continuous.md, "Experts in RAM"). This test runs a short
-request alone (`--serve --batch 2 --prompt-cache 0`), then in a second engine again while another slot holds a conversation
+request alone (`--serve` with two slots, `--prompt-cache 0`), then in a second engine again while another slot holds a conversation
 of N tokens whose cache grow sends copies back to RAM, and reads each engine's decode lookups from its log at its end:
 
   1. alone, the request's decode must stay on the card (no CPU lookup), or the engine's placement cannot show the case;
@@ -23,6 +23,8 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+
+from batch_stop_test import slot_flag
 
 ROOT = Path(__file__).resolve().parents[2]
 # each session's line at the engine's end: its decode windows' lookups (a batch window's on its leader) and the CPU's share
@@ -128,7 +130,8 @@ def main() -> int:
     long_ids = long_ids[: args.long]
 
     def run(tag: str, jobs: list[tuple[int, int, list[int]]], tmp: Path) -> tuple[list[int], int, int]:
-        eng = Engine([args.engine, "--model", args.model, "--serve", "--batch", "2", "--prompt-cache", "0", *extra],
+        eng = Engine([args.engine, "--model", args.model, "--serve", slot_flag(args.engine, args.model), "2",
+                      "--prompt-cache", "0", *extra],
                      tmp / f"{tag}.log")
         try:
             toks = run_slots(eng, jobs)[0]

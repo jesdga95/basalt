@@ -121,14 +121,18 @@ const uint8_t kExl3Slot[32] = {
 #undef S4
 
 bool exl3_isa_ok(Exl3Isa isa) {
-    return isa == Exl3Isa::scalar || cpu_avx2_ok();
+    if (isa == Exl3Isa::scalar) return true;
+    if (isa == Exl3Isa::avx2) return cpu_avx2_ok();
+    return cpu_avx512_ok();
 }
 Exl3Isa exl3_isa() {
-    static const Exl3Isa isa = exl3_isa_ok(Exl3Isa::avx2) ? Exl3Isa::avx2 : Exl3Isa::scalar;
+    static const Exl3Isa isa = exl3_isa_ok(Exl3Isa::avx512) ? Exl3Isa::avx512
+                             : exl3_isa_ok(Exl3Isa::avx2)   ? Exl3Isa::avx2
+                                                            : Exl3Isa::scalar;
     return isa;
 }
 const char* exl3_isa_name(Exl3Isa isa) {
-    return isa == Exl3Isa::avx2 ? "avx2" : "scalar";
+    return isa == Exl3Isa::avx512 ? "avx512" : isa == Exl3Isa::avx2 ? "avx2" : "scalar";
 }
 
 int exl3_step_end(int k2, int t) noexcept {
@@ -166,7 +170,7 @@ void exl3_dequant_inner(int type, const uint8_t* w, int n_in, int n_out, float* 
 }
 
 void exl3_prep(Exl3Isa isa, const float* x, const uint8_t* suh_f16, int n, Exl3Act& a) {
-    if (isa == Exl3Isa::avx2) {
+    if (isa != Exl3Isa::scalar) {
         exl3_detail::prep_avx2(x, suh_f16, n, a);
         return;
     }
@@ -201,7 +205,7 @@ void exl3_prep(Exl3Isa isa, const float* x, const uint8_t* suh_f16, int n, Exl3A
 }
 
 void exl3_finish(Exl3Isa isa, float* v, const uint8_t* svh_f16, int r0, int r1) {
-    if (isa == Exl3Isa::avx2) {
+    if (isa != Exl3Isa::scalar) {
         exl3_detail::finish_avx2(v, svh_f16, r0, r1);
         return;
     }
@@ -218,7 +222,8 @@ void exl3_rows(Exl3Isa isa, int type, const uint8_t* w, int n_in, const Exl3Act*
                            (int) isa, nt, n_in, r0, r1);
         std::abort();
     }
-    if (isa == Exl3Isa::avx2) exl3_detail::rows_avx2(k2, w, n_in, a, nt, out, r0, r1);
+    if (isa == Exl3Isa::avx512) exl3_detail::rows_avx512(k2, w, n_in, a, nt, out, r0, r1);
+    else if (isa == Exl3Isa::avx2) exl3_detail::rows_avx2(k2, w, n_in, a, nt, out, r0, r1);
     else rows_scalar(k2, w, n_in, a, nt, out, r0, r1);
 }
 
@@ -232,6 +237,7 @@ Scratch& scratch() {
     thread_local std::unique_ptr<Scratch> s(new Scratch);
     return *s;
 }
+int up16(int r) { return (r + 15) / 16 * 16; }
 int up128(int r) { return (r + kExl3Had - 1) / kExl3Had * kExl3Had; }
 
 // one group of at most kExl3MaxTokens tokens, rows [r0, r1) already rounded
@@ -283,6 +289,44 @@ void exl3_gu_rows(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, const fl
     if (r0 >= r1) return;
     for (int t0 = 0; t0 < nt; t0 += kExl3MaxTokens)   // the scratch holds kExl3MaxTokens tokens
         gu_group(isa, f, blob, x + t0, std::min(nt - t0, kExl3MaxTokens), ff + t0, r0, r1);
+}
+
+void exl3_gu_rows_raw(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, const float* const* x, int nt,
+                      float* const* g_out, float* const* u_out, int r0, int r1) {
+    r0 = up16(r0);
+    r1 = up16(r1);
+    if (r0 >= r1) return;
+    const int ne = (int) f.n_embd, nf = (int) f.n_ff;
+    const uint8_t* vec = blob + f.bytes - f.tail;
+    const uint8_t* suh[2] = {vec, vec + 2 * (ne + nf)};
+    Scratch& s = scratch();
+    for (int t0 = 0; t0 < nt; t0 += kExl3MaxTokens) {
+        const int n = std::min(nt - t0, kExl3MaxTokens);
+        for (int m = 0; m < 2; ++m) {
+            const Exl3Act* ap[kExl3MaxTokens];
+            for (int t = 0; t < n; ++t) {
+                exl3_prep(isa, x[t0 + t], suh[m], ne, s.a[t]);
+                ap[t] = &s.a[t];
+            }
+            exl3_rows(isa, f.gu_type, blob + (m ? f.up_off : 0), ne, ap, n, (m ? u_out : g_out) + t0, r0, r1);
+        }
+    }
+}
+
+void exl3_gu_finish_swiglu(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, int nt,
+                           float* const* g_buf, float* const* u_buf, float* const* ff) {
+    const int ne = (int) f.n_embd, nf = (int) f.n_ff;
+    const uint8_t* vec = blob + f.bytes - f.tail;
+    const uint8_t* svh_g = vec + 2 * ne;
+    const uint8_t* svh_u = vec + 2 * (2 * ne + nf);
+    for (int t = 0; t < nt; ++t) {
+        exl3_finish(isa, g_buf[t], svh_g, 0, nf);
+        exl3_finish(isa, u_buf[t], svh_u, 0, nf);
+        for (int r = 0; r < nf; ++r) {
+            const float g = g_buf[t][r], u = u_buf[t][r];
+            ff[t][r] = (g / (1.f + std::exp(-g))) * u;
+        }
+    }
 }
 
 void exl3_down_rows(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, const float* const* h, int nt,

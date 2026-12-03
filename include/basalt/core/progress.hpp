@@ -45,12 +45,27 @@ inline void release_gpu_waits(std::FILE* f) {
 /// Set when a release's GPU did not finish: the CUDA teardown of an ending engine would wait for that work forever,
 /// so an engine ending on an error leaves without it.
 inline std::atomic<bool>& gpu_left_running() { static std::atomic<bool> f{false}; return f; }
+/// What every abrupt exit runs once before it leaves - the serve code points it at the flight recorder's bounded
+/// last dump (host-only work, bounded by the callee, and never called with a lock held).
+using LastLookFn = void (*)(const char* why);
+inline std::atomic<LastLookFn>& last_look_fn() { static std::atomic<LastLookFn> f{nullptr}; return f; }
+inline std::atomic<bool>& last_look_done() { static std::atomic<bool> done{false}; return done; }
+/// Takes the once flag: the winner of the exchange dumps, every other caller (two exits racing, a nested exit) has
+/// already lost and returns at once - it never waits for the dump.
+inline bool take_last_look() { return !last_look_done().exchange(true, std::memory_order_acq_rel); }
+inline void last_look(const char* why) {
+    const LastLookFn fn = last_look_fn().load();
+    if (fn == nullptr) return;   // no recorder hooked up: nothing to look at
+    if (!take_last_look()) return;
+    fn(why);
+}
 /// Declared after the GPU's owners: a scope left (a return or an exception) with gpu_left_running() set ends the engine
 /// there, before their teardown runs.
 struct GpuLeftRunningExit {
     ~GpuLeftRunningExit() {
         if (!gpu_left_running().load()) return;
         basalt::log::error("basalt", "the GPU did not finish its work: ending without the CUDA teardown");
+        last_look("error");   // the recorder's last look, before the process is gone
         std::fflush(stdout);
         std::_Exit(1);
     }
@@ -75,10 +90,12 @@ inline void progress_tick() { progress().ticks.fetch_add(1, std::memory_order_re
 /// The exit code of an engine a watchdog stopped (a stall), so the server's death note says so.
 constexpr int kStallExit = 70;
 
-/// Ends the engine on purpose: the GPU's spin waits are released first, so no kernel outlives the process, and the
-/// exit is a return, not a fault.  A fault report of a process holding tens of GB of host and device memory is written
+/// Ends the engine on purpose: the recorder gets its one last look first (bounded by the callee, never waited for by
+/// another exit), the GPU's spin waits are released next, so no kernel outlives the process, and the exit is a return,
+/// not a fault.  A fault report of a process holding tens of GB of host and device memory is written
 /// from that process's own memory, so it stays - and keeps the device memory - until the report finishes or is dropped.
 [[noreturn]] inline void end_engine(int code) {
+    last_look(code == kStallExit ? "stall" : "error");
     release_gpu_waits(basalt::log::stream());
     std::fflush(stdout);
     std::fflush(basalt::log::stream());

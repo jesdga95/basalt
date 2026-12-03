@@ -440,23 +440,33 @@ __global__ void __launch_bounds__(32 * NWARP) exl3_rows_kernel(RowsArgs a) {
     exl3_rows_stage<K2, NWARP>(a, blockIdx.x, blockIdx.y, part);
 }
 
-// One 128 x 128 block (inputs kb, outputs nb) of a matrix in the original basis, a half of 64 outputs at a time in
-// shared memory, the Hadamard butterflies along the inputs and then along the outputs in the stage order of
-// the scalar hadamard128.  A half takes four passes: its 32 tiles decoded with the inputs' stage of 1; the inputs'
-// stages 2 to 16; the inputs' stages 32 and 64 with the outputs' stages 1 to 4; the outputs' stages 8 to 32, whose
-// results stay in registers.  The outputs' stage of 64 pairs the two halves, then fp16(suh * svh * value / 128) goes
-// to dst row (r * row_mul + matrix).  Grid (n_in / 128, n_out / 128, matrices), kDqT threads.  A row of the half is
-// 129 floats apart, so a warp's lanes, which take neighbouring rows or neighbouring inputs, fall in different banks.
+// One 128 x 128 block (input block kb, output block nb) of matrix M in the original basis: all the tile's 128 rows in
+// shared memory at once, a row's 129 floats apart so a warp's lanes, which take neighbouring rows, fall in different
+// banks.  Four passes, each with every thread busy: the 64 trellis tiles decoded with the inputs' stage of 1; the
+// inputs' stages 2 to 16; the inputs' stages 32 and 64 with the outputs' stages 1 to 4; the outputs' stages 8 to 32
+// with 64, whose pairing of rows r and r + 64, the scales and fp16(suh * svh * value / 128) finish in registers.
 constexpr int kDqRow = kHad + 1;
 constexpr int kDqHalf = kHad / 2;   // outputs a half
-constexpr int kDqT = 512;           // threads a block: one group of 16 or two of 8 each
+constexpr int kDqT = 512;           // threads a block
+constexpr size_t kDqSmem = (size_t) kHad * kDqRow * sizeof(float);   // the tile's rows
+
+constexpr int kDqBatch = 4;   // experts one dequantizer launch covers
+
+// One matrix of one expert: its trellis, its two scale vectors and where its rows go.  A launch covers the gate and up
+// matrices of up to kDqBatch experts, or their downs, so one launch has enough tiles to fill the SMs (a single
+// expert's gate and up are 200 tiles, about one per SM).
+struct DqMat {
+    const uint32_t* w;
+    const __half* suh;
+    const __half* svh;
+    uint16_t* dst;
+    int n_in, n_out, row_mul, row_add;
+    int nkb, blocks, base;   // input blocks, tiles, and this matrix's first tile in the launch
+};
 
 struct DqArgs {
-    const uint32_t* w[2];   // the matrices' trellises
-    const __half* suh[2];
-    const __half* svh[2];
-    uint16_t* dst;
-    int n_in, row_mul;
+    DqMat m[2 * kDqBatch];
+    int nm;
 };
 
 // the butterflies of stages 1 .. n / 2 over v[0], v[step], .. (n values)
@@ -473,42 +483,41 @@ __device__ __forceinline__ void dq_bfly(float* v, int step = 1) {
             }
 }
 
-// One 128 x 128 block (input block kb, output block nb) of matrix `mat`, over kDqT threads.
 template<int K2>
-__device__ void exl3_dequant_stage(const DqArgs& q, int kb, int nb, int mat) {
+__device__ void exl3_dequant_stage(const DqMat& M, int kb, int nb) {
     constexpr int W = 4 * K2;
-    const uint32_t* __restrict__ w = q.w[mat];
-    const __half* __restrict__ suh = q.suh[mat];
-    const __half* __restrict__ svh = q.svh[mat];
-    uint16_t* __restrict__ dst = q.dst;
-    const int n_in = q.n_in, row_mul = q.row_mul, row_add = mat;
-    __shared__ float sm[kDqHalf * kDqRow];   // [output of the half][input], rows kDqRow apart
+    const uint32_t* __restrict__ w = M.w;
+    const __half* __restrict__ suh = M.suh;
+    const __half* __restrict__ svh = M.svh;
+    uint16_t* __restrict__ dst = M.dst;
+    const int n_in = M.n_in, row_mul = M.row_mul, row_add = M.row_add;
+    extern __shared__ float sm[];   // [output of the tile][input], rows kDqRow apart
     const int t = threadIdx.x, warp = t >> 5, lane = t & 31;
     const int kt_n = n_in / 16;
-    float keep[16];
+    {   // the tile's 64 tiles over the warps; a lane's inputs r0, r0 + 1 and r0 + 8, r0 + 9 are stage 1's pairs
+        const int r0 = (lane & 3) * 2;
 #pragma unroll 1
-    for (int half = 0; half < 2; ++half) {
-        {   // the half's 32 tiles over the warps; a lane's inputs r0, r0 + 1 and r0 + 8, r0 + 9 are stage 1's pairs
-            const int r0 = (lane & 3) * 2;
-#pragma unroll 1
-            for (int j = warp; j < 32; j += kDqT / 32) {
-                const int kt = j & 7, n8 = j >> 3;
-                uint32_t st[8];
-                states8<K2>(w + ((size_t) (8 * nb + 4 * half + n8) * kt_n + 8 * kb + kt) * W, lane, st);
-                float* o = sm + (16 * n8 + (lane >> 2)) * kDqRow + 16 * kt + r0;
+        for (int j = warp; j < 64; j += kDqT / 32) {
+            const int kt = j & 7, n8 = j >> 3;
+            uint32_t st[8];
+            states8<K2>(w + ((size_t) (8 * nb + n8) * kt_n + 8 * kb + kt) * W, lane, st);
+            float* o = sm + (16 * n8 + (lane >> 2)) * kDqRow + 16 * kt + r0;
 #pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    const float a = mul1(st[2 * i]), c = mul1(st[2 * i + 1]);
-                    float* e = o + (i >> 1) * 8 * kDqRow + (i & 1) * 8;
-                    e[0] = a + c;
-                    e[1] = a - c;
-                }
+            for (int i = 0; i < 4; ++i) {
+                const float a = mul1(st[2 * i]), c = mul1(st[2 * i + 1]);
+                float* e = o + (i >> 1) * 8 * kDqRow + (i & 1) * 8;
+                e[0] = a + c;
+                e[1] = a - c;
             }
         }
-        __syncthreads();
-        {   // the inputs' stages 2 to 16: a row's 8 groups of 16 values 2 apart
-            const int g = t >> 6;
-            float* e = sm + (t & 63) * kDqRow + (g & 1) + ((g >> 1) << 5);
+    }
+    __syncthreads();
+    {   // the inputs' stages 2 to 16: a row's 8 groups of 16 values 2 apart, the tile's 1024 groups two a thread
+#pragma unroll
+        for (int u = 0; u < 2; ++u) {
+            const int idx = t + kDqT * u;
+            const int g = idx >> 7;
+            float* e = sm + (idx & 127) * kDqRow + (g & 1) + ((g >> 1) << 5);
             float v[16];
 #pragma unroll
             for (int m = 0; m < 16; ++m) v[m] = e[2 * m];
@@ -516,51 +525,65 @@ __device__ void exl3_dequant_stage(const DqArgs& q, int kb, int nb, int mat) {
 #pragma unroll
             for (int m = 0; m < 16; ++m) e[2 * m] = v[m];
         }
-        __syncthreads();
-        if (t < kDqT / 2) {   // 8 outputs x 4 inputs 32 apart: the inputs' stages 32 and 64, then the outputs' 1 to 4
-            float* e = sm + (t >> 5) * 8 * kDqRow + (t & 31);
-            float v[32];   // [input][output]
+    }
+    __syncthreads();
+    {   // 8 outputs x 4 inputs 32 apart: the inputs' stages 32 and 64, then the outputs' stages 1 to 4
+        float* e = sm + (t >> 5) * 8 * kDqRow + (t & 31);
+        float v[32];   // [input][output]
 #pragma unroll
-            for (int m = 0; m < 32; ++m) v[m] = e[(m & 7) * kDqRow + (m >> 3) * 32];
+        for (int m = 0; m < 32; ++m) v[m] = e[(m & 7) * kDqRow + (m >> 3) * 32];
 #pragma unroll
-            for (int r = 0; r < 8; ++r) dq_bfly<4>(v + r, 8);
+        for (int r = 0; r < 8; ++r) dq_bfly<4>(v + r, 8);
 #pragma unroll
-            for (int c = 0; c < 4; ++c) dq_bfly<8>(v + 8 * c);
+        for (int c = 0; c < 4; ++c) dq_bfly<8>(v + 8 * c);
 #pragma unroll
-            for (int m = 0; m < 32; ++m) e[(m & 7) * kDqRow + (m >> 3) * 32] = v[m];
+        for (int m = 0; m < 32; ++m) e[(m & 7) * kDqRow + (m >> 3) * 32] = v[m];
+    }
+    __syncthreads();
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {   // an input's 16 outputs 8 apart: stages 8 to 32, then 64, the scales, the rounding
+        const int idx = t + kDqT * i;
+        const int k = idx & 127, j = idx >> 7;
+        float v[16];
+#pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            v[m] = sm[(8 * m + j) * kDqRow + k];
+            v[8 + m] = sm[(kDqHalf + 8 * m + j) * kDqRow + k];
         }
-        __syncthreads();
+        dq_bfly<8>(v);
+        dq_bfly<8>(v + 8);
+        const int c = kb * kHad + k;
+        const float sc = __half2float(suh[c]);
 #pragma unroll
-        for (int i = 0; i < 2; ++i) {   // the outputs' stages 8 to 32: an input's 8 groups of 8 outputs 8 apart
-            const int k = t & 127, j = (t >> 7) + 4 * i;
-            float v[8];
-#pragma unroll
-            for (int m = 0; m < 8; ++m) v[m] = sm[(8 * m + j) * kDqRow + k];
-            dq_bfly<8>(v);
-            if (half == 0) {
-#pragma unroll
-                for (int m = 0; m < 8; ++m) keep[8 * i + m] = v[m];
-            } else {   // the outputs' stage of 64, the scales and the rounding
-                const int c = kb * kHad + k;
-                const float sc = __half2float(suh[c]);
-#pragma unroll
-                for (int m = 0; m < 8; ++m) {
-                    const int r = nb * kHad + 8 * m + j;
-                    const float a = keep[8 * i + m], b = v[m];
-                    const float v0 = (a + b) * 0.0078125f * sc * __half2float(svh[r]);
-                    const float v1 = (a - b) * 0.0078125f * sc * __half2float(svh[r + kDqHalf]);
-                    dst[(size_t) (r * row_mul + row_add) * n_in + c] = __half_as_ushort(__float2half(v0));
-                    dst[(size_t) ((r + kDqHalf) * row_mul + row_add) * n_in + c] = __half_as_ushort(__float2half(v1));
-                }
-            }
+        for (int m = 0; m < 8; ++m) {
+            const int r = nb * kHad + 8 * m + j;
+            const float a = v[m], b = v[8 + m];
+            const float v0 = (a + b) * 0.0078125f * sc * __half2float(svh[r]);
+            const float v1 = (a - b) * 0.0078125f * sc * __half2float(svh[r + kDqHalf]);
+            dst[(size_t) (r * row_mul + row_add) * n_in + c] = __half_as_ushort(__float2half(v0));
+            dst[(size_t) ((r + kDqHalf) * row_mul + row_add) * n_in + c] = __half_as_ushort(__float2half(v1));
         }
-        __syncthreads();
     }
 }
 
 template<int K2>
-__global__ void __launch_bounds__(kDqT) exl3_dequant_kernel(DqArgs q) {
-    exl3_dequant_stage<K2>(q, blockIdx.x, blockIdx.y, blockIdx.z);
+__global__ void __launch_bounds__(kDqT) exl3_dequant_kernel(DqArgs a) {
+    int i = 0;   // the matrix this tile belongs to (the launch's tiles are one flat list)
+    while (i + 1 < a.nm && blockIdx.x >= a.m[i].base + a.m[i].blocks) ++i;
+    const DqMat& M = a.m[i];
+    const int idx = (int) blockIdx.x - M.base;
+    exl3_dequant_stage<K2>(M, idx % M.nkb, idx / M.nkb);
+}
+
+// the tile's rows are more than the 48 KiB a block may take statically: ask for them as dynamic shared memory
+template<int K2>
+void set_smem() {
+    static bool done = false;
+    if (done) return;
+    (void) cudaFuncSetAttribute((const void*) exl3_dequant_kernel<K2>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                (int) kDqSmem);
+    check("exl3 dequantizer shared memory");
+    done = true;
 }
 
 #define EXL3_RATES(X) X(2) X(3) X(4) X(5) X(6) X(7) X(8) X(10) X(12) X(14) X(16)
@@ -584,11 +607,25 @@ void launch_rows(int k2, dim3 grid, cudaStream_t s, const RowsArgs& a) {
 
 size_t al256(size_t n) { return (n + 255) & ~(size_t) 255; }
 
-// matrices of one type and shape in the original basis: matrix m's row r is dst row (r * row_mul + m), n_in values
-void dequant_matrices(int type, const DqArgs& q, int n_mat, int n_out, cudaStream_t s) {
-    const dim3 grid((unsigned) (q.n_in / kHad), (unsigned) (n_out / kHad), (unsigned) n_mat);
+// Matrices of one type in the original basis: matrix m's row r is dst row (r * row_mul + row_add), n_in values, laid
+// out as one flat list of (input block, output block) tiles.
+void dequant_matrices(int type, DqArgs& a, int nm, cudaStream_t s) {
+    int base = 0;
+    for (int i = 0; i < nm; ++i) {
+        DqMat& M = a.m[i];
+        M.nkb = M.n_in / kHad;
+        M.blocks = M.nkb * (M.n_out / kHad);
+        M.base = base;
+        base += M.blocks;
+    }
+    a.nm = nm;
+    if (base <= 0) return;
     switch (cpu::exl3_k2(type)) {
-#define X(K2) case K2: exl3_dequant_kernel<K2><<<grid, kDqT, 0, s>>>(q); break;
+#define X(K2)                                                                                 \
+    case K2:                                                                                  \
+        set_smem<K2>();                                                                       \
+        exl3_dequant_kernel<K2><<<(unsigned) base, kDqT, kDqSmem, s>>>(a);                     \
+        break;
         EXL3_RATES(X)
 #undef X
         default: basalt::log::error("basalt", "exl3 dequantizer: type %d", type); std::exit(1);
@@ -687,20 +724,50 @@ void exl3_expert_grouped(const NativeExpertLayout& L, const unsigned long long* 
 }
 
 void exl3_dequant_gu_f16(const NativeExpertLayout& L, const void* blob, uint16_t* dst, void* stream) {
+    exl3_dequant_gu_f16_multi(L, &blob, &dst, 1, stream);
+}
+
+void exl3_dequant_gu_f16_multi(const NativeExpertLayout& L, const void* const* blobs, uint16_t* const* dst, int n,
+                               void* stream) {
+    if (n <= 0) return;
+    n = std::min(n, kDqBatch);
     const int ne = (int) L.n_embd, nf = (int) L.n_ff;
-    const uint8_t* b = (const uint8_t*) blob;
-    const __half* vec = (const __half*) (b + L.bytes - cpu::exl3_vec_bytes(ne, nf));
-    const DqArgs q{{(const uint32_t*) b, (const uint32_t*) (b + L.up_off)}, {vec, vec + ne + nf},
-                   {vec + ne, vec + 2 * ne + nf}, dst, ne, 2};
-    dequant_matrices(L.gu_type, q, 2, nf, (cudaStream_t) stream);
+    DqArgs a{};
+    for (int i = 0; i < n; ++i) {
+        const uint8_t* b = (const uint8_t*) blobs[i];
+        const __half* vec = (const __half*) (b + L.bytes - cpu::exl3_vec_bytes(ne, nf));
+        for (int mat = 0; mat < 2; ++mat) {   // row 2 r = gate r, row 2 r + 1 = up r
+            DqMat& M = a.m[2 * i + mat];
+            M.w = (const uint32_t*) (b + (mat ? L.up_off : 0));
+            M.suh = vec + (mat ? ne + nf : 0);
+            M.svh = vec + ne + (mat ? ne + nf : 0);
+            M.dst = dst[i];
+            M.n_in = ne; M.n_out = nf; M.row_mul = 2; M.row_add = mat;
+        }
+    }
+    dequant_matrices(L.gu_type, a, 2 * n, (cudaStream_t) stream);
 }
 
 void exl3_dequant_down_f16(const NativeExpertLayout& L, const void* blob, uint16_t* dst, void* stream) {
+    exl3_dequant_down_f16_multi(L, &blob, &dst, 1, stream);
+}
+
+void exl3_dequant_down_f16_multi(const NativeExpertLayout& L, const void* const* blobs, uint16_t* const* dst, int n,
+                                 void* stream) {
+    if (n <= 0) return;
+    n = std::min(n, kDqBatch);
     const int ne = (int) L.n_embd, nf = (int) L.n_ff;
-    const uint8_t* b = (const uint8_t*) blob;
-    const __half* vec = (const __half*) (b + L.bytes - cpu::exl3_vec_bytes(ne, nf)) + 2 * (ne + nf);
-    const DqArgs q{{(const uint32_t*) (b + L.down_off), nullptr}, {vec, nullptr}, {vec + nf, nullptr}, dst, nf, 1};
-    dequant_matrices(L.d_type, q, 1, ne, (cudaStream_t) stream);
+    DqArgs a{};
+    for (int i = 0; i < n; ++i) {
+        const uint8_t* b = (const uint8_t*) blobs[i];
+        const __half* vec = (const __half*) (b + L.bytes - cpu::exl3_vec_bytes(ne, nf)) + 2 * (ne + nf);
+        DqMat& M = a.m[i];
+        M.w = (const uint32_t*) (b + L.down_off);
+        M.suh = vec; M.svh = vec + nf;
+        M.dst = dst[i];
+        M.n_in = nf; M.n_out = ne; M.row_mul = 1; M.row_add = 0;
+    }
+    dequant_matrices(L.d_type, a, n, (cudaStream_t) stream);
 }
 
 }  // namespace basalt::kernels

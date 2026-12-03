@@ -227,7 +227,8 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
     const std::string& path = req.paths.front();
     if (!open_pack(path, pack_, err)) return {model::Status::Error, "inkling2: " + err};
     flags_ = req;
-    elastic_keep_ = inkling2::elastic_keep(req.sessions, batch_graphs_bytes(std::max(req.sessions, 1)), driver_floor());
+    // one slot's window graphs: a slot beside it counts its own as it takes a conversation (Session::ensure_positions)
+    elastic_keep_ = inkling2::elastic_keep(1, batch_graphs_bytes(std::max(req.sessions, 1)), driver_floor());
     if (req.vram_reserve_mib > 0) {
         const int floor = (int) (driver_floor() / kMiB);
         if (req.vram_reserve_mib < floor)

@@ -131,6 +131,7 @@ struct Prefill::Run::Chunk::Experts::Group {
     bool compute_fp4(size_t j, const uint8_t* blob_dev, int slot);
     bool compute_mmq(size_t j, const uint8_t* blob_dev, int slot);
     bool compute_fp16(size_t j, const uint8_t* blob_dev, int slot);
+    const uint8_t* resident_blob(size_t j);
     bool walk();
     void wait_issued(size_t k) { experts.wait_issued(k); }
     void give_back(size_t upto) { experts.give_back(upto); }
