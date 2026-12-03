@@ -14,6 +14,7 @@
 #include "basalt/core/progress.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
+#include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
 #include "basalt/log.hpp"
 #include <algorithm>
 #include <chrono>
@@ -50,7 +51,10 @@ static int gs_plan_bw(const ModelGeometry& g, int dev0, int dev1) {
     return HK - u1 * unit;
 }
 
-static int gs_plan(const ModelGeometry& g, int dev0, int dev1) { return g_gs_off ? 0 : gs_plan_bw(g, dev0, dev1); }
+static int gs_plan(const ModelGeometry& g, int dev0, int dev1) {
+    if (g_gs_off || basalt::kernels::loop_adapter().loaded()) return 0;
+    return gs_plan_bw(g, dev0, dev1);
+}
 
 // The split's start-time price, in ms per verify window.  It saves the main card's stream of the peer's heads' mixer
 // weights at its achieved bandwidth, less the peer item's growth per window token beyond the first.  Its reserve
@@ -59,7 +63,10 @@ static int gs_plan(const ModelGeometry& g, int dev0, int dev1) { return g_gs_off
 bool Verifier::gs_decide(const WeightTable& wt, const ModelGeometry& g, int dev0, int dev1, int max_t,
                          int64_t displaced) {
     g_gs_off = false;
-    if (dev1 < 0 || dev1 == dev0) return false;
+    if (dev1 < 0 || dev1 == dev0 || basalt::kernels::loop_adapter().loaded()) {
+        g_gs_off = basalt::kernels::loop_adapter().loaded();
+        return false;
+    }
     const int nk0 = gs_plan_bw(g, dev0, dev1);
     if (nk0 == 0) return false;
     constexpr double kMainEff = 0.71;        // the main card's achieved share of its bandwidth on the mixer

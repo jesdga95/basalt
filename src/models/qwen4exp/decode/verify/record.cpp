@@ -34,12 +34,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 bool Verifier::WindowRecorder::run() {
     using namespace basalt::kernels;
     if (!inputs()) return false;
+    loop_plan = build_loop_schedule(g.n_layers, g.qsa_interval, v_.lb_, v_.le_);
     fuse_head_gr = (v_.le_ == g.n_layers) && (v_.head_ != nullptr && v_.head_->loaded()) &&
                               !cvec().covers(g.n_layers - 1);
-    if (!pre(v_.lb_)) return false;
-    for (int64_t l = v_.lb_; l < v_.le_; ++l) {
-        if (!post(l)) return false;
-        if (l + 1 < v_.le_ && !pre(l + 1)) return false;
+    if (!pre(0)) return false;
+    for (size_t sidx = 0; sidx < loop_plan.size(); ++sidx) {
+        if (!post(sidx)) return false;
+        if (sidx + 1 < loop_plan.size() && !pre(sidx + 1)) return false;
     }
     if (lz_open) cudaStreamWaitEvent(cs, v_.lz_join_, 0);
     if (v_.le_ < g.n_layers) {   // a layer split's earlier stage: hand the residual on, no head

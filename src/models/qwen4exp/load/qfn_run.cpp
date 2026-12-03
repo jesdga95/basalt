@@ -74,8 +74,18 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         o.peer_device = o.peer_devices.front();
     }
     // the prompt-time layer split over the expert tier cards (PromptStage), every card a stage; with --batch a read splits
-    // only while no slot decodes
-    bool split_want = o.serve && o.peer_device >= 1;
+    // only while no slot decodes. Disabled with --loop-adapter so the recurrent core stays on one card.
+    bool split_want = o.serve && o.peer_device >= 1 && o.loop_adapter.empty();
+    if (!o.loop_adapter.empty()) {
+        if (split_mode) {
+            basalt::log::error("basalt generate", "--loop-adapter does not support gpu-mode split yet (use 1 GPU or gpu-mode peer)");
+            return 2;
+        }
+        if (o.batch > 0) {
+            basalt::log::error("basalt generate", "--loop-adapter does not support --batch > 0 yet");
+            return 2;
+        }
+    }
     basalt::core::PeerExperts::set_min_scratch((size_t) basalt::kernels::moe_hit_grouped_scratch_bytes(basalt::kernels::cpu::MAXT * 10, basalt::kernels::cpu::H, basalt::kernels::cpu::FF));
     basalt::core::set_peer_portable(o.peer_device >= 1 || split_mode);   // multi-GPU: the Portable flag on mapped host buffers only with a peer device (before any allocation)
     if (o.serve && o.conversation_cache_disk_mib > 0 && o.conversation_cache_dir.empty()) {

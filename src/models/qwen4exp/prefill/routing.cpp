@@ -15,8 +15,10 @@
 namespace basalt::prefill {
 using namespace detail;
 
-bool Prefill::Run::Chunk::moe(int64_t l, const core::LayerView& v) {
+bool Prefill::Run::Chunk::moe(const basalt::kernels::LoopStep& stp, const core::LayerView& v) {
     // ======================= MoE =======================
+    const int64_t l = stp.layer;
+    const int pass = stp.pass;
     const core::WeightRef *wr = need(v, "ffn_gate_inp.weight", err),
                           *wgi = need(v, "ffn_gate_inp_shexp.weight", err),
                           *wsg = need(v, "ffn_gate_shexp.weight", err),
@@ -24,6 +26,7 @@ bool Prefill::Run::Chunk::moe(int64_t l, const core::LayerView& v) {
                           *wsd = need(v, "ffn_down_shexp.weight", err);
     if (!wr || !wgi || !wsg || !wsu || !wsd) return false;
     if (!bf16_proj(m.gemm, wr, m.mixed_bf, m.logits, T, v.name("ffn_gate_inp.weight"), err)) return false;
+    if (loop_on) basalt::kernels::loop_lora_add(m.mixed, (int) N, m.logits, (int) m.g->n_expert, pass, l, basalt::kernels::LoopTarget::kMoeGate, (int) T, m.cs);
     route(m.logits, m.ids, m.w, T, m.g->n_expert, m.cs);
     if (m.hist_on) route_count(m.ids, T * K, m.hist + l * m.g->n_expert, (int) m.g->n_expert, m.cs);
     if (!publish_route(l)) return false;
@@ -37,7 +40,7 @@ bool Prefill::Run::Chunk::moe(int64_t l, const core::LayerView& v) {
             guess_for = l + 1;
         }
     }
-    if (!shared_expert(v, wgi, wsg, wsu, wsd)) return false;
+    if (!shared_expert(stp, v, wgi, wsg, wsu, wsd)) return false;
     Experts experts(*this, l);
     return experts.execute();
 }

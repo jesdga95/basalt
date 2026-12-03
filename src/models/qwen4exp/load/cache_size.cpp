@@ -109,7 +109,7 @@ int cache_size(Context& context) {
         if (o.serve && o.prompt_cache > 0 && !multi_gpu) {
             basalt::core::ConversationStateSizes zc;
             std::string ce;
-            if (basalt::core::conversation_state_sizes(g, zc, ce)) late_b += (int64_t) zc.gdn;
+            if (basalt::core::conversation_session_sizes(g, ss, zc, ce)) late_b += (int64_t) zc.gdn;
         }
         const int64_t base_b = reserve_b + ((int64_t) prefill_mib << 20) + mtp_bind + late_b;
         // the RAM copy of the experts the cache does not hold is page-locked and mapped, which takes device memory per
