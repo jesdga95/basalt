@@ -222,7 +222,9 @@ public:
             }
             if (!init_lane(err)) return false;
         }
-        {   // the peer prefill arena's pairs' real expert ids, read back for the per-chunk take (gpu-mode peer only)
+        {   // the peer prefill arena's pairs' real expert ids, read back for the per-chunk take (gpu-mode peer only).
+            // Sized for kPromptChunk-row chunks: the wide chunk needs one card and no peer (wide_possible), so a
+            // peer-mode read never takes it and its pairs never exceed kPromptChunk * n_used.
             bool any_arena = false;
             for (int l = 0; l < g_.n_layers; ++l) any_arena = any_arena || m_.layer_arena(l);
             if (any_arena && m_.peer_device() >= 0) {
@@ -355,21 +357,22 @@ public:
     // load-time map instead. Returns false when the real rows could not be read back (the read fails cleanly). A layer
     // the main card already copies in full takes nothing, whatever the price says.
     bool arena_take(const LayerWeights& w, int l, int pairs, int& take, std::vector<int32_t>& main_table, PeerTable& peer_table) {
-        if (cudaMemcpyAsync(arena_ids_, b().ids, (size_t) pairs * 4, cudaMemcpyDeviceToHost, strm()) != cudaSuccess ||
-            cudaStreamSynchronize(strm()) != cudaSuccess) {
-            fail_why_ = "the peer prefill arena's expert ids could not be read back: " + std::string(cudaGetErrorString(cudaGetLastError()));
-            return false;
-        }
         const int n_expert = g_.n_expert, k = g_.n_used;
         std::vector<uint8_t> peer_held_v((size_t) n_expert, 0);
         for (int e = 0; e < n_expert; ++e) peer_held_v[(size_t) e] = m_.peer_held(l, e) ? 1 : 0;
         const std::vector<int> run = peer_run_order(peer_held_v);
         const std::vector<int32_t>& slots = m_.spill().slot[(size_t) l];
-        if (m_.all_copied(l)) {   // the main card already holds every expert of the layer in a copy: it runs the whole window itself
-            take = 0;
+        if (m_.all_copied(l)) {   // the main card already holds every expert of the layer in a copy: it runs the whole
+            take = 0;             // window itself, and the readback below would only cost a sync to prove it
             main_table = main_slots(slots, run, 0);   // every slot kept: the take is zero, nothing is the peer's
             peer_table = PeerTable{};
             return true;
+        }
+        // The price needs this chunk's real routing, so the host waits for the router once here.
+        if (cudaMemcpyAsync(arena_ids_, b().ids, (size_t) pairs * 4, cudaMemcpyDeviceToHost, strm()) != cudaSuccess ||
+            cudaStreamSynchronize(strm()) != cudaSuccess) {
+            fail_why_ = "the peer prefill arena's expert ids could not be read back: " + std::string(cudaGetErrorString(cudaGetLastError()));
+            return false;
         }
         std::vector<int> expert_to_j((size_t) n_expert, -1);
         for (int j = 0; j < (int) run.size(); ++j) expert_to_j[(size_t) run[j]] = j;
@@ -975,7 +978,7 @@ private:
                         const std::vector<uint8_t> mask = want_slots(raw, main_table, g_.n_expert);
                         routed_.assign(mask.begin(), mask.end());
                         want = routed_.data();
-                    } else if (!(want = routed(pairs))) return false;
+                    } else if (!(want = routed(pairs, m_.spill().slot[(size_t) l]))) return false;
                 }
                 if (!m_.stage(l, want, strm(), stage_verdict(arena, peer), !beside_) ||
                     !ok(cudaMemsetAsync(w.experts + (uint64_t) g_.n_expert * w.expert_stride, 0, kSlotGuard, strm())))
@@ -1116,14 +1119,13 @@ private:
     }
 
     // The slots a short chunk's pairs route to, for the staging: the host waits for the router, as a short chunk reads only a
-    // part of a layer's RAM experts. Null when the readback failed.
-    const uint8_t* routed(int pairs) {
+    // part of a layer's RAM experts. Indexed by slot value, which is what the staging's want mask is indexed by: an expert id
+    // is a slot value only under an identity layout. Null when the readback failed.
+    const uint8_t* routed(int pairs, const std::vector<int32_t>& slot) {
         if (cudaMemcpyAsync(routed_ids_, b().ids, (size_t) pairs * 4, cudaMemcpyDeviceToHost, strm()) != cudaSuccess ||
             cudaStreamSynchronize(strm()) != cudaSuccess)
             return nullptr;
-        std::fill(routed_.begin(), routed_.end(), (uint8_t) 0);
-        for (int i = 0; i < pairs; ++i)
-            if (routed_ids_[i] >= 0 && routed_ids_[i] < g_.n_expert) routed_[(size_t) routed_ids_[i]] = 1;
+        routed_ = want_slots(std::vector<int32_t>(routed_ids_, routed_ids_ + pairs), slot, g_.n_expert);
         return routed_.data();
     }
 
@@ -1259,7 +1261,7 @@ private:
     float* hand_ = nullptr;       // the layer split: page-locked slots of a chunk's rows crossing between the cards
     int tap_slot0_ = 0;           // the first drafter tap's slot
     cudaEvent_t done_[2] = {};
-    int32_t* routed_ids_ = nullptr;   // page-locked: a short chunk's pairs by slot (routed)
+    int32_t* routed_ids_ = nullptr;   // page-locked: a short chunk's pairs' expert ids, as the router chose them
     std::vector<uint8_t> routed_;     // [slot] whether a pair of the chunk routes to it
     std::vector<int> next_spill_;     // [step] the next step whose layer has RAM experts (-1: none)
     int first_spill_ = -1;            // the first such step

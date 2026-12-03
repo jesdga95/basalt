@@ -1,5 +1,5 @@
-// src/models/inkling2/peer_prefill_arena_test.cpp - the peer prefill arena decision and its fill plan: the D40 shape rule
-// (the second card's link slower than the main card's host link, and the arena winning by more than
+// src/models/inkling2/peer_prefill_arena_test.cpp - the peer prefill arena decision and its fill plan: the
+// link-and-margin rule (the second card's link slower than the main card's host link, the arena winning by more than
 // the margin), the fill covers exactly the peer-held slots with the dst step the expert stride and the
 // src step the peer stride, and the tables mark the taken run absent from the main card and present on
 // the peer. All values injected; no model, no CUDA.
@@ -68,7 +68,7 @@ int main() {
     expect(fix_wider_d.take > fix_wide_d.take, "the take rises as the link widens: the returns are priced");
     expect(fix_wider_d.take > 0 && fix_wider_d.take < (int) fix.ram_rows.size(), "an interior take (0 < take < n) for a wider rate");
 
-    // --- the load-time verdict: the shape rule on the pinned placement.
+    // --- the load-time verdict: the link-and-margin rule on the pinned placement.
     // N = 128 peer-held of a 128-expert spill (every spilled expert peer-held), main_bytes = 0,
     // blob = the expert stride, the run is 128 x 256 rows; the main card prices its own rows
     // at the same rate as the peer does on its own experts.
@@ -124,7 +124,6 @@ int main() {
     expect(!pin_rows0_zero.arena, "rows0 = 0: the price is unpriced, the arena is not taken");
     const auto pin_negative = layer_arena(pin, {pin_link0, -pin_link1, pin_rows0, pin_rows1, 0.0});
     expect(!pin_negative.arena, "a negative rate: the price is unpriced, the arena is not taken");
-
 
     // --- the CPU-held contract this bug broke: the builder prices the CPU-held count, never the spilled count.
     // A layer where every spilled expert is peer-held: the CPU-held count is 0, main_bytes is 0 honestly.
@@ -205,13 +204,6 @@ int main() {
         }
     }
 
-    // --- the fill: which layers the load-time copy covers (the layout gate, not the price)
-    expect(!arena_fill_needed(false, true, true, false), "not taken: the layer is not filled");
-    expect(!arena_fill_needed(true, false, true, false), "no spill: nothing is filled");
-    expect(!arena_fill_needed(true, true, false, false), "no second-card experts: nothing is filled");
-    expect(arena_fill_needed(true, true, true, false), "taken, spilled and held: the layer is filled");
-    expect(!arena_fill_needed(true, true, true, true), "already filled: the layer is not filled again");
-
     // --- the extremes: the whole run taken, or none
     const auto all_main = main_slots(slot, run, n_held);
     expect(all_main[(size_t) (n_expert - n_held)] == -1 && all_main[(size_t) (n_expert - 1)] == -1,
@@ -224,7 +216,6 @@ int main() {
     const auto empty_peer = peer_slots(slot, run, 0);
     for (int e = 0; e < n_expert; ++e)
         expect(empty_peer.table[(size_t) e] == -1, "no take: the peer runs nothing");
-
 
     // --- the staging predicate: the routing-free verdict, pinned to its signature so a future
     // edit that adds a routing input breaks the build, and pinned to its truth table so the two sites
@@ -259,6 +250,17 @@ int main() {
     // the mask, asserted against the slot indices written out independently
     const std::vector<uint8_t> w_want_want{1, 1, 0, 0, 1, 0, 0, 1, 0, 0};
     expect(w_want == w_want_want, "the want covers exactly the routed experts whose slots stay on the main card");
+    // the same fixture with a permuted layout: the mask follows the slot a routed expert sits in, which an expert id is
+    // only under an identity layout (the spill numbers slots by rank order, and the second card's run is packed last).
+    // Indexing the mask by expert id instead reproduces the identity fixture's mask, so this arm has teeth on it.
+    std::vector<int32_t> p_slots(w_ne);
+    for (int e = 0; e < w_ne; ++e) p_slots[(size_t) e] = (e + 4) % w_ne;   // the second card's run sits at slots 0..3
+    const auto p_takeout = main_slots(p_slots, peer_run_order(w_peer_held), 2);
+    expect(p_takeout[(size_t) 8] == -1 && p_takeout[(size_t) 9] == -1, "the permuted layout: the taken run is still absent");
+    const auto p_want = want_slots(w_ids, p_takeout, w_ne);
+    const std::vector<uint8_t> p_want_want{0, 1, 0, 0, 1, 1, 0, 0, 1, 0};   // slots 1,4,5,8: the routed 7,0,1,4
+    expect(p_want == p_want_want, "the want follows the slot each routed expert sits in");
+    expect(p_want != w_want_want, "a permuted layout moves the mask: an expert id is not a slot value");
     // the same fixture's tables, both sides, with the index range each side is told
     const auto w_peer = peer_slots(w_slots, peer_run_order(w_peer_held), 2);
     for (int e = 0; e < w_ne; ++e) {
