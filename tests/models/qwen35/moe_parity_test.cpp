@@ -29,7 +29,9 @@ namespace fp4 = basalt::prefill::fp4;
 
 int main(int argc, char** argv) {
     if (argc < 2) return 77;
-    const int H = 2048, F = 512, E = 256, K = 8, N = argc > 2 ? std::atoi(argv[2]) : 256, kType = 40;
+    // the geometry from the command line, so the test can run at another model's shape (the 122B: H=3072, F=1024)
+    const int H = argc > 3 ? std::atoi(argv[3]) : 2048, F = argc > 4 ? std::atoi(argv[4]) : 512;
+    const int E = 256, K = 8, N = argc > 2 ? std::atoi(argv[2]) : 256, kType = 40;
     basalt::core::ModelFile file;
     basalt::core::ModelSources srcs;
     std::string err;
