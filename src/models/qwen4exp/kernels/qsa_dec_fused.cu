@@ -112,7 +112,7 @@ __device__ __forceinline__ void append_q8_row(float x, int d, long long pos, int
 template <bool TAB>
 __device__ __forceinline__ void indexer_append_row(const float* raw, int pos, const float* gamma, float epsilon,
                                                    float* tail, float* dead, float* pooled, int32_t* block_pos,
-                                                   int max_cells, const RopeArgs& ra, float* values, float* partials, int rope_off) {
+                                                   int max_cells, const RopeArgs& ra, float* values, float* partials) {
     const int d = threadIdx.x;
     if (pos < 0 || pos >= max_cells) return;
     const int slot = pos % R;
@@ -147,8 +147,8 @@ __device__ __forceinline__ void indexer_append_row(const float* raw, int pos, co
         if (d < ROT) {
             const int pair = d % (ROT / 2);
             float c, s;
-            if (!(TAB && rope_tab_cs(ra.rt, pos == 0 ? 0 : mrope_pos(ra.mtab, rope_pos + rope_off, pair), pair, c, s))) {
-                const float theta_extrap = (pos == 0 ? 0 : mrope_pos(ra.mtab, rope_pos + rope_off, pair)) * powf(ra.theta_scale, float(pair));
+            if (!(TAB && rope_tab_cs(ra.rt, pos == 0 ? 0 : mrope_pos(ra.mtab, rope_pos, pair), pair, c, s))) {
+                const float theta_extrap = (pos == 0 ? 0 : mrope_pos(ra.mtab, rope_pos, pair)) * powf(ra.theta_scale, float(pair));
                 rope_scaled_angle(theta_extrap, ra.freq_scale, ra.corr_low, ra.corr_high, ra.ext_factor, ra.mscale, pair, c, s);
             }
             const float a = values[pair], z = values[pair + ROT / 2];
@@ -292,10 +292,8 @@ __device__ __forceinline__ void kv_post_dev(const QsaDecKvPost& a, int n, int n_
     __syncthreads();
     for (int t = 0; t < n; ++t) {
         const int pos = __ldg(a.steps + (size_t) t * kStepCount + kStepPos);
-        // the slot's rows of the image position table: its rotary positions are staged as the table row, cell + offset
-        const int rope_off = a.pos_k != nullptr ? __ldg(a.pos_k + (size_t) t * (a.pos_stride > 0 ? a.pos_stride : n_kv)) - pos : 0;
         indexer_append_row<TAB>(a.idx_raw + (size_t) t * ID, pos, a.idx_k_norm, a.eps, a.tail, a.dead, a.pooled,
-                                a.block_pos, a.max_cells, ra, row, sums, rope_off);
+                                a.block_pos, a.max_cells, ra, row, sums);
         __syncthreads();
     }
 }

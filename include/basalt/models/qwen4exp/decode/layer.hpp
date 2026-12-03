@@ -43,7 +43,6 @@
 #include <cstdint>
 #include <functional>
 #include <string>
-#include <vector>
 #include "basalt/log.hpp"
 
 namespace basalt::core {
@@ -226,11 +225,6 @@ struct QsaState {
     /// The elastic KV (qsa_set_kv_elastic): the pool arrays above live in this arena's ranges, and only its first
     /// `cells()` cells are backed.  Null: the pools are carved from the session arena, all backed.
     KvArena* kv_arena = nullptr;
-    /// A session's pool arrays side by side in one range (QsaKvGroup): array i of this layer sits `page_mul` pages' bytes
-    /// apart from its next page, the page table holds logical page * `page_mul`, and `kv_group` is the range's arena (not
-    /// owned). `page_mul` 1: the arrays are this state's own, contiguous.
-    KvArena* kv_group = nullptr;
-    int64_t page_mul = 1;
     int64_t n_pages = 0;
     int64_t max_cells = 0;
 
@@ -294,24 +288,6 @@ void qsa_set_kv_int8(bool enabled);
 /// The elastic KV: states initialized while `floor_cells` > 0 (and not streamed, not a ring) put their K/V pools in a
 /// KvArena with the first `floor_cells` cells backed, instead of in the session arena; 0 turns it off.
 void qsa_set_kv_elastic(int64_t floor_cells);
-/// While set, an elastic state opens its ranges and backs nothing: its first cells are mapped by the first session_kv_map (a slot
-/// that holds no conversation costs no VRAM).
-void qsa_set_kv_lazy(bool lazy);
-/// One session's elastic states share their K/V pools: each pool array of every layer is a tenant of one range per page size
-/// (the pool arrays of equal page bytes interleave, tenant t at t pages' bytes into each page's stride), so a conversation
-/// maps one allocation granule for every granule's worth of positions and not a granule of every array of every layer. The
-/// session sets this while it initializes its states (`layers` of them); the first state opens the range, the rest take
-/// tenants, and the caller adopts `arena` (the session's `kv_group`). A format whose arrays do not interleave evenly takes
-/// per-state ranges as before. Null clears it.
-struct QsaKvGroup {
-    int64_t layers = 0;                 ///< the states that will take tenants
-    KvArena* arena = nullptr;           ///< opened by the first state
-    int64_t mul = 0;                    ///< tenants of every array group (the page table's multiplier)
-    std::vector<uint64_t> page_bytes;   ///< the arrays' page bytes, one entry for every group of equal size
-    std::vector<int64_t> taken;         ///< tenants taken so far per group
-    bool refused = false;               ///< the format does not interleave: states keep their own ranges
-};
-void qsa_set_kv_group(QsaKvGroup* group);
 int64_t qsa_kv_elastic();
 /// Frees a state's elastic KV (no-op without one).
 void qsa_state_release(QsaState& st);
