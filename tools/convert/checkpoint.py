@@ -28,6 +28,7 @@ import struct
 import numpy as np
 
 import model_sections as S
+import qwen4moe_spec as Q
 
 NVFP4 = S.NVFP4
 UNUSED, NORMAL, CONTROL, USER_DEFINED = 5, 1, 3, 4
@@ -347,13 +348,14 @@ class Tensor:
         return {"F32": 4 * n, "F16": 2 * n, "BF16": 2 * n, "Q8_0": n // 32 * 34, "Q6_K": n // 256 * 210}[self.type_name]
 
 
-def _index(how: str, n: int, first: int, v_heads: int = S.GDN_V_HEADS) -> np.ndarray | None:
+def _index(how: str, n: int, first: int, v_heads: int = S.GDN_V_HEADS, k_heads: int = S.GDN_K_HEADS,
+           head: int = S.GDN_HEAD) -> np.ndarray | None:
     if how in ("heads", "negexp"):
-        return S.gdn_block_source(v_heads)
+        return S.gdn_block_source(v_heads, k_heads)
     if how in ("vrows", "gconv"):
-        return S.gdn_index(n, first, v_heads)
+        return S.gdn_index(n, first, v_heads, k_heads, head)
     if how in ("zrows", "vcols"):
-        return S.gdn_index(n, 0, v_heads)
+        return S.gdn_index(n, 0, v_heads, k_heads, head)
     return None
 
 
@@ -365,9 +367,10 @@ class CheckpointDense:
     def __init__(self, ck: Checkpoint, q6k: bool = True, require_complete: bool = True):
         tc = ck.text
         self.ck, self.q6k = ck, q6k
-        if int(tc["linear_num_key_heads"]) != S.GDN_K_HEADS or int(tc["linear_num_value_heads"]) != S.GDN_V_HEADS \
-                or int(tc["linear_key_head_dim"]) != S.GDN_HEAD or int(tc["linear_value_head_dim"]) != S.GDN_HEAD:
-            raise S.ConvertError("the GDN head geometry differs from the GGUF head order this converter knows")
+        self.gdn = (int(tc["linear_num_key_heads"]), int(tc["linear_num_value_heads"]), int(tc["linear_key_head_dim"]))
+        if int(tc["linear_value_head_dim"]) != self.gdn[2] or self.gdn[1] % self.gdn[0]:
+            raise S.ConvertError("the GDN heads: key and value heads must share a width, value heads a multiple of key heads")
+        self.gdn_first = 2 * self.gdn[0] * self.gdn[2]      # q and k channels ahead of the value channels
         self.qk_rows = int(tc["indexer_n_heads"]) * int(tc["indexer_head_dim"])
         self.tensors: dict[str, Tensor] = {}
         self.sources: dict[str, str] = {}      # GGUF name -> how its checkpoint tensor stores its values
@@ -463,16 +466,16 @@ class CheckpointDense:
         need = [rule[0] for rule in GLOBAL.values()]
         ple_layers = {int(m.group(1)) for name in self.tensors for m in [re.match(r"blk\.(\d+)\.ple_", name)] if m}
         for l in range(n_layers):
-            if kinds[l] not in ("linear_attention", "full_attention"):
+            if kinds[l] != "linear_attention" and kinds[l] not in Q.QSA_NAMES:
                 raise S.ConvertError(f"config.json: layer {l} is {kinds[l]}")
             for key, rule in LAYER.items():
                 part = key.split(".")[0]
                 if part == "linear_attn" and kinds[l] != "linear_attention" \
-                        or part == "self_attn" and kinds[l] != "full_attention" \
+                        or part == "self_attn" and kinds[l] == "linear_attention" \
                         or part == "ple" and l not in ple_layers:
                     continue
                 need.append(f"blk.{l}.{rule[0]}")
-            if kinds[l] == "full_attention":
+            if kinds[l] in Q.QSA_NAMES:
                 need += [f"blk.{l}.indexer.q_proj.weight", f"blk.{l}.indexer.k_proj.weight"]
         missing = [n for n in need if n not in self.tensors]
         if missing:
@@ -504,7 +507,7 @@ class CheckpointDense:
             x = x + np.float32(1)
         if t.how == "negexp":
             x = (-np.exp(x.astype(np.float64))).astype(np.float32)
-        idx = _index(t.how, x.shape[0], 2 * S.GDN_K_HEADS * S.GDN_HEAD)
+        idx = _index(t.how, x.shape[0], self.gdn_first, self.gdn[1], self.gdn[0], self.gdn[2])
         if idx is not None:
             x = x[idx]
         return np.ascontiguousarray(x, dtype=np.float32)
@@ -535,11 +538,11 @@ class CheckpointDense:
         ne0, ne1 = t.ne
         step = max(1, VALUES_PER_JOB // ne0)
         kind = {"vrows": "rows", "zrows": "rows", "vcols": "cols"}.get(t.how)
-        first = 2 * S.GDN_K_HEADS * S.GDN_HEAD if t.how == "vrows" else 0
+        first = self.gdn_first if t.how == "vrows" else 0
         src = t.qsrc if t.qsrc is not None else {"kind": "bf16", "path": str(self.ck.t[t.src][0]),
                                                  "off": self.ck.t[t.src][1]}
         for r in range(0, ne1, step):
-            yield (src, ne0, ne1, r, min(step, ne1 - r), kind, first, t.type_name)
+            yield (src, ne0, ne1, r, min(step, ne1 - r), kind, first, t.type_name, self.gdn)
 
     def chunks(self, name, pool, depth: int = 64):
         for b in bounded_imap(pool, _mat_job, self.jobs(name), depth):
@@ -577,13 +580,13 @@ def _source_rows(src, ne0, ne1, rows: np.ndarray) -> np.ndarray:
 
 def _mat_job(args):
     """Rows [row0, row0 + rows) of a matrix [ne1, ne0] (rows or columns in the GGUF order) as Q6_K or Q8_0."""
-    src, ne0, ne1, row0, rows, kind, first, ty = args
+    src, ne0, ne1, row0, rows, kind, first, ty, (k_heads, v_heads, head) = args
     idx = np.arange(row0, row0 + rows)
     if kind == "rows":
-        idx = S.gdn_index(ne1, first)[idx]
+        idx = S.gdn_index(ne1, first, v_heads, k_heads, head)[idx]
     x = _source_rows(src, ne0, ne1, idx)
     if kind == "cols":
-        x = x[:, S.gdn_index(ne0, 0)]
+        x = x[:, S.gdn_index(ne0, 0, v_heads, k_heads, head)]
     x = np.ascontiguousarray(x, dtype=np.float32).reshape(-1)
     if not np.isfinite(x).all():
         return "a non-finite value"
@@ -702,16 +705,18 @@ def inference_kv(ck: Checkpoint) -> dict:
     }
 
 
-def model_kv(ck: Checkpoint, ple_dim: int, file_type: int, name: str | None) -> dict:
+def model_kv(ck: Checkpoint, file_type: int, name: str | None) -> dict:
     """The GGUF metadata the engine reads, from config.json, generation_config.json and the model card."""
     tc = ck.text
-    if tc.get("model_type") != "qwen4_exp_text":
-        raise S.ConvertError(f"config.json: model_type {tc.get('model_type')}, expected qwen4_exp_text")
+    try:
+        spec = Q.Spec.from_text_config(tc)
+    except Q.SpecError as e:
+        raise S.ConvertError(f"config.json: {e}") from None
     A = "qwen4exp."
     d = ck.dir
     gen = json.loads((d / "generation_config.json").read_text(encoding="utf-8")) if (d / "generation_config.json").is_file() else {}
     card = front_matter(d / "README.md")
-    kinds = tc["layer_types"]
+    kinds = spec.kinds
     ik = inference_kv(ck)
     ple_layers = sorted({int(m.group(1)) for k in ck.t for m in [re.match(r"model\.language_model\.layers\.(\d+)\.ple\.key_proj\.weight$", k)] if m})
     if len(ple_layers) != 1:
@@ -767,21 +772,24 @@ def model_kv(ck: Checkpoint, ple_dim: int, file_type: int, name: str | None) -> 
         A + "ssm.time_step_rank": int(tc["linear_num_value_heads"]),
         A + "ssm.inner_size": int(tc["linear_num_value_heads"]) * int(tc["linear_value_head_dim"]),
         A + "attention.recurrent_layers": [k == "linear_attention" for k in kinds],
-        A + "full_attention_interval": int(tc["full_attention_interval"]),
+        A + "full_attention_interval": next(i + 1 for i, k in enumerate(spec.kinds) if k == Q.QSA),
         A + "rope.dimension_count": ik[A + "rope.dimension_count"],
         A + "hyper_connection.count": int(tc["hc_count"]),
         A + "hyper_connection.low_rank": int(tc["hc_lowrank"]),
         A + "attention.indexer.head_count": int(tc["indexer_n_heads"]),
         A + "attention.indexer.key_length": int(tc["indexer_head_dim"]),
         A + "attention.indexer.top_k": int(tc["indexer_budget"]),
-        A + "attention.compress_ratios": [int(tc["indexer_compress_ratio"]) if k == "full_attention" else 0 for k in kinds],
+        A + "attention.compress_ratios": [spec.idx_ratio if k == Q.QSA else 0 for k in spec.kinds],
         A + "ple.layers": ple_layers,
         A + "ple.ngram_size": int(tc["ngram_size"]),
         A + "ple.heads_per_ngram": int(tc["heads_per_ngram"]),
         A + "ple.conv_kernel": int(tc["ple_conv_kernel_size"]),
         A + "ple.eos_token_id": ik[A + "ple.eos_token_id"],
         A + "ple.image_token_id": ik[A + "ple.image_token_id"],
-        A + "embedding_length_per_layer_input": ple_dim,
+        A + "embedding_length_per_layer_input": spec.ple_head_dim,
+        A + "expert_weights_norm": spec.norm_topk,
+        A + "ssm.output_gate_activation": spec.gate_act,
+        A + "rope.mrope_interleaved": spec.mrope_interleaved,
         A + "ple.layer_multipliers": [int(v) for v in ck.values(pe + "layer_multipliers")],
         A + "ple.head_offsets": [int(v) for v in ck.values(pe + "ngram_heads_offsets")],
         A + "ple.head_vocab_sizes": [int(v) for v in ck.values(pe + "ngram_heads_vocab_sizes")],
@@ -791,19 +799,22 @@ def model_kv(ck: Checkpoint, ple_dim: int, file_type: int, name: str | None) -> 
     return kv
 
 
-def ple_table(ck: Checkpoint, quant: str = "q8_0"):
-    """The n-gram table's reader: NVFP4 shards with one FP32 weight_scale_2 (PleNvfp4), or FP8 shards with one BF16
+def ple_table(ck: Checkpoint, dim: int, quant: str = "q8_0"):
+    """The n-gram table's reader: NVFP4 shards with one FP32 weight_scale_2 (PleNvfp4), FP8 shards with one BF16
     weight_scale (model_sections.PleFp8, given the files that hold them; a release that consolidated its files may
-    spread them over several)."""
+    spread them over several), or BF16 / F32 shards (PleFloat). `dim` is one n-gram head's width (Spec.ple_head_dim)."""
     if any(k.endswith("ngram_embedding.weight_scale_2") for k in ck.t):
-        return PleNvfp4(ck)
+        return PleNvfp4(ck, dim=dim)
+    if not any(k.endswith("ngram_embedding.weight_scale") for k in ck.t) \
+            and any(re.search(r"ngram_embedding\.shard_\d+\.weight$", k) for k in ck.t):
+        return PleFloat(ck, dim)
     hits = sorted({ck.t[k][0] for k in ck.t
                    if "ngram_embedding.shard_" in k or k.endswith("ngram_embedding.weight_scale")})
     if not any(k.endswith("ngram_embedding.weight_scale") for k in ck.t):
         raise S.ConvertError(f"{ck.dir}: no ngram_embedding.weight_scale")
     if not hits:
         raise S.ConvertError(f"{ck.dir}: no ngram_embedding shards")
-    return S.PleFp8([str(p) for p in hits], quant=quant)
+    return S.PleFp8([str(p) for p in hits], quant=quant, dim=dim)
 
 
 class PleNvfp4:
@@ -811,8 +822,8 @@ class PleNvfp4:
     with `.weight_scale`, UE4M3 per 16 values) and one FP32 `...ngram_embedding.weight_scale_2`, as Q8_0 rows: values
     are code x block scale x weight_scale_2, re-blocked per 32 values. The shards may sit in several files."""
 
-    def __init__(self, ck: Checkpoint, chunk_rows: int = 65536):
-        self.chunk_rows = chunk_rows
+    def __init__(self, ck: Checkpoint, chunk_rows: int = 65536, dim: int = S.PLE_DIM):
+        self.chunk_rows, self.dim = chunk_rows, dim
         g = [k for k in ck.t if k.endswith("ngram_embedding.weight_scale_2")]
         if len(g) != 1:
             raise S.ConvertError(f"{ck.dir}: {len(g)} ngram_embedding.weight_scale_2 tensors")
@@ -830,13 +841,14 @@ class PleNvfp4:
             k = f"{stem}shard_{i}."
             shape = ck.t[k + "weight"][3]
             rows = shape[0] if shape else 0
-            ck.need(k + "weight", "U8", (rows, S.PLE_DIM // 2))
-            ck.need(k + "weight_scale", "F8_E4M3", (rows, S.PLE_DIM // 16))
+            ck.need(k + "weight", "U8", (rows, dim // 2))
+            ck.need(k + "weight_scale", "F8_E4M3", (rows, dim // 16))
             w, s = ck.t[k + "weight"], ck.t[k + "weight_scale"]
             self.shards.append((w[0], w[1], s[0], s[1], rows))
         self.paths = sorted({x for w, _, s, _, _ in self.shards for x in (w, s)} | {ck.t[g[0]][0]})
         self.rows = sum(sh[4] for sh in self.shards)
-        self.nbytes = self.rows * (S.PLE_DIM // 32 * 34)
+        self.nbytes = self.rows * (dim // 32 * 34)
+        self.type_name, self.type_id = S.PLE_TYPES["q8_0"]
         self.conversion = {"src_type": "NVFP4", "dst_type": "Q8_0",
                            "method": "e2m1 code x ue4m3 scale per 16 x fp32 weight_scale_2, Q8_0 blocks of 32 "
                                      "(ggml reference rounding)", "scale": self.scale}
@@ -845,22 +857,68 @@ class PleNvfp4:
         for wp, wo, sp, so, rows in self.shards:
             for r in range(0, rows, self.chunk_rows):
                 n = min(self.chunk_rows, rows - r)
-                yield (str(wp), wo + r * S.PLE_DIM // 2, str(sp), so + r * S.PLE_DIM // 16, n, self.scale)
+                yield (str(wp), wo + r * self.dim // 2, str(sp), so + r * self.dim // 16, n, self.scale, self.dim)
 
     def chunks(self, pool, depth: int = 16):
         """The Q8_0 rows in order, made on `pool` with at most `depth` chunks in flight."""
         yield from bounded_imap(pool, _ple_nvfp4_job, self.jobs(), depth)
 
 
+class PleFloat:
+    """The n-gram table of a checkpoint that stores it as BF16 or F32 shards (`...ngram_embedding.shard_K.weight`, rows
+    of one head's width), as Q8_0 rows rounded once from the values."""
+
+    def __init__(self, ck: Checkpoint, dim: int, chunk_rows: int = 65536):
+        if dim % 32:
+            raise S.ConvertError(f"PLE rows of {dim} values are not whole blocks of 32")
+        self.chunk_rows, self.dim = chunk_rows, dim
+        found = {int(m.group(1)): k for k in ck.t for m in [re.search(r"ngram_embedding\.shard_(\d+)\.weight$", k)] if m}
+        missing = sorted(set(range(max(found) + 1)) - set(found))
+        if missing:
+            raise S.ConvertError(f"the PLE table lacks shards {missing[:8]} of {max(found) + 1}")
+        self.shards = []
+        for i in range(max(found) + 1):
+            _, _, dt, shape, _ = ck.t[found[i]]
+            if dt not in ("BF16", "F32") or len(shape) != 2 or shape[1] != dim:
+                raise S.ConvertError(f"{found[i]} is {dt} {shape}, expected BF16 or F32 rows of {dim}")
+            self.shards.append((ck.t[found[i]][0], ck.t[found[i]][1], dt, shape[0]))
+        self.paths = sorted({sh[0] for sh in self.shards})
+        self.rows = sum(sh[3] for sh in self.shards)
+        self.nbytes = self.rows * (dim // 32 * 34)
+        self.type_name, self.type_id = S.PLE_TYPES["q8_0"]
+        self.conversion = {"src_type": "BF16/F32", "dst_type": "Q8_0",
+                           "method": "Q8_0 blocks of 32 from the stored values (ggml reference rounding)"}
+
+    def jobs(self):
+        for path, off, dt, rows in self.shards:
+            w = 2 if dt == "BF16" else 4
+            for r in range(0, rows, self.chunk_rows):
+                yield (str(path), off + r * self.dim * w, dt, min(self.chunk_rows, rows - r), self.dim)
+
+    def chunks(self, pool, depth: int = 16):
+        yield from bounded_imap(pool, _ple_float_job, self.jobs(), depth)
+
+
+def _ple_float_job(args):
+    path, off, dt, rows, dim = args
+    if dt == "BF16":
+        x = S._bf16_to_f32(np.fromfile(path, dtype="<u2", count=rows * dim, offset=off))
+    else:
+        x = np.fromfile(path, dtype="<f4", count=rows * dim, offset=off)
+    if not np.isfinite(x).all():
+        raise S.ConvertError("the n-gram table holds a non-finite value")
+    return S.q8_0(x)
+
+
 def _ple_nvfp4_job(args):
     """Rows of an NVFP4 table shard as Q8_0. Code x block scale is exact in f32, so weight_scale_2 rounds each value
     once."""
-    wp, wo, sp, so, rows, scale = args
-    codes = np.fromfile(wp, dtype=np.uint8, count=rows * S.PLE_DIM // 2, offset=wo).reshape(rows, -1)
-    sc = np.fromfile(sp, dtype=np.uint8, count=rows * S.PLE_DIM // 16, offset=so).reshape(rows, -1)
+    wp, wo, sp, so, rows, scale, dim = args
+    codes = np.fromfile(wp, dtype=np.uint8, count=rows * dim // 2, offset=wo).reshape(rows, -1)
+    sc = np.fromfile(sp, dtype=np.uint8, count=rows * dim // 16, offset=so).reshape(rows, -1)
     if (sc & 0x80).any() or (sc == 0x7F).any():
         raise S.ConvertError(f"a UE4M3 scale with the sign bit set or NaN at {pathlib.Path(sp).name}+{so}")
-    v = np.empty((rows, S.PLE_DIM), np.uint8)
+    v = np.empty((rows, dim), np.uint8)
     v[:, 0::2], v[:, 1::2] = codes & 15, codes >> 4
     x = E2M1[v] * np.repeat(E4M3[sc], 16, axis=1) * np.float32(scale)
     if not np.isfinite(x).all():

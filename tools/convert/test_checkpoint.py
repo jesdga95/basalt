@@ -680,7 +680,7 @@ class PleNvfp4Test(unittest.TestCase):
         (self.d / "config.json").write_text("{}")
 
     def test_rows_from_both_files(self):
-        ple = C.ple_table(C.Checkpoint(self.d))
+        ple = C.ple_table(C.Checkpoint(self.d), S.PLE_DIM)
         self.assertIsInstance(ple, C.PleNvfp4)
         self.assertEqual((ple.rows, ple.nbytes), (8, 8 * 170))
         self.assertEqual([p.name for p in ple.paths], ["model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors"])
@@ -700,7 +700,7 @@ class PleNvfp4Test(unittest.TestCase):
         raw = bytearray(p.read_bytes())
         raw[base + head[self.STEM + "shard_1.weight_scale"]["data_offsets"][0]] |= 0x80
         p.write_bytes(bytes(raw))
-        ple = C.ple_table(C.Checkpoint(self.d))
+        ple = C.ple_table(C.Checkpoint(self.d), S.PLE_DIM)
         with self.assertRaisesRegex(S.ConvertError, "sign bit"):
             for j in ple.jobs():
                 C._ple_nvfp4_job(j)
@@ -710,7 +710,7 @@ class PleNvfp4Test(unittest.TestCase):
             d = Path(tmp)
             small_checkpoint(d, {self.STEM + "weight_scale": ("BF16", (1,), np.array([0x3C23], "<u2").tobytes()),
                                  self.STEM + "shard_0.weight": ("F8_E4M3", (2, S.PLE_DIM), bytes(2 * S.PLE_DIM))})
-            ple = C.ple_table(C.Checkpoint(d))
+            ple = C.ple_table(C.Checkpoint(d), S.PLE_DIM)
             self.assertIsInstance(ple, S.PleFp8)
             self.assertEqual(ple.paths, [d / "model-00001-of-00001.safetensors"])
             self.assertEqual(ple.conversion["src_type"], "F8_E4M3")
