@@ -115,12 +115,14 @@ def model_config(spec: ModelSpec, engine_bin: str) -> dict:
         if "vision/mmproj" not in mf.sections:
             raise ValueError("this model file has no vision projector (vision/mmproj); drop --vision")
         args.append("--vision")
-        cfg["vision"] = {"mode": "dynamic", "gpu": True}
+        cfg["vision"] = {"mode": "dynamic", "gpu": True, "engine_bin": cfg["engine_bin"]}
         return cfg
     v = vision_config(mf, engine_bin, sidecar=vision != "dynamic") if vision else None
     if v:
         v["mode"] = vision
         v["gpu"] = vision != "cpu"
+        if vision == "dynamic":
+            v["engine_bin"] = cfg["engine_bin"]         # the in-engine encoder is the engine process: name its image
         cfg["vision"] = v
         # dynamic: the engine encodes, opening the projector inside the model file itself; else the sidecar's
         # embeddings come in with each image

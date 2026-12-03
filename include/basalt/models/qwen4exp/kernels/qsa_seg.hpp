@@ -72,7 +72,8 @@ struct QsaSegTable {
     int n_rows = 0, n_seg = 0;
 };
 
-constexpr int kQsaSegMaxRows = 16;
+/// Rows and segments of one batch window the segment tables hold (the verifier's kVerifyMaxT).
+constexpr int kQsaSegMaxRows = 64;
 
 /// qsa_dec_kv_post's contract with the per-sequence fields (k_q .. block_pos, tail_snap, max_cells) taken from the
 /// row's slot; `a.tail_snap` non-null: each segment's indexer block first copies its slot's tail to the slot's

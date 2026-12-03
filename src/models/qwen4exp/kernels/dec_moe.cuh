@@ -11,6 +11,7 @@ namespace basalt::kernels {
 namespace {
 
 constexpr int kDmThreads = 256;
+static_assert(kVerifyDmMaxT * 10 <= kDmCap, "a window of the tail's rows fits its entry tables");
 
 __device__ __forceinline__ unsigned long long dm_clock() {
     unsigned long long t;
@@ -899,7 +900,7 @@ __device__ __forceinline__ void dm_down_item(const uint8_t* rows, int e0, int e1
     }
 }
 
-constexpr int kDmMaxEnt = kVerifyMaxT;   // entries of one group: at most one per token
+constexpr int kDmMaxEnt = kVerifyDmMaxT;   // entries of one group: at most one per token
 constexpr int kDmSpan = 64;               // down rows per work item
 
 struct DmShared {
@@ -1307,14 +1308,14 @@ template<int TY>
 __device__ __forceinline__ void dm_mix_rows_t(const uint8_t* w, size_t rb, int rows, int n_in, const block_q8_1* x, int xs,
                                               int nt, float* out, int ld, int gw, int nw, int lane) {
     const int nbk = n_in / Fmt<TY>::qk;
-    int off[kVerifyMaxT];
+    int off[kVerifyDmMaxT];
 #pragma unroll
-    for (int c = 0; c < kVerifyMaxT; ++c) off[c] = min(c, nt - 1) * xs;
+    for (int c = 0; c < kVerifyDmMaxT; ++c) off[c] = min(c, nt - 1) * xs;
     for (int r = gw; r < rows; r += nw) {
-        float s[kVerifyMaxT];
-        row_dot_multi<TY, kVerifyMaxT>(w + (size_t) r * rb, x, off, nt, nbk, lane, s);
+        float s[kVerifyDmMaxT];
+        row_dot_multi<TY, kVerifyDmMaxT>(w + (size_t) r * rb, x, off, nt, nbk, lane, s);
 #pragma unroll
-        for (int c = 0; c < kVerifyMaxT; ++c)
+        for (int c = 0; c < kVerifyDmMaxT; ++c)
             if (c < nt && lane == c) out[(size_t) c * ld + r] = s[c];
     }
 }
@@ -1338,16 +1339,16 @@ __device__ __forceinline__ void dm_mix_rows_m_t(const uint8_t* w, size_t rb, int
                                                 int xs, int nt, float* out, int ld, float (*sp)[kDmThreads / 32]) {
     constexpr int WB = kDmThreads / 32;
     const int nbk = n_in / Fmt<TY>::qk, lane = threadIdx.x & 31, wi = threadIdx.x / 32;
-    int off[kVerifyMaxT];
+    int off[kVerifyDmMaxT];
 #pragma unroll
-    for (int c = 0; c < kVerifyMaxT; ++c) off[c] = min(c, nt - 1) * xs;
+    for (int c = 0; c < kVerifyDmMaxT; ++c) off[c] = min(c, nt - 1) * xs;
     for (int r0 = blockIdx.x * WB; r0 < rows; r0 += gridDim.x * WB) {
         const int r = r0 + wi;
         if (r < rows) {
-            float s[kVerifyMaxT];
-            row_dot_multi<TY, kVerifyMaxT>(w + (size_t) r * rb, x, off, nt, nbk, lane, s);
+            float s[kVerifyDmMaxT];
+            row_dot_multi<TY, kVerifyDmMaxT>(w + (size_t) r * rb, x, off, nt, nbk, lane, s);
 #pragma unroll
-            for (int c = 0; c < kVerifyMaxT; ++c)
+            for (int c = 0; c < kVerifyDmMaxT; ++c)
                 if (c < nt && lane == c) sp[c][wi] = s[c];
         }
         __syncthreads();
