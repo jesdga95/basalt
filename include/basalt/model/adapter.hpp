@@ -156,6 +156,8 @@ struct PrefillRequest {
                                          ///< leave them part of the card
     bool between = false;                ///< other sessions' decode windows run between this read's chunks (on the same thread)
     bool others = false;                 ///< other sessions are decoding: their windows go on after this read
+    const int32_t* next_tokens = nullptr;///< optional: tokens of the next grid chunk right after tokens[0..n_tokens) for prefetch
+    int next_n = 0;                      ///< count of tokens at next_tokens (0: none)
 };
 
 /// The merged tokens of an encoded picture or video group: `nx` across, `ny` down (0: placed as a sequence).
@@ -173,6 +175,10 @@ public:
     /// positions) or at the read's end, each on a worker thread beside the other sessions' decode windows, so the model's
     /// prefill_chunk makes its card current itself and shares no scratch with decode windows; 0: reads stay exclusive.
     virtual int prefill_window_rows() const { return 0; }
+    /// Chunk grid of a batch admission while no other slot is actively decoding (still bounded for BYIELD). Defaults to
+    /// prefill_window_rows(); streaming-MoE models can return a wider chunk here so solo reads on slots >= 1 do not
+    /// stream their RAM expert tier twice as often.
+    virtual int prefill_alone_rows() const { return prefill_window_rows(); }
     /// The fewest rows of such a chunk that read beside the windows; a shorter chunk is read on the serving thread between
     /// rounds (a model that reads it as decode windows on the windows' scratch).
     virtual int prefill_beside_rows() const { return 1; }
@@ -187,7 +193,8 @@ public:
         return batch_rows();
     }
     /// True: the engine shapes this model's rounds by what they measured (serve's batch_plan.hpp): it cuts a round's windows into
-    /// groups (GroupPolicy) and lets a round run one row a slot, without drafts, where that gave more tokens a ms (SpecPolicy).
+    /// groups (GroupPolicy) and lets a round run one row a slot, without drafts (SpecPolicy), or one slot while the others wait
+    /// (SerialPolicy), where that gave more tokens a ms.
     /// For a model whose cost a row is not smooth in a window's rows (a device-planned tail that holds a few rows). False keeps
     /// main's rounds: one group up to batch_rows(), the cheapest a row where one wide window reads the weights once, and
     /// drafts every round (a model whose windows' bits depend on its drafter having seen every window keeps false).

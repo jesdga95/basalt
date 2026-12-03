@@ -120,7 +120,7 @@ class Base(unittest.TestCase):
         try:
             c.request("GET", path)
             r = c.getresponse()
-            return r.status, json.loads(r.read().decode())
+            return r.status, json.loads(r.read().decode()), dict(r.getheaders())
         finally:
             c.close()
 
@@ -179,11 +179,17 @@ class Routing(Base):
         self.assertEqual(self.events, [])
 
     def test_a_refused_request_causes_no_swap(self):
-        for path, field in (("/v1/chat/completions", {"temperature": -1}), ("/v1/messages", {"temperature": -1}),
-                            ("/v1/responses", {"temperature": -1})):
-            status, _ = self.post(path, {**ROUTES[path], **field, "model": "B"})
-            self.assertEqual(status, 400, path)
-        self.assertEqual(self.events, [])
+        swapped = []                                     # (path, field) of each refusal that started the model first
+        for field in ({"temperature": -1}, {"stop": ["a", "b", "c", "d", "e"]}, {"reasoning_budget_tokens": "x"},
+                      {"grammar": 'root ::= "x"'}):      # grammar: this server runs without --gbnf-grammar
+            for path in ROUTES:
+                status, _ = self.post(path, {**ROUTES[path], **field, "model": "B"})
+                self.assertEqual(status, 400, (path, field))
+                if self.events:
+                    swapped.append((path, *field))
+                    self.router.unload(self.svcs["B"])
+                    self.events.clear()
+        self.assertEqual(swapped, [])
 
     def test_models_lists_every_one_loaded_or_not(self):
         self.assertEqual(self.chat("A")[0], 200)
@@ -204,6 +210,14 @@ class Routing(Base):
         self.assertEqual(self.get("/metrics?model=C")[0], 404)
         self.assertEqual(self.get("/props?model=A")[1]["model_alias"], "A")
         self.assertEqual(self.get("/props?model=C")[0], 404)
+
+    def test_a_get_on_a_post_only_route_names_the_method(self):
+        """A connectivity check probes the endpoint with GET: that is a method mistake, not a missing path (#1220)."""
+        status, body, headers = self.get("/v1/chat/completions")
+        self.assertEqual(status, 405)
+        self.assertEqual(headers.get("Allow"), "POST")
+        self.assertIn("answers a POST", body["error"]["message"])
+        self.assertEqual(self.get("/v1/not-a-route")[0], 404)
 
     def test_history_stays_with_its_model(self):
         self.assertEqual(self.chat("A")[0], 200)

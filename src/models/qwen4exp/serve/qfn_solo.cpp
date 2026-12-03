@@ -119,12 +119,13 @@ Result QfnEngine::solo_window(int b, const basalt::model::DecodeRequest& r) {
     return {};
 }
 
-// the rows the request keeps: the draft length rule learns from them, then they commit
+// the rows the request keeps: the draft length rule learns from them, then they commit: the commit graph goes out once the
+// drafts' kernels are launched (solo_draft), or before whatever needs it first, so the draft runs ahead of it
 Result QfnEngine::solo_kept(int keep) {
     std::string e;
     solo_kept_ = keep;
     if (solo_T_ > 1 && solo_own_) solo_cum_.observe(solo_conf_, solo_T_ - 1, keep - 1);
-    if (!ver.commit(keep, e)) return {Status::Error, e};
+    if (!ver.commit_defer(keep, e)) return {Status::Error, e};
     return {};
 }
 
@@ -140,10 +141,16 @@ Result QfnEngine::solo_draft(int32_t anchor, int64_t pos, int n) {
     mtp.set_cum_th(solo_cum_.th());
     mtp.set_host_th(solo_cum_.th());
     if (const int32_t* top = ver.top_ids()) mtp.note_candidates(top, (a + 1) * basalt::core::Verifier::kTopIds);
-    if (solo_hook_ != nullptr) mtp.set_launch_hook(*solo_hook_);
+    std::string ce;
+    bool flushed = true;
+    mtp.set_launch_hook([this, &ce, &flushed, hook = solo_hook_] {
+        flushed = ver.commit_flush(ce);
+        if (hook != nullptr) (*hook)();
+    });
     const bool drafted = mtp.draft_from(ver.final_R_all(), solo_T_, solo_out, solo_pos_, a, solo_draft_, e, solo_conf_, &solo_chain_);
     mtp.set_launch_hook(nullptr);
     if (!drafted) return {Status::Error, e};
+    if (!flushed || !ver.commit_flush(ce)) return {Status::Error, ce};
     solo_n_ = solo_chain_;
     return {};
 }

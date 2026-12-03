@@ -461,6 +461,7 @@ class ProcessEngine:
         # admission state outlives engine processes: restart() re-runs this while requests wait on it
         if "ctl" not in self.__dict__:
             self.waiting = 0                            # requests waiting for ctl
+            self.admitting = 0
             self.wait_lens: list[list[int]] = []        # their prompt lengths
             self.ctl_epoch = 0                          # times ctl was taken
             self.ctl = threading.Lock()                 # one admission or solo request at a time
@@ -946,7 +947,7 @@ class ProcessEngine:
             return got
         finally:
             if have_ctl:
-                self.ctl.release()
+                self._release_control()
 
     @staticmethod
     def sampling_keys(sampling: dict) -> str:
@@ -1333,6 +1334,7 @@ class ProcessEngine:
             self.waiting += 1
             self.wait_lens.append(entry)
         beat = time.monotonic()
+        acquired = False
         try:
             while True:
                 if not self.alive() and not getattr(self, "starting", False):
@@ -1345,6 +1347,7 @@ class ProcessEngine:
                     with self.slot_cv:
                         shorter = any(e is not entry and e[0] * 2 <= plen for e in self.wait_lens)
                     if self.alive() and not shorter:
+                        acquired = True
                         break
                     self.ctl.release()                  # died or restarting while acquiring, or a shorter one goes first
                     turn = False
@@ -1361,10 +1364,17 @@ class ProcessEngine:
                 self.waiting = max(0, self.waiting - 1)
                 if entry in self.wait_lens:
                     self.wait_lens.remove(entry)
-        with self.slot_cv:
-            self.ctl_epoch += 1
-            self.slot_cv.notify_all()
+                if acquired:
+                    self.admitting = getattr(self, "admitting", 0) + 1
+                    self.ctl_epoch += 1
+                    self.slot_cv.notify_all()
         return True
+
+    def _release_control(self):
+        with self.slot_cv:
+            self.admitting = max(0, getattr(self, "admitting", 0) - 1)
+            self.slot_cv.notify_all()
+        self.ctl.release()
 
     SOLO_AGAIN_MAX = 2      # times a request alone in a slot returns to the solo path
     SOLO_AGAIN_MIN_LEFT = 32  # ... and only with this many tokens still allowed
@@ -1377,7 +1387,9 @@ class ProcessEngine:
                 ((self.info or {}).get("slot0_solo") and not (self.info or {}).get("solo_any_slot"))):
             return False
         with self.slot_cv:
-            return sum(1 for b in self.slot_busy if b) == 1 and self.waiting == 0
+            return (sum(1 for b in self.slot_busy if b) == 1 and self.waiting == 0
+                    and getattr(self, "admitting", 0) == 0 and len(self.admission) == 0
+                    and not getattr(self.admission, "room", None))
 
     def _shorter_waiting(self, plen: int, free: int = 1) -> bool:
         """A waiting prompt under half this length is worth giving way to, when `free` slots are free (the one it
@@ -1584,6 +1596,7 @@ class ProcessEngine:
                                     if holding:
                                         # never wait for a slot holding the control lines: a read that gave way
                                         # waits in its slot for them, and only its end frees that slot
+                                        self.admitting = max(0, getattr(self, "admitting", 0) - 1)
                                         self.ctl.release()
                                         holding = False
                                         self.slot_cv.notify_all()
@@ -1613,7 +1626,7 @@ class ProcessEngine:
                             note(slot)
                             self._yielded = None
                             yields += 1
-                            self.ctl.release()
+                            self._release_control()
                             holding = False
                             with self.slot_cv:
                                 ctl_epoch = self.ctl_epoch
@@ -1669,7 +1682,7 @@ class ProcessEngine:
                                 self.slot_busy[slot] = False
                                 self.slot_cv.notify_all()
                             slot, slot_gen = None, None
-                            self.ctl.release()
+                            self._release_control()
                             holding = False
                             beat = time.monotonic()
                             while not cancel.is_set():
@@ -1705,9 +1718,10 @@ class ProcessEngine:
                             self.admission.leave(ticket)
                         self.admission.room_leave(place)
                         self.slot_cv.notify_all()
-                self.ctl.release()
+                self._release_control()
                 holding = False
                 if not cont:
+                    self._carry_run(carry, first, last0, True)
                     return
                 notok = bool(self._ctl_result and len(self._ctl_result) > 2 and self._ctl_result[2])
                 gen0 = len(out) if notok else len(out) - 1  # the admission's token, if any; the slot feeds it first
@@ -1803,7 +1817,7 @@ class ProcessEngine:
             except EngineDied:
                 pass
             if holding:
-                self.ctl.release()
+                self._release_control()
             if reserved is not None and self.gen == reserved_gen:
                 if reserved == solo_slot:
                     self._solo_kept(solo_slot, run_size, out[run0:])
@@ -1929,7 +1943,7 @@ class ProcessEngine:
         mine = [b for b in free if session is not None and self.slot_owner.get(b) == session]
         if mine:
             top = best(mine)
-            if held_prefix(top) > 0:
+            if held_prefix(top) > 0 or self.slot_held[top] == 0:
                 return top
         unowned = [b for b in free if b not in self.slot_owner]   # slot_owner is keyed by slot
         if unowned:

@@ -34,7 +34,7 @@ struct llama_grammar_element {
     uint32_t value;
 };
 
-int main()
+int run_grammar_llama_state_test()
 {
     int n_checks = 0;
     std::vector<std::pair<std::string, uint32_t>> expected = {

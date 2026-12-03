@@ -262,6 +262,10 @@ public:
     /// Keep the first `n_keep` (1..T) tokens of the last window; advances `ss.ple_prev` by them.  `parts`: 1 launches
     /// the commit graph, 2 advances `ss.ple_prev` (3: both, in that order).
     bool commit(int n_keep, std::string& err, int parts = 3);
+    /// The commit with its graph launched later: `ss.ple_prev` advances now, the graph at commit_flush (the drafter's
+    /// launch hook, so the draft's kernels go first), or before anything that needs it (a window, wait_commit, a commit)
+    bool commit_defer(int n_keep, std::string& err);
+    bool commit_flush(std::string& err);
     /// the residency tables uploaded now (between windows) rather than at the next run()
     bool dm_presync(std::string& err) { return dm_ == nullptr || dm_sync(err); }
     /// Work queued on `s` after this call starts only once the window stream has run everything queued on it so far (the
@@ -628,6 +632,7 @@ private:
     bool landed_glue_ = true;             // every device-planned layer captured so far ran dec_moe_glue
     cudaEvent_t commit_done_ = nullptr;   // recorded after an async commit (set_commit_async); see wait_commit
     bool commit_pending_ = false;
+    int commit_deferred_ = 0;   ///< commit_defer's kept rows, its graph not launched yet
     // The async commit's own stream, after an event on cs_.  The next window's first node (the finisher) takes what the
     // commit has not claimed and returns once it is complete; h_pend_ is the epoch whose begin kernel has run.
     cudaStream_t cm_ = nullptr;

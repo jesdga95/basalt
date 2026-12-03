@@ -1545,7 +1545,7 @@ static void test_all(const std::string & title, std::function<void(const TestCas
     });
 }
 
-int main() {
+int run_grammar_llama_schema_test() {
     test_all("JSON schema conversion", [](const TestCase & tc) {
         std::string err;
         std::string grammar = json_schema_to_gbnf(tc.schema, err);

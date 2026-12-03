@@ -43,6 +43,12 @@ from serve.util.ui_state import UIState, stream_state
 
 CONTROL_BODY_MAX = 64 << 10                 # the body limit for control routes (/load, /unload, /api/pricing, ...)
 HOSTED_TOOLS_NOTED_MAX = 64                 # cap tracked unknown hosted-tool names per service
+# Routes that answer only a POST. A GET on one is a client that probed the address (a connectivity check from an
+# editor or an HTTP tool) rather than a path that does not exist, so it is told the method, not "not found" (#1220).
+POST_ONLY_PATHS = frozenset({
+    "/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/messages/count_tokens", "/v1/responses",
+    "/tokenize", "/detokenize", "/api/v1/generate", "/api/extra/generate/stream", "/api/extra/tokencount",
+})
 # Routes that mutate server/model state: require JSON + same-origin (or trusted origin) before reading any body
 OWN_PAGE_ROUTES = {
     "/api/monitor/clear": "the request monitor can be cleared",
@@ -370,7 +376,7 @@ def make_handler(target: Service | Router):
                 data = b"data: " + json.dumps({"error": err}, ensure_ascii=False).encode() + b"\n\ndata: [DONE]\n\n"
             self.wfile.write(data)
 
-        def _json(self, code, obj):
+        def _json(self, code, obj, headers=None):
             if getattr(self, "svc", None) is not None:
                 self.svc.monitor.json(code, obj)
             if self.sse_open:
@@ -379,6 +385,8 @@ def make_handler(target: Service | Router):
             self.send_response(code)
             self.send_header("Content-Type", "application/json")
             self._cors()
+            for k, v in (headers or {}).items():
+                self.send_header(k, v)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -531,6 +539,9 @@ def make_handler(target: Service | Router):
             elif path == "/v1/status":
                 if self._authorized():
                     self._json(200, {**router.shown().v1_status(), "models": router.models(), "swap": router.swap_status()})
+            elif path in POST_ONLY_PATHS:
+                self._json(405, {"error": {"type": "invalid_request_error",
+                                           "message": f"{path} answers a POST, not a GET"}}, headers={"Allow": "POST"})
             else:
                 self._json(404, {"error": {"message": "not found"}})
 
@@ -685,9 +696,9 @@ def make_handler(target: Service | Router):
                         self._json(409, {"error": {"type": "server_error", "message": str(e)}})
                     return
                 requested = req.get("model")
-                # llama.cpp's tokenizer routes name no model: the shown one's tokenizer, as /props describes it
+                # llama.cpp's tokenizer and template routes name no model: the shown one's tokenizer, as /props describes it
                 raw_model_optional = requested is None and path in (
-                    "/tokenize", "/detokenize", "/v1/completions", "/api/v1/generate",
+                    "/tokenize", "/detokenize", "/apply-template", "/v1/completions", "/api/v1/generate",
                     "/api/extra/generate/stream", "/api/extra/tokencount")
                 self.svc = router.shown() if raw_model_optional else router.service_for(requested)
                 if self.svc is None and not router.multi and isinstance(requested, str) and requested.strip():
@@ -725,6 +736,8 @@ def make_handler(target: Service | Router):
                         self._tokenize(req)
                     elif path == "/detokenize":
                         self._detokenize(req)
+                    elif path == "/apply-template":
+                        self._apply_template(req)
                     else:
                         self._json(404, {"error": {"message": "not found"}})
             except EngineError as e:                         # the engine failed: not the request's fault
@@ -901,15 +914,15 @@ def make_handler(target: Service | Router):
             self.svc.require_more_samplers(req)              # likewise a sampler the server was not started for
             checked_return_progress(req)                      # and a return_progress that is not a boolean
             max_new = _checked_max_tokens(req, "max_completion_tokens", "max_tokens")   # 0/-1: the rest of the context
+            req[GRAMMAR_KEY] = self._explicit_grammar(req, self.svc.grammar_for(
+                tools, req.get("tool_choice"), req.get("tools"), req.get("response_format")))
+            self.svc.reasoning_budget(req)                         # a bad value is a 400 before streaming
+            stop_strings(req)                                 # likewise a bad stop
             self._open_live("chatcmpl-" + uuid.uuid4().hex[:24], req)
             req[LOGPROBS_KEY] = checked_logprobs(req)         # and a bad logprobs / top_logprobs
             self._take_turn(bool(req.get("stream")))
             self.svc.load()
             req[BIAS_KEY] = checked_bias(req, self.svc.engine)     # a bad logit_bias is a 400 before streaming
-            req[GRAMMAR_KEY] = self._explicit_grammar(req, self.svc.grammar_for(
-                tools, req.get("tool_choice"), req.get("tools"), req.get("response_format")))
-            self.svc.reasoning_budget(req)                         # a bad value is a 400 before streaming
-            stop_strings(req)                                 # likewise a bad stop
             ids, thinking, max_new = self.svc.prepare(messages, tools, kw, max_new, force=force,
                                                  image_access=self._image_access())
             _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
@@ -1200,11 +1213,9 @@ def make_handler(target: Service | Router):
             if suffix is not None and not isinstance(suffix, str):
                 raise ValueError("suffix: a string")
             echo = bool(req.get("echo"))
-            max_new = int(req.get("max_tokens") if req.get("max_tokens") is not None
-                          else req.get("max_completion_tokens") or 0)
+            max_new = _checked_max_tokens(req, "max_tokens", "max_completion_tokens")   # 0/-1: the rest of the context
             stop = req.get("stop")
-            if stop is not None and not isinstance(stop, (str, list)):
-                raise ValueError("stop: a string or a list of strings")
+            stop_strings(req)                                 # a bad stop is a 400 before streaming, as in _openai
             sampling = self._sampling_from_raw(req, kobold=False)
             spec = self._request_grammar(req)
             if spec is not None:
@@ -1375,6 +1386,14 @@ def make_handler(target: Service | Router):
             except (IndexError, KeyError):
                 raise ValueError("tokens: an id outside the model's vocabulary") from None
             self._json(200, {"content": text})
+
+        def _apply_template(self, req):
+            """llama.cpp's /apply-template: render the chat template for `messages` (and optional `tools`,
+            `reasoning_effort`, `chat_template_kwargs`, etc.) without generating or taking a slot."""
+            messages, tools, kw = openai_to_messages(req)
+            tools, _ = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)
+            prompt, _ = self.svc.render_text(messages, tools, self.svc.thinking_kwargs(kw))
+            self._json(200, {"prompt": prompt})
 
         def _count_tokens(self, req):
             """Anthropic's token count: the rendered, tokenized prompt, without running the model."""
