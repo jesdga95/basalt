@@ -78,7 +78,7 @@ struct SegRow {
     int32_t n_keep;    // rows of the segment to commit
     int32_t slot;      // the sequence's slot
     int32_t pos;       // this row's position
-    const int32_t* tree_parent;   // optional [n] parent index per node (-1 for root) for batched tree verify
+    const int32_t* tree_parent = nullptr;   // optional [n] parent index per node (-1 for root) for batched tree verify
 };
 static_assert(sizeof(SegRow) == 40, "SegRow size");
 
