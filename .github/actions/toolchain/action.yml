@@ -12,8 +12,23 @@ inputs:
 runs:
   using: composite
   steps:
-    - name: CUDA toolkit (Linux)
+    - name: Prepare CUDA directory (Linux)
       if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        sudo mkdir -p /usr/local/cuda-13.0
+        sudo chown "$USER:$USER" /usr/local/cuda-13.0
+
+    - name: Cache CUDA toolkit (Linux)
+      id: cuda-linux-cache
+      if: runner.os == 'Linux'
+      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      with:
+        path: /usr/local/cuda-13.0
+        key: cuda-linux-${{ runner.arch }}-${{ inputs.cuda-version }}-v1
+
+    - name: CUDA toolkit (Linux)
+      if: runner.os == 'Linux' && steps.cuda-linux-cache.outputs.cache-hit != 'true'
       shell: bash
       run: |
         # the toolkit's Arm64 Linux packages are NVIDIA's "sbsa" repository
@@ -23,6 +38,17 @@ runs:
         sudo apt-get update
         sudo apt-get install -y --no-install-recommends ninja-build \
           cuda-nvcc-13-0 cuda-cudart-dev-13-0 cuda-crt-13-0 cuda-cccl-13-0 cuda-nvrtc-dev-13-0 libcublas-dev-13-0
+
+    - name: Configure CUDA environment (Linux)
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        if ! command -v ninja >/dev/null 2>&1; then
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build
+        fi
+        echo /usr/local/cuda-13.0/lib64 | sudo tee /etc/ld.so.conf.d/cuda-13-0.conf >/dev/null
+        sudo ldconfig
         echo /usr/local/cuda-13.0/bin >> "$GITHUB_PATH"
         echo CUDA_PATH=/usr/local/cuda-13.0 >> "$GITHUB_ENV"
 
