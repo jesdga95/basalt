@@ -1200,11 +1200,9 @@ def make_handler(target: Service | Router):
             if suffix is not None and not isinstance(suffix, str):
                 raise ValueError("suffix: a string")
             echo = bool(req.get("echo"))
-            max_new = int(req.get("max_tokens") if req.get("max_tokens") is not None
-                          else req.get("max_completion_tokens") or 0)
+            max_new = _checked_max_tokens(req, "max_tokens", "max_completion_tokens")   # 0/-1: the rest of the context
             stop = req.get("stop")
-            if stop is not None and not isinstance(stop, (str, list)):
-                raise ValueError("stop: a string or a list of strings")
+            stop_strings(req)                                 # a bad stop is a 400 before streaming, as in _openai
             sampling = self._sampling_from_raw(req, kobold=False)
             spec = self._request_grammar(req)
             if spec is not None:
