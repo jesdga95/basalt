@@ -431,6 +431,7 @@ public:
     std::optional<basalt::spec::DraftPolicy> bpolicy{};
     int64_t gp_rounds_ = 0;
     GroupPolicy gpolicy{};   ///< how a round's windows are cut into groups, from the windows' measured cost
+    SpecPolicy spolicy{};    ///< whether a round's slots draft, from the rounds' measured tokens a ms
     std::vector<basalt::kernels::SamplerParams> slot_sampling{};
     void slot_window_begin(int b, SlotWin& w, int limit);
     bool slot_window_finish(int b, SlotWin& w);

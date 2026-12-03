@@ -337,6 +337,27 @@ int main() {
         check(all_sound, "GroupPolicy: every window is in exactly one group within the cap");
     }
 
+    {   // SpecPolicy: the slots draft while drafted rounds give more tokens a ms, and stop where one row a slot gives more
+        const auto sim = [](basalt::program::serve::SpecPolicy& pol, double on, double off, int slots, int rounds) {
+            int drafted = 0;
+            for (int i = 0; i < rounds; ++i) {
+                const bool d = pol.draft(slots);
+                drafted += d;
+                pol.observe(100, 100.0 / (d ? on : off));
+            }
+            return drafted;
+        };
+        basalt::program::serve::SpecPolicy pays;
+        check(sim(pays, 0.40, 0.30, 4, 640) > 640 * 3 / 4, "SpecPolicy: drafts stay where they pay");
+        basalt::program::serve::SpecPolicy costs;
+        check(sim(costs, 0.28, 0.35, 8, 640) < 640 / 4, "SpecPolicy: one row a slot where drafts cost more than they return");
+        basalt::program::serve::SpecPolicy lone;
+        check(sim(lone, 0.1, 0.9, 1, 64) == 64, "SpecPolicy: a lone slot always drafts");
+        basalt::program::serve::SpecPolicy drift;
+        sim(drift, 0.28, 0.35, 8, 320);
+        check(sim(drift, 0.45, 0.30, 8, 640) > 640 / 2, "SpecPolicy: the drafts come back once they pay again");
+    }
+
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;
 }

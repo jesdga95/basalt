@@ -841,9 +841,12 @@ bool Runtime::batch_round() {
         std::printf("ERR %s\n", r.message.c_str());
         return false;
     }
-    // `cap`: the drafts' rows (round_rows); the groups take up to batch_cap rows, so a slot reading its prompt's forced rows
-    // is not held to a draft share
-    const int cap = std::min(batch_cap, slot_session(act[0]).round_rows(n_act));
+    const Clock::time_point round0 = Clock::now();
+    // `cap`: the drafts' rows (round_rows), or one row a slot when the rounds measured more without drafts; the groups take up
+    // to batch_cap rows, so a slot reading its prompt's forced rows is not held to a draft share
+    const bool measured = slot_session(act[0]).measured_rounds();
+    const bool spec = !measured || spolicy.draft(n_act);
+    const int cap = std::min(batch_cap, spec ? slot_session(act[0]).round_rows(n_act) : n_act);
     std::vector<SlotWin> wins;
     std::vector<int> rows;
     int spec_cap = 0, per_slot_cap = 0;
@@ -881,12 +884,14 @@ bool Runtime::batch_round() {
         }
     }
 
-    const bool measured = slot_session(act[0]).measured_rounds();
     const std::vector<std::vector<size_t>> groups =
         measured ? gpolicy.groups(rows, batch_cap, basalt::kernels::kWindowSegsMax) : batch_groups(rows, batch_cap);
     last_round_rows = 0;
     for (const int r : rows) last_round_rows += r;
-    if (measured && n_act > 1 && ++gp_rounds_ % 256 == 0) basalt::log::info("basalt batch", "round groups: %s", gpolicy.describe().c_str());
+    if (measured && n_act > 1 && ++gp_rounds_ % 256 == 0)
+        basalt::log::info("basalt batch", "round groups: %s; tokens a ms by slot class with drafts and without:%s", gpolicy.describe().c_str(),
+                          spolicy.describe().c_str());
+    int round_tokens = 0;
     double round_win_ms = 0.0;
     int round_win_rows = 0;
     for (const std::vector<size_t>& group : groups) {
@@ -932,6 +937,7 @@ bool Runtime::batch_round() {
             wins[i].solo = group.size() == 1;
             if (!slot_window_accept(act[i], wins[i])) return false;
             kept.push_back(wins[i].kept);
+            if (!wins[i].reading) round_tokens += wins[i].kept;
             // bound drafted tokens to what a slot's share of the batch window can verify next round; a confident round's
             // slots draft the most the rule may take, or, when every slot's least drafts pass the cap, the even share
             // batch_confident_shares leaves each
@@ -967,6 +973,7 @@ bool Runtime::batch_round() {
         basalt::model::beside_yield().store(false, std::memory_order_release);
     }
     if (measured && n_act > 1) gpolicy.observe_round(round_win_rows, round_win_ms);
+    if (measured) spolicy.observe(round_tokens, std::chrono::duration<double, std::milli>(Clock::now() - round0).count());
     return true;
 }
 

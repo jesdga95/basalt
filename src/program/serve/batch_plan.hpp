@@ -231,6 +231,65 @@ private:
     int last_key_ = 0, last_arms_ = 0;
 };
 
+/// Whether a round's slots draft, by what the rounds measured: a draft row's cost against what it returns depends on the
+/// model's window (a row of the same sequence, an expert tail that plans a wider window another way) and on its drafter (one
+/// pass for every slot or one slot at a time), so for each class of running slots (as GroupPolicy's classes) the rounds keep a
+/// running mean of the tokens a millisecond of the whole round gave with drafts and with one row a slot. An arm holds for a run
+/// of kRun rounds, whose first is not counted (its windows verify the drafts the round before made, or made none); each arm is
+/// measured kMinSamples times, then the faster one runs and every kRefreshRuns-th run tries the other, so the means follow the
+/// state. A lone slot always drafts (the solo loop's rule).
+class SpecPolicy {
+public:
+    static constexpr int kRun = 4, kMinSamples = 2, kRefreshRuns = 32;
+    /// Whether this round's `slots` running slots draft.
+    bool draft(int slots) {
+        if (slots < 2) {
+            key_ = -1;
+            return true;
+        }
+        const int key = GroupPolicy::klass(slots);
+        if (key != key_ || ++run_ >= kRun) {
+            if (key != key_) key_ = key;
+            run_ = 0;
+            ++runs_;
+            arm_ = pick(key);
+        }
+        return arm_ == 0;
+    }
+    /// The round gave `tokens` tokens in `ms`.
+    void observe(int tokens, double ms) {
+        if (key_ < 0 || run_ == 0 || tokens < 1 || ms <= 0.0) return;
+        const double v = (double) tokens / ms;
+        double& val = value_[key_][arm_];
+        int& n = n_[key_][arm_];
+        val = n == 0 ? v : val + kRate * (v - val);
+        if (n < 1 << 20) ++n;
+    }
+    /// The tokens a ms (x1) with drafts and with one row a slot for the classes measured; empty before any.
+    std::string describe() const {
+        std::string out;
+        char b[64];
+        for (int k = 0; k < GroupPolicy::kClasses; ++k) {
+            if (n_[k][0] + n_[k][1] == 0) continue;
+            std::snprintf(b, sizeof b, " [%d: %.3f %.3f]", k, value_[k][0], value_[k][1]);
+            out += b;
+        }
+        return out;
+    }
+private:
+    static constexpr double kRate = 0.15;
+    int pick(int key) const {
+        if (n_[key][0] < kMinSamples) return 0;
+        if (n_[key][1] < kMinSamples) return 1;
+        const int best = value_[key][1] > value_[key][0] ? 1 : 0;
+        return runs_ % kRefreshRuns == 0 ? 1 - best : best;
+    }
+    double value_[GroupPolicy::kClasses][2] = {};
+    int n_[GroupPolicy::kClasses][2] = {};
+    int key_ = -1, arm_ = 0, run_ = 0;
+    int64_t runs_ = 0;
+};
+
 /// Splits `rows` (with >= 2 windows) into two row-balanced microbatches of at most `cap` rows and `max_segs` segments
 /// each for 2-card split pipelining, keeping slot order inside each microbatch. Falls back to `batch_groups` when
 /// fewer than 2 windows exist or the windows do not fit into two groups.

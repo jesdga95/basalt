@@ -183,9 +183,11 @@ public:
         (void) slots;
         return batch_rows();
     }
-    /// True: the engine cuts a round's windows into groups by what the rounds measured (serve's GroupPolicy), for a model whose
-    /// cost a row is not smooth in a window's rows (a device-planned tail that holds a few rows). False keeps one group up to
-    /// batch_rows(), the cheapest a row where one wide window reads the weights once.
+    /// True: the engine shapes this model's rounds by what they measured (serve's batch_plan.hpp): it cuts a round's windows into
+    /// groups (GroupPolicy) and lets a round run one row a slot, without drafts, where that gave more tokens a ms (SpecPolicy).
+    /// For a model whose cost a row is not smooth in a window's rows (a device-planned tail that holds a few rows). False keeps
+    /// main's rounds: one group up to batch_rows(), the cheapest a row where one wide window reads the weights once, and
+    /// drafts every round (a model whose windows' bits depend on its drafter having seen every window keeps false).
     virtual bool measured_rounds() const { return false; }
     /// The windows reqs[0..n) of the distinct sessions[0..n) (sessions of one model, this one among them) as one batch, the
     /// model's weights read once: each session ends as after its own decode_window(reqs[i]). The windows' rows total at most
