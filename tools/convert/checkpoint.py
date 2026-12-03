@@ -21,6 +21,7 @@ checkpoint. The FP4-Local layout keeps its shards in a `tensors/` folder. Needs 
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import pathlib
 import re
@@ -39,6 +40,14 @@ QWEN35_HF_SPLIT = (r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]
 VALUES_PER_JOB = 1 << 22
 TYPE_ID = {"F32": 0, "F16": 1, "Q8_0": 8, "Q6_K": 14, "BF16": 30}
 E4M3 = S.fp8_e4m3_table()          # a code byte -> its float32 value (the two NaN codes are NaN)
+FP8_BLOCK = 128                     # Qwen's FP8 checkpoints: one `weight_scale_inv` per 128 x 128 block
+
+
+def fp8_block_dequant(codes: np.ndarray, scales: np.ndarray, rows, ne0: int) -> np.ndarray:
+    """E4M3 codes of the matrix rows `rows` (their row indices) times their 128 x 128 blocks' scales, as float32."""
+    rows = np.asarray(rows)
+    sr = scales[rows // FP8_BLOCK]                                     # [n, blocks along the row]
+    return E4M3[codes] * np.repeat(sr, FP8_BLOCK, axis=1)[:, :ne0]
 E2M1 = np.array([0, .5, 1, 1.5, 2, 3, 4, 6, -0., -.5, -1, -1.5, -2, -3, -4, -6], np.float32)
 CSF_FIXED, CSF_EXC = ".nvfp4_csf_fixed", ".nvfp4_csf_exceptions"
 
@@ -204,12 +213,21 @@ def _expert_job(args):
     for e in range(n):
         parts, tail = [], []
         for ent in entries[e]:
-            if ent[0] == "bf16":     # a BF16 matrix, quantized here
-                _, (wp, wo, (rows, cols)) = ent
-                raw = np.fromfile(wp, dtype="<u2", count=rows * cols, offset=wo).reshape(rows, cols)
-                x = S._bf16_to_f32(raw)
+            if ent[0] in ("bf16", "fp8b"):     # a BF16 or block-FP8 matrix, quantized here
+                if ent[0] == "bf16":
+                    _, (wp, wo, (rows, cols)) = ent
+                    raw = np.fromfile(wp, dtype="<u2", count=rows * cols, offset=wo).reshape(rows, cols)
+                    x = S._bf16_to_f32(raw)
+                else:
+                    _, (wp, wo, (rows, cols)), (sp, so, sdt) = ent
+                    sshape = (-(-rows // FP8_BLOCK), -(-cols // FP8_BLOCK))
+                    ns = sshape[0] * sshape[1]
+                    sc = (np.fromfile(sp, dtype="<f4", count=ns, offset=so) if sdt == "F32"
+                          else S._bf16_to_f32(np.fromfile(sp, dtype="<u2", count=ns, offset=so))).reshape(sshape)
+                    codes = np.fromfile(wp, dtype=np.uint8, count=rows * cols, offset=wo).reshape(rows, cols)
+                    x = fp8_block_dequant(codes, sc, np.arange(rows), cols)
                 if not np.isfinite(x).all():
-                    return f"a BF16 expert matrix with a non-finite value at {wp.name}+{wo}"
+                    return f"an expert matrix with a non-finite value at {wp.name}+{wo}"
                 w, sc, s2 = nvfp4_quantize(x)
                 tail.append(s2)
                 parts.append(nvfp4_rows(w, sc))
@@ -291,6 +309,23 @@ class CheckpointExperts:
             p = f"model.language_model.layers.{l}.mlp.experts."
             fused = p + "gate_up_proj" in ck.t
             per = p + "0.gate_proj.weight" in ck.t and ck.t[p + "0.gate_proj.weight"][2] == "BF16"
+            fp8 = p + "0.gate_proj.weight_scale_inv" in ck.t
+            if fp8:     # Qwen's FP8 release: per-expert E4M3 matrices with 128 x 128 block scales, quantized to NVFP4 here
+                layer = []
+                for e in range(self.n_expert):
+                    ex = {}
+                    for r in self.ROLES:
+                        n = f"{p}{e}.{r}.weight"
+                        rows, cols = shapes[r]
+                        ck.need(n, "F8_E4M3", shapes[r])
+                        si = f"{p}{e}.{r}.weight_scale_inv"
+                        if si not in ck.t or ck.t[si][2] not in ("F32", "BF16") or \
+                                ck.t[si][3] != [-(-rows // FP8_BLOCK), -(-cols // FP8_BLOCK)]:
+                            raise S.ConvertError(f"{si}: expected an F32 [{-(-rows // FP8_BLOCK)}, {-(-cols // FP8_BLOCK)}] block scale")
+                        ex[r] = ("fp8b", (ck.t[n][0], ck.t[n][1], shapes[r]), (ck.t[si][0], ck.t[si][1], ck.t[si][2]))
+                    layer.append(ex)
+                out.append(layer)
+                continue
             if not fused and not per:
                 if out:
                     raise S.ConvertError(f"layer {l} has NVFP4 experts after BF16 ones")
@@ -521,6 +556,16 @@ class CheckpointDense:
             return None, "f32"
         base = name[:-len(".weight")] if name.endswith(".weight") else name
         scale = base + ".weight_scale"
+        if dt == "F8_E4M3" and scale not in self.ck.t and base + ".weight_scale_inv" in self.ck.t:
+            # Qwen's FP8 releases: one FP32 scale per 128 x 128 block (`weight_scale_inv`, the factor the codes are multiplied by)
+            p, off, sdt, sshape, _ = self.ck.t[base + ".weight_scale_inv"]
+            rows, cols = shape[0], int(np.prod(shape[1:]))
+            if sdt not in ("F32", "BF16") or sshape != [-(-rows // FP8_BLOCK), -(-cols // FP8_BLOCK)]:
+                raise S.ConvertError(f"{name}: a block FP8 scale must be F32 [{-(-rows // FP8_BLOCK)}, {-(-cols // FP8_BLOCK)}], "
+                                     f"not {sdt} {sshape}")
+            return {"kind": "fp8b", "codes": (self.ck.t[name][0], self.ck.t[name][1]),
+                    "scales": np.asarray(self.ck.values(base + ".weight_scale_inv"), np.float32)}, \
+                "fp8 (E4M3 codes, one FP32 scale per 128 x 128 block)"
         if dt == "F8_E4M3":
             if scale not in self.ck.t:
                 raise S.ConvertError(f"{name} is F8_E4M3 and has no weight_scale")
@@ -658,6 +703,9 @@ def _source_rows(src, ne0, ne1, rows: np.ndarray) -> np.ndarray:
     if kind == "fp8":
         codes = np.memmap(cp, np.uint8, "r", offset=co, shape=(ne1, ne0))[rows]
         return E4M3[codes] * np.float32(src["scale"])
+    if kind == "fp8b":
+        codes = np.memmap(cp, np.uint8, "r", offset=co, shape=(ne1, ne0))[rows]
+        return fp8_block_dequant(codes, src["scales"], rows, ne0)
     if kind == "mxfp8":
         sp, so = src["scales"]
         codes = np.memmap(cp, np.uint8, "r", offset=co, shape=(ne1, ne0))[rows]
@@ -1068,3 +1116,144 @@ def _ple_nvfp4_job(args):
     if not np.isfinite(x).all():
         raise S.ConvertError("the NVFP4 table holds a non-finite value")
     return S.q8_0(x)
+
+
+# ------------------------------------------------------------------ the drafter (MTP layer) from the checkpoint
+class CheckpointMtp:
+    """The draft layer's sections (`mtp/dense`, its index, `mtp/experts`) from the checkpoint's own `mtp.*` tensors, in the
+    layout model_sections.Mtp writes from a fetched directory: every tensor but the experts by name, each at a multiple of
+    256 (norms F32 with the "+1" folded in, the projections MTP_Q8 names as Q8_0, the rest BF16), then one Q2_0 blob per
+    expert at the model's widths.  BF16 or block-FP8 tensors (the latter are dequantized and rounded to BF16 once)."""
+
+    tuned = None
+    tuned_sha256 = None
+
+    def __init__(self, ck: Checkpoint):
+        tc = ck.text
+        self.ck = ck
+        self.h, self.ff, self.ne = int(tc["hidden_size"]), int(tc["moe_intermediate_size"]), int(tc["num_experts"])
+        self.names = sorted(n for n in ck.t if n.startswith("mtp.") and not n.endswith("weight_scale_inv")
+                            and not re.match(r"mtp\.layers\.0\.mlp\.experts\.", n))
+        if not self.names:
+            raise S.ConvertError("the checkpoint has no mtp.* tensors")
+        p = "mtp.layers.0.mlp.experts."
+        self.fused = p + "gate_up_proj" in ck.t
+        if not self.fused and p + "0.gate_proj.weight" not in ck.t:
+            raise S.ConvertError(f"the checkpoint's drafter has neither {p}gate_up_proj nor {p}<e>.gate_proj.weight")
+        if self.fused:
+            for n, shp in ((p + "gate_up_proj", [self.ne, 2 * self.ff, self.h]), (p + "down_proj", [self.ne, self.h, self.ff])):
+                ck.need(n, "BF16", shp)
+        self.dense_lines: list[str] = []
+        self.dense_bytes = 0
+
+    def source_sha256(self) -> str:
+        h = hashlib.sha256()
+        for n in sorted(k for k in self.ck.t if k.startswith("mtp.")):
+            p, off, dt, shape, nb = self.ck.t[n]
+            h.update(f"{n} {dt} {shape} {p.name} {off} {nb}\n".encode())
+        return h.hexdigest()
+
+    def _bf16(self, name) -> np.ndarray:
+        """A tensor's values as BF16 bits (uint16), shaped."""
+        p, off, dt, shape, nb = self.ck.t[name]
+        if dt == "BF16":
+            return np.fromfile(p, dtype="<u2", count=nb // 2, offset=off).reshape(shape)
+        base = name[:-len(".weight")] if name.endswith(".weight") else name
+        if dt == "F8_E4M3" and base + ".weight_scale_inv" in self.ck.t and len(shape) == 2:
+            sc = np.asarray(self.ck.values(base + ".weight_scale_inv"), np.float32)
+            codes = np.fromfile(p, dtype=np.uint8, count=nb, offset=off).reshape(shape)
+            x = fp8_block_dequant(codes, sc, np.arange(shape[0]), shape[1])
+            return _round_bf16(x)
+        if dt == "F32":
+            return _round_bf16(np.fromfile(p, dtype="<f4", count=nb // 4, offset=off).reshape(shape))
+        raise S.ConvertError(f"{name} is {dt}; the drafter's tensors are read from BF16, F32 or block FP8")
+
+    def dense_chunks(self):
+        off = 0
+        for name in self.names:
+            short = name[len("mtp."):]
+            short = short[len("layers.0."):] if short.startswith("layers.0.") else short
+            u16 = self._bf16(name)
+            if u16.ndim == 1:      # norm weights: the Gemma RMSNorm "+1"
+                arr = S._bf16_to_f32(u16) + 1.0
+                raw, kind, rows, cols = arr.astype(np.float32).tobytes(), "f32", 1, arr.size
+            else:
+                u16 = u16.reshape(u16.shape[0], -1)
+                rows, cols = u16.shape
+                if short in S.MTP_Q8:
+                    raw, kind = S.q8_0(S._bf16_to_f32(u16)), "q8_0"
+                else:
+                    raw, kind = u16.tobytes(), "bf16"
+            pad = (-off) % 256
+            if pad:
+                yield b"\0" * pad
+                off += pad
+            yield raw
+            self.dense_lines.append(f"{short} {kind} {rows} {cols} {off} {len(raw)}")
+            off += len(raw)
+        self.dense_bytes = off
+
+    def dense_index(self) -> bytes:
+        return ("\n".join(self.dense_lines) + "\n").encode("utf-8")
+
+    @property
+    def expert_bytes(self) -> int:
+        return self.ne * 3 * (self.h * self.ff * 18 // 64)
+
+    def expert_chunks(self, pool=None, depth: int = 16):
+        """One Q2_0 blob per expert, each quantized on its own."""
+        p = "mtp.layers.0.mlp.experts."
+        if self.fused:
+            gu, dn = self.ck.t[p + "gate_up_proj"], self.ck.t[p + "down_proj"]
+            jobs = (("fused", (gu[0], gu[1]), (dn[0], dn[1]), self.h, self.ff, e) for e in range(self.ne))
+        else:
+            def mats(e):
+                return tuple(self._where(f"{p}{e}.{r}.weight") for r in ("gate_proj", "up_proj", "down_proj"))
+            jobs = (("per", mats(e), None, self.h, self.ff, e) for e in range(self.ne))
+        if pool is not None:
+            yield from bounded_imap(pool, _ck_mtp_expert_job, jobs, depth)
+            return
+        for j in jobs:
+            yield _ck_mtp_expert_job(j)
+
+    def _where(self, name):
+        p, off, dt, shape, nb = self.ck.t[name]
+        base = name[:-len(".weight")]
+        si = self.ck.t.get(base + ".weight_scale_inv")
+        return (p, off, dt, tuple(shape), None if si is None else (si[0], si[1], si[2], tuple(si[3])))
+
+
+def _round_bf16(x: np.ndarray) -> np.ndarray:
+    """float32 -> BF16 bits, round to nearest even."""
+    u = np.ascontiguousarray(x, dtype=np.float32).view(np.uint32)
+    return ((u + np.uint32(0x7FFF) + ((u >> np.uint32(16)) & np.uint32(1))) >> np.uint32(16)).astype("<u2")
+
+
+def _ck_mat(ent) -> np.ndarray:
+    """One drafter expert matrix (BF16 or block FP8) as float32."""
+    p, off, dt, shape, si = ent
+    n = int(np.prod(shape))
+    if dt == "BF16":
+        return S._bf16_to_f32(np.fromfile(p, dtype="<u2", count=n, offset=off)).reshape(shape)
+    if dt == "F8_E4M3" and si is not None:
+        sp, so, sdt, sshape = si
+        ns = int(np.prod(sshape))
+        sc = (np.fromfile(sp, dtype="<f4", count=ns, offset=so) if sdt == "F32"
+              else S._bf16_to_f32(np.fromfile(sp, dtype="<u2", count=ns, offset=so))).reshape(sshape)
+        codes = np.fromfile(p, dtype=np.uint8, count=n, offset=off).reshape(shape)
+        return fp8_block_dequant(codes, sc, np.arange(shape[0]), shape[1])
+    raise ValueError(f"a drafter expert matrix is {dt}")
+
+
+def _ck_mtp_expert_job(args):
+    how, a, b, h, ff, e = args
+    if how == "fused":
+        (gp, go), (dp, do) = a, b
+        g = S._bf16_to_f32(np.fromfile(gp, dtype="<u2", count=2 * ff * h, offset=go + e * 2 * ff * h * 2))
+        d = S._bf16_to_f32(np.fromfile(dp, dtype="<u2", count=h * ff, offset=do + e * h * ff * 2))
+    else:
+        gate, up, down = (_ck_mat(m) for m in a)
+        g, d = np.concatenate([gate, up]), down
+    g = S.q2_0(g).reshape(2 * ff, h // 64, 18)
+    d = S.q2_0(d).reshape(h, ff // 64, 18)
+    return S.mtp_blob(g, d)

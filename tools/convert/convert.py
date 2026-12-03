@@ -746,6 +746,19 @@ def from_checkpoint(a) -> None:
                 f"of {experts.n_expert}")
         if base_meta.get("gguf_kv", {}).get("tokenizer.ggml.tokens") != kv["tokenizer.ggml.tokens"]:
             die(f"{src}'s vocabulary differs from the checkpoint's; its drafter and vision sections would not fit")
+    # without a BASE the vision tower comes from the checkpoint, when it has one (--no-vision leaves it out)
+    vision = base is None and "model.visual.patch_embed.proj.weight" in ck.t and not a.no_vision
+    # and the drafter from its mtp.* tensors (the draft layer's sections at the model's widths)
+    ck_mtp = None
+    if base is None and not is_dense and any(n.startswith("mtp.") for n in ck.t):
+        try:
+            ck_mtp = C.CheckpointMtp(ck)
+        except S.ConvertError as e:
+            die(str(e))
+    if vision:
+        import checkpoint_qwen35 as Q35
+        if not (ck.dir / "preprocessor_config.json").is_file():
+            die(f"{ck.dir} has a vision tower and no preprocessor_config.json (its image mean and std); --no-vision leaves the tower out")
     partial, w = S.stage_pack(out)
     job = Job(w)
     ok = False
@@ -791,6 +804,18 @@ def from_checkpoint(a) -> None:
                         job.file(name, tuned)
                         continue
                     job.file(name, src, off, size)
+            if ck_mtp is not None:
+                job.chunks("mtp/dense", ck_mtp.dense_chunks())
+                job.bytes("mtp/dense.index", ck_mtp.dense_index())
+                job.chunks("mtp/experts", ck_mtp.expert_chunks(pool), ck_mtp.expert_bytes)
+            if vision:   # no BASE: the vision tower from the checkpoint, as the clip GGUF the encoder reads
+                mp, tv = Path(tmp) / "mmproj.gguf", Path(tmp) / "text_vocab.gguf"
+                Q35.mmproj(ck, mp, a.name or ck.dir.name)
+                Q35.text_vocab(kv, tv)
+                job.file("vision/mmproj", mp)
+                job.file("vision/text_vocab", tv)
+                vision_meta = {"mmproj": "vision/mmproj", "mmproj_bytes": mp.stat().st_size, "extra": ["vision/text_vocab"],
+                               "from": "checkpoint model.visual.* (projector qwen3vl_merger)"}
             job.hc8()
             for name, _, _, digest in w.entries:
                 if base is not None and name in base.sections and name.startswith(("mtp/", "vision/")) \
@@ -816,6 +841,11 @@ def from_checkpoint(a) -> None:
             }
             for k in ("mtp", "vision"):
                 meta[k] = base_meta.get(k)
+            if vision:
+                meta["vision"] = vision_meta
+            if ck_mtp is not None:
+                meta["mtp"] = {"source_sha256": ck_mtp.source_sha256(), "expert_format": "q2_0", "draft_vocab": False,
+                               "dense": {"tuning": None}, "from": "checkpoint mtp.*"}
             if tuned_sha:
                 meta["mtp"] = {**meta["mtp"], "dense": {"tuning": "self_distilled", "sha256": tuned_sha}}
             used = sorted({t.how for t in dense_src.tensors.values()})
