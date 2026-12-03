@@ -69,8 +69,8 @@ Slots come from the elastic KV: it serves several requests at once with no setti
 the whole context. Every `--kv` format serves its slots: `fp16` (resident) and `int8` run the slots' rows in shared windows, the rotated 4-bit
 formats (`q4_0`, `nvfp4`) and `k8v4`/`k8v5` have no shared-window attention kernel yet, so their slots take turns on the single-stream
 window (about a tenth below one stream's speed in total, not a gain from more streams). A slot backs the KV cells its conversation
-holds (its running state and as many cells again as it has, from the expert cache), an idle conversation's KV moves to RAM while
-the expert cache is short of what it gave to running ones, and the slots share one set of single-stream window graphs. Rounds of
+holds (its running state and as many cells again as it has, from the expert cache), an idle conversation's KV moves to RAM when
+a slot needs its room, and the slots share one set of single-stream window graphs. Rounds of
 several slots draft only where the rounds measured more tokens a second that way (continuous batching's `SpecPolicy`).
 
 ## Images and video

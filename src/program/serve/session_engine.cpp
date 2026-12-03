@@ -716,19 +716,6 @@ public:
                               s.kv_pool_line().c_str());
         return parked > 0;
     }
-    /// While the model's experts want room back from idle conversations (kv_room_idle): the longest idle one leaves VRAM
-    /// and the experts take the room. True when one left. Only between rounds: an idle engine keeps its conversations, the
-    /// next turn of one of them may come.
-    bool pool_yield_idle() {
-        const auto idle = pool_idle(-2, true);
-        if (idle.empty()) return false;
-        basalt::model::ModelSession& s = *sessions_[0];
-        if (s.kv_room_idle() == 0) return false;
-        pool_park(idle.front().second);
-        s.kv_room_take();
-        basalt::log::info("basalt serve", "KV pool: an idle conversation left VRAM for the experts (%s)", s.kv_pool_line().c_str());
-        return true;
-    }
     /// The active slots that sat out the last round for want of room (none: a new batch request is admitted).
     int pool_waiting() const {
         int n = 0;
@@ -1275,7 +1262,6 @@ bool SessionRuntime::next_batch_window() {
         sched_note();
         return true;
     }
-    (void) pool_yield_idle();   // one idle conversation a round, while the experts want room back
     const bool ok = batch_round();
     sched_note();
     return ok;

@@ -108,15 +108,6 @@ uint64_t QfnEngine::slot_room_wanted(int b, int64_t positions) {
     return add > room ? (uint64_t) (add - room) : 0;
 }
 
-// the expert cache's slots that gave their room to KV and are not back yet, past what is free
-uint64_t QfnEngine::room_idle_wanted() {
-    if (kv_floor <= 0 || !xcache.segmented()) return 0;
-    const int64_t gave = std::max<int64_t>(0, xcache.full_bytes() - xcache.mapped_bytes());
-    if (gave <= 0) return 0;
-    const int64_t room = room_above_reserve();
-    return gave > room ? (uint64_t) (gave - room) : 0;
-}
-
 int64_t QfnEngine::room_above_reserve() const {
     size_t free_b = 0, total_b = 0;
     basalt::core::gpu_mem_info(&free_b, &total_b);
