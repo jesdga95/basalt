@@ -52,7 +52,46 @@ constexpr int kStepTailTokens = 16;     // a tail shorter than this reads one de
         if (e_ != cudaSuccess) return fail(std::string(#call) + ": " + cudaGetErrorString(e_));         \
     } while (0)
 
-constexpr int kMaxWindow = kMaxT;   // rows one decode window verifies
+constexpr int kMaxWindow = kMaxT;   // rows one session's decode window verifies
+constexpr int kBatchRows = kMaxRows;   // rows of a batch window: the sessions' windows side by side
+
+// The window rows every session's windows share on one card (DsModel::window_rows): windows run one at a time, each to
+// its end, so the layers' rows, the router's and the head's live once a card, sized for a batch window, and a session
+// keeps only what lives with its conversation (its logits and drafter rows: fixed regions of the pool).
+struct WindowRows {
+    int dev = 0;
+    std::vector<void*> dev_allocs, host_allocs;
+    float *x = nullptr, *x2 = nullptr, *cur = nullptr, *normed = nullptr, *attn_out = nullptr, *moe_out = nullptr,
+          *sh_out = nullptr, *ffn_sum = nullptr, *coef_a = nullptr, *coef_f[2] = {nullptr, nullptr}, *hc_ws = nullptr,
+          *rlogits = nullptr, *rw = nullptr, *blogits = nullptr, *lp_buf = nullptr;
+    int32_t *ids = nullptr, *am_dev = nullptr;
+    void *am_ws = nullptr, *q8 = nullptr;
+    std::vector<float*> ekv;
+    std::vector<void*> eq8;
+    // host, on the first card's: the split hand-off's staging and the drafter's feature rows on their way to it
+    float *h_handoff = nullptr, *h_coef = nullptr, *h_feat = nullptr, *h_dfeat = nullptr;
+    ~WindowRows() {
+        core::OnDevice here(dev);
+        for (void* p : dev_allocs) cudaFree(p);
+        for (void* p : host_allocs) cudaFreeHost(p);
+    }
+    template <class P>
+    bool buf(P*& p, size_t count) {
+        void* v = nullptr;
+        if (cudaMalloc(&v, count * sizeof(*p)) != cudaSuccess) return false;
+        dev_allocs.push_back(v);
+        p = (P*) v;
+        return true;
+    }
+    template <class P>
+    bool host(P*& p, size_t count) {
+        void* v = nullptr;
+        if (cudaMallocHost(&v, count * sizeof(*p)) != cudaSuccess) return false;
+        host_allocs.push_back(v);
+        p = (P*) v;
+        return true;
+    }
+};
 
 class Session final : public model::BatchSession {
 public:
@@ -79,10 +118,6 @@ public:
         for (float* h : erow_h_) cudaFreeHost(h);
         if (h_next_) cudaFreeHost(h_next_);
         if (h_emb4_) cudaFreeHost(h_emb4_);
-        if (h_dfeat_) cudaFreeHost(h_dfeat_);
-        if (h_handoff_) cudaFreeHost(h_handoff_);
-        if (h_coef_) cudaFreeHost(h_coef_);
-        if (h_feat_) cudaFreeHost(h_feat_);
     }
 
     // One card's streams, graphs and buffers, freed with that card current: a graph belongs to the context of the
@@ -151,36 +186,40 @@ public:
         }
         // One pass per card: the first builds card 0's state in the members, set_card keeps it while the second
         // builds card 1's, and the session is back on card 0 when they are done.
+        if (!init_drafter(err)) return false;   // first: the cards' regions hold its feature rows
         for (int c = 0; c < nc_; ++c) {
             set_card(c);
             if (!init_card(c, err)) return false;
         }
         set_card(0);
-        if (!init_drafter(err)) return false;
         if (drafter_) {
-            for (int c = 0; c < nc_; ++c) {   // the feature rows, on the card whose target layers tap them
+            for (int c = 0; c < nc_; ++c) {
                 set_card(c);
-                if (!buf(dfeat_, (size_t) drafter_->feature_floats() * kDsparkWindow) ||
-                    cudaEventCreateWithFlags(&feat_ev_, cudaEventDisableTiming) != cudaSuccess ||
+                if (cudaEventCreateWithFlags(&feat_ev_, cudaEventDisableTiming) != cudaSuccess ||
                     (split_ && cudaEventCreateWithFlags(&feat_xfer_ev_, cudaEventDisableTiming) != cudaSuccess)) {
                     err = "out of memory for the drafter's feature rows";
                     return false;
                 }
             }
             set_card(0);
-            if (cudaHostAlloc((void**) &h_dfeat_, (size_t) drafter_->feature_floats() * kDsparkWindow * sizeof(float),
-                              cudaHostAllocPortable) != cudaSuccess) {
-                err = "out of memory for the drafter's feature rows";
-                return false;
-            }
         }
-        if (split_ && (cudaMallocHost((void**) &h_handoff_, (size_t) kMaxWindow * kHcMult * g_.n_embd * sizeof(float)) != cudaSuccess ||
-                       cudaMallocHost((void**) &h_coef_, (size_t) kMaxWindow * kHcCoef * sizeof(float)) != cudaSuccess ||
-                       (drafter_ && cudaMallocHost((void**) &h_feat_, (size_t) feat_layers_.size() * kMaxWindow * g_.n_embd *
-                                                                        sizeof(float)) != cudaSuccess))) {
+        // the shared host rows (on the first card's WindowRows): the drafter's features on their way to it, and the split's
+        // hand-off staging, each made once
+        WindowRows& wr = *rows_[0];
+        if (drafter_ && !wr.h_dfeat && !wr.host(wr.h_dfeat, (size_t) drafter_->feature_floats() * kDsparkWindow)) {
+            err = "out of memory for the drafter's feature rows";
+            return false;
+        }
+        if (split_ && !wr.h_handoff &&
+            (!wr.host(wr.h_handoff, (size_t) kBatchRows * kHcMult * g_.n_embd) || !wr.host(wr.h_coef, (size_t) kBatchRows * kHcCoef) ||
+             (drafter_ && !wr.host(wr.h_feat, feat_layers_.size() * kBatchRows * g_.n_embd)))) {
             err = "out of pinned memory for the split hand-off";
             return false;
         }
+        h_dfeat_ = wr.h_dfeat;
+        h_handoff_ = wr.h_handoff;
+        h_coef_ = wr.h_coef;
+        h_feat_ = wr.h_feat;
         return true;
     }
 
@@ -204,27 +243,83 @@ public:
         head_g_.assign((size_t) g_.n_layers * 2 * kMaxWindow * 2, nullptr);   // [lossy][T - 1][layer][with previous tail]
         tail_g_.assign((size_t) g_.n_layers * kMaxWindow, nullptr);
         constexpr int W = kMaxWindow;
-        bool ok = buf(x_, 4 * n * W) && buf(x2_, 4 * n * W) && buf(cur_, n * W) && buf(normed_, n * W) &&
-                  buf(attn_out_, n * W) && buf(moe_out_, n * W) && buf(sh_out_, n * W) && buf(ffn_sum_, n * W) &&
-                  buf(coef_a_, kHcCoef * W) && buf(coef_f_[0], kHcCoef * W) && buf(coef_f_[1], kHcCoef * W) &&
-                  buf(hc_ws_, hc_mixes_workspace_floats(W)) && buf(rlogits_, (size_t) g_.n_expert * W) &&
-                  buf(rw_, 64);
-        if (card == head_) {   // the head and its draws stand on the card that runs the last layer
-            ok = ok && buf(logits_, (size_t) g_.n_vocab * W) &&
-                 buf(lp_buf_, kernels::row_logprobs_scratch_floats(W, (int) g_.n_vocab) + (size_t) W * (kernels::kLogprobStride + 1));
-        }
+        // the session's own rows that live with its conversation, in the card's region of it: the logits on the head card,
+        // the drafter's feature rows on every card whose target layers tap them
+        const uint64_t logits_b = card == head_ ? ((uint64_t) g_.n_vocab * W * sizeof(float) + 255) & ~(uint64_t) 255 : 0;
+        const uint64_t dfeat_b = drafter_ ? (uint64_t) drafter_->feature_floats() * kDsparkWindow * sizeof(float) : 0;
+        op_[card] = make_kernel_ops(m_, err, card, logits_b + dfeat_b);
+        ops_ = op_[card].get();
+        if (!ops_) return false;
+        if (logits_b) logits_ = (float*) ops_->fixed_extra();
+        if (dfeat_b) dfeat_ = (float*) ((uint8_t*) ops_->fixed_extra() + logits_b);
         const EngramInfo& en = m_.pack().engram;
         const size_t cols = (size_t) en.hash.n_cols() * 256;
+        // the card's window rows, made by the first session on it
+        std::shared_ptr<void>& shared = m_.window_rows(card);
+        if (!shared) {
+            auto w = std::make_shared<WindowRows>();
+            w->dev = cs_[(size_t) card].dev;
+            constexpr int B = kBatchRows;
+            bool ok = w->buf(w->x, 4 * n * B) && w->buf(w->x2, 4 * n * B) && w->buf(w->cur, n * B) && w->buf(w->normed, n * B) &&
+                      w->buf(w->attn_out, n * B) && w->buf(w->moe_out, n * B) && w->buf(w->sh_out, n * B) &&
+                      w->buf(w->ffn_sum, n * B) && w->buf(w->coef_a, kHcCoef * B) && w->buf(w->coef_f[0], kHcCoef * B) &&
+                      w->buf(w->coef_f[1], kHcCoef * B) && w->buf(w->hc_ws, hc_mixes_workspace_floats(B)) &&
+                      w->buf(w->rlogits, (size_t) g_.n_expert * B) && w->buf(w->rw, (size_t) 8 * B) && w->buf(w->ids, (size_t) 8 * B);
+            if (card == head_) {   // the head and its draws stand on the card that runs the last layer
+                ok = ok && w->buf(w->blogits, (size_t) g_.n_vocab * B) &&
+                     w->buf(w->lp_buf, kernels::row_logprobs_scratch_floats(W, (int) g_.n_vocab) + (size_t) W * (kernels::kLogprobStride + 1)) &&
+                     w->buf(w->am_dev, (size_t) W);
+                uint8_t* ws = nullptr;
+                ok = ok && w->buf(ws, argmax_workspace_bytes()) && cudaMemset(ws, 0, argmax_workspace_bytes()) == cudaSuccess;
+                w->am_ws = ws;
+            }
+            for (size_t k = 0; ok && k < en.layers.size(); ++k) {   // a segment's Engram rows at a time (at most W)
+                float* kv = nullptr;
+                uint8_t* q = nullptr;
+                ok = w->buf(kv, 5 * n * W) && w->buf(q, kernels::native_q8_1_bytes((int) cols, W));
+                w->ekv.push_back(kv);
+                w->eq8.push_back(q);
+            }
+            uint8_t* q8 = nullptr;
+            ok = ok && w->buf(q8, std::max<size_t>(kernels::native_q8_1_bytes((int) std::max<size_t>(cols, n), B), 1 << 16));
+            w->q8 = q8;
+            if (!ok) {
+                err = "out of device memory for the window rows";
+                return false;
+            }
+            shared = w;
+        }
+        rows_[(size_t) card] = std::static_pointer_cast<WindowRows>(shared);
+        const WindowRows& wr = *rows_[(size_t) card];
+        x_ = wr.x;
+        x2_ = wr.x2;
+        cur_ = wr.cur;
+        normed_ = wr.normed;
+        attn_out_ = wr.attn_out;
+        moe_out_ = wr.moe_out;
+        sh_out_ = wr.sh_out;
+        ffn_sum_ = wr.ffn_sum;
+        coef_a_ = wr.coef_a;
+        coef_f_[0] = wr.coef_f[0];
+        coef_f_[1] = wr.coef_f[1];
+        hc_ws_ = wr.hc_ws;
+        rlogits_ = wr.rlogits;
+        rw_ = wr.rw;
+        ids_ = wr.ids;
+        q8_ = wr.q8;
+        bool ok = true;
+        if (card == head_) {
+            blogits_ = wr.blogits;
+            lp_buf_ = wr.lp_buf;
+            am_dev_ = wr.am_dev;
+            am_ws_ = wr.am_ws;
+        }
         for (size_t k = 0; ok && k < en.layers.size(); ++k) {
             float* d = nullptr;
-            float* kv = nullptr;
-            void* q = nullptr;
-            ok = cudaHostGetDevicePointer((void**) &d, erow_h_[k], 0) == cudaSuccess && buf(kv, 5 * n * W) &&
-                 cudaMalloc(&q, kernels::native_q8_1_bytes((int) cols, W)) == cudaSuccess;
-            if (q) allocs_.push_back(q);
+            ok = cudaHostGetDevicePointer((void**) &d, erow_h_[k], 0) == cudaSuccess;
             erow_d_.push_back(d);
-            ekv_.push_back(kv);
-            eq8_.push_back(q);
+            ekv_.push_back(wr.ekv[k]);
+            eq8_.push_back(wr.eq8[k]);
             eng_ev_.push_back(nullptr);
             ok = ok && cudaEventCreateWithFlags(&eng_ev_.back(), cudaEventDisableTiming) == cudaSuccess;
         }
@@ -233,32 +328,11 @@ public:
              cudaStreamCreateWithFlags(&row_st_, cudaStreamNonBlocking) == cudaSuccess &&
              cudaEventCreateWithFlags(&row_ev_[0], cudaEventDisableTiming) == cudaSuccess &&
              cudaEventCreateWithFlags(&row_ev_[1], cudaEventDisableTiming) == cudaSuccess;
-        void* v = nullptr;
-        ok = ok && cudaMalloc(&v, 64 * sizeof(int32_t)) == cudaSuccess;
-        ids_ = (int32_t*) v;
-        if (v) allocs_.push_back(v);
-        if (card == head_) {
-            v = nullptr;
-            ok = ok && cudaMalloc(&v, W * sizeof(int32_t)) == cudaSuccess;
-            am_dev_ = (int32_t*) v;
-            if (v) allocs_.push_back(v);
-            v = nullptr;
-            ok = ok && cudaMalloc(&v, argmax_workspace_bytes()) == cudaSuccess && cudaMemset(v, 0, argmax_workspace_bytes()) == cudaSuccess;
-            am_ws_ = v;
-            if (v) allocs_.push_back(v);
-        }
-        v = nullptr;
-        const size_t q8 = std::max<size_t>(kernels::native_q8_1_bytes((int) std::max<size_t>(cols, n), W), 1 << 16);
-        ok = ok && cudaMalloc(&v, q8) == cudaSuccess;
-        q8_ = v;
-        if (v) allocs_.push_back(v);
         if (!ok) {
             err = "out of device memory for the session";
             return false;
         }
-        op_[card] = make_kernel_ops(m_, err, card);
-        ops_ = op_[card].get();
-        return ops_ != nullptr;
+        return true;
     }
 
     // The shared drafter, once, on its card (where its stages read the target rows): the split's own choice from the
@@ -897,8 +971,8 @@ public:
     // its Engram reads and history, its drafter rows, logits and draws; the attention (with the compressor and the
     // indexer) and the Engram run per segment over its own state, as its solo window of that many rows would, the rest
     // over every row. The host places the experts layer by layer, so the forward runs directly every window
-    // (batch_captured false). The cap is a decode window's (kMaxT): the experts' window plan and every row buffer.
-    int batch_rows() const override { return kMaxWindow; }
+    // (batch_captured false). A batch window holds kBatchRows rows, a segment at most a session's own window (kMaxT).
+    int batch_rows() const override { return kBatchRows; }
     void set_split_pipeline_overlap(bool on) override { split_pipe_overlap_ = on; }
 
 protected:
@@ -1019,9 +1093,8 @@ protected:
             feat_n_ = r.n_tokens;
         }
         if (h == 0) return;
-        const float* src = lead->logits_ + (size_t) (sg.row0 + sg.rows - h) * V;
-        // the leader's own rows first: its copy lands below every later segment's rows
-        if (src != logits_) cudaMemcpyAsync(logits_, src, (size_t) h * V * 4, cudaMemcpyDeviceToDevice, v.stream);
+        const float* src = lead->blogits_ + (size_t) (sg.row0 + sg.rows - h) * V;
+        cudaMemcpyAsync(logits_, src, (size_t) h * V * 4, cudaMemcpyDeviceToDevice, v.stream);
         if (r.logits) cudaMemcpyAsync(r.logits, logits_, (size_t) (r.n_tokens > 1 ? h : 1) * V * 4, cudaMemcpyDeviceToHost, v.stream);
     }
     // its draws, as step() draws a window's (every row) or one token's
@@ -1683,6 +1756,7 @@ private:
         ra.weight_scale = g_.weight_scale;
         std::string err;
         if (lossy_) lossy_->publish_held(stream_);   // ahead of the window's first router on this card's stream
+        const int32_t* wpos[2] = {nullptr, nullptr};
         for (int il = il_lo; il < il_hi; ++il) {
             const bool expand = il > 0 && !(split_ && il == xcut_);   // the previous layer's expansion into x_, on its own card
             if (allow_cross_stage && split_ && il == xcut_) {   // card 0's part ends here: its last expansion lands on card 0, then the rows cross
@@ -1737,8 +1811,22 @@ private:
             hc_mixes(x_, wf(il, "hc_attn_fn.weight"), wf(il, "hc_attn_scale.weight"), wf(il, "hc_attn_base.weight"), R, hca, hc_ws_,
                      coef_a_, mix_st_);
             DS_CUDA(cudaEventRecord(mix_ev_[1], mix_st_));
-            for (int i = 0; i < v.n; ++i)
-                if (!seg(i)->op_[card]->attention_window(il, rows(i), normed_ + row0(i) * n, attn_out_ + row0(i) * n, st, err_)) return false;
+            if (!wpos[card]) {   // the rows' positions on this card, once a window
+                int32_t p[kBatchRows];
+                for (int i = 0; i < v.n; ++i)
+                    for (int t = 0; t < rows(i); ++t) p[row0(i) + (size_t) t] = (int32_t) (v.reqs[i].pos + t);
+                wpos[card] = op_[card]->window_positions(p, R, st);
+            }
+            {
+                LayerOps* segs[kBatchRows];
+                int r0[kBatchRows], nr[kBatchRows];
+                for (int i = 0; i < v.n; ++i) {
+                    segs[i] = seg(i)->op_[card].get();
+                    r0[i] = (int) row0(i);
+                    nr[i] = rows(i);
+                }
+                if (!op_[card]->attention_rows(il, v.n, segs, r0, nr, R, wpos[card], normed_, attn_out_, st, err_)) return false;
+            }
             DS_CUDA(cudaStreamWaitEvent(stream_, mix_ev_[1], 0));
             hc_post(attn_out_, x_, coef_a_, kHcCoef, R, (int) n, x2_, st);
             DS_CUDA(cudaEventRecord(mix_ev_[2], stream_));
@@ -1801,7 +1889,7 @@ private:
         hc_post(ffn_sum_, x2_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, R, (int) n, x_, st);
         hc_pre(x_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, R, (int) n, cur_, st);
         rms_norm(cur_, (const float*) m_.tensor("output_norm.weight")->ptr, R, (int) n, g_.rms_eps, normed_, st);
-        dense_f32(*m_.tensor("output.weight"), normed_, q8_, logits_, (int) n, g_.n_vocab, R, st);
+        dense_f32(*m_.tensor("output.weight"), normed_, q8_, blogits_, (int) n, g_.n_vocab, R, st);
         for (int c = 0; c < nc_; ++c) { ToCard there(*this, c); op_[(size_t) c]->end_window(); }
         return true;   // the leader stays on the head card, where its take and draw are served from
     }
@@ -1829,7 +1917,7 @@ private:
         hc_post(ffn_sum_, x2_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, R, (int) n, x_, st);
         hc_pre(x_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, R, (int) n, cur_, st);
         rms_norm(cur_, (const float*) m_.tensor("output_norm.weight")->ptr, R, (int) n, g_.rms_eps, normed_, st);
-        dense_f32(*m_.tensor("output.weight"), normed_, q8_, logits_, (int) n, g_.n_vocab, R, st);
+        dense_f32(*m_.tensor("output.weight"), normed_, q8_, blogits_, (int) n, g_.n_vocab, R, st);
         op_[(size_t) head_]->end_window();
         return true;   // the leader stays on the head card, where its take and draw are served from
     }
@@ -2263,6 +2351,8 @@ private:
     float *x_ = nullptr, *x2_ = nullptr, *cur_ = nullptr, *normed_ = nullptr, *attn_out_ = nullptr, *moe_out_ = nullptr,
           *sh_out_ = nullptr, *ffn_sum_ = nullptr, *coef_a_ = nullptr, *coef_f_[2] = {nullptr, nullptr},
           *hc_ws_ = nullptr, *rlogits_ = nullptr, *rw_ = nullptr, *logits_ = nullptr;
+    float* blogits_ = nullptr;  // a batch window's logits (the card's WindowRows), which each segment's take copies out
+    std::shared_ptr<WindowRows> rows_[2];   // [card] the window rows every session shares there
     float* lp_buf_ = nullptr;   // row_logprobs: its scratch, kLogprobStride floats a row, then the picks
     // per Engram layer: its dequantized rows (mapped host memory) as the host and the kernels see them, the projection's
     // q8_1 scratch and result; the stream a projection one layer ahead runs on, its start and its end per layer

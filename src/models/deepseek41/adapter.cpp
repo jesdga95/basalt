@@ -73,9 +73,9 @@ public:
     PreTokenizer pretokenizer() const override { return {"joyai-llm", pretok_joyai}; }
 
     /// Peer: the second cards hold experts, each a contiguous block of layers. Split: the layers divide between two cards.
-    int max_slots() const override { return kMaxT; }   // one row each of a window
+    int max_slots() const override { return kMaxRows; }   // one row each of a batch window
     // the compressed caches always back from each card's pool (--kv-pool off is refused at the flags)
-    int pool_slots(const program::CommonOptions&) const override { return kMaxT; }
+    int pool_slots(const program::CommonOptions&) const override { return kMaxRows; }
     // a prompt reads on the serving thread with the windows between its chunks (Session::prefill_beside_rows)
     bool reads_beside(const program::CommonOptions&) const override { return false; }
     program::GpuModes gpu_modes() const override { return {kMaxSecondCards + 1, 2, 0, true}; }   // peer/split; peer_ada: prefill_ffn.cu builds for sm_89
