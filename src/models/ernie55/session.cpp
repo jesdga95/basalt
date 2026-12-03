@@ -411,8 +411,10 @@ public:
         const size_t q8_bytes = std::max(kernels::native_q8_1_bytes(q8_cols_max, kMaxDecodeWindow),
                                          prefill::mmq::q8_bytes(maxT, q8_cols_max));
         if (!ck(cudaMalloc(&d_xq_, q8_bytes), "d_xq", err) ||
-            !ck(cudaMalloc(&d_xq_lat_, kernels::native_q8_1_bytes(g_.n_latent, kMaxDecodeWindow)), "d_xq_lat", err))
+            !ck(cudaMalloc(&d_xq_lat_, kernels::native_q8_1_bytes(g_.n_latent, kMaxDecodeWindow)), "d_xq_lat", err) ||
+            !ck(cudaMalloc(&d_idx_sel_ws_, dsa_indexer_select_workspace_bytes(kMaxDecodeWindow)), "d_idx_sel_ws", err))
             return false;
+        hca_attention_split_prepare(m_.cache_fp8());
 
         // Grouped GPU expert dispatch buffers for Decode (sized for kMaxDecodeWindow * n_used)
         const int dec_entries = kMaxDecodeWindow * g_.n_used;
@@ -529,7 +531,7 @@ public:
         float *d_lat_norm = nullptr, *d_routed_out = nullptr, *d_exp_out = nullptr;
         float *d_attn_part = nullptr, *d_attn_qlat = nullptr;
         uint16_t* d_bf16_x = nullptr;
-        void *d_xq = nullptr, *d_xq_lat = nullptr, *d_exp_scratch = nullptr;
+        void *d_xq = nullptr, *d_xq_lat = nullptr, *d_exp_scratch = nullptr, *d_idx_sel_ws = nullptr;
         // the head card's own (the others' stay null): output head, logits, sampling, history and the drafter's tap
         float *d_logits = nullptr, *d_lp_scratch = nullptr, *d_lp_out = nullptr;
         int32_t *d_picks = nullptr, *d_hist = nullptr;
@@ -596,7 +598,7 @@ public:
         CARRY(d_ff_g); CARRY(d_ff_u); CARRY(d_ff_h); CARRY(d_rlogits); CARRY(d_exp_w);
         CARRY(d_x_lat); CARRY(d_lat_sum); CARRY(d_lat_norm); CARRY(d_routed_out); CARRY(d_exp_out);
         CARRY(d_attn_part); CARRY(d_attn_qlat); CARRY(d_bf16_x);
-        CARRY(d_xq); CARRY(d_xq_lat); CARRY(d_exp_scratch);
+        CARRY(d_xq); CARRY(d_xq_lat); CARRY(d_exp_scratch); CARRY(d_idx_sel_ws);
         CARRY(d_logits); CARRY(d_lp_scratch); CARRY(d_lp_out); CARRY(d_picks); CARRY(d_hist);
         CARRY(d_bias); CARRY(d_mask); CARRY(d_hist_cap); CARRY(d_feat);
 #undef CARRY
@@ -3978,7 +3980,7 @@ private:
                                                    iw_s + (size_t) t0 * g_.idx_heads, ds.idx_k_cache, pos_s + t0, tw,
                                                    g_.idx_heads, g_.idx_dim, g_.idx_top_k, g_.window, fp8,
                                                    d_sel_idx_ + (size_t) t0 * sel_w, stream_, d_idx_scores_,
-                                                   (int) m_.context());
+                                                   (int) m_.context(), d_idx_sel_ws_);
                         }
                     }
 
@@ -4239,7 +4241,7 @@ private:
             dfree(d_mhc_ws_); dfree(d_mhc_coef_); dfree(d_mhc_cnt_); dfree(d_qr_); dfree(d_q_); dfree(d_kv_);
             dfree(d_ckv_); dfree(d_cscore_);
             dfree(d_attn_o_); dfree(d_attn_o2_); dfree(d_gate_); dfree(d_z_); dfree(d_iq_); dfree(d_ik_); dfree(d_iw_);
-            dfree(d_sel_idx_); dfree(d_idx_scores_); dfree(d_ff_g_); dfree(d_ff_u_); dfree(d_ff_h_);
+            dfree(d_sel_idx_); dfree(d_idx_scores_); dfree(d_idx_sel_ws_); dfree(d_ff_g_); dfree(d_ff_u_); dfree(d_ff_h_);
             dfree(d_rlogits_); dfree(d_exp_ids_);
             dfree(d_exp_w_); dfree(d_x_lat_); dfree(d_lat_sum_); dfree(d_lat_norm_); dfree(d_routed_out_);
             dfree(d_exp_out_);
@@ -4403,7 +4405,7 @@ private:
     float *d_lat_norm_ = nullptr, *d_routed_out_ = nullptr, *d_exp_out_ = nullptr;
     float *d_attn_part_ = nullptr, *d_attn_qlat_ = nullptr;
     uint16_t* d_bf16_x_ = nullptr;
-    void *d_xq_ = nullptr, *d_xq_lat_ = nullptr, *d_exp_scratch_ = nullptr;
+    void *d_xq_ = nullptr, *d_xq_lat_ = nullptr, *d_exp_scratch_ = nullptr, *d_idx_sel_ws_ = nullptr;
 
     // the head card's own (null on the others): output head, logits, sampling, history and the drafter's tap
     float *d_logits_ = nullptr, *d_lp_scratch_ = nullptr, *d_lp_out_ = nullptr;
