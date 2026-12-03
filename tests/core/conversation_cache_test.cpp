@@ -23,7 +23,7 @@ SavedConversation image(std::initializer_list<int32_t> ids, bool cvec = true) {
 }
 }
 
-int main() {
+int run_conversation_cache_test() {
     {
         ConversationBuffer bytes;
         const size_t first = ConversationBuffer::segment_bytes + 17;
@@ -563,5 +563,6 @@ int main() {
         check(cache.size() == 2, "RAM-shed: newest park and the slot survive");
     }
     std::printf("conversation_cache_test: %d checks passed\n", checks);
+    return 0;
 }
 

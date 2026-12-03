@@ -40,7 +40,7 @@ int64_t cover(const Ids& prompt, const Ids& held, bool respell = true) {
 }
 }  // namespace
 
-int main() {
+int run_prefix_anchor_test() {
     {   // the model wrote a, b; the prompt reads ab: the slot's ids stand for the prompt's
         const Ids held = {10, 11, 1, 2}, prompt = {10, 11, 3, 4, 5, 6};
         const HeldMeet m = meet(prompt, held);

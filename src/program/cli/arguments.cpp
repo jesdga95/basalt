@@ -215,6 +215,7 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
             else o.conversation_cache_slots = (int) number;
         }
         else if (a == "--prompt-cache-root") o.prompt_cache_root = std::max(0LL, std::atoll(next("--prompt-cache-root")));
+        else if (a == "--stall-seconds") o.stall_seconds = std::atoi(next("--stall-seconds"));
         else if (a == "--turn-token") { o.turn_token = std::atoll(next("--turn-token")); o.turn_token_given = true; }
         else if (a == "--tail-role-token") o.tail_role_token = std::atoll(next("--tail-role-token"));
         else if (a == "--eos-ids") {
@@ -271,6 +272,10 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
         if (const std::optional<int> code = adapter->finish_flags(o)) return code;
     if (adapter != nullptr && o.batch > adapter->max_slots()) {
         basalt::log::error("basalt", "%s %d: %s batches at most %d slots", count_flag, o.batch, adapter->arch(), adapter->max_slots());
+        return 2;
+    }
+    if (o.stall_seconds < 0) {
+        basalt::log::error("basalt", "--stall-seconds %d: a count of seconds, 0 = never", o.stall_seconds);
         return 2;
     }
     if (!o.kv_pool && o.batch <= 1) {

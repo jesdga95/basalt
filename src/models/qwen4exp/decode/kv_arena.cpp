@@ -6,6 +6,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <utility>
 
 namespace basalt::core {
@@ -59,7 +60,8 @@ void KvArena::close() {
 }
 
 uint64_t KvArena::need(const Array& a, int64_t cells) const {
-    const int64_t pages = std::min<int64_t>(pages_, (std::max<int64_t>(cells, 0) + page_cells_ - 1) / page_cells_);
+    const int64_t want = cells > 0 ? cells + margin_ : 0;
+    const int64_t pages = std::min<int64_t>(pages_, (want + page_cells_ - 1) / page_cells_);
     if (pages == 0) return 0;
     return std::min(a.reserved, ((uint64_t) pages * a.page_bytes + a.tail_bytes + gran_ - 1) / gran_ * gran_);
 }
@@ -68,7 +70,7 @@ void KvArena::recount() {
     int64_t pages = pages_;
     for (const Array& a : arrays_)
         pages = std::min<int64_t>(pages, (int64_t) ((a.mapped() > a.tail_bytes ? a.mapped() - a.tail_bytes : 0) / a.page_bytes));
-    cells_ = pages * page_cells_;
+    cells_ = ring_ && pages >= pages_ ? INT64_MAX / 4 : std::max<int64_t>(pages * page_cells_ - margin_, 0);
 }
 
 uint64_t KvArena::mapped_bytes() const {
@@ -103,7 +105,10 @@ bool KvArena::map(int64_t cells, std::string& err) {
             if (h == 0) {
                 (void) cudaGetLastError();
                 recount();
-                err = "the driver has no VRAM for the KV pools";
+                size_t fb = 0, tb = 0;
+                (void) cudaMemGetInfo(&fb, &tb);
+                err = std::string(kKvNoVram) + " (" + std::to_string(fb >> 20) + " MiB free, " +
+                      std::to_string((end - at) >> 20) + " MiB wanted)";
                 return false;
             }
             a.extents.push_back({at, end - at, h});

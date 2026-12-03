@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <iterator>
 #include <limits>
 #include <sstream>
@@ -138,7 +139,7 @@ public:
         const bool continuous = o.batch > 0 && !sessions_[0]->kv_pool_line().empty();
         const std::string slots = o.batch > 0 ? " batch_slots=" + std::to_string(o.batch) + " slot_cache=" +
                                                     std::to_string(o.prompt_cache > 0 ? 1 : 0) + " slot0_solo=1 solo_any_slot=1" +
-                                                    (continuous ? " continuous=1" : "")
+                                                    (continuous ? " continuous=1" : "") + (slot_logit_bias() ? " slot_bias=1" : "")
                                               : std::string();
         std::printf("INFO logit_bias=%lld context=%lld spec=%d mtp_max=0 lookup=0%s engine=" BASALT_VERSION "\n",
                     (long long) n_vocab, (long long) o.max_context, o.spec, slots.c_str());
@@ -173,13 +174,25 @@ public:
             for (std::string kv; kvs >> kv;) {
                 const int v = kv.rfind("workers=", 0) == 0 ? std::atoi(kv.c_str() + 8) : -1;
                 if (v >= 1) env.pool->set_active_workers(v);
-                else e = "PROBE: bad setting " + kv;
+                else if (const basalt::model::Result r = session().probe_command("PROBE set " + kv); !r.ok()) e = r.message;
             }
             if (e.empty()) std::printf("PROBE end workers=%d\n", env.pool->active_workers());
         } else if (line == "PROBE rates") {
             basalt::program::probe_rates(env, stdout, e);
-        } else {
-            e = "PROBE: expected PROBE rates or PROBE set";
+        } else if (const basalt::model::Result r = session().probe_command(line); !r.ok()) {
+            e = r.message;
+        } else if (line == "PROBE adapt" || line.rfind("PROBE adapt ", 0) == 0) {
+            // the experts sit as at READY again: a request after this reads its whole prompt, as after a load (the
+            // slots are idle: the command is refused while any decodes)
+            ckd_finish();
+            live.clear();
+            live_imgs.clear();
+            live_ok = false;
+            checks.clear();
+            for (BSlot& sl : bs)
+                if (!sl.active) sl.cached = false;
+            (void) conversations->take_reuse(&session());
+            while (conversations->size() > 0) (void) conversations->take(0);
         }
     }
     // VRAM <mib>: the session leaves that much free from now on; VRAM alone: the start's reserve.  One reply line.
@@ -310,7 +323,7 @@ public:
         const uint64_t floor = std::max({(uint64_t) o.conversation_cache_min_free_mib << 20,
                                          disk.enabled() ? disk_floor : 0, basalt::platform::ram_reserve()});
         const bool keep = has_conv && (o.conversation_cache_min_tokens <= 0 || positions >= o.conversation_cache_min_tokens);
-        const bool to_ram = keep && conversations->enabled() && capture_admit(cell_est, floor);
+        const bool to_ram = keep && conversations->enabled() && capture_admit_shedding(cell_est, floor);
         const bool on_disk = keep && !to_ram && disk.enabled() && positions >= disk_min_tokens() &&
                              disk_has(ids, imgs, cks, cvec);
         if (!to_ram && !on_disk && keep) {
@@ -415,6 +428,7 @@ public:
         std::printf("INFO elastic_kv_ceiling=%lld\n", (long long) n);
         std::fflush(stdout);
     }
+    bool slot_logit_bias() override { return sessions_[0]->slot_logit_bias(); }
     LookupCounts lookup_counts() override {
         const basalt::model::ModelSession::ExpertCounts c = sessions_[0]->expert_counts();
         return {c.hits, c.lookups, c.offloaded, c.files};
@@ -557,26 +571,52 @@ public:
     }
 
     /// The pool every chain's checkpoints share (page-locked host blocks, their pages written: what --checkpoint-pool-mib
-    /// fits) and the device buffer a save is snapshotted into, held before the models' RAM and VRAM tiers are sized so
-    /// they plan beside them.  False when the pool fits fewer than two checkpoints.
+    /// fits and the RAM left for the load) and the device buffer a save is snapshotted into, held before the models' RAM
+    /// and VRAM tiers are sized so they plan beside them.  False when the device or the asked pool fails the load.
     bool reserve_checkpoints() {
         if (o.prompt_cache <= 0) return true;
         const size_t bytes = session().running_bytes();
-        check_pool = basalt::program::conv_cache::pool_checkpoints((uint64_t) o.checkpoint_pool_mib << 20, bytes,
-                                                                   o.prompt_cache, o.batch);
         check_bytes = bytes;
         if (bytes == 0) return true;
-        if (check_pool == 0) {
+        const size_t asked = basalt::program::conv_cache::pool_checkpoints((uint64_t) o.checkpoint_pool_mib << 20, bytes,
+                                                                           o.prompt_cache, o.batch);
+        check_pool = asked;
+        if (asked == 0) {
             basalt::log::error("basalt serve", "--checkpoint-pool-mib %lld fits fewer than two checkpoints of this model "
                                "(%zu MiB each): raise it, or turn checkpoints off with --prompt-cache 0",
                                (long long) o.checkpoint_pool_mib, (bytes + (1u << 20) - 1) >> 20);
             return false;
         }
-        if (!basalt::core::CheckpointBytes::allocator_type::reserve(bytes, check_pool + 1, &basalt::core::kCheckpointPin))
+        // The pool is pinned before the models' tiers are sized: cap it by the host RAM that exists, less what a request
+        // and a deferred save still need after it.
+        bool known = false;
+        const uint64_t budget = basalt::platform::ram_budget(&known);
+        const uint64_t reserve_ram = basalt::platform::ram_reserve();
+        const uint64_t free_ram = known ? budget + reserve_ram : 0;
+        const uint64_t headroom = basalt::platform::kRamHardFloor + basalt::core::CheckpointDeferral::kBounceBytes;
+        size_t pool = asked;
+        if (known) {
+            const uint64_t allowed = budget > headroom ? budget - headroom : 0;
+            const uint64_t fit = allowed / bytes;   // one block stays for the save in flight
+            pool = fit > 1 ? (size_t) std::min<uint64_t>(asked, fit - 1) : 0;
+        }
+        size_t pinned = 0;
+        if (pool < 2) {
+            basalt::log::warn("basalt serve", "checkpoint pool off: %llu MiB of host RAM free, %.1f MiB per "
+                               "checkpoint, %llu MiB kept by --ram-reserve-mib, --checkpoint-pool-mib %lld fits "
+                               "fewer than two with the load's headroom",
+                               (unsigned long long) (free_ram >> 20), (double) bytes / 1048576.0,
+                               (unsigned long long) (reserve_ram >> 20), (long long) o.checkpoint_pool_mib);
+            check_pool = 0;
+            check_bytes = 0;
+        } else if (!basalt::core::CheckpointBytes::allocator_type::reserve(bytes, pool + 1, &basalt::core::kCheckpointPin)) {
             basalt::log::warn("basalt serve", "checkpoint blocks not reserved: out of host memory");
-        else
+        } else {
+            check_pool = pool;
+            pinned = bytes * (pool + 1);
             basalt::log::info("basalt serve", "checkpoint pool: %zu checkpoints of %.1f MiB and one for a save, %.0f MiB page-locked",
-                              check_pool, (double) bytes / 1048576.0, (double) bytes * (double) (check_pool + 1) / 1048576.0);
+                              check_pool, (double) bytes / 1048576.0, (double) pinned / 1048576.0);
+        }
         if (std::string e; !ckd.reserve(bytes, e)) basalt::log::warn("basalt serve", "deferred checkpoint copy off: %s", e.c_str());
         basalt::core::RunningState rs;   // a split model's second card keeps a spare of its own part
         if (session().running_state(0, false, rs).ok() && !rs.peer_regions.empty()) {
@@ -596,6 +636,14 @@ public:
             ++fi;
         }
         ckd_further_n = fi;
+        // A reserve failure above is handled by its own path; this stops the load only for a fault still pending on the device.
+        if (const cudaError_t e = cudaDeviceSynchronize(); e != cudaSuccess) {
+            basalt::log::error("basalt serve", "startup: the GPU reported %s after the checkpoint pool "
+                               "(%llu MiB page-locked, %llu MiB of host RAM free)",
+                               cudaGetErrorString(e), (unsigned long long) (pinned >> 20),
+                               (unsigned long long) (free_ram >> 20));
+            return false;
+        }
         return true;
     }
 
@@ -633,7 +681,7 @@ public:
         const uint64_t floor = std::max({(uint64_t) o.conversation_cache_min_free_mib << 20, disk.enabled() ? disk_floor : 0,
                                          basalt::platform::ram_reserve()});
         const bool keep = o.conversation_cache_min_tokens <= 0 || tokens >= o.conversation_cache_min_tokens;
-        bool to_ram = keep && capture_admit(est, floor);
+        bool to_ram = keep && capture_admit_shedding(est, floor);
         size_t bytes = 0;
         if (to_ram) {
             basalt::core::SavedConversation image;
@@ -771,7 +819,7 @@ public:
     Flow decode_begin() { return Flow::proceed; }
     void seed_tiers() {}
     void decode_state_begin() {
-        draws_ = 0;
+        draws_ = (uint64_t) reply_drawn();
         n_draft_ = 0;
         hybrid_drafts_ = false;
         drafts_.assign((size_t) max_window(), 0);
@@ -927,12 +975,17 @@ public:
             }
         }
         const int n = drafts_ahead(T, max_window());
-        if (basalt::model::Result r = rt_.session().draft_begin(outv[(size_t) a], p + a + 1, n); !r.ok()) {
-            if (r.status == basalt::model::Status::NotImplemented) return true;
-            runtime_.err = r.message;
+        bool hooked = false;
+        const std::function<void()> hook = [&] { hooked = true; after_launch(); };
+        rt_.session().set_draft_launch_hook(&hook);
+        const basalt::model::Result dr = rt_.session().draft_begin(outv[(size_t) a], p + a + 1, n);
+        rt_.session().set_draft_launch_hook(nullptr);
+        if (!dr.ok()) {
+            if (dr.status == basalt::model::Status::NotImplemented) return true;
+            runtime_.err = dr.message;
             return false;
         }
-        after_launch();
+        if (!hooked) after_launch();
         // room for every draft the session makes (a block drafter may make more than asked, the policy picks); a draft
         // no window can hold need not be made, but a lookup proposal is matched against the first
         const auto need = [this](const float* c, int j, int m) { return (j == 0 && rt_.sfx) || rt_.policy->may_verify(c, j, m); };
@@ -1408,8 +1461,12 @@ Flow SessionRequest::read_to(int64_t to) {
             // ends at the next multiple of the chunk), also with no slot decoding: a shorter request that arrives meanwhile
             // may still have it give way (BYIELD)
             const auto idle = [&] { return !rt_.bs[(size_t) rt_.active_slot()].active; };
-            const int grid = (rt_.batch_on() || runtime_.admit_slot > 0) && idle() ? rt_.session().prefill_window_rows() : 0;
-            const int64_t end = grid > 0 ? std::min(text_end, (at / grid + 1) * grid) : text_end;
+            const PromptGridSlice gs = plan_prompt_grid(
+                at, text_end, (rt_.batch_on() || runtime_.admit_slot > 0) && idle(), rt_.batch_running(),
+                rt_.session().prefill_window_rows(), rt_.session().prefill_alone_rows(),
+                rt_.session().prefill_beside_rows());
+            const int grid = gs.grid;
+            const int64_t end = gs.end;
             basalt::model::PrefillRequest pr;
             pr.tokens = ids32.data() + at;
             pr.n_tokens = (int) (end - at);
@@ -1417,6 +1474,10 @@ Flow SessionRequest::read_to(int64_t to) {
             pr.total_tokens = (int) (n - 1 - at);
             pr.rows_after = to - end;
             pr.more = end < n - 1;
+            if (gs.next_n > 0) {
+                pr.next_tokens = ids32.data() + end;
+                pr.next_n = gs.next_n;
+            }
             const int64_t base = at;
             pr.progress = [this, base](int k) {
                 runtime_.pp_reached = std::max(runtime_.pp_reached, base + k);
@@ -1442,8 +1503,9 @@ Flow SessionRequest::read_to(int64_t to) {
             const auto start = end < text_end ? Clock::now() : Clock::time_point{};
             // beside running slots the chunk reads while their windows go on (read_beside); alone, or a chunk shorter than
             // the model reads beside, it reads at once and the windows run after it
-            const bool beside = grid > 0 && rt_.batch_running() && end - at >= rt_.session().prefill_beside_rows();
-            pr.between = grid > 0 && rt_.batch_running() && !beside;
+            const bool beside = gs.beside;
+            pr.between = gs.between;
+            pr.others = rt_.batch_running();
             bool failed = false;
             {
                 const basalt::core::trace::Scope cs(basalt::core::trace::Site::prefill_chunk);
@@ -1637,7 +1699,8 @@ void SessionRuntime::enc_command(const std::string& cmd) {
             } else {
                 const size_t per = patches.size() / (size_t) groups;
                 std::FILE* fo = basalt::platform::open_file_utf8(opath, "wb");
-                if (!fo) fail = "cannot write " + opath;
+                const int we = errno;                       // the code from the failed open, taken at the failing call
+                if (!fo) fail = "cannot write " + opath + " (errno " + std::to_string(we) + ")";
                 for (int gi = 0; fail.empty() && gi < groups; ++gi) {
                     const std::vector<float> part(patches.begin() + (ptrdiff_t) (gi * per), patches.begin() + (ptrdiff_t) ((gi + 1) * per));
                     const basalt::model::Result er = session().encode_patches(part, v.canvas.w, v.canvas.h, rows);
@@ -1674,9 +1737,10 @@ void SessionRuntime::enc_command(const std::string& cmd) {
                                                            : session().encode_image(bytes.data(), bytes.size(), rows, rows_n, grid);
             if (!er.ok()) { fail = er.message; break; }
             std::FILE* fo = basalt::platform::open_file_utf8(words[i + 1], "wb");
+            const int we = errno;                           // the code from the failed open, before write_record/fclose touch it
             const bool ok = fo && write_record(fo, rows, rows_n, grid);
             if (fo) std::fclose(fo);
-            if (!ok) { fail = "cannot write " + words[i + 1]; break; }
+            if (!ok) { fail = "cannot write " + words[i + 1] + (fo ? "" : " (errno " + std::to_string(we) + ")"); break; }
             replies.push_back("ENC OK " + std::to_string(rows_n) + " " + std::to_string(grid.nx) + " " + std::to_string(grid.ny) + " " +
                               std::to_string(ms_since(te)));
         }
