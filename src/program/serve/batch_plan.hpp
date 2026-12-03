@@ -146,12 +146,17 @@ inline std::vector<std::vector<size_t>> batch_groups(const std::vector<int>& row
 /// rows (a device-planned tail that holds a few rows, an attention tile, a kernel that runs a wide window in tiles), and the
 /// engine does not know where it bends. For each class of a round's total rows (4, 8, 12, 16, 24, 32, 48 and more) every number
 /// of near-equal groups (1..4) keeps a running mean of the rows a millisecond of the round's windows took; a round takes the
-/// number that has run fastest, a number never run is tried now and then, and every 24th round tries the next number so the
-/// means follow the state (the experts' placement, the slots' lengths) the measurements were made in. A model whose wide window
-/// is cheapest a row keeps one group; a model whose narrow groups are cheaper splits.
+/// number that has run fastest, a number never run is tried now and then, and every 24th round of the class tries the next number
+/// so the means follow the state (the experts' placement, the slots' lengths) the measurements were made in. A retry that leaves
+/// the number it tried clearly behind (kClear) waits twice as long before the class's next one, up to kBackoffMax times; a retry
+/// that does not starts the wait over. A model whose wide window is cheapest a row keeps one group; a model whose narrow groups
+/// are cheaper splits.
 class GroupPolicy {
 public:
     static constexpr int kClasses = 8, kArms = 4;
+    GroupPolicy() {
+        for (int k = 0; k < kClasses; ++k) due_[k] = wait_[k] = kRefreshEvery;
+    }
     /// The row-count class of a round: 4, 8, 12, 16, 24, 32, 48 rows and more.
     static int klass(int rows) {
         static constexpr int up[kClasses - 1] = {4, 8, 12, 16, 24, 32, 48};
@@ -169,6 +174,8 @@ public:
         for (const int r : rows) total += r;
         const int key = klass(total), kmax = (int) std::min<size_t>(rows.size(), kArms);
         int k = 1;
+        const int64_t r = ++rounds_[key];
+        last_retry_ = false;
         if (n_[key][1] >= kMinSamples) {
             double best = value_[key][1];
             for (int a = 2; a <= kmax; ++a)
@@ -176,8 +183,13 @@ public:
             int unmeasured = 0;
             for (int a = 2; a <= kmax && unmeasured == 0; ++a)
                 if (n_[key][a] < 2) unmeasured = a;
-            if (unmeasured != 0 && round_ % 8 == 0) k = unmeasured;
-            else if (round_ % kRefreshEvery == 0) k = k % kmax + 1;   // the next number: its mean follows the state too
+            if (unmeasured != 0 && round_ % 8 == 0) {
+                k = unmeasured;
+            } else if (r >= due_[key]) {   // the next number: its mean follows the state too
+                last_best_ = k;
+                k = k % kmax + 1;
+                last_retry_ = true;
+            }
         }
         auto g = k == 1 ? std::move(one) : batch_groups(rows, (total + k - 1) / k, max_segs);
         last_key_ = key;
@@ -193,6 +205,13 @@ public:
         int& n = n_[last_key_][last_arms_];
         val = n == 0 ? v : val + kRate * (v - val);
         if (n < 1 << 20) ++n;
+        if (last_retry_) {   // a number clearly behind the fastest waits longer for its next retry
+            const double best = value_[last_key_][last_best_];
+            wait_[last_key_] = best > 0.0 && val < best * (1.0 - kClear) ? std::min(2 * wait_[last_key_], kRefreshEvery * kBackoffMax)
+                                                                         : kRefreshEvery;
+            due_[last_key_] = rounds_[last_key_] + wait_[last_key_];
+            last_retry_ = false;
+        }
         last_arms_ = 0;
     }
     /// The rounds cut into 1..4 groups since the last call, and the rows a ms (x100) of each measured number of groups for the
@@ -221,14 +240,17 @@ public:
         return out;
     }
 private:
-    static constexpr double kRate = 0.15;
+    static constexpr double kRate = 0.15, kClear = 0.05;
     static constexpr int kMinSamples = 3;
-    static constexpr int64_t kRefreshEvery = 24;
+    static constexpr int64_t kRefreshEvery = 24, kBackoffMax = 16;
     double value_[kClasses][kArms + 1] = {};
     int n_[kClasses][kArms + 1] = {};
     int64_t round_ = 0;
+    int64_t rounds_[kClasses] = {};   ///< the class's rounds, its next retry and the wait before the one after
+    int64_t due_[kClasses], wait_[kClasses];
     int64_t taken_[kArms + 1] = {};
-    int last_key_ = 0, last_arms_ = 0;
+    int last_key_ = 0, last_arms_ = 0, last_best_ = 1;
+    bool last_retry_ = false;
 };
 
 /// Whether a round's slots draft, by what the rounds measured: a draft row's cost against what it returns depends on the
@@ -236,11 +258,15 @@ private:
 /// pass for every slot or one slot at a time), so for each class of running slots (as GroupPolicy's classes) the rounds keep a
 /// running mean of the tokens a millisecond of the whole round gave with drafts and with one row a slot. An arm holds for a run
 /// of kRun rounds, whose first is not counted (its windows verify the drafts the round before made, or made none); each arm is
-/// measured kMinSamples times, then the faster one runs and every kRefreshRuns-th run tries the other, so the means follow the
-/// state. A lone slot always drafts (the solo loop's rule).
+/// measured kMinSamples times, then the faster one runs and every kRefreshRuns-th run of the class tries the other, so the means
+/// follow the state; as GroupPolicy's retries, one that leaves the other arm clearly behind doubles the wait before the next, up
+/// to kBackoffMax times. A lone slot always drafts (the solo loop's rule).
 class SpecPolicy {
 public:
-    static constexpr int kRun = 4, kMinSamples = 2, kRefreshRuns = 32;
+    static constexpr int kRun = 4, kMinSamples = 2, kRefreshRuns = 32, kBackoffMax = 8;
+    SpecPolicy() {
+        for (int k = 0; k < GroupPolicy::kClasses; ++k) due_[k] = wait_[k] = kRefreshRuns;
+    }
     /// Whether this round's `slots` running slots draft.
     bool draft(int slots) {
         if (slots < 2) {
@@ -249,9 +275,16 @@ public:
         }
         const int key = GroupPolicy::klass(slots);
         if (key != key_ || ++run_ >= kRun) {
+            if (retry_) {   // the retried arm's run ended: clearly behind, the next retry waits longer
+                const double best = value_[key_][1 - arm_];
+                wait_[key_] = best > 0.0 && value_[key_][arm_] < best * (1.0 - kClear) ? std::min<int64_t>(2 * wait_[key_], kRefreshRuns * kBackoffMax)
+                                                                                       : kRefreshRuns;
+                due_[key_] = runs_[key_] + wait_[key_];
+                retry_ = false;
+            }
             if (key != key_) key_ = key;
             run_ = 0;
-            ++runs_;
+            ++runs_[key];
             arm_ = pick(key);
         }
         return arm_ == 0;
@@ -277,17 +310,21 @@ public:
         return out;
     }
 private:
-    static constexpr double kRate = 0.15;
-    int pick(int key) const {
+    static constexpr double kRate = 0.15, kClear = 0.05;
+    int pick(int key) {
         if (n_[key][0] < kMinSamples) return 0;
         if (n_[key][1] < kMinSamples) return 1;
         const int best = value_[key][1] > value_[key][0] ? 1 : 0;
-        return runs_ % kRefreshRuns == 0 ? 1 - best : best;
+        if (runs_[key] < due_[key]) return best;
+        retry_ = true;
+        return 1 - best;
     }
     double value_[GroupPolicy::kClasses][2] = {};
     int n_[GroupPolicy::kClasses][2] = {};
     int key_ = -1, arm_ = 0, run_ = 0;
-    int64_t runs_ = 0;
+    int64_t runs_[GroupPolicy::kClasses] = {};   ///< the class's runs, its next retry and the wait before the one after
+    int64_t due_[GroupPolicy::kClasses], wait_[GroupPolicy::kClasses];
+    bool retry_ = false;
 };
 
 /// Splits `rows` (with >= 2 windows) into two row-balanced microbatches of at most `cap` rows and `max_segs` segments

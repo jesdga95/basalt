@@ -325,6 +325,10 @@ int main() {
         sim(drift, [](int r) { return r <= 12 ? 2.7 : 4.3; }, 8, 480);
         const auto d = sim(drift, [](int r) { return r <= 12 ? 5.0 : 3.0; }, 8, 960);
         check(d.first < 960 / 2, "GroupPolicy: after the narrow groups turn dear it goes back to one group");
+        // a retry that leaves the number it tried clearly behind waits longer before the next: few retries over a long run
+        basalt::program::serve::GroupPolicy settled;
+        const auto st = sim(settled, [](int r) { return 4.0 - 0.05 * r; }, 8, 2400);
+        check(st.first <= 2400 / 24 / 4, "GroupPolicy: retries of a number clearly behind back off");
         // every window is in exactly one group within the cap
         basalt::program::serve::GroupPolicy any;
         bool all_sound = true;
@@ -356,6 +360,8 @@ int main() {
         basalt::program::serve::SpecPolicy drift;
         sim(drift, 0.28, 0.35, 8, 320);
         check(sim(drift, 0.45, 0.30, 8, 640) > 640 / 2, "SpecPolicy: the drafts come back once they pay again");
+        basalt::program::serve::SpecPolicy settled;
+        check(sim(settled, 0.28, 0.35, 8, 2560) < 2560 / 32 / 2, "SpecPolicy: retries of an arm clearly behind back off");
     }
 
     std::printf("%s\n", failures ? "FAILED" : "all passed");
