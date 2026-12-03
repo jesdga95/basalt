@@ -771,7 +771,7 @@ public:
     Flow decode_begin() { return Flow::proceed; }
     void seed_tiers() {}
     void decode_state_begin() {
-        draws_ = 0;
+        draws_ = (uint64_t) reply_drawn();
         n_draft_ = 0;
         hybrid_drafts_ = false;
         drafts_.assign((size_t) max_window(), 0);

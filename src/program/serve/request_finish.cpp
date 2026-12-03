@@ -162,6 +162,7 @@ Flow Request::complete() {
                 sl.pend_check = part_checkpoint(n - 1);
             }
             sl.produced = batch_first ? 0 : 1;
+            sl.drawn0 = reply_drawn();
             sl.max_new = runtime_.admit_max_new;
             sl.t0 = Clock::now();
             sl.ids = runtime_.live;

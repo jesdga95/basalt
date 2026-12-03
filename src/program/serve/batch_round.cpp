@@ -101,7 +101,7 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
         w.d.history = w.history.data();
         w.d.history_len = sl.pen_n;
     }
-    sp.counter = (uint64_t) sl.produced;
+    sp.counter = (uint64_t) (sl.drawn0 + sl.produced);
 }
 
 // The slot's window is drawn: the accepted drafts, the grammar's mask, the logprobs, the tokens out, the rows it keeps, the
