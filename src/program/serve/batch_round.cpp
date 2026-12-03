@@ -331,6 +331,8 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
         } else if (!w.from_sfx) {
             bpolicy->observe_chances(w.chance, T, a);
         }
+    } else {
+        sl.n_dr = 0;   // drafts are the next window's only: a round that drafted nothing leaves none behind
     }
     if (fin != nullptr) end_slot(b, fin);
     std::fflush(stdout);
