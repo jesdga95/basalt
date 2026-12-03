@@ -138,6 +138,7 @@ struct DraftTree {
     int32_t parent[32];   // parent[0] = -1, parent[i] in [0, i-1]
     int32_t depth[32];    // depth[0] = 0, depth[i] = depth[parent[i]] + 1
     uint32_t mask[32];    // bit j set iff j is an ancestor of i (including i)
+    float edge_p[32];     // edge_p[0] = 1.0f, edge_p[i] = q(tokens[i] | parent[i])
     int32_t n_nodes;      // total nodes in [1, 32]
 };
 
@@ -164,5 +165,15 @@ struct KvCompactPlan {
     int n_planes;
 };
 void compact_tree_kv(const KvCompactPlan& plan, int64_t pos0, TreePath path, void* stream);
+
+/// Output of GPU SpecInfer multi-child tree rejection sampling.
+struct TreeVerifyOut {
+    int32_t path[32];     // accepted node indices (path[0] = 0, length = len)
+    int32_t tokens[32];   // accepted draft tokens + final bonus token (length = len)
+    int32_t len;          // 1..T (accepted = len - 1)
+};
+/// SpecInfer multi-child rejection sampling over a verified DraftTree at temperature > 0.
+void tree_verify_sample(const float* logits, int n_vocab, int T, const DraftTree* tree, const int32_t* fallback_picks,
+                        float temperature, uint64_t seed, uint64_t counter, TreeVerifyOut* out, void* stream);
 
 }  // namespace basalt::kernels

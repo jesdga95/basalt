@@ -185,6 +185,7 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
         st.dq_ids = st.arena.take<int32_t>((size_t) kWindow * kDraftQ);
         st.dq_p = st.arena.take<float>((size_t) kWindow * kDraftQ);
         st.dtree = st.arena.take<kernels::DraftTree>(1);
+        st.dtree_out = st.arena.take<kernels::TreeVerifyOut>(1);
         st.win_tok = st.arena.take<int32_t>(kWindow);
         if (!st.win_tok) {
             err = m.o.arch + ": the block drafter's buffers do not fit the session's arena";
@@ -642,6 +643,14 @@ public:
         // A tree whose every node extends its predecessor is the ordinary causal window.
         if (!forward_window(m_, st_, r.tokens, T, r.pos, pos3, err, branch_tree || check_tree ? st_.dtree : nullptr)) return fail(err);
         draw(T);
+        const bool spec_tree = use_tree && !sampling_.greedy && sampling_.temperature > 0.0f &&
+                               sampling_.draw_drafts && st_.dtree_out != nullptr;
+        kernels::TreeVerifyOut h_tv{};
+        if (spec_tree) {
+            kernels::tree_verify_sample(st_.logits, (int) g_.n_vocab, T, st_.dtree, st_.picks,
+                                        sampling_.temperature, sampling_.seed, sampling_.counter, st_.dtree_out, st_.stream);
+            cudaMemcpyAsync(&h_tv, st_.dtree_out, sizeof(h_tv), cudaMemcpyDeviceToHost, st_.stream);
+        }
         if (r.logits && !use_tree) cudaMemcpyAsync(r.logits, st_.logits + (size_t) (T - 1) * g_.n_vocab, (size_t) g_.n_vocab * 4,
                                       cudaMemcpyDeviceToHost, st_.stream);
         cudaMemcpyAsync(h_picks_, st_.picks, (size_t) T * sizeof(int32_t), cudaMemcpyDeviceToHost, st_.stream);
@@ -649,21 +658,30 @@ public:
         if (use_tree) {
             int path[kWindow];
             int32_t out_tok[kWindow];
-            int cur = 0, L = 0;
-            while (L < T) {
-                path[L] = cur;
-                const int32_t tok = h_picks_[cur];
-                out_tok[L] = tok;
-                ++L;
-                int child = -1;
-                for (int c = cur + 1; c < T; ++c) {
-                    if (h_dtree_.parent[c] == cur && h_dtree_.tokens[c] == tok) {
-                        child = c;
-                        break;
-                    }
+            int L = 0;
+            if (spec_tree) {
+                L = std::clamp((int) h_tv.len, 1, T);
+                for (int k = 0; k < L; ++k) {
+                    path[k] = h_tv.path[k];
+                    out_tok[k] = h_tv.tokens[k];
                 }
-                if (child < 0) break;
-                cur = child;
+            } else {
+                int cur = 0;
+                while (L < T) {
+                    path[L] = cur;
+                    const int32_t tok = h_picks_[cur];
+                    out_tok[L] = tok;
+                    ++L;
+                    int child = -1;
+                    for (int c = cur + 1; c < T; ++c) {
+                        if (h_dtree_.parent[c] == cur && h_dtree_.tokens[c] == tok) {
+                            child = c;
+                            break;
+                        }
+                    }
+                    if (child < 0) break;
+                    cur = child;
+                }
             }
             // Compact accepted tree path slots (path[k] -> k) for k = 1..L-1 so settle() commits cleanly.
             bool need_compact = false;
@@ -1505,7 +1523,7 @@ private:
         history_len_ = r.history != nullptr ? r.history_len : 0;
         const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
         const bool narrow = kernels::sampler_list_len(sampling_.top_k, g_.n_vocab) <= kernels::kSamplerNarrowMax;
-        st_.dgreedy = !sampled || !sampling_.draw_drafts || !narrow;
+        st_.dgreedy = (m_.w.dflash.sel_u_scale != nullptr) || !sampled || !sampling_.draw_drafts || !narrow;
         if (sampled && !narrow && !kernels::sampler_wide_reserve(g_.n_vocab, st_.stream)) {
             err = "out of device memory for the sampler";
             return false;

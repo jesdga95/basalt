@@ -300,6 +300,7 @@ struct SessionState {
     int32_t* dq_ids = nullptr;
     float* dq_p = nullptr;
     kernels::DraftTree* dtree = nullptr;   // UBTree draft proposal (node 0 = anchor, up to kWindow nodes)
+    kernels::TreeVerifyOut* dtree_out = nullptr;   // GPU SpecInfer multi-child rejection sampling output
     // how the block drafter picks (temperature 0: its best candidates; above, drawn), set by the request's sampling
     float dtemp = 0.0f;
     bool dgreedy = true;   // sampled requests verify a causal chain so draws stay indexed by token position
