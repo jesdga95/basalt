@@ -72,7 +72,7 @@ void run(const Geo& g, const std::vector<int>& seg, bool use_dst, GdnGate gate, 
     std::vector<SegRow> first;
     for (size_t k = 0, r0 = 0; k < seg.size(); r0 += seg[k++]) {
         states.push_back(up(randn(sf, 0.05f)));
-        first.push_back(SegRow{states.back(), (int32_t) r0, 0, seg[k], seg[k], (int32_t) k, 0});
+        first.push_back(SegRow{states.back(), (int32_t) r0, 0, seg[k], seg[k], (int32_t) k, 0, nullptr});
     }
     SegRow* d_rows = up(first);
     DecRecArgs a;

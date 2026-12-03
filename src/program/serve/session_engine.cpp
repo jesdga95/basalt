@@ -805,6 +805,8 @@ public:
     int max_window() const { return rt_.session().max_window(); }
     int max_verify_window() const { return std::max({1, rt_.session().max_window(), rt_.session().max_verify_window()}); }
     int draft_window() {
+        if (n_draft_ > 0 && conf_[0] > 1.5f)
+            return (int) std::max<int64_t>(1, std::min<int64_t>(n_draft_ + 1, most_rows()));
         const int T = rt_.policy->window(conf_.data(), n_draft_);
         return (int) std::max<int64_t>(1, std::min<int64_t>(T, most_rows()));
     }
@@ -822,9 +824,11 @@ public:
         if (most < 2) return;
         const int k = rt_.sfx->propose(most - 1, sbuf_.data());
         sfx_match = rt_.sfx->last_match();
-        const bool allow_override = sfx_match >= basalt::spec::SuffixDrafter::LONG_ORDER && (n_draft_ == 0 || conf_[0] < 0.85f);
+        const bool is_tree = n_draft_ > 0 && conf_[0] > 1.5f;
+        const bool allow_override = sfx_match >= basalt::spec::SuffixDrafter::LONG_ORDER && (is_tree || n_draft_ == 0 || conf_[0] < 0.85f);
         if (k <= 0 || (n_draft_ > 0 && sbuf_[0] != drafts_[0] && !allow_override)) return;
-        const basalt::spec::DraftPolicy::Pick pk = rt_.policy->choose_window(conf_.data(), n_draft_, k, sfx_match);
+        const basalt::spec::DraftPolicy::Pick pk = is_tree ? rt_.policy->choose(T, k, sfx_match)
+                                                        : rt_.policy->choose_window(conf_.data(), n_draft_, k, sfx_match);
         if (pk.lookup) {
             T = std::min(pk.t, most);
             from_sfx = true;
@@ -866,7 +870,11 @@ public:
         d.history = hist_n > 0 ? history_.data() + (tail_only ? (size_t) e0 * hist_n : 0) : nullptr;
         d.history_len = hist_n;
         req_sp.counter = draws_;
+        tree_acc_ = -1;
+        if (T > 1 && !tail_only && own_drafts_ && ppl == nullptr) d.tree_accepted = &tree_acc_;
         const basalt::model::Result r = rt_.session().decode_window(d);
+        if (r.ok() && tree_acc_ >= 0)
+            for (int i = 1; i <= tree_acc_; ++i) window[(size_t) i] = outv[(size_t) i - 1];
         refused_ = r.status == basalt::model::Status::Refused;
         if (refused_) basalt::log::warn("basalt serve", "%s", r.message.c_str());
         if (!r.ok()) error_ = r.message;
@@ -878,10 +886,12 @@ public:
     const char* window_error() const { return error_.c_str(); }
     void relax_note_forced(int) {}
     int accept_drafts(int T) {
+        if (tree_acc_ >= 0) return tree_acc_;
         int a = 0;
         while (a < T - 1 && window[(size_t) a + 1] == outv[(size_t) a]) ++a;
         return a;
     }
+    int tree_acc_ = -1;
     bool resample_row(int row, int64_t, const std::vector<float>& bias, int32_t& tok, std::string& e) {
         const basalt::model::Result r = rt_.session().resample_row(row, bias.data(), tok);
         if (!r.ok()) e = r.message;
@@ -918,7 +928,7 @@ public:
     bool draft_next(int T, int a, int e0, int, bool, bool, bool will_draft, After& after_launch) {
         n_draft_ = 0;
         hybrid_drafts_ = false;
-        if (!will_draft || max_window() < 2) return true;
+        if (!will_draft || max_window() < 2 || ppl != nullptr) return true;
         // Skip launching the GPU drafter when prompt lookup already has a long high-confidence exact match at the new tail.
         if (rt_.sfx && ppl == nullptr && a >= e0) {
             int pre_match = 0;
