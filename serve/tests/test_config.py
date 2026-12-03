@@ -515,14 +515,15 @@ class SlotContext(unittest.TestCase):
 
     def test_kv_pool_setting(self):
         """On by default (no engine word); --no-kv-pool or "kv-pool": false asks the engine for --kv-pool off, and the
-        context stays per slot as given."""
-        _, _, file_words, cli_words = parse(["--parallel", "4", "--max-context", "65536"])
+        context stays per slot as given; the engine refuses it with one slot."""
+        _, _, file_words, cli_words = parse(["--max-running", "4", "--max-context", "65536"])
         self.assertNotIn("--kv-pool", file_words + cli_words)
-        a, _, file_words, cli_words = parse(["--parallel", "4", "--max-context", "65536", "--no-kv-pool"])
+        a, _, file_words, cli_words = parse(["--max-running", "4", "--max-context", "65536", "--no-kv-pool"])
         self.assertFalse(a.kv_pool)
         self.assertEqual(flag_value(cli_words, "--kv-pool"), "off")
+        self.assertEqual(flag_value(cli_words, "--max-running"), "4")
         self.assertEqual(flag_value(cli_words, "--max-context"), "65536")
-        (a, _, file_words, _), = model_settings(build_parser(), ["--config", conf({"models": [{"model": "a.basalt", "kv-pool": False}]})])
+        (a, _, file_words, _), = model_settings(build_parser(), ["--config", conf({"models": [{"model": "a.basalt", "max-running": 2, "kv-pool": False}]})])
         self.assertFalse(a.kv_pool)
         self.assertEqual(flag_value(file_words, "--kv-pool"), "off")
         from serve.config import slots_text
@@ -576,7 +577,7 @@ class EveryOption(unittest.TestCase):
         ap = build_parser()
         for name, act in server_options(ap).items():
             # grammar and kv-pool are on by default: their no- forms differ (test_grammar, test_kv_pool_setting)
-            if name in ("api-key", "api-key-file", "engine-bin", "grammar", "kv-pool"):
+            if name in ("api-key", "api-key-file", "engine-bin", "grammar", "kv-pool", "no-kv-pool"):
                 continue
             v = "localhost" if name == "host" else self.sample(act)
             if isinstance(act, argparse._AppendAction):

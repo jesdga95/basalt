@@ -27,3 +27,20 @@ A model with its own serving derives from both classes in its own folder; see `s
 The protocol text and error paths are shared contracts with the Python server and the benchmark client. A structural
 change preserves those contracts and is checked against a frozen engine with fixed expert placement, including batch
 slots, cancellation and conversation restoration.
+
+`ModelSession::prefill_yieldable()` opts an adapter into cooperative prompt reads. `PrefillRequest::yield`
+asks for a return before another chunk is queued. The adapter fills its committed token count only after all queued
+work, running state and draft context have landed and shared prompt workspaces have been returned. A cancellation's
+`stop` callback does not provide that guarantee. The resumed part keeps its original chunk partition.
+
+The session driver parks a solo read in its own slot with the prompt cache enabled. A projected image block runs
+to completion before a yield, including a checkpoint that ends at its boundary. The parked prefix carries the image
+keys for committed rows, and the chunk partition is reused only when all image keys and token IDs match.
+`INFO prefill_yield_media=1` allows the Python scheduler to request a yield for a prompt with embeddings.
+A resumed image admission can yield again if the first turn went to the image encoder.
+Before the parked read continues, newly admitted slots with zero or one output token get a turn of up to sixteen tokens, so framing tokens
+can pass through the server's stream parser too. A parked partition belongs to the exact
+prompt; a changed suffix can reuse its valid prefix but does not inherit the partition. The extra turn runs at most
+sixty-four batch rounds, applies leading active-slot stops, and gives pending control commands their place. It is
+best-effort when a slot waits for KV room. Only single-GPU Inkling reads opt in; other adapters keep their
+existing prompt scheduling.

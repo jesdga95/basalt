@@ -153,6 +153,31 @@ bool QfnRuntime::park_current(size_t held, int64_t kept) {
                                                   disk.enabled() ? disk_floor : 0);
         const size_t retained = reuse.bytes() + stage_retained;
         const size_t additional = estimate > retained ? estimate - retained : 0;
+        // A refusal by RAM must be able to shed parks the way a refusal
+        // by the container budget does in make_room(): the loop rechecks
+        // physical RAM after each eviction (pages handed back first). A
+        // NoTelemetry refusal is not a shortage, so it never sheds.
+        if (basalt::core::Admission why; !capture_admit(additional, floor, &why) &&
+                (why.check == basalt::core::AdmitCheck::Short || why.check == basalt::core::AdmitCheck::BelowGuard)) {
+            size_t handed = 0;
+            const size_t shed = conversations->evict_until_fits(
+                [&] {
+                    basalt::platform::release_free_heap();
+                    return capture_admit(additional, floor);
+                },
+                [&] {
+                    // Spilling keeps an evicted park in RAM until the disk tier takes it,
+                    // and only the RAM guard drains that queue otherwise -- so this gate
+                    // must hand the parks over itself, or the shed frees nothing.
+                    for (auto& sc : conversations->take_spilled())
+                        if (disk.enabled() && !disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.cvec) &&
+                            disk.put(std::move(sc), kDiskQueueCap))
+                            ++handed;
+                });
+            if (shed)
+                basalt::log::info("basalt serve", "conversation cache: RAM admission short, shed %zu parked conversation%s (%zu handed to the disk tier) and retried (need %zu MiB plus %llu MiB floor)",
+                             shed, shed == 1 ? "" : "s", handed, additional >> 20, (unsigned long long) o.conversation_cache_min_free_mib);
+        }
         if (basalt::core::Admission why; !capture_admit(additional, floor, &why)) {
             refuse_parking(why, "parking", live.size(), estimate);
             return true;

@@ -4,8 +4,10 @@
 // On Arm64 every probe says no (cpu_avx2_ok and cpu_avx512_ok read CPUID, which answers zero), so no kernel here is
 // ever reached: the "supported" and "fits" questions answer false, and a kernel that is called anyway stops the engine
 // by name rather than computing something. This keeps the dispatch files the x86 build's text.
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/expert.hpp"
 #include "basalt/kernels/cpu/iq_avx2.hpp"
+#include "basalt/kernels/cpu/iq1_avx2.hpp"
 #include "basalt/kernels/cpu/iq_avx512.hpp"
 #include "basalt/kernels/cpu/kq_avx2.hpp"
 #include "basalt/kernels/cpu/nvfp4_avx2.hpp"
@@ -29,6 +31,8 @@ bool iq512_supported(int) noexcept { return false; }
 bool iq256_supported(int) noexcept { return false; }
 bool iq_exact_512_supported(int) noexcept { return false; }
 bool iq1s_512_fits(int) noexcept { return false; }
+bool iq1_256_supported(int) noexcept { return false; }
+bool iq1_256_fits(int) noexcept { return false; }
 bool iq4nl256_fits(int) noexcept { return false; }
 bool nvfp4_512_fits(int, int) noexcept { return false; }
 bool nvfp4_256_fits(int, int) noexcept { return false; }
@@ -64,6 +68,9 @@ void iq_exact_512_rows(int, const uint8_t*, size_t, int, const void* const*, int
 void iq4nl256_down_rows(const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {
     absent("iq4nl256_down_rows");
 }
+void iq1_256_rows(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {
+    absent("iq1_256_rows");
+}
 void nvfp4_512_gu_rows(const uint8_t*, size_t, size_t, int, float, float, const SwiGlu&, const void* const*, int, float* const*,
                        int, int) {
     absent("nvfp4_512_gu_rows");
@@ -83,6 +90,13 @@ void kq256_gu_rows(int, const uint8_t*, size_t, size_t, int, const void* const*,
     absent("kq256_gu_rows");
 }
 void kq256_rows(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) { absent("kq256_rows"); }
+
+namespace exl3_detail {
+void rows_avx2(int, const uint8_t*, int, const Exl3Act* const*, int, float* const*, int, int) { absent("exl3 rows_avx2"); }
+void rows_avx512(int, const uint8_t*, int, const Exl3Act* const*, int, float* const*, int, int) { absent("exl3 rows_avx512"); }
+void prep_avx2(const float*, const uint8_t*, int, Exl3Act&) { absent("exl3 prep_avx2"); }
+void finish_avx2(float*, const uint8_t*, int, int) { absent("exl3 finish_avx2"); }
+}  // namespace exl3_detail
 
 void q2_0_gguf_rows_multi(const uint8_t*, size_t, int, const ActQ* const*, int, float* const*, int, int) {
     absent("q2_0_gguf_rows_multi");

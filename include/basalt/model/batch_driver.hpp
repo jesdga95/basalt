@@ -11,10 +11,12 @@
 #include "basalt/log.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/batch_window.hpp"
+#include "basalt/model/beside.hpp"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -23,6 +25,13 @@
 namespace basalt::model {
 
 class BatchSession;
+
+/// Set while a prompt chunk reads beside the batch windows (on another thread): a window of a composition with no graph yet
+/// runs as launched and is not captured, since building a graph waits for the work already on the card.
+inline std::atomic<bool>& batch_capture_held() {
+    static std::atomic<bool> held{false};
+    return held;
+}
 
 /// A batch window in flight: its segments, its sessions (the leader, whose scratch and stream it runs on, first), their
 /// requests and each one's head rows (the last `head[i]` rows of segment i take the head: every row for row_tokens, the
@@ -109,7 +118,7 @@ public:
         } else if (uint8_t* seen = sh.seen.find(key); seen == nullptr) {
             sh.seen.insert(std::move(key), uint8_t(BatchShared::kSeenOnce));
             if (!batch_forward(v, err)) return {Status::Error, who + ": " + err};
-        } else if (*seen == BatchShared::kGraphless) {
+        } else if (*seen == BatchShared::kGraphless || batch_capture_held().load(std::memory_order_relaxed)) {
             if (!batch_forward(v, err)) return {Status::Error, who + ": " + err};
         } else {
             // a composition's first window runs as launched, then is captured for the next ones: the graph is built while
@@ -172,6 +181,101 @@ public:
         return {};
     }
 
+    bool split_pipeline_capable() const override { return batch_stage0_capable() && !batch_captured() && batch_ready(); }
+
+    Result decode_batch_stage0(ModelSession* const* peers, const DecodeRequest* reqs, int n) final {
+        if (n < 1) return {Status::Error, std::string(batch_name()) + ": empty split pipeline batch"};
+        const std::string who = batch_name();
+        if (!batch_stage0_capable() || batch_captured()) return {Status::NotImplemented, who + ": split pipeline not supported"};
+        std::vector<BatchSession*> ss;
+        ss.reserve((size_t) n);
+        for (int i = 0; i < n; ++i) {
+            BatchSession* s = dynamic_cast<BatchSession*>(peers[i]);
+            if (s == nullptr || &s->batch_shared() != &batch_shared() || std::find(ss.begin(), ss.end(), s) != ss.end())
+                return {Status::Error, who + ": a batch of sessions that are not distinct sessions of this model"};
+            ss.push_back(s);
+        }
+        if (ss[0] != this) return {Status::Error, who + ": a batch runs on its first session"};
+        if (std::any_of(ss.begin(), ss.end(), [](const BatchSession* s) { return !s->batch_ready(); }))
+            return {Status::NotImplemented, who + ": session not ready for split pipeline"};
+        BatchWindow w;
+        std::string err;
+        if (!w.build(reqs, n, batch_rows(), batch_context(), err)) return {Status::Error, who + ": " + err};
+        const cudaStream_t st0 = batch_stream_stage0();
+        for (int i = 0; i < n; ++i)
+            if (!ss[(size_t) i]->batch_reserve_stage0(reqs[i], err)) return {Status::Refused, who + ": " + err};
+        for (int i = 1; i < n; ++i)
+            if (cudaStreamSynchronize(ss[(size_t) i]->batch_stream_stage0()) != cudaSuccess)
+                return {Status::Error, who + ": a session's stream failed"};
+        std::vector<int> head((size_t) n, 0);
+        for (int i = 0; i < n; ++i) {
+            const DecodeRequest& r = reqs[i];
+            head[(size_t) i] = r.row_tokens ? r.n_tokens : (r.next_token || r.logits) ? 1 : 0;
+        }
+        const BatchView v0{w, ss.data(), reqs, head.data(), n, st0};
+        GraphLru<core::CapturedGraph>::Key key;
+        if (!batch_stage(v0, key, err)) return {Status::Error, who + ": " + err};
+        if (!batch_forward_stage0(v0, err)) {
+            cudaStreamSynchronize(st0);
+            return {Status::Error, who + ": " + err};
+        }
+        if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) return {Status::Error, who + ": CUDA: " + cudaGetErrorString(e)};
+        split_stage_.w = std::move(w);
+        split_stage_.ss = std::move(ss);
+        split_stage_.head = std::move(head);
+        split_stage_.active = true;
+        return {};
+    }
+
+    Result decode_batch_stage1(ModelSession* const* peers, const DecodeRequest* reqs, int n) final {
+        const std::string who = batch_name();
+        if (!split_stage_.active || (int) split_stage_.ss.size() != n)
+            return {Status::Error, who + ": stage 1 called without a matching stage 0"};
+        for (int i = 0; i < n; ++i)
+            if (split_stage_.ss[(size_t) i] != peers[i])
+                return {Status::Error, who + ": stage 1 sessions do not match stage 0"};
+        split_stage_.active = false;
+        std::string err;
+        const cudaStream_t st1 = batch_stream_stage1();
+        struct End {
+            BatchSession& s;
+            bool open = true;
+            ~End() {
+                if (open) s.batch_end(std::nullopt);
+            }
+        } end{*this};
+        for (int i = 0; i < n; ++i)
+            if (!split_stage_.ss[(size_t) i]->batch_reserve_stage1(reqs[i], err)) return {Status::Refused, who + ": " + err};
+        for (int i = 1; i < n; ++i)
+            if (cudaStreamSynchronize(split_stage_.ss[(size_t) i]->batch_stream_stage1()) != cudaSuccess)
+                return {Status::Error, who + ": a session's stage-1 stream failed"};
+        const BatchView v1{split_stage_.w, split_stage_.ss.data(), reqs, split_stage_.head.data(), n, st1};
+        if (!batch_forward_stage1(v1, err)) {
+            cudaStreamSynchronize(st1);
+            return {Status::Error, who + ": " + err};
+        }
+        if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) return {Status::Error, who + ": CUDA: " + cudaGetErrorString(e)};
+        std::vector<const int32_t*> picks((size_t) n, nullptr);
+        for (int i = 0; i < n; ++i) {
+            split_stage_.ss[(size_t) i]->batch_take(v1, i);
+            if (split_stage_.head[(size_t) i] > 0 &&
+                (picks[(size_t) i] = split_stage_.ss[(size_t) i]->batch_draw(v1, i, err)) == nullptr)
+                return {Status::Error, who + ": " + err};
+        }
+        const cudaError_t synced = cudaStreamSynchronize(st1);
+        end.open = false;
+        if (!batch_end(synced) || synced != cudaSuccess)
+            return {Status::Error, who + (synced == cudaSuccess ? ": the window was stopped" : ": the batch window failed")};
+        for (int i = 0; i < n; ++i) {
+            const DecodeRequest& r = reqs[i];
+            const int h = split_stage_.head[(size_t) i];
+            if (h == 0) continue;
+            if (r.row_tokens) std::copy(picks[(size_t) i], picks[(size_t) i] + h, r.row_tokens);
+            if (r.next_token) *r.next_token = picks[(size_t) i][h - 1];
+        }
+        return {};
+    }
+
 protected:
     // ---- the hooks a model writes (docs/architecture/batching.md, "Adding batching to a model")
 
@@ -214,6 +318,23 @@ protected:
     /// sync after every take and draw, and is empty on an earlier exit. False: the window was stopped and nothing of it
     /// is taken.
     virtual bool batch_end(std::optional<cudaError_t> synced) { return synced == cudaSuccess; }
+
+    // ---- optional 2-card split-pipeline hooks (host-steered split models)
+    virtual bool batch_stage0_capable() const { return false; }
+    virtual cudaStream_t batch_stream_stage0() const { return batch_stream(); }
+    virtual cudaStream_t batch_stream_stage1() const { return batch_stream(); }
+    virtual bool batch_reserve_stage0(const DecodeRequest& r, std::string& err) { return batch_reserve(r, err); }
+    virtual bool batch_reserve_stage1(const DecodeRequest&, std::string&) { return true; }
+    virtual bool batch_forward_stage0(const BatchView&, std::string&) { return false; }
+    virtual bool batch_forward_stage1(const BatchView&, std::string&) { return false; }
+
+private:
+    struct SplitStageState {
+        bool active = false;
+        BatchWindow w;
+        std::vector<BatchSession*> ss;
+        std::vector<int> head;
+    } split_stage_;
 };
 
 }  // namespace basalt::model

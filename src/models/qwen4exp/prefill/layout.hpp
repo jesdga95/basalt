@@ -63,12 +63,22 @@ constexpr int64_t FP4_MIN_TOKENS = 1024;
 // The peer card takes the rows of routed-only chunks up to this size, no more: past it a slower peer's share binds the
 // chunk.
 constexpr int64_t kPeerSlowRows = 2559;
+// An NVFP4 pack on a peer without FP4 tensor cores (sm_89): the peer computes its experts with MMQ's integer
+// per-16-scale dot, and past this size its share binds the chunk.  On an RTX 5090 with an RTX 4080 peer the share is
+// x1.26 at 256 tokens, x1.13 at 512, x1.00 at 768 and x0.85 at 1,000 against the main card alone.
+constexpr int64_t kPeerNoFp4Rows = 767;
 constexpr size_t al256(size_t v) { return (v + 255) & ~(size_t) 255; }
 
 struct Fp4Ptrs {
     uint8_t *a4x, *a4h;
     float *gsx, *gsh;
     int32_t *toh, *rel;
+};
+struct Fp4FusedPtrs {
+    uint8_t *a4x, *a4h;
+    float *gsx, *gsh;
+    void* grp;
+    int32_t *tile_off, *blk_off;
 };
 // Where the FP4 path's tables sit in Xq (the layer's token planes) and Hq (a group's H), as moe_bufs sized them.
 
@@ -82,13 +92,15 @@ uint64_t gdn_set_bytes(size_t T);
 uint64_t hc_set_bytes(size_t T);
 uint64_t qsa_set_bytes(size_t T, int64_t cap, int64_t max_blocks, int64_t sel_batch, int64_t attn_batch,
                        const basalt::kernels::QsaShapes& s);
-uint64_t moe_set_bytes(size_t T, int64_t n_expert, bool fused);
+uint64_t moe_set_bytes(size_t T, int64_t n_expert, bool fused, bool fp4_fused = false);
 bool fused_layout(size_t T, bool src);
+bool fp4_fused_layout(size_t T, bool src);
 bool fp4_pack();
-size_t fp4_x_bytes(size_t rows, int64_t ne);
+size_t fp4_x_bytes(size_t tokens, int64_t ne);
 size_t fp4_h_bytes(size_t rows);
 bool fp4_every_layer();
 size_t group_rows_cap(size_t T);
 Fp4Ptrs fp4_ptrs(void* xq, void* hq, int64_t T, int64_t n_expert);
+Fp4FusedPtrs fp4_fused_ptrs(void* xq, void* hq, void* gu, int64_t T, int64_t n_expert);
 
 }  // namespace basalt::prefill::detail

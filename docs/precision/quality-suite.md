@@ -121,6 +121,9 @@ python3 tools/quality_suite/basalt_score.py --pack PACK.basalt --ref ref.safeten
 python3 tools/quality_suite/score.py ref.safetensors --basalt DIR/conv_*.txt [--smoke]
 ```
 
+The scorer checks each scored row's target token against the reference. If repeated tokens make the position convention ambiguous,
+pass `--basalt-position source` for the position before the target or `--basalt-position target` for the target's position.
+
 Which models: any model whose session returns head logits (`copy_logits`), which every model in the tree does. The request goes
 through the shared serving loop and the same teacher-forced path as the wikitext gate (`ppl=K`), so the model plugs in nothing of
 its own. The stream is forced token by token, with no drafting. A stream with a token outside the vocabulary, a scored position
@@ -151,10 +154,12 @@ python3 tools/quality_suite/score.py ref.safetensors test.bin [--role assistant|
 
 ```sh
 python3 tools/quality_suite/score.py ref.safetensors a.bin --test2 b.bin
+python3 tools/quality_suite/score.py ref.safetensors --basalt A/conv_*.txt --basalt2 B/conv_*.txt [--smoke]
 ```
 
-Reports A, B and A minus B on the same positions, with the paired and the unpaired error bar. A difference smaller than the paired
-error bar is noise.
+`--basalt2` takes the second build's `basalt_score.py` row files as `--basalt` takes the first's; either form of A pairs with
+either form of B. Reports A, B and A minus B on the same positions, with the paired and the unpaired error bar. A difference
+smaller than the paired error bar is noise.
 
 ## Bias check
 

@@ -52,8 +52,9 @@ gpu 1,0: GPU 1 (RTX 4060 Ti) is sm_89; the main card must be sm_120
 
 - The main card must be sm_120. Split and tensor need every card sm_120. Peer also takes an sm_89 card in a `-DPEER_ADA=ON` build,
   and only for a model whose `GpuModes::peer_ada` is true (its peer kernels are among those that build compiles for sm_89).
-- A part that does not fit its card is refused with its numbers (what it needs, what is free) and the settings to lower
-  (`gpu-share`, `max-context`, `parallel`). A peer that would hold nothing is refused, with `use gpu 0`.
+- A part that still does not fit its card is refused with its numbers (what it needs, what is free) and the settings to lower
+  (`gpu-share`, `max-context`, `max-running` or `parallel`). A split cut that already fits is the share of every byte. Without `gpu-share`, one
+  that does not fit moves layers onto a card with room before that. A peer that would hold nothing is refused, with `use gpu 0`.
 - A visible card `gpu` does not name is no error: when `gpu` is unset every model warns once at start, in the CLI, the server and
   the bench: `GPU 1 (RTX 5060 Ti) unused; to use more cards set gpu (0,1 or all) and gpu-mode`.
 - In the config `gpu` and `gpu-share` may be a number, a list or a string; the server forwards `--gpu-mode` and `--gpu-share`
@@ -80,7 +81,7 @@ given `gpu-share` is used for every use; otherwise the default depends on what i
 
 | Mode, part | What the share divides | Default without `gpu-share` |
 | --- | --- | --- |
-| split | each card's bytes: its layers' weights plus their KV and state at the context and slots; the cut is the layer boundary nearest the shares | free VRAM at start |
+| split | each card's bytes: its layers' weights plus their KV and state at the context and slots, and what the card holds whatever its layers; the cut is the layer boundary nearest the shares. Without `gpu-share`, a part that does not fit moves layers onto a card with room. With `gpu-share`, a part that does not fit is refused | free VRAM at start |
 | peer, experts | the experts outside the main card, dealt hottest first to the peers by share; the main card always fills first | free VRAM of the peers |
 | peer, prompt stages | the layers of a long prompt's chunk: the main card reads the first part, each stage card the next part by share | memory bandwidth (a slow card must not take a large part of a chunk's layers); with two cards the cut then moves toward the main card by what long reads show (`model::StageTuner`) |
 | peer, the main card's hot share | only when `gpu-share` is given (Flash-Next): the hottest experts are interleaved between the main card and a peer by share | off: the main card keeps the hottest |
@@ -100,7 +101,8 @@ given `gpu-share` is used for every use; otherwise the default depends on what i
 
 The flow is the same for every model: parse and narrow the cards; check `gpu_modes()` (an unsupported mode, or more cards than the
 mode takes, is refused before the load and in `--gpu-plan`); the model states what it can divide, the shared layer deals or cuts
-it (a part that does not fit is refused with its numbers); the model's `*_open` places its part; both start lines print.
+it (a split cut that fits is kept; without `gpu-share`, one that does not fit moves layers onto a card with room, and a
+part that still does not fit is refused with its numbers); the model's `*_open` places its part; both start lines print.
 
 ### What a model declares
 
@@ -138,8 +140,9 @@ when their buffers turn out not to fit.
 
 ### Split
 
-`SplitHooks` (`model/split_hooks.hpp`): `split_open` cuts the layers with `split_cut` over the model's `split_spec`, refuses a
-card that would hold nothing or whose part does not fit, then calls `split_place`.
+`SplitHooks` (`model/split_hooks.hpp`): `split_open` cuts the layers with `split_cut` over the model's `split_spec`. The cut is
+the share of every byte. Without `gpu-share`, a cut that does not fit moves layers onto a card with room; a card that would
+hold nothing, or whose part still does not fit, is refused. Then it calls `split_place`.
 
 | Hook | Contract |
 | --- | --- |
@@ -148,7 +151,10 @@ card that would hold nothing or whose part does not fit, then calls `split_place
 | `split_part(card)` | The card's own part beside its layers for the start line; empty: nothing more to say. |
 
 `split_report(card)` prefixes `layers a-b` to the model's part. The cut is the layer boundary where the cumulative bytes come
-nearest the shares of every card's bytes.
+nearest the shares of every card's bytes, fixed included. Without `gpu-share`, when that cut does not fit, layers move onto a
+card with room. `gpu-share` and `--diag-gpu-cut` stay as given, and a part that does not fit is refused. A saved checkpoint
+does not record the layer placement. Restoring one after the cut has moved reads each card's GDN state and the drafter rings
+at the old sizes, so those bytes are swapped.
 
 ### Tensor (reserved)
 
@@ -162,15 +168,16 @@ The most cards each mode takes, from each adapter's `gpu_modes()`. A model also 
 | Model | peer | split | tensor |
 | --- | --- | --- | --- |
 | Qwen3.8-Flash-Next | 4 cards: experts dealt one by one, and prompt stages | 8 cards | refused |
-| DeepSeek-V4.1-Flash | 5 cards: experts by layer block | refused | refused |
-| Hy4-flash | 4 cards: experts by layer block | refused | refused |
-| ERNIE-5.5-Flash | 4 cards: experts by layer block | refused | refused |
-| Qwen3.8-27B | 2 cards: one prompt stage; decode stays on the main card | 2 cards | refused |
+| DeepSeek-V4.1-Flash | 5 cards: experts by layer block | 2 cards | refused |
+| Hy4-flash | 4 cards: experts by layer block | 2 cards | refused |
+| ERNIE-5.5-Flash | 4 cards: experts by layer block | 2 cards | refused |
+| Qwen3.8-27B | 2 cards: one prompt stage; decode stays on the main card | 8 cards | refused |
 | Inkling 2 Mini | 2 cards: the experts that spilled from the main card, held on the peer | 2 cards | refused |
 | Gemma 4 (single card only) | refused | refused | refused |
+| GLM-5.3-Flash | 2 cards: experts by layer block, computed in every expert block; no prompt share | refused | refused |
 
-`peer_ada` is set for Flash-Next only. The block-deal models (DeepSeek, Hy4, ERNIE) share `core::ExpertTier`, which is their
-`PeerHooks`. Flash-Next's peer is `TierPeers` and its split `LayerSplit` (`src/models/qwen4exp/load`); the 27B's `Loaded`
+`peer_ada` is set for Flash-Next and GLM-5.3-Flash. The block-deal models (DeepSeek, Hy4, ERNIE, GLM) share `core::ExpertTier`,
+which is their `PeerHooks`. Flash-Next's peer is `TierPeers` and its split `LayerSplit` (`src/models/qwen4exp/load`); the 27B's `Loaded`
 and Inkling's `InklingModel` derive both hooks.
 
 Model-specific peer behaviour worth knowing when extending:

@@ -314,12 +314,11 @@ class Admission(unittest.TestCase):
         q.leave(a)
         self.assertTrue(q.may_go(b))
 
-    def test_overtaking_is_bounded(self):
-        q = AdmissionQueue(overtake_max=2)
+    def test_no_overtaking(self):
+        q = AdmissionQueue()
         head = q.join()
         rest = [q.join() for _ in range(3)]
-        self.assertEqual([q.may_go(w, hit=True) for w in rest], [True, True, False])
-        self.assertFalse(q.may_go(rest[0]))             # without a hit it still waits its turn
+        self.assertEqual([q.may_go(w) for w in rest], [False, False, False])
         self.assertTrue(q.may_go(head))
 
 
@@ -337,6 +336,15 @@ class ParallelOption(unittest.TestCase):
     def test_maps_to_the_engine_batch(self):
         _, _, _, cli_engine = self.parse("--mock-engine", "--parallel", "4")
         self.assertEqual(cli_engine[:2], ["--batch", "4"])
+
+    def test_max_running_maps_to_its_engine_flag(self):
+        """The engine takes --max-running (a model whose slots come from its KV pool) or --batch (fixed slots) and refuses
+        the other, so both pass through as given."""
+        _, _, _, cli_engine = self.parse("--mock-engine", "--max-running", "8")
+        self.assertEqual(cli_engine[:2], ["--max-running", "8"])
+        self.assertNotIn("--batch", cli_engine)
+        _, _, _, cli_engine = self.parse("--mock-engine", "--max-running", "8", "--parallel", "4")
+        self.assertEqual(cli_engine, ["--max-running", "8", "--batch", "4"])
 
     def test_range(self):
         for bad in ("0", "65", "x"):

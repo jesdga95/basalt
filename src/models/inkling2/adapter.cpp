@@ -32,6 +32,7 @@ public:
         f.fn_close = "}";
         f.call_close = "<|end_message|>";
         f.json_args = true;
+        f.sorted_args = true;   // the template writes a call's arguments with dictsort
         f.trigger_pattern = "<\\|message_model\\|>[^<]";
         return f;
     }
@@ -48,6 +49,10 @@ public:
     PreTokenizer pretokenizer() const override { return {"inkling2", pretok_inkling2, kIgnoreMerges}; }
     // peer: the second card holds and computes experts the main card cannot (model.hpp peer_held); split: it runs the later layers (card_of)
     int max_slots() const override { return basalt::kernels::kWindowSegsMax; }   // segments of one batch window
+    // an idle slot on the KV pool costs its counters alone
+    int pool_slots(const program::CommonOptions& o) const override { return o.kv_pool ? max_slots() : 1; }
+    // on two cards (a gpu-mode) a prompt reads alone (Session::prefill_window_rows)
+    bool reads_beside(const program::CommonOptions& o) const override { return o.gpu_mode.find_first_not_of(" \t") == std::string::npos; }
     program::GpuModes gpu_modes() const override { return {2, 2, 0}; }
     const char* model_name(const core::Json&) const override { return "Inkling-2-Mini"; }
     const char* community_quant(const core::Json&) const override { return "NVFP4"; }   // NVFP4 experts, Q8_0 dense

@@ -4,7 +4,7 @@
 // holds the later layers' weights, experts and caches instead (cards(), card_of()).
 #pragma once
 
-#include "basalt/core/kv_pool.hpp"
+#include "basalt/core/pooled_kv.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/model/adapter.hpp"
@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -33,6 +34,7 @@ constexpr int kStreams = 4;
 
 struct LayerWeights {
     uint8_t* proj = nullptr;                 ///< Q8_0 planes [kProj][n_embd] codes then fp16 scales (wgemm::q8_planes)
+    uint16_t* proj_bf16 = nullptr;           ///< BF16 [kProj][n_embd], a pack converted with --trunk bf16 (decode)
     uint8_t* out = nullptr;                  ///< Q8_0 planes [n_embd][3072] codes then fp16 scales (wgemm::q8_planes)
     uint16_t* proj_q_sc_t = nullptr;         ///< coalesced [n_embd/32][ld(kProjQ)] fp16 scales for prefill::q8
     uint16_t* proj_k_sc_t = nullptr;         ///< coalesced [n_embd/32][ld(kProjKV)] fp16 scales for prefill::q8
@@ -95,8 +97,12 @@ public:
     const model::LoadRequest& flags() const { return flags_; }
     bool cache_fp8() const { return fp8_; }
     /// Card `card`'s KV pool: the full visits' cells of every session on it (the drafter's full layers on the main card).
-    core::KvPool& kv_pool(int card) { return kv_pool_[card]; }
-    const core::KvPool& kv_pool(int card) const { return kv_pool_[card]; }
+    core::SharedKvPool& kv_pool(int card) { return kv_pool_[card]; }
+    /// Held over every change of the copies' placement and of the caches' backing, and by a decode window from its
+    /// admission to its closing sync: a prompt read beside the windows (on another thread) changes neither while a window
+    /// runs, and a window's grow none while the read changes them.
+    std::recursive_mutex& placement_mu() { return placement_mu_; }
+    const core::SharedKvPool& kv_pool(int card) const { return kv_pool_[card]; }
     bool cache_int8() const { return int8_; }
     bool cache_nvfp4() const { return nvfp4_; }
     /// [vision] The image encoder: staged with --vision, else it refuses pictures. One per model; ENC runs between requests
@@ -114,18 +120,18 @@ public:
     }
     bool on_loan(int l, int e) const { return !loan_flag_.empty() && loan_flag_[(size_t) l * geo().n_expert + e]; }
     const std::vector<size_t>& loaned_pairs() const { return loan_list_; }
-    /// The elastic spill: the experts the asked context sent to RAM come back to the card as copies while its caches back
-    /// only the positions in use. On with a spill the context made (not --expert-cache) and a context above the elastic
-    /// KV's base (core/elastic_kv.hpp).
     bool has_spill() const { return has_spill_; }
-    bool elastic() const { return elastic_; }
-    /// Whether the RAM experts come back to the card as copies while it has room beyond its spare: any spill the context
-    /// made (not --expert-cache), static or elastic.
+    /// The elastic spill: the experts the asked context sent to RAM come back to the card as copies while it has room beyond
+    /// its spare and the caches back only the positions in use. On with any spill the context made (not --expert-cache).
     bool copies() const { return has_spill_ && flags_.expert_cache <= 0; }
     /// Copies RAM experts to the card, the highest ranked first (copy_heat.hpp), while `keep_free` bytes stay free; their
     /// blob table entries point at the copies. A map the card refuses reads the card again, and copies go back, the lowest
     /// ranked first, until `keep_free` is free. Bytes copied.
     uint64_t promote(uint64_t keep_free);
+    /// The bytes beyond the counted room that every RAM expert needs to be on the card with `keep_free` still free (a
+    /// grow's bytes in it: what the grow would send back); 0 when that fits or none may come back (a lend, a retired
+    /// range, a wedge).
+    uint64_t copy_room_wanted(uint64_t keep_free) const;
     /// One warning when the last promote found less free memory than counted: placement then follows a fresh reading of
     /// the card, not the requests alone.
     void note_shortage(const std::string& where);
@@ -162,6 +168,15 @@ public:
     }
     bool wedged() const { return wedged_; }
     uint64_t held_free(uint64_t base) const { return std::max(spare_ ? spare_ : base, reserve_); }
+    /// The counted free VRAM a cache grow and a promote aim to leave without --vram-reserve-mib (plan_charge.hpp
+    /// elastic_keep: a target from estimates, not a bound).
+    uint64_t elastic_keep() const { return elastic_keep_; }
+    /// The slots holding a conversation (backed positions); without --vram-reserve-mib each one past the first counts its
+    /// window graphs at their cap as placement-counted memory while it holds one (elastic_keep counts one slot's), so the
+    /// keep is the one-slot keep however many slots the start made.
+    int& slots_holding() { return slots_holding_; }
+    /// --vram-reserve-mib was given: the copies leave it (and the late room) in place of elastic_keep.
+    bool spare_given() const { return spare_ != 0; }
     /// The card's free bytes as placement counts them: read when the copies are first placed, at a VRAM resize and at a
     /// wake, and moved by every map and release of the copies and the sessions' caches (account). What else allocates
     /// (kernels, graphs) is left to the spare and the late room. Placement reads this, never a fresh query, so it follows
@@ -169,6 +184,12 @@ public:
     uint64_t room() const { return room_ > 0 ? (uint64_t) room_ : 0; }
     void account(int64_t mapped) { room_ -= mapped; }
     void sync_room();
+    /// Once a model, at the sessions' prepare after loading: what the server took on the card since (its checkpoint spare),
+    /// before any request, comes into the count. The count reads the card again and copies go back until the card's spare is
+    /// free, as at startup; an asked --vram-reserve-mib is checked against what is free then. Calls after a success change
+    /// nothing. An error when the card cannot be read, a copy could not go back, or the asked reserve is not met; a call
+    /// after an error reads the card again.
+    model::Result settle_start();
     /// Resizes the card's copies so that `free_bytes` are free: copies go back to RAM when short, return while there is
     /// room. False, with nothing moved, when even no copy at all leaves that much; false when the copies could not go back.
     bool resize_reserve(uint64_t free_bytes);
@@ -196,8 +217,9 @@ public:
     /// A prompt chunk's staging of layer l's RAM experts into their slots: each from its card copy while the elastic spill
     /// holds one, from RAM otherwise, a run of adjacent slots with no copy in one copy (spill.hpp stage_plan). `want`
     /// [slot]: only the slots set (null: every one). `with_peer`: the second card's experts' slots too, from their card
-    /// copies (all_copied). False when a copy could not be queued.
-    bool stage(int l, const uint8_t* want, void* stream, bool with_peer) const;
+    /// copies (all_copied). `from_copies` false: every one from RAM (a read beside decode windows, whose grows may move the
+    /// copies meanwhile). False when a copy could not be queued.
+    bool stage(int l, const uint8_t* want, void* stream, bool with_peer, bool from_copies) const;
     /// Every expert of layer l that left the card has a copy on it again (the elastic spill): the layer runs on the main card alone.
     bool all_copied(int l) const { return !layer_copies_.empty() && layers_[(size_t) l].n_spill > 0 && layer_copies_[(size_t) l] >= layers_[(size_t) l].n_spill; }
     /// A prompt chunk sends layer l's rows to the second card: it holds experts of the layer that the main card has no copy of.
@@ -242,6 +264,8 @@ public:
     bool give_room(uint64_t bytes) noexcept;
 
 private:
+    /// true when the pack carries the fused projections in BF16 (converter --trunk bf16)
+    bool pack_trunk_bf16() const;
     float* small(const std::string& name, uint64_t floats, core::LoadPlan& reads, int file, std::string& err,
                  float* dst = nullptr);
     uint16_t* small_bf16(const std::string& name, uint64_t values, core::LoadPlan& reads, int file, std::string& err,
@@ -278,8 +302,10 @@ private:
     int device_ = 0, fd_ = -1;
     int ldev_ = 0;                           ///< the card the weights being planned load to
     bool fp8_ = false, int8_ = false, nvfp4_ = false;
+    bool trunk_bf16_ = false;                ///< the pack's fused projections are BF16 (converter --trunk bf16)
     int64_t ctx_ = kDefaultContext;
-    core::KvPool kv_pool_[2];
+    core::SharedKvPool kv_pool_[2];
+    std::recursive_mutex placement_mu_;
     mutable ImageEncoder vis_;   // [vision]
     std::unique_ptr<DsparkWeights> dspark_;   // DSPARK HOOK
     std::weak_ptr<void> shared_;
@@ -296,12 +322,14 @@ private:
     uint8_t* spill_host_ = nullptr;
     // the elastic spill: the RAM experts the most routed first, each one's card copy (null: none)
     bool has_spill_ = false;
-    bool elastic_ = false;
     uint64_t reserve_ = 0;
     uint64_t spare_ = 0;   ///< --vram-reserve-mib: the free VRAM the copies leave (0: each step's own default)
+    uint64_t elastic_keep_ = 0;   ///< elastic_keep(), set by plan
+    int slots_holding_ = 0;       ///< slots_holding()
     bool lent_ = false;
     bool wedged_ = false;
-    std::vector<std::pair<int32_t, int32_t>> spill_order_;
+    bool loaded_ = false;          ///< attach finished: settle_start may run
+    bool start_settled_ = false;   ///< settle_start succeeded
     std::vector<void*> copy_;
     CopyHeat heat_;
     std::vector<size_t> copy_slots_;   ///< the paid copies' pairs in range order
@@ -380,7 +408,8 @@ uint64_t session_bytes(const Geometry& g, int64_t context, bool fp8, bool int8, 
 /// each cache's allocation granules of `gran` bytes counted whole.
 uint64_t pool_bytes(const Geometry& g, int64_t positions, bool fp8, bool int8, bool nvfp4, uint64_t gran, int cut = 0, int card = 0);
 /// The device bytes every session shares once on a card: the forward's scratch, the prompt path, the drafter's tap (the
-/// first card's) and, on the card that draws (`head`), the sampler's list for a request without a top-k limit.
-uint64_t shared_bytes(const Geometry& g, bool drafter, bool head);
+/// first card's) and, on the card that draws (`head`), the sampler's list for a request without a top-k limit. The
+/// batch-width part of the scratch follows `sessions`, the rows one window of the run can hold (plan_charge.hpp).
+uint64_t shared_bytes(const Geometry& g, bool drafter, bool head, int sessions);
 
 }  // namespace basalt::models::inkling2

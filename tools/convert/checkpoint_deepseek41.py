@@ -23,7 +23,6 @@ from __future__ import annotations
 import hashlib
 import json
 import multiprocessing
-import os
 import pathlib
 import re
 import sys
@@ -39,7 +38,7 @@ for _p in (str(HERE.parent), str(HERE)):
 import ggufq  # noqa: E402
 import model_sections as S  # noqa: E402
 from checkpoint import _expert_job, bounded_imap  # noqa: E402
-from model_file import TENSOR_ALIGN, ModelFile, ModelWriter  # noqa: E402
+from model_file import TENSOR_ALIGN, ModelFile  # noqa: E402
 
 MXFP4 = 39
 ENGRAM_ROW = 256
@@ -537,20 +536,17 @@ class Converter:
 def build(a, Job, fingerprint, source_record) -> None:
     """--sections-from BASE.basalt --checkpoint DIR for a deepseek41 BASE."""
     out, src = pathlib.Path(a.out), pathlib.Path(a.sections_from)
-    partial = pathlib.Path(str(out) + ".partial")
     if out.exists() and not a.force:
         raise SystemExit(f"convert: {out} exists (use --force to overwrite)")
     base = ModelFile(str(src))
     base_meta = json.loads(base.read("meta"))
-    if partial.exists():
-        partial.unlink()
     with multiprocessing.Pool(a.workers) as pool:
         try:
             c = Converter(a, base, base_meta, pool, source_record)
         except S.ConvertError as e:
             raise SystemExit(f"convert: {e}")
         P = c.plan
-        w = ModelWriter(str(partial))
+        partial, w = S.stage_pack(out)
         job = Job(w)
         ok = False
         try:
@@ -632,5 +628,5 @@ def build(a, Job, fingerprint, source_record) -> None:
                 except OSError:
                     pass
                 partial.unlink(missing_ok=True)
-    os.replace(partial, out)
+    S.publish_pack(partial, out, a.force)
     print(f"done: {len(job.rows)} sections, {out.stat().st_size / (1 << 30):.3f} GiB, {time.time() - job.t0:.1f} s -> {out}")

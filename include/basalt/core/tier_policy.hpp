@@ -79,6 +79,15 @@ inline Homes plan_homes(int n_expert, int main_slots, int peer_slots, int ram_sl
     return h;
 }
 
+/// Host RAM room a tier covering `n_layers` of the model's `total_layers` MoE layers counts toward `plan_homes`'s
+/// `ram_cap` (the whole machine's expert RAM room shared proportionally by layer count). When this tier owns every
+/// layer (`total_layers <= n_layers`, including `total_layers == 0`), returns `whole_room` unchanged.
+inline uint64_t split_ram_share(uint64_t whole_room, int n_layers, int total_layers) {
+    if (n_layers <= 0 || total_layers <= n_layers) return whole_room;
+    const uint64_t n = (uint64_t) n_layers, t = (uint64_t) total_layers;
+    return (whole_room / t) * n + (whole_room % t) * n / t;
+}
+
 /// Where the expert at routing rank `r` lives: the main card's homes first, then the head of the RAM tier when the
 /// main card's slots copy it (`copies` slots), the second card's homes, the rest of the RAM tier, the file.
 enum class Place { Main, Peer, Ram, File };
@@ -236,6 +245,41 @@ constexpr int kPeerFetchSlots = 4;
 inline int peer_bus_count(int pinned, int file) {
     const int bus = bus_count(pinned, file);
     return 2 * bus >= pinned + file ? bus / 2 : 0;
+}
+
+/// The bus's share of the misses an adaptive split hands to the PCIe bus instead of the CPU experts, per card and
+/// decode-window regime (bus_regime): it starts at the even split, where adaptive_bus_count is bus_count, and walks
+/// by kBusShareStep toward whatever the machine's bus and CPU finish first.
+constexpr float kBusShareInit = 0.50f;
+constexpr float kBusShareMin = 0.15f;
+constexpr float kBusShareMax = 0.75f;
+constexpr float kBusShareStep = 0.005f;
+constexpr int kBusSmallMaxTokens = 2;   // a window of at most this many tokens is the small regime
+constexpr int kBusRegimes = 2;
+
+/// The regime a window of `n_tokens` decodes in: 0 the short windows, 1 the longer ones; their bus fetches and CPU
+/// experts overlap differently, so each keeps its own share.
+inline int bus_regime(int n_tokens) { return n_tokens <= kBusSmallMaxTokens ? 0 : 1; }
+
+/// Like bus_count, at `share` instead of the even split: of `pinned + file` misses, `share` of them (rounded down)
+/// would go to the bus, keeping at least 1 probe fetch whenever `pinned > 0` and `m >= 2` so small-K single-token
+/// windows (e.g. K=6 at kBusShareMin=0.15) still observe fetch_ev_ and can recover from the floor; the CPU keeps every
+/// file-backed miss and the bus never takes more than `pinned`. At share == kBusShareInit this is exactly bus_count.
+inline int adaptive_bus_count(int pinned, int file, float share) {
+    const float s = std::clamp(share, kBusShareMin, kBusShareMax);
+    const int m = pinned + file;
+    int want_bus = (int) ((float) m * s);
+    if (want_bus == 0 && pinned > 0 && m >= 2) want_bus = 1;
+    const int cpu = std::max(file, m - want_bus);
+    const int n = m - cpu;
+    return n < 0 ? 0 : n > pinned ? pinned : n;
+}
+
+/// One fetch observation (the CPU share joined, the bus not awaited): the share shrinks when the bus was still busy,
+/// grows when it was idle, and always stays in [kBusShareMin, kBusShareMax].
+inline float update_bus_share(float share, bool bus_busy) {
+    const float next = share + (bus_busy ? -kBusShareStep : kBusShareStep);
+    return next < kBusShareMin ? kBusShareMin : next > kBusShareMax ? kBusShareMax : next;
 }
 
 /// The second card's share is queued before its plan, so its grouped kernels run this many groups side by side and stride

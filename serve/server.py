@@ -11,6 +11,7 @@ context are rejected with a 400, never truncated.
 """
 from __future__ import annotations
 
+import faulthandler
 import json
 import os
 import signal
@@ -19,6 +20,8 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
+
+faulthandler.enable()   # a segfault leaves a Python traceback on stderr, before the serve imports can crash too
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))   # also runnable as a script
@@ -231,6 +234,22 @@ def engine_echo(engine):
     return echo_engine_line
 
 
+def debug_gap_words(debug: bool, known, margs: list[str]) -> list[str]:
+    """The engine words --debug adds to turn the engine's decode-gap warnings on: none when the engine does not know
+    the flag or the model's own args already carry one."""
+    if not debug or known is None or "--gap-warnings" not in known:
+        return []
+    return [] if any(w == "--gap-warnings" or w.startswith("--gap-warnings=") for w in margs) else ["--gap-warnings"]
+
+
+def debug_trace_words(debug: bool, known, margs: list[str]) -> list[str]:
+    """The engine words --debug adds to turn the engine's flight recorder on: none when the engine does not know
+    the flag or the model's own args already carry one."""
+    if not debug or known is None or "--trace-ring" not in known:
+        return []
+    return [] if any(w == "--trace-ring" or w.startswith("--trace-ring=") for w in margs) else ["--trace-ring"]
+
+
 def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
     """The Service of one checked model, unloaded. With several models a numbered vision sidecar waits for its model's
     turn too."""
@@ -293,8 +312,11 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
         cmib = flag_value(engine_args(cfg), "--conversation-cache-disk-mib") or "0"
         if cdir and cmib != "0" and a.debug:
             print(tagged("disk", f"conversations={cdir} disk-mib={cmib}"), flush=True)
+        # --debug turns the engine's decode-gap warnings and flight recorder on, unless the model's args carry one
+        margs = engine_args(cfg)
+        gwarn_words = debug_gap_words(a.debug, known, margs) + debug_trace_words(a.debug, known, margs)
         # always built unloaded: the load itself is the lazy path's, started by the caller instead of by a request
-        engine = ProcessEngine(cfg["engine_bin"], engine_args(cfg) + gwords, log=cfg.get("log"), env=env, lazy=True)
+        engine = ProcessEngine(cfg["engine_bin"], margs + gwords + gwarn_words, log=cfg.get("log"), env=env, lazy=True)
         if cfg.get("log"):                              # follow the engine's log file
             print(f"[server] engine log: {cfg['log']}", flush=True)
             echo_engine_line = engine_echo(engine)
@@ -307,7 +329,7 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
             vision.attach(engine)
     else:
         engine, vision, sampling_defaults = MockEngine(tok, a.script or [
-            "Thinking about it.</think>\n\nHello from the mock engine."], batch=a.parallel or 0), None, dict(a.sampling_launch)
+            "Thinking about it.</think>\n\nHello from the mock engine."], batch=a.parallel or a.max_running or 0), None, dict(a.sampling_launch)
         has_grammar = True
     # the model's exported template, else the bundled one
     dialect = dialect_for(cfg.get("arch"))
@@ -334,14 +356,14 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
 
 
 def check_models(services: list[Service]) -> None:
-    """Refuse model names that answer for two entries, and one conversation folder shared by two: each model's chats keep
-    their own budget."""
+    """Refuse aliases that answer for two entries, and one conversation folder shared by two: each model's chats keep
+    their own budget. The model file's name is a request route too (docs/configuration/models.md), not an identity:
+    several profiles of one file each have their own alias, so only the alias is checked here."""
     seen: dict[str, Service] = {}
     folders: dict[str, str] = {}
     for svc in services:
-        for name in svc.served_names():
-            if seen.setdefault(name, svc) is not svc:
-                fail(f"--config: {name!r} names two models: give each its own alias")
+        if seen.setdefault(svc.model, svc) is not svc:
+            fail(f"--config: {svc.model!r} names two models: give each its own alias")
         args = getattr(svc.engine, "spawn", (None, []))[1]
         where = flag_value(args, "--conversation-cache-dir")
         if where and (flag_value(args, "--conversation-cache-disk-mib") or "0") != "0" and \
