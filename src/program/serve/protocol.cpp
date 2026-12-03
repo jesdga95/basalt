@@ -218,7 +218,15 @@ int Runtime::init_protocol() {
             basalt::core::read_range(model_file.range("tokenizer/merges.txt"), mj, terr) &&
             basalt::core::read_range(model_file.range("tokenizer/token_type.json"), tj, terr) &&
             basalt::core::read_range(model_file.range("tokenizer/tokenizer.json"), cj, terr) &&
-            std::string_view((const char*) cj.data(), cj.size()).find("\"pre\": \"" + std::string(pre_.name) + "\"") != std::string_view::npos) {
+            [&] {   // the pre-tokenizer the pack's tokenizer.json names (the adapter's first one when it lists none)
+                const std::string_view json((const char*) cj.data(), cj.size());
+                auto named = [&](const basalt::model::ModelAdapter::PreTokenizer& p) {
+                    return json.find("\"pre\": \"" + std::string(p.name) + "\"") != std::string_view::npos;
+                };
+                for (const auto& p : pres_)
+                    if (named(p)) { pre_ = p; return true; }
+                return named(pre_);
+            }()) {
             text_tokenizer.set_pretokenize(pre_.split);
             text_tokenizer.set_ignore_merges(pre_.ignore_merges);
             text_tokenizer.set_sentencepiece(pre_.sentencepiece);

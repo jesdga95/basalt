@@ -722,9 +722,15 @@ def tokenizer_kv(ck: Checkpoint, pre_name: str = "qwen35", split: str = QWEN35_H
     `pre_name` is the pre-tokenizer the engine runs, `split` the one regex the checkpoint's tokenizer.json must carry
     for it; `n_vocab` the ids kept (default the config's vocab_size)."""
     d = ck.dir
-    tj = json.loads((d / "tokenizer.json").read_text(encoding="utf-8"))
-    tcfg = json.loads((d / "tokenizer_config.json").read_text(encoding="utf-8"))
+    # Qwen4 checkpoints may keep the Hugging Face tokenizer.json in tokenizer-compat/ (the root one is tiktoken's)
+    td = d if (d / "tokenizer.json").is_file() or not (d / "tokenizer-compat" / "tokenizer.json").is_file() else d / "tokenizer-compat"
+    tj = json.loads((td / "tokenizer.json").read_text(encoding="utf-8"))
+    tcfg_path = td / "tokenizer_config.json" if (td / "tokenizer_config.json").is_file() else d / "tokenizer_config.json"
+    tcfg = json.loads(tcfg_path.read_text(encoding="utf-8"))
     model = tj.get("model", {})
+    # Qwen4 hashes like Qwen3.5 but is tiktoken-encoded: a piece that is a vocabulary entry is that token (ignore_merges)
+    if pre_name == "qwen35" and model.get("ignore_merges"):
+        pre_name = "qwen4"
     if model.get("type") != "BPE":
         raise S.ConvertError(f"tokenizer.json: a {model.get('type')} model; only byte-level BPE is converted")
     pre = tj.get("pre_tokenizer") or {}

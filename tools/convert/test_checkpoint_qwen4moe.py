@@ -283,6 +283,34 @@ class StandalonePackTest(unittest.TestCase):
             self.assertEqual(meta["tensors"]["blk.3.attn_q.weight"]["shape"], [spec.hidden, spec.q_rows])
 
 
+class Qwen4TokenizerTest(unittest.TestCase):
+    """Qwen4's tokenizer.json sets ignore_merges (tiktoken-encoded) and may sit in tokenizer-compat/: the pack names `qwen4`."""
+
+    def kv(self, compat: bool, ignore_merges: bool):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            spec, _ = build(d)
+            tokenizer_files(d, spec.vocab)
+            tj = json.loads((d / "tokenizer.json").read_text())
+            tj["model"]["ignore_merges"] = ignore_merges
+            if compat:
+                (d / "tokenizer-compat").mkdir()
+                (d / "tokenizer-compat" / "tokenizer.json").write_text(json.dumps(tj))
+                (d / "tokenizer.json").unlink()
+            else:
+                (d / "tokenizer.json").write_text(json.dumps(tj))
+            return C.tokenizer_kv(C.Checkpoint(d), n_vocab=spec.vocab)
+
+    def test_ignore_merges_names_qwen4(self):
+        self.assertEqual(self.kv(False, True)["tokenizer.ggml.pre"], "qwen4")
+
+    def test_compat_directory_is_read(self):
+        self.assertEqual(self.kv(True, True)["tokenizer.ggml.pre"], "qwen4")
+
+    def test_without_ignore_merges_it_stays_qwen35(self):
+        self.assertEqual(self.kv(False, False)["tokenizer.ggml.pre"], "qwen35")
+
+
 class NoPleTest(unittest.TestCase):
     """A Qwen4-MoE config without per-layer embeddings (ple_layer_ids empty, transformers' default): a pack without the n-gram
     table and without any ple key."""
