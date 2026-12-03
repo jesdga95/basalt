@@ -18,7 +18,19 @@ int vision(Context& context) {
     // is a mapping of the ORIGINAL second GGUF shard, the six weights are already loaded in the arena, and the
     // three buffers are the only allocation.
     // the hash and the table's per-head bias read the same head ranges
-    const basalt::kernels::PleConsts ple_consts = basalt::kernels::ple_artifact_consts();
+    basalt::kernels::PleConsts ple_consts;
+    {
+        std::string perr;
+        try {
+            perr = basalt::kernels::ple_consts_from_meta(basalt::GgufFile(o.native_shards.front()), ple_consts);
+        } catch (const std::exception& e) {
+            perr = e.what();
+        }
+        if (!perr.empty()) {
+            basalt::log::error("basalt generate", "%s: %s", o.model.c_str(), perr.c_str());
+            return 1;
+        }
+    }
     basalt::kernels::PleTable ple_table;
     std::vector<float> ple_emb_host((size_t) basalt::kernels::NG_N_EMBD);
     float* ple_emb_dev = nullptr;

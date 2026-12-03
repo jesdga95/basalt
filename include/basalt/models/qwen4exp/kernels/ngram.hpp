@@ -22,6 +22,8 @@
 // All of those are asserted observable in `ple_parity.cpp` rather than trusted.
 #pragma once
 
+#include "basalt/artifact/gguf_reader.hpp"
+
 #include <cstdint>
 #include <string>
 
@@ -71,6 +73,9 @@ struct PleConsts {
     uint64_t offset[PLE_N_HEADS];
 };
 PleConsts ple_artifact_consts();
+/// The constants a pack's metadata states (`qwen4exp.ple.layer_multipliers`, `ple.head_vocab_sizes`, `ple.head_offsets`),
+/// which are the n-gram hash of that model: another config hashes into another table. Empty string on success.
+std::string ple_consts_from_meta(const GgufFile& g, PleConsts& out);
 
 /// `mixed_n = (ctx[0]*m[0]) ^ (ctx[1]*m[1]) ^ ... ^ (ctx[n-1]*m[n-1])` in uint64.
 ///

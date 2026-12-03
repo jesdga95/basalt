@@ -46,6 +46,24 @@ PleConsts ple_artifact_consts() {
     return c;
 }
 
+std::string ple_consts_from_meta(const GgufFile& g, PleConsts& out) {
+    auto array = [&](const char* key, int want, uint64_t* into) -> std::string {
+        const MetaValue* v = g.get(key);
+        if (!v || v->type != MetaType::ARRAY) return std::string("missing ") + key;
+        if (v->items.size() != (size_t) want)
+            return std::string(key) + " has " + std::to_string(v->items.size()) + " values, the engine hashes " + std::to_string(want);
+        for (int i = 0; i < want; ++i) into[i] = v->items[(size_t) i].u;
+        return {};
+    };
+    PleConsts c{};
+    for (const std::string e : {array("qwen4exp.ple.layer_multipliers", NGRAM_SIZE, c.mult),
+                                array("qwen4exp.ple.head_vocab_sizes", PLE_N_HEADS, c.vocab),
+                                array("qwen4exp.ple.head_offsets", PLE_N_HEADS, c.offset)})
+        if (!e.empty()) return e;
+    out = c;
+    return {};
+}
+
 uint64_t ngram_mixed(const int64_t* ctx, const uint64_t* mult, int n) {
     // The first term is an ASSIGNMENT and the rest are XORed into it, which is how the source writes it
     // (`uint64_t mixed = ctx[0]*m[0]; for j=1.. mixed ^= ctx[j]*m[j];`).  Every product wraps mod 2^64,
