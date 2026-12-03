@@ -1340,6 +1340,11 @@ add_executable(head_nvfp4_parity tests/kernels/head_nvfp4_parity.cpp)
 target_link_libraries(head_nvfp4_parity PRIVATE window_gemm kernels model_file ${_gpu_runtime_target})
 basalt_gpu_test(NAME head_nvfp4_parity COMMAND head_nvfp4_parity)
 set_tests_properties(head_nvfp4_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
+# the int8 K/V cache against the fp16 cache the same prompt writes: the cells the decode reads
+add_executable(kv_int8_parity tests/kernels/kv_int8_parity.cpp)
+target_link_libraries(kv_int8_parity PRIVATE window_gemm kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME kv_int8_parity COMMAND kv_int8_parity)
+set_tests_properties(kv_int8_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
 # the FP8 and FP4 codes as bf16x2 (narrow_bf16.cuh): the direct cvt (CUDA 13.2+) and the f16 route, every input
 add_executable(narrow_bf16_parity tests/kernels/narrow_bf16_parity.cu)
 set_target_properties(narrow_bf16_parity PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
