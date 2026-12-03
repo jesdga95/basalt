@@ -423,6 +423,10 @@ public:
     /// the tier's own size, less whatever the RAM budget will not spare.  Without an `rl` nothing is locked, and a
     /// range the OS refuses stays ordinary memory, so a box that cannot afford the lock behaves as it did.
     void set_lock(const HostRangeLock* rl, size_t cap) { range_lock_ = rl; lock_cap_ = cap; }
+    /// `set_lock` with the OS page lock and the cap every serving cache wants: the tier's own size, less whatever
+    /// `platform::ram_budget()` will not spare.  Both places that build a cache for a served model call this, so the
+    /// policy is in one spot.  Nothing happens unless the cache is enabled.
+    void enable_default_lock();
     /// The bytes of parked K/V page-locked now.
     size_t locked_bytes() const { return locked_; }
 

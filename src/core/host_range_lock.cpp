@@ -20,4 +20,13 @@ void unlock_range(const void* p, size_t bytes) {
 
 const HostRangeLock kMlockRange = {lock_range, unlock_range};
 
+void ConversationCache::enable_default_lock() {
+    if (!enabled()) return;   // no tier, nothing to hold
+    bool known = false;
+    const uint64_t spare = basalt::platform::ram_budget(&known);
+    // The tier's own size is the promise; what the machine has to spare can only lower it. An unknown reading asks
+    // for the tier in full and lets the OS refuse what it cannot give.
+    set_lock(&kMlockRange, known && spare < budget_ ? (size_t) spare : budget_);
+}
+
 }  // namespace basalt::core
