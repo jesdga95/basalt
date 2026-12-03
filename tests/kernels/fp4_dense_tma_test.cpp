@@ -128,7 +128,32 @@ int main(int argc, char** argv) {
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) return 77;
     if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) return bench();
 
-    const int64_t R = 512, K = 1280, T = 1100, T2 = 1000;   // R a multiple of 256: the SwiGLU output is quantized again
+    const int64_t R = 512;   // R a multiple of 256: the SwiGLU output is quantized again
+    // K is the model's hidden size (the quantizer's column count): 1280 is the default here, and a model's own
+    // width is a different number of 256-value blocks (2048 = 8 for the 35B, 3072 = 12 for the 122B), so the
+    // width is settable and the test is pointed at each model's.
+    int64_t K = 1280;
+    if (argc > 1) {
+        char* end = nullptr;
+        const long long v = std::strtoll(argv[1], &end, 10);
+        if (end && *end == '\0' && v > 0 && v % 256 == 0) K = v;
+    }
+    // The token count is settable: the product's epilogue works in 16-token MMA fragments, so a token count
+    // that crosses a fragment boundary is a different code path, and a model's chat prompt is 16-24 tokens.
+    // The default here is 1100; a short sweep (15, 16, 17, ...) is what finds a boundary bug.
+    int64_t Tok = 1100;
+    {
+        const char* envt = getenv("FP4_DENSE_TOKENS");
+        if (envt && *envt) {
+            char* end = nullptr;
+            const long long v = strtoll(envt, &end, 10);
+            if (end && *end == '\0' && v > 0) Tok = v;
+        }
+    }
+    const int64_t T = Tok;
+    // the second product runs fewer tokens, so a row's bits can be compared between the two: a row must not
+    // depend on how many tokens the call carried
+    const int64_t T2 = T > 8 ? T - 1 : 1;
     std::mt19937 rng(11);
     const Planes wg = make_planes(R, K, rng), wu = make_planes(R, K, rng);
     std::normal_distribution<float> nd;
@@ -264,9 +289,9 @@ int main(int argc, char** argv) {
     const bool cuda_ok = cudaGetLastError() == cudaSuccess;
     const bool ok = !launch_err && cuda_ok && all_finite && worst_plain < 1e-5 && worst_add < 1e-5 && worst_sw < 1.0 && worst_q < 1.0 && same && same1 && norm_same && amax_same;
     std::printf("fp4 dense tma [%lld x %lld] x %lld tokens: plain max err %.3g, add %.3g, swiglu %.3g (x sum|wx|), quantizer %.3g; "
-                "rows bitwise at 1, 1000, 1100 tokens: %s%s\n",
-                (long long) R, (long long) K, (long long) T, worst_plain, worst_add, worst_sw, worst_q,
-                same && same1 ? "yes" : "NO", ok ? "" : "  FAIL");
+                "rows bitwise at 1, %lld, %lld tokens: %s%s\n",
+                (long long) R, (long long) K, (long long) T, worst_plain, worst_add, worst_sw, worst_q, (long long) T2,
+                (long long) T, same && same1 ? "yes" : "NO", ok ? "" : "  FAIL");
     return ok ? 0 : 1;
 }
 

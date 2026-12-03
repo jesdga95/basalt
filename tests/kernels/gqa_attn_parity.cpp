@@ -799,6 +799,48 @@ int main(int argc, char** argv) {
                 cudaFree(d_os);
             }
         }
+        // ---- the SAME chunks through the BF16-QUERY int8 kernel: gqa_prompt_attn_bf16.
+        // The prompt kernel is templated on the query type (prompt_i8_kernel<W, Split, IO>), so the BF16
+        // instantiation is a DIFFERENT kernel from the FP32 one above - and it is the one the 122B's NVFP4
+        // prompt path actually calls (src/dense/forward.cpp's chunk_attn: gqa_prompt_attn_bf16 for a q8 cache).
+        // It had NO parity coverage at all.  The queries are BF16 here, so the reference is computed on the
+        // BF16 values.
+        {
+            std::printf("  the BF16-query int8 prompt kernel (the 122B's instantiation):\n");
+            std::mt19937 srngb(4244);
+            std::normal_distribution<float> sndb(0.f, 1.f);
+            for (const int T2 : {15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 31, 32, 33, 64, 65, 96, 127, 128, 129, 300}) {
+                const int64_t pp2 = L - T2;
+                std::vector<float> qs((size_t) T2 * NH * HD);
+                for (auto& x : qs) x = 2.0f * sndb(srngb);
+                // the BF16 rows the kernel will read
+                std::vector<uint16_t> qb16(qs.size());
+                for (size_t i = 0; i < qs.size(); ++i) qb16[i] = bf16_from_f32(qs[i]);
+                uint16_t* d_qb16 = dev<uint16_t>(qb16.size());
+                uint16_t* d_ob16 = dev<uint16_t>((size_t) T2 * NH * HD);
+                ck(cudaMemcpy(d_qb16, qb16.data(), qb16.size() * 2, cudaMemcpyHostToDevice), "copy");
+                basalt::kernels::gqa_prompt_attn_bf16(d_qb16, NH, NKV, pp2, T2, d_ob16, nullptr, q8, nullptr, 0);
+                std::vector<uint16_t> po2((size_t) T2 * NH * HD);
+                ck(cudaMemcpy(po2.data(), d_ob16, po2.size() * 2, cudaMemcpyDeviceToHost), "copy");
+                // the reference on the BF16 query values
+                std::vector<float> qsb(qs.size());
+                for (size_t i = 0; i < qs.size(); ++i) qsb[i] = f32_from_bf16(qb16[i]);
+                Err es, esq;
+                for (int r = 0; r < T2; ++r) {
+                    ref8(&qsb[(size_t) r * NH * HD], pp2 + r + 1, w8.data(), w8q.data());
+                    for (int j = 0; j < NH * HD; ++j) {
+                        const double got = f32_from_bf16(po2[(size_t) r * NH * HD + j]);
+                        es.add(got, w8[(size_t) j]);
+                        esq.add(got, w8q[(size_t) j]);
+                    }
+                }
+                std::printf("    bf16 prompt %3d rows: max abs %.3g (%.3g against int8-rounded queries) vs double\n", T2, es.abs,
+                            esq.abs);
+                if (esq.abs > 3e-2 || es.abs > 4e-2) ++fails;
+                cudaFree(d_qb16);
+                cudaFree(d_ob16);
+            }
+        }
         cudaFree(d_qb);
         cudaFree(d_ob);
         cudaFree(d_split);

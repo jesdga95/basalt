@@ -55,6 +55,22 @@ double bf16(double x) {
     return (double) r;
 }
 
+/// A float's BF16 bit pattern, and the float it reads back as.
+uint16_t bf16_bits(float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    if ((u & 0x7f800000u) == 0x7f800000u) return (uint16_t) (u >> 16);
+    u += 0x7fffu + ((u >> 16) & 1u);
+    u &= 0xffff0000u;
+    return (uint16_t) (u >> 16);
+}
+float bf16_from_bits(uint16_t h) {
+    const uint32_t u = (uint32_t) h << 16;
+    float f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+
 // ---------------------------------------------------------------- the reference
 
 /// The gated delta rule, one token at a time, in double precision.
@@ -72,17 +88,22 @@ double bf16(double x) {
 ///
 /// The kernel's chunked form computes the same recurrence, rearranged to run 16 tokens at a time on
 /// the tensor cores; this is the recurrence itself.
+///
+/// `bf16_in` says the activations arrive as BF16 (the NVFP4 dense stack's path), so q, k and v are
+/// read as BF16 and the reference rounds them the same way the kernel does.
 void reference_recurrence(const std::vector<float>& h,      // [T][C]
                            const std::vector<float>& gate,   // [T][hv]
                            const std::vector<float>& beta,   // [T][hv]
                            const std::vector<float>& state0, // [S][hv][S], the kernel's layout
-                           double eps, int T, int hv,
+                           double eps, int T, int hv, bool bf16_in,
                            std::vector<double>& y_out,       // [T][hv*S]
                            std::vector<double>& st_out) {    // [S][hv][S]
     const int C = 2 * HK * S + hv * S;
     y_out.assign((size_t) T * hv * S, 0.0);
     st_out.assign((size_t) S * hv * S, 0.0);
     const double inv_sqrt_S = 1.0 / std::sqrt((double) S);
+    // the activations as the kernel reads them: BF16 when the path is the BF16 one
+    auto act = [&](float x) { return bf16_in ? bf16((double) x) : (double) x; };
 
     // the state, held here as [value head][key][value] (one head's block is contiguous); the kernel's
     // own layout is [key(S)][value head][value(S)], and it is converted at the end
@@ -99,8 +120,8 @@ void reference_recurrence(const std::vector<float>& h,      // [T][C]
             double q[S], k[S];
             double qs = 0.0, ks = 0.0;
             for (int i = 0; i < S; ++i) {
-                q[i] = h[(size_t) t * C + qh * S + i];
-                k[i] = h[(size_t) t * C + (HK + qh) * S + i];
+                q[i] = act(h[(size_t) t * C + qh * S + i]);
+                k[i] = act(h[(size_t) t * C + (HK + qh) * S + i]);
                 qs += q[i] * q[i];
                 ks += k[i] * k[i];
             }
@@ -121,7 +142,7 @@ void reference_recurrence(const std::vector<float>& h,      // [T][C]
             for (int c = 0; c < S; ++c) {
                 double kv = 0.0;
                 for (int r = 0; r < S; ++r) kv += s[(size_t) r * S + c] * k[r];
-                const double vt = h[(size_t) t * C + 2 * HK * S + head * S + c];
+                const double vt = act(h[(size_t) t * C + 2 * HK * S + head * S + c]);
                 delta[c] = (vt - g * kv) * b;
             }
             // the update and the output, per value column
@@ -250,53 +271,86 @@ int main(int argc, char** argv) {
     }
 
     const float eps = 1e-6f;
-    for (int T : Ts) {
-        const Data d = make_data(T, hv);
-        const int C = 2 * HK * S + hv * S, VD = hv * S;
+    // Two arms, because the recurrence is a TEMPLATE on the activation type (recurrence_impl<In, HV>),
+    // and the NVFP4 dense stack -- the 122B's path -- calls the BF16 one (gdn_recurrence_bf16,
+    // src/dense/forward.cpp).  The float arm is the same recurrence with FP32 activations.  They are
+    // DIFFERENT kernels, so the reference has to be run against each with the activations it will see.
+    for (int arm = 0; arm < 2; ++arm) {
+        const bool bf16_arm = arm == 1;
+        for (int T : Ts) {
+            const Data d = make_data(T, hv);
+            const int C = 2 * HK * S + hv * S, VD = hv * S;
 
-        // the gates and the conv, from the kernels (so the reference and the kernel see the same h)
-        float* d_ab = up(d.ab);
-        float* d_dt = up(d.dt);
-        float* d_a = up(d.a);
-        float* d_qkv = up(d.qkv);
-        float* d_z = up(d.z);
-        float* d_conv = up(d.conv_w);
-        std::vector<float> hist0((size_t) C * 3, 0.5f);
-        float* d_hist = up(hist0);
-        float* d_gate = up(std::vector<float>((size_t) T * hv, 0.f));
-        float* d_beta = up(std::vector<float>((size_t) T * hv, 0.f));
-        float* d_h = up(std::vector<float>((size_t) T * C, 0.f));
-        float* d_y = up(std::vector<float>((size_t) T * VD, 0.f));
-        float* d_state = up(d.state0);
-        float* d_gamma = up(d.gamma);
-        size_t work_bytes = gdn_work_bytes(T, hv);
-        void* d_work = nullptr;
-        cudaMalloc(&d_work, work_bytes);
-        cudaMemset(d_work, 0, work_bytes);
+            // the gates and the conv, from the kernels (so the reference and the kernel see the same h)
+            float* d_ab = up(d.ab);
+            float* d_dt = up(d.dt);
+            float* d_a = up(d.a);
+            float* d_qkv = up(d.qkv);
+            float* d_z = up(d.z);
+            float* d_conv = up(d.conv_w);
+            std::vector<float> hist0((size_t) C * 3, 0.5f);
+            float* d_hist = up(hist0);
+            float* d_gate = up(std::vector<float>((size_t) T * hv, 0.f));
+            float* d_beta = up(std::vector<float>((size_t) T * hv, 0.f));
+            float* d_h = up(std::vector<float>((size_t) T * C, 0.f));
+            float* d_y = up(std::vector<float>((size_t) T * VD, 0.f));
+            float* d_state = up(d.state0);
+            float* d_gamma = up(d.gamma);
+            size_t work_bytes = gdn_work_bytes(T, hv);
+            void* d_work = nullptr;
+            cudaMalloc(&d_work, work_bytes);
+            cudaMemset(d_work, 0, work_bytes);
 
-        gdn_gates(d_ab, d_dt, d_a, d_gate, d_beta, T, S0, hv);
-        gdn_conv(d_hist, d_qkv, d_conv, d_h, T, S0, hv);
-        gdn_recurrence(d_state, d_h, d_gate, d_beta, d_z, d_gamma, eps, d_work, d_y, nullptr, T, S0, GdnGate::Sigmoid,
-                       nullptr, nullptr, nullptr, hv);
-        cudaStreamSynchronize(S0);
-        cudaError_t err = cudaGetLastError();
-        if (err != cudaSuccess) {
-            std::printf("  hv=%d T=%d: the kernels failed: %s\n", hv, T, cudaGetErrorString(err));
-            ++fails;
-            continue;
-        }
-        auto grab = [&](const float* dp, size_t n) {
-            std::vector<float> v(n);
-            cudaMemcpy(v.data(), dp, n * sizeof(float), cudaMemcpyDeviceToHost);
-            return v;
-        };
-        const std::vector<float> h = grab(d_h, (size_t) T * C);
-        const std::vector<float> y = grab(d_y, (size_t) T * VD);
-        const std::vector<float> st = grab(d_state, (size_t) S * hv * S);
+            gdn_gates(d_ab, d_dt, d_a, d_gate, d_beta, T, S0, hv);
+            uint16_t* d_h16 = nullptr;
+            if (bf16_arm) {
+                // the BF16 arm: the activations arrive as BF16, exactly as the NVFP4 dense stack hands them over
+                std::vector<uint16_t> qkv16(d.qkv.size()), z16(d.z.size());
+                for (size_t i = 0; i < d.qkv.size(); ++i) qkv16[i] = bf16_bits(d.qkv[i]);
+                for (size_t i = 0; i < d.z.size(); ++i) z16[i] = bf16_bits(d.z[i]);
+                uint16_t* d_qkv16 = up(qkv16);
+                uint16_t* d_z16 = up(z16);
+                d_h16 = up(std::vector<uint16_t>((size_t) T * C, 0));
+                gdn_conv(d_hist, d_qkv16, d_conv, d_h16, T, S0, hv);
+                gdn_recurrence_bf16(d_state, d_h16, d_gate, d_beta, d_z16, d_gamma, eps, d_work, d_y, T, S0,
+                                    GdnGate::Sigmoid, nullptr, nullptr, nullptr, nullptr, hv);
+                cudaFree(d_qkv16);
+                cudaFree(d_z16);
+            } else {
+                gdn_conv(d_hist, d_qkv, d_conv, d_h, T, S0, hv);
+                gdn_recurrence(d_state, d_h, d_gate, d_beta, d_z, d_gamma, eps, d_work, d_y, nullptr, T, S0, GdnGate::Sigmoid,
+                               nullptr, nullptr, nullptr, hv);
+            }
+            cudaStreamSynchronize(S0);
+            cudaError_t err = cudaGetLastError();
+            if (err != cudaSuccess) {
+                std::printf("  hv=%d T=%d (%s): the kernels failed: %s\n", hv, T, bf16_arm ? "bf16" : "fp32",
+                            cudaGetErrorString(err));
+                ++fails;
+                continue;
+            }
+            auto grab = [&](const float* dp, size_t n) {
+                std::vector<float> v(n);
+                cudaMemcpy(v.data(), dp, n * sizeof(float), cudaMemcpyDeviceToHost);
+                return v;
+            };
+            // the h the recurrence actually read: FP32 in the float arm, BF16-rounded in the BF16 arm
+            std::vector<float> h;
+            if (bf16_arm) {
+                std::vector<uint16_t> h16((size_t) T * C);
+                cudaMemcpy(h16.data(), d_h16, h16.size() * 2, cudaMemcpyDeviceToHost);
+                h.resize(h16.size());
+                for (size_t i = 0; i < h16.size(); ++i) h[i] = bf16_from_bits(h16[i]);
+            } else {
+                h = grab(d_h, (size_t) T * C);
+            }
+            const std::vector<float> y = grab(d_y, (size_t) T * VD);
+            const std::vector<float> st = grab(d_state, (size_t) S * hv * S);
 
-        // the reference, on the SAME h (the conv is not what this test is about) and the same state
-        std::vector<double> yref, stref;
-        reference_recurrence(h, grab(d_gate, (size_t) T * hv), grab(d_beta, (size_t) T * hv), d.state0, eps, T, hv, yref, stref);
+            // the reference, on the SAME h (the conv is not what this test is about) and the same state
+            std::vector<double> yref, stref;
+            reference_recurrence(h, grab(d_gate, (size_t) T * hv), grab(d_beta, (size_t) T * hv), d.state0, eps, T, hv, bf16_arm,
+                                 yref, stref);
 
         // the diff: the repo's own metric (tests/models/qwen4exp/prefill/gdn_chunk_parity.cu's compare):
         // the relative RMS, and the worst absolute difference over the LARGEST reference magnitude --
@@ -332,20 +386,22 @@ int main(int argc, char** argv) {
         }
         const double mean_abs_y = sum_abs_y / (double) y.size();
         const double mean_abs_s = sum_abs_s / (double) st.size();
-        std::printf("  hv=%-3d T=%-4d  y: rms %.3e worst %.3e max_abs %.3e mean_abs %.3e   state: rms %.3e worst %.3e max_abs %.3e mean_abs %.3e\n",
-                    hv, T, ey.first, ey.second, max_abs_y, mean_abs_y, es.first, es.second, max_abs_s, mean_abs_s);
+        std::printf("  hv=%-3d T=%-4d %-4s y: rms %.3e worst %.3e max_abs %.3e mean_abs %.3e   state: rms %.3e worst %.3e max_abs %.3e mean_abs %.3e\n",
+                    hv, T, bf16_arm ? "bf16" : "fp32", ey.first, ey.second, max_abs_y, mean_abs_y, es.first, es.second, max_abs_s,
+                    mean_abs_s);
 
         // the kernel rounds q/k to BF16 and the state update's Delta to BF16, so an exact match is not
         // expected; the repo's own GDN thresholds are rms 1e-2 and worst 1.5e-2.
         const bool ok = ey.first < kRms && ey.second < kWorst && es.first < kRms && es.second < kWorst;
         if (!ok) {
-            std::printf("      MISMATCH at %d value heads, T=%d\n", hv, T);
+            std::printf("      MISMATCH at %d value heads, T=%d (%s)\n", hv, T, bf16_arm ? "bf16" : "fp32");
             ++fails;
         }
 
         cudaFree(d_ab); cudaFree(d_dt); cudaFree(d_a); cudaFree(d_qkv); cudaFree(d_z); cudaFree(d_conv);
         cudaFree(d_hist); cudaFree(d_gate); cudaFree(d_beta); cudaFree(d_h); cudaFree(d_y); cudaFree(d_state);
         cudaFree(d_gamma); cudaFree(d_work);
+        }
     }
     cudaStreamDestroy(S0);
     if (fails) {
