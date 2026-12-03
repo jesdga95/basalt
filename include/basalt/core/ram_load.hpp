@@ -147,6 +147,12 @@ inline uint64_t file_cache_keep(uint64_t avail, uint64_t reserve, bool pinned, u
     return keep < short_bytes ? keep : short_bytes;
 }
 
+/// The part of a file-cache keep (file_cache_keep) a pinned tier leaves free beside it: the page cache can also sit in
+/// the `unpinnable` RAM (available less pinnable, the CMA pageblocks), so only the rest comes out of the pinnable RAM.
+inline uint64_t pinned_cache_keep(uint64_t keep, uint64_t unpinnable) {
+    return keep - (keep < unpinnable ? keep : unpinnable);
+}
+
 /// Memory a pin takes whole large pages of: aligned to and padded to 2 MiB.
 uint64_t ram_padded(uint64_t bytes);
 uint8_t* alloc_ram(uint64_t bytes);

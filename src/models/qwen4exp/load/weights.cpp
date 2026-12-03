@@ -28,10 +28,10 @@ int weights(Context& context) {
         bool known = false;
         const uint64_t budget = basalt::platform::ram_budget(&known);
         if (known && expert_total_bytes > budget) {
-            basalt::log::error("basalt", "the experts need %.1f GiB of RAM, %.1f GiB is available; use "
+            basalt::log::error("basalt", "the experts need %.1f GiB of RAM, %.1f GiB can be pinned; use "
                                  "--resident-experts or --mmap-experts",
                          (double) expert_total_bytes / 1073741824.0,
-                         (double) basalt::platform::available_memory() / 1073741824.0);
+                         (double) budget / 1073741824.0);
             return 1;
         }
     }
