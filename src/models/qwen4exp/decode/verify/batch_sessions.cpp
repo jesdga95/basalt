@@ -147,16 +147,28 @@ bool Verifier::bind_session(SessionState* s, std::string& err) {
     std::copy(std::begin(exec_), std::end(exec_), std::begin(cur.exec));
     std::copy(std::begin(exec_nr_), std::end(exec_nr_), std::begin(cur.exec_nr));
     cur.commit = commit_exec_;
+    std::copy(std::begin(stale_), std::end(stale_), std::begin(cur.stale));
+    std::copy(std::begin(stale_nr_), std::end(stale_nr_), std::begin(cur.stale_nr));
+    cur.stale_commit = stale_commit_;
     solo_sets_[ss_] = cur;
     SoloGraphs nx;
-    const auto it = solo_sets_.find(s);
+    bool other = false;   // the set is another session's: each graph is pointed at `s` before it runs
+    auto it = solo_sets_.find(s);
+    if (it == solo_sets_.end() && s != home_ss_)
+        for (it = solo_sets_.begin(); it != solo_sets_.end() && it->first == home_ss_;) ++it;
     if (it != solo_sets_.end()) {
+        other = it->first != s;
         nx = it->second;
         solo_sets_.erase(it);
     }
     std::copy(std::begin(nx.exec), std::end(nx.exec), std::begin(exec_));
     std::copy(std::begin(nx.exec_nr), std::end(nx.exec_nr), std::begin(exec_nr_));
     commit_exec_ = nx.commit;
+    for (int t = 0; t < 9; ++t) {
+        stale_[t] = (other || nx.stale[t]) && exec_[t] != nullptr;
+        stale_nr_[t] = (other || nx.stale_nr[t]) && exec_nr_[t] != nullptr;
+    }
+    stale_commit_ = (other || nx.stale_commit) && commit_exec_ != nullptr;
     ss_ = s;
     return true;
 }

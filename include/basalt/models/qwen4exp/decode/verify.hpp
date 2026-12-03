@@ -350,7 +350,8 @@ public:
     /// address (its graphs are keyed by it).  Back to init's session: bind_session(&ss).  No copy of any state; a
     /// session's graphs are captured on its first use, or ahead of it by warm_session.
     bool bind_session(SessionState* s, std::string& err);
-    /// Captures every solo window width's graph and the commit for session `s` now.
+    /// Captures every solo window width's graph and the commit for session `s` now (the other sessions' one set of graphs,
+    /// pointed at `s`).
     bool warm_session(SessionState* s, std::string& err);
     /// The rate (GB/s) the staged copies reach while windows run: the device tail's staged share is planned for it.
     void set_staged_link(double gbps);
@@ -594,8 +595,15 @@ private:
     cudaGraphExec_t commit_exec_ = nullptr;
     struct SoloGraphs {
         cudaGraphExec_t exec[9] = {}, exec_nr[9] = {}, commit = nullptr;
+        bool stale[9] = {}, stale_nr[9] = {}, stale_commit = false;   // still pointed at an earlier session
     };
     std::map<SessionState*, SoloGraphs> solo_sets_;   // the solo graphs of the sessions not bound now
+    // One set of solo graphs serves the other sessions (the slots) besides init's: a session bound without its own takes
+    // that set, and each graph is pointed at it on its next capture (cudaGraphExecUpdate of the same work, no new memory).
+    SessionState* home_ss_ = nullptr;
+    bool stale_[9] = {}, stale_nr_[9] = {}, stale_commit_ = false;
+    /// `graph` into `ex`: an update of a graph that points at another session's state, else a new instance.
+    bool place_graph(cudaGraphExec_t& ex, bool& stale, cudaGraph_t graph, unsigned long long flags);
 
     // mapped staging (host pointer, device alias)
     int32_t* h_tok_ = nullptr;   int32_t* m_tok_ = nullptr;     // T
