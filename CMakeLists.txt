@@ -30,6 +30,11 @@ if(BASALT_NVTX)
   if(BASALT_NVTX_INCLUDE_DIR)
     add_compile_definitions(BASALT_NVTX=1)
     include_directories(SYSTEM ${BASALT_NVTX_INCLUDE_DIR})
+    # The NVTX headers include <windows.h>, so trace.hpp carries it into engine code: the two defines of
+    # platform/win.hpp keep its min and max macros from breaking std::min and std::max there.
+    if(WIN32)
+      add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN)
+    endif()
   else()
     message(STATUS "basalt: NVTX off, the CUDA toolkit has no nvtx3/nvToolsExt.h")
   endif()
