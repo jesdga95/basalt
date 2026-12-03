@@ -77,6 +77,7 @@ bool open_checkpoint(Checkpoint& ck, std::string& err) {
         return false;
     }
     ck.data0 = 8 + hlen;
+    const uint64_t fsize = ck.file.size();
     for (const auto& [name, v] : h.members) {
         if (name == "__metadata__") continue;
         const Json *dt = v.get("dtype"), *sh = v.get("shape"), *of = v.get("data_offsets");
@@ -89,6 +90,10 @@ bool open_checkpoint(Checkpoint& ck, std::string& err) {
         for (const Json& d : sh->items) t.shape.push_back(d.i64());
         t.begin = of->items[0].u64();
         t.end = of->items[1].u64();
+        if (t.begin > t.end || ck.data0 > fsize || t.end > fsize - ck.data0) {
+            err = "loop adapter: " + name + ": data offsets past the end of the file";
+            return false;
+        }
         ck.info.emplace(name, std::move(t));
     }
     return true;
@@ -98,10 +103,11 @@ bool open_checkpoint(Checkpoint& ck, std::string& err) {
 bool split_index(const std::string& name, const char* prefix, long& idx, std::string& rest) {
     const size_t n = std::strlen(prefix);
     if (name.compare(0, n, prefix) != 0) return false;
-    char* end = nullptr;
-    idx = std::strtol(name.c_str() + n, &end, 10);
-    if (end == name.c_str() + n || *end != '.') return false;
-    rest = end + 1;
+    const size_t dot = name.find('.', n);
+    if (dot == std::string::npos || dot == n || dot - n > 6 || name.find_first_not_of("0123456789", n) != dot) return false;
+    idx = std::strtol(name.c_str() + n, nullptr, 10);
+    if (std::to_string(idx) != name.substr(n, dot - n)) return false;   // "01" is not a spelling of 1
+    rest = name.substr(dot + 1);
     return true;
 }
 
@@ -124,6 +130,7 @@ bool loop_adapter_load(const std::string& path, int passes, const ModelGeometry&
         const Json* j = lc->get(k);
         if (j == nullptr || !j->is_number()) { err = std::string("loop adapter: loop_config.") + k + " is missing"; return false; }
         v = j->num();
+        if (!(v >= -1e6 && v <= 1e6)) { err = std::string("loop adapter: loop_config.") + k + " is out of range"; return false; }
         return true;
     };
     const Json* mode = lc->get("mode");
@@ -143,6 +150,11 @@ bool loop_adapter_load(const std::string& path, int passes, const ModelGeometry&
     }
     if (c.coda < 0 || c.core_le + c.coda > g.n_layers) { err = "loop adapter: coda_lora_layers runs past the model"; return false; }
     if (alpha <= 0) { err = "loop adapter: lora_alpha must be positive"; return false; }
+    if (cs != (double) (int64_t) cs || ce != (double) (int64_t) ce || coda != (double) (int64_t) coda || mp != (double) (int) mp ||
+        mp < 2 || mp > 64) {
+        err = "loop adapter: core_start, core_end, coda_lora_layers must be integers and max_passes 2..64";
+        return false;
+    }
     const int max_passes = (int) mp;
     c.passes = passes > 0 ? passes : kLoopDefaultPasses;
     if (max_passes < 2 || c.passes < 2 || c.passes > max_passes) {
@@ -152,7 +164,8 @@ bool loop_adapter_load(const std::string& path, int passes, const ModelGeometry&
     c.n_slots = max_passes - 1;
     if (const Json* tm = lc->get("t_max"); tm != nullptr && tm->is_number() && tm->i64() >= 2) c.max_slot = (int) (tm->i64() - 2);
     const Json* ppc = lc->get("per_pass_conditioning");
-    const bool per_pass = ppc == nullptr || ppc->type != Json::Type::Bool || ppc->b;
+    if (ppc != nullptr && ppc->type != Json::Type::Bool) { err = "loop adapter: per_pass_conditioning must be true or false"; return false; }
+    const bool per_pass = ppc == nullptr || ppc->b;
 
     Checkpoint ck{FileRange(path), 0, {}, {}, err};
     if (!open_checkpoint(ck, err)) return false;
@@ -256,7 +269,14 @@ bool loop_adapter_load(const std::string& path, int passes, const ModelGeometry&
         const std::string p = core ? "core_steps." + std::to_string((long long) j) + ".layer." : "coda." + std::to_string((long long) (j - CL)) + ".";
         for (int k = 0; k < kLoopTargets; ++k) {
             const std::string tp = p + kLoopTargetNames[k] + ".";
-            if (!ck.has(tp + "lora_a") && !ck.has(tp + "lora_b")) continue;
+            if (!ck.has(tp + "lora_a") && !ck.has(tp + "lora_b")) {
+                if (ck.has(tp + "pass_delta") || ck.has(tp + "rem_delta")) { err = "loop adapter: " + tp + "*_delta without its LoRA"; return false; }
+                continue;
+            }
+            if (core && ck.has(tp + "pass_delta") != ck.has(tp + "rem_delta")) {
+                err = "loop adapter: " + tp + "pass_delta and rem_delta come together";
+                return false;
+            }
             const auto& ash = ck.info.count(tp + "lora_a") ? ck.info.at(tp + "lora_a").shape : std::vector<int64_t>{};
             const int64_t r = ash.empty() ? 0 : ash[0];
             if (r < 1 || r > kernels::kLoopLoraMaxRank) { err = "loop adapter: " + tp + "lora_a must have rank 1..16"; return false; }

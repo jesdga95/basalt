@@ -46,7 +46,12 @@ uint64_t conversation_identity(const Options& o, const basalt::core::ModelGeomet
     for (const auto& [path, scale] : o.cvec_files) text += " cvec " + path + " " + std::to_string(scale);
     if (!o.loop_adapter.empty()) text += " loop " + o.loop_adapter + " " + std::to_string(basalt::core::loop_config().passes);
     uint64_t h = conversation_store_hash(text.data(), text.size(), 1);
-    if (!o.loop_adapter.empty()) h = basalt::core::conversation_store_hash_file(o.loop_adapter, h);
+    if (!o.loop_adapter.empty()) {   // the tensors and the .json beside them (its fold settings)
+        h = basalt::core::conversation_store_hash_file(o.loop_adapter, h);
+        const std::string ext = ".safetensors";
+        if (o.loop_adapter.size() > ext.size())
+            h = basalt::core::conversation_store_hash_file(o.loop_adapter.substr(0, o.loop_adapter.size() - ext.size()) + ".json", h);
+    }
     const int64_t geo[] = {g.n_embd, g.n_layers, g.qsa_interval, g.ssm_state_size, g.ssm_v_heads, g.n_head_kv,
                            g.head_dim, g.idx_key_dim, g.n_expert, g.n_ff};
     h = conversation_store_hash(geo, sizeof geo, h);

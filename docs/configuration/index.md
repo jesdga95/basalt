@@ -211,4 +211,4 @@ and the passes it was trained at. Every extra pass adds the core's state (KV and
 
 It decodes through the verify windows: `--serve`, or the CLI with `--spec N` and `--prefill`. It runs one slot on one
 card or with `gpu-mode peer` (the peer's prompt split and GDN head split are then off), and it is refused with
-`gpu-mode split`, `parallel` above 1, a control vector and `--profile`.
+`gpu-mode split`, `parallel` (batch slots), a control vector and `--profile`.

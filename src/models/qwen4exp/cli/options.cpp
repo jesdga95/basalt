@@ -135,8 +135,8 @@ std::optional<int> validate_generation_options(const Options& o, bool multi_gpu,
         const char* why = nullptr;
         if (o.gpus.mode == program::GpuMode::Split || o.gpus.mode == program::GpuMode::Tensor)
             why = "--loop-adapter does not run with gpu-mode split; use gpu-mode peer or one card";
-        else if (o.batch > 1)
-            why = "--loop-adapter runs one slot; set parallel 1";
+        else if (o.batch > 0)   // the batch windows walk the layers once
+            why = "--loop-adapter does not run batch slots; leave parallel (--batch) unset";
         else if (!o.cvec_files.empty())
             why = "--loop-adapter and --control-vector cannot be combined";
         else if (basalt::core::diagnostics().profile)
