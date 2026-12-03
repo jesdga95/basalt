@@ -1300,6 +1300,19 @@ add_executable(gdn_seg_split_parity tests/kernels/gdn_seg_split_parity.cpp)
 target_link_libraries(gdn_seg_split_parity PRIVATE kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME gdn_seg_split_parity COMMAND gdn_seg_split_parity)
 set_tests_properties(gdn_seg_split_parity PROPERTIES SKIP_RETURN_CODE 77)
+<<<<<<< HEAD
+=======
+add_executable(gdn_prompt_hv_parity tests/kernels/gdn_prompt_hv_parity.cpp)
+target_link_libraries(gdn_prompt_hv_parity PRIVATE kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME gdn_prompt_hv_parity COMMAND gdn_prompt_hv_parity)
+set_tests_properties(gdn_prompt_hv_parity PROPERTIES SKIP_RETURN_CODE 77)
+# the prompt path's GDN against an independent fp64 reference (the recurrent form of the gated delta
+# rule): the width a model needs, not just the width two runs agree at.
+add_executable(gdn_prompt_ref_parity tests/kernels/gdn_prompt_ref_parity.cpp)
+target_link_libraries(gdn_prompt_ref_parity PRIVATE kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME gdn_prompt_ref_parity COMMAND gdn_prompt_ref_parity)
+set_tests_properties(gdn_prompt_ref_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
+>>>>>>> fccece88 (tests: the prompt path's GDN against an fp64 reference, and the short-prompt GQA rows)
 add_executable(moe_ffn_parity tests/kernels/moe_ffn_parity.cpp)
 target_link_libraries(moe_ffn_parity PRIVATE kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME moe_ffn_parity COMMAND moe_ffn_parity)

@@ -590,6 +590,66 @@ int main(int argc, char** argv) {
     std::printf("gqa_prompt_attn: max abs %.3g rel %.3g vs double (fp16 q and p)\n", ep.abs, ep.rel);
     if (ep.abs > 5e-3) ++fails;
 
+    // ---- SHORT prompt chunks: the 122B's fault regime.  The chunks above are 300 and 2048 rows, but a chat
+    // prompt is 16-24 rows, and the 122B reads a 17-row prompt correctly and an 18-row one wrongly -- so the
+    // short-chunk path (the narrow block, the partial tile, the row that lands on a block edge) had NO parity
+    // coverage at any width.  Every row count around the 16-row boundary is checked against the same double
+    // reference the long chunks use.
+    {
+        std::printf("gqa_prompt_attn, short chunks (the 122B's regime):\n");
+        // its own RNG: the shared stream feeds the frozen hashes and the long chunks below, and this
+        // block must not shift their data
+        std::mt19937 srng(4242);
+        std::normal_distribution<float> snd(0.f, 1.f);
+        // the baseline: the same measurement on the long chunk with EVERY row checked, so the short
+        // chunks are judged against a like-for-like number
+        double base_fp16 = 0;
+        {
+            const int64_t pp = L - TP;
+            std::vector<float> qb2((size_t) TP * NH * HD);
+            for (auto& x : qb2) x = 2.0f * snd(srng);
+            float* d_qb2 = dev<float>(qb2.size());
+            float* d_ob2 = dev<float>(qb2.size());
+            ck(cudaMemcpy(d_qb2, qb2.data(), qb2.size() * 4, cudaMemcpyHostToDevice), "copy");
+            basalt::kernels::gqa_prompt_attn(d_qb2, d_kc, d_vc, NH, NKV, pp, TP, d_ob2, nullptr);
+            std::vector<float> po((size_t) TP * NH * HD);
+            ck(cudaMemcpy(po.data(), d_ob2, po.size() * 4, cudaMemcpyDeviceToHost), "copy");
+            Err ebase;
+            std::vector<double> wantrow((size_t) NH * HD);
+            for (int r = 0; r < TP; ++r) {
+                ref_attn(&qb2[(size_t) r * NH * HD], kc, vc, pp + r + 1, wantrow.data());
+                for (int j = 0; j < NH * HD; ++j) ebase.add(po[(size_t) r * NH * HD + j], wantrow[(size_t) j]);
+            }
+            base_fp16 = ebase.abs;
+            std::printf("  fp16 prompt %d rows, every row (the baseline): max abs %.3g\n", TP, ebase.abs);
+            cudaFree(d_qb2);
+            cudaFree(d_ob2);
+        }
+        const double tol_fp16 = std::max(5e-3, 1.5 * base_fp16);
+        for (const int T : {15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 31, 32, 33}) {
+            const int64_t pp = L - T;
+            std::vector<float> qs((size_t) T * NH * HD);
+            for (auto& x : qs) x = 2.0f * snd(srng);
+            float* d_qs = dev<float>(qs.size());
+            float* d_os = dev<float>(qs.size());
+            ck(cudaMemcpy(d_qs, qs.data(), qs.size() * 4, cudaMemcpyHostToDevice), "copy");
+            basalt::kernels::gqa_prompt_attn(d_qs, d_kc, d_vc, NH, NKV, pp, T, d_os, nullptr);
+            std::vector<float> po((size_t) T * NH * HD);
+            ck(cudaMemcpy(po.data(), d_os, po.size() * 4, cudaMemcpyDeviceToHost), "copy");
+            Err es;
+            // every row: at these row counts every row is worth checking
+            std::vector<double> wantrow((size_t) NH * HD);
+            for (int r = 0; r < T; ++r) {
+                ref_attn(&qs[(size_t) r * NH * HD], kc, vc, pp + r + 1, wantrow.data());
+                for (int j = 0; j < NH * HD; ++j) es.add(po[(size_t) r * NH * HD + j], wantrow[(size_t) j]);
+            }
+            std::printf("  fp16 prompt %2d rows: max abs %.3g rel %.3g vs double\n", T, es.abs, es.rel);
+            if (es.abs > tol_fp16) ++fails;
+            cudaFree(d_qs);
+            cudaFree(d_os);
+        }
+    }
+
     // ---- int8 cache: the same cells as codes and per-64 scales (the write kernel's rule), against the reference on the
     // dequantized values
     {
@@ -679,6 +739,65 @@ int main(int argc, char** argv) {
             // the prompt's QK reads int8 queries; its P V rounds each probability times its cell's scale to u8 per row per
             // 64-cell tile (half a step of 1/255 of the tile's largest product each), summed exactly in int32
             if (p8q.abs > 2e-2 || p8.abs > 3e-2) ++fails;
+        }
+        // the SHORT chunks, the 122B's regime, on the int8 cache: the service's KV format
+        // The baseline is the SAME measurement on a long chunk with EVERY row checked: the check above
+        // samples 13 rows of a 300-row chunk, so its tolerance was never calibrated for "every row", and
+        // the int8 path's own per-64-cell-tile P V rounding puts its error near 1/255 of a tile's largest
+        // product.  A short chunk is judged against that baseline, not against a number from a different
+        // measurement.
+        std::mt19937 srng8(4243);
+        std::normal_distribution<float> snd8(0.f, 1.f);
+        {
+            // the baseline: every row of a 300-row chunk
+            const int T = TP;
+            const int64_t pp = L - T;
+            std::vector<float> qb2((size_t) T * NH * HD);
+            for (auto& x : qb2) x = 2.0f * snd8(srng8);
+            float* d_qb2 = dev<float>(qb2.size());
+            float* d_ob2 = dev<float>(qb2.size());
+            ck(cudaMemcpy(d_qb2, qb2.data(), qb2.size() * 4, cudaMemcpyHostToDevice), "copy");
+            basalt::kernels::gqa_prompt_attn(d_qb2, nullptr, nullptr, NH, NKV, pp, T, d_ob2, nullptr, q8);
+            std::vector<float> po((size_t) T * NH * HD);
+            ck(cudaMemcpy(po.data(), d_ob2, po.size() * 4, cudaMemcpyDeviceToHost), "copy");
+            Err ebase, ebaseq;
+            for (int r = 0; r < T; ++r) {
+                ref8(&qb2[(size_t) r * NH * HD], pp + r + 1, w8.data(), w8q.data());
+                for (int j = 0; j < NH * HD; ++j) {
+                    ebase.add(po[(size_t) r * NH * HD + j], w8[(size_t) j]);
+                    ebaseq.add(po[(size_t) r * NH * HD + j], w8q[(size_t) j]);
+                }
+            }
+            std::printf("  int8 prompt %d rows, every row (the baseline): max abs %.3g (%.3g against int8-rounded queries)\n",
+                        T, ebase.abs, ebaseq.abs);
+            const double tol_abs = std::max(3e-2, 1.5 * ebase.abs);
+            const double tol_q = std::max(2e-2, 1.5 * ebaseq.abs);
+            cudaFree(d_qb2);
+            cudaFree(d_ob2);
+            for (const int T2 : {15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 31, 32, 33}) {
+                const int64_t pp2 = L - T2;
+                std::vector<float> qs((size_t) T2 * NH * HD);
+                for (auto& x : qs) x = 2.0f * snd8(srng8);
+                float* d_qs = dev<float>(qs.size());
+                float* d_os = dev<float>(qs.size());
+                ck(cudaMemcpy(d_qs, qs.data(), qs.size() * 4, cudaMemcpyHostToDevice), "copy");
+                basalt::kernels::gqa_prompt_attn(d_qs, nullptr, nullptr, NH, NKV, pp2, T2, d_os, nullptr, q8);
+                std::vector<float> po2((size_t) T2 * NH * HD);
+                ck(cudaMemcpy(po2.data(), d_os, po2.size() * 4, cudaMemcpyDeviceToHost), "copy");
+                Err es, esq;
+                for (int r = 0; r < T2; ++r) {
+                    ref8(&qs[(size_t) r * NH * HD], pp2 + r + 1, w8.data(), w8q.data());
+                    for (int j = 0; j < NH * HD; ++j) {
+                        es.add(po2[(size_t) r * NH * HD + j], w8[(size_t) j]);
+                        esq.add(po2[(size_t) r * NH * HD + j], w8q[(size_t) j]);
+                    }
+                }
+                std::printf("  int8 prompt %2d rows: max abs %.3g (%.3g against int8-rounded queries) vs double\n", T2, es.abs,
+                            esq.abs);
+                if (es.abs > tol_abs || esq.abs > tol_q) ++fails;
+                cudaFree(d_qs);
+                cudaFree(d_os);
+            }
         }
         cudaFree(d_qb);
         cudaFree(d_ob);
