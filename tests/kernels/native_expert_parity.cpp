@@ -2104,6 +2104,23 @@ int main(int argc, char** argv) {
             std::printf("%s\n", err.c_str());
             return 1;
         }
+        // The pack's own expert blob size against the shape's: a mismatch means the shape is wrong, and then
+        // EVERY number this run prints is garbage - the scales come out as 1e+28 and the verdicts look like
+        // findings.  So the run stops here instead of looking like evidence.  (The pack's blob is padded to a
+        // multiple of 144, so the shape's bytes are a little smaller; anything more than that is a mismatch.)
+        {
+            PackExpertLayout L;
+            PackExpertLayout::Layer ly;
+            if (read_pack_expert_layout(file.c_str(), L) && L.find(0, ly) && ly.blob) {
+                const uint64_t want = ly.blob, got = (uint64_t) f.bytes;
+                if (got > want || want - got > 200) {
+                    std::printf("the pack's expert blob is %llu B, but the shape %lld x %lld needs %llu B - pass the"
+                                " pack's own shape as FILE@H:FF\n",
+                                (unsigned long long) want, (long long) hs, (long long) fs, (unsigned long long) got);
+                    return 1;
+                }
+            }
+        }
         std::vector<int> layers;
         for (int i = 3; i < argc; ++i) layers.push_back(std::atoi(argv[i]));
         if (layers.empty()) layers = {0, 1, 2, 3, 20, 47};
