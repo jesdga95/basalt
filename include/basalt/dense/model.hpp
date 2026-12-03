@@ -22,7 +22,9 @@
 
 namespace basalt::dense {
 
-constexpr int kBatch = 32;   // rows a batch window (several sessions' windows) holds
+// rows a batch window (several sessions' windows) holds: two of the window products' groups (wgemm::kRows), so many sessions'
+// windows share one read of the weights
+constexpr int kBatch = 128;
 
 enum class Mixer { Gdn, Attention };
 
@@ -55,6 +57,7 @@ struct Layer {
     // blobs (kernels/moe_ffn.hpp)
     const uint16_t* router = nullptr;
     const uint8_t* experts = nullptr;
+    const unsigned long long* expert_blobs = nullptr;   ///< device [moe_experts]: each expert's blob address (moe_plan's)
 };
 
 /// The drafter layer a pack may carry (multi-token prediction): fc(concat(norm_e(embed(next)), norm_h(hidden))),
@@ -84,6 +87,7 @@ struct BlockDrafter {
     const float *hidden_norm = nullptr, *norm = nullptr;
     std::vector<Layer> layers;
     const uint16_t *sel_h = nullptr, *pred = nullptr, *succ = nullptr;   // bf16 [rank][n_embd], [vocab][rank] x 2
+    const float *sel_u_scale = nullptr, *sel_c_scale = nullptr;          // optional fp32 [block - 1] depth scales (UBTree)
 };
 
 struct Geometry {
@@ -136,6 +140,10 @@ struct Options {
     /// read over the bus by every decode window and staged to the card for each prompt chunk (0, or at least max_context:
     /// all on the card)
     int64_t kv_resident = 0;
+    /// The KV pool: every session's per-position cells (the attention layers' and the MTP drafter's) are backed from one
+    /// pool on the card as its conversation grows (core::ElasticArray over the whole context, core::KvPool), so a session
+    /// costs its recurrent state and small buffers alone until it holds cells. One card, every cell on it.
+    bool kv_pool = false;
     /// The layers this card holds and runs, [layer_begin, layer_end) (layer_end 0: to the last); its sessions keep the cells
     /// and recurrent state of those layers only.
     int layer_begin = 0, layer_end = 0;
@@ -158,6 +166,14 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
 /// (the block drafter's planes and copies).
 bool attach_drafter(Model& m, std::string& err);
 std::unique_ptr<model::ModelSession> make_session(Model& m, std::string& err);
+/// With the KV pool, once every session is made: the prompt workspaces placed, then the pool sized from the device memory
+/// left past `reserve` bytes and the spare the batch windows' graphs take; it holds one session of the whole context or
+/// fails. Without it nothing.
+bool size_kv_pool(Model& m, uint64_t reserve, std::string& err);
+/// With the KV pool: whether one more session (its device memory outside the pool) still leaves the pool one conversation
+/// of the whole context (true without). Sessions cost the pool nothing idle: running ones are admitted by its pages, and the
+/// newest give way to a conversation the pool cannot otherwise hold (preemption).
+bool room_for_session(Model& m, uint64_t reserve);
 /// Layers a prompt split's card may hold (the last ones): the most its share's cut puts there.
 constexpr int kPromptSplitLayers = 20;
 /// The prompt split: CUDA device `dev` reads layers [l_min, n_layers) of long prompts' chunks while the main card reads the

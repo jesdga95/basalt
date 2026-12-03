@@ -401,7 +401,7 @@ class CheckpointDense:
                 ne = [shape[1] * 2, shape[0]] if qsrc is not None and qsrc["kind"] == "nvfp4" \
                     else list(reversed(shape))
             if ty == "MAT":
-                ty = "Q6_K" if q6k and ne[0] % S.Q6K_BLOCK == 0 else "Q8_0"
+                ty = self._mat_type(k, ne)
             if ty in ("Q8_0", "Q6_K") and (len(ne) != 2 or ne[0] % 32):
                 raise S.ConvertError(f"{k}: rows of {ne[0]} values cannot be {ty}")
             self._add(name, ty, k, transform, ne, None, qsrc, how)
@@ -411,6 +411,10 @@ class CheckpointDense:
         if require_complete:
             self._check_complete(tc)
         self.where = {n: (None, t, ck.t[t.src][0]) for n, t in self.tensors.items()}
+
+    def _mat_type(self, key, ne) -> str:
+        """The type a projection `key` of GGUF shape `ne` is stored as."""
+        return "Q6_K" if self.q6k and ne[0] % S.Q6K_BLOCK == 0 else "Q8_0"
 
     def _source(self, name, dt, shape, f32=False):
         """How a checkpoint tensor stores its values, and that in words: (qsrc or None, description). F32 is read only
@@ -673,9 +677,34 @@ def tokenizer_kv(ck: Checkpoint, pre_name: str = "qwen35", split: str = QWEN35_H
     return kv
 
 
+def inference_kv(ck: Checkpoint) -> dict:
+    """The GGUF metadata keys whose values steer inference (the shape of the model, its routing and RoPE, the token ids
+    of the config), from config.json: what model_kv stores and what a pack made from another source is compared to."""
+    c, tc = ck.config, ck.text
+    A = "qwen4exp."
+    rope = tc.get("rope_parameters", {})
+    head = int(tc["head_dim"])
+    return {
+        A + "block_count": int(tc["num_hidden_layers"]),
+        A + "embedding_length": int(tc["hidden_size"]),
+        A + "attention.head_count": int(tc["num_attention_heads"]),
+        A + "attention.head_count_kv": int(tc["num_key_value_heads"]),
+        A + "rope.dimension_sections": (list(rope.get("mrope_section", [])) + [0, 0, 0, 0])[:4],
+        A + "rope.freq_base": f32(rope.get("rope_theta", tc.get("rope_theta"))),
+        A + "attention.layer_norm_rms_epsilon": f32(tc["rms_norm_eps"]),
+        A + "expert_count": int(tc["num_experts"]),
+        A + "expert_used_count": int(tc["num_experts_per_tok"]),
+        A + "attention.key_length": head,
+        A + "attention.value_length": head,
+        A + "rope.dimension_count": int(head * float(rope.get("partial_rotary_factor", tc.get("partial_rotary_factor")))),
+        A + "ple.eos_token_id": int(tc["eos_token_id"]),
+        A + "ple.image_token_id": int(c["image_token_id"]),
+    }
+
+
 def model_kv(ck: Checkpoint, ple_dim: int, file_type: int, name: str | None) -> dict:
     """The GGUF metadata the engine reads, from config.json, generation_config.json and the model card."""
-    c, tc = ck.config, ck.text
+    tc = ck.text
     if tc.get("model_type") != "qwen4_exp_text":
         raise S.ConvertError(f"config.json: model_type {tc.get('model_type')}, expected qwen4_exp_text")
     A = "qwen4exp."
@@ -683,8 +712,7 @@ def model_kv(ck: Checkpoint, ple_dim: int, file_type: int, name: str | None) -> 
     gen = json.loads((d / "generation_config.json").read_text(encoding="utf-8")) if (d / "generation_config.json").is_file() else {}
     card = front_matter(d / "README.md")
     kinds = tc["layer_types"]
-    rope = tc.get("rope_parameters", {})
-    head = int(tc["head_dim"])
+    ik = inference_kv(ck)
     ple_layers = sorted({int(m.group(1)) for k in ck.t for m in [re.match(r"model\.language_model\.layers\.(\d+)\.ple\.key_proj\.weight$", k)] if m})
     if len(ple_layers) != 1:
         raise S.ConvertError(f"the checkpoint has PLE weights in layers {ple_layers}")
@@ -718,18 +746,18 @@ def model_kv(ck: Checkpoint, ple_dim: int, file_type: int, name: str | None) -> 
     if tags:
         kv["general.tags"] = tags
     kv.update({
-        A + "block_count": int(tc["num_hidden_layers"]),
+        A + "block_count": ik[A + "block_count"],
         A + "context_length": int(tc["max_position_embeddings"]),
-        A + "embedding_length": int(tc["hidden_size"]),
-        A + "attention.head_count": int(tc["num_attention_heads"]),
-        A + "attention.head_count_kv": int(tc["num_key_value_heads"]),
-        A + "rope.dimension_sections": (list(rope.get("mrope_section", [])) + [0, 0, 0, 0])[:4],
-        A + "rope.freq_base": f32(rope.get("rope_theta", tc.get("rope_theta"))),
-        A + "attention.layer_norm_rms_epsilon": f32(tc["rms_norm_eps"]),
-        A + "expert_count": int(tc["num_experts"]),
-        A + "expert_used_count": int(tc["num_experts_per_tok"]),
-        A + "attention.key_length": head,
-        A + "attention.value_length": head,
+        A + "embedding_length": ik[A + "embedding_length"],
+        A + "attention.head_count": ik[A + "attention.head_count"],
+        A + "attention.head_count_kv": ik[A + "attention.head_count_kv"],
+        A + "rope.dimension_sections": ik[A + "rope.dimension_sections"],
+        A + "rope.freq_base": ik[A + "rope.freq_base"],
+        A + "attention.layer_norm_rms_epsilon": ik[A + "attention.layer_norm_rms_epsilon"],
+        A + "expert_count": ik[A + "expert_count"],
+        A + "expert_used_count": ik[A + "expert_used_count"],
+        A + "attention.key_length": ik[A + "attention.key_length"],
+        A + "attention.value_length": ik[A + "attention.value_length"],
         "general.file_type": file_type,
         A + "expert_feed_forward_length": int(tc["moe_intermediate_size"]),
         A + "expert_shared_feed_forward_length": int(tc["shared_expert_intermediate_size"]),
@@ -740,7 +768,7 @@ def model_kv(ck: Checkpoint, ple_dim: int, file_type: int, name: str | None) -> 
         A + "ssm.inner_size": int(tc["linear_num_value_heads"]) * int(tc["linear_value_head_dim"]),
         A + "attention.recurrent_layers": [k == "linear_attention" for k in kinds],
         A + "full_attention_interval": int(tc["full_attention_interval"]),
-        A + "rope.dimension_count": int(head * float(rope.get("partial_rotary_factor", tc.get("partial_rotary_factor")))),
+        A + "rope.dimension_count": ik[A + "rope.dimension_count"],
         A + "hyper_connection.count": int(tc["hc_count"]),
         A + "hyper_connection.low_rank": int(tc["hc_lowrank"]),
         A + "attention.indexer.head_count": int(tc["indexer_n_heads"]),
@@ -751,8 +779,8 @@ def model_kv(ck: Checkpoint, ple_dim: int, file_type: int, name: str | None) -> 
         A + "ple.ngram_size": int(tc["ngram_size"]),
         A + "ple.heads_per_ngram": int(tc["heads_per_ngram"]),
         A + "ple.conv_kernel": int(tc["ple_conv_kernel_size"]),
-        A + "ple.eos_token_id": int(tc["eos_token_id"]),
-        A + "ple.image_token_id": int(c["image_token_id"]),
+        A + "ple.eos_token_id": ik[A + "ple.eos_token_id"],
+        A + "ple.image_token_id": ik[A + "ple.image_token_id"],
         A + "embedding_length_per_layer_input": ple_dim,
         A + "ple.layer_multipliers": [int(v) for v in ck.values(pe + "layer_multipliers")],
         A + "ple.head_offsets": [int(v) for v in ck.values(pe + "ngram_heads_offsets")],
@@ -763,7 +791,7 @@ def model_kv(ck: Checkpoint, ple_dim: int, file_type: int, name: str | None) -> 
     return kv
 
 
-def ple_table(ck: Checkpoint):
+def ple_table(ck: Checkpoint, quant: str = "q8_0"):
     """The n-gram table's reader: NVFP4 shards with one FP32 weight_scale_2 (PleNvfp4), or FP8 shards with one BF16
     weight_scale (model_sections.PleFp8, given the files that hold them; a release that consolidated its files may
     spread them over several)."""
@@ -775,7 +803,7 @@ def ple_table(ck: Checkpoint):
         raise S.ConvertError(f"{ck.dir}: no ngram_embedding.weight_scale")
     if not hits:
         raise S.ConvertError(f"{ck.dir}: no ngram_embedding shards")
-    return S.PleFp8([str(p) for p in hits])
+    return S.PleFp8([str(p) for p in hits], quant=quant)
 
 
 class PleNvfp4:

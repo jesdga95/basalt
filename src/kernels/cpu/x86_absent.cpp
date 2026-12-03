@@ -4,6 +4,7 @@
 // On Arm64 every probe says no (cpu_avx2_ok and cpu_avx512_ok read CPUID, which answers zero), so no kernel here is
 // ever reached: the "supported" and "fits" questions answer false, and a kernel that is called anyway stops the engine
 // by name rather than computing something. This keeps the dispatch files the x86 build's text.
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/expert.hpp"
 #include "basalt/kernels/cpu/iq_avx2.hpp"
 #include "basalt/kernels/cpu/iq1_avx2.hpp"
@@ -89,6 +90,13 @@ void kq256_gu_rows(int, const uint8_t*, size_t, size_t, int, const void* const*,
     absent("kq256_gu_rows");
 }
 void kq256_rows(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) { absent("kq256_rows"); }
+
+namespace exl3_detail {
+void rows_avx2(int, const uint8_t*, int, const Exl3Act* const*, int, float* const*, int, int) { absent("exl3 rows_avx2"); }
+void rows_avx512(int, const uint8_t*, int, const Exl3Act* const*, int, float* const*, int, int) { absent("exl3 rows_avx512"); }
+void prep_avx2(const float*, const uint8_t*, int, Exl3Act&) { absent("exl3 prep_avx2"); }
+void finish_avx2(float*, const uint8_t*, int, int) { absent("exl3 finish_avx2"); }
+}  // namespace exl3_detail
 
 void q2_0_gguf_rows_multi(const uint8_t*, size_t, int, const ActQ* const*, int, float* const*, int, int) {
     absent("q2_0_gguf_rows_multi");

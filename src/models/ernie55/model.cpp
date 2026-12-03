@@ -187,7 +187,7 @@ core::ExpertTierSpec ErnieModel::tier_spec(int card) const {
         s.layer_weights.assign(std::begin(kLayerSlotWeights), std::end(kLayerSlotWeights));
     else if (s.n_expert == 512 && g.n_layers - g.n_dense == 42 && n > 0 && n < 42)   // a split card: its slice of the weights
         s.layer_weights.assign(kLayerSlotWeights + (lo - g.n_dense), kLayerSlotWeights + (lo - g.n_dense) + n);
-    s.share_max_tokens = 16384;
+    s.share_max_tokens = 32768;
     s.share_stride = expert_stride();
     s.lend_segment = kExpertLendSegment;
     s.fetch_scratch = 24;   // non-evicting PCIe fetch scratch (24 x 6.38 MiB = 153 MiB/card): fetches cold RAM misses without thrashing LRU

@@ -32,14 +32,14 @@ const Kernel& f8(int kw, int nt) {
 const Kernel& bf16(int nt) {
     constexpr int B = (int) Format::Bf16;
     static const Kernel k1 = make_kernel<B, RS, 1, CH, ST, 1, MW>(), k2 = make_kernel<B, RS, 1, CH, ST, 2, MW>(),
-                        k4 = make_kernel<B, RS, 1, CH, ST, 4, MW>(), k8 = make_kernel<B, RS, 1, CH, ST, 8, MW>();
+                        k4 = make_kernel<B, RS, 1, CH, ST, 2, MW, 2>(), k8 = make_kernel<B, RS, 1, CH, ST, 4, MW, 2>();
     return nt > 4 ? k8 : nt > 2 ? k4 : nt > 1 ? k2 : k1;
 }
 
 const Kernel& q8(int nt) {
     constexpr int Q = (int) Format::Q8;
     static const Kernel k1 = make_kernel<Q, RS, 1, CH, ST, 1, MW>(), k2 = make_kernel<Q, RS, 1, CH, ST, 2, MW>(),
-                        k4 = make_kernel<Q, RS, 1, CH, ST, 4, MW>(), k8 = make_kernel<Q, RS, 1, CH, ST, 8, MW>();
+                        k4 = make_kernel<Q, RS, 1, CH, ST, 2, MW, 2>(), k8 = make_kernel<Q, RS, 1, CH, ST, 4, MW, 2>();
     return nt > 4 ? k8 : nt > 2 ? k4 : nt > 1 ? k2 : k1;
 }
 

@@ -1,0 +1,40 @@
+{
+  "submitter": "Kemipso",
+  "date": "2026-12-02",
+  "commit": "407aaf23db",
+  "preset": "community-1",
+  "model": "ERNIE-5.5-Flash",
+  "gpus": [
+    {
+      "name": "RTX 5090",
+      "vram_gib": 32,
+      "power_w": 480,
+      "pcie": "4.0 x16"
+    },
+    {
+      "name": "RTX 5060 Ti",
+      "vram_gib": 16,
+      "power_w": 180,
+      "pcie": "4.0 x8"
+    }
+  ],
+  "ram_gib": 189,
+  "cpu": "AMD Ryzen Threadripper 3970X, 32 cores",
+  "ram_gbps": 68.2,
+  "os": "Linux",
+  "quant": "MXFP4",
+  "kv": "fp8",
+  "prefill_16k_tps": 1672.8,
+  "prefill_64k_tps": 1963.3,
+  "decode_tps": 108.0,
+  "decode_conv_tps": 52.5,
+  "decode_struct_tps": 140.5,
+  "decode_prose_tps": 72.3,
+  "accept_conv_pct": 75.8,
+  "accept_struct_pct": 99.8,
+  "accept_prose_pct": 47.9,
+  "draft_len_conv": 1.5,
+  "draft_len_struct": 6.6,
+  "draft_len_prose": 2.2,
+  "engine_args": "--gpu 0,1 --gpu-mode peer --max-context 66407 --kv fp8"
+}

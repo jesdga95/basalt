@@ -9,6 +9,8 @@
 // hold; the CPU pool computes the rest from RAM or the mapped file while the GPUs work, and the pinned experts it
 // computed are copied into the main card's LRU on a side stream so the next token finds them there.
 #pragma once
+#include <algorithm>
+#include <vector>
 
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/core/expert_map.hpp"
@@ -175,6 +177,16 @@ public:
         int row[kMaxWindow] = {};
     };
 
+    /// Which of a wide window's missed experts go over the bus (a row-aware split, model-independent). Missed expert i has
+    /// `rows[i]` window rows; `copyable[i]` says its blob can be copied (pinned). The pool takes about as long for a missed
+    /// expert whatever its rows (it streams the weights: `cpu_us`), the bus takes the blob's bytes over the link (`bus_us`),
+    /// so both finish together when the bus has the share cpu_us / (cpu_us + bus_us) of the misses, counted in groups (all of
+    /// them with `all_bus`). The experts with the MOST rows go first: their weights cross once and the card computes all their rows.
+    /// An expert of more rows than `group_rows` is several groups of one blob; `groups_cap` bounds the groups the bus
+    /// takes (the staging blobs). Sets `to_bus[i]`; returns the groups used.
+    static int bus_by_rows(const int* rows, const uint8_t* copyable, int n, double cpu_us, double bus_us, bool all_bus,
+                           int group_rows, int groups_cap, uint8_t* to_bus);
+
     explicit ExpertTier(ExpertTierSpec spec);
     ~ExpertTier();
     ExpertTier(const ExpertTier&) = delete;
@@ -221,6 +233,9 @@ public:
     /// Main card bytes the tier, the caches and the prompt path leave free: --vram-reserve-mib, or `mib` once set
     /// (`mib` < 0: back to the start's). The arena is not resized here.
     void set_free_floor(int64_t mib);
+    /// The bytes beyond `free_bytes` (the card's free memory) that the slots a shrink, a lend or a cache's grow closed
+    /// need to open again (reclaim, then grow) above the floor; 0 when every planned slot is open.
+    uint64_t closed_wanted(uint64_t free_bytes) const;
     uint64_t free_floor() const { return free_floor_; }
 
     /// Called before each token or window. The copies queued during the previous one (promotions, second card exchanges)
@@ -520,7 +535,8 @@ private:
     std::vector<prefill::ShareRates> rates_;    ///< [layer]
     std::vector<kernels::cpu::NativeFmt> fmt_;   ///< [layer]
     std::shared_ptr<kernels::cpu::ExpertPool> pool_;   // the tier's own, or ExpertTierSpec::shared_pool with a layer split
-    uint8_t* act_ = nullptr;                ///< the quantized activation the CPU jobs share
+    uint8_t* act_ = nullptr;                ///< the quantized activation the CPU jobs share, kMaxWindow rows of act_stride_
+    size_t act_stride_ = 0;                 ///< bytes per token's activation (native_act_stride)
     kernels::cpu::ExpertJobMulti cpu_jobs_[kMaxK];   ///< the CPU share started and not yet joined
     bool cpu_batch_active_ = false;         ///< true iff this tier's start_cpu* holds pool_'s batch gate
 
@@ -538,5 +554,27 @@ private:
     core::ExpertMapTally map_;              ///< the expert map's sample, counted from the first expert_map()
     int64_t hits_ = 0, cpu_ = 0, ram_hits_ = 0, promoted_ = 0, fetched_ = 0, dropped_ = 0, peer_hits_ = 0, file_hits_ = 0;
 };
+
+// (inline: the models that do not link the tier's other code call it too)
+inline int ExpertTier::bus_by_rows(const int* rows, const uint8_t* copyable, int n, double cpu_us, double bus_us, bool all_bus,
+                            int group_rows, int groups_cap, uint8_t* to_bus) {
+    std::vector<int> cand;
+    for (int i = 0; i < n; ++i) {
+        to_bus[i] = 0;
+        if (copyable[i]) cand.push_back(i);
+    }
+    std::stable_sort(cand.begin(), cand.end(), [&](int a, int b) { return rows[a] > rows[b]; });
+    const double share = all_bus ? 1.0 : cpu_us / (cpu_us + bus_us);
+    const int want = (int) ((double) n * share + 0.5);
+    int used = 0;
+    for (const int i : cand) {
+        if (used >= want) break;
+        const int parts = (rows[i] + group_rows - 1) / group_rows;
+        if (used + parts > groups_cap) continue;
+        to_bus[i] = 1;
+        used += parts;
+    }
+    return used;
+}
 
 }  // namespace basalt::core

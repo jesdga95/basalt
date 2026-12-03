@@ -72,12 +72,12 @@ struct BatchWindow {
     }
 };
 
-/// A model's captured batch windows by composition: the key is whatever the capture depends on (the sessions, each one's
-/// rows, launch bounds); past `cap` entries the least recently used goes.
-template <class Graph>
+/// A model's captured windows by what the capture depends on (a batch's sessions, each one's rows, launch bounds; a lone
+/// window's shape): past `cap` entries the least recently used goes. `K`: the key, compared whole.
+template <class Graph, class K = std::vector<uint64_t>>
 class GraphLru {
 public:
-    using Key = std::vector<uint64_t>;
+    using Key = K;
     explicit GraphLru(size_t cap) : cap_(cap) {}
 
     Graph* find(const Key& key) {
@@ -89,16 +89,28 @@ public:
         return nullptr;
     }
 
+    /// The least recently used entry goes; false when there is none.
+    bool evict_oldest() {
+        if (entries_.empty()) return false;
+        entries_.erase(std::min_element(entries_.begin(), entries_.end(), [](const Entry& a, const Entry& b) { return a.used < b.used; }));
+        return true;
+    }
+
+    /// Room for one more entry within `cap`, made before its graph is instantiated: the evicted handle is released first.
+    /// Work it launched that is still in flight may retire its memory later.
+    void make_room() {
+        while (entries_.size() >= cap_ && evict_oldest()) {}
+    }
+
     Graph& insert(Key key, Graph&& graph) {
-        if (entries_.size() >= cap_ && !entries_.empty()) {
-            auto old = std::min_element(entries_.begin(), entries_.end(), [](const Entry& a, const Entry& b) { return a.used < b.used; });
-            entries_.erase(old);
-        }
+        make_room();
         entries_.push_back({std::move(key), std::move(graph), ++clock_});
         return entries_.back().graph;
     }
 
     size_t size() const { return entries_.size(); }
+    /// Every entry goes (a session whose conversation left: its graphs' memory with it).
+    void clear() { entries_.clear(); }
 
 private:
     struct Entry {

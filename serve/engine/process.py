@@ -19,7 +19,7 @@ Protocol (one line each):
     and the tokens it holds.
     `BGEN`/`SGEN` then name the prompt where the ids go: `#<handle>[+<id>,...]` (the ids a request that ran in several
     engine runs adds after it); `PFREE <handle>` drops it.
-  * batch slots: `BGEN <slot> ...` -> `BADM <slot> <continues>`, `BT <slot> <id>`, `BDONE <slot> <n> <finish> <ms> [<drafts accepted> <drafts offered> [<windows>]]`
+  * batch slots: `BGEN <slot> ...` -> `BADM <slot> <continues>`, `BT <slot> <id>`, `BDONE <slot> <n> <finish> <ms> [<drafts accepted> <drafts offered> [<windows> [<expert hits> <expert lookups> <offloaded>]]]`
     (finish `room`: the KV pool had no room for the slot to go on); `BWAIT <slot>` instead of BADM: the KV pool has no
     room for the request now, it waits for a slot's BDONE and asks again; with
     `logprobs=K`, one `BP <slot> <id> <lp> [...]` line per kept pick ahead of its `BT` line;
@@ -632,8 +632,13 @@ class ProcessEngine:
         if proc is None:
             proc = getattr(self, "_reaped", None)        # a reaped child keeps its exit status
         rc = proc.poll() if proc is not None else None
+        if rc is None and proc is not None and getattr(self, "ended", False):
+            try:                                         # its output closed: the exit status follows at once
+                rc = proc.wait(timeout=2)
+            except (subprocess.TimeoutExpired, AttributeError):
+                pass
         status = self._format_exit_status(rc)
-        if rc is not None and rc >= 0 and self.last_err:  # its last stdout words
+        if (rc is None or rc >= 0) and self.last_err:    # its last stdout words
             return f"{status} after it reported: {self.last_err}"
         raw_lines = [unstamp(x) for x in tail.splitlines()]
         err_idx = next((i for i in range(len(raw_lines) - 1, -1, -1)
@@ -1252,11 +1257,13 @@ class ProcessEngine:
         (optional trailing accepted, offered, windows; without them they are unknown, never an earlier run's)."""
         if len(f) < 5 or not isinstance(self.last, dict):
             return
-        prev = {k: v for k, v in self.last.items() if k not in ("drafts_accepted", "drafts_offered", "windows")}
+        prev = {k: v for k, v in self.last.items() if k not in ("drafts_accepted", "drafts_offered", "windows", "hits", "lookups", "offloaded")}
         counts = {"drafts_accepted": int(f[5]), "drafts_offered": int(f[6])} \
             if len(f) >= 7 and f[5].isdigit() and f[6].isdigit() else {}
         if len(f) >= 8 and f[7].isdigit():
             counts["windows"] = int(f[7])
+        if len(f) >= 11 and all(x.isdigit() for x in f[8:11]):   # the request's expert lookups (none counted: all zero)
+            counts.update(hits=int(f[8]), lookups=int(f[9]), offloaded=int(f[10]))
         self.last = {**prev, **counts, "finish": f[3], "decode_ms": float(f[4]),
                      "generated": int(f[2]) if f[2].isdigit() else self.last.get("generated")}
 
@@ -1334,9 +1341,12 @@ class ProcessEngine:
                 with self.slot_cv:
                     turn = after_epoch is None or self.ctl_epoch > after_epoch or self.waiting <= 1
                 if turn and self.ctl.acquire(timeout=0.5):
-                    if self.alive():
+                    # a much shorter waiting request goes first: a decoder asking again is not held behind long reads
+                    with self.slot_cv:
+                        shorter = any(e is not entry and e[0] * 2 <= plen for e in self.wait_lens)
+                    if self.alive() and not shorter:
                         break
-                    self.ctl.release()                  # died or restarting while acquiring: not this request's engine
+                    self.ctl.release()                  # died or restarting while acquiring, or a shorter one goes first
                     turn = False
                 if not turn:
                     with self.slot_cv:
@@ -1360,9 +1370,10 @@ class ProcessEngine:
     SOLO_AGAIN_MIN_LEFT = 32  # ... and only with this many tokens still allowed
 
     def _may_go_solo(self, left: int, times: int, embeddings) -> bool:
-        """Whether a request alone in a slot should go back to the solo path (needs INFO slot_cache=1)."""
+        """Whether a request alone in a slot should go back to the solo path (needs INFO slot_cache=1; never on a
+        continuous engine, whose lone slot runs the solo window where it is)."""
         if (embeddings or times >= self.SOLO_AGAIN_MAX or left < self.SOLO_AGAIN_MIN_LEFT or
-                not (self.info or {}).get("slot_cache") or
+                not (self.info or {}).get("slot_cache") or (self.info or {}).get("continuous") or
                 ((self.info or {}).get("slot0_solo") and not (self.info or {}).get("solo_any_slot"))):
             return False
         with self.slot_cv:
@@ -1465,7 +1476,9 @@ class ProcessEngine:
                     # would copy its conversation into slot 0 over the one that slot holds) and a lone request is a
                     # batch of one.
                     any_slot = bool(self.info.get("solo_any_slot"))
-                    alone = not any(self.slot_busy) and self.waiting == 0 and (any_slot or not self.info.get("slot0_solo"))
+                    # a continuous engine runs every request in a slot (a lone one's window is the solo window)
+                    alone = not any(self.slot_busy) and self.waiting == 0 and (any_slot or not self.info.get("slot0_solo")) \
+                        and not self.info.get("continuous")
                     if alone and left > 1 and any_slot:
                         solo_slot = self.pick_slot(meets(), size(), session)   # the slot holding the longest start, else a free one
                         if solo_slot is None:
@@ -1559,7 +1572,7 @@ class ProcessEngine:
                                     cur_meets = meets()
                                     slot = self.pick_slot(cur_meets, size(), session)
                                     if (ticket is not None and slot is not None
-                                            and self.admission.may_go(ticket, self._resumes(slot, cur_meets, size()))):
+                                            and self.admission.may_go(ticket)):
                                         self.slot_busy[slot] = True
                                         self.claim_slot(slot, session)
                                         slot_gen = self.gen
@@ -1829,11 +1842,6 @@ class ProcessEngine:
             return
         self._hold(slot, run_size + len(gen) - 1 if gen else 0)
         self.slot_used[slot] = time.time()
-
-    @staticmethod
-    def _resumes(slot: int, meet: list[int], size: int) -> bool:
-        """Whether `slot` holds the start of a prompt of `size` tokens (`meet`: what each slot covers of it)."""
-        return 0 < meet[slot] < size
 
     def _hold_prompt(self, ids, embeddings):
         """Hand the engine the prompt once: its text to tokenize, or its ids (a picture's request, a continued one).

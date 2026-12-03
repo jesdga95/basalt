@@ -132,9 +132,12 @@ Measured on the UD-IQ1_M pack, 400 W + 180 W, 121 GiB of RAM, `--pool-workers 8`
 
 Slots share one decode stream through the shared batch driver ([batching](../architecture/batching.md)), as on every model: a round
 runs the busy slots' windows as one batch of up to 8 rows. Each slot drafts as a single stream does, from the drafter's window
-rows of its own conversation. The slots share one drafter, so `--parallel` adds no drafter memory. A request alone in its slot
-gives the same greedy tokens as with `--parallel 1` (tiers pinned), and a batch's rows give bitwise their solo windows' picks and
-logits (`--diag-batch-check`, frozen tier).
+rows of its own conversation. The slots share one drafter, so more slots add no drafter memory. A request alone in its slot
+gives the same greedy tokens as with one slot (tiers pinned), and a batch's rows give bitwise their solo windows' picks and
+logits (`--diag-batch-check`, frozen tier). The slots' compressed caches come from one KV pool per card as each conversation
+grows, and a slot's prompt reads in 4,096-token chunks of the canonical grid with the other slots' windows between them
+([continuous batching](../architecture/continuous.md#experts-in-ram)). Up to 8 slots run at once with no setting, on one card or
+two alike (`--max-running` caps them); the expert tier is sized beside one conversation of the whole context, as with one slot.
 
 With experts in RAM a batch's rows reach a wider union of experts than one slot's window, and the 8-row cap trims each slot's
 drafts (about 2 rows a slot at four slots, against 6-row windows alone), so on two cards batching is slower than running each

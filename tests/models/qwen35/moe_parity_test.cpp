@@ -1,8 +1,9 @@
-// tests/models/qwen35/moe_parity_test.cpp - a qwen35moe pack's routed experts: the per-pair INT8 kernels (decode) against the
+// tests/models/qwen35/moe_parity_test.cpp - a qwen35moe pack's routed experts: the tensor-core W4A16 kernels (decode) against the
 // grouped products (prompt chunks: the FP4 block-scaled path the engine runs, and the MMQ path it replaced), on the first
 // layer's real experts with the same routing, and a double-precision host reference.  Usage:
 //   qwen35_moe_parity_test PACK.basalt [rows]     (skipped, exit 77, without a pack)
 #include "basalt/core/model_file.hpp"
+#include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/moe_ffn.hpp"
 #include "basalt/prefill/moe_fp4.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
@@ -59,13 +60,19 @@ int main(int argc, char** argv) {
         for (int k = 0; k < K; ++k) idx[(size_t) t * K + k] = all[(size_t) k];
     }
     const int P = N * K;
-    float *dx, *dh, *dy_old, *dy_new, *dgu, *dxs;
-    int8_t* dxq;
+    float *dx, *dh, *dy_old, *dy_new, *dgu;
+    uint16_t *dxh, *dhw;
+    unsigned long long *dblobs, *dptr;
+    int32_t *dstart, *dng;
     int32_t *didx, *dbounds, *dtok, *ddst, *dexp, *dident;
     void* dmx;
     CK(cudaMalloc(&dx, x.size() * 4));
-    CK(cudaMalloc(&dxq, (size_t) N * H));
-    CK(cudaMalloc(&dxs, (size_t) N * H / 16 * 4));
+    CK(cudaMalloc(&dxh, (size_t) N * H * 2));
+    CK(cudaMalloc(&dhw, (size_t) P * F * 2));
+    CK(cudaMalloc(&dblobs, (size_t) E * 8));
+    CK(cudaMalloc(&dptr, (size_t) P * 8));
+    CK(cudaMalloc(&dstart, (size_t) (P + 2) * 4));
+    CK(cudaMalloc(&dng, 4));
     CK(cudaMalloc(&dh, (size_t) P * F * 4));
     CK(cudaMalloc(&dy_old, (size_t) P * H * 4));
     CK(cudaMalloc(&dy_new, (size_t) P * H * 4));
@@ -81,11 +88,18 @@ int main(int argc, char** argv) {
     CK(cudaMemcpy(didx, idx.data(), idx.size() * 4, cudaMemcpyHostToDevice));
     mmq::iota(dident, P, nullptr);
 
-    // the per-pair path
-    moe::quantize(dx, N, H, dxq, dxs, nullptr);
-    moe::gate_up(ex, dxq, dxs, didx, N, K, dh, nullptr);
-    moe::down(ex, dh, didx, N, K, dy_old, nullptr);
-    CK(cudaDeviceSynchronize());
+    // the decode path (as forward.cpp's moe_apply runs a window's rows)
+    {
+        std::vector<unsigned long long> blobs(E);
+        for (int e = 0; e < E; ++e) blobs[(size_t) e] = (unsigned long long) (uintptr_t) (dev + (size_t) e * blob);
+        CK(cudaMemcpy(dblobs, blobs.data(), blobs.size() * 8, cudaMemcpyHostToDevice));
+        moe::expert_rows(dx, N, H, dxh, nullptr);
+        basalt::kernels::moe_plan(didx, N, K, E, dblobs, dptr, dstart, dng, ddst, dtok, nullptr);
+        const moe::TilePlan tp{dptr, dstart, dng, ddst, dtok, P};
+        moe::gate_up_tile(ex, tp, dxh, dhw, nullptr);
+        moe::down_tile(ex, tp, dhw, dy_old, nullptr);
+        CK(cudaDeviceSynchronize());
+    }
 
     // the grouped path (as forward.cpp's moe_apply runs it)
     mmq::load(kType, 2 * F);
@@ -136,7 +150,7 @@ int main(int argc, char** argv) {
         ymax = std::max(ymax, std::fabs(a - b));
     }
     const double rel = std::sqrt(yn / yd);
-    std::printf("y   : mmq vs per-pair: relative RMS difference = %.5f, max abs = %.4f (rms of y %.4f)\n", rel, ymax, std::sqrt(yd / y_old.size()));
+    std::printf("y   : mmq vs decode: relative RMS difference = %.5f, max abs = %.4f (rms of y %.4f)\n", rel, ymax, std::sqrt(yd / y_old.size()));
 
     // the FP4 block-scaled path, as forward.cpp's moe_apply runs it, for the first n tokens: y by pair index, H16 by entry
     void *da4x, *da4h;
@@ -207,7 +221,7 @@ int main(int argc, char** argv) {
         std::printf("y   : fp4 vs %-8s relative RMS difference = %.5f, max abs = %.4f\n", what, std::sqrt(n2 / d2), mx);
         return std::sqrt(n2 / d2);
     };
-    const double r_pair = diff(y_fp4, y_old, "per-pair"), r_mmq = diff(y_fp4, y_new, "mmq");
+    const double r_pair = diff(y_fp4, y_old, "decode"), r_mmq = diff(y_fp4, y_new, "mmq");
 
     // a double-precision host reference (dequantize the blob, accumulate in double) of 24 pairs, every column of y
     {
@@ -246,7 +260,7 @@ int main(int argc, char** argv) {
                 fmx = std::max(fmx, std::fabs(a - y));
             }
         }
-        std::printf("y   : vs host double reference (24 pairs): fp4 relative RMS = %.5f (max abs %.4f), per-pair int8 = %.5f\n",
+        std::printf("y   : vs host double reference (24 pairs): fp4 relative RMS = %.5f (max abs %.4f), decode w4a16 = %.5f\n",
                     std::sqrt(fn / fd), fmx, std::sqrt(pn / fd));
     }
 

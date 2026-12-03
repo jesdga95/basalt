@@ -93,18 +93,8 @@ public:
         gaps.configure(basalt::core::diagnostics().gap_warnings, basalt::core::diagnostics().gap_warnings_bar_ms,
                         basalt::core::diagnostics().gap_warnings_all);
     }
-    // the stdin reader thread uses this object's state: it ends before the object does
-    virtual ~Runtime() {
-        reader_stop_.store(true);
-        if (reader_.joinable()) reader_.join();
-        // a save still in flight lands before the chains it writes into are freed (members go in reverse order: `bs`
-        // before the deferrals); solo_out is nulled, its request is gone; skipped when the GPU never confirmed its work
-        if (!basalt::core::gpu_left_running().load()) {
-            solo_out = nullptr;
-            ckd_finish();
-        }
-        if (basalt::core::trace::Recorder::get().running()) basalt::core::trace::Recorder::get().stop();
-    }
+    // the stdin reader thread and split-pipeline worker use this object's state: they end before the object does
+    virtual ~Runtime();
     int execute();
     Flow dispatch();
     int run_requests();
@@ -132,6 +122,9 @@ public:
     /// and with `floor` left free after it (the disk tier's floor sits above the guard's). `verdict` gets the check
     /// that decided and the host RAM available at that instant.
     bool capture_admit(uint64_t need, uint64_t floor, basalt::core::Admission* verdict = nullptr);
+    /// capture_admit, and when RAM is short (not when it cannot be told) the cached conversations are shed, each pass
+    /// rechecking physical RAM and handing the evicted parks of a spilling cache to the disk tier, until it fits.
+    bool capture_admit_shedding(uint64_t need, uint64_t floor);
     /// The refusal of a capture of `tokens` tokens (a snapshot of `snapshot_bytes`): counted, and said in the log once
     /// per episode, at warn level, while admission stays closed. `what` names the step ("parking", "disk write").
     void refuse_parking(const basalt::core::Admission& why, const char* what, size_t tokens, uint64_t snapshot_bytes);
@@ -168,6 +161,8 @@ public:
     ConsoleStats stats{};
     /// The model's expert counts so far (none for a dense model).
     virtual LookupCounts lookup_counts() { return {}; }
+    /// Whether a request in a slot may carry a logit bias (the model applies each slot's own to its windows).
+    virtual bool slot_logit_bias() { return false; }
     /// The expert map's sample: the pairs of all, each one's home and its lookups since the last call. False for a model
     /// without routed experts. The first call starts the counting.
     virtual bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) {
@@ -189,10 +184,10 @@ public:
     std::string cards_sent_{};
     /// A decode window of `slot` (see ConsoleStats::window); around a window or a batch round, its lookups.
     void stats_window(int slot, int offered, int accepted, int tokens) {
-        if (stats.on) stats.window(slot, offered, accepted, tokens);
+        stats.window(slot, offered, accepted, tokens);
     }
-    void stats_lookups_begin() { if (stats.on) stats.lookups_begin(lookup_counts()); }
-    void stats_lookups_end() { if (stats.on) stats.lookups_end(lookup_counts()); }
+    void stats_lookups_begin() { stats.lookups_begin(lookup_counts()); }
+    void stats_lookups_end() { stats.lookups_end(lookup_counts()); }
     /// Writes the XSLOT and XMAP lines when due (`force`: now, as a request ends).
     void stats_tick(bool force = false);
     /// Writes the queued gap warning lines and, when due, the XGAP line (decode_gaps.hpp).
@@ -401,8 +396,16 @@ public:
         Clock::time_point last_emit{};
         double idle0 = 0, between0 = 0;
         double work0 = 0, off0 = 0, emit0 = 0;   // gap_work_ms / gap_offload_ms / gap_emit_ms at the slot's previous emit
+        // preempted: the KV pool ran short, so the slot's cells and running state went to RAM (`swap`, its `p` cells;
+        // `swap_state`, the state's head then its regions) and its pool pages back. It resumes, oldest first, once the pool
+        // backs it again.
+        bool swapped = false;
+        std::vector<basalt::core::ConversationKv> swap;
+        std::vector<uint8_t> swap_state;
     };
     std::vector<BSlot> bs{};
+    int last_round_rows = 0;   ///< the rows the last batch round ran (a prompt read beside takes the step budget's rest)
+    bool lone_round = false;   ///< the round runs one slot: its window and drafts as the solo loop takes them
     // ---- --batch: the slots' rounds (batch_round.cpp), the same for every model
     /// The session slot `b` decodes in.
     virtual basalt::model::ModelSession& slot_session(int b) = 0;
@@ -414,8 +417,22 @@ public:
     /// One window of every ready active slot: the windows share batch_rows() rows, each group runs as one batch
     /// (decode_batch) or a lone window (decode_window), then every slot takes its tokens and drafts its next window.
     bool batch_round();
+    /// True while active slot `b` is currently executing card-1 stage 1 in the split-pipeline worker thread.
+    bool pipeline_slot_inflight(int b) const;
+    /// Completes any in-flight card-1 stage-1 microbatch (accept, kept, draft, emit) before control boundaries.
+    bool drain_split_pipeline();
+    /// Drains and joins the background split-pipeline worker thread (shutdown / teardown).
+    void stop_split_pipeline();
+    struct SplitPipe;
+    struct SplitPipeDeleter {
+        void operator()(SplitPipe* p) const;
+    };
+    std::unique_ptr<SplitPipe, SplitPipeDeleter> split_pipe_{};
     /// The batch windows' draft policy, which the runtime sets up, and each slot's sampling (slot_set_sampling).
     std::optional<basalt::spec::DraftPolicy> bpolicy{};
+    int64_t gp_rounds_ = 0;
+    GroupPolicy gpolicy{};   ///< how a round's windows are cut into groups, from the windows' measured cost
+    SpecPolicy spolicy{};    ///< whether a round's slots draft, from the rounds' measured tokens a ms
     std::vector<basalt::kernels::SamplerParams> slot_sampling{};
     void slot_window_begin(int b, SlotWin& w, int limit);
     bool slot_window_finish(int b, SlotWin& w);

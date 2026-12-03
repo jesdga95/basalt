@@ -959,6 +959,9 @@ bool pin_budget(uint64_t& limit, std::string& why, const char* luid, uint32_t no
                 if (!(node_mask & (uint32_t(1) << node))) continue;
                 DXGI_QUERY_VIDEO_MEMORY_INFO info{};
                 if (FAILED(budget_adapter->QueryVideoMemoryInfo(node, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &info))) continue;
+                // An integrated adapter has no non-local segment: what it maps of the host's memory is local, so this
+                // budget bounds nothing and the driver's refusal is the limit.
+                if (info.Budget == 0) continue;
                 uint64_t budget = info.Budget;
                 if (shared_mapping) {
                     // Multiple mapping consumers stay within the OS's reservable working-set allowance.

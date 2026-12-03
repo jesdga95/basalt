@@ -281,7 +281,7 @@ void bench_seg(cudaStream_t s) {
             CK(cudaMalloc(&keep[k], 4));
             const int one = 1;
             CK(cudaMemcpy(keep[k], &one, 4, cudaMemcpyHostToDevice));
-            rows[k] = SegRow{st[k], k, 0, 1, 1, k, 100};
+            rows[k] = SegRow{st[k], k, 0, 1, 1, k, 100, nullptr};
         }
         SegRow* d_rows = nullptr;
         CK(cudaMalloc(&d_rows, nseg * sizeof(SegRow)));

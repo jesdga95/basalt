@@ -85,7 +85,7 @@ them, and decode speed stays within a few percent.
 A client can end a reply's thinking while it runs: `POST /v1/answer_now` closes the thinking and the reply goes on to its answer
 in the same response. The engine finishes the decode window under way, so a few more thinking tokens may arrive first; the close
 then follows them, the way the budget closes, and the engine reads only the close, however long the thinking was. It works on
-`/v1/chat/completions`, `/v1/messages` and `/v1/responses`, streaming or not, and with `--parallel` slots. A request nobody asks
+`/v1/chat/completions`, `/v1/messages` and `/v1/responses`, streaming or not, and with several slots. A request nobody asks
 runs unchanged.
 
 - **Naming the request:** every chat response carries `X-Request-Id`, the response's own id (`chatcmpl-...`, `msg_...`, `resp_...`,

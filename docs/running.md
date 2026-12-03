@@ -7,18 +7,24 @@ Settings: [configuration](configuration/index.md). Diagnostic flags: `bin/basalt
 The page is up at once and the model loads behind it. The header reads `Loading` with the percent over a progress bar while weights load; choosing a model in the picker loads it, and the Unload button beside the model name unloads the loaded one until the next request; each reads `Loading…` or `Unloading…` until the server shows the change, and a refused one shows its error in the header. `/health` and `/metrics`
 show the load: `load.percent` and `load.gib`, the GiB placed so far in one figure over every byte the model loads (a card, a second card, RAM). A failed start-up load ends the server. Requests wait during a load and get a 503 if it fails.
 
-## Concurrent requests: `--parallel N`
+## Concurrent requests
 
-`--parallel N` (1 to 64) serves N requests at once in batch slots. Further requests wait in arrival order. Every slot can reach the
-whole `--max-context`; a request longer than that is refused with a 400 that names the length. A model with a KV pool (Inkling 2 Mini)
-backs every slot's cells from one pool as its conversation grows, so one long agent session can hold most of it while short requests run
-beside it; the start log's `KV pool` line states its size and the positions it holds. When the pool runs short, idle conversations
-move to the conversation cache first (the longest idle first), then a new request waits for a running one to end, and a running slot
-that cannot grow sits out until there is room; only when every running slot waits does the newest one end with an error that says so
-(its conversation stays, so asking again continues it). Any other model gives each slot the whole context's cache, so N slots take N
-times its KV; lower `--max-context` when they do not fit. `--no-kv-pool` (config `"kv-pool": false`) gives every slot of a model
-with a KV pool its own KV for the whole `--max-context` too, fixed at start: no slot waits for room or parks, at N times the KV. It takes
-`--parallel` 2 or more; one slot keeps the pool, which backs only what its conversation reaches.
+A model whose slots come from its KV pool (Qwen3.6-35B-A3B, Qwen3.8-27B on one card or with a peer, Gemma 4, Inkling 2 Mini,
+DeepSeek-V4.1-Flash, Qwen3.8-Flash-Next) serves several requests at once with no setting, vLLM-style: it makes up to its most slots (64; DeepSeek 8)
+while the pool still holds one conversation of the whole `--max-context`, on one card or several alike, and admits a request when the
+pool backs its prompt. `--max-running N` caps the requests that run at once (vLLM's `max_num_seqs`); further requests wait in arrival
+order. Such a model refuses `--parallel`. One long agent session can hold most of the pool while short requests run beside it, and a
+lone request reaches the whole context as a single slot does; the start log's `KV pool` line states the pool's size and the positions
+it holds. When the pool runs short, idle conversations move to the conversation cache first (the longest idle first), then a new request
+waits for a running one to end, and a running slot that cannot grow is preempted (its cells go to RAM and come back as they were).
+`--no-kv-pool` (config `"kv-pool": false`) gives each of `--max-running` slots (2 or more) its own KV for the whole `--max-context`,
+fixed at start: no slot waits for room or parks, at N times the KV.
+
+Any other model runs a fixed number of slots: `--parallel N` (1 to 64) serves N requests at once, each slot holding the whole
+context's cache, so N slots take N times its KV; lower `--max-context` when they do not fit. Hy4-flash backs its sparse KV
+elastically and keeps secondary slots dormant until first used, parking and trimming idle slots' elastic KV back down
+([Hy4-flash parallel slots](models/hy4-flash.md#parallel-slots)). Every slot can reach the whole `--max-context`; a request longer than
+that is refused with a 400 that names the length.
 
 Each slot keeps two checkpoints (end of the system prompt, last turn), so requests that share a long system prompt read it once.
 
@@ -27,7 +33,7 @@ slot's own tokens even when the model wrote it in other pieces than the tokenize
 
 ### Session affinity
 
-With `--parallel`, a request that names its session goes to the slot that session's conversation sits in, so the next turn continues
+With several slots, a request that names its session goes to the slot that session's conversation sits in, so the next turn continues
 the K/V already there. The session is the first of these headers that is set, then the request body's `session_id`: `x-llm-flow-id`,
 `x-claude-code-session-id`, `x-session-id`, `x-session-affinity`, `x-grok-conv-id`, `x-grok-session-id`. A request with none picks a
 slot by the longest shared prefix, then the least recently used. A session may hold several slots: a client may send one session id for a

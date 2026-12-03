@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <functional>
 #include <vector>
 
 namespace {
@@ -255,6 +256,113 @@ int main() {
                     all = all && sound(rows, batch_groups(rows, cap), cap);
                 }
     check(all, "every window lands in exactly one group within the cap");
+
+    {
+        using basalt::program::serve::split_pipeline_groups;
+        check(split_pipeline_groups({}, 8).empty(), "split_pipeline_groups: empty");
+        check(split_pipeline_groups({4}, 8) == Groups{{0}}, "split_pipeline_groups: single window stays single");
+        check(split_pipeline_groups({4, 4}, 8) == Groups{{0}, {1}}, "split_pipeline_groups: 2 windows split into 2 microbatches");
+        check(split_pipeline_groups({4, 4, 4, 4}, 8) == Groups{{0, 2}, {1, 3}},
+              "split_pipeline_groups: 4 equal windows balance 2+2 in slot order");
+        check(split_pipeline_groups({4, 1, 4, 1}, 8) == Groups{{0, 1}, {2, 3}},
+              "split_pipeline_groups: uneven windows balance row sums (5 vs 5)");
+        const Groups g3 = split_pipeline_groups({3, 2, 2}, 8);
+        check(sound({3, 2, 2}, g3, 8) && g3.size() == 2 && g3 == Groups({{0}, {1, 2}}),
+              "split_pipeline_groups: 3 windows balance (3 vs 4)");
+        // Overflow beyond 2 groups falls back cleanly to batch_groups without dropping any slot
+        const Rows ov = {6, 6, 6};
+        check(sound(ov, split_pipeline_groups(ov, 8), 8) && split_pipeline_groups(ov, 8).size() == 3,
+              "split_pipeline_groups: overflow falls back to batch_groups");
+        bool pipe_all = true;
+        for (int cap : {4, 8, 16})
+            for (int a = 1; a <= cap; ++a)
+                for (int b = 1; b <= cap; ++b)
+                    for (int c = 1; c <= cap; ++c) {
+                        const Rows r = {a, b, c};
+                        const Groups g = split_pipeline_groups(r, cap);
+                        pipe_all = pipe_all && sound(r, g, cap);
+                        for (const auto& grp : g)
+                            pipe_all = pipe_all && std::is_sorted(grp.begin(), grp.end());
+                    }
+        check(pipe_all, "split_pipeline_groups: sound and slot-ordered across all 3-window cases");
+        // Half-batch planning in a 2-stage pipeline keeps full-round confidence threshold via active_slots
+        const std::vector<std::vector<double>> half = {{0.8, 0.7, 0.35, 0.2}, {0.8, 0.7, 0.35, 0.2}};
+        check(batch_confident_shares(half, 4, 8, 4) == Rows({3, 3}),
+              "batch_confident_shares: active_slots preserves full-round theta (0.50 vs 0.25)");
+    }
+
+    {   // GroupPolicy: the groups a round takes follow what the rounds measured
+        const auto sim = [](basalt::program::serve::GroupPolicy& pol, const std::function<double(int)>& per_row, int slots, int rounds) {
+            int64_t split_rounds = 0;
+            double time = 0.0;
+            const Rows rows(slots, 2);
+            for (int i = 0; i < rounds; ++i) {
+                const Groups g = pol.groups(rows, 64, 8);
+                split_rounds += g.size() > 1;
+                double ms = 0.0;
+                int total = 0;
+                for (const auto& grp : g) {
+                    int r = 0;
+                    for (const size_t k : grp) r += rows[k];
+                    ms += per_row(r) * r;
+                    total += r;
+                }
+                time += ms;
+                pol.observe_round(total, ms);
+            }
+            return std::make_pair(split_rounds, time / rounds);
+        };
+        // a window that is cheaper a row when wider (a resident model): one group stays, a split is only tried now and then
+        basalt::program::serve::GroupPolicy wide;
+        const auto w = sim(wide, [](int r) { return 4.0 - 0.02 * r; }, 8, 960);
+        check(w.first <= 960 / 8, "GroupPolicy: a model whose wide window is cheapest keeps one group (tries only)");
+        // a window whose cost a row jumps past 12 rows: the round splits once the groups are measured
+        basalt::program::serve::GroupPolicy bend;
+        const auto b = sim(bend, [](int r) { return r <= 12 ? 2.7 : 4.3; }, 8, 960);
+        check(b.first > 960 / 2 && b.second < 16 * 4.3 * 0.9, "GroupPolicy: a window that is dearer a row past a bend splits into groups below it");
+        // the costs change with the state: the policy follows
+        basalt::program::serve::GroupPolicy drift;
+        sim(drift, [](int r) { return r <= 12 ? 2.7 : 4.3; }, 8, 480);
+        const auto d = sim(drift, [](int r) { return r <= 12 ? 5.0 : 3.0; }, 8, 960);
+        check(d.first < 960 / 2, "GroupPolicy: after the narrow groups turn dear it goes back to one group");
+        // a retry that leaves the number it tried clearly behind waits longer before the next: few retries over a long run
+        basalt::program::serve::GroupPolicy settled;
+        const auto st = sim(settled, [](int r) { return 4.0 - 0.05 * r; }, 8, 2400);
+        check(st.first <= 2400 / 24 / 4, "GroupPolicy: retries of a number clearly behind back off");
+        // every window is in exactly one group within the cap
+        basalt::program::serve::GroupPolicy any;
+        bool all_sound = true;
+        for (int i = 0; i < 200; ++i) {
+            const Rows r = {3, 5, 2, 7, 1, 4};
+            const Groups g = any.groups(r, 8, 8);
+            all_sound = all_sound && sound(r, g, 8);
+            any.observe_round(22, 3.0 * 22);
+        }
+        check(all_sound, "GroupPolicy: every window is in exactly one group within the cap");
+    }
+
+    {   // SpecPolicy: the slots draft while drafted rounds give more tokens a ms, and stop where one row a slot gives more
+        const auto sim = [](basalt::program::serve::SpecPolicy& pol, double on, double off, int slots, int rounds) {
+            int drafted = 0;
+            for (int i = 0; i < rounds; ++i) {
+                const bool d = pol.draft(slots);
+                drafted += d;
+                pol.observe(100, 100.0 / (d ? on : off));
+            }
+            return drafted;
+        };
+        basalt::program::serve::SpecPolicy pays;
+        check(sim(pays, 0.40, 0.30, 4, 640) > 640 * 3 / 4, "SpecPolicy: drafts stay where they pay");
+        basalt::program::serve::SpecPolicy costs;
+        check(sim(costs, 0.28, 0.35, 8, 640) < 640 / 4, "SpecPolicy: one row a slot where drafts cost more than they return");
+        basalt::program::serve::SpecPolicy lone;
+        check(sim(lone, 0.1, 0.9, 1, 64) == 64, "SpecPolicy: a lone slot always drafts");
+        basalt::program::serve::SpecPolicy drift;
+        sim(drift, 0.28, 0.35, 8, 320);
+        check(sim(drift, 0.45, 0.30, 8, 640) > 640 / 2, "SpecPolicy: the drafts come back once they pay again");
+        basalt::program::serve::SpecPolicy settled;
+        check(sim(settled, 0.28, 0.35, 8, 2560) < 2560 / 32 / 2, "SpecPolicy: retries of an arm clearly behind back off");
+    }
 
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;

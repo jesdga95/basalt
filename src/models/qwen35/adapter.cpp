@@ -52,10 +52,12 @@ bool block_meta(const GgufFile& gg, dense::BlockDrafter& d, int H, int n_layers,
         for (const MetaValue& x : t->items) d.target_layers.push_back((int) x.u);
     bool targets_ok = !d.target_layers.empty();
     for (int tl : d.target_layers) targets_ok = targets_ok && tl >= 0 && tl < n_layers;
-    if (d.block < 2 || d.block > 8 || !targets_ok || u("conv_kernel") != 2 || n_blocks <= 0 ||
+    const int ck = u("conv_kernel");
+    const bool conv_ok = (ck == 0 && d.conv_group == 0) || (ck == 2 && d.conv_group > 0 && H % d.conv_group == 0);
+    if (d.block < 2 || d.block > 16 || !targets_ok || !conv_ok || n_blocks <= 0 ||
         d.n_kv <= 0 || d.n_head <= 0 || d.n_head % d.n_kv != 0 || d.n_head / d.n_kv > 8 ||
-        (d.head_dim != 128 && d.head_dim != 256) || d.top_k <= 0 || d.top_k > 20 || d.rank <= 0 ||
-        d.window <= 0 || d.conv_group <= 0 || H % d.conv_group != 0) {
+        (d.head_dim != 128 && d.head_dim != 256) || d.top_k <= 0 || d.top_k > 64 || d.rank <= 0 ||
+        d.window <= 0) {
         err = "qwen35: the pack's block drafter has a shape the engine does not run";
         return false;
     }
@@ -169,12 +171,22 @@ public:
             if (!dense::warm_prompt_split(*model_, err)) return {model::Status::Error, err};
             core::log_prompt_split("basalt qwen35", {stage_});
         }
+        const uint64_t reserve = (uint64_t) std::max(req.vram_reserve_mib, 0) << 20;
         for (int i = 0; i < std::max(req.sessions, 1); ++i) {
             std::string err;
+            // with the KV pool a slot costs nothing idle: slots past the first are made while the pool still holds one
+            // conversation of the whole context (running slots are admitted by its pages)
+            if (i > 0 && !dense::room_for_session(*model_, reserve)) {
+                basalt::log::info("basalt qwen35", "%d slots of %d: the next would leave the KV pool short of one conversation "
+                                  "of the whole context", i, req.sessions);
+                break;
+            }
             std::unique_ptr<model::ModelSession> s = dense::make_session(*model_, err);
             if (!s) return {model::Status::Error, err};
             sessions.push_back(std::move(s));
         }
+        if (std::string err; !dense::size_kv_pool(*model_, reserve, err))
+            return {model::Status::Error, err};
         return {};
     }
 
@@ -185,6 +197,10 @@ private:
         desc_ = describe_meta(gg);
         dense::Geometry g = geometry(gg, err);
         if (!err.empty()) return false;
+        if (req.spec > 16 && g.n_embd != 5120) {
+            err = "qwen35: verification windows past 16 rows require embedding width 5120";
+            return false;
+        }
         // the rope scaling of the run (rope_flags.hpp): the model's own base and trained context, the pack's keys, the flags
         g.rope.scaling.freq_base = g.rope.theta;
         g.rope.scaling.orig_ctx = (double) (g.context_length > 0 ? g.context_length : 262144);
@@ -209,6 +225,9 @@ private:
         moe_ = is_moe(gg);
         dense::Options o = run_options(gg, req.max_context, req.sessions, req.spec, req.draft, req.vision, req.kv, req.kv_resident,
                                        req.diag_mtp_drafter);
+        // with every cell on the main card (one card, or a peer that only reads prompts' last layers), the sessions' cells
+        // come from a pool (dense::Options::kv_pool); a layer split's later layers keep their cells on the cards that hold them
+        o.kv_pool = req.kv_pool && req.gpus.mode != program::GpuMode::Split && o.kv_resident == 0;
         const bool want_block = o.drafter == dense::Drafter::Block, want_mtp = o.drafter == dense::Drafter::Mtp;
         if (moe_ && (req.gpus.cards.size() > 1 || want_block)) {
             err = "qwen35moe: one card and the pack's MTP drafter only";
@@ -217,6 +236,7 @@ private:
         if (moe_ && !plan_experts(path, g, want_mtp, err)) return false;
         dense::BlockDrafter bd_meta;
         if (want_block && !block_meta(gg, bd_meta, g.n_embd, g.n_layers, err)) return false;
+        if (want_block) bd_meta.window = (int) std::min<int64_t>(bd_meta.window, req.max_context);
         if (req.gpus.cards.size() > 1 && !plan_cards(gg, g, o, bd_meta, req, err)) return false;
         plan_file_ = plan_.file(path);
         stage_file_ = stage_plan_.file(path);
@@ -318,6 +338,7 @@ private:
             dev_bytes_ = before;
         }
         if (want_block && !block_drafter(gg, w.dflash, H, g.n_layers, err)) return false;
+        if (want_block) w.dflash.window = (int) std::min<int64_t>(w.dflash.window, req.max_context);
         if (want_mtp) {   // the pack's drafter layer, for --spec
             dense::Mtp& d = w.mtp;
             dense::Layer& L = d.layer;
@@ -358,9 +379,12 @@ private:
             core::model_sources(file, srcs);
             o.mmproj = srcs.vision;
         }
+        // with the KV pool a session holds no cells and the slots are made as the memory allows (attach): one slot and one
+        // conversation of the whole context must fit
+        const bool mtp = o.drafter == dense::Drafter::Mtp;
+        const uint64_t full_s = dense::session_bytes(g, o.max_context, mtp, o.kv_format(), o.kv_resident, 0, split_at_);
         const uint64_t need_b = dense::shared_bytes(g, o.max_context, o.kv_format(), o.kv_resident) +
-                                (uint64_t) o.sessions * dense::session_bytes(g, o.max_context, o.drafter == dense::Drafter::Mtp, o.kv_format(),
-                                                                             o.kv_resident, 0, split_at_) +
+                                (o.kv_pool ? full_s : (uint64_t) o.sessions * full_s) +
                                 (req.gpus.cards.size() < 2 ? 0
                                  : split_at_ > 0           ? dense::stage_main_bytes(g, w.dflash)
                                                            : dense::prompt_split_main_bytes(g, w.dflash, o.max_context));
@@ -372,7 +396,7 @@ private:
         if (need_b + reserve + (512ull << 20) > free_b) {
             err = "qwen35: " + std::to_string((long long) o.sessions) + " session(s) of " + std::to_string((long long) o.max_context) +
                   " cells need " + std::to_string((unsigned long long) (need_b >> 20)) + " MiB, " +
-                  std::to_string((unsigned long long) (free_b >> 20)) + " MiB are free; lower --max-context or --parallel";
+                  std::to_string((unsigned long long) (free_b >> 20)) + " MiB are free; lower --max-context or --max-running";
             return false;
         }
         model_ = dense::make_model(g, w, o, err);
@@ -413,7 +437,7 @@ private:
         for (uint64_t b : s.layer) all += b;
         if (all > s.room[0]) {
             err = "gpu-mode peer: Qwen3.8-27B and its cells need " + model::gib(all) + " on " + req.gpus.cards[0].label + ", " +
-                  model::gib(s.room[0]) + " free; use gpu-mode split or lower --max-context or --parallel";
+                  model::gib(s.room[0]) + " free; use gpu-mode split or lower --max-context or --max-running";
             return false;
         }
         if (dense::resident_cells(o.max_context, o.kv_resident) < o.max_context) {   // the stage copies cells between the cards' caches
@@ -604,7 +628,8 @@ private:
             err = "qwen35: the pack's block drafter has an invalid feed_forward_length";
             return false;
         }
-        const int AQ = d.n_head * d.head_dim, KV = d.n_kv * d.head_dim, conv = 2 * 2 * (H / d.conv_group);
+        const int AQ = d.n_head * d.head_dim, KV = d.n_kv * d.head_dim;
+        const int conv = d.conv_group > 0 ? 2 * 2 * (H / d.conv_group) : 0;
         for (size_t j = 0; j < d.target_layers.size(); ++j) {
             d.fc.emplace_back();
             if (!linear(gg, "dflash.fc." + std::to_string(j), H, H, d.fc.back(), err)) return false;
@@ -619,14 +644,19 @@ private:
             L.ffn_norm = floats(gg, p + "post_attention_norm.weight", H, err);
             L.q_norm = floats(gg, p + "attn_q_norm.weight", d.head_dim, err);
             L.k_norm = floats(gg, p + "attn_k_norm.weight", d.head_dim, err);
-            L.base_a = floats(gg, p + "attn_conv.base", 4 * (int64_t) H, err);
-            L.base_f = floats(gg, p + "ffn_conv.base", 4 * (int64_t) H, err);
-            if (!L.attn_norm || !L.ffn_norm || !L.q_norm || !L.k_norm || !L.base_a || !L.base_f ||
+            if (conv > 0) {
+                L.base_a = floats(gg, p + "attn_conv.base", 4 * (int64_t) H, err);
+                L.base_f = floats(gg, p + "ffn_conv.base", 4 * (int64_t) H, err);
+                if (!L.base_a || !L.base_f ||
+                    !linear(gg, p + "attn_conv", conv, H, L.conv_a, err) ||
+                    !linear(gg, p + "ffn_conv", conv, H, L.conv_f, err))
+                    return false;
+            }
+            if (!L.attn_norm || !L.ffn_norm || !L.q_norm || !L.k_norm ||
                 !linear(gg, p + "attn_q", AQ, H, L.q, err) || !linear(gg, p + "attn_k", KV, H, L.k, err) ||
                 !linear(gg, p + "attn_v", KV, H, L.v, err) || !linear(gg, p + "attn_output", H, AQ, L.o, err) ||
                 !linear(gg, p + "ffn_gate", ff, H, L.gate, err) || !linear(gg, p + "ffn_up", ff, H, L.up, err) ||
-                !linear(gg, p + "ffn_down", H, ff, L.down, err) || !linear(gg, p + "attn_conv", conv, H, L.conv_a, err) ||
-                !linear(gg, p + "ffn_conv", conv, H, L.conv_f, err))
+                !linear(gg, p + "ffn_down", H, ff, L.down, err))
                 return false;
             d.layers.push_back(L);
         }
@@ -634,6 +664,11 @@ private:
         d.pred = bf16(gg, "dflash.selector.pred", (int64_t) d.rank * desc_.n_vocab, err);
         d.succ = bf16(gg, "dflash.selector.succ", (int64_t) d.rank * desc_.n_vocab, err);
         if (!d.sel_h || !d.pred || !d.succ) return false;
+        if (gg.find("dflash.selector.unary_scale") != nullptr) {
+            d.sel_u_scale = floats(gg, "dflash.selector.unary_scale", d.block - 1, err);
+            d.sel_c_scale = floats(gg, "dflash.selector.corr_scale", d.block - 1, err);
+            if (!d.sel_u_scale || !d.sel_c_scale) return false;
+        }
         d.present = true;
         return true;
     }
@@ -826,7 +861,19 @@ public:
     PreTokenizer pretokenizer() const override { return {"qwen35", program::tokenizer::pretok_qwen35}; }
     model::TokenNames token_names() const override { return program::qwen_token_names(); }
     program::grammar::ToolForm tool_form() const override { return program::qwen_tool_form(); }
-    int max_slots() const override { return dense::kBatch; }   // rows of a batch window
+    // with the KV pool the slots are state slots, as many as kMaxRunning, their windows packed into batch windows of
+    // kBatch rows
+    int max_slots() const override { return kMaxRunning; }
+    int quality_window() const override { return 0; }
+    // the slots cost their recurrent state alone while every cell backs from the KV pool (not with --kv-resident, nor on a
+    // layer split, whose later layers' cells sit on the cards that hold them)
+    int pool_slots(const program::CommonOptions& o) const override {
+        const size_t b = o.gpu_mode.find_first_not_of(" \t"), e = o.gpu_mode.find_last_not_of(" \t");
+        const bool split = b != std::string::npos && o.gpu_mode.compare(b, e - b + 1, "split") == 0;   // (--gpu-mode, as given)
+        return o.kv_pool && o.kv_resident == 0 && !split ? kMaxRunning : 1;
+    }
+    // with a second card (a peer's prompt split or a layer split) a prompt reads alone (dense prefill_window_rows)
+    bool reads_beside(const program::CommonOptions& o) const override { return o.gpu_mode.find_first_not_of(" \t") == std::string::npos; }
     program::GpuModes gpu_modes() const override { return {2, 8, 0}; }   // peer: one prompt stage; split: up to 8 cards
 
     bool parse_flag(const std::string& a, model::FlagArgs& args, program::CommonOptions& o, int& code) const override {
@@ -837,6 +884,7 @@ public:
         else if (a == "--kv-resident") o.kv_resident = std::atoll(args.next("--kv-resident"));
         else if (a == "--suffix-draft") o.suffix_draft = std::max(0, std::atoi(args.next("--suffix-draft")));
         else if (a == "--draft-log") basalt::core::diagnostics().draft_log = args.next("--draft-log");
+        else if (a == "--diag-tree-verify") basalt::core::diagnostics().exp["dense-tree-check"] = 1.0;
         else return false;
         return true;
     }
@@ -862,8 +910,17 @@ public:
                                (long long) o.kv_resident);
             return 2;
         }
-        if (o.spec_given && (o.spec < 0 || o.spec > 16)) {
-            basalt::log::error("basalt qwen35", "--spec %d: 0 (off) to 16", o.spec);
+        int spec_limit = 16;
+        if (o.spec_given && o.spec > 16 && !moe_) {
+            core::ModelFile file;
+            std::string err;
+            if (file.open(o.model, err) && file.load_meta(err)) {
+                const core::Json* tensors = file.meta().get("tensors");
+                if (tensors && tensors->get("dflash.selector.unary_scale")) spec_limit = 32;
+            }
+        }
+        if (o.spec_given && (o.spec < 0 || o.spec > spec_limit)) {
+            basalt::log::error("basalt qwen35", "--spec %d: 0 (off) to %d", o.spec, spec_limit);
             return 2;
         }
         if (!o.spec_given) o.spec = has_drafter(o.model) ? default_spec() : 0;
@@ -875,6 +932,7 @@ public:
     }
 
 private:
+    static constexpr int kMaxRunning = 64;
     // a routed-expert layer reads a different expert set for each row of a window, so its best window is shorter
     int default_spec() const { return moe_ ? 8 : 16; }
     static bool has_drafter(const std::string& path) {

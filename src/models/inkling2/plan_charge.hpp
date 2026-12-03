@@ -1,4 +1,4 @@
-// src/models/inkling2/plan_charge.hpp - the load plan's fixed charges, shared by the planner and its test.
+// src/models/inkling2/plan_charge.hpp - the load plan's fixed charges and the copies' runtime keep, shared with their test.
 //
 // Beside the experts and the KV pool the plan keeps room for what a run allocates: each slot's own buffers, what every
 // slot shares, and the card's spare. Two parts of the shared charge follow the run. The batch-width scratch (the slab and
@@ -8,6 +8,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 
 namespace basalt::models::inkling2 {
@@ -25,6 +26,31 @@ constexpr uint64_t kSharedBatchSlabMiB = 128;
 constexpr uint64_t kVmmMarginBaseMiB = 16;
 constexpr uint64_t kVmmMarginMaxMiB = 128;
 constexpr uint64_t kVmmMarginDivisor = 50;
+
+/// A slot's window graphs: past kWindowGraphs the least recently run goes (a handle cap for each slot, not a byte cap).
+constexpr size_t kWindowGraphs = 16;
+/// The graph byte estimate for one window graph, and for one batch window's graph (its kernel nodes).
+constexpr uint64_t kWindowGraphMiB = 10;
+constexpr uint64_t kBatchGraphMiB = 3;
+/// An estimate of the kernels' modules and the buffers the driver sizes at a kernel's first launch, after placement.
+constexpr uint64_t kFirstLaunchMiB = 32;
+/// The counted room an image lend keeps beside the copies when --vram-reserve-mib is set.
+constexpr uint64_t kImageLendKeepMiB = 512;
+
+/// Without --vram-reserve-mib, the counted free VRAM a cache grow and a promote aim to leave: estimates of what loads after
+/// placement and placement does not count (each slot's window graphs at their handle cap, `batch_graph_bytes` for a
+/// batch's graphs, kernels at their first launch) over `floor`, the free VRAM below which the driver pages GPU memory.
+/// A target from estimates, not a bound: other late allocations are not in it.
+inline uint64_t elastic_keep(int sessions, uint64_t batch_graph_bytes, uint64_t floor) {
+    const uint64_t slots = (uint64_t) std::max(sessions, 1);
+    return floor + slots * kWindowGraphs * kWindowGraphMiB * kPlanMiB + batch_graph_bytes + kFirstLaunchMiB * kPlanMiB;
+}
+
+/// The counted room an image lend keeps beside the encoder's own bytes: what the step holds (`held`), cut to the room the
+/// card had before (`room0`) but never below `clamp`.
+inline uint64_t image_lend_keep(uint64_t held, uint64_t room0, uint64_t clamp) { return std::min(held, std::max(room0, clamp)); }
+/// The clamp: the fixed image keep beside --vram-reserve-mib, the elastic keep `keep` without it.
+inline uint64_t image_lend_clamp(bool reserve_given, uint64_t keep) { return reserve_given ? kImageLendKeepMiB * kPlanMiB : keep; }
 
 /// The widest window a run's slots share: a lone slot runs its own window, several pack up to the batch width.
 inline int plan_batch_rows(int sessions) {
