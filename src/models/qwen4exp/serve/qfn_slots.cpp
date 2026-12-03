@@ -100,6 +100,7 @@ void QfnEngine::room_take() {
 uint64_t QfnEngine::slot_room_wanted(int b, int64_t positions) {
     if (kv_floor <= 0) return 0;
     basalt::core::SessionState& u = slot_state(b);
+    if (o.batch > 0 && cells_needed(u, positions) <= basalt::core::session_kv_cells(u)) return 0;   // no grow is due (slot_kv_back)
     const int64_t cells = o.batch > 0 ? slot_cells(u, positions) : std::min<int64_t>(std::max<int64_t>(positions + kKvGrowCells, kv_floor), u.max_cells);
     const int64_t add = std::max<int64_t>(0, (int64_t) basalt::core::session_kv_grow_bytes(u, cells));
     if (add <= 0) return 0;
