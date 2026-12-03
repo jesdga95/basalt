@@ -1370,9 +1370,10 @@ class ProcessEngine:
     SOLO_AGAIN_MIN_LEFT = 32  # ... and only with this many tokens still allowed
 
     def _may_go_solo(self, left: int, times: int, embeddings) -> bool:
-        """Whether a request alone in a slot should go back to the solo path (needs INFO slot_cache=1)."""
+        """Whether a request alone in a slot should go back to the solo path (needs INFO slot_cache=1; never on a
+        continuous engine, whose lone slot runs the solo window where it is)."""
         if (embeddings or times >= self.SOLO_AGAIN_MAX or left < self.SOLO_AGAIN_MIN_LEFT or
-                not (self.info or {}).get("slot_cache") or
+                not (self.info or {}).get("slot_cache") or (self.info or {}).get("continuous") or
                 ((self.info or {}).get("slot0_solo") and not (self.info or {}).get("solo_any_slot"))):
             return False
         with self.slot_cv:
