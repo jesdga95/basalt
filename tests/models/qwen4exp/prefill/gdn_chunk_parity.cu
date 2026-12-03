@@ -343,7 +343,7 @@ int check(int64_t T, uint64_t seed, int mode = 0) {
     // CPU reference for three heads (one per value-head group)
     const auto h = down(in.h, (size_t) T * C), gate = down(in.gate, (size_t) T * HV), beta = down(in.beta, (size_t) T * HV),
                st0 = down(in.state0, st_n);
-    const std::vector<int> heads = mode ? std::vector<int>{0, 1, 17, 47} : std::vector<int>{0, 17, 47};
+    const std::vector<int> heads = mode ? std::vector<int>{0, 1, 17, HV - 1} : std::vector<int>{0, 17, HV - 1};
     for (int head : heads) {
         std::vector<double> ro, rs;
         cpu_head(h, gate, beta, st0, head, T, ro, rs);
