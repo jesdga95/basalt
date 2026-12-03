@@ -682,7 +682,7 @@ void copy_f32_wide(float* dst, const float* src, int64_t n, void* stream) {
     if (n <= 0) return;
     const int64_t n4 = n / 4, b = std::min<int64_t>((n4 + 255) / 256, 4096);
     if (n4 > 0) copy_f4_kernel<<<(unsigned) b, 256, 0, (cudaStream_t) stream>>>((float4*) dst, (const float4*) src, n4);
-    if (n % 4) Q4_NS::copy_i32((int32_t*) dst + n4 * 4, (const int32_t*) src + n4 * 4, n % 4, stream);
+    if (n % 4) copy_i32((int32_t*) dst + n4 * 4, (const int32_t*) src + n4 * 4, n % 4, stream);
     check("copy_f32_wide");
 }
 void copy_i32(int32_t* dst, const int32_t* src, int64_t n, void* stream) {
