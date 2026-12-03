@@ -62,6 +62,43 @@ void prompt_windows() {
     check(prompt_decode_windows(start, [&] { return windows < 5; }, next) && windows == 5,
           "a slot that stopped during the first window takes no more");
     check(!prompt_decode_windows(start, ready, [] { return false; }), "a failed batch window ends the read");
+
+    using basalt::program::serve::plan_prompt_grid;
+    using basalt::program::serve::PromptGridSlice;
+    constexpr int kInf = 1 << 30;
+    {
+        // Ungridded solo slot reads the whole span at once with no external lookahead.
+        const PromptGridSlice s = plan_prompt_grid(0, 25000, false, false, 4096, 8192, kInf);
+        check(s.grid == 0 && s.end == 25000 && !s.beside && !s.between && s.next_n == 0,
+              "ungridded solo read spans the full text with no external lookahead");
+    }
+    {
+        // Alone on a batch slot: uses alone_rows (8192) so a 7148-token prefix is not split, and provides next_n lookahead.
+        const PromptGridSlice p0 = plan_prompt_grid(0, 7148, true, false, 4096, 8192, kInf);
+        check(p0.grid == 8192 && p0.end == 7148 && !p0.between && p0.next_n == 0,
+              "alone wider grid keeps a 7148-token checkpoint prefix in one chunk");
+        const PromptGridSlice p1 = plan_prompt_grid(7148, 25000, true, false, 4096, 8192, kInf);
+        check(p1.grid == 8192 && p1.end == 8192 && !p1.between && p1.next_n == 8192,
+              "alone grid provides full 8192-token lookahead across the next grid boundary");
+        const PromptGridSlice p2 = plan_prompt_grid(16384, 25000, true, false, 4096, 8192, kInf);
+        check(p2.grid == 8192 && p2.end == 24576 && p2.next_n == 424,
+              "alone grid clamps lookahead at text_end on the penultimate chunk");
+        const PromptGridSlice p3 = plan_prompt_grid(24576, 25000, true, false, 4096, 8192, kInf);
+        check(p3.grid == 8192 && p3.end == 25000 && p3.next_n == 0,
+              "alone grid has zero lookahead on the final chunk");
+    }
+    {
+        // Active decoding slot: drops back to window_rows (4096) with between=true and suppresses discarded lookahead.
+        const PromptGridSlice b = plan_prompt_grid(8192, 25000, true, true, 4096, 8192, kInf);
+        check(b.grid == 4096 && b.end == 12288 && b.between && !b.beside && b.next_n == 0,
+              "active batch uses tighter window_rows with between=true and no wasted lookahead");
+    }
+    {
+        // Models that read beside windows keep beside=true and window_rows without lookahead.
+        const PromptGridSlice bs = plan_prompt_grid(0, 25000, true, true, 4096, 4096, 64);
+        check(bs.grid == 4096 && bs.end == 4096 && bs.beside && !bs.between && bs.next_n == 0,
+              "beside-capable model stays on window_rows with beside=true");
+    }
 }
 
 void prompt_yield() {
