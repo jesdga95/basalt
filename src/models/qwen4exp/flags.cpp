@@ -45,10 +45,13 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
         const std::string v = args.next("--prefill");
         o.prefill_given = true;
         o.prefill_auto = v == "auto" || v.rfind("auto:", 0) == 0;
-        // auto:N (N = 16384 or 32768) lets auto take chunks above 8192
+        // auto:N (N = 16384, 32768, or 65536) lets auto take chunks above 8192
         const long long want_max = v.rfind("auto:", 0) == 0 ? std::atoll(v.c_str() + 5) : 8192;
         o.prefill_auto_fit = v == "auto";
-        o.prefill_auto_max = o.prefill_auto_fit || want_max >= 32768 ? 32768 : want_max >= 16384 ? 16384 : 8192;
+        o.prefill_auto_max = o.prefill_auto_fit || want_max >= 65536 ? 65536
+                             : want_max >= 32768                     ? 32768
+                             : want_max >= 16384                     ? 16384
+                                                                     : 8192;
         o.prefill_chunk = o.prefill_auto ? o.prefill_auto_max : std::atoll(v.c_str());
     }
     else if (a == "--vram-elastic") o.vram_elastic = true;

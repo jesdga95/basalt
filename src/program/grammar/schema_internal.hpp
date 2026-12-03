@@ -90,6 +90,7 @@ struct SchemaNode {
     // Object
     std::vector<SchemaProperty> properties;
     SchemaPtr additional_properties;   ///< null when not allowed
+    bool keys_in_order = false;        ///< the keys come in the listed order, the required ones in place
 };
 
 struct SchemaDocument {

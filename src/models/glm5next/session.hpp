@@ -64,6 +64,9 @@ public:
     /// only hands the token and its chance back.
     model::Result draft_begin(int32_t anchor, int64_t pos, int n) override;
     model::Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed& need) override;
+    /// The prompt is read: its wide window goes back, and the expert tier opens again the card copies a prompt's window
+    /// made it give up, so the turn's tokens find the card as full as the start planned it.
+    void end_prompt() override;
     /// What the expert tier has served since the session opened: the serve reporting layer's source for the stats
     /// line's expert split and for the `DONE` line a client counts decode experts from (`tools/ppl_gate.py`). The
     /// inherited answer is zeros, which reads as a request that touched no experts.
@@ -73,6 +76,19 @@ public:
     std::vector<CardExperts> experts_by_card() const override;
     /// Where each routed expert lives now, for that command's expert-map line.
     bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override;
+    /// A conversation's state that is not indexed by position - the KDA recurrent state and conv windows, the indexer's
+    /// pending window - for checkpoints and parked conversations; the positional part (latents, pooled keys) goes
+    /// through the cells below.
+    size_t running_bytes() const override;
+    model::Result running_state(int64_t pos, bool save, core::RunningState& s) override;
+    model::Result running_restored(int64_t pos, const uint8_t* head) override;
+    size_t cells_bytes(int64_t positions) const override;
+    model::Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override;
+    model::Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override;
+    int64_t disk_row_cells() const override;
+    /// A read of a few thousand tokens streams every expert over the bus, as on deepseek41, so a conversation that long
+    /// is worth keeping on disk.
+    int64_t disk_min_tokens() const override { return 2048; }
 
 private:
     /// How many tokens a window can carry in the device memory free right now: the plan's chunk for that much memory,
@@ -82,6 +98,9 @@ private:
     /// Refused when a window of `n_tokens` cannot fit in the device memory free right now, with what would fit in the
     /// message. Ok otherwise, including when the free-memory query itself fails.
     model::Result check_fits(int n_tokens);
+    /// A prompt of `total` tokens opens the prompt path's expert ring, the room for it and its chunk lent from the tier.
+    void open_ring(GlmForward* f, int total);
+    static constexpr int kRingTokens = 1024;   ///< the shortest prompt that reads its experts through the ring
 
     GlmModel& model_;
     int device_;
@@ -104,6 +123,7 @@ private:
     int32_t draft_id_ = -1;   ///< the block's guess, between draft_begin and draft_end
     float draft_conf_ = 0.f;  ///< ... and its probability under the drafter's head
     bool draft_ready_ = false;
+    bool lent_ = false;       ///< a window made the expert tier give up card copies, which end_prompt takes back
 };
 
 /// Factory mirroring ds41's `make_session_impl`: builds one ready session, or null with `err` set.

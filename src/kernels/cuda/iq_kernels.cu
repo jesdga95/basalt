@@ -5,6 +5,9 @@
 // 3cf03257f219afbe7334045ff7c6a06ac68c627d; MIT, Copyright (c) 2023-2026 The ggml authors, see
 // THIRD_PARTY_LICENSES).  The block structs and codebook grids are basalt/ggml/ggml_common.h.
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/exl3_kernels.hpp"
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
+#include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/dp4a.hpp"
 #include "basalt/kernels/mxfp4_scale.hpp"
 #include "basalt/kernels/packed_byte.hpp"
@@ -1102,10 +1105,26 @@ template<> struct Split<39> {   // MXFP4
     template<bool STAGE_GRID = false>
     __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ = nullptr) {
         const block_mxfp4* bq4 = (const block_mxfp4*) vbq + kbx;
+        const uintptr_t p = reinterpret_cast<uintptr_t>(bq4->qs + 4 * iqs);
+        const unsigned rem = (unsigned) (p & 3u);
+        const uint32_t* wp = reinterpret_cast<const uint32_t*>(p & ~(uintptr_t) 3u);
+        int q0, q1;
+        uint8_t e;
+        if (rem == 0u) {
+            q0 = (int) wp[0];
+            q1 = (int) wp[1];
+            e = bq4->e;
+        } else {
+            const uint32_t sh = rem * 8u;
+            const uint32_t w0 = wp[0], w1 = wp[1], w2 = wp[2];
+            q0 = (int) __funnelshift_r(w0, w1, sh);
+            q1 = (int) __funnelshift_r(w1, w2, sh);
+            e = (iqs == 0 && rem == 1u) ? (uint8_t) (w0 & 0xffu) : bq4->e;
+        }
         W r;
-#pragma unroll
-        for (int l = 0; l < 2; ++l) r.v[l] = get_int_from_table_16(get_int_b1(bq4->qs, iqs + l), kvalues_mxfp4);
-        r.dw = mxfp4_scale(bq4->e);
+        r.v[0] = get_int_from_table_16(q0, kvalues_mxfp4);
+        r.v[1] = get_int_from_table_16(q1, kvalues_mxfp4);
+        r.dw = mxfp4_scale(e);
         return r;
     }
     __device__ static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
@@ -2288,7 +2307,7 @@ __global__ void __launch_bounds__(256) native_down_kernel(const unsigned long lo
 
 // native_down_kernel with the entries taken GRP_NC at a time.  DEP: launched as a programmatic dependent - the
 // block's first group's weight rows are prefetched into L2 before the wait (and, for IQ4_NL, loaded into registers).
-template<int TD, bool DEP = false>
+template<int TD, bool DEP = false, int KC = 0>
 __global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                                 const int32_t* __restrict__ grp_start,
                                                                 const int32_t* __restrict__ n_groups,
@@ -2476,15 +2495,29 @@ __global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned l
         } else if (valid_r) {
             for (int e = e0; e < e1; e += GRP_NC) {
                 const int n = min(GRP_NC, e1 - e);
-                int off[GRP_NC];
+                if (n == 1) {
+                    const int off1[1] = { e * hb };
+                    float s1[1];
+                    row_dot_multi<TD, 1, true, false, KC>(wr, hq, off1, 1, nb, lane, s1);
+                    tail_scale<TD>(s1, sc);
+                    if (lane == 0) out[(size_t) ent_dst[e] * L.n_embd + r] = s1[0];
+                } else if (n == 2) {
+                    const int off2[2] = { e * hb, (e + 1) * hb };
+                    float s2[2];
+                    row_dot_multi<TD, 2, true, false, KC>(wr, hq, off2, 2, nb, lane, s2);
+                    tail_scale<TD>(s2, sc);
+                    if (lane < 2) out[(size_t) ent_dst[e + lane] * L.n_embd + r] = s2[lane];
+                } else {
+                    int off[GRP_NC];
 #pragma unroll
-                for (int c = 0; c < GRP_NC; ++c) off[c] = (e + min(c, n - 1)) * hb;
-                float s[GRP_NC];
-                row_dot_multi<TD, GRP_NC>(wr, hq, off, n, nb, lane, s);
-                tail_scale<TD>(s, sc);
+                    for (int c = 0; c < GRP_NC; ++c) off[c] = (e + min(c, n - 1)) * hb;
+                    float s[GRP_NC];
+                    row_dot_multi<TD, GRP_NC, false, false, KC>(wr, hq, off, n, nb, lane, s);
+                    tail_scale<TD>(s, sc);
 #pragma unroll
-                for (int c = 0; c < GRP_NC; ++c)
-                    if (c < n && lane == c) out[(size_t) ent_dst[e + c] * L.n_embd + r] = s[c];
+                    for (int c = 0; c < GRP_NC; ++c)
+                        if (c < n && lane == c) out[(size_t) ent_dst[e + c] * L.n_embd + r] = s[c];
+                }
             }
         }
     }
@@ -3201,6 +3234,12 @@ void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, con
             return;
         }
     }
+    if constexpr (TG == 39) {   // MXFP4 n_embd 2048 (64 blocks * 2 calls = 128): unrolled row + PDL launch dependents
+        if (!g_old_kernels && L.n_embd == 2048) {
+            native_gu_multi_kernel<39, false, 128><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+            return;
+        }
+    }
     const size_t sx_bytes = (size_t) kGuStageT * (size_t) (L.n_embd / 32) * sizeof(block_q8_1);
     if constexpr (!kSplit<TG>) native_gu_kernel<TG><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
     else if (g_old_kernels) native_gu_kernel<TG><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
@@ -3242,6 +3281,15 @@ void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, c
         const dim3 g8((unsigned) ((L.n_embd + kDownSub8Rows - 1) / kDownSub8Rows), grid.y);
         if (dep) launch_dependent(native_down_sub8_kernel<TD, true>, g8, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
         else native_down_sub8_kernel<TD><<<g8, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+    }
+    else if constexpr (TD == 39) {
+        if (!g_grouped_v1 && L.n_ff == 2048) {
+            if (dep) launch_dependent(native_down_multi_kernel<39, true, 128>, grid, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+            else native_down_multi_kernel<39, false, 128><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+            return;
+        }
+        if (dep) launch_dependent(native_down_multi_kernel<39, true>, grid, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+        else native_down_multi_kernel<39><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     }
     else if (dep) launch_dependent(native_down_multi_kernel<TD, true>, grid, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     else native_down_multi_kernel<TD><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
@@ -3461,6 +3509,16 @@ void iq_dequant_gu_f16(int t, const void* gate, const void* up, int64_t n_ff, in
     check("iq_dequant_gu_f16");
 }
 
+size_t native_expert_act_bytes(const cpu::NativeFmt& f) {
+    if (f.gu_act == cpu::kNativeActF32) return f.act_bytes;
+    return (size_t) (f.n_embd / 32) * sizeof(block_q8_1);
+}
+
+void native_expert_act_rows(const cpu::NativeFmt& f, const float* x, int64_t rows, void* y, void* stream) {
+    if (f.gu_act == cpu::kNativeActF32) exl3_copy_rows(x, (float*) y, rows * f.n_embd, stream);
+    else quantize_q8_1_rows(x, rows, f.n_embd, y, stream);
+}
+
 bool native_expert_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, int up_type) noexcept {
     const int qg = gu_qk(gu_type), qd = d_qk(d_type);
     bool mix = up_type < 0 || up_type == gu_type;
@@ -3476,6 +3534,11 @@ bool native_expert_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_
 
 NativeExpertLayout native_expert_layout(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, float swiglu_limit,
                                         int up_type) {
+    if (cpu::exl3_supported(gu_type)) {   // exl3_expert_supported, not native_expert_supported, covers these types
+        NativeExpertLayout L = exl3_expert_layout(gu_type, d_type, n_embd, n_ff);
+        L.swiglu_limit = swiglu_limit;   // the grouped launcher refuses a limit
+        return L;
+    }
     NativeExpertLayout L;
     L.swiglu_limit = swiglu_limit;
     L.gu_type = gu_type;
@@ -3510,6 +3573,10 @@ size_t native_expert_scratch_bytes(int64_t cap, int64_t n_ff) {
     return 3 * ((f + 255) & ~(size_t) 255) + ((hq + 255) & ~(size_t) 255);
 }
 
+size_t native_expert_scratch_bytes(const NativeExpertLayout& L, int64_t cap) {
+    if (cpu::exl3_supported(L.gu_type)) return exl3_expert_scratch_bytes(cap, L.n_embd, L.n_ff);
+    return native_expert_scratch_bytes(cap, L.n_ff);
+}
 
 int g_exp_phase = 0;   // the bench: 0 all, 1 gate/up + swiglu + quantize only, 2 down only
 
@@ -3606,6 +3673,10 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
                   int64_t grid_groups, [[maybe_unused]] float limit) {
     constexpr bool CLAMP = ACT == Act::Clamp;
     if (cap_groups <= 0 || cap_entries <= 0) return;
+    if (cpu::exl3_supported(L.gu_type)) {   // the EXL3 types have their own kernels and no clamp or softcap
+        basalt::log::error("basalt", "native_expert_grouped: EXL3 type %d has no clamped or softcap variant", L.gu_type);
+        std::exit(1);
+    }
     if (L.n_ff % 32 != 0) { basalt::log::error("basalt", "native_expert_grouped: n_ff %lld", (long long) L.n_ff); std::exit(1); }
     cudaStream_t s = (cudaStream_t) stream;
     const size_t f = (size_t) cap_entries * (size_t) L.n_ff * sizeof(float), fa = (f + 255) & ~(size_t) 255;
@@ -3710,6 +3781,15 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                            const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
                            int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
                            int64_t grid_groups) {
+    if (cpu::exl3_supported(L.gu_type)) {   // x_q8_1 holds the tokens' float rows (native_expert_act_rows)
+        if (L.gelu || L.gate_softcap > 0.0f || L.up_softcap > 0.0f || L.swiglu_limit > 0.0f) {
+            basalt::log::error("basalt", "native_expert_grouped: EXL3 type %d has no GELU gate, clamp or softcap", L.gu_type);
+            std::exit(1);
+        }
+        exl3_expert_grouped(L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries,
+                            (const float*) x_q8_1, scratch, out, stream, grid_groups);
+        return;
+    }
     if (L.gelu)
         grouped_impl<Act::Gelu>(L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries, x_q8_1,
                                 scratch, out, stream, grid_groups, 0.0f);

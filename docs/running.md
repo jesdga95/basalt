@@ -7,18 +7,24 @@ Settings: [configuration](configuration/index.md). Diagnostic flags: `bin/basalt
 The page is up at once and the model loads behind it. The header reads `Loading` with the percent over a progress bar while weights load; choosing a model in the picker loads it, and the Unload button beside the model name unloads the loaded one until the next request; each reads `Loading…` or `Unloading…` until the server shows the change, and a refused one shows its error in the header. `/health` and `/metrics`
 show the load: `load.percent` and `load.gib`, the GiB placed so far in one figure over every byte the model loads (a card, a second card, RAM). A failed start-up load ends the server. Requests wait during a load and get a 503 if it fails.
 
-## Concurrent requests: `--parallel N`
+## Concurrent requests
 
-`--parallel N` (1 to 64) serves N requests at once in batch slots. Further requests wait in arrival order. Every slot can reach the
-whole `--max-context`; a request longer than that is refused with a 400 that names the length. A model with a KV pool (Inkling 2 Mini)
-backs every slot's cells from one pool as its conversation grows, so one long agent session can hold most of it while short requests run
-beside it; the start log's `KV pool` line states its size and the positions it holds. When the pool runs short, idle conversations
-move to the conversation cache first (the longest idle first), then a new request waits for a running one to end, and a running slot
-that cannot grow sits out until there is room; only when every running slot waits does the newest one end with an error that says so
-(its conversation stays, so asking again continues it). Any other model gives each slot the whole context's cache, so N slots take N
-times its KV; lower `--max-context` when they do not fit. `--no-kv-pool` (config `"kv-pool": false`) gives every slot of a model
-with a KV pool its own KV for the whole `--max-context` too, fixed at start: no slot waits for room or parks, at N times the KV. It takes
-`--parallel` 2 or more; one slot keeps the pool, which backs only what its conversation reaches.
+A model whose slots come from its KV pool (Qwen3.6-35B-A3B, Qwen3.8-27B on one card or with a peer, Gemma 4, Inkling 2 Mini,
+DeepSeek-V4.1-Flash) serves several requests at once with no setting, vLLM-style: it makes up to its most slots (64; DeepSeek 8)
+while the pool still holds one conversation of the whole `--max-context`, on one card or several alike, and admits a request when the
+pool backs its prompt. `--max-running N` caps the requests that run at once (vLLM's `max_num_seqs`); further requests wait in arrival
+order. Such a model refuses `--parallel`. One long agent session can hold most of the pool while short requests run beside it, and a
+lone request reaches the whole context as a single slot does; the start log's `KV pool` line states the pool's size and the positions
+it holds. When the pool runs short, idle conversations move to the conversation cache first (the longest idle first), then a new request
+waits for a running one to end, and a running slot that cannot grow is preempted (its cells go to RAM and come back as they were).
+`--no-kv-pool` (config `"kv-pool": false`) gives each of `--max-running` slots (2 or more) its own KV for the whole `--max-context`,
+fixed at start: no slot waits for room or parks, at N times the KV.
+
+Any other model runs a fixed number of slots: `--parallel N` (1 to 64) serves N requests at once, each slot holding the whole
+context's cache, so N slots take N times its KV; lower `--max-context` when they do not fit. Hy4-flash backs its sparse KV
+elastically and keeps secondary slots dormant until first used, parking and trimming idle slots' elastic KV back down
+([Hy4-flash parallel slots](models/hy4-flash.md#parallel-slots)). Every slot can reach the whole `--max-context`; a request longer than
+that is refused with a 400 that names the length.
 
 Each slot keeps two checkpoints (end of the system prompt, last turn), so requests that share a long system prompt read it once.
 
@@ -27,7 +33,7 @@ slot's own tokens even when the model wrote it in other pieces than the tokenize
 
 ### Session affinity
 
-With `--parallel`, a request that names its session goes to the slot that session's conversation sits in, so the next turn continues
+With several slots, a request that names its session goes to the slot that session's conversation sits in, so the next turn continues
 the K/V already there. The session is the first of these headers that is set, then the request body's `session_id`: `x-llm-flow-id`,
 `x-claude-code-session-id`, `x-session-id`, `x-session-affinity`, `x-grok-conv-id`, `x-grok-session-id`. A request with none picks a
 slot by the longest shared prefix, then the least recently used. A session may hold several slots: a client may send one session id for a
@@ -39,6 +45,9 @@ takes an unowned one first; with every slot owned, the session's own least recen
 
 A prompt of up to 16,384 tokens is read at once, and the slots wait a few seconds. A longer one is read beside them, on its own thread,
 while the slots keep decoding. A short request that arrives meanwhile goes first at the end of the current chunk.
+When the card has free memory for the read's buffers, the read keeps them outside the expert cache, which leaves the
+decoding slots' experts where they are, so it does not change their replies. On a card without that room the read
+borrows the cache's last slots, and a reply decoding beside it can then differ by near-ties.
 
 ## The console log
 
@@ -116,6 +125,10 @@ The engine's own figures, which the server asks for with `STATS` once the engine
   `expert_slots` and `h2d_gbps` (the host-to-device link as the start measured it; Flash-Next measures it, the other models
   leave it out); `cpu_ccd` (the load of each group of cores that share an L3 cache), `ram_parts` (`experts` the engine holds in
   RAM, `page_cache`, `other`; Linux only) and `disk_hist` (the read rate's last 60 s).
+- A Flash-Next peer card's `hardware.gpus[].peer_slots` reports allocated, mapped, in-flight and loaned expert slots at the
+  last request boundary. An eviction can still be mapped, and a refill can own a slot before its mapping is published.
+  `unaccounted` subtracts the union of mapped and transferring slots and the loaned slots from the allocation. The cumulative
+  `skipped_refills` counts cover refusals during primary-to-peer reassignment and reset with the engine.
 - **Prometheus:** `GET /metrics` returns Prometheus text exposition format (`text/plain; version=0.0.4`) when `Accept` asks for `text/plain` or `application/openmetrics-text`, or with `?format=prometheus` (JSON otherwise, so the stats page is unchanged). Every metric is named `basalt_*` (requests, tokens, latency histograms, draft acceptance, engine state, GPU and RAM); a dashboard made for another engine's names can use Prometheus relabeling.
 
 The header word reads `Thinking`, `Answering` or `Tool call` (`live.phase`) while exactly one request runs. The conversation cache
@@ -137,6 +150,25 @@ free RAM with 8 GiB to spare. `--idle-unload` ends the process instead.
 
 With several models, [`--model-cache-mib`](configuration/models.md#parking-models-in-ram) keeps a model the router switches away from asleep in RAM in the same way, so its next turn wakes it instead of loading it.
 
+### External GPU ownership: `POST /sleep` and `POST /wake`
+
+Send an empty JSON object (`{}`), with `Content-Type: application/json` and the configured API key. These controls use
+same-origin/trusted-origin checks as `/load`. `/sleep` checkpoints the current model through the same Linux driver
+suspend path as idle sleep and stops its vision sidecar. `200 {"status": "asleep"}` confirms that both have released
+their VRAM. Its process, RAM and conversations remain. Repeated sleep/wake calls are idempotent.
+
+After explicit sleep, inference, automatic model swaps and `/load` return `503` until `/wake` succeeds. Idle sleep alone
+continues to wake on the next request. An external GPU owner must wait for sleep's `200` before taking the cards and
+release the cards before waking. `/wake` restores the model, its expert cache and its sidecar before replying
+`200 {"status": "awake"}`. It can reload if the process ended; a failed wake retains the external ownership hold.
+With several configured models the hold covers the router, and wake returns to the model that was explicitly slept.
+
+`409 {"status": "busy"}` means a request or transition is in progress; retry after it finishes. `501` means suspend
+is unsupported; `503` means insufficient RAM, an unloaded model, or an engine operation failure. Neither confirms
+release. A lost HTTP response leaves ownership uncertain: retry the same control before using the cards. `/v1/status` reports `external_sleep` and disables `auto_load` while held. Unload, idle unload and
+shutdown discard an externally suspended process without restoring its GPU state; after unload only an explicit
+wake permits loading it again. These routes run no external commands.
+
 ## Lending VRAM: `POST /v1/vram`
 
 With `--vram-elastic`, `POST /v1/vram` with `{"reserve_mib": N}` resizes the expert cache to keep N MiB free (`null`: the start's reserve).
@@ -146,6 +178,22 @@ wait for it, so steady traffic cannot hold it off. A later POST replaces a queue
 `400`. While the model sleeps, the reserve is kept and applied at the wake (`200 {"status": "asleep"}`), as when it is not loaded.
 `GET /v1/status` shows `vram.pending` (the queued reserve, or `null`), `vram.applied` and `vram.error` (the engine refused
 the queued one).
+
+## Flight recorder: `POST /v1/trace`
+
+With `--trace-ring`, the engine keeps its last seconds of trace events in RAM. `POST /v1/trace` with a JSON body (`{}`;
+like the other control routes it needs `Content-Type: application/json`, else `415`) asks for a dump and answers
+`200 {"path": FILE}`: the JSON file opens in [ui.perfetto.dev](https://ui.perfetto.dev).
+
+```bash
+curl -X POST -H 'Content-Type: application/json' -d '{}' http://127.0.0.1:8080/v1/trace
+```
+
+The dump works also while a request decodes; it needs no gap between requests. A refusal answers `409` with the reason
+(the recorder is off without `--trace-ring`, or a dump is still being written), `503` when the engine cannot be asked
+and `504` when it did not answer in time. `basalt serve --debug` turns the recorder on for every model; `--trace-dir`
+says where the dumps go, and `--trace-gap-ms` lets a long decode gap dump it on its own
+([diagnostics](configuration/diagnostics.md)).
 
 ## Memory floors
 

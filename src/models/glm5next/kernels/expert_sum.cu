@@ -28,6 +28,24 @@ __global__ void k_weighted_sum_block(RowPtrs r, const float* __restrict__ w, int
     out[(size_t) t * n + i] = s;
 }
 
+__global__ void k_weighted_sum_map(const float* __restrict__ rows, const int32_t* __restrict__ map,
+                                   const float* __restrict__ w, int K, int n, float* __restrict__ out) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int t = blockIdx.y;
+    float v[kMaxExpertsPerToken];
+#pragma unroll
+    for (int k = 0; k < kMaxExpertsPerToken; ++k) {
+        const int32_t r = k < K ? map[(size_t) t * K + k] : -1;
+        v[k] = r >= 0 ? rows[(size_t) r * n + i] : 0.f;
+    }
+    float s = 0.f;
+#pragma unroll
+    for (int k = 0; k < kMaxExpertsPerToken; ++k)
+        if (k < K && map[(size_t) t * K + k] >= 0) s += w[(size_t) t * K + k] * v[k];
+    out[(size_t) t * n + i] = s;
+}
+
 constexpr int kPutThreads = 256;
 struct PutWords {
     int w[kPlanWords];
@@ -43,6 +61,13 @@ void weighted_sum_block(const RowPtrs& rows, const float* w, int n_tokens, int K
                         cudaStream_t stream) {
     k_weighted_sum_block<<<dim3((unsigned) ((n + 255) / 256), (unsigned) n_tokens), 256, 0, stream>>>(
         rows, w, n_tokens, K, n, out);
+}
+
+void weighted_sum_map(const float* rows, const int32_t* map, const float* w, int n_tokens, int K, int n, float* out,
+                      cudaStream_t stream) {
+    if (n_tokens <= 0) return;
+    k_weighted_sum_map<<<dim3((unsigned) ((n + 255) / 256), (unsigned) n_tokens), 256, 0, stream>>>(rows, map, w, K, n,
+                                                                                                    out);
 }
 
 void put_words(const void* src, void* dst, int n_words, cudaStream_t stream) {

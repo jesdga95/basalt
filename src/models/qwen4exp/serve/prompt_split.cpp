@@ -30,6 +30,10 @@ QfnRequest::SplitPlan QfnRequest::split_plan(int64_t a0, int64_t b0, const char*
     std::vector<int> cuts = runtime_.split_cuts;
     const int stages = runtime_.split_stages;
     if (stages == 2) cuts[0] = runtime_.split_tuner.cut();   // the stage may read fewer layers than the shares gave it
+    if (stages == 2 && cuts[0] >= runtime_.g.n_layers) {
+        decline("the stage card is slower than CUDA0");
+        return plan;
+    }
     for (int k = 1; k < stages; ++k) {
         PromptStage& st = *runtime_.pstages[(size_t) (stages - 1 - k)];
         const int64_t l1 = k + 1 < stages ? cuts[(size_t) k] : runtime_.g.n_layers;
@@ -474,9 +478,14 @@ bool QfnRequest::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool&
         const int from = (int) st.l0;
         if (runtime_.split_tuner.observe(from, (int) (st.sp.stats().chunks - st0[0].chunks),
                                          std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
-                                         st.sp.stats().ms_total - st0[0].ms_total))
-            basalt::log::info("basalt serve", "prompt split: the next read's stage starts at layer %d (was %d)",
-                              runtime_.split_tuner.cut(), from);
+                                         st.sp.stats().ms_total - st0[0].ms_total)) {
+            if (runtime_.split_tuner.cut() >= runtime_.g.n_layers)
+                basalt::log::info("basalt serve", "prompt split: off for subsequent reads (was layer %d; CUDA0 alone is faster)",
+                                  from);
+            else
+                basalt::log::info("basalt serve", "prompt split: the next read's stage starts at layer %d (was %d)",
+                                  runtime_.split_tuner.cut(), from);
+        }
     }
     return true;
 }

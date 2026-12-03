@@ -1043,7 +1043,11 @@ int main(int argc, char** argv) {
         } else {
             sessions.push_back({o.decode, o.depths});
         }
-        std::mt19937_64 rng((uint64_t) std::chrono::steady_clock::now().time_since_epoch().count() ^ ((uint64_t) basalt::platform::process_id() << 32));
+        // --seed also seeds the prompts' random part, so two runs of a depth send the same tokens (the nonce below is the
+        // only random part of a prefill prompt); without it the prompts differ between invocations as before
+        std::mt19937_64 rng(o.seed > 0 ? (uint64_t) o.seed * 0x9E3779B97F4A7C15ull
+                                       : (uint64_t) std::chrono::steady_clock::now().time_since_epoch().count() ^
+                                             ((uint64_t) basalt::platform::process_id() << 32));
         int n_requests = 0, n_decode_requests = 0;
         bool failed = false;
         for (size_t si = 0; si < sessions.size() && !failed; ++si) {
@@ -1298,7 +1302,7 @@ int main(int argc, char** argv) {
                     if (ok) {
                         quality.missing_ref_ids = scorer.missing_ref_ids();
                         if (quality.missing_ref_ids > 0) {
-                            basalt::log::warn("basalt-bench", "%lld reference ids were not in the engine top-K rows (bounded by row minimum)",
+                            basalt::log::warn("basalt-bench", "%lld reference ids were not in the engine top-K rows (non-target ids bounded by row minimum)",
                                               (long long) quality.missing_ref_ids);
                         }
                         if (!basalt::program::quality::summarize(scorer.scored_rows(), o.quality_role, o.quality_boot, 0, quality, quality.err)) {
@@ -1604,7 +1608,7 @@ int main(int argc, char** argv) {
             if (quality.rows_target_outside_topk > 0)
                 rep += fmt("rows with next token outside top-K (excluded from PPL): %lld\n", (long long) quality.rows_target_outside_topk);
             if (quality.missing_ref_ids > 0)
-                rep += fmt("warning: %lld reference ids missing from top-K rows (bounded by row minimum)\n", (long long) quality.missing_ref_ids);
+                rep += fmt("warning: %lld reference ids missing from top-K rows (non-target ids bounded by row minimum)\n", (long long) quality.missing_ref_ids);
         }
     }
     if (o.format == "md" && do_kld) {

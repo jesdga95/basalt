@@ -17,6 +17,7 @@
 #include "basalt/models/deepseek41/attn_index.hpp"
 #include "basalt/models/deepseek41/kernels.hpp"
 #include "models/deepseek41/attn_batch.hpp"
+#include "models/deepseek41/context_policy.hpp"
 #include "models/deepseek41/dspark.hpp"
 #include "models/deepseek41/dspark_kernels.hpp"
 #include "models/deepseek41/layer_ops.hpp"
@@ -33,6 +34,7 @@
 #include <array>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -56,41 +58,134 @@ class Session final : public model::BatchSession {
 public:
     explicit Session(DsModel& m) : m_(m), g_(m.geo()) {}
     ~Session() override {
-        core::OnDevice g(m_.device());
-        if (drafter_ && stream_) drafter_->after_staging(stream_);
-        if (stream_) cudaStreamSynchronize(stream_);
-        if (mix_st_) cudaStreamSynchronize(mix_st_);
-        if (eng_st_) cudaStreamSynchronize(eng_st_);
-        if (row_st_) cudaStreamSynchronize(row_st_);
+        for (int c = 0; c < nc_; ++c) {
+            set_card(c);
+            if (drafter_ && c == drafter_card_ && stream_) drafter_->after_staging(stream_);
+            if (stream_) cudaStreamSynchronize(stream_);
+            if (mix_st_) cudaStreamSynchronize(mix_st_);
+            if (eng_st_) cudaStreamSynchronize(eng_st_);
+            if (row_st_) cudaStreamSynchronize(row_st_);
+        }
+        set_card(0);
         for (auto& reads : eread_)   // reads still out land in eraw_ before it goes
             for (ngram::PleReader::Ticket& t : reads) finish_read(t);
         vis_.reset();
         prefill_.reset();
-        ops_.reset();
-        for (void* p : allocs_) cudaFree(p);
+        for (int c = 0; c < nc_; ++c) {
+            core::OnDevice here(cs_[(size_t) c].dev);
+            op_[(size_t) c].reset();
+        }
+        for (int c = 0; c < nc_; ++c) free_card(c);
+        for (float* h : erow_h_) cudaFreeHost(h);
         if (h_next_) cudaFreeHost(h_next_);
         if (h_emb4_) cudaFreeHost(h_emb4_);
         if (h_dfeat_) cudaFreeHost(h_dfeat_);
-        if (feat_ev_) cudaEventDestroy(feat_ev_);
+        if (h_handoff_) cudaFreeHost(h_handoff_);
+        if (h_coef_) cudaFreeHost(h_coef_);
+        if (h_feat_) cudaFreeHost(h_feat_);
+    }
+
+    // One card's streams, graphs and buffers, freed with that card current: a graph belongs to the context of the
+    // card whose layer it replays, and a buffer to the device it was allocated on.
+    void free_card(int c) {
+        set_card(c);
+        for (void* p : allocs_) cudaFree(p);
+        allocs_.clear();
         for (cudaGraphExec_t e : head_g_)
             if (e) cudaGraphExecDestroy(e);
+        head_g_.clear();
         for (cudaGraphExec_t e : tail_g_)
             if (e) cudaGraphExecDestroy(e);
+        tail_g_.clear();
         for (cudaEvent_t e : mix_ev_)
             if (e) cudaEventDestroy(e);
         if (mix_st_) cudaStreamDestroy(mix_st_);
-        for (cudaEvent_t e : eng_ev_)
+        for (cudaEvent_t& e : eng_ev_)
             if (e) cudaEventDestroy(e);
+        eng_ev_.clear();
         if (eng_go_) cudaEventDestroy(eng_go_);
         if (eng_st_) cudaStreamDestroy(eng_st_);
+        if (feat_ev_) cudaEventDestroy(feat_ev_);
+        if (feat_xfer_ev_) cudaEventDestroy(feat_xfer_ev_);
         for (cudaEvent_t e : row_ev_)
             if (e) cudaEventDestroy(e);
         if (row_st_) cudaStreamDestroy(row_st_);
-        for (float* h : erow_h_) cudaFreeHost(h);
         if (stream_) cudaStreamDestroy(stream_);
     }
 
     bool init(std::string& err) {
+        nc_ = m_.cards() > 1 ? 2 : 1;
+        split_ = nc_ > 1;
+        xcut_ = m_.split_at();
+        head_ = m_.head_card();
+        drafter_card_ = split_ ? m_.drafter_card() : 0;   // init_drafter lets an explicit --drafter-device override it
+        cs_[(size_t) 0].dev = m_.card_device(0);
+        if (split_) {
+            cs_[(size_t) 1].dev = m_.card_device(1);
+            int can = 0;
+            cudaDeviceCanAccessPeer(&can, cs_[(size_t) 0].dev, cs_[(size_t) 1].dev);
+            peer_ = can != 0;
+        }
+        dump_dir_ = m_.diag_dump();
+        const EngramInfo& en = m_.pack().engram;
+        constexpr int W = kMaxWindow;
+        const size_t cols = (size_t) en.hash.n_cols() * 256;
+        eids_.resize((size_t) en.hash.n_cols() * W);
+        erows_.resize(eids_.size());
+        eraw_.assign(en.layers.size(), std::vector<uint8_t>(eids_.size() * en.row_bytes));
+        eread_.resize(en.layers.size());
+        efirst_ = (size_t) (std::min_element(en.layers.begin(), en.layers.end()) - en.layers.begin());
+        for (size_t k = 0; k < en.layers.size(); ++k) {   // the dequantized rows: one host piece both cards read
+            float* h = nullptr;
+            if (cudaHostAlloc((void**) &h, cols * W * sizeof(float), cudaHostAllocPortable | cudaHostAllocMapped) != cudaSuccess) {
+                err = "out of host memory for the Engram rows";
+                return false;
+            }
+            erow_h_.push_back(h);
+        }
+        if (cudaHostAlloc((void**) &h_next_, (size_t) W * sizeof(int32_t), cudaHostAllocPortable) != cudaSuccess ||
+            cudaHostAlloc((void**) &h_emb4_, (size_t) kHcMult * (size_t) g_.n_embd * W * sizeof(float),
+                          cudaHostAllocPortable) != cudaSuccess) {
+            err = "out of pinned host memory for the session";
+            return false;
+        }
+        // One pass per card: the first builds card 0's state in the members, set_card keeps it while the second
+        // builds card 1's, and the session is back on card 0 when they are done.
+        for (int c = 0; c < nc_; ++c) {
+            set_card(c);
+            if (!init_card(c, err)) return false;
+        }
+        set_card(0);
+        if (!init_drafter(err)) return false;
+        if (drafter_) {
+            for (int c = 0; c < nc_; ++c) {   // the feature rows, on the card whose target layers tap them
+                set_card(c);
+                if (!buf(dfeat_, (size_t) drafter_->feature_floats() * kDsparkWindow) ||
+                    cudaEventCreateWithFlags(&feat_ev_, cudaEventDisableTiming) != cudaSuccess ||
+                    (split_ && cudaEventCreateWithFlags(&feat_xfer_ev_, cudaEventDisableTiming) != cudaSuccess)) {
+                    err = "out of memory for the drafter's feature rows";
+                    return false;
+                }
+            }
+            set_card(0);
+            if (cudaHostAlloc((void**) &h_dfeat_, (size_t) drafter_->feature_floats() * kDsparkWindow * sizeof(float),
+                              cudaHostAllocPortable) != cudaSuccess) {
+                err = "out of memory for the drafter's feature rows";
+                return false;
+            }
+        }
+        if (split_ && (cudaMallocHost((void**) &h_handoff_, (size_t) kMaxWindow * kHcMult * g_.n_embd * sizeof(float)) != cudaSuccess ||
+                       cudaMallocHost((void**) &h_coef_, (size_t) kMaxWindow * kHcCoef * sizeof(float)) != cudaSuccess ||
+                       (drafter_ && cudaMallocHost((void**) &h_feat_, (size_t) feat_layers_.size() * kMaxWindow * g_.n_embd *
+                                                                        sizeof(float)) != cudaSuccess))) {
+            err = "out of pinned memory for the split hand-off";
+            return false;
+        }
+        return true;
+    }
+
+    // One card's streams, events, decode rows, Engram pieces, graphs and layer state, on that card's device.
+    bool init_card(int card, std::string& err) {
         // the layer's chain runs ahead of the mixes branch, one step below the attention's branches, which hold the chain
         // up on the compressor's layers (graph nodes keep their stream's priority)
         int least = 0, greatest = 0;
@@ -109,32 +204,22 @@ public:
         head_g_.assign((size_t) g_.n_layers * 2 * kMaxWindow * 2, nullptr);   // [lossy][T - 1][layer][with previous tail]
         tail_g_.assign((size_t) g_.n_layers * kMaxWindow, nullptr);
         constexpr int W = kMaxWindow;
-        auto buf = [&](float*& p, size_t floats) {
-            void* v = nullptr;
-            if (cudaMalloc(&v, floats * sizeof(float)) != cudaSuccess) return false;
-            allocs_.push_back(v);
-            p = (float*) v;
-            return true;
-        };
-        const EngramInfo& en = m_.pack().engram;
-        const size_t cols = (size_t) en.hash.n_cols() * 256;
-        eids_.resize((size_t) en.hash.n_cols() * W);
-        erows_.resize(eids_.size());
-        eraw_.assign(en.layers.size(), std::vector<uint8_t>(eids_.size() * en.row_bytes));
-        eread_.resize(en.layers.size());
-        efirst_ = (size_t) (std::min_element(en.layers.begin(), en.layers.end()) - en.layers.begin());
         bool ok = buf(x_, 4 * n * W) && buf(x2_, 4 * n * W) && buf(cur_, n * W) && buf(normed_, n * W) &&
                   buf(attn_out_, n * W) && buf(moe_out_, n * W) && buf(sh_out_, n * W) && buf(ffn_sum_, n * W) &&
                   buf(coef_a_, kHcCoef * W) && buf(coef_f_[0], kHcCoef * W) && buf(coef_f_[1], kHcCoef * W) &&
                   buf(hc_ws_, hc_mixes_workspace_floats(W)) && buf(rlogits_, (size_t) g_.n_expert * W) &&
-                  buf(rw_, 64) && buf(logits_, (size_t) g_.n_vocab * W) &&
-                  buf(lp_buf_, kernels::row_logprobs_scratch_floats(W, (int) g_.n_vocab) + (size_t) W * (kernels::kLogprobStride + 1));
+                  buf(rw_, 64);
+        if (card == head_) {   // the head and its draws stand on the card that runs the last layer
+            ok = ok && buf(logits_, (size_t) g_.n_vocab * W) &&
+                 buf(lp_buf_, kernels::row_logprobs_scratch_floats(W, (int) g_.n_vocab) + (size_t) W * (kernels::kLogprobStride + 1));
+        }
+        const EngramInfo& en = m_.pack().engram;
+        const size_t cols = (size_t) en.hash.n_cols() * 256;
         for (size_t k = 0; ok && k < en.layers.size(); ++k) {
-            float *h = nullptr, *d = nullptr, *kv = nullptr;
+            float* d = nullptr;
+            float* kv = nullptr;
             void* q = nullptr;
-            ok = cudaHostAlloc((void**) &h, cols * W * sizeof(float), cudaHostAllocPortable | cudaHostAllocMapped) == cudaSuccess;
-            if (h) erow_h_.push_back(h);
-            ok = ok && cudaHostGetDevicePointer((void**) &d, h, 0) == cudaSuccess && buf(kv, 5 * n * W) &&
+            ok = cudaHostGetDevicePointer((void**) &d, erow_h_[k], 0) == cudaSuccess && buf(kv, 5 * n * W) &&
                  cudaMalloc(&q, kernels::native_q8_1_bytes((int) cols, W)) == cudaSuccess;
             if (q) allocs_.push_back(q);
             erow_d_.push_back(d);
@@ -152,16 +237,16 @@ public:
         ok = ok && cudaMalloc(&v, 64 * sizeof(int32_t)) == cudaSuccess;
         ids_ = (int32_t*) v;
         if (v) allocs_.push_back(v);
-        v = nullptr;
-        ok = ok && cudaMalloc(&v, W * sizeof(int32_t)) == cudaSuccess;
-        am_dev_ = (int32_t*) v;
-        if (v) allocs_.push_back(v);
-        v = nullptr;
-        ok = ok && cudaMalloc(&v, argmax_workspace_bytes()) == cudaSuccess && cudaMemset(v, 0, argmax_workspace_bytes()) == cudaSuccess;
-        am_ws_ = v;
-        if (v) allocs_.push_back(v);
-        ok = ok && cudaHostAlloc((void**) &h_next_, W * sizeof(int32_t), cudaHostAllocPortable) == cudaSuccess &&
-             cudaHostAlloc((void**) &h_emb4_, 4 * n * W * sizeof(float), cudaHostAllocPortable) == cudaSuccess;
+        if (card == head_) {
+            v = nullptr;
+            ok = ok && cudaMalloc(&v, W * sizeof(int32_t)) == cudaSuccess;
+            am_dev_ = (int32_t*) v;
+            if (v) allocs_.push_back(v);
+            v = nullptr;
+            ok = ok && cudaMalloc(&v, argmax_workspace_bytes()) == cudaSuccess && cudaMemset(v, 0, argmax_workspace_bytes()) == cudaSuccess;
+            am_ws_ = v;
+            if (v) allocs_.push_back(v);
+        }
         v = nullptr;
         const size_t q8 = std::max<size_t>(kernels::native_q8_1_bytes((int) std::max<size_t>(cols, n), W), 1 << 16);
         ok = ok && cudaMalloc(&v, q8) == cudaSuccess;
@@ -171,46 +256,64 @@ public:
             err = "out of device memory for the session";
             return false;
         }
-        ops_ = make_kernel_ops(m_, err);
-        if (!ops_) return false;
-        dump_dir_ = m_.diag_dump();
-        if (m_.tiers().draft && !m_.pack().dspark.empty()) {
-            // one drafter for every session, made by the first: it takes its memory before the tiers size themselves
-            drafter_ = m_.shared_drafter().lock();
-            if (!drafter_) {
-                const int device = m_.tiers().drafter_device >= 0 ? m_.tiers().drafter_device : m_.device();
-                // the ranking that says which experts each stage keeps ships beside the expert profiles
-                const std::string ranking = m_.tiers().profile_dir.empty() ? std::string()
-                    : m_.tiers().profile_dir + "/deepseek41-" + std::to_string(g_.n_layers) + "x" + std::to_string(g_.n_expert) + "-dspark.prof";
-                drafter_ = DsparkDrafter::create(m_, device, ranking, m_.tiers().draft_experts, m_.sessions(), err);
-                if (!drafter_) return false;
-                m_.shared_drafter() = drafter_;
-                basalt::log::info("basalt deepseek41", "drafter on GPU %d: %.2f GiB, %s, windows of at most %d tokens (--spec 0: off)", device,
-                                  (double) drafter_->device_bytes() / (1ull << 30), drafter_->kept().c_str(),
-                                  std::min(max_window(), kDsparkBlock + 1));
-            }
-            dwin_ = drafter_->open_window();
-            if (dwin_ < 0) {
-                err = "deepseek41: more sessions than the drafter has windows";
-                return false;
-            }
-            const size_t ff = (size_t) drafter_->feature_floats();
-            if (!buf(dfeat_, ff * kDsparkWindow) ||
-                cudaHostAlloc((void**) &h_dfeat_, ff * kDsparkWindow * sizeof(float), cudaHostAllocPortable) != cudaSuccess ||
-                cudaEventCreateWithFlags(&feat_ev_, cudaEventDisableTiming) != cudaSuccess) {
-                err = "out of memory for the drafter's feature rows";
-                return false;
-            }
-            for (int il = 0; il < g_.n_layers; ++il)
-                if (drafter_->feature_slot(il) >= 0) {
-                    if (feat_first_ < 0) feat_first_ = il;
-                    feat_last_ = il;
-                }
+        op_[card] = make_kernel_ops(m_, err, card);
+        ops_ = op_[card].get();
+        return ops_ != nullptr;
+    }
+
+    // The shared drafter, once, on its card (where its stages read the target rows): the split's own choice from the
+    // model, or the device --drafter-device names when it gives one.
+    bool init_drafter(std::string& err) {
+        if (!m_.tiers().draft || m_.pack().dspark.empty()) return true;
+        if (m_.tiers().drafter_device >= 0) {
+            drafter_dev_ = m_.tiers().drafter_device;
+            drafter_card_ = split_ && drafter_dev_ == cs_[(size_t) 1].dev   ? 1
+                          : split_ && drafter_dev_ == cs_[(size_t) 0].dev   ? 0
+                                                                            : head_;   // beside neither card: the head's rows
+        } else {
+            drafter_dev_ = m_.card_device(drafter_card_);
         }
+        core::OnDevice here(drafter_dev_);
+        drafter_ = m_.shared_drafter().lock();
+        if (!drafter_) {
+            // the ranking that says which experts each stage keeps ships beside the expert profiles
+            const std::string ranking = m_.tiers().profile_dir.empty() ? std::string()
+                : m_.tiers().profile_dir + "/deepseek41-" + std::to_string(g_.n_layers) + "x" + std::to_string(g_.n_expert) + "-dspark.prof";
+            drafter_ = DsparkDrafter::create(m_, drafter_dev_, ranking, m_.tiers().draft_experts, m_.sessions(), err);
+            if (!drafter_) return false;
+            m_.shared_drafter() = drafter_;
+            basalt::log::info("basalt deepseek41", "drafter on GPU %d: %.2f GiB, %s, windows of at most %d tokens (--spec 0: off)", drafter_dev_,
+                              (double) drafter_->device_bytes() / (1ull << 30), drafter_->kept().c_str(),
+                              std::min(max_window(), kDsparkBlock + 1));
+        }
+        dwin_ = drafter_->open_window();
+        if (dwin_ < 0) {
+            err = "deepseek41: more sessions than the drafter has windows";
+            return false;
+        }
+        for (int il = 0; il < g_.n_layers; ++il)
+            if (const int slot = drafter_->feature_slot(il); slot >= 0) {
+                feat_last_ = il;
+                if (feat_layers_.size() <= (size_t) slot) feat_layers_.resize((size_t) slot + 1, -1);
+                feat_layers_[(size_t) slot] = il;
+                if (feat_first_on_[(size_t) m_.card_of(il)] < 0)
+                    feat_first_on_[(size_t) m_.card_of(il)] = il;   // the taps cross the cut once per window, at the first
+            }
+        return true;
+    }
+
+    // A device buffer of the card that is current, freed with it.
+    template <class P>
+    bool buf(P*& p, size_t count) {
+        void* v = nullptr;
+        if (cudaMalloc(&v, count * sizeof(*p)) != cudaSuccess) return false;
+        allocs_.push_back(v);
+        p = (P*) v;
         return true;
     }
 
     int max_window() const override { return std::clamp(m_.tiers().spec, 1, kMaxWindow); }
+    bool copy_drafts() const override { return max_window() > 1; }
 
     model::Result draft_begin(int32_t anchor, int64_t pos, int n) override {
         if (!drafter_) return {model::Status::NotImplemented, "deepseek41: no drafter is loaded"};
@@ -220,8 +323,12 @@ public:
         std::string err;
         if (!flush_features(pos, err) || !drafter_->draft_begin(dwin_, anchor, pos, std::clamp(n, 1, cap), err))
             return {model::Status::Error, err};
-        ops_->commit_window(pos, stream_);   // the compressor commits the drafter does not read run beside it
-        ops_->end_window();   // what is still queued runs while it drafts
+        const int c_end = split_ && split_pipe_overlap_ ? 1 : nc_;
+        for (int c = 0; c < c_end; ++c) {   // the compressor commits the drafter does not read run beside it (on their cards)
+            ToCard there(*this, c);
+            op_[(size_t) c]->commit_window(pos, stream_);
+            op_[(size_t) c]->end_window();   // what is still queued runs while it drafts
+        }
         prepare_row0(anchor, pos);
         return {};
     }
@@ -258,16 +365,23 @@ public:
     }
 
     model::Result decode_window(const model::DecodeRequest& r) override {
-        // the lossy routing flags apply to decode windows only: prompts route as the model does
+        // the lossy routing flags apply to decode windows only: prompts route as the model does (each card's own tier
+        // carries its layers' held tables)
         struct Lossy {
-            core::ExpertTier*& t;
-            ~Lossy() { t = nullptr; }
-        } lossy{lossy_};
-        {
+            Session& s;
+            ~Lossy() {
+                for (int c = 0; c < s.nc_; ++c) { s.set_card(c); s.lossy_ = nullptr; }
+                s.set_card(0);
+            }
+        } lossy{*this};
+        for (int c = 0; c < nc_; ++c) {
+            set_card(c);
             std::string e;
-            core::ExpertTier* t = ops_ ? ops_->expert_tier(e) : nullptr;
+            core::ExpertTier* t = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr;
             lossy_ = t && t->route_lossy() ? t : nullptr;
         }
+        set_card(0);
+        in_prompt_ = false;
         if (r.n_tokens < 1) return {model::Status::Error, "deepseek41: empty decode window"};
         if (r.row_tokens) {
             if (r.n_tokens > kMaxWindow) return {model::Status::Error, "deepseek41: the decode window is too long"};
@@ -294,19 +408,23 @@ public:
             std::string fe;
             if (!flush_features(r.pos, fe)) return {model::Status::Error, fe};
         }
+        if (!in_prompt_ || r.pos == 0) {
+            forget_tier_use();   // the prompt's first chunk: its topic may differ from the last one's
+            reopen_plan_ = 0;
+        }
+        in_prompt_ = r.more;
         if (r.n_tokens > 1 && std::max(r.total_tokens, r.n_tokens) > prefillp::kStepPrompt) {
             std::string err;
             const int batched = r.n_tokens;
-            const int plan_tokens = std::max(r.total_tokens, r.n_tokens);
+            // a read closed between chunks for the windows opens again as it was planned
+            const int plan_tokens = reopen_plan_ > 0 ? reopen_plan_ : std::max(r.total_tokens, r.n_tokens);
+            reopen_plan_ = 0;
             {
                 if (plan_tokens > prefillp::kShortPrompt) release_short_prompt();
                 open_prompt_path(plan_tokens);
-                if (plan_tokens >= kLendTierTokens) {
-                    std::string te;
-                    if (core::ExpertTier* t = ops_->expert_tier(te)) t->lend_all();
-                }
+                if (plan_tokens >= kLendTierTokens) lend_tiers();
                 // the caches take their memory before the prompt workspaces do
-                if (!ops_->ensure_positions(r.pos + r.n_tokens, err)) return prompt_failed(err);
+                if (!ensure_positions(r.pos + r.n_tokens, err)) return prompt_failed(err);
                 if (!prefill_ && !make_prefill_fit(plan_tokens, err)) {
                     // a long context's caches left no room: a short tail (< 16 tokens) takes the decode path, a longer read the tier's memory
                     if (r.n_tokens < kStepTailTokens) {
@@ -315,10 +433,9 @@ public:
                             if (!step(r.tokens + i, 1, r.pos + i, false, nullptr, nullptr, err)) return {model::Status::Error, err};
                         return {};
                     }
-                    std::string te;
                     err.clear();
                     short_prompt_ = false;
-                    if (core::ExpertTier* t = ops_->expert_tier(te)) t->lend_all();
+                    lend_tiers();
                     if (!make_prefill_fit(plan_tokens, err)) return prompt_failed(err);
                 }
                 prefill_->progress = r.progress;
@@ -327,24 +444,40 @@ public:
                 tap_features();
                 if (!prefill_->run(r.tokens, batched, r.pos, r.rows_after, hist_, err)) return prompt_failed(err);
                 if (prefill_->left_rows()) whole_from_ = prefillp::whole_from(r.pos + r.n_tokens + r.rows_after, kWindow);
-                if (!r.more) close_prompt_path();
+                if (!r.more) {
+                    close_prompt_path();
+                } else if (r.between) {   // the windows run on the whole tier between the chunks
+                    reopen_plan_ = plan_tokens;
+                    close_prompt_path(/*reset_prompt=*/false);
+                }
             }
             return {};
         }
+        // a short tail of a read in chunks takes the decode path on the whole tier, as after a read that closed for the windows
+        if (prefill_ && !short_prompt_) close_prompt_path(/*reset_prompt=*/false);
         for (int i = 0; i < r.n_tokens; ++i) {
             std::string err;
-            if (!step(r.tokens + i, 1, r.pos + i, false, nullptr, nullptr, err)) return {model::Status::Error, err};
+            if (!step(r.tokens + i, 1, r.pos + i, false, nullptr, nullptr, err)) {
+                in_prompt_ = false;
+                return {model::Status::Error, err};
+            }
         }
         return {};
     }
 
     model::Result prepare() override {
         std::string e;
-        if (ops_ && !ops_->expert_tier(e) && !e.empty()) return {model::Status::Error, e};
+        for (int c = 0; c < nc_; ++c)
+            if (op_[(size_t) c] && !op_[(size_t) c]->expert_tier(e) && !e.empty()) return {model::Status::Error, e};
         return {};
     }
 
-    size_t running_bytes() const override { return ops_ ? ops_->turn_bytes() : 0; }
+    size_t running_bytes() const override {
+        size_t n = 0;
+        for (int c = 0; c < nc_; ++c)
+            if (op_[(size_t) c]) n += op_[(size_t) c]->turn_bytes();
+        return n;
+    }
 
     model::Result running_state(int64_t pos, bool save, core::RunningState& s) override {
         if (!ops_) return {model::Status::NotImplemented, "no state yet"};
@@ -352,14 +485,19 @@ public:
             if (!prefillp::may_save(pos, whole_from_)) return {model::Status::Error, kSkippedRows};
             sync_rewind(pos);
         }
-        ops_->turn_regions(s.regions);
-        s.stream = stream_;
+        op_[(size_t) 0]->turn_regions(s.regions);
+        s.stream = stream_on(0);
+        if (split_) {   // the head card's pieces follow the others in the checkpoint's bytes, moved on their own card
+            op_[(size_t) head_]->turn_regions(s.peer_regions);
+            s.peer_stream = stream_on(head_);
+            s.peer_device = cs_[(size_t) head_].dev;
+        }
         return {};
     }
 
     model::Result running_restored(int64_t pos, const uint8_t*) override {
         if (!ops_) return {model::Status::Error, "no state yet"};
-        ops_->turn_restored();
+        for (int c = 0; c < nc_; ++c) op_[(size_t) c]->turn_restored();
         whole_from_ = 0;
         if ((int64_t) hist_.size() > pos) hist_.resize((size_t) pos);
         feat_n_ = 0;
@@ -370,37 +508,54 @@ public:
 
     model::Result set_low_memory(bool low, int64_t& expert_slots) override {
         std::string e;
-        core::ExpertTier* t = ops_ ? ops_->expert_tier(e) : nullptr;
-        if (t == nullptr) return {model::Status::Error, e.empty() ? std::string("this session has no expert tier") : e};
-        cudaStreamSynchronize(stream_);
-        release_short_prompt();
-        if (low) {
-            t->lend_all();
-        } else {
-            if (!t->reclaim(e)) return {model::Status::Error, e};
-            t->grow();
+        core::ExpertTier* t[2] = {nullptr, nullptr};
+        for (int c = 0; c < nc_; ++c) {
+            t[c] = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr;
+            if (t[c] == nullptr) return {model::Status::Error, e.empty() ? std::string("this session has no expert tier") : e};
         }
-        expert_slots = t->gpu_slots();
+        for (int c = 0; c < nc_; ++c) cudaStreamSynchronize(stream_on(c));
+        release_short_prompt();
+        expert_slots = 0;
+        for (int c = 0; c < nc_; ++c) {
+            core::OnDevice here(cs_[(size_t) c].dev);
+            if (low) {
+                t[c]->lend_all();
+            } else {
+                if (!t[c]->reclaim(e)) return {model::Status::Error, e};
+                t[c]->grow();
+            }
+            expert_slots += t[c]->gpu_slots();
+        }
         return {};
     }
 
     model::Result set_vram_reserve(int64_t mib, int64_t& expert_slots) override {
         std::string e;
-        core::ExpertTier* t = ops_ ? ops_->expert_tier(e) : nullptr;
-        if (t == nullptr) return {model::Status::Error, e.empty() ? std::string("this session has no expert tier") : e};
-        cudaStreamSynchronize(stream_);
+        core::ExpertTier* t[2] = {nullptr, nullptr};
+        for (int c = 0; c < nc_; ++c) {
+            t[c] = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr;
+            if (t[c] == nullptr) return {model::Status::Error, e.empty() ? std::string("this session has no expert tier") : e};
+        }
+        for (int c = 0; c < nc_; ++c) cudaStreamSynchronize(stream_on(c));
         release_short_prompt();
-        if (!t->replan(mib, e)) return {model::Status::Error, e};
-        expert_slots = t->gpu_slots();
+        expert_slots = 0;
+        for (int c = 0; c < nc_; ++c) {
+            core::OnDevice here(cs_[(size_t) c].dev);
+            if (!t[c]->replan(mib, e)) return {model::Status::Error, e};
+            expert_slots += t[c]->gpu_slots();
+        }
         return {};
     }
 
     model::Result probe_env(program::ProbeEnv& env) override {
         std::string e;
-        core::ExpertTier* t = ops_ ? ops_->expert_tier(e) : nullptr;
-        if (t == nullptr) return {model::Status::Error, e.empty() ? std::string("this session has no expert tier") : e};
-        cudaStreamSynchronize(stream_);
-        t->probe_env(env);
+        for (int c = 0; c < nc_; ++c) {
+            core::OnDevice here(cs_[(size_t) c].dev);
+            core::ExpertTier* t = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr;
+            if (t == nullptr) return {model::Status::Error, e.empty() ? std::string("this session has no expert tier") : e};
+            cudaStreamSynchronize(stream_on(c));
+            t->probe_env(env);
+        }
         return {};
     }
 
@@ -409,40 +564,88 @@ public:
 
     ExpertCounts expert_counts() const override {
         std::string e;
-        const core::ExpertTier* t = ops_ ? ops_->expert_tier(e) : nullptr;
-        return t == nullptr ? ExpertCounts{} : ExpertCounts{t->hits(), t->lookups(), t->offloaded(), t->file_lookups()};
+        ExpertCounts n;
+        for (int c = 0; c < nc_; ++c) {
+            const core::ExpertTier* t = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr;
+            if (t == nullptr) continue;
+            n.hits += t->hits();
+            n.lookups += t->lookups();
+            n.offloaded += t->offloaded();
+            n.files += t->file_lookups();
+        }
+        return n;
     }
 
     std::vector<CardExperts> experts_by_card() const override {
         std::string e;
-        const core::ExpertTier* t = ops_ ? ops_->expert_tier(e) : nullptr;
         std::vector<CardExperts> out;
-        if (t != nullptr)
-            for (const core::ExpertTier::CardSlots& c : t->slots_by_card()) out.push_back({c.device, c.slots, c.bytes});
+        for (int c = 0; c < nc_; ++c) {
+            const core::ExpertTier* t = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr;
+            if (t == nullptr) continue;
+            for (const core::ExpertTier::CardSlots& s : t->slots_by_card()) out.push_back({s.device, s.slots, s.bytes});
+        }
         return out;
     }
 
     bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override {
         std::string e;
-        core::ExpertTier* t = ops_ ? ops_->expert_tier(e) : nullptr;
-        if (t == nullptr) return false;
-        t->expert_map(total, homes, routed);
-        return true;
+        bool any = false;
+        total = 0;
+        homes.clear();
+        routed.clear();
+        for (int c = 0; c < nc_; ++c) {
+            core::ExpertTier* t = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr;
+            if (t == nullptr) continue;
+            int64_t c_total = 0;
+            std::vector<uint8_t> c_homes;
+            std::vector<uint32_t> c_routed;
+            t->expert_map(c_total, c_homes, c_routed);
+            total += c_total;
+            homes.insert(homes.end(), c_homes.begin(), c_homes.end());
+            routed.insert(routed.end(), c_routed.begin(), c_routed.end());
+            any = true;
+        }
+        return any;
     }
 
     std::string info_words() const override {
         std::string e;
-        core::ExpertTier* t = ops_ ? ops_->expert_tier(e) : nullptr;
         const std::string kv = m_.cache_format() == CacheFormat::Fp8 ? "kv=fp8+fp4" : "kv=fp16";
-        return t == nullptr ? kv : "expert_slots=" + std::to_string(t->gpu_slots()) + " expert_slots_primary=" + std::to_string(t->slots()) + " ram_experts_mib=" + std::to_string(t->ram_bytes() >> 20) + " " + kv + " " + program::spill_words(t->spill());
+        int64_t slots = 0, primary = 0, ram_mib = 0;
+        program::ExpertSpill spill{};
+        bool any = false;
+        for (int c = 0; c < nc_; ++c) {
+            core::ExpertTier* t = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr;
+            if (t == nullptr) continue;
+            slots += (int64_t) t->gpu_slots();
+            primary += (int64_t) t->slots();
+            ram_mib += t->ram_bytes() >> 20;
+            spill.experts += t->spill().experts;
+            spill.total += t->spill().total;
+            spill.bytes += t->spill().bytes;
+            any = true;
+        }
+        return any ? "expert_slots=" + std::to_string(slots) + " expert_slots_primary=" + std::to_string(primary) +
+                         " ram_experts_mib=" + std::to_string(ram_mib) + " " + kv + " " + program::spill_words(spill)
+                   : kv;
     }
 
-    size_t cells_bytes(int64_t positions) const override { return ops_ ? ops_->cache_bytes(positions) : 0; }
+    size_t cells_bytes(int64_t positions) const override {
+        size_t n = 0;
+        for (int c = 0; c < nc_; ++c)
+            if (op_[(size_t) c]) n += op_[(size_t) c]->cache_bytes(positions);
+        return n;
+    }
 
     model::Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override {
         if (!ops_) return {model::Status::Error, "no state yet"};
         std::string e;
-        if (!ops_->save_cache(stream_, positions, kv, e)) return {model::Status::Error, e};
+        std::vector<core::ConversationKv> part;
+        if (!op_[(size_t) 0]->save_cache(stream_on(0), positions, kv, e)) return {model::Status::Error, e};
+        if (split_) {   // each card saves its own caches, in the global layer order the two lists keep together
+            if (!op_[(size_t) head_]->save_cache(stream_on(head_), positions, part, e)) return {model::Status::Error, e};
+            kv.insert(kv.end(), std::make_move_iterator(part.begin()), std::make_move_iterator(part.end()));
+        }
         return {};
     }
 
@@ -450,7 +653,16 @@ public:
     model::Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override {
         if (!ops_) return {model::Status::Error, "no state yet"};
         std::string e;
-        if (!ops_->ensure_positions(positions, e) || !ops_->restore_cache(stream_, kv, e)) return {model::Status::Error, e};
+        if (!ensure_positions(positions, e)) return {model::Status::Error, e};
+        if (!op_[(size_t) 0]->restore_cache(stream_on(0), kv, e)) return {model::Status::Error, e};
+        if (split_) {
+            size_t n0 = 0;
+            for (int il = 0; il < g_.n_layers; ++il)
+                if (m_.card_of(il) == 0 && ctxp::owns_cache(il, g_.compress_ratio[(size_t) il])) ++n0;
+            const size_t at = std::min(n0, kv.size());
+            const std::vector<core::ConversationKv> head_kv(kv.begin() + (ptrdiff_t) at, kv.end());
+            if (!op_[(size_t) head_]->restore_cache(stream_on(head_), head_kv, e)) return {model::Status::Error, e};
+        }
         feat_n_ = 0;
         staged_ = false;
         if (drafter_) drafter_->reset(dwin_);
@@ -463,6 +675,8 @@ public:
     }
 
     void end_prompt() override {
+        in_prompt_ = false;
+        reopen_plan_ = 0;
         if (prefill_) close_prompt_path();
     }
 
@@ -475,15 +689,17 @@ public:
     }
 
     model::Result resample_row(int row, const float* bias, int32_t& token) override {
+        ToCard hc(*this, head_);   // the logits and draws live with the head card
+        const cudaStream_t st = stream_;
         std::string e;
         if (!device_bias(d_mask_, bias, e)) return {model::Status::Error, e};
         kernels::SamplerParams sp = sampling_;
         sp.logit_bias = d_mask_;
         sp.counter += (uint64_t) row;
         kernels::sample_tokens(logits_ + (size_t) row * g_.n_vocab, 1, g_.n_vocab, history_len_ > 0 ? d_hist_ + (size_t) row * history_len_ : nullptr,
-                               history_len_, sp, am_dev_, stream_);
-        if (cudaMemcpyAsync(h_next_, am_dev_, sizeof(int32_t), cudaMemcpyDeviceToHost, stream_) != cudaSuccess ||
-            cudaStreamSynchronize(stream_) != cudaSuccess)
+                               history_len_, sp, am_dev_, st);
+        if (cudaMemcpyAsync(h_next_, am_dev_, sizeof(int32_t), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+            cudaStreamSynchronize(st) != cudaSuccess)
             return {model::Status::Error, "the masked draw failed"};
         token = *h_next_;
         return {};
@@ -491,19 +707,23 @@ public:
 
     model::Result row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) override {
         if (n <= 0 || row0 < 0 || row0 + n > kMaxWindow) return {model::Status::Error, "row_logprobs: rows out of range"};
+        ToCard hc(*this, head_);   // the head rows stand with the head card
+        const cudaStream_t st = stream_;
         float* d_out = lp_buf_ + kernels::row_logprobs_scratch_floats(kMaxWindow, (int) g_.n_vocab);
         int32_t* d_picks = reinterpret_cast<int32_t*>(d_out + (size_t) kMaxWindow * kernels::kLogprobStride);
-        if (cudaMemcpyAsync(d_picks, picks, (size_t) n * sizeof(int32_t), cudaMemcpyHostToDevice, stream_) != cudaSuccess)
+        if (cudaMemcpyAsync(d_picks, picks, (size_t) n * sizeof(int32_t), cudaMemcpyHostToDevice, st) != cudaSuccess)
             return {model::Status::Error, "row_logprobs: the picks copy failed"};
-        kernels::row_logprobs(logits_ + (size_t) row0 * g_.n_vocab, n, (int) g_.n_vocab, d_picks, top, d_out, lp_buf_, stream_);
+        kernels::row_logprobs(logits_ + (size_t) row0 * g_.n_vocab, n, (int) g_.n_vocab, d_picks, top, d_out, lp_buf_, st);
         if (cudaMemcpyAsync(out, d_out, (size_t) n * kernels::kLogprobStride * sizeof(float), cudaMemcpyDeviceToHost,
-                            stream_) != cudaSuccess || cudaStreamSynchronize(stream_) != cudaSuccess)
+                            st) != cudaSuccess || cudaStreamSynchronize(st) != cudaSuccess)
             return {model::Status::Error, "row_logprobs: the kernel failed"};
         return {};
     }
 
     model::Result copy_logits(int row, float* out) override {
-        cudaStreamSynchronize(stream_);
+        ToCard hc(*this, head_);
+        const cudaStream_t st = stream_;
+        cudaStreamSynchronize(st);
         if (basalt::core::device_copy(out, logits_ + (size_t) row * g_.n_vocab, (size_t) g_.n_vocab * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess)
             return {model::Status::Error, "the head logits copy failed"};
         return {};
@@ -511,32 +731,32 @@ public:
 
     model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, model::ImageGrid&) override {
         std::string err;
+        core::OnDevice here(m_.card_device(0));   // the encoder runs on the run's first card
+        core::ExpertTier* t0 = op_[(size_t) 0] ? op_[(size_t) 0]->expert_tier(err) : nullptr;
         if (!image_) {   // this slot's image buffers, filled per request
-            core::ExpertTier* tier = ops_ ? ops_->expert_tier(err) : nullptr;
-            image_ = tier ? m_.prompt_host().take_image() : nullptr;
+            image_ = t0 ? m_.prompt_host().take_image() : nullptr;
             if (!image_) return {model::Status::Error, err.empty() ? "deepseek41: no image buffers for this slot" : err};
         }
         vision::Image& img = image_->picture;
         if (!vision::decode_image(data, bytes, img, err)) return {model::Status::Error, err};
         // The encoder's weights and this picture's work buffers go above the VRAM reserve: in what the tier's extra copies
-        // leave, else in the room of all its copies; images_done gives it back.
-        std::string te;
-        core::ExpertTier* t = ops_->expert_tier(te);
+        // leave, else in the room of all its copies; images_done gives it back. The room is read on the encoder's card.
         const auto above_floor = [&] {
             size_t free_b = 0, total_b = 0;
-            return !t || basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess || free_b >= t->free_floor();
+            if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) return true;
+            return !t0 || free_b >= t0->free_floor();
         };
         const auto lend = [&] {
-            if (!t) return false;
-            cudaStreamSynchronize(stream_);
-            t->lend_all();
+            if (!t0) return false;
+            cudaStreamSynchronize(stream_on(0));
+            t0->lend_all();
             return true;
         };
         if (!vis_) {
             release_short_prompt();
-            cudaStreamSynchronize(stream_);
+            cudaStreamSynchronize(stream_on(0));
             vis_borrowed_ = true;
-            if (t) t->shrink();
+            if (t0) t0->shrink();
             vision::Mmproj mp;
             if (!m_.open_mmproj(mp, err)) { images_done(); return {model::Status::Error, err}; }
             vis_ = std::make_unique<VisionEncoder>();
@@ -575,12 +795,15 @@ public:
         }
         if (!vis_borrowed_) return;
         vis_borrowed_ = false;
-        cudaStreamSynchronize(stream_);
+        for (int c = 0; c < nc_; ++c) cudaStreamSynchronize(stream_on(c));
         vis_.reset();
         std::string e;
-        if (core::ExpertTier* t = ops_->expert_tier(e)) {
-            if (!t->reclaim(e)) basalt::log::warn("basalt deepseek41", "VRAM expert tier stays closed: %s", e.c_str());
-            t->grow();
+        for (int c = 0; c < nc_; ++c) {
+            core::OnDevice here(cs_[(size_t) c].dev);
+            if (core::ExpertTier* t = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr) {
+                if (!t->reclaim(e)) basalt::log::warn("basalt deepseek41", "VRAM expert tier stays closed: %s", e.c_str());
+                t->grow();
+            }
         }
     }
 
@@ -590,20 +813,80 @@ public:
         settle_tier();
         std::string err;
         if (n_rows > prefillp::kShortPrompt) release_short_prompt();
+        if (!in_prompt_ || pos == 0) forget_tier_use();   // the prompt's first chunk: its topic may differ from the last one's
+        reopen_plan_ = 0;
+        in_prompt_ = true;   // keep prompt state across text -> image -> text so trailing text chunks do not forget mid-prompt
         open_prompt_path(n_rows);
-        if (!ops_->ensure_positions(pos + n_rows, err)) return prompt_failed(err);
+        if (!ensure_positions(pos + n_rows, err)) return prompt_failed(err);
         if (!prefill_ && !make_prefill_fit(n_rows, err)) {
-            std::string te;
             err.clear();
             short_prompt_ = false;
-            if (core::ExpertTier* t = ops_->expert_tier(te)) t->lend_all();
+            lend_tiers();
             if (!make_prefill_fit(n_rows, err)) return prompt_failed(err);
         }
         tap_features();
         if (!prefill_->run_embeddings(rows, n_rows, pos, hist_, err)) return prompt_failed(err);
-        close_prompt_path();
+        close_prompt_path(/*reset_prompt=*/false);
         return {};
     }
+
+    // ---- the KV pool (model/adapter.hpp): each card's compressed caches back from that card's pool (DsModel::kv_pool)
+    model::Result kv_back(int64_t positions) override {
+        if (positions > m_.context()) return {model::Status::Refused, "deepseek41: positions past the context"};
+        std::string e;
+        if (ensure_positions(positions, e)) return {};
+        for (int c = 0; c < nc_; ++c)
+            if (op_[(size_t) c]->kv_pool_short()) return {model::Status::Refused, e};
+        return {model::Status::Error, e};
+    }
+    void kv_trim(int64_t positions) override {
+        for (int c = 0; c < nc_; ++c) {
+            core::OnDevice here(cs_[(size_t) c].dev);
+            op_[(size_t) c]->trim_to(positions);
+        }
+    }
+    std::string kv_pool_line() const override {
+        char line[200];
+        const core::KvPool& p = m_.kv_pool(0).pool;
+        std::snprintf(line, sizeof line, "KV pool %.0f of %.0f MiB free, this slot backs %.0f MiB", (double) p.free() / 1048576.0,
+                      (double) p.budget() / 1048576.0, (double) kv_bytes() / 1048576.0);
+        return line;
+    }
+    // Each card's expert tier wants the slots that caches closed back (core::ExpertTier::closed_wanted).
+    uint64_t kv_room_wanted(int64_t) override {
+        uint64_t want = 0;
+        std::string e;
+        for (int c = 0; c < nc_; ++c) {
+            core::OnDevice here(cs_[(size_t) c].dev);
+            core::ExpertTier* t = op_[(size_t) c]->expert_tier(e);
+            size_t free_b = 0, total_b = 0;
+            if (t && cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) want += t->closed_wanted(free_b);
+        }
+        return want;
+    }
+    // Caches gave room back (idle conversations left VRAM, a request's start trimmed its cells): the tiers' closed slots
+    // open again.
+    void kv_room_take() override {
+        std::string e;
+        for (int c = 0; c < nc_; ++c) {
+            core::OnDevice here(cs_[(size_t) c].dev);
+            core::ExpertTier* t = op_[(size_t) c]->expert_tier(e);
+            if (!t || t->closed_wanted(0) == 0) continue;
+            cudaDeviceSynchronize();
+            if (!t->reclaim(e)) basalt::log::warn("basalt deepseek41", "VRAM expert tier stays closed: %s", e.c_str());
+            t->grow();
+        }
+    }
+    int64_t kv_bytes() const override {
+        uint64_t n = 0;
+        for (int c = 0; c < nc_; ++c)
+            if (op_[(size_t) c]) n += op_[(size_t) c]->kv_backing();
+        return (int64_t) n;
+    }
+    // A slot's prompt reads in chunks of the canonical grid. The prompt path shares the expert tier, the CPU pool and the
+    // second cards' shares with the windows, so every chunk reads on the serving thread and the windows run between chunks.
+    int prefill_window_rows() const override { return prefillp::kGridChunk; }
+    int prefill_beside_rows() const override { return std::numeric_limits<int>::max(); }
 
     // ---- batch windows (docs/architecture/batching.md): several sessions' windows in one pass through the weights, on this
     // session's scratch and stream. Each conversation keeps its caches, window ring and compressor state (its layer ops),
@@ -612,18 +895,30 @@ public:
     // over every row. The host places the experts layer by layer, so the forward runs directly every window
     // (batch_captured false). The cap is a decode window's (kMaxT): the experts' window plan and every row buffer.
     int batch_rows() const override { return kMaxWindow; }
+    void set_split_pipeline_overlap(bool on) override { split_pipe_overlap_ = on; }
 
 protected:
     const char* batch_name() const override { return "deepseek41"; }
     int64_t batch_context() const override { return m_.context(); }
     model::BatchShared& batch_shared() override { return m_.batch_shared(); }
-    cudaStream_t batch_stream() const override { return stream_; }
+    // The batch's head rows, logits and draws live on the head card: the driver syncs this stream at the window's end
+    // and queues every session's take and draw on it, so with a split it is that card's stream, not the leader's card-0 one.
+    cudaStream_t batch_stream() const override { return stream_on(head_); }
     bool batch_captured() const override { return false; }
+    bool batch_stage0_capable() const override {
+        return split_ && (!drafter_ || drafter_card_ == 0) && cs_[0].dev != cs_[(size_t) head_].dev;
+    }
+    cudaStream_t batch_stream_stage0() const override { return stream_on(0); }
+    cudaStream_t batch_stream_stage1() const override { return stream_on(head_); }
     // a decode window with the lossy routing flags or tensor dumps runs in turn
     bool batch_ready() const override {
         std::string e;
-        const core::ExpertTier* t = ops_ ? ops_->expert_tier(e) : nullptr;
-        return t && !t->route_lossy() && dump_dir_.empty() && ops_->graph_capable();
+        if (!dump_dir_.empty()) return false;
+        for (int c = 0; c < nc_; ++c) {
+            const core::ExpertTier* t = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr;
+            if (!t || t->route_lossy() || !op_[(size_t) c]->graph_capable()) return false;
+        }
+        return true;
     }
     // What step() does before the layers, on this session's stream: the draw, the drafter's rows of the last window, the
     // history, the positions staged (the last window's compressor commit), the rows' embeddings and their Engram reads.
@@ -635,19 +930,50 @@ protected:
         }
         if (!prepare_draw(r, err)) return false;
         err_.clear();
-        if (!flush_features(r.pos, err_) || !batch_prologue(r.tokens, T, r.pos)) {
+        if (!flush_features(r.pos, err_) || !batch_prologue(r.tokens, T, r.pos, /*card0_only=*/false)) {
             err = err_.empty() ? "deepseek41: the batch window failed" : err_;
+            return false;
+        }
+        return true;
+    }
+    bool batch_reserve_stage0(const model::DecodeRequest& r, std::string& err) override {
+        const int T = r.n_tokens;
+        if (T > kMaxWindow || (!r.row_tokens && T > 1)) {
+            err = "a batch window of " + std::to_string(T) + " rows without row picks";
+            return false;
+        }
+        core::OnDevice on0(cs_[0].dev);
+        err_.clear();
+        if (!flush_features(r.pos, err_) || !batch_prologue(r.tokens, T, r.pos, /*card0_only=*/true)) {
+            err = err_.empty() ? "deepseek41: the batch window failed" : err_;
+            return false;
+        }
+        return true;
+    }
+    bool batch_reserve_stage1(const model::DecodeRequest& r, std::string& err) override {
+        core::OnDevice on1(cs_[(size_t) head_].dev);
+        if (r.pos == 0) op_[(size_t) head_]->reset();
+        if (!prepare_draw(r, err)) return false;
+        std::string se;
+        if (!op_[(size_t) head_]->stage_token(r.pos, r.n_tokens, stream_on(head_), se)) {
+            err = se.empty() ? "deepseek41: stage 1 token staging failed" : se;
+            return false;
+        }
+        if (cudaStreamSynchronize(stream_on(head_)) != cudaSuccess) {
+            err = "the stage-1 staged rows did not land";
             return false;
         }
         return true;
     }
     bool batch_stage(const model::BatchView& v, model::GraphLru<core::CapturedGraph>::Key&, std::string& err) override {
         const size_t row = (size_t) kHcMult * g_.n_embd;
+        ToCard c0(*this, 0);   // the rows feed layer 0, which the first card runs: with a split they ride its stream
+        const cudaStream_t st = split_ ? stream_ : (cudaStream_t) v.stream;
         for (int i = 0; i < v.n; ++i) {
             const Session* s = static_cast<const Session*>(v.ss[i]);
             const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
             if (cudaMemcpyAsync(x_ + (size_t) sg.row0 * row, s->h_emb4_, (size_t) sg.rows * row * sizeof(float), cudaMemcpyHostToDevice,
-                                v.stream) != cudaSuccess) {
+                                st) != cudaSuccess) {
                 err = "the embeddings' copy failed";
                 return false;
             }
@@ -660,9 +986,22 @@ protected:
         err = err_.empty() ? "deepseek41: the batch window failed" : err_;
         return false;
     }
+    bool batch_forward_stage0(const model::BatchView& v, std::string& err) override {
+        err_.clear();
+        if (batch_layers_stage0(v)) return true;
+        err = err_.empty() ? "deepseek41: stage 0 failed" : err_;
+        return false;
+    }
+    bool batch_forward_stage1(const model::BatchView& v, std::string& err) override {
+        err_.clear();
+        if (batch_layers_stage1(v)) return true;
+        err = err_.empty() ? "deepseek41: stage 1 failed" : err_;
+        return false;
+    }
     // segment i's head rows into its logits, as its solo window leaves them (every row of a verify window), and its
     // drafter rows' bookkeeping
     void batch_take(const model::BatchView& v, int i) override {
+        ToCard hc(*this, head_);   // the head rows stand with the head card
         const model::DecodeRequest& r = v.reqs[i];
         const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
         const Session* lead = static_cast<const Session*>(v.ss[0]);
@@ -680,6 +1019,7 @@ protected:
     }
     // its draws, as step() draws a window's (every row) or one token's
     const int32_t* batch_draw(const model::BatchView& v, int i, std::string& err) override {
+        ToCard hc(*this, head_);   // the sampler reads the head card's logits
         const int h = v.head[i];
         void* st = v.stream;
         if (h > 1) {
@@ -696,6 +1036,13 @@ protected:
         }
         return h_next_;
     }
+    // The batch leaves its leader on the head card, where its last layers ran: end every batch back on the first,
+    // where the engine is served.
+    bool batch_end(std::optional<cudaError_t> synced) override {
+        const bool ok = synced == cudaSuccess;
+        set_card(0);
+        return ok;
+    }
 
 public:
 private:
@@ -706,28 +1053,50 @@ private:
     // the card). The estimate picks the first size to try, and the free memory left after the allocation confirms it.
     bool make_prefill_fit(int tokens, std::string& err) {
         const prefillp::Dims d = m_.prompt_dims();
-        uint64_t free_b = 0, total_b = 0;
+        // what every card holds is what the chunk gets: a split sizes to the tighter card
+        uint64_t free_b = ~0ull, total_b = 0;
         std::string why;
-        if (!core::device_memory(-1, free_b, total_b, why)) {
-            err = "deepseek41: cannot read the free device memory: " + why;
-            return false;
+        for (int c = 0; c < nc_; ++c) {
+            uint64_t f = 0;
+            if (!core::device_memory(m_.card_device(c), f, total_b, why)) {
+                err = "deepseek41: cannot read the free device memory: " + why;
+                return false;
+            }
+            free_b = std::min(free_b, f);
         }
         // the reserve stays free through the read: the chunk halves to fit above it
         std::string te;
-        const core::ExpertTier* tier = ops_->expert_tier(te);
+        uint64_t floor_b = 0;
+        for (int c = 0; c < nc_; ++c)
+            if (const core::ExpertTier* tier = op_[(size_t) c]->expert_tier(te)) floor_b = std::max(floor_b, tier->free_floor());
         const bool beside = short_prompt_;
-        const uint64_t margin = std::max(beside ? prefillp::kShortMargin : prefillp::kMargin, tier ? tier->free_floor() : 0);
-        if (beside) tokens = prefillp::kShortChunk;   // these workspaces stay for the next short read, whatever its size
-        const prefillp::Fit fit = prefillp::plan_chunk(d, free_b, margin, tokens);
+        const uint64_t margin = std::max(beside ? prefillp::kShortMargin : prefillp::kMargin, floor_b);
+        // a short read keeps its reusable 1024-token workspace when the tiers leave room for it; when they do not,
+        // plan for its own size: the chunk this prompt needs may be smaller and still fit beside them, so the run
+        // reads it without lending the VRAM expert tier
+        int plan_t = beside ? prefillp::kShortChunk : tokens;   // the token count the standing plan was made for
+        prefillp::Fit fit = prefillp::plan_chunk(d, free_b, margin, plan_t);
+        if (beside && !fit.chunk && tokens < plan_t) {
+            plan_t = tokens;
+            fit = prefillp::plan_chunk(d, free_b, margin, plan_t);
+        }
         if (!fit.chunk) {
             err = "deepseek41: " + fit.error;
             return false;
         }
         for (int cap = fit.chunk; cap >= prefillp::kMinChunk; cap /= 2) {
             std::string e;
-            prefill_ = make_prefill(m_, *ops_, stream_, cap, e);
-            const uint64_t after = prefillp::chunk_bytes(d, cap, tokens) - prefillp::workspace_bytes(d, cap) + margin;
-            if (prefill_ && basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess && free_b >= after) {
+            LayerOps* ops_a[2] = {op_[0].get(), op_[1].get()};
+            void* sts[2] = {stream_on(0), stream_on(head_)};
+            prefill_ = split_ ? make_prefill(m_, ops_a, sts, cap, e) : make_prefill(m_, *op_[0], stream_on(0), cap, e);
+            const uint64_t after = prefillp::chunk_bytes(d, cap, plan_t) - prefillp::workspace_bytes(d, cap) + margin;
+            bool fits = prefill_ != nullptr;
+            for (int c = 0; fits && c < nc_; ++c) {
+                uint64_t f = 0;
+                std::string w;
+                fits = core::device_memory(m_.card_device(c), f, total_b, w) && f >= after;
+            }
+            if (fits) {
                 cudaGetLastError();   // a larger size that did not fit left its error behind
                 return true;
             }
@@ -738,14 +1107,33 @@ private:
         return false;
     }
 
+    // Both cards' tiers, and both cards' caches: a split run asks each card for its own layers.
+    void lend_tiers() {
+        std::string te;
+        for (int c = 0; c < nc_; ++c) {
+            core::OnDevice here(cs_[(size_t) c].dev);
+            if (core::ExpertTier* t = op_[(size_t) c]->expert_tier(te)) t->lend_all();
+        }
+    }
+    bool ensure_positions(int64_t positions, std::string& err) {
+        for (int c = 0; c < nc_; ++c)
+            if (!op_[(size_t) c]->ensure_positions(positions, err)) return false;
+        return true;
+    }
+
     // A prompt that cannot run gives its workspaces back and lets the tier take the memory again, so the engine holds
     // nothing for it; the request fails with `err` and the next one starts clean.
     model::Result prompt_failed(const std::string& err) {
-        cudaStreamSynchronize(stream_);
+        in_prompt_ = false;
+        reopen_plan_ = 0;
+        for (int c = 0; c < nc_; ++c) cudaStreamSynchronize(stream_on(c));
         prefill_.reset();
         short_prompt_ = false;
         std::string e;
-        if (core::ExpertTier* t = ops_->expert_tier(e)) {
+        for (int c = 0; c < nc_; ++c) {
+            core::OnDevice here(cs_[(size_t) c].dev);
+            core::ExpertTier* t = op_[(size_t) c]->expert_tier(e);
+            if (!t) continue;
             if (!t->reclaim(e)) basalt::log::warn("basalt deepseek41", "VRAM expert tier stays closed: %s", e.c_str());
             t->grow();
         }
@@ -754,35 +1142,59 @@ private:
 
     void open_prompt_path(int n_tokens) {
         std::string e;
-        // the tier opens at its normal size before anything else takes the card; the workspaces size to what is left
+        // the tiers open at their normal size before anything else takes the cards; the workspaces size to what is left
         core::ExpertTier* t = ops_->expert_tier(e);
         if (!t || prefill_) return;
         short_prompt_ = n_tokens <= prefillp::kShortPrompt;   // its workspaces fit beside the copies
-        if (!short_prompt_) t->shrink();
+        if (short_prompt_) return;
+        for (int c = 0; c < nc_; ++c) {
+            core::OnDevice here(cs_[(size_t) c].dev);
+            if (core::ExpertTier* tc = op_[(size_t) c]->expert_tier(e)) tc->shrink();
+        }
     }
     void settle_tier() {
         std::string e;
-        if (core::ExpertTier* t = ops_->expert_tier(e)) t->settle();
+        for (int c = 0; c < nc_; ++c) {
+            core::OnDevice here(cs_[(size_t) c].dev);
+            if (core::ExpertTier* t = op_[(size_t) c]->expert_tier(e)) t->settle();
+        }
+    }
+    // A prompt starts, which may change the topic: the lookup counts that pick each card's main card victims start
+    // again (core::ExpertTier::forget_use; the slots keep their experts).
+    void forget_tier_use() {
+        std::string e;
+        for (int c = 0; c < nc_; ++c) {
+            core::OnDevice here(cs_[(size_t) c].dev);
+            if (core::ExpertTier* t = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr) t->forget_use();
+        }
     }
     void release_short_prompt() {
         if (!short_prompt_) return;
-        cudaStreamSynchronize(stream_);
+        for (int c = 0; c < nc_; ++c) cudaStreamSynchronize(stream_on(c));
         prefill_.reset();
         short_prompt_ = false;
     }
     // A short read's workspaces stay for the next one: the tier planned for them.
-    void close_prompt_path() {
+    void close_prompt_path(bool reset_prompt = true) {
+        if (reset_prompt) in_prompt_ = false;
         std::string e;
         core::ExpertTier* t = ops_->expert_tier(e);
         if (!t) return;
         if (short_prompt_) return;
-        cudaStreamSynchronize(stream_);
+        for (int c = 0; c < nc_; ++c) cudaStreamSynchronize(stream_on(c));
         prefill_.reset();
-        if (!t->reclaim(e)) basalt::log::warn("basalt deepseek41", "VRAM expert tier stays closed: %s", e.c_str());
-        t->grow();
+        for (int c = 0; c < nc_; ++c) {
+            core::OnDevice here(cs_[(size_t) c].dev);
+            core::ExpertTier* tc = op_[(size_t) c]->expert_tier(e);
+            if (!tc) continue;
+            if (!tc->reclaim(e)) basalt::log::warn("basalt deepseek41", "VRAM expert tier stays closed: %s", e.c_str());
+            tc->grow();
+        }
     }
 
-    // A chunk hands the drafter the target features of its last rows: the window a draft after it attends.
+    // A chunk hands the drafter the target features of its last rows: the window a draft after it attends. Each card
+    // taps into its own feature rows; the flush assembles the slots across cards (with a split the callback runs on
+    // the card whose layer tapped, where the resolver stands for that card's rows).
     void tap_features() {
         if (!drafter_) return;
         prefill_->layer_tap = [this](int il, const float* x, int T, void* st) {
@@ -790,7 +1202,8 @@ private:
             if (slot < 0) return;
             tap_rows_ = std::min(T, kDsparkWindow);
             const size_t n = (size_t) g_.n_embd;
-            dspark_hc_mean(x + (size_t) (T - tap_rows_) * kHcMult * n, tap_rows_, (int) n, dfeat_ + (size_t) slot * n, drafter_->feature_floats(), st);
+            dspark_hc_mean(x + (size_t) (T - tap_rows_) * kHcMult * n, tap_rows_, (int) n,
+                           dfeat_on(m_.card_of(il)) + (size_t) slot * n, drafter_->feature_floats(), st);
         };
         prefill_->chunk_done = [this](int T, int64_t pos0, std::string& err) {
             staged_ = false;
@@ -801,7 +1214,8 @@ private:
         };
     }
 
-    // The features of the last rows before `upto` (the accepted ones) go to the drafter.
+    // The features of the last rows before `upto` (the accepted ones) go to the drafter: every slot read from the
+    // card whose target layer tapped it, into the host rows in the drafter's whole-row layout.
     bool flush_features(int64_t upto, std::string& err) {
         if (!drafter_ || !feat_n_) return true;
         const int q = (int) std::clamp<int64_t>(upto - feat_pos0_, 0, feat_n_);
@@ -812,16 +1226,39 @@ private:
             if (!err.empty()) return false;
         }
         if (!q) return true;
-        const size_t ff = (size_t) drafter_->feature_floats();
-        if (cudaMemcpyAsync(h_dfeat_, dfeat_, ff * q * sizeof(float), cudaMemcpyDeviceToHost, stream_) != cudaSuccess ||
-            cudaStreamSynchronize(stream_) != cudaSuccess) {
-            err = "deepseek41: cannot read the drafter's features";
-            return false;
+        const size_t ff = (size_t) drafter_->feature_floats(), n = (size_t) g_.n_embd;
+        if (!split_) {
+            if (cudaMemcpyAsync(h_dfeat_, dfeat_, (size_t) q * ff * sizeof(float), cudaMemcpyDeviceToHost, stream_) !=
+                    cudaSuccess ||
+                cudaStreamSynchronize(stream_) != cudaSuccess) {
+                err = "deepseek41: cannot read the drafter's features";
+                return false;
+            }
+            return drafter_->inject(dwin_, feat_pos0_, q, h_dfeat_, err);
+        }
+        for (int c = 0; c < nc_; ++c) {
+            core::OnDevice here(cs_[(size_t) c].dev);
+            const float* src = dfeat_on(c);
+            const cudaStream_t st = stream_on(c);
+            for (size_t sl = 0; sl < feat_layers_.size(); ++sl) {
+                if (feat_layers_[sl] < 0 || m_.card_of(feat_layers_[sl]) != c) continue;
+                for (int r = 0; r < q; ++r)
+                    if (cudaMemcpyAsync(h_dfeat_ + (size_t) r * ff + sl * n, src + (size_t) r * ff + sl * n,
+                                        n * sizeof(float), cudaMemcpyDeviceToHost, st) != cudaSuccess) {
+                        err = "deepseek41: cannot read the drafter's features";
+                        return false;
+                    }
+            }
+            if (cudaStreamSynchronize(st) != cudaSuccess) {
+                err = "deepseek41: cannot read the drafter's features";
+                return false;
+            }
         }
         return drafter_->inject(dwin_, feat_pos0_, q, h_dfeat_, err);
     }
 
     bool device_bias(float*& dev, const float* host, std::string& err) {
+        ToCard hc(*this, head_);   // the bias rides the head card's stream into its draw
         const size_t bytes = (size_t) g_.n_vocab * sizeof(float);
         if (dev == nullptr) {
             void* v = nullptr;
@@ -848,6 +1285,7 @@ private:
         const int src_len = r.history != nullptr && r.history_len > 0 ? r.history_len : 0;
         history_len_ = std::min(src_len, kHistoryCap);
         draw_kernel_ = !sampling_.greedy || bias_on_ || history_len_ > 0;
+        ToCard hc(*this, head_);   // the sampler, its wide workspace and the penalties stand with the head card
         if (!sampling_.greedy && kernels::sampler_list_len(sampling_.top_k, g_.n_vocab) > kernels::kSamplerNarrowMax &&
             !kernels::sampler_wide_reserve(g_.n_vocab, stream_)) {
             err = "out of device memory for the sampler";
@@ -916,8 +1354,9 @@ private:
         return false;
     }
     // The Engram projection of layer `il` runs behind the previous layer's head (graphs only); not behind layer 0's,
-    // which starts right after the rows were asked for.
-    bool engram_ahead(int il) const { return fused_ && il > 1 && engram_at(il); }
+    // which starts right after the rows were asked for, and never across a split cut where layer il - 1 ran on card 0
+    // and its tail was already flushed before hand-off.
+    bool engram_ahead(int il) const { return fused_ && il > 1 && !(split_ && il == xcut_) && engram_at(il); }
 
     // The n_gram - 1 tokens before position `pos`, oldest first; hist_ holds every position below it.
     void engram_prev(int64_t pos, int32_t* prev) const {
@@ -965,12 +1404,13 @@ private:
             engram_row_f32(en.type, en.row_values, eraw_[k].data() + (size_t) r * en.row_bytes, erow_h_[k] + (size_t) r * 256);
         return true;
     }
-    // Their projection by layer il's Engram matrix into ekv_[k].
-    bool engram_project_of(size_t k, int il, int T, void* s) {
+    // Their projection by layer il's Engram matrix into `ekv`: the mapped rows `erow` and its scratch `q8`, all on the
+    // card current (in a batch, resolved from the session that owns this layer's rows).
+    bool engram_project_of(int il, int T, void* s, float* erow, void* q8, float* ekv) {
         const DevTensor* kvw = m_.tensor(il, "engram_kv.weight");
         if (!kvw) return false;
         const int n_cols = m_.pack().engram.hash.n_cols();
-        dense_f32(*kvw, erow_d_[k], eq8_[k], ekv_[k], n_cols * 256, (int) (5 * g_.n_embd), T, s);
+        dense_f32(*kvw, erow, q8, ekv, n_cols * 256, (int) (5 * g_.n_embd), T, s);
         return true;
     }
 
@@ -1161,8 +1601,12 @@ private:
     // than `pos` drops out of the n-gram history.
     void sync_rewind(int64_t pos) {
         if (pos == 0) whole_from_ = 0;
-        if (ops_) ops_->commit_window(pos, stream_);
-        if (ops_ && pos == 0) ops_->trim_positions();
+        for (int c = 0; c < nc_; ++c) {   // the window bookkeeping runs on the card whose caches it commits
+            ToCard there(*this, c);
+            if (!op_[(size_t) c]) continue;
+            op_[(size_t) c]->commit_window(pos, stream_);
+            if (pos == 0) op_[(size_t) c]->trim_positions();
+        }
         if (pos == 0 && drafter_) drafter_->reset(dwin_);
         if (pos > 0 && (int64_t) hist_.size() > pos) hist_.resize((size_t) pos);
     }
@@ -1171,19 +1615,25 @@ private:
 
     // A window's start before its layers, as step_impl's: the history, the positions staged, the rows' embeddings in the four
     // streams (h_emb4_; row 0's may have been made while the drafter ran) and their Engram reads.
-    bool batch_prologue(const int32_t* tokens, int T, int64_t pos) {
+    bool batch_prologue(const int32_t* tokens, int T, int64_t pos, bool card0_only) {
         const size_t n = (size_t) g_.n_embd;
         if (!prefillp::may_resume(pos, (int64_t) hist_.size(), whole_from_)) return fail(kSkippedRows);
         if (pos > 0 && (int64_t) hist_.size() < pos)
             return fail("positions must be consecutive from 0 (the session keeps one sequence)");
+        const int c_end = card0_only ? 1 : nc_;
         if (pos == 0) {
             whole_from_ = 0;
-            ops_->reset();
+            for (int c = 0; c < c_end; ++c) op_[(size_t) c]->reset();
             if (drafter_) drafter_->reset(dwin_);
         }
         {
+            // the driver waits for the batch stream only, the head card's: with a split the first card's staged rows
+            // and the last window's queued compressions must be read on that card's stream here instead
             std::string se;
-            if (!ops_->stage_token(pos, T, stream_, se)) return fail(se);
+            for (int c = 0; c < c_end; ++c) {
+                if (!op_[(size_t) c]->stage_token(pos, T, stream_on(c), se)) return fail(se);
+                if (split_ && cudaStreamSynchronize(stream_on(c)) != cudaSuccess) return fail("the staged rows did not land");
+            }
         }
         fused_ = true;
         staged_ = false;
@@ -1203,10 +1653,10 @@ private:
         return true;
     }
 
-    // A batch window's layers and head on this session's scratch: every row through the mixes, norms, router, experts and
-    // head; each segment's attention through its own session's layer ops (its caches, ring and compressor state, the same
-    // calls as its solo window of that many rows), its Engram rows and drafter rows into its own buffers.
-    bool batch_layers(const model::BatchView& v) {
+    // Runs layers [il_lo, il_hi) of a batch window on the card that owns them. When `allow_cross_stage` is true
+    // (serial batch_layers), handles the mid-cut hand-off and cross-card drafter staging inline; when false
+    // (2-stage split pipeline), stage 0 and stage 1 run on separate threads without touching the other card.
+    bool batch_layers_range(const model::BatchView& v, int il_lo, int il_hi, bool allow_cross_stage) {
         const size_t n = (size_t) g_.n_embd;
         const int R = v.w.rows;
         void* st = stream_;
@@ -1225,8 +1675,20 @@ private:
         ra.k = g_.n_used;
         ra.weight_scale = g_.weight_scale;
         std::string err;
-        for (int il = 0; il < g_.n_layers; ++il) {
-            if (il > 0) hc_post(ffn_sum_, x2_, coef_f_[(il - 1) & 1], kHcCoef, R, (int) n, x_, st);
+        for (int il = il_lo; il < il_hi; ++il) {
+            const bool expand = il > 0 && !(split_ && il == xcut_);   // the previous layer's expansion into x_, on its own card
+            if (allow_cross_stage && split_ && il == xcut_) {   // card 0's part ends here: its last expansion lands on card 0, then the rows cross
+                hc_post(ffn_sum_, x2_, coef_f_[(xcut_ - 1) & 1], kHcCoef, R, (int) n, x_, st);
+                if (!hand_off_rows(R)) return false;
+                if (drafter_ && drafter_card_ == head_) drafter_->after_staging(stream_on(head_));   // the last staging has read the head's rows
+                set_card(head_);
+                st = stream_;
+                if (drafter_ && drafter_card_ == head_)
+                    for (int i = 0; i < v.n; ++i)
+                        if (!carry_feature_slots(*seg(i), rows(i), 0, head_)) return false;
+            }
+            const size_t card = m_.card_of(il);   // the follower sessions' rows on the card that runs this layer
+            if (expand) hc_post(ffn_sum_, x2_, coef_f_[(il - 1) & 1], kHcCoef, R, (int) n, x_, st);
             for (size_t k = 0; k < en.layers.size(); ++k) {
                 if (en.layers[k] != il) continue;
                 const DevTensor* gw = m_.tensor(il, "engram_gate.weight");
@@ -1236,15 +1698,22 @@ private:
                 for (int i = 0; i < v.n; ++i) {
                     Session* s = seg(i);
                     if (!s->engram_rows_of(k, rows(i), err)) return fail(err);
-                    if (!s->engram_project_of(k, il, rows(i), st)) return fail("layer " + std::to_string(il) + " has no Engram tensors");
-                    engram_apply(s->ekv_[k], (const float*) gw->ptr, nullptr, rows(i), ea, x_ + row0(i) * kHcMult * n, st);
+                    if (!s->engram_project_of(il, rows(i), st, s->erow_d_on(k, (int) card), s->eq8_on(k, (int) card),
+                                             s->ekv_on(k, (int) card)))
+                        return fail("layer " + std::to_string(il) + " has no Engram tensors");
+                    engram_apply(s->ekv_on(k, (int) card), (const float*) gw->ptr, nullptr, rows(i), ea, x_ + row0(i) * kHcMult * n, st);
                 }
             }
             if (drafter_) {
-                if (il == feat_first_) drafter_->after_staging(stream_);   // the last staging has read its rows
+                // the batch's first taps on this card's rows wait for the last staging to have read them, and for the
+                // last window's taps to have crossed the cut
+                if (il == feat_first_on_[(size_t) card]) {
+                    if (card == (size_t) drafter_card_) drafter_->after_staging(stream_);
+                    else if (split_ && allow_cross_stage) DS_CUDA(cudaStreamWaitEvent(stream_, feat_xfer_ev_on(drafter_card_), 0));
+                }
                 if (const int slot = drafter_->feature_slot(il); slot >= 0)
                     for (int i = 0; i < v.n; ++i)
-                        dspark_hc_mean(x_ + row0(i) * kHcMult * n, rows(i), (int) n, seg(i)->dfeat_ + (size_t) slot * n, drafter_->feature_floats(), st);
+                        dspark_hc_mean(x_ + row0(i) * kHcMult * n, rows(i), (int) n, seg(i)->dfeat_on((int) card) + (size_t) slot * n, drafter_->feature_floats(), st);
             }
             const float* pre_prev = il > 0 ? coef_f_[(il - 1) & 1] : nullptr;
             float* coef_f = coef_f_[il & 1];
@@ -1260,7 +1729,7 @@ private:
                      coef_a_, mix_st_);
             DS_CUDA(cudaEventRecord(mix_ev_[1], mix_st_));
             for (int i = 0; i < v.n; ++i)
-                if (!seg(i)->ops_->attention_window(il, rows(i), normed_ + row0(i) * n, attn_out_ + row0(i) * n, st, err_)) return false;
+                if (!seg(i)->op_[card]->attention_window(il, rows(i), normed_ + row0(i) * n, attn_out_ + row0(i) * n, st, err_)) return false;
             DS_CUDA(cudaStreamWaitEvent(stream_, mix_ev_[1], 0));
             hc_post(attn_out_, x_, coef_a_, kHcCoef, R, (int) n, x2_, st);
             DS_CUDA(cudaEventRecord(mix_ev_[2], stream_));
@@ -1278,29 +1747,85 @@ private:
             ops_->stage_ids(R, ids_, st);
             DS_CUDA(cudaStreamWaitEvent(stream_, mix_ev_[3], 0));
             if (!ops_->shared_expert_window(il, R, normed_, sh_out_, st, err_)) return false;
-            if (il == 0) ops_->begin_token(v.reqs[0].pos, R);
+            if (il == 0 || (split_ && il == xcut_)) ops_->begin_token(v.reqs[0].pos, R);
             if (drafter_ && il == feat_last_) {
                 // every target row is in the sessions' feature rows: the drafter stages one session's beside the window (it
                 // holds one staging); the others' go in when they next draft (inject), as a window that could not stage
                 Session* s = seg(v.n - 1);
-                std::string se;
-                DS_CUDA(cudaEventRecord(s->feat_ev_, stream_));
-                s->staged_ = drafter_->stage(s->dwin_, v.reqs[v.n - 1].pos, rows(v.n - 1), s->dfeat_, s->feat_ev_, se);
-                if (!se.empty()) return fail(se);
+                // a drafter on the first card reads no cross there: card 1's taps cross here instead, behind the last
+                // staging that still reads the drafter's rows. In split-pipeline mode card 1 never touches card 0's
+                // drafter; flush_features() injects every session's taps cleanly on card 0 during draft_batch().
+                const bool crossed = allow_cross_stage && split_ && drafter_card_ == 0 && card == 1;
+                if (crossed) {
+                    drafter_->after_staging(stream_on(drafter_card_));
+                    if (!carry_feature_slots(*s, rows(v.n - 1), 1, 0)) return false;
+                }
+                if (card == (size_t) drafter_card_ || crossed) {
+                    ToCard dc(*this, drafter_card_);   // stage() runs with the drafter's card current
+                    std::string se;
+                    DS_CUDA(cudaEventRecord(s->feat_ev_on(drafter_card_), stream_));
+                    s->staged_ = drafter_->stage(s->dwin_, v.reqs[v.n - 1].pos, rows(v.n - 1), s->dfeat_on(drafter_card_), s->feat_ev_on(drafter_card_), se);
+                    if (!se.empty()) return fail(se);
+                }
             }
             if (!ops_->routed_shared_window(il, R, rw_, ffn_sum_, sh_out_, st, err_)) return false;
         }
+        return true;
+    }
+
+    // A batch window's layers and head on this session's scratch: every row through the mixes, norms, router, experts and
+    // head; each segment's attention through its own session's layer ops (its caches, ring and compressor state, the same
+    // calls as its solo window of that many rows), its Engram rows and drafter rows into its own buffers.
+    bool batch_layers(const model::BatchView& v) {
+        const size_t n = (size_t) g_.n_embd;
+        const int R = v.w.rows;
+        set_card(0);
+        if (!batch_layers_range(v, 0, g_.n_layers, /*allow_cross_stage=*/true)) return false;
+        void* st = stream_;
         hc_post(ffn_sum_, x2_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, R, (int) n, x_, st);
         hc_pre(x_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, R, (int) n, cur_, st);
         rms_norm(cur_, (const float*) m_.tensor("output_norm.weight")->ptr, R, (int) n, g_.rms_eps, normed_, st);
         dense_f32(*m_.tensor("output.weight"), normed_, q8_, logits_, (int) n, g_.n_vocab, R, st);
-        ops_->end_window();
+        for (int c = 0; c < nc_; ++c) { ToCard there(*this, c); op_[(size_t) c]->end_window(); }
+        return true;   // the leader stays on the head card, where its take and draw are served from
+    }
+
+    // Split-pipeline stage 0 (card 0 only): layers [0, xcut_), last expansion, hand-off out, and card 0 tier pump.
+    bool batch_layers_stage0(const model::BatchView& v) {
+        const size_t n = (size_t) g_.n_embd;
+        const int R = v.w.rows;
+        set_card(0);
+        if (!batch_layers_range(v, 0, xcut_, /*allow_cross_stage=*/false)) return false;
+        hc_post(ffn_sum_, x2_, coef_f_[(xcut_ - 1) & 1], kHcCoef, R, (int) n, x_, stream_);
+        if (!hand_off_out(R)) return false;
+        op_[0]->end_window();
         return true;
+    }
+
+    // Split-pipeline stage 1 (card 1 only): hand-off in, layers [xcut_, L), head, and card 1 tier pump.
+    bool batch_layers_stage1(const model::BatchView& v) {
+        const size_t n = (size_t) g_.n_embd;
+        const int R = v.w.rows;
+        set_card(head_);
+        if (!hand_off_in(R)) return false;
+        if (!batch_layers_range(v, xcut_, g_.n_layers, /*allow_cross_stage=*/false)) return false;
+        void* st = stream_;
+        hc_post(ffn_sum_, x2_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, R, (int) n, x_, st);
+        hc_pre(x_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, R, (int) n, cur_, st);
+        rms_norm(cur_, (const float*) m_.tensor("output_norm.weight")->ptr, R, (int) n, g_.rms_eps, normed_, st);
+        dense_f32(*m_.tensor("output.weight"), normed_, q8_, logits_, (int) n, g_.n_vocab, R, st);
+        op_[(size_t) head_]->end_window();
+        return true;   // the leader stays on the head card, where its take and draw are served from
     }
 
     // `T` rows at pos..; with T > 1 every row's pick lands in next[T] and the rows stay until a later call drops those past it.
     bool step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out, int32_t* next, float* logits_out) {
         const size_t n = (size_t) g_.n_embd;
+        struct EndOnFirst {   // every entry point is served from the first card: the window ends where it began
+            Session& s;
+            ~EndOnFirst() { s.set_card(0); }
+        } end_on_first{*this};
+        set_card(0);
         void* st = stream_;
         if (!prefillp::may_resume(pos, (int64_t) hist_.size(), whole_from_)) return fail(kSkippedRows);
         if (T > 1 && !dump_dir_.empty()) return fail("deepseek41: a decode window cannot run with tensor dumps");
@@ -1308,15 +1833,18 @@ private:
             return fail("positions must be consecutive from 0 (the session keeps one sequence)");
         if (pos == 0) {
             whole_from_ = 0;
-            ops_->reset();
+            for (int c = 0; c < nc_; ++c) op_[(size_t) c]->reset();
             if (drafter_) drafter_->reset(dwin_);
         }
         {
             std::string se;
-            if (!ops_->stage_token(pos, T, st, se)) return fail(se);
+            for (int c = 0; c < nc_; ++c)
+                if (!op_[(size_t) c]->stage_token(pos, T, stream_on(c), se)) return fail(se);
         }
-        if (lossy_) lossy_->publish_held(stream_);   // ahead of the window's first router
-        const bool graphs = dump_dir_.empty() && ops_->graph_capable();
+        if (lossy_) lossy_->publish_held(stream_);   // ahead of the window's first router, on each card's stream
+        if (split_ && cs_[(size_t) head_].lossy) cs_[(size_t) head_].lossy->publish_held(cs_[(size_t) head_].stream);
+        const bool graphs =
+            dump_dir_.empty() && op_[(size_t) 0]->graph_capable() && (!split_ || op_[(size_t) head_]->graph_capable());
         fused_ = graphs;
 
         // embeddings, each repeated into the four streams; row 0's may have been made while the drafter ran
@@ -1350,9 +1878,30 @@ private:
         // expert copies. The projection of an Engram layer past layer 1 runs one layer ahead, behind that layer's head,
         // while its experts run; the Engram layer's head then only adds the result.
         const auto engram_rows = [&](size_t k) { return engram_rows_of(k, T, err); };
-        const auto engram_project = [&](size_t k, int il, void* s) { return engram_project_of(k, il, T, s); };
+        const auto engram_project = [&](size_t k, int il, void* s) { return engram_project_of(il, T, s, erow_d_[k], eq8_[k], ekv_[k]); };
 
         for (int il = 0; il < g_.n_layers; ++il) {
+            const int card_run = m_.card_of(il);   // the card current runs this layer
+            if (split_ && il == xcut_) {   // the window crosses to the head card: its last tail, the rows, the taps
+                if (tail_pending) {
+                    if (!run_tail(il - 1, pos, T)) return false;
+                    tail_pending = false;
+                }
+                if (!hand_off_rows(T)) return false;
+                // the drafter's rows on the head card must not change while one stage still reads them
+                if (drafter_ && drafter_card_ == head_) drafter_->after_staging(stream_on(head_));
+                set_card(head_);
+                st = stream_;
+                if (drafter_ && drafter_card_ == head_ && !carry_feature_slots(*this, T, 0, head_)) return false;
+            }
+
+            // the window's first taps on this card's rows wait for the last staging to have read them, and for the
+            // last window's taps to have crossed the cut
+            if (drafter_ && il == feat_first_on_[(size_t) card_run]) {
+                if (card_run == drafter_card_) drafter_->after_staging(stream_);
+                else if (split_) DS_CUDA(cudaStreamWaitEvent(stream_, feat_xfer_ev_on(drafter_card_), 0));
+            }
+
             // Engram
             for (size_t k = 0; k < en.layers.size(); ++k) {
                 if (en.layers[k] != il) continue;
@@ -1379,28 +1928,40 @@ private:
             if (!graphs) {
                 if (!enqueue_head(il, pos, token, st, false)) return false;
                 if (il == 0) engram_ask(false);
-                if (il == 0) ops_->begin_token(pos, T);
+                if (il == 0 || (split_ && il == xcut_)) ops_->begin_token(pos, T);
                 if (!ops_->routed_experts_staged(il, normed_, ids_, rw_, moe_out_, st, err_)) return false;
                 if (!enqueue_tail(il, pos, st)) return false;
             } else {
-                if (il == feat_first_) drafter_->after_staging(stream_);   // the last staging has read its rows
                 if (!run_head(il, pos, token, tail_pending, T)) return false;
                 if (il == 0) engram_ask(false);
-                if (il == 0) ops_->begin_token(pos, T);
+                if (il == 0 || (split_ && il == xcut_)) ops_->begin_token(pos, T);
                 tail_pending = true;
-                if (il == feat_last_) {   // every target row of the window is in dfeat_: their latents are made beside it
-                    std::string se;
-                    DS_CUDA(cudaEventRecord(feat_ev_, stream_));
-                    staged_ = drafter_->stage(dwin_, pos, T, dfeat_, feat_ev_, se);
-                    if (!se.empty()) return fail(se);
+                if (drafter_ && il == feat_last_) {   // every target row of the window is in the drafter's rows: their latents are made beside it
+                    // a drafter on the first card reads no cross there: card 1's taps cross here instead, behind the
+                    // last staging that still reads the drafter's rows
+                    const bool crossed = split_ && drafter_card_ == 0 && card_run == 1;
+                    if (crossed) {
+                        drafter_->after_staging(stream_on(drafter_card_));
+                        if (!carry_feature_slots(*this, T, 1, 0)) return false;
+                    }
+                    if (card_run == drafter_card_ || crossed) {
+                        ToCard dc(*this, drafter_card_);   // stage() runs with the drafter's card current
+                        std::string se;
+                        DS_CUDA(cudaEventRecord(feat_ev_, stream_));
+                        staged_ = drafter_->stage(dwin_, pos, T, dfeat_, feat_ev_, se);
+                        if (!se.empty()) return fail(se);
+                    }
                 }
-                for (size_t k = 0; k < en.layers.size(); ++k) {
-                    if (en.layers[k] != il + 1 || !engram_ahead(il + 1)) continue;
-                    if (!engram_rows(k)) return fail(err);
-                    DS_CUDA(cudaEventRecord(eng_go_, stream_));
-                    DS_CUDA(cudaStreamWaitEvent(eng_st_, eng_go_, 0));
-                    if (!engram_project(k, il + 1, eng_st_)) return fail("layer " + std::to_string(il + 1) + " has no Engram tensors");
-                    DS_CUDA(cudaEventRecord(eng_ev_[k], eng_st_));
+                {
+                    ToCard ahead(*this, m_.card_of(il + 1));   // the projection's rows, scratch and wait stand on the card that runs the layer
+                    for (size_t k = 0; k < en.layers.size(); ++k) {
+                        if (en.layers[k] != il + 1 || !engram_ahead(il + 1)) continue;
+                        if (!engram_rows(k)) return fail(err);
+                        DS_CUDA(cudaEventRecord(eng_go_, stream_));
+                        DS_CUDA(cudaStreamWaitEvent(eng_st_, eng_go_, 0));
+                        if (!engram_project(k, il + 1, eng_st_)) return fail("layer " + std::to_string(il + 1) + " has no Engram tensors");
+                        DS_CUDA(cudaEventRecord(eng_ev_[k], eng_st_));
+                    }
                 }
                 if (T == 1 ? !ops_->routed_and_shared_staged(il, normed_, ids_, rw_, ffn_sum_, sh_out_, st, err_)
                            : !ops_->routed_shared_window(il, T, rw_, ffn_sum_, sh_out_, st, err_))
@@ -1409,8 +1970,8 @@ private:
         }
         if (tail_pending && !run_tail(g_.n_layers - 1, pos, T)) return false;
         if (!want_out && !next && !logits_out) {
-            ops_->end_window();
-            DS_CUDA(cudaStreamSynchronize(stream_));
+            for (int c = 0; c < nc_; ++c) { ToCard there(*this, c); op_[(size_t) c]->end_window(); }
+            for (int c = 0; c < nc_; ++c) DS_CUDA(cudaStreamSynchronize(stream_on(c)));
             return true;
         }
 
@@ -1421,7 +1982,7 @@ private:
         dump("result_norm", -1, pos, normed_, n * sizeof(float));
         const DevTensor* head = m_.tensor("output.weight");
         dense_f32(*head, normed_, q8_, logits_, (int) n, g_.n_vocab, T, st);
-        ops_->end_window();
+        for (int c = 0; c < nc_; ++c) { ToCard there(*this, c); op_[(size_t) c]->end_window(); }
         if (T > 1) {
             if (draw_kernel_) kernels::sample_tokens(logits_, T, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sampling_, am_dev_, st);
             else argmax_rows(logits_, T, g_.n_vocab, am_dev_, am_ws_, st);
@@ -1445,6 +2006,203 @@ private:
         return true;
     }
 
+    // ---- gpu-mode split: the current card's state stands in the members, the other card's in its CardState (the
+    // hy4flash session's pattern). cs_[c] holds card c's state while another card is current; while its own card is,
+    // it keeps a stale duplicate and must not be read: use the resolvers below. set_card rotates the two and makes its
+    // device current; without a split it does nothing at all.
+    struct CardState {
+        int dev = 0;
+        cudaStream_t stream = nullptr, mix_st = nullptr, row_st = nullptr, eng_st = nullptr;
+        cudaEvent_t mix_ev[4] = {}, row_ev[2] = {}, eng_go = nullptr, feat_ev = nullptr, feat_xfer_ev = nullptr;
+        std::vector<cudaEvent_t> eng_ev;
+        float *x = nullptr, *x2 = nullptr, *cur = nullptr, *normed = nullptr, *attn_out = nullptr, *moe_out = nullptr,
+              *sh_out = nullptr, *ffn_sum = nullptr, *coef_a = nullptr, *coef_f[2] = {nullptr, nullptr},
+              *hc_ws = nullptr, *rlogits = nullptr, *rw = nullptr;
+        int32_t* ids = nullptr;
+        void* q8 = nullptr;
+        std::vector<float*> erow_d, ekv;
+        std::vector<void*> eq8;
+        std::vector<cudaGraphExec_t> head_g, tail_g;
+        float* dfeat = nullptr;
+        core::ExpertTier* lossy = nullptr;
+        std::vector<void*> allocs;
+        LayerOps* ops = nullptr;
+    };
+
+    void set_card(int to) {
+        if (!split_) return;
+        if (to == card_) { cudaSetDevice(cs_[(size_t) to].dev); return; }
+        CardState& k = cs_[(size_t) card_];
+        CardState& g = cs_[(size_t) to];
+#define CARRY(f)               \
+        do {                   \
+            std::swap(f##_, k.f); \
+            std::swap(f##_, g.f); \
+        } while (0)
+        CARRY(stream); CARRY(mix_st); CARRY(row_st); CARRY(eng_st);
+        CARRY(eng_go); CARRY(feat_ev); CARRY(feat_xfer_ev);
+        for (int q = 0; q < 4; ++q) { std::swap(mix_ev_[q], k.mix_ev[q]); std::swap(mix_ev_[q], g.mix_ev[q]); }
+        for (int q = 0; q < 2; ++q) { std::swap(row_ev_[q], k.row_ev[q]); std::swap(row_ev_[q], g.row_ev[q]); }
+        for (int q = 0; q < 2; ++q) { std::swap(coef_f_[q], k.coef_f[q]); std::swap(coef_f_[q], g.coef_f[q]); }
+        CARRY(x); CARRY(x2); CARRY(cur); CARRY(normed); CARRY(attn_out); CARRY(moe_out); CARRY(sh_out);
+        CARRY(ffn_sum); CARRY(coef_a); CARRY(hc_ws); CARRY(rlogits); CARRY(rw); CARRY(ids); CARRY(q8);
+        CARRY(dfeat); CARRY(lossy); CARRY(ops);
+        CARRY(eng_ev); CARRY(allocs); CARRY(erow_d); CARRY(ekv); CARRY(eq8); CARRY(head_g); CARRY(tail_g);
+#undef CARRY
+        card_ = to;
+        cudaSetDevice(cs_[(size_t) to].dev);
+    }
+
+    struct ToCard {
+        Session& s;
+        int was;
+        ToCard(Session& s, int to) : s(s), was(s.card_) { s.set_card(to); }
+        ~ToCard() { s.set_card(was); }
+    };
+
+    // One card's pieces, live or stored: never cs_[card_] itself.
+    cudaStream_t stream_on(int c) const { return !split_ || c == card_ ? stream_ : cs_[(size_t) c].stream; }
+    float* dfeat_on(int c) const { return !split_ || c == card_ ? dfeat_ : cs_[(size_t) c].dfeat; }
+    cudaEvent_t feat_ev_on(int c) const { return !split_ || c == card_ ? feat_ev_ : cs_[(size_t) c].feat_ev; }
+    cudaEvent_t feat_xfer_ev_on(int c) const {
+        return !split_ || c == card_ ? feat_xfer_ev_ : cs_[(size_t) c].feat_xfer_ev;
+    }
+    float* ekv_on(size_t k, int c) const { return !split_ || c == card_ ? ekv_[k] : cs_[(size_t) c].ekv[k]; }
+    float* erow_d_on(size_t k, int c) const { return !split_ || c == card_ ? erow_d_[k] : cs_[(size_t) c].erow_d[k]; }
+    void* eq8_on(size_t k, int c) const { return !split_ || c == card_ ? eq8_[k] : cs_[(size_t) c].eq8[k]; }
+
+    // The window's R rows and the last FFN's pre-mix cross to the head card, which runs the cut layer on: card 0's
+    // part of the window is its last, so the copy waits for nothing but its own stream. Over the peer link where the
+    // cards reach each other's memory, as a plain copy where both stand on one device (--diag-gpu-same), or through
+    // pinned staging. Call it with card 0 current, before switching to the head card.
+    // Card-0 half of a split hand-off (called with card 0 current): drains card 0's stream and, when there is no
+    // peer link, stages x_ and coef_f_ into pinned host memory before stage 1 reads them on card 1.
+    bool hand_off_out(int R) {
+        const size_t n = (size_t) g_.n_embd;
+        const size_t xb = (size_t) R * kHcMult * n * sizeof(float), czb = (size_t) R * kHcCoef * sizeof(float);
+        const int pf = (xcut_ - 1) & 1;
+        const CardState& o = cs_[(size_t) head_];
+        if (!peer_ && cs_[0].dev != o.dev) {
+            if (cudaMemcpyAsync(h_handoff_, x_, xb, cudaMemcpyDeviceToHost, stream_) != cudaSuccess ||
+                cudaMemcpyAsync(h_coef_, coef_f_[pf], czb, cudaMemcpyDeviceToHost, stream_) != cudaSuccess)
+                return fail("the rows' copy to the hand-off staging failed");
+        }
+        if (cudaStreamSynchronize(stream_) != cudaSuccess) return fail("the hand-off found card 0 still working");
+        return true;
+    }
+
+    // Card-1 half of a split hand-off (called with card 1 / head_ current): pulls card 0's finished rows over the
+    // peer link or from pinned host staging onto card 1's own stream without touching card 0's stream.
+    bool hand_off_in(int R) {
+        const size_t n = (size_t) g_.n_embd;
+        const size_t xb = (size_t) R * kHcMult * n * sizeof(float), czb = (size_t) R * kHcCoef * sizeof(float);
+        const int pf = (xcut_ - 1) & 1;
+        const CardState& c0 = cs_[0];
+        const int dst_dev = cs_[(size_t) head_].dev;
+        if (peer_) {
+            if (cudaMemcpyPeerAsync(x_, dst_dev, c0.x, c0.dev, xb, stream_) != cudaSuccess ||
+                cudaMemcpyPeerAsync(coef_f_[pf], dst_dev, c0.coef_f[pf], c0.dev, czb, stream_) != cudaSuccess)
+                return fail("the rows' copy over the card link failed");
+        } else if (c0.dev == dst_dev) {
+            if (cudaMemcpyAsync(x_, c0.x, xb, cudaMemcpyDeviceToDevice, stream_) != cudaSuccess ||
+                cudaMemcpyAsync(coef_f_[pf], c0.coef_f[pf], czb, cudaMemcpyDeviceToDevice, stream_) != cudaSuccess)
+                return fail("the rows' copy across the cut failed");
+        } else {
+            if (cudaMemcpyAsync(x_, h_handoff_, xb, cudaMemcpyHostToDevice, stream_) != cudaSuccess ||
+                cudaMemcpyAsync(coef_f_[pf], h_coef_, czb, cudaMemcpyHostToDevice, stream_) != cudaSuccess)
+                return fail("the rows' copy from the hand-off staging failed");
+        }
+        return true;
+    }
+
+    bool hand_off_rows(int R) {
+        if (!hand_off_out(R)) return false;
+        CardState& o = cs_[(size_t) head_];
+        const size_t n = (size_t) g_.n_embd;
+        const size_t xb = (size_t) R * kHcMult * n * sizeof(float), czb = (size_t) R * kHcCoef * sizeof(float);
+        const int pf = (xcut_ - 1) & 1;
+        if (peer_) {
+            if (cudaMemcpyPeerAsync(o.x, o.dev, x_, cs_[(size_t) 0].dev, xb, o.stream) != cudaSuccess ||
+                cudaMemcpyPeerAsync(o.coef_f[pf], o.dev, coef_f_[pf], cs_[(size_t) 0].dev, czb, o.stream) != cudaSuccess)
+                return fail("the rows' copy over the card link failed");
+        } else if (cs_[(size_t) 0].dev == o.dev) {
+            if (cudaMemcpyAsync(o.x, x_, xb, cudaMemcpyDeviceToDevice, o.stream) != cudaSuccess ||
+                cudaMemcpyAsync(o.coef_f[pf], coef_f_[pf], czb, cudaMemcpyDeviceToDevice, o.stream) != cudaSuccess)
+                return fail("the rows' copy across the cut failed");
+        } else {
+            core::OnDevice there(o.dev);
+            if (cudaMemcpyAsync(o.x, h_handoff_, xb, cudaMemcpyHostToDevice, o.stream) != cudaSuccess ||
+                cudaMemcpyAsync(o.coef_f[pf], h_coef_, czb, cudaMemcpyHostToDevice, o.stream) != cudaSuccess)
+                return fail("the rows' copy from the hand-off staging failed");
+        }
+        return true;
+    }
+
+    // The window's feature rows tapped on `src_card`, into the session's rows on `dst_card` so the drafter reads a whole
+    // row set beside the window. The window's work stands on the calling streams — a session's own in its solo window,
+    // the leader's in a batch — so the ordering events and the copies are the caller's, the rows the session's. With a
+    // card link (or both cards on one device) the rows cross on the destination's own stream: it waits on an event of
+    // the source's, where that stream's taps are its last, and records its own on return, where the next window's taps
+    // on the source's rows wait. Without one, pinned staging carries them, drained whole before the destination reads
+    // them; no feature row is ever host-synchronised on the link path. The staging is shared, so one session crosses.
+    bool carry_feature_slots(Session& s, int T, int src_card, int dst_card) {
+        if (!split_ || !drafter_) return true;
+        const size_t n = (size_t) g_.n_embd;
+        const size_t ff = (size_t) drafter_->feature_floats();
+        bool any = false;
+        for (size_t sl = 0; sl < feat_layers_.size(); ++sl)
+            if (feat_layers_[sl] >= 0 && m_.card_of(feat_layers_[sl]) == src_card) { any = true; break; }
+        if (!any) return true;
+        const int src_dev = cs_[(size_t) src_card].dev, dst_dev = cs_[(size_t) dst_card].dev;
+        const cudaStream_t src_st = stream_on(src_card), dst_st = stream_on(dst_card);
+        if (peer_ || src_dev == dst_dev) {
+            if (cudaEventRecord(feat_xfer_ev_on(src_card), src_st) != cudaSuccess ||
+                cudaStreamWaitEvent(dst_st, feat_xfer_ev_on(src_card), 0) != cudaSuccess)
+                return fail("cannot order the feature rows across the cut");
+            core::OnDevice here(dst_dev);
+            for (size_t sl = 0; sl < feat_layers_.size(); ++sl) {
+                if (feat_layers_[sl] < 0 || m_.card_of(feat_layers_[sl]) != src_card) continue;
+                for (int r = 0; r < T; ++r) {
+                    const float* src = s.dfeat_on(src_card) + (size_t) r * ff + sl * n;
+                    float* dst = s.dfeat_on(dst_card) + (size_t) r * ff + sl * n;
+                    const cudaError_t ce =
+                        peer_ ? cudaMemcpyPeerAsync(dst, dst_dev, src, src_dev, n * sizeof(float), dst_st)
+                              : cudaMemcpyAsync(dst, src, n * sizeof(float), cudaMemcpyDeviceToDevice, dst_st);
+                    if (ce != cudaSuccess) return fail("the feature rows' copy across the cut failed");
+                }
+            }
+            if (cudaEventRecord(feat_xfer_ev_on(dst_card), dst_st) != cudaSuccess)
+                return fail("cannot order the feature rows across the cut");
+            return true;
+        }
+        {
+            core::OnDevice here(src_dev);
+            for (size_t sl = 0; sl < feat_layers_.size(); ++sl) {
+                if (feat_layers_[sl] < 0 || m_.card_of(feat_layers_[sl]) != src_card) continue;
+                for (int r = 0; r < T; ++r)
+                    if (cudaMemcpyAsync(h_feat_ + ((size_t) sl * kMaxWindow + r) * n, s.dfeat_on(src_card) + (size_t) r * ff + sl * n,
+                                        n * sizeof(float), cudaMemcpyDeviceToHost, src_st) != cudaSuccess)
+                        return fail("cannot read the feature rows across the cut");
+            }
+            if (cudaStreamSynchronize(src_st) != cudaSuccess)
+                return fail("cannot read the feature rows across the cut");
+        }
+        {
+            core::OnDevice here(dst_dev);
+            for (size_t sl = 0; sl < feat_layers_.size(); ++sl) {
+                if (feat_layers_[sl] < 0 || m_.card_of(feat_layers_[sl]) != src_card) continue;
+                for (int r = 0; r < T; ++r)
+                    if (cudaMemcpyAsync(s.dfeat_on(dst_card) + (size_t) r * ff + sl * n,
+                                        h_feat_ + ((size_t) sl * kMaxWindow + r) * n, n * sizeof(float),
+                                        cudaMemcpyHostToDevice, dst_st) != cudaSuccess)
+                        return fail("cannot write the feature rows across the cut");
+            }
+            if (cudaStreamSynchronize(dst_st) != cudaSuccess)
+                return fail("cannot write the feature rows across the cut");
+        }
+        return true;
+    }
+
     DsModel& m_;
     const Geometry& g_;
     std::vector<cudaGraphExec_t> head_g_, tail_g_;
@@ -1461,9 +2219,23 @@ private:
     cudaEvent_t mix_ev_[4] = {};      // its fork and join points: attention sublayer, FFN sublayer
     cudaStream_t row_st_ = nullptr;   // the routed experts' rows, a branch beside the router
     cudaEvent_t row_ev_[2] = {};      // its fork and join
-    std::unique_ptr<LayerOps> ops_;
+    LayerOps* ops_ = nullptr;         // the layer state of the card that is current
+    std::unique_ptr<LayerOps> op_[2]; // one per card, bound to its device and tier
+    int nc_ = 1;                      // the cards the run divides its layers over
+    int card_ = 0;                    // the card the members stand for (always 0 without a split)
+    int xcut_ = 0;                    // the first layer the head card runs
+    int head_ = 0;                    // the card that runs the last layer, the head and the draws
+    bool split_ = false;
+    bool peer_ = false;               // the cards can copy to each other's memory directly
+    bool split_pipe_overlap_ = false; // another microbatch's stage 1 is concurrently active on card 1
+    CardState cs_[2];
+    float* h_handoff_ = nullptr;      // the pinned staging of a hand-off with no link: the rows, and the FFN's pre-mix
+    float* h_coef_ = nullptr;
+    float* h_feat_ = nullptr;         // the feature rows a stage waits for, per slot and row
     std::unique_ptr<Prefill> prefill_;
     bool short_prompt_ = false;   // prefill_ is a short read's and stays between reads
+    bool in_prompt_ = false;      // a multi-chunk prompt is in flight (more chunks follow)
+    int reopen_plan_ = 0;         // a read closed between its chunks for the windows: the tokens its path was planned for
     std::unique_ptr<VisionEncoder> vis_;
     int vis_merge_ = 3, vis_min_pixels_ = 0;
     bool vis_borrowed_ = false;
@@ -1512,8 +2284,13 @@ private:
     int64_t feat_pos0_ = 0;      // the first position of the rows in dfeat_ that await the drafter, and how many
     int feat_n_ = 0;
     bool staged_ = false;        // those rows' latents were made beside their window (DsparkDrafter::stage)
-    int feat_first_ = -1, feat_last_ = -1;   // the drafter's first and last target layer
+    int feat_last_ = -1;               // the drafter's last target layer
+    int feat_first_on_[2] = {-1, -1};        // its first target layer on each card: where that card's taps begin
+    std::vector<int> feat_layers_;   // the target layer behind each feature slot (-1: none)
+    int drafter_dev_ = -1;           // the device the shared drafter runs on
+    int drafter_card_ = 0;           // the card whose rows its stages read (the head card, or card 0 of a split)
     cudaEvent_t feat_ev_ = nullptr;          // the last target layer's rows are in dfeat_
+    cudaEvent_t feat_xfer_ev_ = nullptr;     // this card's feature rows crossed the cut (order only, never host-synced)
     int tap_rows_ = 0;           // the rows the running prompt chunk leaves in dfeat_
 };
 

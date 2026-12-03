@@ -54,6 +54,8 @@ public:
     bool take_held(int T);
     bool window_failed() const { return runtime_.drive.d.failed; }
     bool window_refused() const { return false; }
+    bool window_parts(basalt::core::WindowParts& p) const { return runtime_.window_parts(p); }
+    bool window_cold() const { return false; }
     const char* window_error() const {
         return runtime_.drive.d.failed && runtime_.drive.d.fail ? runtime_.drive.d.fail : runtime_.err.c_str();
     }
@@ -180,6 +182,7 @@ private:
     bool refill_issue(PfPart& p, std::string& e, bool assign = true);
     bool refill_wait(PfPart& p, std::string& e);
     bool refill_one(PfPart& p, std::string& e);
+    void free_own(PfPart& p);   // the memory a read beside the decoding slots holds its buffers in, given back
     bool refill(std::string& e);
     bool lend(int64_t tokens, std::string& e, int64_t chunk = 0, int64_t head = 0);
     bool can_yield(int64_t q, int64_t b0, int ys, bool beside = false);

@@ -96,6 +96,7 @@ bool Prefill::Run::Chunk::Experts::Group::stage_one(size_t j) {
 
 bool Prefill::Run::Chunk::Experts::Group::walk() {
     if (cpu_maybe) cudaEventRecord(m.cpu_gev[0], m.cs);
+    for (int i = 0; i < DQ; ++i) m.dq_of[i] = -1;   // the ring's contents are this layer's
     if (!stream_all) {
         size_t staged = 0;
         // staged this far ahead, a slot is copied into again only after the group that read it

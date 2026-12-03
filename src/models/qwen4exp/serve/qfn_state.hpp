@@ -12,6 +12,7 @@
 #include "basalt/program/community_row.hpp"
 #include "basalt/models/qwen4exp/kernels/cvec.hpp"
 #include "basalt/core/logit_bias.hpp"
+#include "basalt/core/window_parts.hpp"
 #include "basalt/program/grammar/guard.hpp"
 #include "basalt/core/device.hpp"
 #include "basalt/core/diag.hpp"
@@ -167,6 +168,7 @@ public:
     basalt::model::Result row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) override;
     basalt::model::Result copy_logits(int row, float* out) override;
     basalt::model::Result resample_row(int row, const float* bias, int32_t& token) override;
+    bool window_parts(basalt::core::WindowParts& p) const override;
     /// A new request in the slot: its drafter's length rule and draft share start over.
     void reset();
 
@@ -217,6 +219,8 @@ public:
     basalt::program::serve::LookupCounts lookup_counts() override;
     bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override;
     std::vector<CardFacts> card_facts() override;
+    void stats_peer_slots() override;
+    std::string peer_slots_sent;
     void at_exit() override;
     bool next_batch_window() override;
     basalt::model::ModelSession& slot_session(int b) override { return *slot_ss[(size_t) b]; }
@@ -228,6 +232,8 @@ public:
     int batch_check();
     bool slot0_solo() const override { return slot0_is_solo; }
     int64_t slot_context(int slot) const override { return slot_cap[(size_t) slot]; }
+    /// The running totals behind a window's time (core/window_parts.hpp), over both verifier chains.
+    bool window_parts(basalt::core::WindowParts& p) const;
 
 private:
     friend class QfnRequest;
@@ -259,12 +265,21 @@ private:
         int32_t first_now = -1;        // where its buffers are laid out now
         int64_t lent_chunk = 0;
         std::vector<std::pair<int32_t, int32_t>> lent;
+        // A read beside the decoding slots lays its buffers in memory of its own when the card has room for them:
+        // then no cache slot is lent, no table entry changes, and every window computes the experts where they lie.
+        void* own = nullptr;             // the buffers of a read beside decoding slots, null when the card had no room
+        uint64_t own_bytes = 0;          // the bytes `own` holds
+        bool own_now = false;            // the prompt path's layout sits in `own` now
     };
     std::vector<PfPart> pf_parts{};
     // A prompt read beside decoding slots lends at most this many cache slots, so their experts stay in the
     // cache, and its streamed ring is this deep (the loan shrinks with it); otherwise the ring is full depth.
     static constexpr int64_t kLendCapDecoding = 1216;
     static constexpr int kRingDecoding = 64;
+    // The free VRAM a read beside the decoding slots leaves above the reserve when it takes memory of its own: the
+    // cells the slots back while it runs (beside a read the elastic KV grows only out of free memory) and whatever
+    // else allocates meanwhile.
+    static constexpr uint64_t kOwnHeadroom = 1ull << 30;
     // A read of at most this many tokens runs alone even while slots decode: they wait for it (a few seconds at
     // most) and it lends and reads as on an idle engine.  A longer read goes beside them, within the limits above,
     // and so does the rest of one that gave way to a shorter request (in its chunk).
@@ -502,5 +517,7 @@ private:
     int capture_windows();
     int init_batch();
 };
+
+inline bool QfnSlotSession::window_parts(basalt::core::WindowParts& p) const { return rt_.window_parts(p); }
 
 }  // namespace basalt::models::qwen4exp::serve

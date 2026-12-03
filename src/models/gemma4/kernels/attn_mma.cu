@@ -204,7 +204,7 @@ __global__ void __launch_bounds__(Cfg<HD, RG, NS>::kThreads, 1) attn_mma_kernel(
             const int key = tile * kKeys + j;
             const bool ok = key >= kmin && key <= kmax;
             const void* base = which == 0 && !one ? cache.v : cache.k;
-            const uint8_t* src = static_cast<const uint8_t*>(base) + (((ok ? (int64_t) (key % (int) cache.cap) : 0) * sh.n_kv + h) * HD) * eb + 16 * c;
+            const uint8_t* src = static_cast<const uint8_t*>(base) + kv_elem(which == 0 && !one ? cache.vcs : cache.cs, ok ? (int64_t) (key % (int) cache.cap) : 0, sh.n_kv, h, HD, eb) * eb + 16 * c;
             cp16(raw + buf * raw_stage + which * per_mat * 16 + j * raw_row + 16 * c, src, ok);
         }
     };
@@ -216,7 +216,7 @@ __global__ void __launch_bounds__(Cfg<HD, RG, NS>::kThreads, 1) attn_mma_kernel(
             const int key = tile * kKeys + j;
             const bool ok = key >= kmin && key <= kmax;
             const __half* src = static_cast<const __half*>(isv ? cache.v : cache.k) +
-                                ((ok ? (int64_t) (key % (int) cache.cap) : 0) * sh.n_kv + h) * HD + 8 * c;
+                                kv_elem(isv ? cache.vcs : cache.cs, ok ? (int64_t) (key % (int) cache.cap) : 0, sh.n_kv, h, HD, 2) + 8 * c;
             cp16(kt + (isv ? kKeys * C::kLd : 0) + j * C::kLd + 8 * c, src, ok);
         }
     };

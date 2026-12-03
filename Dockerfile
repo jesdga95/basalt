@@ -33,7 +33,7 @@ FROM nvidia/cuda:${CUDA_TAG}-devel-ubuntu24.04 AS builder
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        ca-certificates cmake python3 python3-venv \
+        ca-certificates cmake git python3 python3-venv \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /opt/basalt

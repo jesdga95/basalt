@@ -4,6 +4,8 @@ Releases, newest first. Versions are 0.x: a minor release adds a model or anothe
 
 | Release | Date | Summary |
 | --- | --- | --- |
+| [0.6.2](0.6.2.md) | 2026-12-02 | 0.6.1 with one fix: DeepSeek-V4.1-Flash no longer answers text that was never sent (Engram rows overwritten before their layer read them). |
+| [0.6.1](0.6.1.md) | 2026-12-01 | Qwen3.6-35B-A3B and GLM-5.3-Flash join; `--gpu-mode split` on DeepSeek-V4.1-Flash, ERNIE-5.5-Flash and Hy4-flash, three or more cards on Qwen3.8-27B; Inkling 2 Mini decodes faster and loads a small card's context again; raw text completions. |
 | [0.6.0](0.6.0.md) | 2026-11-28 | Gemma 4 (26B A4B, 31B, 12B) and ERNIE-5.5-Flash join; Inkling 2 Mini serves 64 requests at once on one card; Arm64 and the DGX Spark; the quality suite; breaking: `-DBASALT_MODELS` is required and `--slot-full-context` is gone. |
 | [0.5.7](0.5.7.md) | 2026-11-23 | Breaking: `gpu`, `gpu-mode` and `gpu-share` replace every model's own multi-GPU logic (`gpu: auto` is gone, a list of cards needs a mode); peer and split on the 27B and Inkling 2 Mini, one shared layer and a conformance check for every model. |
 | [0.5.6](0.5.6.md) | 2026-11-23 | Inkling 2 Mini on a small card or two cards (experts on the CPU, layer split) with prompts 21 to 25% faster and a second pack (MX8); parallel slots decode together on every model; Hy4-flash stray tokens fixed; `--seed` in the CLI. |

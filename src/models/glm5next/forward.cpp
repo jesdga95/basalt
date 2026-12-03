@@ -36,6 +36,8 @@
 #include "models/glm5next/kernels/kpool.hpp"
 #include "models/glm5next/kernels/mla_sparse.hpp"
 #include "models/glm5next/model.hpp"
+#include "models/glm5next/prefill_plan.hpp"
+#include "models/glm5next/prompt_moe.hpp"
 #include "models/glm5next/session.hpp"
 
 #include <cuda_runtime.h>
@@ -64,6 +66,12 @@ bool ck(cudaError_t e, const char* what, std::string& err) {
 
 }  // namespace
 
+/// One KDA layer's saved state and conv window, as kda_first_ keeps them.
+size_t kda_first_floats(const Geometry& g) {
+    const size_t D = (size_t) g.n_head * g.kda_head_dim;
+    return D * g.kda_head_dim + 3 * (size_t) (g.conv > 0 ? g.conv - 1 : 0) * D;
+}
+
 /// The per-window scratch, sized for a window of at most `cap` tokens. Every pointer is a device block.
 struct GlmForward::Scratch {
     float *streams[2] = {};      // the mHC streams [T][4][E], alternating between the two hc_posts' target
@@ -84,7 +92,8 @@ struct GlmForward::Scratch {
     float *front = nullptr;      // [5][D]: the recurrence's inputs for one token - qn, kn, vout, g, beta
     float *kda_o = nullptr;      // [T][D] the recurrence's read
     float *kda_n = nullptr;      // [T][D] after the gated norm
-    float *conv_win = nullptr;   // [conv-1][3D] the conv window while the window runs
+    float *kda_ext = nullptr;    // [conv-1 + R][3D] a run of R tokens' conv window and q|k|v rows (R = kKdaRows at most)
+    float *kda_fr = nullptr;     // [R][4D + 2 n_head] those tokens' fronts
 
     float *q_lat = nullptr;      // [T][q_lora]
     float *q_norm = nullptr;     // ... after its norm: the query's and the indexer's source
@@ -210,6 +219,8 @@ GlmForward::GlmForward(GlmSession& session, std::string& err)
             !ck(cudaMemset(dq8_, 0, qbytes), "quantized projection activations", err)) {
             if (dq8_) cudaFree(dq8_);
             dq8_ = nullptr;
+        } else {
+            held_bytes_ += qbytes;
         }
     }
     // A window wider than those eight columns multiplies a packed weight through the engine's prefill MMQ path: the
@@ -236,11 +247,21 @@ GlmForward::GlmForward(GlmSession& session, std::string& err)
             !ck(cudaMalloc(reinterpret_cast<void**>(&plan_dev_[0]), sizeof(ExpertPlan)), "expert plan", err) ||
             !ck(cudaMalloc(reinterpret_cast<void**>(&plan_dev_[1]), sizeof(ExpertPlan)), "expert plan 2", err))
             return;
+        held_bytes_ += kernels::native_q8_1_bytes(E, kExpertRows) +
+                       kernels::native_expert_scratch_bytes(kMaxSumRows, geo_.n_ff_exp) +
+                       (uint64_t) kMaxSumRows * E * sizeof(float) + 2 * sizeof(ExpertPlan);
         // The word the sums of blocks whose rows the CPU pool or a second card fill queue behind. The card spins on
         // it in host memory, mapped like the rows those writers land.
         if (!ck(cudaHostAlloc(&h_join_, 64, cudaHostAllocMapped | cudaHostAllocPortable), "join word", err) ||
             !ck(cudaHostGetDevicePointer(&d_join_, h_join_, 0), "join word mapping", err))
             return;
+        // A prompt chunk's experts batched per expert, when the MMQ products cover every layer's formats; otherwise a
+        // chunk runs through the blocks a decode window does.
+        if (prompt_moe_usable(model_.pack())) {
+            prompt_ = new PromptMoe(model_, session_.stream());
+            if (!prompt_->init(err)) return;
+            held_bytes_ += prompt_moe_fixed_bytes(model_.pack());
+        }
     }
     // Pack the KDA conv taps once. They arrive as three [conv,1,D] tensors (D contiguous) and kda_front wants
     // [3][conv][D] (D contiguous), so each tap stream is transposed. The projections themselves are not packed:
@@ -250,6 +271,7 @@ GlmForward::GlmForward(GlmSession& session, std::string& err)
     if (n_kda == 0) { ok_ = true; return; }
     if (!ck(cudaMalloc(reinterpret_cast<void**>(&conv_pack_),
                        (size_t) n_kda * 3 * geo_.conv * D * sizeof(float)), "packed KDA conv", err)) return;
+    held_bytes_ += (uint64_t) n_kda * 3 * geo_.conv * D * sizeof(float);
     std::vector<float> host, trans;
     int kl = 0;
     // err doubles as the stop flag: the first failure ends the pass, and the pack is rejected as a whole rather than
@@ -312,8 +334,15 @@ GlmForward::GlmForward(GlmSession& session, std::string& err)
                           "not run",
                           model_.has_draft_experts() ? "have no tier" : "have no grouped kernel for the card");
     }
+    if (ok_ && model_.wide_windows_asked()) {
+        const uint64_t b = (uint64_t) n_kda * kda_first_floats(geo_) * sizeof(float);
+        if (ck(cudaMalloc(reinterpret_cast<void**>(&kda_first_), b), "drafted window's KDA state", err))
+            held_bytes_ += b;
+    }
     ok_ = ok_ && err.empty();
     if (!ok_) {
+        cudaFree(kda_first_);
+        kda_first_ = nullptr;
         cudaFree(conv_pack_);
         conv_pack_ = nullptr;
         cudaFree(mtp_prev_h_);
@@ -337,10 +366,12 @@ GlmForward::~GlmForward() {
     if (conv_pack_) cudaFree(conv_pack_);
     if (x_q8_) cudaFree(x_q8_);
     if (dq8_) cudaFree(dq8_);
+    if (hq8_) cudaFree(hq8_);
     if (mmq_xq_) cudaFree(mmq_xq_);
     if (mmq_ids_) cudaFree(mmq_ids_);
     if (mmq_bounds_) cudaFree(mmq_bounds_);
     if (row_rows_) cudaFree(row_rows_);
+    if (kda_first_) cudaFree(kda_first_);
     if (mtp_prev_h_) cudaFree(mtp_prev_h_);
     if (mtp_prev_ids_) cudaFree(mtp_prev_ids_);
     if (mtp_logits_) cudaFree(mtp_logits_);
@@ -352,6 +383,9 @@ GlmForward::~GlmForward() {
     for (void* p : plan_dev_)
         if (p) cudaFree(p);
     if (h_join_) cudaFreeHost(h_join_);
+    delete prompt_;
+    if (h_ids_) cudaFreeHost(h_ids_);
+    if (h_x_) cudaFreeHost(h_x_);
     delete s_;
 }
 
@@ -360,8 +394,34 @@ void GlmForward::free_scratch() {
     scratch_blocks_.clear();
     scratch_units_ = 0;
     cap_ = 0;
+    pool_table_n_ = -1;   // the cell tables lived in the blocks just freed
+    tail_pos_ = -1;
+    tail_T_ = -1;
+    if (prompt_) prompt_->forget();
     delete s_;
     s_ = nullptr;
+}
+
+bool GlmForward::pin_rows(int T, std::string& err) {
+    if (T <= pin_cap_) return true;
+    if (h_ids_) cudaFreeHost(h_ids_);
+    if (h_x_) cudaFreeHost(h_x_);
+    h_ids_ = nullptr;
+    h_x_ = nullptr;
+    pin_cap_ = 0;
+    if (!ck(cudaHostAlloc(reinterpret_cast<void**>(&h_ids_), (size_t) T * geo_.n_used * sizeof(int32_t),
+                          cudaHostAllocDefault), "pinned expert ids", err) ||
+        !ck(cudaHostAlloc(reinterpret_cast<void**>(&h_x_), (size_t) T * geo_.n_embd * sizeof(float),
+                          cudaHostAllocDefault), "pinned expert activations", err))
+        return false;
+    pin_cap_ = T;
+    return true;
+}
+
+void GlmForward::release_wide_window() {
+    if (cap_ <= kExpertRows) return;
+    cudaStreamSynchronize(session_.stream());
+    free_scratch();
 }
 
 /// (Re)allocate the window scratch. Every block is one cudaMalloc in scratch_blocks_, so a resize frees the old set
@@ -413,7 +473,6 @@ bool GlmForward::grow(int max_tokens, std::string& err) {
     good &= alloc(&s->front, (size_t) D * 4 + nH, "KDA recurrence inputs");
     good &= alloc(&s->kda_o, TD, "KDA read");
     good &= alloc(&s->kda_n, TD, "KDA normed read");
-    good &= alloc(&s->conv_win, (size_t) (geo_.conv - 1) * 3 * D, "KDA conv window");
     good &= alloc(&s->q_lat, (size_t) T * geo_.q_lora, "MLA query latent");
     good &= alloc(&s->q_norm, (size_t) T * geo_.q_lora, "MLA normed query latent");
     good &= alloc(&s->lat_norm, (size_t) T * KV, "MLA normed latent");
@@ -429,9 +488,14 @@ bool GlmForward::grow(int max_tokens, std::string& err) {
     head_wide_ = std::max(KV, geo_.v_dim);
     good &= alloc(&s->head_out, (size_t) T * head_wide_, "MLA per-head product rows");
     good &= alloc(&s->tmp, (size_t) T * wider, "scratch rows");
+    if (T > 1) {
+        const size_t R = (size_t) std::min(T, prefillp::kKdaRows);
+        good &= alloc(&s->kda_ext, ((size_t) geo_.conv - 1 + R) * 3 * D, "KDA conv rows");
+        good &= alloc(&s->kda_fr, R * (4 * (size_t) D + 2 * (size_t) nH), "KDA fronts");
+    }
     good &= alloc(&s->stage_k, ((size_t) T / KP + 2) * KP * IDD, "pool staging");
     good &= alloc(&s->stage_g, ((size_t) T / KP + 2) * KP * IDD, "pool staging");
-    good &= alloc(&s->mla_ws, mla_sparse_workspace_floats(T, nH, n_sel_max), "MLA workspace");
+    good &= alloc(&s->mla_ws, mla_sparse_workspace_floats(std::min(T, prefillp::kMlaRows), nH, n_sel_max), "MLA workspace");
     good &= alloc(&s->attn_out, TE, "attention output");
     good &= alloc(&s->ffn_out, TE, "FFN output");
     if (drafts_) {
@@ -468,6 +532,9 @@ bool GlmForward::grow(int max_tokens, std::string& err) {
     good &= alloc_i(&s->cache_len, (size_t) T, "cache lengths");
     good &= alloc_i(&s->pool_idxs, (size_t) KP * n_pool_max, "pool members");
     good &= alloc_i(&s->tail_idxs, (size_t) std::max(1, KP - 1) * T, "tail cells");
+    // a prompt chunk's routed experts, batched per expert: a decode window never takes that path
+    if (good && prompt_ && T > kExpertRows)
+        good = prompt_->size(T, [&](void** p, uint64_t units) { return alloc(reinterpret_cast<float**>(p), units, "prompt experts"); });
     if (!good) { free_scratch(); return false; }
 
     // The head takes the unweighted mean of the four streams: the pack carries no head mix of its own because there is
@@ -482,7 +549,8 @@ bool GlmForward::grow(int max_tokens, std::string& err) {
     return true;
 }
 
-bool GlmForward::proj(const DevTensor* w, const float* x, float* y, int T, int N, int K, std::string& err) {
+bool GlmForward::proj(const DevTensor* w, const float* x, float* y, int T, int N, int K, std::string& err,
+                      bool q8_ready) {
     if (!w || !w->ptr) {
         err = "glm5next forward: the pack is missing a projection the geometry describes";
         return false;
@@ -498,11 +566,12 @@ bool GlmForward::proj(const DevTensor* w, const float* x, float* y, int T, int N
               std::to_string(N) + " rows over " + std::to_string(K) + " inputs";
         return false;
     }
-    return proj_at(w, x, y, T, N, K, err);
+    return proj_at(w, x, y, T, N, K, err, q8_ready);
 }
 
 /// The product itself, past any shape check, from a tensor the pass assembled rather than read from the pack.
-bool GlmForward::proj_at(const DevTensor* w, const float* x, float* y, int T, int N, int K, std::string& err) {
+bool GlmForward::proj_at(const DevTensor* w, const float* x, float* y, int T, int N, int K, std::string& err,
+                         bool q8_ready) {
     if (w->type == 0) return proj_rows((const float*) w->ptr, w->name.c_str(), x, y, T, N, K, err);
     // A packed weight: the mmvq kernels want this window's activations as one q8_1 row per token. The constructor
     // checked the type and that the pack's bytes are exactly what the kernel wants for [N][K], so the only thing left
@@ -524,8 +593,18 @@ bool GlmForward::proj_at(const DevTensor* w, const float* x, float* y, int T, in
         }
         return proj_mmq(*w, x, y, T, N, K, err);
     }
-    kernels::native_quantize_q8_1(x, dq8_, K, T, session_.stream());
+    if (!q8_ready) kernels::native_quantize_q8_1(x, dq8_, K, T, session_.stream());
     kernels::native_mmvq((int) w->type, w->ptr, dq8_, y, K, N, T, session_.stream());
+    return true;
+}
+
+/// One quantization for the projections of one input: native_mmvq's q8_1 block, which `proj` reads when its caller
+/// says the activation is already there.
+bool GlmForward::quantize_act(const float* x, int T, int K, std::string& err) {
+    (void) err;
+    // A pack whose dense weights are all fp32 never allocated the block: its projections read the activation as floats,
+    // so there is nothing to quantize and every caller's product takes the float path.
+    if (dq8_) kernels::native_quantize_q8_1(x, dq8_, K, T, session_.stream());
     return true;
 }
 
@@ -574,6 +653,22 @@ bool GlmForward::proj_heads(const DevTensor* w, const float* x, float* y, int T,
     head.bytes = head_bytes;
     head.shape = {(uint64_t) K, (uint64_t) N};
     const uint8_t* wsrc = (const uint8_t*) w->ptr;
+    // A Q8_0 per-head weight goes out as one launch: head h's rows of this tensor times its own activation row, which
+    // is the per-head loop below's arithmetic block for block (native_q8_0_mmvq_heads).
+    if (T == 1 && w->type == kQ8_0 && H <= 65535 &&
+        head_bytes == kernels::native_mmvq_weight_bytes(kQ8_0, K, N)) {
+        const size_t need = kernels::native_q8_1_bytes(K, H);
+        if (need > hq8_bytes_) {
+            cudaFree(hq8_);
+            hq8_ = nullptr;
+            hq8_bytes_ = 0;
+            if (!ck(cudaMalloc(&hq8_, need), "per-head activations", err)) return false;
+            hq8_bytes_ = need;
+        }
+        kernels::native_quantize_q8_1(x, hq8_, K, H, session_.stream());
+        kernels::native_q8_0_mmvq_heads(w->ptr, hq8_, y, K, N, H, session_.stream());
+        return true;
+    }
     if (T == 1) {
         for (int h = 0; h < H; ++h) {
             head.ptr = (void*) (wsrc + (size_t) h * head_bytes);
@@ -846,25 +941,11 @@ bool GlmForward::embed(const int32_t* tokens, int T, float* out, std::string& er
 
 bool GlmForward::layernorm_rows(const float* x, const float* w, const float* b, float* y, int T, int n, float eps,
                                 std::string& err) {
-    // Everything here is on the host, so the two norm vectors come over first: they live on the device like every
-    // other weight, and reading them where the arithmetic runs is what this function exists to avoid.
-    std::vector<float> h((size_t) T * n), o((size_t) T * n), ww((size_t) n), bb((size_t) n);
-    if (!ck(cudaMemcpy(ww.data(), w, ww.size() * sizeof(float), cudaMemcpyDeviceToHost), "indexer key norm", err) ||
-        !ck(cudaMemcpy(bb.data(), b, bb.size() * sizeof(float), cudaMemcpyDeviceToHost), "indexer key norm", err) ||
-        !ck(cudaMemcpy(h.data(), x, h.size() * sizeof(float), cudaMemcpyDeviceToHost), "indexer key", err))
-        return false;
-    for (int t = 0; t < T; ++t) {
-        const float* r = h.data() + (size_t) t * n;
-        float* d = o.data() + (size_t) t * n;
-        double mean = 0, var = 0;
-        for (int i = 0; i < n; ++i) mean += r[i];
-        mean /= n;
-        for (int i = 0; i < n; ++i) { const double dv = r[i] - mean; var += dv * dv; }
-        var /= n;
-        const double inv = 1.0 / std::sqrt(var + eps);
-        for (int i = 0; i < n; ++i) d[i] = (float) ((r[i] - mean) * inv * ww[i] + bb[i]);
-    }
-    return ck(cudaMemcpy(y, o.data(), o.size() * sizeof(float), cudaMemcpyHostToDevice), "indexer key", err);
+    // One launch, the host loop's arithmetic term for term: one thread a row, double mean and variance in index order,
+    // one rounding to fp32 (row_norm_parity compares the bits at this width). It used to be three stream drains a layer
+    // and a host loop between them.
+    kernels::layernorm_affine_rows(x, w, b, T, n, eps, y, session_.stream());
+    return ck(cudaGetLastError(), "indexer key norm", err);
 }
 
 /// The KDA (linear-attention) attention of one layer over a window. The recurrence is one token at a time, so the conv
@@ -885,38 +966,77 @@ bool GlmForward::kda_attention(int layer, int kda_layer, float* normed, int T, s
     // One [T][D] slab per stream: the release pack keeps these three projections Q5_K, so each is its own product,
     // and kda_front walks the slabs by the window's token count rather than a contiguous q|k|v row.
     const size_t TD = (size_t) T * D;
-    if (!proj(model_.tensor(layer, "attn_q.weight"), normed, s->qkv, T, D, E, err) ||
-        !proj(model_.tensor(layer, "attn_k.weight"), normed, s->qkv + TD, T, D, E, err) ||
-        !proj(model_.tensor(layer, "attn_v.weight"), normed, s->qkv + 2 * TD, T, D, E, err)) return false;
-    if (!proj(model_.tensor(layer, "ssm_f_a.weight"), normed, s->a_mid, T, HD, E, err)) return false;
+    // Six projections read this one activation, so it is quantized once for all of them - and all six of them run
+    // before any product over a_mid or z_mid, because those quantize their own input into the same block: run one of
+    // them in between and the next reader of `normed` silently takes the other activation's blocks. That is what
+    // ssm_g_a and ssm_beta did before this ordering.
+    const bool q8 = T <= kMmvqCols;
+    if (q8 && !quantize_act(normed, T, E, err)) return false;
+    if (!proj(model_.tensor(layer, "attn_q.weight"), normed, s->qkv, T, D, E, err, q8) ||
+        !proj(model_.tensor(layer, "attn_k.weight"), normed, s->qkv + TD, T, D, E, err, q8) ||
+        !proj(model_.tensor(layer, "attn_v.weight"), normed, s->qkv + 2 * TD, T, D, E, err, q8)) return false;
+
+    if (!proj(model_.tensor(layer, "ssm_f_a.weight"), normed, s->a_mid, T, HD, E, err, q8)) return false;
+    if (!proj(model_.tensor(layer, "ssm_g_a.weight"), normed, s->z_mid, T, HD, E, err, q8)) return false;
+    if (!proj(model_.tensor(layer, "ssm_beta.weight"), normed, s->b_raw, T, nH, E, err, q8)) return false;
     if (!proj(model_.tensor(layer, "ssm_f_b.weight"), s->a_mid, s->a, T, D, HD, err)) return false;
-    if (!proj(model_.tensor(layer, "ssm_g_a.weight"), normed, s->z_mid, T, HD, E, err)) return false;
     if (!proj(model_.tensor(layer, "ssm_g_b.weight"), s->z_mid, s->z, T, D, HD, err)) return false;
-    if (!proj(model_.tensor(layer, "ssm_beta.weight"), normed, s->b_raw, T, nH, E, err)) return false;
 
     float* state = session_.caches().kda_state(0, kda_layer);
+    // The cache's conv window is the window the front reads: it shifts and takes each arriving row in place.
     float* hist = session_.caches().kda_conv(0, kda_layer);
     const float* convp = conv_pack_ + (size_t) kda_layer * 3 * CONV * D;
     const size_t win = (size_t) (CONV - 1) * 3 * D;
-    if (!ck(cudaMemcpyAsync(s->conv_win, hist, win * sizeof(float), cudaMemcpyDeviceToDevice, session_.stream()),
-            "conv window", err)) return false;
+    // A drafted window saves where its first row leaves the layer, for the engine keeping only that row.
+    float* first = kda_first_ && T > 1 && T <= kExpertRows ? kda_first_ + (size_t) kda_layer * kda_first_floats(geo_)
+                                                           : nullptr;
 
-    for (int t = 0; t < T; ++t) {
-        kda_front(s->qkv + (size_t) t * D, TD, s->conv_win, convp, s->a + (size_t) t * D, dt, ssm_a,
+    // A window of several tokens: kKdaRows at a time, their conv windows gathered once, their fronts in one launch and
+    // the recurrence in one more, each token's the same bits as its own launches.
+    for (int r0 = 0; T > 1 && r0 < T; r0 += prefillp::kKdaRows) {
+        const int R = std::min(prefillp::kKdaRows, T - r0);
+        if (!ck(cudaMemcpyAsync(s->kda_ext, hist, win * sizeof(float), cudaMemcpyDeviceToDevice, session_.stream()),
+                "conv window", err) ||
+            !ck(cudaMemcpy2DAsync(s->kda_ext + win, 3 * D * sizeof(float), s->qkv + (size_t) r0 * D, D * sizeof(float),
+                                  D * sizeof(float), R, cudaMemcpyDeviceToDevice, session_.stream()), "conv rows", err) ||
+            !ck(cudaMemcpy2DAsync(s->kda_ext + win + D, 3 * D * sizeof(float), s->qkv + TD + (size_t) r0 * D,
+                                  D * sizeof(float), D * sizeof(float), R, cudaMemcpyDeviceToDevice, session_.stream()),
+                "conv rows", err) ||
+            !ck(cudaMemcpy2DAsync(s->kda_ext + win + 2 * D, 3 * D * sizeof(float), s->qkv + 2 * TD + (size_t) r0 * D,
+                                  D * sizeof(float), D * sizeof(float), R, cudaMemcpyDeviceToDevice, session_.stream()),
+                "conv rows", err))
+            return false;
+        kda_front_rows(s->kda_ext, convp, s->a + (size_t) r0 * D, dt, ssm_a, s->b_raw + (size_t) r0 * nH, s->kda_fr, R, nH,
+                       HD, session_.stream());
+        float* first_state = r0 == 0 ? first : nullptr;
+        if (first_state && CONV > 1 &&
+            !ck(cudaMemcpyAsync(first_state + (size_t) D * HD, s->kda_ext + (size_t) 3 * D, win * sizeof(float),
+                                cudaMemcpyDeviceToDevice, session_.stream()), "first row's conv window", err))
+            return false;
+        if (!kda_scan(state, s->kda_fr, s->kda_o + (size_t) r0 * D, R, nH, HD, HD, session_.stream(), first_state)) {
+            err = "glm5next forward: the KDA scan has no kernel for this head width";
+            return false;
+        }
+        if (!ck(cudaMemcpyAsync(hist, s->kda_ext + (size_t) R * 3 * D, win * sizeof(float), cudaMemcpyDeviceToDevice,
+                                session_.stream()), "conv window", err))
+            return false;
+    }
+    for (int t = 0; T == 1 && t < T; ++t) {
+        kda_front(s->qkv + (size_t) t * D, TD, hist, convp, s->a + (size_t) t * D, dt, ssm_a,
                   s->b_raw + (size_t) t * nH, qn, kn, vout, gdec, beta, nH, HD, session_.stream());
         kda_step(state, qn, kn, vout, gdec, beta, s->kda_o + (size_t) t * D, nH, HD, HD, session_.stream());
-        if (CONV > 1 &&
-            !ck(cudaMemcpyAsync(s->conv_win, s->conv_win + 3 * D, (size_t) (CONV - 2) * 3 * D * sizeof(float),
-                                cudaMemcpyDeviceToDevice, session_.stream()), "conv shift", err)) return false;
+        // The window moves on a row: one copy per row, oldest first, so no copy reads bytes another writes (a single
+        // copy of the overlapping rows is undefined and moved them in an order that changed from run to run).
+        for (int r = 0; r + 2 < CONV; ++r)
+            if (!ck(cudaMemcpyAsync(hist + (size_t) r * 3 * D, hist + (size_t) (r + 1) * 3 * D,
+                                    (size_t) 3 * D * sizeof(float), cudaMemcpyDeviceToDevice, session_.stream()),
+                    "conv shift", err)) return false;
         // The arriving position enters the window as one contiguous q|k|v row, gathered from the three slabs.
-        float* row = s->conv_win + win - (size_t) 3 * D;
-        for (int strm = 0; strm < 3; ++strm)
-            if (!ck(cudaMemcpyAsync(row + (size_t) strm * D, s->qkv + (size_t) strm * TD + (size_t) t * D,
-                                    (size_t) D * sizeof(float), cudaMemcpyDeviceToDevice, session_.stream()),
-                    "conv append", err)) return false;
+        float* row = hist + win - (size_t) 3 * D;
+        if (!ck(cudaMemcpy2DAsync(row, (size_t) D * sizeof(float), s->qkv + (size_t) t * D, TD * sizeof(float),
+                                  (size_t) D * sizeof(float), 3, cudaMemcpyDeviceToDevice, session_.stream()),
+                "conv append", err)) return false;
     }
-    if (!ck(cudaMemcpyAsync(hist, s->conv_win, win * sizeof(float), cudaMemcpyDeviceToDevice, session_.stream()),
-            "conv window", err)) return false;
     // the gated norm: z is the raw out gate (ssm_g_b's output), the weights are per head channel
     kda_norm(s->kda_o, s->z, wnorm, s->kda_n, T * nH, HD, geo_.rms_eps, session_.stream());
     return proj(model_.tensor(layer, "attn_output.weight"), s->kda_n, s->attn_out, T, E, D, err);
@@ -940,38 +1060,12 @@ bool GlmForward::dsa_cells(int layer, int idx_layer, int T, int64_t pos, int& n_
     float* pend = session_.caches().idx_pending(0, idx_layer);
     float* pooled = session_.caches().idx_pooled(0, idx_layer);
     const int pend_slots = KP - 1;
-    const size_t pend_rows = (size_t) kIndexerPendingRows / 2;   // the keys, then the gates
-    int n_new = 0;
-    for (int t = 0; t < T; ++t) {
-        const int64_t gi = pos + t;
-        // The kpool-th token of a pool is the one completing it, and it is not part of the pending window: its row is
-        // read from this window's own output when the pool is staged. Storing it would need a kpool-th slot, which the
-        // cache does not have, and would land in the gates' rows and past the block.
-        if ((gi + 1) % KP != 0) {
-            const int slot = (int) (gi % KP);   // 0..kpool-2, in order, because only the completing token is skipped
-            if (!ck(cudaMemcpyAsync(pend + (size_t) slot * IDD, s->ik + (size_t) t * IDD, (size_t) IDD * sizeof(float),
-                                    cudaMemcpyDeviceToDevice, session_.stream()), "indexer pending key", err))
-                return false;
-            if (!ck(cudaMemcpyAsync(pend + (pend_rows + slot) * IDD, s->ig + (size_t) t * IDD,
-                                    (size_t) IDD * sizeof(float), cudaMemcpyDeviceToDevice, session_.stream()),
-                    "indexer pending gate", err)) return false;
-            continue;
-        }
-        // the pool is complete: gather it (the pending window in order, then this token) and compress it into the cache
-        float* dk = s->stage_k + (size_t) n_new * KP * IDD;
-        float* dg = s->stage_g + (size_t) n_new * KP * IDD;
-        const size_t run = (size_t) pend_slots * IDD * sizeof(float);
-        const size_t one = (size_t) IDD * sizeof(float);
-        if (pend_slots > 0 &&
-            (!ck(cudaMemcpyAsync(dk, pend, run, cudaMemcpyDeviceToDevice, session_.stream()), "pool staging key", err) ||
-             !ck(cudaMemcpyAsync(dg, pend + pend_rows * IDD, run, cudaMemcpyDeviceToDevice, session_.stream()),
-                 "pool staging gate", err))) return false;
-        if (!ck(cudaMemcpyAsync(dk + (size_t) pend_slots * IDD, s->ik + (size_t) t * IDD, one,
-                                cudaMemcpyDeviceToDevice, session_.stream()), "pool staging key", err) ||
-            !ck(cudaMemcpyAsync(dg + (size_t) pend_slots * IDD, s->ig + (size_t) t * IDD, one,
-                                cudaMemcpyDeviceToDevice, session_.stream()), "pool staging gate", err)) return false;
-        ++n_new;
-    }
+    // the pending window's kpool-1 keys, then its kpool-1 gates: the gates start past the last key slot
+    const size_t pend_rows = (size_t) pend_slots;
+    // The pools this window completes, gathered from the pending slots and the window's rows, and the pending slots
+    // moved on to the window's last tokens: two launches whatever the window's length.
+    kpool_stage(s->ik, s->ig, pend, pend_rows, s->stage_k, s->stage_g, pos, T, KP, IDD, session_.stream());
+    const int n_new = (int) ((pos + T) / KP - pos / KP);
     const int n_pool = (int) ((pos + T) / KP);
     if (n_new > 0) {
         const float* ape = weight(layer, "indexer_compressor_ape.weight", err);
@@ -981,17 +1075,21 @@ bool GlmForward::dsa_cells(int layer, int idx_layer, int T, int64_t pos, int& n_
     }
 
     // the tail: each token's own cell, then the cells of its own pool before it. Held on the host because the cells
-    // are pure position arithmetic.
-    std::vector<int32_t> tail((size_t) std::max(1, pend_slots) * T, kNoCell);
-    for (int t = 0; t < T; ++t) {
-        const int64_t gi = pos + t, start = (gi / KP) * KP;
-        for (int sl = 0; sl < pend_slots; ++sl) {
-            const int64_t cell = gi - sl;
-            tail[(size_t) sl * T + t] = cell >= start ? (int32_t) cell : kNoCell;
+    // are pure position arithmetic, and built once per window: every sparse layer of the window reads the same table.
+    if (tail_T_ != T || tail_pos_ != pos) {
+        std::vector<int32_t> tail((size_t) std::max(1, pend_slots) * T, kNoCell);
+        for (int t = 0; t < T; ++t) {
+            const int64_t gi = pos + t, start = (gi / KP) * KP;
+            for (int sl = 0; sl < pend_slots; ++sl) {
+                const int64_t cell = gi - sl;
+                tail[(size_t) sl * T + t] = cell >= start ? (int32_t) cell : kNoCell;
+            }
         }
+        if (!ck(cudaMemcpyAsync(s->tail_idxs, tail.data(), tail.size() * sizeof(int32_t), cudaMemcpyHostToDevice,
+                                session_.stream()), "tail cells", err)) return false;
+        tail_pos_ = pos;
+        tail_T_ = T;
     }
-    if (!ck(cudaMemcpyAsync(s->tail_idxs, tail.data(), tail.size() * sizeof(int32_t), cudaMemcpyHostToDevice,
-                            session_.stream()), "tail cells", err)) return false;
 
     int n_top = 0;
     if (n_pool > 0) {
@@ -1001,12 +1099,16 @@ bool GlmForward::dsa_cells(int layer, int idx_layer, int T, int64_t pos, int& n_
                   session_.stream());
         idx_select(s->scores, s->sel_pools, s->out_n, T, n_pool, n_top, session_.stream());
         // A pool's member cells are `pool * kpool + slot`, which is how the latent cache is laid out, so the member
-        // table is the identity over the pools that exist.
-        std::vector<int32_t> host((size_t) KP * n_pool);
-        for (int p = 0; p < n_pool; ++p)
-            for (int sl = 0; sl < KP; ++sl) host[(size_t) sl * n_pool + p] = (int32_t) ((int64_t) p * KP + sl);
-        if (!ck(cudaMemcpyAsync(s->pool_idxs, host.data(), host.size() * sizeof(int32_t), cudaMemcpyHostToDevice,
-                                session_.stream()), "pool members", err)) return false;
+        // table is the identity over the pools that exist: the same table for every sparse layer of the window, and it
+        // only grows when a pool completes.
+        if (pool_table_n_ != n_pool) {
+            std::vector<int32_t> host((size_t) KP * n_pool);
+            for (int p = 0; p < n_pool; ++p)
+                for (int sl = 0; sl < KP; ++sl) host[(size_t) sl * n_pool + p] = (int32_t) ((int64_t) p * KP + sl);
+            if (!ck(cudaMemcpyAsync(s->pool_idxs, host.data(), host.size() * sizeof(int32_t), cudaMemcpyHostToDevice,
+                                    session_.stream()), "pool members", err)) return false;
+            pool_table_n_ = n_pool;
+        }
     }
     // With no pool complete yet (the first tokens of a sequence) n_top is 0 and only the tail is attended, which is
     // what keeps the very first token's attention defined.
@@ -1022,12 +1124,16 @@ bool GlmForward::dsa_cells(int layer, int idx_layer, int T, int64_t pos, int& n_
 bool GlmForward::mla_latents(int layer, float* normed, int T, int64_t first_pos, float* latent, std::string& err) {
     const int E = geo_.n_embd, nH = geo_.n_head, QL = geo_.q_lora, KV = geo_.kv_lora, QK = geo_.qk_dim;
     Scratch* s = s_;
-    if (!proj(model_.tensor(layer, "attn_q_a.weight"), normed, s->q_lat, T, QL, E, err)) return false;
+    // The query latent and the compressed latent read the same input: one quantization serves both, before the query's
+    // own projection quantizes its normed row over the same block.
+    const bool q8 = T <= kMmvqCols;
+    if (q8 && !quantize_act(normed, T, E, err)) return false;
+    if (!proj(model_.tensor(layer, "attn_q_a.weight"), normed, s->q_lat, T, QL, E, err, q8)) return false;
+    if (!proj(model_.tensor(layer, "attn_kv_a_mqa.weight"), normed, s->latent_row, T, KV, E, err, q8)) return false;
     kernels::rms_norm_rows(s->q_lat, weight(layer, "attn_q_a_norm.weight", err), T, QL, geo_.rms_eps, s->q_norm,
                            session_.stream());
     if (err.size()) return false;
     if (!proj(model_.tensor(layer, "attn_q_b.weight"), s->q_norm, s->q, T, nH * QK, QL, err)) return false;
-    if (!proj(model_.tensor(layer, "attn_kv_a_mqa.weight"), normed, s->latent_row, T, KV, E, err)) return false;
     kernels::rms_norm_rows(s->latent_row, weight(layer, "attn_kv_a_norm.weight", err), T, KV, geo_.rms_eps,
                            s->lat_norm, session_.stream());
     if (err.size()) return false;
@@ -1042,11 +1148,19 @@ bool GlmForward::mla_read(int layer, int T, float* latent, const int32_t* ids, i
     // Absorb the key projection into the query: q_abs[t][h] = W_kb[h] . q[t][h] over qk_dim, into kv_lora. W_kb is
     // [qk_dim][kv_lora][n_head], one matrix a head, so this is a per-head product, not one wide one.
     if (!proj_heads(model_.tensor(layer, "attn_k_b.weight"), s->q, s->q_abs, T, nH, KV, QK, err)) return false;
-    if (!ck(cudaMemcpyAsync(s->cache_len, host_len, (size_t) T * sizeof(int32_t), cudaMemcpyHostToDevice,
+    // run() uploads the window's lengths once; the drafter's own window still brings its own.
+    if (host_len != host_len_.data() &&
+        !ck(cudaMemcpyAsync(s->cache_len, host_len, (size_t) T * sizeof(int32_t), cudaMemcpyHostToDevice,
                             session_.stream()), "cache lengths", err))
         return false;
-    mla_sparse(s->q_abs, latent, ids, s->cache_len, s->attn_h, 1.0f / std::sqrt((float) QK), T, nH, n_sel, s->mla_ws,
-               session_.stream());
+    // kMlaRows rows a read: a row's attention is its own (its split partials are combined per row), so the rows come
+    // out the same however the window is cut, and the workspace stays the size of one read
+    for (int t0 = 0; t0 < T; t0 += prefillp::kMlaRows) {
+        const int nt = std::min(prefillp::kMlaRows, T - t0);
+        mla_sparse(s->q_abs + (size_t) t0 * nH * KV, latent, ids + (size_t) t0 * n_sel, s->cache_len + t0,
+                   s->attn_h + (size_t) t0 * nH * KV, 1.0f / std::sqrt((float) QK), nt, nH, n_sel, s->mla_ws,
+                   session_.stream());
+    }
     if (!ck(cudaGetLastError(), "mla_sparse", err)) return false;
     // The attention's per-head latents, each through its own [kv_lora][v_dim] matrix, into the [n_head*v_dim] row
     // the output projection reads. `attn_h` is [T][n_head][kv_lora], so this is the same per-head product as the key
@@ -1065,8 +1179,11 @@ bool GlmForward::mla_attention(int layer, int mla_layer, float* normed, int T, i
     // its compressor gate from the hidden state
     if (!proj(model_.tensor(layer, "indexer.attn_q_b.weight"), s->q_norm, s->iq, T, geo_.idx_heads * geo_.idx_dim, QL,
               err)) return false;
-    if (!proj(model_.tensor(layer, "indexer.attn_k.weight"), normed, s->ik, T, geo_.idx_dim, E, err)) return false;
-    if (!proj(model_.tensor(layer, "indexer_compressor_gate.weight"), normed, s->ig, T, geo_.idx_dim, E, err))
+    // The indexer's key, its compressor gate and its weight read this same activation: one quantization for the three.
+    const bool q8 = T <= kMmvqCols;
+    if (q8 && !quantize_act(normed, T, E, err)) return false;
+    if (!proj(model_.tensor(layer, "indexer.attn_k.weight"), normed, s->ik, T, geo_.idx_dim, E, err, q8)) return false;
+    if (!proj(model_.tensor(layer, "indexer_compressor_gate.weight"), normed, s->ig, T, geo_.idx_dim, E, err, q8))
         return false;
     {
         const float* kw = weight(layer, "indexer.k_norm.weight", err);
@@ -1076,9 +1193,7 @@ bool GlmForward::mla_attention(int layer, int mla_layer, float* normed, int T, i
     }
     if (!ck(cudaMemcpyAsync(s->ik, s->ln_key, (size_t) T * geo_.idx_dim * sizeof(float), cudaMemcpyDeviceToDevice,
                             session_.stream()), "indexer key", err)) return false;
-    if (!proj(model_.tensor(layer, "indexer.proj.weight"), normed, s->iw, T, geo_.idx_heads, E, err)) return false;
-    if (!ck(cudaMemcpyAsync(s->pos_i32, host_pos_.data(), (size_t) T * sizeof(int32_t), cudaMemcpyHostToDevice,
-                            session_.stream()), "positions", err)) return false;
+    if (!proj(model_.tensor(layer, "indexer.proj.weight"), normed, s->iw, T, geo_.idx_heads, E, err, q8)) return false;
 
     int n_sel = 0;
     if (!dsa_cells(layer, mla_layer, T, pos, n_sel, err)) return false;   // the indexer lives on the sparse layers
@@ -1242,8 +1357,10 @@ bool GlmForward::mlp(int layer, const float* normed, int T, std::string& err) {
     auto clamp_of = [](const std::vector<float>& v, int l) { return l < (int) v.size() ? v[(size_t) l] : 0.f; };
     const float clamp_exp = clamp_of(geo_.clamp_exp, layer), clamp_shexp = clamp_of(geo_.clamp_shexp, layer);
     if (layer < geo_.leading_dense) {
-        if (!proj(model_.tensor(layer, "ffn_gate.weight"), normed, s->g_d, T, geo_.n_ff, E, err)) return false;
-        if (!proj(model_.tensor(layer, "ffn_up.weight"), normed, s->u_d, T, geo_.n_ff, E, err)) return false;
+        const bool q8 = T <= kMmvqCols;   // the gate and the up projection read the same row
+        if (q8 && !quantize_act(normed, T, E, err)) return false;
+        if (!proj(model_.tensor(layer, "ffn_gate.weight"), normed, s->g_d, T, geo_.n_ff, E, err, q8)) return false;
+        if (!proj(model_.tensor(layer, "ffn_up.weight"), normed, s->u_d, T, geo_.n_ff, E, err, q8)) return false;
         if (clamp_exp > 0.f)
             kernels::swiglu_clamped(s->g_d, s->u_d, clamp_exp, s->h_d, T, geo_.n_ff, geo_.n_ff, session_.stream());
         else
@@ -1275,21 +1392,30 @@ bool GlmForward::mlp(int layer, const float* normed, int T, std::string& err) {
     // that is its model's gate.
     ra.gate = kernels::RouterGate::Sigmoid;
     kernels::router(normed, gate, bias, T, ra, s->rlogits, s->rids, s->rweights, session_.stream());
+    // A prompt chunk: the experts batched per expert on the cards (prompt_moe.hpp), the ids read on the host to group
+    // the pairs; the weights stay on the card for the sum.
+    if (prompt_ && T > kExpertRows && layer != mtp_layer()) {
+        if (!pin_rows(T, err) ||
+            !ck(cudaMemcpyAsync(h_ids_, s->rids, (size_t) T * K * sizeof(int32_t), cudaMemcpyDeviceToHost,
+                                session_.stream()), "expert ids", err) ||
+            !ck(cudaStreamSynchronize(session_.stream()), "expert ids", err) ||
+            !shared_rows(layer, normed, T, clamp_shexp, err) ||
+            !prompt_->routed(layer, T, normed, h_ids_, s->rweights, clamp_exp, s->ffn_out, err))
+            return false;
+        add_shared(T);
+        return true;
+    }
     // The tier takes its ids on the host and its CPU pool reads the activation there, so the router's ids and weights
     // and this window's rows come across once per layer. What each side writes stays where it was written: the pool's
     // rows in the pinned block, the card's in `ex_rows_`, and one kernel per block sums the two.
-    host_rids_.resize((size_t) T * K);
-    host_rweights_.resize((size_t) T * K);
-    host_act_.resize((size_t) T * E);
-    if (!ck(cudaMemcpy(host_rids_.data(), s->rids, host_rids_.size() * sizeof(int32_t), cudaMemcpyDeviceToHost),
-            "expert ids", err) ||
-        !ck(cudaMemcpy(host_rweights_.data(), s->rweights, host_rweights_.size() * sizeof(float),
-                       cudaMemcpyDeviceToHost),
-            "expert weights", err) ||
-        !ck(cudaMemcpy(host_act_.data(), normed, host_act_.size() * sizeof(float), cudaMemcpyDeviceToHost),
-            "expert activation", err))
-        return false;
-    if (!ck(cudaMemsetAsync(s->ffn_out, 0, (size_t) T * E * sizeof(float), session_.stream()), "expert sum", err))
+    // Both into pinned rows on the stream, and one wait for the two: the weights stay on the card, where the sum reads
+    // them, and every row of the sum is written by its block, so nothing is cleared first.
+    if (!pin_rows(T, err) ||
+        !ck(cudaMemcpyAsync(h_ids_, s->rids, (size_t) T * K * sizeof(int32_t), cudaMemcpyDeviceToHost,
+                            session_.stream()), "expert ids", err) ||
+        !ck(cudaMemcpyAsync(h_x_, normed, (size_t) T * E * sizeof(float), cudaMemcpyDeviceToHost, session_.stream()),
+            "expert activation", err) ||
+        !ck(cudaStreamSynchronize(session_.stream()), "expert ids", err))
         return false;
     // The second card that holds this layer's experts, if the tier was dealt one. It computes its experts' rows with the
     // same grouped kernels the card's own experts use, reading this block's activations from the model's pinned block,
@@ -1308,7 +1434,7 @@ bool GlmForward::mlp(int layer, const float* normed, int T, std::string& err) {
         // while this block's lookups and the card's launches go out. Its activations are the block's rows, which the
         // pool reads from the pageable copy, so they are copied to the pinned block the peer's card maps.
         if (peer) {
-            std::memcpy(model_.host_act(), host_act_.data() + (size_t) t0 * E, (size_t) nt * E * sizeof(float));
+            std::memcpy(model_.host_act(), h_x_ + (size_t) t0 * E, (size_t) nt * E * sizeof(float));
             if (!peer->arm(playout, model_.host_act(), nt, K, core::policy::peer_groups(nt), err)) return false;
             armed.peer = peer;
         }
@@ -1323,7 +1449,7 @@ bool GlmForward::mlp(int layer, const float* normed, int T, std::string& err) {
         int nu = 0;
         for (int t = 0; t < nt; ++t)
             for (int k = 0; k < K; ++k) {
-                const int32_t e = host_rids_[(size_t) (t0 + t) * K + k];
+                const int32_t e = h_ids_[(size_t) (t0 + t) * K + k];
                 int u = 0;
                 while (u < nu && uniq[u] != e) ++u;
                 if (u == nu) {
@@ -1349,7 +1475,7 @@ bool GlmForward::mlp(int layer, const float* normed, int T, std::string& err) {
                 const int i = uidx[r];
                 kind[r] = !lk.peer[i] ? 0 : lk.fetched[i] ? 3 : 2;
             }
-            if (!peer->raise(tlayer, host_rids_.data() + (size_t) t0 * K, kind, err)) return false;
+            if (!peer->raise(tlayer, h_ids_ + (size_t) t0 * K, kind, err)) return false;
         }
         bool cpu = false, reading = false;
         for (int i = 0; i < nu; ++i) {
@@ -1357,7 +1483,7 @@ bool GlmForward::mlp(int layer, const float* normed, int T, std::string& err) {
             reading = reading || lk.reading[i];
         }
         // The pool's share goes first: it takes the longest, and its workers run while the card's share launches.
-        if (cpu) tier->start_cpu_window(tlayer, host_act_.data() + (size_t) t0 * E, lk, use, model_.host_rows());
+        if (cpu) tier->start_cpu_window(tlayer, h_x_ + (size_t) t0 * E, lk, use, model_.host_rows());
         // Where every row of the block will come from: the card's own experts, the pool's pinned rows (mapped, so one
         // launch reads both), or nothing at all for a pick the router dropped.
         RowPtrs rp{};
@@ -1403,6 +1529,9 @@ bool GlmForward::mlp(int layer, const float* normed, int T, std::string& err) {
         }
         // The experts the peer is fetching into its own scratch slots go behind their copies, on its card.
         if (peer && !peer->run_fetched(err)) return false;
+        // The shared expert goes out here, ahead of the sum's wait: the card multiplies it while the pool and the second
+        // card finish their rows, and it is added after the routed sum, as before.
+        if (t0 == 0 && !shared_rows(layer, normed, T, clamp_shexp, err)) return false;
         // The sum reads the pool's and the peer's rows too, so it goes out now, behind a word this thread raises once
         // those landed: the card starts it the moment the last row arrives, not when this thread gets back from
         // waiting for the writers. JoinWord raises the word on every way out of the block, so the stream never waits
@@ -1422,7 +1551,7 @@ bool GlmForward::mlp(int layer, const float* normed, int T, std::string& err) {
         if (cpu) tier->finish_cpu();
         if (reading) {
             if (!tier->await_reads(err)) return false;
-            tier->start_cpu_window(tlayer, host_act_.data() + (size_t) t0 * E, lk, use, model_.host_rows(),
+            tier->start_cpu_window(tlayer, h_x_ + (size_t) t0 * E, lk, use, model_.host_rows(),
                                    /*reading=*/true);
             tier->finish_cpu();
         }
@@ -1435,18 +1564,68 @@ bool GlmForward::mlp(int layer, const float* normed, int T, std::string& err) {
         if (cpu || reading) tier->promote(tlayer, lk);
         tier->mark_gap(session_.stream());   // the promotions' copies start behind the sum
     }
+    add_shared(T);
+    return true;
+}
+
+bool GlmForward::shared_rows(int layer, const float* normed, int T, float clamp_shexp, std::string& err) {
+    Scratch* s = s_;
+    const int E = geo_.n_embd;
     const int sh = geo_.shared_ffn() * geo_.n_shared;
     if (sh > 0) {
-        if (!proj(model_.tensor(layer, "ffn_gate_shexp.weight"), normed, s->sh_g, T, sh, E, err)) return false;
-        if (!proj(model_.tensor(layer, "ffn_up_shexp.weight"), normed, s->sh_u, T, sh, E, err)) return false;
+        const bool q8 = T <= kMmvqCols;   // the shared gate and up projection read the same row
+        if (q8 && !quantize_act(normed, T, E, err)) return false;
+        if (!proj(model_.tensor(layer, "ffn_gate_shexp.weight"), normed, s->sh_g, T, sh, E, err, q8)) return false;
+        if (!proj(model_.tensor(layer, "ffn_up_shexp.weight"), normed, s->sh_u, T, sh, E, err, q8)) return false;
         if (clamp_shexp > 0.f)
             kernels::swiglu_clamped(s->sh_g, s->sh_u, clamp_shexp, s->sh_h, T, sh, sh, session_.stream());
         else
             kernels::swiglu_scaled(s->sh_g, s->sh_u, nullptr, nullptr, s->sh_h, T, sh, sh, session_.stream());
         if (!proj(model_.tensor(layer, "ffn_down_shexp.weight"), s->sh_h, s->g_d, T, E, sh, err)) return false;
-        kernels::add_scaled(s->ffn_out, s->g_d, nullptr, (int64_t) T * E, session_.stream());
     }
     return true;
+}
+
+void GlmForward::add_shared(int T) {
+    if (geo_.shared_ffn() * geo_.n_shared > 0)
+        kernels::add_scaled(s_->ffn_out, s_->g_d, nullptr, (int64_t) T * geo_.n_embd, session_.stream());
+}
+
+/// The KDA caches back to where the last drafted window's first row left them (kda_first_).
+bool GlmForward::first_row_back(std::string& err) {
+    const size_t lf = kda_first_floats(geo_), sf = (size_t) geo_.n_head * geo_.kda_head_dim * geo_.kda_head_dim;
+    int kl = 0;
+    for (int l = 0; l < geo_.n_model_layers(); ++l) {
+        if (geo_.is_mla(l)) continue;
+        const float* src = kda_first_ + (size_t) kl * lf;
+        if (!ck(cudaMemcpyAsync(session_.caches().kda_state(0, kl), src, sf * sizeof(float), cudaMemcpyDeviceToDevice,
+                                session_.stream()), "KDA state back", err) ||
+            (lf > sf && !ck(cudaMemcpyAsync(session_.caches().kda_conv(0, kl), src + sf, (lf - sf) * sizeof(float),
+                                            cudaMemcpyDeviceToDevice, session_.stream()), "KDA conv back", err)))
+            return false;
+        ++kl;
+    }
+    return true;
+}
+
+bool GlmForward::settle_at(int64_t pos, std::string& err) {
+    if (pos == kda_end_ || (pos == 0 && kda_end_ < 0)) return true;
+    if (kda_first_ && pos > 0 && pos == kda_first_pos_) {
+        if (!first_row_back(err)) return false;
+        kda_end_ = pos;
+        kda_first_pos_ = -1;
+        return true;
+    }
+    err = "glm5next: the recurrent state stands at position " + std::to_string(kda_end_) + ", not " +
+          std::to_string(pos);
+    return false;
+}
+
+void GlmForward::restored(int64_t pos) {
+    kda_end_ = pos;
+    kda_first_pos_ = -1;
+    mtp_keep_ = 0;
+    mtp_prev_pos_ = -1;
 }
 
 bool GlmForward::run(int seq, const int32_t* tokens, int n_tokens, int64_t pos, std::string& err, int logit_rows) {
@@ -1464,8 +1643,19 @@ bool GlmForward::run(int seq, const int32_t* tokens, int n_tokens, int64_t pos, 
         return false;
     }
     if (n_tokens > cap_ && !grow(n_tokens, err)) return false;
+    // A window that starts one row into the last one: the engine kept only that window's first row, so the KDA caches
+    // go back to where that row left them. Every other cache is indexed by position and is written again in order.
+    if (kda_first_ && pos > 0 && pos != kda_end_ && pos == kda_first_pos_ && !first_row_back(err)) return false;
+    kda_first_pos_ = kda_first_ && n_tokens > 1 && n_tokens <= kExpertRows ? pos + 1 : -1;
+    kda_end_ = pos + n_tokens;
     // The tier counts tokens for its placement bookkeeping; a window is one row per token.
-    if (core::ExpertTier* tier = model_.tier()) tier->begin_token(n_tokens);
+    if (core::ExpertTier* tier = model_.tier()) {
+        tier->begin_token(n_tokens);
+        if (prompt_ && n_tokens > kExpertRows) {
+            tier->settle();   // a prompt reads the places, so the copies land first
+            prompt_->ring_begin(n_tokens);
+        }
+    }
     Scratch* s = s_;
     const int E = geo_.n_embd;
     host_pos_.resize(n_tokens);
@@ -1474,6 +1664,12 @@ bool GlmForward::run(int seq, const int32_t* tokens, int n_tokens, int64_t pos, 
         host_pos_[t] = (int32_t) (pos + t);
         host_len_[t] = (int32_t) (pos + t + 1);
     }
+    // The window's positions and cache lengths, once for every sparse layer that reads them.
+    if (!ck(cudaMemcpyAsync(s->pos_i32, host_pos_.data(), (size_t) n_tokens * sizeof(int32_t), cudaMemcpyHostToDevice,
+                            session_.stream()), "positions", err) ||
+        !ck(cudaMemcpyAsync(s->cache_len, host_len_.data(), (size_t) n_tokens * sizeof(int32_t),
+                            cudaMemcpyHostToDevice, session_.stream()), "cache lengths", err))
+        return false;
 
     if (!embed(tokens, n_tokens, s->normed, err)) return false;
     // The embedding seeds every stream, so the head of layer 0 (stream 0 of the row) sees the embedding itself. The
@@ -1582,7 +1778,7 @@ bool GlmForward::copy_row_logits(float* out, std::string& err) {
               "row logits", err);
 }
 
-uint64_t forward_footprint_bytes(const Geometry& g, const Pack& p) {
+uint64_t forward_footprint_bytes(const Geometry& g, const Pack& p, bool wide) {
     // The widest packed input sets the q8_1 activation block; the constructor measures the same thing over the tensors
     // it accepts, and the pack's table is that set plus anything it refuses, so the answer here is never smaller.
     int kqmax = 0;
@@ -1601,9 +1797,11 @@ uint64_t forward_footprint_bytes(const Geometry& g, const Pack& p) {
     bytes += kernels::native_expert_scratch_bytes(kMaxSumRows, g.n_ff_exp);
     bytes += (uint64_t) kMaxSumRows * g.n_embd * sizeof(float);
     bytes += 2 * sizeof(ExpertPlan);
+    bytes += prompt_moe_fixed_bytes(p);
     int n_kda = 0;
     for (int l = 0; l < g.n_model_layers(); ++l) if (!g.is_mla(l)) ++n_kda;
     if (D > 0) bytes += (uint64_t) n_kda * 3 * g.conv * D * sizeof(float);
+    if (wide) bytes += (uint64_t) n_kda * kda_first_floats(g) * sizeof(float);
     // A window wider than the narrow product's columns multiplies a packed weight through MMQ, which steps along its
     // rows 256 values at a time: a weight whose rows are shorter than a whole tile gets a padded copy of its own bytes,
     // kept for the rest of the session. Which of them that is comes from the same kernel's rule.
