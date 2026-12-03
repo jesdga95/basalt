@@ -179,11 +179,17 @@ class Routing(Base):
         self.assertEqual(self.events, [])
 
     def test_a_refused_request_causes_no_swap(self):
-        for path, field in (("/v1/chat/completions", {"temperature": -1}), ("/v1/messages", {"temperature": -1}),
-                            ("/v1/responses", {"temperature": -1})):
-            status, _ = self.post(path, {**ROUTES[path], **field, "model": "B"})
-            self.assertEqual(status, 400, path)
-        self.assertEqual(self.events, [])
+        swapped = []                                     # (path, field) of each refusal that started the model first
+        for field in ({"temperature": -1}, {"stop": ["a", "b", "c", "d", "e"]}, {"reasoning_budget_tokens": "x"},
+                      {"grammar": 'root ::= "x"'}):      # grammar: this server runs without --gbnf-grammar
+            for path in ROUTES:
+                status, _ = self.post(path, {**ROUTES[path], **field, "model": "B"})
+                self.assertEqual(status, 400, (path, field))
+                if self.events:
+                    swapped.append((path, *field))
+                    self.router.unload(self.svcs["B"])
+                    self.events.clear()
+        self.assertEqual(swapped, [])
 
     def test_models_lists_every_one_loaded_or_not(self):
         self.assertEqual(self.chat("A")[0], 200)
