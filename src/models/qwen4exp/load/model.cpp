@@ -32,6 +32,7 @@ int model(Context& context) {
                     basalt::log::error("basalt generate", "%s: %s", o.model.c_str(), refused.c_str());
                     return 1;
                 }
+                select_shape(g);
                 if (const basalt::MetaValue* v = model_gguf.get("qwen4exp.expert_used_count")) K = (int64_t) v->u;
                 keys = basalt::model::rope_keys(model_gguf, "qwen4exp");
             } catch (const std::exception& e) {

@@ -488,7 +488,8 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_layers_seg_kernel(GdnCommi
     commit_layers_body<kVerifySegMaxT>(a, n, conv_blocks);
 }
 
-// n tokens from `state` (written back when `write`)
+// n tokens from `state` (written back when `write`); SILU: the output gate is silu(z), else sigmoid(z)
+template <bool SILU>
 __device__ __forceinline__ void gdn_step_norm_body(float* __restrict__ state, const float* __restrict__ hbuf, int C,
                                                    const float* __restrict__ gate, const float* __restrict__ beta,
                                                    const float* __restrict__ z, const float* __restrict__ gamma,
@@ -552,7 +553,7 @@ __device__ __forceinline__ void gdn_step_norm_body(float* __restrict__ state, co
             const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
             const float scale = rsqrtf(ss / (float) S + eps);
             const float zz = z[(size_t) t * value_dim + head * S + col];
-            y[(size_t) t * value_dim + head * S + col] = oc * scale * gamma[col] * (1.0f / (1.0f + __expf(-zz)));
+            y[(size_t) t * value_dim + head * S + col] = oc * scale * gamma[col] * (SILU ? zz / (1.0f + __expf(-zz)) : 1.0f / (1.0f + __expf(-zz)));
         }
     }
     if (write && n > 0) {
@@ -561,6 +562,7 @@ __device__ __forceinline__ void gdn_step_norm_body(float* __restrict__ state, co
     }
 }
 
+template <bool SILU>
 __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __restrict__ state,
                                                                      const float* __restrict__ hbuf, int C,
                                                                      const float* __restrict__ gate,
@@ -570,11 +572,12 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __re
                                                                      float* __restrict__ y, int h_k, int h_v, int T,
                                                                      const int32_t* __restrict__ n_keep, int t_out_begin) {
     pdl_wait();
-    gdn_step_norm_body(state, hbuf, C, gate, beta, z, gamma, eps, y, h_k, h_v, n_keep ? *n_keep : T, n_keep != nullptr,
+    gdn_step_norm_body<SILU>(state, hbuf, C, gate, beta, z, gamma, eps, y, h_k, h_v, n_keep ? *n_keep : T, n_keep != nullptr,
                        t_out_begin);
 }
 
 // the verify form over a segmented window: block row y is a segment's first row; the state is only read
+template <bool SILU>
 __global__ void __launch_bounds__(S * RG) gdn_step_norm_seg_kernel(const SegRow* __restrict__ rows, size_t state_off,
                                                                    const float* __restrict__ hbuf, int C,
                                                                    const float* __restrict__ gate,
@@ -586,7 +589,7 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_seg_kernel(const SegRow*
     const SegRow r = rows[blockIdx.y];
     if (r.j != 0) return;
     const size_t vd = (size_t) S * h_v;
-    gdn_step_norm_body(r.gdn + state_off, hbuf + (size_t) r.row0 * C, C, gate + (size_t) r.row0 * h_v,
+    gdn_step_norm_body<SILU>(r.gdn + state_off, hbuf + (size_t) r.row0 * C, C, gate + (size_t) r.row0 * h_v,
                        beta + (size_t) r.row0 * h_v, z + r.row0 * vd, gamma, eps, y + r.row0 * vd, h_k, h_v, r.n, false, 0);
 }
 
@@ -951,13 +954,17 @@ void gdn_conv_l2_seg(const SegRow* rows, size_t hist_off, const float* qkv, cons
 
 void gdn_step_norm_seg(const SegRow* rows, size_t state_off, const float* h, int conv_channels, const float* gate,
                        const float* beta, const float* z, const float* gamma, float eps, float* y, int h_k, int h_v,
-                       int n_rows, void* stream) {
+                       int n_rows, void* stream, bool silu) {
     if (!rows || !h || !gate || !beta || !z || !gamma || !y || h_k <= 0 || h_v % h_k || n_rows < 1) {
         basalt::log::error("basalt", "gdn_step_norm_seg: invalid arguments");
         std::exit(1);
     }
-    launch_pdl(gdn_step_norm_seg_kernel, dim3((unsigned) h_v, (unsigned) n_rows), dim3(S, RG), 0, (cudaStream_t) stream,
-               rows, state_off, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v);
+    if (silu)
+        launch_pdl(gdn_step_norm_seg_kernel<true>, dim3((unsigned) h_v, (unsigned) n_rows), dim3(S, RG), 0, (cudaStream_t) stream,
+                   rows, state_off, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v);
+    else
+        launch_pdl(gdn_step_norm_seg_kernel<false>, dim3((unsigned) h_v, (unsigned) n_rows), dim3(S, RG), 0, (cudaStream_t) stream,
+                   rows, state_off, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v);
     check("gdn_step_norm_seg");
 }
 
@@ -1044,7 +1051,7 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
 
 void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const float* gate, const float* beta,
                          const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok,
-                         const int32_t* n_keep, void* stream, int t_out_begin) {
+                         const int32_t* n_keep, void* stream, int t_out_begin, bool silu) {
     if (!state || !h || !gate || !beta || !z || !gamma || !y || h_k <= 0 || h_v % h_k || n_tok < 1 ||
         n_tok > kVerifySegMaxT) {
         basalt::log::error("basalt", "gdn_step_norm_multi: invalid arguments");
@@ -1054,8 +1061,12 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
         gdn_step_commit_kernel<<<dim3((unsigned) h_v, 4u), dim3(32, RG), 0, (cudaStream_t) stream>>>(
             state, h, conv_channels, gate, beta, h_k, h_v, n_keep);
     } else {
-        launch_pdl(gdn_step_norm_multi_kernel, dim3((unsigned) h_v), dim3(S, RG), 0, (cudaStream_t) stream,
-                   state, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, n_keep, t_out_begin);
+        if (silu)
+            launch_pdl(gdn_step_norm_multi_kernel<true>, dim3((unsigned) h_v), dim3(S, RG), 0, (cudaStream_t) stream,
+                       state, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, n_keep, t_out_begin);
+        else
+            launch_pdl(gdn_step_norm_multi_kernel<false>, dim3((unsigned) h_v), dim3(S, RG), 0, (cudaStream_t) stream,
+                       state, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, n_keep, t_out_begin);
     }
     check("gdn_step_norm_multi");
 }

@@ -5,43 +5,57 @@
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
+#include "basalt/models/qwen4exp/shape.hpp"
 
 #include <string>
 
 namespace basalt::models::qwen4exp {
 
-/// The geometry a pack's metadata states.  The layer count and the expert count are the pack's own; every other width is
-/// a kernel contract, so a pack whose metadata names another one is refused here with the key and the width the kernels
-/// are built for, instead of running a kernel on a shape it does not take.  A key the pack leaves out keeps the
-/// model's width (older packs name fewer keys).
-inline std::string geometry_from_meta(const GgufFile& g, core::ModelGeometry& out) {
+/// The shape (Flash-Next's or Qwen4-MoE's) a geometry's widths make, or null when they are neither.
+inline const Shape* shape_of(const core::ModelGeometry& g) {
+    const Shape s{(int) g.n_embd, (int) g.n_head, (int) g.ssm_v_heads, (int) g.idx_key_dim, (int) g.n_ff};
+    return s == kFlash ? &kFlash : s == kMoe ? &kMoe : nullptr;
+}
+
+/// Makes the geometry's shape the one the kernels and planners run on (after `geometry_from_meta` accepted it).
+inline void select_shape(const core::ModelGeometry& g) {
+    if (const Shape* s = shape_of(g)) active_shape_ptr() = s;
+}
+
+/// The geometry a pack's metadata states.  The layer count and the expert count are the pack's own; the widths that
+/// make a shape (hidden size, attention heads, GDN value heads, indexer width, expert width) must be one of the two
+/// built shapes together; every other width is a kernel contract, so a pack whose metadata names another one is refused
+/// here with the key and the width the kernels are built for, instead of running a kernel on a shape it does not
+/// take.  A key the pack leaves out keeps the model's width (older packs name fewer keys).
+template <class Meta>   // a GgufFile, or anything with `const MetaValue* get(const char*) const`
+inline std::string geometry_from_meta(const Meta& g, core::ModelGeometry& out) {
     const core::ModelGeometry built;   // what the kernels are built for
     out = built;
     struct Field {
         const char* key;
         int64_t* into;
         int64_t builtin;
-        bool free;                     // the pack's own, not a kernel contract
+        bool free;                     // the pack's own, or part of the shape (checked together below)
     };
     const Field fields[] = {
         {"qwen4exp.block_count", &out.n_layers, built.n_layers, true},
         {"qwen4exp.expert_count", &out.n_expert, built.n_expert, true},
-        {"qwen4exp.embedding_length", &out.n_embd, built.n_embd, false},
-        {"qwen4exp.attention.head_count", &out.n_head, built.n_head, false},
+        {"qwen4exp.embedding_length", &out.n_embd, built.n_embd, true},
+        {"qwen4exp.attention.head_count", &out.n_head, built.n_head, true},
         {"qwen4exp.attention.head_count_kv", &out.n_head_kv, built.n_head_kv, false},
         {"qwen4exp.attention.key_length", &out.head_dim, built.head_dim, false},
         {"qwen4exp.full_attention_interval", &out.qsa_interval, built.qsa_interval, false},
         {"qwen4exp.ssm.state_size", &out.ssm_state_size, built.ssm_state_size, false},
         {"qwen4exp.ssm.group_count", &out.ssm_k_heads, built.ssm_k_heads, false},
-        {"qwen4exp.ssm.time_step_rank", &out.ssm_v_heads, built.ssm_v_heads, false},
+        {"qwen4exp.ssm.time_step_rank", &out.ssm_v_heads, built.ssm_v_heads, true},
         {"qwen4exp.ssm.conv_kernel", &out.ssm_d_conv, built.ssm_d_conv, false},
         {"qwen4exp.attention.indexer.head_count", &out.idx_q_heads, built.idx_q_heads, false},
-        {"qwen4exp.attention.indexer.key_length", &out.idx_key_dim, built.idx_key_dim, false},
+        {"qwen4exp.attention.indexer.key_length", &out.idx_key_dim, built.idx_key_dim, true},
         {"qwen4exp.attention.indexer.top_k", &out.idx_top_k, built.idx_top_k, true},
         {"qwen4exp.rope.dimension_count", &out.n_rot, built.n_rot, false},
         {"qwen4exp.hyper_connection.count", &out.hc, built.hc, false},
         {"qwen4exp.hyper_connection.low_rank", &out.hc_lr, built.hc_lr, false},
-        {"qwen4exp.expert_feed_forward_length", &out.n_ff, built.n_ff, false},
+        {"qwen4exp.expert_feed_forward_length", &out.n_ff, built.n_ff, true},
     };
     std::string refused;
     for (const Field& f : fields) {
@@ -52,6 +66,11 @@ inline std::string geometry_from_meta(const GgufFile& g, core::ModelGeometry& ou
             refused += std::string(refused.empty() ? "" : "; ") + f.key + " = " + std::to_string(*f.into) +
                        ", the kernels are built for " + std::to_string(f.builtin);
     }
+    if (!shape_of(out))
+        refused += std::string(refused.empty() ? "" : "; ") + "the widths (hidden " + std::to_string(out.n_embd) +
+                   ", heads " + std::to_string(out.n_head) + ", GDN value heads " + std::to_string(out.ssm_v_heads) +
+                   ", indexer " + std::to_string(out.idx_key_dim) + ", expert " + std::to_string(out.n_ff) +
+                   ") are neither Flash-Next's (2560, 24, 48, 128, 640) nor Qwen4-MoE's (2048, 16, 32, 256, 512)";
     if (const MetaValue* v = g.get("qwen4exp.attention.compress_ratios")) {
         for (const MetaValue& r : v->items)
             if (r.u != 0) {
@@ -61,6 +80,31 @@ inline std::string geometry_from_meta(const GgufFile& g, core::ModelGeometry& ou
         if (out.idx_block != built.idx_block)
             refused += std::string(refused.empty() ? "" : "; ") + "qwen4exp.attention.compress_ratios = " +
                        std::to_string(out.idx_block) + ", the kernels are built for " + std::to_string(built.idx_block);
+    }
+    // the router and GDN gate knobs (a pack that leaves them out is Flash-Next's: renormalised weights, sigmoid gate)
+    if (const MetaValue* v = g.get("qwen4exp.expert_weights_norm")) out.norm_topk = v->u != 0;
+    if (const MetaValue* v = g.get("qwen4exp.ssm.output_gate_activation")) {
+        if (v->s == "silu") out.gdn_gate_silu = true;
+        else if (v->s != "sigmoid")
+            refused += std::string(refused.empty() ? "" : "; ") + "qwen4exp.ssm.output_gate_activation = '" + v->s +
+                       "', the engine knows sigmoid and silu";
+    }
+    // the per-layer embeddings: one layer, a row width and an end id, all the pack's own
+    if (const MetaValue* v = g.get("qwen4exp.ple.layers")) {
+        if (v->items.size() > 1)
+            refused += std::string(refused.empty() ? "" : "; ") + "qwen4exp.ple.layers names " +
+                       std::to_string(v->items.size()) + " layers, the engine feeds one";
+        else if (v->items.size() == 1)
+            out.ple_layer = (int64_t) v->items[0].u;
+    }
+    if (const MetaValue* v = g.get("qwen4exp.embedding_length_per_layer_input")) out.ple_dim = (int64_t) v->u;
+    if (const MetaValue* v = g.get("qwen4exp.ple.eos_token_id")) out.ple_eos = (int64_t) v->u;
+    if (const MetaValue* v = g.get("qwen4exp.ple.layers"); v && !v->items.empty()) {
+        // the per-layer embeddings' kernels are built for Flash-Next's: layer 1, 160-wide rows, 2560-wide hidden state
+        if (out.ple_layer != 1 || out.ple_dim != 160 || shape_of(out) != &kFlash)
+            refused += std::string(refused.empty() ? "" : "; ") + "the per-layer embeddings (layer " +
+                       std::to_string(out.ple_layer) + ", rows of " + std::to_string(out.ple_dim) + ", hidden " +
+                       std::to_string(out.n_embd) + ") are built for layer 1, rows of 160, hidden 2560";
     }
     if (out.idx_top_k % out.idx_block != 0)
         refused += std::string(refused.empty() ? "" : "; ") + "qwen4exp.attention.indexer.top_k is not whole blocks";

@@ -85,7 +85,7 @@ void gdn_conv_l2_seg(const SegRow* rows, size_t hist_off, const float* qkv, cons
 /// state_off: floats from `gdn` to the layer's state.
 void gdn_step_norm_seg(const SegRow* rows, size_t state_off, const float* h, int conv_channels, const float* gate,
                        const float* beta, const float* z, const float* gamma, float eps, float* y, int h_k, int h_v,
-                       int n_rows, void* stream);
+                       int n_rows, void* stream, bool silu = false);
 /// gdn_commit_layers over every segment of a window: segment s keeps rows[s.row0].n_keep rows of its own state.  The
 /// layers' rows (h, qkv, gate, beta) are laid out as in GdnCommitLayers with the window's rows in each; state of
 /// layer l at gdn + state_off + l * state_stride.
@@ -107,9 +107,10 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
 /// The recurrence + output norm for T tokens (h = (T, conv_channels) as q|k|v, gate/beta (T, h_v), z/y
 /// (T, value_dim)).  With `n_keep == nullptr` the state is read and NOT written (verify); otherwise the first
 /// *n_keep tokens are run and the state is written (commit; `y` may be scratch).  Bitwise `fused_gdn_step_norm`.
+/// `silu`: the output gate is silu(z) instead of sigmoid(z).
 void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const float* gate, const float* beta,
                          const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok,
-                         const int32_t* n_keep, void* stream, int t_out_begin = 0);
+                         const int32_t* n_keep, void* stream, int t_out_begin = 0, bool silu = false);
 /// Up to kWordCopyMax disjoint device word ranges copied by one launch (the pipelined pair's state snapshot).
 constexpr int kWordCopyMax = 32;
 struct WordCopy {

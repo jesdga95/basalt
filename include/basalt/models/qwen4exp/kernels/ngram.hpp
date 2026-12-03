@@ -71,9 +71,11 @@ struct PleConsts {
     uint64_t mult[NGRAM_SIZE];
     uint64_t vocab[PLE_N_HEADS];
     uint64_t offset[PLE_N_HEADS];
+    int32_t eos = PLE_EOS_TOKEN_ID;   ///< the id that ends a document: the history behind it is cut
 };
 PleConsts ple_artifact_consts();
-/// The constants a pack's metadata states (`qwen4exp.ple.layer_multipliers`, `ple.head_vocab_sizes`, `ple.head_offsets`),
+/// The constants a pack's metadata states (`qwen4exp.ple.layer_multipliers`, `ple.head_vocab_sizes`, `ple.head_offsets`, and
+/// `ple.eos_token_id` when it names one),
 /// which are the n-gram hash of that model: another config hashes into another table. Empty string on success.
 std::string ple_consts_from_meta(const GgufFile& g, PleConsts& out);
 

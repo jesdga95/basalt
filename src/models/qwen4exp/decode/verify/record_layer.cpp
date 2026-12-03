@@ -286,7 +286,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             PdlScope ps(pdl);   // after the hc read's last kernel (the fork adds no node on this stream)
             bf16_gemv_fp32_mmvf_multi(v_.mixed_, N, (const uint16_t*) w_router->data, v_.logits_, NE, N,
                                       NE, n, cs);
-            native_router_top10_multi(v_.logits_, v_.ids_, v_.w_, n, cs);
+            native_router_top10_multi(v_.logits_, v_.ids_, v_.w_, n, cs, g.norm_topk);
         } catch (const std::exception& e) { err = "verify router: " + std::string(e.what()); return false; }
     } else
     for (int t = 0; t < T; ++t) {

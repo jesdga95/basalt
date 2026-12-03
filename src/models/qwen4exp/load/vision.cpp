@@ -18,8 +18,10 @@ int vision(Context& context) {
     // is a mapping of the ORIGINAL second GGUF shard, the six weights are already loaded in the arena, and the
     // three buffers are the only allocation.
     // the hash and the table's per-head bias read the same head ranges
+    // (a pack without per-layer embeddings, Qwen4-MoE's default, has no PLE tensors and wires none)
+    const bool has_ple = wt.find("blk.1.ple_key.weight") != nullptr;
     basalt::kernels::PleConsts ple_consts;
-    {
+    if (has_ple) {
         std::string perr;
         try {
             perr = basalt::kernels::ple_consts_from_meta(basalt::GgufFile(o.native_shards.front()), ple_consts);
@@ -35,7 +37,7 @@ int vision(Context& context) {
     std::vector<float> ple_emb_host((size_t) basalt::kernels::NG_N_EMBD);
     float* ple_emb_dev = nullptr;
     float* ple_scratch = nullptr;
-    {
+    if (has_ple) {
         basalt::kernels::PleIoOptions pio;
         pio.mode = o.ple_io == "ram" ? basalt::kernels::PleIo::Mmap : basalt::kernels::PleIo::Direct;
         pio.lock = o.ple_io == "ram";

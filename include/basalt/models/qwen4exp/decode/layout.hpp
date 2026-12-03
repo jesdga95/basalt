@@ -54,6 +54,14 @@ struct ModelGeometry {
     // MoE, on every layer
     int64_t n_expert = 512;
     int64_t n_ff = 640;
+    bool norm_topk = true;         ///< the router's ten weights are renormalised to sum to one (`expert_weights_norm`)
+
+    bool gdn_gate_silu = false;    ///< the GDN output gate is silu(z); false: sigmoid(z) (`ssm.output_gate_activation`)
+
+    // per-layer embeddings (PLE): the layer it feeds, the table's row width and the id that ends a document
+    int64_t ple_layer = 1;
+    int64_t ple_dim = 160;
+    int64_t ple_eos = 248044;
 
     int64_t hc_dim() const { return hc * n_embd; }
     /// `layer % qsa_interval == qsa_interval - 1` is full attention.  Derived, not a second list.

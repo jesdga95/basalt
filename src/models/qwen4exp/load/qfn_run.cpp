@@ -165,10 +165,10 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     const bool no_spec = cli::normalize_speculation_options(o);
     basalt::core::layer_set_shared_early(true);
     {
-        // the source tensors hold the PLE table
+        // the source tensors hold the PLE table (a pack without per-layer embeddings has neither it nor the layer's weights)
         try {
             const basalt::GgufModel model(o.native_shards);
-            if (model.find("per_layer_token_embd.weight") == nullptr) {
+            if (model.find("per_layer_token_embd.weight") == nullptr && model.find("blk.1.ple_key.weight") != nullptr) {
                 basalt::log::error("basalt generate", "%s has no per_layer_token_embd.weight", o.model.c_str());
                 return 2;
             }
@@ -202,6 +202,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             const basalt::GgufFile pack_meta(o.native_shards.front());
             const std::string refused = geometry_from_meta(pack_meta, g0);
             if (!refused.empty()) return fatal_start_error(o.model + ": " + refused);
+            select_shape(g0);
         } catch (const std::exception& e) {
             return fatal_start_error(o.model + ": " + e.what());
         }
