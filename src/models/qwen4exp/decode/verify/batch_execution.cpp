@@ -21,16 +21,21 @@
 #include <atomic>
 #include <chrono>
 #include <string>
-#include <immintrin.h>
 
 namespace basalt::core {
 using namespace verify_detail;
 
+namespace {
+/// What one row count's window and commit graphs take on the device (the largest seen: 20 MiB and a few more)
+constexpr uint64_t kBatchGraphBytes = 28ull << 20;
+}
+
 bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32_t* tokens, const int64_t* pos0,
                            std::string& err) {
     using namespace basalt::kernels;
+    if (!commit_flush(err)) return false;
     int R = 0;
-    for (int s = 0; s < S && s < 9; ++s) R += lens != nullptr ? lens[s] : 1;
+    for (int s = 0; s < S; ++s) R += lens != nullptr ? lens[s] : 1;
     if (S < 1 || S > max_t_ || R < S || R > max_t_) {
         err = "verify: batch rows out of range (init_slots)";
         return false;
@@ -52,7 +57,14 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
             return false;
         }
     refresh_ar();
+    // a row count's graphs are captured by its first window, with room made for them first (they are never warmed)
+    if (graph_room && (exec_bm_[bkey(R)] == nullptr || commit_bm_[R] == nullptr) && !graph_room(kBatchGraphBytes, err)) {
+        // the cache cannot give more: a row count that has not run lately gives up its graphs instead
+        if (!evict_batch_graph(R)) return false;
+        err.clear();
+    }
     if (!capture_batch(R, err) || !capture_commit_batch(R, err)) return false;
+    bm_used_[R] = ++bm_tick_;
     const Clock::time_point t0 = Clock::now();
     const QsaShapes s = shapes_of(g);
     const int64_t CB = 2 + max_t_;
@@ -62,7 +74,7 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
     uint32_t ple_rows[kVerifyMaxT * PLE_N_HEADS];   // (not `rows`: that is the slots of the window's rows)
     int32_t* const pk = h_pos_ + (size_t) max_t_ * g.n_head;
     int32_t* const pi = pk + (size_t) max_t_ * g.n_head_kv;
-    for (int t = 0; t < kQsaSegMaxRows + 8; ++t) h_qseg_[t] = QsaSeg{-1, 0, 0, 0};   // unused until set
+    for (int t = 0; t < kQsaSegMaxRows + kVerifyMaxT; ++t) h_qseg_[t] = QsaSeg{-1, 0, 0, 0};   // unused until set
     for (int sg = 0, r0 = 0; sg < S; ++sg) {
         const int n = lens != nullptr ? lens[sg] : 1;
         const SessionState& sx = *slots_[(size_t) slots[sg]];
@@ -77,9 +89,10 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
             const int64_t pos = pos0[sg] + j;
             h_tok_[t] = tokens[t];
             qsa_step_fill(h_step_ + t * kStepCount, pos, s);
-            for (int64_t h = 0; h < g.n_head; ++h) h_pos_[t * g.n_head + h] = (int32_t) pos;
-            for (int64_t h = 0; h < g.n_head_kv; ++h) pk[t * g.n_head_kv + h] = (int32_t) pos;
-            for (int64_t h = 0; h < g.idx_q_heads; ++h) pi[t * g.idx_q_heads + h] = (int32_t) pos;
+            const int32_t rope_pos = (int32_t) pos + ((size_t) slots[sg] < slot_rope_off_.size() ? slot_rope_off_[(size_t) slots[sg]] : 0);
+            for (int64_t h = 0; h < g.n_head; ++h) h_pos_[t * g.n_head + h] = rope_pos;
+            for (int64_t h = 0; h < g.n_head_kv; ++h) pk[t * g.n_head_kv + h] = rope_pos;
+            for (int64_t h = 0; h < g.idx_q_heads; ++h) pi[t * g.idx_q_heads + h] = rope_pos;
             if (do_ple) {
                 ngram_rows(&tokens[t], prev, 1, ss_->ple.consts, ple_rows + t * PLE_N_HEADS);
                 prev[0] = prev[1];
@@ -89,6 +102,7 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
             SegRow& e = h_segb_[t];   // the state of layer 0 of the slot's session
             e.gdn = (float*) ((uintptr_t) sx.gdn_state - (uintptr_t) sx.gdn_ord0 * gdn_floats * sizeof(float));
             e.row0 = r0; e.j = j; e.n = n; e.n_keep = n; e.slot = slots[sg]; e.pos = (int32_t) pos;
+            e.tree_parent = nullptr;   // a chain, not a tree
             last_rows_[t] = slots[sg];
             last_tokens_[t] = tokens[t];
             last_pos_b_[t] = pos;
@@ -144,14 +158,22 @@ bool Verifier::run_slot_segs(const int* rows, const int* lens, int S, const int3
     gs_split_ = false;
     if (!stage_batch(rows, lens, S, tokens, pos, err)) return false;
     const int R = last_t_;   // the window's rows
-    const bool dm = dm_ != nullptr && batch_dm_;
+    const bool dm = dm_ != nullptr && batch_dm_ && R <= kVerifyDmMaxT;
     if (dm && !dm_begin(err, nullptr)) return false;
-    if (dm && !dm_stage_places(err)) return false;
+    if (dm && !dm_stage_places(err)) {
+        release_gpu_waits(5000);
+        (void) peer_released();
+        return false;
+    }
     order_after_commit();
     set_head_keep(0);   // the slots sample with their own parameters: every row exact
     if (ar_on() && h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
     const cudaError_t le = cudaGraphLaunch(exec_bm_[bkey(R)], cs_);
-    if (le != cudaSuccess) { err = std::string("verify: batch launch: ") + cudaGetErrorString(le); return false; }
+    if (le != cudaSuccess) {
+        if (dm) { release_gpu_waits(5000); (void) peer_released(); }
+        err = std::string("verify: batch launch: ") + cudaGetErrorString(le);
+        return false;
+    }
     (void) cudaStreamQuery(cs_);
     volatile uint32_t* const seq = h_seq_;
     volatile uint32_t* const flag = h_flag_;
@@ -165,23 +187,27 @@ bool Verifier::run_slot_segs(const int* rows, const int* lens, int S, const int3
         uint32_t spins = 0;
         progress_at("verify batch: waiting for the GPU to reach layer", l);
         while (*seq < want) {
-            _mm_pause();
+            basalt::platform::cpu_relax();
             if ((++spins & 1023u) != 0) continue;
             const auto now = Clock::now();
             if (now - last_flush > std::chrono::microseconds(2000)) {
                 last_flush = now;
                 const cudaError_t q = cudaStreamQuery(cs_);
                 if (q != cudaErrorNotReady && *seq < want) {
+                    const bool drained = release_gpu_waits(5000);
                     err = "verify batch: layer " + std::to_string(l) + " never rang (" +
-                          (q == cudaSuccess ? std::string("graph finished") : std::string(cudaGetErrorString(q))) + ")";
+                          (q == cudaSuccess ? std::string("graph finished") : std::string(cudaGetErrorString(q))) + ")" +
+                          released_note(drained) + peer_released();
                     return false;
                 }
             }
             if (now - a > std::chrono::seconds(20)) {
-                err = "verify batch: timed out at layer " + std::to_string(l) + released_note(release_gpu_waits(5000));
+                err = "verify batch: timed out at layer " + std::to_string(l) + released_note(release_gpu_waits(5000)) +
+                      peer_released();
                 return false;
             }
         }
+        basalt::platform::load_fence();   // the ring was seen: what it covers is read after it
         const Clock::time_point b = Clock::now();
         cur_layer_ = want - 1;
         set_plan_slot();
@@ -194,7 +220,7 @@ bool Verifier::run_slot_segs(const int* rows, const int* lens, int S, const int3
         } else if (pool != nullptr) pool(user, h_x_, h_ids_, R, ss_->k, h_ymiss_, l);
         progress_tick();
         std::atomic_thread_fence(std::memory_order_seq_cst);
-        _mm_sfence();
+        basalt::platform::store_fence();
         if (*(volatile uint32_t*) h_flagA_ != want) {        // the pool did not publish a plan: an empty one
             sink_.counts[0] = 0;
             sink_.counts[1] = 0;
@@ -230,6 +256,7 @@ bool Verifier::commit_slots(const int* n_keep, std::string& err) {
 }
 
 bool Verifier::commit_slots_begin(const int* n_keep, std::string& err) {
+    if (!commit_flush(err)) return false;
     const OnDevice on_device(device_);
     if (!last_batch_ || last_t_ < 1) { err = "verify: commit_slots without a batch window"; return false; }
     commit_t0_ = Clock::now();

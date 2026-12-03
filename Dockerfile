@@ -33,13 +33,13 @@ FROM nvidia/cuda:${CUDA_TAG}-devel-ubuntu24.04 AS builder
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        ca-certificates cmake python3 python3-venv \
+        ca-certificates cmake git python3 python3-venv \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /opt/basalt
 COPY . /opt/basalt/
 
-RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBASALT_MODELS=all \
     && cmake --build build -j"$(nproc)" \
     && python3 -m venv .venv \
     && .venv/bin/pip install --no-cache-dir -r requirements.txt

@@ -1,3 +1,5 @@
+#include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "context.hpp"
 
@@ -57,7 +59,7 @@ int weights(Context& context) {
         // missing is held by something else: say how much was free
         cudaGetLastError();
         size_t free_b = 0, total_b = 0;
-        cudaMemGetInfo(&free_b, &total_b);
+        basalt::core::gpu_mem_info(&free_b, &total_b);
         basalt::log::error("basalt generate", "cudaMalloc(%llu) for the weight arena failed (%s): %llu MiB of %llu "
                              "MiB VRAM free on this GPU. The arena is allocated first, before the KV and expert "
                              "caches: another program (or an engine that is still exiting) holds the rest - "
@@ -124,12 +126,16 @@ int weights(Context& context) {
     int32_t* d_mrope = nullptr;
     std::vector<int32_t> mrope_host;
     if (o.vision) {
+        // one row range of the table per slot that holds an image conversation, after the identity range that every
+        // other slot's rows read (a slot's rotary positions are staged as its range's offset + cell, see
+        // Verifier::set_slot_rope_offset)
         const int64_t cells = o.max_context + 64;
-        mrope_host.resize((size_t) cells * 3);
-        for (int64_t c = 0; c < cells; ++c)
-            mrope_host[(size_t) c * 3] = mrope_host[(size_t) c * 3 + 1] = mrope_host[(size_t) c * 3 + 2] = (int32_t) c;
+        const int64_t ranges = 1 + std::min<int64_t>(std::max(o.batch, 1), basalt::kernels::kMropeSlots);
+        mrope_host.resize((size_t) (cells * ranges) * 3);
+        for (int64_t c = 0; c < cells * ranges; ++c)
+            mrope_host[(size_t) c * 3] = mrope_host[(size_t) c * 3 + 1] = mrope_host[(size_t) c * 3 + 2] = (int32_t) (c % cells);
         if (cudaMalloc(&d_mrope, mrope_host.size() * sizeof(int32_t)) != cudaSuccess ||
-            cudaMemcpy(d_mrope, mrope_host.data(), mrope_host.size() * sizeof(int32_t), cudaMemcpyHostToDevice) !=
+            basalt::core::device_copy(d_mrope, mrope_host.data(), mrope_host.size() * sizeof(int32_t), cudaMemcpyHostToDevice) !=
                 cudaSuccess) {
             basalt::log::error("basalt generate", "cannot allocate the image position table");
             return 1;

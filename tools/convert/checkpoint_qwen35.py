@@ -43,7 +43,7 @@ import model_sections as S
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 from gguf_writer import GGUFWriter  # noqa: E402
-from model_file import TENSOR_ALIGN, ModelWriter, Stream  # noqa: E402
+from model_file import TENSOR_ALIGN, Stream  # noqa: E402
 
 ARCH = "qwen35"
 TYPE_ID = {"F32": 0, "F16": 1, "Q8_0": 8, "BF16": 30, "NVFP4": 40, "F8_E4M3": 44, "NVFP4_PLANES": 45}
@@ -107,15 +107,32 @@ class Tensor:
 class Plan:
     """The pack's `gguf` tensors in checkpoint order, each with how it is made."""
 
+    ARCH = ARCH
+    TEXT_TYPE = "qwen3_5_text"
+    RULES, GLOBALS = LAYER, GLOBAL      # the layer tensors (after `layers.N.`) and the global ones
+    V_HEADS = S.GDN_V_HEADS             # the GDN value heads the checkpoint has
+    DENSE = True                        # a dense FFN: the checkpoint has no experts
+
+    def keys(self, ck: C.Checkpoint):
+        """The checkpoint tensors this plan maps, in order."""
+        return ck.order
+
+    def make_kv(self, name: str | None) -> dict:
+        return model_kv(self.ck, name)
+
+    def write_sections(self, job, w, pool) -> dict:
+        """Sections beyond `gguf` (the dense pack has none); the `meta` entries describing them."""
+        return {}
+
     def __init__(self, ck: C.Checkpoint, head: str | None = None):
         tc = ck.text
         self.ck = ck
-        if tc.get("model_type") != "qwen3_5_text":
-            raise S.ConvertError(f"config.json: text model_type {tc.get('model_type')}, expected qwen3_5_text")
-        for k in ("num_experts", "hc_count"):
+        if tc.get("model_type") != self.TEXT_TYPE:
+            raise S.ConvertError(f"config.json: text model_type {tc.get('model_type')}, expected {self.TEXT_TYPE}")
+        for k in ("num_experts", "hc_count") if self.DENSE else ("hc_count",):
             if k in tc:
                 raise S.ConvertError(f"config.json: {k} is not a dense qwen3_5 field")
-        if int(tc["linear_num_key_heads"]) != S.GDN_K_HEADS or int(tc["linear_num_value_heads"]) != S.GDN_V_HEADS \
+        if int(tc["linear_num_key_heads"]) != S.GDN_K_HEADS or int(tc["linear_num_value_heads"]) != self.V_HEADS \
                 or int(tc["linear_key_head_dim"]) != S.GDN_HEAD or int(tc["linear_value_head_dim"]) != S.GDN_HEAD:
             raise S.ConvertError("the GDN head geometry differs from the GGUF head order this converter knows")
         self.tensors: dict[str, Tensor] = {}
@@ -125,18 +142,18 @@ class Plan:
         self.amax: dict[str, float] = {}      # FP4Q tensor -> its largest |value|
         self.row_scale: dict[str, np.ndarray] = {}   # F8Q tensor -> its rows' scales (float32)
         unknown = []
-        for k in ck.order:
+        for k in self.keys(ck):
             if k.startswith("model.visual.") or QUANT_SIDE.search(k):
                 continue
             key = k[:-len("_packed")] if k.endswith(".weight_packed") else k    # compressed-tensors' NVFP4 codes
             m = re.fullmatch(r"model\.language_model\.layers\.(\d+)\.(.+)", key)
             mm = re.fullmatch(r"mtp\.layers\.0\.(.+)", key)
             if m:
-                rule, name = LAYER.get(m.group(2)), lambda r: f"blk.{m.group(1)}.{r}"
+                rule, name = self.RULES.get(m.group(2)), lambda r: f"blk.{m.group(1)}.{r}"
             elif mm:
-                rule, name = LAYER.get(mm.group(1)), lambda r: f"mtp.{r}"
+                rule, name = self.RULES.get(mm.group(1)), lambda r: f"mtp.{r}"
             else:
-                rule, name = GLOBAL.get(key), lambda r: r
+                rule, name = self.GLOBALS.get(key), lambda r: r
             if rule is None:
                 unknown.append(k)
                 continue
@@ -150,7 +167,7 @@ class Plan:
                 form = "F8"           # FP8 projections keep their codes and scale
             if form == "Q8" and packed and not mm:
                 form = "FP4"          # NVFP4 projections keep their codes and scales
-            if form == "FP4" and dt == "BF16":
+            if gname == "output.weight" and form == "FP4" and dt == "BF16":
                 form = "FP4Q" if head == "nvfp4" else "F8Q"   # a BF16 head: rounded once to FP8 rows or NVFP4
             elif gname == "output.weight" and head == "fp8":
                 raise S.ConvertError(f"--head fp8 rounds a BF16 head; {k} is {dt}")
@@ -203,17 +220,17 @@ class Plan:
 
     def _check_complete(self, tc):
         n_layers, kinds = int(tc["num_hidden_layers"]), tc["layer_types"]
-        need = [r[0] for r in GLOBAL.values()]
+        need = [r[0] for r in self.GLOBALS.values()]
         for l in range(n_layers):
             if kinds[l] not in ("linear_attention", "full_attention"):
                 raise S.ConvertError(f"config.json: layer {l} is {kinds[l]}")
-            for key, rule in LAYER.items():
+            for key, rule in self.RULES.items():
                 part = key.split(".")[0]
                 if part == "linear_attn" and kinds[l] != "linear_attention" or part == "self_attn" and kinds[l] != "full_attention":
                     continue
                 need.append(f"blk.{l}.{rule[0]}")
         if int(tc.get("mtp_num_hidden_layers", 0)) == 1:
-            need += [f"mtp.{r[0]}" for k, r in LAYER.items() if not k.startswith("linear_attn")]
+            need += [f"mtp.{r[0]}" for k, r in self.RULES.items() if not k.startswith("linear_attn")]
         missing = [n for n in need if n not in self.tensors]
         if missing:
             raise S.ConvertError(f"the checkpoint lacks {len(missing)} tensors the engine reads: " + ", ".join(missing[:8]))
@@ -228,20 +245,26 @@ class Plan:
             x = x + np.float32(1)
         if t.how == "negexp":
             x = (-np.exp(x.astype(np.float64))).astype(np.float32)
-        idx = C._index(t.how, x.shape[0], S.GDN_QK_ROWS)
+        idx = C._index(t.how, x.shape[0], S.GDN_QK_ROWS, self.V_HEADS)
         if idx is not None:
             x = x[idx]
         return np.ascontiguousarray(x, dtype=np.float32)
 
     def float_bytes(self, name) -> bytes:
         t = self.tensors[name]
+        if t.type_name == "BF16" and t.packed:   # NVFP4 values as BF16, rounded once (to nearest, ties to even)
+            x64 = self.nvfp4_values(name, reorder=True)
+            if not np.isfinite(x64).all():
+                raise S.ConvertError(f"{name} has a non-finite value")
+            out = bf16_round(x64)
+            if not np.isfinite(S._bf16_to_f32(out)).all():
+                raise S.ConvertError(f"{name} has a non-finite value")
+            return out.tobytes()
         x = self.values(name)
         if not np.isfinite(x).all():
             raise S.ConvertError(f"{name} has a non-finite value")
         if t.type_name == "F32":
             return x.astype("<f4").tobytes()
-        if t.packed:   # NVFP4 values as BF16, rounded once (to nearest, ties to even)
-            return bf16_round(self.nvfp4_values(name, reorder=True)).tobytes()
         u = x.view(np.uint32)
         if np.count_nonzero(u & 0xFFFF):
             raise S.ConvertError(f"{name}: a value that is not BF16")
@@ -275,7 +298,7 @@ class Plan:
         x = v * np.repeat(E4M3[sc], 16, axis=1)
         x = x / g if reciprocal else x * g
         if reorder:
-            idx = C._index(t.how, rows, S.GDN_QK_ROWS)
+            idx = C._index(t.how, rows, S.GDN_QK_ROWS, self.V_HEADS)
             if idx is not None:
                 x = x[idx]
         return x
@@ -292,9 +315,9 @@ class Plan:
             base = t.src[:-len(".weight_packed")] if t.src.endswith("_packed") else t.src[:-len(".weight")]
             sp, soff = self.ck.t[base + ".weight_scale"][:2]
             for r in range(0, ne1, step):
-                yield ("fp4c", str(p), off, ne0, ne1, r, min(step, ne1 - r), kind, first)
+                yield ("fp4c", str(p), off, ne0, ne1, r, min(step, ne1 - r), kind, first, self.V_HEADS)
             for r in range(0, ne1, step):
-                yield ("fp4s", str(sp), soff, ne0, ne1, r, min(step, ne1 - r), kind, first)
+                yield ("fp4s", str(sp), soff, ne0, ne1, r, min(step, ne1 - r), kind, first, self.V_HEADS)
             return
         if t.form == "FP4Q":   # (codes, scales) per row block: chunks() writes the codes, then the scale plane
             gs = float(fp4q_global(self.amax[name]))
@@ -309,7 +332,7 @@ class Plan:
         scale = float(self.ck.values(t.src[:-len(".weight")] + ".weight_scale")) if dt == "F8_E4M3" else None
         step = max(1, ROWS_PER_JOB // ne0)
         for r in range(0, ne1, step):
-            yield ("f8" if t.form == "F8" else "q8", str(p), off, dt, scale, ne0, ne1, r, min(step, ne1 - r), kind, first)
+            yield ("f8" if t.form == "F8" else "q8", str(p), off, dt, scale, ne0, ne1, r, min(step, ne1 - r), kind, first, self.V_HEADS)
 
     def chunks(self, name, pool, depth: int = 64):
         scales = []
@@ -415,13 +438,13 @@ def _job(args):
         return S.q8_0(x) if np.isfinite(x).all() else "a non-finite value"
     if args[0] in ("fp4c", "fp4s"):   # code rows as stored (value 2i in the low nibble of byte i); scale rows into their
         # tiles (rows in 128s); both with rows / columns in the GGUF head order (whole 128-value heads move)
-        op, path, off, ne0, ne1, row0, rows, kind, first = args
+        op, path, off, ne0, ne1, row0, rows, kind, first, vh = args
         per = 2 if op == "fp4c" else 16          # values per byte
         mm = np.memmap(path, dtype=np.uint8, mode="r", offset=off, shape=(ne1, ne0 // per))
         if kind == "rows":
-            u = mm[S.gdn_index(ne1, first)[row0:row0 + rows]]
+            u = mm[S.gdn_index(ne1, first, vh)[row0:row0 + rows]]
         elif kind == "cols":
-            u = mm[row0:row0 + rows][:, S.gdn_index(ne0, 0)[::per] // per]
+            u = mm[row0:row0 + rows][:, S.gdn_index(ne0, 0, vh)[::per] // per]
         else:
             u = mm[row0:row0 + rows]
         u = np.ascontiguousarray(u)
@@ -446,15 +469,15 @@ def _job(args):
             return "a non-finite value"
         codes, sc = fp4q_rows(x, np.float32(gs))
         return codes.tobytes(), sc
-    op, path, off, dt, scale, ne0, ne1, row0, rows, kind, first = args
+    op, path, off, dt, scale, ne0, ne1, row0, rows, kind, first, vh = args
     if dt == "F8_E4M3":
         mm = np.memmap(path, dtype=np.uint8, mode="r", offset=off, shape=(ne1, ne0))
     else:
         mm = np.memmap(path, dtype="<u2", mode="r", offset=off, shape=(ne1, ne0))
     if kind == "rows":
-        u = mm[S.gdn_index(ne1, first)[row0:row0 + rows]]
+        u = mm[S.gdn_index(ne1, first, vh)[row0:row0 + rows]]
     elif kind == "cols":
-        u = mm[row0:row0 + rows][:, S.gdn_index(ne0, 0)]
+        u = mm[row0:row0 + rows][:, S.gdn_index(ne0, 0, vh)]
     else:
         u = mm[row0:row0 + rows]
     u = np.ascontiguousarray(u)
@@ -476,16 +499,16 @@ def nvfp4_scale_tiles(sc: np.ndarray) -> np.ndarray:
 
 
 # ------------------------------------------------------------------ metadata
-def model_kv(ck: C.Checkpoint, name: str | None) -> dict:
+def model_kv(ck: C.Checkpoint, name: str | None, arch: str = ARCH, split: str = C.QWEN35_HF_SPLIT) -> dict:
     c, tc = ck.config, ck.text
-    A = ARCH + "."
+    A = arch + "."
     d = ck.dir
     gen = json.loads((d / "generation_config.json").read_text(encoding="utf-8")) if (d / "generation_config.json").is_file() else {}
     card = C.front_matter(d / "README.md")
     kinds = tc["layer_types"]
     rope = tc.get("rope_parameters", {})
     head = int(tc["head_dim"])
-    kv = {"general.architecture": ARCH, "general.type": "model"}
+    kv = {"general.architecture": arch, "general.type": "model"}
     if "top_k" in gen:
         kv["general.sampling.top_k"] = int(gen["top_k"])
     if "top_p" in gen:
@@ -512,7 +535,7 @@ def model_kv(ck: C.Checkpoint, name: str | None) -> dict:
         A + "block_count": int(tc["num_hidden_layers"]),
         A + "context_length": int(tc["max_position_embeddings"]),
         A + "embedding_length": int(tc["hidden_size"]),
-        A + "feed_forward_length": int(tc["intermediate_size"]),
+        A + "feed_forward_length": int(tc.get("intermediate_size", tc.get("moe_intermediate_size"))),
         A + "attention.head_count": int(tc["num_attention_heads"]),
         A + "attention.head_count_kv": int(tc["num_key_value_heads"]),
         A + "attention.key_length": head,
@@ -535,7 +558,7 @@ def model_kv(ck: C.Checkpoint, name: str | None) -> dict:
         "general.file_type": 40,
         "general.quantization_version": 2,
     })
-    kv.update(C.tokenizer_kv(ck))
+    kv.update(C.tokenizer_kv(ck, split=split))
     return kv
 
 
@@ -560,7 +583,7 @@ VISION_GLOBAL = {
 def mmproj(ck: C.Checkpoint, out: pathlib.Path, name: str) -> None:
     """The vision tower as the clip GGUF the engine's encoder reads (llama.cpp's qwen3vl_merger layout)."""
     vc = ck.config["vision_config"]
-    if vc.get("model_type") not in ("qwen3_5_vision", "qwen3_5") or vc.get("deepstack_visual_indexes"):
+    if vc.get("model_type") not in ("qwen3_5_vision", "qwen3_5_moe_vision", "qwen3_5_moe", "qwen3_5") or vc.get("deepstack_visual_indexes"):
         raise S.ConvertError("config.json: the vision tower is not the Qwen3-VL one without deepstack layers")
     pp = json.loads((ck.dir / "preprocessor_config.json").read_text(encoding="utf-8"))
     w = GGUFWriter()
@@ -649,15 +672,27 @@ class Drafter:
     def __init__(self, d, ck: C.Checkpoint):
         self.dir = pathlib.Path(d)
         self.config = json.loads((self.dir / "config.json").read_text(encoding="utf-8"))
-        if self.config.get("architectures") != ["DFlash2DraftModel"]:
-            raise S.ConvertError(f"{self.dir}: not a DFlash2DraftModel")
+        self.ubtree = self.config.get("architectures") == ["Qwen3UBTreeModel"]
+        self.generated = {}
+        if not self.ubtree and self.config.get("architectures") != ["DFlash2DraftModel"]:
+            raise S.ConvertError(f"{self.dir}: not a DFlash2DraftModel or Qwen3UBTreeModel")
         dc = self.config["dflash_config"]
+        if self.ubtree:
+            uc = self.config["ubtree_config"]
+            if (uc.get("token_factorizer") != "target_embedding_mlp" or uc.get("hidden_projection_type") != "shared"
+                    or uc.get("architecture", "cp") != "cp" or not uc.get("adds_unary_logits", True)):
+                raise S.ConvertError(f"{self.dir}: unsupported UBTree selector")
+            dc.update(conv_kernel_size=0, conv_group_size=0, selector_rank=int(uc["rank"]), selector_top_k=int(uc["candidate_k"]))
+            if not 1 <= dc["selector_top_k"] <= 64 or not 0 < dc["selector_rank"] <= 1024 or dc["selector_rank"] % 32:
+                raise S.ConvertError(f"{self.dir}: unsupported UBTree candidate count or rank")
         if int(self.config["hidden_size"]) != int(ck.text["hidden_size"]) or int(self.config["vocab_size"]) != int(ck.text["vocab_size"]):
             raise S.ConvertError(f"{self.dir}: the drafter's width or vocabulary differs from the model's")
-        if any(t >= int(ck.text["num_hidden_layers"]) for t in dc["target_layer_ids"]):
+        if any(t < 0 or t >= int(ck.text["num_hidden_layers"]) for t in dc["target_layer_ids"]):
             raise S.ConvertError(f"{self.dir}: a target layer past the model's layers")
-        if self.config.get("is_causal") is not False or set(self.config.get("layer_types", [])) != {"sliding_attention"}:
+        if not self.ubtree and (self.config.get("is_causal") is not False or set(self.config.get("layer_types", [])) != {"sliding_attention"}):
             raise S.ConvertError(f"{self.dir}: only the non-causal sliding-window drafter is converted")
+        if self.ubtree and set(self.config.get("layer_types", [])) != {"full_attention"}:
+            raise S.ConvertError(f"{self.dir}: UBTree requires full-attention draft layers")
         self.files, self.t = sorted(self.dir.glob("*.safetensors")), {}
         for f in self.files:
             head, base = S.read_safetensors_header(f)
@@ -666,7 +701,12 @@ class Drafter:
                 self.t[k] = (f, base + a_, v["dtype"], list(v["shape"]), b_ - a_)
         self.tensors, self.slices = {}, {}
         H = int(self.config["hidden_size"])
+        if self.ubtree:
+            self._ubtree_factors(ck)
         for k, (f, off, dt, shape, n) in self.t.items():
+            if self.ubtree and (re.fullmatch(r"ubtree_selector\.tied_token_factorizer\.(predecessor|successor)_mlp\.(input|output)_projection\.weight", k)
+                                or re.fullmatch(r"ubtree_selector\.depth_conditioner\.(unary|correction)_log_scale", k)):
+                continue
             if k == "fc.weight":   # one [H][H] block per target layer, so the features project as each layer ends
                 if shape != [H, H * len(dc["target_layer_ids"])]:
                     raise S.ConvertError(f"{self.dir}: fc.weight is {shape}")
@@ -677,12 +717,52 @@ class Drafter:
                 continue
             m = re.fullmatch(r"layers\.(\d+)\.(.+)", k)
             rule = DRAFTER_LAYER.get(m.group(2)) if m else DRAFTER_GLOBAL.get(k)
+            if self.ubtree and k == "ubtree_selector.hidden_projection.weight":
+                rule = ("selector.hidden.weight", "BF16")
             if rule is None:
                 raise S.ConvertError(f"{self.dir}: drafter tensor {k} has no counterpart")
             if dt != "BF16":
                 raise S.ConvertError(f"{k} is {dt}, expected BF16")
             name = "dflash." + (f"blk.{m.group(1)}.{rule[0]}" if m else rule[0])
             self.tensors[name] = Tensor(name, rule[1], k, "id", list(reversed(shape)))
+        for name, (kind, dims, _) in self.generated.items():
+            self.tensors[name] = Tensor(name, kind, name, "id", dims)
+
+    def _ubtree_factors(self, ck):
+        """Materialize the trained token MLPs against the target's BF16 embedding, in bounded row chunks."""
+        def read(name):
+            if name not in self.t:
+                raise S.ConvertError(f"{self.dir}: missing UBTree tensor {name}")
+            f, off, dt, shape, n = self.t[name]
+            if dt != "BF16":
+                raise S.ConvertError(f"{name} is {dt}, expected BF16")
+            return S._bf16_to_f32(np.fromfile(f, dtype="<u2", count=n // 2, offset=off)).reshape(shape)
+
+        dc = self.config["dflash_config"]
+        H, V, R = int(self.config["hidden_size"]), int(self.config["vocab_size"]), int(dc["selector_rank"])
+        if read("ubtree_selector.hidden_projection.weight").shape != (R, H):
+            raise S.ConvertError(f"{self.dir}: invalid UBTree hidden projection shape")
+        emb = "model.language_model.embed_tokens.weight"
+        ck.need(emb, "BF16", [V, H])
+        path, offset, _, _, _ = ck.t[emb]
+        source = np.memmap(path, dtype="<u2", mode="r", offset=offset, shape=(V, H))
+        for role, short in (("predecessor", "pred"), ("successor", "succ")):
+            prefix = f"ubtree_selector.tied_token_factorizer.{role}_mlp."
+            wi, wo = read(prefix + "input_projection.weight"), read(prefix + "output_projection.weight")
+            if wi.ndim != 2 or wi.shape[1] != H or wo.shape != (R, wi.shape[0]):
+                raise S.ConvertError(f"{self.dir}: invalid UBTree {role} factorizer shape")
+            factors = np.empty((V, R), dtype="<u2")
+            for start in range(0, V, 1024):
+                x = S._bf16_to_f32(np.asarray(source[start:start + 1024]))
+                h = S._bf16_to_f32(bf16_round(x @ wi.T))
+                h = S._bf16_to_f32(bf16_round(h / (1 + np.exp(-h))))
+                factors[start:start + len(x)] = bf16_round(h @ wo.T)
+            self.generated[f"dflash.selector.{short}"] = ("BF16", [R, V], factors.tobytes())
+        for src, dst in (("unary", "unary"), ("correction", "corr")):
+            x = read(f"ubtree_selector.depth_conditioner.{src}_log_scale")
+            if x.shape != (int(dc["block_size"]) - 1,):
+                raise S.ConvertError(f"{self.dir}: invalid UBTree depth scale shape")
+            self.generated[f"dflash.selector.{dst}_scale"] = ("F32", [len(x)], np.exp(x).astype("<f4").tobytes())
 
     def kv(self) -> dict:
         c, dc = self.config, self.config["dflash_config"]
@@ -691,7 +771,7 @@ class Drafter:
                 A + "mask_token_id": int(dc["mask_token_id"]), A + "target_layers": [int(x) for x in dc["target_layer_ids"]],
                 A + "conv_kernel": int(dc["conv_kernel_size"]), A + "conv_group": int(dc["conv_group_size"]),
                 A + "selector_rank": int(dc["selector_rank"]), A + "selector_top_k": int(dc["selector_top_k"]),
-                A + "sliding_window": int(c["sliding_window"]), A + "attention.head_count": int(c["num_attention_heads"]),
+                A + "sliding_window": int(c["max_position_embeddings"] if self.ubtree else c["sliding_window"]), A + "attention.head_count": int(c["num_attention_heads"]),
                 A + "attention.head_count_kv": int(c["num_key_value_heads"]), A + "attention.key_length": int(c["head_dim"]),
                 A + "feed_forward_length": int(c["intermediate_size"]),
                 A + "rope.freq_base": C.f32(c["rope_parameters"]["rope_theta"]), A + "attention.layer_norm_rms_epsilon": C.f32(c["rms_norm_eps"])}
@@ -702,6 +782,8 @@ class Drafter:
         return S._bf16_to_f32(u).reshape(shape)
 
     def float_bytes(self, name) -> bytes:
+        if name in self.generated:
+            return self.generated[name][2]
         t = self.tensors[name]
         x = self.values(name)
         if t.type_name == "F32":
@@ -718,7 +800,8 @@ class Drafter:
             c0, width = self.slices[name]
             jobs = (("slice", str(f), off, width, c0, ne0, r, min(step, ne1 - r)) for r in range(0, ne1, step))
         else:
-            jobs = (("q8", str(f), off, "BF16", None, ne0, ne1, r, min(step, ne1 - r), None, 0) for r in range(0, ne1, step))
+            jobs = (("q8", str(f), off, "BF16", None, ne0, ne1, r, min(step, ne1 - r), None, 0, S.GDN_V_HEADS)
+                    for r in range(0, ne1, step))
         for b in S.bounded_imap(pool, _job, jobs, depth):
             if isinstance(b, str):
                 raise S.ConvertError(f"{name}: {b}")
@@ -729,28 +812,27 @@ class Drafter:
 LICENSE = {"apache-2.0": "Apache License 2.0"}
 
 
-def build(a, Job, fingerprint, die) -> None:
+def build(a, Job, fingerprint, die, plan_cls=Plan) -> None:
     def source_entry(p):
         return {"path": p.name, "size": p.stat().st_size, "fingerprint_sha256_first_last_64mib_and_size": fingerprint(p)}
 
-    import os
     import tokenizer
     out = pathlib.Path(a.out)
-    partial = pathlib.Path(str(out) + ".partial")
     if out.exists() and not a.force:
         die(f"{out} exists (use --force to overwrite)")
     try:
         ck = C.Checkpoint(a.checkpoint)
-        plan = Plan(ck, getattr(a, "head", None))
-        name = a.name or C.front_matter(ck.dir / "README.md").get("base_model", ["Qwen3.5"])[0].split("/")[-1] + " NVFP4"
-        kv = model_kv(ck, name)
+        plan = plan_cls(ck, getattr(a, "head", None))
+        bm = C.front_matter(ck.dir / "README.md").get("base_model")
+        base = (bm if isinstance(bm, str) else bm[0]) if bm else "Qwen3.5"
+        name = a.name or base.split("/")[-1] + " NVFP4"
+        kv = plan.make_kv(name)
         drafter = Drafter(a.drafter, ck) if getattr(a, "drafter", None) else None
         if drafter:
             kv.update(drafter.kv())
     except S.ConvertError as e:
         die(str(e))
-    partial.unlink(missing_ok=True)
-    w = ModelWriter(str(partial))
+    partial, w = S.stage_pack(out)
     job = Job(w)
     ok = False
     try:
@@ -783,6 +865,7 @@ def build(a, Job, fingerprint, die) -> None:
             tv = pathlib.Path(tmp) / "text_vocab.gguf"
             text_vocab(kv, tv)
             job.file("vision/text_vocab", tv)
+            extra = plan.write_sections(job, w, pool)
             tens = {}
             every = dict(plan.tensors, **(drafter.tensors if drafter else {}))
             for n, off in zip(names, offs):
@@ -795,13 +878,14 @@ def build(a, Job, fingerprint, die) -> None:
             used = sorted({t_.how for t_ in plan.tensors.values()})
             lic = kv.get("general.license", "")
             meta = {
-                "format": "basalt", "version": 2, "name": name, "arch": ARCH,
+                "format": "basalt", "version": 2, "name": name, "arch": plan.ARCH,
                 "converter": {"tool": "tools/convert/convert.py"},
                 "sources": [{"path": p.name, "size": p.stat().st_size,
                              "fingerprint_sha256_first_last_64mib_and_size": fingerprint(p)} for p in ck.shards],
                 "gguf_kv": kv,
                 "tensors": tens,
                 "license": {"name": LICENSE.get(lic, lic)},
+                **extra,
                 "vision": {"projector": "qwen3vl_merger", "source": "the checkpoint's BF16 vision tower"},
                 "mtp": {"layers": int(ck.text.get("mtp_num_hidden_layers", 0)), "source": "the checkpoint's BF16 mtp.*, Q8_0"},
                 **({"dflash": {"source": pathlib.Path(a.drafter).name, "files": [source_entry(p) for p in drafter.files],
@@ -839,5 +923,5 @@ def build(a, Job, fingerprint, die) -> None:
             except OSError:
                 pass
             partial.unlink(missing_ok=True)
-    os.replace(partial, out)
+    S.publish_pack(partial, out, a.force)
     print(f"done: {len(job.rows)} sections, {out.stat().st_size / (1 << 30):.3f} GiB, {time.time() - job.t0:.1f} s -> {out}")

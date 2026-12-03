@@ -2,7 +2,7 @@ name: community review
 
 # Decides what happens to a community benchmark pull request: deterministic gate first, a model review only if the
 # gate passed, then labels, a comment or a squash merge. The privileged context never runs anything from the PR:
-# it checks out the base commit and reads the PR's run files as data through the API. See docs/development/community-automerge.md.
+# it checks out the base commit and reads the PR's run files as data through the API. See docs/ci/community-automerge.md.
 on:
   pull_request_target:
     types: [opened, synchronize, reopened, ready_for_review]
@@ -77,7 +77,7 @@ jobs:
         env:
           LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
           LLM_BASE_URL: ${{ vars.LLM_BASE_URL }}
-          LLM_DEFAULT_MODEL: ${{ vars.LLM_DEFAULT_MODEL }}
+          CODE_REVIEW_MODEL: ${{ vars.CODE_REVIEW_MODEL }}
         run: python3 tools/llm_review.py "${RUNNER_TEMP}/gate.json" "${RUNNER_TEMP}/outcome.json"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -133,8 +133,14 @@ jobs:
           set -euo pipefail
           plan="${RUNNER_TEMP}/plan.json"
           marker='<!-- community-gate -->'
-          for l in "community: needs review" "community: rejected" "community: needs changes" "community: automatic merge"; do
-            gh label create "$l" --repo "${GITHUB_REPOSITORY}" --color F9D0C4 --force >/dev/null
+          declare -A about=(
+            [community-needs-review]="Community run: a person reviews it"
+            [community-rejected]="Community run: rejected by the review"
+            [community-needs-changes]="Community run: the gate found something to fix"
+            [community-auto-merge]="Community run: passed the gate and the review, merged automatically"
+          )
+          for l in "community-needs-review" "community-rejected" "community-needs-changes" "community-auto-merge"; do
+            gh label create "$l" --repo "${GITHUB_REPOSITORY}" --color F9D0C4 --description "${about[$l]}" --force >/dev/null
             if jq -e --arg l "$l" '.labels | index($l)' "$plan" >/dev/null; then
               gh pr edit "${PR}" --repo "${GITHUB_REPOSITORY}" --add-label "$l"
             else

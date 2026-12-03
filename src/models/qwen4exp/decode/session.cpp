@@ -3,6 +3,7 @@
 #include "basalt/models/qwen4exp/kernels/mrope.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
+#include <algorithm>
 
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/kernels/elementwise.hpp"
@@ -106,10 +107,21 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     uint8_t* qp = (uint8_t*) s.qsa_state_arena;
     // a layer whose pinned RAM could not be had (KV streaming's host copy) is half-built: going on would have the
     // attention read null host pointers at the first request ("illegal memory access"), so the session fails here
+    QsaKvGroup group;   // the layers' pool arrays share one range (elastic states)
+    group.layers = s.qsa_alloc;
+    qsa_set_kv_group(&group);
     for (int64_t j = 0; j < s.qsa_alloc; ++j)
         if (qsa_state_init(g, max_cells, qp + (j == 0 ? 0 : first + (uint64_t) (j - 1) * rest),
-                           s.qsa_states[s.qsa_ord0 + j], j == 0 ? nullptr : &s.qsa_states[s.qsa_ord0]) == 0)
+                           s.qsa_states[s.qsa_ord0 + j], j == 0 ? nullptr : &s.qsa_states[s.qsa_ord0]) == 0) {
+            qsa_set_kv_group(nullptr);
+            s.kv_group = group.arena;
+            session_release(s);
+            delete[] s.qsa_states;
+            s.qsa_states = nullptr;
             return 0;
+        }
+    qsa_set_kv_group(nullptr);
+    if (group.arena != nullptr) { s.kv_group = group.arena; s.kv_extra.push_back(group.arena); }
     qsa_buffers_init(g, max_cells, s.qsa_buf_arena, s.qsa_bufs);
 
     s.moe_arena = take(moe_buffers_bytes(g, k));
@@ -123,13 +135,101 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     return used;
 }
 
-void session_release(SessionState& s) {
-    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j) qsa_state_release(s.qsa_states[s.qsa_ord0 + j]);
-    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
-        if (s.qsa_states[j].owns_rope) {
-            basalt::kernels::rope_table_release(s.qsa_states[j].cos_tab);
-            s.qsa_states[j].owns_rope = false;
+uint64_t slot_state_bytes(const ModelGeometry& g, int64_t max_cells, int64_t layer_lo, int64_t layer_hi) {
+    if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
+    if (layer_lo < 0) layer_lo = 0;
+    const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
+    const int64_t q_lo = layer_lo / I, q_hi = layer_hi / I;
+    const int64_t q_n = std::max<int64_t>(q_hi - q_lo, g.n_qsa_layers() > 0 ? 1 : 0);
+    const int64_t gdn_n = std::max<int64_t>((layer_hi - layer_lo) - std::max<int64_t>(q_hi - q_lo, 0), 0);
+    uint64_t n = 0;
+    n += align_up((uint64_t) gdn_n * gdn_state_floats(g) * 4, SESSION_STATE_ALIGN);
+    if (g.n_qsa_layers() > 0) n += align_up((uint64_t) q_n * qsa_state_bytes(g, max_cells, false), SESSION_STATE_ALIGN);
+    n += align_up(ple_hist_bytes(), SESSION_STATE_ALIGN);
+    return n + 4096;
+}
+
+uint64_t slot_state_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
+                         const SessionState& rope_from, int64_t layer_lo, int64_t layer_hi) {
+    if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
+    if (layer_lo < 0) layer_lo = 0;
+    uint8_t* p = (uint8_t*) base;
+    uint64_t used = 0;
+    auto take = [&](uint64_t bytes) {
+        uint8_t* r = p + used;
+        used = align_up(used + bytes, SESSION_STATE_ALIGN);
+        return r;
+    };
+    s.max_cells = max_cells;
+    s.k = k;
+    s.layer_lo = layer_lo;
+    s.layer_hi = layer_hi;
+    const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
+    const int64_t q_n_range = layer_hi / I - layer_lo / I;
+    s.qsa_ord0 = layer_lo / I;
+    s.qsa_alloc = std::max<int64_t>(q_n_range, g.n_qsa_layers() > 0 ? 1 : 0);
+    s.gdn_ord0 = layer_lo - layer_lo / I;
+    s.gdn_alloc = std::max<int64_t>((layer_hi - layer_lo) - q_n_range, 0);
+    s.gdn_state = (float*) take((uint64_t) s.gdn_alloc * gdn_state_floats(g) * 4);
+    const uint64_t rest = qsa_state_bytes(g, max_cells, false);
+    s.qsa_state_arena = take(g.n_qsa_layers() > 0 ? (uint64_t) s.qsa_alloc * rest : 0);
+    s.qsa_states = new QsaState[(size_t) g.n_qsa_layers()]();
+    uint8_t* qp = (uint8_t*) s.qsa_state_arena;
+    const QsaState* rope = &rope_from.qsa_states[rope_from.qsa_primary()];
+    QsaKvGroup group;   // the layers' pool arrays share one range (elastic states)
+    group.layers = s.qsa_alloc;
+    qsa_set_kv_group(&group);
+    for (int64_t j = 0; j < s.qsa_alloc; ++j)
+        if (qsa_state_init(g, max_cells, qp + (uint64_t) j * rest, s.qsa_states[s.qsa_ord0 + j], rope) == 0) {
+            qsa_set_kv_group(nullptr);
+            s.kv_group = group.arena;
+            session_release(s);
+            delete[] s.qsa_states;
+            s.qsa_states = nullptr;
+            return 0;
         }
+    qsa_set_kv_group(nullptr);
+    if (group.arena != nullptr) { s.kv_group = group.arena; s.kv_extra.push_back(group.arena); }
+    s.ple_hist = (float*) take(ple_hist_bytes());
+    return used;
+}
+
+void slot_state_remap(SessionState& s) {
+    // the state's ranges were backed again, zeroed: the page tables start as the identity, as qsa_state_init left them
+    for (int64_t j = 0; j < s.qsa_alloc; ++j) {
+        QsaState& st = s.qsa_states[s.qsa_ord0 + j];
+        if (st.kv_mode != 0 || st.page_table == nullptr || st.n_pages <= 0) continue;
+        std::vector<int32_t> tab((size_t) st.n_pages);
+        for (int64_t i = 0; i < st.n_pages; ++i) tab[(size_t) i] = (int32_t) (i * st.page_mul);
+        cudaMemcpy(st.page_table, tab.data(), tab.size() * 4, cudaMemcpyHostToDevice);
+    }
+    s.ple_prev[0] = -1;
+    s.ple_prev[1] = -1;
+    s.ple_token = -1;
+}
+
+void slot_state_zero(SessionState& s, const ModelGeometry& g, void* stream) {
+    cudaStream_t cs = (cudaStream_t) stream;
+    cudaMemsetAsync(s.gdn_state, 0, (size_t) s.gdn_alloc * gdn_state_floats(g) * 4, cs);
+    for (int64_t j = 0; j < s.qsa_alloc; ++j) qsa_state_zero(s.qsa_states[s.qsa_ord0 + j], g, stream);
+    cudaMemsetAsync(s.ple_hist, 0, (size_t) ple_hist_bytes(), cs);
+    s.ple_prev[0] = -1;
+    s.ple_prev[1] = -1;
+    s.ple_token = -1;
+}
+
+void session_release(SessionState& s) {
+    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j) {
+        QsaState& q = s.qsa_states[s.qsa_ord0 + j];
+        if (q.owns_rope) {
+            basalt::kernels::rope_table_release(q.cos_tab);
+            q.owns_rope = false;
+        }
+        qsa_state_release(q);
+    }
+    s.kv_extra.erase(std::remove(s.kv_extra.begin(), s.kv_extra.end(), s.kv_group), s.kv_extra.end());
+    delete s.kv_group;
+    s.kv_group = nullptr;
 }
 
 int64_t session_kv_cells(const SessionState& s) {
@@ -360,6 +460,7 @@ bool session_capture(const WeightTable& tables, const ModelGeometry& g, SessionS
                 return false;
             }
             if (cudaStreamBeginCapture(cs, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+                cudaStreamDestroy(cs);
                 err = "session_capture: begin failed at layer " + std::to_string(l);
                 return false;
             }
@@ -372,6 +473,10 @@ bool session_capture(const WeightTable& tables, const ModelGeometry& g, SessionS
                                                   s.block, (void*) cs, err, s.db, s.ple.ready() ? &s.ple : nullptr,
                                                   half, stage_prefix);
             if (!ok) {
+                cudaGraph_t bad = nullptr;
+                cudaStreamEndCapture(cs, &bad);
+                if (bad != nullptr) cudaGraphDestroy(bad);
+                cudaStreamDestroy(cs);
                 err = "session_capture: " + std::string(what) + " layer " + std::to_string(l) + ": " + err;
                 return false;
             }
@@ -379,27 +484,34 @@ bool session_capture(const WeightTable& tables, const ModelGeometry& g, SessionS
             const cudaError_t ce = cudaStreamEndCapture(cs, &graph);
             cudaStreamDestroy(cs);
             if (ce != cudaSuccess) {
+                if (graph != nullptr) cudaGraphDestroy(graph);
                 err = "session_capture: " + std::string(what) + " layer " + std::to_string(l) + ": " +
                       cudaGetErrorString(ce) + " (a synchronous call in the layer?)";
                 return false;
             }
             if (cudaGraphInstantiate(out, graph, 0) != cudaSuccess) {
+                cudaGraphDestroy(graph);
                 err = "session_capture: instantiate failed at layer " + std::to_string(l);
                 return false;
             }
             cudaGraphDestroy(graph);
             return true;
         };
-        if (!capture(/*post=*/false, &gr.execs[l], "pre")) return false;
-        if (!capture(/*post=*/true, &gr.posts[l], "post")) return false;
+        auto fail = [&]() {
+            gr.n = l + 1;
+            session_graphs_free(gr);
+            return false;
+        };
+        if (!capture(/*post=*/false, &gr.execs[l], "pre")) return fail();
+        if (!capture(/*post=*/true, &gr.posts[l], "post")) return fail();
         if (split) {
-            if (!capture(/*post=*/false, &gr.preA[l], "preA", /*half=*/1)) return false;
-            if (!capture(/*post=*/false, &gr.preB[l], "preB", /*half=*/2)) return false;
+            if (!capture(/*post=*/false, &gr.preA[l], "preA", /*half=*/1)) return fail();
+            if (!capture(/*post=*/false, &gr.preB[l], "preB", /*half=*/2)) return fail();
             // Prefixes 1..5, ALL through the new parameter - including the fifth, so that it and the fourth
             // differ only in the one stage between them and not in how many nodes their graphs carry.
             for (int k = 1; k <= 5; ++k)
                 if (!capture(/*post=*/false, &gr.preP[k - 1][l], "preP", /*half=*/0, /*stage_prefix=*/k))
-                    return false;
+                    return fail();
         }
         ++gr.n;
         if (qsa) ++qsa_index;
@@ -620,7 +732,8 @@ bool session_replay_stage_prefixes(const ModelGeometry& g, int64_t pos, int32_t 
 
 void session_graphs_free(SessionGraphs& gr) {
     if (gr.execs) {
-        for (int64_t i = 0; i < gr.n; ++i) cudaGraphExecDestroy(gr.execs[i]);
+        for (int64_t i = 0; i < gr.n; ++i)
+            if (gr.execs[i] != nullptr) cudaGraphExecDestroy(gr.execs[i]);
         delete[] gr.execs;
     }
     if (gr.posts) {
@@ -1048,11 +1161,12 @@ bool session_run_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, Se
                 return false;
             }
         }
+        basalt::platform::load_fence();   // the ring was seen: what it covers is read after it
         const auto t1 = Clock::now();
         progress_at("token: the CPU experts of layer", l);
         if (pool != nullptr) pool(user, s.db->h_x_f, s.db->h_ids, s.db->h_weights, g.n_embd, s.k, y_miss_host);
         std::atomic_thread_fence(std::memory_order_seq_cst);
-        _mm_sfence();
+        basalt::platform::store_fence();
         *flag = want;
         const auto t2 = Clock::now();
         tg.ms_wait += std::chrono::duration<double, std::milli>(t1 - t0).count();

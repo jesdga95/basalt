@@ -2,6 +2,7 @@
 // the bytes the prompt spells (header-only, CPU).
 #include "program/serve/prefix_anchor.hpp"
 
+#include <climits>
 #include <cstdio>
 #include <map>
 #include <string>
@@ -9,6 +10,7 @@
 
 using basalt::program::serve::HeldMeet;
 using basalt::program::serve::meet_held;
+using basalt::program::serve::respell_before_media;
 using basalt::program::serve::respell_fits;
 using basalt::program::serve::shared_start;
 using basalt::program::serve::slot_cover;
@@ -38,7 +40,7 @@ int64_t cover(const Ids& prompt, const Ids& held, bool respell = true) {
 }
 }  // namespace
 
-int main() {
+int run_prefix_anchor_test() {
     {   // the model wrote a, b; the prompt reads ab: the slot's ids stand for the prompt's
         const Ids held = {10, 11, 1, 2}, prompt = {10, 11, 3, 4, 5, 6};
         const HeldMeet m = meet(prompt, held);
@@ -46,6 +48,18 @@ int main() {
         Ids out;
         splice_held(held.data(), m, prompt.data(), (int64_t) prompt.size(), out);
         check(out == Ids({10, 11, 1, 2, 4, 5, 6}), "the prompt becomes the held ids, then its own tokens from the boundary");
+    }
+    {
+        // The reply's text is respelled, then an image is added later in the prompt.
+        const Ids held = {10, 11, 1, 2}, prompt = {10, 11, 3, 4, 5, 12, 6};
+        const HeldMeet m = meet(prompt, held);
+        check(m.held == 4 && m.resume == 3 && m.respelled(), "a held text reply meets before the later image");
+        check(respell_before_media(m, 5) && respell_before_media(m, 3) && respell_before_media(m, -1),
+              "an image at or after the resume boundary does not block respelling");
+        check(!respell_before_media(m, 2), "an image before the resume boundary blocks respelling");
+        Ids out;
+        splice_held(held.data(), m, prompt.data(), (int64_t) prompt.size(), out);
+        check(out == Ids({10, 11, 1, 2, 4, 5, 12, 6}), "respelling preserves the later image and the text after it");
     }
     {   // two tokens of the model's one newline pair against the tokenizer's one token
         const Ids held = {10, 5, 5}, prompt = {10, 7, 6};
@@ -102,5 +116,7 @@ int main() {
     check(respell_fits(7, 6, 16, 8 + 7 + 16), "a longer prompt that leaves max_new room is taken");
     check(!respell_fits(7, 6, 16, 8 + 6 + 16), "a longer prompt that leaves no max_new room is not");
     check(respell_fits(6, 6, 16, 8 + 6 + 16 - 100), "a prompt that does not grow always fits");
+    check(!respell_fits(7, 6, LLONG_MAX, 1024), "respell_fits does not overflow on LLONG_MAX want");
+    check(!respell_fits(7, 6, 1, 4), "respell_fits refuses contexts smaller than the 8-token guard");
     return failures == 0 ? 0 : 1;
 }

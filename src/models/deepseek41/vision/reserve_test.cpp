@@ -7,6 +7,7 @@
 // left behind, and the small picture still reserves. With the room given back (what the expert tier's lend does), the
 // same encoder encodes both pictures bit for bit as the fresh ones did. Exit status 77 without a CUDA device, 1 when a
 // check fails.
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/deepseek41/vision.hpp"
 
 #include <cuda_runtime.h>
@@ -141,7 +142,8 @@ Picture picture(int w, int h, uint32_t seed, const basalt::vision::Mmproj& mp) {
     return p;
 }
 
-// Holds device memory until no more than `left` bytes stay free.
+// Holds device memory until no more than `left` bytes stay free to allocate: an integrated GPU's driver also hands out
+// the host's RAM, past what gpu_mem_info lets a plan spend.
 struct Fill {
     std::vector<void*> held;
     size_t free_after = 0;
@@ -150,6 +152,8 @@ struct Fill {
         for (;;) {
             size_t free_b = 0, total_b = 0;
             cudaMemGetInfo(&free_b, &total_b);
+            if (basalt::core::current_device_integrated())
+                free_b = std::min(total_b, std::max<size_t>(free_b, (size_t) basalt::platform::available_memory()));
             free_after = free_b;
             if (free_b <= left) break;
             const size_t want = std::min(chunk, free_b - left);

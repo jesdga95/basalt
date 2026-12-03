@@ -1,6 +1,7 @@
-// src/models/inkling2/kernels/prompt_ops.cu - the prompt path's small kernels: the experts' plan as a stable counting sort
-// of a chunk's (row, slot) pairs by expert, and the staged sliding-window keys moved into the window rings.
+// src/models/inkling2/kernels/prompt_ops.cu - the prompt path's small kernels: the staged sliding-window keys moved into
+// the window rings, the rows' positions, the experts' remap and combine.
 #include "basalt/models/inkling2/prompt_kernels.hpp"
+#include "basalt/prefill/q8_gemm.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -12,86 +13,9 @@
 namespace basalt::models::inkling2 {
 namespace {
 
-constexpr int kSortPairs = 1024;   // pairs a counting block takes
-constexpr int kMaxExpert = 512;
-
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) throw std::runtime_error(std::string("inkling2 ") + what + ": " + cudaGetErrorString(e));
-}
-
-int sort_blocks(int pairs) { return (pairs + kSortPairs - 1) / kSortPairs; }
-
-// Block b counts the experts of pairs [b kSortPairs, (b + 1) kSortPairs).
-__global__ void __launch_bounds__(256) sort_count_kernel(const int32_t* __restrict__ ids, int pairs, int n_expert,
-                                                         int32_t* __restrict__ counts) {
-    __shared__ int32_t hist[kMaxExpert];
-    for (int e = threadIdx.x; e < n_expert; e += blockDim.x) hist[e] = 0;
-    __syncthreads();
-    const int lo = blockIdx.x * kSortPairs, hi = min(pairs, lo + kSortPairs);
-    for (int i = lo + threadIdx.x; i < hi; i += blockDim.x)
-        if (ids[i] >= 0) atomicAdd(&hist[ids[i]], 1);   // a pair another card computes has no expert here
-    __syncthreads();
-    for (int e = threadIdx.x; e < n_expert; e += blockDim.x) counts[(size_t) blockIdx.x * n_expert + e] = hist[e];
-}
-
-// One block: each expert's first entry (bounds) and each counting block's first entry of each expert (counts, in place).
-__global__ void __launch_bounds__(kMaxExpert) sort_scan_kernel(int32_t* __restrict__ counts, int n_blocks, int n_expert,
-                                                               int pairs, int32_t* __restrict__ bounds) {
-    __shared__ int32_t total[kMaxExpert];
-    __shared__ int32_t all;
-    const int e = threadIdx.x;
-    int run = 0;
-    if (e < n_expert)
-        for (int b = 0; b < n_blocks; ++b) {
-            const int c = counts[(size_t) b * n_expert + e];
-            counts[(size_t) b * n_expert + e] = run;
-            run += c;
-        }
-    total[e] = e < n_expert ? run : 0;
-    __syncthreads();
-    if (e == 0) {
-        int at = 0;
-        for (int x = 0; x < n_expert; ++x) {
-            const int t = total[x];
-            total[x] = at;
-            at += t;
-        }
-        all = at;
-    }
-    __syncthreads();
-    if (e < n_expert) {
-        bounds[e] = total[e];
-        for (int b = 0; b < n_blocks; ++b) counts[(size_t) b * n_expert + e] += total[e];
-    }
-    if (e == 0) bounds[n_expert] = all;
-}
-
-// One warp a counting block: its pairs in order, 32 at a time; a pair's place is its expert's next entry plus the lanes
-// before it with the same expert, so the entries of an expert keep the pairs' order.
-__global__ void __launch_bounds__(32) sort_scatter_kernel(const int32_t* __restrict__ ids, int pairs, int k, int n_expert,
-                                                          const int32_t* __restrict__ counts, int32_t* __restrict__ tok,
-                                                          int32_t* __restrict__ dst, int32_t* __restrict__ exp) {
-    __shared__ int32_t next[kMaxExpert];
-    const int lane = threadIdx.x;
-    for (int e = lane; e < n_expert; e += 32) next[e] = counts[(size_t) blockIdx.x * n_expert + e];
-    __syncwarp();
-    const int lo = blockIdx.x * kSortPairs, hi = min(pairs, lo + kSortPairs);
-    for (int i0 = lo; i0 < hi; i0 += 32) {
-        const int i = i0 + lane;
-        const int e = i < hi ? ids[i] : -1;
-        const unsigned same = __match_any_sync(0xffffffffu, e);
-        const int rank = __popc(same & ((1u << lane) - 1u));
-        if (e >= 0) {
-            const int at = next[e] + rank;
-            tok[at] = i / k;
-            dst[at] = i;
-            exp[at] = e;
-        }
-        __syncwarp();
-        if (e >= 0 && rank == 0) next[e] += __popc(same);
-        __syncwarp();
-    }
 }
 
 // One 16-byte piece of one position's cell (its key or value rows of every head): x = position, y = (value).
@@ -119,24 +43,6 @@ void prompt_rows(int32_t* pos, int64_t pos0, int rows, int32_t* bounds, void* st
     if (rows <= 0) return;
     prompt_rows_kernel<<<(rows + 255) / 256, 256, 0, (cudaStream_t) stream>>>(pos, pos0, rows, bounds);
     check("prompt_rows");
-}
-
-size_t moe_sort_scratch(int pairs, int n_expert) { return (size_t) sort_blocks(pairs) * (size_t) n_expert * sizeof(int32_t); }
-
-void moe_sort(const int32_t* ids, int rows, int k, int n_expert, void* scratch, int32_t* bounds, int32_t* tok, int32_t* dst,
-              int32_t* exp, void* stream) {
-    const int pairs = rows * k;
-    if (pairs <= 0) return;
-    if (n_expert > kMaxExpert) throw std::runtime_error("inkling2 moe_sort: more than 512 experts");
-    cudaStream_t s = (cudaStream_t) stream;
-    int32_t* counts = static_cast<int32_t*>(scratch);
-    const int nb = sort_blocks(pairs);
-    sort_count_kernel<<<nb, 256, 0, s>>>(ids, pairs, n_expert, counts);
-    check("moe_sort/count");
-    sort_scan_kernel<<<1, kMaxExpert, 0, s>>>(counts, nb, n_expert, pairs, bounds);
-    check("moe_sort/scan");
-    sort_scatter_kernel<<<nb, 32, 0, s>>>(ids, pairs, k, n_expert, counts, tok, dst, exp);
-    check("moe_sort/scatter");
 }
 
 namespace {
@@ -285,43 +191,71 @@ __global__ void __launch_bounds__(32 * kCdW) ctrl_down_prompt_kernel(const float
     }
 }
 
-// 64 rows x 32 channels per block (4 warps, each 16 rows x 32 channels gain+forget).
-constexpr int kCuT = 64, kCuC = 32, kCuK = 64, kCuW = 4;
+// 64 rows x 64 channels per block (8 warps, 35.8 KiB SMEM -> 3 CTAs/SM):
+// stages tanh(g) and 1-tanh(f) through shared memory so each warp reads/writes 1 contiguous row (256B float2x32 coalesced!) at a time.
+constexpr int kCuT = 64, kCuC = 64, kCuK = 64, kCuW = 8;
 constexpr int kCuHS = kCuK + 4, kCuWS = kCuK + 8;
 static_assert(kWidth % kCuC == 0, "kWidth must be a multiple of kCuC");
 
-__global__ void __launch_bounds__(32 * kCuW) ctrl_up_blend_prompt_kernel(const float* __restrict__ dest,
-                                                                         const float* __restrict__ msg,
-                                                                         const float* __restrict__ hid,
-                                                                         const uint16_t* __restrict__ w_gf,
-                                                                         float* __restrict__ out, int rows, int rank) {
-    __shared__ __align__(16) float hs[kCuT][kCuHS];
-    __shared__ __align__(16) uint16_t wg[kCuC][kCuWS];
-    __shared__ __align__(16) uint16_t wf[kCuC][kCuWS];
+__global__ void __launch_bounds__(32 * kCuW, 3)
+ctrl_up_blend_prompt_kernel(const float* __restrict__ dest, const float* __restrict__ msg,
+                            const float* __restrict__ hid, const uint16_t* __restrict__ w_gf,
+                            float* __restrict__ out, int rows, int rank) {
+    union Smem {
+        struct {
+            alignas(16) float hs[kCuT][kCuHS];
+            alignas(16) uint16_t wg[kCuC][kCuWS];
+            alignas(16) uint16_t wf[kCuC][kCuWS];
+        } mma;
+        struct {
+            alignas(16) float sg[kCuT][kCuHS];
+            alignas(16) float sf[kCuT][kCuHS];
+        } epi;
+    };
+    __shared__ __align__(16) Smem sm;
+    auto& hs = sm.mma.hs;
+    auto& wg = sm.mma.wg;
+    auto& wf = sm.mma.wf;
     const int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31, g = lane >> 2, c = lane & 3;
+    const int wtk = wid >> 1, wc = wid & 1;
     const int t0 = (int) blockIdx.x * kCuT, c0 = (int) blockIdx.y * kCuC;
 
     float acc_g[4][4] = {}, acc_f[4][4] = {};
     for (int k0 = 0; k0 < rank; k0 += kCuK) {
         const int kend = min(kCuK, rank - k0);
-        for (int q = tid; q < kCuT * (kCuK / 4); q += 32 * kCuW) {
-            const int r = q / (kCuK / 4), k4 = (q % (kCuK / 4)) * 4;
-            *reinterpret_cast<float4*>(&hs[r][k4]) =
-                k4 < kend ? *reinterpret_cast<const float4*>(hid + (size_t) min(t0 + r, rows - 1) * rank + k0 + k4)
-                          : make_float4(0.f, 0.f, 0.f, 0.f);
-        }
-        for (int q = tid; q < kCuC * (kCuK / 8); q += 32 * kCuW) {
-            const int r = q / (kCuK / 8), k8 = (q % (kCuK / 8)) * 8;
-            *reinterpret_cast<uint4*>(&wg[r][k8]) =
-                k8 < kend ? *reinterpret_cast<const uint4*>(w_gf + (size_t) (c0 + r) * rank + k0 + k8)
-                          : make_uint4(0u, 0u, 0u, 0u);
-            *reinterpret_cast<uint4*>(&wf[r][k8]) =
-                k8 < kend ? *reinterpret_cast<const uint4*>(w_gf + (size_t) (kWidth + c0 + r) * rank + k0 + k8)
-                          : make_uint4(0u, 0u, 0u, 0u);
+        if (kend == kCuK) {
+#pragma unroll
+            for (int q = tid; q < kCuT * (kCuK / 4); q += 32 * kCuW) {
+                const int r = q / (kCuK / 4), k4 = (q % (kCuK / 4)) * 4;
+                cp16_cg(&hs[r][k4], hid + (size_t) min(t0 + r, rows - 1) * rank + k0 + k4);
+            }
+#pragma unroll
+            for (int q = tid; q < kCuC * (kCuK / 8); q += 32 * kCuW) {
+                const int r = q / (kCuK / 8), k8 = (q % (kCuK / 8)) * 8;
+                cp16_cg(&wg[r][k8], w_gf + (size_t) (c0 + r) * rank + k0 + k8);
+                cp16_cg(&wf[r][k8], w_gf + (size_t) (kWidth + c0 + r) * rank + k0 + k8);
+            }
+            asm volatile("cp.async.commit_group; cp.async.wait_group 0;" ::);
+        } else {
+            for (int q = tid; q < kCuT * (kCuK / 4); q += 32 * kCuW) {
+                const int r = q / (kCuK / 4), k4 = (q % (kCuK / 4)) * 4;
+                *reinterpret_cast<float4*>(&hs[r][k4]) =
+                    k4 < kend ? *reinterpret_cast<const float4*>(hid + (size_t) min(t0 + r, rows - 1) * rank + k0 + k4)
+                              : make_float4(0.f, 0.f, 0.f, 0.f);
+            }
+            for (int q = tid; q < kCuC * (kCuK / 8); q += 32 * kCuW) {
+                const int r = q / (kCuK / 8), k8 = (q % (kCuK / 8)) * 8;
+                *reinterpret_cast<uint4*>(&wg[r][k8]) =
+                    k8 < kend ? *reinterpret_cast<const uint4*>(w_gf + (size_t) (c0 + r) * rank + k0 + k8)
+                              : make_uint4(0u, 0u, 0u, 0u);
+                *reinterpret_cast<uint4*>(&wf[r][k8]) =
+                    k8 < kend ? *reinterpret_cast<const uint4*>(w_gf + (size_t) (kWidth + c0 + r) * rank + k0 + k8)
+                              : make_uint4(0u, 0u, 0u, 0u);
+            }
         }
         __syncthreads();
-        const float* ha = &hs[wid * 16 + g][2 * c];
-        const float* hb = &hs[wid * 16 + 8 + g][2 * c];
+        const float* ha = &hs[wtk * 16 + g][2 * c];
+        const float* hb = &hs[wtk * 16 + 8 + g][2 * c];
 #pragma unroll
         for (int k = 0; k < kCuK; k += 8) {
             if (k >= kend) break;
@@ -332,8 +266,8 @@ __global__ void __launch_bounds__(32 * kCuW) ctrl_up_blend_prompt_kernel(const f
             const unsigned l2 = tf32_of(fa.y - __uint_as_float(a2)), l3 = tf32_of(fb.y - __uint_as_float(a3));
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                const unsigned vg = *reinterpret_cast<const unsigned*>(&wg[j * 8 + g][k + 2 * c]);
-                const unsigned vf = *reinterpret_cast<const unsigned*>(&wf[j * 8 + g][k + 2 * c]);
+                const unsigned vg = *reinterpret_cast<const unsigned*>(&wg[wc * 32 + j * 8 + g][k + 2 * c]);
+                const unsigned vf = *reinterpret_cast<const unsigned*>(&wf[wc * 32 + j * 8 + g][k + 2 * c]);
                 mma_tf32_2(acc_g[j], a0, a1, a2, a3, l0, l1, l2, l3, vg);
                 mma_tf32_2(acc_f[j], a0, a1, a2, a3, l0, l1, l2, l3, vf);
             }
@@ -341,25 +275,34 @@ __global__ void __launch_bounds__(32 * kCuW) ctrl_up_blend_prompt_kernel(const f
         __syncthreads();
     }
 
-    const int ta = t0 + wid * 16 + g, tb = ta + 8;
+    // Reuse shared memory via Smem::epi to stage sg[64][68] and sf[64][68] for 100% coalesced row-wise HBM access.
+    auto& sg = sm.epi.sg;
+    auto& sf = sm.epi.sf;
+    const int ra = wtk * 16 + g, rb = ra + 8;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-        const int col = c0 + j * 8 + 2 * c;
-        if (ta < rows) {
-            const size_t off = (size_t) ta * kWidth + col;
+        const int lc = wc * 32 + j * 8 + 2 * c;
+        *reinterpret_cast<float2*>(&sg[ra][lc]) = make_float2(tanhf(acc_g[j][0]), tanhf(acc_g[j][1]));
+        *reinterpret_cast<float2*>(&sf[ra][lc]) = make_float2(1.f - tanhf(acc_f[j][0]), 1.f - tanhf(acc_f[j][1]));
+        *reinterpret_cast<float2*>(&sg[rb][lc]) = make_float2(tanhf(acc_g[j][2]), tanhf(acc_g[j][3]));
+        *reinterpret_cast<float2*>(&sf[rb][lc]) = make_float2(1.f - tanhf(acc_f[j][2]), 1.f - tanhf(acc_f[j][3]));
+    }
+    __syncthreads();
+
+    // Now each of the 8 warps processes 8 rows sequentially; within each row, 32 lanes read/write 256 contiguous bytes (float2 per lane)!
+    const int lc2 = 2 * lane;
+    const int col = c0 + lc2;
+#pragma unroll
+    for (int ri = 0; ri < 8; ++ri) {
+        const int r = wid * 8 + ri;
+        const int gr = t0 + r;
+        if (gr < rows) {
+            const size_t off = (size_t) gr * kWidth + col;
             const float2 d = *reinterpret_cast<const float2*>(dest + off);
             const float2 m = *reinterpret_cast<const float2*>(msg + off);
-            *reinterpret_cast<float2*>(out + off) =
-                make_float2((1.f - tanhf(acc_f[j][0])) * d.x + tanhf(acc_g[j][0]) * m.x,
-                            (1.f - tanhf(acc_f[j][1])) * d.y + tanhf(acc_g[j][1]) * m.y);
-        }
-        if (tb < rows) {
-            const size_t off = (size_t) tb * kWidth + col;
-            const float2 d = *reinterpret_cast<const float2*>(dest + off);
-            const float2 m = *reinterpret_cast<const float2*>(msg + off);
-            *reinterpret_cast<float2*>(out + off) =
-                make_float2((1.f - tanhf(acc_f[j][2])) * d.x + tanhf(acc_g[j][2]) * m.x,
-                            (1.f - tanhf(acc_f[j][3])) * d.y + tanhf(acc_g[j][3]) * m.y);
+            const float2 gv = *reinterpret_cast<const float2*>(&sg[r][lc2]);
+            const float2 fv = *reinterpret_cast<const float2*>(&sf[r][lc2]);
+            *reinterpret_cast<float2*>(out + off) = make_float2(fmaf(fv.x, d.x, __fmul_rn(gv.x, m.x)), fmaf(fv.y, d.y, __fmul_rn(gv.y, m.y)));
         }
     }
 }
@@ -387,7 +330,7 @@ namespace {
 
 // Matches block_q8_1_mmq (MMQ_Q8_1_DS_LAYOUT_D4): 4 float scales + 128 int8 codes = 144 bytes per 128 values.
 // Writes 4 floats of a 32-value block (8 consecutive lanes -> 32 values) into prefill::q8 planes:
-// int8 codes [rows][cols] and coalesced fp32 scales [cols / 32][sc_ld] (sc_ld = (rows + 63) & ~63).
+// int8 codes [rows][cols] and coalesced fp32 scales [cols / 32][sc_ld] (sc_ld = act_scale_ld(rows)).
 __device__ __forceinline__ void emit_q8_planes_sub32(float4 v, int col, int r, int cols, int64_t sc_ld,
                                                      int8_t* __restrict__ codes, float* __restrict__ scales) {
     float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
@@ -463,7 +406,7 @@ __global__ void __launch_bounds__(kGateQ8Threads)
 
 void rms_norm_q8_planes_prompt(const float* x, const float* w, int rows, float eps, void* act, void* stream) {
     if (rows <= 0) return;
-    const int64_t sc_ld = ((int64_t) rows + 63) & ~int64_t(63);
+    const int64_t sc_ld = basalt::prefill::q8::act_scale_ld(rows);
     const size_t sc_off = ((size_t) rows * kWidth + 15) & ~size_t(15);
     rms_norm_q8_planes_prompt_kernel<<<(unsigned) rows, kNormQ8Threads, 0, (cudaStream_t) stream>>>(
         x, w, rows, eps, sc_ld, static_cast<int8_t*>(act),
@@ -473,7 +416,7 @@ void rms_norm_q8_planes_prompt(const float* x, const float* w, int rows, float e
 
 void attn_gate_q8_planes_prompt(const float* attn, const float* yq, int64_t yq_ld, int rows, void* act, void* stream) {
     if (rows <= 0) return;
-    const int64_t sc_ld = ((int64_t) rows + 63) & ~int64_t(63);
+    const int64_t sc_ld = basalt::prefill::q8::act_scale_ld(rows);
     const size_t sc_off = ((size_t) rows * (kHeads * kHeadDim) + 15) & ~size_t(15);
     const dim3 grid((unsigned) rows, (unsigned) ((kHeads * kHeadDim) / (4 * kGateQ8Threads)));
     attn_gate_q8_planes_prompt_kernel<<<grid, kGateQ8Threads, 0, (cudaStream_t) stream>>>(
