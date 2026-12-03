@@ -1676,6 +1676,7 @@ class ConcurrencyLifecycleResources(unittest.TestCase):
         e.proc = mock.Mock(stdout=ExplodingStdout())
         e.lines = queue.Queue()
         e.prompt_q = queue.Queue()
+        e.trace_q = queue.Queue()
         e.slot_q = [queue.Queue(), queue.Queue()]
         e.log = None
         with self.assertRaisesRegex(RuntimeError, "unexpected pump failure"):
@@ -1683,6 +1684,7 @@ class ConcurrencyLifecycleResources(unittest.TestCase):
         self.assertTrue(e.ended)
         self.assertIsNone(e.lines.get_nowait())
         self.assertIsNone(e.prompt_q.get_nowait())
+        self.assertIsNone(e.trace_q.get_nowait())
         for q in e.slot_q:
             self.assertIsNone(q.get_nowait())
 

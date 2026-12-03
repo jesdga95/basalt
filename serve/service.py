@@ -548,6 +548,13 @@ class Service:
             return {"pending": dict(self.vram_queued) if self.vram_queued is not None else None,
                     "applied": dict(self.vram_applied) if self.vram_applied else None, "error": self.vram_error}
 
+    def trace(self) -> dict:
+        """POST /v1/trace: a flight recorder dump of the running engine (--trace-ring), also while a request
+        decodes."""
+        if not hasattr(self.engine, "trace"):
+            raise ValueError("this engine cannot dump a trace")
+        return self.engine.trace()
+
     def _say_died(self, e: Exception) -> None:
         """Print the server-window line for an engine that ended mid-request."""
         note = self.engine.death_note() if hasattr(self.engine, "death_note") else ""
@@ -1061,6 +1068,7 @@ class Service:
         return {**({"slots": rows if self.loaded() else []} if include_slots else {}),
                 "engine": engine, "live": live, "requests": hist[::-1][:REQUESTS_SHOWN], "best": best,
                 "experts_map": console.expert_map() if console is not None else None,
+                "gaps": console.gaps() if console is not None else None,
                 "totals": totals, "conversation": dict(getattr(self.engine, "conversation", None) or {}),
                 "hardware": hardware_view(tel["now"], tel["static"], info, cards, l3), "hardware_static": tel["static"],
                 "history": tel["history"]}
