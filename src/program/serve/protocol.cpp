@@ -4,7 +4,6 @@
 #include "state.hpp"
 #include "basalt_git.h"
 #include "basalt/platform/cpu.hpp"
-#include "basalt/platform/memory.hpp"
 
 namespace basalt::program::serve {
 
@@ -114,31 +113,6 @@ bool Runtime::capture_admit(uint64_t need, uint64_t floor, basalt::core::Admissi
         guard_ok, guard_floor, basalt::core::conversation_available_memory(), need, floor);
     if (verdict) *verdict = a;
     return (bool) a;
-}
-
-bool Runtime::capture_admit_shedding(uint64_t need, uint64_t floor) {
-    basalt::core::Admission why;
-    if (capture_admit(need, floor, &why)) return true;
-    if (!conversations || !(why.check == basalt::core::AdmitCheck::Short || why.check == basalt::core::AdmitCheck::BelowGuard))
-        return false;   // (no telemetry is not a shortage: it never sheds)
-    size_t handed = 0;
-    const size_t shed = conversations->evict_until_fits(
-        [&] {
-            basalt::platform::release_free_heap();
-            return capture_admit(need, floor);
-        },
-        [&] {
-            // spilling keeps an evicted park in RAM until the disk tier takes it, and only the RAM guard drains that
-            // queue otherwise: this gate hands the parks over itself, or the shed frees nothing
-            for (auto& sc : conversations->take_spilled())
-                if (disk.enabled() && !disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.cvec) &&
-                    disk.put(std::move(sc), kDiskQueueCap))
-                    ++handed;
-        });
-    if (shed)
-        basalt::log::info("basalt serve", "conversation cache: RAM admission short, shed %zu parked conversation%s (%zu handed to the disk tier) and retried (need %zu MiB plus %llu MiB floor)",
-                          shed, shed == 1 ? "" : "s", handed, (size_t) (need >> 20), (unsigned long long) o.conversation_cache_min_free_mib);
-    return capture_admit(need, floor);
 }
 
 void Runtime::refuse_parking(const basalt::core::Admission& why, const char* what, size_t tokens, uint64_t snapshot_bytes) {

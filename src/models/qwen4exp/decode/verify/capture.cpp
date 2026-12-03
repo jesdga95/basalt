@@ -29,8 +29,7 @@ void Verifier::refresh_ar() {
 
 bool Verifier::capture(int T, std::string& err) {
     cudaGraphExec_t& exec_t = ar_off_ ? exec_nr_[T] : exec_[T];
-    bool& stale_t = ar_off_ ? stale_nr_[T] : stale_[T];
-    if (exec_t != nullptr && !stale_t) return true;
+    if (exec_t != nullptr) return true;
     const bool pdl_try = basalt::kernels::pdl_requested() && !pdl_off_;
     // a window that does not capture or instantiate with programmatic dependent launch is captured again without it
     auto retry_plain = [&](const std::string& why) {
@@ -38,9 +37,7 @@ bool Verifier::capture(int T, std::string& err) {
                      why.c_str());
         (void) cudaGetLastError();
         pdl_off_ = true;
-        if (exec_t != nullptr) cudaGraphExecDestroy(exec_t);
         exec_t = nullptr;
-        stale_t = false;
         return capture(T, err);
     };
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
@@ -66,8 +63,7 @@ bool Verifier::capture(int T, std::string& err) {
         err = std::string("verify: end capture: ") + cudaGetErrorString(ce);
         return false;
     }
-    const bool updated = exec_t != nullptr && stale_t;
-    const cudaError_t ie = place_graph(exec_t, stale_t, graph, cudaGraphInstantiateFlagUseNodePriority) ? cudaSuccess : cudaGetLastError();
+    const cudaError_t ie = cudaGraphInstantiateWithFlags(&exec_t, graph, cudaGraphInstantiateFlagUseNodePriority);
     cudaGraphDestroy(graph);
     if (ie != cudaSuccess) {
         if (pdl_try) return retry_plain(cudaGetErrorString(ie));
@@ -76,7 +72,6 @@ bool Verifier::capture(int T, std::string& err) {
     }
     const cudaError_t ue = cudaGraphUpload(exec_t, cs_);
     const cudaError_t us = cudaStreamSynchronize(cs_);
-    if (updated) return true;   // (a graph pointed at another session: no new capture to report)
     if (pdl_try)
         basalt::log::info("basalt verify", "captured the %d-token window (upload %s, sync %s), %ld programmatic "
                              "dependent launches", T, cudaGetErrorString(ue), cudaGetErrorString(us), pdl_n);
@@ -84,20 +79,6 @@ bool Verifier::capture(int T, std::string& err) {
         basalt::log::info("basalt verify", "captured the %d-token window (upload %s, sync %s)", T,
                      cudaGetErrorString(ue), cudaGetErrorString(us));
     return true;
-}
-
-bool Verifier::place_graph(cudaGraphExec_t& ex, bool& stale, cudaGraph_t graph, unsigned long long flags) {
-    if (ex != nullptr && stale) {
-        stale = false;
-        cudaGraphExecUpdateResultInfo info{};
-        if (cudaGraphExecUpdate(ex, graph, &info) == cudaSuccess) return true;
-        (void) cudaGetLastError();   // not the same work (the driver says why in info): a new instance
-        cudaGraphExecDestroy(ex);
-        ex = nullptr;
-    }
-    stale = false;
-    if (ex != nullptr) return true;
-    return cudaGraphInstantiateWithFlags(&ex, graph, flags) == cudaSuccess;
 }
 
 }  // namespace basalt::core

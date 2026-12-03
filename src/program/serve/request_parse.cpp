@@ -155,9 +155,8 @@ Flow Request::parse() {
 
     if (req_bias_present) {
         std::string bias_error;
-        const bool slots_ok = runtime_.o.batch <= 0 || runtime_.slot_logit_bias();
-        if (!slots_ok) bias_error = "continuous batching is not supported";
-        const bool ok = slots_ok && basalt::core::parse_logit_bias(req_bias_text, (int) runtime_.n_vocab, req_bias, bias_error);
+        if (runtime_.o.batch > 0) bias_error = "continuous batching is not supported";
+        const bool ok = runtime_.o.batch <= 0 && basalt::core::parse_logit_bias(req_bias_text, (int) runtime_.n_vocab, req_bias, bias_error);
         if (!ok) { std::printf("ERR logit_bias: %s\n", bias_error.c_str()); return Flow::next; }
     }
 

@@ -96,7 +96,7 @@ def reader():
 threading.Thread(target=reader, daemon=True).start()
 print("INFO engine=0.0.1" + (" text_prompt=1" if fit >= 2 else "") + (f" batch_slots={fit}" if fit >= 2 else "") +
       (" slot_cache=1" if "--slotcache" in args else "") + (" slot0_solo=1" if s0 else "") +
-      (" solo_any_slot=1" if s0 and "--soloany" in args else "") + (" continuous=1" if "--continuous" in args else ""), flush=True)
+      (" solo_any_slot=1" if s0 and "--soloany" in args else ""), flush=True)
 print(f"READY {ready} stop", flush=True)
 LONG = list(b"LONGREPLY")
 def reply(ids):            # the rest of the reply after what the prompt already ends with (a request continued)
@@ -328,7 +328,7 @@ class ParallelService(unittest.TestCase):
     """The real ProcessEngine and Service over HTTP, the fake engine behind them."""
 
     def start(self, slots, fit=None, slot_cache=False, fail=False, ready=None, multi=None, drafts=False, counts=False,
-              nopp=False, reuse=False, slot0_solo=False, solo_any=False, pms=False, windows=False, bwait=0, continuous=False):
+              nopp=False, reuse=False, slot0_solo=False, solo_any=False, pms=False, windows=False, bwait=0):
         self.tmp = tempfile.TemporaryDirectory()
         script = Path(self.tmp.name) / "fake_engine.py"
         script.write_text(FAKE_BATCH, encoding="utf-8")
@@ -348,7 +348,6 @@ class ParallelService(unittest.TestCase):
         extra += ["--pms"] if pms else []
         extra += ["--windows"] if windows else []
         extra += ["--bwait", str(bwait)] if bwait else []
-        extra += ["--continuous"] if continuous else []
         with mock.patch.object(subprocess, "Popen",
                                lambda cmd, **kw: real([sys.executable, str(script), *cmd[1:]], **kw)):
             self.engine = ProcessEngine("basalt", extra)
@@ -652,22 +651,6 @@ class ParallelService(unittest.TestCase):
         self.assertFalse(any(self.engine.slot_busy))
         with self.svc.status_lock:
             self.assertEqual(len(self.svc.history), 2)
-
-    def test_left_alone_on_a_continuous_engine_it_stays_in_its_slot(self):
-        """A continuous engine runs a lone slot's solo window where it is: a request left alone is not stopped and
-        admitted again (one BGEN a request)."""
-        self.start(2, slot_cache=True, continuous=True)
-        res = {}
-        long = threading.Thread(target=lambda: res.setdefault("long", self.chat("LONGREPLY please", max_tokens=200)))
-        long.start()
-        time.sleep(0.05)
-        short = self.chat("short", max_tokens=200)
-        long.join(30)
-        self.assertEqual(short["choices"][0]["message"]["content"], "ok, done.")
-        self.assertEqual(res["long"]["choices"][0]["message"]["content"], "ok, " + "la " * 15 + "done.")
-        kinds = [x.split()[0] for x in self.log.read_text().splitlines()]
-        self.assertEqual(kinds, ["BGEN", "BGEN"], kinds)
-        self.assertFalse(any(self.engine.slot_busy))
 
     def test_next_turn_goes_back_to_its_slot(self):
         self.start(2)
