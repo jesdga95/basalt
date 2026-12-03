@@ -974,6 +974,9 @@ public:
     // over every row. The host places the experts layer by layer, so the forward runs directly every window
     // (batch_captured false). A batch window holds kBatchRows rows, a segment at most a session's own window (kMaxT).
     int batch_rows() const override { return kBatchRows; }
+    // a window's cost a row is its missed experts' (the CPU's and the bus's), which wider windows share: the engine shapes
+    // the rounds by what they measured (groups, and drafts only where they pay)
+    bool measured_rounds() const override { return true; }
     void set_split_pipeline_overlap(bool on) override { split_pipe_overlap_ = on; }
 
 protected:
