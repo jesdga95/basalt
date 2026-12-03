@@ -606,6 +606,25 @@ int run_conversation_cache_test() {
         check(cache.locked_bytes() == 0 && g_unlocked == both / 2,
               "clearing the tier hands back every lock it held");
     }
+    {   // the ceiling is read for every park: what the machine spares at one instant is not what it spares later
+        g_locked = g_unlocked = 0;
+        const size_t kv = 64 << 10, both = 2 * kv;
+        size_t cap = both;                                  // what the machine will spare for the tier
+        ConversationCache cache(1 << 20, 4);
+        cache.set_lock(&kFakeLock, [&cap] { return cap; });
+        check(cache.put(kv_image({1, 2}, kv)) && cache.locked_bytes() == both,
+              "the first park locks to the ceiling as read then");
+        cap = 0;                                            // the machine stops sparing anything
+        check(cache.put(kv_image({3, 4}, kv)) && cache.locked_bytes() == both,
+              "a park while nothing is to spare is parked pageable, not refused");
+        cap = 2 * both;                                     // ... and gives it back
+        check(cache.put(kv_image({5, 6}, kv)) && cache.locked_bytes() == 2 * both,
+              "a raised ceiling locks the next park too, not the stale reading the first park saw");
+        g_unlocked = 0;
+        cache.clear();
+        check(cache.locked_bytes() == 0 && g_unlocked == 2 * both,
+              "clearing the tier hands back what both locked images hold");
+    }
     std::printf("conversation_cache_test: %d checks passed\n", checks);
     return 0;
 }
