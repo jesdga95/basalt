@@ -76,8 +76,10 @@ a kernel by the window's rows and a batch's rows reach other experts than one sl
 and batched, before this scheduler as after it (with `--diag-tier-frozen` too). It keeps that behavior: its compressed caches
 come from a per-card `core::SharedKvPool` (a layer's `core::PooledKv` counts rows), sized from what the weights and the
 first session leave; the tier keeps room for one conversation's caches and gives its copies way to the caches as they grow.
-The slots beside the first are made once the tier is placed, their buffers out of the pool's budget (one decode indexer
-workspace a card serves them all), so the start's placement is the one-slot placement. Its prompt path shares the tier, the CPU
+What a window uses lives once a card (the windows run one at a time); a slot keeps only its conversation's rings, compressor
+state, logits and drafter rows, one fixed region of its card's pool mapped with its first position, so an idle slot costs nothing
+and the start's placement is the one-slot placement. One session at a time keeps a short read's prompt workspaces, the set the
+tier plans room for. Its prompt path shares the tier, the CPU
 pool and the second cards' shares with the windows, so a slot's read takes the canonical grid on the serving thread and the
 windows run between its chunks (`PrefillRequest::between`): such a chunk gives the tier back at its end, so the windows run on
 the whole tier, and the next chunk opens the prompt path as the read planned it.
@@ -98,7 +100,7 @@ These are the limits a model states today, and why:
 | Model | What it states | Why |
 | --- | --- | --- |
 | DeepSeek-V4.1-Flash | prompt chunks between windows (`prefill_beside_rows` past its grid) | the prompt path takes the expert tier's copies, the CPU pool and the second cards' shares that the windows use; a chunk gives them back at its end |
-| DeepSeek-V4.1-Flash | windows of 8 rows, 8 slots (`batch_rows`, `max_slots`) | a decode window's attention, compressor and expert lookups are sized for 8 rows (`kMaxT`, `kLookupK`) |
+| DeepSeek-V4.1-Flash | windows of 64 rows, a slot's at most 8 (`batch_rows`); rounds shaped by measurement (`measured_rounds`) | the projections run over every row and each slot's ring, compressor, indexer and sparse attention over its own rows (`kMaxT`); a wide window's cost is its missed experts' bytes, so groups and drafts follow what they measured |
 | Gemma 4 26B A4B, experts off the card | windows of 16 rows, prompt chunks between windows | the host hand-off of a window's expert pairs holds 16 rows (`kMoePairs`); a chunk's staging shrinks the tier (`PromptPath::begin`) |
 | Qwen3.8-27B with a peer | reads alone (`prefill_window_rows` 0) | the prompt split reads a whole prompt as a pipeline over both cards (two chunks in flight); a grid chunk a call leaves the second card idle |
 | Qwen3.8-27B layer split | no pool: `--max-running N` slots, each with the whole context | each card's sessions hold their own layers' cells; the pool is one card's |
