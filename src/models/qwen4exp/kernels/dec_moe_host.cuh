@@ -233,9 +233,9 @@ std::string dec_moe_stats_text(const unsigned long long* w, double windows) {
 }
 
 size_t dec_moe_peer_scratch_bytes(int n_embd, int n_ff) {
-    return (size_t) kDmCap * n_ff * 2 * sizeof(float) + (size_t) kVerifyMaxT * (n_embd / 32) * sizeof(block_q8_1) +
-           sizeof(DmRing) + (kDmCap + 4) * sizeof(unsigned int) + (size_t) kVerifyMaxT * kDmPredExperts * sizeof(float) +
-           kDmCap * sizeof(unsigned long long) + (size_t) kVerifyMaxT * (n_embd / 32) * sizeof(block_q8_1) + 256;
+    return (size_t) kDmCap * n_ff * 2 * sizeof(float) + (size_t) kVerifyDmMaxT * (n_embd / 32) * sizeof(block_q8_1) +
+           sizeof(DmRing) + (kDmCap + 4) * sizeof(unsigned int) + (size_t) kVerifyDmMaxT * kDmPredExperts * sizeof(float) +
+           kDmCap * sizeof(unsigned long long) + (size_t) kVerifyDmMaxT * (n_embd / 32) * sizeof(block_q8_1) + 256;
 }
 
 std::string dec_moe_peer_diag(const uint32_t* d) {

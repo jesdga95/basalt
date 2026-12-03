@@ -122,6 +122,9 @@ public:
     /// and with `floor` left free after it (the disk tier's floor sits above the guard's). `verdict` gets the check
     /// that decided and the host RAM available at that instant.
     bool capture_admit(uint64_t need, uint64_t floor, basalt::core::Admission* verdict = nullptr);
+    /// capture_admit, and when RAM is short (not when it cannot be told) the cached conversations are shed, each pass
+    /// rechecking physical RAM and handing the evicted parks of a spilling cache to the disk tier, until it fits.
+    bool capture_admit_shedding(uint64_t need, uint64_t floor);
     /// The refusal of a capture of `tokens` tokens (a snapshot of `snapshot_bytes`): counted, and said in the log once
     /// per episode, at warn level, while admission stays closed. `what` names the step ("parking", "disk write").
     void refuse_parking(const basalt::core::Admission& why, const char* what, size_t tokens, uint64_t snapshot_bytes);
@@ -158,6 +161,8 @@ public:
     ConsoleStats stats{};
     /// The model's expert counts so far (none for a dense model).
     virtual LookupCounts lookup_counts() { return {}; }
+    /// Whether a request in a slot may carry a logit bias (the model applies each slot's own to its windows).
+    virtual bool slot_logit_bias() { return false; }
     /// The expert map's sample: the pairs of all, each one's home and its lookups since the last call. False for a model
     /// without routed experts. The first call starts the counting.
     virtual bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) {
@@ -179,10 +184,10 @@ public:
     std::string cards_sent_{};
     /// A decode window of `slot` (see ConsoleStats::window); around a window or a batch round, its lookups.
     void stats_window(int slot, int offered, int accepted, int tokens) {
-        if (stats.on) stats.window(slot, offered, accepted, tokens);
+        stats.window(slot, offered, accepted, tokens);
     }
-    void stats_lookups_begin() { if (stats.on) stats.lookups_begin(lookup_counts()); }
-    void stats_lookups_end() { if (stats.on) stats.lookups_end(lookup_counts()); }
+    void stats_lookups_begin() { stats.lookups_begin(lookup_counts()); }
+    void stats_lookups_end() { stats.lookups_end(lookup_counts()); }
     /// Writes the XSLOT and XMAP lines when due (`force`: now, as a request ends).
     void stats_tick(bool force = false);
     /// Writes the queued gap warning lines and, when due, the XGAP line (decode_gaps.hpp).
@@ -424,6 +429,9 @@ public:
     std::unique_ptr<SplitPipe, SplitPipeDeleter> split_pipe_{};
     /// The batch windows' draft policy, which the runtime sets up, and each slot's sampling (slot_set_sampling).
     std::optional<basalt::spec::DraftPolicy> bpolicy{};
+    int64_t gp_rounds_ = 0;
+    GroupPolicy gpolicy{};   ///< how a round's windows are cut into groups, from the windows' measured cost
+    SpecPolicy spolicy{};    ///< whether a round's slots draft, from the rounds' measured tokens a ms
     std::vector<basalt::kernels::SamplerParams> slot_sampling{};
     void slot_window_begin(int b, SlotWin& w, int limit);
     bool slot_window_finish(int b, SlotWin& w);

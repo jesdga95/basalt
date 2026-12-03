@@ -154,6 +154,9 @@ std::optional<int> finish_flags(Options& o) {
         return 2;
     }
     if (o.diag_batch_check) o.serve = true;   // the batch slots exist in the serving engine, which runs the check
+    // every request is served in a slot; a K/V whose attention has no batch kernels (rotated 4-bit and K8Vx formats) runs
+    // each slot's window on the verifier's solo path, the slots taking turns
+    if (o.serve) o.batch = std::max(o.batch, 1);
     if (o.resident_budget_given) {   // the resident mode with a RAM budget
         o.mmap_experts = o.resident_cpu_experts = o.resident_pin = true;
         o.resident_headroom = 0;
