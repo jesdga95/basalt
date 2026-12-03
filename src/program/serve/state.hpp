@@ -4,14 +4,17 @@
 #include "../cli/tokens.hpp"
 #include "batch_plan.hpp"
 #include "console_stats.hpp"
+#include "decode_gaps.hpp"
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/conversation_memory.hpp"
 #include "basalt/core/conversation_store.hpp"
 #include "basalt/core/device.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/core/logit_bias.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/core/progress.hpp"
+#include "basalt/core/trace_recorder.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/adapter.hpp"
@@ -65,6 +68,9 @@ using ConvCheckpoint = basalt::core::ConversationCheckpoint;
 uint64_t fnv1a(const void* data, size_t n, uint64_t h = 1469598103934665603ull);
 std::string stage_text();
 void stall_report(std::FILE* f, uint64_t layers_during);
+/// The last look every abrupt exit runs through core::last_look (protocol.cpp): the recorder's bounded dump, `why`
+/// naming it ("stall", "error").  Registered on the recorder; does nothing without one.
+void last_look_dump(const char* why);
 
 enum class Flow { proceed, next, quit, error };
 
@@ -83,7 +89,10 @@ class Runtime {
 public:
     Runtime(basalt::program::CommonOptions& options, basalt::core::ModelFile& file, std::string& error, const int64_t& vocab,
             std::optional<basalt::program::grammar::PackVocab>& vocab_tables)
-        : o(options), model_file(file), err(error), n_vocab(vocab), grammar_vocab(vocab_tables) {}
+        : o(options), model_file(file), err(error), n_vocab(vocab), grammar_vocab(vocab_tables) {
+        gaps.configure(basalt::core::diagnostics().gap_warnings, basalt::core::diagnostics().gap_warnings_bar_ms,
+                        basalt::core::diagnostics().gap_warnings_all);
+    }
     // the stdin reader thread and split-pipeline worker use this object's state: they end before the object does
     virtual ~Runtime();
     int execute();
@@ -176,6 +185,35 @@ public:
     void stats_lookups_end() { if (stats.on) stats.lookups_end(lookup_counts()); }
     /// Writes the XSLOT and XMAP lines when due (`force`: now, as a request ends).
     void stats_tick(bool force = false);
+    /// Writes the queued gap warning lines and, when due, the XGAP line (decode_gaps.hpp).
+    void gaps_flush();
+    /// The TRACE command's one reply line, from trace_state_ and the recorder's result (commands.cpp): answered
+    /// between windows by gaps_flush, and waited for by the command itself.  It never waits while batch slots
+    /// are active (their rounds run on this thread); dispatch's idle branch answers a TRACE left pending when a
+    /// batch ended.  Command thread only.
+    void trace_reply(bool wait);
+    /// --trace-gap-ms: a judged window gap of REC.gap_ms or more requests a flight-recorder dump, at most once a
+    /// minute (commands.cpp).  An excluded window (cold: expert loads) never dumps, the same ones on_window does
+    /// not judge.  Safe from any thread that runs rounds.
+    void trace_on_gap(const WindowRecord& rec);
+    /// The engine leaves on an error, not a clean exit: the recorder's last dump, nothing on stdout (runtime.cpp).
+    void trace_error_dump();
+    // ---- decode gap warnings (decode_gaps.hpp), the command thread only
+    GapWarnings gaps{};   ///< configured once here from diagnostics()
+    Clock::time_point gap_start = Clock::now();
+    double gap_idle_ms = 0, gap_between_ms = 0, decode_busy_s = 0;
+    double gap_work_ms = 0;   ///< decode gaps: batch rounds' time in model decode calls (windows, decode_kept, drafts), a running total
+    double gap_emit_ms = 0;   ///< decode gaps: batch rounds' token line writes, a running total
+    int64_t decode_tokens = 0;
+    Clock::time_point round_end_{};   ///< end of the last batch round (zero: none yet)
+    std::atomic<int> trace_state_{0};   ///< TRACE pending: 0 none, 1 dump requested, 2 refused (busy), 3 recorder
+                                        ///< off (the reader thread sets it, trace_reply on the command thread clears it)
+    std::atomic<uint64_t> trace_ticket_{0};     ///< the TRACE's dump ticket, 0 none (the reader thread sets it
+                                                ///< before state 1, trace_reply clears it)
+    std::atomic<uint64_t> trace_gap_ticket_{0}; ///< the gap trigger's dump ticket, 0 none (trace_on_gap sets it,
+                                                ///< trace_reply on the command thread clears it)
+    std::atomic<int64_t> trace_gap_ms_at_{INT64_MIN};   ///< the last gap dump's steady ms: the once-a-minute limit
+                                                        ///< (compare_exchange by any thread that runs rounds)
     basalt::program::CommonOptions& o;
     basalt::core::ModelFile& model_file;
     std::string& err;
@@ -346,6 +384,12 @@ public:
         // rows, then the turn checkpoint at the prompt's last token when `pend_check`
         std::vector<int32_t> pend;
         bool pend_check = false;
+        // the decode gap warnings (decode_gaps.hpp): the gap from this slot's previous emit.  Admission does
+        // `sl = BSlot{}`, which resets these: the first window after admission is never judged
+        bool gap_armed = false;
+        Clock::time_point last_emit{};
+        double idle0 = 0, between0 = 0;
+        double work0 = 0, emit0 = 0;   // gap_work_ms / gap_emit_ms at the slot's previous emit
         // preempted: the KV pool ran short, so the slot's cells and running state went to RAM (`swap`, its `p` cells;
         // `swap_state`, the state's head then its regions) and its pool pages back. It resumes, oldest first, once the pool
         // backs it again.

@@ -11,6 +11,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -275,7 +276,7 @@ int main() {
         report("dyn_conv2", y, want, 1e-5);
     }
     {   // candidate_path against the same walk on the CPU
-        const int V = 4096, R = 256, K = 16, P = 7;
+        const int V = 4096, R = 256, K = 64, P = 7;
         std::vector<uint16_t> pred((size_t) V * R), succ((size_t) V * R);
         for (auto& v : pred) v = bf(0.3f * nd(rng));
         for (auto& v : succ) v = bf(0.3f * nd(rng));
@@ -322,6 +323,85 @@ int main() {
         std::printf("candidate_path          picks differing from the CPU walk: %d of %d\n", differ, P);
         if (differ) ++fails;
         report("candidate_path conf", gc, wc, 1e-4);
+        // Best-first tree versus a double-precision CPU queue, including parent/depth/visibility metadata.
+        using basalt::kernels::DraftTree;
+        DraftTree* dtree = nullptr;
+        cudaMalloc(&dtree, sizeof(DraftTree));
+        basalt::kernels::candidate_tree(dlp, basalt::kernels::kLogprobStride, K, dh, dp, ds, R, da, P, 32, dtree, S);
+        const auto tree = down(dtree, 1)[0];
+        struct Edge { double score; int parent, token; };
+        std::vector<Edge> queue;
+        std::vector<int> tokens{anchor}, parents{-1}, depths{0};
+        std::vector<uint32_t> masks{1};
+        auto expand = [&](int parent, double base) {
+            const int p = depths[parent];
+            if (p >= P) return;
+            std::vector<double> scores(K);
+            double mx = -INFINITY;
+            for (int k = 0; k < K; ++k) {
+                int32_t token;
+                std::memcpy(&token, &lp[(size_t) p * basalt::kernels::kLogprobStride + 2 + 2 * k], 4);
+                double dot = 0;
+                for (int r = 0; r < R; ++r)
+                    dot += (double) fb(pred[(size_t) tokens[parent] * R + r]) * h[(size_t) p * R + r] * fb(succ[(size_t) token * R + r]);
+                scores[k] = dot + lp[(size_t) p * basalt::kernels::kLogprobStride + 3 + 2 * k];
+                mx = std::max(mx, scores[k]);
+            }
+            double sum = 0;
+            for (double score : scores) sum += std::exp(score - mx);
+            const double lse = mx + std::log(sum);
+            for (int k = 0; k < K; ++k) {
+                int32_t token;
+                std::memcpy(&token, &lp[(size_t) p * basalt::kernels::kLogprobStride + 2 + 2 * k], 4);
+                queue.push_back({base + scores[k] - lse, parent, token});
+            }
+        };
+        expand(0, 0);
+        for (int i = 1; i < 32; ++i) {
+            const auto best = std::max_element(queue.begin(), queue.end(), [](const Edge& a, const Edge& b) { return a.score < b.score; });
+            const Edge edge = *best;
+            queue.erase(best);
+            tokens.push_back(edge.token);
+            parents.push_back(edge.parent);
+            depths.push_back(depths[edge.parent] + 1);
+            masks.push_back(masks[edge.parent] | (1u << i));
+            expand(i, edge.score);
+        }
+        int tree_diff = tree.n_nodes != 32;
+        for (int i = 0; i < 32; ++i)
+            tree_diff += tree.tokens[i] != tokens[i] || tree.parent[i] != parents[i] || tree.depth[i] != depths[i] || tree.mask[i] != masks[i];
+        std::printf("candidate_tree          nodes differing from CPU best-first: %d\n", tree_diff);
+        if (tree_diff) ++fails;
+        cudaEvent_t begin, end;
+        cudaEventCreate(&begin); cudaEventCreate(&end);
+        for (int nodes : {16, 32}) {
+            cudaEventRecord(begin, S);
+            for (int repeat = 0; repeat < 100; ++repeat)
+                basalt::kernels::candidate_tree(dlp, basalt::kernels::kLogprobStride, K, dh, dp, ds, R, da, P, nodes, dtree, S);
+            cudaEventRecord(end, S);
+            cudaEventSynchronize(end);
+            float ms;
+            cudaEventElapsedTime(&ms, begin, end);
+            int expanded = 0;
+            for (int i = 0; i + 1 < nodes; ++i) expanded += depths[i] < P;
+            std::printf("  bench candidate_tree nodes=%d K=64 R=256 cache-warm: %.1f us, %.1f effective GB/s\n",
+                        nodes, ms * 10.0, expanded * R * (6.0 + 2.0 * K) / (ms * 10.0) / 1e3);
+        }
+        cudaEventDestroy(begin); cudaEventDestroy(end);
+        std::fill(lp.begin(), lp.end(), 0.0f);
+        for (int p = 0; p < P; ++p)
+            for (int k = 0; k < K; ++k)
+                std::memcpy(&lp[(size_t) p * basalt::kernels::kLogprobStride + 2 + 2 * k], &k, sizeof(k));
+        cudaMemcpyAsync(dlp, lp.data(), lp.size() * sizeof(float), cudaMemcpyHostToDevice, S);
+        cudaMemsetAsync(dh, 0, h.size() * sizeof(float), S);
+        basalt::kernels::candidate_tree(dlp, basalt::kernels::kLogprobStride, K, dh, dp, ds, R, da, P, 32, dtree, S);
+        const auto tied = down(dtree, 1)[0];
+        int tie_diff = tied.n_nodes != 32;
+        for (int i = 1; i < 32; ++i)
+            tie_diff += tied.tokens[i] != i - 1 || tied.parent[i] != 0 || tied.depth[i] != 1 || tied.mask[i] != (1u | (1u << i));
+        std::printf("candidate_tree          stable tied frontier differences: %d\n", tie_diff);
+        if (tie_diff) ++fails;
+        cudaFree(dtree);
     }
     // gqa_window_attn: the DFlash 2 drafter's shape (8 non-causal rows over a 2048-cell window, each row its own), then
     // Inkling 2's DSpark (24 query heads, every row of the block in the anchor's 1,024-position window); both caches wrap
