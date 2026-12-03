@@ -922,6 +922,7 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
     b.iota = a.take<int32_t>(W);
     b.bounds = a.take<int32_t>(2);
     b.pos0 = a.take<int32_t>(2);
+    b.dpos0 = a.take<int32_t>(2);
     if (g.gdn_layers() > 0) {
         b.rq = a.take<float>(W * (size_t) g.conv_channels());
         const size_t ng = (size_t) m->n_gdn;
