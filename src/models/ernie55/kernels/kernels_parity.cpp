@@ -1955,6 +1955,119 @@ void test_long_ctx_decode_kernels() {
         CUDA_CHECK(cudaGraphExecDestroy(exec));
         CUDA_CHECK(cudaGraphDestroy(graph));
         CUDA_CHECK(cudaStreamDestroy(st));
+
+        // D. Window-width and slot-position invariance (T=1 vs T=3 and permuted T=3 slots) for both
+        //    dsa_indexer_topk_merge (with multi-block radix workspace) and hca_attention_split (FP8 & FP16).
+        {
+            const std::vector<int32_t> hp3 = {4094, 4095, 4096};
+            dpos.upload(hp3);
+            dsa_indexer_topk_merge(diq.ptr, diw.ptr, didxk.ptr, dpos.ptr, T, 64, 128, tk, win, true, dsel_e.ptr,
+                                   nullptr, dsc.ptr, max_pos + 1, dws.ptr);
+            hca_attention_split_prepare(true);
+            hca_attention_split(dq.ptr, dcomp.ptr, dwin.ptr, nullptr, dsink.ptr, dpos.ptr, T, NH, win, ratio, true,
+                                dout_e.ptr, dpart.ptr, nullptr, cap);
+            CUDA_CHECK(cudaDeviceSynchronize());
+            std::vector<int32_t> sel3((size_t) T * sel_w);
+            std::vector<float> hca3(q.size());
+            dsel_e.download(sel3);
+            dout_e.download(hca3);
+
+            // Check single-token T=1 for slots t=1 and t=2 against their slices in T=3.
+            DevBuf<int32_t> dpos1(1), dsel1(sel_w);
+            DevBuf<float> dout1((size_t) NH * HD);
+            for (int t : {1, 2}) {
+                dpos1.upload(std::vector<int32_t>{hp3[t]});
+                dsa_indexer_topk_merge(diq.ptr + (size_t) t * 64 * 128, diw.ptr + (size_t) t * 64, didxk.ptr,
+                                       dpos1.ptr, 1, 64, 128, tk, win, true, dsel1.ptr, nullptr, dsc.ptr,
+                                       max_pos + 1, dws.ptr);
+                hca_attention_split(dq.ptr + (size_t) t * NH * HD, dcomp.ptr, dwin.ptr, nullptr, dsink.ptr,
+                                    dpos1.ptr, 1, NH, win, ratio, true, dout1.ptr, dpart.ptr, nullptr, cap);
+                CUDA_CHECK(cudaDeviceSynchronize());
+                std::vector<int32_t> s1(sel_w);
+                std::vector<float> o1((size_t) NH * HD);
+                dsel1.download(s1);
+                dout1.download(o1);
+                const bool idx_match = std::equal(s1.begin(), s1.end(), sel3.begin() + (size_t) t * sel_w);
+                check_tol(t == 1 ? "dsa_indexer T=1 vs T=3 invariance (slot 1)"
+                                 : "dsa_indexer T=1 vs T=3 invariance (slot 2)",
+                          idx_match ? 0.0 : 1.0, 0.0);
+                std::vector<double> o3_ref(hca3.begin() + (size_t) t * NH * HD,
+                                           hca3.begin() + (size_t) (t + 1) * NH * HD);
+                check_tol(t == 1 ? "hca_attention_split FP8 T=1 vs T=3 invariance (slot 1)"
+                                 : "hca_attention_split FP8 T=1 vs T=3 invariance (slot 2)",
+                          rel_l2_err(o1, o3_ref), 5e-4);
+            }
+
+            // Slot-permutation invariance within T=3 (same split count -> bitwise identical output per token).
+            const int perm[3] = {2, 0, 1};
+            std::vector<float> qp(q.size()), iqp(iq.size()), iwp(iw.size());
+            std::vector<int32_t> hpp(T);
+            for (int i = 0; i < T; ++i) {
+                const int s = perm[i];
+                hpp[i] = hp3[s];
+                std::copy_n(q.begin() + (size_t) s * NH * HD, (size_t) NH * HD, qp.begin() + (size_t) i * NH * HD);
+                std::copy_n(iq.begin() + (size_t) s * 64 * 128, (size_t) 64 * 128, iqp.begin() + (size_t) i * 64 * 128);
+                std::copy_n(iw.begin() + (size_t) s * 64, 64, iwp.begin() + (size_t) i * 64);
+            }
+            DevBuf<float> dqp(qp.size()), diqp(iqp.size()), diwp(iwp.size());
+            dqp.upload(qp); diqp.upload(iqp); diwp.upload(iwp); dpos.upload(hpp);
+            dsa_indexer_topk_merge(diqp.ptr, diwp.ptr, didxk.ptr, dpos.ptr, T, 64, 128, tk, win, true, dsel_g.ptr,
+                                   nullptr, dsc.ptr, max_pos + 1, dws.ptr);
+            hca_attention_split(dqp.ptr, dcomp.ptr, dwin.ptr, nullptr, dsink.ptr, dpos.ptr, T, NH, win, ratio, true,
+                                dout_g.ptr, dpart.ptr, nullptr, cap);
+            CUDA_CHECK(cudaDeviceSynchronize());
+            std::vector<int32_t> selp((size_t) T * sel_w);
+            std::vector<float> hcap(q.size());
+            dsel_g.download(selp);
+            dout_g.download(hcap);
+            bool perm_idx_ok = true, perm_hca_ok = true;
+            for (int i = 0; i < T; ++i) {
+                const int s = perm[i];
+                if (!std::equal(selp.begin() + (size_t) i * sel_w, selp.begin() + (size_t) (i + 1) * sel_w,
+                                sel3.begin() + (size_t) s * sel_w))
+                    perm_idx_ok = false;
+                if (!std::equal(hcap.begin() + (size_t) i * NH * HD, hcap.begin() + (size_t) (i + 1) * NH * HD,
+                                hca3.begin() + (size_t) s * NH * HD))
+                    perm_hca_ok = false;
+            }
+            check_tol("dsa_indexer T=3 slot-permutation bitwise invariance", perm_idx_ok ? 0.0 : 1.0, 0.0);
+            check_tol("hca_attention_split FP8 T=3 slot-permutation bitwise invariance", perm_hca_ok ? 0.0 : 1.0, 0.0);
+
+            // FP16 KV mode: verify T=1 vs T=3 invariance and T=3 slot-permutation bitwise invariance.
+            std::vector<uint16_t> hcomp16((size_t) n_comp_max * HD), hwin16((size_t) cap * HD);
+            for (size_t i = 0; i < hcomp16.size(); ++i)
+                hcomp16[i] = __half_as_ushort(__float2half(((float) (rng() & 0xffu) / 255.0f - 0.5f) * 0.6f));
+            for (size_t i = 0; i < hwin16.size(); ++i)
+                hwin16[i] = __half_as_ushort(__float2half(((float) (rng() & 0xffu) / 255.0f - 0.5f) * 0.6f));
+            DevBuf<uint16_t> dcomp16(hcomp16.size()), dwin16(hwin16.size());
+            dcomp16.upload(hcomp16); dwin16.upload(hwin16);
+            hca_attention_split_prepare(false);
+            dpos.upload(hp3);
+            hca_attention_split(dq.ptr, reinterpret_cast<const uint8_t*>(dcomp16.ptr),
+                                reinterpret_cast<const uint8_t*>(dwin16.ptr), nullptr, dsink.ptr, dpos.ptr, T, NH, win,
+                                ratio, false, dout_e.ptr, dpart.ptr, nullptr, cap);
+            dpos1.upload(std::vector<int32_t>{hp3[2]});
+            hca_attention_split(dq.ptr + (size_t) 2 * NH * HD, reinterpret_cast<const uint8_t*>(dcomp16.ptr),
+                                reinterpret_cast<const uint8_t*>(dwin16.ptr), nullptr, dsink.ptr, dpos1.ptr, 1, NH, win,
+                                ratio, false, dout1.ptr, dpart.ptr, nullptr, cap);
+            dpos.upload(hpp);
+            hca_attention_split(dqp.ptr, reinterpret_cast<const uint8_t*>(dcomp16.ptr),
+                                reinterpret_cast<const uint8_t*>(dwin16.ptr), nullptr, dsink.ptr, dpos.ptr, T, NH, win,
+                                ratio, false, dout_g.ptr, dpart.ptr, nullptr, cap);
+            CUDA_CHECK(cudaDeviceSynchronize());
+            std::vector<float> hca16_3(q.size()), hca16_1((size_t) NH * HD), hca16_p(q.size());
+            dout_e.download(hca16_3); dout1.download(hca16_1); dout_g.download(hca16_p);
+            std::vector<double> hca16_ref(hca16_3.begin() + (size_t) 2 * NH * HD, hca16_3.end());
+            check_tol("hca_attention_split FP16 T=1 vs T=3 invariance (slot 2)", rel_l2_err(hca16_1, hca16_ref), 5e-4);
+            bool perm16_ok = true;
+            for (int i = 0; i < T; ++i) {
+                const int s = perm[i];
+                if (!std::equal(hca16_p.begin() + (size_t) i * NH * HD, hca16_p.begin() + (size_t) (i + 1) * NH * HD,
+                                hca16_3.begin() + (size_t) s * NH * HD))
+                    perm16_ok = false;
+            }
+            check_tol("hca_attention_split FP16 T=3 slot-permutation bitwise invariance", perm16_ok ? 0.0 : 1.0, 0.0);
+        }
     }
 }
 
