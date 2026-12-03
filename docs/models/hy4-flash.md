@@ -27,12 +27,12 @@ layers (`L01..08`, `L17..33`) at higher precision than the 16 less sensitive lay
 same Q8_0 dense weights, E4M3 Engram table (59.0 GiB in the file, not in loaded RAM), BF16 head, vision projector and DFly2
 drafter. Precision figures: [precision](../precision/hy4-flash.md#hybrid-k-quant-packs).
 
-| Pack | Sensitive 25L / Other 16L | Disk / Loaded | System RAM |
-|---|---|---:|---|
-| [25L-Q6_K / 16L-NVFP4](https://huggingface.co/florian862-art/Hy4-flash-Hybrid-Q6_K-NVFP4-Basalt) | Q6_K / NVFP4 | 169.6 / 107.2 GiB | 192 GB (128 GB tight) |
-| [25L-Q5_K / 16L-Q4_K-Q5_K](https://huggingface.co/florian862-art/Hy4-flash-Hybrid-Q5_K-Q4_K-Basalt) | Q5_K / Q4_K gate+up, Q5_K down | 159.7 / 98.2 GiB | 128 to 192 GB |
-| Official [Hy4-flash-NVFP4](https://huggingface.co/jesdga/Hy4-flash-Basalt) | NVFP4 / NVFP4 | 147.8 / 85.4 GiB | 128 GB (96 GB tight) |
-| [25L-Q4_K / 16L-Q3_K](https://huggingface.co/florian862-art/Hy4-flash-Hybrid-Q4_K-Q3_K-Basalt) | Q4_K / Q3_K | 139.7 / 78.2 GiB | 96 GB (64 GB with SSD spill or 2-GPU `--peer-exclusive`) |
+| Pack | Sensitive 25L / Other 16L | Disk | RAM loaded (+ ~7.2 GiB GPU) | System RAM |
+|---|---|---:|---:|---|
+| [25L-Q6_K / 16L-NVFP4](https://huggingface.co/florian862-art/Hy4-flash-Hybrid-Q6_K-NVFP4-Basalt) | Q6_K / NVFP4 | 169.6 GiB | 100.0 GiB (107.2 tot.) | 192 GB (128 GB tight) |
+| [25L-Q5_K / 16L-Q4_K-Q5_K](https://huggingface.co/florian862-art/Hy4-flash-Hybrid-Q5_K-Q4_K-Basalt) | Q5_K / Q4_K gate+up, Q5_K down | 159.7 GiB | 91.0 GiB (98.2 tot.) | 128 to 192 GB |
+| Official [Hy4-flash-NVFP4](https://huggingface.co/jesdga/Hy4-flash-Basalt) | NVFP4 / NVFP4 | 147.8 GiB | 77.8 GiB (85.4 tot.) | 128 GB (96 GB tight) |
+| [25L-Q4_K / 16L-Q3_K](https://huggingface.co/florian862-art/Hy4-flash-Hybrid-Q4_K-Q3_K-Basalt) | Q4_K / Q3_K | 139.7 GiB | 71.0 GiB (78.2 tot.) | 96 GB (64 GB with SSD spill or 2-GPU `--peer-exclusive`) |
 
 ## Architecture
 
