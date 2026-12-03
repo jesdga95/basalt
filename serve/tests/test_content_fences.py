@@ -87,6 +87,16 @@ class VisibleAnswer(unittest.TestCase):
 
 
 class FenceTheThinkingEndedInside(unittest.TestCase):
+    def test_an_inherited_fence_does_not_hide_the_answer_s_call(self):
+        # the thinking left a fence open and the answer never closes it: that fence pairs the answer's fence lines,
+        # but it does not turn a call the model wrote in its answer into text
+        text = ("Let me sketch:\n```python\nx = 1\n" + THINK_END + "\nSure, running bash now:\n" + CALL)
+        for width in WIDTHS:
+            for st in (True, False):
+                with self.subTest(width=width, stream_tools=st):
+                    evs = parse(text, width, SCHEMA, st)
+                    self.assertEqual(calls(evs), ["write"])
+
     """A fence the thinking ends inside still holds the answer, so the answer's fence lines pair up as written."""
 
     def test_a_call_after_it_is_a_call(self):

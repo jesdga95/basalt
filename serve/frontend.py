@@ -1305,18 +1305,23 @@ class CodeTracker:
 
     fence, line, par_runs, par_open = "", "", 0, False
     _prev_blank, _indented = False, False
+    fence_inherited = False       # the fence is the thinking's, still open where the answer began
 
     def _reset_track(self, keep_fence: bool = False) -> None:
-        """Forget the current line and the open spans; `keep_fence`: the fence the text is inside still holds."""
+        """Forget the current line and the open spans; `keep_fence`: the fence the text is inside still holds, so the
+        answer's fence lines pair up as the model wrote them. Such a fence is the thinking's and never hides a call."""
         self.fence = self.fence if keep_fence else ""
+        self.fence_inherited = bool(self.fence)
         self.line, self.par_runs, self.par_open = "", 0, False
         self._prev_blank, self._indented = False, False
 
     def _snap(self) -> tuple:
-        return (self.fence, self.line, self.par_runs, self.par_open, self._prev_blank, self._indented)
+        return (self.fence, self.line, self.par_runs, self.par_open, self._prev_blank, self._indented,
+                self.fence_inherited)
 
     def _restore(self, snap: tuple) -> None:
-        self.fence, self.line, self.par_runs, self.par_open, self._prev_blank, self._indented = snap
+        self.fence, self.line, self.par_runs, self.par_open, self._prev_blank, self._indented, \
+            self.fence_inherited = snap
 
     def _track(self, text: str) -> str:
         """Follow the answer text that has gone out: the open code fence (``` or ~~~), the current line, the runs of
@@ -1333,11 +1338,11 @@ class CodeTracker:
                     # opened it, with no trailing non-whitespace text (so ``` inside ```` or ```python cannot close it).
                     run = len(s) - len(s.lstrip(self.fence[0]))
                     if run >= len(self.fence) and not s[run:].strip():
-                        self.fence = ""
+                        self.fence, self.fence_inherited = "", False
                 elif s[:3] in ("```", "~~~"):
                     run = len(s) - len(s.lstrip(s[0]))
                     if (s[0] * 3) not in s[run:]:
-                        self.fence = s[0] * run
+                        self.fence, self.fence_inherited = s[0] * run, False
                 elif not s:
                     self.par_runs, self.par_open = 0, False   # a paragraph ends here
                 else:
@@ -1381,8 +1386,10 @@ class CodeTracker:
         return (self._prev_blank or self._indented) and self.line.startswith(("    ", "\t"))
 
     def _in_code(self) -> bool:
-        """The text so far leaves the next character inside a code fence, an indented code block, or inline code."""
-        if self.fence or self._in_indented_block():
+        """The text so far leaves the next character inside a code fence, an indented code block, or inline code. A
+        fence the thinking left open does not count: that one is for pairing the answer's fence lines, and a call after
+        it is the model's own."""
+        if (self.fence and not self.fence_inherited) or self._in_indented_block():
             return True
         line_runs = self._backtick_runs(self.line)
         if self.par_runs % 2 == 1 and self.par_open:
@@ -1399,7 +1406,10 @@ def ends_in_a_quote(parser) -> bool:
     quote = line[-1]
     if len(line) - len(line.rstrip(quote)) != 1:
         return False                                          # ``` or "" is no opening quote
-    return line.count(quote) % 2 == 1
+    if line.count(quote) % 2 != 1:
+        return False
+    # an OPENING quote follows a space or an opener; the quote that closes a word ("it's called 'strata'") does not
+    return len(line) == 1 or line[-2] in " \t([{<:/\u300c\u300e\uff08"
 
 
 class OutputParser(CodeTracker):
