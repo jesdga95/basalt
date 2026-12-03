@@ -6,6 +6,7 @@
 #include "basalt/model/adapter.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/shape.hpp"
+#include "basalt/models/qwen4exp/kernels/ngram.hpp"
 
 #include <string>
 
@@ -112,11 +113,14 @@ inline std::string geometry_from_meta(const Meta& g, core::ModelGeometry& out) {
     if (const MetaValue* v = g.get("qwen4exp.embedding_length_per_layer_input")) out.ple_dim = (int64_t) v->u;
     if (const MetaValue* v = g.get("qwen4exp.ple.eos_token_id")) out.ple_eos = (int64_t) v->u;
     if (const MetaValue* v = g.get("qwen4exp.ple.layers"); v && !v->items.empty()) {
-        // the per-layer embeddings' kernels are built for Flash-Next's: layer 1, 160-wide rows, 2560-wide hidden state
-        if (out.ple_layer != 1 || out.ple_dim != 160 || shape_of(out) != kFlashShape)
+        // the per-layer embeddings feed layer 1 (the prompt path and the verify window join them there); a token's sixteen
+        // table rows make one hidden-wide vector (the value projection is square), and the block is built for 2560 and 2048
+        const bool width_ok = out.ple_dim * kernels::PLE_N_HEADS == out.n_embd && out.ple_dim % 32 == 0 &&
+                              out.ple_dim <= kernels::PLE_HEAD_DIM && (out.n_embd == 2560 || out.n_embd == 2048);
+        if (out.ple_layer != 1 || !width_ok)
             refused += std::string(refused.empty() ? "" : "; ") + "the per-layer embeddings (layer " +
                        std::to_string(out.ple_layer) + ", rows of " + std::to_string(out.ple_dim) + ", hidden " +
-                       std::to_string(out.n_embd) + ") are built for layer 1, rows of 160, hidden 2560";
+                       std::to_string(out.n_embd) + ") are built for layer 1, sixteen rows of a sixteenth of a 2560 or 2048 hidden size";
     }
     if (out.idx_top_k % out.idx_block != 0)
         refused += std::string(refused.empty() ? "" : "; ") + "qwen4exp.attention.indexer.top_k is not whole blocks";

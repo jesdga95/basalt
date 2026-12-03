@@ -87,7 +87,7 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
     const uint64_t b = (a + (uint64_t) S * std::max<int64_t>(nQ, 1) * TS * 4 + 255) & ~255ull;
     const uint64_t b2 = (b + (uint64_t) max_t_ * sizeof(basalt::kernels::SegRow) + 255) & ~255ull;
     const uint64_t b3 = (b2 + (uint64_t) (basalt::kernels::kQsaSegMaxRows + kVerifyMaxT) * sizeof(QsaSeg) + 255) & ~255ull;
-    const uint64_t HSb = (uint64_t) NG_HIST * NG_HC_DIM * sizeof(float);
+    const uint64_t HSb = (uint64_t) NG_HIST * ple_hc_dim() * sizeof(float);
     const uint64_t b4 = (b3 + (uint64_t) S * sizeof(float*) + 255) & ~255ull;
     const uint64_t b5 = (b4 + (uint64_t) max_t_ * HSb + 255) & ~255ull;
     if (cudaMalloc(&d, b5 + (uint64_t) std::max<int64_t>(nQ, 1) * S * sizeof(QsaSegSlot)) != cudaSuccess) {

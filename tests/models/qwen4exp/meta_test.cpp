@@ -102,7 +102,7 @@ int main() {
     check(!geometry_from_meta(ple2, g).empty(), "several PLE layers are refused");
     Meta ple3 = moe();
     ple3.arr("qwen4exp.ple.layers", {1}).u("qwen4exp.embedding_length_per_layer_input", 128);
-    check(!geometry_from_meta(ple3, g).empty(), "PLE at Qwen4-MoE's widths is refused (built for Flash-Next's)");
+    check(geometry_from_meta(ple3, g).empty() && g.ple_dim == 128, "PLE at a 2048 hidden size takes 128-wide rows");
     Meta noplee = moe();
     noplee.arr("qwen4exp.ple.layers", {});
     check(geometry_from_meta(noplee, g).empty(), "a pack with an empty PLE list is accepted");
