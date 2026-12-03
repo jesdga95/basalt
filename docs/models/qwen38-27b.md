@@ -61,6 +61,13 @@ width from the pack; the GDN and attention kernels are shared with Flash-Next.
   (default drafting, a book's summary, an RTX 5090 at 400 W, interleaved runs): 108 to 122 tok/s at
   131K and 70 to 86 at 250K with `--kv int8`, 107 to 116 at 131K with `--kv fp16`; `--spec 0` at 250K, 44 to 51. The tokens are
   identical.
+- **Sparse reads:** `--kv-select N` (with `--kv-resident`, `--kv fp16` or `int8`) reads, of the positions in RAM, only
+  the N blocks of 64 per KV head that score best against the window's queries, the blocks earlier windows kept, and the
+  newest 1,024 positions; only the blocks the card lacks cross the bus. One RTX 5090 Laptop GPU (24 GB) at 175 W,
+  `--kv int8 --kv-resident 16384`, greedy decode after a book read to 100,000 / 200,000 tokens: 193 / 347 ms a window
+  reading every position, 50 / 45 with `--kv-select 32`; prompt reading is unchanged. It is lossy and can make the model
+  repeat a passage of a long prompt ([precision](../precision/qwen38-27b.md#sparse-reads-of-a-streamed-cache)): keep
+  as many positions on the card as fit.
 - **Slots:** served on one card or with a peer, up to 64 requests run at once with no setting: a slot's cells and recurrent state come
   from the KV pool while it holds a conversation, beside one conversation of the whole context ([running](../running.md#concurrent-requests);
   `--max-running` caps them). With `split` each slot holds the whole context's cells on every card: `--max-running N` sets the slots.
