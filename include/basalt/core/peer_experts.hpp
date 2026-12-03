@@ -113,6 +113,9 @@ public:
     static uint64_t device_overhead_bytes(int64_t n_embd, int64_t n_ff);
     /// The least scratch a tier opens with, for a model whose experts need more than the native kernels (before any open).
     static void set_min_scratch(size_t bytes);
+    /// The most entries (rows x routed experts) a launch takes, for a model whose wide windows use the tier (before any open); never less than the default.
+    static void set_capacity(int64_t entries);
+    static int64_t capacity();
     bool valid() const { return device_ >= 0; }
     int device() const { return device_; }
 

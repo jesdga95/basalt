@@ -10,7 +10,7 @@ show the load: `load.percent` and `load.gib`, the GiB placed so far in one figur
 ## Concurrent requests
 
 A model whose slots come from its KV pool (Qwen3.6-35B-A3B, Qwen3.8-27B on one card or with a peer, Gemma 4, Inkling 2 Mini,
-DeepSeek-V4.1-Flash) serves several requests at once with no setting, vLLM-style: it makes up to its most slots (64; DeepSeek 8)
+DeepSeek-V4.1-Flash, Qwen3.8-Flash-Next) serves several requests at once with no setting, vLLM-style: it makes up to its most slots (64; DeepSeek 8)
 while the pool still holds one conversation of the whole `--max-context`, on one card or several alike, and admits a request when the
 pool backs its prompt. `--max-running N` caps the requests that run at once (vLLM's `max_num_seqs`); further requests wait in arrival
 order. Such a model refuses `--parallel`. One long agent session can hold most of the pool while short requests run beside it, and a

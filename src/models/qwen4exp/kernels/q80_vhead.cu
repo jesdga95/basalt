@@ -721,7 +721,14 @@ void q80p_unpack(void* rows, int64_t n, void* stream) {
 }
 
 void q80p_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
-    dispatch(weights, x_q8_1, y, n_in, n_out, ncols, nullptr, nullptr, stream, "q80p_mmvq", n_out);
+    // a window of more columns than the kernel takes runs in tiles of 8 (each column its own dots: the head's planes
+    // are read once per tile, from L2 where they fit, else memory)
+    const size_t xrow = (size_t) (n_in / 32) * 36;
+    for (int c0 = 0; c0 < (ncols > 8 ? ncols : 1); c0 += 8) {
+        if (ncols <= 8) { dispatch(weights, x_q8_1, y, n_in, n_out, ncols, nullptr, nullptr, stream, "q80p_mmvq", n_out); return; }
+        dispatch(weights, (const uint8_t*) x_q8_1 + (size_t) c0 * xrow, y + (size_t) c0 * n_out, n_in, n_out,
+                 ncols - c0 < 8 ? ncols - c0 : 8, nullptr, nullptr, stream, "q80p_mmvq", n_out);
+    }
 }
 
 size_t q80p_vhead_scratch_bytes() { return sizeof(VScratch); }

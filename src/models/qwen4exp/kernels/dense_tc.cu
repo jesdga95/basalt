@@ -1122,7 +1122,7 @@ bool dense_tc_type_on(int t) noexcept {
     return (m & (t == 12 ? 1 : t == 13 ? 2 : t == 14 ? 4 : t == 23 ? 8 : t == 21 ? 16 : t == 11 ? 32 : t == 42 ? 64 : t == 8 ? 128 : 0)) != 0;
 }
 
-void dense_tc(int type, const void* w, const void* x, float* y, int n_in, int n_out, int ncols, void* stream) {
+static void dense_tc_tile(int type, const void* w, const void* x, float* y, int n_in, int n_out, int ncols, void* stream) {
     if (!dense_tc_supported(type, n_in, n_out, w) || ncols < 1 || ncols > kMaxCols || n_out < 1 || ((uintptr_t) w & 3) != 0 ||
         ((uintptr_t) x & 3) != 0) {
         basalt::log::error("basalt", "dense_tc: type %d n_in %d n_out %d ncols %d not supported", type, n_in, n_out, ncols);
@@ -1146,6 +1146,15 @@ void dense_tc(int type, const void* w, const void* x, float* y, int n_in, int n_
     }
 }
 
+// A window of more columns than one mma takes runs in tiles of kMaxCols columns, each column its own dots (the weights
+// come from L2 after the first tile): a column's bits do not depend on its tile.
+void dense_tc(int type, const void* w, const void* x, float* y, int n_in, int n_out, int ncols, void* stream) {
+    const size_t xrow = (size_t) (n_in / 32) * 36;   // a q8_1 row
+    for (int c0 = 0; c0 < std::max(ncols, 1); c0 += kMaxCols)
+        dense_tc_tile(type, w, (const uint8_t*) x + (size_t) c0 * xrow, y + (size_t) c0 * n_out, n_in, n_out,
+                      std::min(kMaxCols, ncols - c0), stream);
+}
+
 bool dense_tc_pair_supported(int t0, int t1, int n_in) noexcept {
     auto ok = [&](int t) { return t == 12 || t == 13 || t == 14 || t == 21 || t == 23 || t == 11 || t == 42 || t == 8; };
     if (!ok(t0) || !ok(t1) || n_in <= 0 || n_in % 512 != 0) return false;
@@ -1153,8 +1162,8 @@ bool dense_tc_pair_supported(int t0, int t1, int n_in) noexcept {
     return 128 + 8 * 16 * kMaxCols * 4 + 2048 + 2 * tb <= 99 * 1024;
 }
 
-void dense_tc_pair(int t0, const void* w0, float* y0, int n_out0, int t1, const void* w1, float* y1, int n_out1,
-                   const void* x_q8_1, int n_in, int ncols, void* stream) {
+static void dense_tc_pair_tile(int t0, const void* w0, float* y0, int n_out0, int t1, const void* w1, float* y1, int n_out1,
+                               const void* x_q8_1, int n_in, int ncols, void* stream) {
     if (!dense_tc_pair_supported(t0, t1, n_in) || ncols < 1 || ncols > kMaxCols || n_out0 < 1 || n_out1 < 1 ||
         ((uintptr_t) w0 & 15) != 0 || ((uintptr_t) w1 & 15) != 0 || ((uintptr_t) x_q8_1 & 3) != 0) {
         basalt::log::error("basalt", "dense_tc_pair: types %d/%d n_in %d not supported", t0, t1, n_in);
@@ -1198,6 +1207,14 @@ void dense_tc_pair(int t0, const void* w0, float* y0, int n_out0, int t1, const 
         basalt::log::error("basalt", "dense_tc_pair: %s", cudaGetErrorString(e));
         std::exit(1);
     }
+}
+
+void dense_tc_pair(int t0, const void* w0, float* y0, int n_out0, int t1, const void* w1, float* y1, int n_out1,
+                   const void* x_q8_1, int n_in, int ncols, void* stream) {
+    const size_t xrow = (size_t) (n_in / 32) * 36;
+    for (int c0 = 0; c0 < std::max(ncols, 1); c0 += kMaxCols)
+        dense_tc_pair_tile(t0, w0, y0 + (size_t) c0 * n_out0, n_out0, t1, w1, y1 + (size_t) c0 * n_out1, n_out1,
+                           (const uint8_t*) x_q8_1 + (size_t) c0 * xrow, n_in, std::min(kMaxCols, ncols - c0), stream);
 }
 
 void dense_tc_l2_prefetch(const void* w, size_t bytes, void* stream) {
