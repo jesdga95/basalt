@@ -719,8 +719,8 @@ private:
         return t;
     }
 
-    // One allocation on the current device for the tensors the load places there (on_card's), carved by take() until the
-    // next block is reserved; its index, or kNoBlock.
+    // One allocation on the current device for the tensors the load places there (on_card's); take() carves the block the
+    // caller then names; its index, or kNoBlock.
     static constexpr size_t kNoBlock = (size_t) -1;
     size_t reserve_block(const GgufFile& gg, const dense::Options& o, int lo, int hi, std::string& err) {
         uint64_t bytes = 0;
@@ -738,8 +738,7 @@ private:
         }
         b.size = bytes;
         blocks_.push_back(b);
-        cur_block_ = blocks_.size() - 1;
-        return cur_block_;
+        return blocks_.size() - 1;
     }
     // `bytes` of the block in hand (256-byte aligned)
     void* take(uint64_t bytes, const std::string& name, std::string& err) {
