@@ -184,15 +184,11 @@ void loop_mixer_rows(const LoopMixer& m, const float* mprev, float* R, int64_t n
     loop_mixer_combine(m, R, s.tmp, nullptr, n, hcd, stream);
 }
 
-void loop_lora_b(const LoopLora& w, const float* tmp, float* y, int64_t ldy, int64_t n, void* stream) {
-    if (n <= 0) return;
-    lora_b_kernel<<<dim3(cols_blocks(w.out), (unsigned) n), THREADS, 0, (cudaStream_t) stream>>>(tmp, w.b, w.rank, y, ldy, w.out);
-    check_launch("loop_lora_b");
-}
-
 void loop_lora_rows(const LoopLora& w, const float* x, int64_t ldx, float* y, int64_t ldy, int64_t n, float* tmp, void* stream) {
+    if (n <= 0) return;
     loop_rows_a(x, nullptr, ldx, w.in, w.a, w.in, w.rank, tmp, n, stream);
-    loop_lora_b(w, tmp, y, ldy, n, stream);
+    lora_b_kernel<<<dim3(cols_blocks(w.out), (unsigned) n), THREADS, 0, (cudaStream_t) stream>>>(tmp, w.b, w.rank, y, ldy, w.out);
+    check_launch("loop_lora_rows");
 }
 
 void loop_f16_rows(const uint16_t* src, int64_t lds, float* dst, int64_t cols, int64_t rows, void* stream) {

@@ -64,8 +64,6 @@ void loop_entry_rows(const LoopEntry& e, const float* anchor, const float* mprev
 /// The cross-pass mixer on n rows of R, from M.
 void loop_mixer_rows(const LoopMixer& m, const float* mprev, float* R, int64_t n, int64_t hc, int64_t n_embd,
                      const LoopScratch& s, void* stream);
-/// y[t] += b . tmp[t] (tmp n * rank).
-void loop_lora_b(const LoopLora& w, const float* tmp, float* y, int64_t ldy, int64_t n, void* stream);
 /// y[t] += b . (a . x[t]) on n rows; tmp holds n * rank floats and is the caller's own (one per concurrent stream).
 void loop_lora_rows(const LoopLora& w, const float* x, int64_t ldx, float* y, int64_t ldy, int64_t n, float* tmp, void* stream);
 /// dst (rows * cols, dense) = src's f16 rows, `lds` apart.

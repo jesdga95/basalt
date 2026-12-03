@@ -94,13 +94,11 @@ struct LoopWeights {
 };
 const LoopWeights& loop_weights();
 void loop_set_weights(LoopWeights w);
-/// The step's LoRA pairs (kLoopTargets of them, absent ones off), or null.
-inline const kernels::LoopLora* loop_lora(const LoopStep& s) {
-    return s.lora >= 0 && (size_t) s.lora < loop_weights().lora.size() ? loop_weights().lora[(size_t) s.lora].data() : nullptr;
-}
+/// The step's LoRA pair for `target`, or null.
 inline const kernels::LoopLora* loop_lora(const LoopStep& s, int target) {
-    const kernels::LoopLora* l = loop_lora(s);
-    return l != nullptr && l[target].on() ? &l[target] : nullptr;
+    const auto& w = loop_weights().lora;
+    return s.lora >= 0 && (size_t) s.lora < w.size() && w[(size_t) s.lora][(size_t) target].on() ? &w[(size_t) s.lora][(size_t) target]
+                                                                                                    : nullptr;
 }
 
 /// The passes without --loop-passes: the measured pick (docs/precision/looped-adapter.md).
