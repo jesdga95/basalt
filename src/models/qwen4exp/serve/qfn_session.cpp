@@ -238,6 +238,7 @@ std::string QfnSession::kv_pool_line() const { return e_.kv_line(b_); }
 int64_t QfnSession::kv_bytes() const { return e_.slot_kv_bytes(b_); }
 
 uint64_t QfnSession::kv_room_wanted(int64_t positions) { return e_.slot_room_wanted(b_, positions); }
+uint64_t QfnSession::kv_room_idle() { return e_.room_idle_wanted(); }
 
 void QfnSession::kv_room_take() { e_.room_take(); }
 

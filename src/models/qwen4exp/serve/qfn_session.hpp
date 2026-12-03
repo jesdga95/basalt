@@ -42,6 +42,7 @@ public:
     std::string kv_pool_line() const override;
     int64_t kv_bytes() const override;
     uint64_t kv_room_wanted(int64_t positions) override;
+    uint64_t kv_room_idle() override;
     void kv_room_take() override;
     int64_t kv_ceiling() override;
     size_t running_bytes() const override;

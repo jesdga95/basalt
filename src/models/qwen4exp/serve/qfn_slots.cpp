@@ -102,13 +102,24 @@ uint64_t QfnEngine::slot_room_wanted(int b, int64_t positions) {
     basalt::core::SessionState& u = slot_state(b);
     const int64_t cells = o.batch > 0 ? slot_cells(u, positions) : std::min<int64_t>(std::max<int64_t>(positions + kKvGrowCells, kv_floor), u.max_cells);
     const int64_t add = std::max<int64_t>(0, (int64_t) basalt::core::session_kv_grow_bytes(u, cells));
-    // the expert cache's slots that gave their room to KV and are not back yet, beside what the grow takes
-    const int64_t gave = xcache.segmented() ? std::max<int64_t>(0, xcache.full_bytes() - xcache.mapped_bytes()) : 0;
-    if (add + gave <= 0) return 0;
+    if (add <= 0) return 0;
+    const int64_t room = room_above_reserve();
+    return add > room ? (uint64_t) (add - room) : 0;
+}
+
+// the expert cache's slots that gave their room to KV and are not back yet, past what is free
+uint64_t QfnEngine::room_idle_wanted() {
+    if (kv_floor <= 0 || !xcache.segmented()) return 0;
+    const int64_t gave = std::max<int64_t>(0, xcache.full_bytes() - xcache.mapped_bytes());
+    if (gave <= 0) return 0;
+    const int64_t room = room_above_reserve();
+    return gave > room ? (uint64_t) (gave - room) : 0;
+}
+
+int64_t QfnEngine::room_above_reserve() const {
     size_t free_b = 0, total_b = 0;
     basalt::core::gpu_mem_info(&free_b, &total_b);
-    const int64_t room = std::max<int64_t>(0, (int64_t) free_b - ((int64_t) o.vram_reserve_mib << 20) - pool_headroom());
-    return add + gave > room ? (uint64_t) (add + gave - room) : 0;
+    return std::max<int64_t>(0, (int64_t) free_b - ((int64_t) o.vram_reserve_mib << 20) - pool_headroom());
 }
 
 int64_t QfnEngine::slot_kv_bytes(int b) {
