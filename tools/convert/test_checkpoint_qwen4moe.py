@@ -271,5 +271,25 @@ class StandalonePackTest(unittest.TestCase):
             self.assertEqual(meta["tensors"]["blk.3.attn_q.weight"]["shape"], [spec.hidden, spec.q_rows])
 
 
+class NoPleTest(unittest.TestCase):
+    """A Qwen4-MoE config without per-layer embeddings (ple_layer_ids empty, transformers' default): a pack without the n-gram
+    table and without any ple key."""
+
+    def test_pack_without_ple(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d, out = Path(tmp) / "ck", Path(tmp) / "pack.basalt"
+            d.mkdir()
+            spec, _ = build(d, "nople")
+            tokenizer_files(d, spec.vocab)
+            run = subprocess.run([sys.executable, str(Path(__file__).resolve().parent / "convert.py"), "--checkpoint", str(d),
+                                  "--out", str(out), "--workers", "2"], capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stderr + run.stdout)
+            meta = json.loads(ModelFile(str(out)).read("meta"))
+            self.assertNotIn("per_layer_token_embd.weight", meta["tensors"])
+            self.assertEqual([k for k in meta["gguf_kv"] if k.startswith("qwen4exp.ple.") and k != "qwen4exp.ple.eos_token_id"
+                              and k != "qwen4exp.ple.image_token_id"], [])
+            self.assertEqual(meta["conversions"]["tensors"], [])
+
+
 if __name__ == "__main__":
     unittest.main()

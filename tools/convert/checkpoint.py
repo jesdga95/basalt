@@ -809,9 +809,9 @@ def model_kv(ck: Checkpoint, file_type: int, name: str | None) -> dict:
     kinds = spec.kinds
     ik = inference_kv(ck)
     ple_layers = sorted({int(m.group(1)) for k in ck.t for m in [re.match(r"model\.language_model\.layers\.(\d+)\.ple\.key_proj\.weight$", k)] if m})
-    if len(ple_layers) != 1:
+    if len(ple_layers) > 1:
         raise S.ConvertError(f"the checkpoint has PLE weights in layers {ple_layers}")
-    pe = f"model.language_model.layers.{ple_layers[0]}.ple.ple_embedding."
+    pe = f"model.language_model.layers.{ple_layers[0]}.ple.ple_embedding." if ple_layers else None
     kv = {"general.architecture": "qwen4exp", "general.type": "model"}
     if "top_k" in gen:
         kv["general.sampling.top_k"] = int(gen["top_k"])
@@ -870,21 +870,24 @@ def model_kv(ck: Checkpoint, file_type: int, name: str | None) -> dict:
         A + "attention.indexer.key_length": int(tc["indexer_head_dim"]),
         A + "attention.indexer.top_k": int(tc["indexer_budget"]),
         A + "attention.compress_ratios": [spec.idx_ratio if k == Q.QSA else 0 for k in spec.kinds],
-        A + "ple.layers": ple_layers,
-        A + "ple.ngram_size": int(tc["ngram_size"]),
-        A + "ple.heads_per_ngram": int(tc["heads_per_ngram"]),
-        A + "ple.conv_kernel": int(tc["ple_conv_kernel_size"]),
         A + "ple.eos_token_id": ik[A + "ple.eos_token_id"],
         A + "ple.image_token_id": ik[A + "ple.image_token_id"],
-        A + "embedding_length_per_layer_input": spec.ple_head_dim,
         A + "expert_weights_norm": spec.norm_topk,
         A + "ssm.output_gate_activation": spec.gate_act,
         A + "rope.mrope_interleaved": spec.mrope_interleaved,
-        A + "ple.layer_multipliers": [int(v) for v in ck.values(pe + "layer_multipliers")],
-        A + "ple.head_offsets": [int(v) for v in ck.values(pe + "ngram_heads_offsets")],
-        A + "ple.head_vocab_sizes": [int(v) for v in ck.values(pe + "ngram_heads_vocab_sizes")],
         "general.quantization_version": 2,
     })
+    if ple_layers:     # a model without per-layer embeddings names none of these
+        kv.update({
+            A + "ple.layers": ple_layers,
+            A + "ple.ngram_size": int(tc["ngram_size"]),
+            A + "ple.heads_per_ngram": int(tc["heads_per_ngram"]),
+            A + "ple.conv_kernel": int(tc["ple_conv_kernel_size"]),
+            A + "embedding_length_per_layer_input": spec.ple_head_dim,
+            A + "ple.layer_multipliers": [int(v) for v in ck.values(pe + "layer_multipliers")],
+            A + "ple.head_offsets": [int(v) for v in ck.values(pe + "ngram_heads_offsets")],
+            A + "ple.head_vocab_sizes": [int(v) for v in ck.values(pe + "ngram_heads_vocab_sizes")],
+        })
     kv.update(tokenizer_kv(ck))
     return kv
 

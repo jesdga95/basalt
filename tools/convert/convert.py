@@ -721,8 +721,9 @@ def from_checkpoint(a) -> None:
         experts = C.CheckpointExperts(ck)
         dense_src = C.CheckpointDense(ck, q6k)
         # a pack made with a BASE has Flash-Next's n-gram row width; one made from the checkpoint alone has the config's
+        has_ple = any(".ple.key_proj.weight" in k for k in ck.t)    # a Qwen4-MoE config may have no per-layer embeddings
         ple = C.ple_table(ck, S.PLE_DIM if base is not None else Q4.Spec.from_text_config(ck.text).ple_head_dim,
-                          quant=a.ple_q)
+                          quant=a.ple_q) if has_ple else None
         kv = C.model_kv(ck, 18 if q6k else 7, a.name)
         dense = S.Dense(dense_src, False)
     except (S.ConvertError, Q4.SpecError) as e:
@@ -757,10 +758,11 @@ def from_checkpoint(a) -> None:
                     parts.append(Stream(info.expected_bytes(), dense_src.chunks(n, pool)))
                 else:
                     parts.append(dense_src.bytes(n).tobytes())
-            parts.append(Stream(ple.nbytes, ple.chunks(pool)))
+            if ple is not None:
+                parts.append(Stream(ple.nbytes, ple.chunks(pool)))
             offs = w.add_parts("gguf", parts, TENSOR_ALIGN)
             job._report("gguf", w.entries[-1][2], time.time() - t)
-            names = list(dense_src.tensors) + ["per_layer_token_embd.weight"]
+            names = list(dense_src.tensors) + (["per_layer_token_embd.weight"] if ple is not None else [])
             tensor_offsets = dict(zip(names, offs))
             tuned_sha = None
             for name in (base.names() if base is not None else ()):
@@ -786,9 +788,10 @@ def from_checkpoint(a) -> None:
                     die(f"section {name}: the copy's SHA-256 differs from {src}'s")
             tens = {n: {"type": t.type_name, "type_id": t.type_id, "shape": [int(d) for d in t.ne],
                         "bytes": t.expected_bytes(), "offset": tensor_offsets[n]} for n, t in dense_src.tensors.items()}
-            tens["per_layer_token_embd.weight"] = {"type": ple.type_name, "type_id": ple.type_id, "shape": [ple.dim, ple.rows],
-                                                  "bytes": ple.nbytes, "offset": tensor_offsets["per_layer_token_embd.weight"]}
-            ck_files = sorted(set(ck.shards) | set(ple.paths))
+            if ple is not None:
+                tens["per_layer_token_embd.weight"] = {"type": ple.type_name, "type_id": ple.type_id, "shape": [ple.dim, ple.rows],
+                                                      "bytes": ple.nbytes, "offset": tensor_offsets["per_layer_token_embd.weight"]}
+            ck_files = sorted(set(ck.shards) | set(ple.paths if ple is not None else ()))
             meta = {
                 "format": "basalt", "version": 2, "name": a.name or base_meta.get("name") or ck.dir.name,
                 "converter": {"tool": "tools/convert/convert.py"},
@@ -796,7 +799,8 @@ def from_checkpoint(a) -> None:
                              "fingerprint_sha256_first_last_64mib_and_size": fingerprint(p)} for p in ck_files],
                 "gguf_kv": kv,
                 "tensors": tens,
-                "conversions": {"compat_bf16": False, "tensors": [{"name": "per_layer_token_embd.weight", **ple.conversion}]},
+                "conversions": {"compat_bf16": False,
+                                "tensors": [{"name": "per_layer_token_embd.weight", **ple.conversion}] if ple is not None else []},
                 "license": model_license(kv),
             }
             for k in ("mtp", "vision"):
