@@ -157,6 +157,7 @@ int main(int argc, char** argv) {
     compare(*a, pack, true, "fp16", same);
     compare(*a, pack, false, "int8", same);
     compare(*a, pack, false, "nvfp4", same);
+    compare(*a, pack, true, "nvfp4", same);   // what a pack with a drafter runs by default
     std::printf("%s\n", failures ? "FAILED" : "all ok");
     return failures ? 1 : 0;
 }
