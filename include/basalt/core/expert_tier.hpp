@@ -154,8 +154,9 @@ struct JoinWord {
 /// a block of layers and the prompt share of those layers.
 class ExpertTier final : public model::PeerHooks {
 public:
-    static constexpr int kMaxK = 128;     ///< distinct experts one lookup holds (a window of up to 8 rows, 16 each)
-    static constexpr int kMaxWindow = 8;
+    static constexpr int kMaxK = 384;     ///< distinct experts one lookup holds (a window's rows times their routed experts)
+    static constexpr int kMaxWindow = 8;  ///< rows a Use names (start_cpu_rows / fetch_rows take wider windows)
+    static constexpr int kMaxRows = 64;   ///< rows of the widest window the CPU's share quantizes
 
     /// The tier lookup of one layer's routed experts.
     struct Lookup {
@@ -259,6 +260,10 @@ public:
     /// The same over a window: `x` holds a row per token and each expert i runs over the rows `use[i]` names, into those
     /// rows of `rows`.
     void start_cpu_window(int layer, const float* x, const Lookup& lk, const Use* use, float* rows, bool reading = false);
+    /// The same over a window of up to kMaxRows rows: expert i runs over the entries [start[i], start[i + 1]), entry j being
+    /// token tok[j]'s row and output row row[j]. An expert of more rows than a CPU job takes is several jobs of one blob.
+    void start_cpu_rows(int layer, const float* x, const Lookup& lk, const int* start, const int* tok, const int* row, float* rows,
+                        bool reading = false);
     void finish_cpu();
     /// The promotions' copies, and the second card's exchanges, wait for the bus to idle: mark_gap notes the point of
     /// `main` (a layer's sum) they start behind, and pump issues up to `pieces` promotion pieces there (and at most
@@ -280,6 +285,8 @@ public:
     /// `fetched`); their VRAM tier copies follow off the token path. How many the main card's link started; `await_fetch`
     /// makes `main` wait for them.
     int fetch(int layer, Lookup& lk, const Use* use = nullptr);
+    /// fetch over a window of up to kMaxRows rows: expert i has the rows [start[i], start[i + 1]) of the window's entries.
+    int fetch_rows(int layer, Lookup& lk, const int* start);
     void await_fetch(cudaStream_t main);
     /// Marks the point on `main` after which the last fetch()'s non-evicting scratch slots may be overwritten by a
     /// subsequent layer's fetch(). No-op when fetch_scratch is 0 or the last fetch used no scratch slot.
@@ -535,14 +542,16 @@ private:
     std::vector<prefill::ShareRates> rates_;    ///< [layer]
     std::vector<kernels::cpu::NativeFmt> fmt_;   ///< [layer]
     std::shared_ptr<kernels::cpu::ExpertPool> pool_;   // the tier's own, or ExpertTierSpec::shared_pool with a layer split
-    uint8_t* act_ = nullptr;                ///< the quantized activation the CPU jobs share, kMaxWindow rows of act_stride_
+    uint8_t* act_ = nullptr;                ///< the quantized activation the CPU jobs share, kMaxRows rows of act_stride_
     size_t act_stride_ = 0;                 ///< bytes per token's activation (native_act_stride)
-    kernels::cpu::ExpertJobMulti cpu_jobs_[kMaxK];   ///< the CPU share started and not yet joined
+    static constexpr int kMaxJobs = kMaxK + kMaxRows * 8 / kernels::cpu::MAXT;   ///< a window's experts, split in jobs of MAXT rows
+    kernels::cpu::ExpertJobMulti cpu_jobs_[kMaxJobs];   ///< the CPU share started and not yet joined
     bool cpu_batch_active_ = false;         ///< true iff this tier's start_cpu* holds pool_'s batch gate
 
     int route_tail_skip_ = 0;
     float route_prior_ = 0.0f;
     bool open_route(std::string& err);
+    int fetch_impl(int layer, Lookup& lk, const Use* use, const int* start);
     bool held(int layer, int e) const;
     int32_t* held_dev_ = nullptr;            ///< [layer * n_expert + e] 0 when a GPU holds it, else -1 (device)
     int32_t* held_pin_ = nullptr;            ///< its staging (pinned host)

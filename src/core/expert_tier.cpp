@@ -267,7 +267,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
             err = s_.name + ": a layer's activation is larger than the CPU rows' buffer";
             return false;
         }
-    act_ = (uint8_t*) platform::alloc_aligned(act_stride_ * kMaxWindow, 64);
+    act_ = (uint8_t*) platform::alloc_aligned(act_stride_ * kMaxRows, 64);
     const kernels::cpu::PoolAffinity affinity = s_.pool_affinity_given ? s_.pool_affinity : kernels::cpu::PoolAffinity::All;
     if (s_.shared_pool)
         pool_ = s_.shared_pool;   // the second card's tier joins the first's pool: the workers run once for both cards
@@ -979,25 +979,44 @@ void ExpertTier::start_cpu(int layer, const float* x, const Lookup& lk, float* r
 }
 
 void ExpertTier::start_cpu_window(int layer, const float* x, const Lookup& lk, const Use* use, float* rows, bool reading) {
+    int start[kMaxK + 1], tok[kMaxK * kMaxWindow], row[kMaxK * kMaxWindow];
+    int e = 0;
+    for (int i = 0; i < lk.k; ++i) {
+        start[i] = e;
+        for (int j = 0; j < use[i].nt; ++j, ++e) {
+            tok[e] = use[i].tok[j];
+            row[e] = use[i].row[j];
+        }
+    }
+    start[lk.k] = e;
+    start_cpu_rows(layer, x, lk, start, tok, row, rows, reading);
+}
+
+void ExpertTier::start_cpu_rows(int layer, const float* x, const Lookup& lk, const int* start, const int* tok, const int* row,
+                                float* rows, bool reading) {
     const kernels::cpu::NativeFmt& f = fmt_[(size_t) layer];
     const size_t n_embd = (size_t) s_.n_embd;
-    bool quantized[kMaxWindow] = {};
+    bool quantized[kMaxRows] = {};
     int n = 0;
     for (int i = 0; i < lk.k; ++i) {
         if (lk.dev[i] || lk.peer[i] || lk.dropped[i] || lk.reading[i] != reading) continue;
-        cpu_jobs_[n] = kernels::cpu::ExpertJobMulti{};
-        cpu_jobs_[n].blob = lk.host[i];
-        cpu_jobs_[n].nt = use[i].nt;
-        for (int j = 0; j < use[i].nt; ++j) {
-            const int t = use[i].tok[j];
+        for (int j = start[i]; j < start[i + 1]; ++j) {
+            if ((j - start[i]) % kernels::cpu::MAXT == 0) {   // a job takes MAXT rows: the expert's next rows start another
+                if (n == kMaxJobs) break;
+                cpu_jobs_[n] = kernels::cpu::ExpertJobMulti{};
+                cpu_jobs_[n].blob = lk.host[i];
+                ++n;
+            }
+            kernels::cpu::ExpertJobMulti& jb = cpu_jobs_[n - 1];
+            const int t = tok[j];
             if (!quantized[t]) {
                 kernels::cpu::native_quant_act(f, x + (size_t) t * n_embd, act_ + (size_t) t * act_stride_);
                 quantized[t] = true;
             }
-            cpu_jobs_[n].nact[j] = act_ + (size_t) t * act_stride_;
-            cpu_jobs_[n].out[j] = rows + (size_t) use[i].row[j] * n_embd;
+            jb.nact[jb.nt] = act_ + (size_t) t * act_stride_;
+            jb.out[jb.nt] = rows + (size_t) row[j] * n_embd;
+            ++jb.nt;
         }
-        ++n;
     }
     cpu_batch_active_ = n > 0 && pool_->start_split_multi_native(f, cpu_jobs_, n);
 }
@@ -1230,7 +1249,11 @@ void ExpertTier::pump(int layer, int pieces) {
     if (layer >= 0) land(layer);
 }
 
-int ExpertTier::fetch(int layer, Lookup& lk, const Use* use) {
+int ExpertTier::fetch(int layer, Lookup& lk, const Use* use) { return fetch_impl(layer, lk, use, nullptr); }
+
+int ExpertTier::fetch_rows(int layer, Lookup& lk, const int* start) { return fetch_impl(layer, lk, nullptr, start); }
+
+int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* start) {
     fetch_active_.store(false, std::memory_order_relaxed);   // an early return leaves no stale fetch for finish_cpu to observe
     fetch_scratch_used_ = false;
     // with the RAM tier caching the file the bus stays with the reads and the promotions
@@ -1266,8 +1289,8 @@ int ExpertTier::fetch(int layer, Lookup& lk, const Use* use) {
     }
     if (n_ord > 1) {
         std::stable_sort(order, order + n_ord, [&](int a, int b) {
-            const int na = use ? use[a].nt : 1;
-            const int nb = use ? use[b].nt : 1;
+            const int na = use ? use[a].nt : start ? start[a + 1] - start[a] : 1;
+            const int nb = use ? use[b].nt : start ? start[b + 1] - start[b] : 1;
             if (na != nb) return na > nb;
             return lk.again[a] && !lk.again[b];
         });
