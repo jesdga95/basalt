@@ -380,19 +380,23 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
                 const float gt = gp + sm.g[t];
                 // The L2 partials are dead here; each consumed value row becomes its update delta.
                 if (lane == 0) sm.part[0][t][0] = gt;
+                const float exp_g = __expf(sm.g[t]);
+                const float exp_gp = p >= 0 ? __expf(gp) : 1.0f;
                 const float kv_base = sm.red_kv[0][lane] + sm.red_kv[1][lane] + sm.red_kv[2][lane] + sm.red_kv[3][lane];
                 const float o_base = sm.red_o[0][lane] + sm.red_o[1][lane] + sm.red_o[2][lane] + sm.red_o[3][lane];
-                float kv_col = __expf(gp) * kv_base;
-                float o_col = __expf(gt) * o_base;
+                float kv_col = exp_gp * kv_base;
+                float o_col = exp_gp * o_base;
                 for (int u = p; u >= 0; u = a.tree_parent[u]) {
+                    const float dec = __expf(gp - sm.part[0][u][0]);
                     const float kk = dot128(sm.kn[u], sm.kn[t]);
                     const float kq = dot128(sm.kn[u], sm.qn[t]);
-                    kv_col = fmaf(__expf(gp - sm.part[0][u][0]) * kk, sm.v[u][lane], kv_col);
-                    o_col = fmaf(__expf(gt - sm.part[0][u][0]) * kq, sm.v[u][lane], o_col);
+                    const float du = dec * sm.v[u][lane];
+                    kv_col = fmaf(kk, du, kv_col);
+                    o_col = fmaf(kq, du, o_col);
                 }
-                const float dt_val = (sm.v[t][lane] - __expf(sm.g[t]) * kv_col) * sm.b[t];
+                const float dt_val = (sm.v[t][lane] - exp_g * kv_col) * sm.b[t];
                 sm.v[t][lane] = dt_val;
-                o_col = fmaf(dot128(sm.kn[t], sm.qn[t]), dt_val, o_col);
+                o_col = fmaf(dot128(sm.kn[t], sm.qn[t]), dt_val, exp_g * o_col);
                 const float oc = o_col * rsqrtf((float) S);
                 if constexpr (SPLIT) {
                     a.o[(size_t) t * value_dim + head * S + col] = oc;
