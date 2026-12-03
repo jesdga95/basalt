@@ -2,8 +2,9 @@
 // session as a read on the main card alone does: after a long prompt the running state (recurrent state, the drafter's
 // context) has the same bytes and the greedy tokens that follow, which read every KV cell, are the same; a read stopped part-way ends
 // within a few chunks and the same session then reads the prompt again to the same bytes.  Needs a 27B pack (argument or
-// BASALT_QWEN35_PACK) and two GPUs; exits 77 without them.  Runs with the pack's drafter on and the KV in fp16, and plain
-// with the KV in int8.
+// BASALT_QWEN35_PACK) and a GPU; exits 77 without them.  Runs with the pack's drafter on and the KV in fp16, plain with the
+// KV in int8, and plain with the KV in nvfp4: the three caches the stage carries a chunk's cells of.  With one GPU the second
+// card is CUDA0 as well, so the same copies run between two sessions there (the cells' layout, the bytes and their places).
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/model/adapter.hpp"
@@ -62,14 +63,13 @@ struct Read {
     int stopped_at = 0;              // tokens the stopped read had read when it ended
 };
 
-// CUDA devices 0 and 1 in `mode`, a split's cut given (0: from the shares)
-basalt::model::GpuCards two_cards(basalt::program::GpuMode mode, int cut = 0) {
+// CUDA devices 0 and 1 in `mode`; `same_dev` >= 0 puts both cards on that device
+basalt::model::GpuCards two_cards(basalt::program::GpuMode mode, int same_dev = -1) {
     basalt::model::GpuCards c;
     c.mode = mode;
-    c.diag_cut = cut;
     for (int d = 0; d < 2; ++d) {
         basalt::model::GpuCards::Card k;
-        k.device = d;
+        k.device = same_dev >= 0 ? same_dev : d;
         k.index = d;
         k.label = "GPU " + std::to_string(d);
         c.cards.push_back(k);
@@ -78,15 +78,16 @@ basalt::model::GpuCards two_cards(basalt::program::GpuMode mode, int cut = 0) {
 }
 
 // A model with (or without) the second card, a session, `n` prompt tokens read; with `stop_test`, a read that is stopped
-// after its second progress report, then the whole prompt again.
-Read run(const model::ModelAdapter& a, const std::string& pack, bool stage, bool draft, bool int8, int n, bool stop_test) {
+// after its second progress report, then the whole prompt again.  `same_dev` >= 0: both cards on that one device.
+Read run(const model::ModelAdapter& a, const std::string& pack, bool stage, bool draft, const char* kv, int n, bool stop_test,
+         int same_dev) {
     model::LoadRequest req;
     req.paths = {pack};
     req.max_context = n + 256;
     req.draft = draft;
     req.spec = draft ? 16 : 0;
-    if (int8) req.kv = "int8";
-    if (stage) req.gpus = two_cards(basalt::program::GpuMode::Peer);
+    req.kv = kv;
+    if (stage) req.gpus = two_cards(basalt::program::GpuMode::Peer, same_dev);
     model::Started started;
     if (const model::Result e = a.start(req, started); !e.ok()) die("start", e.message);
     std::unique_ptr<model::ModelSession>& s = started.sessions.front();
@@ -122,14 +123,17 @@ Read run(const model::ModelAdapter& a, const std::string& pack, bool stage, bool
     return r;
 }
 
-void compare(const model::ModelAdapter& a, const std::string& pack, bool draft, bool int8) {
-    const std::string tag = std::string(draft ? " (drafter on, " : " (plain, ") + (int8 ? "int8 KV)" : "fp16 KV)");
-    const int n = 30000;   // 3 whole chunks short of 4: the stage splits it and the main card reads the last chunks
-    const Read one = run(a, pack, false, draft, int8, n, false);
-    const Read two = run(a, pack, true, draft, int8, n, false);
+void compare(const model::ModelAdapter& a, const std::string& pack, bool draft, const char* kv, int same_dev) {
+    const std::string tag = std::string(draft ? " (drafter on, " : " (plain, ") + kv + " KV" +
+                            (same_dev >= 0 ? ", both cards on CUDA" + std::to_string(same_dev) : "") + ")";
+    // over four chunks, so the stage splits it and the main card reads the last ones; with both cards on one GPU the two
+    // models share a card's memory, so the prompt is shorter there by what a second card would have added
+    const int n = same_dev >= 0 ? 24000 : 30000;
+    const Read one = run(a, pack, false, draft, kv, n, false, same_dev);
+    const Read two = run(a, pack, true, draft, kv, n, false, same_dev);
     check(one.state.size() == two.state.size() && one.state == two.state, "the state after a long prompt has the same bytes on two cards" + tag);
     check(one.tokens == two.tokens, "the same greedy tokens after it" + tag);
-    const Read stopped = run(a, pack, true, draft, int8, n, true);
+    const Read stopped = run(a, pack, true, draft, kv, n, true, same_dev);
     check(stopped.stopped_at > 0 && stopped.stopped_at < n - 1 - 8192, "a stopped read ends well before the prompt does (" + std::to_string(stopped.stopped_at) + " tokens)" + tag);
     check(stopped.state == one.state, "the whole prompt read again after a stopped read has the same bytes" + tag);
     check(stopped.tokens == one.tokens, "and the same greedy tokens" + tag);
@@ -140,16 +144,19 @@ int main(int argc, char** argv) {
     const char* env = std::getenv("BASALT_QWEN35_PACK");
     const std::string pack = argc > 1 ? argv[1] : env ? env : "";
     int devices = 0;
-    if (pack.empty() || cudaGetDeviceCount(&devices) != cudaSuccess || devices < 2) {
-        std::printf("skip: no 27B pack (argument or BASALT_QWEN35_PACK) or fewer than two GPUs\n");
+    if (pack.empty() || cudaGetDeviceCount(&devices) != cudaSuccess || devices < 1) {
+        std::printf("skip: no 27B pack (argument or BASALT_QWEN35_PACK) or no GPU\n");
         return 77;
     }
     core::ModelFile file;
     std::string err;
     if (!file.open(pack, err) || !file.load_meta(err) || !file.register_gguf_view(err)) die(pack.c_str(), err);
     const std::unique_ptr<model::ModelAdapter> a = models::qwen35::make_adapter();
-    compare(*a, pack, true, false);
-    compare(*a, pack, false, true);
+    // one GPU: the second card is CUDA0 too, which stages the same copies through host memory between its two sessions
+    const int same = devices >= 2 ? -1 : 0;
+    compare(*a, pack, true, "fp16", same);
+    compare(*a, pack, false, "int8", same);
+    compare(*a, pack, false, "nvfp4", same);
     std::printf("%s\n", failures ? "FAILED" : "all ok");
     return failures ? 1 : 0;
 }
