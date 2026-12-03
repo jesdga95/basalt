@@ -34,6 +34,10 @@ budget at the level it names (up to 2048 low, up to 8192 medium, else high; Deep
 `reasoning-effort` (unset: the template's default). For the token
 cap, `reasoning_budget_tokens` wins over `thinking_budget_tokens`, then `reasoning_budget`, then `thinking.budget_tokens`.
 
+A conversation whose last message is the assistant's own text (no tool calls), with thinking off, is a prefill: the reply goes on
+from that text, as llama.cpp's server and Anthropic's Messages API continue it. With thinking on, the reply's header opens the
+thinking, so such a message stays a finished turn and the reply starts after it.
+
 ## Prompt progress
 
 A streamed Chat Completions request with `return_progress: true` (llama.cpp's field) gets `prompt_progress` on the chunks sent
