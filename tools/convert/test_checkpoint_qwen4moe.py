@@ -5,6 +5,7 @@ Flash-Next's. The checkpoint stores BF16 dense tensors and NVFP4 experts, the la
     python3 -m unittest discover -s tools/convert -p 'test_checkpoint_qwen4moe.py'"""
 import json
 import multiprocessing
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -16,6 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import checkpoint as C  # noqa: E402
 import model_sections as S  # noqa: E402
 import qwen4moe_spec as Q  # noqa: E402
+from model_file import ModelFile  # noqa: E402
 from test_checkpoint import bf16, write_safetensors  # noqa: E402
 
 FIXTURE = json.loads((Path(__file__).resolve().parent / "testdata" / "qwen4moe_tiny.json").read_text())
@@ -173,6 +175,33 @@ class Qwen4MoeCheckpointTest(unittest.TestCase):
         L = PREFIX + "layers.0.ple.ple_embedding.ngram_embedding."
         want = b"".join(S.q8_0(self.v[L + f"shard_{i}.weight"].reshape(-1)) for i in range(s.ple_parts))
         self.assertEqual(got, want)
+
+
+class StandalonePackTest(unittest.TestCase):
+    """`convert.py --checkpoint DIR --out PACK` for a Qwen4-MoE checkpoint: no BASE pack, no drafter or vision sections,
+    every width from the config."""
+
+    def test_pack_from_the_checkpoint_alone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d, out = Path(tmp) / "ck", Path(tmp) / "pack.basalt"
+            d.mkdir()
+            spec, _ = build(d)
+            tokenizer_files(d, spec.vocab)
+            run = subprocess.run([sys.executable, str(Path(__file__).resolve().parent / "convert.py"), "--checkpoint", str(d),
+                                  "--out", str(out), "--workers", "2"], capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stderr + run.stdout)
+            mf = ModelFile(str(out))
+            names = set(mf.names())
+            self.assertTrue({"dense", "dense.index", "experts", "experts.layout", "gguf", "hc8", "meta"} <= names)
+            self.assertFalse([n for n in names if n.startswith(("mtp/", "vision/"))])
+            meta = json.loads(mf.read("meta"))
+            kv = meta["gguf_kv"]
+            self.assertEqual(kv["general.architecture"], "qwen4exp")
+            self.assertEqual(kv["qwen4exp.expert_count"], spec.experts)
+            self.assertEqual((meta["mtp"], meta["vision"], meta["checkpoint"]["sections_from"]), (None, None, None))
+            ple = meta["tensors"]["per_layer_token_embd.weight"]
+            self.assertEqual(ple["shape"], [spec.ple_head_dim, spec.ple_rows(0)])
+            self.assertEqual(meta["tensors"]["blk.3.attn_q.weight"]["shape"], [spec.hidden, spec.q_rows])
 
 
 if __name__ == "__main__":

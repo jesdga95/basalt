@@ -12,6 +12,7 @@
         [--name NAME] [--workers N] [--force]
     python3 tools/convert/convert.py --sections-from DEEPSEEK.basalt --checkpoint DIR --out MODEL.basalt [--stream-shards] \\
         [--name NAME] [--workers N] [--force]
+    python3 tools/convert/convert.py --checkpoint QWEN4_MOE_DIR --out MODEL.basalt [--name NAME] [--workers N] [--force]
     python3 tools/convert/convert.py --checkpoint QWEN35_DIR --out MODEL.basalt [--drafter DFLASH2_DIR] [--head nvfp4] [--name NAME] [--workers N] [--force]
     python3 tools/convert/convert.py --checkpoint INKLING2_DIR --out MODEL.basalt [--dflash2 DFLASH2_DIR] [--trunk bf16] [--name NAME] [--workers N] [--force]
     python3 tools/convert/convert.py --checkpoint ERNIE55_DIR --out MODEL.basalt [--name NAME] [--workers N] [--force]
@@ -64,6 +65,11 @@ From NVIDIA's DeepSeek-V4.1 NVFP4 checkpoint (a deepseek41 BASE; tools/convert/c
                      reads BF16); the MXFP4 Engram rows are kept. Tokenizer, metadata, vision and drafter are BASE's
   --stream-shards    the shards may arrive while the conversion runs, in file order (another process downloads them), and
                      each is deleted once its tensors are written: the disk holds the pack and a shard or two
+
+From a Qwen4-MoE checkpoint (no --sections-from; the Qwen4-Exp architecture at the widths of its config.json)
+  --checkpoint DIR   the same NVFP4 safetensors layout as above (transformers' tensor names, per-expert NVFP4 matrices, BF16
+                     dense tensors, the n-gram table as NVFP4, FP8, BF16 or F32 shards). The pack has no drafter or vision
+                     sections; the architecture is qwen4exp, its widths come from the metadata.
 
 From a dense qwen35 NVFP4 checkpoint (no --sections-from; tools/convert/checkpoint_qwen35.py)
   --checkpoint DIR   an NVFP4 checkpoint of a Qwen3.5-family dense model, NVIDIA Model Optimizer's
@@ -152,6 +158,7 @@ sys.path.insert(0, str(HERE.parent))   # for model_file, gguf_reader, tokenizer
 import arch as A  # noqa: E402
 import hc8 as H  # noqa: E402
 import model_sections as S  # noqa: E402
+import qwen4moe_spec as Q4  # noqa: E402
 from model_file import SECTION_ALIGN, TENSOR_ALIGN, ModelFile, ModelWriter, Stream, append_section, undo_append  # noqa: E402
 
 FINGERPRINT_BYTES = 64 << 20
@@ -688,14 +695,15 @@ def from_checkpoint(a) -> None:
     checkpoint's files); drafter and vision are copied from BASE byte for byte."""
     import multiprocessing
     import checkpoint as C
-    out, src = Path(a.out), Path(a.sections_from)
-    if src.is_file() and json.loads(ModelFile(str(src)).read("meta")).get("arch") == "deepseek41":
+    out = Path(a.out)
+    src = Path(a.sections_from) if a.sections_from else None
+    if src is not None and src.is_file() and json.loads(ModelFile(str(src)).read("meta")).get("arch") == "deepseek41":
         if a.dense_q8_0 or a.mtp_dense:
             die("a deepseek41 BASE takes no --dense-q8-0 or --mtp-dense")
         import checkpoint_deepseek41 as D
         D.build(a, Job, fingerprint, source_record)
         return
-    if src.is_file() and json.loads(ModelFile(str(src)).read("meta")).get("arch") == "glm5next":
+    if src is not None and src.is_file() and json.loads(ModelFile(str(src)).read("meta")).get("arch") == "glm5next":
         import checkpoint_glm5next as G
         G.build(a, Job, source_record)
         return
@@ -703,28 +711,31 @@ def from_checkpoint(a) -> None:
         die("--stream-shards takes a deepseek41 BASE")
     if out.exists() and not a.force:
         die(f"{out} exists (use --force to overwrite)")
-    if not src.is_file():
+    if src is not None and not src.is_file():
         die(f"missing input: {src}")
-    base = ModelFile(str(src))
-    base_meta = json.loads(base.read("meta"))
+    base = ModelFile(str(src)) if src is not None else None
+    base_meta = json.loads(base.read("meta")) if base is not None else {}
     q6k = not a.dense_q8_0
     try:
         ck = C.Checkpoint(a.checkpoint)
         experts = C.CheckpointExperts(ck)
         dense_src = C.CheckpointDense(ck, q6k)
-        ple = C.ple_table(ck, S.PLE_DIM, quant=a.ple_q)
+        # a pack made with a BASE has Flash-Next's n-gram row width; one made from the checkpoint alone has the config's
+        ple = C.ple_table(ck, S.PLE_DIM if base is not None else Q4.Spec.from_text_config(ck.text).ple_head_dim,
+                          quant=a.ple_q)
         kv = C.model_kv(ck, 18 if q6k else 7, a.name)
         dense = S.Dense(dense_src, False)
-    except S.ConvertError as e:
+    except (S.ConvertError, Q4.SpecError) as e:
         die(str(e))
-    old = base.read("experts.layout").decode("utf-8").splitlines()
-    m = re.search(r"\(n_expert (\d+)", old[0])
-    n_layers = sum(1 for x in old if x.strip() and not x.startswith("#"))
-    if not m or int(m.group(1)) != experts.n_expert or n_layers != experts.n_layers:
-        die(f"{src} has {n_layers} layers of {m.group(1) if m else '?'} experts, the checkpoint {experts.n_layers} "
-            f"of {experts.n_expert}")
-    if base_meta.get("gguf_kv", {}).get("tokenizer.ggml.tokens") != kv["tokenizer.ggml.tokens"]:
-        die(f"{src}'s vocabulary differs from the checkpoint's; its drafter and vision sections would not fit")
+    if base is not None:
+        old = base.read("experts.layout").decode("utf-8").splitlines()
+        m = re.search(r"\(n_expert (\d+)", old[0])
+        n_layers = sum(1 for x in old if x.strip() and not x.startswith("#"))
+        if not m or int(m.group(1)) != experts.n_expert or n_layers != experts.n_layers:
+            die(f"{src} has {n_layers} layers of {m.group(1) if m else '?'} experts, the checkpoint {experts.n_layers} "
+                f"of {experts.n_expert}")
+        if base_meta.get("gguf_kv", {}).get("tokenizer.ggml.tokens") != kv["tokenizer.ggml.tokens"]:
+            die(f"{src}'s vocabulary differs from the checkpoint's; its drafter and vision sections would not fit")
     partial, w = S.stage_pack(out)
     job = Job(w)
     ok = False
@@ -752,7 +763,7 @@ def from_checkpoint(a) -> None:
             names = list(dense_src.tensors) + ["per_layer_token_embd.weight"]
             tensor_offsets = dict(zip(names, offs))
             tuned_sha = None
-            for name in base.names():
+            for name in (base.names() if base is not None else ()):
                 if name.startswith(("mtp/", "vision/")):
                     off, size = base.section(name)
                     if name == "mtp/dense" and a.mtp_dense:
@@ -769,7 +780,7 @@ def from_checkpoint(a) -> None:
                     job.file(name, src, off, size)
             job.hc8()
             for name, _, _, digest in w.entries:
-                if name in base.sections and name.startswith(("mtp/", "vision/")) \
+                if base is not None and name in base.sections and name.startswith(("mtp/", "vision/")) \
                         and not (name == "mtp/dense" and a.mtp_dense) \
                         and digest != base.sections[name][2]:
                     die(f"section {name}: the copy's SHA-256 differs from {src}'s")
@@ -779,7 +790,7 @@ def from_checkpoint(a) -> None:
                                                   "bytes": ple.nbytes, "offset": tensor_offsets["per_layer_token_embd.weight"]}
             ck_files = sorted(set(ck.shards) | set(ple.paths))
             meta = {
-                "format": "basalt", "version": 2, "name": a.name or base_meta.get("name"),
+                "format": "basalt", "version": 2, "name": a.name or base_meta.get("name") or ck.dir.name,
                 "converter": {"tool": "tools/convert/convert.py"},
                 "sources": [{"path": p.name, "size": p.stat().st_size,
                              "fingerprint_sha256_first_last_64mib_and_size": fingerprint(p)} for p in ck_files],
@@ -804,9 +815,10 @@ def from_checkpoint(a) -> None:
                 "dense": {"projections": "Q6_K where rows are whole 256-value blocks, else Q8_0" if q6k else "Q8_0",
                           **DENSE_METHODS, "from": {f: srcs.count(f) for f in sorted(set(srcs))},
                           "transforms": {k: C.METHODS[k] for k in used}},
-                "sections_from": {"path": src.name, "size": src.stat().st_size,
-                                  "fingerprint_sha256_first_last_64mib_and_size": fingerprint(src),
-                                  "copied": [n for n in base.names() if n.startswith(("mtp/", "vision/"))]}}
+                "sections_from": None if base is None else {
+                    "path": src.name, "size": src.stat().st_size,
+                    "fingerprint_sha256_first_last_64mib_and_size": fingerprint(src),
+                    "copied": [n for n in base.names() if n.startswith(("mtp/", "vision/"))]}}
             job.bytes("meta", json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
         w.close()
         ok = True
@@ -867,10 +879,10 @@ def from_exl3(a) -> None:
     partial = Path(str(out) + ".partial")
     if out.exists() and not a.force:
         die(f"{out} exists (use --force to overwrite)")
-    if not src.is_file():
+    if src is not None and not src.is_file():
         die(f"missing input: {src}")
-    base = ModelFile(str(src))
-    base_meta = json.loads(base.read("meta"))
+    base = ModelFile(str(src)) if src is not None else None
+    base_meta = json.loads(base.read("meta")) if base is not None else {}
     q6k = not a.dense_q8_0
     try:
         ck = E.Exl3Checkpoint(a.exl3)
@@ -1264,6 +1276,11 @@ def main():
                 ap.error("--drafter and --head go with a qwen35 checkpoint")
             import checkpoint_ernie55 as E
             E.build(a, Job, fingerprint, die)
+            return
+        if checkpoint_model_type(Path(a.checkpoint)) in Q4.TEXT_TYPES:
+            if a.drafter or a.head:
+                ap.error("--drafter and --head go with a qwen35 checkpoint")
+            from_checkpoint(a)
             return
         if checkpoint_model_type(Path(a.checkpoint)) == "qwen3_5_moe":
             import checkpoint_qwen35moe as M
