@@ -36,7 +36,8 @@ constexpr int D = N * HC;            // 10240
 constexpr int LR = 320;              // hc_lr
 constexpr int NE = 512;              // experts
 constexpr int KT = 10;               // routed per token
-constexpr int MAXT = 8;
+constexpr int MAXT = 8;              // tokens of one read (a tile)
+constexpr int kHcMaxWindow = 64;     // tokens of a window the read tiles
 constexpr int THREADS = 256;
 constexpr int WARPS = THREADS / 32;
 constexpr int NRT = 81;              // router items: the experts split over this many CTAs
@@ -1475,7 +1476,7 @@ bool cn_maps(const HcFusedArgs& h, CUtensorMap* tm) {
 }
 
 
-void hc_fused_read(const HcFusedArgs& a, void* stream) {
+static void hc_fused_read_tile(const HcFusedArgs& a, void* stream) {
     const DevInfo& d = dev_info();
     if (!d.ok || a.T < 1 || a.T > MAXT || !a.R || !a.R_out || !a.w_norm || !a.w_down || !a.w_up || !a.lo || !a.rs ||
         !a.mixed || !a.xn || (a.w_inject && !a.inject_out) || (a.apply && (!a.bo_prev || !a.inj_prev)) ||
@@ -1534,6 +1535,46 @@ void hc_fused_read(const HcFusedArgs& a, void* stream) {
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "hc_fused_read: %s", cudaGetErrorString(e));
         std::exit(1);
+    }
+}
+
+// A window of more tokens than a tile (MAXT: the tokens' x rows share one CTA's shared memory) runs as one read per tile
+// of MAXT tokens, each with its own counter set; every token's outputs are independent of the tile it is in.  The
+// published counts (pub_ctr) are one read's, so a wide window has none.
+void hc_fused_read(const HcFusedArgs& a, void* stream) {
+    if (a.T <= MAXT) {
+        hc_fused_read_tile(a, stream);
+        return;
+    }
+    if (a.T > kHcMaxWindow || a.pub_ctr != nullptr) {
+        basalt::log::error("basalt", "hc_fused_read: a window of %d tokens%s", a.T, a.pub_ctr != nullptr ? " with published counts" : "");
+        std::exit(1);
+    }
+    for (int t0 = 0; t0 < a.T; t0 += MAXT) {
+        const int m = std::min(MAXT, a.T - t0);
+        const bool last = t0 + m >= a.T;
+        HcFusedArgs b = a;
+        b.T = m;
+        auto at = [&](auto*& p, size_t per) { if (p != nullptr) p += (size_t) t0 * per; };
+        at(b.R, (size_t) D);
+        at(b.R_out, (size_t) D);
+        at(b.bo_prev, (size_t) N);
+        at(b.inj_prev, (size_t) HC);
+        at(b.lo, (size_t) LR);
+        at(b.rs, (size_t) HC);
+        at(b.inject_out, (size_t) HC);
+        at(b.mixed, (size_t) N);
+        at(b.xn, (size_t) D);
+        at(b.logits, (size_t) NE);
+        at(b.ids, (size_t) KT);
+        at(b.weights, (size_t) KT);
+        at(b.gate_sh, (size_t) 1);
+        if (b.xq != nullptr) b.xq = (char*) b.xq + (size_t) t0 * (N / 32) * sizeof(HcQ81);
+        if (b.xq_sh != nullptr) b.xq_sh = (char*) b.xq_sh + (size_t) t0 * (N / 32) * sizeof(HcQ81);
+        b.next_early = last && a.next_early;
+        if (!last)
+            for (int r = 0; r < 4; ++r) { b.pf[r] = nullptr; b.pf_bytes[r] = 0; }
+        hc_fused_read_tile(b, stream);
     }
 }
 
