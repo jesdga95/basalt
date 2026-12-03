@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <functional>
 #include <vector>
 
 namespace {
@@ -288,6 +289,52 @@ int main() {
         const std::vector<std::vector<double>> half = {{0.8, 0.7, 0.35, 0.2}, {0.8, 0.7, 0.35, 0.2}};
         check(batch_confident_shares(half, 4, 8, 4) == Rows({3, 3}),
               "batch_confident_shares: active_slots preserves full-round theta (0.50 vs 0.25)");
+    }
+
+    {   // GroupPolicy: the groups a round takes follow what the rounds measured
+        const auto sim = [](basalt::program::serve::GroupPolicy& pol, const std::function<double(int)>& per_row, int slots, int rounds) {
+            int64_t split_rounds = 0;
+            double time = 0.0;
+            const Rows rows(slots, 2);
+            for (int i = 0; i < rounds; ++i) {
+                const Groups g = pol.groups(rows, 64, 8);
+                split_rounds += g.size() > 1;
+                double ms = 0.0;
+                int total = 0;
+                for (const auto& grp : g) {
+                    int r = 0;
+                    for (const size_t k : grp) r += rows[k];
+                    ms += per_row(r) * r;
+                    total += r;
+                }
+                time += ms;
+                pol.observe_round(total, ms);
+            }
+            return std::make_pair(split_rounds, time / rounds);
+        };
+        // a window that is cheaper a row when wider (a resident model): one group stays, a split is only tried now and then
+        basalt::program::serve::GroupPolicy wide;
+        const auto w = sim(wide, [](int r) { return 4.0 - 0.02 * r; }, 8, 960);
+        check(w.first <= 960 / 8, "GroupPolicy: a model whose wide window is cheapest keeps one group (tries only)");
+        // a window whose cost a row jumps past 12 rows: the round splits once the groups are measured
+        basalt::program::serve::GroupPolicy bend;
+        const auto b = sim(bend, [](int r) { return r <= 12 ? 2.7 : 4.3; }, 8, 960);
+        check(b.first > 960 / 2 && b.second < 16 * 4.3 * 0.9, "GroupPolicy: a window that is dearer a row past a bend splits into groups below it");
+        // the costs change with the state: the policy follows
+        basalt::program::serve::GroupPolicy drift;
+        sim(drift, [](int r) { return r <= 12 ? 2.7 : 4.3; }, 8, 480);
+        const auto d = sim(drift, [](int r) { return r <= 12 ? 5.0 : 3.0; }, 8, 960);
+        check(d.first < 960 / 2, "GroupPolicy: after the narrow groups turn dear it goes back to one group");
+        // every window is in exactly one group within the cap
+        basalt::program::serve::GroupPolicy any;
+        bool all_sound = true;
+        for (int i = 0; i < 200; ++i) {
+            const Rows r = {3, 5, 2, 7, 1, 4};
+            const Groups g = any.groups(r, 8, 8);
+            all_sound = all_sound && sound(r, g, 8);
+            any.observe_round(22, 3.0 * 22);
+        }
+        check(all_sound, "GroupPolicy: every window is in exactly one group within the cap");
     }
 
     std::printf("%s\n", failures ? "FAILED" : "all passed");

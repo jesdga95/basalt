@@ -6,6 +6,9 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
 #include <functional>
 #include <utility>
 #include <vector>
@@ -138,6 +141,95 @@ inline std::vector<std::vector<size_t>> batch_groups(const std::vector<int>& row
     }
     return out;
 }
+
+/// How a round's windows are cut into groups, by what the rounds measured: a model's cost a row is not smooth in the group's
+/// rows (a device-planned tail that holds a few rows, an attention tile, a kernel that runs a wide window in tiles), and the
+/// engine does not know where it bends. For each class of a round's total rows (4, 8, 12, 16, 24, 32, 48 and more) every number
+/// of near-equal groups (1..4) keeps a running mean of the rows a millisecond of the round's windows took; a round takes the
+/// number that has run fastest, a number never run is tried now and then, and every 24th round tries the next number so the
+/// means follow the state (the experts' placement, the slots' lengths) the measurements were made in. A model whose wide window
+/// is cheapest a row keeps one group; a model whose narrow groups are cheaper splits.
+class GroupPolicy {
+public:
+    static constexpr int kClasses = 8, kArms = 4;
+    /// The row-count class of a round: 4, 8, 12, 16, 24, 32, 48 rows and more.
+    static int klass(int rows) {
+        static constexpr int up[kClasses - 1] = {4, 8, 12, 16, 24, 32, 48};
+        int k = 0;
+        while (k < kClasses - 1 && rows > up[k]) ++k;
+        return k;
+    }
+    /// The groups of `rows` (one per slot window) under `cap` rows and `max_segs` segments a group.
+    std::vector<std::vector<size_t>> groups(const std::vector<int>& rows, int cap, size_t max_segs) {
+        auto one = batch_groups(rows, cap, max_segs);
+        ++round_;
+        last_arms_ = 0;
+        if (rows.size() < 2 || one.size() > 1) return one;   // a window of more rows than one group takes already splits
+        int total = 0;
+        for (const int r : rows) total += r;
+        const int key = klass(total), kmax = (int) std::min<size_t>(rows.size(), kArms);
+        int k = 1;
+        if (n_[key][1] >= kMinSamples) {
+            double best = value_[key][1];
+            for (int a = 2; a <= kmax; ++a)
+                if (n_[key][a] >= 2 && value_[key][a] > best) { best = value_[key][a]; k = a; }
+            int unmeasured = 0;
+            for (int a = 2; a <= kmax && unmeasured == 0; ++a)
+                if (n_[key][a] < 2) unmeasured = a;
+            if (unmeasured != 0 && round_ % 8 == 0) k = unmeasured;
+            else if (round_ % kRefreshEvery == 0) k = k % kmax + 1;   // the next number: its mean follows the state too
+        }
+        auto g = k == 1 ? std::move(one) : batch_groups(rows, (total + k - 1) / k, max_segs);
+        last_key_ = key;
+        last_arms_ = (int) std::min<size_t>(g.size(), kArms);
+        ++taken_[last_arms_];
+        return g;
+    }
+    /// The round's windows (all its groups) took `ms` for `rows` rows in all.
+    void observe_round(int rows, double ms) {
+        if (last_arms_ == 0 || rows < 1 || ms <= 0.0) return;
+        const double v = (double) rows / ms;
+        double& val = value_[last_key_][last_arms_];
+        int& n = n_[last_key_][last_arms_];
+        val = n == 0 ? v : val + kRate * (v - val);
+        if (n < 1 << 20) ++n;
+        last_arms_ = 0;
+    }
+    /// The rounds cut into 1..4 groups since the last call, and the rows a ms (x100) of each measured number of groups for the
+    /// classes seen; empty before any round.
+    std::string describe() {
+        std::string out;
+        char b[96];
+        for (int a = 1; a <= kArms; ++a) {
+            std::snprintf(b, sizeof b, "%s%d groups x%lld", a > 1 ? ", " : "", a, (long long) taken_[a]);
+            out += b;
+            taken_[a] = 0;
+        }
+        out += "; rows a ms by round class (4,8,12,16,24,32,48,64) and groups:";
+        for (int k = 0; k < kClasses; ++k) {
+            bool any = false;
+            for (int a = 1; a <= kArms; ++a) any = any || n_[k][a] > 0;
+            if (!any) continue;
+            std::snprintf(b, sizeof b, " [%d:", k);
+            out += b;
+            for (int a = 1; a <= kArms; ++a) {
+                std::snprintf(b, sizeof b, " %.2f", n_[k][a] > 0 ? value_[k][a] : 0.0);
+                out += b;
+            }
+            out += "]";
+        }
+        return out;
+    }
+private:
+    static constexpr double kRate = 0.15;
+    static constexpr int kMinSamples = 3;
+    static constexpr int64_t kRefreshEvery = 24;
+    double value_[kClasses][kArms + 1] = {};
+    int n_[kClasses][kArms + 1] = {};
+    int64_t round_ = 0;
+    int64_t taken_[kArms + 1] = {};
+    int last_key_ = 0, last_arms_ = 0;
+};
 
 /// Splits `rows` (with >= 2 windows) into two row-balanced microbatches of at most `cap` rows and `max_segs` segments
 /// each for 2-card split pipelining, keeping slot order inside each microbatch. Falls back to `batch_groups` when

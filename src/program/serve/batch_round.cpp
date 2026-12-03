@@ -341,9 +341,13 @@ void Runtime::end_slot(int b, const char* fin) {
     BSlot& sl = bs[(size_t) b];
     for (const std::string& l : gaps.take_lines()) basalt::log::raw_text(l);   // the last gap warning lines first
     if (const std::string sum = gaps.take_request_summary(b); !sum.empty()) basalt::log::raw_text(sum);
-    std::printf("BDONE %d %lld %s %.1f %lld %lld %lld\n", b, (long long) sl.produced, fin,
+    // the request's expert lookups (hits, lookups, offloaded): the windows it ran in, shared ones counted for each slot
+    const SlotTally* tl = stats.slot(b);
+    const LookupCounts lc = tl != nullptr ? tl->look : LookupCounts{};
+    std::printf("BDONE %d %lld %s %.1f %lld %lld %lld %lld %lld %lld\n", b, (long long) sl.produced, fin,
                 std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count(),
-                (long long) sl.drafts_accepted, (long long) sl.drafts_offered, (long long) sl.windows);
+                (long long) sl.drafts_accepted, (long long) sl.drafts_offered, (long long) sl.windows,
+                (long long) lc.hits, (long long) lc.lookups, (long long) lc.offloaded);
     sl.active = false;
     sl.gap_armed = false;   // the slot's next request starts its gaps afresh (its first window is never judged)
     sl.cached = o.prompt_cache > 0;
@@ -803,6 +807,11 @@ bool Runtime::batch_round() {
             split_pipe_->launch(std::move(job_b));
             return draft_and_end_job(*done_a, dp, /*card1_busy=*/true);
         }
+        // the model's work between rounds (an adaptive tier follows what the slots route), as before a batch round's windows
+        if (const basalt::model::Result r = slot_session(act[0]).round_begin((int) act.size()); !r.ok()) {
+            std::printf("ERR %s\n", r.message.c_str());
+            return false;
+        }
         SlotWin w;
         for (const int b : act) {
             w.round0 = Clock::now();
@@ -826,6 +835,10 @@ bool Runtime::batch_round() {
         return true;
     }
     const int n_act = (int) act.size();
+    if (const basalt::model::Result r = slot_session(act[0]).round_begin(n_act); !r.ok()) {
+        std::printf("ERR %s\n", r.message.c_str());
+        return false;
+    }
     // `cap`: the drafts' rows (round_rows); the groups take up to batch_cap rows, so a slot reading its prompt's forced rows
     // is not held to a draft share
     const int cap = std::min(batch_cap, slot_session(act[0]).round_rows(n_act));
@@ -866,9 +879,14 @@ bool Runtime::batch_round() {
         }
     }
 
-    const std::vector<std::vector<size_t>> groups = batch_groups(rows, batch_cap);
+    const bool measured = slot_session(act[0]).measured_rounds();
+    const std::vector<std::vector<size_t>> groups =
+        measured ? gpolicy.groups(rows, batch_cap, basalt::kernels::kWindowSegsMax) : batch_groups(rows, batch_cap);
     last_round_rows = 0;
     for (const int r : rows) last_round_rows += r;
+    if (measured && n_act > 1 && ++gp_rounds_ % 256 == 0) basalt::log::info("basalt batch", "round groups: %s", gpolicy.describe().c_str());
+    double round_win_ms = 0.0;
+    int round_win_rows = 0;
     for (const std::vector<size_t>& group : groups) {
         const Clock::time_point t0 = Clock::now();
         stats_lookups_begin();
@@ -877,6 +895,8 @@ bool Runtime::batch_round() {
         basalt::core::WindowParts wp0{}, wp1{};
         const bool have_parts = ss[0]->window_parts(wp0);
         double win_ms = 0;
+        int group_rows = 0;
+        for (const size_t i : group) group_rows += rows[i];
         if (group.size() == 1) {
             const basalt::core::trace::Scope ws(basalt::core::trace::Site::batch_window, &win_ms);
             if (const basalt::model::Result r = ss[0]->decode_window(wins[group[0]].d); !r.ok()) return failed(r.message);
@@ -896,6 +916,8 @@ bool Runtime::batch_round() {
             wins[i].have_parts = have_parts;
             if (have_parts) wins[i].parts = parts_diff(wp1, wp0);
         }
+        round_win_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        round_win_rows += group_rows;
         // every slot's tokens and the rows each keeps, then the group's drafts as one pass, then each slot's tokens out
         // and drafts read
         std::vector<int> kept;
@@ -942,6 +964,7 @@ bool Runtime::batch_round() {
             if (!slot_window_end(act[i], wins[i])) return false;
         basalt::model::beside_yield().store(false, std::memory_order_release);
     }
+    if (measured && n_act > 1) gpolicy.observe_round(round_win_rows, round_win_ms);
     return true;
 }
 
