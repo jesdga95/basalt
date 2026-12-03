@@ -4,7 +4,8 @@ nvidia/Qwen3.8-Flash-Next-FP4-Local), for tools/convert/convert.py.
 
   experts / experts.layout  each routed expert's NVFP4 gate | up | down rows moved into Basalt's blocks (codes and
                             UE4M3 scales unchanged; scales stored as a CSF stream pair are decoded first) with the
-                            FP32 tail {s_gate, s_up, s_down, 0} from `weight_scale_2`
+                            FP32 tail {s_gate, s_up, s_down, 0} from `weight_scale_2`; a BF16 checkpoint's experts
+                            (per-expert matrices or transformers' fused tensors) are quantized to NVFP4 first
   gguf, dense, dense.index  every other language-model tensor in the GGUF names, order and forms the engine reads:
                             BF16 kept, norms as F32 with the "+1" folded in, GDN value heads in the GGUF head order,
                             projections quantized once from their checkpoint values (Q6_K, or Q8_0 where rows are not
@@ -119,6 +120,40 @@ def nvfp4_rows(codes: np.ndarray, scales: np.ndarray) -> np.ndarray:
     return out.reshape(-1)
 
 
+_E4M3_POS = E4M3[:0x7F].astype(np.float64)          # the finite non-negative E4M3 values, by code
+_E4M3_MID = (_E4M3_POS[:-1] + _E4M3_POS[1:]) / 2     # decision points between neighbouring codes
+_E2M1_POS = E2M1[:8].astype(np.float64)
+_E2M1_MID = (_E2M1_POS[:-1] + _E2M1_POS[1:]) / 2
+
+
+def e4m3_encode(x: np.ndarray) -> np.ndarray:
+    """Non-negative floats -> the nearest E4M3 code bytes (an exact tie goes to the even code), saturating at 448."""
+    x = np.minimum(np.asarray(x, dtype=np.float64), _E4M3_POS[-1])
+    code = np.searchsorted(_E4M3_MID, x, side="left")      # a tie lands on the lower code
+    tie = x == _E4M3_MID[np.minimum(code, len(_E4M3_MID) - 1)]
+    return np.where(tie & (code % 2 == 1), code + 1, code).astype(np.uint8)
+
+
+def nvfp4_quantize(w: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.float32]:
+    """A float matrix [rows, cols] (cols a multiple of 16) -> Model Optimizer's NVFP4 tensors: (codes U8 [rows, cols/2],
+    UE4M3 scales U8 [rows, cols/16], the FP32 matrix scale).  The matrix scale is amax / (6 * 448) and each block of 16
+    values has its UE4M3 scale rounded from amax(block) / 6 / matrix scale; a value takes the nearest E2M1 magnitude."""
+    w = np.asarray(w, dtype=np.float32)
+    rows, cols = w.shape
+    if cols % 16:
+        raise S.ConvertError(f"an NVFP4 matrix has a multiple of 16 columns, not {cols}")
+    amax = float(np.abs(w).max())
+    s2 = np.float32(amax / (6 * 448)) if amax > 0 else np.float32(1)
+    b = w.reshape(rows, cols // 16, 16).astype(np.float64)
+    sc = np.abs(b).max(-1) / 6 / float(s2)
+    sc8 = e4m3_encode(np.maximum(sc, 2.0 ** -9))
+    div = E4M3[sc8].astype(np.float64)[..., None] * float(s2)
+    q = b / div
+    mag = np.searchsorted(_E2M1_MID, np.abs(q), side="left")
+    code = (mag | ((q < 0) << 3)).astype(np.uint8).reshape(rows, cols)
+    return (code[:, 0::2] | (code[:, 1::2] << 4)).astype(np.uint8), sc8, s2
+
+
 def mxfp8_rows(codes: np.ndarray, scales: np.ndarray) -> np.ndarray:
     """MXFP8 rows -> Basalt's blocks (type 46). `codes` [rows, cols] E4M3; `scales` [rows, cols/32] UE8M0. A block of
     128 values is the 4 scale bytes of its 32-value sub-blocks, then the 128 code bytes."""
@@ -168,7 +203,18 @@ def _expert_job(args):
     out = []
     for e in range(n):
         parts, tail = [], []
-        for (wp, wo, wshape), sent, (tp, to) in entries[e]:
+        for ent in entries[e]:
+            if ent[0] == "bf16":     # a BF16 matrix, quantized here
+                _, (wp, wo, (rows, cols)) = ent
+                raw = np.fromfile(wp, dtype="<u2", count=rows * cols, offset=wo).reshape(rows, cols)
+                x = S._bf16_to_f32(raw)
+                if not np.isfinite(x).all():
+                    return f"a BF16 expert matrix with a non-finite value at {wp.name}+{wo}"
+                w, sc, s2 = nvfp4_quantize(x)
+                tail.append(s2)
+                parts.append(nvfp4_rows(w, sc))
+                continue
+            (wp, wo, wshape), sent, (tp, to) = ent
             w = np.fromfile(wp, dtype=np.uint8, count=wshape[0] * wshape[1], offset=wo).reshape(wshape)
             try:
                 sc = _scales(sent)
@@ -212,11 +258,15 @@ class CheckpointExperts:
                 raise S.ConvertError(f"unexpected expert tensor {k} (the model has {self.n_layers} layers of "
                                      f"{self.n_expert} experts)")
         self.entries, self.csf = [], False
+        self.quantized = self._bf16_source(shapes)
         for l in range(self.n_layers):
             layer = []
             for e in range(self.n_expert):
                 ex = []
                 for r in self.ROLES:
+                    if self.quantized:
+                        ex.append(self.quantized[l][e][r])
+                        continue
                     p = f"model.language_model.layers.{l}.mlp.experts.{e}.{r}."
                     rows, cols = shapes[r]
                     ck.need(p + "weight", "U8", (rows, cols // 2))
@@ -229,6 +279,46 @@ class CheckpointExperts:
         self.layout = [(l, self.gu_type, self.d_type, l * self.blob * self.n_expert, self.blob)
                        for l in range(self.n_layers)]
         self.total = self.n_layers * self.n_expert * self.blob
+
+    def _bf16_source(self, shapes):
+        """The experts of a BF16 checkpoint, to be quantized to NVFP4 here: per-expert `{e}.{role}.weight` BF16 matrices,
+        or transformers' fused `experts.gate_up_proj` [E, 2 ff, h] (gate rows, then up rows) and `experts.down_proj`
+        [E, h, ff].  Returns None when the checkpoint's experts are NVFP4; else [layer][expert][role] = ("bf16",
+        (path, offset, (rows, cols)))."""
+        ck, ff = self.ck, shapes["gate_proj"][0]
+        out = []
+        for l in range(self.n_layers):
+            p = f"model.language_model.layers.{l}.mlp.experts."
+            fused = p + "gate_up_proj" in ck.t
+            per = p + "0.gate_proj.weight" in ck.t and ck.t[p + "0.gate_proj.weight"][2] == "BF16"
+            if not fused and not per:
+                if out:
+                    raise S.ConvertError(f"layer {l} has NVFP4 experts after BF16 ones")
+                return None
+            layer = []
+            if fused:
+                gu, dn = ck.t[p + "gate_up_proj"], ck.t[p + "down_proj"] if p + "down_proj" in ck.t else None
+                if dn is None:
+                    raise S.ConvertError(f"the checkpoint has {p}gate_up_proj and no {p}down_proj")
+                h = shapes["gate_proj"][1]
+                for t, shp, nm in ((gu, [self.n_expert, 2 * ff, h], "gate_up_proj"), (dn, [self.n_expert, h, ff], "down_proj")):
+                    if t[2] != "BF16" or t[3] != shp:
+                        raise S.ConvertError(f"{p}{nm} is {t[2]} {t[3]}, expected BF16 {shp}")
+                for e in range(self.n_expert):
+                    gb = gu[1] + e * 2 * ff * h * 2
+                    layer.append({"gate_proj": ("bf16", (gu[0], gb, (ff, h))),
+                                  "up_proj": ("bf16", (gu[0], gb + ff * h * 2, (ff, h))),
+                                  "down_proj": ("bf16", (dn[0], dn[1] + e * h * ff * 2, (h, ff)))})
+            else:
+                for e in range(self.n_expert):
+                    ex = {}
+                    for r in self.ROLES:
+                        n = f"{p}{e}.{r}.weight"
+                        ck.need(n, "BF16", shapes[r])
+                        ex[r] = ("bf16", (ck.t[n][0], ck.t[n][1], shapes[r]))
+                    layer.append(ex)
+            out.append(layer)
+        return out
 
     def _scales_at(self, s, rows, cols):
         """Where a matrix's UE4M3 scales are read (see _scales): the plain tensor, or the CSF stream pair stored in its

@@ -24,8 +24,10 @@ FIXTURE = json.loads((Path(__file__).resolve().parent / "testdata" / "qwen4moe_t
 PREFIX = "model.language_model."
 
 
-def build(d: Path, variant: str = "base", seed: int = 0, drop=()):
-    """Writes the variant's checkpoint (config, tokenizer, one shard) and returns (spec, values of the BF16 tensors)."""
+def build(d: Path, variant: str = "base", seed: int = 0, drop=(), experts: str = "nvfp4"):
+    """Writes the variant's checkpoint (config, tokenizer, one shard) and returns (spec, values of the BF16 tensors).
+    `experts`: "nvfp4" (random codes), "bf16" (per-expert BF16 matrices) or "fused" (transformers' fused BF16 tensors);
+    the BF16 experts' values are in the returned dict."""
     cfg = FIXTURE[variant]["config"]
     spec = Q.Spec.from_text_config(cfg)
     rng = np.random.default_rng(seed)
@@ -34,7 +36,12 @@ def build(d: Path, variant: str = "base", seed: int = 0, drop=()):
     for name, shape in spec.tensors().items():
         if name in drop:
             continue
-        if ".mlp.experts." in name:
+        if ".mlp.experts." in name and experts != "nvfp4":
+            x = (rng.integers(-64, 64, size=shape) / 512).astype(np.float32)
+            vals[name] = x
+            if experts == "bf16":
+                tens[name] = ("BF16", shape, bf16(x).tobytes())
+        elif ".mlp.experts." in name:
             rows, cols = shape
             p = name[:-len("weight")]
             tens[p + "weight"] = ("U8", (rows, cols // 2), rng.integers(0, 256, (rows, cols // 2), np.uint8).tobytes())
@@ -51,6 +58,13 @@ def build(d: Path, variant: str = "base", seed: int = 0, drop=()):
             x = (rng.integers(-64, 64, size=shape) / 64).astype(np.float32)
             vals[name] = x
             tens[name] = ("BF16", shape, bf16(x).tobytes())
+    if experts == "fused":
+        for l in range(spec.layers):
+            p = PREFIX + f"layers.{l}.mlp.experts."
+            gu = np.stack([np.concatenate([vals[f"{p}{e}.gate_proj.weight"], vals[f"{p}{e}.up_proj.weight"]]) for e in range(spec.experts)])
+            dn = np.stack([vals[f"{p}{e}.down_proj.weight"] for e in range(spec.experts)])
+            tens[p + "gate_up_proj"] = ("BF16", gu.shape, bf16(gu).tobytes())
+            tens[p + "down_proj"] = ("BF16", dn.shape, bf16(dn).tobytes())
     write_safetensors(d / "model-00001-of-00001.safetensors", tens)
     cfg = dict(cfg)
     (d / "config.json").write_text(json.dumps({"text_config": cfg, "image_token_id": 7, "model_type": "qwen4_moe"}))
@@ -175,6 +189,59 @@ class Qwen4MoeCheckpointTest(unittest.TestCase):
         L = PREFIX + "layers.0.ple.ple_embedding.ngram_embedding."
         want = b"".join(S.q8_0(self.v[L + f"shard_{i}.weight"].reshape(-1)) for i in range(s.ple_parts))
         self.assertEqual(got, want)
+
+
+class Bf16ExpertsTest(unittest.TestCase):
+    """A BF16 checkpoint's experts are quantized to NVFP4 by the converter: the same blobs from per-expert matrices and
+    from transformers' fused tensors, and each matrix is nvfp4_quantize's own result."""
+
+    def blobs(self, experts):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            spec, vals = build(d, experts=experts)
+            ex = C.CheckpointExperts(C.Checkpoint(d))
+            self.assertTrue(ex.quantized)
+            with multiprocessing.Pool(2) as pool:
+                return spec, vals, ex, b"".join(ex.chunks(pool, group=spec.experts))
+
+    def test_per_expert_and_fused_agree_and_follow_the_quantizer(self):
+        spec, vals, ex, per = self.blobs("bf16")
+        _, _, _, fused = self.blobs("fused")
+        self.assertEqual(len(per), ex.total)
+        self.assertEqual(per, fused)
+        p = PREFIX + "layers.0.mlp.experts.1."
+        w = vals[p + "up_proj.weight"]
+        codes, sc, s2 = C.nvfp4_quantize(w)
+        want = C.nvfp4_rows(codes, sc).tobytes()
+        off = ex.blob * 1 + spec.moe_ff * S.nvfp4_row_bytes(spec.hidden)      # expert 1 of layer 0, after its gate rows
+        self.assertEqual(per[off:off + len(want)], want)
+        tail = np.frombuffer(per[ex.blob * 2 - S.NVFP4_TAIL:ex.blob * 2], "<f4")
+        self.assertEqual(tail[1], s2)
+
+    def test_quantizer_round_trip(self):
+        rng = np.random.default_rng(1)
+        w = (rng.normal(size=(16, 128)) * 0.02).astype(np.float32)
+        codes, sc, s2 = C.nvfp4_quantize(w)
+        v = np.empty(w.shape, np.float32)
+        v[:, 0::2], v[:, 1::2] = C.E2M1[codes & 15], C.E2M1[codes >> 4]
+        got = v * np.repeat(C.E4M3[sc], 16, axis=1) * s2
+        self.assertLess(np.sqrt(((got - w) ** 2).mean() / (w ** 2).mean()), 0.12)
+        self.assertEqual(float(s2), np.float32(np.abs(w).max() / (6 * 448)))
+
+    def test_e4m3_encode_is_round_to_nearest_even(self):
+        x = np.array([0, 2.0 ** -10, 1.0625, 1.1875, 460.0], np.float64)    # 1.0625 and 1.1875 are ties
+        self.assertEqual(C.e4m3_encode(x).tolist(), [0, 0, 56, 58, 126])
+        every = C.E4M3[:0x7F].astype(np.float64)
+        self.assertEqual(C.e4m3_encode(every).tolist(), list(range(0x7F)))
+
+    def test_mixed_experts_are_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            build(d, experts="bf16")
+            ck = C.Checkpoint(d)
+            ck.t.pop(PREFIX + "layers.1.mlp.experts.0.gate_proj.weight")
+            with self.assertRaises(S.ConvertError):
+                C.CheckpointExperts(ck)
 
 
 class StandalonePackTest(unittest.TestCase):
