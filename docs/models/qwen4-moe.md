@@ -15,15 +15,17 @@ python3 tools/convert/convert.py --checkpoint QWEN4_MOE_DIR --out MODEL.basalt [
 The checkpoint is the NVFP4 safetensors layout the Flash-Next converter reads, under transformers' tensor names (per-expert NVFP4
 matrices, BF16 dense tensors, the n-gram table as NVFP4, FP8, BF16 or F32 shards). The pack has no drafter and no vision sections,
 and its metadata carries the config's widths, the router's top-k normalization, the GDN output gate activation and the rope layout.
-A BF16 release needs its experts quantized to NVFP4 first; the converter does not do that.
+A BF16 release (per-expert matrices, or transformers' fused `gate_up_proj` and `down_proj`) has its experts quantized to NVFP4 by the
+converter, with Model Optimizer's rule. A config with no per-layer embeddings (`ple_layer_ids` empty, the transformers default) converts
+to a pack without the n-gram table.
 
 ## What the engine takes
 
-The layer count, the expert count and the indexer's budget come from the pack. Every other width is a kernel contract: a pack whose
-metadata names another one is refused at the start, with the key and the width the kernels are built for. The hash constants of the
-n-gram embedding come from the pack's metadata.
-
-Known differences from Flash-Next that the engine does not take yet:
+One binary runs both shapes. The widths that make a shape (hidden size, attention heads, GDN value heads, indexer head width, expert
+width) must be Flash-Next's or Qwen4-MoE's together, as the table below; the load picks the shape from the pack's metadata and refuses
+any other with both named. The kernels that hold those widths as compile-time constants are built once per shape and called through
+the active one, so Flash-Next runs the code it always ran. The layer count, the expert count and the indexer's budget come from the
+pack, as do the hash constants of the n-gram embedding.
 
 | | Flash-Next | Qwen4-MoE (transformers defaults) |
 | --- | --- | --- |
@@ -31,14 +33,15 @@ Known differences from Flash-Next that the engine does not take yet:
 | GDN value heads | 48 | 32 |
 | Indexer head width | 128 | 256 |
 | Expert width | 640 | 512 |
-| GDN output gate | sigmoid | `output_gate_type`, else `hidden_act` (silu) |
-| Router top-k normalization | yes | `norm_topk_prob` |
-| PLE layers | one, the second layer | `ple_layer_ids`, any linear-attention layers |
-| PLE row width | 160 | `ple_embed_dim` over the n-gram heads |
+| GDN output gate | sigmoid | `output_gate_type`, else `hidden_act` (silu); both are read from the pack |
+| Router top-k normalization | yes | `norm_topk_prob`; read from the pack |
+| PLE | one layer, the second, 160-wide rows | none by default; a pack with PLE at these widths is refused |
+
+The Qwen4-MoE shape runs on the generic window path: the fused hyper-connection read, the mid chain and the other Flash-Next-only fast
+paths stay off for it, and the CPU expert tier and the drafter are not built for it.
 
 ## Parity
 
 Parity is measured with the [quality suite](../precision/quality-suite.md): a reference file of top-K log-probabilities from
 transformers over random token streams, scored with `basalt-bench --quality`. The reference model is built from the pack's own
-dequantized weights, so what is left is the engine's arithmetic. The tiny models have Flash-Next's widths, a few layers and
-experts, and the sigmoid GDN gate.
+dequantized weights, so what is left is the engine's arithmetic. The tiny models have a few layers and experts, at Flash-Next's widths and at Qwen4-MoE's.
