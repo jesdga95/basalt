@@ -32,10 +32,10 @@ std::vector<int> physical_cores(bool skip_first, PoolAffinity affinity) {
 int auto_pool_workers(int worker_cores, int p_cores, int e_cores, bool hybrid, double cpu_quota, PoolAffinity affinity) {
     int n = worker_cores;
     if (hybrid && affinity != PoolAffinity::All) {
-        // The P-cores but the host's.  The auto affinity adds half the E-cores: they run the expert kernels slower, but a
+        // The P-cores but the host's.  The auto affinity adds every E-core: they run the expert kernels slower, but a
         // layer's CPU share is split into many small tasks, so each one still shortens it.
         n = std::max(1, p_cores - 1);
-        if (affinity == PoolAffinity::Auto) n += e_cores / 2;
+        if (affinity == PoolAffinity::Auto) n = std::min(n + e_cores, worker_cores);   // never past the free cores
     }
     // A CPU quota throttles the whole group once spent: the workers and the host thread together must fit it.
     if (cpu_quota > 0) {
