@@ -229,7 +229,7 @@ bool take_cells(Arena& a, SessionState& s, const Geometry& g, int kv, int ai0, i
                 q8.v = (int8_t*) a.take_bytes((size_t) (parts.v * (uint64_t) n));
                 if (parts.ks) q8.ks = (uint16_t*) a.take_bytes((size_t) (parts.ks * (uint64_t) n));
                 if (parts.vs) q8.vs = (uint16_t*) a.take_bytes((size_t) (parts.vs * (uint64_t) n));
-                if (!q8.v || (parts.vs && !q8.vs)) return false;
+                if (!q8.k || !q8.v || (parts.ks && !q8.ks) || (parts.vs && !q8.vs)) return false;
             } else {
                 const size_t values = (size_t) n * (size_t) g.n_kv * g.head_dim;
                 k = a.take<uint16_t>(values);
