@@ -6,6 +6,12 @@
     XMAP <total> <homes> <routed>,...
         the expert map's sample: one home digit per sampled expert (0 VRAM, 1 peer card, 2 RAM, 3 file) and its
         lookups since the last XMAP line
+    XGAP v=1 enabled=... bar_ms=... now_ms=... start_ms=... counts=... gap_max_ms=... decode_busy_s=...
+        decode_tokens=... last=... slots=...
+        the decode-gap warnings (src/program/serve/decode_gaps.hpp): the over-bar gap counts by cause, the latest
+        gaps and the last gap of every slot, at most once a second.
+        decode_busy_s and decode_tokens cover the decode windows only (not prompt reads, not a solo request's
+        first window): both count the very same windows.
 """
 from __future__ import annotations
 
@@ -14,7 +20,7 @@ import re
 import threading
 import time
 
-LINES = ("XSLOT ", "XMAP ")
+LINES = ("XSLOT ", "XMAP ", "XGAP ")
 HISTORY = 60            # seconds of tokens per window kept per slot
 RATE_SPAN_S = 2.0       # the lookup rates are over the lines of the last seconds
 STALE_S = 2.5           # no line for this long: no window runs (a prompt read, or idle), the rates are 0
@@ -22,6 +28,8 @@ RATE_MAP_S = 1.0        # the expert map's lookups a second are over about this 
 DECAY = 0.85            # a sampled expert's recent lookups fade by this much a second
 
 COUNTS = ("windows", "tokens", "hits", "lookups", "offloaded", "files")
+
+GAP_COUNTS = ("window_gpu", "cpu_offload", "kv", "emit", "idle", "command", "other")
 
 
 def parse_xslot(line: str) -> tuple[int, dict] | None:
@@ -50,8 +58,50 @@ def parse_xmap(line: str) -> tuple[int, list[int], list[int]] | None:
     return (int(f[1]), homes, routed) if len(homes) == len(routed) else None
 
 
+def parse_xgap(line: str) -> dict | None:
+    """An XGAP line as its fields, the times still the engine's steady ms; None when it is not one, a field does
+    not parse or a known counts name is repeated or missing.  An unknown key or an unknown counts name is ignored:
+    a newer engine's addition.  A last= site is kept whole even when it holds a ':'."""
+    f = line.split()
+    if not f or f[0] != "XGAP":
+        return None
+    w = {}
+    for word in f[1:]:
+        key, sep, value = word.partition("=")
+        if not sep:
+            return None
+        w[key] = value
+    try:
+        if int(w["v"]) != 1:                      # not this format: a later version is parsed differently
+            return None
+        cp = {}
+        for p in w["counts"].split(","):
+            name, sep, value = p.partition(":")
+            if not sep:
+                return None
+            if name not in GAP_COUNTS:            # an unknown cause: a newer engine's addition, ignored
+                continue
+            if name in cp:                        # a known cause repeated: reject the line
+                return None
+            cp[name] = int(value)
+        if len(cp) != len(GAP_COUNTS):            # a known cause missing: reject the line
+            return None
+        last = [] if w["last"] == "-" else [
+            {"slot": int(p[0]), "t_ms": int(p[1]), "gap_ms": float(p[2]), "cause": p[3], "site": p[4]}
+            for p in (e.split(":", 4) for e in w["last"].split(";"))]
+        slots = {} if w["slots"] == "-" else {p[0]: float(p[1]) for p in (e.split(":") for e in w["slots"].split(","))}
+        return {"v": int(w["v"]), "enabled": w["enabled"] == "1", "bar_ms": float(w["bar_ms"]),
+                "now_ms": int(w["now_ms"]), "start_ms": int(w["start_ms"]),
+                "counts": cp, "gap_max_ms": float(w["gap_max_ms"]),
+                "decode_busy_s": float(w["decode_busy_s"]), "decode_tokens": int(w["decode_tokens"]),
+                "last": last, "slots": slots}
+    except (IndexError, KeyError, ValueError):
+        return None
+
+
 class ConsoleLines:
-    """The latest XSLOT counts of each slot, the recent deltas behind their rates, and the expert map."""
+    """The latest XSLOT counts of each slot, the recent deltas behind their rates, the expert map and the latest
+    XGAP."""
 
     def __init__(self, clock=time.time):
         self.clock = clock
@@ -61,9 +111,10 @@ class ConsoleLines:
         self.deltas: dict[int, collections.deque] = {}      # slot -> (time, d counts)
         self.per_s: dict[int, collections.deque] = {}       # slot -> (second, d tokens, d windows)
         self.map: dict | None = None
+        self.gap: tuple[dict, float] | None = None       # the latest XGAP and the time it was received
 
     def feed(self, line: str) -> bool:
-        """Take an XSLOT or XMAP line; False for any other line."""
+        """Take an XSLOT, XMAP or XGAP line; False for any other line."""
         if not line.startswith(LINES):
             return False
         now = self.clock()
@@ -71,10 +122,15 @@ class ConsoleLines:
             got = parse_xslot(line)
             if got is not None:
                 self._slot(got[0], got[1], now)
-        else:
+        elif line.startswith("XMAP "):
             got = parse_xmap(line)
             if got is not None:
                 self._map(*got, now)
+        else:
+            got = parse_xgap(line)
+            if got is not None:
+                with self.lock:
+                    self.gap = (got, now)
         return True
 
     def _slot(self, b: int, c: dict, now: float) -> None:
@@ -182,6 +238,25 @@ class ConsoleLines:
         return {"total": total, "window_s": 1, "tier": homes,
                 "routed": [round(n / span, 2) if span > 0 else 0 for n in sums],
                 "recent": [round(r * k, 2) for r in recent]}
+
+    def gaps(self) -> dict | None:
+        """The decode-gap warnings of the latest XGAP, its steady-clock times placed on the server's clock with the
+        receive time r as `epoch(t_ms) = r - (now_ms - t_ms) / 1000`; card is None: this engine does not say which
+        card a slot runs on. None before the first XGAP line."""
+        with self.lock:
+            if self.gap is None:
+                return None
+            h, r = self.gap
+
+        def epoch(t_ms: int) -> float:
+            return r - (h["now_ms"] - t_ms) / 1000
+
+        return {"v": h["v"], "enabled": h["enabled"], "bar_ms": h["bar_ms"], "counts": dict(h["counts"]),
+                "gap_max_ms": h["gap_max_ms"],
+                "last": [{"slot": g["slot"], "card": None, "t": round(epoch(g["t_ms"]), 3), "gap_ms": g["gap_ms"],
+                          "cause": g["cause"], "site": g["site"]} for g in h["last"]],
+                "slots": dict(h["slots"]), "decode_busy_s": h["decode_busy_s"], "decode_tokens": h["decode_tokens"],
+                "engine_start": epoch(h["start_ms"])}
 
 
 def norm_bus(bus) -> str:

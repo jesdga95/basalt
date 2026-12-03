@@ -2,6 +2,7 @@
 #include "state.hpp"
 
 #include "basalt/core/on_device.hpp"
+#include "basalt/core/trace_recorder.hpp"
 
 namespace basalt::program::serve {
 
@@ -15,6 +16,7 @@ Runtime::~Runtime() {
         solo_out = nullptr;
         ckd_finish();
     }
+    if (basalt::core::trace::Recorder::get().running()) basalt::core::trace::Recorder::get().stop();
 }
 
 void Runtime::start_guard() {
@@ -265,12 +267,39 @@ void Runtime::trim_check_pool() {
     }
 }
 
+void Runtime::trace_error_dump() {
+    auto& rec = basalt::core::trace::Recorder::get();
+    if (!rec.running()) return;   // no recorder, or none left: a dump here would push the useful ones out
+    if (!basalt::core::take_last_look()) return;   // this process's one look: an exit reached after this dump (an
+                                                   // _Exit calling last_look) must not write a second one
+    rec.stop();   // dump_now wants the recorder's thread stopped; its last drain is the rings' last
+    std::string path, e;
+    if (rec.dump_now("error", path, e)) basalt::log::warn("basalt trace", "error dump %s", path.c_str());
+    else basalt::log::warn("basalt trace", "error dump failed: %s", e.c_str());
+}
+
 int Runtime::execute() {
-    if (const int code = init_before_input()) return code;
-    if (const int code = init_protocol()) return code;
-    if (const int code = announce()) return code;
-    if (const int code = init_after_input()) return code;
-    return run_requests();
+    basalt::core::trace::bind_lane(0);   // this thread's events are lane 0's, the recorder's "command" lane
+    if (const double s = basalt::core::diagnostics().trace_ring_s; s > 0) {
+        std::string rerr;
+        const std::string dir = basalt::core::diagnostics().trace_dir.empty() ? "basalt-traces"
+                                                                              : basalt::core::diagnostics().trace_dir;
+        if (!basalt::core::trace::Recorder::get().start(s, dir, rerr))
+            basalt::log::warn("basalt serve", "--trace-ring ignored: %s", rerr.c_str());
+    } else if (basalt::core::diagnostics().trace_gap_ms > 0) {
+        basalt::log::warn("basalt serve", "--trace-gap-ms without --trace-ring: the gap trigger needs "
+                          "--trace-ring and stays off");
+    }
+    // every abrupt exit (end_engine, a GPU-left-running _Exit, a CUDA fault) gets its one bounded last look at the
+    // rings through core::last_look; with no recorder running the dump returns at once
+    basalt::core::last_look_fn().store(&last_look_dump);
+    if (const int code = init_before_input()) { trace_error_dump(); return code; }
+    if (const int code = init_protocol()) { trace_error_dump(); return code; }
+    if (const int code = announce()) { trace_error_dump(); return code; }
+    if (const int code = init_after_input()) { trace_error_dump(); return code; }
+    const int code = run_requests();
+    if (code != 0) trace_error_dump();   // the ERR path that ends the engine; a clean exit (0) dumps nothing
+    return code;
 }
 
 int Runtime::run_requests() {
@@ -279,6 +308,7 @@ int Runtime::run_requests() {
         if (flow == Flow::error) {
             if (basalt::core::gpu_left_running().load()) {   // the teardown would wait for the stuck window forever
                 basalt::log::error("basalt serve", "the GPU did not finish a released window: ending without the CUDA teardown");
+                basalt::core::last_look("error");   // the recorder's last look before the process is gone
                 std::fflush(stdout);
                 std::_Exit(1);
             }
@@ -304,6 +334,7 @@ bool Runtime::disk_has(const std::vector<int32_t>& ids, const std::vector<ImgKey
 int Runtime::shutdown() {
     if (basalt::core::gpu_left_running().load()) {   // the teardown would wait for unconfirmed GPU work forever
         basalt::log::error("basalt serve", "the GPU did not confirm earlier work: ending without the CUDA teardown");
+        basalt::core::last_look("error");   // the recorder's last look before the process is gone
         std::fflush(stdout);
         std::_Exit(1);
     }

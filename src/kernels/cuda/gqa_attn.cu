@@ -44,8 +44,15 @@ __device__ __forceinline__ float warp_sum(float v) {
 struct Range {
     int64_t pos0 = 0, hi = 0, window = 0, cap = 0, min_pos = 0;
     int causal = 1, base = 0, block = 0;
-    const int32_t* pos_dev = nullptr;   // pos0 read from the device (a captured window)
+    const int32_t* pos_dev = nullptr;       // pos0 read from the device (a captured window)
+    const uint32_t* tree_mask = nullptr;    // optional [T] ancestor bitmask for tree verify (bit j = node j visible)
 };
+
+__device__ __forceinline__ bool row_vis(const Range& r, int t, int64_t pos, int64_t lo, int64_t hi, int64_t own) {
+    if (pos < lo || pos >= hi) return false;
+    if (r.tree_mask && pos >= own) return ((r.tree_mask[t] >> (int) (pos - own)) & 1u) != 0;
+    return true;
+}
 __device__ __forceinline__ int64_t row_pos0(const Range& r) { return r.pos_dev ? (int64_t) *r.pos_dev : r.pos0; }
 // A split cache (KvFar): true when cell c lives in the far buffers, `c` then its row there
 __device__ __forceinline__ bool kv_far(const KvFar& f, int64_t& c) {
@@ -74,7 +81,9 @@ __device__ __forceinline__ int seg_of(const int* first, int n, int i) {
     while (k + 1 < n && i >= first[k + 1]) ++k;
     return k;
 }
-__device__ __forceinline__ int64_t row_hi(const Range& r, int t) { return r.causal ? row_pos0(r) + t + 1 : r.hi; }
+__device__ __forceinline__ int64_t row_hi(const Range& r, int t) {
+    return r.causal ? row_pos0(r) + t + 1 : (r.pos_dev ? row_pos0(r) + r.hi : r.hi);
+}
 __device__ __forceinline__ int64_t row_lo(const Range& r, int t) {
     return r.window > 0 ? max(r.min_pos, row_pos0(r) + (r.block ? 0 : t) - r.window + 1) : 0;
 }
@@ -399,8 +408,8 @@ __global__ void __launch_bounds__(128, HD == 128 ? 3 : 1)
 #pragma unroll
                     for (int e = 0; e < 2; ++e) {
                         const int64_t pos = c0 + nc * 8 + 2 * c + e;
-                        s[nc][e] = pos >= rlo[ia] && pos < rhi[ia] ? s[nc][e] : -INFINITY;
-                        s[nc][2 + e] = pos >= rlo[ib] && pos < rhi[ib] ? s[nc][2 + e] : -INFINITY;
+                        s[nc][e] = row_vis(r, (m0 + ia) / G, pos, rlo[ia], rhi[ia], own) ? s[nc][e] : -INFINITY;
+                        s[nc][2 + e] = row_vis(r, (m0 + ib) / G, pos, rlo[ib], rhi[ib], own) ? s[nc][2 + e] : -INFINITY;
                         mxa = fmaxf(mxa, s[nc][e]);
                         mxb = fmaxf(mxb, s[nc][2 + e]);
                     }
@@ -486,7 +495,7 @@ __global__ void __launch_bounds__(128, HD == 128 ? 3 : 1)
                 for (int u = 0; u < CHUNK / 32; ++u) {
                     const int cc = lane + 32 * u;
                     const int64_t pos = c0 + cc;
-                    pv[u] = pos >= rlo[i] && pos < rhi[i] ? ss[i][cc] : -INFINITY;
+                    pv[u] = row_vis(r, (m0 + i) / G, pos, rlo[i], rhi[i], own) ? ss[i][cc] : -INFINITY;
                     mx = fmaxf(mx, pv[u]);
                 }
 #pragma unroll
@@ -1527,7 +1536,8 @@ size_t gqa_decode_scratch_floats(int64_t max_cells, int T, int n_head, int head_
 
 void gqa_decode_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, int n_head, int n_kv,
                      int64_t pos0, int T, float* scratch, int64_t max_cells, float* out, void* stream,
-                     const int32_t* pos_dev, KvInt8 q8, const float* gate_q, uint16_t* gated16, KvFar far_kv) {
+                     const int32_t* pos_dev, KvInt8 q8, const float* gate_q, uint16_t* gated16, KvFar far_kv,
+                     const uint32_t* tree_mask) {
     if (T < 1 || T > kGqaMaxWindow || n_kv < 1 || n_head % n_kv || n_head / n_kv > GMAX || pos0 + T > max_cells) {
         basalt::log::error("basalt", "gqa_decode_attn: invalid arguments");
         std::exit(1);
@@ -1536,6 +1546,7 @@ void gqa_decode_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_
     r.pos0 = pos0;
     r.cap = max_cells;
     r.pos_dev = pos_dev;
+    r.tree_mask = tree_mask;
     const int n_chunks = (int) ((max_cells + CHUNK - 1) / CHUNK);
     launch_window<256>(q, k_cache, v_cache, n_head, n_kv, r, T, scratch, n_chunks, out, (cudaStream_t) stream, q8, gate_q, gated16,
                        far_kv);
@@ -1563,6 +1574,7 @@ void gqa_decode_attn_segs(const float* q, int n_head, int n_kv, const GqaSeg* se
         d.r[k].pos0 = g.pos0;
         d.r[k].cap = max_cells;
         d.r[k].pos_dev = g.pos_dev;
+        d.r[k].tree_mask = g.tree_mask;
     }
     const int n_chunks = (int) ((max_cells + CHUNK - 1) / CHUNK);
     launch_segs<256>(q, n_head, n_kv, d, scratch, n_chunks, out, (cudaStream_t) stream, gate_q, gated16);
@@ -1620,15 +1632,16 @@ void gqa_window_attn_segs(const float* q, int n_head, int n_kv, int head_dim, co
         d.q8[k] = g.q8;
         Range& r = d.r[k];
         r.pos0 = g.pos0;
-        r.hi = g.hi;
+        r.hi = g.pos_dev ? g.T : g.hi;
         r.window = g.window;
         r.cap = g.cap;
         r.min_pos = g.min_pos;
         r.causal = 0;
         r.block = g.block ? 1 : 0;
-        const int64_t lo = std::max<int64_t>(g.min_pos, g.pos0 - g.window + 1);
+        r.pos_dev = g.pos_dev;
+        const int64_t lo = g.pos_dev ? 0 : std::max<int64_t>(g.min_pos, g.pos0 - g.window + 1);
         r.base = (int) (lo / CHUNK);
-        const int used = (int) ((g.hi + CHUNK - 1) / CHUNK) - r.base;
+        const int used = g.pos_dev ? n_chunks : (int) ((g.hi + CHUNK - 1) / CHUNK) - r.base;
         if (used > n_chunks) {
             basalt::log::error("basalt", "gqa_window_attn_segs: the window passes its scratch");
             std::exit(1);
