@@ -1328,6 +1328,18 @@ add_executable(window_gemm_two_gpu tests/kernels/window_gemm_two_gpu.cpp)
 target_link_libraries(window_gemm_two_gpu PRIVATE window_gemm kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME window_gemm_two_gpu COMMAND window_gemm_two_gpu)
 set_tests_properties(window_gemm_two_gpu PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+# the 122B's LM head (F8_E4M3, a scale per row, K = 3072, N = 248320) against a double reference on the real
+# tensors from the pack: the norm, the BF16 packing, the E4M3 decode, the per-row scale, the product
+add_executable(head_f8_parity tests/kernels/head_f8_parity.cpp)
+target_link_libraries(head_f8_parity PRIVATE window_gemm kernels model_file ${_gpu_runtime_target})
+basalt_gpu_test(NAME head_f8_parity COMMAND head_f8_parity)
+set_tests_properties(head_f8_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
+# the 122B's LM head (NVFP4 in planes, K = 3072, N = 248320) against a double reference on the real tensors
+# from the pack: the norm, the BF16 packing, the E2M1 codes, the UE4M3 group scales, the tensor scale
+add_executable(head_nvfp4_parity tests/kernels/head_nvfp4_parity.cpp)
+target_link_libraries(head_nvfp4_parity PRIVATE window_gemm kernels model_file ${_gpu_runtime_target})
+basalt_gpu_test(NAME head_nvfp4_parity COMMAND head_nvfp4_parity)
+set_tests_properties(head_nvfp4_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
 # the FP8 and FP4 codes as bf16x2 (narrow_bf16.cuh): the direct cvt (CUDA 13.2+) and the f16 route, every input
 add_executable(narrow_bf16_parity tests/kernels/narrow_bf16_parity.cu)
 set_target_properties(narrow_bf16_parity PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
