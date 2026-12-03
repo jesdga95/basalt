@@ -548,7 +548,8 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
             }
             // include the margin for tables, maps and driver rounding before deciding whether anything must spill: it
             // follows the bytes the pool backs, so a small run is not charged a big card's figure
-            const uint64_t want_b = full + kept_on(0) + pool_on(0) + (vmm ? vmm_margin(pool_on(0)) : 0);
+            const uint64_t slack_b = platform::gpu_memory_pages() ? kPagedPlanSlackMiB * kMiB : 0;
+            const uint64_t want_b = full + kept_on(0) + pool_on(0) + (vmm ? vmm_margin(pool_on(0)) + slack_b : 0);
             const uint64_t short_b = want_b > free_b ? want_b - free_b : 0;
             basalt::log::info("basalt inkling2", "card plan: %.2f GiB free; experts %.2f GiB, the slots' own %.2f GiB (%.1f MiB each), "
                               "shared and spare %.2f GiB, the least pool %.2f GiB",

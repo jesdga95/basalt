@@ -68,6 +68,11 @@ inline uint64_t vmm_margin(uint64_t mapped) {
     return std::min(kVmmMarginMaxMiB * kPlanMiB, scaled);
 }
 
+/// What a spill plan leaves beside its charge where the driver pages device memory (`platform::gpu_memory_pages`):
+/// mapping the experts takes more of the card there than the mapped bytes, and without this the pool check after the
+/// load refuses the context the plan promised.
+inline constexpr uint64_t kPagedPlanSlackMiB = 640;
+
 /// The largest context at most `want` on `step`'s grid whose pool and VMM margin fit in `room` (0: none does). `pool_at`
 /// is monotone in positions, as a pool's bytes are.
 template <class PoolAt>
