@@ -274,7 +274,6 @@ bool QfnEngine::kv_fit(basalt::core::SessionState& s, int64_t cells, std::string
     if (add <= 0) return true;
     const auto t0 = Clock::now();
     const int64_t had = basalt::core::session_kv_cells(s);
-    if (shrink && !kv_drain(e)) return false;
     const int64_t before = xcache.slots();
     size_t free_b = 0, total_b = 0;
     basalt::core::gpu_mem_info(&free_b, &total_b);
@@ -284,6 +283,8 @@ bool QfnEngine::kv_fit(basalt::core::SessionState& s, int64_t cells, std::string
     // (signed: below the reserve and the headroom the shrink frees the shortfall as well as the grow)
     int64_t room = (int64_t) free_b - ((int64_t) o.vram_reserve_mib << 20) - headroom;
     if (!shrink && add > room) { e.clear(); return false; }
+    // new cells map beside the work in flight; only a cache that gives its tail waits for it (the exchanges write the tail)
+    if (add > room && xcache.segmented() && !kv_drain(e)) return false;
     if (add > room && xcache.segmented()) {
         const int64_t gran = (int64_t) std::max<uint64_t>(basalt::core::vmm::granularity(), 1);
         auto keep_for = [&](int64_t a) {
