@@ -1157,6 +1157,24 @@ def checkpoint_model_type(d: Path) -> str | None:
     return json.loads(cfg.read_text(encoding="utf-8")).get("model_type")
 
 
+def orn_1_5_experts(d: Path) -> bool:
+    """Whether the checkpoint's routed experts are per expert (Ornith-1.5) rather than fused (Qwen3.6-35B-A3B).
+
+    The two differ in the checkpoint's names: the fused one has `mlp.experts.gate_up_proj` [experts, 2 ff, hidden],
+    the per-expert one `mlp.experts.E.gate_proj.weight`.  Only the model-NNNNN-of-NNNNN shard index says which, and
+    reading it whole is slow, so the config's tensor-name hint is enough: the per-expert checkpoints are the NVFP4
+    ones, whose index lists `mlp.experts.0.gate_proj.weight`.
+    """
+    idx = d / "model.safetensors.index.json"
+    if not idx.is_file():
+        return False
+    try:
+        names = json.loads(idx.read_text(encoding="utf-8")).get("weight_map", {})
+    except (OSError, ValueError):
+        return False
+    return any(".mlp.experts.0.gate_proj.weight" in k for k in names)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--sections-from", metavar="PACK.basalt",
@@ -1331,6 +1349,11 @@ def main():
             from_checkpoint(a)
             return
         if checkpoint_model_type(Path(a.checkpoint)) == "qwen3_5_moe":
+            # Ornith-1.5's experts are per expert, not fused: its NVFP4 checkpoint needs the other reader.
+            if orn_1_5_experts(Path(a.checkpoint)):
+                import checkpoint_ornith as O
+                O.build(a, Job, fingerprint, die)
+                return
             import checkpoint_qwen35moe as M
             M.build(a, Job, fingerprint, die)
             return
