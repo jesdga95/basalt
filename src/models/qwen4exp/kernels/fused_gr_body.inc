@@ -6,12 +6,13 @@ namespace {
 constexpr int N = Q4_SHAPE.embd;         // n_embd
 constexpr int HC = 4;           // streams
 constexpr int D = N * HC;       // 10240
-constexpr int LR = 320;         // hc_lr
+constexpr int LR = Q4_SHAPE.lr;  // hc_lr
 constexpr int THREADS = 256;
 constexpr int WARPS = THREADS / 32;
 constexpr int DOWN_BLOCKS = LR / WARPS;          // 40 blocks of 8 rows; one more for the inject rows
 constexpr int UP_COLS = 32;                      // columns d per `up` block (x 4 streams = 128 rows)
 constexpr int UP_BLOCKS = N / UP_COLS;           // 80
+static_assert(LR % (8 * WARPS) == 0 && LR >= 256 && LR <= 512, "a w_up row is one or two 8-wide chunks per lane, a w_down block 8 rows");
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll

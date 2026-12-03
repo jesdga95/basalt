@@ -33,7 +33,7 @@ int model(Context& context) {
                     return 1;
                 }
                 select_shape(g);
-                if (const basalt::MetaValue* v = model_gguf.get("qwen4exp.expert_used_count")) K = (int64_t) v->u;
+                K = g.n_expert_used;
                 keys = basalt::model::rope_keys(model_gguf, "qwen4exp");
             } catch (const std::exception& e) {
                 basalt::log::error("basalt generate", "reading the model's expert shape from %s: %s",

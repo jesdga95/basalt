@@ -18,7 +18,7 @@ inline int shape_of(const core::ModelGeometry& g) {
         const Shape& s = kShapes[i];
         // a dense model has no experts: its feed-forward width is its own, not the shape's expert width
         if (s.embd == g.n_embd && s.heads == g.n_head && s.gdn_v == g.ssm_v_heads && s.idx_dim == g.idx_key_dim &&
-            (g.dense() || s.ff == g.n_ff))
+            s.lr == g.hc_lr && (g.dense() || s.ff == g.n_ff))
             return i;
     }
     return -1;
@@ -29,9 +29,9 @@ inline void select_shape(const core::ModelGeometry& g) {
     if (const int i = shape_of(g); i >= 0) active_shape_index_ref() = i;
 }
 
-/// The geometry a pack's metadata states.  The layer count and the expert count are the pack's own; the widths that
-/// make a shape (hidden size, attention heads, GDN value heads, indexer width, expert width) must be one of the two
-/// built shapes together; every other width is a kernel contract, so a pack whose metadata names another one is refused
+/// The geometry a pack's metadata states.  The layer count, the expert count and the top-k are the pack's own; the widths
+/// that make a shape (hidden size, attention heads, GDN value heads, indexer width, expert width, hyper-connection rank)
+/// must be one of the built shapes together; every other width is a kernel contract, so a pack whose metadata names another one is refused
 /// here with the key and the width the kernels are built for, instead of running a kernel on a shape it does not
 /// take.  A key the pack leaves out keeps the model's width (older packs name fewer keys).
 template <class Meta>   // a GgufFile, or anything with `const MetaValue* get(const char*) const`
@@ -61,8 +61,9 @@ inline std::string geometry_from_meta(const Meta& g, core::ModelGeometry& out) {
         {"qwen4exp.attention.indexer.top_k", &out.idx_top_k, built.idx_top_k, true},
         {"qwen4exp.rope.dimension_count", &out.n_rot, built.n_rot, false},
         {"qwen4exp.hyper_connection.count", &out.hc, built.hc, false},
-        {"qwen4exp.hyper_connection.low_rank", &out.hc_lr, built.hc_lr, false},
+        {"qwen4exp.hyper_connection.low_rank", &out.hc_lr, built.hc_lr, true},
         {"qwen4exp.expert_feed_forward_length", &out.n_ff, built.n_ff, true},
+        {"qwen4exp.expert_used_count", &out.n_expert_used, built.n_expert_used, true},
     };
     std::string refused;
     for (const Field& f : fields) {
@@ -79,11 +80,18 @@ inline std::string geometry_from_meta(const Meta& g, core::ModelGeometry& out) {
         if (const MetaValue* v = g.get("qwen4exp.feed_forward_length")) out.n_ff = (int64_t) v->u;
         else refused += std::string(refused.empty() ? "" : "; ") + "no qwen4exp.expert_count and no qwen4exp.feed_forward_length";
     }
-    if (shape_of(out) < 0)
-        refused += std::string(refused.empty() ? "" : "; ") + "the widths (hidden " + std::to_string(out.n_embd) +
-                   ", heads " + std::to_string(out.n_head) + ", GDN value heads " + std::to_string(out.ssm_v_heads) +
-                   ", indexer " + std::to_string(out.idx_key_dim) + ", expert " + std::to_string(out.n_ff) +
-                   ") are neither Flash-Next's (2560, 24, 48, 128, 640) nor Qwen4-MoE's (2048, 16, 32, 256, 512)";
+    if (shape_of(out) < 0) {
+        const auto widths = [](int64_t e, int64_t h, int64_t v, int64_t i, int64_t f, int64_t r) {
+            return "(" + std::to_string(e) + ", " + std::to_string(h) + ", " + std::to_string(v) + ", " + std::to_string(i) + ", " +
+                   std::to_string(f) + ", " + std::to_string(r) + ")";
+        };
+        std::string built_in;
+        for (const Shape& s : kShapes)
+            built_in += (built_in.empty() ? "" : ", ") + widths(s.embd, s.heads, s.gdn_v, s.idx_dim, s.ff, s.lr);
+        refused += std::string(refused.empty() ? "" : "; ") + "the widths (hidden, heads, GDN value heads, indexer, expert, " +
+                   "hyper-connection rank) " + widths(out.n_embd, out.n_head, out.ssm_v_heads, out.idx_key_dim, out.n_ff, out.hc_lr) +
+                   " are none of the built shapes: " + built_in;
+    }
     if (const MetaValue* v = g.get("qwen4exp.attention.compress_ratios")) {
         for (const MetaValue& r : v->items)
             if (r.u != 0) {
@@ -130,6 +138,10 @@ inline std::string geometry_from_meta(const Meta& g, core::ModelGeometry& out) {
         if ((int64_t) v->u != out.n_ff)
             refused += std::string(refused.empty() ? "" : "; ") + "qwen4exp.expert_shared_feed_forward_length = " +
                        std::to_string(v->u) + ", it must equal the routed experts' width " + std::to_string(out.n_ff);
+    // the engine's per-token expert buffers (the peers' entries, the hit scratch) hold up to 10 picks, Flash-Next's top-k
+    if (!out.dense() && (out.n_expert_used < 1 || out.n_expert_used > 10 || out.n_expert_used > out.n_expert))
+        refused += std::string(refused.empty() ? "" : "; ") + "qwen4exp.expert_used_count = " + std::to_string(out.n_expert_used) +
+                   ", the engine picks 1 to 10 of the layer's " + std::to_string(out.n_expert) + " experts";
     if (out.n_layers % out.qsa_interval != 0)
         refused += std::string(refused.empty() ? "" : "; ") + "the layer count is not whole groups of " +
                    std::to_string(out.qsa_interval);
@@ -155,10 +167,9 @@ inline model::ModelDesc describe_meta(const GgufFile& g) {
     d.n_layers = geometry.n_layers;
     d.n_embd = geometry.n_embd;
     d.n_expert = geometry.n_expert;
-    d.n_expert_used = geometry.dense() ? 0 : 10;
+    d.n_expert_used = geometry.dense() ? 0 : geometry.n_expert_used;
     d.n_ff_exp = geometry.n_ff;
     d.n_vocab = 248320;
-    if (const MetaValue* v = g.get("qwen4exp.expert_used_count"); v && !geometry.dense()) d.n_expert_used = (int64_t) v->u;
     return d;
 }
 

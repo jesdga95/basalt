@@ -35,11 +35,13 @@ namespace basalt::kernels {
 using models::qwen4exp::kFlash;
 using models::qwen4exp::kMoe;
 using models::qwen4exp::kMoeShape;
+using models::qwen4exp::kA3b;
+using models::qwen4exp::kA3bShape;
 using models::qwen4exp::kShapeCount;
 using models::qwen4exp::shape_index;
-static_assert(kShapeCount == 2, "each shape has its own copy of this file's code below and a case in each entry point");
+static_assert(kShapeCount == 3, "each shape runs a copy of this file's code below (its own or one of the same width) and has a case in each entry point");
 
-// the code once for each shape: Flash-Next's copy is the code it always had, Qwen4-MoE's has its own widths
+// the code once for each width it holds: Flash-Next's copy is the code it always had
 #define Q4_NS q4_flash
 #define Q4_SHAPE kFlash
 #include "native_qsa_indexer_body.inc"
@@ -50,29 +52,35 @@ static_assert(kShapeCount == 2, "each shape has its own copy of this file's code
 #include "native_qsa_indexer_body.inc"
 #undef Q4_NS
 #undef Q4_SHAPE
+// Qwen4-35B-A3B's indexer width is Flash-Next's: it runs that copy
+static_assert(kA3b.idx_dim == kFlash.idx_dim, "the copy kA3bShape dispatches to has its indexer width");
 
 // the entry points, to the active shape's copy
 void native_qsa_indexer_append(const float* raw, const int32_t* relative_pos_device, int32_t pos_base, const float* gamma, float epsilon, const QsaIndexerBuffers& b, const QsaShapes& s, int64_t max_cells, const RopeScaling& scaling, void* stream) {
     switch (shape_index()) {
         case kMoeShape: q4_moe::native_qsa_indexer_append(raw, relative_pos_device, pos_base, gamma, epsilon, b, s, max_cells, scaling, stream); break;
+        case kA3bShape: q4_flash::native_qsa_indexer_append(raw, relative_pos_device, pos_base, gamma, epsilon, b, s, max_cells, scaling, stream); break;
         default: q4_flash::native_qsa_indexer_append(raw, relative_pos_device, pos_base, gamma, epsilon, b, s, max_cells, scaling, stream);
     }
 }
 void native_qsa_indexer_commit_layers(const QsaCommitLayers& a, const QsaShapes& s, const RopeScaling& scaling, void* stream) {
     switch (shape_index()) {
         case kMoeShape: q4_moe::native_qsa_indexer_commit_layers(a, s, scaling, stream); break;
+        case kA3bShape: q4_flash::native_qsa_indexer_commit_layers(a, s, scaling, stream); break;
         default: q4_flash::native_qsa_indexer_commit_layers(a, s, scaling, stream);
     }
 }
 void native_qsa_indexer_commit_seg(const QsaSegCommit& a, const QsaShapes& s, const RopeScaling& scaling, void* stream) {
     switch (shape_index()) {
         case kMoeShape: q4_moe::native_qsa_indexer_commit_seg(a, s, scaling, stream); break;
+        case kA3bShape: q4_flash::native_qsa_indexer_commit_seg(a, s, scaling, stream); break;
         default: q4_flash::native_qsa_indexer_commit_seg(a, s, scaling, stream);
     }
 }
 void native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, int32_t pos_base, const float* gamma, float epsilon, const QsaIndexerBuffers& b, const QsaShapes& s, int64_t max_cells, const RopeScaling& scaling, void* stream) {
     switch (shape_index()) {
         case kMoeShape: q4_moe::native_qsa_indexer_append_batch(raw, n, p0, pos_base, gamma, epsilon, b, s, max_cells, scaling, stream); break;
+        case kA3bShape: q4_flash::native_qsa_indexer_append_batch(raw, n, p0, pos_base, gamma, epsilon, b, s, max_cells, scaling, stream); break;
         default: q4_flash::native_qsa_indexer_append_batch(raw, n, p0, pos_base, gamma, epsilon, b, s, max_cells, scaling, stream);
     }
 }

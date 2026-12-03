@@ -5,7 +5,6 @@
 
 namespace basalt::kernels::cpu {
 
-inline constexpr int K = 10;        // experts the router picks per token
 inline constexpr int H = 2560;      // n_embd
 inline constexpr int FF = 640;      // expert intermediate width
 inline constexpr int NE = 512;      // routed experts per layer

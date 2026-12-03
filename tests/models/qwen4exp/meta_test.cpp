@@ -1,4 +1,4 @@
-// tests/models/qwen4exp/meta_test.cpp - the geometry a pack's metadata states: the two built shapes, what is refused, and the
+// tests/models/qwen4exp/meta_test.cpp - the geometry a pack's metadata states: the built shapes, what is refused, and the
 // router, GDN gate and per-layer-embedding knobs (host only, no pack file).
 #include "models/qwen4exp/meta.hpp"
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
@@ -65,10 +65,22 @@ static Meta moe() {
     return m;
 }
 
+// Qwen4-35B-A3B's provisional config: 256 experts, top 8, indexer 128, hc rank 256, PLE on layer 1 with 128-wide rows
+static Meta a3b() {
+    Meta m;
+    m.u("qwen4exp.block_count", 40).u("qwen4exp.embedding_length", 2048).u("qwen4exp.attention.head_count", 16)
+        .u("qwen4exp.ssm.time_step_rank", 32).u("qwen4exp.attention.indexer.key_length", 128)
+        .u("qwen4exp.expert_feed_forward_length", 512).u("qwen4exp.expert_shared_feed_forward_length", 512)
+        .u("qwen4exp.expert_count", 256).u("qwen4exp.expert_used_count", 8).u("qwen4exp.hyper_connection.low_rank", 256);
+    m.arr("qwen4exp.ple.layers", {1}).u("qwen4exp.embedding_length_per_layer_input", 128);
+    return m;
+}
+
 int main() {
     core::ModelGeometry g;
     std::string r = geometry_from_meta(flash(), g);
     check(r.empty() && shape_of(g) == kFlashShape, "Flash-Next's widths are the flash shape");
+    check(g.n_expert_used == 10 && g.hc_lr == 320, "a pack that names no top-k or hc rank is Flash-Next's (10, 320)");
     check(g.n_embd == 2560 && g.ssm_conv_channels == 10240 && g.ssm_value_dim == 6144, "Flash-Next's derived widths");
     check(g.norm_topk && !g.gdn_gate_silu && g.ple_layer == 1 && g.ple_dim == 160, "a pack that names no knob is Flash-Next's");
 
@@ -79,7 +91,27 @@ int main() {
     Meta mixed = moe();
     mixed.u("qwen4exp.expert_feed_forward_length", 640);
     r = geometry_from_meta(mixed, g);
-    check(!r.empty() && r.find("neither Flash-Next's") != std::string::npos, "a mix of the two shapes is refused");
+    check(!r.empty() && r.find("none of the built shapes") != std::string::npos, "a mix of two shapes is refused");
+
+    r = geometry_from_meta(a3b(), g);
+    check(r.empty() && shape_of(g) == kA3bShape, "Qwen4-35B-A3B's widths are the a3b shape");
+    check(g.n_expert == 256 && g.n_expert_used == 8 && g.hc_lr == 256 && g.idx_key_dim == 128, "its experts, top-k, hc rank and indexer");
+    check(g.ple_layer == 1 && g.ple_dim == 128, "its PLE: layer 1, 128-wide rows");
+    Meta lr = a3b();
+    lr.u("qwen4exp.hyper_connection.low_rank", 320);
+    check(!geometry_from_meta(lr, g).empty(), "the a3b widths with another hc rank are refused (no such shape)");
+    Meta k11 = a3b();
+    k11.u("qwen4exp.expert_used_count", 11);
+    check(!geometry_from_meta(k11, g).empty(), "a top-k above 10 is refused");
+    Meta k6 = a3b();
+    k6.u("qwen4exp.expert_used_count", 6);
+    check(geometry_from_meta(k6, g).empty() && g.n_expert_used == 6, "another top-k up to 10 is the pack's own");
+    Meta ple_w = a3b();
+    ple_w.u("qwen4exp.embedding_length_per_layer_input", 160);
+    check(!geometry_from_meta(ple_w, g).empty(), "PLE rows that are not a sixteenth of the hidden size are refused");
+    Meta ple_l = a3b();
+    ple_l.arr("qwen4exp.ple.layers", {2});
+    check(!geometry_from_meta(ple_l, g).empty(), "PLE on another layer than 1 is refused");
 
     Meta other = flash();
     other.u("qwen4exp.embedding_length", 4096);
