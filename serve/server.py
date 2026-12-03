@@ -332,9 +332,9 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
             "Thinking about it.</think>\n\nHello from the mock engine."], batch=a.parallel or a.max_running or 0), None, dict(a.sampling_launch)
         has_grammar = True
     # the model's exported template, else the bundled one
-    dialect = dialect_for(cfg.get("arch"))
     template = files["chat_template.jinja"].decode("utf-8") if "chat_template.jinja" in files else \
         (ROOT / "serve/chat_template.jinja").read_text(encoding="utf-8")
+    dialect = dialect_for(cfg.get("arch"), template)
     svc = Service(engine, tok, dialect.template(template),
                   model_name=cfg.get("model_name", "basalt"), vision=vision,
                   sampling_defaults=sampling_defaults, fit_max_tokens=a.fit_max_tokens, grammar=a.grammar,
