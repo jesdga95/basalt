@@ -665,11 +665,17 @@ void chunk_ffn(Model& m, const Layer& L, int T, cudaStream_t s) {
         gemm(m, L.gate, b.g, T, s);
         if (L.up.type != L.gate.type) chunk_act(m, b.xn, L.up.type, H, T, s);
         gemm(m, L.up, b.u, T, s);
-        kernels::swiglu_scaled(b.g, b.u, L.gate.scale, L.up.scale, b.h, T, g.n_ff, g.n_ff, s);
+        kernels::swiglu_scaled(b.g, b.u, post_scale(L.gate), post_scale(L.up), b.h, T, g.n_ff, g.n_ff, s);
         chunk_act(m, b.h, L.down.type, g.n_ff, T, s);
         gemm(m, L.down, b.tmp, T, s);
-        if (L.down.scale) kernels::scale_values(b.tmp, L.down.scale, (int64_t) T * H, s);
-        moe_apply(m, L, residual(b), b.xn, b.tmp, T, true, s);
+        // The down product's scale.  For F8 and NVFP4 planes the product applied the tensor scale
+        // ALREADY (post_scale is null for those, because their products scale themselves), so applying
+        // it here again would SQUARE it and shrink the shared expert's contribution toward zero.  The
+        // decode window's path applies it exactly once (prod / prod_swiglu), and the chunk path must
+        // match it or the two paths answer differently: the shared expert is deleted in the chunk
+        // path alone, and the model then answers fluent nonsense over HTTP.
+        if (const float* ds = post_scale(L.down)) kernels::scale_values(b.tmp, ds, (int64_t) T * H, s);
+        moe_apply(m, L, residual(b), b.xn, b.tmp, T, s); (dense: the shared expert's scale is applied once, not twice)
         return;
     }
     if (all_nvfp4({&L.gate, &L.up, &L.down})) {
