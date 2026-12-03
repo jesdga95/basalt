@@ -23,9 +23,11 @@
 namespace basalt::prefill {
 using namespace detail;
 
-bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
+bool Prefill::Run::Chunk::qsa(const basalt::kernels::LoopStep& stp, const core::LayerView& v) {
     // ======================= QSA =======================
-    const core::QsaState& st = ss.qsa_states[qsa_index];
+    const int64_t l = stp.layer;
+    const int pass = stp.pass;
+    const core::QsaState& st = ss.qsa_states[stp.qsa_slot];
     const core::WeightRef *wq = need(v, "attn_q.weight", err), *wk = need(v, "attn_k.weight", err),
                           *wv = need(v, "attn_v.weight", err), *wo = need(v, "attn_output.weight", err),
                           *wik = need(v, "indexer.k_proj.weight", err),
@@ -35,8 +37,11 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                           *wikn = need(v, "indexer.k_norm.weight", err);
     if (!wq || !wk || !wv || !wo || !wik || !wiq || !wqn || !wkn || !wiqn || !wikn) return false;
     if (!native_proj(m.gemm, wk, m.mixed_h, m.Kc, T, v.name("attn_k.weight"), err)) return false;
+    if (loop_on) basalt::kernels::loop_lora_add(m.mixed, (int) N, m.Kc, 512, pass, l, basalt::kernels::LoopTarget::kQsaK, (int) T, m.cs);
     if (!native_proj(m.gemm, wv, m.mixed_h, m.Vc, T, v.name("attn_v.weight"), err)) return false;
+    if (loop_on) basalt::kernels::loop_lora_add(m.mixed, (int) N, m.Vc, 512, pass, l, basalt::kernels::LoopTarget::kQsaV, (int) T, m.cs);
     if (!native_proj(m.gemm, wq, m.mixed_h, m.Qf, T, v.name("attn_q.weight"), err)) return false;
+    if (loop_on) basalt::kernels::loop_lora_add(m.mixed, (int) N, m.Qf, 12288, pass, l, basalt::kernels::LoopTarget::kQsaQ, (int) T, m.cs);
     if (!bf16_proj(m.gemm, wik, m.mixed_bf, m.idx_raw, T, v.name("indexer.k_proj.weight"), err)) return false;
     if (!bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, T, v.name("indexer.q_proj.weight"), err)) return false;
     rms_rows(m.Kc, (const float*) wkn->data, T * 2, 256, 256, EPS, m.cs);
@@ -172,6 +177,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     if (st.kv_rot || st.kv_hybrid) basalt::kernels::fwht256_inplace_cuda(m.attn, T * 24, m.cs);
     gate_attn(m.attn, m.Qf, m.attn_h, T, m.cs);
     if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), err)) return false;
+    if (loop_on) basalt::kernels::loop_lora_add_f16(m.attn_h, (int) ZV, m.bo, (int) N, pass, l, basalt::kernels::LoopTarget::kQsaO, (int) T, m.cs);
     ++qsa_index;
     return true;
 }

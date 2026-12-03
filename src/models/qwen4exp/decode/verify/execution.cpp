@@ -17,6 +17,7 @@
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/kernels/wait_abort.hpp"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
+#include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
 #include "basalt/log.hpp"
 #include <algorithm>
 #include <atomic>
@@ -254,10 +255,11 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
     const uint32_t* const ple_rows = fl_.ple_rows.data();
     volatile uint32_t* const seq = h_seq_;
     volatile uint32_t* const flag = h_flag_;
-    const int64_t steps = le_ - lb_;
+    const auto run_plan = basalt::kernels::build_loop_schedule(g.n_layers, g.qsa_interval, lb_, le_);
+    const int64_t steps = (int64_t) run_plan.size();
     while (fl_.k < steps) {
         const int64_t k = fl_.k;
-        const int64_t l = lb_ + k;
+        const int64_t l = run_plan[(size_t) k].layer;
         const uint32_t want = (uint32_t) (k + 1);
         if (!fl_.waiting) {
             fl_.waiting = true;
@@ -334,14 +336,15 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
             ms_host += ms_since(tp);
         }
         *flag = want;
-        if (dm_ != nullptr && dm_->warm != nullptr && l + 1 < le_) {   // the next layer's warm-up
+        if (dm_ != nullptr && dm_->warm != nullptr && k + 1 < steps) {   // the next step's warm-up
+            const int64_t nl = run_plan[(size_t) (k + 1)].layer;
             CpuWarm& w = *dm_->warm;
             warm_pool_->idle_stop();
-            w.layer = (int) (l + 1);
+            w.layer = (int) nl;
             w.n_tok = std::min(n, (int) kVerifyMaxT);
             w.xq = dm_->h_xq + (size_t) k * dm_->xq_stride;
-            w.res0 = dm_->shadow0.data() + (size_t) (l + 1) * g.n_expert;
-            w.res1 = dm_->pdev >= 0 ? dm_->shadow1.data() + (size_t) (l + 1) * g.n_expert : nullptr;
+            w.res0 = dm_->shadow0.data() + (size_t) nl * g.n_expert;
+            w.res1 = dm_->pdev >= 0 ? dm_->shadow1.data() + (size_t) nl * g.n_expert : nullptr;
             w.arrive.store(0, std::memory_order_relaxed);
             w.ready.store(0, std::memory_order_relaxed);
             w.blob = nullptr;
