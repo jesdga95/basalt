@@ -36,6 +36,19 @@ inline uint64_t conversation_monotonic_ns() {
     return (uint64_t) std::chrono::steady_clock::now().time_since_epoch().count();
 }
 
+/// Locks a range of host memory against the OS paging it out, and releases it.  `lock` answers with the bytes it
+/// really locked - fewer than asked when the OS refused part of the range, whose rest then stays ordinary memory -
+/// and `unlock` gives back what `lock` was handed for the same range.  Supplied by the code that owns the OS call,
+/// as `HostPin` is of the GPU runtime's.
+struct HostRangeLock {
+    size_t (*lock)(const void* p, size_t bytes);
+    void (*unlock)(const void* p, size_t bytes);
+};
+
+/// The `HostRangeLock` of the OS page lock (`mlock` on Linux, the working-set minimum plus `VirtualLock` on
+/// Windows), through the platform helper: a range the OS refuses is ordinary memory, not an error.
+extern const HostRangeLock kMlockRange;
+
 /// Byte storage for a checkpoint's running state.  Large blocks go back to a small shared pool instead of the OS and
 /// are handed out again without being zeroed: a fresh block of this size costs more in page faults and zero-fill
 /// than the device copy into it, and a checkpoint is saved on the request path.  A server reserves the blocks its
@@ -497,6 +510,16 @@ public:
         entries_[index].last_hit = conversation_monotonic_ns();
     }
 
+    /// A parked conversation is the engine's one large host region that nothing else pins: the expert arena and the
+    /// checkpoint pool are page-locked, the parked K/V is not, so the OS writes it to swap and a restore pays for
+    /// that back in major faults - a GiB a second of them on a box with a full RAM tier.  `rl` locks a parked
+    /// image's K/V pages for as long as the image stays parked, and `cap` is the most bytes held locked at once:
+    /// the tier's own size, less whatever the RAM budget will not spare.  Without an `rl` nothing is locked, and a
+    /// range the OS refuses stays ordinary memory, so a box that cannot afford the lock behaves as it did.
+    void set_lock(const HostRangeLock* rl, size_t cap) { range_lock_ = rl; lock_cap_ = cap; }
+    /// The bytes of parked K/V page-locked now.
+    size_t locked_bytes() const { return locked_; }
+
     // Retain only the restored K/V buffers, not duplicate running checkpoints.
     // This optimization never evicts a parked conversation to make itself fit.
     // `stage_kv`: with a layer split, the later stages' restored K/V (one per stage), retained with the first's.
@@ -651,6 +674,7 @@ public:
         bytes_ += n;
         slot_bytes_ += n;
         ++slot_count_;
+        lock_image(entries_.back(), true);
     }
 
     /// The caller's own PHYSICAL-RAM admission of a snapshot `need` it knows
@@ -723,6 +747,7 @@ public:
     // spilling on, the conversations wait in take_spilled() for the tier below, as make_room's evictions do.
     size_t clear() {
         const size_t freed = bytes();
+        for (const auto& e : entries_) lock_image(e, false);   // a spilled one lives on in spilled_, unlocked
         if (spill_)
             for (auto& e : entries_) spilled_.push_back(std::move(e));
         entries_.clear();
@@ -744,14 +769,54 @@ public:
         image.parked_at = image.last_hit = conversation_monotonic_ns();   // a re-park after take() keeps `hits`
         entries_.push_back(std::move(image));
         bytes_ += n;
+        lock_image(entries_.back(), true);
         return true;
     }
 
 private:
     size_t budgeted_bytes() const { return bytes_ - slot_bytes_ + reuse_.bytes(); }
     std::shared_ptr<std::atomic<size_t>> prefault_reserved_;
-    // the bookkeeping of an entry that has left `entries_`
+    /// Every K/V range of an image, segment by segment: the buffers a restore copies back into the device.
+    template <class Fn>
+    static void each_kv_range(const SavedConversation& e, Fn fn) {
+        auto layers = [&fn](const std::vector<ConversationKv>& kv) {
+            auto one = [&fn](const ConversationBuffer& b) {
+                if (b.empty()) return;
+                b.visit(0, b.size(), [&](const uint8_t* p, size_t n, size_t) { fn(p, n); return true; });
+            };
+            for (const auto& l : kv) { one(l.k); one(l.v); one(l.k_scale); one(l.v_scale); one(l.pooled); }
+        };
+        layers(e.kv);
+        for (const auto& stage : e.stage_images) layers(stage.kv);
+    }
+    /// Page-locks an image's K/V, up to `lock_cap_` in total across the parked set, or releases exactly the bytes
+    /// that image had locked.  What the OS refuses, or what the cap leaves no room for, stays ordinary memory: the
+    /// image is parked the same either way, only slower to bring back - and releasing it asks for no unlock at all.
+    void lock_image(const SavedConversation& e, bool on) {
+        if (range_lock_ == nullptr) return;
+        if (on) {
+            each_kv_range(e, [&](const void* p, size_t n) {
+                if (locked_ >= lock_cap_) return;
+                const size_t ask = std::min(n, lock_cap_ - locked_);
+                const size_t got = range_lock_->lock(p, ask);
+                if (got == 0) return;
+                locked_ranges_[p] = got;
+                locked_ += got;
+            });
+            return;
+        }
+        each_kv_range(e, [&](const void* p, size_t) {
+            const auto it = locked_ranges_.find(p);
+            if (it == locked_ranges_.end()) return;
+            range_lock_->unlock(p, it->second);
+            locked_ = locked_ > it->second ? locked_ - it->second : 0;
+            locked_ranges_.erase(it);
+        });
+    }
+    // the bookkeeping of an entry that has left `entries_`: its lock goes with it, whether the image goes back to a
+    // session (take), to the tier below (a spill) or to the allocator (an eviction)
     void forget(const SavedConversation& e) {
+        lock_image(e, false);
         const size_t n = e.bytes();
         bytes_ -= n;
         if (e.from_slot) { slot_bytes_ -= n; --slot_count_; }
@@ -795,6 +860,9 @@ private:
     }
     size_t budget_ = 0, slots_ = 0, bytes_ = 0, evictions_ = 0, superseded_ = 0;
     size_t slot_bytes_ = 0, slot_count_ = 0;
+    const HostRangeLock* range_lock_ = nullptr;   // parks K/V out of the OS's reach while it stays parked
+    size_t lock_cap_ = 0, locked_ = 0;
+    std::map<const void*, size_t> locked_ranges_;   // what is locked now, by range start: what to hand back
     bool value_eviction_ = false;
     std::deque<SavedConversation> entries_; // oldest first; the value policy removes budgeted entries by score
     bool spill_ = false;
