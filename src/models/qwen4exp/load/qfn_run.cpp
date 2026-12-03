@@ -1,6 +1,10 @@
 // The whole start of a Flash-Next engine, in order: its stack frames hold the resources while the server runs.
+#include <cuda_runtime.h>
+
 #include "basalt/core/diag.hpp"
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/core/device.hpp"
+#include "basalt/core/prompt_stage.hpp"
 #include "basalt/core/shipped_profiles.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/exl3_kernels.hpp"
@@ -78,7 +82,22 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     // the prompt-time layer split over the expert tier cards (PromptStage), every card a stage; with --batch a read splits
     // only while no slot decodes
     bool split_want = o.serve && o.peer_device >= 1;
+    // a stage reads its layers with the prompt kernels of the main card: a PEER_ADA build has an older card's kernels only for
+    // the expert tier, so such a peer holds experts and no prompt layers
+    for (const int d : o.peer_devices) {
+        int major = 0, minor = 0;
+        if (split_want && cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
+            !basalt::core::cuda_cc_is_ours(major, minor)) {
+            basalt::core::log_prompt_split_off("basalt generate", "CUDA" + std::to_string(d) + " is sm_" +
+                                                                      std::to_string(major * 10 + minor) +
+                                                                      ", the prompt layers' kernels are " +
+                                                                      basalt::core::cuda_cc_name() + " only");
+            split_want = false;
+        }
+    }
     basalt::core::PeerExperts::set_min_scratch((size_t) basalt::kernels::moe_hit_grouped_scratch_bytes(basalt::kernels::cpu::MAXT * 10, basalt::kernels::cpu::H, basalt::kernels::cpu::FF));
+    basalt::core::PeerExperts::set_capacity(64 * 10);   // a wide window's peer entries (QFN: 64 rows of 10 routed experts)
     basalt::core::set_peer_portable(o.peer_device >= 1 || split_mode);   // multi-GPU: the Portable flag on mapped host buffers only with a peer device (before any allocation)
     if (o.serve && o.conversation_cache_disk_mib > 0 && o.conversation_cache_dir.empty()) {
         basalt::log::error("basalt", "--conversation-cache-disk-mib needs --conversation-cache-dir");
@@ -239,7 +258,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                          basalt::ggml_type_name((uint32_t) f.gu_type), mixed ? "+" : "",
                          mixed ? basalt::ggml_type_name((uint32_t) f.up_type) : "",
                          basalt::ggml_type_name((uint32_t) f.d_type), (long long) l, (long long) e,
-                         basalt::kernels::dec_moe_formats_ok(f.gu_type, f.d_type, f.n_embd, f.n_ff, f.up_type)
+                         basalt::kernels::dec_moe_layer_ok(f, o.peer_device >= 1 || split_mode)
                              ? "device-planned tail + grouped kernels" : "grouped kernels",
                          basalt::prefill::mmq::fits(f.gu_type, 2 * f.n_ff) && basalt::prefill::mmq::fits(f.up_type, 2 * f.n_ff) &&
                                  basalt::prefill::mmq::fits(f.d_type, f.n_embd)

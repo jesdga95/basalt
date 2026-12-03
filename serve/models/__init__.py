@@ -23,6 +23,7 @@ class Dialect:
     effort_turn = ""                        # a trailing turn that states the reasoning effort ("{}" for its text)
     thinks_in_blocks = False                # its thinking is a block of its reply: the grammar is told when it is off
     minimal_effort = False                  # the template has a `minimal` level (else minimal is thinking off)
+    none_effort = False                     # the template has a `none` level that still opens a short thinking block
     # what the model's template does with a conversation, as llama.cpp's /props `chat_template_caps` names it
     caps = {"supports_tool_calls": False, "supports_parallel_tool_calls": False, "supports_reasoning_effort": False,
             "supports_system_role": False, "supports_preserve_reasoning": False}

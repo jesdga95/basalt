@@ -58,8 +58,8 @@ python3 tools/convert/convert.py --sections-from Qwen3.8-FN-NVFP4.basalt --check
 
 From an ExLlamaV3 checkpoint ([Qwen3.8-Flash-Next-exl3](https://huggingface.co/turboderp/Qwen3.8-Flash-Next-exl3) on Hugging Face).
 The routed experts keep their trellis words and fp16 `suh` / `svh` vectors; every other tensor is rebuilt in double and
-stored once ([precision](../precision/exl3.md)). The n-gram table, tokenizer, drafter and vision come from the base pack,
-which must be of the same model.
+stored once ([precision](../precision/exl3.md)). The tokenizer, drafter and vision come from the base pack, which must be
+of the same model; so does the n-gram table unless the checkpoint has `ngram_embedding.safetensors`.
 
 ```sh
 python3 tools/convert/convert.py --sections-from Qwen3.8-FN-NVFP4-DQ8.basalt --exl3 DIR --out Qwen3.8-FN-EXL3.basalt
@@ -71,3 +71,7 @@ digest recorded in the pack's metadata. The tokenizer and vocabulary are still t
 
 `experts.layout` v5 types are `160 + 2K` (K = 1 to 8, 1.5, 2.5, 3.5); a blob is the gate, up and down trellises, then
 their six fp16 vectors.
+
+With `ngram_embedding.safetensors` in `DIR`, `per_layer_token_embd.weight` has type `180 + K` (K = 1 to 8): rows of 160
+values, `2 + 20K` bytes each (an fp16 scale and 160 steps of K bits), and `per_layer_token_embd.head_bias` (F16, 160 x 16)
+holds the heads' biases. `--ngram-from-base` keeps the base pack's table instead; `meta.exl3.n_gram_table` says which.

@@ -22,6 +22,9 @@ download or any re-quantizing.
 - **EXL3 expert types, no version change:** `experts.layout` v5 types `160 + 2K`
   (K = 1 to 8, 1.5, 2.5, 3.5; [model file](model-file/qwen38-flash-next.md#flash-next-exl3-pack)). An engine from before them
   refuses such a pack as an expert format it has no kernels for.
+- **EXL3 n-gram row types, no version change:** `per_layer_token_embd.weight` of type `180 + K` (K = 1 to 8, `2 + 20K`
+  bytes per 160-value row) with `per_layer_token_embd.head_bias` (F16, 160 x 16) beside it
+  ([model file](model-file/qwen38-flash-next.md#flash-next-exl3-pack)). An engine from before them refuses the table by type.
 - **Tensor type 45, `NVFP4_PLANES`, no version change:** NVFP4 as a code plane and 128 x 4-tiled UE4M3 scales (the TMA
   layout; [model file](model-file/qwen38-27b.md#nvfp4_planes-tensor-type-45)), the FP32 scale a separate `<name>.scale`. The Qwen3.8-27B
   pack's MLP and head use it; the engine refuses that pack's older ggml-block form.

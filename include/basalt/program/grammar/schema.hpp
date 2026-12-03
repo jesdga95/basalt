@@ -10,7 +10,8 @@
 //   <tool_call>\n<function=NAME>\n<parameter=P>\nVALUE\n</parameter>\n</function>\n</tool_call>
 // where VALUE follows the declared type: raw text for strings (anything but a closing </parameter>), JSON otherwise.
 // The required parameters come in any order, each once (up to max_permute of them), then the optional ones in any order,
-// repeatable: the construction of llama.cpp's Qwen3-Coder parser.
+// repeatable: the construction of llama.cpp's Qwen3-Coder parser. A tool that declares no properties, or whose
+// additionalProperties is true or a schema, also takes the parameters it does not declare, after the declared ones.
 #pragma once
 
 #include "basalt/program/grammar/tool_form.hpp"

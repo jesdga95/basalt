@@ -476,6 +476,31 @@ static void test_json_args() {
         GrammarState t(r.grammar, r.triggers);
         CHECK(t.accept("<|m|>") && !t.allows("pong<|j|>"));
     }
+    // A model that writes the argument keys sorted: they come in that order, the required ones in place.
+    f.sorted_args = true;
+    set_tool_form(f);
+    const char* sorted = R"([{"name":"search","parameters":{"type":"object","properties":{"query":{"type":"string"},"num_results":{"type":"integer"}},"required":["query"]}},)"
+                         R"({"name":"window","parameters":{"type":"object","properties":{"time_min":{"type":"string"},"time_max":{"type":"string"}}}},)"
+                         R"({"name":"doc","parameters":{"type":"object","properties":{"title":{"type":"string"},"content":{"type":"string"},"folder":{"type":"string"}},"required":["title","content"]}}])";
+    auto sg = Grammar::parse(tool_call_gbnf(sorted, ToolGrammarOptions{}, err), err);
+    CHECK(sg);
+    if (sg) {
+        const std::string s = "<|m|>search<|j|>{\"name\":\"search\",\"args\":";
+        CHECK(call_ok(sg, s + "{\"num_results\":3,\"query\":\"x\"}}<|e|>"));
+        CHECK(call_ok(sg, s + "{\"query\":\"x\"}}<|e|>"));
+        CHECK(!pre(sg, s + "{\"num_results\":3}"));                             // query is required
+        CHECK(!pre(sg, s + "{\"query\":\"x\",\"num_results\""));               // out of order
+        const std::string w = "<|m|>window<|j|>{\"name\":\"window\",\"args\":";
+        CHECK(call_ok(sg, w + "{\"time_max\":\"b\",\"time_min\":\"a\"}}<|e|>"));
+        CHECK(call_ok(sg, w + "{\"time_min\":\"a\"}}<|e|>"));
+        CHECK(call_ok(sg, w + "{}}<|e|>"));
+        CHECK(!pre(sg, w + "{\"time_min\":\"a\",\"time_max\""));
+        const std::string d = "<|m|>doc<|j|>{\"name\":\"doc\",\"args\":";
+        CHECK(call_ok(sg, d + "{\"content\":\"c\",\"folder\":\"f\",\"title\":\"t\"}}<|e|>"));
+        CHECK(call_ok(sg, d + "{\"content\":\"c\",\"title\":\"t\"}}<|e|>"));
+        CHECK(!pre(sg, d + "{\"folder\":\"f\",\"title\""));                      // content is required
+        CHECK(!ok(sg, d + "{\"content\":\"c\"}}<|e|>"));                         // title is required
+    }
     set_tool_form(saved);
 }
 
@@ -887,7 +912,54 @@ static void test_shared_block_tool_form() {
     CHECK(hgg && !ok(hgg, "<tool_calls:opensource>" + c1 + "</tool_calls:opensource><tool_calls:opensource>" + c2 + "</tool_calls:opensource>"));
 }
 
-int main() {
+// A tool whose parameter schema is open takes <parameter=NAME> items it does not declare, as the JSON-schema path does:
+// additionalProperties true (free text), a schema (a value of it), or a schema that declares no properties at all.
+// A tool that declares properties and says nothing about additionalProperties stays closed (#995).
+static void test_open_parameters() {
+    std::string err;
+    auto tool = [&](const std::string& params) {
+        return Grammar::parse(tool_call_gbnf(R"([{"name":"run","parameters":)" + params + "}]", ToolGrammarOptions{}, err), err);
+    };
+    const std::string head = "<tool_call>\n<function=run>\n";
+    const std::string tail = "</function>\n</tool_call>";
+    auto par = [](const std::string& k, const std::string& v) {
+        return "<parameter=" + k + ">\n" + v + "\n</parameter>\n";
+    };
+    // {"type":"object"} declares no properties: any parameter, any value
+    auto any = tool(R"({"type":"object"})");
+    CHECK(any && call_ok(any, head + par("action", "list") + tail));
+    CHECK(any && call_ok(any, head + par("action", "list") + par("filter", "a b") + tail));
+    CHECK(any && call_ok(any, head + tail));
+    // the same when it says additionalProperties: true explicitly
+    auto open = tool(R"({"type":"object","properties":{},"additionalProperties":true})");
+    CHECK(open && call_ok(open, head + par("anything", "goes") + tail));
+    // declared parameters first, then the ones it does not declare
+    auto declared_open = tool(R"({"type":"object","properties":{"mode":{"type":"string"}},"required":["mode"],
+        "additionalProperties":true})");
+    CHECK(declared_open && call_ok(declared_open, head + par("mode", "x") + tail));
+    CHECK(declared_open && call_ok(declared_open, head + par("mode", "x") + par("detail", "all of it") + tail));
+    CHECK(declared_open && !pre(declared_open, head + par("detail", "early")));
+    // a schema for additionalProperties types the values it takes
+    auto typed = tool(R"({"type":"object","additionalProperties":{"type":"integer"}})");
+    CHECK(typed && call_ok(typed, head + par("start", "3") + par("count", "10") + tail));
+    CHECK(typed && !pre(typed, head + par("start", "three")));
+    // a "properties" key, even {}, keeps it closed, as in the JSON path: the tool takes no parameter
+    auto empty = tool(R"({"type":"object","properties":{}})");
+    CHECK(empty && call_ok(empty, head + tail));
+    CHECK(empty && !pre(empty, head + par("action", "list")));
+    // ... unless it says additionalProperties: true
+    auto empty_open = tool(R"({"type":"object","properties":{},"additionalProperties":true})");
+    CHECK(empty_open && call_ok(empty_open, head + par("action", "list") + tail));
+    // closed when it declares properties and additionalProperties: false, or declares properties and says nothing
+    auto closed = tool(R"({"type":"object","properties":{"mode":{"type":"string"}},"required":["mode"],
+        "additionalProperties":false})");
+    CHECK(closed && call_ok(closed, head + par("mode", "x") + tail));
+    CHECK(closed && !pre(closed, head + par("mode", "x") + par("extra", "1")));
+    auto declared = tool(R"({"type":"object","properties":{"mode":{"type":"string"}},"required":["mode"]})");
+    CHECK(declared && !pre(declared, head + par("mode", "x") + par("extra", "1")));
+}
+
+int run_grammar_schema_test() {
     set_test_tool_form();
     test_json_args();
     test_request();
@@ -901,6 +973,7 @@ int main() {
     test_shared_block_tool_form();
     test_text_unions();
     test_union_parameters();
+    test_open_parameters();
     test_control_escapes();
     test_multibyte_text_end();
     test_boolean_schemas();

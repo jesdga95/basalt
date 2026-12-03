@@ -15,7 +15,7 @@
     python3 tools/convert/convert.py --checkpoint QWEN35_DIR --out MODEL.basalt [--drafter DFLASH2_DIR] [--head nvfp4] [--name NAME] [--workers N] [--force]
     python3 tools/convert/convert.py --checkpoint INKLING2_DIR --out MODEL.basalt [--dflash2 DFLASH2_DIR] [--trunk bf16] [--name NAME] [--workers N] [--force]
     python3 tools/convert/convert.py --checkpoint ERNIE55_DIR --out MODEL.basalt [--name NAME] [--workers N] [--force]
-    python3 tools/convert/convert.py --sections-from BASE.basalt --exl3 DIR --out MODEL.basalt [--dense-q8-0] \\
+    python3 tools/convert/convert.py --sections-from BASE.basalt --exl3 DIR --out MODEL.basalt [--dense-q8-0] [--ngram-from-base] \\
         [--name NAME] [--workers N] [--force]
 
 Inputs
@@ -101,10 +101,12 @@ From an EXL3 checkpoint (--sections-from with --exl3)
                      Every other language-model tensor is computed from its EXL3 form in double and stored once in
                      the form the engine reads: projections and shared experts as Q6_K where the source matrix has at most
                      6 bits per weight and its rows are whole 256-value blocks, else Q8_0; output head and token
-                     embedding as Q8_0, the rest BF16, F32 or F16 as in the NVFP4 conversion. The n-gram table, the GGUF
-                     metadata, tokenizer, drafter and vision sections are BASE's, so BASE must be a pack of the same
-                     model (its vocabulary must be DIR's tokenizer's).
+                     embedding as Q8_0, the rest BF16, F32 or F16 as in the NVFP4 conversion. The n-gram table is the
+                     checkpoint's ngram_embedding.safetensors when DIR holds it (its rows byte for byte, with its head
+                     biases), BASE's otherwise or with --ngram-from-base; the conversion prints which. The GGUF metadata, tokenizer, drafter and vision sections
+                     are BASE's, so BASE must be a pack of the same model (its vocabulary must be DIR's tokenizer's).
   --dense-q8-0       Q8_0 projections and shared experts whatever the source bitrate
+  --ngram-from-base  BASE's n-gram table even when DIR holds ngram_embedding.safetensors
 
 Dense requantization
     python3 tools/convert/convert.py --requant-dense-q6k PACK.basalt [--checkpoint DIR] --out MODEL.basalt [--workers N] [--force]
@@ -831,10 +833,33 @@ def exl3_meta(base_meta: dict) -> dict:
     return {k: v for k, v in base_meta.items() if k not in EXL3_DROPPED_META}
 
 
+def ngram_parts(ngram, base: ModelFile, base_tensors: dict, src: Path) -> tuple[list, list[str]]:
+    """The n-gram table's parts of the gguf section and their tensor names, the head bias first: the checkpoint's (`ngram`),
+    else BASE's own table and, when BASE has one, its head bias."""
+    import exl3_checkpoint as E
+    if ngram is not None:
+        return [ngram.bias, ngram.part()], [E.NGRAM_BIAS_NAME, E.NGRAM_NAME]
+    names = [n for n in (E.NGRAM_BIAS_NAME, E.NGRAM_NAME) if n in base_tensors]
+    gguf = base.section("gguf")[0]
+    return [(str(src), gguf + int(base_tensors[n]["offset"]), int(base_tensors[n]["bytes"])) for n in names], names
+
+
+def ngram_tensors(ngram, base_tensors: dict, offs: dict) -> dict:
+    """The tensor entries of the n-gram parts, at the offsets `add_parts` gave them."""
+    import exl3_checkpoint as E
+    if ngram is None:
+        return {n: {**base_tensors[n], "offset": offs[n]} for n in (E.NGRAM_BIAS_NAME, E.NGRAM_NAME) if n in base_tensors}
+    return {E.NGRAM_BIAS_NAME: {"type": "F16", "type_id": 1, "shape": ngram.bias_shape, "bytes": len(ngram.bias),
+                                "offset": offs[E.NGRAM_BIAS_NAME]},
+            E.NGRAM_NAME: {"type": ngram.type_name, "type_id": ngram.type_id,
+                           "shape": [base_tensors[E.NGRAM_NAME]["shape"][0], ngram.rows],
+                           "bytes": ngram.nbytes, "offset": offs[E.NGRAM_NAME]}}
+
+
 def from_exl3(a) -> None:
     """The language model from an EXL3 checkpoint: the routed experts in EXL3 form, every other tensor converted once
-    to the forms the engine reads; the n-gram table, the GGUF metadata, tokenizer, drafter and vision are copied
-    from BASE."""
+    to the forms the engine reads, the n-gram table's rows byte for byte when the checkpoint has its file (BASE's
+    table otherwise); the GGUF metadata, tokenizer, drafter and vision are copied from BASE."""
     import multiprocessing
     import checkpoint as C
     import exl3_checkpoint as E
@@ -883,12 +908,16 @@ def from_exl3(a) -> None:
         bt = base_tensors.get(n)
         if bt is None or [int(d) for d in bt["shape"] if int(d) > 1] != [int(d) for d in t.ne if int(d) > 1]:
             die(f"{n}: the checkpoint's is {list(t.ne)}, {src}'s {bt['shape'] if bt else 'missing'}")
-    extra = set(base_tensors) - set(dense_src.tensors) - {E.NGRAM_NAME}
+    extra = set(base_tensors) - set(dense_src.tensors) - {E.NGRAM_NAME, E.NGRAM_BIAS_NAME}
     if extra:
         die(f"{src} has tensors the checkpoint does not: " + ", ".join(sorted(extra)[:8]))
-    table = f"{src.name}'s {base_tensors[E.NGRAM_NAME]['type']} table"
-    print(f"n-gram table: {table}" + (f"; {E.NGRAM_FILE} is not used yet" if (ck.dir / E.NGRAM_FILE).is_file() else ""),
-          flush=True)
+    ngram = None
+    if (ck.dir / E.NGRAM_FILE).is_file() and not a.ngram_from_base:
+        try:
+            ngram = E.NgramTable(ck.dir / E.NGRAM_FILE, kv, int(base_tensors[E.NGRAM_NAME]["shape"][1]))
+        except S.ConvertError as e:
+            die(str(e))
+    print(E.ngram_source(ngram, ck.dir, src.name, base_tensors[E.NGRAM_NAME]["type"], a.ngram_from_base), flush=True)
     if partial.exists():
         partial.unlink()
     w = ModelWriter(str(partial))
@@ -916,10 +945,9 @@ def from_exl3(a) -> None:
                             parts.append(Stream(info.expected_bytes(), dense_src.chunks(n, pool)))
                         else:
                             parts.append(dense_src.bytes(n).tobytes())
-                    n = E.NGRAM_NAME   # BASE's table, as stored
-                    parts.append((str(src), base.section("gguf")[0] + int(base_tensors[n]["offset"]),
-                                  int(base_tensors[n]["bytes"])))
-                    names.append(n)
+                    ngram_part, ngram_names = ngram_parts(ngram, base, base_tensors, src)
+                    parts += ngram_part
+                    names += ngram_names
                     offs = dict(zip(names, w.add_parts("gguf", parts, TENSOR_ALIGN)))
                     job._report("gguf", w.entries[-1][2], time.time() - t)
                 elif name == "tokenizer/chat_template.jinja" and template is not None:
@@ -935,7 +963,7 @@ def from_exl3(a) -> None:
                     die(f"section {name}: the copy's SHA-256 differs from {src}'s")
             tensors = {n: {"type": i.type_name, "type_id": i.type_id, "shape": [int(d) for d in i.ne],
                            "bytes": i.expected_bytes(), "offset": offs[n]} for n, i in dense_src.tensors.items()}
-            tensors[E.NGRAM_NAME] = {**base_tensors[E.NGRAM_NAME], "offset": offs[E.NGRAM_NAME]}
+            tensors.update(ngram_tensors(ngram, base_tensors, offs))
             kv["general.file_type"] = 18 if any(t.type_name == "Q6_K" for t in dense_src.tensors.values()) else 7
             if a.name:
                 kv["general.name"] = a.name
@@ -943,7 +971,7 @@ def from_exl3(a) -> None:
             meta["name"] = a.name or f"Qwen3.8-Flash-Next EXL3-{ck.quant.get('bits', '?')}bpw"
             meta["sources"] = [{"path": p.name, "size": p.stat().st_size,
                                 "fingerprint_sha256_first_last_64mib_and_size": fingerprint(p)}
-                               for p in ck.shards]
+                               for p in ck.shards + ([ngram.path] if ngram is not None else [])]
             meta["gguf_kv"] = kv
             if template is not None:
                 meta["chat_template"] = {"from": Path(a.chat_template).name,
@@ -964,7 +992,8 @@ def from_exl3(a) -> None:
                           **DENSE_METHODS,
                           "rounded_to_bf16": {"tensors": len(dense_src.rounded), "values": sum(dense_src.rounded.values())},
                           "transforms": {k: C.METHODS[k] for k in sorted({t.how for t in dense_src.tensors.values()})}},
-                "n_gram_table": table,
+                "n_gram_table": (f"{E.NGRAM_FILE}'s rows byte for byte ({ngram.k} bits per value) and head_bias"
+                                 if ngram is not None else f"{src.name}'s {base_tensors[E.NGRAM_NAME]['type']} table"),
                 "sections_from": {"path": src.name, "size": src.stat().st_size,
                                   "fingerprint_sha256_first_last_64mib_and_size": fingerprint(src),
                                   "copied": copied + ["gguf_kv"]}}
@@ -1112,6 +1141,8 @@ def main():
                     help="an EXL3 checkpoint: with --sections-from, the language model is read from it")
     ap.add_argument("--chat-template", metavar="FILE",
                     help="with --exl3: FILE becomes the pack's chat template instead of --sections-from's")
+    ap.add_argument("--ngram-from-base", action="store_true",
+                    help="with --exl3: the n-gram table is BASE's even when DIR holds ngram_embedding.safetensors")
     ap.add_argument("--workers", type=int, default=16, help="with --checkpoint or --exl3: converter processes")
     ap.add_argument("--drafter", metavar="DIR", help="with a qwen35 --checkpoint: a DFlash 2 block drafter (z-lab's "
                     "DFlash2DraftModel safetensors and config.json) added as dflash.* tensors; with a gemma4 "
@@ -1131,10 +1162,12 @@ def main():
     ap.add_argument("--dry-run", action="store_true",
                     help="with --gguf: print every section's offset and size and write nothing")
     a = ap.parse_args()
+    if a.ngram_from_base and not a.exl3:
+        ap.error("--ngram-from-base needs --exl3")
     if a.exl3 and (a.verify or a.dspark or a.dfly or a.into or a.undo_dir or a.roll_back or a.requant_dense_q6k
                    or a.experts_mxfp8 or a.mlp_nvfp4 or a.dense_q6k):
-        ap.error("--exl3 takes --sections-from, --out, --dense-q8-0, --chat-template, --name, --workers and --force, "
-                         "and no other operation")
+        ap.error("--exl3 takes --sections-from, --out, --dense-q8-0, --chat-template, --ngram-from-base, --name, "
+                         "--workers and --force, and no other operation")
     if a.chat_template and not a.exl3:
         ap.error("--chat-template goes with --exl3; a --checkpoint pack takes the checkpoint's own chat_template.jinja")
     if a.mlp_nvfp4 and (not a.checkpoint or a.sections_from or a.requant_dense_q6k):
@@ -1177,7 +1210,8 @@ def main():
         if not a.sections_from or a.checkpoint or a.gguf or a.mmproj or a.mtp_source or a.mtp_dense or a.draft_vocab \
                 or a.compat_bf16 or a.no_vision or a.stream_shards or a.drafter or a.head or a.dry_run or a.dflash2 \
                 or a.nvfp4 or a.hf_dir:
-            ap.error("--exl3 takes --sections-from, --out, --dense-q8-0, --chat-template, --name, --workers and --force")
+            ap.error("--exl3 takes --sections-from, --out, --dense-q8-0, --chat-template, --ngram-from-base, "
+                     "--name, --workers and --force")
         if not Path(a.exl3).is_dir():
             ap.error(f"missing input: {a.exl3}")
         if a.chat_template and not Path(a.chat_template).is_file():
