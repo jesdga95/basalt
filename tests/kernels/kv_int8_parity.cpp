@@ -40,8 +40,24 @@ float bf16f(uint16_t b) {
     return f;
 }
 // a REAL fp16 (IEEE binary16): the value's bits sit in the LOW 16 bits of the float.
-float halff(uint16_t h) {
-    const uint32_t u = (uint32_t) h;
+float halff(uint16_t h) {  // a REAL fp16 (IEEE binary16) -> float
+    const uint32_t s = (uint32_t)(h >> 15) << 31;
+    const uint32_t e = (h >> 10) & 0x1f;
+    const uint32_t m = h & 0x3ff;
+    uint32_t u;
+    if (e == 0) {                       // subnormal or zero
+        if (m == 0) u = s;
+        else {
+            float f = (float) m * 5.9604645e-8f;   // m * 2^-24
+            uint32_t bits;
+            std::memcpy(&bits, &f, 4);
+            u = s | (bits & 0x7fffffffu);
+        }
+    } else if (e == 31) {               // inf or nan
+        u = s | 0x7f800000u | (m << 13);
+    } else {
+        u = s | ((e + 112u) << 23) | (m << 13);
+    }
     float f;
     std::memcpy(&f, &u, 4);
     return f;
