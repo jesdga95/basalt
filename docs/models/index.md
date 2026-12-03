@@ -27,6 +27,8 @@ file and picks the chat format, tool syntax and thinking switch. Several models 
 | Guide | [guide](qwen38-flash-next.md) | [guide](deepseek41.md) | [guide](qwen38-27b.md) | [guide](qwen36-35b-a3b.md) | [guide](hy4-flash.md) | [guide](inkling2.md) | [guide](ernie55.md) | [guide](gemma4.md) | [guide](glm-5-3-flash.md) |
 | Precision | [precision](../precision/qwen38-flash-next.md) | [precision](../precision/deepseek41.md) | [precision](../precision/qwen38-27b.md) | [precision](../precision/qwen36-35b-a3b.md) | [precision](../precision/hy4-flash.md) | [precision](../precision/inkling2.md) | [precision](../precision/ernie55.md) | [precision](../precision/gemma4.md) | [parity](../models/glm-5-3-flash.md#parity) |
 
+Qwen4-MoE runs on the `qwen4exp` architecture; its [page](qwen4-moe.md) says what is checked and what is not.
+
 GLM-5.3-Flash (`glm5next`) is KDA blocks with sparse-MLA between them and an expert tier of its own; what it
 answers and what it does not is on its [page](glm-5-3-flash.md), in
 [Not measured](glm-5-3-flash.md#not-measured) - including its number in the [BF16 gate](../precision/quality.md) next to
