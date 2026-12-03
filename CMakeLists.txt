@@ -176,26 +176,21 @@ add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwe
   src/models/qwen4exp/load/decode.cpp
   src/models/qwen4exp/serve/batch.cpp
   src/models/qwen4exp/serve/qfn_commands.cpp
-  src/models/qwen4exp/serve/qfn_restore.cpp
-  src/models/qwen4exp/serve/qfn_image.cpp
-  src/models/qwen4exp/serve/qfn_prompt.cpp
-  src/models/qwen4exp/serve/qfn_finish.cpp
-  src/models/qwen4exp/serve/conversation.cpp
   src/models/qwen4exp/serve/kv.cpp
   src/models/qwen4exp/serve/loans.cpp
   src/models/qwen4exp/serve/loan_moves.cpp
   src/models/qwen4exp/serve/memory.cpp
   src/models/qwen4exp/serve/prompt.cpp
-  src/models/qwen4exp/serve/prompt_read.cpp
   src/models/qwen4exp/serve/prompt_split.cpp
-  src/models/qwen4exp/serve/prompt_windows.cpp
-  src/models/qwen4exp/serve/qfn_decode.cpp
-  src/models/qwen4exp/serve/slot_session.cpp
-  src/models/qwen4exp/serve/slots.cpp
+  src/models/qwen4exp/serve/qfn_session.cpp
+  src/models/qwen4exp/serve/qfn_slots.cpp
+  src/models/qwen4exp/serve/qfn_read.cpp
+  src/models/qwen4exp/serve/qfn_serve.cpp
+  src/models/qwen4exp/serve/qfn_solo.cpp
+  src/models/qwen4exp/serve/qfn_vision.cpp
   src/models/qwen4exp/serve/tier_profile.cpp
   src/models/qwen4exp/serve/tiers.cpp
   src/models/qwen4exp/serve/verify.cpp
-  src/models/qwen4exp/serve/vision.cpp
   src/models/qwen4exp/measure/gpu_modes.cpp
   src/models/qwen4exp/measure/dump_set.cpp
   src/models/qwen4exp/cli/options.cpp

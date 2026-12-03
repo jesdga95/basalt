@@ -138,7 +138,7 @@ public:
         const bool continuous = o.batch > 0 && !sessions_[0]->kv_pool_line().empty();
         const std::string slots = o.batch > 0 ? " batch_slots=" + std::to_string(o.batch) + " slot_cache=" +
                                                     std::to_string(o.prompt_cache > 0 ? 1 : 0) + " slot0_solo=1 solo_any_slot=1" +
-                                                    (continuous ? " continuous=1" : "")
+                                                    (continuous ? " continuous=1" : "") + (slot_logit_bias() ? " slot_bias=1" : "")
                                               : std::string();
         std::printf("INFO logit_bias=%lld context=%lld spec=%d mtp_max=0 lookup=0%s engine=" BASALT_VERSION "\n",
                     (long long) n_vocab, (long long) o.max_context, o.spec, slots.c_str());
@@ -173,13 +173,25 @@ public:
             for (std::string kv; kvs >> kv;) {
                 const int v = kv.rfind("workers=", 0) == 0 ? std::atoi(kv.c_str() + 8) : -1;
                 if (v >= 1) env.pool->set_active_workers(v);
-                else e = "PROBE: bad setting " + kv;
+                else if (const basalt::model::Result r = session().probe_command("PROBE set " + kv); !r.ok()) e = r.message;
             }
             if (e.empty()) std::printf("PROBE end workers=%d\n", env.pool->active_workers());
         } else if (line == "PROBE rates") {
             basalt::program::probe_rates(env, stdout, e);
-        } else {
-            e = "PROBE: expected PROBE rates or PROBE set";
+        } else if (const basalt::model::Result r = session().probe_command(line); !r.ok()) {
+            e = r.message;
+        } else if (line == "PROBE adapt" || line.rfind("PROBE adapt ", 0) == 0) {
+            // the experts sit as at READY again: a request after this reads its whole prompt, as after a load (the
+            // slots are idle: the command is refused while any decodes)
+            ckd_finish();
+            live.clear();
+            live_imgs.clear();
+            live_ok = false;
+            checks.clear();
+            for (BSlot& sl : bs)
+                if (!sl.active) sl.cached = false;
+            (void) conversations->take_reuse(&session());
+            while (conversations->size() > 0) (void) conversations->take(0);
         }
     }
     // VRAM <mib>: the session leaves that much free from now on; VRAM alone: the start's reserve.  One reply line.
@@ -310,7 +322,7 @@ public:
         const uint64_t floor = std::max({(uint64_t) o.conversation_cache_min_free_mib << 20,
                                          disk.enabled() ? disk_floor : 0, basalt::platform::ram_reserve()});
         const bool keep = has_conv && (o.conversation_cache_min_tokens <= 0 || positions >= o.conversation_cache_min_tokens);
-        const bool to_ram = keep && conversations->enabled() && capture_admit(cell_est, floor);
+        const bool to_ram = keep && conversations->enabled() && capture_admit_shedding(cell_est, floor);
         const bool on_disk = keep && !to_ram && disk.enabled() && positions >= disk_min_tokens() &&
                              disk_has(ids, imgs, cks, cvec);
         if (!to_ram && !on_disk && keep) {
@@ -415,6 +427,7 @@ public:
         std::printf("INFO elastic_kv_ceiling=%lld\n", (long long) n);
         std::fflush(stdout);
     }
+    bool slot_logit_bias() override { return sessions_[0]->slot_logit_bias(); }
     LookupCounts lookup_counts() override {
         const basalt::model::ModelSession::ExpertCounts c = sessions_[0]->expert_counts();
         return {c.hits, c.lookups, c.offloaded, c.files};
@@ -633,7 +646,7 @@ public:
         const uint64_t floor = std::max({(uint64_t) o.conversation_cache_min_free_mib << 20, disk.enabled() ? disk_floor : 0,
                                          basalt::platform::ram_reserve()});
         const bool keep = o.conversation_cache_min_tokens <= 0 || tokens >= o.conversation_cache_min_tokens;
-        bool to_ram = keep && capture_admit(est, floor);
+        bool to_ram = keep && capture_admit_shedding(est, floor);
         size_t bytes = 0;
         if (to_ram) {
             basalt::core::SavedConversation image;
@@ -917,12 +930,17 @@ public:
             }
         }
         const int n = drafts_ahead(T, max_window());
-        if (basalt::model::Result r = rt_.session().draft_begin(outv[(size_t) a], p + a + 1, n); !r.ok()) {
-            if (r.status == basalt::model::Status::NotImplemented) return true;
-            runtime_.err = r.message;
+        bool hooked = false;
+        const std::function<void()> hook = [&] { hooked = true; after_launch(); };
+        rt_.session().set_draft_launch_hook(&hook);
+        const basalt::model::Result dr = rt_.session().draft_begin(outv[(size_t) a], p + a + 1, n);
+        rt_.session().set_draft_launch_hook(nullptr);
+        if (!dr.ok()) {
+            if (dr.status == basalt::model::Status::NotImplemented) return true;
+            runtime_.err = dr.message;
             return false;
         }
-        after_launch();
+        if (!hooked) after_launch();
         // room for every draft the session makes (a block drafter may make more than asked, the policy picks); a draft
         // no window can hold need not be made, but a lookup proposal is matched against the first
         const auto need = [this](const float* c, int j, int m) { return (j == 0 && rt_.sfx) || rt_.policy->may_verify(c, j, m); };
@@ -1434,6 +1452,7 @@ Flow SessionRequest::read_to(int64_t to) {
             // the model reads beside, it reads at once and the windows run after it
             const bool beside = grid > 0 && rt_.batch_running() && end - at >= rt_.session().prefill_beside_rows();
             pr.between = grid > 0 && rt_.batch_running() && !beside;
+            pr.others = rt_.batch_running();
             bool failed = false;
             {
                 const basalt::core::trace::Scope cs(basalt::core::trace::Site::prefill_chunk);

@@ -151,16 +151,19 @@ bool Verifier::WindowRecorder::post(int64_t l) {
         stamp(l, 20);
         if (v_.device_plan_) wait_flag_ge_or(v_.m_flagB_, ring, v_.skip_, cs);
         else wait_flag_ge(v_.m_flagB_, ring, cs);                 // the PCIe groups are planned
-        {   // stage them with a copy kernel, then point at staging
+        {   // stage them with a copy kernel, then point at staging (timed in a batch window: the rate the copies reach beside the pool)
             const int64_t per = kStagingBlobs;
             uint8_t* stage = v_.staging_;
+            const bool timed = v_.batch_rec_ && v_.link_st_ != nullptr && !v_.prof_on_;
+            if (timed) gpu_stamp(v_.link_st_ + 2 * (l - v_.lb_), 0, cs);
             fetch_blobs(p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), (int) per, cs);
             rebase_ptrs((unsigned long long*) p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), cs);
+            if (timed) gpu_stamp(v_.link_st_ + 2 * (l - v_.lb_), 1, cs);
         }
         stamp(l, 21);
         // the PCIe share is pcie_frac of the misses: a few groups when the cache is cold, usually none (none when the
         // share is 0), so its launch is kPcieGroupRows block rows striding over the groups, not cap of them
-        grouped(p_ptr2, p_start2, p_counts + 2, kPcieGroupRows, hit_out);
+        grouped(p_ptr2, p_start2, p_counts + 2, kPcieGroupRowsHost, hit_out);
         stamp(l, 22);
         if (v_.device_plan_) {   // no CPU share when the device planned the group: its rows are zeros
             wait_flag_ge_or(v_.m_flag_, ring, v_.skip_, cs);
