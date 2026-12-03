@@ -73,7 +73,16 @@ public:
         conversations.emplace((size_t) o.conversation_cache_mib << 20, (size_t) o.conversation_cache_slots,
                               o.conversation_cache_eviction == CommonOptions::ConversationEviction::Value);
         if (o.conversation_cache_mib > 0 && o.conversation_cache_eviction == CommonOptions::ConversationEviction::Value)
-            basalt::log::info("basalt serve", "conversation cache: value eviction, the least expected prefill saved per MiB kept leaves first");
+            basalt::log::info("basalt serve", "conversation cache: value eviction, the least expected prefill saved per MiB leaves first");
+        // Parked conversations are the one host region here nothing else pins, so left alone the OS compresses them
+        // and every restore is paid for in major faults. Lock what the tier may hold, never more than the RAM the
+        // box has to spare for it; a lock the OS later refuses just leaves that image pageable.
+        if (conversations->enabled()) {
+            const size_t tier = (size_t) o.conversation_cache_mib << 20;
+            bool known = false;
+            const uint64_t spare = basalt::platform::ram_budget(&known);
+            conversations->set_lock(&basalt::core::kMlockRange, known && spare < tier ? (size_t) spare : tier);
+        }
         if (o.conversation_cache_disk_mib > 0) {
             const auto t0 = Clock::now();
             std::string text = "basalt conversation state " + model_.desc().arch + " vision_in_engine " + (o.vision_in_engine ? "1" : "0");
