@@ -253,22 +253,20 @@ private:
     bool last_retry_ = false;
 };
 
-/// Whether a round's slots draft, by what the rounds measured: a draft row's cost against what it returns depends on the
-/// model's window (a row of the same sequence, an expert tail that plans a wider window another way) and on its drafter (one
-/// pass for every slot or one slot at a time), so for each class of running slots (as GroupPolicy's classes) the rounds keep a
-/// running mean of the tokens a millisecond of the whole round gave with drafts and with one row a slot. An arm holds for a run
-/// of kRun rounds, whose first is not counted (its windows verify the drafts the round before made, or made none); each arm is
-/// measured kMinSamples times, then the faster one runs and every kRefreshRuns-th run of the class tries the other, so the means
-/// follow the state; as GroupPolicy's retries, one that leaves the other arm clearly behind doubles the wait before the next, up
-/// to kBackoffMax times. A lone slot always drafts (the solo loop's rule).
-class SpecPolicy {
+/// Two ways to run a round, chosen by what the rounds measured: for each class of running slots (as GroupPolicy's classes) the
+/// rounds keep a running mean of the tokens a millisecond of the whole round gave each way (arm 0 and arm 1). An arm holds for
+/// a run of kRun rounds, whose first is not counted (its windows verify the drafts the round before made, or made none); each
+/// arm is measured kMinSamples times, arm 0 first, then the faster one runs and every kRefreshRuns-th run of the class tries the
+/// other, so the means follow the state; as GroupPolicy's retries, one that leaves the other arm clearly behind doubles the
+/// wait before the next, up to kBackoffMax times. A lone slot always takes arm 0.
+class RoundArms {
 public:
     static constexpr int kRun = 4, kMinSamples = 2, kRefreshRuns = 32, kBackoffMax = 8;
-    SpecPolicy() {
+    RoundArms() {
         for (int k = 0; k < GroupPolicy::kClasses; ++k) due_[k] = wait_[k] = kRefreshRuns;
     }
-    /// Whether this round's `slots` running slots draft.
-    bool draft(int slots) {
+    /// Whether this round of `slots` running slots takes arm 0.
+    bool first(int slots) {
         if (slots < 2) {
             key_ = -1;
             return true;
@@ -298,7 +296,7 @@ public:
         val = n == 0 ? v : val + kRate * (v - val);
         if (n < 1 << 20) ++n;
     }
-    /// The tokens a ms (x1) with drafts and with one row a slot for the classes measured; empty before any.
+    /// The tokens a ms (x1) of arm 0 and arm 1 for the classes measured; empty before any.
     std::string describe() const {
         std::string out;
         char b[64];
@@ -325,6 +323,22 @@ private:
     int64_t runs_[GroupPolicy::kClasses] = {};   ///< the class's runs, its next retry and the wait before the one after
     int64_t due_[GroupPolicy::kClasses], wait_[GroupPolicy::kClasses];
     bool retry_ = false;
+};
+
+/// Whether a round's slots draft (arm 0) or run one row a slot (arm 1): a draft row's cost against what it returns depends on
+/// the model's window (a row of the same sequence, an expert tail that plans a wider window another way) and on its drafter
+/// (one pass for every slot or one slot at a time).  A lone slot always drafts (the solo loop's rule).
+class SpecPolicy : public RoundArms {
+public:
+    bool draft(int slots) { return first(slots); }
+};
+
+/// Whether a round runs every ready slot (arm 0) or one of them while the others wait (arm 1): on a model whose rows of
+/// different sequences share little (each conversation routes its own experts) a lone slot's window with its full drafts
+/// can give more tokens a ms than a batch of all, so a batched round is never slower than serving its slots in turn.
+class SerialPolicy : public RoundArms {
+public:
+    bool batch(int slots) { return first(slots); }
 };
 
 /// Splits `rows` (with >= 2 windows) into two row-balanced microbatches of at most `cap` rows and `max_segs` segments
