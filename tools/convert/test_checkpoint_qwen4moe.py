@@ -170,14 +170,26 @@ class Qwen4MoeCheckpointTest(unittest.TestCase):
         kv = C.model_kv(C.Checkpoint(d), 18, None)
         self.assertEqual((kv["qwen4exp.expert_weights_norm"], kv["qwen4exp.ssm.output_gate_activation"]), (False, "sigmoid"))
 
-    def test_several_ple_layers_are_refused(self):
+    def test_several_ple_layers_each_have_a_table(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         d = Path(tmp.name)
-        build(d, "deep")
+        spec, vals = build(d, "deep")
         tokenizer_files(d, 512)
-        with self.assertRaisesRegex(S.ConvertError, "PLE weights in layers"):
-            C.model_kv(C.Checkpoint(d), 18, None)
+        ck = C.Checkpoint(d)
+        kv = C.model_kv(ck, 18, None)
+        self.assertEqual(kv["qwen4exp.ple.layers"], list(spec.ple_layers))
+        for t in range(len(spec.ple_layers)):
+            q = "qwen4exp.ple." + (f"{t}." if t else "")
+            self.assertEqual(kv[q + "layer_multipliers"], spec.ple_multipliers(t), q)
+            self.assertEqual(kv[q + "head_vocab_sizes"], spec.ple_head_vocab(t)[0], q)
+            ple = C.ple_table(ck, spec.ple_head_dim, layer=spec.ple_layers[t])
+            self.assertEqual(ple.rows, spec.ple_rows(t))
+            with multiprocessing.Pool(2) as pool:
+                got = b"".join(ple.chunks(pool))
+            L = PREFIX + f"layers.{spec.ple_layers[t]}.ple.ple_embedding.ngram_embedding."
+            want = b"".join(S.q8_0(vals[L + f"shard_{i}.weight"].reshape(-1)) for i in range(spec.ple_parts))
+            self.assertEqual(got, want)
 
     def test_ple_table_from_bf16_shards(self):
         s = self.spec
@@ -289,6 +301,60 @@ class NoPleTest(unittest.TestCase):
             self.assertEqual([k for k in meta["gguf_kv"] if k.startswith("qwen4exp.ple.") and k != "qwen4exp.ple.eos_token_id"
                               and k != "qwen4exp.ple.image_token_id"], [])
             self.assertEqual(meta["conversions"]["tensors"], [])
+
+
+class SeveralPleLayersPackTest(unittest.TestCase):
+    def test_pack_has_a_table_per_layer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d, out = Path(tmp) / "ck", Path(tmp) / "pack.basalt"
+            d.mkdir()
+            spec, _ = build(d, "deep")
+            tokenizer_files(d, spec.vocab)
+            run = subprocess.run([sys.executable, str(Path(__file__).resolve().parent / "convert.py"), "--checkpoint", str(d),
+                                  "--out", str(out), "--workers", "2"], capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stderr + run.stdout)
+            t = json.loads(ModelFile(str(out)).read("meta"))["tensors"]
+            for k in range(len(spec.ple_layers)):
+                name = "per_layer_token_embd.weight" if k == 0 else f"per_layer_token_embd.{k}.weight"
+                self.assertEqual(t[name]["shape"], [spec.ple_head_dim, spec.ple_rows(k)], name)
+
+
+class DensePackTest(unittest.TestCase):
+    """transformers' dense `qwen4` (tiny config pinned to its checkpoint): a pack of its own architecture with a gated MLP in each layer
+    and no experts, drafter, vision or n-gram sections."""
+
+    def test_pack_from_the_checkpoint_alone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d, out = Path(tmp) / "ck", Path(tmp) / "pack.basalt"
+            d.mkdir()
+            spec, _ = build(d, "dense")
+            tokenizer_files(d, spec.vocab)
+            run = subprocess.run([sys.executable, str(Path(__file__).resolve().parent / "convert.py"), "--checkpoint", str(d),
+                                  "--out", str(out), "--workers", "2"], capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stderr + run.stdout)
+            mf = ModelFile(str(out))
+            names = set(mf.names())
+            self.assertTrue({"dense", "dense.index", "gguf", "hc8", "meta"} <= names)
+            self.assertFalse([n for n in names if n.startswith(("experts", "mtp/", "vision/"))])
+            meta = json.loads(mf.read("meta"))
+            kv = meta["gguf_kv"]
+            self.assertEqual(kv["general.architecture"], "qwen4")
+            self.assertEqual(kv["qwen4.feed_forward_length"], spec.dense_ff)
+            self.assertEqual(kv["qwen4.block_count"], spec.layers)
+            self.assertFalse([k for k in kv if k.startswith("qwen4exp.") or ".expert" in k or ".ple." in k])
+            t = meta["tensors"]
+            self.assertNotIn("per_layer_token_embd.weight", t)
+            self.assertEqual(t["blk.0.ffn_gate.weight"]["shape"], [spec.hidden, spec.dense_ff])
+            self.assertEqual(t["blk.3.ffn_down.weight"]["shape"], [spec.dense_ff, spec.hidden])
+            self.assertFalse([n for n in t if "ffn_gate_inp" in n or "shexp" in n])
+            self.assertIsNone(meta["checkpoint"]["experts"])
+
+    def test_missing_mlp_tensor_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            build(d, "dense", drop=(PREFIX + "layers.2.mlp.up_proj.weight",))
+            with self.assertRaisesRegex(S.ConvertError, "ffn_up"):
+                C.CheckpointDense(C.Checkpoint(d))
 
 
 if __name__ == "__main__":

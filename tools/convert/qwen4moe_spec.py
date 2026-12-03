@@ -11,7 +11,8 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
-TEXT_TYPES = ("qwen4_moe", "qwen4_moe_text", "qwen4_exp", "qwen4_exp_text")
+TEXT_TYPES = ("qwen4_moe", "qwen4_moe_text", "qwen4_exp", "qwen4_exp_text", "qwen4", "qwen4_text")
+DENSE_TYPES = ("qwen4", "qwen4_text")   # the dense architecture: Qwen4-Exp's layers with a gated MLP in place of the routed experts and PLE
 LINEAR, QSA = "linear_attention", "indexed_attention"
 # the layer type of the QSA layers in a released config ("full_attention") and in transformers' ("indexed_attention")
 QSA_NAMES = ("full_attention", "indexed_attention")
@@ -27,6 +28,9 @@ DEFAULTS = {
     "make_ngram_vocab_size_divisible_by": 128, "seed": 1234, "split_ngram_parts": 512, "indexer_n_heads": 4,
     "indexer_kv_heads": 1, "indexer_head_dim": 256, "indexer_budget": 2048, "indexer_compress_ratio": 4,
 }
+
+# the dense Qwen4TextConfig's own defaults, over the shared ones (it has no experts, no PLE and a 16-head indexer)
+DENSE_DEFAULTS = {"intermediate_size": 12288, "indexer_n_heads": 16}
 
 _MASK64 = (1 << 64) - 1
 _GAMMA, _M1, _M2, _PRIME_1 = 0x9E3779B97F4A7C15, 0xBF58476D1CE4E5B9, 0x94D049BB133111EB, 10007
@@ -101,6 +105,7 @@ class Spec:
     eos_token_id: int
     context: int
     vocab: int
+    dense_ff: int = 0     # the dense architecture's MLP width (0: routed experts)
 
     # ---- derived
     @property
@@ -147,6 +152,15 @@ class Spec:
         """Rows of the indexer projection: its query heads, then its key head(s)."""
         return (self.idx_heads + self.idx_kv_heads) * self.idx_dim
 
+    @property
+    def dense(self) -> bool:
+        return self.dense_ff > 0
+
+    @property
+    def arch(self) -> str:
+        """The pack's architecture id: the dense models are their own, the routed ones are Flash-Next's."""
+        return "qwen4" if self.dense else "qwen4exp"
+
     def is_qsa(self, layer: int) -> bool:
         return self.kinds[layer] == QSA
 
@@ -154,7 +168,8 @@ class Spec:
     def from_text_config(tc: dict, vocab: int = 0) -> "Spec":
         if tc.get("model_type") not in TEXT_TYPES:
             raise SpecError(f"config.json: model_type {tc.get('model_type')!r}, expected one of {TEXT_TYPES}")
-        c = {**DEFAULTS, **{k: v for k, v in tc.items() if v is not None}}
+        dense = tc.get("model_type") in DENSE_TYPES
+        c = {**DEFAULTS, **(DENSE_DEFAULTS if dense else {}), **{k: v for k, v in tc.items() if v is not None}}
         rope = c.get("rope_parameters") or {}
         theta = rope.get("rope_theta", c.get("rope_theta"))
         if theta is None:
@@ -175,8 +190,11 @@ class Spec:
             rope_theta=float(theta), mrope_section=tuple(int(v) for v in rope.get("mrope_section", ())),
             mrope_interleaved=bool(rope.get("mrope_interleaved", False)),
             eps=float(c["rms_norm_eps"]),
-            experts=int(c["num_experts"]), used=int(c["num_experts_per_tok"]), norm_topk=bool(c["norm_topk_prob"]),
-            moe_ff=int(c["moe_intermediate_size"]), shared_ff=int(c["shared_expert_intermediate_size"]),
+            experts=0 if dense else int(c["num_experts"]), used=0 if dense else int(c["num_experts_per_tok"]),
+            norm_topk=False if dense else bool(c["norm_topk_prob"]),
+            moe_ff=0 if dense else int(c["moe_intermediate_size"]),
+            shared_ff=0 if dense else int(c["shared_expert_intermediate_size"]),
+            dense_ff=int(c["intermediate_size"]) if dense else 0,
             gate_act=c.get("output_gate_type") or c["hidden_act"],
             gdn_k_heads=int(c["linear_num_key_heads"]), gdn_v_heads=int(c["linear_num_value_heads"]),
             gdn_k_dim=int(c["linear_key_head_dim"]), gdn_v_dim=int(c["linear_value_head_dim"]),
@@ -185,7 +203,7 @@ class Spec:
             idx_heads=int(c["indexer_n_heads"]), idx_kv_heads=int(c["indexer_kv_heads"]),
             idx_dim=int(c["indexer_head_dim"]), idx_ratio=int(c["indexer_compress_ratio"]),
             idx_budget=int(c["indexer_budget"]),
-            ple_layers=tuple(i - 1 for i in ple_ids),
+            ple_layers=() if dense else tuple(i - 1 for i in ple_ids),
             ple_embed=int(c.get("ple_embed_dim") or c["hidden_size"]), ple_ngram=int(c["ngram_size"]),
             ple_heads_per_ngram=int(c["heads_per_ngram"]), ple_conv=int(c["ple_conv_kernel_size"]),
             ple_vocab_base=int(c["ngram_vocab_size_base"]), ple_vocab_div=int(c["make_ngram_vocab_size_divisible_by"]),
@@ -209,7 +227,10 @@ class Spec:
             bad.append(f"rotary width {self.rope_dim} of head {self.head_dim}")
         if self.mrope_section and sum(self.mrope_section) != self.rope_dim // 2:
             bad.append("mrope_section does not cover the rotary pairs")
-        if not 0 < self.used <= self.experts:
+        if self.dense:
+            if self.dense_ff <= 0:
+                bad.append("the dense MLP width must be positive")
+        elif not 0 < self.used <= self.experts:
             bad.append("experts used must be in [1, experts]")
         if self.gate_act not in ("silu", "sigmoid"):
             bad.append(f"output gate activation {self.gate_act}")
@@ -258,10 +279,10 @@ class Spec:
         return math.ceil(sum(sizes) / d) * d
 
     # ---- metadata
-    def meta(self, arch: str = "qwen4exp") -> dict:
+    def meta(self, arch: str | None = None) -> dict:
         """The architecture's GGUF metadata keys (the names the Flash-Next pack uses), from the config alone."""
-        a = arch + "."
-        return {
+        a = (arch or self.arch) + "."
+        kv = {
             a + "block_count": self.layers,
             a + "context_length": self.context,
             a + "embedding_length": self.hidden,
@@ -273,10 +294,6 @@ class Spec:
             a + "rope.dimension_count": self.rope_dim,
             a + "rope.freq_base": self.rope_theta,
             a + "rope.dimension_sections": (list(self.mrope_section) + [0, 0, 0, 0])[:4],
-            a + "expert_count": self.experts,
-            a + "expert_used_count": self.used,
-            a + "expert_feed_forward_length": self.moe_ff,
-            a + "expert_shared_feed_forward_length": self.shared_ff,
             a + "ssm.conv_kernel": self.gdn_conv,
             a + "ssm.state_size": self.gdn_k_dim,
             a + "ssm.group_count": self.gdn_k_heads,
@@ -289,13 +306,23 @@ class Spec:
             a + "attention.indexer.key_length": self.idx_dim,
             a + "attention.indexer.top_k": self.idx_budget,
             a + "attention.compress_ratios": [self.idx_ratio if k == QSA else 0 for k in self.kinds],
+        }
+        if self.dense:
+            kv[a + "feed_forward_length"] = self.dense_ff
+            return kv
+        kv.update({
+            a + "expert_count": self.experts,
+            a + "expert_used_count": self.used,
+            a + "expert_feed_forward_length": self.moe_ff,
+            a + "expert_shared_feed_forward_length": self.shared_ff,
             a + "ple.layers": list(self.ple_layers),
             a + "ple.ngram_size": self.ple_ngram,
             a + "ple.heads_per_ngram": self.ple_heads_per_ngram,
             a + "ple.conv_kernel": self.ple_conv,
             a + "ple.eos_token_id": self.eos_token_id,
             a + "embedding_length_per_layer_input": self.ple_head_dim,
-        }
+        })
+        return kv
 
     # ---- tensors: name -> shape, under the names transformers saves (`model.language_model.` omitted)
     def hc_tensors(self, prefix: str, inject: bool = True) -> dict:
@@ -321,6 +348,10 @@ class Spec:
             p = f"mlp.experts.{e}."
             t.update({p + "gate_proj.weight": (F, H), p + "up_proj.weight": (F, H), p + "down_proj.weight": (H, F)})
         return t
+
+    def dense_tensors(self) -> dict:
+        H, F = self.hidden, self.dense_ff
+        return {"mlp.gate_proj.weight": (F, H), "mlp.up_proj.weight": (F, H), "mlp.down_proj.weight": (H, F)}
 
     def mixer_tensors(self, kind: str) -> dict:
         H = self.hidden
@@ -372,7 +403,7 @@ class Spec:
         t.update(self.hc_tensors("attn_hyper_connection."))
         t.update(self.hc_tensors("mlp_hyper_connection."))
         t.update(self.mixer_tensors(self.kinds[layer]))
-        t.update(self.moe_tensors())
+        t.update(self.dense_tensors() if self.dense else self.moe_tensors())
         if layer in self.ple_layers:
             t.update(self.ple_tensors(self.ple_layers.index(layer)))
         return t

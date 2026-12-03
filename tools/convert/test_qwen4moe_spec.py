@@ -101,5 +101,32 @@ class ReferenceTest(unittest.TestCase):
         self.assertEqual(sum(Q.Spec.from_text_config(changed).kinds[i] == Q.QSA for i in range(8)), 2)
 
 
+class DenseTest(unittest.TestCase):
+    """transformers' dense `qwen4`: Qwen4-Exp's layers with a gated MLP, no experts and no PLE; its pack is its own architecture."""
+
+    def test_defaults(self):
+        s = Q.Spec.from_text_config({"model_type": "qwen4_text", "rope_parameters": {"rope_theta": 1e7, "partial_rotary_factor": 0.25}})
+        self.assertEqual((s.dense, s.arch, s.dense_ff, s.idx_heads, s.experts, s.ple_layers), (True, "qwen4", 12288, 16, 0, ()))
+        self.assertEqual(s.tensors()["model.language_model.layers.0.mlp.gate_proj.weight"], (12288, 2048))
+        self.assertEqual(s.tensors()["model.language_model.layers.0.mlp.down_proj.weight"], (2048, 12288))
+
+    def test_tensors_match_the_reference_checkpoint(self):
+        f = FIXTURE["dense"]
+        s = Q.Spec.from_text_config(f["config"])
+        self.assertEqual({k: list(v) for k, v in s.tensors().items()}, f["tensors"])
+
+    def test_metadata_has_no_expert_or_ple_keys(self):
+        s = Q.Spec.from_text_config(FIXTURE["dense"]["config"])
+        m = s.meta()
+        self.assertTrue(all(k.startswith("qwen4.") for k in m))
+        self.assertEqual(m["qwen4.feed_forward_length"], 384)
+        self.assertFalse([k for k in m if "expert" in k or ".ple." in k or "per_layer" in k])
+
+    def test_the_routed_spec_is_unchanged(self):
+        s = Q.Spec.from_text_config(FIXTURE["base"]["config"])
+        self.assertEqual((s.dense, s.arch), (False, "qwen4exp"))
+        self.assertIn("qwen4exp.expert_count", s.meta())
+
+
 if __name__ == "__main__":
     unittest.main()

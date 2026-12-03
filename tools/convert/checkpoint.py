@@ -379,6 +379,9 @@ LAYER = {
     "linear_attn.norm.weight": ("ssm_norm.weight", "F32", "id"),
     "linear_attn.out_proj.weight": ("ssm_out.weight", "MAT", "vcols"),
     "mlp.gate.weight": ("ffn_gate_inp.weight", "BF16", "id"),
+    "mlp.gate_proj.weight": ("ffn_gate.weight", "MAT", "id"),         # the dense architecture's MLP (no experts)
+    "mlp.up_proj.weight": ("ffn_up.weight", "MAT", "id"),
+    "mlp.down_proj.weight": ("ffn_down.weight", "MAT", "id"),
     "mlp.shared_expert.down_proj.weight": ("ffn_down_shexp.weight", "MAT", "id"),
     "mlp.shared_expert.gate_proj.weight": ("ffn_gate_shexp.weight", "MAT", "id"),
     "mlp.shared_expert.up_proj.weight": ("ffn_up_shexp.weight", "MAT", "id"),
@@ -554,12 +557,16 @@ class CheckpointDense:
             if m and int(m.group(1)) >= n_layers:
                 raise S.ConvertError(f"{self.tensors[name].src}: the config has {n_layers} layers")
         need = [rule[0] for rule in GLOBAL.values()]
+        dense = tc.get("model_type") in Q.DENSE_TYPES
         ple_layers = {int(m.group(1)) for name in self.tensors for m in [re.match(r"blk\.(\d+)\.ple_", name)] if m}
         for l in range(n_layers):
             if kinds[l] != "linear_attention" and kinds[l] not in Q.QSA_NAMES:
                 raise S.ConvertError(f"config.json: layer {l} is {kinds[l]}")
             for key, rule in LAYER.items():
                 part = key.split(".")[0]
+                routed = key.startswith(("mlp.gate.", "mlp.shared_expert"))   # the routed MLP's tensors; the dense MLP's are the others
+                if part == "mlp" and routed == dense:
+                    continue
                 if part == "linear_attn" and kinds[l] != "linear_attention" \
                         or part == "self_attn" and kinds[l] == "linear_attention" \
                         or part == "ple" and l not in ple_layers:
@@ -774,10 +781,11 @@ def inference_kv(ck: Checkpoint) -> dict:
     """The GGUF metadata keys whose values steer inference (the shape of the model, its routing and RoPE, the token ids
     of the config), from config.json: what model_kv stores and what a pack made from another source is compared to."""
     c, tc = ck.config, ck.text
-    A = "qwen4exp."
+    dense = tc.get("model_type") in Q.DENSE_TYPES
+    A = "qwen4." if dense else "qwen4exp."
     rope = tc.get("rope_parameters", {})
     head = int(tc["head_dim"])
-    return {
+    kv = {
         A + "block_count": int(tc["num_hidden_layers"]),
         A + "embedding_length": int(tc["hidden_size"]),
         A + "attention.head_count": int(tc["num_attention_heads"]),
@@ -785,14 +793,21 @@ def inference_kv(ck: Checkpoint) -> dict:
         A + "rope.dimension_sections": (list(rope.get("mrope_section", [])) + [0, 0, 0, 0])[:4],
         A + "rope.freq_base": f32(rope.get("rope_theta", tc.get("rope_theta"))),
         A + "attention.layer_norm_rms_epsilon": f32(tc["rms_norm_eps"]),
-        A + "expert_count": int(tc["num_experts"]),
-        A + "expert_used_count": int(tc["num_experts_per_tok"]),
         A + "attention.key_length": head,
         A + "attention.value_length": head,
         A + "rope.dimension_count": int(head * float(rope.get("partial_rotary_factor", tc.get("partial_rotary_factor")))),
+    }
+    if dense:
+        if "image_token_id" in c:
+            kv[A + "image_token_id"] = int(c["image_token_id"])
+        return kv
+    kv.update({
+        A + "expert_count": int(tc["num_experts"]),
+        A + "expert_used_count": int(tc["num_experts_per_tok"]),
         A + "ple.eos_token_id": int(tc["eos_token_id"]),
         A + "ple.image_token_id": int(c["image_token_id"]),
-    }
+    })
+    return kv
 
 
 def model_kv(ck: Checkpoint, file_type: int, name: str | None) -> dict:
@@ -802,17 +817,15 @@ def model_kv(ck: Checkpoint, file_type: int, name: str | None) -> dict:
         spec = Q.Spec.from_text_config(tc)
     except Q.SpecError as e:
         raise S.ConvertError(f"config.json: {e}") from None
-    A = "qwen4exp."
+    A = spec.arch + "."
     d = ck.dir
     gen = json.loads((d / "generation_config.json").read_text(encoding="utf-8")) if (d / "generation_config.json").is_file() else {}
     card = front_matter(d / "README.md")
     kinds = spec.kinds
     ik = inference_kv(ck)
     ple_layers = sorted({int(m.group(1)) for k in ck.t for m in [re.match(r"model\.language_model\.layers\.(\d+)\.ple\.key_proj\.weight$", k)] if m})
-    if len(ple_layers) > 1:
-        raise S.ConvertError(f"the checkpoint has PLE weights in layers {ple_layers}")
-    pe = f"model.language_model.layers.{ple_layers[0]}.ple.ple_embedding." if ple_layers else None
-    kv = {"general.architecture": "qwen4exp", "general.type": "model"}
+    pes = [f"model.language_model.layers.{l}.ple.ple_embedding." for l in ple_layers]   # one n-gram table per PLE layer
+    kv = {"general.architecture": spec.arch, "general.type": "model"}
     if "top_k" in gen:
         kv["general.sampling.top_k"] = int(gen["top_k"])
     if "top_p" in gen:
@@ -849,13 +862,9 @@ def model_kv(ck: Checkpoint, file_type: int, name: str | None) -> dict:
         A + "rope.dimension_sections": ik[A + "rope.dimension_sections"],
         A + "rope.freq_base": ik[A + "rope.freq_base"],
         A + "attention.layer_norm_rms_epsilon": ik[A + "attention.layer_norm_rms_epsilon"],
-        A + "expert_count": ik[A + "expert_count"],
-        A + "expert_used_count": ik[A + "expert_used_count"],
         A + "attention.key_length": ik[A + "attention.key_length"],
         A + "attention.value_length": ik[A + "attention.value_length"],
         "general.file_type": file_type,
-        A + "expert_feed_forward_length": int(tc["moe_intermediate_size"]),
-        A + "expert_shared_feed_forward_length": int(tc["shared_expert_intermediate_size"]),
         A + "ssm.conv_kernel": int(tc["linear_conv_kernel_dim"]),
         A + "ssm.state_size": int(tc["linear_key_head_dim"]),
         A + "ssm.group_count": int(tc["linear_num_key_heads"]),
@@ -870,13 +879,24 @@ def model_kv(ck: Checkpoint, file_type: int, name: str | None) -> dict:
         A + "attention.indexer.key_length": int(tc["indexer_head_dim"]),
         A + "attention.indexer.top_k": int(tc["indexer_budget"]),
         A + "attention.compress_ratios": [spec.idx_ratio if k == Q.QSA else 0 for k in spec.kinds],
-        A + "ple.eos_token_id": ik[A + "ple.eos_token_id"],
-        A + "ple.image_token_id": ik[A + "ple.image_token_id"],
-        A + "expert_weights_norm": spec.norm_topk,
         A + "ssm.output_gate_activation": spec.gate_act,
         A + "rope.mrope_interleaved": spec.mrope_interleaved,
         "general.quantization_version": 2,
     })
+    if spec.dense:
+        kv[A + "feed_forward_length"] = spec.dense_ff
+        if A + "image_token_id" in ik:
+            kv[A + "image_token_id"] = ik[A + "image_token_id"]
+    else:
+        kv.update({
+            A + "expert_count": ik[A + "expert_count"],
+            A + "expert_used_count": ik[A + "expert_used_count"],
+            A + "expert_feed_forward_length": int(tc["moe_intermediate_size"]),
+            A + "expert_shared_feed_forward_length": int(tc["shared_expert_intermediate_size"]),
+            A + "expert_weights_norm": spec.norm_topk,
+            A + "ple.eos_token_id": ik[A + "ple.eos_token_id"],
+            A + "ple.image_token_id": ik[A + "ple.image_token_id"],
+        })
     if ple_layers:     # a model without per-layer embeddings names none of these
         kv.update({
             A + "ple.layers": ple_layers,
@@ -884,18 +904,43 @@ def model_kv(ck: Checkpoint, file_type: int, name: str | None) -> dict:
             A + "ple.heads_per_ngram": int(tc["heads_per_ngram"]),
             A + "ple.conv_kernel": int(tc["ple_conv_kernel_size"]),
             A + "embedding_length_per_layer_input": spec.ple_head_dim,
-            A + "ple.layer_multipliers": [int(v) for v in ck.values(pe + "layer_multipliers")],
-            A + "ple.head_offsets": [int(v) for v in ck.values(pe + "ngram_heads_offsets")],
-            A + "ple.head_vocab_sizes": [int(v) for v in ck.values(pe + "ngram_heads_vocab_sizes")],
         })
+        # the hash constants of each layer's table: the first table's keys carry no index, the k-th (k >= 1) is `ple.<k>.`
+        for k, pe in enumerate(pes):
+            q = A + "ple." + (f"{k}." if k else "")
+            kv[q + "layer_multipliers"] = [int(v) for v in ck.values(pe + "layer_multipliers")]
+            kv[q + "head_offsets"] = [int(v) for v in ck.values(pe + "ngram_heads_offsets")]
+            kv[q + "head_vocab_sizes"] = [int(v) for v in ck.values(pe + "ngram_heads_vocab_sizes")]
     kv.update(tokenizer_kv(ck))
     return kv
 
 
-def ple_table(ck: Checkpoint, dim: int, quant: str = "q8_0"):
-    """The n-gram table's reader: NVFP4 shards with one FP32 weight_scale_2 (PleNvfp4), FP8 shards with one BF16
+class _PleView:
+    """A checkpoint's tensors without the n-gram tables of the PLE layers other than `layer` (the readers below take the one
+    table in view)."""
+
+    def __init__(self, ck: Checkpoint, layer: int):
+        mine = f".layers.{layer}.ple."
+        self.dir, self.shards = ck.dir, ck.shards
+        self.t = {k: v for k, v in ck.t.items() if ".ple.ple_embedding." not in k or mine in k}
+        self._ck = ck
+
+    def need(self, *a, **k):
+        return self._ck.need(*a, **k)
+
+    def values(self, name):
+        return self._ck.values(name)
+
+
+def ple_table(ck: Checkpoint, dim: int, quant: str = "q8_0", layer: int | None = None):
+    """The n-gram table's reader (of PLE layer `layer`, when the checkpoint has several): NVFP4 shards with one FP32 weight_scale_2 (PleNvfp4), FP8 shards with one BF16
     weight_scale (model_sections.PleFp8, given the files that hold them; a release that consolidated its files may
     spread them over several), or BF16 / F32 shards (PleFloat). `dim` is one n-gram head's width (Spec.ple_head_dim)."""
+    if layer is not None:
+        ck = _PleView(ck, layer)
+        if ck.t and any("ngram_embedding.weight_scale" in k and not k.endswith("weight_scale_2") for k in ck.t) \
+                and not any(k.endswith("ngram_embedding.weight_scale_2") for k in ck.t):
+            raise S.ConvertError("several PLE layers with FP8 n-gram tables are not supported")
     if any(k.endswith("ngram_embedding.weight_scale_2") for k in ck.t):
         return PleNvfp4(ck, dim=dim)
     if not any(k.endswith("ngram_embedding.weight_scale") for k in ck.t) \

@@ -718,12 +718,18 @@ def from_checkpoint(a) -> None:
     q6k = not a.dense_q8_0
     try:
         ck = C.Checkpoint(a.checkpoint)
-        experts = C.CheckpointExperts(ck)
+        is_dense = ck.text.get("model_type") in Q4.DENSE_TYPES      # the dense architecture: a gated MLP, no routed experts
+        if is_dense and base is not None:
+            die("a dense qwen4 checkpoint takes no BASE: it has no drafter or vision sections to copy")
+        experts = None if is_dense else C.CheckpointExperts(ck)
         dense_src = C.CheckpointDense(ck, q6k)
         # a pack made with a BASE has Flash-Next's n-gram row width; one made from the checkpoint alone has the config's
-        has_ple = any(".ple.key_proj.weight" in k for k in ck.t)    # a Qwen4-MoE config may have no per-layer embeddings
-        ple = C.ple_table(ck, S.PLE_DIM if base is not None else Q4.Spec.from_text_config(ck.text).ple_head_dim,
-                          quant=a.ple_q) if has_ple else None
+        # a Qwen4-MoE config may have no per-layer embeddings, or several layers with one n-gram table each
+        ple_layers = sorted({int(m.group(1)) for k in ck.t for m in [re.match(r"model\.language_model\.layers\.(\d+)\.ple\.key_proj\.weight$", k)] if m})
+        ple_dim = S.PLE_DIM if base is not None else Q4.Spec.from_text_config(ck.text).ple_head_dim
+        ples = [C.ple_table(ck, ple_dim, quant=a.ple_q, layer=l if len(ple_layers) > 1 else None) for l in ple_layers]
+        if len(ples) > 1 and base is not None:
+            die("a BASE has one n-gram table")
         kv = C.model_kv(ck, 18 if q6k else 7, a.name)
         dense = S.Dense(dense_src, False)
     except (S.ConvertError, Q4.SpecError) as e:
@@ -749,8 +755,9 @@ def from_checkpoint(a) -> None:
                 job.file(f"tokenizer/{p.name}", p)
             job.chunks("dense", dense.chunks())
             job.bytes("dense.index", dense.index_text())
-            job.chunks("experts", experts.chunks(pool))
-            job.bytes("experts.layout", experts.layout_text())
+            if experts is not None:
+                job.chunks("experts", experts.chunks(pool))
+                job.bytes("experts.layout", experts.layout_text())
             t = time.time()
             parts = []
             for n, info in dense_src.tensors.items():
@@ -758,11 +765,12 @@ def from_checkpoint(a) -> None:
                     parts.append(Stream(info.expected_bytes(), dense_src.chunks(n, pool)))
                 else:
                     parts.append(dense_src.bytes(n).tobytes())
-            if ple is not None:
+            for ple in ples:
                 parts.append(Stream(ple.nbytes, ple.chunks(pool)))
             offs = w.add_parts("gguf", parts, TENSOR_ALIGN)
             job._report("gguf", w.entries[-1][2], time.time() - t)
-            names = list(dense_src.tensors) + (["per_layer_token_embd.weight"] if ple is not None else [])
+            ple_names = ["per_layer_token_embd.weight"] + [f"per_layer_token_embd.{k}.weight" for k in range(1, len(ples))]
+            names = list(dense_src.tensors) + ple_names[:len(ples)]
             tensor_offsets = dict(zip(names, offs))
             tuned_sha = None
             for name in (base.names() if base is not None else ()):
@@ -788,10 +796,10 @@ def from_checkpoint(a) -> None:
                     die(f"section {name}: the copy's SHA-256 differs from {src}'s")
             tens = {n: {"type": t.type_name, "type_id": t.type_id, "shape": [int(d) for d in t.ne],
                         "bytes": t.expected_bytes(), "offset": tensor_offsets[n]} for n, t in dense_src.tensors.items()}
-            if ple is not None:
-                tens["per_layer_token_embd.weight"] = {"type": ple.type_name, "type_id": ple.type_id, "shape": [ple.dim, ple.rows],
-                                                      "bytes": ple.nbytes, "offset": tensor_offsets["per_layer_token_embd.weight"]}
-            ck_files = sorted(set(ck.shards) | set(ple.paths if ple is not None else ()))
+            for pn, ple in zip(ple_names, ples):
+                tens[pn] = {"type": ple.type_name, "type_id": ple.type_id, "shape": [ple.dim, ple.rows],
+                            "bytes": ple.nbytes, "offset": tensor_offsets[pn]}
+            ck_files = sorted(set(ck.shards) | {p for ple in ples for p in ple.paths})
             meta = {
                 "format": "basalt", "version": 2, "name": a.name or base_meta.get("name") or ck.dir.name,
                 "converter": {"tool": "tools/convert/convert.py"},
@@ -800,7 +808,7 @@ def from_checkpoint(a) -> None:
                 "gguf_kv": kv,
                 "tensors": tens,
                 "conversions": {"compat_bf16": False,
-                                "tensors": [{"name": "per_layer_token_embd.weight", **ple.conversion}] if ple is not None else []},
+                                "tensors": [{"name": pn, **ple.conversion} for pn, ple in zip(ple_names, ples)]},
                 "license": model_license(kv),
             }
             for k in ("mtp", "vision"):
@@ -811,10 +819,12 @@ def from_checkpoint(a) -> None:
             srcs = list(dense_src.sources.values())
             meta["checkpoint"] = {
                 "dir": Path(a.checkpoint).name, "config_sha256": hashlib.sha256((ck.dir / "config.json").read_bytes()).hexdigest(),
-                "experts": {"format": "nvfp4", "source": "weight (E2M1 pairs), weight_scale (UE4M3 per 16"
+                "experts": None if experts is None else {
+                            "format": "nvfp4", "source": "weight (E2M1 pairs), weight_scale (UE4M3 per 16"
                             + (", stored as CSF stream pairs and decoded bit for bit" if experts.csf else "")
                             + "), weight_scale_2 (FP32); input_scale unused",
-                            "repack": "codes and scales unchanged, nibbles moved into 64-value blocks",
+                            "repack": "codes and scales unchanged, nibbles moved into 64-value blocks"
+                            if not experts.quantized else "quantized from BF16: matrix scale amax / (6 * 448), UE4M3 per 16, nearest E2M1",
                             "tail": "fp32 {s_gate, s_up, s_down, 0} per expert"},
                 "dense": {"projections": "Q6_K where rows are whole 256-value blocks, else Q8_0" if q6k else "Q8_0",
                           **DENSE_METHODS, "from": {f: srcs.count(f) for f in sorted(set(srcs))},

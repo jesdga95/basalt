@@ -17,7 +17,13 @@ matrices, BF16 dense tensors, the n-gram table as NVFP4, FP8, BF16 or F32 shards
 and its metadata carries the config's widths, the router's top-k normalization, the GDN output gate activation and the rope layout.
 A BF16 release (per-expert matrices, or transformers' fused `gate_up_proj` and `down_proj`) has its experts quantized to NVFP4 by the
 converter, with Model Optimizer's rule. A config with no per-layer embeddings (`ple_layer_ids` empty, the transformers default) converts
-to a pack without the n-gram table.
+to a pack without the n-gram table; a config with several PLE layers gets one table per layer (`per_layer_token_embd.weight`,
+`per_layer_token_embd.1.weight`, ...), with the hash constants of the k-th table under `qwen4exp.ple.<k>.`. The engine feeds one PLE layer
+and refuses a pack with more.
+
+The converter also reads transformers' dense `qwen4` (the same layers with a gated MLP, no experts and no PLE) into a pack of
+architecture `qwen4` (`ffn_gate`, `ffn_up`, `ffn_down` in each layer, `qwen4.feed_forward_length`). The engine has no `qwen4`
+adapter yet, so such a pack is not loadable.
 
 ## What the engine takes
 
