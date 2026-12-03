@@ -1288,6 +1288,7 @@ int run_length(const Group& g, int i0, int64_t row_cap) {
 
 void run_experts(const Group& g, int i0, int n, void* stream) {
     const int kN = g.n_embd, kFF = g.ff;
+    if (kN <= 0 || kFF <= 0) { basalt::log::error("basalt", "prefill fp4: the group names no expert widths"); std::exit(1); }
     const int32_t* bh = g.bounds_host + i0;
     const int64_t r0 = bh[0], nr = bh[n] - r0;
     int64_t maxr = 0;
@@ -1328,6 +1329,7 @@ void run_batch(const Batch& b, void* stream) {
         std::exit(1);
     }
     const int kN = b.n_embd, kFF = b.ff;
+    if (kN <= 0 || kFF <= 0) { basalt::log::error("basalt", "prefill fp4: the batch names no expert widths"); std::exit(1); }
     const cudaStream_t s = (cudaStream_t) stream;
     const int64_t blocks = max_blocks(b.total_rows, b.n);
 
