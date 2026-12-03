@@ -43,6 +43,9 @@ struct ModelGeometry {
     int64_t head_dim = 256;
     int64_t idx_q_heads = 4;
     int64_t idx_key_dim = 128;
+    int64_t idx_top_k = 2048;      ///< the indexer's budget in cells (a whole number of blocks)
+    int64_t idx_block = 4;         ///< cells pooled into one indexer key
+    int64_t n_rot = 64;            ///< rotated dims of an attention head (and of the indexer head)
 
     // gated residual, on every layer
     int64_t hc = 4;

@@ -1,6 +1,7 @@
 #include "basalt/core/load_progress.hpp"
 #include "basalt/model/rope_flags.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "models/qwen4exp/meta.hpp"
 #include "context.hpp"
 
 namespace basalt::models::qwen4exp::generate {
@@ -13,7 +14,7 @@ int model(Context& context) {
     auto& err = *context.err;
 
     basalt::core::LoadProgress::planning();
-    basalt::core::ModelGeometry g;   // canonical defaults; the model file overrides the MoE shape below
+    basalt::core::ModelGeometry g;   // the model file's metadata sets it below
     int64_t K = 10;
     // THE ROPE CONFIG RESOLVES HERE, BEFORE ANY WEIGHT MOVES - the CLI and the model file have both spoken,
     // and `session_init` below builds the rope table from it and captures the kernels reading its constants
@@ -26,7 +27,11 @@ int model(Context& context) {
             // everything else in the geometry is unchanged
             try {
                 basalt::GgufFile model_gguf(o.native_shards.front());   // the metadata shard
-                if (const basalt::MetaValue* v = model_gguf.get("qwen4exp.expert_count")) g.n_expert = (int64_t) v->u;
+                const std::string refused = geometry_from_meta(model_gguf, g);
+                if (!refused.empty()) {
+                    basalt::log::error("basalt generate", "%s: %s", o.model.c_str(), refused.c_str());
+                    return 1;
+                }
                 if (const basalt::MetaValue* v = model_gguf.get("qwen4exp.expert_used_count")) K = (int64_t) v->u;
                 keys = basalt::model::rope_keys(model_gguf, "qwen4exp");
             } catch (const std::exception& e) {
