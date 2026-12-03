@@ -90,6 +90,9 @@ Read run(const model::ModelAdapter& a, const std::string& pack, bool stage, bool
     if (stage) req.gpus = two_cards(basalt::program::GpuMode::Peer, same_dev);
     model::Started started;
     if (const model::Result e = a.start(req, started); !e.ok()) die("start", e.message);
+    // the start dealt the second card layers to read: without this the two arms could both be one card's read and agree
+    if (stage && started.model->gpu_report(1).find("prompt layers") == std::string::npos)
+        die("start", "the second card was dealt no prompt layers (\"" + started.model->gpu_report(1) + "\")");
     std::unique_ptr<model::ModelSession>& s = started.sessions.front();
     if (const model::Result e = s->prepare(); !e.ok()) die("session", e.message);
     std::vector<int32_t> prompt((size_t) n);

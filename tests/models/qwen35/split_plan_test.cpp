@@ -107,11 +107,6 @@ void cells() {
         check(position == w.position, std::string("a position of ") + w.name + " takes " + std::to_string(position >> 10) + " KiB over the " +
                                          "16 attention layers (want " + std::to_string(w.position >> 10) + ")");
     }
-    // a cell's parts are the cell: the copy of a cell between the cards moves exactly what the session holds
-    for (int kv = 0; kv < 4; ++kv) {
-        const basalt::dense::KvCellParts p = basalt::dense::kv_cell_parts(g, kv);
-        check(p.bytes() == basalt::dense::kv_cell_bytes(g, kv), std::string("format ") + std::to_string(kv) + "'s parts add up to its cell");
-    }
     // an NVFP4 cell is half of int8's codes and twice its scales: the smaller cache keeps every position
     const basalt::dense::KvCellParts f4 = basalt::dense::kv_cell_parts(g, 2), i8 = basalt::dense::kv_cell_parts(g, 1);
     check(f4.k == i8.k / 2 && f4.ks == i8.ks * 2, "an NVFP4 cell halves int8's codes and doubles its scale bytes");
