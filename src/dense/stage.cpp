@@ -185,6 +185,8 @@ struct Region {
 std::vector<Region> cell_regions(const Model& m, const SessionState& main, const SessionState& stage, int ai0, int64_t c0, int64_t n) {
     std::vector<Region> r;
     const KvCellParts parts = kv_cell_parts(m.g, m.o.kv_format());
+    // `cs`: a pooled session lays a position's caches side by side at one stride, so a buffer's pitch is that stride, not
+    // its own width; a packed cache (cs 0) has the width as its pitch.  Not a per-buffer stride: the pool's is one number.
     const auto add = [&](const void* a, const void* b, uint64_t width, size_t cs) {
         if (width == 0) return;
         const size_t pitch = cs > 0 ? cs : (size_t) width;
