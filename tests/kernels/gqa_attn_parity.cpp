@@ -22,7 +22,11 @@
 
 namespace {
 
-constexpr int NH = 24, NKV = 4, HD = 256, ROT = 64;
+// The geometry is runtime, so the test can be pointed at another model's shape: argv[1] = query heads,
+// argv[2] = KV heads.  The 122B's group of 16 (32 query heads over 2 KV heads) is the widest this
+// kernel allows, and only this model needs it.
+int NH = 24, NKV = 4;
+constexpr int HD = 256, ROT = 64;
 constexpr double kPi = 3.14159265358979323846;
 
 void ck(cudaError_t e, const char* what) {
@@ -177,6 +181,8 @@ float f32_from_bf16(uint16_t h) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc > 1) NH = std::atoi(argv[1]);
+    if (argc > 2) NKV = std::atoi(argv[2]);
     int n_dev = 0;
     if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev == 0) {
         std::printf("no GPU\n");
@@ -1019,7 +1025,12 @@ int main(int argc, char** argv) {
         bool frozen_ok = true;
         for (int i = 0; i < 4; ++i) frozen_ok = frozen_ok && hash[i] == frozen[i];
         std::printf("decode kernel bits against the frozen hashes: %s\n", frozen_ok ? "identical" : "DIFFERENT");
-        if (!frozen_ok) ++fails;
+        // The frozen hashes belong to the test's own geometry (24 query heads over 4 KV heads), so another
+        // geometry cannot match them; only the numbers above say whether the kernel is right.
+        if (NH != 24 || NKV != 4)
+            std::printf("the frozen hashes are the 24/4 geometry's; this run's numbers stand alone\n");
+        else if (!frozen_ok)
+            ++fails;
     }
     std::printf("%s\n", fails ? "FAIL" : "PASS");
     return fails ? 1 : 0;
