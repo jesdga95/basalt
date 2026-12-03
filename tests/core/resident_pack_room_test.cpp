@@ -25,7 +25,7 @@ const uint64_t kRoom = gib(41.8), kSpares = gib(0.45), kPlace = mib(2.3);
 uint64_t beside(uint64_t packed) { return kRoom - packed; }
 }
 
-int main() {
+int run_resident_pack_room_test() {
     // A budget with the places' size beside it keeps every expert it was given: the places come out of the RAM room,
     // never out of the budget, so the copy does not lose an expert the user asked for.
     check(ram_tier_pack_bytes(gib(39), kRoom, kSpares, kPlace) == gib(39), "a budget below the places keeps its experts whole");
