@@ -806,7 +806,7 @@ public:
     // a lookup proposal takes the window when its first token is the drafter's (or the drafter has none) and the policy
     // expects more tokens per ms from it
     void lookup_window(int& T, bool& from_sfx, int& sfx_match) {
-        if (!rt_.sfx || first_window || ppl != nullptr) return;
+        if (!rt_.sfx || first_window || (ppl != nullptr && req_ppl_force == 0)) return;
         const int most = (int) std::min<int64_t>(max_window(), most_rows());
         if (most < 2) return;
         const int k = rt_.sfx->propose(most - 1, sbuf_.data());
