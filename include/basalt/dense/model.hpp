@@ -216,6 +216,8 @@ struct KvCellParts {
     uint64_t k = 0, v = 0, ks = 0, vs = 0;   ///< K's codes, V's, then K's and V's scales (0 in a format without them)
     uint64_t bytes() const { return k + v + ks + vs; }
 };
+// K8V5's blocks are rounded per head (its kernel packs one head's row), the codes and scales over the cell's values; at the
+// packs' 256-wide heads the two count the same bytes.
 inline KvCellParts kv_cell_parts(const Geometry& g, int kv) {
     const uint64_t hd = (uint64_t) g.head_dim, heads = (uint64_t) g.n_kv, values = heads * hd;
     if (kv == 3) return {heads * kernels::kv8_key_bytes(hd), heads * kernels::kv8_value_bytes(hd), 0, 0};
