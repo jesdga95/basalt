@@ -440,7 +440,7 @@ bool parity_seg(cudaStream_t s) {
             std::vector<SegRow> rows(R);
             for (int k = 0; k < nseg; ++k)
                 for (int j = 0; j < T[k]; ++j)
-                    rows[row0[k] + j] = SegRow{sbase[k], row0[k], j, T[k], keep[k], k, 100 + j};
+                    rows[row0[k] + j] = SegRow{sbase[k], row0[k], j, T[k], keep[k], k, 100 + j, nullptr};
             SegRow* d_rows = upload(rows);
             auto fbuf = [&](size_t n) { float* p; CK(cudaMalloc(&p, n * 4 + 64)); CK(cudaMemset(p, 0xff, n * 4)); return p; };
             // the current kernels, one call per segment
@@ -742,8 +742,8 @@ bool parity_wide(cudaStream_t s, bool timing) {
     {
         float* s2 = upload(st0);
         std::vector<SegRow> rows(W + 5);
-        for (int j = 0; j < W; ++j) rows[j] = SegRow{L.state, 0, j, W, W, 0, 100 + j};
-        for (int j = 0; j < 5; ++j) rows[W + j] = SegRow{s2, W, j, 5, 5, 1, 100 + j};
+        for (int j = 0; j < W; ++j) rows[j] = SegRow{L.state, 0, j, W, W, 0, 100 + j, nullptr};
+        for (int j = 0; j < 5; ++j) rows[W + j] = SegRow{s2, W, j, 5, 5, 1, 100 + j, nullptr};
         SegRow* d_rows = upload(rows);
         float *hs = fbuf((size_t) (W + 5) * C), *gs = fbuf((size_t) (W + 5) * HV), *bs = fbuf((size_t) (W + 5) * HV),
               *ys = fbuf((size_t) (W + 5) * ZV), *qkv2 = nullptr, *z2 = nullptr, *x2 = nullptr;
@@ -932,7 +932,7 @@ void bench_seg(cudaStream_t s) {
         float *d_qkv = upload(randn((size_t) R * C, 1.f, rng)), *d_z = upload(randn((size_t) R * ZV, 1.f, rng)),
               *d_x = upload(randn((size_t) R * N, 1.f, rng));
         std::vector<SegRow> rows(R);
-        for (int k = 0; k < R; ++k) rows[k] = SegRow{st + (size_t) k * NL * SF, k, 0, 1, 1, k, 100};
+        for (int k = 0; k < R; ++k) rows[k] = SegRow{st + (size_t) k * NL * SF, k, 0, 1, 1, k, 100, nullptr};
         SegRow* d_rows = upload(rows);
         float *h, *g, *b, *y;
         void* yq;
