@@ -40,6 +40,9 @@ void free_aligned(void* p);
 /// the hint is withheld when the kernel's huge-page defrag policy would put a fault that finds no free huge page
 /// on synchronous reclaim and compaction; `defer` and `never` never stall, so the hint goes through.
 void advise_hugepages(void* p, uint64_t bytes);
+/// The opposite hint: base pages for [p, p + bytes) whatever the system default (MADV_NOHUGEPAGE on Linux; no-op on
+/// Windows).
+void advise_no_hugepages(void* p, uint64_t bytes);
 
 /// The transparent-hugepage defrag mode named in `line`, one line of /sys/kernel/mm/transparent_hugepage/defrag
 /// ("always defer defer+madvise [madvise] never"): the bracketed token is the mode in effect. Empty when the line
@@ -118,11 +121,14 @@ bool cgroup_available_bytes(uint64_t limit, const CgroupMemoryStat& stat, uint64
 /// `cgroup_limit`: that tightest limit itself (v2 memory.max of the group and its ancestors, or v1
 /// memory.limit_in_bytes), ~0 when there is none - what a container can never exceed.  `pinnable`: the part of
 /// `available` that page-locked memory may take: the CMA pageblocks (the larger of CmaTotal and CmaFree) are left out,
-/// since a long-term pin moves its pages out of them and never into them.
+/// since a long-term pin moves its pages out of them and never into them.  `free`, `cma_free` and `cma_total`: the
+/// host's free pages (MemFree), the free pages in its CMA pageblocks (CmaFree) and their size (CmaTotal), 0 where the
+/// OS gives none of them; they are read even when a cgroup file is malformed.
 struct HostMemory {
     uint64_t available = 0;
     uint64_t cgroup_limit = ~uint64_t{0};
     uint64_t pinnable = 0;
+    uint64_t free = 0, cma_free = 0, cma_total = 0;
 };
 
 /// This reads `meminfo`, `self_cgroup` and the cgroup tree under `cgroup_root` (the parameters are for tests; an
