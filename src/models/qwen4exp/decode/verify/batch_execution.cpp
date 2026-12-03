@@ -33,6 +33,7 @@ constexpr uint64_t kBatchGraphBytes = 28ull << 20;
 bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32_t* tokens, const int64_t* pos0,
                            std::string& err) {
     using namespace basalt::kernels;
+    if (!commit_flush(err)) return false;
     int R = 0;
     for (int s = 0; s < S; ++s) R += lens != nullptr ? lens[s] : 1;
     if (S < 1 || S > max_t_ || R < S || R > max_t_) {
@@ -255,6 +256,7 @@ bool Verifier::commit_slots(const int* n_keep, std::string& err) {
 }
 
 bool Verifier::commit_slots_begin(const int* n_keep, std::string& err) {
+    if (!commit_flush(err)) return false;
     const OnDevice on_device(device_);
     if (!last_batch_ || last_t_ < 1) { err = "verify: commit_slots without a batch window"; return false; }
     commit_t0_ = Clock::now();

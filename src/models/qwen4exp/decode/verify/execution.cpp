@@ -100,6 +100,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
 // The window's staging and launch, and the flags that need no host service.
 bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string& err, cudaEvent_t after) {
     using namespace basalt::kernels;
+    if (!commit_flush(err)) return false;
     const OnDevice on_device(device_);
     last_batch_ = false;
     if (T < 1 || T > solo_max_t()) { err = "verify: window size out of range"; return false; }
