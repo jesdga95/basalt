@@ -17,7 +17,8 @@
 
 namespace basalt::kernels {
 
-constexpr int kDecMaxT = 16;   // rows a GDN window kernel takes (a dense decode window's)
+constexpr int kDecMaxT = 16;   // rows supported by the general and segmented GDN window kernels
+constexpr int kDecBatchRows = 256;   // rows a batched GDN call (gates, segmented recurrence) takes in all
 
 /// The activation on z in the closing gated RMS norm: y = rms_norm(o) * gamma * act(z).
 enum class GdnGate : int32_t { Sigmoid = 0, Silu = 1 };
@@ -52,9 +53,13 @@ struct DecRecArgs {
     // state_out (dec_gdn_rec, nk = 0): the state and conv history after all T rows, laid out as `state` (which is not
     // written) - the commit of all T rows, bitwise, without its pass
     float* state_out = nullptr;
+    // a segmented batch call (dec_gdn_rec_seg_split): a segment of one row writes the state after it back into its
+    // state (its conv history is left to a conv-only commit) - the commit of that row, bitwise, without its pass
+    bool single_in_place = false;
     unsigned long long* stamps = nullptr;   // bench: 10 per-phase timestamps per block
     bool early_trigger = true;   // let the next kernel launch once the constants are loaded
     GdnGate gate_act = GdnGate::Sigmoid;
+    const int32_t* tree_parent = nullptr;   // optional [n_tok] parent index per node (-1 for root) for tree verify
 };
 /// The block widths dec_gdn_rec is built for.
 bool dec_gdn_rec_supported(int n_embd);
@@ -73,8 +78,9 @@ struct SegRow {
     int32_t n_keep;    // rows of the segment to commit
     int32_t slot;      // the sequence's slot
     int32_t pos;       // this row's position
+    const int32_t* tree_parent;   // optional [n] parent index per node (-1 for root) for batched tree verify
 };
-static_assert(sizeof(SegRow) == 32, "SegRow is copied as eight words");
+static_assert(sizeof(SegRow) == 40, "SegRow size");
 
 /// Where a segment's rows go in its own sequence (its row 0; rows follow at the same strides as a.h, a.gate, a.beta):
 /// its raw qkv channels (the commit's), conv outputs, gates and betas.
@@ -118,6 +124,7 @@ struct GdnCommitLayers {
     size_t state_stride = 0, h_stride = 0, gb_stride = 0;
     int C = 0, h_k = 0, h_v = 0, n_layers = 0;
     const int32_t* n_keep = nullptr;
+    int conv_only = 0;   // the conv history alone (the state was written in place by its window)
 };
 /// From `blocks` persistent blocks (grid-stride); each loads its next item while the current one runs.
 void gdn_commit_layers(const GdnCommitLayers& a, void* stream, int blocks = 32, int max_n = 8);

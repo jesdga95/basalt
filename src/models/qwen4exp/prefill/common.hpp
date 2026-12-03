@@ -48,7 +48,10 @@ inline int ring_slots(size_t T) {
     const bool deep = (int64_t) T >= kDeepRingTokens && !fused_ring();
     return std::min(g_ring_depth, deep ? kPrefillRingDeep : kPrefillRing);
 }
-constexpr int DQ = 2;              // dequantized-expert ring (FP16 gate/up + down)
+// Dequantized-expert ring (FP16 gate/up + down). Two batches deep: the dequantizer makes the next batch on its own
+// stream while the GEMMs of the one before still read theirs, so a slot is never written while it is being read.
+constexpr int DQ = 8;
+constexpr int DQB = DQ / 2;        // experts one dequantizer launch covers (one half of the ring)
 inline double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
 
 void up_mix(Gemm& gm, const uint16_t* w_up, const uint16_t* lo16, float* gated, const float* R, const float* rs,

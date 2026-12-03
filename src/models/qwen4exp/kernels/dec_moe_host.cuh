@@ -285,6 +285,12 @@ bool dec_moe_formats_ok(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, i
     return pair && gu && d && n_ff == 640 && n_embd % 256 == 0 && !iq_old_kernels() && !native_grouped_v1();
 }
 
+bool dec_moe_layer_ok(const cpu::NativeFmt& f, bool has_peer) {
+    if (dec_moe_formats_ok(f.gu_type, f.d_type, f.n_embd, f.n_ff, f.up_type)) return true;
+    // float-row layers: qfn_run's start check (exl3_expert_supported) has already required the grouped kernels to cover them
+    return !has_peer && f.gu_act == cpu::kNativeActF32 && f.up_type == f.gu_type && f.n_embd % kDmThreads == 0;
+}
+
 static const void* dm_peer_fn(bool q2, bool mix = false) {
     if (mix) return q2 ? dm_peer_fn_q1_m1() : dm_peer_fn_q0_m1();
     return q2 ? dm_peer_fn_q1_m0() : dm_peer_fn_q0_m0();

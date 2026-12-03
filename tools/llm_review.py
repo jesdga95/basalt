@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """A small OpenAI-compatible chat completions client (stdlib only) and the community-row review built on it.
 
-Configuration comes from the environment: LLM_API_KEY, LLM_BASE_URL (the API root, e.g. https://host/v1) and LLM_DEFAULT_MODEL.
+Configuration comes from the environment: LLM_API_KEY, LLM_BASE_URL (the API root, e.g. https://host/v1) and CODE_REVIEW_MODEL.
 The community review can only choose a label: every failure of the call or of its answer is "needs_human".
 """
 import json
@@ -11,7 +11,7 @@ import urllib.error
 import urllib.request
 
 TIMEOUT_S = 180
-MAX_OUTPUT_TOKENS = 4000   # reasoning models spend most of it thinking before the answer
+MAX_OUTPUT_TOKENS = 4000   # the community review's cap; its short answer needs no reasoning (effort none)
 VERDICTS = ("auto_merge", "needs_human", "reject")
 MAX_REASON = 500
 MAX_REPLY_BYTES = 1 << 20
@@ -21,10 +21,11 @@ class LLMError(Exception):
     pass
 
 
-def config_from_env(env=None):
+def config_from_env(env=None, model_var="CODE_REVIEW_MODEL"):
     env = os.environ if env is None else env
-    cfg = {k: (env.get(v) or "").strip() for k, v in (("key", "LLM_API_KEY"), ("base", "LLM_BASE_URL"), ("model", "LLM_DEFAULT_MODEL"))}
-    missing = [v for k, v in (("key", "LLM_API_KEY"), ("base", "LLM_BASE_URL"), ("model", "LLM_DEFAULT_MODEL")) if not cfg[k]]
+    names = (("key", "LLM_API_KEY"), ("base", "LLM_BASE_URL"), ("model", model_var))
+    cfg = {k: (env.get(v) or "").strip() for k, v in names}
+    missing = [v for k, v in names if not cfg[k]]
     if missing:
         raise LLMError("missing " + ", ".join(missing))
     if not cfg["base"].startswith("https://") and not cfg["base"].startswith("http://127.0.0.1") and not cfg["base"].startswith("http://localhost"):
@@ -44,7 +45,7 @@ def _error_message(e, key):
     return " ".join(msg.split())[:300]
 
 
-def chat(cfg, messages, max_tokens=MAX_OUTPUT_TOKENS, timeout=TIMEOUT_S, effort="low"):
+def chat(cfg, messages, max_tokens=MAX_OUTPUT_TOKENS, timeout=TIMEOUT_S, effort="none"):
     """One chat completion at temperature 0; returns the reply text. Raises LLMError on anything unexpected.
     Newer OpenAI models take max_completion_tokens and only their default temperature; a 400 naming either
     parameter retries once with that parameter adapted, so any OpenAI-compatible provider works."""
@@ -165,7 +166,7 @@ def decide(gate, review_fn):
 
 
 def main(argv):
-    """llm_review.py [--no-model] GATE.json OUT.json: the outcome for a gate result (reads the LLM_* environment).
+    """llm_review.py [--no-model] GATE.json OUT.json: the outcome for a gate result (reads the LLM_* and CODE_REVIEW_MODEL environment).
     --no-model refuses any model call: the workflow uses it, without secrets, when the gate did not pass."""
     no_model = "--no-model" in argv
     argv = [a for a in argv if a != "--no-model"]
@@ -177,7 +178,7 @@ def main(argv):
     out = decide(gate, no_call if no_model else (lambda rows, notes: community_review(rows, notes)))
     out["reason"] = plain(out["reason"], 300)
     if out["reviewed"]:
-        model = os.environ.get("LLM_DEFAULT_MODEL", "").strip()
+        model = os.environ.get("CODE_REVIEW_MODEL", "").strip()
         if model:
             out["model"] = model
     with open(argv[2], "w", encoding="utf-8") as f:

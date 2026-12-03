@@ -4,8 +4,8 @@
                                     [--out FILE.json] [-- ENGINE ARGS...]
 
 The serve-level batch check of any model (docs/architecture/batching.md). First each prompt (the bench fixtures conv, struct,
-prose) runs in an engine of one slot (`--serve --batch 1`, the same code as `--parallel 1`): the reference. Then for each
-slot count N the engine runs as `--serve --batch N`: each of N prompts (the fixtures in turn) runs alone in slot 0, then
+prose) runs in an engine of one slot: the reference. Then for each slot count N the engine runs N slots (`--batch N`, or
+`--max-running N` for a model whose slots come from its KV pool): each of N prompts (the fixtures in turn) runs alone in slot 0, then
 all N run together, one per slot, at temperature 0. Every slot's tokens, alone and together, must equal the reference.
 
 Prints per slot count the aggregate tokens per second of the together run (every slot's tokens over the wall time from the
@@ -105,6 +105,14 @@ def run_slots(eng: Engine, jobs: list[tuple[int, str]], max_new: int) -> tuple[d
     return toks, time.monotonic() - t0
 
 
+def slot_flag(engine: str, model: str) -> str:
+    """The engine flag that sets the slots: `--max-running` for a model whose slots come from its KV pool (it refuses
+    `--batch`), else `--batch`."""
+    run = subprocess.run([engine, "--model", model, "--batch", "2", "--gpu-plan"], capture_output=True, text=True,
+                         encoding="utf-8", errors="replace", timeout=120)
+    return "--max-running" if "takes no slot count" in run.stderr else "--batch"
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("engine")
@@ -125,12 +133,13 @@ def main() -> int:
     def prompt_ids(name: str) -> str:
         ids = fixture_ids(fixtures, name)
         return ",".join(ids.split(",")[:a.prompt_tokens]) if a.prompt_tokens > 0 else ids
+    flag = slot_flag(a.engine, a.model)
     report: dict = {"slots": {}}
     differs = False
     # the reference: each prompt in an engine of one slot
     log = Path(a.log_dir) / "batch_identity.ref.log"
     try:
-        eng = Engine([a.engine, "--model", a.model, "--serve", "--batch", "1", "--prompt-cache", "0"] + extra, log)
+        eng = Engine([a.engine, "--model", a.model, "--serve", flag, "1", "--prompt-cache", "0"] + extra, log)
         ref = {name: run_slots(eng, [(0, prompt_ids(name))], a.tokens)[0][0] for name in PROMPTS}
         eng.stop()
     except RuntimeError as e:
@@ -140,7 +149,7 @@ def main() -> int:
     for n in [int(s) for s in a.slots.split(",")]:
         ids = [prompt_ids(PROMPTS[j % len(PROMPTS)]) for j in range(n)]
         log = Path(a.log_dir) / f"batch_identity.{n}.log"
-        cmd = [a.engine, "--model", a.model, "--serve", "--batch", str(max(n, 2)), "--prompt-cache", "0"] + extra
+        cmd = [a.engine, "--model", a.model, "--serve", flag, str(max(n, 2)), "--prompt-cache", "0"] + extra
         try:
             eng = Engine(cmd, log)
         except RuntimeError as e:

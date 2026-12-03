@@ -77,7 +77,12 @@ struct CommonOptions {
     /// --serve runs up to this many sequences at once, one token each per batch window (0 = off).  A request
     /// sent as `BGEN <slot> <max_new> ...` reads its prompt and its first token through the usual path, then
     /// continues in slot <slot> of the batch windows (`BT <slot> <id> [<id> ...]` lines, then `BDONE <slot> ...`).
+    /// A model whose slots come from its KV pool (ModelAdapter::pool_slots) sets it itself: --max-running caps it.
     int batch = 0;
+    bool batch_given = false;  ///< --batch on the command line
+    /// --max-running N: the most requests a model whose slots come from its KV pool runs at once (vLLM's max_num_seqs;
+    /// 0: the model's own most, ModelAdapter::pool_slots)
+    int max_running = 0;
     bool resident_budget_given = false;  // --resident-budget-gib on the command line
     bool pool_affinity_given = false;    // --pool-affinity on the command line
     bool pool_workers_given = false;     // --pool-workers on the command line
@@ -117,7 +122,7 @@ struct CommonOptions {
     int diag_tier_ram = -1, diag_tier_vram = -1;   ///< --diag-tier-ram / --diag-tier-vram: fixed expert-tier sizes
     bool diag_serial_prompt = false;       ///< --diag-serial-prompt: an adapter model reads its prompt one decode step at a time
     std::string diag_logits;               ///< --diag-logits FILE: an adapter model writes the logits of each decoded row
-    bool diag_batch_check = false;         ///< --diag-batch-check: the batch conformance check over --batch N sessions (model/batch_check.hpp)
+    bool diag_batch_check = false;         ///< --diag-batch-check: the batch conformance check over --batch (or --max-running) N sessions (model/batch_check.hpp)
     bool diag_gpu_check = false;           ///< --diag-gpu-check: the several-GPUs conformance check over --tokens-file (model/gpu_check.hpp)
     bool diag_gpu_same = false;            ///< --diag-gpu-same: gpu-mode split with both stages on one GPU (split_same), the split's bitwise reference
     std::string diag_gpu_trace;            ///< --diag-gpu-trace FILE: the check writes its logits and picks there

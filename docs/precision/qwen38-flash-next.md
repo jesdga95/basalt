@@ -27,13 +27,14 @@ build. Geometry: 2560 hidden, 4 hyper-connection streams, 48 layers (36 GDN, 12 
 |---|---|---|
 | Routed experts (GGUF packs) | GGUF blocks, byte for byte; mixed types across layers, and within one (UD-IQ1_S: IQ2_S gate, IQ2_XXS up) | q8_1 activations, dp4a or int8 mma, fp32 scales |
 | Routed experts (NVFP4) | NVIDIA's E2M1 codes and UE4M3 scales, 4.5 bits/weight; FP32 tail `{s_gate, s_up, s_down}` | q8_1 activations, exact int32 per 16-value sub-block, fp32 scales; tails applied in fp32 |
+| Routed experts ([EXL3 packs](exl3.md)) | Checkpoint mul1 trellises and fp16 sign-and-scale vectors | fp32 Hadamard transforms per expert and matrix. The GPU uses fp16 hi/lo activations and fp32 MMA sums. The CPU uses int16 activations and int32 block sums. |
 | Dense projections (attention, GDN qkv/z/out, QSA) | Q8_0 (or Q6_K in the NVFP4 pack; Q4_K/Q5_K/Q6_K in others) | q8_1 activations, int8 tensor-core dot, exact int32 per 32 block |
 | Router, GDN alpha/beta, indexer, PLE key/value | BF16 as stored | fp32 activations and sums |
 | Hyper-connections | int8 copy, one fp16 scale per 32 inputs (`hc8`); the hc read takes fp32 activations | fp32 sums; the up product uses fp16 hi/lo mma |
 | Token embedding | GGUF type; one row dequantized to fp32 per token | fp32 |
 | Output head | Q8_0 (NVFP4 pack) or Q6_K (IQ3_S pack) | two-stage in verify, see [head](#two-stage-verify-head) |
 | Drafter | Q8_0 and BF16 dense; Q2_0 experts in VRAM | proposes only; verify decides |
-| KV cache | fp16 (default), int8 (fp16 scale per 64), q4_0, k8v4 | K/V dequantized to fp32; scores and softmax fp32 |
+| KV cache | fp16 (default), int8 (fp16 scale per 64), q4_0, k8v4, k8v5 (experimental) | K/V dequantized to fp32; scores and softmax fp32 |
 | GDN state and conv history | fp32 | fp32 |
 
 `q4_0` fuses K/V post-processing (norm, RoPE, the Hadamard rotation and the Q4_0 pack) and uses the same decode
@@ -128,6 +129,36 @@ means it excludes 0.
 All roundings off at once (BF16 dense, fp32 activations everywhere, fp16 KV, exact math): PPL 3.2866 against 3.2975 default,
 KLD 0.05308 against 0.06213, top-1 92.55% against 91.59%. Removing every rounding lowers KLD by about 0.009 (15%). The Q8_0-dense
 pack alone gives -0.0059 of that. The Q8_0-dense pack is about 7% slower on prose and 3% on struct than the default.
+
+### K8V5 experiment (single RTX 5090, 475 W)
+
+`--kv k8v5` is rotated Q8_0 K plus rotated Q5_1 V (928 bytes per cell). Measured on `Qwen3.8-FN-NVFP4.v2`, 100 wikitext
+chunks of 512 tokens, T 3 verify windows, `--spec 5`, adaptation off, and `--expert-cache 9000` pinned: without a fixed slot
+count the automatic tier sizes itself from free VRAM, placement moves between processes, and rows stop being comparable.
+
+| Format | KLD mean | KLD p99.9 | Top-1 | PPL | KV pool |
+|---|---:|---:|---:|---:|---:|
+| fp16 | 0.06231 | 1.888 | 91.74% | 3.3008 | 2,048 B/cell |
+| int8 | 0.06198 | 1.767 | 91.76% | 3.3050 | 1,056 B/cell |
+| k8v5 | 0.06267 | 1.955 | 91.64% | 3.3068 | 928 B/cell |
+| k8v4 | 0.06775 | 1.813 | 91.33% | 3.3173 | 816 B/cell |
+
+Paired over the 100 chunks, 95% chunk-bootstrap interval:
+
+- k8v5 against int8: dKLD +0.0007 [-0.0009, +0.0021], top-1 -0.12 [-0.37, +0.15] points: lossless.
+- k8v5 against fp16: dKLD +0.0004 [-0.0011, +0.0017], top-1 -0.09 [-0.34, +0.17] points: lossless.
+- k8v5 against k8v4: dKLD -0.0051 [-0.0068, -0.0035], top-1 +0.31 [+0.04, +0.60] points: k8v5 is better.
+
+The allocation deltas match the format exactly: at 4,096 cells the QSA layers take 5,505,024 B more than k8v4's pools and
+6,291,456 B less than int8's, i.e. 112 B and 128 B a cell over 12 layers and 4,096 cells. The p99.9 is 10.7% above int8's
+while the mean is indistinguishable, and the maximum is below int8's (19.86 against 20.06). Verify-window width does not
+change the output: T 1 and T 5 against T 3 are 5,100 of 5,100 rows bitwise equal, and two runs of one format with the
+tiers pinned are row-for-row identical.
+
+Throughput at the same settings (16K prefill, then the decode fixtures): prefill 7,202 tok/s against k8v4's 7,181 and int8's
+7,837; struct decode 457 tok/s against 444 and 484. The 5.6% gap to int8 on struct is the fused verify-window kernel
+(`qsa_dec_attn`, extended for int8 and q4_0 but not for k8v5, which uses the batched decode reader like k8v4); the bytes
+moved are 12% below int8's.
 
 UD-IQ1_S, converted as shipped (layer 18: IQ2_S gate, IQ2_XXS up; each half on its own format's kernels, the same bits as
 a uniform layer's rows): PPL 3.4049, KLD 0.2676, top-1 82.76% (100 chunks, T 3, int8 KV, resident experts).

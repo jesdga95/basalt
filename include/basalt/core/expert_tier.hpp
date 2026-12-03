@@ -29,6 +29,7 @@
 
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cstdint>
 #include <chrono>
 #include <functional>
@@ -70,7 +71,17 @@ struct ExpertTierSpec {
     int pool_workers = 0;
     kernels::cpu::PoolAffinity pool_affinity = kernels::cpu::PoolAffinity::All;
     bool pool_affinity_given = false;
+    // When set, the tier joins this CPU expert pool instead of starting its own: with a layer split the two cards'
+    // tiers share ONE pool (the machine's worker budget once), so both cards' CPU shares take turns on the same
+    // workers rather than each holding half of them idle. Default null: every other model starts its own pool, unchanged.
+    std::shared_ptr<kernels::cpu::ExpertPool> shared_pool;
     std::string expert_profile;   ///< the routing order of the experts (empty: the file's own)
+    /// When this tier covers only a slice of the model's layers (a `--gpu-mode split` card): the model's total MoE
+    /// layer count and this tier's first layer in it. Used both to slice a full-model expert profile in `load_rank`
+    /// (`core::build_expert_rank`) and to share the machine's RAM room proportionally across split tiers when
+    /// computing `plan_homes`'s `ram_cap` (`core::policy::split_ram_share`). 0/0: the tier owns every MoE layer.
+    int profile_layers = 0;
+    int profile_layer_lo = 0;
     /// CPU uses that earn a slot (policy::count_use) for every placement; 0: the repeat-miss rule with RAM holding all
     /// experts and kPromoteUses with the file's, the way the first model ran them.
     int admit_uses = 0;
@@ -96,6 +107,11 @@ struct ExpertTierSpec {
     /// Bytes of each segment the base arena of copies is mapped in, so a prompt or the caches can borrow part of it
     /// (ExpertTier::lend) and the rest keep their experts; 0: one allocation, which only lend_all gives up.
     uint64_t lend_segment = 0;
+    /// Per-tier device scratch blob slots reserved for non-evicting fetch() transfers of cold RAM misses (0: off,
+    /// fetch() claims permanent LRU slots as before). When > 0, all pinned RAM misses are eligible for PCIe fetch:
+    /// misses that satisfy admit_uses/admit_margin claim a permanent slot, while cold misses stage into scratch
+    /// without evicting hot resident experts. Callers must call release_fetch(main) after consuming fetched experts.
+    int fetch_scratch = 0;
     /// The prompt path's host buffers, which are allocated before the RAM tier is sized beside them. Each is optional.
     struct Host {
         std::function<bool(std::string&)> open;                 ///< before the RAM tier is sized
@@ -113,6 +129,23 @@ struct ExpertTierSpec {
     /// table of the experts the GPUs hold that the model's decode windows route with (ExpertTier::publish_held).
     int route_tail_skip = 0;
     float route_prior = 0.0f;
+};
+
+// The word a model's weighted sum waits for on its own stream: armed with the value the sum was queued behind, the
+// host writes it once the CPU pool's and any second card's rows landed - or on any way out of the block, so a stream
+// never waits for good. The fence matters: what the host wrote before the word must be visible to the work queued
+// behind it.
+struct JoinWord {
+    uint32_t* word = nullptr;
+    uint32_t value = 0;
+    bool armed = false;
+    ~JoinWord() { raise(); }
+    void raise() {
+        if (!armed) return;
+        std::atomic_thread_fence(std::memory_order_release);   // the rows before the word
+        *(volatile uint32_t*) word = value;
+        armed = false;
+    }
 };
 
 /// The tier is the peer of every model that runs it (model/peer_hooks.hpp): each second card holds the second-card homes of
@@ -188,6 +221,9 @@ public:
     /// Main card bytes the tier, the caches and the prompt path leave free: --vram-reserve-mib, or `mib` once set
     /// (`mib` < 0: back to the start's). The arena is not resized here.
     void set_free_floor(int64_t mib);
+    /// The bytes beyond `free_bytes` (the card's free memory) that the slots a shrink, a lend or a cache's grow closed
+    /// need to open again (reclaim, then grow) above the floor; 0 when every planned slot is open.
+    uint64_t closed_wanted(uint64_t free_bytes) const;
     uint64_t free_floor() const { return free_floor_; }
 
     /// Called before each token or window. The copies queued during the previous one (promotions, second card exchanges)
@@ -233,6 +269,9 @@ public:
     /// makes `main` wait for them.
     int fetch(int layer, Lookup& lk, const Use* use = nullptr);
     void await_fetch(cudaStream_t main);
+    /// Marks the point on `main` after which the last fetch()'s non-evicting scratch slots may be overwritten by a
+    /// subsequent layer's fetch(). No-op when fetch_scratch is 0 or the last fetch used no scratch slot.
+    void release_fetch(cudaStream_t main);
     /// Queues the pinned misses the CPU computed that missed before within kPromoteWindow tokens for a copy into the
     /// VRAM tier (side stream, off the token path, in pieces).
     void promote(int layer, const Lookup& lk);
@@ -271,6 +310,9 @@ public:
     int peer_take(int layer, const std::vector<int64_t>& ram_rows, int64_t main_rows, double main_bytes, int64_t peer_rows,
                   int tokens, double pre_route_cycles) const;
     kernels::cpu::ExpertPool* pool() const { return pool_.get(); }
+    /// The pool itself, shared: a second tier opens with ExpertTierSpec::shared_pool set to this and joins it (the
+    /// split's two cards run one CPU worker budget).
+    const std::shared_ptr<kernels::cpu::ExpertPool>& pool_shared() const { return pool_; }
     const kernels::cpu::NativeFmt& fmt(int layer) const { return fmt_[(size_t) layer]; }
 
     /// The VRAM slots open now, every layer's.
@@ -436,10 +478,21 @@ private:
     std::vector<int> free_events_;
     int claims_ = 0;                        ///< copies claimed since the last begin_token (at most claim_cap_)
     int claim_cap_ = 0;                     ///< what this window may claim
+    std::atomic<int> window_tokens_{1};     ///< the rows of the window being fetched (begin_token), at least one
+    /// [bus_regime] the bus's share of the misses (core::policy::kBusShare*): where the PCIe bus and the CPU experts
+    /// split a window, learned without a sync from finish_cpu's cudaEventQuery of fetch_ev_ (only with no second card)
+    std::atomic<float> bus_share_[core::policy::kBusRegimes] = {{core::policy::kBusShareInit}, {core::policy::kBusShareInit}};
+    std::atomic<bool> fetch_active_{false}; ///< the last fetch started bus copies; finish_cpu observes their event once
     cudaStream_t copy_stream_ = nullptr;    ///< promotions, off the token path
     cudaStream_t out_stream_ = nullptr;     ///< the homes they replace, out to RAM beside them
     cudaStream_t fetch_stream_ = nullptr;   ///< copies a layer waits for (high priority)
     cudaEvent_t fetch_ev_ = nullptr;
+    cudaEvent_t fetch_done_ev_ = nullptr;   ///< recorded on main after fetched scratch blobs are consumed
+    uint8_t* fetch_scratch_ = nullptr;      ///< non-evicting scratch blobs for cold RAM misses (ExpertTierSpec::fetch_scratch)
+    uint64_t fetch_scratch_stride_ = 0;
+    int fetch_scratch_cap_ = 0;
+    bool fetch_scratch_used_ = false;
+    bool fetch_scratch_released_ = false;
     cudaEvent_t gap_ev_ = nullptr;          ///< the main stream's point the pumped pieces start behind
     bool gap_marked_ = false;               ///< gap_ev_ was recorded for the next pump
     uint64_t tick_ = 0;
@@ -469,9 +522,11 @@ private:
     std::vector<int> layer_card_;           ///< [layer] its card in peers_ / shares_
     std::vector<prefill::ShareRates> rates_;    ///< [layer]
     std::vector<kernels::cpu::NativeFmt> fmt_;   ///< [layer]
-    std::unique_ptr<kernels::cpu::ExpertPool> pool_;
-    uint8_t* act_ = nullptr;                ///< the quantized activation the CPU jobs share
+    std::shared_ptr<kernels::cpu::ExpertPool> pool_;   // the tier's own, or ExpertTierSpec::shared_pool with a layer split
+    uint8_t* act_ = nullptr;                ///< the quantized activation the CPU jobs share, kMaxWindow rows of act_stride_
+    size_t act_stride_ = 0;                 ///< bytes per token's activation (native_act_stride)
     kernels::cpu::ExpertJobMulti cpu_jobs_[kMaxK];   ///< the CPU share started and not yet joined
+    bool cpu_batch_active_ = false;         ///< true iff this tier's start_cpu* holds pool_'s batch gate
 
     int route_tail_skip_ = 0;
     float route_prior_ = 0.0f;

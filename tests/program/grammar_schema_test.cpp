@@ -476,6 +476,31 @@ static void test_json_args() {
         GrammarState t(r.grammar, r.triggers);
         CHECK(t.accept("<|m|>") && !t.allows("pong<|j|>"));
     }
+    // A model that writes the argument keys sorted: they come in that order, the required ones in place.
+    f.sorted_args = true;
+    set_tool_form(f);
+    const char* sorted = R"([{"name":"search","parameters":{"type":"object","properties":{"query":{"type":"string"},"num_results":{"type":"integer"}},"required":["query"]}},)"
+                         R"({"name":"window","parameters":{"type":"object","properties":{"time_min":{"type":"string"},"time_max":{"type":"string"}}}},)"
+                         R"({"name":"doc","parameters":{"type":"object","properties":{"title":{"type":"string"},"content":{"type":"string"},"folder":{"type":"string"}},"required":["title","content"]}}])";
+    auto sg = Grammar::parse(tool_call_gbnf(sorted, ToolGrammarOptions{}, err), err);
+    CHECK(sg);
+    if (sg) {
+        const std::string s = "<|m|>search<|j|>{\"name\":\"search\",\"args\":";
+        CHECK(call_ok(sg, s + "{\"num_results\":3,\"query\":\"x\"}}<|e|>"));
+        CHECK(call_ok(sg, s + "{\"query\":\"x\"}}<|e|>"));
+        CHECK(!pre(sg, s + "{\"num_results\":3}"));                             // query is required
+        CHECK(!pre(sg, s + "{\"query\":\"x\",\"num_results\""));               // out of order
+        const std::string w = "<|m|>window<|j|>{\"name\":\"window\",\"args\":";
+        CHECK(call_ok(sg, w + "{\"time_max\":\"b\",\"time_min\":\"a\"}}<|e|>"));
+        CHECK(call_ok(sg, w + "{\"time_min\":\"a\"}}<|e|>"));
+        CHECK(call_ok(sg, w + "{}}<|e|>"));
+        CHECK(!pre(sg, w + "{\"time_min\":\"a\",\"time_max\""));
+        const std::string d = "<|m|>doc<|j|>{\"name\":\"doc\",\"args\":";
+        CHECK(call_ok(sg, d + "{\"content\":\"c\",\"folder\":\"f\",\"title\":\"t\"}}<|e|>"));
+        CHECK(call_ok(sg, d + "{\"content\":\"c\",\"title\":\"t\"}}<|e|>"));
+        CHECK(!pre(sg, d + "{\"folder\":\"f\",\"title\""));                      // content is required
+        CHECK(!ok(sg, d + "{\"content\":\"c\"}}<|e|>"));                         // title is required
+    }
     set_tool_form(saved);
 }
 
@@ -593,6 +618,10 @@ static void test_schema_regressions() {
         // a number schema keeps ignoring its bounds: it has non-int64 values past them
         auto num_past = build(R"({"type":"number","exclusiveMinimum":1e300})");
         CHECK(num_past && ok(num_past, "1e301"));
+        auto num_only_huge = build(R"({"type":"number","minimum":-1e300,"maximum":1e300})");
+        CHECK(num_only_huge && ok(num_only_huge, "1.5") && ok(num_only_huge, "-1e100"));
+        auto int_min_num = build(R"({"allOf":[{"type":"integer","minimum":-9223372036854775808},{"type":"number","maximum":5}]})");
+        CHECK(int_min_num && ok(int_min_num, "-9223372036854775808") && ok(int_min_num, "5") && !ok(int_min_num, "6") && !ok(int_min_num, "-9223372036854775809"));
     }
 
     // R2C-1: number_text overflow, ULLONG_MAX, and malformed JSON numbers
@@ -705,6 +734,115 @@ static void test_schema_regressions() {
         CHECK(star_req_addl && ok(star_req_addl, R"({"*":1})") && ok(star_req_addl, R"({"*":1,"k":"v"})") &&
               !ok(star_req_addl, R"({"*":"v"})") && !ok(star_req_addl, R"({"*":1,"*":"v"})"));
     }
+
+    // Strict count parsing, simultaneous minimum+exclusiveMinimum / maximum+exclusiveMaximum, exact INT64_MIN/INT64_MAX bounds
+    {
+        // get_count 32-bit truncation, negative wrap, and ERANGE overflow must fail
+        for (const char* bad_cnt : {
+                 R"({"type":"string","minLength":4294967296})",
+                 R"({"type":"string","minLength":4294967297})",
+                 R"({"type":"string","maxLength":2147483648})",
+                 R"({"type":"string","minLength":99999999999999999999999})",
+                 R"({"type":"array","items":{"type":"integer"},"minItems":4294967296})",
+                 R"({"type":"array","items":{"type":"integer"},"maxItems":-1})",
+             }) {
+            err.clear();
+            CHECK(json_schema_to_gbnf(bad_cnt, err).empty() && !err.empty());
+        }
+        // Simultaneous minimum + exclusiveMinimum / maximum + exclusiveMaximum keep the tighter bound
+        auto both_min = build(R"({"type":"integer","minimum":0,"exclusiveMinimum":5})");
+        CHECK(both_min && ok(both_min, "6") && ok(both_min, "100") && !ok(both_min, "5") && !ok(both_min, "0"));
+        auto both_min2 = build(R"({"type":"integer","minimum":10,"exclusiveMinimum":5})");
+        CHECK(both_min2 && ok(both_min2, "10") && !ok(both_min2, "9"));
+        auto both_max = build(R"({"type":"integer","maximum":10,"exclusiveMaximum":5})");
+        CHECK(both_max && ok(both_max, "4") && ok(both_max, "-5") && !ok(both_max, "5") && !ok(both_max, "10"));
+        auto both_max2 = build(R"({"type":"integer","maximum":3,"exclusiveMaximum":5})");
+        CHECK(both_max2 && ok(both_max2, "3") && !ok(both_max2, "4"));
+        err.clear();
+        CHECK(json_schema_to_gbnf(R"({"type":"integer","minimum":0,"exclusiveMinimum":9223372036854775807})", err).empty() && !err.empty());
+        // Fractional bounds round inwards
+        auto frac = build(R"({"type":"integer","minimum":0.5,"maximum":2.5})");
+        CHECK(frac && ok(frac, "1") && ok(frac, "2") && !ok(frac, "0") && !ok(frac, "3"));
+        auto frac_ex = build(R"({"type":"integer","exclusiveMinimum":1.5,"exclusiveMaximum":2.5})");
+        CHECK(frac_ex && ok(frac_ex, "2") && !ok(frac_ex, "1") && !ok(frac_ex, "3"));
+        // Exact INT64_MIN / INT64_MAX stay bounded (not erased as unbounded sentinel)
+        auto min_i64 = build(R"({"type":"integer","minimum":-9223372036854775808})");
+        CHECK(min_i64 && ok(min_i64, "-9223372036854775808") && ok(min_i64, "0") && !ok(min_i64, "-9223372036854775809"));
+        auto max_i64 = build(R"({"type":"integer","maximum":9223372036854775807})");
+        CHECK(max_i64 && ok(max_i64, "9223372036854775807") && ok(max_i64, "-1") && !ok(max_i64, "9223372036854775808"));
+        auto exact_i64min = build(R"({"type":"integer","minimum":-9223372036854775808,"maximum":-9223372036854775808})");
+        CHECK(exact_i64min && ok(exact_i64min, "-9223372036854775808") && !ok(exact_i64min, "-9223372036854775809") && !ok(exact_i64min, "-9223372036854775807"));
+        auto up_to_i64max = build(R"({"type":"integer","minimum":5,"maximum":9223372036854775807})");
+        CHECK(up_to_i64max && ok(up_to_i64max, "5") && ok(up_to_i64max, "9223372036854775807") && !ok(up_to_i64max, "4") && !ok(up_to_i64max, "9223372036854775808"));
+        // Overflowing double bounds on the closed side fail cleanly
+        for (const char* bad_bnd : {
+                 R"({"type":"integer","minimum":1e309})",
+                 R"({"type":"integer","maximum":-1e309})",
+             }) {
+            err.clear();
+            CHECK(json_schema_to_gbnf(bad_bnd, err).empty() && !err.empty());
+        }
+    }
+
+    // Reject "type": null / "" / non-string array elements; strict array index & RFC 6901 unescaping in $ref
+    {
+        for (const char* bad_type : {
+                 R"({"type":null})",
+                 R"({"type":""})",
+                 R"({"type":["string",null]})",
+                 R"({"type":[["string"]]})",
+                 R"({"type":[123]})",
+             }) {
+            err.clear();
+            CHECK(json_schema_to_gbnf(bad_type, err).empty() && !err.empty());
+        }
+        // RFC 6901 unescaping (~1 -> /, ~0 -> ~, ~01 -> ~1, ~10 -> /0) in resolve_ref()
+        auto ptr = build(R"({
+            "$defs": {
+                "a/b": {"type": "integer"},
+                "a~b": {"type": "boolean"},
+                "~1": {"type": "string"},
+                "/0": {"type": "null"}
+            },
+            "type": "object",
+            "properties": {
+                "p1": {"$ref": "#/$defs/a~1b"},
+                "p2": {"$ref": "#/$defs/a~0b"},
+                "p3": {"$ref": "#/$defs/~01"},
+                "p4": {"$ref": "#/$defs/~10"}
+            },
+            "required": ["p1", "p2", "p3", "p4"],
+            "additionalProperties": false
+        })");
+        CHECK(ptr && ok(ptr, R"({"p1":7,"p2":true,"p3":"ok","p4":null})") &&
+              !ok(ptr, R"({"p1":"no","p2":true,"p3":"ok","p4":null})"));
+        // Invalid JSON Pointer escape or malformed array index in resolve_ref() must fail
+        for (const char* bad_ref : {
+                 R"({"$defs":{"a~2b":{"type":"integer"}},"$ref":"#/$defs/a~2b"})",
+                 R"({"$defs":{"a~":{"type":"integer"}},"$ref":"#/$defs/a~"})",
+                 R"({"prefixItems":[{"type":"integer"}],"$ref":"#/prefixItems/0foo"})",
+                 R"({"prefixItems":[{"type":"integer"}],"$ref":"#/prefixItems/+0"})",
+                 R"({"prefixItems":[{"type":"integer"}],"$ref":"#/prefixItems/ 0"})",
+                 R"({"prefixItems":[{"type":"integer"}],"$ref":"#/prefixItems/01"})",
+                 R"({"prefixItems":[{"type":"integer"}],"$ref":"#/prefixItems/-0"})",
+             }) {
+            err.clear();
+            CHECK(json_schema_to_gbnf(bad_ref, err).empty() && !err.empty());
+        }
+        // RFC 6901 unescaping in schema.cpp deref() (tool parameter $ref to key with '/' and '~')
+        std::string dg = tool_call_gbnf(R"([{
+            "name": "f",
+            "parameters": {
+                "type": "object",
+                "$defs": {"num/int~v": {"type": "integer"}},
+                "properties": {"x": {"$ref": "#/$defs/num~1int~0v"}},
+                "required": ["x"]
+            }
+        }])", ToolGrammarOptions{}, err);
+        auto dgg = Grammar::parse(dg, err);
+        CHECK(dgg && ok(dgg, "<tool_call>\n<function=f>\n<parameter=x>\n42\n</parameter>\n</function>\n</tool_call>") &&
+              !pre(dgg, "<tool_call>\n<function=f>\n<parameter=x>\nhello"));
+    }
 }
 
 static void test_ernie55_tool_form() {
@@ -744,6 +882,83 @@ static void test_ernie55_tool_form() {
     CHECK(!pre(g, "<ernie:tool_call>\n<invoke name=\"bash\"><parameter name=\"command\">ls</parameter>\n</invoke>\n</ernie:tool_call>"));
 }
 
+static void test_shared_block_tool_form() {
+    // calls_share_block = true accepts adjacent and newline-separated calls inside one block
+    const ToolForm saved = tool_form();
+    ToolForm hf;
+    hf.call_open = "<tool_calls:opensource>";
+    hf.call_close = "</tool_calls:opensource>";
+    hf.fn_open = "<tool_call:opensource>";
+    hf.fn_close = "</tool_call:opensource>";
+    hf.param_open = "<arg_key:opensource>";
+    hf.param_mid_text = "</arg_key:opensource><arg_value:opensource>";
+    hf.param_mid_value = "</arg_key:opensource><arg_value:opensource>";
+    hf.param_close = "</arg_value:opensource>";
+    hf.text_end = "</arg_value:opensource>";
+    hf.calls_share_block = true;
+    hf.trigger = "<tool_calls:opensource>";
+    set_tool_form(hf);
+    std::string err;
+    std::string hg = tool_call_gbnf(R"([{"name":"ping","parameters":{"type":"object","properties":{"n":{"type":"integer"}},"required":["n"]}}])",
+                                    ToolGrammarOptions{}, err);
+    set_tool_form(saved);
+    auto hgg = Grammar::parse(hg, err);
+    CHECK(hgg);
+    const std::string c1 = "<tool_call:opensource>ping<arg_key:opensource>n</arg_key:opensource><arg_value:opensource>1</arg_value:opensource></tool_call:opensource>";
+    const std::string c2 = "<tool_call:opensource>ping<arg_key:opensource>n</arg_key:opensource><arg_value:opensource>2</arg_value:opensource></tool_call:opensource>";
+    CHECK(hgg && ok(hgg, "<tool_calls:opensource>" + c1 + "</tool_calls:opensource>"));
+    CHECK(hgg && ok(hgg, "<tool_calls:opensource>" + c1 + c2 + "</tool_calls:opensource>"));          // adjacent
+    CHECK(hgg && ok(hgg, "<tool_calls:opensource>" + c1 + "\n" + c2 + "</tool_calls:opensource>"));   // newline-separated
+    CHECK(hgg && !ok(hgg, "<tool_calls:opensource>" + c1 + "</tool_calls:opensource><tool_calls:opensource>" + c2 + "</tool_calls:opensource>"));
+}
+
+// A tool whose parameter schema is open takes <parameter=NAME> items it does not declare, as the JSON-schema path does:
+// additionalProperties true (free text), a schema (a value of it), or a schema that declares no properties at all.
+// A tool that declares properties and says nothing about additionalProperties stays closed (#995).
+static void test_open_parameters() {
+    std::string err;
+    auto tool = [&](const std::string& params) {
+        return Grammar::parse(tool_call_gbnf(R"([{"name":"run","parameters":)" + params + "}]", ToolGrammarOptions{}, err), err);
+    };
+    const std::string head = "<tool_call>\n<function=run>\n";
+    const std::string tail = "</function>\n</tool_call>";
+    auto par = [](const std::string& k, const std::string& v) {
+        return "<parameter=" + k + ">\n" + v + "\n</parameter>\n";
+    };
+    // {"type":"object"} declares no properties: any parameter, any value
+    auto any = tool(R"({"type":"object"})");
+    CHECK(any && call_ok(any, head + par("action", "list") + tail));
+    CHECK(any && call_ok(any, head + par("action", "list") + par("filter", "a b") + tail));
+    CHECK(any && call_ok(any, head + tail));
+    // the same when it says additionalProperties: true explicitly
+    auto open = tool(R"({"type":"object","properties":{},"additionalProperties":true})");
+    CHECK(open && call_ok(open, head + par("anything", "goes") + tail));
+    // declared parameters first, then the ones it does not declare
+    auto declared_open = tool(R"({"type":"object","properties":{"mode":{"type":"string"}},"required":["mode"],
+        "additionalProperties":true})");
+    CHECK(declared_open && call_ok(declared_open, head + par("mode", "x") + tail));
+    CHECK(declared_open && call_ok(declared_open, head + par("mode", "x") + par("detail", "all of it") + tail));
+    CHECK(declared_open && !pre(declared_open, head + par("detail", "early")));
+    // a schema for additionalProperties types the values it takes
+    auto typed = tool(R"({"type":"object","additionalProperties":{"type":"integer"}})");
+    CHECK(typed && call_ok(typed, head + par("start", "3") + par("count", "10") + tail));
+    CHECK(typed && !pre(typed, head + par("start", "three")));
+    // a "properties" key, even {}, keeps it closed, as in the JSON path: the tool takes no parameter
+    auto empty = tool(R"({"type":"object","properties":{}})");
+    CHECK(empty && call_ok(empty, head + tail));
+    CHECK(empty && !pre(empty, head + par("action", "list")));
+    // ... unless it says additionalProperties: true
+    auto empty_open = tool(R"({"type":"object","properties":{},"additionalProperties":true})");
+    CHECK(empty_open && call_ok(empty_open, head + par("action", "list") + tail));
+    // closed when it declares properties and additionalProperties: false, or declares properties and says nothing
+    auto closed = tool(R"({"type":"object","properties":{"mode":{"type":"string"}},"required":["mode"],
+        "additionalProperties":false})");
+    CHECK(closed && call_ok(closed, head + par("mode", "x") + tail));
+    CHECK(closed && !pre(closed, head + par("mode", "x") + par("extra", "1")));
+    auto declared = tool(R"({"type":"object","properties":{"mode":{"type":"string"}},"required":["mode"]})");
+    CHECK(declared && !pre(declared, head + par("mode", "x") + par("extra", "1")));
+}
+
 int main() {
     set_test_tool_form();
     test_json_args();
@@ -755,8 +970,10 @@ int main() {
     test_ref();
     test_tools();
     test_ernie55_tool_form();
+    test_shared_block_tool_form();
     test_text_unions();
     test_union_parameters();
+    test_open_parameters();
     test_control_escapes();
     test_multibyte_text_end();
     test_boolean_schemas();

@@ -8,6 +8,7 @@
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
+#include "models/deepseek41/engram_rows.hpp"
 #include "models/deepseek41/kernels/test_util.hpp"
 #include "models/deepseek41/pack.hpp"
 #include "models/deepseek41/prefill_ffn.hpp"
@@ -207,7 +208,14 @@ int main() {
     cudaStream_t st;
     check(cudaStreamCreate(&st), "stream");
     std::mt19937 rng(41);
-    test_engram_dense_rows(v, st);
+    // the Engram projection is the main card's dense work; on an older card (the sm_89 peer of a -DPEER_ADA=ON build)
+    // only the expert checks below run, the work such a peer is given
+    cudaDeviceProp prop{};
+    check(cudaGetDeviceProperties(&prop, 0), "device properties");
+    if (prop.major >= 12)
+        test_engram_dense_rows(v, st);
+    else
+        std::printf("engram: skipped on sm_%d%d (main-card work)\n", prop.major, prop.minor);
 
     ExpertLayer el;
     el.gu_type = el.d_type = GGML_TYPE_NVFP4;
@@ -350,6 +358,204 @@ int main() {
         const dstest::Err e = dstest::compare(hg, hr);
         std::printf("clamped SwiGLU without tails vs double: max rel %.2e\n", e.max_rel);
         v.expect(e.max_rel < 1e-5, "clamped SwiGLU without tails");
+    }
+
+    // zero-copy w_ptrs + single-pass quantize/gather_q8 + fused swiglu_clamped_quantize: bitwise identical to baseline chain
+    {
+        std::vector<const void*> w_gu_h((size_t) NB), w_dn_h((size_t) NB);
+        for (int b = 0; b < NB; ++b) {
+            w_gu_h[(size_t) b] = blobs.p + stride * (size_t) b;
+            w_dn_h[(size_t) b] = blobs.p + stride * (size_t) b + L.down_off;
+        }
+        Dev<const void*> dw_gu(w_gu_h), dw_dn(w_dn_h);
+        Dev<uint8_t> xq_tok(mmq::q8_bytes(T, H)), xq1_zc(mmq::q8_bytes(rows, H)), xq2_zc(mmq::q8_bytes(rows, FF));
+        Dev<float> gu_zc((size_t) rows * 2 * FF), out_zc((size_t) rows * H);
+        mmq::quantize(dx.p, nullptr, xq_tok.p, el.gu_type, H, H, T, st);
+        mmq::gather_q8(xq_tok.p, T, dtok.p, xq1_zc.p, rows, H, st);
+        mmq::Product p;
+        p.w_ptrs = dw_gu.p;
+        p.type = el.gu_type;
+        p.w_rows = 2 * FF;
+        p.w_cols = H;
+        p.expert_bytes = stride;
+        p.n = NB;
+        p.xq = xq1_zc.p;
+        p.bounds = dbounds.p;
+        p.ids = ident.p;
+        p.total_rows = rows;
+        p.max_rows = max_rows;
+        p.dst = gu_zc.p;
+        p.ld_dst = p.w_rows;
+        ctx.run(p, st);
+        mmq::ClampedTails ct;
+        ct.ptrs = reinterpret_cast<const uint8_t* const*>(dw_gu.p);
+        ct.tail_off = L.bytes - 16;
+        ct.bounds = dbounds.p;
+        ct.n = NB;
+        mmq::swiglu_clamped_quantize(gu_zc.p, nullptr, xq2_zc.p, el.d_type, rows, FF, kLimit, st, &ct);
+        mmq::Product d = p;
+        d.w_ptrs = dw_dn.p;
+        d.type = el.d_type;
+        d.w_rows = H;
+        d.w_cols = FF;
+        d.xq = xq2_zc.p;
+        d.dst = out_zc.p;
+        d.ld_dst = H;
+        ctx.run(d, st);
+        check(cudaStreamSynchronize(st), "zero-copy fused chain");
+        const std::vector<float> got_zc = out_zc.down();
+        const bool same_bits = std::memcmp(got_zc.data(), got.data(), got.size() * sizeof(float)) == 0;
+        const dstest::Err e_zc = dstest::compare(got_zc, got);
+        const dstest::Err e_zc_ref = dstest::compare(got_zc, ref);
+        std::printf("zero-copy w_ptrs + fused swiglu_clamped_quantize vs baseline: %s (max abs %.2e max rel %.2e); vs double: rel RMS %.2e\n",
+                    same_bits ? "bitwise identical" : "differs", e_zc.max_abs, e_zc.max_rel, e_zc_ref.rms_rel);
+        v.expect(same_bits, "zero-copy fused chain matches baseline bitwise");
+
+        // tail_blobs (non-ptrs fallback) produces identical quantized bytes to tail_ptrs (compare written payload, excluding guard tail)
+        const size_t q8_ff_used = mmq::q8_bytes(rows, FF) - mmq::q8_bytes(0, FF);
+        Dev<uint8_t> xq2_blobs(mmq::q8_bytes(rows, FF));
+        mmq::ClampedTails ctb;
+        ctb.blobs = blobs.p;
+        ctb.stride = stride;
+        ctb.tail_off = L.bytes - 16;
+        ctb.bounds = dbounds.p;
+        ctb.n = NB;
+        mmq::swiglu_clamped_quantize(gu_zc.p, nullptr, xq2_blobs.p, el.d_type, rows, FF, kLimit, st, &ctb);
+        check(cudaStreamSynchronize(st), "fused tail_blobs");
+        const std::vector<uint8_t> q_ptrs = xq2_zc.down(), q_blobs = xq2_blobs.down();
+        const bool blobs_same = std::memcmp(q_ptrs.data(), q_blobs.data(), q8_ff_used) == 0;
+        std::printf("fused swiglu_clamped_quantize tail_blobs vs tail_ptrs: %s\n",
+                    blobs_same ? "bitwise identical" : "differs");
+        v.expect(blobs_same, "fused swiglu_clamped_quantize tail_blobs matches tail_ptrs bitwise");
+
+        // separate gate/up (up != nullptr, no tails — shared FFN path) matches 2-step swiglu + quantize bitwise
+        {
+            const std::vector<float> g_sep = dstest::randn((size_t) rows * FF, 17, 6.f);
+            const std::vector<float> u_sep = dstest::randn((size_t) rows * FF, 19, 6.f);
+            std::vector<float> gu_split((size_t) rows * 2 * FF);
+            for (int r = 0; r < rows; ++r) {
+                std::memcpy(&gu_split[(size_t) r * 2 * FF], &g_sep[(size_t) r * FF], (size_t) FF * 4);
+                std::memcpy(&gu_split[(size_t) r * 2 * FF + FF], &u_sep[(size_t) r * FF], (size_t) FF * 4);
+            }
+            Dev<float> dg_sep(g_sep), du_sep(u_sep), dgu_split(gu_split), dh_sep((size_t) rows * FF);
+            Dev<uint8_t> xq_ref(mmq::q8_bytes(rows, FF)), xq_sep(mmq::q8_bytes(rows, FF));
+            swiglu_split_clamped(dgu_split.p, dh_sep.p, rows, FF, kLimit, st);
+            mmq::quantize(dh_sep.p, nullptr, xq_ref.p, el.d_type, FF, FF, rows, st);
+            mmq::swiglu_clamped_quantize(dg_sep.p, du_sep.p, xq_sep.p, el.d_type, rows, FF, kLimit, st);
+            check(cudaStreamSynchronize(st), "fused separate gate/up");
+            const std::vector<uint8_t> q_ref = xq_ref.down(), q_sep = xq_sep.down();
+            const bool sep_same = std::memcmp(q_ref.data(), q_sep.data(), q8_ff_used) == 0;
+            std::printf("fused swiglu_clamped_quantize (up != nullptr, no tails) vs 2-step: %s\n",
+                        sep_same ? "bitwise identical" : "differs");
+            v.expect(sep_same, "fused separate gate/up matches 2-step bitwise");
+        }
+
+        // batch-width and token-position invariance: per-expert 1-row launch and reversed row order match multi-row output
+        {
+            bool pos_same = true;
+            std::vector<int32_t> rev_tok = tok;
+            for (int b = 0; b < NB; ++b)
+                std::reverse(rev_tok.begin() + bounds[(size_t) b], rev_tok.begin() + bounds[(size_t) b + 1]);
+            Dev<int32_t> drev_tok(rev_tok);
+            Dev<uint8_t> xq1_rev(mmq::q8_bytes(rows, H)), xq2_rev(mmq::q8_bytes(rows, FF));
+            Dev<float> gu_rev((size_t) rows * 2 * FF), out_rev((size_t) rows * H);
+            mmq::gather_q8(xq_tok.p, T, drev_tok.p, xq1_rev.p, rows, H, st);
+            mmq::Product pr = p;
+            pr.xq = xq1_rev.p;
+            pr.dst = gu_rev.p;
+            ctx.run(pr, st);
+            mmq::swiglu_clamped_quantize(gu_rev.p, nullptr, xq2_rev.p, el.d_type, rows, FF, kLimit, st, &ct);
+            mmq::Product dr = d;
+            dr.xq = xq2_rev.p;
+            dr.dst = out_rev.p;
+            ctx.run(dr, st);
+            check(cudaStreamSynchronize(st), "reversed zero-copy chain");
+            const std::vector<float> got_rev = out_rev.down();
+            for (int b = 0; b < NB; ++b) {
+                const int b0 = bounds[(size_t) b], b1 = bounds[(size_t) b + 1];
+                for (int i = b0; i < b1; ++i) {
+                    const int ri = b0 + (b1 - 1 - i);
+                    pos_same = pos_same &&
+                               std::memcmp(&got_rev[(size_t) ri * H], &got_zc[(size_t) i * H], (size_t) H * 4) == 0;
+                }
+            }
+            // single-row launch (width=1) for one row of expert 0 must match its row inside the multi-row batch
+            const std::vector<int32_t> b1_h{0, 1};
+            const std::vector<int32_t> t1_h{tok[0]};
+            Dev<int32_t> db1(b1_h), dt1(t1_h);
+            Dev<uint8_t> xq1_s(mmq::q8_bytes(1, H)), xq2_s(mmq::q8_bytes(1, FF));
+            Dev<float> gu_s((size_t) 2 * FF), out_s((size_t) H);
+            mmq::gather_q8(xq_tok.p, T, dt1.p, xq1_s.p, 1, H, st);
+            mmq::Product ps = p;
+            ps.n = 1;
+            ps.xq = xq1_s.p;
+            ps.bounds = db1.p;
+            ps.total_rows = 1;
+            ps.max_rows = 1;
+            ps.dst = gu_s.p;
+            ctx.run(ps, st);
+            mmq::ClampedTails cts = ct;
+            cts.bounds = db1.p;
+            cts.n = 1;
+            mmq::swiglu_clamped_quantize(gu_s.p, nullptr, xq2_s.p, el.d_type, 1, FF, kLimit, st, &cts);
+            mmq::Product ds = d;
+            ds.n = 1;
+            ds.xq = xq2_s.p;
+            ds.bounds = db1.p;
+            ds.total_rows = 1;
+            ds.max_rows = 1;
+            ds.dst = out_s.p;
+            ctx.run(ds, st);
+            check(cudaStreamSynchronize(st), "single-row zero-copy chain");
+            const std::vector<float> got_s = out_s.down();
+            const dstest::Err e_w1 = dstest::compare(got_s, std::vector<float>(got_zc.begin(), got_zc.begin() + H));
+            std::printf("zero-copy position invariance (reversed order): %s; width=1 vs batch rel RMS %.2e max abs %.2e max rel %.2e\n",
+                        pos_same ? "bitwise identical" : "differs", e_w1.rms_rel, e_w1.max_abs, e_w1.max_rel);
+            v.expect(pos_same, "zero-copy chain position invariance");
+            v.expect(e_w1.rms_rel < 1e-5 && e_w1.max_abs < 1e-4, "zero-copy chain width=1 vs batch");
+        }
+
+        // Engram GPU dequant parity: iq_dequant_f32 vs CPU engram_row_f32 for all GPU-supported Engram row types
+        {
+            constexpr int kERows = 8, kECols = 256;
+            const std::vector<float> src_f = dstest::randn((size_t) kERows * kECols, 29, 1.f);
+            bool engram_ok = true;
+            for (int et : {kEngramQ5K, kEngramQ6K, kEngramIq4Nl, kEngramMxfp4}) {
+                if (!kg::embed_type_supported(et)) continue;
+                const size_t rb = engram_row_bytes(et, kECols);
+                const auto* tr = ggml_get_type_traits((ggml_type) et);
+                std::vector<uint8_t> raw_h((size_t) kERows * rb);
+                if (tr && tr->from_float_ref) {
+                    for (int r = 0; r < kERows; ++r)
+                        tr->from_float_ref(src_f.data() + (size_t) r * kECols, raw_h.data() + (size_t) r * rb, kECols);
+                } else {
+                    // IQ4_NL has no from_float_ref: synthesize random valid 18-byte blocks (finite FP16 d + 16 nibble bytes)
+                    std::mt19937 erng(42 + (uint32_t) et);
+                    for (uint8_t& b : raw_h) b = (uint8_t) (erng() & 0xffu);
+                    const EngramBlock eb = engram_block(et);
+                    for (size_t off = 0; off + eb.bytes <= raw_h.size(); off += eb.bytes) {
+                        const uint16_t d = (uint16_t) (((erng() & 1u) ? 0x8000u : 0x0000u) | 0x2c00u | (erng() & 0x3ffu));
+                        std::memcpy(raw_h.data() + off, &d, 2);
+                    }
+                }
+                std::vector<float> cpu_f((size_t) kERows * kECols);
+                for (int r = 0; r < kERows; ++r)
+                    engram_row_f32(et, kECols, raw_h.data() + (size_t) r * rb, cpu_f.data() + (size_t) r * kECols);
+                Dev<uint8_t> draw(raw_h);
+                Dev<float> dgpu((size_t) kERows * kECols);
+                kg::iq_dequant_f32(et, draw.p, (int64_t) kERows * kECols, dgpu.p, st);
+                check(cudaStreamSynchronize(st), "engram iq_dequant_f32");
+                const dstest::Err ee = dstest::compare(dgpu.down(), cpu_f);
+                engram_ok = engram_ok && ee.max_abs < 1e-6;
+                std::printf("engram GPU dequant type %2d vs engram_row_f32: max abs %.2e max rel %.2e\n", et, ee.max_abs,
+                            ee.max_rel);
+            }
+            v.expect(engram_ok, "engram GPU iq_dequant_f32 matches engram_row_f32");
+        }
+
+        dstest::bench_line("fused swiglu_clamped_quantize with tails, 16 rows", dstest::bench_stream_us([&](void* s) {
+            mmq::swiglu_clamped_quantize(gu_zc.p, nullptr, xq2_zc.p, el.d_type, rows, FF, kLimit, s, &ct);
+        }), (double) rows * 2 * FF * 4 + (double) mmq::q8_bytes(rows, FF));
     }
 
     dstest::bench_line("NVFP4 prompt chain, 16 rows", dstest::bench_stream_us(chain, 50),

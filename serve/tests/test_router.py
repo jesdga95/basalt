@@ -179,11 +179,17 @@ class Routing(Base):
         self.assertEqual(self.events, [])
 
     def test_a_refused_request_causes_no_swap(self):
-        for path, field in (("/v1/chat/completions", {"temperature": -1}), ("/v1/messages", {"temperature": -1}),
-                            ("/v1/responses", {"temperature": -1})):
-            status, _ = self.post(path, {**ROUTES[path], **field, "model": "B"})
-            self.assertEqual(status, 400, path)
-        self.assertEqual(self.events, [])
+        swapped = []                                     # (path, field) of each refusal that started the model first
+        for field in ({"temperature": -1}, {"stop": ["a", "b", "c", "d", "e"]}, {"reasoning_budget_tokens": "x"},
+                      {"grammar": 'root ::= "x"'}):      # grammar: this server runs without --gbnf-grammar
+            for path in ROUTES:
+                status, _ = self.post(path, {**ROUTES[path], **field, "model": "B"})
+                self.assertEqual(status, 400, (path, field))
+                if self.events:
+                    swapped.append((path, *field))
+                    self.router.unload(self.svcs["B"])
+                    self.events.clear()
+        self.assertEqual(swapped, [])
 
     def test_models_lists_every_one_loaded_or_not(self):
         self.assertEqual(self.chat("A")[0], 200)
@@ -743,9 +749,11 @@ class Startup(unittest.TestCase):
 
 
 class Names(unittest.TestCase):
-    def service(self, tok, name, args=()):
+    def service(self, tok, name, args=(), path=None):
         engine = MockEngine(tok, "x")
         engine.spawn = (None, list(args))
+        if path is not None:
+            engine.model_path = path
         return Service(engine, tok, ChatTemplate.from_file(TEMPLATE), model_name=name)
 
     def test_two_entries_cannot_share_a_name_or_a_conversation_folder(self):
@@ -760,6 +768,19 @@ class Names(unittest.TestCase):
             server.check_models([self.service(tok, "A", shared), self.service(tok, "B", shared)])
         self.assertIn("share the conversation folder", err.getvalue())
         server.check_models([self.service(tok, "A", shared), self.service(tok, "B")])
+
+    def test_two_aliases_may_share_one_model_file(self):
+        # docs/configuration/models.md: the file's name is a request route, not an identity; two profiles of one
+        # file each carry their own alias, so check_models must accept them and only refuse duplicate aliases.
+        import io
+        from serve import server
+        tok = ByteTokenizer()
+        one = "models/Qwen3.8-27B.basalt"
+        server.check_models([self.service(tok, "qwen3.8-27b", path=one),
+                             self.service(tok, "qwen3.8-27b-vision", path=one)])
+        with mock.patch("sys.stderr", io.StringIO()) as err, self.assertRaises(SystemExit):
+            server.check_models([self.service(tok, "same", path=one), self.service(tok, "same", path=one)])
+        self.assertIn("names two models", err.getvalue())
 
 
 if __name__ == "__main__":

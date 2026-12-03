@@ -826,5 +826,63 @@ class Qwen35DrafterTest(unittest.TestCase):
                 self.assertEqual(p.raw(f"dflash.fc.{j}.weight"), S.q8_0(np.ascontiguousarray(fc[:, j * H:(j + 1) * H]).reshape(-1)))
 
 
+class UBTreeDrafterTest(unittest.TestCase):
+    def test_factor_tables_and_metadata(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target, draft = root / "target", root / "draft"
+            target.mkdir()
+            draft.mkdir()
+            Fixture(target)
+            ck = C.Checkpoint(target)
+            rank, width = 32, 16
+            cfg = {"architectures": ["Qwen3UBTreeModel"], "hidden_size": H, "vocab_size": VOCAB,
+                   "num_hidden_layers": 1, "layer_types": ["full_attention"], "max_position_embeddings": 4096,
+                   "num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 128,
+                   "intermediate_size": FF, "rms_norm_eps": 1e-6, "rope_parameters": {"rope_theta": 10000000},
+                   "dflash_config": {"target_layer_ids": [0], "block_size": 16, "mask_token_id": 127},
+                   "ubtree_config": {"token_factorizer": "target_embedding_mlp", "hidden_projection_type": "shared",
+                                     "rank": rank, "candidate_k": 64}}
+            (draft / "config.json").write_text(json.dumps(cfg))
+            tensors = {}
+            def put(name, x):
+                raw = Q.bf16_round(np.asarray(x, dtype=np.float32))
+                tensors[name] = ("BF16", raw.shape, raw.tobytes())
+            put("fc.weight", np.eye(H))
+            put("hidden_norm.weight", np.ones(H))
+            put("norm.weight", np.ones(H))
+            put("ubtree_selector.hidden_projection.weight", np.zeros((rank, H)))
+            for offset, role in ((0, "predecessor"), (width, "successor")):
+                wi, wo = np.zeros((width, H)), np.zeros((rank, width))
+                wi[np.arange(width), offset + np.arange(width)] = 1
+                wo[:width] = np.eye(width)
+                put(f"ubtree_selector.tied_token_factorizer.{role}_mlp.input_projection.weight", wi)
+                put(f"ubtree_selector.tied_token_factorizer.{role}_mlp.output_projection.weight", wo)
+            for name in ("unary", "correction"):
+                put(f"ubtree_selector.depth_conditioner.{name}_log_scale", np.full(15, 0.5 if name == "unary" else -0.5))
+            write_safetensors(draft / "model.safetensors", tensors)
+            d = Q.Drafter(draft, ck)
+            self.assertEqual(d.kv()["qwen35.dflash.selector_top_k"], 64)
+            self.assertEqual(d.kv()["qwen35.dflash.conv_kernel"], 0)
+            self.assertEqual(d.kv()["qwen35.dflash.sliding_window"], 4096)
+            embedding = ck.values("model.language_model.embed_tokens.weight")
+            for offset, short in ((0, "pred"), (width, "succ")):
+                x = embedding[:, offset:offset + width]
+                expected = np.zeros((VOCAB, rank), dtype="<u2")
+                expected[:, :width] = Q.bf16_round(x / (1 + np.exp(-x)))
+                self.assertEqual(d.float_bytes(f"dflash.selector.{short}"), expected.tobytes())
+            np.testing.assert_array_equal(np.frombuffer(d.float_bytes("dflash.selector.unary_scale"), "<f4"),
+                                          np.exp(np.full(15, 0.5, dtype=np.float32)))
+            put("ubtree_selector.unrecognized.weight", np.zeros((rank, H)))
+            write_safetensors(draft / "model.safetensors", tensors)
+            with self.assertRaisesRegex(S.ConvertError, "has no counterpart"):
+                Q.Drafter(draft, ck)
+            tensors.pop("ubtree_selector.unrecognized.weight")
+            tensors.pop("ubtree_selector.depth_conditioner.correction_log_scale")
+            write_safetensors(draft / "model.safetensors", tensors)
+            with self.assertRaisesRegex(S.ConvertError, "missing UBTree tensor"):
+                Q.Drafter(draft, ck)
+
+
 if __name__ == "__main__":
     unittest.main()

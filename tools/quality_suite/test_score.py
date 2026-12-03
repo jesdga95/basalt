@@ -1,12 +1,14 @@
 """Tests for tools/quality_suite: the scorer's KLD, top-1 and PPL on a toy reference with known values, the Basalt rows
 reader, the role masks and the smoke slice. CPU only; vLLM is not needed."""
+import json
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 import numpy as np
-from safetensors.numpy import save_file
+from safetensors.numpy import load_file, save_file
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import common  # noqa: E402
@@ -62,6 +64,47 @@ class ScorerTest(unittest.TestCase):
         out, info = score.summarize(d, pr, d["role"] == 1, boot)
         return pr, out, info
 
+    def test_basalt_refuses_a_later_target_mismatch_for_text_and_binary(self):
+        for binary in (0, 16):
+            with self.subTest(binary=binary):
+                path = Path(self.dir.name) / "conv.out"
+                if binary:
+                    lp = np.zeros(binary, dtype=np.float32).tobytes()
+                    path.write_bytes(b"".join(np.int64(i).tobytes() + np.int32(t).tobytes() + lp
+                                              for i, t in enumerate((10, 99, 12))))
+                else:
+                    path.write_text("0 10 0 0 10:-1\n1 99 0 0 10:-1\n2 12 0 0 10:-1\n")
+                with self.assertRaisesRegex(ValueError, r"conversation 0.*position 1 has target 99, expected 11"):
+                    score.load_basalt(self.ref, [path], binary=binary, sel=[0])
+
+    def test_basalt_refuses_incomplete_binary_and_duplicate_positions(self):
+        path = Path(self.dir.name) / "conv.out"
+        path.write_bytes(b"partial")
+        with self.assertRaisesRegex(ValueError, "incomplete binary record"):
+            score.load_basalt(self.ref, [path], binary=16, sel=[0])
+        path.write_text("0 10 0 0 10:-1\n0 10 0 0 10:-1\n")
+        with self.assertRaisesRegex(ValueError, "duplicate position 0"):
+            score.load_basalt(self.ref, [path], sel=[0])
+
+    def test_basalt_detects_target_indices(self):
+        path = Path(self.dir.name) / "conv.out"
+        path.write_text("1 10 0 0 10:-1\n2 11 0 0 10:-1\n3 12 0 0 10:-1\n")
+        data = score.load_basalt(self.ref, [path], sel=[0])
+        self.assertEqual(data["rows"].tolist(), [0, 1, 2])
+
+    def test_basalt_requires_an_explicit_position_when_both_match(self):
+        ref = load_file(str(self.ref))
+        ref["tokens"][:4] = 10
+        save_file(ref, str(self.ref))
+        path = Path(self.dir.name) / "conv.out"
+        path.write_text("".join(f"{i} 10 0 0 10:-1 11:-2\n" for i in range(4)))
+        with self.assertRaisesRegex(ValueError, "ambiguous positions"):
+            score.load_basalt(self.ref, [path], sel=[0])
+        for position in ("source", "target"):
+            with self.subTest(position=position):
+                data = score.load_basalt(self.ref, [path], sel=[0], position=position)
+                self.assertEqual(data["rows"].tolist(), [0, 1, 2])
+
     def test_identical_model_has_zero_kld_and_full_top1(self):
         test = Path(self.dir.name) / "same.bin"
         write_test_bin(test, [REF_P] * 5, [0.1] * 5, [10] * 5)
@@ -101,6 +144,44 @@ class ScorerTest(unittest.TestCase):
         self.assertAlmostEqual(res["top1"]["A"], 1.0)
         self.assertAlmostEqual(res["top1"]["B"], 0.6)
 
+    def test_paired_mode_reads_both_builds_as_basalt_rows(self):
+        def write(name, q):   # per row ((id, p), (id, p)), the likeliest first; one file per conversation
+            files = []
+            for c, rows in enumerate([[0, 1, 2], [3, 4]]):
+                f = Path(self.dir.name) / f"{name}_{c}.txt"
+                f.write_text("".join(f"{ROWS[r] - int(CONV_OFF[c])} {int(TOKENS[ROWS[r] + 1])} 0.0 0.0 "
+                                     + " ".join(f"{i}:{np.log(p):.9f}" for i, p in q[r]) + "\n" for r in rows))
+                files.append(str(f))
+            return files
+        a = write("a", [((10, 0.5), (11, 0.3))] * 5)
+        b = write("b", [((10, 0.55), (11, 0.3))] * 3 + [((11, 0.5), (10, 0.35))] * 2)   # B's top is id 11 in conversation 1
+        ka, kb0, kb1 = kld(REF_P, 0.1, (0.5, 0.3), 0.2), kld(REF_P, 0.1, (0.55, 0.3), 0.15), kld(REF_P, 0.1, (0.35, 0.5), 0.15)
+        out = Path(self.dir.name) / "out.json"
+        for extra, n, kb, top1_b in (([], 2, (3 * kb0 + 2 * kb1) / 5, 0.6), (["--smoke"], 1, kb0, 1.0)):   # smoke: conversation 0
+            with self.subTest(extra=extra):
+                r = subprocess.run([sys.executable, str(Path(score.__file__)), str(self.ref), "--basalt", *a[:n], "--basalt2", *b[:n],
+                                    "--boot", "50", "--json", str(out), *extra], capture_output=True, text=True)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                res = json.loads(out.read_text())["paired"]
+                self.assertAlmostEqual(res["KLD"]["A"], ka, places=6)
+                self.assertAlmostEqual(res["KLD"]["B"], kb, places=6)
+                self.assertAlmostEqual(res["KLD"]["diff"], ka - kb, places=6)
+                self.assertAlmostEqual(res["top1"]["A"], 1.0)
+                self.assertAlmostEqual(res["top1"]["B"], top1_b)
+
+    def test_basalt_target_below_test_topk(self):
+        path = Path(self.dir.name) / "conv_0.txt"
+        lines = [f"{i} {target} {np.log(prob):.9f} 0 99:{np.log(0.4):.9f} 11:{np.log(0.35):.9f}"
+                 for i, (target, prob) in enumerate([(10, 0.01), (11, 0.35), (12, 0.01)])]
+        path.write_text("\n".join(lines) + "\n")
+        d = score.load_basalt(str(self.ref), [path], sel=[0])
+        pr = score.per_row(d)
+        self.assertAlmostEqual(pr["kld"][0], kld(REF_P, 0.1, (0.01, 0.35), 0.64), places=6)
+        self.assertAlmostEqual(pr["nllq"][0], -np.log(0.01), places=6)
+        np.testing.assert_allclose(np.exp(d["tlp"][::2]), [0.01, 0.35, 0.35], rtol=1e-6)
+        self.assertEqual(d["ttop1"].tolist(), [99] * 3)
+        self.assertEqual(pr["has"].tolist(), [True, True, False])
+
     def test_basalt_rows_match_the_binary_path(self):
         q = [(0.5, 0.3)] * 3 + [(0.6, 0.25)] * 2
         left = [0.2] * 3 + [0.15] * 2
@@ -124,6 +205,19 @@ class ScorerTest(unittest.TestCase):
         # a Basalt row's leftover is 1 - sum p over the reference ids, so it equals the test's leftover above
         np.testing.assert_allclose(got["kld"], want, rtol=1e-5)
         self.assertEqual(list(d["ttop1"]), [10] * 5)
+
+    def test_smoke_paired_reads_test2_on_the_slice(self):
+        # the smoke slice of the toy reference is conversation 0 (rows 0, 1, 2); both files cover only those rows
+        a, b, out = Path(self.dir.name) / "a.bin", Path(self.dir.name) / "b.bin", Path(self.dir.name) / "out.json"
+        write_test_bin(a, [(0.5, 0.3)] * 3, [0.2] * 3, [10] * 3)
+        write_test_bin(b, [(0.55, 0.3)] * 3, [0.15] * 3, [10, 10, 11])
+        r = subprocess.run([sys.executable, str(Path(score.__file__)), str(self.ref), str(a), "--test2", str(b), "--smoke",
+                            "--boot", "50", "--json", str(out)], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        res = json.loads(out.read_text())
+        self.assertEqual(res["single"]["info"]["n_rows"], 3)
+        self.assertAlmostEqual(res["paired"]["top1"]["A"], 1.0)
+        self.assertAlmostEqual(res["paired"]["top1"]["B"], 2 / 3)
 
 
 class RolesTest(unittest.TestCase):

@@ -225,6 +225,20 @@ int main() {
         std::printf("loan_moves_test: %lld random re-lends, %lld moved experts from RAM, %lld broke without the mask\n",
                     (long long) cases, (long long) with_ram, (long long) old_bad);
     }
+    // own buffers: the read's bytes fit in free memory with the reserve left free after them, and the check never
+    // wraps
+    {
+        CHECK(own_buffers_fit(1000, 100, 500));   // room to spare
+        CHECK(own_buffers_fit(1000, 100, 900));   // exactly fits: need == free - reserve
+        CHECK(!own_buffers_fit(1000, 100, 901));  // one byte over
+        CHECK(!own_buffers_fit(100, 100, 1));     // free == reserve
+        CHECK(!own_buffers_fit(99, 100, 1));      // free < reserve
+        CHECK(!own_buffers_fit(1000, 100, 0));    // nothing to lay out
+        CHECK(!own_buffers_fit(UINT64_MAX, UINT64_MAX - 1, UINT64_MAX));   // near UINT64_MAX: no wrap, false
+        CHECK(own_buffers_fit(1000, 0, 1000));    // no reserve: every free byte is the read's
+        CHECK(!own_buffers_fit(1000, 0, 1001));   // one byte over, with no reserve
+        CHECK(!own_buffers_fit(0, 0, 1));         // nothing free and no reserve
+    }
     if (g_fail == 0) std::printf("loan_moves_test: all passed\n");
     return g_fail == 0 ? 0 : 1;
 }

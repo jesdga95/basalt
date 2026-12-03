@@ -524,8 +524,7 @@ bool parse_basalt_rows(const char* data, size_t len, std::vector<ParsedRow>& out
         const long long target = std::strtoll(s, &ep, 10);
         if (ep == s) { err = "malformed row line: expected target"; return false; }
         s = ep;
-        // skip lp_target and lse
-        (void) std::strtod(s, &ep);
+        const float lp_target = static_cast<float>(std::strtod(s, &ep));
         if (ep == s) { err = "malformed row line: expected lp_target"; return false; }
         s = ep;
         (void) std::strtod(s, &ep);
@@ -535,6 +534,7 @@ bool parse_basalt_rows(const char* data, size_t len, std::vector<ParsedRow>& out
         ParsedRow row;
         row.pos = static_cast<int64_t>(pos);
         row.target = static_cast<int32_t>(target);
+        row.lp_target = lp_target;
         bool first = true;
         float best_lp = -std::numeric_limits<float>::infinity();
         float min_lp = std::numeric_limits<float>::infinity();
@@ -658,6 +658,7 @@ bool Scorer::add_conversation(int64_t conv_idx, const std::vector<ParsedRow>& ro
                 qlp = eit->second;
             } else {
                 ++missing_ref_ids_;
+                if (id == prow.target) qlp = prow.lp_target;
             }
             q_lp_buf[j] = qlp;
             const double rlp = static_cast<double>(ref_.topk_lp[static_cast<size_t>(r0) + j]);

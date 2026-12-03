@@ -1,6 +1,8 @@
 // src/program/serve/batch_plan.hpp - how a round's windows share a batch's rows (header-only, no GPU).
 #pragma once
 
+#include "basalt/kernels/window_segs.hpp"
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -13,7 +15,10 @@ namespace basalt::program::serve {
 /// The drafts to ask for the next window: up to one more than the window just verified used (at least 2), so a chained
 /// drafter's long window grows a row at a time where its drafts pay.  A block drafter makes its whole block in one pass and
 /// offers every draft of it; the drafts read back are as many as the session made.
-inline int drafts_ahead(int T, int most) { return std::clamp(std::max(T, 2), 1, most - 1); }
+inline int drafts_ahead(int T, int most) {
+    if (most <= 1) return 0;
+    return std::clamp(std::max(T, 2), 1, most - 1);
+}
 
 /// The most rows each active slot's window may take in a batch of `cap` rows. joint[i][k] is the chance slot i's drafts
 /// 0..k are all kept. With no more slots than rows, one pass serves them all: each slot takes one row, then each further
@@ -49,11 +54,13 @@ constexpr int kSpecMin = 2, kSpecMax = 4;
 /// batch slots there are), within `cap`: past it the least likely drafts beyond each slot's first kSpecMin come off first,
 /// then a row at a time from the slot with most, the later slot on a tie, down to one each. With more slots than rows
 /// each may take the cap.
-inline std::vector<int> batch_confident_shares(const std::vector<std::vector<double>>& joint, int slots, int cap) {
+inline std::vector<int> batch_confident_shares(const std::vector<std::vector<double>>& joint, int slots, int cap,
+                                               int active_slots = 0) {
     const size_t n = joint.size();
     if (n == 0) return {};
     if ((int) n > cap) return std::vector<int>(n, cap);
-    const double theta = std::max(0.05, kConfident * (double) n / (double) std::max<size_t>(n, (size_t) slots));
+    const size_t busy = active_slots > 0 ? std::max<size_t>(n, (size_t) active_slots) : n;
+    const double theta = std::max(0.05, kConfident * (double) busy / (double) std::max<size_t>(busy, (size_t) slots));
     std::vector<int> rows(n, 1);
     int total = 0;
     for (size_t i = 0; i < n; ++i) {
@@ -103,16 +110,25 @@ inline std::vector<int> batch_fair_shares(const std::vector<int>& want, int cap)
     return rows;
 }
 
-/// The windows of `rows` packed into groups of at most `cap` rows, first fit in slot order: each group starts at the
-/// first window not yet taken and takes every later one that still fits.
-inline std::vector<std::vector<size_t>> batch_groups(const std::vector<int>& rows, int cap) {
+/// The windows of `rows` packed into groups of at most `cap` rows and at most `max_segs` segments, first fit in slot
+/// order: each group starts at the first window not yet taken and takes every later one that still fits. Any window
+/// larger than `cap` runs alone in its own group rather than being dropped.
+inline std::vector<std::vector<size_t>> batch_groups(const std::vector<int>& rows, int cap,
+                                                     size_t max_segs = basalt::kernels::kWindowSegsMax) {
     std::vector<std::vector<size_t>> out;
+    const size_t seg_cap = std::max<size_t>(1, max_segs);
     std::vector<bool> taken(rows.size(), false);
     for (size_t first = 0; first < rows.size(); ++first) {
         if (taken[first]) continue;
         std::vector<size_t> group;
+        if (rows[first] > cap) {
+            group.push_back(first);
+            taken[first] = true;
+            out.push_back(std::move(group));
+            continue;
+        }
         int n = 0;
-        for (size_t i = first; i < rows.size(); ++i)
+        for (size_t i = first; i < rows.size() && group.size() < seg_cap; ++i)
             if (!taken[i] && n + rows[i] <= cap) {
                 group.push_back(i);
                 taken[i] = true;
@@ -121,6 +137,38 @@ inline std::vector<std::vector<size_t>> batch_groups(const std::vector<int>& row
         out.push_back(std::move(group));
     }
     return out;
+}
+
+/// Splits `rows` (with >= 2 windows) into two row-balanced microbatches of at most `cap` rows and `max_segs` segments
+/// each for 2-card split pipelining, keeping slot order inside each microbatch. Falls back to `batch_groups` when
+/// fewer than 2 windows exist or the windows do not fit into two groups.
+inline std::vector<std::vector<size_t>> split_pipeline_groups(const std::vector<int>& rows, int cap,
+                                                              size_t max_segs = basalt::kernels::kWindowSegsMax) {
+    if (rows.size() < 2) return batch_groups(rows, cap, max_segs);
+    const size_t seg_cap = std::max<size_t>(1, max_segs);
+    std::vector<size_t> ord(rows.size());
+    for (size_t i = 0; i < rows.size(); ++i) ord[i] = i;
+    std::stable_sort(ord.begin(), ord.end(), [&](size_t a, size_t b) { return rows[a] > rows[b]; });
+    std::vector<size_t> g[2];
+    int sum[2] = {0, 0};
+    for (const size_t idx : ord) {
+        const int r = rows[idx];
+        const int first = (sum[0] <= sum[1]) ? 0 : 1;
+        const int second = 1 - first;
+        if (g[first].size() < seg_cap && sum[first] + r <= cap) {
+            g[first].push_back(idx);
+            sum[first] += r;
+        } else if (g[second].size() < seg_cap && sum[second] + r <= cap) {
+            g[second].push_back(idx);
+            sum[second] += r;
+        } else {
+            return batch_groups(rows, cap, max_segs);
+        }
+    }
+    if (g[0].empty() || g[1].empty()) return batch_groups(rows, cap, max_segs);
+    std::sort(g[0].begin(), g[0].end());
+    std::sort(g[1].begin(), g[1].end());
+    return {std::move(g[0]), std::move(g[1])};
 }
 
 }  // namespace basalt::program::serve

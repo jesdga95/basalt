@@ -65,13 +65,20 @@ is slow (2.8 tok/s with 172.8 GiB of experts on the SSD, 121 GiB of RAM, 400 W +
 ## Cards
 
 `gpu` names the cards and `gpu-mode` what they do ([GPUs](../configuration/gpus.md)); `"gpu": "0,1", "gpu-mode": "peer"`, or `"gpu":
-"all"`. The model runs `peer` only, on up to five cards (the main card and four peers); `split` and `tensor` are refused with the
+"all"`. The model runs `peer` on up to five cards (the main card and four peers) and `split` on two; `tensor` is refused with the
 modes it runs.
 
 - **Peer:** each card after the main one holds the second-card experts of one contiguous block of layers, the blocks sized to each
   card's free memory (or by `gpu-share`) so that every layer keeps the same number of peer slots. A peer that would hold nothing is
-  refused. The peer computes its experts in every decode window and its share of each prompt chunk. An sm_89 peer is refused: its
-  kernels are built for sm_120 only.
+  refused. The peer computes its experts in every decode window and its share of each prompt chunk. An sm_89 peer is taken in a
+  `-DPEER_ADA=ON` build ([older peer card](../configuration/gpus.md#an-older-peer-card)). Best for strongly asymmetric pairs (such as a large main card with a smaller/slower peer) or
+  three to five cards.
+- **Split:** a two-card layer split: the first card runs embeddings, vision, and layers `0..cut-1`, the second runs layers `cut..39`
+  with the output head and sampling; each card runs its own expert tier over one shared CPU expert pool, and the DSpark drafter is
+  placed dynamically on whichever card balances memory better (streaming target features asynchronously across the cut). The cut is
+  chosen automatically from live free VRAM on cache-owning layer boundaries. Best for two symmetric smaller cards (such as two 16 GB
+  cards), where splitting dense weights and KV caches raises per-layer VRAM residency on both cards; on strongly asymmetric pairs,
+  `peer` stays faster because the slower card paces its layers.
 - **Quality:** against one card a peer differs at CPU-against-GPU expert rounding (KLD 0.01 on the reference's own picks, BF16 KLD gate
   0.2805 against 0.2794); the same text with the tier frozen.
 
@@ -125,9 +132,12 @@ Measured on the UD-IQ1_M pack, 400 W + 180 W, 121 GiB of RAM, `--pool-workers 8`
 
 Slots share one decode stream through the shared batch driver ([batching](../architecture/batching.md)), as on every model: a round
 runs the busy slots' windows as one batch of up to 8 rows. Each slot drafts as a single stream does, from the drafter's window
-rows of its own conversation. The slots share one drafter, so `--parallel` adds no drafter memory. A request alone in its slot
-gives the same greedy tokens as with `--parallel 1` (tiers pinned), and a batch's rows give bitwise their solo windows' picks and
-logits (`--diag-batch-check`, frozen tier).
+rows of its own conversation. The slots share one drafter, so more slots add no drafter memory. A request alone in its slot
+gives the same greedy tokens as with one slot (tiers pinned), and a batch's rows give bitwise their solo windows' picks and
+logits (`--diag-batch-check`, frozen tier). The slots' compressed caches come from one KV pool per card as each conversation
+grows, and a slot's prompt reads in 4,096-token chunks of the canonical grid with the other slots' windows between them
+([continuous batching](../architecture/continuous.md#experts-in-ram)). Up to 8 slots run at once with no setting, on one card or
+two alike (`--max-running` caps them); the expert tier is sized beside one conversation of the whole context, as with one slot.
 
 With experts in RAM a batch's rows reach a wider union of experts than one slot's window, and the 8-row cap trims each slot's
 drafts (about 2 rows a slot at four slots, against 6-row windows alone), so on two cards batching is slower than running each

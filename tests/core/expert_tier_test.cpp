@@ -2,6 +2,7 @@
 // stream with an admission threshold exactly as a host model of the rule does, and every resident slot holds the pack's bytes.
 #include "basalt/core/expert_tier.hpp"
 
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/platform/file.hpp"
@@ -283,7 +284,7 @@ int main() {
             int before[kLayers];
             for (int l = 0; l < kLayers; ++l) before[l] = held(l);
             size_t free_b = 0, total_b = 0;
-            cudaMemGetInfo(&free_b, &total_b);
+            core::gpu_mem_info(&free_b, &total_b);
             const uint64_t arena = (uint64_t) full * blob;
             CHECK(tier.lend((uint64_t) free_b - tier.free_floor() + arena / 2));
             const int64_t kept = tier.slots();
@@ -303,7 +304,7 @@ int main() {
             CHECK(bytes_right());
             CHECK(tier.slots() == kept);
             // A retry can borrow another segment while preserving the newest experts in the smaller arena.
-            CHECK(cudaMemGetInfo(&free_b, &total_b) == cudaSuccess);
+            CHECK(core::gpu_mem_info(&free_b, &total_b) == cudaSuccess);
             CHECK(tier.lend((uint64_t) free_b - tier.free_floor() + spec.lend_segment));
             CHECK(tier.slots() > 0 && tier.slots() < kept);
             for (int l = 0; l < kLayers; ++l) CHECK(tier.locate(l, last[l][3]).dev != nullptr);
@@ -314,11 +315,11 @@ int main() {
             CHECK(bytes_right());
             for (int l = 0; l < kLayers; ++l) CHECK(held(l) == before[l]);
             // a lend that the arena cannot cover gives nothing up
-            cudaMemGetInfo(&free_b, &total_b);
+            core::gpu_mem_info(&free_b, &total_b);
             CHECK(!tier.lend((uint64_t) free_b - tier.free_floor() + 4 * arena));
             CHECK(tier.slots() == full);
             // a part lent, then all of it (a prompt that needs more): reclaim opens the whole arena, which lends in parts again
-            cudaMemGetInfo(&free_b, &total_b);
+            core::gpu_mem_info(&free_b, &total_b);
             CHECK(tier.lend((uint64_t) free_b - tier.free_floor() + arena / 2));
             tier.lend_all();
             CHECK(tier.slots() == 0 && !tier.partial_lend());
@@ -326,7 +327,7 @@ int main() {
             CHECK(tier.slots() == full && tier.partial_lend());
             run(400);
             CHECK(bytes_right());
-            cudaMemGetInfo(&free_b, &total_b);
+            core::gpu_mem_info(&free_b, &total_b);
             CHECK(tier.lend((uint64_t) free_b - tier.free_floor() + arena / 2));
             CHECK(tier.slots() > 0 && tier.slots() < full);
             CHECK(bytes_right());
@@ -379,7 +380,7 @@ int main() {
         // the card is left room for only some of the homes
         size_t free1 = 0, total1 = 0;
         cudaSetDevice(1);
-        cudaMemGetInfo(&free1, &total1);
+        core::gpu_mem_info(&free1, &total1);
         cudaSetDevice(0);
         const uint64_t keep = (uint64_t) 20 << 20;   // what the card leaves for homes above its own buffers: a few of the 48
         spec.peer_reserve_mib = (int) ((free1 - keep) >> 20);
