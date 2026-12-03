@@ -503,7 +503,7 @@ public:
                 open_prompt_path(plan_tokens);
                 if (plan_tokens >= kLendTierTokens) lend_tiers();
                 // the caches take their memory before the prompt workspaces do
-                if (!ensure_positions(r.pos + r.n_tokens, err)) return prompt_failed(err);
+                if (!ensure_positions(r.pos + r.n_tokens, err)) return positions_failed(err);
                 if (!prefill_ && !make_prefill_fit(plan_tokens, err)) {
                     // a long context's caches left no room: a short tail (< 16 tokens) takes the decode path, a longer read the tier's memory
                     if (r.n_tokens < kStepTailTokens) {
@@ -515,7 +515,7 @@ public:
                     err.clear();
                     short_prompt_ = false;
                     lend_tiers();
-                    if (!make_prefill_fit(plan_tokens, err)) return prompt_failed(err);
+                    if (!make_prefill_fit(plan_tokens, err)) return prompt_no_room(err);
                 }
                 prefill_->progress = r.progress;
                 prefill_->live = r.live;
@@ -901,12 +901,12 @@ public:
         reopen_plan_ = 0;
         in_prompt_ = true;   // keep prompt state across text -> image -> text so trailing text chunks do not forget mid-prompt
         open_prompt_path(n_rows);
-        if (!ensure_positions(pos + n_rows, err)) return prompt_failed(err);
+        if (!ensure_positions(pos + n_rows, err)) return positions_failed(err);
         if (!prefill_ && !make_prefill_fit(n_rows, err)) {
             err.clear();
             short_prompt_ = false;
             lend_tiers();
-            if (!make_prefill_fit(n_rows, err)) return prompt_failed(err);
+            if (!make_prefill_fit(n_rows, err)) return prompt_no_room(err);
         }
         tap_features();
         if (!prefill_->run_embeddings(rows, n_rows, pos, hist_, err)) return prompt_failed(err);
@@ -1218,8 +1218,9 @@ private:
     }
 
     // A prompt that cannot run gives its workspaces back and lets the tier take the memory again, so the engine holds
-    // nothing for it; the request fails with `err` and the next one starts clean.
-    model::Result prompt_failed(const std::string& err) {
+    // nothing for it; the request fails with `err` and the next one starts clean. `status` Refused: there was no room
+    // for it now (the workspaces or the KV pool), and the engine serves on (a batch admission waits for a slot to end).
+    model::Result prompt_failed(const std::string& err, model::Status status = model::Status::Error) {
         in_prompt_ = false;
         reopen_plan_ = 0;
         for (int c = 0; c < nc_; ++c) cudaStreamSynchronize(stream_on(c));
@@ -1233,7 +1234,14 @@ private:
             if (!t->reclaim(e)) basalt::log::warn("basalt deepseek41", "VRAM expert tier stays closed: %s", e.c_str());
             t->grow();
         }
-        return {model::Status::Error, err};
+        return {status, err};
+    }
+    // The caches' positions or the prompt workspaces found no room: refused, as kv_back refuses a short pool.
+    model::Result prompt_no_room(const std::string& err) { return prompt_failed(err, model::Status::Refused); }
+    model::Result positions_failed(const std::string& err) {
+        for (int c = 0; c < nc_; ++c)
+            if (op_[(size_t) c]->kv_pool_short()) return prompt_no_room(err);
+        return prompt_failed(err);
     }
 
     void open_prompt_path(int n_tokens) {

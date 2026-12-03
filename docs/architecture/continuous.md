@@ -26,7 +26,8 @@ one. It builds on [batched decoding](batching.md): the rounds, the driver and th
   read's thread can wait on a window kernel); a model that reads between windows or alone says so (`ModelAdapter::reads_beside`)
   and keeps lazy loading.
 - **Admission by pages.** A request is admitted when the pool backs its whole prompt and first window (`admit_room`, vLLM's
-  full-prompt check); otherwise it waits (`BWAIT`). The server's lines are first come, first served (vLLM's FCFS): once a
+  full-prompt check); otherwise it waits (`BWAIT`), as does one whose prompt read finds no room beside the running slots (a
+  refused chunk: its prompt workspaces). The server's lines are first come, first served (vLLM's FCFS): once a
   request waits for room only the oldest asks again, and no request passes an older one for a slot. Idle conversations
   leave VRAM for it first, to RAM or disk.
 - **Swap preemption.** When the pool cannot back a running slot's next window, the newest running slot is preempted: its
