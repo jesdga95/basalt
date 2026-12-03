@@ -23,16 +23,16 @@ __global__ void __launch_bounds__(kDmThreads, 4) dm_peer_kernel(DmPeerArgs a) {
     DmShared& sm = su.d;
     __shared__ uint32_t s_seq;
     __shared__ int32_t s_ok;
-    __shared__ float s_part[MIX ? kVerifyMaxT : 1][kDmThreads / 32];
+    __shared__ float s_part[MIX ? kVerifyDmMaxT : 1][kDmThreads / 32];
     const int tid = threadIdx.x;
     const int nb = gridDim.x;
     float* gate = (float*) a.scratch;
     float* up = gate + (size_t) kDmCap * a.n_ff;
     block_q8_1* xq0 = (block_q8_1*) (up + (size_t) kDmCap * a.n_ff);
-    DmRing* hdr = (DmRing*) (xq0 + (size_t) kVerifyMaxT * (a.n_embd / 32));
+    DmRing* hdr = (DmRing*) (xq0 + (size_t) kVerifyDmMaxT * (a.n_embd / 32));
     unsigned int* done = (unsigned int*) (hdr + 1);
     float* wlog = (float*) (done + kDmCap + 4);
-    unsigned long long* wlist = (unsigned long long*) (wlog + kVerifyMaxT * kDmPredExperts);
+    unsigned long long* wlist = (unsigned long long*) (wlog + kVerifyDmMaxT * kDmPredExperts);
     // with the warm-up the rings alternate two row buffers: the router pass may still read a ring's rows while
     // block 0 fetches the next ring's
     block_q8_1* xq2 = (block_q8_1*) (wlist + kDmCap);
@@ -76,7 +76,7 @@ __global__ void __launch_bounds__(kDmThreads, 4) dm_peer_kernel(DmPeerArgs a) {
                 if (v == 0xffffffffu) {
                     if (tid == 0) hdr->n_tok = -1;
                 } else {
-                    const int nt = min((int) ((v >> 16) & 0xffu), kVerifyMaxT);
+                    const int nt = min((int) ((v >> 16) & 0xffu), kVerifyDmMaxT);
                     if (MIX && ((v >> 30) & 1u)) {   // the q8_1 rows and the fp32 rows (the gates' input)
                         const uint4* xs = (const uint4*) (a.mxq_m + (size_t) s * a.xq_stride);
                         const int n16 = nt * (a.n_embd / 32) * (int) sizeof(block_q8_1) / 16;
@@ -106,7 +106,7 @@ __global__ void __launch_bounds__(kDmThreads, 4) dm_peer_kernel(DmPeerArgs a) {
                 if (tid < 128)   // one 128-thread item per (value head, rank), grid-strided
                     for (int it = blockIdx.x; it < 4 * R.h_v; it += nb) {
                         if (it != (int) blockIdx.x) rec_sync<true>();
-                        rec_block<kVerifyMaxT, 10, true, true>(R, mt, it >> 2, it & 3, su.r, nullptr);
+                        rec_block<kVerifyDmMaxT, 10, true, true>(R, mt, it >> 2, it & 3, su.r, nullptr);
                     }
                 if (!dm_grid_sync(w, bar, ++bars * (unsigned int) nb, &s_ok)) return;
                 stamp(a.steps + s, 2);
@@ -157,7 +157,7 @@ __global__ void __launch_bounds__(kDmThreads, 4) dm_peer_kernel(DmPeerArgs a) {
                 const uint4* src = (const uint4*) (a.rings_m + s);
                 const uint4* xs = (const uint4*) (a.xq_m + (size_t) s * a.xq_stride);
                 constexpr int h16 = (int) (sizeof(DmRing) / 16);
-                const int n16 = h16 + min(nt, kVerifyMaxT) * (a.n_embd / 32) * (int) sizeof(block_q8_1) / 16;
+                const int n16 = h16 + min(nt, kVerifyDmMaxT) * (a.n_embd / 32) * (int) sizeof(block_q8_1) / 16;
                 // a thread's loads all go out before its first store: one round trip over the link, not one a pass
                 constexpr int kLd = 4;
                 for (int i0 = tid; i0 < n16; i0 += kLd * kDmThreads) {
@@ -184,13 +184,13 @@ __global__ void __launch_bounds__(kDmThreads, 4) dm_peer_kernel(DmPeerArgs a) {
         stamp(s, 1);
         if (hdr->n_tok < 0) return;              // released: the window is being abandoned
         const bool warm_next = warm && s + 1 < a.steps && blockIdx.x != 0;
-        const int w_tok = min(hdr->n_tok, kVerifyMaxT), w_layer = hdr->layer;
+        const int w_tok = min(hdr->n_tok, kVerifyDmMaxT), w_layer = hdr->layer;
         if (hdr->n_peer == 0) {                  // block 0 rewrites the header next ring
             if (!dm_grid_sync(w, bar, ++bars * (unsigned int) nb, &s_ok)) return;
             if (warm_next) dm_warm(a, sm, xq, w_tok, w_layer, ring + 1u, wlog, wlist, 0u);
             continue;
         }
-        const int n_tok = min(hdr->n_tok, kVerifyMaxT), layer = hdr->layer, n = n_tok * a.k;
+        const int n_tok = min(hdr->n_tok, kVerifyDmMaxT), layer = hdr->layer, n = n_tok * a.k;
         w.layer = layer; w.n_tok = n_tok; w.n = n;
         unsigned long long blob = 0ull;   // a peer entry's blob, loaded while the block groups
         if (tid < n) {
