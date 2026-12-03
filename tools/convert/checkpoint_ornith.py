@@ -54,20 +54,31 @@ MOE_RULES.update({
 })
 
 
+def _body_expert_job(args):
+    """The body's experts, NVFP4 as stored: each blob [gate | up | down] and the FP32 scale tail, padded.
+
+    checkpoint.py's expert job writes the blob unpadded; MMQ strides experts in whole 144-byte blocks, so each
+    expert's blob is padded to that multiple (the layout's blob_bytes).
+    """
+    entries, n, pad = args[0], args[1], args[2]
+    b = C._expert_job((entries, n))
+    if isinstance(b, str):
+        return b
+    per = len(b) // n
+    return b"".join(b[i * per:(i + 1) * per] + bytes(pad) for i in range(n))
+
+
 def _mtp_expert_job(args):
     """The next-token block's experts, BF16 -> NVFP4 on the GPU: blobs [gate | up | down] and the FP32 scale tail.
 
     The same rounding as the 27B pack (the NVFP4 checkpoint's own): per matrix the tensor scale amax / (6 x 448),
     per 16 values the UE4M3 scale of least squared error near amax / 6.
     """
-    paths, offs, rows, cols, e0, e1, pad = args
+    entries, n, pad = args[0], args[1], args[2]
     out = []
-    for e in range(e0, e1):
-        mats = ((paths[0], offs[0] + e * rows[0] * cols[0] * 2, rows[0], cols[0]),
-                (paths[1], offs[1] + e * rows[1] * cols[1] * 2, rows[1], cols[1]),
-                (paths[2], offs[2] + e * rows[2] * cols[2] * 2, rows[2], cols[2]))
+    for e in range(n):
         tail = []
-        for path, off, r, c in mats:
+        for path, off, r, c in entries[e]:
             u = np.fromfile(path, dtype="<u2", count=r * c, offset=off)
             x = S._bf16_to_f32(u).reshape(r, c)
             if not np.isfinite(x).all():
@@ -169,32 +180,26 @@ class OrnithPlan(Q.Plan):
         return kv
 
     def _chunks(self, pool, layers):
-        """The `experts` (NVFP4, as stored) and `mtp/experts` (BF16, rounded on the GPU) blobs."""
+        """The `experts` (NVFP4, as stored) or `mtp/experts` (BF16, rounded on the GPU) blobs of these layers.
+
+        The two sections differ in the checkpoint's form, so in the job they get, but both lay their blobs out
+        the same way: [gate | up | down] and the FP32 scale tail, padded to the 144-byte multiple MMQ strides
+        experts in.
+        """
+        mtp = bool(layers) and layers[0] >= self.n_layers
+
         def jobs():
             for l in layers:
                 entries = self.experts[l]
-                if l < self.n_layers:
-                    for e in range(0, self.n_expert, EXPERTS_PER_JOB):
-                        yield (entries[e:e + EXPERTS_PER_JOB], min(EXPERTS_PER_JOB, self.n_expert - e))
-                else:
-                    for e in range(0, self.n_expert, EXPERTS_PER_JOB):
-                        sub = entries[e:e + EXPERTS_PER_JOB]
-                        paths = tuple(x[0][0] for x in sub[0])
-                        offs = tuple(x[0][1] for x in sub[0])
-                        rows = tuple(x[0][2] for x in sub[0])
-                        cols = tuple(x[0][3] for x in sub[0])
-                        yield (paths, offs, rows, cols, e, min(e + EXPERTS_PER_JOB, self.n_expert), self.pad)
-        mtp_layers = [l for l in layers if l >= self.n_layers]
-        if mtp_layers:
-            for b in S.bounded_imap(pool, _mtp_expert_job, (j for j in jobs() if len(j) == 7), 4 * 24):
-                if isinstance(b, str):
-                    raise S.ConvertError(b)
-                yield b
-        else:
-            for b in S.bounded_imap(pool, C._expert_job, jobs(), 4 * 24):
-                if isinstance(b, str):
-                    raise S.ConvertError(b)
-                yield b
+                for e in range(0, self.n_expert, EXPERTS_PER_JOB):
+                    n = min(EXPERTS_PER_JOB, self.n_expert - e)
+                    yield (entries[e:e + n], n, self.pad)
+
+        job = _mtp_expert_job if mtp else _body_expert_job
+        for b in S.bounded_imap(pool, job, jobs(), 4 * 24):
+            if isinstance(b, str):
+                raise S.ConvertError(b)
+            yield b
 
     def _layout(self, layers):
         total = len(layers) * self.n_expert * self.blob
