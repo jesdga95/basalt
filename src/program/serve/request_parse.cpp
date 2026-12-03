@@ -191,7 +191,9 @@ Flow Request::parse() {
                 ids.assign(it->second.ids.begin(), it->second.ids.end());
                 std::vector<int64_t> more;
                 ids_ok = *after != '+' || cli::parse_i64_list(after + 1, more, pe);
-                if (!more.empty()) req_reply = (int64_t) it->second.ids.size();   // what follows the held prompt is the reply so far
+                // what follows the held prompt is the reply so far, unless reply=N says it began earlier (the held
+                // prompt of a pass after a thinking budget holds the reply before the pass)
+                if (!more.empty() && req_reply < 0) req_reply = (int64_t) it->second.ids.size();
                 ids.insert(ids.end(), more.begin(), more.end());
             }
         } else {
