@@ -32,7 +32,7 @@ namespace basalt::spec {
 
 class DraftPolicy {
 public:
-    static constexpr int kMaxT = 16;
+    static constexpr int kMaxT = 32;
     static constexpr int kBuckets = 4;
 
     /// `timed` false: round times are not read, every round costs the prior shape of its size, so the picks follow the

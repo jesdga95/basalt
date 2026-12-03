@@ -125,6 +125,15 @@ class Completions(RawApi):
                 status, _ = self.post("/v1/completions", json.loads(json.dumps({"prompt": "x", "max_tokens": 4, **body})))
                 self.assertEqual(status, 400)
 
+    def test_a_bad_stop_or_max_tokens_is_a_400_streamed_or_not(self):
+        bad = ({"stop": ["a", "b", "c", "d", "e"]}, {"stop": ["a", 1]}, {"max_tokens": [1]}, {"max_tokens": True},
+               {"max_tokens": 1.5}, {"max_tokens": "3"}, {"max_tokens": -5})
+        for body in bad:
+            for stream in (False, True):
+                with self.subTest(body=body, stream=stream):
+                    status, _ = self.post("/v1/completions", {"prompt": "x", "max_tokens": 4, "stream": stream, **body})
+                    self.assertEqual(status, 400)
+
     def test_suffix_is_read_after_the_prompt_and_is_not_the_completion(self):
         prompt, suffix = "The hero opened the door and", ". Then he left."
         status, body = self.completion(prompt=prompt, suffix=suffix)

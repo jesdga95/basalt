@@ -69,7 +69,7 @@ width from the pack; the GDN and attention kernels are shared with Flash-Next.
 
 ## Drafting
 
-On by default with the pack's drafter; `--spec N` caps the window (default 16, at most 16), `--spec 0` turns it off. The block
+On by default with the published DFlash 2 pack's drafter; `--spec N` caps the window (default 16, at most 16), `--spec 0` turns it off. The block
 drafter runs its block of 8 rows, and a wider block (up to the window) after windows whose drafts were all taken, and offers
 every draft of the block; the draft policy reads each draft's confidence to pick the window. Without it the MTP layer drafts one
 token per step. `--suffix-draft N` (default 3, `0` = off)
@@ -78,6 +78,28 @@ Output is exactly plain decoding's: a row's arithmetic does not depend on the wi
 A sampled request without a `seed` draws the block drafter's drafts and keeps them by speculative sampling: its tokens follow the
 model's distribution exactly, and more drafts are kept than the drafter's best guesses would give
 ([precision](../precision/qwen38-27b.md#sampling-with-drafts)).
+
+The optional [UBTree drafter](https://huggingface.co/inclusionAI/Qwen3.8-27B-UBTree) converts with the same `--drafter`
+option ([conversion](../model-file/qwen38-27b.md#ubtree-drafter)). Its trained block has 16 positions and 64 candidates
+per depth. The selector builds a tree of 16 verification nodes by default; `--spec` caps that budget, up to 32.
+A tree consisting of one chain uses the ordinary causal verifier; branches use ancestor-masked attention and recurrent
+state updates. Sampled requests use causal chains; narrow lists without a seed use rejection sampling.
+The draft backbone batches across slots; pending trees verify individually. Tree arithmetic can change rounding and
+greedy output ([precision](../precision/qwen38-27b.md#ubtree-verification)).
+
+One RTX 5090 at 475 W, int8 KV, default windows, ABBA followed by BAAB (four cold engine runs per pack,
+standard fixture order), mean tok/s and sample standard deviation:
+
+| Fixture | DFlash 2 | UBTree |
+| --- | ---: | ---: |
+| Conversation | 299 ± 22 | 311 ± 7 |
+| Structured | 809 ± 7 | 810 ± 11 |
+| Prose | 216 ± 3 | 226 ± 9 |
+
+Structured throughput is tied within the observed spread. A small reasoning spot check, the first four
+`HuggingFaceH4/MATH-500` test problems (revision `6e4ed1a2`), thinking enabled, greedy, stop at EOS, cap 8,192,
+gave pooled decode throughput of 475 versus 433 tok/s in ABBA runs. Both packs gave the expected four final answers;
+generated lengths differed. This spot check is not a full MATH-500 evaluation.
 
 ## Cards
 

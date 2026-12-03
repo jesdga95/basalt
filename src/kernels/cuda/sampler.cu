@@ -48,6 +48,10 @@
 namespace basalt::kernels {
 namespace {
 
+__device__ __forceinline__ uint64_t row_counter(const SamplerParams& p, int t) {
+    return p.counter + (uint64_t) (p.row_offsets ? p.row_offsets[t] : t);
+}
+
 // `count_in_history` and the penalty application, transcribed from `llama_sampler_penalties_apply`.
 // The repeat penalty MULTIPLIES for non-positive logits and DIVIDES for positive ones - dividing
 // unconditionally is the natural reading of the source paper and it INVERTS the penalty on half the
@@ -365,12 +369,12 @@ __device__ int drawn_pick(const int* ids, Prob prob, int n, const SamplerParams&
     for (int i = 0; i < n; ++i)
         if (ids[i] == d) { pd = prob(i); break; }
     const double qd = q_of(d);
-    const float keep = philox_uniform(p.seed, p.counter + (uint64_t) t, kPhiloxKeep);
+    const float keep = philox_uniform(p.seed, row_counter(p, t), kPhiloxKeep);
     if (qd > 0.0 && (pd >= qd || (double) keep * qd < pd)) return d;
     double mass = 0.0;
     for (int i = 0; i < n; ++i) mass += fmax(prob(i) - q_of(ids[i]), 0.0);
     if (!(mass > 0.0)) return pick;
-    const double thr = (double) philox_uniform(p.seed, p.counter + (uint64_t) t) * mass;
+    const double thr = (double) philox_uniform(p.seed, row_counter(p, t)) * mass;
     double cum = 0.0;
     int last = -1;
     for (int i = 0; i < n; ++i) {
@@ -477,7 +481,7 @@ __device__ __forceinline__ int tail_list_filters(float* x, int* ids, int k, int 
 __device__ __forceinline__ int tail_xtc(float* x, int* ids, int n_keep, const SamplerParams& p, int t, double* scr) {
     const int lane = (int) (threadIdx.x & 31);
     if (p.xtc_prob <= 0.0f || p.xtc_thresh > 0.5f || n_keep < 2) return n_keep;
-    const float u = philox_uniform(p.seed, p.counter + (uint64_t) t, kPhiloxXtc);
+    const float u = philox_uniform(p.seed, row_counter(p, t), kPhiloxXtc);
     if (u > p.xtc_prob) return n_keep;
     float mx = x[0];
     for (int i = 1; i < n_keep; ++i) mx = fmaxf(mx, x[i]);
@@ -608,7 +612,7 @@ __device__ void sampled_tail_warp(int* sel_ids, float* sel_logit, int k, const S
     for (int i = lane; i < n_keep; i += 32) ex[i] = ex[i] / sum;
     __syncwarp();
     if (lane == 0) {
-        const float u = philox_uniform(p.seed, p.counter + (uint64_t) t);
+        const float u = philox_uniform(p.seed, row_counter(p, t));
         double cum = 0.0;
         int pi = n_keep > 0 ? n_keep - 1 : 0;
         int pick = sel_ids[pi];
@@ -1215,7 +1219,7 @@ __device__ void sampled_tail_pair(TailShared& ts, int k, const SamplerParams& p,
     if (lane < n_keep) ts.e2[lane] = ts.e2[lane] / sum2;
     __syncwarp();
     if (lane == 0) {
-        const float u = philox_uniform(p.seed, p.counter + (uint64_t) t);
+        const float u = philox_uniform(p.seed, row_counter(p, t));
         int pi = n_keep > 0 ? n_keep - 1 : 0;
         bool found = false;
         ordered_scan(ts.e2, n_keep, [&](int i, double cum) {
@@ -1586,7 +1590,7 @@ sampler_wide_search_kernel(const unsigned* __restrict__ keys, const int* __restr
         }
         return;
     }
-    const double thr = (double) philox_uniform(p.seed, p.counter + (uint64_t) t) * r.total2;
+    const double thr = (double) philox_uniform(p.seed, row_counter(p, t)) * r.total2;
     double cum = pre[(size_t) t * kWideChunks + c];
     for (int i = lo; i < hi; ++i) {
         cum += er[i];
@@ -1752,7 +1756,8 @@ void sample_wide(const float* logits, int n_tokens, int n_vocab, const int* hist
     for (int t0 = 0; t0 < n_tokens; t0 += kWideRows) {
         const int R = n_tokens - t0 < kWideRows ? n_tokens - t0 : kWideRows;
         SamplerParams pr = p;
-        pr.counter = p.counter + (uint64_t) t0;   // row t0 + t draws Philox(seed, counter + t0 + t)
+        if (p.row_offsets) pr.row_offsets = p.row_offsets + t0;
+        else pr.counter = p.counter + (uint64_t) t0;   // row t0 + t draws Philox(seed, counter + t0 + t)
         sampler_wide_keys_kernel<<<dim3((unsigned) nb, (unsigned) R), kWideKeyThreads, 0, cs>>>(
             logits + (size_t) t0 * n_vocab, n_vocab, hist ? history + (size_t) t0 * history_len : nullptr, history_len,
             pr, k, w.keys_in, w.ids_in, w.rows);
