@@ -813,6 +813,7 @@ add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/dense_ops.cu
                         src/kernels/cuda/moe_ffn.cu
                         src/kernels/cuda/gqa_attn.cu
+                        src/kernels/cuda/kv_select.cu
                         src/kernels/cuda/nvfp4_planes.cu
                         src/kernels/cuda/mhc.cu
                         src/kernels/cuda/mhc_plain.cu
@@ -1309,6 +1310,10 @@ add_executable(gqa_far_parity tests/kernels/gqa_far_parity.cpp)
 target_link_libraries(gqa_far_parity PRIVATE kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME gqa_far_parity COMMAND gqa_far_parity)
 set_tests_properties(gqa_far_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+add_executable(kv_select_parity tests/kernels/kv_select_parity.cpp)
+target_link_libraries(kv_select_parity PRIVATE kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME kv_select_parity COMMAND kv_select_parity)
+set_tests_properties(kv_select_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
 # the block drafters' window attention at the DSpark geometry (--bench times the full layer's call at 4K..160K cells)
 add_executable(gqa_window_parity tests/kernels/gqa_window_parity.cpp)
 target_link_libraries(gqa_window_parity PRIVATE kernels ${_gpu_runtime_target})

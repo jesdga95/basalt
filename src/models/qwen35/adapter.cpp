@@ -862,6 +862,7 @@ public:
         else if (a == "--spec") { o.spec = std::atoi(args.next("--spec")); o.spec_given = true; }
         else if (a == "--kv") o.kv = args.next("--kv");
         else if (a == "--kv-resident") o.kv_resident = std::atoll(args.next("--kv-resident"));
+        else if (a == "--kv-select") o.kv_select = std::atoi(args.next("--kv-select"));
         else if (a == "--suffix-draft") o.suffix_draft = std::max(0, std::atoi(args.next("--suffix-draft")));
         else if (a == "--draft-log") basalt::core::diagnostics().draft_log = args.next("--draft-log");
         else return false;
@@ -889,6 +890,12 @@ public:
                                (long long) o.kv_resident);
             return 2;
         }
+        if (o.kv_select < 0 || (o.kv_select > 0 && (o.kv_resident <= 0 || o.kv == "nvfp4" || o.kv == "k8v5"))) {
+            basalt::log::error("basalt qwen35", "--kv-select %d: blocks kept per KV head with --kv-resident and an fp16 or int8 cache",
+                               o.kv_select);
+            return 2;
+        }
+        dense::kv_select_config().blocks = o.kv_select;
         if (o.spec_given && (o.spec < 0 || o.spec > 16)) {
             basalt::log::error("basalt qwen35", "--spec %d: 0 (off) to 16", o.spec);
             return 2;

@@ -13,6 +13,7 @@
 #include "basalt/model/multi_gpu.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/gdn_window.hpp"
+#include "basalt/kernels/kv_select.hpp"
 #include "basalt/model/adapter.hpp"
 
 #include <cstdint>
@@ -197,6 +198,19 @@ uint64_t stage_main_bytes(const Geometry& g, const BlockDrafter& drafter);
 /// Main-card bytes a prompt split keeps (its hand-off buffers and the drafter features it holds back); 0 when a context of
 /// `max_context` cells is too short for one.
 uint64_t prompt_split_main_bytes(const Geometry& g, const BlockDrafter& drafter, int64_t max_context);
+/// Sparse reads of a streamed cache (kernels/kv_select.hpp): the blocks a decode window keeps per KV head (0: it reads
+/// every far cell).  Process-wide, set from the flags before the memory is planned.
+struct KvSelectConfig {
+    int blocks = 0;
+    int block = kernels::kKvSelectBlock;
+    int local = kernels::kKvSelectLocal;
+    float alpha = kernels::kKvSelectAlpha;
+};
+KvSelectConfig& kv_select_config();
+/// Device bytes the selection adds per attention layer (the blocks' boxes and its block cache) and per session (scores,
+/// lists); 0 when it is off or nothing streams.
+uint64_t kv_select_layer_bytes(const Geometry& g, int64_t max_context, int kv, int64_t kv_resident);
+uint64_t kv_select_session_bytes(const Geometry& g, int64_t max_context, int64_t kv_resident);
 /// The cells of each attention layer a session keeps on the card (kv_resident's rule).
 int64_t resident_cells(int64_t max_context, int64_t kv_resident);
 /// Device bytes one session takes (its KV cells on the card, recurrent states and window rows) on a card that holds layers

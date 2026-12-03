@@ -99,6 +99,35 @@ contain 0). Its p99.9 is lower than both (0.67 against 0.69 and 0.74) and one ro
 and 6.67). Two runs of one format, and T 3 windows against T 1 (5,100 of 5,100 rows), are row-for-row identical. At 16,384 tokens prefill is 11,256 tok/s against int8's 14,126
 and fp16's 12,246; struct decode is 789 tok/s against 811 and 830.
 
+## Sparse reads of a streamed cache
+
+`--kv-select N` (with `--kv-resident` and `--kv fp16` or `int8`; off by default) reads, past the positions on the card,
+only part of the positions in RAM: per KV head the N blocks of 64 positions whose box (the min and max of K per
+dimension, fp16, rounded outward) scores best against each row's queries (q . mid + 0.25 |q| . rad, the best over the
+group's query heads), merged over the window's rows (at most 2 N per head), and the newest 1,024 positions. The kept
+blocks are cached on the card per layer (two windows' picks), so earlier windows' blocks are read too while nothing
+replaces them. The positions on the card are read in full, the rows that are read are read exactly (the same bytes, fp32
+dot products and softmax), and prompt chunks read every position: the loss is the attention the left-out positions
+would get. With every block kept the output is bitwise that of the whole cache (`kv_select_parity`).
+
+Teacher-forced against the whole cache read (not against BF16), the same engine and pack, `--kv int8 --kv-resident
+16384`: 6 books from PG19's test split read to 100,000 tokens (3) or 200,000 (3), then their next 2,047 tokens scored
+through decode windows of 4 rows (16: in parentheses); 12,282 rows, error bars from a bootstrap over blocks of 256 rows:
+
+| `--kv-select` | KLD mean | Top-1 | PPL ratio |
+| --- | ---: | ---: | ---: |
+| 16 | 0.0187 +- 0.0017 | 93.7 % | 1.009 |
+| 32 | 0.0088 +- 0.0009 (0.0107) | 95.7 % (95.3 %) | 0.999 (1.003) |
+| 64 | 0.0050 +- 0.0005 | 96.7 % | 0.998 |
+
+Free generation shows a cost these numbers do not: in greedy continuations (400 tokens) of the same 6 books the model
+repeated a passage of the prompt word for word in one book with `--kv-select 32` (91 % of the reply) and in another
+with 64 (68 %); reading the whole cache it never did. It does not depend on the window's rows (`--spec 0` repeats too),
+on the block cache, or on the newest positions read (4,096 or 8,192 instead of 1,024 repeat too), and block summaries
+(each left-out block read as one cell of its mean K and V, weighted as its 64) did not stop it. With `--kv-resident
+81920` the 100,000-token book still repeated; with 98,304 (every position but the last 1,700 on the card, all of them
+kept) none of the 6 books did. Keep as many positions on the card as fit; `--kv-select` serves the part past them.
+
 ## Two cards
 
 `gpu-mode peer` and `gpu-mode split` give the tokens of one card, greedy, at 65,536 context on conversation, struct, prose and a

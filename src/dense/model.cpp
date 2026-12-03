@@ -353,6 +353,30 @@ uint64_t shared_bytes(const Geometry& g, int64_t max_context, int kv, int64_t kv
     return window_bytes(g, BlockDrafter{}, max_context) + chunk_bytes(g, kMinChunk) + stage + kv8 + (512ull << 20);
 }
 
+KvSelectConfig& kv_select_config() {
+    static KvSelectConfig c;
+    return c;
+}
+
+uint64_t kv_select_layer_bytes(const Geometry& g, int64_t max_context, int kv, int64_t kv_resident) {
+    const KvSelectConfig& c = kv_select_config();
+    const int64_t at = resident_cells(max_context, kv_resident);
+    if (c.blocks <= 0 || at >= max_context) return 0;
+    const uint64_t nb = (uint64_t) kernels::kv_select_max_blocks(max_context, at, c.block);
+    const uint64_t slots = (uint64_t) kernels::kv_select_slots(g.n_kv, c.blocks, c.block, c.local);
+    const uint64_t rows = (uint64_t) kernels::kv_select_compact_rows(g.n_kv, c.blocks, c.block, c.local, kWindow);
+    return 2 * nb * g.n_kv * g.head_dim * 2 + nb * 4 + slots * 8 + 32 + rows * cell_bytes(g, kv) + 10 * 256;
+}
+
+uint64_t kv_select_session_bytes(const Geometry& g, int64_t max_context, int64_t kv_resident) {
+    const KvSelectConfig& c = kv_select_config();
+    const int64_t at = resident_cells(max_context, kv_resident);
+    if (c.blocks <= 0 || at >= max_context || g.attn_layers() == 0) return 0;
+    const uint64_t nb = (uint64_t) kernels::kv_select_max_blocks(max_context, at, c.block);
+    const uint64_t slots = (uint64_t) kernels::kv_select_slots(g.n_kv, c.blocks, c.block, c.local);
+    return nb * g.n_kv * kWindow * 4 + nb * 4 + slots * 16 + 16 + 5 * 256;
+}
+
 uint64_t session_host_bytes(const Geometry& g, int64_t max_context, int kv, int64_t kv_resident) {
     return (uint64_t) (max_context - resident_cells(max_context, kv_resident)) * g.attn_layers() * cell_bytes(g, kv);
 }
@@ -362,11 +386,12 @@ uint64_t session_layer_bytes(const Geometry& g, int il, int64_t max_context, int
         const uint64_t C = (uint64_t) g.conv_channels();
         return 2 * ((uint64_t) g.gdn_state * g.gdn_v_heads * g.gdn_state + C * 3) * 4;
     }
-    return (uint64_t) resident_cells(max_context, kv_resident) * cell_bytes(g, kv) + 4 * 256;
+    return (uint64_t) resident_cells(max_context, kv_resident) * cell_bytes(g, kv) + 4 * 256 +
+           kv_select_layer_bytes(g, max_context, kv, kv_resident);
 }
 
 uint64_t session_bytes(const Geometry& g, int64_t max_context, bool mtp, int kv, int64_t kv_resident, int lb, int le) {
-    uint64_t b = 64 * 256;
+    uint64_t b = 64 * 256 + kv_select_session_bytes(g, max_context, kv_resident);
     for (int il = lb; il < (le > 0 ? le : g.n_layers); ++il) b += session_layer_bytes(g, il, max_context, kv, kv_resident);
     if (lb > 0) return b;
     const uint64_t drafter = mtp ? (uint64_t) max_context * cell_bytes(g, false) + ((uint64_t) (kWindow + 3) * g.n_embd + (uint64_t) kWindow * 64) * 4
