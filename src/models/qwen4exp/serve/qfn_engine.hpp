@@ -469,6 +469,7 @@ private:
     basalt::core::SessionState* solo_bound_ = nullptr;
     int solo_b_ = -1;
     int solo_set_b_ = -1;        ///< the slot the slots' one set of solo graphs points at (-1: none captured yet)
+    bool read_others_ = false;   ///< the prompt read now is a slot's while other slots decode: its windows are batch windows
     bool solo_off_ = false;
     basalt::model::Result solo_kept(int keep);
     basalt::model::Result solo_draft(int32_t anchor, int64_t pos, int n);

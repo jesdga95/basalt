@@ -152,6 +152,7 @@ struct PrefillRequest {
     bool beside = false;                 ///< other sessions' decode windows run while this reads (read_beside): the read may
                                          ///< leave them part of the card
     bool between = false;                ///< other sessions' decode windows run between this read's chunks (on the same thread)
+    bool others = false;                 ///< other sessions are decoding: their windows go on after this read
 };
 
 /// The merged tokens of an encoded picture or video group: `nx` across, `ny` down (0: placed as a sequence).

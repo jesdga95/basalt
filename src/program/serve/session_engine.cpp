@@ -1452,6 +1452,7 @@ Flow SessionRequest::read_to(int64_t to) {
             // the model reads beside, it reads at once and the windows run after it
             const bool beside = grid > 0 && rt_.batch_running() && end - at >= rt_.session().prefill_beside_rows();
             pr.between = grid > 0 && rt_.batch_running() && !beside;
+            pr.others = rt_.batch_running();
             bool failed = false;
             {
                 const basalt::core::trace::Scope cs(basalt::core::trace::Site::prefill_chunk);
