@@ -172,6 +172,7 @@ bool CheckpointDeferral::reserve(size_t bytes, std::string& error) {
     if (e == cudaSuccess) e = cudaEventCreateWithFlags(&landed_, cudaEventDisableTiming);
     if (e != cudaSuccess) {
         release();
+        (void) cudaGetLastError();   // the caller only warns: this failure must not stay the thread's last error for the next launch check
         error = std::string("cannot create the deferred checkpoint stream: ") + cudaGetErrorString(e);
         return false;
     }
@@ -179,6 +180,7 @@ bool CheckpointDeferral::reserve(size_t bytes, std::string& error) {
     if (e == cudaSuccess) e = cudaHostAlloc((void**) &bounce_, kBounceBytes, cudaHostAllocPortable);
     if (e != cudaSuccess) {
         release();
+        (void) cudaGetLastError();   // the caller only warns: this failure must not stay the thread's last error for the next launch check
         error = std::string("cannot allocate the deferred checkpoint buffer: ") + cudaGetErrorString(e);
         return false;
     }
