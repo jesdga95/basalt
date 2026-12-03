@@ -6,6 +6,7 @@ import json
 import math
 import os
 import re
+import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -13,6 +14,7 @@ from serve import ROOT
 from serve.engine.image_source import parse_url_host
 from serve.engine.vision import VIDEO_MAX_TOKENS, VISION_MODES, VISION_USAGE, vision_mode
 from serve.util.console import tagged
+from serve.util.parallel import parallel_map
 
 
 CONFIG_VERSION = 2                          # the config file's "version"; a file without one is this format's first
@@ -28,13 +30,17 @@ GRAMMAR_DEFAULT = True                      # the `grammar` option when neither 
 
 
 def engine_flags_of(engine_bin: str) -> set[str] | None:
-    """The long flags the engine binary accepts; None when it cannot be read."""
+    """The long flags the engine binary accepts, as it lists them itself (`--list-flags`, which touches no GPU); None when
+    it cannot be run. ValueError for a binary that runs but does not list its flags: it predates the option."""
     try:
-        with open(engine_bin, "rb") as f:
-            data = f.read()
-    except OSError:
+        run = subprocess.run([engine_bin, "--list-flags"], capture_output=True, text=True, encoding="utf-8",
+                             errors="replace", timeout=30)
+    except (OSError, subprocess.SubprocessError):
         return None
-    return {m.decode() for m in re.findall(rb"(?<![\x21-\x7e])--[a-z0-9][a-z0-9-]*(?![\x21-\x7e])", data)}
+    flags = {w for w in run.stdout.split() if w.startswith("--")}
+    if run.returncode != 0 or not flags:
+        raise ValueError(f"{engine_bin} does not list its flags (--list-flags): rebuild the engine")
+    return flags
 
 
 def server_options(ap: argparse.ArgumentParser) -> dict:
@@ -251,11 +257,14 @@ def model_settings(ap: argparse.ArgumentParser, cli: list[str], refused=None) ->
         verb = "is" if len(given) == 1 else "are"
         raise ValueError(f"{' and '.join(given)} {verb} not supported when using a config file")
     cfg = load_config_file(a_cli.config, ap)
+    # the engine probes of every entry run at once; one probe per distinct (model file, flag group)
+    probes = list(dict.fromkeys((entry.path, tuple(group)) for entry in cfg.models for group in engine_groups(entry.shared_words)))
+    answers = dict(zip(probes, parallel_map(lambda p: refused(p[0], list(p[1])), probes))) if refused is not None else {}
     out = []
     for entry in cfg.models:
         kept, skipped = [], []
         for group in engine_groups(entry.shared_words):
-            if refused is not None and refused(entry.path, group):
+            if answers.get((entry.path, tuple(group))):
                 skipped.append(group[0])
             else:
                 kept += group

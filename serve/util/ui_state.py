@@ -25,7 +25,9 @@ class UIState:
         with router.cv:
             key = [id(router.current), tuple((id(t), t.state) for t in router.queue),
                    None if not router.swap else (id(router.swap["svc"]), router.swap["phase"])]
-        for svc in router.services:
+        if router.registry is not None:                  # the start-up checks' progress is part of the picture
+            key.append(tuple(slot.state for slot in router.registry.slots) + (router.registry.done,))
+        for svc in list(router.services):
             with svc.status_lock:
                 states = [svc.status] + [st for st, _ in svc.live_reqs.values()]
                 key.append((svc.loading, svc.requests_done, tuple(svc.waiting),
@@ -40,7 +42,8 @@ class UIState:
             try:
                 key = self._key()
                 if key != previous or time.monotonic() >= deadline:
-                    data = self.router.metrics(self.router.shown(), include_slots=True)
+                    data = self.router.metrics(self.router.shown(), include_slots=True) if self.router.services \
+                        else self.router.starting_frame()
                     frame = b"event: state\ndata: " + json.dumps(data, ensure_ascii=False).encode() + b"\n\n"
                     with self.cv:
                         self.frame = frame

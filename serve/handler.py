@@ -22,7 +22,8 @@ from serve.api.responses import error_body as responses_error_body
 from serve import ROOT
 from serve.api.anthropic import anthropic_collect, anthropic_events
 from serve.api.documents import sources as document_sources
-from serve.engine.errors import ClientGone, EngineDied, EngineError, EngineStarting, EngineStuck, GpuBusy, ModelBusy
+from serve.engine.errors import (ClientGone, EngineDied, EngineError, EngineStarting, EngineStuck, GpuBusy, ModelBusy,
+                                 ModelUnavailable, ServerStarting)
 from serve.api.grammar import REQUEST_KEY as GRAMMAR_KEY
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY, checked as checked_bias
 from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, checked as checked_logprobs
@@ -35,6 +36,7 @@ from serve.security import host_allowed, host_names_for, key_matches, origin_all
 from serve.live import AnswerNowRefused
 from serve.monitor import clear as clear_monitor, gather
 from serve.router import Router
+from serve.startup import RETRY_AFTER_S
 from serve.service import LOG_FIRST_LINES, LOG_MAX_LINES, QUEUE_BEAT_S, Service, _debug_req
 from serve.api.structured import anthropic_format, check_format
 from serve.util.text import stop_strings
@@ -114,9 +116,19 @@ def _clean_log_token(text: str, limit: int = 64) -> str:
     return clean[:limit] + ("..." if len(clean) > limit else "")
 
 
+def starting_guard(method):
+    """A route that needs a model the server has not registered yet answers 503 with Retry-After."""
+    def guarded(self):
+        try:
+            return method(self)
+        except ServerStarting as e:
+            self._starting(e)
+    return guarded
+
+
 def make_handler(target: Service | Router):
     router = target if isinstance(target, Router) else Router([target])
-    svc = router.front                                      # the settings every model shares
+    shared = router.shared                                  # the settings every model shares
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.0"                       # SSE ends by closing the connection
@@ -165,7 +177,7 @@ def make_handler(target: Service | Router):
             if not super().parse_request():
                 return False
             host = self.headers.get("Host")
-            if svc.api_key or host_allowed(host, svc.host_names, "*" in svc.allowed_hosts):
+            if shared.api_key or host_allowed(host, shared.host_names, "*" in shared.allowed_hosts):
                 return True
             print(f"[server] error: refused Host {host!r} from {self.client_address[0]} "
                   f"(--api-key KEY, or --allowed-host)",
@@ -236,8 +248,8 @@ def make_handler(target: Service | Router):
                     raise BadBody(400, "malformed chunked request body")
 
         def _body(self, limit: int | None = None) -> bytes:
-            """The request body, chunked or by Content-Length, at most `limit` (default svc.max_payload) bytes."""
-            limit = svc.max_payload if limit is None else min(limit, svc.max_payload)
+            """The request body, chunked or by Content-Length, at most `limit` (default shared.max_payload) bytes."""
+            limit = shared.max_payload if limit is None else min(limit, shared.max_payload)
             if self._chunked():
                 return self._read_chunked(limit)
             try:
@@ -261,10 +273,10 @@ def make_handler(target: Service | Router):
             """Without an API key, refuse a /v1 or tokenizer POST from another site's page: its Origin must be
             allowed (no Origin is fine) and, with one, the body must be JSON."""
             origin = self.headers.get("Origin")
-            if svc.api_key or not origin:
+            if shared.api_key or not origin:
                 return False
-            if not origin_allowed(origin, self.headers.get("Host"), svc.host_names,
-                                  [*svc.trusted_origins, *svc.cors_origins]):
+            if not origin_allowed(origin, self.headers.get("Host"), shared.host_names,
+                                  [*shared.trusted_origins, *shared.cors_origins]):
                 print(f"[server] error: refused a request from web page {origin!r} "
                       f"(--api-key KEY, --allowed-host, --cors-origin)", flush=True)
                 self._json(403, {"error": {"type": "forbidden", "message":
@@ -278,8 +290,8 @@ def make_handler(target: Service | Router):
 
         def _image_access(self):
             """What this request may name as an image, from its own connection."""
-            why = "remote-only" if svc.image_sources.remote_only else remote_reason(self.client_address, self.headers)
-            return replace(svc.image_sources, local=not why, why=why, peer=peer_of(self.client_address))
+            why = "remote-only" if shared.image_sources.remote_only else remote_reason(self.client_address, self.headers)
+            return replace(shared.image_sources, local=not why, why=why, peer=peer_of(self.client_address))
 
         def _client_cancel(self) -> threading.Event:
             """The event set when this request's client hangs up, watched from the first call."""
@@ -330,12 +342,12 @@ def make_handler(target: Service | Router):
 
         def _cors(self):
             """CORS headers, only for /v1/* and a listed origin."""
-            if not svc.cors_origins or not self.path.split("?")[0].startswith("/v1/"):
+            if not shared.cors_origins or not self.path.split("?")[0].startswith("/v1/"):
                 return
             origin = (self.headers.get("Origin") or "").rstrip("/")
-            if "*" in svc.cors_origins:
+            if "*" in shared.cors_origins:
                 allow = "*"
-            elif origin and origin in svc.cors_origins:
+            elif origin and origin in shared.cors_origins:
                 allow = origin
                 self.send_header("Vary", "Origin")
             else:
@@ -370,7 +382,10 @@ def make_handler(target: Service | Router):
                 data = b"data: " + json.dumps({"error": err}, ensure_ascii=False).encode() + b"\n\ndata: [DONE]\n\n"
             self.wfile.write(data)
 
-        def _json(self, code, obj):
+        def _starting(self, e) -> None:
+            self._json(503, {"error": {"type": "server_error", "message": str(e)}}, {"Retry-After": str(RETRY_AFTER_S)})
+
+        def _json(self, code, obj, headers=None):
             if getattr(self, "svc", None) is not None:
                 self.svc.monitor.json(code, obj)
             if self.sse_open:
@@ -378,6 +393,8 @@ def make_handler(target: Service | Router):
             body = json.dumps(obj, ensure_ascii=False).encode()
             self.send_response(code)
             self.send_header("Content-Type", "application/json")
+            for name, value in (headers or {}).items():
+                self.send_header(name, value)
             self._cors()
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
@@ -388,15 +405,16 @@ def make_handler(target: Service | Router):
             return str(e) if router.stopping else f"{e}; the next request restarts it"
 
         def _authorized(self) -> bool:
-            if not svc.api_key:
+            if not shared.api_key:
                 return True
             auth = self.headers.get("Authorization", "")
             given = auth[7:].strip() if auth.lower().startswith("bearer ") else self.headers.get("x-api-key", "")
-            if key_matches(given, svc.api_key):
+            if key_matches(given, shared.api_key):
                 return True
             self._json(401, {"error": {"type": "authentication_error", "message": "missing or wrong API key"}})
             return False
 
+        @starting_guard
         def do_GET(self):
             path = request_path(self.path)
             if path.startswith("/fonts/"):
@@ -480,7 +498,7 @@ def make_handler(target: Service | Router):
                     self._logs()
             elif path == "/api/logs/stream":
                 if self._authorized():
-                    stream_logs(self, svc.logs)
+                    stream_logs(self, shared.logs)
             elif path == "/api/state/stream":
                 if self._authorized():
                     stream_state(self, self.server.ui_state)
@@ -492,10 +510,13 @@ def make_handler(target: Service | Router):
                 self.end_headers()
                 self.wfile.write(body)
             elif path in ("/health", "/api/health"):
+                if router.registering and not router.services:
+                    return self._json(503, {"status": "starting", "service": "basalt", "api_key": bool(shared.api_key),
+                                            "startup": router.registry.status()}, {"Retry-After": str(RETRY_AFTER_S)})
                 shown = router.shown()
                 load = shown.load_progress()
                 self._json(200, {"status": "ok", "max_context": shown.engine.max_context, "model": shown.model,
-                                 "images": shown.vision is not None, "api_key": bool(svc.api_key),
+                                 "images": shown.vision is not None, "api_key": bool(shared.api_key),
                                  "loaded": shown.loaded(), "loading": shown.loading, "service": "basalt",
                                  "percent": load.get("percent") if load else None, "swap": router.swap_status()})
             elif path == "/status":
@@ -530,10 +551,13 @@ def make_handler(target: Service | Router):
                     self._json(200, shown.slot_table()[0] if loaded else [])
             elif path == "/v1/status":
                 if self._authorized():
-                    self._json(200, {**router.shown().v1_status(), "models": router.models(), "swap": router.swap_status()})
+                    status = router.shown().v1_status() if router.services else {"service": "basalt"}
+                    startup = {"startup": router.registry.status()} if router.registry is not None else {}
+                    self._json(200, {**status, "models": router.models(), "swap": router.swap_status(), **startup})
             else:
                 self._json(404, {"error": {"message": "not found"}})
 
+        @starting_guard
         def do_POST(self):
             if not self._authorized():
                 return
@@ -587,6 +611,8 @@ def make_handler(target: Service | Router):
                                                          "whole conversation to POST /v1/responses", code="not_found"))
                     return
                 if path in ("/v1/load", "/v1/unload", "/models/load", "/models/unload"):
+                    if req.get("model") is not None:
+                        router.await_model(req["model"])
                     target = router.shown() if req.get("model") is None else router.service_for(req["model"])
                     if target is None:
                         self._json(404, {"error": {"message": "model not found"}})
@@ -689,6 +715,7 @@ def make_handler(target: Service | Router):
                 raw_model_optional = requested is None and path in (
                     "/tokenize", "/detokenize", "/v1/completions", "/api/v1/generate",
                     "/api/extra/generate/stream", "/api/extra/tokencount")
+                router.await_model(requested)                # a model still being registered is waited for, bounded
                 self.svc = router.shown() if raw_model_optional else router.service_for(requested)
                 if self.svc is None and not router.multi and isinstance(requested, str) and requested.strip():
                     # One model loaded: the name cannot route anywhere else, so an unknown one is still served by it,
@@ -745,7 +772,9 @@ def make_handler(target: Service | Router):
                     self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
             except ModelBusy as e:
                 self._json(409, {"error": {"type": "model_busy", "message": str(e)}})
-            except (GpuBusy, EngineStarting) as e:
+            except ServerStarting as e:
+                self._starting(e)
+            except (GpuBusy, EngineStarting, ModelUnavailable) as e:
                 self._json(503, {"error": {"type": "server_error", "message": str(e)}})
             except EngineDied as e:                          # before the answer started
                 self._json(503, {"error": {"type": "server_error", "message": self._died(e)}})
@@ -847,7 +876,7 @@ def make_handler(target: Service | Router):
                 host = (self.headers.get("Host") or "").strip().lower()
                 scheme, sep, rest = origin.lower().partition("://")
                 same_host = bool(sep and host and scheme in ("http", "https") and rest == host)
-                trusted = any(origin.lower() == t.strip().rstrip("/").lower() for t in svc.trusted_origins)
+                trusted = any(origin.lower() == t.strip().rstrip("/").lower() for t in shared.trusted_origins)
                 if not same_host and not trusted:
                     self._json(403, {"error": {"message": f"{what} only from the server's own page"}})
                     return False
@@ -865,7 +894,7 @@ def make_handler(target: Service | Router):
             after = number("after", None) if "after" in query else None
             limit = min(number("limit", LOG_FIRST_LINES), LOG_MAX_LINES) if after is None else \
                 min(number("limit", LOG_MAX_LINES), LOG_MAX_LINES)
-            lines, last = svc.logs.since(after or 0, limit)
+            lines, last = shared.logs.since(after or 0, limit)
             self._json(200, {"lines": lines, "last": last})
 
         def _sse(self):
@@ -1473,9 +1502,10 @@ class Server(ThreadingHTTPServer):
 
 def serve(target: Service | Router, host="127.0.0.1", port=8080) -> ThreadingHTTPServer:
     router = target if isinstance(target, Router) else Router([target])
-    svc = router.front
-    svc.host_names = host_names_for(host, svc.allowed_hosts, svc.trusted_origins)
-    router.start_telemetry()
+    shared = router.shared
+    shared.host_names = host_names_for(host, shared.allowed_hosts, shared.trusted_origins)
+    if router.services:                                 # with models still to register, they start it
+        router.start_telemetry()
     httpd = Server((host, port), make_handler(router))
     httpd.router = router
     httpd.ui_state = UIState(router)
