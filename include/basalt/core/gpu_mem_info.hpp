@@ -6,9 +6,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/platform/dynlib.hpp"
 #include "basalt/platform/memory.hpp"
-#ifdef _WIN32
 #include "basalt/platform/system.hpp"
-#endif
 
 #include <cuda_runtime_api.h>
 
@@ -55,10 +53,10 @@ inline bool nvml_device_memory(size_t& free_bytes, size_t& total_bytes) {
 /// used: right after a large download or file read it reports little free while most of the memory is available, and
 /// every plan refuses. Its allocations take page cache back on demand, so MemAvailable is what a plan can spend.
 ///
-/// A discrete card under the Windows WDDM driver model reports its free memory shrunk by the shared-memory
-/// fallback the driver reserves, well under what the card can hold, and plans sized against it leave a large part
-/// of the card unused. NVML reports the card's own memory, so the larger of the two readings, at most the total,
-/// is what a plan can spend. Everywhere else the card is reported as the runtime reports it.
+/// A discrete card whose driver pages device memory out to system memory when it is full reports its free memory
+/// shrunk by the fallback the driver reserves, well under what the card can hold, and plans sized against it leave a
+/// large part of the card unused. NVML reports the card's own memory, so the larger of the two readings, at most the
+/// total, is what a plan can spend. Everywhere else the card is reported as the runtime reports it.
 ///
 /// An integrated GPU with a carve-out of its own, which the OS does not see, has its size in NVML: cudaMemGetInfo adds
 /// a shared segment of the OS's RAM to it and leaves out what the virtual memory API maps, so each figure is at most NVML's.
@@ -66,14 +64,12 @@ inline cudaError_t gpu_mem_info(size_t* free_bytes, size_t* total_bytes) {
     const cudaError_t e = cudaMemGetInfo(free_bytes, total_bytes);
     if (e != cudaSuccess) return e;
     if (!current_device_integrated()) {
-#ifdef _WIN32
         if (basalt::platform::gpu_memory_pages()) {
             size_t nvml_free = 0, nvml_total = 0;
             if (nvml_device_memory(nvml_free, nvml_total) && nvml_free > *free_bytes) {
                 *free_bytes = std::min(nvml_free, *total_bytes);
             }
         }
-#endif
         return e;
     }
     size_t own_free = 0, own_total = 0;
