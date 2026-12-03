@@ -1,4 +1,5 @@
 // src/models/qwen4exp/serve/prompt_windows.cpp - request prompt_windows operations.
+#include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_request.hpp"
 
@@ -11,7 +12,9 @@ namespace basalt::models::qwen4exp::serve {
 // the misses on the CPU.  Each part below is decided on its own, so a long first message is read batched
 // and its header still goes through the windows.  Picture rows need the batched path.
 bool QfnRequest::windows_ok(int64_t a, int64_t b) {
-    if ((in_slot && !solo_req) || b - a > runtime_.o.short_read) return false;   // (the verifier is bound to this request's state)
+    // a loop adapter runs in the verify windows only (the batched path has no extra passes yet): every part goes there
+    const bool loop = basalt::kernels::loop_adapter().on();
+    if ((in_slot && !solo_req) || (b - a > runtime_.o.short_read && !loop)) return false;   // (the verifier is bound to this request's state)
     if (runtime_.sp.embd_rows != nullptr)
         for (int64_t i = a; i < b; ++i)
             if (runtime_.sp.embd_rows[i] != nullptr) return false;

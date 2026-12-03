@@ -46,6 +46,8 @@ basalt::kernels::GdnCommitLayers Verifier::commit_gdn_args() const {
     basalt::kernels::GdnCommitLayers ga = commit_gdn_layer(gdn_index);
     ga.n_layers = 0;
     for (int64_t l = lb_; l < le_; ++l) ga.n_layers += is_qsa_layer(g, l) ? 0 : 1;
+    // a loop adapter's extra passes: their GDN rows follow the stored layers' (a loop runs on a whole-model stage)
+    ga.n_layers += (int) basalt::kernels::loop_extra_gdn_slots(lb_, le_, g.qsa_interval);
     if (lazy_on()) ga.n_layers = std::min(ga.n_layers, 1);
     return ga;
 }
@@ -117,15 +119,24 @@ bool Verifier::capture_commit(std::string& err) {
             const GdnCommitLayers ga = commit_gdn_args();
             QsaCommitLayers qa;
             qa.pos = commit_ + 2; qa.epsilon = EPS; qa.n_tok = (int) MT;
-            for (int64_t l = lb_; l < le_ && ok; ++l) {
+            (void) qsa_index;
+            // every QSA visit: the stored layers, then a loop adapter's extra passes (their own state ordinals)
+            for (const LoopStep& vis : loop_schedule(g.n_layers, g.qsa_interval, lb_, le_)) {
+                if (!ok) break;
+                const int64_t l = vis.layer;
                 if (!is_qsa_layer(g, l)) continue;
                 const LayerView v(*wt_, l);
                 const WeightRef* wikn = need(v, "indexer.k_norm.weight", err);
-                if (!wikn || qa.n_layers >= kQsaCommitMaxLayers) { ok = false; break; }
-                const QsaState& st = ss.qsa_states[qsa_index + qa.n_layers];
+                if (!wikn || qa.n_layers >= kQsaCommitMaxLayers) {
+                    if (wikn) err = "verify commit: more QSA visits than one commit launch takes";
+                    ok = false;
+                    break;
+                }
+                const int64_t qi = vis.qsa_slot;
+                const QsaState& st = ss.qsa_states[qi];
                 QsaCommitLayer& q = qa.layer[qa.n_layers++];
-                q.raw = idx_raw_L_ + (size_t) ((qsa_index + qa.n_layers - 1) * MT) * ID;
-                q.tail_snap = tail_snap_ + (size_t) (qsa_index + qa.n_layers - 1) * TS;
+                q.raw = idx_raw_L_ + (size_t) (qi * MT) * ID;
+                q.tail_snap = tail_snap_ + (size_t) qi * TS;
                 q.gamma = (const float*) wikn->data;
                 q.tail = st.idx_tail; q.dead = st.idx_dead; q.pooled = st.idx_pooled; q.block_pos = st.idx_block_pos;
                 q.max_cells = (int) st.max_cells;

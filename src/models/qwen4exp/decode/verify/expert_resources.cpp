@@ -36,6 +36,7 @@ bool Verifier::dm_init(std::string& err) {
     const char* why = nullptr;
     if (!lay.native) why = "the experts are not a native pack";
     else if (all_resident_) why = "every expert is resident";
+    else if (basalt::kernels::loop_adapter().on()) why = "a loop adapter runs (its visits repeat layers the tail counts once)";
     else if (hits_.h_res == nullptr) why = "no host residency table";
     else if ((int64_t) max_t_ * ss_->k > kDmCap) why = "the window is too large";
     for (int64_t l = 0; why == nullptr && l < g.n_layers; ++l) {

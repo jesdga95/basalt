@@ -428,6 +428,7 @@ private:
         int64_t pos0 = 0;
         bool do_ple = false, ple_early = false, sampled = false, biased = false, early_sample = false, probe = false;
         std::vector<uint32_t> ple_rows;
+        std::vector<int64_t> visits;   // the layer of each ring the host serves (a loop adapter repeats the core's)
         int64_t k = 0;                      ///< the next ring to serve
         bool waiting = false;               ///< the wait for ring k has started
         uint32_t spins = 0;
@@ -634,6 +635,10 @@ private:
     void* arena_ = nullptr;
     int32_t *tok_ = nullptr, *step_ = nullptr, *pos_ = nullptr, *commit_ = nullptr;
     float *ple_ = nullptr, *emb_ = nullptr, *R_ = nullptr, *mixed_ = nullptr, *bo_ = nullptr;
+    // a loop adapter's residual checkpoints (T rows of hc * n_embd each): the anchor, the last pass's core exit and
+    // pass 0's (LoopCD's `first` reference); its raw GDN gate rows and the shared expert's FP32 activation
+    float *loop_anchor_ = nullptr, *loop_exit_ = nullptr, *loop_m0_ = nullptr;
+    float *loop_alpha_ = nullptr, *loop_beta_ = nullptr, *loop_sh_h_ = nullptr;
     float *inj_ = nullptr, *inj2_ = nullptr, *lo_ = nullptr, *rs_ = nullptr, *xn_ = nullptr;
     uint8_t* xq_ = nullptr;                                   // T columns of q8_1
     uint8_t* sh_xq_ = nullptr;                                // T columns of q8_1 for shared expert branch

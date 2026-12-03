@@ -1,3 +1,4 @@
+#include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "context.hpp"
 
@@ -32,7 +33,9 @@ int prefill(Context& context) {
     double prefill_batched_ms = 0;
     std::vector<std::pair<int32_t, int32_t>> lent;     // (residency index, slot) lent to the prompt path
     const int64_t n_batched = (o.prefill_until > 0 && o.prefill_until < n_prompt - 1) ? o.prefill_until : n_prompt - 1;
-    if (o.prefill_chunk > 0 && n_prompt > 1) {
+    // a loop adapter: the batched prompt path has no extra passes yet, so decode reads the prompt in its windows
+    const bool loop_read = basalt::kernels::loop_adapter().on() && n_prompt > 1;
+    if (o.prefill_chunk > 0 && n_prompt > 1 && !loop_read) {
         void* borrow = nullptr;
         uint64_t borrow_bytes = 0;
         if (!host_res.empty() && d_res != nullptr) {
@@ -128,6 +131,12 @@ int prefill(Context& context) {
                      (long long) ps.experts_cpu, ps.cpu_share, ps.ms_ple);
     }
 
+    if (loop_read) {
+        pos_start = n_prompt - 1;
+        tok = o.tokens[(size_t) pos_start];
+        basalt::log::info("basalt generate", "--loop-adapter: the prompt's %lld tokens go through the verify windows",
+                          (long long) pos_start);
+    }
     // The last prompt token is the first verify window (T = 1).
     context.spec_pos = &pos_start;
     return decode(context);

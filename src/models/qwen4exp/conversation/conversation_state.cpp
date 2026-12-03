@@ -1,3 +1,4 @@
+#include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
 #include "conversation_checked.hpp"
@@ -8,6 +9,13 @@
 
 namespace basalt::core {
 namespace {
+// a session's GDN / QSA state rows: the stored layers', then a loop adapter's extra passes (kernels/loop_adapter.hpp)
+int64_t gdn_rows(const ModelGeometry& g) {
+    return g.n_gdn_layers() + basalt::kernels::loop_extra_gdn_slots(0, g.n_layers, g.qsa_interval);
+}
+int64_t qsa_rows(const ModelGeometry& g) {
+    return g.n_qsa_layers() + basalt::kernels::loop_extra_qsa_slots(0, g.n_layers, g.qsa_interval);
+}
 using conversation_detail::add;
 using conversation_detail::product;
 
@@ -113,7 +121,7 @@ bool conversation_state_sizes(const ModelGeometry& g, ConversationStateSizes& z,
     if (!product(recurrence, {(uint64_t) g.ssm_state_size, (uint64_t) g.ssm_v_heads, (uint64_t) g.ssm_state_size}) ||
         !product(convolution, {(uint64_t) g.ssm_conv_channels, (uint64_t) (g.ssm_d_conv - 1)}) ||
         !add(recurrence, convolution) ||
-        !product(z.gdn, {(uint64_t) g.n_gdn_layers(), recurrence, sizeof(float)}) ||
+        !product(z.gdn, {(uint64_t) gdn_rows(g), recurrence, sizeof(float)}) ||
         !product(z.ple, {basalt::kernels::NG_HIST, basalt::kernels::NG_HC_DIM, sizeof(float)}) ||
         !product(z.tail, {(uint64_t) (basalt::kernels::qsa_real_shapes().idx_block - 1),
                           (uint64_t) g.idx_key_dim, sizeof(float)}) ||
@@ -121,9 +129,9 @@ bool conversation_state_sizes(const ModelGeometry& g, ConversationStateSizes& z,
         return fail(error, "running-state byte count overflow");
     z.block_pos = sizeof(int32_t);
     size_t total = 0;
-    if (!product(total, {(uint64_t) g.n_qsa_layers(), z.tail}) ||
-        !product(total, {(uint64_t) g.n_qsa_layers(), z.dead}) ||
-        !product(total, {(uint64_t) g.n_qsa_layers(), z.block_pos}))
+    if (!product(total, {(uint64_t) qsa_rows(g), z.tail}) ||
+        !product(total, {(uint64_t) qsa_rows(g), z.dead}) ||
+        !product(total, {(uint64_t) qsa_rows(g), z.block_pos}))
         return fail(error, "indexer byte count overflow");
     return true;
 }
@@ -131,7 +139,7 @@ bool conversation_state_sizes(const ModelGeometry& g, ConversationStateSizes& z,
 bool conversation_session_sizes(const ModelGeometry& g, const SessionState& ss, ConversationStateSizes& z,
                                 std::string& error) {
     if (!conversation_state_sizes(g, z, error)) return false;
-    const int64_t n_gdn = g.n_gdn_layers(), n_qsa = g.n_qsa_layers();
+    const int64_t n_gdn = gdn_rows(g), n_qsa = qsa_rows(g);
     if (ss.gdn_alloc < 0 || ss.gdn_alloc > n_gdn || ss.qsa_ord0 < 0 || ss.qsa_alloc < 0 ||
         ss.qsa_ord0 > n_qsa || ss.qsa_alloc > n_qsa - ss.qsa_ord0)
         return fail(error, "invalid session layer carve");
@@ -209,13 +217,13 @@ bool conversation_checkpoint_save_layers(ConversationCheckpoint& c, const Sessio
     const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
     const int64_t g0 = layer_lo - layer_lo / I, g1 = layer_hi - layer_hi / I;   // the range's GDN ordinals
     const int64_t q0 = layer_lo / I, q1 = layer_hi / I;                         // and its QSA ones
-    const size_t n_qsa = (size_t) g.n_qsa_layers();
+    const size_t n_qsa = (size_t) qsa_rows(g);
     if (layer_lo < 0 || layer_hi > g.n_layers || layer_lo >= layer_hi || c.state_a.size() != z.gdn ||
         c.state_c.size() != n_qsa * z.tail || c.state_d.size() != n_qsa * z.dead || c.state_e.size() != n_qsa * z.block_pos ||
         g0 < part.gdn_ord0 || g1 > part.gdn_ord0 + part.gdn_alloc || q0 < part.qsa_ord0 ||
         q1 > part.qsa_ord0 + part.qsa_alloc || (q1 > q0 && !part.qsa_states))
         return fail(error, "a layer range's running state outside the checkpoint or the session");
-    const size_t row = g.n_gdn_layers() > 0 ? z.gdn / (size_t) g.n_gdn_layers() : 0;
+    const size_t row = gdn_rows(g) > 0 ? z.gdn / (size_t) gdn_rows(g) : 0;
     if (g1 > g0 && !copy(c.state_a.data() + (size_t) g0 * row,
                          reinterpret_cast<const uint8_t*>(part.gdn_state) + (size_t) (g0 - part.gdn_ord0) * row,
                          (size_t) (g1 - g0) * row, error))

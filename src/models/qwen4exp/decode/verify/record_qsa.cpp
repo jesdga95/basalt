@@ -27,7 +27,9 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     const int n = T;
     float* xm = v_.mixed_;
     // ======================= QSA =======================
-    const int64_t qi = qsa_idx[(size_t) l];
+    const int64_t qi = qslot(l);
+    // a loop visit with low-rank updates takes the in-line path (no side branches, no half query projection)
+    const bool lora_on = lora_any(l, LoopTarget::QsaQ, LoopTarget::QsaO);
     const QsaState& st = ss.qsa_states[qi];
     const WeightRef *wik = need(v, "indexer.k_proj.weight", err), *wq = need(v, "attn_q.weight", err),
                     *wk = need(v, "attn_k.weight", err), *wv = need(v, "attn_v.weight", err),
@@ -86,7 +88,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     };
     // K, V and the indexer key/query each on a branch of their own, beside the query (one row: the
     // multi-row GEMV is the one-row one)
-    const bool qsaf_wide = ((fused_pre && (qb || n == 1)) || fused_q4) && v_.qs_[0] != nullptr;
+    const bool qsaf_wide = !lora_on && ((fused_pre && (qb || n == 1)) || fused_q4) && v_.qs_[0] != nullptr;
     // the query projection's query rows first; its gate rows, which only the merge reads, beside the selection and the
     // attention chunks
     const bool qhalf = qsaf_wide && !v_.batch_rec_ && N == 2560 &&
@@ -168,6 +170,8 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         stamp(l, 7);
         dense_proj(32, wk->native_type, wk->native_data, v_.xq_, v_.kcur_, (int) N, (int) (NKV * HD), n, cs);
         dense_proj(32, wv->native_type, wv->native_data, v_.xq_, v_.vcur_, (int) N, (int) (NKV * HD), n, cs);
+        loop_lora_add(xm, N, v_.kcur_, NKV * HD, lora(l, LoopTarget::QsaK), n, false, cs);
+        loop_lora_add(xm, N, v_.vcur_, NKV * HD, lora(l, LoopTarget::QsaV), n, false, cs);
     }
     if (fused_pre || fused_q4) {
         kv_post(kv_post_args(), cs);
@@ -216,6 +220,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         PdlScope pq(pdl2 && fused_pre && qb);   // PDL2: after the K/V post kernel
         dense_proj(8, wq->native_type, wq->native_data, v_.xq_, v_.qfull_, (int) N,
                    (int) (NH * 2 * HD), n, cs);
+        loop_lora_add(xm, N, v_.qfull_, NH * 2 * HD, lora(l, LoopTarget::QsaQ), n, false, cs);   // the query and its gate
         if ((fused_pre || fused_q4) && (qb || fused_q4))
             bf16_gemv_fp32_mmvf_multi(v_.mixed_, N, (const uint16_t*) wiq->data, v_.qidx_,
                                       IQ * ID, N, IQ * ID, n, cs);
@@ -317,6 +322,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     PdlScope ps(pdl);   // after the gate kernel
     if (!attn_q8) native_quantize_q8_1(v_.attn32_, v_.xq_, (int) (NH * HD), n, cs);
     dense_proj(16, wo->native_type, wo->native_data, v_.xq_, v_.bo_, (int) (NH * HD), (int) N, n, cs);
+    loop_lora_add(v_.attn32_, NH * HD, v_.bo_, N, lora(l, LoopTarget::QsaO), n, false, cs);
     return true;
 }
 

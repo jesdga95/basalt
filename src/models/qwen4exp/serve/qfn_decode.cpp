@@ -1,4 +1,5 @@
 // src/models/qwen4exp/serve/qfn_decode.cpp - Flash-Next's side of the window loop: verify windows, drafts, adaptive rounds.
+#include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_request.hpp"
 #include "../../../program/serve/decode_loop.hpp"
@@ -67,7 +68,8 @@ void QfnRequest::decode_state_begin() {
     n_chain = 0;                       // drafts the last chain produced
     full_ema = 0.5;                 // how often windows are accepted whole
     pair_hint = false;                // windows are accepted whole often enough to run the chain on for a guess
-    pair_req = runtime_.pipe_on && ppl == nullptr && !relax_on && gguard == nullptr && hist_n == 0 && !in_slot && req_logprobs < 0 &&
+    // pipelined windows snapshot the stored layers' states only: off with a loop adapter
+    pair_req = runtime_.pipe_on && !basalt::kernels::loop_adapter().on() && ppl == nullptr && !relax_on && gguard == nullptr && hist_n == 0 && !in_slot && req_logprobs < 0 &&
                           runtime_.kv_floor == 0;
     if (runtime_.pipe_on) runtime_.mtp.set_max_drafts((pair_req ? basalt::core::kMtpChainMax : runtime_.S_mtp) - 1);
     pair_runs = 0;

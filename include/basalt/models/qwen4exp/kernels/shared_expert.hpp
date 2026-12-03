@@ -65,6 +65,15 @@ void shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& n
                          const uint16_t* gate_inp_bf16, float* gate, float* up, float* g, float* out, int64_t n_embd,
                          int64_t n_ff, void* stream);
 
+struct LoopLora;
+/// shared_expert_multi with a loop adapter's low-rank updates (loop_adapter.hpp) on the gate, up and down projections
+/// (any may be null): the gate and up updates read x, the down update reads the activation, which is kept in FP32 in
+/// `h` (n_tok x n_ff) and quantized from there.  The updates run on the adapter's side scratch.
+void shared_expert_multi_loop(int n_tok, const float* x, const NativeSharedWeights& nw, const uint16_t* gate_inp_bf16,
+                              float* gate, float* up, float* g, float* out, float* h, int64_t n_embd, int64_t n_ff,
+                              const LoopLora* lora_gate, const LoopLora* lora_up, const LoopLora* lora_down,
+                              void* stream);
+
 /// shared_expert_multi's projections alone, for a caller that has x's q8_1 rows (native_quantize_q8_1's) in
 /// `nw.q8_1` and applies the per-token gate itself: `out` = down(swiglu(gate, up)), bitwise shared_expert_multi's
 /// before its gate.  With `stream2` (and `join`, an event) the up projection runs there beside the gate projection;

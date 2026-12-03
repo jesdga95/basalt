@@ -75,6 +75,24 @@ struct Verifier::WindowRecorder {
     kernels::DmRouteArgs glue_ring;   // the ring's work for post's gate/up launch
 
     bool fuse_head_gr = false;
+
+    // a loop adapter's visits (kernels/loop_adapter.hpp): with one, pre / post run once per visit of `plan`, and the
+    // visit being recorded decides the state slots, the ring number and the low-rank updates
+    std::vector<kernels::LoopStep> plan;
+    size_t si = 0;          // the visit being recorded
+    bool loop = false;      // the adapter is on and this stage holds the whole core
+    const kernels::LoopStep& step() const { return plan[si]; }
+    int pass() const { return loop ? plan[si].pass : 0; }
+    int64_t gslot(int64_t l) const { return loop ? plan[si].gdn_slot : gdn_idx[(size_t) l]; }
+    int64_t qslot(int64_t l) const { return loop ? plan[si].qsa_slot : qsa_idx[(size_t) l]; }
+    uint32_t ring_of(int64_t l) const { return (uint32_t) ((loop ? (int64_t) si : l - v_.lb_) + 1); }
+    const kernels::LoopLora* lora(int64_t l, kernels::LoopTarget t) const {
+        return loop ? kernels::loop_adapter().lora(plan[si].pass, l, t) : nullptr;
+    }
+    bool lora_any(int64_t l, kernels::LoopTarget a, kernels::LoopTarget b) const {
+        return loop && kernels::loop_adapter().has_any(plan[si].pass, l, a, b);
+    }
+    void loop_after(int64_t l);   // post's end of a visit: the materialized residual's checkpoints and LoopCD
 };
 
 }  // namespace basalt::core

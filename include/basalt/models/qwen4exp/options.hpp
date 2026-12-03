@@ -118,6 +118,12 @@ struct Options : CommonOptions {
     int cvec_first = -1, cvec_last = -1;   ///< llama.cpp's defaults: 1 .. the last layer
     int cvec_mode = 1;                     ///< 0 = project, 1 = add (llama.cpp's default)
     int cvec_single = -1;                  ///< --cvec-dir single:L (project mode): layer L's direction everywhere
+    /// A recurrent-depth loop adapter (basalt/models/qwen4exp/kernels/loop_adapter.hpp): Looped Qwen3.8-Flash-Next's
+    /// `ckpt_final.safetensors` (its `.json` beside it).  None by default.
+    std::string loop_adapter;
+    int loop_passes = 0;          ///< --loop-passes: T, 1..the checkpoint's max_passes; 0 = the checkpoint's (2)
+    float loop_cd_omega = -1.0f;  ///< --loop-cd-omega: LoopCD-Hidden weight; < 0 = the checkpoint's (0, off)
+    int loop_cd_ref = -1;         ///< --loop-cd-ref prev|first; -1 = the checkpoint's (prev)
     /// --serve: also keep a checkpoint every N freshly read prompt tokens (0 = only at the last turn boundary)
     int64_t prompt_cache_every = 16384;
 };
