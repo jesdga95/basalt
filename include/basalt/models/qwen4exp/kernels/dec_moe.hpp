@@ -20,6 +20,9 @@
 
 namespace basalt::kernels {
 
+/// What the staged copies of missed experts reach beside the CPU pool's own reads of the same DRAM (GB/s), against the idle link's
+/// ~29: both planners of a window's bus share (the device tail's staged share, the host planner's bus_by_rows) take it as the link's rate.
+constexpr double kStagedLinkGBps = 18.0;
 constexpr int kDmCap = 128;          ///< entries per window: kVerifyMaxT tokens x top-10 fit
 constexpr int kDmMaxX = 2;           ///< peer cards past the first, each with its own ring, doorbell and done word
 

@@ -111,7 +111,8 @@ that cannot grow sits out (`slot_ready`). When every running slot waits, the new
 conversation, which the next round parks. Cached KV also gives way to experts: before a session backs cells, while
 `kv_room_wanted` says experts that gave their room to caches (expert copies, an expert tier's slots) want it, or the grow
 would send some back, idle conversations park the same way and `kv_room_take` puts the experts back on the card; a request's
-start also gives the pool the cells past its prompt and first window.
+start also gives the pool the cells past its prompt and first window. Nothing parks between backs: an idle conversation
+stays in VRAM until a back asks for its room, as vLLM's cached blocks go only when a new block needs them.
 
 With `--kv-pool off` (the server's `--no-kv-pool`) the model sizes the pool as every session at the whole context and each
 session backs all of it when it starts and never trims it: dedicated, fixed per-slot KV, the same cells and bits as a model
