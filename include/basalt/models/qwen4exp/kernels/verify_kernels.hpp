@@ -20,8 +20,22 @@
 
 namespace basalt::kernels {
 
-inline constexpr int kVerifyMaxT = 8;   // Flash-Next's verify window (at most kDecMaxT)
-static_assert(kVerifyMaxT <= kDecMaxT, "the verify window fits the GDN window kernels");
+/// Rows of one batch window (the rows of every slot in it).
+inline constexpr int kVerifyMaxT = 64;
+/// Rows of one window of a single sequence (a solo window, a batch window's segment, a commit's kept rows): the
+/// kernels with per-row registers and the GDN window kernels take this many.
+inline constexpr int kVerifySegMaxT = 8;
+/// The most sequences (slots) a verifier keeps state for: a batch window holds at most kVerifyMaxT of their rows, so a round of
+/// more slots runs several windows (the rows of each are bitwise what they are alone).
+inline constexpr int kMaxBatchSlots = 64;
+/// Rows of a window the device-planned MoE tail (dec_moe) holds: its planners take one entry a thread of a block, kDmCap of
+/// them (kDmCap / 10 rows of the model's 10 routed experts); a batch window of more rows plans its experts on the host.
+inline constexpr int kVerifyDmMaxT = 12;
+/// Entries of one expert group the grouped GPU kernels take (s2_expert_grouped.cu): a plan splits an expert that more
+/// rows of a window route to into several groups of one blob.
+inline constexpr int kGroupMaxEntries = 8;
+static_assert(kVerifySegMaxT <= kDecMaxT, "a segment fits the GDN window kernels");
+static_assert(kVerifyMaxT <= kDecBatchRows, "a batch window fits the batched GDN calls");
 
 /// For token t of T: conv over [history(3) | qkv_0 .. qkv_t] -> SiLU -> L2 norm of the q/k heads -> h[t].
 /// `history` is NOT written.  Bitwise `fused_gdn_conv_l2` per token.

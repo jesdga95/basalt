@@ -31,7 +31,7 @@ as F8_E4M3 (E4M3 codes, FP32 per matrix), both bit for bit; the rest as above.
   chunks the activations are rounded to E4M3 once per row (scale amax / 448) and multiplied on FP8 tensor cores (W8A8, as
   NVIDIA's checkpoint specifies; its static input_scale is not used); in decode windows as the head, with the matrix's FP32
   scale at the end.
-- **Decode windows:** a row's products are summed in K slices fixed by the matrix's shape and added in order, and the
+- **Linear decode windows:** a row's products are summed in K slices fixed by the matrix's shape and added in order, and the
   attention splits a row's cells by position alone, so a token's arithmetic is the same in a drafted window and in plain
   decoding: greedy output with drafting is bitwise plain greedy, alone or beside other slots. Tokens read through the
   prompt path round differently from decoded ones, so this holds where every request reads the same prompt the same way. A
@@ -133,10 +133,36 @@ distribution exactly. `sampler_drawn_parity` checks it on each sampler implement
 give a total-variation distance of 0.001 to 0.003 from p (the sampling noise) and keep the draft as often as the sum of
 min(p, q).
 
-Which tokens come out depends on the drafts, and so on the windows the draft policy picks from measured round times. A request
+Which tokens come out depends on the drafts, and so on the windows the draft policy picks from measured round times. With DFlash 2, a request
 with a `seed` keeps the plain rule instead (the drafter's best candidates, kept where the row's own draw is the draft), so its
 reply is the same at any window. Greedy requests, `top_k` 0 or above 64, lookup drafts and the MTP drafter also keep the
 plain rule, which is exact too.
+
+## UBTree verification
+
+UBTree uses the same target weights. Its branching verifier computes the recurrent state through ancestor contributions,
+which reorders floating-point operations relative to a linear window. Greedy output can consequently differ from plain
+decoding. A proposal with at least seven eighths of its nodes on one path keeps that path and uses ordinary causal
+verification. Sampled requests use causal chains, keeping random draws indexed by token position. Narrow lists without a
+seed use the rejection sampler described above, with 64 selector candidates.
+
+On 100 fixed wikitext chunks (25,500 scored rows, int8 KV), T=3 teacher-forced windows routed through the ancestry kernels
+against the same rows with linear verification:
+
+| Verifier | Mean KLD | Top-1 | PPL / BF16 PPL |
+| --- | ---: | ---: | ---: |
+| Linear | 0.025851 | 92.890% | 1.012593 |
+| Ancestry | 0.025724 | 92.863% | 1.012512 |
+
+Paired differences, with 95% intervals from 10,000 whole-chunk bootstrap samples: KLD -0.000126
+[-0.000336, +0.000013], top-1 -0.027 percentage points [-0.102, +0.047], PPL ratio 0.999919
+[0.999686, 1.000151]. No significant quality change was detected on these rows. The reference is
+`qwen38-27b-bf16-base.kld`, SHA-256 `9ffb3bd9ca44bd10b7fbf1f52b6691aad929778704299f084e65fdd19e482f30`.
+The diagnostic run adds `--diag-tree-verify` to `basalt-bench --kld 100 --kld-t 3 --kld-base BASE -- --kv int8 --spec 5`.
+
+These teacher-forced windows are chains; branching recurrence is also checked against a double-precision CPU reference
+at 16 and 32 nodes, with maximum relative error 2.52e-6 at the 27B geometry. This is a wikitext check, not the full chat
+quality suite.
 
 ## Agreement with Hugging Face
 

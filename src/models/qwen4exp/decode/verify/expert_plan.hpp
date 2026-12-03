@@ -90,6 +90,8 @@ struct DecMoe {
     int32_t* stage_k = nullptr;
     cudaStream_t st_s = nullptr;
     cudaEvent_t st_fork = nullptr, st_join = nullptr;
+    int64_t stage_blob = 0;      ///< bytes of one blob and the staging slots: the staged share's table is planned again from the measured link
+    int stage_slots = 0;
     int64_t stage_stride = 0;
     int stage_blocks = 0;
     int stage_min = 0;   // the fewest distinct CPU misses a layer stages a share of
