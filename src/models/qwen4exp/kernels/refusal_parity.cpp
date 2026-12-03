@@ -151,7 +151,7 @@ bool run() {
                     (long long) layer, s[(size_t) layer] != 0.0f ? 1 : 0);
     }
     std::printf("refusal parity: max abs %.3e, max rel %.3e (float64 reference, %d tokens, HC=%d, N=%d)\n",
-                max_abs, max_rel, T, HC, N);
+                max_abs, max_rel, (int) T, (int) HC, (int) N);
 
     // A row must give the same bits alone, at any position of a window and with any window width.
     const int64_t test_layer = 1;
