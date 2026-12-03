@@ -284,8 +284,8 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
     if (n_stores_ > 0) {
         if (cudaMalloc((void**) &rstage_, T * HC * N * sizeof(float)) != cudaSuccess) { err = "mtp: row staging"; return false; }
         vram_ += T * HC * N * sizeof(float);
-        if (cudaMalloc((void**) &rkeep_, kKeepRows * HC * N * sizeof(float)) != cudaSuccess) { err = "mtp: row copy"; return false; }
-        vram_ += kKeepRows * HC * N * sizeof(float);
+        if (cudaMalloc((void**) &rkeep_, basalt::kernels::kVerifyMaxT * HC * N * sizeof(float)) != cudaSuccess) { err = "mtp: row copy"; return false; }
+        vram_ += basalt::kernels::kVerifyMaxT * HC * N * sizeof(float);
         pend_R_.assign((size_t) n_stores_ + 1, nullptr);
         pend_tok_.assign((size_t) n_stores_ + 1, std::vector<int32_t>{});
         pend_cell0_.assign((size_t) n_stores_ + 1, 0);

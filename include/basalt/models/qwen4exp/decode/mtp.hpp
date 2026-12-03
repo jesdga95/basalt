@@ -314,8 +314,7 @@ private:
     /// own window.  Waits for the drafter's stream; a no-op without a ring or stores.
     bool ring_to_host(std::string& err);
     int64_t dirty_lo_ = 0, dirty_hi_ = 0;   // empty when hi <= lo
-    static constexpr int kKeepRows = 16;
-    float* rkeep_ = nullptr;    ///< a window's rows, kept while the slots draft one after another
+    float* rkeep_ = nullptr;    ///< a batch window's rows (kVerifyMaxT), kept while its slots draft one after another
     float* rstage_ = nullptr;   ///< draft_seq's copy of the rows
     // the window rows live on another GPU than the drafter (a layer split's last stage): `relay_src_` is where
     // they are, `own_R_` takes the rows a round reads and `relay_` the blocks of a prompt's rows
