@@ -113,6 +113,9 @@ public:
     /// batch window. Made by the first session on the card.
     std::shared_ptr<void>& ops_scratch(int card) const { return ops_scratch_[(size_t) card]; }
     std::shared_ptr<void>& window_rows(int card) const { return window_rows_[(size_t) card]; }
+    /// The session whose short read's workspaces stay between its reads (the tier plans room for one such set): a session
+    /// about to make prompt workspaces has the holder give its set back first.
+    void*& short_prompt_holder() const { return short_holder_; }
     /// Card `card`'s KV pool: the compressed caches of every session whose layers stand on it, sized at the start from what
     /// the weights and the sessions leave (the expert tier gives its copies way to the caches as before).
     core::SharedKvPool& kv_pool(int card) const { return kv_pool_[(size_t) card]; }
@@ -197,6 +200,7 @@ private:
     mutable std::array<SharedTier, 2> shared_tier_;
     mutable std::array<std::shared_ptr<void>, 2> decode_iws_;
     mutable std::array<std::shared_ptr<void>, 2> ops_scratch_, window_rows_;
+    mutable void* short_holder_ = nullptr;
     mutable std::shared_ptr<kernels::cpu::ExpertPool> split_pool_;   // gpu-mode split: one CPU pool both cards' tiers join
     mutable std::weak_ptr<DsparkDrafter> shared_drafter_;
     mutable model::BatchShared batch_;

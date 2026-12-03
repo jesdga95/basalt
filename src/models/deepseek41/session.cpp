@@ -109,6 +109,7 @@ public:
         for (auto& reads : eread_)   // reads still out land in eraw_ before it goes
             for (ngram::PleReader::Ticket& t : reads) finish_read(t);
         vis_.reset();
+        if (m_.short_prompt_holder() == this) m_.short_prompt_holder() = nullptr;
         prefill_.reset();
         for (int c = 0; c < nc_; ++c) {
             core::OnDevice here(cs_[(size_t) c].dev);
@@ -1132,6 +1133,9 @@ private:
     // The prompt workspaces for the largest chunk the free memory carries (a long context's caches have taken part of
     // the card). The estimate picks the first size to try, and the free memory left after the allocation confirms it.
     bool make_prefill_fit(int tokens, std::string& err) {
+        // one session at a time keeps a short read's workspaces (the tier plans for one set): the holder's go first
+        void*& holder = m_.short_prompt_holder();
+        if (holder && holder != this) static_cast<Session*>(holder)->release_short_prompt();
         const prefillp::Dims d = m_.prompt_dims();
         // what every card holds is what the chunk gets: a split sizes to the tighter card
         uint64_t free_b = ~0ull, total_b = 0;
@@ -1178,6 +1182,7 @@ private:
             }
             if (fits) {
                 cudaGetLastError();   // a larger size that did not fit left its error behind
+                if (short_prompt_) holder = this;
                 return true;
             }
             prefill_.reset();
@@ -1249,6 +1254,7 @@ private:
         }
     }
     void release_short_prompt() {
+        if (m_.short_prompt_holder() == this) m_.short_prompt_holder() = nullptr;
         if (!short_prompt_) return;
         for (int c = 0; c < nc_; ++c) cudaStreamSynchronize(stream_on(c));
         prefill_.reset();
