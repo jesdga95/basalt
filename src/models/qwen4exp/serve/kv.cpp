@@ -269,7 +269,7 @@ bool QfnEngine::peer_due_apply(std::string& e) {
 bool QfnEngine::kv_fit(basalt::core::SessionState& s, int64_t cells, std::string& e, bool shrink, int64_t min_cells) {
     kv_short = false;
     if (kv_floor <= 0) return true;
-    cells = std::min<int64_t>(std::max<int64_t>(cells, kv_floor), s.max_cells);
+    cells = std::min<int64_t>(o.batch > 0 ? cells : std::max<int64_t>(cells, kv_floor), s.max_cells);   // (a pool slot: what it asks)
     int64_t add = (int64_t) basalt::core::session_kv_grow_bytes(s, cells);
     if (add <= 0) return true;
     const auto t0 = Clock::now();
@@ -402,8 +402,9 @@ bool QfnEngine::graph_room(uint64_t bytes, std::string& e) {
 
 bool QfnEngine::kv_release(basalt::core::SessionState& s, int64_t cells, std::string& e, bool regrow, bool to_zero) {
     if (kv_floor <= 0) return true;
-    // a slot past the first gives everything back, its state too, when its conversation leaves
-    cells = to_zero ? 0 : std::min<int64_t>(std::max<int64_t>(cells, kv_floor), s.max_cells);
+    // a slot past the first gives everything back, its state too, when its conversation leaves; a pool slot keeps what it
+    // holds, the solo session at least its base
+    cells = to_zero ? 0 : std::min<int64_t>(o.batch > 0 ? cells : std::max<int64_t>(cells, kv_floor), s.max_cells);
     if (basalt::core::session_kv_bytes_for(s, basalt::core::session_kv_cells(s)) <=
         basalt::core::session_kv_bytes_for(s, cells)) return true;
     const auto t0 = Clock::now();

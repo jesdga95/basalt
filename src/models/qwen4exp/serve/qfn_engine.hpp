@@ -453,6 +453,7 @@ private:
     bool peer_due_apply(std::string& e);
     bool kv_fit(basalt::core::SessionState& s, int64_t cells, std::string& e, bool shrink = true, int64_t min_cells = -1);
     bool kv_release(basalt::core::SessionState& s, int64_t cells, std::string& e, bool regrow = true, bool to_zero = false);
+    int64_t slot_cells(const basalt::core::SessionState& u, int64_t positions) const;
     uint64_t row_hash(int t);
     void enc_command(const std::string& cmd);
     // ---- the solo path: a start without slots runs the verifier's solo windows (qfn_solo.cpp)

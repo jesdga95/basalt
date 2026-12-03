@@ -49,15 +49,31 @@ bool QfnEngine::zero_slot(int b, std::string& e) {
 
 // ---- the elastic KV
 
-Result QfnEngine::slot_kv_back(int b, int64_t positions) {
+// The cells slot state `u` needs for `positions`: the positions and the next window.
+static int64_t cells_needed(const basalt::core::SessionState& u, int64_t positions) {
     constexpr int MR = basalt::kernels::kVerifySegMaxT;   // a slot's window
+    return std::min<int64_t>(positions + 2 * MR + 64, u.max_cells);
+}
+
+// The cells a slot backs for `positions`. A pool slot backs what it needs and as many again as it holds, at least a quarter
+// of kKvGrowCells and at most kKvGrowCells more, so a conversation that grows maps its cells a few times (each map waits for
+// the work in flight and moves experts) while a short one holds little of the expert cache; the solo session takes
+// kKvGrowCells at a time.
+int64_t QfnEngine::slot_cells(const basalt::core::SessionState& u, int64_t positions) const {
+    if (o.batch <= 0) return std::min<int64_t>(positions + kKvGrowCells, u.max_cells);
+    const int64_t held = basalt::core::session_kv_cells(u);
+    const int64_t grown = std::min<int64_t>(std::max<int64_t>(2 * held, kKvGrowCells / 4), positions + kKvGrowCells);
+    return std::min<int64_t>(std::max<int64_t>(cells_needed(u, positions), grown), u.max_cells);
+}
+
+Result QfnEngine::slot_kv_back(int b, int64_t positions) {
     if (kv_floor <= 0) return {};
     basalt::core::SessionState& u = slot_state(b);
-    const int64_t need = std::min<int64_t>(positions + 2 * MR + 64, u.max_cells);
+    const int64_t need = cells_needed(u, positions);
     if (need <= basalt::core::session_kv_cells(u)) return {};
     const bool fresh = !u.kv_extra.empty() && basalt::core::session_kv_cells(u) == 0;   // a slot's state backed from nothing
     std::string ke;
-    if (kv_fit(u, std::min<int64_t>(positions + kKvGrowCells, u.max_cells), ke, true, need)) {
+    if (kv_fit(u, slot_cells(u, positions), ke, true, need)) {
         if (fresh) basalt::core::slot_state_remap(u);
         return {};
     }
@@ -67,7 +83,9 @@ Result QfnEngine::slot_kv_back(int b, int64_t positions) {
 void QfnEngine::slot_kv_trim(int b, int64_t positions) {
     if (kv_floor <= 0) return;
     std::string e;
-    if (!kv_release(slot_state(b), positions > 0 ? positions + kKvGrowCells : 0, e, false, positions <= 0 && b > 0))
+    basalt::core::SessionState& u = slot_state(b);
+    const int64_t keep = positions <= 0 ? 0 : o.batch > 0 ? cells_needed(u, positions) : positions + kKvGrowCells;
+    if (!kv_release(u, keep, e, false, positions <= 0 && b > 0))
         basalt::log::warn("basalt serve", "elastic KV: %s", e.c_str());
     regrow_due_ = true;
 }
@@ -82,13 +100,15 @@ void QfnEngine::room_take() {
 uint64_t QfnEngine::slot_room_wanted(int b, int64_t positions) {
     if (kv_floor <= 0) return 0;
     basalt::core::SessionState& u = slot_state(b);
-    const int64_t cells = std::min<int64_t>(std::max<int64_t>(positions + kKvGrowCells, kv_floor), u.max_cells);
-    const int64_t add = (int64_t) basalt::core::session_kv_grow_bytes(u, cells);
-    if (add <= 0) return 0;
+    const int64_t cells = o.batch > 0 ? slot_cells(u, positions) : std::min<int64_t>(std::max<int64_t>(positions + kKvGrowCells, kv_floor), u.max_cells);
+    const int64_t add = std::max<int64_t>(0, (int64_t) basalt::core::session_kv_grow_bytes(u, cells));
+    // the expert cache's slots that gave their room to KV and are not back yet, beside what the grow takes
+    const int64_t gave = xcache.segmented() ? std::max<int64_t>(0, xcache.full_bytes() - xcache.mapped_bytes()) : 0;
+    if (add + gave <= 0) return 0;
     size_t free_b = 0, total_b = 0;
     basalt::core::gpu_mem_info(&free_b, &total_b);
-    const int64_t room = std::max<int64_t>(0, (int64_t) free_b - ((int64_t) o.vram_reserve_mib << 20));
-    return add > room ? (uint64_t) (add - room) : 0;
+    const int64_t room = std::max<int64_t>(0, (int64_t) free_b - ((int64_t) o.vram_reserve_mib << 20) - pool_headroom());
+    return add + gave > room ? (uint64_t) (add + gave - room) : 0;
 }
 
 int64_t QfnEngine::slot_kv_bytes(int b) {
@@ -214,6 +234,10 @@ bool QfnEngine::slot_restore_cells(int b, const std::vector<basalt::core::Conver
     solo_leave(e);
     basalt::core::SessionState& u = slot_state(b);
     if ((int64_t) kv.size() != u.qsa_alloc + (draft_cells() ? 1 : 0)) { e = "cells of another layout"; return false; }
+    if (const Result r = slot_kv_back(b, positions); !r.ok()) {   // the cells come in where the slot backs them
+        e = r.message;
+        return false;
+    }
     if (cudaDeviceSynchronize() != cudaSuccess) {
         e = std::string("restoring cells: ") + cudaGetErrorString(cudaGetLastError());
         return false;
