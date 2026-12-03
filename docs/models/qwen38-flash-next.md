@@ -94,7 +94,8 @@ machine; frames decode on the GPU with NVDEC ([video](../running.md#video)).
 - **A call inside the thinking:** the model may write the call before its own `</think>`. A call there ends the thinking
   and is a call, as Qwen's own parsers take one: at the start of a line, outside code. A tag the thinking mentions in a
   sentence, on a line with no name behind it, or inside a code fence or an inline span stays thinking text, so a turn
-  that reads or quotes call markup keeps its thinking. A fence the thinking ended inside still pairs the answer's fence
+  that reads or quotes call markup keeps its thinking. The quote test looks at the tag's own line: a quote left open on an
+  earlier line neither hides a later call nor turns one into text. A fence the thinking ended inside still pairs the answer's fence
   lines, but it does not turn a call the model writes in its answer into text.
 - **A marker inside a quote:** a turn that writes about the end-of-turn marker ("the parser extracts `<|im_end|>`") ends
   its answer on it. Where the answer stops just inside a quote the model opened, the marker stays text and the reply goes
