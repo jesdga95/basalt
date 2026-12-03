@@ -972,7 +972,7 @@ void InklingModel::fill_prefill_arena() {
         const int held = peer_n(l);
         if (held == 0) continue;
         peer_total += held;
-        if (!arena_fill_needed(layer_arena(l), has_spill_, held > 0, false))
+        if (!layer_arena(l))
             continue;   // the layout gate took none: the layer stays on the second card as it is today
         const LayerWeights& w = layers_[(size_t) l];
         const int keep = g.n_expert - spill_.n_spill[(size_t) l];

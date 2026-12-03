@@ -18,7 +18,7 @@
 namespace basalt::models::inkling2 {
 
 /// The arena's margin: the rates are peak-rate estimates, so a marginal win does not justify
-/// committing the arena. A named constant, not a knob (C-2).
+/// committing the arena. A named constant, not a tuning knob.
 constexpr double kArenaMargin = 1.0 / 4.0;
 
 /// The arena's answer for one layer: whether the main card runs the layer's second-card experts from
@@ -108,12 +108,6 @@ inline LayerArgs build_layer_args(const std::vector<int64_t>& ram_rows, int64_t 
     return a;
 }
 
-/// Whether the load-time copy covers one layer: the layout gate's arms and one guard — the verdict took it, the
-/// arena is sized for the spill, the layer holds second-card experts, and the layer is not filled yet.
-inline bool arena_fill_needed(bool verdict, bool has_spill, bool has_peer_experts, bool already_filled) {
-    return verdict && has_spill && has_peer_experts && !already_filled;
-}
-
 /// One slot's copy: the arena slot `(slot - keep) * expert_stride`, the second card's slot `j * peer_stride`.
 struct FillRow {
     uint64_t dst_offset = 0;   ///< relative to the layer's arena base: the slot in the layer's spill window
@@ -178,12 +172,10 @@ inline PeerTable peer_slots(const std::vector<int32_t>& slot, const std::vector<
     return {out, j};
 }
 
-
 /// The routing-free staging verdict: whether the main card stages the layer's second-card slots (from the arena,
 /// the arena's holding) or only the RAM slots. One predicate, fixed at load, served by both stage sites.
 /// `arena`: the load-time verdict; `peer_runs`: whether the second card runs the layer today.
 inline bool stage_verdict(bool arena, bool peer_runs) { return arena || !peer_runs; }
-
 
 /// The staging's want mask over the layer's slots: the slots the chunk's pairs route to, the taken run removed
 /// (the caller passes the taken run's -1 table entries through, which removes the taken slots). Kept slots are
