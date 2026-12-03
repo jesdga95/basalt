@@ -56,7 +56,7 @@ std::string ple_consts_from_meta(const GgufFile& g, PleConsts& out) {
         return {};
     };
     PleConsts c{};
-    for (const std::string e : {array("qwen4exp.ple.layer_multipliers", NGRAM_SIZE, c.mult),
+    for (const std::string& e : {array("qwen4exp.ple.layer_multipliers", NGRAM_SIZE, c.mult),
                                 array("qwen4exp.ple.head_vocab_sizes", PLE_N_HEADS, c.vocab),
                                 array("qwen4exp.ple.head_offsets", PLE_N_HEADS, c.offset)})
         if (!e.empty()) return e;
