@@ -109,6 +109,9 @@ struct MoEBuffers {
     uint8_t* x_q8_0 = nullptr;    ///< n_embd, block_q8_0 - the shared expert's weights want Q8_0 on the layers
                                   ///< whose types are Q2_0/Q4_0/Q5_0/Q8_0/IQ4_NL, which is most of them
     uint8_t* x_q8k = nullptr;     ///< n_embd, block_q8_K - and Q8_K on the K-quant ones
+    float* dense_gate = nullptr;  ///< n_ff: a dense feed-forward's gate and up projections
+    float* dense_up = nullptr;    ///< n_ff
+    uint8_t* dense_q8_1 = nullptr;///< native_q8_1_bytes(n_embd): its activation, block_q8_1
 };
 
 uint64_t moe_buffers_bytes(const ModelGeometry& g, int64_t k);

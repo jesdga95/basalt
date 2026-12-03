@@ -249,7 +249,7 @@ bool Verifier::WindowRecorder::dense_ffn(int64_t l, const LayerView& v) {
     try {
         PdlScope psh(false);
         native_quantize_q8_1(v_.mixed_, v_.xq_, (int) N, n, cs);
-        shared_expert_multi_rows(n, nsw, v_.sh_gate_, v_.sh_up_, v_.bo_, N, g.dense_ff, cs);
+        shared_expert_multi_rows(n, nsw, v_.sh_gate_, v_.sh_up_, v_.bo_, N, g.n_ff, cs);
     } catch (const std::exception& e) {
         err = std::string("verify dense feed-forward: ") + e.what();
         return false;

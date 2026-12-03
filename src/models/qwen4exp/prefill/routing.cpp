@@ -23,7 +23,7 @@ bool Prefill::Run::Chunk::moe(int64_t l, const core::LayerView& v) {
         if (!wg || !wu || !wd) return false;
         if (!native_proj(m.gemm, wg, m.mixed_h, m.sgate, T, v.name("ffn_gate.weight"), err)) return false;
         if (!native_proj(m.gemm, wu, m.mixed_h, m.sup, T, v.name("ffn_up.weight"), err)) return false;
-        swiglu_pair(m.sgate, m.sup, m.sh_h, T, m.cs, g.dense_ff);
+        swiglu_pair(m.sgate, m.sup, m.sh_h, T, m.cs, g.n_ff);
         return native_proj(m.gemm, wd, m.sh_h, m.bo, T, v.name("ffn_down.weight"), err);
     }
     // ======================= MoE =======================

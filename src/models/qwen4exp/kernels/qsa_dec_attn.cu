@@ -26,7 +26,10 @@ using ushort = unsigned short;
 namespace basalt::kernels {
 using models::qwen4exp::kFlash;
 using models::qwen4exp::kMoe;
-using models::qwen4exp::shape_is_flash;
+using models::qwen4exp::kMoeShape;
+using models::qwen4exp::kShapeCount;
+using models::qwen4exp::shape_index;
+static_assert(kShapeCount == 2, "each shape has its own copy of this file's code below and a case in each entry point");
 
 // the code once for each shape: Flash-Next's copy is the code it always had, Qwen4-MoE's has its own widths
 #define Q4_NS q4_flash
@@ -42,13 +45,22 @@ using models::qwen4exp::shape_is_flash;
 
 // the entry points, to the active shape's copy
 bool qsa_dec_attn_supported(const QsaAttnPools& pools, const QsaShapes& s) {
-    return shape_is_flash() ? q4_flash::qsa_dec_attn_supported(pools, s) : q4_moe::qsa_dec_attn_supported(pools, s);
+    switch (shape_index()) {
+        case kMoeShape: return q4_moe::qsa_dec_attn_supported(pools, s);
+        default: return q4_flash::qsa_dec_attn_supported(pools, s);
+    }
 }
 void qsa_dec_attn(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream, const float* q_full, float* attn_gated, void* xq, void* merge_after) {
-    shape_is_flash() ? q4_flash::qsa_dec_attn(q, pools, ids, steps, cap, s, scratch, attn, n_q, stream, q_full, attn_gated, xq, merge_after) : q4_moe::qsa_dec_attn(q, pools, ids, steps, cap, s, scratch, attn, n_q, stream, q_full, attn_gated, xq, merge_after);
+    switch (shape_index()) {
+        case kMoeShape: q4_moe::qsa_dec_attn(q, pools, ids, steps, cap, s, scratch, attn, n_q, stream, q_full, attn_gated, xq, merge_after); break;
+        default: q4_flash::qsa_dec_attn(q, pools, ids, steps, cap, s, scratch, attn, n_q, stream, q_full, attn_gated, xq, merge_after);
+    }
 }
 void qsa_dec_attn_seg(const float* q, const QsaSegTable& t, bool int8, const int32_t* ids, const int32_t* steps, int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream, const float* q_full, float* attn_gated, void* xq) {
-    shape_is_flash() ? q4_flash::qsa_dec_attn_seg(q, t, int8, ids, steps, cap, s, scratch, attn, n_q, stream, q_full, attn_gated, xq) : q4_moe::qsa_dec_attn_seg(q, t, int8, ids, steps, cap, s, scratch, attn, n_q, stream, q_full, attn_gated, xq);
+    switch (shape_index()) {
+        case kMoeShape: q4_moe::qsa_dec_attn_seg(q, t, int8, ids, steps, cap, s, scratch, attn, n_q, stream, q_full, attn_gated, xq); break;
+        default: q4_flash::qsa_dec_attn_seg(q, t, int8, ids, steps, cap, s, scratch, attn, n_q, stream, q_full, attn_gated, xq);
+    }
 }
 
 }  // namespace basalt::kernels

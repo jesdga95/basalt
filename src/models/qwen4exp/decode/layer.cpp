@@ -282,9 +282,15 @@ basalt::kernels::shared_expert_scratch_bytes(g.n_ff),
 // x_q8_0
 q8k_bytes(g.n_embd),
 // x_q8k
+(uint64_t) g.n_ff * 4,
+// dense_gate
+(uint64_t) g.n_ff * 4,
+// dense_up
+basalt::kernels::native_q8_1_bytes((int) g.n_embd, 1),
+// dense_q8_1
 };    uint64_t total = 0;    for (uint64_t v : parts) total += (v + 15) & ~(uint64_t) 15;    return total;}
-uint64_t moe_buffers_init(const ModelGeometry& g, int64_t k, void* base, MoEBuffers& b) {    const uint64_t parts[] = {        (uint64_t) g.n_embd * 2, (uint64_t) g.n_embd * 2, (uint64_t) g.n_expert * 4,        (uint64_t) k * 4, (uint64_t) k * 4, (uint64_t) g.n_embd * 4,        basalt::kernels::shared_expert_scratch_bytes(g.n_ff),        (uint64_t) (g.n_embd / 32) * 34, q8k_bytes(g.n_embd),    };    uint8_t* p = (uint8_t*) base;    void* ptr[9];    uint64_t total = 0;    for (int i = 0; i < 9; ++i) {        ptr[i] = p;        const uint64_t al = (parts[i] + 15) & ~(uint64_t) 15;        p += al;        total += al;    }    b.x_bf16 = (uint16_t*) ptr[0];    b.x_f16 = (uint16_t*) ptr[1];    b.logits = (float*) ptr[2];    b.ids = (int*) ptr[3];    b.weights = (float*) ptr[4];    b.shared = (float*) ptr[5];    b.sh_scratch = (float*) ptr[6];    b.x_q8_0 = (uint8_t*) ptr[7];    b.x_q8k = (uint8_t*) ptr[8];    return total;}
-bool moe_route(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int64_t k, const MoEBuffers& b,               const float* x, void* stream, std::string& err, const Doorbell* db) {    if (g.dense()) { err = "the single-token path has no dense feed-forward (verify windows run dense models)"; return false; }    if (!g.norm_topk) { err = "the single-token router renormalises the ten weights; this pack's does not"; return false; }    using namespace basalt::kernels;    const LayerView v(tables, layer);    const WeightRef* w_router = v.get("ffn_gate_inp.weight");    if (w_router == nullptr) { err = v.name("ffn_gate_inp.weight") + " is missing"; return false; }    if (k < 1 || k > 64) { err = "moe_route: k must be 1..64"; return false; }
+uint64_t moe_buffers_init(const ModelGeometry& g, int64_t k, void* base, MoEBuffers& b) {    const uint64_t parts[] = {        (uint64_t) g.n_embd * 2, (uint64_t) g.n_embd * 2, (uint64_t) g.n_expert * 4,        (uint64_t) k * 4, (uint64_t) k * 4, (uint64_t) g.n_embd * 4,        basalt::kernels::shared_expert_scratch_bytes(g.n_ff),        (uint64_t) (g.n_embd / 32) * 34, q8k_bytes(g.n_embd),        (uint64_t) g.n_ff * 4, (uint64_t) g.n_ff * 4, basalt::kernels::native_q8_1_bytes((int) g.n_embd, 1),    };    uint8_t* p = (uint8_t*) base;    void* ptr[12];    uint64_t total = 0;    for (int i = 0; i < 12; ++i) {        ptr[i] = p;        const uint64_t al = (parts[i] + 15) & ~(uint64_t) 15;        p += al;        total += al;    }    b.x_bf16 = (uint16_t*) ptr[0];    b.x_f16 = (uint16_t*) ptr[1];    b.logits = (float*) ptr[2];    b.ids = (int*) ptr[3];    b.weights = (float*) ptr[4];    b.shared = (float*) ptr[5];    b.sh_scratch = (float*) ptr[6];    b.x_q8_0 = (uint8_t*) ptr[7];    b.x_q8k = (uint8_t*) ptr[8];    b.dense_gate = (float*) ptr[9];    b.dense_up = (float*) ptr[10];    b.dense_q8_1 = (uint8_t*) ptr[11];    return total;}
+bool moe_route(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int64_t k, const MoEBuffers& b,               const float* x, void* stream, std::string& err, const Doorbell* db) {    if (g.dense()) return true;   // a dense feed-forward has no routing    if (!g.norm_topk) { err = "the single-token router renormalises the ten weights; this pack's does not"; return false; }    using namespace basalt::kernels;    const LayerView v(tables, layer);    const WeightRef* w_router = v.get("ffn_gate_inp.weight");    if (w_router == nullptr) { err = v.name("ffn_gate_inp.weight") + " is missing"; return false; }    if (k < 1 || k > 64) { err = "moe_route: k must be 1..64"; return false; }
 // ---- the router's activation.  The router's weight is BF16 and that is the one the Python reference singles out.
 // ---- logits = ffn_gate_inp @ x.  The weight is BF16, so this is the BF16 MMVF and not `s_gemv`; using the fp16
 // activation here instead is an error that flips a selection.
@@ -376,8 +382,31 @@ try {
     return false;
 }
 return true;}
+// A dense model's feed-forward for one token: down(silu(gate x) * up x), written to `out` (the residual's update).
+static bool dense_ffn_token(const WeightTable& tables, const ModelGeometry& g, int64_t layer, const MoEBuffers& b,
+                            const float* x, float* out, void* stream, std::string& err) {
+    using namespace basalt::kernels;
+    const LayerView v(tables, layer);
+    const WeightRef *wg = v.get("ffn_gate.weight"), *wu = v.get("ffn_up.weight"), *wd = v.get("ffn_down.weight");
+    if (wg == nullptr || wu == nullptr || wd == nullptr) { err = v.name("ffn_gate/up/down.weight") + " is missing"; return false; }
+    if (!wg->native_data || !wu->native_data || !wd->native_data) { err = v.name("ffn_gate.weight") + ": the dense feed-forward runs on the source-format weights, which are not loaded"; return false; }
+    NativeSharedWeights nsw;
+    nsw.gate_type = wg->native_type; nsw.gate_data = wg->native_data;
+    nsw.up_type = wu->native_type; nsw.up_data = wu->native_data;
+    nsw.down_type = wd->native_type; nsw.down_data = wd->native_data;
+    nsw.q8_1 = b.dense_q8_1;
+    try {
+        native_quantize_q8_1(x, b.dense_q8_1, (int) g.n_embd, 1, stream);
+        shared_expert_multi_rows(1, nsw, b.dense_gate, b.dense_up, out, g.n_embd, g.n_ff, stream);
+    } catch (const std::exception& e) {
+        err = v.name("dense_ffn") + ": " + e.what();
+        return false;
+    }
+    return true;
+}
 bool moe_finish(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int64_t k, const MoEBuffers& b,
                 const float* x, const float* parts, float* out, void* stream, std::string& err) {
+    if (g.dense()) return dense_ffn_token(tables, g, layer, b, x, out, stream, err);
     if (k < 1 || k > 64) { err = "moe_finish: k must be 1..64"; return false; }
     if (!moe_shared(tables, g, layer, b, x, stream, err)) return false;
     return moe_combine_parts(g, layer, k, b, parts, out, stream, err);

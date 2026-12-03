@@ -23,8 +23,8 @@ and refuses a pack with more.
 
 The converter also reads transformers' dense `qwen4` (the same layers with a gated MLP, no experts and no PLE), and a dense GGUF
 from llama.cpp's converter, into a `qwen4exp` pack: `ffn_gate`, `ffn_up` and `ffn_down` in each layer, `qwen4exp.feed_forward_length`,
-and one all-zero placeholder expert per layer that nothing routes to (the loader sizes its tiers around experts). The verify windows
-and the prompt path run the gated MLP in place of the router and the experts; the single-token path refuses a dense model. Packs from
+with no `expert_count` and no experts section. The engine then builds no expert cache, RAM copy, pool or peers, and every path (verify
+windows, prompt path, single token) runs the gated MLP in place of the router and the experts; a dense model runs on one GPU. Packs from
 llama.cpp's Qwen4 GGUFs convert too: its merged `attn_qkv_gate`, `ssm_beta_alpha` and `hc_*_down_inject` weights are split back.
 
 ## What the engine takes

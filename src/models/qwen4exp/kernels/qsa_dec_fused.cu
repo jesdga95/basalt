@@ -24,7 +24,10 @@
 namespace basalt::kernels {
 using models::qwen4exp::kFlash;
 using models::qwen4exp::kMoe;
-using models::qwen4exp::shape_is_flash;
+using models::qwen4exp::kMoeShape;
+using models::qwen4exp::kShapeCount;
+using models::qwen4exp::shape_index;
+static_assert(kShapeCount == 2, "each shape has its own copy of this file's code below and a case in each entry point");
 
 // the code once for each shape: Flash-Next's copy is the code it always had, Qwen4-MoE's has its own widths
 #define Q4_NS q4_flash
@@ -40,16 +43,28 @@ using models::qwen4exp::shape_is_flash;
 
 // the entry points, to the active shape's copy
 bool qsa_dec_fused_supported(const QsaShapes& s) {
-    return shape_is_flash() ? q4_flash::qsa_dec_fused_supported(s) : q4_moe::qsa_dec_fused_supported(s);
+    switch (shape_index()) {
+        case kMoeShape: return q4_moe::qsa_dec_fused_supported(s);
+        default: return q4_flash::qsa_dec_fused_supported(s);
+    }
 }
 void qsa_dec_kv_post(const QsaDecKvPost& a, int n, const QsaShapes& s, const RopeScaling& scaling, void* stream) {
-    shape_is_flash() ? q4_flash::qsa_dec_kv_post(a, n, s, scaling, stream) : q4_moe::qsa_dec_kv_post(a, n, s, scaling, stream);
+    switch (shape_index()) {
+        case kMoeShape: q4_moe::qsa_dec_kv_post(a, n, s, scaling, stream); break;
+        default: q4_flash::qsa_dec_kv_post(a, n, s, scaling, stream);
+    }
 }
 void qsa_dec_kv_post_seg(const QsaDecKvPost& a, const QsaSegTable& t, int n, const QsaShapes& s, const RopeScaling& scaling, bool int8, void* stream) {
-    shape_is_flash() ? q4_flash::qsa_dec_kv_post_seg(a, t, n, s, scaling, int8, stream) : q4_moe::qsa_dec_kv_post_seg(a, t, n, s, scaling, int8, stream);
+    switch (shape_index()) {
+        case kMoeShape: q4_moe::qsa_dec_kv_post_seg(a, t, n, s, scaling, int8, stream); break;
+        default: q4_flash::qsa_dec_kv_post_seg(a, t, n, s, scaling, int8, stream);
+    }
 }
 void qsa_dec_q_post(const QsaDecQPost& a, int n, const QsaShapes& s, const RopeScaling& scaling, void* stream) {
-    shape_is_flash() ? q4_flash::qsa_dec_q_post(a, n, s, scaling, stream) : q4_moe::qsa_dec_q_post(a, n, s, scaling, stream);
+    switch (shape_index()) {
+        case kMoeShape: q4_moe::qsa_dec_q_post(a, n, s, scaling, stream); break;
+        default: q4_flash::qsa_dec_q_post(a, n, s, scaling, stream);
+    }
 }
 
 }  // namespace basalt::kernels

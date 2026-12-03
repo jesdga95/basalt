@@ -68,12 +68,12 @@ static Meta moe() {
 int main() {
     core::ModelGeometry g;
     std::string r = geometry_from_meta(flash(), g);
-    check(r.empty() && shape_of(g) == &kFlash, "Flash-Next's widths are the flash shape");
+    check(r.empty() && shape_of(g) == kFlashShape, "Flash-Next's widths are the flash shape");
     check(g.n_embd == 2560 && g.ssm_conv_channels == 10240 && g.ssm_value_dim == 6144, "Flash-Next's derived widths");
     check(g.norm_topk && !g.gdn_gate_silu && g.ple_layer == 1 && g.ple_dim == 160, "a pack that names no knob is Flash-Next's");
 
     r = geometry_from_meta(moe(), g);
-    check(r.empty() && shape_of(g) == &kMoe, "Qwen4-MoE's widths are the moe shape");
+    check(r.empty() && shape_of(g) == kMoeShape, "Qwen4-MoE's widths are the moe shape");
     check(g.ssm_conv_channels == 8192 && g.ssm_value_dim == 4096 && g.n_layers == 40, "Qwen4-MoE's derived widths");
 
     Meta mixed = moe();
@@ -107,14 +107,22 @@ int main() {
     noplee.arr("qwen4exp.ple.layers", {});
     check(geometry_from_meta(noplee, g).empty(), "a pack with an empty PLE list is accepted");
 
-    // a dense pack: the moe shape's widths, a placeholder expert of width 64 and the MLP's own width
+    // a dense pack (llama.cpp writes no expert_count): the moe shape's widths and the MLP's own width
     Meta dense = moe();
-    dense.u("qwen4exp.expert_count", 1).u("qwen4exp.expert_used_count", 1).u("qwen4exp.expert_feed_forward_length", 64)
-        .u("qwen4exp.expert_shared_feed_forward_length", 64).u("qwen4exp.feed_forward_length", 12288);
+    dense.m.erase("qwen4exp.expert_count");
+    dense.m.erase("qwen4exp.expert_feed_forward_length");
+    dense.m.erase("qwen4exp.expert_shared_feed_forward_length");
+    dense.u("qwen4exp.feed_forward_length", 12288);
     r = geometry_from_meta(dense, g);
-    check(r.empty() && g.dense() && g.dense_ff == 12288 && g.n_ff == 64 && g.ffn_width() == 12288 && shape_of(g) == &kMoe,
+    check(r.empty() && g.dense() && g.n_expert == 0 && g.n_ff == 12288 && g.ffn_width() == 12288 && shape_of(g) == kMoeShape,
           "a dense pack is the moe shape with its own MLP width");
-    check(!geometry_from_meta(moe(), g).empty() == false && !g.dense() && g.ffn_width() == 512, "a routed pack's MLP width is the expert's");
+    Meta zero = dense;
+    zero.u("qwen4exp.expert_count", 0);
+    check(geometry_from_meta(zero, g).empty() && g.dense(), "an expert_count of 0 is a dense pack too");
+    check(geometry_from_meta(moe(), g).empty() && !g.dense() && g.ffn_width() == 512, "a routed pack's MLP width is the expert's");
+    Meta nowidth = moe();
+    nowidth.m.erase("qwen4exp.expert_count");
+    check(!geometry_from_meta(nowidth, g).empty() || g.n_ff == 512, "no expert_count and no feed_forward_length is refused");
     Meta dense_wide = dense;
     dense_wide.u("qwen4exp.embedding_length", 5120);
     check(!geometry_from_meta(dense_wide, g).empty(), "a dense pack at other widths is refused");

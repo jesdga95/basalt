@@ -11,19 +11,21 @@
 
 namespace basalt::models::qwen4exp {
 
-/// The shape (Flash-Next's or Qwen4-MoE's) a geometry's widths make, or null when they are neither.
-inline const Shape* shape_of(const core::ModelGeometry& g) {
-    // a dense model's feed-forward width is its own, not the shape's expert width
-    for (const Shape* s : {&kFlash, &kMoe})
-        if (s->embd == g.n_embd && s->heads == g.n_head && s->gdn_v == g.ssm_v_heads && s->idx_dim == g.idx_key_dim &&
-            (g.dense() || s->ff == g.n_ff))
-            return s;
-    return nullptr;
+/// The index of the shape (Flash-Next's, Qwen4-MoE's, ...) a geometry's widths make, or -1 when they are none of them.
+inline int shape_of(const core::ModelGeometry& g) {
+    for (int i = 0; i < kShapeCount; ++i) {
+        const Shape& s = kShapes[i];
+        // a dense model has no experts: its feed-forward width is its own, not the shape's expert width
+        if (s.embd == g.n_embd && s.heads == g.n_head && s.gdn_v == g.ssm_v_heads && s.idx_dim == g.idx_key_dim &&
+            (g.dense() || s.ff == g.n_ff))
+            return i;
+    }
+    return -1;
 }
 
 /// Makes the geometry's shape the one the kernels and planners run on (after `geometry_from_meta` accepted it).
 inline void select_shape(const core::ModelGeometry& g) {
-    if (const Shape* s = shape_of(g)) active_shape_ptr() = s;
+    if (const int i = shape_of(g); i >= 0) active_shape_index_ref() = i;
 }
 
 /// The geometry a pack's metadata states.  The layer count and the expert count are the pack's own; the widths that
@@ -70,8 +72,13 @@ inline std::string geometry_from_meta(const Meta& g, core::ModelGeometry& out) {
             refused += std::string(refused.empty() ? "" : "; ") + f.key + " = " + std::to_string(*f.into) +
                        ", the kernels are built for " + std::to_string(f.builtin);
     }
-    if (const MetaValue* v = g.get("qwen4exp.feed_forward_length")) out.dense_ff = (int64_t) v->u;
-    if (!shape_of(out))
+    // a dense model: no expert_count (llama.cpp writes none), its feed-forward width in feed_forward_length
+    if (!g.get("qwen4exp.expert_count")) out.n_expert = 0;
+    if (out.n_expert == 0) {
+        if (const MetaValue* v = g.get("qwen4exp.feed_forward_length")) out.n_ff = (int64_t) v->u;
+        else refused += std::string(refused.empty() ? "" : "; ") + "no qwen4exp.expert_count and no qwen4exp.feed_forward_length";
+    }
+    if (shape_of(out) < 0)
         refused += std::string(refused.empty() ? "" : "; ") + "the widths (hidden " + std::to_string(out.n_embd) +
                    ", heads " + std::to_string(out.n_head) + ", GDN value heads " + std::to_string(out.ssm_v_heads) +
                    ", indexer " + std::to_string(out.idx_key_dim) + ", expert " + std::to_string(out.n_ff) +
@@ -106,7 +113,7 @@ inline std::string geometry_from_meta(const Meta& g, core::ModelGeometry& out) {
     if (const MetaValue* v = g.get("qwen4exp.ple.eos_token_id")) out.ple_eos = (int64_t) v->u;
     if (const MetaValue* v = g.get("qwen4exp.ple.layers"); v && !v->items.empty()) {
         // the per-layer embeddings' kernels are built for Flash-Next's: layer 1, 160-wide rows, 2560-wide hidden state
-        if (out.ple_layer != 1 || out.ple_dim != 160 || shape_of(out) != &kFlash)
+        if (out.ple_layer != 1 || out.ple_dim != 160 || shape_of(out) != kFlashShape)
             refused += std::string(refused.empty() ? "" : "; ") + "the per-layer embeddings (layer " +
                        std::to_string(out.ple_layer) + ", rows of " + std::to_string(out.ple_dim) + ", hidden " +
                        std::to_string(out.n_embd) + ") are built for layer 1, rows of 160, hidden 2560";
@@ -115,7 +122,7 @@ inline std::string geometry_from_meta(const Meta& g, core::ModelGeometry& out) {
         refused += std::string(refused.empty() ? "" : "; ") + "qwen4exp.attention.indexer.top_k is not whole blocks";
     out.ssm_conv_channels = 2 * out.ssm_state_size * out.ssm_k_heads + out.ssm_state_size * out.ssm_v_heads;
     out.ssm_value_dim = out.ssm_state_size * out.ssm_v_heads;
-    if (const MetaValue* v = g.get("qwen4exp.expert_shared_feed_forward_length"))
+    if (const MetaValue* v = g.get("qwen4exp.expert_shared_feed_forward_length"); v && !out.dense())
         if ((int64_t) v->u != out.n_ff)
             refused += std::string(refused.empty() ? "" : "; ") + "qwen4exp.expert_shared_feed_forward_length = " +
                        std::to_string(v->u) + ", it must equal the routed experts' width " + std::to_string(out.n_ff);
@@ -129,8 +136,7 @@ inline std::string validate_meta(const GgufFile& g) {
     const MetaValue* arch = g.get("general.architecture");
     if (!arch) return "missing general.architecture";
     if (arch->s != "qwen4exp") return "architecture is '" + arch->s + "', this adapter requires 'qwen4exp'";
-    for (const char* key : {"qwen4exp.block_count", "qwen4exp.embedding_length", "qwen4exp.expert_count",
-                            "qwen4exp.expert_used_count", "qwen4exp.attention.head_count",
+    for (const char* key : {"qwen4exp.block_count", "qwen4exp.embedding_length", "qwen4exp.attention.head_count",
                             "qwen4exp.attention.head_count_kv"})
         if (!g.get(key)) return std::string("missing ") + key;
     core::ModelGeometry geometry;
@@ -145,10 +151,10 @@ inline model::ModelDesc describe_meta(const GgufFile& g) {
     d.n_layers = geometry.n_layers;
     d.n_embd = geometry.n_embd;
     d.n_expert = geometry.n_expert;
-    d.n_expert_used = 10;
+    d.n_expert_used = geometry.dense() ? 0 : 10;
     d.n_ff_exp = geometry.n_ff;
     d.n_vocab = 248320;
-    if (const MetaValue* v = g.get("qwen4exp.expert_used_count")) d.n_expert_used = (int64_t) v->u;
+    if (const MetaValue* v = g.get("qwen4exp.expert_used_count"); v && !geometry.dense()) d.n_expert_used = (int64_t) v->u;
     return d;
 }
 

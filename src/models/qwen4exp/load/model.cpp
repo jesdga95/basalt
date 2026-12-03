@@ -34,6 +34,7 @@ int model(Context& context) {
                 }
                 select_shape(g);
                 if (const basalt::MetaValue* v = model_gguf.get("qwen4exp.expert_used_count")) K = (int64_t) v->u;
+                if (g.dense()) K = 1;   // no routing: the one row the per-token tables keep so no buffer is empty
                 keys = basalt::model::rope_keys(model_gguf, "qwen4exp");
             } catch (const std::exception& e) {
                 basalt::log::error("basalt generate", "reading the model's expert shape from %s: %s",
@@ -69,15 +70,14 @@ int model(Context& context) {
                                  "--serve also takes 0) and --prefill CHUNK", o.model.c_str());
             return 2;
         }
-        const basalt::core::ModelGeometry g0;
         const auto embed_t0 = std::chrono::steady_clock::now();
-        if (!native_embed.load(o.native_shards, g0.n_embd, 248320, reads, err)) {
+        if (!native_embed.load(o.native_shards, g.n_embd, 248320, reads, err)) {
             return fatal_start_error(err);
         }
         basalt::core::set_native_embed(&native_embed);
-        basalt::log::info("basalt generate", "%s experts (largest blob %.2f MB), token embedding "
+        basalt::log::info("basalt generate", "%s %s (largest blob %.2f MB), token embedding "
                              "%s in mapped host memory (%.0f MiB, %.1f s), its first %lld rows in VRAM (%.1f MiB)",
-                     o.model.c_str(), (double) basalt::kernels::cpu::expert_layout().max_blob / 1e6,
+                     o.model.c_str(), g.dense() ? "dense, no experts" : "experts", (double) basalt::kernels::cpu::expert_layout().max_blob / 1e6,
                      basalt::ggml_type_name((uint32_t) native_embed.type()), (double) native_embed.bytes() / 1048576.0,
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - embed_t0).count(),
                      (long long) native_embed.hot_rows(), (double) native_embed.hot_bytes() / 1048576.0);

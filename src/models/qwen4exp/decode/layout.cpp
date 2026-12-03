@@ -58,9 +58,9 @@ bool check_one(const WeightTable& t, const ModelGeometry& g, int64_t layer, std:
         {"hc_ffn_up.weight", g.hc_lr, g.hc_dim(), false, false},
         {"hc_ffn_inject.weight", g.hc_dim(), g.hc, false, false},
         // the dense feed-forward, EVERY layer of a dense model
-        {"ffn_gate.weight", g.n_embd, g.dense_ff, false, false},
-        {"ffn_up.weight", g.n_embd, g.dense_ff, false, false},
-        {"ffn_down.weight", g.dense_ff, g.n_embd, false, false},
+        {"ffn_gate.weight", g.n_embd, g.n_ff, false, false},
+        {"ffn_up.weight", g.n_embd, g.n_ff, false, false},
+        {"ffn_down.weight", g.n_ff, g.n_embd, false, false},
         // MoE, EVERY layer
         {"ffn_gate_inp.weight", g.n_embd, g.n_expert, false, false},
         {"ffn_gate_shexp.weight", g.n_embd, g.n_ff, false, false},
