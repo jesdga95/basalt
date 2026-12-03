@@ -34,7 +34,20 @@ bool Prefill::Run::Chunk::publish_route(int64_t layer) {
 }
 
 bool Prefill::Run::Chunk::start_stream() {
-    if (stream_all && first_stage && single_chunk && LB == 0 && LE == g.n_layers && !ppc && m.hist_on) {
+    // Measured on a Windows 11 WDDM box (RTX 5060 Ti 16 GB on PCIe 3.0, CUDA 13.3): every per-layer
+    // host readback of the routing counts costs ~32 ms regardless of the stream it rides on - D2H alone
+    // with no events (6808 ms), events removed or not, on the compute stream or a side stream waiting
+    // only the routing mark (6827 ms). 48 layers = ~1.5 s per chunk: prefill 5131 ms -> 6816 ms, and
+    // the copies the snapshot saves cannot repay that. Where WDDM batches submissions, a readback in
+    // the middle of a working queue serializes it; the snapshot therefore stays off on Windows until
+    // a cheaper host view of routing exists.
+#if defined(_WIN32)
+    const bool readbacks_stall = true;
+#else
+    const bool readbacks_stall = false;
+#endif
+    if (stream_all && first_stage && single_chunk && LB == 0 && LE == g.n_layers && !ppc && m.hist_on
+        && !readbacks_stall) {
         const size_t bytes = (size_t) g.n_layers * g.n_expert * sizeof(uint32_t);
         route_snapshot.stream = cs;
         uint32_t* counts = nullptr;
