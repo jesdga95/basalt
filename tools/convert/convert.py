@@ -811,7 +811,8 @@ def from_checkpoint(a) -> None:
             if vision:   # no BASE: the vision tower from the checkpoint, as the clip GGUF the encoder reads
                 mp, tv = Path(tmp) / "mmproj.gguf", Path(tmp) / "text_vocab.gguf"
                 Q35.mmproj(ck, mp, a.name or ck.dir.name)
-                Q35.text_vocab(kv, tv)
+                # (the n-gram hash constants are 64-bit: the vocabulary sidecar has no use for them)
+                Q35.text_vocab({k: v for k, v in kv.items() if not k.startswith("qwen4exp.ple.")}, tv)
                 job.file("vision/mmproj", mp)
                 job.file("vision/text_vocab", tv)
                 vision_meta = {"mmproj": "vision/mmproj", "mmproj_bytes": mp.stat().st_size, "extra": ["vision/text_vocab"],

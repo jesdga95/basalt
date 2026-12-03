@@ -998,7 +998,7 @@ def ple_table(ck: Checkpoint, dim: int, quant: str = "q8_0", layer: int | None =
     if any(k.endswith("ngram_embedding.weight_scale_2") for k in ck.t):
         return PleNvfp4(ck, dim=dim)
     if not any(k.endswith("ngram_embedding.weight_scale") for k in ck.t) \
-            and any(re.search(r"ngram_embedding\.shard_\d+\.weight$", k) for k in ck.t):
+            and any(re.search(r"ngram_embedding\.(shard_\d+\.)?weight$", k) for k in ck.t):
         return PleFloat(ck, dim)
     hits = sorted({ck.t[k][0] for k in ck.t
                    if "ngram_embedding.shard_" in k or k.endswith("ngram_embedding.weight_scale")})
@@ -1058,13 +1058,16 @@ class PleNvfp4:
 
 class PleFloat:
     """The n-gram table of a checkpoint that stores it as BF16 or F32 shards (`...ngram_embedding.shard_K.weight`, rows
-    of one head's width), as Q8_0 rows rounded once from the values."""
+    of one head's width) or as one `...ngram_embedding.weight`, as Q8_0 rows rounded once from the values."""
 
     def __init__(self, ck: Checkpoint, dim: int, chunk_rows: int = 65536):
         if dim % 32:
             raise S.ConvertError(f"PLE rows of {dim} values are not whole blocks of 32")
         self.chunk_rows, self.dim = chunk_rows, dim
         found = {int(m.group(1)): k for k in ck.t for m in [re.search(r"ngram_embedding\.shard_(\d+)\.weight$", k)] if m}
+        whole = [k for k in ck.t if k.endswith("ngram_embedding.weight")]
+        if whole and not found:   # one tensor: the table as the model holds it (padded rows included)
+            found = {0: whole[0]}
         missing = sorted(set(range(max(found) + 1)) - set(found))
         if missing:
             raise S.ConvertError(f"the PLE table lacks shards {missing[:8]} of {max(found) + 1}")
