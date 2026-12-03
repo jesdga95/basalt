@@ -37,9 +37,9 @@ width from the pack; the GDN and attention kernels are shared with Flash-Next.
   [precision](../precision/qwen38-27b.md)). On a 32 GB card one slot holds about 190K positions in fp16 and the
   full 262,144 in int8. `--kv nvfp4` adds one int8 copy of a layer's positions that prompt chunks read (2 KiB per position
   of `--max-context`). Both `gpu-mode`s run `--kv nvfp4`: in `split` each card holds its layers' cells, and in `peer` the
-  stage hands a chunk's cells back whole (1,152 B each). `--kv k8v5` keeps every cell on the main card, so it refuses a
-  second card with the reason, and neither format runs with `--kv-resident`. The start refuses a context that does not fit
-  and names the free memory.
+  stage hands a chunk's cells back whole (1,152 B each). `--kv k8v5` is checked on one card only (its rotated blocks are not
+  part of the prompt split's copies), so a second card is refused in either mode with the reason, and neither format runs
+  with `--kv-resident`. The start refuses a context that does not fit and names the free memory.
 - **K/V streaming:** `--kv-resident N` (default 0, off) keeps each attention layer's first N positions on the card and the
   rest in page-locked RAM, so a context or slots whose cache does not fit the card still starts. Attention reads every
   position for every token, so each decoded token reads all positions past N over the bus: decode slows with every position

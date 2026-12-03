@@ -434,9 +434,9 @@ private:
         opt_ = &o;
         bd_ = &bd;
         req_ = &req;
-        if (o.kv_k8v5) {   // the stage carries a chunk's cells of fp16, int8 and NVFP4 caches
+        if (o.kv_k8v5) {   // the stage carries a chunk's cells of fp16, int8 and NVFP4 caches; k8v5's blocks are checked on one card
             err = std::string("gpu-mode ") + (req.gpus.mode == program::GpuMode::Split ? "split" : "peer") +
-                  ": --kv k8v5 keeps every cell on the main card; use one card (gpu 0) or --kv nvfp4 or int8";
+                  ": --kv k8v5 is checked on one card only; use one card (gpu 0) or --kv nvfp4 or int8";
             return false;
         }
         if (req.gpus.mode == program::GpuMode::Split) return split_open(req.gpus, err);
