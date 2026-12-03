@@ -1426,8 +1426,12 @@ Flow SessionRequest::read_to(int64_t to) {
             // ends at the next multiple of the chunk), also with no slot decoding: a shorter request that arrives meanwhile
             // may still have it give way (BYIELD)
             const auto idle = [&] { return !rt_.bs[(size_t) rt_.active_slot()].active; };
-            const int grid = (rt_.batch_on() || runtime_.admit_slot > 0) && idle() ? rt_.session().prefill_window_rows() : 0;
-            const int64_t end = grid > 0 ? std::min(text_end, (at / grid + 1) * grid) : text_end;
+            const PromptGridSlice gs = plan_prompt_grid(
+                at, text_end, (rt_.batch_on() || runtime_.admit_slot > 0) && idle(), rt_.batch_running(),
+                rt_.session().prefill_window_rows(), rt_.session().prefill_alone_rows(),
+                rt_.session().prefill_beside_rows());
+            const int grid = gs.grid;
+            const int64_t end = gs.end;
             basalt::model::PrefillRequest pr;
             pr.tokens = ids32.data() + at;
             pr.n_tokens = (int) (end - at);
@@ -1435,6 +1439,10 @@ Flow SessionRequest::read_to(int64_t to) {
             pr.total_tokens = (int) (n - 1 - at);
             pr.rows_after = to - end;
             pr.more = end < n - 1;
+            if (gs.next_n > 0) {
+                pr.next_tokens = ids32.data() + end;
+                pr.next_n = gs.next_n;
+            }
             const int64_t base = at;
             pr.progress = [this, base](int k) {
                 runtime_.pp_reached = std::max(runtime_.pp_reached, base + k);
@@ -1460,8 +1468,8 @@ Flow SessionRequest::read_to(int64_t to) {
             const auto start = end < text_end ? Clock::now() : Clock::time_point{};
             // beside running slots the chunk reads while their windows go on (read_beside); alone, or a chunk shorter than
             // the model reads beside, it reads at once and the windows run after it
-            const bool beside = grid > 0 && rt_.batch_running() && end - at >= rt_.session().prefill_beside_rows();
-            pr.between = grid > 0 && rt_.batch_running() && !beside;
+            const bool beside = gs.beside;
+            pr.between = gs.between;
             pr.others = rt_.batch_running();
             bool failed = false;
             {
