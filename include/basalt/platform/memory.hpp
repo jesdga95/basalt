@@ -116,10 +116,13 @@ bool cgroup_available_bytes(uint64_t limit, const CgroupMemoryStat& stat, uint64
 
 /// the RAM this process can get.  `available`: MemAvailable, lowered to the room under the tightest cgroup limit;
 /// `cgroup_limit`: that tightest limit itself (v2 memory.max of the group and its ancestors, or v1
-/// memory.limit_in_bytes), ~0 when there is none - what a container can never exceed.
+/// memory.limit_in_bytes), ~0 when there is none - what a container can never exceed.  `pinnable`: the part of
+/// `available` that page-locked memory may take: the CMA pageblocks (the larger of CmaTotal and CmaFree) are left out,
+/// since a long-term pin moves its pages out of them and never into them.
 struct HostMemory {
     uint64_t available = 0;
     uint64_t cgroup_limit = ~uint64_t{0};
+    uint64_t pinnable = 0;
 };
 
 /// This reads `meminfo`, `self_cgroup` and the cgroup tree under `cgroup_root` (the parameters are for tests; an
@@ -135,6 +138,9 @@ bool host_available_memory(HostMemory& m, const std::string& meminfo = "", const
 /// The RAM this process can get without paging, in bytes (0 when unknown): host_available_memory of the system's own
 /// files, so a container's memory limit lowers it as it does the RAM tiers' plan; the OS reading where that fails.
 uint64_t available_memory();
+/// The same reading for page-locked memory: HostMemory::pinnable, or the OS reading less the CMA pageblocks where that
+/// fails.
+uint64_t pinnable_memory();
 
 /// The RAM left free for the rest of the system (--ram-reserve-mib): the expert tiers leave it, and while serving the
 /// RAM guard holds that line.  0: nothing is kept and the guard is off.
@@ -146,9 +152,9 @@ inline constexpr uint64_t kDefaultRamReserveBytes = 2ull << 30;
 /// chunk is sized to stay within it).
 inline constexpr uint64_t kPromptFileReadBytes = 3584ull << 20;
 
-/// The RAM a page-locked or fully resident allocation may take now: available_memory() less ram_reserve().  `known`
-/// is false when the OS gives no reading (nothing is refused then).
-uint64_t ram_budget(bool* known = nullptr);
+/// The RAM a page-locked or fully resident allocation may take now: HostMemory::pinnable (`available` when it is not
+/// `pinned`) less ram_reserve().  `known` is false when the OS gives no reading (nothing is refused then).
+uint64_t ram_budget(bool* known = nullptr, bool pinned = true);
 
 /// Polls available_memory() until `stop_memory_watchdog`.  Below `floor_bytes` it prints a `basalt error:` line and
 /// _exit(1)s, so a load that is exhausting RAM ends before the machine starts to swap.
