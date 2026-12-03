@@ -364,23 +364,27 @@ public:
         return {};
     }
 
-    model::Result decode_window(const model::DecodeRequest& r) override {
-        // the lossy routing flags apply to decode windows only: prompts route as the model does (each card's own tier
-        // carries its layers' held tables)
-        struct Lossy {
-            Session& s;
-            ~Lossy() {
-                for (int c = 0; c < s.nc_; ++c) { s.set_card(c); s.lossy_ = nullptr; }
-                s.set_card(0);
+    // The lossy routing flags apply to decode windows only, solo and batched alike: prompts route as the model does (each
+    // card's own tier carries its layers' held tables). Set for one window, cleared on every way out.
+    struct LossyWindow {
+        Session& s;
+        int lo, hi, was;
+        LossyWindow(Session& s, int lo, int hi) : s(s), lo(lo), hi(hi), was(s.card_) { set(true); }
+        explicit LossyWindow(Session& s) : LossyWindow(s, 0, s.nc_) {}
+        ~LossyWindow() { set(false); }
+        void set(bool on) {
+            for (int c = lo; c < hi; ++c) {
+                s.set_card(c);
+                std::string e;
+                core::ExpertTier* t = on && s.op_[(size_t) c] ? s.op_[(size_t) c]->expert_tier(e) : nullptr;
+                s.lossy_ = t && t->route_lossy() ? t : nullptr;
             }
-        } lossy{*this};
-        for (int c = 0; c < nc_; ++c) {
-            set_card(c);
-            std::string e;
-            core::ExpertTier* t = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr;
-            lossy_ = t && t->route_lossy() ? t : nullptr;
+            s.set_card(was);
         }
-        set_card(0);
+    };
+
+    model::Result decode_window(const model::DecodeRequest& r) override {
+        LossyWindow lossy(*this);
         in_prompt_ = false;
         if (r.n_tokens < 1) return {model::Status::Error, "deepseek41: empty decode window"};
         if (r.row_tokens) {
@@ -910,13 +914,13 @@ protected:
     }
     cudaStream_t batch_stream_stage0() const override { return stream_on(0); }
     cudaStream_t batch_stream_stage1() const override { return stream_on(head_); }
-    // a decode window with the lossy routing flags or tensor dumps runs in turn
+    // a decode window with tensor dumps runs in turn
     bool batch_ready() const override {
         std::string e;
         if (!dump_dir_.empty()) return false;
         for (int c = 0; c < nc_; ++c) {
             const core::ExpertTier* t = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr;
-            if (!t || t->route_lossy() || !op_[(size_t) c]->graph_capable()) return false;
+            if (!t || !op_[(size_t) c]->graph_capable()) return false;
         }
         return true;
     }
@@ -982,18 +986,21 @@ protected:
     }
     bool batch_forward(const model::BatchView& v, std::string& err) override {
         err_.clear();
+        LossyWindow lossy(*this);
         if (batch_layers(v)) return true;
         err = err_.empty() ? "deepseek41: the batch window failed" : err_;
         return false;
     }
     bool batch_forward_stage0(const model::BatchView& v, std::string& err) override {
         err_.clear();
+        LossyWindow lossy(*this, 0, 1);
         if (batch_layers_stage0(v)) return true;
         err = err_.empty() ? "deepseek41: stage 0 failed" : err_;
         return false;
     }
     bool batch_forward_stage1(const model::BatchView& v, std::string& err) override {
         err_.clear();
+        LossyWindow lossy(*this, head_, head_ + 1);
         if (batch_layers_stage1(v)) return true;
         err = err_.empty() ? "deepseek41: stage 1 failed" : err_;
         return false;
@@ -1675,6 +1682,7 @@ private:
         ra.k = g_.n_used;
         ra.weight_scale = g_.weight_scale;
         std::string err;
+        if (lossy_) lossy_->publish_held(stream_);   // ahead of the window's first router on this card's stream
         for (int il = il_lo; il < il_hi; ++il) {
             const bool expand = il > 0 && !(split_ && il == xcut_);   // the previous layer's expansion into x_, on its own card
             if (allow_cross_stage && split_ && il == xcut_) {   // card 0's part ends here: its last expansion lands on card 0, then the rows cross
@@ -1683,6 +1691,7 @@ private:
                 if (drafter_ && drafter_card_ == head_) drafter_->after_staging(stream_on(head_));   // the last staging has read the head's rows
                 set_card(head_);
                 st = stream_;
+                if (lossy_) lossy_->publish_held(stream_);
                 if (drafter_ && drafter_card_ == head_)
                     for (int i = 0; i < v.n; ++i)
                         if (!carry_feature_slots(*seg(i), rows(i), 0, head_)) return false;
@@ -1742,7 +1751,14 @@ private:
             DS_CUDA(cudaStreamWaitEvent(row_st_, row_ev_[0], 0));
             ops_->stage_rows(R, normed_, row_st_);
             DS_CUDA(cudaEventRecord(row_ev_[1], row_st_));
+            if (lossy_) {   // the lossy routing flags: the experts the GPUs hold, as a solo window routes
+                ra.held = lossy_->held_tabs(il);
+                ra.prior = lossy_->route_prior();
+            }
             router(normed_, wf(il, "ffn_gate_inp.weight"), wf(il, "exp_probs_b.bias"), R, ra, rlogits_, ids_, rw_, st);
+            if (lossy_ && lossy_->route_tail_skip() > 0)
+                kernels::route_tail_skip(ids_, rw_, ra.held, R * g_.n_used, g_.n_used, lossy_->route_tail_skip(), g_.n_expert,
+                                         lossy_->route_counts(), st);
             DS_CUDA(cudaStreamWaitEvent(stream_, row_ev_[1], 0));
             ops_->stage_ids(R, ids_, st);
             DS_CUDA(cudaStreamWaitEvent(stream_, mix_ev_[3], 0));
