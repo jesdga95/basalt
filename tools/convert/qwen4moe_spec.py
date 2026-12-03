@@ -158,8 +158,8 @@ class Spec:
 
     @property
     def arch(self) -> str:
-        """The pack's architecture id: the dense models are their own, the routed ones are Flash-Next's."""
-        return "qwen4" if self.dense else "qwen4exp"
+        """The pack's architecture id: llama.cpp's too, converts the dense models to qwen4exp with no experts."""
+        return "qwen4exp"
 
     def is_qsa(self, layer: int) -> bool:
         return self.kinds[layer] == QSA

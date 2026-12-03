@@ -348,7 +348,7 @@ class SeveralPleLayersPackTest(unittest.TestCase):
 
 
 class DensePackTest(unittest.TestCase):
-    """transformers' dense `qwen4` (tiny config pinned to its checkpoint): a pack of its own architecture with a gated MLP in each layer
+    """transformers' dense `qwen4` (tiny config pinned to its checkpoint): a qwen4exp pack (as llama.cpp converts it) with a gated MLP in each layer
     and no experts, drafter, vision or n-gram sections."""
 
     def test_pack_from_the_checkpoint_alone(self):
@@ -366,10 +366,10 @@ class DensePackTest(unittest.TestCase):
             self.assertFalse([n for n in names if n.startswith(("experts", "mtp/", "vision/"))])
             meta = json.loads(mf.read("meta"))
             kv = meta["gguf_kv"]
-            self.assertEqual(kv["general.architecture"], "qwen4")
-            self.assertEqual(kv["qwen4.feed_forward_length"], spec.dense_ff)
-            self.assertEqual(kv["qwen4.block_count"], spec.layers)
-            self.assertFalse([k for k in kv if k.startswith("qwen4exp.") or ".expert" in k or ".ple." in k])
+            self.assertEqual(kv["general.architecture"], "qwen4exp")
+            self.assertEqual(kv["qwen4exp.feed_forward_length"], spec.dense_ff)
+            self.assertEqual(kv["qwen4exp.block_count"], spec.layers)
+            self.assertFalse([k for k in kv if ".expert" in k or ".ple." in k])
             t = meta["tensors"]
             self.assertNotIn("per_layer_token_embd.weight", t)
             self.assertEqual(t["blk.0.ffn_gate.weight"]["shape"], [spec.hidden, spec.dense_ff])

@@ -21,9 +21,9 @@ to a pack without the n-gram table; a config with several PLE layers gets one ta
 `per_layer_token_embd.1.weight`, ...), with the hash constants of the k-th table under `qwen4exp.ple.<k>.`. The engine feeds one PLE layer
 and refuses a pack with more.
 
-The converter also reads transformers' dense `qwen4` (the same layers with a gated MLP, no experts and no PLE) into a pack of
-architecture `qwen4` (`ffn_gate`, `ffn_up`, `ffn_down` in each layer, `qwen4.feed_forward_length`). The engine has no `qwen4`
-adapter yet, so such a pack is not loadable.
+The converter also reads transformers' dense `qwen4` (the same layers with a gated MLP, no experts and no PLE) into a `qwen4exp` pack
+with no experts (`ffn_gate`, `ffn_up`, `ffn_down` in each layer, `qwen4exp.feed_forward_length`), the layout llama.cpp's converter gives it.
+The engine does not run a pack without experts yet.
 
 ## What the engine takes
 

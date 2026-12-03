@@ -788,7 +788,7 @@ def inference_kv(ck: Checkpoint) -> dict:
     of the config), from config.json: what model_kv stores and what a pack made from another source is compared to."""
     c, tc = ck.config, ck.text
     dense = tc.get("model_type") in Q.DENSE_TYPES
-    A = "qwen4." if dense else "qwen4exp."
+    A = "qwen4exp."
     rope = tc.get("rope_parameters", {})
     head = int(tc["head_dim"])
     kv = {
