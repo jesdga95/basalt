@@ -108,14 +108,14 @@ int main() {
     std::vector<float> alone((size_t) CELLS * rowf), win((size_t) K::kGqaMaxWindow * rowf);
     for (int64_t p = 0; p < CELLS; ++p)
         K::gqa_decode_attn(dq + p * rowf, dk, dv, NH, NKV, p, 1, scratch, CELLS, dout + p * rowf, s, nullptr, {}, nullptr,
-                           nullptr, {}, HD);
+                           nullptr, {}, nullptr, HD);
     ck(cudaStreamSynchronize(s), "decode");
     ck(cudaMemcpy(alone.data(), dout, alone.size() * 4, cudaMemcpyDeviceToHost), "alone");
     bool window_same = true;
     for (int T : {4, 8, 16})
         for (int64_t p0 : {(int64_t) 0, (int64_t) 31, (int64_t) 250, CELLS - T}) {
             K::gqa_decode_attn(dq + p0 * rowf, dk, dv, NH, NKV, p0, T, scratch, CELLS, dout, s, nullptr, {}, nullptr, nullptr,
-                               {}, HD);
+                               {}, nullptr, HD);
             ck(cudaMemcpy(win.data(), dout, (size_t) T * rowf * 4, cudaMemcpyDeviceToHost), "window");
             if (std::memcmp(win.data(), alone.data() + p0 * rowf, (size_t) T * rowf * 4)) window_same = false;
         }
@@ -181,7 +181,7 @@ int main() {
         const double kv_mb = (double) big * NKV * HD * 2 * 2 / 1e6;
         for (int T : {1, 8}) {
             const double us = time_us(100, [&] {
-                K::gqa_decode_attn(bq, bk, bv, NH, NKV, big - T, T, bs, big, bo, s, nullptr, {}, nullptr, nullptr, {}, HD);
+                K::gqa_decode_attn(bq, bk, bv, NH, NKV, big - T, T, bs, big, bo, s, nullptr, {}, nullptr, nullptr, {}, nullptr, HD);
             });
             std::printf("bench decode h128 T=%d at %lld cells: %.1f us (%.0f GB/s of K/V)\n", T, (long long) big, us, kv_mb * 1e3 / us);
         }

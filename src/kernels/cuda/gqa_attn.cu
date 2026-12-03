@@ -882,7 +882,7 @@ template <class IO>
 __global__ void __launch_bounds__(PNW * 32) prompt_k8v5_kernel(const IO* __restrict__ q, KvInt8 q8, int n_head, int n_kv,
                                                               int64_t pos0, int64_t T, IO* __restrict__ out) {
     extern __shared__ __align__(16) unsigned char smem_raw[];
-    PromptSmem16& sm = *reinterpret_cast<PromptSmem16*>(smem_raw);
+    PromptSmem16<256>& sm = *reinterpret_cast<PromptSmem16<256>*>(smem_raw);
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int G = n_head / n_kv, PB = PROWS / G;   // query heads per KV head, positions per tile
     const int kvh = blockIdx.y;
@@ -1395,7 +1395,7 @@ void launch_prompt_k8v5(const IO* q, KvInt8 q8, int n_head, int n_kv, int64_t po
     const int dev = opt_in_device();
     if (!raised[dev].load(std::memory_order_acquire)) {
         if (cudaFuncSetAttribute(prompt_k8v5_kernel<IO>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                 (int) sizeof(PromptSmem16)) != cudaSuccess) {
+                                 (int) sizeof(PromptSmem16<256>)) != cudaSuccess) {
             basalt::log::error("basalt", "gqa_prompt_attn: shared-memory opt-in failed");
             std::exit(1);
         }
@@ -1403,7 +1403,7 @@ void launch_prompt_k8v5(const IO* q, KvInt8 q8, int n_head, int n_kv, int64_t po
     }
     const int pb = PROWS / (n_head / n_kv);
     const dim3 grid((unsigned) ((T + pb - 1) / pb), (unsigned) n_kv);
-    prompt_k8v5_kernel<IO><<<grid, PNW * 32, sizeof(PromptSmem16), st>>>(q, q8, n_head, n_kv, pos0, T, out);
+    prompt_k8v5_kernel<IO><<<grid, PNW * 32, sizeof(PromptSmem16<256>), st>>>(q, q8, n_head, n_kv, pos0, T, out);
     check("gqa_prompt_attn");
 }
 
@@ -1544,7 +1544,7 @@ void gqa_decode_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_
                      const int32_t* pos_dev, KvInt8 q8, const float* gate_q, uint16_t* gated16, KvFar far_kv,
                      const uint32_t* tree_mask, int head_dim) {
     if (T < 1 || T > kGqaMaxWindow || n_kv < 1 || n_head % n_kv || n_head / n_kv > GMAX || pos0 + T > max_cells ||
-        (head_dim != 128 && head_dim != 256)) { (kernels: grouped-query attention at head width 128 and up to 16 query heads per KV head)
+        (head_dim != 128 && head_dim != 256)) {
         basalt::log::error("basalt", "gqa_decode_attn: invalid arguments");
         std::exit(1);
     }
@@ -1732,7 +1732,7 @@ void gqa_prompt_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_
     } else if (head_dim == 128) {
         launch_prompt_f16<128>(q, k_cache, v_cache, n_head, n_kv, pos0, T, out, st, far_kv, q8.cs);
     } else {
-        launch_prompt_f16<256>(q, k_cache, v_cache, n_head, n_kv, pos0, T, out, st, far_kv, q8.cs); (kernels: grouped-query attention at head width 128 and up to 16 query heads per KV head)
+        launch_prompt_f16<256>(q, k_cache, v_cache, n_head, n_kv, pos0, T, out, st, far_kv, q8.cs);
     }
     check("gqa_prompt_attn");
 }
