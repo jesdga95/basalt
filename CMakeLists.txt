@@ -1351,6 +1351,18 @@ add_executable(kv_decode_join_parity tests/kernels/kv_decode_join_parity.cpp)
 target_link_libraries(kv_decode_join_parity PRIVATE window_gemm kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME kv_decode_join_parity COMMAND kv_decode_join_parity)
 set_tests_properties(kv_decode_join_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
+# the DECODE's GDN against a float64 reference, at the 122B's geometry (NJ = 12, 64 value heads) and
+# the 35B's (NJ = 8, 32 value heads) - the decode path had no parity test at all
+add_executable(gdn_decode_ref_parity tests/kernels/gdn_decode_ref_parity.cpp)
+target_link_libraries(gdn_decode_ref_parity PRIVATE window_gemm kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME gdn_decode_ref_parity COMMAND gdn_decode_ref_parity)
+set_tests_properties(gdn_decode_ref_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
+# wg::norm_pack against a float64 reference, in both overloads: the final RMS norm that packs the residual
+# into the head's bf16 activation - the step between the last layer and the (proven exact) head
+add_executable(norm_pack_parity tests/kernels/norm_pack_parity.cpp)
+target_link_libraries(norm_pack_parity PRIVATE window_gemm kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME norm_pack_parity COMMAND norm_pack_parity)
+set_tests_properties(norm_pack_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
 # the FP8 and FP4 codes as bf16x2 (narrow_bf16.cuh): the direct cvt (CUDA 13.2+) and the f16 route, every input
 add_executable(narrow_bf16_parity tests/kernels/narrow_bf16_parity.cu)
 set_target_properties(narrow_bf16_parity PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
