@@ -315,7 +315,7 @@ public:
             std::shared_ptr<void>& slot = m_.forward_scratch(card);
             if (!slot) {
                 auto sc = std::make_shared<Scratch>();
-                sc->device = m_.device();
+                sc->device = m_.card_device(card);
                 if (!build_scratch(*sc, err)) return false;
                 slot = sc;
             }
@@ -656,6 +656,9 @@ public:
     bool open_prompt(int total, std::string& err, int forced_rows = 0, int max_rows = 0) {
         const double to = now_ms();
         struct L2 { double t; ~L2() { basalt::log::info("basalt hy4flash", "open_prompt %.0f ms", now_ms() - t); } } l2{to};
+        // Decode promotions must land before prompt staging calls tier_->locate(): until then, an evicted VRAM home
+        // holds neither its device slot nor its RAM slot and falls through to file reads.
+        if (tier_) tier_->settle();
         if (big_.rows) {
             use(big_);
             return true;
@@ -2593,31 +2596,41 @@ private:
     // landed. Ring threads and the main thread take the buffers one at a time.
     core::FileReads file_reads_;
     uint8_t* file_host_[2] = {};
-    cudaEvent_t file_copied_[2] = {};
+    cudaEvent_t file_copied_[2][2] = {};   // [card][buffer]: an event may only be recorded on a stream of its own card
     int file_next_ = 0;
     std::mutex file_mu_;
     std::atomic<int64_t> n_stage_file_{0};
     std::atomic<double> t_file_ms_{0};
     bool file_open(std::string& err) {
-        if (file_host_[0]) return true;
-        if (!file_reads_.open(m_.path(), m_.fd(), err)) return false;
+        if (file_host_[0] && file_host_[1]) return true;
         for (int i = 0; i < 2; ++i) {
-            if (cudaMallocHost((void**) &file_host_[i], (size_t) kStageExperts * stride_) != cudaSuccess ||
-                cudaEventCreateWithFlags(&file_copied_[i], cudaEventDisableTiming) != cudaSuccess) {
+            if (file_host_[i]) continue;
+            if (cudaMallocHost((void**) &file_host_[i], (size_t) kStageExperts * stride_) != cudaSuccess) {
+                cudaGetLastError();
+                file_close();
                 err = "cannot allocate the pinned buffers for experts read from the pack";
                 return false;
             }
         }
+        if (!file_reads_.is_open() && !file_reads_.open(m_.path(), m_.fd(), err)) {
+            file_close();
+            return false;
+        }
         return true;
     }
     void file_close() {
-        for (int i = 0; i < 2; ++i) {
-            if (file_copied_[i]) {
-                cudaEventSynchronize(file_copied_[i]);
-                cudaEventDestroy(file_copied_[i]);
+        for (int c = 0; c < 2; ++c) {
+            if (!file_copied_[c][0] && !file_copied_[c][1]) continue;
+            const core::OnDevice on_c(split_ ? m_.card_device(c) : m_.device());
+            for (int i = 0; i < 2; ++i) {
+                if (!file_copied_[c][i]) continue;
+                cudaEventSynchronize(file_copied_[c][i]);
+                cudaEventDestroy(file_copied_[c][i]);
+                file_copied_[c][i] = nullptr;
             }
+        }
+        for (int i = 0; i < 2; ++i) {
             if (file_host_[i]) cudaFreeHost(file_host_[i]);
-            file_copied_[i] = nullptr;
             file_host_[i] = nullptr;
         }
     }
@@ -2626,25 +2639,54 @@ private:
         std::lock_guard<std::mutex> g(file_mu_);
         if (!file_open(err)) return false;
         const double t0 = now_ms();
-        const ExpertLayer& el = m_.pack().experts[(size_t) (tl + g_.n_dense)];
+        int dev = m_.device();
+        cudaGetDevice(&dev);
+        const int card = split_ && dev == m_.card_device(1) ? 1 : 0;
+        const int l = tl + tier_lo_c_;
+        const ExpertLayer& el = m_.pack().experts[(size_t) l];
         const uint64_t base = m_.pack().experts_range.offset + el.offset;
         std::vector<core::FileReads::Blob> blobs;
         for (size_t b0 = 0; b0 < to.size(); b0 += kStageExperts) {
             const size_t n = std::min<size_t>(kStageExperts, to.size() - b0);
             const int h = file_next_;
             file_next_ ^= 1;
-            cudaEventSynchronize(file_copied_[h]);   // the buffer's copies before have landed
+            for (int c = 0; c < 2; ++c) {   // the buffer's prior copies have landed on either card
+                if (!file_copied_[c][h]) continue;
+                const cudaError_t se = cudaEventSynchronize(file_copied_[c][h]);
+                if (se != cudaSuccess) {
+                    cudaGetLastError();
+                    err = std::string("waiting for pack-read copy event failed: ") + cudaGetErrorString(se);
+                    return false;
+                }
+            }
+            if (!file_copied_[card][h] &&
+                cudaEventCreateWithFlags(&file_copied_[card][h], cudaEventDisableTiming) != cudaSuccess) {
+                cudaGetLastError();
+                err = "cannot create the event for experts read from the pack";
+                return false;
+            }
             blobs.clear();
             for (size_t i = 0; i < n; ++i)
                 blobs.push_back({base + (uint64_t) to[b0 + i].first * el.blob_bytes, el.blob_bytes, file_host_[h] + stride_ * i});
             file_reads_.start(blobs);
             if (!file_reads_.wait(err)) {
-                err = "reading experts of layer " + std::to_string(tl + g_.n_dense) + " from the pack failed: " + err;
+                err = "reading experts of layer " + std::to_string(l) + " from the pack failed: " + err;
                 return false;
             }
-            for (size_t i = 0; i < n; ++i)
-                cudaMemcpyAsync(to[b0 + i].second, file_host_[h] + stride_ * i, el.blob_bytes, cudaMemcpyHostToDevice, s);
-            cudaEventRecord(file_copied_[h], s);
+            for (size_t i = 0; i < n; ++i) {
+                const cudaError_t ce = cudaMemcpyAsync(to[b0 + i].second, file_host_[h] + stride_ * i, el.blob_bytes, cudaMemcpyHostToDevice, s);
+                if (ce != cudaSuccess) {
+                    cudaGetLastError();
+                    err = std::string("copying pack experts of layer ") + std::to_string(l) + " failed: " + cudaGetErrorString(ce);
+                    return false;
+                }
+            }
+            const cudaError_t re = cudaEventRecord(file_copied_[card][h], s);
+            if (re != cudaSuccess) {
+                cudaGetLastError();
+                err = std::string("recording pack-read copy event failed: ") + cudaGetErrorString(re);
+                return false;
+            }
         }
         n_stage_file_ += (int64_t) to.size();
         t_file_ms_ = t_file_ms_ + (now_ms() - t0);
