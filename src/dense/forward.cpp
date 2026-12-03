@@ -1277,21 +1277,43 @@ bool block_ctx_window(Model& m, SessionState& st, int n, int64_t pos, std::strin
     const cudaStream_t s = st.stream;
     const int H = m.g.n_embd;
     if (m.ws_done) cudaStreamWaitEvent(s, m.ws_done, 0);
-    const int32_t bounds[2] = {0, n};
+    const int32_t bounds[2] = {0, n}, first[2] = {(int32_t) pos, 0};
     cudaMemcpyAsync(b.bounds, bounds, sizeof bounds, cudaMemcpyHostToDevice, s);
+    cudaMemcpyAsync(b.pos0, first, sizeof first, cudaMemcpyHostToDevice, s);
     int32_t p3[kWindow * 3];
     for (int t = 0; t < n; ++t) p3[t * 3] = p3[t * 3 + 1] = p3[t * 3 + 2] = (int32_t) (pos + t);
     cudaMemcpyAsync(b.bpos, p3, (size_t) n * 3 * sizeof(int32_t), cudaMemcpyHostToDevice, s);
     bool all_wg = on_wg(bd.layers[0].k.type);
     for (const BlockDrafter::Layer& D : bd.layers)
         all_wg = all_wg && D.k.type == bd.layers[0].k.type && D.v.type == bd.layers[0].k.type;
-    const void* xq = wnorm(m, st.dacc, bd.hidden_norm, all_wg ? nullptr : b.xn, bd.layers[0].k.type, H, n, bd.eps, s);
     const kernels::RopeSpec rope = block_rope(bd);
-    for (size_t l = 0; l < bd.layers.size(); ++l) {
-        const BlockDrafter::Layer& D = bd.layers[l];
-        prod_group(m, all_wg ? nullptr : b.xn, xq, D.k.type, {{&D.k, b.bk}, {&D.v, b.bv}}, n, s);
-        kernels::attn_qk_prepare(nullptr, b.bk, b.bv, nullptr, D.k_norm, bd.eps, rope, b.bpos, n, 0, bd.n_kv, nullptr,
-                                 st.dk[l], st.dv[l], pos, s, bd.head_dim, false, st.dctx_cap);
+    auto run_body = [&]() {
+        kernels::PdlScope pdl(true, true);
+        const void* xq = wnorm(m, st.dacc, bd.hidden_norm, all_wg ? nullptr : b.xn, bd.layers[0].k.type, H, n, bd.eps, s);
+        for (size_t l = 0; l < bd.layers.size(); ++l) {
+            const BlockDrafter::Layer& D = bd.layers[l];
+            prod_group(m, all_wg ? nullptr : b.xn, xq, D.k.type, {{&D.k, b.bk}, {&D.v, b.bv}}, n, s);
+            kernels::attn_qk_prepare(nullptr, b.bk, b.bv, nullptr, D.k_norm, bd.eps, rope, b.bpos, n, 0, bd.n_kv, nullptr,
+                                     st.dk[l], st.dv[l], pos, s, bd.head_dim, false, st.dctx_cap, b.pos0);
+        }
+    };
+    cudaGraphExec_t& ge = st.bctx_wg[n];
+    if (ge) {
+        if (cudaGraphLaunch(ge, s) != cudaSuccess) return cuda_ok("block drafter context graph", err) && false;
+        if (m.ws_done) cudaEventRecord(m.ws_done, s);
+        return cuda_ok("block drafter context", err);
+    }
+    run_body();
+    if (!cuda_ok("block drafter context", err)) return false;
+    cudaGraph_t graph = nullptr;
+    if (cudaStreamBeginCapture(s, cudaStreamCaptureModeRelaxed) == cudaSuccess) {
+        run_body();
+        if (cudaStreamEndCapture(s, &graph) == cudaSuccess && cudaGraphInstantiate(&ge, graph, 0) == cudaSuccess) {
+            cudaGraphDestroy(graph);
+        } else {
+            if (graph) cudaGraphDestroy(graph);
+            ge = nullptr;
+        }
     }
     if (m.ws_done) cudaEventRecord(m.ws_done, s);
     return cuda_ok("block drafter context", err);

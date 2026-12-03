@@ -236,6 +236,11 @@ void drop_graphs(SessionState& st) {
             cudaGraphExecDestroy(e);
             e = nullptr;
         }
+    for (cudaGraphExec_t& e : st.bctx_wg)
+        if (e) {
+            cudaGraphExecDestroy(e);
+            e = nullptr;
+        }
 }
 
 // What init_state made, on the current device (the arena frees itself).
