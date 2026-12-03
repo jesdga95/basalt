@@ -8,6 +8,16 @@ endif()
 project(basalt VERSION 0.6.2 LANGUAGES C CXX CUDA)
 include(cmake/target_arch.cmake)
 add_compile_definitions(BASALT_VERSION="${PROJECT_VERSION}")
+add_compile_definitions(BASALT_VERSION="${PROJECT_VERSION}")
+
+# CUDA 13.2+ ships nvtx3 headers that include <windows.h> themselves (nvtxDetail/nvtxImpl.h,
+# nvtxExtImpl.h), so the project's rule - include/basalt/platform/win.hpp is the one place
+# <windows.h> goes in, with NOMINMAX - cannot cover them: without NOMINMAX the min/max macros
+# break std::min/std::max in any file that reaches nvtx3 through trace.hpp (C2589 under cl.exe:
+# '(' illegal token on right side of '::' at a std::min call). Set it globally on Windows.
+if(WIN32)
+  add_compile_definitions(NOMINMAX)
+endif()
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
