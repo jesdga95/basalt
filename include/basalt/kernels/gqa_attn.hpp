@@ -79,6 +79,7 @@ struct GqaSeg {
     const int32_t* pos_dev = nullptr;
     KvInt8 q8 = {};
     KvFar far_kv = {};
+    const uint32_t* tree_mask = nullptr;   ///< optional [T] ancestor bitmask for batched tree verify
 };
 void gqa_decode_attn_segs(const float* q, int n_head, int n_kv, const GqaSeg* segs, int n_seg, float* scratch,
                           int64_t max_cells, float* out, void* stream, const float* gate_q = nullptr,

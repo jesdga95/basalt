@@ -1574,6 +1574,7 @@ void gqa_decode_attn_segs(const float* q, int n_head, int n_kv, const GqaSeg* se
         d.r[k].pos0 = g.pos0;
         d.r[k].cap = max_cells;
         d.r[k].pos_dev = g.pos_dev;
+        d.r[k].tree_mask = g.tree_mask;
     }
     const int n_chunks = (int) ((max_cells + CHUNK - 1) / CHUNK);
     launch_segs<256>(q, n_head, n_kv, d, scratch, n_chunks, out, (cudaStream_t) stream, gate_q, gated16);

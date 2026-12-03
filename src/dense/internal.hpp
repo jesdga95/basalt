@@ -339,6 +339,7 @@ struct BatchSeg {
     SessionState* st = nullptr;
     int T = 0;
     int64_t pos = 0;
+    const kernels::DraftTree* tree = nullptr;
 };
 void stage_batch(Model& m, const BatchSeg* segs, int S, const int32_t* tokens, const int32_t* pos3);
 void batch_body(Model& m, const BatchSeg* segs, int S);

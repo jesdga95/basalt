@@ -78,8 +78,9 @@ struct SegRow {
     int32_t n_keep;    // rows of the segment to commit
     int32_t slot;      // the sequence's slot
     int32_t pos;       // this row's position
+    const int32_t* tree_parent;   // optional [n] parent index per node (-1 for root) for batched tree verify
 };
-static_assert(sizeof(SegRow) == 32, "SegRow is copied as eight words");
+static_assert(sizeof(SegRow) == 40, "SegRow size");
 
 /// Where a segment's rows go in its own sequence (its row 0; rows follow at the same strides as a.h, a.gate, a.beta):
 /// its raw qkv channels (the commit's), conv outputs, gates and betas.

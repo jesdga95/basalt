@@ -959,6 +959,7 @@ void batch_attn(Model& m, const Layer& L, int ai, const BatchSeg* segs, int S, i
         as[k].pos_dev = p0;
         as[k].q8 = c.q8;
         as[k].far_kv = c.far_kv;
+        as[k].tree_mask = segs[k].tree ? segs[k].tree->mask : nullptr;
         row += T;
     }
     kernels::attn_qk_prepare_segs(b.qfull, b.k, b.v, L.q_norm, L.k_norm, g.eps, g.rope, b.pos, g.n_head, g.n_kv, b.qo, ps, s);
@@ -1059,7 +1060,7 @@ void stage_batch(Model& m, const BatchSeg* segs, int S, const int32_t* tokens, c
         st.alt_ready = false;   // the batch recurrence leaves its state to the commit, but a one-row segment's
         st.state_written = T == 1 && m.n_gdn > 0;   // state, which it writes in place (the commit keeps the conv history)
         tab.pos0[k] = (int32_t) segs[k].pos;
-        tab.first[k] = {st.gdn, rows, 0, T, T, k, (int32_t) segs[k].pos};
+        tab.first[k] = {st.gdn, rows, 0, T, T, k, (int32_t) segs[k].pos, segs[k].tree ? segs[k].tree->parent : nullptr};
         const size_t C = (size_t) m.g.conv_channels(), HV = (size_t) m.g.gdn_v_heads;
         if (m.n_gdn > 0) tab.sdst[k] = {b.rec_qkv + rows * C, b.rec_h + rows * C, b.rec_gate + rows * HV, b.rec_beta + rows * HV};
         st.rec_row = rows;

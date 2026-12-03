@@ -528,6 +528,7 @@ __device__ __forceinline__ DecRecArgs seg_args(const DecRecArgs& a0, const SegRo
     DecRecArgs a = a0;
     const size_t vd = (size_t) S * a.h_v, r0 = (size_t) r.row0;
     a.state = r.gdn + state_off;
+    a.tree_parent = r.tree_parent;
     a.qkv += r0 * a.C; a.x += r0 * a.n_embd; a.z += r0 * vd;
     if (!dst) {
         a.h += r0 * a.C;
