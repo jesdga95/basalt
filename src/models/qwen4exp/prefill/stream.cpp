@@ -114,7 +114,7 @@ bool Prefill::Run::Chunk::start_stream() {
                 const int sl = (int) (idx % (size_t) m.ring);
                 const auto th = Clock::now();
                 const bool skip = pinned_copy.skip(en, route_snapshot.counts != nullptr, m.stage_live[sl],
-                    [&] { cudaEventSynchronize(m.used[m.used_of[sl]]); },
+                    [&] { return cudaEventQuery(m.used[m.used_of[sl]]) == cudaSuccess; },
                     [&] { return route_snapshot.recorded.load(std::memory_order_acquire); },
                     [&](int32_t layer) -> const uint32_t* {
                         if (cudaEventQuery(route_snapshot.ready[(size_t) layer]) != cudaSuccess) return nullptr;
