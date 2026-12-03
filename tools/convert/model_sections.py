@@ -216,16 +216,19 @@ def convert_tensor(name: str, type_name: str, raw: np.ndarray, compat_bf16: bool
                    max_abs_err=float(np.max(np.abs(got.astype(np.float64) - values))) if values.size else 0.0)
         return "4", data, len(data), rec
     if form == "F16":
-        if type_name != "F32" and not compat_bf16:
+        if type_name not in ("F32", "BF16") and not compat_bf16:
             return f"{name} is {type_name}, but the engine reads F16; use --compat-bf16 (rounds to nearest-even)"
         h = f16_values(values, name)
         err = float(np.max(np.abs(h.astype(np.float64) - values))) if values.size else 0.0
         rec.update(exact=bool(np.array_equal(h.astype(np.float32), values)), max_abs_err=err)
+        if type_name == "BF16" and not compat_bf16 and not rec["exact"]:
+            return f"{name} is BF16 with values F16 cannot hold exactly; use --compat-bf16 (rounds to nearest-even)"
         if type_name == "F32":
             # stored as F32 (index kind 3); the loader narrows to F16
             rec.update(method="f32->f16 by the loader (index kind 3, round-to-nearest-even)")
             return "3", raw.tobytes(), raw.nbytes // 2, rec
-        rec.update(method="%s->f16 round-to-nearest-even (--compat-bf16)" % type_name.lower())
+        rec.update(method=("%s->f16, every value exact (a BF16 conv weight)" if rec["exact"] and not compat_bf16
+                           else "%s->f16 round-to-nearest-even (--compat-bf16)") % type_name.lower())
         data = h.astype("<f2").tobytes()
         return "5", data, len(data), rec
     # form == "F32"
