@@ -43,6 +43,12 @@ from serve.util.ui_state import UIState, stream_state
 
 CONTROL_BODY_MAX = 64 << 10                 # the body limit for control routes (/load, /unload, /api/pricing, ...)
 HOSTED_TOOLS_NOTED_MAX = 64                 # cap tracked unknown hosted-tool names per service
+# Routes that answer only a POST. A GET on one is a client that probed the address (a connectivity check from an
+# editor or an HTTP tool) rather than a path that does not exist, so it is told the method, not "not found" (#1220).
+POST_ONLY_PATHS = frozenset({
+    "/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/messages/count_tokens", "/v1/responses",
+    "/tokenize", "/detokenize", "/api/v1/generate", "/api/extra/generate/stream", "/api/extra/tokencount",
+})
 # Routes that mutate server/model state: require JSON + same-origin (or trusted origin) before reading any body
 OWN_PAGE_ROUTES = {
     "/api/monitor/clear": "the request monitor can be cleared",
@@ -370,7 +376,7 @@ def make_handler(target: Service | Router):
                 data = b"data: " + json.dumps({"error": err}, ensure_ascii=False).encode() + b"\n\ndata: [DONE]\n\n"
             self.wfile.write(data)
 
-        def _json(self, code, obj):
+        def _json(self, code, obj, headers=None):
             if getattr(self, "svc", None) is not None:
                 self.svc.monitor.json(code, obj)
             if self.sse_open:
@@ -379,6 +385,8 @@ def make_handler(target: Service | Router):
             self.send_response(code)
             self.send_header("Content-Type", "application/json")
             self._cors()
+            for k, v in (headers or {}).items():
+                self.send_header(k, v)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -531,6 +539,9 @@ def make_handler(target: Service | Router):
             elif path == "/v1/status":
                 if self._authorized():
                     self._json(200, {**router.shown().v1_status(), "models": router.models(), "swap": router.swap_status()})
+            elif path in POST_ONLY_PATHS:
+                self._json(405, {"error": {"type": "invalid_request_error",
+                                           "message": f"{path} answers a POST, not a GET"}}, headers={"Allow": "POST"})
             else:
                 self._json(404, {"error": {"message": "not found"}})
 

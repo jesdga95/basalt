@@ -120,7 +120,7 @@ class Base(unittest.TestCase):
         try:
             c.request("GET", path)
             r = c.getresponse()
-            return r.status, json.loads(r.read().decode())
+            return r.status, json.loads(r.read().decode()), dict(r.getheaders())
         finally:
             c.close()
 
@@ -210,6 +210,14 @@ class Routing(Base):
         self.assertEqual(self.get("/metrics?model=C")[0], 404)
         self.assertEqual(self.get("/props?model=A")[1]["model_alias"], "A")
         self.assertEqual(self.get("/props?model=C")[0], 404)
+
+    def test_a_get_on_a_post_only_route_names_the_method(self):
+        """A connectivity check probes the endpoint with GET: that is a method mistake, not a missing path (#1220)."""
+        status, body, headers = self.get("/v1/chat/completions")
+        self.assertEqual(status, 405)
+        self.assertEqual(headers.get("Allow"), "POST")
+        self.assertIn("answers a POST", body["error"]["message"])
+        self.assertEqual(self.get("/v1/not-a-route")[0], 404)
 
     def test_history_stays_with_its_model(self):
         self.assertEqual(self.chat("A")[0], 200)
