@@ -8,7 +8,9 @@
 //   5. a row's output is bitwise the same alone and at every position of windows of 1..8 rows
 //   6. the shared expert's LoRA hook (shared_expert_multi with Q8_0 weights) against a double reference that rounds
 //      x and the SwiGLU rows to q8_1 as the kernels do, with and without the LoRAs
-// All kernels are new: there is no current Basalt kernel to compare with.  --bench prints µs per call and GB/s.
+// All kernels are new: there is no current Basalt kernel to compare with.
+// --bench: µs per call (median of 200 timed calls after warm-up, cudaEvent) and GB/s against the bytes each call must move
+// (weights once, the rows read and written), at windows of 1 and 8 rows.
 #include "basalt/models/qwen4exp/kernels/loop.hpp"
 #include "basalt/models/qwen4exp/kernels/shared_expert.hpp"
 #include "basalt/kernels/bf16_bits.hpp"
@@ -18,7 +20,6 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -175,6 +176,30 @@ bool window_independent(const std::vector<float>& rows, int64_t row_floats, int6
     return true;
 }
 
+// the median of 200 timed calls of f on `stream` after 10 warm-up calls, in µs
+double time_us(const std::function<void()>& f, cudaStream_t stream = nullptr) {
+    for (int i = 0; i < 10; ++i) f();
+    ck(cudaStreamSynchronize(stream), "sync");
+    cudaEvent_t e0, e1;
+    ck(cudaEventCreate(&e0), "event");
+    ck(cudaEventCreate(&e1), "event");
+    std::vector<float> t(200);
+    for (float& v : t) {
+        ck(cudaEventRecord(e0, stream), "record");
+        f();
+        ck(cudaEventRecord(e1, stream), "record");
+        ck(cudaEventSynchronize(e1), "sync");
+        ck(cudaEventElapsedTime(&v, e0, e1), "elapsed");
+    }
+    cudaEventDestroy(e0);
+    cudaEventDestroy(e1);
+    std::nth_element(t.begin(), t.begin() + t.size() / 2, t.end());
+    return t[t.size() / 2] * 1000.0;
+}
+void bench_line(const char* what, int64_t n, double us, double bytes) {
+    std::printf("  %-28s n=%lld %8.2f us %7.1f GB/s  (%.2f MB)\n", what, (long long) n, us, bytes / us / 1e3, bytes / 1e6);
+}
+
 // q8_1 rounding of a row (blocks of 32: d = amax / 127 stored as f16, q = round(x / d)), dequantized
 std::vector<double> q8_1_row(const float* x, int64_t n) {
     std::vector<double> r((size_t) n);
@@ -215,7 +240,7 @@ Q80 make_q80(int64_t rows, int64_t cols, float scale) {
 }
 
 // the shared expert's LoRA hook: shared_expert_multi on n rows, Q8_0 weights, against the double reference
-void shared_lora(int64_t n) {
+void shared_lora(int64_t n, bool bench = false) {
     constexpr int64_t E = 2560, F = 640;
     const Q80 wg = make_q80(F, E, 0.03f), wu = make_q80(F, E, 0.03f), wd = make_q80(E, F, 0.05f);
     const std::vector<float> x = randn((size_t) (n * E), 1.0f), ginp = randn(E, 0.02f);
@@ -284,18 +309,15 @@ void shared_lora(int64_t n) {
         std::snprintf(what, sizeof what, "shared expert n=%lld %s", (long long) n, with ? "with LoRAs" : "without (default path)");
         report(what, compare(down(d_out, (size_t) (n * E)), ref), 2e-3);
     }
+    if (bench) {   // the Q8_0 weights, the LoRAs and the gate row once; x read, out written
+        const double bytes = 3.0 * F * E * 34 / 32 + (2.0 * LR * E + 2.0 * F * LR + LR * F + E * LR) * 4 + E * 2.0 + n * 2.0 * E * 4;
+        bench_line("shared expert + LoRAs", n, time_us([&] {
+            k::shared_expert_multi((int) n, d_x, nsw, (const uint16_t*) d_gi, d_gate, d_up, d_g, d_out, E, F, st, &sl);
+        }, st), bytes);
+    }
     cudaStreamDestroy(st);
 }
 
-double time_us(const std::function<void()>& f) {
-    for (int i = 0; i < 3; ++i) f();
-    ck(cudaDeviceSynchronize(), "sync");
-    const int iters = 50;
-    const auto t0 = std::chrono::steady_clock::now();
-    for (int i = 0; i < iters; ++i) f();
-    ck(cudaDeviceSynchronize(), "sync");
-    return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / iters;
-}
 
 }  // namespace
 
@@ -426,17 +448,23 @@ int main(int argc, char** argv) {
     shared_lora(4);
 
     if (bench) {
-        std::printf("loop_parity --bench\n");
-        for (int64_t bn : {1, 4, 8}) {
-            const double ug = time_us([&] { k::loop_grms(dA, tb.d_na_w, s.na, s.rms, bn, HC, N, nullptr); });
-            const double ue = time_us([&] { k::loop_entry_rows(tb.e, dA, dM, dR, bn, HC, N, s, nullptr); });
-            const double um = time_us([&] { k::loop_mixer_rows(tb.m, dM, dR, bn, HC, N, s, nullptr); });
-            const k::LoopLora wq{da[0], db[0], 2560, 10240, (int) LR};
-            const double ul = time_us([&] { k::loop_lora_rows(wq, dX, 2560, dY, 10240, bn, s.tmp, nullptr); });
-            const double bg = (2.0 * bn * HCD + HCD) * 4, be = (MR * 2 * HCD + HCD * MR + bn * 6.0 * HCD) * 4,
-                         bm = (2.0 * MR * HCD + bn * 4.0 * HCD) * 4, bl = (LR * 2560.0 + 10240.0 * LR + bn * (2560 + 2 * 10240.0)) * 4;
-            std::printf("  n=%lld  grms %.2f us %.0f GB/s | entry %.2f us %.0f GB/s | mixer %.2f us %.0f GB/s | lora qkv %.2f us %.0f GB/s\n",
-                        (long long) bn, ug, bg / ug / 1e3, ue, be / ue / 1e3, um, bm / um / 1e3, ul, bl / ul / 1e3);
+        std::printf("loop_parity --bench (median of 200 calls)\n");
+        for (int64_t bn : {1, 8}) {
+            // weights once, the rows each call must read and write
+            bench_line("grouped RMSNorm", bn, time_us([&] { k::loop_grms(dA, tb.d_na_w, s.na, s.rms, bn, HC, N, nullptr); }),
+                       (HCD + 2.0 * bn * HCD) * 4);
+            bench_line("workspace entry", bn, time_us([&] { k::loop_entry_rows(tb.e, dA, dM, dR, bn, HC, N, s, nullptr); }),
+                       (MR * 2.0 * HCD + HCD * MR + 4.0 * HCD + 3.0 * bn * HCD) * 4);
+            bench_line("cross-pass mixer", bn, time_us([&] { k::loop_mixer_rows(tb.m, dM, dR, bn, HC, N, s, nullptr); }),
+                       (2.0 * MR * HCD + 3.0 * HCD + 3.0 * bn * HCD) * 4);
+            for (size_t i : {(size_t) 8, (size_t) 4}) {   // shared expert gate/up (a typical shape), q (the largest)
+                const LoraShape& sh = kShapes[i];
+                const k::LoopLora w{da[i], db[i], (int) sh.in, (int) sh.out, (int) LR};
+                bench_line((std::string("LoRA ") + sh.name).c_str(), bn,
+                           time_us([&] { k::loop_lora_rows(w, dX, sh.in, dY, sh.out, bn, s.tmp, nullptr); }),
+                           (LR * (double) sh.in + sh.out * (double) LR + bn * (sh.in + 2.0 * sh.out)) * 4);
+            }
+            shared_lora(bn, true);
         }
     }
     std::printf("loop_parity: %s\n", g_fail == 0 ? "ok" : "FAILED");
