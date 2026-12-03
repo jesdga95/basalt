@@ -128,8 +128,8 @@ bool loop_adapter_load(const std::string& path, int passes, const ModelGeometry&
     };
     const Json* mode = lc->get("mode");
     if (mode == nullptr || !mode->is_string() || mode->s != "gated_workspace") { err = "loop adapter: mode must be gated_workspace"; return false; }
-    double cs = 0, ce = 0, np = 0, mp = 0, alpha = 0, coda = 0;
-    if (!num("core_start", cs) || !num("core_end", ce) || !num("num_passes", np) || !num("max_passes", mp) ||
+    double cs = 0, ce = 0, mp = 0, alpha = 0, coda = 0;
+    if (!num("core_start", cs) || !num("core_end", ce) || !num("max_passes", mp) ||
         !num("lora_alpha", alpha) || !num("coda_lora_layers", coda))
         return false;
     LoopConfig c;
@@ -144,8 +144,7 @@ bool loop_adapter_load(const std::string& path, int passes, const ModelGeometry&
     if (c.coda < 0 || c.core_le + c.coda > g.n_layers) { err = "loop adapter: coda_lora_layers runs past the model"; return false; }
     if (alpha <= 0) { err = "loop adapter: lora_alpha must be positive"; return false; }
     const int max_passes = (int) mp;
-    // the depth the adapter was trained at
-    c.passes = passes > 0 ? passes : (int) np;
+    c.passes = passes > 0 ? passes : kLoopDefaultPasses;
     if (max_passes < 2 || c.passes < 2 || c.passes > max_passes) {
         err = "--loop-passes: 2.." + std::to_string(max_passes) + ", got '" + std::to_string(c.passes) + "'";
         return false;

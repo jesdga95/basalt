@@ -120,7 +120,7 @@ struct Options : CommonOptions {
     int cvec_single = -1;                  ///< --cvec-dir single:L (project mode): layer L's direction everywhere
     /// --loop-adapter FILE (.safetensors, its .json beside it): the looped adapter (basalt/models/qwen4exp/loop.hpp)
     std::string loop_adapter;
-    int loop_passes = 0;   ///< --loop-passes N; 0: the adapter's own num_passes
+    int loop_passes = 0;   ///< --loop-passes N; 0: kLoopDefaultPasses (loop.hpp)
     /// --serve: also keep a checkpoint every N freshly read prompt tokens (0 = only at the last turn boundary)
     int64_t prompt_cache_every = 16384;
 };

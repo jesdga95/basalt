@@ -207,7 +207,7 @@ and the passes it was trained at. Every extra pass adds the core's state (KV and
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
 | `loop-adapter` | engine | file | off | The adapter's `.safetensors`. |
-| `loop-passes` | engine | 2 to the adapter's `max_passes` | its `num_passes` | Passes of the core. |
+| `loop-passes` | engine | 2 to the adapter's `max_passes` | 2 | Passes of the core; why 2 and what each costs: [looped adapter precision](../precision/looped-adapter.md). |
 
 It decodes through the verify windows: `--serve`, or the CLI with `--spec N` and `--prefill`. It runs one slot on one
 card or with `gpu-mode peer` (the peer's prompt split and GDN head split are then off), and it is refused with

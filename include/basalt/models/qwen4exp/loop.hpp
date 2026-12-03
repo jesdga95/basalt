@@ -103,8 +103,11 @@ inline const kernels::LoopLora* loop_lora(const LoopStep& s, int target) {
     return l != nullptr && l[target].on() ? &l[target] : nullptr;
 }
 
+/// The passes without --loop-passes: the measured pick (docs/precision/looped-adapter.md).
+inline constexpr int kLoopDefaultPasses = 2;
+
 /// --loop-adapter: reads FILE (.safetensors) and its .json sibling, checks them against the geometry, folds T passes
-/// (`passes` 0: the checkpoint's own num_passes), uploads to the current device and sets the configuration.
+/// (`passes` 0: kLoopDefaultPasses), uploads to the current device and sets the configuration.
 bool loop_adapter_load(const std::string& path, int passes, const ModelGeometry& g, std::string& summary, std::string& err);
 
 }  // namespace basalt::core

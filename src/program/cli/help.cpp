@@ -162,7 +162,7 @@ void usage() {
                  "  --cvec-dir per-layer|single:L  each layer's own direction (default) or layer L's everywhere (project)\n"
                  "  --loop-adapter FILE  a looped adapter (.safetensors, its .json beside it): the core layers run again\n"
                  "                       with per-pass LoRAs and a cross-pass mixer; decodes through the verify windows\n"
-                 "  --loop-passes N      the looped core's passes (2 .. the adapter's max_passes; default its num_passes)\n"
+                 "  --loop-passes N      the looped core's passes (2 .. the adapter's max_passes; default 2)\n"
                  "  --prefill CHUNK      batched prompt processing in chunks of CHUNK tokens (default auto); auto = the fewest\n"
                  "                       equal chunks of at most 16384 tokens (32768 for packs whose expert blobs\n"
                  "                       exceed 1.5 MiB, such as NVFP4), within\n"
