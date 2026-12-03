@@ -1326,6 +1326,23 @@ add_executable(gqa_attn_parity tests/kernels/gqa_attn_parity.cpp)
 target_link_libraries(gqa_attn_parity PRIVATE kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME gqa_attn_parity COMMAND gqa_attn_parity)
 set_tests_properties(gqa_attn_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+
+# The fp16 prompt attention's PRODUCTION flow: the chunk writes its own rows' K/V into the cells
+# and then reads them back (the cells it reads include the ones it just wrote), at pos0 = 0, over
+# the row counts that matter (the production prompt is 16 rows and the tile is 6 positions wide at
+# the 122B's group of 16).  gqa_attn_parity compares against a host-filled cache and only over a
+# subset of the rows, so it does not cover this.
+add_executable(gqa_prompt_selfcheck tests/kernels/gqa_prompt_selfcheck.cu)
+target_link_libraries(gqa_prompt_selfcheck PRIVATE kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME gqa_prompt_selfcheck COMMAND gqa_prompt_selfcheck)
+set_tests_properties(gqa_prompt_selfcheck PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+# the shared expert's tensor scale, applied once: the chunk path applied it twice (the product
+# applies it already for F8 and NVFP4 planes), which deleted the shared expert's contribution in
+# the chunk path alone and made the model answer fluent nonsense over HTTP
+add_executable(shared_scale_parity tests/kernels/shared_scale_parity.cu)
+target_link_libraries(shared_scale_parity PRIVATE kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME shared_scale_parity COMMAND shared_scale_parity)
+set_tests_properties(shared_scale_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 # a cache split in two places (K/V streaming): every attention kernel and the cache writes bitwise their one-buffer launches
 add_executable(gqa_h128_parity tests/kernels/gqa_h128_parity.cpp)
 target_link_libraries(gqa_h128_parity PRIVATE kernels ${_gpu_runtime_target})
