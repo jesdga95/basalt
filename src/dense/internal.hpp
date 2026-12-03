@@ -93,6 +93,7 @@ struct WindowScratch {
     int32_t* dpos0 = nullptr;                    // the drafter window's own first cell (device): its own buffer, so its
                                                 // upload never clobbers the main window's (a captured graph reads this
                                                 // address at replay, so a shared one is a race)
+    int32_t* dpos = nullptr;                     // the drafter window's own positions (device), for the same reason
     // a batch window's: the packed GDN rows of the layer in hand (before they go to each session), its table
     float* rq = nullptr;
     float* gab = nullptr;                        // its GDN gates (dec_gdn_gates): alpha [rows][h_v], then beta
