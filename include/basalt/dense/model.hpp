@@ -13,6 +13,7 @@
 #include "basalt/model/multi_gpu.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/gdn_window.hpp"
+#include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/model/adapter.hpp"
 
 #include <cstdint>
@@ -140,6 +141,9 @@ struct Options {
     /// read over the bus by every decode window and staged to the card for each prompt chunk (0, or at least max_context:
     /// all on the card)
     int64_t kv_resident = 0;
+    /// The int8 copy of one attention layer's cells a prompt chunk reads an NVFP4 cache through: the cells it holds (0:
+    /// max_context).  A prompt-split stage reads chunks of the main card's context with its own, shorter, scratch.
+    int64_t kv8_cells = 0;
     /// The KV pool: every session's per-position cells (the attention layers' and the MTP drafter's) are backed from one
     /// pool on the card as its conversation grows (core::ElasticArray over the whole context, core::KvPool), so a session
     /// costs its recurrent state and small buffers alone until it holds cells. One card, every cell on it.
@@ -206,6 +210,21 @@ uint64_t session_bytes(const Geometry& g, int64_t max_context, bool mtp, int kv 
                        int le = 0);
 /// Device bytes one session's cells and recurrent state take in layer `il`.
 uint64_t session_layer_bytes(const Geometry& g, int il, int64_t max_context, int kv, int64_t kv_resident);
+/// One cell of an attention layer in cache format `kv` (0 fp16, 1 int8, 2 NVFP4, 3 K8V5): K and V, the codes and their
+/// scales.  A cell a card copies to another is exactly these bytes, so what sizes a cell and what moves one take it here.
+struct KvCellParts {
+    uint64_t k = 0, v = 0, ks = 0, vs = 0;   ///< K's codes, V's, then K's and V's scales (0 in a format without them)
+    uint64_t bytes() const { return k + v + ks + vs; }
+};
+inline KvCellParts kv_cell_parts(const Geometry& g, int kv) {
+    const uint64_t hd = (uint64_t) g.head_dim, heads = (uint64_t) g.n_kv, values = heads * hd;
+    if (kv == 3) return {heads * kernels::kv8_key_bytes(hd), heads * kernels::kv8_value_bytes(hd), 0, 0};
+    if (kv == 0) return {values * 2, values * 2, 0, 0};
+    const bool fp4 = kv == 2;
+    const uint64_t codes = kernels::kv_code_bytes((size_t) values, fp4), scales = kernels::kv_scale_bytes((size_t) values, fp4);
+    return {codes, codes, scales, scales};
+}
+inline uint64_t kv_cell_bytes(const Geometry& g, int kv) { return kv_cell_parts(g, kv).bytes(); }
 /// Page-locked host bytes one session's streamed K/V takes (0 without streaming).
 uint64_t session_host_bytes(const Geometry& g, int64_t max_context, int kv, int64_t kv_resident);
 /// Device bytes the model's shared scratch takes (with streaming, the VRAM copy a prompt chunk reads one layer's far cells from).

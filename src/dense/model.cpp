@@ -332,29 +332,18 @@ bool attach_drafter(Model& m, std::string& err) {
     return true;
 }
 
-namespace {
-// a cell of one attention layer, K and V: fp16 (format 0), int8 codes with their fp16 scales (1), NVFP4 codes with their
-// E4M3 scales (2), or K8V5's rotated Q8_0 K and Q5_1 V blocks (3)
-uint64_t cell_bytes(const Geometry& g, int kv) {
-    const uint64_t hd = (uint64_t) g.head_dim;
-    if (kv == 3) return (uint64_t) g.n_kv * (kernels::kv8_key_bytes(hd) + kernels::kv8_value_bytes(hd));
-    return kv == 0 ? (uint64_t) g.n_kv * hd * 2 * 2
-                   : (uint64_t) g.n_kv * (kernels::kv_code_bytes(hd, kv == 2) + kernels::kv_scale_bytes(hd, kv == 2)) * 2;
-}
-}  // namespace
-
 int64_t resident_cells(int64_t max_context, int64_t kv_resident) {
     return kv_resident > 0 && kv_resident < max_context ? kv_resident : max_context;
 }
 
 uint64_t shared_bytes(const Geometry& g, int64_t max_context, int kv, int64_t kv_resident) {
-    const uint64_t stage = g.attn_layers() > 0 ? (uint64_t) (max_context - resident_cells(max_context, kv_resident)) * cell_bytes(g, kv) : 0;
-    const uint64_t kv8 = g.attn_layers() > 0 && kv == 2 ? (uint64_t) max_context * cell_bytes(g, 1) : 0;
+    const uint64_t stage = g.attn_layers() > 0 ? (uint64_t) (max_context - resident_cells(max_context, kv_resident)) * kv_cell_bytes(g, kv) : 0;
+    const uint64_t kv8 = g.attn_layers() > 0 && kv == 2 ? (uint64_t) max_context * kv_cell_bytes(g, 1) : 0;
     return window_bytes(g, BlockDrafter{}, max_context) + chunk_bytes(g, kMinChunk) + stage + kv8 + (512ull << 20);
 }
 
 uint64_t session_host_bytes(const Geometry& g, int64_t max_context, int kv, int64_t kv_resident) {
-    return (uint64_t) (max_context - resident_cells(max_context, kv_resident)) * g.attn_layers() * cell_bytes(g, kv);
+    return (uint64_t) (max_context - resident_cells(max_context, kv_resident)) * g.attn_layers() * kv_cell_bytes(g, kv);
 }
 
 uint64_t session_layer_bytes(const Geometry& g, int il, int64_t max_context, int kv, int64_t kv_resident) {
@@ -362,14 +351,14 @@ uint64_t session_layer_bytes(const Geometry& g, int il, int64_t max_context, int
         const uint64_t C = (uint64_t) g.conv_channels();
         return 2 * ((uint64_t) g.gdn_state * g.gdn_v_heads * g.gdn_state + C * 3) * 4;
     }
-    return (uint64_t) resident_cells(max_context, kv_resident) * cell_bytes(g, kv) + 4 * 256;
+    return (uint64_t) resident_cells(max_context, kv_resident) * kv_cell_bytes(g, kv) + 4 * 256;
 }
 
 uint64_t session_bytes(const Geometry& g, int64_t max_context, bool mtp, int kv, int64_t kv_resident, int lb, int le) {
     uint64_t b = 64 * 256;
     for (int il = lb; il < (le > 0 ? le : g.n_layers); ++il) b += session_layer_bytes(g, il, max_context, kv, kv_resident);
     if (lb > 0) return b;
-    const uint64_t drafter = mtp ? (uint64_t) max_context * cell_bytes(g, false) + ((uint64_t) (kWindow + 3) * g.n_embd + (uint64_t) kWindow * 64) * 4
+    const uint64_t drafter = mtp ? (uint64_t) max_context * kv_cell_bytes(g, false) + ((uint64_t) (kWindow + 3) * g.n_embd + (uint64_t) kWindow * 64) * 4
                                  : 0;
     return b + drafter + (uint64_t) kWindow * g.n_vocab * 4;
 }
@@ -764,7 +753,7 @@ namespace {
 // left past the reserve, the prompt workspaces still to be placed, and a spare for what the engine allocates later: the
 // batch windows' graphs, the image encoder's per-request buffers)
 uint64_t pool_position_bytes(const Model& m) {
-    return (uint64_t) m.n_attn * cell_bytes(m.g, m.o.kv_format()) + (m.o.drafter == Drafter::Mtp ? cell_bytes(m.g, 0) : 0);
+    return (uint64_t) m.n_attn * kv_cell_bytes(m.g, m.o.kv_format()) + (m.o.drafter == Drafter::Mtp ? kv_cell_bytes(m.g, 0) : 0);
 }
 uint64_t pool_room(const Model& m, uint64_t reserve) {
     size_t free_b = 0, total_b = 0;
@@ -959,7 +948,7 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
         // the prompt chunks' VRAM copy of one layer's far cells, laid out as a session's far buffers
         const size_t cells = (size_t) (o.max_context - kept) * g.n_kv * g.head_dim;
         void* p = nullptr;
-        if (cudaMalloc(&p, (size_t) (o.max_context - kept) * cell_bytes(g, o.kv_format())) != cudaSuccess ||
+        if (cudaMalloc(&p, (size_t) (o.max_context - kept) * kv_cell_bytes(g, o.kv_format())) != cudaSuccess ||
             cudaStreamCreateWithFlags(&m->stage_side, cudaStreamNonBlocking) != cudaSuccess ||
             cudaEventCreateWithFlags(&m->stage_free, cudaEventDisableTiming) != cudaSuccess ||
             cudaEventCreateWithFlags(&m->stage_ready, cudaEventDisableTiming) != cudaSuccess) {
@@ -981,9 +970,10 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
         }
     }
     if (o.kv_fp4 && g.attn_layers() > 0) {
-        const size_t cells = (size_t) o.max_context * g.n_kv * g.head_dim;
+        const int64_t held = o.kv8_cells > 0 ? o.kv8_cells : o.max_context;
+        const size_t cells = (size_t) held * g.n_kv * g.head_dim;
         void* p = nullptr;
-        if (cudaMalloc(&p, (size_t) o.max_context * cell_bytes(g, 1)) != cudaSuccess) {
+        if (cudaMalloc(&p, (size_t) held * kv_cell_bytes(g, 1)) != cudaSuccess) {
             err = o.arch + ": out of device memory for the NVFP4 cache's prompt copy";
             return nullptr;
         }
