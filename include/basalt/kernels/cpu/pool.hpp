@@ -65,9 +65,9 @@ using platform::detect_cpu_topology;
 std::vector<int> physical_cores(bool skip_first, PoolAffinity affinity = PoolAffinity::All);
 
 /// The pool's worker count when the operator gave none: every physical core the affinity allows, except that a hybrid CPU
-/// (`Auto` or `P-cores`) takes its P-cores less the host thread and then half its E-cores, and a cgroup CPU quota caps the
-/// workers and the host thread together.  A pure function of the machine's counts, so a model sizes its pool without the
-/// program layer.
+/// (`Auto` or `P-cores`) takes its P-cores less the host thread and then (`Auto`) every E-core, and a cgroup CPU quota
+/// caps the workers and the host thread together.  A pure function of the machine's counts, so a model sizes its pool
+/// without the program layer.
 int auto_pool_workers(int worker_cores, int p_cores, int e_cores, bool hybrid, double cpu_quota, PoolAffinity affinity);
 /// The start-up worker count: `given` when positive (--pool-workers), else auto_pool_workers over this machine's topology
 /// and cgroup quota, with the auto affinity unless the operator gave p-cores or all.  It holds whatever the quant and the
