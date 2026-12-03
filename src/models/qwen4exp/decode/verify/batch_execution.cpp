@@ -88,6 +88,7 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
             SegRow& e = h_segb_[t];   // the state of layer 0 of the slot's session
             e.gdn = (float*) ((uintptr_t) sx.gdn_state - (uintptr_t) sx.gdn_ord0 * gdn_floats * sizeof(float));
             e.row0 = r0; e.j = j; e.n = n; e.n_keep = n; e.slot = slots[sg]; e.pos = (int32_t) pos;
+            e.tree_parent = nullptr;   // a chain, not a tree
             last_rows_[t] = slots[sg];
             last_tokens_[t] = tokens[t];
             last_pos_b_[t] = pos;
