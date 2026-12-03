@@ -107,6 +107,18 @@ int main() {
     noplee.arr("qwen4exp.ple.layers", {});
     check(geometry_from_meta(noplee, g).empty(), "a pack with an empty PLE list is accepted");
 
+    // a dense pack: the moe shape's widths, a placeholder expert of width 64 and the MLP's own width
+    Meta dense = moe();
+    dense.u("qwen4exp.expert_count", 1).u("qwen4exp.expert_used_count", 1).u("qwen4exp.expert_feed_forward_length", 64)
+        .u("qwen4exp.expert_shared_feed_forward_length", 64).u("qwen4exp.feed_forward_length", 12288);
+    r = geometry_from_meta(dense, g);
+    check(r.empty() && g.dense() && g.dense_ff == 12288 && g.n_ff == 64 && g.ffn_width() == 12288 && shape_of(g) == &kMoe,
+          "a dense pack is the moe shape with its own MLP width");
+    check(!geometry_from_meta(moe(), g).empty() == false && !g.dense() && g.ffn_width() == 512, "a routed pack's MLP width is the expert's");
+    Meta dense_wide = dense;
+    dense_wide.u("qwen4exp.embedding_length", 5120);
+    check(!geometry_from_meta(dense_wide, g).empty(), "a dense pack at other widths is refused");
+
     kernels::PleConsts c;
     check(c.eos == kernels::PLE_EOS_TOKEN_ID, "the PLE end id defaults to Flash-Next's");
     std::printf("%s\n", failures ? "FAILED" : "all passed");

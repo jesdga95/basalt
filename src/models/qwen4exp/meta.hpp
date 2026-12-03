@@ -13,8 +13,12 @@ namespace basalt::models::qwen4exp {
 
 /// The shape (Flash-Next's or Qwen4-MoE's) a geometry's widths make, or null when they are neither.
 inline const Shape* shape_of(const core::ModelGeometry& g) {
-    const Shape s{(int) g.n_embd, (int) g.n_head, (int) g.ssm_v_heads, (int) g.idx_key_dim, (int) g.n_ff};
-    return s == kFlash ? &kFlash : s == kMoe ? &kMoe : nullptr;
+    // a dense model's feed-forward width is its own, not the shape's expert width
+    for (const Shape* s : {&kFlash, &kMoe})
+        if (s->embd == g.n_embd && s->heads == g.n_head && s->gdn_v == g.ssm_v_heads && s->idx_dim == g.idx_key_dim &&
+            (g.dense() || s->ff == g.n_ff))
+            return s;
+    return nullptr;
 }
 
 /// Makes the geometry's shape the one the kernels and planners run on (after `geometry_from_meta` accepted it).
@@ -66,6 +70,7 @@ inline std::string geometry_from_meta(const Meta& g, core::ModelGeometry& out) {
             refused += std::string(refused.empty() ? "" : "; ") + f.key + " = " + std::to_string(*f.into) +
                        ", the kernels are built for " + std::to_string(f.builtin);
     }
+    if (const MetaValue* v = g.get("qwen4exp.feed_forward_length")) out.dense_ff = (int64_t) v->u;
     if (!shape_of(out))
         refused += std::string(refused.empty() ? "" : "; ") + "the widths (hidden " + std::to_string(out.n_embd) +
                    ", heads " + std::to_string(out.n_head) + ", GDN value heads " + std::to_string(out.ssm_v_heads) +

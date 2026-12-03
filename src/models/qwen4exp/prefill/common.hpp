@@ -16,14 +16,18 @@ constexpr float EPS = 1e-6f;
 // The active shape's widths (models/qwen4exp/shape.hpp), which the prompt path reads at run time: `sync_dims` copies them in
 // at each entry (init, bytes_needed, layout_fits), before anything here is read.  HC, LR, K and NE are the same in both shapes.
 struct Dims {
-    int64_t N, D, C, ZV, HV, FF, NH, IDXD, IDXQ;
+    int64_t N, D, C, ZV, HV, FF, NH, IDXD, IDXQ, SFF;   // SFF: the gated MLP besides the experts (the shared expert's width, a dense model's)
     constexpr explicit Dims(const basalt::models::qwen4exp::Shape& s)
-        : N(s.embd), D(4 * s.embd), C(s.conv()), ZV(s.value()), HV(s.gdn_v), FF(s.ff), NH(s.heads), IDXD(s.idx_dim), IDXQ(s.idx_q()) {}
+        : N(s.embd), D(4 * s.embd), C(s.conv()), ZV(s.value()), HV(s.gdn_v), FF(s.ff), NH(s.heads), IDXD(s.idx_dim), IDXQ(s.idx_q()), SFF(s.ff) {}
 };
 inline Dims g_dims{basalt::models::qwen4exp::kFlash};
-inline void sync_dims() { g_dims = Dims(basalt::models::qwen4exp::active_shape()); }
+inline void sync_dims(const core::ModelGeometry& g) {
+    g_dims = Dims(basalt::models::qwen4exp::active_shape());
+    g_dims.FF = g.n_ff;               // the experts' width (a dense pack's placeholder expert is 64 wide)
+    g_dims.SFF = g.ffn_width();
+}
 inline const int64_t &N = g_dims.N, &D = g_dims.D, &C = g_dims.C, &ZV = g_dims.ZV, &HV = g_dims.HV, &FF = g_dims.FF,
-                     &NH = g_dims.NH, &IDXD = g_dims.IDXD, &IDXQ = g_dims.IDXQ;
+                     &NH = g_dims.NH, &IDXD = g_dims.IDXD, &IDXQ = g_dims.IDXQ, &SFF = g_dims.SFF;
 constexpr int64_t HC = 4, LR = 320, K = basalt::kernels::cpu::K, NE = basalt::kernels::cpu::NE;
 // staging holds the largest blob of the pack (a native pack's blobs differ per layer)
 inline int64_t MAXBLOB() { return (int64_t) basalt::kernels::cpu::expert_layout().max_blob; }

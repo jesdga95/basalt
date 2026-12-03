@@ -54,6 +54,12 @@ struct ModelGeometry {
     // MoE, on every layer
     int64_t n_expert = 512;
     int64_t n_ff = 640;
+    /// A dense model (`qwen4exp.feed_forward_length`): each layer's feed-forward is a gated MLP of this width, `ffn_gate`, `ffn_up`
+    /// and `ffn_down`; the pack's one placeholder expert per layer (n_expert 1) is never routed to.  0: the routed experts.
+    int64_t dense_ff = 0;
+    bool dense() const { return dense_ff > 0; }
+    /// The width of the gated MLP a layer runs besides its routed experts: the dense one, or the shared expert's.
+    int64_t ffn_width() const { return dense_ff > 0 ? dense_ff : n_ff; }
     bool norm_topk = true;         ///< the router's ten weights are renormalised to sum to one (`expert_weights_norm`)
 
     bool gdn_gate_silu = false;    ///< the GDN output gate is silu(z); false: sigmoid(z) (`ssm.output_gate_activation`)

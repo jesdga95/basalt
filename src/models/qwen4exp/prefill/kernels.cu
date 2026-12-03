@@ -87,8 +87,8 @@ void blob_dequant_f16(const uint8_t* blob, uint16_t* gu16, uint16_t* down16, voi
 void swiglu_interleaved(const float* gu, uint16_t* h16, int64_t n, void* stream) {
     shape_is_flash() ? prefill_flash::swiglu_interleaved(gu, h16, n, stream) : prefill_moe::swiglu_interleaved(gu, h16, n, stream);
 }
-void swiglu_pair(const float* g, const float* u, uint16_t* h16, int64_t n, void* stream) {
-    shape_is_flash() ? prefill_flash::swiglu_pair(g, u, h16, n, stream) : prefill_moe::swiglu_pair(g, u, h16, n, stream);
+void swiglu_pair(const float* g, const float* u, uint16_t* h16, int64_t n, void* stream, int64_t width) {
+    shape_is_flash() ? prefill_flash::swiglu_pair(g, u, h16, n, stream, width) : prefill_moe::swiglu_pair(g, u, h16, n, stream, width);
 }
 void copy_f32_wide(float* dst, const float* src, int64_t n, void* stream) {
     shape_is_flash() ? prefill_flash::copy_f32_wide(dst, src, n, stream) : prefill_moe::copy_f32_wide(dst, src, n, stream);

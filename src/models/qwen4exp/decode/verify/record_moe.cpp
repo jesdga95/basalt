@@ -16,6 +16,9 @@
 #include "basalt/models/qwen4exp/kernels/s2_expert_grouped.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
+#include "basalt/models/qwen4exp/kernels/shared_expert.hpp"
+#include "basalt/kernels/quantize_act.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
 #include <exception>
 #include <string>
 
@@ -25,6 +28,7 @@ using namespace verify_detail;
 // post(l, group): experts, combine
 bool Verifier::WindowRecorder::post(int64_t l) {
     using namespace basalt::kernels;
+    if (g.dense()) return layer_tail(l);   // the feed-forward ran in `pre`
     const int n = T;
     const uint32_t ring = (uint32_t) (l - v_.lb_ + 1);
     const int64_t cap = (int64_t) n * K, capx = (int64_t) v_.max_t_ * K;
@@ -209,6 +213,13 @@ bool Verifier::WindowRecorder::post(int64_t l) {
         if (!moe_combine_parts(g, l, K, mb, v_.parts_ + (size_t) t * K * N, v_.bo_ + t * N, cs, err)) return false;
     }
     stamp(l, 24);
+    return layer_tail(l);
+}
+
+// the layer's output is written (the last layer's, when the head does not fuse it) and a control vector applied
+bool Verifier::WindowRecorder::layer_tail(int64_t l) {
+    using namespace basalt::kernels;
+    const int n = T;
     if (l == g.n_layers - 1) {
         if (!fuse_head_gr) {
             for (int t = 0; t < T; ++t) gr_write(Rt(t), v_.bo_ + t * N, v_.inj2_ + t * HC, gs, Rt(t), cs);
@@ -217,6 +228,33 @@ bool Verifier::WindowRecorder::post(int64_t l) {
     } else if (cvec().covers(l)) {
         cvec_apply(Rt(0), l, n, HC * N, v_.bo_, N, v_.inj2_, HC, true, cs);
     }
+    return true;
+}
+
+// a dense model's feed-forward: gate and up on the ffn read's rows, silu(gate) * up, down, into the layer's output
+bool Verifier::WindowRecorder::dense_ffn(int64_t l, const LayerView& v) {
+    using namespace basalt::kernels;
+    const int n = T;
+    const WeightRef *wg = need(v, "ffn_gate.weight", err), *wu = need(v, "ffn_up.weight", err),
+                    *wd = need(v, "ffn_down.weight", err);
+    if (!wg || !wu || !wd) return false;
+    if (!native_of(wg, v.name("ffn_gate.weight"), err) || !native_of(wu, v.name("ffn_up.weight"), err) ||
+        !native_of(wd, v.name("ffn_down.weight"), err))
+        return false;
+    NativeSharedWeights nsw;
+    nsw.gate_type = wg->native_type; nsw.gate_data = wg->native_data;
+    nsw.up_type = wu->native_type; nsw.up_data = wu->native_data;
+    nsw.down_type = wd->native_type; nsw.down_data = wd->native_data;
+    nsw.q8_1 = v_.xq_;
+    try {
+        PdlScope psh(false);
+        native_quantize_q8_1(v_.mixed_, v_.xq_, (int) N, n, cs);
+        shared_expert_multi_rows(n, nsw, v_.sh_gate_, v_.sh_up_, v_.bo_, N, g.dense_ff, cs);
+    } catch (const std::exception& e) {
+        err = std::string("verify dense feed-forward: ") + e.what();
+        return false;
+    }
+    stamp(l, 18);
     return true;
 }
 

@@ -16,6 +16,16 @@ namespace basalt::prefill {
 using namespace detail;
 
 bool Prefill::Run::Chunk::moe(int64_t l, const core::LayerView& v) {
+    if (g.dense()) {
+        // ======================= a dense model's feed-forward =======================
+        const core::WeightRef *wg = need(v, "ffn_gate.weight", err), *wu = need(v, "ffn_up.weight", err),
+                              *wd = need(v, "ffn_down.weight", err);
+        if (!wg || !wu || !wd) return false;
+        if (!native_proj(m.gemm, wg, m.mixed_h, m.sgate, T, v.name("ffn_gate.weight"), err)) return false;
+        if (!native_proj(m.gemm, wu, m.mixed_h, m.sup, T, v.name("ffn_up.weight"), err)) return false;
+        swiglu_pair(m.sgate, m.sup, m.sh_h, T, m.cs, g.dense_ff);
+        return native_proj(m.gemm, wd, m.sh_h, m.bo, T, v.name("ffn_down.weight"), err);
+    }
     // ======================= MoE =======================
     const core::WeightRef *wr = need(v, "ffn_gate_inp.weight", err),
                           *wgi = need(v, "ffn_gate_inp_shexp.weight", err),

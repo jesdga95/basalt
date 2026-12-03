@@ -26,6 +26,8 @@ struct Verifier::WindowRecorder {
     bool gdn(int64_t l, const LayerView& v, bool read_q8, bool gs_split);
     bool qsa(int64_t l, const LayerView& v, bool read_q8);
     bool post(int64_t l);
+    bool dense_ffn(int64_t l, const LayerView& v);   // a dense model's feed-forward in place of the router, the experts and the combine
+    bool layer_tail(int64_t l);                       // after the layer's output: the last layer's write, a control vector
     bool head();
     float* Rt(int t) const { return v_.R_ + (size_t) t * HC * N; }
     void stamp(int64_t l, int i) const {
@@ -54,7 +56,7 @@ struct Verifier::WindowRecorder {
     // each hyper-connection read (and the FFN read's router) as one kernel; the next read's w_norm is prefetched into
     // L2 at its end
     // (the fused read is built for Flash-Next's widths only)
-    const bool dec_hc = kernels::hc_fused_supported() && basalt::models::qwen4exp::shape_is_flash();
+    const bool dec_hc = kernels::hc_fused_supported() && basalt::models::qwen4exp::shape_is_flash() && !g.dense();
     // the dense chain's kernels (pdl.hpp) may start during the previous kernel's tail.  Only where that previous kernel
     // is one of them or another plain kernel; never with the profile's stamps.
     const bool pdl = v_.pdl_rec_ && !v_.prof_on_;
