@@ -21,15 +21,33 @@ using namespace detail;
 bool Prefill::Run::ple_gather(int64_t c0, int buf, std::string& e) {
     const int64_t T = chunk_len(c0);
     auto at = [&](int64_t i) { return i < 2 ? prev0[i] : (int32_t) tokens[i - 2]; };   // prev0, then the tokens
-    int32_t pv[2] = {at(c0), at(c0 + 1)};
-    for (int64_t t = 0; t < T; ++t) {
-        const int32_t tok = (int32_t) tokens[c0 + t];
-        basalt::kernels::ngram_rows(&tok, pv, 1, ss.ple.consts,
-                                    m.ple_rows[buf].data() + t * basalt::kernels::PLE_N_HEADS);
-        pv[0] = pv[1];
-        pv[1] = tok;
-    }
-    return ss.ple.table->gather_rows(m.ple_rows[buf].data(), (size_t) T, m.ple_emb_host[buf], e);
+    // tokens [a, b): their rows' ids, then the rows.  A long chunk's share runs on several threads: the first chunk's
+    // gather runs beside layer 0 alone, and one thread's random reads of the table outlast that layer several times
+    auto part = [&](int64_t a, int64_t b, std::string& pe) {
+        int32_t pv[2] = {at(c0 + a), at(c0 + a + 1)};
+        uint32_t* const ids = m.ple_rows[buf].data();
+        for (int64_t t = a; t < b; ++t) {
+            const int32_t tok = (int32_t) tokens[c0 + t];
+            basalt::kernels::ngram_rows(&tok, pv, 1, ss.ple.consts, ids + t * basalt::kernels::PLE_N_HEADS);
+            pv[0] = pv[1];
+            pv[1] = tok;
+        }
+        return ss.ple.table->gather_rows(ids + a * basalt::kernels::PLE_N_HEADS, (size_t) (b - a),
+                                         m.ple_emb_host[buf] + a * N, pe);
+    };
+    constexpr int64_t kPerThread = 2048;
+    const int nt = (int) std::clamp<int64_t>(T / kPerThread, 1, 8);
+    if (nt == 1) return part(0, T, e);
+    std::vector<std::string> errs((size_t) nt);
+    std::vector<std::future<bool>> fut;
+    for (int w = 1; w < nt; ++w)
+        fut.push_back(std::async(std::launch::async, part, T * w / nt, T * (w + 1) / nt, std::ref(errs[(size_t) w])));
+    bool ok = part(0, T / nt, errs[0]);
+    for (std::future<bool>& f : fut) ok = f.get() && ok;
+    if (!ok)
+        for (const std::string& x : errs)
+            if (!x.empty()) { e = x; break; }
+    return ok;
 }
 
 // the chunk's rows onto the device just before layer 1 reads them, and the next chunk's gather started
