@@ -425,6 +425,7 @@ int run_session_model(basalt::program::CommonOptions& o, const basalt::model::Mo
         lreq.diag_dump = o.diag_dump;
         lreq.diag_tier_ram = o.diag_tier_ram;
         lreq.diag_tier_vram = o.diag_tier_vram;
+        lreq.diag_force_tier = o.diag_force_tier;
         lreq.gpus = o.gpus;
         lreq.max_context = o.max_context;
         lreq.sessions = std::max(o.batch, 1);

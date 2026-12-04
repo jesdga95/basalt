@@ -130,8 +130,8 @@ struct Options {
     uint64_t gpu_weight_bytes = 0;      ///< the weights the adapter put on the main card (its "GiB on the GPU" load figure, no KV cache)
     bool vision = false;                ///< requests may carry images
     bool kv_int8 = false;               ///< the attention layers' K/V as int8 codes with a scale per 64 values
-    bool kv_fp4 = false;                ///< with kv_int8: NVFP4 codes in those buffers instead (kernels::KvInt8::fp4)
-    bool kv_k8v5 = false;               ///< rotated Q8_0 K + rotated Q5_1 V blocks (kernels::KvInt8::k8v5)
+    bool kv_fp4 = false;                ///< with kv_int8: NVFP4 codes in those buffers instead
+    bool kv_k8v5 = false;               ///< rotated Q8_0 K + rotated Q5_1 V blocks
     /// The attention cache is quantized (int8, NVFP4 or K8V5) instead of fp16.
     bool kv_quantized() const { return kv_int8 || kv_k8v5; }
     /// The cache format the size helpers take: 0 fp16, 1 int8, 2 NVFP4, 3 K8V5.
@@ -149,6 +149,25 @@ struct Options {
     int layer_begin = 0, layer_end = 0;
     core::FileRange mmproj;             ///< the vision projector (vision/mmproj)
     std::string arch;                   ///< the architecture name, for messages
+<<<<<<< HEAD
+=======
+    /// The routed experts' tier, when the model does not fit them all on the card: its spec (the pack's experts section,
+    /// one entry per layer, the experts' format) and the plan its reads are queued in.  Null: every expert is on the card.
+    std::shared_ptr<core::ExpertTierSpec> tier_spec;
+    uint64_t tier_reserve_bytes = 0;   ///< the room the tier leaves free for the model's own weights
+    core::LoadPlan* tier_reads = nullptr;
+    /// --diag-tier-frozen: the tier keeps what it holds - no bus copy and no promotion - so the CPU pool computes every
+    /// expert that is not already on the card.  It separates the card's share from the pool's.
+    bool diag_tier_frozen = false;
+    /// --diag-tier-vram / --diag-tier-ram: the tier's card homes and host places per layer, fixed (-1: sized from the
+    /// free memory).  A model whose experts do not fit the card keeps the rest in the host tier.
+    int diag_tier_vram = -1, diag_tier_ram = -1;
+    /// --diag-dump DIR: each layer's output rows go to DIR/l.<layer>.<pos>.bin.  A causal layer's row i
+    /// does not depend on the rows after it, so the same prompt's first i rows must give the same
+    /// hidden states whether the prompt was i+1 rows long or longer: that self-consistency is what a
+    /// prompt-length-dependent fault breaks, and it needs no reference model.
+    std::string diag_dump;
+>>>>>>> fe2eb919
 };
 
 class Model;

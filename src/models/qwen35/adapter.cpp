@@ -84,7 +84,8 @@ bool on_card(const std::string& name, const dense::Options& o, int lo, int hi) {
 
 // The dense stack's options for a run of these flags (the drafter the pack carries, when drafting).
 dense::Options run_options(const GgufFile& gg, int64_t max_context, int sessions, int spec, bool draft, bool vision, const std::string& kv,
-                           int64_t kv_resident, bool prefer_mtp = false) {
+                           int64_t kv_resident, bool prefer_mtp = false, const std::string& diag_dump = std::string(),
+                           bool diag_tier_frozen = false, int diag_tier_vram = -1, int diag_tier_ram = -1) {
     const auto has = [&](const char* name) {
         for (const TensorInfo& t : gg.tensors())
             if (t.name == name) return true;
@@ -103,137 +104,15 @@ dense::Options run_options(const GgufFile& gg, int64_t max_context, int sessions
     o.kv_fp4 = kv == "nvfp4";
     o.kv_k8v5 = kv == "k8v5";
     o.kv_resident = kv_resident;
-    o.arch = is_moe(gg) ? "qwen35moe" : "qwen35";
-    return o;
-}
-
-// What a split divides (dense::split_spec) from the pack's bytes per layer, with each card's room: what that device has
-// free now, less the reserve on the main card and a margin on every card.
-model::SplitSpec plan_pack(const GgufFile& gg, const dense::Geometry& g, const dense::Options& o, const dense::BlockDrafter& bd,
-                           const std::vector<int>& devices, int reserve_mib) {
-    std::vector<uint64_t> layer((size_t) g.n_layers, 0);
-    uint64_t main_weights = 0;
-    for (const TensorInfo& t : gg.tensors()) {
-        if (t.name.starts_with("blk.")) {
-            const int il = std::atoi(t.name.c_str() + 4);
-            if (il >= 0 && il < g.n_layers) layer[(size_t) il] += weight_bytes(t);
-        } else if (on_card(t.name, o, 0, 0)) {
-            main_weights += weight_bytes(t);
-        }
-    }
-    constexpr uint64_t kMargin = 512ull << 20;
-    const uint64_t reserve = ((uint64_t) std::max(reserve_mib, 0) << 20) + kMargin;
-    model::SplitSpec s = dense::split_spec(g, o, bd, layer, main_weights, (int) devices.size());
-    for (size_t i = 0; i < devices.size(); ++i) {
-        size_t free_b = 0, total = 0;
-        const core::OnDevice on(devices[i]);
-        basalt::core::gpu_mem_info(&free_b, &total);
-        const uint64_t keep = i == 0 ? reserve : kMargin;
-        s.room.push_back(free_b > keep ? free_b - keep : 0);
-    }
-    return s;
-}
-
-class Loaded final : public model::LoadedModel, private model::PeerHooks, private model::SplitHooks {
-public:
-    ~Loaded() override {
-        model_.reset();
-        for (auto& [dev, b] : blocks_) {
-            const core::OnDevice on(dev);
-            cudaFree(b.base);
-        }
-        if (embd_) cudaFreeHost(embd_);
-        if (experts_dev_) cudaFree(experts_dev_);
-    }
-
-    const model::ModelDesc& desc() const override { return desc_; }
-
-    std::string gpu_report(int card) const override {
-        if (card < 0) return {};
-        if (split_at_ > 0) return split_report((size_t) card);
-        if (card == 0) return peer_main();
-        return peer_report((size_t) card);
-    }
-
-    // The weights and the model are planned, the sessions made in attach(): the prompt split times its cards on the landed
-    // weights before them, as it is measured.
-    model::Result plan(const model::LoadRequest& req, core::LoadPlan& reads, std::vector<std::unique_ptr<model::ModelSession>>&) override {
-        std::string err;
-        if (req.paths.empty()) return {model::Status::Error, "qwen35: no model path"};
-        if (!plan_load(req, reads, err)) return {model::Status::Error, err};
-        return {};
-    }
-
-    model::Result attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) override {
-        if (std::string err; !dense::attach_drafter(*model_, err)) return {model::Status::Error, err};
-        if (stage_.device >= 0) {
-            std::string err;
-            if (!dense::warm_prompt_split(*model_, err)) return {model::Status::Error, err};
-            core::log_prompt_split("basalt qwen35", {stage_});
-        }
-        const uint64_t reserve = (uint64_t) std::max(req.vram_reserve_mib, 0) << 20;
-        for (int i = 0; i < std::max(req.sessions, 1); ++i) {
-            std::string err;
-            // with the KV pool a slot costs nothing idle: slots past the first are made while the pool still holds one
-            // conversation of the whole context (running slots are admitted by its pages)
-            if (i > 0 && !dense::room_for_session(*model_, reserve)) {
-                basalt::log::info("basalt qwen35", "%d slots of %d: the next would leave the KV pool short of one conversation "
-                                  "of the whole context", i, req.sessions);
-                break;
-            }
-            std::unique_ptr<model::ModelSession> s = dense::make_session(*model_, err);
-            if (!s) return {model::Status::Error, err};
-            sessions.push_back(std::move(s));
-        }
-        if (std::string err; !dense::size_kv_pool(*model_, reserve, err))
-            return {model::Status::Error, err};
-        return {};
-    }
-
-private:
-    bool plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std::string& err) {
-        const std::string& path = req.paths.front();
-        const GgufFile gg(path);
-        desc_ = describe_meta(gg);
-        dense::Geometry g = geometry(gg, err);
-        if (!err.empty()) return false;
-        if (req.spec > 16 && g.n_embd != 5120) {
-            err = "qwen35: verification windows past 16 rows require embedding width 5120";
-            return false;
-        }
-        // the rope scaling of the run (rope_flags.hpp): the model's own base and trained context, the pack's keys, the flags
-        g.rope.scaling.freq_base = g.rope.theta;
-        g.rope.scaling.orig_ctx = (double) (g.context_length > 0 ? g.context_length : 262144);
-        if (!model::resolve_rope_scaling(req.rope, model::rope_keys(gg, is_moe(gg) ? "qwen35moe" : "qwen35"), req.max_context, "basalt qwen35", g.rope.scaling,
-                                         err)) {
-            err = "qwen35: " + err;
-            return false;
-        }
-        g.rope.theta = (float) g.rope.scaling.freq_base;
-        // the longest context: the trained one, or as far as the scaling stretches it
-        const int64_t longest = g.rope.scaling.type == kernels::RopeScalingType::None
-                                    ? g.context_length
-                                    : (int64_t) (g.rope.scaling.orig_ctx / g.rope.scaling.freq_scale());
-        if (longest > 0 && req.max_context > longest) {
-            err = "qwen35: --max-context " + std::to_string((long long) req.max_context) + " is beyond the model's " +
-                  std::to_string((long long) longest) +
-                  (g.rope.scaling.type == kernels::RopeScalingType::None ? " (--rope-scaling yarn --rope-scale F extends it)"
-                                                                         : " with this rope scaling");
-            return false;
-        }
-        for (const TensorInfo& t : gg.tensors()) tensors_[t.name] = t;
-        moe_ = is_moe(gg);
-        dense::Options o = run_options(gg, req.max_context, req.sessions, req.spec, req.draft, req.vision, req.kv, req.kv_resident,
-                                       req.diag_mtp_drafter);
-        // with every cell on the main card (one card, or a peer that only reads prompts' last layers), the sessions' cells
-        // come from a pool (dense::Options::kv_pool); a layer split's later layers keep their cells on the cards that hold them
-        o.kv_pool = req.kv_pool && req.gpus.mode != program::GpuMode::Split && o.kv_resident == 0;
+                                       req.diag_mtp_drafter, req.diag_dump, req.diag_tier_frozen,
+                                       req.diag_tier_vram, req.diag_tier_ram);
         const bool want_block = o.drafter == dense::Drafter::Block, want_mtp = o.drafter == dense::Drafter::Mtp;
         if (moe_ && (req.gpus.cards.size() > 1 || want_block)) {
             err = "qwen35moe: one card and the pack's MTP drafter only";
             return false;
         }
-        if (moe_ && !plan_experts(path, g, want_mtp, err)) return false;
+        if (moe_ && !plan_experts(path, g, want_mtp, err, req.diag_tier_vram, req.diag_tier_ram,
+                                   req.diag_force_tier)) return false;
         dense::BlockDrafter bd_meta;
         if (want_block && !block_meta(gg, bd_meta, g.n_embd, g.n_layers, err)) return false;
         if (want_block) bd_meta.window = (int) std::min<int64_t>(bd_meta.window, req.max_context);
@@ -440,11 +319,11 @@ private:
                   model::gib(s.room[0]) + " free; use gpu-mode split or lower --max-context or --max-running";
             return false;
         }
-        if (dense::resident_cells(o.max_context, o.kv_resident) < o.max_context) {   // the stage copies cells between the cards' caches
+        if < o.max_context) {   // the stage copies cells between the cards' caches
             err = "gpu-mode peer: " + req.gpus.cards[1].label + " would read nothing: K/V streaming (--kv-resident) keeps part of the cache in RAM";
             return false;
         }
-        if (dense::prompt_split_main_bytes(g, dense::BlockDrafter{}, o.max_context) == 0) {
+        if == 0) {
             err = "gpu-mode peer: " + req.gpus.cards[1].label + " would read nothing: a context of " + std::to_string((long long) o.max_context) +
                   " holds no prompt that a second card would read; raise --max-context";
             return false;
@@ -529,7 +408,7 @@ private:
 
     // The stage's memory beside its weights' block, before the sessions; when it does not fit, the mode is refused.
     bool plan_stage_memory(const dense::Weights& sw, std::string& err) {
-        if (dense::plan_prompt_split(*model_, stage_.device, stage_.lo, sw, err)) return true;
+        if) return true;
         err = "gpu-mode peer: " + err;
         return false;
     }
@@ -581,20 +460,20 @@ private:
         return L.router != nullptr;
     }
 
-    // every layer's routed experts (then the drafter layer's, when it runs) in one device allocation, read from the pack's
-    // `experts` and `mtp/experts` sections in the start's pass
-    bool plan_experts(const std::string& path, const dense::Geometry& g, bool mtp, std::string& err) {
-        core::ModelFile file;
-        core::ModelSources srcs;
-        if (!file.open(path, err)) return false;
-        core::model_sources(file, srcs);
-        layer_bytes_ = (uint64_t) kernels::moe::blob_bytes(g.n_embd, g.moe_ff) * (uint64_t) g.moe_experts;
-        const uint64_t main_bytes = layer_bytes_ * (uint64_t) g.n_layers, mtp_bytes = mtp ? layer_bytes_ : 0;
-        if (srcs.experts.bytes != main_bytes || (mtp && srcs.mtp_experts.bytes != layer_bytes_)) {
-            err = "qwen35moe: the pack's experts are " + std::to_string((unsigned long long) srcs.experts.bytes) + " bytes (" +
-                  std::to_string((unsigned long long) srcs.mtp_experts.bytes) + " for the drafter's), the model needs " +
-                  std::to_string((unsigned long long) main_bytes) + " (" + std::to_string((unsigned long long) layer_bytes_) + ")";
-            return false;
+        // The experts fit on the card in one allocation, or they do not and the tier keeps them: its VRAM tier holds
+        // the hot ones, its host tier the rest (read from the pack), and its CPU pool the ones neither holds.  The tier
+        // is opened by the session that runs the model (dense/session.cpp), because the tier's size is planned from
+        // what the session leaves free.
+        if (!experts_fit(g, main_bytes + mtp_bytes, force_tier)) {
+            // The tier's reads go through the load plan, which reads the pack by the descriptor the tier registers it
+            // with (plan.file_fd).  So the adapter holds the pack open for the start's one pass over it.
+            pack_fd_ = platform::open_fd_utf8(path);
+            if (pack_fd_ < 0) {
+                err = "qwen35moe: cannot open " + path + " for the expert tier's reads";
+                return false;
+            }
+            tier_spec_.reset(new core::ExpertTierSpec(tier_spec(g, srcs, mtp, path, diag_tier_vram, diag_tier_ram)));
+            return true;   // the model opens the tier and the experts stay in the pack
         }
         if (cudaMalloc((void**) &experts_dev_, main_bytes + mtp_bytes) != cudaSuccess) {
             (void) cudaGetLastError();
