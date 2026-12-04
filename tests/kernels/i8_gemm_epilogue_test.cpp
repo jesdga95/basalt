@@ -1,6 +1,7 @@
 // tests/kernels/i8_gemm_epilogue_test.cpp - the int8 product's epilogues agree bit for bit: StoreBF16 stores the BF16
 // rounding (to nearest even) of what Store stores, and Add adds Store's value to what was there, on every path the token
-// count and the split-K workspace pick (the few-token GEMV, the Tiny / Small / Mid / Big tiles, split K).
+// count and the split-K workspace pick (the few-token GEMV, the Tiny / Small / Mid / Big tiles, split K, stream-K), and
+// what the workspace's paths store is what the tiles alone store.
 #include "basalt/prefill/i8_gemm.hpp"
 
 #include <cuda_runtime.h>
@@ -43,7 +44,7 @@ int main() {
         i8::quantize(wf + rows * K, i8::In::F32, rows2, K, K, w2, nullptr);
         const size_t ws_bytes = 64ull << 20;
         CK(cudaMalloc(&ws, ws_bytes));
-        for (const int64_t T : {1, 5, 8, 24, 100, 300, 1000}) {
+        for (const int64_t T : {1, 5, 8, 24, 100, 300, 1000, 4700, 5000}) {
             std::vector<float> xh((size_t) T * K);
             for (auto& v : xh) v = nd(rng);
             CK(cudaMalloc(&xf, xh.size() * 4));
@@ -59,6 +60,7 @@ int main() {
             std::vector<float> base((size_t) T * ld);
             for (auto& v : base) v = nd(rng);
             CK(cudaMemcpy(ya, base.data(), base.size() * 4, cudaMemcpyHostToDevice));
+            std::vector<float> ref;   // Store without the workspace
             for (const bool split : {false, true}) {
                 const i8::Segment ss[2] = {{w, rows, ys, ld, nullptr}, {w2, rows2, ys + rows, ld, nullptr}};
                 const i8::Segment sb[2] = {{w, rows, yb, ld, nullptr}, {w2, rows2, yb + rows, ld, nullptr}};
@@ -79,19 +81,21 @@ int main() {
                     CK(cudaMemcpy(ha.data(), ya, ha.size() * 4, cudaMemcpyDeviceToHost));
                     CK(cudaMemcpy(hb.data(), yb, hb.size() * 2, cudaMemcpyDeviceToHost));
                     const int64_t cols = nseg == 2 ? ld : rows;
-                    int64_t diff_b = 0, diff_a = 0, zero = 0;
+                    if (!split && nseg == 1) ref = hs;
+                    int64_t diff_b = 0, diff_a = 0, zero = 0, diff_w = 0;
                     for (int64_t t = 0; t < T; ++t)
                         for (int64_t r = 0; r < cols; ++r) {
                             const size_t i = (size_t) (t * ld + r);
                             diff_b += hb[i] != bf16_rne(hs[i]);
                             diff_a += ha[i] != base[i] + hs[i];
                             zero += hs[i] == 0.0f;
+                            if (r < rows) diff_w += hs[i] != ref[i];
                         }
-                    const bool ok = diff_b == 0 && diff_a == 0 && zero < T * cols / 100;
+                    const bool ok = diff_b == 0 && diff_a == 0 && diff_w == 0 && zero < T * cols / 100;
                     if (!ok) ++bad;
-                    std::printf("%s   rows %lld+%d T %lld %s %d segment(s): BF16 %lld differ, Add %lld differ\n", ok ? "ok" : "FAIL",
+                    std::printf("%s   rows %lld+%d T %lld %s %d segment(s): BF16 %lld differ, Add %lld differ, %lld differ from the tiles alone\n", ok ? "ok" : "FAIL",
                                 (long long) rows, nseg == 2 ? (int) rows2 : 0, (long long) T, split ? "split-K allowed" : "no split",
-                                nseg, (long long) diff_b, (long long) diff_a);
+                                nseg, (long long) diff_b, (long long) diff_a, (long long) diff_w);
                 }
             }
             CK(cudaFree(ys)); CK(cudaFree(ya)); CK(cudaFree(yb)); CK(cudaFree(xf)); CK(cudaFree(act));
