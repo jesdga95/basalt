@@ -358,6 +358,10 @@ private:
     int q4_mode_ = -1;   // read at the first bind_bytes or bind
     uint8_t* q4_ = nullptr;
     int q4_mode() const;
+    // mtp_q4head=3: the whole vocabulary's argmax and its probability through the head's 2-bit screen (q80_screen.hpp),
+    // the near-best rows rescored from the main head's Q8_0 rows
+    void* screen_ = nullptr;
+    void* screen_scr_ = nullptr;
     bool rows_mapped_ = false;
     int32_t* dvocab_ = nullptr;
     int64_t n_dvocab_ = 0;

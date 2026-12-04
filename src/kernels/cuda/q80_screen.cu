@@ -121,11 +121,13 @@ __device__ __forceinline__ float q80_row_dot(const Q80Row<NB>& r, const int4* __
 
 // One block: the rows near the best approximate score are scored exactly (a warp per row, two rows in flight), the
 // exact best is the pick.
-template <int N_IN>
+template <int N_IN, bool PROB>
 __global__ void __launch_bounds__(512) q80_screen_final_kernel(const Q80B* __restrict__ head,
                                                                const Q81B* __restrict__ x, int n_tiles,
                                                                const float2* __restrict__ cand,
-                                                               int32_t* __restrict__ out_id, float* __restrict__ out_logit) {
+                                                               const float2* __restrict__ part,
+                                                               int32_t* __restrict__ out_id, float* __restrict__ out_logit,
+                                                               float* __restrict__ out_prob) {
     constexpr int NB = N_IN / 32;
     static_assert(NB >= 32, "the one-column layout of rows of 32 blocks or more");
     __shared__ __align__(16) int4 xe[NB * 4];
@@ -139,7 +141,7 @@ __global__ void __launch_bounds__(512) q80_screen_final_kernel(const Q80B* __res
         const unsigned dsb = __ldg(reinterpret_cast<const unsigned*>(&blk->ds));
         xe[i] = make_int4(__ldg(q8), __ldg(q8 + 1), __float_as_int(__low2float(*reinterpret_cast<const half2*>(&dsb))), 0);
     }
-    const int n = px::collect<false, false>(f, n_tiles, nullptr, cand, out_id, nullptr);
+    const int n = px::collect<false, PROB>(f, n_tiles, nullptr, cand, out_id, out_prob);
     if (n == 0) {
         if (out_logit && tid == 0) *out_logit = __int_as_float(0xff800000);
         return;
@@ -154,7 +156,7 @@ __global__ void __launch_bounds__(512) q80_screen_final_kernel(const Q80B* __res
     }
     __syncthreads();
     if (warp != 0) return;
-    px::pick<false, false>(f, n, n_tiles, nullptr, nullptr, out_id, nullptr);
+    px::pick<false, PROB>(f, n, n_tiles, nullptr, part, out_id, out_prob);
     if (out_logit && lane == 0) {
         float best = __int_as_float(0xff800000);
         const int32_t picked = *out_id;
@@ -431,25 +433,29 @@ void q80_screen_pack(const void* head_q8_0, int n_in, int64_t n_rows, void* scre
 namespace {
 template <int N_IN>
 void launch_top1(const void* screen, const void* head_q8_0, const void* x_q8_1, int64_t n_rows, void* scratch,
-                 int32_t* out_id, cudaStream_t s, float* out_logit) {
+                 int32_t* out_id, cudaStream_t s, float* out_logit, float* out_prob) {
     const int tiles = (int) px::tiles(n_rows);
     float2* cand = (float2*) scratch;
     float2* part = cand + (size_t) tiles * px::kPer;
     launch_pdl(q80_screen_score_kernel<N_IN>, dim3((unsigned) tiles), dim3(128), 0, s, (const uint4*) screen,
                (const uint32_t*) px::scales(const_cast<void*>(screen), n_rows, N_IN), (const px::X81*) x_q8_1,
                (int) n_rows, cand, part);
-    launch_pdl(q80_screen_final_kernel<N_IN>, dim3(1), dim3(512), 0, s, (const Q80B*) head_q8_0, (const Q81B*) x_q8_1,
-               tiles, (const float2*) cand, out_id, out_logit);
+    if (out_prob != nullptr)
+        launch_pdl(q80_screen_final_kernel<N_IN, true>, dim3(1), dim3(512), 0, s, (const Q80B*) head_q8_0,
+                   (const Q81B*) x_q8_1, tiles, (const float2*) cand, (const float2*) part, out_id, out_logit, out_prob);
+    else
+        launch_pdl(q80_screen_final_kernel<N_IN, false>, dim3(1), dim3(512), 0, s, (const Q80B*) head_q8_0,
+                   (const Q81B*) x_q8_1, tiles, (const float2*) cand, (const float2*) part, out_id, out_logit, out_prob);
 }
 
 }  // namespace
 
 void q80_screen_top1(const void* screen, const void* head_q8_0, const void* x_q8_1, int n_in, int64_t n_rows,
-                     void* scratch, int32_t* out_id, void* stream, float* out_logit) {
+                     void* scratch, int32_t* out_id, void* stream, float* out_logit, float* out_prob) {
     check_width(n_in, "q80_screen_top1");
     const cudaStream_t s = (cudaStream_t) stream;
-    if (n_in == 2048) launch_top1<2048>(screen, head_q8_0, x_q8_1, n_rows, scratch, out_id, s, out_logit);
-    else launch_top1<3072>(screen, head_q8_0, x_q8_1, n_rows, scratch, out_id, s, out_logit);
+    if (n_in == 2048) launch_top1<2048>(screen, head_q8_0, x_q8_1, n_rows, scratch, out_id, s, out_logit, out_prob);
+    else launch_top1<3072>(screen, head_q8_0, x_q8_1, n_rows, scratch, out_id, s, out_logit, out_prob);
     check("q80_screen_top1");
 }
 

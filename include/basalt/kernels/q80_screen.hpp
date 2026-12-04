@@ -20,9 +20,11 @@ size_t q80_screen_scratch_bytes(int64_t n_rows);
 void q80_screen_pack(const void* head_q8_0, int n_in, int64_t n_rows, void* screen, void* stream);
 
 /// out_id = the head's argmax over x_q8_1 (n_in values as q8_1 blocks): the lowest row on a tie.  out_logit, when given:
-/// the pick's logit.
+/// the pick's logit; out_prob, when given: its softmax probability, the copy's approximate terms with the rescored rows'
+/// exact ones.
 void q80_screen_top1(const void* screen, const void* head_q8_0, const void* x_q8_1, int n_in, int64_t n_rows,
-                     void* scratch, int32_t* out_id, void* stream, float* out_logit = nullptr);
+                     void* scratch, int32_t* out_id, void* stream, float* out_logit = nullptr,
+                     float* out_prob = nullptr);
 
 /// Scratch of a q80_screen_topk call of `ncols` columns.
 size_t q80_screen_topk_scratch_bytes(int64_t n_rows, int ncols);

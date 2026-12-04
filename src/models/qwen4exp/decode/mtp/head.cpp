@@ -2,6 +2,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "common.hpp"
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
+#include "basalt/kernels/q80_screen.hpp"
 
 namespace basalt::core {
 
@@ -36,6 +37,9 @@ uint64_t MtpDrafter::bind_bytes(uint64_t head_row_bytes, int head_type, int64_t 
     uint64_t bytes = head_logits_ ? 0 : (uint64_t) max_t_ * (uint64_t) n_vocab * sizeof(float);
     const bool q4 = head_type == GGML_Q8_0 && q4_mode() > 0;
     if (q4 && q4_mode() == 2) return q4_ ? bytes : bytes + (uint64_t) n_vocab * q4_row_bytes(g_->n_embd);
+    if (q4 && q4_mode() == 3 && basalt::kernels::q80_screen_supported((int) g_->n_embd))
+        return screen_ ? bytes : bytes + basalt::kernels::q80_screen_bytes((int) g_->n_embd, n_vocab) +
+                                     basalt::kernels::q80_screen_scratch_bytes(n_vocab);
     if (dhead_ == nullptr && !rows_mapped_) {
         if (!draft_vocab_.empty() && draft_vocab_.exists()) {
             const long size = (long) draft_vocab_.size();
@@ -120,8 +124,23 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
         vram_ += nb * 18;
         basalt::log::info("basalt mtp", "draft head: Q4_0 over the whole vocabulary (%.1f MiB)", (double) (nb * 18) / 1048576.0);
     }
+    const bool screened = q4 && q4_mode() == 3 && basalt::kernels::q80_screen_supported((int) g_->n_embd);
+    if (screened && screen_ == nullptr) {   // the whole vocabulary through the head's 2-bit screen, no subset
+        const size_t sb = basalt::kernels::q80_screen_bytes((int) g_->n_embd, n_vocab_);
+        const size_t xb = basalt::kernels::q80_screen_scratch_bytes(n_vocab_);
+        if (cudaMalloc(&screen_, sb) != cudaSuccess || cudaMalloc(&screen_scr_, xb) != cudaSuccess) {
+            err = "mtp: the draft head's screen does not fit";
+            return false;
+        }
+        cudaMemset(screen_scr_, 0, xb);
+        basalt::kernels::q80_screen_pack(head->weights(), (int) g_->n_embd, n_vocab_, screen_, nullptr);
+        cudaDeviceSynchronize();
+        vram_ += sb + xb;
+        basalt::log::info("basalt mtp", "draft head: the whole vocabulary through its 2-bit screen (%.1f MiB)",
+                          (double) sb / 1048576.0);
+    }
     // the draft head's token subset, when the model file carries one
-    if (dhead_ == nullptr && !rows_mapped_ && !(q4 && q4_mode() == 2)) {
+    if (dhead_ == nullptr && !rows_mapped_ && !(q4 && q4_mode() == 2) && !screened) {
         std::vector<uint8_t> raw;
         if (read_file(draft_vocab_, raw) && raw.size() >= 4 && raw.size() % 4 == 0) {
             const int64_t n_raw = (int64_t) (raw.size() / 4);
