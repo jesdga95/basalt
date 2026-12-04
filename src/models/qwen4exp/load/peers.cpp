@@ -1,6 +1,8 @@
 // src/models/qwen4exp/load/peers.cpp - see peers.hpp.
 #include "peers.hpp"
 
+#include "basalt/core/card_link.hpp"
+#include "basalt/core/on_device.hpp"
 #include "basalt/log.hpp"
 
 #include <algorithm>
@@ -17,7 +19,14 @@ void TierPeers::set_open(const Open& in) {
 
 bool TierPeers::peer_card(size_t card, int device, std::string& err) {
     while (more_.size() + 2 <= card) more_.push_back(std::make_unique<basalt::core::PeerExperts>());
-    return tier(card).prepare(device, *in_.src, in_.n_layers, in_.n_expert, in_.n_embd, in_.n_ff, err);
+    if (!tier(card).prepare(device, *in_.src, in_.n_layers, in_.n_expert, in_.n_embd, in_.n_ff, err)) return false;
+    if (link_gbps_.size() <= card) link_gbps_.resize(card + 1, 0.0);
+    const basalt::core::OnDevice on(device);
+    std::string bursts;
+    link_gbps_[card] = basalt::core::probe_h2d_gbps(&bursts);
+    basalt::log::info("basalt generate", "peer CUDA%d link %.1f GB/s (best of %s)", device, link_gbps_[card],
+                      bursts.c_str());
+    return true;
 }
 
 uint64_t TierPeers::peer_room(size_t card) const {
@@ -30,6 +39,7 @@ basalt::model::PeerSpec TierPeers::peer_spec() const {
     s.deal = basalt::model::PeerDeal::Experts;
     for (const auto& pr : outside_) s.unit.push_back(basalt::core::PeerExperts::slot_bytes(pr.first));
     s.reserve = in_.reserve;
+    s.link_gbps = link_gbps_;
     if (in_.stages) {
         s.stage_layers = (int) in_.n_layers;
         s.stage_lo = 2;   // the first two layers stay on the main card

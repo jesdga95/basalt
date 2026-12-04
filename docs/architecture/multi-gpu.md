@@ -138,9 +138,10 @@ each `peer_room`, takes `peer_spec`, deals it with `deal_peers` (which refuses a
 
 `Blocks` gives each peer a contiguous block of layers and the same number of experts in every layer of it, sized to its room
 (`core::policy::split_by_bytes`), capped at its share when `gpu-share` is given. `Experts` deals one by one, hottest first, each to
-the open peer with the fewest for its share, a peer closing at the first expert that no longer fits (`deal_experts`). Stages are
-cut by `stage_cuts` over `[stage_lo, stage_layers)` from the bandwidth (or given) shares. `peer_drop_stages()` clears the stages
-when their buffers turn out not to fit.
+the open peer with the fewest for its share, a peer closing at the first expert that no longer fits (`deal_experts`). When the
+model gives every peer's measured host link and `gpu-share` is unset, those shares are the links, and a peer that would then
+hold nothing is still refused. Stages are cut by `stage_cuts` over `[stage_lo, stage_layers)` from the bandwidth (or given)
+shares. `peer_drop_stages()` clears the stages when their buffers turn out not to fit.
 
 ### Split
 

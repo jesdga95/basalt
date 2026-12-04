@@ -56,7 +56,8 @@ frames a second; `--video-max-tokens` sets another budget, up to 262,144. Qwen's
 - **Context:** `--max-context`, default 8,192, up to 1,048,576. `--kv int8` (recommended) or fp16.
 - **Several cards:** a `peer` serve with an expert profile and `kv-resident` below the context loads as a layer split
   when that split holds the cache in VRAM and every card's host link measures at least 20 GB/s
-  ([GPUs](../configuration/gpus.md#modes)). A slower card keeps the peer run. `--drafter dflash2` runs on a split that does happen.
+  ([GPUs](../configuration/gpus.md#modes)). A slower card keeps the peer run, and the experts the main card does not hold
+  follow each peer's measured link unless `gpu-share` is set. `--drafter dflash2` runs on a split that does happen.
 - **Slots:** up to 64 requests run at once with no setting, each slot's cells and recurrent state from the KV pool
   ([running](../running.md#concurrent-requests); `--max-running` caps them).
 
