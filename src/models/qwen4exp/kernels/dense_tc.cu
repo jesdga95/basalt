@@ -507,11 +507,25 @@ __device__ __forceinline__ void dense_tc_tile_block(int blk, int nblk, uint8_t* 
     const int nchunk = n_in / 512, nb32 = n_in / 32;
     const int row_bytes = (n_in / 256) * SB, tb = 16 * row_bytes, ts = 16 * rs;
     const int ntiles = (n_out + 15) / 16;
-    const int mine = blk < ntiles ? (ntiles - 1 - blk) / nblk + 1 : 0;
-    // tile i into slot i & 1 by warp 0; the last tile's rows past n_out are not copied (and never stored)
+    // the whole rounds of tiles (tile blk + i nblk), then the tiles left over split by rows into parts, a part a block,
+    // so the last round does not leave most SMs idle: a row's dots are its own in the mma (the other rows of the tile
+    // only stale bytes never stored), so a part's rows have the bits of the whole tile's. Parts need 16-byte rows.
+    const int full = ntiles >= nblk ? ntiles / nblk : 0, left = ntiles - full * nblk;
+    int split = 1;
+    if (left > 0 && rs == row_bytes && row_bytes % 16 == 0)
+        while (split < 16 && left * split * 2 <= nblk) split *= 2;
+    const int prow = 16 / split, part_tile = full * nblk + blk / split, part_lo = (blk % split) * prow;
+    const bool has_part = left > 0 && blk < left * split && part_tile * 16 + part_lo < n_out;
+    const int mine = full + (has_part ? 1 : 0);
+    // item i: the tile, its first row and its rows (the rows past n_out are not copied, and never stored)
+    auto item = [&](int i, int& tile, int& lo, int& rows) {
+        if (i < full) { tile = blk + i * nblk; lo = 0; rows = min(16, n_out - tile * 16); return; }
+        tile = part_tile; lo = part_lo; rows = min(prow, n_out - tile * 16 - lo);
+    };
+    // item i into slot i & 1 by warp 0, its rows at their places in the tile
     auto issue = [&](int i) {
-        const int tile = blk + i * nblk;
-        const int rows = min(16, n_out - tile * 16);
+        int tile, lo, rows;
+        item(i, tile, lo, rows);
         const uint32_t sb = (uint32_t) __cvta_generic_to_shared(slots + (size_t) (i & 1) * ts);
         const uint32_t bb = (uint32_t) __cvta_generic_to_shared(bar + (i & 1));
         if (rs == row_bytes) {
@@ -519,7 +533,8 @@ __device__ __forceinline__ void dense_tc_tile_block(int blk, int nblk, uint8_t* 
             if (lane == 0) {
                 asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(bb), "r"(bytes) : "memory");
                 asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
-                             ::"r"(sb), "l"(w + (size_t) tile * tb), "r"(bytes), "r"(bb) : "memory");
+                             ::"r"(sb + (uint32_t) (lo * row_bytes)), "l"(w + (size_t) tile * tb + (size_t) lo * row_bytes),
+                             "r"(bytes), "r"(bb) : "memory");
             }
         } else {
             if (lane == 0)
@@ -547,7 +562,9 @@ __device__ __forceinline__ void dense_tc_tile_block(int blk, int nblk, uint8_t* 
     uint32_t t0 = 0, t1 = 0, t2 = 0, t3 = 0;
     if constexpr (TYPE == 23) { t0 = tbl[0]; t1 = tbl[1]; t2 = tbl[2]; t3 = tbl[3]; }
     for (int i = 0; i < mine; ++i) {
-        const int row0 = (blk + i * nblk) * 16;
+        int tile, lo, rows;
+        item(i, tile, lo, rows);
+        const int row0 = tile * 16;
         {
             uint32_t done = 0;
             const uint32_t bb = (uint32_t) __cvta_generic_to_shared(bar + (i & 1)), par = (uint32_t) (i >> 1) & 1u;
@@ -596,7 +613,7 @@ __device__ __forceinline__ void dense_tc_tile_block(int blk, int nblk, uint8_t* 
         }
         if (tid < 16 * kMaxCols) {
             const int row = tid / kMaxCols, col = tid % kMaxCols;
-            if (col < ncols && row0 + row < n_out) {
+            if (col < ncols && row >= lo && row < lo + rows) {
                 const float* rr = red + row * kMaxCols + col;
                 constexpr int WS = 16 * kMaxCols;   // one warp's sums
                 const float v = ((rr[0] + rr[4 * WS]) + (rr[WS] + rr[5 * WS])) +
@@ -626,9 +643,11 @@ __global__ void __launch_bounds__(256) dense_tc_tile_kernel(const uint8_t* __res
 // w % 4 of the chunks w / 4, w / 4 + NW / 4, ...  A row's sums: per half super-block the warp groups in order, then
 // (hb0 + hb1) + (hb2 + hb3).
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-// tile blk; smem: one_smem_bytes<TYPE, NW>(n_in) bytes, 128-byte aligned
+// tile blk / split, its rows (blk % split) 16 / split on (a row's dots are its own in the mma, the tile's other rows
+// stale bytes never stored, so a part's rows have the whole tile's bits); smem: one_smem_bytes<TYPE, NW>(n_in) bytes,
+// 128-byte aligned
 template<int TYPE, int NW>
-__device__ __forceinline__ void dense_tc_one_block(int blk, uint8_t* smem, const uint8_t* __restrict__ w,
+__device__ __forceinline__ void dense_tc_one_block(int blk, int split, uint8_t* smem, const uint8_t* __restrict__ w,
                                                    const uint8_t* __restrict__ x, float* __restrict__ y, int n_in,
                                                    int n_out, int ncols) {
     constexpr int SB = Fmt<TYPE>::SB, CB = 2 * SB, NG = NW / 4;
@@ -639,7 +658,7 @@ __device__ __forceinline__ void dense_tc_one_block(int blk, uint8_t* smem, const
     const int hb = wp & 3, sbi = hb >> 1, n = hb & 1;
     const int nchunk = n_in / 512, nb32 = n_in / 32;
     const int row_bytes = (n_in / 256) * SB, rs = one_row_stride(row_bytes);
-    const int row0 = blk * 16, rows = min(16, n_out - row0);
+    const int row0 = blk / split * 16, lo = blk % split * (16 / split), rows = min(16 / split, n_out - row0 - lo);
     const uint32_t bb = (uint32_t) __cvta_generic_to_shared(bar);
     uint32_t* grid = reinterpret_cast<uint32_t*>(slot + max(NW * 16 * kMaxCols * 4, 16 * rs));   // IQ3_S: the codebook
     if constexpr (TYPE == 21)
@@ -648,11 +667,11 @@ __device__ __forceinline__ void dense_tc_one_block(int blk, uint8_t* smem, const
         asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" ::"r"(bb));
         asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
         // rows past n_out are not copied (and never stored)
-            asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(bb), "r"((uint32_t) (rows * row_bytes))
-                         : "memory");
+            asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(bb),
+                         "r"((uint32_t) (max(rows, 0) * row_bytes)) : "memory");
     }
     __syncthreads();
-    if (tid < rows)   // one bulk copy per row, at a stride that spreads the rows over the banks
+    if (tid >= lo && tid < lo + rows)   // one bulk copy per row, at a stride that spreads the rows over the banks
         asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
                      ::"r"((uint32_t) __cvta_generic_to_shared(slot + tid * rs)),
                      "l"(w + (size_t) (row0 + tid) * row_bytes), "r"((uint32_t) row_bytes), "r"(bb) : "memory");
@@ -711,7 +730,7 @@ __device__ __forceinline__ void dense_tc_one_block(int blk, uint8_t* smem, const
     __syncthreads();
     if (tid < 16 * kMaxCols) {
         const int row = tid / kMaxCols, col = tid % kMaxCols;
-        if (col < ncols && row0 + row < n_out) {
+        if (col < ncols && row >= lo && row < lo + rows) {
             constexpr int WS = 16 * kMaxCols;   // one warp's sums
             const float* rr = red + row * kMaxCols + col;
             float h[4];
@@ -731,10 +750,10 @@ __device__ __forceinline__ void dense_tc_one_block(int blk, uint8_t* smem, const
 template<int TYPE, int NW>
 __global__ void __launch_bounds__(NW * 32) dense_tc_one_kernel(const uint8_t* __restrict__ w,
                                                               const uint8_t* __restrict__ x, float* __restrict__ y,
-                                                              int n_in, int n_out, int ncols) {
+                                                              int n_in, int n_out, int ncols, int split) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     extern __shared__ __align__(128) uint8_t smem[];
-    dense_tc_one_block<TYPE, NW>((int) blockIdx.x, smem, w, x, y, n_in, n_out, ncols);
+    dense_tc_one_block<TYPE, NW>((int) blockIdx.x, split, smem, w, x, y, n_in, n_out, ncols);
 #elif defined(__CUDA_ARCH__)
     __trap();
 #endif
@@ -1101,9 +1120,13 @@ void launch_one(const void* w, const void* x, float* y, int n_in, int n_out, int
         opt_in_check(cudaFuncSetAttribute(dense_tc_one_kernel<TYPE, NW>, cudaFuncAttributeMaxDynamicSharedMemorySize, 99 * 1024), "dense_tc_one");
         attr[dev].store(true, std::memory_order_release);
     }
-    launch_pdl(dense_tc_one_kernel<TYPE, NW>, dim3((unsigned) ((n_out + 15) / 16)), dim3(NW * 32),
+    // the tiles split by rows over up to twice the SMs: fewer bytes a block, so the copies land sooner
+    const int ntiles = (n_out + 15) / 16;
+    int split = 1;
+    while (split < 8 && ntiles * split * 2 <= 2 * sm_count()) split *= 2;
+    launch_pdl(dense_tc_one_kernel<TYPE, NW>, dim3((unsigned) (ntiles * split)), dim3(NW * 32),
                (size_t) one_smem_bytes<TYPE, NW>(n_in), s, (const uint8_t*) w, (const uint8_t*) x, y, n_in, n_out,
-               ncols);
+               ncols, split);
 }
 
 // The layout follows the shape alone (never the column count): where every 16-row tile has a block of its own and fits
