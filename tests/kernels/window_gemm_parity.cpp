@@ -581,7 +581,8 @@ void parity_drafter_rounding(int64_t rows, int64_t K, const char* name) {
         wg::gemm(c, act, TT, ws, nullptr);
         const auto y = down(d_y, (size_t) TT * rows);
         double vs_bf16 = 0, vs_own = 0, rms_e = 0, rms_y = 0, bf_gpu = 0, vs_bf_gpu = 0;
-        int nonfinite = 0;
+        int nonfinite = 0;   // every returned value, not only the sampled ones
+        for (size_t i = 0; i < y.size(); ++i) nonfinite += !std::isfinite(y[i]) + !std::isfinite(yb[i]);
         for (int t = 0; t < TT; t += 5)
             for (int64_t r = 0; r < rows; r += 11) {
                 double sb = 0, so = 0, sa = 0;
@@ -594,7 +595,6 @@ void parity_drafter_rounding(int64_t rows, int64_t K, const char* name) {
                 }
                 const double yv = y[(size_t) t * rows + r];
                 const double ybv = yb[(size_t) t * rows + r];
-                nonfinite += !std::isfinite(yv) + !std::isfinite(ybv);
                 bf_gpu = std::max(bf_gpu, std::fabs(ybv - sb) / std::max(sa, 1e-30));
                 vs_bf_gpu = std::max(vs_bf_gpu, std::fabs(yv - ybv) / std::max(sa, 1e-30));
                 vs_bf16 = std::max(vs_bf16, std::fabs(yv - sb) / std::max(sa, 1e-30));
@@ -682,7 +682,8 @@ void parity_drafter_ffn(int64_t N, int64_t ff) {
     const auto y = run(B);
     const auto hx = bf16_rows(act, (size_t) B * N);
     double worst = 0;
-    int nonfinite = 0;
+    int nonfinite = 0;   // every returned value, not only the sampled ones
+    for (float v : y) nonfinite += !std::isfinite(v);
     std::vector<double> hb((size_t) ff);
     for (int t = 0; t < B; t += 3) {
         for (int64_t j = 0; j < ff; ++j) {
@@ -703,7 +704,6 @@ void parity_drafter_ffn(int64_t N, int64_t ff) {
                 a += std::fabs(w * hb[(size_t) j]);
             }
             const double yv = y[(size_t) t * N + r];
-            nonfinite += !std::isfinite(yv);
             worst = std::max(worst, std::fabs(yv - s) / std::max(a, 1e-30));
         }
     }
