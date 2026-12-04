@@ -2292,14 +2292,16 @@ endif()
 # activation quantizer; mmq_host.cu holds its few host symbols
 set(_mmq_types q2_0 iq1_s iq1_m iq2_xxs iq2_xs iq2_s iq3_xxs iq3_s iq4_nl iq4_xs mxfp4 q8_0 q5_0 q5_1 q2_k q3_k q4_k q5_k q6_k nvfp4)
 # the Q2_0 pack's prompt experts on the engine's own int8 kernels (moe_fused.cu)
-add_library(mmq STATIC src/prefill/moe_mmq.cu
+set(_mmq_fast_srcs src/prefill/moe_mmq.cu
             src/prefill/mmq/mmq_host.cu src/prefill/mmq/quantize.cu)
 # q8_0: the drafter's matrices
 foreach(_t IN LISTS _mmq_types)
-  target_sources(mmq PRIVATE src/prefill/mmq/instances/mmq_${_t}.cu)
+  list(APPEND _mmq_fast_srcs src/prefill/mmq/instances/mmq_${_t}.cu)
 endforeach()
+add_library(mmq STATIC ${_mmq_fast_srcs} src/prefill/mmq/quantize_swiglu.cu)
 target_include_directories(mmq PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_compile_options(mmq PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--extended-lambda -use_fast_math>)
+target_compile_options(mmq PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--extended-lambda>)
+set_source_files_properties(${_mmq_fast_srcs} PROPERTIES COMPILE_OPTIONS "--use_fast_math")
 # MSVC's COFF object holds 65536 sections; the instantiated MMQ formats exceed that in one TU without /bigobj.
 if(MSVC)
   target_compile_options(mmq PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/bigobj>)

@@ -958,6 +958,15 @@ const uint8_t* ExpertTier::host_blob(int layer, int e) const {
     return nullptr;
 }
 
+bool ExpertTier::all_on_main() const {
+    if (n_layers_ <= 0 || n_expert_ <= 0 || !pending_.empty() || !queue_.empty()) return false;
+    const size_t total = (size_t) n_layers_ * (size_t) n_expert_;
+    if (slots() < (int64_t) total || res_.size() < total) return false;
+    for (size_t i = 0; i < total; ++i)
+        if (res_[i] < 0) return false;
+    return true;
+}
+
 void ExpertTier::start_cpu(int layer, const float* x, const Lookup& lk, float* rows, bool reading) {
     const kernels::cpu::NativeFmt& f = fmt_[(size_t) layer];
     int n = 0;

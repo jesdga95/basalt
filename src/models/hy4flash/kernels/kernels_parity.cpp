@@ -1628,6 +1628,71 @@ void test_prompt_vs_decode_nvfp4() {
     const bool caught = max_abs / std::max(max_ref, 1e-30) > 3e-2;
     std::printf("%-30s max rel %.3e without the tails  %s\n", label, max_abs / std::max(max_ref, 1e-30), caught ? "ok (caught)" : "FAIL (not caught)");
     failures += !caught;
+    // Zero-copy w_ptrs + single-pass xlat quantize + gather_q8 + fused swiglu_clamped_quantize vs baseline chain.
+    void* xq_all = nullptr;
+    cudaMalloc(&xq_all, mmq::q8_bytes(R, L));
+    std::vector<const void*> h_gu_ptrs(NE), h_dn_ptrs(NE);
+    for (int e = 0; e < NE; ++e) {
+        h_gu_ptrs[(size_t) e] = dw + (size_t) e * stride;
+        h_dn_ptrs[(size_t) e] = dw + (size_t) e * stride + lay.down_off;
+    }
+    const void** d_gu_ptrs = dev(h_gu_ptrs);
+    const void** d_dn_ptrs = dev(h_dn_ptrs);
+    mmq::quantize(dx, nullptr, xq_all, kNvfp4, L, L, R, st);
+    mmq::gather_q8(xq_all, R, dt, xq1, R, L, st);
+    mmq::Product p_zc = p;
+    p_zc.w = nullptr;
+    p_zc.w_ptrs = d_gu_ptrs;
+    ctx.run(p_zc, st);
+    mmq::ClampedTails ct;
+    ct.ptrs = (const uint8_t* const*) d_gu_ptrs;
+    ct.tail_off = lay.bytes - 16;
+    ct.bounds = db;
+    ct.n = NE;
+    mmq::swiglu_clamped_quantize(gu, nullptr, xq2, kNvfp4, R, F, limit, st, &ct, /*exact_exp=*/true);
+    mmq::Product d_zc = p;
+    d_zc.w = nullptr;
+    d_zc.w_ptrs = d_dn_ptrs;
+    d_zc.w_rows = L;
+    d_zc.w_cols = F;
+    d_zc.xq = xq2;
+    d_zc.dst = out;
+    d_zc.ld_dst = L;
+    ctx.run(d_zc, st);
+    cudaStreamSynchronize(st);
+    const std::vector<float> got_zc = host(out, (size_t) R * L);
+    const bool zc_bitwise = std::memcmp(got_zc.data(), got.data(), got.size() * sizeof(float)) == 0;
+    const std::vector<double> got_ref(got.begin(), got.end());
+    report("prompt zero-copy+fused vs ref", got_zc, ref, 3e-2);
+    std::printf("%-30s %s\n", "prompt zero-copy vs baseline", zc_bitwise ? "bitwise identical  ok" : "DIFFERS  FAIL");
+    failures += !zc_bitwise;
+    // Unclamped separate gate/up exact_exp fused SwiGLU-MMQ quantize vs 2-step swiglu_scaled + mmq::quantize (Q8_0/DS4).
+    {
+        const int kQ8_0 = 8;
+        const std::vector<float> gs = randn((size_t) R * F, 3.f), us = randn((size_t) R * F, 3.f);
+        float *dg = dev(gs), *du = dev(us), *dh = nullptr;
+        void *xq_ref = nullptr, *xq_f = nullptr;
+        const size_t qb = mmq::q8_bytes(R, F), qused = qb - mmq::q8_bytes(0, F);
+        cudaMalloc(&dh, (size_t) R * F * sizeof(float));
+        cudaMalloc(&xq_ref, qb);
+        cudaMalloc(&xq_f, qb);
+        bk::swiglu_scaled(dg, du, nullptr, nullptr, dh, R, F, F, st);
+        mmq::quantize(dh, nullptr, xq_ref, kQ8_0, F, F, R, st);
+        mmq::swiglu_clamped_quantize(dg, du, xq_f, kQ8_0, R, F, 0.0f, st, nullptr, /*exact_exp=*/true);
+        cudaStreamSynchronize(st);
+        const std::vector<uint8_t> hr = host((const uint8_t*) xq_ref, qused), hf = host((const uint8_t*) xq_f, qused);
+        const bool sep_bitwise = std::memcmp(hr.data(), hf.data(), qused) == 0;
+        std::printf("%-30s %s\n", "prompt shared fused vs 2-step", sep_bitwise ? "bitwise identical  ok" : "DIFFERS  FAIL");
+        failures += !sep_bitwise;
+        cudaFree(dg);
+        cudaFree(du);
+        cudaFree(dh);
+        cudaFree(xq_ref);
+        cudaFree(xq_f);
+    }
+    cudaFree(xq_all);
+    cudaFree(d_gu_ptrs);
+    cudaFree(d_dn_ptrs);
 }
 
 }  // namespace
