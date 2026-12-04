@@ -6,7 +6,8 @@
 // head: the CTA walks the union of their selected 4-cell blocks once, each block carrying a byte of membership per
 // cell (a bit per query), so K and V are staged once for the eight queries and every MMA column is a query head
 // (QK = K * Q^T, PV = V^T * P). The union is built in ascending block order with a bitmap (deterministic) in place of
-// NInfer's hash table. A tile whose union passes ULIMIT blocks takes NInfer's split-D kernel instead, per query.
+// NInfer's hash table. A tile whose union passes the cap (ULIMIT blocks, or less) takes NInfer's split-D kernel instead,
+// per query.
 #include "basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/log.hpp"
@@ -27,8 +28,8 @@ constexpr int UQ = 8;                 // queries per tile
 constexpr int UHEADS = 8;             // query heads per KV head (the MMA's N)
 constexpr int UWIN = 32768;           // blocks per bitmap window
 constexpr int UWORDS = UWIN / 32;
-constexpr int ULIMIT = 1280;          // a wider union walks mostly masked keys: the tile takes the split-D kernel
-constexpr int UCAP = ULIMIT;           // blocks a tile's union holds
+constexpr int ULIMIT = 1280;          // the default cap: a wider union walks mostly masked keys (split-D instead)
+constexpr int UCAP = ULIMIT;          // blocks a tile's union holds: the largest cap
 constexpr int UFALLBACK = -1;         // UnionTile::count of a tile left to the split-D kernel
 
 struct UnionBlock {
@@ -122,7 +123,7 @@ __device__ __forceinline__ unsigned pack_h2(float lo, float hi) {
 
 // ---- the union of a tile's selections: ascending blocks, a byte of membership per cell ----
 __global__ void __launch_bounds__(256) union_kernel(const int32_t* __restrict__ ids, const int32_t* __restrict__ steps,
-                                                    int n_q, int cap, UnionTile* __restrict__ tiles) {
+                                                    int n_q, int cap, int limit, UnionTile* __restrict__ tiles) {
     __shared__ unsigned bits[UWORDS];
     __shared__ int pre[UWORDS];
     __shared__ int wsum[8], wmax[8];
@@ -169,7 +170,7 @@ __global__ void __launch_bounds__(256) union_kernel(const int32_t* __restrict__ 
             wb += i < w ? wsum[i] : 0;
             total += wsum[i];
         }
-        if (base + total > ULIMIT) {   // uniform across the block
+        if (base + total > limit) {   // uniform across the block
             if (t == 0) {
                 tile.count = UFALLBACK;
                 tile.live = 0u;
@@ -509,7 +510,7 @@ __global__ void __launch_bounds__(256, 1)
     }
 }
 
-// ---- split-D: a tile whose union passed ULIMIT, one CTA per (query, KV head) over the query's own cells ----
+// ---- split-D: a tile whose union passed the cap, one CTA per (query, KV head) over the query's own cells ----
 // Adapted from NInfer's sparse_gqa/rtx5090/split_d.cuh (sparse_gqa_split_d_kernel, the block union's fallback): eight
 // warps as four sequence warps (16 keys of a 64-key stage each) times two D warps (a half of the head dimension each).
 // The D warps of a sequence warp add their partial logits through shared memory, then each accumulates its half of the
@@ -870,10 +871,16 @@ bool qsa_prompt_attn_union(const float* q, const QsaAttnPools& pools, const int3
     RowQ rq{q_codes, q_scales, reinterpret_cast<int*>(tiles + groups), nullptr};
     rq.pamax = reinterpret_cast<float*>(rq.count + n_q);
     if (q_codes) cudaMemsetAsync(rq.count, 0, (size_t) n_q * sizeof(int), st);
-    union_kernel<<<groups, 256, 0, st>>>(ids, steps, (int) n_q, (int) cap, tiles);
+    // the cap: BASALT_QSA_UNION_CAP (blocks, 1 .. ULIMIT) for a sweep, else ULIMIT; the output is deterministic for a cap
+    static const int limit = [] {
+        const char* e = std::getenv("BASALT_QSA_UNION_CAP");
+        const int v = e ? std::atoi(e) : ULIMIT;
+        return v < 1 ? 1 : v > ULIMIT ? ULIMIT : v;
+    }();
+    union_kernel<<<groups, 256, 0, st>>>(ids, steps, (int) n_q, (int) cap, limit, tiles);
     const bool gate = q_full != nullptr;
     bool ok;
-    // the tiles within ULIMIT walk their union; the wider ones take split-D, per query
+    // the tiles within the cap walk their union; the wider ones take split-D, per query
     if (q8) ok = gate ? launch_attn<true, true>(q, pools, tiles, groups, n_q, s, attn, q_full, out16, rq, st) &&
                             launch_split_d<true, true>(q, pools, ids, steps, cap, tiles, n_q, s, attn, q_full, out16, rq, st)
                       : launch_attn<true, false>(q, pools, tiles, groups, n_q, s, attn, q_full, out16, rq, st) &&
