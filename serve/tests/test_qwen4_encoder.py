@@ -3,6 +3,7 @@ file is the reference's byte for byte and, with each control token one id, token
 so a control tag in it is text); the reply is parsed as the reference parser reads it. Text only: no engine, no pack.
 Regenerate the golden file with tools/qwen4_golden.py."""
 import json
+import threading
 import unittest
 from pathlib import Path
 
@@ -89,6 +90,27 @@ class ControlsTest(unittest.TestCase):
         d = Qwen4()
         self.assertEqual([d.effort_level(x) for x in ("low", "medium", "high", "xhigh", "max")],
                          ["low", "high", "high", "xhigh", "xhigh"])
+
+
+class GrammarTest(unittest.TestCase):
+    TOOLS = {"kind": "tools", "tools": [{"type": "function", "function": {"name": "f", "parameters": {}}}],
+             "tool_choice": "auto"}
+
+    def sent(self, thinking, grammar):
+        svc = service()
+        list(svc.run(svc.tok.encode("x"), thinking, None, 4, {"_grammar": grammar} if grammar else None, threading.Event()))
+        return (svc.engine.requests[-1][1] or {}).get("_grammar")
+
+    def test_thinking_off_tells_the_grammar(self):
+        """With thinking off the guard holds a tool or JSON grammar from the reply's first token and never lets a new
+        <think> open; with thinking on it reads the prompt's open block."""
+        for grammar in (self.TOOLS, {"kind": "json_schema", "schema": {"type": "object"}}):
+            with self.subTest(grammar["kind"]):
+                self.assertEqual(self.sent(False, grammar), dict(grammar, think=False))
+                self.assertEqual(self.sent(True, grammar), grammar)
+
+    def test_a_request_without_a_grammar_gets_none(self):
+        self.assertIsNone(self.sent(False, None))
 
 
 class SelectionTest(unittest.TestCase):

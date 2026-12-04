@@ -1575,10 +1575,12 @@ class Service:
         (serve/api/logprobs.py)."""
         if live is not None:
             live.thinking = bool(thinking)
-        if not thinking and self.dialect.thinks_in_blocks and self.grammar_engine:
-            # the grammar guard lets a reply of blocks think only when the request does: a request without a grammar
-            # gets the one that only forbids thinking
-            spec = (sampling or {}).get(GRAMMAR_KEY)
+        spec = (sampling or {}).get(GRAMMAR_KEY)
+        if not thinking and self.grammar_engine and (self.dialect.thinks_in_blocks or (
+                self.dialect.grammar_bans_thinking and isinstance(spec, dict))):
+            # the grammar guard lets a reply think only when the request does: it holds the reply from its first token
+            # and never opens a thinking block. A reply of blocks without a grammar gets the one that only forbids
+            # thinking
             sampling = {**(sampling or {}), GRAMMAR_KEY: dict(
                 spec if isinstance(spec, dict) else {"kind": "text", "calls": bool(tools)}, think=False)}
         budget = self.reasoning_budget(sampling) if thinking else None

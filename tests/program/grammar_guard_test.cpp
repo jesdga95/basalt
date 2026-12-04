@@ -296,6 +296,38 @@ int run_grammar_guard_test() {
         const int32_t mid[] = {5, 7, 10, 6};
         CHECK(k.scan(mid, 4, 0) == 3);
     }
+    {   // "think": false in a reply of think tags: the grammar holds the reply from its first token and <think> never opens
+        const std::string tools_off = R"({"kind":"tools","tools":[{"type":"function","function":{"name":"f",)"
+            R"("parameters":{"type":"object","properties":{"flag":{"type":"boolean"}},"required":["flag"]}}}],)"
+            R"("tool_choice":"auto","think":false})";
+        Guard g(pv);
+        CHECK(g.begin(tools_off, nullptr, 0, err) && g.on());
+        const int32_t text_then_think[] = {12, 9, 6};
+        CHECK(g.scan(text_then_think, 3, 0) == 2);
+        std::vector<float> user(pv.vocab->size(), 0.0f);
+        Draws d{{12}, {}, {}};
+        int32_t tok = -1;
+        CHECK(g.redraw(user, d.draw(), d.read(), tok) == Redraw::drawn && tok == 12);
+        CHECK(std::isinf(d.masks[0][6]) && !std::isinf(d.masks[0][12]));
+        Guard on(pv);   // thinking on: the tag is the model's to write
+        CHECK(on.begin(kTools, nullptr, 0, err));
+        CHECK(on.scan(text_then_think, 3, 0) == -1);
+        Guard j(pv);    // a JSON answer: a prompt that ends inside a thinking block does not hold it back
+        const int64_t open_prompt[] = {9, 6, 10};
+        CHECK(j.begin(R"({"kind":"json_object","think":false})", open_prompt, 3, err));
+        const int32_t free_text[] = {12};
+        CHECK(j.scan(free_text, 1, 0) == 0);
+        Guard t(pv);    // no grammar: only the tag is refused
+        CHECK(t.begin(R"({"kind":"text","calls":true,"think":false})", nullptr, 0, err) && t.on());
+        CHECK(t.scan(text_then_think, 3, 0) == 2);
+        // the tag as a control token (a vocabulary whose think tags are not text)
+        PackVocab cv;
+        CHECK(vocab_from_pack(kVocab, "[1, 1, 1, 1, 1, 1, 3, 3, 3, 1, 1, 4, 1]", 14, {8}, cv, err));
+        CHECK(cv.think_open == 6 && cv.vocab->bytes(6).empty());
+        Guard c(cv);
+        CHECK(c.begin(tools_off, nullptr, 0, err));
+        CHECK(c.scan(text_then_think, 3, 0) == 2);
+    }
     {   // tool_choice none: no grammar, the guard stays off
         Guard g(pv);
         CHECK(g.begin(R"({"kind":"tools","tools":[{"name":"f","parameters":{}}],"tool_choice":"none"})", nullptr, 0, err));

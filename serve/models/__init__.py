@@ -34,6 +34,7 @@ class Dialect:
     strict_literals = False                 # message text never keeps a control tag (an encoder that reads it all as data)
     effort_turn = ""                        # a trailing turn that states the reasoning effort ("{}" for its text)
     thinks_in_blocks = False                # its thinking is a block of its reply: the grammar is told when it is off
+    grammar_bans_thinking = False           # thinking off: a request's grammar is told, so its think tag never opens
     minimal_effort = False                  # the template has a `minimal` level (else minimal is thinking off)
     none_effort = False                     # the template has a `none` level that still opens a short thinking block
     # what the model's template does with a conversation, as llama.cpp's /props `chat_template_caps` names it
