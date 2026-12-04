@@ -44,7 +44,7 @@
 namespace basalt::models::deepseek41 {
 namespace {
 constexpr int kLendTierTokens = 4096;   // a prompt this long reads without the VRAM tier, in larger chunks
-constexpr int kStepTailTokens = 16;     // a tail shorter than this reads one decode step at a time when no workspaces fit
+constexpr int kStepTailTokens = 48;     // a short prompt/tail below this runs decode windows beside the tier instead of lending it
 
 #define DS_CUDA(call)                                                                                   \
     do {                                                                                                \
@@ -498,6 +498,16 @@ public:
             // a read closed between chunks for the windows opens again as it was planned
             const int plan_tokens = reopen_plan_ > 0 ? reopen_plan_ : std::max(r.total_tokens, r.n_tokens);
             reopen_plan_ = 0;
+            // a final short tail (< kStepTailTokens) after a yield boundary runs decode windows on the whole tier
+            // instead of lending the tier and reopening a wide prompt workspace just for a handful of tokens
+            if (!prefill_ && !r.more && r.n_tokens < kStepTailTokens && plan_tokens >= kLendTierTokens) {
+                if (!ensure_positions(r.pos + r.n_tokens, err)) return prompt_failed(err);
+                if (!step_prompt_tokens(r.tokens, r.n_tokens, r.pos, r.progress, r.stop, err)) {
+                    in_prompt_ = false;
+                    return {model::Status::Error, err};
+                }
+                return {};
+            }
             {
                 if (plan_tokens > prefillp::kShortPrompt) release_short_prompt();
                 open_prompt_path(plan_tokens);
@@ -505,11 +515,17 @@ public:
                 // the caches take their memory before the prompt workspaces do
                 if (!ensure_positions(r.pos + r.n_tokens, err)) return positions_failed(err);
                 if (!prefill_ && !make_prefill_fit(plan_tokens, err)) {
-                    // a long context's caches left no room: a short tail (< 16 tokens) takes the decode path, a longer read the tier's memory
+                    // a long context's caches left no room: a short prompt/tail (< kStepTailTokens) runs decode windows
+                    // beside the hot VRAM tier without lending it; a longer read borrows the tier's memory
                     if (r.n_tokens < kStepTailTokens) {
-                        close_prompt_path();
-                        for (int i = 0; i < r.n_tokens; ++i)
-                            if (!step(r.tokens + i, 1, r.pos + i, false, nullptr, nullptr, err)) return {model::Status::Error, err};
+                        if (short_prompt_) {
+                            short_prompt_ = false;
+                            if (!r.more) in_prompt_ = false;
+                        } else {
+                            close_prompt_path(/*reset_prompt=*/!r.more);
+                        }
+                        if (!step_prompt_tokens(r.tokens, r.n_tokens, r.pos, r.progress, r.stop, err))
+                            return {model::Status::Error, err};
                         return {};
                     }
                     err.clear();
@@ -517,6 +533,7 @@ public:
                     lend_tiers();
                     if (!make_prefill_fit(plan_tokens, err)) return prompt_no_room(err);
                 }
+                if (split_) prefill_->open_split_shares(plan_tokens);
                 prefill_->progress = r.progress;
                 prefill_->live = r.live;
                 prefill_->stop = r.stop;
@@ -536,9 +553,9 @@ public:
         }
         // a short tail of a read in chunks takes the decode path on the whole tier, as after a read that closed for the windows
         if (prefill_ && !short_prompt_) close_prompt_path(/*reset_prompt=*/false);
-        for (int i = 0; i < r.n_tokens; ++i) {
+        {
             std::string err;
-            if (!step(r.tokens + i, 1, r.pos + i, false, nullptr, nullptr, err)) {
+            if (!step_prompt_tokens(r.tokens, r.n_tokens, r.pos, r.progress, r.stop, err)) {
                 in_prompt_ = false;
                 return {model::Status::Error, err};
             }
@@ -911,6 +928,7 @@ public:
             lend_tiers();
             if (!make_prefill_fit(n_rows, err)) return prompt_no_room(err);
         }
+        if (split_) prefill_->open_split_shares(n_rows);
         tap_features();
         if (!prefill_->run_embeddings(rows, n_rows, pos, hist_, err)) return prompt_failed(err);
         kv_valid_ = (int64_t) hist_.size();
@@ -1298,7 +1316,10 @@ private:
         std::string e;
         core::ExpertTier* t = ops_->expert_tier(e);
         if (!t) return;
-        if (short_prompt_) return;
+        if (short_prompt_) {
+            if (prefill_) prefill_->close_split_shares();
+            return;
+        }
         for (int c = 0; c < nc_; ++c) cudaStreamSynchronize(stream_on(c));
         prefill_.reset();
         for (int c = 0; c < nc_; ++c) {
@@ -1702,6 +1723,23 @@ private:
     }
     bool run_tail(int il, int64_t pos, int T = 1) {
         return run_graph(tail_g_[(size_t) graph_row(T) * g_.n_layers + il], [&]() { return enqueue_tail(il, pos, stream_, T); });
+    }
+
+    // Feeds a short prompt or tail through decode windows without lending the VRAM expert tier.
+    // Uses kMaxWindow-sized windows when CUDA graphs are available; falls back to 1 token when dumping or without graphs.
+    bool step_prompt_tokens(const int32_t* tokens, int n, int64_t pos, const std::function<void(int)>& progress,
+                            const std::function<bool()>& stop, std::string& err) {
+        const bool can_win = dump_dir_.empty() && op_[0] && op_[0]->graph_capable() &&
+                             (!split_ || (op_[(size_t) head_] && op_[(size_t) head_]->graph_capable()));
+        const int wmax = can_win ? kMaxWindow : 1;
+        for (int i = 0; i < n;) {
+            const int w = std::min(wmax, n - i);
+            if (!step(tokens + i, w, pos + i, false, nullptr, nullptr, err)) return false;
+            i += w;
+            if (progress) progress(i);
+            if (stop && stop()) break;
+        }
+        return true;
     }
 
     bool step(const int32_t* tokens, int T, int64_t pos, bool want_out, int32_t* next, float* logits_out, std::string& err) {
