@@ -16,11 +16,12 @@ using basalt::model::Status;
 basalt::core::SessionState& QfnEngine::slot_state(int b) { return bslot_ss.empty() ? ss : *bslot_ss[0][(size_t) b]; }
 
 // a view of the solo session carrying slot b's state: what the prompt path works on for a prompt read into that slot
-void QfnEngine::make_view(basalt::core::SessionState& v, int b) {
-    const basalt::core::SessionState& t = slot_state(b);
-    v = ss;
+void QfnEngine::make_view(basalt::core::SessionState& v, int b, size_t stage) {
+    const basalt::core::SessionState& t = bslot_ss.empty() ? ss : *bslot_ss[stage][(size_t) b];
+    v = stage == 0 ? ss : stages[stage - 1]->ss;
     v.gdn_state = t.gdn_state;
     v.qsa_states = t.qsa_states;
+    if (stage > 0) return;   // the PLE block runs on the stage that holds layer 1
     v.ple_hist = t.ple_hist;
     v.ple.hist = t.ple_hist;
     v.ple_prev[0] = t.ple_prev[0];
@@ -297,6 +298,11 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
     if (own_table) vis_select(b);
     make_view(view, b);
     sp.set_session(view);   // (it waits for the last read's warm-up of the PLE rows: the tokens below may go)
+    // a layer split's later stages read into the slot's own state on their cards too, not their solo session
+    for (size_t k = 0; k < stages.size(); ++k) {
+        make_view(sviews[k][(size_t) b], b, k + 1);
+        stages[k]->sp.set_session(sviews[k][(size_t) b]);
+    }
     read_ids_.resize((size_t) last + 1);
     for (size_t i = 0; i < read_ids_.size(); ++i) read_ids_[i] = ids32[i];
     const int64_t* ids = read_ids_.data();
@@ -387,6 +393,7 @@ bool QfnEngine::read_finish(int b, std::string& e) {
     QfnRead rd(*this, nullptr, nullptr, 0);
     const bool ok = rd.finish(e);
     sp.set_session(ss);
+    for (auto& st : stages) st->sp.set_session(st->ss);
     if (mtp_on) mtp.set_ple_session(&ss);
     return ok;
 }
