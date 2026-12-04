@@ -4,6 +4,7 @@
 // Engram step taken over T tokens at once. Attention and the experts go through the LayerOps batch entries, which
 // keep the causal order inside the chunk. With gpu-mode split the layers divide over two cards: a layer and its
 // buffers stand on the card that runs it, and the chunk crosses the cut through staging the hand-off orders around.
+#include "basalt/core/device.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/log.hpp"
@@ -15,12 +16,13 @@
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/deepseek41/attn_index.hpp"
 #include "basalt/models/deepseek41/kernels.hpp"
+#include "basalt/prefill/moe_mmq.hpp"
+#include "basalt/prefill/peer_share.hpp"
 #include "models/deepseek41/layer_ops.hpp"
 #include "models/deepseek41/model.hpp"
 #include "models/deepseek41/ops.hpp"
 #include "models/deepseek41/prefill_ffn.hpp"
 #include "basalt/core/expert_tier.hpp"
-#include "basalt/core/on_device.hpp"
 
 #include <cuda_runtime.h>
 
@@ -44,6 +46,9 @@ double ms_since(std::chrono::steady_clock::time_point a, std::chrono::steady_clo
     return std::chrono::duration<double, std::milli>(b - a).count();
 }
 
+constexpr int kMinSplitShareTokens = 128;
+constexpr uint64_t kSplitShareHeadroom = 128ull << 20;
+
 class PrefillImpl final : public Prefill {
 public:
     PrefillImpl(DsModel& m, LayerOps* const ops[2], void* const stream[2], int cap)
@@ -58,6 +63,7 @@ public:
     }
     ~PrefillImpl() override {
         sync_streams();
+        close_split_shares();
         finish_reads(ahead_);
         for (int il = 0; il < g_.n_layers && (size_t) il * 3 + 2 < ev_.size(); ++il) {
             core::OnDevice here(dev_[(size_t) m_.card_of(il)]);
@@ -219,6 +225,82 @@ public:
     void cancel_ahead() override {
         finish_reads(ahead_);
         ahead_ = EngramReads{};
+    }
+
+    void open_split_shares(int total_tokens) override {
+        if (nc_ < 2 || dev_[0] == dev_[1] || total_tokens < kMinSplitShareTokens) return;
+        if (split_share_[0] || split_share_[1]) return;
+        const size_t slot = m_.prompt_host().slot;
+        if (slot == 0) return;
+        const double macs = 3.0 * (double) g_.n_embd * (double) g_.n_ff_exp;
+        const core::DeviceRates r[2] = {core::device_rates(dev_[0]), core::device_rates(dev_[1])};
+        prefill::ShareRates rates[2]{};
+        for (int c = 0; c < 2; ++c) {
+            const core::DeviceRates &rm = r[c], &rp = r[1 - c];
+            rates[c].link0 = rm.link_bytes;
+            rates[c].link1 = rp.link_bytes;
+            rates[c].rows0 = rm.sm_hz * prefill::kMmqMacsPerSmCycle / macs;
+            rates[c].rows1 = rp.sm_hz * prefill::kMmqMacsPerSmCycle / macs;
+            rates[c].sm_hz0 = rm.sm_hz;
+        }
+        const int64_t pairs = (int64_t) std::min(cap_, total_tokens) * (int64_t) g_.n_used;
+        uint64_t ahead_need[2] = {0, 0};
+        uint64_t floor_c[2] = {0, 0};
+        for (int c = 0; c < 2; ++c) {
+            if (pairs >= prefillp::kAheadPairs) ahead_need[c] = prefillp::ahead_bytes(m_.prompt_dims());
+            std::string te;
+            if (const core::ExpertTier* t = op_[c] ? op_[c]->expert_tier(te) : nullptr) floor_c[c] = t->free_floor();
+        }
+        const auto make_dims = [&](int lrows, int bufs) {
+            prefill::PeerShare::Dims d;
+            d.n_embd = g_.n_embd;
+            d.n_ff = g_.n_ff_exp;
+            d.launch_experts = 6;
+            d.launch_rows = lrows;
+            d.stage_bufs = bufs;
+            d.bufs = bufs;
+            d.group_bytes = slot * (size_t) d.launch_experts;
+            d.act_bytes = basalt::prefill::mmq::q8_bytes(cap_, g_.n_embd);
+            d.max_tokens = cap_;
+            d.max_rows = (int64_t) cap_ * g_.n_used;
+            d.n_expert = g_.n_expert;
+            return d;
+        };
+        const auto try_open = [&](int c, int lrows, int bufs) -> bool {
+            const int p = 1 - c;
+            const prefill::PeerShare::Dims d = make_dims(lrows, bufs);
+            const uint64_t need_peer =
+                prefill::PeerShare::peer_bytes(d) + ahead_need[p] + std::max(kSplitShareHeadroom, floor_c[p]);
+            const uint64_t need_main = basalt::prefill::mmq::q8_bytes(2048, g_.n_embd) + ahead_need[c] +
+                                       std::max(kSplitShareHeadroom, floor_c[c]);
+            uint64_t free_p = 0, free_m = 0, tot = 0;
+            std::string why;
+            if (!core::device_memory(dev_[p], free_p, tot, why) || free_p < need_peer) return false;
+            if (!core::device_memory(dev_[c], free_m, tot, why) || free_m < need_main) return false;
+            auto sh = std::make_unique<prefill::PeerShare>();
+            std::string ignore;
+            if (!sh->open(dev_[c], dev_[p], d, ignore)) return false;
+            split_share_[c] = std::move(sh);
+            if (cd_[c].ffn) cd_[c].ffn->set_split_share(split_share_[c].get(), rates[c]);
+            return true;
+        };
+        for (int c = 0; c < 2; ++c) {
+            std::string te;
+            if (const core::ExpertTier* t = op_[c] ? op_[c]->expert_tier(te) : nullptr; t && t->peer_share()) continue;
+            if (!try_open(c, 2048, 3)) (void) try_open(c, 1024, 2);
+        }
+        if (split_share_[0] || split_share_[1])
+            basalt::log::info("basalt deepseek41", "split prompt PeerShare: card 0->1 %s, card 1->0 %s (up to %d tokens)",
+                              split_share_[0] ? "active" : "off", split_share_[1] ? "active" : "off", cap_);
+    }
+
+    void close_split_shares() override {
+        if (!split_share_[0] && !split_share_[1]) return;
+        sync_streams();
+        for (int c = 0; c < nc_; ++c)
+            if (cd_[c].ffn) cd_[c].ffn->set_split_share(nullptr, {});
+        split_share_[0].reset();
+        split_share_[1].reset();
     }
 
     bool left_rows() const override { return left_rows_; }
@@ -787,6 +869,7 @@ private:
     cudaStream_t st_[2] = {nullptr, nullptr};
     int dev_[2] = {0, 0};
     Card cd_[2];
+    std::unique_ptr<prefill::PeerShare> split_share_[2];   // [0]: card 0->1, [1]: card 1->0 temporary prompt helpers
     std::vector<cudaEvent_t> ev_;
     cudaEvent_t ev_link_ = nullptr;   // card 0's part, queued to the hand-off (recorded on card 0)
     cudaEvent_t ev_in_ = nullptr;     // card 1's part: its span's start (recorded and timed on card 1)
