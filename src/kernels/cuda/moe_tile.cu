@@ -41,10 +41,16 @@ __global__ void rows_kernel(const float* __restrict__ x, int words, uint32_t* __
     xh[i] = *reinterpret_cast<const uint32_t*>(&h);
 }
 
-// Gate/up: 64 gate and 64 up rows an item over three stages; down: 64 rows over two (its K is two stages). Tiles of 16
-// entries for gate/up (a wide window reads an expert's rows once), 8 for the down.
+// Gate/up: below kWideGateUp pairs 32 gate and 32 up rows an item by 8 entries over four stages (twice the items: a
+// small window's few experts still fill a card of many SMs), from there 64 + 64 rows by 16 entries over three (a wide
+// window reads an expert's rows once). Down (its K is two stages): 64 rows by 8 entries, or 128 rows by 16 from
+// kWideDown pairs, where most experts have more than 8 entries.
+using GateUpSmall = xt::TmaCfg<kHidden, 4, 8, 4>;
 using GateUp = xt::TmaCfg<kHidden, 8, 16, 3>;
+constexpr int kWideGateUp = 256;
 using Down = xt::TmaCfg<kFf, 4, 8, 2>;
+using DownWide = xt::TmaCfg<kFf, 8, 16, 2>;
+constexpr int kWideDown = 1024;
 
 xt::Plan plan_of(const TilePlan& p) {
     xt::Plan x;
@@ -86,6 +92,16 @@ int grid_of(const void* kern, int items) {
     return items < resident ? items : resident;
 }
 
+template<class C>
+int gate_up_items(const Experts& e, const TilePlan& p) { return xt::max_tiles(p.pairs, e.n_expert, C::TT) * (2 * kFf / C::ROWS); }
+
+template<class C>
+void gate_up_one(const Experts& e, const TilePlan& p, const uint16_t* xh, uint16_t* h, cudaStream_t s) {
+    auto* kern = xt::gate_up_tma<kHidden, C>;
+    launch_pdl(kern, dim3((unsigned) grid_of<C>((const void*) kern, gate_up_items<C>(e, p))), dim3(C::NT), (size_t) C::SMEM, s,
+               plan_of(p), layout_of(e), xh, h);
+}
+
 void check_shape(const Experts& e, const TilePlan& p, const char* what) {
     if (e.hidden != kHidden || e.ff != kFf || e.n_expert > xt::kMaxGroups || p.pairs > kPlanMaxPairs) {
         basalt::log::error("basalt", "%s: hidden %d, width %d, %d experts, %d pairs (built for %d x %d, %d experts)", what, e.hidden,
@@ -107,20 +123,26 @@ void expert_rows(const float* x, int rows, int cols, uint16_t* xh, void* stream)
 void gate_up_tile(const Experts& e, const TilePlan& p, const uint16_t* xh, uint16_t* h, void* stream) {
     if (p.pairs <= 0) return;
     check_shape(e, p, "moe gate_up_tile");
-    auto* kern = xt::gate_up_tma<kHidden, GateUp>;
-    const int items = xt::max_tiles(p.pairs, e.n_expert, GateUp::TT) * (2 * kFf / GateUp::ROWS);
-    launch_pdl(kern, dim3((unsigned) grid_of<GateUp>((const void*) kern, items)), dim3(GateUp::NT), (size_t) GateUp::SMEM,
-               (cudaStream_t) stream, plan_of(p), layout_of(e), xh, h);
+    if (p.pairs < kWideGateUp) gate_up_one<GateUpSmall>(e, p, xh, h, (cudaStream_t) stream);
+    else gate_up_one<GateUp>(e, p, xh, h, (cudaStream_t) stream);
     check("moe gate_up_tile");
 }
+
+namespace {
+template<class C>
+void down_one(const Experts& e, const TilePlan& p, const uint16_t* h, float* y, cudaStream_t s) {
+    auto* kern = xt::down_tma<kFf, C>;
+    const int items = xt::max_tiles(p.pairs, e.n_expert, C::TT) * (kHidden / C::ROWS);
+    launch_pdl(kern, dim3((unsigned) grid_of<C>((const void*) kern, items)), dim3(C::NT), (size_t) C::SMEM, s, plan_of(p),
+               layout_of(e), h, y);
+}
+}  // namespace
 
 void down_tile(const Experts& e, const TilePlan& p, const uint16_t* h, float* y, void* stream) {
     if (p.pairs <= 0) return;
     check_shape(e, p, "moe down_tile");
-    auto* kern = xt::down_tma<kFf, Down>;
-    const int items = xt::max_tiles(p.pairs, e.n_expert, Down::TT) * (kHidden / Down::ROWS);
-    launch_pdl(kern, dim3((unsigned) grid_of<Down>((const void*) kern, items)), dim3(Down::NT), (size_t) Down::SMEM,
-               (cudaStream_t) stream, plan_of(p), layout_of(e), h, y);
+    if (p.pairs < kWideDown) down_one<Down>(e, p, h, y, (cudaStream_t) stream);
+    else down_one<DownWide>(e, p, h, y, (cudaStream_t) stream);
     check("moe down_tile");
 }
 

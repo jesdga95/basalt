@@ -117,66 +117,128 @@ __device__ __forceinline__ void consume(uint8_t* smem, uint64_t* full, uint64_t*
     }
 }
 
-/// The producer warp: every item of this block (item = tile * nblk + row block), stage after stage. GU: rows [0,
-/// ROWS / 2) of an item are gate rows rblk * ROWS / 2.., the rest the same up rows, the activations the entries' token
-/// rows of X [row][K]; down: rows rblk * ROWS.. of the down matrix, the activations the entries' rows of H [entry][K].
-/// `pre`: the first item's weights are issued before the wait for the previous kernel (constant data).
+/// The producer warp's stages of one item (tile `tile`, row block `rblk`): GU: rows [0, ROWS / 2) are gate rows
+/// rblk * ROWS / 2.., the rest the same up rows, the activations the entries' token rows of X [row][K]; down: rows
+/// rblk * ROWS.. of the down matrix, the activations the entries' rows of H [entry][K]. `before_act(group)` runs once
+/// before the item's first activation copy (its weights may already be on their way). Returns the item's group.
+template<bool GU, class C, class F>
+__device__ __forceinline__ int produce_item(uint8_t* smem, uint64_t* full, uint64_t* empty, const Plan& P,
+                                            const NativeExpertLayout& L, const uint16_t* __restrict__ X, int tile, int rblk,
+                                            int& s, uint32_t& ph, int* t3, F&& before_act) {
+    const int lane = threadIdx.x & 31;
+    find_tile<C::TT>(P, tile, t3);
+    __syncwarp();
+    const int gi = t3[0], e0 = t3[1], n = t3[2];
+    __syncwarp();
+    const uint8_t* blob = reinterpret_cast<const uint8_t*>(P.ptr[gi]);
+    const auto rowbase = [&](int r) -> const uint8_t* {
+        if (GU) {
+            const bool up = r >= C::ROWS / 2;
+            const int i = rblk * C::ROWS / 2 + (up ? r - C::ROWS / 2 : r);
+            return blob + (up ? L.up_off : 0) + (size_t) i * C::ROWB;
+        }
+        return blob + L.down_off + (size_t) (rblk * C::ROWS + r) * C::ROWB;
+    };
+    const auto arow_of = [&](int t) { return GU ? P.tok[e0 + t] : e0 + t; };
+    for (int q = 0; q < C::KC; ++q) {
+        bar_wait(empty + s, ph ^ 1u);
+        uint8_t* W = smem + s * C::SLOT;
+        uint8_t* A = W + C::W_SLOT;
+        if (lane == 0) {   // the header, released by its own arrival
+            int* hd = reinterpret_cast<int*>(A + C::A_SLOT);
+            hd[0] = gi; hd[1] = e0; hd[2] = n;
+            bar_arrive(full + s);
+        }
+        // the weights: 9 16-byte pieces a row, piece id = lane + 32 k over (row, piece)
+        constexpr int WP = kTmaRowStep / 16, WN = C::ROWS * WP;
+#pragma unroll 4
+        for (int id = lane; id < WN; id += 32) {
+            const int r = id / WP, pc = id - r * WP;
+            cp_async16(W + r * kTmaRowStep + 16 * pc, rowbase(r) + q * kTmaRowStep + 16 * pc);
+        }
+        if (q == 0) before_act(gi);
+        // the activations: 32 16-byte pieces an entry
+        for (int id = lane; id < n * 32; id += 32) {
+            const int t = id >> 5, pc = id & 31;
+            cp_async16(A + t * C::AST + 16 * pc, X + (size_t) arow_of(t) * (C::KC * kTmaStep) + q * kTmaStep + 8 * pc);
+        }
+        cp_arrive(full + s);
+        if (++s == C::NS) { s = 0; ph ^= 1u; }
+    }
+    return gi;
+}
+
+/// The producer warp: every item of this block (item = tile * nblk + row block), stage after stage. `pre`: the first
+/// item's first weights are issued before the wait for the previous kernel (constant data).
 template<bool GU, class C>
 __device__ __forceinline__ void produce(uint8_t* smem, uint64_t* full, uint64_t* empty, const Plan& P,
                                         const NativeExpertLayout& L, const uint16_t* __restrict__ X, int items, int nblk,
                                         bool pre) {
-    const int lane = threadIdx.x & 31;
     int s = 0;
     uint32_t ph = 0;
     __shared__ int t3[3];
     bool waited = !pre;
-    for (int item = blockIdx.x; item < items; item += gridDim.x) {
-        const int tile = item / nblk, rblk = item - tile * nblk;
-        find_tile<C::TT>(P, tile, t3);
-        __syncwarp();
-        const int gi = t3[0], e0 = t3[1], n = t3[2];
-        __syncwarp();
-        const uint8_t* blob = reinterpret_cast<const uint8_t*>(P.ptr[gi]);
-        const auto rowbase = [&](int r) -> const uint8_t* {
-            if (GU) {
-                const bool up = r >= C::ROWS / 2;
-                const int i = rblk * C::ROWS / 2 + (up ? r - C::ROWS / 2 : r);
-                return blob + (up ? L.up_off : 0) + (size_t) i * C::ROWB;
-            }
-            return blob + L.down_off + (size_t) (rblk * C::ROWS + r) * C::ROWB;
-        };
-        const auto arow_of = [&](int t) { return GU ? P.tok[e0 + t] : e0 + t; };
-        for (int q = 0; q < C::KC; ++q) {
-            bar_wait(empty + s, ph ^ 1u);
-            uint8_t* W = smem + s * C::SLOT;
-            uint8_t* A = W + C::W_SLOT;
-            if (lane == 0) {   // the header, released by its own arrival
-                int* hd = reinterpret_cast<int*>(A + C::A_SLOT);
-                hd[0] = gi; hd[1] = e0; hd[2] = n;
-                bar_arrive(full + s);
-            }
-            // the weights: 9 16-byte pieces a row, piece id = lane + 32 k over (row, piece)
-            constexpr int WP = kTmaRowStep / 16, WN = C::ROWS * WP;
-#pragma unroll 4
-            for (int id = lane; id < WN; id += 32) {
-                const int r = id / WP, pc = id - r * WP;
-                const uint8_t* src = rowbase(r) + q * kTmaRowStep + 16 * pc;
-                cp_async16(W + r * kTmaRowStep + 16 * pc, src);
-            }
-            if (!waited) {   // the first stages' activations come from the previous kernel
+    for (int item = blockIdx.x; item < items; item += gridDim.x)
+        produce_item<GU, C>(smem, full, empty, P, L, X, item / nblk, item % nblk, s, ph, t3, [&](int) {
+            if (!waited) {   // the first activations come from the previous kernel
                 pdl_wait();
                 waited = true;
             }
-            // the activations: 32 16-byte pieces an entry
-            for (int id = lane; id < n * 32; id += 32) {
-                const int t = id >> 5, pc = id & 31;
-                cp_async16(A + t * C::AST + 16 * pc, X + (size_t) arow_of(t) * (C::KC * kTmaStep) + q * kTmaStep + 8 * pc);
-            }
-            cp_arrive(full + s);
-            if (++s == C::NS) { s = 0; ph ^= 1u; }
-        }
-    }
+        });
     if (!waited) pdl_wait();
+}
+
+/// The consumer warps' side of one item from stage s: its header, then the products and the stores. GU: h rows
+/// (f16, xh_pos) of the entries; down: out rows dst[e] [n_embd] (fp32). Returns the item's group.
+template<bool GU, class C>
+__device__ __forceinline__ int consume_item(uint8_t* smem, uint64_t* full, uint64_t* empty, const Plan& P,
+                                            const NativeExpertLayout& L, int rblk, int& s, uint32_t& ph,
+                                            uint16_t* __restrict__ H, float* __restrict__ out) {
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5, g = lane >> 2, c = lane & 3;
+    bar_wait(full + s, ph);   // the header of the item's first stage
+    const int* hd = reinterpret_cast<const int*>(smem + s * C::SLOT + C::W_SLOT + C::A_SLOT);
+    const int gi = hd[0], e0 = hd[1], n = hd[2];
+    const uint8_t* blob = reinterpret_cast<const uint8_t*>(P.ptr[gi]);
+    const float s0 = expert_scale<kNvfp4>(blob, L, GU ? 0 : 2), s1 = GU ? expert_scale<kNvfp4>(blob, L, 1) : 0.0f;
+    const int pos = GU ? xh_pos(rblk * C::ROWS / 2 + 8 * w + g) : rblk * C::ROWS + 16 * w + 2 * g;
+    const auto run = [&](auto nbc) {
+        constexpr int NB = decltype(nbc)::value;
+        float acc[NB][4][4];
+        consume<GU, C, NB>(smem, full, empty, s, ph, acc);
+#pragma unroll
+        for (int nb = 0; nb < NB; ++nb)
+#pragma unroll
+            for (int p = 0; p < 2; ++p) {
+                const int t = nb * 8 + 2 * c + p;
+                if (t >= n) continue;
+                if constexpr (GU) {
+                    const float hv = swiglu(L, __fmul_rn(chains(acc[nb], p), s0), __fmul_rn(chains(acc[nb], 2 + p), s1));
+                    H[(size_t) (e0 + t) * L.n_ff + pos] = __half_as_ushort(__float2half_rn(hv));
+                } else {
+                    const float2 v = make_float2(__fmul_rn(chains(acc[nb], p), s0), __fmul_rn(chains(acc[nb], 2 + p), s0));
+                    *reinterpret_cast<float2*>(out + (size_t) P.dst[e0 + t] * L.n_embd + pos) = v;
+                }
+            }
+    };
+    // the n8 blocks as a template constant (a runtime bound leaves predicated MMAs in the pipe)
+    switch ((n + 7) >> 3) {
+        case 1: run(std::integral_constant<int, 1>{}); break;
+        case 2: if constexpr (C::TT >= 16) run(std::integral_constant<int, 2>{}); break;
+        case 3: if constexpr (C::TT >= 24) run(std::integral_constant<int, 3>{}); break;
+        default: if constexpr (C::TT >= 32) run(std::integral_constant<int, 4>{}); break;
+    }
+    return gi;
+}
+
+template<class C>
+__device__ __forceinline__ void init_bars(uint64_t* full, uint64_t* empty) {
+    if (threadIdx.x == 0) {
+        for (int s = 0; s < C::NS; ++s) {
+            bar_init(full + s, 33);   // the producer lanes' copies and the header
+            bar_init(empty + s, C::CW);
+        }
+        asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+    }
 }
 
 }  // namespace tma
@@ -192,13 +254,7 @@ __global__ void __launch_bounds__(C::NT, 1) gate_up_tma(Plan P, NativeExpertLayo
     uint64_t* full = reinterpret_cast<uint64_t*>(smem + C::NS * C::SLOT);
     uint64_t* empty = full + C::NS;
     const int nblk = 2 * (int) L.n_ff / C::ROWS;
-    if (threadIdx.x == 0) {
-        for (int s = 0; s < C::NS; ++s) {
-            tma::bar_init(full + s, 33);   // the producer lanes' copies and the header
-            tma::bar_init(empty + s, C::CW);
-        }
-        asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
-    }
+    tma::init_bars<C>(full, empty);
     pdl_wait();   // the plan
     pdl_launch_dependents();
     if (threadIdx.x < 32) {
@@ -207,43 +263,14 @@ __global__ void __launch_bounds__(C::NT, 1) gate_up_tma(Plan P, NativeExpertLayo
     }
     __syncthreads();
     const int items = s_items;
-    const int w = threadIdx.x >> 5;
-    if (w == C::CW) {
+    if ((int) (threadIdx.x >> 5) == C::CW) {
         tma::produce<true, C>(smem, full, empty, P, L, X, items, nblk, false);
         return;
     }
-    const int lane = threadIdx.x & 31, g = lane >> 2, c = lane & 3;
     int s = 0;
     uint32_t ph = 0;
-    for (int item = blockIdx.x; item < items; item += gridDim.x) {
-        const int rblk = item % nblk;
-        tma::bar_wait(full + s, ph);   // the header of the item's first stage
-        const int* hd = reinterpret_cast<const int*>(smem + s * C::SLOT + C::W_SLOT + C::A_SLOT);
-        const int gi = hd[0], e0 = hd[1], n = hd[2];
-        const uint8_t* blob = reinterpret_cast<const uint8_t*>(P.ptr[gi]);
-        const float sg = expert_scale<kNvfp4>(blob, L, 0), su = expert_scale<kNvfp4>(blob, L, 1);
-        const int pos = xh_pos(rblk * C::ROWS / 2 + 8 * w + g);
-        const auto run = [&](auto nbc) {
-            constexpr int NB = decltype(nbc)::value;
-            float acc[NB][4][4];
-            tma::consume<true, C, NB>(smem, full, empty, s, ph, acc);
-#pragma unroll
-            for (int nb = 0; nb < NB; ++nb)
-#pragma unroll
-                for (int p = 0; p < 2; ++p) {
-                    const int t = nb * 8 + 2 * c + p;
-                    if (t >= n) continue;
-                    const float hv = swiglu(L, __fmul_rn(chains(acc[nb], p), sg), __fmul_rn(chains(acc[nb], 2 + p), su));
-                    H[(size_t) (e0 + t) * L.n_ff + pos] = __half_as_ushort(__float2half_rn(hv));
-                }
-        };
-        switch ((n + 7) >> 3) {
-            case 1: run(std::integral_constant<int, 1>{}); break;
-            case 2: if constexpr (C::TT >= 16) run(std::integral_constant<int, 2>{}); break;
-            case 3: if constexpr (C::TT >= 24) run(std::integral_constant<int, 3>{}); break;
-            default: if constexpr (C::TT >= 32) run(std::integral_constant<int, 4>{}); break;
-        }
-    }
+    for (int item = blockIdx.x; item < items; item += gridDim.x)
+        tma::consume_item<true, C>(smem, full, empty, P, L, item % nblk, s, ph, H, nullptr);
 #else
     (void) P; (void) L; (void) X; (void) H;
     __trap();
@@ -261,59 +288,24 @@ __global__ void __launch_bounds__(C::NT, 1) down_tma(Plan P, NativeExpertLayout 
     uint64_t* full = reinterpret_cast<uint64_t*>(smem + C::NS * C::SLOT);
     uint64_t* empty = full + C::NS;
     const int nblk = (int) L.n_embd / C::ROWS;
-    if (threadIdx.x == 0) {
-        for (int s = 0; s < C::NS; ++s) {
-            tma::bar_init(full + s, 33);   // the producer lanes' copies and the header
-            tma::bar_init(empty + s, C::CW);
-        }
-        asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
-    }
+    tma::init_bars<C>(full, empty);
     if (threadIdx.x < 32) {   // the plan came before gate/up
         const int t = tma::count_tiles<C::TT>(P);
         if (threadIdx.x == 0) s_items = t * nblk;
     }
     __syncthreads();
     const int items = s_items;
-    const int w = threadIdx.x >> 5;
-    if (w == C::CW) {
+    if ((int) (threadIdx.x >> 5) == C::CW) {
         tma::produce<false, C>(smem, full, empty, P, L, H, items, nblk, true);
         pdl_launch_dependents();
         return;
     }
     pdl_wait();   // before any write
     pdl_launch_dependents();
-    const int lane = threadIdx.x & 31, g = lane >> 2, c = lane & 3;
     int s = 0;
     uint32_t ph = 0;
-    for (int item = blockIdx.x; item < items; item += gridDim.x) {
-        const int rblk = item % nblk;
-        tma::bar_wait(full + s, ph);
-        const int* hd = reinterpret_cast<const int*>(smem + s * C::SLOT + C::W_SLOT + C::A_SLOT);
-        const int gi = hd[0], e0 = hd[1], n = hd[2];
-        const uint8_t* blob = reinterpret_cast<const uint8_t*>(P.ptr[gi]);
-        const float sd = expert_scale<kNvfp4>(blob, L, 2);
-        const int ch = rblk * C::ROWS + 16 * w + 2 * g;
-        const auto run = [&](auto nbc) {
-            constexpr int NB = decltype(nbc)::value;
-            float acc[NB][4][4];
-            tma::consume<false, C, NB>(smem, full, empty, s, ph, acc);
-#pragma unroll
-            for (int nb = 0; nb < NB; ++nb)
-#pragma unroll
-                for (int p = 0; p < 2; ++p) {
-                    const int t = nb * 8 + 2 * c + p;
-                    if (t >= n) continue;
-                    const float2 v = make_float2(__fmul_rn(chains(acc[nb], p), sd), __fmul_rn(chains(acc[nb], 2 + p), sd));
-                    *reinterpret_cast<float2*>(out + (size_t) P.dst[e0 + t] * L.n_embd + ch) = v;
-                }
-        };
-        switch ((n + 7) >> 3) {
-            case 1: run(std::integral_constant<int, 1>{}); break;
-            case 2: if constexpr (C::TT >= 16) run(std::integral_constant<int, 2>{}); break;
-            case 3: if constexpr (C::TT >= 24) run(std::integral_constant<int, 3>{}); break;
-            default: if constexpr (C::TT >= 32) run(std::integral_constant<int, 4>{}); break;
-        }
-    }
+    for (int item = blockIdx.x; item < items; item += gridDim.x)
+        tma::consume_item<false, C>(smem, full, empty, P, L, item % nblk, s, ph, nullptr, out);
 #else
     (void) P; (void) L; (void) H; (void) out;
     __trap();
