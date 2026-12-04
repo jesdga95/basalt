@@ -8,6 +8,9 @@ from pathlib import Path
 from . import Arch, gguf_stem, register
 
 LICENSE_TEXT = (Path(__file__).resolve().parent.parent / "qwen-community-license-1.0.txt").read_text(encoding="utf-8")
+# Qwen's LICENSE file of Qwen/Qwen4-35B-A3B
+APACHE_TEXT = (Path(__file__).resolve().parent.parent / "qwen4-apache-2.0.txt").read_text(encoding="utf-8")
+QWEN4_35B_WIDTH = 2048   # embedding_length of Qwen4-35B-A3B, the Apache-2.0 model of this architecture
 
 # float form the engine reads each dense tensor in; other forms are converted and recorded in meta.conversions:
 #   F32 -> BF16 when exactly BF16 (low 16 bits zero)              exact, by default
@@ -77,7 +80,11 @@ class Qwen4Exp(Arch):
 
     def license(self, kv):
         """The model's license, with its full text (the license requires it in every copy)."""
-        lic = {"name": "Qwen Community License 1.0", "text": LICENSE_TEXT}
+        declared = str(kv.get("general.license", "")).lower()
+        if declared == "apache-2.0" or (not declared and kv.get("qwen4exp.embedding_length") == QWEN4_35B_WIDTH):
+            lic = {"name": "Apache License 2.0", "text": APACHE_TEXT}
+        else:
+            lic = {"name": "Qwen Community License 1.0", "text": LICENSE_TEXT}
         if kv.get("general.quantized_by"):
             lic["quantized_by"] = kv["general.quantized_by"]
         return lic
