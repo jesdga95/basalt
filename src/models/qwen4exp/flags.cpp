@@ -79,6 +79,7 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
     }
     else if (a == "--short-read") o.short_read = std::max(0LL, std::atoll(args.next("--short-read")));
     else if (a == "--suffix-draft") o.suffix_draft = std::max(0, std::atoi(args.next("--suffix-draft")));
+    else if (a == "--stochastic-mtp") o.stochastic_mtp = true;
     else if (a == "--drafter") {
         o.drafter = args.next("--drafter");
         if (o.drafter != "mtp" && o.drafter != "dflash2") { basalt::log::error("basalt", "--drafter: mtp or dflash2"); { code = 2; return true; } }

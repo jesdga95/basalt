@@ -23,6 +23,7 @@
 #include "basalt/core/model_file.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
+#include "basalt/models/qwen4exp/kernels/q6k_head.hpp"
 #include "basalt/kernels/sampler.hpp"
 
 #include <cuda_runtime.h>
@@ -66,7 +67,7 @@ public:
     /// Allocates the draft layer's weights (their reads queued in `reads`, the caller's pass places them), its K/V and
     /// buffers for up to `max_t` rows.  Call before the VRAM expert tier is sized.
     bool load(const MtpFiles& files, const ModelGeometry& g, SessionState& ss, int max_t, LoadPlan& reads, std::string& err,
-              int64_t window = 32768);
+              int64_t window = 32768, bool stochastic = false);
     /// The bytes `load` places on the device (the dense weights and the experts; the K/V and buffers are working
     /// memory), from the section sizes and the dense index.
     static bool plan_bytes(const MtpFiles& files, const ModelGeometry& g, uint64_t& out, std::string& err);
@@ -184,6 +185,22 @@ public:
     int diag_top(int j, int k, int32_t* ids, float* probs) const;
     /// Called once by the next draft() right after its graphs are launched (the host's own work in their shadow).
     void set_launch_hook(std::function<void()> fn) { launch_hook_ = std::move(fn); }
+    /// Stochastic speculative drafting: configure proposal distribution (copied into mapped meta per round; works with
+    /// captured conditional graphs without re-capture).
+    void set_draw_sampling(const basalt::kernels::SamplerParams& sp, bool enabled) {
+        draw_enabled_ = enabled && !sp.greedy && sp.temperature > 0.0f;
+        draw_cfg_.seed = sp.seed;
+        draw_cfg_.temperature = sp.temperature;
+        draw_cfg_.top_p = sp.top_p;
+        draw_cfg_.min_p = sp.min_p;
+        draw_cfg_.top_k = sp.top_k;
+        draw_cfg_.min_keep = sp.min_keep;
+        draw_cfg_.enabled = draw_enabled_ ? 1 : 0;
+    }
+    bool stoch_enabled() const { return draw_enabled_; }
+    const int32_t* q_ids_device() const { return q_ids_d_; }
+    const float* q_p_device() const { return q_p_d_; }
+    static constexpr int q_n() { return basalt::kernels::kMtpDrawTopK; }
 
     double ms_draft = 0, ms_prefill = 0;
     int64_t rounds = 0;
@@ -339,6 +356,11 @@ private:
     int32_t *h_tok_ = nullptr, *m_tok_ = nullptr, *h_step_ = nullptr, *m_step_ = nullptr;
     int32_t *h_pos_ = nullptr, *m_pos_ = nullptr, *h_row_ = nullptr, *m_row_ = nullptr;
     int32_t *h_out_ = nullptr, *m_out_ = nullptr;
+    basalt::kernels::MtpDrawMeta *h_draw_meta_ = nullptr, *m_draw_meta_ = nullptr;
+    basalt::kernels::MtpDrawMeta draw_cfg_{};
+    bool draw_enabled_ = false;
+    int32_t* q_ids_d_ = nullptr;
+    float* q_p_d_ = nullptr;
     float cum_th_ = -1.0f;   // < 0: the rule's own threshold
     float host_th_ = -1.0f;  // < 0: cum_th_
     int chain_steps_ = 0;    ///< the steps the last draft() launched (its graph's)

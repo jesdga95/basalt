@@ -178,12 +178,24 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     // the sampled rows' kept lists; the wide path keeps none
     top_valid_ = head_sampling_ && sampled && le_ >= g.n_layers &&
                  sampler_list_len(sampling_.top_k, (int) n_vocab_) <= kSamplerNarrowMax;
-    if (probe)
+    const bool drawn = top_valid_ && T > 1 && drawn_n_ > 0 && drawn_q_ids_ != nullptr && drawn_q_p_ != nullptr &&
+                       drawn_q_n_ > 0;
+    if (probe || drawn)
         for (int t = 0; t + 1 < T; ++t) h_q_[t] = tokens[t + 1];
     if (early_sample) {
         SamplerParams sp = sampling_;
         sp.counter = (uint64_t) pos0;
         if (sampled) { sp.top_ids = m_top_; sp.n_top = kTopIds; }
+        if (drawn) {
+            sp.draw_drafts = true;
+            sp.drafts = m_q_;
+            sp.q_ids = drawn_q_ids_;
+            sp.q_p = drawn_q_p_;
+            sp.q_n = drawn_q_n_;
+            sp.n_drawn = std::min(T - 1, drawn_n_);
+        } else {
+            sp.draw_drafts = false;
+        }
         if (sampler_list_len(sp.top_k, (int) n_vocab_) > kSamplerNarrowMax && sampled && !exact_head_rows(T, err)) {
             release_gpu_waits(5000);
             (void) peer_released();
@@ -435,6 +447,18 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
         SamplerParams sp = sampling_;
         sp.counter = (uint64_t) pos0;
         if (sampled) { sp.top_ids = m_top_; sp.n_top = kTopIds; }
+        const bool drawn = top_valid_ && T > 1 && drawn_n_ > 0 && drawn_q_ids_ != nullptr && drawn_q_p_ != nullptr &&
+                           drawn_q_n_ > 0;
+        if (drawn) {
+            sp.draw_drafts = true;
+            sp.drafts = m_q_;
+            sp.q_ids = drawn_q_ids_;
+            sp.q_p = drawn_q_p_;
+            sp.q_n = drawn_q_n_;
+            sp.n_drawn = std::min(T - 1, drawn_n_);
+        } else {
+            sp.draw_drafts = false;
+        }
         if (sampler_list_len(sp.top_k, (int) n_vocab_) > kSamplerNarrowMax && sampled && !exact_head_rows(T, err))
             return false;
         sample_tokens_probe(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, probe ? m_q_ : nullptr,

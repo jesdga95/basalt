@@ -329,8 +329,10 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
         const bool sub = dvocab_ != nullptr;
         // the argmax drafts over the base rows only on tier 0
         const int64_t nv = sub ? (tier_ == 0 ? n_tier1_ : n_dvocab_) : n_vocab_;
-        // The head, its argmax and the argmax's probability in one launch (the probability's sum in
-        // another order: last bits)
+        const int draw_j = std::clamp(chain_j_, 0, kMtpChainMax - 1);
+        int32_t* const q_ids_step = q_ids_d_ ? (q_ids_d_ + (size_t) draw_j * basalt::kernels::kMtpDrawTopK) : nullptr;
+        float* const q_p_step = q_p_d_ ? (q_p_d_ + (size_t) draw_j * basalt::kernels::kMtpDrawTopK) : nullptr;
+        // The head, its argmax (or stochastic draft) and probability in one launch
         if (T == 1 && sub && proxy_ != nullptr && nv == n_tier1_ && diag_ == nullptr &&
             (head_->type() == 13
                  ? basalt::kernels::q5k_proxy_top1(proxy_, dhead_, xq_, (int) nv, n_tier1_, dvocab_, out_ids_, probs_,
@@ -340,7 +342,7 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
                                                    probs_, proxy_scratch_, cs, true)
                  : basalt::kernels::q6k_proxy_top1(proxy_, rows_mapped_ ? head_->weights() : (const void*) dhead_, xq_,
                                                    (int) nv, n_tier1_, dvocab_, out_ids_, probs_, proxy_scratch_, cs,
-                                                   rows_mapped_)))
+                                                   rows_mapped_, m_draw_meta_, draw_j, q_ids_step, q_p_step)))
             return true;
         if (T == 1 && head_->type() == 13 && top_scratch_ != nullptr && diag_ == nullptr &&
             q5k_head_top1(sub ? dhead_ : head_->weights(), xq_, head_logits_, (int) N, (int) nv, sub ? dvocab_ : nullptr,
@@ -363,6 +365,10 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
         if (diag_ != nullptr && T == 1)   // the step's logits to the host, for the draft-tree study
             cudaMemcpyAsync(diag_ + (size_t) chain_j_ * (size_t) diag_stride_, head_logits_, (size_t) nv * sizeof(float),
                             cudaMemcpyDeviceToHost, cs);
+        if (T == 1 && m_draw_meta_ != nullptr && q_ids_step != nullptr && q_p_step != nullptr &&
+            basalt::kernels::mtp_logits_draw(head_logits_, (int) nv, sub ? dvocab_ : nullptr, m_draw_meta_, draw_j,
+                                             out_ids_, probs_, q_ids_step, q_p_step, cs))
+            return true;
         if (sample_greedy_top_prob(head_logits_, T, (int) nv, sub ? dvocab_ : nullptr, out_ids_, probs_, cs))
             return true;
         SamplerParams sp;

@@ -72,6 +72,8 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         if (o.drafter == "mtp" && !has_mtp) return fatal_start_error(o.model + " has no MTP drafter");
         if (block) o.dflash2 = o.model;
         else if (has_mtp) o.mtp = o.model;
+        if (o.stochastic_mtp && (o.mtp.empty() || !one_card || o.batch > 1 || !o.serve))
+            return fatal_start_error("--stochastic-mtp requires MTP, one card and a solo serving session");
         // the expert profile: the one --expert-profile names, else the engine's for this model when it has one
         uint64_t prof_bytes = 0;
         if (dense_pack) {

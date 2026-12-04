@@ -71,6 +71,10 @@ void draft_head_hint(int64_t n_tokens, uint64_t bytes) {
 bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float* window_R, std::string& err) {
     const OnDevice on_device(device_);
     wt_ = &wt;
+    if (m_draw_meta_ != nullptr && head->type() != 14) {
+        err = "mtp: stochastic drafting requires a Q6_K head";
+        return false;
+    }
     head_ = head;
     window_R_ = window_R;
     relay_src_ = nullptr;

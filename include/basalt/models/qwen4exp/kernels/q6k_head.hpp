@@ -26,12 +26,32 @@ bool q6k_head_top1(const void* weights, const void* x_q8_1, float* y, int n_in, 
 void q6k_proxy_pack(const void* q6k_rows, int64_t row0, int64_t n, void* proxy, int64_t n_cap, void* stream,
                     const int32_t* rows = nullptr);
 
+constexpr int kMtpDrawTopK = 32;
+
+struct alignas(64) MtpDrawMeta {
+    uint64_t seed = 0;
+    int64_t pos = 0;
+    float temperature = 0.0f;
+    float top_p = 1.0f;
+    float min_p = 0.0f;
+    int32_t top_k = 0;
+    int32_t min_keep = 1;
+    int32_t enabled = 0;
+};
+
 /// q5k_proxy_top1 for Q6_K rows: the approximate pass over the 2-bit copy, the near-best rows rescored exactly (the
-/// same bits as q6k_head_top1's logits), the exact best is the pick.  `scratch`: q5k_proxy_scratch_bytes(n_cap).
+/// same bits as q6k_head_top1's logits), the exact best is the pick (or stochastic draft draw when draw_meta->enabled).
+/// `scratch`: q5k_proxy_scratch_bytes(n_cap).
 /// `rows_by_map`: q6k_rows is the whole head and the copy's row r is its row map[r] (map entries >= 0).
 bool q6k_proxy_top1(const void* proxy, const void* q6k_rows, const void* x_q8_1, int n_rows, int64_t n_cap,
                     const int32_t* map, int* out_id, float* out_prob, void* scratch, void* stream,
-                    bool rows_by_map = false);
+                    bool rows_by_map = false, const MtpDrawMeta* draw_meta = nullptr, int draw_step = 0,
+                    int32_t* q_ids = nullptr, float* q_p = nullptr);
+
+/// Single-row MTP head selection from full logits (`n_rows`): greedy argmax+prob when !draw_meta || !draw_meta->enabled,
+/// or stochastic proposal draw + (q_ids, q_p) export when draw_meta->enabled.  Capturable.
+bool mtp_logits_draw(const float* logits, int n_rows, const int32_t* map, const MtpDrawMeta* draw_meta,
+                     int draw_step, int* out_id, float* out_prob, int32_t* q_ids, float* q_p, void* stream);
 
 /// The verify head's 2-bit copy of all n rows of a Q6_K head (n_in 2560, n a multiple of 16), fitted as the draft
 /// copy (head_proxy.cuh) and laid out for int8 tensor-core scoring; q6k_vproxy_bytes(n) bytes.

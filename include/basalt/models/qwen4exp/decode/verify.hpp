@@ -181,6 +181,14 @@ public:
         sampling_.logit_bias = logit_bias_host_.empty() ? nullptr : logit_bias_device_;
         if (next_) next_->set_sampling(sp);
     }
+    /// Stochastic speculative drafts for the next verify window (device arrays from MtpDrafter; n_drawn == 0 disables).
+    void set_drawn_drafts(const int32_t* q_ids, const float* q_p, int q_n, int n_drawn) {
+        drawn_q_ids_ = q_ids;
+        drawn_q_p_ = q_p;
+        drawn_q_n_ = q_n;
+        drawn_n_ = n_drawn;
+        if (next_) next_->set_drawn_drafts(q_ids, q_p, q_n, n_drawn);
+    }
     /// The sampler's buffers for a list longer than its top_k kernels keep (top_k 0, or above 64), on the stream the
     /// head samples on (the last stage's); false with `err` when the memory cannot be had.
     bool reserve_wide_sampler(std::string& err);
@@ -644,6 +652,10 @@ private:
     int32_t* h_out_ = nullptr;   int32_t* m_out_ = nullptr;     // T argmax ids
     int32_t* h_q_ = nullptr;     int32_t* m_q_ = nullptr;       // the probe's tokens: the window's drafts
     float* h_qp_ = nullptr;      float* m_qp_ = nullptr;        // the probe's probabilities
+    const int32_t* drawn_q_ids_ = nullptr;                      // stochastic MTP proposal ids [n_drawn][drawn_q_n_]
+    const float* drawn_q_p_ = nullptr;                          // stochastic MTP proposal probs [n_drawn][drawn_q_n_]
+    int drawn_q_n_ = 0;
+    int drawn_n_ = 0;
     int32_t* h_top_ = nullptr;   int32_t* m_top_ = nullptr;     // T * kTopIds: the sampled rows' kept lists
     bool top_valid_ = false;                                    // the last window wrote them
     float* h_x_ = nullptr;       float* m_x_ = nullptr;         // doorbell payload: T * n_embd

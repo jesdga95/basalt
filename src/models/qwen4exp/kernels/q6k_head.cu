@@ -5,12 +5,14 @@
 #include "basalt/kernels/dp4a.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/head_proxy.cuh"
+#include "../../../kernels/cuda/philox.cuh"
 #include "smem_opt_in.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -333,16 +335,110 @@ __global__ void q6k_proxy_pack_kernel(const Q6KBlock* __restrict__ q6, int64_t r
     px::pack_group<kProxyIn, true>(w, row, g, wq, sc);
 }
 
-// One block: the rows near the best approximate score are scored exactly (a warp per row), the exact best is the pick.
+// Lane 0 helper: select top-kMtpDrawTopK from n_cand exact (id, ex) pairs, apply top_k/top_p/min_p/temp,
+// sample a draft token with Philox(seed, pos + 1 + step_j, kPhiloxDraft), export normalized (q_ids, q_p),
+// and write sqrt(p_max_t1) to out_prob for DraftCumAdapt.
+__device__ void mtp_draw_from_cands(const int32_t* c_id, const float* c_ex, int n_cand, float bv, float sum_t1,
+                                    const MtpDrawMeta* dm, int step_j, int* out_id, float* out_prob,
+                                    int32_t* q_ids, float* q_p) {
+    float s_ex[kMtpDrawTopK];
+    int32_t s_id[kMtpDrawTopK];
+    int n_valid = 0;
+    const float ninf = __int_as_float(0xff800000);
+    for (int i = 0; i < n_cand; ++i) {
+        const int32_t id = c_id[i];
+        const float ex = c_ex[i];
+        if (id < 0 || !(ex > ninf)) continue;
+        // deduplicate if same id somehow appeared
+        bool dup = false;
+        for (int j = 0; j < n_valid; ++j) if (s_id[j] == id) { dup = true; break; }
+        if (dup) continue;
+        if (n_valid == kMtpDrawTopK && (ex < s_ex[kMtpDrawTopK - 1] || (ex == s_ex[kMtpDrawTopK - 1] && id > s_id[kMtpDrawTopK - 1])))
+            continue;
+        int j = n_valid < kMtpDrawTopK ? n_valid++ : kMtpDrawTopK - 1;
+        while (j > 0 && (s_ex[j - 1] < ex || (s_ex[j - 1] == ex && s_id[j - 1] > id))) {
+            s_ex[j] = s_ex[j - 1];
+            s_id[j] = s_id[j - 1];
+            --j;
+        }
+        s_ex[j] = ex;
+        s_id[j] = id;
+    }
+    const float p_max_t1 = (sum_t1 > 0.0f) ? fminf(1.0f, 1.0f / sum_t1) : 1.0f;
+    if (n_valid == 0) {
+        for (int j = 0; j < kMtpDrawTopK; ++j) { q_ids[j] = -1; q_p[j] = 0.0f; }
+        *out_id = 0;
+        *out_prob = 0.0f;
+        return;
+    }
+    int m = n_valid;
+    if (dm->top_k > 0 && dm->top_k < m) m = dm->top_k;
+    const float mx = s_ex[0];
+    if (dm->top_p < 1.0f && m > 1) {
+        double z1_sub = 0.0;
+        for (int j = 0; j < m; ++j) z1_sub += exp((double) s_ex[j] - (double) mx);
+        const double sum_full = p_max_t1 > 0.0f ? (1.0 / (double) p_max_t1) : z1_sub;
+        const double z1 = (dm->top_k > 0 && dm->top_k <= n_valid) ? z1_sub : fmax(sum_full, z1_sub);
+        const double thr_p = (double) dm->top_p * z1;
+        double cum = 0.0;
+        int cut = m;
+        for (int j = 0; j < m; ++j) {
+            cum += exp((double) s_ex[j] - (double) mx);
+            if (cum >= thr_p) { cut = j + 1; break; }
+        }
+        const int mk = dm->min_keep > 1 ? dm->min_keep : 1;
+        if (cut < mk) cut = mk < m ? mk : m;
+        m = cut;
+    }
+    if (dm->min_p > 0.0f && m > 1) {
+        const float thresh = mx + logf(dm->min_p);
+        for (int j = 1; j < m; ++j)
+            if (s_ex[j] < thresh) { m = j; break; }
+    }
+    const float inv_t = dm->temperature > 0.0f ? (1.0f / dm->temperature) : 1.0f;
+    const double smx = (double) (mx * inv_t);
+    double e2[kMtpDrawTopK];
+    double z2 = 0.0;
+    for (int j = 0; j < m; ++j) {
+        e2[j] = exp((double) (s_ex[j] * inv_t) - smx);
+        z2 += e2[j];
+    }
+    const float u = philox_uniform(dm->seed, (uint64_t) ((int64_t) dm->pos + 1 + step_j), kPhiloxDraft);
+    double cum = 0.0;
+    int pick_idx = m - 1;
+    bool found = false;
+    for (int j = 0; j < m; ++j) {
+        const double qj = z2 > 0.0 ? e2[j] / z2 : (j == 0 ? 1.0 : 0.0);
+        q_ids[j] = s_id[j];
+        q_p[j] = (float) qj;
+        cum += qj;
+        if (!found && (double) u < cum) { pick_idx = j; found = true; }
+    }
+    for (int j = m; j < kMtpDrawTopK; ++j) {
+        q_ids[j] = -1;
+        q_p[j] = 0.0f;
+    }
+    *out_id = s_id[pick_idx];
+    // Feed raw p_max_t1 to DraftCumAdapt (same as DFlash 2) so the draft chain stays tightly calibrated and avoids
+    // over-drafting tail tokens that burn extra CPU/PCIe expert misses.
+    (void) bv;
+    *out_prob = p_max_t1;
+}
+
+// One block: the rows near the best approximate score are scored exactly (a warp per row), the exact best is the pick
+// (or stochastic draw when draw_meta->enabled).
 // `by_map`: w is the whole head and row r is w's row map[r].
 __global__ void __launch_bounds__(512) q6k_proxy_final_kernel(const Q6KBlock* __restrict__ w,
                                                               const Q81Block* __restrict__ x, int n_tiles,
                                                               const int32_t* __restrict__ map,
                                                               const float2* __restrict__ cand,
                                                               const float2* __restrict__ part, int* __restrict__ out_id,
-                                                              float* __restrict__ out_prob, int by_map) {
+                                                              float* __restrict__ out_prob, int by_map,
+                                                              const MtpDrawMeta* __restrict__ dm, int draw_step,
+                                                              int32_t* __restrict__ q_ids, float* __restrict__ q_p) {
     __shared__ __align__(16) int2 xe[XBLK * 8];
     __shared__ px::Final f;
+    __shared__ int32_t c_id[px::kMaxCand];
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     pdl_wait();
     if (tid == 0) f.cnt = 0;
@@ -354,15 +450,159 @@ __global__ void __launch_bounds__(512) q6k_proxy_final_kernel(const Q6KBlock* __
                           __float_as_int(__low2float(*reinterpret_cast<const half2*>(&dsb))));
     }
     const int n = px::collect<true, true>(f, n_tiles, map, cand, out_id, out_prob);
-    if (n == 0) return;
+    if (n == 0) {
+        if (dm != nullptr && dm->enabled && q_ids != nullptr && q_p != nullptr && tid < kMtpDrawTopK) {
+            q_ids[tid] = tid == 0 ? *out_id : -1;
+            q_p[tid] = tid == 0 ? 1.0f : 0.0f;
+        }
+        return;
+    }
     for (int c = warp; c < n; c += 16) {
         const int r = f.list[c];
-        const float y = q6k_row_one(w + (size_t) (by_map ? __ldg(map + r) : r) * BPR, xe, lane);
-        if (lane == 0) f.ex[c] = y;
+        const int32_t tok = __ldg(map + r);
+        const float y = q6k_row_one(w + (size_t) (by_map ? tok : r) * BPR, xe, lane);
+        if (lane == 0) {
+            f.ex[c] = y;
+            c_id[c] = tok;
+        }
     }
     __syncthreads();
     if (warp != 0) return;
-    px::pick<true, true>(f, n, n_tiles, map, part, out_id, out_prob);
+    if (dm == nullptr || !dm->enabled || q_ids == nullptr || q_p == nullptr) {
+        px::pick<true, true>(f, n, n_tiles, map, part, out_id, out_prob);
+        return;
+    }
+    const float ninf = __int_as_float(0xff800000);
+    float bv = ninf;
+    int bi = 0x7fffffff;
+    for (int c = lane; c < n; c += 32)
+        if (f.ex[c] > bv || (f.ex[c] == bv && f.list[c] < bi)) { bv = f.ex[c]; bi = f.list[c]; }
+#pragma unroll
+    for (int o = 16; o; o >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+        const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    }
+    float sum = 0.0f;
+    for (int t = lane; t < n_tiles; t += 32) {
+        const float2 p = __ldcg(&part[t]);
+        if (p.y > 0.0f) sum += p.y * __expf(p.x - bv);
+    }
+    for (int c = lane; c < n; c += 32) sum += __expf(f.ex[c] - bv) - __expf(f.lp[c] - bv);
+#pragma unroll
+    for (int o = 16; o; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    if (lane == 0) {
+        sum = fmaxf(sum, 1.0f);
+        mtp_draw_from_cands(c_id, f.ex, n, bv, sum, dm, draw_step, out_id, out_prob, q_ids, q_p);
+    }
+}
+
+// Single-block fallback for Tier 1 / full-logits MTP head: handles both greedy and stochastic draw without re-capture.
+__global__ void __launch_bounds__(512) mtp_logits_draw_kernel(const float* __restrict__ logits, int n_rows,
+                                                              const int32_t* __restrict__ map,
+                                                              const MtpDrawMeta* __restrict__ dm, int draw_step,
+                                                              int* __restrict__ out_id, float* __restrict__ out_prob,
+                                                              int32_t* __restrict__ q_ids, float* __restrict__ q_p) {
+    __shared__ float wmax[16];
+    __shared__ int32_t wid[16];
+    __shared__ float wsum[16];
+    __shared__ float top_ex[64];
+    __shared__ int32_t top_id[64];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const float ninf = __int_as_float(0xff800000);
+    const bool stoch = dm != nullptr && dm->enabled && q_ids != nullptr && q_p != nullptr;
+
+    float bv = ninf;
+    int32_t bi = 0x7fffffff;
+    for (int i = tid; i < n_rows; i += 512) {
+        const int32_t tok = map != nullptr ? map[i] : i;
+        if (tok < 0) continue;
+        const float v = logits[i];
+        if (v > bv || (v == bv && i < bi)) { bv = v; bi = i; }
+    }
+#pragma unroll
+    for (int o = 16; o; o >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+        const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, o);
+        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    }
+    if (lane == 0) { wmax[warp] = bv; wid[warp] = bi; }
+    __syncthreads();
+    if (warp == 0) {
+        float v = lane < 16 ? wmax[lane] : ninf;
+        int32_t idx = lane < 16 ? wid[lane] : 0x7fffffff;
+#pragma unroll
+        for (int o = 8; o; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, v, o);
+            const int32_t oi = __shfl_xor_sync(0xffffffffu, idx, o);
+            if (ov > v || (ov == v && oi < idx)) { v = ov; idx = oi; }
+        }
+        if (lane == 0) { wmax[0] = v; wid[0] = idx; }
+    }
+    __syncthreads();
+    const float gmax = wmax[0];
+    const int32_t gbest = wid[0];
+
+    float ls = 0.0f;
+    // Also track each thread's best-1 for stochastic candidate harvesting (or per-warp top-4 in pass 2)
+    for (int i = tid; i < n_rows; i += 512) {
+        const int32_t tok = map != nullptr ? map[i] : i;
+        if (tok < 0) continue;
+        const float v = logits[i];
+        if (v > ninf) ls += __expf(v - gmax);
+    }
+#pragma unroll
+    for (int o = 16; o; o >>= 1) ls += __shfl_xor_sync(0xffffffffu, ls, o);
+    if (lane == 0) wsum[warp] = ls;
+    __syncthreads();
+    if (warp == 0) {
+        float s = lane < 16 ? wsum[lane] : 0.0f;
+#pragma unroll
+        for (int o = 8; o; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+        if (lane == 0) wsum[0] = fmaxf(s, 1.0f);
+    }
+    __syncthreads();
+    const float gsum = wsum[0];
+
+    if (!stoch) {
+        if (tid == 0) {
+            const int32_t id = (gbest < 0x7fffffff) ? (map != nullptr ? map[gbest] : gbest) : 0;
+            *out_id = id < 0 ? 0 : id;
+            *out_prob = gbest < 0x7fffffff ? (1.0f / gsum) : 1.0f;
+        }
+        return;
+    }
+
+    // Stochastic mode: each of the 16 warps finds its top-4 distinct rows -> 64 candidates in shared memory
+    int32_t picked[4] = {-1, -1, -1, -1};
+    for (int k = 0; k < 4; ++k) {
+        float tv = ninf;
+        int32_t ti = -1;
+        for (int i = tid; i < n_rows; i += 512) {
+            const int32_t tok = map != nullptr ? map[i] : i;
+            if (tok < 0) continue;
+            bool used = false;
+            for (int p = 0; p < k; ++p) if (picked[p] == i) { used = true; break; }
+            if (used) continue;
+            const float v = logits[i];
+            if (v > tv || (v == tv && (ti < 0 || i < ti))) { tv = v; ti = i; }
+        }
+#pragma unroll
+        for (int o = 16; o; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, tv, o);
+            const int32_t oi = __shfl_xor_sync(0xffffffffu, ti, o);
+            if (ov > tv || (ov == tv && oi >= 0 && (ti < 0 || oi < ti))) { tv = ov; ti = oi; }
+        }
+        picked[k] = ti;
+        if (lane == 0) {
+            top_ex[warp * 4 + k] = tv;
+            top_id[warp * 4 + k] = (ti >= 0) ? (map != nullptr ? map[ti] : ti) : -1;
+        }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        mtp_draw_from_cands(top_id, top_ex, 64, gmax, gsum, dm, draw_step, out_id, out_prob, q_ids, q_p);
+    }
 }
 
 // ---- the verify head: a 2-bit copy of every row scored on the tensor cores, then exact rescoring near the top
@@ -753,7 +993,8 @@ void q6k_proxy_pack(const void* q6k_rows, int64_t row0, int64_t n, void* proxy, 
 }
 
 bool q6k_proxy_top1(const void* proxy, const void* q6k_rows, const void* x_q8_1, int n_rows, int64_t n_cap,
-                    const int32_t* map, int* out_id, float* out_prob, void* scratch, void* stream, bool rows_by_map) {
+                    const int32_t* map, int* out_id, float* out_prob, void* scratch, void* stream, bool rows_by_map,
+                    const MtpDrawMeta* draw_meta, int draw_step, int32_t* q_ids, float* q_p) {
     if (n_rows <= 0 || n_rows > n_cap || !proxy || !q6k_rows || !x_q8_1 || !map || !out_id || !out_prob || !scratch)
         return false;
     const int tiles = (int) px::tiles(n_rows);
@@ -765,10 +1006,23 @@ bool q6k_proxy_top1(const void* proxy, const void* q6k_rows, const void* x_q8_1,
                (const px::X81*) x_q8_1, n_rows, map, cand, part);
     launch_pdl(q6k_proxy_final_kernel, dim3(1), dim3(512), 0, (cudaStream_t) stream, (const Q6KBlock*) q6k_rows,
                (const Q81Block*) x_q8_1, tiles, map, (const float2*) cand, (const float2*) part, out_id, out_prob,
-               rows_by_map ? 1 : 0);
+               rows_by_map ? 1 : 0, draw_meta, draw_step, q_ids, q_p);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "q6k_proxy_top1: %s", cudaGetErrorString(e));
+        std::exit(1);
+    }
+    return true;
+}
+
+bool mtp_logits_draw(const float* logits, int n_rows, const int32_t* map, const MtpDrawMeta* draw_meta,
+                     int draw_step, int* out_id, float* out_prob, int32_t* q_ids, float* q_p, void* stream) {
+    if (n_rows <= 0 || !logits || !out_id || !out_prob) return false;
+    mtp_logits_draw_kernel<<<1, 512, 0, (cudaStream_t) stream>>>(logits, n_rows, map, draw_meta, draw_step, out_id,
+                                                                 out_prob, q_ids, q_p);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        basalt::log::error("basalt", "mtp_logits_draw: %s", cudaGetErrorString(e));
         std::exit(1);
     }
     return true;

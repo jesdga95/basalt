@@ -80,6 +80,16 @@ Result QfnEngine::solo_window(int b, const basalt::model::DecodeRequest& r) {
     sp.greedy = true;
     if (r.sampling != nullptr) sp = *r.sampling;
     ver.set_sampling(sp);
+    int drawn = 0;
+    if (o.stochastic_mtp && r.drawn_drafts && sp.draw_drafts && !sp.greedy && sp.temperature > 0.0f &&
+        solo_draw_pos_ == r.pos && solo_draw_anchor_ == r.tokens[0]) {
+        const int limit = std::min(solo_n_, r.n_tokens - 1);
+        while (drawn < limit && solo_draft_[drawn] == r.tokens[drawn + 1]) ++drawn;
+    }
+    solo_draw_pos_ = -1;
+    ver.set_drawn_drafts(drawn > 0 ? mtp.q_ids_device() : nullptr,
+                         drawn > 0 ? mtp.q_p_device() : nullptr, drawn > 0 ? mtp.q_n() : 0, drawn);
+    solo_sampling_ = sp;
     // a list longer than the top_k kernels keep is sampled through sorted rows: their buffers before the window
     if (!sp.greedy && basalt::kernels::sampler_list_len(sp.top_k, (int) n_vocab) > basalt::kernels::kSamplerNarrowMax &&
         (!ver.reserve_wide_sampler(e) || (pipe_on && !ver_b.reserve_wide_sampler(e))))
@@ -143,6 +153,7 @@ Result QfnEngine::solo_draft(int32_t anchor, int64_t pos, int n) {
     (void) n;
     std::string e;
     solo_n_ = 0;
+    solo_draw_pos_ = -1;
     if (df_on) return solo_draft_block(anchor, pos);
     if (!mtp_on) return {Status::NotImplemented, "this model has no drafter"};
     const int a = solo_kept_ - 1;
@@ -150,6 +161,9 @@ Result QfnEngine::solo_draft(int32_t anchor, int64_t pos, int n) {
     solo_out[a] = anchor;
     mtp.set_cum_th(solo_cum_.th());
     mtp.set_host_th(solo_cum_.th());
+    const bool draw = o.stochastic_mtp && solo_sampling_.draw_drafts &&
+        basalt::kernels::sampler_list_len(solo_sampling_.top_k, (int) n_vocab) <= basalt::kernels::kSamplerNarrowMax;
+    mtp.set_draw_sampling(solo_sampling_, draw);
     if (const int32_t* top = ver.top_ids()) mtp.note_candidates(top, (a + 1) * basalt::core::Verifier::kTopIds);
     std::string ce;
     bool flushed = true;
@@ -162,6 +176,10 @@ Result QfnEngine::solo_draft(int32_t anchor, int64_t pos, int n) {
     if (!drafted) return {Status::Error, e};
     if (!flushed || !ver.commit_flush(ce)) return {Status::Error, ce};
     solo_n_ = solo_chain_;
+    if (mtp.stoch_enabled()) {
+        solo_draw_pos_ = pos;
+        solo_draw_anchor_ = anchor;
+    }
     return {};
 }
 

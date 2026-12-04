@@ -497,6 +497,9 @@ private:
     int32_t solo_out[basalt::kernels::kVerifySegMaxT] = {};
     int solo_rows_ = 0, solo_T_ = 0;
     int64_t solo_pos_ = 0;
+    int64_t solo_draw_pos_ = -1;
+    int32_t solo_draw_anchor_ = -1;
+    basalt::kernels::SamplerParams solo_sampling_{};
     int32_t solo_draft_[basalt::core::kMtpChainMax + 16] = {};
     float solo_conf_[basalt::core::kMtpChainMax + 16] = {};
     int solo_n_ = 0, solo_chain_ = 0, solo_kept_ = 1;

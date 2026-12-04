@@ -27,7 +27,7 @@ bool mapped(size_t bytes, void** h, void** d) {
 }  // namespace
 
 bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionState& ss, int max_t, LoadPlan& plan, std::string& err,
-                      int64_t window) {
+                      int64_t window, bool stochastic) {
     cudaGetDevice(&device_);   // a layer split's last stage on another GPU: the drafter lives there
     g_ = &g;
     ss_ = &ss;
@@ -242,7 +242,8 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
               mapped(R2 * NH * 4 + 64, (void**) &h_pos_, (void**) &m_pos_) &&
               mapped(64, (void**) &h_row_, (void**) &m_row_) &&
               mapped(T * 4 + 64, (void**) &h_out_, (void**) &m_out_) &&
-              mapped(T * 4 + 64, (void**) &h_prob_, (void**) &m_prob_);
+              mapped(T * 4 + 64, (void**) &h_prob_, (void**) &m_prob_) &&
+              (!stochastic || mapped(sizeof(basalt::kernels::MtpDrawMeta), (void**) &h_draw_meta_, (void**) &m_draw_meta_));
     if (!ok) { err = "mtp: mapped staging failed"; return false; }
     auto carve = [&](Bump& b) {
         tok_ = b.take<int32_t>(T); step_ = b.take<int32_t>(R2 * 4); pos_ = b.take<int32_t>(R2 * NH); row_ = b.take<int32_t>(4);
@@ -271,6 +272,10 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
         sh_scratch_ = (float*) b.take<uint8_t>(basalt::kernels::shared_expert_scratch_bytes(g.n_ff));
         out_ids_ = b.take<int32_t>(T + 4);
         probs_ = b.take<float>(T + 4);
+        if (stochastic) {
+            q_ids_d_ = b.take<int32_t>(kMtpChainMax * basalt::kernels::kMtpDrawTopK);
+            q_p_d_ = b.take<float>(kMtpChainMax * basalt::kernels::kMtpDrawTopK);
+        }
         dummy_inj_ = b.take<float>(HC);
     };
     Bump count;
