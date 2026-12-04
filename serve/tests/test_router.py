@@ -130,9 +130,9 @@ class Base(unittest.TestCase):
     def chat(self, name, path="/v1/chat/completions"):
         return self.post(path, {**ROUTES[path], "model": name})
 
-    def chat_later(self, name, out=None, key=None):
+    def chat_later(self, name, out=None, key=None, **fields):
         def run():
-            result = self.chat(name)
+            result = self.post("/v1/chat/completions", {**ROUTES["/v1/chat/completions"], "model": name, **fields})
             if out is not None:
                 out[key if key is not None else name] = result
         t = threading.Thread(target=run, daemon=True)
@@ -172,7 +172,7 @@ class PoolRouting(Base):
         self.engines["A replica"].release.clear()
         first = self.chat_later("A", replies, "first")
         self.wait_until(lambda: self.engines["A"].generating == 1)
-        second = self.chat_later("A", replies, "second")
+        second = self.chat_later("A", replies, "second", session_id="independent-chat")
         self.wait_until(lambda: self.engines["A replica"].generating == 1)
         status, models, _ = self.get("/v1/models")
         self.assertEqual(status, 200)
@@ -195,6 +195,60 @@ class PoolRouting(Base):
         self.assertEqual(self.order(), [("start", "A"), ("start", "A replica"),
                                         ("end", "A"), ("end", "A replica"), ("start", "B")])
         self.assertEqual(self.get("/metrics?model=A")[1]["totals"]["requests"], 2)
+
+    def test_session_follows_last_replica_until_load_gap_is_two(self):
+        primary = self.svcs["A"]
+        replica = self.router.pools[primary][1]
+
+        def join(session=None):
+            turn = self.router.join(primary, generation=True, session=session)
+            self.assertTrue(self.router.wait(turn, 5))
+            return turn
+
+        busy = join()
+        first = join("conversation")
+        self.assertIs(first.replica, replica)
+        self.router.leave(busy)
+        second = join("conversation")
+        self.assertIs(second.replica, replica)  # preferred GPU has one extra request
+        spill = join("conversation")
+        self.assertIs(spill.replica, primary)  # preferred GPU has two extra requests
+        for turn in (first, second, spill):
+            self.router.leave(turn)
+        followup = join("conversation")
+        self.assertIs(followup.replica, primary)
+        self.router.leave(followup)
+
+    def test_anonymous_followup_uses_longest_prompt_prefix(self):
+        primary = self.svcs["A"]
+        replica = self.router.pools[primary][1]
+
+        def join(prefix):
+            turn = self.router.join(primary, generation=True, prefix=prefix)
+            self.assertTrue(self.router.wait(turn, 5))
+            return turn
+
+        shared = "System prompt shared by multiple conversations. "
+        other = join(shared + "Explain the surface of Venus.")
+        busy = join("Unrelated question about an operating system.")
+        self.assertIs(busy.replica, replica)
+        more = join("What is the average depth of the Pacific?")
+        self.assertIs(more.replica, primary)
+        first = join(shared + "Explain the rings of Saturn.")
+        # Equal pressure still prefers the replica that has the shared prefix.
+        self.assertIs(first.replica, primary)
+        for turn in (other, busy, more, first):
+            self.router.leave(turn)
+        # Two in flight on the primary are enough to spill to the other card.
+        other = join("Independent question about coral reefs.")
+        first = join(shared + "Explain the rings of Saturn.")
+        seed = join(shared + "Explain the rings of Saturn. How old are they?")
+        self.assertIs(seed.replica, replica)
+        for turn in (other, first, seed):
+            self.router.leave(turn)
+        followup = join(shared + "Explain the rings of Saturn. How old are they? How do we know?")
+        self.assertIs(followup.replica, replica)
+        self.router.leave(followup)
 
     def test_partial_load_is_released_and_retried(self):
         self.engines["A replica"].fail = "replica failed"

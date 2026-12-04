@@ -59,8 +59,10 @@ its own model and KV cache. Slot limits such as `parallel` and `max-running` app
 `gpu-share` setting.
 
 Clients use the same model alias for every request. The server sends each request to the replica with the fewest
-outstanding requests. Session identifiers break ties to help reuse cached prompts. Each response is generated on one GPU,
-so higher throughput comes from concurrent requests. `/metrics` reports the aggregate generation rate and each replica's
+outstanding requests when it has no affinity. A session ID keeps the conversation on the last replica that served it.
+Without a session ID, the server prefers the replica with the longest recently seen prompt prefix. Both preferences
+yield when the preferred replica has at least two more outstanding requests than the least busy replica. Each response
+is generated on one GPU, so higher throughput comes from concurrent requests. `/metrics` reports the aggregate generation rate and each replica's
 GPU and state. When the router switches to another configured model, it waits for requests on every replica to finish.
 
 ## Shares

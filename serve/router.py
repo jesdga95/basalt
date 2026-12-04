@@ -30,17 +30,39 @@ PARK_BUSY_WAIT_S = 3.0      # a model's last request may still be closing its bo
 GUARD_BEAT_S = 2.0          # how often the RAM floor is checked while models are parked
 
 
+POOL_SESSION_LIMIT = 1024
+POOL_PREFIX_LIMIT = 16
+POOL_PREFIX_CHARS = 4096
+
+
+def prefix_length(prompt: str, previous: str) -> int:
+    """Find the shared prefix, ignoring short incidental matches."""
+    if prompt == previous:
+        return len(prompt)
+    low, high = 32, min(len(prompt), len(previous))
+    if high < low or not previous.startswith(prompt[:low]):
+        return 0
+    while low < high:
+        middle = (low + high + 1) // 2
+        if previous.startswith(prompt[:middle]):
+            low = middle
+        else:
+            high = middle - 1
+    return low
+
+
 def gib(mib: int) -> str:
     return f"{mib / 1024:.1f} GiB"
 
 
 class Turn:
     """A request's place: waiting in the queue, then granted until it leaves. A preload holds nothing once granted."""
-    __slots__ = ("svc", "state", "error", "holds", "at", "replica", "generation", "session")
+    __slots__ = ("svc", "state", "error", "holds", "at", "replica", "generation", "session", "prefix")
 
-    def __init__(self, svc, holds: bool = True, *, generation: bool = False, session: str | None = None):
+    def __init__(self, svc, holds: bool = True, *, generation: bool = False, session: bytes | None = None, prefix: str = ""):
         self.svc, self.holds, self.state, self.error, self.at = svc, holds, WAITING, None, time.time()
         self.replica, self.generation, self.session = svc, generation, session
+        self.prefix = prefix[:POOL_PREFIX_CHARS]
 
 
 def load_failure(name: str, e: Exception) -> Exception:
@@ -61,6 +83,8 @@ class Router:
         self.engines = [r for s in self.services for r in self.replicas_for(s)]
         self.primary = {r: s for s, replicas in self.pools.items() for r in replicas}
         self.in_flight = collections.Counter()
+        self.pool_sessions = collections.defaultdict(collections.OrderedDict)
+        self.pool_prefixes = collections.defaultdict(lambda: collections.deque(maxlen=POOL_PREFIX_LIMIT))
         self.cache = ModelCache(cache_mib) if cache_mib else None
         self.ram_floor_mib = ram_floor_mib
         self.park_lock = threading.RLock()              # the cache's books and the engines it ends
@@ -218,9 +242,11 @@ class Router:
         startup = {"startup": self.registry.status()} if self.registry is not None else {}
         return {**m, "models": self.models(), "swap": self.swap_status(), **startup}
 
-    def join(self, svc, *, generation: bool = False, session: str | None = None) -> Turn:
+    def join(self, svc, *, generation: bool = False, session: str | None = None, prefix: str = "") -> Turn:
         """Take a turn for a model. Select the generation replica when the turn is granted."""
-        turn = Turn(svc, generation=generation, session=session)
+        key = hashlib.blake2b(session.encode("utf-8", "surrogatepass"), digest_size=16).digest() if (
+            session and svc in self.pools) else None
+        turn = Turn(svc, generation=generation, session=key, prefix=prefix)
         with self.cv:
             if self.stopping:
                 turn.state, turn.error = FAILED, EngineDied("the server is stopping")
@@ -452,12 +478,32 @@ class Router:
     def _grant(self, turn: Turn) -> None:
         replicas = self.pools.get(turn.svc)
         if replicas and turn.generation:
-            preferred = 0
+            least = min(replicas, key=self.in_flight.__getitem__)
+            preferred = None
             if turn.session:
-                digest = hashlib.blake2b(turn.session.encode("utf-8", "surrogatepass"), digest_size=8).digest()
-                preferred = int.from_bytes(digest, "big") % len(replicas)
-            choices = replicas[preferred:] + replicas[:preferred]
-            turn.replica = min(choices, key=self.in_flight.__getitem__)
+                sessions = self.pool_sessions[turn.svc]
+                preferred = sessions.get(turn.session)
+            elif turn.prefix:
+                def affinity(replica):
+                    length = max((prefix_length(turn.prefix, p) for p in self.pool_prefixes[replica]), default=0)
+                    return length, -self.in_flight[replica]
+
+                best, candidate = max(((affinity(r), r) for r in replicas), key=lambda item: item[0])
+                if best[0]:
+                    preferred = candidate
+            turn.replica = least
+            if preferred is not None and self.in_flight[preferred] < self.in_flight[least] + 2:
+                turn.replica = preferred
+            if turn.session:
+                sessions[turn.session] = turn.replica
+                sessions.move_to_end(turn.session)
+                if len(sessions) > POOL_SESSION_LIMIT:
+                    sessions.popitem(last=False)
+            elif turn.prefix:
+                recent = self.pool_prefixes[turn.replica]
+                if turn.prefix in recent:
+                    recent.remove(turn.prefix)
+                recent.append(turn.prefix)
             self.in_flight[turn.replica] += 1
         turn.state = GRANTED
         self.running += bool(turn.holds)
