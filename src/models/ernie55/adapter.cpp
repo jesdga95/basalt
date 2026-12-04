@@ -48,6 +48,7 @@ public:
         f.param_close = "</parameter>";
         f.text_end = "</parameter>";
         f.calls_share_block = true;
+        f.sorted_args = true;
         f.trigger = "<ernie:tool_call>";
         return f;
     }
@@ -61,7 +62,7 @@ public:
 
     PreTokenizer pretokenizer() const override { return {"ernie55", pretok_ernie55}; }
     program::GpuModes gpu_modes() const override { return {kMaxSecondCards + 1, 2, 0}; }
-    int max_slots() const override { return 8; }
+    int max_slots() const override { return 1; }   // one slot: no slot flags
     const char* model_name(const core::Json&) const override { return "ERNIE-5.5-Flash"; }
     const char* community_kv() const override { return "fp8"; }
 

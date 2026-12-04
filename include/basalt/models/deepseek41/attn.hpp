@@ -2,8 +2,9 @@
 // the window and the selected compressed latents with an attention sink, the inverse RoPE, and the grouped low-rank
 // output projection.
 //
-// All activations are fp32 device pointers; a call takes T tokens (1..8) and the result for a token does not depend
-// on T or on the token's place in the call. Dense projections run basalt::kernels::native_mmvq on the GGUF blocks.
+// All activations are fp32 device pointers; a call takes T tokens (1..8; the projections up to kAttnMaxRows) and the
+// result for a token does not depend on T or on the token's place in the call. Dense projections run
+// basalt::kernels::native_mmvq on the GGUF blocks.
 // Every launch enqueues on `stream`, which must be non-null (native_mmvq's rule).
 //
 // Layout summary (details in the function comments):
@@ -29,7 +30,8 @@ constexpr int kAttnGroups = 8;
 constexpr int kAttnGroupIn = kAttnHeads * kAttnHeadDim / kAttnGroups;   ///< 4096
 constexpr int kAttnOutRank = 1024;                     ///< per group
 constexpr int kAttnWindow = 128;
-constexpr int kAttnMaxTokens = 8;
+constexpr int kAttnMaxTokens = 8;                      ///< tokens of a sparse_mqa call (a session's window)
+constexpr int kAttnMaxRows = 64;                       ///< rows of q_latent, q_heads and attn_out (a batch window's)
 constexpr int kAttnChunk = 64;                         ///< keys per partial-attention block
 
 // ---- RoPE -------------------------------------------------------------------------------------------------------

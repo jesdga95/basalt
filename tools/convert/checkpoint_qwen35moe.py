@@ -11,7 +11,9 @@ checkpoint_qwen35.py; what is added:
                                  ffn_gate_inp_shexp (the shared expert's gate, BF16)
 
 The checkpoint stores a layer's experts fused: `mlp.experts.gate_up_proj` [experts, 2 ff, hidden] with the gate rows first,
-`mlp.experts.down_proj` [experts, hidden, ff]. Needs numpy.
+`mlp.experts.down_proj` [experts, hidden, ff]; or, for the next-token block of some checkpoints, one by one:
+`mlp.experts.{e}.gate_proj.weight`, `.up_proj.weight` [ff, hidden] and `.down_proj.weight` [hidden, ff], read the same way.
+Needs numpy.
 """
 from __future__ import annotations
 
@@ -41,13 +43,12 @@ EXPERT_KEYS = ("mlp.experts.gate_up_proj", "mlp.experts.down_proj")
 
 
 def _expert_job(args):
-    """Blobs of experts [e0, e1) of one layer: each [gate | up | down] NVFP4 blocks and the FP32 scale tail."""
-    gu_path, gu_off, dn_path, dn_off, ff, hidden, e0, e1, pad = args
+    """Blobs of a run of experts of one layer: each [gate | up | down] NVFP4 blocks and the FP32 scale tail. `experts`
+    holds each expert's (path, offset) of its gate, up and down matrices."""
+    experts, ff, hidden, pad = args
     out = []
-    for e in range(e0, e1):
-        mats = ((gu_path, gu_off + (2 * e) * ff * hidden * 2, ff, hidden),
-                (gu_path, gu_off + (2 * e + 1) * ff * hidden * 2, ff, hidden),
-                (dn_path, dn_off + e * hidden * ff * 2, hidden, ff))
+    for e, ((gp, go), (up, uo), (dp, do)) in experts:
+        mats = ((gp, go, ff, hidden), (up, uo, ff, hidden), (dp, do, hidden, ff))
         tail = []
         for path, off, rows, cols in mats:
             u = np.fromfile(path, dtype="<u2", count=rows * cols, offset=off)
@@ -78,7 +79,8 @@ class MoePlan(Q.Plan):
 
     def __init__(self, ck, head=None):
         tc = ck.text
-        self.experts = {}      # layer id (block_count for the next-token block) -> (gate_up_proj, down_proj) tensor names
+        self.experts = {}      # layer id (block_count for the next-token block) -> (gate_up_proj, down_proj) tensor
+                               # names, or the layer's prefix when its experts are stored one by one
         self.n_expert, self.ff, self.hidden = int(tc["num_experts"]), int(tc["moe_intermediate_size"]), int(tc["hidden_size"])
         if int(tc["num_experts_per_tok"]) > self.n_expert or int(tc.get("shared_expert_intermediate_size", 0)) != self.ff:
             raise S.ConvertError("config.json: the routed and shared experts differ in width, which the pack does not hold")
@@ -86,6 +88,13 @@ class MoePlan(Q.Plan):
         for layer, prefix in [(l, f"{LAYER_PREFIX}{l}.") for l in range(n_layers)] + \
                 ([(n_layers, MTP_PREFIX)] if int(tc.get("mtp_num_hidden_layers", 0)) == 1 else []):
             names = tuple(prefix + k for k in EXPERT_KEYS)
+            if names[0] not in ck.t and prefix + "mlp.experts.0.gate_proj.weight" in ck.t:   # the experts one by one
+                for e in range(self.n_expert):
+                    for k, shape in (("gate_proj", (self.ff, self.hidden)), ("up_proj", (self.ff, self.hidden)),
+                                     ("down_proj", (self.hidden, self.ff))):
+                        ck.need(f"{prefix}mlp.experts.{e}.{k}.weight", "BF16", shape)
+                self.experts[layer] = prefix
+                continue
             ck.need(names[0], "BF16", (self.n_expert, 2 * self.ff, self.hidden))
             ck.need(names[1], "BF16", (self.n_expert, self.hidden, self.ff))
             self.experts[layer] = names
@@ -111,14 +120,23 @@ class MoePlan(Q.Plan):
         })
         return kv
 
+    def _expert_mats(self, layer, e):
+        """Expert e's gate, up and down matrices of a layer as (path, offset)."""
+        src, ff, hidden = self.experts[layer], self.ff, self.hidden
+        if isinstance(src, str):
+            return tuple((str(p), off) for p, off in (self.ck.t[f"{src}mlp.experts.{e}.{k}.weight"][:2]
+                                                      for k in ("gate_proj", "up_proj", "down_proj")))
+        gp, goff = self.ck.t[src[0]][:2]
+        dp, doff = self.ck.t[src[1]][:2]
+        return ((str(gp), goff + (2 * e) * ff * hidden * 2), (str(gp), goff + (2 * e + 1) * ff * hidden * 2),
+                (str(dp), doff + e * hidden * ff * 2))
+
     def _chunks(self, pool, layers):
         def jobs():
             for l in layers:
-                gu, dn = self.experts[l]
-                gp, goff = self.ck.t[gu][:2]
-                dp, doff = self.ck.t[dn][:2]
-                for e in range(0, self.n_expert, EXPERTS_PER_JOB):
-                    yield (str(gp), goff, str(dp), doff, self.ff, self.hidden, e, min(e + EXPERTS_PER_JOB, self.n_expert), self.pad)
+                for e0 in range(0, self.n_expert, EXPERTS_PER_JOB):
+                    run = [(e, self._expert_mats(l, e)) for e in range(e0, min(e0 + EXPERTS_PER_JOB, self.n_expert))]
+                    yield (run, self.ff, self.hidden, self.pad)
         for b in S.bounded_imap(pool, _expert_job, jobs(), 4 * 24):
             if isinstance(b, str):
                 raise S.ConvertError(b)

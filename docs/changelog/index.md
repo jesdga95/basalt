@@ -4,7 +4,8 @@ Releases, newest first. Versions are 0.x: a minor release adds a model or anothe
 
 | Release | Date | Summary |
 | --- | --- | --- |
-| [0.6.2](0.6.2.md) | TODO date | The CPU governor stops handing expert workers to the engine's own CPU, and takes one back when the machine has room beside a neighbour that stays busy. No flag or config key changes. |
+| [0.6.3](0.6.3.md) | TODO | The CPU governor (`--cpu-governor`) stops shedding against the engine's own CPU and takes its workers back while a busy neighbour runs, so a served machine no longer lives on a thinned pool; every ~30 s it logs what it saw. |
+| [0.6.2](0.6.2.md) | 2026-12-02 | 0.6.1 with one fix: DeepSeek-V4.1-Flash no longer answers text that was never sent (Engram rows overwritten before their layer read them). |
 | [0.6.1](0.6.1.md) | 2026-12-01 | Qwen3.6-35B-A3B and GLM-5.3-Flash join; `--gpu-mode split` on DeepSeek-V4.1-Flash, ERNIE-5.5-Flash and Hy4-flash, three or more cards on Qwen3.8-27B; Inkling 2 Mini decodes faster and loads a small card's context again; raw text completions. |
 | [0.6.0](0.6.0.md) | 2026-11-28 | Gemma 4 (26B A4B, 31B, 12B) and ERNIE-5.5-Flash join; Inkling 2 Mini serves 64 requests at once on one card; Arm64 and the DGX Spark; the quality suite; breaking: `-DBASALT_MODELS` is required and `--slot-full-context` is gone. |
 | [0.5.7](0.5.7.md) | 2026-11-23 | Breaking: `gpu`, `gpu-mode` and `gpu-share` replace every model's own multi-GPU logic (`gpu: auto` is gone, a list of cards needs a mode); peer and split on the 27B and Inkling 2 Mini, one shared layer and a conformance check for every model. |

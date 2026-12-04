@@ -1,13 +1,20 @@
 // The whole start of a Flash-Next engine, in order: its stack frames hold the resources while the server runs.
+#include <cuda_runtime.h>
+
 #include "basalt/core/diag.hpp"
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/core/device.hpp"
+#include "basalt/core/prompt_stage.hpp"
 #include "basalt/core/shipped_profiles.hpp"
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
+#include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/platform/compiler.hpp"
 #include "basalt/platform/file.hpp"
 #include "context.hpp"
 #include "../../../program/generate/run.hpp"
 #include "models/qwen4exp/adapter.hpp"
+#include "models/qwen4exp/meta.hpp"
 
 namespace basalt::models::qwen4exp {
 
@@ -18,6 +25,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     std::string& ppl_out = o.ppl_out;
     basalt::core::ModelSources srcs;
     basalt::core::ModelFile model_file;
+    bool dense_pack = false;   // no routed experts: none of the expert tiers, cache, pool or peers exist
     {
         std::string merr;
         if (!model_file.open(o.model, merr) || !model_file.load_meta(merr) || !model_file.register_gguf_view(merr)) {
@@ -26,14 +34,39 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         basalt::core::model_sources(model_file, srcs);
         // the source tensors (embedding, PLE table, native projections, head) are served through the GGUF view of the file
         o.native_shards = {o.model};
-        if (srcs.dense.empty() || srcs.dense_index.empty() || srcs.experts.empty() || srcs.experts_layout.empty() ||
-            srcs.hc8.empty()) {
-            return fatal_start_error(o.model + " lacks the dense, dense.index, experts, experts.layout or hc8 section");
+        // a dense model (no qwen4exp.expert_count) has no experts section; the pack's metadata says which it is
+        {
+            basalt::core::ModelGeometry gm;
+            try {
+                const basalt::GgufFile pack_meta(o.native_shards.front());
+                if (const std::string refused = geometry_from_meta(pack_meta, gm); !refused.empty())
+                    return fatal_start_error(o.model + ": " + refused);
+            } catch (const std::exception& e) {
+                return fatal_start_error(o.model + ": " + e.what());
+            }
+            dense_pack = gm.dense();
+            if (dense_pack) {   // nothing of the expert machinery exists: its options mean nothing
+                o.expert_cache = 0;
+                o.no_pool = true;
+                o.resident_cpu_experts = false;
+                o.mmap_experts = false;
+                o.adapt_every = 0;
+                o.expert_profile_save.clear();
+            }
         }
+        if (srcs.dense.empty() || srcs.dense_index.empty() || srcs.hc8.empty() ||
+            (!dense_pack && (srcs.experts.empty() || srcs.experts_layout.empty()))) {
+            return fatal_start_error(o.model + (dense_pack ? " lacks the dense, dense.index or hc8 section"
+                                                           : " lacks the dense, dense.index, experts, experts.layout or hc8 section"));
+        }
+        if (dense_pack && !srcs.experts.empty())
+            return fatal_start_error(o.model + " is a dense model (no expert_count) and has an experts section");
         if (!srcs.mtp_dense.empty() && !srcs.mtp_dense_index.empty() && !srcs.mtp_experts.empty()) o.mtp = o.model;
         // the expert profile: the one --expert-profile names, else the engine's for this model when it has one
         uint64_t prof_bytes = 0;
-        if (!o.expert_profile.empty()) {
+        if (dense_pack) {
+            o.expert_profile.clear();
+        } else if (!o.expert_profile.empty()) {
             if (!basalt::platform::file_size(o.expert_profile, prof_bytes) || prof_bytes == 0) {
                 return fatal_start_error("--expert-profile " + o.expert_profile + ": no such file, or it is empty");
             }
@@ -66,6 +99,8 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     // touched). Peer: the cards after the main one hold the expert tier and read prompt stages; split: they run the later
     // layers, cut by the shares once the weights' sizes are known (layer_plan).
     const bool split_mode = o.gpus.mode == basalt::program::GpuMode::Split;
+    if (dense_pack && o.gpus.mode != basalt::program::GpuMode::One)
+        return fatal_start_error(o.model + " is a dense model: it runs on one GPU (--gpu-mode peer places experts, and layer split is not built for it yet)");
     // --diag-main-card-bits (the bitwise A/B against one card): a split card divides its kernels' work as the main card
     // (CUDA0) does, so a stage on a smaller card computes its bits. Otherwise every card plans by its own SM count
     if (split_mode && basalt::core::diagnostics().main_card_bits) basalt::core::plan_sms_device(0);
@@ -76,7 +111,22 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     // the prompt-time layer split over the expert tier cards (PromptStage), every card a stage; with --batch a read splits
     // only while no slot decodes
     bool split_want = o.serve && o.peer_device >= 1;
+    // a stage reads its layers with the prompt kernels of the main card: a PEER_ADA build has an older card's kernels only for
+    // the expert tier, so such a peer holds experts and no prompt layers
+    for (const int d : o.peer_devices) {
+        int major = 0, minor = 0;
+        if (split_want && cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
+            !basalt::core::cuda_cc_is_ours(major, minor)) {
+            basalt::core::log_prompt_split_off("basalt generate", "CUDA" + std::to_string(d) + " is sm_" +
+                                                                      std::to_string(major * 10 + minor) +
+                                                                      ", the prompt layers' kernels are " +
+                                                                      basalt::core::cuda_cc_name() + " only");
+            split_want = false;
+        }
+    }
     basalt::core::PeerExperts::set_min_scratch((size_t) basalt::kernels::moe_hit_grouped_scratch_bytes(basalt::kernels::cpu::MAXT * 10, basalt::kernels::cpu::H, basalt::kernels::cpu::FF));
+    basalt::core::PeerExperts::set_capacity(64 * 10);   // a wide window's peer entries (QFN: 64 rows of 10 routed experts)
     basalt::core::set_peer_portable(o.peer_device >= 1 || split_mode);   // multi-GPU: the Portable flag on mapped host buffers only with a peer device (before any allocation)
     if (o.serve && o.conversation_cache_disk_mib > 0 && o.conversation_cache_dir.empty()) {
         basalt::log::error("basalt", "--conversation-cache-disk-mib needs --conversation-cache-dir");
@@ -143,10 +193,10 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     const bool no_spec = cli::normalize_speculation_options(o);
     basalt::core::layer_set_shared_early(true);
     {
-        // the source tensors hold the PLE table
+        // the source tensors hold the PLE table (a pack without per-layer embeddings has neither it nor the layer's weights)
         try {
             const basalt::GgufModel model(o.native_shards);
-            if (model.find("per_layer_token_embd.weight") == nullptr) {
+            if (model.find("per_layer_token_embd.weight") == nullptr && model.find("blk.1.ple_key.weight") != nullptr) {
                 basalt::log::error("basalt generate", "%s has no per_layer_token_embd.weight", o.model.c_str());
                 return 2;
             }
@@ -175,11 +225,24 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     // Where the experts live.  The model keeps every quantized tensor in its GGUF form, so its experts run in verify
     // windows only (--spec) and its dense projections, head and embedding come from the source tensors.
     {
-        const basalt::core::ModelGeometry g0;
+        basalt::core::ModelGeometry g0;
+        try {
+            const basalt::GgufFile pack_meta(o.native_shards.front());
+            const std::string refused = geometry_from_meta(pack_meta, g0);
+            if (!refused.empty()) return fatal_start_error(o.model + ": " + refused);
+            select_shape(g0);
+        } catch (const std::exception& e) {
+            return fatal_start_error(o.model + ": " + e.what());
+        }
+        if (g0.dense()) {   // no experts: an empty layout, and none of the checks and the report below
+            basalt::kernels::cpu::expert_layout_none(g0.n_layers);
+            basalt::log::info("basalt generate", "dense model: %lld layers, feed-forward width %lld, no experts", (long long) g0.n_layers,
+                              (long long) g0.n_ff);
+        }
         std::vector<uint8_t> text;
-        bool layout_ok = basalt::core::read_range(srcs.experts_layout, text, err) &&
+        bool layout_ok = g0.dense() || (basalt::core::read_range(srcs.experts_layout, text, err) &&
                          basalt::kernels::cpu::expert_layout_load_text(std::string(text.begin(), text.end()), g0.n_layers,
-                                                                       g0.n_expert, err, g0.n_embd, g0.n_ff);
+                                                                       g0.n_expert, err, g0.n_embd, g0.n_ff));
         if (!layout_ok) {
             return fatal_start_error(err);
         }
@@ -189,7 +252,11 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         const auto& lay = basalt::kernels::cpu::expert_layout();
         for (int64_t l = 0; lay.native && l < (int64_t) lay.fmt.size(); ++l) {
             const auto& f = lay.fmt[(size_t) l];
-            if (!basalt::kernels::native_expert_supported(f.gu_type, f.d_type, f.n_embd, f.n_ff, f.up_type)) {
+            // the EXL3 types are covered by exl3_expert_supported only: the other models' checks must not accept them
+            // (native_fmt: gate, up and down are all EXL3 or none)
+            const bool exl3 = basalt::kernels::cpu::exl3_supported(f.gu_type);
+            if (!(exl3 ? basalt::kernels::exl3_expert_supported(f.gu_type, f.d_type, f.n_embd, f.n_ff)
+                       : basalt::kernels::native_expert_supported(f.gu_type, f.d_type, f.n_embd, f.n_ff, f.up_type))) {
                 char msg[224];
                 std::snprintf(msg, sizeof msg, "layer %lld's experts are %s%s%s/%s (ggml types %d/%d/%d), which "
                                                "this engine has no GPU kernels for: format not supported for decode",
@@ -197,6 +264,14 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                               f.up_type != f.gu_type ? "+" : "",
                               f.up_type != f.gu_type ? basalt::ggml_type_name((uint32_t) f.up_type) : "",
                               basalt::ggml_type_name((uint32_t) f.d_type), f.gu_type, f.up_type, f.d_type);
+                return fatal_start_error(msg);
+            }
+            if ((o.peer_device >= 1 || split_mode) && exl3) {   // peer or split
+                char msg[224];
+                std::snprintf(msg, sizeof msg, "layer %lld's experts are %s/%s: EXL3 experts run on one GPU only "
+                                               "(not with peer or split)",
+                              (long long) l, basalt::ggml_type_name((uint32_t) f.gu_type),
+                              basalt::ggml_type_name((uint32_t) f.d_type));
                 return fatal_start_error(msg);
             }
             // Q6_K experts run on the fast kernels only (decode-once grouped / device-planned tail, MMQ prefill, CPU
@@ -225,7 +300,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                          basalt::ggml_type_name((uint32_t) f.gu_type), mixed ? "+" : "",
                          mixed ? basalt::ggml_type_name((uint32_t) f.up_type) : "",
                          basalt::ggml_type_name((uint32_t) f.d_type), (long long) l, (long long) e,
-                         basalt::kernels::dec_moe_formats_ok(f.gu_type, f.d_type, f.n_embd, f.n_ff, f.up_type)
+                         basalt::kernels::dec_moe_layer_ok(f, o.peer_device >= 1 || split_mode)
                              ? "device-planned tail + grouped kernels" : "grouped kernels",
                          basalt::prefill::mmq::fits(f.gu_type, 2 * f.n_ff) && basalt::prefill::mmq::fits(f.up_type, 2 * f.n_ff) &&
                                  basalt::prefill::mmq::fits(f.d_type, f.n_embd)
@@ -241,6 +316,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         o.pcie_frac = 1.0;
         o.prefill_cpu_share = 0.0;
     }
+    if (dense_pack) o.pcie_frac = 0.0;   // no experts to share over the link
     if (o.pcie_frac < 0.0) {
         const double base = 0.55;
         std::string bursts;
@@ -255,7 +331,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             basalt::log::warn("basalt generate", "PCIe probe failed -> pcie_frac default %.2f", base);
         }
     }
-    if (basalt::platform::kX86 && !basalt::kernels::cpu::cpu_avx512_ok())
+    if (!dense_pack && basalt::platform::kX86 && !basalt::kernels::cpu::cpu_avx512_ok())
         basalt::log::warn("basalt generate", "this CPU has no AVX-512: the expert kernels run on %s "
                              "(multi-token for the i-quant gate/up rows)",
                      !basalt::kernels::cpu::cpu_avx2_ok() ? "ggml-cpu vec_dot (no AVX2)" : "AVX-2");

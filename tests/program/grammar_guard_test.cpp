@@ -71,7 +71,7 @@ struct Draws {
     }
 };
 
-int main() {
+int run_grammar_guard_test() {
     set_test_tool_form();
     const PackVocab pv = load();
     CHECK(pv.vocab->bytes(0) == "{");

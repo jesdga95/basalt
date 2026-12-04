@@ -23,6 +23,7 @@ class Dialect:
     effort_turn = ""                        # a trailing turn that states the reasoning effort ("{}" for its text)
     thinks_in_blocks = False                # its thinking is a block of its reply: the grammar is told when it is off
     minimal_effort = False                  # the template has a `minimal` level (else minimal is thinking off)
+    none_effort = False                     # the template has a `none` level that still opens a short thinking block
     # what the model's template does with a conversation, as llama.cpp's /props `chat_template_caps` names it
     caps = {"supports_tool_calls": False, "supports_parallel_tool_calls": False, "supports_reasoning_effort": False,
             "supports_system_role": False, "supports_preserve_reasoning": False}
@@ -67,8 +68,9 @@ class Dialect:
         raise NotImplementedError
 
 
-def dialect_for(arch: str | None) -> Dialect:
-    """The dialect of a model file's architecture; None (no file: the mock engine) is the plain chat-template one."""
+def dialect_for(arch: str | None, template: str | None = None) -> Dialect:
+    """The dialect of a model file's architecture; None (no file: the mock engine) is the plain chat-template one. `template`
+    is the model's own chat template, which tells Qwen4's from Qwen3.5's (both are architecture qwen4exp)."""
     if arch == "deepseek41":
         from serve.models.deepseek41 import DeepSeek41
         return DeepSeek41()
@@ -88,6 +90,6 @@ def dialect_for(arch: str | None) -> Dialect:
         from serve.models.inkling2 import Inkling2
         return Inkling2()
     if arch in ("qwen4exp", "qwen35", "qwen35moe", None):
-        from serve.models.qwen import Qwen
-        return Qwen()
+        from serve.models.qwen import Qwen, Qwen4, is_qwen4_template
+        return Qwen4() if template is not None and is_qwen4_template(template) else Qwen()
     raise ValueError(f"no dialect for architecture {arch!r}")

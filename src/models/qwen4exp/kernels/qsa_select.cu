@@ -567,7 +567,7 @@ constexpr int MQ = 8;
 
 // Block scores over rows of different sequences: row qi reads its slot's pooled / dead. The queries and the per-row
 // counts are staged once; per (block, row) the arithmetic and its order are block_scores_kernel's.
-constexpr int MQS = kQsaSegMaxRows;
+constexpr int MQS = 16;   // queries of one CTA row
 __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_seg_kernel(QsaSegTable tab,
                                                                             const float* __restrict__ q_idx,
                                                                             const int32_t* __restrict__ steps, int nq,
@@ -579,6 +579,15 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_seg_kernel(QsaS
     __shared__ const float* s_dead[MQS];
     pdl_launch_dependents();
     pdl_wait();
+    {   // this CTA row's queries: rows [y MQS, y MQS + MQS) of the call (a launch of gridDim.y rows scores gridDim.y MQS)
+        const int q0 = (int) blockIdx.y * MQS;
+        if (q0 >= nq) return;
+        tab.rows += q0;
+        q_idx += (size_t) q0 * IDX_HEADS * IDX_DIM;
+        steps += (size_t) q0 * kStepCount;
+        out += (size_t) q0 * max_blocks;
+        nq = nq - q0 < MQS ? nq - q0 : MQS;
+    }
     if (skip_identity) {
         bool all = true;
         for (int q = 0; q < nq; ++q) all = all && steps[q * kStepCount + kStepNKv] <= steps[q * kStepCount + kStepWidth];
@@ -1010,6 +1019,10 @@ void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx
                       int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks,
                       bool skip_identity) {
     if (nq <= 0) return;
+    if (s.idx_dim == 256) {   // Qwen4-MoE's indexer head: the wide kernel (qsa_select_wide.cu)
+        qsa_block_scores_wide(pooled, dead, q_idx, steps, nq, max_blocks, s, scores, stream, active_blocks);
+        return;
+    }
     if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R || nq > 65535) {
         basalt::log::error("basalt", "qsa_block_scores: unsupported indexer geometry");
         std::exit(1);
@@ -1054,11 +1067,15 @@ void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx
 void qsa_block_scores_seg(const QsaSegTable& t, const float* q_idx, const int32_t* steps, int64_t nq, int64_t max_blocks,
                           const QsaShapes& s, float* scores, void* stream, bool skip_identity) {
     if (nq <= 0) return;
-    if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R || nq > MQS || t.n_rows < nq) {
+    if (s.idx_dim == 256) {
+        qsa_block_scores_seg_wide(t, q_idx, steps, nq, max_blocks, s, scores, stream);
+        return;
+    }
+    if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R || nq > 65535 * MQS || t.n_rows < nq) {
         basalt::log::error("basalt", "qsa_block_scores_seg: unsupported indexer geometry or row count");
         std::exit(1);
     }
-    launch_pdl(block_scores_seg_kernel, dim3(256), dim3(SCORE_WARPS * 32), 0, (cudaStream_t) stream, t, q_idx, steps,
+    launch_pdl(block_scores_seg_kernel, dim3(256, (unsigned) ((nq + MQS - 1) / MQS)), dim3(SCORE_WARPS * 32), 0, (cudaStream_t) stream, t, q_idx, steps,
                (int) nq, max_blocks, scores, skip_identity ? 1 : 0);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { basalt::log::error("basalt", "qsa_block_scores_seg: %s", cudaGetErrorString(e)); std::exit(1); }

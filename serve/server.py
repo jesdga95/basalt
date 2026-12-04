@@ -11,6 +11,7 @@ context are rejected with a 400, never truncated.
 """
 from __future__ import annotations
 
+import faulthandler
 import json
 import os
 import signal
@@ -19,6 +20,8 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
+
+faulthandler.enable()   # a segfault leaves a Python traceback on stderr, before the serve imports can crash too
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))   # also runnable as a script
@@ -41,15 +44,22 @@ from serve.handler import Server, serve  # noqa: E402
 from serve.security import (LOOPBACK_NAMES, allowed_hosts_of, api_key_from_file, api_key_of,  # noqa: E402
                             exposed_without_key, lan_addresses, origins_of)
 from serve.router import Router  # noqa: E402
+from serve.startup import Registry, Shared  # noqa: E402
 from serve.service import Service, meminfo_mib  # noqa: E402
 from serve.engine.progress import load_progress                             # noqa: E402
 from serve.util.logbuf import ColorStream, LogBuffer, TeeStream, tail_file  # noqa: E402
 from serve.util.loglevel import ERR, WARN, LevelReader                     # noqa: E402
 from serve.util.console import LEGEND, tagged  # noqa: E402
+from serve.util.lazy import Lazy  # noqa: E402
+from serve.util.parallel import parallel_map  # noqa: E402
 from serve.util.text import ByteTokenizer  # noqa: E402
 
 
 SWAP_START_TRIES = 2      # a swap's load: a second try for VRAM still being released, not a third for clients to wait on
+
+
+class ModelError(Exception):
+    """One model's checks failed: the server goes on without it, and says why."""
 
 
 def fail(msg: str) -> None:
@@ -132,11 +142,13 @@ def model_file_problems(settings) -> list[str]:
     return out
 
 
-def check_model(a, file_engine: list[str], cli_engine: list[str], used_argv: list[str], known) -> dict:
-    """What one configured model's file and flags imply, by the engine's own rules and without loading anything; fail()
-    for what stops the start."""
-    cfg = {}                                            # what the model file implies
-    lines = cfg["start_lines"] = []                     # printed with the model's other lines once all are checked
+def pack_model(a) -> bool:
+    """Whether the model is a pack the engine loads (the scripted engine of a config file reads no model files)."""
+    return bool(a.model) and not (a.mock_engine and a.config)
+
+
+def check_settings(a, file_engine: list[str], cli_engine: list[str]) -> None:
+    """What one configured model's settings alone say, with no engine and no file read; fail() for what stops the start."""
     try:
         check_gpu(a.gpu, a.gpu_mode, a.gpu_share)
     except ValueError as e:
@@ -145,16 +157,40 @@ def check_model(a, file_engine: list[str], cli_engine: list[str], used_argv: lis
         fail("the server needs --model and the engine binary: run it as basalt serve --config FILE (or --mock-engine)")
     if (file_engine or cli_engine) and not a.model:
         fail("engine flags need --model")
-    pack = bool(a.model) and not (a.mock_engine and a.config)   # the scripted engine of a config file reads no model files
-    if pack:
+    if pack_model(a):
         if not a.engine_bin:
             fail("--model needs --engine-bin BINARY")
+        try:                                            # no engine to ask yet: the words that are never engine flags
+            check_engine_flags(file_engine, None, f"--config {a.config}")
+            check_engine_flags(cli_engine, None, "command line")
+        except ValueError as e:
+            fail(str(e))
+
+
+def plan_of(a, file_engine: list[str], cli_engine: list[str]):
+    """The engine's gpu plan for a model (see model_plan), or the ValueError it gave; None for a model with no engine to
+    ask. It runs the engine, so the models' plans are asked for at once."""
+    if not pack_model(a) or a.mock_engine:
+        return None
+    try:
+        return model_plan(a.engine_bin, a.model, a.gpu, file_engine + cli_engine, a.gpu_mode, a.gpu_share)
+    except ValueError as e:
+        return e
+
+
+def check_model(a, file_engine: list[str], cli_engine: list[str], used_argv: list[str], known, plan) -> dict:
+    """What one configured model's file and flags imply, by the engine's own rules and without loading anything: its
+    `plan` (plan_of) is the engine's answer. ModelError for what keeps the model from starting."""
+    cfg = {}                                            # what the model file implies
+    lines = cfg["start_lines"] = []                     # printed with the model's other lines once all are checked
+    pack = pack_model(a)
+    if pack:
         from serve.engine import modelfile
         try:
             check_engine_flags(file_engine, known, f"--config {a.config}")
             check_engine_flags(cli_engine, known, "command line")
         except ValueError as e:
-            fail(str(e))
+            raise ModelError(str(e)) from None
         mode = a.vision
         spec = modelfile.ModelSpec(a.model, alias=a.alias, gpu=a.gpu,
                                    vision=False if a.mock_engine or mode == "off" else mode,
@@ -162,18 +198,16 @@ def check_model(a, file_engine: list[str], cli_engine: list[str], used_argv: lis
         try:
             cfg.update(modelfile.model_config(spec, a.engine_bin))
         except (OSError, ValueError, KeyError) as e:
-            fail(f"{a.model}: {e}")
+            raise ModelError(f"{a.model}: {e}") from None
         if not a.mock_engine:
             # the engine's own choice and its own flag rules, printed once here; the engine then sees only these cards,
             # main first
-            try:
-                plan = model_plan(a.engine_bin, a.model, spec.gpu, list(spec.engine_words), a.gpu_mode, a.gpu_share)
-            except ValueError as e:
-                fail(f"{a.model}: {e}")
+            if isinstance(plan, ValueError):
+                raise ModelError(f"{a.model}: {plan}")
             card = vision_card(mode)
             if card is not None:                       # a numbered sidecar card: the engine's sm_120 rule is the
                 if gpu_card_name(card) is None:        # engine's; the sidecar is its own build and says whether
-                    fail(f"vision: GPU {card} is not found by nvidia-smi")   # the sidecar checks the card itself
+                    raise ModelError(f"vision: GPU {card} is not found by nvidia-smi")   # the sidecar checks the card itself
             for note in plan.get("notes") or []:
                 lines.append(f"[server] {note}")
             if plan.get("warning"):
@@ -195,6 +229,24 @@ def check_model(a, file_engine: list[str], cli_engine: list[str], used_argv: lis
     if not cfg.get("model_name") and a.model:
         cfg["model_name"] = Path(a.model).name
     return cfg
+
+
+TOKENIZER_NEEDED = ("vocab.json", "merges.txt", "token_type.json")
+
+
+def tokenizer_of(files: dict):
+    """The tokenizer the files describe: the byte one for none."""
+    if "vocab.json" not in files:
+        return ByteTokenizer()
+    import tokenizer as ST
+    vocab = json.loads(files["vocab.json"].decode("utf-8"))
+    tokens = [None] * len(vocab)
+    for t, i in vocab.items():
+        tokens[i] = t
+    merges = files["merges.txt"].decode("utf-8").split("\n")
+    types = json.loads(files["token_type.json"])
+    pre = json.loads(files["tokenizer.json"].decode("utf-8")).get("pre", "qwen35") if "tokenizer.json" in files else "qwen35"
+    return ST.Tokenizer(tokens, merges, types, pre=pre)
 
 
 def drop_sidecar_vision(cfg: dict) -> None:
@@ -231,6 +283,22 @@ def engine_echo(engine):
     return echo_engine_line
 
 
+def debug_gap_words(debug: bool, known, margs: list[str]) -> list[str]:
+    """The engine words --debug adds to turn the engine's decode-gap warnings on: none when the engine does not know
+    the flag or the model's own args already carry one."""
+    if not debug or known is None or "--gap-warnings" not in known:
+        return []
+    return [] if any(w == "--gap-warnings" or w.startswith("--gap-warnings=") for w in margs) else ["--gap-warnings"]
+
+
+def debug_trace_words(debug: bool, known, margs: list[str]) -> list[str]:
+    """The engine words --debug adds to turn the engine's flight recorder on: none when the engine does not know
+    the flag or the model's own args already carry one."""
+    if not debug or known is None or "--trace-ring" not in known:
+        return []
+    return [] if any(w == "--trace-ring" or w.startswith("--trace-ring=") for w in margs) else ["--trace-ring"]
+
+
 def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
     """The Service of one checked model, unloaded. With several models a numbered vision sidecar waits for its model's
     turn too."""
@@ -239,19 +307,14 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
     if files is None:                                   # the mock engine: a directory, or the byte tokenizer without one
         tdir = Path(a.tokenizer)
         files = {n: (tdir / n).read_bytes() for n in modelfile.TOKENIZER_SECTIONS if (tdir / n).exists()}
-    if not a.mock_engine and "vocab.json" not in files:
-        fail(f"tokenizer missing: {a.tokenizer}/vocab.json")
-    tok = ByteTokenizer()
-    if "vocab.json" in files:
-        import tokenizer as ST
-        vocab = json.loads(files["vocab.json"].decode("utf-8"))
-        tokens = [None] * len(vocab)
-        for t, i in vocab.items():
-            tokens[i] = t
-        merges = files["merges.txt"].decode("utf-8").split("\n")
-        types = json.loads(files["token_type.json"])
-        pre = json.loads(files["tokenizer.json"].decode("utf-8")).get("pre", "qwen35") if "tokenizer.json" in files else "qwen35"
-        tok = ST.Tokenizer(tokens, merges, types, pre=pre)
+    if not a.mock_engine:
+        missing = [n for n in TOKENIZER_NEEDED if n not in files]
+        if missing:                                     # the tokenizer is built at the first request: a pack without
+            raise ModelError(f"tokenizer missing: {', '.join(missing)}" if cfg.get("tokenizer") is not None
+                             else f"tokenizer missing: {a.tokenizer}/vocab.json")   # one fails here instead
+        tok = Lazy(lambda: tokenizer_of(files))
+    else:
+        tok = tokenizer_of(files)
     has_grammar = False
     more_samplers, gbnf_grammar = a.more_samplers == "on", a.gbnf_grammar == "on"
     if not a.mock_engine:
@@ -278,8 +341,8 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
             print(tagged("warning", "grammar is on but this engine has no --grammar; requests go without one"), flush=True)
         gwords = grammar_words(known)
         if not more_samplers and more_samplers_on(sampling_defaults):
-            fail("--more-samplers is off: a default that sets " + ", ".join(more_samplers_on(sampling_defaults))
-                 + " needs --more-samplers on")
+            raise ModelError("--more-samplers is off: a default that sets " + ", ".join(more_samplers_on(sampling_defaults))
+                             + " needs --more-samplers on")
         if more_samplers and (known is None or "--more-samplers" not in known):
             print(tagged("warning", "--more-samplers is on but this engine has no --more-samplers; a request that sets "
                          "one is refused"), flush=True)
@@ -293,8 +356,11 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
         cmib = flag_value(engine_args(cfg), "--conversation-cache-disk-mib") or "0"
         if cdir and cmib != "0" and a.debug:
             print(tagged("disk", f"conversations={cdir} disk-mib={cmib}"), flush=True)
+        # --debug turns the engine's decode-gap warnings and flight recorder on, unless the model's args carry one
+        margs = engine_args(cfg)
+        gwarn_words = debug_gap_words(a.debug, known, margs) + debug_trace_words(a.debug, known, margs)
         # always built unloaded: the load itself is the lazy path's, started by the caller instead of by a request
-        engine = ProcessEngine(cfg["engine_bin"], engine_args(cfg) + gwords, log=cfg.get("log"), env=env, lazy=True)
+        engine = ProcessEngine(cfg["engine_bin"], margs + gwords + gwarn_words, log=cfg.get("log"), env=env, lazy=True)
         if cfg.get("log"):                              # follow the engine's log file
             print(f"[server] engine log: {cfg['log']}", flush=True)
             echo_engine_line = engine_echo(engine)
@@ -307,13 +373,13 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
             vision.attach(engine)
     else:
         engine, vision, sampling_defaults = MockEngine(tok, a.script or [
-            "Thinking about it.</think>\n\nHello from the mock engine."], batch=a.parallel or 0), None, dict(a.sampling_launch)
+            "Thinking about it.</think>\n\nHello from the mock engine."], batch=a.parallel or a.max_running or 0), None, dict(a.sampling_launch)
         has_grammar = True
     # the model's exported template, else the bundled one
-    dialect = dialect_for(cfg.get("arch"))
     template = files["chat_template.jinja"].decode("utf-8") if "chat_template.jinja" in files else \
         (ROOT / "serve/chat_template.jinja").read_text(encoding="utf-8")
-    svc = Service(engine, tok, dialect.template(template),
+    dialect = dialect_for(cfg.get("arch"), template)
+    svc = Service(engine, tok, Lazy(lambda: dialect.template(template)),
                   model_name=cfg.get("model_name", "basalt"), vision=vision,
                   sampling_defaults=sampling_defaults, fit_max_tokens=a.fit_max_tokens, grammar=a.grammar,
                   grammar_engine=bool(a.mock_engine or has_grammar), dialect=dialect, video_max_tokens=a.video_max_tokens,
@@ -326,6 +392,7 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
     svc.answer_room = a.answer_room
     svc.reasoning_effort = a.reasoning_effort
     svc.thinking_loop_tokens = a.thinking_loop_tokens
+    svc.force_call_on_reopen = a.force_call_on_reopen
     svc.gpu_indices = gpus_in_play(cfg, engine_args(cfg) if not a.mock_engine else [])   # the cards /metrics reads
     svc.gpu_index = svc.gpu_indices[0]
     if multi:
@@ -334,40 +401,48 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
 
 
 def check_models(services: list[Service]) -> None:
-    """Refuse model names that answer for two entries, and one conversation folder shared by two: each model's chats keep
-    their own budget."""
+    """Refuse aliases that answer for two entries, and one conversation folder shared by two: each model's chats keep
+    their own budget. The model file's name is a request route too (docs/configuration/models.md), not an identity:
+    several profiles of one file each have their own alias, so only the alias is checked here. ModelError names the
+    last of the models given, the one that clashes with those before it."""
     seen: dict[str, Service] = {}
     folders: dict[str, str] = {}
     for svc in services:
-        for name in svc.served_names():
-            if seen.setdefault(name, svc) is not svc:
-                fail(f"--config: {name!r} names two models: give each its own alias")
+        if seen.setdefault(svc.model, svc) is not svc:
+            raise ModelError(f"--config: {svc.model!r} names two models: give each its own alias")
         args = getattr(svc.engine, "spawn", (None, []))[1]
         where = flag_value(args, "--conversation-cache-dir")
         if where and (flag_value(args, "--conversation-cache-disk-mib") or "0") != "0" and \
                 folders.setdefault(where, svc.model) != svc.model:
-            fail(f"--config: {svc.model} and {folders[where]} share the conversation folder {where}: give each its own")
+            raise ModelError(f"--config: {svc.model} and {folders[where]} share the conversation folder {where}: give each its own")
 
 
 RAM_FLOOR_BEAT_MIB = 1024    # kept free above the engines' own RAM reserve while models are parked
 RAM_RESERVE_DEFAULT_MIB = 2048
 
 
-def model_cache_plan(a, services: list[Service]) -> tuple[int, int]:
-    """The model cache's budget and RAM floor in MiB, from the options and the models' own `ram-reserve-mib`; (0, 0) when
-    off. The floor is the highest reserve of any model and a margin, so the cache ends a parked model before the
-    engines' own RAM guard acts. A setting that cannot work stops the start."""
+def check_model_cache(a, models: int) -> None:
+    """The model cache's setting against the options and the number of models; fail() for one that cannot work."""
     if a.model_cache_mib < 0:
         fail(f"--model-cache-mib {a.model_cache_mib} must be 0 (off) or more")
     if not a.model_cache_mib:
-        return 0, 0
-    if len(services) < 2:
+        return
+    if models < 2:
         fail("--model-cache-mib parks a model when the router switches to another: it needs two or more models in --config")
     if a.mock_engine:
         fail("--model-cache-mib needs the engine, not --mock-engine")
     if not suspend.available():
         fail("--model-cache-mib needs the driver's process suspend, which is Linux only: it parks a model as an engine "
              "asleep in RAM (idle-sleep uses the same)")
+
+
+def model_cache_plan(a, services: list[Service]) -> tuple[int, int]:
+    """The model cache's budget and RAM floor in MiB, from the options and the models' own `ram-reserve-mib`; (0, 0) when
+    off. The floor is the highest reserve of any model and a margin, so the cache ends a parked model before the
+    engines' own RAM guard acts. A setting that cannot work stops the start."""
+    check_model_cache(a, len(services))
+    if not a.model_cache_mib:
+        return 0, 0
     reserve = max(int(flag_value(getattr(s.engine, "spawn", (None, []))[1], "--ram-reserve-mib") or RAM_RESERVE_DEFAULT_MIB)
                   for s in services)
     floor, total = reserve + RAM_FLOOR_BEAT_MIB, meminfo_mib("MemTotal")
@@ -382,9 +457,8 @@ def model_cache_plan(a, services: list[Service]) -> tuple[int, int]:
 def main() -> int:
     ap = build_parser()
     engine_bin = ap.parse_known_args(sys.argv[1:])[0].engine_bin
-    try:
-        settings = model_settings(ap, sys.argv[1:], (lambda path, group: flag_refused(engine_bin, path, group))
-                                  if engine_bin else None)
+    try:                                                # the engine's say on each flag comes with the registration below
+        settings = model_settings(ap, sys.argv[1:])
     except ValueError as e:
         fail(f"--config: {e}")
     a = settings[0][0]                                  # the options every model shares read the same in each
@@ -399,35 +473,23 @@ def main() -> int:
         print(f"[server] error: {line}", file=sys.stderr)
     if problems:
         return 2
-    known = engine_flags_of(a.engine_bin) if a.engine_bin else None
-    cfgs = [check_model(m, file_engine, cli_engine, used_argv, known)
-            for m, used_argv, file_engine, cli_engine in settings]
+    # everything the settings alone can say is checked before the server listens, so a bad start exits at once; what
+    # needs the engine is checked after, while the page is already up
+    for m, _, file_engine, cli_engine in settings:
+        check_settings(m, file_engine, cli_engine)
+    aliases = [m[0].alias for m in settings if m[0].alias]
+    for alias in aliases:
+        if aliases.count(alias) > 1:
+            fail(f"--config: {alias!r} names two models: give each its own alias")
+    check_model_cache(a, len(settings))
     if (a.image_url_host or a.image_dir) and not a.mock_engine and all(m[0].vision == "off" for m in settings):
         fail("--image-url-host and --image-dir need --vision (image input is off)")
     try:
         image_sources = image_sources_of(a.image_url_host, a.image_dir, a.image_remote_only)
     except ValueError as e:
         fail(str(e))
-    try:                                                # fail fast if the port is taken
-        Server((a.host, a.port), BaseHTTPRequestHandler).server_close()
-    except OSError:
-        fail(f"port {a.port} is in use (--port N)")
-    width = max(len(c.get("model_name") or "") for c in cfgs) + 1
-    shared = [x for x in cfgs[0].get("items", []) if all(x in c.get("items", []) for c in cfgs[1:])] if multi else []
-    line, shared_sleep = shared_line(shared, [m[0].idle_sleep for m in settings])
-    if line:
-        print(tagged("engine", line), flush=True)
-    for c in cfgs:
-        c["shared_items"], c["name_width"] = shared, width
-    services = [build_model(m[0], cfg, logs, multi, known) for m, cfg in zip(settings, cfgs)]
-    check_models(services)
-    router = Router(services, *model_cache_plan(a, services))
-    svc = router.front
-    svc.image_sources = image_sources
-    if image_sources.url_hosts or image_sources.dirs or image_sources.remote_only:
-        print(tagged("images", f"from other machines{' and this one' if image_sources.remote_only else ''}: "
-                               f"url-hosts={','.join(a.image_url_host) or '-'} "
-                               f"dirs={','.join(image_sources.dirs) or '-'}"), flush=True)
+    shared = Shared(logs)
+    shared.image_sources = image_sources
     used_argv = settings[0][1]
     if any(x == "--api-key" and i + 1 < len(used_argv) and not used_argv[i + 1].strip() or x.strip() == "--api-key="
            for i, x in enumerate(used_argv)):
@@ -436,7 +498,7 @@ def main() -> int:
         return 2
     if a.max_payload_mib < 1:
         fail(f"--max-payload-mib {a.max_payload_mib} must be at least 1")
-    svc.max_payload = a.max_payload_mib << 20
+    shared.max_payload = a.max_payload_mib << 20
     if a.api_key_file:
         if a.api_key:
             print("[server] error: give --api-key or --api-key-file, not both", file=sys.stderr)
@@ -447,47 +509,47 @@ def main() -> int:
             print(f"[server] error: {e}", file=sys.stderr)
             return 2
     try:
-        svc.api_key = api_key_of(a.api_key)
+        shared.api_key = api_key_of(a.api_key)
     except ValueError as e:
         print(f"[server] error: {e}: give a key, or leave --api-key out", file=sys.stderr)
         return 2
     try:
-        svc.cors_origins = origins_of(a.cors_origin, "--cors-origin", wildcard=True)
-        svc.allowed_hosts = allowed_hosts_of(a.allowed_host)
+        shared.cors_origins = origins_of(a.cors_origin, "--cors-origin", wildcard=True)
+        shared.allowed_hosts = allowed_hosts_of(a.allowed_host)
     except (ValueError, SystemExit) as e:
         fail(str(e).removeprefix("[server] error: "))
-    if svc.allowed_hosts:
-        print(tagged("warning", "Host check off, any name is accepted (--allowed-host *)") if "*" in svc.allowed_hosts
-              else tagged("hosts", ",".join(svc.allowed_hosts)), flush=True)
-    if svc.cors_origins:
-        print(tagged("cors", ",".join(svc.cors_origins)), flush=True)
-        if "*" in svc.cors_origins and not svc.api_key:
+    try:                                                # fail fast if the port is taken
+        Server((a.host, a.port), BaseHTTPRequestHandler).server_close()
+    except OSError:
+        fail(f"port {a.port} is in use (--port N)")
+    if shared.allowed_hosts:
+        print(tagged("warning", "Host check off, any name is accepted (--allowed-host *)") if "*" in shared.allowed_hosts
+              else tagged("hosts", ",".join(shared.allowed_hosts)), flush=True)
+    if shared.cors_origins:
+        print(tagged("cors", ",".join(shared.cors_origins)), flush=True)
+        if "*" in shared.cors_origins and not shared.api_key:
             print(tagged("warning", "any web page can use the model (--api-key KEY)"), flush=True)
-    from serve.totals import totals_path_of, totals_path_for_model, totals_reset_file
-    pricing_cli = getattr(a, "pricing_cli", set())
-    for s in services:
-        s.cost_input_per_million = a.cost_in
-        s.cost_output_per_million = a.cost_out
-        s.cost_cache_write_per_million = a.cost_cache_write
-        s.cost_cache_hit_per_million = a.cost_cache_hit
-    totals_owner: dict[str, str] = {}
-    for s in services:
-        tp = totals_path_of(a.totals_file, a.config)
-        if tp and multi:
-            tp = totals_path_for_model(tp, s.model)
-            if tp in totals_owner:
-                raise SystemExit(f"error: models {totals_owner[tp]!r} and {s.model!r} would share the totals file {tp}; "
-                                 "rename one of them")
-            totals_owner[tp] = s.model
-        if tp:
-            if a.totals_reset:
-                prev = totals_reset_file(tp)
-                if prev:
-                    print(tagged("totals", f"reset {s.model}, previous saved to {prev}"), flush=True)
-            s.totals_path = tp
-            s.load_totals(pricing_cli)
+    if image_sources.url_hosts or image_sources.dirs or image_sources.remote_only:
+        print(tagged("images", f"from other machines{' and this one' if image_sources.remote_only else ''}: "
+                               f"url-hosts={','.join(a.image_url_host) or '-'} "
+                               f"dirs={','.join(image_sources.dirs) or '-'}"), flush=True)
+    registry = Registry([(m[0].alias or (Path(m[0].model).name if m[0].model else "basalt"),
+                          Path(m[0].model).name if m[0].model else "basalt") for m in settings])
+    router = Router([], shared=shared, registry=registry)
     httpd = serve(router, host=a.host, port=a.port)
     here = url_host(a.host)
+    # the one place the addresses and the APIs are printed: the server listens before the models are checked
+    print(tagged("ready", f"http://{here}:{a.port}/v1  openai+anthropic  stats http://{here}:{a.port}/"
+                 + (" api-key=on" if shared.api_key else "")), flush=True)
+    if a.host not in LOOPBACK_NAMES:
+        # reachable from other devices: print the addresses
+        ips = lan_addresses()
+        for ip in ips:
+            print(tagged("network", f"http://{url_host(ip)}:{a.port}/v1"), flush=True)
+        if not ips:
+            print(tagged("network", f"port={a.port}"), flush=True)
+        if exposed_without_key(a.host, shared.api_key):
+            print(tagged("warning", "no api key, open to the network (--api-key KEY)"), flush=True)
 
     def announcer(s: Service, m):
         first_load, said_video = [True], [False]
@@ -513,35 +575,116 @@ def main() -> int:
                       flush=True)
         return announce
 
-    if router.cache is not None:
-        router.start_guard()
-    for s, m in zip(services, (x[0] for x in settings)):
-        s.start_idle_unload(unloader=lambda idle_for=None, s=s: router.unload(s, idle_for=idle_for))
-        s.start_idle_sleep(announce=not shared_sleep, name=s.model if multi else None)
-        s.on_loaded = announcer(s, m)
+    stopped = threading.Event()
 
-    # the one place the addresses and the APIs are printed: the server listens before the model loads
-    print(tagged("ready", f"http://{here}:{a.port}/v1  openai+anthropic  stats http://{here}:{a.port}/"
-                 + (" api-key=on" if svc.api_key else "")), flush=True)
-    if a.mock_engine:
-        for s in services:
-            s.on_loaded()
-    if a.host not in LOOPBACK_NAMES:
-        # reachable from other devices: print the addresses
-        ips = lan_addresses()
-        for ip in ips:
-            print(tagged("network", f"http://{url_host(ip)}:{a.port}/v1"), flush=True)
-        if not ips:
-            print(tagged("network", f"port={a.port}"), flush=True)
-        if exposed_without_key(a.host, svc.api_key):
-            print(tagged("warning", "no api key, open to the network (--api-key KEY)"), flush=True)
-    if not a.mock_engine and not a.lazy:
-        if multi:
-            router.preload(svc)                         # the first entry; a failed load leaves the others servable
-        else:
-            svc.start_load()                            # the page and the API are up; requests wait for the load
-    if a.open:
-        open_when_ready(svc, f"http://{here}:{a.port}/", now=bool(a.mock_engine or a.lazy))
+    def register() -> None:
+        """Check each model with the engine and put its Service on the router, in the config's order. A model that fails
+        is named and left out; the others serve."""
+        refused = (lambda path, group: flag_refused(engine_bin, path, group)) if engine_bin else None
+        try:
+            checked = model_settings(ap, sys.argv[1:], refused)
+        except ValueError as e:
+            return give_up(f"--config: {e}")
+        try:
+            known = engine_flags_of(engine_bin) if engine_bin else None
+        except ValueError as e:
+            return give_up(str(e))
+        plans = parallel_map(lambda m: plan_of(m[0], m[2], m[3]), checked)
+        cfgs: list[dict | None] = []
+        for i, ((m, used, file_engine, cli_engine), plan) in enumerate(zip(checked, plans)):
+            try:
+                cfgs.append(check_model(m, file_engine, cli_engine, used, known, plan))
+            except ModelError as e:
+                cfgs.append(None)
+                refuse(i, str(e))
+        ok = [i for i, c in enumerate(cfgs) if c is not None]
+        if not ok:
+            return give_up("no model passed its checks")
+        width = max(len(cfgs[i].get("model_name") or "") for i in ok) + 1
+        shared_items = [x for x in cfgs[ok[0]].get("items", []) if all(x in cfgs[i].get("items", []) for i in ok[1:])] \
+            if len(ok) > 1 else []
+        line, shared_sleep = shared_line(shared_items, [checked[i][0].idle_sleep for i in ok])
+        if line:
+            print(tagged("engine", line), flush=True)
+        from serve.totals import totals_path_of, totals_path_for_model, totals_reset_file
+        pricing_cli = getattr(a, "pricing_cli", set())
+        totals_owner: dict[str, str] = {}
+        for i in ok:
+            if stopped.is_set():
+                return
+            m = checked[i][0]
+            cfgs[i]["shared_items"], cfgs[i]["name_width"] = shared_items, width
+            try:
+                s = build_model(m, cfgs[i], logs, multi, known)
+                check_models([*router.services, s])
+                tp = totals_path_of(a.totals_file, a.config)
+                if tp and multi:
+                    tp = totals_path_for_model(tp, s.model)
+                    if tp in totals_owner:
+                        raise ModelError(f"models {totals_owner[tp]!r} and {s.model!r} would share the totals file {tp}; "
+                                         "rename one of them")
+                    totals_owner[tp] = s.model
+            except ModelError as e:
+                refuse(i, str(e))
+                continue
+            s.cost_input_per_million = a.cost_in
+            s.cost_output_per_million = a.cost_out
+            s.cost_cache_write_per_million = a.cost_cache_write
+            s.cost_cache_hit_per_million = a.cost_cache_hit
+            if tp:
+                if a.totals_reset:
+                    prev = totals_reset_file(tp)
+                    if prev:
+                        print(tagged("totals", f"reset {s.model}, previous saved to {prev}"), flush=True)
+                s.totals_path = tp
+                s.load_totals(pricing_cli)
+            s.start_idle_unload(unloader=lambda idle_for=None, s=s: router.unload(s, idle_for=idle_for))
+            s.start_idle_sleep(announce=not shared_sleep, name=s.model if multi else None)
+            s.on_loaded = announcer(s, m)
+            router.add_service(s, i)
+        services = list(router.services)
+        if not services:
+            return give_up("no model passed its checks")
+        try:
+            if a.model_cache_mib and len(services) > 1:
+                router.set_cache(*model_cache_plan(a, services))
+        except SystemExit:                              # fail() printed why
+            return give_up(None)
+        router.start_telemetry()
+        if router.cache is not None:
+            router.start_guard()
+        registry.finish()
+        first = registry.slots[0].svc
+        if a.mock_engine:
+            for s in services:
+                s.on_loaded()
+        if not a.mock_engine and not a.lazy and first is not None:
+            if multi:
+                router.preload(first)                   # the first entry; a failed load leaves the others servable
+            else:
+                first.start_load()                      # the page and the API are up; requests wait for the load
+        if a.open:
+            open_when_ready(router.front, f"http://{here}:{a.port}/", now=bool(a.mock_engine or a.lazy))
+
+    def refuse(index: int, why: str) -> None:
+        name = registry.slots[index].name
+        print(f"[server] error: model '{name}': {why}", file=sys.stderr, flush=True)
+        registry.failed(index, why)
+
+    def give_up(why) -> None:
+        if why:
+            print(f"[server] error: {why}", file=sys.stderr, flush=True)
+        registry.abort(why or "start failed")
+
+    def register_guarded() -> None:
+        try:
+            register()
+        except Exception:
+            import traceback
+            traceback.print_exc()
+            give_up("the model checks crashed")
+
+    threading.Thread(target=register_guarded, daemon=True, name="register").start()
     # SIGTERM takes Ctrl+C's path (QUIT to the engine) so a container stop does not orphan it
     def on_sigterm(signum, frame):
         signal.signal(signal.SIGTERM, signal.SIG_IGN)   # one stop: a later TERM must not cut the engine's QUIT short
@@ -554,13 +697,19 @@ def main() -> int:
     try:
         while True:
             time.sleep(1)                               # a timed wait keeps Ctrl+C deliverable
-            if svc.boot_error is not None:              # the start-up load failed: requests waiting on it get the error
+            first = registry.slots[0].svc
+            if registry.fatal is not None:              # the checks of the whole start failed
+                rc = 2
+                raise KeyboardInterrupt
+            if first is not None and first.boot_error is not None:   # the start-up load failed: requests waiting on it get the error
                 time.sleep(2)
                 rc = 1
                 raise KeyboardInterrupt
     except KeyboardInterrupt:
+        stopped.set()
         if not rc:
             print("[server] stopping (Ctrl+C again to force)", flush=True)
+        services = list(router.services)
         closers = [router.stop, httpd.shutdown]
         for s in services:
             closers += [getattr(s.engine, "close", None), s.vision.close if s.vision else None]

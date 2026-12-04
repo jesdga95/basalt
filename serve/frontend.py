@@ -717,7 +717,10 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
         kwargs["enable_thinking"] = False
     if "reasoning_effort" in template_kw:
         kwargs.update(effort_kwargs(template_kw["reasoning_effort"]))
-    if "enable_thinking" in template_kw and not template_kw["enable_thinking"]:
+    # chat_template_kwargs.thinking is Qwen4's own name for enable_thinking and wins over it
+    if "enable_thinking" in template_kw and "thinking" not in template_kw and not template_kw["enable_thinking"]:
+        kwargs["enable_thinking"] = False
+    elif "thinking" in template_kw and not template_kw["thinking"]:
         kwargs["enable_thinking"] = False
     if kwargs.get("enable_thinking") is False:
         kwargs = {"enable_thinking": False}
@@ -1306,8 +1309,10 @@ class CodeTracker:
     fence, line, par_runs, par_open = "", "", 0, False
     _prev_blank, _indented = False, False
 
-    def _reset_track(self) -> None:
-        self.fence, self.line, self.par_runs, self.par_open = "", "", 0, False
+    def _reset_track(self, keep_fence: bool = False) -> None:
+        """Forget the current line and the open spans; `keep_fence`: the fence the text is inside still holds."""
+        self.fence = self.fence if keep_fence else ""
+        self.line, self.par_runs, self.par_open = "", 0, False
         self._prev_blank, self._indented = False, False
 
     def _snap(self) -> tuple:
@@ -1386,6 +1391,18 @@ class CodeTracker:
         if self.par_runs % 2 == 1 and self.par_open:
             return line_runs % 2 == 0
         return line_runs % 2 == 1
+
+def ends_in_a_quote(parser) -> bool:
+    """The answer so far ends just inside a quote the model opened: one quote character whose count on its line is
+    odd, from the parser's `line` (a parser without one never ends in a quote). A turn-end marker coming there is
+    the text the model writes about, not the end of its turn."""
+    line = getattr(parser, "line", "")
+    if not line or line[-1] not in ('"', "'", "`"):
+        return False
+    quote = line[-1]
+    if len(line) - len(line.rstrip(quote)) != 1:
+        return False                                          # ``` or "" is no opening quote
+    return line.count(quote) % 2 == 1
 
 
 class OutputParser(CodeTracker):
@@ -1640,6 +1657,15 @@ class OutputParser(CodeTracker):
         the model writes about the tag and the real end is elsewhere. A quote that closes a sentence precedes the
         real end. None while the character after it has not arrived."""
         context = self.buf[:i] if i >= 2 else self.rtail + self.buf[:i]
+        # A tag inside a quoted string the thinking opened on its line, as in a quoted test string, can sit far from
+        # its opening quote. A backtick is no such sign: a real close often follows a stray one.
+        line = (self.line + self.buf[:i]).split("\n")[-1]
+        if line.strip(" \t") and not self.fence and any(line.count(q) % 2 == 1 for q in ('"', "'")):
+            after_here = self.buf[i + len(THINK_END):]
+            if not after_here or "\\n".startswith(after_here):
+                return None                      # the typed escape, or the character behind it, has not arrived
+            if after_here.startswith("\\n"):
+                return True                      # a typed escape inside the string: the tag is the model writing about it
         before = context[-1:]
         if before not in ('"', "'", "`"):
             # a real end is followed by a line break, never by a typed escape
@@ -1707,14 +1733,17 @@ class OutputParser(CodeTracker):
                 i = self.buf.find(THINK_END)
                 c = self.buf.find(CALL_START)
                 if 0 <= c and (i < 0 or c < i):
-                    # A call written inside the thinking ends it: the model's template puts calls at the end of the
-                    # turn and reads them wherever the turn's text holds them. A quoted one stays thinking text when
-                    # the code before its opener leaves the next character inside a fence or an inline span.
+                    # A call the model wrote inside its thinking ends the thinking, as Qwen's own parsers take one:
+                    # at the start of a line, outside code, with the `\n<function=` behind it. A tag the thinking
+                    # mentions in a sentence, in code, or without a name behind it is text the model writes about.
                     snap = self._snap()
                     self._track(self.buf[:c])
-                    in_code = self._in_code()
+                    opens = not self._in_code() and not self.line.strip()
                     self._restore(snap)
-                    if in_code:
+                    rest = self.buf[c + len(CALL_START):].lstrip() if opens else ""
+                    if opens and len(rest) < len(FUNC_START) and FUNC_START.startswith(rest):
+                        return out                  # the name has not arrived: hold until it does
+                    if not (opens and rest.startswith(FUNC_START)):
                         out.append(self._reasoning(self.buf[:c + len(CALL_START)]))
                         self.buf = self.buf[c + len(CALL_START):]
                         continue
@@ -1744,7 +1773,9 @@ class OutputParser(CodeTracker):
                     out.append(self._reasoning(self.buf[:i]))
                 self.buf = self.buf[i + len(THINK_END):]
                 self.state, self.lead = "content", True
-                self._reset_track()                               # the answer's own text starts here
+                # The answer's own text starts here; a fence the thinking ended inside still holds it, so the
+                # answer's fence lines pair up as the model wrote them.
+                self._reset_track(keep_fence=True)
             elif self.state == "content":
                 if self.lead:                                   # newlines after </think> or a call
                     stripped = self.buf.lstrip("\n")
@@ -1768,6 +1799,14 @@ class OutputParser(CodeTracker):
                 in_code = self._in_code()
                 self._restore(snap)
                 if in_code:
+                    out.append(Event("content", self._track(self.buf[:i + len(CALL_START)])))
+                    self.buf = self.buf[i + len(CALL_START):]
+                    continue
+                rest = self.buf[i + len(CALL_START):].lstrip()
+                if len(rest) < len(FUNC_START) and FUNC_START.startswith(rest):
+                    return out                      # the name has not arrived: hold until it does
+                if not rest.startswith(FUNC_START):
+                    # a tag the answer names but no call follows: the text it writes, like a quoted one
                     out.append(Event("content", self._track(self.buf[:i + len(CALL_START)])))
                     self.buf = self.buf[i + len(CALL_START):]
                     continue

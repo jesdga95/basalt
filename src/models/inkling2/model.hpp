@@ -128,6 +128,10 @@ public:
     /// blob table entries point at the copies. A map the card refuses reads the card again, and copies go back, the lowest
     /// ranked first, until `keep_free` is free. Bytes copied.
     uint64_t promote(uint64_t keep_free);
+    /// The bytes beyond the counted room that every RAM expert needs to be on the card with `keep_free` still free (a
+    /// grow's bytes in it: what the grow would send back); 0 when that fits or none may come back (a lend, a retired
+    /// range, a wedge).
+    uint64_t copy_room_wanted(uint64_t keep_free) const;
     /// One warning when the last promote found less free memory than counted: placement then follows a fresh reading of
     /// the card, not the requests alone.
     void note_shortage(const std::string& where);
@@ -167,6 +171,12 @@ public:
     /// The counted free VRAM a cache grow and a promote aim to leave without --vram-reserve-mib (plan_charge.hpp
     /// elastic_keep: a target from estimates, not a bound).
     uint64_t elastic_keep() const { return elastic_keep_; }
+    /// The slots holding a conversation (backed positions); without --vram-reserve-mib each one past the first counts its
+    /// window graphs at their cap as placement-counted memory while it holds one (elastic_keep counts one slot's), so the
+    /// keep is the one-slot keep however many slots the start made.
+    int& slots_holding() { return slots_holding_; }
+    /// --vram-reserve-mib was given: the copies leave it (and the late room) in place of elastic_keep.
+    bool spare_given() const { return spare_ != 0; }
     /// The card's free bytes as placement counts them: read when the copies are first placed, at a VRAM resize and at a
     /// wake, and moved by every map and release of the copies and the sessions' caches (account). What else allocates
     /// (kernels, graphs) is left to the spare and the late room. Placement reads this, never a fresh query, so it follows
@@ -315,6 +325,7 @@ private:
     uint64_t reserve_ = 0;
     uint64_t spare_ = 0;   ///< --vram-reserve-mib: the free VRAM the copies leave (0: each step's own default)
     uint64_t elastic_keep_ = 0;   ///< elastic_keep(), set by plan
+    int slots_holding_ = 0;       ///< slots_holding()
     bool lent_ = false;
     bool wedged_ = false;
     bool loaded_ = false;          ///< attach finished: settle_start may run
