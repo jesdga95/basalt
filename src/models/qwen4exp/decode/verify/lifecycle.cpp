@@ -346,6 +346,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         fin_blocks_ = sms;
         mid_max_t_ = sms < 160 ? basalt::kernels::kMidChainMaxT : 4;
         gdn_in_place_ = basalt::core::exp_flag("gdn_in_place", 1) != 0;
+        mid_rec_flags_ = basalt::core::exp_flag("mid_rec_flags", 0) != 0;
     }
     if (!basalt::kernels::gdn_commit_lazy_none(commit_ctl_) ||
         cudaStreamCreateWithPriority(&lz_s_, cudaStreamNonBlocking, cs_prio) != cudaSuccess ||

@@ -205,6 +205,7 @@ int main(int argc, char** argv) {
         K::MidChainArgs a;
         a.ctas = grid;
         a.in_place = in_place;
+        a.rec_flags = std::getenv("MCP_RECFLAGS") != nullptr;
         a.T = T; a.xq = b.xq1; a.wq = w.wq; a.wz = w.wz; a.wo = w.wo; a.type_q = w.tq; a.type_z = w.tz; a.type_o = w.to;
         a.rec = w.rec; a.rec.yq = alias ? b.xq1 : b.yq; a.bo = b.bo2;
         a.out = K::mid_chain_out_exact(w.to, w.wo);

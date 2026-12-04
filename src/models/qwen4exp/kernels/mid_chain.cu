@@ -57,7 +57,11 @@ struct MP {
     unsigned long long* stamps;          // bench: [launch][CTA][point] phase times
     int lay;                             // bench: the launch's index in the stamp buffer
     int in_place;                        // MidChainArgs::in_place
+    int rflag;                           // MidChainArgs::rec_flags
 };
+// per-launch-set flag words: one per qkv tile, then the alpha/beta producers' count
+constexpr int NFLG = P_NTQ + 1;
+constexpr int FLG0 = 2 * NCTR + 1;
 // the stamp points
 enum { ST_ENTRY, ST_WAIT, ST_TILE0, ST_PAIR_REL = ST_TILE0 + 7, ST_PZ_REL = ST_PAIR_REL + 2, ST_PAIR_END = ST_PZ_REL + 2, ST_OUT_REQ0, ST_OUT_REQ1,
        ST_OFULL, ST_R_PAIR, ST_R_STATE, ST_R_TOKENS, ST_R_PZ, ST_R_REC, ST_O_REC, ST_O_DONE, ST_N };
@@ -125,6 +129,7 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
     STP(tid == 0, ST_ENTRY);
     unsigned PH = 0;   // mbarrier parities (PB_*)
     unsigned* c = p.cnt + (size_t) p.par * NCTR;
+    unsigned* flg = p.cnt + FLG0 + (size_t) p.par * NFLG;
     // the full-size grid keeps its tuned split; a smaller one (fewer SMs) deals the tiles round-robin, puts the rec heads on
     // the last min(heads, G) CTAs (a CTA takes several heads when there are fewer) and gives a CTA several out tiles
     const bool full = MID_TUNED && G == R_CTA0 + R_HV;
@@ -132,6 +137,8 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
     const int mine = ps.n;
     const int rec_n = G < R_HV ? G : R_HV, rec0 = G - rec_n;
     const bool rec_role = b >= rec0;
+    // alpha/beta producers (CTAs holding jobs), the count a rec head waits for
+    const int nab_tot = (R_HV * 2 * T + 7) / 8, nab = full ? (nab_tot < 40 ? nab_tot : 40) : (nab_tot < G ? nab_tot : G);
     const int n_heads = rec_role ? (R_HV - (b - rec0) + rec_n - 1) / rec_n : 0;
     constexpr int O_TILES = O_NOUT / 16;
     const int n_out = p.out != 0 && b < O_TILES ? (O_TILES - b + G - 1) / G : 0;
@@ -161,6 +168,7 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
     pdl_wait();
     STP(tid == 0, ST_WAIT);
     if (b == 0 && tid == 0) for (int k = 0; k < NCTR; ++k) p.cnt[(1 - p.par) * NCTR + k] = 0;   // the set the next launch uses
+    if (b == 0 && p.rflag != 0) for (int k = tid; k < NFLG; k += CT) p.cnt[FLG0 + (1 - p.par) * NFLG + k] = 0;
     pdl_launch_dependents();
     // ======== pair
     {
@@ -180,6 +188,7 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
                 if (lane == 0) p.abv[head * 2 * XT + r] = v;
             }
             barn(2 + gi, 256);
+            if (p.rflag != 0 && ltid == 0 && j0 < R_HV * 2 * T) redrel(&flg[P_NTQ]);
         };
         const bool no_qkv = gi >= mine || ps.tile(gi) >= P_NTQ;   // no qkv tile in this group
         if (!full && gi == 1 && no_qkv) ab_jobs();
@@ -217,6 +226,7 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
             barn(2 + gi, 256);
             if (gi == 1 && (full ? (b >= Q3_0 && b < Q3_0 + 40 && k == 1) : qrel)) ab_jobs();
             if (ltid == 0 && qrel) { STP(true, ST_PAIR_REL + gi); redrel(&c[C_PAIR]); }
+            if (p.rflag != 0 && ltid == 0 && ps.tile(k) < P_NTQ) redrel(&flg[ps.tile(k)]);
             if (ltid == 0 && k + ns < mine && qrel) { pfence(); m_fill(p, P, ps, k + ns, sm); }   // after the release
         }
         if (ltid == 0) { STP(true, ST_PZ_REL + gi); redrel(&c[C_PZ]); }
@@ -243,7 +253,20 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
             for (int j = 0; j < 3; ++j) { hq[j] = hist[cq * 3 + j]; hk[j] = hist[ck * 3 + j]; hv[j] = hist[cv * 3 + j]; }
         }
         const float gam = __ldg(a.gamma + col);
-        if (tid == 0) spin_ge(&c[C_PAIR], (unsigned) (2 * G));
+        if (p.rflag != 0) {   // this head's 24 qkv tiles and the alpha/beta producers, polled by one warp
+            if (wp == 0) {
+                const int sec = lane >> 3;
+                const int tl = (sec == 0 ? qh * S : sec == 1 ? qk + qh * S : 2 * qk + head * S) / 16 + (lane & 7);
+                const unsigned* w = lane < 24 ? flg + tl : flg + P_NTQ;
+                const unsigned need = lane < 24 ? 1u : (unsigned) nab;
+                const bool act = lane <= 24;
+                if (!__all_sync(0xffffffffu, !act || ldacq(w) >= need)) {
+                    const unsigned long long t0_ = mkb_now();
+                    while (!__all_sync(0xffffffffu, !act || ldacq(w) >= need))
+                        if (mkb_now() - t0_ > basalt::kernels::kWaitPollNs && mkb_give_up(t0_, 2, __LINE__)) break;
+                }
+            }
+        } else if (tid == 0) spin_ge(&c[C_PAIR], (unsigned) (2 * G));
         cbar();
         STP(tid == 0, ST_R_PAIR);
         if (rg == 0 && lane < 2 * T) {   // every rank's copy of the head's alpha/beta (computed in the pair phase)
@@ -631,8 +654,8 @@ void MID_FN(mid_chain_init)() {
     d.ctas = sms < kMidCtas ? sms : kMidCtas;
     wait_abort_init();
     unsigned long long* const word = wait_abort_device_word();
-    bool ok = cudaMalloc((void**) &d.cnt, (2 * NCTR + 1) * 4) == cudaSuccess &&
-              cudaMemset(d.cnt, 0, (2 * NCTR + 1) * 4) == cudaSuccess &&
+    bool ok = cudaMalloc((void**) &d.cnt, (FLG0 + 2 * NFLG) * 4) == cudaSuccess &&
+              cudaMemset(d.cnt, 0, (FLG0 + 2 * NFLG) * 4) == cudaSuccess &&
               cudaMalloc((void**) &d.abv, (size_t) R_HV * 2 * XT * 4) == cudaSuccess &&
               cudaMemcpyToSymbol(mkb_word, &word, sizeof word) == cudaSuccess;
     for (const int t : {1, 2, 3, 4, XT}) {
@@ -702,6 +725,7 @@ void MID_FN(mid_chain)(const MidChainArgs& a, void* stream) {
     p.stamps = a.stamps;
     p.lay = a.ord;
     p.in_place = a.in_place ? 1 : 0;
+    p.rflag = a.rec_flags ? 1 : 0;
     CUtensorMap stm_map;
     if (!tmap_2d(&stm_map, a.rec.state, CU_TENSOR_MAP_DATA_TYPE_FLOAT32, (uint64_t) R_HV * S, S, (uint64_t) R_HV * S * 4, S, S)) {
         basalt::log::error("basalt", "mid_chain: the state's tensor map failed");
@@ -711,7 +735,7 @@ void MID_FN(mid_chain)(const MidChainArgs& a, void* stream) {
     // consecutive launches of a graph alternate between two counter sets; the first zeroes both, the others clear the
     // set the next one uses once their predecessor has completed (see the kernel)
     p.par = (unsigned) (a.ord & 1);
-    if (a.ord == 0) cudaMemsetAsync(d.cnt, 0, (2 * NCTR + 1) * 4, (cudaStream_t) stream);
+    if (a.ord == 0) cudaMemsetAsync(d.cnt, 0, (FLG0 + 2 * NFLG) * 4, (cudaStream_t) stream);
     launch_pdl(mid_pick(a.T, a.type_q, a.type_z, a.type_o, a.stamps != nullptr), dim3(a.ctas > 0 ? a.ctas : d.ctas), dim3(CT), (size_t) SMEM_MAX, (cudaStream_t) stream, p);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
