@@ -125,7 +125,8 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     };
     const bool read_q8 = dec_hc && hc_fused_q8_rows_ok();
     const WeightRef* w_router = v.get("ffn_gate_inp.weight");
-    const bool router_multi = w_router != nullptr && NE == 512 && K == 10;
+    const bool router_multi = w_router != nullptr && native_router_supported(NE, K);
+    const bool router_hc = router_multi && NE == 512 && K == 10;   // the fused hc read's router is built for 512 experts, 10 picks
     // the GDN mixer split by key head: the layer's q8_1 rows and a doorbell for the peer's key heads; in a batch
     // window CUDA0 runs the whole layer and the doorbell only passes
     const bool gs_ring = dm && v_.gs_nk0_ > 0 && !is_qsa_layer(g, l);
@@ -134,7 +135,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     // the recurrence and the output projection, bitwise the kernels it replaces
     bool mid_ok = false;
     MidChainArgs ma;
-    if (dec_hc && read_q8 && router_multi && !is_qsa_layer(g, l) && !v_.prof_on_ && !v_.batch_rec_ && !gs_split &&
+    if (dec_hc && read_q8 && router_hc && !is_qsa_layer(g, l) && !v_.prof_on_ && !v_.batch_rec_ && !gs_split &&
         n <= v_.mid_max_t_ && N == 2560 && dec_gdnf_mode() != 0 && (dense_tc_mask() & 4)) {
         const WeightRef *wqkv = v.get("attn_qkv.weight"), *wg = v.get("attn_gate.weight"),
                         *wout = v.get("ssm_out.weight"), *wa = v.get("ssm_alpha.weight"),
@@ -235,7 +236,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     ring_fork = pk_ring;
     // the read writes the q8_1 rows, post's gate/up launch plans CUDA0's share
     glue_on = false;
-    if (pk_ring && v_.dm_->ptab0 != nullptr && dec_hc && router_multi && hc_fused_q8_rows_ok() && n <= kVerifySegMaxT) {   // (the read's published counts are one tile's)
+    if (pk_ring && v_.dm_->ptab0 != nullptr && dec_hc && router_hc && hc_fused_q8_rows_ok() && n <= kVerifySegMaxT) {   // (the read's published counts are one tile's)
         const auto& f = basalt::kernels::cpu::expert_layout().fmt[(size_t) l];
         glue_on = v_.dm_->vram < 0 && dec_moe_glue_ok(native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type));
         if (!glue_on && f.gu_act != basalt::kernels::cpu::kNativeActF32)   // float-row layers have no glue by design
@@ -249,7 +250,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         PdlScope ps(pdl);   // after the out projection's kernel
         if (dec_hc) {
             HcFusedArgs h = hc_args(1, true, v_.inj_, v_.inj2_);
-            if (router_multi) {
+            if (router_hc) {
                 h.w_router = (const uint16_t*) w_router->data;
                 h.logits = v_.logits_; h.ids = v_.ids_; h.weights = v_.w_;
                 if (glue_on) {   // the ring's block starts with the read and follows its counts
@@ -273,6 +274,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             gr_read_group(1, true, v_.inj_, v_.inj2_);
         }
     }
+    if (g.dense()) return dense_ffn(l, v);   // the feed-forward is a gated MLP: no router, experts or side branch
     if (sh_fork) {
         cudaEventRecord(v_.ev_fork_, cs);
         cudaStreamWaitEvent(sh_stream, v_.ev_fork_, 0);
@@ -286,7 +288,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             PdlScope ps(pdl);   // after the hc read's last kernel (the fork adds no node on this stream)
             bf16_gemv_fp32_mmvf_multi(v_.mixed_, N, (const uint16_t*) w_router->data, v_.logits_, NE, N,
                                       NE, n, cs);
-            native_router_top10_multi(v_.logits_, v_.ids_, v_.w_, n, cs);
+            native_router_multi(v_.logits_, v_.ids_, v_.w_, n, (int) NE, (int) K, cs, g.norm_topk);
         } catch (const std::exception& e) { err = "verify router: " + std::string(e.what()); return false; }
     } else
     for (int t = 0; t < T; ++t) {

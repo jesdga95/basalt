@@ -523,6 +523,8 @@ public:
         bool sentencepiece = false;
     };
     virtual PreTokenizer pretokenizer() const = 0;
+    /// Every pre-tokenizer the model's packs may name (the pack's tokenizer.json says which); the first one is `pretokenizer()`.
+    virtual std::vector<PreTokenizer> pretokenizers() const { return {pretokenizer()}; }
     virtual program::grammar::ToolForm tool_form() const = 0;
     /// Pack-aware tool form (for models whose special tags carry a pack-specific suffix); defaults to tool_form().
     virtual program::grammar::ToolForm tool_form(const core::ModelFile& /*file*/) const { return tool_form(); }

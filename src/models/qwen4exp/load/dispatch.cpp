@@ -142,7 +142,7 @@ int dispatch(Context& context) {
         const std::string line = basalt::model::gpu_parts_line(o.gpus, parts);
         if (!line.empty()) basalt::log::info("basalt", "%s", line.c_str());
     }
-    if (!o.serve) report_expert_tiers();
+    if (!o.serve && !g.dense()) report_expert_tiers();
     if (o.serve) {
         basalt::models::qwen4exp::serve::Context context{
             .o = o,

@@ -180,7 +180,8 @@ int sessions(Context& context) {
     // With --batch a session's base is smaller: the slots' sessions are many, and an idle or short one would hold its
     // whole base out of the expert cache.
     const int64_t kv_base = o.batch > 0 ? basalt::core::kElasticKvBaseBatch : basalt::core::kElasticKvBase;
-    const int64_t kv_floor = o.serve && !multi_gpu && o.kv_resident == 0 && !o.vram_elastic &&
+    // (a dense model has no expert cache to give the unbacked cells' VRAM to: its K/V is backed whole)
+    const int64_t kv_floor = o.serve && !multi_gpu && !g.dense() && o.kv_resident == 0 && !o.vram_elastic &&
                              o.max_context > kv_base ? kv_base : 0;
     basalt::core::qsa_set_kv_elastic(kv_floor);
     struct KvElasticGuard {
@@ -218,12 +219,14 @@ int sessions(Context& context) {
             basalt::log::error("basalt generate", "zeroing the session state failed");
             return 1;
         }
-        if (!ss.ple.ready()) {
-            basalt::log::error("basalt generate", "the PLE run is not ready after construction");
-            return 1;
+        if (wt.find("blk.1.ple_key.weight") != nullptr) {
+            if (!ss.ple.ready()) {
+                basalt::log::error("basalt generate", "the PLE run is not ready after construction");
+                return 1;
+            }
+            basalt::log::info("basalt generate", "PLE on, table %llu rows of %s",
+                         (unsigned long long) ple_table.rows(), o.model.c_str());
         }
-        basalt::log::info("basalt generate", "PLE on, table %llu rows of %s",
-                     (unsigned long long) ple_table.rows(), o.model.c_str());
     }
     for (size_t i = 0; i < stages.size(); ++i) {
         GpuStage& st = *stages[i];
@@ -393,9 +396,10 @@ int sessions(Context& context) {
         if (o.spec < 2) o.mtp.clear();
         if (!o.mtp.empty()) mtp.set_prompt_len((int64_t) o.tokens.size());
         if (o.batch > 0) mtp.set_stores(o.batch, slot_cap, kv_floor > 0);   // a draft K/V per batch slot, backed with the slot's cells
-        // the draft layer is the canonical model's MTP head (512 experts) even when the target is pruned,
-        // so it always sees the canonical geometry; `static` because MtpDrafter keeps a reference
-        static const basalt::core::ModelGeometry draft_geometry{};
+        // the draft layer is the canonical model's MTP head (all its experts) even when the target is pruned: the model's
+        // widths with the drafter's own expert count; `static` because MtpDrafter keeps a reference
+        static basalt::core::ModelGeometry draft_geometry;
+        draft_geometry = basalt::core::MtpDrafter::draft_geometry(basalt::core::MtpFiles::from(srcs), g);
         // with a layer split across GPUs the drafter stays on CUDA0 (the fastest card) and reads the last stage's
         // residual rows through a relay
         if (!o.mtp.empty() && !mtp.load(basalt::core::MtpFiles::from(srcs), draft_geometry, ss, pipe_want ? basalt::core::kMtpChainMax : o.spec, *context.reads, err, o.mtp_window)) { basalt::log::error("basalt generate", "%s%s", err.c_str(), vram_free_note().c_str()); return 1; }

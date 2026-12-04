@@ -1767,6 +1767,7 @@ int run_session(CommonOptions& o, basalt::core::ModelFile& file, const basalt::m
     SessionRuntime runtime(o, file, err, started);
     const basalt::core::GpuLeftRunningExit left_running;
     runtime.pre_ = adapter.pretokenizer();
+    runtime.pres_ = adapter.pretokenizers();
     return runtime.execute();
 }
 

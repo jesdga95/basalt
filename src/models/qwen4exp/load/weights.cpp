@@ -42,7 +42,9 @@ int weights(Context& context) {
         basalt::core::NativeDense::plan_bytes(o.native_shards, true, 0, -1, dense_bytes, err) &&
         basalt::core::NativeHead::plan_bytes(o.native_shards, head_bytes, err) &&
         (o.mtp.empty() || o.spec < 2 ||
-         basalt::core::MtpDrafter::plan_bytes(basalt::core::MtpFiles::from(srcs), g, mtp_bytes, err));
+         basalt::core::MtpDrafter::plan_bytes(basalt::core::MtpFiles::from(srcs),
+                                              basalt::core::MtpDrafter::draft_geometry(basalt::core::MtpFiles::from(srcs), g),
+                                              mtp_bytes, err));
     if (planned) {
         // a layer split loads each stage's layers (the dense bytes partition) and the drafter's own copy of the head
         const bool draft_head = multi_gpu && !o.mtp.empty() && o.spec >= 2;
