@@ -176,9 +176,8 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     }
     {
         // the read's first kernel follows a combine, copy or wait: a plain launch, except after the device-planned
-        // tail's combine kernel (PDL2) or the tensor-core experts' last kernel (down, or the window's combine)
-        const bool after_tiles = l > v_.lb_ && !dm && v_.ar_on() && v_.tile_layer(l - 1) && !cvec().covers(l - 1);
-        const bool after_kernel = pdl && (dm || after_tiles) && dec_hc && l > v_.lb_ && !(l == 1 && ple_on);
+        // tail's combine kernel (PDL2)
+        const bool after_kernel = pdl && dm && dec_hc && l > v_.lb_ && !(l == 1 && ple_on);
         PdlScope ps(pdl, !after_kernel);
         if (dec_hc) {
             HcFusedArgs h = hc_args(0, pending, v_.inj2_, v_.inj_);
@@ -467,10 +466,8 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         }
     }
     if (dm) {}   // the route kernel wrote nat_xq_ (q8_1 rows); a float-row layer's grouped call reads mixed_, which stays live until post
-    else if (v_.tile_layer(l)) {
-        PdlScope ps(pdl);   // after the router's or the shared expert's kernel
+    else if (v_.tile_layer(l))
         basalt::kernels::moe::expert_rows(xm, n, (int) N, v_.xh16_, cs);   // the tensor-core experts' f16 rows
-    }
     else if (basalt::kernels::cpu::expert_layout().native)
         native_expert_act_rows(basalt::kernels::cpu::expert_layout().fmt[(size_t) l], xm, n, v_.nat_xq_, cs);
     else
