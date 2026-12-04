@@ -47,6 +47,36 @@ uint64_t mat_bytes(wg::Format f, int64_t rows, int64_t K) {
                                                                       : (uint64_t) rows * K * 2;
 }
 
+// The window gemm's workspace a lane holds: every call shape of the drafter, for the most rows a call takes.
+void lane_workspace(const Dflash2Config& c, int64_t N, wg::Format big, wg::Format small, size_t& need_p, size_t& need_t) {
+    const int64_t AQ = (int64_t) c.n_head * c.head_dim, KV = (int64_t) c.n_kv * c.head_dim;
+    const int64_t NT = (int64_t) c.targets.size(), groups = N / c.conv_group;
+    const int B = c.block, R = Dflash2Drafter::kTapRows;
+    need_p = need_t = 0;
+    auto need = [&](wg::Format f, int64_t K, std::initializer_list<int64_t> rows, int T,
+                    wg::Epilogue epi = wg::Epilogue::Store) {
+        wg::Call cl;
+        cl.fmt = f;
+        cl.epi = epi;
+        cl.K = K;
+        cl.n = 0;
+        for (int64_t r : rows) cl.m[cl.n++].rows = r;
+        size_t p = 0, t = 0;
+        wg::workspace_need(cl, p, t);
+        const size_t gr = (size_t) (T + wg::kRows - 1) / wg::kRows;
+        need_p = std::max(need_p, p * gr);
+        need_t = std::max(need_t, t * gr);
+    };
+    need(small, N * NT, {N}, R);
+    need(big, N, {KV, KV}, R);
+    need(small, N, {4 * groups}, B);
+    need(big, N, {AQ, KV, KV}, B);
+    need(big, AQ, {N}, B);
+    need(big, N, {c.ff, c.ff}, B, big == wg::Format::Nvfp4 ? wg::Epilogue::SwiGLU : wg::Epilogue::Store);
+    need(big, c.ff, {N}, B);
+    need(wg::Format::Bf16, N, {c.rank}, B);
+}
+
 float bf16_to_f32(uint16_t h) {
     uint32_t u = (uint32_t) h << 16;
     float f;
@@ -131,13 +161,17 @@ uint64_t Dflash2Drafter::plan_bytes(const Dflash2Config& c, const ModelGeometry&
     }
     const uint64_t cap = (uint64_t) c.window + 64;
     const uint64_t rings = (uint64_t) sessions * c.layers * 2 * cap * c.n_kv * c.head_dim * 2;
-    const uint64_t taps = (uint64_t) kTapRows * c.targets.size() * g.n_embd * (4 + 2);
+    // each lane: its taps (fp32 and their bf16 rows) and its window gemm workspace
+    size_t need_p = 0, need_t = 0;
+    lane_workspace(c, g.n_embd, wf == Dflash2Weights::Nvfp4 ? wg::Format::Nvfp4 : wg::Format::Bf16,
+                   wf == Dflash2Weights::Nvfp4 ? wg::Format::Q8 : wg::Format::Bf16, need_p, need_t);
+    const uint64_t lane = (uint64_t) kTapRows * c.targets.size() * g.n_embd * (4 + 2) + (need_p + need_t) * 4;
     uint64_t screen = 0;
     if (kernels::q80_screen_supported((int) g.n_embd)) {   // rows of a Q8_0 head (the most a head of these bytes holds)
         const int64_t rows = (int64_t) (head_bytes / ((uint64_t) g.n_embd / 32 * 34));
         screen = kernels::q80_screen_bytes((int) g.n_embd, rows) + kernels::q80_screen_topk_scratch_bytes(rows, c.block);
     }
-    return section_bytes + rings + taps + screen + (64ull << 20);
+    return section_bytes + rings + 2 * lane + screen + (64ull << 20);
 }
 
 int Dflash2Drafter::tap_slot(int64_t l) const {
@@ -344,30 +378,8 @@ bool Dflash2Drafter::load(const FileRange& section, const Json& meta, const Mode
         return false;
     }
     cudaMemset(picks_, 0, 64 * 4);
-    // the window gemm's workspace: every call shape, for the most rows a call takes
     size_t need_p = 0, need_t = 0;
-    auto need = [&](wg::Format f, int64_t K, std::initializer_list<int64_t> rows, int T,
-                    wg::Epilogue epi = wg::Epilogue::Store) {
-        wg::Call cl;
-        cl.fmt = f;
-        cl.epi = epi;
-        cl.K = K;
-        cl.n = 0;
-        for (int64_t r : rows) cl.m[cl.n++].rows = r;
-        size_t p = 0, t = 0;
-        wg::workspace_need(cl, p, t);
-        const size_t gr = (size_t) (T + wg::kRows - 1) / wg::kRows;
-        need_p = std::max(need_p, p * gr);
-        need_t = std::max(need_t, t * gr);
-    };
-    need(small_, N * NT, {N}, R);
-    need(big_, N, {KV, KV}, R);
-    need(small_, N, {4LL * groups}, B);
-    need(big_, N, {AQ, KV, KV}, B);
-    need(big_, AQ, {N}, B);
-    need(big_, N, {c_.ff, c_.ff}, B, big_ == wg::Format::Nvfp4 ? wg::Epilogue::SwiGLU : wg::Epilogue::Store);
-    need(big_, c_.ff, {N}, B);
-    need(wg::Format::Bf16, N, {c_.rank}, B);
+    lane_workspace(c_, N, big_, small_, need_p, need_t);
     for (Lane& ln : lane_) {
         ln.ws.partial = (float*) dev(need_p * 4, ok);
         ln.ws.tickets = (int32_t*) dev(need_t * 4, ok);
