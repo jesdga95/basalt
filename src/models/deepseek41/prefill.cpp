@@ -126,12 +126,23 @@ public:
                 p = (std::remove_reference_t<decltype(p)>) v;
                 return true;
             };
-            bool ok = buf(cd.x, C * 4 * n) && buf(cd.x2, C * 4 * n) && buf(cd.cur, C * n) && buf(cd.normed, C * n) &&
-                      buf(cd.attn, C * n) && buf(cd.moe, C * n) && buf(cd.sh, C * n) && buf(cd.sum, C * n) &&
+            // Alias buffers with strictly disjoint single-stream layer lifetimes (19*C*n -> 11*C*n, -1.25 GiB/GPU at 8K):
+            // - kv_dev [5*C*n] is live only in Engram (before attention); x2 [4*C*n] and attn/moe [C*n] live strictly after it.
+            // - attn dies at attention hc_post before moe is written by routed FFN.
+            // - cur dies at ffn hc_pre_rms_norm before sh is written by shared FFN.
+            // - normed dies after shared+routed FFN read it, before sum = moe + sh is written (add keeps 3 disjoint pointers).
+            bool ok = buf(cd.x, C * 4 * n) && buf(cd.kv_dev, C * 5 * n) && buf(cd.cur, C * n) && buf(cd.normed, C * n) &&
                       buf(cd.coef_a, C * kHcCoef) && buf(cd.coef_f[0], C * kHcCoef) && buf(cd.coef_f[1], C * kHcCoef) &&
                       buf(cd.hc_ws, hc_mixes_workspace_floats(cap_)) && buf(cd.rlogits, C * (size_t) g_.n_expert) &&
                       buf(cd.rw, C * 8) && buf(cd.ids, C * 8) &&
-                      buf(cd.kv_dev, C * 5 * n) && buf(cd.q8, q8) && buf(cd.rows_all, C * (cols ? cols : 1));
+                      buf(cd.q8, q8) && buf(cd.rows_all, C * (cols ? cols : 1));
+            if (ok) {
+                cd.x2 = cd.kv_dev;
+                cd.attn = cd.kv_dev + C * 4 * n;
+                cd.moe = cd.attn;
+                cd.sh = cd.cur;
+                cd.sum = cd.normed;
+            }
             if (!ok || cudaStreamCreateWithFlags(&cd.stage_st, cudaStreamNonBlocking) != cudaSuccess ||
                 cudaEventCreate(&cd.stage_host[0]) != cudaSuccess || cudaEventCreate(&cd.stage_host[1]) != cudaSuccess ||
                 cudaEventCreate(&cd.stage_ready) != cudaSuccess || cudaEventCreate(&cd.stage_free) != cudaSuccess) {
