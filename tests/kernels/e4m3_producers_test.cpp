@@ -64,7 +64,9 @@ int main() {
         const int64_t T = 300, HV = 48, S = 128, C = 2 * 16 * S + HV * S, VD = HV * S;
         if (!k::gdn_prompt_supported((int) S, 16, (int) HV, 4)) return 77;
         const std::vector<float> st0 = randn((size_t) S * HV * S, rng, 0.05f);
-        float* h = dev(randn((size_t) T * C, rng, 0.5f));
+        float *qkv = dev(randn((size_t) T * C, rng, 0.5f)), *cw = dev(randn((size_t) C * 4, rng, 0.5f));
+        const std::vector<float> hist0 = randn((size_t) C * 3, rng, 0.5f);
+        float* hist = dev(hist0);
         std::vector<float> gate((size_t) T * HV), beta((size_t) T * HV);
         std::uniform_real_distribution<float> u(0.0f, 1.0f);
         for (size_t i = 0; i < gate.size(); ++i) {
@@ -85,10 +87,12 @@ int main() {
         bool same = true;
         for (k::GdnGate act : {k::GdnGate::Sigmoid, k::GdnGate::Silu}) {
             cudaMemcpy(s1, s2, st0.size() * 4, cudaMemcpyDeviceToDevice);
-            k::gdn_recurrence(s1, h, dg, db, z, gm, 1e-6f, work, y, nullptr, T, nullptr, act, yn);
+            cudaMemcpy(hist, hist0.data(), hist0.size() * 4, cudaMemcpyHostToDevice);
+            k::gdn_recurrence(s1, hist, qkv, cw, dg, db, z, gm, 1e-6f, work, y, nullptr, T, nullptr, act, yn);
             fp8::quantize(yn, T, VD, VD, a1, nullptr);
             cudaMemcpy(s1, s2, st0.size() * 4, cudaMemcpyDeviceToDevice);
-            k::gdn_recurrence(s1, h, dg, db, z, gm, 1e-6f, work, y, nullptr, T, nullptr, act, nullptr, (uint8_t*) a2,
+            cudaMemcpy(hist, hist0.data(), hist0.size() * 4, cudaMemcpyHostToDevice);
+            k::gdn_recurrence(s1, hist, qkv, cw, dg, db, z, gm, 1e-6f, work, y, nullptr, T, nullptr, act, nullptr, (uint8_t*) a2,
                               fp8::act_scales(a2, T, VD));
             same = same && cudaDeviceSynchronize() == cudaSuccess && host(a1, fp8::act_bytes(T, VD)) == host(a2, fp8::act_bytes(T, VD));
         }

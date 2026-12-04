@@ -131,7 +131,7 @@ struct MoeScratch {
 struct ChunkScratch {
     float *x = nullptr, *xn = nullptr, *tmp = nullptr;
     void* xq = nullptr;                           // MMQ activations
-    float *qkv = nullptr, *z = nullptr, *hc = nullptr, *gate = nullptr, *beta = nullptr, *ab = nullptr;
+    float *qkv = nullptr, *z = nullptr, *gate = nullptr, *beta = nullptr, *ab = nullptr;
     float *y = nullptr, *yn = nullptr;
     void* work = nullptr;
     float *qfull = nullptr, *k = nullptr, *v = nullptr, *qo = nullptr, *ao = nullptr, *ag = nullptr;
