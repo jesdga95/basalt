@@ -182,6 +182,10 @@ def make_handler(target: Service | Router):
             v = req.get("session_id") if isinstance(req, dict) else None
             return v if isinstance(v, str) and v else None
 
+        def _pin_session(self) -> bool:
+            """Per-request opt-in (`x-session-conversations: 1`): keep this session pinned to a single slot."""
+            return (self.headers.get("x-session-conversations") or "").strip() == "1"
+
         def log_message(self, fmt, *args):
             pass
 
@@ -1024,7 +1028,8 @@ def make_handler(target: Service | Router):
             cancel = self._client_cancel()
             chunks = primed(self.svc.monitor.capture(
                 openai_chunks(self.svc, req, ids, thinking, tools, max_new, cancel, force=force,
-                              session=self._session_id(req), live=self.live, include_usage=include_usage), "openai"), ids)
+                              session=self._session_id(req), live=self.live, include_usage=include_usage,
+                              pin_session=self._pin_session()), "openai"), ids)
             if not req.get("stream"):
                 return self._json(200, openai_collect(chunks))
             self._sse()
@@ -1062,7 +1067,8 @@ def make_handler(target: Service | Router):
                 yield from asm.start()
                 done = None
                 with closing(self.svc.run(ids, thinking, tools, max_new, req, cancel, force=force,
-                                          session=self._session_id(req), live=self.live)) as inference:
+                                          session=self._session_id(req), live=self.live,
+                                          pin_session=self._pin_session())) as inference:
                     for kind, x in inference:
                         if kind == "ping":
                             yield None
@@ -1521,7 +1527,8 @@ def make_handler(target: Service | Router):
             cancel = self._client_cancel()
             events = primed(self.svc.monitor.capture(
                 anthropic_events(self.svc, req, ids, thinking, tools, max_new, cancel, force=force,
-                                  session=self._session_id(req), live=self.live), "anthropic"), ids)
+                                  session=self._session_id(req), live=self.live,
+                                  pin_session=self._pin_session()), "anthropic"), ids)
             if not req.get("stream"):
                 return self._json(200, anthropic_collect(events))
             self._sse()

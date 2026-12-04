@@ -1100,6 +1100,16 @@ class ParallelService(unittest.TestCase):
         self.assertIn("custom-9", owners)
         self.assertIn("custom-10", owners)
 
+    def test_x_session_conversations_1_pins_session_to_one_slot(self):
+        self.start(3)
+        h = {"x-session-id": "pi-1", "x-session-conversations": "1"}
+        out = self.together([lambda: self.chat_session("alpha " * 10, h),
+                             lambda: self.chat_session("beta " * 14, h)])
+        self.assertEqual(len(out), 2)
+        slots = [int(x.split()[1]) for x in self.log.read_text().splitlines() if x.startswith(("BGEN", "SGEN"))]
+        self.assertEqual(len(set(slots)), 1, slots)                  # serialized on its own single slot
+        self.assertEqual(self.slots_of("pi-1"), set(slots))
+
     def test_overlapping_requests_of_one_session_spread_over_slots(self):
         """A session's slot is busy with its first request: the second takes a free slot of its own, without giving
         the first one up (the next turn of each conversation finds its K/V)."""
