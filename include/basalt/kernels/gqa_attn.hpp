@@ -103,6 +103,7 @@ struct GqaWindowSeg {
     KvInt8 q8 = {};   ///< the int8 cache instead: every segment of a call int8 or none
     int64_t min_pos = 0;
     const int32_t* pos_dev = nullptr;   ///< optional device pos0 (hi = pos0 + T, base = 0) for captured graphs
+    bool causal = false;                ///< row t sees positions below pos0 + t + 1 only (a causal drafter's block)
 };
 /// gqa_window_attn for up to kWindowSegsMax segments of any rows in one launch (segment k's rows after segment k - 1's in
 /// q and out), each row what its segment alone gives; `scratch` holds gqa_decode_scratch_floats(scratch_cells, the rows of

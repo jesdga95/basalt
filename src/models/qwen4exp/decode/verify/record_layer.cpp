@@ -1,5 +1,6 @@
 #include "common.hpp"
 #include "record.hpp"
+#include "basalt/models/qwen4exp/kernels/dflash2_tap.hpp"
 #include "expert_plan.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
@@ -188,6 +189,8 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         }
     }
     stamp(l, 1);
+    for (size_t k = 0; k < v_.df_layers_.size() && v_.df_taps_ != nullptr; ++k)   // the block drafter's taps of layer l - 1
+        if (v_.df_layers_[k] + 1 == l) dflash2_tap(Rt(0), n, (int) HC, (int) N, v_.df_taps_ + k * N, v_.df_ld_, cs);
     if (gs_ring) {
         if (!read_q8) native_quantize_q8_1(v_.mixed_, v_.xq_, (int) N, n, cs);
         const int64_t r = l - v_.lb_;

@@ -5,6 +5,7 @@
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/kernels/cvec.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
+#include "basalt/models/qwen4exp/kernels/dflash2_tap.hpp"
 #include <algorithm>
 #include <string>
 
@@ -68,6 +69,12 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
         }
         if (half == 1 && basalt::kernels::cvec().covers(l))   // --control-vector-scaled
             basalt::kernels::cvec_apply(m.R, l, T, D, nullptr, 0, nullptr, 0, false, m.cs);
+        for (size_t k = 0; half == 1 && k < owner.df_layers_.size() && owner.df_taps_ != nullptr; ++k)
+            if (owner.df_layers_[k] == l) {   // the block drafter's taps: the chunk's last rows
+                const int64_t nt = owner.dflash2_tap_rows(T);
+                basalt::kernels::dflash2_tap(m.R + (size_t) (T - nt) * D, nt, (int) HC, (int) N, owner.df_taps_ + k * N,
+                                             owner.df_ld_, m.cs);
+            }
     }
     return true;
 }
