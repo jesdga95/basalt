@@ -432,6 +432,13 @@ The int8 W8A8 prompt GEMM in src/prefill/i8_gemm.cu adapts ninfer's row-scaled A
 (src/ops/linear/kernels/fp8/fp8_a8_tma_mma.cuh, fp8_a8_mma_common.cuh, fp8_schedule.cuh) to the int8 tensor cores.
 Licensed under the Apache License, Version 2.0, reproduced above.
 
+The Qwen4 MTP draft rule (DraftRule and DraftRuleAdapt in include/basalt/core/draft_cum.hpp) ports ninfer's
+speculative controller (src/models/common/speculative/controller.cpp, commit 85ccbb83): the survival estimate by
+draft depth under a Beta(2.4, 1) prior with its decays, the log-odds blend of that survival with a draft's own
+probability, and the window chosen by expected tokens per measured millisecond. The Q4 proposal head of the Qwen4
+draft layer (src/models/qwen4exp/decode/mtp/head.cpp) follows ninfer's optimized proposal head. Licensed under the
+Apache License, Version 2.0, reproduced above.
+
 ================================================================================
 ingine-batch (https://github.com/satellitedown/ingine-batch), Apache License 2.0
 Copyright 2026 satellitedown.
