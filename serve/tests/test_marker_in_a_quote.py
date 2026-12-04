@@ -23,7 +23,11 @@ class EndsInAQuote(unittest.TestCase):
     def test_what_the_answer_ends_on(self):
         for thought, want in (("it extracts `", True), ("it extracts `<|im_end|>", False), ("it extracts `x`", False),
                               ("a fence:\n```", False), ('he said "', True), ("he said \"yes\"", False),
-                              ("it is '", True), ("it is 'x'", False), ("", False), ("plain answer", False)):
+                              ("it is '", True), ("it is 'x'", False), ("", False), ("plain answer", False),
+                              # the closing quote alone on the last line: one on the line, two in the answer
+                              ('"The plan.\n\nThe end.*\n\n"', False),
+                              # a quote opened alone on its line, the answer's only one, is still open
+                              ('The marker is:\n"', True)):
             with self.subTest(thought=thought[-20:]):
                 p = OutputParser(thinking=False)
                 p.feed(thought)
@@ -74,6 +78,13 @@ class ReplyOverHttp(unittest.TestCase):
         engine, text, _ = self.run_reply(["it is `x`."])
         self.assertEqual(len(engine.requests), 1)
         self.assertEqual(text, "it is `x`.")
+
+    def test_a_closing_quote_alone_on_the_last_line_ends_the_turn(self):
+        # an answer quoted over several lines closes its quote alone on the last line: the turn ends there, once,
+        # with no marker written as text (Qwen4-35B-A3B wrote such answers; each pass added a marker and went on)
+        engine, text, _ = self.run_reply(['"The plan.\n\nThe end.*\n\n"'])
+        self.assertEqual(len(engine.requests), 1)
+        self.assertEqual(text, '"The plan.\n\nThe end.*\n\n"')
 
     def test_each_marker_in_a_quote_is_continued(self):
         # a turn that quotes the marker twice: one continuation each, not one per pass

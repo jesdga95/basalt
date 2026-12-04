@@ -1306,6 +1306,7 @@ class CodeTracker:
     fence, line, par_runs, par_open = "", "", 0, False
     _prev_blank, _indented = False, False
     fence_inherited = False       # the fence is the thinking's, still open where the answer began
+    dquotes = 0                   # the answer's double quotes so far (a quote alone on its line: opens or closes)
 
     def _reset_track(self, keep_fence: bool = False) -> None:
         """Forget the current line and the open spans; `keep_fence`: the fence the text is inside still holds, so the
@@ -1314,19 +1315,21 @@ class CodeTracker:
         self.fence_inherited = bool(self.fence)
         self.line, self.par_runs, self.par_open = "", 0, False
         self._prev_blank, self._indented = False, False
+        self.dquotes = 0
 
     def _snap(self) -> tuple:
         return (self.fence, self.line, self.par_runs, self.par_open, self._prev_blank, self._indented,
-                self.fence_inherited)
+                self.fence_inherited, self.dquotes)
 
     def _restore(self, snap: tuple) -> None:
         self.fence, self.line, self.par_runs, self.par_open, self._prev_blank, self._indented, \
-            self.fence_inherited = snap
+            self.fence_inherited, self.dquotes = snap
 
     def _track(self, text: str) -> str:
         """Follow the answer text that has gone out: the open code fence (``` or ~~~), the current line, the runs of
         backticks the current paragraph holds, and whether the run that opened the last one ended its line.
         Returns the text."""
+        self.dquotes += text.count('"')
         parts = text.split("\n")
         for k, part in enumerate(parts):
             if k < len(parts) - 1:
@@ -1402,8 +1405,10 @@ class CodeTracker:
 
 def ends_in_a_quote(parser) -> bool:
     """The answer so far ends just inside a quote the model opened: one quote character whose count on its line is
-    odd, from the parser's `line` (a parser without one never ends in a quote). A turn-end marker coming there is
-    the text the model writes about, not the end of its turn."""
+    odd, from the parser's `line` (a parser without one never ends in a quote). A double quote alone on its line
+    opens a quote only when the answer's double quotes (the parser's `dquotes`) are odd: an answer quoted over several
+    lines closes its quote that way. A turn-end marker coming there is the text the model writes about, not the end of
+    its turn."""
     line = getattr(parser, "line", "")
     if not line or line[-1] not in ('"', "'", "`"):
         return False
@@ -1412,6 +1417,10 @@ def ends_in_a_quote(parser) -> bool:
         return False                                          # ``` or "" is no opening quote
     if line.count(quote) % 2 != 1:
         return False
+    if line == '"' and hasattr(parser, "dquotes"):
+        # alone on its line, a double quote may close the answer's quote ('"The plan.\n\nThe end.\n"'): the count over
+        # the whole answer says which. Apostrophes and backticks keep the line rule (words and code hold them).
+        return parser.dquotes % 2 == 1
     # an OPENING quote follows a space or an opener; the quote that closes a word ("it's called 'strata'") does not
     return len(line) == 1 or line[-2] in " \t([{<:/\u300c\u300e\uff08"
 
