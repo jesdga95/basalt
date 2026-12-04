@@ -53,7 +53,7 @@ add_library(model_qwen4exp_kernels STATIC
   src/models/qwen4exp/kernels/hc_fused.cu
   src/models/qwen4exp/kernels/hc_fused_a3b.cu
   src/models/qwen4exp/kernels/hc8_gr.cu
-  src/models/qwen4exp/kernels/dflash2_tap.cu)
+)
 target_link_libraries(model_qwen4exp_kernels PUBLIC kernels kernels_cpu)
 
 # The composed layer: layer and session, the verify windows, the MTP drafter, the conversation state.

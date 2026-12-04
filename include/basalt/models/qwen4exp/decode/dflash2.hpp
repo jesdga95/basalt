@@ -1,13 +1,14 @@
 // include/basalt/models/qwen4exp/decode/dflash2.hpp - the DFlash 2 block drafter on the GPU (the pack's `dflash2` section,
 // meta.dflash2; tools/convert/dflash2_attach.py).
 //
-// Its context is the target: the mean of the hyper-connection streams of a few completed target layers (the taps), per
-// position, projected (fc over the taps side by side), normed (hidden_norm) and, per drafter layer, keyed (k_proj, k_norm,
-// RoPE) and valued (v_proj) into that layer's ring of `window` positions.  A draft is one block of `block` rows at the
-// positions pos .. pos + block - 1: the target's embedding of the anchor (the token at pos), then of the mask token.  Each
-// sliding-window layer wraps its attention and its SwiGLU MLP in a two-tap grouped dynamic convolution along the block's
-// rows (prepare on the normed input, finish on the sublayer's output); the attention reads the context and the block's
-// own keys, causal over the block when the drafter is.  Rows 1 .. block - 1, normed (norm), are scored by the target's head:
+// Its context is the target: for a few target layers (the taps), the next layer's block input (the hyper-connection
+// read's mixed rows, before attention), per position, projected (fc over the taps side by side), normed (hidden_norm)
+// and, per drafter layer, keyed (k_proj, k_norm, RoPE) and valued (v_proj) into that layer's ring of `window`
+// positions.  A draft is one block of `block` rows at the positions pos .. pos + block - 1: the target's embedding of
+// the anchor (the token at pos), then of the mask token.  Each sliding-window layer wraps its attention and its SwiGLU
+// MLP in a two-tap grouped dynamic convolution along the block's rows (prepare on the normed input, finish on the
+// sublayer's output); the attention reads the context and the block's own keys, causal over the block when the drafter
+// is.  Rows 1 .. block - 1, normed (norm), are scored by the target's head:
 // their top candidates and log probabilities, and the selector's rank-`rank` bilinear walk (candidate_path) picks one path
 // through them, each draft with its chance.
 //
@@ -34,7 +35,7 @@ struct Dflash2Config {
     int rank = 0, top_k = 0;
     bool causal = false;
     float theta = 0.0f, eps = 1e-6f;
-    std::vector<int> targets;   ///< zero-based ids of the completed target layers it reads, in the fc's order
+    std::vector<int> targets;   ///< zero-based ids of the target layers it taps (each through the next layer's block input), in the fc's order
     /// meta.dflash2 of a pack, checked against the target's widths; false with `err` when it cannot run.
     static bool from_meta(const Json& meta, const ModelGeometry& g, Dflash2Config& out, std::string& err);
 };
