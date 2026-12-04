@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <string_view>
 
 namespace basalt::platform {
 
@@ -35,8 +36,21 @@ void* alloc_aligned(size_t bytes, size_t alignment);
 void free_aligned(void* p);
 
 /// Hints to the OS to back [p, p + bytes) with transparent huge pages when available (MADV_HUGEPAGE on Linux;
-/// no-op on Windows). A hint, never an error; null pointers and ranges smaller than 2 MiB are ignored.
+/// no-op on Windows). A hint, never an error; null pointers and ranges smaller than 2 MiB are ignored. On Linux
+/// the hint is withheld when the kernel's huge-page defrag policy would put a fault that finds no free huge page
+/// on synchronous reclaim and compaction; `defer` and `never` never stall, so the hint goes through.
 void advise_hugepages(void* p, uint64_t bytes);
+
+/// The transparent-hugepage defrag mode named in `line`, one line of /sys/kernel/mm/transparent_hugepage/defrag
+/// ("always defer defer+madvise [madvise] never"): the bracketed token is the mode in effect. Empty when the line
+/// names none.
+std::string thp_defrag_mode(std::string_view line);
+
+/// Whether a huge-page fault that finds no free huge page would reclaim and compact memory synchronously in the
+/// faulting thread under the defrag mode `mode`: `always` does it for every fault, `madvise` and
+/// `defer+madvise` for MADV_HUGEPAGE ranges. `defer` and `never` fail fast and leave the work to kcompactd, and
+/// an unknown mode reads as no stall.
+bool thp_defrag_stalls(std::string_view mode);
 
 /// Asks the OS to give back what it holds for [off, off + bytes) of a mapped file view that starts at `base` and is
 /// `view_bytes` long: the range widened to whole pages, because those are what can be given back, and clipped to the

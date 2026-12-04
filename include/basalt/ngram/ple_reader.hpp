@@ -68,9 +68,9 @@ public:
     bool open_ram(const std::string& path, uint64_t table_offset, uint64_t n_rows, std::string& err,
                   uint32_t row_bytes = ROW_BYTES, bool lock = true);
     /// Stages the table sequentially into 2 MiB-aligned anonymous memory (`platform::alloc_region`, hugetlb / THP via
-    /// `MADV_HUGEPAGE`, reading unbuffered where supported so the OS page cache is not doubled) and locks it in RAM
-    /// afterwards so anonymous huge pages stay locked and eligible for 2 MiB PMDs. Falls back to a read-only file
-    /// mapping if anonymous allocation fails. Idempotent; no-op in direct mode.
+    /// `MADV_HUGEPAGE` where the kernel defrag policy allows, reading unbuffered where supported so the OS page cache
+    /// is not doubled) and locks it in RAM afterwards so anonymous huge pages stay locked and eligible for 2 MiB PMDs.
+    /// Falls back to a read-only file mapping if anonymous allocation fails. Idempotent; no-op in direct mode.
     void lock_ram();
     uint32_t row_bytes() const;
     void close();
