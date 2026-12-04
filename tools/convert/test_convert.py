@@ -698,7 +698,10 @@ class PleFp8Test(unittest.TestCase):
             for scale, dt in [(np.array([0.0125], "<f2"), "F16"), (np.array([0.0125, 0.5], "<f4"), "F32"),
                               (np.array([0x3C23], "<u2"), "F32"), (np.array([[0.0125]], "<f4"), "F32"),
                               (np.array([0.0], "<f4"), "F32"), (np.array([-0.5], "<f4"), "F32"),
-                              (np.array([np.inf], "<f4"), "F32"), (np.array([np.nan], "<f4"), "F32")]:
+                              (np.array([np.inf], "<f4"), "F32"), (np.array([np.nan], "<f4"), "F32"),
+                              # the positive-finite check covers BF16 too: 0.0, -0.0098 and NaN
+                              (np.array([0x0000], "<u2"), "BF16"), (np.array([0xBC23], "<u2"), "BF16"),
+                              (np.array([0x7FC0], "<u2"), "BF16")]:
                 self._write(path, [(stem + "weight_scale", scale, dt), (stem + "shard_0.weight", codes, "F8_E4M3")])
                 with self.assertRaises(S.ConvertError, msg=f"{dt} {scale}"):
                     S.PleFp8(str(path))
