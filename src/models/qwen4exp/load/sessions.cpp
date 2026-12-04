@@ -3,6 +3,7 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/core/elastic_kv.hpp"
 #include "context.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
 
 namespace basalt::models::qwen4exp::generate {
 
@@ -104,6 +105,24 @@ int sessions(Context& context) {
             basalt::log::error("basalt generate", "layer split, CUDA%d native dense projections: %s", st.dev,
                          err.c_str());
             return 1;
+        }
+        // its layers' int8 projections, on its card, with their own decode scratch
+        if (const DenseI8& i8 = *context.dense_i8; !i8.empty()) {
+            const int64_t lb = split_at[i], le = i + 1 < split_at.size() ? split_at[i + 1] : g.n_layers;
+            const uint64_t bytes = i8.bytes(lb, le, false);
+            if ((bytes > 0 && cudaMalloc(&st.i8, bytes) != cudaSuccess) ||
+                cudaMalloc(&st.i8_q8_1, basalt::kernels::native_q8_1_bytes(8192)) != cudaSuccess) {
+                cudaGetLastError();
+                basalt::log::error("basalt generate", "layer split, CUDA%d: no room for %.0f MiB of int8 projections", st.dev,
+                                   (double) bytes / 1048576.0);
+                return 1;
+            }
+            if (!i8.place(*context.model_file, st.wt, (uint8_t*) st.i8, lb, le, false, st.dev, st.i8_q8_1, *context.reads, err)) {
+                basalt::log::error("basalt generate", "layer split, CUDA%d: %s", st.dev, err.c_str());
+                return 1;
+            }
+            basalt::log::info("basalt generate", "layer split: CUDA%d holds %.0f MiB of int8 projections", st.dev,
+                              (double) bytes / 1048576.0);
         }
         // this stage's fused hyper-connection reads need its device's copies
         if (!basalt::core::Verifier::prepare_hc8(st.wt, g, *context.reads, err)) {

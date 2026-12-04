@@ -13,6 +13,7 @@
 #include "basalt/platform/file.hpp"
 #include "context.hpp"
 #include "basalt/models/qwen4exp/decode/native_dense.hpp"
+#include "dense_i8.hpp"
 #include "../../../program/generate/run.hpp"
 #include "models/qwen4exp/adapter.hpp"
 #include "models/qwen4exp/meta.hpp"
@@ -113,6 +114,14 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     }
     const basalt::core::PackFiles pack_files = basalt::core::PackFiles::from(srcs);
     const basalt::core::ExpertFiles expert_files = basalt::core::ExpertFiles::from(srcs);
+    // the int8 projections by layer: each card holds its own layers' (the main load and each split stage place theirs)
+    DenseI8 dense_i8;
+    {
+        std::set<std::string> index_names;
+        for_each_index_name(pack_files.index, [&](const std::string& n) { index_names.insert(n); });
+        std::string i8err;
+        if (!dense_i8.open(model_file.meta().get("dense_i8"), index_names, i8err)) return fatal_start_error(o.model + ": " + i8err);
+    }
     // ---- two or more cards: what they do together is the user's gpu-mode (one card: nothing to choose, and no other card is
     // touched). Peer: the cards after the main one hold the expert tier and read prompt stages; split: they run the later
     // layers, cut by the shares once the weights' sizes are known (layer_plan).
@@ -367,6 +376,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     context.split_devs = &split_devs;
     context.split_same = &split_same;
     context.split = &split;
+    context.dense_i8 = &dense_i8;
     context.multi_gpu = &multi_gpu;
     context.pipe_want = &pipe_want;
     context.kPairMibLater = &kPairMibLater;

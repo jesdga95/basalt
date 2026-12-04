@@ -61,6 +61,7 @@ int layer_plan(Context& context) {
         in.native_shards = &o.native_shards;
         in.skip = &skip;
         in.g = &g;
+        in.dense_i8 = context.dense_i8;
         in.k = K;
         in.max_context = o.max_context;
         in.room = [&, ns](size_t i) -> uint64_t {
