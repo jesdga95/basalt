@@ -56,6 +56,7 @@ struct Args {
     // BT][rows] (zeroed first), and i8_finish stores them
     int* sk;
     int sk_tok0, sk_ctas, sk_units;
+    int persist;   // the tile CTAs loop over the tiles (tile += gridDim.x): the next tile's loads under this one's stores
 };
 // the stored value of a sum: (float) sum * s_token * s_row, then added to the output (Add)
 __device__ __forceinline__ float i8_value(int acc, float sa, float sw) { return __fmul_rn(__fmul_rn((float) acc, sa), sw); }
@@ -137,16 +138,17 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
             if (row_tile >= p.seg[i].tile0) si = i;
         return Piece{si, (row_tile - p.seg[si].tile0) * C::BR, tok_tile * C::BT, kt0, kn};
     };
-    const bool skc = (int) blockIdx.x >= p.tiles * p.splits;
+    const bool skc = !p.persist && (int) blockIdx.x >= p.tiles * p.splits;
     int u0 = 0, u1 = 0, split = 0;
-    Piece one{};
     if (skc) {
         const int j = (int) blockIdx.x - p.tiles * p.splits;
         u0 = (int) ((int64_t) p.sk_units * j / p.sk_ctas);
         u1 = (int) ((int64_t) p.sk_units * (j + 1) / p.sk_ctas);
-    } else {
-        split = blockIdx.x / p.tiles;
-        const int tile = blockIdx.x - split * p.tiles;
+    }
+    // a tile CTA's piece (blockIdx.x then, persistent, every gridDim.x-th tile after it)
+    auto piece_of = [&](int b) {
+        split = b / p.tiles;
+        const int tile = b - split * p.tiles;
         // the raster: p.group token tiles at a time, token tiles fastest inside the group, then the next row tile (a
         // group of every token tile: tokens fastest; a group of one: rows fastest). The CTAs resident at once read a row
         // tile's weights from L2 for the group's token tiles while the group's activations stay in L2 as its row tiles
@@ -154,11 +156,15 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
         const int first = tile / (p.group * row_tiles) * p.group;
         const int gsz = min(p.group, p.tok_tiles - first), in = tile - first * row_tiles;
         const int kps = p.k_tiles / p.splits;
-        one = tile_piece(in / gsz, first + in % gsz, split * kps, kps);
-    }
+        return tile_piece(in / gsz, first + in % gsz, split * kps, kps);
+    };
     // the pieces in order: a stream-K share's units u0..u1, tile by tile (row tiles fastest)
     auto for_pieces = [&](auto&& f) {
-        if (!skc) { f(one); return; }
+        if (!skc) {
+            if (!p.persist) { f(piece_of((int) blockIdx.x)); return; }
+            for (int b = (int) blockIdx.x; b < p.tiles; b += (int) gridDim.x) f(piece_of(b));
+            return;
+        }
         for (int u = u0; u < u1;) {
             const int t = u / p.k_tiles, k0 = u - t * p.k_tiles, kn = min(p.k_tiles - k0, u1 - u);
             f(tile_piece(t % row_tiles, p.sk_tok0 + t / row_tiles, k0, kn));
@@ -468,7 +474,7 @@ struct StreamK {
 };
 template <class C>
 void launch(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t tokens, Epilogue epi, cudaStream_t stream,
-            int splits = 1, int* part = nullptr, StreamK sk = {}) {
+            int splits = 1, int* part = nullptr, StreamK sk = {}, bool persist = false) {
     static std::atomic<bool> raised[64];
     int dev = 0;
     cudaGetDevice(&dev);
@@ -508,7 +514,9 @@ void launch(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64
         p.sk_units = tiles * (tok_all - sk.tok0) * p.k_tiles;
         cudaMemsetAsync(sk.sums, 0, (size_t) (tokens - (int64_t) sk.tok0 * C::BT) * (size_t) seg[0].rows * 4, stream);
     }
-    gemm_kernel<C><<<(unsigned) (p.tiles * splits + sk.ctas), C::NT, C::SMEM, stream>>>(p);
+    p.persist = persist;
+    const int64_t grid = persist ? std::min<int64_t>(p.tiles, sm_count()) : (int64_t) p.tiles * splits + sk.ctas;
+    gemm_kernel<C><<<(unsigned) grid, C::NT, C::SMEM, stream>>>(p);
     ck("gemm");
     if (sk.ctas > 0) {
         const int64_t t0 = (int64_t) sk.tok0 * C::BT, nt = tokens - t0, n = nt * (seg[0].rows / 2);
@@ -599,7 +607,8 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
     if (sk.ctas > 0) return launch<Big>(seg, nseg, w_cols, act, tokens, epi, st, 1, nullptr, sk);
     if (split > 1) return launch<Big>(seg, nseg, w_cols, act, tokens, epi, st, split, static_cast<int*>(ws));
     if (mid) return launch<Mid>(seg, nseg, w_cols, act, tokens, epi, st);
-    launch<Big>(seg, nseg, w_cols, act, tokens, epi, st);
+    // a short K (a few stages a tile) over many waves: persistent CTAs, each tile's stores under the next tile's loads
+    launch<Big>(seg, nseg, w_cols, act, tokens, epi, st, 1, nullptr, {}, t_big > sms);
 }
 
 void gemv_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t tokens, Epilogue epi, void* stream) {

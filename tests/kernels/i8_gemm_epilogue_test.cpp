@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <utility>
 #include <vector>
 
 namespace i8 = basalt::prefill::i8;
@@ -30,8 +31,9 @@ int main() {
     std::normal_distribution<float> nd(0.f, 1.f);
     int bad = 0;
     // one wide weight (split K where the tiles leave SMs idle) and a two-segment product
-    for (const int64_t rows : {256, 2048}) {
-        const int64_t K = 4096, rows2 = 128;
+    // (a short K: the persistent tiles)
+    for (const auto [rows, K] : {std::pair<int64_t, int64_t>{256, 4096}, {2048, 4096}, {2048, 512}}) {
+        const int64_t rows2 = 128;
         std::vector<float> wh((size_t) (rows + rows2) * K);
         for (auto& v : wh) v = nd(rng);
         void *w = nullptr, *w2 = nullptr, *act = nullptr, *ws = nullptr;
@@ -93,8 +95,8 @@ int main() {
                         }
                     const bool ok = diff_b == 0 && diff_a == 0 && diff_w == 0 && zero < T * cols / 100;
                     if (!ok) ++bad;
-                    std::printf("%s   rows %lld+%d T %lld %s %d segment(s): BF16 %lld differ, Add %lld differ, %lld differ from the tiles alone\n", ok ? "ok" : "FAIL",
-                                (long long) rows, nseg == 2 ? (int) rows2 : 0, (long long) T, split ? "split-K allowed" : "no split",
+                    std::printf("%s   rows %lld+%d K %lld T %lld %s %d segment(s): BF16 %lld differ, Add %lld differ, %lld differ from the tiles alone\n", ok ? "ok" : "FAIL",
+                                (long long) rows, nseg == 2 ? (int) rows2 : 0, (long long) K, (long long) T, split ? "split-K allowed" : "no split",
                                 nseg, (long long) diff_b, (long long) diff_a, (long long) diff_w);
                 }
             }
