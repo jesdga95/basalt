@@ -109,6 +109,7 @@ bool Verifier::capture_commit_batch(int R, std::string& err) {
         {   // every QSA layer's indexer tail restore and appends, per segment, in one launch
             QsaSegCommit qc;
             qc.segs = d_qsegs_; qc.pos = commitb_ + 2; qc.pos_stride = (int) CB; qc.epsilon = EPS; qc.n_seg = R;
+            qc.rope_pos = pos_ + MT * g.n_head; qc.rope_stride = (int) g.n_head_kv;   // the window's rows, as its appends rotated them
             for (int64_t l = lb_; l < le_ && ok; ++l) {
                 if (!is_qsa_layer(g, l)) continue;
                 const LayerView v(*wt_, l);

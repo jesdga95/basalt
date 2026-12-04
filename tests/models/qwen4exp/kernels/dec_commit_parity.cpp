@@ -3,7 +3,8 @@
 //     build/dec_commit_parity [--bench | --finisher [--bench] | --lazy [--bench]]
 //
 // GDN: gdn_commit_layers against gdn_conv_commit + gdn_step_norm_multi (state-only commit) per layer; QSA:
-// native_qsa_indexer_commit_layers against the tail restore + n_tok native_qsa_indexer_append calls per layer.
+// native_qsa_indexer_commit_layers against the tail restore + n_tok native_qsa_indexer_append calls per layer, also
+// with the window's rotary positions offset from the cells (an image prompt).
 // Every state, conv history and indexer buffer must match bit for bit for n_keep = 0..7 at the model's geometry.
 // Inputs random normal.  --bench: both as CUDA graphs over a window's layers (36 GDN, 12 QSA), in microseconds; the
 // grid-stride GDN form per block count, alone and beside a chain of small copies on another stream.
@@ -129,7 +130,7 @@ Qsa make_qsa(std::mt19937& rng, int nl, const int32_t* pos) {
     }
     return q;
 }
-void qsa_ref(const Qsa& q, cudaStream_t s) {
+void qsa_ref(const Qsa& q, cudaStream_t s, const int32_t* rope_pos = nullptr) {
     const QsaShapes sh = qsa_real_shapes();
     for (int l = 0; l < q.a.n_layers; ++l) {
         const QsaCommitLayer& L = q.a.layer[l];
@@ -137,7 +138,7 @@ void qsa_ref(const Qsa& q, cudaStream_t s) {
         const QsaIndexerBuffers b{L.tail, L.dead, L.pooled, L.block_pos};
         for (int t = 0; t < MT; ++t)
             native_qsa_indexer_append(L.raw + (size_t) t * ID, q.a.pos + t, 0, L.gamma, EPS, b, sh, L.max_cells,
-                                      RopeScaling{}, s);
+                                      RopeScaling{}, s, rope_pos != nullptr ? rope_pos + t : nullptr);
     }
 }
 // per layer: tail | dead | pooled | block_pos bytes
@@ -174,10 +175,12 @@ bool parity(cudaStream_t s) {
     std::mt19937 rng(7);
     int32_t* commit = nullptr;
     CK(cudaMalloc(&commit, (2 + MT) * 4));
+    int32_t* rope = nullptr;   // the window's K rotary positions: the cells plus an image prompt's offset
+    CK(cudaMalloc(&rope, MT * 4));
     Gdn g = make_gdn(rng, 3);
     Qsa q = make_qsa(rng, 3, commit + 2);
     const auto q0 = qsa_snapshot(q);
-    bool ok = true;
+    bool ok = true, offset_moves = false;
     for (int n_keep = 0; n_keep <= MT; ++n_keep)
         for (int p0 : {0, 1, 5, 6, 1001}) {
             set_commit(commit, n_keep, p0);
@@ -206,8 +209,33 @@ bool parity(cudaStream_t s) {
             const auto qb = qsa_snapshot(q);
             if (qa != qb) { std::printf("  QSA n_keep=%d p0=%d: indexer buffers differ\n", n_keep, p0); ok = false; }
             if (qa == q0 && n_keep > 0) { std::printf("  QSA n_keep=%d p0=%d: no change (no power)\n", n_keep, p0); ok = false; }
+            for (int off : {23, -1}) {   // the commit rotates the kept rows as the window's appends did
+                if (p0 + off < 0) continue;
+                int32_t hr[MT];
+                for (int t = 0; t < MT; ++t) hr[t] = p0 + t + off;
+                CK(cudaMemcpy(rope, hr, sizeof(hr), cudaMemcpyHostToDevice));
+                qsa_restore(q, q0);
+                CK(cudaDeviceSynchronize());
+                qsa_ref(q, s, rope);
+                CK(cudaStreamSynchronize(s));
+                const auto ra_off = qsa_snapshot(q);
+                qsa_restore(q, q0);
+                CK(cudaDeviceSynchronize());
+                q.a.rope_pos = rope; q.a.rope_stride = 1;
+                native_qsa_indexer_commit_layers(q.a, qsa_real_shapes(), RopeScaling{}, s);
+                q.a.rope_pos = nullptr; q.a.rope_stride = 0;
+                CK(cudaStreamSynchronize(s));
+                const auto rb_off = qsa_snapshot(q);
+                if (ra_off != rb_off) {
+                    std::printf("  QSA n_keep=%d p0=%d offset %d: indexer buffers differ\n", n_keep, p0, off);
+                    ok = false;
+                }
+                offset_moves = offset_moves || ra_off != qa;
+            }
         }
-    std::printf("dec_commit parity (n_keep 0..7, GDN state + conv, QSA indexer): %s\n", ok ? "BITWISE" : "FAILED");
+    if (!offset_moves) { std::printf("  QSA: a rotary offset never changed the pooled keys (no power)\n"); ok = false; }
+    std::printf("dec_commit parity (n_keep 0..7, GDN state + conv, QSA indexer with and without a rotary offset): %s\n",
+                ok ? "BITWISE" : "FAILED");
     return ok;
 }
 

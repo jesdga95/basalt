@@ -19,7 +19,7 @@ __device__ __forceinline__ void append_one(const float* __restrict__ raw, const 
                         float* __restrict__ pooled, int32_t* __restrict__ block_pos,
                         int max_cells, float theta_scale, float freq_scale, float corr_low,
                         float corr_high, float ext_factor, float mscale,
-                        const int32_t* __restrict__ mtab, const RopeTab& rt) {
+                        const int32_t* __restrict__ mtab, const RopeTab& rt, int rope_off = 0) {
     const int pos = *pos_dev, d = threadIdx.x;
     if (pos < 0 || pos >= max_cells) return;
     const int slot = pos % R;
@@ -62,8 +62,8 @@ __device__ __forceinline__ void append_one(const float* __restrict__ raw, const 
         // The spare (pos == 0) keeps its zero angle; under YaRN the mscale magnitude still rides in
         // through cos(0) - which is exactly what the queries are scaled by, so the top-k is unmoved.
         float c, s;
-        if (!(TAB && rope_tab_cs(rt, pos == 0 ? 0 : mrope_pos(mtab, rope_pos, pair), pair, c, s))) {
-            const float theta_extrap = (pos == 0 ? 0 : mrope_pos(mtab, rope_pos, pair)) * powf(theta_scale, float(pair));
+        if (!(TAB && rope_tab_cs(rt, pos == 0 ? 0 : mrope_pos(mtab, rope_pos + rope_off, pair), pair, c, s))) {
+            const float theta_extrap = (pos == 0 ? 0 : mrope_pos(mtab, rope_pos + rope_off, pair)) * powf(theta_scale, float(pair));
             rope_scaled_angle(theta_extrap, freq_scale, corr_low, corr_high, ext_factor, mscale, pair, c, s);
         }
         const float a = values[pair], z = values[pair + ROT / 2];
@@ -81,9 +81,10 @@ __global__ void append(const float* __restrict__ raw, const int32_t* __restrict_
                         float* __restrict__ pooled, int32_t* __restrict__ block_pos,
                         int max_cells, float theta_scale, float freq_scale, float corr_low,
                         float corr_high, float ext_factor, float mscale,
-                        const int32_t* __restrict__ mtab, RopeTab rt) {
+                        const int32_t* __restrict__ mtab, RopeTab rt, const int32_t* __restrict__ rope_pos) {
     append_one<TAB>(raw, pos_dev, pos_base, gamma, epsilon, tail, dead, pooled, block_pos, max_cells, theta_scale,
-                    freq_scale, corr_low, corr_high, ext_factor, mscale, mtab, rt);
+                    freq_scale, corr_low, corr_high, ext_factor, mscale, mtab, rt,
+                    rope_pos != nullptr ? *rope_pos - *pos_dev : 0);
 }
 // DEC_COMMIT: block l restores layer l's tail from its snapshot, then appends its n_tok rows in order
 template <bool TAB>
@@ -94,9 +95,10 @@ __global__ void __launch_bounds__(THREADS) commit_layers(QsaCommitLayers a, floa
     for (int i = threadIdx.x; i < (R - 1) * D; i += THREADS) L.tail[i] = ((const volatile float*) L.tail_snap)[i];
     __syncthreads();
     for (int t = 0; t < a.n_tok; ++t) {
+        const int rope_off = a.rope_pos != nullptr ? __ldg(a.rope_pos + (size_t) t * a.rope_stride) - a.pos[t] : 0;
         append_one<TAB>(L.raw + (size_t) t * D, a.pos + t, 0, L.gamma, a.epsilon, L.tail, L.dead, L.pooled,
                         L.block_pos, L.max_cells, theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale,
-                        mtab, rt);
+                        mtab, rt, rope_off);
         __syncthreads();
     }
 }
@@ -113,9 +115,11 @@ __global__ void __launch_bounds__(THREADS) commit_seg(QsaSegCommit a, float thet
     for (int i = threadIdx.x; i < (R - 1) * D; i += THREADS) sl.tail[i] = ((const volatile float*) sl.tail_snap)[i];
     __syncthreads();
     for (int t = 0; t < sg.len; ++t) {
-        append_one<TAB>(L.raw + (size_t) (sg.first + t) * D, a.pos + (size_t) sg.slot * a.pos_stride + t, 0, L.gamma,
+        const int32_t* pos = a.pos + (size_t) sg.slot * a.pos_stride + t;
+        const int rope_off = a.rope_pos != nullptr ? __ldg(a.rope_pos + (size_t) (sg.first + t) * a.rope_stride) - *pos : 0;
+        append_one<TAB>(L.raw + (size_t) (sg.first + t) * D, pos, 0, L.gamma,
                         a.epsilon, sl.tail, sl.dead, sl.pooled, sl.block_pos, sl.max_cells, theta_scale, freq_scale,
-                        corr_low, corr_high, ext_factor, mscale, mtab, rt);
+                        corr_low, corr_high, ext_factor, mscale, mtab, rt, rope_off);
         __syncthreads();
     }
 }
@@ -268,7 +272,8 @@ std::string batch_reject(int64_t n, int64_t p0, int32_t pos_base, float epsilon,
 
 void native_qsa_indexer_append(const float* raw, const int32_t* relative_pos_device, int32_t pos_base,
                                const float* gamma, float epsilon, const QsaIndexerBuffers& b,
-                               const QsaShapes& s, int64_t max_cells, const RopeScaling& scaling, void* stream) {
+                               const QsaShapes& s, int64_t max_cells, const RopeScaling& scaling, void* stream,
+                               const int32_t* rope_pos_device) {
     if (!stream || s.idx_dim != D || s.idx_block != R || s.n_rot != ROT ||
         max_cells < 1 || max_cells > INT32_MAX || pos_base < 0 || pos_base % R ||
         int64_t(pos_base) + max_cells > INT32_MAX || !std::isfinite(epsilon) || epsilon <= 0.0f ||
@@ -285,11 +290,11 @@ void native_qsa_indexer_append(const float* raw, const int32_t* relative_pos_dev
     if (rt.cos != nullptr)
         append<true><<<1,THREADS,0,static_cast<cudaStream_t>(stream)>>>(raw,relative_pos_device,pos_base,gamma,epsilon,
             b.tail,b.dead,b.pooled,b.block_pos,int(max_cells),theta_scale,k.freq_scale,
-            k.corr_low,k.corr_high,k.ext_factor,k.attn_factor,mrope_table(),rt);
+            k.corr_low,k.corr_high,k.ext_factor,k.attn_factor,mrope_table(),rt,rope_pos_device);
     else
         append<false><<<1,THREADS,0,static_cast<cudaStream_t>(stream)>>>(raw,relative_pos_device,pos_base,gamma,epsilon,
             b.tail,b.dead,b.pooled,b.block_pos,int(max_cells),theta_scale,k.freq_scale,
-            k.corr_low,k.corr_high,k.ext_factor,k.attn_factor,mrope_table(),rt);
+            k.corr_low,k.corr_high,k.ext_factor,k.attn_factor,mrope_table(),rt,rope_pos_device);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
