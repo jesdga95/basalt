@@ -90,18 +90,18 @@ __device__ __forceinline__ void hc_q8_1_store(float xi, HcQ81* __restrict__ y, i
     if (lane == 0) y[ib].ds = q8_1_ds(d, sum);
 }
 
-// The int8-row form's q8_1 blocks (x and lo, in a tile and in a wide window alike): d as q8_1_store's, each code
-// round(x * (1 / d)) with the block's one correctly rounded reciprocal
-__device__ __forceinline__ float hc_q8_inv(float d) { return d != 0.0f ? __frcp_rn(d) : 0.0f; }
+// The int8-row form's q8_1 blocks (x and lo, in a tile and in a wide window alike): d = amax times 1 / 127, each code
+// round(x * (1 / d)) (to nearest even) with the block's one approximate reciprocal; few instructions on the read's
+// critical path, the same in every kernel that forms them
+__device__ __forceinline__ float hc_q8_d(float amax) { return q8_1_finite(amax * (1.0f / 127.0f)); }
+__device__ __forceinline__ float hc_q8_inv(float d) { return d != 0.0f ? __fdividef(1.0f, d) : 0.0f; }
 __device__ __forceinline__ int8_t hc_q8_code(float xi, float inv) {
-    const float q = roundf(xi * inv);
-    return (int8_t) (q > 127.0f ? 127.0f : q < -127.0f ? -127.0f : q);
+    return (int8_t) max(-127, min(127, __float2int_rn(xi * inv)));
 }
 __device__ __forceinline__ void hc_q8_1_store_i8(float xi, HcQ81* __restrict__ y, int ib, int lane) {
-    float amax = fabsf(xi);
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-    const float d = q8_1_finite(amax / 127.0f);
+    // the warp's largest magnitude in one reduction: non-negative floats order as their bits
+    const float amax = __uint_as_float(__reduce_max_sync(0xffffffffu, __float_as_uint(fabsf(xi))));
+    const float d = hc_q8_d(amax);
     y[ib].qs[lane] = hc_q8_code(xi, hc_q8_inv(d));
     if (lane == 0) y[ib].ds = q8_1_ds(d, 0.0f);   // (the sum: no reader)
 }
@@ -546,7 +546,7 @@ __device__ void cn_x(const HcFusedArgs& a, int hs, int tid, char* smem, float* p
                 }
                 sq += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
                 xv = make_float4(v.x * g[j].x, v.y * g[j].y, v.z * g[j].z, v.w * g[j].w);
-                X[k * (CN_W / 4) + (e4 & 1) * (CN_W / 8) + (e4 >> 1)] = xv;
+                if constexpr (QM != 1) X[k * (CN_W / 4) + (e4 & 1) * (CN_W / 8) + (e4 >> 1)] = xv;   // (1: no reader)
             }
             if constexpr (QM != 0) {   // block e4 / 8: lanes 8 m .. 8 m + 7 (whole blocks a warp: CN_W / 4 a multiple of 8)
                 if (THREADS * j < CN_W / 4) {   // a warp-uniform test: the warps past the half-stream's float4 skip it
@@ -554,7 +554,7 @@ __device__ void cn_x(const HcFusedArgs& a, int hs, int tid, char* smem, float* p
                     amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
                     amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
                     amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
-                    const float d = q8_1_finite(amax / 127.0f), inv = hc_q8_inv(d);
+                    const float d = hc_q8_d(amax), inv = hc_q8_inv(d);
                     const uint32_t q = (uint32_t) (uint8_t) hc_q8_code(xv.x, inv) | (uint32_t) (uint8_t) hc_q8_code(xv.y, inv) << 8 |
                                        (uint32_t) (uint8_t) hc_q8_code(xv.z, inv) << 16 | (uint32_t) (uint8_t) hc_q8_code(xv.w, inv) << 24;
                     const int blk = e4 >> 3, sub = e4 & 7;
@@ -680,7 +680,7 @@ __device__ void cn_dot_i8(const HcFusedArgs& a, const CnRows& w, int tid, const 
 // carries the read's tag; `out`: also the read's lo, rs and inject outputs.
 template <int T, bool DBG>
 __device__ void cn_lo(const HcFusedArgs& a, const unsigned long long* cnp, const unsigned long long* cns, unsigned tag,
-                      int tid, float* lo_s, int ls, float* rs_s, bool out, unsigned long long* dbg, int b) {
+                      int tid, float* lo_s, int ls, float* rs_s, bool out, unsigned long long* dbg, int b, HcQ81* loq = nullptr) {
     constexpr int NI = (T * LR + THREADS - 1) / THREADS;
     const unsigned long long none = (unsigned long long) tag << 32;   // a slot past the rows: already settled
     unsigned long long w[NI * CN_HS];
@@ -726,6 +726,7 @@ __device__ void cn_lo(const HcFusedArgs& a, const unsigned long long* cnp, const
         const float l = x / (1.0f + __expf(-x));
         lo_s[k * ls + row] = l;
         if (out) a.lo[idx] = l;
+        if (loq != nullptr) hc_q8_1_store_i8(l, loq, idx >> 5, tid & 31);   // a warp's 32 rows are one block of one token
     }
     stamp<DBG>(dbg, b, 14, tid);
     if (out && tid < T * HC) {
@@ -843,7 +844,7 @@ __device__ void hc_up_main_mma8(const HcFusedArgs& a, UpSlice sl, int tid, char*
     const int lane = tid & 31, warp = tid >> 5, nc = sl.nc, c0 = sl.c0, g = lane >> 2, t4 = lane & 3;
     const UpSmem u = up_smem(smem, nc, T);
     __shared__ float s_rsv8[MAXT * HC];
-    cn_lo<T, DBG>(a, cnp, cns, tag, tid, u.lo, LOS, s_rsv8, out, dbg, b);
+    cn_lo<T, DBG>(a, cnp, cns, tag, tid, u.lo, LOS, s_rsv8, out, dbg, b, a.i8_up != nullptr ? reinterpret_cast<HcQ81*>(u.sc) : nullptr);
     if (a.apply) hc_up_rout<T>(a, sl, tid, smem);   // every down item has read R (cn_lo saw all their sums)
     mbar_wait(wbar, wph);   // the slice's 8-bit rows
     __syncthreads();
@@ -860,15 +861,10 @@ __device__ void hc_up_main_mma8(const HcFusedArgs& a, UpSlice sl, int tid, char*
     const uint16_t* sc1 = u.sc + (16 * warp + g + 8) * SU8;
     float acc[4] = {0.f, 0.f, 0.f, 0.f};
     if (a.i8_up != nullptr) {
-        // lo as q8_1 blocks (cn_lo wrote it), then the int8-row chain on int8 tensor cores: block s's exact integer
+        // lo as q8_1 blocks (cn_lo wrote them), then the int8-row chain on int8 tensor cores: block s's exact integer
         // dots of the tile's 16 rows x 8 tokens, chain s % 4 adding d_x times each in order, the sum
         // times the row's scale
-        HcQ81* loq = reinterpret_cast<HcQ81*>(u.sc);
-        for (int w = warp; w < T * (LR / 32); w += WARPS) {
-            const int k = w / (LR / 32), j = w - k * (LR / 32);
-            hc_q8_1_store_i8(u.lo[k * LOS + 32 * j + lane], loq, w, lane);
-        }
-        __syncthreads();
+        const HcQ81* loq = reinterpret_cast<const HcQ81*>(u.sc);
         const float* srow = reinterpret_cast<const float*>(a.i8_up + (size_t) D * LR);
         float dw[2];
 #pragma unroll
@@ -1225,12 +1221,14 @@ __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_const
             if (w.q != nullptr) {
                 if (a.i8_down != nullptr && w.row0 < LR) {   // x and its q8_1 blocks (cn_x ends on a barrier)
                     cn_x<T, 1>(a, w.hs, tid, smem, s_ssp, nullptr, d < CN_HS, {}, L.cns, tag);
-                    stamp<DBG>(dbg, b, 2, tid);
+                    stamp<DBG>(dbg, b, 10, tid);
                     cn_dot_i8<T>(a, w, tid, smem, dbars, dn_ph, L.cnp, tag, s_dw);
+                    stamp<DBG>(dbg, b, 13, tid);
                 } else {
                     cn_x<T>(a, w.hs, tid, smem, s_ssp, nullptr, d < CN_HS, {}, L.cns, tag);
-                    stamp<DBG>(dbg, b, 2, tid);
+                    stamp<DBG>(dbg, b, 10, tid);
                     cn_dot<T>(w, tid, smem, dbars, dn_ph, nullptr, L.cnp, tag);
+                    stamp<DBG>(dbg, b, 13, tid);
                 }
             }
             if (cn_bars) dn_ph ^= 1u;

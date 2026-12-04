@@ -147,7 +147,7 @@ inline std::vector<std::vector<size_t>> batch_groups(const std::vector<int>& row
 /// rows (a device-planned tail that holds a few rows, an attention tile, a kernel that runs a wide window in tiles), and the
 /// engine does not know where it bends. For each class of a round's total rows (4, 8, 12, 16, 24, 32, 48 and more) every number
 /// of near-equal groups (1..4) keeps a running mean of the rows a millisecond of the round's windows took; a round takes the
-/// number that has run fastest, a number never run is tried now and then, and every 24th round of the class tries the next number
+/// number that has run fastest (a split only when it beats one group by kClear), a number never run is tried now and then, and every 24th round of the class tries the next number
 /// so the means follow the state (the experts' placement, the slots' lengths) the measurements were made in. A retry that leaves
 /// the number it tried clearly behind (kClear) waits twice as long before the class's next one, up to kBackoffMax times; a retry
 /// that does not starts the wait over. A model whose wide window is cheapest a row keeps one group; a model whose narrow groups
@@ -178,7 +178,9 @@ public:
         const int64_t r = ++rounds_[key];
         last_retry_ = false;
         if (n_[key][1] >= kMinSamples) {
-            double best = value_[key][1];
+            // one window unless a split measured clearly faster: every window repeats its fixed costs (the drafter's
+            // screen, the plan, the commit, the launches), which a near tie leaves unmeasured
+            double best = value_[key][1] * (1.0 + kClear);
             for (int a = 2; a <= kmax; ++a)
                 if (n_[key][a] >= 2 && value_[key][a] > best) { best = value_[key][a]; k = a; }
             int unmeasured = 0;
