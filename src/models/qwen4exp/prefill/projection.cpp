@@ -13,13 +13,18 @@ using namespace detail;
 namespace detail {
 // The hc up product and the mix: one kernel from kUpMixMinT tokens up (the gate rows never reach memory), else the
 // product into `gated` and gr_mix_r.  The same bits either way.
-void up_mix(Gemm& gm, const uint16_t* w_up, const uint16_t* lo16, float* gated, const float* R, const float* rs,
+template <class RT>
+void up_mix(Gemm& gm, const uint16_t* w_up, const uint16_t* lo16, float* gated, const RT* R, const float* rs,
             const float* w_norm, float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream) {
     const uint16_t* w = T >= kUpMixMinT ? gm.bf16_rows(w_up, D, LR) : nullptr;
     if (w != nullptr && gr_up_mix(lo16, w, R, rs, w_norm, mixed, mixed16, T, stream, mixed_h)) return;
     gm.bf16_w(lo16, w_up, gated, T, D, LR);
     gr_mix_r(R, rs, w_norm, gated, mixed, mixed16, T, stream, mixed_h);
 }
+template void up_mix<float>(Gemm&, const uint16_t*, const uint16_t*, float*, const float*, const float*, const float*,
+                            float*, uint16_t*, uint16_t*, int64_t, void*);
+template void up_mix<uint16_t>(Gemm&, const uint16_t*, const uint16_t*, float*, const uint16_t*, const float*,
+                               const float*, float*, uint16_t*, uint16_t*, int64_t, void*);
 
 const core::WeightRef* need(const core::LayerView& v, const char* suffix, std::string& err) {
     const core::WeightRef* r = v.get(suffix);

@@ -95,7 +95,16 @@ bool Prefill::Run::Chunk::ple_land() {
 }
 
 bool Prefill::Run::Chunk::ple_layer(int64_t l) {
-    if (l == 1 && ple_on && ple_batch) {
+    if (l != 1 || !ple_on) return true;
+    // the PLE block works on the FP32 rows
+    r_widen(m.Rb, T * D, m.cs);
+    const bool ok = ple_rows();
+    r_narrow(m.Rb, T * D, m.cs);
+    return ok;
+}
+
+bool Prefill::Run::Chunk::ple_rows() {
+    if (ple_batch) {
         // the whole chunk at once, in sub-batches carved from the idle scratch region: the key and value
         // projections as GEMMs (a token at a time they re-read the whole BF16 key per token), the rest with the per-token kernels' arithmetic (native_ple_postops_batch)
         const auto tp = Clock::now();
@@ -129,7 +138,7 @@ bool Prefill::Run::Chunk::ple_layer(int64_t l) {
             } catch (const std::exception& e) { err = std::string("prefill PLE: ") + e.what(); return false; }
         }
         owner.stats_.ms_ple += ms_since(tp);
-    } else if (l == 1 && ple_on) {
+    } else {
         const auto tp = Clock::now();
         for (int64_t t = 0; t < T; ++t) {
             basalt::kernels::PleOut po;

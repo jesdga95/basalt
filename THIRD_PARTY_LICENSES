@@ -460,6 +460,21 @@ The pipelined decode-window expert kernels in src/kernels/cuda/expert_tma.cuh fo
 warp filling K-256 stages on mbarrier full/empty pairs and running ahead into the next tile while the consumer warps
 finish the last. Licensed under the Apache License, Version 2.0, reproduced above.
 
+The int8 W8A8 prompt GEMM in src/prefill/i8_gemm.cu adapts ninfer's row-scaled A8 TMA GEMM
+(src/ops/linear/kernels/fp8/fp8_a8_tma_mma.cuh, fp8_a8_mma_common.cuh, fp8_schedule.cuh) to the int8 tensor cores.
+Licensed under the Apache License, Version 2.0, reproduced above.
+
+The Qwen4 prompt path's hyper-connection passes (hc_read_kernel and gr_up_mix_q_kernel in
+src/models/qwen4exp/prefill/kernels_body.inc) follow ninfer's fused prefill mix (src/ops/gated_residual/mix/fp8/rtx5090/
+fused_prefill.cuh, shapes/fused_h2048.cu): the BF16 four-stream residual, one block per token that combines, norms,
+takes the four injection dots and encodes the down product's 8-bit rows, and the up product with the stream mix in its
+epilogue. Licensed under the Apache License, Version 2.0, reproduced above.
+
+The batch rounds' draft cost model (DraftCost in src/program/serve/batch_plan.hpp) adapts ninfer's speculative cost
+model (src/models/common/speculative/cost_model.cpp, controller.cpp): a round's cost from its rows and the experts they
+route to, fitted non-negative on relative error, and draft rows kept while they raise the expected tokens a ms.
+Licensed under the Apache License, Version 2.0, reproduced above.
+
 ================================================================================
 ingine-batch (https://github.com/satellitedown/ingine-batch), Apache License 2.0
 Copyright 2026 satellitedown.

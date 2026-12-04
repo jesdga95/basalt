@@ -74,7 +74,9 @@ constexpr int DQ = 8;
 constexpr int DQB = DQ / 2;        // experts one dequantizer launch covers (one half of the ring)
 inline double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
 
-void up_mix(Gemm& gm, const uint16_t* w_up, const uint16_t* lo16, float* gated, const float* R, const float* rs,
+/// R: the prompt path's BF16 rows or the drafter pass's FP32 rows
+template <class RT>
+void up_mix(Gemm& gm, const uint16_t* w_up, const uint16_t* lo16, float* gated, const RT* R, const float* rs,
             const float* w_norm, float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream);
 const core::WeightRef* need(const core::LayerView& v, const char* suffix, std::string& err);
 /// One output of i8_proj: the weight (its name in the layer, for the error) and where its rows go (ldy 0: the weight's

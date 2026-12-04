@@ -78,6 +78,7 @@ struct Prefill::Run::Chunk {
     bool inputs();
     bool ple_land();
     bool ple_layer(int64_t l);
+    bool ple_rows();
     bool start_stream();
     bool publish_route(int64_t layer);
     bool layer(int64_t l);

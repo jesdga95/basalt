@@ -68,7 +68,8 @@ bool Prefill::Run::Chunk::inputs() {
             return false;
         }
     }
-    if (first_stage) gr_broadcast(m.emb, m.R, T, m.cs);
+    if (first_stage) gr_broadcast(m.emb, m.Rb, T, m.cs);
+    else r_narrow(m.Rb, T * D, m.cs);   // the rows handed on, or left by the run before (FP32): BF16 inside the chunk
     // ---- the PLE rows of the whole chunk, one batched SSD request on a thread (see ple_gather).  A later chunk's
     // were read ahead during the previous chunk; the first chunk's are read beside layer 0 - they are needed from
     // layer 1 on, and gathering them here first would leave the GPU idle for the whole read
