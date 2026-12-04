@@ -51,8 +51,8 @@ From an NVFP4 checkpoint (--sections-from with --checkpoint)
                      FP32 scale) to Q6_K, NVFP4 (as NVIDIA's quantization-aware distillation exports its shared
                      experts) likewise to Q6_K or Q8_0, and BF16 where the checkpoint has BF16. Each form goes to Q6_K
                      where rows are whole 256-value blocks, Q8_0 elsewhere and for the output head and token embedding;
-                     the other tensors keep BF16 or become F32/F16 as the engine reads them; the n-gram table is FP8
-                     code x scale as Q8_0, or as IQ4_NL with --ple-q. The GGUF metadata and the tokenizer come from the
+                     the other tensors keep BF16 or become F32/F16 as the engine reads them; the n-gram table (FP8
+                     code x scale, or BF16) as Q8_0, or as IQ4_NL with --ple-q. The GGUF metadata and the tokenizer come from the
                      checkpoint's files.
                      Model Optimizer's FP4-Local layout is read too: the shards in tensors/, expert scales as CSF stream
                      pairs (decoded bit for bit), MXFP8 projections, F32 norm weights, and an NVFP4 n-gram table (E2M1

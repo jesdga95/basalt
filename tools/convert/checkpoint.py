@@ -1017,7 +1017,7 @@ def ple_table(ck: Checkpoint, dim: int, quant: str = "q8_0", layer: int | None =
         return PleNvfp4(ck, dim=dim)
     if not any(k.endswith("ngram_embedding.weight_scale") for k in ck.t) \
             and any(re.search(r"ngram_embedding\.(shard_\d+\.)?weight$", k) for k in ck.t):
-        return PleFloat(ck, dim)
+        return PleFloat(ck, dim, quant=quant)
     hits = sorted({ck.t[k][0] for k in ck.t
                    if "ngram_embedding.shard_" in k or k.endswith("ngram_embedding.weight_scale")})
     if not any(k.endswith("ngram_embedding.weight_scale") for k in ck.t):
@@ -1076,12 +1076,15 @@ class PleNvfp4:
 
 class PleFloat:
     """The n-gram table of a checkpoint that stores it as BF16 or F32 shards (`...ngram_embedding.shard_K.weight`, rows
-    of one head's width) or as one `...ngram_embedding.weight`, as Q8_0 rows rounded once from the values."""
+    of one head's width) or as one `...ngram_embedding.weight`, as rows of `quant` (Q8_0 or IQ4_NL) rounded once from
+    the values."""
 
-    def __init__(self, ck: Checkpoint, dim: int, chunk_rows: int = 65536):
+    def __init__(self, ck: Checkpoint, dim: int, chunk_rows: int = 65536, quant: str = "q8_0"):
+        if quant not in S.PLE_ROW_BLOCK_BYTES:
+            raise S.ConvertError(f"{quant}: the PLE is iq4_nl or q8_0")
         if dim % 32:
             raise S.ConvertError(f"PLE rows of {dim} values are not whole blocks of 32")
-        self.chunk_rows, self.dim = chunk_rows, dim
+        self.chunk_rows, self.dim, self.quant = chunk_rows, dim, quant
         found = {int(m.group(1)): k for k in ck.t for m in [re.search(r"ngram_embedding\.shard_(\d+)\.weight$", k)] if m}
         whole = [k for k in ck.t if k.endswith("ngram_embedding.weight")]
         if whole and not found:   # one tensor: the table as the model holds it (padded rows included)
@@ -1097,30 +1100,30 @@ class PleFloat:
             self.shards.append((ck.t[found[i]][0], ck.t[found[i]][1], dt, shape[0]))
         self.paths = sorted({sh[0] for sh in self.shards})
         self.rows = sum(sh[3] for sh in self.shards)
-        self.nbytes = self.rows * (dim // 32 * 34)
-        self.type_name, self.type_id = S.PLE_TYPES["q8_0"]
-        self.conversion = {"src_type": "BF16/F32", "dst_type": "Q8_0",
-                           "method": "Q8_0 blocks of 32 from the stored values (ggml reference rounding)"}
+        self.nbytes = self.rows * (dim // 32 * S.PLE_ROW_BLOCK_BYTES[quant])
+        self.type_name, self.type_id = S.PLE_TYPES[quant]
+        self.conversion = {"src_type": "BF16/F32", "dst_type": self.type_name,
+                           "method": f"{self.type_name} {S.PLE_FP8_METHOD[quant]} from the stored values"}
 
     def jobs(self):
         for path, off, dt, rows in self.shards:
             w = 2 if dt == "BF16" else 4
             for r in range(0, rows, self.chunk_rows):
-                yield (str(path), off + r * self.dim * w, dt, min(self.chunk_rows, rows - r), self.dim)
+                yield (str(path), off + r * self.dim * w, dt, min(self.chunk_rows, rows - r), self.dim, self.quant)
 
     def chunks(self, pool, depth: int = 16):
         yield from bounded_imap(pool, _ple_float_job, self.jobs(), depth)
 
 
 def _ple_float_job(args):
-    path, off, dt, rows, dim = args
+    path, off, dt, rows, dim, quant = args
     if dt == "BF16":
         x = S._bf16_to_f32(np.fromfile(path, dtype="<u2", count=rows * dim, offset=off))
     else:
         x = np.fromfile(path, dtype="<f4", count=rows * dim, offset=off)
     if not np.isfinite(x).all():
         raise S.ConvertError("the n-gram table holds a non-finite value")
-    return S.q8_0(x)
+    return S.iq4_nl(x) if quant == "iq4_nl" else S.q8_0(x)
 
 
 def _ple_nvfp4_job(args):

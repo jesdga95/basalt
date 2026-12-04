@@ -219,6 +219,17 @@ class Qwen4MoeCheckpointTest(unittest.TestCase):
         self.assertEqual(got, want)
 
 
+    def test_ple_table_from_bf16_shards_as_iq4_nl(self):
+        s = self.spec
+        ple = C.ple_table(self.ck, s.ple_head_dim, quant="iq4_nl")
+        self.assertEqual((ple.type_name, ple.nbytes), ("IQ4_NL", s.ple_rows(0) * s.ple_head_dim // 32 * 18))
+        with multiprocessing.Pool(2) as pool:
+            got = b"".join(ple.chunks(pool))
+        L = PREFIX + "layers.0.ple.ple_embedding.ngram_embedding."
+        want = b"".join(S.iq4_nl(self.v[L + f"shard_{i}.weight"].reshape(-1)) for i in range(s.ple_parts))
+        self.assertEqual(got, want)
+
+
 class Bf16ExpertsTest(unittest.TestCase):
     """A BF16 checkpoint's experts are quantized to NVFP4 by the converter: the same blobs from per-expert matrices and
     from transformers' fused tensors, and each matrix is nvfp4_quantize's own result."""
