@@ -14,6 +14,7 @@
 #include "context.hpp"
 #include "basalt/models/qwen4exp/decode/native_dense.hpp"
 #include "dense_i8.hpp"
+#include "kv_vram.hpp"
 #include "../../../program/generate/run.hpp"
 #include "models/qwen4exp/adapter.hpp"
 #include "models/qwen4exp/meta.hpp"
@@ -136,6 +137,9 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         std::string i8err;
         if (!dense_i8.open(model_file.meta().get("dense_i8"), index_names, i8err)) return fatal_start_error(o.model + ": " + i8err);
     }
+    // A peer run whose cache would be pinned becomes a layer split when the cards can hold that cache resident. Before
+    // split_mode is read, so the rest of the load sees the split and never arms the peer tier.
+    engine_local::hold_kv_in_vram(o, pack_files, dense_pack);
     // ---- two or more cards: what they do together is the user's gpu-mode (one card: nothing to choose, and no other card is
     // touched). Peer: the cards after the main one hold the expert tier and read prompt stages; split: they run the later
     // layers, cut by the shares once the weights' sizes are known (layer_plan).

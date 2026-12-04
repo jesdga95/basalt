@@ -38,6 +38,8 @@ the shares, and checks the model's modes without loading it.
   recurrent state, and a window or prompt chunk crosses from one card to the next. The cut follows the shares.
 - **tensor:** every layer sharded across the cards. The name is reserved; no model runs it.
 
+Qwen4-Exp (Flash-Next and Qwen4-MoE) rewrites one peer run. With an expert profile and `kv-resident` set below the context, the load becomes a layer split when that split holds the whole cache in VRAM, drops the resident cap, and says so at start. A cut that does not fit leaves the peer run and its pinned cache as they were.
+
 | Model | peer | split | tensor |
 | --- | --- | --- | --- |
 | [Qwen3.8-Flash-Next](../models/qwen38-flash-next.md#memory) | up to 4 cards: experts and prompt layers | up to 8 cards | refused |
