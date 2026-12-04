@@ -309,12 +309,29 @@ bool Verifier::sample_rows(int S, std::string& err) {
                         basalt::kernels::sampler_list_len(sp.top_k, (int) n_vocab_) > basalt::kernels::kSamplerNarrowMax);
     }
     if (wide && !exact_head_rows(S, err)) return false;
+    // one launch for the sampled rows: each row its own slot's params and position, as its one-row call had
+    std::vector<basalt::kernels::SamplerParams> rows((size_t) S);
+    bool pen_any = false;
     for (int t = 0; t < S; ++t) {
         basalt::kernels::SamplerParams sp = slot_sp_[(size_t) last_rows_[t]];
         const bool pen = bh_d_ != nullptr && sp.penalty_last_n > 0;
-        if ((sp.greedy || sp.temperature <= 0.0f) && !pen) continue;   // the recorded greedy pick stands
         sp.counter = (uint64_t) last_pos_b_[t];   // Philox(seed, position): the solo window's draw for this position
         if (!pen) sp.penalty_last_n = 0;
+        pen_any = pen_any || pen;
+        rows[(size_t) t] = sp;
+    }
+    const bool batched = basalt::kernels::sample_rows_supported(rows.data(), S, (int) n_vocab_, cs_);
+    if (batched) {
+        basalt::kernels::sample_rows_sorted(head_logits_, S, (int) n_vocab_, pen_any ? bh_d_ : nullptr,
+                                            pen_any ? bh_len_ : 0, rows.data(), m_out_, cs_);
+        any = true;
+    }
+    for (int t = 0; t < S; ++t) {
+        const basalt::kernels::SamplerParams& sp = rows[(size_t) t];
+        const bool pen = sp.penalty_last_n > 0;
+        const bool greedy = sp.greedy || sp.temperature <= 0.0f;
+        if (greedy && !pen) continue;   // the recorded greedy pick stands
+        if (batched && !greedy) continue;
         basalt::kernels::sample_tokens(head_logits_ + (size_t) t * (size_t) n_vocab_, 1, (int) n_vocab_,
                                        pen ? bh_d_ + (size_t) t * (size_t) bh_len_ : nullptr, pen ? bh_len_ : 0, sp,
                                        m_out_ + t, cs_);
