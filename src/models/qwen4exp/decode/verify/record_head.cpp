@@ -29,7 +29,7 @@ bool Verifier::WindowRecorder::head() {
         if (!hn || !hd || !hu) { err = "verify: an output_hc_* weight is missing"; return false; }
         bool head_q8 = false;
         if (fuse_head_gr) {
-            FusedGrArgs fa[kFusedGrMaxT];
+            FusedGrArgs fa[basalt::kernels::kVerifyMaxT];
             for (int t = 0; t < T; ++t) {
                 FusedGrArgs& a = fa[t];
                 a.R = Rt(t); a.R_out = Rt(t); a.apply = true;

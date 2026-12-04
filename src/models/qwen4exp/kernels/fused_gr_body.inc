@@ -657,6 +657,15 @@ std::atomic<int> g_variant[64];
 
 void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream, unsigned long long* stamp_buf,
                          int stamp_i0) {
+    // a window wider than one read (a batch window that does not take hc_fused_read): reads of up to kFusedGrMaxT
+    // tokens on their own scratch rows, whose outputs do not depend on the split; the profile stamps time the first
+    if (n_tok > kFusedGrMaxT && xn_scratch != nullptr) {
+        for (int t0 = 0; t0 < n_tok; t0 += kFusedGrMaxT) {
+            const int c = n_tok - t0 < kFusedGrMaxT ? n_tok - t0 : kFusedGrMaxT;
+            Q4_NS::fused_gr_read_multi(a + t0, c, xn_scratch + (size_t) t0 * D, stream, t0 == 0 ? stamp_buf : nullptr, stamp_i0);
+        }
+        return;
+    }
     if (n_tok < 1 || n_tok > kFusedGrMaxT || xn_scratch == nullptr) {
         basalt::log::error("basalt", "fused_gr_read_multi: invalid arguments");
         std::exit(1);

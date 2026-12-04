@@ -41,10 +41,11 @@ struct FusedGrArgs {
 bool fused_gr_supported(int64_t n_embd, int64_t hc, int64_t hc_lr);
 void fused_gr_read(const FusedGrArgs& a, void* stream);
 
-/// The same read for up to 8 tokens that share the weights (a verify window): the weights are read
-/// once for all of them.  `a[t]` is token t's arguments (its own R, pending write, lo, rs, inject, mixed; the four
-/// weight pointers and eps must be the same for every t); `xn_scratch` is n_tok * hc * n_embd floats.  Every
-/// token's outputs are bitwise `fused_gr_read(a[t])`.
+/// The same read for the tokens of a window that share the weights: the weights are read once for every
+/// kFusedGrMaxT tokens, and a wider window (a batch window) runs as consecutive reads of up to kFusedGrMaxT tokens.
+/// `a[t]` is token t's arguments (its own R, pending write, lo, rs, inject, mixed; the four weight pointers and eps
+/// must be the same for every t); `xn_scratch` is n_tok * hc * n_embd floats.  Every token's outputs are bitwise
+/// `fused_gr_read(a[t])`.
 constexpr int kFusedGrMaxT = 8;
 void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream,
                          unsigned long long* stamp_buf = nullptr, int stamp_i0 = 0);
