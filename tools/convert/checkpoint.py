@@ -31,6 +31,7 @@ import numpy as np
 
 import model_sections as S
 import qwen4moe_spec as Q
+import tiktoken_tokenizer as TT
 
 NVFP4 = S.NVFP4
 UNUSED, NORMAL, CONTROL, USER_DEFINED = 5, 1, 3, 4
@@ -770,9 +771,13 @@ def tokenizer_kv(ck: Checkpoint, pre_name: str = "qwen35", split: str = QWEN35_H
     `pre_name` is the pre-tokenizer the engine runs, `split` the one regex the checkpoint's tokenizer.json must carry
     for it; `n_vocab` the ids kept (default the config's vocab_size)."""
     d = ck.dir
-    # Qwen4 checkpoints may keep the Hugging Face tokenizer.json in tokenizer-compat/ (the root one is tiktoken's)
-    td = d if (d / "tokenizer.json").is_file() or not (d / "tokenizer-compat" / "tokenizer.json").is_file() else d / "tokenizer-compat"
-    tj = json.loads((td / "tokenizer.json").read_text(encoding="utf-8"))
+    n_vocab = int(ck.text["vocab_size"]) if n_vocab is None else int(n_vocab)
+    if (d / "tokenizer.json").is_file() or not (d / "tiktoken.model").is_file():
+        # Qwen4 checkpoints may keep the Hugging Face tokenizer.json in tokenizer-compat/
+        td = d if (d / "tokenizer.json").is_file() or not (d / "tokenizer-compat" / "tokenizer.json").is_file() else d / "tokenizer-compat"
+        tj = json.loads((td / "tokenizer.json").read_text(encoding="utf-8"))
+    else:   # tiktoken-encoded (Qwen4's root): the vocabulary, merges and special tokens come from tiktoken.model and the config
+        td, tj = d, TT.tokenizer_json(d, n_vocab)
     tcfg_path = td / "tokenizer_config.json" if (td / "tokenizer_config.json").is_file() else d / "tokenizer_config.json"
     tcfg = json.loads(tcfg_path.read_text(encoding="utf-8"))
     model = tj.get("model", {})
@@ -785,7 +790,6 @@ def tokenizer_kv(ck: Checkpoint, pre_name: str = "qwen35", split: str = QWEN35_H
     splits = [p.get("pattern", {}).get("Regex") for p in pre.get("pretokenizers", []) if p.get("type") == "Split"]
     if splits != [split]:
         raise S.ConvertError(f"tokenizer.json: the pre-tokenizer is not the {pre_name} split")
-    n_vocab = int(ck.text["vocab_size"]) if n_vocab is None else int(n_vocab)
     rev = {int(i): t for t, i in model["vocab"].items()}
     added = {int(a["id"]): a for a in tj.get("added_tokens", [])}
     for i, a in added.items():
