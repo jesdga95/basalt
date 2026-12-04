@@ -33,6 +33,21 @@ int run_prompt_parts_test() {
     check(root_boundary(chat, n - 1, kTurn, kReply, 2048) == user_at, "a system prompt: the root at its end, read from the last token");
     check(root_boundary(chat, reply_at, kTurn, kReply, 2048) == user_at, "a system prompt: the root at its end, read to the reply header");
     check(root_boundary(chat, n - 1, kTurn, kReply, 4096) == -1, "a system prompt shorter than the minimum: no root");
+
+    // Qwen4: a short reasoning-effort system turn before the client's own system prompt
+    std::vector<int64_t> effort;
+    turn(effort, kSystem, 12);
+    turn(effort, kSystem, 3000);
+    const int64_t effort_user_at = (int64_t) effort.size();
+    turn(effort, kUser, 500);
+    turn(effort, kReply, 4);
+    const int64_t en = (int64_t) effort.size();
+    check(root_boundary(effort, en - 1, kTurn, kReply, 2048) == -1,
+          "leading system turns, no system role known: the first boundary is too early, no root");
+    check(root_boundary(effort, en - 1, kTurn, kReply, 2048, kSystem) == effort_user_at,
+          "leading system turns: the root at the end of the last of them");
+    check(root_boundary(chat, n - 1, kTurn, kReply, 2048, kSystem) == user_at,
+          "one system turn with the system role known: the root at its end as before");
     check(root_boundary(chat, n - 1, kTurn, kReply, 0) == -1, "a minimum of 0: never a root");
 
     std::vector<int64_t> lone;   // a user turn and the reply's header, no system turn

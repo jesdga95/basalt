@@ -236,6 +236,34 @@ bool overlaps(Span a, Span b) {
     const auto x = reinterpret_cast<std::uintptr_t>(a.p), y = reinterpret_cast<std::uintptr_t>(b.p);
     return x < y + b.n && y < x + a.n;
 }
+// The batch append's contract, one condition at a time, named with the values that broke it: a real prompt that
+// trips one of a dozen limits has to say which, since the caller keeps nothing but this message.  Only this entry
+// point earns it: its capacity arrives from a session's carve, so a serving bug can hand this kernel a state it
+// has never seen, and the values are what name that state; the single append and the commits take their geometry
+// from the graph that built them, where one aggregate message is enough.
+std::string batch_reject(int64_t n, int64_t p0, int32_t pos_base, float epsilon, const QsaShapes& s,
+                         int64_t max_cells, const RopeScaling& scaling, void* stream) {
+    auto pair = [](const char* what, long long got, long long limit) {
+        return std::string(what) + " (" + std::to_string(got) + ", limit " + std::to_string(limit) + ")";
+    };
+    if (!stream) return "no stream";
+    if (s.idx_dim != D) return pair("indexer key width is not this copy's", s.idx_dim, D);
+    if (s.idx_block != R) return pair("indexer block is not this copy's", s.idx_block, R);
+    if (s.n_rot != ROT) return pair("rotated dims are not this copy's", s.n_rot, ROT);
+    if (p0 < 0) return pair("negative batch start", p0, 0);
+    if (p0 + n > max_cells) return pair("the batch ends past the capacity", p0 + n, max_cells);
+    if (max_cells < 1) return pair("the capacity is not positive", max_cells, 1);
+    if (max_cells > INT32_MAX) return pair("capacity past the kernel's int32 range", max_cells, INT32_MAX);
+    if (pos_base < 0) return pair("negative position base", pos_base, 0);
+    if (pos_base % R) return pair("position base is not a whole number of blocks", pos_base, R);
+    if (int64_t(pos_base) + max_cells > INT32_MAX)
+        return pair("position base plus capacity past the kernel's int32 range",
+                    int64_t(pos_base) + max_cells, INT32_MAX);
+    if (!std::isfinite(epsilon)) return "epsilon is not finite";
+    if (epsilon <= 0.0f) return "epsilon is not positive";
+    if (const char* why = rope_scaling_invalid(scaling)) return why;
+    return {};
+}
 } // namespace
 
 void native_qsa_indexer_append(const float* raw, const int32_t* relative_pos_device, int32_t pos_base,
@@ -307,10 +335,8 @@ void native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, in
                                      float epsilon, const QsaIndexerBuffers& b, const QsaShapes& s, int64_t max_cells,
                                      const RopeScaling& scaling, void* stream) {
     if (n <= 0) return;
-    if (!stream || s.idx_dim != D || s.idx_block != R || s.n_rot != ROT || p0 < 0 || p0 + n > max_cells ||
-        max_cells > INT32_MAX || pos_base < 0 || pos_base % R || int64_t(pos_base) + max_cells > INT32_MAX ||
-        !std::isfinite(epsilon) || epsilon <= 0.0f || rope_scaling_invalid(scaling) != nullptr)
-        throw std::invalid_argument("native QSA indexer (batch): bad geometry, positions, parameters or scaling");
+    const std::string why = batch_reject(n, p0, pos_base, epsilon, s, max_cells, scaling, stream);
+    if (!why.empty()) throw std::invalid_argument("native QSA indexer (batch): " + why);
     const float theta_scale = powf((float) scaling.freq_base, -2.0f / ROT);
     const RopeKernelArgs k = scaling.kernel_args(ROT);   // none: the identity constants
     const float fsf = k.freq_scale, cl = k.corr_low, ch = k.corr_high, ef = k.ext_factor, ms = k.attn_factor;

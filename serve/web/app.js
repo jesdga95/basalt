@@ -247,7 +247,7 @@ function drawExperts(eng, r, peers) {
   const peer = r && num(r.pcie_share) ? r.pcie_share : null, hit = resident ? 1 : r && num(r.hit_rate) ? r.hit_rate : null;
   const spill = eng.spill, ssd = spill ? (r && num(r.ssd_share) ? r.ssd_share : hit == null ? null : 0) : 0;
   const tiers = [["VRAM", T_VRAM, hit == null ? null : hit * (1 - (peer || 0)), "t0"]];
-  if (peer != null) tiers.push([peers > 1 ? `Peer cards ×${peers}` : "Peer card", T_PEER, peer, "t1"]);
+  if (peer != null) tiers.push([peers > 1 ? `Peer cards ×${peers}` : peers === 1 ? "Peer card" : "Over PCIe", T_PEER, peer, "t1"]);
   tiers.push(["CPU · RAM", T_CPU, hit == null ? null : Math.max(0, (1 - hit) * (1 - (peer || 0)) - (ssd || 0)), "t2"]);
   if (spill) tiers.push(["SSD", T_SSD, ssd, "t3"]);
   $(".exp").classList.toggle("spill", !!spill);
@@ -299,7 +299,7 @@ function drawTabs(live, reqs, slots, total, G) {
   const n = live.queued || 0, active = slots.filter(s => s.is_processing).length;
   // while a slot runs, busy over all; otherwise the slot count, in grey
   const T = [["req", "Requests", n ? `${n} queued` : reqs.length ? String(reqs.length) : "", n ? "hot" : ""],
-    ["slots", "Slots", active ? `${active}/${total}` : `${total} slot${total === 1 ? "" : "s"}`, active ? "hot" : ""],
+    ["slots", "Slots", active ? (total > 1 ? `${active} of ${total}` : "1 active") : total > 1 ? "" : "1 slot", active ? "hot" : ""],
     ["hw", "Hardware", G.length ? `${G.length} GPU${G.length === 1 ? "" : "s"}` : "", ""],
     ["logs", "Logs", warnCount ? `${warnCount} warn` : logCount ? fmt(logCount) : "", warnCount ? "warn" : ""]];
   html($("#tabs"), T.map(t => `<button type="button" role="tab" data-t="${t[0]}" aria-selected="${t[0] === tab}">`
@@ -446,9 +446,13 @@ function slotsDown(total) {
     + `<section><h4>Context</h4><div class="big"><b>-</b></div><div class="vis">${seg([])}</div></section></div></article>`;
   return `<div class="sdown"><div class="scards n${n}">${Array.from({ length: n }, (_, k) => card(k)).join("")}</div></div>`;
 }
-function drawSlots(slots, series, reqs, total) {
+// with many slots only the busy ones and those that ran in the last 60 s are listed, the rest being idle capacity
+function drawSlots(all, allSeries, reqs, total) {
+  const slots = all.filter((s, k) => total <= 4 || s.is_processing || allSeries[k].some(x => x > 0)), series = [];
+  all.forEach((s, k) => { series[s.id] = allSeries[k]; });
   const n = slots.length;
-  if (!n) return html($("#p-slots"), slotsDown(total));
+  if (!all.length) return html($("#p-slots"), slotsDown(total));
+  if (!n) return html($("#p-slots"), `<div class="sidle"><b>No slots in use</b><span>${total} slots available. Busy and recent ones are listed here.</span></div>`);
   if (n > 4) return html($("#p-slots"), slotRows(slots, series));
   // the strips' axis covers each card's number too, so an idle strip's axis is not under it
   const shown = slots.map(s => s.is_processing ? s.tok_s : (mine(reqs, s)[0] || {}).decode_tok_s).filter(num);

@@ -21,6 +21,10 @@ import time
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 
+if sys.version_info < (3, 12):
+    print("[server] error: Python 3.12 or newer is required", file=sys.stderr)
+    raise SystemExit(2)
+
 faulthandler.enable()   # a segfault leaves a Python traceback on stderr, before the serve imports can crash too
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
@@ -38,7 +42,7 @@ from serve.engine.flags import flag_value  # noqa: E402
 from serve.engine.mock import MockEngine  # noqa: E402
 from serve.engine.process import ProcessEngine  # noqa: E402
 from serve.engine.vision import (EngineVision, Vision, check_gpu, child_env, engine_args, flag_refused, gpu_card_name,  # noqa: E402
-                                 gpu_text, gpus_in_play, model_plan, vision_card, vision_env, vision_item)
+                                 VIDEO_MAX_TOKENS, gpu_text, gpus_in_play, model_plan, vision_card, vision_env, vision_item)
 from serve.models import dialect_for  # noqa: E402
 from serve.handler import Server, serve  # noqa: E402
 from serve.security import (LOOPBACK_NAMES, allowed_hosts_of, api_key_from_file, api_key_of,  # noqa: E402
@@ -373,16 +377,17 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
             vision.attach(engine)
     else:
         engine, vision, sampling_defaults = MockEngine(tok, a.script or [
-            "Thinking about it.</think>\n\nHello from the mock engine."], batch=a.parallel or a.max_running or 0), None, dict(a.sampling_launch)
+            "Thinking about it.</think>\n\nHello from the mock engine."], batch=a.max_running or 0), None, dict(a.sampling_launch)
         has_grammar = True
     # the model's exported template, else the bundled one
     template = files["chat_template.jinja"].decode("utf-8") if "chat_template.jinja" in files else \
         (ROOT / "serve/chat_template.jinja").read_text(encoding="utf-8")
-    dialect = dialect_for(cfg.get("arch"), template)
+    dialect = dialect_for(cfg.get("arch"), template, cfg.get("chat_protocol"))
     svc = Service(engine, tok, Lazy(lambda: dialect.template(template)),
                   model_name=cfg.get("model_name", "basalt"), vision=vision,
                   sampling_defaults=sampling_defaults, fit_max_tokens=a.fit_max_tokens, grammar=a.grammar,
-                  grammar_engine=bool(a.mock_engine or has_grammar), dialect=dialect, video_max_tokens=a.video_max_tokens,
+                  grammar_engine=bool(a.mock_engine or has_grammar), dialect=dialect,
+                  video_max_tokens=a.video_max_tokens or dialect.video_max_tokens or VIDEO_MAX_TOKENS,
                   more_samplers=more_samplers, gbnf_grammar=gbnf_grammar)
     svc.logs = logs
     svc.idle_unload_s = a.idle_unload or 0

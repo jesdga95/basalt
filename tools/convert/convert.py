@@ -8,6 +8,7 @@
         [--dense-q6k] [--name NAME] [--workers N] [--force]
     python3 tools/convert/convert.py --verify PACK.basalt --gguf MODEL-00001-of-0000N.gguf
     python3 tools/convert/convert.py --dspark FILE --into PACK.basalt --undo-dir DIR
+    python3 tools/convert/convert.py --drafter DFLASH2_DIR --into QWEN4EXP_PACK.basalt --undo-dir DIR
     python3 tools/convert/convert.py --sections-from BASE.basalt --checkpoint DIR --out MODEL.basalt [--dense-q8-0] [--mtp-dense FILE] \\
         [--name NAME] [--workers N] [--force]
     python3 tools/convert/convert.py --sections-from DEEPSEEK.basalt --checkpoint DIR --out MODEL.basalt [--stream-shards] \\
@@ -692,6 +693,23 @@ DENSE_METHODS = {"q6_k_method": "least-squares 16-value group scales, 8-bit grou
                  "q8_0_method": "ggml reference rounding"}
 
 
+QWEN4_DRAFT_VOCAB = HERE.parent.parent / "data" / "draft-vocab" / "qwen4-mtp.txt"
+
+
+def qwen4_draft_vocab(n_vocab: int) -> bytes | None:
+    """The shipped MTP draft vocabulary as int32 ids, for a checkpoint whose vocabulary it was made for; None for others."""
+    text = QWEN4_DRAFT_VOCAB.read_text()
+    m = re.search(r"n_vocab=(\d+)", text)
+    if not m or int(m.group(1)) != n_vocab:
+        print(f"no draft vocabulary: {QWEN4_DRAFT_VOCAB.name} is for {m.group(1) if m else '?'} tokens, the model has "
+              f"{n_vocab}", flush=True)
+        return None
+    ids = [int(x) for line in text.splitlines() if not line.startswith("#") for x in line.split()]
+    if not ids or min(ids) < 0 or max(ids) >= n_vocab:
+        die(f"{QWEN4_DRAFT_VOCAB}: an id lies outside the vocabulary")
+    return struct.pack(f"<{len(ids)}i", *ids)
+
+
 def from_checkpoint(a) -> None:
     """The language model straight from an NVFP4 safetensors checkpoint (routed experts moved into Basalt's layout,
     every other tensor converted once from BF16, the n-gram table from FP8 or NVFP4, metadata and tokenizer from the
@@ -755,6 +773,7 @@ def from_checkpoint(a) -> None:
             ck_mtp = C.CheckpointMtp(ck)
         except S.ConvertError as e:
             die(str(e))
+    draft_vocab = qwen4_draft_vocab(len(kv["tokenizer.ggml.tokens"])) if ck_mtp is not None else None
     if vision:
         import checkpoint_qwen35 as Q35
         if not (ck.dir / "preprocessor_config.json").is_file():
@@ -808,6 +827,8 @@ def from_checkpoint(a) -> None:
                 job.chunks("mtp/dense", ck_mtp.dense_chunks())
                 job.bytes("mtp/dense.index", ck_mtp.dense_index())
                 job.chunks("mtp/experts", ck_mtp.expert_chunks(pool), ck_mtp.expert_bytes)
+                if draft_vocab is not None:
+                    job.bytes("mtp/draft_vocab", draft_vocab)
             if vision:   # no BASE: the vision tower from the checkpoint, as the clip GGUF the encoder reads
                 mp, tv = Path(tmp) / "mmproj.gguf", Path(tmp) / "text_vocab.gguf"
                 Q35.mmproj(ck, mp, a.name or ck.dir.name)
@@ -845,7 +866,8 @@ def from_checkpoint(a) -> None:
             if vision:
                 meta["vision"] = vision_meta
             if ck_mtp is not None:
-                meta["mtp"] = {"source_sha256": ck_mtp.source_sha256(), "expert_format": "q2_0", "draft_vocab": False,
+                meta["mtp"] = {"source_sha256": ck_mtp.source_sha256(), "expert_format": "q2_0",
+                               "draft_vocab": draft_vocab is not None,
                                "dense": {"tuning": None}, "from": "checkpoint mtp.*"}
             if tuned_sha:
                 meta["mtp"] = {**meta["mtp"], "dense": {"tuning": "self_distilled", "sha256": tuned_sha}}
@@ -854,11 +876,15 @@ def from_checkpoint(a) -> None:
             meta["checkpoint"] = {
                 "dir": Path(a.checkpoint).name, "config_sha256": hashlib.sha256((ck.dir / "config.json").read_bytes()).hexdigest(),
                 "experts": None if experts is None else {
-                            "format": "nvfp4", "source": "weight (E2M1 pairs), weight_scale (UE4M3 per 16"
-                            + (", stored as CSF stream pairs and decoded bit for bit" if experts.csf else "")
-                            + "), weight_scale_2 (FP32); input_scale unused",
+                            "format": "nvfp4",
+                            "source": {None: "weight (E2M1 pairs), weight_scale (UE4M3 per 16"
+                                       + (", stored as CSF stream pairs and decoded bit for bit" if experts.csf else "")
+                                       + "), weight_scale_2 (FP32); input_scale unused",
+                                       "bf16": "weight (BF16)",
+                                       "fp8": "weight (E4M3 codes), weight_scale_inv (one scale per 128 x 128 block, "
+                                              "the factor the codes are multiplied by)"}[experts.source_form],
                             "repack": "codes and scales unchanged, nibbles moved into 64-value blocks"
-                            if not experts.quantized else "quantized from BF16: matrix scale amax / (6 * 448), UE4M3 per 16, nearest E2M1",
+                            if not experts.quantized else "dequantized and quantized to NVFP4: matrix scale amax / (6 * 448), UE4M3 per 16, nearest E2M1",
                             "tail": "fp32 {s_gate, s_up, s_down, 0} per expert"},
                 "dense": {"projections": "Q6_K where rows are whole 256-value blocks, else Q8_0" if q6k else "Q8_0",
                           **DENSE_METHODS, "from": {f: srcs.count(f) for f in sorted(set(srcs))},
@@ -1174,7 +1200,7 @@ def main():
     ap.add_argument("--nvfp4", action="store_true",
                     help="hy4flash: from the BF16 GGUF, the routed experts as NVFP4, projections Q8_0, the Engram table E4M3 (needs --hf-dir)")
     ap.add_argument("--dense-q6k", action="store_true", help="with --nvfp4: the attention, shared-expert and dense FFN projections as Q6_K")
-    ap.add_argument("--into", metavar="PACK.basalt", help="with --dspark or --dfly: add it to this pack, whose other sections stay as they are")
+    ap.add_argument("--into", metavar="PACK.basalt", help="with --dspark, --dfly or --drafter: add it to this pack, whose other sections stay as they are")
     ap.add_argument("--undo-dir", metavar="DIR", help="with --into: a new directory for what --roll-back restores")
     ap.add_argument("--roll-back", action="store_true", help="with --into and --undo-dir: restore the pack as it was")
     ap.add_argument("--out", help="the .basalt file to write")
@@ -1206,7 +1232,8 @@ def main():
     ap.add_argument("--workers", type=int, default=16, help="with --checkpoint or --exl3: converter processes")
     ap.add_argument("--drafter", metavar="DIR", help="with a qwen35 --checkpoint: a DFlash 2 block drafter (z-lab's "
                     "DFlash2DraftModel safetensors and config.json) added as dflash.* tensors; with a gemma4 "
-                    "--checkpoint: Google's assistant drafter added as assistant.* tensors")
+                    "--checkpoint: Google's assistant drafter added as assistant.* tensors; with --into a qwen4exp pack: "
+                    "a DFlash 2 block drafter stored whole as the dflash2 section")
     ap.add_argument("--dflash2", metavar="DIR", help="with an inkling2 --checkpoint: a DFlash 2 block drafter "
                     "(DFlash2DraftModel safetensors and config.json) embedded as dflash2.* tensors in place of dspark.*")
     ap.add_argument("--trunk", choices=("q8", "bf16"),
@@ -1236,9 +1263,12 @@ def main():
         ap.error("--experts-mxfp8 goes with a gemma4 --checkpoint")
     a.trunk_bf16 = (a.trunk == "bf16")
     if a.into or a.roll_back or a.undo_dir:
-        if not a.into or not a.undo_dir or bool(a.dspark) + bool(a.dfly) + a.roll_back != 1 or a.out or a.gguf or a.sections_from or a.checkpoint or a.requant_dense_q6k or a.dflash2:
-            ap.error("--into takes --undo-dir and one of --dspark, --dfly or --roll-back, and nothing else")
-        if a.dfly:
+        if not a.into or not a.undo_dir or bool(a.dspark) + bool(a.dfly) + bool(a.drafter) + a.roll_back != 1 or a.out or a.gguf or a.sections_from or a.checkpoint or a.requant_dense_q6k or a.dflash2:
+            ap.error("--into takes --undo-dir and one of --dspark, --dfly, --drafter or --roll-back, and nothing else")
+        if a.drafter:
+            from dflash2_attach import add_dflash2
+            add_dflash2(a, source_record)
+        elif a.dfly:
             from dfly_attach import add_dfly
             add_dfly(a, source_record)
         else:

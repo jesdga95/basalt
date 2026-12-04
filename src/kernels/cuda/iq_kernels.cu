@@ -2563,11 +2563,12 @@ __device__ __forceinline__ void row_dot_sub8(const uint8_t* row, const block_q8_
 }
 
 // native_down_multi_kernel's generic path with four rows a warp (32 a block) through row_dot_sub8, for a down row of
-// kDownSub8Calls calls (n_ff 2304 of 256-value blocks): the same bits.  DEP: launched as a programmatic dependent, the
-// block's first group's rows are prefetched into L2 before the wait.
+// kDownSub8Calls calls (n_ff 2304 of 256-value blocks) or of KC calls: the same bits.  DEP: launched as a programmatic
+// dependent, the block's first group's rows are prefetched into L2 before the wait.  KC > 0: the row is KC calls,
+// unrolled (NVFP4: 72 at n_ff 1152, 32 at n_ff 512; Q8_0 / MXFP8: 144 at n_ff 1152).
 constexpr int kDownSub8Calls = 72;
 constexpr int kDownSub8Rows = 32;
-template<int TD, bool DEP = false>
+template<int TD, bool DEP = false, int KC = TD == 40 ? kDownSub8Calls : (TD == 8 || TD == 46) ? 144 : 0>
 __global__ void __launch_bounds__(256) native_down_sub8_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                                const int32_t* __restrict__ grp_start,
                                                                const int32_t* __restrict__ n_groups,
@@ -2587,7 +2588,7 @@ __global__ void __launch_bounds__(256) native_down_sub8_kernel(const unsigned lo
     const int r = blockIdx.x * kDownSub8Rows + (threadIdx.x >> 3), t = threadIdx.x & 7;
     if (r >= L.n_embd) return;   // whole 8-lane groups leave together: the shuffles stay within the group
     const int K = (int) (down_k(TD, L.n_ff) / Fmt<TD>::qk) * Fmt<TD>::ipb, hb = (int) (down_k(TD, L.n_ff) / 32);
-    constexpr int kSub8Kc = TD == 40 ? kDownSub8Calls : (TD == 8 || TD == 46) ? 144 : 0;   // n_ff 1152 (NVFP4, Q8_0): the unrolled row
+    constexpr int kSub8Kc = KC;
     const size_t w_off = L.down_off + (size_t) r * L.d_row;
     for (int g = blockIdx.y; g < ng; g += gridDim.y) {
         const uint8_t* wr = (const uint8_t*) grp_ptr[g] + w_off;
@@ -3234,6 +3235,12 @@ void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, con
             return;
         }
     }
+    if constexpr (TG == 40) {   // NVFP4 n_embd 2048 (32 blocks * 4 calls = 128): the unrolled row
+        if (!g_old_kernels && L.n_embd == 2048) {
+            native_gu_multi_kernel<40, false, 128><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+            return;
+        }
+    }
     if constexpr (TG == 39) {   // MXFP4 n_embd 2048 (64 blocks * 2 calls = 128): unrolled row + PDL launch dependents
         if (!g_old_kernels && L.n_embd == 2048) {
             native_gu_multi_kernel<39, false, 128><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
@@ -3262,10 +3269,10 @@ void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, con
 }
 
 // The rows native_down_sub8_kernel takes: kDownSub8Calls calls of a split format that native_down_multi_kernel runs
-// through its generic path (not the n_ff 640 paths): n_ff 2304 of 256-value blocks, or NVFP4 at n_ff 1152.
+// through its generic path (not the n_ff 640 paths): n_ff 2304 of 256-value blocks, or NVFP4 at n_ff 1152 or 512.
 template<int TD>
 bool down_sub8(const NativeExpertLayout& L) {
-    if constexpr (TD == 40) return L.n_ff == 1152;
+    if constexpr (TD == 40) return L.n_ff == 1152 || L.n_ff == 512;
     else if constexpr (TD == 8 || TD == 46) return L.n_ff == 1152 && L.n_embd == 2304;   // Q8_0 at 1152 x 2304: 144 calls
     else if constexpr (kDown40<TD> || TD == 42) return false;
     else return L.n_ff % Fmt<TD>::qk == 0 && (L.n_ff / Fmt<TD>::qk) * Fmt<TD>::ipb == kDownSub8Calls;
@@ -3279,6 +3286,13 @@ void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, c
     else if (g_old_kernels) native_down_kernel<TD><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     else if (!g_grouped_v1 && down_sub8<TD>(L)) {
         const dim3 g8((unsigned) ((L.n_embd + kDownSub8Rows - 1) / kDownSub8Rows), grid.y);
+        if constexpr (TD == 40) {
+            if (L.n_ff == 512) {   // 32 calls a row
+                if (dep) launch_dependent(native_down_sub8_kernel<40, true, 32>, g8, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+                else native_down_sub8_kernel<40, false, 32><<<g8, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+                return;
+            }
+        }
         if (dep) launch_dependent(native_down_sub8_kernel<TD, true>, g8, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
         else native_down_sub8_kernel<TD><<<g8, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     }

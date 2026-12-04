@@ -424,24 +424,27 @@ constexpr int TILE = 16;                   // cells per warp tile
 constexpr int NWARP = THREADS / 32;
 constexpr int QROW = HD * 2;               // bytes of one FP16 q row
 constexpr int KROW = HD;                   // bytes of one int8 K or V row
-constexpr int STAGE_BYTES = 2 * TILE * KROW + 2 * TILE * 8;   // K codes, V codes, K scales, V scales (4 halves a cell)
-constexpr int OSTRIDE = HD + 16;           // merge row stride in floats
+constexpr int HALF_BYTES = TILE * KROW + TILE * 8;   // int8 K (or V) codes, then their scales (4 halves a cell)
 
 constexpr int F16_ROW = HD * 2;                 // bytes of one fp16 K or V row
 constexpr int F16_TILE_BYTES = TILE * F16_ROW;  // one fp16 K (or V) tile
 
-// F16: fp16 K and V, no scales; a warp's stage is one K tile and one V tile, each refilled as soon as it is consumed.
+// A warp's stage is one K tile and one V tile (int8 codes with their scales, or fp16 rows), each refilled as soon as it
+// is consumed: the int8 block's shared memory then lets two blocks share an SM, as its registers do.
 template <bool F16>
 struct Smem3 {
-    static constexpr int STAGE = F16 ? F16_TILE_BYTES : STAGE_BYTES;
+    static constexpr int STAGE = F16 ? F16_TILE_BYTES : HALF_BYTES;
     alignas(16) unsigned char q[16 * QROW];
     alignas(16) unsigned char stage[NWARP][2][STAGE];
     float qmax[NWARP];
     float mw[NWARP][16];
     float lw[NWARP][16];
+    // the merge's rows overlay the stages, a slice of the dims at a time
+    static constexpr int PASSES = F16 ? 1 : 2;
+    static constexpr int OSTRIDE = HD / PASSES + 16;   // merge row stride in floats
 };
-static_assert(NWARP * 12 * OSTRIDE * 4 <= NWARP * 2 * F16_TILE_BYTES, "merge rows overlay the stages");
-static_assert(NWARP * 12 * OSTRIDE * 4 <= NWARP * 2 * STAGE_BYTES, "merge rows overlay the stages");
+static_assert(NWARP * 12 * Smem3<true>::OSTRIDE * 4 <= NWARP * 2 * Smem3<true>::STAGE, "merge rows overlay the stages");
+static_assert(NWARP * 12 * Smem3<false>::OSTRIDE * 4 <= NWARP * 2 * Smem3<false>::STAGE, "merge rows overlay the stages");
 
 // 16-byte chunk c of row r lives at c ^ (r & 7): the rows one ldmatrix reads hit distinct banks.
 __device__ __forceinline__ int swz16(int row, int row_bytes, int chunk) {
@@ -520,18 +523,26 @@ __device__ __forceinline__ void decode_v_pair(uint32_t codes, __half2 scales, ui
     odd = *reinterpret_cast<const uint32_t*>(&vo);
 }
 
-template <bool F16>
+// GATE: the output gated by sigmoid of q_full's gate half and rounded to FP16 bits (gate_attn's expression) into o16, in
+// place of the fp32 rows in attn.
+template <bool F16, bool GATE>
 __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const float* __restrict__ q, QsaAttnPools p,
                                                                    const int32_t* __restrict__ ids,
                                                                    const int32_t* __restrict__ steps, int n_kv_heads,
                                                                    int page_size, float scale_log2,
-                                                                   float* __restrict__ attn, int cap) {
+                                                                   float* __restrict__ attn, int cap,
+                                                                   const float* __restrict__ qf,
+                                                                   uint16_t* __restrict__ o16) {
     extern __shared__ __align__(16) unsigned char smem_raw[];
     Smem3<F16>& S = *reinterpret_cast<Smem3<F16>*>(smem_raw);
     const int qi = blockIdx.x, kvh = blockIdx.y;
     const int n_head = n_kv_heads * G;
     q += (size_t) qi * n_head * HD + (size_t) kvh * G * HD;
     attn += (size_t) qi * n_head * HD + (size_t) kvh * G * HD;
+    if constexpr (GATE) {
+        o16 += (size_t) qi * n_head * HD + (size_t) kvh * G * HD;
+        qf += (size_t) qi * n_head * 2 * HD + (size_t) kvh * G * 2 * HD + HD;   // this KV head's first head's gate half
+    }
     ids += (size_t) qi * cap;
     const int n = __ldg(steps + (size_t) qi * kStepCount + kStepWidth);
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
@@ -565,31 +576,25 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
         const int c = tile * TILE + (lane & 15);
         return c < n ? __ldg(ids + c) : -1;
     };
-    // Gathers a tile's K and V codes and scales into stage s; cells past the list are zero-filled.
-    auto issue = [&](int cell, int s) {
+    // Gathers a tile's int8 K (or V) codes and scales into dst; cells past the list are zero-filled.
+    auto issue_q8 = [&](int cell, const int8_t* codes, const void* scales, unsigned char* dst) {
         long long r = -1;
         if (cell >= 0) {
             const long long page = (long long) __ldg(p.page_table + cell / page_size);
             r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
         }
-        unsigned char* k_s = stg + s * STAGE_BYTES;
-        unsigned char* v_s = k_s + TILE * KROW;
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
             const int row = 2 * j + (lane >> 4), c = lane & 15;
             const long long rr = __shfl_sync(0xffffffffu, r, row);
             const bool ok = rr >= 0;
-            const size_t off = ok ? (size_t) rr * HD + c * 16 : 0;
-            cp_async_zfill<16>(k_s + swz16(row, KROW, c), p.k_q + off, ok);
-            cp_async_zfill<16>(v_s + swz16(row, KROW, c), p.v_q + off, ok);
+            cp_async_zfill<16>(dst + swz16(row, KROW, c), codes + (ok ? (size_t) rr * HD + c * 16 : 0), ok);
         }
-        const bool ok = r >= 0;
-        const int row = lane & 15;
-        if (lane < 16)
-            cp_async_zfill<8>(v_s + TILE * KROW + row * 8, ok ? (const void*) (p.k_scale + r * 4) : (const void*) p.k_scale, ok);
-        else
-            cp_async_zfill<8>(v_s + TILE * KROW + TILE * 8 + row * 8,
-                              ok ? (const void*) (p.v_scale + r * 4) : (const void*) p.v_scale, ok);
+        if (lane < 16) {
+            const bool ok = r >= 0;
+            const unsigned char* sc = reinterpret_cast<const unsigned char*>(scales);
+            cp_async_zfill<8>(dst + TILE * KROW + lane * 8, ok ? (const void*) (sc + r * 8) : (const void*) sc, ok);
+        }
     };
 
     // fp16 K or V rows of a tile (one 512-byte row per cell, a lane per 16-byte piece); cells past the list are zero-filled
@@ -615,45 +620,32 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
     float m0 = -INFINITY, m1 = -INFINITY, l0 = 0.0f, l1 = 0.0f;
 
     const int my_tiles = warp < n_tiles ? (n_tiles - warp + NWARP - 1) / NWARP : 0;
+    constexpr int VOFF = Smem3<F16>::STAGE;   // the warp's V tile, after its K tile
+    auto issue_k = [&](int cell) {
+        if constexpr (F16) issue_f16(cell, p.k_pool, stg);
+        else issue_q8(cell, p.k_q, p.k_scale, stg);
+    };
+    auto issue_v = [&](int cell) {
+        if constexpr (F16) issue_f16(cell, p.v_pool, stg + VOFF);
+        else issue_q8(cell, p.v_q, p.v_scale, stg + VOFF);
+    };
     int cell_a = my_tiles > 0 ? cell_of(warp) : -1;
-    int cell_b = my_tiles > 1 ? cell_of(warp + NWARP) : -1;
-    if constexpr (F16) {   // K and V of the first tile, one group each; the next tile's cells wait in cell_b
-        if (my_tiles > 0) issue_f16(cell_a, p.k_pool, stg);
-        cp_async_commit();
-        if (my_tiles > 0) issue_f16(cell_a, p.v_pool, stg + F16_TILE_BYTES);
-        cp_async_commit();
-        cell_a = cell_b;
-    } else {
-        if (my_tiles > 0) issue(cell_a, 0);
-        cp_async_commit();
-        cell_a = cell_b;
-        cell_b = my_tiles > 2 ? cell_of(warp + 2 * NWARP) : -1;
-    }
+    // K and V of the first tile, one group each; then cell_a holds the next tile's cells
+    if (my_tiles > 0) issue_k(cell_a);
+    cp_async_commit();
+    if (my_tiles > 0) issue_v(cell_a);
+    cp_async_commit();
+    cell_a = my_tiles > 1 ? cell_of(warp + NWARP) : -1;
 
     const int a_mat = lane >> 3, a_row = (lane & 7) + ((a_mat & 1) << 3);
     for (int j = 0; j < my_tiles; ++j) {
-        const int st = j & 1, tile = warp + j * NWARP;
-        const unsigned char* k_s;
-        const unsigned char* v_s;
-        const __half* ksc = nullptr;
-        const __half* vsc = nullptr;
-        if constexpr (F16) {
-            cp_async_wait1();   // this tile's K is in (its V may still be coming)
-            __syncwarp();
-            k_s = stg;
-            v_s = stg + F16_TILE_BYTES;
-        } else {
-            if (j + 1 < my_tiles) issue(cell_a, st ^ 1);
-            cp_async_commit();
-            cell_a = cell_b;
-            cell_b = j + 3 < my_tiles ? cell_of(warp + (j + 3) * NWARP) : -1;
-            cp_async_wait1();
-            __syncwarp();
-            k_s = stg + st * STAGE_BYTES;
-            v_s = k_s + TILE * KROW;
-            ksc = reinterpret_cast<const __half*>(v_s + TILE * KROW);
-            vsc = ksc + TILE * 4;
-        }
+        const int tile = warp + j * NWARP;
+        const unsigned char* k_s = stg;
+        const unsigned char* v_s = stg + VOFF;
+        const __half* ksc = F16 ? nullptr : reinterpret_cast<const __half*>(k_s + TILE * KROW);
+        const __half* vsc = F16 ? nullptr : reinterpret_cast<const __half*>(v_s + TILE * KROW);
+        cp_async_wait1();   // this tile's K is in (its V may still be coming)
+        __syncwarp();
 
         // q.k: 16 k steps per cell pair; each 64-dim group's partial is scaled by that group's K scale
         float score[2][4];
@@ -698,11 +690,10 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
             }
         }
         }
-        if constexpr (F16) {   // K is consumed: the next tile's K streams in while the softmax and p.v run
-            __syncwarp();
-            if (j + 1 < my_tiles) issue_f16(cell_a, p.k_pool, stg);
-            cp_async_commit();
-        }
+        // K is consumed: the next tile's K streams in while the softmax and p.v run
+        __syncwarp();
+        if (j + 1 < my_tiles) issue_k(cell_a);
+        cp_async_commit();
 
         // online softmax over the tile (log2 domain); cells past the list are masked
         float bm0 = -INFINITY, bm1 = -INFINITY;
@@ -765,14 +756,12 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
                 mma16816(o[c / 2][0], pa, r);
                 mma16816(o[c / 2][1], pa, r + 2);
             }
-            __syncwarp();
-            if (j + 1 < my_tiles) issue_f16(cell_a, p.v_pool, stg + F16_TILE_BYTES);
-            cp_async_commit();
-            cell_a = j + 2 < my_tiles ? cell_of(warp + (j + 2) * NWARP) : -1;
         } else {
         // p.v: B = code * V scale in FP16. A tile whose largest scale exceeds 256 decodes with scales divided by
         // 2^shift and p multiplied by 2^shift (exact), keeping every product finite.
         {
+            cp_async_wait1();   // this tile's V is in (the next K may still be coming)
+            __syncwarp();
             const __half2 pair = *reinterpret_cast<const __half2*>(vsc + 2 * lane);
             float vmax = fmaxf(fabsf(__low2float(pair)), fabsf(__high2float(pair)));
 #pragma unroll
@@ -807,7 +796,10 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
             }
         }
         }
-        __syncwarp();
+        __syncwarp();   // V is consumed: the next tile's V streams in while its q.k runs
+        if (j + 1 < my_tiles) issue_v(cell_a);
+        cp_async_commit();
+        cell_a = j + 2 < my_tiles ? cell_of(warp + (j + 2) * NWARP) : -1;
     }
     cp_async_wait0();
 
@@ -834,58 +826,73 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
     }
     const float f0 = m0 == -INFINITY ? 0.0f : ex2(m0 - M0), f1 = m1 == -INFINITY ? 0.0f : ex2(m1 - M1);
     float* mrg = reinterpret_cast<float*>(&S.stage[0][0][0]);
+    constexpr int PASSES = Smem3<F16>::PASSES, OSTRIDE = Smem3<F16>::OSTRIDE, PD = HD / PASSES, PB = 16 / PASSES;
 #pragma unroll
-    for (int b = 0; b < 16; ++b) {
-        float* r0 = mrg + ((size_t) warp * G + gid) * OSTRIDE;
-        float* r1 = mrg + ((size_t) warp * G + gid + 8) * OSTRIDE;
-        if constexpr (F16) {   // o[b][h] holds dims 16 b + 8 h + 2 lid, +1
-            const int d = 16 * b + 2 * lid;
-            *reinterpret_cast<float2*>(r0 + d) = make_float2(o[b][0][0] * f0, o[b][0][1] * f0);
-            *reinterpret_cast<float2*>(r0 + d + 8) = make_float2(o[b][1][0] * f0, o[b][1][1] * f0);
-            if (gid + 8 < G) {
-                *reinterpret_cast<float2*>(r1 + d) = make_float2(o[b][0][2] * f1, o[b][0][3] * f1);
-                *reinterpret_cast<float2*>(r1 + d + 8) = make_float2(o[b][1][2] * f1, o[b][1][3] * f1);
+    for (int pass = 0; pass < PASSES; ++pass) {
+        if (pass > 0) __syncthreads();   // the last slice is read
+#pragma unroll
+        for (int b = pass * PB; b < (pass + 1) * PB; ++b) {
+            float* r0 = mrg + ((size_t) warp * G + gid) * OSTRIDE - pass * PD;
+            float* r1 = mrg + ((size_t) warp * G + gid + 8) * OSTRIDE - pass * PD;
+            if constexpr (F16) {   // o[b][h] holds dims 16 b + 8 h + 2 lid, +1
+                const int d = 16 * b + 2 * lid;
+                *reinterpret_cast<float2*>(r0 + d) = make_float2(o[b][0][0] * f0, o[b][0][1] * f0);
+                *reinterpret_cast<float2*>(r0 + d + 8) = make_float2(o[b][1][0] * f0, o[b][1][1] * f0);
+                if (gid + 8 < G) {
+                    *reinterpret_cast<float2*>(r1 + d) = make_float2(o[b][0][2] * f1, o[b][0][3] * f1);
+                    *reinterpret_cast<float2*>(r1 + d + 8) = make_float2(o[b][1][2] * f1, o[b][1][3] * f1);
+                }
+            } else {   // dims 16 b + 4 lid .. + 3: the K code order interleaves the two halves
+                const int d = 16 * b + 4 * lid;
+                *reinterpret_cast<float4*>(r0 + d) =
+                    make_float4(o[b][0][0] * f0, o[b][1][0] * f0, o[b][0][1] * f0, o[b][1][1] * f0);
+                if (gid + 8 < G)
+                    *reinterpret_cast<float4*>(r1 + d) =
+                        make_float4(o[b][0][2] * f1, o[b][1][2] * f1, o[b][0][3] * f1, o[b][1][3] * f1);
             }
-        } else {   // dims 16 b + 4 lid .. + 3: the K code order interleaves the two halves
-            const int d = 16 * b + 4 * lid;
-            *reinterpret_cast<float4*>(r0 + d) =
-                make_float4(o[b][0][0] * f0, o[b][1][0] * f0, o[b][0][1] * f0, o[b][1][1] * f0);
-            if (gid + 8 < G)
-                *reinterpret_cast<float4*>(r1 + d) =
-                    make_float4(o[b][0][2] * f1, o[b][1][2] * f1, o[b][0][3] * f1, o[b][1][3] * f1);
         }
-    }
-    __syncthreads();
-    for (int i = t; i < G * HD / 4; i += THREADS) {
-        const int r = i / (HD / 4), d = (i % (HD / 4)) * 4;
-        float L = 0.0f;
-        float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
-        float Mr = -INFINITY;
+        __syncthreads();
+        for (int i = t; i < G * PD / 4; i += THREADS) {
+            const int r = i / (PD / 4), dl = (i % (PD / 4)) * 4;
+            float L = 0.0f;
+            float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
+            float Mr = -INFINITY;
 #pragma unroll
-        for (int w = 0; w < NWARP; ++w) Mr = fmaxf(Mr, S.mw[w][r]);
+            for (int w = 0; w < NWARP; ++w) Mr = fmaxf(Mr, S.mw[w][r]);
 #pragma unroll
-        for (int w = 0; w < NWARP; ++w) {
-            const float mw = S.mw[w][r];
-            L += mw == -INFINITY ? 0.0f : S.lw[w][r] * ex2(mw - Mr);
-            const float4 v = *reinterpret_cast<const float4*>(mrg + ((size_t) w * G + r) * OSTRIDE + d);
-            acc.x += v.x; acc.y += v.y; acc.z += v.z; acc.w += v.w;
+            for (int w = 0; w < NWARP; ++w) {
+                const float mw = S.mw[w][r];
+                L += mw == -INFINITY ? 0.0f : S.lw[w][r] * ex2(mw - Mr);
+                const float4 v = *reinterpret_cast<const float4*>(mrg + ((size_t) w * G + r) * OSTRIDE + dl);
+                acc.x += v.x; acc.y += v.y; acc.z += v.z; acc.w += v.w;
+            }
+            const float inv = L > 0.0f ? 1.0f / L : 0.0f;
+            const float4 a = make_float4(acc.x * inv, acc.y * inv, acc.z * inv, acc.w * inv);
+            const int d = pass * PD + dl;
+            if constexpr (GATE) {
+                const float4 g = *reinterpret_cast<const float4*>(qf + (size_t) r * 2 * HD + d);
+                const auto gate = [](float x, float y) {
+                    return __half_as_ushort(__float2half_rn(x * (1.0f / (1.0f + expf(-y)))));
+                };
+                *reinterpret_cast<ushort4*>(o16 + (size_t) r * HD + d) =
+                    make_ushort4(gate(a.x, g.x), gate(a.y, g.y), gate(a.z, g.z), gate(a.w, g.w));
+            } else {
+                *reinterpret_cast<float4*>(attn + (size_t) r * HD + d) = a;
+            }
         }
-        const float inv = L > 0.0f ? 1.0f / L : 0.0f;
-        *reinterpret_cast<float4*>(attn + (size_t) r * HD + d) =
-            make_float4(acc.x * inv, acc.y * inv, acc.z * inv, acc.w * inv);
     }
 }
 
-template <bool F16>
+template <bool F16, bool GATE>
 bool launch_warp(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
-               const QsaShapes& s, float* attn, int64_t n_q, cudaStream_t st) {
+               const QsaShapes& s, float* attn, int64_t n_q, cudaStream_t st, const float* qf, uint16_t* o16) {
     static std::atomic<bool> attr[64];   // the shared-memory opt-in is per device (a layer split runs this on several)
     int dev = 0;
     cudaGetDevice(&dev);
     const int bytes = (int) sizeof(Smem3<F16>);
     if (dev < 0 || dev >= 64) return false;
     if (!attr[dev].load(std::memory_order_acquire)) {
-        if (cudaFuncSetAttribute(prompt_attn_warp_kernel<F16>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) !=
+        if (cudaFuncSetAttribute(prompt_attn_warp_kernel<F16, GATE>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) !=
             cudaSuccess) {
             cudaGetLastError();
             return false;
@@ -895,9 +902,10 @@ bool launch_warp(const float* q, const QsaAttnPools& pools, const int32_t* ids, 
     const float scale_log2 = 1.4426950408889634f / sqrtf((float) HD);
     for (int64_t q0 = 0; q0 < n_q; q0 += 65535) {
         const int64_t nb = n_q - q0 < 65535 ? n_q - q0 : 65535;
-        prompt_attn_warp_kernel<F16><<<dim3((unsigned) nb, (unsigned) s.n_head_kv), THREADS, bytes, st>>>(
+        prompt_attn_warp_kernel<F16, GATE><<<dim3((unsigned) nb, (unsigned) s.n_head_kv), THREADS, bytes, st>>>(
             q + q0 * s.n_head * HD, pools, ids + q0 * cap, steps + q0 * kStepCount, (int) s.n_head_kv,
-            (int) s.page_size, scale_log2, attn + q0 * s.n_head * HD, (int) cap);
+            (int) s.page_size, scale_log2, GATE ? nullptr : attn + q0 * s.n_head * HD, (int) cap,
+            GATE ? qf + q0 * s.n_head * 2 * HD : nullptr, GATE ? o16 + q0 * s.n_head * HD : nullptr);
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
@@ -962,10 +970,26 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
     }
     if (pools.k_q != nullptr) {
         if (!pools.v_q || !pools.k_scale || !pools.v_scale) return false;
-        return launch_warp<false>(q, pools, ids, steps, cap, s, attn, n_q, st);
+        return launch_warp<false, false>(q, pools, ids, steps, cap, s, attn, n_q, st, nullptr, nullptr);
     }
     if (!pools.k_pool || !pools.v_pool) return false;
-    return launch_warp<true>(q, pools, ids, steps, cap, s, attn, n_q, st);
+    return launch_warp<true, false>(q, pools, ids, steps, cap, s, attn, n_q, st, nullptr, nullptr);
+}
+
+bool qsa_prompt_attn_gated(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                           int64_t cap, const QsaShapes& s, const float* q_full, uint16_t* out16, int64_t n_q,
+                           void* stream) {
+    if (n_q <= 0) return true;
+    if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !ids || !steps || !pools.page_table)
+        return false;
+    if (pools.k_q80 || pools.k_q4 || pools.v_q4) return false;
+    cudaStream_t st = (cudaStream_t) stream;
+    if (pools.k_q != nullptr) {
+        if (!pools.v_q || !pools.k_scale || !pools.v_scale) return false;
+        return launch_warp<false, true>(q, pools, ids, steps, cap, s, nullptr, n_q, st, q_full, out16);
+    }
+    if (!pools.k_pool || !pools.v_pool) return false;
+    return launch_warp<true, true>(q, pools, ids, steps, cap, s, nullptr, n_q, st, q_full, out16);
 }
 
 }  // namespace Q4_NS

@@ -34,25 +34,11 @@ struct Plan {
     std::string error;     ///< set when refused
 };
 
-/// Positions the split's two cards can back together: a position costs the sparse layers of BOTH cards (one row each),
-/// so the ceiling is the smaller of the two cards' room in positions. `dormant[c]` is what every secondary slot's rings
-/// (and, on the head card, its drafter) already spend on that card. Free of CUDA so a CPU test can drive the rule.
-inline int64_t split_ceiling(int64_t backed, int64_t full, int n_cards, const double* spare,
-                             const double* cell_bytes, const double* dormant) {
-    int64_t room = 0;
-    for (int c = 0; c < n_cards; ++c) {
-        const double cells = std::max(1.0, cell_bytes[c]);
-        const int64_t n = backed + (int64_t) (std::max(0.0, spare[c] - dormant[c]) / cells);
-        room = c == 0 ? n : std::min(room, n);
-    }
-    return std::min(full, room);
-}
-
 /// The context from --max-context (`requested`), the model's native maximum and the free device memory once the dense weights
 /// are resident: below kMinContext or past the native maximum is refused. The caches are elastic (core/elastic_kv.hpp): a session
 /// backs its first kElasticKvBase positions at start, refused when they need more than half the free memory; the rest comes from
 /// the expert tier when a prompt needs it.
-inline Plan plan_context(int64_t requested, int64_t native, uint64_t free_bytes, int sparse_layers, bool fp8 = false, int sessions = 1) {
+inline Plan plan_context(int64_t requested, int64_t native, uint64_t free_bytes, int sparse_layers, bool fp8 = false) {
     Plan p;
     if (native <= 0) native = kLegacyContext;
     if (requested < kMinContext) {
@@ -63,8 +49,7 @@ inline Plan plan_context(int64_t requested, int64_t native, uint64_t free_bytes,
         p.error = "--max-context " + std::to_string(requested) + " is past the model's maximum context of " + std::to_string(native) + " tokens";
         return p;
     }
-    const int64_t kv_base = sessions > 1 ? core::kElasticKvBaseBatch : core::kElasticKvBase;
-    const int64_t base = std::min<int64_t>(requested, kv_base);
+    const int64_t base = std::min<int64_t>(requested, core::kElasticKvBase);
     const uint64_t need = context_bytes(base, sparse_layers, fp8);
     if (need > free_bytes / 2) {
         p.error = "--max-context " + std::to_string(requested) + ": the first " + std::to_string(base) + " positions need " +

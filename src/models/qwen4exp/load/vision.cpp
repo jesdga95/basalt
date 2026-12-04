@@ -1,4 +1,5 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "basalt/models/qwen4exp/vision_geometry.hpp"
 #include "context.hpp"
 
 namespace basalt::models::qwen4exp::generate {
@@ -151,7 +152,7 @@ int vision(Context& context) {
     // and one full-size encode run in a temporary region (the product library loads its kernels on first use), all
     // before the expert cache is sized: afterwards the encoder holds no VRAM until an ENC borrows cache slots
     basalt::vision::CudaEncoder vis_enc;
-    const int vis_max_tokens = basalt::vision::Geometry{}.max_tokens;
+    const int vis_max_tokens = vision_geometry().max_tokens;
     if (o.vision_in_engine && o.serve) {
         const auto t0 = Clock::now();
         std::string verr;
@@ -169,7 +170,7 @@ int vision(Context& context) {
             return 1;
         }
         const basalt::vision::Image gray{2048, 2048, std::vector<uint8_t>((size_t) 2048 * 2048 * 3, 128)};
-        const basalt::vision::Geometry geo;
+        const basalt::vision::Geometry geo = vision_geometry();
         const basalt::vision::Size sz = basalt::vision::fit_size(gray.w, gray.h, geo);
         std::vector<float> planar, patches, out;
         basalt::vision::normalize_planar(basalt::vision::to_canvas(gray, sz), planar);

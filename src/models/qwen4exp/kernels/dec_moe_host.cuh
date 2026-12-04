@@ -251,7 +251,7 @@ std::string dec_moe_peer_diag(const uint32_t* d) {
     return b;
 }
 
-bool dec_moe_formats_ok(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, int up_type) {
+bool dec_moe_formats_ok(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, int up_type, bool peer) {
     if (up_type >= 0 && up_type != gu_type) {
         bool mix = false;
         switch ((gu_type * 100 + up_type) * 100 + d_type) {
@@ -282,11 +282,14 @@ bool dec_moe_formats_ok(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, i
 #undef DM_PAIR_OK
         default: break;
     }
-    return pair && gu && d && n_ff == 640 && n_embd % 256 == 0 && !iq_old_kernels() && !native_grouped_v1();
+    // the peer's persistent kernel is built for 640-wide experts (its SwiGLU rows and down items); CUDA0's own share
+    // runs the grouped kernels, which take the widths native_expert_supported names
+    const bool width = peer ? n_ff == 640 : native_expert_supported(gu_type, d_type, n_embd, n_ff);
+    return pair && gu && d && width && n_embd % 256 == 0 && !iq_old_kernels() && !native_grouped_v1();
 }
 
 bool dec_moe_layer_ok(const cpu::NativeFmt& f, bool has_peer) {
-    if (dec_moe_formats_ok(f.gu_type, f.d_type, f.n_embd, f.n_ff, f.up_type)) return true;
+    if (dec_moe_formats_ok(f.gu_type, f.d_type, f.n_embd, f.n_ff, f.up_type, has_peer)) return true;
     // float-row layers: qfn_run's start check (exl3_expert_supported) has already required the grouped kernels to cover them
     return !has_peer && f.gu_act == cpu::kNativeActF32 && f.up_type == f.gu_type && f.n_embd % kDmThreads == 0;
 }

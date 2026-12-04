@@ -18,12 +18,12 @@ from serve.util.parallel import parallel_map
 
 
 CONFIG_VERSION = 2                          # the config file's "version"; a file without one is this format's first
-PARALLEL_MAX = 64                           # the most batch slots; each engine refuses a start above its own
+RUNNING_MAX = 64                            # the most slots; each engine refuses a start above its own
 CONFIG_PATHS = ("model", "tokenizer", "image-dir")       # relative to the config file
 # a model entry's own, and what it may also inherit from the top-level "engine"; other server options are the server's
 ENTRY_OPTIONS = frozenset({"model", "alias"})
 MODEL_OPTIONS = frozenset({
-    "gpu", "gpu-mode", "gpu-share", "vision", "parallel", "max-running", "kv-pool", "idle-sleep", "idle-unload", "min-free-vram-mib", "fit-max-tokens",
+    "gpu", "gpu-mode", "gpu-share", "vision", "max-running", "kv-pool", "idle-sleep", "idle-unload", "min-free-vram-mib", "fit-max-tokens",
     "grammar", "reasoning-effort", "reasoning-budget-tokens", "thinking-loop-tokens", "answer-room", "temperature", "top-p", "top-k", "min-p",
     "presence-penalty", "frequency-penalty", "repetition-penalty", "penalty-last-n", "seed", "video-max-tokens"})
 GRAMMAR_DEFAULT = True                      # the `grammar` option when neither the file nor the command line sets it
@@ -295,15 +295,9 @@ def parse_settings(ap: argparse.ArgumentParser, cli: list[str], server_argv=(), 
     for act in ap._actions:                                # a repeatable command-line option replaces the file's
         if isinstance(act, argparse._AppendAction) and getattr(a_cli, act.dest) != act.default:
             setattr(a, act.dest, getattr(a_cli, act.dest))
-    # the engine takes each as its flag and refuses the one the model has no use for: a model whose slots come from its KV
-    # pool takes max-running and refuses parallel, any other takes parallel
+    # the engine takes it as its flag (a model of one slot has none and refuses it)
     if a.max_running:
         (cli_words if a_cli.max_running else file_words).extend(["--max-running", str(a.max_running)])
-    if a.parallel and a.parallel > 1:
-        for flag in ("--batch", "--slots"):
-            if flag in file_words or flag in cli_words:
-                raise ValueError(f"parallel and engine {flag} both set: use parallel")
-        (cli_words if a_cli.parallel else file_words).extend(["--batch", str(a.parallel)])
     if not a.kv_pool:   # every slot's KV its own, fixed at start at the whole --max-context
         (cli_words if a_cli.kv_pool is False else file_words).extend(["--kv-pool", "off"])
     return a, file_argv + cli, file_words, cli_words
@@ -361,9 +355,9 @@ def start_items(file_words: list[str], cli_words: list[str], grammar: tuple[bool
     return items
 
 
-def slots_text(parallel: int, per_slot: int, pool: bool) -> str:
+def slots_text(slots: int, per_slot: int, pool: bool) -> str:
     """The startup slot line: the slots and the context each one can reach (the KV pool) or holds (--no-kv-pool)."""
-    return f"slots {parallel} \u00d7 {'up to ' if pool else ''}{per_slot} ctx"
+    return f"slots {slots} \u00d7 {'up to ' if pool else ''}{per_slot} ctx"
 
 
 def with_spec(items: list[str], spec) -> list[str]:
@@ -547,14 +541,14 @@ def image_url_host(text: str) -> str:
     return text.strip()
 
 
-def parallel_count(text: str) -> int:
-    """argparse type: a whole number of request slots, 1..PARALLEL_MAX."""
+def running_count(text: str) -> int:
+    """argparse type: a whole number of request slots, 1..RUNNING_MAX."""
     try:
         n = int(text)
     except ValueError:
-        raise argparse.ArgumentTypeError(f"expected a whole number 1..{PARALLEL_MAX}, not {text!r}") from None
-    if not 1 <= n <= PARALLEL_MAX:
-        raise argparse.ArgumentTypeError(f"expected 1..{PARALLEL_MAX}, not {n}")
+        raise argparse.ArgumentTypeError(f"expected a whole number 1..{RUNNING_MAX}, not {text!r}") from None
+    if not 1 <= n <= RUNNING_MAX:
+        raise argparse.ArgumentTypeError(f"expected 1..{RUNNING_MAX}, not {n}")
     return n
 
 
@@ -594,13 +588,13 @@ def cost_rate(text: str) -> float:
 
 
 def video_tokens(text: str) -> int:
-    """argparse type: a video's token budget, a whole number from 64 to 65536."""
+    """argparse type: a video's token budget, a whole number from 64 to 262144."""
     try:
         n = int(text)
     except ValueError:
-        raise argparse.ArgumentTypeError(f"expected a whole number from 64 to 65536, not {text!r}") from None
-    if not 64 <= n <= 65536:
-        raise argparse.ArgumentTypeError(f"expected a whole number from 64 to 65536, not {n}")
+        raise argparse.ArgumentTypeError(f"expected a whole number from 64 to 262144, not {text!r}") from None
+    if not 64 <= n <= 262144:
+        raise argparse.ArgumentTypeError(f"expected a whole number from 64 to 262144, not {n}")
     return n
 
 
@@ -612,17 +606,11 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--model", help="the .basalt model file: the engine, tokenizer, sampling and vision come from it")
     ap.add_argument("--engine-bin", help=argparse.SUPPRESS)      # set by `basalt serve`
     ap.add_argument("--alias", help="the model name the API reports (default: the name stored in the model file)")
-    ap.add_argument("--parallel", type=parallel_count, metavar="N",
-                    help=f"for a model that runs a fixed number of slots: requests served at once, 1..{PARALLEL_MAX} "
-                         "(default 1: one at a time); more requests wait their turn, and each slot holds the whole "
-                         "--max-context's cache. A model whose slots come from its KV pool refuses it: --max-running "
-                         "caps those")
-    ap.add_argument("--max-running", type=parallel_count, metavar="N",
-                    help="for a model whose slots come from its KV pool: the most requests that run at once, "
-                         f"1..{PARALLEL_MAX} (default: the model's most); the rest queue and are admitted as the pool has "
+    ap.add_argument("--max-running", type=running_count, metavar="N",
+                    help="the most requests that run at once, "
+                         f"1..{RUNNING_MAX} (default: the model's most); the rest queue and are admitted as the pool has "
                          "room, beside one conversation of the whole --max-context that the pool always holds. With "
-                         "--no-kv-pool: the slots, each with the whole context's cache. A model with fixed slots refuses "
-                         "it: --parallel sets those")
+                         "--no-kv-pool: the slots, each with the whole context's cache. A model of one slot refuses it")
     ap.add_argument("--kv-pool", action=argparse.BooleanOptionalAction, default=True,
                     help="back every slot's KV cells from one pool as its conversation grows (on by default, for a model "
                          "that has one); --no-kv-pool gives each slot its own KV for the whole --max-context, fixed at "
@@ -740,8 +728,9 @@ def build_parser() -> argparse.ArgumentParser:
                     help="for models that think in blocks: when tools are offered and the model opens a second thinking "
                          "block before saying anything or calling a tool, close it and force a call, as tool_choice "
                          "required would (default: the model decides)")
-    ap.add_argument("--video-max-tokens", type=video_tokens, default=VIDEO_MAX_TOKENS, metavar="N",
-                    help=f"the most image tokens one video may take over all its frames (default {VIDEO_MAX_TOKENS}): "
+    ap.add_argument("--video-max-tokens", type=video_tokens, default=None, metavar="N",
+                    help=f"the most image tokens one video may take over all its frames (default: the model's own "
+                         f"budget, else {VIDEO_MAX_TOKENS}): "
                          "frames are sampled at 2 a second (4 to 768; a request's video part may ask fps and "
                          "max_frames) and scaled down together to fit")
     ap.add_argument("--answer-room", type=answer_room, default="auto", metavar="auto|N",

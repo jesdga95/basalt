@@ -559,6 +559,11 @@ if(BUILD_TESTING)
   target_link_libraries(glm5next_forward_test PRIVATE model_glm5next model_file ${_gpu_runtime_target})
   target_compile_definitions(glm5next_forward_test PRIVATE GLM_SRC_DIR="${CMAKE_SOURCE_DIR}")
   basalt_gpu_test(NAME glm5next_forward COMMAND glm5next_forward_test)
+  # prompt MoE zero-copy, gather_q8, and fused clamped SwiGLU-MMQ parity at real geometry (needs a device)
+  add_executable(glm5next_prompt_moe_parity tests/models/glm5next/prompt_moe_parity.cpp)
+  target_include_directories(glm5next_prompt_moe_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
+  target_link_libraries(glm5next_prompt_moe_parity PRIVATE model_glm5next ${_gpu_runtime_target} warnings)
+  basalt_gpu_test(NAME glm5next_prompt_moe_parity COMMAND glm5next_prompt_moe_parity)
   # the prefill plan's arithmetic (no GPU)
   add_executable(glm5next_prefill_plan_test src/models/glm5next/prefill_plan_test.cpp)
   target_include_directories(glm5next_prefill_plan_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -841,7 +846,7 @@ if(BASALT_MODEL_QWEN4EXP)
 if(BUILD_TESTING)
   add_executable(qsa_prompt_attn_parity tests/models/qwen4exp/kernels/qsa_prompt_attn_parity.cpp)
   target_include_directories(qsa_prompt_attn_parity PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
-  target_link_libraries(qsa_prompt_attn_parity PRIVATE model_qwen4exp_kernels CUDA::cudart)
+  target_link_libraries(qsa_prompt_attn_parity PRIVATE model_qwen4exp_kernels model_qwen4exp_prefill CUDA::cudart)
   basalt_gpu_test(NAME qsa_prompt_attn_parity COMMAND qsa_prompt_attn_parity 32768 2048 1)
   set_tests_properties(qsa_prompt_attn_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 endif()
@@ -1149,6 +1154,11 @@ if(BUILD_TESTING)
   add_executable(vision_resize_test tests/vision/preprocess_test.cpp)
   target_link_libraries(vision_resize_test PRIVATE vision_core warnings)
   basalt_cpu_test(NAME vision_resize_test COMMAND vision_resize_test)
+  # the CPU vision encoder GEMM (bf16 and fp32 weights): bit-exact 8-lane reference, edge shapes, and invariants
+  add_executable(vision_gemm_cpu_test tests/vision/gemm_cpu_test.cpp)
+  target_include_directories(vision_gemm_cpu_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/vision)
+  target_link_libraries(vision_gemm_cpu_test PRIVATE vision_core warnings)
+  basalt_cpu_test(NAME vision_gemm_cpu_test COMMAND vision_gemm_cpu_test)
   if(BASALT_MODEL_HY4FLASH)
     basalt_gpu_test(NAME hy4_encoder_parity COMMAND hy4_encoder_parity)
   endif()
@@ -1203,7 +1213,7 @@ target_compile_definitions(basalt-probe PRIVATE
   BASALT_BENCH_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/data/bench")
 
 if(BUILD_TESTING)
-find_package(Python3 COMPONENTS Interpreter QUIET)
+find_package(Python3 3.12 COMPONENTS Interpreter QUIET)
 
 # closing the engine's stdin mid-request stops it (runs the real engine on a model pack:
 # -DBASALT_STDIN_STOP_MODEL=<pack>, with python3)
@@ -1494,6 +1504,12 @@ target_include_directories(route_prior_parity PRIVATE ${_gpu_include_directories
 target_link_libraries(route_prior_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME route_prior_parity COMMAND route_prior_parity)
 set_tests_properties(route_prior_parity PROPERTIES SKIP_RETURN_CODE 77)
+# the router that plans its rows itself against the router and resident_plan, bitwise (GPU, synthetic, no model)
+add_executable(route_plan_parity tests/models/qwen4exp/kernels/route_plan_parity.cpp)
+target_include_directories(route_plan_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(route_plan_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME route_plan_parity COMMAND route_plan_parity)
+set_tests_properties(route_plan_parity PROPERTIES SKIP_RETURN_CODE 77)
 # the overlapped windows kernels: the list copy of a stage snapshot against a CPU copy, and the flag raised behind a
 # stream writes (GPU, synthetic, no model; --bench)
 add_executable(pair_snapshot_parity tests/models/qwen4exp/kernels/pair_snapshot_parity.cpp)
@@ -1673,6 +1689,16 @@ if(BUILD_TESTING)
   basalt_gpu_test(NAME doorbell_abort_test COMMAND doorbell_abort_test)
   set_tests_properties(doorbell_abort_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
 endif()
+
+# The red-control of the compute-sanitizer tail check: it plants a one-byte over-read past a 17-byte allocation, so a
+# sanitizer run that cannot see the over-read is caught before a green parity run is believed.  The plain run reads
+# inside the allocation and must stay clean.  tools/run_sanitizer.sh runs both under `--padding 65536`.
+add_executable(red_control tests/kernels/red_control.cu)
+target_include_directories(red_control PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/tests/kernels)
+# `warnings` carries the project's warning policy, which under -DWERROR=ON turns a CUDA warning into an error.
+target_link_libraries(red_control PRIVATE warnings ${_gpu_runtime_target})
+basalt_gpu_test(NAME red_control COMMAND red_control)
+set_tests_properties(red_control PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
 
 add_executable(bf16_gemv_parity tests/kernels/bf16_gemv_parity.cpp)
 target_include_directories(bf16_gemv_parity PRIVATE ${_gpu_include_directories})
@@ -2487,6 +2513,7 @@ if(BUILD_TESTING)
   target_include_directories(dec_moe_parity PRIVATE ${_gpu_include_directories})
   target_link_libraries(dec_moe_parity PRIVATE model_qwen4exp_kernels artifact ggml_quants ${_gpu_runtime_target})
   basalt_gpu_test(NAME dec_moe_parity_nvfp4 COMMAND dec_moe_parity --nvfp4)   # synthetic experts: no GGUF needed
+  basalt_gpu_test(NAME dec_moe_parity_a3b COMMAND dec_moe_parity --a3b)   # the same at Qwen4-35B-A3B's widths, CUDA0's tail
   basalt_gpu_test(NAME dec_moe_parity_kq COMMAND dec_moe_parity --kq)   # synthetic K-quant and i-quant experts at the real geometry
   endif()
   # native expert pairs on synthetic ggml-quantized weights at 2560/640: GPU and CPU experts against the float

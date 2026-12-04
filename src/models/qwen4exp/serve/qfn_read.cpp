@@ -193,7 +193,7 @@ bool QfnRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head) 
             }
             if (p.own != nullptr) {   // the region holds this chunk: the layout sits on it
                 // the adaptive tier's copies in flight land before the read starts, as on the loan path
-                if (rt_.ba_job) { rt_.ba_thr.join(); rt_.ba_job = false; }
+                rt_.ba_join();
                 if (!rt_.xq_drain()) { e = "an adaptive refill failed"; return false; }
                 // an earlier part of this prompt was read alone with a loan out: it goes back, table and all
                 if (!p.lent.empty()) {
@@ -247,7 +247,7 @@ bool QfnRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head) 
         }
         const basalt::core::OnDevice on(p.dev);
         if (beside_ && &p == &rt_.pf_parts[0] && p.lent.empty()) {
-            if (rt_.ba_job) { rt_.ba_thr.join(); rt_.ba_job = false; }   // no adaptive copy lands in a slot it moves
+            rt_.ba_join();   // no adaptive copy lands in a slot it moves
             if (!rt_.xq_drain()) { e = "an adaptive refill failed"; return false; }
             if (!rt_.move_routed_below(first, "prompt loan", e, &again)) return false;
             any = true;
@@ -282,6 +282,10 @@ bool QfnRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>& p
         // batched through the prompt path when it can (one GPU: a layer split's drafter is on the last stage)
         const bool batched = rt_.mtp_on && !rt_.multi_gpu && rt_.sp.draft_kv(rt_.mtp, R_rows, nxt.data(), T, p0, ce);
         if (!ce.empty() || (rt_.mtp_on && !batched && !rt_.mtp.prefill(R_rows, nxt.data(), T, p0, ce))) return false;
+        if (rt_.df_on) {   // the block drafter's context: the chunk's last rows, the ones its window can still reach
+            const int64_t nt = rt_.sp.dflash2_tap_rows(T);
+            if (!rt_.dflash2.commit(1, rt_.df_read_sess, 0, (int) nt, p0 + T - nt, nullptr, ce)) return false;
+        }
         if (progress_) progress_(p0 + T);
         basalt::core::progress_at("reading the prompt (batched), done up to token", p0 + T);
         basalt::core::progress_beat();

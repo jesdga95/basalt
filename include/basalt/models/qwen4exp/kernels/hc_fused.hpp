@@ -26,6 +26,7 @@ namespace basalt::kernels {
 
 struct HcFusedArgs {
     int T = 0;                          ///< tokens, 1..8; token t's rows at the fixed strides below
+    int n_embd = 2560;                  ///< the width: Flash-Next's, or 2048 (hc_lr 256, no router)
     const float* R = nullptr;           ///< [T][hc * n_embd]
     float* R_out = nullptr;             ///< == R for the in-place update
     bool apply = false;                 ///< fold the previous half's write

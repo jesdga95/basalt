@@ -31,6 +31,7 @@ import numpy as np
 
 import model_sections as S
 import qwen4moe_spec as Q
+import tiktoken_tokenizer as TT
 
 NVFP4 = S.NVFP4
 UNUSED, NORMAL, CONTROL, USER_DEFINED = 5, 1, 3, 4
@@ -269,7 +270,8 @@ class CheckpointExperts:
         self.blob = 2 * ff * S.nvfp4_row_bytes(h) + h * S.nvfp4_row_bytes(ff) + S.NVFP4_TAIL
         self.gu_type = self.d_type = NVFP4
         known = {f"{r}.{k}" for r in self.ROLES for k in ("weight", "weight_scale", "weight_scale_2", "input_scale",
-                                                          "weight_scale" + CSF_FIXED, "weight_scale" + CSF_EXC)}
+                                                          "weight_scale" + CSF_FIXED, "weight_scale" + CSF_EXC,
+                                                          "weight_scale_inv")}
         for k in ck.t:
             m = re.fullmatch(r"model\.language_model\.layers\.(\d+)\.mlp\.experts\.(\d+)\.(.+)", k)
             if m and (int(m.group(1)) >= self.n_layers or int(m.group(2)) >= self.n_expert or m.group(3) not in known):
@@ -277,6 +279,8 @@ class CheckpointExperts:
                                      f"{self.n_expert} experts)")
         self.entries, self.csf = [], False
         self.quantized = self._bf16_source(shapes)
+        self.source_form = None if not self.quantized else \
+            "fp8" if any(ex[r][0] == "fp8b" for ex in self.quantized[0] for r in self.ROLES) else "bf16"
         for l in range(self.n_layers):
             layer = []
             for e in range(self.n_expert):
@@ -574,9 +578,14 @@ class CheckpointDense:
             if sdt == "U8" and sshape == [rows, cols // 32]:
                 return {"kind": "mxfp8", "codes": (self.ck.t[name][0], self.ck.t[name][1]),
                         "scales": (p, off)}, "mxfp8 (E4M3 codes, one E8M0 scale per 32 values)"
-            if sdt == "F32" and sshape in ([], [1]):
+            if sdt in ("F32", "BF16") and sshape in ([], [1]):
                 return {"kind": "fp8", "codes": (self.ck.t[name][0], self.ck.t[name][1]),
-                        "scale": float(np.asarray(self.ck.values(scale)).reshape(-1)[0])}, "fp8 (E4M3 codes, one FP32 scale)"
+                        "scale": float(np.asarray(self.ck.values(scale)).reshape(-1)[0])}, \
+                    f"fp8 (E4M3 codes, one {sdt} scale)"
+            if sdt in ("F32", "BF16") and sshape in ([rows, 1], [rows]):      # llm-compressor's per-channel FP8
+                return {"kind": "fp8c", "codes": (self.ck.t[name][0], self.ck.t[name][1]),
+                        "scales": np.asarray(self.ck.values(scale), np.float32).reshape(rows, 1)}, \
+                    f"fp8 (E4M3 codes, one {sdt} scale per output channel)"
             raise S.ConvertError(f"{name} is F8_E4M3 with a {sdt} weight_scale of shape {sshape}")
         if dt == "U8" and len(shape) == 2:
             rows, cols = shape[0], shape[1] * 2
@@ -703,6 +712,9 @@ def _source_rows(src, ne0, ne1, rows: np.ndarray) -> np.ndarray:
     if kind == "fp8":
         codes = np.memmap(cp, np.uint8, "r", offset=co, shape=(ne1, ne0))[rows]
         return E4M3[codes] * np.float32(src["scale"])
+    if kind == "fp8c":
+        codes = np.memmap(cp, np.uint8, "r", offset=co, shape=(ne1, ne0))[rows]
+        return E4M3[codes] * src["scales"][rows]
     if kind == "fp8b":
         codes = np.memmap(cp, np.uint8, "r", offset=co, shape=(ne1, ne0))[rows]
         return fp8_block_dequant(codes, src["scales"], rows, ne0)
@@ -770,9 +782,13 @@ def tokenizer_kv(ck: Checkpoint, pre_name: str = "qwen35", split: str = QWEN35_H
     `pre_name` is the pre-tokenizer the engine runs, `split` the one regex the checkpoint's tokenizer.json must carry
     for it; `n_vocab` the ids kept (default the config's vocab_size)."""
     d = ck.dir
-    # Qwen4 checkpoints may keep the Hugging Face tokenizer.json in tokenizer-compat/ (the root one is tiktoken's)
-    td = d if (d / "tokenizer.json").is_file() or not (d / "tokenizer-compat" / "tokenizer.json").is_file() else d / "tokenizer-compat"
-    tj = json.loads((td / "tokenizer.json").read_text(encoding="utf-8"))
+    n_vocab = int(ck.text["vocab_size"]) if n_vocab is None else int(n_vocab)
+    if (d / "tokenizer.json").is_file() or not (d / "tiktoken.model").is_file():
+        # Qwen4 checkpoints may keep the Hugging Face tokenizer.json in tokenizer-compat/
+        td = d if (d / "tokenizer.json").is_file() or not (d / "tokenizer-compat" / "tokenizer.json").is_file() else d / "tokenizer-compat"
+        tj = json.loads((td / "tokenizer.json").read_text(encoding="utf-8"))
+    else:   # tiktoken-encoded (Qwen4's root): the vocabulary, merges and special tokens come from tiktoken.model and the config
+        td, tj = d, TT.tokenizer_json(d, n_vocab)
     tcfg_path = td / "tokenizer_config.json" if (td / "tokenizer_config.json").is_file() else d / "tokenizer_config.json"
     tcfg = json.loads(tcfg_path.read_text(encoding="utf-8"))
     model = tj.get("model", {})
@@ -785,7 +801,6 @@ def tokenizer_kv(ck: Checkpoint, pre_name: str = "qwen35", split: str = QWEN35_H
     splits = [p.get("pattern", {}).get("Regex") for p in pre.get("pretokenizers", []) if p.get("type") == "Split"]
     if splits != [split]:
         raise S.ConvertError(f"tokenizer.json: the pre-tokenizer is not the {pre_name} split")
-    n_vocab = int(ck.text["vocab_size"]) if n_vocab is None else int(n_vocab)
     rev = {int(i): t for t, i in model["vocab"].items()}
     added = {int(a["id"]): a for a in tj.get("added_tokens", [])}
     for i, a in added.items():
@@ -828,6 +843,9 @@ def tokenizer_kv(ck: Checkpoint, pre_name: str = "qwen35", split: str = QWEN35_H
     template = tpl.read_text(encoding="utf-8") if tpl.is_file() else tcfg.get("chat_template")
     if template:
         kv["tokenizer.chat_template"] = template
+    # Qwen4 writes its chat with its own Python encoder (the Jinja template is for compatibility only); serve renders it
+    if (d / "encoding_qwen4.py").is_file():
+        kv["tokenizer.chat_protocol"] = "qwen4"
     return kv
 
 

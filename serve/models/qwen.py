@@ -15,6 +15,7 @@ class Qwen(Dialect):
     effort_turn = "<|im_start|>system\n{}<|im_end|>\n"
     video_pad = "<|video_pad|>"
     video_marker = "<|vision_start|><|video_pad|><|vision_end|>"
+    grammar_bans_thinking = True        # a prompt with thinking off already holds its <think></think>
     # chat_template.jinja: tools and several calls per turn, the efforts xhigh/medium/low, a leading system turn,
     # and `preserve_thinking`
     caps = {"supports_tool_calls": True, "supports_parallel_tool_calls": True, "supports_reasoning_effort": True,
@@ -36,27 +37,3 @@ class Qwen(Dialect):
 
     def forced_opening(self, name):
         return frontend.CALL_START + (f"\n<function={name}>\n" if name else "\n<function=")
-
-
-class Qwen4(Qwen):
-    """Qwen4 (the `Qwen4-35B-A3B` template): the same tool calls, with thinking written compactly (`<think>` reasoning `</think>`
-    answer, nothing between), the effort in the system turn (xhigh, high, low or off), and the tool results in their own role."""
-    name = "qwen4"
-    reasoning_close = "</think>"
-    reasoning_wrap_up = "\n\nI have thought about this long enough; time to give my answer.</think>"
-    effort_turn = ""
-
-    def effort_level(self, level):
-        """The frontend's level as the template takes it: it knows xhigh, high and low, so medium is high, its default."""
-        if isinstance(level, int):
-            raise ValueError(f"unknown reasoning effort {level!r}: use none, low, medium, high or max")
-        return {"max": "xhigh", "xhigh": "xhigh", "high": "high", "medium": "high", "low": "low"}.get(level, level)
-
-
-def is_qwen4_template(source: str) -> bool:
-    """A template that writes thinking off as `<think></think>` (Qwen3.5's writes it with newlines): Qwen4's."""
-    try:
-        prompt = frontend.ChatTemplate(source).render([{"role": "user", "content": "x"}], enable_thinking=False)
-    except Exception:       # a template that cannot render this is not Qwen4's
-        return False
-    return prompt.endswith("<think></think>")
