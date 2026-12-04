@@ -586,9 +586,10 @@ def main() -> int:
         print(tagged("images", f"from other machines{' and this one' if image_sources.remote_only else ''}: "
                                f"url-hosts={','.join(a.image_url_host) or '-'} "
                                f"dirs={','.join(image_sources.dirs) or '-'}"), flush=True)
-    registry = Registry([(m[0].alias or (Path(m[0].model).name if m[0].model else "basalt"),
-                          Path(m[0].model).name if m[0].model else "basalt",
-                          int(flag_value(m[1], "--max-context") or 0)) for m in settings])
+    registry = Registry([(m.alias or (Path(m.model).name if m.model else "basalt"),
+                          Path(m.model).name if m.model else "basalt",
+                          int(flag_value(cli_engine, "--max-context") or flag_value(file_engine, "--max-context") or 0))
+                         for m, _, file_engine, cli_engine in settings])
     router = Router([], shared=shared, registry=registry)
     httpd = serve(router, host=a.host, port=a.port)
     here = url_host(a.host)
