@@ -168,12 +168,14 @@ def make_handler(target: Service | Router):
         # request body's own field; the slot the engine runs a conversation in follows it.  The grok build CLI names
         # its conversations with x-grok-conv-id / x-grok-session-id on every request, to any base URL.  Deliberately
         # not here: x-client-request-id, which identifies one request and would give every turn a session of its own.
-        SESSION_HEADERS = ("x-llm-flow-id", "x-claude-code-session-id", "x-session-id", "x-session-affinity",
-                           "x-grok-conv-id", "x-grok-session-id")
+        SESSION_HEADERS = ("x-opencode-session-id", "x-llm-flow-id", "x-claude-code-session-id", "x-session-id",
+                           "x-session-affinity", "x-grok-conv-id", "x-grok-session-id")
 
         def _session_id(self, req) -> str | None:
             """The conversation this request belongs to, or None when it names no session (admission is prompt-only)."""
-            for h in self.SESSION_HEADERS:
+            extra = getattr(router.shared, "session_headers", ())
+            headers = (*extra, *(h for h in self.SESSION_HEADERS if h not in extra)) if extra else self.SESSION_HEADERS
+            for h in headers:
                 v = (self.headers.get(h) or "").strip()
                 if v:
                     return v
