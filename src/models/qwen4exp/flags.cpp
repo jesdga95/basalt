@@ -85,8 +85,8 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
     }
     else if (a == "--dflash2-weights") {
         o.dflash2_weights = args.next("--dflash2-weights");
-        if (o.dflash2_weights != "bf16" && o.dflash2_weights != "q8" && o.dflash2_weights != "nvfp4") {
-            basalt::log::error("basalt", "--dflash2-weights: bf16, q8 or nvfp4");
+        if (o.dflash2_weights != "bf16" && o.dflash2_weights != "nvfp4") {
+            basalt::log::error("basalt", "--dflash2-weights: bf16 or nvfp4");
             { code = 2; return true; }
         }
     }
