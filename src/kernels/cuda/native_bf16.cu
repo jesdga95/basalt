@@ -141,19 +141,6 @@ __global__ void bf16_f32_mmvf_multi_kernel(const float* __restrict__ x, int64_t 
                 if (k < n_tok && r0 + r < n_out) y[(size_t) k * ldy + r0 + r] = acc[r][k];
 }
 
-int mmvf_block_size(int64_t n_in) {
-    int best = 32;
-    int64_t best_iterations = (n_in + 63) / 64;
-    for (int candidate = 64; candidate <= 256; candidate += 32) {
-        const int64_t iterations = (n_in + 2 * candidate - 1) / (2 * candidate);
-        if (iterations < best_iterations) {
-            best_iterations = iterations;
-            best = candidate;
-        }
-    }
-    return best;
-}
-
 }  // namespace
 
 void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,

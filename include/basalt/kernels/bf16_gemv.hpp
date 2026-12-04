@@ -35,6 +35,20 @@ void bf16_gemv(const uint16_t* x, const uint16_t* w, float* y, int64_t n_in, int
 void bf16_gemv_split(const uint16_t* x, const uint16_t* w, float* y, int64_t n_in, int64_t n_out,
                      int threads_per_row, void* stream);
 
+/// The MMVF's threads per block for an n_in-long row: the fewest pair iterations, the smallest block among ties.
+inline int mmvf_block_size(int64_t n_in) {
+    int best = 32;
+    int64_t best_iterations = (n_in + 63) / 64;
+    for (int candidate = 64; candidate <= 256; candidate += 32) {
+        const int64_t iterations = (n_in + 2 * candidate - 1) / (2 * candidate);
+        if (iterations < best_iterations) {
+            best_iterations = iterations;
+            best = candidate;
+        }
+    }
+    return best;
+}
+
 /// Single-token, contiguous 2D BF16-weight/F32-activation MMVF from the pinned llama.cpp CUDA path.
 /// Preserves pair accumulation, adaptive block size and warp-XOR reduction order. This is a separate
 /// opt-in entry point; the BF16-activation kernels above keep their behavior.

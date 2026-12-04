@@ -121,6 +121,15 @@ void native_q6_k_mmvq(const void* weights, const void* x_q8_1, float* y,
 void native_q6_k_mmvq_rows(const void* weights, const int32_t* rows, const void* x_q8_1, float* y, int n_in, int n_out,
                            void* stream);
 
+/// The shared expert of one token on Q6_K gate/up/down in three launches: out = (down . q8_1(silu(gate . q8_1(x)) *
+/// (up . q8_1(x)))) * sigmoid(w_gate_inp . x), every value the bits of native_quantize_q8_1, native_mmvq,
+/// native_swiglu_quantize_q8_1, native_mmvq, bf16_gemv_fp32_mmvf and the sigmoid scale run one after the other.
+/// x_q8_1: x's q8_1 rows; gate, up: n_ff floats each; g: one float. native_shexp_q6k_ok says whether the types and widths qualify.
+bool native_shexp_q6k_ok(int gate_type, int up_type, int down_type, int n_embd, int n_ff);
+void native_shexp_q6k(const float* x, void* x_q8_1, const void* w_gate, const void* w_up, const void* w_down,
+                      const uint16_t* w_gate_inp, float* gate, float* up, float* g, float* out, int n_embd, int n_ff,
+                      void* stream);
+
 void native_q4_0_mmvq(const void* weights, const void* x_q8_1, float* y,
                        int n_in, int n_out, int ncols, void* stream);
 

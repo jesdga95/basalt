@@ -106,6 +106,11 @@ void shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& n
     if (n_tok < 1 || n_tok > 64 || !nw.q8_1 || !nw.gate_data || !nw.up_data || !nw.down_data || !stream)
         throw std::invalid_argument("shared_expert_multi: needs 1..64 tokens, native weights, scratch and a stream");
     cudaStream_t cs = (cudaStream_t) stream;
+    if (n_tok == 1 && native_shexp_q6k_ok(nw.gate_type, nw.up_type, nw.down_type, (int) n_embd, (int) n_ff)) {
+        native_shexp_q6k(x, nw.q8_1, nw.gate_data, nw.up_data, nw.down_data, gate_inp_bf16, gate, up, g, out, (int) n_embd,
+                         (int) n_ff, stream);
+        return;
+    }
     native_quantize_q8_1(x, nw.q8_1, (int) n_embd, n_tok, stream);
     const void* x_q8_1 = nw.q8_1;
     native_mmvq(nw.gate_type, nw.gate_data, x_q8_1, gate, (int) n_embd, (int) n_ff, n_tok, stream);
