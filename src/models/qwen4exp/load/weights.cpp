@@ -9,6 +9,22 @@
 
 namespace basalt::models::qwen4exp::generate {
 
+namespace {
+// The VRAM slab of the pack's int8 projections (meta.dense_i8) the model reads: those of its own tensors (the dense
+// index's rows; the draft layer's are bound with it), codes and scales each 256-byte aligned.
+uint64_t dense_i8_bytes(const basalt::core::Json* di, const std::set<std::string>& index_names) {
+    const basalt::core::Json* tensors = di ? di->get("tensors") : nullptr;
+    if (tensors == nullptr || !tensors->is_object()) return 0;
+    uint64_t bytes = 0;
+    for (const auto& [name, e] : tensors->members) {
+        if (!index_names.count(name) || e.get("in") == nullptr || e.get("out") == nullptr) continue;
+        const uint64_t in = e.get("in")->u64(), out = e.get("out")->u64();
+        bytes += (in * out + 255) / 256 * 256 + (out * 4 + 255) / 256 * 256;
+    }
+    return bytes;
+}
+}  // namespace
+
 int weights(Context& context) {
     auto& o = *context.o;
     auto& srcs = *context.srcs;
@@ -62,6 +78,7 @@ int weights(Context& context) {
         // a layer split loads each stage's layers (the dense bytes partition) and the drafter's own copy of the head
         const bool draft_head = multi_gpu && !o.mtp.empty() && o.spec >= 2;
         cuda0_fixed_bytes = pool_bytes + dense_bytes + head_bytes + (draft_head ? head_bytes : 0) + mtp_bytes + df_bytes +
+                            dense_i8_bytes(context.model_file->meta().get("dense_i8"), index_names) +
                             basalt::core::Verifier::hc8_plan_bytes(
                                 [&](const std::string& n) { return index_names.count(n) > 0; }, g);
         model_bytes = cuda0_fixed_bytes + expert_total_bytes;
@@ -144,18 +161,21 @@ int weights(Context& context) {
             basalt::log::error("basalt generate", "dense_i8: the index names no section or tensors");
             return 1;
         }
-        uint64_t bytes = 0;
         for (const auto& [name, e] : tensors->members) {
+            if (!index_names.count(name)) continue;   // the draft layer's, bound with it
             const basalt::core::WeightRef* ref = wt.find(name);
-            if (ref == nullptr) continue;   // the draft layer's, bound with it
             const int64_t in = e.get("in")->i64(), out = e.get("out")->i64();
+            if (ref == nullptr) {
+                basalt::log::error("basalt generate", "dense_i8: %s is in the dense index but not loaded", name.c_str());
+                return 1;
+            }
             if (ref->ne0 != in || ref->ne1 != out || in % 128 != 0 || out % 128 != 0 || e.get("scales_offset") == nullptr) {
                 basalt::log::error("basalt generate", "dense_i8: %s is %lld x %lld in the index, %lld x %lld in the model",
                                    name.c_str(), (long long) out, (long long) in, (long long) ref->ne1, (long long) ref->ne0);
                 return 1;
             }
-            bytes += ((uint64_t) (in * out) + 255) / 256 * 256 + ((uint64_t) out * 4 + 255) / 256 * 256;
         }
+        const uint64_t bytes = dense_i8_bytes(di, index_names);
         if (bytes > 0 && cudaMalloc(&dense_i8, bytes) != cudaSuccess) {
             basalt::log::error("basalt generate", "dense_i8: no room for %.0f MiB of int8 projections", (double) bytes / 1048576.0);
             return 1;
@@ -171,7 +191,7 @@ int weights(Context& context) {
         cudaGetDevice(&dev);
         uint64_t at = 0;
         for (const auto& [name, e] : tensors->members) {
-            if (wt.find(name) == nullptr) continue;
+            if (!index_names.count(name)) continue;
             const uint64_t in = e.get("in")->u64(), out = e.get("out")->u64();
             uint8_t* codes = (uint8_t*) dense_i8 + at;
             at += (in * out + 255) / 256 * 256;
