@@ -171,7 +171,10 @@ bool Dflash2Drafter::load(const FileRange& section, const Json& meta, const Mode
         const Json* t = tens->get(name);
         const Json* o = t ? t->get("offset") : nullptr;
         const Json* b = t ? t->get("bytes") : nullptr;
-        if (o == nullptr || b == nullptr || b->u64() != (uint64_t) elems * 2 || o->u64() + b->u64() > section.bytes) {
+        // whole BF16 values inside the section: non-negative integers, an even offset, no wrap past the end
+        const auto whole = [](const Json* v) { return v != nullptr && v->type == Json::Type::Int && !v->neg; };
+        if (!whole(o) || !whole(b) || b->u64() != (uint64_t) elems * 2 || o->u64() % 2 != 0 ||
+            o->u64() > section.bytes || b->u64() > section.bytes - o->u64()) {
             err = "dflash2: tensor " + name + " is missing or has the wrong size";
             return false;
         }
