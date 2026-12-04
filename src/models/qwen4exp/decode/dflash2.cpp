@@ -204,6 +204,11 @@ bool Dflash2Drafter::load(const FileRange& section, const Json& meta, const Mode
             m.w = (const uint8_t*) bf(name, rows * K);
             return m;
         }
+        // the window gemm's chunks (K a multiple of 128, so of Q8_0's 32) and NVFP4's tiles (rows a multiple of 128)
+        if (K % 128 != 0 || (f == wg::Format::Nvfp4 && !kernels::nvfp4p::fits(rows, K))) {
+            err = "dflash2: " + name + " has a shape --dflash2-weights cannot round; use bf16";
+            return m;
+        }
         const uint64_t qb = q8_bytes(rows, K);
         if (q8d == nullptr) {   // sized for the largest projection
             uint64_t most = q8_bytes(N, N * NT);
@@ -218,7 +223,7 @@ bool Dflash2Drafter::load(const FileRange& section, const Json& meta, const Mode
         float* sc = f == wg::Format::Nvfp4 ? (float*) dev(16, ok) : nullptr;
         if (!ok) { err = "dflash2: the weights do not fit on the device"; return m; }
         q8h.resize(qb);
-        quantize_bf16_q8_0((const uint16_t*) (host.data() + off), (uint64_t) (rows * K), q8h.data());
+        quantize_bf16_q8_0((const uint16_t*) (host.data() + off), qb / 34 * 32, q8h.data());
         if (cudaMemcpy(q8d, q8h.data(), qb, cudaMemcpyHostToDevice) != cudaSuccess) {
             err = "dflash2: rounding " + name + " failed on the device";
             return m;
