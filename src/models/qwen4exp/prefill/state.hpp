@@ -4,6 +4,7 @@
 #include "staging.hpp"
 #include "peer.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
+#include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
@@ -47,6 +48,8 @@ struct Prefill::Impl {
     // mixed holds the FFN half's rows: the int8 hc path writes only their 16-bit images there (the FP4 experts quantize
     // mixed_h), and a reader of the FP32 rows widens mixed_h first (mixed32())
     bool mixed32_ok = true;
+    // the MoE half's combine, left to the next hc read (hc_read's cb) instead of written to bo; comb.Dm null: none
+    HcCombine comb;
     float* mixed32(int64_t T, void* stream);
     float* bo = nullptr;
     // GDN

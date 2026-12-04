@@ -112,11 +112,14 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
             if (!wnn || !wdn || !win || !hc_read_ok(wnn, win, ni, err)) return false;
             hc_read(m.Rb, m.bo, m.inj, (const float*) wnn->data, (const uint16_t*) win->data, EPS, m.grs,
                     wdn->i8 != nullptr ? nullptr : m.xn16, wdn->i8 != nullptr ? (int8_t*) m.gemm.i8_plane() : nullptr,
-                    i8::plane_scales(m.gemm.i8_plane(), T, D), T, m.cs);
+                    i8::plane_scales(m.gemm.i8_plane(), T, D), T, m.cs, m.comb.Dm != nullptr ? &m.comb : nullptr);
             normed = true;
         } else {
+            if (m.comb.Dm != nullptr)
+                moe_combine16(m.comb.Dm, m.comb.slot, m.comb.w, m.comb.shared, m.comb.sg, m.bo, T, m.comb.k, m.cs);
             gr_write(m.Rb, m.bo, m.inj, T, m.cs);
         }
+        m.comb = HcCombine{};
         if (half == 1 && basalt::kernels::cvec().covers(l)) {   // --control-vector-scaled, over the FP32 rows
             r_widen(m.Rb, T * D, m.cs);
             basalt::kernels::cvec_apply(m.R, l, T, D, nullptr, 0, nullptr, 0, false, m.cs);

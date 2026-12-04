@@ -412,15 +412,29 @@ __global__ void gr_silu_q_kernel(const float* __restrict__ lo, int8_t* __restric
 // writes it.  The structure is ninfer's combine_norm_encode (src/ops/gated_residual/mix/fp8/rtx5090/fused_prefill.cuh).
 constexpr int HR_V = N / 8, HR_P = (HR_V + 255) / 256;
 static_assert(N % 8 == 0 && HC * 8 == 32, "hc_read groups");
-template <bool WRITE>
+// COMB: bo is not stored but summed here, once per token into shared memory, from the routed experts' BF16 rows and
+// the shared expert's gated output, element for element as moe_combine16_kernel sums them (the same bits).
+template <bool WRITE, bool COMB = false>
 __global__ void __launch_bounds__(256 * HC) hc_read_kernel(uint16_t* __restrict__ R, const float* __restrict__ bo,
                                                            float* inj, const float* __restrict__ w,
                                                            const uint16_t* __restrict__ wi, float eps,
                                                            float* __restrict__ rs_out, uint16_t* __restrict__ xn16,
-                                                           int8_t* __restrict__ xq, float* __restrict__ xs) {
+                                                           int8_t* __restrict__ xq, float* __restrict__ xs,
+                                                           HcCombine cb) {
     __shared__ float sh_ss[32], sh_m[32], sh_d[HC][32];
+    __shared__ __align__(16) float sh_bo[COMB ? N : 1];
     const int64_t t = blockIdx.x;
     const int c = threadIdx.x >> 8, gt = threadIdx.x & 255, lane = threadIdx.x & 31, wg = threadIdx.x >> 5;
+    if (COMB) {
+        const float gsh = sigm(cb.sg[t]);
+        for (int d = threadIdx.x; d < N; d += 256 * HC) {
+            float s = 0.0f;
+            for (int k = 0; k < cb.k; ++k)
+                s = fmaf(cb.w[t * cb.k + k], __uint_as_float((uint32_t) cb.Dm[(int64_t) cb.slot[t * cb.k + k] * N + d] << 16), s);
+            sh_bo[d] = s + cb.shared[t * N + d] * gsh;
+        }
+        __syncthreads();
+    }
     const int64_t row = t * HC + c;
     uint16_t* r = R + row * N;
     float sc = 0.0f;
@@ -436,8 +450,9 @@ __global__ void __launch_bounds__(256 * HC) hc_read_kernel(uint16_t* __restrict_
 #pragma unroll
         for (int e = 0; e < 8; ++e) v[p][e] = bfv((uint16_t) (uw[e >> 1] >> ((e & 1) * 16)));
         if (WRITE) {
-            const float4 b0 = *reinterpret_cast<const float4*>(bo + t * N + i * 8);
-            const float4 b1 = *reinterpret_cast<const float4*>(bo + t * N + i * 8 + 4);
+            const float* bp = COMB ? sh_bo + i * 8 : bo + t * N + i * 8;
+            const float4 b0 = *reinterpret_cast<const float4*>(bp);
+            const float4 b1 = *reinterpret_cast<const float4*>(bp + 4);
             const float bb[8] = {b0.x, b0.y, b0.z, b0.w, b1.x, b1.y, b1.z, b1.w};
             uint32_t o[4] = {0u, 0u, 0u, 0u};
 #pragma unroll
@@ -959,12 +974,15 @@ void gr_up_mix_q(const float* lo, int8_t* lq, float* ls, const int8_t* wq, const
     check("gr_up_mix_q");
 }
 void hc_read(uint16_t* R, const float* bo, float* inj, const float* w_norm, const uint16_t* w_inj, float eps, float* rs,
-             uint16_t* xn16, int8_t* xq, float* xs, int64_t T, void* stream) {
+             uint16_t* xn16, int8_t* xq, float* xs, int64_t T, void* stream, const HcCombine* cb) {
     if (T <= 0) return;
-    if (bo != nullptr)
-        hc_read_kernel<true><<<(unsigned) T, 256 * HC, 0, (cudaStream_t) stream>>>(R, bo, inj, w_norm, w_inj, eps, rs, xn16, xq, xs);
+    const cudaStream_t s = (cudaStream_t) stream;
+    if (cb != nullptr)
+        hc_read_kernel<true, true><<<(unsigned) T, 256 * HC, 0, s>>>(R, nullptr, inj, w_norm, w_inj, eps, rs, xn16, xq, xs, *cb);
+    else if (bo != nullptr)
+        hc_read_kernel<true><<<(unsigned) T, 256 * HC, 0, s>>>(R, bo, inj, w_norm, w_inj, eps, rs, xn16, xq, xs, HcCombine{});
     else
-        hc_read_kernel<false><<<(unsigned) T, 256 * HC, 0, (cudaStream_t) stream>>>(R, bo, inj, w_norm, w_inj, eps, rs, xn16, xq, xs);
+        hc_read_kernel<false><<<(unsigned) T, 256 * HC, 0, s>>>(R, bo, inj, w_norm, w_inj, eps, rs, xn16, xq, xs, HcCombine{});
     check("hc_read");
 }
 void gr_silu(const float* lo, uint16_t* lo16, int64_t T, void* stream, uint16_t* lo16_lo) {

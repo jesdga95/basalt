@@ -41,8 +41,17 @@ void gr_up_mix_q(const float* lo, int8_t* lq, float* ls, const int8_t* wq, const
 /// previous half's write R += bo 2 sigmoid(inj / hc) (rounded to BF16, stored); then the row scales rs [T][HC], the
 /// normed rows z = R rs w_norm, this half's injection logits inj [T][HC] = w_inj (BF16 [HC][D]) . z, and z's BF16
 /// image xn16 [T][D] and int8 image (codes xq [T][D], scales xs [T]: prefill/i8_gemm.hpp's plane), either null for none.
+/// With cb (in place of bo), the write's bo is summed inside the kernel from the MoE half's outputs, the same bits
+/// moe_combine16 gives: bo[t, d] = sum over the k picks of w[t, k] Dm[slot[t, k], d] (BF16 rows), plus
+/// shared[t, d] sigmoid(sg[t]).
+struct HcCombine {
+    const uint16_t* Dm = nullptr;
+    const int32_t* slot = nullptr;
+    const float *w = nullptr, *shared = nullptr, *sg = nullptr;
+    int k = 0;
+};
 void hc_read(uint16_t* R, const float* bo, float* inj, const float* w_norm, const uint16_t* w_inj, float eps, float* rs,
-             uint16_t* xn16, int8_t* xq, float* xs, int64_t T, void* stream);
+             uint16_t* xn16, int8_t* xq, float* xs, int64_t T, void* stream, const HcCombine* cb = nullptr);
 /// The BF16 rows of n values in the first half of their FP32 allocation to FP32 in place (r_widen), and back (r_narrow).
 void r_widen(uint16_t* R, int64_t n, void* stream);
 void r_narrow(uint16_t* R, int64_t n, void* stream);
