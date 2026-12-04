@@ -1,8 +1,8 @@
 // include/basalt/kernels/gqa_attn.hpp - causal grouped-query attention over an fp16 KV cache, head width 256.
 //
 // The cache holds one layer's cells as [cell][n_kv][256] fp16, K and V apart; query heads h and h + 1 ... share KV
-// head h / (n_head / n_kv). Row t of a window or chunk sits at cell pos0 + t and sees cells 0 .. pos0 + t.  q is fp32
-// [T][n_head][256], already normed and rotated; out fp32 [T][n_head][256]; scale 1/16.
+// head h / (n_head / n_kv), up to kGqaMaxGroup of them. Row t of a window or chunk sits at cell pos0 + t and sees cells
+// 0 .. pos0 + t.  q is fp32 [T][n_head][256], already normed and rotated; out fp32 [T][n_head][256]; scale 1/16.
 //
 //   gqa_decode_attn   a decode window (T <= 8): cells split in chunks over the grid, fp32 dot products, the chunks'
 //                     partial softmax sums merged by a second kernel.  A row's output does not depend on T.
@@ -24,6 +24,8 @@
 namespace basalt::kernels {
 
 constexpr int kGqaMaxWindow = 128;
+/// The most query heads one KV head serves: the entry points refuse a larger group (the kernels' tiling does not depend on it).
+constexpr int kGqaMaxGroup = 16;
 
 /// An int8 K/V cache in place of the fp16 one: codes [cell][n_kv][256], fp16 scales [cell][n_kv][4] (one per 64 values,
 /// amax / 127, codes rounded to nearest).  `k` null: the fp16 cache.
