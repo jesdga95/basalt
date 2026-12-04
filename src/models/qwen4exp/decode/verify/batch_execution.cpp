@@ -34,6 +34,7 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
                            std::string& err) {
     using namespace basalt::kernels;
     if (!commit_flush(err)) return false;
+    if (early_) { err = "verify: commit_early committed a window the session never kept"; return false; }
     int R = 0;
     for (int s = 0; s < S; ++s) R += lens != nullptr ? lens[s] : 1;
     if (S < 1 || S > max_t_ || R < S || R > max_t_) {

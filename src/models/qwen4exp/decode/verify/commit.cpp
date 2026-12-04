@@ -1,6 +1,7 @@
 #include "common.hpp"
 #include "expert_plan.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/platform/compiler.hpp"
 #include "basalt/kernels/elementwise.hpp"
@@ -169,10 +170,26 @@ bool Verifier::commit_flush(std::string& err) {
     return commit(n_keep, err, 1);
 }
 
+bool Verifier::commit_early(std::string& err) {
+    static const bool on = basalt::core::exp_flag("commit_early", 0) != 0;
+    // the previous epoch's graph has read h_commit_ once its begin kernel ran (h_pend_)
+    if (!on || early_ || last_batch_ || last_t_ != 1 || next_ != nullptr || !g_commit_async || gs_split_ ||
+        commit_deferred_ != 0 || commit_exec_ == nullptr || !commit_begun())
+        return true;
+    if (!commit(1, err, 1)) return false;
+    early_ = true;
+    return true;
+}
+
 bool Verifier::commit(int n_keep, std::string& err, int parts) {
     if (!commit_flush(err)) return false;
     const OnDevice on_device(device_);
     if (n_keep < 1 || n_keep > last_t_) { err = "verify: commit count out of range"; return false; }
+    if (early_ && (parts & 1)) {   // the device side went out behind the window (commit_early)
+        early_ = false;
+        if (n_keep != 1) { err = "verify: a one-row window keeps its row"; return false; }
+        parts &= ~1;
+    }
     const Clock::time_point t0 = Clock::now();
     if (parts & 1) {
         if (gs_commit_pending_) {

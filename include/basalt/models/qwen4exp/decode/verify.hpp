@@ -277,6 +277,9 @@ public:
     /// launch hook, so the draft's kernels go first), or before anything that needs it (a window, wait_commit, a commit)
     bool commit_defer(int n_keep, std::string& err);
     bool commit_flush(std::string& err);
+    /// --exp commit_early: a one-row window's commit graph goes out right behind the window, before its results are
+    /// read (its only row is always kept); the window's commit call then advances only the host's side.
+    bool commit_early(std::string& err);
     /// the residency tables uploaded now (between windows) rather than at the next run()
     bool dm_presync(std::string& err) { return dm_ == nullptr || dm_sync(err); }
     /// Work queued on `s` after this call starts only once the window stream has run everything queued on it so far (the
@@ -668,6 +671,7 @@ private:
     cudaEvent_t commit_done_ = nullptr;   // recorded after an async commit (set_commit_async); see wait_commit
     bool commit_pending_ = false;
     int commit_deferred_ = 0;   ///< commit_defer's kept rows, its graph not launched yet
+    bool early_ = false;        ///< commit_early launched the last window's commit graph
     // The async commit's own stream, after an event on cs_.  The next window's first node (the finisher) takes what the
     // commit has not claimed and returns once it is complete; h_pend_ is the epoch whose begin kernel has run.
     cudaStream_t cm_ = nullptr;
