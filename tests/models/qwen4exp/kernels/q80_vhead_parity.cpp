@@ -73,6 +73,78 @@ std::vector<int> top_ids(const float* y, int rows, int n) {
     return id;
 }
 bool same_bits(float a, float b) { return std::memcmp(&a, &b, 4) == 0; }
+
+// The wide exact pass (q80p_mmvq past 8 columns) against native_mmvq one column at a time, bitwise: random Q8_0 rows of
+// n_in, the window's columns at several widths. Returns 1 on a difference.
+int wide_check(int n_in, int rows, cudaStream_t s) {
+    constexpr int kCols = 96;
+    const int nb = n_in / 32;
+    const size_t rb = (size_t) nb * kBlk;
+    std::mt19937 rng(7 + n_in);
+    std::uniform_int_distribution<int> code(-127, 127);
+    std::uniform_real_distribution<float> sc(0.001f, 0.02f), xv(-1.0f, 1.0f);
+    std::vector<uint8_t> hw((size_t) rows * rb);
+    for (int r = 0; r < rows; ++r)
+        for (int b = 0; b < nb; ++b) {
+            const __half d = __float2half(sc(rng));
+            std::memcpy(&hw[(size_t) r * rb + (size_t) b * kBlk], &d, 2);
+            for (int l = 0; l < 32; ++l) hw[(size_t) r * rb + (size_t) b * kBlk + 2 + l] = (uint8_t) (int8_t) code(rng);
+        }
+    std::vector<float> hx((size_t) kCols * n_in);
+    for (float& v : hx) v = xv(rng);
+    void *w8 = nullptr, *wp = nullptr, *xq = nullptr;
+    float *xf = nullptr, *y0 = nullptr, *y1 = nullptr;
+    const size_t xb = k::native_q8_1_bytes(n_in, kCols), xcol = (size_t) nb * 36;
+    ck(cudaMalloc(&w8, hw.size()), "wide w8");
+    ck(cudaMalloc(&wp, hw.size()), "wide wp");
+    ck(cudaMalloc(&xq, xb), "wide xq");
+    ck(cudaMalloc((void**) &xf, hx.size() * 4), "wide xf");
+    ck(cudaMalloc((void**) &y0, (size_t) kCols * rows * 4), "wide y0");
+    ck(cudaMalloc((void**) &y1, (size_t) kCols * rows * 4), "wide y1");
+    ck(cudaMemcpy(w8, hw.data(), hw.size(), cudaMemcpyHostToDevice), "wide w8 up");
+    ck(cudaMemcpy(wp, hw.data(), hw.size(), cudaMemcpyHostToDevice), "wide wp up");
+    ck(cudaMemcpy(xf, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice), "wide x up");
+    k::q80p_pack(wp, n_in, rows, s);
+    k::native_quantize_q8_1(xf, xq, n_in, kCols, s);
+    for (int c = 0; c < kCols; ++c)
+        k::native_mmvq(8, w8, (const uint8_t*) xq + (size_t) c * xcol, y0 + (size_t) c * rows, n_in, rows, 1, s);
+    std::vector<float> one((size_t) kCols * rows), got(one.size());
+    ck(cudaMemcpyAsync(one.data(), y0, one.size() * 4, cudaMemcpyDeviceToHost, s), "wide one");
+    int fail = 0;
+    for (const int nc : {9, 16, 17, 40, 96}) {
+        ck(cudaMemsetAsync(y1, 0xff, (size_t) kCols * rows * 4, s), "wide clear");
+        k::q80p_mmvq(wp, xq, y1, n_in, rows, nc, s);
+        ck(cudaMemcpyAsync(got.data(), y1, (size_t) nc * rows * 4, cudaMemcpyDeviceToHost, s), "wide got");
+        ck(cudaStreamSynchronize(s), "wide sync");
+        const bool ok = std::memcmp(got.data(), one.data(), (size_t) nc * rows * 4) == 0;
+        std::printf("q80p_mmvq n_in %d rows %d ncols %d (wide pass): %s\n", n_in, rows, nc,
+                    ok ? "bitwise one column each" : "DIFFERS");
+        if (!ok) fail = 1;
+    }
+    if (std::getenv("WIDE_TIME")) {   // the wide pass against 8-column launches, over a head too big for L2
+        cudaEvent_t e0, e1;
+        cudaEventCreate(&e0); cudaEventCreate(&e1);
+        for (const int nc : {16, 32, 64, 96}) {
+            float tw = 0, tt = 0;
+            for (int rep = 0; rep < 2; ++rep) {
+                cudaEventRecord(e0, s);
+                for (int i = 0; i < 20; ++i) k::q80p_mmvq(wp, xq, y1, n_in, rows, nc, s);
+                cudaEventRecord(e1, s); cudaEventSynchronize(e1);
+                cudaEventElapsedTime(&tw, e0, e1);
+                cudaEventRecord(e0, s);
+                for (int i = 0; i < 20; ++i)
+                    for (int c0 = 0; c0 < nc; c0 += 8)
+                        k::q80p_mmvq(wp, (const uint8_t*) xq + (size_t) c0 * xcol, y1 + (size_t) c0 * rows, n_in, rows, 8, s);
+                cudaEventRecord(e1, s); cudaEventSynchronize(e1);
+                cudaEventElapsedTime(&tt, e0, e1);
+            }
+            std::printf("wide time n_in %d rows %d ncols %d: wide %.1f us, 8-column launches %.1f us\n", n_in, rows, nc,
+                        tw * 50, tt * 50);
+        }
+    }
+    cudaFree(w8); cudaFree(wp); cudaFree(xq); cudaFree(xf); cudaFree(y0); cudaFree(y1);
+    return fail;
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -209,6 +281,9 @@ int main(int argc, char** argv) {
         }
         cudaFree(wq);
     }
+
+    if (wide_check(2048, 5000, s) || wide_check(2560, 4099, s)) fail = 1;
+    if (std::getenv("WIDE_TIME") && wide_check(2048, 200000, s)) fail = 1;
 
     // ---- 3. the two-stage head
     const int keeps[3] = {1, 20, 64};

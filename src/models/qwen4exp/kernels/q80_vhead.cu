@@ -293,6 +293,97 @@ __global__ void __launch_bounds__(WPB * WARP) q80p_rows_kernel(const uint8_t* __
     }
 }
 
+// The exact pass over a wide window (more columns than q80p_rows_kernel takes): every row against every column with
+// row_dot's arithmetic, the head read once.  A warp holds kWideRpw rows' codes (decoded once) and walks the window's
+// columns kWideCols at a time from shared memory; per (row, column) the chains, their order and the xor tree are
+// row_dot's, so a logit is the same bits as the 8-column tiles'.
+constexpr int kWideWarps = 16, kWideRpw = 4, kWideCols = 16;
+template <int NB>
+constexpr size_t kWideSmem = (size_t) kWideCols * NB * 4 * sizeof(int4);
+template <int NB>
+__global__ void __launch_bounds__(kWideWarps * WARP, 1) q80p_wide_kernel(const uint8_t* __restrict__ w,
+                                                                       const Q81Block* __restrict__ x,
+                                                                       float* __restrict__ y, int n_out, int ncols) {
+    extern __shared__ __align__(16) int4 xe[];
+    constexpr int NCH = kNch<NB>, ROWS = kWideWarps * kWideRpw;
+    constexpr size_t RB = q80p::row_bytes(NB);
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, p = lane % 4;
+    bool waited = false;
+    for (int rb = blockIdx.x * ROWS; rb < n_out; rb += gridDim.x * ROWS) {
+        int v0[kWideRpw][NCH], v1[kWideRpw][NCH];
+        float d[kWideRpw][NCH];
+#pragma unroll
+        for (int r = 0; r < kWideRpw; ++r) {
+            const int row = min(rb + warp * kWideRpw + r, n_out - 1);
+#pragma unroll
+            for (int c = 0; c < NCH; ++c) {
+                const q80p::Quarter q = q80p::load_quarter<true, NB>(w + (size_t) row * RB, kb_of<NB>(lane, c), p);
+                q80p::codes(q.nib, q.top, q.low, p, v0[r][c], v1[r][c]);
+                d[r][c] = q.d;
+            }
+        }
+        if (!waited) {   // the weights are constant: read before the wait
+            pdl_wait();
+            waited = true;
+        }
+        for (int c0 = 0; c0 < ncols; c0 += kWideCols) {
+            const int nc = min(kWideCols, ncols - c0);
+            __syncthreads();   // the previous columns' reads are done
+            load_xe<NB>(x + (size_t) c0 * NB, nc, xe);
+            __syncthreads();
+            for (int j = 0; j < nc; ++j) {
+                float s4[kWideRpw][4];
+#pragma unroll
+                for (int r = 0; r < kWideRpw; ++r) s4[r][0] = s4[r][1] = s4[r][2] = s4[r][3] = 0.0f;
+#pragma unroll
+                for (int c = 0; c < NCH; ++c) {   // a column piece read once for the warp's rows
+                    const int4 e = xe[((size_t) j * NB + kb_of<NB>(lane, c)) * 4 + p];
+#pragma unroll
+                    for (int r = 0; r < kWideRpw; ++r) {
+                        int sumi = 0;
+                        sumi = DP4A(v0[r][c], e.x, sumi);
+                        sumi = DP4A(v1[r][c], e.y, sumi);
+                        s4[r][vt_of<NB>(c)] += d[r][c] * __int_as_float(e.z) * float(sumi);
+                    }
+                }
+#pragma unroll
+                for (int r = 0; r < kWideRpw; ++r) {
+                    float t = s4[r][0];
+#pragma unroll
+                    for (int v = 1; v < 4; ++v) t += s4[r][v];
+                    t = warp_sum(t);
+                    const int row = rb + warp * kWideRpw + r;
+                    if (lane == 0 && row < n_out) y[(size_t) (c0 + j) * n_out + row] = t;
+                }
+            }
+        }
+    }
+    if (!waited) pdl_wait();
+}
+
+template <int NB>
+void launch_wide(const void* w, const void* x, float* y, int n_out, int ncols, cudaStream_t s) {
+    static std::atomic<bool> set[64];
+    static int grid[64];
+    const int dev = opt_in_device("q80p wide");
+    if (!set[dev].load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lk(opt_in_mutex());
+        if (!set[dev].load(std::memory_order_relaxed)) {
+            opt_in_check(cudaFuncSetAttribute(q80p_wide_kernel<NB>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                              (int) kWideSmem<NB>), "q80p wide");
+            int sms = 0, b = 0;
+            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&b, q80p_wide_kernel<NB>, kWideWarps * WARP, kWideSmem<NB>);
+            grid[dev] = (sms > 0 ? sms : 1) * (b > 0 ? b : 1);
+            set[dev].store(true, std::memory_order_release);
+        }
+    }
+    constexpr int ROWS = kWideWarps * kWideRpw;
+    const int g = std::min(grid[dev], (n_out + ROWS - 1) / ROWS);
+    launch_pdl(q80p_wide_kernel<NB>, dim3((unsigned) g), dim3(kWideWarps * WARP), kWideSmem<NB>, s, (const uint8_t*) w,
+               (const Q81Block*) x, y, n_out, ncols);
+}
+
 // ---- the screen
 
 // Lane L takes blocks L, L + 32, ... of a row (below NB): their scales and bits 2..7.
@@ -754,14 +845,19 @@ void q80p_unpack(void* rows, int n_in, int64_t n, void* stream) {
 }
 
 void q80p_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
-    // a window of more columns than the kernel takes runs in tiles of 8 (each column its own dots: the head's planes
-    // are read once per tile, from L2 where they fit, else memory)
-    const size_t xrow = (size_t) (n_in / 32) * 36;
-    for (int c0 = 0; c0 < (ncols > 8 ? ncols : 1); c0 += 8) {
-        if (ncols <= 8) { dispatch(weights, x_q8_1, y, n_in, n_out, ncols, nullptr, nullptr, stream, "q80p_mmvq", n_out); return; }
-        dispatch(weights, (const uint8_t*) x_q8_1 + (size_t) c0 * xrow, y + (size_t) c0 * n_out, n_in, n_out,
-                 ncols - c0 < 8 ? ncols - c0 : 8, nullptr, nullptr, stream, "q80p_mmvq", n_out);
+    if (ncols <= 8) {
+        dispatch(weights, x_q8_1, y, n_in, n_out, ncols, nullptr, nullptr, stream, "q80p_mmvq", n_out);
+        return;
     }
+    // a wider window: the wide pass, the head read once (the 8-column tiles' bits)
+    if (!q80p_supported(n_in, 1) || n_out <= 0 || !weights || !x_q8_1 || !y) {
+        basalt::log::error("basalt", "q80p_mmvq: unsupported shape (n_in %d, n_out %d, ncols %d)", n_in, n_out, ncols);
+        std::exit(1);
+    }
+    const auto s = (cudaStream_t) stream;
+    if (n_in == 2048) launch_wide<64>(weights, x_q8_1, y, n_out, ncols, s);
+    else launch_wide<80>(weights, x_q8_1, y, n_out, ncols, s);
+    check("q80p_mmvq");
 }
 
 size_t q80p_vhead_scratch_bytes() { return sizeof(VScratch); }

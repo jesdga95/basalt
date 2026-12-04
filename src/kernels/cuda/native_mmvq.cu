@@ -2774,12 +2774,37 @@ void launch_q8p_chain_as(Q8Planes w, const SegArgs& a, int tiles, int n_in, int 
                kQcSmemBytes<CT, CG, RW>, s, w, a, n_in, ncols, softcap);
 }
 
+// The card's SMs, once per device
+int sm_count() {
+    static std::atomic<int> sms[64];
+    int dev = 0;
+    cudaGetDevice(&dev);
+    int n = sms[dev].load(std::memory_order_relaxed);
+    if (n == 0) {
+        cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev);
+        sms[dev].store(n, std::memory_order_relaxed);
+    }
+    return n;
+}
+
 // The segments' (up to 3) rows for ncols columns, in the order above: 4 rows a block up to 3 columns, 32 x 8 up to 8,
-// 32 x 16 up to 16, else 128 x 64 (the columns' activations read once for twice the rows, a warp 32 rows x 16 columns)
+// 32 x 16 up to 16, else the widest of 128 x 64, 64 x 64 and 64 x 32 whose blocks fill the card, or 32 x 64 (a small
+// matrix: the shared expert's). The wider blocks read the columns' activations once for more rows (a warp 32 rows x 16
+// columns); every shape gives a value the same chain.
 void launch_q8p_chain(Q8Planes w, const int* row0, const int* n_out, const Q81Block* const* x, float* const* y, int n_seg, int n_in,
                       int ncols, cudaStream_t s, float softcap) {
     if (n_in % 256 != 0) throw std::invalid_argument("native MMVQ: Q8_0 planes need K a multiple of 256");
-    const int rows = ncols <= 3 ? 4 : ncols <= 16 ? 32 : 128;
+    // shape: 0 = 128 x 64, 1 = 64 x 64, 2 = 64 x 32, 3 = 32 x 64 (rows x columns)
+    int shape = 3;
+    if (ncols > 16) {
+        constexpr int sr[3] = {128, 64, 64}, sc[3] = {64, 64, 32};
+        for (int c = 0; c < 3 && shape == 3; ++c) {
+            long blocks = 0;
+            for (int i = 0; i < n_seg; ++i) blocks += (n_out[i] + sr[c] - 1) / sr[c];
+            if (blocks * ((ncols + sc[c] - 1) / sc[c]) >= sm_count()) shape = c;
+        }
+    }
+    const int rows = ncols <= 3 ? 4 : ncols <= 16 ? 32 : shape == 0 ? 128 : shape == 3 ? 32 : 64;
     SegArgs a{};
     int end = 0;
     for (int i = 0; i < 3; ++i) {
@@ -2801,7 +2826,10 @@ void launch_q8p_chain(Q8Planes w, const int* row0, const int* n_out, const Q81Bl
     } else if (ncols <= 8) {
         launch_q8p_chain_as<1, 1, 2, 1>(w, a, end, n_in, ncols, s, softcap);
     } else if (ncols <= 16) launch_q8p_chain_as<2, 1, 2, 1>(w, a, end, n_in, ncols, s, softcap);
-    else launch_q8p_chain_as<2, 4, 8, 2>(w, a, end, n_in, ncols, s, softcap);
+    else if (shape == 0) launch_q8p_chain_as<2, 4, 8, 2>(w, a, end, n_in, ncols, s, softcap);
+    else if (shape == 1) launch_q8p_chain_as<2, 4, 4, 2>(w, a, end, n_in, ncols, s, softcap);
+    else if (shape == 2) launch_q8p_chain_as<2, 2, 4, 2>(w, a, end, n_in, ncols, s, softcap);
+    else launch_q8p_chain_as<2, 4, 2, 1>(w, a, end, n_in, ncols, s, softcap);
 }
 
 }  // namespace

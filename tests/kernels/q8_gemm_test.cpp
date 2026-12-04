@@ -284,7 +284,8 @@ void test_q8_planes_mmvq_parity(std::mt19937& rng) {
     ck(cudaStreamCreate(&st), "stream");
     std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
     struct Sh { const char* name; int M, K; };
-    const Sh shs[] = {{"w.proj [8664x2304]", 8664, 2304}, {"w.out [2304x3072]", 2304, 3072}, {"lm_head [65536x2304]", 65536, 2304}};
+    const Sh shs[] = {{"w.proj [8664x2304]", 8664, 2304}, {"w.out [2304x3072]", 2304, 3072}, {"lm_head [65536x2304]", 65536, 2304},
+                      {"shared gate [512x2048]", 512, 2048}, {"shared down [2048x512]", 2048, 512}};
     constexpr int TMAX = 128;
     for (const auto& s : shs) {
         std::vector<float> wf((size_t) s.M * s.K);
@@ -523,7 +524,8 @@ void run_bench(std::mt19937& rng) {
 void run_bench_planes(std::mt19937& rng) {
     namespace bk = basalt::kernels;
     struct Sh { const char* name; int M, K; };
-    const Sh shs[] = {{"w.proj [8664x2304]", 8664, 2304}, {"w.out [2304x3072]", 2304, 3072}, {"lm_head [200064x2304]", 200064, 2304}};
+    const Sh shs[] = {{"w.proj [8664x2304]", 8664, 2304}, {"w.out [2304x3072]", 2304, 3072}, {"lm_head [200064x2304]", 200064, 2304},
+                      {"shared gate [512x2048]", 512, 2048}, {"shared down [2048x512]", 2048, 512}};
     const int Ts[] = {1, 2, 3, 4, 8, 16, 32, 64, 96, 128};
     std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
     cudaStream_t st = nullptr;
