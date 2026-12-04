@@ -56,12 +56,13 @@ bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index
     // Format 3 identifies snapshot K8V4 only; never pass it to the block movers.  Rotated INT8 K/V
     // (KV_ROT=1) is another format too (+16): its bytes mean nothing to a state that does not rotate, so a
     // snapshot or prompt checkpoint taken with the rotation never restores into one without it, nor the reverse.
-    // (Q4_0 is always rotated: nothing to tell apart; without the rotation the format is the one it always was.)
+    // (Q4_0 is always rotated: nothing to tell apart.  nvfp4-direct's codes are the values as they were - no
+    // Hadamard - so they take their own format, 6: a state in the other nvfp4 layout must not eat them.)
     const int rotated = st.kv_rot && !st.kv_q4 && !st.kv_hybrid && !st.kv_k8v5 ? 16 : 0;
     // The indexer's pooled keys add their own bit (+64) under --indexer-fp8: the rows are one-byte E4M3 codes
     // then, and a state of the other storage must not eat them any more than a rotated KV would.
     const int idx_fp8 = st.idx_fp8 ? 64 : 0;
-    l = {(st.kv_k8v5 ? 5 : st.kv_hybrid ? 3 : st.kv_fp4 ? 4 : qsa_kv_format(st)) + rotated + idx_fp8,
+    l = {(st.kv_k8v5 ? 5 : st.kv_hybrid ? 3 : st.kv_fp4 ? (st.kv_rot ? 4 : 6) : qsa_kv_format(st)) + rotated + idx_fp8,
          cells, pooled, s.page_size, 0, 0, 0, 0, 0};
     using conversation_detail::product;
     if (!product(l.data, {(uint64_t) cells, (uint64_t) g.n_head_kv, per}) ||

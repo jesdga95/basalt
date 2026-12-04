@@ -33,6 +33,8 @@ void usage() {
                  "                       VRAM; default fp16\n"
                  "  --kv nvfp4           4-bit K/V: E2M1 codes + an E4M3 scale per 16 values, K after a Hadamard\n"
                  "                       rotation; about half of int8's memory, one card, not with --kv-resident\n"
+                 "  --kv nvfp4-direct    nvfp4 without the Hadamard: the post-RoPE K/V quantized as they are, the\n"
+                 "                       QAT-native layout (same 576 B per cell; Qwen4's NVFP4-trained cache)\n"
                  "  --kv q4_0           4-bit K/V after a Hadamard rotation: half of int8's memory,\n"
                  "                       slightly lower precision\n"
                  "  --kv k8v4            hybrid: INT8 K (exact attention scores) + rotated Q4_0 V, 816 B/cell\n"

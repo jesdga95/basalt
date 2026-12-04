@@ -208,7 +208,9 @@ struct QsaState {
     int8_t* v_q = nullptr;
     uint16_t* k_scale = nullptr;
     uint16_t* v_scale = nullptr;
-    /// Q4_0 / NVFP4 KV with Walsh-Hadamard rotation (qsa_set_kv_q4 / qsa_set_kv_fp4, kv_q4.hpp): 144 B per cell and head
+    /// Q4_0 / NVFP4 KV (qsa_set_kv_q4 / qsa_set_kv_fp4, kv_q4.hpp): 144 B per cell and head. With the rotation
+    /// (`kv_rot`) the codes hold Hadamard-transformed K/V; nvfp4-direct (`qsa_set_kv_fp4_rot(false)`) stores the
+    /// post-RoPE values as they are - the layout Qwen4's QAT trained the cache for.
     bool kv_q4 = false;
     bool kv_fp4 = false;
     uint8_t* k_q4 = nullptr;
@@ -223,7 +225,8 @@ struct QsaState {
     uint8_t* k_q80 = nullptr;        ///< Q8_0 K blocks [page][kv_head][page_size][head_dim / 32 * 34]
     uint8_t* v_q51 = nullptr;        ///< Q5_1 V blocks [page][kv_head][page_size][head_dim / 32 * 24]
     /// K and V go through kv_q4.hpp's Walsh-Hadamard rotation before they are stored, the queries too, the output
-    /// back: for Q4_0, and for k8v5
+    /// back: for Q4_0, and for k8v5. False for nvfp4-direct: its codes are unrotated, so the queries and the output
+    /// stay in the model's own space (and the gated merge is valid again, the gate reading the unrotated output).
     bool kv_rot = false;
     int32_t* page_table = nullptr;   ///< (n_pages,) logical page -> physical page (-1: not resident, streamed)
     /// The elastic KV (qsa_set_kv_elastic): the pool arrays above live in this arena's ranges, and only its first
@@ -344,6 +347,11 @@ bool qsa_kv_int8();
 void qsa_set_kv_q4(bool enabled);
 /// Store K/V as NVFP4 (E2M1 + E4M3/16) after a Hadamard rotation (`--kv nvfp4`): 576 B per cell.
 void qsa_set_kv_fp4(bool enabled);
+/// Keep the NVFP4 codes unrotated (`--kv nvfp4-direct`, with qsa_set_kv_fp4): the post-RoPE values quantized as
+/// they are - the QAT-native layout (vLLM's `--kv-cache-dtype nvfp4`, SGLang's `fp4_e4m3_block16`). Same 576 B
+/// per cell; the queries and the attention output stay unrotated, so the gated merge applies again.
+void qsa_set_kv_fp4_rot(bool enabled);
+bool qsa_kv_fp4_rot();
 /// Hybrid K8V4 (`--kv k8v4`): K in INT8, V in rotated Q4_0 - 816 B per cell. Not with --kv-resident.
 void qsa_set_kv_hybrid(bool enabled);
 bool qsa_kv_hybrid();
