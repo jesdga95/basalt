@@ -6,3 +6,4 @@ src/models/qwen4exp/kernels/mid_chain.cu hc_fused.cu
 src/models/qwen4exp/kernels/mid_chain.cu dense_tc.cu
 src/models/qwen4exp/kernels/mid_chain.cu ../../../kernels/cuda/gdn_window.cu
 src/models/qwen4exp/kernels/qsa_mid.cu dense_tc.cu
+src/models/qwen4exp/kernels/hc_fused_a3b.cu hc_fused.cu
