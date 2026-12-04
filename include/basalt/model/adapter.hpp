@@ -91,7 +91,7 @@ struct LoadRequest {
     int diag_tier_vram = -1;          ///< diagnostic: fixed VRAM-tier experts per layer (-1 = sized from free memory)
     GpuCards gpus;                    ///< the cards, main first, their mode and shares (multi_gpu.hpp)
     int64_t max_context = 0;          ///< --max-context, or the default every model shares
-    int sessions = 1;                 ///< sessions the model will be asked for (--batch)
+    int sessions = 1;                 ///< sessions the model will be asked for (its slots)
     bool vision = false;              ///< --vision: requests may carry images (each slot keeps buffers for one)
     std::string expert_profile;       ///< the routing order of the experts (empty: the file's own order)
     int expert_cache = 0;             ///< VRAM expert slots over all layers (0 or -1: from the free memory)
@@ -490,13 +490,12 @@ public:
     /// The widest window the gate scores on this model; 0 takes what the request asks.
     virtual int quality_window() const { return 1; }
     /// The most slots the model batches: each slot's window takes at least one row of a batch window. A start asking for
-    /// more (--batch, --max-running) is refused.
+    /// more (--max-running) is refused; a model of one slot takes no slot flag.
     virtual int max_slots() const = 0;
-    /// The slots a served start with these flags makes when the model's slots come from its KV pool (continuous.md), else
-    /// 0. Such a model takes no slot count: it refuses --batch, makes up to this many slots while the pool holds one
-    /// conversation of the whole context beside them, and --max-running caps them (vLLM's max_num_seqs). 1: a start whose
-    /// sessions hold their own cells (--kv-pool off), which serves one request at a time unless --max-running asks for
-    /// more. 0: the model runs the slots --batch asks for.
+    /// The slots a served start with these flags makes from the model's KV pool (continuous.md): up to this many while the
+    /// pool holds one conversation of the whole context beside them, --max-running capping them (vLLM's max_num_seqs). 1: a
+    /// start whose sessions hold their own cells (--kv-pool off), which serves one request at a time unless --max-running
+    /// asks for more. 0: a model of one slot.
     virtual int pool_slots(const program::CommonOptions& o) const {
         (void) o;
         return 0;
