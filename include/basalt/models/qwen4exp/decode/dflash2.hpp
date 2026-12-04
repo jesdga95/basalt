@@ -66,7 +66,7 @@ public:
               std::string& err);
     /// The target's head (Q8_0 rows the native MMVQ takes) and its vocabulary.
     bool bind(const NativeHead* head, int64_t n_vocab, std::string& err);
-    bool on() const { return w_ != nullptr; }
+    bool on() const { return loaded_; }
     const Dflash2Config& config() const { return c_; }
     int drafts() const { return c_.block - 1; }
 
@@ -116,6 +116,7 @@ private:
     int64_t n_embd_ = 0, n_vocab_ = 0, cap_ = 0;
     std::vector<void*> allocs_;
     uint8_t* w_ = nullptr;   // BF16 weights: the section's bytes on the device
+    bool loaded_ = false;
     kernels::wgemm::Format big_ = kernels::wgemm::Format::Bf16;    // q, k, v, o, gate, up, down
     kernels::wgemm::Format small_ = kernels::wgemm::Format::Bf16;  // fc and the convolutions
     Mat fc_;

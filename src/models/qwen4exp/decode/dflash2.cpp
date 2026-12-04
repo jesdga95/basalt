@@ -380,6 +380,7 @@ bool Dflash2Drafter::load(const FileRange& section, const Json& meta, const Mode
     if (wf != Dflash2Weights::Bf16)
         basalt::log::info("basalt generate", "dflash2: projections rounded at load to %s",
                           wf == Dflash2Weights::Q8 ? "Q8" : "NVFP4 (fc and convolutions Q8)");
+    loaded_ = true;
     return true;
 }
 
