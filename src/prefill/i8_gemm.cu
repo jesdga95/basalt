@@ -49,6 +49,7 @@ struct Args {
     int* part;                      // split K: the splits' int32 sums [split][tokens][rows] (one segment), or null
     int nseg, ntok, tok_tiles, k_tiles, epi;
     int tiles, splits;              // the output tiles; the K splits (each k_tiles / splits stages)
+    int group;                      // the raster: token tiles a group (raster_group)
 };
 // the stored value of a sum: (float) sum * s_token * s_row, then added to the output (Add)
 __device__ __forceinline__ float i8_value(int acc, float sa, float sw) { return __fmul_rn(__fmul_rn((float) acc, sa), sw); }
@@ -119,7 +120,13 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
     unsigned long long* full = reinterpret_cast<unsigned long long*>(raw + C::ACT + C::WGT);
     unsigned long long* empty = full + C::ST;
     const int split = blockIdx.x / p.tiles, tile = blockIdx.x - split * p.tiles;
-    const int row_tile = tile / p.tok_tiles, tok_tile = tile - row_tile * p.tok_tiles;
+    // the raster: p.group token tiles at a time, token tiles fastest inside the group, then the next row tile (a group
+    // of every token tile: tokens fastest; a group of one: rows fastest). The CTAs resident at once read a row tile's
+    // weights from L2 for the group's token tiles while the group's activations stay in L2 as its row tiles sweep by:
+    // each weight is read once a group, each activation once a sweep
+    const int row_tiles = p.tiles / p.tok_tiles, first = tile / (p.group * row_tiles) * p.group;
+    const int gsz = min(p.group, p.tok_tiles - first), in = tile - first * row_tiles;
+    const int row_tile = in / gsz, tok_tile = first + in % gsz;
     const int kps = p.k_tiles / p.splits, kt0 = split * kps;
     int si = 0;
     for (int i = 1; i < p.nseg; ++i)
@@ -374,6 +381,27 @@ void check(const Segment* seg, int nseg, int64_t w_cols, int64_t tokens, int64_t
     }
 }
 
+// The raster's group (token tiles): BASALT_I8_RASTER (0: tokens fastest, else that many token tiles a group), else by
+// the card's L2: tokens fastest below 64 MB (the weights would not stay in L2 across a group), 16 token tiles above.
+int raster_group(int tok_tiles) {
+    static std::atomic<int> cached[64];
+    int dev = 0;
+    cudaGetDevice(&dev);
+    int g = dev >= 0 && dev < 64 ? cached[dev].load(std::memory_order_relaxed) : 0;
+    if (g == 0) {
+        if (const char* e = std::getenv("BASALT_I8_RASTER")) {
+            g = std::atoi(e);
+            g = g <= 0 ? -1 : g;   // -1: tokens fastest
+        } else {
+            int l2 = 0;
+            cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev);
+            g = l2 >= (64 << 20) ? 16 : -1;
+        }
+        if (dev >= 0 && dev < 64) cached[dev].store(g, std::memory_order_relaxed);
+    }
+    return g < 0 || g > tok_tiles ? tok_tiles : g;
+}
+
 template <class C>
 int tiles_of(const Segment* seg, int nseg) {
     int tiles = 0;
@@ -408,6 +436,7 @@ void launch(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64
     p.nseg = nseg;
     p.ntok = (int) tokens;
     p.tok_tiles = (int) ((tokens + C::BT - 1) / C::BT);
+    p.group = raster_group(p.tok_tiles);
     p.k_tiles = (int) (w_cols / BK);
     p.epi = (int) epi;
     p.tiles = tiles * p.tok_tiles;
