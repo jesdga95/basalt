@@ -959,6 +959,74 @@ static void test_open_parameters() {
     CHECK(declared && !pre(declared, head + par("mode", "x") + par("extra", "1")));
 }
 
+// Tool-call JSON objects accept keys in any order when not sorted by a top-level sorted_args form:
+// declared keys keep their types/enums, additionalProperties still rejects declared names in additional-k,
+// required keys are still enforced, and standalone json_schema_to_gbnf stays unchanged.
+static void test_unordered_nested_objects() {
+    std::string err;
+    const std::string tail = "\n</parameter>\n</function>\n</tool_call>";
+
+    // XML parameter holding an open nested object with optional declared properties:
+    // emitting an earlier declared key ("feed_method") after later ones ("amount", "unit") must not trap in not_strings.
+    const char* open_nested = R"([{"name":"log","parameters":{"type":"object","properties":{
+        "event_type":{"type":"string","enum":["feed","note"]},
+        "details":{"type":"object","properties":{
+            "food":{"type":"string"},
+            "feed_method":{"type":"string","enum":["breast","bottle"]},
+            "amount":{"type":"number"},
+            "unit":{"type":"string","enum":["oz","ml"]}
+        },"additionalProperties":true}
+    },"required":["event_type","details"]}}])";
+    auto g = Grammar::parse(tool_call_gbnf(open_nested, ToolGrammarOptions{}, err), err);
+    CHECK(g);
+    const std::string head = "<tool_call>\n<function=log>\n<parameter=event_type>\nfeed\n</parameter>\n<parameter=details>\n";
+    CHECK(g && call_ok(g, head + R"({"amount": 3, "unit": "oz", "feed_method": "bottle"})" + tail));
+    CHECK(g && call_ok(g, head + R"({"feed_method": "bottle", "amount": 3, "unit": "oz"})" + tail));
+    CHECK(g && call_ok(g, head + R"({"unit": "oz", "extra": "ok", "amount": 3, "feed_method": "breast"})" + tail));
+    CHECK(g && call_ok(g, head + "{}" + tail));
+    CHECK(g && !pre(g, head + R"({"amount": 3, "feed_method": "cup")"));   // declared enum still enforced
+
+    // Nested object with both required and optional properties, closed (additionalProperties: false).
+    const char* req_nested = R"([{"name":"upd","parameters":{"type":"object","properties":{
+        "payload":{"type":"object","properties":{
+            "opt1":{"type":"string"},"a":{"type":"integer"},"b":{"type":"integer"},"opt2":{"type":"boolean"}
+        },"required":["a","b"],"additionalProperties":false}
+    },"required":["payload"]}}])";
+    auto gr = Grammar::parse(tool_call_gbnf(req_nested, ToolGrammarOptions{}, err), err);
+    CHECK(gr);
+    const std::string rhead = "<tool_call>\n<function=upd>\n<parameter=payload>\n";
+    CHECK(gr && call_ok(gr, rhead + R"({"b":2,"a":1})" + tail));
+    CHECK(gr && call_ok(gr, rhead + R"({"opt2":true,"b":2,"opt1":"x","a":1})" + tail));
+    CHECK(gr && !call_ok(gr, rhead + R"({"opt1":"x","b":2})" + tail));     // missing required "a"
+    CHECK(gr && !pre(gr, rhead + R"({"b":2,"a":"bad")"));                  // wrong type
+    CHECK(gr && !pre(gr, rhead + R"({"b":2,"a":1,"nope":1)"));             // closed rejects undeclared key
+
+    // Nested object inside an array and through $defs/$ref.
+    const char* ref_nested = R"([{"name":"batch","parameters":{"type":"object",
+        "$defs":{"item":{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"}},"required":["x"]}},
+        "properties":{"items":{"type":"array","items":{"$ref":"#/$defs/item"}}},"required":["items"]}}])";
+    auto gf = Grammar::parse(tool_call_gbnf(ref_nested, ToolGrammarOptions{}, err), err);
+    CHECK(gf);
+    const std::string fhead = "<tool_call>\n<function=batch>\n<parameter=items>\n";
+    CHECK(gf && call_ok(gf, fhead + R"([{"y":2,"x":1},{"x":3,"y":4}])" + tail));
+    CHECK(gf && !call_ok(gf, fhead + R"([{"y":2}])" + tail));
+
+    // json_args with sorted_args (Inkling 2): top-level keys stay strictly sorted (#1159),
+    // while nested object values accept keys in any order (dictsort applies only at top level).
+    const ToolForm saved = tool_form();
+    ToolForm f;
+    f.call_open = "<|m|>"; f.call_close = "<|e|>"; f.fn_mid = "<|j|>{\"name\":{name},\"args\":"; f.fn_close = "}";
+    f.json_args = true;
+    f.sorted_args = true;
+    set_tool_form(f);
+    auto sg = Grammar::parse(tool_call_gbnf(open_nested, ToolGrammarOptions{}, err), err);
+    CHECK(sg);
+    const std::string s = "<|m|>log<|j|>{\"name\":\"log\",\"args\":";
+    CHECK(sg && call_ok(sg, s + R"({"details":{"amount":3,"unit":"oz","feed_method":"bottle"},"event_type":"feed"}}<|e|>)"));
+    CHECK(sg && !pre(sg, s + R"({"event_type":"feed","details")"));        // top-level still sorted
+    set_tool_form(saved);
+}
+
 int run_grammar_schema_test() {
     set_test_tool_form();
     test_json_args();
@@ -978,6 +1046,7 @@ int run_grammar_schema_test() {
     test_multibyte_text_end();
     test_boolean_schemas();
     test_schema_regressions();
+    test_unordered_nested_objects();
     if (g_fail) { std::printf("grammar_schema_test: %d failures\n", g_fail); return 1; }
     std::printf("grammar_schema_test: ok\n");
     return 0;
