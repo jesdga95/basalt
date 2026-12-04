@@ -110,7 +110,7 @@ class Plan:
     ARCH = ARCH
     TEXT_TYPE = "qwen3_5_text"
     RULES, GLOBALS = LAYER, GLOBAL      # the layer tensors (after `layers.N.`) and the global ones
-    V_HEADS = S.GDN_V_HEADS             # the GDN value heads the checkpoint has
+    V_HEADS = S.GDN_V_HEADS             # the GDN value heads the checkpoint has (None: read it from the config)
     DENSE = True                        # a dense FFN: the checkpoint has no experts
 
     def keys(self, ck: C.Checkpoint):
@@ -119,6 +119,12 @@ class Plan:
 
     def make_kv(self, name: str | None) -> dict:
         return model_kv(self.ck, name)
+
+    def default_name(self) -> str:
+        """The pack's name without --name: the model card's base model, NVFP4."""
+        bm = C.front_matter(self.ck.dir / "README.md").get("base_model")
+        base = (bm if isinstance(bm, str) else bm[0]) if bm else "Qwen3.5"
+        return base.split("/")[-1] + " NVFP4"
 
     def write_sections(self, job, w, pool) -> dict:
         """Sections beyond `gguf` (the dense pack has none); the `meta` entries describing them."""
@@ -132,7 +138,11 @@ class Plan:
         for k in ("num_experts", "hc_count") if self.DENSE else ("hc_count",):
             if k in tc:
                 raise S.ConvertError(f"config.json: {k} is not a dense qwen3_5 field")
-        if int(tc["linear_num_key_heads"]) != S.GDN_K_HEADS or int(tc["linear_num_value_heads"]) != self.V_HEADS \
+        # the value heads the checkpoint has (the plan's V_HEADS, or the config's when it is None)
+        self.v_heads = int(tc["linear_num_value_heads"])
+        if self.V_HEADS is not None and self.v_heads != self.V_HEADS:
+            raise S.ConvertError("the GDN head geometry differs from the GGUF head order this converter knows")
+        if int(tc["linear_num_key_heads"]) != S.GDN_K_HEADS \
                 or int(tc["linear_key_head_dim"]) != S.GDN_HEAD or int(tc["linear_value_head_dim"]) != S.GDN_HEAD:
             raise S.ConvertError("the GDN head geometry differs from the GGUF head order this converter knows")
         self.tensors: dict[str, Tensor] = {}
@@ -245,7 +255,7 @@ class Plan:
             x = x + np.float32(1)
         if t.how == "negexp":
             x = (-np.exp(x.astype(np.float64))).astype(np.float32)
-        idx = C._index(t.how, x.shape[0], S.GDN_QK_ROWS, self.V_HEADS)
+        idx = C._index(t.how, x.shape[0], S.GDN_QK_ROWS, self.v_heads)
         if idx is not None:
             x = x[idx]
         return np.ascontiguousarray(x, dtype=np.float32)
@@ -298,7 +308,7 @@ class Plan:
         x = v * np.repeat(E4M3[sc], 16, axis=1)
         x = x / g if reciprocal else x * g
         if reorder:
-            idx = C._index(t.how, rows, S.GDN_QK_ROWS, self.V_HEADS)
+            idx = C._index(t.how, rows, S.GDN_QK_ROWS, self.v_heads)
             if idx is not None:
                 x = x[idx]
         return x
@@ -315,9 +325,9 @@ class Plan:
             base = t.src[:-len(".weight_packed")] if t.src.endswith("_packed") else t.src[:-len(".weight")]
             sp, soff = self.ck.t[base + ".weight_scale"][:2]
             for r in range(0, ne1, step):
-                yield ("fp4c", str(p), off, ne0, ne1, r, min(step, ne1 - r), kind, first, self.V_HEADS)
+                yield ("fp4c", str(p), off, ne0, ne1, r, min(step, ne1 - r), kind, first, self.v_heads)
             for r in range(0, ne1, step):
-                yield ("fp4s", str(sp), soff, ne0, ne1, r, min(step, ne1 - r), kind, first, self.V_HEADS)
+                yield ("fp4s", str(sp), soff, ne0, ne1, r, min(step, ne1 - r), kind, first, self.v_heads)
             return
         if t.form == "FP4Q":   # (codes, scales) per row block: chunks() writes the codes, then the scale plane
             gs = float(fp4q_global(self.amax[name]))
@@ -332,7 +342,7 @@ class Plan:
         scale = float(self.ck.values(t.src[:-len(".weight")] + ".weight_scale")) if dt == "F8_E4M3" else None
         step = max(1, ROWS_PER_JOB // ne0)
         for r in range(0, ne1, step):
-            yield ("f8" if t.form == "F8" else "q8", str(p), off, dt, scale, ne0, ne1, r, min(step, ne1 - r), kind, first, self.V_HEADS)
+            yield ("f8" if t.form == "F8" else "q8", str(p), off, dt, scale, ne0, ne1, r, min(step, ne1 - r), kind, first, self.v_heads)
 
     def chunks(self, name, pool, depth: int = 64):
         scales = []
@@ -829,9 +839,7 @@ def build(a, Job, fingerprint, die, plan_cls=Plan) -> None:
     try:
         ck = C.Checkpoint(a.checkpoint)
         plan = plan_cls(ck, getattr(a, "head", None))
-        bm = C.front_matter(ck.dir / "README.md").get("base_model")
-        base = (bm if isinstance(bm, str) else bm[0]) if bm else "Qwen3.5"
-        name = a.name or base.split("/")[-1] + " NVFP4"
+        name = a.name or plan.default_name()
         kv = plan.make_kv(name)
         drafter = Drafter(a.drafter, ck) if getattr(a, "drafter", None) else None
         if drafter:
