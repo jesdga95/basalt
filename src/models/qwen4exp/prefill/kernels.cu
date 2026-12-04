@@ -148,7 +148,31 @@ bool gr_up_mix(const uint16_t* lo16, const uint16_t* w_up, const uint16_t* R, co
         default: return prefill_flash::gr_up_mix(lo16, w_up, R, rs, w_norm, mixed, mixed16, T, stream, mixed_h, mixed16_lo);
     }
 }
+namespace {
+__global__ void h_to_f_kernel(const uint16_t* __restrict__ x, float* __restrict__ y, int64_t n) {
+    const int64_t i = ((int64_t) blockIdx.x * blockDim.x + threadIdx.x) * 8;
+    if (i + 8 <= n) {
+        const uint4 u = *reinterpret_cast<const uint4*>(x + i);
+        const uint32_t w[4] = {u.x, u.y, u.z, u.w};
+        float f[8];
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const float2 v = __half22float2(*reinterpret_cast<const __half2*>(&w[q]));
+            f[2 * q] = v.x; f[2 * q + 1] = v.y;
+        }
+        *reinterpret_cast<float4*>(y + i) = make_float4(f[0], f[1], f[2], f[3]);
+        *reinterpret_cast<float4*>(y + i + 4) = make_float4(f[4], f[5], f[6], f[7]);
+    } else {
+        for (int64_t j = i; j < n; ++j) y[j] = __half2float(__ushort_as_half(x[j]));
+    }
+}
+}  // namespace
+void h_to_f(const uint16_t* x, float* y, int64_t n, void* stream) {
+    if (n <= 0) return;
+    h_to_f_kernel<<<(unsigned) ((n + 8 * 256 - 1) / (8 * 256)), 256, 0, (cudaStream_t) stream>>>(x, y, n);
+}
 void warm_prompt_kernels() {
+
     cudaFuncAttributes a;
     (void) cudaFuncGetAttributes(&a, prefill_a3b::gr_broadcast_kernel);   // this file's kernels, every shape's copy
     (void) cudaGetLastError();

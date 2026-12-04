@@ -21,6 +21,16 @@ static bool hc_read_ok(const core::WeightRef* wn, const core::WeightRef* wi, con
     return false;
 }
 
+// a QSA layer's attention half reads only the FP16 rows when its five projections all run int8 (qsa.cpp's i8_proj)
+static bool qsa_reads_fp16_only(const core::LayerView& v) {
+    std::string e;
+    for (const char* n : {"attn_q.weight", "attn_k.weight", "attn_v.weight", "indexer.q_proj.weight", "indexer.k_proj.weight"}) {
+        const core::WeightRef* w = need(v, n, e);
+        if (w == nullptr || w->i8 == nullptr || w->ne0 != N) return false;
+    }
+    return true;
+}
+
 bool Prefill::Run::Chunk::layer(int64_t l) {
     core::progress_beat();   // the serve watchdog: a prompt chunk of 8192 tokens is still moving
     if (owner.on_layer && LB == 0 && owner.next_ == nullptr) owner.on_layer(l, g.n_layers, T, p0);
@@ -61,10 +71,13 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
         int tap = -1;
         for (size_t k = 0; half == 0 && k < owner.df_layers_.size() && owner.df_taps_ != nullptr; ++k)
             if (owner.df_layers_[k] + 1 == l) tap = (int) k;
-        float* mixed32 = half == 0 && tap < 0 ? nullptr : m.mixed;
+        // the FP32 rows: the taps, and the BF16 path's FFN half; the int8 path's FFN half reads mixed_h (m.mixed32())
+        float* mixed32 = (half == 0 || wu->i8 != nullptr) && tap < 0 ? nullptr : m.mixed;
+        m.mixed32_ok = mixed32 != nullptr;
+        uint16_t* const mixed_bf = half == 0 && core::is_qsa_layer(g, l) && qsa_reads_fp16_only(v) ? nullptr : m.mixed_bf;
         if (wu->i8 != nullptr) {
             gr_up_mix_q(m.lo, (int8_t*) m.gemm.i8_plane(), i8::plane_scales(m.gemm.i8_plane(), T, LR), (const int8_t*) wu->i8,
-                        (const float*) wu->i8_scales, m.Rb, m.grs, (const float*) wn->data, mixed32, m.mixed_bf, m.mixed_h, T,
+                        (const float*) wu->i8_scales, m.Rb, m.grs, (const float*) wn->data, mixed32, mixed_bf, m.mixed_h, T,
                         m.cs);
         } else {
             up_mix(m.gemm, (const uint16_t*) wu->data, m.lo16, m.gated, (const uint16_t*) m.Rb, m.grs,

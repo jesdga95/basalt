@@ -18,7 +18,8 @@ bool Prefill::Run::Chunk::Experts::fp4_fused() {
     }
     const int E = (int) m.g->n_expert;
     const Fp4FusedPtrs fp = fp4_fused_ptrs(m.Xq, m.Hq, m.GU, m.T, E);
-    fp4::quantize_tokens(m.mixed, T, N, N, fp.a4x, fp.gsx, m.cs);
+    if (m.mixed32_ok) fp4::quantize_tokens(m.mixed, T, N, N, fp.a4x, fp.gsx, m.cs);
+    else fp4::quantize_tokens_f16(m.mixed_h, T, N, N, fp.a4x, fp.gsx, m.cs);
     fused::group(m.ids, T * K, (int) K, E, fp.grp, m.slot_dev, m.src_dev, m.cs);
     // Tables layout in moe_fused.cu: cnt[E] at offset 0, off[E + 1] immediately after at offset E.
     const int32_t* off_dev = reinterpret_cast<const int32_t*>(fp.grp) + E;

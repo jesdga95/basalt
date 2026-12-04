@@ -16,7 +16,7 @@ using namespace detail;
 void Prefill::Run::Chunk::Experts::Group::prepare_products() {
     if (use_mmq) {
         // the layer's activations as q8_1 rows in expert order, straight from `mixed`
-        if (!fp4_l) mmq::quantize(m.mixed, m.src_dev, m.Xq, mmq_gt, N, N, T * K, m.cs);
+        if (!fp4_l) mmq::quantize(m.mixed32(T, m.cs), m.src_dev, m.Xq, mmq_gt, N, N, T * K, m.cs);
         // each group's rows: absolute bounds (gate/up reads the layer's rows), relative ones (down
         // reads the group's own quantized H)
         const size_t n = order.size(), ng = (n + MMQ_GROUP - 1) / MMQ_GROUP;
@@ -37,7 +37,8 @@ void Prefill::Run::Chunk::Experts::Group::prepare_products() {
         }
         if (fp4_l) {   // the activations as FP4, once per token: the gate/up product reads a row's token
             const Fp4Ptrs fp = fp4_ptrs(m.Xq, m.Hq, m.T, m.g->n_expert);
-            fp4::quantize_tokens(m.mixed, T, N, N, fp.a4x, fp.gsx, m.cs);
+            if (m.mixed32_ok) fp4::quantize_tokens(m.mixed, T, N, N, fp.a4x, fp.gsx, m.cs);
+            else fp4::quantize_tokens_f16(m.mixed_h, T, N, N, fp.a4x, fp.gsx, m.cs);
         }
     } else {
         gather_rows16(m.mixed_h, m.src_dev, m.Xs, T * K, N, m.cs);

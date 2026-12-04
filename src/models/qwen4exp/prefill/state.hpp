@@ -44,6 +44,10 @@ struct Prefill::Impl {
     uint16_t *xn16 = nullptr, *lo16 = nullptr;
     float* mixed = nullptr;
     uint16_t *mixed_bf = nullptr, *mixed_h = nullptr;
+    // mixed holds the FFN half's rows: the int8 hc path writes only their 16-bit images there (the FP4 experts quantize
+    // mixed_h), and a reader of the FP32 rows widens mixed_h first (mixed32())
+    bool mixed32_ok = true;
+    float* mixed32(int64_t T, void* stream);
     float* bo = nullptr;
     // GDN
     float *qkv = nullptr, *z = nullptr, *ab = nullptr, *gate = nullptr, *beta = nullptr, *y = nullptr;

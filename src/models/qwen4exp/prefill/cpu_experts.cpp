@@ -46,6 +46,7 @@ bool Prefill::Run::Chunk::Experts::Group::cpu_download() {
                 return false;
             }
         }
+        m.mixed32(T, m.cs);
         cudaEventRecord(m.cpu_ev_in, m.cs);
         cudaStreamWaitEvent(m.cpu_s, m.cpu_ev_in, 0);
         cudaMemcpyAsync(m.cpu_x, m.mixed, want * sizeof(float), cudaMemcpyDeviceToHost, m.cpu_s);

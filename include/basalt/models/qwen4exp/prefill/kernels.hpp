@@ -55,6 +55,8 @@ bool gr_up_mix(const uint16_t* lo16, const uint16_t* w_up, const uint16_t* R, co
 /// Loads the prompt path's kernel files now, at startup (each file's first launch loads it, milliseconds of host time
 /// that would otherwise stall the first prompt).
 void warm_prompt_kernels();
+/// y[i] = float(x[i]) for n FP16 values (uint16_t bits).
+void h_to_f(const uint16_t* x, float* y, int64_t n, void* stream);
 /// lo16[t, k] = bf16(silu(lo[t, k] / hc))
 void gr_silu(const float* lo, uint16_t* lo16, int64_t T, void* stream, uint16_t* lo16_lo = nullptr);
 /// mixed[t, d] = mean_c xn[t, c, d] * sigmoid(gated[t, c, d]); FP32, BF16 and FP16 (either image may be null).

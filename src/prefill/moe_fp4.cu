@@ -160,8 +160,26 @@ __device__ __forceinline__ float e2m1_residual(float* x, const uint32_t* w, floa
 // TWO: each row as two terms, its FP4 rounding and the FP4 rounding of what that leaves (one token scale): the planes
 // hold 2 * cols values a row, the k-tiles alternating first term / second term of the same 128 columns, so a product
 // over them with each weight k-tile used twice is the product with x to about 8 bits.
-template <int NBL, bool TOKENS, bool TWO = false>
-__global__ void quantize_kernel(const float* __restrict__ x, const int32_t* __restrict__ ids,
+// 16 consecutive values of a row as floats: FP32, or FP16 (uint16_t bits)
+__device__ __forceinline__ void ld16(const float* p, float (&v)[16]) {
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        const float4 t = reinterpret_cast<const float4*>(p)[q];
+        v[4 * q] = t.x; v[4 * q + 1] = t.y; v[4 * q + 2] = t.z; v[4 * q + 3] = t.w;
+    }
+}
+__device__ __forceinline__ void ld16(const uint16_t* p, float (&v)[16]) {
+    const uint4 u0 = reinterpret_cast<const uint4*>(p)[0], u1 = reinterpret_cast<const uint4*>(p)[1];
+    const uint32_t words[8] = {u0.x, u0.y, u0.z, u0.w, u1.x, u1.y, u1.z, u1.w};
+#pragma unroll
+    for (int q = 0; q < 8; ++q) {
+        const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&words[q]));
+        v[2 * q] = f.x; v[2 * q + 1] = f.y;
+    }
+}
+
+template <int NBL, bool TOKENS, bool TWO = false, class XT = float>
+__global__ void quantize_kernel(const XT* __restrict__ x, const int32_t* __restrict__ ids,
                                 const int32_t* __restrict__ bounds, const int32_t* __restrict__ tile_off, int n,
                                 uint8_t* __restrict__ a4, float* __restrict__ gs, int cols, int64_t ld, int64_t rows) {
     const int lane = threadIdx.x & 31;
@@ -180,7 +198,7 @@ __global__ void quantize_kernel(const float* __restrict__ x, const int32_t* __re
         rr = (int) (pos % kTileTokens);
     }
     const int nkt = (cols + kKTile - 1) / kKTile * (TWO ? 2 : 1), nb = cols / 16;
-    const float* xr = x + (ids ? ids[r] : r) * ld;
+    const XT* xr = x + (ids ? ids[r] : r) * ld;
     float bm[NBL];
     float amax = 0.0f;
 #pragma unroll
@@ -188,12 +206,10 @@ __global__ void quantize_kernel(const float* __restrict__ x, const int32_t* __re
         const int b = lane + 32 * i;
         float m = 0.0f;
         if (b < nb) {
-            const float4* p = (const float4*) (xr + 16 * b);
+            float v[16];
+            ld16(xr + 16 * b, v);
 #pragma unroll
-            for (int q = 0; q < 4; ++q) {
-                const float4 v = p[q];
-                m = fmaxf(m, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
-            }
+            for (int j = 0; j < 16; ++j) m = fmaxf(m, fabsf(v[j]));
         }
         bm[i] = m;
         amax = fmaxf(amax, m);
@@ -214,15 +230,10 @@ __global__ void quantize_kernel(const float* __restrict__ x, const int32_t* __re
         const float sd_g = sd * g;
         const float raw_inv = sd_g > 0.0f ? 1.0f / sd_g : 0.0f;
         const float inv = isfinite(raw_inv) ? raw_inv : 0.0f;
-        const float4* p = (const float4*) (xr + 16 * b);
         uint32_t w[2] = {0, 0};
         if constexpr (TWO) {
             float x[16];
-#pragma unroll
-            for (int q = 0; q < 4; ++q) {
-                const float4 t = p[q];
-                x[4 * q] = t.x; x[4 * q + 1] = t.y; x[4 * q + 2] = t.z; x[4 * q + 3] = t.w;
-            }
+            ld16(xr + 16 * b, x);
             e2m1_block(x, inv, w);
             {   // the second term: the residual, its own E4M3 scale per 16 (largest |value| to 6)
                 const float m2 = e2m1_residual(x, w, sd_g);
@@ -253,11 +264,9 @@ __global__ void quantize_kernel(const float* __restrict__ x, const int32_t* __re
             }
         } else {
             float v[16];
+            ld16(xr + 16 * b, v);
 #pragma unroll
-            for (int q = 0; q < 4; ++q) {
-                const float4 t = p[q];
-                v[4 * q] = t.x * inv; v[4 * q + 1] = t.y * inv; v[4 * q + 2] = t.z * inv; v[4 * q + 3] = t.w * inv;
-            }
+            for (int j = 0; j < 16; ++j) v[j] *= inv;
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
                 unsigned short c;
@@ -1558,6 +1567,16 @@ void quantize_f16(const uint16_t* x, const int32_t* bounds, const int32_t* tile_
     else if (cols == 512) quantize_f16_kernel<1><<<grid, 256, 0, s>>>(x, bounds, tile_off, n, (uint8_t*) a4, gs, (int) cols, ld, rows);
     else { basalt::log::error("basalt", "prefill fp4: %lld fp16 columns", (long long) cols); std::exit(1); }
     ck(cudaGetLastError(), "quantize_f16");
+}
+
+void quantize_tokens_f16(const uint16_t* x, int64_t tokens, int64_t cols, int64_t ld, void* a4, float* gs, void* stream) {
+    if (tokens <= 0) return;
+    const unsigned grid = (unsigned) ((tokens + 7) / 8);
+    const cudaStream_t s = (cudaStream_t) stream;
+    if (cols == 2560) quantize_kernel<5, true, false, uint16_t><<<grid, 256, 0, s>>>(x, nullptr, nullptr, nullptr, 0, (uint8_t*) a4, gs, (int) cols, ld, tokens);
+    else if (cols == 2048) quantize_kernel<4, true, false, uint16_t><<<grid, 256, 0, s>>>(x, nullptr, nullptr, nullptr, 0, (uint8_t*) a4, gs, (int) cols, ld, tokens);
+    else { basalt::log::error("basalt", "prefill fp4: %lld FP16 token columns", (long long) cols); std::exit(1); }
+    ck(cudaGetLastError(), "quantize tokens f16");
 }
 
 size_t token_bytes(int64_t tokens, int64_t cols) { return (size_t) tokens * (size_t) (cols / 2 + cols / 16); }

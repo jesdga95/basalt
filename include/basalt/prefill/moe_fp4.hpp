@@ -49,6 +49,8 @@ size_t token_bytes(int64_t tokens, int64_t cols);
 /// gs[tokens]: the same codes and scales quantize() gives every row that reads that token.
 void quantize_tokens(const float* x, int64_t tokens, int64_t cols, int64_t ld, void* a4, float* gs, void* stream,
                      bool two = false);
+/// quantize_tokens (one term) from FP16 rows (uint16_t bits, `ld` values apart).
+void quantize_tokens_f16(const uint16_t* x, int64_t tokens, int64_t cols, int64_t ld, void* a4, float* gs, void* stream);
 
 /// n experts' products: expert j's matrix [w_rows, w_cols] of NVFP4 blocks starts at blob[j] + w_off; its rows
 /// [bounds[j], bounds[j+1]) of the planes go to dst rows of the same indices (dst + row * ld_dst).  The result is the

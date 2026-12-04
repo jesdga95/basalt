@@ -402,6 +402,14 @@ bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::
 int64_t Prefill::chunk() const { return impl_->T; }
 
 void Prefill::set_pinned_share(double share) { g_pinned_share = share; }
+float* Prefill::Impl::mixed32(int64_t T, void* stream) {
+    if (!mixed32_ok) {
+        h_to_f(mixed_h, mixed, T * N, stream);
+        mixed32_ok = true;
+    }
+    return mixed;
+}
+
 void Prefill::set_stream_all_min(int64_t tokens) { g_stream_all_min = tokens; }
 void Prefill::set_cpu_pool(kernels::cpu::ExpertPool* pool) { cpu_pool_ = pool; }
 void Prefill::set_cpu_share(double share) { impl_->cpu_share_now = std::max(0.0, std::min(share, 1.0)); }
