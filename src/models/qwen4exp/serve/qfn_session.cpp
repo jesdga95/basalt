@@ -326,6 +326,9 @@ void QfnSession::end_prompt() {
     reading_ = false;
     std::string err;
     if (!e_.read_finish(b_, err)) basalt::log::warn("basalt serve", "the prompt path's buffers: %s", err.c_str());
+    // the prompt's pictures are read: the slot's text cells rotate by the shifted identity rows, and its range of the
+    // image position table is the next picture read's
+    if (!e_.mrope_host.empty()) (void) e_.vis_set(b_, e_.vis_slot[(size_t) b_].imgs, false, err);
     // a request decoded alone starts its adaptation from the experts its own prompt routed to
     if (!e_.drive.d.usage.empty() && e_.stages.empty()) {
         std::vector<uint32_t> hist;

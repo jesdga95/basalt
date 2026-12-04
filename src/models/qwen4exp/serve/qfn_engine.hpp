@@ -332,9 +332,13 @@ private:
     std::vector<const float*> row_ptr{};   ///< the prompt path's rows of a picture, by position
 
     // ---- the vision path: pictures' rows, and each slot's rows of the image position table
-    struct VisImg { int32_t start = 0, n = 0, nx = 0, ny = 0; };   ///< a picture's rows [start, start + n) and their grid
+    struct VisImg {   ///< a picture's rows [start, start + n) and their grid
+        int32_t start = 0, n = 0, nx = 0, ny = 0;
+        bool grid() const { return nx > 0 && ny > 0 && (int64_t) nx * ny == n; }
+    };
     struct SlotVision {
         int range = 0;                 ///< the table's rows this slot's rotary positions read (0: the identity rows)
+        int32_t off = 0;               ///< its rotary offset: range * cells with a range, else its pictures' shift
         std::vector<VisImg> imgs;      ///< the pictures in its conversation, by position
     };
     static constexpr int kVisMaxImages = 256;   ///< pictures a slot's running state names
@@ -343,9 +347,11 @@ private:
     bool embedding_read_ = false;      ///< the read in hand is a picture's rows (its picture is already in the slot's list)
     bool read_no_split_ = false;       ///< the read in hand needs the main card alone (pictures, a slot's own table rows)
     int64_t mrope_cells() const { return o.max_context + 64; }
-    /// slot b's rotary offset into the image position table: its range's first row (0: the identity rows)
-    int32_t vis_rope_offset(int b) const { return mrope_host.empty() ? 0 : (int32_t) (vis_slot[(size_t) b].range * mrope_cells()); }
-    bool vis_set(int b, std::vector<VisImg> imgs, std::string& e);
+    /// slot b's rotary offset into the image position table (SlotVision::off; 0: the identity rows)
+    int32_t vis_rope_offset(int b) const { return mrope_host.empty() ? 0 : vis_slot[(size_t) b].off; }
+    /// The slot's pictures as given. `rows`: a read of picture rows is ahead, so the slot takes a range of the table; else
+    /// it gives its range back and reads the identity rows shifted by its pictures (the rows of every text cell past them).
+    bool vis_set(int b, std::vector<VisImg> imgs, bool rows, std::string& e);
     void vis_select(int b);            ///< the prompt path reads the table rows of slot b (the current device and every stage's)
     void vis_unselect();
     std::vector<VisImg> vis_head_imgs(int b, int64_t pos) const;
