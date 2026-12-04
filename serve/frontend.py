@@ -692,7 +692,12 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
                     raise ValueError("tool_calls must be a list of objects (each with a \"function\" object)")
                 args = fn.get("arguments")
                 if isinstance(args, str):               # the template needs a mapping
-                    args = json.loads(args) if args.strip() else {}
+                    # a call the model left unparsable (cut off, unescaped) is history like any other: it goes to
+                    # the template as written, beside the client's error result, so the model sees what it sent
+                    try:
+                        args = json.loads(args) if args.strip() else {}
+                    except json.JSONDecodeError:
+                        pass
                 calls.append(_checked_tool_call(
                     {"function": {"name": fn.get("name"), "arguments": args}, "_call_id": c.get("id")},
                     "each tool call"))
