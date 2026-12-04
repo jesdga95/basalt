@@ -686,11 +686,26 @@ class Startup(unittest.TestCase):
                 super().__init__(*a)
                 made.append(self)
         real_sleep = time.sleep
+        real_thread = threading.Thread
+        checks = []                                     # the thread that runs the start's model checks
+
+        def thread(*a, **k):
+            t = real_thread(*a, **k)
+            if k.get("name") == "register":
+                checks.append(t)
+            return t
 
         def sleep(seconds):
             if threading.current_thread() is not threading.main_thread():
                 return real_sleep(seconds)               # the helper threads' own waits
             if made[0].done:
+                # the checks are over: join the thread that ran them, so nothing it records is still in flight.  A start
+                # that failed (`fatal`) is then left to main()'s own loop, which returns 2 for it - interrupting here
+                # would race it and hand back 0 (issue #1252).
+                if checks:
+                    checks[0].join(30)
+                    if made[0].fatal is not None:
+                        return
                 raise KeyboardInterrupt
             real_sleep(0.01)
         with tempfile.TemporaryDirectory() as d:
@@ -708,7 +723,8 @@ class Startup(unittest.TestCase):
                     mock.patch.object(server, "model_plan", side_effect=plan or (lambda *a: {"devices": "0", "cards": [{"smi": 0}]})) as p, \
                     mock.patch.object(server, "flag_refused", side_effect=refused or (lambda *a: False)), \
                     mock.patch.object(server, "engine_flags_of", return_value={"--kv", "--max-context", "--spec", "--pool-workers"}), \
-                    mock.patch.object(server, "Registry", Spy), mock.patch.object(server.time, "sleep", sleep), \
+                    mock.patch.object(server, "Registry", Spy), mock.patch.object(server.threading, "Thread", thread), \
+                    mock.patch.object(server.time, "sleep", sleep), \
                     mock.patch.object(server, "serve", side_effect=listen or (lambda *a, **k: mock.MagicMock())):
                 try:
                     code = server.main()
