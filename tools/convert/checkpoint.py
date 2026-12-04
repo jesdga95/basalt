@@ -824,8 +824,9 @@ def tokenizer_kv(ck: Checkpoint, pre_name: str = "qwen35", split: str = QWEN35_H
         if v is not None:
             kv[f"tokenizer.ggml.{k}_token_id"] = int(v)
     kv["tokenizer.ggml.add_bos_token"] = bool(tcfg.get("add_bos_token", False))
-    tpl = d / "chat_template.jinja"
-    template = tpl.read_text(encoding="utf-8") if tpl.is_file() else tcfg.get("chat_template")
+    # the template beside the tokenizer.json read (tokenizer-compat/ in a Qwen4 release), else the root's
+    tpl = next((p for p in (td / "chat_template.jinja", d / "chat_template.jinja") if p.is_file()), None)
+    template = tpl.read_text(encoding="utf-8") if tpl is not None else tcfg.get("chat_template")
     if template:
         kv["tokenizer.chat_template"] = template
     return kv

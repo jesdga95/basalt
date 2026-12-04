@@ -286,7 +286,8 @@ class StandalonePackTest(unittest.TestCase):
 class Qwen4TokenizerTest(unittest.TestCase):
     """Qwen4's tokenizer.json sets ignore_merges (tiktoken-encoded) and may sit in tokenizer-compat/: the pack names `qwen4`."""
 
-    def kv(self, compat: bool, ignore_merges: bool):
+    def kv(self, compat: bool, ignore_merges: bool, templates: dict | None = None):
+        """`templates`: chat_template.jinja text by folder ("" the root, "tokenizer-compat")."""
         with tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp)
             spec, _ = build(d)
@@ -299,6 +300,9 @@ class Qwen4TokenizerTest(unittest.TestCase):
                 (d / "tokenizer.json").unlink()
             else:
                 (d / "tokenizer.json").write_text(json.dumps(tj))
+            for where, text in (templates or {}).items():
+                (d / where).mkdir(exist_ok=True)
+                (d / where / "chat_template.jinja").write_text(text)
             return C.tokenizer_kv(C.Checkpoint(d), n_vocab=spec.vocab)
 
     def test_ignore_merges_names_qwen4(self):
@@ -309,6 +313,21 @@ class Qwen4TokenizerTest(unittest.TestCase):
 
     def test_without_ignore_merges_it_stays_qwen35(self):
         self.assertEqual(self.kv(False, False)["tokenizer.ggml.pre"], "qwen35")
+
+    def test_compat_directory_template_is_read(self):
+        kv = self.kv(True, True, {"tokenizer-compat": "compat"})
+        self.assertEqual(kv["tokenizer.chat_template"], "compat")
+
+    def test_compat_template_goes_with_the_compat_tokenizer(self):
+        kv = self.kv(True, True, {"": "root", "tokenizer-compat": "compat"})
+        self.assertEqual(kv["tokenizer.chat_template"], "compat")
+
+    def test_root_template_is_read(self):
+        self.assertEqual(self.kv(False, True, {"": "root"})["tokenizer.chat_template"], "root")
+        self.assertEqual(self.kv(True, True, {"": "root"})["tokenizer.chat_template"], "root")
+
+    def test_no_template_leaves_it_out(self):
+        self.assertNotIn("tokenizer.chat_template", self.kv(True, True))
 
 
 class NoPleTest(unittest.TestCase):
