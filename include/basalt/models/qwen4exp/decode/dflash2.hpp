@@ -31,9 +31,10 @@ namespace basalt::core {
 
 class NativeHead;
 
-/// The drafter's projections on the device.  Rounding changes only the drafts (the target verifies each one), never the
-/// output.  Nvfp4: q, k, v, o, gate, up and down in NVFP4 planes rounded from their Q8_0 (an fp16 scale per 32 values),
-/// fc and the convolutions in Q8 planes of that Q8_0.  The selector stays BF16.
+/// The drafter's projections on the device.  Rounding changes the drafts; the target verifies each one.  The drafts set
+/// the verify windows' widths, which can resolve a near-tie differently, and the memory the rounding frees can move the
+/// expert tiers and conversation caches.  Nvfp4: q, k, v, o, gate, up and down in NVFP4 planes rounded from their Q8_0
+/// (an fp16 scale per 32 values), fc and the convolutions in Q8 planes of that Q8_0.  The selector stays BF16.
 enum class Dflash2Weights { Bf16, Nvfp4 };
 /// --dflash2-weights' value (bf16 or nvfp4).
 inline Dflash2Weights dflash2_weights_of(const std::string& v) {

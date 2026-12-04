@@ -18,7 +18,7 @@ What the `qwen4exp` pack of Qwen4-35B-A3B costs against the BF16 model. Where ea
 | n-gram table (PLE) | Q8_0 |
 | Output head, token embedding | Q8_0 |
 | MTP drafter | Q8_0 and BF16 dense; Q2_0 experts |
-| DFlash 2 drafter | q, k, v, o, gate, up, down NVFP4 (rounded at load from their Q8_0); fc and convolutions Q8_0; selector BF16 (drafts only: the target verifies every draft) |
+| DFlash 2 drafter | q, k, v, o, gate, up, down NVFP4 (rounded at load from their Q8_0); fc and convolutions Q8_0; selector BF16 (the target verifies every draft; the drafts set the verify widths, so near-tie tokens can differ) |
 | KV cache | fp16 (default) or int8 |
 
 ## Quality against BF16
