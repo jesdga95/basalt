@@ -110,13 +110,6 @@ Result QfnEngine::solo_window(int b, const basalt::model::DecodeRequest& r) {
         if (pipe_on) ver_b.set_solo_rope_offset(ro);
         if (mtp_on) mtp.set_rope_offset(mtp.main_store(), ro);
     }
-    if (solo_rule_on_) {   // a round runs from one window's start to the next's: the last window's rows priced it
-        const auto now = std::chrono::steady_clock::now();
-        const double ms = std::chrono::duration<double, std::milli>(now - solo_w0_).count();
-        if (solo_wT_ > 0 && r.pos > 0 && ms < 50.0) solo_rule_.observe_ms(solo_wT_, ms);
-        solo_w0_ = now;
-        solo_wT_ = r.n_tokens;
-    }
     drive.d.layers = 0;
     drive.d.experts = 0;
     drive.d.failed = false;
@@ -159,6 +152,13 @@ Result QfnEngine::solo_draft(int32_t anchor, int64_t pos, int n) {
     mtp.set_cum_th(solo_cum_.th());
     mtp.set_host_th(solo_cum_.th());
     if (solo_rule_on_) {
+        // a round runs from one draft's start to the next's: its chain and the window it drew, priced by that
+        // window's rows (timed from window start to window start, a window's drafts would price the one before it)
+        const auto now = std::chrono::steady_clock::now();
+        const double ms = std::chrono::duration<double, std::milli>(now - solo_w0_).count();
+        if (solo_dpos_ >= 0 && solo_pos_ == solo_dpos_ && solo_T_ > 0 && ms < 50.0) solo_rule_.observe_ms(solo_T_, ms);
+        solo_w0_ = now;
+        solo_dpos_ = pos;
         solo_rule_.fill(solo_rule_now_);
         mtp.set_rule(&solo_rule_now_);
     }

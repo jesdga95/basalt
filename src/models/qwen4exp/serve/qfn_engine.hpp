@@ -508,7 +508,7 @@ private:
     basalt::core::DraftRuleAdapt solo_rule_{};
     basalt::core::DraftRule solo_rule_now_{};   // the rule the last chain ran by
     std::chrono::steady_clock::time_point solo_w0_{};
-    int solo_wT_ = 0;   // the last solo window's rows (0: none timed yet)
+    int64_t solo_dpos_ = -1;   // where the last timed draft started (the window after it starts there)
     // ---- what a slot's session asks of the engine (qfn_slots.cpp)
     basalt::core::SessionState& slot_state(int b);
     bool zero_slot(int b, std::string& e);
