@@ -11,7 +11,7 @@ What the `qwen4exp` pack of Qwen4-35B-A3B costs against the BF16 model. Where ea
 
 | Stage | Format |
 | --- | --- |
-| Routed experts | NVFP4 (E2M1 codes, UE4M3 scales per 16 values, an FP32 scale per matrix): Model Optimizer's rule from BF16, or the checkpoint's own codes and scales for an NVFP4 checkpoint |
+| Routed experts | NVFP4 (E2M1 codes, UE4M3 scales per 16 values, an FP32 scale per matrix): from BF16 or FP8, per 16 values the UE4M3 scale of least squared error among half to four times amax / 6 (`--expert-stats` weighs each column's error by the mean square of its inputs); an NVFP4 checkpoint's own codes and scales |
 | Dense projections (attention, GDN, QSA, shared expert) | Q6_K or Q8_0 |
 | Router, GDN alpha/beta, indexer, PLE key/value | BF16 as stored |
 | Hyper-connections | int8 copy, one fp16 scale per 32 inputs (`hc8`) |

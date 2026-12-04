@@ -130,17 +130,20 @@ def nvfp4_rows(codes: np.ndarray, scales: np.ndarray) -> np.ndarray:
     return out.reshape(-1)
 
 
-def nvfp4_quantize(w: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.float32]:
+def nvfp4_quantize(w: np.ndarray, col_weight: np.ndarray | None = None,
+                   hessian: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray, np.float32]:
     """A float matrix [rows, cols] (cols a multiple of 16) -> Model Optimizer's NVFP4 tensors: (codes U8 [rows, cols/2],
     UE4M3 scales U8 [rows, cols/16], the FP32 matrix scale).  The matrix scale is amax / (6 * 448); each block of 16
-    values takes the UE4M3 scale of least squared error among half to four times amax(block) / 6, and a value the
-    nearest E2M1 magnitude (checkpoint_qwen35.fp4q_rows)."""
+    values takes the UE4M3 scale of least squared error among half to four times amax(block) / 6, each column's error
+    weighed by `col_weight` [cols] when given, and a value the nearest E2M1 magnitude (checkpoint_qwen35.fp4q_rows).
+    With `hessian` [cols, cols] (the inputs' second moment) the values are rounded column by column with error feedback
+    instead (checkpoint_qwen35.fp4q_gptq), the scales weighed by its diagonal."""
     import checkpoint_qwen35 as Q35      # it imports this module
     w = np.asarray(w, dtype=np.float32)
     if w.shape[1] % 16:
         raise S.ConvertError(f"an NVFP4 matrix has a multiple of 16 columns, not {w.shape[1]}")
     s2 = Q35.fp4q_global(float(np.abs(w).max()))
-    codes, sc = Q35.fp4q_rows(w, s2)
+    codes, sc = Q35.fp4q_rows(w, s2, col_weight) if hessian is None else Q35.fp4q_gptq(w, s2, hessian)
     return codes, sc, s2
 
 
@@ -190,10 +193,13 @@ def _scales(ent) -> np.ndarray:
 def _expert_job(args):
     """Blobs of experts [s, s + n) of one layer: [gate | up | down] blocks, and for NVFP4 the FP32 scale tail."""
     entries, n = args[0], args[1]
+    weights = args[2] if len(args) > 2 else None      # per expert (gate/up, down) column weights
+    corr = args[3] if len(args) > 3 else None         # the layer's (gate/up, down) input correlation matrices
+    down_h = args[4] if len(args) > 4 else None       # per expert, its own down input second moment
     out = []
     for e in range(n):
         parts, tail = [], []
-        for ent in entries[e]:
+        for r, ent in enumerate(entries[e]):
             if ent[0] in ("bf16", "fp8b"):     # a BF16 or block-FP8 matrix, quantized here
                 if ent[0] == "bf16":
                     _, (wp, wo, (rows, cols)) = ent
@@ -209,7 +215,14 @@ def _expert_job(args):
                     x = fp8_block_dequant(codes, sc, np.arange(rows), cols)
                 if not np.isfinite(x).all():
                     return f"an expert matrix with a non-finite value at {wp.name}+{wo}"
-                w, sc, s2 = nvfp4_quantize(x)
+                cw = None if weights is None else weights[e][r // 2]
+                if r == 2 and down_h is not None:
+                    w, sc, s2 = nvfp4_quantize(x, hessian=down_h[e])
+                elif corr is None:
+                    w, sc, s2 = nvfp4_quantize(x, cw)
+                else:      # the expert's second moment: its own mean squares on the layer's correlations
+                    sq = np.sqrt(cw.astype(np.float64))
+                    w, sc, s2 = nvfp4_quantize(x, hessian=sq[:, None] * corr[r // 2] * sq[None, :])
                 tail.append(s2)
                 parts.append(nvfp4_rows(w, sc))
                 continue
@@ -232,6 +245,53 @@ def _expert_job(args):
 
 
 bounded_imap = S.bounded_imap
+STATS_PRIOR = 16       # routed tokens' worth of the layer's mean statistics added to each expert's own
+
+
+def expert_stats(path: str, n_layers: int, n_expert: int, hidden: int, ff: int):
+    """The routed experts' input statistics (a .npz: per layer l, x2_l [experts, hidden] the sum of x^2 over the tokens
+    routed to each expert at its gate and up input, h2_l [experts, ff] the same at its down input, n_l [experts] those
+    tokens) -> per-column weights ([layer][expert] gate/up [hidden], [layer][expert] down [ff], float32, mean 1): each
+    expert's mean square, with STATS_PRIOR tokens of the layer's mean square added so a rarely routed expert leans on
+    its layer. A file that also holds cx_l [hidden, hidden] and ch_l [ff, ff], the layer's sums of x x^T and h h^T over
+    every routed token, adds per layer those matrices' correlations (float64): the rounding then feeds each column's
+    error forward (nvfp4_quantize's hessian), each expert's second moment taken as its mean squares on them; and one that
+    holds hh_l [experts, ff, ff], each expert's own sum of h h^T, gives the down matrices that second moment instead
+    (with STATS_PRIOR tokens of the layer's)."""
+    try:
+        z = np.load(path)
+    except (OSError, ValueError) as err:
+        raise S.ConvertError(f"--expert-stats {path}: {err}")
+    full, own = "cx_0" in z, "hh_0" in z
+    out = ([], [], [] if full else None, [] if own else None)
+    for l in range(n_layers):
+        try:
+            x2, h2, n = (np.asarray(z[f"{k}_{l}"], np.float64) for k in ("x2", "h2", "n"))
+        except KeyError as err:
+            raise S.ConvertError(f"--expert-stats {path}: no {err.args[0]}")
+        if x2.shape != (n_expert, hidden) or h2.shape != (n_expert, ff) or n.shape != (n_expert,):
+            raise S.ConvertError(f"--expert-stats {path}: layer {l} has shapes {x2.shape} {h2.shape} {n.shape}")
+        if not (np.isfinite(x2).all() and np.isfinite(h2).all()) or (x2 < 0).any() or (h2 < 0).any() or n.sum() <= 0:
+            raise S.ConvertError(f"--expert-stats {path}: layer {l} has a negative or non-finite sum, or no tokens")
+        for s, dst in ((x2, out[0]), (h2, out[1])):
+            c = (s + STATS_PRIOR * s.sum(0) / n.sum()) / (n + STATS_PRIOR)[:, None]
+            dst.append((c / c.mean(1, keepdims=True)).astype(np.float32))
+        if full:
+            pair = []
+            for k, m in (("cx", hidden), ("ch", ff)):
+                c = np.asarray(z[f"{k}_{l}"], np.float64)
+                if c.shape != (m, m) or not np.isfinite(c).all():
+                    raise S.ConvertError(f"--expert-stats {path}: {k}_{l} is not a finite [{m}, {m}] matrix")
+                d = np.sqrt(np.maximum(np.diag(c), 1e-30))
+                pair.append(c / d[:, None] / d[None, :])
+            out[2].append(tuple(pair))
+        if own:
+            hh = np.asarray(z[f"hh_{l}"], np.float32)
+            if hh.shape != (n_expert, ff, ff) or not np.isfinite(hh).all():
+                raise S.ConvertError(f"--expert-stats {path}: hh_{l} is not a finite [{n_expert}, {ff}, {ff}] array")
+            mean = hh.sum(0) / np.float32(n.sum())
+            out[3].append((hh + np.float32(STATS_PRIOR) * mean) / (n + STATS_PRIOR).astype(np.float32)[:, None, None])
+    return out
 
 
 class CheckpointExperts:
@@ -241,7 +301,7 @@ class CheckpointExperts:
 
     ROLES = ("gate_proj", "up_proj", "down_proj")
 
-    def __init__(self, ck: Checkpoint):
+    def __init__(self, ck: Checkpoint, stats: str | None = None):
         tc = ck.text
         self.ck = ck
         self.n_layers, self.n_expert = int(tc["num_hidden_layers"]), int(tc["num_experts"])
@@ -281,6 +341,9 @@ class CheckpointExperts:
         self.layout = [(l, self.gu_type, self.d_type, l * self.blob * self.n_expert, self.blob)
                        for l in range(self.n_layers)]
         self.total = self.n_layers * self.n_expert * self.blob
+        self.stats = None if stats is None else expert_stats(stats, self.n_layers, self.n_expert, h, ff)
+        if self.stats is not None and not self.quantized:
+            raise S.ConvertError("--expert-stats weighs the rounding of BF16 or FP8 experts; these experts are NVFP4 already")
 
     def _bf16_source(self, shapes):
         """The experts of a BF16 checkpoint, to be quantized to NVFP4 here: per-expert `{e}.{role}.weight` BF16 matrices,
@@ -363,10 +426,15 @@ class CheckpointExperts:
         for l in range(self.n_layers):
             for s in range(0, self.n_expert, group):
                 n = min(group, self.n_expert - s)
-                yield self.entries[l][s:s + n], n
+                if self.stats is None:
+                    yield self.entries[l][s:s + n], n
+                    continue
+                w = [(self.stats[0][l][e], self.stats[1][l][e]) for e in range(s, s + n)]
+                yield (self.entries[l][s:s + n], n, w, None if self.stats[2] is None else self.stats[2][l],
+                       None if self.stats[3] is None else self.stats[3][l][s:s + n])
 
     def chunks(self, pool, group: int | None = None, depth: int = 32):
-        for b in bounded_imap(pool, _expert_job, ((e, n) for e, n in self.jobs(group or 32)), depth):
+        for b in bounded_imap(pool, _expert_job, self.jobs(group or 32), depth):
             if isinstance(b, str):
                 raise S.ConvertError(b)
             yield b
@@ -1132,7 +1200,7 @@ class CheckpointMtp:
     tuned = None
     tuned_sha256 = None
 
-    def __init__(self, ck: Checkpoint):
+    def __init__(self, ck: Checkpoint, stats: str | None = None):
         tc = ck.text
         self.ck = ck
         self.h, self.ff, self.ne = int(tc["hidden_size"]), int(tc["moe_intermediate_size"]), int(tc["num_experts"])

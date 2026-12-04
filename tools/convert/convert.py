@@ -742,7 +742,7 @@ def from_checkpoint(a) -> None:
         is_dense = ck.text.get("model_type") in Q4.DENSE_TYPES      # the dense architecture: a gated MLP, no routed experts
         if is_dense and base is not None:
             die("a dense qwen4 checkpoint takes no BASE: it has no drafter or vision sections to copy")
-        experts = None if is_dense else C.CheckpointExperts(ck)
+        experts = None if is_dense else C.CheckpointExperts(ck, a.expert_stats)
         dense_src = C.CheckpointDense(ck, q6k)
         # a pack made with a BASE has Flash-Next's n-gram row width; one made from the checkpoint alone has the config's
         # a Qwen4-MoE config may have no per-layer embeddings, or several layers with one n-gram table each
@@ -1211,6 +1211,11 @@ def main():
     ap.add_argument("--compat-bf16", action="store_true",
                     help="convert small projections stored in another form to BF16 (rounds)")
     ap.add_argument("--no-vision", action="store_true")
+    ap.add_argument("--expert-stats", metavar="STATS.npz",
+                    help="round each routed expert to NVFP4 against its inputs' statistics (tools/convert/"
+                         "qwen4_expert_stats.py; see checkpoint.expert_stats): mean squares weigh each column's error, "
+                         "and second moments, when the file has them, feed each column's error forward (GPTQ); a BF16 or "
+                         "FP8 checkpoint")
     ap.add_argument("--ple-q", choices=("iq4_nl", "q8_0"), default="q8_0",
                     help="the PLE n-gram table's rows: iq4_nl (90 B/row, what the engine calls the model's own format "
                          "and 24 GiB smaller) or q8_0 (170 B/row, the default; the FP8 source is re-rounded either way)")

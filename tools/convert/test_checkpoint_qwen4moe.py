@@ -257,6 +257,90 @@ class Bf16ExpertsTest(unittest.TestCase):
         tail = np.frombuffer(per[ex.blob * 2 - S.NVFP4_TAIL:ex.blob * 2], "<f4")
         self.assertEqual(tail[1], s2)
 
+    def test_expert_stats_weigh_each_column(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            spec, vals = build(d, experts="bf16")
+            rng = np.random.default_rng(5)
+            L, E, h, ff = spec.layers, spec.experts, spec.hidden, spec.moe_ff
+            z = {}
+            for l in range(L):
+                n = rng.integers(0, 50, E).astype(np.float64)
+                z[f"x2_{l}"] = rng.uniform(0, 4, (E, h)) * n[:, None]
+                z[f"h2_{l}"] = rng.uniform(0, 4, (E, ff)) * n[:, None]
+                z[f"n_{l}"] = n
+            np.savez(d / "stats.npz", **z)
+            ex = C.CheckpointExperts(C.Checkpoint(d), str(d / "stats.npz"))
+            with multiprocessing.Pool(2) as pool:
+                got = b"".join(ex.chunks(pool, group=E))
+        l, e = L - 1, 1
+        x2, h2, n = z[f"x2_{l}"], z[f"h2_{l}"], z[f"n_{l}"]
+        cw = [(s[e] + C.STATS_PRIOR * s.sum(0) / n.sum()) / (n[e] + C.STATS_PRIOR) for s in (x2, h2)]
+        cw = [(c / c.mean()).astype(np.float32) for c in cw]
+        base = (l * E + e) * ex.blob
+        p = PREFIX + f"layers.{l}.mlp.experts.{e}."
+        up = C.nvfp4_rows(*C.nvfp4_quantize(vals[p + "up_proj.weight"], cw[0])[:2]).tobytes()
+        off = base + ff * S.nvfp4_row_bytes(h)
+        self.assertEqual(got[off:off + len(up)], up)
+        down = C.nvfp4_rows(*C.nvfp4_quantize(vals[p + "down_proj.weight"], cw[1])[:2]).tobytes()
+        off = base + 2 * ff * S.nvfp4_row_bytes(h)
+        self.assertEqual(got[off:off + len(down)], down)
+        plain = C.nvfp4_rows(*C.nvfp4_quantize(vals[p + "down_proj.weight"])[:2]).tobytes()
+        self.assertNotEqual(down, plain)
+
+    def test_expert_stats_with_second_moments_feed_errors_forward(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            spec, vals = build(d, experts="bf16")
+            rng = np.random.default_rng(6)
+            L, E, h, ff = spec.layers, spec.experts, spec.hidden, spec.moe_ff
+            z = {}
+            for l in range(L):
+                n = rng.integers(1, 50, E).astype(np.float64)
+                z[f"x2_{l}"] = rng.uniform(0.5, 4, (E, h)) * n[:, None]
+                z[f"h2_{l}"] = rng.uniform(0.5, 4, (E, ff)) * n[:, None]
+                z[f"n_{l}"] = n
+                a, b = rng.normal(size=(h, 2 * h)), rng.normal(size=(ff, 2 * ff))
+                z[f"cx_{l}"], z[f"ch_{l}"] = a @ a.T, b @ b.T
+                hb = rng.normal(size=(E, ff, 2 * ff))
+                z[f"hh_{l}"] = np.einsum("eij,ekj->eik", hb, hb)
+            np.savez(d / "stats.npz", **z)
+            ex = C.CheckpointExperts(C.Checkpoint(d), str(d / "stats.npz"))
+            with multiprocessing.Pool(2) as pool:
+                got = b"".join(ex.chunks(pool, group=E))
+        l, e = 0, 1
+        n = z[f"n_{l}"]
+        c = (z[f"x2_{l}"][e] + C.STATS_PRIOR * z[f"x2_{l}"].sum(0) / n.sum()) / (n[e] + C.STATS_PRIOR)
+        sq = np.sqrt((c / c.mean()).astype(np.float32).astype(np.float64))
+        cx = z[f"cx_{l}"]
+        dg = np.sqrt(np.diag(cx))
+        hx = sq[:, None] * (cx / dg[:, None] / dg[None, :]) * sq[None, :]
+        p = PREFIX + f"layers.{l}.mlp.experts.{e}."
+        base = (l * E + e) * ex.blob
+        up = C.nvfp4_rows(*C.nvfp4_quantize(vals[p + "up_proj.weight"], hessian=hx)[:2]).tobytes()
+        off = base + ff * S.nvfp4_row_bytes(h)
+        self.assertEqual(got[off:off + len(up)], up)
+        hh = z[f"hh_{l}"].astype(np.float32)
+        hd = (hh[e] + np.float32(C.STATS_PRIOR) * (hh.sum(0) / np.float32(n.sum()))) / np.float32(n[e] + C.STATS_PRIOR)
+        down = C.nvfp4_rows(*C.nvfp4_quantize(vals[p + "down_proj.weight"], hessian=hd)[:2]).tobytes()
+        off = base + 2 * ff * S.nvfp4_row_bytes(h)
+        self.assertEqual(got[off:off + len(down)], down)
+
+    def test_error_feedback_lowers_the_weighted_error(self):
+        rng = np.random.default_rng(7)
+        K = 256
+        a = rng.normal(size=(K, 16))
+        x = rng.normal(size=(4000, 16)) @ a.T + 0.3 * rng.normal(size=(4000, K))
+        hs = x.T @ x / len(x)
+        w = (rng.normal(size=(64, K)) * 0.02).astype(np.float32)
+
+        def err(codes, sc, s2):
+            v = np.empty(w.shape, np.float32)
+            v[:, 0::2], v[:, 1::2] = C.E2M1[codes & 15], C.E2M1[codes >> 4]
+            dlt = (v * np.repeat(C.E4M3[sc], 16, axis=1) * s2 - w).astype(np.float64)
+            return np.einsum("ij,jk,ik->", dlt, hs, dlt)
+        self.assertLess(err(*C.nvfp4_quantize(w, hessian=hs)), 0.8 * err(*C.nvfp4_quantize(w, np.diag(hs))))
+
     def test_quantizer_round_trip(self):
         rng = np.random.default_rng(1)
         w = (rng.normal(size=(16, 128)) * 0.02).astype(np.float32)
