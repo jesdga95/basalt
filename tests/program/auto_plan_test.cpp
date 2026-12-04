@@ -69,13 +69,14 @@ int main() {
         AutoInputs in = base(128, false);
         in.hybrid = true; in.p_cores = 8; in.e_cores = 16; in.worker_cores = 23;
         CHECK(choose_auto(in).pool_workers == 23);   // auto affinity: P-cores - 1, plus the E-cores
+        CHECK(choose_auto(in).pool_workers_low == 15);   // measured against P-cores - 1 plus half the E-cores
         in.given.pool_affinity = true; in.given.pool_affinity_value = AutoAffinity::All;
-        CHECK(choose_auto(in).pool_workers == 23);
+        CHECK(choose_auto(in).pool_workers == 23 && choose_auto(in).pool_workers_low == 0);   // a given affinity: no measuring
         in.given.pool_affinity_value = AutoAffinity::PCores;
         CHECK(choose_auto(in).pool_workers == 7);
         in = base(128, false);
         in.p_cores = 8; in.e_cores = 0; in.worker_cores = 7;
-        CHECK(choose_auto(in).pool_workers == 7);   // plain CPU: every worker core
+        CHECK(choose_auto(in).pool_workers == 7 && choose_auto(in).pool_workers_low == 0);   // plain CPU: every worker core
         in.cpu_quota = 4.5;
         CHECK(choose_auto(in).pool_workers == 3);   // quota fit
         in.cpu_quota = 1.0;
@@ -85,7 +86,7 @@ int main() {
         in = base(128, false);
         in.hybrid = true; in.p_cores = 8; in.e_cores = 16; in.worker_cores = 23;
         in.cpu_quota = 5.0;
-        CHECK(choose_auto(in).pool_workers == 4);   // hybrid: the quota fit caps the P-core count
+        CHECK(choose_auto(in).pool_workers == 4 && choose_auto(in).pool_workers_low == 0);   // hybrid: the quota fit caps both counts
         in.given.pool_affinity = true; in.given.pool_affinity_value = AutoAffinity::All;
         CHECK(choose_auto(in).pool_workers == 4);   // and the all-cores count
         CHECK(auto_pool_workers(in, AutoAffinity::PCores) == 4);
@@ -121,7 +122,7 @@ int main() {
         in = base(64, true);
         in.given.pool_workers = true; in.given.pool_workers_value = 8;
         p = choose_auto(in);
-        CHECK(p.pool_workers == 8 && p.pool_workers_src == AutoSource::Given);
+        CHECK(p.pool_workers == 8 && p.pool_workers_src == AutoSource::Given && p.pool_workers_low == 0);
         CHECK_STR(auto_flags_line(p), "auto flags: peer-exclusive on, resident 40.0 GB, pool-affinity auto");
 
         // Everything given: no line.

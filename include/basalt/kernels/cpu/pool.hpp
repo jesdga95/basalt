@@ -67,6 +67,9 @@ std::vector<int> physical_cores(bool skip_first, PoolAffinity affinity = PoolAff
 /// caps the workers and the host thread together.  A pure function of the machine's counts, so a model sizes its pool
 /// without the program layer.
 int auto_pool_workers(int worker_cores, int p_cores, int e_cores, bool hybrid, double cpu_quota, PoolAffinity affinity);
+/// The smaller count the auto affinity's pool measures against auto_pool_workers on a hybrid CPU (ExpertPool's tuning):
+/// half the E-cores, under the same caps.  0 when the two are equal (not hybrid, or the caps bind both).
+int auto_pool_low_workers(int worker_cores, int p_cores, int e_cores, bool hybrid, double cpu_quota);
 /// A pool's start-up size: the threads it starts, and `low` (0: none), a smaller count it measures against them.
 struct PoolCount {
     int workers = 1;
@@ -85,8 +88,8 @@ public:
     /// The host thread joins the drain: `run()` claims jobs itself instead of spinning on `done_`, so the pool uses
     /// every core.
     explicit ExpertPool(int n_workers, PoolAffinity affinity = PoolAffinity::All);
-    /// `n.workers` threads; with `n.low` between 1 and the threads, the first start/finish pairs (the decode windows' CPU
-    /// shares) measure `n.low` active workers against all of them and keep the faster count.
+    /// `n.workers` threads; with `n.low` between 1 and the threads, the first decode windows' CPU shares measure `n.low`
+    /// active workers against all of them and keep the faster count (the tuning, below).
     ExpertPool(PoolCount n, PoolAffinity affinity);
     /// The watchdog's view of the pool: the batch, the counters, every thread's state.
     void diag(std::FILE* f) const;
@@ -111,7 +114,8 @@ public:
     /// The batch paths take turns: the protocol holds ONE batch at a time, so a pool shared by two tiers
     /// (ExpertTierSpec::shared_pool, the split's two cards) has its drivers block until the other's batch is done -
     /// which is what one worker budget for both cards means: all workers serve whichever card has CPU work.
-    void run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n);
+    /// `decode`: the layer is a decode window's CPU share, which the tuning counts (start/finish pairs always count).
+    void run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n, bool decode = false);
     /// run_split_multi_native in two halves: start publishes the layer's batch, which the workers take while the caller
     /// does other work; finish joins them and returns once every part is done. A layer of more than kMaxSplitMulti
     /// experts runs whole in start. Returns true iff the batch was left running and the caller owns the pool gate until
@@ -183,11 +187,11 @@ public:
     /// spinning forever, and the server starts it again.
     static constexpr std::chrono::seconds kStall{60};
 
-    /// **THE TUNING of a pool started with a low count** (PoolCount).  Only start/finish pairs count: they are the
-    /// decode windows' CPU shares (and a prompt's rows where they run as such windows), while a prompt's experts
-    /// batched per expert run whole batches.  A pair is timed from its start to its finish's
-    /// return - what the host waits for, overlap included - and the time is divided by the experts' bytes it read, so
-    /// the layers' different CPU shares weigh by their size.  Not per task: the task count follows the active count.
+    /// **THE TUNING of a pool started with a low count** (PoolCount).  Only decode windows' CPU shares count: every
+    /// start/finish pair (and a prompt's rows where they run as such windows), and the run_split_multi_native calls
+    /// marked `decode`; a prompt's experts batched per expert do not.  A run is timed from its start to its return -
+    /// what the host waits for, overlap included - and the time is divided by the experts' bytes it read, so the
+    /// layers' different CPU shares weigh by their size.  Not per task: the task count follows the active count.
     /// Runs go in blocks of kTuneRuns: one warm-up block with every worker (first touches, cold caches), not counted,
     /// then kTuneBlocks blocks in the order low, high, high, low, ..., which cancels a steady drift.  A decode window
     /// runs one pair per layer with CPU experts, so a block spans a window or more of the model's layers.
