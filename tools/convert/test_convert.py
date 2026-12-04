@@ -664,6 +664,43 @@ class PleFp8Test(unittest.TestCase):
         step = np.abs(ref).max(axis=1, keepdims=True) / 127.0
         self.assertTrue((np.abs(deq - ref) <= step * 0.6 + 1e-9).all())
 
+    @staticmethod
+    def _write(path, entries):
+        head, data, at = {}, b"", 0
+        for k, arr, dt in entries:
+            raw = arr.tobytes()
+            head[k] = {"dtype": dt, "shape": list(arr.shape) if arr.ndim > 1 else [1],
+                       "data_offsets": [at, at + len(raw)]}
+            data += raw
+            at += len(raw)
+        hb = json.dumps(head).encode()
+        path.write_bytes(struct.pack("<Q", len(hb)) + hb + data)
+
+    def test_reads_f32_scale(self):
+        # Model Optimizer's FP8 export stores the per-tensor scale as one F32; 0.0125 has no exact BF16 value
+        codes = np.random.default_rng(3).integers(0, 0x70, size=(4, S.PLE_DIM), dtype=np.uint8)
+        stem = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding."
+        scale = np.array([0.0125], "<f4")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "t.safetensors"
+            self._write(path, [(stem + "weight_scale", scale, "F32"), (stem + "shard_0.weight", codes, "F8_E4M3")])
+            ple = S.PleFp8(str(path))
+            self.assertEqual(ple.scale, float(scale[0]))
+            self.assertEqual(b"".join(S._ple_job(j) for j in ple.jobs()), S.fp8_rows_to_q8_0(codes, float(scale[0])))
+
+    def test_refuses_bad_scale(self):
+        # the scale is one positive BF16 or F32 value whose bytes match its dtype; anything else skews the whole table
+        codes = np.zeros((2, S.PLE_DIM), np.uint8)
+        stem = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding."
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "t.safetensors"
+            for scale, dt in [(np.array([0.0125], "<f2"), "F16"), (np.array([0.0125, 0.5], "<f4"), "F32"),
+                              (np.array([0x3C23], "<u2"), "F32"), (np.array([[0.0125]], "<f4"), "F32"),
+                              (np.array([0.0], "<f4"), "F32"), (np.array([np.inf], "<f4"), "F32")]:
+                self._write(path, [(stem + "weight_scale", scale, dt), (stem + "shard_0.weight", codes, "F8_E4M3")])
+                with self.assertRaises(S.ConvertError, msg=f"{dt} {scale}"):
+                    S.PleFp8(str(path))
+
     def test_reads_safetensors_shards(self):
         rng = np.random.default_rng(2)
         shards = [rng.integers(0, 0x70, size=(r, S.PLE_DIM), dtype=np.uint8) for r in (3, 5)]
@@ -679,17 +716,6 @@ class PleFp8Test(unittest.TestCase):
         hb = json.dumps(head).encode()
         want = b"".join(S.fp8_rows_to_q8_0(a, float(np.array([0x3C23 << 16], np.uint32).view(np.float32)[0]))
                         for a in shards)
-
-        def write(path, entries):
-            head, data, at = {}, b"", 0
-            for k, arr, dt in entries:
-                raw = arr.tobytes()
-                head[k] = {"dtype": dt, "shape": list(arr.shape) if arr.ndim > 1 else [1],
-                           "data_offsets": [at, at + len(raw)]}
-                data += raw
-                at += len(raw)
-            hb = json.dumps(head).encode()
-            path.write_bytes(struct.pack("<Q", len(hb)) + hb + data)
 
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "t.safetensors"
@@ -717,19 +743,14 @@ class PleFp8Test(unittest.TestCase):
 
             # a consolidated release spreads the shards over several files; the scale sits in one of them
             a, b = Path(tmp) / "a.safetensors", Path(tmp) / "b.safetensors"
-            write(a, [(stem + "shard_1.weight", shards[1], "F8_E4M3")])
-            write(b, [(stem + "weight_scale", scale_bf16, "BF16"), (stem + "shard_0.weight", shards[0], "F8_E4M3")])
+            self._write(a, [(stem + "shard_1.weight", shards[1], "F8_E4M3")])
+            self._write(b, [(stem + "weight_scale", scale_bf16, "BF16"),
+                            (stem + "shard_0.weight", shards[0], "F8_E4M3")])
             split = S.PleFp8([str(a), str(b)], chunk_rows=4)
             self.assertEqual(split.rows, 8)
             self.assertEqual(b"".join(S._ple_job(j) for j in split.jobs()), want)
-            # Model Optimizer's FP8 export stores the scale as one F32 value
-            scale_f32 = np.array([0x3C23 << 16], np.uint32).view("<f4")
-            write(b, [(stem + "weight_scale", scale_f32, "F32"), (stem + "shard_0.weight", shards[0], "F8_E4M3")])
-            f32 = S.PleFp8([str(a), str(b)], chunk_rows=4)
-            self.assertEqual(f32.scale, float(scale_f32[0]))
-            self.assertEqual(b"".join(S._ple_job(j) for j in f32.jobs()), want)
             # a missing shard is refused, not silently dropped
-            write(a, [(stem + "shard_2.weight", shards[1], "F8_E4M3")])
+            self._write(a, [(stem + "shard_2.weight", shards[1], "F8_E4M3")])
             with self.assertRaises(S.ConvertError):
                 S.PleFp8([str(a), str(b)])
 

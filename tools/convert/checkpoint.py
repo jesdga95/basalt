@@ -988,8 +988,9 @@ class _PleView:
 
 def ple_table(ck: Checkpoint, dim: int, quant: str = "q8_0", layer: int | None = None):
     """The n-gram table's reader (of PLE layer `layer`, when the checkpoint has several): NVFP4 shards with one FP32 weight_scale_2 (PleNvfp4), FP8 shards with one BF16
-    weight_scale (model_sections.PleFp8, given the files that hold them; a release that consolidated its files may
-    spread them over several), or BF16 / F32 shards (PleFloat). `dim` is one n-gram head's width (Spec.ple_head_dim)."""
+    or F32 weight_scale (model_sections.PleFp8, given the files that hold them; a release that consolidated its files
+    may spread them over several), or BF16 / F32 shards (PleFloat). `dim` is one n-gram head's width
+    (Spec.ple_head_dim)."""
     if layer is not None:
         ck = _PleView(ck, layer)
         if ck.t and any("ngram_embedding.weight_scale" in k and not k.endswith("weight_scale_2") for k in ck.t) \
