@@ -31,6 +31,12 @@ struct HcFusedArgs {
     float* R_out = nullptr;             ///< == R for the in-place update
     bool apply = false;                 ///< fold the previous half's write
     const float* bo_prev = nullptr;     ///< [T][n_embd]
+    /// Or (when c_parts): bo_prev formed here as the routed experts' combine, native_moe_combine_multi's arithmetic
+    /// and order: sum of c_w[t][j] * c_parts[t][j] over the c_k picks, plus c_shared[t] (null: none)
+    const float* c_parts = nullptr;     ///< [T][c_k][n_embd]
+    const float* c_w = nullptr;         ///< [T][c_k]
+    const float* c_shared = nullptr;    ///< [T][n_embd]
+    int c_k = 0;
     const float* inj_prev = nullptr;    ///< [T][hc]
     const float* w_norm = nullptr;      ///< [hc * n_embd] f32
     const uint16_t* w_down = nullptr;   ///< bf16 [hc_lr][hc * n_embd]

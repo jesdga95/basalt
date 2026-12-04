@@ -215,6 +215,10 @@ bool Verifier::WindowRecorder::post(int64_t l) {
                             ring, cs, !v_.dm_->tags, tag_done, v_.dm_->tags ? v_.m_flag_ : nullptr, v_.dm_->cseen,
                             sh_read ? v_.sh_g_ : nullptr);
         } catch (const std::exception& e) { err = "verify combine: " + std::string(e.what()); return false; }
+    } else if (n == 1 && l + 1 < v_.le_ && !cvec().covers(l) && dec_hc && K <= 16) {
+        // a one-token step: the next layer's first read forms it (flush_comb when that read does not apply it); a
+        // wide window keeps the kernel, whose work the read would repeat per token
+        comb_def = true;
     } else if (n > 1) {   // one launch for the window's rows
         try {
             native_moe_combine_multi(v_.parts_, v_.w_, v_.shared_, v_.bo_, N, K, n, cs);
@@ -227,6 +231,11 @@ bool Verifier::WindowRecorder::post(int64_t l) {
     }
     stamp(l, 24);
     return layer_tail(l);
+}
+
+void Verifier::WindowRecorder::flush_comb() {
+    comb_def = false;
+    basalt::kernels::native_moe_combine_multi(v_.parts_, v_.w_, v_.shared_, v_.bo_, g.n_embd, K, T, cs);
 }
 
 // the layer's output is written (the last layer's, when the head does not fuse it) and a control vector applied

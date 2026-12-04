@@ -370,6 +370,38 @@ __device__ __forceinline__ float warp_sum16(float (&v)[16], int lane) {
 }
 
 __device__ __forceinline__ float sigmoidf_(float x) { return 1.0f / (1.0f + __expf(-x)); }
+// the combine's operations as its fast-math build emits them (flush-to-zero, each rounded)
+__device__ __forceinline__ float cb_mul(float a, float b) { float d; asm("mul.rn.ftz.f32 %0, %1, %2;" : "=f"(d) : "f"(a), "f"(b)); return d; }
+__device__ __forceinline__ float cb_fma(float a, float b, float c) { float d; asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(d) : "f"(a), "f"(b), "f"(c)); return d; }
+__device__ __forceinline__ float cb_add(float a, float b) { float d; asm("add.rn.ftz.f32 %0, %1, %2;" : "=f"(d) : "f"(a), "f"(b)); return d; }
+// token k's previous write at element e (of n_embd): bo_prev, or the routed experts' combine formed here
+__device__ __forceinline__ float bo_at(const HcFusedArgs& a, int k, int e) {
+    if (a.c_parts == nullptr) return a.bo_prev[(size_t) k * N + e];
+    const float* p = a.c_parts + (size_t) k * a.c_k * N + e;
+    const float* w = a.c_w + k * a.c_k;
+    float s = cb_mul(p[0], w[0]);
+    for (int j = 1; j < a.c_k; ++j) s = cb_fma(p[(size_t) j * N], w[j], s);
+    if (a.c_shared != nullptr) s = cb_add(s, a.c_shared[(size_t) k * N + e]);
+    return s;
+}
+__device__ __forceinline__ float4 bo_at4(const HcFusedArgs& a, int k, int e) {
+    if (a.c_parts == nullptr) return *reinterpret_cast<const float4*>(a.bo_prev + (size_t) k * N + e);
+    const float* p = a.c_parts + (size_t) k * a.c_k * N + e;
+    const float* w = a.c_w + k * a.c_k;
+    float4 v = *reinterpret_cast<const float4*>(p);
+    float w0 = w[0];
+    float4 s = make_float4(cb_mul(v.x, w0), cb_mul(v.y, w0), cb_mul(v.z, w0), cb_mul(v.w, w0));
+    for (int j = 1; j < a.c_k; ++j) {
+        v = *reinterpret_cast<const float4*>(p + (size_t) j * N);
+        const float wj = w[j];
+        s = make_float4(cb_fma(v.x, wj, s.x), cb_fma(v.y, wj, s.y), cb_fma(v.z, wj, s.z), cb_fma(v.w, wj, s.w));
+    }
+    if (a.c_shared != nullptr) {
+        v = *reinterpret_cast<const float4*>(a.c_shared + (size_t) k * N + e);
+        s = make_float4(cb_add(s.x, v.x), cb_add(s.y, v.y), cb_add(s.z, v.z), cb_add(s.w, v.w));
+    }
+    return s;
+}
 // 8-bit weights: int8 with one f16 scale per G8 consecutive values of a row
 constexpr int G8 = 32;
 __device__ __forceinline__ float h2f(uint16_t h) { return __half2float(__ushort_as_half(h)); }
@@ -459,8 +491,7 @@ __device__ void cn_x(const HcFusedArgs& a, int hs, int tid, char* smem, float* p
 #pragma unroll
         for (int k = 0; k < T; ++k) {
             r[k][j] = in ? *reinterpret_cast<const float4*>(a.R + (size_t) k * D + hs * CN_W + e) : make_float4(0.f, 0.f, 0.f, 0.f);
-            bb[k][j] = in && a.apply ? *reinterpret_cast<const float4*>(a.bo_prev + (size_t) k * N + (hs & 1) * CN_W + e)
-                                     : make_float4(0.f, 0.f, 0.f, 0.f);
+            bb[k][j] = in && a.apply ? bo_at4(a, k, (hs & 1) * CN_W + e) : make_float4(0.f, 0.f, 0.f, 0.f);
         }
     }
     float4* X = reinterpret_cast<float4*>(smem + CN_XOFF);
@@ -647,7 +678,7 @@ __device__ void hc_up_pre(const HcFusedArgs& a, UpSlice sl, int tid, char* smem)
         const int k = idx / (HC * nc), rem = idx - k * HC * nc, c = rem / nc, dd = rem - c * nc;
         const int i = c * N + sl.c0 + dd;
         float rv = a.R[(size_t) k * D + i];
-        if (a.apply) rv = fmaf(a.bo_prev[(size_t) k * N + sl.c0 + dd], 2.0f * sigmoidf_(a.inj_prev[k * HC + c] / (float) HC), rv);
+        if (a.apply) rv = fmaf(bo_at(a, k, sl.c0 + dd), 2.0f * sigmoidf_(a.inj_prev[k * HC + c] / (float) HC), rv);
         u.rp[idx] = rv;
         u.px[idx] = rv * a.w_norm[i];
     }
@@ -1516,7 +1547,7 @@ static void hc_fused_read_tile(const HcFusedArgs& a, void* stream, bool chain = 
         (a.w_router && (!a.logits || !a.ids || !a.weights)) || (a.apply && a.inj_prev == a.inject_out) ||
         (a.pub_ctr && (!a.w_router || !a.xq)) ||
         (a.w_gate_sh && (!a.w_router || !a.gate_sh || (reinterpret_cast<uintptr_t>(a.w_gate_sh) & 15u) != 0)) ||
-        (a.xq_sh && !a.w_router)) {
+        (a.xq_sh && !a.w_router) || (a.c_parts && (!a.apply || !a.c_w || a.c_k < 1 || a.c_k > 16))) {
         basalt::log::error("basalt", "hc_fused_read: invalid arguments or unsupported device");
         std::exit(1);
     }
@@ -1612,6 +1643,9 @@ void HC_FUSED_READ(const HcFusedArgs& a, void* stream) {
         at(b.R, (size_t) D);
         at(b.R_out, (size_t) D);
         at(b.bo_prev, (size_t) N);
+        at(b.c_parts, (size_t) a.c_k * N);
+        at(b.c_w, (size_t) a.c_k);
+        at(b.c_shared, (size_t) N);
         at(b.inj_prev, (size_t) HC);
         at(b.lo, (size_t) LR);
         at(b.rs, (size_t) HC);
