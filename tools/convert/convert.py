@@ -468,7 +468,9 @@ def convert(a) -> None:
             tensors = [x for x in tensors if not in_mtp(x[0]) or x[4].type_name not in S.FLOAT]
             dense = S.Dense(model, a.compat_bf16, arch, only=lambda n: not in_mtp(n))
             experts = S.Experts(model, [l for l in range(min(mtp_ids)) if f"blk.{l}.ffn_gate_exps.weight" in model.where])
-            mtp_gguf = (S.Dense(model, a.compat_bf16, arch, only=in_mtp), S.Experts(model, mtp_ids))
+            # --no-draft: the drafter's layers stay out of the main sections and get no mtp/* sections either (an engine that
+            # reads its drafter in another form, e.g. qwen4exp from a checkpoint, runs without speculative decoding)
+            mtp_gguf = None if a.no_draft else (S.Dense(model, a.compat_bf16, arch, only=in_mtp), S.Experts(model, mtp_ids))
         else:
             dense = S.Dense(model, a.compat_bf16, arch)
             # a dense model (no routed experts, qwen4exp's n_expert 0) has no experts section
@@ -1185,6 +1187,8 @@ def main():
     ap.add_argument("--compat-bf16", action="store_true",
                     help="convert small projections stored in another form to BF16 (rounds)")
     ap.add_argument("--no-vision", action="store_true")
+    ap.add_argument("--no-draft", action="store_true",
+                    help="with --gguf: leave the next-n drafter block out (no mtp/* sections, no speculative decoding)")
     ap.add_argument("--ple-q", choices=("iq4_nl", "q8_0"), default="q8_0",
                     help="the PLE n-gram table's rows: iq4_nl (90 B/row, what the engine calls the model's own format "
                          "and 24 GiB smaller) or q8_0 (170 B/row, the default; the FP8 source is re-rounded either way)")
