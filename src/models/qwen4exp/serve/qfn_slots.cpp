@@ -37,6 +37,7 @@ void QfnEngine::make_view(basalt::core::SessionState& v, int b, size_t stage) {
 
 // a request that starts at position 0 finds the slot's state as a new sequence's: zeroed, on every stage
 bool QfnEngine::zero_slot(int b, std::string& e) {
+    if (solo_b_ == b && !ver.wait_commit(e)) return false;
     if (!mrope_host.empty() && !vis_set(b, {}, false, e)) return false;
     const size_t n_stage = bslot_ss.empty() ? stages.size() + 1 : bslot_ss.size();
     for (size_t k = 0; k < n_stage; ++k) {
@@ -48,6 +49,13 @@ bool QfnEngine::zero_slot(int b, std::string& e) {
             e = std::string("zeroing slot ") + std::to_string(b) + "'s state: " + cudaGetErrorString(cudaGetLastError());
             return false;
         }
+    }
+    // A subsequent solo_leave() writes solo_bound_'s PLE window back to slot_state(solo_b_); clear it here so a
+    // previous conversation's last tokens do not leak into the new conversation's prefill.
+    if (solo_bound_ != nullptr && solo_bound_ != &ss && solo_b_ == b) {
+        solo_bound_->ple_prev[0] = -1;
+        solo_bound_->ple_prev[1] = -1;
+        solo_bound_->ple_token = -1;
     }
     return true;
 }
