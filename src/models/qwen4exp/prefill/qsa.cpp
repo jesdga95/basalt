@@ -66,7 +66,9 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
             basalt::kernels::fwht256_inplace_cuda(m.Vc, T * 2, m.cs);
         }
         if (st.kv_k8v5)
-            basalt::kernels::kv_append_k8v5(st.k_q80, st.v_q51, st.page_table, p0, T, m.Kc, m.Vc, s, m.cs);
+            basalt::kernels::kv_append_k8v5(st.k_q80, st.v_q51, st.page_table, p0, T, m.Kc, m.Vc, s, m.cs,
+                                            st.host.k_q80, st.host.v_q51,
+                                            staged ? m.stage.k_q80 : nullptr, staged ? m.stage.v_q51 : nullptr);
         else if (st.kv_q4)
             basalt::kernels::kv_append_q4(st.k_q4, st.v_q4, st.page_table, p0, T, m.Kc, m.Vc, s, m.cs,
                                           host_w, staged ? &m.stage : nullptr, st.kv_fp4);
