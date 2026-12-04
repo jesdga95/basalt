@@ -323,9 +323,15 @@ bool Hy4Model::split_place(const model::SplitCut& cut, const std::vector<int>& d
         for (int l : kv) lo = std::min(lo, l);
         for (int l : ix) lo = std::min(lo, l);
         if (lo < cut_l) {
-            err = "gpu-mode split: the drafter reads target layer " + std::to_string(lo) + ", which its card does not run; "
-                  "give the second part a --diag-gpu-cut past layer " + std::to_string(lo) + " (or --spec 0)";
-            return false;
+            if (req_->gpus.diag_cut <= 0) {
+                cut_l = lo;
+                basalt::log::info("basalt hy4flash",
+                                  "layer split: the cut moved to layer %d, so the second card holds the drafter's target layers", cut_l);
+            } else {
+                err = "gpu-mode split: the drafter reads target layer " + std::to_string(lo) + ", which its card does not run; "
+                      "give the second part a --diag-gpu-cut past layer " + std::to_string(lo) + " (or --spec 0)";
+                return false;
+            }
         }
     }
     cut_ = cut_l;

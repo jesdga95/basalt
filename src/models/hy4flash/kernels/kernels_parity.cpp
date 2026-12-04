@@ -707,19 +707,26 @@ void test_engram() {
                 if (n_in == 6144 && nc > 1) continue;
                 const std::vector<float> x = randn((size_t) nc * n_in, 0.5f);
                 float *dx = dev(x), *y0r = devf((size_t) nc * n0), *y1r = devf((size_t) nc * n1),
-                      *y0g = devf((size_t) nc * n0), *y1g = devf((size_t) nc * n1);
+                      *y0g = devf((size_t) nc * n0), *y1g = devf((size_t) nc * n1),
+                      *y2g = devf((size_t) nc * n1), *y3g = devf((size_t) nc * n0);
                 void* xq = nullptr;
                 cudaMalloc(&xq, bk::native_q8_1_bytes(n_in, nc));
                 bk::native_quantize_q8_1(dx, xq, n_in, nc, qst);
                 bk::native_q8_0_mmvq(dw0, xq, y0r, n_in, n0, nc, qst);
                 bk::native_q8_0_mmvq(dw1, xq, y1r, n_in, n1, nc, qst);
-                const Q8xMat mats[2] = {{dw0, xq, y0g, n0}, {dw1, xq, y1g, n1}};
-                q8x_mmvq(mats, 2, n_in, nc, qst);
-                cudaStreamSynchronize(qst);
-                const bool eq = host(y0r, (size_t) nc * n0) == host(y0g, (size_t) nc * n0) &&
-                                host(y1r, (size_t) nc * n1) == host(y1g, (size_t) nc * n1);
-                std::printf("q8x_mmvq K=%-4d nc=%d           %s\n", n_in, nc, eq ? "equal" : "FAIL");
-                failures += !eq;
+                const Q8xMat mats[4] = {{dw0, xq, y0g, n0}, {dw1, xq, y1g, n1},
+                                        {dw1, xq, y2g, n1}, {dw0, xq, y3g, n0}};
+                for (int nm : {2, 4}) {
+                    q8x_mmvq(mats, nm, n_in, nc, qst);
+                    cudaStreamSynchronize(qst);
+                    const bool eq = host(y0r, (size_t) nc * n0) == host(y0g, (size_t) nc * n0) &&
+                                    host(y1r, (size_t) nc * n1) == host(y1g, (size_t) nc * n1) &&
+                                    (nm == 2 || (host(y1r, (size_t) nc * n1) == host(y2g, (size_t) nc * n1) &&
+                                                 host(y0r, (size_t) nc * n0) == host(y3g, (size_t) nc * n0)));
+                    std::printf("q8x_mmvq K=%-4d nc=%d mats=%d    %s\n", n_in, nc, nm, eq ? "equal" : "FAIL");
+                    failures += !eq;
+                }
+                cudaFree(y2g); cudaFree(y3g);
                 cudaFree(dx); cudaFree(xq); cudaFree(y0r); cudaFree(y1r); cudaFree(y0g); cudaFree(y1g);
             }
             cudaFree(dw0); cudaFree(dw1);

@@ -69,6 +69,8 @@ public:
         std::function<void(const std::vector<std::pair<const uint8_t*, bool>>& blobs, uint8_t* stage, void* stream)> stage;
         /// The step between the MMQ products: gu [rows][2 n_ff] -> h [rows][n_ff].
         std::function<void(const float* gu, float* h, const Launch& l, void* stream)> act;
+        /// Optional fused activation + Q8_1 quantization: gu [rows][2 n_ff] -> hq (skips h write/read when set).
+        std::function<void(const float* gu, void* hq, const Launch& l, void* stream)> act_quant;
     };
     /// An expert (or a piece of one) the second card computes: its blob on the second card, or in pinned portable host
     /// memory; its row i reads row tok[i] of x (it may have none). `group`: it starts a new group, and so a new launch.

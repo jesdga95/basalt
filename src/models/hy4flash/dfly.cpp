@@ -5,17 +5,20 @@
 
 #include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/dense_ops.hpp"
+#include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/q80_screen.hpp"
 #include "basalt/log.hpp"
 #include "basalt/models/hy4flash/dfly_kernels.hpp"
 #include "basalt/models/hy4flash/kernels.hpp"
+#include "basalt/platform/compiler.hpp"
 #include "models/hy4flash/pack.hpp"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -276,14 +279,16 @@ struct DflyRunner::Impl {
           *vout = nullptr, *gate = nullptr, *g = nullptr, *u = nullptr, *h = nullptr;
     uint16_t* ctx = nullptr;   ///< the rows a layer attends, fp16: the selected ones, then the block's own
     uint8_t* blk8 = nullptr;   ///< with FP8 caches, the block's own rows as FP8 rows before they are decoded into ctx
-    int32_t *meta_d = nullptr, *meta_h = nullptr;   ///< per layer, the rows' first cells (0) and counts
+    int32_t *meta_d = nullptr, *meta_h = nullptr, *d_meta_h = nullptr;   ///< per layer, the rows' first cells (0) and counts
     void* attw = nullptr;                           ///< the attention's workspace (zeroed once)
     float *cat = nullptr, *fused = nullptr, *emb0 = nullptr, *pe = nullptr, *hg = nullptr, *hu = nullptr, *hh = nullptr,
           *hd = nullptr, *hcout = nullptr, *craw = nullptr;
     void* screen = nullptr;   ///< the head screen's scratch
     int32_t* pick = nullptr;
-    float *h_emb = nullptr, *h_pe = nullptr, *h_conf = nullptr;
-    int32_t* h_tok = nullptr;
+    float *h_emb = nullptr, *d_emb = nullptr, *h_pe = nullptr, *d_pe = nullptr, *h_conf = nullptr, *d_conf = nullptr;
+    int32_t *h_tok = nullptr, *d_tok = nullptr;
+    uint32_t *h_seq = nullptr, *d_seq = nullptr;
+    uint32_t seq_want = 0;
     std::vector<float> mask;
     float bias = 0.f;          ///< the confidence head's bias
     bool ready = false;        ///< the mask row and the bias are read (at the first block: a session is made before the weights are placed)
@@ -306,13 +311,18 @@ struct DflyRunner::Impl {
         bufs.push_back(p);
         return (float*) p;
     }
-    float* host(size_t floats, bool& ok) {
+    float* host_mapped(size_t floats, float*& dev_out, bool& ok) {
         void* p = nullptr;
-        if (!ok || cudaMallocHost(&p, std::max<size_t>(floats * 4, 16)) != cudaSuccess) {
+        void* dp = nullptr;
+        if (!ok || cudaHostAlloc(&p, std::max<size_t>(floats * 4, 16), cudaHostAllocPortable | cudaHostAllocMapped) != cudaSuccess ||
+            cudaHostGetDevicePointer(&dp, p, 0) != cudaSuccess) {
+            if (p) cudaFreeHost(p);
             ok = false;
+            dev_out = nullptr;
             return nullptr;
         }
         pinned.push_back(p);
+        dev_out = (float*) dp;
         return (float*) p;
     }
 
@@ -367,13 +377,22 @@ std::unique_ptr<DflyRunner> DflyRunner::create(const Env& env, std::string& err)
     p.act_q8 = p.dev(bk::native_q8_1_bytes(widest_in, kDflyBlock) / 4 + 1, ok);
     p.in_q8 = p.dev(bk::native_q8_1_bytes(widest_in, kDflyBlock) / 4 + 1, ok);
     p.pick = (int32_t*) p.dev(1, ok);
-    p.h_emb = p.host(R * E, ok); p.h_pe = p.host(E, ok); p.h_conf = p.host(1, ok);
-    p.h_tok = (int32_t*) p.host(1, ok);
-    p.meta_h = (int32_t*) p.host(kDflyMaxLayers * 16, ok);
+    float *d_tok_f = nullptr, *d_meta_f = nullptr, *d_seq_f = nullptr;
+    p.h_emb = p.host_mapped(R * E, p.d_emb, ok);
+    p.h_pe = p.host_mapped(E, p.d_pe, ok);
+    p.h_conf = p.host_mapped(1, p.d_conf, ok);
+    p.h_tok = (int32_t*) p.host_mapped(1, d_tok_f, ok);
+    p.d_tok = (int32_t*) d_tok_f;
+    p.meta_h = (int32_t*) p.host_mapped(kDflyMaxLayers * 16, d_meta_f, ok);
+    p.d_meta_h = (int32_t*) d_meta_f;
+    p.h_seq = (uint32_t*) p.host_mapped(1, d_seq_f, ok);
+    p.d_seq = (uint32_t*) d_seq_f;
     if (!ok) {
         err = "out of memory for the drafter's scratch";
         return nullptr;
     }
+    *p.h_seq = 0;
+    p.seq_want = 0;
     p.mask.resize(E);
     return r;
 }
@@ -407,8 +426,13 @@ bool DflyRunner::begin(int32_t anchor, int64_t pos, int n, const DflyTap& tap, i
             return false;
         }
         for (int r = 1; r < R; ++r) std::memcpy(p.h_emb + (size_t) r * E, p.mask.data(), (size_t) E * 4);
-        cudaMemcpyAsync(p.emb0, p.h_emb, (size_t) E * 4, cudaMemcpyHostToDevice, st);
-        cudaMemcpyAsync(p.X + E, p.h_emb + E, (size_t) (R - 1) * E * 4, cudaMemcpyHostToDevice, st);
+        if (E % 4 == 0) {
+            bk::copy_from_mapped(p.emb0, p.d_emb, E, st);
+            if (R > 1) bk::copy_from_mapped(p.X + E, p.d_emb + E, (int64_t) (R - 1) * E, st);
+        } else {
+            cudaMemcpyAsync(p.emb0, p.h_emb, (size_t) E * 4, cudaMemcpyHostToDevice, st);
+            cudaMemcpyAsync(p.X + E, p.h_emb + E, (size_t) (R - 1) * E * 4, cudaMemcpyHostToDevice, st);
+        }
 
         // Gated Fusion on the anchor's row: x0 = e + gate * eh_proj(enorm(e) :: hnorm(h))
         bk::rms_norm_rows(p.emb0, w.enorm, p.cat, 1, E, d.rms_eps, st, 2 * E);
@@ -440,7 +464,7 @@ bool DflyRunner::begin(int32_t anchor, int64_t pos, int n, const DflyTap& tap, i
                 p.meta_h[i * 16 + 8 + r] = r < R ? nctxs[i] + r + 1 : 1;
             }
         }
-        cudaMemcpyAsync(p.meta_d, p.meta_h, (size_t) d.layers * 16 * 4, cudaMemcpyHostToDevice, st);
+        bk::copy_i32x3_from_mapped(p.meta_d, p.d_meta_h, (int64_t) d.layers * 16, nullptr, nullptr, 0, nullptr, nullptr, 0, st);
         for (int i = 0; i < d.layers; ++i) {
             const DflyLayer& L = w.layer[(size_t) i];
             // the target's rows this block reads: the cells its row selected (or every position before the anchor)
@@ -533,9 +557,30 @@ bool DflyRunner::finish(int32_t* ids, float* conf, int& made, void* stream, std:
     cudaStream_t st = (cudaStream_t) stream;
     const int E = d.E;
     std::string why;
-    const auto synced = [&] {
-        if (cudaStreamSynchronize(st) == cudaSuccess) return true;
-        why = std::string("dfly: CUDA: ") + cudaGetErrorString(cudaGetLastError());
+    const auto await_seq = [&] {
+        const volatile uint32_t* seq = p.h_seq;
+        if (*seq == p.seq_want) {
+            std::atomic_thread_fence(std::memory_order_acquire);
+            return true;
+        }
+        (void) cudaStreamQuery(st);
+        for (int s = 0; s < (1 << 22); ++s) {
+            if (*seq == p.seq_want) {
+                std::atomic_thread_fence(std::memory_order_acquire);
+                return true;
+            }
+            platform::cpu_relax();
+        }
+        if (cudaStreamSynchronize(st) != cudaSuccess) {
+            why = std::string("dfly: CUDA: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+        if (*seq == p.seq_want) {
+            std::atomic_thread_fence(std::memory_order_acquire);
+            return true;
+        }
+        why = "dfly: doorbell did not arrive";
+        p.seq_want = *seq;
         return false;
     };
     // a draft's chance comes before its head: with `need`, the head (the whole vocabulary's rows) runs only for a draft
@@ -546,7 +591,8 @@ bool DflyRunner::finish(int32_t* ids, float* conf, int& made, void* stream, std:
                 why = "dfly: a draft token has no embedding row";
                 return false;
             }
-            cudaMemcpyAsync(p.pe, p.h_pe, (size_t) E * 4, cudaMemcpyHostToDevice, st);
+            if (E % 4 == 0) bk::copy_from_mapped(p.pe, p.d_pe, E, st);
+            else cudaMemcpyAsync(p.pe, p.h_pe, (size_t) E * 4, cudaMemcpyHostToDevice, st);
             // Hidden-Correction: h' = h + down(silu(gate(c)) * up(c)), c = hidden_norm(h) :: embed_norm(embed(previous))
             const float* zrow = p.z + (size_t) (j + 1) * E;
             {
@@ -569,27 +615,33 @@ bool DflyRunner::finish(int32_t* ids, float* conf, int& made, void* stream, std:
             add_vectors(zrow, p.hd, p.hcout, E, st);
             f32_gemm_rows(p.hcout, w.conf_w, 1, E, 1.0f, 1, p.craw, st);
             }
-            cudaMemcpyAsync(p.h_conf, p.craw, 4, cudaMemcpyDeviceToHost, st);
             if (need) {
-                if (!synced()) return false;
-                chance = 1.0f / (1.0f + std::exp(-(*p.h_conf + p.bias)));   // conf[j]: the chances so far
+                bk::doorbell_publish(p.craw, nullptr, nullptr, 1, 0, p.d_conf, nullptr, nullptr, p.d_seq, st);
+                ++p.seq_want;
+                if (!await_seq()) return false;
+                chance = 1.0f / (1.0f + std::exp(-(*(volatile float*) p.h_conf + p.bias)));   // conf[j]: the chances so far
                 if (!need(conf, j)) {
                     if (on_row && j > 0) on_row(j, prev);   // the token before it may still be in the window
                     go = false;
                     return true;
                 }
             }
+            {
+            bk::PdlScope pdl(true, /*first_plain=*/true);
             bk::native_quantize_q8_1(p.hcout, p.act_q8, E, 1, st);
             bk::q80_screen_top1(w.head_screen, w.head_q8, p.act_q8, E, d.vocab, p.screen, p.pick, st);
-            cudaMemcpyAsync(p.h_tok, p.pick, 4, cudaMemcpyDeviceToHost, st);
+            }
+            bk::doorbell_publish(need ? nullptr : p.craw, p.pick, nullptr, need ? 0 : 1, 1,
+                                 need ? nullptr : p.d_conf, p.d_tok, nullptr, p.d_seq, st);
+            ++p.seq_want;
             if (on_row && j > 0) on_row(j, prev);
-            if (!synced()) return false;
+            if (!await_seq()) return false;
         } catch (const std::exception& e) {
             why = std::string("dfly: ") + e.what();
             return false;
         }
-        tok = *p.h_tok;
-        chance = 1.0f / (1.0f + std::exp(-(*p.h_conf + p.bias)));
+        tok = *(volatile int32_t*) p.h_tok;
+        chance = 1.0f / (1.0f + std::exp(-(*(volatile float*) p.h_conf + p.bias)));
         return true;
     };
     if (!dfly_draft_loop(p.n, p.anchor, step, ids, conf, made)) {
