@@ -39,6 +39,13 @@ Each entry is checked before anything loads, by the engine's own rules:
 `kv` takes each model's own values (`fp8` or `fp16` for DeepSeek); another value stops the start. Two aliases that are the same, or two entries sharing a cache
 directory, stop the start too.
 
+What the settings alone can say (a malformed file, a missing model file, a taken port) is checked first and exits at once. The server then
+listens, and the checks that ask the engine run in the background, all models at once. Until a model is checked, `/v1/models` lists it
+from the config with the status `starting`, `/v1/status` has a `startup` object (`state`, `total`, `checked`, `failed`) and the page shows
+how many models are checked. A request for a model not checked yet waits for it, up to a minute, then gets a 503 with `Retry-After`. A
+model whose check fails is left out: it is named in the log and listed as `failed` with the reason, requests for it get a 503 with that
+reason, and the others serve. The server exits with status 2 only when no model passes. The table above says which checks stop a model.
+
 ## Requests and turns
 
 A request's `model` is the alias or the file's name on every API. Any other name is a 404, and so is no name at all while several

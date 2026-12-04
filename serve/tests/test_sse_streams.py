@@ -82,6 +82,7 @@ class FakeRouter:
         self.services = [self.current]
         self.queue = []
         self.swap = None
+        self.registry = None
         self._metrics_fn = metrics_fn or (lambda svc, include_slots=False: {"ok": True, "slots": []})
 
     def shown(self):
