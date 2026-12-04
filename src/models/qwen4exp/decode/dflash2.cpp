@@ -710,7 +710,7 @@ bool Dflash2Drafter::draft_batch(const int* sess, const int32_t* anchor, const i
     if (screen_ != nullptr) {
         kernels::native_quantize_q8_1(xn_, hq_, (int) N, RB, s);
         kernels::q80_screen_topk(screen_, head_->weights(), hq_, (int) N, n_vocab_, RB, c_.top_k, screen_scr_, lp_,
-                                 kernels::kLogprobStride, s);
+                                 kernels::kLogprobStride, s, head_->planes());
     } else {   // the head's logits a block at a time (its rows are one block's)
         for (int i = 0; i < count; ++i) {
             const size_t r1 = (size_t) i * B + 1;

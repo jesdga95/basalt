@@ -1,5 +1,7 @@
 // src/models/qwen4exp/serve/qfn_session.cpp - a slot as a session of the shared engine: its windows on the verifier, its kept
 // rows committed at once, its drafts from the drafter's store of the slot, its cells, state and prompt reads.
+#include "basalt/core/diag.hpp"
+#include "basalt/log.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_session.hpp"
 
@@ -199,6 +201,28 @@ Result QfnSession::draft_batch(basalt::model::ModelSession* const* peers, const 
             for (int ci = d0; ci < d0 + dn; ++ci) {
                 QfnSession& s = *ss[ord[ci]];
                 s.n_dr_ = rt.dflash2.take_batch(ci - d0, st, s.dr_, s.dp_, MR);
+            }
+            // --exp dflash2_batch_check: each slot drafted again alone; the drafts that differ from the batch's, logged
+            static const bool check = basalt::core::exp_flag("dflash2_batch_check", 0) != 0;
+            if (check && dn > 1) {
+                static int64_t seen = 0, differ = 0, slots = 0, slots_differ = 0;
+                for (int ci = d0; ci < d0 + dn; ++ci) {
+                    QfnSession& s = *ss[ord[ci]];
+                    int32_t ids[MR];
+                    float conf[MR];
+                    if (!rt.dflash2.draft(sb[ci], an[ci], ps[ci], st, err)) return {Status::Error, err};
+                    const int n = rt.dflash2.take(st, ids, conf, MR);
+                    int d = 0;
+                    for (int k = 0; k < std::min(n, s.n_dr_); ++k) d += ids[k] != s.dr_[k];
+                    seen += n;
+                    differ += d;
+                    ++slots;
+                    slots_differ += d > 0;
+                }
+                if (slots % 256 < (int64_t) dn)
+                    basalt::log::info("basalt batch", "dflash2 batch check: %lld of %lld drafts differ from the slot's own "
+                                      "draft (%lld of %lld slots)", (long long) differ, (long long) seen,
+                                      (long long) slots_differ, (long long) slots);
             }
         }
         rt.bt_draft += std::chrono::duration<double, std::milli>(Clock::now() - d0).count();
