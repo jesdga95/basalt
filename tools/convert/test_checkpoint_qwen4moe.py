@@ -571,7 +571,8 @@ class DenseInt8Test(unittest.TestCase):
             self.assertIn("blk.3.attn_q.weight", gone)
             self.assertIn("blk.3.indexer.q_proj.weight", gone)
             self.assertIn("blk.2.hc_attn_down.weight", gone)
-            gone = {n for n in gone if ".hc_" not in n}             # the BF16 mixing matrices stay for hc8
+            # the BF16 mixing matrices (hc8) and the indexer's BF16 q and k stay; the draft layer's (mtp.) never were gguf
+            gone = {n for n in gone if ".hc_" not in n and ".indexer." not in n and not n.startswith("mtp.")}
             self.assertEqual(set(mo["tensors"]), set(mb["tensors"]) - gone)
             self.assertTrue(mo["dense_i8"]["only_copy"])
             self.assertLess(only.section("gguf")[1], both.section("gguf")[1])
@@ -593,14 +594,6 @@ class DenseInt8Test(unittest.TestCase):
                                                                        int(np.rint(np.float32(0.3) / t))]))
         z, sz = C.i8_quantize(np.full((1, 128), 1e-12, np.float32), "fp16")      # underflows FP16: codes 0
         self.assertEqual((sz.tolist(), int(np.abs(z).max())), ([0.0], 0))
-
-    def test_mtp_dense_without_the_replaced_tensors(self):
-        data = bytes(range(256)) * 3 + b"\xaa" * 10
-        index = "a q8_0 1 2 0 100\nb bf16 1 3 256 300\nc f32 1 4 768 10\n"
-        out, idx = C.filter_mtp_dense(data, index, {"a"})
-        self.assertEqual(idx.decode(), "b bf16 1 3 0 300\nc f32 1 4 512 10\n")
-        self.assertEqual(out[:300], data[256:556])
-        self.assertEqual(out[512:522], data[768:778])
 
 
 class Qwen4TokenizerTest(unittest.TestCase):

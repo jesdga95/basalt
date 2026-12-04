@@ -848,7 +848,8 @@ class DenseInt8:
     draft layer's projections mtp/dense stores as Q8_0 (named `mtp.` + their mtp/dense name, rows as stored), and the
     hyper-connections' down and up matrices (beside their BF16 copies, which stay). Per
     tensor, I8_ALIGN-aligned: the codes [out][in] row-major, then one scale per row [out], FP32 or FP16. `record()` is
-    meta.dense_i8; `replaced` names the gguf and `mtp_replaced` the mtp/dense tensors it stands in for."""
+    meta.dense_i8; `replaced` names the gguf tensors it stands in for: the layers' Q6_K / Q8_0 projections (the engine
+    reads the indexer's BF16 q and k, the draft layer's Q8_0 and the hyper-connections' BF16 from their own copies)."""
 
     SECTION = "dense_i8"
 
@@ -858,13 +859,14 @@ class DenseInt8:
         self.dense, self.scale = dense, scale
         self.scale_bytes = np.dtype(I8_SCALE_TYPES[scale]).itemsize
         self.plan = []        # (name, in, out, job source)
-        self.replaced, self.mtp_replaced = [], []
+        self.replaced = []
         for name, t in dense.tensors.items():
             if not name.startswith("blk.") or not (t.type_name in ("Q6_K", "Q8_0")
                                                    or name.endswith(("indexer.q_proj.weight", "indexer.k_proj.weight"))):
                 continue      # the token embedding, the head and the small BF16 tensors stay where they are
             self.plan.append((name, int(t.ne[0]), int(t.ne[1]), ("gguf", name)))
-            self.replaced.append(name)
+            if t.type_name in ("Q6_K", "Q8_0"):
+                self.replaced.append(name)
         for name, t in dense.tensors.items():      # the hyper-connections' mixing matrices; their BF16 copies stay (hc8)
             if re.fullmatch(r"blk\.\d+\.hc_(attn|ffn)_(down|up)\.weight", name):
                 self.plan.append((name, int(t.ne[0]), int(t.ne[1]), ("gguf", name)))
@@ -875,7 +877,6 @@ class DenseInt8:
             if short in S.MTP_Q8:
                 shape = ck.t[n][3]
                 self.plan.append(("mtp." + short, int(np.prod(shape[1:])), int(shape[0]), ("mtp", n)))
-                self.mtp_replaced.append(short)
         self.tensors, at = {}, 0
         for name, k, n, _ in self.plan:
             scales = at + k * n + (-(k * n)) % I8_ALIGN
@@ -937,26 +938,6 @@ class DenseInt8:
                 "scales": f"{self.scale} [out]: amax / 127 of each row, rounded to {self.scale}; the codes rounded "
                           "against it to nearest, ties to even, clamped to +-127",
                 "only_copy": only, "from": "the checkpoint's projections as stored", "tensors": self.tensors}
-
-
-def filter_mtp_dense(data: bytes, index: str, drop) -> tuple[bytes, bytes]:
-    """An mtp/dense section and its index without the tensors named in `drop`, the rest moved up, each still starting at
-    a multiple of 256 (CheckpointMtp's layout)."""
-    out, lines, at = [], [], 0
-    for line in index.splitlines():
-        if not line.strip():
-            continue
-        w = line.split()
-        if w[0] in drop:
-            continue
-        off, size = int(w[4]), int(w[5])
-        pad = (-at) % 256
-        out.append(b"\0" * pad)
-        at += pad
-        out.append(data[off:off + size])
-        lines.append(" ".join(w[:4] + [str(at), str(size)]))
-        at += size
-    return b"".join(out), ("\n".join(lines) + "\n").encode("utf-8")
 
 
 def _source_rows(src, ne0, ne1, rows: np.ndarray) -> np.ndarray:

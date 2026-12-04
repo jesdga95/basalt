@@ -784,9 +784,8 @@ def from_checkpoint(a) -> None:
         experts = None if is_dense else C.CheckpointExperts(ck, a.expert_stats, a.expert_device, a.expert_batch)
         dense_src = C.CheckpointDense(ck, q6k)
         dense_i8 = C.DenseInt8(dense_src, a.dense_i8_scale) if a.dense_i8 else None
-        # --dense-i8 only: the int8 copy is the only one; the tensors it stands in for leave gguf and mtp/dense
+        # --dense-i8 only: the int8 copy is the only one; the projections it stands in for leave gguf
         dropped = set(dense_i8.replaced) if a.dense_i8 == "only" else set()
-        mtp_dropped = set(dense_i8.mtp_replaced) if a.dense_i8 == "only" else set()
         # a pack made with a BASE has Flash-Next's n-gram row width; one made from the checkpoint alone has the config's
         # a Qwen4-MoE config may have no per-layer embeddings, or several layers with one n-gram table each
         ple_layers = sorted({int(m.group(1)) for k in ck.t for m in [re.match(r"model\.language_model\.layers\.(\d+)\.ple\.key_proj\.weight$", k)] if m})
@@ -869,17 +868,8 @@ def from_checkpoint(a) -> None:
                         tuned_sha = h.hexdigest()
                         job.file(name, tuned)
                         continue
-                    if name in ("mtp/dense", "mtp/dense.index") and mtp_dropped:
-                        job.bytes(name, C.filter_mtp_dense(base.read("mtp/dense"), base.read("mtp/dense.index").decode(
-                            "utf-8"), mtp_dropped)[name == "mtp/dense.index"])
-                        continue
                     job.file(name, src, off, size)
-            if ck_mtp is not None and mtp_dropped:
-                data = b"".join(ck_mtp.dense_chunks())
-                data, index = C.filter_mtp_dense(data, ck_mtp.dense_index().decode("utf-8"), mtp_dropped)
-                job.bytes("mtp/dense", data)
-                job.bytes("mtp/dense.index", index)
-            elif ck_mtp is not None:
+            if ck_mtp is not None:
                 job.chunks("mtp/dense", ck_mtp.dense_chunks())
                 job.bytes("mtp/dense.index", ck_mtp.dense_index())
                 job.chunks("mtp/experts", ck_mtp.expert_chunks(pool), ck_mtp.expert_bytes)
@@ -898,7 +888,6 @@ def from_checkpoint(a) -> None:
             for name, _, _, digest in w.entries:
                 if base is not None and name in base.sections and name.startswith(("mtp/", "vision/")) \
                         and not (name == "mtp/dense" and a.mtp_dense) \
-                        and not (name in ("mtp/dense", "mtp/dense.index") and mtp_dropped) \
                         and digest != base.sections[name][2]:
                     die(f"section {name}: the copy's SHA-256 differs from {src}'s")
             tens = {n: {"type": t.type_name, "type_id": t.type_id, "shape": [int(d) for d in t.ne],
@@ -1287,8 +1276,8 @@ def main():
                          "[out][in], then one scale per row [out]; the layers' Q6_K/Q8_0 projections, the indexer's q "
                          "and k, the draft layer's Q8_0 projections, the hyper-connections' down and up matrices). "
                          "both: beside their other copies (with --into PACK --undo-dir DIR, added to a qwen4exp pack "
-                         "built from the same checkpoint); only: in their place (the hyper-connections' BF16 copies "
-                         "stay)")
+                         "built from the same checkpoint); only: in place of the layers' Q6_K/Q8_0 projections (the "
+                         "indexer's BF16 q and k, the draft layer's Q8_0 and the hyper-connections' BF16 copies stay)")
     ap.add_argument("--dense-i8-scale", choices=("fp32", "fp16"), default="fp32",
                     help="with --dense-i8: the scales' type (default fp32); the codes are rounded against the stored scale")
     ap.add_argument("--ple-q", choices=("iq4_nl", "q8_0"), default="q8_0",
