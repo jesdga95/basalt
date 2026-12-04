@@ -35,6 +35,26 @@ inline bool dflash2_target_ok(const Json& x, int64_t n_layers) {
     return x.type == Json::Type::Int && !x.neg && n_layers > 1 && x.u < (uint64_t) (n_layers - 1);
 }
 
+/// The most rows a drafter projection, a convolution or the selector may have, and the most positions its window may
+/// hold: far past any drafter, and small enough that every call's tile and chunk counts (summed over a call's matrices)
+/// stay inside the window gemm's int arithmetic.
+constexpr int64_t kDflash2MaxRows = int64_t(1) << 20;
+/// The most values a drafter product's K (fc's: the width times the taps) may have.
+constexpr int64_t kDflash2MaxK = int64_t(1) << 24;
+
+/// Whether the drafter's shapes are inside the planner's and the window gemm's limits, whatever its section holds: every
+/// dimension positive, q's, k's and v's rows, ff, the convolutions' rows, the selector's rank and the window at most
+/// kDflash2MaxRows, and fc's K at most kDflash2MaxK.
+inline bool dflash2_shapes_bounded(int64_t n_embd, int64_t n_head, int64_t n_kv, int64_t head_dim, int64_t ff,
+                                   int64_t conv_group, int64_t n_targets, int64_t rank, int64_t window) {
+    for (int64_t v : {n_embd, n_head, n_kv, head_dim, ff, conv_group, n_targets, rank, window})
+        if (v < 1 || v > kDflash2MaxK) return false;
+    if (n_embd % conv_group != 0) return false;
+    const int64_t m = kDflash2MaxRows;
+    return n_head <= m / head_dim && n_kv <= m / head_dim && ff <= m && 4 * (n_embd / conv_group) <= m && rank <= m &&
+           window <= m && n_embd <= m && n_targets <= kDflash2MaxK / n_embd;
+}
+
 /// Whether the drafter's projections, in BF16 as the pack stores them, fit in its section of `section_bytes`: every
 /// dimension positive and the bytes of the layers' q, k, v, o, gate, up, down and both convolutions plus fc no more than
 /// the section holds.  That bounds each shape the planner and the window gemm size before any tensor is read.

@@ -1,6 +1,6 @@
 // tests/models/qwen4exp/dflash2_checks_test.cpp - what the DFlash 2 loader accepts from a pack: a tensor's span (wrapping,
-// negative, odd or outside the section is refused), the projection shapes it can round, its target layers and the
-// drafter shapes its section can hold (host only, no pack file).
+// negative, odd or outside the section is refused), the projection shapes it can round, the drafter shapes inside the
+// planner's limits and those its section can hold (host only, no pack file).
 #include "basalt/models/qwen4exp/decode/dflash2_checks.hpp"
 
 #include <cstdio>
@@ -70,6 +70,17 @@ int main() {
           "target layers at int's and uint64's edges are refused, not wrapped");
     check(!dflash2_target_ok(layer("0"), 1) && !dflash2_target_ok(layer("0"), 0), "a model without a next layer has no targets");
 
+    // the limits hold whatever the section holds: q, k and v rows that each fit an int tile count but not together
+    check(dflash2_shapes_bounded(2048, 16, 2, 128, 6144, 16, 5, 256, 2048), "the Qwen4 drafter's shapes are inside the limits");
+    check(dflash2_shapes_fit(2048, 1, 1 << 23, 1 << 23, 128, 6144, 16, 5, UINT64_MAX) &&
+              !dflash2_shapes_bounded(2048, 1 << 23, 1 << 23, 128, 6144, 16, 5, 256, 2048),
+          "heads past the row limit are refused even when a huge section would hold them");
+    check(!dflash2_shapes_bounded(2048, 16, 2, 128, 6144, 16, 5, 256, 2147483647), "a window past the limit (its ring adds 64)");
+    check(!dflash2_shapes_bounded(2048, 16, 2, 128, (1 << 20) + 1, 16, 5, 256, 2048) &&
+              !dflash2_shapes_bounded(2048, 16, 2, 128, 6144, 16, 5, (1 << 20) + 1, 2048),
+          "ff or the selector's rank past the row limit");
+    check(!dflash2_shapes_bounded(2048, 16, 2, 128, 6144, 16, (1 << 13) + 1, 256, 2048), "taps whose fc K passes the K limit");
+    check(!dflash2_shapes_bounded(2048, 16, 2, 128, 6144, 16, 5, 0, 2048), "a zero rank");
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;
 }

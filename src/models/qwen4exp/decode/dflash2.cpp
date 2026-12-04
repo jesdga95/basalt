@@ -129,6 +129,11 @@ bool Dflash2Config::from_meta(const Json& meta, const ModelGeometry& g, uint64_t
         err = "dflash2: a drafter shape the engine does not run";
         return false;
     }
+    if (!dflash2_shapes_bounded(g.n_embd, c.n_head, c.n_kv, c.head_dim, c.ff, c.conv_group, (int64_t) c.targets.size(),
+                                c.rank, c.window)) {
+        err = "dflash2: a drafter shape past the engine's limits";
+        return false;
+    }
     if (!dflash2_shapes_fit(g.n_embd, c.layers, c.n_head, c.n_kv, c.head_dim, c.ff, c.conv_group, (int64_t) c.targets.size(),
                             section_bytes)) {
         err = "dflash2: the drafter's shapes do not fit its section";
