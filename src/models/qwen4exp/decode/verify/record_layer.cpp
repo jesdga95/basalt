@@ -116,6 +116,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     };
     auto hc_args = [&](int half, bool apply, float* inj_prev, float* inj_out) {
         HcFusedArgs h;
+        h.n_embd = (int) N;
         h.T = n; h.R = Rt(0); h.R_out = Rt(0); h.apply = apply;
         h.bo_prev = v_.bo_; h.inj_prev = inj_prev;
         h.w_norm = (const float*) wn[half]->data; h.w_down = (const uint16_t*) wd[half]->data;
