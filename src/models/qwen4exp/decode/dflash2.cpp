@@ -6,6 +6,7 @@
 #include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/q80_screen.hpp"
 #include "basalt/kernels/window_segs.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 
@@ -18,6 +19,8 @@ namespace basalt::core {
 namespace wg = basalt::kernels::wgemm;
 
 namespace {
+
+constexpr int kGgmlQ8_0 = 8;
 
 int num(const Json& m, const char* k, bool& ok) {
     const Json* v = m.get(k);
@@ -94,11 +97,17 @@ void* Dflash2Drafter::dev(size_t bytes, bool& ok) {
     return p;
 }
 
-uint64_t Dflash2Drafter::plan_bytes(const Dflash2Config& c, const ModelGeometry& g, int sessions, uint64_t section_bytes) {
+uint64_t Dflash2Drafter::plan_bytes(const Dflash2Config& c, const ModelGeometry& g, int sessions, uint64_t section_bytes,
+                                    uint64_t head_bytes) {
     const uint64_t cap = (uint64_t) c.window + 64;
     const uint64_t rings = (uint64_t) sessions * c.layers * 2 * cap * c.n_kv * c.head_dim * 2;
     const uint64_t taps = (uint64_t) kTapRows * c.targets.size() * g.n_embd * (4 + 2);
-    return section_bytes + rings + taps + (64ull << 20);
+    uint64_t screen = 0;
+    if (kernels::q80_screen_supported((int) g.n_embd)) {   // rows of a Q8_0 head (the most a head of these bytes holds)
+        const int64_t rows = (int64_t) (head_bytes / ((uint64_t) g.n_embd / 32 * 34));
+        screen = kernels::q80_screen_bytes((int) g.n_embd, rows) + kernels::q80_screen_topk_scratch_bytes(rows, c.block);
+    }
+    return section_bytes + rings + taps + screen + (64ull << 20);
 }
 
 int Dflash2Drafter::tap_slot(int64_t l) const {
@@ -284,6 +293,14 @@ bool Dflash2Drafter::bind(const NativeHead* head, int64_t n_vocab, std::string& 
     n_vocab_ = n_vocab;
     bool ok = true;
     const int B = c_.block;
+    if (head->type() == kGgmlQ8_0 && kernels::q80_screen_supported((int) n_embd_)) {   // screened through a 2-bit copy
+        screen_ = dev(kernels::q80_screen_bytes((int) n_embd_, n_vocab), ok);
+        screen_scr_ = dev(kernels::q80_screen_topk_scratch_bytes(n_vocab, B), ok);
+        if (!ok) { err = "dflash2: out of device memory for the head's 2-bit copy"; return false; }
+        kernels::q80_screen_pack(head->weights(), (int) n_embd_, n_vocab, screen_, nullptr);
+        if (cudaDeviceSynchronize() != cudaSuccess) { err = "dflash2: the head's 2-bit copy failed"; return false; }
+        return true;
+    }
     logits_ = (float*) dev((size_t) B * n_vocab * 4, ok);
     lp_scr_ = (float*) dev(kernels::row_logprobs_scratch_floats(B, (int) n_vocab) * 4, ok);
     if (!ok) { err = "dflash2: out of device memory for the head's rows"; return false; }
@@ -485,8 +502,13 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
     // rows 1 .. B - 1: the head's candidates, the selector's projection, one path through them
     wg::norm_pack(x_ + N, norm_, c_.eps, N, D1, act_, xn_, s);
     kernels::native_quantize_q8_1(xn_, hq_, (int) N, D1, s);
-    kernels::native_mmvq(head_->type(), head_->weights(), hq_, logits_, (int) N, (int) n_vocab_, D1, s);
-    kernels::row_logprobs(logits_, D1, (int) n_vocab_, picks_, c_.top_k, lp_, lp_scr_, s);
+    if (screen_ != nullptr) {
+        kernels::q80_screen_topk(screen_, head_->weights(), hq_, (int) N, n_vocab_, D1, c_.top_k, screen_scr_, lp_,
+                                 kernels::kLogprobStride, s);
+    } else {
+        kernels::native_mmvq(head_->type(), head_->weights(), hq_, logits_, (int) N, (int) n_vocab_, D1, s);
+        kernels::row_logprobs(logits_, D1, (int) n_vocab_, picks_, c_.top_k, lp_, lp_scr_, s);
+    }
     {
         const uint16_t* w[1] = {sel_h_};
         const int64_t r[1] = {c_.rank};

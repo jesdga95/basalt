@@ -8,9 +8,10 @@
 // the anchor (the token at pos), then of the mask token.  Each sliding-window layer wraps its attention and its SwiGLU
 // MLP in a two-tap grouped dynamic convolution along the block's rows (prepare on the normed input, finish on the
 // sublayer's output); the attention reads the context and the block's own keys, causal over the block when the drafter
-// is.  Rows 1 .. block - 1, normed (norm), are scored by the target's head:
-// their top candidates and log probabilities, and the selector's rank-`rank` bilinear walk (candidate_path) picks one path
-// through them, each draft with its chance.
+// is.  Rows 1 .. block - 1, normed (norm), are scored by the target's head: their top candidates (a Q8_0 head screens its
+// rows through a 2-bit copy and scores the near-best ones exactly, q80_screen_topk; the selector's softmax over a row's
+// candidates does not change with the row's log-sum-exp, so their raw logits stand for their log probabilities), and the
+// selector's rank-`rank` bilinear walk (candidate_path) picks one path through them, each draft with its chance.
 //
 // Weights are the checkpoint's BF16 (window gemm); the head is the target's own.  One ring set per session (a batch slot
 // or the main sequence).  Every call runs on the stream it is given.
@@ -47,8 +48,10 @@ public:
     Dflash2Drafter(const Dflash2Drafter&) = delete;
     Dflash2Drafter& operator=(const Dflash2Drafter&) = delete;
 
-    /// The bytes `load` places on the device for `sessions` ring sets (weights, rings, scratch).
-    static uint64_t plan_bytes(const Dflash2Config& c, const ModelGeometry& g, int sessions, uint64_t section_bytes);
+    /// The bytes `load` and `bind` place on the device for `sessions` ring sets (weights, rings, scratch, the head's 2-bit
+    /// copy for a Q8_0 head of `head_bytes`).
+    static uint64_t plan_bytes(const Dflash2Config& c, const ModelGeometry& g, int sessions, uint64_t section_bytes,
+                               uint64_t head_bytes);
     /// Reads the section's weights to the current device and allocates `sessions` ring sets.
     bool load(const FileRange& section, const Json& meta, const ModelGeometry& g, int sessions, std::string& err);
     /// The target's head (Q8_0 rows the native MMVQ takes) and its vocabulary.
@@ -121,6 +124,7 @@ private:
     float *g_ = nullptr, *u_ = nullptr, *h_ = nullptr, *att_scr_ = nullptr, *logits_ = nullptr, *lp_ = nullptr, *lp_scr_ = nullptr;
     float* selh_ = nullptr;
     void* hq_ = nullptr;
+    void *screen_ = nullptr, *screen_scr_ = nullptr;   // the head's 2-bit copy and its scratch (a Q8_0 head)
     int32_t *tok_ = nullptr, *pos3_ = nullptr, *picks_ = nullptr, *ids_ = nullptr;
     int64_t sel_rows_ = 0;
     float* conf_ = nullptr;
