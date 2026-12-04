@@ -5,6 +5,9 @@ The server picks one from the model file's architecture; a file of an unknown ar
 from __future__ import annotations
 
 
+CHAT_PROTOCOL_KEY = "tokenizer.chat_protocol"      # the pack's gguf_kv key naming the protocol its chat is written in
+
+
 class Dialect:
     name = ""
     stop_texts: tuple[str, ...] = ()        # texts that end the model's turn
@@ -20,6 +23,7 @@ class Dialect:
     video_pad = ""                          # the prompt token for one row of a video group ("": the model reads no video)
     video_marker = ""                       # what the template writes for a video, replaced by video_text
     in_engine_vision = False                # the image encoder always lives in the engine (only --vision dynamic)
+    strict_literals = False                 # message text never keeps a control tag (an encoder that reads it all as data)
     effort_turn = ""                        # a trailing turn that states the reasoning effort ("{}" for its text)
     thinks_in_blocks = False                # its thinking is a block of its reply: the grammar is told when it is off
     minimal_effort = False                  # the template has a `minimal` level (else minimal is thinking off)
@@ -68,9 +72,10 @@ class Dialect:
         raise NotImplementedError
 
 
-def dialect_for(arch: str | None, template: str | None = None) -> Dialect:
-    """The dialect of a model file's architecture; None (no file: the mock engine) is the plain chat-template one. `template`
-    is the model's own chat template, which tells Qwen4's from Qwen3.5's (both are architecture qwen4exp)."""
+def dialect_for(arch: str | None, template: str | None = None, protocol: str | None = None) -> Dialect:
+    """The dialect of a model file's architecture; None (no file: the mock engine) is the plain chat-template one. Qwen4's
+    and Qwen3.5's are both architecture qwen4exp: the pack's chat `protocol` (its metadata, CHAT_PROTOCOL_KEY)
+    says Qwen4's, else the model's own chat `template` does by what it writes."""
     if arch == "deepseek41":
         from serve.models.deepseek41 import DeepSeek41
         return DeepSeek41()
@@ -90,6 +95,9 @@ def dialect_for(arch: str | None, template: str | None = None) -> Dialect:
         from serve.models.inkling2 import Inkling2
         return Inkling2()
     if arch in ("qwen4exp", "qwen35", "qwen35moe", None):
-        from serve.models.qwen import Qwen, Qwen4, is_qwen4_template
-        return Qwen4() if template is not None and is_qwen4_template(template) else Qwen()
+        from serve.models.qwen import Qwen
+        from serve.models.qwen4 import QWEN4_PROTOCOL, Qwen4, is_qwen4_template
+        if protocol == QWEN4_PROTOCOL or (template is not None and is_qwen4_template(template)):
+            return Qwen4()
+        return Qwen()
     raise ValueError(f"no dialect for architecture {arch!r}")

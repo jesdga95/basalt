@@ -477,6 +477,14 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ================================================================================
+Qwen4 chat encoding (https://huggingface.co/Qwen/Qwen4-35B-A3B), Apache License 2.0
+By the Qwen team.
+================================================================================
+
+The chat encoder in serve/models/qwen4_encoding.py is vendored from the model repository's encoding_qwen4.py (the
+tokenizer-dependent parts pruned). Licensed under the Apache License, Version 2.0, reproduced above.
+
+================================================================================
 FFmpeg (https://ffmpeg.org), declarations in include/basalt/vision/ffmpeg_abi.hpp
 ================================================================================
 
