@@ -2,6 +2,7 @@
 // grouped products (prompt chunks: the FP4 block-scaled path the engine runs, and the MMQ path it replaced), on the first
 // layer's real experts with the same routing, and a double-precision host reference.  Usage:
 //   qwen35_moe_parity_test PACK.basalt [rows]     (skipped, exit 77, without a pack)
+#include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/moe_ffn.hpp"
@@ -29,13 +30,35 @@ namespace fp4 = basalt::prefill::fp4;
 
 int main(int argc, char** argv) {
     if (argc < 2) return 77;
-    // the geometry from the command line, so the test can run at another model's shape (the 122B: H=3072, F=1024)
-    const int H = argc > 3 ? std::atoi(argv[3]) : 2048, F = argc > 4 ? std::atoi(argv[4]) : 512;
-    const int E = 256, K = 8, N = argc > 2 ? std::atoi(argv[2]) : 256, kType = 40;
+    const int N = argc > 2 ? std::atoi(argv[2]) : 256, kType = 40;
     basalt::core::ModelFile file;
     basalt::core::ModelSources srcs;
     std::string err;
     if (!file.open(argv[1], err)) { std::printf("open: %s\n", err.c_str()); return 77; }
+    if (!file.load_meta(err) || !file.register_gguf_view(err)) {
+        std::printf("meta: %s\n", err.c_str());
+        return 77;
+    }
+    // the geometry is the pack's own: the hidden size and the expert's feed-forward length.  A shape
+    // from another model reads the wrong number of bytes per expert, and the run then measures
+    // nothing but its own nonsense (every figure comes out nan).  The command line overrides it,
+    // for a shape no pack carries.
+    basalt::GgufFile g(argv[1]);
+    const char* arch = g.get("general.architecture") ? g.get("general.architecture")->s.c_str() : "";
+    const std::string pfx = std::string(arch) == "qwen35moe" ? "qwen35moe." : "qwen35.";
+    auto key_u = [&](const char* k) -> int {
+        const basalt::MetaValue* v = g.get(pfx + k);
+        return v ? (int) v->u : 0;
+    };
+    const int H = argc > 3 ? std::atoi(argv[3]) : key_u("embedding_length");
+    const int F = argc > 4 ? std::atoi(argv[4]) : key_u("expert_feed_forward_length");
+    const int E = key_u("expert_count") ? key_u("expert_count") : 256;
+    const int K = key_u("expert_used_count") ? key_u("expert_used_count") : 8;
+    if (H <= 0 || F <= 0) {
+        std::printf("the pack's geometry: no hidden size or expert feed-forward length; give H and F\n");
+        return 77;
+    }
+    std::printf("the geometry: H=%d F=%d E=%d K=%d\n", H, F, E, K);
     basalt::core::model_sources(file, srcs);
     const size_t blob = moe::blob_bytes(H, F), layer = blob * E;
     std::vector<uint8_t> host(layer);
