@@ -290,6 +290,19 @@ int run_conversation_cache_test() {
         cache.put_slot(std::move(turn), 4);
         check(cache.superseded() == 1 && cache.slot_size() == 2, "a later turn of the same conversation supersedes its copy");
     }
+    {   // serial multi-session workflow (e.g. max-running=1, keep=1) with a configured cache budget keeps up to slots_
+        // distinct parked conversations within budget_ instead of capping at keep=1
+        const size_t one = image({1, 2, 3}).bytes();
+        ConversationCache cache(one * 3, 4);
+        cache.put_slot(image({1, 2, 3}), 1);
+        cache.put_slot(image({4, 5, 6}), 1);
+        cache.put_slot(image({7, 8, 9}), 1);
+        check(cache.slot_size() == 3, "put_slot(keep=1) with budget keeps 3 distinct conversations within budget");
+        cache.put_slot(image({10, 11, 12}), 1);
+        check(cache.slot_size() == 3 && cache.best(std::vector<int32_t>{1, 2, 3, 99}, {}, true).tokens == 0 &&
+                  cache.best(std::vector<int32_t>{4, 5, 6, 99}, {}, true).tokens == 3,
+              "put_slot(keep=1) evicts oldest when slot_bytes exceeds budget");
+    }
     {
         // layer-split parking: checkpoints moved apart into stage parts and put back, no running state copied
         auto running = [](std::initializer_list<int32_t> ids, uint8_t salt, size_t parts) {
