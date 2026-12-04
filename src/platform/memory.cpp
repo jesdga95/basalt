@@ -100,7 +100,7 @@ LockResult lock_resident(void* p, uint64_t bytes, const LockProgress& progress) 
     return r;
 #else
     if (!progress) {
-        if (mlock(p, bytes) != 0) { r.note = "mlock failed (raise ulimit -l)"; return r; }
+        if (mlock(p, bytes) != 0) { r.note = "mlock failed: " + std::string(strerror(errno)); return r; }
         r.ok = true;
         r.locked_bytes = bytes;
         r.note = "mlock";
@@ -110,7 +110,8 @@ LockResult lock_resident(void* p, uint64_t bytes, const LockProgress& progress) 
     for (uint64_t off = 0; off < bytes; off += chunk) {
         const uint64_t n = bytes - off < chunk ? bytes - off : chunk;
         if (mlock((uint8_t*) p + off, (size_t) n) != 0) {
-            r.note = "mlock failed (raise ulimit -l)";
+            r.note = "mlock stopped at " + std::to_string(off >> 20) + " of " + std::to_string(bytes >> 20) +
+                     " MiB: " + std::string(strerror(errno));
             r.ok = off > 0;   // what it did lock stays locked; the rest of the region is merely pageable
             return r;
         }
