@@ -942,7 +942,13 @@ private:
         const core::Json* t = file.meta().get("tensors");
         return t != nullptr && (t->get("mtp.fc.weight") != nullptr || t->get("dflash.fc.0.weight") != nullptr);
     }
-    const char* model_name(const core::Json&) const override { return moe_ ? "Qwen3.6-35B-A3B" : "Qwen3.8-27B"; }
+    // an Ornith-1.5 pack shares this architecture and its own name says which model it is; every other pack
+    // reports the architecture's model, whatever name it was converted with
+    const char* model_name(const core::Json& kv) const override {
+        const core::Json* name = kv.get("general.name");
+        if (moe_ && name != nullptr && name->is_string() && name->s == "Ornith-1.5-35B-A3B") return "Ornith-1.5-35B-A3B";
+        return moe_ ? "Qwen3.6-35B-A3B" : "Qwen3.8-27B";
+    }
     bool moe_;
 };
 
