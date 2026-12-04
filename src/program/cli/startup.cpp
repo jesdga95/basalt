@@ -94,6 +94,7 @@ void pack_tokens(const model::ModelAdapter& adapter, CommonOptions& o) {
             if (const int64_t id = id_of(name); id >= 0) o.eos_ids.push_back(id);
     if (!o.turn_token_given) o.turn_token = id_of(names.turn);
     if (!names.reply_role.empty()) o.reply_role_token = id_of(names.reply_role);
+    if (!names.system_role.empty()) o.system_role_token = id_of(names.system_role);
     if (!o.image_pad_given) o.image_pad_id = id_of(names.image_pad);
     if (!names.video_pad.empty()) o.video_pad_id = id_of(names.video_pad);
 }
@@ -107,6 +108,13 @@ std::optional<int> start(int argc, char** argv, std::unique_ptr<CommonOptions>& 
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     if (argc == 2 && std::strcmp(argv[1], "--version") == 0) {
         std::printf("v%s\n", BASALT_VERSION);
+        return 0;
+    }
+    if (argc == 2 && std::strcmp(argv[1], "--list-flags") == 0) {   // the server's flag check: before anything touches CUDA
+        static const char* const kFlags[] = {
+#include "engine_flags.inc"
+        };
+        for (const char* flag : kFlags) std::printf("%s\n", flag);
         return 0;
     }
     if (argc >= 2 && std::strcmp(argv[1], "serve") == 0) return serve_subcommand(argc, argv);
@@ -157,9 +165,10 @@ std::optional<int> start(int argc, char** argv, std::unique_ptr<CommonOptions>& 
         basalt::program::grammar::set_reply_form(file_ok ? adapter->reply_form(file) : adapter->reply_form());
     }
     // Batched serving reads a prompt on its own thread while verify windows run.  A lazy kernel load on that thread
-    // synchronizes the context and can wait on a window kernel that waits on the load, so batched serving loads every
-    // kernel up front.  An explicit CUDA_MODULE_LOADING wins.
-    if (o.serve && o.batch >= 2 && !module_loading_set) basalt::platform::set_env("CUDA_MODULE_LOADING", "EAGER");
+    // synchronizes the context and can wait on a window kernel that waits on the load, so batched serving of a model that
+    // reads beside windows loads every kernel up front.  An explicit CUDA_MODULE_LOADING wins.
+    if (o.serve && o.batch >= 2 && (adapter == nullptr || adapter->reads_beside(o)) && !module_loading_set)
+        basalt::platform::set_env("CUDA_MODULE_LOADING", "EAGER");
     return std::nullopt;
 }
 

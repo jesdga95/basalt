@@ -44,8 +44,11 @@ public:
         f.fn_mid = "{";
         f.fn_close = "}";
         f.param_mid_text = ":<|\"|>";
+        f.param_close_text = "<|\"|>";
         f.param_mid_value = ":";
+        f.param_sep = ",";
         f.text_end = "<|\"|>";
+        f.sorted_args = true;
         f.trigger = "<|tool_call>";
         return f;
     }
@@ -67,6 +70,7 @@ public:
     program::GpuModes gpu_modes() const override { return {0, 0, 0}; }
     // the slots back their caches from the KV pool and pack into batch windows of kBatchRows rows
     int max_slots() const override { return kMaxSlots; }
+    int pool_slots(const program::CommonOptions& o) const override { return o.kv_pool ? kMaxSlots : 1; }
     // one architecture for every size: the pack's experts and layer count name it
     const char* model_name(const core::Json& kv) const override {
         if (kv.get("gemma4.expert_count") != nullptr) return "Gemma-4-26B-A4B";
@@ -110,12 +114,7 @@ public:
         const core::Json* kv = !o.model.empty() && file.open(o.model, err) && file.load_meta(err) ? file.meta().get("gguf_kv") : nullptr;
         const core::Json* n = kv ? kv->get("gemma4.assistant.draft_tokens") : nullptr;
         const bool moe = kv != nullptr && kv->get("gemma4.expert_count") != nullptr;
-        // a served pack on one card runs many requests at once with no --batch (the KV pool's slots); without the pool a pack
-        // with experts keeps at most kRows slots, each with caches of the whole context
-        if (o.serve && o.batch == 0 && o.kv_pool) {   // (cli::select_gpus drops them on several cards)
-            o.batch = kRunningDefault;
-            o.batch_auto = true;
-        }
+        // without the pool a pack with experts keeps at most kRows slots, each with caches of the whole context
         if (moe && !o.kv_pool) o.batch = std::min(o.batch, kRows);
         if (!o.spec_given) o.spec = n ? std::min(kRows, (int) n->num() + 1) : 0;
         if (o.spec >= 2 && !n) {
@@ -128,11 +127,11 @@ public:
     // <turn|> ends a reply (<eos> the text, <|tool_response> a tool call's turn), <|turn> opens a turn, runs of <|image|>
     // hold a picture's rows.
     model::TokenNames token_names() const override {
-        return {{"<turn|>", "<eos>", "<|tool_response>"}, "<|turn>", "<|image|>", "<|video|>", "model"};
+        return {{"<turn|>", "<eos>", "<|tool_response>"}, "<|turn>", "<|image|>", "<|video|>", "model", ""};
     }
 
 private:
-    static constexpr int kMaxSlots = 64, kRunningDefault = 64;
+    static constexpr int kMaxSlots = 64;
 };
 
 }  // namespace

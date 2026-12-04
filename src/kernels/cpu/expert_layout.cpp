@@ -17,6 +17,15 @@ ExpertLayout g_layout;
 
 const ExpertLayout& expert_layout() { return g_layout; }
 
+void expert_layout_none(int64_t n_layers) {
+    ExpertLayout L;
+    L.n_layers = n_layers;
+    L.fmt.resize((size_t) n_layers);
+    L.offset.assign((size_t) n_layers, 0);
+    L.bytes.assign((size_t) n_layers, 0);
+    g_layout = std::move(L);
+}
+
 int cpu_isa_cap() { return 3; }   // no cap
 
 bool cpu_avx512_ok() {

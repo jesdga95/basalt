@@ -42,6 +42,8 @@ int dispatch(Context& context) {
     auto& slot0_is_solo = *context.slot0_is_solo;
     auto& mtp = *context.mtp;
     auto& mtp_on = *context.mtp_on;
+    auto& dflash2 = *context.dflash2;
+    auto& df_on = *context.df_on;
     auto& mtp_kv = *context.mtp_kv;
     auto& n_vocab = *context.n_vocab;
     auto& grammar_vocab = *context.grammar_vocab;
@@ -142,7 +144,7 @@ int dispatch(Context& context) {
         const std::string line = basalt::model::gpu_parts_line(o.gpus, parts);
         if (!line.empty()) basalt::log::info("basalt", "%s", line.c_str());
     }
-    if (!o.serve) report_expert_tiers();
+    if (!o.serve && !g.dense()) report_expert_tiers();
     if (o.serve) {
         basalt::models::qwen4exp::serve::Context context{
             .o = o,
@@ -182,6 +184,8 @@ int dispatch(Context& context) {
             .slot0_is_solo = slot0_is_solo,
             .mtp = mtp,
             .mtp_on = mtp_on,
+            .dflash2 = dflash2,
+            .df_on = df_on,
             .mtp_kv = mtp_kv,
             .n_vocab = n_vocab,
             .grammar_vocab = grammar_vocab,

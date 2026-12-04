@@ -1,14 +1,18 @@
 """Tests for exl3_checkpoint.py on a small synthetic EXL3 checkpoint.
 
     python3 -m unittest discover -s tools/convert -p 'test_exl3_checkpoint.py'"""
+import contextlib
+import io
 import json
 import multiprocessing
+import os
 import subprocess
 import sys
 import tempfile
 import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
@@ -19,6 +23,7 @@ import exl3_checkpoint as E  # noqa: E402
 import checkpoint as C  # noqa: E402
 import convert  # noqa: E402
 import model_sections as S  # noqa: E402
+from model_file import TENSOR_ALIGN, ModelFile, ModelWriter  # noqa: E402
 from test_checkpoint import write_safetensors  # noqa: E402
 
 H, FF, NL, NE = 256, 128, 2, 3
@@ -53,6 +58,126 @@ def make(d: Path, k2=(4, 3), drop=None, extra=None, mismatch=None):
     write_safetensors(d / "model-00001-of-00002.safetensors", {k: t[k] for k in names[:half]})
     write_safetensors(d / "model-00002-of-00002.safetensors", {k: t[k] for k in names[half:]})
     return arrays
+
+
+NG_VOCAB = [1 + h % 3 for h in range(E.NGRAM_HEADS)]   # 16 heads of 1 .. 3 rows: 31 rows in all
+NG_OFFSETS = [sum(NG_VOCAB[:h]) for h in range(E.NGRAM_HEADS)]
+NG_ROWS = sum(NG_VOCAB)
+NG_KV = {"general.architecture": "m", "m.ple.head_offsets": NG_OFFSETS, "m.ple.head_vocab_sizes": NG_VOCAB,
+         "m.ple.layer_multipliers": [3, 5, 7]}
+
+
+def make_ngram(path: Path, k=3, shard_rows=(12, 12, 7), gap=False, offsets=None, fmt="exl3_ngram_trellis",
+               bias_value=None, cut=0, scale_bits=None, md=None):
+    """An n-gram table file of the given shards; returns (rows uint16 [n, 1 + 10 k], bias fp16 [16, 160]).
+    `cut` drops that many bytes of the last tensor's data while its header still claims them; `scale_bits` is the fp16
+    scale of row 5, `md` entries replace the file's __metadata__."""
+    rng = np.random.default_rng(11)
+    stem = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding."
+    bias = (rng.standard_normal((E.NGRAM_HEADS, X.NGRAM_DIM)) * 0.01).astype("<f2")
+    if bias_value is not None:
+        bias[3, 5] = bias_value
+    rows = rng.integers(0, 65536, size=(sum(shard_rows), 1 + 10 * k), dtype=np.uint16)
+    rows[:, 0] = 0x3800 + rows[:, 0] % 0x400   # finite scales
+    if scale_bits is not None:
+        rows[5, 0] = scale_bits
+    t = {stem + "head_bias": ("F16", bias.shape, bias.tobytes()),
+         stem + "head_offsets": ("I64", (E.NGRAM_HEADS,), np.array(offsets or NG_OFFSETS, "<i8").tobytes()),
+         stem + "head_vocab_sizes": ("I64", (E.NGRAM_HEADS,), np.array(NG_VOCAB, "<i8").tobytes()),
+         stem + "layer_multipliers": ("I64", (3,), np.array([3, 5, 7], "<i8").tobytes())}
+    at = 0
+    for i, n in enumerate(shard_rows):
+        if gap and i == 1:
+            t[stem + "pad"] = ("I16", (1,), b"\0\0")
+        t[stem + f"shard_{i}.trellis"] = ("I16", (n, rows.shape[1]), rows[at:at + n].tobytes())
+        at += n
+    write_safetensors(path, t)
+    raw = path.read_bytes()
+    n = int.from_bytes(raw[:8], "little")
+    head = json.loads(raw[8:8 + n])
+    head["__metadata__"] = {"format": fmt, "codebook": "mul1", "row_dim": "160", "K": str(k), "rows": str(sum(shard_rows)),
+                            **(md or {})}
+    hb = json.dumps(head).encode()
+    path.write_bytes(len(hb).to_bytes(8, "little") + hb + raw[8 + n:])
+    if cut:   # the last tensor's header says more bytes than it holds, and the file ends where its data does
+        last = [k for k in head if k != "__metadata__"][-1]
+        a, b = head[last]["data_offsets"]
+        head[last]["data_offsets"] = [a, b + cut]
+        hb = json.dumps(head).encode()
+        path.write_bytes(len(hb).to_bytes(8, "little") + hb + raw[8 + n:])
+    return rows, bias
+
+
+class NgramTableTest(unittest.TestCase):
+    def test_the_table_is_the_files_rows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / E.NGRAM_FILE
+            rows, bias = make_ngram(p, k=3)
+            ng = E.NgramTable(p, NG_KV, NG_ROWS)
+            self.assertEqual((ng.k, ng.rows, ng.row_bytes, ng.type_id, ng.type_name), (3, NG_ROWS, 62, 183, "EXL3R_3"))
+            part = ng.part()
+            self.assertEqual((part.size, b"".join(part.chunks)), (rows.nbytes, rows.tobytes()))
+            self.assertEqual(ng.bias, bias.tobytes())
+            self.assertEqual(ng.bias_shape, [160, 16])
+
+    def test_every_bitrate_is_a_row_type(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / E.NGRAM_FILE
+            for k in range(1, 9):
+                make_ngram(p, k=k)
+                ng = E.NgramTable(p, NG_KV, NG_ROWS)
+                self.assertEqual((ng.type_id, ng.row_bytes), (180 + k, 2 + 20 * k))
+
+    def test_other_tables_are_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / E.NGRAM_FILE
+            bad = [({"gap": True}, NG_ROWS), ({"offsets": [0] + NG_OFFSETS[1:-1] + [NG_OFFSETS[-1] + 1]}, NG_ROWS),
+                   ({"fmt": "other"}, NG_ROWS), ({}, NG_ROWS + 1), ({"bias_value": np.inf}, NG_ROWS),
+                   ({"bias_value": np.nan}, NG_ROWS), ({"cut": 8}, NG_ROWS), ({"k": 9}, NG_ROWS),
+                   ({"md": {"K": "4"}}, NG_ROWS), ({"md": {"rows": str(NG_ROWS + 1)}}, NG_ROWS)]
+            for kw, rows in bad:
+                make_ngram(p, **kw)
+                with self.assertRaises(S.ConvertError, msg=str(kw)):
+                    E.NgramTable(p, NG_KV, rows)
+            make_ngram(p)
+            for key in ("head_offsets", "head_vocab_sizes", "layer_multipliers"):
+                with self.assertRaises(S.ConvertError, msg=key):
+                    E.NgramTable(p, {k: v for k, v in NG_KV.items() if not k.endswith(key)}, NG_ROWS)
+            with self.assertRaises(S.ConvertError):
+                E.NgramTable(p, {**NG_KV, "m.ple.head_vocab_sizes": NG_VOCAB[::-1]}, NG_ROWS)
+
+    def test_a_non_finite_row_scale_is_refused_while_the_rows_are_read(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / E.NGRAM_FILE
+            for bits in (0x7C00, 0xFC00, 0x7E00, 0xFFFF):
+                make_ngram(p, scale_bits=bits)
+                ng = E.NgramTable(p, NG_KV, NG_ROWS)
+                with self.assertRaisesRegex(S.ConvertError, "row 5 has a non-finite scale"):
+                    b"".join(ng.part().chunks)
+                with self.assertRaisesRegex(S.ConvertError, "row 5 has a non-finite scale"):
+                    b"".join(ng._chunks(chunk=3 * ng.row_bytes + 1))   # across chunk boundaries
+            make_ngram(p, scale_bits=0x7BFF)   # the largest finite fp16
+            ng = E.NgramTable(p, NG_KV, NG_ROWS)
+            self.assertEqual(b"".join(ng._chunks(chunk=1)), b"".join(ng.part().chunks))
+
+    def test_a_table_cut_short_after_its_header_check_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / E.NGRAM_FILE
+            make_ngram(p)
+            ng = E.NgramTable(p, NG_KV, NG_ROWS)
+            os.truncate(p, ng.offset + ng.row_bytes)   # one row left of the table
+            with self.assertRaises(S.ConvertError):
+                for _ in ng._chunks(chunk=ng.row_bytes):
+                    pass
+
+    def test_padding_rows_past_the_heads_are_kept_and_too_few_rows_are_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / E.NGRAM_FILE
+            make_ngram(p, shard_rows=(12, 12, 10))   # 3 rows past the heads' 31, as a real table pads its end
+            self.assertEqual(E.NgramTable(p, NG_KV, NG_ROWS + 3).rows, NG_ROWS + 3)
+            make_ngram(p, shard_rows=(12, 12, 5))
+            with self.assertRaises(S.ConvertError):
+                E.NgramTable(p, NG_KV, NG_ROWS - 2)
 
 
 class DenseJobTest(unittest.TestCase):
@@ -170,6 +295,23 @@ class VocabularyTest(unittest.TestCase):
             {"added_tokens_decoder": {"3": {"content": "<|x|>"}}, "eos_token": "ab", "pad_token": "b"})})
 
 
+class NgramSourceTest(unittest.TestCase):
+    def test_the_line_names_the_table(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / E.NGRAM_FILE
+            make_ngram(p, k=3)
+            ng = E.NgramTable(p, NG_KV, NG_ROWS)
+            line = E.ngram_source(ng, tmp, "base.basalt", "Q8_0")
+            self.assertIn("3 bits per value", line)
+            self.assertIn(f"{NG_ROWS} rows", line)
+            self.assertNotIn("base.basalt", line)
+            line = E.ngram_source(None, tmp, "base.basalt", "Q8_0")
+            self.assertIn("base.basalt's Q8_0 table", line)
+            self.assertIn(f"has no {E.NGRAM_FILE}", line)
+            line = E.ngram_source(None, tmp, "base.basalt", "Q8_0", True)
+            self.assertIn("--ngram-from-base", line)
+
+
 class Exl3CheckpointTest(unittest.TestCase):
     def test_blobs_hold_the_checkpoint_weights(self):
         with tempfile.TemporaryDirectory() as tmp, multiprocessing.Pool(2) as pool:
@@ -223,7 +365,7 @@ class Exl3CheckpointTest(unittest.TestCase):
         self.refused("one bitrate per layer", mismatch=((0, 1, "down_proj"), 6))
         self.refused("not a known EXL3 bitrate", mismatch=((0, 0, "gate_proj"), 9))
 
-    def test_an_ngram_file_beside_the_shards_is_not_read(self):
+    def test_an_ngram_file_beside_the_shards_is_not_a_shard(self):
         with tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp)
             make(d)
@@ -408,6 +550,215 @@ class EmbeddingGroupsTest(unittest.TestCase):
             self.assertIn("0 rings", str(cm.exception))
 
 
+class FakeInfo:
+    def __init__(self, type_name, type_id, ne, nbytes, fill):
+        self.type_name, self.type_id, self.ne, self.nbytes, self.fill, self.how = type_name, type_id, ne, nbytes, fill, "id"
+
+    def expected_bytes(self):
+        return self.nbytes
+
+
+# two dense tensors, one streamed (Q8_0 rows) and one held in memory (F16)
+DENSE = {"token_embd.weight": FakeInfo("Q8_0", 8, [32, 4], 4 * 34, 0x51), "blk.0.attn_norm.weight": FakeInfo("F16", 1, [4, 2], 16, 0x16)}
+
+
+class FakeCheckpoint:
+    def __init__(self, d):
+        self.dir = Path(d)
+        self.shards = [self.dir / "model-00001-of-00001.safetensors"]
+        self.quant = {"bits": 3.68, "codebook": "mul1"}
+
+
+class FakeExperts:
+    n_expert, n_layers, h, ff, total = 3, 2, 256, 128, 100
+
+    def __init__(self, ck):
+        pass
+
+    def chunks(self, pool):
+        return [b"E" * 60, b"E" * 40]
+
+    def layout_text(self):
+        return b"# experts (n_expert 3)\nlayer 0\nlayer 1\n"
+
+    def bitrates(self):
+        return {}
+
+
+class FakeDense:
+    rounded: dict = {}
+
+    def __init__(self, ck, q6k):
+        self.tensors = DENSE
+
+    def chunks(self, name, pool):
+        n = DENSE[name].nbytes
+        return [bytes([DENSE[name].fill]) * (n // 2), bytes([DENSE[name].fill]) * (n - n // 2)]
+
+    def bytes(self, name):
+        return np.frombuffer(bytes([DENSE[name].fill]) * DENSE[name].nbytes, dtype=np.uint8)
+
+    def source_types(self):
+        return {}
+
+
+class FakeDensePool:
+    def __init__(self, model, compat):
+        pass
+
+    def chunks(self):
+        return [b"D" * 50]
+
+    def index_text(self):
+        return b"index"
+
+
+BASE_ROW_BYTES = 170   # a Q8_0 row of 160 values
+NG_ENTRY = {"type": "Q8_0", "type_id": 8, "shape": [160, NG_ROWS], "bytes": NG_ROWS * BASE_ROW_BYTES}
+
+
+class FromExl3Test(unittest.TestCase):
+    """convert.from_exl3 on fakes of the checkpoint's experts and dense tensors (those have their own tests) and a real
+    BASE pack, n-gram file and pack writer: what is untested is the experts and dense sections' bytes and the hc8 section."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.t = Path(self.tmp.name)
+        self.ck = self.t / "ck"
+        self.ck.mkdir()
+        (self.ck / "config.json").write_text("{}")
+        self.rng = np.random.default_rng(3)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def base(self, name="base.basalt", table=None, bias=None, extra=None):
+        """A BASE pack with the fake dense tensors, a table (bytes, tensor entry) and, if given, a head bias."""
+        table = table or (self.rng.integers(0, 256, NG_ROWS * BASE_ROW_BYTES, dtype=np.uint8).tobytes(), NG_ENTRY)
+        parts = [bytes([i.fill]) * i.nbytes for i in DENSE.values()]
+        names = list(DENSE)
+        if bias is not None:
+            parts.append(bias)
+            names.append(E.NGRAM_BIAS_NAME)
+        parts.append(table[0])
+        names.append(E.NGRAM_NAME)
+        path = self.t / name
+        w = ModelWriter(str(path))
+        w.add_bytes("experts", b"X" * 10)
+        w.add_bytes("experts.layout", b"# experts (n_expert 3)\nlayer 0\nlayer 1\n")
+        w.add_bytes("tokenizer", b"tokens")
+        w.add_bytes("dense", b"Y" * 10)
+        w.add_bytes("dense.index", b"i")
+        offs = dict(zip(names, w.add_parts("gguf", parts, TENSOR_ALIGN)))
+        w.add_bytes("hc8", b"h")
+        tensors = {n: {"type": i.type_name, "type_id": i.type_id, "shape": i.ne, "bytes": i.nbytes, "offset": offs[n]}
+                   for n, i in DENSE.items()}
+        tensors[E.NGRAM_NAME] = {**table[1], "offset": offs[E.NGRAM_NAME]}
+        if bias is not None:
+            tensors[E.NGRAM_BIAS_NAME] = {"type": "F16", "type_id": 1, "shape": [160, 16], "bytes": len(bias),
+                                          "offset": offs[E.NGRAM_BIAS_NAME]}
+        if extra:   # a tensor the checkpoint has no counterpart of
+            tensors[extra] = tensors[E.NGRAM_NAME]
+        kv = {**NG_KV, "m.embedding_length": 256, "m.expert_feed_forward_length": 128}
+        w.add_bytes("meta", json.dumps({"format": 2, "name": "base", "gguf_kv": kv, "tensors": tensors}).encode())
+        w.close()
+        return path
+
+    def convert(self, base, out="out.basalt", ngram_from_base=False, ngram=True):
+        if ngram is not True:   # a checkpoint without the n-gram file
+            (self.ck / E.NGRAM_FILE).unlink(missing_ok=True)
+        (self.ck / "model-00001-of-00001.safetensors").write_bytes(b"shard")
+        a = types.SimpleNamespace(out=str(self.t / out), sections_from=str(base), exl3=str(self.ck), force=True, dense_q8_0=False,
+                                  ngram_from_base=ngram_from_base, chat_template=None, name=None, workers=1)
+        with contextlib.ExitStack() as st:
+            for obj, attr, val in ((E, "Exl3Checkpoint", FakeCheckpoint), (E, "Exl3Experts", FakeExperts),
+                                   (E, "Exl3Dense", FakeDense), (E, "check_config", lambda ck, kv: None),
+                                   (E, "check_vocabulary", lambda d, kv: None), (S, "Dense", FakeDensePool),
+                                   (multiprocessing, "Pool", lambda n: contextlib.nullcontext()),
+                                   (convert.Job, "hc8", lambda self: self.w.add_bytes("hc8", b"h"))):
+                st.enter_context(mock.patch.object(obj, attr, val))
+            with contextlib.redirect_stdout(io.StringIO()) as log:
+                convert.from_exl3(a)
+        return self.t / out, log.getvalue()
+
+    def read(self, out):
+        m = ModelFile(str(out))
+        meta = json.loads(m.read("meta"))
+        g = m.read("gguf")
+        return meta, lambda n: g[meta["tensors"][n]["offset"]:meta["tensors"][n]["offset"] + meta["tensors"][n]["bytes"]]
+
+    def test_the_checkpoints_table_follows_its_bias_after_the_dense_tensors(self):
+        rows, bias = make_ngram(self.ck / E.NGRAM_FILE, k=3)
+        base = self.base()
+        out, log = self.convert(base)
+        self.assertIn("n-gram table: ngram_embedding.safetensors of the checkpoint, EXL3 rows of 3 bits per value", log)
+        meta, tensor = self.read(out)
+        t = meta["tensors"]
+        self.assertEqual(list(t), list(DENSE) + [E.NGRAM_BIAS_NAME, E.NGRAM_NAME])
+        self.assertEqual({k: t[E.NGRAM_BIAS_NAME][k] for k in ("type", "type_id", "shape", "bytes")},
+                         {"type": "F16", "type_id": 1, "shape": [160, 16], "bytes": 5120})
+        self.assertEqual({k: t[E.NGRAM_NAME][k] for k in ("type", "type_id", "shape", "bytes")},
+                         {"type": "EXL3R_3", "type_id": 183, "shape": [160, NG_ROWS], "bytes": NG_ROWS * 62})
+        offsets = [t[n]["offset"] for n in t]
+        self.assertEqual(offsets, sorted(offsets))
+        self.assertTrue(all(o % TENSOR_ALIGN == 0 for o in offsets))
+        for n, i in DENSE.items():   # the dense tensors in front are untouched, and each part ends before the next starts
+            self.assertEqual(tensor(n), bytes([i.fill]) * i.nbytes)
+        self.assertEqual(tensor(E.NGRAM_BIAS_NAME), bias.tobytes())
+        self.assertEqual(tensor(E.NGRAM_NAME), rows.tobytes())
+        self.assertLessEqual(t[E.NGRAM_BIAS_NAME]["offset"] + 5120, t[E.NGRAM_NAME]["offset"])
+        self.assertEqual(meta["exl3"]["n_gram_table"], f"{E.NGRAM_FILE}'s rows byte for byte (3 bits per value) and head_bias")
+        self.assertEqual([s["path"] for s in meta["sources"]], ["model-00001-of-00001.safetensors", E.NGRAM_FILE])
+        self.assertEqual(ModelFile(str(out)).names(), ModelFile(str(base)).names())
+        self.assertEqual(ModelFile(str(out)).read("tokenizer"), b"tokens")
+
+    def test_ngram_from_base_keeps_the_base_table_and_ignores_the_file(self):
+        make_ngram(self.ck / E.NGRAM_FILE, k=3)
+        table = self.rng.integers(0, 256, NG_ROWS * BASE_ROW_BYTES, dtype=np.uint8).tobytes()
+        base = self.base(table=(table, NG_ENTRY))
+        out, log = self.convert(base, ngram_from_base=True)
+        self.assertIn(f"base.basalt's Q8_0 table; {E.NGRAM_FILE} is not used (--ngram-from-base)", log)
+        meta, tensor = self.read(out)
+        self.assertEqual(list(meta["tensors"]), list(DENSE) + [E.NGRAM_NAME])
+        self.assertEqual({k: meta["tensors"][E.NGRAM_NAME][k] for k in ("type", "type_id", "shape", "bytes")}, {k: NG_ENTRY[k] for k in ("type", "type_id", "shape", "bytes")})
+        self.assertEqual(tensor(E.NGRAM_NAME), table)
+        self.assertEqual(meta["exl3"]["n_gram_table"], "base.basalt's Q8_0 table")
+        self.assertEqual([s["path"] for s in meta["sources"]], ["model-00001-of-00001.safetensors"])
+
+    def test_a_pack_with_the_checkpoints_table_is_a_base_and_keeps_its_bias(self):
+        rows, bias = make_ngram(self.ck / E.NGRAM_FILE, k=3)
+        first, _ = self.convert(self.base(), "first.basalt")
+        for flags in ({"ngram_from_base": True}, {"ngram": False}):   # asked for, or no file in the checkpoint
+            second, log = self.convert(first, "second.basalt", **flags)
+            self.assertIn("first.basalt's EXL3R_3 table", log)
+            meta, tensor = self.read(second)
+            self.assertEqual(list(meta["tensors"]), list(DENSE) + [E.NGRAM_BIAS_NAME, E.NGRAM_NAME])
+            self.assertEqual(tensor(E.NGRAM_BIAS_NAME), bias.tobytes())
+            self.assertEqual(tensor(E.NGRAM_NAME), rows.tobytes())
+            self.assertEqual((meta["tensors"][E.NGRAM_NAME]["type_id"], meta["tensors"][E.NGRAM_NAME]["shape"]), (183, [160, NG_ROWS]))
+            self.assertEqual(meta["tensors"][E.NGRAM_BIAS_NAME]["shape"], [160, 16])
+            make_ngram(self.ck / E.NGRAM_FILE, k=3)   # convert() removed the file for the second flag set
+        # the checkpoint's file replaces the pack's table, with the bias of the file
+        make_ngram(self.ck / E.NGRAM_FILE, k=5)
+        third, _ = self.convert(first, "third.basalt")
+        meta, _ = self.read(third)
+        self.assertEqual(meta["tensors"][E.NGRAM_NAME]["type_id"], 185)
+
+    def test_a_non_finite_scale_stops_the_conversion_and_leaves_no_file(self):
+        make_ngram(self.ck / E.NGRAM_FILE, k=3, scale_bits=0x7C00)
+        base = self.base()
+        with self.assertRaises(SystemExit) as cm:
+            self.convert(base)
+        self.assertIn("row 5 has a non-finite scale", str(cm.exception))
+        self.assertEqual(sorted(p.name for p in self.t.iterdir() if p.name.startswith("out")), [])
+
+    def test_a_base_with_other_tensors_is_still_refused(self):
+        make_ngram(self.ck / E.NGRAM_FILE, k=3)
+        with self.assertRaises(SystemExit) as cm:
+            self.convert(self.base(extra="blk.9.extra.weight"))
+        self.assertIn("has tensors the checkpoint does not: blk.9.extra.weight", str(cm.exception))
+
+
 class ConvertDispatchTest(unittest.TestCase):
     def run_convert(self, *args):
         return subprocess.run([sys.executable, str(Path(convert.__file__)), *args], capture_output=True, text=True)
@@ -428,6 +779,15 @@ class ConvertDispatchTest(unittest.TestCase):
                 self.assertIn("--exl3 takes", r.stderr, other)
                 self.assertFalse(out.exists() or Path(str(out) + ".partial").exists())
             self.assertEqual(base.read_bytes(), b"")
+
+
+class NgramFromBaseFlagTest(unittest.TestCase):
+    def test_it_needs_exl3(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = subprocess.run([sys.executable, str(Path(convert.__file__)), "--ngram-from-base", "--sections-from", "b", "--out",
+                                str(Path(tmp) / "o")], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 2)
+            self.assertIn("--ngram-from-base needs --exl3", r.stderr)
 
 
 class MetaTest(unittest.TestCase):

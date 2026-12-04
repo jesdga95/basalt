@@ -182,8 +182,8 @@ unsigned int* Verifier::landed_words() const { return dm_ != nullptr && dm_->lan
 
 bool Verifier::landed_ok() const {
     if (landed_words() == nullptr || !landed_glue_) return false;
-    for (int t = 1; t <= max_t_; ++t)
-        if ((ar_off_ ? exec_nr_[t] : exec_[t]) == nullptr) return false;
+    for (int t = 1; t <= solo_max_t(); ++t)
+        if ((ar_off_ ? exec_nr_[t] : exec_[t]) == nullptr || (ar_off_ ? stale_nr_[t] : stale_[t])) return false;
     if (device_ < 0 || device_ >= 64) return false;
     static std::atomic<int> cap[64];
     int ok = cap[device_].load(std::memory_order_acquire);

@@ -16,6 +16,7 @@
 #include "models/glm5next/kernels/mla_sparse.hpp"
 #include "models/glm5next/model.hpp"
 #include "models/glm5next/prefill_plan.hpp"
+#include "models/glm5next/prompt_moe.hpp"
 #include "models/glm5next/session.hpp"
 
 #include "basalt/core/loader.hpp"
@@ -728,6 +729,80 @@ int main() {
                           ("row " + std::to_string(t) + " of the window picks what the same prefix picks alone")
                               .c_str());
             }
+        }
+    }
+
+    // --- PromptMoe end-to-end (T > kExpertRows): exercises overlapped router ids D2H, zero-copy VRAM experts,
+    //     mixed VRAM + RAM staging (diag_tier_vram), and both staged and ring paths (with multi-chunk ring reuse).
+    {
+        const std::vector<int32_t> ptoks = {0, 1, 2, 0, 2, 1, 1, 0, 2, 2, 1, 0, 0, 2, 1, 2};
+        auto run_prompt = [&](int diag_vram, bool use_ring, std::vector<float>& out, std::vector<float>& out2,
+                              bool& saw_ring, bool& closed_ring) {
+            basalt::models::glm5next::GlmModel pm;
+            basalt::core::LoadPlan pplan;
+            std::vector<std::unique_ptr<basalt::model::ModelSession>> pss;
+            basalt::model::LoadRequest lr;
+            lr.paths = {path};
+            if (diag_vram > 0) lr.diag_tier_vram = diag_vram;
+            std::string perr;
+            if (!pm.plan(lr, pplan, pss).ok() || !basalt::core::Loader{}.run(pplan, perr) ||
+                !pm.attach(lr, pss).ok() || pss.empty())
+                return false;
+            auto* ps = static_cast<basalt::models::glm5next::GlmSession*>(pss[0].get());
+            basalt::model::PrefillRequest pre;
+            pre.tokens = ptoks.data();
+            pre.n_tokens = (int) ptoks.size();
+            pre.pos = 0;
+            pre.total_tokens = use_ring ? 1024 : 0;
+            if (!ps->prefill_chunk(pre).ok()) return false;
+            auto* pf = ps->forward(perr);
+            if (!pf || !pf->prompt_moe()) return false;
+            saw_ring = pf->prompt_moe()->ring_on();
+            out.assign((size_t) vocab, 0.f);
+            if (!pf->copy_logits(out.data(), perr)) return false;
+            if (use_ring) {
+                basalt::model::PrefillRequest pre2 = pre;
+                pre2.pos = (int64_t) ptoks.size();
+                if (!ps->prefill_chunk(pre2).ok()) return false;
+                out2.assign((size_t) vocab, 0.f);
+                if (!pf->copy_logits(out2.data(), perr)) return false;
+                ps->end_prompt();
+                closed_ring = !pf->prompt_moe()->ring_on();
+            } else {
+                closed_ring = true;
+            }
+            return true;
+        };
+
+        std::vector<float> st_vram, st_mix, rg_vram, rg_mix, rg_vram2, rg_mix2, unused;
+        bool sr1 = false, sr2 = false, sr3 = false, sr4 = false;
+        bool cr1 = false, cr2 = false, cr3 = false, cr4 = false;
+        check(run_prompt(0, false, st_vram, unused, sr1, cr1), "PromptMoe staged all-VRAM runs (T=16)");
+        check(run_prompt(8, false, st_mix, unused, sr2, cr2), "PromptMoe staged mixed VRAM/RAM runs (T=16)");
+        check(run_prompt(0, true, rg_vram, rg_vram2, sr3, cr3), "PromptMoe ring all-VRAM runs (2x16)");
+        check(run_prompt(8, true, rg_mix, rg_mix2, sr4, cr4), "PromptMoe ring mixed VRAM/RAM runs (2x16)");
+        check(!sr1 && !sr2 && cr1 && cr2, "short prompt stays on staged path");
+        check(sr3 && sr4 && cr3 && cr4, "long prompt opens ring for chunks and end_prompt closes it");
+        if (st_vram.size() == (size_t) vocab && st_mix.size() == (size_t) vocab &&
+            rg_vram.size() == (size_t) vocab && rg_mix.size() == (size_t) vocab) {
+            check(all_finite(st_vram) && all_finite(st_mix) && all_finite(rg_vram) && all_finite(rg_mix) &&
+                      all_finite(rg_vram2) && all_finite(rg_mix2),
+                  "PromptMoe staged and ring logits are finite");
+            check(std::memcmp(st_vram.data(), st_mix.data(), (size_t) vocab * sizeof(float)) == 0,
+                  "PromptMoe staged all-VRAM and mixed VRAM/RAM match bitwise");
+            check(std::memcmp(rg_vram.data(), rg_mix.data(), (size_t) vocab * sizeof(float)) == 0,
+                  "PromptMoe ring all-VRAM and mixed VRAM/RAM match bitwise");
+            check(std::memcmp(rg_vram2.data(), rg_mix2.data(), (size_t) vocab * sizeof(float)) == 0,
+                  "PromptMoe ring chunk 2 all-VRAM and mixed VRAM/RAM match bitwise");
+            double sd = 0.0, sq = 0.0;
+            for (int i = 0; i < vocab; ++i) {
+                const double d = (double) st_vram[(size_t) i] - (double) rg_vram[(size_t) i];
+                sd += d * d;
+                sq += (double) st_vram[(size_t) i] * (double) st_vram[(size_t) i];
+            }
+            const double rel = std::sqrt(sd / std::max(sq, 1e-30));
+            check(rel < 1e-5 && argmax(st_vram) == argmax(rg_vram),
+                  "PromptMoe staged and ring paths agree on T=16 logits");
         }
     }
 

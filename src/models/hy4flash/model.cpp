@@ -26,6 +26,8 @@
 namespace basalt::models::hy4flash {
 namespace {
 constexpr uint64_t kGiB = 1ull << 30;
+constexpr uint64_t kPoolModuleRoom = 512ull << 20;   // the KV pool leaves the kernel modules and graphs still to load their room
+constexpr uint64_t kPoolPromptRoom = 1ull << 30;     // ... and a prompt chunk's buffers
 constexpr int kTypeF32 = 0;
 constexpr int kTypeQ8_0 = 8;
 constexpr int kTypeBF16 = 30;   // ggml's BF16
@@ -151,7 +153,10 @@ core::ExpertTierSpec Hy4Model::tier_spec(int card) const {
     s.diag_tier_frozen = flags_.diag_tier_frozen;
     s.route_tail_skip = flags_.route.tail_skip;
     s.route_prior = flags_.route.prior;
-    s.vram_reserve_mib = flags_.vram_reserve_mib;
+    // When --vram-reserve-mib is omitted, adapter.cpp passes 0 (not the 700 MiB global option default), leaving only
+    // kModuleRoom (512 MiB) free — too tight on a single card for 41-layer graph capture + mmq scratch (#1165).
+    // Honour explicit --vram-reserve-mib as requested, and avoid stacking 1536 MiB on every card of a layer split.
+    s.vram_reserve_mib = ctxp::tier_vram_reserve_mib(flags_.vram_reserve_mib, flags_.vram_reserve_given, cards());
     s.peer_reserve_mib = flags_.peer_reserve_mib;
     s.expert_cache = flags_.expert_cache;
     s.resident_budget = flags_.resident_budget;
@@ -196,6 +201,7 @@ namespace {
 // The session's row constants (session.cpp): the rows of one attention step inside a chunk, and the indexer's raw ring.
 constexpr int kSplitAttRows = 2048;
 constexpr int kSplitRawRing = kSplitAttRows + 16;
+constexpr int kSplitSwaStep = 256;   // a window layer's ring beside its window (session.cpp kSwaStep)
 // what a card holds for the forward's row buffers and state whatever its layers (the prompt path halves its chunk until
 // the buffers fit, so this is the floor a run needs, not what it spends)
 constexpr uint64_t kSplitPromptFloor = 1ull << 30;
@@ -247,7 +253,7 @@ model::SplitSpec Hy4Model::split_spec(const model::GpuCards& c) const {
         for (const auto& [name, t] : pack_.tensors)
             if (tensor_layer(name) == l) bytes += tensor_dev_bytes(name, t);
         if (g.swa[(size_t) l])
-            bytes += (uint64_t) (g.window + kSplitAttRows) * ctxp::kRowWidth * (f32_ ? 4 : 2);   // the window layer's ring
+            bytes += (uint64_t) (g.window + kSplitSwaStep) * ctxp::kRowWidth * (f32_ ? 4 : 2);   // the window layer's ring
         else
             bytes += (uint64_t) want * srow + pools * ctxp::kPoolRowBytes + 2ull * kSplitRawRing * g.idx_dim * 4;   // caches, pool, raw rings
         s.layer.push_back(bytes);
@@ -497,7 +503,6 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
     // the run takes what both cards agree on (--diag-gpu-same puts both parts on one card, which sizes as a single card does)
     {
         const int64_t want = req.max_context > 0 ? req.max_context : kDefaultContext;
-        const int n_sessions = std::max(req.sessions, 1);
         if (cards() == 2 && !req.gpus.diag_same) {
             int64_t least = 0;
             for (int c = 0; c < 2; ++c) {
@@ -507,7 +512,7 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
                 OnDevice here(card_device(c));
                 size_t free_b = 0, total_b = 0;
                 basalt::core::gpu_mem_info(&free_b, &total_b);
-                const ctxp::Plan p = ctxp::plan_context(want, g.context_length, free_b / (uint64_t) n_sessions, sparse, fp8_, n_sessions);
+                const ctxp::Plan p = ctxp::plan_context(want, g.context_length, free_b, sparse, fp8_);
                 if (!p.error.empty())
                     return {model::Status::Error, "hy4flash: card " + std::to_string(c) + ": " + p.error};
                 least = least == 0 ? p.context : std::min(least, p.context);
@@ -518,7 +523,7 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
             basalt::core::gpu_mem_info(&free_b, &total_b);
             int sparse = 0;
             for (int l = 0; l < g.n_layers; ++l) sparse += !g.swa[(size_t) l];
-            const ctxp::Plan p = ctxp::plan_context(want, g.context_length, free_b / (uint64_t) n_sessions, sparse, fp8_, n_sessions);
+            const ctxp::Plan p = ctxp::plan_context(want, g.context_length, free_b, sparse, fp8_);
             if (!p.error.empty()) return {model::Status::Error, "hy4flash: " + p.error};
             ctx_ = p.context;
         }
@@ -544,12 +549,48 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
     gpus_ = req.gpus;
     planning_ = &reads;
     model::Result r;
-    for (int i = 0; r.ok() && i < std::max(req.sessions, 1); ++i) {
-        std::unique_ptr<model::ModelSession> s = make_session(*this, err, /*secondary=*/i > 0);
+    {
+        std::unique_ptr<model::ModelSession> s = make_session(*this, err);
         if (!s) r = {model::Status::Error, "hy4flash: " + err};
         else sessions.push_back(std::move(s));
     }
+    // each card's KV pool: what the weights and the first session leave above the reserve, the kernel modules' and graphs'
+    // room and a prompt chunk's buffers, which holds a whole-context conversation; the expert tier, sized next, gives its
+    // copies way to the caches as they grow (a session's own memory is reserved address space until it backs a position)
+    const auto card_free = [&](int c, uint64_t& free_b) {
+        OnDevice here(card_device(c));
+        size_t f = 0, t = 0;
+        if (basalt::core::gpu_mem_info(&f, &t) != cudaSuccess) {
+            r = {model::Status::Error, "hy4flash: cannot query the free device memory"};
+            return false;
+        }
+        free_b = f;
+        return true;
+    };
+    for (int c = 0; r.ok() && c < cards(); ++c) {
+        uint64_t free_b = 0;
+        if (!card_free(c, free_b)) break;
+        const uint64_t keep = ((uint64_t) ctxp::tier_vram_reserve_mib(req.vram_reserve_mib, req.vram_reserve_given, cards()) << 20) +
+                              kPoolModuleRoom + kPoolPromptRoom;
+        kv_pool_[(size_t) c].pool.set_budget(free_b > keep ? free_b - keep : 0);
+    }
     if (r.ok()) r = sessions.front()->prepare();
+    // the slots beside the first, once the tier is placed: the start's placement is the one-slot placement, and what they
+    // take now comes out of the pools' budget
+    std::array<uint64_t, 2> before{};
+    for (int c = 0; r.ok() && c < cards(); ++c) card_free(c, before[(size_t) c]);
+    for (int i = 1; r.ok() && i < std::max(req.sessions, 1); ++i) {
+        std::unique_ptr<model::ModelSession> s = make_session(*this, err);
+        if (!s) r = {model::Status::Error, "hy4flash: " + err};
+        else sessions.push_back(std::move(s));
+    }
+    for (int c = 0; r.ok() && c < cards() && sessions.size() > 1; ++c) {
+        uint64_t after = 0;
+        if (!card_free(c, after)) break;
+        core::KvPool& p = kv_pool_[(size_t) c].pool;
+        const uint64_t took = before[(size_t) c] > after ? before[(size_t) c] - after : 0;
+        p.set_budget(p.budget() > took ? p.budget() - took : 0);
+    }
     planning_ = nullptr;
     return r;
 }

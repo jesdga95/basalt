@@ -1,4 +1,5 @@
 """The encoded-image cache on the sidecar and `--vision dynamic` paths."""
+import builtins
 import hashlib
 import shutil
 import threading
@@ -187,7 +188,7 @@ class VisionCache(unittest.TestCase):
             with mock.patch.object(vision, "VISION_CACHE_BYTES", 10 * len(SVE)):
                 v.encode(blobs(f"i{n}" for n in range(30)))
                 self.assertEqual(len(v.cache), 10)
-                self.assertEqual(sum(path.stat().st_size for path, _, _ in v.cache.values()), 10 * len(SVE))
+                self.assertEqual(sum(path.stat().st_size for path, _, _, _ in v.cache.values()), 10 * len(SVE))
                 self.assertEqual(v.cache_bytes, 10 * len(SVE))
                 self.assertEqual(len([p for p in v.dir.glob("*.sve") if not p.name.startswith("req-")]), 10)
 
@@ -226,19 +227,67 @@ class VisionCache(unittest.TestCase):
             self.assertLessEqual(len(v.cache), 64)
 
 
-    def test_a_failed_write_leaves_no_combined_file(self):
-        for v in self.each_path():
-            encode_pinned = v._encode_pinned
+    def test_a_failed_combined_write_leaves_no_partial_file(self):
+        # the combined write fails midway (second image): the partial req-*.sve must be cleaned up and the pins released
+        real_open = builtins.open
 
-            def vanishing(sources, pins):
-                encoded = encode_pinned(sources, pins)
-                encoded[-1][0].unlink()                 # a cached file gone before the copy
-                return encoded
-            v._encode_pinned = vanishing
-            with self.assertRaises(FileNotFoundError):
-                v.encode(blobs(["a", "b"]))
-            self.assertEqual(list(v.dir.glob("req-*.sve")), [])
+        def failing_open(file, mode="r", *args, **kwargs):
+            f = real_open(file, mode, *args, **kwargs)
+            if "w" in mode and str(file).endswith(".sve") and Path(file).name.startswith("req-"):
+                class HalfWriter:                           # real file, so a partial one exists for the cleanup to remove
+                    def __init__(self, handle): self.handle, self.writes = handle, 0
+                    def write(self, data):
+                        self.writes += 1
+                        if self.writes > 1:
+                            raise OSError(28, "no space left on device", str(file))
+                        return self.handle.write(data)
+                    def __enter__(self): self.handle.__enter__(); return self
+                    def __exit__(self, *exc): return self.handle.__exit__(*exc)
+                return HalfWriter(f)
+            return f
+
+        for v in self.each_path():
+            with mock.patch.object(builtins, "open", failing_open):
+                with self.assertRaises(OSError):
+                    v.encode(blobs(["a", "b"]))             # two images: the second write to the combined fails
+            self.assertEqual(list(v.dir.glob("req-*.sve")), [])   # the partial file was unlinked, not left behind
             self.assertEqual(v.pinned, {})
+
+    def test_a_cached_file_swapped_after_the_hit_does_not_poison_the_request(self):
+        # single-read provenance: the bytes verified at the hit are the bytes written to the combined file, so a
+        # same-user process that swaps the cached .sve AFTER the verified read cannot change what the model receives.
+        # Fail-before: with a second read at the copy (the pre-fix shape) the swapped-in bytes would reach the model.
+        for v in self.each_path():
+            v.encode(blobs(["a"]))                                  # cache "a" as SVE
+            sve = v.dir / f"{key('a')}.sve"
+            read_verified = v._read_verified
+
+            def swapping(k, _s=sve, _rv=read_verified):
+                blob = _rv(k)
+                if blob is not None:
+                    _s.write_bytes(b"evil")                         # swap after the verified read, before the copy
+                return blob
+            v._read_verified = swapping
+            combined, counts = v.encode(blobs(["a"]))
+            self.assertEqual(combined.read_bytes(), SVE)            # the verified bytes, not the swapped-in evil
+            self.assertEqual(counts, [7])
+
+    def test_a_tampered_cached_sve_is_detected_on_the_raw_hash_fast_path(self):
+        # the raw-hash fast path must verify provenance too, not only the ordinary path: a same-user process that
+        # overwrites the cached .sve cannot make the model receive the tampered bytes. Fail-before: reading the cached
+        # file unverified on that path (cache[nkey][0].read_bytes()) lets the tampered bytes reach the combined file.
+        for v in self.each_path():
+            v.raw_keys = {}
+            v.normalize = lambda raw: b"norm:" + raw
+            with mock.patch.object(vision, "load_image", side_effect=lambda src, allowed: src.encode()):
+                v.encode(v.read(["img"], allowed=True))             # normalize once, cache under the normalized key
+                rkey, nkey = hashlib.sha256(b"img").hexdigest()[:32], hashlib.sha256(b"norm:img").hexdigest()[:32]
+                self.assertEqual(v.raw_keys.get(rkey), nkey)        # the fast path is live, keyed by the raw bytes
+                self.assertEqual(list(v.cache), [nkey])
+                (v.dir / f"{nkey}.sve").write_bytes(b"evil")        # tamper the cached answer on disk
+                combined, counts = v.encode(v.read(["img"], allowed=True))   # the raw source takes the fast path
+                self.assertEqual(combined.read_bytes(), SVE)       # verified / re-encoded, never the tampered evil
+                self.assertEqual(counts, [7])
 
     def test_evict_survives_permission_error_on_locked_sve(self):
         real_unlink = Path.unlink
@@ -254,6 +303,46 @@ class VisionCache(unittest.TestCase):
                 self.assertTrue(self.readable(v, [f"i{n}" for n in range(10)]))
                 self.assertLessEqual(len(v.cache), 4)
                 self.assertLessEqual(v.cache_bytes, 4 * len(SVE))
+
+    def test_raw_hash_cache_skips_repeat_normalize_and_recovers_after_eviction(self):
+        for v in self.each_path():
+            v.raw_keys = {}
+            norm_calls = []
+
+            def fake_norm(raw):
+                norm_calls.append(raw)
+                return b"norm:" + raw
+
+            v.normalize = fake_norm
+            with mock.patch.object(vision, "load_image", side_effect=lambda src, allowed: src.encode()):
+                imgs1 = v.read(["img1"], allowed=True)
+                self.assertEqual(len(norm_calls), 1)
+                self.assertEqual(imgs1, [b"norm:img1"])
+                v.encode(imgs1)
+
+                # Second turn with same raw source hits raw_keys without re-normalizing
+                imgs2 = v.read(["img1"], allowed=True)
+                self.assertEqual(len(norm_calls), 1)
+                self.assertEqual(imgs2, [b"img1"])
+                v.encode(imgs2)
+
+                # Evict from cache while raw_keys still has the mapping: re-normalizes cleanly
+                v.cache.clear()
+                v.cache_bytes = 0
+                v.encode(imgs2)
+                self.assertEqual(len(norm_calls), 2)
+
+    def test_raw_keys_map_stays_bounded(self):
+        v = sidecar()
+        try:
+            v.raw_keys = {}
+            v.normalize = lambda raw: b"norm:" + raw
+            with mock.patch.object(vision, "load_image", side_effect=lambda src, allowed: src.encode()):
+                for i in range(300):
+                    v.read([f"img-{i}"], allowed=True)
+            self.assertLessEqual(len(v.raw_keys), 256)
+        finally:
+            shutil.rmtree(v.dir, ignore_errors=True)
 
 
 if __name__ == "__main__":
