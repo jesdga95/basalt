@@ -134,11 +134,13 @@ if (w.has_offset || p.offset != nullptr) {            err = name + ": an S2 form
 // kind therefore comes from the manifest's `source_type`, through the index.
 if (!w.wants_q8k()) {        s_gemv_q8_0_split(x80, p.codes, p.scales, p.offset, y, n_in, n_out, f, stream);        return true;    }    s_gemv_q8k_split(xq8k, p.codes, p.scales, p.offset, y, n_in, n_out, f, stream);    return true;}}
 // namespace
-namespace { bool g_kv_int8 = false, g_kv_q4 = false, g_kv_fp4 = false, g_kv_hybrid = false, g_kv_k8v5 = false; }
+namespace { bool g_kv_int8 = false, g_kv_q4 = false, g_kv_fp4 = false, g_kv_fp4_rot = true, g_kv_hybrid = false, g_kv_k8v5 = false; }
 void qsa_set_kv_int8(bool enabled) { g_kv_int8 = enabled; }
 bool qsa_kv_int8() { return g_kv_int8; }
 void qsa_set_kv_q4(bool enabled) { g_kv_q4 = enabled; }
 void qsa_set_kv_fp4(bool enabled) { g_kv_fp4 = enabled; }
+void qsa_set_kv_fp4_rot(bool enabled) { g_kv_fp4_rot = enabled; }
+bool qsa_kv_fp4_rot() { return g_kv_fp4_rot; }
 void qsa_set_kv_hybrid(bool enabled) { g_kv_hybrid = enabled; }
 bool qsa_kv_hybrid() { return g_kv_hybrid; }
 void qsa_set_kv_k8v5(bool enabled) { g_kv_k8v5 = enabled; }
@@ -589,7 +591,8 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         st.kv_int8 = false;
         st.kv_q4 = false;
     }
-    st.kv_rot = st.kv_q4 || st.kv_k8v5;   // K8V4 rotates only V (below); K8V5 rotates K, V and Q
+    st.kv_rot = (st.kv_q4 && g_kv_fp4_rot) || st.kv_k8v5;   // K8V4 rotates only V (below); K8V5 rotates K, V and Q;
+                                                            // nvfp4-direct keeps the fp4 codes unrotated
     st.kv_mode = p.mode;
     st.n_slots = p.slots;
     const uint64_t rows = (uint64_t) p.slots * s.n_head_kv * s.page_size;   // VRAM rows: the slots
@@ -980,7 +983,7 @@ uint64_t qsa_prompt_layout(const ModelGeometry& g, int64_t max_cells, uint8_t* b
         st.kv_int8 = false;
         st.kv_q4 = false;
     }
-    st.kv_rot = st.kv_q4 || st.kv_k8v5;
+    st.kv_rot = (st.kv_q4 && g_kv_fp4_rot) || st.kv_k8v5;
     st.kv_mode = 0;
     st.n_slots = pages;
     const uint64_t rows = (uint64_t) pages * s.n_head_kv * s.page_size;
