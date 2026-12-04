@@ -145,7 +145,18 @@ struct Batch {
     float* gsh = nullptr;                   ///< H token scales sized for (T * K, E)
     float* dm = nullptr;                    ///< [T * K][H] FP32 down output (absolute rows)
     int n_embd = 0, ff = 0;                 ///< the expert's input and intermediate widths (the caller's; ff 512 or 640 for the BF16 H)
+    /// Widths the TMA kernels take (tma_fits): the down product leaves the router-weighted sum over the picks in
+    /// routed [T][n_embd] (zeroed by the caller, added to in any order) when set, else BF16 rows in dm16 when set,
+    /// else FP32 rows in dm.  w: the router weight of each assignment (token * k + pick), asg: each row's assignment.
+    float* routed = nullptr;
+    uint16_t* dm16 = nullptr;
+    const float* w = nullptr;
+    const int32_t* asg = nullptr;
 };
+/// Whether run_batch takes the TMA kernels for these widths.
+bool tma_fits(int n_embd, int ff);
+/// asg[slot[a]] = a for the n assignments: each grouped row's assignment.
+void assignments(const int32_t* slot, int64_t n, int32_t* asg, void* stream);
 /// Runs gate/up (SwiGLU -> BF16 H), single-pass BF16->FP4 quantize, and down for the batch on GPU.
 void run_batch(const Batch& b, void* stream);
 

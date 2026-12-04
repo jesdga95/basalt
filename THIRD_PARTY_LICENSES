@@ -444,6 +444,11 @@ ninfer's src/ops/softmax_attention/qsa/sparse_gqa/rtx5090/block_union.cu with it
 (sparse_gqa/tile.cuh, cache.cuh, compact.cuh), and its BF16 indexer block scorer (block_scores_bf16_kernel in
 src/models/qwen4exp/kernels/qsa_select.cu) from ninfer's src/ops/softmax_attention/qsa/indexer/score.cuh. Licensed under the Apache License, Version 2.0, reproduced above.
 
+The TMA expert kernels in src/prefill/moe_fp4.cu (namespace tma) adapt ninfer's NVFP4 h2048_i512_e256_k8 expert
+kernel (src/ops/moe/kernels/cuda/block_scaled/nvfp4/rtx5090/tma.cuh, h2048_tma.cu): the producer warp and mbarrier
+full/empty stages with the weights by TMA, the persistent task walk, the gate/up and down tile shapes and the down
+product's staged per-warp stores. Licensed under the Apache License, Version 2.0, reproduced above.
+
 ================================================================================
 ingine-batch (https://github.com/satellitedown/ingine-batch), Apache License 2.0
 Copyright 2026 satellitedown.
