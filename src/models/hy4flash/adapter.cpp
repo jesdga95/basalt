@@ -173,7 +173,7 @@ public:
     // <hy_image_pad> holds a picture's rows.
     model::TokenNames token_names() const override {
         return {{"<\xef\xbd\x9c" "hy_end:*\xef\xbd\x9c>"}, "<\xef\xbd\x9c" "hy_start:*\xef\xbd\x9c>",
-                "<\xef\xbd\x9c" "hy_image\xe2\x96\x81pad:*\xef\xbd\x9c>", "", ""};
+                "<\xef\xbd\x9c" "hy_image\xe2\x96\x81pad:*\xef\xbd\x9c>", "", "", ""};
     }
 
 private:
