@@ -89,7 +89,7 @@ Concurrent greedy requests of 256 tokens, aggregate tok/s:
 
 | Requests | 1 | 8 | 32 | 64 |
 | --- | ---: | ---: | ---: | ---: |
-| Qwen4-35B-A3B | 411 | 928 | 1,184 | 1,182 |
+| Qwen4-35B-A3B | 417 | 924 | 1,278 | 1,281 |
 | Qwen3.6-35B-A3B | | 1,362 | 2,266 | 2,084 |
 
 On the RTX 5060 Ti alone: 124 tok/s conversation, 200 structured output, 130 prose.
