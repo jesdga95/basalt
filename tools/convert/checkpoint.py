@@ -279,6 +279,8 @@ class CheckpointExperts:
                                      f"{self.n_expert} experts)")
         self.entries, self.csf = [], False
         self.quantized = self._bf16_source(shapes)
+        self.source_form = None if not self.quantized else \
+            "fp8" if any(ex[r][0] == "fp8b" for ex in self.quantized[0] for r in self.ROLES) else "bf16"
         for l in range(self.n_layers):
             layer = []
             for e in range(self.n_expert):

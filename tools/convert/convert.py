@@ -876,11 +876,15 @@ def from_checkpoint(a) -> None:
             meta["checkpoint"] = {
                 "dir": Path(a.checkpoint).name, "config_sha256": hashlib.sha256((ck.dir / "config.json").read_bytes()).hexdigest(),
                 "experts": None if experts is None else {
-                            "format": "nvfp4", "source": "weight (E2M1 pairs), weight_scale (UE4M3 per 16"
-                            + (", stored as CSF stream pairs and decoded bit for bit" if experts.csf else "")
-                            + "), weight_scale_2 (FP32); input_scale unused",
+                            "format": "nvfp4",
+                            "source": {None: "weight (E2M1 pairs), weight_scale (UE4M3 per 16"
+                                       + (", stored as CSF stream pairs and decoded bit for bit" if experts.csf else "")
+                                       + "), weight_scale_2 (FP32); input_scale unused",
+                                       "bf16": "weight (BF16)",
+                                       "fp8": "weight (E4M3 codes), weight_scale_inv (one scale per 128 x 128 block, "
+                                              "the factor the codes are multiplied by)"}[experts.source_form],
                             "repack": "codes and scales unchanged, nibbles moved into 64-value blocks"
-                            if not experts.quantized else "quantized from BF16: matrix scale amax / (6 * 448), UE4M3 per 16, nearest E2M1",
+                            if not experts.quantized else "dequantized and quantized to NVFP4: matrix scale amax / (6 * 448), UE4M3 per 16, nearest E2M1",
                             "tail": "fp32 {s_gate, s_up, s_down, 0} per expert"},
                 "dense": {"projections": "Q6_K where rows are whole 256-value blocks, else Q8_0" if q6k else "Q8_0",
                           **DENSE_METHODS, "from": {f: srcs.count(f) for f in sorted(set(srcs))},

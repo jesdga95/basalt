@@ -236,6 +236,7 @@ class Bf16ExpertsTest(unittest.TestCase):
         spec, vals, ex, per = self.blobs("bf16")
         _, _, _, fused = self.blobs("fused")
         self.assertEqual(len(per), ex.total)
+        self.assertEqual(ex.source_form, "bf16")
         self.assertEqual(per, fused)
         p = PREFIX + "layers.0.mlp.experts.1."
         w = vals[p + "up_proj.weight"]
@@ -266,6 +267,7 @@ class Bf16ExpertsTest(unittest.TestCase):
         for kind in ("fp8", "fp8bf16"):
             spec, vals, ex, got = self.blobs(kind)
             self.assertEqual(len(got), ex.total)
+            self.assertEqual(ex.source_form, "fp8")
             for l, e, role in ((0, 0, "gate_proj"), (spec.layers - 1, spec.experts - 1, "down_proj")):
                 w = vals[PREFIX + f"layers.{l}.mlp.experts.{e}.{role}.weight"]
                 codes, sc, s2 = C.nvfp4_quantize(w)
