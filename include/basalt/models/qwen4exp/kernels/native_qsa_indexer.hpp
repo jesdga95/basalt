@@ -61,4 +61,6 @@ void native_qsa_indexer_append(const float* raw, const int32_t* relative_pos_dev
                                const QsaIndexerBuffers& buffers, const QsaShapes& shapes,
                                int64_t max_cells, const RopeScaling& scaling, void* stream);
 
+/// Loads this file's kernels now (their first launch otherwise loads them, milliseconds, inside the first prompt).
+void native_qsa_indexer_warm();
 } // namespace basalt::kernels

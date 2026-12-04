@@ -3,7 +3,8 @@
 // Every projection of a chunk of T tokens is Y[T, N] = X[T, K] . W[N, K]^T with W row-major (the GGUF / pack layout)
 // and FP32 outputs.  Weights are BF16 on the device - either already (the pack's BF16 tensors) or dequantized from
 // their native GGUF blocks into a reusable scratch (`dequant_bf16`) right before the product - and activations are
-// rounded to BF16, which is also what llama.cpp's batched CUDA path does.  Tensor-core GEMM through cuBLAS.  On a card
+// rounded to BF16, which is also what llama.cpp's batched CUDA path does.  Tensor-core GEMM through cuBLAS, except products
+// of at most 256 output rows, which run a thin kernel of our own (no cuBLAS first-launch cost inside a prompt).  On a card
 // other than the main one (a prompt stage, a split's later stage) each product runs the algorithm cuBLAS picks for it on
 // the main card, through cublasLt: a thin product's split of K follows the card's SMs, and the stage must read a
 // prompt with the main card's bits.

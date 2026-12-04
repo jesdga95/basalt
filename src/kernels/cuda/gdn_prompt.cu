@@ -762,4 +762,9 @@ void gdn_recurrence_bf16(float* state, float* history, const uint16_t* qkv, cons
                                            nullptr, y8, y8_scale, yn16, rowmax);
 }
 
+void gdn_prompt_warm() {
+    cudaFuncAttributes a;
+    (void) cudaFuncGetAttributes(&a, gdn_gates_kernel<32>);
+    (void) cudaGetLastError();
+}
 }  // namespace basalt::kernels

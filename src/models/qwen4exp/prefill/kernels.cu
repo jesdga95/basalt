@@ -13,6 +13,10 @@
 #include <cstdlib>
 #include "basalt/log.hpp"
 #include "basalt/prefill/i8_rows.cuh"
+#include "basalt/kernels/gdn_prompt.hpp"
+#include "basalt/models/qwen4exp/kernels/native_qsa_indexer.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp"
+#include "basalt/prefill/moe_fp4.hpp"
 
 #include "basalt/models/qwen4exp/shape.hpp"
 
@@ -141,6 +145,15 @@ bool gr_up_mix(const uint16_t* lo16, const uint16_t* w_up, const uint16_t* R, co
         case kA3bShape: return prefill_a3b::gr_up_mix(lo16, w_up, R, rs, w_norm, mixed, mixed16, T, stream, mixed_h, mixed16_lo);
         default: return prefill_flash::gr_up_mix(lo16, w_up, R, rs, w_norm, mixed, mixed16, T, stream, mixed_h, mixed16_lo);
     }
+}
+void warm_prompt_kernels() {
+    cudaFuncAttributes a;
+    (void) cudaFuncGetAttributes(&a, prefill_a3b::gr_broadcast_kernel);   // this file's kernels, every shape's copy
+    (void) cudaGetLastError();
+    basalt::kernels::gdn_prompt_warm();
+    basalt::kernels::native_qsa_indexer_warm();
+    basalt::kernels::qsa_prompt_union_warm();
+    fp4::warm();
 }
 void gr_silu(const float* lo, uint16_t* lo16, int64_t T, void* stream, uint16_t* lo16_lo) {
     switch (shape_index()) {

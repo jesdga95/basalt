@@ -836,6 +836,11 @@ bool launch_attn(const float* q, const QsaAttnPools& pools, const UnionTile* til
 
 }  // namespace
 
+void qsa_prompt_union_warm() {
+    cudaFuncAttributes a;
+    (void) cudaFuncGetAttributes(&a, union_kernel);
+    (void) cudaGetLastError();
+}
 uint64_t qsa_prompt_union_scratch_bytes(int64_t n_q) {
     // the tiles, then RowQ's per-row counters and part amaxes (up to 8 KV heads)
     return (uint64_t) ((n_q + UQ - 1) / UQ) * sizeof(UnionTile) + 256 + (uint64_t) n_q * (sizeof(int) + 8 * sizeof(float));

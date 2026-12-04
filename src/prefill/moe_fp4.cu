@@ -1767,4 +1767,9 @@ void run_batch(const Batch& b, void* stream) {
     launch_batch<false, false>(dn, dim3((unsigned) (kN / kRowsPerBlock), (unsigned) blocks, 1), s);
 }
 
+void warm() {
+    cudaFuncAttributes a;
+    (void) cudaFuncGetAttributes(&a, rebase_kernel);
+    (void) cudaGetLastError();
+}
 }  // namespace basalt::prefill::fp4

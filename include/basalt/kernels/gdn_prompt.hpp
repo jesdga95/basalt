@@ -37,4 +37,6 @@ void gdn_recurrence_bf16(float* state, float* history, const uint16_t* qkv, cons
                          void* stream, GdnGate act, uint8_t* y8, float* y8_scale, uint16_t* yn16 = nullptr,
                          float* rowmax = nullptr, int v_heads = 48);
 
+/// Loads this file's kernels now (their first launch otherwise loads them, milliseconds, inside the first prompt).
+void gdn_prompt_warm();
 }  // namespace basalt::kernels

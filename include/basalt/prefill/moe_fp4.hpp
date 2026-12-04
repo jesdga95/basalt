@@ -160,4 +160,6 @@ void assignments(const int32_t* slot, int64_t n, int32_t* asg, void* stream);
 /// Runs gate/up (SwiGLU -> BF16 H), single-pass BF16->FP4 quantize, and down for the batch on GPU.
 void run_batch(const Batch& b, void* stream);
 
+/// Loads this file's kernels now (their first launch otherwise loads them, milliseconds, inside the first prompt).
+void warm();
 }  // namespace basalt::prefill::fp4
