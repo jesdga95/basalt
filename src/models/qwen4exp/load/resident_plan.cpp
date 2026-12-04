@@ -88,8 +88,6 @@ int resident_plan(Context& context) {
         basalt::prefill::Prefill::set_pinned_share(total ? (double) pinned / (double) total : 1.0);
     };
     measure_pinned_share();
-    if (const double v = basalt::core::exp_flag("stream_all_min", 0); v > 0)
-        basalt::prefill::Prefill::set_stream_all_min((int64_t) v);
     // The share of a cache a lent prompt chunk may take: 90% when the copies are DMA from pinned RAM, 85% when host
     // copies are the limit (lending more only streams more through them).
     auto lend_pct_for_share = [] { return basalt::prefill::Prefill::pinned_share() >= 0.9 ? (int64_t) 90 : (int64_t) 85; };
