@@ -475,6 +475,13 @@ model (src/models/common/speculative/cost_model.cpp, controller.cpp): a round's 
 route to, fitted non-negative on relative error, and draft rows kept while they raise the expected tokens a ms.
 Licensed under the Apache License, Version 2.0, reproduced above.
 
+The Qwen4 verify and batch QSA attention over INT8 pools (verify_attn in
+src/models/qwen4exp/kernels/qsa_dec_attn_body.inc) is adapted from ninfer's sparse_gqa compact kernel
+(src/ops/softmax_attention/qsa/sparse_gqa/compact.cuh, cache.cuh, kernel.cuh): the query heads as the MMA's
+columns, K . Q^T and V^T . P in fp16, the probabilities' fragment exchange, the INT8-to-fp16 expansion, and a
+whole-prefix packet of one sequence's queries sharing the staged tile. Licensed under the Apache License, Version 2.0,
+reproduced above.
+
 ================================================================================
 ingine-batch (https://github.com/satellitedown/ingine-batch), Apache License 2.0
 Copyright 2026 satellitedown.
