@@ -553,6 +553,19 @@ void parity_drafter_rounding(int64_t rows, int64_t K, const char* name) {
     float *d_y, *d_y2;
     cudaMalloc(&d_y, (size_t) TT * rows * 4);
     cudaMalloc(&d_y2, (size_t) TT * rows * 4);
+    // the BF16 weights through the window gemm's BF16 path (the drafter's opt-out) on the same rows
+    uint16_t* d_w16 = up(w16);
+    float* d_yb;
+    cudaMalloc(&d_yb, (size_t) TT * rows * 4);
+    {
+        wg::Call c;
+        c.fmt = wg::Format::Bf16;
+        c.K = K;
+        c.m[0] = {(const uint8_t*) d_w16, rows, nullptr, d_yb, rows};
+        need(c, (TT + R - 1) / R);
+        wg::gemm(c, act, TT, ws, nullptr);
+    }
+    const auto yb = down(d_yb, (size_t) TT * rows);
     auto q8v = [&](int64_t r, int64_t k) {
         const size_t b = ((size_t) r * K + k) / 32;
         __half d;
@@ -567,7 +580,7 @@ void parity_drafter_rounding(int64_t rows, int64_t K, const char* name) {
         need(c, (TT + R - 1) / R);
         wg::gemm(c, act, TT, ws, nullptr);
         const auto y = down(d_y, (size_t) TT * rows);
-        double vs_bf16 = 0, vs_own = 0, rms_e = 0, rms_y = 0;
+        double vs_bf16 = 0, vs_own = 0, rms_e = 0, rms_y = 0, bf_gpu = 0, vs_bf_gpu = 0;
         int nonfinite = 0;
         for (int t = 0; t < TT; t += 5)
             for (int64_t r = 0; r < rows; r += 11) {
@@ -580,7 +593,10 @@ void parity_drafter_rounding(int64_t rows, int64_t K, const char* name) {
                     so += (f == wg::Format::Q8 ? q8v(r, k) : (double) fp4.value(r, k) * gs) * xv;
                 }
                 const double yv = y[(size_t) t * rows + r];
-                nonfinite += !std::isfinite(yv);
+                const double ybv = yb[(size_t) t * rows + r];
+                nonfinite += !std::isfinite(yv) + !std::isfinite(ybv);
+                bf_gpu = std::max(bf_gpu, std::fabs(ybv - sb) / std::max(sa, 1e-30));
+                vs_bf_gpu = std::max(vs_bf_gpu, std::fabs(yv - ybv) / std::max(sa, 1e-30));
                 vs_bf16 = std::max(vs_bf16, std::fabs(yv - sb) / std::max(sa, 1e-30));
                 vs_own = std::max(vs_own, std::fabs(yv - so) / std::max(sa, 1e-30));
                 rms_e += (yv - sb) * (yv - sb);
@@ -595,13 +611,16 @@ void parity_drafter_rounding(int64_t rows, int64_t K, const char* name) {
         }
         const bool fp = f == wg::Format::Nvfp4;
         // the rounding's cost bounds: Q8_0 half a step of 1/127 of a block's largest value, NVFP4 E2M1 steps
-        const bool ok = nonfinite == 0 && vs_own < (fp ? 5e-5 : 1e-2) && vs_bf16 < (fp ? 0.25 : 1e-2) && diff == 0;
-        std::printf("%-24s %s: vs BF16 max %.3g (rms %.3g), vs own values %.3g; rows bitwise across T to %d: %s%s\n", name,
-                    fp ? "NVFP4" : "Q8", vs_bf16, std::sqrt(rms_e / std::max(rms_y, 1e-30)), vs_own, 2 * R + 3,
-                    diff ? "NO" : "yes", ok ? "" : "  FAIL");
+        const bool ok = nonfinite == 0 && vs_own < (fp ? 5e-5 : 1e-2) && vs_bf16 < (fp ? 0.25 : 1e-2) && bf_gpu < 5e-5 &&
+                        diff == 0;
+        std::printf("%-24s %s: vs BF16 max %.3g (rms %.3g), vs the BF16 path %.3g (that path vs double %.3g), vs own values "
+                    "%.3g; rows bitwise across T to %d: %s%s\n", name, fp ? "NVFP4" : "Q8", vs_bf16,
+                    std::sqrt(rms_e / std::max(rms_y, 1e-30)), vs_bf_gpu, bf_gpu, vs_own, 2 * R + 3, diff ? "NO" : "yes",
+                    ok ? "" : "  FAIL");
         if (!ok) ++fails;
     }
     cudaFree(d_blk); cudaFree(d_q8); cudaFree(d_fp4); cudaFree(d_sc); cudaFree(d_x); cudaFree(act); cudaFree(d_y); cudaFree(d_y2);
+    cudaFree(d_w16); cudaFree(d_yb);
 }
 
 // The block drafter's feed-forward as it runs rounded: gate and up (ff x N) as one NVFP4 SwiGLU call whose bf16 rows (and no
