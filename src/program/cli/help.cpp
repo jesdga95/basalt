@@ -133,6 +133,8 @@ void usage() {
                  "                       of acceptance against a threshold adapted per request); 0 or 1 = no\n"
                  "                       speculation (default: the pack's drafter decides, 8 with an MTP drafter\n"
                  "                       and 6 with a DSpark or DFly2 one; 0 without a drafter)\n"
+                 "  --drafter NAME       a pack with both an MTP and a DFlash 2 block drafter: mtp (the default) or\n"
+                 "                       dflash2 (one card)\n"
                  "  --draft-experts N    a DSpark drafter keeps each stage's N most routed experts by the shipped ranking\n"
                  "                       (32, 64, 96 or 128; default 32; 0 = all)\n"
                  "  --relaxed-drafting [P]  sampled requests keep a draft the target gives probability >= P even when\n"

@@ -58,24 +58,36 @@ frames a second; `--video-max-tokens` sets another budget, up to 262,144. Qwen's
 On by default with the pack's MTP drafter (`--spec` default 8; `--spec 0` turns it off). Greedy output is bitwise the same
 with drafting on or off.
 
+RadixArk's DFlash 2 block drafter ([RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2),
+0.8 GB of BF16) joins a pack as its `dflash2` section and runs with `--drafter dflash2` (`--drafter mtp` is the default):
+
+```sh
+python3 tools/convert/convert.py --drafter Qwen4-35B-A3B-Dflash2 --into Qwen4-35B-A3B.basalt --undo-dir UNDO
+```
+
+It reads the stream mean of five completed target layers and drafts a causal block of 7 tokens in one pass, its
+selector picking the path through the target head's top 16 candidates. With thinking on it keeps more drafts than the MTP
+and decodes faster; on chat without thinking the MTP keeps more, so the MTP stays the default. It runs on one card
+(no layer split).
+
 ## Speed
 
 RTX 5090 at 400 W, `--kv int8`, `--max-context 262144`, one request at a time (`bench.sh`, the second of two runs):
 
-| Test | MTP on (`--spec 8`) | MTP off (`--spec 0`) | Qwen3.6-35B-A3B, MTP on |
-| --- | ---: | ---: | ---: |
-| Decode, conversation | 351 | 242 | 588 |
-| Decode, structured output | 439 | 242 | 1,058 |
-| Decode, prose | 298 | 241 | 553 |
-| Prompt read, 16K tokens | 16,390 | | 25,645 |
+| Test | MTP on (`--spec 8`) | MTP off (`--spec 0`) | DFlash 2 (`--drafter dflash2`) | Qwen3.6-35B-A3B, MTP on |
+| --- | ---: | ---: | ---: | ---: |
+| Decode, conversation | 347 | 246 | 320 | 588 |
+| Decode, structured output | 496 | 254 | 340 | 1,058 |
+| Decode, prose | 303 | 247 | 254 | 553 |
+| Prompt read, 16K tokens | 16,390 | | | 25,645 |
 
-Draft acceptance with MTP on: 71% conversation (2.1 tokens a window), 72% structured output (3.1), 62% prose (1.6).
+Draft acceptance with MTP on: 73% conversation (2.0 tokens a window), 67% structured output (3.8), 63% prose (1.7).
 
 Concurrent greedy requests of 256 tokens, aggregate tok/s:
 
 | Requests | 1 | 8 | 32 | 64 |
 | --- | ---: | ---: | ---: | ---: |
-| Qwen4-35B-A3B | 324 | 674 | 887 | 973 |
+| Qwen4-35B-A3B | 332 | 771 | 973 | 988 |
 | Qwen3.6-35B-A3B | | 1,362 | 2,266 | 2,084 |
 
 On the RTX 5060 Ti alone: 104 tok/s conversation, 139 structured output, 100 prose.
