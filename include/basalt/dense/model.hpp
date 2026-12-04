@@ -205,6 +205,7 @@ struct KvSelectConfig {
     int block = kernels::kKvSelectBlock;
     int local = kernels::kKvSelectLocal;
     float alpha = kernels::kKvSelectAlpha;
+    int prefetch = 0;   // blocks beyond the picks a window fetches (kernels::KvSelect::prefetch)
 };
 KvSelectConfig& kv_select_config();
 /// Device bytes the selection adds per attention layer (the blocks' boxes and its block cache) and per session (scores,

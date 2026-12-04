@@ -863,6 +863,7 @@ public:
         else if (a == "--kv") o.kv = args.next("--kv");
         else if (a == "--kv-resident") o.kv_resident = std::atoll(args.next("--kv-resident"));
         else if (a == "--kv-select") o.kv_select = std::atoi(args.next("--kv-select"));
+        else if (a == "--kv-select-prefetch") o.kv_select_prefetch = std::atoi(args.next("--kv-select-prefetch"));
         else if (a == "--suffix-draft") o.suffix_draft = std::max(0, std::atoi(args.next("--suffix-draft")));
         else if (a == "--draft-log") basalt::core::diagnostics().draft_log = args.next("--draft-log");
         else return false;
@@ -895,7 +896,13 @@ public:
                                o.kv_select);
             return 2;
         }
+        if (o.kv_select_prefetch < -1 || o.kv_select_prefetch > 4096) {
+            basalt::log::error("basalt qwen35", "--kv-select-prefetch %d: blocks fetched beyond the picks, 0 to 4096 (default 2 N)",
+                               o.kv_select_prefetch);
+            return 2;
+        }
         dense::kv_select_config().blocks = o.kv_select;
+        dense::kv_select_config().prefetch = o.kv_select_prefetch < 0 ? 2 * o.kv_select : o.kv_select_prefetch;
         if (o.spec_given && (o.spec < 0 || o.spec > 16)) {
             basalt::log::error("basalt qwen35", "--spec %d: 0 (off) to 16", o.spec);
             return 2;

@@ -55,6 +55,9 @@ struct CommonOptions {
     int64_t kv_resident = 0;
     /// --kv-select N: with kv_resident, sparse reads of the streamed cells (N blocks kept per KV head; 0 reads them all)
     int kv_select = 0;
+    /// --kv-select-prefetch P: with kv_select, blocks no row picked that a window also fetches, the best scored first, into
+    /// the cache slots that would leave next while they score above the block there (-1: 2 N; 0: none)
+    int kv_select_prefetch = -1;
     /// --ple-io direct|ram: how the n-gram table is read (direct = unbuffered SSD reads, ram = memory-mapped in RAM),
     /// for the models with an n-gram table
     std::string ple_io = "direct";

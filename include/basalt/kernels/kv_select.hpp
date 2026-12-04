@@ -35,6 +35,8 @@ struct KvSelect {
     int blocks = 0;               ///< blocks each row keeps per KV head (0: off)
     int local = kKvSelectLocal;   ///< the newest cells, always read
     float alpha = kKvSelectAlpha; ///< the box radius weight (1: the exact Quest bound, 0: the box middle)
+    int prefetch = 0;             ///< blocks no row picked, fetched per window into the slots that would leave next (the best
+                                  ///< scored first, while they score above the block they replace)
     int max_rows = 0;             ///< window rows the score scratch holds
     int64_t max_blocks = 0;       ///< far blocks the index holds
     int list_cap = 0;             ///< picked blocks a window may require (kv_select_list_cap)
@@ -46,14 +48,17 @@ struct KvSelect {
     int32_t* slot_of = nullptr;   ///< [max_blocks]: the cache slot that holds the block, or -1
     int32_t* slot_block = nullptr;///< [slots]: the block a used slot holds
     uint32_t* slot_stamp = nullptr;///< [slots]: the last window that required the slot's block
-    int32_t* state = nullptr;     ///< [8]: used slots, the last window's first cell, its stamp, required blocks found / fetched (sums)
+    int32_t* state = nullptr;     ///< [8]: used slots, the last window's first cell, its stamp, required blocks found, blocks
+                                  ///< fetched, of them prefetched (sums)
     KvFar compact;                ///< the VRAM rows the attention reads from `at` on: the used slots' blocks, then the
                                   ///< cells from the start of the block being written through the window's last
     // per session scratch, shared by the layers
     float* score = nullptr;       ///< [max_rows][n_kv][max_blocks]
     uint32_t* flag = nullptr;     ///< [max_blocks]: the first row that keeps the block (~0: none)
     int32_t* list = nullptr;      ///< [slots]: the blocks the window requires
-    int32_t* work = nullptr;      ///< [3 * slots]: which of them the cache lacks, and the slots they take
+    int32_t* work = nullptr;      ///< [5 * slots]: which of them the cache lacks, the slots they take, the slots' eviction
+                                  ///< keys and ranks
+    uint32_t* agg = nullptr;      ///< [max_blocks]: each block's best score over the window's rows and KV heads (ordered key)
     int32_t* pos_eff = nullptr;   ///< [4]: the window's first cell in the attention's view, 0, blocks to fetch, used slots
     bool on() const { return blocks > 0 && kmin != nullptr; }
 };
@@ -81,8 +86,9 @@ void kv_index_update(const KvFar& far, const KvSelect& s, int n_kv, int64_t pos,
                      void* stream);
 /// Scores the far blocks below the window's newest `local` cells against each row of q ([T][n_head][256], the attention's
 /// rows; the best over the row's heads of a KV group), keeps each row's best per KV head (the rows' picks merged, the first
-/// row's first, s.list_cap at most), fetches the required blocks the cache lacks into the slots of the least recently
-/// required ones, and copies the cells of the block being written.  s.pos_eff then holds the window's first cell in the
+/// row's first, s.list_cap at most), fetches the required blocks the cache lacks into the unused slots, then into those
+/// whose block scores lowest in this window, then up to s.prefetch of the best scored blocks no row picked while they score
+/// above the block they replace, and copies the cells of the block being written.  s.pos_eff then holds the window's first cell in the
 /// view s.compact gives.  A window that starts below its predecessor empties the cache first.  Runs from device
 /// positions only (a captured window).
 void kv_select_gather(const float* q, int T, int n_head, int n_kv, const KvFar& far, const KvSelect& s, const int32_t* pos_dev,

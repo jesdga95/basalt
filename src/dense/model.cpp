@@ -374,7 +374,7 @@ uint64_t kv_select_session_bytes(const Geometry& g, int64_t max_context, int64_t
     if (c.blocks <= 0 || at >= max_context || g.attn_layers() == 0) return 0;
     const uint64_t nb = (uint64_t) kernels::kv_select_max_blocks(max_context, at, c.block);
     const uint64_t slots = (uint64_t) kernels::kv_select_slots(g.n_kv, c.blocks, c.block, c.local);
-    return nb * g.n_kv * kWindow * 4 + nb * 4 + slots * 16 + 16 + 5 * 256;
+    return nb * g.n_kv * kWindow * 4 + nb * 8 + slots * 24 + 16 + 6 * 256;
 }
 
 uint64_t session_host_bytes(const Geometry& g, int64_t max_context, int kv, int64_t kv_resident) {

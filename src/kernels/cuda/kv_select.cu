@@ -82,7 +82,10 @@ __global__ void score_kernel(const float* __restrict__ q, int T, int n_head, int
         }
         __syncthreads();
         for (int64_t b = (int64_t) blockIdx.x * nw + warp; b < s.max_blocks; b += (int64_t) gridDim.x * nw) {
-            if (t0 == 0 && h == 0 && lane == 0) s.flag[b] = 0xffffffffu;
+            if (t0 == 0 && h == 0 && lane == 0) {
+                s.flag[b] = 0xffffffffu;
+                s.agg[b] = 0u;
+            }
             float best[kRowGroup];
 #pragma unroll
             for (int i = 0; i < kRowGroup; ++i) best[i] = -INFINITY;
@@ -123,6 +126,10 @@ __device__ __forceinline__ uint32_t order_key(float f) {
     return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
 }
 
+// A held or candidate block's eviction key: its best score in this window, above an unused slot's 0 and below the ~0 of a
+// slot the window requires.
+__device__ __forceinline__ uint32_t evict_key(uint32_t agg) { return min(max(agg, 1u), 0xfffffffeu); }
+
 // A block's key: its score, or just under its predecessor's when that is higher (BasinKV's successor co-fetch: a line
 // whose key tokens end one block and whose value tokens start the next keeps both).
 __device__ __forceinline__ uint32_t block_key(const float* sc, int64_t b) {
@@ -137,11 +144,12 @@ __global__ void topk_kernel(KvSelect s, int n_kv, int64_t at, const int32_t* pos
     const int h = blockIdx.x, t = blockIdx.y, tid = threadIdx.x, nt = blockDim.x;
     const int64_t nb = cand_blocks((int64_t) pos_dev[0], at, s);
     const int k = s.blocks;
+    const float* sc = s.score + ((size_t) t * n_kv + h) * s.max_blocks;
+    for (int64_t b = tid; b < nb; b += nt) atomicMax(&s.agg[b], order_key(sc[b]));
     if (nb <= k) {
         for (int64_t b = tid; b < nb; b += nt) atomicMin(&s.flag[b], (uint32_t) t);
         return;
     }
-    const float* sc = s.score + ((size_t) t * n_kv + h) * s.max_blocks;
     __shared__ int cnt, ties;
     uint32_t prefix = 0;
     for (int bit = 31; bit >= 0; --bit) {
@@ -177,11 +185,14 @@ __global__ void topk_kernel(KvSelect s, int n_kv, int64_t at, const int32_t* pos
 
 // The window's plan on the block cache.  Its required blocks into s.list: the picked ones, row 0's first, then row 1's
 // new ones, ... up to s.list_cap, then the blocks of the local cells.  Those the cache holds are stamped; the others take
-// the unused slots, then the slots stamped longest ago (work: the block and the slot of each one to fetch).  A window
-// that starts below its predecessor empties the cache first.  One block of threads.
+// the unused slots, then the slots whose block scores lowest in this window (work: the block and the slot of each one to
+// fetch).  Then up to s.prefetch of the best scored blocks no row picked take the next slots in that order, while they
+// score above the block the slot holds.  A window that starts below its predecessor empties the cache first.  One block
+// of threads.
 __global__ void plan_kernel(KvSelect s, int T, int64_t at, const int32_t* pos_dev) {
     __shared__ int part[1024];
-    __shared__ int filled, n_miss;
+    __shared__ unsigned long long red[32];
+    __shared__ int filled, n_miss, n_free, pick;
     const int tid = threadIdx.x, nt = blockDim.x;
     const int64_t p = (int64_t) pos_dev[0];
     const int64_t loc0 = local_start(p, at, s), tail0 = tail_start(p, at, s);
@@ -197,6 +208,7 @@ __global__ void plan_kernel(KvSelect s, int T, int64_t at, const int32_t* pos_de
     if (tid == 0) {
         filled = 0;
         n_miss = 0;
+        n_free = 0;
     }
     for (int t = 0; t < T; ++t) {
         __syncthreads();
@@ -240,23 +252,63 @@ __global__ void plan_kernel(KvSelect s, int T, int64_t at, const int32_t* pos_de
     }
     __syncthreads();
     const int m = n_miss;
-    // the slots this window does not require, the unused ones first, then by the stamp of their last use
+    // the slots this window does not require ranked for eviction: the unused ones, then by their block's best score in
+    // this window (ties by slot)
+    uint32_t* key = reinterpret_cast<uint32_t*>(s.work + 3 * s.slots);   // [slots]: ~0 for a slot the window requires
+    int32_t* order = s.work + 4 * s.slots;                              // [slots]: the slot of each rank
+    for (int sl = tid; sl < s.slots; sl += nt)
+        key[sl] = sl >= n0 ? 0u : s.slot_stamp[sl] == now ? 0xffffffffu : evict_key(s.agg[s.slot_block[sl]]);
+    __syncthreads();
     for (int sl = tid; sl < s.slots; sl += nt) {
-        const uint32_t key = sl < n0 ? s.slot_stamp[sl] : 0u;
+        const uint32_t k = key[sl];
         int r = -1;
-        if (key != now) {
+        if (k != 0xffffffffu) {
             r = 0;
             for (int o = 0; o < s.slots; ++o) {
-                const uint32_t ok = o < n0 ? s.slot_stamp[o] : 0u;
-                r += ok != now && (ok < key || (ok == key && o < sl));
+                const uint32_t ok = key[o];
+                r += ok < k || (ok == k && o < sl);
             }
+            order[r] = sl;
+            atomicAdd(&n_free, 1);
         }
         miss[sl] = r;
     }
     __syncthreads();
+    // prefetch: the best scored block no row picked and the cache lacks, into the next slot in that order, while it scores
+    // above the slot's block (ties by block)
+    for (int e = 0; e < s.prefetch && m + e < n_free; ++e) {
+        unsigned long long best = 0ull;
+        for (int64_t b = tid; b < nb; b += nt)
+            if (s.flag[b] == 0xffffffffu && s.slot_of[b] < 0) {
+                const unsigned long long v = ((unsigned long long) evict_key(s.agg[b]) << 32) | (uint32_t) (0x7fffffff - (int) b);
+                best = v > best ? v : best;
+            }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const unsigned long long w = __shfl_xor_sync(0xffffffffu, best, o);
+            best = w > best ? w : best;
+        }
+        if ((tid & 31) == 0) red[tid >> 5] = best;
+        __syncthreads();
+        if (tid == 0) {
+            unsigned long long bb = 0ull;
+            for (int i = 0; i < (nt >> 5); ++i) bb = red[i] > bb ? red[i] : bb;
+            pick = -1;
+            if (bb && (uint32_t) (bb >> 32) > key[order[m + e]]) {
+                pick = 0x7fffffff - (int) (uint32_t) bb;
+                fblock[m + e] = pick;
+                s.flag[pick] = 0xfffffffeu;   // taken (no row's)
+                n_miss = m + e + 1;
+            }
+        }
+        __syncthreads();
+        if (pick < 0) break;
+    }
+    __syncthreads();
+    const int mf = n_miss;   // the required blocks to fetch, then the prefetched ones
     for (int sl = tid; sl < s.slots; sl += nt) {
         const int r = miss[sl];
-        if (r < 0 || r >= m) continue;
+        if (r < 0 || r >= mf) continue;
         if (sl < n0) s.slot_of[s.slot_block[sl]] = -1;
         const int b = fblock[r];
         s.slot_block[sl] = b;
@@ -266,15 +318,16 @@ __global__ void plan_kernel(KvSelect s, int T, int64_t at, const int32_t* pos_de
     }
     __syncthreads();
     if (tid == 0) {
-        const int n1 = n0 + min(m, s.slots - n0);
+        const int n1 = n0 + min(mf, s.slots - n0);
         s.state[0] = n1;
         s.state[1] = (int32_t) p;
         s.state[2] = (int32_t) now;
         s.state[3] += L - m;
-        s.state[4] += m;
+        s.state[4] += mf;
+        s.state[5] += mf - m;
         s.pos_eff[0] = (int32_t) (at + (int64_t) n1 * s.block + (p - tail0));
         s.pos_eff[1] = 0;
-        s.pos_eff[2] = m;
+        s.pos_eff[2] = mf;
         s.pos_eff[3] = n1;
     }
 }
