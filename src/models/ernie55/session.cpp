@@ -3141,11 +3141,13 @@ private:
         pend_.tier = tier;
         pend_.stream = stream_;
         core::PeerExperts* peer = tier->peer_for(moe_l);
-        if (peer && !peer->prepare_for_copy_pump(err)) return false;
-        tier->pump(moe_l, 2 + T);
         if (peer) {
+            if (!peer->prepare_for_copy_pump(err)) return false;
+            tier->pump(moe_l, 2 + T);
             if (!peer->arm(dec_layout_, st.h_x, T, K, core::policy::peer_groups(T), err)) return false;
             pend_.peer = peer;
+        } else {
+            tier->pump(moe_l, 0);   // retire finished promotions before lookup; new copies start behind the layer's sum
         }
         if (!await_ids(err)) return false;
         int32_t uniq[kLookupK];
@@ -3249,7 +3251,10 @@ private:
         after_join();   // the sum starts plainly: it follows a wait for another thread's writes
         const float* const* rows = (const float* const*) ((uint8_t*) d_ex_plan_ + offsetof(WindowPut, rows));
         rms_norm_q8_ptrs(rows, lat_norm, T, L, g_.rms_eps, nullptr, d_xq_, stream_, d_exp_w_, K);
-        if (pend_.cpu && !pend_.reading) tier->mark_gap(stream_);   // the promotions' copies start behind the sum
+        if (!peer && !pend_.reading) {   // the promotions' copies start behind the sum, overlapping the next layer's attention/head
+            tier->mark_gap(stream_);
+            tier->pump(-1, 2 + T);
+        }
         // the rows land and the word is written on the joiner thread while this one queues the next layer's work; a
         // layer with experts still being read from the file is joined here, once the next layer's graphs are out
         if (use_joiner_ && pend_.word && !pend_.reading) {

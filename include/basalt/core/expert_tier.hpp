@@ -500,10 +500,12 @@ private:
     int claims_ = 0;                        ///< copies claimed since the last begin_token (at most claim_cap_)
     int claim_cap_ = 0;                     ///< what this window may claim
     std::atomic<int> window_tokens_{1};     ///< the rows of the window being fetched (begin_token), at least one
-    /// [bus_regime] the bus's share of the misses (core::policy::kBusShare*): where the PCIe bus and the CPU experts
-    /// split a window, learned without a sync from finish_cpu's cudaEventQuery of fetch_ev_ (only with no second card)
+    /// [bus_regime] the bus's share of the misses (core::policy::kBusShare*): where the PCIe bus(es) and the CPU experts
+    /// split a window, learned without a sync from finish_cpu's non-blocking query of fetch_ev_ (and peer fetch_ev_)
     std::atomic<float> bus_share_[core::policy::kBusRegimes] = {{core::policy::kBusShareInit}, {core::policy::kBusShareInit}};
-    std::atomic<bool> fetch_active_{false}; ///< the last fetch started bus copies; finish_cpu observes their event once
+    std::atomic<bool> fetch_active_{false}; ///< the last fetch started bus copies; finish_cpu observes their events once
+    bool fetch_main_ = false;               ///< the last active fetch recorded fetch_ev_ on the main card
+    core::PeerExperts* fetch_peer_ = nullptr; ///< the last active fetch started copies on this peer card (or null)
     cudaStream_t copy_stream_ = nullptr;    ///< promotions, off the token path
     cudaStream_t out_stream_ = nullptr;     ///< the homes they replace, out to RAM beside them
     cudaStream_t fetch_stream_ = nullptr;   ///< copies a layer waits for (high priority)
