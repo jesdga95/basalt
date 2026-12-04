@@ -271,6 +271,16 @@ const Kernel& kernel_for(const Call& c, int nt) {
     return swiglu ? detail::nvfp4_swiglu(nt) : detail::nvfp4(nt);
 }
 
+}  // namespace
+
+int k_chunk(Format f) {
+    Call c{};
+    c.fmt = f;
+    return kernel_for(c, 1).ch;
+}
+
+namespace {
+
 // The slice count from the call's shapes and the device alone (the T = 1..8 kernel's residency for every T and one group of
 // rows): the fewest rounds of items over the resident blocks times the chunks an item streams, plus its share of the
 // slices' sums.  A call of several groups takes the same slices, so a row's bits are those of a call of one group.
