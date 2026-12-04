@@ -453,11 +453,6 @@ private:
 /// Whether a round runs every ready slot (arm 0) or one of them while the others wait (arm 1): on a model whose rows of
 /// different sequences share little (each conversation routes its own experts) a lone slot's window with its full drafts
 /// can give more tokens a ms than a batch of all, so a batched round is never slower than serving its slots in turn.
-class SerialPolicy : public RoundArms {
-public:
-    bool batch(int slots) { return first(slots); }
-};
-
 /// Splits `rows` (with >= 2 windows) into two row-balanced microbatches of at most `cap` rows and `max_segs` segments
 /// each for 2-card split pipelining, keeping slot order inside each microbatch. Falls back to `batch_groups` when
 /// fewer than 2 windows exist or the windows do not fit into two groups.
