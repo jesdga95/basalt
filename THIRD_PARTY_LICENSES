@@ -428,6 +428,10 @@ model (src/models/common/speculative/cost_model.cpp, controller.cpp): a round's 
 route to, fitted non-negative on relative error, and draft rows kept while they raise the expected tokens a ms.
 Licensed under the Apache License, Version 2.0, reproduced above.
 
+The int8 W8A8 prompt GEMM in src/prefill/i8_gemm.cu adapts ninfer's row-scaled A8 TMA GEMM
+(src/ops/linear/kernels/fp8/fp8_a8_tma_mma.cuh, fp8_a8_mma_common.cuh, fp8_schedule.cuh) to the int8 tensor cores.
+Licensed under the Apache License, Version 2.0, reproduced above.
+
 ================================================================================
 ingine-batch (https://github.com/satellitedown/ingine-batch), Apache License 2.0
 Copyright 2026 satellitedown.
