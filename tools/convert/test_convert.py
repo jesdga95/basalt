@@ -722,6 +722,12 @@ class PleFp8Test(unittest.TestCase):
             split = S.PleFp8([str(a), str(b)], chunk_rows=4)
             self.assertEqual(split.rows, 8)
             self.assertEqual(b"".join(S._ple_job(j) for j in split.jobs()), want)
+            # Model Optimizer's FP8 export stores the scale as one F32 value
+            scale_f32 = np.array([0x3C23 << 16], np.uint32).view("<f4")
+            write(b, [(stem + "weight_scale", scale_f32, "F32"), (stem + "shard_0.weight", shards[0], "F8_E4M3")])
+            f32 = S.PleFp8([str(a), str(b)], chunk_rows=4)
+            self.assertEqual(f32.scale, float(scale_f32[0]))
+            self.assertEqual(b"".join(S._ple_job(j) for j in f32.jobs()), want)
             # a missing shard is refused, not silently dropped
             write(a, [(stem + "shard_2.weight", shards[1], "F8_E4M3")])
             with self.assertRaises(S.ConvertError):
