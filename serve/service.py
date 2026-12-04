@@ -310,15 +310,31 @@ class Service:
             raise ValueError(f"reasoning_budget_tokens: expected a whole number (0 = none), not {value!r}")
         return value if value > 0 else None
 
-    def answer_budget(self, req, max_new: int, budget: int | None) -> int | None:
-        """Limit thinking to leave answer space; an explicit non-positive request budget opts out."""
+    def answer_reserve(self, max_new: int) -> int:
+        """The tokens of a thinking reply's cap `max_new` kept for its answer (0: none)."""
         if self.answer_room == "auto":
             if max_new < ANSWER_ROOM_MIN_CAP:
-                return budget
-            reserve = min(max(ANSWER_RESERVE_MIN, max_new // 4), max_new // 2)
-        elif self.answer_room > 0:
-            reserve = min(self.answer_room, max_new - 1)       # thinking keeps at least one token
-        else:
+                return 0
+            return min(max(ANSWER_RESERVE_MIN, max_new // 4), max_new // 2)
+        if self.answer_room > 0:
+            return min(self.answer_room, max_new - 1)          # thinking keeps at least one token
+        return 0
+
+    def wrap_up_cost(self) -> int:
+        """The tokens of the wrap-up the server writes when thinking reaches its budget."""
+        return len(self.tok.encode(self.dialect.reasoning_wrap_up + self.dialect.answer_lead, parse_special=True)) \
+            if self.dialect.reasoning_wrap_up else 0
+
+    def wrap_up_fits(self, max_new: int) -> bool:
+        """Whether a cap `max_new` holds the wrap-up past its answer's reserve; a smaller cap closes the thinking with
+        the bare close."""
+        return max_new - self.answer_reserve(max_new) - self.wrap_up_cost() >= 1
+
+    def answer_budget(self, req, max_new: int, budget: int | None) -> int | None:
+        """Limit thinking to leave answer space; an explicit non-positive request budget opts out. The wrap-up written
+        at the limit is the thinking's: it comes out of the thinking's share, so the answer keeps its whole reserve."""
+        reserve = self.answer_reserve(max_new)
+        if not reserve:
             return budget
         request_budget = self.reasoning_budget(req, use_default=False)
         # None also means an absent field: distinguish it from an explicit opt-out.
@@ -329,6 +345,8 @@ class Service:
         if explicit and request_budget is None:
             return budget
         room = max_new - reserve
+        if self.wrap_up_fits(max_new):
+            room -= self.wrap_up_cost()
         if budget is None or budget > room:
             print(f"[server] thinking budget {room} tokens, output cap {max_new} (answer-room {self.answer_room})",
                   flush=True)
@@ -1912,7 +1930,7 @@ class Service:
                                     # drains to its own DONE/BDONE and wraps after it (below)
                                     if thought >= budget and not over and not parser.buf and not detok.pending() \
                                             and not (capped and n - n_pass0 >= cap):
-                                        if capped or soft is None or max_new - n < 2 * WRAP_SOFT_MAX:
+                                        if capped or soft is None or max_new - n - self.wrap_up_cost() < 2 * WRAP_SOFT_MAX:
                                             wrap = True
                                             break
                                         # the pass goes on past the budget: the engine stops at its own pace and the
@@ -2033,8 +2051,10 @@ class Service:
                                     return ids, len(ids), ids + self.tok.encode(force, parse_special=True)
                                 return [], 0, self.tok.encode(text + (force or self.dialect.answer_lead), parse_special=True)
                             close_ids, close_n, extra = closing(close)
-                            if close != self.dialect.reasoning_close and max_new - n - len(extra) < 1:
-                                close_ids, close_n, extra = closing(self.dialect.reasoning_close)   # the wrap-up must not cost the answer
+                            if close != self.dialect.reasoning_close and (
+                                    max_new - n - len(extra) < 1 or not self.wrap_up_fits(max_new)):
+                                # the wrap-up must not cost the answer its room: a small cap closes the thinking plainly
+                                close_ids, close_n, extra = closing(self.dialect.reasoning_close)
                             force = None
                             if max_new - n - len(extra) < 1:
                                 break                   # no room to answer: "length"
