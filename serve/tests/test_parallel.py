@@ -1,4 +1,4 @@
-"""Config "parallel": N, requests decoding together in the engine's batch slots (--batch N).
+"""Requests decoding together in the engine's batch slots (--max-running N).
 
 A fake engine script speaking GEN / BGEN / BT / BDONE / BADM / BSTOP runs behind the real ProcessEngine and Service."""
 import json
@@ -34,7 +34,7 @@ def print(*a, end="\n", sep=" ", flush=False, file=None):
         if flush:
             out.flush()
 args = sys.argv[1:]
-slots = int(args[args.index("--batch") + 1]) if "--batch" in args else 0
+slots = int(args[args.index("--max-running") + 1]) if "--max-running" in args else 0
 fit = int(args[args.index("--fit") + 1]) if "--fit" in args else slots
 fail = "--fail-window" in args        # the first window over two slots fails
 ready = int(args[args.index("--ready") + 1]) if "--ready" in args else 4096
@@ -350,7 +350,7 @@ class ParallelService(unittest.TestCase):
         script.write_text(FAKE_BATCH, encoding="utf-8")
         self.log = Path(self.tmp.name) / "requests.log"
         real = subprocess.Popen
-        extra = ["--batch", str(slots)] + (["--fit", str(fit)] if fit is not None else []) + ["--log", str(self.log)]
+        extra = ["--max-running", str(slots)] + (["--fit", str(fit)] if fit is not None else []) + ["--log", str(self.log)]
         extra += ["--slotcache"] if slot_cache else []
         extra += ["--fail-window"] if fail else []
         extra += ["--bdone-drafts"] if drafts else []
@@ -736,7 +736,7 @@ class ParallelService(unittest.TestCase):
         self.assertIn("verify batch: layer 34 never rang (graph finished)", note)
 
     def test_stop_strings_in_a_batch_slot(self):
-        """A stop string cuts the answer in --batch mode too, and the slot is freed for the next request."""
+        """A stop string cuts the answer with slots too, and the slot is freed for the next request."""
         self.start(2)
         body = {"model": "basalt", "messages": [{"role": "user", "content": "hi LONGREPLY"}], "max_tokens": 64, "reasoning_effort": "none",
                 "stop": ["la la"]}

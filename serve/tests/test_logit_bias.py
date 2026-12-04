@@ -57,7 +57,7 @@ class Parsing(unittest.TestCase):
             checked({"logit_bias": {"10": 1}}, started)
         with self.assertRaisesRegex(ValueError, "cannot apply"):
             checked(req, SimpleNamespace(info={"context": 4096}))
-        with self.assertRaisesRegex(ValueError, "parallel"):
+        with self.assertRaisesRegex(ValueError, "beside other slots"):
             checked(req, SimpleNamespace(info={"context": 4096, "logit_bias": 10}, batch=2))
         self.assertEqual(checked(req, SimpleNamespace(info={"version": None})), {5: 1.0})   # not started: not judged
         self.assertEqual(checked(req, SimpleNamespace()), {5: 1.0})
