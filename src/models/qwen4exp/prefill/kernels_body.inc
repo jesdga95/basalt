@@ -644,12 +644,35 @@ __global__ void swiglu_il_kernel(const float* __restrict__ gu, uint16_t* __restr
     const float g = gu[r * 2 * FF + 2 * k], u = gu[r * 2 * FF + 2 * k + 1];
     h16[i] = hf_sat(g / (1.0f + __expf(-g)) * u);
 }
-__global__ void swiglu_pair_kernel(const float* __restrict__ g, const float* __restrict__ u, uint16_t* __restrict__ h16,
-                                   int64_t n) {   // n values
-    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    const float a = g[i];
-    h16[i] = hf_sat(a / (1.0f + __expf(-a)) * u[i]);
+// fp16(silu(g) * u), saturated (hf_sat), of one row (a block of 128 threads), straight into the row of an int8 plane
+// (prefill/i8_rows.cuh), as i8::quantize of those FP16 rows would write it
+__global__ void __launch_bounds__(128) swiglu_pair_i8_kernel(const float* __restrict__ g, const float* __restrict__ u,
+                                                             int8_t* __restrict__ codes, float* __restrict__ scales,
+                                                             int64_t width) {
+    __shared__ float red[4];
+    const int64_t r = blockIdx.x;
+    const float* gr = g + r * width;
+    const float* ur = u + r * width;
+    auto four = [&](int64_t c, float (&v)[4]) {
+        const float4 a = *reinterpret_cast<const float4*>(gr + c), b = *reinterpret_cast<const float4*>(ur + c);
+        const float ga[4] = {a.x, a.y, a.z, a.w}, ub[4] = {b.x, b.y, b.z, b.w};
+#pragma unroll
+        for (int j = 0; j < 4; ++j) v[j] = __half2float(__ushort_as_half(hf_sat(ga[j] / (1.0f + __expf(-ga[j])) * ub[j])));
+    };
+    float amax = 0.0f;
+    for (int64_t c = threadIdx.x * 4; c < width; c += 128 * 4) {
+        float v[4];
+        four(c, v);
+        amax = fmaxf(amax, fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3]))));
+    }
+    amax = i8::block_amax<128>(amax, red);
+    const float inv = i8::row_inv(amax);
+    for (int64_t c = threadIdx.x * 4; c < width; c += 128 * 4) {
+        float v[4];
+        four(c, v);
+        i8::codes4(codes + r * width + c, v[0], v[1], v[2], v[3], inv);
+    }
+    if (threadIdx.x == 0) scales[r] = i8::row_scale(amax);
 }
 __global__ void gather_rows16_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict__ src,
                                      uint16_t* __restrict__ dst, int64_t n, int64_t width) {
@@ -1017,10 +1040,12 @@ void swiglu_interleaved(const float* gu, uint16_t* h16, int64_t n, void* stream)
     swiglu_il_kernel<<<blocks_for(n * FF), 256, 0, (cudaStream_t) stream>>>(gu, h16, n);
     check("swiglu_interleaved");
 }
-void swiglu_pair(const float* g, const float* u, uint16_t* h16, int64_t n, void* stream, int64_t width) {
-    const int64_t values = n * (width > 0 ? width : (int64_t) FF);
-    swiglu_pair_kernel<<<blocks_for(values), 256, 0, (cudaStream_t) stream>>>(g, u, h16, values);
-    check("swiglu_pair");
+void swiglu_pair_i8(const float* g, const float* u, void* plane, int64_t n, void* stream, int64_t width) {
+    if (n <= 0) return;
+    const int64_t w = width > 0 ? width : (int64_t) FF;
+    swiglu_pair_i8_kernel<<<(unsigned) n, 128, 0, (cudaStream_t) stream>>>(g, u, static_cast<int8_t*>(plane),
+                                                                          i8::plane_scales(plane, n, w), w);
+    check("swiglu_pair_i8");
 }
 namespace {
 __global__ void copy_i32_kernel(int32_t* __restrict__ dst, const int32_t* __restrict__ src, int64_t n) {

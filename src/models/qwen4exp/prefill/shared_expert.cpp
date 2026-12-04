@@ -13,8 +13,9 @@ bool Prefill::Run::Chunk::shared_expert(const core::LayerView& v, const core::We
     if (!i8_proj(m.gemm, v, m.mixed_h, T, {{"ffn_gate_shexp.weight", wsg, m.sgate}, {"ffn_up_shexp.weight", wsu, m.sup}},
                  err))
         return false;
-    swiglu_pair(m.sgate, m.sup, m.sh_h, T, m.cs);
-    if (!native_proj(m.gemm, wsd, m.sh_h, m.shared, T, v.name("ffn_down_shexp.weight"), err)) return false;
+    // the SwiGLU straight into the down product's int8 activations
+    swiglu_pair_i8(m.sgate, m.sup, m.gemm.i8_plane(), T, m.cs);
+    if (!i8_proj(m.gemm, v, nullptr, T, {{"ffn_down_shexp.weight", wsd, m.shared}}, err)) return false;
     if (wgi->kind != core::WeightKind::Bf16InF32) { err = "prefill: shared gate is not BF16"; return false; }
     m.gemm.bf16(m.mixed_bf, (const uint16_t*) wgi->data, m.sg, T, 1, N);
     return true;

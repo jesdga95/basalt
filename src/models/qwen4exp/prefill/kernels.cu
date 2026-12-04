@@ -2,6 +2,8 @@
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include "basalt/models/qwen4exp/kernels/mrope.hpp"
 #include "basalt/models/qwen4exp/kernels/router_top10.hpp"
+#include "basalt/prefill/i8_gemm.hpp"
+#include "basalt/prefill/i8_rows.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -218,11 +220,11 @@ void swiglu_interleaved(const float* gu, uint16_t* h16, int64_t n, void* stream)
         default: prefill_flash::swiglu_interleaved(gu, h16, n, stream);
     }
 }
-void swiglu_pair(const float* g, const float* u, uint16_t* h16, int64_t n, void* stream, int64_t width) {
+void swiglu_pair_i8(const float* g, const float* u, void* plane, int64_t n, void* stream, int64_t width) {
     switch (shape_index()) {
-        case kMoeShape: prefill_moe::swiglu_pair(g, u, h16, n, stream, width); break;
-        case kA3bShape: prefill_a3b::swiglu_pair(g, u, h16, n, stream, width); break;
-        default: prefill_flash::swiglu_pair(g, u, h16, n, stream, width);
+        case kMoeShape: prefill_moe::swiglu_pair_i8(g, u, plane, n, stream, width); break;
+        case kA3bShape: prefill_a3b::swiglu_pair_i8(g, u, plane, n, stream, width); break;
+        default: prefill_flash::swiglu_pair_i8(g, u, plane, n, stream, width);
     }
 }
 void copy_f32_wide(float* dst, const float* src, int64_t n, void* stream) {

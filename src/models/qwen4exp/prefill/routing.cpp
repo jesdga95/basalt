@@ -23,8 +23,8 @@ bool Prefill::Run::Chunk::moe(int64_t l, const core::LayerView& v) {
         if (!wg || !wu || !wd) return false;
         if (!i8_proj(m.gemm, v, m.mixed_h, T, {{"ffn_gate.weight", wg, m.sgate}, {"ffn_up.weight", wu, m.sup}}, err))
             return false;
-        swiglu_pair(m.sgate, m.sup, m.sh_h, T, m.cs, g.n_ff);
-        return native_proj(m.gemm, wd, m.sh_h, m.bo, T, v.name("ffn_down.weight"), err);
+        swiglu_pair_i8(m.sgate, m.sup, m.gemm.i8_plane(), T, m.cs, g.n_ff);
+        return i8_proj(m.gemm, v, nullptr, T, {{"ffn_down.weight", wd, m.bo}}, err);
     }
     // ======================= MoE =======================
     const core::WeightRef *wr = need(v, "ffn_gate_inp.weight", err),
