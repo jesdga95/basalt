@@ -646,12 +646,14 @@ bool FileExpertSource::plan_cache_complement(
             return false;
         }
         budget = std::min(ram_tier_room(physical, headroom_bytes, pin), lend_cap);
-        if (bytes > budget) {
+        const uint64_t required_spares = budget_bytes == 0 ? spare_bytes : 0;
+        if (bytes > budget || required_spares > budget - bytes) {
             char message[320];
             std::snprintf(message, sizeof message,
-                          "FileExpertSource: resident complement %.2f GiB exceeds %s RAM (%.2f GiB) minus the "
-                          "%.0f GiB safety headroom",
-                          (double) bytes / 1073741824.0, pin ? "pinnable" : "available",
+                          "FileExpertSource: resident complement %.2f GiB and %.2f GiB of required swap places "
+                          "exceed %s RAM (%.2f GiB) minus the %.0f GiB safety headroom",
+                          (double) bytes / 1073741824.0, (double) required_spares / 1073741824.0,
+                          pin ? "pinnable" : "available",
                           (double) physical / 1073741824.0,
                           (double) headroom_bytes / 1073741824.0);
             err = message;
