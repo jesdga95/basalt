@@ -1,9 +1,10 @@
 // include/basalt/models/qwen4exp/decode/dflash2.hpp - the DFlash 2 block drafter on the GPU (the pack's `dflash2` section,
 // meta.dflash2; tools/convert/dflash2_attach.py).
 //
-// Its context is the target: the mean of the hyper-connection streams of a few completed target layers (the taps), per
-// position, projected (fc over the taps side by side), normed (hidden_norm) and, per drafter layer, keyed (k_proj, k_norm,
-// RoPE) and valued (v_proj) into that layer's ring of `window` positions.  A draft is one block of `block` rows at the
+// Its context is the target: a feature of a few completed target layers (the taps), per position (the mean of the layer's
+// hyper-connection streams, or the next layer's attention input: meta.dflash2.features), projected (fc over the taps side
+// by side), normed (hidden_norm) and, per drafter layer, keyed (k_proj, k_norm, RoPE) and valued (v_proj) into that
+// layer's ring of `window` positions.  A draft is one block of `block` rows at the
 // positions pos .. pos + block - 1: the target's embedding of the anchor (the token at pos), then of the mask token.  Each
 // sliding-window layer wraps its attention and its SwiGLU MLP in a two-tap grouped dynamic convolution along the block's
 // rows (prepare on the normed input, finish on the sublayer's output); the attention reads the context and the block's
@@ -33,6 +34,9 @@ struct Dflash2Config {
     int layers = 0, block = 0, mask_id = 0, window = 0, n_head = 0, n_kv = 0, head_dim = 0, ff = 0, conv_group = 0;
     int rank = 0, top_k = 0;
     bool causal = false;
+    /// The feature it reads at each target layer: the stream mean of the completed layer (false, meta.dflash2.features
+    /// "hc_mean" or absent) or the next layer's attention input (true, "hc_block_input").
+    bool block_input = false;
     float theta = 0.0f, eps = 1e-6f;
     std::vector<int> targets;   ///< zero-based ids of the completed target layers it reads, in the fc's order
     /// meta.dflash2 of a pack, checked against the target's widths; false with `err` when it cannot run.
@@ -54,6 +58,8 @@ public:
     bool bind(const NativeHead* head, int64_t n_vocab, std::string& err);
     bool on() const { return w_ != nullptr; }
     const Dflash2Config& config() const { return c_; }
+    /// The feature the taps write in place of the pack's (--dflash2-features); set before the taps are handed out.
+    void set_block_input(bool on) { c_.block_input = on; }
     int drafts() const { return c_.block - 1; }
 
     /// The taps: [kTapRows][targets][n_embd] fp32 on the device, one set a lane: lane 0 the windows' (the serving thread's

@@ -1820,6 +1820,12 @@ target_include_directories(cvec_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(cvec_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME cvec_parity COMMAND cvec_parity)
 
+# The block drafter's taps (stream mean and attention input) vs host references, bitwise (GPU, synthetic, no model).
+add_executable(dflash2_tap_parity tests/models/qwen4exp/kernels/dflash2_tap_parity.cpp)
+target_include_directories(dflash2_tap_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(dflash2_tap_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME dflash2_tap_parity COMMAND dflash2_tap_parity)
+
 # The per-hit and grouped expert kernels vs the reference ones, bitwise (GPU, synthetic, no model).
 # `--bench` adds timings on engine-like shapes.
 add_executable(s2_expert_grouped_parity tests/models/qwen4exp/kernels/s2_expert_grouped_parity.cpp)

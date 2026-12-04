@@ -192,7 +192,12 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     }
     stamp(l, 1);
     for (size_t k = 0; k < v_.df_layers_.size() && v_.df_taps_ != nullptr; ++k)   // the block drafter's taps of layer l - 1
-        if (v_.df_layers_[k] + 1 == l) dflash2_tap(Rt(0), n, (int) HC, (int) N, v_.df_taps_ + k * N, v_.df_ld_, cs);
+        if (v_.df_layers_[k] + 1 == l) {
+            if (v_.df_block_input_)   // the read's mixed rows: this layer's attention input
+                dflash2_tap_rows(v_.mixed_, n, (int) N, N, v_.df_taps_ + k * N, v_.df_ld_, cs);
+            else
+                dflash2_tap(Rt(0), n, (int) HC, (int) N, v_.df_taps_ + k * N, v_.df_ld_, cs);
+        }
     if (gs_ring) {
         if (!read_q8) native_quantize_q8_1(v_.mixed_, v_.xq_, (int) N, n, cs);
         const int64_t r = l - v_.lb_;

@@ -421,6 +421,9 @@ int sessions(Context& context) {
         basalt::log::error("basalt generate", "%s%s", err.c_str(), vram_free_note().c_str());
         return 1;
     }
+    if (dflash2.on() && !o.dflash2_features.empty()) dflash2.set_block_input(o.dflash2_features == "hc_block_input");
+    if (dflash2.on())
+        basalt::log::info("basalt", "dflash2: features %s", dflash2.config().block_input ? "hc_block_input" : "hc_mean");
     const bool df_on = dflash2.on();
     kv_elastic_guard.reset();   // every later state: whole
     const bool mtp_on = !o.mtp.empty();

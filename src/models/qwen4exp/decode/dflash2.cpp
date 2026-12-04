@@ -25,6 +25,13 @@ int num(const Json& m, const char* k, bool& ok) {
     return (int) v->i64();
 }
 
+/// meta.dflash2.features: "hc_mean" or "hc_block_input" to block_input; false for any other name.
+bool parse_features(const std::string& name, bool& block_input) {
+    if (name != "hc_mean" && name != "hc_block_input") return false;
+    block_input = name == "hc_block_input";
+    return true;
+}
+
 float bf16_to_f32(uint16_t h) {
     uint32_t u = (uint32_t) h << 16;
     float f;
@@ -53,6 +60,7 @@ bool Dflash2Config::from_meta(const Json& meta, const ModelGeometry& g, Dflash2C
     const Json* eps = d->get("eps");
     const Json* causal = d->get("causal");
     const Json* t = d->get("target_layers");
+    const Json* f = d->get("features");
     if (!ok || th == nullptr || eps == nullptr || causal == nullptr || t == nullptr || !t->is_array()) {
         err = "dflash2: meta.dflash2 lacks a setting";
         return false;
@@ -60,6 +68,10 @@ bool Dflash2Config::from_meta(const Json& meta, const ModelGeometry& g, Dflash2C
     c.theta = (float) th->num();
     c.eps = (float) eps->num();
     c.causal = causal->b;
+    if (f != nullptr && (!f->is_string() || !parse_features(f->s, c.block_input))) {
+        err = "dflash2: meta.dflash2.features names a feature the engine does not read";
+        return false;
+    }
     c.targets.clear();
     for (const Json& x : t->items) c.targets.push_back((int) x.i64());
     if (c.block < 2 || c.block > 16 || c.layers < 1 || c.head_dim != 128 || c.n_kv < 1 || c.n_head % c.n_kv != 0 ||
