@@ -26,12 +26,20 @@ const core::WeightRef* need(const core::LayerView& v, const char* suffix, std::s
     if (!r) err = v.name(suffix) + " is missing";
     return r;
 }
-bool i8_proj(Gemm& gm, const uint16_t* X, int64_t T, std::initializer_list<I8Proj> outs) {
+bool i8_proj(Gemm& gm, const core::LayerView& v, const uint16_t* X, int64_t T, std::initializer_list<I8Proj> outs,
+             std::string& err) {
     Gemm::I8Out o[5];
     int n = 0;
     int64_t K = 0;
     for (const I8Proj& p : outs) {
-        if (p.w->i8 == nullptr || n == 5 || (K != 0 && p.w->ne0 != K)) return false;
+        if (p.w->i8 == nullptr) {
+            err = "prefill: " + v.name(p.suffix) + " has no int8 copy (the pack's dense_i8 section)";
+            return false;
+        }
+        if (n == 5 || (K != 0 && p.w->ne0 != K)) {
+            err = "prefill: " + v.name(p.suffix) + " does not fit one int8 product with the others";
+            return false;
+        }
         K = p.w->ne0;
         o[n++] = {p.w->i8, p.w->i8_scales, p.w->ne1, p.Y, p.ldy};
     }
@@ -40,12 +48,8 @@ bool i8_proj(Gemm& gm, const uint16_t* X, int64_t T, std::initializer_list<I8Pro
 }
 bool native_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,
                  std::string& err, int64_t ldy) {
-    if (w->i8 != nullptr) {
-        gm.i8(X, 1, w->i8, w->i8_scales, Y, T, w->ne1, w->ne0, ldy);
-        return true;
-    }
-    if (!w->native_data) { err = "prefill: " + name + " has no native GGUF blocks (the model pack must carry them)"; return false; }
-    gm.native(X, w->native_type, w->native_data, Y, T, w->ne1, w->ne0, ldy);
+    if (w->i8 == nullptr) { err = "prefill: " + name + " has no int8 copy (the pack's dense_i8 section)"; return false; }
+    gm.i8(X, 1, w->i8, w->i8_scales, Y, T, w->ne1, w->ne0, ldy);
     return true;
 }
 bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,

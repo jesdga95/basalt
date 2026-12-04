@@ -77,15 +77,19 @@ inline double ms_since(Clock::time_point t) { return std::chrono::duration<doubl
 void up_mix(Gemm& gm, const uint16_t* w_up, const uint16_t* lo16, float* gated, const float* R, const float* rs,
             const float* w_norm, float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream);
 const core::WeightRef* need(const core::LayerView& v, const char* suffix, std::string& err);
-/// One output of i8_proj: a weight and where its rows go (ldy 0: the weight's row count).
+/// One output of i8_proj: the weight (its name in the layer, for the error) and where its rows go (ldy 0: the weight's
+/// row count).
 struct I8Proj {
+    const char* suffix;
     const core::WeightRef* w;
     float* Y;
     int64_t ldy = 0;
 };
-/// The products of one FP16 X against weights that all have their int8 form (WeightRef::i8), X rounded once and one
-/// launch; false (nothing run) when one of them has none.
-bool i8_proj(Gemm& gm, const uint16_t* X, int64_t T, std::initializer_list<I8Proj> outs);
+/// The products of one FP16 X against weights of one input width, from their int8 copies (WeightRef::i8, the pack's
+/// dense_i8 section), X rounded once and one launch; false (nothing run, err set) when one of them has none.
+bool i8_proj(Gemm& gm, const core::LayerView& v, const uint16_t* X, int64_t T, std::initializer_list<I8Proj> outs,
+             std::string& err);
+/// A projection from its int8 copy; false (err set) when it has none.
 bool native_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,
                  std::string& err, int64_t ldy = 0);
 bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,
