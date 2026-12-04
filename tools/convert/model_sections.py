@@ -736,11 +736,15 @@ class PleFp8:
                 a, b = sc["data_offsets"]
                 size = {"BF16": 2, "F32": 4}.get(sc["dtype"])
                 if size is None or sc["shape"] != [1] or b - a != size:
-                    raise ConvertError(f"{path}: the PLE scale is not one BF16 or F32 value")
+                    raise ConvertError(f"{path}: the PLE scale is {sc['dtype']} {sc['shape']} in {b - a} bytes, "
+                                       "not one BF16 or F32 value")
                 with open(path, "rb") as f:
                     f.seek(base + a)
                     raw = f.read(size)
-                scale = float((np.frombuffer(raw, "<f4") if size == 4 else _bf16_to_f32(np.frombuffer(raw, "<u2")))[0])
+                if sc["dtype"] == "F32":
+                    scale = float(np.frombuffer(raw, "<f4")[0])
+                else:
+                    scale = float(_bf16_to_f32(np.frombuffer(raw, "<u2"))[0])
                 if not (np.isfinite(scale) and scale > 0):
                     raise ConvertError(f"{path}: the PLE scale {scale} is not a positive finite value")
                 scale_dtype = sc["dtype"]
@@ -770,8 +774,8 @@ class PleFp8:
         self.row_bytes = dim // 32 * PLE_ROW_BLOCK_BYTES[quant]
         self.type_name, self.type_id = PLE_TYPES[quant]
         self.nbytes = self.rows * self.row_bytes
-        self.conversion = {"src_type": "F8_E4M3", "dst_type": "Q8_0",
-                           "method": f"fp8 code x per-tensor {scale_dtype} scale, Q8_0 blocks of 32 "
+        self.conversion = {"src_type": "F8_E4M3", "dst_type": self.type_name,
+                           "method": f"fp8 code x per-tensor {scale_dtype} scale, {self.type_name} blocks of 32 "
                                      "(ggml reference rounding)",
                            "scale": self.scale}
 

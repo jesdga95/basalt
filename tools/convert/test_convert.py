@@ -687,6 +687,7 @@ class PleFp8Test(unittest.TestCase):
             ple = S.PleFp8(str(path))
             self.assertEqual(ple.scale, float(scale[0]))
             self.assertEqual(b"".join(S._ple_job(j) for j in ple.jobs()), S.fp8_rows_to_q8_0(codes, float(scale[0])))
+            self.assertIn("per-tensor F32 scale", ple.conversion["method"])
 
     def test_refuses_bad_scale(self):
         # the scale is one positive BF16 or F32 value whose bytes match its dtype; anything else skews the whole table
@@ -696,7 +697,8 @@ class PleFp8Test(unittest.TestCase):
             path = Path(tmp) / "t.safetensors"
             for scale, dt in [(np.array([0.0125], "<f2"), "F16"), (np.array([0.0125, 0.5], "<f4"), "F32"),
                               (np.array([0x3C23], "<u2"), "F32"), (np.array([[0.0125]], "<f4"), "F32"),
-                              (np.array([0.0], "<f4"), "F32"), (np.array([np.inf], "<f4"), "F32")]:
+                              (np.array([0.0], "<f4"), "F32"), (np.array([-0.5], "<f4"), "F32"),
+                              (np.array([np.inf], "<f4"), "F32"), (np.array([np.nan], "<f4"), "F32")]:
                 self._write(path, [(stem + "weight_scale", scale, dt), (stem + "shard_0.weight", codes, "F8_E4M3")])
                 with self.assertRaises(S.ConvertError, msg=f"{dt} {scale}"):
                     S.PleFp8(str(path))
@@ -706,20 +708,14 @@ class PleFp8Test(unittest.TestCase):
         shards = [rng.integers(0, 0x70, size=(r, S.PLE_DIM), dtype=np.uint8) for r in (3, 5)]
         stem = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding."
         scale_bf16 = np.array([0x3C23], dtype="<u2")            # 0.0098...
-        head, data, at = {}, b"", 0
-        for k, arr, dt in [(stem + "weight_scale", scale_bf16, "BF16"), (stem + "shard_0.weight", shards[0], "F8_E4M3"),
-                           (stem + "shard_1.weight", shards[1], "F8_E4M3")]:
-            raw = arr.tobytes()
-            head[k] = {"dtype": dt, "shape": list(arr.shape) if arr.ndim > 1 else [1], "data_offsets": [at, at + len(raw)]}
-            data += raw
-            at += len(raw)
-        hb = json.dumps(head).encode()
         want = b"".join(S.fp8_rows_to_q8_0(a, float(np.array([0x3C23 << 16], np.uint32).view(np.float32)[0]))
                         for a in shards)
 
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "t.safetensors"
-            path.write_bytes(struct.pack("<Q", len(hb)) + hb + data)
+            self._write(path, [(stem + "weight_scale", scale_bf16, "BF16"),
+                               (stem + "shard_0.weight", shards[0], "F8_E4M3"),
+                               (stem + "shard_1.weight", shards[1], "F8_E4M3")])
             ple = S.PleFp8(str(path), chunk_rows=4)
             self.assertEqual(ple.rows, 8)
             self.assertAlmostEqual(ple.scale, float(np.array([0x3C23 << 16], np.uint32).view(np.float32)[0]), places=9)
@@ -738,6 +734,8 @@ class PleFp8Test(unittest.TestCase):
             want_iq = b"".join(S.fp8_rows_to_iq4_nl(a, float(np.array([0x3C23 << 16], np.uint32).view(np.float32)[0]))
                                for a in shards)
             self.assertEqual(b"".join(S._ple_job(j) for j in iq.jobs()), want_iq)
+            self.assertEqual(iq.conversion["dst_type"], "IQ4_NL")
+            self.assertIn("per-tensor BF16 scale, IQ4_NL blocks", iq.conversion["method"])
             with self.assertRaises(S.ConvertError):
                 S.PleFp8(str(path), quant="q4_0")
 
