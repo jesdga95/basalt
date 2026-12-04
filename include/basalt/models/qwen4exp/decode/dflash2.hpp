@@ -13,8 +13,8 @@
 // candidates does not change with the row's log-sum-exp, so their raw logits stand for their log probabilities), and the
 // selector's rank-`rank` bilinear walk (candidate_path) picks one path through them, each draft with its chance.
 //
-// Weights are the checkpoint's BF16 (window gemm); the head is the target's own.  One ring set per session (a batch slot
-// or the main sequence).  Every call runs on the stream it is given.
+// Weights run on the window gemm: the checkpoint's BF16, or rounded once at load (Dflash2Weights); the head is the
+// target's own.  One ring set per session (a batch slot or the main sequence).  Every call runs on the stream it is given.
 #pragma once
 
 #include "basalt/core/model_file.hpp"
@@ -30,6 +30,15 @@
 namespace basalt::core {
 
 class NativeHead;
+
+/// The drafter's projections on the device.  Rounding changes only the drafts (the target verifies each one), never the
+/// output.  Q8: every projection Q8_0 (an fp16 scale per 32 values) in Q8 planes; Nvfp4: q, k, v, o, gate, up and down in
+/// NVFP4 planes rounded from that Q8_0, fc and the convolutions Q8.  The selector stays BF16.
+enum class Dflash2Weights { Bf16, Q8, Nvfp4 };
+/// --dflash2-weights' value (bf16, q8 or nvfp4).
+inline Dflash2Weights dflash2_weights_of(const std::string& v) {
+    return v == "q8" ? Dflash2Weights::Q8 : v == "nvfp4" ? Dflash2Weights::Nvfp4 : Dflash2Weights::Bf16;
+}
 
 struct Dflash2Config {
     int layers = 0, block = 0, mask_id = 0, window = 0, n_head = 0, n_kv = 0, head_dim = 0, ff = 0, conv_group = 0;
@@ -51,9 +60,10 @@ public:
     /// The bytes `load` and `bind` place on the device for `sessions` ring sets (weights, rings, scratch, the head's 2-bit
     /// copy for a Q8_0 head of `head_bytes`).
     static uint64_t plan_bytes(const Dflash2Config& c, const ModelGeometry& g, int sessions, uint64_t section_bytes,
-                               uint64_t head_bytes);
-    /// Reads the section's weights to the current device and allocates `sessions` ring sets.
-    bool load(const FileRange& section, const Json& meta, const ModelGeometry& g, int sessions, std::string& err);
+                               uint64_t head_bytes, Dflash2Weights wf);
+    /// Reads the section's weights to the current device (rounded as `wf` says) and allocates `sessions` ring sets.
+    bool load(const FileRange& section, const Json& meta, const ModelGeometry& g, int sessions, Dflash2Weights wf,
+              std::string& err);
     /// The target's head (Q8_0 rows the native MMVQ takes) and its vocabulary.
     bool bind(const NativeHead* head, int64_t n_vocab, std::string& err);
     bool on() const { return w_ != nullptr; }
@@ -86,21 +96,30 @@ public:
     int64_t rounds = 0;
 
 private:
+    struct Mat {
+        const uint8_t* w = nullptr;
+        const float* scale = nullptr;   // NVFP4: the matrix's FP32 multiplier
+    };
     struct Layer {
-        const uint16_t *q = nullptr, *k = nullptr, *v = nullptr, *o = nullptr, *gate = nullptr, *up = nullptr, *down = nullptr;
-        const uint16_t *conv_a = nullptr, *conv_f = nullptr;
+        Mat q, k, v, o, gate, up, down, conv_a, conv_f;
         float *attn_norm = nullptr, *post_norm = nullptr, *q_norm = nullptr, *k_norm = nullptr, *base_a = nullptr, *base_f = nullptr;
     };
     struct Ring { uint16_t *k = nullptr, *v = nullptr; };
     void gemm(const uint16_t* const* w, const int64_t* rows, float* const* y, int n, int64_t K, const void* act, int T,
-              const kernels::wgemm::Workspace& ws, cudaStream_t s) const;
+              const kernels::wgemm::Workspace& ws, cudaStream_t s) const;   // BF16 matrices
+    /// One call of up to three matrices of format `fmt`: w[i] ([rows[i]][K]) into y[i].
+    void gemm(kernels::wgemm::Format fmt, const Mat* w, const int64_t* rows, float* const* y, int n, int64_t K, const void* act,
+              int T, const kernels::wgemm::Workspace& ws, cudaStream_t s) const;
     void* dev(size_t bytes, bool& ok);
 
     Dflash2Config c_;
     int64_t n_embd_ = 0, n_vocab_ = 0, cap_ = 0;
     std::vector<void*> allocs_;
-    uint8_t* w_ = nullptr;   // the section's bytes on the device
-    const uint16_t *fc_ = nullptr, *sel_h_ = nullptr, *pred_ = nullptr, *succ_ = nullptr;
+    uint8_t* w_ = nullptr;   // BF16 weights: the section's bytes on the device
+    kernels::wgemm::Format big_ = kernels::wgemm::Format::Bf16;    // q, k, v, o, gate, up, down
+    kernels::wgemm::Format small_ = kernels::wgemm::Format::Bf16;  // fc and the convolutions
+    Mat fc_;
+    const uint16_t *sel_h_ = nullptr, *pred_ = nullptr, *succ_ = nullptr;
     float *hidden_norm_ = nullptr, *norm_ = nullptr;
     std::vector<Layer> L_;
     std::vector<std::vector<Ring>> rings_;   // [session][layer]
@@ -119,6 +138,7 @@ private:
     Lane lane_[2];
     cudaStream_t own_ = nullptr;   // lane 1's stream
     void* act_ = nullptr;
+    void* act_h_ = nullptr;   // NVFP4: the SwiGLU pair's bf16 rows for down
     float *xn_ = nullptr, *kb_ = nullptr, *vb_ = nullptr;
     float *x_ = nullptr, *bh_ = nullptr, *dyn_ = nullptr, *q_ = nullptr, *qo_ = nullptr, *ao_ = nullptr, *tmp_ = nullptr;
     float *g_ = nullptr, *u_ = nullptr, *h_ = nullptr, *att_scr_ = nullptr, *logits_ = nullptr, *lp_ = nullptr, *lp_scr_ = nullptr;
