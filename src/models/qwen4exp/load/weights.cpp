@@ -49,7 +49,7 @@ int weights(Context& context) {
     uint64_t df_bytes = 0;
     if (planned && !o.dflash2.empty() && o.spec >= 2) {
         basalt::core::Dflash2Config dc;
-        if (!basalt::core::Dflash2Config::from_meta(context.model_file->meta(), g, dc, err)) {
+        if (!basalt::core::Dflash2Config::from_meta(context.model_file->meta(), g, srcs.dflash2.bytes, dc, err)) {
             basalt::log::error("basalt generate", "%s", err.c_str());
             return 1;
         }

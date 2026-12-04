@@ -1,5 +1,6 @@
 // tests/models/qwen4exp/dflash2_checks_test.cpp - what the DFlash 2 loader accepts from a pack: a tensor's span (wrapping,
-// negative, odd or outside the section is refused) and the projection shapes it can round (host only, no pack file).
+// negative, odd or outside the section is refused), the projection shapes it can round, and the drafter shapes its
+// section can hold (host only, no pack file).
 #include "basalt/models/qwen4exp/decode/dflash2_checks.hpp"
 
 #include <cstdio>
@@ -48,6 +49,17 @@ int main() {
     check(dflash2_roundable(2048, 6272, 128, false), "the same K in Q8 (chunk 128)");
     check(!dflash2_roundable(2000, 2048, 256, true), "NVFP4 rows not in whole tiles");
     check(!dflash2_roundable(0, 2048, 256, true) && !dflash2_roundable(2048, 0, 128, false), "an empty shape");
+    // Qwen4's drafter: 5 layers, 16 x 128 heads, 2 kv heads, ff 6144, conv groups of 16, 5 taps: 534.8 MB of projections
+    const uint64_t qwen4 = 534773760;
+    check(dflash2_shapes_fit(2048, 5, 16, 2, 128, 6144, 16, 5, qwen4), "the Qwen4 drafter's shapes in a section that holds them");
+    check(!dflash2_shapes_fit(2048, 5, 16, 2, 128, 6144, 16, 5, qwen4 - 2), "the same shapes in a section 2 bytes short");
+    check(!dflash2_shapes_fit(2048, 5, 1 << 30, 1 << 30, 128, 6144, 16, 5, 1ull << 40),
+          "heads whose q, k and v rows overflow a tile count are refused by the section's size");
+    check(!dflash2_shapes_fit(2048, 2147483647, 2147483647, 2147483647, 2147483647, 2147483647, 16, 5, UINT64_MAX - 1),
+          "products past 64 bits saturate and are refused");
+    check(!dflash2_shapes_fit(2048, 5, 0, 2, 128, 6144, 16, 5, qwen4) && !dflash2_shapes_fit(2048, 5, 16, 2, 128, 0, 16, 5, qwen4),
+          "a zero head count or ff");
+    check(!dflash2_shapes_fit(2048, 5, 16, 2, 128, 6144, 3, 5, qwen4), "convolution groups that do not divide the width");
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;
 }

@@ -87,7 +87,8 @@ float bf16_to_f32(uint16_t h) {
 
 }  // namespace
 
-bool Dflash2Config::from_meta(const Json& meta, const ModelGeometry& g, Dflash2Config& c, std::string& err) {
+bool Dflash2Config::from_meta(const Json& meta, const ModelGeometry& g, uint64_t section_bytes, Dflash2Config& c,
+                              std::string& err) {
     const Json* d = meta.get("dflash2");
     if (d == nullptr || !d->is_object()) { err = "dflash2: the pack has no meta.dflash2"; return false; }
     bool ok = true;
@@ -123,6 +124,11 @@ bool Dflash2Config::from_meta(const Json& meta, const ModelGeometry& g, Dflash2C
     }
     for (int l : c.targets)
         if (l < 0 || l + 1 >= g.n_layers) { err = "dflash2: a target layer outside the model"; return false; }
+    if (!dflash2_shapes_fit(g.n_embd, c.layers, c.n_head, c.n_kv, c.head_dim, c.ff, c.conv_group, (int64_t) c.targets.size(),
+                            section_bytes)) {
+        err = "dflash2: the drafter's shapes do not fit its section";
+        return false;
+    }
     return true;
 }
 
@@ -191,7 +197,7 @@ int Dflash2Drafter::tap_slot(int64_t l) const {
 
 bool Dflash2Drafter::load(const FileRange& section, const Json& meta, const ModelGeometry& g, int sessions, Dflash2Weights wf,
                           std::string& err) {
-    if (!Dflash2Config::from_meta(meta, g, c_, err)) return false;
+    if (!Dflash2Config::from_meta(meta, g, section.bytes, c_, err)) return false;
     const Json* tens = meta.get("dflash2")->get("tensors");
     if (tens == nullptr || !tens->is_object()) { err = "dflash2: meta.dflash2 has no tensor table"; return false; }
     n_embd_ = g.n_embd;

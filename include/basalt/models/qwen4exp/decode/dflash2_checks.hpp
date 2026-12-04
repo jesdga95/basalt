@@ -6,6 +6,7 @@
 #include "basalt/kernels/nvfp4_planes.hpp"
 
 #include <cstdint>
+#include <initializer_list>
 
 namespace basalt::core {
 
@@ -26,6 +27,24 @@ inline bool dflash2_span(const Json* t, uint64_t bytes, uint64_t section_bytes, 
 /// a multiple of Q8_0's 32), and for NVFP4 rows in whole 128-row tiles.
 inline bool dflash2_roundable(int64_t rows, int64_t K, int chunk, bool nvfp4) {
     return rows > 0 && K > 0 && chunk > 0 && K % chunk == 0 && (!nvfp4 || kernels::nvfp4p::fits(rows, K));
+}
+
+/// Whether the drafter's projections, in BF16 as the pack stores them, fit in its section of `section_bytes`: every
+/// dimension positive and the bytes of the layers' q, k, v, o, gate, up, down and both convolutions plus fc no more than
+/// the section holds.  That bounds each shape the planner and the window gemm size before any tensor is read.
+inline bool dflash2_shapes_fit(int64_t n_embd, int64_t layers, int64_t n_head, int64_t n_kv, int64_t head_dim, int64_t ff,
+                               int64_t conv_group, int64_t n_targets, uint64_t section_bytes) {
+    for (int64_t v : {n_embd, layers, n_head, n_kv, head_dim, ff, conv_group, n_targets})
+        if (v < 1) return false;
+    if (n_embd % conv_group != 0) return false;
+    const auto mul = [](uint64_t a, uint64_t b) { return a != 0 && b > UINT64_MAX / a ? UINT64_MAX : a * b; };
+    const auto add = [](uint64_t a, uint64_t b) { return b > UINT64_MAX - a ? UINT64_MAX : a + b; };
+    const uint64_t N = (uint64_t) n_embd, aq = mul((uint64_t) n_head, (uint64_t) head_dim),
+                   kv = mul((uint64_t) n_kv, (uint64_t) head_dim), conv = 4 * (N / (uint64_t) conv_group);
+    // rows of one layer's projections, each of K = n_embd but o's (K = aq) and down's (K = ff): as rows x n_embd, the same
+    uint64_t rows = add(add(mul(aq, 2), mul(kv, 2)), add(mul((uint64_t) ff, 3), mul(conv, 2)));
+    const uint64_t bytes = add(mul(mul(mul(rows, N), 2), (uint64_t) layers), mul(mul(mul(N, N), (uint64_t) n_targets), 2));
+    return bytes <= section_bytes;
 }
 
 }  // namespace basalt::core
