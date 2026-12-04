@@ -29,6 +29,17 @@ with no `expert_count` and no experts section. The engine then builds no expert 
 windows, prompt path, single token) runs the gated MLP in place of the router and the experts; a dense model runs on one GPU. Packs from
 llama.cpp's Qwen4 GGUFs convert too: its merged `attn_qkv_gate`, `ssm_beta_alpha` and `hc_*_down_inject` weights are split back.
 
+A draft vocabulary is optional: `--draft-vocab FILE` (int32 token ids in rising order) with `--checkpoint` writes `mtp/draft_vocab`,
+and the drafter's head then scores those rows of the main head and 512 rows for tokens of the context, in place of the whole
+vocabulary. A pack that exists takes one without a rebuild, and `--roll-back` takes it out:
+
+```sh
+python3 tools/convert/convert.py --draft-vocab FILE --into MODEL.basalt --undo-dir DIR
+```
+
+The draft head reads a Q8_0 head of width 2560 (bit planes) or 2048 (plain rows). The output is the same with or without it; only the
+drafts differ.
+
 ## What the engine takes
 
 One binary runs every built shape. The widths that make a shape (hidden size, attention heads, GDN value heads, indexer head width,

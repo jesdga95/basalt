@@ -385,5 +385,57 @@ class DensePackTest(unittest.TestCase):
                 C.CheckpointDense(C.Checkpoint(d))
 
 
+class DraftVocabIntoTest(unittest.TestCase):
+    """--draft-vocab with --into on a pack that exists."""
+
+    def pack(self, t: Path, arch: str = "qwen4exp", mtp=True) -> Path:
+        from model_file import ModelWriter
+        meta = {"gguf_kv": {"general.architecture": arch}, "sources": [],
+                "mtp": {"draft_vocab": False} if mtp else None}
+        w = ModelWriter(str(t / "out.basalt"))
+        w.add_bytes("dense", b"D" * 4096)
+        w.add_bytes("tokenizer/token_type.json", json.dumps([1] * 100).encode())
+        w.add_bytes("meta", json.dumps(meta).encode())
+        w.close()
+        return t / "out.basalt"
+
+    def args(self, t: Path, ids, **kw):
+        (t / "dv.bin").write_bytes(np.asarray(ids, dtype="<i4").tobytes())
+        d = dict(into=str(t / "out.basalt"), draft_vocab=str(t / "dv.bin"), undo_dir=str(t / "undo"), roll_back=False)
+        d.update(kw)
+        return type("A", (), d)()
+
+    def test_the_section_joins_and_rolls_back(self):
+        import convert
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            pack = self.pack(t)
+            before = pack.read_bytes()
+            convert.add_draft_vocab(self.args(t, [3, 7, 42]))
+            m = ModelFile(str(pack))
+            self.assertEqual(np.frombuffer(m.read("mtp/draft_vocab"), dtype="<i4").tolist(), [3, 7, 42])
+            self.assertEqual(m.read("dense"), b"D" * 4096)
+            self.assertTrue(json.loads(m.read("meta"))["mtp"]["draft_vocab"])
+            with self.assertRaises(SystemExit):   # it has one already
+                convert.add_draft_vocab(self.args(t, [1], undo_dir=str(t / "undo2")))
+            convert.add_dspark(self.args(t, [1], roll_back=True))
+            self.assertEqual(pack.read_bytes(), before)
+
+    def test_what_does_not_fit_is_refused(self):
+        import convert
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            self.pack(t)
+            with self.assertRaises(SystemExit):   # an id outside the vocabulary
+                convert.add_draft_vocab(self.args(t, [3, 100]))
+            self.pack(t, arch="qwen35")
+            with self.assertRaises(SystemExit):
+                convert.add_draft_vocab(self.args(t, [3]))
+            self.pack(t, mtp=False)
+            with self.assertRaises(SystemExit):   # no drafter
+                convert.add_draft_vocab(self.args(t, [3]))
+            self.assertFalse((t / "undo").exists())
+
+
 if __name__ == "__main__":
     unittest.main()

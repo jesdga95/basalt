@@ -128,6 +128,10 @@ Adding the drafter to a deepseek41 pack that exists
   --roll-back --into PACK.basalt --undo-dir DIR
                      puts them back and cuts the file to its old size.
 
+Adding a draft vocabulary to a qwen4exp pack that exists
+  --draft-vocab FILE --into PACK.basalt --undo-dir DIR
+                     writes mtp/draft_vocab the same way; --roll-back takes it out.
+
 Options
   --name NAME        the model's name, reported by the server
   --compat-bf16      convert small projections stored in another form to BF16 (round-to-nearest-even, recorded in
@@ -239,6 +243,34 @@ def add_dspark(a) -> None:
         die(str(e))
     m = ModelFile(str(pack))
     if not m.verify("dspark/gguf") or not m.verify("meta"):
+        die(f"{pack}: the new sections do not read back as written; --roll-back puts the file back")
+    print(f"done: {pack} is {pack.stat().st_size} bytes, {len(m.names())} sections")
+
+
+def add_draft_vocab(a) -> None:
+    """--draft-vocab with --into: the draft head's token subset joins a qwen4exp pack that exists."""
+    pack, src = Path(a.into), Path(a.draft_vocab)
+    for p in (pack, src):
+        if not p.is_file():
+            die(f"missing input: {p}")
+    m = ModelFile(str(pack))
+    meta = json.loads(m.read("meta"))
+    if meta.get("gguf_kv", {}).get("general.architecture") != "qwen4exp" or not meta.get("mtp"):
+        die(f"{pack} is no qwen4exp pack with a drafter")
+    if "mtp/draft_vocab" in m.names():
+        die(f"{pack} already has a draft vocabulary")
+    try:
+        S.draft_vocab_bytes(src, len(json.loads(m.read("tokenizer/token_type.json"))))
+    except S.ConvertError as e:
+        die(str(e))
+    meta["mtp"] = {**meta["mtp"], "draft_vocab": True}
+    meta["sources"].append(source_record(src))
+    try:
+        append_section(str(pack), "mtp/draft_vocab", str(src), json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"), a.undo_dir)
+    except (ValueError, FileExistsError) as e:
+        die(str(e))
+    m = ModelFile(str(pack))
+    if not m.verify("mtp/draft_vocab") or not m.verify("meta"):
         die(f"{pack}: the new sections do not read back as written; --roll-back puts the file back")
     print(f"done: {pack} is {pack.stat().st_size} bytes, {len(m.names())} sections")
 
@@ -756,6 +788,14 @@ def from_checkpoint(a) -> None:
             ck_mtp = C.CheckpointMtp(ck)
         except S.ConvertError as e:
             die(str(e))
+    draft_vocab = None
+    if getattr(a, "draft_vocab", None):
+        if ck_mtp is None:
+            die("--draft-vocab needs the checkpoint's own drafter (its mtp.* tensors)")
+        try:
+            draft_vocab = S.draft_vocab_bytes(a.draft_vocab, len(kv.get("tokenizer.ggml.tokens") or []) or None)
+        except (S.ConvertError, OSError) as e:
+            die(str(e))
     if vision:
         import checkpoint_qwen35 as Q35
         if not (ck.dir / "preprocessor_config.json").is_file():
@@ -809,6 +849,8 @@ def from_checkpoint(a) -> None:
                 job.chunks("mtp/dense", ck_mtp.dense_chunks())
                 job.bytes("mtp/dense.index", ck_mtp.dense_index())
                 job.chunks("mtp/experts", ck_mtp.expert_chunks(pool), ck_mtp.expert_bytes)
+                if draft_vocab is not None:
+                    job.bytes("mtp/draft_vocab", draft_vocab)
             if vision:   # no BASE: the vision tower from the checkpoint, as the clip GGUF the encoder reads
                 mp, tv = Path(tmp) / "mmproj.gguf", Path(tmp) / "text_vocab.gguf"
                 Q35.mmproj(ck, mp, a.name or ck.dir.name)
@@ -846,8 +888,8 @@ def from_checkpoint(a) -> None:
             if vision:
                 meta["vision"] = vision_meta
             if ck_mtp is not None:
-                meta["mtp"] = {"source_sha256": ck_mtp.source_sha256(), "expert_format": "q2_0", "draft_vocab": False,
-                               "dense": {"tuning": None}, "from": "checkpoint mtp.*"}
+                meta["mtp"] = {"source_sha256": ck_mtp.source_sha256(), "expert_format": "q2_0",
+                               "draft_vocab": draft_vocab is not None, "dense": {"tuning": None}, "from": "checkpoint mtp.*"}
             if tuned_sha:
                 meta["mtp"] = {**meta["mtp"], "dense": {"tuning": "self_distilled", "sha256": tuned_sha}}
             used = sorted({t.how for t in dense_src.tensors.values()})
@@ -1181,7 +1223,7 @@ def main():
     ap.add_argument("--out", help="the .basalt file to write")
     ap.add_argument("--mtp-source", metavar="DIR", help="the drafter's BF16 tensors written by tools/convert/mtp_fetch.py fetch")
     ap.add_argument("--mtp-dense", metavar="FILE", help="a tuned (self-distilled) mtp/dense section to embed (needs --mtp-source)")
-    ap.add_argument("--draft-vocab", metavar="FILE", help="int32 token ids the draft head may propose (needs --mtp-source)")
+    ap.add_argument("--draft-vocab", metavar="FILE", help="int32 token ids the draft head may propose (with --mtp-source, a Qwen4 --checkpoint, or --into)")
     ap.add_argument("--name")
     ap.add_argument("--compat-bf16", action="store_true",
                     help="convert small projections stored in another form to BF16 (rounds)")
@@ -1238,11 +1280,13 @@ def main():
         ap.error("--experts-mxfp8 goes with a gemma4 --checkpoint")
     a.trunk_bf16 = (a.trunk == "bf16")
     if a.into or a.roll_back or a.undo_dir:
-        if not a.into or not a.undo_dir or bool(a.dspark) + bool(a.dfly) + bool(a.drafter) + a.roll_back != 1 or a.out or a.gguf or a.sections_from or a.checkpoint or a.requant_dense_q6k or a.dflash2:
-            ap.error("--into takes --undo-dir and one of --dspark, --dfly, --drafter or --roll-back, and nothing else")
+        if not a.into or not a.undo_dir or bool(a.dspark) + bool(a.dfly) + bool(a.drafter) + bool(a.draft_vocab) + a.roll_back != 1 or a.out or a.gguf or a.sections_from or a.checkpoint or a.requant_dense_q6k or a.dflash2:
+            ap.error("--into takes --undo-dir and one of --dspark, --dfly, --drafter, --draft-vocab or --roll-back, and nothing else")
         if a.drafter:
             from dflash2_attach import add_dflash2
             add_dflash2(a, source_record)
+        elif a.draft_vocab:
+            add_draft_vocab(a)
         elif a.dfly:
             from dfly_attach import add_dfly
             add_dfly(a, source_record)
@@ -1294,10 +1338,14 @@ def main():
         from_checkpoint(a)
         return
     if a.checkpoint:
-        if a.gguf or a.mmproj or a.mtp_source or a.mtp_dense or a.draft_vocab or a.dense_q8_0 or a.stream_shards \
+        if a.gguf or a.mmproj or a.mtp_source or a.mtp_dense or a.dense_q8_0 or a.stream_shards \
                 or a.dry_run:
             ap.error("--checkpoint without --sections-from takes only --out, --name, --drafter, --dflash2, --head, "
-                     "--experts-mxfp8, --mlp-nvfp4, --workers and --force")
+                     "--experts-mxfp8, --mlp-nvfp4, --draft-vocab, --workers and --force")
+        if a.draft_vocab and checkpoint_model_type(Path(a.checkpoint)) not in Q4.TEXT_TYPES:
+            ap.error("--draft-vocab goes with a Qwen4 --checkpoint, --gguf with --mtp-source, or --into")
+        if a.draft_vocab and not Path(a.draft_vocab).is_file():
+            ap.error(f"missing input: {a.draft_vocab}")
         if a.drafter and not Path(a.drafter).is_dir():
             ap.error(f"missing input: {a.drafter}")
         if a.dflash2 and not Path(a.dflash2).is_dir():
