@@ -82,6 +82,26 @@ RATE_MIN_SPAN_S = 0.25      # below this span there is no rate yet: use the mean
 DEBUG = False            # --debug: one line per request plus the raw model text
 
 
+def continued_reply(messages, kwargs) -> tuple[list, str]:
+    """(the messages to render, the begun reply): a conversation that ends with the assistant's own text, no calls in it,
+    with thinking off, asks the model to go on writing that reply (llama.cpp's prefill), so the last message is no turn of
+    its own but the start of the reply after its header.  Anything else renders as it is, with no begun reply.  Thinking
+    on is left alone: the reply's header opens the thinking, and a begun answer has no place before it."""
+    if not messages or kwargs.get("enable_thinking") is not False:
+        return messages, ""
+    last = messages[-1]
+    if not isinstance(last, dict) or last.get("role") != "assistant" or last.get("tool_calls"):
+        return messages, ""
+    content = last.get("content")
+    if isinstance(content, list):
+        if not all(isinstance(p, dict) and p.get("type") in ("text", "output_text", None) for p in content):
+            return messages, ""
+        content = "".join(str(p.get("text") or "") for p in content)
+    if not isinstance(content, str):
+        return messages, ""
+    return list(messages[:-1]), content
+
+
 class Service:
     loading = booting = False                      # a load or wake runs; the start-up load runs
     load_kind = "weights"                               # what the running load is: "weights" or "wake"
@@ -1225,12 +1245,18 @@ class Service:
 
     def render_text(self, messages, tools, kwargs) -> tuple[str, list]:
         """The rendered prompt and the character spans in it where special-token text stays plain text: think tags
-        and control-token text inside messages are text; only the template's own are special."""
+        and control-token text inside messages are text; only the template's own are special.
+        A reply the request has begun (continued_reply) follows the reply's header as plain text: the model goes on
+        writing it."""
+        messages, lead = continued_reply(messages, kwargs)
         marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals)
         prompt = self.render_prompt(marked, marked_tools, kwargs)
-        if not changed:
-            return prompt, []
-        return unmark_think_literals(prompt, self.literals)
+        plain = unmark_think_literals(prompt, self.literals) if changed else (prompt, [])
+        prompt, spans = plain
+        if lead:
+            spans = list(spans) + [(len(prompt), len(prompt) + len(lead))]
+            prompt += lead
+        return prompt, spans
 
     def thinking_on(self, kwargs: dict) -> bool:
         """Whether the reply may open a thinking block. A request's thinking off bans it, except on a template with
