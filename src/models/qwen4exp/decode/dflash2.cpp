@@ -119,7 +119,7 @@ void* Dflash2Drafter::dev(size_t bytes, bool& ok) {
 uint64_t Dflash2Drafter::plan_bytes(const Dflash2Config& c, const ModelGeometry& g, int sessions, uint64_t section_bytes,
                                     uint64_t head_bytes, Dflash2Weights wf) {
     if (wf != Dflash2Weights::Bf16) {   // the rounded projections in place of their BF16
-        const wg::Format big = wf == Dflash2Weights::Nvfp4 ? wg::Format::Nvfp4 : wg::Format::Q8, small = wg::Format::Q8;
+        const wg::Format big = wg::Format::Nvfp4, small = wg::Format::Q8;
         const int64_t N = g.n_embd, K = N * (int64_t) c.targets.size();
         uint64_t bf = (uint64_t) N * K * 2, rounded = mat_bytes(small, N, K);
         const std::vector<Shape> sh = layer_shapes(c, N);
@@ -154,8 +154,8 @@ bool Dflash2Drafter::load(const FileRange& section, const Json& meta, const Mode
     n_embd_ = g.n_embd;
     const int64_t N = n_embd_, AQ = (int64_t) c_.n_head * c_.head_dim, KV = (int64_t) c_.n_kv * c_.head_dim;
     const int NT = (int) c_.targets.size();
-    big_ = wf == Dflash2Weights::Nvfp4 ? wg::Format::Nvfp4 : wf == Dflash2Weights::Q8 ? wg::Format::Q8 : wg::Format::Bf16;
-    small_ = wf == Dflash2Weights::Bf16 ? wg::Format::Bf16 : wg::Format::Q8;
+    big_ = wf == Dflash2Weights::Nvfp4 ? wg::Format::Nvfp4 : wg::Format::Bf16;
+    small_ = wf == Dflash2Weights::Nvfp4 ? wg::Format::Q8 : wg::Format::Bf16;
     // BF16: the section's bytes, as they are, to the device; rounded: each tensor on its own
     std::vector<uint8_t> host((size_t) section.bytes);
     if (!read_range_at(section, 0, host.data(), section.bytes, err)) return false;
@@ -377,9 +377,8 @@ bool Dflash2Drafter::load(const FileRange& section, const Json& meta, const Mode
     std::vector<int32_t> tk((size_t) B, c_.mask_id);
     cudaMemcpy(tok_, tk.data(), (size_t) B * 4, cudaMemcpyHostToDevice);
     if (cudaGetLastError() != cudaSuccess) { err = "dflash2: load failed on the device"; return false; }
-    if (wf != Dflash2Weights::Bf16)
-        basalt::log::info("basalt generate", "dflash2: projections rounded at load to %s",
-                          wf == Dflash2Weights::Q8 ? "Q8" : "NVFP4 (fc and convolutions Q8)");
+    if (wf == Dflash2Weights::Nvfp4)
+        basalt::log::info("basalt generate", "dflash2: projections rounded at load to NVFP4 (fc and convolutions Q8)");
     loaded_ = true;
     return true;
 }
