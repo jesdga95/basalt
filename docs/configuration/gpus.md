@@ -41,8 +41,9 @@ the shares, and checks the model's modes without loading it.
 
 Qwen4-Exp (Flash-Next and Qwen4-MoE) is that exception. A serve with an expert profile and `kv-resident` set below the
 context loads as a layer split when that split holds the whole cache in VRAM, drops the resident cap, and logs
-`KV cache stays in VRAM`. A cut that does not fit leaves the peer run and its pinned cache. DFlash 2 runs on that
-split: its taps are relayed to the drafter on the main card.
+`KV cache stays in VRAM`. A cut that does not fit leaves the peer run and its pinned cache. A card whose host link
+measures under 20 GB/s is not a layer stage, so that peer run stays too. DFlash 2 runs on a split that does happen:
+its taps are relayed to the drafter on the main card.
 
 | Model | peer | split | tensor |
 | --- | --- | --- | --- |

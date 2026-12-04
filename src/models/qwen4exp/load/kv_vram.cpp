@@ -8,6 +8,7 @@
 
 #include "split.hpp"
 
+#include "basalt/core/card_link.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/log.hpp"
@@ -41,6 +42,19 @@ bool hold_kv_in_vram(Options& o, const basalt::core::PackFiles& pack, bool dense
                                  o.max_context, dense, !o.expert_profile.empty(), o.serve) ||
         o.native_shards.empty() || o.peer_exclusive || o.gpu_only_full || o.gpu_stages || o.gpus.diag_same)
         return false;
+
+    // A stage cannot take a partial expert share. A card under a full link stays a peer, and one such card keeps
+    // the whole peer run: the slow card would otherwise sit on every token.
+    for (size_t i = 1; i < o.gpus.cards.size(); ++i) {
+        const basalt::core::OnDevice on(o.gpus.cards[i].device);
+        std::string bursts;
+        const double bw = basalt::core::probe_h2d_gbps(&bursts);
+        if (kv_vram_stage_link(bw)) continue;
+        basalt::log::info("basalt generate",
+                          "CUDA%d's link is %.1f GB/s (best of %s), below a layer stage; the peer run stays",
+                          o.gpus.cards[i].device, bw, bursts.c_str());
+        return false;
+    }
 
     basalt::core::ModelGeometry g;
     try {
