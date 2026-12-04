@@ -172,7 +172,9 @@ public:
     bool copy_logits(int t, float* host) const;
     /// Rows t0..t0+n of the last window's head: picks[t]'s log probability and the row's `top` likeliest tokens,
     /// kernels::kLogprobStride floats a row to `host` (basalt/kernels/logprobs.hpp). Valid after run().
-    bool row_logprobs(int t0, int n, const int32_t* picks, int top, float* host);
+    /// `bounded`: a screened head's rows outside its exact list stay at their upper bounds (no exact pass again), so
+    /// the log-sum-exp reads a little high: for an estimate, such as the draft rule's confidence of the target.
+    bool row_logprobs(int t0, int n, const int32_t* picks, int top, float* host, bool bounded = false);
     int64_t vocab() const { return next_ ? next_->vocab() : n_vocab_; }
     /// The sampling the verify window's head applies (temperature / top_p / top_k / seed).  Set per
     /// request; greedy by default.  The sampling itself runs OUTSIDE the captured graph - its

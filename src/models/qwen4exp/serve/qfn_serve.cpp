@@ -50,6 +50,8 @@ int QfnEngine::init_slots() {
     // concur9_logit_hash: a hash of the head logits of every accepted row, on stderr
     logit_hash = basalt::core::exp_flag("concur9_logit_hash", 0) != 0;
     solo_rule_on_ = basalt::core::exp_flag("mtp_rule", 0) != 0;
+    solo_skip_on_ = solo_rule_on_ && basalt::core::exp_flag("mtp_skip", 0) != 0;
+    solo_rule_.use_top1 = solo_rule_on_ && basalt::core::exp_flag("mtp_top1", 0) != 0;
     // adaptive tier rounds in the batch windows (routing counts from every row of every slot)
     batch_adapt = adapt_fast && !drive.d.usage.empty();
     ba_win = ba_swaps = ba_rounds = ba_swaps_l = ba_rounds_l = ba_h_l = ba_m_l = ba_noplace = 0;

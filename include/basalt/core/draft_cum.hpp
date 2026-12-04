@@ -87,7 +87,7 @@ struct DraftCumAdapt {
 constexpr int kDraftRuleMax = 16;
 struct DraftRule {
     float on = 0.0f;                     ///< > 0.5: this rule; else the cumulative threshold
-    float cost[kDraftRuleMax + 2] = {};  ///< round ms by window rows (index 0 unused)
+    float cost[kDraftRuleMax + 2] = {};  ///< round ms by window rows (index 0: a round that made no drafts)
     float hist[kDraftRuleMax] = {};      ///< measured survival by depth
 };
 constexpr int kDraftRuleWords = (int) (sizeof(DraftRule) / 4);
@@ -119,8 +119,11 @@ struct DraftRuleAdapt {
     float attempts[kDraftRuleMax] = {}, accepts[kDraftRuleMax] = {};
     double ms[kDraftRuleMax + 2] = {}, n[kDraftRuleMax + 2] = {};
     int warm[kDraftRuleMax + 2] = {};
+    float top1 = -1.0f;   ///< the target's probability of its own pick after a window without drafts (< 0: none)
+    bool use_top1 = false;
 
     void observe(int drafts, int accepted) {   // a window of `drafts` drafts of which `accepted` were kept
+        if (drafts > 0) top1 = -1.0f;
         const float d = drafts > 0 ? 0.92f : 0.95f;
         for (int j = 0; j < kDraftRuleMax; ++j) { attempts[j] *= d; accepts[j] *= d; }
         const int tested = drafts < accepted + 1 ? drafts : accepted + 1;
@@ -130,10 +133,10 @@ struct DraftRuleAdapt {
         }
     }
     void observe_ms(int t, double round_ms) {
-        if (t < 1 || t > kDraftRuleMax + 1 || !(round_ms > 0.0)) return;
+        if (t < 0 || t > kDraftRuleMax + 1 || !(round_ms > 0.0)) return;   // t 0: a round that made no drafts
         if (warm[t] < 2) { ++warm[t]; return; }   // a size's first rounds capture its graphs
         constexpr double kA = 0.1, kDecay = 0.995;
-        for (int k = 1; k <= kDraftRuleMax + 1; ++k) n[k] *= kDecay;   // sizes not taken lately weigh less
+        for (int k = 0; k <= kDraftRuleMax + 1; ++k) n[k] *= kDecay;   // sizes not taken lately weigh less
         ms[t] = n[t] < 0.5 ? round_ms : (1.0 - kA) * ms[t] + kA * round_ms;
         n[t] += 1.0;
     }
@@ -156,12 +159,30 @@ struct DraftRuleAdapt {
     void fill(DraftRule& r) const {
         r.on = 1.0f;
         for (int t = 1; t <= kDraftRuleMax + 1; ++t) r.cost[t] = (float) cost(t);
+        r.cost[0] = n[0] >= 0.5 ? (float) ms[0] : r.cost[1];   // a round without drafts (until one is measured: one row's)
         const float emp0 = (kPriorAlpha + accepts[0]) / (kPriorMass + attempts[0]);
         const float deeper = emp0 < kPriorAlpha / kPriorMass ? kPriorMass * emp0 : kPriorAlpha;
+        // after a window without drafts, the target's confidence in its pick moves the first depth's log-odds halfway
+        // to it, the deeper ones by 0.85 a depth less (NInfer's predict_conditional_survival)
+        const auto lg = [](float p) { p = p < 0.02f ? 0.02f : p > 0.98f ? 0.98f : p; return logf(p / (1.0f - p)); };
+        float corr = use_top1 && top1 >= 0.0f ? 0.5f * (lg(top1) - lg(emp0)) : 0.0f;
         for (int j = 0; j < kDraftRuleMax; ++j) {
-            const float e = j == 0 ? emp0 : (deeper + accepts[j]) / (kPriorMass + attempts[j]);
+            float e = j == 0 ? emp0 : (deeper + accepts[j]) / (kPriorMass + attempts[j]);
+            if (corr != 0.0f) { e = 1.0f / (1.0f + expf(-(lg(e) + corr))); corr *= 0.85f; }
             r.hist[j] = e < 0.02f ? 0.02f : e > 0.98f ? 0.98f : e;
         }
+    }
+    /// Whether a window without drafts pays best before any draft is made: the survival by depth alone (no draft's
+    /// own probability yet), against the measured round times, up to `cap` rows.
+    static bool skip_drafts(const DraftRule& r, int cap) {
+        double c = 1.0, e = 1.0;
+        const double one = 1.0 / r.cost[0];
+        for (int t = 2; t <= cap && t <= kDraftRuleMax + 1; ++t) {
+            c *= r.hist[t - 2];
+            e += c;
+            if (e / r.cost[t] > one) return false;
+        }
+        return true;
     }
     /// The window (1 + up to n drafts) with the most expected tokens per ms.
     static int window(const DraftRule& r, const float* probs, int n, int cap) {
