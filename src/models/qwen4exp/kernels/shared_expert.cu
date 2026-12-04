@@ -102,6 +102,17 @@ constexpr bool fused_swiglu_q81_enabled() { return true; }
 // rows a shared_expert_multi call runs at once (the products' column cap); a chunk's down input takes its own rows of
 // x's q8_1 (n_ff <= n_embd)
 constexpr int kSharedMultiRows = 64;
+// silu(gate) * up into the down projection: one launch where the down rows are int8 (each block quantizes the input
+// itself, the same bits), else the q8_1 kernel and the projection
+void swiglu_down(const NativeSharedWeights& nw, const float* gate, const float* up, float* out, int64_t n_ff,
+                 int64_t n_embd, int n_tok, void* stream) {
+    if (nw.down_type == kNativeI8Row && native_i8row_swiglu_down_supported((int) n_ff, n_tok, nw.down_data)) {
+        native_i8row_swiglu_down(gate, up, nw.down_data, out, (int) n_ff, (int) n_embd, n_tok, stream);
+        return;
+    }
+    native_swiglu_quantize_q8_1(gate, up, nw.q8_1, (int) n_ff, n_tok, stream);
+    native_mmvq(nw.down_type, nw.down_data, nw.q8_1, out, (int) n_ff, (int) n_embd, n_tok, stream);
+}
 }  // namespace
 
 void shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& nw,
@@ -135,8 +146,7 @@ void shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& n
         native_mmvq(nw.gate_type, nw.gate_data, x_q8_1, gate, (int) n_embd, (int) n_ff, n_tok, stream);
         native_mmvq(nw.up_type, nw.up_data, x_q8_1, up, (int) n_embd, (int) n_ff, n_tok, stream);
     }
-    native_swiglu_quantize_q8_1(gate, up, nw.q8_1, (int) n_ff, n_tok, stream);
-    native_mmvq(nw.down_type, nw.down_data, nw.q8_1, out, (int) n_ff, (int) n_embd, n_tok, stream);
+    swiglu_down(nw, gate, up, out, n_ff, n_embd, n_tok, stream);
     if (gate_inp_bf16 == nullptr && g_ready != nullptr) cudaStreamWaitEvent(cs, (cudaEvent_t) g_ready, 0);
     if (n_tok > 1) {   // one gemv for all rows (outputs identical), fused sigmoid+scale
         if (gate_inp_bf16 != nullptr) bf16_gemv_fp32_mmvf_multi(x, n_embd, gate_inp_bf16, g, 1, n_embd, 1, n_tok, stream);
@@ -179,8 +189,7 @@ void shared_expert_multi_rows(int n_tok, const NativeSharedWeights& nw, float* g
         native_mmvq(nw.up_type, nw.up_data, nw.q8_1, up, (int) n_embd, (int) n_ff, n_tok, stream);
     }
     }
-    native_swiglu_quantize_q8_1(gate, up, nw.q8_1, (int) n_ff, n_tok, stream);
-    native_mmvq(nw.down_type, nw.down_data, nw.q8_1, out, (int) n_ff, (int) n_embd, n_tok, stream);
+    swiglu_down(nw, gate, up, out, n_ff, n_embd, n_tok, stream);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) throw std::runtime_error(std::string("shared_expert_multi_rows: ") + cudaGetErrorString(e));
 }
@@ -259,8 +268,7 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const SForm& gat
     else
         gemv(up_form, up_codes, up_scales, up_off, x_q8_0, x_q8k, up, n_embd, n_ff);
     if (native_projection && native_down && fused_swiglu_q81_enabled()) {
-        native_swiglu_quantize_q8_1(gate, up, native->q8_1, (int) n_ff, 1, stream);
-        native_mmvq(native->down_type, native->down_data, native->q8_1, out, (int) n_ff, (int) n_embd, 1, stream);
+        swiglu_down(*native, gate, up, out, n_ff, n_embd, 1, stream);
     } else {
         if (native_projection)
             native_swiglu_kernel<<<g_ff, THREADS, 0, (cudaStream_t) stream>>>(gate, up, gate, (int) n_ff);

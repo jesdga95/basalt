@@ -76,6 +76,11 @@ void native_q8_0_mmvq_heads(const void* weights, const void* x_q8_1, float* y, i
 // scale: bitwise the same at every column count, and segments the same as their own calls. n_in a multiple of 256.
 constexpr int kNativeI8Row = 1001;
 void native_i8row_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
+/// native_swiglu_quantize_q8_1 of gate/up and then native_i8row_mmvq of it in one launch (each block quantizes the
+/// input into its shared memory): the same bits as the two.  1 to 3 columns, n_in a multiple of 512 up to 8192.
+bool native_i8row_swiglu_down_supported(int n_in, int ncols, const void* weights);
+void native_i8row_swiglu_down(const float* gate, const float* up, const void* weights, float* y, int n_in, int n_out,
+                              int ncols, void* stream);
 /// Up to 3 int8-row matrices of one input (each its own allocation, 16-byte aligned) in one launch where the columns are
 /// at most 3 and n_in a multiple of 512, else a native_i8row_mmvq each: the same bits as native_i8row_mmvq either way.
 struct I8RowMat {

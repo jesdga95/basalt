@@ -2708,8 +2708,13 @@ __device__ __forceinline__ uint4 i8_stream16(const void* p) {
                  : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
     return v;
 }
-template<int NC>
-__global__ void __launch_bounds__(128) native_i8row_gemv_kernel(I8Mats m, const Q81Block* __restrict__ x, int n_in) {
+// SW: the input is silu(gate) * up, quantized by each block into its shared memory after the grid dependency wait
+// with native_swiglu_quantize_q8_1_kernel's arithmetic (a warp a block), so its q8_1 has that kernel's bits
+template<int NC, bool SW = false>
+__global__ void __launch_bounds__(128) native_i8row_gemv_kernel(I8Mats m, const Q81Block* __restrict__ x, int n_in,
+                                                                const float* __restrict__ gate,
+                                                                const float* __restrict__ up) {
+    extern __shared__ Q81Block i8row_xs[];
     const int bx = int(blockIdx.x), k = bx < m.end[0] ? 0 : bx < m.end[1] ? 1 : 2;
     const int lane = threadIdx.x & 31, row = (bx - (k == 0 ? 0 : m.end[k - 1])) * 4 + int(threadIdx.x >> 5);
     const int n_out = m.n_out[k], nb = n_in / 32, steps = n_in / 512;
@@ -2729,6 +2734,20 @@ __global__ void __launch_bounds__(128) native_i8row_gemv_kernel(I8Mats m, const 
         if (s0 == 0) {
             pdl_launch_dependents();
             pdl_wait();
+            if constexpr (SW) {
+                for (int j = int(threadIdx.x >> 5); j < NC * nb; j += 4) {
+                    const int i = j * 32 + lane;
+                    const float gi = gate[i];
+                    const float xi = __fmul_rn(__fdividef(gi, __fadd_rn(1.0f, __expf(-gi))), up[i]);
+                    const float amax = warp_max(fabsf(xi));
+                    const float sum = warp_sum(xi);
+                    const float d = q8_1_finite(amax / 127.0f);
+                    i8row_xs[j].qs[lane] = q8_1_quant(xi, d, amax);
+                    if (lane == 0) i8row_xs[j].ds = q8_1_ds(d, sum);
+                }
+                __syncthreads();
+                x = i8row_xs;
+            }
         }
 #pragma unroll
         for (int i = 0; i < B; ++i) {
@@ -2897,9 +2916,40 @@ void native_i8row_mmvq_multi(const I8RowMat* mats, int n, const void* x_q8_1, in
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     const auto s = static_cast<cudaStream_t>(stream);
     switch (ncols) {
-    case 1: launch_pdl(native_i8row_gemv_kernel<1>, dim3(unsigned(end)), dim3(128), 0, s, m, x, n_in); break;
-    case 2: launch_pdl(native_i8row_gemv_kernel<2>, dim3(unsigned(end)), dim3(128), 0, s, m, x, n_in); break;
-    default: launch_pdl(native_i8row_gemv_kernel<3>, dim3(unsigned(end)), dim3(128), 0, s, m, x, n_in); break;
+    case 1: launch_pdl(native_i8row_gemv_kernel<1>, dim3(unsigned(end)), dim3(128), 0, s, m, x, n_in, (const float*) nullptr, (const float*) nullptr); break;
+    case 2: launch_pdl(native_i8row_gemv_kernel<2>, dim3(unsigned(end)), dim3(128), 0, s, m, x, n_in, (const float*) nullptr, (const float*) nullptr); break;
+    default: launch_pdl(native_i8row_gemv_kernel<3>, dim3(unsigned(end)), dim3(128), 0, s, m, x, n_in, (const float*) nullptr, (const float*) nullptr); break;
+    }
+    launch_check();
+}
+
+bool native_i8row_swiglu_down_supported(int n_in, int ncols, const void* weights) {
+    return ncols >= 1 && ncols <= 3 && n_in % 512 == 0 && n_in <= 8192 && ((uintptr_t) weights & 15) == 0;
+}
+
+void native_i8row_swiglu_down(const float* gate, const float* up, const void* weights, float* y, int n_in, int n_out,
+                              int ncols, void* stream) {
+    if (!native_i8row_swiglu_down_supported(n_in, ncols, weights) || n_out <= 0)
+        throw std::invalid_argument("native_i8row_swiglu_down: 1 to 3 columns of a multiple of 512 up to 8192, aligned rows");
+    validate_pointer(gate);
+    validate_pointer(up);
+    validate_pointer(y);
+    validate_stream(stream);
+    I8Mats m{};
+    const int end = (n_out + 3) / 4;
+    for (int i = 0; i < 3; ++i) {
+        m.w[i] = static_cast<const int8_t*>(weights);
+        m.s[i] = reinterpret_cast<const float*>(m.w[i] + std::size_t(n_out) * n_in);
+        m.y[i] = y;
+        m.n_out[i] = n_out;
+        m.end[i] = end;
+    }
+    const auto s = static_cast<cudaStream_t>(stream);
+    const size_t smem = std::size_t(ncols) * (n_in / 32) * sizeof(Q81Block);
+    switch (ncols) {
+    case 1: launch_pdl(native_i8row_gemv_kernel<1, true>, dim3(unsigned(end)), dim3(128), smem, s, m, (const Q81Block*) nullptr, n_in, gate, up); break;
+    case 2: launch_pdl(native_i8row_gemv_kernel<2, true>, dim3(unsigned(end)), dim3(128), smem, s, m, (const Q81Block*) nullptr, n_in, gate, up); break;
+    default: launch_pdl(native_i8row_gemv_kernel<3, true>, dim3(unsigned(end)), dim3(128), smem, s, m, (const Q81Block*) nullptr, n_in, gate, up); break;
     }
     launch_check();
 }
