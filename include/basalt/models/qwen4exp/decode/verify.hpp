@@ -686,6 +686,7 @@ private:
     int in_place_run_ = -1;
     /// h_commit_ for a commit of `n_keep` rows of the last window, the epoch advanced.
     void stage_commit(int n_keep);
+    bool commit_in_window() const;   // the last window wrote its own commit (a one-row window, every GDN layer in place)
     int fin_blocks_ = 0;
     int mid_max_t_ = 4;
     bool gdn_in_place_ = true;   // a one-row window's mid chain writes the GDN state in place (--exp gdn_in_place=0: the commit replays it)

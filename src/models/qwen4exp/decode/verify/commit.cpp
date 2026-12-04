@@ -161,6 +161,23 @@ bool Verifier::capture_commit(std::string& err) {
 
 void Verifier::set_commit_async(bool on) { g_commit_async = on; }
 
+// a one-row solo window keeps its row, and the window already wrote what the commit graph would: every GDN layer's
+// state and conv history in place (the mid chain), the indexer appends (on the live tail, as the commit's restore and
+// re-append would) and the PLE history (the window's last row)
+bool Verifier::commit_in_window() const {
+    const ModelGeometry& g = *g_;
+    if (last_t_ != 1 || last_batch_ || in_place_run_ < 0 || lazy_on() || gs_split_ || gs_commit_pending_) return false;
+    const std::vector<uint8_t>& ip = in_place_[in_place_run_];
+    int64_t gi = 0;
+    for (int64_t l = 0; l < lb_; ++l) gi += is_qsa_layer(g, l) ? 0 : 1;
+    for (int64_t l = lb_; l < le_; ++l) {
+        if (is_qsa_layer(g, l)) continue;
+        if ((size_t) gi >= ip.size() || ip[(size_t) gi] == 0) return false;
+        ++gi;
+    }
+    return true;
+}
+
 void Verifier::stage_commit(int n_keep) {
     const int64_t nG = g_->n_gdn_layers();
     h_commit_[0] = n_keep;
@@ -207,7 +224,17 @@ bool Verifier::commit(int n_keep, std::string& err, int parts) {
         parts &= ~1;
     }
     const Clock::time_point t0 = Clock::now();
-    if (parts & 1) {
+    if ((parts & 1) && commit_in_window()) {   // no commit graph and no epoch: the next window's finisher returns at once
+        if (!g_commit_async || next_ != nullptr) {
+            const cudaError_t se = cudaStreamSynchronize(cs_);
+            if (se != cudaSuccess) { err = std::string("verify: commit: ") + cudaGetErrorString(se); return false; }
+        } else {
+            const cudaError_t re = cudaEventRecord(commit_done_, cs_);
+            if (re != cudaSuccess) { err = std::string("verify: commit event: ") + cudaGetErrorString(re); return false; }
+            commit_pending_ = true;
+        }
+        decode_gaps().mark(4);
+    } else if (parts & 1) {
         if (gs_commit_pending_) {
             const OnDevice on(gs_dev_);
             gs_commit_pending_ = false;
