@@ -281,13 +281,10 @@ __device__ __forceinline__ void tagged_settle(unsigned long long (&w)[M], unsign
             }
     } while (bad);
 }
-// every thread's writes so far, then one release increment
+// every thread's writes so far (ordered before the increment by the barrier), then one release increment
 __device__ __forceinline__ void cta_signal(unsigned* ctr, int tid) {
     __syncthreads();
-    if (tid == 0) {
-        __threadfence();
-        atomicAdd(ctr, 1u);
-    }
+    if (tid == 0) asm volatile("red.release.gpu.global.add.u32 [%0], 1;" ::"l"(ctr) : "memory");
 }
 // fence false: the acquire load and the barrier order the CTA's later accesses (no full fence)
 __device__ __forceinline__ void cta_wait(const unsigned* ctr, unsigned target, int tid, bool fence = true) {
@@ -715,13 +712,15 @@ __device__ __forceinline__ void split_f16(float a, float b, uint32_t& hi, uint32
 // rs and inject), the slice from up_smem's chunk layout with warp w on slots 16 w .. 16 w + 15.
 template <int T, bool DBG>
 __device__ void hc_up_main_mma8(const HcFusedArgs& a, UpSlice sl, int tid, char* smem, unsigned long long* dbg, int b,
-                                const float* cnp, const float* cns, bool out, uint64_t* lbar, unsigned lph) {
+                                const float* cnp, const float* cns, bool out, uint64_t* lbar, unsigned lph,
+                                uint64_t* wbar, unsigned wph) {
     static_assert(T <= 8, "one mma column per token");
     const int lane = tid & 31, warp = tid >> 5, nc = sl.nc, c0 = sl.c0, g = lane >> 2, t4 = lane & 3;
     const UpSmem u = up_smem(smem, nc, T);
     __shared__ float s_rsv8[MAXT * HC];
+    if (a.apply) hc_up_rout<T>(a, sl, tid, smem);   // R' is formed: out while the down items' sums arrive
     cn_lo<T, DBG>(a, cnp, cns, tid, u.lo, LOS, s_rsv8, out, dbg, b, lbar, lph);
-    if (a.apply) hc_up_rout<T>(a, sl, tid, smem);
+    mbar_wait(wbar, wph);   // the slice's 8-bit rows
     __syncthreads();
     float rsr[2][HC];
 #pragma unroll
@@ -1088,13 +1087,11 @@ __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_const
                     bulk_g2s(lsm + T * CN_HS * CN_ROWS, L.cns, lst_s, &lbar);
                 }
             }
-            mbar_wait(&bars[0], up_ph);
-            stamp<DBG>(dbg, b, 10, tid);
-            up_ph ^= 1u;
-            __syncthreads();
+            __syncthreads();   // the down items are done
             stamp<DBG>(dbg, b, 2, tid);
             hc_up_main_mma8<T, DBG>(a, sl, tid, smem, dbg, b, lst ? lsm : L.cnp, lst ? lsm + T * CN_HS * CN_ROWS : L.cns,
-                                    item == it.up, lst ? &lbar : nullptr, lo_ph);
+                                    item == it.up, lst ? &lbar : nullptr, lo_ph, &bars[0], up_ph);
+            up_ph ^= 1u;
             if (lst) lo_ph ^= 1u;
             if (a.xq != nullptr && a.w_router == nullptr && !up_q8_inline(a, sl.c0, sl.nc))
                 hc_up_q8<T>(a, sl.c0, sl.nc, tid, g_hc_q8cnt[L.slot]);
