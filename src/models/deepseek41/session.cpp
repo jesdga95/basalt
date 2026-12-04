@@ -523,6 +523,7 @@ public:
                 tap_features();
                 if (!prefill_->run(r.tokens, batched, r.pos, r.rows_after, hist_, err, r.next_tokens, r.next_n))
                     return prompt_failed(err);
+                kv_valid_ = (int64_t) hist_.size();
                 if (prefill_->left_rows()) whole_from_ = prefillp::whole_from(r.pos + r.n_tokens + r.rows_after, kWindow);
                 if (!r.more) {
                     close_prompt_path();
@@ -577,6 +578,7 @@ public:
 
     model::Result running_restored(int64_t pos, const uint8_t*) override {
         if (!ops_) return {model::Status::Error, "no state yet"};
+        if (pos > kv_valid_) return {model::Status::Error, "deepseek41: cannot restore running state past valid KV cells"};
         for (int c = 0; c < nc_; ++c) op_[(size_t) c]->turn_restored();
         whole_from_ = 0;
         if ((int64_t) hist_.size() > pos) hist_.resize((size_t) pos);
@@ -743,6 +745,7 @@ public:
             const std::vector<core::ConversationKv> head_kv(kv.begin() + (ptrdiff_t) at, kv.end());
             if (!op_[(size_t) head_]->restore_cache(stream_on(head_), head_kv, e)) return {model::Status::Error, e};
         }
+        kv_valid_ = positions;
         feat_n_ = 0;
         staged_ = false;
         if (drafter_) drafter_->reset(dwin_);
@@ -910,6 +913,7 @@ public:
         }
         tap_features();
         if (!prefill_->run_embeddings(rows, n_rows, pos, hist_, err)) return prompt_failed(err);
+        kv_valid_ = (int64_t) hist_.size();
         close_prompt_path(/*reset_prompt=*/false);
         return {};
     }
@@ -924,9 +928,18 @@ public:
         return {model::Status::Error, e};
     }
     void kv_trim(int64_t positions) override {
+        const int64_t keep = std::max<int64_t>(0, positions);
         for (int c = 0; c < nc_; ++c) {
             core::OnDevice here(cs_[(size_t) c].dev);
-            op_[(size_t) c]->trim_to(positions);
+            op_[(size_t) c]->trim_to(keep);
+        }
+        kv_valid_ = std::min(kv_valid_, keep);
+        if ((int64_t) hist_.size() > keep) {
+            hist_.resize((size_t) keep);
+            if (keep < whole_from_) whole_from_ = 0;
+            feat_n_ = 0;
+            staged_ = false;
+            if (drafter_) drafter_->forget_from(dwin_, keep);
         }
     }
     std::string kv_pool_line() const override {
@@ -1705,7 +1718,10 @@ private:
     // Rows of a window past `pos` were not accepted: the compressor state keeps only the ones before it. A later position
     // than `pos` drops out of the n-gram history.
     void sync_rewind(int64_t pos) {
-        if (pos == 0) whole_from_ = 0;
+        if (pos == 0) {
+            whole_from_ = 0;
+            kv_valid_ = 0;
+        }
         if (prefill_ && (pos == 0 || (int64_t) hist_.size() > pos)) prefill_->cancel_ahead();
         for (int c = 0; c < nc_; ++c) {   // the window bookkeeping runs on the card whose caches it commits
             ToCard there(*this, c);
@@ -1752,6 +1768,7 @@ private:
         }
         hist_.resize((size_t) pos);
         hist_.insert(hist_.end(), tokens, tokens + T);
+        kv_valid_ = (int64_t) hist_.size();
         if (!m_.pack().engram.layers.empty() && from < T) {
             engram_issue(tokens + from, T - from, pos + from, from, 1, true);
             engram_issue(tokens + from, T - from, pos + from, from, 1, false);
@@ -1988,6 +2005,7 @@ private:
         DS_CUDA(cudaMemcpyAsync(x_, h_emb4_, n * kHcMult * T * sizeof(float), cudaMemcpyHostToDevice, stream_));
         hist_.resize((size_t) pos);   // a position before the end drops the rejected rows of a window
         hist_.insert(hist_.end(), tokens, tokens + T);
+        kv_valid_ = (int64_t) hist_.size();
         dump("hc_init", -1, pos, x_, 4 * n * sizeof(float));
 
         // Engram rows of the window's rows not asked for with the drafts, requested now so the SSD reads overlap layer 0:
@@ -2373,6 +2391,7 @@ private:
     std::vector<int32_t> hist_;
     std::string dump_dir_, err_;
     int64_t whole_from_ = 0;   ///< the first position to save at or go back to, after a read that left rows short (prefillp::whole_from)
+    int64_t kv_valid_ = 0;     ///< upper bound on valid KV cells in VRAM (zeroed by kv_trim(0) so stale checkpoints cannot mount past it)
     static constexpr const char* kSkippedRows = "deepseek41: that position's rows were left short by a prompt read: state is saved or resumed only at a read's stop";
     float *x_ = nullptr, *x2_ = nullptr, *cur_ = nullptr, *normed_ = nullptr, *attn_out_ = nullptr, *moe_out_ = nullptr,
           *sh_out_ = nullptr, *ffn_sum_ = nullptr, *coef_a_ = nullptr, *coef_f_[2] = {nullptr, nullptr},
