@@ -508,6 +508,12 @@ def model_cache_plan(a, services: list[Service]) -> tuple[int, int]:
 
 
 def main() -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
     ap = build_parser()
     engine_bin = ap.parse_known_args(sys.argv[1:])[0].engine_bin
     try:                                                # the engine's say on each flag comes with the registration below
