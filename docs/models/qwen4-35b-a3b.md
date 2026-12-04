@@ -54,6 +54,8 @@ frames a second; `--video-max-tokens` sets another budget, up to 262,144. Qwen's
   ones a conversation uses. On an RTX 5060 Ti alone (`"gpu": "1"`) drafting, images, video, tools and parallel slots all
   run. The shipped profile (`data/profiles/qwen4exp-40x256.prof`) was learned on that card.
 - **Context:** `--max-context`, default 8,192, up to 1,048,576. `--kv int8` (recommended) or fp16.
+- **Several cards:** a `peer` serve with an expert profile and `kv-resident` below the context loads as a layer split
+  when that split holds the cache in VRAM ([GPUs](../configuration/gpus.md#modes)). `--drafter dflash2` stays a peer run.
 - **Slots:** up to 64 requests run at once with no setting, each slot's cells and recurrent state from the KV pool
   ([running](../running.md#concurrent-requests); `--max-running` caps them).
 

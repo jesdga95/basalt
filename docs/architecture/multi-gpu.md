@@ -3,7 +3,8 @@
 How a run uses more than one card, for engine contributors. The user picks the cards and the mode; shared code places the work
 and reports it; each model fills a small contract per mode. Shared code never prices or picks a mode. Qwen4-Exp's load rewrites
 a peer run into a split when its KV cache would be pinned and a resident split fits
-(`src/models/qwen4exp/load/kv_vram.cpp`); a cut that does not fit leaves the peer run alone. A card is never left idle without
+(`src/models/qwen4exp/load/kv_vram.cpp`). A cut that does not fit, and a run whose drafter is DFlash 2, leaves the peer
+run alone. A card is never left idle without
 the user having named it. Batching is built the same way (see [batching](batching.md)). The user-facing side is
 [configuration/gpus.md](../configuration/gpus.md).
 
