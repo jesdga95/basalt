@@ -39,7 +39,9 @@
 //
 //     build/mmvq_multi_parity [--bench]      --bench: the dp4a and tensor-core kernels timed at the model's shapes
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/q80_screen.hpp"
 
 #include <cuda_runtime.h>
 
@@ -763,6 +765,55 @@ int q80_rows_case(const RowsGeom& g, cudaStream_t s, bool bench) {
         std::printf("--bench Q8_0 rows, 7 columns, n_in %d: whole %d rows %8.1f us (%6.0f GB/s), %d rows by id %8.1f us "
                     "(%6.0f GB/s)\n", g.n_in, g.n_out, us[0], wbytes / us[0] / 1e3, n_rows, us[1],
                     (double) n_rows * row_bytes / us[1] / 1e3);
+        // a DFlash 2 draft head's top 16 of 7 columns, three ways: the whole head + row_logprobs, the 2-bit screen with
+        // its exact rescoring (q80_screen_topk), the listed rows by id + row_logprobs over them; and the VRAM each holds
+        if (k::q80_screen_supported(g.n_in)) {
+            const int top = 16;
+            const std::size_t scr_bytes = k::q80_screen_bytes(g.n_in, g.n_out),
+                              scr_tmp = k::q80_screen_topk_scratch_bytes(g.n_out, 7);
+            const std::size_t lp_whole = k::row_logprobs_scratch_floats(7, g.n_out) * 4,
+                              lp_rows = k::row_logprobs_scratch_floats(7, n_rows) * 4;
+            void *screen = nullptr, *stmp = nullptr;
+            float *out = nullptr, *lpw = nullptr, *lpr = nullptr;
+            int32_t* picks = nullptr;
+            if (!ck(cudaMalloc(&screen, scr_bytes), "malloc") || !ck(cudaMalloc(&stmp, scr_tmp), "malloc") ||
+                !ck(cudaMalloc(&out, (std::size_t) 8 * k::kLogprobStride * 4), "malloc") ||
+                !ck(cudaMalloc(&lpw, lp_whole), "malloc") || !ck(cudaMalloc(&lpr, lp_rows), "malloc") ||
+                !ck(cudaMalloc(&picks, 8 * 4), "malloc"))
+                return bad + 1;
+            cudaMemset(stmp, 0, scr_tmp);
+            cudaMemset(picks, 0, 8 * 4);
+            k::q80_screen_pack(dw, g.n_in, g.n_out, screen, s);
+            double ht[3] = {0, 0, 0};
+            for (int v = 0; v < 3; ++v) {
+                auto run = [&] {
+                    if (v == 0) {
+                        k::native_mmvq(Q8_0, dw, dq, yf, g.n_in, g.n_out, 7, s);
+                        k::row_logprobs(yf, 7, g.n_out, picks, top, out, lpw, s);
+                    } else if (v == 1) {
+                        k::q80_screen_topk(screen, dw, dq, g.n_in, g.n_out, 7, top, stmp, out, k::kLogprobStride, s);
+                    } else {
+                        k::native_q8_0_mmvq_rows(dw, dmap, dq, yr, g.n_in, n_rows, 7, s);
+                        k::row_logprobs(yr, 7, n_rows, picks, top, out, lpr, s, dmap);
+                    }
+                };
+                constexpr int N = 50;
+                for (int i = 0; i < 3; ++i) run();
+                cudaEventRecord(e0, s);
+                for (int i = 0; i < N; ++i) run();
+                cudaEventRecord(e1, s);
+                cudaEventSynchronize(e1);
+                float ms = 0;
+                cudaEventElapsedTime(&ms, e0, e1);
+                ht[v] = 1000.0 * ms / N;
+            }
+            const double mib = 1048576.0;
+            std::printf("--bench draft head top %d of 7 columns, %d x %d: whole head + row_logprobs %8.1f us (holds %.1f MiB); "
+                        "2-bit screen + rescoring %8.1f us (holds %.1f MiB); %d rows by id + row_logprobs %8.1f us (holds "
+                        "%.1f MiB)\n", top, g.n_out, g.n_in, ht[0], (7.0 * g.n_out * 4 + lp_whole) / mib, ht[1],
+                        (scr_bytes + scr_tmp) / mib, n_rows, ht[2], (7.0 * n_rows * 4 + lp_rows + n_rows * 4.0) / mib);
+            cudaFree(screen); cudaFree(stmp); cudaFree(out); cudaFree(lpw); cudaFree(lpr); cudaFree(picks);
+        }
         cudaEventDestroy(e0);
         cudaEventDestroy(e1);
     }
