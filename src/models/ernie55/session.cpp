@@ -86,7 +86,7 @@ constexpr int kTypeMXFP4 = 39;
 // A decode layer's host plan for the grouped expert kernel and every routed row's output pointer (the card's own
 // expert rows or the mapped host rows), put into a fixed device buffer with one put_words launch between the two
 // graphs of the layer (their contents change per window, their address never does).
-constexpr int kLookupK = core::ExpertTier::kMaxK;   // a window's distinct experts at most (its rows * k)
+constexpr int kLookupK = core::ExpertTier::kMaxWindow * 16;   // a window's distinct experts at most (its rows * k)
 static_assert(kMaxDecodeWindow <= core::ExpertTier::kMaxWindow,
               "a decode window fits the tier's per-expert row lists");
 

@@ -5,6 +5,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstring>
 
 namespace basalt::models::deepseek41 {
@@ -54,11 +55,13 @@ __global__ void k_copy_words(const int* src, int* dst, int n) {
     for (int i = threadIdx.x; i < n; i += blockDim.x) dst[i] = src[i];
 }
 
+template <int N>
 struct PutWords {
-    int w[kPutWords];
+    int w[N];
 };
 
-__global__ void k_put_words(const PutWords s, int* dst, int n) {
+template <int N>
+__global__ void k_put_words(const PutWords<N> s, int* dst, int n) {
     for (int i = threadIdx.x; i < n; i += blockDim.x) dst[i] = s.w[i];
 }
 
@@ -149,9 +152,18 @@ void copy_words(const void* src, void* dst, int n_words, void* stream) {
 }
 
 void put_words(const void* src, void* dst, int n_words, void* stream) {
-    PutWords s{};
-    std::memcpy(s.w, src, (size_t) n_words * 4);
-    k_put_words<<<1, kPutWords, 0, (cudaStream_t) stream>>>(s, (int*) dst, n_words);
+    if (n_words <= kPutWords) {
+        PutWords<kPutWords> s{};
+        std::memcpy(s.w, src, (size_t) n_words * 4);
+        k_put_words<kPutWords><<<1, kPutWords, 0, (cudaStream_t) stream>>>(s, (int*) dst, n_words);
+        return;
+    }
+    for (int w0 = 0; w0 < n_words; w0 += kPutWordsWide) {
+        const int n = std::min(kPutWordsWide, n_words - w0);
+        PutWords<kPutWordsWide> s;
+        std::memcpy(s.w, (const int*) src + w0, (size_t) n * 4);
+        k_put_words<kPutWordsWide><<<1, 1024, 0, (cudaStream_t) stream>>>(s, (int*) dst + w0, n);
+    }
 }
 
 void copy_rows(const float* src, float* dst, int n, void* stream) {
