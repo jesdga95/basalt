@@ -12,6 +12,9 @@ struct Options : CommonOptions {
     /// windows (kernels::verify_window_rows) when that leaves every expert resident, else the most rows that do; 0
     /// before the decision.
     int window_rows = 0;
+    /// The VRAM the start's batch-window graphs may take (QfnEngine::warm_batch_graphs), decided with window_rows from what
+    /// is left once every expert and the slots' context are placed; 0: none captured at the start.
+    int64_t window_graph_bytes = 0;
     int64_t ple_row_cache = 1 << 20;   ///< bounded row cache (rows of 90 B); 0 disables
     int ple_inflight = 256;   // the prompt path reads a chunk's rows at once, so the SSD stays busy
     double ple_delay_us = 0;           ///< fault injection: every row read completes no earlier than this

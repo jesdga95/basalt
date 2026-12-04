@@ -71,25 +71,30 @@ int QfnEngine::init_slots() {
 }
 
 void QfnEngine::warm_batch_graphs() {
-    if (solo() || turns || !ver.zero_doorbell() || ver.max_t() < 2) return;
+    if (solo() || turns || !ver.zero_doorbell() || ver.max_t() < 2 || o.window_graph_bytes <= 0) return;
     const auto t0 = Clock::now();
     size_t f0 = 0, f1 = 0, total_b = 0;
     cudaDeviceSynchronize();
     basalt::core::gpu_mem_info(&f0, &total_b);
-    // what stays free beside the graphs: the reserve and the pool's graph headroom
+    // the graphs take at most the VRAM the start set aside for them (Options::window_graph_bytes), and leave the reserve
+    // and the pool's graph headroom free
     const int64_t keep = ((int64_t) o.vram_reserve_mib << 20) + (int64_t) kGraphHeadroom;
+    int64_t step = 8ll << 20;   // the next count's graphs: the largest so far
     int n = 0, last = 0;
     std::string err;
     for (int R = 1; R <= ver.max_t(); ++R) {
         if (R > kBatchGraphDense && R % kBatchGraphStep != 0) continue;
         size_t fr = 0;
         basalt::core::gpu_mem_info(&fr, &total_b);
-        if ((int64_t) fr < keep) break;
+        if ((int64_t) fr < keep + step || (int64_t) f0 - (int64_t) fr + step > o.window_graph_bytes) break;
         if (!ver.capture_batch_rows(R, err)) {
             basalt::log::warn("basalt serve", "batch window graphs: the %d-row window did not capture (%s); later row counts "
                                  "capture on first use", R, err.c_str());
             break;
         }
+        size_t fa = 0;
+        basalt::core::gpu_mem_info(&fa, &total_b);
+        step = std::max<int64_t>(step, (int64_t) fr - (int64_t) fa);
         ++n;
         last = R;
     }

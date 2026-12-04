@@ -150,6 +150,13 @@ int cache_size(Context& context) {
                 }
             o.window_rows = rows;
             late_b += window_b(rows);
+            // the start's graphs of the batch windows' row counts (every count to 64, then multiples of 16): what is left
+            // beside every expert, up to about 8 MiB a count; never a slot of the expert cache
+            constexpr int64_t kGraphBytesPerCount = 8ll << 20;
+            const int64_t counts = rows <= 64 ? rows : 64 + (rows - 64) / 16;
+            const int64_t left = (int64_t) free_b - fixed - window_b(rows) - (int64_t) expert_total_bytes;
+            o.window_graph_bytes = batch_windows ? std::max<int64_t>(0, std::min<int64_t>(left, counts * kGraphBytesPerCount)) : 0;
+            late_b += o.window_graph_bytes;
             if (rows < want)
                 basalt::log::info("basalt generate", "batch windows: %d rows (%d would leave experts out of VRAM)", rows, want);
         }
