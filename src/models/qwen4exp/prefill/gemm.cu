@@ -101,6 +101,30 @@ bool Gemm::prepare_handle(std::string& err) {
         err = "prefill gemm: cublasCreate: cuBLAS status " + std::to_string((int) s);
         return false;
     }
+    // One small FP16 and one small BF16 product now, on zeroed memory of its own: cuBLAS loads its GEMM kernel modules on
+    // the first launch (tens of milliseconds each), which would otherwise land inside the first prompt.
+    const int64_t T = 256, N16 = 8192, K16 = 2048, NB = 256, KB = 8192;
+    const size_t wb = (size_t) N16 * K16 * 2, xb = (size_t) T * KB * 2, yb = (size_t) T * N16 * 4, wsb = 32u << 20;
+    uint8_t* tmp = nullptr;
+    if (cudaMalloc((void**) &tmp, wb + xb + yb + wsb) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return true;   // no room for the warm-up: the first prompt pays the loads
+    }
+    cublasHandle_t h = g_prepared[dev];
+    void *W = tmp, *X = tmp + wb, *ws = tmp + wb + xb + yb;
+    float* Y = (float*) (tmp + wb + xb);
+    const float alpha = 1.0f, beta = 0.0f;
+    cudaMemset(tmp, 0, wb + xb);
+    note(cublasSetWorkspace(h, ws, wsb), "cublasSetWorkspace");
+    note(cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, (int) N16, (int) T, (int) K16, &alpha, W, CUDA_R_16F, (int) K16, X,
+                      CUDA_R_16F, (int) K16, &beta, Y, CUDA_R_32F, (int) N16, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
+         "cublasGemmEx f16 warm-up");
+    note(cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, (int) NB, (int) T, (int) KB, &alpha, W, CUDA_R_16BF, (int) KB, X,
+                      CUDA_R_16BF, (int) KB, &beta, Y, CUDA_R_32F, (int) NB, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
+         "cublasGemmEx bf16 warm-up");
+    cudaDeviceSynchronize();
+    note(cublasSetWorkspace(h, nullptr, 0), "cublasSetWorkspace");
+    cudaFree(tmp);
     return true;
 }
 
