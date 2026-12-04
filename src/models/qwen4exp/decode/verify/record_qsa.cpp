@@ -91,8 +91,10 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     // attention chunks
     const bool qhalf = qsaf_wide && !v_.batch_rec_ && N == 2560 &&
                        qsa_qproj_half_supported(wq->native_type, wq->native_data, (int) N, (int) (NH * 2 * HD));
-    // the indexer appends gate the scores, the K/V appends the attention chunks: each on its own branch,
-    // joined after the query post, which runs beside them
+    // The selection on branches of its own: the indexer key and its appends on one, the indexer query with its norm and
+    // RoPE on another (before V, which only the attention waits for), then the scores and the top-k. They need neither
+    // the query projection nor K/V, so they run beside them (the query projection takes the longest). The K/V appends
+    // gate the attention chunks; all join before them.
     if (qsaf_wide) {
         {
             PdlScope ps(pdl);   // after the hc read
@@ -100,6 +102,17 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         }
         cudaEventRecord(v_.qev_[0], cs);
         for (cudaStream_t q : v_.qs_) cudaStreamWaitEvent(q, v_.qev_[0], 0);
+        {
+            PdlScope pz(pdl, true);
+            bf16_gemv_fp32_mmvf_multi(v_.mixed_, N, (const uint16_t*) wiq->data, v_.qidx_,
+                                      IQ * ID, N, IQ * ID, n, v_.qs_[1]);
+        }
+        {
+            QsaDecQPost qi2 = q_post_args();
+            qi2.part = 2;
+            qsa_dec_q_post(qi2, n, s, rope_scaling(), v_.qs_[1]);
+        }
+        cudaEventRecord(v_.qev_[4], v_.qs_[1]);
         {
             PdlScope pz(pdl, true);
             dense_proj(32, wv->native_type, wv->native_data, v_.xq_, v_.vcur_, (int) N, (int) (NKV * HD),
@@ -116,12 +129,20 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
             ia.part = 2;
             kv_post(ia, v_.qs_[2]);
         }
-        cudaEventRecord(v_.qev_[2], v_.qs_[2]);
-        {
-            PdlScope pz(pdl, true);
-            bf16_gemv_fp32_mmvf_multi(v_.mixed_, N, (const uint16_t*) wiq->data, v_.qidx_,
-                                      IQ * ID, N, IQ * ID, n, v_.qs_[1]);
+        cudaStreamWaitEvent(v_.qs_[2], v_.qev_[4], 0);
+        if (v_.batch_rec_) {
+            qsa_block_scores_seg(seg_tab, v_.qidx_, v_.step_, n, v_.max_blocks_, s, v_.scores_, v_.qs_[2], true);
+            qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.sel_, v_.qs_[2]);
+        } else {
+            {
+                PdlScope pb(pdl);   // after the indexer query post
+                qsa_block_scores(st.idx_pooled, st.idx_dead, v_.qidx_, v_.step_, n, v_.max_blocks_, s, v_.scores_,
+                                 v_.qs_[2], -1, true);
+            }
+            PdlScope pt(pdl);   // after the scores kernel
+            qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.sel_, v_.qs_[2]);
         }
+        cudaEventRecord(v_.qev_[2], v_.qs_[2]);
         {
             PdlScope pz(pdl, true);
             dense_proj(32, wk->native_type, wk->native_data, v_.xq_, v_.kcur_, (int) N, (int) (NKV * HD),
@@ -134,7 +155,6 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
             kv_post(ka, v_.qs_[0]);
         }
         cudaEventRecord(v_.qev_[3], v_.qs_[0]);
-        cudaEventRecord(v_.qev_[4], v_.qs_[1]);
         {
             PdlScope pq(pdl);   // after the q8_1 kernel
             if (qhalf)
@@ -143,18 +163,21 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
             else
                 dense_proj(8, wq->native_type, wq->native_data, v_.xq_, v_.qfull_, (int) N, (int) (NH * 2 * HD), n, cs);
         }
-        cudaStreamWaitEvent(cs, v_.qev_[4], 0);
         for (int i = 7; i <= 9; ++i) stamp(l, i);
-        qsa_dec_q_post(q_post_args(), n, s, rope_scaling(), cs);
-        if (qhalf) {   // the gate rows on the indexer key's branch, its appends done; the merge waits for them
+        {
+            QsaDecQPost qp1 = q_post_args();
+            qp1.part = 1;
+            qsa_dec_q_post(qp1, n, s, rope_scaling(), cs);
+        }
+        if (qhalf) {   // the gate rows on the K branch, its appends done; the merge waits for them
             cudaEventRecord(v_.qev_[0], cs);
-            cudaStreamWaitEvent(v_.qs_[2], v_.qev_[0], 0);
+            cudaStreamWaitEvent(v_.qs_[0], v_.qev_[0], 0);
             {
                 PdlScope pg(false);
                 qsa_qproj_half(wq->native_type, wq->native_data, v_.xq_, v_.qfull_, (int) N, (int) (NH * 2 * HD), n, 1,
-                               0, v_.qs_[2]);
+                               0, v_.qs_[0]);
             }
-            cudaEventRecord(v_.qev_[1], v_.qs_[2]);
+            cudaEventRecord(v_.qev_[1], v_.qs_[0]);
         }
         cudaStreamWaitEvent(cs, v_.qev_[3], 0);
         cudaStreamWaitEvent(cs, v_.qev_[2], 0);
@@ -260,8 +283,10 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     bool chunk_attn = false;    // the fused chunks run (the gate, if any, is the caller's)
     bool attn_q8 = false;   // the merge wrote the q8_1 rows
     if (v_.batch_rec_) {   // each row selects and attends over its own slot's K/V, from the layer's table
-        qsa_block_scores_seg(seg_tab, v_.qidx_, v_.step_, n, v_.max_blocks_, s, v_.scores_, cs, true);
-        qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.sel_, cs);
+        if (!qsaf_wide) {   // else on the selection's branch
+            qsa_block_scores_seg(seg_tab, v_.qidx_, v_.step_, n, v_.max_blocks_, s, v_.scores_, cs, true);
+            qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.sel_, cs);
+        }
         stamp(l, 11);
         // KV streaming: each streamed slot's selections resident in its own pool (device-side, in the graph)
         if (v_.batch_stream_) kv_stream_resolve_seg(seg_tab, v_.sel_, v_.step_, v_.cap_, s, cs);
@@ -271,7 +296,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         qsa_dec_attn_seg(v_.qcur_, seg_tab, st.kv_int8, v_.sel_, v_.step_, v_.cap_, s, v_.attn_scratch_, v_.attn_, n, cs,
                          v_.qfull_, v_.attn32_, v_.xq_);
     } else {
-    {
+    if (!qsaf_wide) {   // else on the selection's branch
         {
             PdlScope pb(pdl);   // after the query post kernel
             qsa_block_scores(st.idx_pooled, st.idx_dead, v_.qidx_, v_.step_, n,
