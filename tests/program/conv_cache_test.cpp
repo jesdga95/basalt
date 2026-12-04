@@ -33,7 +33,7 @@ void check(bool ok, const char* what) {
 }
 }  // namespace
 
-int main() {
+int run_conv_cache_test() {
     std::printf("conv_cache_test\n");
     {
         const std::vector<uint64_t> stamps = {1, 2, 3, 4, 5, 6, 7};   // chat A: root + six turns, one over

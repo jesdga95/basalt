@@ -31,6 +31,10 @@ Registering it is one word: the id in `BASALT_BUILTIN_MODELS` (`cmake/models.cma
 
 The router then needs one config entry. Nothing in the server names a model.
 
+Its entry in [models.json](../models/models.json) states what it supports, under the name its adapter's `model_name` returns:
+`type` (`moe` or `dense`), `maxContext` (the trained length), `input` (`text`, `image`, `video`, `audio`), `maxGpus` (the most
+cards any `gpu-mode` takes), `expertsInRam`, `pack` (a Hugging Face URL, or `null`) and `guide`.
+
 ## Fixtures, flags and loading
 
 - Benchmark token ids go in `data/bench/<arch>`. Quality is measured against a BF16 reference with the [quality suite](../precision/quality-suite.md) (`basalt-bench --quality REF.safetensors`; `--kld --kld-base FILE` runs the wikitext KLD gate).
@@ -56,8 +60,9 @@ The router then needs one config entry. Nothing in the server names a model.
   needs and what each card has; the shared driver cuts by the shares). The model receives `GpuCards` in its `LoadRequest` and writes
   each card's part of the start line; it never prices a mode or picks a cut. Check it with `--diag-gpu-check` and
   `tools/gpu_identity.py` against one card ([several GPUs](multi-gpu.md)).
-- `--parallel` slots in one pass through the weights: derive the session from `model::BatchSession`, write its hooks and run
-  the batch check, see [batched decoding](batching.md#adding-batching-to-a-model).
+- Slots in one pass through the weights: derive the session from `model::BatchSession`, write its hooks and run the batch
+  check, see [batched decoding](batching.md#adding-batching-to-a-model); then back the caches from a KV pool and return the
+  slots from `ModelAdapter::pool_slots`, see [continuous batching](continuous.md#porting-a-model).
 - A model with its own fast path derives from `serve::Runtime` and `serve::Request`; see `src/models/qwen4exp/`.
 - A dense model of GDN and gated attention layers (the Qwen3.5 family) needs only its pack read into `dense::Geometry` and
   `dense::Weights` (`include/basalt/dense/model.hpp`): the shared dense stack runs the layers, the drafters (MTP layer or DFlash

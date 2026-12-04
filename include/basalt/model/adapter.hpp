@@ -6,10 +6,12 @@
 #pragma once
 
 #include "basalt/core/checkpoint_regions.hpp"
+#include "basalt/core/window_parts.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/model/multi_gpu.hpp"
 #include "basalt/model/peer_hooks.hpp"
+#include "basalt/model/prefill_yield.hpp"
 #include "basalt/model/rope_flags.hpp"
 #include "basalt/model/route_flags.hpp"
 #include "basalt/program/gpu_select.hpp"
@@ -71,8 +73,9 @@ struct TokenizerSpec {
 };
 
 /// Outcome of a model operation.
-/// Refused: the request cannot run (no room for its positions) and the session holds what it held before it; the engine
-/// answers ERR and serves the next request. Error: the session cannot go on.
+/// Refused: the request cannot run (no room for its positions or its prompt's workspaces) and the session holds what it
+/// held before it; the engine serves on: a batch admission beside running slots waits for room (BWAIT), any other request
+/// ends with ERR. Error: the session cannot go on.
 enum class Status { Ok, NotImplemented, Error, Refused };
 
 struct Result {
@@ -88,7 +91,7 @@ struct LoadRequest {
     int diag_tier_vram = -1;          ///< diagnostic: fixed VRAM-tier experts per layer (-1 = sized from free memory)
     GpuCards gpus;                    ///< the cards, main first, their mode and shares (multi_gpu.hpp)
     int64_t max_context = 0;          ///< --max-context, or the default every model shares
-    int sessions = 1;                 ///< sessions the model will be asked for (--batch)
+    int sessions = 1;                 ///< sessions the model will be asked for (its slots)
     bool vision = false;              ///< --vision: requests may carry images (each slot keeps buffers for one)
     std::string expert_profile;       ///< the routing order of the experts (empty: the file's own order)
     int expert_cache = 0;             ///< VRAM expert slots over all layers (0 or -1: from the free memory)
@@ -99,6 +102,7 @@ struct LoadRequest {
     int peer_reserve_mib = 600;       ///< VRAM a second card leaves free
     bool prompt_skip = true;          ///< a prompt's far rows may stop at the layer a model says is the last they matter to
     int vram_reserve_mib = 0;         ///< VRAM the main card leaves free beyond what the model needs (0: none)
+    bool vram_reserve_given = false;  ///< --vram-reserve-mib passed on the command line (honour even below a model's default floor)
     int spec = 0;                     ///< rows a decode window may hold (0 or 1: one)
     bool draft = false;               ///< run the drafter the pack carries, if any
     int drafter_device = -1;          ///< diagnostic: the CUDA device it runs on (-1: the main card)
@@ -112,6 +116,7 @@ struct LoadRequest {
     int64_t kv_resident = 0;          ///< --kv-resident: K/V cells per attention layer kept in VRAM (0: all)
     bool kv_pool = true;              ///< --kv-pool: a model with a KV pool backs every session's cells from it (false: each its own, fixed)
     int diag_rows = 0;                ///< diagnostic: rows of one forward call of a prompt (0: the model's own chunk)
+    bool diag_mtp_drafter = false;    ///< diagnostic: a dense pack's MTP layer drafts even where it also has a block drafter
 };
 
 struct DecodeRequest {
@@ -129,6 +134,9 @@ struct DecodeRequest {
     /// Rows 1 .. n_tokens-1 are the drafts the session's own drafter left last (draft_end), in order. A sampled window may
     /// then keep each by the drafter's proposal (speculative sampling) instead of comparing it with its own draw.
     bool drawn_drafts = false;
+    /// Optional: if non-null and the session verified a draft tree, written with the accepted draft count (0..n_tokens-1),
+    /// and row_tokens[0..*tree_accepted] holds the accepted tokens followed by the bonus token.
+    int* tree_accepted = nullptr;
 };
 
 struct PrefillRequest {
@@ -143,6 +151,14 @@ struct PrefillRequest {
     std::function<bool()> stop;          ///< optional: true ends the read at a chunk's end; nothing can continue from there
     int total_tokens = 0;                ///< what the whole prompt still has to read, this part included: sizes the workspaces
     bool more = false;                   ///< another part follows: the workspaces stay until end_prompt()
+    PrefillYield* yield = nullptr;       ///< optional cooperative return, only when prefill_yieldable() is true
+    int chunk_rows = 0;                  ///< the original chunk partition of a cooperatively resumed part
+    bool beside = false;                 ///< other sessions' decode windows run while this reads (read_beside): the read may
+                                         ///< leave them part of the card
+    bool between = false;                ///< other sessions' decode windows run between this read's chunks (on the same thread)
+    bool others = false;                 ///< other sessions are decoding: their windows go on after this read
+    const int32_t* next_tokens = nullptr;///< optional: tokens of the next grid chunk right after tokens[0..n_tokens) for prefetch
+    int next_n = 0;                      ///< count of tokens at next_tokens (0: none)
 };
 
 /// The merged tokens of an encoded picture or video group: `nx` across, `ny` down (0: placed as a sequence).
@@ -156,16 +172,69 @@ public:
     virtual ~ModelSession() = default;
     virtual Result decode_window(const DecodeRequest& r) = 0;
     virtual Result prefill_chunk(const PrefillRequest& r) = 0;
-    /// A synchronized text chunk after which other sessions can decode; 0 keeps the whole read exclusive.
+    /// The canonical prompt chunk: a batch admission reads its prompt in chunks that end at multiples of it (absolute
+    /// positions) or at the read's end, each on a worker thread beside the other sessions' decode windows, so the model's
+    /// prefill_chunk makes its card current itself and shares no scratch with decode windows; 0: reads stay exclusive.
     virtual int prefill_window_rows() const { return 0; }
+    /// Chunk grid of a batch admission while no other slot is actively decoding (still bounded for BYIELD). Defaults to
+    /// prefill_window_rows(); streaming-MoE models can return a wider chunk here so solo reads on slots >= 1 do not
+    /// stream their RAM expert tier twice as often.
+    virtual int prefill_alone_rows() const { return prefill_window_rows(); }
+    /// The fewest rows of such a chunk that read beside the windows; a shorter chunk is read on the serving thread between
+    /// rounds (a model that reads it as decode windows on the windows' scratch).
+    virtual int prefill_beside_rows() const { return 1; }
+    /// A text read can return at a committed boundary, keeping the session's KV, running state and draft context.
+    virtual bool prefill_yieldable() const { return false; }
     /// The rows a decode_batch call holds in all; 0: this model's sessions do not batch their windows.
     virtual int batch_rows() const { return 0; }
+    /// The rows a round of `slots` running windows fills at most (up to batch_rows()): a model whose rows cost more than
+    /// drafts return when many slots run returns fewer (with one row a slot, no slot drafts).
+    virtual int round_rows(int slots) const {
+        (void) slots;
+        return batch_rows();
+    }
+    /// True: the engine shapes this model's rounds by what they measured (serve's batch_plan.hpp): it cuts a round's windows into
+    /// groups (GroupPolicy) and lets a round run one row a slot, without drafts (SpecPolicy), or one slot while the others wait
+    /// (SerialPolicy), where that gave more tokens a ms.
+    /// For a model whose cost a row is not smooth in a window's rows (a device-planned tail that holds a few rows). False keeps
+    /// main's rounds: one group up to batch_rows(), the cheapest a row where one wide window reads the weights once, and
+    /// drafts every round (a model whose windows' bits depend on its drafter having seen every window keeps false).
+    virtual bool measured_rounds() const { return false; }
     /// The windows reqs[0..n) of the distinct sessions[0..n) (sessions of one model, this one among them) as one batch, the
     /// model's weights read once: each session ends as after its own decode_window(reqs[i]). The windows' rows total at most
     /// batch_rows().
     virtual Result decode_batch(ModelSession* const* sessions, const DecodeRequest* reqs, int n) {
         for (int i = 0; i < n; ++i)
             if (Result r = sessions[i]->decode_window(reqs[i]); !r.ok()) return r;
+        return {};
+    }
+    /// True when this session's decode_batch can overlap two disjoint microbatches across a 2-card layer split:
+    /// decode_batch_stage0 runs on card 0 (main thread) while decode_batch_stage1 of an earlier microbatch runs
+    /// concurrently on card 1 (worker thread). Default false: standard serial decode_batch.
+    virtual bool split_pipeline_capable() const { return false; }
+    /// True when the drafter lives on card 1 (head card) rather than card 0,
+    /// so draft_batch runs while card 1 is idle before launching the next microbatch's stage 1.
+    virtual bool split_pipeline_draft_on_stage1() const { return false; }
+    /// Stage 0 of a 2-card split-pipelined batch (card 0: reserve, stage, layers [0, cut), hand-off out) over n >= 1
+    /// distinct sessions of this model (this one first).
+    virtual Result decode_batch_stage0(ModelSession* const* sessions, const DecodeRequest* reqs, int n) {
+        (void) sessions; (void) reqs; (void) n;
+        return {Status::NotImplemented, "split pipeline not supported"};
+    }
+    /// Stage 1 of a 2-card split-pipelined batch (card 1: hand-off in, layers [cut, L), head, take, draw, sync) for
+    /// the group that just finished decode_batch_stage0. May run on a dedicated worker thread concurrently with
+    /// decode_batch_stage0 or card-0 drafting of a disjoint microbatch.
+    virtual Result decode_batch_stage1(ModelSession* const* sessions, const DecodeRequest* reqs, int n) {
+        (void) sessions; (void) reqs; (void) n;
+        return {Status::NotImplemented, "split pipeline not supported"};
+    }
+    /// Marks whether another microbatch's card-1 stage 1 is concurrently in flight, so card-0 drafting skips
+    /// card-1 work that stage 1 owns.
+    virtual void set_split_pipeline_overlap(bool) {}
+    /// Before each batch round, with the `running` slots about to run (this one among them, the first): the model's upkeep
+    /// between rounds (an expert tier that follows what the slots route); a failure ends the round.
+    virtual Result round_begin(int running) {
+        (void) running;
         return {};
     }
     /// After the batch rounds' last decode_batch over sessions[0..n) (this one first; a lone decode_window, n = 1) and before
@@ -182,6 +251,8 @@ public:
     virtual void end_prompt() {}
     /// A logit bias (device copy, n_vocab floats) for the next draws; null clears it.
     virtual Result set_logit_bias(const float* bias) { (void) bias; return {Status::NotImplemented, "this model takes no logit bias"}; }
+    /// Whether a slot's request may carry a logit bias beside other slots' windows (each slot's own bias applies to its windows).
+    virtual bool slot_logit_bias() const { return false; }
     /// Draws the token of row `row` of the last decoded window again under `bias` (n_vocab floats): the grammar's mask.
     virtual Result resample_row(int row, const float* bias, int32_t& token) { (void) row; (void) bias; (void) token; return {Status::NotImplemented, "this model cannot draw again"}; }
     /// The rows a decode window may hold; 1 when the session drafts nothing.
@@ -189,8 +260,13 @@ public:
     /// The rows a teacher-forced verify window (ppl= / score=) may hold, including all rows copy_logits() can read;
     /// defaults to max_window().
     virtual int max_verify_window() const { return max_window(); }
-    /// True when the last decode_window ran uncaptured or instantiated a new CUDA graph.
+    /// True when the last decode_window ran uncaptured: its time is not what a window of its shape costs.
     virtual bool window_cold() const { return false; }
+    /// The running totals behind a window's time (core/window_parts.hpp); false when the model keeps none.
+    virtual bool window_parts(core::WindowParts& parts) const { (void) parts; return false; }
+    /// Host milliseconds the last decode_window spent capturing and instantiating CUDA graphs; its time less these is what
+    /// a window of its shape costs once captured.
+    virtual double window_capture_ms() const { return 0.0; }
     virtual int prompt_fold_window() const { return 1; }
     /// The most rows a decode window starting at `pos` may hold, so that it ends at a position where the session changes
     /// state between windows (0: no limit). Only drafted windows are shortened; a row gives the same bits in any window.
@@ -205,6 +281,10 @@ public:
     /// Starts `n` drafts (at most max_window() - 1) after `anchor`, the token at position `pos`. The rows of the last window
     /// before `pos` were accepted.
     virtual Result draft_begin(int32_t anchor, int64_t pos, int n) { (void) anchor; (void) pos; (void) n; return {Status::NotImplemented, "this model has no drafter"}; }
+    /// A hook the next draft_begin may run once its kernels are launched, before it waits for them (the engine's commit
+    /// bookkeeping and the tokens' output then run in the drafter's shadow); null clears it. The engine runs the hook
+    /// itself after draft_begin when the session did not.
+    virtual void set_draft_launch_hook(const std::function<void()>* hook) { (void) hook; }
     /// draft_begin for `count` sessions of this model (peers[i] after anchors[i] at pos[i], n[i] drafts), in one pass where
     /// the model can; each session's draft_end then reads its own.  The default starts each in turn.
     virtual Result draft_batch(ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n, int count) {
@@ -249,6 +329,9 @@ public:
     virtual Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) { (void) kv; (void) positions; return {Status::NotImplemented, "this model keeps no cells"}; }
     /// The tokens the session holds from now on, position by position (a restored conversation's).
     virtual Result set_history(const int32_t* tokens, int64_t n) { (void) tokens; (void) n; return {}; }
+    /// A PROBE verb of the model's own (`PROBE adapt ...`, or a `PROBE set` key the engine does not know: `line` is the whole
+    /// command), between requests. The model writes its own `PROBE end ...` reply line; a failure's message is the ERR.
+    virtual Result probe_command(const std::string& line) { (void) line; return {Status::NotImplemented, "PROBE: expected PROBE rates or PROBE set"}; }
     /// What `PROBE rates` measures this model's paths with (after prepare).
     virtual Result probe_env(program::ProbeEnv& env) { (void) env; return {Status::NotImplemented, "this model has no probe"}; }
     /// Conversations shorter than this are cheaper to read again than to keep on disk.
@@ -263,6 +346,8 @@ public:
     /// The experts each GPU holds now (CUDA ordinal, slots, their VRAM bytes); empty without routed experts.
     struct CardExperts { int device = 0; int64_t slots = 0; uint64_t bytes = 0; };
     virtual std::vector<CardExperts> experts_by_card() const { return {}; }
+    /// Share of routed experts currently off all GPUs (0 when every expert is on a card).
+    virtual double off_card_expert_share() const { return 0.0; }
     /// The VRAM the session's KV cache takes on its card now; -1 when the session does not say.
     virtual int64_t kv_bytes() const { return -1; }
     /// The server's expert map (core/expert_map.hpp): the sample's pairs of `total`, each one's home (core::ExpertHome) and its
@@ -281,6 +366,13 @@ public:
     virtual void kv_trim(int64_t positions) { (void) positions; }
     /// The pool's figures for the log, empty without a pool: its bytes, what is free and what this session backs.
     virtual std::string kv_pool_line() const { return {}; }
+    /// The device bytes the model's experts want beyond what the cards have free once this session's cells back
+    /// `positions` positions: experts (an expert tier's slots, expert copies) that gave their room to caches, or that the
+    /// grow would send back; 0 when none. While it is above 0, idle conversations leave VRAM before the session backs
+    /// them (kv_back): cached KV gives way to experts.
+    virtual uint64_t kv_room_wanted(int64_t positions) { (void) positions; return 0; }
+    /// Between windows, once caches gave room back: the experts take what is free.
+    virtual void kv_room_take() {}
     /// An elastic KV's ceiling (core/elastic_kv.hpp): the positions the session can back before the expert cache would go below
     /// the slots a prompt chunk needs; -1 without an elastic KV.
     virtual int64_t kv_ceiling() { return -1; }
@@ -351,6 +443,8 @@ struct TokenNames {
     std::string video_pad;
     /// The role word after `turn` that opens the model's own reply (empty: the turn token opens no reply).
     std::string reply_role;
+    /// The role word after `turn` that opens a system turn (empty: none known): leading system turns are one system prompt.
+    std::string system_role;
 };
 
 class FlagArgs;
@@ -399,9 +493,25 @@ public:
     }
     /// The widest window the gate scores on this model; 0 takes what the request asks.
     virtual int quality_window() const { return 1; }
-    /// The most parallel slots (--batch) the model batches: each slot's window takes at least one row of a batch window. A
-    /// start asking for more is refused.
+    /// The most slots the model batches: each slot's window takes at least one row of a batch window. A start asking for
+    /// more (--max-running) is refused; a model of one slot takes no slot flag.
     virtual int max_slots() const = 0;
+    /// The slots a served start with these flags makes from the model's KV pool (continuous.md): up to this many while the
+    /// pool holds one conversation of the whole context beside them, --max-running capping them (vLLM's max_num_seqs). 1: a
+    /// start whose sessions hold their own cells (--kv-pool off), which serves one request at a time unless --max-running
+    /// asks for more. 0: a model of one slot.
+    virtual int pool_slots(const program::CommonOptions& o) const {
+        (void) o;
+        return 0;
+    }
+    /// Whether a start with these flags may read a prompt on a worker thread beside other slots' windows (its sessions'
+    /// prefill_window_rows above 0 and prefill_beside_rows within it). Batched serving then loads every kernel at start
+    /// (a lazy load on that thread can wait on a window kernel that waits on the load); a model that reads between
+    /// windows or alone keeps lazy loading, so its start loads what one slot's start loads.
+    virtual bool reads_beside(const program::CommonOptions& o) const {
+        (void) o;
+        return true;
+    }
     /// What the model runs with several cards: the most cards each mode takes, 0 for a mode it does not run.
     virtual program::GpuModes gpu_modes() const = 0;
     virtual TokenNames token_names() const = 0;
@@ -416,6 +526,8 @@ public:
         bool sentencepiece = false;
     };
     virtual PreTokenizer pretokenizer() const = 0;
+    /// Every pre-tokenizer the model's packs may name (the pack's tokenizer.json says which); the first one is `pretokenizer()`.
+    virtual std::vector<PreTokenizer> pretokenizers() const { return {pretokenizer()}; }
     virtual program::grammar::ToolForm tool_form() const = 0;
     /// Pack-aware tool form (for models whose special tags carry a pack-specific suffix); defaults to tool_form().
     virtual program::grammar::ToolForm tool_form(const core::ModelFile& /*file*/) const { return tool_form(); }

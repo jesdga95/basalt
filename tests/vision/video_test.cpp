@@ -52,12 +52,29 @@ void rules() {
     const Fit fits[] = {
         {5, 96, 64, 96, 64}, {12, 320, 240, 320, 256}, {10, 640, 360, 640, 352}, {20, 720, 358, 704, 352},
         {768, 1920, 1080, 192, 96}, {4, 3840, 2160, 2720, 1536}, {4, 20, 20, 32, 32},
+        {1, 1920, 1080, 1920, 1088}, {1, 3840, 2160, 2720, 1536},
     };
     for (const Fit& f : fits) {
         const Size s = fit_video(f.n, f.w, f.h, o);
         check(s.w == f.ow && s.h == f.oh, std::to_string(f.n) + " frames of " + std::to_string(f.w) + "x" + std::to_string(f.h) +
                                               " fit " + std::to_string(f.ow) + "x" + std::to_string(f.oh) + " (got " +
                                               std::to_string(s.w) + "x" + std::to_string(s.h) + ")");
+    }
+    // an odd frame count is rounded up to whole two-frame groups before the budget check (sizes from transformers 5.26's
+    // Qwen3VLVideoProcessor smart_resize with factor 32, min volume 4096)
+    struct Budget { int n, w, h, max_tokens, ow, oh; };
+    const Budget budgets[] = {
+        {5, 1920, 1080, 1000, 768, 416}, {7, 1280, 720, 800, 576, 320}, {3, 640, 480, 300, 448, 320},
+        {5, 1920, 1080, 8192, 1920, 1088}, {9, 640, 360, 200, 256, 128},
+    };
+    for (const Budget& b : budgets) {
+        VideoOptions ob = o;
+        ob.max_tokens = b.max_tokens;
+        ob.group_tokens = 1 << 30;
+        const Size s = fit_video(b.n, b.w, b.h, ob);
+        check(s.w == b.ow && s.h == b.oh, std::to_string(b.n) + " frames of " + std::to_string(b.w) + "x" + std::to_string(b.h) +
+                                              " in " + std::to_string(b.max_tokens) + " tokens fit " + std::to_string(b.ow) + "x" +
+                                              std::to_string(b.oh) + " (got " + std::to_string(s.w) + "x" + std::to_string(s.h) + ")");
     }
     check(fit_video(4, 4000, 10, o).w == 0, "an aspect ratio past 200 is refused");
     // the patch row: channel, frame of the pair, row, column; a lone last frame pairs with itself

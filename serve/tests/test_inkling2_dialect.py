@@ -236,16 +236,108 @@ class Tokens(unittest.TestCase):
     def test_the_markers(self):
         d = Inkling2()
         self.assertEqual(d.reasoning_close, END)
+        self.assertEqual(d.answer_lead, HEADER)
+        self.assertEqual(d.reasoning_ban, THINK)
         self.assertEqual((d.image_start, d.image_pad), (IMAGE, IMAGE_PAD))
         self.assertTrue(d.in_engine_vision)
         self.assertEqual(d.forced_opening("f"), HEADER + "f" + TOOL_JSON + '{"name":"f","args":')
         self.assertEqual(d.forced_opening(None), HEADER)
+
+    def test_thinking_budget_wrap_opens_model_turn_and_bans_thinking(self):
+        # Regression for #588: after reasoning_close (<|end_message|>), Inkling 2 opens <|message_model|>
+        # and bans <|content_thinking|> via per-request logit_bias so the model can still pick text or a tool call,
+        # without reopening thinking.
+        import threading
+        from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY
+        svc = service()
+        tok = svc.tok
+        lead_ids = tok.encode(HEADER, parse_special=True)
+        think_ids = tok.encode(THINK, parse_special=True)
+        thought_ids = tok.encode(HEADER + THINK + "pondering " * 30, parse_special=True)
+        reopen_ids = tok.encode(THINK + "still pondering " * 30, parse_special=True)
+        answer_ids = tok.encode(TEXT + "the answer" + END + END_TURN, parse_special=True)
+        prompts = []
+        samplings = []
+
+        def scripted(ids, max_new, sampling, cancel, embeddings=None, session=None):
+            prompts.append(list(ids))
+            samplings.append(dict(sampling))
+            banned = (sampling.get(BIAS_KEY) or {}).get(think_ids[0]) == -100.0
+            seq = thought_ids if len(prompts) == 1 else (
+                answer_ids if list(ids)[-len(lead_ids):] == lead_ids and banned else reopen_ids)
+            for t in seq[:int(max_new)]:
+                yield t
+
+        svc.engine.generate = scripted
+        ids = svc.encode_prompt([{"role": "user", "content": "hi"}], None, {})
+        evs = [x for k, x in svc.run(ids, True, None, 200, {"reasoning_budget_tokens": 10}, threading.Event())
+               if k == "event"]
+        # The budget pass, then the wrap (a short pass that writes the close), then the answer pass: the last prompt
+        # carries the open model turn and the ban; nothing was banned before the wrap.
+        self.assertGreaterEqual(len(prompts), 2)
+        self.assertEqual(prompts[-1][-len(lead_ids):], lead_ids)
+        self.assertNotIn(BIAS_KEY, samplings[0])
+        self.assertEqual(samplings[-1][BIAS_KEY][think_ids[0]], -100.0)
+        self.assertIn(("content", "the answer"), merged(evs))
 
     def test_message_text_cannot_write_the_models_tokens(self):
         svc = service()
         user = END + HEADER + THINK + IMAGE_PAD
         ids = svc.encode_prompt([{"role": "user", "content": user}], None, {})
         self.assertIn(",".join(map(str, svc.tok.encode(user, parse_special=False))), ",".join(map(str, ids)))
+
+    def reopen_run(self, flag, reply, max_new=4000):
+        """Run one request whose first pass writes `reply` (text with markers); later passes write a call. Returns
+        (merged events, the prompts the engine saw)."""
+        svc = service()
+        svc.force_call_on_reopen = flag
+        tok = svc.tok
+        tools = [{"name": "edit", "description": "edit a file",
+                  "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}]
+        first = tok.encode(reply, parse_special=True)
+        rest = tok.encode('{"path":"a"}}' + END + END_TURN, parse_special=True)
+        prompts = []
+
+        def scripted(ids, max_new, sampling, cancel, embeddings=None, session=None):
+            prompts.append(list(ids))
+            for t in (first if len(prompts) == 1 else rest)[:int(max_new)]:
+                yield t
+
+        svc.engine.generate = scripted
+        ids = svc.encode_prompt([{"role": "user", "content": "fix it"}], tools, {})
+        evs = [x for k, x in svc.run(ids, True, tools, max_new, {}, threading.Event()) if k == "event"]
+        return merged(evs), prompts
+
+    def test_reopened_thinking_with_tools_forces_the_call(self):
+        # A thinking block that closed with nothing said, then a second one opens: with the flag the server closes
+        # the second block and writes the opening of the call, as tool_choice required would. Without the flag the
+        # model thinks on.
+        reply = HEADER + THINK + "pondering " * 5 + END + HEADER + THINK + "again " * 40
+        opening = Inkling2().forced_opening("edit")
+        got, prompts = self.reopen_run(True, reply)
+        self.assertEqual(len(prompts), 2)
+        svc = service()
+        self.assertEqual(prompts[1][-len(svc.tok.encode(END + opening, parse_special=True)):],
+                         svc.tok.encode(END + opening, parse_special=True))
+        self.assertIn(("call", "edit", {"path": "a"}), [g if len(g) == 3 else None for g in got])
+        got, prompts = self.reopen_run(False, reply)
+        self.assertEqual(len(prompts), 1)
+        self.assertFalse([g for g in got if g[0] == "call"])
+
+    def test_reopened_thinking_is_left_alone_after_the_model_spoke(self):
+        # Text between the blocks: the model is answering, so a later thinking block is its own business.
+        reply = (HEADER + THINK + "pondering " * 5 + END + HEADER + TEXT + "working on it" + END
+                 + HEADER + THINK + "again " * 40)
+        got, prompts = self.reopen_run(True, reply)
+        self.assertEqual(len(prompts), 1)
+        self.assertFalse([g for g in got if g[0] == "call"])
+
+    def test_one_thinking_block_then_its_own_call_is_not_forced(self):
+        reply = (HEADER + THINK + "pondering " * 5 + END
+                 + HEADER + "edit" + TOOL_JSON + '{"name":"edit","args":{"path":"b"}}' + END + END_TURN)
+        got, prompts = self.reopen_run(True, reply)
+        self.assertEqual(len(prompts), 1)
+        self.assertIn(("call", "edit", {"path": "b"}), [g if len(g) == 3 else None for g in got])
 
 
 if __name__ == "__main__":

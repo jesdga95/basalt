@@ -57,7 +57,8 @@ int split_plan(Context& context) {
                   basalt::core::NativeDense::plan_bytes_by_layer(o.native_shards, true, g.n_layers, nat_l, nat_sh, err);
         uint64_t widest = pool_sh + nat_sh;
         for (int64_t l = 2; ok && l < g.n_layers; ++l) widest += pool_l[(size_t) l] + nat_l[(size_t) l];
-        const int64_t rows = o.prefill_auto_fit ? std::min<int64_t>(o.prefill_chunk, kMaxAutoChunk) : o.prefill_chunk;
+        const int64_t chunk = o.prefill_auto_fit ? std::min<int64_t>(o.prefill_chunk, kMaxAutoChunk) : o.prefill_chunk;
+        const int64_t rows = basalt::prefill::split_hand_rows(chunk, o.prompt_split_finite_draft_rows());
         for (size_t j = 0; ok && j < pstages.size(); ++j) {
             ok = basalt::core::host_plan((size_t) widest) && basalt::core::host_plan(256u << 20);
             for (int b = 0; ok && b < 2; ++b) ok = basalt::core::host_plan((size_t) rows * (size_t) (g.hc * g.n_embd) * sizeof(float));
@@ -119,6 +120,7 @@ int prompt_split(Context& context) {
     auto& kMaxAutoChunk = *context.kMaxAutoChunk;
     auto& open_peer = context.open_peer;
     auto& pstages = *context.pstages;
+    auto& main_link_gbps = *context.main_link_gbps;
 
     // the split reads the experts its cards lack from the RAM copy: without one it is off
     if (split_want && !src.complement_ready()) {
@@ -138,8 +140,9 @@ int prompt_split(Context& context) {
     auto read_cap = [&]() -> int64_t {
         return o.prefill_auto_fit ? std::min<int64_t>(o.prefill_chunk, kMaxAutoChunk) : o.prefill_chunk;
     };
-    // the cells before a prompt's end the draft layer attends to (all of them without a window: no split then)
-    const int64_t draft_window = o.mtp.empty() ? 0 : o.mtp_window > 0 ? o.mtp_window + 64 : INT64_MAX / 4;
+    // the cells before a prompt's end the draft layer attends to (all of them without a finite window)
+    const int64_t finite_draft_rows = o.prompt_split_finite_draft_rows();
+    const int64_t draft_window = o.mtp.empty() ? 0 : finite_draft_rows > 0 ? finite_draft_rows : INT64_MAX / 4;
     constexpr int64_t kSplitRefCells = 131072;   // the longest prompt the start sizes the stages' regions for
     int64_t split_hand_rows = 0;   // the rows each hand-off buffer holds (0 before they exist: a chunk's)
     int64_t split_chunk_cap = 0;   // the longest chunk every stage can hold (0 before they are laid out: no limit)
@@ -175,7 +178,9 @@ int prompt_split(Context& context) {
         const int64_t draft_rows = draft_window > 0 ? std::max<int64_t>(0, c_last - std::max(a0, prompt_end - draft_window)) : 0;
         // the draft layer's rows before the kept chunk come back in the hand-off buffers: the last two chunks handed on
         // in place, earlier ones past `chunk` rows in either buffer (see read_split)
-        const int64_t kept_rows = basalt::prefill::split_draft_room(chunks, schunk, std::max(split_hand_rows, schunk));
+        const int64_t hand_rows = split_hand_rows > 0 ? split_hand_rows
+            : basalt::prefill::split_hand_rows(schunk, finite_draft_rows);
+        const int64_t kept_rows = basalt::prefill::split_draft_room(chunks, schunk, hand_rows);
         if (draft_rows > kept_rows) {
             if (draft_window >= INT64_MAX / 4)
                 std::snprintf(why, sizeof why, "the draft layer attends to every cell");
@@ -211,14 +216,41 @@ int prompt_split(Context& context) {
             basalt::core::log_prompt_split_off("basalt generate", "a " + std::to_string((long long) o.max_context) +
                                                                       "-token context is too short for it");
         } else {
-            const std::vector<int>& first = peers.peer_placement().stage_first;
+            std::vector<int> first = peers.peer_placement().stage_first;
             const size_t n = first.size();
-            split_cuts.assign(first.begin() + 1, first.end());
-            split_tuner = basalt::model::StageTuner((int) g.n_layers, split_cuts[0], o.gpus.given.empty() && n == 2);
+            if (o.gpus.given.empty() && main_link_gbps > 0.0) {
+                std::vector<double> links(n, 0.0);
+                links[0] = main_link_gbps;
+                for (size_t i = 1; i < n; ++i) links[i] = pstages[n - 1 - i]->link_gbps;
+                first = basalt::model::link_stage_cuts(
+                    first, basalt::model::shares_for(o.gpus, basalt::model::ShareUse::Stages).of,
+                    links, (int) g.n_layers, 2);
+                peers.peer_set_stages(first);
+            }
+            split_cuts.clear();
             for (size_t i = 1; i < n; ++i) {
+                const int lo_i = first[i];
+                const int hi_i = i + 1 < n ? first[i + 1] : (int) g.n_layers;
+                if (hi_i <= lo_i) continue;
                 PromptStage& st = *pstages[n - 1 - i];
-                st.lo = first[i];
-                st.hi = i + 1 < n ? first[i + 1] : g.n_layers;
+                st.lo = lo_i;
+                st.hi = hi_i;
+                split_cuts.push_back(lo_i);
+            }
+            std::vector<std::unique_ptr<PromptStage>> kept;
+            for (size_t j = 0; j < pstages.size(); ++j) {
+                const size_t card = n - 1 - j;
+                const int lo_i = first[card];
+                const int hi_i = card + 1 < n ? first[card + 1] : (int) g.n_layers;
+                if (hi_i > lo_i) kept.push_back(std::move(pstages[j]));
+            }
+            pstages = std::move(kept);
+            if (pstages.empty()) {
+                basalt::core::log_prompt_split_off("basalt generate", "peer link is too narrow for prompt layers");
+                ok = false;
+            } else {
+                split_tuner = basalt::model::StageTuner((int) g.n_layers, split_cuts[0],
+                                                        o.gpus.given.empty() && pstages.size() == 1);
             }
             uint64_t images = 0;
             for (size_t j = 0; ok && j < pstages.size(); ++j) {
@@ -236,20 +268,21 @@ int prompt_split(Context& context) {
                 images += st.image_bytes;
             }
             if (!ok) {
-                basalt::core::log_prompt_split_off("basalt generate", "its weights' sizes");
+                if (!pstages.empty()) basalt::core::log_prompt_split_off("basalt generate", "its weights' sizes");
                 err.clear();
             } else {
                 // its pinned RAM (the weights' images, the two hand-off buffers of each card that hands chunks on, the
                 // staging rings) takes the RAM held for it before the RAM copy and leaves the reserve free: without the
                 // room the split is off
+                const int64_t hand_rows = basalt::prefill::split_hand_rows(read_cap(), finite_draft_rows);
                 const uint64_t need = images + (uint64_t) pstages.size() * (256ull << 20) +
-                                      2ull * (uint64_t) pstages.size() * (uint64_t) read_cap() * (uint64_t) (g.hc * g.n_embd) *
+                                      2ull * (uint64_t) pstages.size() * (uint64_t) hand_rows * (uint64_t) (g.hc * g.n_embd) *
                                           sizeof(float);
                 const uint64_t keep = basalt::platform::ram_reserve();
-                const uint64_t avail = basalt::platform::available_memory() + basalt::core::host_plan_bytes();
+                const uint64_t avail = basalt::platform::pinnable_memory() + basalt::core::host_plan_bytes();
                 if (avail < need + keep) {
                     char why[160];
-                    std::snprintf(why, sizeof why, "RAM: %.1f GiB free, it takes %.1f GiB beside %.1f GiB kept",
+                    std::snprintf(why, sizeof why, "RAM: %.1f GiB pinnable, it takes %.1f GiB beside %.1f GiB kept",
                                   (double) avail / 1073741824.0, (double) need / 1073741824.0, (double) keep / 1073741824.0);
                     basalt::core::log_prompt_split_off("basalt generate", why);
                 } else {

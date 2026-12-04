@@ -560,7 +560,10 @@ void device(const TestFile& f) {
         for (int threads : {1, 2}) {
             constexpr uint64_t kItems = 24, kLen = (5u << 20) + 123;
             void* d = nullptr;
-            check(cudaMalloc(&d, kItems * kLen) == cudaSuccess, "cudaMalloc");
+            if (cudaMalloc(&d, kItems * kLen) != cudaSuccess) {
+                check(false, "slot reuse device buffer");
+                return;
+            }
             LoadPlan plan;
             const int file = plan.file(f.path);
             for (uint64_t i = 0; i < kItems; ++i) {
@@ -576,7 +579,11 @@ void device(const TestFile& f) {
             big.off = 4096;
             big.bytes = 33u << 20;
             void* bigd = nullptr;
-            check(cudaMalloc(&bigd, big.bytes) == cudaSuccess, "cudaMalloc");
+            if (cudaMalloc(&bigd, big.bytes) != cudaSuccess) {
+                check(false, "slot reuse long item buffer");
+                cudaFree(d);
+                return;
+            }
             big.dev = bigd;
             plan.add(big);
             Loader loader(threads);
@@ -599,10 +606,14 @@ void device(const TestFile& f) {
     {   // blobs whose sizes and offsets are not multiples of the block size, into slots of one arena, with staging
         // that sits beside an odd-sized pinned allocation
         void* odd = nullptr;
-        check(cudaHostAlloc(&odd, 1000, cudaHostAllocPortable) == cudaSuccess, "pinned allocation");
         constexpr uint64_t kBlob = 1382401, kSlot = (kBlob + 255) / 256 * 256, kCount = 6, kBase = (2u << 20) + 777;
         void* arena = nullptr;
-        check(cudaMalloc(&arena, kSlot * kCount) == cudaSuccess, "cudaMalloc");
+        if (cudaHostAlloc(&odd, 1000, cudaHostAllocPortable) != cudaSuccess ||
+            cudaMalloc(&arena, kSlot * kCount) != cudaSuccess) {
+            check(false, "unaligned blob buffers");
+            cudaFreeHost(odd);
+            return;
+        }
         LoadPlan plan;
         const int file = plan.file(f.path);
         const uint64_t order[kCount] = {3, 1, 4, 0, 5, 2};
@@ -631,7 +642,10 @@ void device(const TestFile& f) {
                         {f.bytes.size() - 100, 100}};
     for (const R& r : ranges) {
         void* d = nullptr;
-        check(cudaMalloc(&d, r.len) == cudaSuccess, "cudaMalloc");
+        if (cudaMalloc(&d, r.len) != cudaSuccess) {
+            check(false, "device range buffer");
+            return;
+        }
         LoadPlan plan;
         LoadItem it;
         it.file = plan.file(f.path);
@@ -653,7 +667,11 @@ void device(const TestFile& f) {
         for (size_t i = 0; i < src.size(); ++i) src[i] = (uint8_t) (i * 31);
         void* d = nullptr;
         void* w = nullptr;
-        check(cudaMalloc(&d, src.size()) == cudaSuccess && cudaMalloc(&w, 8 << 20) == cudaSuccess, "cudaMalloc");
+        if (cudaMalloc(&d, src.size()) != cudaSuccess || cudaMalloc(&w, 8 << 20) != cudaSuccess) {
+            check(false, "host source buffers");
+            cudaFree(d);
+            return;
+        }
         LoadPlan plan;
         LoadItem a;
         a.from = src.data();
@@ -691,8 +709,14 @@ void device(const TestFile& f) {
         void* d = nullptr;
         void* d2 = nullptr;
         uint8_t* h = nullptr;
-        check(cudaMalloc(&d, kLen) == cudaSuccess && cudaMalloc(&d2, kLen) == cudaSuccess &&
-                  cudaHostAlloc((void**) &h, kLen, cudaHostAllocPortable) == cudaSuccess, "allocations");
+        if (cudaMalloc(&d, kLen) != cudaSuccess || cudaMalloc(&d2, kLen) != cudaSuccess ||
+            cudaHostAlloc((void**) &h, kLen, cudaHostAllocPortable) != cudaSuccess) {
+            check(false, "device copies buffers");
+            cudaFree(d);
+            cudaFree(d2);
+            cudaFreeHost(h);
+            return;
+        }
         LoadPlan plan;
         LoadItem back;
         back.from = (const uint8_t*) d;
@@ -733,7 +757,12 @@ void cards_first(const TestFile& f) {
     constexpr uint64_t kLen = 16u << 20;   // one staging piece each: every placement is a line of the bar
     void* d = nullptr;
     uint8_t* h = (uint8_t*) basalt::platform::alloc_aligned(kLen, 4096);
-    check(cudaMalloc(&d, kLen) == cudaSuccess && h != nullptr, "cards first: buffers");
+    if (cudaMalloc(&d, kLen) != cudaSuccess || h == nullptr) {
+        check(false, "cards first: buffers");
+        cudaFree(d);
+        basalt::platform::free_aligned(h);
+        return;
+    }
     LoadPlan plan;
     const int file = plan.file(f.path);
     LoadItem ram;
@@ -788,6 +817,7 @@ void cards_first(const TestFile& f) {
 }  // namespace
 
 int main() {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);   // FAIL lines survive a crash with stdout on a pipe
     TestFile f((size_t) 40 << 20 | 777);
     host_ranges(f, 1);
     host_ranges(f, 8);

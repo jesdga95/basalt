@@ -23,7 +23,7 @@ for _p in (str(HERE.parent), str(HERE)):
 
 import model_sections as S  # noqa: E402
 from checkpoint import _expert_job, bounded_imap  # noqa: E402
-from model_file import ModelFile, ModelWriter  # noqa: E402
+from model_file import ModelFile  # noqa: E402
 
 NVFP4 = 40
 ROLES = ("gate_proj", "up_proj", "down_proj")
@@ -98,7 +98,6 @@ def build(a, Job, source_record) -> None:
     out = pathlib.Path(a.out)
     src = pathlib.Path(a.sections_from)
     ck_dir = pathlib.Path(a.checkpoint)
-    partial = pathlib.Path(str(out) + ".partial")
     if out.exists() and not a.force:
         raise SystemExit(f"convert: {out} exists (use --force to overwrite)")
     if not src.is_file():
@@ -144,7 +143,7 @@ def build(a, Job, source_record) -> None:
                 yield (chunk, len(chunk))
 
     workers = a.workers or min(os.cpu_count() or 4, 16)
-    w = ModelWriter(str(partial))
+    partial, w = S.stage_pack(out)
     job = Job(w)
     ok = False
     try:
@@ -183,8 +182,10 @@ def build(a, Job, source_record) -> None:
         ok = True
     finally:
         if not ok:
-            w.close()
-            partial.unlink(missing_ok=True)
+            try:
+                w.f.close()
+            finally:
+                partial.unlink(missing_ok=True)
 
-    partial.replace(out)
+    S.publish_pack(partial, out, a.force)
     print(f"done: {len(w.entries)} sections, {out.stat().st_size / (1 << 30):.3f} GiB -> {out}", flush=True)

@@ -1,0 +1,41 @@
+{
+  "submitter": "krabokiller",
+  "date": "2026-12-03",
+  "commit": "5d7ebe38f8",
+  "preset": "community-1",
+  "model": "Qwen3.8-Flash-Next",
+  "gpus": [
+    {
+      "name": "RTX 5060 Ti",
+      "vram_gib": 16,
+      "power_w": 180,
+      "pcie": "3.0 x8"
+    },
+    {
+      "name": "RTX 5060 Ti",
+      "vram_gib": 16,
+      "power_w": 180,
+      "pcie": "3.0 x8"
+    }
+  ],
+  "ram_gib": 171,
+  "cpu": "Intel Xeon CPU E5-2680 v4, 16 cores",
+  "ram_gbps": 57.2,
+  "os": "Linux",
+  "quant": "IQ3_S",
+  "kv": "int8",
+  "prefill_16k_tps": 1775.9,
+  "prefill_64k_tps": 2742.2,
+  "decode_tps": 164.2,
+  "decode_conv_tps": 109.9,
+  "decode_struct_tps": 204.3,
+  "decode_prose_tps": 96.3,
+  "accept_conv_pct": 69.0,
+  "accept_struct_pct": 94.0,
+  "accept_prose_pct": 61.4,
+  "draft_len_conv": 2.5,
+  "draft_len_struct": 6.7,
+  "draft_len_prose": 1.8,
+  "engine_args": "--gpu 0,1 --gpu-mode peer --max-context 66661 --kv int8",
+  "notes": "Same ESXi VM as the single-card row, a second 5060 Ti added as expert peer; pack self-converted from ISTA GSQ-RCO IQ3_S GGUFs with the v0.6.1 tools/convert; experts pinned, no SSD spill."
+}

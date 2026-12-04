@@ -105,7 +105,8 @@ __global__ void __launch_bounds__(128) prep_kernel(Prep p, int rows) {
 #pragma unroll
     for (int i = 0; i < D; ++i) x[i] = w ? x[i] * inv * w[lane * D + i] : x[i] * inv;
     if (kind == 0 || (kind == 1 && !sh.one)) rotate<D>(x, lane, hd, sh.rot, pos, p.rope);
-    const int64_t off = (cell * sh.n_kv + head) * hd + lane * D;
+    const int eb = p.kv_type == KvType::F8 ? 1 : 2;
+    const int64_t off = kv_elem(kind == 2 ? c.vcs : c.cs, cell, sh.n_kv, head, hd, eb) + lane * D;
     if (kind == 0) {
         float* o = p.q_out + ((size_t) r * sh.n_head + head) * hd + lane * D;
 #pragma unroll
@@ -159,7 +160,8 @@ __global__ void __launch_bounds__(HD / 4) derive_keys_kernel(SegKv kv, const flo
     bk::pdl_launch_dependents();
     constexpr int H = HD / 2;
     const int key = blockIdx.x, h = blockIdx.y, i = threadIdx.x * 2;
-    const size_t off = ((size_t) (key % kv.cap) * n_kv + h) * HD;
+    const size_t off = (size_t) kv_elem(kv.cs, key % kv.cap, n_kv, h, HD, f8 ? 1 : 2);   // the cache's cell
+    const size_t od = ((size_t) (key % kv.cap) * n_kv + h) * HD;                          // k16's and v16's, end to end
     const float2* lo = reinterpret_cast<const float2*>(rope.lo) + (size_t) (key & 255) * H;
     const float2* hi = reinterpret_cast<const float2*>(rope.hi) + (size_t) (key >> 8) * H;
     float x[2], y[2];
@@ -174,8 +176,8 @@ __global__ void __launch_bounds__(HD / 4) derive_keys_kernel(SegKv kv, const flo
         }
     }
     if (v16) {
-        *reinterpret_cast<__half2*>(v16 + off + i) = __floats2half2_rn(x[0], x[1]);
-        *reinterpret_cast<__half2*>(v16 + off + i + H) = __floats2half2_rn(y[0], y[1]);
+        *reinterpret_cast<__half2*>(v16 + od + i) = __floats2half2_rn(x[0], x[1]);
+        *reinterpret_cast<__half2*>(v16 + od + i + H) = __floats2half2_rn(y[0], y[1]);
     }
 #pragma unroll
     for (int c = 0; c < 2; ++c) {
@@ -190,8 +192,8 @@ __global__ void __launch_bounds__(HD / 4) derive_keys_kernel(SegKv kv, const flo
             y[c] = ky;
         }
     }
-    *reinterpret_cast<__half2*>(k16 + off + i) = __floats2half2_rn(x[0], x[1]);
-    *reinterpret_cast<__half2*>(k16 + off + i + H) = __floats2half2_rn(y[0], y[1]);
+    *reinterpret_cast<__half2*>(k16 + od + i) = __floats2half2_rn(x[0], x[1]);
+    *reinterpret_cast<__half2*>(k16 + od + i + H) = __floats2half2_rn(y[0], y[1]);
 }
 
 void check_shape(const LayerShape& sh) {

@@ -526,7 +526,7 @@ class StopStrings(unittest.TestCase):
     def post(self, api, stream, **extra):
         """-> (status, text, finish or stop_reason, stop_sequence, the streamed text pieces)"""
         path = "/v1/chat/completions" if api == "openai" else "/v1/messages"
-        body = {"model": "basalt", "max_tokens": 200, "stream": stream, "messages": [{"role": "user", "content": "hi"}],
+        body = {"model": "basalt", "max_tokens": 400, "stream": stream, "messages": [{"role": "user", "content": "hi"}],
                 **extra}
         req = urllib.request.Request(self.base + path, data=json.dumps(body).encode(), headers={
             "Content-Type": "application/json", "anthropic-version": "2023-06-01"})
@@ -1277,7 +1277,7 @@ class GpuChoice(unittest.TestCase):
         self.assertEqual(gpu_text(1), "1")
         self.assertEqual(gpu_text(None), "")
         for good in ((None,), ("",), ("0",), ("1,0", "peer"), ([0, 1], "split"), ("all", "tensor"), ("all",), (0,), ("0,1", "peer", "3,1"),
-                     ([0, 1], "split", [3, 1]), ("all", "peer", "1,1,1")):
+                     ([0, 1], "split", [3, 1]), ("all", "peer", "1,1,1"), ("0,1", "pool"), ("all", "pool")):
             check_gpu(*good)
         texts = {("auto",): 'gpu "auto": expected a card number like 0, a list like 0,1 (the first is the main card), or all; see docs/configuration/gpus.md',
                  ("a,b",): 'gpu "a,b": expected a card number like 0, a list like 0,1 (the first is the main card), or all; see docs/configuration/gpus.md',
@@ -1286,7 +1286,9 @@ class GpuChoice(unittest.TestCase):
                  ("0,",): 'gpu "0,": expected a card number like 0, a list like 0,1 (the first is the main card), or all; see docs/configuration/gpus.md',
                  ("0,1",): "gpu 0,1 names 2 cards: set gpu-mode to peer, split or tensor; see docs/configuration/gpus.md",
                  ("0,1,2", None, "1,1,1"): "gpu 0,1,2 names 3 cards: set gpu-mode to peer, split or tensor; see docs/configuration/gpus.md",
-                 ("0,1", "auto"): 'gpu-mode "auto": expected peer, split or tensor; see docs/configuration/gpus.md',
+                 ("0,1", "auto"): 'gpu-mode "auto": expected peer, split, tensor or pool; see docs/configuration/gpus.md',
+                 ("0", "pool"): 'gpu-mode pool: gpu names one card (gpu "0"); a mode needs two or more',
+                 ("0,1", "pool", "1,1"): "gpu-share is unavailable with gpu-mode pool: each GPU runs a full replica",
                  ("0", "peer"): 'gpu-mode peer: gpu names one card (gpu "0"); a mode needs two or more',
                  (None, "split"): 'gpu-mode split: gpu names one card (gpu "0"); a mode needs two or more',
                  ("0", None, "1"): 'gpu-share: gpu names one card (gpu "0"); shares need two or more',
@@ -3147,7 +3149,7 @@ class ThinkingBudget(unittest.TestCase):
 
     def openai(self, **extra):
         return self.post("/v1/chat/completions", {"model": "basalt", "messages": [{"role": "user", "content": "2+2?"}],
-                                                  "max_tokens": 400, **extra})
+                                                  "max_tokens": 600, **extra})
 
     def test_off_by_default(self):
         code, b = self.openai()
@@ -3286,7 +3288,7 @@ class ThinkingBudget(unittest.TestCase):
         code, b = self.openai(max_tokens=1024)
         self.assertEqual(code, 200, b)
         msg = b["choices"][0]["message"]
-        self.assertEqual(msg["reasoning_content"], self.engine.THOUGHT[:512] + REASONING_WRAP_UP.split("</think>")[0])
+        self.assertEqual(msg["reasoning_content"], self.engine.THOUGHT[:512 - self.svc.wrap_up_cost()] + REASONING_WRAP_UP.split("</think>")[0])
         self.assertEqual(msg["content"], ThinkingEngine.ANSWER)
         self.assertEqual(b["choices"][0]["finish_reason"], "stop")
 
@@ -3296,7 +3298,33 @@ class ThinkingBudget(unittest.TestCase):
         code, b = self.openai(max_tokens=1024, reasoning_budget_tokens=1000)
         self.assertEqual(code, 200, b)
         msg = b["choices"][0]["message"]
-        self.assertEqual(msg["reasoning_content"], self.engine.THOUGHT[:512] + REASONING_WRAP_UP.split("</think>")[0])
+        self.assertEqual(msg["reasoning_content"], self.engine.THOUGHT[:512 - self.svc.wrap_up_cost()] + REASONING_WRAP_UP.split("</think>")[0])
+        self.assertEqual(msg["content"], ThinkingEngine.ANSWER)
+
+    def test_the_answer_keeps_its_whole_reserve_after_the_wrap_up(self):
+        """#1289: the wrap-up written at the answer room's limit is the thinking's. An answer that needs the whole
+        reserve (512 of a 1024 cap, its end token included) is not cut by the wrap-up's tokens."""
+        from serve.service import REASONING_WRAP_UP
+        self.engine.THOUGHT = ThinkingEngine.THOUGHT * 8
+        self.engine.ANSWER = "4" * 511
+        code, b = self.openai(max_tokens=1024)
+        self.assertEqual(code, 200, b)
+        msg = b["choices"][0]["message"]
+        self.assertTrue(msg["reasoning_content"].endswith(REASONING_WRAP_UP.split("</think>")[0]))
+        self.assertEqual((msg["content"], b["choices"][0]["finish_reason"]), (self.engine.ANSWER, "stop"))
+        self.assertEqual(b["usage"]["completion_tokens"], 1024)
+
+    def test_a_cap_too_small_for_the_wrap_up_closes_the_thinking_plainly(self):
+        """A cap that cannot hold the wrap-up past the answer's reserve: the thinking keeps the rest of the cap and the
+        bare close ends it."""
+        from serve.service import REASONING_CLOSE
+        self.engine.THOUGHT = ThinkingEngine.THOUGHT * 4
+        cap = 2 * self.svc.wrap_up_cost()                   # the reserve is half: no room for the wrap-up past it
+        self.assertFalse(self.svc.wrap_up_fits(cap))
+        code, b = self.openai(max_tokens=cap)
+        self.assertEqual(code, 200, b)
+        msg = b["choices"][0]["message"]
+        self.assertEqual(msg["reasoning_content"], self.engine.THOUGHT[:cap // 2] + REASONING_CLOSE.split("</think>")[0])
         self.assertEqual(msg["content"], ThinkingEngine.ANSWER)
 
     def test_answer_room_zero_reserves_nothing(self):
@@ -3314,7 +3342,7 @@ class ThinkingBudget(unittest.TestCase):
                 code, b = self.openai(max_tokens=cap)
                 self.assertEqual(code, 200, b)
                 msg = b["choices"][0]["message"]
-                self.assertEqual(msg["reasoning_content"], self.engine.THOUGHT[:cap // 2] + REASONING_WRAP_UP.split("</think>")[0])
+                self.assertEqual(msg["reasoning_content"], self.engine.THOUGHT[:cap // 2 - self.svc.wrap_up_cost()] + REASONING_WRAP_UP.split("</think>")[0])
                 self.assertEqual(msg["content"], ThinkingEngine.ANSWER)
 
     def test_answer_room_fixed_reserve_lets_the_model_think_more(self):
@@ -3339,7 +3367,7 @@ class ThinkingBudget(unittest.TestCase):
         from serve.service import REASONING_WRAP_UP
         self.engine.THOUGHT = ThinkingEngine.THOUGHT * 4
         for default, fields, expected in ((0, {"reasoning_budget_tokens": 100}, 100),
-                                          (100, {}, 100), (1000, {}, 512),
+                                          (100, {}, 100), (1000, {}, 512 - self.svc.wrap_up_cost()),
                                           (1000, {"reasoning_budget_tokens": 100}, 100)):
             with self.subTest(default=default, fields=fields):
                 self.svc.reasoning_budget_tokens = default
@@ -3373,14 +3401,14 @@ class ThinkingBudget(unittest.TestCase):
         code, b = self.openai(max_tokens=8192)
         self.assertEqual(code, 200, b)
         self.assertEqual(b["choices"][0]["message"]["reasoning_content"],
-                         self.engine.THOUGHT[:512] + REASONING_WRAP_UP.split("</think>")[0])
+                         self.engine.THOUGHT[:512 - self.svc.wrap_up_cost()] + REASONING_WRAP_UP.split("</think>")[0])
         self.assertEqual(b["choices"][0]["message"]["content"], ThinkingEngine.ANSWER)
         self.assertLessEqual(b["usage"]["completion_tokens"], 1024)
         effective_cap = 400
         code, b = self.openai(max_tokens=8192)
         self.assertEqual(code, 200, b)
         self.assertEqual(b["choices"][0]["message"]["reasoning_content"],
-                         self.engine.THOUGHT[:200] + REASONING_WRAP_UP.split("</think>")[0])
+                         self.engine.THOUGHT[:200 - self.svc.wrap_up_cost()] + REASONING_WRAP_UP.split("</think>")[0])
         self.assertEqual(b["choices"][0]["message"]["content"], ThinkingEngine.ANSWER)
 
     def _pt_engine(self):
@@ -3459,10 +3487,10 @@ class ThinkingBudget(unittest.TestCase):
         code, b = self.openai(max_tokens=8192)
         self.assertEqual(code, 200, b)
         self.assertEqual(b["choices"][0]["message"]["reasoning_content"],
-                         self.engine.THOUGHT[:6144] + REASONING_WRAP_UP.split("</think>")[0])
+                         self.engine.THOUGHT[:6144 - self.svc.wrap_up_cost()] + REASONING_WRAP_UP.split("</think>")[0])
         self.assertEqual(b["choices"][0]["message"]["content"], ThinkingEngine.ANSWER)
         extra = self.tok.encode(REASONING_WRAP_UP, parse_special=True)
-        self.assertEqual(b["usage"]["completion_tokens"], 6144 + len(extra) + len(ThinkingEngine.ANSWER) + 1)
+        self.assertEqual(b["usage"]["completion_tokens"], 6144 - self.svc.wrap_up_cost() + len(extra) + len(ThinkingEngine.ANSWER) + 1)
 
     def test_answer_room_on_both_apis_streaming_and_nonstreaming(self):
         self.engine.THOUGHT = ThinkingEngine.THOUGHT * 4
@@ -3996,6 +4024,34 @@ class UrlHostFormatting(unittest.TestCase):
         self.assertEqual(url_host("fe80::1"), "[fe80::1]")
         self.assertEqual(url_host("127.0.0.1"), "127.0.0.1")
         self.assertEqual(url_host("localhost"), "localhost")
+
+
+class DebugGapWords(unittest.TestCase):
+    """--debug adds --gap-warnings to the engine words, once, and only when the engine knows the flag."""
+
+    def test_the_flag_reaches_the_engine_words_once(self):
+        from serve.server import debug_gap_words
+
+        self.assertEqual(debug_gap_words(True, ["--gap-warnings", "--grammar"], []), ["--gap-warnings"])
+        self.assertEqual(debug_gap_words(False, ["--gap-warnings"], []), [])
+        self.assertEqual(debug_gap_words(True, ["--gap-warnings"], ["--gap-warnings", "10"]), [])
+        self.assertEqual(debug_gap_words(True, ["--gap-warnings"], ["--gap-warnings=10"]), [])
+        self.assertEqual(debug_gap_words(True, ["--grammar"], []), [])        # the engine does not know the flag
+        self.assertEqual(debug_gap_words(True, None, []), [])                 # an engine we could not ask
+
+
+class DebugTraceWords(unittest.TestCase):
+    """--debug adds --trace-ring to the engine words, once, and only when the engine knows the flag."""
+
+    def test_the_flag_reaches_the_engine_words_once(self):
+        from serve.server import debug_trace_words
+
+        self.assertEqual(debug_trace_words(True, ["--trace-ring", "--grammar"], []), ["--trace-ring"])
+        self.assertEqual(debug_trace_words(False, ["--trace-ring"], []), [])
+        self.assertEqual(debug_trace_words(True, ["--trace-ring"], ["--trace-ring", "5"]), [])
+        self.assertEqual(debug_trace_words(True, ["--trace-ring"], ["--trace-ring=5"]), [])
+        self.assertEqual(debug_trace_words(True, ["--grammar"], []), [])      # the engine does not know the flag
+        self.assertEqual(debug_trace_words(True, None, []), [])               # an engine we could not ask
 
 
 if __name__ == "__main__":

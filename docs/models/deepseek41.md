@@ -39,9 +39,10 @@ is slow (2.8 tok/s with 172.8 GiB of experts on the SSD, 121 GiB of RAM, 400 W +
   the homes and the copies are planned exactly as with `--vision off`. The tier then leaves `--ram-reserve-mib` free beside the driver's tracking of its
   pinned pages (`RAM floor X GiB of N GiB free`). N places short puts N experts of every layer in the file, with a warning naming
   the RAM to free.
-- **Engram table:** read by row from the pack by default (`--ple-io direct`), so it takes no RAM of its own; `--ple-io ram` maps
-  the table at start (reserving its RAM before the expert tier is sized) and locks it in RAM once the experts load (or touches it
-  into the OS page cache when locking is refused).
+- **Engram table:** read by row from the pack by default (`--ple-io direct`), so it takes no RAM of its own; `--ple-io ram`
+  reserves its RAM before the expert tier is sized, then stages the table sequentially into 2 MiB-aligned anonymous memory
+  (hugetlb / transparent huge pages via `MADV_HUGEPAGE`, reading unbuffered where supported) and locks it in RAM once the
+  experts load, falling back to a read-only file mapping if anonymous allocation fails.
 - **Slots follow routing:** an expert that keeps missing takes the slot used longest ago, on either card.
 - **Experts in the file:** with experts left in the file, the RAM tier is also a cache of it. A decode step that routes to a file
   expert reads it whole into the place of the layer's pinned expert used longest ago, around the OS file cache, while the CPU
@@ -65,13 +66,20 @@ is slow (2.8 tok/s with 172.8 GiB of experts on the SSD, 121 GiB of RAM, 400 W +
 ## Cards
 
 `gpu` names the cards and `gpu-mode` what they do ([GPUs](../configuration/gpus.md)); `"gpu": "0,1", "gpu-mode": "peer"`, or `"gpu":
-"all"`. The model runs `peer` only, on up to five cards (the main card and four peers); `split` and `tensor` are refused with the
+"all"`. The model runs `peer` on up to five cards (the main card and four peers) and `split` on two; `tensor` is refused with the
 modes it runs.
 
 - **Peer:** each card after the main one holds the second-card experts of one contiguous block of layers, the blocks sized to each
   card's free memory (or by `gpu-share`) so that every layer keeps the same number of peer slots. A peer that would hold nothing is
-  refused. The peer computes its experts in every decode window and its share of each prompt chunk. An sm_89 peer is refused: its
-  kernels are built for sm_120 only.
+  refused. The peer computes its experts in every decode window and its share of each prompt chunk. An sm_89 peer is taken in a
+  `-DPEER_ADA=ON` build ([older peer card](../configuration/gpus.md#an-older-peer-card)). Best for strongly asymmetric pairs (such as a large main card with a smaller/slower peer) or
+  three to five cards.
+- **Split:** a two-card layer split: the first card runs embeddings, vision, and layers `0..cut-1`, the second runs layers `cut..39`
+  with the output head and sampling; each card runs its own expert tier over one shared CPU expert pool, and the DSpark drafter is
+  placed dynamically on whichever card balances memory better (streaming target features asynchronously across the cut). The cut is
+  chosen automatically from live free VRAM on cache-owning layer boundaries. Best for two symmetric smaller cards (such as two 16 GB
+  cards), where splitting dense weights and KV caches raises per-layer VRAM residency on both cards; on strongly asymmetric pairs,
+  `peer` stays faster because the slower card paces its layers.
 - **Quality:** against one card a peer differs at CPU-against-GPU expert rounding (KLD 0.01 on the reference's own picks, BF16 KLD gate
   0.2805 against 0.2794); the same text with the tier frozen.
 
@@ -124,21 +132,20 @@ Measured on the UD-IQ1_M pack, 400 W + 180 W, 121 GiB of RAM, `--pool-workers 8`
 ## Parallel slots
 
 Slots share one decode stream through the shared batch driver ([batching](../architecture/batching.md)), as on every model: a round
-runs the busy slots' windows as one batch of up to 8 rows. Each slot drafts as a single stream does, from the drafter's window
-rows of its own conversation. The slots share one drafter, so `--parallel` adds no drafter memory. A request alone in its slot
-gives the same greedy tokens as with `--parallel 1` (tiers pinned), and a batch's rows give bitwise their solo windows' picks and
-logits (`--diag-batch-check`, frozen tier).
+runs the busy slots' windows as one batch of up to 64 rows, each slot's window at most 8. The attention's projections (window latent,
+query path, grouped output) run once over every row, each slot's ring, compressor, indexer and sparse attention on its own
+conversation; the routed experts of the batch are one lookup, each distinct expert computed once over the rows that routed to it.
+The lossy routing flags route a batch's rows as they route a solo window. Each slot drafts as a single stream does, from the
+drafter's window rows of its own conversation, and the engine keeps drafts only in the rounds where they measured more tokens a
+millisecond (`measured_rounds`): a wide window's cost is its missed experts' bytes, so drafts rarely pay once many slots run. The
+slots share one drafter.
 
-With experts in RAM a batch's rows reach a wider union of experts than one slot's window, and the 8-row cap trims each slot's
-drafts (about 2 rows a slot at four slots, against 6-row windows alone), so on two cards batching is slower than running each
-slot's window in turn. Aggregate tok/s, two cards (400 W + 180 W), drafted, tiers unfrozen, 256 tokens a slot, ABBA:
-
-| Slots | In turn (A1 / A2) | Batched (B1 / B2) | Change |
-| --- | --- | --- | --- |
-| 1 | 89.3 / 87.0 | 87.0 / 92.8 | none: one slot runs its solo window, the same code |
-| 2 | 85.0 / 82.7 | 85.4 / 80.4 | -1.1% |
-| 4 | 71.5 / 70.0 | 63.8 / 62.1 | -11.0% |
-| 8 | 76.9 / 77.2 | 54.6 / 51.1 | -31.4% |
+Up to 64 slots run at once with no setting, on one card or two alike (`--max-running` caps them). A slot costs nothing idle: its
+rings, compressor state, logits and drafter rows are one region of the card's KV pool, mapped with its first position, and its
+compressed caches come from the same pool as the conversation grows; the expert tier is sized beside one conversation of the whole
+context, as with one slot. A slot's prompt reads in 4,096-token chunks of the canonical grid with the other slots' windows between
+them ([continuous batching](../architecture/continuous.md#experts-in-ram)). With experts in RAM a batch's rows reach other experts
+than one slot's window, so a request's tokens are not the same alone and batched.
 
 ## Lossy flags
 

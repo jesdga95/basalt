@@ -9,12 +9,15 @@
 //   2. the new and old outputs agree to a relative 1e-4 of the output scale (int8 and fp16 KV: 2e-3);
 //   3. a query's output is bitwise the same when it is computed in a different batch at a different position (nine
 //      sub-batches: off the tile grid, a batch of one, the chunk's tail);
+//   4. int8 and fp16 KV: the gated entry (`qsa_prompt_attn_gated`) is bitwise the new kernel followed by the prompt
+//      path's `gate_attn`;
 // then times both over a prompt chunk (the old one in batches of 32, as src/models/qwen4exp/prefill/qsa.cpp calls it).
 // Usage: qsa_prompt_attn_parity [context=32768] [queries=2048] [reps=5]
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
+#include "basalt/models/qwen4exp/prefill/kernels.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -243,8 +246,30 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
         same &= eq;
         cudaFree(d_sub);
     }
+    // 4. the gate fused into the epilogue
+    bool gate_same = true;
+    if (fmt <= 1) {
+        std::vector<float> qf((size_t) (nq * NH * 2 * HD));
+        for (auto& x : qf) x = 3.0f * nd(rng);
+        const float* d_qf = up(qf);
+        uint16_t *d_a = nullptr, *d_b = nullptr;
+        ck(cudaMalloc(&d_a, nq * NH * HD * 2), "malloc");
+        ck(cudaMalloc(&d_b, nq * NH * HD * 2), "malloc");
+        if (!k::qsa_prompt_attn_gated(d_q, pl, d_ids, d_steps, cap, s, d_qf, d_a, nq, nullptr)) {
+            std::fprintf(stderr, "qsa_prompt_attn_gated refused the pools\n");
+            std::exit(2);
+        }
+        basalt::prefill::gate_attn(d_new, d_qf, d_b, nq, nullptr);
+        std::vector<uint16_t> ga((size_t) (nq * NH * HD)), gb(ga.size());
+        ck(cudaMemcpy(ga.data(), d_a, ga.size() * 2, cudaMemcpyDeviceToHost), "down");
+        ck(cudaMemcpy(gb.data(), d_b, gb.size() * 2, cudaMemcpyDeviceToHost), "down");
+        const bool eq = ga == gb;
+        if (!eq) std::printf("  the gated entry differs from attention + gate_attn\n");
+        gate_same = eq;
+        cudaFree((void*) d_qf); cudaFree(d_a); cudaFree(d_b);
+    }
     const bool ok1 = fmt <= 1 ? err_new <= 1.5e-3 * ref_scale : err_new <= std::max(4.0 * err_old, 1e-6 * ref_scale);
-    const bool ok2 = (fmt <= 1 ? diff <= 2e-3 * scale : diff <= 1e-4 * scale) && same;
+    const bool ok2 = (fmt <= 1 ? diff <= 2e-3 * scale : diff <= 1e-4 * scale) && same && gate_same;
     std::printf("%s %s ctx %lld, %lld queries: vs FP64 old %.3g new %.3g (output scale %.3g); new vs old %.3g (%.2g of "
                 "scale); batch-independent %s; %.3f -> %.3f ms per chunk (%.2fx)\n",
                 ok1 && ok2 ? "PASS" : "FAIL", fmt == 2 ? "q4_0" : fmt == 1 ? "int8" : "fp16", (long long) ctx, (long long) nq, err_old,

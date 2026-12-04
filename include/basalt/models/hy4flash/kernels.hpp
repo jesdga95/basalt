@@ -138,7 +138,7 @@ void idx_select_rows(const float* scores, int stride, const int32_t* meta, int r
 void f32_gemm_rows(const float* x, const float* w, int rows, int cols, float scale, int n_tok, float* y, void* stream);
 /// out[i] = a[i] + b[i].
 void add_vectors(const float* a, const float* b, float* out, int n, void* stream);
-/// A sliding-window layer's row spans for R <= 32 rows from the first position `*pos0` (device memory), as the host writes
+/// A sliding-window layer's row spans for R <= arows rows from the first position `*pos0` (device memory), as the host writes
 /// them: meta[t] = max(0, pos + 1 - window), meta[arows + t] = pos + 1 - first, meta[2 arows + t] = 0, meta[3 arows + t] = pos.
 void swa_meta(const int32_t* pos0, int R, int window, int arows, int32_t* meta, void* stream);
 /// A sublayer's end in one launch: f = a + b (the MoE's routed and shared outputs; b null: f = a, the attention's output), its
@@ -149,11 +149,13 @@ void add_norm_hc_post(const float* a, const float* b, const float* w, float eps,
 
 // ---- MoE ----------------------------------------------------------------------------------------------------------
 
-/// Most words put_words carries: a decode window's expert plan and its row pointers (the kernel's parameters stay under 4 KB).
+/// Words one put_words launch carries: a session's decode window's expert plan and its row pointers (the kernel's parameters
+/// stay under 4 KB); a longer put (a batch window's plan) takes launches of kPutWordsWide words.
 constexpr int kPutWords = 960;
-/// dst[0..n_words) = src[0..n_words) for `src` in host memory, n_words <= kPutWords: the words travel in the kernel's
-/// parameters, so a plan reaches the device in stream order without a copy-engine job (which would queue behind the tier's
-/// copies) and the host may reuse `src` at once.
+constexpr int kPutWordsWide = 6144;
+/// dst[0..n_words) = src[0..n_words) for `src` in host memory: the words travel in the kernel's parameters, so a plan reaches
+/// the device in stream order without a copy-engine job (which would queue behind the tier's copies) and the host may reuse
+/// `src` at once.
 void put_words(const void* src, void* dst, int n_words, void* stream);
 
 /// out[t][i] = sum_k w[t * K + k] * rows[t * K + k][i] for k < K, in that order (rows: device array of T * K row pointers, each

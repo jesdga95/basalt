@@ -31,6 +31,11 @@ void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx
                       bool skip_identity = false);   ///< nothing written when every query's selection is the identity
                                                      ///< (n_kv <= width: the top-k reads no score)
 
+/// qsa_block_scores for a 256-wide indexer head (Qwen4-MoE): the same scores, a lane holding eight dimensions; qsa_block_scores
+/// and qsa_block_scores_seg call it for that geometry.
+void qsa_block_scores_wide(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
+                           int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks);
+
 /// The same scores on tensor cores (3xTF32, FP32-level accuracy but another summation order: not bitwise; the tail
 /// block n_bid is the warp kernel's arithmetic). For the prompt path; false (nothing launched) on another geometry.
 bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,

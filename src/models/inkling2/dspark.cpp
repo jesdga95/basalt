@@ -1540,6 +1540,8 @@ bool dspark_parse_flag(const std::string& a, model::FlagArgs& args, program::Com
         o.suffix_draft = std::atoi(args.next("--suffix-draft"));
     } else if (a == "--draft-log") {
         core::diagnostics().draft_log = args.next("--draft-log");
+    } else if (a == "--draft-vocab") {
+        dflash2_vocab_file() = args.next("--draft-vocab");
     } else {
         return false;
     }

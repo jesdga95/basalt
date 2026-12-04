@@ -301,6 +301,45 @@ void test_router() {
     }
 }
 
+void bench_hc_plain() {
+    const int E = 3072, TMAX = 16384;
+    cudaStream_t st;
+    cudaStreamCreate(&st);
+    cudaEvent_t e0, e1;
+    cudaEventCreate(&e0);
+    cudaEventCreate(&e1);
+    auto time_us = [&](int iters, auto&& fn) {
+        fn();
+        cudaStreamSynchronize(st);
+        cudaEventRecord(e0, st);
+        for (int i = 0; i < iters; ++i) fn();
+        cudaEventRecord(e1, st);
+        cudaEventSynchronize(e1);
+        float ms = 0.f;
+        cudaEventElapsedTime(&ms, e0, e1);
+        return (double) ms * 1e3 / iters;
+    };
+    // hc_mixes_plain (8 mixes, 4 * 3072 = 12288 floats/tok)
+    {
+        bk::HcPlainArgs a;
+        const int n_mix = 8, stride = bk::hc_plain_coef_stride(n_mix);
+        float *dx = devf((size_t) TMAX * 4 * E), *dfn = devf((size_t) n_mix * 4 * E), *ds = devf(2), *db = devf(n_mix);
+        float *ws = devf(bk::hc_plain_workspace_floats(TMAX, n_mix)), *coef = devf((size_t) TMAX * stride);
+        cudaMemset(dx, 0, (size_t) TMAX * 4 * E * 4);
+        cudaMemset(dfn, 0, (size_t) n_mix * 4 * E * 4);
+        for (int T : {1, 2, 6, 128, 2048, 16384}) {
+            const int iters = T >= 2048 ? 10 : 50;
+            const double us = time_us(iters, [&] { bk::hc_mixes_plain(dx, dfn, ds, db, T, n_mix, a, ws, coef, st); });
+            const double bytes = ((double) T * 4 * E + (double) n_mix * 4 * E) * 4.0;
+            std::printf("bench: hc_mixes_plain T=%-5d: %8.1f us (%.1f GB/s)\n", T, us, bytes / (us * 1e3));
+        }
+        cudaFree(dx); cudaFree(dfn); cudaFree(ds); cudaFree(db); cudaFree(ws); cudaFree(coef);
+    }
+    cudaEventDestroy(e0);
+    cudaEventDestroy(e1);
+    cudaStreamDestroy(st);
+}
+
 // The kernel's own arithmetic on the CPU: the q8_1 rounding of each 32 values, exact integer block sums, the blocks added in
 // order with fmaf. Equal bits are expected.
 std::vector<float> gemv_emulated(const Q8& w, const std::vector<float>& x, int xs, int tok, int heads, int rows, int k, int T) {
@@ -1497,6 +1536,8 @@ void test_mmq_expert(int type, const char* label) {
 // An NVFP4 expert (blob [gate | up | down] and its FP32 tail {s_gate, s_up, s_down, 0}) through the prompt path's chain - MMQ
 // gate/up, the clamped SwiGLU with the blob's scales, MMQ down - against the decode path's grouped kernel on the same rows. The
 // MMQ products leave the tail out, so a prompt path that forgets it is off by the scales.
+bool peer_only = false;   // an older peer card: only the expert-tier kernels it runs
+
 void test_prompt_vs_decode_nvfp4() {
     namespace mmq = basalt::prefill::mmq;
     constexpr int kNvfp4 = 40;
@@ -1543,8 +1584,11 @@ void test_prompt_vs_decode_nvfp4() {
     cudaMalloc(&scr, bk::native_expert_scratch_bytes(R, F));
     float* dec = devf((size_t) R * L);
     const size_t row_q8 = bk::native_q8_1_bytes(L, 1);
-    for (int c0 = 0; c0 < R; c0 += 8)   // the decode quantizer takes up to 8 rows a launch
-        bk::native_quantize_q8_1(dx + (size_t) c0 * L, (uint8_t*) x8 + row_q8 * c0, L, std::min(8, R - c0), st);
+    if (peer_only)   // the peer's own quantizer, as PeerExperts runs it before the grouped kernel
+        bk::quantize_q8_1_rows_copy(dx, R, L, x8, nullptr, nullptr, 0, st);
+    else
+        for (int c0 = 0; c0 < R; c0 += 8)   // the decode quantizer takes up to 8 rows a launch
+            bk::native_quantize_q8_1(dx + (size_t) c0 * L, (uint8_t*) x8 + row_q8 * c0, L, std::min(8, R - c0), st);
     bk::native_expert_grouped_clamped(lay, limit, dgp, db, dng, dt, dt, NE, R, x8, scr, dec, st);
     // the prompt path's chain
     void *xq1 = nullptr, *xq2 = nullptr;
@@ -1584,6 +1628,71 @@ void test_prompt_vs_decode_nvfp4() {
     const bool caught = max_abs / std::max(max_ref, 1e-30) > 3e-2;
     std::printf("%-30s max rel %.3e without the tails  %s\n", label, max_abs / std::max(max_ref, 1e-30), caught ? "ok (caught)" : "FAIL (not caught)");
     failures += !caught;
+    // Zero-copy w_ptrs + single-pass xlat quantize + gather_q8 + fused swiglu_clamped_quantize vs baseline chain.
+    void* xq_all = nullptr;
+    cudaMalloc(&xq_all, mmq::q8_bytes(R, L));
+    std::vector<const void*> h_gu_ptrs(NE), h_dn_ptrs(NE);
+    for (int e = 0; e < NE; ++e) {
+        h_gu_ptrs[(size_t) e] = dw + (size_t) e * stride;
+        h_dn_ptrs[(size_t) e] = dw + (size_t) e * stride + lay.down_off;
+    }
+    const void** d_gu_ptrs = dev(h_gu_ptrs);
+    const void** d_dn_ptrs = dev(h_dn_ptrs);
+    mmq::quantize(dx, nullptr, xq_all, kNvfp4, L, L, R, st);
+    mmq::gather_q8(xq_all, R, dt, xq1, R, L, st);
+    mmq::Product p_zc = p;
+    p_zc.w = nullptr;
+    p_zc.w_ptrs = d_gu_ptrs;
+    ctx.run(p_zc, st);
+    mmq::ClampedTails ct;
+    ct.ptrs = (const uint8_t* const*) d_gu_ptrs;
+    ct.tail_off = lay.bytes - 16;
+    ct.bounds = db;
+    ct.n = NE;
+    mmq::swiglu_clamped_quantize(gu, nullptr, xq2, kNvfp4, R, F, limit, st, &ct, /*exact_exp=*/true);
+    mmq::Product d_zc = p;
+    d_zc.w = nullptr;
+    d_zc.w_ptrs = d_dn_ptrs;
+    d_zc.w_rows = L;
+    d_zc.w_cols = F;
+    d_zc.xq = xq2;
+    d_zc.dst = out;
+    d_zc.ld_dst = L;
+    ctx.run(d_zc, st);
+    cudaStreamSynchronize(st);
+    const std::vector<float> got_zc = host(out, (size_t) R * L);
+    const bool zc_bitwise = std::memcmp(got_zc.data(), got.data(), got.size() * sizeof(float)) == 0;
+    const std::vector<double> got_ref(got.begin(), got.end());
+    report("prompt zero-copy+fused vs ref", got_zc, ref, 3e-2);
+    std::printf("%-30s %s\n", "prompt zero-copy vs baseline", zc_bitwise ? "bitwise identical  ok" : "DIFFERS  FAIL");
+    failures += !zc_bitwise;
+    // Unclamped separate gate/up exact_exp fused SwiGLU-MMQ quantize vs 2-step swiglu_scaled + mmq::quantize (Q8_0/DS4).
+    {
+        const int kQ8_0 = 8;
+        const std::vector<float> gs = randn((size_t) R * F, 3.f), us = randn((size_t) R * F, 3.f);
+        float *dg = dev(gs), *du = dev(us), *dh = nullptr;
+        void *xq_ref = nullptr, *xq_f = nullptr;
+        const size_t qb = mmq::q8_bytes(R, F), qused = qb - mmq::q8_bytes(0, F);
+        cudaMalloc(&dh, (size_t) R * F * sizeof(float));
+        cudaMalloc(&xq_ref, qb);
+        cudaMalloc(&xq_f, qb);
+        bk::swiglu_scaled(dg, du, nullptr, nullptr, dh, R, F, F, st);
+        mmq::quantize(dh, nullptr, xq_ref, kQ8_0, F, F, R, st);
+        mmq::swiglu_clamped_quantize(dg, du, xq_f, kQ8_0, R, F, 0.0f, st, nullptr, /*exact_exp=*/true);
+        cudaStreamSynchronize(st);
+        const std::vector<uint8_t> hr = host((const uint8_t*) xq_ref, qused), hf = host((const uint8_t*) xq_f, qused);
+        const bool sep_bitwise = std::memcmp(hr.data(), hf.data(), qused) == 0;
+        std::printf("%-30s %s\n", "prompt shared fused vs 2-step", sep_bitwise ? "bitwise identical  ok" : "DIFFERS  FAIL");
+        failures += !sep_bitwise;
+        cudaFree(dg);
+        cudaFree(du);
+        cudaFree(dh);
+        cudaFree(xq_ref);
+        cudaFree(xq_f);
+    }
+    cudaFree(xq_all);
+    cudaFree(d_gu_ptrs);
+    cudaFree(d_dn_ptrs);
 }
 
 }  // namespace
@@ -1591,6 +1700,17 @@ void test_prompt_vs_decode_nvfp4() {
 int main() {
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) return 77;
+    cudaDeviceProp prop{};
+    if (cudaGetDeviceProperties(&prop, 0) == cudaSuccess && prop.major < 12) {
+        // an older peer card (a -DPEER_ADA=ON build) runs only the expert tier: its MMQ products and the prompt chain
+        std::printf("compute capability %d.%d: the expert-tier kernels only\n", prop.major, prop.minor);
+        peer_only = true;
+        test_mmq_expert(12, "mmq experts Q4_K");
+        test_mmq_expert(14, "mmq experts Q6_K");
+        test_prompt_vs_decode_nvfp4();
+        std::printf(failures ? "FAILED\n" : "all ok\n");
+        return failures ? 1 : 0;
+    }
     test_hc();
     test_add_norm_rows();
     test_gemv();
@@ -1609,6 +1729,7 @@ int main() {
     test_mmq_expert(14, "mmq experts Q6_K");
     test_prompt_vs_decode_nvfp4();
     test_read_ahead();
+    bench_hc_plain();
     bench_mla();
     std::printf(failures ? "FAILED\n" : "all ok\n");
     return failures ? 1 : 0;

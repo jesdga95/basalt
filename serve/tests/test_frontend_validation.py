@@ -126,6 +126,36 @@ class MalformedInputValidation(unittest.TestCase):
                 self.assertEqual(omsgs[1]["tool_calls"][0]["function"]["arguments"], expected)
                 TEMPLATE.render(omsgs, enable_thinking=False)
 
+    def test_unparsable_tool_call_in_history_renders_as_written(self):
+        # a call the model cut off mid-string: the client answered it with an error, and the next request carries it
+        cut = '{"path": "dungeon.html", "content": "<html>unterminated'
+        history = [
+            {"role": "user", "content": "write it"},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "write", "arguments": cut}}]},
+            {"role": "tool", "tool_call_id": "c1", "content": "arguments are not valid JSON"},
+        ]
+        msgs, _, _ = openai_to_messages({"messages": history})
+        self.assertEqual(msgs[1]["tool_calls"][0]["function"]["arguments"], {"arguments": cut})
+        self.assertIn(cut, TEMPLATE.render(msgs, enable_thinking=False))
+
+        tok = ByteTokenizer()
+        svc = Service(MockEngine(tok, "ok", max_context=4096), tok, TEMPLATE)
+        httpd = serve(svc, port=0)
+        try:
+            c = http.client.HTTPConnection("127.0.0.1", httpd.server_address[1], timeout=10)
+            try:
+                c.request("POST", "/v1/chat/completions", body=json.dumps({"model": "basalt", "messages": history}).encode(),
+                          headers={"Content-Type": "application/json"})
+                r = c.getresponse()
+                raw = r.read().decode()
+                self.assertEqual(r.status, 200, raw)
+            finally:
+                c.close()
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
     def test_http_routes_return_400_for_malformed_requests(self):
         tok = ByteTokenizer()
         svc = Service(MockEngine(tok, "ok", max_context=4096), tok, TEMPLATE)
