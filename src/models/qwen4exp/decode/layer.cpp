@@ -948,7 +948,7 @@ void qsa_prompt_state_clear(const QsaState& st, const ModelGeometry& g, void* st
 }
 
 bool qsa_state_copy_cells(QsaState& dst, const QsaState& src, const ModelGeometry& g, int64_t cell0, int64_t cell1,
-                          const DeviceCopy& copy, std::string& err) {
+                          const DeviceCopy& copy, std::string& err, const DeviceCopy2D& copy_2d) {
     const QsaShapes s = qsa_shapes(g);
     if (dst.kv_mode == 2 || src.kv_mode == 2 || (dst.kv_mode == 1 && !dst.host.present()) ||
         (src.kv_mode == 1 && !src.host.present()) || dst.kv_int8 != src.kv_int8 || dst.kv_q4 != src.kv_q4 ||
@@ -967,8 +967,11 @@ bool qsa_state_copy_cells(QsaState& dst, const QsaState& src, const ModelGeometr
     const uint64_t q4 = pr * basalt::kernels::kv_q4_bytes_per_head((int) s.head_dim);
     const uint64_t k80 = pr * basalt::kernels::kv_k8v5_key_bytes_per_head((int) s.head_dim);
     const uint64_t q51 = pr * basalt::kernels::kv_k8v5_value_bytes_per_head((int) s.head_dim);
-    // a streamed state's cells are its host copy, which has the identity layout of a whole pool
+    // a streamed state's cells are its host copy, which has the identity layout of a whole pool; a non-streamed
+    // elastic grouped state (QsaKvGroup, page_mul > 1) stores logical page p at offset p * page_mul * page_bytes
     const bool dh = dst.kv_mode == 1, sh = src.kv_mode == 1;
+    const uint64_t dst_mul = (!dh && dst.page_mul > 1 && dst.kv_group != nullptr) ? (uint64_t) dst.page_mul : 1;
+    const uint64_t src_mul = (!sh && src.page_mul > 1 && src.kv_group != nullptr) ? (uint64_t) src.page_mul : 1;
     struct Arr { void* d; const void* s; uint64_t page; };
     std::vector<Arr> arrs;
     if (src.kv_hybrid) arrs = {{dst.k_q, src.k_q, code}, {dst.k_scale, src.k_scale, scale}, {dst.v_q4, src.v_q4, q4}};
@@ -986,9 +989,20 @@ bool qsa_state_copy_cells(QsaState& dst, const QsaState& src, const ModelGeometr
                 {dh ? dst.host.v_pool : dst.v_pool, sh ? src.host.v_pool : src.v_pool, code * 2}};
     const int64_t p0 = cell0 / s.page_size, p1 = (cell1 + s.page_size - 1) / s.page_size;
     bool ok = true;
-    for (const Arr& a : arrs)
-        ok = ok && copy((uint8_t*) a.d + (size_t) p0 * a.page, (const uint8_t*) a.s + (size_t) p0 * a.page,
-                        (uint64_t) (p1 - p0) * a.page);
+    for (const Arr& a : arrs) {
+        const size_t dst_pitch = (size_t) (a.page * dst_mul);
+        const size_t src_pitch = (size_t) (a.page * src_mul);
+        uint8_t* dp = (uint8_t*) a.d + (size_t) p0 * dst_pitch;
+        const uint8_t* sp = (const uint8_t*) a.s + (size_t) p0 * src_pitch;
+        if (dst_mul == 1 && src_mul == 1) {
+            ok = ok && copy(dp, sp, (uint64_t) (p1 - p0) * a.page);
+        } else if (copy_2d) {
+            ok = ok && copy_2d(dp, dst_pitch, sp, src_pitch, (size_t) a.page, (size_t) (p1 - p0));
+        } else {
+            for (int64_t p = 0; ok && p < p1 - p0; ++p)
+                ok = copy(dp + (size_t) p * dst_pitch, sp + (size_t) p * src_pitch, a.page);
+        }
+    }
     // the pooled keys of the blocks the cells reach and the spare row after them, the tail, the spare, the block position
     const uint64_t row = (uint64_t) s.idx_dim * 4;
     const int64_t r0 = cell0 / s.idx_block;
