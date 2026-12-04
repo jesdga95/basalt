@@ -65,6 +65,9 @@ public:
             slot_sampling.resize((size_t) o.batch);
         }
         conversations.emplace((size_t) o.conversation_cache_mib << 20, (size_t) o.conversation_cache_slots);
+        // Parked conversations are the one host region here nothing else pins, so left alone the OS compresses them
+        // and every restore is paid for in major faults.
+        conversations->enable_default_lock();
         if (o.conversation_cache_disk_mib > 0) {
             const auto t0 = Clock::now();
             std::string text = "basalt conversation state " + model_.desc().arch + " vision_in_engine " + (o.vision_in_engine ? "1" : "0");
@@ -706,8 +709,10 @@ public:
         ids.clear();
         imgs.clear();
         cks.clear();
-        char where[64];
-        if (to_ram) std::snprintf(where, sizeof where, "to RAM (%.0f MiB)", (double) bytes / 1048576.0);
+        char where[96];
+        // The tier's locked total after this park: what the OS cannot take back while the conversation stays parked.
+        if (to_ram) std::snprintf(where, sizeof where, "to RAM (%.0f MiB, %llu MiB of the tier page-locked)",
+                                  (double) bytes / 1048576.0, (unsigned long long) (conversations->locked_bytes() >> 20));
         else std::snprintf(where, sizeof where, "%s", on_disk ? "kept on disk only" : keep ? "dropped (RAM below its floor)" : "dropped (below the token minimum)");
         basalt::log::info("basalt serve", "KV pool: %s's idle conversation of %lld tokens left VRAM %s in %.0f ms; %s", who.c_str(),
                           (long long) tokens, where, std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),

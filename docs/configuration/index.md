@@ -170,7 +170,7 @@ Unless `relaxed-drafting` is on, output is exactly plain decoding's.
 | `prompt-cache-root` | engine | tokens | 2048 (`0` = never) | Checkpoint the end of the system prompt when it is at least this long. |
 | `turn-token` | engine | token id | 248045 | The token that opens a chat turn; checkpoints go at the last one. |
 | `tail-role-token` | engine | token id | -1 (off) | A short trailing turn that opens with this token keeps the checkpoint in front of it. |
-| `conversation-cache-mib` | engine | MiB | 0 (off) | RAM budget for parked conversations. |
+| `conversation-cache-mib` | engine | MiB | 0 (off) | RAM budget for parked conversations, held page-locked while they stay parked. |
 | `conversation-cache-slots` | engine | integer | 4 | Most parked conversations. |
 | `conversation-cache-min-free-mib` | engine | MiB | 2560 | Physical RAM kept free when parking. |
 | `conversation-cache-min-tokens` | engine | tokens | 0 | Park only conversations of at least this many tokens. |
