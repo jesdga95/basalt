@@ -1226,7 +1226,7 @@ class Service:
     def render_text(self, messages, tools, kwargs) -> tuple[str, list]:
         """The rendered prompt and the character spans in it where special-token text stays plain text: think tags
         and control-token text inside messages are text; only the template's own are special."""
-        marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals)
+        marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals, self.dialect.strict_literals)
         prompt = self.render_prompt(marked, marked_tools, kwargs)
         if not changed:
             return prompt, []

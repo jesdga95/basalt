@@ -100,7 +100,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         pending = false;
     }
     auto gr_read_group = [&](int half, bool apply, float* inj_prev, float* inj_out) {
-        FusedGrArgs fa[kFusedGrMaxT];
+        std::vector<FusedGrArgs> fa((size_t) std::max(T, 1));   // a window may be wider than one read's tile
         for (int t = 0; t < T; ++t) {
             FusedGrArgs& a = fa[t];
             a.R = Rt(t); a.R_out = Rt(t); a.apply = apply;
@@ -110,11 +110,12 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             a.eps = EPS; a.lo = v_.lo_ + t * g.hc_lr; a.rs = v_.rs_ + t * HC;
             a.inject_out = inj_out + t * HC; a.mixed = v_.mixed_ + t * N;
         }
-        fused_gr_read_multi(fa, n, v_.xn_, cs, v_.prof_on_ ? v_.prof_ : nullptr,
+        fused_gr_read_multi(fa.data(), n, v_.xn_, cs, v_.prof_on_ ? v_.prof_ : nullptr,
                             (int) (l * kProfPer + (half == 0 ? 27 : 30)));
     };
     auto hc_args = [&](int half, bool apply, float* inj_prev, float* inj_out) {
         HcFusedArgs h;
+        h.n_embd = (int) N;
         h.T = n; h.R = Rt(0); h.R_out = Rt(0); h.apply = apply;
         h.bo_prev = v_.bo_; h.inj_prev = inj_prev;
         h.w_norm = (const float*) wn[half]->data; h.w_down = (const uint16_t*) wd[half]->data;
@@ -135,8 +136,8 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     // the recurrence and the output projection, bitwise the kernels it replaces
     bool mid_ok = false;
     MidChainArgs ma;
-    if (dec_hc && read_q8 && router_hc && !is_qsa_layer(g, l) && !v_.prof_on_ && !v_.batch_rec_ && !gs_split &&
-        n <= v_.mid_max_t_ && N == 2560 && dec_gdnf_mode() != 0 && (dense_tc_mask() & 4)) {
+    if (dec_hc && read_q8 && !is_qsa_layer(g, l) && !v_.prof_on_ && !v_.batch_rec_ && !gs_split &&
+        n <= v_.mid_max_t_ && dec_gdnf_mode() != 0 && (dense_tc_mask() & 4)) {
         const WeightRef *wqkv = v.get("attn_qkv.weight"), *wg = v.get("attn_gate.weight"),
                         *wout = v.get("ssm_out.weight"), *wa = v.get("ssm_alpha.weight"),
                         *wb = v.get("ssm_beta.weight"), *wc = v.get("ssm_conv1d.weight"),
@@ -158,6 +159,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             ra.gamma = (const float*) wnm->data; ra.h = v_.h_L_ + (size_t) gi * MT * C;
             ra.gate = v_.gate_L_ + (size_t) gi * MT * HV; ra.beta = v_.beta_L_ + (size_t) gi * MT * HV; ra.yq = v_.xq_;
             ra.C = (int) C; ra.n_embd = (int) N; ra.h_k = (int) HK; ra.h_v = (int) HV; ra.eps = EPS;
+            ra.gate_act = g.gdn_gate_silu ? GdnGate::Silu : GdnGate::Sigmoid;
             ma.bo = v_.bo_;
             mid_ok = mid_chain_supported(ma);
         }
@@ -172,7 +174,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             if (read_q8) h.xq = v_.xq_;
             // the GDN qkv+z pair kernel follows (dense_tc_pair_mask & 16): its blocks start on the SMs the read leaves
             h.next_early = mid_ok || (read_q8 && (kernels::dense_tc_pair_mask() & 16) &&
-                           !is_qsa_layer(g, l) && N == 2560 && n <= kVerifySegMaxT &&
+                           !is_qsa_layer(g, l) && dec_gdn_rec_supported((int) N) && n <= kVerifySegMaxT &&
                            dec_gdnf_mode() != 0);
             // a QSA layer's query projection follows (qsaf_wide path): its blocks start with the read
             if (read_q8 && is_qsa_layer(g, l) && N == 2560 && n <= kVerifySegMaxT) {
@@ -188,6 +190,12 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         }
     }
     stamp(l, 1);
+    // the block drafter's taps of layer l - 1: layer l's block input (the hc read's mixed rows), what the drafter was
+    // trained on
+    for (size_t k = 0; k < v_.df_layers_.size() && v_.df_taps_ != nullptr; ++k)
+        if (v_.df_layers_[k] + 1 == l)
+            cudaMemcpy2DAsync(v_.df_taps_ + k * N, (size_t) v_.df_ld_ * sizeof(float), v_.mixed_, (size_t) N * sizeof(float),
+                              (size_t) N * sizeof(float), (size_t) n, cudaMemcpyDeviceToDevice, cs);
     if (gs_ring) {
         if (!read_q8) native_quantize_q8_1(v_.mixed_, v_.xq_, (int) N, n, cs);
         const int64_t r = l - v_.lb_;

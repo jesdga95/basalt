@@ -9,6 +9,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "basalt/models/qwen4exp/vision_geometry.hpp"
 #include "qfn_session.hpp"
 
 #include <cstring>
@@ -245,7 +246,7 @@ Result QfnSession::encode_image(const uint8_t* data, size_t bytes, std::vector<f
     basalt::vision::Image img;
     std::string err;
     if (!basalt::vision::decode_image(data, bytes, img, err)) return {Status::Error, err};
-    const basalt::vision::Geometry geo;
+    const basalt::vision::Geometry geo = vision_geometry();
     const basalt::vision::Size sz = basalt::vision::fit_size(img.w, img.h, geo);
     std::vector<float> planar, patches;
     basalt::vision::normalize_planar(basalt::vision::to_canvas(img, sz), planar);

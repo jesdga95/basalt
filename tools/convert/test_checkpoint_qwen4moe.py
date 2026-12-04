@@ -26,8 +26,9 @@ PREFIX = "model.language_model."
 
 def build(d: Path, variant: str = "base", seed: int = 0, drop=(), experts: str = "nvfp4"):
     """Writes the variant's checkpoint (config, tokenizer, one shard) and returns (spec, values of the BF16 tensors).
-    `experts`: "nvfp4" (random codes), "bf16" (per-expert BF16 matrices) or "fused" (transformers' fused BF16 tensors);
-    the BF16 experts' values are in the returned dict."""
+    `experts`: "nvfp4" (random codes), "bf16" (per-expert BF16 matrices), "fused" (transformers' fused BF16 tensors) or
+    "fp8" / "fp8bf16" (Qwen's block FP8: E4M3 codes and 128 x 128 `weight_scale_inv` in F32 / BF16); the BF16 experts'
+    values are in the returned dict, the FP8 ones' decoded values under their weight names."""
     cfg = FIXTURE[variant]["config"]
     spec = Q.Spec.from_text_config(cfg)
     rng = np.random.default_rng(seed)
@@ -36,7 +37,18 @@ def build(d: Path, variant: str = "base", seed: int = 0, drop=(), experts: str =
     for name, shape in spec.tensors().items():
         if name in drop:
             continue
-        if ".mlp.experts." in name and experts != "nvfp4":
+        if ".mlp.experts." in name and experts.startswith("fp8"):
+            rows, cols = shape
+            codes = rng.integers(0, 0x7F, shape, np.uint8) | rng.integers(0, 2, shape, np.uint8) * np.uint8(0x80)
+            sshape = (-(-rows // 128), -(-cols // 128))
+            sc = bf16_round(rng.uniform(0.001, 0.02, sshape).astype(np.float32)) if experts == "fp8bf16" \
+                else rng.uniform(0.001, 0.02, sshape).astype(np.float32)
+            vals[name] = C.E4M3[codes] * np.repeat(np.repeat(sc, 128, 0), 128, 1)[:rows, :cols]
+            p = name[:-len("weight")]
+            tens[name] = ("F8_E4M3", shape, codes.tobytes())
+            tens[p + "weight_scale_inv"] = ("BF16", sshape, bf16(sc).tobytes()) if experts == "fp8bf16" \
+                else ("F32", sshape, sc.tobytes())
+        elif ".mlp.experts." in name and experts != "nvfp4":
             x = (rng.integers(-64, 64, size=shape) / 512).astype(np.float32)
             vals[name] = x
             if experts == "bf16":
@@ -69,6 +81,10 @@ def build(d: Path, variant: str = "base", seed: int = 0, drop=(), experts: str =
     cfg = dict(cfg)
     (d / "config.json").write_text(json.dumps({"text_config": cfg, "image_token_id": 7, "model_type": "qwen4_moe"}))
     return spec, vals
+
+
+def bf16_round(x):
+    return S._bf16_to_f32(C._round_bf16(x))
 
 
 def tokenizer_files(d: Path, vocab: int):
@@ -220,6 +236,7 @@ class Bf16ExpertsTest(unittest.TestCase):
         spec, vals, ex, per = self.blobs("bf16")
         _, _, _, fused = self.blobs("fused")
         self.assertEqual(len(per), ex.total)
+        self.assertEqual(ex.source_form, "bf16")
         self.assertEqual(per, fused)
         p = PREFIX + "layers.0.mlp.experts.1."
         w = vals[p + "up_proj.weight"]
@@ -245,6 +262,34 @@ class Bf16ExpertsTest(unittest.TestCase):
         self.assertEqual(C.e4m3_encode(x).tolist(), [0, 0, 56, 58, 126])
         every = C.E4M3[:0x7F].astype(np.float64)
         self.assertEqual(C.e4m3_encode(every).tolist(), list(range(0x7F)))
+
+    def test_block_fp8_experts_are_dequantized_then_quantized(self):
+        for kind in ("fp8", "fp8bf16"):
+            spec, vals, ex, got = self.blobs(kind)
+            self.assertEqual(len(got), ex.total)
+            self.assertEqual(ex.source_form, "fp8")
+            for l, e, role in ((0, 0, "gate_proj"), (spec.layers - 1, spec.experts - 1, "down_proj")):
+                w = vals[PREFIX + f"layers.{l}.mlp.experts.{e}.{role}.weight"]
+                codes, sc, s2 = C.nvfp4_quantize(w)
+                want = C.nvfp4_rows(codes, sc).tobytes()
+                r = ex.ROLES.index(role)
+                base = (l * spec.experts + e) * ex.blob
+                off = base + sum(len(want) for _ in range(r)) if r < 2 else base + 2 * spec.moe_ff * S.nvfp4_row_bytes(spec.hidden)
+                self.assertEqual(got[off:off + len(want)], want, (kind, l, e, role))
+                tail = np.frombuffer(got[base + ex.blob - S.NVFP4_TAIL:base + ex.blob], "<f4")
+                self.assertEqual(tail[r], s2)
+
+    def test_block_fp8_dequant_follows_the_definition(self):
+        rng = np.random.default_rng(3)
+        rows, cols = 200, 300      # blocks are not aligned to the matrix
+        codes = rng.integers(0, 0x7F, (rows, cols), np.uint8)
+        sc = rng.uniform(0.5, 2, (2, 3)).astype(np.float32)
+        want = np.empty((rows, cols), np.float32)
+        for i in range(rows):
+            for j in range(cols):
+                want[i, j] = C.E4M3[codes[i, j]] * sc[i // 128, j // 128]
+        rr = np.array([0, 127, 128, 199])
+        self.assertTrue(np.array_equal(C.fp8_block_dequant(codes[rr], sc, rr, cols), want[rr]))
 
     def test_mixed_experts_are_refused(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -383,6 +428,44 @@ class DensePackTest(unittest.TestCase):
             build(d, "dense", drop=(PREFIX + "layers.2.mlp.up_proj.weight",))
             with self.assertRaisesRegex(S.ConvertError, "ffn_up"):
                 C.CheckpointDense(C.Checkpoint(d))
+
+
+class Fp8PleTableRecordTest(unittest.TestCase):
+    """The conversion record names what the pack actually holds: the rows' format, the scale's dtype, and how each
+    row format is reached. A pack built with `--ple-q iq4_nl` used to record Q8_0 rows read from a BF16 scale, and
+    `meta.conversions` is what a pack reader trusts to tell one table from another."""
+
+    def table(self, scale_dtype: str, quant: str):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        d = Path(tmp.name)
+        dim, rows = 128, 4
+        stem = PREFIX + "layers.0.ple.ple_embedding.ngram_embedding."
+        scale = np.array([0.5], np.float32)
+        tens = {stem + "shard_0.weight": ("F8_E4M3", (rows, dim), np.full((rows, dim), 0x38, np.uint8).tobytes()),
+                stem + "weight_scale": (scale_dtype, (1,),
+                                        bf16(scale).tobytes() if scale_dtype == "BF16" else scale.tobytes())}
+        write_safetensors(d / "model-00001-of-00001.safetensors", tens)
+        return S.PleFp8([d / "model-00001-of-00001.safetensors"], quant=quant, dim=dim)
+
+    def test_iq4_nl_rows_and_their_method_are_recorded(self):
+        ple = self.table("F32", "iq4_nl")
+        self.assertEqual((ple.type_name, ple.conversion["dst_type"]), ("IQ4_NL", "IQ4_NL"))
+        self.assertIn("IQ4_NL", ple.conversion["method"])
+        self.assertIn("nearest codebook entry", ple.conversion["method"])   # not the q8_0 rounding
+
+    def test_q8_0_rows_keep_the_reference_rounding(self):
+        self.assertIn("ggml reference rounding", self.table("BF16", "q8_0").conversion["method"])
+
+    def test_the_record_names_the_scale_dtype_it_read(self):
+        for scale_dtype in ("F32", "BF16"):
+            ple = self.table(scale_dtype, "q8_0").conversion
+            self.assertEqual(ple["scale_dtype"], scale_dtype)
+            self.assertIn(f"{scale_dtype} scale", ple["method"])   # the method interpolates the dtype, not a literal
+
+    def test_a_scale_of_another_form_is_refused(self):
+        with self.assertRaisesRegex(S.ConvertError, "BF16 or F32"):
+            self.table("F16", "q8_0")   # refuse the scale by dtype, before reading its bytes
 
 
 if __name__ == "__main__":
