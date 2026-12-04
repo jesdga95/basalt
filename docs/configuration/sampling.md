@@ -1,7 +1,8 @@
 # Sampling and thinking
 
 A request's sampling fields win. A field it leaves out takes the server option of the same name, then the model file's `sampling`
-default, then the engine's. `/props` reports what is in effect. An out-of-range value is a 400 that names the field.
+default, then the engine's. A greedy request (`temperature` 0) takes no penalty from those defaults, only its own. `/props`
+reports what is in effect. An out-of-range value is a 400 that names the field.
 
 | Field | Type, values | What it does |
 | --- | --- | --- |
