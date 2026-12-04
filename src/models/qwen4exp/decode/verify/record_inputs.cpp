@@ -61,8 +61,15 @@ bool Verifier::WindowRecorder::inputs() {
         if (fa.n_layers > 0) gdn_commit_finish(fa, v_.commit_ctl_, cs, v_.fin_blocks_);
     }
     // ---- the window's inputs, from mapped staging
-    copy_i32x3_from_mapped(v_.tok_, v_.m_tok_, T, v_.step_, v_.m_step_, (int64_t) T * kStepCount, v_.pos_, v_.m_pos_,
-                           (int64_t) MT * (NH + NKV + IQ), cs);
+    {   // the window's rows of each section only (the position sections are MT rows apart)
+        MappedSegs sg;
+        sg.add(v_.tok_, v_.m_tok_, T);
+        sg.add(v_.step_, v_.m_step_, (int64_t) T * kStepCount);
+        sg.add(v_.pos_, v_.m_pos_, (int64_t) T * NH);
+        sg.add(v_.pos_ + MT * NH, v_.m_pos_ + MT * NH, (int64_t) T * NKV);
+        sg.add(v_.pos_ + MT * (NH + NKV), v_.m_pos_ + MT * (NH + NKV), (int64_t) T * IQ);
+        copy_i32_segs_from_mapped(sg, cs);
+    }
     // the head's first exact row, read once here: every block of the head's kernels reads it, and a read of the mapped
     // word crosses the link
     if (!v_.batch_rec_ && v_.head_from_d_ != nullptr) copy_i32_from_mapped(v_.head_from_d_, v_.m_head_from_, 1, cs);

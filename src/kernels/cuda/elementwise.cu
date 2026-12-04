@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <stdexcept>
 #include "basalt/log.hpp"
 
 namespace basalt::kernels {
@@ -400,6 +401,26 @@ void copy_i32x3_from_mapped(int32_t* d0, const int32_t* s0, int64_t n0, int32_t*
         d0, (const volatile int32_t*) s0, (int) n0, d1, (const volatile int32_t*) s1, (int) n1, d2,
         (const volatile int32_t*) s2, (int) n2);
     check_launch("copy_i32x3_from_mapped");
+}
+
+__global__ void copy_i32_segs_from_mapped_kernel(MappedSegs s) {
+    int i = (int) (blockIdx.x * blockDim.x + threadIdx.x);
+    for (int k = 0; k < s.count; ++k) {
+        if (i < s.n[k]) {
+            s.dst[k][i] = ((const volatile int32_t*) s.src[k])[i];
+            return;
+        }
+        i -= s.n[k];
+    }
+}
+
+void copy_i32_segs_from_mapped(const MappedSegs& s, void* stream) {
+    if (s.count < 1 || s.count > kMappedSegs) throw std::invalid_argument("copy_i32_segs_from_mapped: 1 to 6 segments");
+    int64_t n = 0;
+    for (int k = 0; k < s.count; ++k) n += s.n[k];
+    if (n <= 0) return;
+    copy_i32_segs_from_mapped_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(s);
+    check_launch("copy_i32_segs_from_mapped");
 }
 
 void rms_norm_weighted(float* x, const float* w, int64_t rows, int64_t cols, float eps, void* stream) {
