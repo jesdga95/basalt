@@ -164,6 +164,19 @@ class RegistryRules(unittest.TestCase):
         with self.assertRaises(ServerStarting):
             router.front
 
+    def test_placeholder_and_loading_model_entry_report_context(self):
+        r = Registry([("A", "a", 524288), ("B", "b")])
+        self.assertEqual(r.placeholder(r.slots[0], 0)["meta"]["n_ctx"], 524288)
+        self.assertEqual(r.placeholder(r.slots[1], 0)["meta"]["n_ctx"], 0)
+        svc = service("A")
+        svc.loading = True
+        svc.engine.max_context = 0
+        svc.engine.configured_ctx = 524288
+        self.assertEqual(svc.model_entry()["status"]["value"], "loading")
+        self.assertEqual(svc.model_entry()["meta"]["n_ctx"], 524288)
+        svc.engine.known_ctx = 262144
+        self.assertEqual(svc.model_entry()["meta"]["n_ctx"], 262144)
+
 
 class BackgroundChecks(unittest.TestCase):
     def a(self, **kw):
