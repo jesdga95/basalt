@@ -10,6 +10,7 @@
 #include "basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/log.hpp"
+#include "basalt/prefill/i8_rows.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -39,6 +40,46 @@ struct UnionTile {
     unsigned live;
     UnionBlock blocks[UCAP];
 };
+
+// The o-projection's int8 image of the gated rows (prefill/i8_rows.cuh), written in the epilogue in place of a
+// quantize pass: a row (a query's n_head x 256 values) spans the KV heads' CTAs, so each CTA publishes its part's amax
+// and the last of a row's CTAs to finish rounds the whole row (its other parts read back from L2). codes null: off.
+struct RowQ {
+    int8_t* codes;    // [n_q][n_head * 256]
+    float* scales;    // [n_q]
+    int* count;       // [n_q]: the row's CTAs that finished (zero at launch)
+    float* pamax;     // [n_q][n_kv_heads]: each part's amax
+};
+// After the CTA stored its rows' FP16 values and each part's amax: true on the row's last CTA (all threads call it).
+__device__ __forceinline__ bool rowq_last(const RowQ& rq, int key, int n_kv_heads) {
+    __shared__ int last;
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0) last = atomicAdd(rq.count + key, 1) == n_kv_heads - 1;
+    __syncthreads();
+    if (last) __threadfence();
+    return last;
+}
+// Row qi's codes and scale from its FP16 values in o16, by `nt` threads (`i` this one's index; the bits of i8::quantize
+// over those values).
+__device__ __forceinline__ void rowq_emit(const RowQ& rq, const uint16_t* o16, int qi, int n_kv_heads, int i, int nt) {
+    const int K = n_kv_heads * 8 * 256;
+    float amax = 0.0f;
+    for (int h = 0; h < n_kv_heads; ++h) amax = fmaxf(amax, __ldcg(rq.pamax + (size_t) qi * n_kv_heads + h));
+    const float inv = basalt::prefill::i8::row_inv(amax);
+    const uint16_t* row = o16 + (size_t) qi * K;
+    int8_t* dst = rq.codes + (size_t) qi * K;
+    for (int c = i * 8; c < K; c += nt * 8) {
+        const uint4 u = __ldcg(reinterpret_cast<const uint4*>(row + c));
+        const float2 a = __half22float2(*reinterpret_cast<const __half2*>(&u.x));
+        const float2 b = __half22float2(*reinterpret_cast<const __half2*>(&u.y));
+        const float2 e = __half22float2(*reinterpret_cast<const __half2*>(&u.z));
+        const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&u.w));
+        basalt::prefill::i8::codes4(dst + c, a.x, a.y, b.x, b.y, inv);
+        basalt::prefill::i8::codes4(dst + c + 4, e.x, e.y, f.x, f.y, inv);
+    }
+    if (i == 0) rq.scales[qi] = basalt::prefill::i8::row_scale(amax);
+}
 
 __device__ __forceinline__ int swz(int row, int col) { return col ^ ((row & 7) << 3); }   // halves
 __device__ __forceinline__ unsigned saddr(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
@@ -196,7 +237,7 @@ template <bool Q8, bool GATE>
 __global__ void __launch_bounds__(256, 1)
     union_attn_kernel(const float* __restrict__ q, QsaAttnPools p, const UnionTile* __restrict__ tiles, int n_q,
                       int n_kv_heads, int page_size, float* __restrict__ attn, const float* __restrict__ qfull,
-                      uint16_t* __restrict__ o16) {
+                      uint16_t* __restrict__ o16, RowQ rq) {
     using S = UnionSmem<Q8>;
     constexpr int N = S::N;
     extern __shared__ __align__(16) unsigned char smem_raw[];
@@ -424,36 +465,47 @@ __global__ void __launch_bounds__(256, 1)
         }
     }
     cp_wait0();
-    if (!live) return;
-    float inv[2];
+    float pmax = 0.0f;   // this lane's largest |stored value| (GATE: as FP16)
+    if (live) {
+        float inv[2];
 #pragma unroll
-    for (int h = 0; h < 2; ++h) {
-        float l = sum[h];
+        for (int h = 0; h < 2; ++h) {
+            float l = sum[h];
 #pragma unroll
-        for (int o = 4; o <= 16; o <<= 1) l += __shfl_xor_sync(0xffffffffu, l, o);
-        inv[h] = l > 0.0f ? 1.0f / l : 0.0f;
-    }
-    // acc[n][j]: dim 16 n + gid + 8 (j / 2), head 2 lid + j % 2; lanes of even gid write the pair (dim, dim + 1)
+            for (int o = 4; o <= 16; o <<= 1) l += __shfl_xor_sync(0xffffffffu, l, o);
+            inv[h] = l > 0.0f ? 1.0f / l : 0.0f;
+        }
+        // acc[n][j]: dim 16 n + gid + 8 (j / 2), head 2 lid + j % 2; lanes of even gid write the pair (dim, dim + 1)
 #pragma unroll
-    for (int n = 0; n < 16; ++n) {
+        for (int n = 0; n < 16; ++n) {
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const float x = acc[n][j] * inv[j % 2];
-            const float y = __shfl_xor_sync(0xffffffffu, x, 4);
-            if (!(gid & 1)) {
-                const int h = head * UHEADS + lid * 2 + j % 2, d = n * 16 + gid + (j / 2) * 8;
-                const size_t at = ((size_t) qi * n_head + h) * 256 + d;
-                if constexpr (GATE) {
-                    const float2 g = *reinterpret_cast<const float2*>(qfull + ((size_t) qi * n_head + h) * 512 + 256 + d);
-                    const auto gate = [](float a, float b) {
-                        return __half_as_ushort(__float2half_rn(a * (1.0f / (1.0f + expf(-b)))));
-                    };
-                    *reinterpret_cast<ushort2*>(o16 + at) = make_ushort2(gate(x, g.x), gate(y, g.y));
-                } else {
-                    *reinterpret_cast<float2*>(attn + at) = make_float2(x, y);
+            for (int j = 0; j < 4; ++j) {
+                const float x = acc[n][j] * inv[j % 2];
+                const float y = __shfl_xor_sync(0xffffffffu, x, 4);
+                if (!(gid & 1)) {
+                    const int h = head * UHEADS + lid * 2 + j % 2, d = n * 16 + gid + (j / 2) * 8;
+                    const size_t at = ((size_t) qi * n_head + h) * 256 + d;
+                    if constexpr (GATE) {
+                        const float2 g = *reinterpret_cast<const float2*>(qfull + ((size_t) qi * n_head + h) * 512 + 256 + d);
+                        const auto gate = [](float a, float b) {
+                            return __float2half_rn(a * (1.0f / (1.0f + expf(-b))));
+                        };
+                        const __half gx = gate(x, g.x), gy = gate(y, g.y);
+                        pmax = fmaxf(pmax, fmaxf(fabsf(__half2float(gx)), fabsf(__half2float(gy))));
+                        *reinterpret_cast<ushort2*>(o16 + at) = make_ushort2(__half_as_ushort(gx), __half_as_ushort(gy));
+                    } else {
+                        *reinterpret_cast<float2*>(attn + at) = make_float2(x, y);
+                    }
                 }
             }
         }
+    }
+    if constexpr (GATE) {
+        if (rq.codes == nullptr) return;
+        pmax = basalt::prefill::i8::warp_amax(pmax);
+        if (lane == 0 && qi < n_q) rq.pamax[(size_t) qi * n_kv_heads + head] = pmax;
+        if (!rowq_last(rq, group * UQ, n_kv_heads)) return;
+        if (qi < n_q) rowq_emit(rq, o16, qi, n_kv_heads, lane, 32);
     }
 }
 
@@ -484,7 +536,7 @@ __global__ void __launch_bounds__(256, 2)
     split_d_kernel(const float* __restrict__ q, QsaAttnPools p, const int32_t* __restrict__ ids,
                    const int32_t* __restrict__ steps, int cap, const UnionTile* __restrict__ tiles, int n_q,
                    int n_kv_heads, int page_size, float* __restrict__ attn, const float* __restrict__ qfull,
-                   uint16_t* __restrict__ o16) {
+                   uint16_t* __restrict__ o16, RowQ rq) {
     using S = SplitSmem<Q8>;
     constexpr int N = S::N;
     extern __shared__ __align__(16) unsigned char smem_raw[];
@@ -686,6 +738,7 @@ __global__ void __launch_bounds__(256, 2)
         for (int j = 0; j < 4; ++j)
             s.out[(seq * UHEADS + lid * 2 + j % 2) * 256 + (slice * 8 + n) * 16 + gid + (j / 2) * 8] = acc[n][j];
     __syncthreads();
+    float pmax = 0.0f;   // this thread's largest |stored value| (as FP16)
     {
         const int h = warp;
         float M = -INFINITY;
@@ -715,7 +768,11 @@ __global__ void __launch_bounds__(256, 2)
             const float gg[8] = {g0.x, g0.y, g0.z, g0.w, g1.x, g1.y, g1.z, g1.w};
             unsigned short r16[8];
 #pragma unroll
-            for (int i = 0; i < 8; ++i) r16[i] = __half_as_ushort(__float2half_rn(v[i] * (1.0f / (1.0f + expf(-gg[i])))));
+            for (int i = 0; i < 8; ++i) {
+                const __half g = __float2half_rn(v[i] * (1.0f / (1.0f + expf(-gg[i]))));
+                pmax = fmaxf(pmax, fabsf(__half2float(g)));
+                r16[i] = __half_as_ushort(g);
+            }
             *reinterpret_cast<uint4*>(o16 + at) = *reinterpret_cast<const uint4*>(r16);
         } else {
             float4* dst = reinterpret_cast<float4*>(attn + at);
@@ -723,12 +780,20 @@ __global__ void __launch_bounds__(256, 2)
             dst[1] = make_float4(v[4], v[5], v[6], v[7]);
         }
     }
+    if constexpr (GATE) {
+        if (rq.codes == nullptr) return;
+        __shared__ float red[8];
+        pmax = basalt::prefill::i8::block_amax<256>(pmax, red);
+        if (t == 0) rq.pamax[(size_t) qi * n_kv_heads + head] = pmax;
+        if (!rowq_last(rq, qi, n_kv_heads)) return;
+        rowq_emit(rq, o16, qi, n_kv_heads, t, 256);
+    }
 }
 
 template <bool Q8, bool GATE>
 bool launch_split_d(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
                     const UnionTile* tiles, int64_t n_q, const QsaShapes& s, float* attn, const float* qf,
-                    uint16_t* o16, cudaStream_t st) {
+                    uint16_t* o16, RowQ rq, cudaStream_t st) {
     static std::atomic<bool> attr[64];
     int dev = 0;
     cudaGetDevice(&dev);
@@ -744,13 +809,13 @@ bool launch_split_d(const float* q, const QsaAttnPools& pools, const int32_t* id
     }
     // one KV head's pages stay resident across neighboring query CTAs (z is the head)
     split_d_kernel<Q8, GATE><<<dim3((unsigned) n_q, 1, (unsigned) s.n_head_kv), 256, bytes, st>>>(
-        q, pools, ids, steps, (int) cap, tiles, (int) n_q, (int) s.n_head_kv, (int) s.page_size, attn, qf, o16);
+        q, pools, ids, steps, (int) cap, tiles, (int) n_q, (int) s.n_head_kv, (int) s.page_size, attn, qf, o16, rq);
     return true;
 }
 
 template <bool Q8, bool GATE>
 bool launch_attn(const float* q, const QsaAttnPools& pools, const UnionTile* tiles, int groups, int64_t n_q,
-                 const QsaShapes& s, float* attn, const float* qf, uint16_t* o16, cudaStream_t st) {
+                 const QsaShapes& s, float* attn, const float* qf, uint16_t* o16, RowQ rq, cudaStream_t st) {
     static std::atomic<bool> attr[64];   // the shared-memory opt-in is per device
     int dev = 0;
     cudaGetDevice(&dev);
@@ -765,23 +830,25 @@ bool launch_attn(const float* q, const QsaAttnPools& pools, const UnionTile* til
         attr[dev].store(true, std::memory_order_release);
     }
     union_attn_kernel<Q8, GATE><<<dim3((unsigned) groups, (unsigned) s.n_head_kv), 256, bytes, st>>>(
-        q, pools, tiles, (int) n_q, (int) s.n_head_kv, (int) s.page_size, attn, qf, o16);
+        q, pools, tiles, (int) n_q, (int) s.n_head_kv, (int) s.page_size, attn, qf, o16, rq);
     return true;
 }
 
 }  // namespace
 
 uint64_t qsa_prompt_union_scratch_bytes(int64_t n_q) {
-    return (uint64_t) ((n_q + UQ - 1) / UQ) * sizeof(UnionTile) + 256;
+    // the tiles, then RowQ's per-row counters and part amaxes (up to 8 KV heads)
+    return (uint64_t) ((n_q + UQ - 1) / UQ) * sizeof(UnionTile) + 256 + (uint64_t) n_q * (sizeof(int) + 8 * sizeof(float));
 }
 
 bool qsa_prompt_attn_union(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                            int64_t cap, const QsaShapes& s, float* attn, const float* q_full, uint16_t* out16,
-                           int64_t n_q, void* scratch, uint64_t scratch_bytes, void* stream) {
+                           int64_t n_q, void* scratch, uint64_t scratch_bytes, void* stream, int8_t* q_codes,
+                           float* q_scales) {
     if (n_q <= 0) return true;
     if (s.head_dim != 256 || s.n_head != (int64_t) UHEADS * s.n_head_kv || s.idx_block != 4 || cap <= 0 || !ids ||
         !steps || !pools.page_table || cap > 4 * 513 || scratch == nullptr ||
-        scratch_bytes < qsa_prompt_union_scratch_bytes(n_q))
+        scratch_bytes < qsa_prompt_union_scratch_bytes(n_q) || (q_codes && (!q_full || !q_scales || s.n_head_kv > 8)))
         return false;
     if (pools.k_q80 || pools.k_q4 || pools.v_q4 || pools.v_q51) return false;
     const bool q8 = pools.k_q != nullptr;
@@ -789,18 +856,21 @@ bool qsa_prompt_attn_union(const float* q, const QsaAttnPools& pools, const int3
     cudaStream_t st = (cudaStream_t) stream;
     UnionTile* tiles = reinterpret_cast<UnionTile*>(((uintptr_t) scratch + 255) & ~(uintptr_t) 255);
     const int groups = (int) ((n_q + UQ - 1) / UQ);
+    RowQ rq{q_codes, q_scales, reinterpret_cast<int*>(tiles + groups), nullptr};
+    rq.pamax = reinterpret_cast<float*>(rq.count + n_q);
+    if (q_codes) cudaMemsetAsync(rq.count, 0, (size_t) n_q * sizeof(int), st);
     union_kernel<<<groups, 256, 0, st>>>(ids, steps, (int) n_q, (int) cap, tiles);
     const bool gate = q_full != nullptr;
     bool ok;
     // the tiles within ULIMIT walk their union; the wider ones take split-D, per query
-    if (q8) ok = gate ? launch_attn<true, true>(q, pools, tiles, groups, n_q, s, attn, q_full, out16, st) &&
-                            launch_split_d<true, true>(q, pools, ids, steps, cap, tiles, n_q, s, attn, q_full, out16, st)
-                      : launch_attn<true, false>(q, pools, tiles, groups, n_q, s, attn, q_full, out16, st) &&
-                            launch_split_d<true, false>(q, pools, ids, steps, cap, tiles, n_q, s, attn, q_full, out16, st);
-    else ok = gate ? launch_attn<false, true>(q, pools, tiles, groups, n_q, s, attn, q_full, out16, st) &&
-                         launch_split_d<false, true>(q, pools, ids, steps, cap, tiles, n_q, s, attn, q_full, out16, st)
-                   : launch_attn<false, false>(q, pools, tiles, groups, n_q, s, attn, q_full, out16, st) &&
-                         launch_split_d<false, false>(q, pools, ids, steps, cap, tiles, n_q, s, attn, q_full, out16, st);
+    if (q8) ok = gate ? launch_attn<true, true>(q, pools, tiles, groups, n_q, s, attn, q_full, out16, rq, st) &&
+                            launch_split_d<true, true>(q, pools, ids, steps, cap, tiles, n_q, s, attn, q_full, out16, rq, st)
+                      : launch_attn<true, false>(q, pools, tiles, groups, n_q, s, attn, q_full, out16, rq, st) &&
+                            launch_split_d<true, false>(q, pools, ids, steps, cap, tiles, n_q, s, attn, q_full, out16, rq, st);
+    else ok = gate ? launch_attn<false, true>(q, pools, tiles, groups, n_q, s, attn, q_full, out16, rq, st) &&
+                         launch_split_d<false, true>(q, pools, ids, steps, cap, tiles, n_q, s, attn, q_full, out16, rq, st)
+                   : launch_attn<false, false>(q, pools, tiles, groups, n_q, s, attn, q_full, out16, rq, st) &&
+                         launch_split_d<false, false>(q, pools, ids, steps, cap, tiles, n_q, s, attn, q_full, out16, rq, st);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "qsa_prompt_attn_union: %s", cudaGetErrorString(e));

@@ -44,10 +44,14 @@ bool qsa_prompt_attn_gated(const float* q, const QsaAttnPools& pools, const int3
 /// block_union, qsa_prompt_union.cu): eight adjacent queries of the call share one CTA per KV head that walks the union
 /// of their selections once. `q_full` non-null: the gated FP16 output into out16 (as qsa_prompt_attn_gated);
 /// null: FP32 rows into attn. `scratch` holds the unions (qsa_prompt_union_scratch_bytes). A query's bits depend on
-/// the other queries of its tile (call index / 8). False (nothing launched) for another geometry or KV form.
+/// the other queries of its tile (call index / 8). A tile whose union is too wide takes split-D per query.
+/// `q_codes` non-null (gated only): the epilogue also writes the rows' int8 image for an i8_gemm product
+/// (prefill/i8_rows.cuh: codes [n_q][n_head * 256], scales [n_q]), the bits of i8::quantize over out16.
+/// False (nothing usable launched) for another geometry or KV form.
 uint64_t qsa_prompt_union_scratch_bytes(int64_t n_q);
 bool qsa_prompt_attn_union(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                            int64_t cap, const QsaShapes& s, float* attn, const float* q_full, uint16_t* out16,
-                           int64_t n_q, void* scratch, uint64_t scratch_bytes, void* stream);
+                           int64_t n_q, void* scratch, uint64_t scratch_bytes, void* stream, int8_t* q_codes = nullptr,
+                           float* q_scales = nullptr);
 
 }  // namespace basalt::kernels
