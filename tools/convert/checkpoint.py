@@ -576,9 +576,14 @@ class CheckpointDense:
             if sdt == "U8" and sshape == [rows, cols // 32]:
                 return {"kind": "mxfp8", "codes": (self.ck.t[name][0], self.ck.t[name][1]),
                         "scales": (p, off)}, "mxfp8 (E4M3 codes, one E8M0 scale per 32 values)"
-            if sdt == "F32" and sshape in ([], [1]):
+            if sdt in ("F32", "BF16") and sshape in ([], [1]):
                 return {"kind": "fp8", "codes": (self.ck.t[name][0], self.ck.t[name][1]),
-                        "scale": float(np.asarray(self.ck.values(scale)).reshape(-1)[0])}, "fp8 (E4M3 codes, one FP32 scale)"
+                        "scale": float(np.asarray(self.ck.values(scale)).reshape(-1)[0])}, \
+                    f"fp8 (E4M3 codes, one {sdt} scale)"
+            if sdt in ("F32", "BF16") and sshape in ([rows, 1], [rows]):      # llm-compressor's per-channel FP8
+                return {"kind": "fp8c", "codes": (self.ck.t[name][0], self.ck.t[name][1]),
+                        "scales": np.asarray(self.ck.values(scale), np.float32).reshape(rows, 1)}, \
+                    f"fp8 (E4M3 codes, one {sdt} scale per output channel)"
             raise S.ConvertError(f"{name} is F8_E4M3 with a {sdt} weight_scale of shape {sshape}")
         if dt == "U8" and len(shape) == 2:
             rows, cols = shape[0], shape[1] * 2
@@ -705,6 +710,9 @@ def _source_rows(src, ne0, ne1, rows: np.ndarray) -> np.ndarray:
     if kind == "fp8":
         codes = np.memmap(cp, np.uint8, "r", offset=co, shape=(ne1, ne0))[rows]
         return E4M3[codes] * np.float32(src["scale"])
+    if kind == "fp8c":
+        codes = np.memmap(cp, np.uint8, "r", offset=co, shape=(ne1, ne0))[rows]
+        return E4M3[codes] * src["scales"][rows]
     if kind == "fp8b":
         codes = np.memmap(cp, np.uint8, "r", offset=co, shape=(ne1, ne0))[rows]
         return fp8_block_dequant(codes, src["scales"], rows, ne0)
