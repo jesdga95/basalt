@@ -2365,8 +2365,6 @@ class Service:
                         if isinstance(ids, PromptText) and ids.max_new:
                             max_new = ids.max_new
                         cap = max_new - n
-                        if pin_session:
-                            more = {**more, "pin_session": True}
                         gen = self.engine.generate(prompt, cap, sampling, cancel, embeddings=emb,
                                                    session=session) if emb \
                             else self.engine.generate(prompt, cap, sampling, cancel, session=session)
