@@ -230,7 +230,7 @@ struct UnionSmem {
         } c;
         alignas(16) uint16_t queries[8 * UHEADS * 256];
     };
-    long long rows[N];
+    int rows[N];
     unsigned mask[N / 4];
 };
 
@@ -280,28 +280,37 @@ __global__ void __launch_bounds__(256, 1)
     const uint16_t* kh = p.k_pool;
     const uint16_t* vh = p.v_pool;
 
-    // rows and membership of the stage starting at union key `start`
-    auto address = [&](int start) {
+    // rows and membership of the stage starting at union key `start`: fetched a stage ahead into registers (the
+    // union's entry, then the page table: dependent loads), published at the stage's turn
+    struct Rows {
+        unsigned m;
+        int row[4];
+    };
+    auto fetch = [&](int start) {
+        Rows f{0u, {-1, -1, -1, -1}};
         if (t < N / 4) {
             const int e = start / 4 + t;
-            unsigned m = 0;
             int id = -1;
             if (e < count) {
                 const UnionBlock b = tile.blocks[e];
                 id = b.id;
-                m = b.membership;
+                f.m = b.membership;
             }
-            s.mask[t] = m;
 #pragma unroll
-            for (int r = 0; r < 4; ++r) {
-                long long row = -1;
-                if (id >= 0 && ((m >> (8 * r)) & 0xffu)) {
+            for (int r = 0; r < 4; ++r)
+                if (id >= 0 && ((f.m >> (8 * r)) & 0xffu)) {
                     const int cell = id * 4 + r;
-                    const long long page = (long long) __ldg(p.page_table + cell / page_size);
-                    row = (page * n_kv_heads + head) * page_size + (cell % page_size);
+                    const int page = __ldg(p.page_table + cell / page_size);
+                    f.row[r] = (page * n_kv_heads + head) * page_size + (cell % page_size);
                 }
-                s.rows[t * 4 + r] = row;
-            }
+        }
+        return f;
+    };
+    auto publish = [&](const Rows& f) {
+        if (t < N / 4) {
+            s.mask[t] = f.m;
+#pragma unroll
+            for (int r = 0; r < 4; ++r) s.rows[t * 4 + r] = f.row[r];
         }
         __syncthreads();
     };
@@ -365,10 +374,12 @@ __global__ void __launch_bounds__(256, 1)
     float mx[2] = {-INFINITY, -INFINITY}, smx[2] = {0.0f, 0.0f}, sum[2] = {0.0f, 0.0f};
     constexpr float scale = 1.4426950408889634f / 16.0f;   // log2(e) / sqrt(256)
 
+    Rows ahead{};
     if (end > 0) {
-        address(0);
+        publish(fetch(0));
         stage(true);
         cp_commit();
+        ahead = fetch(N);
     }
     for (int start = 0; start < end; start += N) {
         cp_wait0();
@@ -404,14 +415,10 @@ __global__ void __launch_bounds__(256, 1)
         expand();          // V decoded (Q8)
         const uint16_t* vs = s.c.dec + (Q8 ? 0 : N * 256);
         if (start + N < end) {
-            if constexpr (Q8) {
-                address(start + N);
-                stage(true);
-            } else {
-                address(start + N);   // the K half is free: QK is done in every warp (the sync above)
-                stage(true);
-            }
+            publish(ahead);   // FP16: the K half is free, QK is done in every warp (the sync above)
+            stage(true);
             cp_commit();
+            ahead = fetch(start + 2 * N);
         }
         if (!mine) continue;
         // online softmax (log2 domain) over the stage; the columns are heads 2 lid, 2 lid + 1
@@ -571,16 +578,18 @@ __global__ void __launch_bounds__(256, 2)
     }
     __syncthreads();
 
-    auto address = [&](int start) {
-        if (t < N) {
-            int row = -1;
-            if (start + t < end) {
-                const int cell = __ldg(my + start + t);
-                const int page = __ldg(p.page_table + cell / page_size);
-                row = (page * n_kv_heads + head) * page_size + (cell % page_size);
-            }
-            s.rows[t] = row;
+    // the stage's rows, fetched a stage ahead (the cell, then the page table: dependent loads)
+    auto fetch = [&](int start) {
+        int row = -1;
+        if (t < N && start + t < end) {
+            const int cell = __ldg(my + start + t);
+            const int page = __ldg(p.page_table + cell / page_size);
+            row = (page * n_kv_heads + head) * page_size + (cell % page_size);
         }
+        return row;
+    };
+    auto publish = [&](int row) {
+        if (t < N) s.rows[t] = row;
         __syncthreads();
     };
     auto stage = [&](bool key) {
@@ -642,9 +651,10 @@ __global__ void __launch_bounds__(256, 2)
     constexpr float scale = 1.4426950408889634f / 16.0f;
     const int first_key = seq * 16;
 
-    address(0);
+    publish(fetch(0));
     stage(true);
     cp_commit();
+    int ahead = fetch(N);
     for (int start = 0; start < end; start += N) {
         cp_wait0();
         __syncthreads();
@@ -680,9 +690,10 @@ __global__ void __launch_bounds__(256, 2)
         expand();
         const uint16_t* vs = s.c.dec + (Q8 ? 0 : N * 256);
         if (start + N < end) {
-            address(start + N);
+            publish(ahead);
             stage(true);
             cp_commit();
+            ahead = fetch(start + 2 * N);
         }
         float m[2] = {fmaxf(score[0], score[2]), fmaxf(score[1], score[3])};
         float alpha[2];
