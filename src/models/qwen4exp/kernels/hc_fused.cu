@@ -1422,12 +1422,17 @@ size_t hc8_bytes() {
 
 #ifdef HC_FUSED_VARIANT
 bool hc_fused_supported_a3b() { return dev_info().ok; }
+void hc_fused_set_debug_a3b(unsigned long long* dbg) { g_dbg = dbg; }
 #else
 bool hc_fused_supported_a3b();
+void hc_fused_set_debug_a3b(unsigned long long* dbg);
 // both widths' builds set up together: the first read may run inside a graph capture
 bool hc_fused_supported() { return dev_info().ok && hc_fused_supported_a3b(); }
 void hc_fused_init() { (void) hc_fused_supported(); }
-void hc_fused_set_debug(unsigned long long* dbg) { g_dbg = dbg; }
+void hc_fused_set_debug(unsigned long long* dbg) {
+    g_dbg = dbg;
+    hc_fused_set_debug_a3b(dbg);
+}
 #endif
 
 #ifdef HC_FUSED_VARIANT   // another width's build keeps its copies of these to itself
