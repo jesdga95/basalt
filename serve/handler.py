@@ -1261,8 +1261,7 @@ def make_handler(target: Service | Router):
                 prompt = prompt[0]
             if not isinstance(prompt, str):
                 raise ValueError("prompt: a string or a list of strings")
-            if req.get("n") not in (None, 1):
-                raise ValueError("n: only 1 completion per request")
+            checked_n(req)                                # and an n other than 1, as in _openai
             suffix = req.get("suffix")
             if suffix is not None and not isinstance(suffix, str):
                 raise ValueError("suffix: a string")

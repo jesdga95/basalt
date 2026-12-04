@@ -1,6 +1,6 @@
 """OpenAI chat completion chunks, and their non-streaming collection.
 
-`stream_options.include_usage` ends a stream with OpenAI's usage-only chunk (empty `choices`); a request without it
+`stream_options.include_usage` ends a stream with OpenAI's usage-only chunk (empty `choices`); a stream without it
 also gets `usage` on its finish chunk, which Basalt's monitor and page read, where OpenAI sends none at all.
 """
 from __future__ import annotations
@@ -23,18 +23,19 @@ def checked_return_progress(req: dict) -> bool:
     return bool(value) and bool(req.get("stream"))
 
 
-def checked_n(req: dict) -> int:
+def checked_n(req: dict) -> None:
     """`n`: this server answers one choice per request (the engine generates one sequence), so anything but 1 is a
-    400 before streaming rather than a silently shorter reply. `/v1/completions` refuses it the same way."""
+    400 before streaming rather than a silently shorter reply."""
     n = req.get("n")
     if n is not None and (isinstance(n, bool) or not isinstance(n, int) or n != 1):
         raise ValueError(f"n: only 1 choice per request, not {n!r}")
-    return 1
 
 
 def checked_stream_options(req: dict) -> bool:
-    """`stream_options.include_usage`: True when the stream ends with OpenAI's usage-only chunk. ValueError (a 400
-    before streaming) for a bad value. Other stream_options keys are ignored."""
+    """`stream_options.include_usage`: True when the stream ends with OpenAI's usage-only chunk. A request that does
+    not stream has no stream to end and is answered as if the flag were absent, as OpenAI ignores it without one.
+    Other stream_options keys are ignored; ValueError (a 400 before streaming) for a value that is not an object or a
+    boolean."""
     options = req.get("stream_options")
     if options is None:
         return False
@@ -45,17 +46,13 @@ def checked_stream_options(req: dict) -> bool:
         return False
     if not isinstance(usage, bool):
         raise ValueError("stream_options.include_usage: expected a boolean")
-    return usage
-
-
-# the engine's end-of-reply reasons as OpenAI's `finish_reason` values: it has no word for a reply the engine ended
-# with an error or the client left, so those end as "stop"; "length" is the cap or the context room
-FINISH_REASON = {"stop": "stop", "length": "length"}
+    return usage and bool(req.get("stream"))
 
 
 def finish_reason(finish: str) -> str:
-    """`finish` (Service.run's done reason) as an OpenAI `finish_reason`."""
-    return FINISH_REASON.get(finish, "stop")
+    """`finish` (Service.run's done reason) as an OpenAI `finish_reason`: "length" is the token cap or the context
+    room, and a stop, a cancel, an engine error and a client that left all read "stop", the only word OpenAI has."""
+    return "length" if finish == "length" else "stop"
 
 
 def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, force=None, session=None, live=None,
@@ -176,12 +173,8 @@ def openai_collect(chunks) -> dict:
     content, reasoning, by_index, last = [], [], {}, None
     lps = None                                     # the tokens' logprobs, when the request asked
     lps_reasoning, lps_tools = [], {}
-    usage = None                                   # stream_options.include_usage's own chunk carries them
     for c in chunks:
         if c is None:                              # a heartbeat
-            continue
-        if not c.get("choices"):                   # the usage-only chunk, which has no choice to read
-            usage = c.get("usage") or usage
             continue
         if "logprobs" in c["choices"][0]:
             part = c["choices"][0]["logprobs"]
@@ -216,8 +209,7 @@ def openai_collect(chunks) -> dict:
                 "choices": [{"index": 0, "message": msg, "finish_reason": "stop",
                              **({"logprobs": logprobs_part(lps, lps_reasoning, lps_tools)} if lps is not None else {})}],
                 "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}}
-    usage = usage or (last.get("usage") if last is not None else None) \
-        or {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+    usage = last["usage"] if "usage" in last else {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
     out = {"id": last["id"], "object": "chat.completion", "created": last["created"], "model": last["model"],
            "choices": [{"index": 0, "message": msg, "finish_reason": finish or "stop",
                         **({"logprobs": logprobs_part(lps, lps_reasoning, lps_tools)} if lps is not None else {})}],
