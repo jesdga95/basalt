@@ -120,6 +120,14 @@ class ParserTest(unittest.TestCase):
             self.assertEqual((r, c.strip()), ("need the file", ""), cuts)
             self.assertEqual([(x.name, x.arguments) for x in calls], [("read", {"path": "a.py", "n": 3})], cuts)
 
+    def test_a_fence_closed_against_the_thinkings_end_closes(self):
+        # #1306: "```</think>" ends the thinking's last line, so the fence it closes no longer holds the answer
+        text = ("like this:\n```py\nx = 1\n```</think>I'll write it:<tool_call>\n<function=ls>\n</function>\n</tool_call>")
+        tools = [{"name": "ls", "parameters": {"type": "object", "properties": {}}}]
+        for cuts in ((), tuple(range(1, len(text))), tuple(range(2, len(text), 7))):
+            r, c, calls = split(events(text, tools=tools, cuts=cuts))
+            self.assertEqual((c, [x.name for x in calls]), ("I'll write it:", ["ls"]), cuts)
+
     def test_content_then_a_call(self):
         text = "I'll look.<tool_call>\n<function=ls>\n</function>\n</tool_call>"
         r, c, calls = split(events(text, thinking=False, tools=[{"name": "ls", "parameters": {"type": "object", "properties": {}}}]))

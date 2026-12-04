@@ -1779,7 +1779,9 @@ class OutputParser(CodeTracker):
                 self.buf = self.buf[i + len(THINK_END):]
                 self.state, self.lead = "content", self.trim_newlines
                 # The answer's own text starts here; a fence the thinking ended inside still holds it, so the
-                # answer's fence lines pair up as the model wrote them.
+                # answer's fence lines pair up as the model wrote them. `</think>` ends the thinking's last line: a
+                # closing fence written right before it ("```</think>") closes.
+                self._track("\n")
                 self._reset_track(keep_fence=True)
             elif self.state == "content":
                 if self.lead:                                   # newlines after </think> or a call
