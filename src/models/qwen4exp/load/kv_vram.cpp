@@ -37,7 +37,7 @@ constexpr uint64_t kProbeSlack = 512ull << 20;
 
 bool hold_kv_in_vram(Options& o, const basalt::core::PackFiles& pack, bool dense) {
     if (!kv_vram_split_candidate(o.gpus.mode == basalt::program::GpuMode::Peer, (int) o.gpus.cards.size(), o.kv_resident,
-                                 o.max_context, dense, !o.expert_profile.empty(), o.serve) ||
+                                 o.max_context, dense, !o.expert_profile.empty(), o.serve, !o.dflash2.empty()) ||
         o.native_shards.empty() || o.peer_exclusive || o.gpu_only_full || o.gpu_stages || o.gpus.diag_same)
         return false;
 
