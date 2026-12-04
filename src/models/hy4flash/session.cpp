@@ -78,7 +78,7 @@ constexpr int kRawRing = kAttRows + 16;        // the indexer's rows of the last
 constexpr int64_t kGrowPositions = 16384;      // positions the caches are backed in
 constexpr uint64_t kModuleRoom = 4ull << 27;   // kernel modules + graphs still to load when the tier opens (512 MiB)
 constexpr uint64_t kPromptRoom = 5ull << 29;   // the prompt path's workspaces beside the homes
-constexpr int kLookupK = core::ExpertTier::kMaxK;
+constexpr int kLookupK = core::ExpertTier::kMaxWindow * 16;   // a window's distinct experts at most (its rows * k)
 constexpr int kTypeNvfp4 = 40;                 // ggml's NVFP4: blobs end in the FP32 scales {s_gate, s_up, s_down, 0}
 
 // One group's GPU plan for the grouped expert kernel, uploaded with a single copy.

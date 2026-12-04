@@ -13,6 +13,9 @@
 
 namespace basalt::core {
 
+/// What a failed map says first when the driver has no VRAM left (the engine then treats the request as short of room, not as an error).
+inline constexpr const char* kKvNoVram = "the driver has no VRAM for the KV pools";
+
 class KvArena {
 public:
     KvArena() = default;
@@ -33,6 +36,10 @@ public:
     /// starts on a grid line or where an earlier `map` stopped; `unmap` gives back every mapping that starts at or above
     /// its cut, however few calls backed it.
     void set_extent_cells(int64_t cells) { extent_cells_ = std::max<int64_t>(cells, 0); }
+    /// The pages are a ring (page p of a sequence lives at p % pages): at most `pages` are ever backed, and once they all are,
+    /// the arena covers any number of cells. `margin_cells` cells past what `map` is asked for are backed too (the writes
+    /// that run ahead of a sequence's end).
+    void set_ring(int64_t margin_cells) { ring_ = true; margin_ = std::max<int64_t>(margin_cells, 0); }
     void close();
     bool valid() const { return !arrays_.empty(); }
 
@@ -73,6 +80,8 @@ private:
     int64_t page_cells_ = 0;
     int64_t cells_ = 0;
     int64_t extent_cells_ = 0;
+    bool ring_ = false;
+    int64_t margin_ = 0;
     uint64_t gran_ = 0;
 };
 

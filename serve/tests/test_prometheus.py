@@ -266,6 +266,30 @@ class MultiModelAndAuthMetrics(unittest.TestCase):
         status, _, _ = self.get("/metrics?format=prometheus&model=NoSuch", hdrs)
         self.assertEqual(status, 404)
 
+    def test_multi_model_waiting_queue_is_not_double_counted(self):
+        router = self.httpd.router
+        svc_a, svc_b = router.services
+        hdrs = {"Authorization": "Bearer secret-key"}
+        # Simulate two requests queued for ModelB while ModelA is current.
+        from serve.router import Turn
+        with router.cv:
+            router.current = svc_a
+            t1, t2 = Turn(svc_b), Turn(svc_b)
+            router.queue.extend([t1, t2])
+        try:
+            status, _, text = self.get("/metrics?format=prometheus", hdrs)
+            self.assertEqual(status, 200)
+            assert_valid_prometheus(self, text)
+            self.assertIn('basalt_requests_waiting{model_name="ModelA"} 0', text)
+            self.assertIn('basalt_requests_waiting{model_name="ModelB"} 2', text)
+            # JSON /metrics still reports the router-wide queue on the shown model for the WebUI.
+            status, _, raw = self.get("/metrics", hdrs)
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(raw)["live"]["queued"], 2)
+        finally:
+            with router.cv:
+                router.queue.clear()
+
 
     def test_prometheus_only_counts_turns_waiting_for_the_scraped_model(self):
         from serve.router import Turn

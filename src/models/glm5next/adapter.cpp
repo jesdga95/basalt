@@ -45,8 +45,8 @@ public:
 
     const char* model_name(const core::Json&) const override { return "GLM-5.3-Flash"; }
 
-    // One sequence: the KDA state and the conv window are per sequence and the model has no batch window, so a start
-    // asking for a second --batch slot is refused rather than sharing them.
+    // One sequence: the KDA state and the conv window are per sequence and the model has no batch window, so it takes
+    // no slot flags.
     int max_slots() const override { return 1; }
 
     // The window's rows are the start's call: --spec 0 or 1 decodes one row at a time, --spec 2 asks the pack's next-n

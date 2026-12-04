@@ -53,7 +53,7 @@ int run(DraftPolicy& p, float stated, float q, int rounds, double (*c)(int)) {
 }
 }  // namespace
 
-int main() {
+int run_draft_policy_test() {
     std::printf("draft_policy_test\n");
     {
         DraftPolicy p(6);

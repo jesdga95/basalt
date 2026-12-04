@@ -155,8 +155,9 @@ Flow Request::parse() {
 
     if (req_bias_present) {
         std::string bias_error;
-        if (runtime_.o.batch > 0) bias_error = "continuous batching is not supported";
-        const bool ok = runtime_.o.batch <= 0 && basalt::core::parse_logit_bias(req_bias_text, (int) runtime_.n_vocab, req_bias, bias_error);
+        const bool slots_ok = runtime_.o.batch <= 0 || runtime_.slot_logit_bias();
+        if (!slots_ok) bias_error = "continuous batching is not supported";
+        const bool ok = slots_ok && basalt::core::parse_logit_bias(req_bias_text, (int) runtime_.n_vocab, req_bias, bias_error);
         if (!ok) { std::printf("ERR logit_bias: %s\n", bias_error.c_str()); return Flow::next; }
     }
 
@@ -190,7 +191,9 @@ Flow Request::parse() {
                 ids.assign(it->second.ids.begin(), it->second.ids.end());
                 std::vector<int64_t> more;
                 ids_ok = *after != '+' || cli::parse_i64_list(after + 1, more, pe);
-                if (!more.empty()) req_reply = (int64_t) it->second.ids.size();   // what follows the held prompt is the reply so far
+                // what follows the held prompt is the reply so far, unless reply=N says it began earlier (the held
+                // prompt of a pass after a thinking budget holds the reply before the pass)
+                if (!more.empty() && req_reply < 0) req_reply = (int64_t) it->second.ids.size();
                 ids.insert(ids.end(), more.begin(), more.end());
             }
         } else {
