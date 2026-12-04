@@ -20,7 +20,8 @@ namespace {
 
 namespace xt = basalt::kernels::xt;
 
-constexpr int kHidden = 2048, kFf = 512;   // the widths the kernels are built for (Qwen3.6-35B-A3B)
+// the widths the kernels are built for: Qwen3.6-35B-A3B's 2048 x 512 and Ornith-1.5-122B's 3072 x 1024
+bool built_for(int hidden, int ff) { return (hidden == 2048 && ff == 512) || (hidden == 3072 && ff == 1024); }
 
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
@@ -51,7 +52,7 @@ __global__ void rows_kernel(const float* __restrict__ x, int words, uint32_t* __
 
 // The tile shapes by the call's pairs: few (a single conversation's window, its experts mostly in L2) take 8-entry tiles
 // of 64 rows and three stages; more stream their gate/up weights from memory and keep six stages in flight in 16-entry
-// tiles. The down (512 deep) keeps the small shape. Every shape gives an entry the same bits.
+// tiles. The down keeps the small shape. Every shape gives an entry the same bits.
 constexpr int kSmallPairs = 128;
 template<int K> using Small = xt::Cfg<xt::kNvfp4, K, 8, 64, 3>;
 template<int K> using Deep = xt::Cfg<xt::kNvfp4, K, 16, 64, 6>;
@@ -90,27 +91,33 @@ void prepare(Kern* kern) {
     }
 }
 
-template<class C>
+template<class C, int H, int F>
 void gate_up_one(const Experts& e, const TilePlan& p, const uint16_t* xh, uint16_t* h, cudaStream_t s) {
-    auto* kern = xt::gate_up_kernel<xt::kNvfp4, kHidden, C>;
+    auto* kern = xt::gate_up_kernel<xt::kNvfp4, H, C>;
     prepare<C>(kern);
     const int tiles = xt::max_tiles(p.pairs, e.n_expert, C::TT);
-    launch_pdl(kern, dim3((unsigned) (tiles * (2 * kFf / C::ROWS))), dim3(C::NT), (size_t) C::SMEM, s, plan_of(p), layout_of(e), xh, h);
+    launch_pdl(kern, dim3((unsigned) (tiles * (2 * F / C::ROWS))), dim3(C::NT), (size_t) C::SMEM, s, plan_of(p), layout_of(e), xh, h);
 }
 
-template<class C>
+template<class C, int H, int F>
 void down_one(const Experts& e, const TilePlan& p, const uint16_t* h, float* y, cudaStream_t s) {
-    auto* kern = xt::down_kernel<xt::kNvfp4, kFf, C, NoFinish>;
+    auto* kern = xt::down_kernel<xt::kNvfp4, F, C, NoFinish>;
     prepare<C>(kern);
     const int tiles = xt::max_tiles(p.pairs, e.n_expert, C::TT);
-    launch_pdl(kern, dim3((unsigned) (tiles * (kHidden / C::ROWS))), dim3(C::NT), (size_t) C::SMEM, s, plan_of(p), layout_of(e), h, y,
+    launch_pdl(kern, dim3((unsigned) (tiles * (H / C::ROWS))), dim3(C::NT), (size_t) C::SMEM, s, plan_of(p), layout_of(e), h, y,
                NoFinish{}, false);
 }
 
+template<int H, int F>
+void gate_up_at(const Experts& e, const TilePlan& p, const uint16_t* xh, uint16_t* h, cudaStream_t s) {
+    if (p.pairs < kSmallPairs) gate_up_one<Small<H>, H, F>(e, p, xh, h, s);
+    else gate_up_one<Deep<H>, H, F>(e, p, xh, h, s);
+}
+
 void check_shape(const Experts& e, const TilePlan& p, const char* what) {
-    if (e.hidden != kHidden || e.ff != kFf || e.n_expert > xt::kMaxGroups || p.pairs > kPlanMaxPairs) {
-        basalt::log::error("basalt", "%s: hidden %d, width %d, %d experts, %d pairs (built for %d x %d, %d experts)", what, e.hidden,
-                           e.ff, e.n_expert, p.pairs, kHidden, kFf, xt::kMaxGroups);
+    if (!built_for(e.hidden, e.ff) || e.n_expert > xt::kMaxGroups || p.pairs > kPlanMaxPairs) {
+        basalt::log::error("basalt", "%s: hidden %d, width %d, %d experts, %d pairs (built for 2048 x 512 and 3072 x 1024, %d experts)",
+                           what, e.hidden, e.ff, e.n_expert, p.pairs, xt::kMaxGroups);
         std::abort();
     }
 }
@@ -128,15 +135,16 @@ void expert_rows(const float* x, int rows, int cols, uint16_t* xh, void* stream)
 void gate_up_tile(const Experts& e, const TilePlan& p, const uint16_t* xh, uint16_t* h, void* stream) {
     if (p.pairs <= 0) return;
     check_shape(e, p, "moe gate_up_tile");
-    if (p.pairs < kSmallPairs) gate_up_one<Small<kHidden>>(e, p, xh, h, (cudaStream_t) stream);
-    else gate_up_one<Deep<kHidden>>(e, p, xh, h, (cudaStream_t) stream);
+    if (e.hidden == 2048) gate_up_at<2048, 512>(e, p, xh, h, (cudaStream_t) stream);
+    else gate_up_at<3072, 1024>(e, p, xh, h, (cudaStream_t) stream);
     check("moe gate_up_tile");
 }
 
 void down_tile(const Experts& e, const TilePlan& p, const uint16_t* h, float* y, void* stream) {
     if (p.pairs <= 0) return;
     check_shape(e, p, "moe down_tile");
-    down_one<Small<kFf>>(e, p, h, y, (cudaStream_t) stream);
+    if (e.hidden == 2048) down_one<Small<512>, 2048, 512>(e, p, h, y, (cudaStream_t) stream);
+    else down_one<Small<1024>, 3072, 1024>(e, p, h, y, (cudaStream_t) stream);
     check("moe down_tile");
 }
 
