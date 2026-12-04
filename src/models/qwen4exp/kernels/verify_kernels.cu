@@ -796,6 +796,25 @@ void mtp_take_row(float* R, int64_t R_stride, float* inj, int64_t inj_stride, fl
     check("mtp_take_row");
 }
 
+namespace {
+// Whether the chain goes on past draft j (probability p, the earlier ones in hist): the same arithmetic, in the same
+// order, as the host's (draft_keep with the threshold at th_bits[0], or the DraftRule that follows it when on).
+__device__ bool mtp_chain_keep(const float* hist, float p, int j, const int32_t* th_bits) {
+    const basalt::core::DraftRule* r = (const basalt::core::DraftRule*) (th_bits + 1);
+    if (r->on > 0.5f) {
+        if (j >= basalt::core::kDraftRuleMax) return false;
+        float pr[basalt::core::kDraftRuleMax];
+        for (int i = 0; i < j; ++i) pr[i] = ((const volatile float*) hist)[i];
+        pr[j] = p;
+        return basalt::core::draft_rule_keep(pr, j, *r);
+    }
+    float c = 1.0f;
+    for (int i = 0; i < j; ++i) c = c * basalt::core::draft_cum_acc(((const volatile float*) hist)[i]);
+    c = c * basalt::core::draft_cum_acc(p);
+    return c >= __int_as_float(*th_bits);
+}
+}  // namespace
+
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 12040
 namespace {
 struct CondHandles { unsigned long long h[16]; };
@@ -803,11 +822,7 @@ __global__ void mtp_draft_cond_kernel(CondHandles hs, int n, const float* __rest
                                       const int32_t* __restrict__ row, const int32_t* __restrict__ th_bits,
                                       const float* hist, int j) {
     const float p = probs[*row];
-    // the same products, in the same order, as draft_keep on the host
-    float c = 1.0f;
-    for (int i = 0; i < j; ++i) c = c * basalt::core::draft_cum_acc(((const volatile float*) hist)[i]);
-    c = c * basalt::core::draft_cum_acc(p);
-    const bool keep = c >= __int_as_float(*th_bits);
+    const bool keep = mtp_chain_keep(hist, p, j, th_bits);
     cudaGraphSetConditional((cudaGraphConditionalHandle) hs.h[0], keep ? 1u : 0u);
     for (int k = 1; k < n; ++k) cudaGraphSetConditional((cudaGraphConditionalHandle) hs.h[k], 0u);
 }
@@ -881,11 +896,7 @@ __global__ void mtp_step_end_kernel(const int32_t* __restrict__ ids, const int32
     ((volatile int32_t*) out)[j] = tok;
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 12040
     if (n <= 0) return;
-    // the same products, in the same order, as draft_keep on the host
-    float c = 1.0f;
-    for (int i = 0; i < j; ++i) c = c * basalt::core::draft_cum_acc(((const volatile float*) hist)[i]);
-    c = c * basalt::core::draft_cum_acc(p);
-    const bool keep = c >= __int_as_float(*th_bits);
+    const bool keep = mtp_chain_keep(hist, p, j, th_bits);
     cudaGraphSetConditional((cudaGraphConditionalHandle) hs.h[0], keep ? 1u : 0u);
     for (int k = 1; k < n; ++k) cudaGraphSetConditional((cudaGraphConditionalHandle) hs.h[k], 0u);
 #endif

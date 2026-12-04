@@ -503,6 +503,12 @@ private:
     int solo_n_ = 0, solo_chain_ = 0, solo_kept_ = 1;
     bool solo_own_ = false;
     basalt::core::DraftCumAdapt solo_cum_{};
+    // --exp mtp_rule=1: the cost-aware draft rule (DraftRule) for the solo windows' chains and windows
+    bool solo_rule_on_ = false;
+    basalt::core::DraftRuleAdapt solo_rule_{};
+    basalt::core::DraftRule solo_rule_now_{};   // the rule the last chain ran by
+    std::chrono::steady_clock::time_point solo_w0_{};
+    int solo_wT_ = 0;   // the last solo window's rows (0: none timed yet)
     // ---- what a slot's session asks of the engine (qfn_slots.cpp)
     basalt::core::SessionState& slot_state(int b);
     bool zero_slot(int b, std::string& e);

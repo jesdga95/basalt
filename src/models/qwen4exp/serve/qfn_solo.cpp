@@ -110,6 +110,13 @@ Result QfnEngine::solo_window(int b, const basalt::model::DecodeRequest& r) {
         if (pipe_on) ver_b.set_solo_rope_offset(ro);
         if (mtp_on) mtp.set_rope_offset(mtp.main_store(), ro);
     }
+    if (solo_rule_on_) {   // a round runs from one window's start to the next's: the last window's rows priced it
+        const auto now = std::chrono::steady_clock::now();
+        const double ms = std::chrono::duration<double, std::milli>(now - solo_w0_).count();
+        if (solo_wT_ > 0 && r.pos > 0 && ms < 50.0) solo_rule_.observe_ms(solo_wT_, ms);
+        solo_w0_ = now;
+        solo_wT_ = r.n_tokens;
+    }
     drive.d.layers = 0;
     drive.d.experts = 0;
     drive.d.failed = false;
@@ -132,6 +139,7 @@ Result QfnEngine::solo_kept(int keep) {
     std::string e;
     solo_kept_ = keep;
     if (solo_T_ > 1 && solo_own_) solo_cum_.observe(solo_conf_, solo_T_ - 1, keep - 1);
+    if (solo_rule_on_) solo_rule_.observe(solo_own_ ? solo_T_ - 1 : 0, solo_own_ ? keep - 1 : 0);
     // the block drafter's context takes every window's kept rows, drafted after or not
     if (df_on && !dflash2.commit(0, solo_b_ >= 0 ? solo_b_ : 0, 0, keep, solo_pos_, ver.stream(), e)) return {Status::Error, e};
     if (!ver.commit_defer(keep, e)) return {Status::Error, e};
@@ -150,6 +158,10 @@ Result QfnEngine::solo_draft(int32_t anchor, int64_t pos, int n) {
     solo_out[a] = anchor;
     mtp.set_cum_th(solo_cum_.th());
     mtp.set_host_th(solo_cum_.th());
+    if (solo_rule_on_) {
+        solo_rule_.fill(solo_rule_now_);
+        mtp.set_rule(&solo_rule_now_);
+    }
     if (const int32_t* top = ver.top_ids()) mtp.note_candidates(top, (a + 1) * basalt::core::Verifier::kTopIds);
     std::string ce;
     bool flushed = true;
@@ -159,6 +171,7 @@ Result QfnEngine::solo_draft(int32_t anchor, int64_t pos, int n) {
     });
     const bool drafted = mtp.draft_from(ver.final_R_all(), solo_T_, solo_out, solo_pos_, a, solo_draft_, e, solo_conf_, &solo_chain_);
     mtp.set_launch_hook(nullptr);
+    mtp.set_rule(nullptr);   // (a batch window's chains keep the threshold)
     if (!drafted) return {Status::Error, e};
     if (!flushed || !ver.commit_flush(ce)) return {Status::Error, ce};
     solo_n_ = solo_chain_;
