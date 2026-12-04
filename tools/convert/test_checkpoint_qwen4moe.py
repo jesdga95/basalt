@@ -578,6 +578,39 @@ class DenseInt8Test(unittest.TestCase):
             self.assertLess(only.section("gguf")[1], both.section("gguf")[1])
             self.assertEqual(only.read("hc8"), both.read("hc8"))
 
+    def test_splice_into_a_built_pack(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp) / "ck"
+            d.mkdir()
+            spec, _ = build(d, "i8")
+            tokenizer_files(d, spec.vocab)
+            plain, only, spliced = (Path(tmp) / f"{m}.basalt" for m in ("plain", "only", "spliced"))
+            self.convert(tmp, "--checkpoint", d, "--out", plain)
+            self.convert(tmp, "--checkpoint", d, "--out", only, "--dense-i8", "only")
+            self.convert(tmp, "--dense-i8", "only", "--splice", plain, "--checkpoint", d, "--out", spliced)
+            p, o, s = (ModelFile(str(x)) for x in (plain, only, spliced))
+            mp, mo, ms = (json.loads(m.read("meta")) for m in (p, o, s))
+            self.assertEqual(s.read("dense_i8"), o.read("dense_i8"))
+            self.assertEqual(ms["dense_i8"], mo["dense_i8"])
+            self.assertEqual(set(ms["tensors"]), set(mo["tensors"]))
+            for name in p.names():         # every section but gguf and meta as BASE has it
+                if name not in ("gguf", "meta"):
+                    self.assertEqual(s.sections[name][2], p.sections[name][2], name)
+            pg, sg = p.section("gguf")[0], s.section("gguf")[0]
+            for name, t in ms["tensors"].items():
+                self.assertEqual(t["offset"] % 4096, 0)
+                b = mp["tensors"][name]
+                self.assertEqual({**t, "offset": 0}, {**b, "offset": 0}, name)
+                self.assertEqual(np.fromfile(str(spliced), np.uint8, count=t["bytes"], offset=sg + t["offset"]).tobytes(),
+                                 np.fromfile(str(plain), np.uint8, count=b["bytes"], offset=pg + b["offset"]).tobytes(), name)
+            self.assertEqual({k: v for k, v in ms.items() if k not in ("tensors", "dense_i8")},
+                             {k: v for k, v in mp.items() if k != "tensors"})
+            run = subprocess.run([sys.executable, str(Path(__file__).resolve().parent / "convert.py"), "--dense-i8", "only",
+                                  "--splice", spliced, "--checkpoint", d, "--out", Path(tmp) / "again.basalt"],
+                                 capture_output=True, text=True)
+            self.assertNotEqual(run.returncode, 0)
+            self.assertIn("int8 dense copy already", run.stderr)
+
     def test_rounding_against_the_stored_scale(self):
         x = np.zeros((2, 256), np.float32)
         x[0, :4] = [127.0, -63.5, 0.5, -0.5]

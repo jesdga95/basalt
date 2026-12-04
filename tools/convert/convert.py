@@ -248,6 +248,81 @@ def add_dense_i8(a) -> None:
     print(f"done: {pack} is {pack.stat().st_size} bytes, {len(m.names())} sections")
 
 
+def splice_dense_i8(a) -> None:
+    """--dense-i8 only --splice BASE --checkpoint DIR --out PACK: BASE (a qwen4exp pack built from DIR) with the int8 copy
+    as the only copy of the projections it stands in for. Those leave gguf, whose other tensors keep their bytes and are
+    packed again; dense_i8 joins; meta.tensors follows the new gguf; every other section is copied byte for byte."""
+    import multiprocessing
+    import checkpoint as C
+    src, out = Path(a.splice), Path(a.out)
+    if not src.is_file():
+        die(f"missing input: {src}")
+    if out.exists() and not a.force:
+        die(f"{out} exists (use --force to overwrite)")
+    base = ModelFile(str(src))
+    meta = json.loads(base.read("meta"))
+    if (meta.get("gguf_kv") or {}).get("general.architecture") != "qwen4exp":
+        die(f"{src} is no qwen4exp pack")
+    if C.DenseInt8.SECTION in base.sections or meta.get("dense_i8"):
+        die(f"{src} has an int8 dense copy already; splice the pack without it")
+    try:
+        di8 = C.DenseInt8(C.CheckpointDense(C.Checkpoint(a.checkpoint), True), a.dense_i8_scale)
+    except S.ConvertError as e:
+        die(str(e))
+    tens = meta["tensors"]
+    for name, rec in di8.tensors.items():
+        if name.startswith("mtp."):
+            continue          # the draft layer's: mtp/dense, which stays
+        t = tens.get(name)
+        if t is None or [int(d) for d in t["shape"]] != [rec["in"], rec["out"]]:
+            die(f"{src}: {name} is {t and t['shape']} in the pack, [{rec['in']}, {rec['out']}] in {a.checkpoint}")
+    gone = set(di8.replaced)
+    if bad := sorted(n for n in gone if tens[n]["type"] not in ("Q6_K", "Q8_0")):
+        die(f"{src}: {bad[0]} is {tens[bad[0]]['type']} in the pack, Q6_K or Q8_0 in {a.checkpoint}")
+    g_off, g_size = base.section("gguf")
+    if any(t["offset"] + t["bytes"] > g_size for t in tens.values()):
+        die(f"{src}: meta.tensors runs past the gguf section")
+    keep = sorted((n for n in tens if n not in gone), key=lambda n: tens[n]["offset"])
+    partial, w = S.stage_pack(out)
+    job = Job(w)
+    ok = False
+    try:
+        with multiprocessing.Pool(a.workers) as pool:
+            print("writing sections:", flush=True)
+            moved = {}
+            for name in base.names():
+                if name == "meta":
+                    continue
+                off, size = base.section(name)
+                if name != "gguf":
+                    job.file(name, src, off, size)
+                    if w.entries[-1][3] != base.sections[name][2]:
+                        die(f"section {name}: the copy's SHA-256 differs from {src}'s")
+                    continue
+                t = time.time()
+                offs = w.add_parts("gguf", [(str(src), g_off + tens[n]["offset"], tens[n]["bytes"]) for n in keep],
+                                   TENSOR_ALIGN)
+                job._report("gguf", w.entries[-1][2], time.time() - t)
+                moved = dict(zip(keep, offs))
+            job.chunks(di8.SECTION, di8.chunks(pool), di8.total)
+        meta["tensors"] = {n: {**t, "offset": moved[n]} for n, t in tens.items() if n not in gone}
+        meta["dense_i8"] = di8.record(True)
+        job.bytes("meta", json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        w.close()
+        ok = True
+    except S.ConvertError as e:
+        die(str(e))
+    finally:
+        if not ok:
+            try:
+                w.f.close()
+            except OSError:
+                pass
+            partial.unlink(missing_ok=True)
+    S.publish_pack(partial, out, a.force)
+    print(f"done: {len(job.rows)} sections, {out.stat().st_size / (1 << 30):.3f} GiB, {time.time() - job.t0:.1f} s -> {out}")
+
+
 def dspark_record(path: Path) -> dict:
     return {"section": "dspark/gguf", "bytes": path.stat().st_size, "architecture": "dflash"}
 
@@ -1278,6 +1353,10 @@ def main():
                          "both: beside their other copies (with --into PACK --undo-dir DIR, added to a qwen4exp pack "
                          "built from the same checkpoint); only: in place of the layers' Q6_K/Q8_0 projections (the "
                          "indexer's BF16 q and k, the draft layer's Q8_0 and the hyper-connections' BF16 copies stay)")
+    ap.add_argument("--splice", metavar="PACK.basalt",
+                    help="with --dense-i8 only, --checkpoint DIR and --out: PACK (built from DIR, without an int8 copy) "
+                         "with the int8 copy in place of the layers' Q6_K/Q8_0 projections; the rest of gguf keeps its "
+                         "tensors' bytes and every other section is copied byte for byte")
     ap.add_argument("--dense-i8-scale", choices=("fp32", "fp16"), default="fp32",
                     help="with --dense-i8: the scales' type (default fp32); the codes are rounded against the stored scale")
     ap.add_argument("--ple-q", choices=("iq4_nl", "q8_0"), default="q8_0",
@@ -1331,6 +1410,12 @@ def main():
     if a.experts_mxfp8 and (not a.checkpoint or a.sections_from):
         ap.error("--experts-mxfp8 goes with a gemma4 --checkpoint")
     a.trunk_bf16 = (a.trunk == "bf16")
+    if a.splice:
+        if a.dense_i8 != "only" or not a.checkpoint or not a.out or a.into or a.undo_dir or a.roll_back or a.dspark \
+                or a.dfly or a.drafter or a.gguf or a.sections_from:
+            ap.error("--splice takes --dense-i8 only, --checkpoint and --out")
+        splice_dense_i8(a)
+        return
     if a.into and a.dense_i8:
         if a.dense_i8 != "both" or not a.undo_dir or not a.checkpoint or a.roll_back or a.dspark or a.dfly \
                 or a.drafter or a.out or a.gguf or a.sections_from:
