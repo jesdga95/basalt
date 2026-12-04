@@ -10,7 +10,8 @@
 //   <tool_call>\n<function=NAME>\n<parameter=P>\nVALUE\n</parameter>\n</function>\n</tool_call>
 // where VALUE follows the declared type: raw text for strings (anything but a closing </parameter>), JSON otherwise.
 // The required parameters come in any order, each once (up to max_permute of them), then the optional ones in any order,
-// repeatable: the construction of llama.cpp's Qwen3-Coder parser.
+// repeatable: the construction of llama.cpp's Qwen3-Coder parser. A tool that declares no properties, or whose
+// additionalProperties is true or a schema, also takes the parameters it does not declare, after the declared ones.
 #pragma once
 
 #include "basalt/program/grammar/tool_form.hpp"
@@ -49,6 +50,7 @@ struct RequestGrammar {
 ///   {"kind":"tools","tools":[<OpenAI tool objects>],"tool_choice":<as received>}   lazy, trigger "<tool_call>"
 ///   {"kind":"json_schema","schema":{...}}                                          from the first answer token
 ///   {"kind":"json_object"}                                                         any JSON object
+///   {"kind":"gbnf","bnf":"<grammar text>"}                                         as written, from the first answer token
 ///   {"kind":"text","calls":bool}   no grammar; "calls": false makes every block of a reply of blocks a text block
 /// Any of them may say "think": false (the request's thinking is off).
 /// A json_schema or json_object request may carry "tools" too: from the first answer token, either tool calls or the

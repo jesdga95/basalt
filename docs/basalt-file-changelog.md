@@ -11,17 +11,22 @@ download or any re-quantizing.
 
 - **Contains:** `meta`, `tokenizer/*`, `dense`, `dense.index`, `experts`, `experts.layout`, `gguf`, `mtp/*`, `hc8`,
   `dspark/gguf`, `vision/*`.
-- **Added `hc8`, now required:** the int8 copies of the hyper-connection matrices the decode reads, the bits the
-  engine used to compute at every start. A start reads them as they are and skips reading the BF16 matrices to
-  quantize them (about half a second).
+- **Added `hc8`, now required:** the int8 copies of the hyper-connection matrices the decode reads, so a
+  start reads them as they are and skips reading and quantizing the BF16 matrices.
 - **Removed `profile`:** the expert profile decides which experts start in VRAM. It is placement policy that improves
   independently of the weights, so it moved to the engine (`data/profiles`), where a better profile needs no new file.
 - **`experts.layout` v7, no version change:** a layer whose gate and up rows differ in type (Unsloth's UD-IQ1_S: IQ2_S gate
   and IQ2_XXS up on one layer) gives the up type as a sixth column under an `# experts v7` header. The converter writes v7
   only for such a model; every other pack keeps v5 (GGUF) or v6 (NVFP4). An engine from before v7 refuses a v7 pack and asks
   for an update.
+- **EXL3 expert types, no version change:** `experts.layout` v5 types `160 + 2K`
+  (K = 1 to 8, 1.5, 2.5, 3.5; [model file](model-file/qwen38-flash-next.md#flash-next-exl3-pack)). An engine from before them
+  refuses such a pack as an expert format it has no kernels for.
+- **EXL3 n-gram row types, no version change:** `per_layer_token_embd.weight` of type `180 + K` (K = 1 to 8, `2 + 20K`
+  bytes per 160-value row) with `per_layer_token_embd.head_bias` (F16, 160 x 16) beside it
+  ([model file](model-file/qwen38-flash-next.md#flash-next-exl3-pack)). An engine from before them refuses the table by type.
 - **Tensor type 45, `NVFP4_PLANES`, no version change:** NVFP4 as a code plane and 128 x 4-tiled UE4M3 scales (the TMA
-  layout; [model file](model-file.md#nvfp4_planes-tensor-type-45)), the FP32 scale a separate `<name>.scale`. The Qwen3.8-27B
+  layout; [model file](model-file/qwen38-27b.md#nvfp4_planes-tensor-type-45)), the FP32 scale a separate `<name>.scale`. The Qwen3.8-27B
   pack's MLP and head use it; the engine refuses that pack's older ggml-block form.
 - **Tensor type 44, `F8_E4M3`, no version change:** one E4M3 code per value with the matrix's FP32 scale as a separate
   `<name>.scale` tensor (F32 [1]), as NVIDIA's FP8 checkpoints store them. The Qwen3.8-27B pack's projections use it. An engine

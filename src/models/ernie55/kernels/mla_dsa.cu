@@ -6,7 +6,9 @@
 //     merged with trailing sliding window [max(0, pos-win+1)..pos]
 //   - Absorbed sparse MLA attention over selected positions with per-head softmax_offset sink and Q8_0 kv_b_proj
 #include "basalt/models/ernie55/kernels.hpp"
+#include "basalt/kernels/mma_f16.cuh"
 #include "basalt/kernels/mxfp4_scale.hpp"
+#include "basalt/kernels/pdl.hpp"
 #include "basalt/models/ernie55/cache_layout.hpp"
 
 #include <cuda_bf16.h>
@@ -20,6 +22,8 @@
 
 namespace basalt::models::ernie55 {
 namespace {
+
+namespace bk = basalt::kernels;
 
 constexpr int kDsaFp8RowBytes = layout::kDsaFp8RowBytes;
 constexpr int kIdxFp4RowBytes = layout::kIdxFp4RowBytes;
@@ -66,6 +70,7 @@ __device__ __forceinline__ uint8_t quant_e2m1(float x) {
 
 __global__ void dsa_q_rope_kernel(float* __restrict__ q, const int32_t* __restrict__ pos, int n_heads,
                                   int qk_nope, int qk_rope, RopeTable rt) {
+    bk::pdl_wait();
     const int pr = threadIdx.x;
     const int h = blockIdx.x;
     const int t = blockIdx.y;
@@ -81,6 +86,7 @@ __global__ void dsa_q_rope_kernel(float* __restrict__ q, const int32_t* __restri
 __global__ void dsa_kv_store_kernel(const float* __restrict__ kv_a, const float* __restrict__ kv_norm_w,
                                     const int32_t* __restrict__ pos, int kv_lora, int qk_rope, float rms_eps,
                                     RopeTable rt, uint8_t* __restrict__ kv_cache, bool fp8) {
+    bk::pdl_wait();
     const int t = blockIdx.x;
     const int tid = threadIdx.x;
     extern __shared__ float sh[];   // [kv_lora + qk_rope + 16]
@@ -150,6 +156,7 @@ __global__ void dsa_kv_store_kernel(const float* __restrict__ kv_a, const float*
 // pairs (i, i + rope_dim / 2) for i in 0..31.
 __global__ void neox_partial_rope_kernel(float* __restrict__ x, const int32_t* __restrict__ pos,
                                          int rows_per_tok, int idx_dim, int rope_dim, RopeTable rt) {
+    bk::pdl_wait();
     const int half = rope_dim / 2;
     const int i = threadIdx.x;
     const int r = blockIdx.x;
@@ -164,6 +171,7 @@ __global__ void neox_partial_rope_kernel(float* __restrict__ x, const int32_t* _
 
 __global__ void store_idx_k_kernel(const float* __restrict__ ik, const int32_t* __restrict__ pos, int idx_dim,
                                    uint8_t* __restrict__ idx_k_cache, bool fp8) {
+    bk::pdl_wait();
     const int t = blockIdx.x;
     const int tid = threadIdx.x;   // 0..127
     const float* src = ik + (size_t) t * idx_dim;
@@ -219,6 +227,7 @@ __global__ void dsa_indexer_score_fast128_kernel(const float* __restrict__ iq, c
                                                  int idx_heads, int top_k, int win_size, bool fp8,
                                                  float* __restrict__ scores_buf, int scores_stride) {
     constexpr int kDim = 128;
+    bk::pdl_wait();
     const int t = blockIdx.y;
     const int p = pos[t];
     const int seq_len = p + 1;
@@ -329,6 +338,7 @@ __device__ __forceinline__ uint32_t fp32_to_ordered(float f) {
 __global__ void dsa_indexer_select_cached_kernel(const float* __restrict__ scores_buf, int scores_stride,
                                                  const int32_t* __restrict__ pos, int top_k, int win_size,
                                                  int32_t* __restrict__ out_idx) {
+    bk::pdl_wait();
     const int t = blockIdx.x;
     const int tid = threadIdx.x;   // blockDim.x == 256
     const int width = top_k + win_size;
@@ -870,6 +880,224 @@ __global__ void dsa_mla_attention_preabsorbed_gqa512_kernel(
     }
 }
 
+// ---- Tensor-core FP16 MMA pre-absorbed sparse MLA attention (kv_lora = 512, qk_rope = 64 -> D = 576) -----------
+
+constexpr int kDsaMmaG = 2;       // M = 16 * kDsaMmaG = 32 heads per block
+constexpr int kDsaMmaCells = 32;  // keys per shared-memory tile
+constexpr int kDsaMmaLd = 584;    // 576 + 8 halfs (16-byte aligned, conflict-free)
+constexpr int kDsaMmaPLd = 40;    // 32 + 8 halfs
+
+constexpr size_t dsa_mma512_smem() {
+    constexpr int M = 16 * kDsaMmaG;
+    return (size_t) (M * kDsaMmaLd + kDsaMmaCells * kDsaMmaLd + M * kDsaMmaPLd) * sizeof(uint16_t)
+         + (size_t) (2 * M * kDsaMmaCells + 2 * M) * sizeof(float);
+}
+
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+
+// the FP16 MMA inlines and the wider -> FP16 conversions Basalt's attention kernels share
+using basalt::kernels::mma_f16::bf2_to_h2;
+using basalt::kernels::mma_f16::e4m3x2_to_h2_f32scale;
+using basalt::kernels::mma_f16::f32_to_h_clamped;
+using basalt::kernels::mma_f16::ldsm4;
+using basalt::kernels::mma_f16::ldsm4t;
+using basalt::kernels::mma_f16::mma16816h;
+
+// Eight values of a DSA latent KV row's chunk ch (of 72: 64 c_kv + 8 k_pe) as eight packed FP16 values.
+// FP8 layout (kDsaFp8RowBytes = 656, 16-byte aligned): 512 E4M3 c_kv + 4 float scales (128-value groups -> ch >> 4)
+// + 64 BF16 k_pe starting at byte 528 (528 % 16 == 0).  A code times its power-of-two scale stays normal in FP16
+// down to 2^-14 (smaller scales round through FP16 subnormals); the BF16 k_pe saturates to FP16's finite range.
+template <bool FP8>
+__device__ __forceinline__ uint4 dsa_fetch_row8(const uint8_t* kv_cache, size_t cell, int ch) {
+    if (!FP8) return *reinterpret_cast<const uint4*>(kv_cache + cell * (size_t) (2 * 576) + ch * 16);
+    const uint8_t* row = kv_cache + cell * (size_t) kDsaFp8RowBytes;
+    if (ch < 64) {
+        const uint2 codes = *reinterpret_cast<const uint2*>(row + ch * 8);
+        const float s = reinterpret_cast<const float*>(row + 512)[ch >> 4];
+        return make_uint4(e4m3x2_to_h2_f32scale(codes.x & 0xffffu, s), e4m3x2_to_h2_f32scale(codes.x >> 16, s),
+                          e4m3x2_to_h2_f32scale(codes.y & 0xffffu, s), e4m3x2_to_h2_f32scale(codes.y >> 16, s));
+    }
+    const uint4 w = *reinterpret_cast<const uint4*>(row + 528 + (ch - 64) * 16);
+    return make_uint4(bf2_to_h2(w.x), bf2_to_h2(w.y), bf2_to_h2(w.z), bf2_to_h2(w.w));
+}
+
+// One block (256 threads, 8 warps) per (32-head tile, token): FP16 Tensor-Core sparse MLA attention over sel_idx.
+// Q = [q_lat (512), q_pe (64)] * scale (D = 576 = 36 * 16); K = [c_kv (512), k_pe (64)]; V = c_kv (512).
+template <bool FP8>
+__global__ void __launch_bounds__(256) dsa_mla_attention_preabsorbed_mma512_kernel(
+    const float* __restrict__ q_lat_in, const float* __restrict__ q_full, const uint8_t* __restrict__ kv_cache,
+    const float* __restrict__ attn_sink, const int32_t* __restrict__ sel_idx, int n_tokens, int n_heads,
+    int qk_nope, int sel_width, uint16_t* __restrict__ o_lat_f16) {
+    extern __shared__ __align__(16) unsigned char smraw[];
+    constexpr int W = 512, R = 64, D = W + R, M = 16 * kDsaMmaG;
+    uint16_t* qh = (uint16_t*) smraw;
+    uint16_t* ks = qh + M * kDsaMmaLd;
+    uint16_t* ph = ks + kDsaMmaCells * kDsaMmaLd;
+    float* sp = (float*) (ph + M * kDsaMmaPLd);   // [2][M][32]
+    float* alpha_s = sp + 2 * M * 32;
+    float* l_s = alpha_s + M;
+
+    const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
+    const int h0 = blockIdx.x * M;
+    const int t = blockIdx.y;
+    const int qd = qk_nope + R;
+    const float scale = rsqrtf((float) qd);
+
+    for (int i = tid; i < M * D; i += 256) {
+        const int h = i / D, e = i - h * D;
+        const int gh = h0 + h;
+        float v = 0.0f;
+        if (gh < n_heads) {
+            if (e < W) v = q_lat_in[((size_t) gh * n_tokens + t) * W + e];
+            else v = q_full[((size_t) t * n_heads + gh) * qd + qk_nope + (e - W)];
+        }
+        qh[h * kDsaMmaLd + e] = __half_as_ushort(f32_to_h_clamped(v * scale));
+    }
+
+    float m[2 * kDsaMmaG], l[2 * kDsaMmaG];
+#pragma unroll
+    for (int hh = 0; hh < 2 * kDsaMmaG; ++hh) {
+        const int gh = h0 + w * 2 * kDsaMmaG + hh;
+        m[hh] = gh < n_heads ? attn_sink[gh] : 0.0f;
+        l[hh] = 1.0f;
+    }
+    if (tid < M) l_s[tid] = 1.0f;
+
+    float acc[8 * kDsaMmaG][4];
+#pragma unroll
+    for (int j = 0; j < 8 * kDsaMmaG; ++j) acc[j][0] = acc[j][1] = acc[j][2] = acc[j][3] = 0.0f;
+
+    const int id = lane >> 3, r8 = lane & 7, rg = w % kDsaMmaG, dq = w / kDsaMmaG;
+    const int kh = (w / kDsaMmaG) & 1, cp = w / (2 * kDsaMmaG);
+    const int32_t* sel = sel_idx + (size_t) t * sel_width;
+
+    // 32 cells * (576 / 8) chunks / 256 threads = 9 chunks per thread
+    constexpr int kPer = kDsaMmaCells * (D / 8) / 256;
+    uint4 pre[kPer];
+    auto fetch = [&](int j0) {
+#pragma unroll
+        for (int k = 0; k < kPer; ++k) {
+            const int i = tid + k * 256, c = i / (D / 8), ch = i - c * (D / 8);
+            const int32_t cell = (j0 + c < sel_width) ? sel[j0 + c] : -1;
+            pre[k] = cell >= 0 ? dsa_fetch_row8<FP8>(kv_cache, (size_t) cell, ch) : make_uint4(0, 0, 0, 0);
+        }
+    };
+
+    if (sel_width > 0 && sel[0] >= 0) fetch(0);
+    for (int j0 = 0; j0 < sel_width; j0 += kDsaMmaCells) {
+        const uint32_t bad = __ballot_sync(0xffffffffu, (j0 + lane >= sel_width) || (sel[j0 + lane] < 0));
+        const int tn = bad ? (__ffs(bad) - 1) : kDsaMmaCells;
+        if (tn == 0) break;
+        __syncthreads();
+#pragma unroll
+        for (int k = 0; k < kPer; ++k) {
+            const int i = tid + k * 256, c = i / (D / 8), ch = i - c * (D / 8);
+            *reinterpret_cast<uint4*>(ks + c * kDsaMmaLd + ch * 8) = pre[k];
+        }
+        __syncthreads();
+        const int jnext = j0 + kDsaMmaCells;
+        if (tn == kDsaMmaCells && jnext < sel_width && sel[jnext] >= 0) fetch(jnext);
+
+        {   // S = Q K^T over D = 576 (18 k-steps of 16 per kh half = 9 pairs of 32)
+            float c[kDsaMmaG][4];
+#pragma unroll
+            for (int nt = 0; nt < kDsaMmaG; ++nt) c[nt][0] = c[nt][1] = c[nt][2] = c[nt][3] = 0.0f;
+#pragma unroll
+            for (int kk = 0; kk < 9; ++kk) {
+                const int kb = (kh * 18 + kk * 2) * 16;
+                uint32_t b[kDsaMmaG][4];
+#pragma unroll
+                for (int nt = 0; nt < kDsaMmaG; ++nt)
+                    ldsm4(b[nt], ks + ((cp * kDsaMmaG + nt) * 8 + r8) * kDsaMmaLd + kb + id * 8);
+#pragma unroll
+                for (int s2 = 0; s2 < 2; ++s2) {
+                    const int kd = kb + s2 * 16;
+                    uint32_t ah[4];
+                    ldsm4(ah, qh + (rg * 16 + (id & 1) * 8 + r8) * kDsaMmaLd + kd + (id >> 1) * 8);
+#pragma unroll
+                    for (int nt = 0; nt < kDsaMmaG; ++nt) mma16816h(c[nt], ah, b[nt][2 * s2], b[nt][2 * s2 + 1]);
+                }
+            }
+            const int row = rg * 16 + (lane >> 2);
+#pragma unroll
+            for (int nt = 0; nt < kDsaMmaG; ++nt) {
+                const int col = (cp * kDsaMmaG + nt) * 8 + (lane & 3) * 2;
+                sp[(kh * M + row) * 32 + col] = c[nt][0];
+                sp[(kh * M + row) * 32 + col + 1] = c[nt][1];
+                sp[(kh * M + row + 8) * 32 + col] = c[nt][2];
+                sp[(kh * M + row + 8) * 32 + col + 1] = c[nt][3];
+            }
+        }
+        __syncthreads();
+
+        // Online softmax: 1 lane per key in the 32-key tile
+#pragma unroll
+        for (int hh = 0; hh < 2 * kDsaMmaG; ++hh) {
+            const int h = w * 2 * kDsaMmaG + hh;
+            const bool valid = lane < tn;
+            const float sc = valid ? sp[h * 32 + lane] + sp[(M + h) * 32 + lane] : -INFINITY;
+            const float mx = warp_max(sc);
+            const float nm = fmaxf(m[hh], mx);
+            const float alpha = expf(m[hh] - nm);
+            const float pr = valid ? expf(sc - nm) : 0.0f;
+            const float sum = warp_sum(pr);
+            l[hh] = l[hh] * alpha + sum;
+            m[hh] = nm;
+            ph[h * kDsaMmaPLd + lane] = __half_as_ushort(__float2half_rn(pr));
+            if (lane == 0) {
+                alpha_s[h] = alpha;
+                l_s[h] = l[hh];
+            }
+        }
+        __syncthreads();
+
+        // O = O * alpha + P V (V is the leading W = 512 c_kv columns of ks)
+        {
+            const float a0 = alpha_s[rg * 16 + (lane >> 2)], a1 = alpha_s[rg * 16 + (lane >> 2) + 8];
+#pragma unroll
+            for (int j = 0; j < 8 * kDsaMmaG; ++j) {
+                acc[j][0] *= a0; acc[j][1] *= a0;
+                acc[j][2] *= a1; acc[j][3] *= a1;
+            }
+#pragma unroll
+            for (int s2 = 0; s2 < 2; ++s2) {
+                uint32_t ah[4];
+                ldsm4(ah, ph + (rg * 16 + (id & 1) * 8 + r8) * kDsaMmaPLd + s2 * 16 + (id >> 1) * 8);
+#pragma unroll
+                for (int jj = 0; jj < 4 * kDsaMmaG; ++jj) {
+                    uint32_t b[4];
+                    ldsm4t(b, ks + (s2 * 16 + (id & 1) * 8 + r8) * kDsaMmaLd + dq * (W / (2 * kDsaMmaG)) + jj * 16 +
+                                      (id >> 1) * 8);
+                    mma16816h(acc[2 * jj], ah, b[0], b[1]);
+                    mma16816h(acc[2 * jj + 1], ah, b[2], b[3]);
+                }
+            }
+        }
+        if (tn < kDsaMmaCells) break;
+    }
+
+    __syncthreads();
+    const int row = rg * 16 + (lane >> 2);
+    const int g0 = h0 + row, g1 = h0 + row + 8;
+    const float i0 = 1.0f / l_s[row], i1 = 1.0f / l_s[row + 8];
+#pragma unroll
+    for (int j = 0; j < 8 * kDsaMmaG; ++j) {
+        const int d = dq * (W / (2 * kDsaMmaG)) + j * 8 + (lane & 3) * 2;
+        if (g0 < n_heads) {
+            uint16_t* o0 = o_lat_f16 + ((size_t) g0 * n_tokens + t) * W + d;
+            o0[0] = __half_as_ushort(f32_to_h_clamped(acc[j][0] * i0));
+            o0[1] = __half_as_ushort(f32_to_h_clamped(acc[j][1] * i0));
+        }
+        if (g1 < n_heads) {
+            uint16_t* o1 = o_lat_f16 + ((size_t) g1 * n_tokens + t) * W + d;
+            o1[0] = __half_as_ushort(f32_to_h_clamped(acc[j][2] * i1));
+            o1[1] = __half_as_ushort(f32_to_h_clamped(acc[j][3] * i1));
+        }
+    }
+}
+
+#endif  // __CUDA_ARCH__ >= 800
+
 // Dequantizes `n_keys` rows of `idx_k_cache[k0 .. k0+n_keys)` into BF16 `[n_keys, idx_dim]` for Tensor-Core GEMM.
 // Every MXFP4 E2M1 value (3-bit mantissa, 8-bit UE8M0 exponent) is bit-exact in BF16 with zero overflow/underflow.
 __global__ void dsa_dequant_idx_k_bf16_kernel(const uint8_t* __restrict__ idx_k_cache, int k0, int idx_dim, bool fp8,
@@ -927,10 +1155,10 @@ void dsa_qkv_rope_and_store(float* q, const float* kv_a, const float* kv_norm_w,
                             uint8_t* kv_cache, bool fp8, void* stream) {
     if (n_tokens <= 0) return;
     cudaStream_t st = (cudaStream_t) stream;
-    dsa_q_rope_kernel<<<dim3(n_heads, n_tokens), 32, 0, st>>>(q, pos, n_heads, qk_nope, qk_rope, rt);
+    bk::launch_pdl(dsa_q_rope_kernel, dim3(n_heads, n_tokens), dim3(32), 0, st, q, pos, n_heads, qk_nope, qk_rope, rt);
     const size_t smem = (size_t) (kv_lora + qk_rope + 16) * sizeof(float);
-    dsa_kv_store_kernel<<<n_tokens, 256, smem, st>>>(kv_a, kv_norm_w, pos, kv_lora, qk_rope, rms_eps, rt, kv_cache,
-                                                     fp8);
+    bk::launch_pdl(dsa_kv_store_kernel, dim3((unsigned) n_tokens), dim3(256), smem, st, kv_a, kv_norm_w, pos, kv_lora,
+                   qk_rope, rms_eps, rt, kv_cache, fp8);
 }
 
 void dsa_indexer_prepare(float* iq, float* ik, const float* k_norm_w, const float* k_norm_b, const int32_t* pos,
@@ -941,13 +1169,14 @@ void dsa_indexer_prepare(float* iq, float* ik, const float* k_norm_w, const floa
     // LayerNorm on ik in-place
     layernorm_f32(ik, k_norm_w, k_norm_b, n_tokens, idx_dim, eps, ik, stream);
     // Partial NeoX RoPE on leading rope_dim (64) dims of iq and ik
-    neox_partial_rope_kernel<<<dim3(idx_heads, n_tokens), 32, 0, st>>>(iq, pos, idx_heads, idx_dim, rope_dim, rt);
-    neox_partial_rope_kernel<<<dim3(1, n_tokens), 32, 0, st>>>(ik, pos, 1, idx_dim, rope_dim, rt);
+    bk::launch_pdl(neox_partial_rope_kernel, dim3(idx_heads, n_tokens), dim3(32), 0, st, iq, pos, idx_heads, idx_dim,
+                   rope_dim, rt);
+    bk::launch_pdl(neox_partial_rope_kernel, dim3(1, n_tokens), dim3(32), 0, st, ik, pos, 1, idx_dim, rope_dim, rt);
     // Orthonormal 128-dim Walsh-Hadamard transform on iq and ik
     hadamard_128_f32(iq, n_tokens * idx_heads, stream);
     hadamard_128_f32(ik, n_tokens, stream);
     // Store ik into indexer K cache
-    store_idx_k_kernel<<<n_tokens, 128, 0, st>>>(ik, pos, idx_dim, idx_k_cache, fp8);
+    bk::launch_pdl(store_idx_k_kernel, dim3((unsigned) n_tokens), dim3(128), 0, st, ik, pos, idx_dim, idx_k_cache, fp8);
 }
 
 void dsa_indexer_topk_merge(const float* iq, const float* iweights, const uint8_t* idx_k_cache, const int32_t* pos,
@@ -957,14 +1186,14 @@ void dsa_indexer_topk_merge(const float* iq, const float* iweights, const uint8_
     cudaStream_t st = (cudaStream_t) stream;
     const int xblocks = n_tokens <= 2 ? 128 : 64;
     if (idx_dim == 128 && idx_heads <= 64) {
-        dsa_indexer_score_fast128_kernel<<<dim3(xblocks, n_tokens), 256, 0, st>>>(
-            iq, iweights, idx_k_cache, pos, idx_heads, top_k, win_size, fp8, scores_buf, scores_stride);
+        bk::launch_pdl(dsa_indexer_score_fast128_kernel, dim3(xblocks, n_tokens), dim3(256), 0, st, iq, iweights,
+                       idx_k_cache, pos, idx_heads, top_k, win_size, fp8, scores_buf, scores_stride);
     } else {
         dsa_indexer_score_kernel<<<dim3(xblocks, n_tokens), 256, 0, st>>>(
             iq, iweights, idx_k_cache, pos, idx_heads, idx_dim, top_k, win_size, fp8, scores_buf, scores_stride);
     }
-    dsa_indexer_select_cached_kernel<<<n_tokens, 256, 0, st>>>(
-        scores_buf, scores_stride, pos, top_k, win_size, out_idx);
+    bk::launch_pdl(dsa_indexer_select_cached_kernel, dim3((unsigned) n_tokens), dim3(256), 0, st, scores_buf,
+                   scores_stride, pos, top_k, win_size, out_idx);
 }
 
 void dsa_dequant_idx_k_bf16(const uint8_t* idx_k_cache, int k0, int n_keys, int idx_dim, bool fp8, uint16_t* k_bf16,
@@ -1028,8 +1257,30 @@ void dsa_mla_attention_preabsorbed(const float* q_lat, const float* q_full, cons
                                    int qk_nope, int qk_rope, int kv_lora, int sel_width, bool fp8,
                                    uint16_t* o_lat_f16, void* stream) {
     if (n_tokens <= 0) return;
-    (void) qk_rope;
-    (void) kv_lora;
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+    if (n_tokens > 8 && kv_lora == 512 && qk_rope == 64) {
+        // the dynamic shared-memory opt-in and the sm_80+ check, once per device and instantiation; a card that
+        // rejects either keeps the one-block-a-head-group kernel
+        static basalt::kernels::mma_f16::MmaSmemCache smem_cache[2];
+        const bool mma_usable =
+            fp8 ? basalt::kernels::mma_f16::mma_smem_ready(smem_cache[1],
+                                                           dsa_mla_attention_preabsorbed_mma512_kernel<true>,
+                                                           dsa_mma512_smem())
+                : basalt::kernels::mma_f16::mma_smem_ready(smem_cache[0],
+                                                           dsa_mla_attention_preabsorbed_mma512_kernel<false>,
+                                                           dsa_mma512_smem());
+        if (mma_usable) {
+            const dim3 grid((n_heads + 16 * kDsaMmaG - 1) / (16 * kDsaMmaG), n_tokens);
+            if (fp8)
+                dsa_mla_attention_preabsorbed_mma512_kernel<true><<<grid, 256, dsa_mma512_smem(), (cudaStream_t) stream>>>(
+                    q_lat, q_full, kv_cache, attn_sink, sel_idx, n_tokens, n_heads, qk_nope, sel_width, o_lat_f16);
+            else
+                dsa_mla_attention_preabsorbed_mma512_kernel<false><<<grid, 256, dsa_mma512_smem(), (cudaStream_t) stream>>>(
+                    q_lat, q_full, kv_cache, attn_sink, sel_idx, n_tokens, n_heads, qk_nope, sel_width, o_lat_f16);
+            return;
+        }
+    }
+#endif
     dsa_mla_attention_preabsorbed_gqa512_kernel<<<dim3((n_heads + 7) / 8, n_tokens), 256, 0, (cudaStream_t) stream>>>(
         q_lat, q_full, kv_cache, attn_sink, sel_idx, n_tokens, n_heads, qk_nope, sel_width, fp8, o_lat_f16);
 }
@@ -1173,6 +1424,7 @@ __global__ void __launch_bounds__(256) dsa_attention_split_fp8_kernel(const floa
                                                                       int sel_width, int n_split,
                                                                       float* __restrict__ part) {
     constexpr int kRope = 64, kLora = 512, kQd = kNope + kRope;
+    bk::pdl_wait();
     const int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
     const int h = blockIdx.x * 8 + wid;
     const int s = blockIdx.y, t = blockIdx.z;
@@ -1320,7 +1572,7 @@ __global__ void __launch_bounds__(128) dsa_absorb4_kernel(const float* __restric
     dst[3] = a3;
 }
 
-// Block (h, t): o_lat of head h from its splits, then o = W_UV o_lat (a row per thread).
+// Block (h, s): o_lat of head h from its splits, then o = W_UV o_lat (a row per thread).
 template <int kNope, int kVdim>
 __global__ void dsa_split_combine_kernel(const float* __restrict__ part, const uint8_t* __restrict__ kv_b_q8,
                                          int n_heads, int n_split, float* __restrict__ out) {
@@ -1351,6 +1603,140 @@ __global__ void dsa_split_combine_kernel(const float* __restrict__ part, const u
     for (int r = threadIdx.x; r < kVdim; r += blockDim.x) orow[r] = q8_0_row_dot(w_uv + (size_t) r * kQ8RowBytes, o_lat, kLora);
 }
 
+// ---- the FP8 decode window (n_tokens <= 8): W_UK and W_UV read once for the whole window ----------------------
+//
+// dsa_absorb4_kernel and dsa_split_combine_kernel launch one block per (head, token), so a T-token window re-read
+// kv_b_q8 (15.6 MB a layer) T times with per-column strided byte loads. These two kernels read it ONCE with 16-byte
+// __ldcs loads staged into shared memory and carry one accumulator per token in registers. Every column's and every
+// row's sum keeps dsa_absorb4_kernel's / q8_0_row_dot's exact FP32 layout (the row-ordered fmaf(q_nope, d * q8, acc)
+// and the k-ordered per-Q8_0-block sums accumulated in order), so the results are the same bits, not merely within
+// the parity tolerance; nothing is quantized.
+
+// Block (h, s): q_lat of head h, columns 256s..256s+255, for ALL tokens. One column a thread, the eight Q8_0 blocks
+// of a row the block covers (272 bytes) staged eight rows at a time.
+template <int kNope, int kVdim>
+__global__ void __launch_bounds__(256) dsa_absorb_multi_kernel(const float* __restrict__ q,
+                                                               const uint8_t* __restrict__ kv_b_q8, int n_heads,
+                                                               int n_tokens, float* __restrict__ q_lat) {
+    constexpr int kRope = 64, kLora = 512, kQd = kNope + kRope;
+    constexpr size_t kQ8RowBytes = (kLora / 32) * 34;   // 544 a row
+    constexpr int kSlice = 8 * 34;                      // 272: the block's Q8_0 bytes of a row (17 uint4)
+    constexpr int kTile = 8;                            // rows a pass: 2176 B = 136 uint4
+    const int h = blockIdx.x, s = blockIdx.y;
+    const int tid = threadIdx.x;
+    bk::pdl_wait();
+    __shared__ float q_nope[8][kNope];
+    __shared__ __align__(16) uint8_t tile[kTile][kSlice];
+    for (int t = 0; t < n_tokens; ++t) {
+        const float* qrow = q + ((size_t) t * n_heads + h) * kQd;
+        for (int i = tid; i < kNope; i += blockDim.x) q_nope[t][i] = qrow[i];
+    }
+    const uint8_t* w_uk = kv_b_q8 + (size_t) h * (size_t) (kNope + kVdim) * kQ8RowBytes + (size_t) s * kSlice;
+    const int lb = tid >> 5, lc = tid & 31;   // the thread's Q8_0 block in the slice and its column in it
+    float acc[8];
+#pragma unroll
+    for (int t = 0; t < 8; ++t) acc[t] = 0.0f;
+    for (int r0 = 0; r0 < kNope; r0 += kTile) {
+        uint4* dst = reinterpret_cast<uint4*>(&tile[0][0]);
+        for (int i = tid; i < kTile * (kSlice / 16); i += blockDim.x) {
+            const int rr = i / (kSlice / 16);
+            dst[i] = __ldcs(reinterpret_cast<const uint4*>(w_uk + (size_t) (r0 + rr) * kQ8RowBytes) + (i - rr * (kSlice / 16)));
+        }
+        __syncthreads();
+        for (int rr = 0; rr < kTile; ++rr) {
+            const uint8_t* b = &tile[rr][lb * 34];
+            const float d = __half2float(*reinterpret_cast<const __half*>(b));
+            const float w = d * (float) reinterpret_cast<const int8_t*>(b + 2)[lc];
+            const int r = r0 + rr;
+#pragma unroll
+            for (int t = 0; t < 8; ++t) {
+                if (t >= n_tokens) break;
+                acc[t] = fmaf(q_nope[t][r], w, acc[t]);
+            }
+        }
+        __syncthreads();
+    }
+    for (int t = 0; t < n_tokens; ++t)
+        q_lat[((size_t) t * n_heads + h) * kLora + 256 * s + tid] = acc[t];
+}
+
+// Block (h, t): o_lat of head h from its splits (dsa_split_combine_kernel's first half, the same bits), written to
+// the window's o_lat buffer (callers pass the dead q_lat: it holds n_tokens <= 8 x n_heads x 512 floats).
+__global__ void dsa_split_reduce_kernel(const float* __restrict__ part, int n_heads, int n_split,
+                                        float* __restrict__ o_lat) {
+    constexpr int kLora = 512;
+    const int h = blockIdx.x, t = blockIdx.y;
+    bk::pdl_wait();
+    const float* src = part + ((size_t) t * n_heads + h) * n_split * kAttnPartFloats;
+    float M = -INFINITY;
+    for (int s = 0; s < n_split; ++s) M = fmaxf(M, src[(size_t) s * kAttnPartFloats]);
+    float L = 0.0f;
+    for (int s = 0; s < n_split; ++s) {
+        const float* ps = src + (size_t) s * kAttnPartFloats;
+        if (ps[1] > 0.0f) L += ps[1] * expf(ps[0] - M);
+    }
+    const float inv = 1.0f / L;
+    float* dst = o_lat + ((size_t) t * n_heads + h) * kLora;
+    for (int c = threadIdx.x; c < kLora; c += blockDim.x) {
+        float o = 0.0f;
+        for (int s = 0; s < n_split; ++s) {
+            const float* ps = src + (size_t) s * kAttnPartFloats;
+            if (ps[1] > 0.0f) o = fmaf(ps[2 + c], expf(ps[0] - M), o);
+        }
+        dst[c] = o * inv;
+    }
+}
+
+// Block (h, tile): o = W_UV o_lat for rows tile*16..tile*16+15 of head h and ALL tokens, the W_UV rows (16 x 544 B,
+// contiguous) and the tokens' o_lat rows staged in shared memory. A warp takes two rows (a half-warp each): its 16
+// lanes one Q8_0 block each, its lane 0 the row's 16 block sums in order (q8_0_row_dot's bits).
+template <int kNope, int kVdim>
+__global__ void __launch_bounds__(256) dsa_uv_multi_kernel(const float* __restrict__ o_lat,
+                                                           const uint8_t* __restrict__ kv_b_q8, int n_heads,
+                                                           int n_tokens, float* __restrict__ out) {
+    constexpr int kLora = 512;
+    constexpr size_t kQ8RowBytes = (kLora / 32) * 34;
+    constexpr int kRows = 16;   // 16 * 544 = 8704 B
+    const int h = blockIdx.x, r0 = blockIdx.y * kRows;
+    const int tid = threadIdx.x;
+    bk::pdl_wait();
+    __shared__ __align__(16) uint8_t wt[kRows][kQ8RowBytes];
+    __shared__ float xt[8][kLora / 32][33];   // o_lat[t][32b + k] (padded: the lanes' b-stride stays bank-free)
+    const uint8_t* w_uv = kv_b_q8 + ((size_t) h * (size_t) (kNope + kVdim) + kNope + (size_t) r0) * kQ8RowBytes;
+    uint4* dst = reinterpret_cast<uint4*>(&wt[0][0]);
+    for (int i = tid; i < kRows * (int) (kQ8RowBytes / 16); i += blockDim.x)
+        dst[i] = __ldcs(reinterpret_cast<const uint4*>(w_uv) + i);
+    for (int t = 0; t < n_tokens; ++t) {
+        const float* src = o_lat + ((size_t) t * n_heads + h) * kLora;
+        for (int c = tid; c < kLora; c += blockDim.x) xt[t][c >> 5][c & 31] = src[c];
+    }
+    __syncthreads();
+    const int wid = tid >> 5, lane = tid & 31;
+    const int row = 2 * wid + (lane >> 4);   // warp wid: rows 2wid (lanes 0..15) and 2wid+1 (lanes 16..31)
+    const int b = lane & 15;
+    const uint8_t* blk = &wt[row][b * 34];
+    const float d = __half2float(*reinterpret_cast<const __half*>(blk));
+    const int8_t* q = reinterpret_cast<const int8_t*>(blk + 2);
+    float s[8];
+#pragma unroll
+    for (int t = 0; t < 8; ++t) {
+        s[t] = 0.0f;
+        if (t >= n_tokens) break;
+#pragma unroll
+        for (int k = 0; k < 32; ++k) s[t] = fmaf((float) q[k], xt[t][b][k], s[t]);
+    }
+    const int base = lane & 16;   // the half-warp's lane 0, which writes the row
+#pragma unroll
+    for (int t = 0; t < 8; ++t) {
+        if (t >= n_tokens) break;
+        float acc = 0.0f;
+#pragma unroll
+        for (int bb = 0; bb < 16; ++bb)
+            acc = fmaf(__shfl_sync(0xffffffffu, d, base | bb), __shfl_sync(0xffffffffu, s[t], base | bb), acc);
+        if (lane == base) out[((size_t) t * n_heads + h) * kVdim + r0 + row] = acc;
+    }
+}
+
 }  // namespace
 
 bool dsa_mla_attention_split(const float* q, const uint8_t* kv_cache, const void* kv_b_q8, const float* attn_sink,
@@ -1370,6 +1756,17 @@ bool dsa_mla_attention_split(const float* q, const uint8_t* kv_cache, const void
         return true;
     }
     const int ns = kAttnSplitSlots / n_tokens;   // the part buffer holds kAttnSplitSlots rows x splits
+    if (n_tokens <= 8) {   // the window reads kv_b_q8 once: absorb and W_UV run over all T tokens, and o_lat reuses
+                           // the q_lat buffer, dead once the attention kernel is done (8 x n_heads x 512 floats)
+        bk::launch_pdl(dsa_absorb_multi_kernel<192, 256>, dim3(n_heads, 2), dim3(256), 0, st, q, w, n_heads, n_tokens,
+                       q_lat);
+        bk::launch_pdl(dsa_attention_split_fp8_kernel<192, 4>, dim3((n_heads + 7) / 8, ns, n_tokens), dim3(256), 0, st,
+                       q, q_lat, kv_cache, attn_sink, sel_idx, pos, n_heads, sel_width, ns, part);
+        bk::launch_pdl(dsa_split_reduce_kernel, dim3(n_heads, n_tokens), dim3(256), 0, st, part, n_heads, ns, q_lat);
+        bk::launch_pdl(dsa_uv_multi_kernel<192, 256>, dim3(n_heads, 256 / 16), dim3(256), 0, st, q_lat, w, n_heads,
+                       n_tokens, out);
+        return true;
+    }
     dsa_absorb4_kernel<192, 256><<<dim3(n_heads, n_tokens), 128, 0, st>>>(q, w, n_heads, q_lat);
     dsa_attention_split_fp8_kernel<192, 4><<<dim3((n_heads + 7) / 8, ns, n_tokens), 256, 0, st>>>(
         q, q_lat, kv_cache, attn_sink, sel_idx, pos, n_heads, sel_width, ns, part);

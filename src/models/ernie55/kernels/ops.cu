@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
+#include <cstring>
 #include <stdexcept>
 
 namespace basalt::models::ernie55 {
@@ -175,6 +176,129 @@ __global__ void mhc_coef_ernie_kernel(const float* __restrict__ ws, const float*
     if (lane < 16) out[8 + lane] = v;
 }
 
+// Single-pass prefill mHC mixes: 1 CTA (8 warps = 256 threads) processes up to 8 tokens simultaneously, reading x
+// ONCE from VRAM (instead of 24x in mhc_partial_kernel) and hc_fn ONCE per 8 tokens from L2, then computing the exact
+// ERNIE RMS + Sinkhorn-Knopp coefficients in-register without touching workspace memory.
+__global__ void __launch_bounds__(256) mhc_mixes_prefill_kernel(const float* __restrict__ x,
+                                                                const float* __restrict__ fn,
+                                                                const float* __restrict__ scale,
+                                                                const float* __restrict__ base, int n_tokens, int flat,
+                                                                float rms_eps, float hc_eps, int sinkhorn_iters,
+                                                                float* __restrict__ coef) {
+    constexpr int kBT = 8;
+    const int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
+    const int t0 = blockIdx.x * kBT;
+    const int bt_n = min(kBT, n_tokens - t0);
+    const int n4 = flat >> 2;
+
+    __shared__ float4 sm_x[kBT][64];
+    __shared__ float sm_dot[kBT][kHcCoef];
+    __shared__ float sm_ss[kBT];
+
+    float dot[3][kBT];
+#pragma unroll
+    for (int j = 0; j < 3; ++j)
+#pragma unroll
+        for (int b = 0; b < kBT; ++b) dot[j][b] = 0.0f;
+    float ss_acc = 0.0f;
+
+    const float4* x_w = (wid < bt_n) ? reinterpret_cast<const float4*>(x + (size_t) (t0 + wid) * flat) : nullptr;
+    const float4* fn0 = reinterpret_cast<const float4*>(fn + (size_t) (wid * 3 + 0) * flat);
+    const float4* fn1 = reinterpret_cast<const float4*>(fn + (size_t) (wid * 3 + 1) * flat);
+    const float4* fn2 = reinterpret_cast<const float4*>(fn + (size_t) (wid * 3 + 2) * flat);
+
+    for (int k4 = 0; k4 < n4; k4 += 64) {
+        if (x_w) {
+            const float4 a0 = x_w[k4 + lane];
+            const float4 a1 = x_w[k4 + lane + 32];
+            sm_x[wid][lane] = a0;
+            sm_x[wid][lane + 32] = a1;
+            ss_acc = fmaf(a0.x, a0.x, ss_acc); ss_acc = fmaf(a0.y, a0.y, ss_acc);
+            ss_acc = fmaf(a0.z, a0.z, ss_acc); ss_acc = fmaf(a0.w, a0.w, ss_acc);
+            ss_acc = fmaf(a1.x, a1.x, ss_acc); ss_acc = fmaf(a1.y, a1.y, ss_acc);
+            ss_acc = fmaf(a1.z, a1.z, ss_acc); ss_acc = fmaf(a1.w, a1.w, ss_acc);
+        } else {
+            sm_x[wid][lane] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            sm_x[wid][lane + 32] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+        __syncthreads();
+
+        const float4 w0a = fn0[k4 + lane], w0b = fn0[k4 + lane + 32];
+        const float4 w1a = fn1[k4 + lane], w1b = fn1[k4 + lane + 32];
+        const float4 w2a = fn2[k4 + lane], w2b = fn2[k4 + lane + 32];
+#pragma unroll
+        for (int b = 0; b < kBT; ++b) {
+            const float4 xa = sm_x[b][lane];
+            const float4 xb = sm_x[b][lane + 32];
+            dot[0][b] = fmaf(xa.x, w0a.x, dot[0][b]); dot[0][b] = fmaf(xa.y, w0a.y, dot[0][b]);
+            dot[0][b] = fmaf(xa.z, w0a.z, dot[0][b]); dot[0][b] = fmaf(xa.w, w0a.w, dot[0][b]);
+            dot[0][b] = fmaf(xb.x, w0b.x, dot[0][b]); dot[0][b] = fmaf(xb.y, w0b.y, dot[0][b]);
+            dot[0][b] = fmaf(xb.z, w0b.z, dot[0][b]); dot[0][b] = fmaf(xb.w, w0b.w, dot[0][b]);
+
+            dot[1][b] = fmaf(xa.x, w1a.x, dot[1][b]); dot[1][b] = fmaf(xa.y, w1a.y, dot[1][b]);
+            dot[1][b] = fmaf(xa.z, w1a.z, dot[1][b]); dot[1][b] = fmaf(xa.w, w1a.w, dot[1][b]);
+            dot[1][b] = fmaf(xb.x, w1b.x, dot[1][b]); dot[1][b] = fmaf(xb.y, w1b.y, dot[1][b]);
+            dot[1][b] = fmaf(xb.z, w1b.z, dot[1][b]); dot[1][b] = fmaf(xb.w, w1b.w, dot[1][b]);
+
+            dot[2][b] = fmaf(xa.x, w2a.x, dot[2][b]); dot[2][b] = fmaf(xa.y, w2a.y, dot[2][b]);
+            dot[2][b] = fmaf(xa.z, w2a.z, dot[2][b]); dot[2][b] = fmaf(xa.w, w2a.w, dot[2][b]);
+            dot[2][b] = fmaf(xb.x, w2b.x, dot[2][b]); dot[2][b] = fmaf(xb.y, w2b.y, dot[2][b]);
+            dot[2][b] = fmaf(xb.z, w2b.z, dot[2][b]); dot[2][b] = fmaf(xb.w, w2b.w, dot[2][b]);
+        }
+        __syncthreads();
+    }
+
+    ss_acc = warp_sum(ss_acc);
+    if (lane == 0) sm_ss[wid] = ss_acc;
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+#pragma unroll
+        for (int b = 0; b < kBT; ++b) {
+            const float s = warp_sum(dot[j][b]);
+            if (lane == 0) sm_dot[b][wid * 3 + j] = s;
+        }
+    }
+    __syncthreads();
+
+    if (wid >= bt_n) return;
+    const float inv_rms = 1.0f / (sqrtf(sm_ss[wid] / (float) flat) + rms_eps);
+    const float mix_val = (lane < kHcCoef) ? (sm_dot[wid][lane] * inv_rms) : 0.0f;
+    float* out = coef + (size_t) (t0 + wid) * kHcCoef;
+    if (lane < 4) {
+        out[lane] = sigmoidf_ieee(mix_val * scale[0] + base[lane]) + hc_eps;
+    } else if (lane < 8) {
+        out[lane] = sigmoidf_ieee(mix_val * scale[1] + base[lane]) * 2.0f;
+    }
+    const int r = (lane >> 2) & 3, c = lane & 3;
+    const unsigned all = 0xffffffffu;
+    const float m_comb = sm_dot[wid][8 + (lane & 15)] * inv_rms;
+    float v = m_comb * scale[2] + base[8 + (lane & 15)];
+    const auto row = [&](float x_, int j) { return __shfl_sync(all, x_, (lane & 16) | (r << 2) | j); };
+    const auto col = [&](float x_, int i) { return __shfl_sync(all, x_, (lane & 16) | (i << 2) | c); };
+    {
+        const float m = fmaxf(fmaxf(row(v, 0), row(v, 1)), fmaxf(row(v, 2), row(v, 3)));
+        v = expf(v - m);
+        float s = 0.f;
+        s += row(v, 0);
+        s += row(v, 1);
+        s += row(v, 2);
+        s += row(v, 3);
+        const float inv = 1.0f / s;
+        v = v * inv + hc_eps;
+    }
+    {
+        const float cs = col(v, 0) + col(v, 1) + col(v, 2) + col(v, 3) + hc_eps;
+        v *= 1.0f / cs;
+    }
+    for (int it = 1; it < sinkhorn_iters; ++it) {
+        const float rs = row(v, 0) + row(v, 1) + row(v, 2) + row(v, 3) + hc_eps;
+        v *= 1.0f / rs;
+        const float cs = col(v, 0) + col(v, 1) + col(v, 2) + col(v, 3) + hc_eps;
+        v *= 1.0f / cs;
+    }
+    if (lane < 16) out[8 + lane] = v;
+}
+
 __global__ void mhc_contract_coef_kernel(const float* __restrict__ ws, const float* __restrict__ scale,
                                          const float* __restrict__ base, int flat, float rms_eps, float hc_eps,
                                          float* __restrict__ coef4) {
@@ -289,19 +413,58 @@ __global__ void situ_glu_kernel(const float* gate, const float* up, int64_t n,
     out[i] = __fmul_rn(sg, su);
 }
 
-// One block (256 threads) per token: split-feature sigmoid sum + bias-corrected top-K + renorm + per-expert scale.
-// Thread i asks the copy engine of the SM (cp.async.bulk.prefetch) for pieces i, i + 256, ... of each span, into L2.
-__global__ void l2_prefetch_kernel(L2Spans s) {
-    constexpr uint32_t kPiece = 32u << 10;
+// The words of a host window's plan, travelling in the kernel's parameters to a fixed device buffer (stream order,
+// no copy-engine job).
+struct PutWords {
+    int w[kPutWords];
+};
+
+__global__ void put_words_kernel(const PutWords s, int* dst, int n) {
+    for (int i = threadIdx.x; i < n; i += blockDim.x) dst[i] = s.w[i];
+}
+
+__global__ void wait_word_mark_kernel(const volatile uint32_t* word, uint32_t value, volatile uint32_t* mark) {
+    while (*word != value) __nanosleep(100);
+    __threadfence_system();
+    *mark = value;
+}
+
+constexpr int kReadAheadBlocks = 32;              // blocks that request the ranges
+constexpr uint64_t kReadAheadStep = 128 << 10;    // bytes a block requests before it looks at the mark again
+
+// Block b requests steps b, b + blocks, ... of the ranges laid end to end, a step's pieces as bulk L2 prefetches; it then
+// reads the step's last 16 bytes (they land once the step is in L2), so each block keeps one step in flight.
+__device__ void l2_read_ahead_block(const L2Ranges& r, uint32_t* mark, uint32_t value, int b, int blocks) {
+    uint64_t total = 0;
+    for (int i = 0; i < kL2Ranges; ++i) total += r.n[i];
+    uint32_t acc = 0;
+    for (uint64_t o0 = (uint64_t) b * kReadAheadStep; o0 < total && *(volatile uint32_t*) mark != value;
+         o0 += (uint64_t) blocks * kReadAheadStep) {
+        const uint64_t o1 = min(o0 + kReadAheadStep, total);
+        const char* last = nullptr;
+        for (uint64_t o = o0; o < o1;) {
+            int i = 0;
+            uint64_t ro = o;
+            while (i < kL2Ranges - 1 && ro >= r.n[i]) {
+                ro -= r.n[i];
+                ++i;
+            }
+            const uint64_t take = min(min(o1 - o, r.n[i] - ro), (uint64_t) 32768);
+            const char* src = (const char*) r.p[i] + ro;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    for (int i = 0; i < s.n; ++i) {
-        const char* base = static_cast<const char*>(s.ptr[i]);
-        for (uint32_t off = threadIdx.x * kPiece; off < s.bytes[i]; off += blockDim.x * kPiece) {
-            const uint32_t n = min(kPiece, s.bytes[i] - off) & ~15u;
-            if (n) asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(base + off), "r"(n) : "memory");
-        }
-    }
+            asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(src), "r"((unsigned) take) : "memory");
 #endif
+            last = src + take - 16;
+            o += take;
+        }
+        const uint4 w = __ldcg((const uint4*) last);
+        acc ^= w.x ^ w.y ^ w.z ^ w.w;
+    }
+    if (acc == 0x9e3779b9u && value == 0x9e3779b9u) mark[1] = acc;   // keeps the reads (never in practice)
+}
+
+__global__ void __launch_bounds__(32) l2_read_ahead_kernel(const L2Ranges r, uint32_t* mark, uint32_t value) {
+    if (threadIdx.x == 0) l2_read_ahead_block(r, mark, value, (int) blockIdx.x, (int) gridDim.x);
 }
 
 __global__ void bf16_widen_kernel(const uint16_t* __restrict__ in, float* __restrict__ out, int64_t n) {
@@ -537,6 +700,7 @@ __global__ void sigmoid_gate_mul_kernel(float* __restrict__ z, const float* __re
 
 __global__ void layernorm_kernel(const float* __restrict__ x, const float* __restrict__ w,
                                  const float* __restrict__ b, int dim, float eps, float* __restrict__ out) {
+    bk::pdl_wait();
     const int t = blockIdx.x;
     const int tid = threadIdx.x;
     __shared__ float red[8];
@@ -571,6 +735,7 @@ __global__ void hadamard_128_kernel(float* __restrict__ x) {
     __shared__ float s[128];
     const int row = blockIdx.x;
     const int tid = threadIdx.x;
+    bk::pdl_wait();   // the row it transforms stands where an earlier kernel wrote
     s[tid] = x[(size_t) row * 128 + tid];
     __syncthreads();
 #pragma unroll
@@ -649,6 +814,11 @@ void mhc_mixes(const float* x, const float* hc_fn, const float* hc_scale, const 
     const int flat = kHcMult * n_embd;
     if (flat % (kHcSplits * 4) || sinkhorn_iters < 1) throw std::invalid_argument("ernie55 mhc_mixes: geometry");
     cudaStream_t st = (cudaStream_t) stream;
+    if (n_tokens > 8 && (flat % 256) == 0) {
+        mhc_mixes_prefill_kernel<<<(n_tokens + 7) / 8, 256, 0, st>>>(
+            x, hc_fn, hc_scale, hc_base, n_tokens, flat, rms_eps, hc_eps, sinkhorn_iters, coef);
+        return;
+    }
     bk::launch_pdl(mhc_partial_kernel, dim3(kHcSplits, kHcCoef, n_tokens), dim3(kThreads), 0, st, x, hc_fn, flat, kHcCoef, workspace);
     bk::launch_pdl(mhc_coef_ernie_kernel, dim3(n_tokens), dim3(32), 0, st, (const float*) workspace, hc_scale, hc_base, flat,
                    rms_eps, hc_eps, sinkhorn_iters, coef);
@@ -696,9 +866,20 @@ void situ_glu_f32(const float* gate, const float* up, int n_tokens, int n_ff, fl
                    linear_beta, out);
 }
 
-void l2_prefetch(const L2Spans& spans, void* stream) {
-    if (spans.n <= 0) return;
-    l2_prefetch_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(spans);
+void put_words(const void* src, void* dst, int n_words, void* stream) {
+    if (n_words <= 0) return;
+    if (n_words > kPutWords) throw std::invalid_argument("ernie55 put_words: n_words");
+    PutWords w;
+    std::memcpy(w.w, src, (size_t) n_words * sizeof(int));
+    put_words_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(w, (int*) dst, n_words);
+}
+
+void wait_word_mark(const uint32_t* word, uint32_t value, uint32_t* mark, void* stream) {
+    wait_word_mark_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(word, value, mark);
+}
+
+void l2_read_ahead(const L2Ranges& r, uint32_t* mark, uint32_t value, void* stream) {
+    l2_read_ahead_kernel<<<kReadAheadBlocks, 32, 0, (cudaStream_t) stream>>>(r, mark, value);
 }
 
 void bf16_widen_f32(const uint16_t* in, float* out, int64_t n, void* stream) {
@@ -736,12 +917,13 @@ void layernorm_f32(const float* x, const float* weight, const float* bias, int n
                    float* out, void* stream) {
     if (n_tokens <= 0) return;
     const int threads = dim <= 128 ? 128 : 256;
-    layernorm_kernel<<<n_tokens, threads, 0, (cudaStream_t) stream>>>(x, weight, bias, dim, eps, out);
+    bk::launch_pdl(layernorm_kernel, dim3((unsigned) n_tokens), dim3((unsigned) threads), 0, (cudaStream_t) stream, x,
+                   weight, bias, dim, eps, out);
 }
 
 void hadamard_128_f32(float* x, int n_rows, void* stream) {
     if (n_rows <= 0) return;
-    hadamard_128_kernel<<<n_rows, 128, 0, (cudaStream_t) stream>>>(x);
+    bk::launch_pdl(hadamard_128_kernel, dim3((unsigned) n_rows), dim3(128), 0, (cudaStream_t) stream, x);
 }
 
 void weighted_sum_f32(const float* exp_out, const float* weights, int n_tokens, int top_k, int dim, float* out,
@@ -1031,6 +1213,33 @@ __global__ void __launch_bounds__(kNormThreads) norm_q8_kernel(const float* x, c
     norm_finish(v, cols, w, eps, out ? out + (size_t) t * cols : nullptr, xq ? xq + (size_t) t * (cols / 32) : nullptr);
 }
 
+// The same kernel over the pair rows read through a device array of pointers (each device or mapped host memory):
+// row t * top_k + j of `x` stands at rows[t * top_k + j], the weights and the sums being those of norm_q8_kernel.
+__global__ void __launch_bounds__(kNormThreads) norm_q8_ptrs_kernel(const float* const* rows, const float* wts,
+                                                                    int top_k, const float* __restrict__ w, int cols,
+                                                                    float eps, float* out, Q81* xq) {
+    bk::pdl_wait();
+    const int t = blockIdx.x, nv = cols / (4 * kNormThreads);
+    float4 v[kNormVec];
+    for (int c = 0; c < nv; ++c) {
+        const int i = threadIdx.x + c * kNormThreads;
+        const float* wt = wts + (size_t) t * top_k;
+        float a[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (int j = 0; j < top_k; ++j) {
+            const float wj = wt[j];
+            if (wj != 0.0f) {
+                const float4 e = reinterpret_cast<const float4*>(rows[(size_t) t * top_k + j])[i];
+                a[0] = fmaf(wj, e.x, a[0]);
+                a[1] = fmaf(wj, e.y, a[1]);
+                a[2] = fmaf(wj, e.z, a[2]);
+                a[3] = fmaf(wj, e.w, a[3]);
+            }
+        }
+        v[c] = make_float4(a[0], a[1], a[2], a[3]);
+    }
+    norm_finish(v, cols, w, eps, out ? out + (size_t) t * cols : nullptr, xq ? xq + (size_t) t * (cols / 32) : nullptr);
+}
+
 // situ_glu_kernel + native_quantize_q8_1 of its n values (n a multiple of 32).
 __global__ void situ_glu_q8_kernel(const float* gate, const float* up, int64_t n, float beta, float linear_beta, Q81* y) {
     bk::pdl_wait();
@@ -1075,6 +1284,15 @@ void rms_norm_q8(const float* x, const float* w, int n_tokens, int cols, float e
     if (cols % (4 * kNormThreads) || cols > 4 * kNormThreads * kNormVec) throw std::invalid_argument("ernie55 rms_norm_q8: cols");
     bk::launch_pdl(norm_q8_kernel, dim3(n_tokens), dim3(kNormThreads), 0, (cudaStream_t) stream, x, wts, top_k, w, cols, eps, out,
                    (Q81*) xq);
+}
+
+void rms_norm_q8_ptrs(const float* const* rows, const float* w, int n_tokens, int cols, float eps, float* out, void* xq,
+                      void* stream, const float* wts, int top_k) {
+    if (n_tokens <= 0) return;
+    if (cols % (4 * kNormThreads) || cols > 4 * kNormThreads * kNormVec || !wts || top_k <= 0)
+        throw std::invalid_argument("ernie55 rms_norm_q8_ptrs: geometry");
+    bk::launch_pdl(norm_q8_ptrs_kernel, dim3(n_tokens), dim3(kNormThreads), 0, (cudaStream_t) stream, rows, wts, top_k, w,
+                   cols, eps, out, (Q81*) xq);
 }
 
 void situ_glu_q8(const float* gate, const float* up, int n_tokens, int n_ff, float beta, float linear_beta, void* xq,

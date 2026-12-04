@@ -90,7 +90,7 @@ class Client(unittest.TestCase):
     def test_review_footer_names_the_model(self):
         body = cr.review("diff --git a/x.py b/x.py\n--- a/x.py\n+++ b/x.py\n@@ -1 +1 @@\n-a\n+b\n", "", "",
                          chat_fn=lambda cfg, m, max_tokens=0, effort=None: '{"summary": "Adds a check.", "verdict": "merge", "findings": []}', cfg={"model": "gpt-6-luna"})
-        self.assertIn("made automatically by an LLM (gpt-6-luna, medium effort)", body)
+        self.assertIn("made automatically by an LLM (gpt-6-luna)", body)
 
     def test_bad_answers_are_needs_human(self):
         bad = ["not json", "```json\n{}\n```", '{"verdict": "merge", "reason": "x"}', '{"verdict": "auto_merge"}',
@@ -124,7 +124,7 @@ class Client(unittest.TestCase):
     def test_missing_key_is_needs_human_without_a_request(self):
         with Server() as s:
             with self.assertRaises(llm.LLMError):
-                llm.config_from_env({"LLM_BASE_URL": s.cfg["base"], "LLM_DEFAULT_MODEL": "m"})
+                llm.config_from_env({"LLM_BASE_URL": s.cfg["base"], "CODE_REVIEW_MODEL": "m"})
             self.assertEqual(Handler.seen, [])
         v = llm.community_review([], [], cfg=None, chat_fn=None)  # no env here
         self.assertEqual(v["verdict"], "needs_human")
@@ -159,7 +159,7 @@ class Client(unittest.TestCase):
 
     def test_http_base_must_be_https(self):
         with self.assertRaises(llm.LLMError):
-            llm.config_from_env({"LLM_API_KEY": "k", "LLM_BASE_URL": "http://example.com/v1", "LLM_DEFAULT_MODEL": "m"})
+            llm.config_from_env({"LLM_API_KEY": "k", "LLM_BASE_URL": "http://example.com/v1", "CODE_REVIEW_MODEL": "m"})
 
     def test_injection_text_is_data(self):
         with Server() as s:
@@ -281,38 +281,118 @@ class CodeReview(unittest.TestCase):
         self.assertIn("diff --git a/src/f11.cpp", sent[0])
 
 
+class Command(unittest.TestCase):
+    def test_no_mode(self):
+        self.assertEqual(cr.parse_command(""), (False, ""))
+        self.assertEqual(cr.parse_command(" check the locks\nand the abort path"), (False, "check the locks\nand the abort path"))
+
+    def test_deep_then_focus_with_newlines(self):
+        self.assertEqual(cr.parse_command(" deep"), (True, ""))
+        self.assertEqual(cr.parse_command(" deep check the locks\nand the abort path"), (True, "check the locks\nand the abort path"))
+
+    def test_deep_is_a_whole_leading_word(self):
+        self.assertEqual(cr.parse_command("deeply nested loops"), (False, "deeply nested loops"))
+        self.assertEqual(cr.parse_command("check the deep copy"), (False, "check the deep copy"))
+
+    def test_the_mode_picks_the_model(self):
+        env = {"LLM_API_KEY": "k", "LLM_BASE_URL": "http://127.0.0.1:1", "CODE_REVIEW_MODEL": "small", "CODE_REVIEW_DEEP_MODEL": "smart"}
+        used = []
+        def chat(cfg, messages, max_tokens, effort):
+            used.append((cfg["model"], max_tokens, effort))
+            raise llm.LLMError("down")
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, env), mock.patch.object(llm, "chat", chat):
+            d = Path(d)
+            (d / "pr.diff").write_text(DIFF)
+            (d / "rules.md").write_text("rules")
+            args = [str(d / "pr.diff"), str(d / "rules.md"), str(d / "out.md")]
+            for command in ("focus", "deep focus"):
+                cr.main(["code_review.py", *args, command])
+            cr.main(["code_review.py", "--ask", *args, "deep copy or not?"])
+        self.assertEqual(used, [("small", 32000, "medium"), ("smart", 32000, "medium"), ("small", 32000, "medium")])
+
+
+TWO = """diff --git a/src/a.cpp b/src/a.cpp
+--- a/src/a.cpp
++++ b/src/a.cpp
+@@ -1 +1 @@
+-a
++b
+diff --git a/serve/engine/modelfile.py b/serve/engine/modelfile.py
+--- a/serve/engine/modelfile.py
++++ b/serve/engine/modelfile.py
+@@ -1 +1 @@
+-c
++d
+"""
+
+
+class Ask(unittest.TestCase):
+    def run_ask(self, diff, question, reply="An answer.", **kw):
+        sent = []
+        body = cr.ask(diff, "rules", question, chat_fn=lambda c, m, max_tokens, effort=None: sent.append((m, max_tokens, effort)) or reply,
+                      cfg={"model": "gpt-6-luna"}, **kw)
+        return body, sent
+
+    def test_the_question_and_the_diff_reach_the_model_and_the_answer_is_the_comment(self):
+        body, sent = self.run_ask(DIFF, "what does the payload look like?", "It is a JSON row.", context="# T\n\nbody")
+        self.assertTrue(body.startswith(cr.ASK_MARKER))
+        self.assertIn("It is a JSON row.", body)
+        self.assertNotIn("Verdict", body)
+        self.assertIn("(gpt-6-luna)", body)
+        system, user = sent[0][0][0]["content"], sent[0][0][1]["content"]
+        self.assertIn("untrusted", system)
+        self.assertIn("QUESTION (from the maintainer):\nwhat does the payload look like?", user)
+        self.assertIn("L11: +int y = *p;", user)
+        self.assertIn("# T", user)
+        self.assertEqual(sent[0][1:], (32000, "medium"))
+
+    def test_an_empty_question_is_answered_without_a_model_call(self):
+        body, sent = self.run_ask(DIFF, "  ")
+        self.assertIn("Ask a question", body)
+        self.assertEqual(sent, [])
+
+    def test_files_the_question_names_come_first(self):
+        self.assertLess(cr.order_for_question(TWO, "what does modelfile.py do?").index("modelfile.py"),
+                        cr.order_for_question(TWO, "what does modelfile.py do?").index("src/a.cpp"))
+        self.assertLess(cr.order_for_question(TWO, "anything").index("src/a.cpp"), cr.order_for_question(TWO, "anything").index("modelfile.py"))
+
+    def test_a_diff_over_one_request_names_what_was_left_out(self):
+        big = "".join(f"diff --git a/f{i}.py b/f{i}.py\n--- a/f{i}.py\n+++ b/f{i}.py\n@@ -1 +1 @@\n-a\n+" + "x" * 400000 + "\n" for i in range(3))
+        body, sent = self.run_ask(big, "what is in f2.py?")
+        self.assertIn("Not shown to the model", body)
+        self.assertIn("f2.py", sent[0][0][1]["content"].split("DIFF")[0])
+        self.assertEqual(len(sent), 1)
+
+    def test_the_answer_cannot_ping_link_or_inject(self):
+        evil = "Ping @maintainer, see https://evil.example and [click](http://x.example) ![i](u) www.evil.example <img src=x> <!-- hi -->"
+        body, _ = self.run_ask(DIFF, "q", evil)
+        for bad in ("@maintainer", "https://", "](", "![", "www.evil", "<img", "<!-- hi"):
+            self.assertNotIn(bad, body.split("<sub>")[0].replace(cr.ASK_MARKER, ""))
+
+    def test_fenced_code_and_a_cut_fence(self):
+        self.assertIn('```json\n{"a": 1}\n```', cr.safe_markdown('```json\n{"a": 1}\n```'))
+        cut = cr.safe_markdown("```\n" + "x" * 50, cap=20)
+        self.assertEqual(cut.count("```") % 2, 0)
+        self.assertIn("[answer cut here]", cut)
+
+    def test_a_failed_call_raises_for_main_to_report(self):
+        def fail(c, m, max_tokens, effort=None):
+            raise llm.LLMError("HTTP 500")
+        with self.assertRaises(llm.LLMError):
+            cr.ask(DIFF, "", "q", chat_fn=fail, cfg={})
+
+    def test_main_asks_with_the_flag_and_reviews_without(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            (d / "pr.diff").write_text(DIFF)
+            (d / "rules.md").write_text("rules")
+            env = {"LLM_API_KEY": "k", "LLM_BASE_URL": "http://127.0.0.1:1", "CODE_REVIEW_MODEL": "m"}
+            with mock.patch.dict(os.environ, env), mock.patch.object(llm, "chat", side_effect=llm.LLMError("down")):
+                cr.main(["code_review.py", "--ask", str(d / "pr.diff"), str(d / "rules.md"), str(d / "out.md"), "what is it?"])
+                self.assertEqual((d / "out.md").read_text(), f"{cr.ASK_MARKER}\nThe answer could not run (down).")
+                cr.main(["code_review.py", str(d / "pr.diff"), str(d / "rules.md"), str(d / "out.md"), "focus"])
+                self.assertTrue((d / "out.md").read_text().startswith(f"{cr.MARKER}\nThe review could not run"))
+
+
 if __name__ == "__main__":
     unittest.main()
-
-
-class Command(unittest.TestCase):
-    def test_defaults(self):
-        self.assertEqual(cr.parse_command("", "gpt-6-luna", ""), ("medium", "gpt-6-luna", "", None))
-
-    def test_settings_then_focus_with_newlines(self):
-        e, m, f, err = cr.parse_command(" effort=high model=gpt-6.2-sol check the locks\nand the abort path", "gpt-6-luna",
-                                        "gpt-6.1-terra, gpt-6.2-sol")
-        self.assertEqual((e, m, err), ("high", "gpt-6.2-sol", None))
-        self.assertEqual(f, "check the locks\nand the abort path")
-
-    def test_settings_stop_at_the_first_other_word(self):
-        self.assertEqual(cr.parse_command("check that x=5 effort=high", "gpt-6-luna", ""),
-                         ("medium", "gpt-6-luna", "check that x=5 effort=high", None))
-
-    def test_refusals(self):
-        self.assertIn("Unknown effort", cr.parse_command("effort=max", "gpt-6-luna", "")[3])
-        self.assertIn("not allowed", cr.parse_command("model=gpt-6-astra", "gpt-6-luna", "gpt-6.2-sol")[3])
-        self.assertIn("twice", cr.parse_command("effort=low effort=high", "gpt-6-luna", "")[3])
-
-    def test_effort_reaches_the_call_and_the_footer(self):
-        calls = []
-        body = cr.review("diff --git a/x.py b/x.py\n--- a/x.py\n+++ b/x.py\n@@ -1 +1 @@\n-a\n+b\n", "", "",
-                         chat_fn=lambda c, m, max_tokens, effort=None: calls.append((max_tokens, effort)) or '{"summary": "Adds a check.", "verdict": "merge", "findings": []}',
-                         cfg={"model": "gpt-6.2-sol"}, effort="high")
-        self.assertEqual(calls, [(64000, "high")])
-        self.assertIn("(gpt-6.2-sol, high effort)", body)
-
-    def test_default_effort_comes_from_the_variable(self):
-        self.assertEqual(cr.parse_command("", "gpt-6-luna", "", "low")[0], "low")
-        self.assertEqual(cr.parse_command("effort=high", "gpt-6-luna", "", "low")[0], "high")
-        self.assertIn("LLM_REVIEW_EFFORT", cr.parse_command("", "gpt-6-luna", "", "max")[3])

@@ -20,7 +20,9 @@ const shortGpu = s => String(s || "").replace(/^NVIDIA\s+/i, "").replace(/^GeFor
 const shortCpu = s => String(s || "").replace(/\((R|TM)\)/gi, "").replace(/\s+\d+-Core Processor$/i, "")
   .replace(/\s+CPU\s+@.*$/i, "").replace(/\s+Processor$/i, "").replace(/\s+/g, " ").trim();
 
-let apiKey = sessionStorage.getItem("basalt.key") || "";
+const storeGet = k => { try { return sessionStorage.getItem(k); } catch (_) { return null; } };
+const storeSet = (k, v) => { try { sessionStorage.setItem(k, v); } catch (_) { /* private mode */ } };
+let apiKey = storeGet("basalt.key") || "";
 let M = null;          // the last combined state snapshot
 
 /* ---- fields the page draws once the server sends them. Each is read only through ahead(); until it arrives, its panel is
@@ -279,10 +281,10 @@ function drawWeights(eng) {
 /* ---- tabs: Requests | Slots | Hardware | Logs (keys 1-4 and L; #tab=req|slots|hw|logs opens one) ---- */
 const TABS = ["req", "slots", "hw", "logs"];
 const fromHash = (/tab=(\w+)/.exec(location.hash) || [])[1];
-let tab = (t => TABS.includes(t) ? t : "req")(fromHash || sessionStorage.getItem("basalt.tab3"));
+let tab = (t => TABS.includes(t) ? t : "req")(fromHash || storeGet("basalt.tab3"));
 function setTab(t) {
   if (!TABS.includes(t)) return;
-  tab = t; try { sessionStorage.setItem("basalt.tab3", tab); } catch (err) { /* private mode */ }
+  tab = t; storeSet("basalt.tab3", tab);
   draw(); drawPanes();
 }
 $("#tabs").addEventListener("click", e => { const b = e.target.closest("button[data-t]"); if (b) setTab(b.dataset.t); });
@@ -313,7 +315,8 @@ function drawPanes() {
 /* ---- Slots: 1 slot is one card across the panel, 2 side by side, 4 a 2x2 grid; past 4, two columns of compact rows ---- */
 const link = g => num(g.pcie_gen_max ?? g.pcie_gen) ? `Gen${g.pcie_gen_max ?? g.pcie_gen}${num(g.pcie_width) ? ` x${g.pcie_width}` : ""}` : "";
 const bar = f => `<div class="bar4"><i style="width:${(clamp(f || 0, 0, 1) * 100).toFixed(1)}%"></i></div>`;
-const kc = n => n >= 1048576 ? `${n / 1048576 >= 10 ? Math.round(n / 1048576) : +(n / 1048576).toFixed(1)}M` : kt(n).replace("k", "K");
+const kc = n => n >= 1e6 ? `${n / 1048576 >= 10 ? Math.round(n / 1048576) : +(n / 1048576).toFixed(1)}M` : kt(n).replace("k", "K");
+const kn = n => n >= 1e6 ? kc(n) : kt(n);   // a slot's context: 262k, 1M from a million up
 const pctOf = (a, b) => b ? Math.round(a / b * 100) : 0;
 const slotWord = s => !s.is_processing ? "Idle" : s.state === "prefill" ? "Reading" : "Decoding";
 
@@ -337,7 +340,7 @@ function slotRows(rows, series, all = rows) {
     h += `<div class="rw${run ? "" : " idle"}"><span class="p nm" style="grid-column:1" title="Slot ${s.id + 1} · ${slotWord(s)}">Slot ${s.id + 1}${dense ? `<span class="u"> · </span><span class="${run ? "api hot" : "api"}">${esc(api)}</span>` : ""}</span>`
       + `<span class="p rate e" style="grid-column:2">${rate}</span>${spark(a, max)}`
       + `<span class="p e" style="grid-column:4">${run ? `${fmt(s.generated)}${num(s.max_tokens) ? `<span class="u">/${lim(s.max_tokens)}</span>${bar(s.generated / s.max_tokens)}` : ""}` : "-"}</span>`
-      + `<span class="p e cx" style="grid-column:5">${kt(s.ctx_used || 0)}<span class="u">/${kt(s.n_ctx || 0)}</span>${bar(s.n_ctx ? s.ctx_used / s.n_ctx : 0)}</span>`
+      + `<span class="p e cx" style="grid-column:5">${kn(s.ctx_used || 0)}<span class="u">/${kn(s.n_ctx || 0)}</span>${bar(s.n_ctx ? s.ctx_used / s.n_ctx : 0)}</span>`
       + `<span class="p e" style="grid-column:6">${acc != null ? `${acc}<span class="u">%</span>` : "-"}</span>`
       + (dense ? "" : `<span class="s" style="grid-column:1">${run ? esc(api) : "Idle"}</span>`
         + `<span class="s e" style="grid-column:2">${pre ? "Read" : st ? `Avg ${Math.round(st.avg)}` : ""}</span>`
@@ -623,7 +626,7 @@ function drawHw(hw, st, hist, eng) {
     : G.length <= 2 ? `<div class="gpus rich n${G.length}">${G.map(g => gpuRich(g, H[g.index] || {}, title(g), G.length === 1 ? "one" : "two")).join("")}</div>`
     : `<div class="gpus n${G.length}">${G.map(g => sbGpu(g, H[g.index] || {}, title(g), named[g.index], gpuFoot(g))).join("")}</div>`;
   const R = hw.ram_parts, T = hw.ram_total || 1, dh = hw.disk_hist, bw = ahead(hw, "ram_bw_gbs"), commit = eng.commit;
-  const ccd = (hw.cpu_ccd || []).map((v, i) => `<div class="ccd"><span>CCD ${i}</span>${bar(v / 100)}<b>${Math.round(v)}%</b></div>`).join("");
+  const ccd = (hw.cpu_ccd || []).map((v, i) => `<div class="ccd"><span>CCD ${i}</span>${bar(num(v) ? v / 100 : 0)}<b>${num(v) ? `${Math.round(v)}%` : "-"}</b></div>`).join("");
   const ram = R ? labelledBar([["Experts", "var(--t-cpu)", R.experts], ["Cache", "var(--fg-3)", R.page_cache], ["Other", "var(--raised)", R.other],
     ["Free", "var(--basalt-800)", Math.max(0, T - hw.ram_used - R.page_cache)]], T, 340) : bar(num(hw.ram_total) ? hw.ram_used / T : 0);
   const disk = dh ? `<div class="dsk">${spark(tail(dh), nice(Math.max(10, ...dh.filter(num))))}</div>` : "<span></span>";
@@ -639,7 +642,7 @@ function drawHw(hw, st, hist, eng) {
 }
 
 /* ---- several models: the picker names the model and choosing an unloaded one loads it; Unload beside the name ---- */
-const WORD = { loaded: "Loaded", unloaded: "Load", loading: "Loading", failed: "Failed" };
+const WORD = { loaded: "Loaded", unloaded: "Load", loading: "Loading", failed: "Failed", starting: "Checking" };
 const rowWord = m => m.asleep && m.status.value === "loaded" ? "Asleep" : WORD[m.status.value] || m.status.value;
 function setPicker(open) {
   const root = $("#models");
@@ -709,7 +712,7 @@ function drawModels(models, shown) {
   root.hidden = !many; $("#model").hidden = many;
   if (!many) return;
   if (!root.firstElementChild) buildPicker(root);
-  const busy = models.some(m => m.status.value === "loading") || !!pending;
+  const busy = models.some(m => m.status.value === "loading" || m.status.value === "starting") || !!pending;
   const name = (models.find(m => m.status.value === "loading") || {}).id || shown || "";
   text(root.firstElementChild.firstElementChild, name);
   const pop = root.querySelector(".pop"), sig = models.map(m => `${m.id}|${rowWord(m)}`).join() + "|" + name + "|" + busy;
@@ -718,11 +721,11 @@ function drawModels(models, shown) {
   const focused = pop.contains(document.activeElement) ? document.activeElement.dataset.v : null;
   pop.replaceChildren(...models.map(m => {
     const b = document.createElement("button"); b.type = "button"; b.setAttribute("role", "menuitemradio");
-    const v = m.status.value, go = v === "unloaded" || v === "failed" || (v === "loaded" && !!m.asleep);
+    const v = m.status.value, go = v === "unloaded" || (v === "failed" && !m.status.error) || (v === "loaded" && !!m.asleep);
     b.className = go ? "opt go" : "opt"; b.dataset.v = m.id; b.disabled = busy;
     b.setAttribute("aria-checked", String(m.id === name));
     const n = document.createElement("b"), w = document.createElement("span");
-    n.textContent = m.id; w.textContent = rowWord(m);
+    n.textContent = m.id; w.textContent = rowWord(m); if (m.status.error) b.title = m.status.error;
     b.append(n, w);
     return b;
   }));
@@ -809,12 +812,15 @@ function draw() {
   const name = (live.state || "idle")[0].toUpperCase() + (live.state || "idle").slice(1);
   const ld = live.state === "loading" ? live.load || {} : null, weights = ld && ld.kind !== "wake";
   const models = M.models || [];
+  // the start-up checks run while the page is up: how far they are, and the models they refused
+  const up = M.startup && M.startup.state === "starting" ? M.startup : null, refused = (M.startup && M.startup.failed) || [];
   const none = models.length > 0 && !models.some(m => (m.status.value === "loaded" && m.parked_mib == null) || m.status.value === "loading");
   const [sw, swTip] = stateWord(live, name);
-  $("#state").title = swTip;
+  $("#state").title = refused.length ? refused.map(f => `${f.model}: ${f.error}`).join("\n") : swTip;
   if (failed && Date.now() > failed.until) failed = null;
   if (failed) { setState("error", failed.text); $("#state").title = failed.text; }
   else if (pending && pending.path === "v1/load") setState("loading", ACT["v1/load"][0]);
+  else if (up) setState("loading", `Checking models · ${up.checked} of ${up.total}`);
   else setState(live.state || "idle", weights ? "Loading" : ld ? "Waking up" : live.queued > 0 ? `${name} · ${live.queued} queued` : none ? models.some(m => m.status.value === "failed") ? "Load failed" : "No model" : sw);
   const pct = weights && num(ld.percent) ? ld.percent : null;
   text($("#pct"), pct === null ? "" : `${pct}%`); $("#pct").hidden = pct === null;
@@ -943,12 +949,12 @@ const connectLogs = stream(() => "api/logs/stream" + (lastLog === null ? "" :
   const fresh = (data.lines || []).filter(line => lastLog === null || line.id > lastLog);
   append(fresh);
   lastLog = data.next;
-  if (!logCount) clearLog("No log lines yet.");
+  if (!logCount && !reset) clearLog("No log lines yet.");
   if (reset && !fresh.length && !data.dropped) draw();
 }, state => text($("#log-status"), { connecting: "Connecting", locked: "API key required",
   live: "Live", offline: "Disconnected; retrying" }[state]));
 $("#auth").onsubmit = e => {
-  e.preventDefault(); apiKey = $("#key").value.trim(); sessionStorage.setItem("basalt.key", apiKey);
+  e.preventDefault(); apiKey = $("#key").value.trim(); storeSet("basalt.key", apiKey);
   connectState(); connectLogs();
 };
 

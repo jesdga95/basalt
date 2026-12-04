@@ -16,6 +16,7 @@ import re
 import struct
 import sys
 from collections import deque
+from uuid import uuid4
 
 import numpy as np
 import os
@@ -26,10 +27,38 @@ sys.path.insert(0, str(HERE))
 import ggufq  # noqa: E402
 from arch import for_architecture  # noqa: E402
 from gguf_reader import GGUFFile  # noqa: E402
+from model_file import ModelWriter  # noqa: E402
 
 
 class ConvertError(Exception):
     """An input that cannot be converted; the message says why."""
+
+
+def stage_pack(out: pathlib.Path) -> tuple[pathlib.Path, ModelWriter]:
+    """Give each converter its own staging file on the output filesystem."""
+    partial = out.with_name(f".{out.name}.{uuid4().hex}.partial")
+    try:
+        return partial, ModelWriter(str(partial), exclusive=True)
+    except FileExistsError:
+        raise                                  # this file belongs to someone else
+    except OSError:
+        partial.unlink(missing_ok=True)
+        raise
+
+
+def publish_pack(partial: pathlib.Path, out: pathlib.Path, force: bool) -> None:
+    """Publish a complete pack atomically and respect --force even when another writer finished first."""
+    try:
+        if force:
+            os.replace(partial, out)
+        elif os.name == "nt":
+            os.rename(partial, out)             # Windows refuses to replace an existing destination
+        else:
+            os.link(partial, out)               # create the destination name only if it is still absent
+    except FileExistsError:
+        raise SystemExit(f"convert: {out} exists (use --force to overwrite)") from None
+    finally:
+        partial.unlink(missing_ok=True)
 
 
 FLOAT = {"BF16", "F32", "F16"}
@@ -187,16 +216,19 @@ def convert_tensor(name: str, type_name: str, raw: np.ndarray, compat_bf16: bool
                    max_abs_err=float(np.max(np.abs(got.astype(np.float64) - values))) if values.size else 0.0)
         return "4", data, len(data), rec
     if form == "F16":
-        if type_name != "F32" and not compat_bf16:
+        if type_name not in ("F32", "BF16") and not compat_bf16:
             return f"{name} is {type_name}, but the engine reads F16; use --compat-bf16 (rounds to nearest-even)"
         h = f16_values(values, name)
         err = float(np.max(np.abs(h.astype(np.float64) - values))) if values.size else 0.0
         rec.update(exact=bool(np.array_equal(h.astype(np.float32), values)), max_abs_err=err)
+        if type_name == "BF16" and not compat_bf16 and not rec["exact"]:
+            return f"{name} is BF16 with values F16 cannot hold exactly; use --compat-bf16 (rounds to nearest-even)"
         if type_name == "F32":
             # stored as F32 (index kind 3); the loader narrows to F16
             rec.update(method="f32->f16 by the loader (index kind 3, round-to-nearest-even)")
             return "3", raw.tobytes(), raw.nbytes // 2, rec
-        rec.update(method="%s->f16 round-to-nearest-even (--compat-bf16)" % type_name.lower())
+        rec.update(method=("%s->f16, every value exact (a BF16 conv weight)" if rec["exact"] and not compat_bf16
+                           else "%s->f16 round-to-nearest-even (--compat-bf16)") % type_name.lower())
         data = h.astype("<f2").tobytes()
         return "5", data, len(data), rec
     # form == "F32"
@@ -602,6 +634,31 @@ def fp8_e4m3_table() -> np.ndarray:
     return _FP8_E4M3_TABLE.copy()
 
 
+# The IQ4_NL codebook: ggml's 16 fp4 values, one fp16 scale per 32 values, d = amax / 127.
+IQ4_NL_TABLE = np.array([-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113], np.float32)
+PLE_ROW_BLOCK_BYTES = {"iq4_nl": 18, "q8_0": 34}    # a row of `dim` values is dim / 32 of these (90 and 170 at 160)
+PLE_TYPES = {"iq4_nl": ("IQ4_NL", 20), "q8_0": ("Q8_0", 8)}
+
+
+def fp8_rows_to_iq4_nl(raw: np.ndarray, scale: float, chunk: int = 8192) -> bytes:
+    """Rows of PLE_DIM FP8 codes times the tensor's scale -> IQ4_NL rows (5 blocks of 18 bytes each).
+
+    The nearest codebook entry per value against a per-32 scale of amax / 127, the layout of ggml block_iq4_nl. Bounded
+    to `chunk` rows at a time: the codebook distance pass is 32 x 16 per row, and the PLE job's rows run into millions."""
+    x = fp8_e4m3_table()[raw.reshape(-1)] * np.float32(scale)
+    if not np.isfinite(x).all():
+        raise ConvertError("the FP8 table holds a non-finite value")
+    b = x.reshape(-1, 32)
+    out = np.empty((b.shape[0], 18), np.uint8)
+    for i in range(0, b.shape[0], chunk):
+        blk = b[i:i + chunk]
+        d = (np.abs(blk).max(axis=1) / 127).astype(np.float16)
+        q = np.abs(blk[:, :, None] - IQ4_NL_TABLE[None, None, :] * d.astype(np.float32)[:, None, None]).argmin(axis=2).astype(np.uint8)
+        out[i:i + chunk, :2] = d.view(np.uint8).reshape(-1, 2)
+        out[i:i + chunk, 2:] = q[:, :16] | (q[:, 16:] << 4)
+    return out.tobytes()
+
+
 def fp8_rows_to_q8_0(raw: np.ndarray, scale: float) -> bytes:
     """Rows of PLE_DIM FP8 codes times the tensor's scale -> Q8_0 rows (5 blocks of 34 bytes each)."""
     with np.errstate(invalid="ignore", over="ignore"):
@@ -613,9 +670,9 @@ def fp8_rows_to_q8_0(raw: np.ndarray, scale: float) -> bytes:
 
 
 def _ple_job(args):
-    path, off, rows, scale = args
-    raw = np.fromfile(path, dtype=np.uint8, count=rows * PLE_DIM, offset=off)
-    return fp8_rows_to_q8_0(raw, scale)
+    path, off, rows, scale, quant, dim = args
+    raw = np.fromfile(path, dtype=np.uint8, count=rows * dim, offset=off)
+    return fp8_rows_to_iq4_nl(raw, scale) if quant == "iq4_nl" else fp8_rows_to_q8_0(raw, scale)
 
 
 def read_safetensors_header(path):
@@ -655,13 +712,19 @@ def bounded_imap(pool, fn, jobs, depth: int):
 
 class PleFp8:
     """The PLE n-gram table of a checkpoint that stores it as FP8 shards (`...ngram_embedding.shard_K.weight`) with one
-    BF16 `...ngram_embedding.weight_scale`, as Q8_0 rows: values are code x scale, re-blocked per 32 values.  A release
-    that consolidates its weight files spreads the shards over several of them; they are gathered by their index."""
+    BF16 `...ngram_embedding.weight_scale`, as rows of `quant` (Q8_0 by default, IQ4_NL as the engine's own PLE rows
+    are): values are code x scale, re-blocked per 32 values.  A release that consolidates its weight files spreads the
+    shards over several of them; they are gathered by their index."""
 
-    def __init__(self, paths, chunk_rows: int = 65536):
+    def __init__(self, paths, chunk_rows: int = 65536, quant: str = "q8_0", dim: int = PLE_DIM):
+        if quant not in PLE_ROW_BLOCK_BYTES:
+            raise ConvertError(f"{quant}: the PLE is iq4_nl or q8_0")
+        if dim % 32:
+            raise ConvertError(f"PLE rows of {dim} values are not whole blocks of 32")
+        self.dim = dim
         if isinstance(paths, (str, pathlib.Path)):
             paths = [paths]
-        self.paths, self.chunk_rows = [pathlib.Path(p) for p in paths], chunk_rows
+        self.paths, self.chunk_rows, self.quant = [pathlib.Path(p) for p in paths], chunk_rows, quant
         stem, scale, found = None, None, {}
         for path in self.paths:
             head, base = read_safetensors_header(path)
@@ -686,8 +749,8 @@ class PleFp8:
                 i = int(k[len(stem) + len("shard_"):-len(".weight")])
                 if i in found:
                     raise ConvertError(f"{path}: PLE shard {i} is in two files")
-                if t["dtype"] != "F8_E4M3" or len(t["shape"]) != 2 or t["shape"][1] != PLE_DIM:
-                    raise ConvertError(f"{path}: shard {i} is not FP8 rows of {PLE_DIM}")
+                if t["dtype"] != "F8_E4M3" or len(t["shape"]) != 2 or t["shape"][1] != dim:
+                    raise ConvertError(f"{path}: shard {i} is not FP8 rows of {dim}")
                 found[i] = (path, base + t["data_offsets"][0], t["shape"][0])
         if scale is None:
             raise ConvertError("no ngram_embedding.weight_scale in " + ", ".join(str(p) for p in self.paths))
@@ -699,7 +762,8 @@ class PleFp8:
         self.scale = scale
         self.shards = [found[i] for i in range(max(found) + 1)]
         self.rows = sum(r for _, _, r in self.shards)
-        self.row_bytes = PLE_DIM // 32 * 34
+        self.row_bytes = dim // 32 * PLE_ROW_BLOCK_BYTES[quant]
+        self.type_name, self.type_id = PLE_TYPES[quant]
         self.nbytes = self.rows * self.row_bytes
         self.conversion = {"src_type": "F8_E4M3", "dst_type": "Q8_0",
                            "method": "fp8 code x per-tensor BF16 scale, Q8_0 blocks of 32 (ggml reference rounding)",
@@ -709,10 +773,10 @@ class PleFp8:
         for path, off, rows in self.shards:
             for r in range(0, rows, self.chunk_rows):
                 n = min(self.chunk_rows, rows - r)
-                yield (str(path), off + r * PLE_DIM, n, self.scale)
+                yield (str(path), off + r * self.dim, n, self.scale, self.quant, self.dim)
 
     def chunks(self, pool, depth: int = 16):
-        """The Q8_0 rows in order, made on `pool` with at most `depth` chunks in flight."""
+        """The rows in order, made on `pool` with at most `depth` chunks in flight."""
         yield from bounded_imap(pool, _ple_job, self.jobs(), depth)
 
 
@@ -790,16 +854,16 @@ GDN_QK_ROWS = 4096
 Q6K_LAYOUT = {"attn_qkv": "rows", "attn_gate": "rows", "ssm_out": "cols"}
 
 
-def gdn_block_source() -> np.ndarray:
-    j = np.arange(GDN_V_HEADS)
-    return (j % GDN_K_HEADS) * (GDN_V_HEADS // GDN_K_HEADS) + j // GDN_K_HEADS
+def gdn_block_source(v_heads: int = GDN_V_HEADS, k_heads: int = GDN_K_HEADS) -> np.ndarray:
+    j = np.arange(v_heads)
+    return (j % k_heads) * (v_heads // k_heads) + j // k_heads
 
 
-def gdn_index(n: int, first: int) -> np.ndarray:
+def gdn_index(n: int, first: int, v_heads: int = GDN_V_HEADS, k_heads: int = GDN_K_HEADS, head: int = GDN_HEAD) -> np.ndarray:
     """Checkpoint index of each of the GGUF's n positions: identity below `first`, head-block reordered above."""
     idx = np.arange(n)
-    blocks = (n - first) // GDN_HEAD
-    idx[first:] = first + (gdn_block_source()[:blocks, None] * GDN_HEAD + np.arange(GDN_HEAD)).reshape(-1)
+    blocks = (n - first) // head
+    idx[first:] = first + (gdn_block_source(v_heads, k_heads)[:blocks, None] * head + np.arange(head)).reshape(-1)
     return idx
 
 

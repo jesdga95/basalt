@@ -5,12 +5,14 @@
 // Adapted from Infernix (Ian Ranson and contributors), Apache-2.0: see THIRD_PARTY_LICENSES.
 #include "basalt/prefill/moe_fp4.hpp"
 
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include "basalt/log.hpp"
@@ -176,7 +178,7 @@ __global__ void quantize_kernel(const float* __restrict__ x, const int32_t* __re
         tile = pos / kTileTokens;
         rr = (int) (pos % kTileTokens);
     }
-    const int nkt = cols / kKTile * (TWO ? 2 : 1), nb = cols / 16;
+    const int nkt = (cols + kKTile - 1) / kKTile * (TWO ? 2 : 1), nb = cols / 16;
     const float* xr = x + (ids ? ids[r] : r) * ld;
     float bm[NBL];
     float amax = 0.0f;
@@ -199,7 +201,8 @@ __global__ void quantize_kernel(const float* __restrict__ x, const int32_t* __re
     for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
     const float g = amax * (1.0f / (6.0f * 448.0f));
     if (lane == 0) gs[pos] = g;
-    const float inv_g = amax > 0.0f ? 1.0f / g : 0.0f;
+    const float raw_inv_g = g > 0.0f ? 1.0f / g : 0.0f;
+    const float inv_g = isfinite(raw_inv_g) ? raw_inv_g : 0.0f;
     uint8_t* tbase = a4 + tile * ((int64_t) nkt * kAStage);
 #pragma unroll
     for (int i = 0; i < NBL; ++i) {
@@ -207,7 +210,9 @@ __global__ void quantize_kernel(const float* __restrict__ x, const int32_t* __re
         if (b >= nb) continue;
         const __nv_fp8_storage_t sb = __nv_cvt_float_to_fp8(bm[i] * inv_g * (1.0f / 6.0f), __NV_SATFINITE, __NV_E4M3);
         const float sd = __half2float(__half(__nv_cvt_fp8_to_halfraw(sb, __NV_E4M3)));
-        const float inv = sd > 0.0f ? 1.0f / (sd * g) : 0.0f;
+        const float sd_g = sd * g;
+        const float raw_inv = sd_g > 0.0f ? 1.0f / sd_g : 0.0f;
+        const float inv = isfinite(raw_inv) ? raw_inv : 0.0f;
         const float4* p = (const float4*) (xr + 16 * b);
         uint32_t w[2] = {0, 0};
         if constexpr (TWO) {
@@ -219,11 +224,14 @@ __global__ void quantize_kernel(const float* __restrict__ x, const int32_t* __re
             }
             e2m1_block(x, inv, w);
             {   // the second term: the residual, its own E4M3 scale per 16 (largest |value| to 6)
-                const float m2 = e2m1_residual(x, w, sd * g);
+                const float m2 = e2m1_residual(x, w, sd_g);
                 const __nv_fp8_storage_t sb2 = __nv_cvt_float_to_fp8(m2 * inv_g * (1.0f / 6.0f), __NV_SATFINITE, __NV_E4M3);
                 const float sd2 = __half2float(__half(__nv_cvt_fp8_to_halfraw(sb2, __NV_E4M3)));
+                const float sd2_g = sd2 * g;
+                const float raw_inv2 = sd2_g > 0.0f ? 1.0f / sd2_g : 0.0f;
+                const float inv2 = isfinite(raw_inv2) ? raw_inv2 : 0.0f;
                 uint32_t w2[2];
-                e2m1_block(x, sd2 > 0.0f ? 1.0f / (sd2 * g) : 0.0f, w2);
+                e2m1_block(x, inv2, w2);
                 // logical block (2 kt + t) * 8 + b % 8 of 2 nb
                 const int b1 = (b / 8) * 16 + (b % 8), b2 = b1 + 8;
                 if (TOKENS) {
@@ -317,7 +325,8 @@ __global__ void quantize_f16_kernel(const uint16_t* __restrict__ x, const int32_
     for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
     const float g = amax * (1.0f / (6.0f * 448.0f));
     if (lane == 0) gs[pos] = g;
-    const float inv_g = amax > 0.0f ? 1.0f / g : 0.0f;
+    const float raw_inv_g = g > 0.0f ? 1.0f / g : 0.0f;
+    const float inv_g = isfinite(raw_inv_g) ? raw_inv_g : 0.0f;
     uint8_t* tbase = a4 + tile * ((int64_t) nkt * kAStage);
 #pragma unroll
     for (int i = 0; i < NBL; ++i) {
@@ -325,14 +334,19 @@ __global__ void quantize_f16_kernel(const uint16_t* __restrict__ x, const int32_
         if (b >= nb) continue;
         const __nv_fp8_storage_t sb = __nv_cvt_float_to_fp8(bm[i] * inv_g * (1.0f / 6.0f), __NV_SATFINITE, __NV_E4M3);
         const float sd = __half2float(__half(__nv_cvt_fp8_to_halfraw(sb, __NV_E4M3)));
-        const float inv = sd > 0.0f ? 1.0f / (sd * g) : 0.0f;
+        const float sd_g = sd * g;
+        const float raw_inv = sd_g > 0.0f ? 1.0f / sd_g : 0.0f;
+        const float inv = isfinite(raw_inv) ? raw_inv : 0.0f;
         uint32_t w[2] = {0, 0};
         e2m1_block(xv[i], inv, w);
-        const float m2 = e2m1_residual(xv[i], w, sd * g);
+        const float m2 = e2m1_residual(xv[i], w, sd_g);
         const __nv_fp8_storage_t sb2 = __nv_cvt_float_to_fp8(m2 * inv_g * (1.0f / 6.0f), __NV_SATFINITE, __NV_E4M3);
         const float sd2 = __half2float(__half(__nv_cvt_fp8_to_halfraw(sb2, __NV_E4M3)));
+        const float sd2_g = sd2 * g;
+        const float raw_inv2 = sd2_g > 0.0f ? 1.0f / sd2_g : 0.0f;
+        const float inv2 = isfinite(raw_inv2) ? raw_inv2 : 0.0f;
         uint32_t w2[2];
-        e2m1_block(xv[i], sd2 > 0.0f ? 1.0f / (sd2 * g) : 0.0f, w2);
+        e2m1_block(xv[i], inv2, w2);
         const int lb = (b % 8) * 8;
         uint8_t* k1 = tbase + (int64_t) (2 * (b / 8)) * kAStage;
         uint8_t* k2 = k1 + kAStage;
@@ -357,12 +371,14 @@ struct GemmArgs {
     uint16_t* dst_f16;
     int64_t ld_dst;
     size_t tail_off;          // SWIGLU: the blob's {s_gate, s_up, s_down, -}
-    const uint8_t* base;      // FLAT: expert j's blob at base + j * stride, its blocks from blk_off
+    const uint8_t* base;      // FLAT: expert j's blob at base + j * stride (or blobs[j]), its blocks from blk_off
     size_t stride;
+    const unsigned long long* blobs;
     const int32_t* blk_off;
     int n;
     const int32_t* dst_ids;   // FLAT: output row r to dst row dst_ids[r] (null: r)
-    float cg, cu;             // FLAT SWIGLU: the softcaps (cg > 0)
+    float cg, cu;             // FLAT SWIGLU: the softcaps (each applied when > 0)
+    int gelu;                 // FLAT SWIGLU: the tail-scaled GELU gate in place of the SwiGLU
 };
 
 // The weight row behind B tile row sr of block rb: 128 consecutive rows, or (SWIGLU) the block's 64 gate rows and the
@@ -379,18 +395,42 @@ template <bool SWIGLU> __device__ __forceinline__ int b_tile_row(int warp_n, int
 
 // mmq::swiglu's tail-scaled SwiGLU in the instructions of its fast-math build (FTZ products, ex2 and rcp
 // approximations, the division as a reciprocal product), so h is the same bits
+__device__ __forceinline__ float swiglu_tail(float g, float u, float4 s);
+
 // mmq::swiglu's softcapped form: (cg tanh(g / cg)) sigmoid(g) (cu tanh(u / cu)) s_down, g and u tail-scaled
+// (either softcap <= 0 leaves that branch uncapped; both 0: the plain tail-scaled SwiGLU)
 __device__ __forceinline__ float swiglu_cap(float g, float u, float4 s, float cg, float cu, float inv_cg, float inv_cu) {
+    if (!(cg > 0.0f) && !(cu > 0.0f)) return swiglu_tail(g, u, s);
     g *= s.x;
     u *= s.y;
-    float tg, tu, t, e, d, sig;
-    asm("tanh.approx.f32 %0, %1;" : "=f"(tg) : "f"(g * inv_cg));
-    asm("tanh.approx.f32 %0, %1;" : "=f"(tu) : "f"(u * inv_cu));
+    float gc = g;
+    if (cg > 0.0f) {
+        float tg;
+        asm("tanh.approx.f32 %0, %1;" : "=f"(tg) : "f"(g * inv_cg));
+        gc = cg * tg;
+    }
+    float uc = u;
+    if (cu > 0.0f) {
+        float tu;
+        asm("tanh.approx.f32 %0, %1;" : "=f"(tu) : "f"(u * inv_cu));
+        uc = cu * tu;
+    }
+    float t, e, d, sig;
     asm("mul.rn.ftz.f32 %0, %1, 0fBFB8AA3B;" : "=f"(t) : "f"(g));
     asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(e) : "f"(t));
     asm("add.rn.ftz.f32 %0, %1, 0f3F800000;" : "=f"(d) : "f"(e));
     asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(sig) : "f"(d));
-    return __fmul_rn(__fmul_rn(cg * tg, sig), cu * tu) * s.z;
+    return __fmul_rn(__fmul_rn(gc, sig), uc) * s.z;
+}
+
+// The tail-scaled GELU gate (tanh form): gelu_tanh(g s_gate) (u s_up) s_down
+__device__ __forceinline__ float gelu_gate(float g, float u, float4 s) {
+    g *= s.x;
+    return 0.5f * g * (1.0f + tanhf(0.7978845608028654f * (g + 0.044715f * g * g * g))) * (u * s.y) * s.z;
+}
+// The FLAT gate/up product's activation: the GELU gate or the softcapped SwiGLU
+__device__ __forceinline__ float flat_gate(const GemmArgs& a, float g, float u, float4 s, float inv_cg, float inv_cu) {
+    return a.gelu ? gelu_gate(g, u, s) : swiglu_cap(g, u, s, a.cg, a.cu, inv_cg, inv_cu);
 }
 
 __device__ __forceinline__ float swiglu_tail(float g, float u, float4 s) {
@@ -489,10 +529,10 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel(const GemmArgs a) {
     const int first = tp * kBlockTiles * kTileTokens;   // the block's first row inside the expert
     if (first >= cnt) return;
     const int ntiles = first + kTileTokens < cnt ? 2 : 1;
-    const int nkt = a.w_cols / kKTile;   // weight k-tiles (TM activation k-tiles each)
+    const int nkt = (a.w_cols + kKTile - 1) / kKTile;   // weight k-tiles (TM activation k-tiles each); the last may be half
     const size_t row_bytes = (size_t) (a.w_cols / 64) * 36;
     const size_t tile_stride = (size_t) TM * nkt * kAStage;
-    const uint8_t* blob = FLAT ? a.base + (size_t) j * a.stride : a.blob[j];
+    const uint8_t* blob = !FLAT ? a.blob[j] : a.blobs ? (const uint8_t*) a.blobs[j] : a.base + (size_t) j * a.stride;
     const uint8_t* w_src = blob + a.w_off;
     const int64_t tile0 = GATHER ? 0 : a.tile_off[j] + kBlockTiles * tp;
     const uint8_t* a_src = GATHER ? nullptr : a.a4 + tile0 * (int64_t) tile_stride;
@@ -548,6 +588,7 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel(const GemmArgs a) {
         const uint8_t* bs = smem + NS * TM * kBlockTiles * kAStage + stage * kBStage;
 #pragma unroll
         for (int s = 0; s < 2; ++s) {
+            if (s == 1 && kt == nkt - 1 && (a.w_cols & (kKTile - 1))) break;   // a half last k-tile
             unsigned b0[4], b1[4], sb[4];
 #pragma unroll
             for (int r = 0; r < 4; ++r) {
@@ -600,8 +641,8 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel(const GemmArgs a) {
 #pragma unroll
                 for (int r = 0; r < 2; ++r)
                     *(float2*) (out + 8 * r) =
-                        make_float2(swiglu_cap(acc[mt][r][2 * h] * g, acc[mt][r + 2][2 * h] * g, tail, a.cg, a.cu, inv_cg, inv_cu),
-                                    swiglu_cap(acc[mt][r][2 * h + 1] * g, acc[mt][r + 2][2 * h + 1] * g, tail, a.cg, a.cu, inv_cg, inv_cu));
+                        make_float2(flat_gate(a, acc[mt][r][2 * h] * g, acc[mt][r + 2][2 * h] * g, tail, inv_cg, inv_cu),
+                                    flat_gate(a, acc[mt][r][2 * h + 1] * g, acc[mt][r + 2][2 * h + 1] * g, tail, inv_cg, inv_cu));
             } else if (FLAT) {
                 const int64_t orow = a.dst_ids ? a.dst_ids[row0 + t] : row0 + t;
                 float* out = a.dst + orow * a.ld_dst + rb * kRowsPerBlock + warp_n * 32 + 2 * tig;
@@ -626,8 +667,9 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel(const GemmArgs a) {
 // 256 weight rows x 128 tokens (2 tiles), 2 activation terms, 2 pipeline stages (76 KiB smem): halves activation
 // loads across N-blocks and doubles MMA density per stage (8 warps, each 64 tokens x 64 rows = 4x8 MMA tiles).
 constexpr int kRows256 = 256;
-constexpr int kBStage256 = kRows256 * kBRowStride;                 // 20480
-constexpr int kSmem256 = 2 * (2 * kBlockTiles * kAStage + kBStage256); // 77824
+constexpr int kBRowStride256 = 112;   // a k-tile's 72 bytes from any 4-byte offset in whole 16-byte chunks; 28 words: no bank conflicts
+constexpr int kBStage256 = kRows256 * kBRowStride256;                // 28672
+constexpr int kSmem256 = 2 * (2 * kBlockTiles * kAStage + kBStage256); // 94208
 
 template <bool SWIGLU> __device__ __forceinline__ int64_t b_row256(int rb, int sr, int half) {
     if (!SWIGLU) return (int64_t) rb * kRows256 + sr;
@@ -661,24 +703,13 @@ __device__ __forceinline__ void load_stage256(int stage, int kt, uint8_t* smem, 
             }
         }
     }
-    // Coalesced 4-lane-per-row cp_async16 (.cg): 4 consecutive lanes read 64 contiguous bytes of each B row
-    // (2 full 32B L2 sectors, branchless odd offset), plus 1 pass of cp_async8 for the 8-byte edge.
-    const int r_base = (int) (threadIdx.x >> 2);
-    const int c16 = (int) (threadIdx.x & 3) * 16;
+    // A row's k-tile as the 16-byte chunks that hold it (rows 4-byte aligned: five or six), eight lanes a row, coalesced
 #pragma unroll
-    for (int p = 0; p < 4; ++p) {
-        const int row = p * 64 + r_base;
-        const uint8_t* src = w_src + (size_t) b_row256<SWIGLU>(rb, row, half) * row_bytes + (size_t) kt * kBRowBytes;
-        const int odd = (int) (((uintptr_t) src >> 3) & 1u);
-        uint8_t* dst = bs + row * kBRowStride;
-        cp_async16(dst + (odd ? 16 : 0) + c16, src + (odd ? 8 : 0) + c16);
-    }
-    {
-        const int row = (int) threadIdx.x;
-        const uint8_t* src = w_src + (size_t) b_row256<SWIGLU>(rb, row, half) * row_bytes + (size_t) kt * kBRowBytes;
-        const int odd = (int) (((uintptr_t) src >> 3) & 1u);
-        uint8_t* dst = bs + row * kBRowStride;
-        cp_async8(dst + (odd ? 8 : 64), src + (odd ? 0 : 64));
+    for (int p = 0; p < kRows256 / (kThreads / 8); ++p) {
+        const int row = p * (kThreads / 8) + (int) (threadIdx.x >> 3), c = (int) (threadIdx.x & 7);
+        const uintptr_t src = (uintptr_t) (w_src + (size_t) b_row256<SWIGLU>(rb, row, half) * row_bytes + (size_t) kt * kBRowBytes);
+        const int shift = (int) (src & 15u);
+        if (c < (shift + kBRowBytes + 15) / 16) cp_async16(bs + row * kBRowStride256 + 16 * c, (const void*) (src - shift + 16 * c));
     }
 }
 
@@ -698,10 +729,10 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel_256(const GemmArgs a)
     const int first = tp * kBlockTiles * kTileTokens;
     if (first >= cnt) return;
     const int ntiles = first + kTileTokens < cnt ? 2 : 1;
-    const int nkt = a.w_cols / kKTile;
+    const int nkt = (a.w_cols + kKTile - 1) / kKTile;   // the last may be half
     const size_t row_bytes = (size_t) (a.w_cols / 64) * 36;
     const size_t tile_stride = (size_t) 2 * nkt * kAStage;
-    const uint8_t* blob = a.base + (size_t) j * a.stride;
+    const uint8_t* blob = a.blobs ? (const uint8_t*) a.blobs[j] : a.base + (size_t) j * a.stride;
     const uint8_t* w_src = blob + a.w_off;
     const int64_t tile0 = GATHER ? 0 : a.tile_off[j] + kBlockTiles * tp;
     const uint8_t* a_src = GATHER ? nullptr : a.a4 + tile0 * (int64_t) tile_stride;
@@ -735,6 +766,12 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel_256(const GemmArgs a)
     const int a_col = (lane >> 4) * 16;
     const int sfa_row = ((lane & 1) << 3) | (lane >> 2);
 
+    int row_shift[8];   // each fragment row's weight row start, mod 16
+#pragma unroll
+    for (int r = 0; r < 8; ++r)
+        row_shift[r] = (int) (((uintptr_t) w_src + (uintptr_t) b_row256<SWIGLU>(rb, b_tile_row256<SWIGLU>(warp_n, r) + group, a.half) *
+                               row_bytes) & 15u);
+
     float acc[4][8][4] = {};
     load_stage256<GATHER, SWIGLU>(0, 0, smem, a_src, tile_stride, ntiles, a_code, a_dst, a_scale, s_dst, w_src, row_bytes, rb,
                                   a.half);
@@ -756,14 +793,13 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel_256(const GemmArgs a)
             const uint8_t* bs = smem + 2 * 2 * kBlockTiles * kAStage + stage * kBStage256;
 #pragma unroll
             for (int s = 0; s < 2; ++s) {
+                if (s == 1 && kt == nkt - 1 && (a.w_cols & (kKTile - 1))) break;   // a half last k-tile
                 unsigned b0[8], b1[8], sb[8];
-                const int w_odd = (int) ((((uintptr_t) w_src >> 3) ^ (uintptr_t) kt) & 1u);
-                const int rb_odd = (int) ((row_bytes >> 3) & 1u);
 #pragma unroll
                 for (int r = 0; r < 8; ++r) {
                     const int sr = b_tile_row256<SWIGLU>(warp_n, r) + group;
-                    const int odd = w_odd ^ (rb_odd & (int) b_row256<SWIGLU>(rb, sr, a.half));
-                    const uint8_t* p = bs + sr * kBRowStride + (odd << 3) + s * 36;
+                    // the row's k-tile sits at its source address's offset in its 16-byte chunk (a k-tile is 72 bytes)
+                    const uint8_t* p = bs + sr * kBRowStride256 + ((row_shift[r] + 8 * kt) & 15) + s * 36;
                     b0[r] = *(const uint32_t*) (p + 4 + 4 * tig);
                     b1[r] = *(const uint32_t*) (p + 20 + 4 * tig);
                     unsigned v = *(const uint32_t*) p & 0x7f7f7f7fu;
@@ -810,8 +846,8 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel_256(const GemmArgs a)
 #pragma unroll
                 for (int r = 0; r < 4; ++r) {
                     const __half2 h2 = __floats2half2_rn(
-                        swiglu_cap(acc[mt][r][2 * h] * g, acc[mt][r + 4][2 * h] * g, tail, a.cg, a.cu, inv_cg, inv_cu),
-                        swiglu_cap(acc[mt][r][2 * h + 1] * g, acc[mt][r + 4][2 * h + 1] * g, tail, a.cg, a.cu, inv_cg, inv_cu));
+                        flat_gate(a, acc[mt][r][2 * h] * g, acc[mt][r + 4][2 * h] * g, tail, inv_cg, inv_cu),
+                        flat_gate(a, acc[mt][r][2 * h + 1] * g, acc[mt][r + 4][2 * h + 1] * g, tail, inv_cg, inv_cu));
                     *reinterpret_cast<uint32_t*>(out + 8 * r) = *reinterpret_cast<const uint32_t*>(&h2);
                 }
             } else if (SWIGLU) {
@@ -819,8 +855,8 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel_256(const GemmArgs a)
 #pragma unroll
                 for (int r = 0; r < 4; ++r)
                     *(float2*) (out + 8 * r) =
-                        make_float2(swiglu_cap(acc[mt][r][2 * h] * g, acc[mt][r + 4][2 * h] * g, tail, a.cg, a.cu, inv_cg, inv_cu),
-                                    swiglu_cap(acc[mt][r][2 * h + 1] * g, acc[mt][r + 4][2 * h + 1] * g, tail, a.cg, a.cu, inv_cg, inv_cu));
+                        make_float2(flat_gate(a, acc[mt][r][2 * h] * g, acc[mt][r + 4][2 * h] * g, tail, inv_cg, inv_cu),
+                                    flat_gate(a, acc[mt][r][2 * h + 1] * g, acc[mt][r + 4][2 * h + 1] * g, tail, inv_cg, inv_cu));
             } else if (a.dst_f16) {
                 const int64_t orow = a.dst_ids ? a.dst_ids[row0 + t] : row0 + t;
                 uint16_t* out = a.dst_f16 + orow * a.ld_dst + rb * kRows256 + warp_n * 64 + 2 * tig;
@@ -843,10 +879,246 @@ __global__ void tails_kernel(GemmArgs a, size_t off, int n, float* dst) {
     if (j < n) ((float4*) dst)[j] = *(const float4*) (a.blob[j] + off);
 }
 
+// ----------------------------------------------------------------- host-sync-free flat NVFP4 batch
+
+struct BatchGemmArgs {
+    const uint8_t* blob[kMaxBatch];
+    size_t w_off;
+    int w_cols, half, n;
+    const uint8_t* a4;
+    const uint8_t* a4s;
+    const float* gs;
+    const int32_t* bounds;
+    const int32_t* tile_off;
+    const int32_t* blk_off;
+    const int32_t* ids;
+    uint16_t* dst_bf16;
+    float* dst;
+    int64_t ld_dst;
+    size_t tail_off;
+};
+
+template <bool GATHER, bool SWIGLU>
+__global__ __launch_bounds__(kThreads, 1) void batch_gemm_kernel(const BatchGemmArgs a) {
+    constexpr int TM = 1, NS = stages<TM>();
+    const int b0 = a.blk_off[0], b_end = a.blk_off[a.n];
+    const int y = b0 + (int) blockIdx.y;
+    if (y >= b_end) return;
+
+    extern __shared__ __align__(1024) uint8_t smem[];
+    __shared__ int32_t tok_s[kBlockTiles * kTileTokens];
+
+    int lo = 0, hi = a.n;
+    while (hi - lo > 1) {
+        const int mid = (lo + hi) >> 1;
+        if (a.blk_off[mid] <= y) lo = mid; else hi = mid;
+    }
+    const int j = lo, tp = y - a.blk_off[lo];
+    const int rb = (int) blockIdx.x;
+    const int cnt = a.bounds[j + 1] - a.bounds[j];
+    const int first = tp * kBlockTiles * kTileTokens;
+    if (first >= cnt) return;
+    const int ntiles = first + kTileTokens < cnt ? 2 : 1;
+    const int nkt = (a.w_cols + kKTile - 1) / kKTile;
+    const size_t row_bytes = (size_t) (a.w_cols / 64) * 36;
+    const size_t tile_stride = (size_t) nkt * kAStage;
+    const uint8_t* blob = a.blob[j];
+    const uint8_t* w_src = blob + a.w_off;
+    const int64_t tile0 = GATHER ? 0 : (int64_t) a.tile_off[j] + kBlockTiles * tp;
+    const uint8_t* a_src = GATHER ? nullptr : a.a4 + tile0 * (int64_t) tile_stride;
+    const int64_t brow0 = a.bounds[j] + first;
+    const uint8_t* a_code[kBlockTiles * kTileTokens * 4 / kThreads] = {};
+    int a_dst[kBlockTiles * kTileTokens * 4 / kThreads] = {};
+    const uint8_t* a_scale = nullptr;
+    int s_dst = 0;
+    if (GATHER) {
+        if (threadIdx.x < kBlockTiles * kTileTokens)
+            tok_s[threadIdx.x] = a.ids[brow0 + (first + (int) threadIdx.x < cnt ? (int) threadIdx.x : 0)];
+        __syncthreads();
+#pragma unroll
+        for (int i = 0; i < kBlockTiles * kTileTokens * 4 / kThreads; ++i) {
+            const int c = (int) threadIdx.x + i * kThreads, r = c >> 2, q = c & 3, rr = r % kTileTokens;
+            a_code[i] = a.a4 + (size_t) tok_s[r] * (size_t) (a.w_cols / 2) + 16 * q;
+            a_dst[i] = (r / kTileTokens) * kAStage + rr * 64 + ((q ^ ((rr >> 1) & 3)) << 4);
+        }
+        if (threadIdx.x < kBlockTiles * kTileTokens) {
+            const int r = threadIdx.x;
+            a_scale = a.a4s + (size_t) tok_s[r] * (size_t) (a.w_cols / 16);
+            s_dst = (r / kTileTokens) * kAStage + kACodeBytes + (r % kTileTokens) * 8;
+        }
+    }
+
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int warp_m = warp >> 2, warp_n = warp & 3;
+    const bool live = warp_m < ntiles;
+    const int group = lane >> 2, tig = lane & 3;
+    const int a_row = (lane & 7) + (((lane >> 3) & 1) << 3);
+    const int a_col = (lane >> 4) * 16;
+    const int sfa_row = ((lane & 1) << 3) | (lane >> 2);
+
+    float acc[4][4][4] = {};
+#pragma unroll
+    for (int s = 0; s < NS - 1; ++s) {
+        if (s < nkt)
+            load_stage<GATHER, SWIGLU, TM>(s, s, smem, a_src, tile_stride, ntiles, a_code, a_dst, a_scale, s_dst, w_src,
+                                           row_bytes, rb, a.half);
+        cp_commit();
+    }
+    for (int kt = 0; kt < nkt; ++kt) {
+        cp_wait<NS - 2>();
+        __syncthreads();
+        if (kt + NS - 1 < nkt)
+            load_stage<GATHER, SWIGLU, TM>((kt + NS - 1) % NS, kt + NS - 1, smem, a_src, tile_stride, ntiles,
+                                           a_code, a_dst, a_scale, s_dst, w_src, row_bytes, rb, a.half);
+        cp_commit();
+        if (!live) continue;
+        const int stage = kt % NS;
+        const uint8_t* as = smem + stage * kBlockTiles * kAStage + warp_m * kAStage;
+        const uint8_t* bs = smem + NS * kBlockTiles * kAStage + stage * kBStage;
+#pragma unroll
+        for (int s = 0; s < 2; ++s) {
+            unsigned b0r[4], b1r[4], sb[4];
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                const int sr = b_tile_row<SWIGLU>(warp_n, r) + group;
+                const int odd = (int) (((uintptr_t) (w_src + (size_t) b_row<SWIGLU>(rb, sr, a.half) * row_bytes + (size_t) kt * kBRowBytes) >> 3) & 1u);
+                const uint8_t* p = bs + sr * kBRowStride + (odd << 3) + s * 36;
+                b0r[r] = *(const uint32_t*) (p + 4 + 4 * tig);
+                b1r[r] = *(const uint32_t*) (p + 20 + 4 * tig);
+                unsigned v = *(const uint32_t*) p & 0x7f7f7f7fu;
+                sb[r] = v & ~__vcmpeq4(v, 0x7f7f7f7fu);
+            }
+            unsigned af[4][4], asc[4];
+#pragma unroll
+            for (int mt = 0; mt < 4; ++mt) {
+                const int row = mt * 16 + a_row;
+                ldmatrix_x4(af[mt][0], af[mt][1], af[mt][2], af[mt][3],
+                            smem_addr(as + row * 64 + swz(row, s * 32 + a_col)));
+                asc[mt] = *(const uint32_t*) (as + kACodeBytes + (mt * 16 + sfa_row) * 8 + 4 * s);
+            }
+#pragma unroll
+            for (int mt = 0; mt < 4; ++mt)
+#pragma unroll
+                for (int r = 0; r < 4; ++r) mma_fp4(acc[mt][r], af[mt], b0r[r], b1r[r], asc[mt], sb[r]);
+        }
+    }
+    cp_wait<0>();
+    if (!live) return;
+
+    const int tl = kBlockTiles * tp + warp_m;
+    const int64_t tile = tile0 + warp_m;
+    const int64_t row0 = a.bounds[j] + (int64_t) tl * kTileTokens;
+    float4 tail = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (SWIGLU) tail = *(const float4*) (blob + a.tail_off);
+#pragma unroll
+    for (int mt = 0; mt < 4; ++mt)
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int t = mt * 16 + group + 8 * h;
+            if (tl * kTileTokens + t >= cnt) continue;
+            const float g = GATHER ? a.gs[tok_s[warp_m * kTileTokens + t]] : a.gs[tile * kTileTokens + t];
+            if constexpr (SWIGLU) {
+                uint16_t* out = a.dst_bf16 + (row0 + t) * a.ld_dst + rb * 64 + warp_n * 16 + 2 * tig;
+#pragma unroll
+                for (int r = 0; r < 2; ++r) {
+                    const float v0 = swiglu_tail(__fmul_rn(acc[mt][r][2 * h], g), __fmul_rn(acc[mt][r + 2][2 * h], g), tail);
+                    const float v1 = swiglu_tail(__fmul_rn(acc[mt][r][2 * h + 1], g), __fmul_rn(acc[mt][r + 2][2 * h + 1], g), tail);
+                    const __nv_bfloat162 bf2 = __floats2bfloat162_rn(v0, v1);
+                    *reinterpret_cast<uint32_t*>(out + 8 * r) = *reinterpret_cast<const uint32_t*>(&bf2);
+                }
+            } else {
+                float* out = a.dst + (row0 + t) * a.ld_dst + rb * kRowsPerBlock + warp_n * 32 + 2 * tig;
+#pragma unroll
+                for (int r = 0; r < 4; ++r) *(float2*) (out + 8 * r) = make_float2(acc[mt][r][2 * h] * g, acc[mt][r][2 * h + 1] * g);
+            }
+        }
+}
+
+// Single-pass BF16 -> FP4 quantizer for cols = 640 or 512 (NBL = 2 or 1): reads each row once into registers (half the traffic of FP32
+// and no second global load), placing tiles directly at tile_off[lo] for rows [bounds[0], bounds[n]).
+template <int kCols>
+__global__ void quantize_bf16_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict__ bounds,
+                                         const int32_t* __restrict__ tile_off, int n, uint8_t* __restrict__ a4,
+                                         float* __restrict__ gs) {
+    constexpr int kNb = kCols / 16, kNkt = kCols / kKTile, kNbl = (kNb + 31) / 32;
+    const int64_t r0 = bounds[0], r1 = bounds[n];
+    const int lane = threadIdx.x & 31;
+    const int64_t warp_id = (int64_t) blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    const int64_t warp_stride = (int64_t) gridDim.x * (blockDim.x >> 5);
+    for (int64_t r = r0 + warp_id; r < r1; r += warp_stride) {
+        int lo = 0, hi = n;
+        while (hi - lo > 1) {
+            const int mid = (lo + hi) >> 1;
+            if (bounds[mid] <= r) lo = mid; else hi = mid;
+        }
+        const int64_t pos = (int64_t) tile_off[lo] * kTileTokens + (r - bounds[lo]);
+        const int64_t tile = pos / kTileTokens;
+        const int rr = (int) (pos % kTileTokens);
+        const uint16_t* xr = x + r * kCols;
+
+        float xv[kNbl][16];
+        float bm[kNbl];
+        float amax = 0.0f;
+#pragma unroll
+        for (int i = 0; i < kNbl; ++i) {
+            const int b = lane + 32 * i;
+            float m = 0.0f;
+            if (b < kNb) {
+                const uint4* p = reinterpret_cast<const uint4*>(xr + 16 * b);
+                const uint4 u0 = p[0], u1 = p[1];
+                const uint32_t words[8] = {u0.x, u0.y, u0.z, u0.w, u1.x, u1.y, u1.z, u1.w};
+#pragma unroll
+                for (int q = 0; q < 8; ++q) {
+                    const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&words[q]));
+                    xv[i][2 * q] = f2.x;
+                    xv[i][2 * q + 1] = f2.y;
+                    m = fmaxf(m, fmaxf(fabsf(f2.x), fabsf(f2.y)));
+                }
+            }
+            bm[i] = m;
+            amax = fmaxf(amax, m);
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+        const float g = amax * (1.0f / (6.0f * 448.0f));
+        if (lane == 0) gs[pos] = g;
+        const float inv_g = amax > 0.0f ? 1.0f / g : 0.0f;
+        uint8_t* tbase = a4 + tile * ((int64_t) kNkt * kAStage);
+#pragma unroll
+        for (int i = 0; i < kNbl; ++i) {
+            const int b = lane + 32 * i;
+            if (b >= kNb) continue;
+            const __nv_fp8_storage_t sb = __nv_cvt_float_to_fp8(bm[i] * inv_g * (1.0f / 6.0f), __NV_SATFINITE, __NV_E4M3);
+            const float sd = __half2float(__half(__nv_cvt_fp8_to_halfraw(sb, __NV_E4M3)));
+            const float inv = sd > 0.0f ? 1.0f / (sd * g) : 0.0f;
+            uint32_t w[2];
+            e2m1_block(xv[i], inv, w);
+            const int kt = b / 8, lb = (b % 8) * 8;
+            uint8_t* ktp = tbase + (int64_t) kt * kAStage;
+            *(uint2*) (ktp + rr * 64 + swz(rr, lb)) = make_uint2(w[0], w[1]);
+            ktp[kACodeBytes + rr * 8 + (b % 8)] = (uint8_t) sb;
+        }
+    }
+}
+
+template <bool GATHER, bool SWIGLU> void launch_batch(const BatchGemmArgs& a, dim3 grid, cudaStream_t s) {
+    static std::atomic<bool> configured[64];
+    int dev = 0;
+    ck(cudaGetDevice(&dev), "device");
+    if (dev < 0 || dev >= 64) ck(cudaErrorInvalidDevice, "device range");
+    if (!configured[dev].load(std::memory_order_acquire)) {
+        ck(cudaFuncSetAttribute(batch_gemm_kernel<GATHER, SWIGLU>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                smem_bytes<1>()), "smem");
+        configured[dev].store(true, std::memory_order_release);
+    }
+    batch_gemm_kernel<GATHER, SWIGLU><<<grid, kThreads, smem_bytes<1>(), s>>>(a);
+    ck(cudaGetLastError(), "batch_gemm");
+}
+
 }  // namespace
 
 size_t a4_bytes(int64_t rows, int64_t cols, int experts) {
-    return (size_t) ((rows + kTileTokens - 1) / kTileTokens + experts) * (size_t) (cols / kKTile) * kAStage;
+    return (size_t) ((rows + kTileTokens - 1) / kTileTokens + experts) * (size_t) ((cols + kKTile - 1) / kKTile) * kAStage;
 }
 size_t scale_count(int64_t rows, int experts) {
     return (size_t) ((rows + kTileTokens - 1) / kTileTokens + experts) * kTileTokens;
@@ -875,8 +1147,11 @@ void quantize(const float* x, const int32_t* ids, const int32_t* bounds, const i
     const cudaStream_t s = (cudaStream_t) stream;
     if (two) {
         if (cols == 1152) quantize_kernel<3, false, true><<<grid, 256, 0, s>>>(x, ids, bounds, tile_off, n, (uint8_t*) a4, gs, (int) cols, ld, rows);
+        else if (cols == 704) quantize_kernel<2, false, true><<<grid, 256, 0, s>>>(x, ids, bounds, tile_off, n, (uint8_t*) a4, gs, (int) cols, ld, rows);
         else { basalt::log::error("basalt", "prefill fp4: %lld columns (two terms)", (long long) cols); std::exit(1); }
     } else if (cols == 2560) quantize_kernel<5, false><<<grid, 256, 0, s>>>(x, ids, bounds, tile_off, n, (uint8_t*) a4, gs, (int) cols, ld, rows);
+    else if (cols == 2048) quantize_kernel<4, false><<<grid, 256, 0, s>>>(x, ids, bounds, tile_off, n, (uint8_t*) a4, gs, (int) cols, ld, rows);
+    else if (cols == 512) quantize_kernel<1, false><<<grid, 256, 0, s>>>(x, ids, bounds, tile_off, n, (uint8_t*) a4, gs, (int) cols, ld, rows);
     else if (cols == 640) quantize_kernel<2, false><<<grid, 256, 0, s>>>(x, ids, bounds, tile_off, n, (uint8_t*) a4, gs, (int) cols, ld, rows);
     else if (cols == 5120) quantize_kernel<10, false><<<grid, 256, 0, s>>>(x, ids, bounds, tile_off, n, (uint8_t*) a4, gs, (int) cols, ld, rows);
     else if (cols == 17408) quantize_kernel<34, false><<<grid, 256, 0, s>>>(x, ids, bounds, tile_off, n, (uint8_t*) a4, gs, (int) cols, ld, rows);
@@ -890,6 +1165,7 @@ void quantize_f16(const uint16_t* x, const int32_t* bounds, const int32_t* tile_
     const unsigned grid = (unsigned) ((rows + 7) / 8);
     const cudaStream_t s = (cudaStream_t) stream;
     if (cols == 1152) quantize_f16_kernel<3><<<grid, 256, 0, s>>>(x, bounds, tile_off, n, (uint8_t*) a4, gs, (int) cols, ld, rows);
+    else if (cols == 512) quantize_f16_kernel<1><<<grid, 256, 0, s>>>(x, bounds, tile_off, n, (uint8_t*) a4, gs, (int) cols, ld, rows);
     else { basalt::log::error("basalt", "prefill fp4: %lld fp16 columns", (long long) cols); std::exit(1); }
     ck(cudaGetLastError(), "quantize_f16");
 }
@@ -903,8 +1179,12 @@ void quantize_tokens(const float* x, int64_t tokens, int64_t cols, int64_t ld, v
     const cudaStream_t s = (cudaStream_t) stream;
     if (two) {
         if (cols == 2304) quantize_kernel<5, true, true><<<grid, 256, 0, s>>>(x, nullptr, nullptr, nullptr, 0, (uint8_t*) a4, gs, (int) cols, ld, tokens);
+        else if (cols == 2048) quantize_kernel<4, true, true><<<grid, 256, 0, s>>>(x, nullptr, nullptr, nullptr, 0, (uint8_t*) a4, gs, (int) cols, ld, tokens);
+        else if (cols == 2816) quantize_kernel<6, true, true><<<grid, 256, 0, s>>>(x, nullptr, nullptr, nullptr, 0, (uint8_t*) a4, gs, (int) cols, ld, tokens);
         else { basalt::log::error("basalt", "prefill fp4: %lld token columns (two terms)", (long long) cols); std::exit(1); }
     } else if (cols == 2560) quantize_kernel<5, true><<<grid, 256, 0, s>>>(x, nullptr, nullptr, nullptr, 0, (uint8_t*) a4, gs, (int) cols, ld, tokens);
+    else if (cols == 2048) quantize_kernel<4, true><<<grid, 256, 0, s>>>(x, nullptr, nullptr, nullptr, 0, (uint8_t*) a4, gs, (int) cols, ld, tokens);
+    else if (cols == 512) quantize_kernel<1, true><<<grid, 256, 0, s>>>(x, nullptr, nullptr, nullptr, 0, (uint8_t*) a4, gs, (int) cols, ld, tokens);
     else if (cols == 640) quantize_kernel<2, true><<<grid, 256, 0, s>>>(x, nullptr, nullptr, nullptr, 0, (uint8_t*) a4, gs, (int) cols, ld, tokens);
     else { basalt::log::error("basalt", "prefill fp4: %lld columns", (long long) cols); std::exit(1); }
     ck(cudaGetLastError(), "quantize tokens");
@@ -945,10 +1225,16 @@ template <bool GATHER, bool SWIGLU> void launch256(const GemmArgs& a, dim3 grid,
 }
 
 void run(const Product& p, void* stream) {
-    if (p.base) {   // a layer's experts in one launch
+    if (p.base || p.blobs) {   // a layer's experts in one launch
         if (p.n <= 0 || p.blocks <= 0) return;
-        if ((p.ids != nullptr) != p.swiglu || !p.blk_off || p.gate_softcap <= 0.0f) {
-            basalt::log::error("basalt", "prefill fp4: a layer's experts need blk_off, softcaps, and token rows with the SwiGLU");
+        if ((p.ids != nullptr) != p.swiglu || !p.blk_off) {
+            basalt::log::error("basalt", "prefill fp4: a layer's experts need blk_off and token rows with the gate");
+            std::exit(1);
+        }
+        const bool wide = p.two && p.w_rows % kRows256 == 0;
+        if (p.w_cols % 64 || (!wide && (p.w_cols / 64 * 36) % 8)) {
+            basalt::log::error("basalt", "prefill fp4: %lld weight columns (whole 64-value blocks; the 128-row tiles take 8-byte rows)",
+                               (long long) p.w_cols);
             std::exit(1);
         }
         GemmArgs a{};
@@ -956,11 +1242,11 @@ void run(const Product& p, void* stream) {
         a.gs = p.gs; a.bounds = p.bounds; a.tile_off = p.tile_off; a.ids = p.ids; a.dst = p.dst; a.dst_f16 = p.dst_f16; a.ld_dst = p.ld_dst;
         a.tail_off = p.tail_off;
         a.a4s = p.ids ? (const uint8_t*) p.a4 + (size_t) p.tokens * (size_t) ((p.two ? 2 : 1) * p.w_cols / 2) : nullptr;
-        a.base = p.base; a.stride = p.stride; a.blk_off = p.blk_off; a.n = p.n; a.dst_ids = p.dst_ids;
-        a.cg = p.gate_softcap; a.cu = p.up_softcap;
+        a.base = p.base; a.stride = p.stride; a.blobs = p.blobs; a.blk_off = p.blk_off; a.n = p.n; a.dst_ids = p.dst_ids;
+        a.cg = p.gate_softcap; a.cu = p.up_softcap; a.gelu = p.gelu;
         const dim3 grid((unsigned) (p.w_rows / kRowsPerBlock), (unsigned) p.blocks, 1);
         if (p.two) {
-            if (p.w_rows % kRows256 == 0) {
+            if (wide) {
                 const dim3 grid256((unsigned) (p.w_rows / kRows256), (unsigned) p.blocks, 1);
                 if (p.swiglu) launch256<true, true>(a, grid256, (cudaStream_t) stream);
                 else launch256<false, false>(a, grid256, (cudaStream_t) stream);
@@ -973,8 +1259,8 @@ void run(const Product& p, void* stream) {
         return;
     }
     if (p.n <= 0 || p.max_rows <= 0) return;
-    if ((p.ids != nullptr) != p.swiglu) {
-        basalt::log::error("basalt", "prefill fp4: token rows go with the SwiGLU output only");
+    if ((p.ids != nullptr) != p.swiglu || p.gelu || p.w_cols % kKTile) {
+        basalt::log::error("basalt", "prefill fp4: token rows go with the SwiGLU output only (whole k-tiles, no GELU)");
         std::exit(1);
     }
     GemmArgs a{};
@@ -1001,7 +1287,8 @@ int run_length(const Group& g, int i0, int64_t row_cap) {
 }
 
 void run_experts(const Group& g, int i0, int n, void* stream) {
-    constexpr int kN = 2560, kFF = 640;
+    const int kN = g.n_embd, kFF = g.ff;
+    if (kN <= 0 || kFF <= 0) { basalt::log::error("basalt", "prefill fp4: the group names no expert widths"); std::exit(1); }
     const int32_t* bh = g.bounds_host + i0;
     const int64_t r0 = bh[0], nr = bh[n] - r0;
     int64_t maxr = 0;
@@ -1033,6 +1320,42 @@ int run_group(const Group& g, int64_t row_cap, void* stream) {
         ++runs;
     }
     return runs;
+}
+
+void run_batch(const Batch& b, void* stream) {
+    if (b.n <= 0 || b.total_rows <= 0) return;
+    if (b.n > kMaxBatch) {
+        basalt::log::error("basalt", "prefill fp4: batch of %d experts exceeds %d", b.n, kMaxBatch);
+        std::exit(1);
+    }
+    const int kN = b.n_embd, kFF = b.ff;
+    if (kN <= 0 || kFF <= 0) { basalt::log::error("basalt", "prefill fp4: the batch names no expert widths"); std::exit(1); }
+    const cudaStream_t s = (cudaStream_t) stream;
+    const int64_t blocks = max_blocks(b.total_rows, b.n);
+
+    BatchGemmArgs gu{};
+    for (int j = 0; j < b.n; ++j) gu.blob[j] = b.blob[j];
+    gu.w_off = 0; gu.w_cols = kN; gu.half = kFF; gu.n = b.n;
+    gu.a4 = (const uint8_t*) b.a4x;
+    gu.a4s = (const uint8_t*) b.a4x + (size_t) b.tokens * (size_t) (kN / 2);
+    gu.gs = b.gsx;
+    gu.bounds = b.bounds; gu.tile_off = b.tile_off; gu.blk_off = b.blk_off;
+    gu.ids = b.ids;
+    gu.dst_bf16 = b.h_bf16; gu.ld_dst = kFF; gu.tail_off = b.tail_off;
+    launch_batch<true, true>(gu, dim3((unsigned) (2 * kFF / kRowsPerBlock), (unsigned) blocks, 1), s);
+
+    const unsigned qblocks = (unsigned) std::min<int64_t>(1024, (b.total_rows + 7) / 8);
+    if (kFF == 512) quantize_bf16_kernel<512><<<qblocks, 256, 0, s>>>(b.h_bf16, b.bounds, b.tile_off, b.n, (uint8_t*) b.a4h, b.gsh);
+    else quantize_bf16_kernel<640><<<qblocks, 256, 0, s>>>(b.h_bf16, b.bounds, b.tile_off, b.n, (uint8_t*) b.a4h, b.gsh);
+    ck(cudaGetLastError(), "quantize_bf16");
+
+    BatchGemmArgs dn{};
+    for (int j = 0; j < b.n; ++j) dn.blob[j] = b.blob[j];
+    dn.w_off = b.down_off; dn.w_cols = kFF; dn.half = kN / 2; dn.n = b.n;
+    dn.a4 = (const uint8_t*) b.a4h; dn.gs = b.gsh;
+    dn.bounds = b.bounds; dn.tile_off = b.tile_off; dn.blk_off = b.blk_off;
+    dn.dst = b.dm; dn.ld_dst = kN;
+    launch_batch<false, false>(dn, dim3((unsigned) (kN / kRowsPerBlock), (unsigned) blocks, 1), s);
 }
 
 }  // namespace basalt::prefill::fp4

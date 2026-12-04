@@ -5,6 +5,9 @@
 #include "basalt/model/flags.hpp"
 #include "basalt/models/builtin.hpp"
 #include "basalt/program/options.hpp"
+#include "basalt/program/grammar/grammar.hpp"
+#include "basalt/program/grammar/schema.hpp"
+#include "basalt/program/grammar/tool_form.hpp"
 
 #include <cstdio>
 #include <memory>
@@ -48,6 +51,11 @@ int main() {
 #else
     expect("qwen35", false);
 #endif
+#ifdef BASALT_MODEL_QWEN35MOE
+    expect("qwen35moe", true);
+#else
+    expect("qwen35moe", false);
+#endif
 #ifdef BASALT_MODEL_HY4FLASH
     expect("hy4flash", true);
     // and under the architecture its test pack (made from the AngelSlim GGUF) carries
@@ -60,6 +68,24 @@ int main() {
     expect("inkling2", true);
 #else
     expect("inkling2", false);
+#endif
+#ifdef BASALT_MODEL_ERNIE55
+    expect("ernie55", true);
+#else
+    expect("ernie55", false);
+#endif
+#ifdef BASALT_MODEL_GEMMA4
+    expect("gemma4", true);
+#else
+    expect("gemma4", false);
+#endif
+#ifdef BASALT_MODEL_GLM5NEXT
+    expect("glm5next", true);
+    // and under the architecture a pack converted from the release's GGUF keeps in its gguf_kv
+    check(model::find_adapter("glm5-next") != nullptr, "glm5next also answers to glm5-next");
+    ++built;
+#else
+    expect("glm5next", false);
 #endif
     check(model::adapter_names().size() == built, "registering twice keeps one adapter per name");
     if (const model::ModelAdapter* ds = model::find_adapter("deepseek41")) {
@@ -117,6 +143,36 @@ int main() {
         int i = 1, code = 0;
         model::FlagArgs args((int) argv.size(), argv.data(), i);
         check(!d->parse_flag(argv[1], args, *o, code), "a dense model does not take the routing flags");
+    }
+    if (const model::ModelAdapter* e = model::find_adapter("ernie55")) {
+        const auto tf = e->tool_form();
+        check(tf.call_open == "<ernie:tool_call>\n" && tf.call_close == "\n</ernie:tool_call>" &&
+                  tf.fn_open == "<invoke name=\"" && tf.fn_mid == "\">" && tf.fn_close == "</invoke>" &&
+                  tf.param_open == "<parameter name=\"" && tf.param_mid_text == "\">" &&
+                  tf.param_mid_value == "\">" && tf.param_close == "</parameter>" &&
+                  tf.text_end == "</parameter>" && tf.calls_share_block && tf.trigger == "<ernie:tool_call>",
+              "ernie55 tool_form matches compact <invoke><parameter> wire format");
+        const auto rf = e->reply_form();
+        check(rf.think_open == "<ernie:think>" && rf.think_close == "</ernie:think>" &&
+                  rf.header.empty() && rf.answer_open.empty(),
+              "ernie55 reply_form uses <ernie:think> / </ernie:think>");
+    }
+    if (const model::ModelAdapter* k = model::find_adapter("inkling2")) {
+        namespace gr = program::grammar;
+        const gr::ToolForm saved = gr::tool_form();
+        gr::set_tool_form(k->tool_form());
+        std::string err;
+        const auto g = gr::Grammar::parse(gr::tool_call_gbnf(
+            R"([{"name":"search","parameters":{"type":"object","properties":{"query":{"type":"string"},"num_results":{"type":"integer"}},"required":["query"]}}])",
+            gr::ToolGrammarOptions{}, err), err);
+        bool takes = false;
+        if (g) {
+            gr::GrammarState s(g);
+            takes = s.accept("<|message_model|>search<|content_invoke_tool_json|>{\"name\":\"search\",\"args\":"
+                             "{\"num_results\":3,\"query\":\"x\"}}<|end_message|>") && s.accepting();
+        }
+        check(takes, "inkling2: a call with its argument keys sorted, as the template writes them, passes the tool grammar");
+        gr::set_tool_form(saved);
     }
     return failures ? 1 : 0;
 }

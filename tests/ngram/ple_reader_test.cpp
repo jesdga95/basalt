@@ -130,11 +130,40 @@ int selftest(const std::string& dir, uint32_t rb) {
             CHECK(rd.cache_size() <= rd.cache_capacity(), "row cache exceeded its bound");
         }
     }
+    // uint64 wraparound bounds checks in open() and straddle-tail page deduplication
+    {
+        ng::PleReader rd;
+        std::string err;
+        const uint64_t wrap_rows = (~0ull / (uint64_t) rb) + 2;
+        CHECK(!rd.open(path, HEADER, wrap_rows, 8, 0, err, rb), "open() must reject n_rows * row_bytes uint64 wrap");
+        CHECK(!rd.open(path, ~0ull - 16, 1, 8, 0, err, rb), "open() must reject table_offset + bytes uint64 wrap");
+        CHECK(rd.open(path, HEADER, N, 8, 0, err, rb), "open for straddle dedup: %s", err.c_str());
+        uint32_t strad_r = 0;
+        for (uint32_t r = 0; r + 1 < N; ++r) {
+            const uint64_t a = HEADER + (uint64_t) r * rb;
+            if (a / 4096 != (a + rb - 1) / 4096) { strad_r = r; break; }
+        }
+        // strad_r straddles pages P and P+1; strad_r+1 starts on page P+1 -> only 2 unique pages must be read, not 3.
+        rd.reset_stats();
+        check_rows(rd, {strad_r, strad_r + 1}, N, rb, "straddle+next dedup");
+        CHECK(rd.stats().reads == 2, "straddling row + next-page row issued %llu reads (expected 2)",
+              (unsigned long long) rd.stats().reads);
+    }
     // fault injection: a 3 ms delay must be observed, and must not change the bytes
     {
         ng::PleReader rd;
         std::string err;
         CHECK(rd.open(path, HEADER, N, 16, 0, err, rb), "open: %s", err.c_str());
+        // ready(): false while a ticket's reads are held back, true once they are collected
+        rd.set_injected_delay_us(50000);
+        {
+            std::vector<uint32_t> held = {0, 1, 2, 3};
+            std::vector<uint8_t> out(held.size() * rb);
+            const auto th = rd.issue(held.data(), held.size(), out.data());
+            CHECK(!rd.ready(th), "a ticket with reads in flight reports ready");
+            CHECK(rd.collect(th, err), "held ticket: %s", err.c_str());
+            CHECK(rd.ready(th), "a collected ticket does not report ready");
+        }
         rd.set_injected_delay_us(3000);
         std::vector<uint32_t> rows(16);
         for (auto& r : rows) r = rng() % N;
@@ -482,6 +511,20 @@ int warm_rows_check(const std::string& dir) {
     CHECK(now_us() - t0 >= 100000, "unwarmed rows were not read (%.0f us)", now_us() - t0);
     CHECK(mm.gather_rows(cold.data(), T, want.data(), err), "mmap gather: %s", err.c_str());
     CHECK(!std::memcmp(want.data(), got.data(), want.size() * sizeof(float)), "cold rows differ from the mapped table's");
+    // Mapped single-token prefetch_rows, issue + collect, gather, and out-of-range safety match Direct bit for bit.
+    direct.set_injected_delay_us(0);
+    uint32_t tok_rows[k::PLE_N_HEADS];
+    for (int h = 0; h < k::PLE_N_HEADS; ++h) tok_rows[h] = h == 15 ? N + 99u : (uint32_t) (rng() % N);
+    mm.prefetch_rows(tok_rows);
+    std::vector<float> mm_one(k::NG_N_EMBD, -1.f), mm_gath(k::NG_N_EMBD, -2.f), dir_one(k::NG_N_EMBD, -3.f);
+    CHECK(mm.issue(tok_rows) && mm.collect(mm_one.data(), err), "mmap issue/collect: %s", err.c_str());
+    mm.gather(tok_rows, mm_gath.data());
+    CHECK(direct.issue(tok_rows), "direct issue");
+    uint32_t bogus[k::PLE_N_HEADS] = {};
+    CHECK(!direct.issue(bogus), "second direct issue while pending must fail");
+    CHECK(direct.collect(dir_one.data(), err), "direct collect after rejected second issue: %s", err.c_str());
+    CHECK(!std::memcmp(mm_one.data(), dir_one.data(), mm_one.size() * sizeof(float)), "mmap issue/collect differs from direct");
+    CHECK(!std::memcmp(mm_gath.data(), dir_one.data(), mm_gath.size() * sizeof(float)), "mmap gather differs from direct");
     mm.close();
     direct.close();
     std::filesystem::remove(path);

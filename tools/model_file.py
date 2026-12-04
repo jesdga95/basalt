@@ -44,10 +44,14 @@ class Stream:
 class ModelWriter:
     """Sections are appended in order; the header and table are written by close()."""
 
-    def __init__(self, path: str):
+    def __init__(self, path: str, *, exclusive: bool = False):
         self.path = path
-        self.f = open(path, "wb")
-        self.f.write(b"\0" * HEADER_BYTES)
+        self.f = open(path, "xb" if exclusive else "wb")
+        try:
+            self.f.write(b"\0" * HEADER_BYTES)
+        except BaseException:
+            self.f.close()
+            raise
         self.entries: list[tuple[str, int, int, bytes]] = []
 
     def _start(self, name: str) -> int:

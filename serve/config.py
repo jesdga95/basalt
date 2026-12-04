@@ -6,6 +6,7 @@ import json
 import math
 import os
 import re
+import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -13,6 +14,7 @@ from serve import ROOT
 from serve.engine.image_source import parse_url_host
 from serve.engine.vision import VIDEO_MAX_TOKENS, VISION_MODES, VISION_USAGE, vision_mode
 from serve.util.console import tagged
+from serve.util.parallel import parallel_map
 
 
 CONFIG_VERSION = 2                          # the config file's "version"; a file without one is this format's first
@@ -21,20 +23,24 @@ CONFIG_PATHS = ("model", "tokenizer", "image-dir")       # relative to the confi
 # a model entry's own, and what it may also inherit from the top-level "engine"; other server options are the server's
 ENTRY_OPTIONS = frozenset({"model", "alias"})
 MODEL_OPTIONS = frozenset({
-    "gpu", "gpu-mode", "gpu-share", "vision", "parallel", "kv-pool", "idle-sleep", "idle-unload", "min-free-vram-mib", "fit-max-tokens",
+    "gpu", "gpu-mode", "gpu-share", "vision", "parallel", "max-running", "kv-pool", "idle-sleep", "idle-unload", "min-free-vram-mib", "fit-max-tokens",
     "grammar", "reasoning-effort", "reasoning-budget-tokens", "thinking-loop-tokens", "answer-room", "temperature", "top-p", "top-k", "min-p",
     "presence-penalty", "frequency-penalty", "repetition-penalty", "penalty-last-n", "seed", "video-max-tokens"})
 GRAMMAR_DEFAULT = True                      # the `grammar` option when neither the file nor the command line sets it
 
 
 def engine_flags_of(engine_bin: str) -> set[str] | None:
-    """The long flags the engine binary accepts; None when it cannot be read."""
+    """The long flags the engine binary accepts, as it lists them itself (`--list-flags`, which touches no GPU); None when
+    it cannot be run. ValueError for a binary that runs but does not list its flags: it predates the option."""
     try:
-        with open(engine_bin, "rb") as f:
-            data = f.read()
-    except OSError:
+        run = subprocess.run([engine_bin, "--list-flags"], capture_output=True, text=True, encoding="utf-8",
+                             errors="replace", timeout=30)
+    except (OSError, subprocess.SubprocessError):
         return None
-    return {m.decode() for m in re.findall(rb"(?<![\x21-\x7e])--[a-z0-9][a-z0-9-]*(?![\x21-\x7e])", data)}
+    flags = {w for w in run.stdout.split() if w.startswith("--")}
+    if run.returncode != 0 or not flags:
+        raise ValueError(f"{engine_bin} does not list its flags (--list-flags): rebuild the engine")
+    return flags
 
 
 def server_options(ap: argparse.ArgumentParser) -> dict:
@@ -251,11 +257,14 @@ def model_settings(ap: argparse.ArgumentParser, cli: list[str], refused=None) ->
         verb = "is" if len(given) == 1 else "are"
         raise ValueError(f"{' and '.join(given)} {verb} not supported when using a config file")
     cfg = load_config_file(a_cli.config, ap)
+    # the engine probes of every entry run at once; one probe per distinct (model file, flag group)
+    probes = list(dict.fromkeys((entry.path, tuple(group)) for entry in cfg.models for group in engine_groups(entry.shared_words)))
+    answers = dict(zip(probes, parallel_map(lambda p: refused(p[0], list(p[1])), probes))) if refused is not None else {}
     out = []
     for entry in cfg.models:
         kept, skipped = [], []
         for group in engine_groups(entry.shared_words):
-            if refused is not None and refused(entry.path, group):
+            if answers.get((entry.path, tuple(group))):
                 skipped.append(group[0])
             else:
                 kept += group
@@ -286,6 +295,10 @@ def parse_settings(ap: argparse.ArgumentParser, cli: list[str], server_argv=(), 
     for act in ap._actions:                                # a repeatable command-line option replaces the file's
         if isinstance(act, argparse._AppendAction) and getattr(a_cli, act.dest) != act.default:
             setattr(a, act.dest, getattr(a_cli, act.dest))
+    # the engine takes each as its flag and refuses the one the model has no use for: a model whose slots come from its KV
+    # pool takes max-running and refuses parallel, any other takes parallel
+    if a.max_running:
+        (cli_words if a_cli.max_running else file_words).extend(["--max-running", str(a.max_running)])
     if a.parallel and a.parallel > 1:
         for flag in ("--batch", "--slots"):
             if flag in file_words or flag in cli_words:
@@ -401,7 +414,37 @@ SAMPLING_KEYS = {
     "penalty_last_n": (int, lambda v: _whole(v) and 0 <= v <= PENALTY_WINDOW_MAX,
                        f"an integer 0..{PENALTY_WINDOW_MAX} (the engine's penalty window)"),
     "seed": (int, lambda v: _whole(v) and -2 ** 63 <= v < 2 ** 64, "an integer"),
+    # the horde/koboldcpp samplers (koboldcpp's semantics, on the engine's narrow path: top_k 1..64)
+    "tfs": (float, lambda v: _num(v) and 0 <= v <= 1, "a number 0..1 (0 or 1 = off)"),
+    "typical": (float, lambda v: _num(v) and 0 <= v <= 1, "a number 0..1 (0 or 1 = off)"),
+    "top_a": (float, lambda v: _num(v) and 0 <= v <= 1, "a number 0..1 (0 = off)"),
+    "xtc_threshold": (float, lambda v: _num(v) and 0 <= v <= 0.5, "a number 0..0.5"),
+    "xtc_probability": (float, lambda v: _num(v) and 0 <= v <= 1, "a number 0..1 (0 = off)"),
+    "dynatemp_min": (float, lambda v: _num(v) and v >= 0, "a number >= 0"),
+    "dynatemp_max": (float, lambda v: _num(v) and v >= 0, "a number >= 0"),
+    "dynatemp_exponent": (float, lambda v: _num(v) and v >= 0, "a number >= 0"),
+    "smoothing_factor": (float, lambda v: _num(v) and v >= 0, "a number >= 0 (0 = off)"),
+    "smoothing_curve": (float, _num, "a number"),
 }
+# the samplers --more-samplers on lets a request set (off: a request that switches one on is refused); the value
+# that switches each one on
+MORE_SAMPLERS = {
+    "tfs": lambda v: _num(v) and 0 < v < 1,
+    "typical": lambda v: _num(v) and 0 < v < 1,
+    "top_a": lambda v: _num(v) and v > 0,
+    "xtc_probability": lambda v: _num(v) and v > 0,
+    "dynatemp_min": None,             # on when dynatemp_min differs from dynatemp_max (checked_sampling_more)
+    "smoothing_factor": lambda v: _num(v) and v > 0,
+}
+
+
+def more_samplers_on(req: dict) -> list[str]:
+    """The MORE_SAMPLERS names the request (or a defaults dict) switches on, in MORE_SAMPLERS order; [] when none."""
+    on = [k for k, ok in MORE_SAMPLERS.items() if ok is not None and ok(req.get(k))]
+    lo, hi = req.get("dynatemp_min"), req.get("dynatemp_max")
+    if _num(lo) and _num(hi) and float(lo) != float(hi) and "dynatemp_min" not in on:
+        on.insert(list(MORE_SAMPLERS).index("dynatemp_min"), "dynatemp_min")
+    return on
 
 
 def checked_sampling(req: dict) -> None:
@@ -415,6 +458,26 @@ def checked_sampling(req: dict) -> None:
     rd = req.get("relaxed_drafting")
     if rd is not None and rd is not False and not (_num(rd) and 0 <= rd <= 1):
         raise ValueError(f"relaxed_drafting: expected false or a number 0..1, not {rd!r}")
+    m = req.get("mirostat")
+    if m is not None and _num(m) and m > 0:
+        raise ValueError("mirostat: not supported (its state spans the reply, which the speculative windows "
+                         "cannot follow); use top_k/top_p/min_p or the horde list filters")
+    order = req.get("samplers_order")
+    if order is not None:
+        # koboldcpp's KCPP_SAMPLER_* enum (top_k=0, top_a=1, top_p=2, tfs=3, typ=4, temp=5, rep_pen=6) or names
+        kcpp = ["top_k", "top_a", "top_p", "tfs", "typical", "temp", "rep_pen"]
+        default = ["rep_pen", "top_k", "top_a", "tfs", "typical", "top_p", "temp"]
+        names = None
+        if isinstance(order, list) and all(isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= 6 for v in order):
+            names = [kcpp[v] for v in order]
+        elif isinstance(order, list) and all(isinstance(v, str) for v in order):
+            names = order
+        if names != default:
+            raise ValueError("samplers_order: only the default order (koboldcpp's [6,0,1,3,4,2,5] = "
+                             "rep_pen,top_k,top_a,tfs,typical,top_p,temp) is supported; the engine's chain is fixed")
+    if _num(req.get("rep_pen_slope")) and float(req["rep_pen_slope"]) not in (0.0, 1.0):
+        print("[server] warning: rep_pen_slope is ignored (the engine's repetition penalty has no slope)",
+              flush=True)
 
 
 def sampling_defaults_from_config(cfg: dict) -> dict:
@@ -550,14 +613,20 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--engine-bin", help=argparse.SUPPRESS)      # set by `basalt serve`
     ap.add_argument("--alias", help="the model name the API reports (default: the name stored in the model file)")
     ap.add_argument("--parallel", type=parallel_count, metavar="N",
-                    help=f"requests served at once, 1..{PARALLEL_MAX} (default 1: one at a time); more requests wait "
-                         "their turn. Every slot can reach the whole --max-context: a model with a KV pool backs the "
-                         "slots' cells from it as their conversations grow (the start log states its size), any other, "
-                         "or any with --no-kv-pool, gives each slot the whole context's cache")
+                    help=f"for a model that runs a fixed number of slots: requests served at once, 1..{PARALLEL_MAX} "
+                         "(default 1: one at a time); more requests wait their turn, and each slot holds the whole "
+                         "--max-context's cache. A model whose slots come from its KV pool refuses it: --max-running "
+                         "caps those")
+    ap.add_argument("--max-running", type=parallel_count, metavar="N",
+                    help="for a model whose slots come from its KV pool: the most requests that run at once, "
+                         f"1..{PARALLEL_MAX} (default: the model's most); the rest queue and are admitted as the pool has "
+                         "room, beside one conversation of the whole --max-context that the pool always holds. With "
+                         "--no-kv-pool: the slots, each with the whole context's cache. A model with fixed slots refuses "
+                         "it: --parallel sets those")
     ap.add_argument("--kv-pool", action=argparse.BooleanOptionalAction, default=True,
                     help="back every slot's KV cells from one pool as its conversation grows (on by default, for a model "
                          "that has one); --no-kv-pool gives each slot its own KV for the whole --max-context, fixed at "
-                         "start: N slots cost N times the KV cache")
+                         "start: N slots cost N times the KV cache (needs --max-running 2 or more)")
     ap.add_argument("--config", metavar="FILE",
                     help="a JSON file {\"server\": {...}, \"engine\": {...}, \"models\": [{\"model\": FILE, ...}]}: settings "
                          "named without the dashes. \"server\" holds what the server shares, \"engine\" what applies to "
@@ -599,6 +668,13 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--grammar", action=argparse.BooleanOptionalAction, default=GRAMMAR_DEFAULT,
                     help="hold every tool call and JSON response format to a grammar in the engine (on by default; a request "
                          "with strict: true gets it either way); --no-grammar turns it off")
+    ap.add_argument("--more-samplers", choices=("on", "off"), default=None,
+                    help="on: a request may set tfs, typical, top_a, xtc, dynatemp and smoothing (they need top_k 1..64); "
+                         "off (the default) such a request gets a 400. Command line only")
+    ap.add_argument("--gbnf-grammar", choices=("on", "off"), default=None,
+                    help="on: a request on any generation API may hold its text to its own `grammar` (GBNF text) or "
+                         "`grammar_schema` (a JSON schema); off (the default) such a request gets a 400. The chat APIs' "
+                         "grammar for tools and response formats is --grammar's either way. Command line only")
     ap.add_argument("--api-key", default="",
                     help="require this key on /v1/* (Authorization: Bearer ... or x-api-key); command line only, "
                          "not allowed in a --config file")
@@ -612,7 +688,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--max-payload-mib", type=int, default=256, metavar="MIB",
                     help="the largest request body the server reads, in MiB; a bigger one gets a 413 (default 256)")
     ap.add_argument("--debug", action="store_true",
-                    help="log one line per request and the raw model text after each reply")
+                    help="log one line per request and the raw model text after each reply, and the engine's decode-gap warnings (--gap-warnings)")
     ap.add_argument("--request-lines", action="store_true",
                     help="echo the engine's per-request summary on stdout, for a supervisor that only sees this output")
     ap.add_argument("--lazy", action="store_true", help="start the API unloaded; load on first request; a sidecar image encoder is dropped, --vision dynamic stays")
@@ -635,7 +711,17 @@ def build_parser() -> argparse.ArgumentParser:
             ("frequency-penalty", "penalty growing with how often a token was seen"),
             ("repetition-penalty", "multiplicative penalty on seen tokens, > 0 (1 = off)"),
             ("penalty-last-n", "the window the penalties look back over, in tokens (at most 4096)"),
-            ("seed", "fix the random draw, an integer")):
+            ("seed", "fix the random draw, an integer"),
+            ("tfs", "tail-free cutoff 0..1 (0 or 1 = off)"),
+            ("typical", "locally typical cutoff 0..1 (0 or 1 = off)"),
+            ("top-a", "keep p >= top_a * p_max^2, 0..1 (0 = off)"),
+            ("xtc-threshold", "xtc's drop threshold 0..0.5"),
+            ("xtc-probability", "xtc's drop chance 0..1 (0 = off)"),
+            ("dynatemp-min", "dynamic temperature floor >= 0 (off when = dynatemp-max)"),
+            ("dynatemp-max", "dynamic temperature ceiling >= 0"),
+            ("dynatemp-exponent", "dynamic temperature entropy exponent >= 0"),
+            ("smoothing-factor", "koboldcpp smoothing strength >= 0 (0 = off)"),
+            ("smoothing-curve", "koboldcpp smoothing curve (a number)")):
         ap.add_argument(f"--{key}", type=sampling_option(key.replace("-", "_")), metavar="N", default=None,
                         help=f"default {key.replace('-', '_')} for requests that leave it out, over the model file's: {text}")
     ap.add_argument("--min-free-vram-mib", type=int, default=None,
@@ -650,6 +736,10 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--thinking-loop-tokens", type=budget_count, default=256, metavar="N",
                     help="end the thinking and let the model answer when it repeats one token this many times in a "
                          "row inside the thinking (0 = never)")
+    ap.add_argument("--force-call-on-reopen", action="store_true", default=False,
+                    help="for models that think in blocks: when tools are offered and the model opens a second thinking "
+                         "block before saying anything or calling a tool, close it and force a call, as tool_choice "
+                         "required would (default: the model decides)")
     ap.add_argument("--video-max-tokens", type=video_tokens, default=VIDEO_MAX_TOKENS, metavar="N",
                     help=f"the most image tokens one video may take over all its frames (default {VIDEO_MAX_TOKENS}): "
                          "frames are sampled at 2 a second (4 to 768; a request's video part may ask fps and "

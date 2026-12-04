@@ -2,7 +2,11 @@
 
 A request becomes the chat path's template messages and tools; Service.run's events come back as Responses items and
 typed SSE events.
-  * Stateless: the client resends the whole conversation in `input` (`store: false`).
+  * Stateless: the client resends the whole conversation in `input` (`store: false`). Nothing is kept between
+    requests, so a response id cannot be continued: `previous_response_id`, `conversation` and `background` are
+    refused (400, `unsupported_parameter`), stored prompt templates too, and `GET /v1/responses/{id}` and the
+    `/cancel` route are a 404 (`not_found`) naming the stateless contract. A `store: true` is not refused (OpenAI's
+    SDKs send `store: false`; a client that asks is served the answer it wants and just cannot retrieve it later).
   * Leading `instructions`/`developer` messages merge into one system message so the cache prefix is stable.
   * Function, `namespace` and `custom` tools are supported; hosted tools are dropped.
   * Thinking returns as `reasoning_text` (no summaries) and, on request, as an opaque `encrypted_content` (base64,
@@ -634,10 +638,10 @@ class Assembler:
         return self.event("response.failed", response=self.snapshot())
 
 
-def collect(events) -> dict:
-    """The non-streaming answer: the final response object."""
+def collect(events) -> dict | None:
+    """The non-streaming answer: the latest response object in `events` (None if none was emitted)."""
     last = None
     for e in events:
-        if e is not None:
-            last = e
-    return last["response"]
+        if isinstance(e, dict) and "response" in e:
+            last = e["response"]
+    return last

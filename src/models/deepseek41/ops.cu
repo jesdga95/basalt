@@ -5,6 +5,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstring>
 
 namespace basalt::models::deepseek41 {
@@ -13,14 +14,6 @@ namespace {
 __global__ void k_add(const float* a, const float* b, float* out, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] = a[i] + b[i];
-}
-
-__global__ void k_swiglu(const float* g, const float* u, int n, float limit, float* out) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    const float gv = fminf(g[i], limit);
-    const float uv = fminf(fmaxf(u[i], -limit), limit);
-    out[i] = gv / (1.f + __expf(-gv)) * uv;
 }
 
 __global__ void k_wsum(const float* rows, const float* w, int n_rows, int n, float* out) {
@@ -62,11 +55,13 @@ __global__ void k_copy_words(const int* src, int* dst, int n) {
     for (int i = threadIdx.x; i < n; i += blockDim.x) dst[i] = src[i];
 }
 
+template <int N>
 struct PutWords {
-    int w[kPutWords];
+    int w[N];
 };
 
-__global__ void k_put_words(const PutWords s, int* dst, int n) {
+template <int N>
+__global__ void k_put_words(const PutWords<N> s, int* dst, int n) {
     for (int i = threadIdx.x; i < n; i += blockDim.x) dst[i] = s.w[i];
 }
 
@@ -157,9 +152,18 @@ void copy_words(const void* src, void* dst, int n_words, void* stream) {
 }
 
 void put_words(const void* src, void* dst, int n_words, void* stream) {
-    PutWords s{};
-    std::memcpy(s.w, src, (size_t) n_words * 4);
-    k_put_words<<<1, kPutWords, 0, (cudaStream_t) stream>>>(s, (int*) dst, n_words);
+    if (n_words <= kPutWords) {
+        PutWords<kPutWords> s{};
+        std::memcpy(s.w, src, (size_t) n_words * 4);
+        k_put_words<kPutWords><<<1, kPutWords, 0, (cudaStream_t) stream>>>(s, (int*) dst, n_words);
+        return;
+    }
+    for (int w0 = 0; w0 < n_words; w0 += kPutWordsWide) {
+        const int n = std::min(kPutWordsWide, n_words - w0);
+        PutWords<kPutWordsWide> s;
+        std::memcpy(s.w, (const int*) src + w0, (size_t) n * 4);
+        k_put_words<kPutWordsWide><<<1, 1024, 0, (cudaStream_t) stream>>>(s, (int*) dst + w0, n);
+    }
 }
 
 void copy_rows(const float* src, float* dst, int n, void* stream) {
@@ -175,10 +179,6 @@ void weighted_sum_row_ptrs(const RowPtrs& rows, const float* w, int n_rows, int 
 
 void weighted_sum_rows(const float* rows, const float* w, int n_rows, int n, float* out, void* stream) {
     k_wsum<<<(n + 255) / 256, 256, 0, (cudaStream_t) stream>>>(rows, w, n_rows, n, out);
-}
-
-void swiglu_clamped(const float* gate, const float* up, int n, float limit, float* out, void* stream) {
-    k_swiglu<<<(n + 255) / 256, 256, 0, (cudaStream_t) stream>>>(gate, up, n, limit, out);
 }
 
 void rms_norm(const float* x, const float* w, int n_tokens, int n, float eps, float* out, void* stream) {

@@ -42,7 +42,9 @@ int weights(Context& context) {
         basalt::core::NativeDense::plan_bytes(o.native_shards, true, 0, -1, dense_bytes, err) &&
         basalt::core::NativeHead::plan_bytes(o.native_shards, head_bytes, err) &&
         (o.mtp.empty() || o.spec < 2 ||
-         basalt::core::MtpDrafter::plan_bytes(basalt::core::MtpFiles::from(srcs), g, mtp_bytes, err));
+         basalt::core::MtpDrafter::plan_bytes(basalt::core::MtpFiles::from(srcs),
+                                              basalt::core::MtpDrafter::draft_geometry(basalt::core::MtpFiles::from(srcs), g),
+                                              mtp_bytes, err));
     if (planned) {
         // a layer split loads each stage's layers (the dense bytes partition) and the drafter's own copy of the head
         const bool draft_head = multi_gpu && !o.mtp.empty() && o.spec >= 2;
@@ -126,10 +128,14 @@ int weights(Context& context) {
     int32_t* d_mrope = nullptr;
     std::vector<int32_t> mrope_host;
     if (o.vision) {
+        // one row range of the table per slot that holds an image conversation, after the identity range that every
+        // other slot's rows read (a slot's rotary positions are staged as its range's offset + cell, see
+        // Verifier::set_slot_rope_offset)
         const int64_t cells = o.max_context + 64;
-        mrope_host.resize((size_t) cells * 3);
-        for (int64_t c = 0; c < cells; ++c)
-            mrope_host[(size_t) c * 3] = mrope_host[(size_t) c * 3 + 1] = mrope_host[(size_t) c * 3 + 2] = (int32_t) c;
+        const int64_t ranges = 1 + std::min<int64_t>(std::max(o.batch, 1), basalt::kernels::kMropeSlots);
+        mrope_host.resize((size_t) (cells * ranges) * 3);
+        for (int64_t c = 0; c < cells * ranges; ++c)
+            mrope_host[(size_t) c * 3] = mrope_host[(size_t) c * 3 + 1] = mrope_host[(size_t) c * 3 + 2] = (int32_t) (c % cells);
         if (cudaMalloc(&d_mrope, mrope_host.size() * sizeof(int32_t)) != cudaSuccess ||
             basalt::core::device_copy(d_mrope, mrope_host.data(), mrope_host.size() * sizeof(int32_t), cudaMemcpyHostToDevice) !=
                 cudaSuccess) {

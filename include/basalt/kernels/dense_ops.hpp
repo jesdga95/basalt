@@ -6,6 +6,7 @@
 
 #include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/rope_scaling.hpp"
+#include "basalt/kernels/window_segs.hpp"
 
 #include <cstdint>
 
@@ -28,9 +29,17 @@ void scale_values(float* y, const float* scale, int64_t n, void* stream);
 /// h[i] = silu(g[i] * sg) * (u[i] * su)  (n values; g, u and h may each have their own row stride: rows x width).
 void swiglu_scaled(const float* g, const float* u, const float* sg, const float* su, float* h, int64_t rows,
                    int64_t width, int64_t ld_gu, void* stream);
+/// The SwiGLU of the packs that carry a clamp: h[i] = silu(min(g, limit)) * clamp(u, -limit, limit) (rows x width of g and
+/// u at the row stride ld_gu, h packed). A pack with no clamp for a layer leaves the model on swiglu_scaled; the clamp
+/// follows the same side of each factor as the checkpoint's own gate (the gate above, the rest below).
+void swiglu_clamped(const float* g, const float* u, float limit, float* h, int64_t rows, int64_t width, int64_t ld_gu,
+                    void* stream);
 /// y[t][n] = x[t] . w[n]  for BF16 rows w [N][K]: the small BF16 projections of a prompt chunk. Few outputs over a long K
 /// run as 8-output tiles a warp (the same bits); `tiles` false keeps the one-warp form (the parity's reference).
 void bf16_rows_dot(const float* x, const uint16_t* w, float* y, int64_t T, int64_t N, int64_t K, void* stream, bool tiles = true);
+/// out[i] = the value of q8_1 activation i (32 values a block, fp16 scale): lets a kernel that wants fp32 activations
+/// multiply exactly the values the q8_1 path would have used.
+void dequant_q8_1_rows(const void* xq, float* out, int64_t n, void* stream);
 /// y[t][n] = x[t] . w[n]  for fp32 rows w [N][K] (a router's gate over a prompt chunk), in fp32, each output summed in k order
 /// (K a multiple of 16).
 void f32_rows_dot(const float* x, const float* w, float* y, int64_t T, int64_t N, int64_t K, void* stream);
@@ -50,9 +59,9 @@ void gdn_gating_proj(const uint16_t* x, const uint16_t* w_ab, const float* dt, c
 struct RopeSpec {
     int rot = 0;
     float theta = 0.0f;
-    int8_t axis[64] = {};      // per rotated pair
+    int8_t axis[128] = {};     // per rotated pair (up to rot = 256)
     RopeScaling scaling;       // its freq_base is theta's
-    float inv_freq[64] = {};   // filled by attn_qk_prepare from theta, rot and scaling (the kernels read the table)
+    float inv_freq[128] = {};  // filled by attn_qk_prepare from theta, rot and scaling (the kernels read the table)
     float mscale = 1.0f;       // likewise: the magnitude correction
 };
 
@@ -65,6 +74,20 @@ void attn_qk_prepare(const float* q_full, const float* k, const float* v, const 
                      float eps, const RopeSpec& rope, const int32_t* pos, int64_t T, int n_head, int n_kv,
                      float* q_out, uint16_t* k_cache, uint16_t* v_cache, int64_t cell0, void* stream, int hd = 256,
                      bool gated = true, int64_t cap = 0, const int32_t* cell0_dev = nullptr, KvInt8 q8 = {}, KvFar far_kv = {});
+/// attn_qk_prepare for a batch window's segments in one launch (gated, hd 256): rows row0[k] .. row0[k + 1] are segment k's,
+/// written to its caches (kc/vc or q8, far) from cell *cell0[k] on; the same bits as one call a segment.
+struct PrepSegs {
+    int n = 0;
+    int row0[kWindowSegsMax + 1] = {};
+    uint16_t* kc[kWindowSegsMax] = {};
+    uint16_t* vc[kWindowSegsMax] = {};
+    const int32_t* cell0[kWindowSegsMax] = {};
+    KvInt8 q8[kWindowSegsMax] = {};
+    KvFar far_kv[kWindowSegsMax] = {};
+};
+void attn_qk_prepare_segs(const float* q_full, const float* k, const float* v, const float* q_norm, const float* k_norm,
+                          float eps, const RopeSpec& rope, const int32_t* pos, int n_head, int n_kv, float* q_out,
+                          const PrepSegs& segs, void* stream);
 /// The prompt chunk's form: BF16 q_full (gated, hd 256), k and v; BF16 q_out; the cache at cells cell0 + t.
 void attn_qk_prepare_bf16(const uint16_t* q_full, const uint16_t* k, const uint16_t* v, const float* q_norm, const float* k_norm,
                           float eps, const RopeSpec& rope, const int32_t* pos, int64_t T, int n_head, int n_kv, uint16_t* q_out,
@@ -86,9 +109,10 @@ void attn_gate_bf16(const float* attn, const uint16_t* q_full, int64_t T, int n_
 
 /// A block drafter's two-tap grouped dynamic convolution along a block's rows (DFlash 2):
 /// out[t][c] = sum over o in {0, 1} of (base[o][c] + dyn[t][o * groups + c / group]) * x[t - o][c], x[-1] = 0.
-/// x, out [T][H]; base [2][H]; dyn rows `ld_dyn` floats apart.
+/// x, out [T][H]; base [2][H]; dyn rows `ld_dyn` floats apart. `segs`: the rows are several sequences' (x[-1] = 0 at each
+/// segment's first row), one launch.
 void dyn_conv2(const float* x, const float* dyn, int64_t ld_dyn, const float* base, float* out, int64_t T, int64_t H,
-               int group, void* stream);
+               int group, void* stream, const WindowSegs* segs = nullptr);
 /// How candidate_path picks: temperature <= 0 the best score; above 0 a draw from softmax(score / temperature) on
 /// Philox's draft stream at (seed, pos0 + position).  q_ids / q_p (optional, device [n][top]): the candidates and the
 /// distribution the pick came from (one-hot at the best for an argmax pick), what speculative sampling keeps drafts by.
@@ -106,6 +130,50 @@ struct CandidateDraw {
 /// score's softmax share at temperature 1, whichever is picked).
 void candidate_path(const float* lp_rows, int stride, int top, const float* h, const uint16_t* pred, const uint16_t* succ,
                     int rank, const int32_t* anchor, int n, int32_t* ids, float* conf, const CandidateDraw& draw,
-                    void* stream);
+                    void* stream, const float* u_scale = nullptr, const float* c_scale = nullptr);
+
+/// Compact UBTree proposal (up to 32 nodes, node 0 = anchor) built on the GPU from depth-conditioned bigram scores.
+struct DraftTree {
+    int32_t tokens[32];   // node 0 = anchor, nodes 1..n_nodes-1 = drafted tree tokens
+    int32_t parent[32];   // parent[0] = -1, parent[i] in [0, i-1]
+    int32_t depth[32];    // depth[0] = 0, depth[i] = depth[parent[i]] + 1
+    uint32_t mask[32];    // bit j set iff j is an ancestor of i (including i)
+    float edge_p[32];     // edge_p[0] = 1.0f, edge_p[i] = q(tokens[i] | parent[i])
+    int32_t n_nodes;      // total nodes in [1, 32]
+};
+
+/// Build a best-first `n_nodes`-node UBTree (<= 32) from `max_depth` candidate rows (top <= 64) and depth scales.
+void candidate_tree(const float* lp_rows, int stride, int top, const float* h, const uint16_t* pred, const uint16_t* succ,
+                    int rank, const int32_t* anchor, int max_depth, int n_nodes, DraftTree* out, void* stream,
+                    const float* u_scale = nullptr, const float* c_scale = nullptr);
+
+/// Compact accepted tree path rows (`path[k] -> k` for `k = 1..L-1`, `path[k] >= k`) in `dacc` and all GDN `rec_*` buffers
+/// in a single kernel launch.
+struct TreePath {
+    int32_t idx[32];
+    int32_t len;
+};
+void compact_tree_rec(float* dacc, int H, float* rec_h, float* rec_qkv, float* rec_gate, float* rec_beta, int n_gdn,
+                      int batch_stride, int C, int HV, TreePath path, void* stream);
+
+/// Compact accepted tree KV cells (`pos0 + path.idx[k] -> pos0 + k`) across all attention layers in a single kernel launch.
+struct KvCompactPlan {
+    static constexpr int kMaxPlanes = 128;   // up to 32 attention layers x 4 planes (k, v, ks, vs)
+    uint8_t* ptr[kMaxPlanes];
+    size_t stride[kMaxPlanes];
+    uint32_t bytes[kMaxPlanes];
+    int n_planes;
+};
+void compact_tree_kv(const KvCompactPlan& plan, int64_t pos0, TreePath path, void* stream);
+
+/// Output of GPU SpecInfer multi-child tree rejection sampling.
+struct TreeVerifyOut {
+    int32_t path[32];     // accepted node indices (path[0] = 0, length = len)
+    int32_t tokens[32];   // accepted draft tokens + final bonus token (length = len)
+    int32_t len;          // 1..T (accepted = len - 1)
+};
+/// SpecInfer multi-child rejection sampling over a verified DraftTree at temperature > 0.
+void tree_verify_sample(const float* logits, int n_vocab, int T, const DraftTree* tree, const int32_t* fallback_picks,
+                        float temperature, uint64_t seed, uint64_t counter, TreeVerifyOut* out, void* stream);
 
 }  // namespace basalt::kernels
