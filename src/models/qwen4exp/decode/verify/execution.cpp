@@ -193,7 +193,7 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
                             probe ? T - 1 : 0, probe ? m_qp_ : nullptr, cs_);
     }
     (void) cudaStreamQuery(cs_);
-    if (post_launch_) { auto f = std::move(post_launch_); post_launch_ = nullptr; f(); }
+    if (auto f = take_post_launch()) f();
     gm.mark(15);
     fl_.T = T;
     fl_.pos0 = pos0;

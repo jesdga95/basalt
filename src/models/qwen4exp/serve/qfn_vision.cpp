@@ -159,7 +159,7 @@ bool QfnEngine::vis_attach(int64_t tokens, std::string& e) {
     }
     if (vis_attached_tokens >= tokens) return true;
     if (vis_attached_tokens > 0) vis_detach();
-    if (ba_job) { ba_thr.join(); ba_job = false; }
+    ba_join();
     if (!ver.wait_commit(e)) return false;
     apply_pending(true);
     if (!xq_drain()) { e = "an adaptive swap failed"; return false; }

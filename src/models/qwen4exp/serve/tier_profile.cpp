@@ -300,7 +300,7 @@ basalt::model::Result QfnEngine::probe_command(const std::string& line) {
         return {};
     }
     if (line == "PROBE adapt" || line.rfind("PROBE adapt ", 0) == 0) {
-        if (ba_job) { ba_thr.join(); ba_job = false; }
+        ba_join();
         if (!probe_adapt(line, e)) return {basalt::model::Status::Error, e};
         return {};
     }
