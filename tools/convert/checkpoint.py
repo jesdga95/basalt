@@ -270,7 +270,8 @@ class CheckpointExperts:
         self.blob = 2 * ff * S.nvfp4_row_bytes(h) + h * S.nvfp4_row_bytes(ff) + S.NVFP4_TAIL
         self.gu_type = self.d_type = NVFP4
         known = {f"{r}.{k}" for r in self.ROLES for k in ("weight", "weight_scale", "weight_scale_2", "input_scale",
-                                                          "weight_scale" + CSF_FIXED, "weight_scale" + CSF_EXC)}
+                                                          "weight_scale" + CSF_FIXED, "weight_scale" + CSF_EXC,
+                                                          "weight_scale_inv")}
         for k in ck.t:
             m = re.fullmatch(r"model\.language_model\.layers\.(\d+)\.mlp\.experts\.(\d+)\.(.+)", k)
             if m and (int(m.group(1)) >= self.n_layers or int(m.group(2)) >= self.n_expert or m.group(3) not in known):
