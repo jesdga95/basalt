@@ -160,15 +160,30 @@ Result QfnSession::draft_batch(basalt::model::ModelSession* const* peers, const 
     const int nfull = std::min(count, MR - count);
     if (rt.df_on) {   // the block drafter: each slot's kept rows join its context, then a block from its anchor
         const cudaStream_t st = rt.ver.stream();
+        // every drafting slot's block in one pass of the drafter
+        int sb[MR];
+        int32_t an[MR];
+        int64_t ps[MR];
+        int nd = 0;
         for (int ci = 0; ci < count; ++ci) {
             QfnSession& s = *ss[ord[ci]];
             s.n_dr_ = 0;
             if (ci < nfull) {
-                if (!rt.dflash2.draft(s.b_, anchors != nullptr ? anchors[ord[ci]] : rt.win_out[s.r0_ + s.kept_ - 1], pos[ord[ci]], st, err)) return {Status::Error, err};
-                s.n_dr_ = rt.dflash2.take(st, s.dr_, s.dp_, MR);
+                sb[nd] = s.b_;
+                an[nd] = anchors != nullptr ? anchors[ord[ci]] : rt.win_out[s.r0_ + s.kept_ - 1];
+                ps[nd] = pos[ord[ci]];
+                ++nd;
                 s.since_draft_ = 0;
             } else {
                 ++s.since_draft_;
+            }
+        }
+        for (int d0 = 0; d0 < nd; d0 += basalt::core::Dflash2Drafter::kBatchSlots) {
+            const int dn = std::min(nd - d0, basalt::core::Dflash2Drafter::kBatchSlots);
+            if (!rt.dflash2.draft_batch(sb + d0, an + d0, ps + d0, dn, st, err)) return {Status::Error, err};
+            for (int ci = d0; ci < d0 + dn; ++ci) {
+                QfnSession& s = *ss[ord[ci]];
+                s.n_dr_ = rt.dflash2.take_batch(ci - d0, st, s.dr_, s.dp_, MR);
             }
         }
         rt.bt_draft += std::chrono::duration<double, std::milli>(Clock::now() - d0).count();

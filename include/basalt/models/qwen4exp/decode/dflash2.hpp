@@ -83,6 +83,13 @@ public:
     bool draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s, std::string& err);
     /// The last draft's tokens and chances (block - 1 of them, at most max_n); syncs `s`.
     int take(cudaStream_t s, int32_t* ids, float* conf, int max_n);
+    /// Blocks for `count` sessions in one pass (count <= kBatchSlots): session sess[i]'s block from anchor[i] at pos[i]
+    /// takes rows [i * block, +block) of every projection, its own rings in the attention.  The drafts land in pinned
+    /// memory, read by `take_batch` once `s` has run.
+    static constexpr int kBatchSlots = 64;
+    bool draft_batch(const int* sess, const int32_t* anchor, const int64_t* pos, int count, cudaStream_t s, std::string& err);
+    /// Session i's drafts of the last draft_batch (block - 1 of them, at most max_n); the first call syncs `s`.
+    int take_batch(int i, cudaStream_t s, int32_t* ids, float* conf, int max_n);
 
     double ms_draft = 0;
     int64_t rounds = 0;
@@ -139,6 +146,8 @@ private:
     int32_t *h_meta_ = nullptr, *h_ids_ = nullptr;   // pinned
     float* h_conf_ = nullptr;
     int64_t att_cells_ = 0;
+    int rows_max_ = 0;          // the rows the draft scratch holds (block x batch slots)
+    bool batch_synced_ = true;
 };
 
 }  // namespace basalt::core

@@ -200,6 +200,9 @@ public:
     /// main's rounds: one group up to batch_rows(), the cheapest a row where one wide window reads the weights once, and
     /// drafts every round (a model whose windows' bits depend on its drafter having seen every window keeps false).
     virtual bool measured_rounds() const { return false; }
+    /// A model whose batch rounds always draft and give every slot its whole draft window within round_rows(): no
+    /// round without drafts, no per-slot or per-round draft share below what round_rows() holds.
+    virtual bool full_draft_windows() const { return false; }
     /// The windows reqs[0..n) of the distinct sessions[0..n) (sessions of one model, this one among them) as one batch, the
     /// model's weights read once: each session ends as after its own decode_window(reqs[i]). The windows' rows total at most
     /// batch_rows().
