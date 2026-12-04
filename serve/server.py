@@ -587,7 +587,8 @@ def main() -> int:
                                f"url-hosts={','.join(a.image_url_host) or '-'} "
                                f"dirs={','.join(image_sources.dirs) or '-'}"), flush=True)
     registry = Registry([(m[0].alias or (Path(m[0].model).name if m[0].model else "basalt"),
-                          Path(m[0].model).name if m[0].model else "basalt") for m in settings])
+                          Path(m[0].model).name if m[0].model else "basalt",
+                          int(flag_value(m[1], "--max-context") or 0)) for m in settings])
     router = Router([], shared=shared, registry=registry)
     httpd = serve(router, host=a.host, port=a.port)
     here = url_host(a.host)
