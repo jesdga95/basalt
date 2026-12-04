@@ -32,6 +32,7 @@ public:
         f.fn_close = "}";
         f.call_close = "<|end_message|>";
         f.json_args = true;
+        f.sorted_args = true;   // the template writes a call's arguments with dictsort
         f.trigger_pattern = "<\\|message_model\\|>[^<]";
         return f;
     }

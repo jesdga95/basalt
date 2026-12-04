@@ -63,7 +63,15 @@ and prose least.
 
 ## Parallel slots
 
-`--parallel N` (1 to 8) serves N requests at once ([running](../running.md#concurrent-requests)).
+Slots come from the elastic KV: it serves several requests at once with no setting, up to its most slots, and `--max-running N` caps them
+([running](../running.md#concurrent-requests)); it refuses `--parallel`. A start whose KV is not elastic (a layer split,
+`--kv-resident`, `--vram-elastic`, a context the elastic base covers) runs one slot, and `--max-running N` gives it N, each holding
+the whole context. Every `--kv` format serves its slots: `fp16` (resident) and `int8` run the slots' rows in shared windows, the rotated 4-bit
+formats (`q4_0`, `nvfp4`) and `k8v4`/`k8v5` have no shared-window attention kernel yet, so their slots take turns on the single-stream
+window (about a tenth below one stream's speed in total, not a gain from more streams). A slot backs the KV cells its conversation
+holds (its running state and as many cells again as it has, from the expert cache), an idle conversation's KV moves to RAM when
+a slot needs its room, and the slots share one set of single-stream window graphs. Rounds of
+several slots draft only where the rounds measured more tokens a second that way (continuous batching's `SpecPolicy`).
 
 ## Images and video
 
@@ -73,10 +81,15 @@ machine; frames decode on the GPU with NVDEC ([video](../running.md#video)).
 ## Chat, thinking and tools
 
 - **Template and calls:** the checkpoint's template (`serve/chat_template.jinja` shape) with
-  `<tool_call><function=NAME><parameter=K>V</parameter></function></tool_call>` calls, several per turn.
-- **A call inside the thinking:** the model may write the call before its own `</think>`. The call ends the thinking and is a
-  call, as Qwen's own parsers read one anywhere in the turn, so the turn is never continued to close the thinking for it. A
-  call written inside a code fence or an inline span stays thinking text.
+  `<tool_call><function=NAME><parameter=K>V</parameter></function></tool_call>` calls, several per turn. A
+  `<tool_call>` with no `<function=` behind it is text, in the answer as in the thinking.
+- **A call inside the thinking:** the model may write the call before its own `</think>`. A call there ends the thinking
+  and is a call, as Qwen's own parsers take one: at the start of a line, outside code. A tag the thinking mentions in a
+  sentence, on a line with no name behind it, or inside a code fence or an inline span stays thinking text, so a turn
+  that reads or quotes call markup keeps its thinking.
+- **A marker inside a quote:** a turn that writes about the end-of-turn marker ("the parser extracts `<|im_end|>`") ends
+  its answer on it. Where the answer stops just inside a quote the model opened, the marker stays text and the reply goes
+  on, so the answer is not cut in the middle of a sentence.
 - **Replayed thinking:** an earlier turn's thinking goes back into the prompt with its tags as text, so a call written there is
   never a marker.
 

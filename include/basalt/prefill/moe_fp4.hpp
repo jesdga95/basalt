@@ -112,6 +112,7 @@ struct Group {
     void* a4h = nullptr;                    ///< a run's H planes, token scales, tile table and relative bounds
     float* gsh = nullptr;
     int32_t *toh = nullptr, *rel = nullptr; ///< kMaxExperts + 1 entries each
+    int n_embd = 0, ff = 0;                 ///< the expert's input and intermediate widths (the caller's)
 };
 /// Runs consecutive experts [i0, i0 + n) of the group (n >= 1): rows of `bounds_host` rows [i0, i0 + n].
 void run_experts(const Group& g, int i0, int n, void* stream);
@@ -143,6 +144,7 @@ struct Batch {
     void* a4h = nullptr;                    ///< H FP4 planes sized for (T * K, ff, E)
     float* gsh = nullptr;                   ///< H token scales sized for (T * K, E)
     float* dm = nullptr;                    ///< [T * K][H] FP32 down output (absolute rows)
+    int n_embd = 0, ff = 0;                 ///< the expert's input and intermediate widths (the caller's; ff 512 or 640 for the BF16 H)
 };
 /// Runs gate/up (SwiGLU -> BF16 H), single-pass BF16->FP4 quantize, and down for the batch on GPU.
 void run_batch(const Batch& b, void* stream);

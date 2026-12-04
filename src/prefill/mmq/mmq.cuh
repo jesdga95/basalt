@@ -444,6 +444,16 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
 
 // The mul_mat_q kernel implements "stream-k" work partitioning as described in https://arxiv.org/abs/2301.03598
 
+// Expert weight pointers loaded from device memory enter as generic pointers; asserting global
+// address space lets the compiler emit LDG instead of serialized generic LD against tile stores.
+static __device__ __forceinline__ const char * mmq_load_x_ptr(const char * __restrict__ x, uint32_t idx) {
+    const char * xp = reinterpret_cast<const char * const *>(x)[idx];
+#if defined(__CUDA_ARCH__)
+    __builtin_assume(__isGlobal(xp));
+#endif
+    return xp;
+}
+
 template <ggml_type type, int J, bool fallback, bool has_x_ptrs = false>
 __launch_bounds__(ggml_cuda_mmq_get_nthreads(type, J, fallback), ggml_cuda_mmq_get_occupancy(type, J, fallback))
 static __global__ void mul_mat_q(
@@ -534,7 +544,7 @@ static __global__ void mul_mat_q(
         const char * xp = x;
         int offset_x = it*I*stride_row_x;
         if constexpr (has_x_ptrs) {
-            xp = reinterpret_cast<const char * const *>(x)[fastdiv(zt, channel_ratio)];
+            xp = mmq_load_x_ptr(x, fastdiv(zt, channel_ratio));
         } else {
             offset_x += fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x;
         }
@@ -622,7 +632,7 @@ static __global__ void mul_mat_q(
         const char * xp = x;
         int offset_x = it*I*stride_row_x;
         if constexpr (has_x_ptrs) {
-            xp = reinterpret_cast<const char * const *>(x)[fastdiv(zt, channel_ratio)];
+            xp = mmq_load_x_ptr(x, fastdiv(zt, channel_ratio));
         } else {
             offset_x += fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x;
         }
@@ -698,7 +708,7 @@ static __global__ void mul_mat_q(
     const char * xp = x;
     int offset_x = it*I*stride_row_x;
     if constexpr (has_x_ptrs) {
-        xp = reinterpret_cast<const char * const *>(x)[fastdiv(zt, channel_ratio)];
+        xp = mmq_load_x_ptr(x, fastdiv(zt, channel_ratio));
     } else {
         offset_x += fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x;
     }

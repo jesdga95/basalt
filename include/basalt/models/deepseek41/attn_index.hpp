@@ -12,7 +12,8 @@
 
 namespace basalt::models::deepseek41 {
 
-constexpr int kMaxT = 8;                ///< tokens per call
+constexpr int kMaxT = 8;                ///< tokens per call (a session's own window)
+constexpr int kMaxRows = 64;            ///< rows of a batch window: the sessions' windows side by side, each of at most kMaxT
 constexpr int kLatent = 512;            ///< KV latent width (K = V, one head); the last kRopeDim dims are rotated
 constexpr int kRopeDim = 64;
 constexpr int kWindow = 128;            ///< a query attends positions [max(0, p-127), p]

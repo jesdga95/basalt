@@ -87,6 +87,7 @@ struct BlockDrafter {
     const float *hidden_norm = nullptr, *norm = nullptr;
     std::vector<Layer> layers;
     const uint16_t *sel_h = nullptr, *pred = nullptr, *succ = nullptr;   // bf16 [rank][n_embd], [vocab][rank] x 2
+    const float *sel_u_scale = nullptr, *sel_c_scale = nullptr;          // optional fp32 [block - 1] depth scales (UBTree)
 };
 
 struct Geometry {

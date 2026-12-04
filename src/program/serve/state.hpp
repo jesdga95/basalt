@@ -4,14 +4,17 @@
 #include "../cli/tokens.hpp"
 #include "batch_plan.hpp"
 #include "console_stats.hpp"
+#include "decode_gaps.hpp"
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/conversation_memory.hpp"
 #include "basalt/core/conversation_store.hpp"
 #include "basalt/core/device.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/core/logit_bias.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/core/progress.hpp"
+#include "basalt/core/trace_recorder.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/adapter.hpp"
@@ -65,6 +68,9 @@ using ConvCheckpoint = basalt::core::ConversationCheckpoint;
 uint64_t fnv1a(const void* data, size_t n, uint64_t h = 1469598103934665603ull);
 std::string stage_text();
 void stall_report(std::FILE* f, uint64_t layers_during);
+/// The last look every abrupt exit runs through core::last_look (protocol.cpp): the recorder's bounded dump, `why`
+/// naming it ("stall", "error").  Registered on the recorder; does nothing without one.
+void last_look_dump(const char* why);
 
 enum class Flow { proceed, next, quit, error };
 
@@ -83,7 +89,10 @@ class Runtime {
 public:
     Runtime(basalt::program::CommonOptions& options, basalt::core::ModelFile& file, std::string& error, const int64_t& vocab,
             std::optional<basalt::program::grammar::PackVocab>& vocab_tables)
-        : o(options), model_file(file), err(error), n_vocab(vocab), grammar_vocab(vocab_tables) {}
+        : o(options), model_file(file), err(error), n_vocab(vocab), grammar_vocab(vocab_tables) {
+        gaps.configure(basalt::core::diagnostics().gap_warnings, basalt::core::diagnostics().gap_warnings_bar_ms,
+                        basalt::core::diagnostics().gap_warnings_all);
+    }
     // the stdin reader thread and split-pipeline worker use this object's state: they end before the object does
     virtual ~Runtime();
     int execute();
@@ -100,6 +109,7 @@ public:
     virtual void at_exit() {}
     /// The pack's tokenizer rule, set before the input starts.
     basalt::model::ModelAdapter::PreTokenizer pre_{};
+    std::vector<basalt::model::ModelAdapter::PreTokenizer> pres_;   // the ones the pack's tokenizer.json may name
     static constexpr int kPenaltyWindowCap = 4096;
     // ---- what a model answers: one call per batch window at most, the rest per command or per request
     virtual bool next_batch_window() = 0;
@@ -113,6 +123,9 @@ public:
     /// and with `floor` left free after it (the disk tier's floor sits above the guard's). `verdict` gets the check
     /// that decided and the host RAM available at that instant.
     bool capture_admit(uint64_t need, uint64_t floor, basalt::core::Admission* verdict = nullptr);
+    /// capture_admit, and when RAM is short (not when it cannot be told) the cached conversations are shed, each pass
+    /// rechecking physical RAM and handing the evicted parks of a spilling cache to the disk tier, until it fits.
+    bool capture_admit_shedding(uint64_t need, uint64_t floor);
     /// The refusal of a capture of `tokens` tokens (a snapshot of `snapshot_bytes`): counted, and said in the log once
     /// per episode, at warn level, while admission stays closed. `what` names the step ("parking", "disk write").
     void refuse_parking(const basalt::core::Admission& why, const char* what, size_t tokens, uint64_t snapshot_bytes);
@@ -149,6 +162,8 @@ public:
     ConsoleStats stats{};
     /// The model's expert counts so far (none for a dense model).
     virtual LookupCounts lookup_counts() { return {}; }
+    /// Whether a request in a slot may carry a logit bias (the model applies each slot's own to its windows).
+    virtual bool slot_logit_bias() { return false; }
     /// The expert map's sample: the pairs of all, each one's home and its lookups since the last call. False for a model
     /// without routed experts. The first call starts the counting.
     virtual bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) {
@@ -170,12 +185,41 @@ public:
     std::string cards_sent_{};
     /// A decode window of `slot` (see ConsoleStats::window); around a window or a batch round, its lookups.
     void stats_window(int slot, int offered, int accepted, int tokens) {
-        if (stats.on) stats.window(slot, offered, accepted, tokens);
+        stats.window(slot, offered, accepted, tokens);
     }
-    void stats_lookups_begin() { if (stats.on) stats.lookups_begin(lookup_counts()); }
-    void stats_lookups_end() { if (stats.on) stats.lookups_end(lookup_counts()); }
+    void stats_lookups_begin() { stats.lookups_begin(lookup_counts()); }
+    void stats_lookups_end() { stats.lookups_end(lookup_counts()); }
     /// Writes the XSLOT and XMAP lines when due (`force`: now, as a request ends).
     void stats_tick(bool force = false);
+    /// Writes the queued gap warning lines and, when due, the XGAP line (decode_gaps.hpp).
+    void gaps_flush();
+    /// The TRACE command's one reply line, from trace_state_ and the recorder's result (commands.cpp): answered
+    /// between windows by gaps_flush, and waited for by the command itself.  It never waits while batch slots
+    /// are active (their rounds run on this thread); dispatch's idle branch answers a TRACE left pending when a
+    /// batch ended.  Command thread only.
+    void trace_reply(bool wait);
+    /// --trace-gap-ms: a judged window gap of REC.gap_ms or more requests a flight-recorder dump, at most once a
+    /// minute (commands.cpp).  An excluded window (cold: expert loads) never dumps, the same ones on_window does
+    /// not judge.  Safe from any thread that runs rounds.
+    void trace_on_gap(const WindowRecord& rec);
+    /// The engine leaves on an error, not a clean exit: the recorder's last dump, nothing on stdout (runtime.cpp).
+    void trace_error_dump();
+    // ---- decode gap warnings (decode_gaps.hpp), the command thread only
+    GapWarnings gaps{};   ///< configured once here from diagnostics()
+    Clock::time_point gap_start = Clock::now();
+    double gap_idle_ms = 0, gap_between_ms = 0, decode_busy_s = 0;
+    double gap_work_ms = 0;   ///< decode gaps: batch rounds' time in model decode calls (windows, decode_kept, drafts), a running total
+    double gap_emit_ms = 0;   ///< decode gaps: batch rounds' token line writes, a running total
+    int64_t decode_tokens = 0;
+    Clock::time_point round_end_{};   ///< end of the last batch round (zero: none yet)
+    std::atomic<int> trace_state_{0};   ///< TRACE pending: 0 none, 1 dump requested, 2 refused (busy), 3 recorder
+                                        ///< off (the reader thread sets it, trace_reply on the command thread clears it)
+    std::atomic<uint64_t> trace_ticket_{0};     ///< the TRACE's dump ticket, 0 none (the reader thread sets it
+                                                ///< before state 1, trace_reply clears it)
+    std::atomic<uint64_t> trace_gap_ticket_{0}; ///< the gap trigger's dump ticket, 0 none (trace_on_gap sets it,
+                                                ///< trace_reply on the command thread clears it)
+    std::atomic<int64_t> trace_gap_ms_at_{INT64_MIN};   ///< the last gap dump's steady ms: the once-a-minute limit
+                                                        ///< (compare_exchange by any thread that runs rounds)
     basalt::program::CommonOptions& o;
     basalt::core::ModelFile& model_file;
     std::string& err;
@@ -306,6 +350,7 @@ public:
         int32_t x = 0;                 ///< the token the next window feeds (not yet in the slot's state)
         int64_t p = 0;                 ///< its position
         int64_t produced = 0, max_new = 0;
+        int64_t drawn0 = 0;            ///< the reply's tokens before this run: its draws count on from them
         Clock::time_point t0;
         // the slot's own conversation cache: the tokens its sessions hold (the prompt, then every token a window
         // fed).  Kept when the request ends (`cached`), so the next turn of that conversation continues from it
@@ -342,10 +387,21 @@ public:
         int pen_n = 0;                 ///< the request's penalty window (penalty_last_n; 0: no penalties)
         int64_t windows = 0;   ///< the request's windows in this slot, for BDONE
         int64_t drafts_accepted = 0, drafts_offered = 0;   ///< the request's draft tokens, for BDONE
+        // the request's part before the slot, for the summary line its end prints (as a solo request's): the prompt clause,
+        // the decode time, drafts and expert lookups of its first window
+        std::string sum_prompt;
+        double sum_ms = 0;
+        int64_t sum_drafts_accepted = 0, sum_drafts_offered = 0, sum_hits = 0, sum_lookups = 0, sum_offloaded = 0;
         // a short prompt the slot reads in its windows (Request::defer_read): the prompt tokens after `x`, fed as forced
         // rows, then the turn checkpoint at the prompt's last token when `pend_check`
         std::vector<int32_t> pend;
         bool pend_check = false;
+        // the decode gap warnings (decode_gaps.hpp): the gap from this slot's previous emit.  Admission does
+        // `sl = BSlot{}`, which resets these: the first window after admission is never judged
+        bool gap_armed = false;
+        Clock::time_point last_emit{};
+        double idle0 = 0, between0 = 0;
+        double work0 = 0, emit0 = 0;   // gap_work_ms / gap_emit_ms at the slot's previous emit
         // preempted: the KV pool ran short, so the slot's cells and running state went to RAM (`swap`, its `p` cells;
         // `swap_state`, the state's head then its regions) and its pool pages back. It resumes, oldest first, once the pool
         // backs it again.
@@ -380,6 +436,11 @@ public:
     std::unique_ptr<SplitPipe, SplitPipeDeleter> split_pipe_{};
     /// The batch windows' draft policy, which the runtime sets up, and each slot's sampling (slot_set_sampling).
     std::optional<basalt::spec::DraftPolicy> bpolicy{};
+    int64_t gp_rounds_ = 0;
+    GroupPolicy gpolicy{};   ///< how a round's windows are cut into groups, from the windows' measured cost
+    SpecPolicy spolicy{};    ///< whether a round's slots draft, from the rounds' measured tokens a ms
+    SerialPolicy serial_policy{};   ///< whether a round runs every ready slot or one in turn, from the rounds' measured tokens a ms
+    int serial_b_ = -1;      ///< the slot the last round of one served
     std::vector<basalt::kernels::SamplerParams> slot_sampling{};
     void slot_window_begin(int b, SlotWin& w, int limit);
     bool slot_window_finish(int b, SlotWin& w);
@@ -387,6 +448,8 @@ public:
     bool slot_window_end(int b, SlotWin& w);
     /// Active slot `b`'s request ends with finish `fin` (BDONE); the slot keeps its conversation for the next turn.
     void end_slot(int b, const char* fin);
+    /// The decode expert cache hit rate line of a request's summary.
+    static void log_expert_counts(int64_t hits, int64_t lookups, int64_t offloaded);
     // ---- idle conversations out of VRAM.  An idle conversation (a cached batch slot's, or the solo session's while
     // no request works there) keeps its KV in VRAM until the work beside it has run kParkAfterBusy seconds: the
     // expert-cache slots its cells hold have then cost that work about what moving it out and back costs, both

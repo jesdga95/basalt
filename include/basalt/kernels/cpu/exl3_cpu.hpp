@@ -44,7 +44,7 @@ inline size_t exl3_matrix_bytes(int type, int64_t n_in, int64_t n_out) noexcept 
 /// Bytes of an expert blob's six fp16 vectors.
 inline size_t exl3_vec_bytes(int64_t n_embd, int64_t n_ff) noexcept { return (size_t) (6 * (n_embd + n_ff)); }
 
-enum class Exl3Isa : int { scalar = 0, avx2 = 1 };
+enum class Exl3Isa : int { scalar = 0, avx2 = 1, avx512 = 2 };
 Exl3Isa exl3_isa();
 bool exl3_isa_ok(Exl3Isa isa);
 const char* exl3_isa_name(Exl3Isa isa);
@@ -88,12 +88,19 @@ void exl3_finish(Exl3Isa isa, float* v, const uint8_t* svh_f16, int r0, int r1);
 /// x[t] is the token's n_embd floats.
 void exl3_gu_rows(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, const float* const* x, int nt,
                   float* const* ff, int r0, int r1);
+/// Raw pre-Hadamard gate and up rows over the 16-row tiles that start in [r0, r1), for finer pool splitting;
+/// finish with exl3_gu_finish_swiglu once all tiles of the expert are done.
+void exl3_gu_rows_raw(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, const float* const* x, int nt,
+                      float* const* g_out, float* const* u_out, int r0, int r1);
+void exl3_gu_finish_swiglu(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, int nt,
+                           float* const* g_buf, float* const* u_buf, float* const* ff);
 /// out[t][r] = (down h[t])_r over the 128-row blocks that start in [r0, r1); h[t] is the token's n_ff floats.
 void exl3_down_rows(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, const float* const* h, int nt,
                     float* const* out, int r0, int r1);
 
 namespace exl3_detail {
 void rows_avx2(int k2, const uint8_t* w, int n_in, const Exl3Act* const* a, int nt, float* const* out, int r0, int r1);
+void rows_avx512(int k2, const uint8_t* w, int n_in, const Exl3Act* const* a, int nt, float* const* out, int r0, int r1);
 // the same values as the plain C++ in exl3_cpu.cpp
 void prep_avx2(const float* x, const uint8_t* suh_f16, int n, Exl3Act& a);
 void finish_avx2(float* v, const uint8_t* svh_f16, int r0, int r1);

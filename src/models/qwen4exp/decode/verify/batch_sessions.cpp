@@ -26,8 +26,8 @@ using namespace verify_detail;
 bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& err) {
     const OnDevice on_device(device_);
     if (g_ == nullptr || ss_ == nullptr) { err = "verify: init_slots before init"; return false; }
-    if (slots.empty() || (int) slots.size() > max_t_) {
-        err = "verify: init_slots needs 1.." + std::to_string(max_t_) + " sessions";
+    if (slots.empty() || (int) slots.size() > basalt::kernels::kMaxBatchSlots) {
+        err = "verify: init_slots needs 1.." + std::to_string(basalt::kernels::kMaxBatchSlots) + " sessions";
         return false;
     }
     for (SessionState* x : slots) {
@@ -50,11 +50,11 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
         return false;
     }
     using namespace basalt::kernels;
-    if (!mapped((size_t) (basalt::kernels::kQsaSegMaxRows + 8) * sizeof(QsaSeg), (void**) &h_qseg_, (void**) &m_qseg_)) {
+    if (!mapped((size_t) (basalt::kernels::kQsaSegMaxRows + kVerifyMaxT) * sizeof(QsaSeg), (void**) &h_qseg_, (void**) &m_qseg_)) {
         err = "verify: the batch QSA table staging failed";
         return false;
     }
-    std::fill_n(h_qseg_, basalt::kernels::kQsaSegMaxRows + 8, QsaSeg{});
+    std::fill_n(h_qseg_, basalt::kernels::kQsaSegMaxRows + kVerifyMaxT, QsaSeg{});
     // the QSA chain's segment kernels need unrotated INT8 K/V in every slot, resident or streamed (--kv-resident)
     if (!(qsa_dec_fused_supported(s))) {
         err = "verify: batch windows need the native QSA kernels";
@@ -86,8 +86,8 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
     const uint64_t a = ((uint64_t) S * CB * 4 + 255) & ~255ull;
     const uint64_t b = (a + (uint64_t) S * std::max<int64_t>(nQ, 1) * TS * 4 + 255) & ~255ull;
     const uint64_t b2 = (b + (uint64_t) max_t_ * sizeof(basalt::kernels::SegRow) + 255) & ~255ull;
-    const uint64_t b3 = (b2 + (uint64_t) (basalt::kernels::kQsaSegMaxRows + 8) * sizeof(QsaSeg) + 255) & ~255ull;
-    const uint64_t HSb = (uint64_t) NG_HIST * NG_HC_DIM * sizeof(float);
+    const uint64_t b3 = (b2 + (uint64_t) (basalt::kernels::kQsaSegMaxRows + kVerifyMaxT) * sizeof(QsaSeg) + 255) & ~255ull;
+    const uint64_t HSb = (uint64_t) NG_HIST * ple_hc_dim() * sizeof(float);
     const uint64_t b4 = (b3 + (uint64_t) S * sizeof(float*) + 255) & ~255ull;
     const uint64_t b5 = (b4 + (uint64_t) max_t_ * HSb + 255) & ~255ull;
     if (cudaMalloc(&d, b5 + (uint64_t) std::max<int64_t>(nQ, 1) * S * sizeof(QsaSegSlot)) != cudaSuccess) {
@@ -147,16 +147,28 @@ bool Verifier::bind_session(SessionState* s, std::string& err) {
     std::copy(std::begin(exec_), std::end(exec_), std::begin(cur.exec));
     std::copy(std::begin(exec_nr_), std::end(exec_nr_), std::begin(cur.exec_nr));
     cur.commit = commit_exec_;
+    std::copy(std::begin(stale_), std::end(stale_), std::begin(cur.stale));
+    std::copy(std::begin(stale_nr_), std::end(stale_nr_), std::begin(cur.stale_nr));
+    cur.stale_commit = stale_commit_;
     solo_sets_[ss_] = cur;
     SoloGraphs nx;
-    const auto it = solo_sets_.find(s);
+    bool other = false;   // the set is another session's: each graph is pointed at `s` before it runs
+    auto it = solo_sets_.find(s);
+    if (it == solo_sets_.end() && s != home_ss_)
+        for (it = solo_sets_.begin(); it != solo_sets_.end() && it->first == home_ss_;) ++it;
     if (it != solo_sets_.end()) {
+        other = it->first != s;
         nx = it->second;
         solo_sets_.erase(it);
     }
     std::copy(std::begin(nx.exec), std::end(nx.exec), std::begin(exec_));
     std::copy(std::begin(nx.exec_nr), std::end(nx.exec_nr), std::begin(exec_nr_));
     commit_exec_ = nx.commit;
+    for (int t = 0; t < 9; ++t) {
+        stale_[t] = (other || nx.stale[t]) && exec_[t] != nullptr;
+        stale_nr_[t] = (other || nx.stale_nr[t]) && exec_nr_[t] != nullptr;
+    }
+    stale_commit_ = (other || nx.stale_commit) && commit_exec_ != nullptr;
     ss_ = s;
     return true;
 }
@@ -166,7 +178,7 @@ bool Verifier::warm_session(SessionState* s, std::string& err) {
     if (!bind_session(s, err)) return false;
     refresh_ar();
     bool ok = capture_commit(err);
-    for (int T = 1; ok && T <= max_t_; ++T) ok = capture(T, err);
+    for (int T = 1; ok && T <= solo_max_t(); ++T) ok = capture(T, err);
     std::string e2;
     if (!bind_session(home, e2) && ok) { err = e2; return false; }
     return ok;
@@ -174,11 +186,10 @@ bool Verifier::warm_session(SessionState* s, std::string& err) {
 
 bool Verifier::warm_graphs(std::string& err) {
     refresh_ar();
-    for (int T = 1; T <= max_t_; ++T)
+    for (int T = 1; T <= solo_max_t(); ++T)
         if (!capture(T, err)) return false;
-    if (slots_.empty()) return true;
-    for (int R = 1; R <= max_t_; ++R)
-        if (!capture_batch(R, err) || !capture_commit_batch(R, err)) return false;
+    // the batch windows' graphs, one per row count, are captured by their first window (stage_batch), their room made
+    // from the expert cache then, so a start holds none of them
     return true;
 }
 

@@ -22,6 +22,7 @@
 #include "basalt/kernels/cpu/iq_avx2.hpp"
 #include "basalt/kernels/cpu/iq_avx512.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
+#include "basalt/kernels/cpu/swiglu.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -972,6 +973,173 @@ int main(int argc, char** argv) {
         }
         std::printf("  exact IQ down rows & Q8_K quant_h (cols=%d): %s\n", kCols, bad ? "FAIL" : "bit-exact ok");
     }
+    // Exact multi-token AVX2 IQ gate/up dispatch (limit, softcap, GELU; uniform & mixed) + multi-chunk nt/edge checks.
+    {
+        constexpr int kCols = 512, kRows = 256, kMaxNt = 13;
+        std::vector<std::vector<uint8_t>> acts(kMaxNt, std::vector<uint8_t>(cpu::kNativeActBytes));
+        std::vector<std::vector<float>> actf(kMaxNt, std::vector<float>(kCols));
+        const void* ap[kMaxNt];
+        for (int t = 0; t < kMaxNt; ++t) {
+            std::vector<float> x(kCols);
+            for (auto& v : x) v = nd(rng);
+            cpu::quantize_q8_K_avx2(x.data(), acts[(size_t) t].data(), kCols);
+            dequant_q8_K(acts[(size_t) t].data(), actf[(size_t) t].data(), kCols);
+            ap[t] = acts[(size_t) t].data();
+        }
+        const auto run_pair = [&](int gu_type, int up_type) {
+            cpu::NativeFmt base_f{};
+            std::string err;
+            if (!cpu::native_fmt(gu_type, gu_type, kCols, kRows, base_f, err, 0.f, up_type)) {
+                std::printf("native_fmt(%d, %d): %s\n", gu_type, up_type, err.c_str());
+                ++bad;
+                return;
+            }
+            std::vector<uint8_t> blob(base_f.bytes);
+            fill(blob, gu_type, 900 + (uint64_t) gu_type * 31 + (uint64_t) up_type, 0);
+            if (up_type != gu_type) {
+                std::vector<uint8_t> up_blob(base_f.up_row * (size_t) kRows);
+                fill(up_blob, up_type, 1300 + (uint64_t) up_type, 0);
+                std::memcpy(blob.data() + base_f.up_off, up_blob.data(), up_blob.size());
+            }
+            const auto* tg = ggml_get_type_traits_cpu((ggml_type) gu_type);
+            const auto* tu = ggml_get_type_traits_cpu((ggml_type) up_type);
+            const auto* tr = ggml_get_type_traits((ggml_type) gu_type);
+            std::vector<std::vector<float>> g_ref(kMaxNt, std::vector<float>(kRows)),
+                u_ref(kMaxNt, std::vector<float>(kRows));
+            for (int t = 0; t < kMaxNt; ++t)
+                for (int r = 0; r < kRows; ++r) {
+                    tg->vec_dot(kCols, &g_ref[(size_t) t][(size_t) r], 0, blob.data() + (size_t) r * base_f.gu_row, 0,
+                                ap[t], 0, 1);
+                    tu->vec_dot(kCols, &u_ref[(size_t) t][(size_t) r], 0,
+                                blob.data() + base_f.up_off + (size_t) r * base_f.up_row, 0, ap[t], 0, 1);
+                }
+
+            constexpr float kGuard = -777.f;
+            constexpr int r0 = 5, r1 = kRows - 7;
+            if (gu_type == up_type) {
+                Stats st;
+                std::vector<float> wrow(kCols);
+                for (int nt : {-1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 13}) {
+                    std::vector<std::vector<float>> out(kMaxNt, std::vector<float>(kRows, kGuard));
+                    float* op[kMaxNt];
+                    for (int t = 0; t < kMaxNt; ++t) op[t] = out[(size_t) t].data();
+                    for (int v = 0; v < (vnni ? 2 : 1); ++v) {
+                        auto fn = v ? cpu::iq_exact_256_rows_vnni : cpu::iq_exact_256_rows_base;
+                        for (int t = 0; t < kMaxNt; ++t)
+                            std::fill(out[(size_t) t].begin(), out[(size_t) t].end(), kGuard);
+                        fn(gu_type, blob.data(), base_f.gu_row, kCols, ap, nt, op, r0, r1);
+                        size_t diff = 0;
+                        for (int t = 0; t < kMaxNt; ++t)
+                            for (int r = 0; r < kRows; ++r) {
+                                const float want = (t < nt && r >= r0 && r < r1) ? g_ref[(size_t) t][(size_t) r] : kGuard;
+                                diff += std::memcmp(&out[(size_t) t][(size_t) r], &want, 4) != 0;
+                            }
+                        ++compared;
+                        if (diff) {
+                            std::printf("FAIL: iq_exact_256_rows(%d) %s nt=%d differs (%zu)\n", gu_type,
+                                        v ? "vnni" : "base", nt, diff);
+                            ++bad;
+                        }
+                        if (nt == 6 && v == 0) {
+                            for (int r : {r0, r0 + 17, r1 - 1}) {
+                                tr->to_float(blob.data() + (size_t) r * base_f.gu_row, wrow.data(), kCols);
+                                for (int t = 0; t < nt; ++t) {
+                                    double want = 0;
+                                    for (int i = 0; i < kCols; ++i)
+                                        want += (double) wrow[(size_t) i] * (double) actf[(size_t) t][(size_t) i];
+                                    st.add(out[(size_t) t][(size_t) r], want);
+                                }
+                            }
+                        }
+                    }
+                    if (nt >= 2 && nt <= 8) {
+                        const void* rap[kMaxNt];
+                        for (int t = 0; t < nt; ++t) rap[t] = ap[nt - 1 - t];
+                        for (int t = 0; t < nt; ++t)
+                            std::fill(out[(size_t) t].begin(), out[(size_t) t].end(), kGuard);
+                        cpu::iq_exact_256_rows(gu_type, blob.data(), base_f.gu_row, kCols, rap, nt, op, r0, r1);
+                        size_t pos_diff = 0;
+                        for (int t = 0; t < nt; ++t)
+                            for (int r = r0; r < r1; ++r)
+                                pos_diff += std::memcmp(&out[(size_t) t][(size_t) r],
+                                                        &g_ref[(size_t) (nt - 1 - t)][(size_t) r], 4) != 0;
+                        ++compared;
+                        if (pos_diff) {
+                            std::printf("FAIL: iq_exact_256_rows(%d) position invariance nt=%d (%zu)\n", gu_type, nt,
+                                        pos_diff);
+                            ++bad;
+                        }
+                    }
+                }
+                // Empty row-range no-op (r0 >= r1).
+                std::vector<std::vector<float>> out_empty(4, std::vector<float>(kRows, kGuard));
+                float* op_e[4];
+                for (int t = 0; t < 4; ++t) op_e[t] = out_empty[(size_t) t].data();
+                cpu::iq_exact_256_rows(gu_type, blob.data(), base_f.gu_row, kCols, ap, 4, op_e, 10, 10);
+                cpu::iq_exact_256_rows(gu_type, blob.data(), base_f.gu_row, kCols, ap, 4, op_e, 12, 10);
+                for (int t = 0; t < 4; ++t)
+                    for (float v : out_empty[(size_t) t])
+                        if (std::memcmp(&v, &kGuard, 4) != 0) {
+                            std::printf("FAIL: iq_exact_256_rows(%d) empty range wrote sentinel\n", gu_type);
+                            ++bad;
+                            break;
+                        }
+                std::printf("  exact IQ256 type %2d vs double ref: max abs %.3g rel %.3g\n", gu_type, st.max_abs,
+                            st.max_rel);
+                if (st.max_rel > 1e-4) {
+                    std::printf("FAIL: exact IQ256 type %d double ref rel %.3g > 1e-4\n", gu_type, st.max_rel);
+                    ++bad;
+                }
+            }
+
+            struct ModeCfg {
+                const char* name;
+                float limit;
+                float gcap;
+                float ucap;
+                bool gelu;
+            };
+            const ModeCfg cfgs[] = {
+                {"limit=7", 7.f, 0.f, 0.f, false},
+                {"softcap", 0.f, 20.f, 30.f, false},
+                {"gelu", 0.f, 0.f, 0.f, true},
+            };
+            for (const ModeCfg& cfg : cfgs) {
+                cpu::NativeFmt f = base_f;
+                f.swiglu_limit = cfg.limit;
+                f.gate_softcap = cfg.gcap;
+                f.up_softcap = cfg.ucap;
+                f.gelu = cfg.gelu;
+                const cpu::SwiGlu glu{f.swiglu_limit, f.gate_softcap, f.up_softcap, f.gelu};
+                for (int nt : {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 13}) {
+                    std::vector<std::vector<float>> out(kMaxNt, std::vector<float>(kRows, kGuard));
+                    float* op[kMaxNt];
+                    for (int t = 0; t < kMaxNt; ++t) op[t] = out[(size_t) t].data();
+                    cpu::native_gu_rows(f, blob.data(), ap, nt, op, r0, r1);
+                    size_t diff = 0;
+                    for (int t = 0; t < kMaxNt; ++t)
+                        for (int r = 0; r < kRows; ++r) {
+                            const float want = (t < nt && r >= r0 && r < r1)
+                                                   ? cpu::swiglu(glu, g_ref[(size_t) t][(size_t) r],
+                                                                 u_ref[(size_t) t][(size_t) r])
+                                                   : kGuard;
+                            diff += std::memcmp(&out[(size_t) t][(size_t) r], &want, 4) != 0;
+                        }
+                    ++compared;
+                    if (diff) {
+                        std::printf("FAIL: native_gu_rows(%d,%d) %s nt=%d differs (%zu)\n", gu_type, up_type,
+                                    cfg.name, nt, diff);
+                        ++bad;
+                    }
+                }
+            }
+        };
+        for (int type : {16, 17, 18, 21, 22, 23}) run_pair(type, type);
+        run_pair(16, 17);
+        run_pair(18, 21);
+        run_pair(22, 23);
+        std::printf("  exact IQ256 gate/up (limit=7, softcap, gelu; uniform & mixed): %s\n", bad ? "FAIL" : "bit-exact ok");
+    }
     bad += check_q8_1_finite(avx512);
     bad += check_q8_k_edge(avx512);
     bad += check_multitoken_bounds(vnni, avx512);
@@ -1092,6 +1260,53 @@ int main(int argc, char** argv) {
                                 type, kBenchRows, kBenchCols, nt, v ? "vnni" : "base", ggml_us, us, ggml_us / us,
                                 (double) dblob.size() / us / 1e3);
                 }
+            }
+        }
+        // Exact AVX2 IQ gate/up benchmark (2304x5120, limit=7.0, single thread)
+        constexpr int kGuCols = 5120, kGuRows = 2304;
+        std::vector<float> gx(kGuCols);
+        for (auto& v : gx) v = nd(rng);
+        std::vector<std::vector<uint8_t>> gacts(MAXT, std::vector<uint8_t>(cpu::kNativeActBytes));
+        const void* gap[MAXT];
+        for (int t = 0; t < MAXT; ++t) {
+            cpu::quantize_q8_K_avx2(gx.data(), gacts[(size_t) t].data(), kGuCols);
+            gap[t] = gacts[(size_t) t].data();
+        }
+        const cpu::SwiGlu glu7{7.f, 0.f, 0.f, false};
+        for (int type : {16, 17, 18, 21, 22, 23}) {
+            cpu::NativeFmt gf{};
+            if (!cpu::native_fmt(type, type, kGuCols, kGuRows, gf, err, 7.f)) continue;
+            const auto* tr = ggml_get_type_traits_cpu((ggml_type) type);
+            std::vector<uint8_t> gblob(2 * gf.up_off);
+            fill(gblob, type, 2100 + (uint64_t) type, 0);
+            for (int nt : {1, 2, 4, 6, 8}) {
+                std::vector<std::vector<float>> out(nt, std::vector<float>(kGuRows));
+                float* op[MAXT];
+                for (int t = 0; t < nt; ++t) op[t] = out[(size_t) t].data();
+                const int reps = 5;
+                auto run_ggml = [&] {
+                    for (int row = 0; row < kGuRows; ++row) {
+                        const uint8_t* gr = gblob.data() + (size_t) row * gf.gu_row;
+                        const uint8_t* ur = gblob.data() + gf.up_off + (size_t) row * gf.up_row;
+                        for (int t = 0; t < nt; ++t) {
+                            float g = 0.f, u = 0.f;
+                            tr->vec_dot(kGuCols, &g, 0, gr, 0, gap[t], 0, 1);
+                            tr->vec_dot(kGuCols, &u, 0, ur, 0, gap[t], 0, 1);
+                            op[t][row] = cpu::swiglu(glu7, g, u);
+                        }
+                    }
+                };
+                run_ggml();
+                double t0 = now_ms();
+                for (int r = 0; r < reps; ++r) run_ggml();
+                const double ggml_us = (now_ms() - t0) * 1e3 / reps;
+                cpu::native_gu_rows(gf, gblob.data(), gap, nt, op, 0, kGuRows);
+                t0 = now_ms();
+                for (int r = 0; r < reps; ++r) cpu::native_gu_rows(gf, gblob.data(), gap, nt, op, 0, kGuRows);
+                const double fast_us = (now_ms() - t0) * 1e3 / reps;
+                std::printf("  bench exact gu type %2d (%dx%d limit=7) nt=%d: ggml %8.1f us, native %8.1f us (%.2fx, %.2f GB/s)\n",
+                            type, kGuRows, kGuCols, nt, ggml_us, fast_us, ggml_us / fast_us,
+                            (double) gblob.size() / fast_us / 1e3);
             }
         }
     }

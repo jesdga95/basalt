@@ -1,0 +1,43 @@
+{
+  "submitter": "countzerox",
+  "date": "2026-12-02",
+  "commit": "c4556f219e",
+  "preset": "community-1",
+  "model": "Qwen3.8-27B",
+  "gpus": [
+    {
+      "name": "RTX 5070 Ti",
+      "vram_gib": 16,
+      "power_w": 300,
+      "pcie": "5.0 x8",
+      "h2d_gbps": 28.9
+    },
+    {
+      "name": "RTX 5070 Ti",
+      "vram_gib": 16,
+      "power_w": 320,
+      "pcie": "5.0 x8",
+      "h2d_gbps": 28.9
+    }
+  ],
+  "ram_gib": 94,
+  "cpu": "AMD Ryzen 9 9950X3D, 16 cores",
+  "ram_gbps": 66.4,
+  "os": "Windows",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 11134.4,
+  "prefill_64k_tps": 8790.1,
+  "decode_tps": 269.5,
+  "decode_conv_tps": 140.6,
+  "decode_struct_tps": 423.4,
+  "decode_prose_tps": 113.1,
+  "accept_conv_pct": 42.4,
+  "accept_struct_pct": 85.4,
+  "accept_prose_pct": 33.7,
+  "draft_len_conv": 6.3,
+  "draft_len_struct": 14.2,
+  "draft_len_prose": 5.6,
+  "engine_args": "--gpu 0,1 --gpu-mode split --max-context 66661 --kv int8",
+  "notes": "Windows 11; QUASAR NVFP4 pack, DFlash 2 drafter; 2x48 GB DDR5-6600 CL32; layers 0-24 + head on the main card (no display), 25-63 on the desktop card; x8/x8."
+}

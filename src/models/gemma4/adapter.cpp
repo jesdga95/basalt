@@ -44,8 +44,11 @@ public:
         f.fn_mid = "{";
         f.fn_close = "}";
         f.param_mid_text = ":<|\"|>";
+        f.param_close_text = "<|\"|>";
         f.param_mid_value = ":";
+        f.param_sep = ",";
         f.text_end = "<|\"|>";
+        f.sorted_args = true;
         f.trigger = "<|tool_call>";
         return f;
     }

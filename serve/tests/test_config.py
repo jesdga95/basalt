@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -598,8 +599,8 @@ class EveryOption(unittest.TestCase):
         # A parse that came back empty or cut short would make the loop below vacuous.
         self.assertIn("--help", flags)
         self.assertTrue(any(f[2:] not in server for f in flags), "no engine-only flags parsed")
-        engine_bin = write("\0".join(flags) + "\0", "fake-engine")
-        known = engine_flags_of(engine_bin)
+        with mock.patch("serve.config.subprocess.run", return_value=subprocess.CompletedProcess([], 0, "\n".join(flags) + "\n", "")):
+            known = engine_flags_of("/e/basalt")
         self.assertEqual(known, set(flags))
         for flag, takes_value in flags.items():
             if flag == "--help":                           # the server answers its own help

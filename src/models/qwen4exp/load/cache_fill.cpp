@@ -23,6 +23,13 @@ int cache_fill(Context& context) {
     auto& peer_prompt_bytes = context.peer_prompt_bytes;
     auto& xcache = *context.xcache;
 
+    if (g.dense()) {   // no experts, no tier to fill
+        uint64_t no_fill_bytes = 0;
+        context.cache_fill_bytes = &no_fill_bytes;
+        context.peer_split_bytes = [](int) -> int64_t { return 0; };
+        context.peer_expert_room = []() -> uint64_t { return 0; };
+        return token_path(context);
+    }
     // ---- fill the tier from the profile.  This is the only place the plan is applied, and it runs
     // ONCE: with `slots` pairs and `slots` slots the cache is full when this returns, so the decode-time
     // admission finds no room and every non-profiled expert stays a CPU miss.  That is what makes the profile
@@ -41,7 +48,7 @@ int cache_fill(Context& context) {
         if (gs == 0) return 0;
         const int64_t hs = native_head.loaded()
             ? basalt::core::Verifier::hs_peer_bytes(native_head.row_bytes(), native_head.type(), n_vocab, g.n_embd,
-                                                    std::max({o.spec, o.batch, 2}), dev0, o.peer_device) : 0;
+                                                    std::max({o.spec, std::min(o.batch, basalt::kernels::kVerifyMaxT), 2}), dev0, o.peer_device) : 0;
         return hs + gs;
     };
     // what one peer card can hold of experts: its free memory less its tier's buffers and reserve

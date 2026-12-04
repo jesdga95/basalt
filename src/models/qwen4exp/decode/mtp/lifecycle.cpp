@@ -14,8 +14,7 @@ MtpDrafter::~MtpDrafter() {
     for (auto& e : prefill_exec_) if (e) cudaGraphExecDestroy(e);
     for (auto& e : prefill_dev_exec_) if (e) cudaGraphExecDestroy(e);
     if (pf_dev_) cudaFree(pf_dev_);
-    for (auto& st : stores_)
-        for (void* a : st) if (a) cudaFree(a);
+    for (KvArena* a : store_arena_) delete a;
     if (rstage_) cudaFree(rstage_);
     if (rkeep_) cudaFree(rkeep_);
     if (own_R_) cudaFree(own_R_);

@@ -41,12 +41,17 @@ template <class T> T* dev(size_t n) {
 float h2f(uint16_t h) { return basalt::kernels::f32_from_f16(h); }
 
 // out[h][d] for one query row at `visible` cells
-void ref_attn(const float* q, const std::vector<uint16_t>& kc, const std::vector<uint16_t>& vc, int64_t visible, double* out) {
+void ref_attn(const float* q, const std::vector<uint16_t>& kc, const std::vector<uint16_t>& vc, int64_t visible, double* out,
+              uint32_t tree_mask = ~0u, int64_t tree_start = -1) {
     for (int h = 0; h < NH; ++h) {
         const int kvh = h / (NH / NKV);
         std::vector<double> s((size_t) visible);
         double mx = -1e300;
         for (int64_t c = 0; c < visible; ++c) {
+            if (tree_start >= 0 && c >= tree_start && !(tree_mask & (1u << (c - tree_start)))) {
+                s[(size_t) c] = -INFINITY;
+                continue;
+            }
             double d = 0;
             for (int i = 0; i < HD; ++i) d += (double) q[h * HD + i] * h2f(kc[((size_t) c * NKV + kvh) * HD + i]);
             s[(size_t) c] = d / 16.0;
@@ -479,6 +484,27 @@ int main(int argc, char** argv) {
     std::printf("gqa_decode_attn: max abs %.3g rel %.3g vs double; the last row bitwise equal across widths 1-%d: %s\n", ed.abs,
                 ed.rel, TW, bitwise ? "yes" : "NO");
     if (ed.abs > 1e-3 || !bitwise) ++fails;   // fp16 q, K, V and p on the tensor cores
+    {
+        std::vector<uint32_t> masks(32);
+        masks[0] = 1;
+        for (int t = 1; t < 32; ++t) masks[t] = masks[(t - 1) / 2] | (1u << t);
+        uint32_t* d_masks = dev<uint32_t>(masks.size());
+        ck(cudaMemcpy(d_masks, masks.data(), masks.size() * sizeof(uint32_t), cudaMemcpyHostToDevice), "tree masks");
+        Err tree_error;
+        std::vector<double> reference((size_t) NH * HD);
+        for (int T : {2, 8, 16, 32}) {
+            basalt::kernels::gqa_decode_attn(d_q, d_kc, d_vc, NH, NKV, p0, T, d_scr, max_cells, d_out,
+                                            nullptr, nullptr, {}, nullptr, nullptr, {}, d_masks);
+            ck(cudaMemcpy(got.data(), d_out, (size_t) T * NH * HD * 4, cudaMemcpyDeviceToHost), "tree output");
+            for (int t = 0; t < T; ++t) {
+                ref_attn(&q[(size_t) t * NH * HD], kc, vc, p0 + t + 1, reference.data(), masks[t], p0);
+                for (int j = 0; j < NH * HD; ++j) tree_error.add(got[(size_t) t * NH * HD + j], reference[j]);
+            }
+        }
+        std::printf("gqa tree attention: max abs %.3g rel %.3g vs double\n", tree_error.abs, tree_error.rel);
+        if (tree_error.abs > 1e-3) ++fails;
+        cudaFree(d_masks);
+    }
     {
         // a captured window reads its first cell on the device and loops its blocks over the chunks in use: bitwise the
         // host-position launch, past the grid's first round of chunks

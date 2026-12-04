@@ -50,10 +50,10 @@ Size fit_video(int frames, int w, int h, const VideoOptions& o) {
     }
     if (std::max(hh, ww) / std::min(hh, ww) > 200) return {0, 0};
     const int64_t max_px = (int64_t) o.max_tokens * 2048, min_px = o.min_volume;
-    // A 1-frame clip pairs with itself as one two-frame group; nearbyint(0.5) rounds to 0 under ties-to-even.
-    const int64_t t_bar = std::max<int64_t>(2, (int64_t) std::nearbyint(frames / 2.0) * 2);
+    // the frame count rounded up to whole two-frame groups (a 1-frame clip pairs with itself)
+    const int64_t t_bar = (int64_t) ((frames + 1) / 2) * 2;
     int64_t hb = (int64_t) std::nearbyint(hh / f) * f, wb = (int64_t) std::nearbyint(ww / f) * f;
-    const double vol = (double) frames * hh * ww;
+    const double vol = (double) t_bar * hh * ww;
     if (t_bar * hb * wb > max_px) {
         const double beta = std::sqrt(vol / (double) max_px);
         hb = std::max<int64_t>(f, (int64_t) std::floor(hh / beta / f) * f);

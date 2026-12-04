@@ -5,8 +5,9 @@ namespace basalt::kernels {
 
 struct SegRow;
 
-// Fixed qwen4exp single-token geometry: embd=2560, streams=4, history=9,
-// convolution kernel=4/dilation=3. All buffers are caller-owned and capture-safe.
+// qwen4exp single-token geometry: embd = the active shape's hidden size (2560 below, Flash-Next's; 2048 for the
+// shapes at that width), streams=4, history=9, convolution kernel=4/dilation=3. All buffers are caller-owned and
+// capture-safe.
 struct NativePlePostopsBuffers {
     float* key;        // 10240, normalized projected key
     float* query;      // 10240, temporary normalized hidden; may equal normalized

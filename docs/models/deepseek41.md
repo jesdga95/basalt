@@ -39,9 +39,10 @@ is slow (2.8 tok/s with 172.8 GiB of experts on the SSD, 121 GiB of RAM, 400 W +
   the homes and the copies are planned exactly as with `--vision off`. The tier then leaves `--ram-reserve-mib` free beside the driver's tracking of its
   pinned pages (`RAM floor X GiB of N GiB free`). N places short puts N experts of every layer in the file, with a warning naming
   the RAM to free.
-- **Engram table:** read by row from the pack by default (`--ple-io direct`), so it takes no RAM of its own; `--ple-io ram` maps
-  the table at start (reserving its RAM before the expert tier is sized) and locks it in RAM once the experts load (or touches it
-  into the OS page cache when locking is refused).
+- **Engram table:** read by row from the pack by default (`--ple-io direct`), so it takes no RAM of its own; `--ple-io ram`
+  reserves its RAM before the expert tier is sized, then stages the table sequentially into 2 MiB-aligned anonymous memory
+  (hugetlb / transparent huge pages via `MADV_HUGEPAGE`, reading unbuffered where supported) and locks it in RAM once the
+  experts load, falling back to a read-only file mapping if anonymous allocation fails.
 - **Slots follow routing:** an expert that keeps missing takes the slot used longest ago, on either card.
 - **Experts in the file:** with experts left in the file, the RAM tier is also a cache of it. A decode step that routes to a file
   expert reads it whole into the place of the layer's pinned expert used longest ago, around the OS file cache, while the CPU
@@ -131,24 +132,20 @@ Measured on the UD-IQ1_M pack, 400 W + 180 W, 121 GiB of RAM, `--pool-workers 8`
 ## Parallel slots
 
 Slots share one decode stream through the shared batch driver ([batching](../architecture/batching.md)), as on every model: a round
-runs the busy slots' windows as one batch of up to 8 rows. Each slot drafts as a single stream does, from the drafter's window
-rows of its own conversation. The slots share one drafter, so more slots add no drafter memory. A request alone in its slot
-gives the same greedy tokens as with one slot (tiers pinned), and a batch's rows give bitwise their solo windows' picks and
-logits (`--diag-batch-check`, frozen tier). The slots' compressed caches come from one KV pool per card as each conversation
-grows, and a slot's prompt reads in 4,096-token chunks of the canonical grid with the other slots' windows between them
-([continuous batching](../architecture/continuous.md#experts-in-ram)). Up to 8 slots run at once with no setting, on one card or
-two alike (`--max-running` caps them); the expert tier is sized beside one conversation of the whole context, as with one slot.
+runs the busy slots' windows as one batch of up to 64 rows, each slot's window at most 8. The attention's projections (window latent,
+query path, grouped output) run once over every row, each slot's ring, compressor, indexer and sparse attention on its own
+conversation; the routed experts of the batch are one lookup, each distinct expert computed once over the rows that routed to it.
+The lossy routing flags route a batch's rows as they route a solo window. Each slot drafts as a single stream does, from the
+drafter's window rows of its own conversation, and the engine keeps drafts only in the rounds where they measured more tokens a
+millisecond (`measured_rounds`): a wide window's cost is its missed experts' bytes, so drafts rarely pay once many slots run. The
+slots share one drafter.
 
-With experts in RAM a batch's rows reach a wider union of experts than one slot's window, and the 8-row cap trims each slot's
-drafts (about 2 rows a slot at four slots, against 6-row windows alone), so on two cards batching is slower than running each
-slot's window in turn. Aggregate tok/s, two cards (400 W + 180 W), drafted, tiers unfrozen, 256 tokens a slot, ABBA:
-
-| Slots | In turn (A1 / A2) | Batched (B1 / B2) | Change |
-| --- | --- | --- | --- |
-| 1 | 89.3 / 87.0 | 87.0 / 92.8 | none: one slot runs its solo window, the same code |
-| 2 | 85.0 / 82.7 | 85.4 / 80.4 | -1.1% |
-| 4 | 71.5 / 70.0 | 63.8 / 62.1 | -11.0% |
-| 8 | 76.9 / 77.2 | 54.6 / 51.1 | -31.4% |
+Up to 64 slots run at once with no setting, on one card or two alike (`--max-running` caps them). A slot costs nothing idle: its
+rings, compressor state, logits and drafter rows are one region of the card's KV pool, mapped with its first position, and its
+compressed caches come from the same pool as the conversation grows; the expert tier is sized beside one conversation of the whole
+context, as with one slot. A slot's prompt reads in 4,096-token chunks of the canonical grid with the other slots' windows between
+them ([continuous batching](../architecture/continuous.md#experts-in-ram)). With experts in RAM a batch's rows reach other experts
+than one slot's window, so a request's tokens are not the same alone and batched.
 
 ## Lossy flags
 

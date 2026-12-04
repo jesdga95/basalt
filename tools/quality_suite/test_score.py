@@ -1,5 +1,7 @@
 """Tests for tools/quality_suite: the scorer's KLD, top-1 and PPL on a toy reference with known values, the Basalt rows
 reader, the role masks and the smoke slice. CPU only; vLLM is not needed."""
+import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -142,6 +144,31 @@ class ScorerTest(unittest.TestCase):
         self.assertAlmostEqual(res["top1"]["A"], 1.0)
         self.assertAlmostEqual(res["top1"]["B"], 0.6)
 
+    def test_paired_mode_reads_both_builds_as_basalt_rows(self):
+        def write(name, q):   # per row ((id, p), (id, p)), the likeliest first; one file per conversation
+            files = []
+            for c, rows in enumerate([[0, 1, 2], [3, 4]]):
+                f = Path(self.dir.name) / f"{name}_{c}.txt"
+                f.write_text("".join(f"{ROWS[r] - int(CONV_OFF[c])} {int(TOKENS[ROWS[r] + 1])} 0.0 0.0 "
+                                     + " ".join(f"{i}:{np.log(p):.9f}" for i, p in q[r]) + "\n" for r in rows))
+                files.append(str(f))
+            return files
+        a = write("a", [((10, 0.5), (11, 0.3))] * 5)
+        b = write("b", [((10, 0.55), (11, 0.3))] * 3 + [((11, 0.5), (10, 0.35))] * 2)   # B's top is id 11 in conversation 1
+        ka, kb0, kb1 = kld(REF_P, 0.1, (0.5, 0.3), 0.2), kld(REF_P, 0.1, (0.55, 0.3), 0.15), kld(REF_P, 0.1, (0.35, 0.5), 0.15)
+        out = Path(self.dir.name) / "out.json"
+        for extra, n, kb, top1_b in (([], 2, (3 * kb0 + 2 * kb1) / 5, 0.6), (["--smoke"], 1, kb0, 1.0)):   # smoke: conversation 0
+            with self.subTest(extra=extra):
+                r = subprocess.run([sys.executable, str(Path(score.__file__)), str(self.ref), "--basalt", *a[:n], "--basalt2", *b[:n],
+                                    "--boot", "50", "--json", str(out), *extra], capture_output=True, text=True)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                res = json.loads(out.read_text())["paired"]
+                self.assertAlmostEqual(res["KLD"]["A"], ka, places=6)
+                self.assertAlmostEqual(res["KLD"]["B"], kb, places=6)
+                self.assertAlmostEqual(res["KLD"]["diff"], ka - kb, places=6)
+                self.assertAlmostEqual(res["top1"]["A"], 1.0)
+                self.assertAlmostEqual(res["top1"]["B"], top1_b)
+
     def test_basalt_target_below_test_topk(self):
         path = Path(self.dir.name) / "conv_0.txt"
         lines = [f"{i} {target} {np.log(prob):.9f} 0 99:{np.log(0.4):.9f} 11:{np.log(0.35):.9f}"
@@ -178,6 +205,19 @@ class ScorerTest(unittest.TestCase):
         # a Basalt row's leftover is 1 - sum p over the reference ids, so it equals the test's leftover above
         np.testing.assert_allclose(got["kld"], want, rtol=1e-5)
         self.assertEqual(list(d["ttop1"]), [10] * 5)
+
+    def test_smoke_paired_reads_test2_on_the_slice(self):
+        # the smoke slice of the toy reference is conversation 0 (rows 0, 1, 2); both files cover only those rows
+        a, b, out = Path(self.dir.name) / "a.bin", Path(self.dir.name) / "b.bin", Path(self.dir.name) / "out.json"
+        write_test_bin(a, [(0.5, 0.3)] * 3, [0.2] * 3, [10] * 3)
+        write_test_bin(b, [(0.55, 0.3)] * 3, [0.15] * 3, [10, 10, 11])
+        r = subprocess.run([sys.executable, str(Path(score.__file__)), str(self.ref), str(a), "--test2", str(b), "--smoke",
+                            "--boot", "50", "--json", str(out)], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        res = json.loads(out.read_text())
+        self.assertEqual(res["single"]["info"]["n_rows"], 3)
+        self.assertAlmostEqual(res["paired"]["top1"]["A"], 1.0)
+        self.assertAlmostEqual(res["paired"]["top1"]["B"], 2 / 3)
 
 
 class RolesTest(unittest.TestCase):

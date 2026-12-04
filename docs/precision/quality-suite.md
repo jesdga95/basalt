@@ -154,10 +154,12 @@ python3 tools/quality_suite/score.py ref.safetensors test.bin [--role assistant|
 
 ```sh
 python3 tools/quality_suite/score.py ref.safetensors a.bin --test2 b.bin
+python3 tools/quality_suite/score.py ref.safetensors --basalt A/conv_*.txt --basalt2 B/conv_*.txt [--smoke]
 ```
 
-Reports A, B and A minus B on the same positions, with the paired and the unpaired error bar. A difference smaller than the paired
-error bar is noise.
+`--basalt2` takes the second build's `basalt_score.py` row files as `--basalt` takes the first's; either form of A pairs with
+either form of B. Reports A, B and A minus B on the same positions, with the paired and the unpaired error bar. A difference
+smaller than the paired error bar is noise.
 
 ## Bias check
 
