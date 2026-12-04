@@ -69,10 +69,16 @@ std::vector<int> physical_cores(bool skip_first, PoolAffinity affinity = PoolAff
 /// caps the workers and the host thread together.  A pure function of the machine's counts, so a model sizes its pool
 /// without the program layer.
 int auto_pool_workers(int worker_cores, int p_cores, int e_cores, bool hybrid, double cpu_quota, PoolAffinity affinity);
+/// A pool's start-up size: the threads it starts, and `low` (0: none), a smaller count it measures against them.
+struct PoolCount {
+    int workers = 1;
+    int low = 0;
+};
 /// The start-up worker count: `given` when positive (--pool-workers), else auto_pool_workers over this machine's topology
-/// and cgroup quota, with the auto affinity unless the operator gave p-cores or all.  It holds whatever the quant and the
-/// cards, so no model decides it.
-int start_pool_workers(int given, bool affinity_given, PoolAffinity affinity);
+/// and cgroup quota, with the auto affinity unless the operator gave p-cores or all.  With neither flag given, a hybrid
+/// CPU's pool measures the count with half the E-cores (`low`) against the one with all of them (ExpertPool's tuning).
+/// It holds whatever the quant and the cards, so no model decides it.
+PoolCount start_pool_workers(int given, bool affinity_given, PoolAffinity affinity);
 
 class ExpertPool {
 public:
@@ -81,6 +87,9 @@ public:
     /// The host thread joins the drain: `run()` claims jobs itself instead of spinning on `done_`, so the pool uses
     /// every core.
     explicit ExpertPool(int n_workers, PoolAffinity affinity = PoolAffinity::All);
+    /// `n.workers` threads; with `n.low` between 1 and the threads, the first start/finish pairs (the decode windows' CPU
+    /// shares) measure `n.low` active workers against all of them and keep the faster count.
+    ExpertPool(PoolCount n, PoolAffinity affinity);
     /// The watchdog's view of the pool: the batch, the counters, every thread's state.
     void diag(std::FILE* f) const;
     ~ExpertPool();
@@ -88,7 +97,7 @@ public:
     ExpertPool& operator=(const ExpertPool&) = delete;
 
     int workers() const { return n_; }
-    /// How many of the workers take work.  The rest stay parked and never claim.
+    /// How many of the workers take work.  The rest sleep until the count reaches them and never claim.
     int active_workers() const { return active_.load(std::memory_order_relaxed); }
     /// Change the active worker count live, clamped to 1..workers(); returns the count in effect.  The threads stay as
     /// created.  Host thread only, between batches: it waits for every worker to park first.  Work is split by the
@@ -178,6 +187,22 @@ public:
     /// spinning forever, and the server starts it again.
     static constexpr std::chrono::seconds kStall{60};
 
+    /// **THE TUNING of a pool started with a low count** (PoolCount).  Only start/finish pairs count: they are the
+    /// decode windows' CPU shares, while prefill runs whole batches.  A pair is timed from its start to its finish's
+    /// return - what the host waits for, overlap included - and the time is divided by the experts' bytes it read, so
+    /// the layers' different CPU shares weigh by their size.  Not per task: the task count follows the active count.
+    /// Runs go in blocks of kTuneRuns: one warm-up block with every worker (first touches, cold caches), not counted,
+    /// then kTuneBlocks blocks in the order low, high, high, low, ..., which cancels a steady drift.  A decode window
+    /// runs one pair per layer with CPU experts, so a block spans a window or more of the model's layers.
+    static constexpr int kTuneRuns = 128;
+    static constexpr int kTuneBlocks = 8;
+    /// The count `run` (0-based, pairs since the start) runs with: `low` or `high`, 0 once the measurement is over.
+    static int tune_count(int run, int low, int high);
+    /// The count kept from each count's time per byte: the fewer workers unless all of them are faster by more than
+    /// kTuneMargin, the margin the probe's own worker pick uses, so a tie leaves the cores to the rest of the process.
+    static constexpr double kTuneMargin = 0.02;
+    static int tune_pick(int low, int high, double low_time, double high_time);
+
 private:
     void worker(int id);
     void drain(int id, uint32_t epoch);
@@ -212,6 +237,13 @@ private:
     [[noreturn]] static void stalled();
     /// Bump `epoch_`, and wake the workers that went to sleep.  Every publish goes through here.
     void publish();
+    /// set_active_workers with the gate held.
+    void set_active_locked(int k);
+    /// One finished pair of the tuning: its time and bytes, then the next run's count (gate held).
+    void tune_step(double ms, double bytes);
+    // the tuning: the low count (0 once done or never), pairs so far, and per count (low, high) its ms and bytes
+    int tune_low_ = 0, tune_run_ = 0;
+    double tune_ms_[2] = {}, tune_bytes_[2] = {};
 
     /// The batch paths' driver gate: the protocol holds ONE batch at a time (see run_split_multi_native).  A gate, not
     /// a mutex, because a start/finish pair's release may land on another thread (a decode window's finish_cpu runs
@@ -220,7 +252,8 @@ private:
     std::atomic<bool> batch_held_{false};   // a start/finish pair holds the gate
     void run_split_multi_native_locked(const NativeFmt& f, ExpertJobMulti* jobs, int n);   // the caller holds the gate
     int n_ = 0;
-    /// Workers with id < active_ take work; written only while every worker is parked, before the next publish.
+    /// Workers with id < active_ take work, the others block in `active_.wait`; written only while every worker is
+    /// parked, before the next publish, and notified.
     std::atomic<int> active_{0};
     // ---- EACH ATOMIC GETS ITS OWN CACHE LINE.
     //
