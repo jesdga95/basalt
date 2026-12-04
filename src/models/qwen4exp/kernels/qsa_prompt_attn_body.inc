@@ -523,18 +523,26 @@ __device__ __forceinline__ void decode_v_pair(uint32_t codes, __half2 scales, ui
     odd = *reinterpret_cast<const uint32_t*>(&vo);
 }
 
-template <bool F16>
+// GATE: the output gated by sigmoid of q_full's gate half and rounded to FP16 bits (gate_attn's expression) into o16, in
+// place of the fp32 rows in attn.
+template <bool F16, bool GATE>
 __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const float* __restrict__ q, QsaAttnPools p,
                                                                    const int32_t* __restrict__ ids,
                                                                    const int32_t* __restrict__ steps, int n_kv_heads,
                                                                    int page_size, float scale_log2,
-                                                                   float* __restrict__ attn, int cap) {
+                                                                   float* __restrict__ attn, int cap,
+                                                                   const float* __restrict__ qf,
+                                                                   uint16_t* __restrict__ o16) {
     extern __shared__ __align__(16) unsigned char smem_raw[];
     Smem3<F16>& S = *reinterpret_cast<Smem3<F16>*>(smem_raw);
     const int qi = blockIdx.x, kvh = blockIdx.y;
     const int n_head = n_kv_heads * G;
     q += (size_t) qi * n_head * HD + (size_t) kvh * G * HD;
     attn += (size_t) qi * n_head * HD + (size_t) kvh * G * HD;
+    if constexpr (GATE) {
+        o16 += (size_t) qi * n_head * HD + (size_t) kvh * G * HD;
+        qf += (size_t) qi * n_head * 2 * HD + (size_t) kvh * G * 2 * HD + HD;   // this KV head's first head's gate half
+    }
     ids += (size_t) qi * cap;
     const int n = __ldg(steps + (size_t) qi * kStepCount + kStepWidth);
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
@@ -859,22 +867,32 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
                 acc.x += v.x; acc.y += v.y; acc.z += v.z; acc.w += v.w;
             }
             const float inv = L > 0.0f ? 1.0f / L : 0.0f;
-            *reinterpret_cast<float4*>(attn + (size_t) r * HD + pass * PD + dl) =
-                make_float4(acc.x * inv, acc.y * inv, acc.z * inv, acc.w * inv);
+            const float4 a = make_float4(acc.x * inv, acc.y * inv, acc.z * inv, acc.w * inv);
+            const int d = pass * PD + dl;
+            if constexpr (GATE) {
+                const float4 g = *reinterpret_cast<const float4*>(qf + (size_t) r * 2 * HD + d);
+                const auto gate = [](float x, float y) {
+                    return __half_as_ushort(__float2half_rn(x * (1.0f / (1.0f + expf(-y)))));
+                };
+                *reinterpret_cast<ushort4*>(o16 + (size_t) r * HD + d) =
+                    make_ushort4(gate(a.x, g.x), gate(a.y, g.y), gate(a.z, g.z), gate(a.w, g.w));
+            } else {
+                *reinterpret_cast<float4*>(attn + (size_t) r * HD + d) = a;
+            }
         }
     }
 }
 
-template <bool F16>
+template <bool F16, bool GATE>
 bool launch_warp(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
-               const QsaShapes& s, float* attn, int64_t n_q, cudaStream_t st) {
+               const QsaShapes& s, float* attn, int64_t n_q, cudaStream_t st, const float* qf, uint16_t* o16) {
     static std::atomic<bool> attr[64];   // the shared-memory opt-in is per device (a layer split runs this on several)
     int dev = 0;
     cudaGetDevice(&dev);
     const int bytes = (int) sizeof(Smem3<F16>);
     if (dev < 0 || dev >= 64) return false;
     if (!attr[dev].load(std::memory_order_acquire)) {
-        if (cudaFuncSetAttribute(prompt_attn_warp_kernel<F16>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) !=
+        if (cudaFuncSetAttribute(prompt_attn_warp_kernel<F16, GATE>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) !=
             cudaSuccess) {
             cudaGetLastError();
             return false;
@@ -884,9 +902,10 @@ bool launch_warp(const float* q, const QsaAttnPools& pools, const int32_t* ids, 
     const float scale_log2 = 1.4426950408889634f / sqrtf((float) HD);
     for (int64_t q0 = 0; q0 < n_q; q0 += 65535) {
         const int64_t nb = n_q - q0 < 65535 ? n_q - q0 : 65535;
-        prompt_attn_warp_kernel<F16><<<dim3((unsigned) nb, (unsigned) s.n_head_kv), THREADS, bytes, st>>>(
+        prompt_attn_warp_kernel<F16, GATE><<<dim3((unsigned) nb, (unsigned) s.n_head_kv), THREADS, bytes, st>>>(
             q + q0 * s.n_head * HD, pools, ids + q0 * cap, steps + q0 * kStepCount, (int) s.n_head_kv,
-            (int) s.page_size, scale_log2, attn + q0 * s.n_head * HD, (int) cap);
+            (int) s.page_size, scale_log2, GATE ? nullptr : attn + q0 * s.n_head * HD, (int) cap,
+            GATE ? qf + q0 * s.n_head * 2 * HD : nullptr, GATE ? o16 + q0 * s.n_head * HD : nullptr);
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
@@ -951,10 +970,26 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
     }
     if (pools.k_q != nullptr) {
         if (!pools.v_q || !pools.k_scale || !pools.v_scale) return false;
-        return launch_warp<false>(q, pools, ids, steps, cap, s, attn, n_q, st);
+        return launch_warp<false, false>(q, pools, ids, steps, cap, s, attn, n_q, st, nullptr, nullptr);
     }
     if (!pools.k_pool || !pools.v_pool) return false;
-    return launch_warp<true>(q, pools, ids, steps, cap, s, attn, n_q, st);
+    return launch_warp<true, false>(q, pools, ids, steps, cap, s, attn, n_q, st, nullptr, nullptr);
+}
+
+bool qsa_prompt_attn_gated(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                           int64_t cap, const QsaShapes& s, const float* q_full, uint16_t* out16, int64_t n_q,
+                           void* stream) {
+    if (n_q <= 0) return true;
+    if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !ids || !steps || !pools.page_table)
+        return false;
+    if (pools.k_q80 || pools.k_q4 || pools.v_q4) return false;
+    cudaStream_t st = (cudaStream_t) stream;
+    if (pools.k_q != nullptr) {
+        if (!pools.v_q || !pools.k_scale || !pools.v_scale) return false;
+        return launch_warp<false, true>(q, pools, ids, steps, cap, s, nullptr, n_q, st, q_full, out16);
+    }
+    if (!pools.k_pool || !pools.v_pool) return false;
+    return launch_warp<true, true>(q, pools, ids, steps, cap, s, nullptr, n_q, st, q_full, out16);
 }
 
 }  // namespace Q4_NS

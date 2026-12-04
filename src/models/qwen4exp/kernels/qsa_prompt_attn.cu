@@ -52,5 +52,14 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
         default: return q4_flash::qsa_prompt_attn_batch(q, pools, ids, steps, cap, s, attn, n_q, stream);
     }
 }
+bool qsa_prompt_attn_gated(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                           int64_t cap, const QsaShapes& s, const float* q_full, uint16_t* out16, int64_t n_q,
+                           void* stream) {
+    switch (shape_index()) {
+        case kMoeShape:
+        case kA3bShape: return q4_moe::qsa_prompt_attn_gated(q, pools, ids, steps, cap, s, q_full, out16, n_q, stream);
+        default: return q4_flash::qsa_prompt_attn_gated(q, pools, ids, steps, cap, s, q_full, out16, n_q, stream);
+    }
+}
 
 }  // namespace basalt::kernels

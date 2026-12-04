@@ -32,4 +32,12 @@ namespace basalt::kernels {
 bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                            int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, void* stream);
 
+/// `qsa_prompt_attn_batch` followed by the prompt path's output gate in one kernel: out16 = FP16 bits of
+/// attn * sigmoid(gate), the gate being the second half of each head's 2 x head_dim row in q_full (the same
+/// expression as the separate gate, so the same bits). INT8 and FP16 KV only; returns false (nothing launched)
+/// for the other KV forms or shapes, and the caller then runs the two steps.
+bool qsa_prompt_attn_gated(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                           int64_t cap, const QsaShapes& s, const float* q_full, uint16_t* out16, int64_t n_q,
+                           void* stream);
+
 }  // namespace basalt::kernels
