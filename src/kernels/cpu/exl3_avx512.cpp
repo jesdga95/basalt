@@ -1,3 +1,4 @@
+#include <type_traits>
 // src/kernels/cpu/exl3_avx512.cpp - the EXL3 rows on AVX-512 (F + BW + VL + DQ).  See exl3_cpu.hpp for the format
 // and exl3_avx2.cpp for the table math; this widens the trellis state decode and dot product to 512 bits (16 states
 // per register instead of 8), computing the exact same integers and float chain as the AVX2 and scalar kernels.
@@ -98,30 +99,31 @@ inline __m512i states16(__m512i v, const Chunk512& c) {
 inline __m512i bcast16_512(const uint8_t* p) { return _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i*) p)); }
 inline __m256i bcast16_256(const uint8_t* p) { return _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*) p)); }
 
-inline __m512i window_pair(const uint8_t* tile, __m128i first128, bool g0, const Chunk512& c) {
-    const __m128i w0 = (g0 && c.boff[0] < 0) ? first128 : _mm_loadu_si128((const __m128i*) (tile + c.boff[0]));
-    const __m128i w1 = (g0 && c.boff[1] < 0) ? first128 : _mm_loadu_si128((const __m128i*) (tile + c.boff[1]));
+template<bool First>
+inline __m512i window_pair(const uint8_t* tile, __m128i first128, const Chunk512& c) {
+    const __m128i w0 = (First && c.boff[0] < 0) ? first128 : _mm_loadu_si128((const __m128i*) (tile + c.boff[0]));
+    const __m128i w1 = (First && c.boff[1] < 0) ? first128 : _mm_loadu_si128((const __m128i*) (tile + c.boff[1]));
     return _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_broadcastsi128_si256(w0)), _mm256_broadcastsi128_si256(w1), 1);
 }
 
 // 32 states of group (lo, hi) in two 512-bit vectors: st0 = [(lo,0)|(lo,1)], st1 = [(hi,0)|(hi,1)].
-template<int SH>
-inline void states32_512(const uint8_t* tp, size_t tile, bool g0, const Chunk512& lo, const Chunk512& hi,
+template<int SH, bool First>
+inline void states32_512(const uint8_t* tp, size_t tile, const Chunk512& lo, const Chunk512& hi,
                          __m512i& st0, __m512i& st1) {
     __m128i first128 = _mm_setzero_si128();
-    if (g0) {
+    if constexpr (First) {
         const __m128i last = _mm_loadu_si128((const __m128i*) (tp + tile - 16));
         first128 = _mm_alignr_epi8(_mm_loadu_si128((const __m128i*) tp), last, 12);
     }
     __m512i v0, v1;
     if constexpr (SH == 4) {
-        v0 = v1 = (g0 && lo.boff[0] < 0) ? _mm512_broadcast_i32x4(first128) : bcast16_512(tp + lo.boff[0]);
+        v0 = v1 = (First && lo.boff[0] < 0) ? _mm512_broadcast_i32x4(first128) : bcast16_512(tp + lo.boff[0]);
     } else if constexpr (SH == 2) {
-        v0 = (g0 && lo.boff[0] < 0) ? _mm512_broadcast_i32x4(first128) : bcast16_512(tp + lo.boff[0]);
-        v1 = (g0 && hi.boff[0] < 0) ? _mm512_broadcast_i32x4(first128) : bcast16_512(tp + hi.boff[0]);
+        v0 = (First && lo.boff[0] < 0) ? _mm512_broadcast_i32x4(first128) : bcast16_512(tp + lo.boff[0]);
+        v1 = (First && hi.boff[0] < 0) ? _mm512_broadcast_i32x4(first128) : bcast16_512(tp + hi.boff[0]);
     } else {
-        v0 = window_pair(tp, first128, g0, lo);
-        v1 = window_pair(tp, first128, g0, hi);
+        v0 = window_pair<First>(tp, first128, lo);
+        v1 = window_pair<First>(tp, first128, hi);
     }
     st0 = states16(v0, lo);
     st1 = states16(v1, hi);
@@ -161,14 +163,14 @@ void rows_nt_512(int k2, const uint8_t* w, int n_in, const Exl3Act* const* a, fl
         for (int b = 0; b < kt_n / 8; ++b) {
             const uint8_t* bp = wb + (size_t) 8 * b * tile;
             __m256i blk[NT][8];
-            for (int g = 0; g < 8; ++g) {
+            const auto run_group = [&](int g, auto first) {
                 const Chunk512& lo = tb.c[2 * g];
                 const Chunk512& hi = tb.c[2 * g + 1];
                 __m512i acc[NT];
                 for (int t = 0; t < NT; ++t) acc[t] = _mm512_setzero_si512();
                 for (int i = 0; i < 8; ++i) {
                     __m512i st0, st1;
-                    states32_512<SH>(bp + (size_t) i * tile, tile, g == 0, lo, hi, st0, st1);
+                    states32_512<SH, decltype(first)::value>(bp + (size_t) i * tile, tile, lo, hi, st0, st1);
                     const __m512i w01 = _mm512_packs_epi32(weights16(st0), weights16(st1));
                     for (int t = 0; t < NT; ++t) {
                         const __m512i q = _mm512_load_si512((const __m512i*) a[t]->qp[8 * b + i]);
@@ -176,7 +178,9 @@ void rows_nt_512(int k2, const uint8_t* w, int n_in, const Exl3Act* const* a, fl
                     }
                 }
                 for (int t = 0; t < NT; ++t) blk[t][g] = fold512(acc[t]);
-            }
+            };
+            run_group(0, std::true_type{});
+            for (int g = 1; g < 8; ++g) run_group(g, std::false_type{});
             for (int t = 0; t < NT; ++t) {
                 __m256i s0, s1;
                 reduce8(blk[t], s0, s1);
@@ -217,17 +221,19 @@ void rows_nt1_512(int k2, const uint8_t* w, int n_in, const Exl3Act* a, float* o
                 return _mm512_madd_epi16(_mm512_maddubs_epi16(x, ones8), q);
             };
             __m256i blk[8];
-            for (int g = 0; g < 8; ++g) {
+            const auto run_group = [&](int g, auto first) {
                 const Chunk512& lo = tb.c[2 * g];
                 const Chunk512& hi = tb.c[2 * g + 1];
                 __m512i acc = _mm512_setzero_si512();
                 for (int i = 0; i < 8; ++i) {
                     __m512i st0, st1;
-                    states32_512<SH>(bp + (size_t) i * tile, tile, g == 0, lo, hi, st0, st1);
+                    states32_512<SH, decltype(first)::value>(bp + (size_t) i * tile, tile, lo, hi, st0, st1);
                     acc = _mm512_add_epi32(acc, _mm512_add_epi32(dot(st0, qd[i][0]), dot(st1, qd[i][1])));
                 }
                 blk[g] = fold512(acc);
-            }
+            };
+            run_group(0, std::true_type{});
+            for (int g = 1; g < 8; ++g) run_group(g, std::false_type{});
             __m256i s0, s1;
             reduce8(blk, s0, s1);
             const __m256 d = _mm256_set1_ps(a->d[b]);

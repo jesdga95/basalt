@@ -35,7 +35,7 @@ std::vector<int32_t> Verifier::staged_table(int64_t blob, int stage_slots, doubl
     constexpr double kPoolBytesPerUs = 45e3, kPoolFixUs = 15.0, kStageFixUs = 35.0;
     const double cpu_us = (double) blob / kPoolBytesPerUs, link_us = (double) blob / (link_gbps * 1e3);
     std::vector<int32_t> kt((size_t) basalt::kernels::kDmCap + 1, 0);
-    for (int m = 1; m <= basalt::kernels::kDmCap; ++m) {
+    for (int m = 2; m <= basalt::kernels::kDmCap; ++m) {
         double best = kPoolFixUs + m * cpu_us;
         for (int k = 1; k <= std::min(m, stage_slots); ++k) {
             const double t = std::max(kPoolFixUs + (m - k) * cpu_us, kStageFixUs + k * link_us);
@@ -144,10 +144,7 @@ bool Verifier::dm_init(std::string& err) {
     const bool float_rows = std::any_of(lay.fmt.begin(), lay.fmt.end(), [](const basalt::kernels::cpu::NativeFmt& f) {
         return f.gu_act == basalt::kernels::cpu::kNativeActF32;
     });
-    const bool cpu_warm = warm_pool_ != nullptr && warm_src_ != nullptr && K <= 16 && !float_rows &&
-                          std::all_of(lay.fmt.begin(), lay.fmt.end(), [&](const basalt::kernels::cpu::NativeFmt& f) {
-                              return f.bytes == lay.fmt[0].bytes && f.down_off == lay.fmt[0].down_off;
-                          });
+    const bool cpu_warm = warm_pool_ != nullptr && warm_src_ != nullptr && K <= 16 && !lay.fmt.empty();
     std::vector<int8_t> rq_h;
     std::vector<float> rs_h;
     std::vector<uint8_t> rq4_h;
@@ -233,8 +230,8 @@ bool Verifier::dm_init(std::string& err) {
         w->rq = std::move(rq4_h);
         w->rs = std::move(rs4_h);
         w->n_expert = (int) g.n_expert; w->n_embd = (int) N; w->k = (int) K; w->src = warm_src_;
-        w->bytes = lay.fmt[0].bytes;
-        w->down_off = lay.fmt[0].down_off;
+        w->spans.reserve(lay.fmt.size());
+        for (const auto& fmt : lay.fmt) w->spans.push_back({fmt.bytes, fmt.down_off});
         w->logits.assign((size_t) kVerifyDmMaxRows * g.n_expert, 0.0f);
         d->warm = w;
     }
