@@ -716,6 +716,47 @@ class PleNvfp4Test(unittest.TestCase):
             self.assertEqual(ple.conversion["src_type"], "F8_E4M3")
 
 
+class PleFp8ScaleTest(unittest.TestCase):
+    """The FP8 table's per-tensor weight_scale may be stored as BF16 or F32; an F32 scale is read exactly as stored."""
+    STEM = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding."
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        rng = np.random.default_rng(3)
+        codes = rng.integers(0, 0x7F, (6, S.PLE_DIM), dtype=np.uint8)   # (0x7F is E4M3's NaN)
+        self.codes = codes | (rng.integers(0, 2, codes.shape, dtype=np.uint8) << 7)
+
+    def table(self, name: str, scale: tuple) -> S.PleFp8:
+        d = self.root / name
+        d.mkdir()
+        small_checkpoint(d, {self.STEM + "weight_scale": scale,
+                             self.STEM + "shard_0.weight": ("F8_E4M3", self.codes.shape, self.codes.tobytes())})
+        return C.ple_table(C.Checkpoint(d), S.PLE_DIM)
+
+    @staticmethod
+    def rows(ple: S.PleFp8) -> bytes:
+        return b"".join(S._ple_job(j) for j in ple.jobs())
+
+    def test_f32_scale_matches_the_same_bf16_scale(self):
+        bf = self.table("bf16", ("BF16", (1,), np.array([0x3C23], "<u2").tobytes()))
+        f32 = self.table("f32", ("F32", (1,), np.array([0x3C230000], "<u4").tobytes()))
+        self.assertEqual(f32.scale, bf.scale)
+        self.assertEqual(self.rows(f32), self.rows(bf))
+        self.assertEqual(f32.conversion["method"], bf.conversion["method"].replace("BF16", "F32"))
+
+    def test_f32_scale_is_read_exactly(self):
+        x = np.float32(0.0123456789)                                     # not a BF16 value
+        ple = self.table("f32", ("F32", (1,), np.array([x], "<f4").tobytes()))
+        self.assertEqual(ple.scale, float(x))
+        self.assertEqual(self.rows(ple), S.fp8_rows_to_q8_0(self.codes.reshape(-1), float(x)))
+
+    def test_other_scale_types_are_refused(self):
+        with self.assertRaisesRegex(S.ConvertError, "not one BF16 or F32 value"):
+            self.table("f16", ("F16", (1,), np.array([1.0], "<f2").tobytes()))
+
+
 if __name__ == "__main__":
     unittest.main()
 
