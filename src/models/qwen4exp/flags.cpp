@@ -160,7 +160,7 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
 }
 
 const model::KvFormats& kv_formats() {
-    static const model::KvFormats formats = {{"fp16"}, {"int8"}, {"nvfp4"}, {"k8v4"}, {"k8v5", true}};
+    static const model::KvFormats formats = {{"fp16"}, {"int8"}, {"nvfp4"}, {"nvfp4-direct"}, {"k8v4"}, {"k8v5", true}};
     return formats;
 }
 

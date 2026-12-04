@@ -45,11 +45,15 @@
 #include <vector>
 #include "basalt/log.hpp"
 namespace basalt::core {
-namespace { bool g_kv_int8 = false, g_kv_q4 = false, g_kv_fp4 = false, g_kv_hybrid = false, g_kv_k8v5 = false; }
+namespace { bool g_kv_int8 = false, g_kv_q4 = false, g_kv_fp4 = false, g_kv_fp4_rot = true, g_kv_hybrid = false, g_kv_k8v5 = false; }
 void qsa_set_kv_int8(bool enabled) { g_kv_int8 = enabled; }
 bool qsa_kv_int8() { return g_kv_int8; }
 void qsa_set_kv_fp4(bool enabled) { g_kv_q4 = g_kv_fp4 = enabled; }
 bool qsa_kv_fp4() { return g_kv_q4; }
+// nvfp4-direct keeps the codes unrotated: the post-RoPE values as they are - the QAT-native layout
+// (vLLM's --kv-cache-dtype nvfp4, SGLang's fp4_e4m3_block16); --kv nvfp4 rotates them first (kv_q4.hpp)
+void qsa_set_kv_fp4_rot(bool enabled) { g_kv_fp4_rot = enabled; }
+bool qsa_kv_fp4_rot() { return g_kv_fp4_rot; }
 void qsa_set_kv_hybrid(bool enabled) { g_kv_hybrid = enabled; }
 bool qsa_kv_hybrid() { return g_kv_hybrid; }
 void qsa_set_kv_k8v5(bool enabled) { g_kv_k8v5 = enabled; }
@@ -259,7 +263,8 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         st.kv_int8 = false;
         st.kv_q4 = false;
     }
-    st.kv_rot = st.kv_q4 || st.kv_k8v5;   // K8V4 rotates only V (below); K8V5 rotates K, V and Q
+    st.kv_rot = (st.kv_q4 && g_kv_fp4_rot) || st.kv_k8v5;   // K8V4 rotates only V (below); K8V5 rotates K, V and Q;
+                                                            // nvfp4-direct keeps the fp4 codes unrotated
     st.kv_mode = p.mode;
     st.n_slots = p.slots;
     const uint64_t rows = (uint64_t) p.slots * s.n_head_kv * s.page_size;   // VRAM rows: the slots
@@ -647,7 +652,7 @@ uint64_t qsa_prompt_layout(const ModelGeometry& g, int64_t max_cells, uint8_t* b
         st.kv_int8 = false;
         st.kv_q4 = false;
     }
-    st.kv_rot = st.kv_q4 || st.kv_k8v5;
+    st.kv_rot = (st.kv_q4 && g_kv_fp4_rot) || st.kv_k8v5;
     st.kv_mode = 0;
     st.n_slots = pages;
     const uint64_t rows = (uint64_t) pages * s.n_head_kv * s.page_size;
