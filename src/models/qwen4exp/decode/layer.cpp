@@ -536,10 +536,9 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         st.kv_q4 = false;
     }
     // K8V5, main layers only (the drafter's state is created with the global off and INT8 on - mtp/load.cpp).
-    // Mode 0 only, like K8V4: no streaming, no ring.
     if (g_kv_k8v5) {
-        if (ring_cells > 0 || p.mode == 1) {
-            basalt::log::error("basalt", "K8V5 KV does not support --kv-resident streaming or a KV ring");
+        if (ring_cells > 0) {
+            basalt::log::error("basalt", "K8V5 KV does not support a KV ring");
             return 0;
         }
         st.kv_k8v5 = true;
@@ -765,7 +764,10 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         st.host_pinned = h;
         g_kv_host_bytes += bytes;
         Cursor hc{d};
-        if (st.kv_q4) {
+        if (st.kv_k8v5) {
+            st.host.k_q80 = hc.take<uint8_t>(hrows * k80_row);
+            st.host.v_q51 = hc.take<uint8_t>(hrows * q51_row);
+        } else if (st.kv_q4) {
             st.host.k_q4 = hc.take<uint8_t>(hrows * q4_row);
             st.host.v_q4 = hc.take<uint8_t>(hrows * q4_row);
         } else if (st.kv_int8) {
@@ -975,7 +977,9 @@ bool qsa_state_copy_cells(QsaState& dst, const QsaState& src, const ModelGeometr
     struct Arr { void* d; const void* s; uint64_t page; };
     std::vector<Arr> arrs;
     if (src.kv_hybrid) arrs = {{dst.k_q, src.k_q, code}, {dst.k_scale, src.k_scale, scale}, {dst.v_q4, src.v_q4, q4}};
-    else if (src.kv_k8v5) arrs = {{dst.k_q80, src.k_q80, k80}, {dst.v_q51, src.v_q51, q51}};
+    else if (src.kv_k8v5)
+        arrs = {{dh ? dst.host.k_q80 : dst.k_q80, sh ? src.host.k_q80 : src.k_q80, k80},
+                {dh ? dst.host.v_q51 : dst.v_q51, sh ? src.host.v_q51 : src.v_q51, q51}};
     else if (src.kv_q4)
         arrs = {{dh ? dst.host.k_q4 : dst.k_q4, sh ? src.host.k_q4 : src.k_q4, q4},
                 {dh ? dst.host.v_q4 : dst.v_q4, sh ? src.host.v_q4 : src.v_q4, q4}};
@@ -1203,7 +1207,8 @@ if (st.kv_rot) {   // rotated K and V (kv_q4.hpp): Q4_0
     basalt::kernels::fwht256_inplace_cuda(b.vcur, g.n_head_kv, stream);
 }
 if (st.kv_k8v5) {
-    basalt::kernels::kv_append_k8v5_step(st.k_q80, st.v_q51, st.page_table, st.step, b.kcur, b.vcur, s, stream);
+    basalt::kernels::kv_append_k8v5_step(st.k_q80, st.v_q51, st.page_table, st.step, b.kcur, b.vcur, s, stream,
+                                         st.host.k_q80, st.host.v_q51);
 } else if (st.kv_q4) {
     basalt::kernels::kv_append_q4_step(st.k_q4, st.v_q4, st.page_table, st.step, b.kcur, b.vcur, s, stream, &st.host, st.kv_fp4);
 } else if (st.kv_int8) kv_append_q8_step(st.k_q, st.v_q, st.k_scale, st.v_scale, st.page_table, st.step, b.kcur, b.vcur, s, stream, &st.host);    else kv_append_step(st.k_pool, st.v_pool, st.page_table, st.step, b.kcur, b.vcur, s, stream, &st.host); } /* not K8V4 */    {        const uint64_t nvk = (uint64_t) g.n_head_kv * g.head_dim;        const uint64_t base = (uint64_t) 2 * g.n_embd + 2 * g.hc + (uint64_t) g.n_head * g.head_dim + 2 * nvk + 8;        if (!st.kv_int8 && !st.kv_hybrid) dump_slot(dump, g, layer, (const float*) st.k_pool, base, nvk / 2, stream);        if (!st.kv_int8 && !st.kv_hybrid) dump_slot(dump, g, layer, (const float*) st.v_pool, base + nvk / 2, nvk / 2, stream);        dump_slot(dump, g, layer, b.vcur, base + nvk, nvk, stream);        dump_slot(dump, g, layer, b.kcur, base + 2 * nvk, nvk, stream);    }    {        const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};        try {

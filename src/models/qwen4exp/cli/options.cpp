@@ -142,7 +142,7 @@ std::optional<int> validate_kv_streaming(const Options& o) {
         basalt::log::error("basalt generate", "--kv-resident must be >= 0");
         return 2;
     }
-    if ((o.kv == "k8v4" || o.kv == "k8v5") && o.kv_resident > 0) {
+    if (o.kv == "k8v4" && o.kv_resident > 0) {
         basalt::log::error("basalt generate", "--kv %s does not support --kv-resident streaming (yet)", o.kv.c_str());
         return 2;
     }
