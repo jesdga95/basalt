@@ -337,7 +337,7 @@ private:
         int range = 0;                 ///< the table's rows this slot's rotary positions read (0: the identity rows)
         std::vector<VisImg> imgs;      ///< the pictures in its conversation, by position
     };
-    static constexpr int kVisMaxImages = 32;   ///< pictures a slot's running state names
+    static constexpr int kVisMaxImages = 256;   ///< pictures a slot's running state names
     static constexpr size_t kHeadBytes = 3 * sizeof(int32_t) + (size_t) kVisMaxImages * sizeof(VisImg);
     std::vector<SlotVision> vis_slot{};
     bool embedding_read_ = false;      ///< the read in hand is a picture's rows (its picture is already in the slot's list)
