@@ -51,6 +51,10 @@ class Qwen4(Qwen):
     def template(self, source):
         return Qwen4Template()
 
+    def video_text(self, times, rows):
+        # Qwen4's processor replaces only the marker's pad, so the template's own start and end stay around the groups
+        return "<|vision_start|>" + super().video_text(times, rows) + "<|vision_end|>"
+
     def parser(self, thinking, tools, stream_tools=True):
         return Qwen4Parser(thinking=thinking, tools=tools, stream_tools=stream_tools)
 

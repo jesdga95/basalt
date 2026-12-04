@@ -201,16 +201,10 @@ Image resize_bicubic(const Image& s, int ow, int oh) {
     d.h = oh;
     const bool hx = ow != s.w, hy = oh != s.h;
     if (hx && hy) {
-        // Pillow's order: the vertical pass first when the height shrinks by more than twice what the width does, else
-        // the horizontal one first; each pass rounds to 8 bits, so the order changes the pixels
-        const bool horizontal_first = !(s.h > oh && s.h - oh > (s.w - ow) * 2);
-        if (horizontal_first) {
-            const auto mid = resample_x(s.rgb.data(), s.w, s.h, ow, make_taps(s.w, ow));
-            d.rgb = resample_y(mid.data(), ow, oh, make_taps(s.h, oh));
-        } else {
-            const auto mid = resample_y(s.rgb.data(), s.w, oh, make_taps(s.h, oh));
-            d.rgb = resample_x(mid.data(), s.w, oh, ow, make_taps(s.w, ow));
-        }
+        // horizontal pass first, as torchvision's resize (the processors' own) and Pillow up to 12.3 do; Pillow 13 runs
+        // the vertical pass first when the height shrinks by more than twice what the width does
+        const auto mid = resample_x(s.rgb.data(), s.w, s.h, ow, make_taps(s.w, ow));
+        d.rgb = resample_y(mid.data(), ow, oh, make_taps(s.h, oh));
     } else if (hx) {
         d.rgb = resample_x(s.rgb.data(), s.w, s.h, ow, make_taps(s.w, ow));
     } else if (hy) {

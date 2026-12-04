@@ -70,6 +70,18 @@ class SelectionTest(unittest.TestCase):
         self.assertEqual(Qwen().reasoning_close, "\n</think>\n\n")
 
 
+class VideoTextTest(unittest.TestCase):
+    def test_the_templates_own_delimiters_stay_around_the_groups(self):
+        # the sequence Qwen4VLProcessor builds for 6 sampled frames of a 30 fps clip: only the pad is replaced
+        got = Qwen4().video_text([0.3, 1.6], 2)
+        want = ("<|vision_start|><0.3 seconds><|vision_start|><|video_pad|><|video_pad|><|vision_end|>"
+                "<1.6 seconds><|vision_start|><|video_pad|><|video_pad|><|vision_end|><|vision_end|>")
+        self.assertEqual(got, want)
+
+    def test_qwen35_replaces_the_whole_marker(self):
+        self.assertEqual(Qwen().video_text([0.3], 1), "<0.3 seconds><|vision_start|><|video_pad|><|vision_end|>")
+
+
 class EffortTest(unittest.TestCase):
     def test_levels_the_template_takes(self):
         d = Qwen4()
