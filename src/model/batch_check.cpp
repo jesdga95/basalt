@@ -29,7 +29,7 @@ struct Win {
 }  // namespace
 
 Result check_batch(ModelSession* const* ss, int n, const std::vector<int32_t>& prompt, int steps, int64_t n_vocab, BatchCheck& out) {
-    if (n < 2) return {Status::Error, "the batch check needs at least two sessions (--batch 2)"};
+    if (n < 2) return {Status::Error, "the batch check needs at least two sessions (--max-running 2)"};
     const int cap = ss[0]->batch_rows();
     if (cap <= 0) return {Status::Error, "this model's sessions do not batch (batch_rows 0)"};
     const int skip = 7;
@@ -115,7 +115,7 @@ Result check_batch(ModelSession* const* ss, int n, const std::vector<int32_t>& p
 }
 
 Result check_mixed(ModelSession* const* ss, int n, const std::vector<int32_t>& prompt, int64_t n_vocab, BatchCheck& out) {
-    if (n < 3) return {Status::Error, "the mixed-step check needs at least three sessions (--batch 3)"};
+    if (n < 3) return {Status::Error, "the mixed-step check needs at least three sessions (--max-running 3)"};
     const int cap = ss[0]->batch_rows();
     const int chunk = ss[0]->prefill_window_rows();
     if (cap <= 0 || chunk <= 0) return {Status::Error, "this model's sessions do not batch or read no prompt chunks"};

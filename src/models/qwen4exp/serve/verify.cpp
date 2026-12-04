@@ -186,7 +186,7 @@ int QfnEngine::init_verify() {
             basalt::core::Verifier& vk = k == 0 ? ver : stages[k - 1]->ver;
             const basalt::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
             if (!vk.init_slots(ptrs, err)) {
-                basalt::log::error("basalt serve", "--batch, stage %zu: %s", k + 1, err.c_str());
+                basalt::log::error("basalt serve", "slots, stage %zu: %s", k + 1, err.c_str());
                 return 1;
             }
         }

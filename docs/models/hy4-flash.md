@@ -128,7 +128,7 @@ basalt hy4flash: drafter: 5 layers reading target layers 25..41, 0.66 GiB on the
 ## Parallel slots
 
 Slots come from the KV pool, up to 64 ([continuous batching](../architecture/continuous.md)); `--max-running N` (the server's
-`max-running`) caps them, and the model takes no slot count (`--batch`, the server's `parallel`, is refused). An idle slot holds
+`max-running`) caps them. An idle slot holds
 nothing: its rings, logits and drafter are made with its first position and go with its last. The busy slots decode together
 in batch windows of up to 64 rows, the experts of a window asked of the tier once for all its rows, so an expert's weights are
 read once for every row that routed to it. A prompt reads alone, the other slots waiting between its chunks (its chunks lend

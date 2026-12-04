@@ -14,7 +14,7 @@ import config_v1_to_v2 as migrate  # noqa: E402
 from serve.config import ENTRY_OPTIONS, MODEL_OPTIONS, build_parser, load_config_file  # noqa: E402
 
 OLD = {"server": {"model": "m.basalt", "alias": "Name", "gpu": "auto", "vision": "dynamic", "host": "0.0.0.0", "port": 8080,
-                  "parallel": 4, "slot-full-context": True, "idle-sleep": 300},
+                  "slot-full-context": True, "idle-sleep": 300},
        "engine": {"max-context": 262144, "kv": "int8", "vram-reserve-mib": 500, "pool-workers": 8,
                   "conversation-cache-disk-mib": 32768}}
 
@@ -30,7 +30,7 @@ class Migration(unittest.TestCase):
         self.assertEqual(migrate.migrated(OLD), {
             "version": 2,
             "engine": {"conversation-cache-disk-mib": 32768, "idle-sleep": 300, "pool-workers": 8, "vram-reserve-mib": 500},
-            "models": [{"alias": "Name", "gpu": "auto", "kv": "int8", "max-context": 262144, "model": "m.basalt", "parallel": 4,
+            "models": [{"alias": "Name", "gpu": "auto", "kv": "int8", "max-context": 262144, "model": "m.basalt",
                         "slot-full-context": True, "vision": "dynamic"}],
             "server": {"host": "0.0.0.0", "port": 8080}})
 
@@ -71,16 +71,6 @@ class Migration(unittest.TestCase):
             self.assertIn("--max-context", cfg.models[0].own_words)
             with self.assertRaisesRegex(ValueError, "Basalt requires v2 config"):
                 load_config_file(str(src), build_parser())
-
-    def test_parallel_is_kept_with_a_note(self):
-        with tempfile.TemporaryDirectory() as d:
-            src = Path(d) / "old.json"
-            src.write_text(json.dumps(OLD))
-            code, printed, err = self.run_it(str(src))
-            self.assertEqual((code, json.loads(printed)["models"][0]["parallel"]), (0, 4))
-            self.assertIn("max-running", err)
-            src.write_text(json.dumps({"server": {"model": "m.basalt"}}))
-            self.assertEqual(self.run_it(str(src))[2], "")
 
     def test_an_output_file_must_be_new(self):
         with tempfile.TemporaryDirectory() as d:

@@ -153,7 +153,7 @@ Flow Request::restore() {
                 from_live = false;
             }
     }
-    // --batch: an idle slot that holds the start of this prompt (the conversation it served last) is a
+    // the slots: an idle slot that holds the start of this prompt (the conversation it served last) is a
     // source too - its sessions are copied back below, so only the new part is read
     slot_source = -1;
     slot_tokens = 0;

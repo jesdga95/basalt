@@ -32,14 +32,6 @@ def default_fixtures(model: str) -> Path:
     return base
 
 
-def slot_flag(engine: str, model: str) -> str:
-    """The engine flag that sets the slots: `--max-running` for a model whose slots come from its KV pool (it refuses
-    `--batch`), else `--batch`."""
-    run = subprocess.run([engine, "--model", model, "--batch", "2", "--gpu-plan"], capture_output=True, text=True,
-                         encoding="utf-8", errors="replace", timeout=120)
-    return "--max-running" if "takes no slot count" in run.stderr else "--batch"
-
-
 class Engine:
     def __init__(self, cmd: list[str], log_path: Path):
         self.log = open(log_path, "w")
@@ -104,7 +96,7 @@ def main() -> int:
 
     failures = 0
     with tempfile.TemporaryDirectory(prefix="basalt_batch_stop_") as tmp:
-        eng = Engine([args.engine, "--model", args.model, "--serve", slot_flag(args.engine, args.model), "2", "--spec", "1",
+        eng = Engine([args.engine, "--model", args.model, "--serve", "--max-running", "2", "--spec", "1",
                       "--prompt-cache", "1", "--max-context", "4096", *extra], Path(tmp) / "engine.log")
         try:
             for j in STOPS:

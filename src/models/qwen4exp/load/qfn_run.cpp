@@ -118,7 +118,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         o.peer_devices = o.gpus.peers();
         o.peer_device = o.peer_devices.front();
     }
-    // the prompt-time layer split over the expert tier cards (PromptStage), every card a stage; with --batch a read splits
+    // the prompt-time layer split over the expert tier cards (PromptStage), every card a stage; with slots a read splits
     // only while no slot decodes
     bool split_want = o.serve && o.peer_device >= 1;
     // a stage reads its layers with the prompt kernels of the main card: a PEER_ADA build has an older card's kernels only for
@@ -147,7 +147,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                      o.prompt_cache == 0 ? "--prompt-cache 0" : "--conversation-cache-slots 0");
     // Layer split (gpu-mode split): the later stages run layers [K_i, K_i+1) on the cards after the main one, cut by the shared
     // driver (LayerSplit, model::SplitHooks) once the weights are sized (layer_plan), which also gives their devices.  KV
-    // streaming and images (the server's GPU encoder) run across a split, also with parking and --batch.  Across GPUs, not supported: lending cache slots to the prompt path (each stage's prompt
+    // streaming and images (the server's GPU encoder) run across a split, also with parking and slots.  Across GPUs, not supported: lending cache slots to the prompt path (each stage's prompt
     // path has its own buffers).  Parking saves every stage (SavedConversation::stage_images).
     std::vector<int64_t> split_at;
     std::vector<int> split_devs;
