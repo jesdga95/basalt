@@ -82,8 +82,9 @@ Result QfnEngine::slot_kv_back(int b, int64_t positions) {
 }
 
 void QfnEngine::slot_kv_trim(int b, int64_t positions) {
-    if (kv_floor <= 0) return;
     std::string e;
+    if (positions <= 0 && !mrope_host.empty()) vis_set(b, {}, e);
+    if (kv_floor <= 0) return;
     basalt::core::SessionState& u = slot_state(b);
     const int64_t keep = positions <= 0 ? 0 : o.batch > 0 ? cells_needed(u, positions) : positions + kKvGrowCells;
     if (!kv_release(u, keep, e, false, positions <= 0 && b > 0))
