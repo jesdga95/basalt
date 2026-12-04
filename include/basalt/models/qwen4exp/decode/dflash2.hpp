@@ -69,6 +69,11 @@ public:
     /// Context: tap rows [row0, row0 + n) of `lane` are positions pos .. pos + n - 1 of session `sess`.  Lane 1 runs on the
     /// drafter's own stream and returns once it has run.
     bool commit(int lane, int sess, int row0, int n, int64_t pos, cudaStream_t s, std::string& err);
+    /// A batch window's context on lane 0 at once: slot i's tap rows [row0[i], row0[i] + n[i]) are positions pos[i] ..
+    /// of session sess[i].  One pass of the projections over the window's rows (each row's result is its own, so the
+    /// same as `commit` slot by slot), then each slot's rows into its rings.
+    bool commit_window(const int* sess, const int* row0, const int* n, const int64_t* pos, int count, cudaStream_t s,
+                       std::string& err);
     /// A block from `anchor` at `pos` for session `sess`: its drafts land in pinned memory, read by `take` once `s` has run.
     bool draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s, std::string& err);
     /// The last draft's tokens and chances (block - 1 of them, at most max_n); syncs `s`.

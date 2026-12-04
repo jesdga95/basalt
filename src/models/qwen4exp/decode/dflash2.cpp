@@ -342,6 +342,58 @@ bool Dflash2Drafter::commit(int lane, int sess, int row0, int n, int64_t pos, cu
     return true;
 }
 
+bool Dflash2Drafter::commit_window(const int* sess, const int* row0, const int* n, const int64_t* pos, int count,
+                                   cudaStream_t s, std::string& err) {
+    int T = 0;
+    for (int i = 0; i < count; ++i) {
+        if (sess[i] < 0 || (size_t) sess[i] >= rings_.size() || row0[i] < 0 || n[i] < 0 || row0[i] + n[i] > kTapRows) {
+            err = "dflash2: a commit outside the drafter's rows";
+            return false;
+        }
+        T = std::max(T, row0[i] + n[i]);
+    }
+    if (T == 0) return true;
+    Lane& ln = lane_[0];
+    const int64_t N = n_embd_, KV = (int64_t) c_.n_kv * c_.head_dim, K = tap_ld();
+    if (ln.at + T > (int64_t) kStages * kTapRows) ln.at = 0;
+    int32_t* hp = ln.h_pos + (size_t) ln.at * 3;
+    ln.at += T;
+    for (int t = 0; t < T; ++t) hp[t * 3] = hp[t * 3 + 1] = hp[t * 3 + 2] = 0;   // rows no slot keeps: projected, not stored
+    for (int i = 0; i < count; ++i)
+        for (int t = 0; t < n[i]; ++t) {
+            int32_t* h = hp + (size_t) (row0[i] + t) * 3;
+            h[0] = h[1] = h[2] = (int32_t) (pos[i] + t);
+        }
+    cudaMemcpyAsync(ln.pos3, hp, (size_t) T * 3 * 4, cudaMemcpyHostToDevice, s);
+    wg::pack(ln.taps, K, K, T, ln.act, s);
+    {
+        const uint16_t* w[1] = {fc_};
+        const int64_t r[1] = {N};
+        float* y[1] = {ln.ctx};
+        gemm(w, r, y, 1, K, ln.act, T, ln.ws, s);
+    }
+    wg::norm_pack(ln.ctx, hidden_norm_, c_.eps, N, T, ln.act, nullptr, s);
+    kernels::RopeSpec rope;
+    rope.rot = c_.head_dim;
+    rope.theta = c_.theta;
+    for (int l = 0; l < c_.layers; ++l) {
+        const Layer& D = L_[(size_t) l];
+        const uint16_t* w[2] = {D.k, D.v};
+        const int64_t r[2] = {KV, KV};
+        float* y[2] = {ln.kb, ln.vb};
+        gemm(w, r, y, 2, N, ln.act, T, ln.ws, s);
+        for (int i = 0; i < count; ++i) {
+            if (n[i] <= 0) continue;
+            const Ring& rg = rings_[(size_t) sess[i]][(size_t) l];
+            kernels::attn_qk_prepare(nullptr, ln.kb + (size_t) row0[i] * KV, ln.vb + (size_t) row0[i] * KV, nullptr, D.k_norm,
+                                     c_.eps, rope, ln.pos3 + (size_t) row0[i] * 3, n[i], 0, c_.n_kv, nullptr, rg.k, rg.v,
+                                     pos[i], s, c_.head_dim, false, cap_);
+        }
+    }
+    if (cudaGetLastError() != cudaSuccess) { err = "dflash2: commit failed on the device"; return false; }
+    return true;
+}
+
 bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s, std::string& err) {
     if (sess < 0 || (size_t) sess >= rings_.size() || head_ == nullptr) {
         err = "dflash2: a draft for a session the drafter does not hold";

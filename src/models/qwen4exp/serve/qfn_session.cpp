@@ -104,9 +104,14 @@ Result QfnSession::decode_kept(basalt::model::ModelSession* const* sessions, con
                 basalt::log::raw("LH %d %lld %016llx\n", s.b_, (long long) (s.pos0_ + e), (unsigned long long) rt.row_hash(s.r0_ + e));
     }
     std::string err;
-    for (int i = 0; i < n && rt.df_on; ++i) {   // the block drafter's context takes every window's kept rows
-        const QfnSession& s = *static_cast<QfnSession*>(sessions[i]);
-        if (!rt.dflash2.commit(0, s.b_, s.r0_, s.kept_, s.pos0_, rt.ver.stream(), err)) return {Status::Error, err};
+    if (rt.df_on) {   // the block drafter's context takes every window's kept rows, all slots in one pass
+        int sb[basalt::kernels::kVerifyMaxT], r0[basalt::kernels::kVerifyMaxT], nn[basalt::kernels::kVerifyMaxT];
+        int64_t p0[basalt::kernels::kVerifyMaxT];
+        for (int i = 0; i < n; ++i) {
+            const QfnSession& s = *static_cast<QfnSession*>(sessions[i]);
+            sb[i] = s.b_; r0[i] = s.r0_; nn[i] = s.kept_; p0[i] = s.pos0_;
+        }
+        if (!rt.dflash2.commit_window(sb, r0, nn, p0, n, rt.ver.stream(), err)) return {Status::Error, err};
     }
     const Clock::time_point c0 = Clock::now();
     if (rt.batch_spec) {
