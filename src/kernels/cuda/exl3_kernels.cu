@@ -217,6 +217,7 @@ __global__ void __launch_bounds__(kHad) exl3_in_kernel(const unsigned long long*
     __shared__ float sm[kHad];
     __shared__ float smax[4];
     pdl_launch_dependents();
+    pdl_wait();
     const int ng = *n_groups;
     const int n_ent = ng > 0 ? grp_start[ng] : 0;
     for (int e = (int) blockIdx.y; e < n_ent; e += (int) gridDim.y) {
