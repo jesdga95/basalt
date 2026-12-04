@@ -5,6 +5,7 @@
 #pragma once
 
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/core/pooled_kv.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/model/split_hooks.hpp"
@@ -31,7 +32,8 @@ struct DevTensor {
 
 /// The most second cards whose expert tiers a start uses (gpu-mode peer takes no more cards than the main card and these).
 constexpr int kMaxSecondCards = 3;
-constexpr int kMaxWindow = 8;   // rows of a decode window, and of one expert group
+constexpr int kMaxWindow = 8;   // rows of a session's own decode window, and of a product's tile
+constexpr int kBatchRows = 64;  // rows of a batch window: the slots' windows side by side, one slot's at least a row
 constexpr int kMaxChunk = 32768;   // rows a prompt chunk may carry (the residual streams and the experts' pairs)
 constexpr int64_t kDefaultContext = 8192;
 constexpr uint64_t kExpertLendSegment = 256ull << 20;
@@ -87,6 +89,14 @@ public:
     /// The pack, opened read-only through the file cache.
     int fd() const { return fd_; }
     int sessions() const { return flags_.sessions > 0 ? flags_.sessions : 1; }
+    /// Card `card`'s KV pool (continuous.md): every session backs its latent caches, pooled keys and its slot state there
+    /// as its conversation grows; the expert tier gives its copies way to them.
+    core::SharedKvPool& kv_pool(int card) const { return kv_pool_[(size_t) card]; }
+    /// The device bytes a slot's drafter takes beside its pooled state (measured as the first one is made; 0 before).
+    uint64_t& drafter_bytes() const { return drafter_bytes_; }
+    /// The sessions whose own decode windows hold captured graphs (a session's graphs read its caches): the most recent few
+    /// keep them, an older one's go when another session captures.
+    std::vector<void*>& solo_graph_owners() const { return solo_owners_; }
     int device() const { return device_; }
     /// The cards the run splits its layers over: 1, or 2 with gpu-mode split.
     int cards() const { return cut_ > 0 ? 2 : 1; }
@@ -125,6 +135,9 @@ private:
     mutable std::shared_ptr<kernels::cpu::ExpertPool> split_pool_;   // gpu-mode split: one CPU pool both cards' tiers join
     mutable model::BatchShared batch_;
     mutable std::array<std::shared_ptr<void>, 2> scratch_;
+    mutable std::array<core::SharedKvPool, 2> kv_pool_;
+    mutable uint64_t drafter_bytes_ = 0;
+    mutable std::vector<void*> solo_owners_;
     model::GpuCards gpus_;                    ///< the cards the load received
     model::LoadRequest flags_;
     std::string path_;
@@ -148,7 +161,8 @@ private:
     int64_t ctx_ = kDefaultContext;
 };
 
-/// A session over `model`; null with `err` set. `secondary` starts dormant (0 physical VRAM for rings/KV/drafter until used).
-std::unique_ptr<model::ModelSession> make_session(Hy4Model& model, std::string& err, bool secondary = false);
+/// A session over `model`; null with `err` set. Its caches and slot state are reserved address ranges, backed from the card's
+/// KV pool as its conversation grows (kv_back).
+std::unique_ptr<model::ModelSession> make_session(Hy4Model& model, std::string& err);
 
 }  // namespace basalt::models::hy4flash

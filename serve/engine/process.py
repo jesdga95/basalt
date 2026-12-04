@@ -19,7 +19,7 @@ Protocol (one line each):
     and the tokens it holds.
     `BGEN`/`SGEN` then name the prompt where the ids go: `#<handle>[+<id>,...]` (the ids a request that ran in several
     engine runs adds after it); `PFREE <handle>` drops it.
-  * batch slots: `BGEN <slot> ...` -> `BADM <slot> <continues>`, `BT <slot> <id>`, `BDONE <slot> <n> <finish> <ms> [<drafts accepted> <drafts offered> [<windows>]]`
+  * batch slots: `BGEN <slot> ...` -> `BADM <slot> <continues>`, `BT <slot> <id>`, `BDONE <slot> <n> <finish> <ms> [<drafts accepted> <drafts offered> [<windows> [<expert hits> <expert lookups> <offloaded>]]]`
     (finish `room`: the KV pool had no room for the slot to go on); `BWAIT <slot>` instead of BADM: the KV pool has no
     room for the request now, it waits for a slot's BDONE and asks again; with
     `logprobs=K`, one `BP <slot> <id> <lp> [...]` line per kept pick ahead of its `BT` line;
@@ -74,6 +74,9 @@ ENGINE_SILENCE_S = 300.0
 # afterwards a chunk may take PP_SLACK x the previous one's time.
 PP_CHUNK_MAX = 32768
 SLOT_MARGIN = 8       # tokens the engine keeps free in a slot's context beyond prompt and answer
+# A prompt that shares at least this many tokens with an idle slot's conversation (up to a checkpoint, as a common
+# system prompt) goes to that slot rather than an empty one, though it does not continue all the slot holds.
+SHARED_HEAD_MIN = 1024
 PP_FLOOR_TOK_S = 50.0
 PP_SLACK = 3.0
 # The read of the engine's READY line has a timeout: a blocking read that never returns would hold the request turn
@@ -437,10 +440,10 @@ class ProcessEngine:
         self.prompt_q: queue.Queue = queue.Queue()      # the engine's answers to held prompts
         self.trace_q: queue.Queue = queue.Queue()       # the flight recorder's TRACE answers, never a reply line
         # the engine reports the slots it actually runs (INFO batch_slots=N), possibly fewer than asked
-        asked = next((int(v) for v in (flag_value(args, k) for k in ("--batch", "--slots")) if v), 0)
+        asked = int(flag_value(args, "--max-running") or 0)
         self.batch = int(self.info.get("batch_slots") or 0)
         if asked and self.batch != asked:
-            print(f"[server] warning: {asked} parallel requests asked, the engine runs {self.batch or 'one'}", flush=True)
+            print(f"[server] warning: {asked} running requests asked, the engine runs {self.batch or 'one'}", flush=True)
         self.slot_order = list(range(self.batch))
         self.slot_q = [queue.Queue() for _ in range(self.batch)]
         self.slot_busy = [False] * self.batch
@@ -633,8 +636,13 @@ class ProcessEngine:
         if proc is None:
             proc = getattr(self, "_reaped", None)        # a reaped child keeps its exit status
         rc = proc.poll() if proc is not None else None
+        if rc is None and proc is not None and getattr(self, "ended", False):
+            try:                                         # its output closed: the exit status follows at once
+                rc = proc.wait(timeout=2)
+            except (subprocess.TimeoutExpired, AttributeError):
+                pass
         status = self._format_exit_status(rc)
-        if rc is not None and rc >= 0 and self.last_err:  # its last stdout words
+        if (rc is None or rc >= 0) and self.last_err:    # its last stdout words
             return f"{status} after it reported: {self.last_err}"
         raw_lines = [unstamp(x) for x in tail.splitlines()]
         err_idx = next((i for i in range(len(raw_lines) - 1, -1, -1)
@@ -1253,11 +1261,13 @@ class ProcessEngine:
         (optional trailing accepted, offered, windows; without them they are unknown, never an earlier run's)."""
         if len(f) < 5 or not isinstance(self.last, dict):
             return
-        prev = {k: v for k, v in self.last.items() if k not in ("drafts_accepted", "drafts_offered", "windows")}
+        prev = {k: v for k, v in self.last.items() if k not in ("drafts_accepted", "drafts_offered", "windows", "hits", "lookups", "offloaded")}
         counts = {"drafts_accepted": int(f[5]), "drafts_offered": int(f[6])} \
             if len(f) >= 7 and f[5].isdigit() and f[6].isdigit() else {}
         if len(f) >= 8 and f[7].isdigit():
             counts["windows"] = int(f[7])
+        if len(f) >= 11 and all(x.isdigit() for x in f[8:11]):   # the request's expert lookups (none counted: all zero)
+            counts.update(hits=int(f[8]), lookups=int(f[9]), offloaded=int(f[10]))
         self.last = {**prev, **counts, "finish": f[3], "decode_ms": float(f[4]),
                      "generated": int(f[2]) if f[2].isdigit() else self.last.get("generated")}
 
@@ -1373,9 +1383,10 @@ class ProcessEngine:
     SOLO_AGAIN_MIN_LEFT = 32  # ... and only with this many tokens still allowed
 
     def _may_go_solo(self, left: int, times: int, embeddings) -> bool:
-        """Whether a request alone in a slot should go back to the solo path (needs INFO slot_cache=1)."""
+        """Whether a request alone in a slot should go back to the solo path (needs INFO slot_cache=1; never on a
+        continuous engine, whose lone slot runs the solo window where it is)."""
         if (embeddings or times >= self.SOLO_AGAIN_MAX or left < self.SOLO_AGAIN_MIN_LEFT or
-                not (self.info or {}).get("slot_cache") or
+                not (self.info or {}).get("slot_cache") or (self.info or {}).get("continuous") or
                 ((self.info or {}).get("slot0_solo") and not (self.info or {}).get("solo_any_slot"))):
             return False
         with self.slot_cv:
@@ -1920,17 +1931,34 @@ class ProcessEngine:
         prompt continues first (the longest held prefix - a conversation stays where its K/V sits), then an unowned
         slot (the longest held prefix, else an empty one, then the least recently used), then the session's other
         own slot, and only then another session's: that owner lost its conversation.  None when none is free.
+        A prompt continues a slot's conversation only when it covers everything that slot holds: one that shares a
+        head with a longer idle conversation saves a few tokens and would cost that conversation its K/V.
         Read-only: `claim_slot` records the choice."""
         free = [b for b in self.slot_order if not self.slot_busy[b]]
         if not free:
             return None
 
         def held_prefix(b):
-            return meet[b] if 0 < meet[b] < size else 0
+            # all of what the slot holds, or nothing: a prompt that shares a head with a longer idle conversation would
+            # read a few tokens less and cost that conversation its K/V, so the slot holding nothing goes first
+            m = meet[b]
+            return m if 0 < m < size and m >= self.slot_held[b] else 0
+
+        def shared_head(b):
+            # a start the prompt shares with a slot's idle conversation without continuing all of it (a system prompt
+            # both start with: the engine counts it up to the slot's checkpoint at its end); worth that conversation's
+            # last turn only when it saves a long read, else an empty slot keeps its K/V
+            m = meet[b]
+            return m if SHARED_HEAD_MIN <= m < size else 0
 
         def best(pool: list[int]) -> int:
             top = max(pool, key=held_prefix)
-            return top if held_prefix(top) > 0 else min(pool, key=lambda b: (self.slot_held[b] > 0, self.slot_used[b]))
+            if held_prefix(top) > 0:
+                return top
+            head = max(pool, key=lambda b: (shared_head(b), -self.slot_used[b]))
+            if shared_head(head) > 0:
+                return head
+            return min(pool, key=lambda b: (self.slot_held[b] > 0, self.slot_used[b]))
 
         mine = [b for b in free if session is not None and self.slot_owner.get(b) == session]
         if mine:

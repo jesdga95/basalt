@@ -22,7 +22,7 @@ Questions, help or just hanging out: join the [Discord](https://discord.gg/HMakY
 - Or a DGX Spark or another GB10 machine: Linux Arm64 with its integrated Blackwell GPU (12.1) ([Arm64](docs/arm64.md)).
 - Or an RTX Spark laptop: Windows on Arm with the N1X's integrated Blackwell GPU (12.1), built from source ([Arm64](docs/arm64.md#windows-on-arm)).
 - CUDA 13.
-- CMake 3.24+, GCC 13+ (Linux), Python 3.10+, and enough system RAM for the experts that do not fit in VRAM.
+- CMake 3.24+, GCC 13+ (Linux), Python 3.12+, and enough system RAM for the experts that do not fit in VRAM.
 - The prebuilt Linux archives need glibc 2.38 and a libstdc++ with `GLIBCXX_3.4.32` (GCC 13's), so they do not run on Ubuntu 22.04 (glibc 2.35). Build from source or use the container image there ([platforms](docs/platforms.md#release-archives)).
 
 ## Quick start

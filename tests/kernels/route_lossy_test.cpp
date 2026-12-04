@@ -42,7 +42,7 @@ int skip(std::vector<int32_t>& ids, std::vector<float>& w, const ResidentTabs& h
 }
 }  // namespace
 
-int main() {
+int run_route_lossy_test() {
     // ranks: heavier first, a tie to the lower slot, per token
     {
         const float w[8] = {0.1f, 0.4f, 0.4f, 0.1f, 0.9f, 0.05f, 0.03f, 0.02f};

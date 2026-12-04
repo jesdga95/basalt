@@ -9,7 +9,7 @@
 namespace basalt::core {
 
 constexpr int64_t kElasticKvBase = 32768;       ///< cells a session backs at start, with a context above it
-constexpr int64_t kElasticKvBaseBatch = 4096;   ///< the same for each session of --batch's slots
+constexpr int64_t kElasticKvBaseBatch = 4096;   ///< the same for each session of a model's slots
 
 /// The start line: `cells` fit in `sessions` sessions (`full` at full context) before the expert cache reaches the
 /// `floor_slots` slots a prompt chunk needs.

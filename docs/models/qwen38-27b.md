@@ -196,7 +196,7 @@ for Flash-Next ([video](../running.md#video)); frames decode on the CPU.
 | Prompt read, 4k / 16k / 32k / 64k tokens | 12,735 / 10,850 / 8,751 / 6,201 tok/s |
 | Decode, plain (`--spec 0`, conversation) | 90 tok/s |
 | Decode, drafted (conversation, struct, prose) | 262, 776, 194 tok/s |
-| Decode, `--parallel 2` / `--parallel 4`, every slot on the same chat, all slots together | 408 / 566 tok/s |
+| Decode, 2 / 4 slots, every slot on the same chat, all slots together | 408 / 566 tok/s |
 | Prompt read, 8k / 16k / 32k / 64k, one card, then with an RTX 5060 Ti (180 W) as the prompt split's stage | 12,072 / 10,716 / 8,654 / 6,137, then 13,606 / 12,699 / 10,518 / 7,570 tok/s (+13% / +19% / +22% / +23%) |
 | The same with `--kv int8` | 12,822 / 12,070 / 10,644 / 8,637, then 14,610 / 14,828 / 13,214 / 10,991 tok/s (+14% / +23% / +24% / +27%) |
 | Prompt read, 4k / 16k / 32k / 64k, `--kv int8`, split across the RTX 5090 and an RTX 5060 Ti at layer 56, then 48 ([split](#split-later-layers-when-they-do-not-fit-one-card)) | 12,272 / 13,245 / 11,883 / 9,682, then 9,824 / 13,238 / 12,557 / 10,558 tok/s (a 4k prompt is one chunk: nothing overlaps) |

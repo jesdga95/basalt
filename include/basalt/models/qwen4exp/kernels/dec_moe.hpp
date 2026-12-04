@@ -20,6 +20,9 @@
 
 namespace basalt::kernels {
 
+/// What the staged copies of missed experts reach beside the CPU pool's own reads of the same DRAM (GB/s), against the idle link's
+/// ~29: both planners of a window's bus share (the device tail's staged share, the host planner's bus_by_rows) take it as the link's rate.
+constexpr double kStagedLinkGBps = 18.0;
 constexpr int kDmCap = 128;          ///< entries per window: kVerifyMaxT tokens x top-10 fit
 constexpr int kDmMaxX = 2;           ///< peer cards past the first, each with its own ring, doorbell and done word
 
@@ -204,7 +207,9 @@ size_t dec_moe_peer_scratch_bytes(int n_embd, int n_ff);
 /// kernel for a model with Q2_0 gate/up layers.
 int dec_moe_peer_blocks(bool q2 = false);
 /// Whether the persistent kernels cover this layer's expert formats (`up_type`: the up rows' type, -1 for gu_type's).
-bool dec_moe_formats_ok(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, int up_type = -1);
+/// `peer`: the peer card's kernel too, which is built for one expert width; without it CUDA0's grouped kernels take
+/// any width they support.
+bool dec_moe_formats_ok(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, int up_type = -1, bool peer = true);
 /// Whether a layer joins the tail: the persistent kernels cover its formats, or its activation is the float rows
 /// (`gu_act == kNativeActF32`, the EXL3 layers), which the grouped kernels read and need no peer kernel, so only
 /// without a peer. The route kernel needs whole 256-value rows.

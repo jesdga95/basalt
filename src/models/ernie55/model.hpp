@@ -98,6 +98,7 @@ public:
     SharedTier& shared_tier(int card = 0) const { return shared_tier_[(size_t) card]; }
 
     const model::LoadRequest& flags() const { return flags_; }
+    int sessions() const { return std::max(flags_.sessions, 1); }
     const std::string& path() const { return path_; }
     int fd() const { return fd_; }
     int device() const { return device_; }

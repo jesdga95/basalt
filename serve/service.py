@@ -16,11 +16,12 @@ from serve.engine.console import engine_facts, hardware_view
 from serve.engine.mock import Engine
 from serve.api.grammar import GPROMPT_KEY, REQUEST_KEY as GRAMMAR_KEY
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY
-from serve.frontend import (ChatTemplate, Event, effort_kwargs, ends_in_a_quote, images_of, mark_think_literals,
-                            media_of, unmark_think_literals)
+from serve.frontend import (ChatTemplate, Event, effort_kwargs, ends_in_a_quote, forced_call, images_of,
+                            mark_think_literals, media_of, unmark_think_literals)
 from serve.util import vram
 from serve.util.logbuf import LogBuffer
 from serve.security import LOOPBACK_NAMES
+from serve.util.lazy import Lazy
 from serve.models import Dialect, dialect_for
 from serve.prompt import CTX_SLACK, REPLY_KEY, PromptText, overflow_error, room_error
 from serve.util.text import Detokenizer, StopMatcher, control_literals, stop_strings
@@ -60,6 +61,7 @@ REASONING_CLOSE = "\n</think>\n\n"
 REASONING_WRAP_UP = "\n\nI have thought about this long enough; time to give my answer.\n</think>\n\n"
 # Automatic answer room: thinking leaves the answer max(512, cap // 4) tokens, at most half the cap; a cap below
 # ANSWER_ROOM_MIN_CAP is too small to split and is left as it is.
+GREEDY_DROPS = ("presence_penalty", "frequency_penalty", "repetition_penalty", "penalty_last_n")  # defaults a greedy request skips
 ANSWER_ROOM_MIN_CAP = 32
 ANSWER_RESERVE_MIN = 512
 WRAP_SOFT_MAX = 32          # tokens a budget wrap that stops the engine softly may keep past the budget
@@ -100,6 +102,48 @@ class Service:
                                  if self.vision is not None else ["text"],
                                  "output_modalities": ["text"]}}
 
+    @property
+    def tok(self):
+        if isinstance(self._tok, Lazy):
+            self._tok = self._tok.get()
+        return self._tok
+
+    @tok.setter
+    def tok(self, value) -> None:
+        self._tok, self._literals, self._stop_ids = value, None, None
+
+    @property
+    def stop_ids(self) -> set:
+        """The token ids that end a reply."""
+        if self._stop_ids is None:
+            self._stop_ids = {t for s in self.dialect.stop_texts for t in self.tok.encode(s, parse_special=True)}
+        return self._stop_ids
+
+    @stop_ids.setter
+    def stop_ids(self, value) -> None:
+        self._stop_ids = value
+
+    @property
+    def template(self):
+        if isinstance(self._template, Lazy):
+            self._template = self._template.get()
+        return self._template
+
+    @template.setter
+    def template(self, value) -> None:
+        self._template = value
+
+    @property
+    def literals(self) -> dict:
+        """Control texts that stay text inside a message."""
+        if self._literals is None:
+            self._literals = self.dialect.literal_tags(control_literals(self.tok))
+        return self._literals
+
+    @literals.setter
+    def literals(self, value) -> None:
+        self._literals = value
+
     def served_names(self) -> list[str]:
         """The model names a request may use: the one /v1/models lists, and the model file's own name."""
         names = [self.model]
@@ -113,9 +157,11 @@ class Service:
                  fit_max_tokens: bool = False, grammar: bool = GRAMMAR_DEFAULT, grammar_engine: bool = True,
                  dialect: Dialect | None = None, video_max_tokens: int = VIDEO_MAX_TOKENS,
                  more_samplers: bool = False, gbnf_grammar: bool = False):
-        self.engine, self.tok, self.template, self.model, self.vision = engine, tokenizer, template, model_name, vision
+        self.engine, self.model, self.vision = engine, model_name, vision
+        # the tokenizer and the chat template may be `Lazy`: built by the first request that needs one (a start with
+        # many models builds none), and so are the control texts read from the tokenizer
+        self._tok, self._template, self._literals = tokenizer, template, None
         self.dialect = dialect or dialect_for(None)      # how this model's prompts and replies are written
-        self.literals = self.dialect.literal_tags(control_literals(tokenizer))   # control texts that stay text inside a message
         self.fit_max_tokens = fit_max_tokens          # clamp the output cap instead of a 400
         self.video_max_tokens = video_max_tokens      # one video's merged tokens over all its groups
         self.grammar = grammar                        # the `grammar` option: every tool or JSON request gets one
@@ -183,8 +229,9 @@ class Service:
         self.answer_room: str | int = "auto"             # answer reserve when thinking: "auto" or a fixed token count (0: none)
         self.reasoning_effort: str | None = None         # effort for a request that names none (None: the template's)
         self.thinking_loop_tokens = 256                  # one token repeated this often in the thinking ends it (0: off)
+        self.force_call_on_reopen = False                # tools offered, no call or answer yet, and the model opens a second thinking block: close it and force a call
         self.anthropic_think_unasked = True               # "anthropic_thinking": "on_request" -> False
-        self.stop_ids = {t for s in self.dialect.stop_texts for t in tokenizer.encode(s, parse_special=True)}
+        self._stop_ids = None
 
     def loaded(self) -> bool:
         return not hasattr(self.engine, "alive") or self.engine.alive()
@@ -264,15 +311,43 @@ class Service:
             raise ValueError(f"reasoning_budget_tokens: expected a whole number (0 = none), not {value!r}")
         return value if value > 0 else None
 
-    def answer_budget(self, req, max_new: int, budget: int | None) -> int | None:
-        """Limit thinking to leave answer space; an explicit non-positive request budget opts out."""
+    def with_defaults(self, sampling):
+        """The request's sampling with the server's defaults in the fields it leaves out. A greedy request
+        (temperature 0) takes no default penalty: its own penalties stay, a preset's would still move its argmax."""
+        if not self.sampling_defaults:
+            return sampling
+        req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
+        defaults = self.sampling_defaults
+        temp = req_values.get("temperature")
+        if isinstance(temp, (int, float)) and not isinstance(temp, bool) and temp == 0:
+            defaults = {k: v for k, v in defaults.items() if k not in GREEDY_DROPS}
+        return {**defaults, **req_values}
+
+    def answer_reserve(self, max_new: int) -> int:
+        """The tokens of a thinking reply's cap `max_new` kept for its answer (0: none)."""
         if self.answer_room == "auto":
             if max_new < ANSWER_ROOM_MIN_CAP:
-                return budget
-            reserve = min(max(ANSWER_RESERVE_MIN, max_new // 4), max_new // 2)
-        elif self.answer_room > 0:
-            reserve = min(self.answer_room, max_new - 1)       # thinking keeps at least one token
-        else:
+                return 0
+            return min(max(ANSWER_RESERVE_MIN, max_new // 4), max_new // 2)
+        if self.answer_room > 0:
+            return min(self.answer_room, max_new - 1)          # thinking keeps at least one token
+        return 0
+
+    def wrap_up_cost(self) -> int:
+        """The tokens of the wrap-up the server writes when thinking reaches its budget."""
+        return len(self.tok.encode(self.dialect.reasoning_wrap_up + self.dialect.answer_lead, parse_special=True)) \
+            if self.dialect.reasoning_wrap_up else 0
+
+    def wrap_up_fits(self, max_new: int) -> bool:
+        """Whether a cap `max_new` holds the wrap-up past its answer's reserve; a smaller cap closes the thinking with
+        the bare close."""
+        return max_new - self.answer_reserve(max_new) - self.wrap_up_cost() >= 1
+
+    def answer_budget(self, req, max_new: int, budget: int | None) -> int | None:
+        """Limit thinking to leave answer space; an explicit non-positive request budget opts out. The wrap-up written
+        at the limit is the thinking's: it comes out of the thinking's share, so the answer keeps its whole reserve."""
+        reserve = self.answer_reserve(max_new)
+        if not reserve:
             return budget
         request_budget = self.reasoning_budget(req, use_default=False)
         # None also means an absent field: distinguish it from an explicit opt-out.
@@ -283,6 +358,8 @@ class Service:
         if explicit and request_budget is None:
             return budget
         room = max_new - reserve
+        if self.wrap_up_fits(max_new):
+            room -= self.wrap_up_cost()
         if budget is None or budget > room:
             print(f"[server] thinking budget {room} tokens, output cap {max_new} (answer-room {self.answer_room})",
                   flush=True)
@@ -1180,7 +1257,7 @@ class Service:
     def render_text(self, messages, tools, kwargs) -> tuple[str, list]:
         """The rendered prompt and the character spans in it where special-token text stays plain text: think tags
         and control-token text inside messages are text; only the template's own are special."""
-        marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals)
+        marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals, self.dialect.strict_literals)
         prompt = self.render_prompt(marked, marked_tools, kwargs)
         if not changed:
             return prompt, []
@@ -1529,19 +1606,19 @@ class Service:
         (serve/api/logprobs.py)."""
         if live is not None:
             live.thinking = bool(thinking)
-        if not thinking and self.dialect.thinks_in_blocks and self.grammar_engine:
-            # the grammar guard lets a reply of blocks think only when the request does: a request without a grammar
-            # gets the one that only forbids thinking
-            spec = (sampling or {}).get(GRAMMAR_KEY)
+        spec = (sampling or {}).get(GRAMMAR_KEY)
+        if not thinking and self.grammar_engine and (self.dialect.thinks_in_blocks or (
+                self.dialect.grammar_bans_thinking and isinstance(spec, dict))):
+            # the grammar guard lets a reply think only when the request does: it holds the reply from its first token
+            # and never opens a thinking block. A reply of blocks without a grammar gets the one that only forbids
+            # thinking
             sampling = {**(sampling or {}), GRAMMAR_KEY: dict(
                 spec if isinstance(spec, dict) else {"kind": "text", "calls": bool(tools)}, think=False)}
         budget = self.reasoning_budget(sampling) if thinking else None
         budget_asked = budget           # the request's own budget, before the answer room
         budget_req = sampling
         budget_ready = False
-        if self.sampling_defaults:     # the request's own fields win
-            req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
-            sampling = {**self.sampling_defaults, **req_values}
+        sampling = self.with_defaults(sampling)
         parser = self.dialect.parser(thinking, tools, stream_tools=stream_tools)
         detok, n, finish = Detokenizer(self.tok), 0, "length"
         lp_channels = LogprobChannels(thinking) if (sampling or {}).get(LOGPROBS_KEY) is not None else None
@@ -1575,6 +1652,14 @@ class Service:
         opening_text = (self.dialect.nothink_lead + force) if forced_now else ""
         if forced_now:                                  # the parser reads it as if the model had written it
             opening, force = parser.feed(opening_text), None
+        reopen_force = None                             # the opening that forces a call when thinking reopens (force_call_on_reopen)
+        left_thinking = False                           # a thinking block closed with no answer or call after it
+        was_thinking = False                            # the model has thought in this reply
+        if self.force_call_on_reopen and thinking and tools and force is None and self.dialect.thinks_in_blocks:
+            try:
+                reopen_force = forced_call("required", tools, self.dialect.forced_opening)[1]
+            except ValueError:
+                reopen_force = None
         tail = ""                                       # the last characters written (the newlines before a call)
         reused0 = None                                  # reused prefix of the request's first engine run
         prompt_ms0 = None                               # the first engine run's prompt read time
@@ -1723,6 +1808,7 @@ class Service:
                         seg, wrap, leaving = [], False, False   # this pass's tokens; budget reached; consumer left
                         over = False                    # the budget was reached in a pass it does not cap: stopping soon
                         looped = False                  # the wrap is for a repeated token, not the budget
+                        reopened = False                # the wrap is for a second thinking block: write a forced call
                         asked = False                   # the wrap is the client's answer now
                         drained = False                 # the pass ran to the engine's DONE
                         resumed = False                 # stopped for answer now, but not at a point to close: go on
@@ -1834,6 +1920,18 @@ class Service:
                                         and parser.state == "reasoning" and not parser.buf and not detok.pending()):
                                     wrap = looped = True
                                     break
+                                if reopen_force:
+                                    if any(ev.kind in ("tool_start", "tool_call")
+                                           or (ev.kind == "content" and (ev.text or "").strip()) for ev in evs):
+                                        reopen_force = None  # the model answered or called on its own: leave it
+                                    elif parser.state != "reasoning":
+                                        left_thinking = left_thinking or was_thinking   # a block that thought, then closed
+                                    else:
+                                        if left_thinking and not parser.buf and not detok.pending():
+                                            force, reopen_force = reopen_force, None
+                                            wrap = reopened = True   # a second thinking block with nothing said: close it, write the call
+                                            break
+                                        was_thinking = True
                                 if one_call and any(ev.kind == "tool_call" for ev in evs):
                                     finish = "stop"         # no second call after a forced one
                                     break
@@ -1843,7 +1941,7 @@ class Service:
                                     # drains to its own DONE/BDONE and wraps after it (below)
                                     if thought >= budget and not over and not parser.buf and not detok.pending() \
                                             and not (capped and n - n_pass0 >= cap):
-                                        if capped or soft is None or max_new - n < 2 * WRAP_SOFT_MAX:
+                                        if capped or soft is None or max_new - n - self.wrap_up_cost() < 2 * WRAP_SOFT_MAX:
                                             wrap = True
                                             break
                                         # the pass goes on past the budget: the engine stops at its own pace and the
@@ -1964,8 +2062,10 @@ class Service:
                                     return ids, len(ids), ids + self.tok.encode(force, parse_special=True)
                                 return [], 0, self.tok.encode(text + (force or self.dialect.answer_lead), parse_special=True)
                             close_ids, close_n, extra = closing(close)
-                            if close != self.dialect.reasoning_close and max_new - n - len(extra) < 1:
-                                close_ids, close_n, extra = closing(self.dialect.reasoning_close)   # the wrap-up must not cost the answer
+                            if close != self.dialect.reasoning_close and (
+                                    max_new - n - len(extra) < 1 or not self.wrap_up_fits(max_new)):
+                                # the wrap-up must not cost the answer its room: a small cap closes the thinking plainly
+                                close_ids, close_n, extra = closing(self.dialect.reasoning_close)
                             force = None
                             if max_new - n - len(extra) < 1:
                                 break                   # no room to answer: "length"
@@ -1973,6 +2073,8 @@ class Service:
                                 print(f"[server] answer now: closing the thinking after {thinking_n} tokens", flush=True)
                             elif looped:
                                 print(f"[server] thinking repeated one token {run_n} times, ending it", flush=True)
+                            elif reopened:
+                                print(f"[server] thinking reopened after {thinking_n} tokens with no answer or call, closing it and forcing a call", flush=True)
                             else:
                                 print(f"[server] thinking budget reached ({thought} tokens), wrapping up", flush=True)
                         elif resumed:
@@ -2166,8 +2268,7 @@ class Service:
         ("piece", str) per decoded piece, ("ping", None) as heartbeat, ("done", {...}) last (finish,
         completion_tokens, prompt_tokens, reused, timings).  `text` may be a PromptText (the engine tokenizes)
         or a list of ids.  The server's sampling defaults fill the fields the request leaves out, as on the chat path."""
-        if self.sampling_defaults:
-            sampling = {**self.sampling_defaults, **{k: v for k, v in (sampling or {}).items() if v is not None}}
+        sampling = self.with_defaults(sampling)
         par = bool(getattr(self.engine, "batch", 0))
         st = {} if par else self.status
         rate = collections.deque(maxlen=RATE_SAMPLES) if par else self.rate

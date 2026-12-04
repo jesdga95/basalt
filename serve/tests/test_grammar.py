@@ -365,7 +365,7 @@ ONE_CARD = {"devices": "0", "cards": [{"smi": 0}], "notes": [], "warning": "", "
 class EngineStart(unittest.TestCase):
     """What main() hands the engine when `grammar` comes from the config file or the command line."""
 
-    def engine_args(self, server_block, cli=(), flags=b"\0--grammar\0--kv\0"):
+    def engine_args(self, server_block, cli=(), flags=("--grammar", "--kv")):
         from unittest import mock
         from serve import server
         seen = {}
@@ -378,7 +378,7 @@ class EngineStart(unittest.TestCase):
             raise Stop
         with tempfile.TemporaryDirectory() as d:
             eng = Path(d) / "eng"
-            eng.write_bytes(flags)
+            eng.write_bytes(b"")
             conf = Path(d) / "c.json"
             conf.write_text(json.dumps({"models": [{"model": "m.basalt", **server_block}]}))
             (Path(d) / "m.basalt").write_bytes(b"")              # the launch check wants the file to exist
@@ -393,6 +393,7 @@ class EngineStart(unittest.TestCase):
                     mock.patch("serve.engine.modelfile.model_config", return_value=cfg), \
                     mock.patch.dict(sys.modules, {"tokenizer": types.SimpleNamespace(Tokenizer=lambda *a, **k: ByteTokenizer())}), \
                     mock.patch.object(server, "ProcessEngine", fake), \
+                    mock.patch.object(server, "engine_flags_of", return_value=set(flags)), \
                     mock.patch.object(server, "model_plan", return_value=ONE_CARD):
                 try:
                     server.main()
@@ -422,7 +423,7 @@ class EngineStart(unittest.TestCase):
         self.assertEqual(self.engine_args({}, ["--grammar"]), ["--serve", "--gpu", "0", "--grammar", "on"])
 
     def test_engine_without_the_flag(self):
-        self.assertEqual(self.engine_args({"grammar": True}, flags=b"\0--kv\0"), ["--serve", "--gpu", "0"])
+        self.assertEqual(self.engine_args({"grammar": True}, flags=("--kv",)), ["--serve", "--gpu", "0"])
 
 
 if __name__ == "__main__":

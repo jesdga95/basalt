@@ -1,7 +1,8 @@
 # Sampling and thinking
 
 A request's sampling fields win. A field it leaves out takes the server option of the same name, then the model file's `sampling`
-default, then the engine's. `/props` reports what is in effect. An out-of-range value is a 400 that names the field.
+default, then the engine's. A greedy request (`temperature` 0) takes no penalty from those defaults, only its own. `/props`
+reports what is in effect. An out-of-range value is a 400 that names the field.
 
 | Field | Type, values | What it does |
 | --- | --- | --- |
@@ -69,12 +70,14 @@ them, and decode speed stays within a few percent.
 
 ## Thinking
 
-- **Budget:** `answer-room` keeps output tokens for the close and the answer by limiting the thinking to the cap minus the reserve. A smaller
-  budget (the request's, else the entry's `reasoning-budget-tokens`) still wins. Reserved space does not guarantee a complete answer.
-  - `auto` (the default): the reserve is `min(max(512, cap // 4), cap // 2)`. An 8,192-token cap allows 6,144 thinking tokens and keeps
-    2,048; a 700-token cap allows 350 and keeps 350. A cap under 32 tokens is left as it is.
-  - A whole number `N`: a fixed reserve at any cap, larger or smaller than `auto`'s, so thinking is limited to `cap - N` (`1024` with a
-    4,096-token cap leaves 3,072). `0` reserves nothing. An `N` of the cap or more leaves thinking one token.
+- **Budget:** `answer-room` keeps output tokens for the answer by limiting the thinking to the cap minus the reserve and minus the
+  wrap-up sentence the server writes at the limit, so the answer keeps the whole reserve. A cap too small to hold the wrap-up past the
+  reserve closes the thinking with the bare close instead. A smaller budget (the request's, else the entry's
+  `reasoning-budget-tokens`) still wins. Reserved space does not guarantee a complete answer.
+  - `auto` (the default): the reserve is `min(max(512, cap // 4), cap // 2)`. An 8,192-token cap keeps 2,048 for the answer; a
+    700-token cap keeps 350. A cap under 32 tokens is left as it is.
+  - A whole number `N`: a fixed reserve at any cap, larger or smaller than `auto`'s, so thinking is limited to `cap - N` less the
+    wrap-up. `0` reserves nothing. An `N` of the cap or more leaves thinking one token.
   - In a config file the value is `"auto"` or a whole number, written `100` or `"100"`; on the command line, `--answer-room auto` or
     `--answer-room 100`. A negative number, `true`, `false` or any other text is refused at start.
   Examples: `"answer-room": "auto"`, `"answer-room": 2048` (think longer at large caps), `"answer-room": 0` (no reserve).

@@ -78,7 +78,7 @@ public:
     // <|content_model_end_sampling|> ends a reply, <|message_user|> opens the user's turn, runs of <|unused_200054|> hold a
     // picture's rows.
     model::TokenNames token_names() const override {
-        return {{"<|content_model_end_sampling|>"}, "<|message_user|>", "<|unused_200054|>", "", ""};
+        return {{"<|content_model_end_sampling|>"}, "<|message_user|>", "<|unused_200054|>", "", "", ""};
     }
 };
 

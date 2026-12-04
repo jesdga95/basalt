@@ -59,6 +59,14 @@ if(BUILD_TESTING)
     target_link_libraries(ernie55_pack_test PRIVATE model_file platform)
     basalt_cpu_test(NAME ernie55_pack_test COMMAND ernie55_pack_test)
 
+    add_executable(ernie55_context_policy_test
+        src/models/ernie55/context_policy_test.cpp
+    )
+    target_include_directories(ernie55_context_policy_test
+        PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include
+    )
+    basalt_cpu_test(NAME ernie55_context_policy_test COMMAND ernie55_context_policy_test)
+
     add_executable(ernie55_kernels_parity
         src/models/ernie55/kernels/kernels_parity.cpp
     )

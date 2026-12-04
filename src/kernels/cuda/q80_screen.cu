@@ -11,6 +11,7 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <algorithm>
 #include <cstdlib>
 
 namespace basalt::kernels {
@@ -163,6 +164,232 @@ __global__ void __launch_bounds__(512) q80_screen_final_kernel(const Q80B* __res
     }
 }
 
+// ---- the k likeliest rows of several columns
+
+constexpr int kTopCols = 8;        // columns one score launch takes
+constexpr int kTopPer = 8;         // candidates kept per tile of 32 rows and column
+constexpr int kTopCand = 128;      // rows rescored exactly per column
+constexpr float kTopWide = 12.0f;  // a row is a candidate when its approximate score is within this of the column's best
+
+// Tile `blockIdx.x` (32 rows) against columns 0..nc-1 of x: four warps split the row length (lane = row), one read of
+// the copy for every column; per column the tile's best kTopPer approximate scores (the lower row on a tie).
+template <int N_IN>
+__global__ void __launch_bounds__(128) q80_screen_score_cols_kernel(const uint4* __restrict__ wq,
+                                                                    const uint32_t* __restrict__ sc,
+                                                                    const px::X81* __restrict__ x, int nc, int n_rows,
+                                                                    int64_t n_tiles, float2* __restrict__ cand) {
+    constexpr int kNw4 = px::nw4(N_IN), NW = kNw4 / 4, NB = N_IN / 32;
+    static_assert(N_IN % 256 == 0 && NB <= 128, "rows of whole uint4 quarters");
+    __shared__ __align__(16) int xi[kTopCols][N_IN / 4];
+    __shared__ float xs[kTopCols][NB], xdd[kTopCols][NB];
+    __shared__ float red[4][kTopCols][32];
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, tile = (int) blockIdx.x;
+    const size_t base = ((size_t) tile * kNw4 + warp * NW) * 32 + lane;
+    uint4 w[NW];
+    uint32_t s[NW];
+#pragma unroll
+    for (int j = 0; j < NW; ++j) {   // constant data: read before the wait
+        w[j] = __ldcs(wq + base + (size_t) j * 32);
+        s[j] = __ldcs(sc + base + (size_t) j * 32);
+    }
+    pdl_wait();
+    for (int i = tid; i < nc * (N_IN / 4); i += 128) {
+        const int c = i / (N_IN / 4), e = i % (N_IN / 4);
+        xi[c][e] = reinterpret_cast<const int*>(x[c * NB + e / 8].qs)[e % 8];
+    }
+    for (int i = tid; i < nc * NB; i += 128) {
+        const int c = i / NB, b = i % NB;
+        const int* q = reinterpret_cast<const int*>(x[c * NB + b].qs);
+        int sum = 0;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) sum = DP4A(0x01010101, q[k], sum);
+        const float d8 = __low2float(x[c * NB + b].ds);
+        xdd[c][b] = d8;
+        xs[c][b] = d8 * (float) sum;
+    }
+    __syncthreads();
+    float acc[kTopCols];
+#pragma unroll
+    for (int c = 0; c < kTopCols; ++c) acc[c] = 0.0f;
+#pragma unroll
+    for (int j = 0; j < NW; ++j) {
+        const int w4 = warp * NW + j;
+        const uint32_t ww[4] = {w[j].x, w[j].y, w[j].z, w[j].w};
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int g = 2 * w4 + h;
+            const float sg = __half2float(__ushort_as_half((unsigned short) (h ? (s[j] >> 16) : (s[j] & 0xffff))));
+#pragma unroll
+            for (int c = 0; c < kTopCols; ++c) {
+                if (c >= nc) break;
+                int P = 0;
+#pragma unroll
+                for (int q = 0; q < 2; ++q) {
+                    const uint32_t v = ww[2 * h + q];
+                    const int4 x0 = *reinterpret_cast<const int4*>(&xi[c][g * 8 + q * 4]);
+                    P = DP4A((int) (v & 0x03030303u), x0.x, P);
+                    P = DP4A((int) ((v >> 2) & 0x03030303u), x0.y, P);
+                    P = DP4A((int) ((v >> 4) & 0x03030303u), x0.z, P);
+                    P = DP4A((int) ((v >> 6) & 0x03030303u), x0.w, P);
+                }
+                acc[c] += sg * (xdd[c][g] * (float) P - 1.5f * xs[c][g]);
+            }
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < kTopCols; ++c) red[warp][c][lane] = acc[c];
+    __syncthreads();
+    const int row = tile * 32 + lane;
+    for (int c = warp; c < nc; c += 4) {
+        float v = red[0][c][lane] + red[1][c][lane] + red[2][c][lane] + red[3][c][lane];
+        if (row >= n_rows) v = __int_as_float(0xff800000);
+        float2* out = cand + ((size_t) c * n_tiles + tile) * kTopPer;
+        for (int k = 0; k < kTopPer; ++k) {
+            float bv = v;
+            int bi = lane;
+#pragma unroll
+            for (int o = 16; o; o >>= 1) {
+                const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+                const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+                if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+            }
+            if (lane == 0) out[k] = make_float2(bv, __int_as_float(tile * 32 + bi));
+            if (lane == bi) v = __int_as_float(0xff800000);
+        }
+    }
+}
+
+struct TopShared {
+    float wmax[16];
+    int list[kTopCand];
+    float ex[kTopCand];
+    int cnt;
+    int hist[256];
+    unsigned long long want;
+    int need;
+};
+
+// Column blockIdx.x: the candidates within kTopWide of its best approximate score (the kTopCand best of them when more
+// qualify, by px::cand_key), each scored exactly with native_mmvq's one-column arithmetic, then the k best exact rows
+// (the lower row on a tie) at out + c * stride in row_logprobs' layout, their raw logits as the scores.
+template <int N_IN>
+__global__ void __launch_bounds__(512) q80_screen_topk_kernel(const Q80B* __restrict__ head, const Q81B* __restrict__ x,
+                                                              int64_t n_tiles, const float2* __restrict__ cand_all,
+                                                              int k, float* __restrict__ out_all, int stride) {
+    constexpr int NB = N_IN / 32;
+    __shared__ __align__(16) int4 xe[NB * 4];
+    __shared__ TopShared f;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, col = (int) blockIdx.x;
+    const float2* cand = cand_all + (size_t) col * n_tiles * kTopPer;
+    float* out = out_all + (size_t) col * stride;
+    const Q81B* xc = x + (size_t) col * NB;
+    const float ninf = __int_as_float(0xff800000);
+    pdl_wait();
+    if (tid == 0) f.cnt = 0;
+    for (int i = tid; i < NB * 4; i += blockDim.x) {
+        const Q81B* blk = xc + i / 4;
+        const int* q8 = reinterpret_cast<const int*>(blk->qs) + 2 * (i % 4);
+        const unsigned dsb = __ldg(reinterpret_cast<const unsigned*>(&blk->ds));
+        xe[i] = make_int4(__ldg(q8), __ldg(q8 + 1), __float_as_int(__low2float(*reinterpret_cast<const half2*>(&dsb))), 0);
+    }
+    const int nc = (int) (n_tiles * kTopPer);
+    float m = ninf;
+    for (int i = tid; i < nc; i += 512) m = fmaxf(m, __ldcg(&cand[i].x));
+#pragma unroll
+    for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    if (lane == 0) f.wmax[warp] = m;
+    __syncthreads();
+    m = f.wmax[0];
+    for (int i = 1; i < 16; ++i) m = fmaxf(m, f.wmax[i]);
+    const float lo = m - kTopWide;
+    int total = 0;
+    if (m > ninf) {
+        for (int i = tid; i < nc; i += 512) {
+            const float2 c = __ldcg(&cand[i]);
+            if (c.x > ninf && c.x >= lo) {
+                const int p = atomicAdd(&f.cnt, 1);
+                if (p < kTopCand) f.list[p] = __float_as_int(c.y);
+            }
+        }
+        __syncthreads();
+        total = f.cnt;
+    }
+    if (total > kTopCand) {   // the kTopCand best keys: a radix select over the key's bytes, most significant first
+        if (tid == 0) { f.want = 0ull; f.need = kTopCand; }
+        unsigned long long mask = 0ull;
+        for (int shift = 56; shift >= 0; shift -= 8) {
+            if (tid < 256) f.hist[tid] = 0;
+            __syncthreads();
+            const unsigned long long want = f.want;
+            for (int i = tid; i < nc; i += 512) {
+                const float2 c = __ldcg(&cand[i]);
+                if (!(c.x > ninf && c.x >= lo)) continue;
+                const unsigned long long key = px::cand_key(c);
+                if ((key & mask) == want) atomicAdd(&f.hist[(int) ((key >> shift) & 255u)], 1);
+            }
+            __syncthreads();
+            if (warp == 0) {
+                int b[8], sum = 0;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) { b[j] = f.hist[255 - 8 * lane - j]; sum += b[j]; }
+                int incl = sum;
+#pragma unroll
+                for (int o = 1; o < 32; o <<= 1) {
+                    const int v = __shfl_up_sync(0xffffffffu, incl, o);
+                    if (lane >= o) incl += v;
+                }
+                const int need = f.need, excl = incl - sum;
+                if (excl < need && incl >= need) {
+                    int a = excl, j = 0;
+                    while (a + b[j] < need) a += b[j++];
+                    f.want = want | ((unsigned long long) (255 - 8 * lane - j) << shift);
+                    f.need = need - a;
+                }
+            }
+            mask |= 255ull << shift;
+            __syncthreads();
+        }
+        const unsigned long long kth = f.want;
+        if (tid == 0) f.cnt = 0;
+        __syncthreads();
+        for (int i = tid; i < nc; i += 512) {
+            const float2 c = __ldcg(&cand[i]);
+            if (c.x > ninf && c.x >= lo && px::cand_key(c) >= kth) {
+                const int p = atomicAdd(&f.cnt, 1);
+                if (p < kTopCand) f.list[p] = __float_as_int(c.y);
+            }
+        }
+        __syncthreads();
+    }
+    const int n = total < kTopCand ? total : kTopCand;
+    if (n > 0) {
+        Q80Row<NB> cur, nxt;
+        if (warp < n) q80_row_load<NB>(head + (size_t) f.list[warp] * NB, lane, cur);
+        for (int c = warp; c < n; c += 16) {
+            if (c + 16 < n) q80_row_load<NB>(head + (size_t) f.list[c + 16] * NB, lane, nxt);
+            const float y = q80_row_dot<NB>(cur, xe, lane);
+            if (lane == 0) f.ex[c] = y;
+            cur = nxt;
+        }
+    }
+    __syncthreads();
+    if (tid < 2) out[tid] = 0.0f;
+    if (tid < n) {
+        const float v = f.ex[tid];
+        const int r = f.list[tid];
+        int rank = 0;
+        for (int j = 0; j < n; ++j) rank += f.ex[j] > v || (f.ex[j] == v && f.list[j] < r);
+        if (rank < k) {
+            reinterpret_cast<int*>(out)[2 + 2 * rank] = r;
+            out[3 + 2 * rank] = v;
+        }
+    }
+    for (int j = n + tid; j < k; j += 512) {
+        reinterpret_cast<int*>(out)[2 + 2 * j] = -1;
+        out[3 + 2 * j] = ninf;
+    }
+}
+
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
@@ -180,7 +407,7 @@ void check_width(int n_in, const char* what) {
 
 }  // namespace
 
-bool q80_screen_supported(int n_in) noexcept { return n_in == 3072; }
+bool q80_screen_supported(int n_in) noexcept { return n_in == 3072 || n_in == 2048; }
 
 size_t q80_screen_bytes(int n_in, int64_t n_rows) { return px::bytes(n_rows, n_in); }
 
@@ -191,24 +418,77 @@ void q80_screen_pack(const void* head_q8_0, int n_in, int64_t n_rows, void* scre
     const cudaStream_t s = (cudaStream_t) stream;
     cudaMemsetAsync(screen, 0, px::bytes(n_rows, n_in), s);   // the last tile's rows past n_rows score as zeros
     const int64_t total = n_rows * (n_in / 32);
-    q80_screen_pack_kernel<3072><<<(unsigned) ((total + 127) / 128), 128, 0, s>>>(
-        (const Q80B*) head_q8_0, n_rows, (uint4*) screen, px::scales(screen, n_rows, n_in));
+    const unsigned blocks = (unsigned) ((total + 127) / 128);
+    if (n_in == 2048)
+        q80_screen_pack_kernel<2048><<<blocks, 128, 0, s>>>((const Q80B*) head_q8_0, n_rows, (uint4*) screen,
+                                                            px::scales(screen, n_rows, n_in));
+    else
+        q80_screen_pack_kernel<3072><<<blocks, 128, 0, s>>>((const Q80B*) head_q8_0, n_rows, (uint4*) screen,
+                                                            px::scales(screen, n_rows, n_in));
     check("q80_screen_pack");
 }
+
+namespace {
+template <int N_IN>
+void launch_top1(const void* screen, const void* head_q8_0, const void* x_q8_1, int64_t n_rows, void* scratch,
+                 int32_t* out_id, cudaStream_t s, float* out_logit) {
+    const int tiles = (int) px::tiles(n_rows);
+    float2* cand = (float2*) scratch;
+    float2* part = cand + (size_t) tiles * px::kPer;
+    launch_pdl(q80_screen_score_kernel<N_IN>, dim3((unsigned) tiles), dim3(128), 0, s, (const uint4*) screen,
+               (const uint32_t*) px::scales(const_cast<void*>(screen), n_rows, N_IN), (const px::X81*) x_q8_1,
+               (int) n_rows, cand, part);
+    launch_pdl(q80_screen_final_kernel<N_IN>, dim3(1), dim3(512), 0, s, (const Q80B*) head_q8_0, (const Q81B*) x_q8_1,
+               tiles, (const float2*) cand, out_id, out_logit);
+}
+
+}  // namespace
 
 void q80_screen_top1(const void* screen, const void* head_q8_0, const void* x_q8_1, int n_in, int64_t n_rows,
                      void* scratch, int32_t* out_id, void* stream, float* out_logit) {
     check_width(n_in, "q80_screen_top1");
     const cudaStream_t s = (cudaStream_t) stream;
-    const int tiles = (int) px::tiles(n_rows);
-    float2* cand = (float2*) scratch;
-    float2* part = cand + (size_t) tiles * px::kPer;
-    launch_pdl(q80_screen_score_kernel<3072>, dim3((unsigned) tiles), dim3(128), 0, s, (const uint4*) screen,
-               (const uint32_t*) px::scales(const_cast<void*>(screen), n_rows, n_in), (const px::X81*) x_q8_1,
-               (int) n_rows, cand, part);
-    launch_pdl(q80_screen_final_kernel<3072>, dim3(1), dim3(512), 0, s, (const Q80B*) head_q8_0, (const Q81B*) x_q8_1,
-               tiles, (const float2*) cand, out_id, out_logit);
+    if (n_in == 2048) launch_top1<2048>(screen, head_q8_0, x_q8_1, n_rows, scratch, out_id, s, out_logit);
+    else launch_top1<3072>(screen, head_q8_0, x_q8_1, n_rows, scratch, out_id, s, out_logit);
     check("q80_screen_top1");
+}
+
+size_t q80_screen_topk_scratch_bytes(int64_t n_rows, int ncols) {
+    return (size_t) px::tiles(n_rows) * kTopPer * (size_t) ncols * sizeof(float2);
+}
+
+void q80_screen_topk(const void* screen, const void* head_q8_0, const void* x_q8_1, int n_in, int64_t n_rows, int ncols,
+                     int k, void* scratch, float* out, int stride, void* stream) {
+    check_width(n_in, "q80_screen_topk");
+    if (ncols <= 0) return;
+    if (k < 1 || k > kTopCand || stride < 2 + 2 * k) {
+        basalt::log::error("basalt", "q80_screen_topk: %d candidates in rows of %d floats", k, stride);
+        std::exit(1);
+    }
+    const cudaStream_t s = (cudaStream_t) stream;
+    const int64_t tiles = px::tiles(n_rows);
+    const uint4* wq = (const uint4*) screen;
+    const uint32_t* sc = (const uint32_t*) px::scales(const_cast<void*>(screen), n_rows, n_in);
+    float2* cand = (float2*) scratch;
+    const size_t xb = (size_t) (n_in / 32) * sizeof(Q81B);
+    for (int c0 = 0; c0 < ncols; c0 += kTopCols) {
+        const int nc = std::min(kTopCols, ncols - c0);
+        const px::X81* xc = (const px::X81*) ((const char*) x_q8_1 + (size_t) c0 * xb);
+        float2* cc = cand + (size_t) c0 * tiles * kTopPer;
+        if (n_in == 2048)
+            launch_pdl(q80_screen_score_cols_kernel<2048>, dim3((unsigned) tiles), dim3(128), 0, s, wq, sc, xc, nc,
+                       (int) n_rows, tiles, cc);
+        else
+            launch_pdl(q80_screen_score_cols_kernel<3072>, dim3((unsigned) tiles), dim3(128), 0, s, wq, sc, xc, nc,
+                       (int) n_rows, tiles, cc);
+    }
+    if (n_in == 2048)
+        launch_pdl(q80_screen_topk_kernel<2048>, dim3((unsigned) ncols), dim3(512), 0, s, (const Q80B*) head_q8_0,
+                   (const Q81B*) x_q8_1, tiles, (const float2*) cand, k, out, stride);
+    else
+        launch_pdl(q80_screen_topk_kernel<3072>, dim3((unsigned) ncols), dim3(512), 0, s, (const Q80B*) head_q8_0,
+                   (const Q81B*) x_q8_1, tiles, (const float2*) cand, k, out, stride);
+    check("q80_screen_topk");
 }
 
 }  // namespace basalt::kernels
