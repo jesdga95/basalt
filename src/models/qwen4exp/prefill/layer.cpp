@@ -2,6 +2,7 @@
 #include "run.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
+#include "basalt/core/on_device.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/kernels/cvec.hpp"
@@ -146,9 +147,12 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
                     owner.df_relay_rows_ = nt;
                 }
                 ce = cudaMemcpy2DAsync(owner.df_relay_, row, src, row, row, (size_t) nt, cudaMemcpyDeviceToHost, m.cs);
-                if (ce == cudaSuccess)
-                    ce = cudaMemcpy2DAsync(dst, (size_t) owner.df_ld_ * sizeof(float), owner.df_relay_, row, row,
-                                           (size_t) nt, cudaMemcpyHostToDevice, m.cs);
+                if (ce == cudaSuccess) ce = cudaStreamSynchronize(m.cs);
+                if (ce == cudaSuccess) {   // the taps live on the drafter's card; this stream cannot write them
+                    const basalt::core::OnDevice tap(dst_dev);
+                    ce = cudaMemcpy2D(dst, (size_t) owner.df_ld_ * sizeof(float), owner.df_relay_, row, row, (size_t) nt,
+                                      cudaMemcpyHostToDevice);
+                }
             } else {
                 ce = cudaMemcpy2DAsync(dst, (size_t) owner.df_ld_ * sizeof(float), src, row, row, (size_t) nt,
                                        cudaMemcpyDeviceToDevice, m.cs);
