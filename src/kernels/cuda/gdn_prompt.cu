@@ -95,18 +95,6 @@ __device__ __forceinline__ void cp16(void* dst, const void* src, int bytes) {
 // FP32 or BF16 activations (a dense prompt chunk passes BF16 rows, a caller on the FP32 path FP32)
 __device__ __forceinline__ float ld1(const float* p) { return *p; }
 __device__ __forceinline__ float ld1(const __nv_bfloat16* p) { return __bfloat162float(*p); }
-__device__ __forceinline__ float4 ld4(const float* p) { return *reinterpret_cast<const float4*>(p); }
-__device__ __forceinline__ float4 ld4(const __nv_bfloat16* p) {
-    const uint2 u = *reinterpret_cast<const uint2*>(p);
-    const float2 a = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
-    const float2 b = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
-    return make_float4(a.x, a.y, b.x, b.y);
-}
-__device__ __forceinline__ float sum16(float v) {
-#pragma unroll
-    for (int o = 8; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o, 16);
-    return v;
-}
 
 // The 4-tap causal conv + SiLU of one channel at token t from its inputs t-3 .. t (the history before the call's first
 // token), rounded as the activations are stored: the conv runs inside the kernels that read its output.
@@ -117,29 +105,6 @@ __device__ __forceinline__ float conv_silu(float v0, float v1, float v2, float x
     const float s = __fmaf_rn(x, w[3], __fmaf_rn(v2, w[2], __fmaf_rn(v1, w[1], __fmul_rn(v0, w[0]))));
     return round_as(s / (1.0f + __expf(-s)), (const In*) nullptr);
 }
-// eight channels c .. c + 7 at token t
-template <class In>
-__device__ __forceinline__ void conv8(const float* __restrict__ hist, const In* __restrict__ qkv,
-                                      const float* __restrict__ w, int64_t t, int c, int C, float (&o)[8]) {
-    float x[4][8];
-#pragma unroll
-    for (int r = 0; r < 4; ++r) {
-        const int64_t tt = t - 3 + r;
-        if (tt >= 0) {
-            const float4 a = ld4(qkv + tt * C + c), b = ld4(qkv + tt * C + c + 4);
-            x[r][0] = a.x; x[r][1] = a.y; x[r][2] = a.z; x[r][3] = a.w;
-            x[r][4] = b.x; x[r][5] = b.y; x[r][6] = b.z; x[r][7] = b.w;
-        } else {
-#pragma unroll
-            for (int i = 0; i < 8; ++i) x[r][i] = hist[(c + i) * 3 + (int) (tt + 3)];
-        }
-    }
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        const float wi[4] = {w[(c + i) * 4], w[(c + i) * 4 + 1], w[(c + i) * 4 + 2], w[(c + i) * 4 + 3]};
-        o[i] = conv_silu<In>(x[0][i], x[1][i], x[2][i], x[3][i], wi);
-    }
-}
 
 template <int G> struct PrepareShared {
     QkChunk qk;
@@ -149,10 +114,11 @@ template <int G> struct PrepareShared {
     float beta[G][CK];
     float lower[G][CK * CK];
     float inv[G][CK * CK];   // (I + L)^-1, square layout
+    float sumsq[NTH / 32][CK];   // the q (warps 0 .. 3) and k (4 .. 7) rows' squares, per warp
 };
 
-// Block (chunk, key head): row = token in the chunk, 16 threads per row with 8 coordinates each.  The q/k conv, norm
-// and Gram products once per key head, then the control of each of its value heads (qh, qh + 16, ...).
+// Block (chunk, key head): a thread per q/k channel of the head for the conv and norm.  The q/k conv, norm and Gram
+// products once per key head, then the control of each of its value heads (qh, qh + 16, ...).
 template <class In, int HV>
 __global__ void __launch_bounds__(NTH, 2) gdn_prepare_kernel(const float* __restrict__ hist, const In* __restrict__ qkv,
                                                              const float* __restrict__ conv_w,
@@ -164,20 +130,35 @@ __global__ void __launch_bounds__(NTH, 2) gdn_prepare_kernel(const float* __rest
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int qh = blockIdx.x % HK, chunk = blockIdx.x / HK;
     const int start = chunk * CK, length = min(CK, T - start);
-    const int row = tid / 16, col = (tid & 15) * 8;
-    float q[8] = {}, k[8] = {};
-    if (row < length) {
-        conv8<In>(hist, qkv, conv_w, start + row, qh * S + col, C, q);
-        conv8<In>(hist, qkv, conv_w, start + row, HK * S + qh * S + col, C, k);
+    // the conv: thread = channel (q for warps 0 .. 3, k for 4 .. 7), sliding down the chunk's rows
+    const int col = tid & (S - 1), ch = (tid < S ? 0 : HK * S) + qh * S + col;
+    const float4 wv = *reinterpret_cast<const float4*>(conv_w + ch * 4);
+    const float w[4] = {wv.x, wv.y, wv.z, wv.w};
+    const auto input = [&](int t) { return t >= 0 ? ld1(qkv + (int64_t) t * C + ch) : hist[ch * 3 + t + 3]; };
+    float x0 = input(start - 3), x1 = input(start - 2), x2 = input(start - 1), v[CK];
+#pragma unroll
+    for (int r = 0; r < CK; ++r) {
+        const float x = r < length ? ld1(qkv + (int64_t) (start + r) * C + ch) : 0.0f;
+        v[r] = r < length ? conv_silu<In>(x0, x1, x2, x, w) : 0.0f;
+        x0 = x1; x1 = x2; x2 = x;
     }
-    float qs = 0.0f, ks = 0.0f;
+    // each row's L2 norm over the head's 128 channels: warp sums, then the four warps of q (k)
 #pragma unroll
-    for (int i = 0; i < 8; ++i) { qs = fmaf(q[i], q[i], qs); ks = fmaf(k[i], k[i], ks); }
-    const float qi = rsqrtf(sum16(qs) + eps), ki = rsqrtf(sum16(ks) + eps);
+    for (int r = 0; r < CK; ++r) {
+        float sq = v[r] * v[r];
 #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        sm.qk.q[vector_index(row, col + i)] = __float2bfloat16_rn(q[i] * qi);
-        sm.qk.k[vector_index(row, col + i)] = __float2bfloat16_rn(k[i] * ki);
+        for (int o = 16; o > 0; o >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, o);
+        if (lane == 0) sm.sumsq[warp][r] = sq;
+    }
+    __syncthreads();
+    {
+        const int w0 = tid < S ? 0 : 4;
+        __nv_bfloat16* dst = tid < S ? sm.qk.q : sm.qk.k;
+#pragma unroll
+        for (int r = 0; r < CK; ++r) {
+            const float inv = rsqrtf(sm.sumsq[w0][r] + sm.sumsq[w0 + 1][r] + sm.sumsq[w0 + 2][r] + sm.sumsq[w0 + 3][r] + eps);
+            dst[vector_index(r, col)] = __float2bfloat16_rn(v[r] * inv);
+        }
     }
     if (tid < 32)
 #pragma unroll
