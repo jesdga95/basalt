@@ -182,8 +182,8 @@ switch came back as 0.45-0.81 GiB/s of major faults for a few seconds (peak 212k
 and the audio daemons faulting beside it. Parked K/V is now page-locked for as long as it stays parked, up to the tier's own size less
 whatever the RAM budget will not spare, and the lock goes back the moment that conversation is restored, evicted or cleared, so the
 locked total follows the parked set. A range the OS refuses (`RLIMIT_MEMLOCK`, or RAM already committed elsewhere) simply stays
-pageable: the conversation parks identically, only slower to bring back, and the `conversation cache:` park line prints `locked_bytes=`
-for what is held now. The cost is explicit: reclaim goes to the model's page cache instead, so a cold prefill waits on the disk a little
+pageable: the conversation parks identically, only slower to bring back, and the park line names the tier's page-locked
+total beside the bytes it parked. The cost is explicit: reclaim goes to the model's page cache instead, so a cold prefill waits on the disk a little
 more; what stops hurting is the switch.
 
 ## Conversations on disk: `--conversation-cache-disk-mib`
