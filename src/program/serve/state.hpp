@@ -470,6 +470,9 @@ public:
     bool solo_busy{};                    ///< a request reads or decodes in the solo session
     double solo_idle_busy{};             ///< the busy clock when the solo conversation last became idle
     double solo_park_noted = -1;         ///< as BSlot::park_noted
+    /// RAM stayed below the guard's floor through a whole admission wait: low is where it sits, not another program's
+    /// peak, so the next requests start without waiting until the guard reads it back above the floor
+    bool ram_low_steady{};
     int park_keep = -1;                  ///< the slot whose conversation the request being admitted continues
     // the busy clock: seconds some request or batch slot ran (dispatch counts them)
     double busy_s{};
