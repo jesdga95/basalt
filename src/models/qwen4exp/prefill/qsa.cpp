@@ -42,8 +42,8 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     if (!native_proj(m.gemm, wq, m.mixed_h, m.Qf, T, v.name("attn_q.weight"), err)) return false;
     if (!bf16_proj(m.gemm, wik, m.mixed_bf, m.idx_raw, T, v.name("indexer.k_proj.weight"), err)) return false;
     if (!bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, T, v.name("indexer.q_proj.weight"), err)) return false;
-    rms_rows(m.Kc, (const float*) wkn->data, T * 2, 256, 256, EPS, m.cs);
-    rope(m.Kc, T, 2, 256, 512, p0, basalt::kernels::rope_scaling(), m.cs);
+    norm_rope(m.Kc, 512, 256, m.Kc, 512, 256, (const float*) wkn->data, T, 2, 256, EPS, p0, basalt::kernels::rope_scaling(),
+              m.cs);
     // KV streaming: this layer's cells [0, p0) come in from the host copy to the staging pool, and the
     // chunk's cells go to the host copy, the staging pool, and the VRAM slots of resident blocks
     const bool staged = st.kv_mode == 1;
@@ -75,12 +75,12 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                       st.kv_int8 ? nullptr : st.v_pool, st.k_q, st.v_q, st.k_scale, st.v_scale, m.cs,
                       host_w, staged ? &m.stage : nullptr);
     }
-    split_q(m.Qf, m.q, T, m.cs);
-    rms_rows(m.q, (const float*) wqn->data, T * NH, 256, 256, EPS, m.cs);
-    rope(m.q, T, NH, 256, ZV, p0, basalt::kernels::rope_scaling(), m.cs);
+    // q from q_full's q halves, normed and rotated
+    norm_rope(m.Qf, NH * 512, 512, m.q, ZV, 256, (const float*) wqn->data, T, NH, 256, EPS, p0,
+              basalt::kernels::rope_scaling(), m.cs);
     if (st.kv_rot) basalt::kernels::fwht256_inplace_cuda(m.q, T * NH, m.cs);
-    rms_rows(m.q_idx, (const float*) wiqn->data, T * 4, IDXD, IDXD, EPS, m.cs);
-    rope(m.q_idx, T, 4, IDXD, IDXQ, p0, basalt::kernels::rope_scaling(), m.cs);
+    norm_rope(m.q_idx, IDXQ, IDXD, m.q_idx, IDXQ, IDXD, (const float*) wiqn->data, T, 4, IDXD, EPS, p0,
+              basalt::kernels::rope_scaling(), m.cs);
     // the indexer appends, token by token; then scores + selection for many queries at once:
     // a query reads completed blocks (final once completed) and `dead` for its own tail block
     const basalt::kernels::QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
