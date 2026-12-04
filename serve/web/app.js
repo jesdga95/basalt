@@ -642,7 +642,7 @@ function drawHw(hw, st, hist, eng) {
 }
 
 /* ---- several models: the picker names the model and choosing an unloaded one loads it; Unload beside the name ---- */
-const WORD = { loaded: "Loaded", unloaded: "Load", loading: "Loading", failed: "Failed" };
+const WORD = { loaded: "Loaded", unloaded: "Load", loading: "Loading", failed: "Failed", starting: "Checking" };
 const rowWord = m => m.asleep && m.status.value === "loaded" ? "Asleep" : WORD[m.status.value] || m.status.value;
 function setPicker(open) {
   const root = $("#models");
@@ -712,7 +712,7 @@ function drawModels(models, shown) {
   root.hidden = !many; $("#model").hidden = many;
   if (!many) return;
   if (!root.firstElementChild) buildPicker(root);
-  const busy = models.some(m => m.status.value === "loading") || !!pending;
+  const busy = models.some(m => m.status.value === "loading" || m.status.value === "starting") || !!pending;
   const name = (models.find(m => m.status.value === "loading") || {}).id || shown || "";
   text(root.firstElementChild.firstElementChild, name);
   const pop = root.querySelector(".pop"), sig = models.map(m => `${m.id}|${rowWord(m)}`).join() + "|" + name + "|" + busy;
@@ -721,11 +721,11 @@ function drawModels(models, shown) {
   const focused = pop.contains(document.activeElement) ? document.activeElement.dataset.v : null;
   pop.replaceChildren(...models.map(m => {
     const b = document.createElement("button"); b.type = "button"; b.setAttribute("role", "menuitemradio");
-    const v = m.status.value, go = v === "unloaded" || v === "failed" || (v === "loaded" && !!m.asleep);
+    const v = m.status.value, go = v === "unloaded" || (v === "failed" && !m.status.error) || (v === "loaded" && !!m.asleep);
     b.className = go ? "opt go" : "opt"; b.dataset.v = m.id; b.disabled = busy;
     b.setAttribute("aria-checked", String(m.id === name));
     const n = document.createElement("b"), w = document.createElement("span");
-    n.textContent = m.id; w.textContent = rowWord(m);
+    n.textContent = m.id; w.textContent = rowWord(m); if (m.status.error) b.title = m.status.error;
     b.append(n, w);
     return b;
   }));
@@ -812,12 +812,15 @@ function draw() {
   const name = (live.state || "idle")[0].toUpperCase() + (live.state || "idle").slice(1);
   const ld = live.state === "loading" ? live.load || {} : null, weights = ld && ld.kind !== "wake";
   const models = M.models || [];
+  // the start-up checks run while the page is up: how far they are, and the models they refused
+  const up = M.startup && M.startup.state === "starting" ? M.startup : null, refused = (M.startup && M.startup.failed) || [];
   const none = models.length > 0 && !models.some(m => (m.status.value === "loaded" && m.parked_mib == null) || m.status.value === "loading");
   const [sw, swTip] = stateWord(live, name);
-  $("#state").title = swTip;
+  $("#state").title = refused.length ? refused.map(f => `${f.model}: ${f.error}`).join("\n") : swTip;
   if (failed && Date.now() > failed.until) failed = null;
   if (failed) { setState("error", failed.text); $("#state").title = failed.text; }
   else if (pending && pending.path === "v1/load") setState("loading", ACT["v1/load"][0]);
+  else if (up) setState("loading", `Checking models · ${up.checked} of ${up.total}`);
   else setState(live.state || "idle", weights ? "Loading" : ld ? "Waking up" : live.queued > 0 ? `${name} · ${live.queued} queued` : none ? models.some(m => m.status.value === "failed") ? "Load failed" : "No model" : sw);
   const pct = weights && num(ld.percent) ? ld.percent : null;
   text($("#pct"), pct === null ? "" : `${pct}%`); $("#pct").hidden = pct === null;

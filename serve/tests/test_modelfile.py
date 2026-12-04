@@ -2,6 +2,8 @@
 import io
 import json
 import sys
+import threading
+import time
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -202,12 +204,30 @@ class Vision(Tmp):
 
 class Cli(Tmp):
     def run_main(self, *argv):
+        """main() through the registration, with a stand-in listener: the SystemExit of a start that stopped at once,
+        else an object whose `code` is the exit code once every model has been checked."""
+        import types
         from serve import server
-        with mock.patch.object(sys, "argv", ["server", *argv]), mock.patch.object(server, "Server") as srv:
-            srv.side_effect = RuntimeError("stop")
-            with self.assertRaises((SystemExit, RuntimeError)) as cm:
-                server.main()
-        return cm.exception
+        made = []
+
+        class Spy(server.Registry):
+            def __init__(self, *a):
+                super().__init__(*a)
+                made.append(self)
+        real_sleep = time.sleep
+
+        def sleep(seconds):
+            if threading.current_thread() is not threading.main_thread():
+                return real_sleep(seconds)               # the helper threads' own waits
+            if made[0].done:
+                raise KeyboardInterrupt
+            real_sleep(0.01)
+        with mock.patch.object(sys, "argv", ["server", *argv]), mock.patch.object(server, "serve", return_value=mock.MagicMock()), \
+                mock.patch.object(server, "Registry", Spy), mock.patch.object(server.time, "sleep", sleep):
+            try:
+                return types.SimpleNamespace(code=server.main())
+            except SystemExit as e:
+                return e
 
     def test_model_needs_an_engine_binary_and_a_valid_gpu(self):
         path = self.build()
@@ -251,8 +271,8 @@ class Cli(Tmp):
             return None if index == 8 else "GeForce RTX 3070"
         with mock.patch("serve.server.model_plan", side_effect=plan), \
                 mock.patch("serve.server.gpu_card_name", side_effect=name):
-            e = self.run_main(*base, "--vision", "9")   # a non-Blackwell card gets through to the Server
-        self.assertIsInstance(e, RuntimeError)
+            e = self.run_main(*base, "--vision", "9", "--lazy")   # a non-Blackwell card gets through the checks
+        self.assertEqual(getattr(e, "code", None), 0)
         with mock.patch("serve.server.model_plan", side_effect=plan), \
                 mock.patch("serve.server.gpu_card_name", side_effect=name), \
                 mock.patch("sys.stderr", io.StringIO()) as err:
