@@ -26,7 +26,10 @@ using namespace basalt::kernels;
 #define mkb_now mid_mkb_now
 #define mkb_try mid_mkb_try
 #include "attn_chain_bound.cuh"
-#define mkc mkmid
+#ifndef MID_NS
+#define MID_NS mkmid
+#endif
+#define mkc MID_NS
 #include "attn_chain_kernel.cuh"
 #include "basalt/log.hpp"
 
@@ -34,7 +37,7 @@ namespace basalt::kernels {
 bool tmap_2d(CUtensorMap* m, const void* base, CUtensorMapDataType ty, uint64_t cols, uint64_t rows, uint64_t stride, uint32_t box_c, uint32_t box_r);
 }
 
-namespace mkc {   // mkmid
+namespace mkc {
 
 // the kernel's argument record
 struct MP {
@@ -122,8 +125,8 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
     unsigned* c = p.cnt + (size_t) p.par * NCTR;
     // the full-size grid keeps its tuned split; a smaller one (fewer SMs) deals the tiles round-robin, puts the rec heads on
     // the last min(heads, G) CTAs (a CTA takes several heads when there are fewer) and gives a CTA several out tiles
-    const bool full = G == R_CTA0 + R_HV;
-    const PSplit ps = full ? p_split(b, G, -3) : p_split(b, G, -1);
+    const bool full = MID_TUNED && G == R_CTA0 + R_HV;
+    const PSplit ps = full ? p_split(b, G, -3) : p_split(b, G, G == R_CTA0 + R_HV ? MID_SPLIT : -1);
     const int mine = ps.n;
     const int rec_n = G < R_HV ? G : R_HV, rec0 = G - rec_n;
     const bool rec_role = b >= rec0;
@@ -431,6 +434,7 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
     #pragma unroll
                 for (int cc = 0; cc < 2; ++cc) {
                     const int cch = (lw >> 2) + cc * (O_NLW / 4);
+                    if (cch >= O_NIN / 512) break;   // a narrower value width: the logical warp's second chunk is past it
     #pragma unroll
                     for (int k4 = 0; k4 < 4; ++k4) {
                         const int k = 16 * cch + 4 * hb + k4;
@@ -463,6 +467,7 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
     #pragma unroll
                     for (int cc = 0; cc < 2; ++cc) {
                         const int cch = (lw >> 2) + cc * (O_NLW / 4);
+                        if (cch >= O_NIN / 512) break;
                         const uint8_t* const pp[2] = {rowA + cch * 2 * SB, rowB + cch * 2 * SB};
                         half_sb_terms<TT>(acc, pp, n, t, xf[cc], t0, t1, t2, t3, P.grid);
                     }
@@ -510,9 +515,20 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
 
 }  // namespace mkc
 
+#ifdef MID_VARIANT   // another width's build: its entry points carry the suffix, the default build dispatches to them
+#define MID_FN(x) x##_a3b
+#else
+#define MID_FN(x) x
+#endif
+
 namespace basalt::kernels {
+#ifndef MID_VARIANT
+void mid_chain_init_a3b();
+bool mid_chain_supported_a3b(const MidChainArgs& a);
+void mid_chain_a3b(const MidChainArgs& a, void* stream);
+#endif
 namespace {
-using namespace mkmid;
+using namespace MID_NS;
 
 struct MidDev {
     bool checked = false, ok = false;
@@ -568,7 +584,10 @@ MFn mid_pick(int T, int q, int z, int o, bool st = false) {
 }
 }  // namespace
 
-void mid_chain_init() {
+void MID_FN(mid_chain_init)() {
+#ifndef MID_VARIANT
+    mid_chain_init_a3b();
+#endif
     MidDev& d = mid_dev();
     if (d.checked) return;
     d.checked = true;
@@ -604,20 +623,28 @@ void mid_chain_init() {
     }
 }
 
+#ifndef MID_VARIANT
 int mid_chain_ring_slots(int type_q, int type_z, int type_o) { return make_geo(type_q, type_z, type_o, 4).ns; }
+#endif
 
-bool mid_chain_supported(const MidChainArgs& a) {
+bool MID_FN(mid_chain_supported)(const MidChainArgs& a) {
+#ifndef MID_VARIANT
+    if (a.rec.n_embd == 2048) return mid_chain_supported_a3b(a);
+#endif
     const MidDev& d = mid_dev();
     return d.ok && a.ctas >= 0 && a.ctas <= d.ctas && (a.ctas == 0 || a.ctas >= kMidMinCtas) && a.T >= 1 && a.T <= kMidChainMaxT && types_ok(a) &&
            a.xq != nullptr && a.bo != nullptr && a.rec.yq != nullptr && a.rec.qkv != nullptr && a.rec.z != nullptr &&
            ((uintptr_t) a.wq & 15) == 0 && ((uintptr_t) a.wz & 15) == 0 && ((uintptr_t) a.wo & 15) == 0 &&
-           ((uintptr_t) a.rec.state & 15) == 0 && ((uintptr_t) a.xq & 3) == 0 && a.rec.n_embd == 2560 && a.rec.h_v == R_HV &&
+           ((uintptr_t) a.rec.state & 15) == 0 && ((uintptr_t) a.xq & 3) == 0 && a.rec.n_embd == MID_N && a.rec.h_v == R_HV &&
            a.rec.h_k == R_HK && a.rec.C == R_C && a.rec.nk == 0;
 }
 
-void mid_chain(const MidChainArgs& a, void* stream) {
+void MID_FN(mid_chain)(const MidChainArgs& a, void* stream) {
+#ifndef MID_VARIANT
+    if (a.rec.n_embd == 2048) { mid_chain_a3b(a, stream); return; }
+#endif
     MidDev& d = mid_dev();
-    if (!mid_chain_supported(a)) {
+    if (!MID_FN(mid_chain_supported)(a)) {
         basalt::log::error("basalt", "mid_chain: unsupported arguments or device");
         std::exit(1);
     }
