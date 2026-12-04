@@ -1310,10 +1310,12 @@ class CodeTracker:
 
     fence, line, par_runs, par_open = "", "", 0, False
     _prev_blank, _indented = False, False
+    fence_doubt = False     # the thinking ended inside a fence: which way the answer's fence lines pair is not known
 
     def _reset_track(self, keep_fence: bool = False) -> None:
         """Forget the current line and the open spans; `keep_fence`: the fence the text is inside still holds."""
         self.fence = self.fence if keep_fence else ""
+        self.fence_doubt = bool(self.fence)
         self.line, self.par_runs, self.par_open = "", 0, False
         self._prev_blank, self._indented = False, False
 
@@ -1385,9 +1387,10 @@ class CodeTracker:
         """The current line is part of an indented code block: four spaces or a tab, after a blank line or another such line."""
         return (self._prev_blank or self._indented) and self.line.startswith(("    ", "\t"))
 
-    def _in_code(self) -> bool:
-        """The text so far leaves the next character inside a code fence, an indented code block, or inline code."""
-        if self.fence or self._in_indented_block():
+    def _in_code(self, fences: bool = True) -> bool:
+        """The text so far leaves the next character inside a code fence, an indented code block, or inline code.
+        `fences` off: a fence alone does not count."""
+        if (fences and self.fence) or self._in_indented_block():
             return True
         line_runs = self._backtick_runs(self.line)
         if self.par_runs % 2 == 1 and self.par_open:
@@ -1800,10 +1803,13 @@ class OutputParser(CodeTracker):
                         out.append(Event("content", self._track(self.buf[:j])))
                         self.buf = self.buf[j:]
                     return out
-                # an opener inside a code fence or inline code is a quoted example: text, decided by the text before it
+                # an opener inside a code fence or inline code is a quoted example: text, decided by the text before it.
+                # A fence the thinking left open quotes nothing in the answer: a thinking cut inside a code block (at
+                # its budget, or by the model) is followed by a real call far more often than the answer goes on in
+                # that block to quote one, and the call went out as text (the agent stopped there).
                 snap = self._snap()
                 self._track(self.buf[:i])
-                in_code = self._in_code()
+                in_code = self._in_code(fences=not self.fence_doubt)
                 self._restore(snap)
                 if in_code:
                     out.append(Event("content", self._track(self.buf[:i + len(CALL_START)])))
