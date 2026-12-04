@@ -440,8 +440,8 @@ draft layer (src/models/qwen4exp/decode/mtp/head.cpp) follows ninfer's optimized
 Apache License, Version 2.0, reproduced above.
 
 The Qwen4 prompt path's block-union QSA attention (src/models/qwen4exp/kernels/qsa_prompt_union.cu) is adapted from
-ninfer's src/ops/softmax_attention/qsa/sparse_gqa/rtx5090/block_union.cu with its staging and softmax helpers
-(sparse_gqa/tile.cuh, cache.cuh, compact.cuh), and its BF16 indexer block scorer (block_scores_bf16_kernel in
+ninfer's src/ops/softmax_attention/qsa/sparse_gqa/rtx5090/block_union.cu with its split-D fallback (sparse_gqa/rtx5090/split_d.cuh) and
+its staging and softmax helpers (sparse_gqa/tile.cuh, cache.cuh, compact.cuh), and its BF16 indexer block scorer (block_scores_bf16_kernel in
 src/models/qwen4exp/kernels/qsa_select.cu) from ninfer's src/ops/softmax_attention/qsa/indexer/score.cuh. Licensed under the Apache License, Version 2.0, reproduced above.
 
 The TMA expert kernels in src/prefill/moe_fp4.cu (namespace tma) adapt ninfer's NVFP4 h2048_i512_e256_k8 expert
