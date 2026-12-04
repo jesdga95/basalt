@@ -533,6 +533,18 @@ private:
     int init_tiers();
     int init_memory();
     int capture_windows();
+
+    // --cpu-governor: while other processes hold more than --cpu-governor-hi busy cores, the pool sheds a worker -
+    // and another for each further held window of load, down to its count minus --cpu-governor-max-shed (never under
+    // 1); each regained worker needs its own held window of quiet (below --cpu-governor-lo fast, below the shed
+    // trigger calm), so half the machine calming climbs half the ladder.  The thread only calls
+    // ExpertPool::set_active_workers, which lands at the next batch boundary; PROBE-set worker counts ride under the
+    // governor: the next shed or regain moves one rung from wherever the count stands.
+    void governor_start();
+    void governor_stop();
+    std::thread gov_thr_;
+    std::atomic<bool> gov_quit_{false};
+    bool gov_live_ = false;
 };
 
 

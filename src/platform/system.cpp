@@ -6,6 +6,7 @@
 
 #include <cctype>
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -22,6 +23,7 @@
 #include <fcntl.h>
 #include <spawn.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/sysmacros.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -315,5 +317,137 @@ ThreadWaits threads_in_disk_wait() {
 }
 
 #endif
+
+double ExternalCpuLoad::sample() {
+    double busy = 0, self = 0, workers = 0;   // `workers` stays 0 where the OS has no kernel-thread listing
+#if defined(_WIN32)
+    auto secs = [](const FILETIME& t) {
+        ULARGE_INTEGER u;
+        u.LowPart = t.dwLowDateTime; u.HighPart = t.dwHighDateTime;
+        return (double) u.QuadPart / 1e7;   // hundred-nanosecond ticks to seconds
+    };
+    FILETIME idle, kern, user;
+    if (GetSystemTimes(&idle, &kern, &user)) busy = secs(kern) + secs(user) - secs(idle);   // the kernel total includes the idle
+    FILETIME created, exited, pk, pu;
+    if (GetProcessTimes(GetCurrentProcess(), &created, &exited, &pk, &pu)) self = secs(pk) + secs(pu);
+#else
+    // The cpu aggregate line: user nice system idle iowait irq softirq steal guest guest_nice.  The guests bill
+    // inside user, so the sum without idle and iowait is the busy time.
+    if (std::ifstream f("/proc/stat"); f) {
+        std::string cpu;
+        long long v;
+        f >> cpu;
+        for (int i = 0; i < 10 && (f >> v); ++i)
+            if (i != 3 && i != 4) busy += (double) v;
+    }
+    {
+        std::ifstream f("/proc/self/stat");
+        std::string line;
+        std::getline(f, line);
+        const char* s = std::strrchr(line.c_str(), ')');   // fields after the command name: 3 state ... 14 utime 15 stime
+        long long ut = 0, st = 0;
+        for (int field = 2; s && field < 14; ++field) s = std::strchr(s + 1, ' ');
+        if (s) {
+            ut = std::strtoll(s + 1, nullptr, 10);
+            if (const char* t = std::strchr(s + 1, ' ')) st = std::strtoll(t + 1, nullptr, 10);
+        }
+        const double hz = (double) sysconf(_SC_CLK_TCK);   // jiffies to thread-seconds
+        busy /= hz;
+        self = (double) (ut + st) / hz;
+    }
+    {
+        // Kernel reclaim and compaction workers: they page and compact on behalf of whichever process churned the
+        // page cache, which on this machine is mostly us. Left in the external bucket they make the pool shed
+        // against its own expert reads, down to one worker on an otherwise idle machine.
+        std::error_code ec;
+        for (const auto& e : std::filesystem::directory_iterator("/proc", ec)) {
+            const std::string name = e.path().filename().string();
+            if (name.empty() || !std::isdigit((unsigned char) name[0])) continue;
+            std::string comm;
+            {
+                std::ifstream f(e.path() / "comm");
+                if (!std::getline(f, comm)) continue;
+            }
+            if (comm.rfind("kswapd", 0) != 0 && comm.rfind("kcompactd", 0) != 0 && comm != "khugepaged") continue;
+            std::ifstream f(e.path() / "stat");
+            std::string line;
+            if (!std::getline(f, line)) continue;
+            const char* s = std::strrchr(line.c_str(), ')');   // fields after the command name: ... 14 utime 15 stime
+            for (int field = 2; s && field < 14; ++field) s = std::strchr(s + 1, ' ');
+            if (!s) continue;
+            workers += (double) std::strtoll(s + 1, nullptr, 10);
+            if (const char* t = std::strchr(s + 1, ' ')) workers += (double) std::strtoll(t + 1, nullptr, 10);
+        }
+        workers /= (double) sysconf(_SC_CLK_TCK);
+    }
+#endif
+    const double wall = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    double ext = 0;
+    if (prev_wall_ > 0 && wall > prev_wall_) {
+        ext = ((busy - prev_busy_) - (self - prev_self_) - (workers - prev_workers_)) / (wall - prev_wall_);
+        if (ext < 0) ext = 0;   // a process's total never outruns the machine's, but a sampling race can look that way
+    }
+    prev_busy_ = busy; prev_self_ = self; prev_workers_ = workers; prev_wall_ = wall;
+    return ext;
+}
+
+int current_thread_id() {
+#if defined(_WIN32)
+    return (int) GetCurrentThreadId();
+#else
+    return (int) syscall(SYS_gettid);
+#endif
+}
+
+CpuDenial::CpuDenial(std::vector<int> tids) : tids_(std::move(tids)) {}
+
+void CpuDenial::scope(std::vector<int> tids) {
+    if (tids_ == tids) return;
+    tids_ = std::move(tids);
+    prev_wait_ = prev_wall_ = 0;   // the totals of the old set have nothing to differ from
+}
+
+double CpuDenial::sample() {
+#if defined(_WIN32)
+    return -1;   // no per-thread record of the time a thread spent ready and off a core
+#else
+    // Every thread of this process, or the ones `scope` named, and only its own waiting: `schedstat`'s second field
+    // is the time the thread sat on a runqueue ready to run, which is the CPU the scheduler owed it and gave someone
+    // else instead. A parked worker and a thread waiting on the GPU are ready for nothing, so the scoped reading
+    // leaves them out and the number says what the pool itself was refused.
+    unsigned long long wait_ns = 0;
+    bool read_any = false;
+    if (!tids_.empty()) {
+        for (const int tid : tids_) {
+            std::ifstream f("/proc/self/task/" + std::to_string(tid) + "/schedstat");
+            unsigned long long run = 0, wait = 0, slices = 0;
+            if (f >> run >> wait >> slices) {
+                wait_ns += wait;
+                read_any = true;
+            }
+        }
+    } else {
+        std::error_code ec;
+        for (const auto& e : std::filesystem::directory_iterator("/proc/self/task", ec)) {
+            std::ifstream f(e.path() / "schedstat");
+            unsigned long long run = 0, wait = 0, slices = 0;
+            if (f >> run >> wait >> slices) {
+                wait_ns += wait;
+                read_any = true;
+            }
+        }
+    }
+    if (!read_any) return -1;   // a kernel built without scheduler statistics has no answer to give
+    const double wall = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    double denied = 0;
+    // A thread that ended takes its totals with it, so the sum can go backwards across an interval; that interval
+    // reports nothing rather than a negative denial.
+    if (prev_wall_ > 0 && wall > prev_wall_ && wait_ns >= prev_wait_)
+        denied = (static_cast<double>(wait_ns) - prev_wait_) / 1e9 / (wall - prev_wall_);
+    prev_wait_ = wait_ns;
+    prev_wall_ = wall;
+    return denied;
+#endif
+}
 
 }  // namespace basalt::platform

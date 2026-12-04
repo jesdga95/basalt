@@ -88,6 +88,11 @@ public:
     int workers() const { return n_; }
     /// How many of the workers take work.  The rest stay parked and never claim.
     int active_workers() const { return active_.load(std::memory_order_relaxed); }
+    /// Append the OS thread ids of the workers with `id` below `first_ids`, in `id` order; a worker whose thread has
+    /// not reached its loop yet has no id to give and is left out.  The serve governor scopes its CPU-refusal reading
+    /// to the workers that take work, because those are the threads whose cores giving one up hands over: a parked
+    /// worker waiting, or the host waiting on the GPU, is not the pool's demand and must not read as refusal.
+    void worker_tids(std::vector<int>& out, int first_ids) const;
     /// Change the active worker count live, clamped to 1..workers(); returns the count in effect.  The threads stay as
     /// created.  Host thread only, between batches: it waits for every worker to park first.  Work is split by the
     /// active count, so a given count always cuts the same tasks, and outputs do not depend on the count.
@@ -230,6 +235,9 @@ private:
     static constexpr int32_t kParked = -1, kSleeping = -2, kBetween = -3, kIdle = -10, kWaitParked = -11,
                              kWaitDone = -12;
     std::unique_ptr<std::atomic<int32_t>[]> wstate_;
+    // Each worker's OS thread id, written once by the worker as its loop starts and read by the serve governor
+    // (see `worker_tids`).  Never rewritten, so it needs none of the care the four above take.
+    std::unique_ptr<std::atomic<int>[]> wtid_;
     std::atomic<int32_t> hstate_{kIdle};
     std::atomic<int64_t> hstate_ms_{0};
     alignas(64) std::atomic<uint64_t> head_{0};   // epoch << 32 | njobs << 16 | next index
