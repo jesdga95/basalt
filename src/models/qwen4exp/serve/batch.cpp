@@ -54,16 +54,19 @@ bool QfnEngine::round_begin(int running, std::string& e) {
         const Clock::time_point ta = Clock::now();
         bool ok = true, acted = false;
         ++ba_win;
-        if (ba_job && ba_thr.finished()) { ba_thr.join(); ba_job = false; }
+        if (ba_job && ba_thr.finished()) ba_join();
         if (!ba_job) {
             if (xq_stage != 0) {
                 if (cudaEventQuery(adapt_ev) == cudaSuccess) {
                     const int was = xq_stage;
                     ok = xq_advance(true);
-                    if (ok && was == 1 && xq_stage == 2) {
-                        ba_thr.run([&] { ver.flush_post_launch(); });
-                        ba_job = true;
-                    }
+                    // the copies are taken here, on the windows' thread, so the next window's launch cannot reach
+                    // for them while the worker runs them
+                    if (ok && was == 1 && xq_stage == 2)
+                        if (std::function<void()> copies = ver.take_post_launch()) {
+                            ba_thr.run(std::move(copies));
+                            ba_job = true;
+                        }
                     acted = true;
                 }
             } else if (ba_win % o.adapt_every == 0) {
@@ -163,7 +166,7 @@ bool QfnEngine::slot_windows(QfnSession* const* ss, const basalt::model::DecodeR
 
 void QfnEngine::measure_link() {
     const std::vector<int32_t>& fg = drive.d.fetch_groups;
-    if (fg.empty() || win_rows <= basalt::kernels::kVerifyDmMaxT) return;   // only the host-planned windows copy inline
+    if (fg.empty() || win_rows <= (ver.dm_rows() > 0 ? ver.dm_rows() : basalt::kernels::kVerifyDmMaxT)) return;   // only the host-planned windows copy inline
     std::vector<unsigned long long> st;
     if (!ver.link_stamps(st)) return;
     const auto& lay = basalt::kernels::cpu::expert_layout();

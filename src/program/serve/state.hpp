@@ -305,7 +305,7 @@ public:
     std::mutex gent_mu{};
     std::map<uint64_t, std::vector<int32_t>> gent_ids{};   // tokenized prompts waiting for their request line, by sequence
     uint64_t gent_seq{};
-    // ---- --batch: a prompt the server sends once (`PROMPT`: text the engine tokenizes, `PROMPTI`: ids) and then names by
+    // ---- the slots: a prompt the server sends once (`PROMPT`: text the engine tokenizes, `PROMPTI`: ids) and then names by
     // handle (`#<handle>[+<id>,...]` where a GEN line has its ids), so a request that runs in several engine runs or
     // waits for a slot does not send or tokenize it again.  The input thread takes it in and answers `PROMPT <handle>
     // <n>` at once, even while a request runs; `PMATCH <handle>` then says what each idle slot holds of it.  Guarded by gent_mu.
@@ -344,7 +344,7 @@ public:
     uint64_t ready_rss{};
     uint64_t shed_drop{};
     std::string line{};
-    // ---- --batch: the slots of the batch windows
+    // ---- the slots: the slots of the batch windows
     struct BSlot {
         bool active = false, stop = false;
         int32_t x = 0;                 ///< the token the next window feeds (not yet in the slot's state)
@@ -412,7 +412,7 @@ public:
     std::vector<BSlot> bs{};
     int last_round_rows = 0;   ///< the rows the last batch round ran (a prompt read beside takes the step budget's rest)
     bool lone_round = false;   ///< the round runs one slot: its window and drafts as the solo loop takes them
-    // ---- --batch: the slots' rounds (batch_round.cpp), the same for every model
+    // ---- the slots: the slots' rounds (batch_round.cpp), the same for every model
     /// The session slot `b` decodes in.
     virtual basalt::model::ModelSession& slot_session(int b) = 0;
     /// Slot `b`'s running state at its position, as its conversation's turn checkpoint (a prompt it read in its windows):
@@ -470,6 +470,9 @@ public:
     bool solo_busy{};                    ///< a request reads or decodes in the solo session
     double solo_idle_busy{};             ///< the busy clock when the solo conversation last became idle
     double solo_park_noted = -1;         ///< as BSlot::park_noted
+    /// RAM stayed below the guard's floor through a whole admission wait: low is where it sits, not another program's
+    /// peak, so the next requests start without waiting until the guard reads it back above the floor
+    bool ram_low_steady{};
     int park_keep = -1;                  ///< the slot whose conversation the request being admitted continues
     // the busy clock: seconds some request or batch slot ran (dispatch counts them)
     double busy_s{};

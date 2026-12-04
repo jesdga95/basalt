@@ -4,8 +4,7 @@
     batch_spec_identity_test.py ENGINE MODEL.basalt [ENGINE ARGS...]
 
 Runs the model's benchmark token fixtures (`conv`, `struct`, `prose`) under greedy decoding (`--spec 8 --prompt-cache 0`)
-first in a single-slot engine, then in one of B slots for B in (2, 4, 8) (`--batch`, or `--max-running` for a model
-whose slots come from its KV pool):
+first in a single-slot engine, then in one of B slots for B in (2, 4, 8) (`--max-running`):
   1. Each slot's prompt run alone in slot 0 must match the one-slot reference.
   2. All B slots run concurrently (cold / graph-capture pass) must match the one-slot reference.
   3. All B slots run concurrently a second time in the same engine (warm / graph-replay pass) must match the reference.
@@ -18,7 +17,6 @@ import sys
 import tempfile
 from pathlib import Path
 
-from batch_stop_test import slot_flag
 
 ROOT = Path(__file__).resolve().parents[2]
 PROMPTS = ("conv", "struct", "prose")
@@ -116,7 +114,7 @@ def main() -> int:
         extra = ["--spec", "8", *extra]
 
     fixtures = Path(args.fixtures) if args.fixtures else default_fixtures(args.model)
-    flag = slot_flag(args.engine, args.model)
+    flag = "--max-running"
     slot_counts = [int(x) for x in args.slots.split(",") if x.strip()]
 
     with tempfile.TemporaryDirectory(prefix="basalt_batch_spec_") as tmp:

@@ -480,6 +480,42 @@ __global__ void rope_kernel(float* __restrict__ x, int64_t heads, int64_t dim, i
     p[pair] = a * c - b * s;
     p[pair + 32] = a * s + b * c;
 }
+// rms_rows then rope (then split_q's copy, when src is q_full) in one pass: a block per (token, head) row of `dim` values,
+// a thread per value, the row's sum through block_sum (a block of fewer warps adds the same partials: the second stage
+// pads with zeros either way), the normed values through shared memory for the rotation.  The same expressions as the
+// three kernels, so the same bits.
+template <bool TAB>
+__global__ void norm_rope_kernel(const float* __restrict__ src, int64_t s_ld, int64_t s_hs, float* dst, int64_t d_ld,
+                                 int64_t d_hs, const float* __restrict__ w, int64_t heads, float eps, int64_t pos0,
+                                 float theta_scale, float freq_scale, float corr_low, float corr_high, float ext_factor,
+                                 float mscale, const int32_t* __restrict__ mtab, basalt::kernels::RopeTab rt) {
+    __shared__ float sh[32];
+    __shared__ float row[256];
+    const int64_t r = blockIdx.x, t = r / heads, h = r % heads;
+    const int c = threadIdx.x, cols = blockDim.x;
+    const float x = src[t * s_ld + h * s_hs + c];
+    const float s = rsqrtf(block_sum(x * x, sh) / (float) cols + eps);
+    const float y = s * x * w[c];
+    row[c] = y;
+    __syncthreads();
+    float* o = dst + t * d_ld + h * d_hs;
+    if (c < 32) {
+        const int pair = c;
+        float cs, sn;
+        if (!(TAB && basalt::kernels::rope_tab_cs(rt, basalt::kernels::mrope_pos(mtab, (int) (pos0 + t), pair), pair, cs,
+                                                  sn))) {
+            const float theta_extrap =
+                (float) basalt::kernels::mrope_pos(mtab, (int) (pos0 + t), pair) * powf(theta_scale, (float) pair);
+            basalt::kernels::rope_scaled_angle(theta_extrap, freq_scale, corr_low, corr_high, ext_factor, mscale,
+                                               pair, cs, sn);
+        }
+        const float a = row[pair], b = row[pair + 32];
+        o[pair] = a * cs - b * sn;
+        o[pair + 32] = a * sn + b * cs;
+    } else if (c >= 64) {
+        o[c] = y;
+    }
+}
 __global__ void split_q_kernel(const float* __restrict__ qf, float* __restrict__ q, int64_t T) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= T * NH * 256) return;
@@ -744,6 +780,32 @@ void rope(float* x, int64_t T, int64_t heads, int64_t dim, int64_t ld, int64_t p
             x, heads, dim, ld, pos0, theta_scale, k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor,
             basalt::kernels::mrope_table(), rt);
     check("rope");
+}
+void norm_rope(const float* src, int64_t s_ld, int64_t s_hs, float* dst, int64_t d_ld, int64_t d_hs, const float* w,
+               int64_t T, int64_t heads, int64_t dim, float eps, int64_t pos0, const basalt::kernels::RopeScaling& scaling,
+               void* stream) {
+    if (T <= 0) return;
+    if (const char* why = basalt::kernels::rope_scaling_invalid(scaling)) {
+        basalt::log::error("basalt", "prefill rope: invalid rope scaling: %s", why);
+        std::exit(1);
+    }
+    if (dim < 64 || dim > 256 || dim % 32 != 0) {
+        basalt::log::error("basalt", "norm_rope: head width %lld", (long long) dim);
+        std::exit(1);
+    }
+    const float theta_scale = powf((float) scaling.freq_base, -2.0f / 64.0f);
+    const basalt::kernels::RopeKernelArgs k = scaling.kernel_args(64);
+    const basalt::kernels::RopeTab rt = basalt::kernels::rope_table_for(scaling);
+    const unsigned rows = (unsigned) (T * heads);
+    if (rt.cos != nullptr)
+        norm_rope_kernel<true><<<rows, (unsigned) dim, 0, (cudaStream_t) stream>>>(
+            src, s_ld, s_hs, dst, d_ld, d_hs, w, heads, eps, pos0, theta_scale, k.freq_scale, k.corr_low, k.corr_high,
+            k.ext_factor, k.attn_factor, basalt::kernels::mrope_table(), rt);
+    else
+        norm_rope_kernel<false><<<rows, (unsigned) dim, 0, (cudaStream_t) stream>>>(
+            src, s_ld, s_hs, dst, d_ld, d_hs, w, heads, eps, pos0, theta_scale, k.freq_scale, k.corr_low, k.corr_high,
+            k.ext_factor, k.attn_factor, basalt::kernels::mrope_table(), rt);
+    check("norm_rope");
 }
 void split_q(const float* q_full, float* q, int64_t T, void* stream) {
     split_q_kernel<<<blocks_for(T * NH * 256), 256, 0, (cudaStream_t) stream>>>(q_full, q, T);

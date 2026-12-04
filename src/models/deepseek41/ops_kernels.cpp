@@ -907,16 +907,17 @@ public:
             return false;
         }
         cudaStream_t st = (cudaStream_t) stream;
-        // the second card's share goes out while the head runs: its kernels wait on the card for the plan
+        // Submit pending copies before arming the next share.
         core::PeerExperts* peer = tier_->peer_for(tl);   // the card that holds this layer's second-card homes
         PeerArm armed;
+        if (peer && !peer->prepare_for_copy_pump(err)) return false;
+        tier_->pump(tl, 2 + T);
         if (peer) {
             kernels::NativeExpertLayout limited = L;
             limited.swiglu_limit = g_.clamp_exp[(size_t) il];
             if (!peer->arm(limited, h_x_, T, K, core::policy::peer_groups(T), err)) return false;
             armed.peer = peer;
         }
-        tier_->pump(tl, 2 + T);   // what this layer's head leaves the bus of the promotions queued before it
         await_ids(st, T * K);
         // the window's distinct experts, each with its entries in row order (start: the entries' ranges, CSR)
         int32_t uniq[core::ExpertTier::kMaxK];
@@ -1069,16 +1070,17 @@ public:
             return false;
         }
         cudaStream_t st = (cudaStream_t) stream;
-        // the second card's share goes out while the head runs: its kernels wait on the card for the plan
+        // Submit pending copies before arming the next share.
         core::PeerExperts* peer = tier_->peer_for(tl);   // the card that holds this layer's second-card homes
         PeerArm armed;
+        if (peer && !peer->prepare_for_copy_pump(err)) return false;
+        tier_->pump(tl, 3);
         if (peer) {
             kernels::NativeExpertLayout limited = L;
             limited.swiglu_limit = g_.clamp_exp[(size_t) il];
             if (!peer->arm(limited, h_x_, 1, K, core::policy::peer_groups(1), err)) return false;
             armed.peer = peer;
         }
-        tier_->pump(tl, 3);
         if (shared_out) await_ids(st, K);
         else cudaStreamSynchronize(st);
         core::ExpertTier::Lookup lk;

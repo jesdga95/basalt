@@ -37,10 +37,11 @@ private:
 
 int QfnEngine::init_slots() {
     rviews = std::vector<basalt::core::SessionState>((size_t) std::max(o.batch, 1));
+    sviews.assign(stages.size(), std::vector<basalt::core::SessionState>((size_t) std::max(o.batch, 1)));
     vis_slot.assign((size_t) std::max(o.batch, 1), SlotVision{});
     commit_open = false;
     // the real MTP drafts in the batch windows (a draft K/V per slot)
-    batch_spec = mtp_on && mtp.main_store() > 0 && o.batch > 0;
+    batch_spec = ((mtp_on && mtp.main_store() > 0) || df_on) && o.batch > 0;
     S_all = S;
     bt_draft = 0;
     bt_slotwin = 0;

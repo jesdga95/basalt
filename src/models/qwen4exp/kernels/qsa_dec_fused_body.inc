@@ -341,6 +341,7 @@ __global__ void __launch_bounds__(THREADS) kv_post_seg_kernel(QsaDecKvPost a, Qs
     a.tail_snap = a.tail_snap != nullptr ? sl.tail_snap : nullptr;
     a.idx_raw += (size_t) sg.first * ID;
     a.steps += (size_t) sg.first * kStepCount;
+    if (a.pos_k != nullptr) a.pos_k += (size_t) sg.first * (a.pos_stride > 0 ? a.pos_stride : n_kv);   // its rows' rotary offsets
     kv_post_dev<TAB, KV8>(a, sg.len, n_kv, page_size, ra, sg.len * n_kv);
 }
 

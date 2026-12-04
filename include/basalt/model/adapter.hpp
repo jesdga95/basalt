@@ -91,7 +91,7 @@ struct LoadRequest {
     int diag_tier_vram = -1;          ///< diagnostic: fixed VRAM-tier experts per layer (-1 = sized from free memory)
     GpuCards gpus;                    ///< the cards, main first, their mode and shares (multi_gpu.hpp)
     int64_t max_context = 0;          ///< --max-context, or the default every model shares
-    int sessions = 1;                 ///< sessions the model will be asked for (--batch)
+    int sessions = 1;                 ///< sessions the model will be asked for (its slots)
     bool vision = false;              ///< --vision: requests may carry images (each slot keeps buffers for one)
     std::string expert_profile;       ///< the routing order of the experts (empty: the file's own order)
     int expert_cache = 0;             ///< VRAM expert slots over all layers (0 or -1: from the free memory)
@@ -346,6 +346,8 @@ public:
     /// The experts each GPU holds now (CUDA ordinal, slots, their VRAM bytes); empty without routed experts.
     struct CardExperts { int device = 0; int64_t slots = 0; uint64_t bytes = 0; };
     virtual std::vector<CardExperts> experts_by_card() const { return {}; }
+    /// Share of routed experts currently off all GPUs (0 when every expert is on a card).
+    virtual double off_card_expert_share() const { return 0.0; }
     /// The VRAM the session's KV cache takes on its card now; -1 when the session does not say.
     virtual int64_t kv_bytes() const { return -1; }
     /// The server's expert map (core/expert_map.hpp): the sample's pairs of `total`, each one's home (core::ExpertHome) and its
@@ -441,6 +443,8 @@ struct TokenNames {
     std::string video_pad;
     /// The role word after `turn` that opens the model's own reply (empty: the turn token opens no reply).
     std::string reply_role;
+    /// The role word after `turn` that opens a system turn (empty: none known): leading system turns are one system prompt.
+    std::string system_role;
 };
 
 class FlagArgs;
@@ -490,13 +494,12 @@ public:
     /// The widest window the gate scores on this model; 0 takes what the request asks.
     virtual int quality_window() const { return 1; }
     /// The most slots the model batches: each slot's window takes at least one row of a batch window. A start asking for
-    /// more (--batch, --max-running) is refused.
+    /// more (--max-running) is refused; a model of one slot takes no slot flag.
     virtual int max_slots() const = 0;
-    /// The slots a served start with these flags makes when the model's slots come from its KV pool (continuous.md), else
-    /// 0. Such a model takes no slot count: it refuses --batch, makes up to this many slots while the pool holds one
-    /// conversation of the whole context beside them, and --max-running caps them (vLLM's max_num_seqs). 1: a start whose
-    /// sessions hold their own cells (--kv-pool off), which serves one request at a time unless --max-running asks for
-    /// more. 0: the model runs the slots --batch asks for.
+    /// The slots a served start with these flags makes from the model's KV pool (continuous.md): up to this many while the
+    /// pool holds one conversation of the whole context beside them, --max-running capping them (vLLM's max_num_seqs). 1: a
+    /// start whose sessions hold their own cells (--kv-pool off), which serves one request at a time unless --max-running
+    /// asks for more. 0: a model of one slot.
     virtual int pool_slots(const program::CommonOptions& o) const {
         (void) o;
         return 0;

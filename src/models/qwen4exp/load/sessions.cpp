@@ -177,7 +177,7 @@ int sessions(Context& context) {
     // start; the rest of their VRAM goes to the expert cache as its tail, and a request that needs more cells takes
     // them back from that tail (kv_fit below), so a short request decodes with the larger cache.  Not with KV
     // streaming (its pools are a fixed set of VRAM pages) nor with --vram-elastic (that resizes the same tail).
-    // With --batch a session's base is smaller: the slots' sessions are many, and an idle or short one would hold its
+    // With slots a session's base is smaller: the slots' sessions are many, and an idle or short one would hold its
     // whole base out of the expert cache.
     const int64_t kv_base = o.batch > 0 ? basalt::core::kElasticKvBaseBatch : basalt::core::kElasticKvBase;
     // (a dense model has no expert cache to give the unbacked cells' VRAM to: its K/V is backed whole)
@@ -261,7 +261,7 @@ int sessions(Context& context) {
                      last ? " and the head" : "", (double) fb / 1073741824.0);
     }
 
-    // --batch: every stage carves o.batch more sessions like its own (same layer range and context), one per
+    // the slots: every stage carves o.batch more sessions like its own (same layer range and context), one per
     // slot of the batch windows.  Before the expert cache is sized, so `--expert-cache auto` leaves them room.
     // Recommend, never force: a setup the engine cannot batch is said and batching left off - the
     // engine still starts and serves one request at a time.
@@ -270,11 +270,11 @@ int sessions(Context& context) {
     uint64_t slot_kv_cuda0 = 0;      // the batch slots' sessions on CUDA0 beyond the solo one: VRAM the expert cache does not get
     bool slot0_is_solo = false;      // slot 0 is the solo session (no separate solo state)
     if (o.batch != 0) {
-        // one slot of a KV format batch windows cannot read is no slot: requests run one at a time, as without --batch
+        // one slot of a KV format batch windows cannot read is no slot: requests run one at a time, as with one slot
         const char* off = !o.serve ? "it needs --serve" : o.batch < 1 ? "it needs 1 or more slots"
                         : split_same ? "it needs each stage of a layer split on its own GPU" : nullptr;
         if (off != nullptr) {
-            basalt::log::warn("basalt generate", "--batch %d is off: %s", o.batch, off);
+            basalt::log::warn("basalt generate", "%d slots are off: %s", o.batch, off);
             o.batch = 0;
         }
     }
@@ -296,7 +296,7 @@ int sessions(Context& context) {
                                            : basalt::core::slot_state_bytes(g, slot_cap[(size_t) b], lo, hi);
                 if (k == 0 && b == 0 && slot0_is_solo) {
                     bslot_ss[0].push_back(SlotSession(&ss, SlotDelete{false}));
-                    basalt::log::info("basalt generate", "--batch: slot 0 on CUDA%d is the solo session (%.2f GiB)", dev,
+                    basalt::log::info("basalt generate", "slots: slot 0 on CUDA%d is the solo session (%.2f GiB)", dev,
                                  (double) bytes / 1073741824.0);
                     continue;
                 }
@@ -320,7 +320,7 @@ int sessions(Context& context) {
                     else if (buf != nullptr) cudaFree(buf);
                     size_t fb = 0, tb = 0;
                     basalt::core::gpu_mem_info(&fb, &tb);
-                    basalt::log::warn("basalt generate", "--batch %d: slot %d's session does not fit on CUDA%d "
+                    basalt::log::warn("basalt generate", "%d slots: slot %d's session does not fit on CUDA%d "
                                          "(%.2f GiB, %.2f GiB free); %d slot%s", o.batch, b, dev,
                                  (double) bytes / 1073741824.0, (double) fb / 1073741824.0, b, b == 1 ? "" : "s");
                     fit = b;
@@ -337,18 +337,18 @@ int sessions(Context& context) {
                 }
                 bslot_ss[k].push_back(std::move(u));
                 total += bytes;
-                basalt::log::info("basalt generate", "--batch: slot %d on CUDA%d holds %lld tokens (%.2f GiB)", b, dev,
+                basalt::log::info("basalt generate", "slots: slot %d on CUDA%d holds %lld tokens (%.2f GiB)", b, dev,
                              (long long) slot_cap[(size_t) b], (double) bytes / 1073741824.0);
             }
             cudaDeviceSynchronize();
             size_t fb = 0, tb = 0;
             basalt::core::gpu_mem_info(&fb, &tb);
-            basalt::log::info("basalt generate", "--batch: %d slot sessions on CUDA%d (%.2f GiB in all); %.2f GiB free",
+            basalt::log::info("basalt generate", "slots: %d slot sessions on CUDA%d (%.2f GiB in all); %.2f GiB free",
                          (int) bslot_ss[k].size(), dev, (double) total / 1073741824.0, (double) fb / 1073741824.0);
         }
         for (auto& v : bslot_ss) if ((int) v.size() > fit) v.resize((size_t) fit);   // the same count on every stage
         if (fit < 1) {
-            basalt::log::warn("basalt generate", "--batch is off: no slot session fits (a smaller "
+            basalt::log::warn("basalt generate", "slots are off: no slot session fits (a smaller "
                                  "--max-context, or KV streaming, --kv-resident, makes them smaller)");
             bslot_ss.clear();
             slot_cap.clear();
@@ -375,7 +375,7 @@ int sessions(Context& context) {
                 kept += basalt::core::slot_state_bytes(g, slot_cap[(size_t) b], 0, multi_gpu ? split_at[0] : -1);
             slot_kv_cuda0 = kept;
             const uint64_t per_slot = basalt::core::slot_state_bytes(g, slot_cap[0], 0, multi_gpu ? split_at[0] : -1);
-            basalt::log::info("basalt generate", "--batch %d: %.2f GiB of KV cache and state per slot (%lld tokens), "
+            basalt::log::info("basalt generate", "%d slots: %.2f GiB of KV cache and state per slot (%lld tokens), "
                                  "%.2f GiB in all; the slots beyond the solo one take %.2f GiB of VRAM on CUDA0 that "
                                  "the expert cache would otherwise hold", o.batch, (double) per_slot / 1073741824.0,
                          (long long) slot_cap[0], (double) (per_slot * (uint64_t) o.batch) / 1073741824.0,
@@ -414,6 +414,14 @@ int sessions(Context& context) {
             }
         }
     }
+    // the block drafter (the pack's dflash2 section) in place of the MTP: one ring set per slot
+    basalt::core::Dflash2Drafter dflash2;
+    if (!o.dflash2.empty() && o.spec >= 2 &&
+        !dflash2.load(srcs.dflash2, model_file.meta(), g, std::max(o.batch, 1), err)) {
+        basalt::log::error("basalt generate", "%s%s", err.c_str(), vram_free_note().c_str());
+        return 1;
+    }
+    const bool df_on = dflash2.on();
     kv_elastic_guard.reset();   // every later state: whole
     const bool mtp_on = !o.mtp.empty();
     const basalt::core::QsaState* const mtp_kv = mtp_on ? &mtp.kv_state() : nullptr;   // the draft layer's K/V, if any
@@ -493,6 +501,8 @@ int sessions(Context& context) {
     context.grammar_vocab = &grammar_vocab;
     context.native_head = &native_head;
     context.mtp_head = &mtp_head;
+    context.dflash2 = &dflash2;
+    context.df_on = &df_on;
     context.d_logits = &d_logits;
     return sources(context);
 }

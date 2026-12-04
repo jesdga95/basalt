@@ -115,8 +115,6 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
         else if (a == "--ppl-base") o.ppl_base = next("--ppl-base");
         else if (a == "--ppl-out") o.ppl_out = next("--ppl-out");
         else if (a == "--vram-reserve-mib") { o.vram_reserve_mib = std::atoi(next("--vram-reserve-mib")); o.vram_reserve_given = true; }
-        else if (a == "--batch" && batches) { o.batch = std::atoi(next("--batch")); o.batch_given = true; }
-        else if (a == "--slots" && batches) { o.batch = std::atoi(next("--slots")); o.batch_given = true; }   // the same as --batch
         else if (a == "--max-running" && batches) o.max_running = std::max(std::atoi(next("--max-running")), 0);
         else if (a == "--grammar") {
             const std::string v = next("--grammar");
@@ -254,25 +252,17 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
     basalt::platform::set_ram_reserve((uint64_t) o.ram_reserve_mib << 20);
     if (o.serve && o.ram_reserve_mib == 0 && !o.gpu_plan)
         basalt::log::warn("basalt", "RAM guard off (--ram-reserve-mib 0): low RAM can stop the engine or the machine");
-    // a model whose slots come from its KV pool makes them itself (vLLM's max_num_seqs caps them); any other runs --batch's
+    // a model of several slots makes them from its KV pool (vLLM's max_num_seqs caps them); a model of one has no slot flags
     const int pooled = adapter != nullptr ? adapter->pool_slots(o) : 0;
-    const char* count_flag = pooled > 0 ? "--max-running" : "--batch";
-    if (pooled > 0 && o.batch_given) {
-        basalt::log::error("basalt", "--batch %d (the server's parallel): %s makes its slots from its KV pool and takes no slot "
-                                     "count; --max-running N (the server's max-running) caps the requests that run at once",
-                           o.batch, adapter->arch());
-        return 2;
-    }
-    if (pooled == 0 && o.max_running > 0) {
-        basalt::log::error("basalt", "--max-running %d: %s runs a fixed number of slots: --batch N (the server's parallel)",
-                           o.max_running, adapter != nullptr ? adapter->arch() : "this model");
+    if (pooled == 0 && o.max_running > 1) {
+        basalt::log::error("basalt", "--max-running %d: %s runs one slot", o.max_running, adapter != nullptr ? adapter->arch() : "this model");
         return 2;
     }
     if (pooled > 0) o.batch = o.max_running > 0 ? o.max_running : o.serve && pooled > 1 ? pooled : 0;
     if (adapter != nullptr)
         if (const std::optional<int> code = adapter->finish_flags(o)) return code;
     if (adapter != nullptr && o.batch > adapter->max_slots()) {
-        basalt::log::error("basalt", "%s %d: %s batches at most %d slots", count_flag, o.batch, adapter->arch(), adapter->max_slots());
+        basalt::log::error("basalt", "--max-running %d: %s batches at most %d slots", o.batch, adapter->arch(), adapter->max_slots());
         return 2;
     }
     if (o.stall_seconds < 0) {
@@ -280,8 +270,8 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
         return 2;
     }
     if (!o.kv_pool && o.batch <= 1) {
-        basalt::log::error("basalt", "--kv-pool off takes %s 2 or more; with one slot leave it out (the default pool backs the "
-                                     "slot's KV as its conversation grows)", count_flag);
+        basalt::log::error("basalt", "--kv-pool off takes --max-running 2 or more; with one slot leave it out (the default pool "
+                                     "backs the slot's KV as its conversation grows)");
         return 2;
     }
     if (!o.lossy.empty()) {

@@ -3,8 +3,8 @@
 Qwen4-MoE is Hugging Face transformers' `qwen4_moe`: the Qwen4-Exp architecture (Gated DeltaNet and QSA layers, hyper-connections,
 per-layer n-gram embeddings, routed experts and a shared one) with the QSA indexer on and widths of its own. It is the
 architecture [Flash-Next](qwen38-flash-next.md) runs, so a Qwen4-MoE pack is a `qwen4exp` pack and builds with
-`-DBASALT_MODELS=qwen4exp`. **It is not validated on real weights**: no official checkpoint is published, and everything
-below was checked against transformers on small randomly initialized models.
+`-DBASALT_MODELS=qwen4exp`. The released checkpoint, Qwen4-35B-A3B, has its own [page](qwen4-35b-a3b.md) with its
+quality and speed; the other widths below were checked against transformers on small randomly initialized models.
 
 ## Pack
 
@@ -37,7 +37,7 @@ and refuses any other, naming the built ones. The kernels that hold those widths
 the active one, so Flash-Next runs the code it always ran. The layer count, the expert count and the indexer's budget come from the
 pack, as do the top-k (1 to 10) and the hash constants of the n-gram embedding.
 
-| | Flash-Next | Qwen4-MoE (transformers defaults) | Qwen4-35B-A3B (provisional config) |
+| | Flash-Next | Qwen4-MoE (transformers defaults) | [Qwen4-35B-A3B](qwen4-35b-a3b.md) |
 | --- | --- | --- | --- |
 | Width, heads | 2560, 24 | 2048, 16 | 2048, 16 |
 | GDN value heads | 48 | 32 | 32 |
@@ -49,10 +49,10 @@ pack, as do the top-k (1 to 10) and the hash constants of the n-gram embedding.
 | Router top-k normalization | yes | `norm_topk_prob` | yes; read from the pack |
 | PLE | the second layer, 160-wide rows | none by default; 128-wide rows on the second layer | the second layer, 128-wide rows |
 
-The Qwen4-35B-A3B row follows a provisional config of the release; its indexer kernels are Flash-Next's 128-wide ones and its attention
+The Qwen4-35B-A3B row is the released checkpoint's config; its indexer kernels are Flash-Next's 128-wide ones and its attention
 kernels Qwen4-MoE's 16-head ones. The routers have warp kernels for 512 or 256 experts and 10 or 8 picks, a generic kernel for any other.
-The 2048-wide shapes run on the generic window path: the fused hyper-connection read, the mid chain and the other Flash-Next-only fast
-paths stay off for them. The drafter runs at their widths (its fused read stays Flash-Next's).
+The 2048-wide shapes read their hyper-connections with the `hc8` kernels (int8 copies, two launches a read); the fused read, the mid
+chain and the other Flash-Next-only fast paths stay off for them. The drafter runs at their widths (its fused read stays Flash-Next's).
 
 ## Parity
 

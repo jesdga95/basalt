@@ -132,7 +132,7 @@ public:
     }
 
     model::TokenNames token_names() const override {
-        return {{"<|ernie:im_end|>", "<|ERNIE_MASK|>"}, "<|ernie:im_start|>", "", "", "assistant"};
+        return {{"<|ernie:im_end|>", "<|ERNIE_MASK|>"}, "<|ernie:im_start|>", "", "", "assistant", ""};
     }
 
 private:

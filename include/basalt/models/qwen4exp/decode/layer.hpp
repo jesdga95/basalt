@@ -357,10 +357,14 @@ uint64_t qsa_prompt_state_carve(const ModelGeometry& g, int64_t max_cells, void*
 void qsa_prompt_state_clear(const QsaState& st, const ModelGeometry& g, void* stream);
 /// A queued copy of device memory between two sessions' cards (`dst`, `src`, bytes); false when it could not be queued.
 using DeviceCopy = std::function<bool(void* dst, const void* src, uint64_t bytes)>;
+/// Optional queued 2D pitched copy between two sessions' cards (`rows` rows of `width` bytes); accelerates strided
+/// QsaKvGroup (`page_mul > 1`) transfers when supplied.
+using DeviceCopy2D =
+    std::function<bool(void* dst, size_t dst_pitch, const void* src, size_t src_pitch, size_t width, size_t rows)>;
 /// Copies the K/V and pooled keys of cells [cell0, cell1), and the indexer's tail, spare and block position, from `src`
-/// into `dst` (both whole in VRAM, one format) through `copy`.
+/// into `dst` (both whole in VRAM, one format) through `copy` (and `copy_2d` when a side is strided via QsaKvGroup).
 bool qsa_state_copy_cells(QsaState& dst, const QsaState& src, const ModelGeometry& g, int64_t cell0, int64_t cell1,
-                          const DeviceCopy& copy, std::string& err);
+                          const DeviceCopy& copy, std::string& err, const DeviceCopy2D& copy_2d = {});
 
 // ================================ PER-STAGE TIMING, DEBUG ONLY ================================
 //

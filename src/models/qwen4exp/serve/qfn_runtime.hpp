@@ -2,6 +2,7 @@
 #pragma once
 
 #include "basalt/model/stage_tuner.hpp"
+#include "basalt/models/qwen4exp/decode/dflash2.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "../../../program/serve/state.hpp"
 #include "../load/engine_local.hpp"
@@ -63,6 +64,8 @@ struct Context {
     bool& slot0_is_solo;
     basalt::core::MtpDrafter& mtp;
     const bool& mtp_on;
+    basalt::core::Dflash2Drafter& dflash2;   ///< the block drafter, in place of the MTP (df_on)
+    const bool& df_on;
     const basalt::core::QsaState* const& mtp_kv;
     const int64_t& n_vocab;
     std::optional<basalt::program::grammar::PackVocab>& grammar_vocab;

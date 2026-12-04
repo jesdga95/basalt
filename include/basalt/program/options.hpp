@@ -82,9 +82,8 @@ struct CommonOptions {
     /// --serve runs up to this many sequences at once, one token each per batch window (0 = off).  A request
     /// sent as `BGEN <slot> <max_new> ...` reads its prompt and its first token through the usual path, then
     /// continues in slot <slot> of the batch windows (`BT <slot> <id> [<id> ...]` lines, then `BDONE <slot> ...`).
-    /// A model whose slots come from its KV pool (ModelAdapter::pool_slots) sets it itself: --max-running caps it.
+    /// The model makes its slots from its KV pool (ModelAdapter::pool_slots): --max-running caps them.
     int batch = 0;
-    bool batch_given = false;  ///< --batch on the command line
     /// --max-running N: the most requests a model whose slots come from its KV pool runs at once (vLLM's max_num_seqs;
     /// 0: the model's own most, ModelAdapter::pool_slots)
     int max_running = 0;
@@ -127,7 +126,7 @@ struct CommonOptions {
     int diag_tier_ram = -1, diag_tier_vram = -1;   ///< --diag-tier-ram / --diag-tier-vram: fixed expert-tier sizes
     bool diag_serial_prompt = false;       ///< --diag-serial-prompt: an adapter model reads its prompt one decode step at a time
     std::string diag_logits;               ///< --diag-logits FILE: an adapter model writes the logits of each decoded row
-    bool diag_batch_check = false;         ///< --diag-batch-check: the batch conformance check over --batch (or --max-running) N sessions (model/batch_check.hpp)
+    bool diag_batch_check = false;         ///< --diag-batch-check: the batch conformance check over --max-running N sessions (model/batch_check.hpp)
     bool diag_gpu_check = false;           ///< --diag-gpu-check: the several-GPUs conformance check over --tokens-file (model/gpu_check.hpp)
     bool diag_gpu_same = false;            ///< --diag-gpu-same: gpu-mode split with both stages on one GPU (split_same), the split's bitwise reference
     std::string diag_gpu_trace;            ///< --diag-gpu-trace FILE: the check writes its logits and picks there
@@ -173,6 +172,9 @@ struct CommonOptions {
     /// The token of the role that opens the model's reply after turn_token (the template's TokenNames::reply_role; -1:
     /// none): a boundary that opens the reply is the new turn's header, never the chain's root.
     int64_t reply_role_token = -1;
+    /// The token of the role that opens a system turn after turn_token (TokenNames::system_role; -1: none): the chain's
+    /// root goes past a run of leading system turns, to the end of the last.
+    int64_t system_role_token = -1;
     /// --serve (opt-in): the role token of a short turn the server puts right before the new assistant turn (the
     /// "system" of a trailing reasoning-effort turn).  When the turn before the last <|im_start|> opens with it,
     /// the checkpoint goes in front of that turn instead, so it holds the conversation and not the effort text.

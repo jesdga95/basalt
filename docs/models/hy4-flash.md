@@ -69,12 +69,10 @@ The `hy4flash` architecture (code in `src/models/hy4flash`): 42 layers over four
   | `--kv fp16` | 14.6 KB | 1.8 GiB | 3.6 GiB | 14.3 GiB |
   | `--kv fp8` | 8.6 KB | 1.1 GiB | 2.1 GiB | 8.4 GiB |
 
-- **Elastic caches:** as Flash-Next's. With `--max-context` above 32,768 a session backs its first 32,768 positions at start;
-  the start is refused only when those need more than half the memory the weights leave. A prompt or a generation that needs
-  more positions takes them from the expert tier (its spare slots first, then the slots it lends), and a later prompt that needs
-  fewer gives them back. A prompt whose positions would leave the tier below a prompt chunk's needs is refused with an error and
-  the engine serves the next request. The start line `elastic KV: ...` and `/v1/status` (`context.elastic_kv_ceiling`) give the
-  positions that fit.
+- **KV pool:** every conversation backs its caches, and its slot's rings and logits, from each card's KV pool as it grows
+  ([continuous batching](../architecture/continuous.md)). The pool holds one conversation of the whole `--max-context`; the
+  expert tier gives its copies way to the caches as they grow and takes the room back once idle conversations leave VRAM. A
+  prompt whose positions the pool cannot back is refused.
 - **VRAM:** `--vram-reserve-mib` and `POST /v1/vram` set what stays free, as for DeepSeek.
 
 ## Cards
@@ -88,8 +86,8 @@ refused with the modes it runs.
   refused. An sm_89 peer is taken in a `-DPEER_ADA=ON` build ([older peer card](../configuration/gpus.md#an-older-peer-card)). Best for
   asymmetric pairs (such as a 32 GB main card paired with a 16 GB peer) or three to four cards.
 - **Split:** a two-card layer split: the first card runs embeddings, vision, and layers `0..cut-1`, the second runs layers `cut..41`
-  with the output head, sampling, and the DFly2 drafter; each card runs its own expert tier over one shared CPU expert pool, and
-  `--parallel N` batch slots work across both cards. The automatic cut weights each routed layer by its share of both cards' leftover
+  with the output head, sampling, and the DFly2 drafter; each card runs its own expert tier over one shared CPU expert pool and
+  its own KV pool, and the slots work across both cards. The automatic cut weights each routed layer by its share of both cards' leftover
   expert VRAM so both cards balance expert hit rates; a cut past layer 25 is refused while drafting (the drafter reads target layers
   25..41 on the second card). Best for two symmetric smaller Blackwell cards (such as two 16 GB cards), where splitting dense weights,
   caches, and expert slots raises per-layer VRAM residency over `peer`; on a single 32 GB card or strongly asymmetric dual-GPU setups,
@@ -97,7 +95,8 @@ refused with the modes it runs.
 
 ## Long prompts
 
-- Chunks are up to 16,384 tokens, halved to fit memory. Inside a chunk the attention runs in steps of 2,048 rows.
+- Chunks are up to 16,384 tokens, halved to fit memory. Inside a chunk the attention runs in steps of 2,048 rows; the window
+  layers' rings and the indexer's rows of the last positions take a step's rows 256 at a time, so a slot's rings stay small.
 - A prompt of 1,024 tokens or more borrows only the tier slots its buffers and the expert ring need; the ring copies the next
   layer's experts to the card while a layer computes. The slots it leaves keep their experts, and the next turn finds them. A
   shorter prompt keeps the card's slots and puts its buffers beside them; the CPU takes RAM experts of 8 rows or fewer.
@@ -128,11 +127,13 @@ basalt hy4flash: drafter: 5 layers reading target layers 25..41, 0.66 GiB on the
 
 ## Parallel slots
 
-`--parallel N` starts N sessions, each with its own caches, rings and drafter context, over the shared expert tier(s) and forward
-scratch (in both `peer` and `split` modes). Secondary slots start dormant — their rings, caches, and drafter state allocate only when
-a slot first serves a request, and idle slots park and trim their elastic KV back down so `--parallel N` with a long `--max-context`
-does not pin unused VRAM. The busy slots decode together, one pass of up to 8 rows ([batched decoding](../architecture/batching.md)); a
-request alone in its slot gives the tokens it gives with `--parallel 1`.
+Slots come from the KV pool, up to 64 ([continuous batching](../architecture/continuous.md)); `--max-running N` (the server's
+`max-running`) caps them. An idle slot holds
+nothing: its rings, logits and drafter are made with its first position and go with its last. The busy slots decode together
+in batch windows of up to 64 rows, the experts of a window asked of the tier once for all its rows, so an expert's weights are
+read once for every row that routed to it. A prompt reads alone, the other slots waiting between its chunks (its chunks lend
+the expert tier and the CPU pool). With experts in RAM a row's expert can run on the card in a batch and on the CPU alone, so
+a request's tokens are not guaranteed the same alone and batched (as DeepSeek's).
 
 ## Images
 

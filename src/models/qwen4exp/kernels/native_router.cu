@@ -22,6 +22,7 @@
 // SOFTWARE.
 #include "basalt/models/qwen4exp/kernels/native_router.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "resident_plan.cuh"
 #include <cuda_runtime.h>
 #include <cfloat>
 #include <cmath>
@@ -42,16 +43,10 @@ __device__ __forceinline__ float warp_max(float value) {
     return value;
 }
 // REG = experts / 32 (16: 512 experts, 8: 256), KT = experts picked
+// one token's selection by one warp (`lane` its lane)
 template <int REG, int KT, bool NORM>
-__launch_bounds__(256, 1)
-__global__ void route(const float* __restrict__ logits, int32_t* __restrict__ ids,
-                      float* __restrict__ weights) {
-    pdl_wait();
-    // Preserve the pinned 32x8 block geometry; only row zero is active here.
-    // blockIdx.x = the token (a multi-token launch; 0 for the single one)
-    logits += (size_t) blockIdx.x * (REG * 32); ids += (size_t) blockIdx.x * KT; weights += (size_t) blockIdx.x * KT;
-    if (threadIdx.y != 0) return;
-    const int lane = threadIdx.x;
+__device__ __forceinline__ void route_row(const float* __restrict__ logits, int32_t* __restrict__ ids,
+                                          float* __restrict__ weights, int lane) {
     float values[REG];
 #pragma unroll
     for (int i = 0; i < REG; ++i) values[i] = logits[lane + i * 32];
@@ -99,10 +94,36 @@ __global__ void route(const float* __restrict__ logits, int32_t* __restrict__ id
     const float inverse_selected_sum = 1.0f / selected_sum;
     if (lane < KT) weights[lane] = NORM ? selected * inverse_selected_sum : selected;   // !NORM: the softmax probabilities as they are
 }
+template <int REG, int KT, bool NORM>
+__launch_bounds__(256, 1)
+__global__ void route(const float* __restrict__ logits, int32_t* __restrict__ ids,
+                      float* __restrict__ weights) {
+    pdl_wait();
+    // Preserve the pinned 32x8 block geometry; only row zero is active here.
+    // blockIdx.x = the token (a multi-token launch; 0 for the single one)
+    if (threadIdx.y != 0) return;
+    route_row<REG, KT, NORM>(logits + (size_t) blockIdx.x * (REG * 32), ids + (size_t) blockIdx.x * KT,
+                             weights + (size_t) blockIdx.x * KT, threadIdx.x);
+}
+// The window's rows routed by the warps of one block (warp w takes rows w, w + 32, ...), then the block plans them
+// (resident_plan's kernel, the same plan): one launch where there were two
+template <int REG, int KT, bool NORM>
+__launch_bounds__(kResidentPlanMax, 1)
+__global__ void route_plan(const float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ weights,
+                           int n_tok, ResidentPlanArgs p) {
+    pdl_wait();
+    for (int t = (int) threadIdx.y; t < n_tok; t += (int) blockDim.y)
+        route_row<REG, KT, NORM>(logits + (size_t) t * (REG * 32), ids + (size_t) t * KT, weights + (size_t) t * KT,
+                                 threadIdx.x);
+    __syncthreads();   // the ids the block wrote, read back by other threads of the block
+    resident_plan_block((int) (threadIdx.y * blockDim.x + threadIdx.x), ids, n_tok * KT, KT, p.res, p.n_expert,
+                        p.cache_base, p.slot_off, p.blob, p.plan, p.capx, nullptr, 0, p.plan_err);
+}
 // The residency-biased router: the weights are `route`'s, the selection ranks the resident experts' probabilities times
-// `boost`. One warp a token.
+// `boost`. One warp a token.  `logits` (the router kernel's output) is not __restrict__: nvcc may hoist a restrict
+// const pointer's loads (ld.global.nc) above pdl_wait.
 __launch_bounds__(32, 1)
-__global__ void route_prior(const float* __restrict__ logits, ResidentTabs held, float boost, int32_t* __restrict__ ids,
+__global__ void route_prior(const float* logits, ResidentTabs held, float boost, int32_t* __restrict__ ids,
                             float* __restrict__ weights, unsigned long long* counts) {
     pdl_wait();
     logits += (size_t) blockIdx.x * 512; ids += (size_t) blockIdx.x * 10; weights += (size_t) blockIdx.x * 10;
@@ -207,6 +228,14 @@ RouteFn route_fn(int n_expert, int k, bool norm) {
     if (n_expert == 256 && k == 10) return norm ? route<8, 10, true> : route<8, 10, false>;
     return nullptr;
 }
+using RoutePlanFn = void (*)(const float*, int32_t*, float*, int, ResidentPlanArgs);
+RoutePlanFn route_plan_fn(int n_expert, int k, bool norm) {
+    if (n_expert == 512 && k == 10) return norm ? route_plan<16, 10, true> : route_plan<16, 10, false>;
+    if (n_expert == 256 && k == 8) return norm ? route_plan<8, 8, true> : route_plan<8, 8, false>;
+    if (n_expert == 512 && k == 8) return norm ? route_plan<16, 8, true> : route_plan<16, 8, false>;
+    if (n_expert == 256 && k == 10) return norm ? route_plan<8, 10, true> : route_plan<8, 10, false>;
+    return nullptr;
+}
 }
 bool native_router_supported(int64_t n_expert, int64_t k) { return route_fn((int) n_expert, (int) k, true) != nullptr; }
 void native_router(const float* logits, int32_t* ids, float* weights, int n_expert, int k, void* stream) {
@@ -228,6 +257,20 @@ void native_router_multi(const float* logits, int32_t* ids, float* weights, int 
         !valid(weights, (size_t) n_tok * k * 4))
         throw std::invalid_argument("native router (multi) requires a stream and aligned [n,experts]/[n,k] buffers");
     launch_pdl(fn, dim3((unsigned) n_tok), dim3(32, 8), 0, static_cast<cudaStream_t>(stream), logits, ids, weights);
+    const auto error = cudaGetLastError();
+    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+}
+void native_router_plan(const float* logits, int32_t* ids, float* weights, int n_tok, int n_expert, int k, bool norm,
+                        const ResidentPlanArgs& plan, void* stream) {
+    const RoutePlanFn fn = route_plan_fn(n_expert, k, norm);
+    if (fn == nullptr) throw std::invalid_argument("native router (plan): not built for these experts and picks");
+    if (!stream || n_tok < 1 || n_tok * k > kResidentPlanMax || !valid(logits, (size_t) n_tok * n_expert * 4) ||
+        !valid(ids, (size_t) n_tok * k * 4) || !valid(weights, (size_t) n_tok * k * 4) || plan.plan == nullptr ||
+        plan.res == nullptr)
+        throw std::invalid_argument("native router (plan) requires a stream, aligned buffers, a plan and at most 1024 entries");
+    launch_pdl(fn, dim3(1), dim3(32, kResidentPlanMax / 32), 0, static_cast<cudaStream_t>(stream), logits, ids, weights,
+               n_tok, plan);
+    static_assert(kRoutePlanMax == kResidentPlanMax, "the router's plan is resident_plan's block");
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
