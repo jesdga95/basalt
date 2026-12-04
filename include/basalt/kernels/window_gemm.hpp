@@ -92,7 +92,7 @@ void workspace_need(const Call& c, std::size_t& partial_floats, std::size_t& tic
 /// 128, W 16-byte aligned.  NVFP4: W in planes, rows a multiple of 128.  K a multiple of k_chunk(fmt).
 void gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stream);
 
-/// The multiple of K a call in format f takes (its kernels' chunk).
+/// The smallest multiple of K a call in format f can take (its kernels' narrowest chunk).
 int k_chunk(Format f);
 
 }  // namespace basalt::kernels::wgemm

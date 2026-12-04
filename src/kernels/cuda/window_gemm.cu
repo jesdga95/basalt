@@ -274,6 +274,7 @@ const Kernel& kernel_for(const Call& c, int nt) {
 }  // namespace
 
 int k_chunk(Format f) {
+    if (f == Format::F8) return detail::f8(2, 1).ch;   // the fewest warps, the narrowest K an F8 call can take
     Call c{};
     c.fmt = f;
     return kernel_for(c, 1).ch;
