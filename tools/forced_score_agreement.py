@@ -65,6 +65,7 @@ def session(binary: str, args: list[str], out_path: Path, script: list[str]) -> 
     finally:
         if proc.poll() is None:
             proc.kill()
+        err.close()
     return got
 
 
@@ -81,51 +82,52 @@ def main() -> int:
 
     ids = read_ids(Path(a.tokens_file))
     import tempfile
-    scratch = Path(tempfile.mkdtemp(prefix="basalt-" + "forced"))
+    with tempfile.TemporaryDirectory(prefix="basalt-forced") as tmp:
+        scratch = Path(tmp)
 
-    # 1. the new build generates the stream
-    gen = session(a.new, ["--model", a.model, *engine_args], scratch / "forced-new.out",
-                  [f"GEN {a.tokens} temperature=0 {','.join(str(i) for i in ids)}"])
-    stream = []
-    for line in gen:
-        if line.startswith("T "):
-            stream.append(int(line.split()[1]))
-    if not stream:
-        print("the new build generated nothing")
-        return 2
-    print(f"  the stream: {len(stream)} tokens")
-
-    # 2. both builds score that exact stream (teacher forced)
-    forced = ids + stream
-    outs = {}
-    for tag, binary in (("ref", a.ref), ("new", a.new)):
-        out_file = scratch / f"forced-score-{tag}.tsv"
-        if out_file.exists():
-            out_file.unlink()
-        args = ["--model", a.model, *engine_args, "--ppl-out", str(out_file)]
-        session(binary, args, scratch / f"forced-{tag}.out",
-                [f"GEN 1 temperature=0 score={a.score_from} score_top=256 {','.join(str(i) for i in forced)}"])
-        outs[tag] = out_file
-
-    # 3. the comparison
-    rows = {}
-    for tag in ("ref", "new"):
-        got = {}
-        if not outs[tag].exists():
-            print(f"  the {tag} build wrote no score file")
+        # 1. the new build generates the stream
+        gen = session(a.new, ["--model", a.model, *engine_args], scratch / "forced-new.out",
+                      [f"GEN {a.tokens} temperature=0 {','.join(str(i) for i in ids)}"])
+        stream = []
+        for line in gen:
+            if line.startswith("T "):
+                stream.append(int(line.split()[1]))
+        if not stream:
+            print("the new build generated nothing")
             return 2
-        for line in outs[tag].read_text().splitlines():
-            parts = line.split("\t")
-            if len(parts) < 4:
-                continue
-            pos = int(parts[0])
-            alts = {}
-            for f in parts[4:]:
-                if ":" in f:
-                    tid, _, val = f.partition(":")
-                    alts[int(tid)] = float(val)
-            got[pos] = {"target": int(parts[1]), "nll": float(parts[2]), "alts": alts}
-        rows[tag] = got
+        print(f"  the stream: {len(stream)} tokens")
+
+        # 2. both builds score that exact stream (teacher forced)
+        forced = ids + stream
+        outs = {}
+        for tag, binary in (("ref", a.ref), ("new", a.new)):
+            out_file = scratch / f"forced-score-{tag}.tsv"
+            if out_file.exists():
+                out_file.unlink()
+            args = ["--model", a.model, *engine_args, "--ppl-out", str(out_file)]
+            session(binary, args, scratch / f"forced-{tag}.out",
+                    [f"GEN 1 temperature=0 score={a.score_from} score_top=256 {','.join(str(i) for i in forced)}"])
+            outs[tag] = out_file
+
+        # 3. the comparison
+        rows = {}
+        for tag in ("ref", "new"):
+            got = {}
+            if not outs[tag].exists():
+                print(f"  the {tag} build wrote no score file")
+                return 2
+            for line in outs[tag].read_text().splitlines():
+                parts = line.split("\t")
+                if len(parts) < 4:
+                    continue
+                pos = int(parts[0])
+                alts = {}
+                for f in parts[4:]:
+                    if ":" in f:
+                        tid, _, val = f.partition(":")
+                        alts[int(tid)] = float(val)
+                got[pos] = {"target": int(parts[1]), "nll": float(parts[2]), "alts": alts}
+            rows[tag] = got
 
     common = sorted(set(rows["ref"]) & set(rows["new"]))
     if not common:

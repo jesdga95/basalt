@@ -43,7 +43,7 @@ def run_one(binary: str, args: list[str], ids: list[int], tokens: int, top: int,
                 break
         else:
             return []
-        proc.stdin.write(f"GEN {tokens} temperature=0 logprobs={top} {",".join(str(i) for i in ids)}\n")
+        proc.stdin.write(f"GEN {tokens} temperature=0 logprobs={top} {','.join(str(i) for i in ids)}\n")
         proc.stdin.flush()
         # the engine prints the logprobs on a P line and the token on a T line, one pair per generated token
         pending: dict | None = None
@@ -80,6 +80,7 @@ def run_one(binary: str, args: list[str], ids: list[int], tokens: int, top: int,
     finally:
         if proc.poll() is None:
             proc.kill()
+        err.close()
     return rows
 
 
@@ -97,15 +98,16 @@ def main() -> int:
 
     ids = read_ids(Path(a.tokens_file))
     import tempfile
-    scratch = Path(tempfile.mkdtemp(prefix="basalt-" + "distagr"))
-    ref = run_one(a.ref, args, ids, a.tokens, a.top, scratch / "distagr-ref.err")
-    if not ref:
-        print("the reference engine gave nothing")
-        return 2
-    new = run_one(a.new, args, ids, a.tokens, a.top, scratch / "distagr-new.err")
-    if not new:
-        print("the new engine gave nothing")
-        return 2
+    with tempfile.TemporaryDirectory(prefix="basalt-distagr") as tmp:
+        scratch = Path(tmp)
+        ref = run_one(a.ref, args, ids, a.tokens, a.top, scratch / "distagr-ref.err")
+        if not ref:
+            print("the reference engine gave nothing")
+            return 2
+        new = run_one(a.new, args, ids, a.tokens, a.top, scratch / "distagr-new.err")
+        if not new:
+            print("the new engine gave nothing")
+            return 2
     if len(ref) != len(new):
         print(f"the two runs gave different lengths: {len(ref)} and {len(new)}")
         return 2
