@@ -90,6 +90,9 @@ __device__ __forceinline__ void cp16(void* dst, const void* src) {
 __device__ __forceinline__ void cp8(void* dst, const void* src) {
     asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" ::"r"(saddr(dst)), "l"(src));
 }
+__device__ __forceinline__ void cp4(void* dst, const void* src) {
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"(saddr(dst)), "l"(src));
+}
 __device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
 __device__ __forceinline__ void cp_wait0() { asm volatile("cp.async.wait_group 0;\n" ::); }
 __device__ __forceinline__ void ldsm_x2(unsigned& a, unsigned& b, unsigned addr) {
@@ -537,7 +540,6 @@ struct SplitSmem {
             float mxs[4 * UHEADS], sums[4 * UHEADS];
         } fin;
     };
-    int rows[N];   // the stage's pool rows (-1: past the query's width)
 };
 // INT8: two CTAs an SM (sm_120 has 100 KiB of shared memory an SM, 1 KiB of it reserved per CTA); the D warps' logits
 // go through each warp's expired K slice (NInfer's ReuseKeyTile) to stay within it
@@ -578,69 +580,83 @@ __global__ void __launch_bounds__(256, 2)
     }
     __syncthreads();
 
+    // Each sequence-warp pair (warps 2·seq and 2·seq+1) owns its 16 keys end to end: it fetches their rows, stages and
+    // decodes them, and runs QK and PV on them. The stage loop therefore syncs only the pair (a 64-thread named
+    // barrier), never the CTA. Both warps hold the pair's rows (lane L: key L%16), so no rows go through shared memory.
+    // immediate barrier ids: a register id makes the compiler reserve all sixteen, one CTA an SM
+    const auto pair_sync = [&]() {
+        switch (seq) {
+            case 0: asm volatile("bar.sync 1, 64;\n" ::: "memory"); break;
+            case 1: asm volatile("bar.sync 2, 64;\n" ::: "memory"); break;
+            case 2: asm volatile("bar.sync 3, 64;\n" ::: "memory"); break;
+            default: asm volatile("bar.sync 4, 64;\n" ::: "memory"); break;
+        }
+    };
+    const int first_key = seq * 16;
     // the stage's rows, fetched a stage ahead (the cell, then the page table: dependent loads)
     auto fetch = [&](int start) {
         int row = -1;
-        if (t < N && start + t < end) {
-            const int cell = __ldg(my + start + t);
+        const int key = start + first_key + (lane & 15);
+        if (key < end) {
+            const int cell = __ldg(my + key);
             const int page = __ldg(p.page_table + cell / page_size);
             row = (page * n_kv_heads + head) * page_size + (cell % page_size);
         }
         return row;
     };
-    auto publish = [&](int row) {
-        if (t < N) s.rows[t] = row;
-        __syncthreads();
-    };
-    auto stage = [&](bool key) {
+    auto stage = [&](bool key, int rows) {
         if constexpr (Q8) {
             const int8_t* codes = key ? p.k_q : p.v_q;
             const uint16_t* sc = key ? p.k_scale : p.v_scale;
-            for (int i = t; i < N * 16; i += 256) {
-                const int row = i / 16, c = i % 16;
-                const int r = s.rows[row];
-                uint8_t* dst = s.c.codes + row * 256 + c * 16;
+            // each D warp stages its own half's codes and scales: the half it decodes for K
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int k = j * 4 + (lane >> 3), c = slice * 8 + (lane & 7);
+                const int r = __shfl_sync(0xffffffffu, rows, k);
+                uint8_t* dst = s.c.codes + (first_key + k) * 256 + c * 16;
                 if (r >= 0) cp16(dst, codes + (size_t) r * 256 + c * 16);
                 else *reinterpret_cast<uint4*>(dst) = make_uint4(0, 0, 0, 0);
             }
-            if (t < N) {
-                const int r = s.rows[t];
-                if (r >= 0) cp8(s.c.scales + t * 4, sc + (size_t) r * 4);
-                else *reinterpret_cast<uint2*>(s.c.scales + t * 4) = make_uint2(0, 0);
+            if (lane < 16) {
+                uint16_t* dst = s.c.scales + (first_key + lane) * 4 + slice * 2;
+                if (rows >= 0) cp4(dst, sc + (size_t) rows * 4 + slice * 2);
+                else *reinterpret_cast<unsigned*>(dst) = 0u;
             }
         } else {
             const uint16_t* pool = key ? p.k_pool : p.v_pool;
             uint16_t* base = s.c.dec + (key ? 0 : N * 256);
-            for (int i = t; i < N * 32; i += 256) {
-                const int row = i / 32, d = (i % 32) * 8;
-                const int r = s.rows[row];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int k = slice * 8 + j, row = first_key + k, d = lane * 8;
+                const int r = __shfl_sync(0xffffffffu, rows, k);
                 uint16_t* dst = base + row * 256 + swz(row, d);
                 if (r >= 0) cp16(dst, pool + (size_t) r * 256 + d);
                 else *reinterpret_cast<uint4*>(dst) = make_uint4(0, 0, 0, 0);
             }
         }
     };
-    auto expand = [&]() {
+    // decodes one D half of the pair's 16 rows (the swizzle stays inside the half)
+    auto expand = [&](int half) {
         if constexpr (Q8) {
-            for (int i = t; i < N * 32; i += 256) {
-                const int row = i / 32, d = (i % 32) * 8;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int row = first_key + j * 2 + (lane >> 4), d = half * 128 + (lane & 15) * 8;
                 const uint2 packed = *reinterpret_cast<const uint2*>(s.c.codes + row * 256 + d);
                 const __half sc = __ushort_as_half(s.c.scales[row * 4 + d / 64]);
                 const __half2 sc2 = __halves2half2(sc, sc);
                 unsigned out[4];
 #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    const unsigned word = (j < 2 ? packed.x : packed.y) ^ 0x80808080u;
-                    const unsigned b = __byte_perm(word, 0x64646464u, (j & 1) ? 0x4342 : 0x4140);
+                for (int i = 0; i < 4; ++i) {
+                    const unsigned word = (i < 2 ? packed.x : packed.y) ^ 0x80808080u;
+                    const unsigned b = __byte_perm(word, 0x64646464u, (i & 1) ? 0x4342 : 0x4140);
                     const unsigned bias = 0x64806480u;
                     const __half2 codes = __hsub2(*reinterpret_cast<const __half2*>(&b),
                                                   *reinterpret_cast<const __half2*>(&bias));
                     const __half2 v = __hmul2(codes, sc2);
-                    out[j] = *reinterpret_cast<const unsigned*>(&v);
+                    out[i] = *reinterpret_cast<const unsigned*>(&v);
                 }
                 *reinterpret_cast<uint4*>(s.c.dec + row * 256 + swz(row, d)) = make_uint4(out[0], out[1], out[2], out[3]);
             }
-            __syncthreads();
         }
     };
 
@@ -649,17 +665,17 @@ __global__ void __launch_bounds__(256, 2)
     for (int n = 0; n < 8; ++n) acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.0f;
     float mx[2] = {-INFINITY, -INFINITY}, smx[2] = {0.0f, 0.0f}, sum[2] = {0.0f, 0.0f};
     constexpr float scale = 1.4426950408889634f / 16.0f;
-    const int first_key = seq * 16;
 
-    publish(fetch(0));
-    stage(true);
+    int rows = fetch(0);
+    stage(true, rows);
     cp_commit();
     int ahead = fetch(N);
     for (int start = 0; start < end; start += N) {
         cp_wait0();
-        __syncthreads();
-        expand();
-        stage(false);
+        pair_sync();   // K arrived (and the previous stage's PV is done with the decoded tile)
+        expand(slice);   // each D warp decodes the K half it staged and reads
+        __syncwarp();   // ... and only then stages V's codes over that half
+        stage(false, rows);
         cp_commit();
         float score[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
@@ -676,22 +692,25 @@ __global__ void __launch_bounds__(256, 2)
         *reinterpret_cast<float4*>(s.c.dec + (first_key + (lane >> 3)) * 256 + slice * 128 + (lane & 7) * 8) =
             make_float4(score[0], score[1], score[2], score[3]);
         cp_wait0();
-        __syncthreads();   // QK done with K in every warp, the partner's logits published, V arrived
+        pair_sync();   // QK done with K in both warps, the partner's logits published, V arrived
         {
             const float4 x = *reinterpret_cast<const float4*>(s.c.dec + (first_key + (lane >> 3)) * 256 +
                                                               (slice ^ 1) * 128 + (lane & 7) * 8);
             // addition is commutative: both D warps hold the same logits
             score[0] += x.x; score[1] += x.y; score[2] += x.z; score[3] += x.w;
         }
-        if constexpr (Q8) __syncthreads();   // the partners' logits are read before V's decode overwrites the tile
 #pragma unroll
         for (int j = 0; j < 4; ++j)
             if (start + first_key + gid + (j / 2) * 8 >= end) score[j] = -INFINITY;
-        expand();
+        // each D warp decodes V into the partner's half: the only bytes of it still read are the partner's logits,
+        // which this warp has just read
+        __syncwarp();
+        expand(slice ^ 1);
+        pair_sync();   // V decoded (and the K area's logits read before the next K lands)
         const uint16_t* vs = s.c.dec + (Q8 ? 0 : N * 256);
         if (start + N < end) {
-            publish(ahead);
-            stage(true);
+            rows = ahead;
+            stage(true, rows);
             cp_commit();
             ahead = fetch(start + 2 * N);
         }
