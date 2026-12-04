@@ -1077,9 +1077,9 @@ class ParallelService(unittest.TestCase):
         self.assertEqual(self.engine.slot_owner, {})
 
     def test_the_session_headers_a_load_balancer_sends_all_count(self):
-        self.start(7)
-        hdrs = ("x-opencode-session-id", "x-llm-flow-id", "x-claude-code-session-id", "x-session-id",
-                "x-session-affinity", "x-grok-conv-id", "x-grok-session-id")
+        self.start(8)
+        hdrs = ("x-opencode-session-id", "x-opencode-session", "x-llm-flow-id", "x-claude-code-session-id",
+                "x-session-id", "x-session-affinity", "x-grok-conv-id", "x-grok-session-id")
         self.together([(lambda h=h, n=n: self.chat_session("turn " * n, {h: "s-" + h}))
                        for n, h in enumerate(hdrs)])
         owners = set(self.engine.slot_owner.values())
