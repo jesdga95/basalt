@@ -6,7 +6,8 @@
 // whose finish may land on another thread than its start), checks the >kMaxSplitMulti batch that ends inside start
 // leaves the pool free again, and that a batch's outputs are the ones a lone run writes.  A watchdog turns a hang
 // (a gate that was never given back) into a failure.  It also checks the tuning of a pool started with a low count:
-// the schedule and the pick, then a pool whose start/finish pairs switch its active count while the outputs stay put.
+// the schedule and the pick, then a pool whose start/finish pairs, or decode-marked run_split_multi_native calls, switch
+// its active count while the outputs stay put.
 //
 //   pool_shared_test [seconds-per-driver]   (default 40 iterations per driver)
 #include "basalt/ggml/ggml.h"
@@ -188,23 +189,34 @@ int main(int argc, char** argv) {
         for (int e = 0; e < NJ; ++e)
             if (my[(size_t) e] != want[(size_t) e]) bad.fetch_add(1);
     }
-    {   // a tuning pool: the warm-up with every worker, then the low count, and at the end one of the two; outputs as a lone run's
+    // a tuning pool, driven by start/finish pairs and by run_split_multi_native marked decode: the warm-up with every
+    // worker, then the schedule's counts, and at the end one of the two; outputs as a lone run's.  Each decode run is
+    // followed by an unmarked one (a prompt's batch), which must not move the schedule.
+    for (const bool pairs : {true, false}) {
         cpu::ExpertPool tp(cpu::PoolCount{8, 3}, cpu::PoolAffinity::All);
         Outs my = alloc_outs();
         std::vector<cpu::ExpertJobMulti> jobs;
         make_jobs(jobs, my);
+        const auto check = [&] {
+            for (int e = 0; e < NJ; ++e)
+                if (my[(size_t) e] != want[(size_t) e]) bad.fetch_add(1);
+            for (auto& v : my) std::fill(v.begin(), v.end(), 0.f);
+        };
         const int runs = cpu::ExpertPool::kTuneRuns * (1 + cpu::ExpertPool::kTuneBlocks);
         for (int r = 0; r < runs; ++r) {
             if (tp.active_workers() != cpu::ExpertPool::tune_count(r, 3, 8)) bad.fetch_add(1);
-            for (auto& v : my) std::fill(v.begin(), v.end(), 0.f);
-            if (tp.start_split_multi_native(fmt, jobs.data(), NJ)) tp.finish_split_multi_native();
-            for (int e = 0; e < NJ; ++e)
-                if (my[(size_t) e] != want[(size_t) e]) bad.fetch_add(1);
+            if (!pairs) tp.run_split_multi_native(fmt, jobs.data(), NJ, /*decode=*/true);
+            else if (tp.start_split_multi_native(fmt, jobs.data(), NJ)) tp.finish_split_multi_native();
+            check();
+            if (!pairs) {
+                tp.run_split_multi_native(fmt, jobs.data(), NJ);
+                check();
+            }
             beat.fetch_add(1);
         }
         const int kept = tp.active_workers();
         if (kept != 3 && kept != 8) bad.fetch_add(1);
-        std::printf("  tuning pool kept %d of 8 workers active\n", kept);
+        std::printf("  tuning pool (%s) kept %d of 8 workers active\n", pairs ? "start/finish" : "run_split", kept);
     }
     finished.store(true);
     dog.join();

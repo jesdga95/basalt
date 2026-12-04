@@ -53,6 +53,11 @@ int auto_pool_workers(int worker_cores, int p_cores, int e_cores, bool hybrid, d
     return std::max(1, n);
 }
 
+int auto_pool_low_workers(int worker_cores, int p_cores, int e_cores, bool hybrid, double cpu_quota) {
+    const int low = auto_pool_workers(worker_cores, p_cores, e_cores / 2, hybrid, cpu_quota, PoolAffinity::Auto);
+    return low < auto_pool_workers(worker_cores, p_cores, e_cores, hybrid, cpu_quota, PoolAffinity::Auto) ? low : 0;
+}
+
 PoolCount start_pool_workers(int given, bool affinity_given, PoolAffinity affinity) {
     if (given > 0) return {given};
     const CpuTopology topo = detect_cpu_topology(true);
@@ -63,9 +68,7 @@ PoolCount start_pool_workers(int given, bool affinity_given, PoolAffinity affini
     const double quota = cgroup_cpu_quota();
     const int n = auto_pool_workers(cores, topo.p_cores, topo.e_cores, topo.is_hybrid, quota, pick);
     if (affinity_given) return {n};
-    // the same count with half the E-cores, which the pool measures against n (equal off a hybrid CPU)
-    const int low = auto_pool_workers(cores, topo.p_cores, topo.e_cores / 2, topo.is_hybrid, quota, pick);
-    return {n, low < n ? low : 0};
+    return {n, auto_pool_low_workers(cores, topo.p_cores, topo.e_cores, topo.is_hybrid, quota)};
 }
 
 namespace {
@@ -923,10 +926,14 @@ void ExpertPool::finish_split_multi_native() {
     if (batch_held_.exchange(false, std::memory_order_acq_rel)) batch_gate_.release();
 }
 
-void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n) {
+void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n, bool decode) {
     core::window_clock::Timer t(core::window_clock::Part::cpu_offload);
     batch_gate_.acquire();   // one batch at a time, whoever drives the pool
+    const auto t0 = std::chrono::steady_clock::now();
     run_split_multi_native_locked(f, jobs, n);
+    if (decode && tune_low_ > 0 && n > 0)
+        tune_step(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(),
+                  (double) n * (double) f.bytes);
     batch_gate_.release();
 }
 
