@@ -76,18 +76,18 @@ RTX 5090 at 400 W, `--kv int8`, `--max-context 262144`, one request at a time (`
 
 | Test | MTP on (`--spec 8`) | MTP off (`--spec 0`) | DFlash 2 (`--drafter dflash2`) | Qwen3.6-35B-A3B, MTP on |
 | --- | ---: | ---: | ---: | ---: |
-| Decode, conversation | 347 | 246 | 320 | 588 |
-| Decode, structured output | 496 | 254 | 340 | 1,058 |
-| Decode, prose | 303 | 247 | 254 | 553 |
+| Decode, conversation | 357 | 270 | 325 | 588 |
+| Decode, structured output | 523 | 275 | 363 | 1,058 |
+| Decode, prose | 306 | 268 | 269 | 553 |
 | Prompt read, 16K tokens | 16,390 | | | 25,645 |
 
-Draft acceptance with MTP on: 73% conversation (2.0 tokens a window), 67% structured output (3.8), 63% prose (1.7).
+Draft acceptance with MTP on: 65% conversation (2.0 tokens a window), 68% structured output (3.8), 59% prose (1.6).
 
 Concurrent greedy requests of 256 tokens, aggregate tok/s:
 
 | Requests | 1 | 8 | 32 | 64 |
 | --- | ---: | ---: | ---: | ---: |
-| Qwen4-35B-A3B | 332 | 771 | 973 | 988 |
+| Qwen4-35B-A3B | 332 | 827 | 1,027 | 1,034 |
 | Qwen3.6-35B-A3B | | 1,362 | 2,266 | 2,084 |
 
 On the RTX 5060 Ti alone: 104 tok/s conversation, 139 structured output, 100 prose.
