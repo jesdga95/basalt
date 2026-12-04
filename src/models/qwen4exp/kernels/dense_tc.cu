@@ -12,6 +12,7 @@
 // per thread, issued S - 1 chunks ahead across tile boundaries, the first ones before the grid dependency wait:
 // weights are constant).  The q8_1 columns are read through L1.
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/core/device.hpp"
 #include "basalt/kernels/pdl.hpp"
 
@@ -44,6 +45,8 @@ template<> struct Fmt<23> { static constexpr int SB = 136; };
 template<> struct Fmt<21> { static constexpr int SB = 110; };
 template<> struct Fmt<11> { static constexpr int SB = 110; };
 template<> struct Fmt<42> { static constexpr int SB = 72; };   // four 64-value Q2_0 blocks
+// the int8-row form: a row's codes alone (256 a super-block), its FP32 scale past the matrix's codes, applied to the sum
+template<> struct Fmt<kNativeI8Row> { static constexpr int SB = 256; };
 
 // a staged row of a slot: two super-blocks from the 16-byte unit holding their first byte, padded to an odd number
 // of 16-byte units so the eight rows a load touches fall in different banks
@@ -236,6 +239,16 @@ __device__ __forceinline__ void half_sb_terms(float (&acc)[4], const uint8_t* co
         }
 #pragma unroll
         for (int q = 0; q < 4; ++q) acc[q] += dd[q >> 1] * part[q];
+    } else if constexpr (TYPE == kNativeI8Row) {   // 32 codes a block; 4-byte aligned
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int j = 4 * n + i;
+            int d[4];
+            mma_k32(d, ld32(p[0] + 32 * j + 4 * t), ld32(p[1] + 32 * j + 4 * t), ld32(p[0] + 32 * j + 16 + 4 * t),
+                    ld32(p[1] + 32 * j + 16 + 4 * t), x.b0[i], x.b1[i]);
+#pragma unroll
+            for (int q = 0; q < 4; ++q) acc[q] = fmaf(x.d8[i][q & 1], (float) d[q], acc[q]);
+        }
     } else if constexpr (TYPE == 8) {   // Q8_0: d, qs[32] per block; 2-byte aligned (the odd blocks' codes 4-byte)
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
@@ -352,6 +365,16 @@ __device__ __forceinline__ void half_sb_terms(float (&acc)[4], const uint8_t* co
 }
 #endif
 
+// a row's sum as stored: the int8-row form's times the row's scale (past the n_out rows of row_bytes codes)
+__device__ __forceinline__ float i8row_out(float v, const uint8_t* w, int n_out, size_t row_bytes, int row) {
+    return __fmul_rn(v, __ldg(reinterpret_cast<const float*>(w + (size_t) n_out * row_bytes) + row));
+}
+template<int TYPE>
+__device__ __forceinline__ float dtc_out(float v, const uint8_t* w, int n_out, size_t row_bytes, int row) {
+    if constexpr (TYPE == kNativeI8Row) return i8row_out(v, w, n_out, row_bytes, row);
+    else return v;
+}
+
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
 // block blk of nblk; smem: smem_bytes<TYPE, S, MT, KS>() bytes, 128-byte aligned
 template<int TYPE, int S, int MT, int KS>
@@ -444,7 +467,7 @@ __device__ __forceinline__ void dense_tc_block(int blk, int nblk, uint8_t* smem,
                     const float vq = ((rr[0] + rr[16 * kMaxCols]) + rr[32 * kMaxCols]) + rr[48 * kMaxCols];
                     v = q == 0 ? vq : v + vq;
                 }
-                y[(size_t) col * n_out + row0 + row] = v;
+                y[(size_t) col * n_out + row0 + row] = dtc_out<TYPE>(v, w, n_out, row_bytes, row0 + row);
             }
         }
     }
@@ -578,7 +601,7 @@ __device__ __forceinline__ void dense_tc_tile_block(int blk, int nblk, uint8_t* 
                 constexpr int WS = 16 * kMaxCols;   // one warp's sums
                 const float v = ((rr[0] + rr[4 * WS]) + (rr[WS] + rr[5 * WS])) +
                                 ((rr[2 * WS] + rr[6 * WS]) + (rr[3 * WS] + rr[7 * WS]));
-                y[(size_t) col * n_out + row0 + row] = v;
+                y[(size_t) col * n_out + row0 + row] = dtc_out<TYPE>(v, w, n_out, row_bytes, row0 + row);
             }
         }
         __syncthreads();   // the sums are read
@@ -699,7 +722,7 @@ __device__ __forceinline__ void dense_tc_one_block(int blk, uint8_t* smem, const
                 for (int j = 1; j < NG; ++j) v += rr[(4 * j + q) * WS];
                 h[q] = v;
             }
-            y[(size_t) col * n_out + row0 + row] = (h[0] + h[1]) + (h[2] + h[3]);
+            y[(size_t) col * n_out + row0 + row] = dtc_out<TYPE>((h[0] + h[1]) + (h[2] + h[3]), w, n_out, row_bytes, row0 + row);
         }
     }
 }
@@ -731,7 +754,8 @@ struct PairMat {
     int type, n_out;
 };
 __host__ __device__ constexpr int sb_bytes(int type) {
-    return type == 12 ? 144 : type == 13 ? 176 : type == 14 ? 210 : type == 21 ? 110 : type == 8 ? 272 : 136;
+    return type == 12 ? 144 : type == 13 ? 176 : type == 14 ? 210 : type == 21 ? 110 : type == 8 ? 272 :
+           type == kNativeI8Row ? 256 : 136;
 }
 // with Q3_K, Q2_0 and Q8_0 (dense_tc_pair_kernel's LQ build)
 __host__ __device__ constexpr int sb_bytes_lq(int type) {
@@ -898,6 +922,7 @@ __device__ __forceinline__ void dense_tc_pair_block(int blk, int nblk, uint8_t* 
                 case 11: pair_terms_xr<11>(acc, rowA, rowB, wp, hb, n, t, nchunk, xs, grid); break;
                 case 42: pair_terms_xr<42>(acc, rowA, rowB, wp, hb, n, t, nchunk, xs, grid); break;
                 case 8: pair_terms_xr<8>(acc, rowA, rowB, wp, hb, n, t, nchunk, xs, grid); break;
+                case kNativeI8Row: pair_terms_xr<kNativeI8Row>(acc, rowA, rowB, wp, hb, n, t, nchunk, xs, grid); break;
                 default: pair_terms_xr<23>(acc, rowA, rowB, wp, hb, n, t, nchunk, xs, grid); break;
             }
         } else if constexpr (XR) {
@@ -917,6 +942,7 @@ __device__ __forceinline__ void dense_tc_pair_block(int blk, int nblk, uint8_t* 
                 case 11: pair_terms<11>(acc, rowA, rowB, wp, hb, n, g, t, x, nb32, nchunk, ncols, grid); break;
                 case 42: pair_terms<42>(acc, rowA, rowB, wp, hb, n, g, t, x, nb32, nchunk, ncols, grid); break;
                 case 8: pair_terms<8>(acc, rowA, rowB, wp, hb, n, g, t, x, nb32, nchunk, ncols, grid); break;
+                case kNativeI8Row: pair_terms<kNativeI8Row>(acc, rowA, rowB, wp, hb, n, g, t, x, nb32, nchunk, ncols, grid); break;
                 default: pair_terms<23>(acc, rowA, rowB, wp, hb, n, g, t, x, nb32, nchunk, ncols, grid); break;
             }
         } else {
@@ -947,7 +973,8 @@ __device__ __forceinline__ void dense_tc_pair_block(int blk, int nblk, uint8_t* 
                 constexpr int WS = 16 * kMaxCols;   // one warp's sums
                 const float v = ((rr[0] + rr[4 * WS]) + (rr[WS] + rr[5 * WS])) +
                                 ((rr[2 * WS] + rr[6 * WS]) + (rr[3 * WS] + rr[7 * WS]));
-                m.y[(size_t) col * m.n_out + row0 + row] = v;
+                m.y[(size_t) col * m.n_out + row0 + row] =
+                    LQ && m.type == kNativeI8Row ? i8row_out(v, m.w, m.n_out, row_bytes, row0 + row) : v;
             }
         }
         if (!DB) __syncthreads();   // the sums are read (DB: the next tile writes the other buffer)
@@ -1113,7 +1140,8 @@ void launch(const void* w, const void* x, float* y, int n_in, int n_out, int nco
 #ifndef FZ_DEV_ONLY   // host side: another translation unit (the mid chain) takes only the device code
 
 bool dense_tc_supported(int t, int n_in) noexcept {
-    return n_in > 0 && n_in % 512 == 0 && (t == 12 || t == 13 || t == 14 || t == 23 || t == 11 || t == 42 || t == 8);
+    return n_in > 0 && n_in % 512 == 0 &&
+           (t == 12 || t == 13 || t == 14 || t == 23 || t == 11 || t == 42 || t == 8 || t == kNativeI8Row);
 }
 
 bool dense_tc_supported(int t, int n_in, int n_out, const void* w) noexcept {
@@ -1122,6 +1150,7 @@ bool dense_tc_supported(int t, int n_in, int n_out, const void* w) noexcept {
 }
 
 bool dense_tc_type_on(int t) noexcept {
+    if (t == kNativeI8Row) return true;
     constexpr int m = 255;   // Q4_K, Q5_K, Q6_K, IQ4_XS, IQ3_S, Q3_K, Q2_0, Q8_0
     return (m & (t == 12 ? 1 : t == 13 ? 2 : t == 14 ? 4 : t == 23 ? 8 : t == 21 ? 16 : t == 11 ? 32 : t == 42 ? 64 : t == 8 ? 128 : 0)) != 0;
 }
@@ -1155,6 +1184,7 @@ static void dense_tc_tile(int type, const void* w, const void* x, float* y, int 
         case 11: launch<11>(w, x, y, n_in, n_out, ncols, s); break;
         case 42: launch<42>(w, x, y, n_in, n_out, ncols, s); break;
         case 8: launch<8>(w, x, y, n_in, n_out, ncols, s); break;
+        case kNativeI8Row: launch<kNativeI8Row>(w, x, y, n_in, n_out, ncols, s); break;
         default: launch<23>(w, x, y, n_in, n_out, ncols, s); break;
     }
     const cudaError_t e = cudaGetLastError();
@@ -1174,7 +1204,9 @@ void dense_tc(int type, const void* w, const void* x, float* y, int n_in, int n_
 }
 
 bool dense_tc_pair_supported(int t0, int t1, int n_in) noexcept {
-    auto ok = [&](int t) { return t == 12 || t == 13 || t == 14 || t == 21 || t == 23 || t == 11 || t == 42 || t == 8; };
+    auto ok = [&](int t) {
+        return t == 12 || t == 13 || t == 14 || t == 21 || t == 23 || t == 11 || t == 42 || t == 8 || t == kNativeI8Row;
+    };
     if (!ok(t0) || !ok(t1) || n_in <= 0 || n_in % 512 != 0) return false;
     const int tb = 16 * (n_in / 256) * std::max(sb_bytes_lq(t0), sb_bytes_lq(t1));
     return 128 + 8 * 16 * kMaxCols * 4 + 2048 + 2 * tb <= 99 * 1024;
@@ -1202,7 +1234,8 @@ static void dense_tc_pair_tile(int t0, const void* w0, float* y0, int n_out0, in
                          "dense_tc_pair");
         attr[dev].store(true, std::memory_order_release);
     }
-    const bool lq = t0 == 11 || t0 == 42 || t0 == 8 || t1 == 11 || t1 == 42 || t1 == 8;
+    auto lq_type = [](int t) { return t == 11 || t == 42 || t == 8 || t == kNativeI8Row; };
+    const bool lq = lq_type(t0) || lq_type(t1);
     // each warp's x fragments in registers across its tiles, and two warp-sum buffers where the block is alone on its
     // SM either way
     const bool xr = (g_pair & 2) && n_in <= 3072;

@@ -72,10 +72,18 @@ void native_q8_0_mmvq_heads(const void* weights, const void* x_q8_1, float* y, i
                             void* stream);
 
 // The int8-row form (kNativeI8Row as a native type): int8 codes [n_out][n_in], then one FP32 scale per row (the pack's
-// dense_i8 copies). The planes' chain (native_q8_planes_mmvq) with the row's scale as every block's d_w: bitwise the
-// same at every column count, and segments the same as their own calls. n_in a multiple of 256.
+// dense_i8 copies). The planes' chain (native_q8_planes_mmvq) with every block's d_w 1, then the sum times the row's
+// scale: bitwise the same at every column count, and segments the same as their own calls. n_in a multiple of 256.
 constexpr int kNativeI8Row = 1001;
 void native_i8row_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
+/// Up to 3 int8-row matrices of one input (each its own allocation, 16-byte aligned) in one launch where the columns are
+/// at most 3 and n_in a multiple of 512, else a native_i8row_mmvq each: the same bits as native_i8row_mmvq either way.
+struct I8RowMat {
+    const void* w;
+    float* y;
+    int n_out;
+};
+void native_i8row_mmvq_multi(const I8RowMat* mats, int n, const void* x_q8_1, int n_in, int ncols, void* stream);
 void native_i8row_mmvq_segments(const void* weights, int total_rows, const Q80Segments& seg, int n_in, int ncols,
                                 void* stream);
 

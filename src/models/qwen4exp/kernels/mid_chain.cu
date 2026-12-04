@@ -207,7 +207,10 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
                     const float* rr2 = gred + row * kMaxCols + col;
                     constexpr int WS = 16 * kMaxCols;
                     const float v = ((rr2[0] + rr2[4 * WS]) + (rr2[WS] + rr2[5 * WS])) + ((rr2[2 * WS] + rr2[6 * WS]) + (rr2[3 * WS] + rr2[7 * WS]));
-                    y[(size_t) col * no + row0 + row] = v;
+                    if (ty == kNativeI8Row)   // times the row's scale, past the matrix's codes
+                        y[(size_t) col * no + row0 + row] = i8row_out(v, ps.tile(k) < P_NTQ ? P.lwq : P.lwz, no, row_bytes, row0 + row);
+                    else
+                        y[(size_t) col * no + row0 + row] = v;
                 }
             }
             barn(2 + gi, 256);
@@ -503,6 +506,7 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
                     }
                     bov = (h[0] + h[1]) + (h[2] + h[3]);
                 }
+                if (P.geo.to == kNativeI8Row) bov = i8row_out(bov, P.lwo, O_NOUT, P.geo.orow, ot * 16 + row);
                 P.lbo[(size_t) col * O_NOUT + ot * 16 + row] = bov;
             }
         }
@@ -550,8 +554,9 @@ constexpr int kMidCtas = R_CTA0 + R_HV;   // the grid that keeps the tuned split
 constexpr int kMidMinCtas = 16;
 using MFn = void (*)(MP);
 bool type_ok(int t) { return t == 8 || t == 12 || t == 13 || t == 14 || t == 21 || t == 23; }
-// Q8_0 has its own instance: all three types Q8_0, not the stamping build
+// Q8_0 has its own instance: all three types Q8_0, not the stamping build; so has the int8-row form
 bool types_ok(const MidChainArgs& a) {
+    if (a.type_q == kNativeI8Row && a.type_z == kNativeI8Row && a.type_o == kNativeI8Row) return I8ROW_FITS && a.stamps == nullptr;
     if (!type_ok(a.type_q) || !type_ok(a.type_z) || !type_ok(a.type_o)) return false;
     const int n8 = (a.type_q == 8) + (a.type_z == 8) + (a.type_o == 8);
     return n8 == 0 || (n8 == 3 && a.stamps == nullptr);
@@ -559,7 +564,7 @@ bool types_ok(const MidChainArgs& a) {
 
 // One kernel per (window rows, projection types) for the projection type triples of the packs, and the generic one (the
 // types picked at run time) for any other.
-#define MID_TRIPLES X(14, 14, 14) X(23, 21, 12) X(8, 8, 8)
+#define MID_TRIPLES X(14, 14, 14) X(23, 21, 12) X(8, 8, 8) X(kNativeI8Row, kNativeI8Row, kNativeI8Row)
 template <int T>
 MFn mid_pick_t(int q, int z, int o) {
 #define X(a, b, c) if (q == a && z == b && o == c) return k_mid<T, a, b, c, false>;

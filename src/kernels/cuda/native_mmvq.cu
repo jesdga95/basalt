@@ -2467,7 +2467,7 @@ namespace {
 struct Q8Planes {
     const int8_t* codes;
     const half* scales;       // per 32 values of a row, or
-    const float* row_scales;  // one per row (the int8-row form: every block's d_w is the row's scale)
+    const float* row_scales;  // one per row (the int8-row form: every block's d_w is 1, the sum times the row's scale)
 };
 
 
@@ -2577,7 +2577,7 @@ __global__ void __launch_bounds__(32 * CG * RW / MT) native_q8p_chain_kernel(Q8P
             dxf[kb * COLS + c] = __low2float(*reinterpret_cast<const half2*>(xs + c * kQcStride + kb * 36));
         }
         if (w.row_scales != nullptr)
-            for (int i = tid; i < 4 * ROWS; i += NT) dwf[i] = w.row_scales[p.row0 + min(row0 + (i >> 2), p.n_out - 1)];
+            for (int i = tid; i < 4 * ROWS; i += NT) dwf[i] = 1.0f;
         else
             for (int i = tid; i < 4 * ROWS; i += NT) dwf[i] = __half2float(scs[i]);
         __syncthreads();
@@ -2632,10 +2632,11 @@ __global__ void __launch_bounds__(32 * CG * RW / MT) native_q8p_chain_kernel(Q8P
 #pragma unroll
         for (int q = 0; q < 4; ++q) {
             const int row = row0 + 16 * (MT * rt + mi) + g + 8 * (q >> 1), col = 8 * CT * ch + 8 * ct + 2 * t + (q & 1);
-            if (row < p.n_out && col < nc)
-                p.y[(size_t) (c0 + col) * p.n_out + row] = qc_out(
-                    __fadd_rn(__fadd_rn(acc[0][mi][ct][q], acc[1][mi][ct][q]), __fadd_rn(acc[2][mi][ct][q], acc[3][mi][ct][q])),
-                    softcap);
+            if (row < p.n_out && col < nc) {
+                const float v = __fadd_rn(__fadd_rn(acc[0][mi][ct][q], acc[1][mi][ct][q]), __fadd_rn(acc[2][mi][ct][q], acc[3][mi][ct][q]));
+                p.y[(size_t) (c0 + col) * p.n_out + row] =
+                    w.row_scales != nullptr ? __fmul_rn(v, w.row_scales[p.row0 + row]) : qc_out(v, softcap);
+            }
         }
 #elif defined(__CUDA_ARCH__)
     __trap();
@@ -2655,7 +2656,7 @@ __global__ void __launch_bounds__(128) native_q8p_chain_gemv_kernel(Q8Planes w, 
     const int r = p.row0 + (valid ? row : p.n_out - 1);
     const int2* wc = reinterpret_cast<const int2*>(w.codes + (size_t) r * n_in) + q;
     const half* ws = w.scales + (w.row_scales != nullptr ? 0 : (size_t) r * nb);
-    const float wrow = w.row_scales != nullptr ? __ldg(w.row_scales + r) : 0.0f;
+    const float wrow = w.row_scales != nullptr ? __ldg(w.row_scales + r) : 0.0f;   // applied to the sum
     pdl_launch_dependents();
     pdl_wait();
     float acc[NC];
@@ -2665,7 +2666,7 @@ __global__ void __launch_bounds__(128) native_q8p_chain_gemv_kernel(Q8Planes w, 
     for (int kb0 = 0; kb0 < nb; kb0 += 8) {
         const int kbx = kb0 + gi;
         const int2 wq = __ldg(wc + 4 * kbx);
-        const float dw = w.row_scales != nullptr ? wrow : __half2float(__ldg(ws + kbx));
+        const float dw = w.row_scales != nullptr ? 1.0f : __half2float(__ldg(ws + kbx));
 #pragma unroll
         for (int c = 0; c < NC; ++c) {
             const Q81Block* xb = p.x + (size_t) c * nb + kbx;
@@ -2684,7 +2685,77 @@ __global__ void __launch_bounds__(128) native_q8p_chain_gemv_kernel(Q8Planes w, 
         const float a1 = __shfl_down_sync(0xffffffffu, acc[c], 4);
         const float s01 = __fadd_rn(acc[c], a1);   // at lane 0: c0 + c1, at lane 8: c2 + c3
         const float s23 = __shfl_down_sync(0xffffffffu, s01, 8);
-        if (valid && lane == 0) p.y[(size_t) c * p.n_out + row] = qc_out(__fadd_rn(s01, s23), softcap);
+        if (valid && lane == 0)
+            p.y[(size_t) c * p.n_out + row] =
+                w.row_scales != nullptr ? __fmul_rn(__fadd_rn(s01, s23), wrow) : qc_out(__fadd_rn(s01, s23), softcap);
+    }
+}
+
+// The int8-row form up to 3 columns, up to 3 matrices of one input in one launch: the planes' chain above (d_w 1,
+// then the sum times the row's scale), a warp a row streaming it 16 bytes a lane - lane pair i the block i of each 16,
+// so lanes 8 j + 2 c hold chain c's four blocks of the step (added in order by lane c). The steps' loads of a batch go
+// out before any arithmetic, the first batch before the grid dependency wait (the weights do not depend on it).
+struct I8Mats {
+    const int8_t* w[3];
+    const float* s[3];
+    float* y[3];
+    int n_out[3];
+    int end[3];   // a matrix's last block + 1, cumulative
+};
+__device__ __forceinline__ uint4 i8_stream16(const void* p) {
+    uint4 v;
+    asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+    return v;
+}
+template<int NC>
+__global__ void __launch_bounds__(128) native_i8row_gemv_kernel(I8Mats m, const Q81Block* __restrict__ x, int n_in) {
+    const int bx = int(blockIdx.x), k = bx < m.end[0] ? 0 : bx < m.end[1] ? 1 : 2;
+    const int lane = threadIdx.x & 31, row = (bx - (k == 0 ? 0 : m.end[k - 1])) * 4 + int(threadIdx.x >> 5);
+    const int n_out = m.n_out[k], nb = n_in / 32, steps = n_in / 512;
+    const bool valid = row < n_out;
+    const int r = valid ? row : n_out - 1;
+    const uint8_t* wr = reinterpret_cast<const uint8_t*>(m.w[k] + (size_t) r * n_in) + 16 * lane;
+    const int b = lane >> 1, h = lane & 1, src = 2 * (lane & 3);
+    float acc[NC];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) acc[c] = 0.0f;
+    constexpr int B = 8;
+    for (int s0 = 0; s0 < steps; s0 += B) {
+        uint4 wq[B];
+#pragma unroll
+        for (int i = 0; i < B; ++i)
+            if (s0 + i < steps) wq[i] = i8_stream16(wr + (size_t) (s0 + i) * 512);
+        if (s0 == 0) {
+            pdl_launch_dependents();
+            pdl_wait();
+        }
+#pragma unroll
+        for (int i = 0; i < B; ++i) {
+            if (s0 + i >= steps) break;
+            const int kb = (s0 + i) * 16 + b;
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                const Q81Block* xb = x + (size_t) c * nb + kb;
+                const int* u = reinterpret_cast<const int*>(xb->qs) + 4 * h;
+                int v = DP4A(int(wq[i].x), u[0], DP4A(int(wq[i].y), u[1], DP4A(int(wq[i].z), u[2], DP4A(int(wq[i].w), u[3], 0))));
+                v += __shfl_xor_sync(0xffffffffu, v, 1);
+                const float dx = __low2float(xb->ds);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const int vj = __shfl_sync(0xffffffffu, v, src + 8 * j);
+                    const float dj = __shfl_sync(0xffffffffu, dx, src + 8 * j);
+                    acc[c] = fmaf(dj, float(vj), acc[c]);
+                }
+            }
+        }
+    }
+    const float sc = valid ? __ldg(m.s[k] + row) : 0.0f;
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {   // lane i holds chain i: (c0 + c1) + (c2 + c3)
+        const float s01 = __fadd_rn(acc[c], __shfl_down_sync(0xffffffffu, acc[c], 1));
+        const float s23 = __shfl_down_sync(0xffffffffu, s01, 2);
+        if (valid && lane == 0) m.y[k][(size_t) c * n_out + row] = __fmul_rn(__fadd_rn(s01, s23), sc);
     }
 }
 
@@ -2771,6 +2842,40 @@ void native_q8_planes_mmvq_segments(const void* planes, int total_rows, const Q8
     launch_check();
 }
 
+void native_i8row_mmvq_multi(const I8RowMat* mats, int n, const void* x_q8_1, int n_in, int ncols, void* stream) {
+    if (n < 1 || n > 3) throw std::invalid_argument("native_i8row_mmvq_multi takes 1 to 3 matrices");
+    validate_planes_shape(n_in, ncols, 32);
+    validate_pointer(x_q8_1);
+    validate_stream(stream);
+    if (ncols > 3 || n_in % 512 != 0) {   // the tensor-core tiles (or the 8-block steps): the same chain, a launch each
+        for (int i = 0; i < n; ++i) native_i8row_mmvq(mats[i].w, x_q8_1, mats[i].y, n_in, mats[i].n_out, ncols, stream);
+        return;
+    }
+    I8Mats m{};
+    int end = 0;
+    for (int i = 0; i < 3; ++i) {
+        const int k = i < n ? i : n - 1;
+        validate_pointer(mats[k].w);
+        validate_pointer(mats[k].y);
+        if (mats[k].n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
+        if (((uintptr_t) mats[k].w & 15) != 0) throw std::invalid_argument("native MMVQ: int8 rows must be 16-byte aligned");
+        if (i < n) end += (mats[k].n_out + 3) / 4;
+        m.w[i] = static_cast<const int8_t*>(mats[k].w);
+        m.s[i] = reinterpret_cast<const float*>(m.w[i] + std::size_t(mats[k].n_out) * n_in);
+        m.y[i] = mats[k].y;
+        m.n_out[i] = mats[k].n_out;
+        m.end[i] = end;
+    }
+    const auto* x = static_cast<const Q81Block*>(x_q8_1);
+    const auto s = static_cast<cudaStream_t>(stream);
+    switch (ncols) {
+    case 1: launch_pdl(native_i8row_gemv_kernel<1>, dim3(unsigned(end)), dim3(128), 0, s, m, x, n_in); break;
+    case 2: launch_pdl(native_i8row_gemv_kernel<2>, dim3(unsigned(end)), dim3(128), 0, s, m, x, n_in); break;
+    default: launch_pdl(native_i8row_gemv_kernel<3>, dim3(unsigned(end)), dim3(128), 0, s, m, x, n_in); break;
+    }
+    launch_check();
+}
+
 void native_i8row_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
     validate_planes_shape(n_in, ncols, 32);
     if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
@@ -2780,6 +2885,11 @@ void native_i8row_mmvq(const void* weights, const void* x_q8_1, float* y, int n_
     validate_stream(stream);
     const auto* codes = static_cast<const int8_t*>(weights);
     const auto* rs = reinterpret_cast<const float*>(codes + std::size_t(n_out) * n_in);
+    if (ncols <= 3 && n_in % 512 == 0 && ((uintptr_t) weights & 15) == 0) {
+        const I8RowMat m{weights, y, n_out};
+        native_i8row_mmvq_multi(&m, 1, x_q8_1, n_in, ncols, stream);
+        return;
+    }
     const int row0 = 0;
     const Q81Block* xs = static_cast<const Q81Block*>(x_q8_1);
     launch_q8p_chain({codes, nullptr, rs}, &row0, &n_out, &xs, &y, 1, n_in, ncols, static_cast<cudaStream_t>(stream), 0.0f);
