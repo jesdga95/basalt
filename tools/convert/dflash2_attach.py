@@ -3,8 +3,8 @@
 DIR holds the drafter's model.safetensors (a DFlash2DraftModel's BF16 tensors: fc, hidden_norm, norm, five layers with
 their two grouped convolutions, the candidate selector) and its config.json.  The file is stored whole; meta.dflash2 records
 where each tensor lies (offsets from the start of the section) and the settings the engine runs it by: the block width, the
-mask token, the target layers whose completed outputs it reads, the sliding window, the attention's causality and the
-selector's rank and candidates.  The embedding and the head are the target's.  No other section moves, and --roll-back
+mask token, the target layers whose completed outputs it reads and the feature it reads there, the sliding window, the
+attention's causality and the selector's rank and candidates.  The embedding and the head are the target's.  No other section moves, and --roll-back
 restores the pack bit for bit.
 """
 from __future__ import annotations
@@ -16,6 +16,10 @@ from pathlib import Path
 from dfly_attach import read_header
 
 SECTION = "dflash2"
+# The feature a drafter was trained on at each target layer: the mean of the completed layer's hyper-connection streams, or
+# the gated mix of them that enters the next layer's attention (SGLang's capture point, so a SpecForge artifact in its
+# format reads that unless its config names another).
+FEATURES = ("hc_mean", "hc_block_input")
 
 
 def die(msg: str):
@@ -65,6 +69,10 @@ def dflash2_record(path: Path, cfg: dict, hidden: int, vocab: int, n_layers: int
     if float(cfg.get("partial_rotary_factor", 1.0)) != 1.0 or (cfg.get("rope_scaling") or {}).get("rope_type", "default") != "default":
         die("the engine runs plain RoPE over the whole head")
     targets = [int(x) for x in dc["target_layer_ids"]]
+    features = dc.get("target_feature_reduction") or (
+        "hc_block_input" if (cfg.get("specforge_artifact") or {}).get("format") == "sglang" else "hc_mean")
+    if features not in FEATURES:
+        die(f"dflash_config.target_feature_reduction is {features}; the engine reads {' or '.join(FEATURES)}")
     if not targets or any(not 0 <= t < n_layers - 1 for t in targets):
         die(f"target layers {targets} do not fit the target's {n_layers} layers")
     head, base = read_header(path)
@@ -84,7 +92,7 @@ def dflash2_record(path: Path, cfg: dict, hidden: int, vocab: int, n_layers: int
     return {
         "section": SECTION, "format": "safetensors", "bytes": path.stat().st_size, "layers": layers,
         "block": int(dc.get("block_size") or cfg["block_size"]), "mask_token_id": int(dc["mask_token_id"]),
-        "target_layers": targets, "window": int(cfg["sliding_window"]), "causal": bool(cfg.get("is_causal", False)),
+        "target_layers": targets, "features": features, "window": int(cfg["sliding_window"]), "causal": bool(cfg.get("is_causal", False)),
         "heads": int(cfg["num_attention_heads"]), "kv_heads": int(cfg["num_key_value_heads"]),
         "head_dim": int(cfg["head_dim"]), "ff": int(cfg["intermediate_size"]),
         "rope_theta": float(cfg["rope_theta"]), "eps": float(cfg.get("rms_norm_eps", 1e-6)),
