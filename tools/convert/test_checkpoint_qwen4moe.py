@@ -470,6 +470,139 @@ class StandalonePackTest(unittest.TestCase):
             self.assertEqual(meta["tensors"]["blk.3.attn_q.weight"]["shape"], [spec.hidden, spec.q_rows])
 
 
+class DenseInt8Test(unittest.TestCase):
+    """--dense-i8: the dense projections as int8 with an FP16 scale per row per 128 inputs, in the GGUF row order of
+    the tensors they stand for; beside them (both, also added to a pack with --into) or in their place (only)."""
+
+    def setUp(self):
+        import copy
+        cfg = copy.deepcopy(FIXTURE["base"])
+        cfg["config"].get("text_config", cfg["config"])["shared_expert_intermediate_size"] = 128   # whole int8 blocks
+        FIXTURE["i8"] = cfg
+        self.addCleanup(FIXTURE.pop, "i8")
+
+    def check(self, pack: Path, ck: Path):
+        import ggufq
+        mf = ModelFile(str(pack))
+        meta = json.loads(mf.read("meta"))
+        rec = meta["dense_i8"]
+        self.assertEqual((rec["section"], rec["only_copy"]), ("dense_i8", False))
+        self.assertEqual(rec["block"], "row")
+        sdt = {"fp32": "<f4", "fp16": "<f2"}[rec["scale"]]
+        self.assertEqual(mf.section("dense_i8")[1], rec["bytes"])
+        sec = np.frombuffer(mf.read("dense_i8"), np.uint8)
+        names = set(rec["tensors"])
+        for n in ("blk.0.attn_qkv.weight", "blk.0.ssm_out.weight", "blk.3.attn_q.weight", "blk.3.indexer.k_proj.weight",
+                  "blk.1.ffn_down_shexp.weight", "blk.2.hc_attn_down.weight", "blk.2.hc_ffn_up.weight"):
+            self.assertIn(n, names)            # rows / columns in the GGUF value-head order for the first two
+        self.assertFalse([n for n in names if not n.startswith("blk.")])
+        g_off, _ = mf.section("gguf")
+        for name, r in rec["tensors"].items():
+            k, n = r["in"], r["out"]
+            self.assertEqual(r["offset"] % 256, 0)
+            codes = sec[r["offset"]:r["offset"] + k * n].view(np.int8).reshape(n, k)
+            sc = sec[r["scales_offset"]:r["scales_offset"] + np.dtype(sdt).itemsize * n].view(sdt)
+            got = codes.astype(np.float32) * sc.astype(np.float32)[:, None]
+            t = meta["tensors"][name]
+            raw = np.fromfile(str(pack), np.uint8, count=t["bytes"], offset=g_off + t["offset"])
+            if t["type"] == "BF16":
+                want = (raw.view("<u2").astype(np.uint32) << 16).view(np.float32).reshape(n, k)
+                q, sq = C.i8_quantize(want, rec["scale"])
+                self.assertTrue(np.array_equal(codes, q), name)
+                self.assertTrue(np.array_equal(sc, sq), name)
+            else:
+                want = ggufq.dequantize(raw, getattr(ggufq.GGMLQuantizationType, t["type"])).reshape(n, k)
+            err = np.linalg.norm(got - want) / np.linalg.norm(want)
+            self.assertLess(err, 0.05, name)     # Q6_K's rounding; a misplaced row or column would be about 1.4
+            self.assertEqual(r["scales_zero"] + r.get("scales_subnormal", 0), 0, name)
+        x = C.CheckpointDense(C.Checkpoint(ck)).values("blk.3.attn_q.weight")
+        q, _ = C.i8_quantize(x, rec["scale"])
+        r = rec["tensors"]["blk.3.attn_q.weight"]
+        self.assertTrue(np.array_equal(sec[r["offset"]:r["offset"] + q.size].view(np.int8).reshape(q.shape), q))
+
+    def convert(self, tmp, *args):
+        run = subprocess.run([sys.executable, str(Path(__file__).resolve().parent / "convert.py"), *map(str, args),
+                              "--workers", "2"], capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stderr + run.stdout)
+
+    def test_beside_built_with_the_pack_and_added_to_one(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp) / "ck"
+            d.mkdir()
+            spec, _ = build(d, "i8")
+            tokenizer_files(d, spec.vocab)
+            one, two = Path(tmp) / "one.basalt", Path(tmp) / "two.basalt"
+            self.convert(tmp, "--checkpoint", d, "--out", one, "--dense-i8", "both")
+            self.check(one, d)
+            self.assertEqual(json.loads(ModelFile(str(one)).read("meta"))["dense_i8"]["block"], "row")
+            self.convert(tmp, "--checkpoint", d, "--out", two)
+            before = two.read_bytes()
+            undo = Path(tmp) / "undo"
+            self.convert(tmp, "--dense-i8", "both", "--into", two, "--checkpoint", d, "--undo-dir", undo)
+            self.check(two, d)
+            self.assertEqual(ModelFile(str(two)).read("dense_i8"), ModelFile(str(one)).read("dense_i8"))
+            self.convert(tmp, "--roll-back", "--into", two, "--undo-dir", undo)
+            self.assertEqual(two.read_bytes(), before)
+
+    def test_fp16_scales(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp) / "ck"
+            d.mkdir()
+            spec, _ = build(d, "i8")
+            tokenizer_files(d, spec.vocab)
+            one = Path(tmp) / "one.basalt"
+            self.convert(tmp, "--checkpoint", d, "--out", one, "--dense-i8", "both", "--dense-i8-scale", "fp16")
+            self.assertEqual(json.loads(ModelFile(str(one)).read("meta"))["dense_i8"]["scale"], "fp16")
+            self.check(one, d)
+
+    def test_only_copy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp) / "ck"
+            d.mkdir()
+            spec, _ = build(d, "i8")
+            tokenizer_files(d, spec.vocab)
+            out = {m: Path(tmp) / f"{m}.basalt" for m in ("both", "only")}
+            for m, path in out.items():
+                self.convert(tmp, "--checkpoint", d, "--out", path, "--dense-i8", m)
+            both, only = (ModelFile(str(out[m])) for m in ("both", "only"))
+            self.assertEqual(both.read("dense_i8"), only.read("dense_i8"))
+            mb, mo = (json.loads(m.read("meta")) for m in (both, only))
+            gone = set(mb["dense_i8"]["tensors"])
+            self.assertIn("blk.3.attn_q.weight", gone)
+            self.assertIn("blk.3.indexer.q_proj.weight", gone)
+            self.assertIn("blk.2.hc_attn_down.weight", gone)
+            gone = {n for n in gone if ".hc_" not in n}             # the BF16 mixing matrices stay for hc8
+            self.assertEqual(set(mo["tensors"]), set(mb["tensors"]) - gone)
+            self.assertTrue(mo["dense_i8"]["only_copy"])
+            self.assertLess(only.section("gguf")[1], both.section("gguf")[1])
+            self.assertEqual(only.read("hc8"), both.read("hc8"))
+
+    def test_rounding_against_the_stored_scale(self):
+        x = np.zeros((2, 256), np.float32)
+        x[0, :4] = [127.0, -63.5, 0.5, -0.5]
+        x[1, 0], x[1, 200] = 254.0, 1.0
+        q, s = C.i8_quantize(x)
+        self.assertEqual((s.dtype, s.tolist()), (np.float32, [1.0, 2.0]))     # one scale per row
+        self.assertEqual(q[0, :4].tolist(), [127, -64, 0, 0])      # ties to even
+        self.assertEqual((q[1, 0], q[1, 200]), (127, 0))
+        y = np.zeros((1, 128), np.float32)
+        y[0, :2] = [1.0, 0.3]
+        q16, s16 = C.i8_quantize(y, "fp16")
+        t = np.float32(np.float16(np.float32(1.0) / np.float32(127)))
+        self.assertEqual((s16.dtype, q16[0, :2].tolist()), (np.float16, [min(127, int(np.rint(1.0 / t))),
+                                                                       int(np.rint(np.float32(0.3) / t))]))
+        z, sz = C.i8_quantize(np.full((1, 128), 1e-12, np.float32), "fp16")      # underflows FP16: codes 0
+        self.assertEqual((sz.tolist(), int(np.abs(z).max())), ([0.0], 0))
+
+    def test_mtp_dense_without_the_replaced_tensors(self):
+        data = bytes(range(256)) * 3 + b"\xaa" * 10
+        index = "a q8_0 1 2 0 100\nb bf16 1 3 256 300\nc f32 1 4 768 10\n"
+        out, idx = C.filter_mtp_dense(data, index, {"a"})
+        self.assertEqual(idx.decode(), "b bf16 1 3 0 300\nc f32 1 4 512 10\n")
+        self.assertEqual(out[:300], data[256:556])
+        self.assertEqual(out[512:522], data[768:778])
+
+
 class Qwen4TokenizerTest(unittest.TestCase):
     """Qwen4's tokenizer.json sets ignore_merges (tiktoken-encoded) and may sit in tokenizer-compat/: the pack names `qwen4`."""
 

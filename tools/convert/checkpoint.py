@@ -429,6 +429,21 @@ class CheckpointExperts:
         self.csf = True
         return (f[0], f[1], f[3]), (x[0], x[1], x[3][0])
 
+    def repack_text(self) -> str:
+        """How a BF16 or FP8 checkpoint's experts were rounded, for meta.checkpoint.experts.repack."""
+        st = self.stats
+        rule = "per 16 the UE4M3 scale of least squared error among half to four times amax / 6, nearest E2M1"
+        if st is not None and st[2] is not None:
+            rule = ("columns rounded in order with error feedback through the inverse of each expert's input second "
+                    "moment (GPTQ, damp 0.01, blocks of 128), each 16 values' UE4M3 scale the one of least weighted "
+                    "squared error among half to four times amax / 6 when its group is reached; gate and up: the "
+                    "layer's routed input correlation scaled by the expert's own mean squares; down: "
+                    + ("the expert's own routed second moment" if st[3] is not None else "the same for its inputs"))
+        elif st is not None:
+            rule += ", each column's error weighed by the mean square of the expert's routed inputs"
+        return ("dequantized and quantized to NVFP4" + (" against calibration statistics (--expert-stats)" if st else "")
+                + ": matrix scale amax / (6 * 448), " + rule)
+
     def layout_text(self) -> bytes:
         return S.nvfp4_layout_text(self.n_expert, self.total, self.layout)
 
@@ -794,6 +809,154 @@ class CheckpointDense:
             if isinstance(b, str):
                 raise S.ConvertError(f"{name}: {b}")
             yield b
+
+
+I8_ALIGN = 256
+F16_MIN_NORMAL = 2.0 ** -14
+I8_SCALE_TYPES = {"fp32": np.float32, "fp16": np.float16}
+
+
+def i8_quantize(x: np.ndarray, scale: str = "fp32") -> tuple[np.ndarray, np.ndarray]:
+    """Rows [rows, K] float32 -> (int8 codes [rows, K], one scale per row [rows] as `scale`, fp32 or fp16): symmetric,
+    a row scaled by amax / 127 rounded to the scale type, the codes rounded against that stored scale to nearest with
+    ties to even and clamped to 127 (a zero scale's codes are 0)."""
+    sq = (np.abs(x).max(1) / np.float32(127)).astype(I8_SCALE_TYPES[scale])
+    s = sq.astype(np.float32)
+    q = np.clip(np.rint(x / np.where(s > 0, s, 1)[:, None]), -127, 127) * (s > 0)[:, None]
+    return q.astype(np.int8), sq
+
+
+def _i8_job(args):
+    """Rows [row0, row0 + rows) of a projection in the order the pack stores it -> (int8 codes bytes, scales [rows])."""
+    src, ne0, src_rows, row0, rows, kind, first, base, (k_heads, v_heads, head), scale = args
+    idx = np.arange(row0, row0 + rows)
+    if kind == "rows":
+        idx = S.gdn_index(src_rows, first, v_heads, k_heads, head)[idx]
+    x = _source_rows(src, ne0, src_rows, idx + base)
+    if kind == "cols":
+        x = x[:, S.gdn_index(ne0, 0, v_heads, k_heads, head)]
+    x = np.ascontiguousarray(x, dtype=np.float32)
+    if not np.isfinite(x).all():
+        return "a non-finite value"
+    q, sc = i8_quantize(x, scale)
+    return q.tobytes(), sc
+
+
+class DenseInt8:
+    """The `dense_i8` section: the dense projections as int8 for the engine's int8 GEMMs. The layers' projections the
+    gguf section stores as Q6_K or Q8_0 and the QSA indexer's q and k (GGUF names, rows in the GGUF order), and the
+    draft layer's projections mtp/dense stores as Q8_0 (named `mtp.` + their mtp/dense name, rows as stored), and the
+    hyper-connections' down and up matrices (beside their BF16 copies, which stay). Per
+    tensor, I8_ALIGN-aligned: the codes [out][in] row-major, then one scale per row [out], FP32 or FP16. `record()` is
+    meta.dense_i8; `replaced` names the gguf and `mtp_replaced` the mtp/dense tensors it stands in for."""
+
+    SECTION = "dense_i8"
+
+    def __init__(self, dense: CheckpointDense, scale: str = "fp32"):
+        if scale not in I8_SCALE_TYPES:
+            raise S.ConvertError(f"an int8 scale is fp32 or fp16, not {scale}")
+        self.dense, self.scale = dense, scale
+        self.scale_bytes = np.dtype(I8_SCALE_TYPES[scale]).itemsize
+        self.plan = []        # (name, in, out, job source)
+        self.replaced, self.mtp_replaced = [], []
+        for name, t in dense.tensors.items():
+            if not name.startswith("blk.") or not (t.type_name in ("Q6_K", "Q8_0")
+                                                   or name.endswith(("indexer.q_proj.weight", "indexer.k_proj.weight"))):
+                continue      # the token embedding, the head and the small BF16 tensors stay where they are
+            self.plan.append((name, int(t.ne[0]), int(t.ne[1]), ("gguf", name)))
+            self.replaced.append(name)
+        for name, t in dense.tensors.items():      # the hyper-connections' mixing matrices; their BF16 copies stay (hc8)
+            if re.fullmatch(r"blk\.\d+\.hc_(attn|ffn)_(down|up)\.weight", name):
+                self.plan.append((name, int(t.ne[0]), int(t.ne[1]), ("gguf", name)))
+        ck = dense.ck
+        for n in sorted(ck.t):
+            short = n[len("mtp."):] if n.startswith("mtp.") else None
+            short = short[len("layers.0."):] if short and short.startswith("layers.0.") else short
+            if short in S.MTP_Q8:
+                shape = ck.t[n][3]
+                self.plan.append(("mtp." + short, int(np.prod(shape[1:])), int(shape[0]), ("mtp", n)))
+                self.mtp_replaced.append(short)
+        self.tensors, at = {}, 0
+        for name, k, n, _ in self.plan:
+            scales = at + k * n + (-(k * n)) % I8_ALIGN
+            self.tensors[name] = {"offset": at, "in": k, "out": n, "scales_offset": scales}
+            at = scales + self.scale_bytes * n
+            at += (-at) % I8_ALIGN
+        self.total = at
+
+    def jobs(self, k, n, where):
+        d = self.dense
+        if where[0] == "mtp":
+            p, off, dt, shape, _ = d.ck.t[where[1]]
+            if dt == "BF16":
+                src = {"kind": "bf16", "path": str(p), "off": off}
+            else:
+                src, _ = d._source(where[1], dt, shape)
+                if src is None:
+                    raise S.ConvertError(f"{where[1]} is {dt}; the int8 copy reads BF16 or quantized projections")
+            kind, first, base, src_rows = None, 0, 0, n
+        else:
+            t = d.tensors[where[1]]
+            if t.how not in ("id", "vrows", "zrows", "vcols", "split"):
+                raise S.ConvertError(f"{where[1]}: the int8 copy does not take the {t.how} transform")
+            kind = {"vrows": "rows", "zrows": "rows", "vcols": "cols"}.get(t.how)
+            first = d.gdn_first if t.how == "vrows" else 0
+            base = t.rows[0] if t.how == "split" else 0
+            src_rows = int(d.ck.t[t.src][3][0])
+            src = t.qsrc if t.qsrc is not None else {"kind": "bf16", "path": str(d.ck.t[t.src][0]), "off": d.ck.t[t.src][1]}
+        step = max(1, VALUES_PER_JOB // k)
+        for r in range(0, n, step):
+            yield (src, k, src_rows, r, min(step, n - r), kind, first, base, d.gdn, self.scale)
+
+    def chunks(self, pool, depth: int = 64):
+        at = 0
+        for name, k, n, where in self.plan:
+            scales = []
+            for b in bounded_imap(pool, _i8_job, self.jobs(k, n, where), depth):
+                if isinstance(b, str):
+                    raise S.ConvertError(f"{name}: {b}")
+                yield b[0]
+                scales.append(b[1])
+            sq = np.concatenate(scales)
+            rec = self.tensors[name]
+            rec["scales_zero"] = int((sq == 0).sum())
+            if self.scale == "fp16":
+                rec["scales_subnormal"] = int(((sq > 0) & (sq < F16_MIN_NORMAL)).sum())
+            pad = rec["scales_offset"] - rec["offset"] - k * n
+            sc = np.ascontiguousarray(sq, dtype=sq.dtype.newbyteorder("<")).tobytes()      # [out]
+            end = rec["scales_offset"] + len(sc)
+            yield b"\0" * pad + sc + b"\0" * ((-end) % I8_ALIGN)
+            at = end + (-end) % I8_ALIGN
+        assert at == self.total
+
+    def record(self, only: bool) -> dict:
+        return {"section": self.SECTION, "bytes": self.total, "block": "row", "scale": self.scale,
+                "align": I8_ALIGN,
+                "codes": "int8 [out][in] row-major; a layer tensor's rows in the GGUF order of its name, a draft "
+                         "tensor's (mtp. + its mtp/dense name) as mtp/dense stores them",
+                "scales": f"{self.scale} [out]: amax / 127 of each row, rounded to {self.scale}; the codes rounded "
+                          "against it to nearest, ties to even, clamped to +-127",
+                "only_copy": only, "from": "the checkpoint's projections as stored", "tensors": self.tensors}
+
+
+def filter_mtp_dense(data: bytes, index: str, drop) -> tuple[bytes, bytes]:
+    """An mtp/dense section and its index without the tensors named in `drop`, the rest moved up, each still starting at
+    a multiple of 256 (CheckpointMtp's layout)."""
+    out, lines, at = [], [], 0
+    for line in index.splitlines():
+        if not line.strip():
+            continue
+        w = line.split()
+        if w[0] in drop:
+            continue
+        off, size = int(w[4]), int(w[5])
+        pad = (-at) % 256
+        out.append(b"\0" * pad)
+        at += pad
+        out.append(data[off:off + size])
+        lines.append(" ".join(w[:4] + [str(at), str(size)]))
+        at += size
+    return b"".join(out), ("\n".join(lines) + "\n").encode("utf-8")
 
 
 def _source_rows(src, ne0, ne1, rows: np.ndarray) -> np.ndarray:
@@ -1246,7 +1409,7 @@ class CheckpointMtp:
     tuned = None
     tuned_sha256 = None
 
-    def __init__(self, ck: Checkpoint, stats: str | None = None, device: str = "cpu", batch: int = 32):
+    def __init__(self, ck: Checkpoint):
         tc = ck.text
         self.ck = ck
         self.h, self.ff, self.ne = int(tc["hidden_size"]), int(tc["moe_intermediate_size"]), int(tc["num_experts"])

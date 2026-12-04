@@ -209,6 +209,45 @@ def check_dspark(path: Path) -> None:
             die(f"{path}: {t.name} is {t.type_name}, which no decode kernel reads; take the Q8_0 drafter")
 
 
+def add_dense_i8(a) -> None:
+    """--dense-i8 both with --into: the int8 copy of the dense projections joins a qwen4exp pack built from --checkpoint,
+    beside the Q6_K / Q8_0 copies; no other section moves, and --roll-back restores the pack bit for bit."""
+    import multiprocessing
+    import checkpoint as C
+    pack = Path(a.into)
+    if not pack.is_file():
+        die(f"missing input: {pack}")
+    m = ModelFile(str(pack))
+    meta = json.loads(m.read("meta"))
+    if C.DenseInt8.SECTION in m.sections:
+        die(f"{pack} has an int8 dense copy already")
+    try:
+        di8 = C.DenseInt8(C.CheckpointDense(C.Checkpoint(a.checkpoint), True), a.dense_i8_scale)
+    except S.ConvertError as e:
+        die(str(e))
+    for name in di8.replaced:
+        t, rec = meta.get("tensors", {}).get(name), di8.tensors[name]
+        if t is None or [int(d) for d in t["shape"]] != [rec["in"], rec["out"]]:
+            die(f"{pack}: {name} is {t and t['shape']} in the pack, [{rec['in']}, {rec['out']}] in {a.checkpoint}")
+    with tempfile.TemporaryDirectory(dir=pack.parent) as tmp, multiprocessing.Pool(a.workers) as pool:
+        sec = Path(tmp) / "dense_i8.bin"
+        with open(sec, "wb") as f:
+            for b in di8.chunks(pool):
+                f.write(b)
+        if sec.stat().st_size != di8.total:
+            die(f"the int8 copy is {sec.stat().st_size} bytes, its plan {di8.total}")
+        meta["dense_i8"] = di8.record(False)
+        try:
+            append_section(str(pack), di8.SECTION, str(sec),
+                           json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"), a.undo_dir)
+        except (ValueError, FileExistsError) as e:
+            die(str(e))
+    m = ModelFile(str(pack))
+    if not m.verify(di8.SECTION) or not m.verify("meta"):
+        die(f"{pack}: the new sections do not read back as written; --roll-back puts the file back")
+    print(f"done: {pack} is {pack.stat().st_size} bytes, {len(m.names())} sections")
+
+
 def dspark_record(path: Path) -> dict:
     return {"section": "dspark/gguf", "bytes": path.stat().st_size, "architecture": "dflash"}
 
@@ -744,6 +783,10 @@ def from_checkpoint(a) -> None:
             die("a dense qwen4 checkpoint takes no BASE: it has no drafter or vision sections to copy")
         experts = None if is_dense else C.CheckpointExperts(ck, a.expert_stats, a.expert_device, a.expert_batch)
         dense_src = C.CheckpointDense(ck, q6k)
+        dense_i8 = C.DenseInt8(dense_src, a.dense_i8_scale) if a.dense_i8 else None
+        # --dense-i8 only: the int8 copy is the only one; the tensors it stands in for leave gguf and mtp/dense
+        dropped = set(dense_i8.replaced) if a.dense_i8 == "only" else set()
+        mtp_dropped = set(dense_i8.mtp_replaced) if a.dense_i8 == "only" else set()
         # a pack made with a BASE has Flash-Next's n-gram row width; one made from the checkpoint alone has the config's
         # a Qwen4-MoE config may have no per-layer embeddings, or several layers with one n-gram table each
         ple_layers = sorted({int(m.group(1)) for k in ck.t for m in [re.match(r"model\.language_model\.layers\.(\d+)\.ple\.key_proj\.weight$", k)] if m})
@@ -796,6 +839,8 @@ def from_checkpoint(a) -> None:
             t = time.time()
             parts = []
             for n, info in dense_src.tensors.items():
+                if n in dropped:
+                    continue
                 if info.type_name in ("Q8_0", "Q6_K"):
                     parts.append(Stream(info.expected_bytes(), dense_src.chunks(n, pool)))
                 else:
@@ -804,8 +849,10 @@ def from_checkpoint(a) -> None:
                 parts.append(Stream(ple.nbytes, ple.chunks(pool)))
             offs = w.add_parts("gguf", parts, TENSOR_ALIGN)
             job._report("gguf", w.entries[-1][2], time.time() - t)
+            if dense_i8 is not None:
+                job.chunks(dense_i8.SECTION, dense_i8.chunks(pool), dense_i8.total)
             ple_names = ["per_layer_token_embd.weight"] + [f"per_layer_token_embd.{k}.weight" for k in range(1, len(ples))]
-            names = list(dense_src.tensors) + ple_names[:len(ples)]
+            names = [n for n in dense_src.tensors if n not in dropped] + ple_names[:len(ples)]
             tensor_offsets = dict(zip(names, offs))
             tuned_sha = None
             for name in (base.names() if base is not None else ()):
@@ -822,8 +869,17 @@ def from_checkpoint(a) -> None:
                         tuned_sha = h.hexdigest()
                         job.file(name, tuned)
                         continue
+                    if name in ("mtp/dense", "mtp/dense.index") and mtp_dropped:
+                        job.bytes(name, C.filter_mtp_dense(base.read("mtp/dense"), base.read("mtp/dense.index").decode(
+                            "utf-8"), mtp_dropped)[name == "mtp/dense.index"])
+                        continue
                     job.file(name, src, off, size)
-            if ck_mtp is not None:
+            if ck_mtp is not None and mtp_dropped:
+                data = b"".join(ck_mtp.dense_chunks())
+                data, index = C.filter_mtp_dense(data, ck_mtp.dense_index().decode("utf-8"), mtp_dropped)
+                job.bytes("mtp/dense", data)
+                job.bytes("mtp/dense.index", index)
+            elif ck_mtp is not None:
                 job.chunks("mtp/dense", ck_mtp.dense_chunks())
                 job.bytes("mtp/dense.index", ck_mtp.dense_index())
                 job.chunks("mtp/experts", ck_mtp.expert_chunks(pool), ck_mtp.expert_bytes)
@@ -842,10 +898,12 @@ def from_checkpoint(a) -> None:
             for name, _, _, digest in w.entries:
                 if base is not None and name in base.sections and name.startswith(("mtp/", "vision/")) \
                         and not (name == "mtp/dense" and a.mtp_dense) \
+                        and not (name in ("mtp/dense", "mtp/dense.index") and mtp_dropped) \
                         and digest != base.sections[name][2]:
                     die(f"section {name}: the copy's SHA-256 differs from {src}'s")
             tens = {n: {"type": t.type_name, "type_id": t.type_id, "shape": [int(d) for d in t.ne],
-                        "bytes": t.expected_bytes(), "offset": tensor_offsets[n]} for n, t in dense_src.tensors.items()}
+                        "bytes": t.expected_bytes(), "offset": tensor_offsets[n]} for n, t in dense_src.tensors.items()
+                    if n not in dropped}
             for pn, ple in zip(ple_names, ples):
                 tens[pn] = {"type": ple.type_name, "type_id": ple.type_id, "shape": [ple.dim, ple.rows],
                             "bytes": ple.nbytes, "offset": tensor_offsets[pn]}
@@ -863,6 +921,8 @@ def from_checkpoint(a) -> None:
             }
             for k in ("mtp", "vision"):
                 meta[k] = base_meta.get(k)
+            if dense_i8 is not None:
+                meta["dense_i8"] = dense_i8.record(a.dense_i8 == "only")
             if vision:
                 meta["vision"] = vision_meta
             if ck_mtp is not None:
@@ -884,7 +944,7 @@ def from_checkpoint(a) -> None:
                                        "fp8": "weight (E4M3 codes), weight_scale_inv (one scale per 128 x 128 block, "
                                               "the factor the codes are multiplied by)"}[experts.source_form],
                             "repack": "codes and scales unchanged, nibbles moved into 64-value blocks"
-                            if not experts.quantized else "dequantized and quantized to NVFP4: matrix scale amax / (6 * 448), per 16 the UE4M3 scale of least squared error among half to four times amax / 6, nearest E2M1",
+                            if not experts.quantized else experts.repack_text(),
                             "tail": "fp32 {s_gate, s_up, s_down, 0} per expert"},
                 "dense": {"projections": "Q6_K where rows are whole 256-value blocks, else Q8_0" if q6k else "Q8_0",
                           **DENSE_METHODS, "from": {f: srcs.count(f) for f in sorted(set(srcs))},
@@ -1222,6 +1282,15 @@ def main():
                          "float sums in another order, so a few near-tied codes may differ)")
     ap.add_argument("--expert-batch", type=int, default=32, metavar="N",
                     help="with --expert-device cuda: experts rounded at once (32 fits a 32 GB card for Qwen4-35B-A3B)")
+    ap.add_argument("--dense-i8", choices=("both", "only"),
+                    help="qwen4 --checkpoint: the dense projections also as int8 (the dense_i8 section: codes "
+                         "[out][in], then one scale per row [out]; the layers' Q6_K/Q8_0 projections, the indexer's q "
+                         "and k, the draft layer's Q8_0 projections, the hyper-connections' down and up matrices). "
+                         "both: beside their other copies (with --into PACK --undo-dir DIR, added to a qwen4exp pack "
+                         "built from the same checkpoint); only: in their place (the hyper-connections' BF16 copies "
+                         "stay)")
+    ap.add_argument("--dense-i8-scale", choices=("fp32", "fp16"), default="fp32",
+                    help="with --dense-i8: the scales' type (default fp32); the codes are rounded against the stored scale")
     ap.add_argument("--ple-q", choices=("iq4_nl", "q8_0"), default="q8_0",
                     help="the PLE n-gram table's rows: iq4_nl (90 B/row, what the engine calls the model's own format "
                          "and 24 GiB smaller) or q8_0 (170 B/row, the default; the FP8 source is re-rounded either way)")
@@ -1273,6 +1342,12 @@ def main():
     if a.experts_mxfp8 and (not a.checkpoint or a.sections_from):
         ap.error("--experts-mxfp8 goes with a gemma4 --checkpoint")
     a.trunk_bf16 = (a.trunk == "bf16")
+    if a.into and a.dense_i8:
+        if a.dense_i8 != "both" or not a.undo_dir or not a.checkpoint or a.roll_back or a.dspark or a.dfly \
+                or a.drafter or a.out or a.gguf or a.sections_from:
+            ap.error("--dense-i8 with --into takes both, --checkpoint and --undo-dir")
+        add_dense_i8(a)
+        return
     if a.into or a.roll_back or a.undo_dir:
         if not a.into or not a.undo_dir or bool(a.dspark) + bool(a.dfly) + bool(a.drafter) + a.roll_back != 1 or a.out or a.gguf or a.sections_from or a.checkpoint or a.requant_dense_q6k or a.dflash2:
             ap.error("--into takes --undo-dir and one of --dspark, --dfly, --drafter or --roll-back, and nothing else")
@@ -1329,6 +1404,9 @@ def main():
             ap.error(f"missing input: {a.mtp_dense}")
         from_checkpoint(a)
         return
+    if a.dense_i8 and not (a.checkpoint and Path(a.checkpoint).is_dir()
+                               and (a.sections_from or checkpoint_model_type(Path(a.checkpoint)) in Q4.TEXT_TYPES)):
+        ap.error("--dense-i8 goes with a qwen4 --checkpoint")
     if a.checkpoint:
         if a.gguf or a.mmproj or a.mtp_source or a.mtp_dense or a.draft_vocab or a.dense_q8_0 or a.stream_shards \
                 or a.dry_run:
