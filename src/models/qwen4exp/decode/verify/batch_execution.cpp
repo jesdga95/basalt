@@ -119,6 +119,7 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
     *(volatile uint32_t*) h_flagB_ = 0;
     std::atomic_thread_fence(std::memory_order_seq_cst);
     last_t_ = R;
+    in_place_run_ = -1;
     last_nseg_ = S;
     last_batch_ = true;
     ms_host += ms_since(t0);

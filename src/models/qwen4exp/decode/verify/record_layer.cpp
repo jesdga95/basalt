@@ -164,8 +164,15 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             ra.gate_act = g.gdn_gate_silu ? GdnGate::Silu : GdnGate::Sigmoid;
             ma.bo = v_.bo_;
             ma.out = mid_chain_out_exact(ma.type_o, ma.wo);
+            ma.in_place = n == 1 && v_.gdn_in_place_;
             mid_ok = mid_chain_supported(ma);
         }
+    }
+    if (!v_.batch_rec_ && n == 1 && !is_qsa_layer(g, l)) {   // the commit passes the layers the window wrote in place
+        std::vector<uint8_t>& ip = v_.in_place_[v_.ar_off_ ? 1 : 0];
+        const size_t gi = (size_t) gdn_idx[(size_t) l];
+        if (ip.size() <= gi) ip.resize(gi + 1, 0);
+        ip[gi] = mid_ok && ma.in_place ? 1 : 0;
     }
     {
         // the read's first kernel follows a combine, copy or wait: a plain launch, except after the device-planned

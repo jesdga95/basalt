@@ -56,6 +56,7 @@ struct MP {
     TmaDesc stm;                         // rec state [S rows][R_HV * S], box S x S
     unsigned long long* stamps;          // bench: [launch][CTA][point] phase times
     int lay;                             // bench: the launch's index in the stamp buffer
+    int in_place;                        // MidChainArgs::in_place
 };
 // the stamp points
 enum { ST_ENTRY, ST_WAIT, ST_TILE0, ST_PAIR_REL = ST_TILE0 + 7, ST_PZ_REL = ST_PAIR_REL + 2, ST_PAIR_END = ST_PZ_REL + 2, ST_OUT_REQ0, ST_OUT_REQ1,
@@ -332,6 +333,11 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
             if (rg == 0)
                 RS_.oc[rank][t][lane] = (RS_.red_o[rank][0][lane] + RS_.red_o[rank][1][lane] + RS_.red_o[rank][2][lane] + RS_.red_o[rank][3][lane]) * rsqrtf((float) S);
         }
+        if (p.in_place != 0 && T == 1) {   // a one-row window keeps its row: the state after it, where it was read
+            float* sb = const_cast<float*>(a.state) + ((size_t) (rg * RPG) * a.h_v + head) * S + col;
+#pragma unroll
+            for (int r = 0; r < RPG; ++r) sb[r * (size_t) a.h_v * S] = sreg[r];
+        }
         if (rg == 0)   // the sums of squares after the chain (the same butterfly per token)
             for (int t = 0; t < T; ++t) {
                 const float sq_part = sq32(RS_.oc[rank][t][lane]);
@@ -514,6 +520,23 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
         }
         STP(tid == 0, ST_O_DONE);
     }
+    if (p.in_place != 0 && T == 1) {
+        // a one-row window: the conv history after the row ([h1, h2, x0], gdn_conv_commit_n's), once every rec head has
+        // read it (C_REC), from the CTAs with neither an out tile nor a head when there are some, else from all
+        const int idle0 = O_TILES < rec0 ? O_TILES : rec0, n_idle = rec0 - idle0;
+        const int wi = n_idle > 0 ? b - idle0 : b, nw = n_idle > 0 ? n_idle : G;
+        if (wi >= 0 && wi < nw && wi * CT < P.ra.C) {
+            if (tid == 0) spin_ge(&c[C_REC], R_HV);
+            cbar();
+            float* hist = const_cast<float*>(P.ra.state) + (size_t) S * P.ra.h_v * S;
+            for (int ch = wi * CT + tid; ch < P.ra.C; ch += nw * CT) {
+                const float h1 = hist[ch * 3 + 1], h2 = hist[ch * 3 + 2];
+                hist[ch * 3] = h1;
+                hist[ch * 3 + 1] = h2;
+                hist[ch * 3 + 2] = P.ra.qkv[ch];
+            }
+        }
+    }
 #undef STP
 #endif
 }
@@ -678,6 +701,7 @@ void MID_FN(mid_chain)(const MidChainArgs& a, void* stream) {
     p.out = a.out ? 1 : 0;
     p.stamps = a.stamps;
     p.lay = a.ord;
+    p.in_place = a.in_place ? 1 : 0;
     CUtensorMap stm_map;
     if (!tmap_2d(&stm_map, a.rec.state, CU_TENSOR_MAP_DATA_TYPE_FLOAT32, (uint64_t) R_HV * S, S, (uint64_t) R_HV * S * 4, S, S)) {
         basalt::log::error("basalt", "mid_chain: the state's tensor map failed");
