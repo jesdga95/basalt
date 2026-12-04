@@ -154,7 +154,7 @@ struct JoinWord {
 /// a block of layers and the prompt share of those layers.
 class ExpertTier final : public model::PeerHooks {
 public:
-    static constexpr int kMaxK = 384;     ///< distinct experts one lookup holds (a window's rows times their routed experts)
+    static constexpr int kMaxK = 512;     ///< distinct experts one lookup holds (a window's rows times their routed experts, at most a layer's experts)
     static constexpr int kMaxWindow = 8;  ///< rows a Use names (start_cpu_rows / fetch_rows take wider windows)
     static constexpr int kMaxRows = 64;   ///< rows of the widest window the CPU's share quantizes
 

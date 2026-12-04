@@ -195,10 +195,11 @@ How each model sits on the driver: its state, the kernels that read it, its cap 
   launch of its rows over its own state; every other launch takes every row. The Engram's lookups read each row's own
   history on the host.
 - **On the driver:** `batch_captured` is false: the host waits for the router's ids and places each layer's experts between
-  three graphs a layer. The graphs hold no session state (the per-segment launches run between them), so they are keyed by
-  the row count only. `batch_ready` is false for a session holding a picture's rotary table.
-- **Cap:** 8 rows, the experts' group. With frozen tiers every row's pick and logits equal its solo window's.
-- **Checks:** both with the tier frozen and its size pinned (`--diag-tier-frozen --expert-cache N`): each session costs
+  three graphs a layer. The graphs hold no session state (the per-segment launches run between them), so they are the card's,
+  keyed by a row bucket. `batch_ready` is false for a session holding a picture's rotary table.
+- **Cap:** 64 rows; a window wider than a session's own (8) asks the tier once for all its rows. With frozen tiers every row's
+  pick and logits equal its solo window's.
+- **Checks:** both with the tier frozen and its size pinned (`--diag-tier-frozen --expert-cache N`): each running slot costs
   VRAM, so an unpinned tier holds fewer experts at more slots. The serve check runs on one card: with a second card a
   prompt's experts split between the cards by measured rates, so two engine starts can differ (in turn as well); together
   equals alone on two cards too.
