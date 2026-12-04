@@ -378,7 +378,7 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
     # the model's exported template, else the bundled one
     template = files["chat_template.jinja"].decode("utf-8") if "chat_template.jinja" in files else \
         (ROOT / "serve/chat_template.jinja").read_text(encoding="utf-8")
-    dialect = dialect_for(cfg.get("arch"), template)
+    dialect = dialect_for(cfg.get("arch"), template, cfg.get("chat_protocol"))
     svc = Service(engine, tok, Lazy(lambda: dialect.template(template)),
                   model_name=cfg.get("model_name", "basalt"), vision=vision,
                   sampling_defaults=sampling_defaults, fit_max_tokens=a.fit_max_tokens, grammar=a.grammar,
