@@ -524,12 +524,16 @@ struct SplitSmem {
             alignas(16) uint16_t scales[Q8 ? N * 4 : 8];
         } c;
         alignas(16) uint16_t queries[UHEADS * 256];
-        alignas(16) float out[4 * UHEADS * 256];
+        struct {
+            alignas(16) float out[4 * UHEADS * 256];
+            float mxs[4 * UHEADS], sums[4 * UHEADS];
+        } fin;
     };
-    long long rows[N];
-    float4 exch[256];
-    float mxs[4 * UHEADS], sums[4 * UHEADS];
+    int rows[N];   // the stage's pool rows (-1: past the query's width)
 };
+// INT8: two CTAs an SM (sm_120 has 100 KiB of shared memory an SM, 1 KiB of it reserved per CTA); the D warps' logits
+// go through each warp's expired K slice (NInfer's ReuseKeyTile) to stay within it
+static_assert(sizeof(SplitSmem<true>) + 64 <= 50176, "split-D INT8 shared memory past two CTAs an SM");
 
 template <bool Q8, bool GATE>
 __global__ void __launch_bounds__(256, 2)
@@ -568,10 +572,10 @@ __global__ void __launch_bounds__(256, 2)
 
     auto address = [&](int start) {
         if (t < N) {
-            long long row = -1;
+            int row = -1;
             if (start + t < end) {
                 const int cell = __ldg(my + start + t);
-                const long long page = (long long) __ldg(p.page_table + cell / page_size);
+                const int page = __ldg(p.page_table + cell / page_size);
                 row = (page * n_kv_heads + head) * page_size + (cell % page_size);
             }
             s.rows[t] = row;
@@ -584,13 +588,13 @@ __global__ void __launch_bounds__(256, 2)
             const uint16_t* sc = key ? p.k_scale : p.v_scale;
             for (int i = t; i < N * 16; i += 256) {
                 const int row = i / 16, c = i % 16;
-                const long long r = s.rows[row];
+                const int r = s.rows[row];
                 uint8_t* dst = s.c.codes + row * 256 + c * 16;
                 if (r >= 0) cp16(dst, codes + (size_t) r * 256 + c * 16);
                 else *reinterpret_cast<uint4*>(dst) = make_uint4(0, 0, 0, 0);
             }
             if (t < N) {
-                const long long r = s.rows[t];
+                const int r = s.rows[t];
                 if (r >= 0) cp8(s.c.scales + t * 4, sc + (size_t) r * 4);
                 else *reinterpret_cast<uint2*>(s.c.scales + t * 4) = make_uint2(0, 0);
             }
@@ -599,7 +603,7 @@ __global__ void __launch_bounds__(256, 2)
             uint16_t* base = s.c.dec + (key ? 0 : N * 256);
             for (int i = t; i < N * 32; i += 256) {
                 const int row = i / 32, d = (i % 32) * 8;
-                const long long r = s.rows[row];
+                const int r = s.rows[row];
                 uint16_t* dst = base + row * 256 + swz(row, d);
                 if (r >= 0) cp16(dst, pool + (size_t) r * 256 + d);
                 else *reinterpret_cast<uint4*>(dst) = make_uint4(0, 0, 0, 0);
@@ -655,18 +659,20 @@ __global__ void __launch_bounds__(256, 2)
             ldsm_x4(kf, saddr(s.c.dec + r * 256 + swz(r, d)));
             mma(score, kf, qf[k][0], qf[k][1]);
         }
-        s.exch[warp * 32 + lane] = make_float4(score[0], score[1], score[2], score[3]);
+        // the partial logits into this warp's expired K slice (its 16 keys' rows, its half of the dimensions: no other
+        // warp reads it, and the swizzle stays inside the half)
+        __syncwarp();
+        *reinterpret_cast<float4*>(s.c.dec + (first_key + (lane >> 3)) * 256 + slice * 128 + (lane & 7) * 8) =
+            make_float4(score[0], score[1], score[2], score[3]);
         cp_wait0();
         __syncthreads();   // QK done with K in every warp, the partner's logits published, V arrived
         {
-            const float4 x = s.exch[(warp ^ 1) * 32 + lane];
-            // the two halves add in D order (slice 0 first) so both D warps hold the same logits
-            if (slice == 0) {
-                score[0] += x.x; score[1] += x.y; score[2] += x.z; score[3] += x.w;
-            } else {
-                score[0] = x.x + score[0]; score[1] = x.y + score[1]; score[2] = x.z + score[2]; score[3] = x.w + score[3];
-            }
+            const float4 x = *reinterpret_cast<const float4*>(s.c.dec + (first_key + (lane >> 3)) * 256 +
+                                                              (slice ^ 1) * 128 + (lane & 7) * 8);
+            // addition is commutative: both D warps hold the same logits
+            score[0] += x.x; score[1] += x.y; score[2] += x.z; score[3] += x.w;
         }
+        if constexpr (Q8) __syncthreads();   // the partners' logits are read before V's decode overwrites the tile
 #pragma unroll
         for (int j = 0; j < 4; ++j)
             if (start + first_key + gid + (j / 2) * 8 >= end) score[j] = -INFINITY;
@@ -728,28 +734,28 @@ __global__ void __launch_bounds__(256, 2)
 #pragma unroll
         for (int o = 4; o <= 16; o <<= 1) l += __shfl_xor_sync(0xffffffffu, l, o);
         if (gid == 0 && slice == 0) {
-            s.mxs[seq * UHEADS + lid * 2 + h] = l > 0.0f ? smx[h] : -INFINITY;
-            s.sums[seq * UHEADS + lid * 2 + h] = l;
+            s.fin.mxs[seq * UHEADS + lid * 2 + h] = l > 0.0f ? smx[h] : -INFINITY;
+            s.fin.sums[seq * UHEADS + lid * 2 + h] = l;
         }
     }
 #pragma unroll
     for (int n = 0; n < 8; ++n)
 #pragma unroll
         for (int j = 0; j < 4; ++j)
-            s.out[(seq * UHEADS + lid * 2 + j % 2) * 256 + (slice * 8 + n) * 16 + gid + (j / 2) * 8] = acc[n][j];
+            s.fin.out[(seq * UHEADS + lid * 2 + j % 2) * 256 + (slice * 8 + n) * 16 + gid + (j / 2) * 8] = acc[n][j];
     __syncthreads();
     float pmax = 0.0f;   // this thread's largest |stored value| (as FP16)
     {
         const int h = warp;
         float M = -INFINITY;
 #pragma unroll
-        for (int w = 0; w < 4; ++w) M = fmaxf(M, s.mxs[w * UHEADS + h]);
+        for (int w = 0; w < 4; ++w) M = fmaxf(M, s.fin.mxs[w * UHEADS + h]);
         float wt[4], denom = 0.0f;
 #pragma unroll
         for (int w = 0; w < 4; ++w) {
-            const float mw = s.mxs[w * UHEADS + h];
+            const float mw = s.fin.mxs[w * UHEADS + h];
             wt[w] = mw == -INFINITY ? 0.0f : ex2(mw - M);
-            denom = __fmaf_rn(wt[w], s.sums[w * UHEADS + h], denom);
+            denom = __fmaf_rn(wt[w], s.fin.sums[w * UHEADS + h], denom);
         }
         const float inv = denom > 0.0f ? 1.0f / denom : 0.0f;
         float v[8];
@@ -757,7 +763,7 @@ __global__ void __launch_bounds__(256, 2)
         for (int i = 0; i < 8; ++i) {
             float a = 0.0f;
 #pragma unroll
-            for (int w = 0; w < 4; ++w) a = __fmaf_rn(wt[w], s.out[(w * UHEADS + h) * 256 + lane * 8 + i], a);
+            for (int w = 0; w < 4; ++w) a = __fmaf_rn(wt[w], s.fin.out[(w * UHEADS + h) * 256 + lane * 8 + i], a);
             v[i] = a * inv;
         }
         const int hh = head * UHEADS + h;
