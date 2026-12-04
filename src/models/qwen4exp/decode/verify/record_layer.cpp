@@ -100,7 +100,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         pending = false;
     }
     auto gr_read_group = [&](int half, bool apply, float* inj_prev, float* inj_out) {
-        FusedGrArgs fa[kFusedGrMaxT];
+        std::vector<FusedGrArgs> fa((size_t) std::max(T, 1));   // a window may be wider than one read's tile
         for (int t = 0; t < T; ++t) {
             FusedGrArgs& a = fa[t];
             a.R = Rt(t); a.R_out = Rt(t); a.apply = apply;
@@ -110,7 +110,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             a.eps = EPS; a.lo = v_.lo_ + t * g.hc_lr; a.rs = v_.rs_ + t * HC;
             a.inject_out = inj_out + t * HC; a.mixed = v_.mixed_ + t * N;
         }
-        fused_gr_read_multi(fa, n, v_.xn_, cs, v_.prof_on_ ? v_.prof_ : nullptr,
+        fused_gr_read_multi(fa.data(), n, v_.xn_, cs, v_.prof_on_ ? v_.prof_ : nullptr,
                             (int) (l * kProfPer + (half == 0 ? 27 : 30)));
     };
     auto hc_args = [&](int half, bool apply, float* inj_prev, float* inj_out) {

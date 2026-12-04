@@ -117,7 +117,7 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
             // ---- the attention hyper-connection
             bool q8_done = false;
             {
-                FusedGrArgs fa[kFusedGrMaxT];
+                std::vector<FusedGrArgs> fa((size_t) std::max(T, 1));   // a window may be wider than one read's tile
                 for (int t = 0; t < T; ++t) {
                     fa[t].R = R_ + (size_t) t * HC * N; fa[t].R_out = R_ + (size_t) t * HC * N; fa[t].apply = false;
                     fa[t].w_norm = f32("attn_hyper_connection.hc_norm.weight");
@@ -128,7 +128,7 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
                     fa[t].inject_out = inj_ + t * HC; fa[t].mixed = mixed_ + t * N;
                 }
                 if (par_ && dec_draft_hcf()) {
-                    HcFusedArgs h = hcf_args(fa, T, xn_);
+                    HcFusedArgs h = hcf_args(fa.data(), T, xn_);
                     if (hc_fused_q8_rows_ok()) { h.xq = xq_; q8_done = true; }   // mixed's q8_1 rows from the read
                     h.next_early = pdl_ok && q8_done;   // the query projection's blocks start with the read
                     hc_fused_read(h, cs);
@@ -136,7 +136,7 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
                     gr_read(R_, fa[0].w_norm, fa[0].w_down, fa[0].w_up, fa[0].w_inject, EPS, gs, ss.block.gr, mixed_, inj_,
                             cs);
                 else
-                    fused_gr_read_multi(fa, T, xn_, cs);
+                    fused_gr_read_multi(fa.data(), T, xn_, cs);
             }
             // ---- attention: K/V into the layer's own cache, then (full) dense attention over every cell
             if (!q8_done) native_quantize_q8_1(mixed_, xq_, (int) N, T, cs);
@@ -220,7 +220,7 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
         // ---- the MLP hyper-connection (the attention write folded in)
         bool routed = false;   // the read ran the router too
         {
-            FusedGrArgs fa[kFusedGrMaxT];
+            std::vector<FusedGrArgs> fa((size_t) std::max(T, 1));   // a window may be wider than one read's tile
             for (int t = 0; t < T; ++t) {
                 fa[t].R = R_ + (size_t) t * HC * N; fa[t].R_out = R_ + (size_t) t * HC * N; fa[t].apply = true;
                 fa[t].bo_prev = bo_ + t * N; fa[t].inj_prev = inj_ + t * HC;
@@ -232,7 +232,7 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
                 fa[t].inject_out = inj2_ + t * HC; fa[t].mixed = mixed_ + t * N;
             }
             if (par_ && dec_draft_hcf()) {   // the read with its write folded in, and the router when it is native
-                HcFusedArgs h = hcf_args(fa, T, xn_);
+                HcFusedArgs h = hcf_args(fa.data(), T, xn_);
                 if (g.n_expert == 512 && K == 10) {
                     h.w_router = bf16("mlp.gate.weight"); h.logits = logits_; h.ids = ids_; h.weights = w_;
                     routed = true;
@@ -242,7 +242,7 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
                 gr_write(R_, bo_, inj_, gs, R_, cs);
                 gr_read(R_, fa[0].w_norm, fa[0].w_down, fa[0].w_up, fa[0].w_inject, EPS, gs, ss.block.gr, mixed_, inj2_, cs);
             } else {
-                fused_gr_read_multi(fa, T, xn_, cs);
+                fused_gr_read_multi(fa.data(), T, xn_, cs);
             }
         }
         pscope_off();

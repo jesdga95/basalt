@@ -29,7 +29,7 @@ bool Verifier::WindowRecorder::head() {
         if (!hn || !hd || !hu) { err = "verify: an output_hc_* weight is missing"; return false; }
         bool head_q8 = false;
         if (fuse_head_gr) {
-            FusedGrArgs fa[kFusedGrMaxT];
+            std::vector<FusedGrArgs> fa((size_t) std::max(T, 1));   // a window may be wider than one read's tile
             for (int t = 0; t < T; ++t) {
                 FusedGrArgs& a = fa[t];
                 a.R = Rt(t); a.R_out = Rt(t); a.apply = true;
@@ -55,7 +55,7 @@ bool Verifier::WindowRecorder::head() {
                 }
                 hc_fused_read(h, cs);
             } else {
-                fused_gr_read_multi(fa, T, v_.xn_, cs);
+                fused_gr_read_multi(fa.data(), T, v_.xn_, cs);
             }
         } else {
             for (int t = 0; t < T; ++t) {
