@@ -10,7 +10,7 @@ show the load: `load.percent` and `load.gib`, the GiB placed so far in one figur
 ## Concurrent requests
 
 A model whose slots come from its KV pool (Qwen3.6-35B-A3B, Qwen3.8-27B on one card or with a peer, Gemma 4, Inkling 2 Mini,
-DeepSeek-V4.1-Flash, Qwen3.8-Flash-Next) serves several requests at once with no setting, vLLM-style: it makes up to its most slots (64; DeepSeek 8)
+DeepSeek-V4.1-Flash, Qwen3.8-Flash-Next, Hy4-flash) serves several requests at once with no setting, vLLM-style: it makes up to its most slots (64; DeepSeek 8)
 while the pool still holds one conversation of the whole `--max-context`, on one card or several alike, and admits a request when the
 pool backs its prompt. `--max-running N` caps the requests that run at once (vLLM's `max_num_seqs`); further requests wait in arrival
 order. Such a model refuses `--parallel`. One long agent session can hold most of the pool while short requests run beside it, and a
@@ -21,9 +21,7 @@ waits for a running one to end, and a running slot that cannot grow is preempted
 fixed at start: no slot waits for room or parks, at N times the KV.
 
 GLM and ERNIE run one slot and take no slot flag. Any other model runs a fixed number of slots: `--parallel N` (1 to 64) serves N requests at once, each slot holding the whole
-context's cache, so N slots take N times its KV; lower `--max-context` when they do not fit. Hy4-flash backs its sparse KV
-elastically and keeps secondary slots dormant until first used, parking and trimming idle slots' elastic KV back down
-([Hy4-flash parallel slots](models/hy4-flash.md#parallel-slots)). Every slot can reach the whole `--max-context`; a request longer than
+context's cache, so N slots take N times its KV; lower `--max-context` when they do not fit. Every slot can reach the whole `--max-context`; a request longer than
 that is refused with a 400 that names the length.
 
 Each slot keeps two checkpoints (end of the system prompt, last turn), so requests that share a long system prompt read it once.
