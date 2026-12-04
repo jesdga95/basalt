@@ -27,7 +27,9 @@ inline grammar::ToolForm qwen_tool_form() {
     f.param_mid_text = f.param_mid_value = ">\n";
     f.param_close = "\n</parameter>\n";
     f.text_end = "</parameter>";
-    f.trigger = "<tool_call>";
+    // a call starts at its opening and function tag, as the model writes one: a <tool_call> that prose quotes
+    // leaves the text free
+    f.trigger = f.call_open + f.fn_open;
     return f;
 }
 
