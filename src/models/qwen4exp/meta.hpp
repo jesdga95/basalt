@@ -74,6 +74,13 @@ inline std::string geometry_from_meta(const Meta& g, core::ModelGeometry& out) {
             refused += std::string(refused.empty() ? "" : "; ") + f.key + " = " + std::to_string(*f.into) +
                        ", the kernels are built for " + std::to_string(f.builtin);
     }
+    // llama.cpp's Qwen4 GGUFs count the next-n (MTP) blocks in block_count; the main stack is the layers before them,
+    // as glm5next and hy4flash read it. A block_count that already leaves the drafter out is whole groups of the
+    // attention interval and is kept.
+    if (const MetaValue* v = g.get("qwen4exp.nextn_predict_layers");
+        v && v->u > 0 && out.qsa_interval > 0 && out.n_layers % out.qsa_interval != 0 &&
+        (out.n_layers - (int64_t) v->u) % out.qsa_interval == 0)
+        out.n_layers -= (int64_t) v->u;
     // a dense model: no expert_count (llama.cpp writes none), its feed-forward width in feed_forward_length
     if (!g.get("qwen4exp.expert_count")) out.n_expert = 0;
     if (out.n_expert == 0) {
