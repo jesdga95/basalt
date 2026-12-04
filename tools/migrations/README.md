@@ -9,7 +9,7 @@ file's own matrices, bit for bit what a version 1 start computed.
 python3 tools/migrations/basalt_v1_to_v2.py Qwen3.8-FN-NVFP4.basalt Qwen3.8-FN-NVFP4.v2.basalt
 ```
 
-It needs Python 3.10+ with numpy, and free disk space for a second copy of the file. The old file is only read; delete
+It needs Python 3.12+ with numpy, and free disk space for a second copy of the file. The old file is only read; delete
 it once the new one runs. What changed between the versions: [the file format changelog](../../docs/basalt-file-changelog.md).
 
 `config_v1_to_v2.py` turns a single-model server config (`"server"` naming the model, `"engine"` its flags) into the v2
