@@ -580,10 +580,16 @@ VISION_GLOBAL = {
 }
 
 
+# the vision configs whose tower is the Qwen3-VL ViT without deepstack layers (Qwen3.5's, and Qwen4's, which llama.cpp converts
+# with its Qwen3-VL vision model unchanged)
+VISION_TYPES = ("qwen3_5_vision", "qwen3_5_moe_vision", "qwen3_5_moe", "qwen3_5", "qwen4_vision", "qwen4_moe_vision",
+                "qwen4_exp_vision")
+
+
 def mmproj(ck: C.Checkpoint, out: pathlib.Path, name: str) -> None:
     """The vision tower as the clip GGUF the engine's encoder reads (llama.cpp's qwen3vl_merger layout)."""
     vc = ck.config["vision_config"]
-    if vc.get("model_type") not in ("qwen3_5_vision", "qwen3_5_moe_vision", "qwen3_5_moe", "qwen3_5") or vc.get("deepstack_visual_indexes"):
+    if vc.get("model_type") not in VISION_TYPES or vc.get("deepstack_visual_indexes"):
         raise S.ConvertError("config.json: the vision tower is not the Qwen3-VL one without deepstack layers")
     pp = json.loads((ck.dir / "preprocessor_config.json").read_text(encoding="utf-8"))
     w = GGUFWriter()

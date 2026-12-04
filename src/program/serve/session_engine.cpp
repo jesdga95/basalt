@@ -1532,8 +1532,16 @@ Flow SessionRequest::read_to(int64_t to) {
             }
         }
         if (r.status == basalt::model::Status::Refused) {   // no room for this prompt: the engine serves on
-            basalt::log::warn("basalt serve", "%s", r.message.c_str());
             rt_.session().end_prompt();
+            // beside running slots the room comes back when one ends: the admission waits for it (BWAIT, as admit_room's)
+            if (runtime_.admit_slot >= 0 && rt_.batch_running()) {
+                basalt::log::info("basalt serve", "a request of %lld tokens waits for room at %lld (%s)", (long long) n,
+                                  (long long) at, r.message.c_str());
+                std::printf("BWAIT %d\n", runtime_.admit_slot);
+                runtime_.admit_slot = -1;
+                return Flow::next;
+            }
+            basalt::log::warn("basalt serve", "%s", r.message.c_str());
             std::printf("ERR %s\n", r.message.c_str());
             return Flow::next;
         }
@@ -1759,6 +1767,7 @@ int run_session(CommonOptions& o, basalt::core::ModelFile& file, const basalt::m
     SessionRuntime runtime(o, file, err, started);
     const basalt::core::GpuLeftRunningExit left_running;
     runtime.pre_ = adapter.pretokenizer();
+    runtime.pres_ = adapter.pretokenizers();
     return runtime.execute();
 }
 

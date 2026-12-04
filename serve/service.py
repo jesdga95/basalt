@@ -21,6 +21,7 @@ from serve.frontend import (ChatTemplate, Event, effort_kwargs, ends_in_a_quote,
 from serve.util import vram
 from serve.util.logbuf import LogBuffer
 from serve.security import LOOPBACK_NAMES
+from serve.util.lazy import Lazy
 from serve.models import Dialect, dialect_for
 from serve.prompt import CTX_SLACK, REPLY_KEY, PromptText, overflow_error, room_error
 from serve.util.text import Detokenizer, StopMatcher, control_literals, stop_strings
@@ -100,6 +101,48 @@ class Service:
                                  if self.vision is not None else ["text"],
                                  "output_modalities": ["text"]}}
 
+    @property
+    def tok(self):
+        if isinstance(self._tok, Lazy):
+            self._tok = self._tok.get()
+        return self._tok
+
+    @tok.setter
+    def tok(self, value) -> None:
+        self._tok, self._literals, self._stop_ids = value, None, None
+
+    @property
+    def stop_ids(self) -> set:
+        """The token ids that end a reply."""
+        if self._stop_ids is None:
+            self._stop_ids = {t for s in self.dialect.stop_texts for t in self.tok.encode(s, parse_special=True)}
+        return self._stop_ids
+
+    @stop_ids.setter
+    def stop_ids(self, value) -> None:
+        self._stop_ids = value
+
+    @property
+    def template(self):
+        if isinstance(self._template, Lazy):
+            self._template = self._template.get()
+        return self._template
+
+    @template.setter
+    def template(self, value) -> None:
+        self._template = value
+
+    @property
+    def literals(self) -> dict:
+        """Control texts that stay text inside a message."""
+        if self._literals is None:
+            self._literals = self.dialect.literal_tags(control_literals(self.tok))
+        return self._literals
+
+    @literals.setter
+    def literals(self, value) -> None:
+        self._literals = value
+
     def served_names(self) -> list[str]:
         """The model names a request may use: the one /v1/models lists, and the model file's own name."""
         names = [self.model]
@@ -113,9 +156,11 @@ class Service:
                  fit_max_tokens: bool = False, grammar: bool = GRAMMAR_DEFAULT, grammar_engine: bool = True,
                  dialect: Dialect | None = None, video_max_tokens: int = VIDEO_MAX_TOKENS,
                  more_samplers: bool = False, gbnf_grammar: bool = False):
-        self.engine, self.tok, self.template, self.model, self.vision = engine, tokenizer, template, model_name, vision
+        self.engine, self.model, self.vision = engine, model_name, vision
+        # the tokenizer and the chat template may be `Lazy`: built by the first request that needs one (a start with
+        # many models builds none), and so are the control texts read from the tokenizer
+        self._tok, self._template, self._literals = tokenizer, template, None
         self.dialect = dialect or dialect_for(None)      # how this model's prompts and replies are written
-        self.literals = self.dialect.literal_tags(control_literals(tokenizer))   # control texts that stay text inside a message
         self.fit_max_tokens = fit_max_tokens          # clamp the output cap instead of a 400
         self.video_max_tokens = video_max_tokens      # one video's merged tokens over all its groups
         self.grammar = grammar                        # the `grammar` option: every tool or JSON request gets one
@@ -186,7 +231,7 @@ class Service:
         self.thinking_loop_tokens = 256                  # one token repeated this often in the thinking ends it (0: off)
         self.force_call_on_reopen = False                # tools offered, no call or answer yet, and the model opens a second thinking block: close it and force a call
         self.anthropic_think_unasked = True               # "anthropic_thinking": "on_request" -> False
-        self.stop_ids = {t for s in self.dialect.stop_texts for t in tokenizer.encode(s, parse_special=True)}
+        self._stop_ids = None
 
     def share_model_state(self, primary: Service) -> None:
         """Share request bookkeeping across replicas of one model."""

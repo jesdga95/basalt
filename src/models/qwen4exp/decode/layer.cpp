@@ -178,7 +178,7 @@ uint64_t gdn_buffers_init(const ModelGeometry& g, void* base, GdnBuffers& b) {  
 // the sub-stage marks live inside them.
 static void st_begin(int64_t layer, int slot, void* stream);
 static void st_end(int64_t layer, int slot, void* stream);
-bool gdn_layer(const WeightTable& tables, const ModelGeometry& g, int64_t layer, const GdnBuffers& b,               const float* mixed, float* out, void* stream, std::string& err) {    const LayerView v(tables, layer);    const int64_t C = g.ssm_conv_channels;
+bool gdn_layer(const WeightTable& tables, const ModelGeometry& g, int64_t layer, const GdnBuffers& b,               const float* mixed, float* out, void* stream, std::string& err) {    if (g.gdn_gate_silu) { err = "the single-token GDN path has the sigmoid output gate only"; return false; }    const LayerView v(tables, layer);    const int64_t C = g.ssm_conv_channels;
 // ---- resolve.  Every one of these was shape-checked by `check_all` at engine start, so a miss here is a
 //      NAME problem and not a geometry one, and the message says which name.
 const WeightRef* w_qkv = v.get("attn_qkv.weight");    const WeightRef* w_gate = v.get("attn_gate.weight");    const WeightRef* w_out = v.get("ssm_out.weight");    const WeightRef* w_alpha = v.get("ssm_alpha.weight");    const WeightRef* w_beta = v.get("ssm_beta.weight");    const WeightRef* w_conv = v.get("ssm_conv1d.weight");    const WeightRef* w_norm = v.get("ssm_norm.weight");    const WeightRef* w_dt = v.get("ssm_dt.bias");    const WeightRef* w_a = v.get("ssm_a");    const char* missing = !w_qkv ? "attn_qkv.weight" : !w_gate ? "attn_gate.weight"                          : !w_out ? "ssm_out.weight" : !w_alpha ? "ssm_alpha.weight"                          : !w_beta ? "ssm_beta.weight" : !w_conv ? "ssm_conv1d.weight"                          : !w_norm ? "ssm_norm.weight" : !w_dt ? "ssm_dt.bias"                          : !w_a ? "ssm_a" : nullptr;    if (missing) { err = v.name(missing) + " is missing"; return false; }
@@ -282,19 +282,25 @@ basalt::kernels::shared_expert_scratch_bytes(g.n_ff),
 // x_q8_0
 q8k_bytes(g.n_embd),
 // x_q8k
+(uint64_t) g.n_ff * 4,
+// dense_gate
+(uint64_t) g.n_ff * 4,
+// dense_up
+basalt::kernels::native_q8_1_bytes((int) g.n_embd, 1),
+// dense_q8_1
 };    uint64_t total = 0;    for (uint64_t v : parts) total += (v + 15) & ~(uint64_t) 15;    return total;}
-uint64_t moe_buffers_init(const ModelGeometry& g, int64_t k, void* base, MoEBuffers& b) {    const uint64_t parts[] = {        (uint64_t) g.n_embd * 2, (uint64_t) g.n_embd * 2, (uint64_t) g.n_expert * 4,        (uint64_t) k * 4, (uint64_t) k * 4, (uint64_t) g.n_embd * 4,        basalt::kernels::shared_expert_scratch_bytes(g.n_ff),        (uint64_t) (g.n_embd / 32) * 34, q8k_bytes(g.n_embd),    };    uint8_t* p = (uint8_t*) base;    void* ptr[9];    uint64_t total = 0;    for (int i = 0; i < 9; ++i) {        ptr[i] = p;        const uint64_t al = (parts[i] + 15) & ~(uint64_t) 15;        p += al;        total += al;    }    b.x_bf16 = (uint16_t*) ptr[0];    b.x_f16 = (uint16_t*) ptr[1];    b.logits = (float*) ptr[2];    b.ids = (int*) ptr[3];    b.weights = (float*) ptr[4];    b.shared = (float*) ptr[5];    b.sh_scratch = (float*) ptr[6];    b.x_q8_0 = (uint8_t*) ptr[7];    b.x_q8k = (uint8_t*) ptr[8];    return total;}
-bool moe_route(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int64_t k, const MoEBuffers& b,               const float* x, void* stream, std::string& err, const Doorbell* db) {    using namespace basalt::kernels;    const LayerView v(tables, layer);    const WeightRef* w_router = v.get("ffn_gate_inp.weight");    if (w_router == nullptr) { err = v.name("ffn_gate_inp.weight") + " is missing"; return false; }    if (k < 1 || k > 64) { err = "moe_route: k must be 1..64"; return false; }
+uint64_t moe_buffers_init(const ModelGeometry& g, int64_t k, void* base, MoEBuffers& b) {    const uint64_t parts[] = {        (uint64_t) g.n_embd * 2, (uint64_t) g.n_embd * 2, (uint64_t) g.n_expert * 4,        (uint64_t) k * 4, (uint64_t) k * 4, (uint64_t) g.n_embd * 4,        basalt::kernels::shared_expert_scratch_bytes(g.n_ff),        (uint64_t) (g.n_embd / 32) * 34, q8k_bytes(g.n_embd),        (uint64_t) g.n_ff * 4, (uint64_t) g.n_ff * 4, basalt::kernels::native_q8_1_bytes((int) g.n_embd, 1),    };    uint8_t* p = (uint8_t*) base;    void* ptr[12];    uint64_t total = 0;    for (int i = 0; i < 12; ++i) {        ptr[i] = p;        const uint64_t al = (parts[i] + 15) & ~(uint64_t) 15;        p += al;        total += al;    }    b.x_bf16 = (uint16_t*) ptr[0];    b.x_f16 = (uint16_t*) ptr[1];    b.logits = (float*) ptr[2];    b.ids = (int*) ptr[3];    b.weights = (float*) ptr[4];    b.shared = (float*) ptr[5];    b.sh_scratch = (float*) ptr[6];    b.x_q8_0 = (uint8_t*) ptr[7];    b.x_q8k = (uint8_t*) ptr[8];    b.dense_gate = (float*) ptr[9];    b.dense_up = (float*) ptr[10];    b.dense_q8_1 = (uint8_t*) ptr[11];    return total;}
+bool moe_route(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int64_t k, const MoEBuffers& b,               const float* x, void* stream, std::string& err, const Doorbell* db) {    if (g.dense()) return true;        using namespace basalt::kernels;    const LayerView v(tables, layer);    const WeightRef* w_router = v.get("ffn_gate_inp.weight");    if (w_router == nullptr) { err = v.name("ffn_gate_inp.weight") + " is missing"; return false; }    if (k < 1 || k > 64) { err = "moe_route: k must be 1..64"; return false; }
 // ---- the router's activation.  The router's weight is BF16 and that is the one the Python reference singles out.
 // ---- logits = ffn_gate_inp @ x.  The weight is BF16, so this is the BF16 MMVF and not `s_gemv`; using the fp16
 // activation here instead is an error that flips a selection.
 project_bf16(x, (const uint16_t*) w_router->data, b.logits, g.n_embd, g.n_expert, stream);
 // ---- routing: softmax over ALL experts, stable descending argsort with ties by index, gather, renormalise
-// the native fused router is canonical-512x10 only; anything else takes the generic top-k kernel
-if (g.n_expert == 512 && k == 10) {
-    try { native_router_top10(b.logits, b.ids, b.weights, stream); }
+// the native fused router is built for 512 or 256 experts and 10 or 8 picks; anything else takes the generic top-k kernel
+if (native_router_supported(g.n_expert, k) && g.norm_topk) {
+    try { native_router(b.logits, b.ids, b.weights, (int) g.n_expert, (int) k, stream); }
     catch (const std::exception& error) { err = v.name("router") + ": " + error.what(); return false; }
-} else router_top10(b.logits, 1, (int) g.n_expert, (int) k, b.ids, b.weights, stream);
+} else router_top10(b.logits, 1, (int) g.n_expert, (int) k, b.ids, b.weights, stream, g.norm_topk);
 // ---- THE DOORBELL, AND IT IS THE WHOLE POINT OF THE PROTOCOL.  The routed experts' INPUT (`x`) and the miss list
 // (`ids`, `weights`) are published to the host HERE, before anything that depends on them, so a CPU pool can start
 // on them while the GPU keeps working.  Both the copy and the ring are captured into `G[l]` like anything else - a
@@ -310,7 +316,7 @@ return true;}
 bool moe_route_window(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int64_t k, const MoEBuffers& b,
                       const float* x, float* logits, int32_t* ids, float* weights, int n, void* stream, std::string& err) {
     using namespace basalt::kernels;
-    const bool batched = !(g.n_expert == 512 && k == 10);
+    const bool batched = !(native_router_supported(g.n_expert, k) && g.norm_topk);
     if (!batched || n == 1) {
         for (int t = 0; t < n; ++t) {
             MoEBuffers mb = b;
@@ -323,7 +329,7 @@ bool moe_route_window(const WeightTable& tables, const ModelGeometry& g, int64_t
     const WeightRef* w_router = v.get("ffn_gate_inp.weight");
     if (w_router == nullptr) { err = v.name("ffn_gate_inp.weight") + " is missing"; return false; }
     bf16_gemv_fp32_mmvf_cols(x, (const uint16_t*) w_router->data, logits, g.n_embd, g.n_expert, n, stream);
-    router_top10(logits, n, (int) g.n_expert, (int) k, ids, weights, stream);
+    router_top10(logits, n, (int) g.n_expert, (int) k, ids, weights, stream, g.norm_topk);
     return true;
 }
 bool moe_shared(const WeightTable& tables, const ModelGeometry& g, int64_t layer, const MoEBuffers& b,                const float* x, void* stream, std::string& err) {    using namespace basalt::kernels;    const LayerView v(tables, layer);    const WeightRef* w_ginp = v.get("ffn_gate_inp_shexp.weight");    const WeightRef* w_sgate = v.get("ffn_gate_shexp.weight");    const WeightRef* w_sup = v.get("ffn_up_shexp.weight");    const WeightRef* w_sdown = v.get("ffn_down_shexp.weight");    const char* missing = !w_ginp ? "ffn_gate_inp_shexp.weight" : !w_sgate ? "ffn_gate_shexp.weight"                          : !w_sup ? "ffn_up_shexp.weight" : !w_sdown ? "ffn_down_shexp.weight" : nullptr;    if (missing) { err = v.name(missing) + " is missing"; return false; }
@@ -376,8 +382,31 @@ try {
     return false;
 }
 return true;}
+// A dense model's feed-forward for one token: down(silu(gate x) * up x), written to `out` (the residual's update).
+static bool dense_ffn_token(const WeightTable& tables, const ModelGeometry& g, int64_t layer, const MoEBuffers& b,
+                            const float* x, float* out, void* stream, std::string& err) {
+    using namespace basalt::kernels;
+    const LayerView v(tables, layer);
+    const WeightRef *wg = v.get("ffn_gate.weight"), *wu = v.get("ffn_up.weight"), *wd = v.get("ffn_down.weight");
+    if (wg == nullptr || wu == nullptr || wd == nullptr) { err = v.name("ffn_gate/up/down.weight") + " is missing"; return false; }
+    if (!wg->native_data || !wu->native_data || !wd->native_data) { err = v.name("ffn_gate.weight") + ": the dense feed-forward runs on the source-format weights, which are not loaded"; return false; }
+    NativeSharedWeights nsw;
+    nsw.gate_type = wg->native_type; nsw.gate_data = wg->native_data;
+    nsw.up_type = wu->native_type; nsw.up_data = wu->native_data;
+    nsw.down_type = wd->native_type; nsw.down_data = wd->native_data;
+    nsw.q8_1 = b.dense_q8_1;
+    try {
+        native_quantize_q8_1(x, b.dense_q8_1, (int) g.n_embd, 1, stream);
+        shared_expert_multi_rows(1, nsw, b.dense_gate, b.dense_up, out, g.n_embd, g.n_ff, stream);
+    } catch (const std::exception& e) {
+        err = v.name("dense_ffn") + ": " + e.what();
+        return false;
+    }
+    return true;
+}
 bool moe_finish(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int64_t k, const MoEBuffers& b,
                 const float* x, const float* parts, float* out, void* stream, std::string& err) {
+    if (g.dense()) return dense_ffn_token(tables, g, layer, b, x, out, stream, err);
     if (k < 1 || k > 64) { err = "moe_finish: k must be 1..64"; return false; }
     if (!moe_shared(tables, g, layer, b, x, stream, err)) return false;
     return moe_combine_parts(g, layer, k, b, parts, out, stream, err);
@@ -403,7 +432,7 @@ if (!moe_route(tables, g, layer, k, b, x, stream, err, db)) return false;
 namespace {using basalt::kernels::QsaIndexerBuffers;using basalt::kernels::QsaShapes;
 /// The geometry the QSA kernels want, from the one place that defines it.  `ModelGeometry` carries the widths
 /// the LAYOUT needs; `QsaShapes` adds `n_rot`, `idx_block` and `idx_top_k`, which are kernel contracts.
-QsaShapes qsa_shapes(const ModelGeometry& g) {    QsaShapes s = basalt::kernels::qsa_real_shapes();    s.n_head = g.n_head;    s.n_head_kv = g.n_head_kv;    s.head_dim = g.head_dim;    s.idx_n_head = g.idx_q_heads;    s.idx_dim = g.idx_key_dim;    return s;}
+QsaShapes qsa_shapes(const ModelGeometry& g) {    QsaShapes s = basalt::kernels::qsa_real_shapes();    s.n_head = g.n_head;    s.n_head_kv = g.n_head_kv;    s.head_dim = g.head_dim;    s.idx_n_head = g.idx_q_heads;    s.idx_dim = g.idx_key_dim; s.idx_top_k = g.idx_top_k; s.idx_block = g.idx_block; s.n_rot = g.n_rot;    return s;}
 uint64_t align_up16(uint64_t n) { return (n + 15) & ~15ull; }
 /// One cursor over an arena, so every region is 16-byte aligned without a list of hand-added offsets.
 struct Cursor {    uint8_t* p;    uint64_t used = 0;    template <typename T>    T* take(uint64_t count) {        T* r = (T*) (p + used);        used = align_up16(used + count * sizeof(T));        return r;    }    uint8_t* take_bytes(uint64_t n) {        uint8_t* r = p + used;        used = align_up16(used + n);        return r;    }};
@@ -1499,7 +1528,7 @@ bool ple_issue_token(const PleRun& p, std::string& err) {
 bool ple_finish_token(const PleRun& p, void* stream, std::string& err) {
     if (!p.ready()) { err = "ple_finish_token: the PLE run is not ready"; return false; }
     if (!p.table->collect(p.emb_host, err)) { err = "ple_finish_token: " + err; return false; }
-    if (cudaMemcpyAsync(p.emb_dev, p.emb_host, (size_t) basalt::kernels::NG_N_EMBD * sizeof(float),
+    if (cudaMemcpyAsync(p.emb_dev, p.emb_host, (size_t) basalt::kernels::ple_n_embd() * sizeof(float),
                         cudaMemcpyHostToDevice, (cudaStream_t) stream) != cudaSuccess) {
         err = "ple_finish_token: the row upload failed";
         return false;
@@ -1514,7 +1543,7 @@ bool ple_stage_token(const PleRun& p, void* stream, std::string& err) {
 
 uint64_t ple_run_scratch_bytes() {
     // Internal workspace followed by a disjoint normalized export used for the next history row.
-    return basalt::kernels::ple_block_scratch_bytes() + basalt::kernels::NG_HC_DIM * sizeof(float);
+    return basalt::kernels::ple_block_scratch_bytes() + basalt::kernels::ple_hc_dim() * sizeof(float);
 }
 
 bool block_layer_post(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int64_t k,                      const MoEBuffers& mb, const BlockBuffers& bb, const float* parts, void* stream,                      std::string& err) {    const basalt::kernels::GrShapes gs{g.n_embd, g.hc, g.hc_lr};

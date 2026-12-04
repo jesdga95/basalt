@@ -228,6 +228,7 @@ int QfnEngine::init_memory() {
     if (const uint64_t held = basalt::core::host_plan_release(); held > 0)
         basalt::log::info("basalt serve", "RAM: %.2f GiB held for host buffers not made, given back",
                           (double) held / 1073741824.0);
+    if (g.dense()) return 0;   // no experts: no RAM copy to top up, no tiers to report
     if (srcp == &src && src.complement_ready() && o.resident_budget == 0) {
         int64_t n_top = 0;
         const uint64_t add = src.top_up(stages.empty() ? profile : profile_all, [&](int32_t l, int32_t e) {

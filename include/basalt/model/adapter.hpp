@@ -73,8 +73,9 @@ struct TokenizerSpec {
 };
 
 /// Outcome of a model operation.
-/// Refused: the request cannot run (no room for its positions) and the session holds what it held before it; the engine
-/// answers ERR and serves the next request. Error: the session cannot go on.
+/// Refused: the request cannot run (no room for its positions or its prompt's workspaces) and the session holds what it
+/// held before it; the engine serves on: a batch admission beside running slots waits for room (BWAIT), any other request
+/// ends with ERR. Error: the session cannot go on.
 enum class Status { Ok, NotImplemented, Error, Refused };
 
 struct Result {
@@ -522,6 +523,8 @@ public:
         bool sentencepiece = false;
     };
     virtual PreTokenizer pretokenizer() const = 0;
+    /// Every pre-tokenizer the model's packs may name (the pack's tokenizer.json says which); the first one is `pretokenizer()`.
+    virtual std::vector<PreTokenizer> pretokenizers() const { return {pretokenizer()}; }
     virtual program::grammar::ToolForm tool_form() const = 0;
     /// Pack-aware tool form (for models whose special tags carry a pack-specific suffix); defaults to tool_form().
     virtual program::grammar::ToolForm tool_form(const core::ModelFile& /*file*/) const { return tool_form(); }
