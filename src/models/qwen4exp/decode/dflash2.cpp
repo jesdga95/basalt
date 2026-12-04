@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <climits>
 #include <cstring>
 #include <vector>
 
@@ -26,10 +27,12 @@ namespace {
 
 constexpr int kGgmlQ8_0 = 8;
 
+// An integer setting in int's range (a value outside it is refused, not truncated).
 int num(const Json& m, const char* k, bool& ok) {
     const Json* v = m.get(k);
-    if (v == nullptr || !v->is_number()) { ok = false; return 0; }
-    return (int) v->i64();
+    const bool whole = v != nullptr && v->type == Json::Type::Int && v->u <= (uint64_t) INT_MAX;
+    if (!whole) { ok = false; return 0; }
+    return v->neg ? -(int) v->u : (int) v->u;
 }
 
 uint64_t q8_bytes(int64_t rows, int64_t K) { return (uint64_t) rows * (uint64_t) (K / 32) * 34; }
@@ -115,15 +118,17 @@ bool Dflash2Config::from_meta(const Json& meta, const ModelGeometry& g, uint64_t
     c.eps = (float) eps->num();
     c.causal = causal->b;
     c.targets.clear();
-    for (const Json& x : t->items) c.targets.push_back((int) x.i64());
+    if (t->count != t->items.size()) { err = "dflash2: more target layers than the engine reads"; return false; }
+    for (const Json& x : t->items) {
+        if (!dflash2_target_ok(x, g.n_layers)) { err = "dflash2: a target layer outside the model"; return false; }
+        c.targets.push_back((int) x.u);
+    }
     if (c.block < 2 || c.block > 16 || c.layers < 1 || c.head_dim != 128 || c.n_kv < 1 || c.n_head % c.n_kv != 0 ||
         c.conv_group < 1 || g.n_embd % c.conv_group != 0 || c.top_k < 1 || c.top_k > kernels::kLogprobMaxTop ||
         c.rank < 1 || c.window < 1 || c.targets.empty()) {
         err = "dflash2: a drafter shape the engine does not run";
         return false;
     }
-    for (int l : c.targets)
-        if (l < 0 || l + 1 >= g.n_layers) { err = "dflash2: a target layer outside the model"; return false; }
     if (!dflash2_shapes_fit(g.n_embd, c.layers, c.n_head, c.n_kv, c.head_dim, c.ff, c.conv_group, (int64_t) c.targets.size(),
                             section_bytes)) {
         err = "dflash2: the drafter's shapes do not fit its section";
