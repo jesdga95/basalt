@@ -20,7 +20,7 @@ waits for a running one to end, and a running slot that cannot grow is preempted
 `--no-kv-pool` (config `"kv-pool": false`) gives each of `--max-running` slots (2 or more) its own KV for the whole `--max-context`,
 fixed at start: no slot waits for room or parks, at N times the KV.
 
-Any other model runs a fixed number of slots: `--parallel N` (1 to 64) serves N requests at once, each slot holding the whole
+GLM and ERNIE run one slot and take no slot flag. Any other model runs a fixed number of slots: `--parallel N` (1 to 64) serves N requests at once, each slot holding the whole
 context's cache, so N slots take N times its KV; lower `--max-context` when they do not fit. Hy4-flash backs its sparse KV
 elastically and keeps secondary slots dormant until first used, parking and trimming idle slots' elastic KV back down
 ([Hy4-flash parallel slots](models/hy4-flash.md#parallel-slots)). Every slot can reach the whole `--max-context`; a request longer than

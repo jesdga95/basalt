@@ -18,6 +18,7 @@
 namespace basalt::program::cli {
 std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const model::ModelAdapter* adapter) {
     bool have_tokens = false;
+    const bool batches = adapter == nullptr || adapter->max_slots() > 1;   // a one-slot model has no slot flags
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&](const char* what) -> const char* {
@@ -114,9 +115,9 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
         else if (a == "--ppl-base") o.ppl_base = next("--ppl-base");
         else if (a == "--ppl-out") o.ppl_out = next("--ppl-out");
         else if (a == "--vram-reserve-mib") { o.vram_reserve_mib = std::atoi(next("--vram-reserve-mib")); o.vram_reserve_given = true; }
-        else if (a == "--batch") { o.batch = std::atoi(next("--batch")); o.batch_given = true; }
-        else if (a == "--slots") { o.batch = std::atoi(next("--slots")); o.batch_given = true; }   // the same as --batch
-        else if (a == "--max-running") o.max_running = std::max(std::atoi(next("--max-running")), 0);
+        else if (a == "--batch" && batches) { o.batch = std::atoi(next("--batch")); o.batch_given = true; }
+        else if (a == "--slots" && batches) { o.batch = std::atoi(next("--slots")); o.batch_given = true; }   // the same as --batch
+        else if (a == "--max-running" && batches) o.max_running = std::max(std::atoi(next("--max-running")), 0);
         else if (a == "--grammar") {
             const std::string v = next("--grammar");
             if (v != "on" && v != "off") { basalt::log::error("basalt", "--grammar: on or off"); return 2; }
