@@ -68,8 +68,8 @@ python3 tools/convert/convert.py --drafter Qwen4-35B-A3B-Dflash2 --into Qwen4-35
 ```
 
 It reads the stream mean of five completed target layers and drafts a causal block of 7 tokens in one pass, its
-selector picking the path through the target head's top 16 candidates. With thinking on it keeps more drafts than the MTP
-and decodes faster; on chat without thinking the MTP keeps more, so the MTP stays the default. It runs on one card
+selector picking the path through the target head's top 16 candidates. With thinking on it decodes a little faster than the
+MTP; on chat without thinking the MTP keeps more, so the MTP stays the default. It runs on one card
 (no layer split).
 
 ## Speed
