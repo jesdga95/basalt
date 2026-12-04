@@ -7,6 +7,7 @@
 // Adapted from Infernix (Ian Ranson and contributors), src/ops/linear_attention/gated_delta_net/chunked/,
 // Apache-2.0: see THIRD_PARTY_LICENSES.
 #include "basalt/kernels/gdn_prompt.hpp"
+#include "basalt/prefill/i8_rows.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -520,8 +521,9 @@ __device__ __forceinline__ float sigm(float x) { return 1.0f / (1.0f + __expf(-x
 // squares adds the four 32-column warp sums in order.  E4M3: rounded straight to E4M3, scale amax / 448 per token, codes
 // v * (448 / amax) rounded to nearest even and saturated (prefill::fp8::quantize's rows, bitwise).  Bf16: rounded to
 // BF16 (yn16) with the token's largest |value| as stored (rowmax, for prefill::fp4_dense::quantize_amax).  Half: into
-// the FP16 copy (y16) and the FP32 rows (yn), either may be null.
-enum class NormOut { E4M3, Bf16, Half };
+// the FP16 copy (y16) and the FP32 rows (yn), either may be null.  I8: the token's row of an i8_gemm plane
+// (prefill/i8_rows.cuh), the codes at codes + t * HV * S and the scale at scales[t].
+enum class NormOut { E4M3, I8, Bf16, Half };
 constexpr int kNormWarps = 16;
 template <class In, NormOut Out, int HV>
 __global__ void __launch_bounds__(kNormWarps * 32) gdn_out_norm_token_kernel(const In* __restrict__ z,
@@ -532,7 +534,7 @@ __global__ void __launch_bounds__(kNormWarps * 32) gdn_out_norm_token_kernel(con
                                                                             __nv_bfloat16* __restrict__ yn16,
                                                                             float* __restrict__ rowmax, uint16_t* __restrict__ y16,
                                                                             float* __restrict__ yn, GdnGate act) {
-    constexpr bool E4M3 = Out == NormOut::E4M3;
+    constexpr bool Keep = Out == NormOut::E4M3 || Out == NormOut::I8;   // the values kept for a rounding by the token amax
     __shared__ float red[kNormWarps];
     constexpr int kNormHeads = (HV + kNormWarps - 1) / kNormWarps;
     const int64_t t = blockIdx.x;
@@ -563,9 +565,9 @@ __global__ void __launch_bounds__(kNormWarps * 32) gdn_out_norm_token_kernel(con
             if constexpr (Out == NormOut::Half) {
                 if (y16) y16[base + col] = __half_as_ushort(__float2half_rn(val));
                 if (yn) yn[base + col] = val;
-            } else if constexpr (E4M3) {
-                v[i][k] = val;
-                m = fmaxf(m, fabsf(val));
+            } else if constexpr (Keep) {
+                v[i][k] = Out == NormOut::I8 ? prefill::i8::round_f16(val) : val;   // I8: the FP16 rows' rounding
+                m = fmaxf(m, fabsf(v[i][k]));
             } else {
                 const __nv_bfloat16 bv = __float2bfloat16_rn(val);
                 yn16[base + col] = bv;
@@ -581,7 +583,18 @@ __global__ void __launch_bounds__(kNormWarps * 32) gdn_out_norm_token_kernel(con
         float amax = 0.0f;
 #pragma unroll
         for (int i = 0; i < kNormWarps; ++i) amax = fmaxf(amax, red[i]);
-        if constexpr (E4M3) {
+        if constexpr (Out == NormOut::I8) {
+            if (threadIdx.x == 0) scales[t] = prefill::i8::row_scale(amax);
+            const float q = prefill::i8::row_inv(amax);
+#pragma unroll
+            for (int i = 0; i < kNormHeads; ++i) {
+                const int head = warp + i * kNormWarps;
+                if (head >= HV) break;
+                int8_t* row = reinterpret_cast<int8_t*>(codes) + (size_t) t * HV * S + (size_t) head * S;
+#pragma unroll
+                for (int k = 0; k < 4; ++k) row[lane + 32 * k] = prefill::i8::code(v[i][k], q);
+            }
+        } else if constexpr (Out == NormOut::E4M3) {
             if (threadIdx.x == 0) scales[t] = amax / 448.0f;
             const float q = amax > 0.0f ? 448.0f / amax : 0.0f;
 #pragma unroll
@@ -699,7 +712,7 @@ template <class In, int HV>
 void recurrence_impl(float* state, float* history, const In* qkv, const float* conv_w, const float* gate,
                      const float* beta, const In* z, const float* gamma, float eps, void* work, float* y, uint16_t* y16,
                      int64_t T, void* stream, GdnGate act, float* yn, uint8_t* y8, float* y8_scale,
-                     uint16_t* yn16 = nullptr, float* rowmax = nullptr) {
+                     uint16_t* yn16 = nullptr, float* rowmax = nullptr, int8_t* yq = nullptr, float* yq_scale = nullptr) {
     if (T > 0) {
         constexpr int C = conv_channels<HV>();
         const cudaStream_t s = (cudaStream_t) stream;
@@ -726,7 +739,10 @@ void recurrence_impl(float* state, float* history, const In* qkv, const float* c
         // the history after the chunk, once both kernels have read the one before it
         gdn_conv_hist_kernel<In, HV><<<C / 128, 128, 0, s>>>(history, qkv, T);
         constexpr unsigned NT = kNormWarps * 32;
-        if (y8)
+        if (yq)
+            gdn_out_norm_token_kernel<In, NormOut::I8, HV><<<(unsigned) T, NT, 0, s>>>(
+                z, gamma, eps, y, reinterpret_cast<uint8_t*>(yq), yq_scale, nullptr, nullptr, nullptr, nullptr, act);
+        else if (y8)
             gdn_out_norm_token_kernel<In, NormOut::E4M3, HV><<<(unsigned) T, NT, 0, s>>>(z, gamma, eps, y, y8, y8_scale, nullptr,
                                                                                     nullptr, nullptr, nullptr, act);
         else if (yn16)
@@ -743,11 +759,14 @@ void recurrence_impl(float* state, float* history, const In* qkv, const float* c
 
 void gdn_recurrence(float* state, float* history, const float* qkv, const float* conv_w, const float* gate,
                     const float* beta, const float* z, const float* gamma, float eps, void* work, float* y, uint16_t* y16,
-                    int64_t T, void* stream, GdnGate act, float* yn, uint8_t* y8, float* y8_scale, int v_heads) {
+                    int64_t T, void* stream, GdnGate act, float* yn, uint8_t* y8, float* y8_scale, int v_heads, int8_t* yq,
+                    float* yq_scale) {
     if (v_heads == 32)
-        recurrence_impl<float, 32>(state, history, qkv, conv_w, gate, beta, z, gamma, eps, work, y, y16, T, stream, act, yn, y8, y8_scale);
+        recurrence_impl<float, 32>(state, history, qkv, conv_w, gate, beta, z, gamma, eps, work, y, y16, T, stream, act, yn, y8,
+                                   y8_scale, nullptr, nullptr, yq, yq_scale);
     else
-        recurrence_impl<float, 48>(state, history, qkv, conv_w, gate, beta, z, gamma, eps, work, y, y16, T, stream, act, yn, y8, y8_scale);
+        recurrence_impl<float, 48>(state, history, qkv, conv_w, gate, beta, z, gamma, eps, work, y, y16, T, stream, act, yn, y8,
+                                   y8_scale, nullptr, nullptr, yq, yq_scale);
 }
 void gdn_recurrence_bf16(float* state, float* history, const uint16_t* qkv, const float* conv_w, const float* gate,
                          const float* beta, const uint16_t* z, const float* gamma, float eps, void* work, float* y, int64_t T,

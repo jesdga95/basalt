@@ -21,12 +21,13 @@ uint64_t gdn_work_bytes(int64_t T, int v_heads = 48);
 /// chunk's last three inputs), q/k L2-normalized (eps) and rounded to BF16, the state [key][value head][value] kept in
 /// FP32; then the closing norm rmsnorm(o) * gamma * act(z) into y16 (FP16, may be null) and yn (FP32, may be null),
 /// and (y8, may be null) rounded to E4M3 per token for the out projection: codes [T][48 * 128] and y8_scale[T] =
-/// amax / 448 (prefill::fp8::quantize of the yn rows, bitwise).  y is FP32 scratch, work gdn_work_bytes(T) bytes;
-/// qkv is read, not written.
+/// amax / 448 (prefill::fp8::quantize of the yn rows, bitwise), or (yq, may be null) as the rows of an i8_gemm plane:
+/// codes yq [T][v_heads * 128], scales yq_scale[T] (prefill::i8::quantize of the y16 rows, bitwise).  y is FP32 scratch,
+/// work gdn_work_bytes(T) bytes; qkv is read, not written.
 void gdn_recurrence(float* state, float* history, const float* qkv, const float* conv_w, const float* gate,
                     const float* beta, const float* z, const float* gamma, float eps, void* work, float* y, uint16_t* y16,
                     int64_t T, void* stream, GdnGate act = GdnGate::Sigmoid, float* yn = nullptr, uint8_t* y8 = nullptr,
-                    float* y8_scale = nullptr, int v_heads = 48);
+                    float* y8_scale = nullptr, int v_heads = 48, int8_t* yq = nullptr, float* yq_scale = nullptr);
 /// As gdn_recurrence, of BF16 qkv and z (the prompt chunk's activations; the history stays FP32), the closing norm
 /// straight to E4M3 (y8, y8_scale), or else rounded to BF16 (yn16) with each token's largest |value| as stored (rowmax,
 /// for fp4_dense::quantize_amax).

@@ -2342,7 +2342,7 @@ if(BUILD_TESTING)
   set_tests_properties(fp8_gemm_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   # the producers that round their rows to E4M3 for an F8 output projection: bitwise quantize's
   add_executable(e4m3_producers_test tests/kernels/e4m3_producers_test.cpp)
-  target_link_libraries(e4m3_producers_test PRIVATE prefill_fp8 kernels ${_gpu_runtime_target})
+  target_link_libraries(e4m3_producers_test PRIVATE prefill_fp8 prefill_i8 kernels ${_gpu_runtime_target})
   basalt_gpu_test(NAME e4m3_producers_test COMMAND e4m3_producers_test)
   set_tests_properties(e4m3_producers_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   # the prompt chunk's BF16 entry points against the FP32 kernels on the widened values
