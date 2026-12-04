@@ -299,9 +299,14 @@ bool Prefill::carve(size_t T, void* alloc) {
         const bool fz = fused_layout(T, m.src != nullptr);
         const bool fp4_fz = fp4_fused_layout(T, m.src != nullptr);
         const MoeBufs mb = moe_bufs(T, m.g->n_expert, fz, fp4_fz);
-        const uint64_t region = std::max({gdn_set_bytes(T), qsa_set_bytes(T, m.cap, m.max_blocks, m.sel_batch,
-                                                                           m.attn_batch, s),
-                                          moe_set_bytes(T, m.g->n_expert, fz, fp4_fz), hc_set_bytes(T)});
+        // the indexer's scores take as many queries a call as the region holds anyway (at least 256, at most 4096):
+        // fuller grids for the scorer and the top-k, no extra memory; the ids do not depend on the batch
+        const uint64_t others = std::max({gdn_set_bytes(T), moe_set_bytes(T, m.g->n_expert, fz, fp4_fz), hc_set_bytes(T)});
+        m.sel_batch = 256;
+        while (m.sel_batch * 2 <= std::min<int64_t>(4096, ((int64_t) T + 255) / 256 * 256) &&
+               qsa_set_bytes(T, m.cap, m.max_blocks, m.sel_batch * 2, m.attn_batch, s) <= others)
+            m.sel_batch *= 2;
+        const uint64_t region = std::max(others, qsa_set_bytes(T, m.cap, m.max_blocks, m.sel_batch, m.attn_batch, s));
         uint8_t* base = o.take<uint8_t>((size_t) region, ok);
         m.region = base;
         m.region_bytes = region;

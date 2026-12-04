@@ -299,13 +299,13 @@ __global__ void __launch_bounds__(32) block_scores_tail_kernel(const float* __re
 
 // ---- the block scores in BF16 MMA, adapted from NInfer (Apache-2.0, see THIRD_PARTY_LICENSES),
 // src/ops/softmax_attention/qsa/indexer/score.cuh (indexer_score_tile): a CTA holds a tile of 32 queries' indexer
-// heads as A fragments (rows (query, head), BF16) and walks a stripe of 64-block key stages (double-buffered cp.async,
-// converted to BF16 at the fragment); relu per head, the heads summed by two shuffles. Blocks < n_bid only; the tail
+// heads as A fragments (rows (query, head), BF16) and walks a stripe of 64-block key stages (BF16 in shared memory,
+// double-buffered through registers); relu per head, the heads summed by two shuffles. Blocks < n_bid only; the tail
 // block is block_scores_tail_kernel's.
 constexpr int BF_QT = 32;                    // queries per CTA (8 warps x 4 queries x 4 heads)
 constexpr int BF_NB = 64;                    // blocks per key stage
-constexpr int BF_KS = IDX_DIM + 8;           // key row stride in floats (conflict-free float2 fragment reads)
-constexpr int BF_SMEM = 2 * BF_NB * BF_KS * (int) sizeof(float);
+constexpr int BF_KS = IDX_DIM + 8;           // key row stride in BF16 values (conflict-free fragment reads)
+constexpr int BF_SMEM = 2 * BF_NB * BF_KS * (int) sizeof(uint16_t);
 
 __device__ __forceinline__ uint32_t bf2(float lo, float hi) {
     uint32_t r;
@@ -319,7 +319,7 @@ __device__ __forceinline__ void mma_bf16(float* c, const uint32_t* a, uint32_t b
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 
-__global__ void __launch_bounds__(256) block_scores_bf16_kernel(const float* __restrict__ pooled,
+__global__ void __launch_bounds__(256, 2) block_scores_bf16_kernel(const float* __restrict__ pooled,
                                                                 const float* __restrict__ q_idx,
                                                                 const int32_t* __restrict__ steps, int64_t nq,
                                                                 int64_t max_blocks, int64_t reach,
@@ -355,27 +355,35 @@ __global__ void __launch_bounds__(256) block_scores_bf16_kernel(const float* __r
                 qa[k][half + 2 * col] = bf2(v.x, v.y);
             }
     }
-    auto stage = [&](int64_t b0, int buf) {
-        float* dst = bsm + buf * BF_NB * BF_KS;
-        for (int i = t; i < BF_NB * (IDX_DIM / 4); i += 256) {
-            const int row = i / (IDX_DIM / 4), c = (i % (IDX_DIM / 4)) * 4;
-            float* d = dst + row * BF_KS + c;
-            if (b0 + row < hi) {
-                const unsigned sa = (unsigned) __cvta_generic_to_shared(d);
-                asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(sa), "l"(pooled + (b0 + row) * IDX_DIM + c));
-            } else {
-                *reinterpret_cast<float4*>(d) = make_float4(0.f, 0.f, 0.f, 0.f);
-            }
+    // keys converted to BF16 as they are staged (NInfer stages BF16 keys): the next stage's rows load into registers
+    // under this stage's MMAs, then go to the other buffer
+    uint16_t* ksm = reinterpret_cast<uint16_t*>(bsm);
+    constexpr int PF = BF_NB * IDX_DIM / 4 / 256;   // float4 a thread a stage
+    float4 pf[PF];
+    auto load = [&](int64_t b0) {
+#pragma unroll
+        for (int i = 0; i < PF; ++i) {
+            const int e = i * 256 + t, row = e / (IDX_DIM / 4), c = (e % (IDX_DIM / 4)) * 4;
+            pf[i] = b0 + row < hi ? __ldg(reinterpret_cast<const float4*>(pooled + (b0 + row) * IDX_DIM + c))
+                                  : make_float4(0.f, 0.f, 0.f, 0.f);
         }
-        asm volatile("cp.async.commit_group;\n" ::);
     };
-    stage(first, 0);
+    auto store = [&](int buf) {
+        uint16_t* dst = ksm + buf * BF_NB * BF_KS;
+#pragma unroll
+        for (int i = 0; i < PF; ++i) {
+            const int e = i * 256 + t, row = e / (IDX_DIM / 4), c = (e % (IDX_DIM / 4)) * 4;
+            *reinterpret_cast<uint2*>(dst + row * BF_KS + c) = make_uint2(bf2(pf[i].x, pf[i].y), bf2(pf[i].z, pf[i].w));
+        }
+    };
+    load(first);
+    store(0);
+    __syncthreads();
     int buf = 0;
     for (int64_t b0 = first; b0 < hi; b0 += stride) {
-        asm volatile("cp.async.wait_group 0;\n" ::);
-        __syncthreads();
-        if (b0 + stride < hi) stage(b0 + stride, 1 - buf);
-        const float* keys = bsm + buf * BF_NB * BF_KS;
+        const bool more = b0 + stride < hi;
+        if (more) load(b0 + stride);
+        const uint16_t* keys = ksm + buf * BF_NB * BF_KS;
         float acc[BF_NB / 8][4];
 #pragma unroll
         for (int n = 0; n < BF_NB / 8; ++n) acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.f;
@@ -383,9 +391,8 @@ __global__ void __launch_bounds__(256) block_scores_bf16_kernel(const float* __r
         for (int k = 0; k < IDX_DIM / 16; ++k) {
 #pragma unroll
             for (int n = 0; n < BF_NB / 8; ++n) {
-                const float* kr = keys + (n * 8 + gid) * BF_KS + k * 16 + lid * 2;
-                const float2 x = *reinterpret_cast<const float2*>(kr), y = *reinterpret_cast<const float2*>(kr + 8);
-                mma_bf16(acc[n], qa[k], bf2(x.x, x.y), bf2(y.x, y.y));
+                const uint16_t* kr = keys + (n * 8 + gid) * BF_KS + k * 16 + lid * 2;
+                mma_bf16(acc[n], qa[k], *reinterpret_cast<const uint32_t*>(kr), *reinterpret_cast<const uint32_t*>(kr + 8));
             }
         }
         // acc[n][j]: row gid + 8 (j / 2) (head gid % 4), block b0 + 8 n + 2 lid + j % 2
@@ -402,6 +409,8 @@ __global__ void __launch_bounds__(256) block_scores_bf16_kernel(const float* __r
                     out[qrow[half] * max_blocks + b] = v;
             }
         }
+        if (more) store(1 - buf);
+        __syncthreads();
         buf = 1 - buf;
     }
 }
@@ -1263,7 +1272,7 @@ bool qsa_block_scores_bf16(const float* pooled, const float* dead, const float* 
     // stripes of key stages per query tile: about four CTAs an SM over the call (NInfer's worker count)
     const int64_t tiles = (nq + BF_QT - 1) / BF_QT, stages = (reach + BF_NB - 1) / BF_NB;
     int64_t stripes = (4 * (int64_t) sms + tiles - 1) / tiles;
-    if (stripes > stages) stripes = stages;
+    if (stripes > stages / 8) stripes = stages / 8;   // at least eight stages a CTA: its queries' fragments amortized
     if (stripes < 1) stripes = 1;
     block_scores_bf16_kernel<<<dim3((unsigned) stripes, (unsigned) tiles), 256, BF_SMEM, (cudaStream_t) stream>>>(
         pooled, q_idx, steps, nq, max_blocks, reach, scores);
