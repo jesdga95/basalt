@@ -24,8 +24,18 @@ bool draft_proxy(int head_type, int64_t n_in) {
 }
 }  // namespace
 
+int MtpDrafter::q4_mode() const {
+    if (q4_mode_ < 0) const_cast<MtpDrafter*>(this)->q4_mode_ = (int) exp_flag("mtp_q4head", 0);
+    return q4_mode_;
+}
+
+// a Q8_0 row's Q4_0 copy: 18 of every 34 bytes
+static uint64_t q4_row_bytes(int64_t n_in) { return (uint64_t) (n_in / 32) * 18; }
+
 uint64_t MtpDrafter::bind_bytes(uint64_t head_row_bytes, int head_type, int64_t n_vocab) const {
     uint64_t bytes = head_logits_ ? 0 : (uint64_t) max_t_ * (uint64_t) n_vocab * sizeof(float);
+    const bool q4 = head_type == GGML_Q8_0 && q4_mode() > 0;
+    if (q4 && q4_mode() == 2) return q4_ ? bytes : bytes + (uint64_t) n_vocab * q4_row_bytes(g_->n_embd);
     if (dhead_ == nullptr && !rows_mapped_) {
         if (!draft_vocab_.empty() && draft_vocab_.exists()) {
             const long size = (long) draft_vocab_.size();
@@ -33,6 +43,7 @@ uint64_t MtpDrafter::bind_bytes(uint64_t head_row_bytes, int head_type, int64_t 
                 const uint64_t xr = (uint64_t) kDraftCtxRows;
                 // a Q6_K head reads the main head's rows; others copy them
                 if (!draft_rows_mapped(head_type, g_->n_embd)) bytes += (uint64_t) (size / 4 + xr) * head_row_bytes;
+                if (q4) bytes += (uint64_t) (size / 4 + xr) * q4_row_bytes(g_->n_embd);
                 bytes += (uint64_t) size + xr * 8;
                 std::vector<uint8_t> raw;   // the 2-bit copy of the leading rows (the base rows and the context rows)
                 if (read_file(draft_vocab_, raw) && raw.size() == (size_t) size) {
@@ -100,8 +111,17 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
         err = "mtp: the draft logits do not fit";
         return false;
     }
+    const bool q4 = head->type() == GGML_Q8_0 && q4_mode() > 0;
+    if (q4 && q4_mode() == 2 && q4_ == nullptr) {   // the whole vocabulary in Q4_0, no subset
+        const size_t nb = (size_t) n_vocab_ * (size_t) (g_->n_embd / 32);
+        if (cudaMalloc((void**) &q4_, nb * 18) != cudaSuccess) { err = "mtp: the Q4 proposal head does not fit"; return false; }
+        basalt::kernels::q80_to_q40(head->weights(), q4_, (int64_t) nb, nullptr);
+        cudaDeviceSynchronize();
+        vram_ += nb * 18;
+        basalt::log::info("basalt mtp", "draft head: Q4_0 over the whole vocabulary (%.1f MiB)", (double) (nb * 18) / 1048576.0);
+    }
     // the draft head's token subset, when the model file carries one
-    if (dhead_ == nullptr && !rows_mapped_) {
+    if (dhead_ == nullptr && !rows_mapped_ && !(q4 && q4_mode() == 2)) {
         std::vector<uint8_t> raw;
         if (read_file(draft_vocab_, raw) && raw.size() >= 4 && raw.size() % 4 == 0) {
             const int64_t n_raw = (int64_t) (raw.size() / 4);
@@ -156,6 +176,17 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
                 vram_ += (uint64_t) (n_dvocab_ * row_bytes) + map.size() * 4 + (uint64_t) n_xcap_ * 4;
                 basalt::log::info("basalt mtp", "draft head over %lld tokens (%.1f MiB)", (long long) n_dvocab_,
                              (double) (n_dvocab_ * row_bytes) / 1048576.0);
+                if (q4) {   // the subset's rows in Q4_0, scored in their place
+                    const size_t nb = (size_t) n_dvocab_ * (size_t) (g_->n_embd / 32);
+                    if (cudaMalloc((void**) &q4_, nb * 18) != cudaSuccess) {
+                        err = "mtp: the Q4 proposal head does not fit";
+                        return false;
+                    }
+                    basalt::kernels::q80_to_q40(dhead_, q4_, (int64_t) nb, nullptr);
+                    cudaDeviceSynchronize();
+                    vram_ += nb * 18;
+                    basalt::log::info("basalt mtp", "draft head: its rows scored in Q4_0 (%.1f MiB)", (double) (nb * 18) / 1048576.0);
+                }
             }
             if (exp_flag("spec_log", 0) != 0) diag_map_ = map;
             n_tier1_ = n_base + n_xcap_;

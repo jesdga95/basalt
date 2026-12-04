@@ -40,6 +40,7 @@ MtpDrafter::~MtpDrafter() {
     if (arena_) cudaFree(arena_);
     if (head_logits_) cudaFree(head_logits_);
     if (dhead_) cudaFree(dhead_);
+    if (q4_) cudaFree(q4_);
     if (dvocab_) cudaFree(dvocab_);
     if (dxids_) cudaFree(dxids_);
     if (top_scratch_) cudaFree(top_scratch_);

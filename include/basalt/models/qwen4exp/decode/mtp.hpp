@@ -353,6 +353,11 @@ private:
     // the draft head: the main head's rows for a token subset (rt/draft_vocab.bin), or the whole head.  A Q6_K head
     // reads its rows from the main head through dvocab_ (rows_mapped_); other formats keep a copy in dhead_.
     uint8_t* dhead_ = nullptr;
+    // --exp mtp_q4head: the draft head scored from a Q4_0 copy (NInfer's optimized proposal head): 1 the subset's
+    // rows (dhead_ requantized, context rows as they fill), 2 the whole vocabulary (no subset)
+    int q4_mode_ = -1;   // read at the first bind_bytes or bind
+    uint8_t* q4_ = nullptr;
+    int q4_mode() const;
     bool rows_mapped_ = false;
     int32_t* dvocab_ = nullptr;
     int64_t n_dvocab_ = 0;

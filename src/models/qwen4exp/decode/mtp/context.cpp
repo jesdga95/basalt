@@ -58,6 +58,9 @@ void MtpDrafter::ctx_flush(cudaStream_t cs) {
     } else {
         const int64_t row_bytes = (int64_t) head_->row_bytes();
         basalt::kernels::gather_rows((const uint8_t*) head_->weights(), row_bytes, dxids_, n, dhead_ + at * row_bytes, cs);
+        if (q4_ != nullptr)
+            basalt::kernels::q80_to_q40(dhead_ + at * row_bytes, q4_ + at * (int64_t) (g_->n_embd / 32) * 18,
+                                        n * (int64_t) (g_->n_embd / 32), cs);
         if (proxy_ != nullptr) basalt::kernels::q5k_proxy_pack(dhead_, at, n, proxy_, n_tier1_, cs);
         cudaMemcpyAsync(dvocab_ + at, dxids_, (size_t) n * 4, cudaMemcpyDeviceToDevice, cs);
     }
