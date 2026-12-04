@@ -601,15 +601,27 @@ void gu_rows_nt(int nt, const uint8_t* blob, size_t gu_row, size_t up_off, int n
 template <int TY, int M, bool Exact = false>
 void dot_rows_nt(int nt, const uint8_t* w, size_t row_bytes, int n, const void* const* act, float* const* out, int r0,
                  int r1) {
-    for (int t0 = 0; t0 < nt; t0 += 4) {
-        const int k = nt - t0 < 4 ? nt - t0 : 4;
+    if (nt <= 0 || r0 >= r1) return;
+    // IQ2_XS and gathered M == 1 rows keep two int32 accumulators per token (acc[NT][2]), so keep them <= 4 tokens;
+    // single-accumulator formats keep up to 6 tokens in registers without spilling.
+    constexpr bool kCap4 = (TY == 17 || M == 1);
+    for (int t0 = 0; t0 < nt;) {
+        const int rem = nt - t0;
+        const int k = kCap4 ? (rem < 4 ? rem : 4) : (rem >= 7 ? 4 : rem);
         switch (k) {
             case 1: dot_rows<TY, 1, M, Exact>(w, row_bytes, n, act + t0, out + t0, r0, r1); break;
             case 2: dot_rows<TY, 2, M, Exact>(w, row_bytes, n, act + t0, out + t0, r0, r1); break;
             case 3: dot_rows<TY, 3, M, Exact>(w, row_bytes, n, act + t0, out + t0, r0, r1); break;
             case 4: dot_rows<TY, 4, M, Exact>(w, row_bytes, n, act + t0, out + t0, r0, r1); break;
+            case 5:
+                if constexpr (!kCap4) dot_rows<TY, 5, M, Exact>(w, row_bytes, n, act + t0, out + t0, r0, r1);
+                break;
+            case 6:
+                if constexpr (!kCap4) dot_rows<TY, 6, M, Exact>(w, row_bytes, n, act + t0, out + t0, r0, r1);
+                break;
             default: break;
         }
+        t0 += k;
     }
 }
 

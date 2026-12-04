@@ -4,6 +4,7 @@
 #include "state.hpp"
 #include "basalt_git.h"
 #include "basalt/platform/cpu.hpp"
+#include "basalt/platform/memory.hpp"
 
 namespace basalt::program::serve {
 
@@ -115,6 +116,31 @@ bool Runtime::capture_admit(uint64_t need, uint64_t floor, basalt::core::Admissi
     return (bool) a;
 }
 
+bool Runtime::capture_admit_shedding(uint64_t need, uint64_t floor) {
+    basalt::core::Admission why;
+    if (capture_admit(need, floor, &why)) return true;
+    if (!conversations || !(why.check == basalt::core::AdmitCheck::Short || why.check == basalt::core::AdmitCheck::BelowGuard))
+        return false;   // (no telemetry is not a shortage: it never sheds)
+    size_t handed = 0;
+    const size_t shed = conversations->evict_until_fits(
+        [&] {
+            basalt::platform::release_free_heap();
+            return capture_admit(need, floor);
+        },
+        [&] {
+            // spilling keeps an evicted park in RAM until the disk tier takes it, and only the RAM guard drains that
+            // queue otherwise: this gate hands the parks over itself, or the shed frees nothing
+            for (auto& sc : conversations->take_spilled())
+                if (disk.enabled() && !disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.cvec) &&
+                    disk.put(std::move(sc), kDiskQueueCap))
+                    ++handed;
+        });
+    if (shed)
+        basalt::log::info("basalt serve", "conversation cache: RAM admission short, shed %zu parked conversation%s (%zu handed to the disk tier) and retried (need %zu MiB plus %llu MiB floor)",
+                          shed, shed == 1 ? "" : "s", handed, (size_t) (need >> 20), (unsigned long long) o.conversation_cache_min_free_mib);
+    return capture_admit(need, floor);
+}
+
 void Runtime::refuse_parking(const basalt::core::Admission& why, const char* what, size_t tokens, uint64_t snapshot_bytes) {
     if (parking_refusals.refused()) {
         const bool ram = conversations && conversations->enabled();
@@ -192,7 +218,15 @@ int Runtime::init_protocol() {
             basalt::core::read_range(model_file.range("tokenizer/merges.txt"), mj, terr) &&
             basalt::core::read_range(model_file.range("tokenizer/token_type.json"), tj, terr) &&
             basalt::core::read_range(model_file.range("tokenizer/tokenizer.json"), cj, terr) &&
-            std::string_view((const char*) cj.data(), cj.size()).find("\"pre\": \"" + std::string(pre_.name) + "\"") != std::string_view::npos) {
+            [&] {   // the pre-tokenizer the pack's tokenizer.json names (the adapter's first one when it lists none)
+                const std::string_view json((const char*) cj.data(), cj.size());
+                auto named = [&](const basalt::model::ModelAdapter::PreTokenizer& p) {
+                    return json.find("\"pre\": \"" + std::string(p.name) + "\"") != std::string_view::npos;
+                };
+                for (const auto& p : pres_)
+                    if (named(p)) { pre_ = p; return true; }
+                return named(pre_);
+            }()) {
             text_tokenizer.set_pretokenize(pre_.split);
             text_tokenizer.set_ignore_merges(pre_.ignore_merges);
             text_tokenizer.set_sentencepiece(pre_.sentencepiece);
@@ -430,7 +464,7 @@ int Runtime::announce() {
     // forever.  Before it does, it reports what every part was doing (stall_report), so one occurrence says where
     // the wait is.
     {
-        const int limit = 60;   // one step (a prompt layer, a verify window) takes seconds
+        const int limit = o.stall_seconds;   // one step (a prompt layer, a verify window) takes seconds
         if (limit > 0)
             std::thread([limit] {
                 basalt::core::Progress& p = basalt::core::progress();
@@ -443,7 +477,7 @@ int Runtime::announce() {
                     if (!p.busy.load() || b != last) { last = b; ticks_at = p.ticks.load(); since = now; continue; }
                     if (now - since < std::chrono::seconds(limit)) continue;
                     basalt::log::error("basalt serve", "no progress for %d s during a request (%s) - stopping "
-                                         "the engine so the server starts it again",
+                                         "the engine so the server starts it again (--stall-seconds)",
                                  limit, stage_text().c_str());
                     stall_report(basalt::log::stream(), p.ticks.load() - ticks_at);
                     basalt::core::end_engine(basalt::core::kStallExit);   // its last look first (last_look -> the

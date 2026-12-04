@@ -959,7 +959,7 @@ static void test_open_parameters() {
     CHECK(declared && !pre(declared, head + par("mode", "x") + par("extra", "1")));
 }
 
-int main() {
+int run_grammar_schema_test() {
     set_test_tool_form();
     test_json_args();
     test_request();

@@ -76,10 +76,8 @@ Flow Request::restore() {
     in_slot = runtime_.slot0_solo() && slot_b > 0;
     solo_req = in_slot && runtime_.solo_slot > 0;   // decoded here, solo-style, on the slot's own state
     batch_first = in_slot && !solo_req;
-    if (runtime_.stats.on) {   // the slot's console figures are this request's from here
-        runtime_.stats.start(slot_b);
-        runtime_.stats_tick(true);
-    }
+    runtime_.stats.start(slot_b);   // the slot's figures (BDONE's expert counts, the console's XSLOT) are this request's from here
+    runtime_.stats_tick(true);
     runtime_.gaps.request_begin(slot_b < 0 ? 0 : slot_b);   // and so is the gap warning tally of its decode gaps
     select_view();
 
@@ -155,7 +153,7 @@ Flow Request::restore() {
                 from_live = false;
             }
     }
-    // --batch: an idle slot that holds the start of this prompt (the conversation it served last) is a
+    // the slots: an idle slot that holds the start of this prompt (the conversation it served last) is a
     // source too - its sessions are copied back below, so only the new part is read
     slot_source = -1;
     slot_tokens = 0;

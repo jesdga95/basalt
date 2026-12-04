@@ -72,7 +72,8 @@ struct QsaSegTable {
     int n_rows = 0, n_seg = 0;
 };
 
-constexpr int kQsaSegMaxRows = 16;
+/// Rows and segments of one batch window the segment tables hold (the verifier's kVerifyMaxT).
+constexpr int kQsaSegMaxRows = 64;
 
 /// qsa_dec_kv_post's contract with the per-sequence fields (k_q .. block_pos, tail_snap, max_cells) taken from the
 /// row's slot; `a.tail_snap` non-null: each segment's indexer block first copies its slot's tail to the slot's
@@ -83,6 +84,9 @@ void qsa_dec_kv_post_seg(const QsaDecKvPost& a, const QsaSegTable& t, int n, con
 /// qsa_block_scores over rows of different sequences: row r reads its slot's pooled / dead. nq <= kQsaSegMaxRows.
 void qsa_block_scores_seg(const QsaSegTable& t, const float* q_idx, const int32_t* steps, int64_t nq, int64_t max_blocks,
                           const QsaShapes& s, float* scores, void* stream, bool skip_identity = false);
+/// qsa_block_scores_seg for a 256-wide indexer head (Qwen4-MoE); qsa_block_scores_seg calls it for that geometry.
+void qsa_block_scores_seg_wide(const QsaSegTable& t, const float* q_idx, const int32_t* steps, int64_t nq, int64_t max_blocks,
+                               const QsaShapes& s, float* scores, void* stream);
 
 /// kv_stream_resolve over segments, INT8 pools: segment j's rows (their ids and steps from its first row on) resolve
 /// into its slot's map and the misses are copied from that slot's host copy into its pool, for each slot what

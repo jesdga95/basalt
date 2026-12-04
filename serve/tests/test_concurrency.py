@@ -322,47 +322,33 @@ class Admission(unittest.TestCase):
         self.assertTrue(q.may_go(head))
 
 
-class ParallelOption(unittest.TestCase):
+class MaxRunningOption(unittest.TestCase):
     def parse(self, *argv):
         return model_settings(build_parser(), list(argv))[0]
 
-    def test_default_is_one_and_adds_no_engine_flag(self):
+    def test_default_adds_no_engine_flag(self):
         a, _, file_engine, cli_engine = self.parse("--mock-engine")
-        self.assertFalse(a.parallel)
-        self.assertNotIn("--batch", file_engine + cli_engine)
-        _, _, _, cli_engine = self.parse("--mock-engine", "--parallel", "1")
-        self.assertNotIn("--batch", cli_engine)
+        self.assertFalse(a.max_running)
+        self.assertNotIn("--max-running", file_engine + cli_engine)
 
-    def test_maps_to_the_engine_batch(self):
-        _, _, _, cli_engine = self.parse("--mock-engine", "--parallel", "4")
-        self.assertEqual(cli_engine[:2], ["--batch", "4"])
-
-    def test_max_running_maps_to_its_engine_flag(self):
-        """The engine takes --max-running (a model whose slots come from its KV pool) or --batch (fixed slots) and refuses
-        the other, so both pass through as given."""
+    def test_maps_to_its_engine_flag(self):
         _, _, _, cli_engine = self.parse("--mock-engine", "--max-running", "8")
         self.assertEqual(cli_engine[:2], ["--max-running", "8"])
-        self.assertNotIn("--batch", cli_engine)
-        _, _, _, cli_engine = self.parse("--mock-engine", "--max-running", "8", "--parallel", "4")
-        self.assertEqual(cli_engine, ["--max-running", "8", "--batch", "4"])
 
     def test_range(self):
         for bad in ("0", "65", "x"):
             with self.assertRaises(SystemExit):
-                self.parse("--mock-engine", "--parallel", bad)
+                self.parse("--mock-engine", "--max-running", bad)
 
-    def test_config_file_server_section(self):
+    def test_config_file_model_entry(self):
         import tempfile
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / "c.json"
-            p.write_text(json.dumps({"models": [{"model": "m", "parallel": 3}]}))
+            p.write_text(json.dumps({"models": [{"model": "m", "max-running": 3}]}))
             a, _, file_engine, cli_engine = self.parse("--config", str(p))
-            self.assertEqual((a.parallel, file_engine[:2], "--batch" in cli_engine), (3, ["--batch", "3"], False))
-            _, _, file_engine, cli_engine = self.parse("--config", str(p), "--parallel", "2")
-            self.assertEqual(cli_engine[:2], ["--batch", "2"])
-            p.write_text(json.dumps({"models": [{"model": "m", "parallel": 3}], "engine": {"batch": 2}}))
-            with self.assertRaises(ValueError):
-                self.parse("--config", str(p))
+            self.assertEqual((a.max_running, file_engine[:2], "--max-running" in cli_engine), (3, ["--max-running", "3"], False))
+            _, _, file_engine, cli_engine = self.parse("--config", str(p), "--max-running", "2")
+            self.assertEqual(cli_engine[:2], ["--max-running", "2"])
 
 
 if __name__ == "__main__":

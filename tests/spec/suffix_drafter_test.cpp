@@ -205,27 +205,7 @@ void unit_tests() {
 }
 }  // namespace
 
-int main(int argc, char** argv) {
-    if (argc > 1 && std::strcmp(argv[1], "--simulate") == 0) {
-        int K = 8, first = 2;
-        if (argc > 3 && std::strcmp(argv[2], "--k") == 0) { K = std::atoi(argv[3]); first = 4; }
-        std::printf("%-28s %8s | %-44s | %-44s\n", "prompt", "tokens", "continue: tok/step  proposals  acc/proposal",
-                    "copy: tok/step  proposals  acc/proposal");
-        for (int f = first; f < argc; ++f) {
-            const std::vector<int32_t> ids = read_ids(argv[f]);
-            if (ids.size() < 64) continue;
-            const size_t half = ids.size() / 2;
-            const Sim c = simulate({ids.begin(), ids.begin() + half}, {ids.begin() + half, ids.end()}, K);
-            const size_t a = ids.size() / 3, b = 2 * ids.size() / 3;
-            const Sim p = simulate(ids, {ids.begin() + a, ids.begin() + b}, K);
-            const char* name = std::strrchr(argv[f], '/') ? std::strrchr(argv[f], '/') + 1 : argv[f];
-            std::printf("%-28s %8zu | %8.2f %10.1f%% %10.2f              | %8.2f %10.1f%% %10.2f\n", name, ids.size(),
-                        (double) c.tokens / c.steps, 100.0 * c.proposals / c.steps,
-                        c.proposals ? (double) c.accepted / c.proposals : 0.0, (double) p.tokens / p.steps,
-                        100.0 * p.proposals / p.steps, p.proposals ? (double) p.accepted / p.proposals : 0.0);
-        }
-        return 0;
-    }
+int run_suffix_drafter_test() {
     unit_tests();
     return g_fail ? 1 : 0;
 }

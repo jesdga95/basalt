@@ -86,7 +86,7 @@ constexpr int kTypeMXFP4 = 39;
 // A decode layer's host plan for the grouped expert kernel and every routed row's output pointer (the card's own
 // expert rows or the mapped host rows), put into a fixed device buffer with one put_words launch between the two
 // graphs of the layer (their contents change per window, their address never does).
-constexpr int kLookupK = core::ExpertTier::kMaxK;   // a window's distinct experts at most (its rows * k)
+constexpr int kLookupK = core::ExpertTier::kMaxWindow * 16;   // a window's distinct experts at most (its rows * k)
 static_assert(kMaxDecodeWindow <= core::ExpertTier::kMaxWindow,
               "a decode window fits the tier's per-expert row lists");
 
@@ -663,53 +663,6 @@ public:
         return true;
     }
 
-    // Card-0 half of a split-pipeline hand-off (called with card 0 current, decode windows only): settles card 0's
-    // joiner/read-ahead/stream and, without a peer link, copies d_res_a_ into pinned cut_host_ without touching card 1.
-    bool hand_off_out(int T, std::string& err) {
-        const size_t bytes = (size_t) T * kHcMult * g_.n_embd * sizeof(float);
-        if (!join_moe(err)) return false;
-        if (ra_stream_ && cudaStreamSynchronize(ra_stream_) != cudaSuccess) {
-            err = "ernie55: the read aheads did not stop";
-            return false;
-        }
-        ring_join();
-        if (!peer_ && !same_dev_) {
-            if (!cut_host_ || bytes > cut_slice_bytes_) {
-                err = "ernie55: the cut's pinned staging cannot hold the decode window";
-                return false;
-            }
-            if (!ck(cudaMemcpyAsync(cut_host_, d_res_a_, bytes, cudaMemcpyDeviceToHost, stream_),
-                    "the rows' copy to the cut staging", err))
-                return false;
-        }
-        if (!ck(cudaStreamSynchronize(stream_), "card 0 hand-off sync", err)) return false;
-        return true;
-    }
-
-    // Card-1 half of a split-pipeline hand-off (called with card 1 / head_card current): pulls card 0's finished
-    // d_res_a_ over the peer link or from pinned cut_host_ onto card 1's stream without touching card 0's stream.
-    bool hand_off_in(int T, std::string& err) {
-        const size_t bytes = (size_t) T * kHcMult * g_.n_embd * sizeof(float);
-        const CardState& c0 = cs_[0];
-        if (peer_) {
-            const cudaError_t ce = cudaMemcpyPeerAsync(d_res_a_, dev_, c0.d_res_a, c0.dev, bytes, stream_);
-            if (ce != cudaSuccess) {
-                err = "ernie55: the rows' copy across the cut failed: " + std::string(cudaGetErrorString(ce));
-                return false;
-            }
-        } else if (same_dev_) {
-            if (!ck(cudaMemcpyAsync(d_res_a_, c0.d_res_a, bytes, cudaMemcpyDeviceToDevice, stream_),
-                    "the rows' copy across the cut", err))
-                return false;
-        } else {
-            if (!ck(cudaMemcpyAsync(d_res_a_, cut_host_, bytes, cudaMemcpyHostToDevice, stream_),
-                    "the rows' copy from the cut staging", err))
-                return false;
-        }
-        after_join();
-        return true;
-    }
-
     model::Result prepare() override {
         EndCall end_call{*this};
         std::string err;
@@ -760,7 +713,6 @@ public:
     }
     bool copy_drafts() const override { return max_window() > 1; }
     bool draft_pending_ = false;   ///< a drafter draft_begin runs between this session's two calls
-    bool draft_held_ = false;      ///< a draft batch already ran the chain for this session; last_draft_ holds it
 
     int window_limit(int64_t pos) const override {
         if (max_window() <= 1) return 0;
@@ -771,7 +723,6 @@ public:
 
     model::Result draft_begin(int32_t anchor, int64_t pos, int n) override {
         if (!drafter_) return {model::Status::NotImplemented, "ernie55: no dspark drafter loaded"};
-        draft_held_ = false;   // drafts a batch left unread belong to a past round
         EndCall end_call{*this};
         set_card(m_.head_card());   // the drafter runs beside the output head, on its stream and rows
         std::string err;
@@ -793,36 +744,13 @@ public:
     model::Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed& need) override {
         if (!drafter_) return {model::Status::NotImplemented, "ernie55: no dspark drafter loaded"};
         n = 0;
-        if (draft_held_) {   // a draft batch already ran this session's chain (without a need to prune on)
-            draft_held_ = false;
-        } else {
-            if (!draft_pending_) return {};   // draft_begin declined to start one (no room in the window)
-            draft_pending_ = false;
-            std::string err;
-            if (!drafter_->draft_end(last_draft_, need, err)) return {model::Status::Error, err};
-        }
+        if (!draft_pending_) return {};   // draft_begin declined to start one (no room in the window)
+        draft_pending_ = false;
+        std::string err;
+        if (!drafter_->draft_end(last_draft_, need, err)) return {model::Status::Error, err};
         n = std::min(max_n, last_draft_.n);
         std::copy(last_draft_.token, last_draft_.token + n, ids);
         std::copy(last_draft_.conf, last_draft_.conf + n, conf);
-        return {};
-    }
-
-    // The sessions share one drafter, which runs one draft at a time (its markov chain's staging is single-tenant):
-    // each peer's block runs and is read in turn, and its draft_end then takes the drafts held for it. A lone peer
-    // stays pending, so its draft_end can still prune the chain on the need.
-    model::Result draft_batch(ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n,
-                              int count) override {
-        if (count == 1) return peers[0]->draft_begin(anchors[0], pos[0], n[0]);
-        for (int i = 0; i < count; ++i) {
-            ErnieSession* s = dynamic_cast<ErnieSession*>(peers[i]);
-            if (!s) return {model::Status::Error, "ernie55: a draft batch of sessions of another model"};
-            if (model::Result r = s->draft_begin(anchors[i], pos[i], n[i]); !r.ok()) return r;
-            if (!s->draft_pending_) continue;   // this one declined (no room in its window)
-            std::string err;
-            if (!s->drafter_->draft_end(s->last_draft_, {}, err)) return {model::Status::Error, err};
-            s->draft_pending_ = false;
-            s->draft_held_ = true;
-        }
         return {};
     }
 
@@ -839,7 +767,6 @@ public:
             if (r.pos == 0) {
                 drafter_->reset(dwin_);   // the window's pending or held drafts go with the context
                 draft_pending_ = false;
-                draft_held_ = false;
                 feat_n_ = 0;
             } else {
                 if (!flush_features(r.pos, err)) return {model::Status::Error, err};
@@ -943,136 +870,6 @@ public:
         return {};
     }
 
-    bool split_pipeline_capable() const override {
-        return split_ && !same_dev_ && !big_.ready && !cs_[(size_t) 1].big.ready;
-    }
-    bool split_pipeline_draft_on_stage1() const override { return true; }
-
-    model::Result decode_batch_stage0(ModelSession* const* peers, const model::DecodeRequest* reqs, int n) override {
-        if (n != 1 || peers[0] != this || !split_pipeline_capable())
-            return {model::Status::NotImplemented, "ernie55: split pipeline stage 0 requires a ready split session"};
-        const model::DecodeRequest& r = reqs[0];
-        if (r.n_tokens <= 0 || r.n_tokens > kMaxDecodeWindow)
-            return {model::Status::Error, "ernie55: decode_window n_tokens out of range"};
-        if (r.pos < 0 || r.pos + r.n_tokens > m_.context())
-            return {model::Status::Refused, "ernie55: context limit reached"};
-        EndCall end_call{*this};
-        set_card(0);
-        const core::OnDevice on0(dev_);
-        std::string err;
-        auto& st0 = m_.shared_tier(0);
-        if (!d_x_ && st0.h_x) {
-            if (!ck(cudaHostGetDevicePointer((void**) &d_x_, st0.h_x, 0), "h_x on card 0", err) ||
-                !ck(cudaHostGetDevicePointer((void**) &d_rows_, st0.h_rows, 0), "h_rows on card 0", err))
-                return {model::Status::Error, err};
-        }
-        core::ExpertTier* tier0 = st0.tier.get();
-        const bool tiers = tier0 != nullptr && m_.shared_tier(1).tier != nullptr;
-        if (tier0) tier0->begin_token(r.n_tokens);
-        bool fwd = stage_rows(r.tokens, r.pos, r.n_tokens, err, /*card0_only=*/true);
-        if (fwd && tier0 && tier0->route_lossy()) tier0->publish_held(stream_);
-        if (fwd) {
-            staged_ = true;
-            dec_window_ = true;
-            graphs_ = tiers;
-            fwd = forward_part(r.tokens, r.pos, r.n_tokens, /*want_logits=*/false, false, 0, cut_, err);
-            graphs_ = false;
-            dec_window_ = false;
-            staged_ = false;
-        }
-        if (fwd) fwd = hand_off_out(r.n_tokens, err);
-        else (void) join_moe(err);
-        if (tier0) tier0->pump(-1, core::ExpertTier::kAllPieces);
-        if (!fwd) {
-            cudaStreamSynchronize(stream_);
-            if (ra_stream_) cudaStreamSynchronize(ra_stream_);
-            return {model::Status::Error, err};
-        }
-        return {};
-    }
-
-    model::Result decode_batch_stage1(ModelSession* const* peers, const model::DecodeRequest* reqs, int n) override {
-        if (n != 1 || peers[0] != this || !split_ || same_dev_)
-            return {model::Status::Error, "ernie55: split pipeline stage 1 mismatch"};
-        const model::DecodeRequest& r = reqs[0];
-        EndCall end_call{*this};
-        set_card(m_.head_card());
-        std::string err;
-        if (drafter_) {
-            if (r.pos == 0) {
-                drafter_->reset(dwin_);
-                draft_pending_ = false;
-                draft_held_ = false;
-                feat_n_ = 0;
-            } else {
-                if (!flush_features(r.pos, err)) return {model::Status::Error, err};
-                drafter_->forget_from(dwin_, r.pos);
-            }
-        }
-        auto& st1 = m_.shared_tier(m_.head_card());
-        if (!d_x_ && st1.h_x) {
-            if (!ck(cudaHostGetDevicePointer((void**) &d_x_, st1.h_x, 0), "h_x on card 1", err) ||
-                !ck(cudaHostGetDevicePointer((void**) &d_rows_, st1.h_rows, 0), "h_rows on card 1", err))
-                return {model::Status::Error, err};
-        }
-        core::ExpertTier* tier1 = st1.tier.get();
-        const bool tiers = m_.shared_tier(0).tier != nullptr && tier1 != nullptr;
-        if (tier1) tier1->begin_token(r.n_tokens);
-        bool fwd = ck(cudaMemcpyAsync(d_pos_, h_stage_pos_, (size_t) r.n_tokens * sizeof(int32_t), cudaMemcpyHostToDevice, stream_),
-                      "stage-1 positions copy", err);
-        if (fwd && tier1 && tier1->route_lossy()) tier1->publish_held(stream_);
-        if (fwd) fwd = hand_off_in(r.n_tokens, err);
-        if (fwd) {
-            staged_ = true;
-            dec_window_ = true;
-            graphs_ = tiers;
-            fwd = forward_part(r.tokens, r.pos, r.n_tokens, /*want_logits=*/true, false, cut_, g_.n_layers, err);
-            graphs_ = false;
-            dec_window_ = false;
-            staged_ = false;
-        }
-        if (!join_moe(err)) fwd = false;
-        if (tier1) tier1->pump(-1, core::ExpertTier::kAllPieces);
-        if (!fwd) {
-            cudaStreamSynchronize(stream_);
-            if (ra_stream_) cudaStreamSynchronize(ra_stream_);
-            return {model::Status::Error, err};
-        }
-        last_window_n_ = r.n_tokens;
-        if (drafter_) {
-            feat_pos0_ = r.pos;
-            feat_n_ = r.n_tokens;
-        }
-        sampling_ = r.sampling ? *r.sampling : kernels::SamplerParams{};
-        if (!r.sampling) sampling_.greedy = true;
-        sampling_.logit_bias = bias_on_ ? d_bias_ : nullptr;
-        history_len_ = (r.history && r.history_len > 0) ? r.history_len : 0;
-        if (history_len_ > 0) {
-            const size_t elems = (size_t) r.n_tokens * (size_t) history_len_;
-            if (!ensure_hist(elems, err)) return {model::Status::Error, err};
-            if (!ck(cudaMemcpyAsync(d_hist_, r.history, elems * sizeof(int32_t), cudaMemcpyHostToDevice, stream_),
-                    "history copy", err))
-                return {model::Status::Error, err};
-        }
-        kernels::sample_tokens(d_logits_, r.n_tokens, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_,
-                               sampling_, d_picks_, stream_);
-        std::vector<int32_t> picks((size_t) r.n_tokens);
-        if (!ck(cudaMemcpyAsync(picks.data(), d_picks_, (size_t) r.n_tokens * sizeof(int32_t), cudaMemcpyDeviceToHost,
-                                stream_),
-                "picks copy", err))
-            return {model::Status::Error, err};
-        if (r.logits) {
-            if (!ck(cudaMemcpyAsync(r.logits, d_logits_ + (size_t) (r.n_tokens - 1) * g_.n_vocab,
-                                    (size_t) g_.n_vocab * sizeof(float), cudaMemcpyDeviceToHost, stream_),
-                    "logits copy", err))
-                return {model::Status::Error, err};
-        }
-        if (!ck(cudaStreamSynchronize(stream_), "decode stage-1 sync", err)) return {model::Status::Error, err};
-        if (r.next_token) *r.next_token = picks.back();
-        if (r.row_tokens) std::memcpy(r.row_tokens, picks.data(), (size_t) r.n_tokens * sizeof(int32_t));
-        return {};
-    }
-
     model::Result prefill_chunk(const model::PrefillRequest& r) override {
         if (r.n_tokens <= 0) return {};
         if (r.pos < 0 || r.pos + r.n_tokens > m_.context())
@@ -1088,7 +885,6 @@ public:
             if (r.pos == 0) {
                 drafter_->reset(dwin_);   // the window's pending or held drafts go with the context
                 draft_pending_ = false;
-                draft_held_ = false;
                 feat_n_ = 0;
             } else {
                 if (!flush_features(r.pos, err)) return {model::Status::Error, err};
@@ -1312,7 +1108,6 @@ public:
         if (positions == 0) {
             if (drafter_) drafter_->reset(dwin_);
             draft_pending_ = false;
-            draft_held_ = false;
             return {};
         }
         if (kv.size() != (size_t) g_.n_layers)
@@ -1356,7 +1151,6 @@ public:
         }
         if (drafter_) drafter_->reset(dwin_);
         draft_pending_ = false;
-        draft_held_ = false;
         return {};
     }
 
@@ -3213,7 +3007,7 @@ private:
     }
 
     // A decode window's positions and embedding rows into the row buffers (pinned staging), outside its graph.
-    bool stage_rows(const int32_t* tokens, int64_t pos0, int T, std::string& err, bool card0_only = false) {
+    bool stage_rows(const int32_t* tokens, int64_t pos0, int T, std::string& err) {
         const int H = g_.n_embd;
         if (!h_stage_pos_ && (!ck(cudaMallocHost(&h_stage_pos_, kMaxDecodeWindow * sizeof(int32_t)), "stage pos", err) ||
                               !ck(cudaMallocHost(&h_stage_emb_, (size_t) kMaxDecodeWindow * H * sizeof(float)), "stage emb", err)))
@@ -3227,7 +3021,7 @@ private:
         }
         cudaMemcpyAsync(d_pos_, h_stage_pos_, (size_t) T * sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
         cudaMemcpyAsync(d_x_in_, h_stage_emb_, (size_t) T * H * sizeof(float), cudaMemcpyHostToDevice, stream_);
-        if (split_ && !card0_only) {   // the head card's layers read the same positions; its rows cross on hand_off
+        if (split_) {   // the head card's layers read the same positions; its rows cross on hand_off
             ToCard there{*this, 1};
             cudaMemcpyAsync(d_pos_, h_stage_pos_, (size_t) T * sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
         }

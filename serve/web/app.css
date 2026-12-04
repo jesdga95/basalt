@@ -387,6 +387,7 @@ table.mini td { padding: 4px 8px 4px 0; font-size: 12px; line-height: 16px; bord
 /* the slot rows fill the panel: they share its height, and the sparkline takes the width the numbers leave */
 #p-slots { padding-bottom: 12px; }
 #p-slots > .sl, .sl2 > .sl { height: 100%; min-height: 0; }
+.sl .rw.h { flex: none; }
 .sl .rw:not(.h) { flex: 1 1 0; min-height: 40px; }
 .sl.dense { --cols: 112px 52px minmax(0, 1fr) 104px 108px 48px; }
 .sl.dense .rw { column-gap: 18px; }
@@ -470,6 +471,8 @@ a.tot { color: inherit; text-decoration: none; }
   .gpus.n1 .gpu > .sb-met { max-width: none; }
   .sl, .sl.dense { --cols: 64px 48px minmax(0, 1fr) 0 92px 48px; }
   .rw { column-gap: 10px; }
+  .sl2, #p-slots > .sl, .sl2 > .sl { height: auto; }
+  .sl .rw:not(.h) { flex: none; }
   .rw > [style*="grid-column:4"], .rw .sk { display: none; }
   .rq table th:nth-child(4), .rq table td:nth-child(4) { display: none; }
   #log > div { grid-template-columns: 62px minmax(0, 1fr); }
@@ -643,3 +646,7 @@ a.tot { color: inherit; text-decoration: none; }
   .mon-side div:nth-child(n+5) { display: grid; }
   .mon-keys { display: none; }
 }
+/* many slots, none in use */
+.sidle { height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; text-align: center; }
+.sidle b { font: 500 16px/1.2 var(--font-sans); color: var(--fg-2); }
+.sidle span { font: 400 12px/1.4 var(--font-mono); color: var(--fg-3); }
