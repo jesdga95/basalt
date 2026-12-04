@@ -76,7 +76,7 @@ PP_CHUNK_MAX = 32768
 SLOT_MARGIN = 8       # tokens the engine keeps free in a slot's context beyond prompt and answer
 # A prompt that shares at least this many tokens with an idle slot's conversation (up to a checkpoint, as a common
 # system prompt) goes to that slot rather than an empty one, though it does not continue all the slot holds.
-SHARED_HEAD_MIN = int(os.environ.get("BASALT_SHARED_HEAD_MIN", "1024"))
+SHARED_HEAD_MIN = 1024
 PP_FLOOR_TOK_S = 50.0
 PP_SLACK = 3.0
 # The read of the engine's READY line has a timeout: a blocking read that never returns would hold the request turn

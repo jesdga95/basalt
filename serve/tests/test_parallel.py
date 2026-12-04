@@ -338,6 +338,15 @@ class PickSlot(unittest.TestCase):
         self.assertEqual(e.pick_slot([4000, 0], 4040), 0)            # all 4000: the conversation's own slot
         self.assertEqual(e.pick_slot([3, 0], len(prompt), "s"), 1)   # and the session's own slot does not change that
 
+    def test_a_long_shared_head_goes_to_the_slot_that_holds_it(self):
+        e = self.engine(3)
+        e.slot_held = [7000, 0, 6900]               # slots 0 and 2 hold chats that start with the same system prompt
+        e.slot_used = [5.0, 0.0, 1.0]
+        self.assertEqual(e.pick_slot([6700, 0, 6700], 6750), 2)     # its checkpoint, not the empty slot; the older chat first
+        self.assertEqual(e.pick_slot([6700, 0, 0], 6750), 0)
+        self.assertEqual(e.pick_slot([1000, 0, 0], 1050), 1)        # below the minimum: the empty slot keeps slot 0's chat
+        self.assertEqual(e.pick_slot([7000, 0, 6700], 7050), 0)     # a continuation still outranks a shared head
+
 
 class ParallelService(unittest.TestCase):
     """The real ProcessEngine and Service over HTTP, the fake engine behind them."""
