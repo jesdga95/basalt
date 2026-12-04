@@ -291,21 +291,22 @@ def make_handler(target: Service | Router):
         def _take_turn(self, stream: bool = False) -> None:
             """Wait for this request's model to be loaded and its turn to come, which may take a swap. A stream gets
             its headers and keep-alives while it waits; a client that leaves gives its place up (ClientGone)."""
-            self.turn = router.join(self.svc)
-            if router.wait(self.turn, 0):
-                return
-            cancel, beat = self._client_cancel(), time.monotonic()
-            while not router.wait(self.turn, TURN_POLL_S):
-                if cancel.is_set():
-                    raise ClientGone
-                if stream and time.monotonic() - beat >= QUEUE_BEAT_S:
-                    beat = time.monotonic()
-                    try:
-                        self._sse()
-                        self.wfile.write(b": keep-alive\n\n")
-                        self.wfile.flush()
-                    except OSError:
-                        raise ClientGone from None
+            live = self.live
+            self.turn = router.join(self.svc, generation=live is not None, session=live.session if live else None)
+            if not router.wait(self.turn, 0):
+                cancel, beat = self._client_cancel(), time.monotonic()
+                while not router.wait(self.turn, TURN_POLL_S):
+                    if cancel.is_set():
+                        raise ClientGone
+                    if stream and time.monotonic() - beat >= QUEUE_BEAT_S:
+                        beat = time.monotonic()
+                        try:
+                            self._sse()
+                            self.wfile.write(b": keep-alive\n\n")
+                            self.wfile.flush()
+                        except OSError:
+                            raise ClientGone from None
+            self.svc = self.turn.replica
 
         def _watch_client(self, cancel: threading.Event) -> None:
             """Cancel the request when its client hangs up, polling every 0.5 s: a readable socket with nothing to
@@ -560,7 +561,7 @@ def make_handler(target: Service | Router):
                 self.svc = router.shown()
                 try:
                     self._take_turn()
-                    self.svc.load()
+                    router.load(self.svc)
                     self._json(200, {"status": "loaded"})
                 except (GpuBusy, EngineDied) as e:
                     self._json(503, {"error": {"type": "server_error", "message": str(e)}})
@@ -596,9 +597,9 @@ def make_handler(target: Service | Router):
                         result = router.unload(target)
                         if result == "busy":
                             raise ModelBusy("a request is running or queued")
-                    elif target.loading:                 # a load in progress: wait for it like any request
+                    elif target in router.pools or target.loading:                 # a load in progress: wait for it like any request
                         self._take_turn()
-                        target.load()
+                        router.load(target)
                         result = "loaded"
                     else:
                         self._take_turn()                # another model's turn: this load waits for it

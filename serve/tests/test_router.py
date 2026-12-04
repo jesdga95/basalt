@@ -90,9 +90,12 @@ class Base(unittest.TestCase):
         self.svcs = {n: Service(e, tok, ChatTemplate.from_file(TEMPLATE), model_name=n) for n, e in self.engines.items()}
         for e in self.engines.values():
             e.model_path = f"/packs/{e.name}.basalt"
-        self.router = Router(list(self.svcs.values()))
+        self.router = self.make_router()
         self.httpd = serve(self.router, port=0)
         self.port = self.httpd.server_address[1]
+
+    def make_router(self):
+        return Router(list(self.svcs.values()))
 
     def tearDown(self):
         for e in self.engines.values():
@@ -150,6 +153,59 @@ class Base(unittest.TestCase):
 
     def order(self, kinds=("start", "end")):
         return [e for e in self.events if e[0] in kinds]
+
+
+class PoolRouting(Base):
+    def make_router(self):
+        primary = self.svcs["A"]
+        second = SwapEngine(primary.tok, "A replica", self.events, reply="Think.</think>GPU one.")
+        self.engines["A replica"] = second
+        replica = Service(second, primary.tok, primary.template, model_name="A")
+        primary.gpu_index, replica.gpu_index = 0, 1
+        primary.gpu_indices, replica.gpu_indices = [0], [1]
+        replica.share_model_state(primary)
+        return Router(list(self.svcs.values()), pools={primary: [primary, replica]})
+
+    def test_pool_concurrency_and_swap(self):
+        replies = {}
+        self.engines["A"].release.clear()
+        self.engines["A replica"].release.clear()
+        first = self.chat_later("A", replies, "first")
+        self.wait_until(lambda: self.engines["A"].generating == 1)
+        second = self.chat_later("A", replies, "second")
+        self.wait_until(lambda: self.engines["A replica"].generating == 1)
+        status, models = self.get("/v1/models")
+        self.assertEqual(status, 200)
+        self.assertEqual([row["id"] for row in models["data"]], ["A", "B"])
+        status, metrics = self.get("/metrics?model=A")
+        self.assertEqual(status, 200)
+        self.assertEqual([r["gpu"] for r in metrics["replicas"]], [0, 1])
+        other = self.chat_later("B", replies, "other")
+        self.wait_until(lambda: self.queued() == ["B"])
+        self.assertEqual(self.post("/v1/unload", {"model": "A"})[0], 409)
+        self.engines["A"].release.set()
+        first.join(10)
+        self.assertEqual(self.queued(), ["B"])
+        self.engines["A replica"].release.set()
+        second.join(10)
+        other.join(10)
+        self.assertEqual([replies[k][0] for k in ("first", "second", "other")], [200, 200, 200])
+        self.assertEqual(json.loads(replies["second"][1])["model"], "A")
+        self.assertIn("GPU one.", replies["second"][1])
+        self.assertEqual(self.order(), [("start", "A"), ("start", "A replica"),
+                                        ("end", "A"), ("end", "A replica"), ("start", "B")])
+        self.assertEqual(self.get("/metrics?model=A")[1]["totals"]["requests"], 2)
+
+    def test_partial_load_is_released_and_retried(self):
+        self.engines["A replica"].fail = "replica failed"
+        status, body = self.chat("A")
+        self.assertEqual(status, 503)
+        self.assertIn("replica failed", body)
+        self.assertFalse(self.engines["A"].alive())
+        self.engines["A replica"].fail = None
+        self.assertEqual(self.chat("A")[0], 200)
+        self.assertEqual(self.post("/v1/unload", {"model": "A"})[0], 200)
+        self.assertFalse(any(self.engines[name].alive() for name in ("A", "A replica")))
 
 
 class Routing(Base):
