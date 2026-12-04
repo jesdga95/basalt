@@ -244,8 +244,9 @@ void Gemm::i8_multi(const uint16_t* X, int x_type, int64_t T, int64_t K, const I
     prefill::i8::Segment seg[prefill::i8::kMaxSegments];
     for (int i = 0; i < n; ++i)
         seg[i] = {outs[i].codes, outs[i].N, outs[i].Y, outs[i].ldy > 0 ? outs[i].ldy : outs[i].N, (const float*) outs[i].scales};
+    // the dequantization scratch is free between products: a split-K product's int32 sums
     prefill::i8::gemm_segmented(seg, n, K, i8_act_, T, beta != 0.0f ? prefill::i8::Epilogue::Add : prefill::i8::Epilogue::Store,
-                                stream_);
+                                stream_, scratch_, (size_t) scratch_elems_ * sizeof(uint16_t));
 }
 
 void Gemm::bind_i8(void* plane, size_t bytes) {

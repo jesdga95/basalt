@@ -25,8 +25,8 @@ void quantize_into(const void* x, In in, int64_t rows, int64_t cols, int64_t ld,
 enum class Epilogue { Store, Add };
 /// One weight of a segmented product, its FP32 output rows dst[t * ld_dst + r] (ld_dst even, >= rows).
 struct Segment {
-    const void* w;   ///< int8 codes [rows][cols] (16-byte aligned), rows a multiple of 128
-    int64_t rows;
+    const void* w;   ///< int8 codes [rows][cols] (16-byte aligned)
+    int64_t rows;   ///< a multiple of 128
     float* dst;
     int64_t ld_dst;
     /// The row scales when they are not right after the codes (a pack's section), or null.
@@ -35,7 +35,10 @@ struct Segment {
 constexpr int kMaxSegments = 5;
 /// dst[t][r] (=, or += with Add) = s_a[t] s_w[r] sum_k W[r][k] A[t][k], for t < tokens, for up to kMaxSegments weights
 /// sharing the activations `act` (a plane of `tokens` rows of w_cols values, w_cols a multiple of 128), in one launch.
-void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t tokens, Epilogue epi, void* stream);
+/// `ws` (ws_bytes, may be null): device scratch for a split-K product of one weight (the splits' int32 sums, then one
+/// pass that adds and scales them), used where the output tiles alone leave SMs idle; the bits are the same either way.
+void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t tokens, Epilogue epi, void* stream,
+                    void* ws = nullptr, size_t ws_bytes = 0);
 /// gemm_segmented for at most kGemvMaxT tokens, a warp per weight row (gemm_segmented takes it there itself).
 constexpr int kGemvMaxT = 8;
 void gemv_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t tokens, Epilogue epi, void* stream);

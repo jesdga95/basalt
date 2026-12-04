@@ -45,8 +45,12 @@ struct Args {
     TmaDesc tm[1 + kMaxSegments];   // activations, then each segment's weights
     Seg seg[kMaxSegments];
     const float* a_scale;           // [tokens]
+    int* part;                      // split K: the splits' int32 sums [split][tokens][rows] (one segment), or null
     int nseg, ntok, tok_tiles, k_tiles, epi;
+    int tiles, splits;              // the output tiles; the K splits (each k_tiles / splits stages)
 };
+// the stored value of a sum: (float) sum * s_token * s_row, then added to the output (Add)
+__device__ __forceinline__ float i8_value(int acc, float sa, float sw) { return __fmul_rn(__fmul_rn((float) acc, sa), sw); }
 
 // The schedule: a BT x BR output tile per CTA, WT x WR consumer warps, ST stages (NInfer's Fp8A8TmaMmaSchedule).
 template <int BT_, int BR_, int WT_, int WR_, int ST_>
@@ -67,9 +71,6 @@ using Tiny = Cfg<32, 128, 1, 4, 3>;     // a few dozen tokens (batch windows)
 __device__ __forceinline__ unsigned su(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
 __device__ __forceinline__ void ldsm4(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, unsigned a) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(a));
-}
-__device__ __forceinline__ void ldsm2(unsigned& r0, unsigned& r1, unsigned a) {
-    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n" : "=r"(r0), "=r"(r1) : "r"(a));
 }
 __device__ __forceinline__ void mma_s8(int (&c)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3, unsigned b0, unsigned b1) {
     asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
@@ -103,7 +104,9 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
     unsigned char* wt = raw + C::ACT;
     unsigned long long* full = reinterpret_cast<unsigned long long*>(raw + C::ACT + C::WGT);
     unsigned long long* empty = full + C::ST;
-    const int row_tile = blockIdx.x / p.tok_tiles, tok_tile = blockIdx.x - row_tile * p.tok_tiles;
+    const int split = blockIdx.x / p.tiles, tile = blockIdx.x - split * p.tiles;
+    const int row_tile = tile / p.tok_tiles, tok_tile = tile - row_tile * p.tok_tiles;
+    const int kps = p.k_tiles / p.splits, kt0 = split * kps;
     int si = 0;
     for (int i = 1; i < p.nseg; ++i)
         if (row_tile >= p.seg[i].tile0) si = i;
@@ -119,20 +122,22 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
     __syncthreads();
     if (threadIdx.x < 32) {
         if (threadIdx.x == 0)
-            for (int kt = 0; kt < p.k_tiles; ++kt) {
+            for (int kt = 0; kt < kps; ++kt) {
                 const int st = kt % C::ST;
                 mb_wait(empty + st, 1u ^ ((kt / C::ST) & 1u));
                 mb_expect(full + st, (C::BT + C::BR) * BK);
-                tma2d(act + st * C::BT * BK, &p.tm[0], kt * BK, tok0, full + st);
-                tma2d(wt + st * C::BR * BK, &p.tm[1 + si], kt * BK, row0, full + st);
+                tma2d(act + st * C::BT * BK, &p.tm[0], (kt0 + kt) * BK, tok0, full + st);
+                tma2d(wt + st * C::BR * BK, &p.tm[1 + si], (kt0 + kt) * BK, row0, full + st);
             }
         return;
     }
     const int tid = threadIdx.x - 32, lane = tid & 31, warp = tid >> 5, wtk = warp / C::WR, wrw = warp % C::WR;
     const int am = lane >> 3, a_row = (lane & 7) + ((am & 1) << 3), a_col = (am >> 1) * 16;
-    const int b_row = lane & 7, b_col = ((lane >> 3) & 1) * 16;
+    // B: two 8-row tiles a ldmatrix.x4 (matrices: rows 0-7 then 8-15 of the pair, bytes 0-15 then 16-31 of the k32 step)
+    const int b_row = (lane & 7) + ((lane >> 4) << 3), b_col = ((lane >> 3) & 1) * 16;
+    static_assert(C::MR % 2 == 0);
     int acc[C::MT][C::MR][4] = {};
-    for (int kt = 0; kt < p.k_tiles; ++kt) {
+    for (int kt = 0; kt < kps; ++kt) {
         const int st = kt % C::ST;
         mb_wait(full + st, (kt / C::ST) & 1u);
         const unsigned char* as = act + st * C::BT * BK;
@@ -143,8 +148,8 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
             for (int mt = 0; mt < C::MT; ++mt)
                 ldsm4(a[mt][0], a[mt][1], a[mt][2], a[mt][3], su(as + sw(wtk * C::WTOK + mt * 16 + a_row, ks * 32 + a_col)));
 #pragma unroll
-            for (int mr = 0; mr < C::MR; ++mr)
-                ldsm2(b[mr][0], b[mr][1], su(ws + sw(wrw * C::WROW + mr * 8 + b_row, ks * 32 + b_col)));
+            for (int mr = 0; mr < C::MR; mr += 2)
+                ldsm4(b[mr][0], b[mr][1], b[mr + 1][0], b[mr + 1][1], su(ws + sw(wrw * C::WROW + mr * 8 + b_row, ks * 32 + b_col)));
         };
         load(0, af[0], bf[0]);
 #pragma unroll
@@ -171,20 +176,55 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
         for (int h = 0; h < 2; ++h) {
             const int tk = tok0 + wtk * C::WTOK + mt * 16 + g + h * 8;
             if (tk >= p.ntok) continue;
+            if (p.part != nullptr) {   // the split's exact sums; i8_finish adds the splits and scales them
+                int* prow = p.part + ((int64_t) split * p.ntok + tk) * sg.rows;
+#pragma unroll
+                for (int mr = 0; mr < C::MR; ++mr) {
+                    const int r = row0 + wrw * C::WROW + mr * 8 + c2;
+                    if (r < sg.rows) *reinterpret_cast<int2*>(prow + r) = make_int2(acc[mt][mr][2 * h], acc[mt][mr][2 * h + 1]);
+                }
+                continue;
+            }
             const float sa = p.a_scale[tk];
             float* orow = sg.dst + (int64_t) tk * sg.ld;
 #pragma unroll
             for (int mr = 0; mr < C::MR; ++mr) {
                 const int r = row0 + wrw * C::WROW + mr * 8 + c2;
+                if (r >= sg.rows) continue;   // the segment's last tile past its rows
                 const float2 swv = *reinterpret_cast<const float2*>(sg.scale + r);
-                float2 v = make_float2((float) acc[mt][mr][2 * h] * sa * swv.x, (float) acc[mt][mr][2 * h + 1] * sa * swv.y);
+                float2 v = make_float2(i8_value(acc[mt][mr][2 * h], sa, swv.x), i8_value(acc[mt][mr][2 * h + 1], sa, swv.y));
                 if (add) {
                     const float2 o = *reinterpret_cast<const float2*>(orow + r);
-                    v = make_float2(o.x + v.x, o.y + v.y);
+                    v = make_float2(__fadd_rn(o.x, v.x), __fadd_rn(o.y, v.y));
                 }
                 *reinterpret_cast<float2*>(orow + r) = v;
             }
         }
+}
+
+// The splits' sums of a split-K product added (exact in int32, so in any order) and stored as the GEMM's epilogue would:
+// the same bits as one CTA over the whole K. Two rows a thread.
+__global__ void __launch_bounds__(256) finish_kernel(const int* __restrict__ part, int splits, int ntok, int rows,
+                                                     const float* __restrict__ a_scale, const float* __restrict__ w_scale,
+                                                     float* __restrict__ dst, int64_t ld, int epi) {
+    const int64_t i = (int64_t) blockIdx.x * 256 + threadIdx.x, half = rows / 2;
+    if (i >= (int64_t) ntok * half) return;
+    const int tk = (int) (i / half), r = 2 * (int) (i - (int64_t) tk * half);
+    int2 s = make_int2(0, 0);
+    for (int k = 0; k < splits; ++k) {
+        const int2 v = *reinterpret_cast<const int2*>(part + ((int64_t) k * ntok + tk) * rows + r);
+        s.x += v.x;
+        s.y += v.y;
+    }
+    const float sa = a_scale[tk];
+    const float2 swv = *reinterpret_cast<const float2*>(w_scale + r);
+    float2 v = make_float2(i8_value(s.x, sa, swv.x), i8_value(s.y, sa, swv.y));
+    float* o = dst + (int64_t) tk * ld + r;
+    if (epi == (int) Epilogue::Add) {
+        const float2 prev = *reinterpret_cast<const float2*>(o);
+        v = make_float2(__fadd_rn(prev.x, v.x), __fadd_rn(prev.y, v.y));
+    }
+    *reinterpret_cast<float2*>(o) = v;
 }
 
 // The few-token form (decode and verify windows): one warp per weight row, the row read once for every token, the
@@ -224,9 +264,9 @@ __global__ void __launch_bounds__(GV_WARPS * 32) gemv_kernel(const __grid_consta
         int s = sum[0];
 #pragma unroll
         for (int t = 1; t < T; ++t) if (lane == t) s = sum[t];
-        const float v = (float) s * p.a_scale[lane] * sg.scale[row];
+        const float v = i8_value(s, p.a_scale[lane], sg.scale[row]);
         float* o = sg.dst + (int64_t) lane * sg.ld + row;
-        *o = p.epi == (int) Epilogue::Add ? *o + v : v;
+        *o = p.epi == (int) Epilogue::Add ? __fadd_rn(*o, v) : v;
     }
 }
 
@@ -318,12 +358,11 @@ int sm_count() {
     return v;
 }
 
-void check(const Segment* seg, int nseg, int64_t w_cols, int64_t tokens, bool& rows256, int64_t& rows) {
+void check(const Segment* seg, int nseg, int64_t w_cols, int64_t tokens, int64_t& rows) {
     if (nseg > kMaxSegments || w_cols % BK != 0) {
         basalt::log::error("basalt", "i8 gemm: %d segments of %lld columns", nseg, (long long) w_cols);
         std::exit(1);
     }
-    rows256 = true;
     rows = 0;
     for (int i = 0; i < nseg; ++i) {
         const Segment& s = seg[i];
@@ -333,13 +372,19 @@ void check(const Segment* seg, int nseg, int64_t w_cols, int64_t tokens, bool& r
                                (long long) s.rows, (long long) w_cols, (long long) s.ld_dst, (long long) tokens);
             std::exit(1);
         }
-        rows256 = rows256 && s.rows % 256 == 0;
         rows += s.rows;
     }
 }
 
 template <class C>
-void launch(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t tokens, Epilogue epi, cudaStream_t stream) {
+int tiles_of(const Segment* seg, int nseg) {
+    int tiles = 0;
+    for (int i = 0; i < nseg; ++i) tiles += (int) ((seg[i].rows + C::BR - 1) / C::BR);
+    return tiles;
+}
+template <class C>
+void launch(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t tokens, Epilogue epi, cudaStream_t stream,
+            int splits = 1, int* part = nullptr) {
     static std::atomic<bool> raised[64];
     int dev = 0;
     cudaGetDevice(&dev);
@@ -359,7 +404,7 @@ void launch(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64
         tmap(&p.tm[1 + i], s.w, s.rows, w_cols, C::BR);
         p.seg[i] = {s.scales ? s.scales : plane_scales(const_cast<void*>(s.w), s.rows, w_cols), s.dst, s.ld_dst, (int) s.rows,
                     tiles};
-        tiles += (int) (s.rows / C::BR);
+        tiles += (int) ((s.rows + C::BR - 1) / C::BR);
     }
     p.a_scale = plane_scales(const_cast<void*>(act), tokens, w_cols);
     p.nseg = nseg;
@@ -367,8 +412,17 @@ void launch(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64
     p.tok_tiles = (int) ((tokens + C::BT - 1) / C::BT);
     p.k_tiles = (int) (w_cols / BK);
     p.epi = (int) epi;
-    gemm_kernel<C><<<(unsigned) (tiles * p.tok_tiles), C::NT, C::SMEM, stream>>>(p);
+    p.tiles = tiles * p.tok_tiles;
+    p.splits = splits;
+    p.part = splits > 1 ? part : nullptr;
+    gemm_kernel<C><<<(unsigned) (p.tiles * splits), C::NT, C::SMEM, stream>>>(p);
     ck("gemm");
+    if (splits > 1) {
+        const int64_t n = tokens * (seg[0].rows / 2);
+        finish_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, stream>>>(part, splits, (int) tokens, (int) seg[0].rows, p.a_scale,
+                                                                       p.seg[0].scale, seg[0].dst, seg[0].ld_dst, (int) epi);
+        ck("finish");
+    }
 }
 
 }  // namespace
@@ -399,20 +453,34 @@ void quantize(const void* x, In in, int64_t rows, int64_t cols, int64_t ld, void
     quantize_into(x, in, rows, cols, ld, static_cast<int8_t*>(plane), plane_scales(plane, rows, cols), stream);
 }
 
-void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t tokens, Epilogue epi, void* stream) {
+void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t tokens, Epilogue epi, void* stream,
+                    void* ws, size_t ws_bytes) {
     if (tokens <= 0 || nseg < 1) return;
     if (tokens <= kGemvMaxT) return gemv_segmented(seg, nseg, w_cols, act, tokens, epi, stream);
-    bool rows256 = true;
     int64_t rows = 0;
-    check(seg, nseg, w_cols, tokens, rows256, rows);
-    // NInfer's routing in spirit: the largest tile that still gives every SM a CTA
-    const int64_t sms = sm_count();
+    check(seg, nseg, w_cols, tokens, rows);
     const cudaStream_t st = (cudaStream_t) stream;
-    const auto ctas = [&](int bt, int br) { return (rows / br) * ((tokens + bt - 1) / bt); };
-    if (rows256 && ctas(Big::BT, Big::BR) >= sms) return launch<Big>(seg, nseg, w_cols, act, tokens, epi, st);
-    if (ctas(Mid::BT, Mid::BR) >= sms) return launch<Mid>(seg, nseg, w_cols, act, tokens, epi, st);
-    if (tokens > 32) return launch<Small>(seg, nseg, w_cols, act, tokens, epi, st);
-    launch<Tiny>(seg, nseg, w_cols, act, tokens, epi, st);
+    if (tokens <= 32) return launch<Tiny>(seg, nseg, w_cols, act, tokens, epi, st);
+    if (tokens < 128) return launch<Small>(seg, nseg, w_cols, act, tokens, epi, st);
+    // NInfer's routing: the 128 x 256 tile, or 128 x 128 where it fills the card in fewer waves, and K split (one weight,
+    // the splits' int32 sums in ws) where the tiles leave SMs idle. The cost in a 128 x 256 tile's stage times: the waves
+    // times the stages a CTA runs (plus one to fill its ring); a 128 x 128 stage takes about 0.77 of one.
+    const int64_t sms = sm_count(), k_tiles = w_cols / BK, tok_big = (tokens + Big::BT - 1) / Big::BT;
+    const int64_t t_big = tiles_of<Big>(seg, nseg) * tok_big, t_mid = tiles_of<Mid>(seg, nseg) * ((tokens + Mid::BT - 1) / Mid::BT);
+    const auto waves = [&](int64_t ctas) { return (ctas + sms - 1) / sms; };
+    double best = (double) waves(t_big) * (double) (k_tiles + 1);
+    int split = 1;
+    bool mid = false;
+    if (const double c = 0.77 * (double) waves(t_mid) * (double) (k_tiles + 1); c < best) { best = c; mid = true; }
+    if (nseg == 1 && ws != nullptr)
+        for (int s = 2; s <= 16; s *= 2) {
+            if (k_tiles % s != 0 || k_tiles / s < 2 || (size_t) s * (size_t) tokens * (size_t) rows * 4 > ws_bytes) continue;
+            const double c = (double) waves(t_big * s) * (double) (k_tiles / s + 1);
+            if (c < 0.85 * best) { best = c; split = s; mid = false; }
+        }
+    if (split > 1) return launch<Big>(seg, nseg, w_cols, act, tokens, epi, st, split, static_cast<int*>(ws));
+    if (mid) return launch<Mid>(seg, nseg, w_cols, act, tokens, epi, st);
+    launch<Big>(seg, nseg, w_cols, act, tokens, epi, st);
 }
 
 void gemv_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t tokens, Epilogue epi, void* stream) {
@@ -448,7 +516,7 @@ void gemv_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
 void gemm(const void* w, int64_t w_rows, int64_t w_cols, const void* act, int64_t tokens, float* dst, int64_t ld_dst,
           Epilogue epi, void* stream) {
     const Segment s{w, w_rows, dst, ld_dst, nullptr};
-    gemm_segmented(&s, 1, w_cols, act, tokens, epi, stream);
+    gemm_segmented(&s, 1, w_cols, act, tokens, epi, stream, nullptr, 0);
 }
 
 }  // namespace basalt::prefill::i8
