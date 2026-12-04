@@ -11,6 +11,7 @@
 #include "basalt/kernels/q80_screen.hpp"
 #include "basalt/kernels/window_segs.hpp"
 #include "basalt/log.hpp"
+#include "basalt/models/qwen4exp/decode/dflash2_checks.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 
 #include <algorithm>
@@ -210,17 +211,10 @@ bool Dflash2Drafter::load(const FileRange& section, const Json& meta, const Mode
         }
     }
     auto find = [&](const std::string& name, int64_t elems, uint64_t& off) {
-        const Json* t = tens->get(name);
-        const Json* o = t ? t->get("offset") : nullptr;
-        const Json* b = t ? t->get("bytes") : nullptr;
-        // whole BF16 values inside the section: non-negative integers, an even offset, no wrap past the end
-        const auto whole = [](const Json* v) { return v != nullptr && v->type == Json::Type::Int && !v->neg; };
-        if (!whole(o) || !whole(b) || b->u64() != (uint64_t) elems * 2 || o->u64() % 2 != 0 ||
-            o->u64() > section.bytes || b->u64() > section.bytes - o->u64()) {
+        if (!dflash2_span(tens->get(name), (uint64_t) elems * 2, section.bytes, off)) {
             err = "dflash2: tensor " + name + " is missing or has the wrong size";
             return false;
         }
-        off = o->u64();
         return true;
     };
     auto bf = [&](const std::string& name, int64_t elems) -> const uint16_t* {
@@ -249,8 +243,7 @@ bool Dflash2Drafter::load(const FileRange& section, const Json& meta, const Mode
             m.w = (const uint8_t*) bf(name, rows * K);
             return m;
         }
-        // the format's window gemm chunk (a multiple of Q8_0's 32) and NVFP4's tiles (rows a multiple of 128)
-        if (rows <= 0 || K <= 0 || K % wg::k_chunk(f) != 0 || (f == wg::Format::Nvfp4 && !kernels::nvfp4p::fits(rows, K))) {
+        if (!dflash2_roundable(rows, K, wg::k_chunk(f), f == wg::Format::Nvfp4)) {
             err = "dflash2: " + name + " has a shape --dflash2-weights cannot round; use bf16";
             return m;
         }

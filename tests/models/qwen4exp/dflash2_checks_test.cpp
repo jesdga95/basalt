@@ -1,0 +1,53 @@
+// tests/models/qwen4exp/dflash2_checks_test.cpp - what the DFlash 2 loader accepts from a pack: a tensor's span (wrapping,
+// negative, odd or outside the section is refused) and the projection shapes it can round (host only, no pack file).
+#include "basalt/models/qwen4exp/decode/dflash2_checks.hpp"
+
+#include <cstdio>
+#include <string>
+
+using namespace basalt::core;
+
+static int failures = 0;
+static void check(bool ok, const char* what) {
+    std::printf("%s   %s\n", ok ? "ok" : "FAIL", what);
+    if (!ok) ++failures;
+}
+
+static Json entry(const std::string& text) {
+    Json j;
+    std::string err;
+    if (!parse_json(text.data(), text.size(), j, err)) std::printf("FAIL   parse %s: %s\n", text.c_str(), err.c_str());
+    return j;
+}
+
+int main() {
+    const uint64_t sec = 1 << 20;
+    uint64_t off = 7;
+    Json ok = entry("{\"offset\": 4096, \"bytes\": 8192}");
+    check(dflash2_span(&ok, 8192, sec, off) && off == 4096, "a span inside the section");
+    Json end = entry("{\"offset\": 1040384, \"bytes\": 8192}");
+    check(dflash2_span(&end, 8192, sec, off), "a span ending at the section's end");
+    Json past = entry("{\"offset\": 1040386, \"bytes\": 8192}");
+    check(!dflash2_span(&past, 8192, sec, off), "a span past the section's end");
+    Json wrap = entry("{\"offset\": 18446744073709543424, \"bytes\": 8192}");
+    check(!dflash2_span(&wrap, 8192, sec, off), "an offset that wraps offset + bytes to 0");
+    Json neg = entry("{\"offset\": -4096, \"bytes\": 8192}");
+    check(!dflash2_span(&neg, 8192, sec, off), "a negative offset");
+    Json odd = entry("{\"offset\": 4097, \"bytes\": 8192}");
+    check(!dflash2_span(&odd, 8192, sec, off), "an odd offset (not a BF16 boundary)");
+    Json frac = entry("{\"offset\": 4096.5, \"bytes\": 8192}");
+    check(!dflash2_span(&frac, 8192, sec, off), "a fractional offset");
+    Json size = entry("{\"offset\": 4096, \"bytes\": 8190}");
+    check(!dflash2_span(&size, 8192, sec, off), "bytes other than the shape's");
+    Json none = entry("{\"bytes\": 8192}");
+    check(!dflash2_span(&none, 8192, sec, off) && !dflash2_span(nullptr, 8192, sec, off), "a missing offset or entry");
+
+    check(dflash2_roundable(6144, 2048, 256, true) && dflash2_roundable(2048, 6144, 256, true), "the Qwen4 widths, NVFP4");
+    check(dflash2_roundable(512, 2048, 128, false), "a Q8 convolution");
+    check(!dflash2_roundable(2048, 6272, 256, true), "NVFP4 K a multiple of 128 but not of the chunk 256");
+    check(dflash2_roundable(2048, 6272, 128, false), "the same K in Q8 (chunk 128)");
+    check(!dflash2_roundable(2000, 2048, 256, true), "NVFP4 rows not in whole tiles");
+    check(!dflash2_roundable(0, 2048, 256, true) && !dflash2_roundable(2048, 0, 128, false), "an empty shape");
+    std::printf("%s\n", failures ? "FAILED" : "all passed");
+    return failures ? 1 : 0;
+}
