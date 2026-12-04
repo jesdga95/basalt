@@ -12,10 +12,11 @@
 //   - the attention over the cache's rows: with every block kept it is bitwise gqa_decode_attn over the whole cache; with
 //     a budget it matches a CPU double-precision attention over exactly the cached cells.  (What the cells left out cost
 //     depends on the model's keys, not random ones: it is measured on the model, not here.)
-//   - the block cache over a run of windows whose queries drift: after every window its slots are a CPU model's (the
-//     required blocks found or fetched, the unused slots first, then the least recently required), every slot's rows are
-//     its block's bytes, the attention matches the CPU's over the cached cells, and a window that starts below its
-//     predecessor starts from an empty cache.
+//   - the block cache over a run of windows whose queries drift, without and with prefetching: after every window its
+//     slots are a CPU model's (the required blocks found or fetched, the unused slots first, then those whose block
+//     scores lowest in the window; then the best scored blocks no row picked while they score above the block they
+//     replace), every slot's rows are its block's bytes, the attention matches the CPU's over the cached cells, and a
+//     window that starts below its predecessor starts from an empty cache.
 //
 // `--bench`: 262,144 cells, 16,384 on the card, the rest in host memory: a decode row and an 8-row window, the selection
 // with an empty cache (every required block fetched) and with a full one (none), the box update, the attention over the
@@ -180,8 +181,9 @@ struct Sel {
     const Cache& c;
     Sel(const Sel&) = delete;
     Sel& operator=(const Sel&) = delete;
-    Sel(const Cache& cache, int blocks) : c(cache) {
+    Sel(const Cache& cache, int blocks, int prefetch = 0) : c(cache) {
         s.blocks = blocks;
+        s.prefetch = prefetch;
         s.max_rows = kRows;
         s.max_blocks = K::kv_select_max_blocks(c.cells, c.at, s.block);
         s.list_cap = K::kv_select_list_cap(c.n_kv, blocks);
@@ -197,7 +199,8 @@ struct Sel {
         s.score = (float*) dev_bytes((size_t) s.max_blocks * c.n_kv * kRows * 4);
         s.flag = (uint32_t*) dev_bytes((size_t) s.max_blocks * 4);
         s.list = (int32_t*) dev_bytes((size_t) s.slots * 4);
-        s.work = (int32_t*) dev_bytes((size_t) s.slots * 12);
+        s.work = (int32_t*) dev_bytes((size_t) s.slots * 20);
+        s.agg = (uint32_t*) dev_bytes((size_t) s.max_blocks * 4);
         s.pos_eff = (int32_t*) dev_bytes(16);
         s.compact.at = c.at;
         const size_t rv = (size_t) s.compact_rows * c.row;
@@ -214,7 +217,7 @@ struct Sel {
     }
     ~Sel() {
         for (void* p : {(void*) s.kmin, (void*) s.kmax, (void*) s.slot_of, (void*) s.slot_block, (void*) s.slot_stamp, (void*) s.state,
-                        (void*) s.score, (void*) s.flag, (void*) s.list, (void*) s.work, (void*) s.pos_eff,
+                        (void*) s.score, (void*) s.flag, (void*) s.list, (void*) s.work, (void*) s.agg, (void*) s.pos_eff,
                         (void*) s.compact.k, (void*) s.compact.v, (void*) s.compact.q8.k, (void*) s.compact.q8.v,
                         (void*) s.compact.q8.ks, (void*) s.compact.q8.vs})
             if (p) cudaFree(p);
@@ -314,37 +317,56 @@ CpuPick cpu_pick(const std::vector<float>& score, int T, int n_kv, int64_t p, co
 }
 
 // The CPU model of the block cache: a window's required blocks found or fetched into the unused slots, then into the
-// slots required longest ago.
+// slots whose block scores lowest in the window (ties by slot); then up to `prefetch` blocks no row picked, the best scored
+// first (ties by block), into the next slots in that order while they score above the block there.
+uint32_t evict_key(uint32_t agg) { return std::min(std::max(agg, 1u), 0xfffffffeu); }
 struct CpuCache {
     std::vector<int32_t> block;
     std::vector<uint32_t> stamp;
-    int slots = 0;
-    int64_t last_p = 0, hits = 0, fetched = 0;
+    int slots = 0, prefetch = 0;
+    int64_t last_p = 0, hits = 0, fetched = 0, prefetched = 0;
     uint32_t now = 0;
-    void window(int64_t p, const std::vector<int32_t>& need) {
+    // agg: each scored block's best key over the window's rows and KV heads; picked: some row kept the block
+    void window(int64_t p, const std::vector<int32_t>& need, const std::vector<uint32_t>& agg, const std::vector<bool>& picked) {
         ++now;
         if (p < last_p) block.clear(), stamp.clear();
         last_p = p;
-        std::vector<int32_t> miss;
+        const std::vector<int32_t> held = block;
+        std::vector<int32_t> fetch;
         for (int32_t b : need) {
             const auto it = std::find(block.begin(), block.end(), b);
-            if (it == block.end()) miss.push_back(b);
+            if (it == block.end()) fetch.push_back(b);
             else stamp[(size_t) (it - block.begin())] = now;
         }
-        hits += (int64_t) (need.size() - miss.size());
-        fetched += (int64_t) miss.size();
-        std::vector<std::pair<uint32_t, int>> stale;   // (stamp, slot) of the used slots this window does not require
-        for (size_t i = 0; i < block.size(); ++i)
-            if (stamp[i] != now) stale.push_back({stamp[i], (int) i});
-        std::sort(stale.begin(), stale.end());
-        size_t v = 0;
-        for (int32_t b : miss) {
-            if ((int) block.size() < slots) {
-                block.push_back(b);
+        hits += (int64_t) (need.size() - fetch.size());
+        fetched += (int64_t) fetch.size();
+        std::vector<std::pair<uint32_t, int>> order;   // (eviction key, slot) of the slots this window does not require
+        for (int i = 0; i < slots; ++i) {
+            if (i >= (int) block.size()) order.push_back({0u, i});
+            else if (stamp[(size_t) i] != now) {
+                const int32_t b = block[(size_t) i];
+                order.push_back({evict_key(b < (int32_t) agg.size() ? agg[(size_t) b] : 0u), i});
+            }
+        }
+        std::sort(order.begin(), order.end());
+        std::vector<std::pair<uint32_t, int32_t>> cand;   // (key, block) of the blocks no row picked and the cache lacks
+        for (int32_t b = 0; b < (int32_t) agg.size(); ++b)
+            if (!picked[(size_t) b] && std::find(held.begin(), held.end(), b) == held.end()) cand.push_back({evict_key(agg[(size_t) b]), b});
+        std::sort(cand.begin(), cand.end(), [](const auto& x, const auto& y) { return x.first != y.first ? x.first > y.first : x.second < y.second; });
+        const size_t m = fetch.size();
+        for (size_t e = 0; (int) e < prefetch && e < cand.size() && m + e < order.size(); ++e) {
+            if (cand[e].first <= order[m + e].first) break;
+            fetch.push_back(cand[e].second);
+            ++prefetched;
+        }
+        for (size_t r = 0; r < fetch.size(); ++r) {
+            const int sl = order[r].second;
+            if (sl >= (int) block.size()) {   // the unused slots come first, in order
+                block.push_back(fetch[r]);
                 stamp.push_back(now);
             } else {
-                block[(size_t) stale[v].second] = b;
-                stamp[(size_t) stale[v++].second] = now;
+                block[(size_t) sl] = fetch[r];
+                stamp[(size_t) sl] = now;
             }
         }
     }
@@ -535,13 +557,15 @@ int main(int argc, char** argv) {
                 report(what, e < 5e-3 * std::max(1.0, e_ref));
             }
 
-            // ---- the block cache over a run of windows: queries that drift, positions that advance, then a window below
-            {
-                Sel run(c, 16);
+            // ---- the block cache over a run of windows: queries that drift, positions that advance, then a window below;
+            // without prefetching, and with 32 blocks a window
+            for (const int pf : {0, 32}) {
+                Sel run(c, 16, pf);
                 K::kv_index_update(c.far, run.s, NKV, at, (int) (L - at), nullptr, (int) run.s.max_blocks + 2, nullptr);
                 const K::KvSelect& rs = run.s;
                 CpuCache model;
                 model.slots = rs.slots;
+                model.prefetch = pf;
                 std::vector<float> qw(q.begin(), q.end());
                 bool slots_ok = true, rows_ok = true, view_pos_ok = true, attn_ok = true, picks_ok = true;
                 double e_max = 0;
@@ -564,15 +588,26 @@ int main(int argc, char** argv) {
                     const CpuPick ref = cpu_pick(score, T, NKV, p0, c, rs);
                     // the card's required list (the model follows it: a tie at a threshold may go either way)
                     const auto st = down(rs.state, 8);
-                    const int need_n = (int) ((int64_t) st[3] + st[4] - (model.hits + model.fetched));
+                    const int need_n = (int) ((int64_t) st[3] + st[4] - st[5] - (model.hits + model.fetched));
                     const auto need = down(rs.list, (size_t) need_n);
                     if (!ref.ambiguous) picks_ok = picks_ok && need == ref.list;
-                    model.window(p0, need);
+                    // each scored block's best key over the rows and heads, and whether a row kept it (the card's picks)
+                    const int64_t nb = std::min<int64_t>((local_start(p0, at, rs) - at) / rs.block, rs.max_blocks);
+                    std::vector<uint32_t> agg((size_t) nb, 0u);
+                    for (int t = 0; t < T; ++t)
+                        for (int h = 0; h < NKV; ++h)
+                            for (int64_t b = 0; b < nb; ++b)
+                                agg[(size_t) b] = std::max(agg[(size_t) b], order_key(score[((size_t) t * NKV + h) * rs.max_blocks + b]));
+                    const auto flag = down(rs.flag, (size_t) std::max<int64_t>(nb, 1));
+                    std::vector<bool> picked((size_t) nb);
+                    for (int64_t b = 0; b < nb; ++b) picked[(size_t) b] = flag[(size_t) b] < (uint32_t) T;
+                    const int64_t pf_before = model.prefetched;
+                    model.window(p0, need, agg, picked);
                     const auto pe = down(rs.pos_eff, 4);
                     const auto slot = down(rs.slot_block, (size_t) st[0]);
                     const int64_t tail0 = tail_start(p0, at, rs);
                     slots_ok = slots_ok && st[0] == (int32_t) model.block.size() && slot == model.block && (int64_t) st[3] == model.hits &&
-                               (int64_t) st[4] == model.fetched;
+                               (int64_t) st[4] == model.fetched + model.prefetched && (int64_t) st[5] == model.prefetched;
                     view_pos_ok = view_pos_ok && pe[3] == st[0] && pe[0] == (int32_t) (at + (int64_t) st[0] * rs.block + (p0 - tail0));
                     rows_ok = rows_ok && view_ok(run, slot, p0, T);
                     if (w % 16 == 15 || below) {   // the attention over what the view holds now
@@ -583,22 +618,24 @@ int main(int argc, char** argv) {
                         e_max = std::max(e_max, e);
                         attn_ok = attn_ok && e < 5e-3 * std::max(1.0, e_ref);
                     }
-                    if (below) slots_ok = slots_ok && (int) model.block.size() == need_n;   // an empty cache, refilled
+                    if (below)   // an empty cache, refilled: the required blocks and the window's prefetched ones
+                        slots_ok = slots_ok && (int64_t) model.block.size() == need_n + (model.prefetched - pf_before);
                     p0 += T;
                     ++windows;
                 }
-                std::snprintf(what, sizeof what, "%s %s block cache, %d windows: the required blocks = CPU", gname, kv, windows);
+                std::snprintf(what, sizeof what, "%s %s block cache, prefetch %d, %d windows: the required blocks = CPU", gname, kv, pf, windows);
                 report(what, picks_ok);
                 std::snprintf(what, sizeof what,
-                              "%s %s block cache, %d windows: slots = the CPU model's (%lld required blocks found, %lld fetched; the last "
-                              "window, below its predecessor, from an empty cache)",
-                              gname, kv, windows, (long long) model.hits, (long long) model.fetched);
-                report(what, slots_ok);
-                std::snprintf(what, sizeof what, "%s %s block cache: the window's first cell in the view", gname, kv);
+                              "%s %s block cache, prefetch %d, %d windows: slots = the CPU model's (%lld required blocks found, %lld fetched, "
+                              "%lld prefetched; the last window, below its predecessor, from an empty cache)",
+                              gname, kv, pf, windows, (long long) model.hits, (long long) model.fetched, (long long) model.prefetched);
+                report(what, slots_ok && (pf == 0) == (model.prefetched == 0));
+                std::snprintf(what, sizeof what, "%s %s block cache, prefetch %d: the window's first cell in the view", gname, kv, pf);
                 report(what, view_pos_ok);
-                std::snprintf(what, sizeof what, "%s %s block cache: every slot's rows = its block's bytes, after every window", gname, kv);
+                std::snprintf(what, sizeof what, "%s %s block cache, prefetch %d: every slot's rows = its block's bytes, after every window", gname, kv, pf);
                 report(what, rows_ok);
-                std::snprintf(what, sizeof what, "%s %s block cache: attention vs CPU double over the cached cells: max abs %.3g", gname, kv, e_max);
+                std::snprintf(what, sizeof what, "%s %s block cache, prefetch %d: attention vs CPU double over the cached cells: max abs %.3g", gname,
+                              kv, pf, e_max);
                 report(what, attn_ok);
                 ck(cudaMemcpy(d_q, q.data(), q.size() * 4, cudaMemcpyHostToDevice), "copy");
             }
