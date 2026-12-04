@@ -132,8 +132,11 @@ Result QfnEngine::solo_kept(int keep) {
     std::string e;
     solo_kept_ = keep;
     if (solo_T_ > 1 && solo_own_) solo_cum_.observe(solo_conf_, solo_T_ - 1, keep - 1);
-    // the block drafter's context takes every window's kept rows, drafted after or not
-    if (df_on && !dflash2.commit(0, solo_b_ >= 0 ? solo_b_ : 0, 0, keep, solo_pos_, ver.stream(), e)) return {Status::Error, e};
+    // the block drafter's context takes every window's kept rows, drafted after or not.
+    // a layer split has just finished every stage, so the taps those cards own can move to CUDA0 first
+    if (df_on && (!relay_dflash_taps(keep, e) ||
+                  !dflash2.commit(0, solo_b_ >= 0 ? solo_b_ : 0, 0, keep, solo_pos_, ver.stream(), e)))
+        return {Status::Error, e};
     if (!ver.commit_defer(keep, e)) return {Status::Error, e};
     return {};
 }

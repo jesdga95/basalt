@@ -107,10 +107,63 @@ Verifier::~Verifier() {
     if (skip_) cudaFree(skip_);
     if (slot_off_d_) cudaFree(slot_off_d_);
     if (arena_) cudaFree(arena_);
+    if (df_local_) cudaFree(df_local_);
+    if (df_host_) cudaFreeHost(df_host_);
     void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_x_, h_ids_, h_seq_, h_flag_, h_ymiss_, h_pend_,
                      h_flagA_, h_plan_, h_flagB_, h_q_, h_qp_, h_top_, h_head_from_, h_plan_err_};
     for (void* h : hosts)
         if (h) cudaFreeHost(h);
+}
+
+bool Verifier::stage_dflash2_taps(std::string& err) {
+    if (df_taps_ == nullptr || g_ == nullptr) return true;
+    cudaPointerAttributes pa{};
+    if (cudaPointerGetAttributes(&pa, df_taps_) != cudaSuccess || pa.type != cudaMemoryTypeDevice || pa.device == device_) {
+        (void) cudaGetLastError();
+        return true;
+    }
+    const OnDevice on(device_);
+    const size_t rows = (size_t) basalt::kernels::kVerifyMaxT * (size_t) df_ld_ * sizeof(float);
+    const size_t one = (size_t) basalt::kernels::kVerifyMaxT * (size_t) g_->n_embd * sizeof(float);
+    if (cudaMalloc(&df_local_, rows) != cudaSuccess || cudaMemset(df_local_, 0, rows) != cudaSuccess ||
+        cudaHostAlloc(&df_host_, one, cudaHostAllocDefault) != cudaSuccess) {
+        err = "dflash2: the tap relay does not fit";
+        return false;
+    }
+    df_local_ld_ = df_ld_;
+    return true;
+}
+
+bool Verifier::relay_dflash2_taps(int rows, std::string& err) {
+    if (df_local_ == nullptr || rows <= 0) return true;
+    if (rows > basalt::kernels::kVerifyMaxT || df_host_ == nullptr || g_ == nullptr) {
+        err = "dflash2: a tap relay past the window";
+        return false;
+    }
+    const OnDevice on(device_);
+    const int64_t N = g_->n_embd;
+    const int64_t le = le_ < 0 ? g_->n_layers : le_;
+    const size_t row = (size_t) N * sizeof(float);
+    int tap_dev = device_;
+    cudaPointerAttributes pa{};
+    if (cudaPointerGetAttributes(&pa, df_taps_) == cudaSuccess && pa.type == cudaMemoryTypeDevice) tap_dev = pa.device;
+    else (void) cudaGetLastError();
+    for (size_t k = 0; k < df_layers_.size(); ++k) {
+        const int64_t layer = (int64_t) df_layers_[k] + 1;
+        if (layer < lb_ || layer >= le) continue;
+        if (cudaMemcpy2D(df_host_, row, df_local_ + k * N, (size_t) df_local_ld_ * sizeof(float), row, (size_t) rows,
+                         cudaMemcpyDeviceToHost) != cudaSuccess) {
+            err = "dflash2: relaying a tap failed";
+            return false;
+        }
+        const OnDevice tap(tap_dev);
+        if (cudaMemcpy2D(df_taps_ + k * N, (size_t) df_ld_ * sizeof(float), df_host_, row, row, (size_t) rows,
+                         cudaMemcpyHostToDevice) != cudaSuccess) {
+            err = "dflash2: relaying a tap failed";
+            return false;
+        }
+    }
+    return true;
 }
 
 bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState& ss, const VerifyHits& hits,
