@@ -628,19 +628,17 @@ void MID_FN(mid_chain_init)() {
 int mid_chain_ring_slots(int type_q, int type_z, int type_o) { return make_geo(type_q, type_z, type_o, 4).ns; }
 #endif
 
-<<<<<<< HEAD
+#ifndef MID_VARIANT
 // the out phase adds a row as dense_tc_one does (Q8_0: as the two-warp-group 1024-value chunks)
 bool mid_chain_out_exact(int type_o, const void* wo) {
     return dense_tc_layout(type_o, O_NIN, O_NOUT, wo) == (type_o == 8 ? DenseTcLayout::split2 : DenseTcLayout::one);
 }
+#endif
 
-bool mid_chain_supported(const MidChainArgs& a) {
-=======
 bool MID_FN(mid_chain_supported)(const MidChainArgs& a) {
 #ifndef MID_VARIANT
     if (a.rec.n_embd == 2048) return mid_chain_supported_a3b(a);
 #endif
->>>>>>> origin/main
     const MidDev& d = mid_dev();
     return d.ok && a.ctas >= 0 && a.ctas <= d.ctas && (a.ctas == 0 || a.ctas >= kMidMinCtas) && a.T >= 1 && a.T <= kMidChainMaxT && types_ok(a) &&
            a.xq != nullptr && a.bo != nullptr && a.rec.yq != nullptr && a.rec.qkv != nullptr && a.rec.z != nullptr &&
