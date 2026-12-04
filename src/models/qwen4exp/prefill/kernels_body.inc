@@ -506,6 +506,28 @@ __global__ void moe_combine_dyn_kernel(const float* __restrict__ Dm, const int32
     bo[i] = s + shared[i] * sigm(sg[t]);
 }
 
+// the fused down product's routed sum (router-weighted over the picks) plus the shared expert's gated output
+__global__ void moe_finish_kernel(const float* __restrict__ routed, const float* __restrict__ shared,
+                                  const float* __restrict__ sg, float* __restrict__ bo, int64_t T) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= T * N) return;
+    bo[i] = routed[i] + shared[i] * sigm(sg[i / N]);
+}
+// moe_combine_kernel over BF16 slot rows
+template <int KT>
+__global__ void moe_combine16_kernel(const uint16_t* __restrict__ Dm, const int32_t* __restrict__ slot,
+                                     const float* __restrict__ w, const float* __restrict__ shared,
+                                     const float* __restrict__ sg, float* __restrict__ bo, int64_t T) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= T * N) return;
+    const int64_t t = i / N, d = i % N;
+    float s = 0.0f;
+#pragma unroll
+    for (int k = 0; k < KT; ++k)
+        s = fmaf(w[t * KT + k], __uint_as_float((uint32_t) Dm[(int64_t) slot[t * KT + k] * N + d] << 16), s);
+    bo[i] = s + shared[i] * sigm(sg[t]);
+}
+
 // ---------------------------------------------------------------- QSA helpers
 __global__ void rms_rows_kernel(float* __restrict__ x, const float* __restrict__ w, int64_t cols, int64_t ld, float eps) {
     __shared__ float sh[32];
@@ -822,6 +844,19 @@ void moe_combine(const float* Dm, const int32_t* slot, const float* w, const flo
         default: moe_combine_dyn_kernel<<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(Dm, slot, w, shared, sg, bo, T, (int) k);
     }
     check("moe_combine");
+}
+void moe_finish(const float* routed, const float* shared, const float* sg, float* bo, int64_t T, void* stream) {
+    moe_finish_kernel<<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(routed, shared, sg, bo, T);
+    check("moe_finish");
+}
+void moe_combine16(const uint16_t* Dm, const int32_t* slot, const float* w, const float* shared, const float* sg, float* bo,
+                   int64_t T, int64_t k, void* stream) {
+    switch (k) {
+        case 10: moe_combine16_kernel<10><<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(Dm, slot, w, shared, sg, bo, T); break;
+        case 8: moe_combine16_kernel<8><<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(Dm, slot, w, shared, sg, bo, T); break;
+        default: basalt::log::error("basalt", "moe_combine16: %lld picks", (long long) k); std::exit(1);
+    }
+    check("moe_combine16");
 }
 void rms_rows(float* x, const float* w, int64_t rows, int64_t cols, int64_t ld, float eps, void* stream) {
     if (rows <= 0) return;

@@ -79,6 +79,11 @@ void gather_rows16(const uint16_t* x16, const int32_t* src, uint16_t* dst16, int
 /// bo[t, :] = shared[t, :] * sigmoid(sg[t]) + sum_j w[t, j] * D[slot[t, j], :] over the k picks
 void moe_combine(const float* D, const int32_t* slot, const float* w, const float* shared, const float* sg, float* bo,
                  int64_t T, int64_t k, void* stream);
+/// bo[t, :] = routed[t, :] + shared[t, :] * sigmoid(sg[t]): the routed sum the fused down product accumulated
+void moe_finish(const float* routed, const float* shared, const float* sg, float* bo, int64_t T, void* stream);
+/// moe_combine over BF16 slot rows D16 (k 8 or 10)
+void moe_combine16(const uint16_t* D16, const int32_t* slot, const float* w, const float* shared, const float* sg, float* bo,
+                   int64_t T, int64_t k, void* stream);
 
 // ---- QSA helpers
 /// In place: x[r, :] = x[r, :] * rsqrt(mean x^2 + eps) * w  over rows of `cols` (row stride `ld`).
