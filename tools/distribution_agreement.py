@@ -96,7 +96,8 @@ def main() -> int:
     args = ["--model", a.model, *engine_args]
 
     ids = read_ids(Path(a.tokens_file))
-    scratch = Path("/home/adam/.hermes/cache/scratch")
+    import tempfile
+    scratch = Path(tempfile.mkdtemp(prefix="basalt-" + "distagr"))
     ref = run_one(a.ref, args, ids, a.tokens, a.top, scratch / "distagr-ref.err")
     if not ref:
         print("the reference engine gave nothing")
