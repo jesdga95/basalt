@@ -215,7 +215,12 @@ __global__ void __launch_bounds__(256) union_kernel(const int32_t* __restrict__ 
     }
 }
 
-// ---- the attention over a tile's union: one CTA per (tile, KV head), a warp per query ----
+// ---- the attention over a tile's union: one CTA per (tile, KV head), two warps per query ----
+// The two warps of a query each hold half of the head dimension (NInfer's Dense union form, 16 warps): QK sums the
+// halves' logits through shared memory (a pair barrier), PV accumulates each half's output dimensions. Sixteen warps
+// in one CTA hide the gather's latency as two CTAs of eight would, within sm_120's registers.
+constexpr int UW = 16;                // warps a union CTA
+constexpr int UT = UW * 32;
 template <bool Q8>
 struct UnionSmem {
     static constexpr int N = Q8 ? 64 : 32;   // keys a stage
@@ -231,10 +236,12 @@ struct UnionSmem {
     };
     long long rows[N];
     unsigned mask[N / 4];
+    float4 xch[UW][N / 16][32];   // each warp's partial logits for its partner
+    float pm[UW];
 };
 
 template <bool Q8, bool GATE>
-__global__ void __launch_bounds__(256, 1)
+__global__ void __launch_bounds__(UT, 1)
     union_attn_kernel(const float* __restrict__ q, QsaAttnPools p, const UnionTile* __restrict__ tiles, int n_q,
                       int n_kv_heads, int page_size, float* __restrict__ attn, const float* __restrict__ qfull,
                       uint16_t* __restrict__ o16, RowQ rq) {
@@ -247,13 +254,14 @@ __global__ void __launch_bounds__(256, 1)
     const int count = tile.count;
     if (count == UFALLBACK) return;
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5, gid = lane >> 2, lid = lane & 3;
-    const int qi = group * UQ + warp;
-    const bool live = qi < n_q && ((tile.live >> warp) & 1u);
+    const int qw = warp >> 1, slice = warp & 1;   // the query in the tile, the half of the head dimension
+    const int qi = group * UQ + qw;
+    const bool live = qi < n_q && ((tile.live >> qw) & 1u);
     const int n_head = n_kv_heads * UHEADS;
     const int end = count * 4;
 
     // queries: FP16 rows (query, head) swizzled, then B fragments in registers
-    for (int i = t; i < UQ * UHEADS * 32; i += 256) {
+    for (int i = t; i < UQ * UHEADS * 32; i += UT) {
         const int row = i / 32, d = (i % 32) * 8, qq = group * UQ + row / UHEADS, h = row % UHEADS;
         uint4 v = make_uint4(0, 0, 0, 0);
         if (qq < n_q) {
@@ -264,10 +272,10 @@ __global__ void __launch_bounds__(256, 1)
         *reinterpret_cast<uint4*>(s.queries + row * 256 + swz(row, d)) = v;
     }
     __syncthreads();
-    unsigned qf[16][2];
+    unsigned qf[8][2];
 #pragma unroll
-    for (int k = 0; k < 16; ++k) {
-        const int r = warp * 8 + (lane & 7), d = k * 16 + ((lane >> 3) & 1) * 8;
+    for (int k = 0; k < 8; ++k) {
+        const int r = qw * 8 + (lane & 7), d = (slice * 8 + k) * 16 + ((lane >> 3) & 1) * 8;
         ldsm_x2(qf[k][0], qf[k][1], saddr(s.queries + r * 256 + swz(r, d)));
     }
     __syncthreads();
@@ -309,7 +317,7 @@ __global__ void __launch_bounds__(256, 1)
         if constexpr (Q8) {
             const int8_t* codes = key ? kq : vq;
             const uint16_t* sc = key ? ksc : vsc;
-            for (int i = t; i < N * 16; i += 256) {
+            for (int i = t; i < N * 16; i += UT) {
                 const int row = i / 16, c = i % 16;
                 const long long r = s.rows[row];
                 uint8_t* dst = s.c.codes + row * 256 + c * 16;
@@ -324,7 +332,7 @@ __global__ void __launch_bounds__(256, 1)
         } else {
             const uint16_t* pool = key ? kh : vh;
             uint16_t* base = s.c.dec + (key ? 0 : N * 256);
-            for (int i = t; i < N * 32; i += 256) {
+            for (int i = t; i < N * 32; i += UT) {
                 const int row = i / 32, d = (i % 32) * 8;
                 const long long r = s.rows[row];
                 uint16_t* dst = base + row * 256 + swz(row, d);
@@ -336,7 +344,7 @@ __global__ void __launch_bounds__(256, 1)
     // Q8: the packed codes times their per-64 scale, as FP16, into dec (exact codes 1024 + (c + 128) - 1152)
     auto expand = [&]() {
         if constexpr (Q8) {
-            for (int i = t; i < N * 32; i += 256) {
+            for (int i = t; i < N * 32; i += UT) {
                 const int row = i / 32, d = (i % 32) * 8;
                 const uint2 packed = *reinterpret_cast<const uint2*>(s.c.codes + row * 256 + d);
                 const __half sc = __ushort_as_half(s.c.scales[row * 4 + d / 64]);
@@ -358,9 +366,9 @@ __global__ void __launch_bounds__(256, 1)
         }
     };
 
-    float acc[16][4];
+    float acc[8][4];
 #pragma unroll
-    for (int n = 0; n < 16; ++n) acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.0f;
+    for (int n = 0; n < 8; ++n) acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.0f;
     float mx[2] = {-INFINITY, -INFINITY}, smx[2] = {0.0f, 0.0f}, sum[2] = {0.0f, 0.0f};
     constexpr float scale = 1.4426950408889634f / 16.0f;   // log2(e) / sqrt(256)
 
@@ -377,7 +385,7 @@ __global__ void __launch_bounds__(256, 1)
         else stage(false);
         cp_commit();
         // a stage none of this warp's query's cells reach leaves its state as it is (alpha 1, p 0): skip its MMAs
-        const bool mine = __any_sync(0xffffffffu, lane < N / 4 && (s.mask[lane] & (0x01010101u << warp)));
+        const bool mine = __any_sync(0xffffffffu, lane < N / 4 && (s.mask[lane] & (0x01010101u << qw)));
         float score[N / 16][4];
 #pragma unroll
         for (int n = 0; n < N / 16; ++n) {
@@ -385,17 +393,30 @@ __global__ void __launch_bounds__(256, 1)
             if (!mine) continue;
             score[n][0] = score[n][1] = score[n][2] = score[n][3] = 0.0f;
 #pragma unroll
-            for (int k = 0; k < 16; ++k) {
+            for (int k = 0; k < 8; ++k) {
                 unsigned kf[4];
                 const int r = n * 16 + (lane & 7) + ((lane >> 3) & 1) * 8;
-                const int d = k * 16 + (lane >> 4) * 8;
+                const int d = (slice * 8 + k) * 16 + (lane >> 4) * 8;
                 ldsm_x4(kf, saddr(s.c.dec + r * 256 + swz(r, d)));
                 mma(score[n], kf, qf[k][0], qf[k][1]);
             }
+            s.xch[warp][n][lane] = make_float4(score[n][0], score[n][1], score[n][2], score[n][3]);
+        }
+        if (mine) {
+            // the partner's half (a barrier of the query's two warps; the pair decides `mine` alike), added in the
+            // same order in both: the same logits
+            asm volatile("bar.sync %0, 64;\n" ::"r"(1 + qw));
 #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const int r = n * 16 + gid + (j / 2) * 8;
-                if (!(s.mask[r / 4] & (1u << (8 * (r % 4) + warp)))) score[n][j] = -INFINITY;
+            for (int n = 0; n < N / 16; ++n) {
+                const float4 x = s.xch[warp ^ 1][n][lane];
+                const float4 a0 = slice ? x : make_float4(score[n][0], score[n][1], score[n][2], score[n][3]);
+                const float4 a1 = slice ? make_float4(score[n][0], score[n][1], score[n][2], score[n][3]) : x;
+                score[n][0] = a0.x + a1.x; score[n][1] = a0.y + a1.y; score[n][2] = a0.z + a1.z; score[n][3] = a0.w + a1.w;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const int r = n * 16 + gid + (j / 2) * 8;
+                    if (!(s.mask[r / 4] & (1u << (8 * (r % 4) + qw)))) score[n][j] = -INFINITY;
+                }
             }
         }
         cp_wait0();
@@ -451,14 +472,14 @@ __global__ void __launch_bounds__(256, 1)
         sum[0] = __fmaf_rn(sum[0], alpha[0], ts[0]);
         sum[1] = __fmaf_rn(sum[1], alpha[1], ts[1]);
 #pragma unroll
-        for (int n = 0; n < 16; ++n) {
+        for (int n = 0; n < 8; ++n) {
 #pragma unroll
             for (int j = 0; j < 4; ++j) acc[n][j] *= alpha[j % 2];
 #pragma unroll
             for (int k = 0; k < N / 16; ++k) {
                 unsigned vf[4];
                 const int r = k * 16 + (lane & 7) + (lane >> 4) * 8;
-                const int d = n * 16 + ((lane >> 3) & 1) * 8;
+                const int d = (slice * 8 + n) * 16 + ((lane >> 3) & 1) * 8;
                 ldsm_x4_t(vf, saddr(vs + r * 256 + swz(r, d)));
                 mma(acc[n], vf, pf[k][0], pf[k][1]);
             }
@@ -477,13 +498,13 @@ __global__ void __launch_bounds__(256, 1)
         }
         // acc[n][j]: dim 16 n + gid + 8 (j / 2), head 2 lid + j % 2; lanes of even gid write the pair (dim, dim + 1)
 #pragma unroll
-        for (int n = 0; n < 16; ++n) {
+        for (int n = 0; n < 8; ++n) {
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 const float x = acc[n][j] * inv[j % 2];
                 const float y = __shfl_xor_sync(0xffffffffu, x, 4);
                 if (!(gid & 1)) {
-                    const int h = head * UHEADS + lid * 2 + j % 2, d = n * 16 + gid + (j / 2) * 8;
+                    const int h = head * UHEADS + lid * 2 + j % 2, d = (slice * 8 + n) * 16 + gid + (j / 2) * 8;
                     const size_t at = ((size_t) qi * n_head + h) * 256 + d;
                     if constexpr (GATE) {
                         const float2 g = *reinterpret_cast<const float2*>(qfull + ((size_t) qi * n_head + h) * 512 + 256 + d);
@@ -503,9 +524,11 @@ __global__ void __launch_bounds__(256, 1)
     if constexpr (GATE) {
         if (rq.codes == nullptr) return;
         pmax = basalt::prefill::i8::warp_amax(pmax);
-        if (lane == 0 && qi < n_q) rq.pamax[(size_t) qi * n_kv_heads + head] = pmax;
+        if (lane == 0) s.pm[warp] = pmax;
+        __syncthreads();
+        if (t < UQ && group * UQ + t < n_q) rq.pamax[(size_t) (group * UQ + t) * n_kv_heads + head] = fmaxf(s.pm[2 * t], s.pm[2 * t + 1]);
         if (!rowq_last(rq, group * UQ, n_kv_heads)) return;
-        if (qi < n_q) rowq_emit(rq, o16, qi, n_kv_heads, lane, 32);
+        if (qi < n_q) rowq_emit(rq, o16, qi, n_kv_heads, slice * 32 + lane, 64);
     }
 }
 
@@ -835,7 +858,7 @@ bool launch_attn(const float* q, const QsaAttnPools& pools, const UnionTile* til
         }
         attr[dev].store(true, std::memory_order_release);
     }
-    union_attn_kernel<Q8, GATE><<<dim3((unsigned) groups, (unsigned) s.n_head_kv), 256, bytes, st>>>(
+    union_attn_kernel<Q8, GATE><<<dim3((unsigned) groups, (unsigned) s.n_head_kv), UT, bytes, st>>>(
         q, pools, tiles, (int) n_q, (int) s.n_head_kv, (int) s.page_size, attn, qf, o16, rq);
     return true;
 }
