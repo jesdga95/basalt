@@ -46,6 +46,11 @@ static_assert(sizeof(QkChunk) == 8192 && sizeof(Control) == 2304, "packet sizes"
 
 __host__ __device__ constexpr int vector_index(int row, int col) { return row * S + (col ^ (row * 8)); }
 __host__ __device__ constexpr int square_index(int row, int col) { return row * CK + (col ^ (((row >> 1) & 3) * 4)); }
+// a 16 x 16 matrix in TF32 MMA A-fragment order: lane (row % 8, col % 8 / 2) holds, per 8 columns, (row, even col),
+// (row + 8, even col), (row, odd col), (row + 8, odd col) as one 16-byte word (ninfer's control_fragment_index)
+__host__ __device__ constexpr int fragment_index(int row, int col) {
+    return (col / 8 * 32 + (row % 8) * 4 + (col % 8) / 2) * 4 + (col % 2) * 2 + row / 8;
+}
 
 __device__ __forceinline__ unsigned smem_addr(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
 __device__ __forceinline__ float ex2(float x) {
@@ -111,11 +116,6 @@ __device__ __forceinline__ float conv_silu(float v0, float v1, float v2, float x
     const float s = __fmaf_rn(x, w[3], __fmaf_rn(v2, w[2], __fmaf_rn(v1, w[1], __fmul_rn(v0, w[0]))));
     return round_as(s / (1.0f + __expf(-s)), (const In*) nullptr);
 }
-template <class In>
-__device__ __forceinline__ float conv_input(const float* __restrict__ hist, const In* __restrict__ qkv, int64_t t, int c,
-                                            int C) {
-    return t >= 0 ? ld1(qkv + t * C + c) : hist[c * 3 + (int) (t + 3)];
-}
 // eight channels c .. c + 7 at token t
 template <class In>
 __device__ __forceinline__ void conv8(const float* __restrict__ hist, const In* __restrict__ qkv,
@@ -147,6 +147,7 @@ template <int G> struct PrepareShared {
     float prefix[G][CK];
     float beta[G][CK];
     float lower[G][CK * CK];
+    float inv[G][CK * CK];   // (I + L)^-1, square layout
 };
 
 // Block (chunk, key head): row = token in the chunk, 16 threads per row with 8 coordinates each.  The q/k conv, norm
@@ -230,14 +231,14 @@ __global__ void __launch_bounds__(NTH, 2) gdn_prepare_kernel(const float* __rest
         const float decay = r >= c ? ex2((sm.prefix[j][r] - sm.prefix[j][c]) * kLog2E) : 0.0f;
         const float kk = r >= c ? sm.gram[0][r * CK + c] * decay : 0.0f;
         sm.lower[j][r * CK + c] = r > c ? sm.beta[j][r] * kk : 0.0f;
-        sm.control[j].mqk[square_index(r, c)] = r >= c ? sm.gram[1][r * CK + c] * decay : 0.0f;
+        sm.control[j].mqk[fragment_index(r, c)] = r >= c ? sm.gram[1][r * CK + c] * decay : 0.0f;
     }
     __syncthreads();
     // forward substitution for (I + L)^-1, warp j for value head j, one column per lane
     if (warp < G) {
         const int c = lane & 15;
         const float* lower = sm.lower[warp];
-        float* solve = sm.control[warp].solve;
+        float* solve = sm.inv[warp];
 #pragma unroll
         for (int r = 0; r < CK; ++r) {
             float v = r == c ? 1.0f : 0.0f;
@@ -250,7 +251,7 @@ __global__ void __launch_bounds__(NTH, 2) gdn_prepare_kernel(const float* __rest
     __syncthreads();
     for (int e = tid; e < G * CK * CK; e += NTH) {
         const int j = e / (CK * CK), r = (e / CK) % CK, c = e % CK;
-        sm.control[j].solve[square_index(r, c)] *= sm.beta[j][c];
+        sm.control[j].solve[fragment_index(r, c)] = sm.inv[j][square_index(r, c)] * sm.beta[j][c];
     }
     __syncthreads();
     const int chunks = (T + CK - 1) / CK;
@@ -287,13 +288,13 @@ struct alignas(16) ControlTile {   // Control without its padding
     float suffix[CK];
 };
 static_assert(sizeof(QkTile) == sizeof(QkChunk) && sizeof(ControlTile) == 2176, "tile sizes");
-template <int DV> struct alignas(16) Stage {
+template <class In, int DV> struct alignas(16) Stage {
     QkTile qk;
     ControlTile control;
-    float value[CK * DV];   // the conv'd values of the stripe, [token][column] swizzled by value_index
+    In value[CK * DV];   // the stripe's conv inputs, [token][column] swizzled by value_index
 };
-template <int DV> struct ChunkShared {
-    Stage<DV> stage[ST];
+template <class In, int DV> struct ChunkShared {
+    Stage<In, DV> stage[ST];
     uint64_t full[ST], empty[ST];
 };
 // a warp's float2 reads of 8 rows x its 8 columns spread over the banks
@@ -336,73 +337,37 @@ __device__ __forceinline__ void transpose_fp32(float x, float y, float& lo, floa
     hi = __uint_as_float(__byte_perm(low, high, 0x7632));
 }
 
-// A operand of the TF32 MMA from the BF16 rows (exact widening)
-__device__ __forceinline__ void load_tf32_a(const __nv_bfloat16* p, int k, int lane, unsigned (&a)[4]) {
-    unsigned lo, hi;
-    ldsm_x2(lo, hi, smem_addr(p + vector_index((lane & 7) + ((lane >> 3) & 1) * 8, k)));
-    a[0] = lo << 16; a[2] = lo & 0xffff0000u;
-    a[1] = hi << 16; a[3] = hi & 0xffff0000u;
-}
 __device__ __forceinline__ void load_bf16_a(const __nv_bfloat16* p, int k, int lane, unsigned (&a)[4]) {
     ldsm_x4(a[0], a[1], a[2], a[3], smem_addr(p + vector_index((lane & 7) + ((lane >> 3) & 1) * 8, k + (lane >> 4) * 8)));
 }
 __device__ __forceinline__ void load_bf16_at(const __nv_bfloat16* p, int key, int lane, unsigned (&a)[4]) {
     ldsm_x4_t(a[0], a[1], a[2], a[3], smem_addr(p + vector_index((lane & 7) + (lane >> 4) * 8, key + ((lane >> 3) & 1) * 8)));
 }
-// acc += M[16 x 16] (square layout) x X[16 x 8], X in accumulator layout (lane (g, t): rows g and g + 8, columns 2t and
-// 2t + 1).  The B operand wants X[t][g], X[t + 4][g] (and + 8): shuffled from the lanes holding those rows.
+// acc += M[16 x 16] x X[16 x 8], X in accumulator layout (lane (g, t): rows g and g + 8, columns 2t and 2t + 1),
+// M in TF32 A-fragment order (fragment_index).  The B operand is X transposed with FP32 kept, the inner coordinate in
+// the order 2t, 2t + 1 that M's fragments follow.
 __device__ __forceinline__ void matrix_x(float (&acc)[4], const float* m, const float (&x)[4], int lane) {
-    const int g = lane / 4, t = lane & 3;
-    const int sa = t * 4 + (g >> 1), sb = sa + 16;
-    const bool odd = g & 1;
-    const float a0 = __shfl_sync(0xffffffffu, x[0], sa), a1 = __shfl_sync(0xffffffffu, x[1], sa);
-    const float a2 = __shfl_sync(0xffffffffu, x[2], sa), a3 = __shfl_sync(0xffffffffu, x[3], sa);
-    const float c0 = __shfl_sync(0xffffffffu, x[0], sb), c1 = __shfl_sync(0xffffffffu, x[1], sb);
-    const float c2 = __shfl_sync(0xffffffffu, x[2], sb), c3 = __shfl_sync(0xffffffffu, x[3], sb);
-    const float b[4] = {odd ? a1 : a0, odd ? c1 : c0, odd ? a3 : a2, odd ? c3 : c2};
-#pragma unroll
-    for (int k = 0; k < CK; k += 8) {
-        unsigned af[4];
-        ldsm_x4(af[0], af[1], af[2], af[3], smem_addr(m + square_index((lane & 7) + ((lane >> 3) & 1) * 8, k + (lane >> 4) * 4)));
-        mma_tf32(acc, af[0], af[1], af[2], af[3], __float_as_uint(b[k / 4]), __float_as_uint(b[k / 4 + 1]));
-    }
+    float lo0, hi0, lo1, hi1;
+    transpose_fp32(x[0], x[1], lo0, hi0);
+    transpose_fp32(x[2], x[3], lo1, hi1);
+    const uint4 a0 = *reinterpret_cast<const uint4*>(m + lane * 4), a1 = *reinterpret_cast<const uint4*>(m + (32 + lane) * 4);
+    mma_tf32(acc, a0.x, a0.y, a0.z, a0.w, __float_as_uint(lo0), __float_as_uint(hi0));
+    mma_tf32(acc, a1.x, a1.y, a1.z, a1.w, __float_as_uint(lo1), __float_as_uint(hi1));
 }
 
+// The producer only copies: the q/k and control packets and the stripe's raw value rows (zero past T).
 template <class In, int HV, int DV>
-__device__ __forceinline__ void produce(ChunkShared<DV>& sm, const float* __restrict__ hist, const In* __restrict__ qkv,
-                                        const float* __restrict__ conv_w, const QkChunk* __restrict__ qk,
-                                        const Control* __restrict__ ctl, int head, int vstart, int chunks, int T,
-                                        int lane) {
+__device__ __forceinline__ void produce(ChunkShared<In, DV>& sm, const In* __restrict__ qkv, const QkChunk* __restrict__ qk,
+                                        const Control* __restrict__ ctl, int head, int vstart, int chunks, int T, int lane) {
     constexpr int C = conv_channels<HV>();
-    // lanes per row group, row groups, rows per group, columns per lane, conv inputs per column
-    constexpr int LPR = DV < 32 ? DV : 32, RG = 32 / LPR, RPG = CK / RG, CPL = DV / LPR, R = RPG + 3;
-    const int c0 = lane % LPR, rg = lane / LPR;
+    constexpr int PER_ROW = DV * (int) sizeof(In) / 16, EL = 16 / (int) sizeof(In);   // 16-byte pieces a row, values a piece
     const QkChunk* qsrc = qk + (int64_t) (head % HK) * chunks;
     const Control* csrc = ctl + (int64_t) head * chunks;
-    int ch[CPL];
-    float w[CPL][4];
-#pragma unroll
-    for (int j = 0; j < CPL; ++j) {
-        ch[j] = 2 * HK * S + head * S + vstart + c0 + j * LPR;
-#pragma unroll
-        for (int i = 0; i < 4; ++i) w[j][i] = conv_w[ch[j] * 4 + i];
-    }
-    auto load = [&](int chunk, float (&x)[CPL][R]) {
-#pragma unroll
-        for (int i = 0; i < R; ++i) {
-            const int t = chunk * CK + rg * RPG - 3 + i;
-#pragma unroll
-            for (int j = 0; j < CPL; ++j) x[j][i] = t < T ? conv_input(hist, qkv, t, ch[j], C) : 0.0f;
-        }
-    };
-    float cur[CPL][R];
-    load(0, cur);
+    const In* vsrc = qkv + 2 * HK * S + head * S + vstart;
     for (int chunk = 0; chunk < chunks; ++chunk) {
         const int slot = chunk % ST;
-        float nxt[CPL][R];
-        load(chunk + 1 < chunks ? chunk + 1 : chunk, nxt);
         if (chunk >= ST) mbar_wait(&sm.empty[slot], ((chunk / ST) - 1) & 1);
-        Stage<DV>& st = sm.stage[slot];
+        Stage<In, DV>& st = sm.stage[slot];
         const uint4* qs = reinterpret_cast<const uint4*>(qsrc + chunk);
         uint4* qd = reinterpret_cast<uint4*>(&st.qk);
 #pragma unroll
@@ -411,26 +376,25 @@ __device__ __forceinline__ void produce(ChunkShared<DV>& sm, const float* __rest
         uint4* cd = reinterpret_cast<uint4*>(&st.control);
 #pragma unroll
         for (int i = lane; i < (int) (sizeof(ControlTile) / 16); i += 32) cp16(cd + i, cs + i, 16);
+#pragma unroll
+        for (int i = lane; i < CK * PER_ROW; i += 32) {
+            const int row = i / PER_ROW, col = (i % PER_ROW) * EL, t = chunk * CK + row;
+            cp16(st.value + value_index<DV>(row, col), vsrc + (int64_t) (t < T ? t : 0) * C + col, t < T ? 16 : 0);
+        }
         mbar_arrive_cp_async(&sm.full[slot]);
-#pragma unroll
-        for (int j = 0; j < CPL; ++j)
-#pragma unroll
-            for (int r = 0; r < RPG; ++r) {
-                const int row = rg * RPG + r;
-                st.value[value_index<DV>(row, c0 + j * LPR)] =
-                    chunk * CK + row < T ? conv_silu<In>(cur[j][r], cur[j][r + 1], cur[j][r + 2], cur[j][r + 3], w[j]) : 0.0f;
-            }
-        mbar_arrive(&sm.full[slot]);
-#pragma unroll
-        for (int j = 0; j < CPL; ++j)
-#pragma unroll
-            for (int i = 0; i < R; ++i) cur[j][i] = nxt[j][i];
     }
 }
 
-template <int HV, int DV>
-__device__ __forceinline__ void consume(ChunkShared<DV>& sm, float* __restrict__ state, float* __restrict__ y, int head,
-                                        int vstart, int chunks, int T, int warp, int lane) {
+__device__ __forceinline__ float2 ld2(const float* p) { return *reinterpret_cast<const float2*>(p); }
+__device__ __forceinline__ float2 ld2(const __nv_bfloat16* p) { return __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(p)); }
+
+// The consumers convolve their own values: lane (g, t) the rows g and g + 8 of its columns 2t, 2t + 1, from the rows
+// g - 3 .. g and g + 5 .. g + 8; the rows before the chunk are the previous chunk's 13 .. 15 (lanes g = 5 .. 7 keep
+// their row g + 8), or the history before the first.
+template <class In, int HV, int DV>
+__device__ __forceinline__ void consume(ChunkShared<In, DV>& sm, float* __restrict__ state, const float* __restrict__ hist,
+                                        const float* __restrict__ conv_w, float* __restrict__ y, int head, int vstart,
+                                        int chunks, int T, int warp, int lane) {
     constexpr int MT = S / 16;   // key tiles
     const int g = lane / 4, t = lane & 3;
     const size_t rs = (size_t) HV * S;   // state row stride: state[key][value head][value]
@@ -444,44 +408,62 @@ __device__ __forceinline__ void consume(ChunkShared<DV>& sm, float* __restrict__
         const float2 b = *reinterpret_cast<const float2*>(state + (key + 8) * rs + v);
         st[m][0] = a.x; st[m][1] = a.y; st[m][2] = b.x; st[m][3] = b.y;
     }
+    const int ch = 2 * HK * S + head * S + vstart + col;
+    float w0[4], w1[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) { w0[i] = conv_w[ch * 4 + i]; w1[i] = conv_w[(ch + 1) * 4 + i]; }
+    float2 last = g >= 5 ? make_float2(hist[ch * 3 + g - 5], hist[(ch + 1) * 3 + g - 5]) : make_float2(0.0f, 0.0f);
     for (int chunk = 0; chunk < chunks; ++chunk) {
         const int slot = chunk % ST;
+        float2 prev[3];
+#pragma unroll
+        for (int i = 0; i < 3; ++i)
+            prev[i] = make_float2(__shfl_sync(0xffffffffu, last.x, (5 + i) * 4 + t), __shfl_sync(0xffffffffu, last.y, (5 + i) * 4 + t));
         mbar_wait(&sm.full[slot], (chunk / ST) & 1);
-        const Stage<DV>& sg = sm.stage[slot];
+        const Stage<In, DV>& sg = sm.stage[slot];
         const ControlTile& p = sg.control;
-        float hist[4] = {}, pred[4] = {};
-        // pred = K S (TF32), hist = Q S (BF16)
+        float hist_acc[4] = {}, pred[4] = {};
+        // pred = K S and hist = Q S (BF16 MMA, the state rounded to BF16 as their shared B operand)
 #pragma unroll
         for (int m = 0; m < MT; ++m) {
-            unsigned ka0[4], ka1[4], qa[4];
-            load_tf32_a(sg.qk.k, m * 16, lane, ka0);
-            load_tf32_a(sg.qk.k, m * 16 + 8, lane, ka1);
+            unsigned ka[4], qa[4];
+            load_bf16_a(sg.qk.k, m * 16, lane, ka);
             load_bf16_a(sg.qk.q, m * 16, lane, qa);
-            float b0, b1, b2, b3;
-            transpose_fp32(st[m][0], st[m][1], b0, b1);
-            transpose_fp32(st[m][2], st[m][3], b2, b3);
-            mma_tf32(pred, ka0[0], ka0[1], ka0[2], ka0[3], __float_as_uint(b0), __float_as_uint(b1));
-            mma_tf32(pred, ka1[0], ka1[1], ka1[2], ka1[3], __float_as_uint(b2), __float_as_uint(b3));
-            mma_bf16(hist, qa[0], qa[1], qa[2], qa[3], pack_bf16x2(b0, b1), pack_bf16x2(b2, b3));
+            const unsigned b0 = movmatrix_t(pack_bf16x2(st[m][0], st[m][1]));
+            const unsigned b1 = movmatrix_t(pack_bf16x2(st[m][2], st[m][3]));
+            mma_bf16(pred, ka[0], ka[1], ka[2], ka[3], b0, b1);
+            mma_bf16(hist_acc, qa[0], qa[1], qa[2], qa[3], b0, b1);
         }
+        // the values: the conv of rows g and g + 8
+        float2 x[8];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int row = g - 3 + i;
+            x[i] = row >= 0 ? ld2(sg.value + value_index<DV>(row, col)) : row == -3 ? prev[0] : row == -2 ? prev[1] : prev[2];
+            x[4 + i] = ld2(sg.value + value_index<DV>(g + 5 + i, col));
+        }
+        last = x[7];
+        const bool live0 = chunk * CK + g < T, live1 = chunk * CK + g + 8 < T;
+        const float v00 = live0 ? conv_silu<In>(x[0].x, x[1].x, x[2].x, x[3].x, w0) : 0.0f;
+        const float v01 = live0 ? conv_silu<In>(x[0].y, x[1].y, x[2].y, x[3].y, w1) : 0.0f;
+        const float v10 = live1 ? conv_silu<In>(x[4].x, x[5].x, x[6].x, x[7].x, w0) : 0.0f;
+        const float v11 = live1 ? conv_silu<In>(x[4].y, x[5].y, x[6].y, x[7].y, w1) : 0.0f;
         // residual R = V - diag(prefix) K S
-        const float2 v0 = *reinterpret_cast<const float2*>(sg.value + value_index<DV>(g, col));
-        const float2 v1 = *reinterpret_cast<const float2*>(sg.value + value_index<DV>(g + 8, col));
-        const float r[4] = {v0.x - p.prefix[g] * pred[0], v0.y - p.prefix[g] * pred[1],
-                            v1.x - p.prefix[g + 8] * pred[2], v1.y - p.prefix[g + 8] * pred[3]};
+        const float r[4] = {v00 - p.prefix[g] * pred[0], v01 - p.prefix[g] * pred[1],
+                            v10 - p.prefix[g + 8] * pred[2], v11 - p.prefix[g + 8] * pred[3]};
         // Delta = solve R
         float d[4] = {};
         matrix_x(d, p.solve, r, lane);
         // out = diag(prefix) Q S + mqk Delta
-        hist[0] *= p.prefix[g]; hist[1] *= p.prefix[g];
-        hist[2] *= p.prefix[g + 8]; hist[3] *= p.prefix[g + 8];
-        matrix_x(hist, p.mqk, d, lane);
+        hist_acc[0] *= p.prefix[g]; hist_acc[1] *= p.prefix[g];
+        hist_acc[2] *= p.prefix[g + 8]; hist_acc[3] *= p.prefix[g + 8];
+        matrix_x(hist_acc, p.mqk, d, lane);
         {
             const int t0 = chunk * CK + g;
             float* o = y + ((int64_t) t0 * HV + head) * S + vstart + col;
-            if (t0 < T) *reinterpret_cast<float2*>(o) = make_float2(hist[0] * scale, hist[1] * scale);
+            if (t0 < T) *reinterpret_cast<float2*>(o) = make_float2(hist_acc[0] * scale, hist_acc[1] * scale);
             if (t0 + 8 < T)
-                *reinterpret_cast<float2*>(o + (int64_t) 8 * HV * S) = make_float2(hist[2] * scale, hist[3] * scale);
+                *reinterpret_cast<float2*>(o + (int64_t) 8 * HV * S) = make_float2(hist_acc[2] * scale, hist_acc[3] * scale);
         }
         // S = decay S + K^T diag(suffix) Delta; the state stays FP32, Delta goes to BF16 for this product only
         const unsigned db0 = movmatrix_t(pack_bf16x2(d[0] * p.suffix[g], d[1] * p.suffix[g]));
@@ -514,21 +496,21 @@ __global__ void __launch_bounds__((DV / 8 + 1) * 32) gdn_chunk_kernel(float* __r
                                                                      float* __restrict__ y, int T) {
     constexpr int NC = DV / 8;   // consumer warps
     extern __shared__ __align__(16) unsigned char backing[];
-    auto& sm = *reinterpret_cast<ChunkShared<DV>*>(backing);
+    auto& sm = *reinterpret_cast<ChunkShared<In, DV>*>(backing);
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int head = blockIdx.x / (S / DV), vstart = (blockIdx.x % (S / DV)) * DV;
     const int chunks = (T + CK - 1) / CK;
     if (threadIdx.x == 0) {
 #pragma unroll
         for (int i = 0; i < ST; ++i) {
-            mbar_init(&sm.full[i], 64);   // the producer's 32 cp.async arrivals and its 32 value-store arrivals
+            mbar_init(&sm.full[i], 32);   // the producer's cp.async arrivals
             mbar_init(&sm.empty[i], NC);
         }
         asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
     }
     __syncthreads();
-    if (warp == NC) produce<In, HV, DV>(sm, hist, qkv, conv_w, qk, ctl, head, vstart, chunks, T, lane);
-    else consume<HV, DV>(sm, state, y, head, vstart, chunks, T, warp, lane);
+    if (warp == NC) produce<In, HV, DV>(sm, qkv, qk, ctl, head, vstart, chunks, T, lane);
+    else consume<In, HV, DV>(sm, state, hist, conv_w, y, head, vstart, chunks, T, warp, lane);
 }
 
 __device__ __forceinline__ float sigm(float x) { return 1.0f / (1.0f + __expf(-x)); }
@@ -682,13 +664,13 @@ template <class In, int HV, int DV> void launch_chunk(float* state, const float*
     static std::atomic<bool> attr[64];
     if (!attr[dev].load(std::memory_order_acquire)) {
         if (cudaFuncSetAttribute(gdn_chunk_kernel<In, HV, DV>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                 (int) sizeof(ChunkShared<DV>)) != cudaSuccess) {
+                                 (int) sizeof(ChunkShared<In, DV>)) != cudaSuccess) {
             basalt::log::error("basalt", "gdn_recurrence: shared-memory opt-in failed");
             std::abort();
         }
         attr[dev].store(true, std::memory_order_release);
     }
-    gdn_chunk_kernel<In, HV, DV><<<HV * (S / DV), (DV / 8 + 1) * 32, sizeof(ChunkShared<DV>), s>>>(state, hist, qkv, conv_w,
+    gdn_chunk_kernel<In, HV, DV><<<HV * (S / DV), (DV / 8 + 1) * 32, sizeof(ChunkShared<In, DV>), s>>>(state, hist, qkv, conv_w,
                                                                                                 qk, ctl, y, T);
 }
 
