@@ -1203,7 +1203,7 @@ target_compile_definitions(basalt-probe PRIVATE
   BASALT_BENCH_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/data/bench")
 
 if(BUILD_TESTING)
-find_package(Python3 COMPONENTS Interpreter QUIET)
+find_package(Python3 3.12 COMPONENTS Interpreter QUIET)
 
 # closing the engine's stdin mid-request stops it (runs the real engine on a model pack:
 # -DBASALT_STDIN_STOP_MODEL=<pack>, with python3)
