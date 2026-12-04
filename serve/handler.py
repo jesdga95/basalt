@@ -35,7 +35,7 @@ from serve.prompt import CTX_SLACK, PromptText, primed
 from serve.security import host_allowed, host_names_for, key_matches, origin_allowed, peer_of, remote_reason
 from serve.live import AnswerNowRefused
 from serve.monitor import clear as clear_monitor, gather
-from serve.router import Router
+from serve.router import POOL_PREFIX_CHARS, Router
 from serve.startup import RETRY_AFTER_S
 from serve.service import LOG_FIRST_LINES, LOG_MAX_LINES, QUEUE_BEAT_S, Service, _debug_req
 from serve.api.structured import anthropic_format, check_format
@@ -322,24 +322,41 @@ def make_handler(target: Service | Router):
                 self._watch_client(self.cancel)
             return self.cancel
 
-        def _take_turn(self, stream: bool = False) -> None:
+        def _take_turn(self, stream: bool = False, *, messages=None, prompt: str = "") -> None:
             """Wait for this request's model to be loaded and its turn to come, which may take a swap. A stream gets
             its headers and keep-alives while it waits; a client that leaves gives its place up (ClientGone)."""
-            self.turn = router.join(self.svc)
-            if router.wait(self.turn, 0):
-                return
-            cancel, beat = self._client_cancel(), time.monotonic()
-            while not router.wait(self.turn, TURN_POLL_S):
-                if cancel.is_set():
-                    raise ClientGone
-                if stream and time.monotonic() - beat >= QUEUE_BEAT_S:
-                    beat = time.monotonic()
-                    try:
-                        self._sse()
-                        self.wfile.write(b": keep-alive\n\n")
-                        self.wfile.flush()
-                    except OSError:
-                        raise ClientGone from None
+            live = self.live
+            prefix = ""
+            if live is not None and not live.session and self.svc in router.pools:
+                if messages is None:
+                    prefix = "text\n" + prompt[:POOL_PREFIX_CHARS]
+                else:
+                    # Each message has its own boundary so adding turns preserves the earlier prefix.
+                    chunks = ["chat\n"]
+                    remaining = POOL_PREFIX_CHARS - len(chunks[0])
+                    for message in messages:
+                        chunk = json.dumps(message, sort_keys=True, ensure_ascii=False)[:remaining] + "\n"
+                        chunks.append(chunk)
+                        remaining -= len(chunk)
+                        if remaining <= 0:
+                            break
+                    prefix = "".join(chunks)
+            self.turn = router.join(self.svc, generation=live is not None, session=live.session if live else None,
+                                    prefix=prefix)
+            if not router.wait(self.turn, 0):
+                cancel, beat = self._client_cancel(), time.monotonic()
+                while not router.wait(self.turn, TURN_POLL_S):
+                    if cancel.is_set():
+                        raise ClientGone
+                    if stream and time.monotonic() - beat >= QUEUE_BEAT_S:
+                        beat = time.monotonic()
+                        try:
+                            self._sse()
+                            self.wfile.write(b": keep-alive\n\n")
+                            self.wfile.flush()
+                        except OSError:
+                            raise ClientGone from None
+            self.svc = self.turn.replica
 
         def _watch_client(self, cancel: threading.Event) -> None:
             """Cancel the request when its client hangs up, polling every 0.5 s: a readable socket with nothing to
@@ -616,7 +633,7 @@ def make_handler(target: Service | Router):
                 self.svc = router.shown()
                 try:
                     self._take_turn()
-                    self.svc.load()
+                    router.load(self.svc)
                     self._json(200, {"status": "loaded"})
                 except (GpuBusy, EngineDied) as e:
                     self._json(503, {"error": {"type": "server_error", "message": str(e)}})
@@ -654,9 +671,9 @@ def make_handler(target: Service | Router):
                         result = router.unload(target)
                         if result == "busy":
                             raise ModelBusy("a request is running or queued")
-                    elif target.loading:                 # a load in progress: wait for it like any request
+                    elif target in router.pools or target.loading:                 # a load in progress: wait for it like any request
                         self._take_turn()
-                        target.load()
+                        router.load(target)
                         result = "loaded"
                     else:
                         self._take_turn()                # another model's turn: this load waits for it
@@ -996,7 +1013,7 @@ def make_handler(target: Service | Router):
             stop_strings(req)                                 # likewise a bad stop
             self._open_live("chatcmpl-" + uuid.uuid4().hex[:24], req)
             req[LOGPROBS_KEY] = checked_logprobs(req)         # and a bad logprobs / top_logprobs
-            self._take_turn(bool(req.get("stream")))
+            self._take_turn(bool(req.get("stream")), messages=messages)
             self.svc.load()
             req[BIAS_KEY] = checked_bias(req, self.svc.engine)     # a bad logit_bias is a 400 before streaming
             ids, thinking, max_new = self.svc.prepare(messages, tools, kw, max_new, force=force,
@@ -1179,7 +1196,7 @@ def make_handler(target: Service | Router):
             except ValueError as e:
                 raise ResponsesError(str(e), "stop") from None
             self._open_live(responses_api.new_id("resp"), req)
-            self._take_turn(bool(req.get("stream")))
+            self._take_turn(bool(req.get("stream")), messages=messages)
             self.svc.load()
             try:
                 ids, thinking, max_new = self.svc.prepare(messages, tools, kw, req.get("max_output_tokens") or 0, force=force,
@@ -1299,7 +1316,7 @@ def make_handler(target: Service | Router):
                 sampling["stop"] = stop
             sampling[BIAS_KEY] = checked_bias(req, self.svc.engine)
             self._open_live("cmpl-" + uuid.uuid4().hex[:24], req)
-            self._take_turn(bool(req.get("stream")))
+            self._take_turn(bool(req.get("stream")), prompt=prompt)
             self.svc.load()
             ctx = self.svc.engine.max_context
             if ctx <= 0:
@@ -1393,7 +1410,7 @@ def make_handler(target: Service | Router):
             if trim_stop is not None and not isinstance(trim_stop, bool):
                 raise ValueError("trim_stop: true or false")
             self._open_live("kcpp-" + uuid.uuid4().hex[:24], req)
-            self._take_turn(kobold_stream)
+            self._take_turn(kobold_stream, prompt=prompt)
             self.svc.load()
             ctx = self.svc.engine.max_context
             if ctx <= 0:
@@ -1494,7 +1511,7 @@ def make_handler(target: Service | Router):
             req[LOGPROBS_KEY] = checked_logprobs(req)         # Basalt's logprobs, as Chat Completions takes them
             stop_strings(req)                                 # likewise a bad stop
             self._open_live("msg_" + uuid.uuid4().hex[:24], req)
-            self._take_turn(bool(req.get("stream")))
+            self._take_turn(bool(req.get("stream")), messages=messages)
             self.svc.load()
             ids, thinking, max_new = self.svc.prepare(messages, tools, kw, max_new, force=force,
                                                  image_access=self._image_access())
