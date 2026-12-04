@@ -12,7 +12,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
 from model_file import ModelFile  # noqa: E402
-from serve.models import CHAT_PROTOCOL_KEY, dialect_for  # noqa: E402
+from serve.models import chat_protocol, dialect_for  # noqa: E402
 from serve.engine.flags import flag_value  # noqa: E402
 
 VISION_EXE = "basalt-vision"
@@ -108,7 +108,7 @@ def model_config(spec: ModelSpec, engine_bin: str) -> dict:
     cfg = {"engine_bin": os.path.abspath(engine_bin), "args": args, "model_name": spec.alias or meta.get("name") or "basalt",
            "sampling": sampling_defaults(meta),
            "arch": (meta.get("gguf_kv") or {}).get("general.architecture"),
-           "chat_protocol": (meta.get("gguf_kv") or {}).get(CHAT_PROTOCOL_KEY), "log": str(cdir / "engine.log"),
+           "chat_protocol": chat_protocol(meta.get("gguf_kv") or {}), "log": str(cdir / "engine.log"),
            "tokenizer": tokenizer_files(mf)}
     if vision and dialect_for(cfg["arch"]).in_engine_vision:
         if vision != "dynamic":

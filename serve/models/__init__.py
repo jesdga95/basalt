@@ -6,6 +6,13 @@ from __future__ import annotations
 
 
 CHAT_PROTOCOL_KEY = "tokenizer.chat_protocol"      # the pack's gguf_kv key naming the protocol its chat is written in
+PROTOCOL_PRETOKENIZERS = {"qwen4": "qwen4"}         # a pre-tokenizer only one chat protocol's models use -> that protocol
+
+
+def chat_protocol(kv: dict) -> str | None:
+    """The protocol a pack's chat is written in, from its gguf_kv: CHAT_PROTOCOL_KEY, else the one its pre-tokenizer
+    implies (a pack converted without the key: Qwen4's tokenizer is only Qwen4's)."""
+    return kv.get(CHAT_PROTOCOL_KEY) or PROTOCOL_PRETOKENIZERS.get(kv.get("tokenizer.ggml.pre"))
 
 
 class Dialect:

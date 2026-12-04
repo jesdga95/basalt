@@ -1,8 +1,9 @@
 """The Qwen4 dialect: prompts from the model's own chat encoder (serve/models/qwen4_encoding.py), which has no Jinja template,
 and a reply of compact thinking (`<think>` reasoning `</think>` answer, nothing between), then `<tool_call>` calls.
 
-The pack says it is Qwen4's by `CHAT_PROTOCOL_KEY` (serve/models) holding `QWEN4_PROTOCOL` in its metadata; a pack that carries the model's compatibility Jinja
-template is told by what that template writes (`is_qwen4_template`).
+The pack says it is Qwen4's by `CHAT_PROTOCOL_KEY` (serve/models) holding `QWEN4_PROTOCOL` in its metadata, or by Qwen4's
+pre-tokenizer (`chat_protocol`); a pack that carries the model's compatibility Jinja template is told by what that template
+writes (`is_qwen4_template`).
 """
 from __future__ import annotations
 
