@@ -1,7 +1,6 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "common.hpp"
-#include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
 
 namespace basalt::core {
 
@@ -11,13 +10,13 @@ namespace {
 // a Q5_K or Q8_0 draft head keeps context rows after its base rows; a Q6_K or Q8_0 head reads the main head's rows
 // through its map instead of a copy; the leading rows of these three are screened through a 2-bit copy
 bool draft_ctx_rows(int head_type) { return head_type == 13 || head_type == GGML_Q8_0; }
-// (a Q8_0 head only at the width its bit planes and 2-bit copy are built for; at others its rows are copied)
-bool q80_planed(int64_t n_in) { return basalt::kernels::q80p_supported((int) n_in, 1); }
+// (a Q8_0 head only at a width the map and 2-bit copy kernels read; at others its rows are copied)
+bool q80_mapped(int64_t n_in) { return basalt::kernels::q80_proxy_supported((int) n_in); }
 bool draft_rows_mapped(int head_type, int64_t n_in) {
-    return head_type == 14 || (head_type == GGML_Q8_0 && q80_planed(n_in));
+    return head_type == 14 || (head_type == GGML_Q8_0 && q80_mapped(n_in));
 }
 bool draft_proxy(int head_type, int64_t n_in) {
-    return head_type == 13 || head_type == 14 || (head_type == GGML_Q8_0 && q80_planed(n_in));
+    return head_type == 13 || head_type == 14 || (head_type == GGML_Q8_0 && q80_mapped(n_in));
 }
 }  // namespace
 

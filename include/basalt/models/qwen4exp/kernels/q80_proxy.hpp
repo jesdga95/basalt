@@ -14,6 +14,9 @@ namespace basalt::kernels {
 
 /// The 2-bit copy (q5k_proxy_bytes(n_cap) bytes) packed from the head's rows (row r at r * 2720 bytes): copy rows
 /// [row0, row0 + n).  With `rows`, copy row r is packed from head row rows[r]; a negative entry leaves the row as it is.
+/// Whether the kernels below read a Q8_0 head of width n_in.
+bool q80_proxy_supported(int n_in);
+
 void q80_proxy_pack(const void* q80_rows, int64_t row0, int64_t n, void* proxy, int64_t n_cap, void* stream,
                     const int32_t* rows = nullptr, int n_in = 2560);
 

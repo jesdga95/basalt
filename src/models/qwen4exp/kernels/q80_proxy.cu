@@ -296,6 +296,8 @@ void check(const char* what) {
 
 }  // namespace
 
+bool q80_proxy_supported(int n_in) { return n_in == 2560 || n_in == 2048; }
+
 void q80_proxy_pack(const void* q80_rows, int64_t row0, int64_t n, void* proxy, int64_t n_cap, void* stream,
                     const int32_t* rows, int n_in) {
     if (n <= 0) return;
