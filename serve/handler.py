@@ -14,7 +14,7 @@ import uuid
 from contextlib import closing
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from serve.api import responses as responses_api
 from serve.api.logs import stream_logs
@@ -29,7 +29,7 @@ from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY, checked as checked_bia
 from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, checked as checked_logprobs
 from serve.config import PENALTY_WINDOW_MAX, _num, checked_sampling
 from serve.frontend import anthropic_to_messages, forced_call, openai_to_messages
-from serve.api.openai import checked_return_progress, openai_chunks, openai_collect
+from serve.api.openai import checked_n, checked_return_progress, checked_stream_options, finish_reason, openai_chunks, openai_collect
 from serve.api.responses import ResponsesError
 from serve.prompt import CTX_SLACK, PromptText, primed
 from serve.security import host_allowed, host_names_for, key_matches, origin_allowed, peer_of, remote_reason
@@ -51,6 +51,8 @@ POST_ONLY_PATHS = frozenset({
     "/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/messages/count_tokens", "/v1/responses",
     "/tokenize", "/detokenize", "/api/v1/generate", "/api/extra/generate/stream", "/api/extra/tokencount",
 })
+# OpenAI routes this server does not implement: refused as such (501) rather than as an unknown URL
+NOT_IMPLEMENTED_PATHS = frozenset({"/v1/embeddings", "/v1/moderations"})
 # Routes that mutate server/model state: require JSON + same-origin (or trusted origin) before reading any body
 OWN_PAGE_ROUTES = {
     "/api/monitor/clear": "the request monitor can be cleared",
@@ -547,6 +549,9 @@ def make_handler(target: Service | Router):
                     models = router.models()
                     # "data" is the OpenAI list shape; "models" is what newer Codex builds decode
                     self._json(200, {"object": "list", "data": models, "models": models})
+            elif path.startswith("/v1/models/") or path.startswith("/models/"):
+                if self._authorized():
+                    self._one_model(path.split("/models/", 1)[1])
             elif path == "/props":
                 if self._authorized():
                     self._props()
@@ -763,8 +768,18 @@ def make_handler(target: Service | Router):
                         self._detokenize(req)
                     elif path == "/apply-template":
                         self._apply_template(req)
+                    elif path in NOT_IMPLEMENTED_PATHS:
+                        self._json(501, {"error": {"type": "unsupported", "param": None,
+                                                   "code": "unsupported_endpoint",
+                                                   "message": f"{path} is not implemented: this server serves "
+                                                              "/v1/chat/completions, /v1/completions, /v1/responses "
+                                                              "and /v1/messages"}})
                     else:
-                        self._json(404, {"error": {"message": "not found"}})
+                        if path.startswith("/v1/"):         # OpenAI's own shape, which clients parse
+                            self._json(404, {"error": {"type": "invalid_request_error", "param": None,
+                                                       "code": "unknown_url", "message": f"Invalid URL (POST {path})"}})
+                        else:
+                            self._json(404, {"error": {"message": "not found"}})
             except EngineError as e:                         # the engine failed: not the request's fault
                 if path == "/v1/responses":
                     self._json(500, responses_error_body(str(e), "server_error", code="server_error"))
@@ -932,12 +947,24 @@ def make_handler(target: Service | Router):
             else:
                 self._json(404, responses_error_body(text, "invalid_request_error", "model", "model_not_found"))
 
+        def _one_model(self, name: str) -> None:
+            """OpenAI's model retrieve (GET /v1/models/{id}): the row the list has for this id, else OpenAI's 404."""
+            name = unquote(name).strip("/")
+            row = next((m for m in router.models() if m.get("id") == name), None)
+            if row is None:
+                return self._json(404, {"error": {"type": "invalid_request_error", "param": None,
+                                                  "message": f"The model '{name}' does not exist",
+                                                  "code": "model_not_found"}})
+            self._json(200, row)
+
         def _openai(self, req):
             messages, tools, kw = openai_to_messages(req)
             tools, force = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)   # a bad choice is a 400 before streaming
             check_format(req.get("response_format"))
             self.svc.require_grammar(req.get("response_format"))
             checked_sampling(req)                             # a sampling value out of range is a 400 likewise
+            checked_n(req)                                   # and an n other than 1: one choice per request
+            include_usage = checked_stream_options(req)       # and a stream_options that is not an object
             self.svc.require_more_samplers(req)              # likewise a sampler the server was not started for
             checked_return_progress(req)                      # and a return_progress that is not a boolean
             max_new = _checked_max_tokens(req, "max_completion_tokens", "max_tokens")   # 0/-1: the rest of the context
@@ -956,7 +983,7 @@ def make_handler(target: Service | Router):
             cancel = self._client_cancel()
             chunks = primed(self.svc.monitor.capture(
                 openai_chunks(self.svc, req, ids, thinking, tools, max_new, cancel, force=force,
-                              session=self._session_id(req), live=self.live), "openai"), ids)
+                              session=self._session_id(req), live=self.live, include_usage=include_usage), "openai"), ids)
             if not req.get("stream"):
                 return self._json(200, openai_collect(chunks))
             self._sse()
@@ -1294,7 +1321,7 @@ def make_handler(target: Service | Router):
                 body_text = prompt + full + suffix if echo and suffix else (prompt + full if echo else full)
                 out = {"id": self.live.id, "object": "text_completion", "created": int(time.time()),
                        "model": self.svc.model,
-                       "choices": [{"index": 0, "text": body_text, "finish_reason": d["finish"],
+                       "choices": [{"index": 0, "text": body_text, "finish_reason": finish_reason(d["finish"]),
                                     "stop_reason": stop_hit}],
                        "usage": {"prompt_tokens": d["prompt_tokens"], "completion_tokens": d["completion_tokens"],
                                  "total_tokens": d["prompt_tokens"] + d["completion_tokens"]}}
@@ -1309,7 +1336,7 @@ def make_handler(target: Service | Router):
                         head = ""
                     elif done is not None:
                         d, full = done
-                        last = chunk(head + tail, finish=d["finish"])
+                        last = chunk(head + tail, finish=finish_reason(d["finish"]))
                         last["choices"][0]["stop_reason"] = d.get("stop_sequence")
                         last["usage"] = {"prompt_tokens": d["prompt_tokens"], "completion_tokens": d["completion_tokens"],
                                          "total_tokens": d["prompt_tokens"] + d["completion_tokens"]}
