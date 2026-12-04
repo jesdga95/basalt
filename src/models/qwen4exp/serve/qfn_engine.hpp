@@ -461,6 +461,7 @@ private:
     bool turns{};   ///< the slots exist but their K/V has no batch kernels: each slot's window is a solo window, in turn
     bool solo() const { return bslot_ss.empty(); }
     bool draft_cells() const { return mtp_on && (batch_spec || solo()); }
+    int df_read_sess = 0;   ///< the block drafter's session a prompt read commits to (its slot)
     basalt::model::Result solo_window(int b, const basalt::model::DecodeRequest& r);
     /// A lone running slot's window on the solo path: binds the slot's view, its draft K/V; false: take a batch window
     const std::function<void()>* solo_hook_ = nullptr;   ///< run once the lone slot's draft kernels are launched
@@ -473,6 +474,7 @@ private:
     bool solo_off_ = false;
     basalt::model::Result solo_kept(int keep);
     basalt::model::Result solo_draft(int32_t anchor, int64_t pos, int n);
+    basalt::model::Result solo_draft_block(int32_t anchor, int64_t pos);
     basalt::model::Result solo_draft_end(int32_t* ids, float* conf, int max_n, int& n);
     basalt::model::Result solo_bias(const float* bias);
     basalt::model::Result slot_bias(int b, const float* bias);

@@ -53,7 +53,11 @@ public:
     const char* quality_flags() const override { return "--spec 5 --adapt-swaps 0 --peer-adapt-swaps 0 --resident-experts"; }
     int quality_window() const override { return 0; }
 
-    const char* model_name(const core::Json&) const override { return "Qwen3.8-Flash-Next"; }
+    // Qwen4-35B-A3B is the 2048-wide shape with routed experts
+    const char* model_name(const core::Json& kv) const override {
+        const core::Json* w = kv.get("qwen4exp.embedding_length");
+        return w != nullptr && w->i64() == 2048 && kv.get("qwen4exp.expert_count") != nullptr ? "Qwen4-35B-A3B" : "Qwen3.8-Flash-Next";
+    }
 
     std::vector<model::SideTableSpec> side_tables(const model::ModelDesc&) const override {
         return {{model::SideTableSpec::Kind::Ple, "per_layer_token_embd.weight", 0, 0}};
@@ -83,7 +87,7 @@ public:
         if (o.model.empty() || !file.open(o.model, err)) return 0;
         core::ModelSources srcs;
         core::model_sources(file, srcs);
-        return !srcs.mtp_dense.empty() && !srcs.mtp_dense_index.empty() && !srcs.mtp_experts.empty() ? 8 : 0;
+        return !srcs.dflash2.empty() || (!srcs.mtp_dense.empty() && !srcs.mtp_dense_index.empty() && !srcs.mtp_experts.empty()) ? 8 : 0;
     }
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         return qwen4exp::finish_flags(static_cast<Options&>(o));

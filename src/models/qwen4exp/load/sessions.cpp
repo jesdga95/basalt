@@ -414,6 +414,14 @@ int sessions(Context& context) {
             }
         }
     }
+    // the block drafter (the pack's dflash2 section) in place of the MTP: one ring set per slot
+    basalt::core::Dflash2Drafter dflash2;
+    if (!o.dflash2.empty() && o.spec >= 2 &&
+        !dflash2.load(srcs.dflash2, model_file.meta(), g, std::max(o.batch, 1), err)) {
+        basalt::log::error("basalt generate", "%s%s", err.c_str(), vram_free_note().c_str());
+        return 1;
+    }
+    const bool df_on = dflash2.on();
     kv_elastic_guard.reset();   // every later state: whole
     const bool mtp_on = !o.mtp.empty();
     const basalt::core::QsaState* const mtp_kv = mtp_on ? &mtp.kv_state() : nullptr;   // the draft layer's K/V, if any
@@ -493,6 +501,8 @@ int sessions(Context& context) {
     context.grammar_vocab = &grammar_vocab;
     context.native_head = &native_head;
     context.mtp_head = &mtp_head;
+    context.dflash2 = &dflash2;
+    context.df_on = &df_on;
     context.d_logits = &d_logits;
     return sources(context);
 }
