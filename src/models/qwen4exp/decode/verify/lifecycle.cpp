@@ -133,6 +133,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     home_ss_ = &ss;
     hits_ = hits;
     head_ = head;
+    if (!g.dense() && ss.k > 0 && (int64_t) max_t * ss.k > basalt::kernels::kResidentPlanEntries)
+        max_t = std::max(2, basalt::kernels::kResidentPlanEntries / (int) ss.k);   // a window's entries fit the device plan
     max_t_ = max_t;
     sampling_.greedy = true;      // a fresh verifier samples greedily until set_sampling says otherwise
     sampling_.temperature = 0.0f;

@@ -31,7 +31,9 @@ void QfnSession::reset() {
 // a start without slots (a KV format whose windows cannot batch) runs the verifier's solo windows: no batch rows
 // A window of more rows than the device-planned expert tail holds plans its experts on the host, which costs a round more
 // than its drafts return: drafts fill a round up to the device-planned rows, past them a slot takes one row.
+// With every expert resident (the zero-doorbell graph) no row is host-planned: drafts fill the whole window.
 int QfnSession::round_rows(int slots) const {
+    if (e_.ver.zero_doorbell()) return batch_rows();
     const int dm = e_.ver.dm_rows() > 0 ? e_.ver.dm_rows() : basalt::kernels::kVerifyDmMaxT;
     return std::min(batch_rows(), std::max(slots, dm));
 }
