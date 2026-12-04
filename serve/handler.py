@@ -51,8 +51,22 @@ POST_ONLY_PATHS = frozenset({
     "/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/messages/count_tokens", "/v1/responses",
     "/tokenize", "/detokenize", "/api/v1/generate", "/api/extra/generate/stream", "/api/extra/tokencount",
 })
-# OpenAI routes this server does not implement: refused as such (501) rather than as an unknown URL
-NOT_IMPLEMENTED_PATHS = frozenset({"/v1/embeddings", "/v1/moderations"})
+# OpenAI families this server has no route of at all: any path in one - the family or anything under it - is refused
+# as not implemented (501), the same way, rather than as an unknown URL. A family it partly serves is not here
+# (/v1/chat/completions, /v1/completions, /v1/responses, /v1/messages, /v1/models); their unserved subpaths, like
+# stored chat completions, stay unknown URLs.
+NOT_IMPLEMENTED_FAMILIES = (
+    "/v1/assistants", "/v1/audio", "/v1/batches", "/v1/chatkit", "/v1/containers", "/v1/conversations",
+    "/v1/embeddings", "/v1/evals", "/v1/files", "/v1/fine-tunes", "/v1/fine_tuning", "/v1/images",
+    "/v1/moderations", "/v1/organization", "/v1/realtime", "/v1/skills", "/v1/threads", "/v1/uploads",
+    "/v1/vector_stores", "/v1/videos", "/v1/webhooks",
+)
+
+
+def unimplemented_family(path: str) -> str | None:
+    """The OpenAI family `path` belongs to that this server does not implement, or None.  Segment-wise: `/v1/files`
+    answers for `/v1/files/file-1/content` and not for `/v1/filestore`."""
+    return next((f for f in NOT_IMPLEMENTED_FAMILIES if path == f or path.startswith(f + "/")), None)
 # Routes that mutate server/model state: require JSON + same-origin (or trusted origin) before reading any body
 OWN_PAGE_ROUTES = {
     "/api/monitor/clear": "the request monitor can be cleared",
@@ -569,7 +583,11 @@ def make_handler(target: Service | Router):
                 self._json(405, {"error": {"type": "invalid_request_error",
                                            "message": f"{path} answers a POST, not a GET"}}, headers={"Allow": "POST"})
             else:
-                self._json(404, {"error": {"message": "not found"}})
+                family = unimplemented_family(path)           # a GET on an unserved family, like the POSTs beside it
+                if family is None:
+                    self._json(404, {"error": {"message": "not found"}})
+                elif self._authorized():
+                    self._unsupported(family)
 
         @starting_guard
         def do_POST(self):
@@ -768,14 +786,11 @@ def make_handler(target: Service | Router):
                         self._detokenize(req)
                     elif path == "/apply-template":
                         self._apply_template(req)
-                    elif path in NOT_IMPLEMENTED_PATHS:
-                        self._json(501, {"error": {"type": "unsupported", "param": None,
-                                                   "code": "unsupported_endpoint",
-                                                   "message": f"{path} is not implemented: this server serves "
-                                                              "/v1/chat/completions, /v1/completions, /v1/responses "
-                                                              "and /v1/messages"}})
                     else:
-                        if path.startswith("/v1/"):         # OpenAI's own shape, which clients parse
+                        family = unimplemented_family(path)   # a family with no route here is not an unknown URL
+                        if family is not None:
+                            self._unsupported(family)
+                        elif path.startswith("/v1/"):         # OpenAI's own shape, which clients parse
                             self._json(404, {"error": {"type": "invalid_request_error", "param": None,
                                                        "code": "unknown_url", "message": f"Invalid URL (POST {path})"}})
                         else:
@@ -956,6 +971,13 @@ def make_handler(target: Service | Router):
                                                   "message": f"The model '{name}' does not exist",
                                                   "code": "model_not_found"}})
             self._json(200, row)
+
+        def _unsupported(self, family: str) -> None:
+            """The 501 for an OpenAI family this server does not implement, naming what it does serve."""
+            self._json(501, {"error": {"type": "unsupported", "param": None, "code": "unsupported_endpoint",
+                                       "message": f"{family} is not implemented: this server serves "
+                                                  "/v1/chat/completions, /v1/completions, /v1/responses "
+                                                  "and /v1/messages"}})
 
         def _openai(self, req):
             messages, tools, kw = openai_to_messages(req)
