@@ -103,6 +103,18 @@ public:
     virtual void end_window() {}
     /// A verify window: attention of the `n_tokens` staged rows; `x`, `out`: [n_tokens][n_embd].
     virtual bool attention_window(int layer, int n_tokens, const float* x, float* out, void* stream, std::string& err) = 0;
+    /// A batch window's attention on this card's shared scratch: the projections over all `rows` rows of `x` (`out`:
+    /// [rows][n_embd]) and, for each of the `n_segs` sessions' ops in `segs`, its window ring, compressor, indexer and
+    /// sparse attention over its rows [row0[i], row0[i] + n[i]) (each staged by its stage_token). `pos`: the rows'
+    /// positions (window_positions). Each row's result is what its session's attention_window gives it.
+    virtual bool attention_rows(int layer, int n_segs, LayerOps* const* segs, const int* row0, const int* n, int rows,
+                                const int32_t* pos, const float* x, float* out, void* stream, std::string& err) = 0;
+    /// Uploads a batch window's row positions (host, `rows` of them) on `stream`; the device array attention_rows reads.
+    virtual const int32_t* window_positions(const int32_t* pos, int rows, void* stream) = 0;
+    /// The session's own bytes (make_kernel_ops' `extra_fixed`) of the region on this card that lives with the conversation:
+    /// one region with the rings, the compressor state and the positions, mapped from the card's KV pool with its first
+    /// position and given back with its last (an idle session holds none).
+    virtual void* fixed_extra() const = 0;
     /// Enqueues what the routed experts read of `n_tokens` normed rows x [n_tokens][n_embd]: their copy in pinned host
     /// memory and the cards' input. stage_ids of the same rows runs after it on the stream or behind it through an event.
     virtual void stage_rows(int n_tokens, const float* x, void* stream) = 0;
@@ -121,6 +133,6 @@ public:
 /// Ops built from the kernel groups' entry points (ops_kernels.cpp). With gpu-mode split, `card` says which card's layers
 /// the ops run: it owns their rings, caches and workspaces on its device and opens that card's expert tier. Default 0:
 /// every layer, the way a single card runs them.
-std::unique_ptr<LayerOps> make_kernel_ops(const DsModel& model, std::string& err, int card = 0);
+std::unique_ptr<LayerOps> make_kernel_ops(const DsModel& model, std::string& err, int card = 0, uint64_t extra_fixed = 0);
 
 }  // namespace basalt::models::deepseek41

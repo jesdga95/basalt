@@ -152,15 +152,21 @@ Unless `relaxed-drafting` is on, output is exactly plain decoding's.
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
 | `max-running` | entry | 1..64 | the model's most | For a model whose slots come from its KV pool (Qwen3.6-35B-A3B, Qwen3.8-27B, Gemma 4, Inkling 2 Mini, DeepSeek-V4.1-Flash): the most requests that run at once, vLLM's `max_num_seqs` (running.md). Slots are made beside one conversation of the whole `max-context`, on one card or several. A model with fixed slots refuses it. |
-| `parallel` | entry | 1..64 | 1 | For a model that runs a fixed number of slots (Flash-Next, Hy4-flash, GLM, ERNIE): serve N requests at once, each slot up to the whole `max-context`. Sets the engine's `batch`; a model that batches fewer slots stops the start, naming its limit (Hy4-flash and Flash-Next 8). Flash-Next needs `kv` `int8` for N above 1. With `kv-resident`, each slot keeps only those cells in VRAM. A model whose slots come from its KV pool refuses it. |
+| `parallel` | entry | 1..64 | 1 | For a model that runs a fixed number of slots (Flash-Next, Hy4-flash; GLM and ERNIE run one slot and take no slot flag): serve N requests at once, each slot up to the whole `max-context`. Sets the engine's `batch`; a model that batches fewer slots stops the start, naming its limit (Hy4-flash and Flash-Next 8). Flash-Next needs `kv` `int8` for N above 1. With `kv-resident`, each slot keeps only those cells in VRAM. A model whose slots come from its KV pool refuses it. |
 | `kv-pool` | entry | switch | on | A model with a KV pool backs every slot's cells from one pool as its conversation grows; off (`--no-kv-pool`): each of `max-running` slots holds its own KV for the whole `max-context`, fixed at start (the engine's `--kv-pool off`). Off takes `max-running` 2 or more (one slot's pool already grows with its conversation); DeepSeek refuses it. |
+
+## Stalled requests
+
+| Setting | Where | Type, values | Default | What it does |
+| --- | --- | --- | --- | --- |
+| `stall-seconds` | engine | seconds | 60 (`0` = never) | End the engine when a served request's heartbeat (a token, a prompt chunk, a verify window) stops for this long, so the server starts it again instead of a stuck kernel holding the GPU. Raise it on a pack whose prompt layers read experts from the SSD: such a layer can take longer than a decode step, and at the default it is ended mid-read (#1076). |
 
 ## Conversation cache
 
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
 | `prompt-cache` | engine | integer | 6 | Conversation checkpoints a conversation keeps, about 118 MB of RAM each on Flash-Next. `0` reads every prompt from the start. |
-| `checkpoint-pool-mib` | engine | MiB | 4096 | Page-locked RAM the checkpoints of every slot share, held from start (never more than the slots can hold). Past it the least recently used checkpoint leaves. A pool below two checkpoints stops the start. |
+| `checkpoint-pool-mib` | engine | MiB | 4096 | Page-locked RAM the checkpoints of every slot share, held from start (never more than the slots can hold). The pool is capped by the host RAM available at start. Past it the least recently used checkpoint leaves. An asked pool below two checkpoints stops the start; one that the RAM cap leaves below two is turned off with a warning, and the start goes on without a pool. |
 | `prompt-cache-every` | engine | tokens | 16384 (`0` = off) | Flash-Next only. Also checkpoint every N freshly read tokens (RAM only). |
 | `prompt-cache-root` | engine | tokens | 2048 (`0` = never) | Checkpoint the end of the system prompt when it is at least this long. |
 | `turn-token` | engine | token id | 248045 | The token that opens a chat turn; checkpoints go at the last one. |

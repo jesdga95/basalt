@@ -741,7 +741,7 @@ static void bench() {
     }
 }
 
-int main() {
+int run_grammar_test() {
     set_test_tool_form();
     test_parse();
     test_left_recursion_and_utf8();

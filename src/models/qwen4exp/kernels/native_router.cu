@@ -41,41 +41,43 @@ __device__ __forceinline__ float warp_max(float value) {
     for (int mask = 16; mask; mask >>= 1) value = fmaxf(value, __shfl_xor_sync(0xffffffffu, value, mask, 32));
     return value;
 }
+// REG = experts / 32 (16: 512 experts, 8: 256), KT = experts picked
+template <int REG, int KT, bool NORM>
 __launch_bounds__(256, 1)
 __global__ void route(const float* __restrict__ logits, int32_t* __restrict__ ids,
                       float* __restrict__ weights) {
     pdl_wait();
     // Preserve the pinned 32x8 block geometry; only row zero is active here.
     // blockIdx.x = the token (a multi-token launch; 0 for the single one)
-    logits += (size_t) blockIdx.x * 512; ids += (size_t) blockIdx.x * 10; weights += (size_t) blockIdx.x * 10;
+    logits += (size_t) blockIdx.x * (REG * 32); ids += (size_t) blockIdx.x * KT; weights += (size_t) blockIdx.x * KT;
     if (threadIdx.y != 0) return;
     const int lane = threadIdx.x;
-    float values[16];
+    float values[REG];
 #pragma unroll
-    for (int i = 0; i < 16; ++i) values[i] = logits[lane + i * 32];
+    for (int i = 0; i < REG; ++i) values[i] = logits[lane + i * 32];
     __syncwarp();
     float maximum = -INFINITY;
 #pragma unroll
-    for (int i = 0; i < 16; ++i) maximum = max(maximum, values[i]);
+    for (int i = 0; i < REG; ++i) maximum = max(maximum, values[i]);
     maximum = warp_max(maximum);
     float sum = 0.0f;
 #pragma unroll
-    for (int i = 0; i < 16; ++i) {
+    for (int i = 0; i < REG; ++i) {
         values[i] = expf(values[i] - maximum);
         sum += values[i];
     }
     const float reciprocal = 1.0f / warp_sum(sum);
 #pragma unroll
-    for (int i = 0; i < 16; ++i) {
+    for (int i = 0; i < REG; ++i) {
         values[i] *= reciprocal;
         if (__isnanf(values[i])) values[i] = -FLT_MAX;
     }
     float selected = 0.0f, selected_sum = 0.0f;
-    for (int rank = 0; rank < 10; ++rank) {
+    for (int rank = 0; rank < KT; ++rank) {
         float best = values[0];
         int expert = lane;
 #pragma unroll
-        for (int i = 1; i < 16; ++i) {
+        for (int i = 1; i < REG; ++i) {
             if (values[i] > best) { best = values[i]; expert = lane + i * 32; }
         }
 #pragma unroll
@@ -95,7 +97,7 @@ __global__ void route(const float* __restrict__ logits, int32_t* __restrict__ id
     }
     selected_sum = max(warp_sum(selected_sum), 6.103515625e-5f);
     const float inverse_selected_sum = 1.0f / selected_sum;
-    if (lane < 10) weights[lane] = selected * inverse_selected_sum;
+    if (lane < KT) weights[lane] = NORM ? selected * inverse_selected_sum : selected;   // !NORM: the softmax probabilities as they are
 }
 // The residency-biased router: the weights are `route`'s, the selection ranks the resident experts' probabilities times
 // `boost`. One warp a token.
@@ -196,21 +198,36 @@ bool overlap(const void* a, size_t an, const void* b, size_t bn) {
     const auto ap = reinterpret_cast<uintptr_t>(a), bp = reinterpret_cast<uintptr_t>(b);
     return ap < bp + bn && bp < ap + an;
 }
+// the kernel for (experts, picks, normalised); null when it is not built
+using RouteFn = void (*)(const float*, int32_t*, float*);
+RouteFn route_fn(int n_expert, int k, bool norm) {
+    if (n_expert == 512 && k == 10) return norm ? route<16, 10, true> : route<16, 10, false>;
+    if (n_expert == 256 && k == 8) return norm ? route<8, 8, true> : route<8, 8, false>;
+    if (n_expert == 512 && k == 8) return norm ? route<16, 8, true> : route<16, 8, false>;
+    if (n_expert == 256 && k == 10) return norm ? route<8, 10, true> : route<8, 10, false>;
+    return nullptr;
 }
-void native_router_top10(const float* logits, int32_t* ids, float* weights, void* stream) {
-    if (!stream || !valid(logits, 512 * 4) || !valid(ids, 10 * 4) || !valid(weights, 10 * 4)
-        || overlap(logits, 512 * 4, ids, 10 * 4) || overlap(logits, 512 * 4, weights, 10 * 4)
-        || overlap(ids, 10 * 4, weights, 10 * 4))
+}
+bool native_router_supported(int64_t n_expert, int64_t k) { return route_fn((int) n_expert, (int) k, true) != nullptr; }
+void native_router(const float* logits, int32_t* ids, float* weights, int n_expert, int k, void* stream) {
+    const size_t lb = (size_t) n_expert * 4, kb = (size_t) k * 4;
+    const RouteFn fn = route_fn(n_expert, k, true);
+    if (fn == nullptr) throw std::invalid_argument("native router: not built for these experts and picks");
+    if (!stream || !valid(logits, lb) || !valid(ids, kb) || !valid(weights, kb)
+        || overlap(logits, lb, ids, kb) || overlap(logits, lb, weights, kb)
+        || overlap(ids, kb, weights, kb))
         throw std::invalid_argument("native router requires a stream, aligned spans, and disjoint outputs");
-    route<<<1, dim3(32, 8), 0, static_cast<cudaStream_t>(stream)>>>(logits, ids, weights);
+    fn<<<1, dim3(32, 8), 0, static_cast<cudaStream_t>(stream)>>>(logits, ids, weights);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
-void native_router_top10_multi(const float* logits, int32_t* ids, float* weights, int n_tok, void* stream) {
-    if (!stream || n_tok < 1 || !valid(logits, (size_t) n_tok * 512 * 4) || !valid(ids, (size_t) n_tok * 10 * 4) ||
-        !valid(weights, (size_t) n_tok * 10 * 4))
-        throw std::invalid_argument("native router (multi) requires a stream and aligned [n,512]/[n,10] buffers");
-    launch_pdl(route, dim3((unsigned) n_tok), dim3(32, 8), 0, static_cast<cudaStream_t>(stream), logits, ids, weights);
+void native_router_multi(const float* logits, int32_t* ids, float* weights, int n_tok, int n_expert, int k, void* stream, bool norm) {
+    const RouteFn fn = route_fn(n_expert, k, norm);
+    if (fn == nullptr) throw std::invalid_argument("native router (multi): not built for these experts and picks");
+    if (!stream || n_tok < 1 || !valid(logits, (size_t) n_tok * n_expert * 4) || !valid(ids, (size_t) n_tok * k * 4) ||
+        !valid(weights, (size_t) n_tok * k * 4))
+        throw std::invalid_argument("native router (multi) requires a stream and aligned [n,experts]/[n,k] buffers");
+    launch_pdl(fn, dim3((unsigned) n_tok), dim3(32, 8), 0, static_cast<cudaStream_t>(stream), logits, ids, weights);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
