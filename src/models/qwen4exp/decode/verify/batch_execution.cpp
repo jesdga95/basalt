@@ -158,7 +158,7 @@ bool Verifier::run_slot_segs(const int* rows, const int* lens, int S, const int3
     gs_split_ = false;
     if (!stage_batch(rows, lens, S, tokens, pos, err)) return false;
     const int R = last_t_;   // the window's rows
-    const bool dm = dm_ != nullptr && batch_dm_ && R <= kVerifyDmMaxT;
+    const bool dm = dm_ != nullptr && batch_dm_ && R <= dm_rows_;
     if (dm && !dm_begin(err, nullptr)) return false;
     if (dm && !dm_stage_places(err)) {
         release_gpu_waits(5000);
