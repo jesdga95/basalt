@@ -184,7 +184,8 @@ public:
     static constexpr std::chrono::seconds kStall{60};
 
     /// **THE TUNING of a pool started with a low count** (PoolCount).  Only start/finish pairs count: they are the
-    /// decode windows' CPU shares, while prefill runs whole batches.  A pair is timed from its start to its finish's
+    /// decode windows' CPU shares (and a prompt's rows where they run as such windows), while a prompt's experts
+    /// batched per expert run whole batches.  A pair is timed from its start to its finish's
     /// return - what the host waits for, overlap included - and the time is divided by the experts' bytes it read, so
     /// the layers' different CPU shares weigh by their size.  Not per task: the task count follows the active count.
     /// Runs go in blocks of kTuneRuns: one warm-up block with every worker (first touches, cold caches), not counted,
@@ -194,8 +195,8 @@ public:
     static constexpr int kTuneBlocks = 8;
     /// The count `run` (0-based, pairs since the start) runs with: `low` or `high`, 0 once the measurement is over.
     static int tune_count(int run, int low, int high);
-    /// The count kept from each count's time per byte: the fewer workers unless all of them are faster by more than
-    /// kTuneMargin, the margin the probe's own worker pick uses, so a tie leaves the cores to the rest of the process.
+    /// The count kept from each count's time per byte: the fewer workers when within kTuneMargin of all of them, the
+    /// probe's own worker pick rule, so a tie leaves the cores to the rest of the process.
     static constexpr double kTuneMargin = 0.02;
     static int tune_pick(int low, int high, double low_time, double high_time);
 

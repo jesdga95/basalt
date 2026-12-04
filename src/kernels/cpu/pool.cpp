@@ -616,7 +616,7 @@ int ExpertPool::tune_count(int run, int low, int high) {
 }
 
 int ExpertPool::tune_pick(int low, int high, double low_time, double high_time) {
-    return high_time < low_time * (1.0 - kTuneMargin) ? high : low;
+    return low_time <= high_time * (1.0 + kTuneMargin) ? low : high;
 }
 
 void ExpertPool::tune_step(double ms, double bytes) {
