@@ -366,7 +366,7 @@ void Gemm::product(int type, const uint16_t* X, const uint16_t* W, float* Y, int
        what);
 }
 
-void Gemm::i8_multi(const uint16_t* X, int x_type, int64_t T, int64_t K, const I8Out* outs, int n, float beta) {
+void Gemm::i8_multi(const uint16_t* X, int x_type, int64_t T, int64_t K, const I8Out* outs, int n, prefill::i8::Epilogue epi) {
     if (T <= 0 || n <= 0) return;
     if (prefill::i8::plane_bytes(T, K) > i8_act_bytes_) {
         basalt::log::error("basalt", "prefill i8: %lld x %lld activations past the bound plane", (long long) T, (long long) K);
@@ -378,8 +378,7 @@ void Gemm::i8_multi(const uint16_t* X, int x_type, int64_t T, int64_t K, const I
     for (int i = 0; i < n; ++i)
         seg[i] = {outs[i].codes, outs[i].N, outs[i].Y, outs[i].ldy > 0 ? outs[i].ldy : outs[i].N, (const float*) outs[i].scales};
     // the dequantization scratch is free between products: a split-K product's int32 sums
-    prefill::i8::gemm_segmented(seg, n, K, i8_act_, T, beta != 0.0f ? prefill::i8::Epilogue::Add : prefill::i8::Epilogue::Store,
-                                stream_, scratch_, (size_t) scratch_elems_ * sizeof(uint16_t));
+    prefill::i8::gemm_segmented(seg, n, K, i8_act_, T, epi, stream_, scratch_, (size_t) scratch_elems_ * sizeof(uint16_t));
 }
 
 void Gemm::bind_i8(void* plane, size_t bytes) {
@@ -390,7 +389,7 @@ void Gemm::bind_i8(void* plane, size_t bytes) {
 void Gemm::i8(const uint16_t* X, int x_type, const void* codes, const void* scales, float* Y, int64_t T, int64_t N, int64_t K,
               int64_t ldy, float beta) {
     const I8Out o{codes, scales, N, Y, ldy};
-    i8_multi(X, x_type, T, K, &o, 1, beta);
+    i8_multi(X, x_type, T, K, &o, 1, beta != 0.0f ? prefill::i8::Epilogue::Add : prefill::i8::Epilogue::Store);
 }
 
 void Gemm::bf16_w(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy) {

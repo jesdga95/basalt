@@ -14,6 +14,8 @@
 #include <cstdint>
 #include <string>
 
+#include "basalt/prefill/i8_gemm.hpp"
+
 namespace basalt::prefill {
 
 class Gemm {
@@ -59,12 +61,13 @@ public:
     /// token, W int8 codes [N][K] with FP32 row scales (N, K multiples of 128). `beta` 0 or 1.
     void i8(const uint16_t* X, int x_type, const void* codes, const void* scales, float* Y, int64_t T, int64_t N, int64_t K,
             int64_t ldy = 0, float beta = 0.0f);
-    /// One output of i8_multi: int8 codes [N][K], their FP32 row scales, Y rows ldy apart (0: N).
+    /// One output of i8_multi: int8 codes [N][K], their FP32 row scales, Y rows ldy apart (0: N), FP32 or (StoreBF16)
+    /// BF16.
     struct I8Out {
         const void* codes;
         const void* scales;
         int64_t N;
-        float* Y;
+        void* Y;
         int64_t ldy;
     };
     /// The caller-owned buffer the int8 products round their activations into (prefill/i8_gemm.hpp's plane_bytes).
@@ -72,7 +75,8 @@ public:
     void* i8_plane() const { return i8_act_; }
     /// Several products of one X (up to five), X rounded once and one launch; X null: the bound plane already holds
     /// X's int8 image (T rows of K values, hc_read).
-    void i8_multi(const uint16_t* X, int x_type, int64_t T, int64_t K, const I8Out* outs, int n, float beta = 0.0f);
+    void i8_multi(const uint16_t* X, int x_type, int64_t T, int64_t K, const I8Out* outs, int n,
+                  prefill::i8::Epilogue epi = prefill::i8::Epilogue::Store);
 
     /// Caller-owned buffers only: the scratch and workspace moved (the prompt path laid its buffers out again).
     void rebind(uint16_t* scratch, int64_t scratch_elems, void* workspace, size_t ws_bytes);

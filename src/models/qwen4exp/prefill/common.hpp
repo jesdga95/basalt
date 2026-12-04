@@ -84,13 +84,13 @@ const core::WeightRef* need(const core::LayerView& v, const char* suffix, std::s
 struct I8Proj {
     const char* suffix;
     const core::WeightRef* w;
-    float* Y;
+    void* Y;   ///< FP32, or BF16 with Epilogue::StoreBF16
     int64_t ldy = 0;
 };
 /// The products of one FP16 X against weights of one input width, from their int8 copies (WeightRef::i8, the pack's
 /// dense_i8 section), X rounded once and one launch; false (nothing run, err set) when one of them has none.
 bool i8_proj(Gemm& gm, const core::LayerView& v, const uint16_t* X, int64_t T, std::initializer_list<I8Proj> outs,
-             std::string& err);
+             std::string& err, prefill::i8::Epilogue epi = prefill::i8::Epilogue::Store);
 /// A projection from its int8 copy; false (err set) when it has none.
 bool native_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,
                  std::string& err, int64_t ldy = 0);

@@ -22,12 +22,14 @@ void quantize(const void* x, In in, int64_t rows, int64_t cols, int64_t ld, void
 /// + r), so a matrix can be rounded a row slice at a time.
 void quantize_into(const void* x, In in, int64_t rows, int64_t cols, int64_t ld, int8_t* codes, float* scales, void* stream);
 
-enum class Epilogue { Store, Add };
-/// One weight of a segmented product, its FP32 output rows dst[t * ld_dst + r] (ld_dst even, >= rows).
+/// Store: FP32 outputs; Add: added to the FP32 outputs; StoreBF16: BF16 outputs, the FP32 value rounded to nearest even.
+enum class Epilogue { Store, Add, StoreBF16 };
+/// One weight of a segmented product, its output rows dst[t * ld_dst + r] (ld_dst even, >= rows), FP32 or (StoreBF16)
+/// BF16.
 struct Segment {
     const void* w;   ///< int8 codes [rows][cols] (16-byte aligned)
     int64_t rows;   ///< a multiple of 128
-    float* dst;
+    void* dst;
     int64_t ld_dst;
     /// The row scales when they are not right after the codes (a pack's section), or null.
     const float* scales = nullptr;

@@ -38,7 +38,7 @@ static_assert(sizeof(TmaDesc) == sizeof(CUtensorMap), "a descriptor argument is 
 
 struct Seg {
     const float* scale;   // [rows]
-    float* dst;
+    void* dst;            // FP32, or BF16 (StoreBF16)
     int64_t ld;
     int rows, tile0;
 };
@@ -52,6 +52,19 @@ struct Args {
 };
 // the stored value of a sum: (float) sum * s_token * s_row, then added to the output (Add)
 __device__ __forceinline__ float i8_value(int acc, float sa, float sw) { return __fmul_rn(__fmul_rn((float) acc, sa), sw); }
+// two neighbouring outputs (r even) of token tk as the epilogue stores them
+__device__ __forceinline__ void i8_store2(void* dst, int64_t ld, int tk, int r, float2 v, int epi) {
+    if (epi == (int) Epilogue::StoreBF16) {
+        *reinterpret_cast<__nv_bfloat162*>(static_cast<__nv_bfloat16*>(dst) + (int64_t) tk * ld + r) = __floats2bfloat162_rn(v.x, v.y);
+        return;
+    }
+    float2* o = reinterpret_cast<float2*>(static_cast<float*>(dst) + (int64_t) tk * ld + r);
+    if (epi == (int) Epilogue::Add) {
+        const float2 prev = *o;
+        v = make_float2(__fadd_rn(prev.x, v.x), __fadd_rn(prev.y, v.y));
+    }
+    *o = v;
+}
 
 // The schedule: a BT x BR output tile per CTA, WT x WR consumer warps, ST stages (NInfer's Fp8A8TmaMmaSchedule).
 template <int BT_, int BR_, int WT_, int WR_, int ST_>
@@ -169,7 +182,6 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
         if (lane == 0) mb_arrive(empty + st);
     }
     const Seg sg = p.seg[si];
-    const bool add = p.epi == (int) Epilogue::Add;
     const int g = lane >> 2, c2 = 2 * (lane & 3);
 #pragma unroll
     for (int mt = 0; mt < C::MT; ++mt)
@@ -187,18 +199,13 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
                 continue;
             }
             const float sa = p.a_scale[tk];
-            float* orow = sg.dst + (int64_t) tk * sg.ld;
 #pragma unroll
             for (int mr = 0; mr < C::MR; ++mr) {
                 const int r = row0 + wrw * C::WROW + mr * 8 + c2;
                 if (r >= sg.rows) continue;   // the segment's last tile past its rows
                 const float2 swv = *reinterpret_cast<const float2*>(sg.scale + r);
-                float2 v = make_float2(i8_value(acc[mt][mr][2 * h], sa, swv.x), i8_value(acc[mt][mr][2 * h + 1], sa, swv.y));
-                if (add) {
-                    const float2 o = *reinterpret_cast<const float2*>(orow + r);
-                    v = make_float2(__fadd_rn(o.x, v.x), __fadd_rn(o.y, v.y));
-                }
-                *reinterpret_cast<float2*>(orow + r) = v;
+                i8_store2(sg.dst, sg.ld, tk, r,
+                          make_float2(i8_value(acc[mt][mr][2 * h], sa, swv.x), i8_value(acc[mt][mr][2 * h + 1], sa, swv.y)), p.epi);
             }
         }
 }
@@ -207,7 +214,7 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
 // the same bits as one CTA over the whole K. Two rows a thread.
 __global__ void __launch_bounds__(256) finish_kernel(const int* __restrict__ part, int splits, int ntok, int rows,
                                                      const float* __restrict__ a_scale, const float* __restrict__ w_scale,
-                                                     float* __restrict__ dst, int64_t ld, int epi) {
+                                                     void* __restrict__ dst, int64_t ld, int epi) {
     const int64_t i = (int64_t) blockIdx.x * 256 + threadIdx.x, half = rows / 2;
     if (i >= (int64_t) ntok * half) return;
     const int tk = (int) (i / half), r = 2 * (int) (i - (int64_t) tk * half);
@@ -219,13 +226,7 @@ __global__ void __launch_bounds__(256) finish_kernel(const int* __restrict__ par
     }
     const float sa = a_scale[tk];
     const float2 swv = *reinterpret_cast<const float2*>(w_scale + r);
-    float2 v = make_float2(i8_value(s.x, sa, swv.x), i8_value(s.y, sa, swv.y));
-    float* o = dst + (int64_t) tk * ld + r;
-    if (epi == (int) Epilogue::Add) {
-        const float2 prev = *reinterpret_cast<const float2*>(o);
-        v = make_float2(__fadd_rn(prev.x, v.x), __fadd_rn(prev.y, v.y));
-    }
-    *reinterpret_cast<float2*>(o) = v;
+    i8_store2(dst, ld, tk, r, make_float2(i8_value(s.x, sa, swv.x), i8_value(s.y, sa, swv.y)), epi);
 }
 
 // The few-token form (decode and verify windows): one warp per weight row, the row read once for every token, the
@@ -266,8 +267,12 @@ __global__ void __launch_bounds__(GV_WARPS * 32) gemv_kernel(const __grid_consta
 #pragma unroll
         for (int t = 1; t < T; ++t) if (lane == t) s = sum[t];
         const float v = i8_value(s, p.a_scale[lane], sg.scale[row]);
-        float* o = sg.dst + (int64_t) lane * sg.ld + row;
-        *o = p.epi == (int) Epilogue::Add ? __fadd_rn(*o, v) : v;
+        if (p.epi == (int) Epilogue::StoreBF16) {
+            static_cast<__nv_bfloat16*>(sg.dst)[(int64_t) lane * sg.ld + row] = __float2bfloat16_rn(v);
+        } else {
+            float* o = static_cast<float*>(sg.dst) + (int64_t) lane * sg.ld + row;
+            *o = p.epi == (int) Epilogue::Add ? __fadd_rn(*o, v) : v;
+        }
     }
 }
 

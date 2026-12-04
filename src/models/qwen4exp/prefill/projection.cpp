@@ -32,7 +32,7 @@ const core::WeightRef* need(const core::LayerView& v, const char* suffix, std::s
     return r;
 }
 bool i8_proj(Gemm& gm, const core::LayerView& v, const uint16_t* X, int64_t T, std::initializer_list<I8Proj> outs,
-             std::string& err) {
+             std::string& err, prefill::i8::Epilogue epi) {
     Gemm::I8Out o[5];
     int n = 0;
     int64_t K = 0;
@@ -48,7 +48,7 @@ bool i8_proj(Gemm& gm, const core::LayerView& v, const uint16_t* X, int64_t T, s
         K = p.w->ne0;
         o[n++] = {p.w->i8, p.w->i8_scales, p.w->ne1, p.Y, p.ldy};
     }
-    gm.i8_multi(X, 1, T, K, o, n);
+    gm.i8_multi(X, 1, T, K, o, n, epi);
     return true;
 }
 bool native_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,
