@@ -204,8 +204,8 @@ bool Dflash2Drafter::load(const FileRange& section, const Json& meta, const Mode
             m.w = (const uint8_t*) bf(name, rows * K);
             return m;
         }
-        // the window gemm's chunks (K a multiple of 128, so of Q8_0's 32) and NVFP4's tiles (rows a multiple of 128)
-        if (K % 128 != 0 || (f == wg::Format::Nvfp4 && !kernels::nvfp4p::fits(rows, K))) {
+        // the format's window gemm chunk (a multiple of Q8_0's 32) and NVFP4's tiles (rows a multiple of 128)
+        if (rows <= 0 || K <= 0 || K % wg::k_chunk(f) != 0 || (f == wg::Format::Nvfp4 && !kernels::nvfp4p::fits(rows, K))) {
             err = "dflash2: " + name + " has a shape --dflash2-weights cannot round; use bf16";
             return m;
         }
