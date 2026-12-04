@@ -40,6 +40,7 @@ int layer_plan(Context& context) {
     // stages, the drafter and the head.
     const int64_t kWindowMib = 96;       // the verify windows, with margin
     const int64_t kDrafterMib = 1000;    // the MTP drafter and its copy of the head, on the first stage
+    const int64_t kDflashMib = 2048;     // DFlash 2's weights, its tap buffers and the head copy, on the first stage
     const int64_t kHeadMib = 600;        // the head, on the last stage
     auto stage_room = [&](int dev, bool later, int64_t extra_mib) -> int64_t {
         const basalt::core::OnDevice on(dev);
@@ -65,7 +66,9 @@ int layer_plan(Context& context) {
         in.k = K;
         in.max_context = o.max_context;
         in.room = [&, ns](size_t i) -> uint64_t {
-            return (uint64_t) stage_room(i == 0 ? -1 : o.gpus.cards[i].device, i > 0, i == 0 ? kDrafterMib : i + 1 == ns ? kHeadMib : 0);
+            const int64_t drafter_mib = !o.dflash2.empty() ? kDflashMib : kDrafterMib;
+            return (uint64_t) stage_room(i == 0 ? -1 : o.gpus.cards[i].device, i > 0,
+                                         i == 0 ? drafter_mib : i + 1 == ns ? kHeadMib : 0);
         };
         in.split_at = &split_at;
         in.split_devs = &split_devs;

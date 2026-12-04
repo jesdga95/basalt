@@ -436,6 +436,7 @@ private:
     int init_prompt_paths();
     bool split_region(PromptStage& st, int64_t cells, int64_t chunk, int64_t l0, int64_t l1, uint8_t*& w_at, uint8_t*& s_at, uint8_t*& b_at);
     basalt::core::Verifier& stage_ver(int st);
+    bool relay_dflash_taps(int rows, std::string& err);
     int pcie_num_of(double f);
     basalt::core::Verifier& stage_verb(int st);
     bool fixed_experts(basalt::core::VerifyHits& h, int dev);

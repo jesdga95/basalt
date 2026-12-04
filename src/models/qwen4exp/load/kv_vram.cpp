@@ -28,6 +28,7 @@ namespace {
 // The slack is what the real cut loses between here and there: the embedding's hot rows and the loader's contexts.
 constexpr int kWindowMib = 96;
 constexpr int kDrafterMib = 1000;
+constexpr int kDflashMib = 2048;   // DFlash 2's weights, its tap buffers and the head copy, on the first stage
 constexpr int kHeadMib = 600;
 constexpr int kPairMib0 = 280;
 constexpr int kPairMibLater = 160;
@@ -37,7 +38,7 @@ constexpr uint64_t kProbeSlack = 512ull << 20;
 
 bool hold_kv_in_vram(Options& o, const basalt::core::PackFiles& pack, bool dense) {
     if (!kv_vram_split_candidate(o.gpus.mode == basalt::program::GpuMode::Peer, (int) o.gpus.cards.size(), o.kv_resident,
-                                 o.max_context, dense, !o.expert_profile.empty(), o.serve, !o.dflash2.empty()) ||
+                                 o.max_context, dense, !o.expert_profile.empty(), o.serve) ||
         o.native_shards.empty() || o.peer_exclusive || o.gpu_only_full || o.gpu_stages || o.gpus.diag_same)
         return false;
 
@@ -86,7 +87,7 @@ bool hold_kv_in_vram(Options& o, const basalt::core::PackFiles& pack, bool dense
         size_t free_b = 0, total_b = 0;
         if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) return 0;
         const bool later = i > 0;
-        const int64_t extra = i == 0 ? kDrafterMib : i + 1 == n ? kHeadMib : 0;
+        const int64_t extra = i == 0 ? (!o.dflash2.empty() ? kDflashMib : kDrafterMib) : i + 1 == n ? kHeadMib : 0;
         const int64_t reserve =
             ((int64_t) reserve_mib + (later ? kWindowMib + (pipe ? kPairMibLater : 0) : 0) + extra) << 20;
         const int64_t room = (int64_t) free_b - reserve - (int64_t) kProbeSlack;

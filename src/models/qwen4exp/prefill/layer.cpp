@@ -123,11 +123,40 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
             gr_up_mix_q(m.lo, (int8_t*) m.gemm.i8_plane(), i8::plane_scales(m.gemm.i8_plane(), T, LR),
                         (const int8_t*) wu->i8, (const float*) wu->i8_scales, m.Rb, m.grs, (const float*) wn->data,
                         mixed32, mixed_bf, m.mixed_h, T, m.cs);
-        if (tap >= 0) {   // the chunk's last rows
+        if (tap >= 0) {   // the chunk's last rows. Another card's taps go through pinned host: these cards have no peer access.
             const int64_t nt = owner.dflash2_tap_rows(T);
-            cudaMemcpy2DAsync(owner.df_taps_ + (size_t) tap * N, (size_t) owner.df_ld_ * sizeof(float),
-                              m.mixed + (size_t) (T - nt) * N, (size_t) N * sizeof(float), (size_t) N * sizeof(float),
-                              (size_t) nt, cudaMemcpyDeviceToDevice, m.cs);
+            float* dst = owner.df_taps_ + (size_t) tap * N;
+            const size_t row = (size_t) N * sizeof(float);
+            const float* src = m.mixed + (size_t) (T - nt) * N;
+            int src_dev = 0, dst_dev = 0;
+            cudaGetDevice(&src_dev);
+            cudaPointerAttributes pa{};
+            if (cudaPointerGetAttributes(&pa, dst) == cudaSuccess && pa.type == cudaMemoryTypeDevice) dst_dev = pa.device;
+            else (void) cudaGetLastError();
+            cudaError_t ce;
+            if (dst_dev != src_dev) {
+                if (owner.df_relay_rows_ < nt) {
+                    if (owner.df_relay_ != nullptr) cudaFreeHost(owner.df_relay_);
+                    owner.df_relay_ = nullptr;
+                    owner.df_relay_rows_ = 0;
+                    if (cudaHostAlloc(&owner.df_relay_, (size_t) nt * row, cudaHostAllocDefault) != cudaSuccess) {
+                        err = "prefill: the block drafter's tap relay does not fit";
+                        return false;
+                    }
+                    owner.df_relay_rows_ = nt;
+                }
+                ce = cudaMemcpy2DAsync(owner.df_relay_, row, src, row, row, (size_t) nt, cudaMemcpyDeviceToHost, m.cs);
+                if (ce == cudaSuccess)
+                    ce = cudaMemcpy2DAsync(dst, (size_t) owner.df_ld_ * sizeof(float), owner.df_relay_, row, row,
+                                           (size_t) nt, cudaMemcpyHostToDevice, m.cs);
+            } else {
+                ce = cudaMemcpy2DAsync(dst, (size_t) owner.df_ld_ * sizeof(float), src, row, row, (size_t) nt,
+                                       cudaMemcpyDeviceToDevice, m.cs);
+            }
+            if (ce != cudaSuccess) {
+                err = std::string("prefill: the block drafter's tap: ") + cudaGetErrorString(ce);
+                return false;
+            }
         }
 
         if (half == 0 && !core::is_qsa_layer(g, l)) {

@@ -12,6 +12,14 @@ basalt::core::Verifier & QfnEngine::stage_ver(int st) {
     return st == 0 ? ver : split_same ? ver_same : stages[(size_t) st - 1]->ver;
 }
 
+bool QfnEngine::relay_dflash_taps(int rows, std::string& err) {
+    if (!df_on) return true;
+    if (!ver.relay_dflash2_taps(rows, err)) return false;
+    for (int st = 1; st < n_stages; ++st)
+        if (!stage_ver(st).relay_dflash2_taps(rows, err)) return false;
+    return true;
+}
+
 int QfnEngine::pcie_num_of(double f) { return std::max(0, std::min(256, (int) (f * 256.0 + 0.5))); }
 
 // --diag-fixed-experts: a window's residency on `dev` says no expert is in VRAM (the CPU pool computes every row)
@@ -165,13 +173,35 @@ int QfnEngine::init_verify() {
     ver.set_cpu_warm(drive.d.pool, drive.d.src);
     if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, basalt::models::qwen4exp::window_rows(o), err) ||
         (mtp_on && !mtp.bind(wt, multi_gpu ? &mtp_head : &native_head, ver.final_R_all(), err)) ||
-        (df_on && !dflash2.bind(&native_head, n_vocab, err))) {
+        (df_on && !dflash2.bind(multi_gpu ? &mtp_head : &native_head, n_vocab, err))) {
         basalt::log::error("basalt serve", "%s", err.c_str());
         return 1;
     }
-    if (df_on) {   // the windows and the prompt chunks write the block drafter's taps
-        ver.set_dflash2_taps(dflash2.taps(0), dflash2.tap_ld(), dflash2.config().targets);
-        sp.set_dflash2_taps(dflash2.taps(1), dflash2.tap_ld(), basalt::core::Dflash2Drafter::kTapRows, dflash2.config().targets);
+    if (df_on) {   // every stage writes the taps of the target layers it owns; another card relays them to CUDA0
+        const std::vector<int> layers = dflash2.config().targets;
+        const int64_t ld = dflash2.tap_ld();
+        auto arm = [&](basalt::core::Verifier& vk, basalt::prefill::Prefill& pf) {
+            vk.set_dflash2_taps(dflash2.taps(0), ld, layers);
+            pf.set_dflash2_taps(dflash2.taps(1), ld, basalt::core::Dflash2Drafter::kTapRows, layers);
+            return vk.stage_dflash2_taps(err);
+        };
+        if (!arm(ver, sp)) {
+            basalt::log::error("basalt serve", "%s", err.c_str());
+            return 1;
+        }
+        for (auto& st : stages) {
+            if (!arm(st->ver, st->sp)) {
+                basalt::log::error("basalt serve", "layer split, CUDA%d: %s", st->dev, err.c_str());
+                return 1;
+            }
+        }
+        if (split_same) {
+            ver_same.set_dflash2_taps(dflash2.taps(0), ld, layers);
+            if (!ver_same.stage_dflash2_taps(err)) {
+                basalt::log::error("basalt serve", "%s", err.c_str());
+                return 1;
+            }
+        }
     }
     if (pipe_on && !ver_b.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, basalt::models::qwen4exp::window_rows(o), err)) {
         basalt::log::error("basalt serve", "pipelined windows: %s", err.c_str());

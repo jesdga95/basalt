@@ -55,7 +55,7 @@ frames a second; `--video-max-tokens` sets another budget, up to 262,144. Qwen's
   run. The shipped profile (`data/profiles/qwen4exp-40x256.prof`) was learned on that card.
 - **Context:** `--max-context`, default 8,192, up to 1,048,576. `--kv int8` (recommended) or fp16.
 - **Several cards:** a `peer` serve with an expert profile and `kv-resident` below the context loads as a layer split
-  when that split holds the cache in VRAM ([GPUs](../configuration/gpus.md#modes)). `--drafter dflash2` stays a peer run.
+  when that split holds the cache in VRAM ([GPUs](../configuration/gpus.md#modes)). `--drafter dflash2` runs on that split.
 - **Slots:** up to 64 requests run at once with no setting, each slot's cells and recurrent state from the KV pool
   ([running](../running.md#concurrent-requests); `--max-running` caps them).
 
@@ -70,8 +70,8 @@ head and is slower, as does a pack whose head is int8 rows (`head_i8`, the publi
 
 RadixArk's DFlash 2 block drafter ([RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2),
 0.8 GB of BF16 as released, stored rounded in the pack) joins a pack as its `dflash2` section and is then the default drafter on one card (`--drafter mtp` takes
-the MTP instead; with several cards the MTP is the default and `--drafter dflash2` asks for the block drafter, which runs
-without a layer split):
+the MTP instead; with several cards the MTP is the default and `--drafter dflash2` asks for the block drafter, including
+on a layer split):
 
 ```sh
 python3 tools/convert/convert.py --drafter Qwen4-35B-A3B-Dflash2 --into Qwen4-35B-A3B.basalt --undo-dir UNDO
@@ -80,8 +80,12 @@ python3 tools/convert/convert.py --drafter Qwen4-35B-A3B-Dflash2 --into Qwen4-35
 It reads five target layers, each as the next layer's block input (the hyper-connection read's mixed rows), and drafts a
 causal block of 7 tokens in one pass, its selector picking the path through the target head's top 16 candidates. With
 the pack's draft vocabulary its head scores the list's base tokens and 1,024 context rows (the tokens the list lacks
-that the conversations used: each draft's anchor, a prompt's latest 768) instead of every row. It is
-much faster than the MTP on structured output (nearly every draft kept, over 7 tokens a window) and a little slower on prose. It runs on one card (no layer split).
+that the conversations used: each draft's anchor, a prompt's latest 768) exactly, in place of screening every row
+through a 2-bit copy of the head (which it then does not hold); a list it cannot read (a size that is not whole token
+ids, repeated ids, ids outside the vocabulary) fails the load; it is not treated as absent. It is much faster than the
+MTP on structured output (97% of its drafts kept, 7.4 tokens a window), level on conversation and a little slower on
+prose. On a layer split the drafter stays on the main card, which also keeps a copy of the output head, and the cards
+that own the five target layers relay those taps to it.
 
 ## Speed
 

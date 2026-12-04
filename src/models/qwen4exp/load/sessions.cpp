@@ -457,12 +457,15 @@ int sessions(Context& context) {
             }
         }
     }
-    // the block drafter (the pack's dflash2 section) in place of the MTP: one ring set per slot
+    // the block drafter (the pack's dflash2 section) in place of the MTP: one ring set per slot, on CUDA0.
+    // A layer split's taps are written on whichever card owns the layer and relayed here.
     basalt::core::Dflash2Drafter dflash2;
-    if (!o.dflash2.empty() && o.spec >= 2 &&
-        !dflash2.load(srcs.dflash2, srcs.mtp_draft_vocab, model_file.meta(), g, std::max(o.batch, 1), err)) {
-        basalt::log::error("basalt generate", "%s%s", err.c_str(), vram_free_note().c_str());
-        return 1;
+    if (!o.dflash2.empty() && o.spec >= 2) {
+        const basalt::core::OnDevice on(0);
+        if (!dflash2.load(srcs.dflash2, srcs.mtp_draft_vocab, model_file.meta(), g, std::max(o.batch, 1), err)) {
+            basalt::log::error("basalt generate", "%s%s", err.c_str(), vram_free_note().c_str());
+            return 1;
+        }
     }
     const bool df_on = dflash2.on();
     kv_elastic_guard.reset();   // every later state: whole
@@ -494,7 +497,8 @@ int sessions(Context& context) {
     }
     basalt::core::NativeHead native_head;
     basalt::core::NativeHead mtp_head;   // a layer split: the drafter's copy of the head on CUDA0
-    if (multi_gpu && mtp_on) {
+    if (multi_gpu && (mtp_on || df_on)) {
+        const basalt::core::OnDevice on(0);
         if (!mtp_head.load(o.native_shards, *context.model_file, g.n_embd, n_vocab, *context.reads, err)) {
             basalt::log::error("basalt generate", "%s%s", err.c_str(), vram_free_note().c_str());
             return 1;

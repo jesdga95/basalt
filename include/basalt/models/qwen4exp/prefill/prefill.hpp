@@ -231,6 +231,8 @@ private:
     int64_t head_chunk_ = 0;
     float* df_taps_ = nullptr;   ///< set_dflash2_taps
     int64_t df_ld_ = 0, df_rows_ = 0;
+    float* df_relay_ = nullptr;  ///< pinned bounce when the taps are on another card
+    int64_t df_relay_rows_ = 0;
     std::vector<int> df_layers_;
     Prefill* next_ = nullptr;
     bool single_chunk_ = false;         ///< a later stage: the prompt is one chunk (set by the stage before)
