@@ -11,7 +11,7 @@ from serve.service import Service
 
 
 def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, force=None, session=None,
-                     live=None):
+                     live=None, pin_session: bool = False):
     mid = live.id if live else "msg_" + uuid.uuid4().hex[:24]
 
     def start():
@@ -43,6 +43,7 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
 
     streamed, finished = set(), set()              # calls sent piece by piece; those whose final tool_call came
     for kind, x in svc.run(ids, thinking, tools, max_new, req, cancel, force=force, session=session, live=live,
+                           pin_session=pin_session,
                            stream_tools=bool(req.get("stream"))):
         if not started and (kind != "ping" or tokens_known(ids)):
             started = True
