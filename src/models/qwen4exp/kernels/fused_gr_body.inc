@@ -661,6 +661,7 @@ void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
         basalt::log::error("basalt", "fused_gr_read_multi: invalid arguments");
         std::exit(1);
     }
+    if (n_tok > kFusedGrMaxT && n_tok <= kHc8MaxT && hc8_gr_read_multi(a, n_tok, N, HC, stream)) return;   // its own tiles
     if (n_tok > kFusedGrMaxT) {   // a wider window in tiles: every token's values are the same whatever its tile
         for (int t0 = 0; t0 < n_tok; t0 += kFusedGrMaxT)
             Q4_NS::fused_gr_read_multi(a + t0, std::min(kFusedGrMaxT, n_tok - t0), xn_scratch, stream, stamp_buf, stamp_i0);

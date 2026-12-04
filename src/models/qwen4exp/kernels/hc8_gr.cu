@@ -21,7 +21,8 @@
 namespace basalt::kernels {
 namespace {
 
-constexpr int MT = kFusedGrMaxT;
+constexpr int MT = kHc8MaxT;
+constexpr int TILE = 8;   // tokens a CTA takes; a wider window runs its tiles side by side (grid z)
 constexpr int MAX_HC = 4;
 constexpr int MAX_LR = 512;
 constexpr int G8 = 32;
@@ -47,6 +48,7 @@ struct Hc8Gr {
     const uint16_t* si;
     int sd_row, su_row, si_row;
     int T, n, hc, lr, ninj;
+    int t_base;   // the launch's first token; tile z takes tokens t_base + z * TT ..
     bool apply;
     float eps;
 };
@@ -105,10 +107,11 @@ __device__ void hc8_down(const Hc8Gr& p, int c, int grp) {
         if (k < p.lr) { q[r] = p.qd + (size_t) k * D; s[r] = p.sd + (size_t) k * p.sd_row; }
         else { q[r] = p.qi + (size_t) (k - p.lr) * D; s[r] = p.si + (size_t) (k - p.lr) * p.si_row; }
     }
+    const int t0 = p.t_base + (int) blockIdx.z * TT;
     float acc[DOWN_ROWS + 1][TT], wt[TT];
 #pragma unroll
     for (int t = 0; t < TT; ++t) {
-        wt[t] = (p.apply && c < p.hc) ? pend_w(p, t, c) : 0.0f;
+        wt[t] = (p.apply && c < p.hc) ? pend_w(p, t0 + t, c) : 0.0f;
 #pragma unroll
         for (int r = 0; r <= DOWN_ROWS; ++r) acc[r][t] = 0.0f;
     }
@@ -127,9 +130,9 @@ __device__ void hc8_down(const Hc8Gr& p, int c, int grp) {
 #pragma unroll
             for (int t = 0; t < TT; ++t) {
                 {
-                    float4 v = *reinterpret_cast<const float4*>(p.R[t] + col0);
+                    float4 v = *reinterpret_cast<const float4*>(p.R[t0 + t] + col0);
                     if (p.apply) {
-                        const float4 b = *reinterpret_cast<const float4*>(p.bo[t] + cn);
+                        const float4 b = *reinterpret_cast<const float4*>(p.bo[t0 + t] + cn);
                         v.x = fmaf(b.x, wt[t], v.x); v.y = fmaf(b.y, wt[t], v.y);
                         v.z = fmaf(b.z, wt[t], v.z); v.w = fmaf(b.w, wt[t], v.w);
                     }
@@ -179,13 +182,13 @@ __device__ void hc8_down(const Hc8Gr& p, int c, int grp) {
         }
         if (k < p.lr) {
             const float x = v / (float) p.hc;
-            p.lo[t][k] = x / (1.0f + expf(-x));
+            p.lo[t0 + t][k] = x / (1.0f + expf(-x));
         } else {
-            p.inj_out[t][k - p.lr] = v;
+            p.inj_out[t0 + t][k - p.lr] = v;
         }
     }
     if (grp == 0 && c < p.hc && threadIdx.x < TT)
-        p.rs[threadIdx.x][c] = rsqrtf(part[DOWN_ROWS][threadIdx.x] / (float) p.n + p.eps);
+        p.rs[t0 + threadIdx.x][c] = rsqrtf(part[DOWN_ROWS][threadIdx.x] / (float) p.n + p.eps);
     cl.sync();   // the other CTAs have read this one's partials
 }
 template <int TT>
@@ -211,13 +214,14 @@ __device__ void hc8_up(const Hc8Gr& p, int blk) {
     uint4 w[MAXCH];
     float sc[MAXCH];
     float xr[MAX_HC], xb = 0.0f, xw[MAX_HC], xs[MAX_HC];   // lane t: token t's R, bo, w_norm and rs for this column
+    const int t0 = p.t_base + (int) blockIdx.z * TT;
     if (d < p.n && lane < TT) {
-        const float* R = p.R[0];
-        const float* bo = p.bo[0];
-        const float* rs = p.rs[0];
+        const float* R = p.R[t0];
+        const float* bo = p.bo[t0];
+        const float* rs = p.rs[t0];
 #pragma unroll
         for (int tt = 1; tt < TT; ++tt)
-            if (tt == lane) { R = p.R[tt]; bo = p.bo[tt]; rs = p.rs[tt]; }
+            if (tt == lane) { R = p.R[t0 + tt]; bo = p.bo[t0 + tt]; rs = p.rs[t0 + tt]; }
         if (p.apply) xb = bo[d];
 #pragma unroll
         for (int c = 0; c < MAX_HC; ++c) {
@@ -239,7 +243,7 @@ __device__ void hc8_up(const Hc8Gr& p, int blk) {
     }
 #pragma unroll
     for (int t = 0; t < TT; ++t)
-        for (int i = threadIdx.x; i < lr; i += blockDim.x) slo[t * lr + i] = p.lo[t][i];
+        for (int i = threadIdx.x; i < lr; i += blockDim.x) slo[t * lr + i] = p.lo[t0 + t][i];
     __syncthreads();
     if (d >= p.n) return;
     float part[P];   // value c * TT + t
@@ -288,16 +292,16 @@ __device__ void hc8_up(const Hc8Gr& p, int blk) {
             if (c < p.hc) {
                 float v = xr[c];
                 if (p.apply) {
-                    v = fmaf(xb, pend_w(p, t, c), v);
-                    p.R_out[t][(size_t) c * p.n + d] = v;
+                    v = fmaf(xb, pend_w(p, t0 + t, c), v);
+                    p.R_out[t0 + t][(size_t) c * p.n + d] = v;
                 }
                 const float xn = v * xw[c] * xs[c];
                 m = fmaf(xn, 1.0f / (1.0f + expf(-g[c])), m);
             }
         }
-        float* mixed = p.mixed[0];
+        float* mixed = p.mixed[t0];
 #pragma unroll
-        for (int tt = 1; tt < TT; ++tt) if (tt == t) mixed = p.mixed[tt];
+        for (int tt = 1; tt < TT; ++tt) if (tt == t) mixed = p.mixed[t0 + tt];
         mixed[d] = m / (float) p.hc;
     }
 }
@@ -345,19 +349,29 @@ bool hc8_gr_read_multi(const FusedGrArgs* a, int n_tok, int64_t n_embd, int64_t 
     p.T = n_tok; p.n = (int) n_embd; p.hc = (int) hc; p.lr = vd.rows; p.ninj = inj ? (int) hc : 0;
     p.apply = a[0].apply; p.eps = a[0].eps;
     cudaStream_t st = (cudaStream_t) stream;
-    const dim3 down_grid((unsigned) MAX_HC, (unsigned) ((p.lr + p.ninj + DOWN_ROWS - 1) / DOWN_ROWS));
-    const unsigned up_grid = (unsigned) ((n_embd + UP_THREADS / 32 - 1) / (UP_THREADS / 32));
-    switch (n_tok) {
+    const unsigned rows = (unsigned) ((p.lr + p.ninj + DOWN_ROWS - 1) / DOWN_ROWS);
+    const unsigned cols = (unsigned) ((n_embd + UP_THREADS / 32 - 1) / (UP_THREADS / 32));
+    // whole tiles of 8 tokens side by side in one launch pair, then the rest: every token's values are the same
+    // operations whatever its tile or the window's width
+    const int full = n_tok / TILE, rest = n_tok % TILE;
+    if (full > 0) {
+        p.t_base = 0;
+        hc8_down_kernel<TILE><<<dim3((unsigned) MAX_HC, rows, (unsigned) full), DOWN_THREADS, 0, st>>>(p);
+        hc8_up_kernel<TILE><<<dim3(cols, 1, (unsigned) full), UP_THREADS, 0, st>>>(p);
+    }
+    p.t_base = full * TILE;
+    const dim3 down_grid((unsigned) MAX_HC, rows), up_grid(cols);
+    switch (rest) {
+        case 0: break;
         case 1: hc8_down_kernel<1><<<down_grid, DOWN_THREADS, 0, st>>>(p); hc8_up_kernel<1><<<up_grid, UP_THREADS, 0, st>>>(p); break;
         case 2: hc8_down_kernel<2><<<down_grid, DOWN_THREADS, 0, st>>>(p); hc8_up_kernel<2><<<up_grid, UP_THREADS, 0, st>>>(p); break;
         case 3: hc8_down_kernel<3><<<down_grid, DOWN_THREADS, 0, st>>>(p); hc8_up_kernel<3><<<up_grid, UP_THREADS, 0, st>>>(p); break;
         case 4: hc8_down_kernel<4><<<down_grid, DOWN_THREADS, 0, st>>>(p); hc8_up_kernel<4><<<up_grid, UP_THREADS, 0, st>>>(p); break;
         case 5: hc8_down_kernel<5><<<down_grid, DOWN_THREADS, 0, st>>>(p); hc8_up_kernel<5><<<up_grid, UP_THREADS, 0, st>>>(p); break;
         case 6: hc8_down_kernel<6><<<down_grid, DOWN_THREADS, 0, st>>>(p); hc8_up_kernel<6><<<up_grid, UP_THREADS, 0, st>>>(p); break;
-        case 7: hc8_down_kernel<7><<<down_grid, DOWN_THREADS, 0, st>>>(p); hc8_up_kernel<7><<<up_grid, UP_THREADS, 0, st>>>(p); break;
-        default: hc8_down_kernel<8><<<down_grid, DOWN_THREADS, 0, st>>>(p); hc8_up_kernel<8><<<up_grid, UP_THREADS, 0, st>>>(p); break;
+        default: hc8_down_kernel<7><<<down_grid, DOWN_THREADS, 0, st>>>(p); hc8_up_kernel<7><<<up_grid, UP_THREADS, 0, st>>>(p); break;
     }
-    static_assert(MT == 8, "one instantiation per token count");
+    static_assert(TILE == 8, "one instantiation per token count below a tile");
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "hc8_gr_read: %s", cudaGetErrorString(e));

@@ -76,7 +76,7 @@ int main(int argc, char** argv) {
     }
     if (a3b) basalt::models::qwen4exp::active_shape_index_ref() = basalt::models::qwen4exp::kA3bShape;
     const auto& shp = basalt::models::qwen4exp::active_shape();
-    const int N = shp.embd, HC = 4, D = N * HC, LR = shp.lr, TM = 8;
+    const int N = shp.embd, HC = 4, D = N * HC, LR = shp.lr, TM = 24;   // three tiles of 8: the wide launch
     const float EPS = 1e-6f;
     std::mt19937 rng(7);
     std::normal_distribution<float> nd(0.f, 1.f);
@@ -134,7 +134,7 @@ int main(int argc, char** argv) {
     // run `which` (0: hc8 copies, 1: bf16, 2: dequantized copies through the bf16 read) on tokens `tok` in columns 0..n-1
     auto run = [&](int which, Out& out, const std::vector<int>& tok, bool apply, bool inject) {
         cudaMemcpy(out.R, R.data(), R.size() * 4, cudaMemcpyHostToDevice);
-        K::FusedGrArgs a[K::kFusedGrMaxT];
+        K::FusedGrArgs a[K::kHc8MaxT];
         for (size_t c = 0; c < tok.size(); ++c) {
             const int t = tok[c];
             K::FusedGrArgs& x = a[c];
@@ -172,7 +172,7 @@ int main(int argc, char** argv) {
                 for (size_t i = 0; i < n[k]; ++i) { e[0][k].add(h0[k][i], h1[k][i]); e[1][k].add(h0[k][i], h2[k][i]); }
             }
             (void) dev;
-            std::printf("read, 8 tokens, %s, %s:\n", apply ? "pending write" : "no write", inject ? "injection" : "no injection");
+            std::printf("read, %d tokens, %s, %s:\n", TM, apply ? "pending write" : "no write", inject ? "injection" : "no injection");
             for (int k = 0; k < 5; ++k) {
                 if (k == 2 && !inject) continue;
                 std::printf("  %-6s vs bf16: max abs %.3e (rel to max %.3e) | vs dequantized copy: max abs %.3e (rel %.3e)\n",
@@ -182,7 +182,8 @@ int main(int argc, char** argv) {
                 expect(e[0][k].rel() < 5e-2, "the 8-bit read against bf16");
             }
             // every token's outputs the same bits whatever the token count and column
-            const std::vector<std::vector<int>> sets = {{0}, {5}, {7, 2, 4}, {3, 1}, {6, 0, 2, 5, 1, 7, 4}};
+            const std::vector<std::vector<int>> sets = {{0}, {5}, {7, 2, 4}, {3, 1}, {6, 0, 2, 5, 1, 7, 4},
+                                                       {20, 3, 11, 9, 0, 17, 5, 22, 14, 1, 8}};
             bool same = true;
             for (const auto& s : sets) {
                 run(0, o[2], s, apply, inject);
