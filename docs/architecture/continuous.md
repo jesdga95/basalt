@@ -18,7 +18,7 @@ one. It builds on [batched decoding](batching.md): the rounds, the driver and th
   one allocation granule for every granule's worth of positions, not one granule of every cache. A running slot costs its
   region and one granule.
 - **No slot count.** A model whose slots come from its pool returns its most slots from `ModelAdapter::pool_slots` and takes
-  no slot count (it refuses `--batch`, the server's `parallel`). The engine makes up to that many slots, `--max-running` capping
+  no slot count. The engine makes up to that many slots, `--max-running` capping
   them (vLLM's `max_num_seqs`), on one card or several alike, while the pool still holds one conversation of the whole context:
   single-stream context never shrinks for slots. Requests past the slots, or past the pool, queue. A slot's own memory comes
   from the pool when it first holds a position, never at start, so a start's placement (the expert tiers, the RAM floor) is the
