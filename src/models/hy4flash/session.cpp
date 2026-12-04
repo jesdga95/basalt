@@ -4203,7 +4203,8 @@ private:
     // Backs the conversation's memory on every card for `positions` positions from the card's KV pool: refused, with nothing
     // changed, when a pool is short (grow_failed_). When a card is full (the expert tier holding the rest), the tier gives
     // back its spare slots and the mapping is tried again, then lends all its slots and takes back what is left once the
-    // caches have grown (as DeepSeek's caches do).
+    // caches have grown (as DeepSeek's caches do). A frozen tier keeps its slots: the card's room is refused instead (the
+    // scheduler preempts or waits), so the placement stays the start's.
     bool grow_failed_ = false;   // the last ensure_positions found no room in a pool (a refusal: nothing was run past `backed_`)
     bool ensure_positions(int64_t positions, std::string& err) {
         ToCard on_exit(*this, card_);
@@ -4257,7 +4258,7 @@ private:
                 }
                 return true;
             }
-            if (!tier_ || attempt == 3 || lent_all) {
+            if (!tier_ || tier_->frozen() || attempt == 3 || lent_all) {
                 if (lent && !big_.rows) {
                     for (int c = 0; c < cards; ++c) {
                         ToCard tc(*this, c);

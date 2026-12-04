@@ -238,6 +238,8 @@ public:
     /// need to open again (reclaim, then grow) above the floor; 0 when every planned slot is open.
     uint64_t closed_wanted(uint64_t free_bytes) const;
     uint64_t free_floor() const { return free_floor_; }
+    /// --diag-tier-frozen: the start's placement holds, so a cache that grows never takes the tier's slots.
+    bool frozen() const { return s_.diag_tier_frozen; }
 
     /// Called before each token or window. The copies queued during the previous one (promotions, second card exchanges)
     /// land layer by layer: each before its layer's next lookup (`pump`), so what a lookup finds depends only on the

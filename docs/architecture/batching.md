@@ -199,7 +199,8 @@ How each model sits on the driver: its state, the kernels that read it, its cap 
 - **Cap:** 64 rows; a window wider than a session's own (8) asks the tier once for all its rows. With frozen tiers every row's
   pick and logits equal its solo window's.
 - **Checks:** both with the tier frozen and its size pinned (`--diag-tier-frozen --expert-cache N`): each running slot costs
-  VRAM, so an unpinned tier holds fewer experts at more slots. The serve check runs on one card: with a second card a
+  VRAM, so an unpinned tier holds fewer experts at more slots; a frozen tier never gives its slots to growing caches (a slot
+  the card cannot back waits for room). The serve check runs on one card: with a second card a
   prompt's experts split between the cards by measured rates, so two engine starts can differ (in turn as well); together
   equals alone on two cards too.
 - **Experts:** one tier shared by every session. Most decode time goes to experts on the bus and in RAM, so the MoE caveat
