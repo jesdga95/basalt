@@ -139,8 +139,11 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                                                                          m.cs, active))
             basalt::kernels::qsa_block_scores(st.idx_pooled, st.idx_dead, m.q_idx + t0 * IDXQ, steps0, nb,
                                               m.max_blocks, s, m.sel_scores, m.cs, active);
-        basalt::kernels::qsa_block_topk(m.sel_scores, steps0, nb, m.max_blocks, m.cap, s,
-                                        m.sel_ids + t0 * m.cap, m.cs, active);
+        // the partitioned radix select (NInfer's) where m.attn is free (not the two-pass scores' scratch); the same ids
+        if (!(bf_call && basalt::kernels::qsa_block_topk_part(m.sel_scores, steps0, nb, m.max_blocks, m.cap, s,
+                                                              m.sel_ids + t0 * m.cap, m.attn, tp_bytes, m.cs, active)))
+            basalt::kernels::qsa_block_topk(m.sel_scores, steps0, nb, m.max_blocks, m.cap, s,
+                                            m.sel_ids + t0 * m.cap, m.cs, active);
         if (tp_call && tp_check) {
             // this stage's own buffers, on its own card (a layer split runs one Prefill per card), freed with m.owned
             if (m.tp_ref_sc == nullptr) {
