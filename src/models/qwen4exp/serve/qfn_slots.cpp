@@ -17,7 +17,11 @@ basalt::core::SessionState& QfnEngine::slot_state(int b) { return bslot_ss.empty
 
 // a view of the solo session carrying slot b's state: what the prompt path works on for a prompt read into that slot
 void QfnEngine::make_view(basalt::core::SessionState& v, int b, size_t stage) {
-    const basalt::core::SessionState& t = bslot_ss.empty() ? ss : *bslot_ss[stage][(size_t) b];
+    // A start without slots has one conversation, and its state on each card is that card's own session (what
+    // `zero_slot` zeroes): a stage's `qsa_ord0` names ordinals of the STAGE's state array, so taking the main card's
+    // here hands the stage value-initialised states (no cells, no pools) for every layer it owns.
+    const basalt::core::SessionState& t = bslot_ss.empty() ? (stage == 0 ? ss : stages[stage - 1]->ss)
+                                                           : *bslot_ss[stage][(size_t) b];
     v = stage == 0 ? ss : stages[stage - 1]->ss;
     v.gdn_state = t.gdn_state;
     v.qsa_states = t.qsa_states;
