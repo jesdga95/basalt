@@ -884,7 +884,7 @@ def from_checkpoint(a) -> None:
                                        "fp8": "weight (E4M3 codes), weight_scale_inv (one scale per 128 x 128 block, "
                                               "the factor the codes are multiplied by)"}[experts.source_form],
                             "repack": "codes and scales unchanged, nibbles moved into 64-value blocks"
-                            if not experts.quantized else "dequantized and quantized to NVFP4: matrix scale amax / (6 * 448), UE4M3 per 16, nearest E2M1",
+                            if not experts.quantized else "dequantized and quantized to NVFP4: matrix scale amax / (6 * 448), per 16 the UE4M3 scale of least squared error among half to four times amax / 6, nearest E2M1",
                             "tail": "fp32 {s_gate, s_up, s_down, 0} per expert"},
                 "dense": {"projections": "Q6_K where rows are whole 256-value blocks, else Q8_0" if q6k else "Q8_0",
                           **DENSE_METHODS, "from": {f: srcs.count(f) for f in sorted(set(srcs))},

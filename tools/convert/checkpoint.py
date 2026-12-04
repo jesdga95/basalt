@@ -130,38 +130,18 @@ def nvfp4_rows(codes: np.ndarray, scales: np.ndarray) -> np.ndarray:
     return out.reshape(-1)
 
 
-_E4M3_POS = E4M3[:0x7F].astype(np.float64)          # the finite non-negative E4M3 values, by code
-_E4M3_MID = (_E4M3_POS[:-1] + _E4M3_POS[1:]) / 2     # decision points between neighbouring codes
-_E2M1_POS = E2M1[:8].astype(np.float64)
-_E2M1_MID = (_E2M1_POS[:-1] + _E2M1_POS[1:]) / 2
-
-
-def e4m3_encode(x: np.ndarray) -> np.ndarray:
-    """Non-negative floats -> the nearest E4M3 code bytes (an exact tie goes to the even code), saturating at 448."""
-    x = np.minimum(np.asarray(x, dtype=np.float64), _E4M3_POS[-1])
-    code = np.searchsorted(_E4M3_MID, x, side="left")      # a tie lands on the lower code
-    tie = x == _E4M3_MID[np.minimum(code, len(_E4M3_MID) - 1)]
-    return np.where(tie & (code % 2 == 1), code + 1, code).astype(np.uint8)
-
-
 def nvfp4_quantize(w: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.float32]:
     """A float matrix [rows, cols] (cols a multiple of 16) -> Model Optimizer's NVFP4 tensors: (codes U8 [rows, cols/2],
-    UE4M3 scales U8 [rows, cols/16], the FP32 matrix scale).  The matrix scale is amax / (6 * 448) and each block of 16
-    values has its UE4M3 scale rounded from amax(block) / 6 / matrix scale; a value takes the nearest E2M1 magnitude."""
+    UE4M3 scales U8 [rows, cols/16], the FP32 matrix scale).  The matrix scale is amax / (6 * 448); each block of 16
+    values takes the UE4M3 scale of least squared error among half to four times amax(block) / 6, and a value the
+    nearest E2M1 magnitude (checkpoint_qwen35.fp4q_rows)."""
+    import checkpoint_qwen35 as Q35      # it imports this module
     w = np.asarray(w, dtype=np.float32)
-    rows, cols = w.shape
-    if cols % 16:
-        raise S.ConvertError(f"an NVFP4 matrix has a multiple of 16 columns, not {cols}")
-    amax = float(np.abs(w).max())
-    s2 = np.float32(amax / (6 * 448)) if amax > 0 else np.float32(1)
-    b = w.reshape(rows, cols // 16, 16).astype(np.float64)
-    sc = np.abs(b).max(-1) / 6 / float(s2)
-    sc8 = e4m3_encode(np.maximum(sc, 2.0 ** -9))
-    div = E4M3[sc8].astype(np.float64)[..., None] * float(s2)
-    q = b / div
-    mag = np.searchsorted(_E2M1_MID, np.abs(q), side="left")
-    code = (mag | ((q < 0) << 3)).astype(np.uint8).reshape(rows, cols)
-    return (code[:, 0::2] | (code[:, 1::2] << 4)).astype(np.uint8), sc8, s2
+    if w.shape[1] % 16:
+        raise S.ConvertError(f"an NVFP4 matrix has a multiple of 16 columns, not {w.shape[1]}")
+    s2 = Q35.fp4q_global(float(np.abs(w).max()))
+    codes, sc = Q35.fp4q_rows(w, s2)
+    return codes, sc, s2
 
 
 def mxfp8_rows(codes: np.ndarray, scales: np.ndarray) -> np.ndarray:
