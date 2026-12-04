@@ -441,6 +441,8 @@ struct TokenNames {
     std::string video_pad;
     /// The role word after `turn` that opens the model's own reply (empty: the turn token opens no reply).
     std::string reply_role;
+    /// The role word after `turn` that opens a system turn (empty: none known): leading system turns are one system prompt.
+    std::string system_role;
 };
 
 class FlagArgs;
