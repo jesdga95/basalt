@@ -259,6 +259,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
                 basalt::kernels::native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff), (int64_t) (T * K)));
         }
         nat_xq_ = b.take<uint8_t>(T * nat_act);
+        xh16_ = b.take<uint16_t>(T * N);
         hit_scratch_ = b.take<uint8_t>(std::max<uint64_t>(
             basalt::kernels::moe_hit_grouped_scratch_bytes((int64_t) (T * K), g.n_embd, g.n_ff), nat_scratch));
         head_mixed_ = b.take<float>(T * N); head_inj_ = b.take<float>(HC);

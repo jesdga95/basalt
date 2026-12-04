@@ -19,6 +19,7 @@
 #include "basalt/models/qwen4exp/kernels/shared_expert.hpp"
 #include "basalt/kernels/quantize_act.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/moe_ffn.hpp"
 #include <exception>
 #include <string>
 
@@ -140,7 +141,19 @@ bool Verifier::WindowRecorder::post(int64_t l) {
         stamp(l, 22);
     } else if (v_.ar_on()) {
         stamp(l, 19);
-        grouped(p_ptr, p_start, p_counts, 0, parts_out);
+        if (v_.tile_layer(l)) {   // every entry's bits are its own at any window size (expert_tile.cuh)
+            const auto& f = lay.fmt[(size_t) l];
+            basalt::kernels::moe::Experts ex;
+            ex.n_expert = (int) g.n_expert;
+            ex.hidden = (int) f.n_embd;
+            ex.ff = (int) f.n_ff;
+            const basalt::kernels::moe::TilePlan tp{p_ptr, p_start, p_counts, p_dst, p_tok, n * (int) K};
+            uint16_t* h16 = static_cast<uint16_t*>(v_.hit_scratch_);
+            basalt::kernels::moe::gate_up_tile(ex, tp, v_.xh16_, h16, cs);
+            basalt::kernels::moe::down_tile(ex, tp, h16, parts_out, cs);
+        } else {
+            grouped(p_ptr, p_start, p_counts, 0, parts_out);
+        }
         stamp(l, 20);
     } else {
         if (v_.device_plan_) {   // skipped when the device planned this group (all its experts resident)
