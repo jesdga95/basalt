@@ -385,5 +385,43 @@ class DensePackTest(unittest.TestCase):
                 C.CheckpointDense(C.Checkpoint(d))
 
 
+class Fp8PleTableRecordTest(unittest.TestCase):
+    """The conversion record names what the pack actually holds: the rows' format, the scale's dtype, and how each
+    row format is reached. A pack built with `--ple-q iq4_nl` used to record Q8_0 rows read from a BF16 scale, and
+    `meta.conversions` is what a pack reader trusts to tell one table from another."""
+
+    def table(self, scale_dtype: str, quant: str):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        d = Path(tmp.name)
+        dim, rows = 128, 4
+        stem = PREFIX + "layers.0.ple.ple_embedding.ngram_embedding."
+        scale = np.array([0.5], np.float32)
+        tens = {stem + "shard_0.weight": ("F8_E4M3", (rows, dim), np.full((rows, dim), 0x38, np.uint8).tobytes()),
+                stem + "weight_scale": (scale_dtype, (1,),
+                                        bf16(scale).tobytes() if scale_dtype == "BF16" else scale.tobytes())}
+        write_safetensors(d / "model-00001-of-00001.safetensors", tens)
+        return S.PleFp8([d / "model-00001-of-00001.safetensors"], quant=quant, dim=dim)
+
+    def test_iq4_nl_rows_and_their_method_are_recorded(self):
+        ple = self.table("F32", "iq4_nl")
+        self.assertEqual((ple.type_name, ple.conversion["dst_type"]), ("IQ4_NL", "IQ4_NL"))
+        self.assertIn("IQ4_NL", ple.conversion["method"])
+        self.assertIn("nearest codebook entry", ple.conversion["method"])   # not the q8_0 rounding
+
+    def test_q8_0_rows_keep_the_reference_rounding(self):
+        self.assertIn("ggml reference rounding", self.table("BF16", "q8_0").conversion["method"])
+
+    def test_the_record_names_the_scale_dtype_it_read(self):
+        for scale_dtype in ("F32", "BF16"):
+            ple = self.table(scale_dtype, "q8_0").conversion
+            self.assertEqual(ple["scale_dtype"], scale_dtype)
+            self.assertIn(f"{scale_dtype} scale", ple["method"])   # the method interpolates the dtype, not a literal
+
+    def test_a_scale_of_another_form_is_refused(self):
+        with self.assertRaisesRegex(S.ConvertError, "BF16 or F32"):
+            self.table("F16", "q8_0")   # refuse the scale by dtype, before reading its bytes
+
+
 if __name__ == "__main__":
     unittest.main()
