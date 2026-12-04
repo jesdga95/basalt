@@ -70,7 +70,7 @@ int main() {
           "target layers at int's and uint64's edges are refused, not wrapped");
     check(!dflash2_target_ok(layer("0"), 1) && !dflash2_target_ok(layer("0"), 0), "a model without a next layer has no targets");
 
-    // the limits hold whatever the section holds: q, k and v rows that each fit an int tile count but not together
+    // the limits hold whatever the section holds: shapes a huge section would hold, past the row limit
     check(dflash2_shapes_bounded(2048, 16, 2, 128, 6144, 16, 5, 256, 2048), "the Qwen4 drafter's shapes are inside the limits");
     check(dflash2_shapes_fit(2048, 1, 1 << 23, 1 << 23, 128, 6144, 16, 5, UINT64_MAX) &&
               !dflash2_shapes_bounded(2048, 1 << 23, 1 << 23, 128, 6144, 16, 5, 256, 2048),
