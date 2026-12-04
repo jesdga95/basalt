@@ -441,7 +441,7 @@ void check(const Segment* seg, int nseg, int64_t w_cols, int64_t tokens, int64_t
 }
 
 // The raster's group (token tiles): BASALT_I8_RASTER (0: tokens fastest, else that many token tiles a group), else by
-// the card's L2: tokens fastest below 64 MB (the weights would not stay in L2 across a group), 16 token tiles above.
+// the card's L2: tokens fastest below 64 MB (the weights would not stay in L2 across a group), 4 token tiles above.
 int raster_group(int tok_tiles) {
     static std::atomic<int> cached[64];
     int dev = 0;
@@ -454,7 +454,7 @@ int raster_group(int tok_tiles) {
         } else {
             int l2 = 0;
             cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev);
-            g = l2 >= (64 << 20) ? 16 : -1;
+            g = l2 >= (64 << 20) ? 4 : -1;
         }
         if (dev >= 0 && dev < 64) cached[dev].store(g, std::memory_order_relaxed);
     }
