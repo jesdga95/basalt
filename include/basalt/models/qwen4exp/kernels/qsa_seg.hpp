@@ -116,6 +116,8 @@ struct QsaSegCommit {
     const QsaSeg* segs = nullptr;
     const int32_t* pos = nullptr;   ///< segment j's rows t: pos[slot * pos_stride + t] (< 0 skipped)
     int pos_stride = 0;
+    const int32_t* rope_pos = nullptr;   ///< the window's K rotary positions by row: rope_pos[row * rope_stride] (null: no offset)
+    int rope_stride = 0;
     float epsilon = 0.0f;
     int n_layers = 0, n_seg = 0;
 };
