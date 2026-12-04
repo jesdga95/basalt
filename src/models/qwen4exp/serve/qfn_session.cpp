@@ -38,6 +38,13 @@ int QfnSession::round_rows(int slots) const {
     return std::min(batch_rows(), std::max(slots, dm));
 }
 
+// the batch windows' row counts captured at the start (QfnEngine::warm_batch_graphs): every count up to
+// kBatchGraphDense, then multiples of kBatchGraphStep
+int QfnSession::window_rows_class(int rows) const {
+    if (!e_.batch_graphs_warm || rows <= QfnEngine::kBatchGraphDense) return rows;
+    return std::max(QfnEngine::kBatchGraphDense, rows / QfnEngine::kBatchGraphStep * QfnEngine::kBatchGraphStep);
+}
+
 std::pair<int, int> QfnSession::routed_experts() const {
     return e_.g.dense() ? std::pair<int, int>{0, 0} : std::pair<int, int>{(int) e_.g.n_expert, (int) e_.g.n_expert_used};
 }

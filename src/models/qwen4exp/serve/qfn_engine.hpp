@@ -461,6 +461,12 @@ private:
                            const std::vector<serve_loans::LentEntry>* lent_out = nullptr);
     bool kv_drain(std::string& e);
     bool graph_room(uint64_t bytes, std::string& e);
+    /// The batch windows' graphs captured at the start, so no round captures (QfnSession::window_rows_class trims a
+    /// round's draft rows down to a captured count): every row count up to kBatchGraphDense, then multiples of
+    /// kBatchGraphStep up to the verifier's rows, while the VRAM left stays above the reserve.
+    static constexpr int kBatchGraphDense = 64, kBatchGraphStep = 16;
+    bool batch_graphs_warm = false;
+    void warm_batch_graphs();
     bool cache_regrow(std::string& e);
     bool peer_take(const std::vector<int32_t>& off, std::string& e);
     void peer_due_lent(std::vector<std::pair<int32_t, int32_t>>& lent);

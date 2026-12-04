@@ -162,6 +162,11 @@ public:
     /// experts on the host).
     int dm_rows() const { return dm_ != nullptr ? dm_rows_ : 0; }
     bool zero_doorbell() const { return ar_on(); }   // every window plans its experts on the device (no host-planned rows)
+    /// The batch window's and its commit's graphs for R rows captured now (a start's warm-up), as its first window would.
+    bool capture_batch_rows(int R, std::string& err) {
+        refresh_ar();
+        return capture_batch(R, err) && capture_commit_batch(R, err);
+    }
     /// The stream its windows and commits run on.
     cudaStream_t stream() const { return cs_; }
 

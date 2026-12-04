@@ -1,5 +1,6 @@
 // src/models/qwen4exp/serve/qfn_serve.cpp - Flash-Next's engine handed to the shared server: the slots' sessions, the model they
 // belong to, and the checks that run in place of serving.
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/model/batch_check.hpp"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
@@ -69,6 +70,37 @@ int QfnEngine::init_slots() {
     return 0;
 }
 
+void QfnEngine::warm_batch_graphs() {
+    if (solo() || turns || !ver.zero_doorbell() || ver.max_t() < 2) return;
+    const auto t0 = Clock::now();
+    size_t f0 = 0, f1 = 0, total_b = 0;
+    cudaDeviceSynchronize();
+    basalt::core::gpu_mem_info(&f0, &total_b);
+    // what stays free beside the graphs: the reserve and the pool's graph headroom
+    const int64_t keep = ((int64_t) o.vram_reserve_mib << 20) + (int64_t) kGraphHeadroom;
+    int n = 0, last = 0;
+    std::string err;
+    for (int R = 1; R <= ver.max_t(); ++R) {
+        if (R > kBatchGraphDense && R % kBatchGraphStep != 0) continue;
+        size_t fr = 0;
+        basalt::core::gpu_mem_info(&fr, &total_b);
+        if ((int64_t) fr < keep) break;
+        if (!ver.capture_batch_rows(R, err)) {
+            basalt::log::warn("basalt serve", "batch window graphs: the %d-row window did not capture (%s); later row counts "
+                                 "capture on first use", R, err.c_str());
+            break;
+        }
+        ++n;
+        last = R;
+    }
+    basalt::core::gpu_mem_info(&f1, &total_b);
+    batch_graphs_warm = last == ver.max_t() || (last >= kBatchGraphDense && last + kBatchGraphStep > ver.max_t());
+    basalt::log::info("basalt serve", "batch window graphs: %d row counts up to %d captured at the start in %.1f s, %.0f MiB%s", n,
+                      last, std::chrono::duration<double>(Clock::now() - t0).count(),
+                      f0 > f1 ? (double) (f0 - f1) / 1048576.0 : 0.0,
+                      batch_graphs_warm ? "" : " (not every count: the rest capture on first use)");
+}
+
 int QfnEngine::serve() {
     const int n = std::max(o.batch, 1);
     basalt::model::Started started;
@@ -80,6 +112,7 @@ int QfnEngine::serve() {
         return 1;
     }
     if (o.diag_batch_check) return batch_check(started);
+    warm_batch_graphs();
     const int code = basalt::program::serve::run_session(o, model_file, *adapter, started);
     at_exit();
     return code;

@@ -194,9 +194,12 @@ public:
         (void) slots;
         return batch_rows();
     }
+    /// The most rows at or below `rows` a window of this model runs from a graph captured ahead (at least the slots' one
+    /// row each when `rows` holds them): the planner trims draft rows down to it, so a round never captures. `rows` itself:
+    /// every row count is captured ahead, or captures on first use.
+    virtual int window_rows_class(int rows) const { return rows; }
     /// True: the engine shapes this model's rounds by what they measured (serve's batch_plan.hpp): it cuts a round's windows into
-    /// groups (GroupPolicy) and lets a round run one row a slot, without drafts (SpecPolicy), or one slot while the others wait
-    /// (SerialPolicy), where that gave more tokens a ms.
+    /// groups (GroupPolicy) and lets a round run one row a slot, without drafts (SpecPolicy), where that gave more tokens a ms.
     /// For a model whose cost a row is not smooth in a window's rows (a device-planned tail that holds a few rows). False keeps
     /// main's rounds: one group up to batch_rows(), the cheapest a row where one wide window reads the weights once, and
     /// drafts every round (a model whose windows' bits depend on its drafter having seen every window keeps false).

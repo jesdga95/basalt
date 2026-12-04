@@ -954,6 +954,27 @@ bool Runtime::batch_round() {
 
     const std::vector<std::vector<size_t>> groups =
         measured ? gpolicy.groups(rows, batch_cap, basalt::kernels::kWindowSegsMax) : batch_groups(rows, batch_cap);
+    // each group's rows down to a count whose graphs the model captured ahead: the longest decoding windows give up their
+    // last draft rows first (a slot keeps its row; a slot reading its prompt is not trimmed)
+    for (const std::vector<size_t>& group : groups) {
+        int total = 0;
+        for (const size_t i : group) total += rows[i];
+        const int target = slot_session(act[0]).window_rows_class(total);
+        if (target >= total) continue;
+        std::vector<int> want(rows);
+        for (int over = total - target; over > 0; --over) {
+            size_t best = SIZE_MAX;
+            for (const size_t i : group)
+                if (want[i] > 1 && bs[(size_t) act[i]].pend.empty() && (best == SIZE_MAX || want[i] >= want[best])) best = i;
+            if (best == SIZE_MAX) break;
+            --want[best];
+        }
+        for (const size_t i : group)
+            if (want[i] < rows[i]) {
+                slot_window_begin(act[i], wins[i], want[i]);
+                rows[i] = wins[i].T;
+            }
+    }
     last_round_rows = 0;
     for (const int r : rows) last_round_rows += r;
     if (measured && n_act > 1 && ++gp_rounds_ % 256 == 0)

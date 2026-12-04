@@ -18,6 +18,7 @@ public:
     basalt::model::Result prepare() override { return {}; }
     int batch_rows() const override;
     int round_rows(int slots) const override;
+    int window_rows_class(int rows) const override;
     bool measured_rounds() const override { return true; }
     bool full_draft_windows() const override { return true; }
     std::pair<int, int> routed_experts() const override;
