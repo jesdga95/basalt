@@ -124,6 +124,14 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         h.w_up = (const uint16_t*) wu[half]->data; h.w_inject = (const uint16_t*) wi[half]->data;
         h.eps = EPS; h.lo = v_.lo_; h.rs = v_.rs_; h.inject_out = inj_out;
         h.mixed = v_.mixed_; h.xn = v_.xn_;
+        // the pack's int8-row copies (dense_i8: scales right after the codes), both or neither
+        const auto after = [](const WeightRef* w) {
+            return w->i8 != nullptr && (const char*) w->i8_scales == (const char*) w->i8 + (size_t) w->ne0 * (size_t) w->ne1;
+        };
+        if (after(wd[half]) && after(wu[half])) {
+            h.i8_down = (const int8_t*) wd[half]->i8;
+            h.i8_up = (const int8_t*) wu[half]->i8;
+        }
         return h;
     };
     const bool read_q8 = dec_hc && hc_fused_q8_rows_ok();
@@ -281,6 +289,8 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         PdlScope ps(pdl);   // after the out projection's kernel
         if (dec_hc) {
             HcFusedArgs h = hc_args(1, true, v_.inj_, v_.inj2_);
+            // the router's launch follows (PDL, its blocks wait for the read): its blocks start with the read
+            if (pdl && !router_hc && router_multi && !g.dense()) h.next_early = true;
             if (router_hc) {
                 h.w_router = (const uint16_t*) w_router->data;
                 h.logits = v_.logits_; h.ids = v_.ids_; h.weights = v_.w_;
