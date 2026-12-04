@@ -68,7 +68,9 @@ public:
     };
     /// The caller-owned buffer the int8 products round their activations into (prefill/i8_gemm.hpp's plane_bytes).
     void bind_i8(void* plane, size_t bytes);
-    /// Several products of one X (up to five), X rounded once and one launch.
+    void* i8_plane() const { return i8_act_; }
+    /// Several products of one X (up to five), X rounded once and one launch; X null: the bound plane already holds
+    /// X's int8 image (T rows of K values, gr_norm_q).
     void i8_multi(const uint16_t* X, int x_type, int64_t T, int64_t K, const I8Out* outs, int n, float beta = 0.0f);
 
     /// Caller-owned buffers only: the scratch and workspace moved (the prompt path laid its buffers out again).

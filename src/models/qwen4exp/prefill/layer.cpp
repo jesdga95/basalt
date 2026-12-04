@@ -5,6 +5,7 @@
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/kernels/cvec.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
+#include "basalt/prefill/i8_gemm.hpp"
 #include <algorithm>
 #include <string>
 
@@ -28,9 +29,20 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
         const core::WeightRef *wn = need(v, sn.c_str(), err), *wd = need(v, sd.c_str(), err),
                               *wu = need(v, su.c_str(), err), *wi = need(v, si.c_str(), err);
         if (!wn || !wd || !wu || !wi) return false;
-        if (!normed) gr_norm_rs(m.R, (const float*) wn->data, EPS, m.grs, m.xn16, T, m.cs);
+        // with the int8 hc down product, the norm also writes the rows' int8 image (gr_norm_q)
+        int8_t* xq = (int8_t*) m.gemm.i8_plane();
+        float* xs = i8::plane_scales(m.gemm.i8_plane(), T, D);
+        if (!normed) {
+            if (wd->i8 != nullptr) gr_norm_q(m.R, nullptr, nullptr, 0, (const float*) wn->data, EPS, m.grs, m.xn16, xq, xs, T, m.cs);
+            else gr_norm_rs(m.R, (const float*) wn->data, EPS, m.grs, m.xn16, T, m.cs);
+        }
         normed = false;
-        if (!bf16_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err)) return false;
+        if (wd->i8 != nullptr) {
+            const Gemm::I8Out o{wd->i8, wd->i8_scales, LR, m.lo, 0};
+            m.gemm.i8_multi(nullptr, 2, T, D, &o, 1);
+        } else if (!bf16_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err)) {
+            return false;
+        }
         gr_silu(m.lo, m.lo16, T, m.cs);
         if (wu->kind != core::WeightKind::Bf16InF32 || !wu->data || wu->ne1 != D || wu->ne0 != LR) {
             err = "prefill: " + su + " is not a resident BF16 tensor of the hc shape";
@@ -77,7 +89,13 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
             if (!wnn) return false;
         }
         if (wnn) {
-            gr_write_norm_rs(m.R, m.bo, m.inj, HC, (const float*) wnn->data, EPS, m.grs, m.xn16, T, m.cs);
+            const core::LayerView vn(*m.wt, nl);
+            const core::WeightRef* wdn = vn.get(half == 0 ? "hc_ffn_down.weight" : "hc_attn_down.weight");
+            if (wdn != nullptr && wdn->i8 != nullptr)
+                gr_norm_q(m.R, m.bo, m.inj, HC, (const float*) wnn->data, EPS, m.grs, m.xn16, (int8_t*) m.gemm.i8_plane(),
+                          i8::plane_scales(m.gemm.i8_plane(), T, D), T, m.cs);
+            else
+                gr_write_norm_rs(m.R, m.bo, m.inj, HC, (const float*) wnn->data, EPS, m.grs, m.xn16, T, m.cs);
             normed = true;
         } else {
             gr_write(m.R, m.bo, m.inj, HC, T, m.cs);

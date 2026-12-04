@@ -289,6 +289,66 @@ __global__ void __launch_bounds__(256) gr_write_norm_rs_kernel(float* __restrict
         if (xn16_lo) xn16_lo[row * N + d] = bf_lo(x, h);
     }
 }
+// gr_norm_rs_kernel (WRITE false) or gr_write_norm_rs_kernel (WRITE true) for the HC rows of one token at once, a
+// 256-thread group per row with the same element mapping and the same reductions (rs and the BF16 image are their
+// bits), and the token's int8 image for the hc down product (prefill/i8_gemm.hpp): one scale over its D values.
+template <bool WRITE>
+__global__ void __launch_bounds__(256 * HC) gr_norm_q_kernel(float* __restrict__ R, const float* __restrict__ bo,
+                                                             const float* __restrict__ inj, int64_t inj_ld,
+                                                             const float* __restrict__ w, float eps,
+                                                             float* __restrict__ rs_out, uint16_t* __restrict__ xn16,
+                                                             int8_t* __restrict__ xq, float* __restrict__ xs) {
+    __shared__ float sh[HC * 8];
+    __shared__ float shm[HC * 8];
+    const int64_t t = blockIdx.x;
+    const int c = threadIdx.x >> 8, gt = threadIdx.x & 255, lane = threadIdx.x & 31, wg = gt >> 5;
+    const int64_t row = t * HC + c;
+    float* r = R + row * N;
+    float sc = 0.0f;
+    if (WRITE) sc = 2.0f * sigm(inj[t * inj_ld + c] / (float) HC);
+    float v[GRW_PER];
+    float ss = 0.0f;
+    int k = 0;
+#pragma unroll
+    for (int d = gt; d < N; d += 256, ++k) {
+        float x = r[d];
+        if (WRITE) {
+            x = fmaf(bo[t * N + d], sc, x);
+            r[d] = x;
+        }
+        v[k] = x;
+        ss += x * x;
+    }
+    // block_sum over the group's eight warps, in block_sum's order
+    ss = warp_sum(ss);
+    if (lane == 0) sh[c * 8 + wg] = ss;
+    __syncthreads();
+    float tot = lane < 8 ? sh[c * 8 + lane] : 0.0f;
+    tot = warp_sum(tot);
+    const float rs = rsqrtf(tot / (float) N + eps);
+    if (gt == 0) rs_out[row] = rs;
+    float amax = 0.0f;
+    k = 0;
+#pragma unroll
+    for (int d = gt; d < N; d += 256, ++k) {
+        const float x = v[k] * rs * w[c * N + d];
+        v[k] = x;
+        xn16[row * N + d] = bf(x);
+        amax = fmaxf(amax, fabsf(x));
+    }
+    amax = warp_max(amax);
+    if (lane == 0) shm[c * 8 + wg] = amax;
+    __syncthreads();
+    amax = shm[0];
+#pragma unroll
+    for (int i = 1; i < HC * 8; ++i) amax = fmaxf(amax, shm[i]);
+    const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+    k = 0;
+#pragma unroll
+    for (int d = gt; d < N; d += 256, ++k)
+        xq[t * D + c * N + d] = (int8_t) max(-127, min(127, __float2int_rn(v[k] * inv)));
+    if (threadIdx.x == 0) xs[t] = amax / 127.0f;
+}
 __global__ void gr_silu_kernel(const float* __restrict__ lo, uint16_t* __restrict__ lo16, uint16_t* __restrict__ lo16_lo,
                                int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -653,6 +713,14 @@ void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_l
     gr_write_norm_rs_kernel<<<(unsigned) (T * HC), 256, 0, (cudaStream_t) stream>>>(R, bo, inj, inj_ld, w_norm_next, eps,
                                                                                       rs, xn16, xn16_lo);
     check("gr_write_norm_rs");
+}
+void gr_norm_q(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm, float eps, float* rs,
+               uint16_t* xn16, int8_t* xq, float* xs, int64_t T, void* stream) {
+    if (bo != nullptr)
+        gr_norm_q_kernel<true><<<(unsigned) T, 256 * HC, 0, (cudaStream_t) stream>>>(R, bo, inj, inj_ld, w_norm, eps, rs, xn16, xq, xs);
+    else
+        gr_norm_q_kernel<false><<<(unsigned) T, 256 * HC, 0, (cudaStream_t) stream>>>(R, bo, inj, inj_ld, w_norm, eps, rs, xn16, xq, xs);
+    check("gr_norm_q");
 }
 void gr_silu(const float* lo, uint16_t* lo16, int64_t T, void* stream, uint16_t* lo16_lo) {
     gr_silu_kernel<<<blocks_for(T * LR), 256, 0, (cudaStream_t) stream>>>(lo, lo16, lo16_lo, T * LR);

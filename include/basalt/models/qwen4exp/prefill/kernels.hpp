@@ -32,6 +32,10 @@ constexpr int64_t kUpMixMinT = 33;
 bool gr_up_mix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const float* rs, const float* w_norm,
                float* mixed, uint16_t* mixed16, int64_t T, void* stream, uint16_t* mixed_h = nullptr,
                uint16_t* mixed16_lo = nullptr);
+/// gr_norm_rs (bo null) or gr_write_norm_rs (bo given) - the same R, rs and BF16 image - with the token's int8 image
+/// of the normed rows (D values) into codes xq [T][D] and scales xs [T] (prefill/i8_gemm.hpp's plane).
+void gr_norm_q(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm, float eps, float* rs,
+               uint16_t* xn16, int8_t* xq, float* xs, int64_t T, void* stream);
 /// F-2: gr_write, then gr_norm_rs of the next half (its norm weights) over the rows just written - the same bits as
 /// the two calls, without reading R back.
 void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next, float eps,

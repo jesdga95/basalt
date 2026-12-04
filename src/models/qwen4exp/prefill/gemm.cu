@@ -239,7 +239,8 @@ void Gemm::i8_multi(const uint16_t* X, int x_type, int64_t T, int64_t K, const I
         basalt::log::error("basalt", "prefill i8: %lld x %lld activations past the bound plane", (long long) T, (long long) K);
         std::exit(1);
     }
-    prefill::i8::quantize(X, x_type == 1 ? prefill::i8::In::F16 : prefill::i8::In::BF16, T, K, K, i8_act_, stream_);
+    if (X != nullptr)
+        prefill::i8::quantize(X, x_type == 1 ? prefill::i8::In::F16 : prefill::i8::In::BF16, T, K, K, i8_act_, stream_);
     prefill::i8::Segment seg[prefill::i8::kMaxSegments];
     for (int i = 0; i < n; ++i)
         seg[i] = {outs[i].codes, outs[i].N, outs[i].Y, outs[i].ldy > 0 ? outs[i].ldy : outs[i].N, (const float*) outs[i].scales};
