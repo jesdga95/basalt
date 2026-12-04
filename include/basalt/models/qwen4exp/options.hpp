@@ -83,7 +83,7 @@ struct Options : CommonOptions {
     /// Names the model's draft layer when it has one (the file); empty means no drafter.
     std::string mtp;
     std::string dflash2;          ///< the pack whose `dflash2` section is the drafter (set instead of `mtp`)
-    std::string drafter;          ///< --drafter: mtp or dflash2 (empty: the block drafter when the pack has one)
+    std::string drafter;          ///< --drafter: mtp or dflash2 (empty: the block drafter when the pack has one and runs on one card)
     int64_t mtp_window = 32768;   ///< the draft layer attends to the last N cells (0 = every cell)
     /// The share (0..1) of each layer's distinct missed experts the GPU reads over PCIe from the pinned arena while the
     /// CPU computes the rest (host-planned verify windows).  Set from the startup link probe.
