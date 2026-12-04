@@ -1029,6 +1029,166 @@ __global__ void __launch_bounds__(32) dense_tc_l2_kernel(const uint8_t* __restri
 #endif
 }
 
+// The int8-row form for a window of more columns than one mma takes: one launch, each 16-row tile (or a matrix pair's
+// tiles) read once into shared memory, and every column group of 8 over it by a warp of its own. A warp keeps the
+// partial sums of all the roles of the layout the window's shape takes alone (dense_tc_tile_block's eight warps,
+// dense_tc_one_block's 24, dense_tc_block's 4 or 8) - role (hb, q) takes the 32-value blocks 16 u + 4 hb + i of the
+// 512-value chunks u = q mod Q, in order - and adds them in that layout's order, so every column has the bits of a
+// launch of its columns alone (and of one column alone).
+enum WideTree { kWideTile = 0, kWideOne = 1, kWideS1 = 2, kWideS2 = 3 };
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+template<int Q, int TREE>
+__device__ __forceinline__ float wide_tree(const float (&r)[4][Q]) {
+    if constexpr (TREE == kWideTile) {
+        return ((r[0][0] + r[0][1]) + (r[1][0] + r[1][1])) + ((r[2][0] + r[2][1]) + (r[3][0] + r[3][1]));
+    } else if constexpr (TREE == kWideOne) {
+        float h[4];
+#pragma unroll
+        for (int hb = 0; hb < 4; ++hb) {
+            float v = r[hb][0];
+#pragma unroll
+            for (int q = 1; q < Q; ++q) v += r[hb][q];
+            h[hb] = v;
+        }
+        return (h[0] + h[1]) + (h[2] + h[3]);
+    } else if constexpr (TREE == kWideS1) {
+        return ((r[0][0] + r[1][0]) + r[2][0]) + r[3][0];
+    } else {
+        const float v0 = ((r[0][0] + r[1][0]) + r[2][0]) + r[3][0];
+        const float v1 = ((r[0][1] + r[1][1]) + r[2][1]) + r[3][1];
+        return v0 + v1;
+    }
+}
+#endif
+template<int Q, int TREE, int NW>
+__global__ void __launch_bounds__(NW * 32) dense_tc_wide_kernel(PairMat m0, PairMat m1, const uint8_t* __restrict__ x,
+                                                               int n_in, int ncols, int nslot) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    extern __shared__ __align__(128) uint8_t smem[];
+    uint64_t* bar = reinterpret_cast<uint64_t*>(smem);
+    float* part = reinterpret_cast<float*>(smem + 128);
+    uint8_t* slots = smem + 128 + NW * Q * 512;
+    const int tid = threadIdx.x, wp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+    const int blk = (int) blockIdx.x, nblk = (int) gridDim.x;
+    const int nchunk = n_in / 512, nb32 = n_in / 32, row_bytes = n_in, stride = n_in + 16, tb = 16 * stride;
+    const int nt0 = (m0.n_out + 15) / 16, ntiles = nt0 + (m1.n_out + 15) / 16;
+    const int mine = blk < ntiles ? (ntiles - 1 - blk) / nblk + 1 : 0;
+    const size_t xrow = (size_t) nb32 * kQ81;
+    const int ngroups = (ncols + 7) / 8;
+    auto issue = [&](int i) {   // tile i of the block into slot i % nslot (the rows past n_out not copied)
+        const int tile = blk + i * nblk;
+        const bool second = tile >= nt0;
+        const PairMat& m = second ? m1 : m0;
+        const int lt = second ? tile - nt0 : tile;
+        const int nr = min(16, m.n_out - lt * 16);
+        const uint32_t sb = (uint32_t) __cvta_generic_to_shared(slots + (size_t) (i % nslot) * tb);
+        const uint32_t bb = (uint32_t) __cvta_generic_to_shared(bar + (i % nslot));
+        asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(bb), "r"((uint32_t) (nr * row_bytes)) : "memory");
+        // a row each into a padded stride: the eight rows a fragment read takes sit in different banks
+        for (int r = 0; r < nr; ++r)
+            asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
+                         ::"r"(sb + (uint32_t) (r * stride)), "l"(m.w + (size_t) (lt * 16 + r) * row_bytes), "r"((uint32_t) row_bytes), "r"(bb) : "memory");
+    };
+    if (tid == 0) {
+        for (int q = 0; q < nslot; ++q)
+            asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" ::"r"((uint32_t) __cvta_generic_to_shared(bar + q)));
+        asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+        for (int i = 0; i < nslot && i < mine; ++i) issue(i);
+    }
+    __syncthreads();
+    pdl_wait();
+    for (int i = 0; i < mine; ++i) {
+        const int tile = blk + i * nblk;
+        const bool second = tile >= nt0;
+        const PairMat& m = second ? m1 : m0;
+        const int row0 = (second ? tile - nt0 : tile) * 16;
+        {
+            uint32_t done = 0;
+            const uint32_t bb = (uint32_t) __cvta_generic_to_shared(bar + (i % nslot)), par = (uint32_t) (i / nslot) & 1u;
+            do {
+                asm volatile("{\n .reg .pred p;\n mbarrier.try_wait.parity.shared::cta.b64 p, [%1], %2;\n"
+                             " selp.u32 %0, 1, 0, p;\n}" : "=r"(done) : "r"(bb), "r"(par) : "memory");
+            } while (!done);
+        }
+        // rows past n_out read the slot's stale bytes: finite or not, they are never stored
+        const uint8_t* rowA = slots + (size_t) (i % nslot) * tb + g * stride;
+        const uint8_t* rowB = rowA + 8 * stride;
+        const float* scale = reinterpret_cast<const float*>(m.w + (size_t) m.n_out * row_bytes);
+        // a warp is one 32-value block lane group hb of one column group; the four hb warps of a group hand their
+        // partial sums over shared memory and each finishes one of the four values a thread holds
+        const int hb = wp & 3, gslot = wp >> 2;
+        for (int cg0 = 0; cg0 < ngroups; cg0 += NW / 4) {
+            const int cg = cg0 + gslot;
+            const bool act = cg < ngroups;
+            const int nc = min(8, ncols - cg * 8);
+            if (act) {
+                const uint8_t* xg = x + (size_t) cg * 8 * xrow;
+                float acc[Q][4];
+#pragma unroll
+                for (int q = 0; q < Q; ++q)
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) acc[q][e] = 0.0f;
+                for (int u0 = 0; u0 < nchunk; u0 += Q) {
+#pragma unroll
+                    for (int q = 0; q < Q; ++q) {
+                        const int u = u0 + q;
+                        if (u >= nchunk) break;
+#pragma unroll
+                        for (int i4 = 0; i4 < 4; ++i4) {
+                            const int k = 16 * u + 4 * hb + i4;
+                            uint32_t b0 = 0, b1 = 0;
+                            if (g < nc) {
+                                const uint8_t* xb = xg + ((size_t) g * nb32 + k) * kQ81;
+                                b0 = __ldg(reinterpret_cast<const unsigned int*>(xb + 4) + t);
+                                b1 = __ldg(reinterpret_cast<const unsigned int*>(xb + 20) + t);
+                            }
+                            float d8[2];
+#pragma unroll
+                            for (int e = 0; e < 2; ++e) {
+                                const int col = 2 * t + e;
+                                d8[e] = col < nc ? __low2float(__ldg(reinterpret_cast<const half2*>(
+                                                       xg + ((size_t) col * nb32 + k) * kQ81)))
+                                                 : 0.0f;
+                            }
+                            int d[4];
+                            mma_k32(d, ld32(rowA + 32 * k + 4 * t), ld32(rowB + 32 * k + 4 * t),
+                                    ld32(rowA + 32 * k + 16 + 4 * t), ld32(rowB + 32 * k + 16 + 4 * t), b0, b1);
+#pragma unroll
+                            for (int e = 0; e < 4; ++e) acc[q][e] = fmaf(d8[e & 1], (float) d[e], acc[q][e]);
+                        }
+                    }
+                }
+#pragma unroll
+                for (int q = 0; q < Q; ++q)
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) part[((wp * Q + q) * 4 + e) * 32 + lane] = acc[q][e];
+            }
+            __syncthreads();
+            if (act) {
+                const int e = hb;   // this warp finishes value e
+                float r[4][Q];
+#pragma unroll
+                for (int h = 0; h < 4; ++h)
+#pragma unroll
+                    for (int q = 0; q < Q; ++q) r[h][q] = part[((((gslot * 4 + h) * Q + q) * 4) + e) * 32 + lane];
+                const int row = row0 + g + (e >= 2 ? 8 : 0), col = 2 * t + (e & 1);
+                if (col < nc && row < m.n_out)
+                    m.y[(size_t) (cg * 8 + col) * m.n_out + row] = __fmul_rn(wide_tree<Q, TREE>(r), __ldg(scale + row));
+            }
+            __syncthreads();   // the partial sums are free again
+        }
+        if (i == mine - 1) pdl_launch_dependents();
+        __syncthreads();   // every warp is done with the slot
+        if (tid == 0 && i + nslot < mine) {
+            asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+            issue(i + nslot);
+        }
+    }
+#elif defined(__CUDA_ARCH__)
+    __trap();
+#endif
+}
+
 template<int TYPE, int S, int MT, int KS>
 size_t smem_bytes() {
     return (size_t) S * 16 * MT * row_stride(KS * Fmt<TYPE>::SB) + (size_t) MT * KS * 4 * 16 * kMaxCols * 4;
@@ -1158,6 +1318,42 @@ void launch(const void* w, const void* x, float* y, int n_in, int n_out, int nco
     }
 }
 
+// the wide int8-row launch (dense_tc_wide_kernel) of one matrix (m1.n_out 0) or a pair; the tree as the shape takes
+// it alone
+template<int Q, int TREE, int NW>
+void launch_wide(PairMat m0, PairMat m1, const void* x, int n_in, int ncols, cudaStream_t s) {
+    const int tb = 16 * (n_in + 16), pb = NW * Q * 512, nslot = 128 + pb + 2 * tb <= 99 * 1024 ? 2 : 1;
+    const int smem = 128 + pb + nslot * tb;
+    static std::atomic<bool> attr[64];
+    const int dev = opt_in_device("dense_tc_wide");
+    if (!attr[dev].load(std::memory_order_acquire)) {
+        opt_in_check(cudaFuncSetAttribute(dense_tc_wide_kernel<Q, TREE, NW>, cudaFuncAttributeMaxDynamicSharedMemorySize, 99 * 1024),
+                     "dense_tc_wide");
+        attr[dev].store(true, std::memory_order_release);
+    }
+    int occ = 0;
+    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, dense_tc_wide_kernel<Q, TREE, NW>, NW * 32, smem);
+    if (occ < 1) occ = 1;
+    const int ntiles = (m0.n_out + 15) / 16 + (m1.n_out + 15) / 16;
+    const int grid = ntiles < occ * sm_count() ? ntiles : occ * sm_count();
+    launch_pdl(dense_tc_wide_kernel<Q, TREE, NW>, dim3((unsigned) grid), dim3(NW * 32), (size_t) smem, s, m0, m1,
+               (const uint8_t*) x, n_in, ncols, nslot);
+}
+// the int8-row form takes the wide launch past kMaxCols columns where its tile fits in shared memory
+bool wide_ok(int type, const void* w, const void* x, int n_in) {
+    return type == kNativeI8Row && n_in % 512 == 0 && 128 + 24 * 1024 + 16 * (n_in + 16) <= 99 * 1024 && ((uintptr_t) w & 15) == 0 &&
+           ((uintptr_t) x & 3) == 0;
+}
+// one matrix: the tree of the layout launch<kNativeI8Row> picks for the shape
+void launch_wide_one(const void* w, const void* x, float* y, int n_in, int n_out, int ncols, cudaStream_t s) {
+    const PairMat m0{(const uint8_t*) w, y, kNativeI8Row, n_out}, m1{(const uint8_t*) w, y, kNativeI8Row, 0};
+    if (one_ok<kNativeI8Row>(w, n_in, n_out)) return launch_wide<6, kWideOne, 8>(m0, m1, x, n_in, ncols, s);
+    if (2 * 16 * (n_in / 256) * Fmt<kNativeI8Row>::SB <= 90 * 1024) return launch_wide<2, kWideTile, 16>(m0, m1, x, n_in, ncols, s);
+    const bool few = (n_out + 15) / 16 < sm_count();
+    if (n_in % 1024 == 0 && few) return launch_wide<2, kWideS2, 16>(m0, m1, x, n_in, ncols, s);
+    launch_wide<1, kWideS1, 16>(m0, m1, x, n_in, ncols, s);
+}
+
 #endif
 }  // namespace
 #ifndef FZ_DEV_ONLY   // host side: another translation unit (the mid chain) takes only the device code
@@ -1220,6 +1416,15 @@ static void dense_tc_tile(int type, const void* w, const void* x, float* y, int 
 // A window of more columns than one mma takes runs in tiles of kMaxCols columns, each column its own dots (the weights
 // come from L2 after the first tile): a column's bits do not depend on its tile.
 void dense_tc(int type, const void* w, const void* x, float* y, int n_in, int n_out, int ncols, void* stream) {
+    if (ncols > kMaxCols && wide_ok(type, w, x, n_in) && dense_tc_supported(type, n_in, n_out, w)) {
+        launch_wide_one(w, x, y, n_in, n_out, ncols, (cudaStream_t) stream);
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) {
+            basalt::log::error("basalt", "dense_tc wide: %s", cudaGetErrorString(e));
+            std::exit(1);
+        }
+        return;
+    }
     const size_t xrow = (size_t) (n_in / 32) * 36;   // a q8_1 row
     for (int c0 = 0; c0 < std::max(ncols, 1); c0 += kMaxCols)
         dense_tc_tile(type, w, (const uint8_t*) x + (size_t) c0 * xrow, y + (size_t) c0 * n_out, n_in, n_out,
@@ -1285,6 +1490,18 @@ static void dense_tc_pair_tile(int t0, const void* w0, float* y0, int n_out0, in
 
 void dense_tc_pair(int t0, const void* w0, float* y0, int n_out0, int t1, const void* w1, float* y1, int n_out1,
                    const void* x_q8_1, int n_in, int ncols, void* stream) {
+    // a pair of int8-row matrices past kMaxCols columns: the wide launch over both, dense_tc_pair_block's tree
+    if (ncols > kMaxCols && t0 == kNativeI8Row && t1 == kNativeI8Row && wide_ok(t0, w0, x_q8_1, n_in) &&
+        wide_ok(t1, w1, x_q8_1, n_in) && dense_tc_pair_supported(t0, t1, n_in)) {
+        const PairMat m0{(const uint8_t*) w0, y0, t0, n_out0}, m1{(const uint8_t*) w1, y1, t1, n_out1};
+        launch_wide<2, kWideTile, 16>(m0, m1, x_q8_1, n_in, ncols, (cudaStream_t) stream);
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) {
+            basalt::log::error("basalt", "dense_tc_pair wide: %s", cudaGetErrorString(e));
+            std::exit(1);
+        }
+        return;
+    }
     const size_t xrow = (size_t) (n_in / 32) * 36;
     for (int c0 = 0; c0 < std::max(ncols, 1); c0 += kMaxCols)
         dense_tc_pair_tile(t0, w0, y0 + (size_t) c0 * n_out0, n_out0, t1, w1, y1 + (size_t) c0 * n_out1, n_out1,
