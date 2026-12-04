@@ -48,6 +48,7 @@ sstore = {}                           # slot -> the stream its storage holds (s0
 pms = "--pms" in args                 # a run that extends an earlier prompt re-reads next to nothing (0.4 ms), else 500 ms
 seen = []                             # prompts (as id lists) of earlier runs
 keep = "--reuse" in args              # a conversation cache: a prompt reuses the longest start some earlier stream had
+share_head = "--share-head" in args   # PMATCH reports the head a conversation shares with a prompt it does not continue
 held = []                             # streams (prompt + tokens read so far) of earlier requests
 def lcp(a, b):
     k = 0
@@ -110,7 +111,12 @@ held_slot = {}       # slot -> the ids its idle conversation holds
 def match(b, ids):   # what a slot's idle conversation continues of a prompt: its whole stream when that starts the
     # prompt, else 0 - a shared head alone is another conversation, as the engine reports it
     h = held_slot.get(b, [])
-    return len(h) if h and len(h) < len(ids) and ids[:len(h)] == h else 0
+    if h and len(h) < len(ids) and ids[:len(h)] == h:
+        return len(h)
+    if share_head:              # unless asked: the head it shares, a conversation that holds more than the prompt covers
+        k = lcp(h, ids)
+        return k if 0 < k < len(ids) - 1 and k < len(h) else 0
+    return 0
 lp_top = {}          # slot (None: solo) -> the request's logprobs=K
 def lp_fields(t, k):
     return f"{t} -0.25" + "".join(f" {t if i == 0 else 32 + i}:{-0.25 - 2 * i}" for i in range(k))
@@ -323,12 +329,22 @@ class PickSlot(unittest.TestCase):
         e.slot_busy = [False] * 3
         self.assertEqual(self.pick(e, [1, 2, 3]), 1)                 # a held prompt is never the WHOLE prompt
 
+    def test_a_partial_match_does_not_outrank_a_slot_that_holds_nothing(self):
+        e = self.engine(2)
+        e.slot_held = [4000, 0]                     # slot 0 holds a large idle conversation, slot 1 holds nothing
+        e.slot_used = [0.0, 5.0]
+        prompt = [1, 2, 3] + [9] * 37
+        self.assertEqual(e.pick_slot([3, 0], len(prompt)), 1)        # 3 of its 40 tokens: a shared head, not a continuation
+        self.assertEqual(e.pick_slot([4000, 0], 4040), 0)            # all 4000: the conversation's own slot
+        self.assertEqual(e.pick_slot([3, 0], len(prompt), "s"), 1)   # and the session's own slot does not change that
+
 
 class ParallelService(unittest.TestCase):
     """The real ProcessEngine and Service over HTTP, the fake engine behind them."""
 
     def start(self, slots, fit=None, slot_cache=False, fail=False, ready=None, multi=None, drafts=False, counts=False,
-              nopp=False, reuse=False, slot0_solo=False, solo_any=False, pms=False, windows=False, bwait=0, continuous=False):
+              nopp=False, reuse=False, slot0_solo=False, solo_any=False, pms=False, windows=False, bwait=0,
+              continuous=False, share_head=False):
         self.tmp = tempfile.TemporaryDirectory()
         script = Path(self.tmp.name) / "fake_engine.py"
         script.write_text(FAKE_BATCH, encoding="utf-8")
@@ -349,6 +365,7 @@ class ParallelService(unittest.TestCase):
         extra += ["--windows"] if windows else []
         extra += ["--bwait", str(bwait)] if bwait else []
         extra += ["--continuous"] if continuous else []
+        extra += ["--share-head"] if share_head else []
         with mock.patch.object(subprocess, "Popen",
                                lambda cmd, **kw: real([sys.executable, str(script), *cmd[1:]], **kw)):
             self.engine = ProcessEngine("basalt", extra)
@@ -945,6 +962,19 @@ class ParallelService(unittest.TestCase):
         slots = [r[1] for r in reqs]
         self.assertEqual(sorted(set(slots)), ["0", "1"])
         self.assertEqual(slots[2:], slots[:2] * 3, slots)         # each conversation returns to its own slot
+
+    def test_a_short_request_beside_a_large_idle_conversation_keeps_its_kv(self):
+        self.start(2, reuse=True, slot_cache=True, slot0_solo=True, solo_any=True, share_head=True, ready=200000)
+        a = [{"role": "user", "content": "conversation A " + "a" * 20000}, {"role": "assistant", "content": "ok, done."}]
+        size = self.convo(a, "first")["prompt_tokens"]
+        # another conversation, short, sharing only the chat template's head with A's: the engine says it covers that head
+        u = self.convo([{"role": "user", "content": "short question"}], "beside")
+        self.assertLess(u["prompt_tokens_details"]["cached_tokens"], 100, u)
+        u = self.convo(a, "after the short one")
+        self.assertTrue(self.kept(u, size), (u, size))            # the long conversation kept its K/V
+        slots = [x.split()[1] for x in self.log.read_text().splitlines() if not x.startswith("YIELD")]
+        self.assertNotEqual(slots[0], slots[1], slots)            # the short one took the slot holding nothing
+        self.assertEqual(slots[2], slots[0], slots)               # and the long one came back to its own
 
     def test_a_third_conversation_evicts_the_least_recently_used_slot(self):
         self.start(2, reuse=True, slot_cache=True, slot0_solo=True, ready=200000)

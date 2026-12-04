@@ -1928,13 +1928,18 @@ class ProcessEngine:
         prompt continues first (the longest held prefix - a conversation stays where its K/V sits), then an unowned
         slot (the longest held prefix, else an empty one, then the least recently used), then the session's other
         own slot, and only then another session's: that owner lost its conversation.  None when none is free.
+        A prompt continues a slot's conversation only when it covers everything that slot holds: one that shares a
+        head with a longer idle conversation saves a few tokens and would cost that conversation its K/V.
         Read-only: `claim_slot` records the choice."""
         free = [b for b in self.slot_order if not self.slot_busy[b]]
         if not free:
             return None
 
         def held_prefix(b):
-            return meet[b] if 0 < meet[b] < size else 0
+            # all of what the slot holds, or nothing: a prompt that shares a head with a longer idle conversation would
+            # read a few tokens less and cost that conversation its K/V, so the slot holding nothing goes first
+            m = meet[b]
+            return m if 0 < m < size and m >= self.slot_held[b] else 0
 
         def best(pool: list[int]) -> int:
             top = max(pool, key=held_prefix)
