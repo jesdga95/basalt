@@ -14,3 +14,9 @@ __pycache__/
 /mtp/
 /.ccache/
 .DS_Store
+
+# The local serving configs: they name the paths and the ports this machine runs, so they are
+# not part of the project.
+/configs/
+/basalt_config.json
+/basalt_config.json.*

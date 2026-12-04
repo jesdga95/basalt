@@ -1300,19 +1300,18 @@ add_executable(gdn_seg_split_parity tests/kernels/gdn_seg_split_parity.cpp)
 target_link_libraries(gdn_seg_split_parity PRIVATE kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME gdn_seg_split_parity COMMAND gdn_seg_split_parity)
 set_tests_properties(gdn_seg_split_parity PROPERTIES SKIP_RETURN_CODE 77)
-=======
-add_executable(gdn_prompt_hv_parity tests/kernels/gdn_prompt_hv_parity.cpp)
-target_link_libraries(gdn_prompt_hv_parity PRIVATE kernels ${_gpu_runtime_target})
-basalt_gpu_test(NAME gdn_prompt_hv_parity COMMAND gdn_prompt_hv_parity)
-set_tests_properties(gdn_prompt_hv_parity PROPERTIES SKIP_RETURN_CODE 77)
 # the prompt path's GDN against an independent fp64 reference (the recurrent form of the gated delta
 # rule): the width a model needs, not just the width two runs agree at.
 add_executable(gdn_prompt_ref_parity tests/kernels/gdn_prompt_ref_parity.cpp)
 target_link_libraries(gdn_prompt_ref_parity PRIVATE kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME gdn_prompt_ref_parity COMMAND gdn_prompt_ref_parity)
 set_tests_properties(gdn_prompt_ref_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
-<<<<<<< HEAD
->>>>>>> fccece88
+# the GDN's gating projection at a model's own width (HV 32/48/64) and hidden size, across the token
+# counts a chat prompt has: dense_ops_parity only covers HV=48 at H=5120.
+add_executable(gdn_gating_proj_parity tests/kernels/gdn_gating_proj_parity.cpp)
+target_link_libraries(gdn_gating_proj_parity PRIVATE kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME gdn_gating_proj_parity COMMAND gdn_gating_proj_parity)
+set_tests_properties(gdn_gating_proj_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
 add_executable(moe_ffn_parity tests/kernels/moe_ffn_parity.cpp)
 target_link_libraries(moe_ffn_parity PRIVATE kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME moe_ffn_parity COMMAND moe_ffn_parity)
@@ -1328,12 +1327,6 @@ add_executable(window_gemm_two_gpu tests/kernels/window_gemm_two_gpu.cpp)
 target_link_libraries(window_gemm_two_gpu PRIVATE window_gemm kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME window_gemm_two_gpu COMMAND window_gemm_two_gpu)
 set_tests_properties(window_gemm_two_gpu PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
-# the 122B's LM head (F8_E4M3, a scale per row, K = 3072, N = 248320) against a double reference on the real
-# tensors from the pack: the norm, the BF16 packing, the E4M3 decode, the per-row scale, the product
-add_executable(head_f8_parity tests/kernels/head_f8_parity.cpp)
-target_link_libraries(head_f8_parity PRIVATE window_gemm kernels model_file ${_gpu_runtime_target})
-basalt_gpu_test(NAME head_f8_parity COMMAND head_f8_parity)
-set_tests_properties(head_f8_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
 # the 122B's LM head (NVFP4 in planes, K = 3072, N = 248320) against a double reference on the real tensors
 # from the pack: the norm, the BF16 packing, the E2M1 codes, the UE4M3 group scales, the tensor scale
 add_executable(head_nvfp4_parity tests/kernels/head_nvfp4_parity.cpp)

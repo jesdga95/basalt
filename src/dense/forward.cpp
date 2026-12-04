@@ -675,7 +675,7 @@ void chunk_ffn(Model& m, const Layer& L, int T, cudaStream_t s) {
         // match it or the two paths answer differently: the shared expert is deleted in the chunk
         // path alone, and the model then answers fluent nonsense over HTTP.
         if (const float* ds = post_scale(L.down)) kernels::scale_values(b.tmp, ds, (int64_t) T * H, s);
-        moe_apply(m, L, residual(b), b.xn, b.tmp, T, s); (dense: the shared expert's scale is applied once, not twice)
+        moe_apply(m, L, residual(b), b.xn, b.tmp, T, true, s);
         return;
     }
     if (all_nvfp4({&L.gate, &L.up, &L.down})) {
@@ -1580,7 +1580,7 @@ void mtp_body(Model& m, SessionState& st, const float* hid, const int32_t* tok, 
     mtp_input(m, b.tmp, hid, b.cat, n, s);
     prod(m, d.fc, wact(m, b.cat, d.fc.type, 2 * H, n, s), b.tmp, n, s);
     kernels::to_bf16(b.tmp, b.x, (int64_t) n * H, s);
-    win_attn(m, d.layer, st.mtp_kc, st.mtp_vc, n, c0, s, mtp_cells(st), {}, b.dpos0, b.dpos);
+    win_attn(m, d.layer, st.mtp_kc, st.mtp_vc, n, c0, s, mtp_cells(st), {}, nullptr, b.dpos0, b.dpos);
     if (out) {
         win_ffn(m, d.layer, n, s);
         // the head's first rows (scaled), of which the last is read: the drafter's pick is a proposal, so it scores fewer rows
