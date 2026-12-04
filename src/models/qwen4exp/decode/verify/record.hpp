@@ -56,7 +56,10 @@ struct Verifier::WindowRecorder {
     // each hyper-connection read (and the FFN read's router) as one kernel; the next read's w_norm is prefetched into
     // L2 at its end
     // (the fused read is built for Flash-Next's widths only)
-    const bool dec_hc = kernels::hc_fused_supported() && basalt::models::qwen4exp::shape_is_flash() && !g.dense();
+    // the fused read: Flash-Next's widths, and the 2048-wide shape's build of it (no router there)
+    const bool dec_hc = kernels::hc_fused_supported() && !g.dense() &&
+                        (basalt::models::qwen4exp::shape_is_flash() ||
+                         basalt::models::qwen4exp::shape_index() == basalt::models::qwen4exp::kA3bShape);
     // the dense chain's kernels (pdl.hpp) may start during the previous kernel's tail.  Only where that previous kernel
     // is one of them or another plain kernel; never with the profile's stamps.
     const bool pdl = v_.pdl_rec_ && !v_.prof_on_;

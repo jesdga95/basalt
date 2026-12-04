@@ -250,8 +250,8 @@ the same [sources](configuration/image-sources.md):
 | Anthropic | `{"type": "video", "source": {"type": "base64", "media_type": "video/mp4", "data": "..."}}`, or a `url` source |
 
 Frames are sampled as the model's own processor samples them: 2 a second, 4 to 768, evenly spaced. A part may set `fps` (up to 60)
-and `max_frames` (4 to 768). All frames are scaled to one size so the whole video fits `video-max-tokens` (default 8192 image
-tokens), and each pair of frames is read as one picture with its time in the prompt. Audio and rotation metadata are not read: a
+and `max_frames` (4 to 768). All frames are scaled to one size so the whole video fits `video-max-tokens` (default the model's own
+video budget, 12,288 image tokens for Qwen4-35B-A3B, else 8192), and each pair of frames is read as one picture with its time in the prompt. Audio and rotation metadata are not read: a
 phone's portrait clip arrives sideways.
 
 Decoding uses FFmpeg 6, 7, 8 or 9 from the machine ([platforms](platforms.md#ffmpeg-for-video)). At start the server prints

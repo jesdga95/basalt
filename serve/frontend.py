@@ -479,10 +479,12 @@ def _keep_tool_result_wrap(content, tags: dict[str, str], matcher=None):
             [{**content[-1], "text": wrap(texts[-1], False, True)}])
 
 
-def mark_think_literals(messages: list[dict], tools: list[dict] | None, tags: dict[str, str] = LITERAL_TAGS):
+def mark_think_literals(messages: list[dict], tools: list[dict] | None, tags: dict[str, str] = LITERAL_TAGS,
+                        strict: bool = False):
     """(messages, tools, changed) with literal tags in their text swapped for `tags`' marks; unchanged objects come
     back when there are none. An assistant message opening with a whole <think>...</think> block keeps it, and its
-    answer keeps the tool tags of a call a client replays; its thinking keeps every tag as text."""
+    answer keeps the tool tags of a call a client replays; its thinking keeps every tag as text. `strict`: no
+    message keeps a tag, as in an encoder that reads all message text as data."""
     tags_m = _matcher_for(tags)
     pat, prefix, single_pass = tags_m
     if pat is None or (not _has_tag_with(messages, pat, prefix) and not _has_tag_with(tools, pat, prefix)):
@@ -493,7 +495,7 @@ def mark_think_literals(messages: list[dict], tools: list[dict] | None, tags: di
     for m in messages:
         m = dict(m)
         content = m.get("content")
-        assistant = m.get("role") == "assistant"
+        assistant = m.get("role") == "assistant" and not strict
         if assistant:
             if own_m is None:
                 own_m = _matcher_for(own)
@@ -507,11 +509,11 @@ def mark_think_literals(messages: list[dict], tools: list[dict] | None, tags: di
                 m[k] = _mark_deep_with(v, tags, pat, prefix, single_pass)
             else:
                 m[k] = _mark_deep_with(v, mine, m_pat, m_pref, m_sp)
-        if m.get("role") == "user":
+        if m.get("role") == "user" and not strict:
             kept = _keep_tool_result_wrap(content, tags, tags_m)
             if kept is not None:
                 m["content"] = kept
-        if m.get("role") == "assistant" and isinstance(content, str) and content.lstrip().startswith("<think>") \
+        if assistant and isinstance(content, str) and content.lstrip().startswith("<think>") \
                 and "</think>" in content:
             i, j = content.index("<think>") + len("<think>"), content.index("</think>")
             m["content"] = (content[:i] + _mark_with(content[i:j], own, m_pat, m_pref, m_sp) + "</think>" +
@@ -1419,6 +1421,9 @@ class OutputParser(CodeTracker):
         self._reset_track()          # code fence, current line, backtick runs and indented-block state
         self._reset_scan()
 
+    trim_newlines = True        # newlines after </think> and before a call are not the answer's text (those after a call never are)
+    call_in_reasoning = True    # a call written inside the thinking ends it (Qwen's own parsers take one)
+
     _call_parts: list[str] | None = None
     _call_has_end: bool = False
     _call_check: bool = False
@@ -1731,7 +1736,7 @@ class OutputParser(CodeTracker):
         while True:
             if self.state == "reasoning":
                 i = self.buf.find(THINK_END)
-                c = self.buf.find(CALL_START)
+                c = self.buf.find(CALL_START) if self.call_in_reasoning else -1
                 if 0 <= c and (i < 0 or c < i):
                     # A call the model wrote inside its thinking ends the thinking, as Qwen's own parsers take one:
                     # at the start of a line, outside code, with the `\n<function=` behind it. A tag the thinking
@@ -1754,7 +1759,7 @@ class OutputParser(CodeTracker):
                     self._reset_track()
                     continue
                 if i < 0:
-                    keep = self._hold(self.buf, (THINK_END, CALL_START))
+                    keep = self._hold(self.buf, (THINK_END, CALL_START) if self.call_in_reasoning else (THINK_END,))
                     if len(self.buf) > keep:
                         out.append(self._reasoning(self.buf[:len(self.buf) - keep]))
                         self.buf = self.buf[len(self.buf) - keep:]
@@ -1772,7 +1777,7 @@ class OutputParser(CodeTracker):
                 if i:
                     out.append(self._reasoning(self.buf[:i]))
                 self.buf = self.buf[i + len(THINK_END):]
-                self.state, self.lead = "content", True
+                self.state, self.lead = "content", self.trim_newlines
                 # The answer's own text starts here; a fence the thinking ended inside still holds it, so the
                 # answer's fence lines pair up as the model wrote them.
                 self._reset_track(keep_fence=True)
@@ -1787,7 +1792,7 @@ class OutputParser(CodeTracker):
                 if i < 0:
                     # hold a partial tag and the newlines before it: a following tool call drops them
                     j = len(self.buf) - self._hold(self.buf, (CALL_START,))
-                    while j > 0 and self.buf[j - 1] == "\n":
+                    while self.trim_newlines and j > 0 and self.buf[j - 1] == "\n":
                         j -= 1
                     if j > 0:
                         out.append(Event("content", self._track(self.buf[:j])))
@@ -1810,8 +1815,8 @@ class OutputParser(CodeTracker):
                     out.append(Event("content", self._track(self.buf[:i + len(CALL_START)])))
                     self.buf = self.buf[i + len(CALL_START):]
                     continue
-                if i and self.buf[:i].strip():
-                    out.append(Event("content", self._track(self.buf[:i].rstrip("\n"))))
+                if i and (self.buf[:i].strip() or not self.trim_newlines):
+                    out.append(Event("content", self._track(self.buf[:i].rstrip("\n") if self.trim_newlines else self.buf[:i])))
                 self.buf = self.buf[i + len(CALL_START):]
                 self.state = "call"
                 self._call_has_end = CALL_END in self._buf

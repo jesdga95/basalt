@@ -282,6 +282,10 @@ bool QfnRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>& p
         // batched through the prompt path when it can (one GPU: a layer split's drafter is on the last stage)
         const bool batched = rt_.mtp_on && !rt_.multi_gpu && rt_.sp.draft_kv(rt_.mtp, R_rows, nxt.data(), T, p0, ce);
         if (!ce.empty() || (rt_.mtp_on && !batched && !rt_.mtp.prefill(R_rows, nxt.data(), T, p0, ce))) return false;
+        if (rt_.df_on) {   // the block drafter's context: the chunk's last rows, the ones its window can still reach
+            const int64_t nt = rt_.sp.dflash2_tap_rows(T);
+            if (!rt_.dflash2.commit(1, rt_.df_read_sess, 0, (int) nt, p0 + T - nt, nullptr, ce)) return false;
+        }
         if (progress_) progress_(p0 + T);
         basalt::core::progress_at("reading the prompt (batched), done up to token", p0 + T);
         basalt::core::progress_beat();

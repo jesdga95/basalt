@@ -594,13 +594,13 @@ def cost_rate(text: str) -> float:
 
 
 def video_tokens(text: str) -> int:
-    """argparse type: a video's token budget, a whole number from 64 to 65536."""
+    """argparse type: a video's token budget, a whole number from 64 to 262144."""
     try:
         n = int(text)
     except ValueError:
-        raise argparse.ArgumentTypeError(f"expected a whole number from 64 to 65536, not {text!r}") from None
-    if not 64 <= n <= 65536:
-        raise argparse.ArgumentTypeError(f"expected a whole number from 64 to 65536, not {n}")
+        raise argparse.ArgumentTypeError(f"expected a whole number from 64 to 262144, not {text!r}") from None
+    if not 64 <= n <= 262144:
+        raise argparse.ArgumentTypeError(f"expected a whole number from 64 to 262144, not {n}")
     return n
 
 
@@ -740,8 +740,9 @@ def build_parser() -> argparse.ArgumentParser:
                     help="for models that think in blocks: when tools are offered and the model opens a second thinking "
                          "block before saying anything or calling a tool, close it and force a call, as tool_choice "
                          "required would (default: the model decides)")
-    ap.add_argument("--video-max-tokens", type=video_tokens, default=VIDEO_MAX_TOKENS, metavar="N",
-                    help=f"the most image tokens one video may take over all its frames (default {VIDEO_MAX_TOKENS}): "
+    ap.add_argument("--video-max-tokens", type=video_tokens, default=None, metavar="N",
+                    help=f"the most image tokens one video may take over all its frames (default: the model's own "
+                         f"budget, else {VIDEO_MAX_TOKENS}): "
                          "frames are sampled at 2 a second (4 to 768; a request's video part may ask fps and "
                          "max_frames) and scaled down together to fit")
     ap.add_argument("--answer-room", type=answer_room, default="auto", metavar="auto|N",

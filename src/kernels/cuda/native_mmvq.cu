@@ -1278,6 +1278,17 @@ __global__ void native_mmvq_multi_kernel(const typename F::Block* __restrict__ w
     mmvq_multi_body<F, NCOLS, NW, ROWS>(w, x, y, n_in, n_out, int(blockIdx.x));
 }
 
+// Tiles of MAX_NCOLS columns side by side (blockIdx.y: tile): each tile is native_mmvq_multi_kernel's exact layout on
+// its columns, so every column keeps a single-column call's bits; ROWS rows a block read each column once per block.
+template<typename F, int ROWS>
+__launch_bounds__(WARPS * WARP, (ROWS <= 2 ? 4 : 1))
+__global__ void native_mmvq_tiles_kernel(const typename F::Block* __restrict__ w, const Q81Block* __restrict__ x,
+                                         float* __restrict__ y, int n_in, int n_out) {
+    const std::size_t tile = blockIdx.y;
+    mmvq_multi_body<F, MAX_NCOLS, WARPS, ROWS>(w, x + tile * MAX_NCOLS * (n_in / Q8K), y + tile * MAX_NCOLS * n_out,
+                                               n_in, n_out, int(blockIdx.x));
+}
+
 template<typename F, int NCOLS>
 __launch_bounds__(WARPS * WARP, 4)   // native_mmvq_multi_kernel's bound at one row a block
 __global__ void native_mmvq_multi_seg_kernel(const typename F::Block* __restrict__ w, SegArgs a, int n_in) {
@@ -2695,7 +2706,19 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
                        ggml_type != 21 && ggml_type != 22 && ggml_type != 29;
     if (tiled) {
         const size_t xrow = native_q8_1_bytes(n_in, 1);
-        for (int c0 = 0; c0 < ncols; c0 += MAX_NCOLS)
+        int c0 = 0;
+        if (ggml_type == 14 && g_multi_exact && n_in % 256 == 0 && n_out > 0) {   // Q6_K: the whole tiles in one launch
+            const int tiles = ncols / MAX_NCOLS;
+            const auto* w = static_cast<const Q6KBlock*>(weights);
+            const auto* x = static_cast<const Q81Block*>(x_q8_1);
+            const auto s = static_cast<cudaStream_t>(stream);
+            constexpr int ROWS = 2;
+            const dim3 grid(unsigned((n_out + ROWS - 1) / ROWS), unsigned(tiles)), threads(WARP, WARPS);
+            launch_pdl(native_mmvq_tiles_kernel<Q6KTraits, ROWS>, grid, threads, 0, s, w, x, y, n_in, n_out);
+            launch_check();
+            c0 = tiles * MAX_NCOLS;
+        }
+        for (; c0 < ncols; c0 += MAX_NCOLS)
             native_mmvq(ggml_type, weights, (const uint8_t*) x_q8_1 + (size_t) c0 * xrow, y + (size_t) c0 * n_out, n_in,
                         n_out, std::min(MAX_NCOLS, ncols - c0), stream);
         return;
