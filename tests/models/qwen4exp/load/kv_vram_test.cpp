@@ -23,6 +23,11 @@ int main() {
     check(!kv_vram_split_candidate(true, 3, resident, context, true, true, true), "a dense model has no layer split");
     check(!kv_vram_split_candidate(true, 3, resident, context, false, false, true), "a split across GPUs needs a profile");
     check(!kv_vram_split_candidate(true, 3, resident, context, false, true, false), "a layer split runs with the server");
+    using basalt::models::qwen4exp::engine_local::kv_vram_stage_link;
+    check(!kv_vram_stage_link(1.8), "a layer stage needs a full link");
+    check(kv_vram_stage_link(20.0), "20 GB/s is a full link");
+    check(kv_vram_stage_link(28.7), "a faster link is a stage");
+    check(kv_vram_stage_link(0.0) && kv_vram_stage_link(-1.0), "a failed probe keeps the card");
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;
 }
