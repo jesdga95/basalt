@@ -1277,7 +1277,7 @@ class GpuChoice(unittest.TestCase):
         self.assertEqual(gpu_text(1), "1")
         self.assertEqual(gpu_text(None), "")
         for good in ((None,), ("",), ("0",), ("1,0", "peer"), ([0, 1], "split"), ("all", "tensor"), ("all",), (0,), ("0,1", "peer", "3,1"),
-                     ([0, 1], "split", [3, 1]), ("all", "peer", "1,1,1")):
+                     ([0, 1], "split", [3, 1]), ("all", "peer", "1,1,1"), ("0,1", "pool"), ("all", "pool")):
             check_gpu(*good)
         texts = {("auto",): 'gpu "auto": expected a card number like 0, a list like 0,1 (the first is the main card), or all; see docs/configuration/gpus.md',
                  ("a,b",): 'gpu "a,b": expected a card number like 0, a list like 0,1 (the first is the main card), or all; see docs/configuration/gpus.md',
@@ -1286,7 +1286,9 @@ class GpuChoice(unittest.TestCase):
                  ("0,",): 'gpu "0,": expected a card number like 0, a list like 0,1 (the first is the main card), or all; see docs/configuration/gpus.md',
                  ("0,1",): "gpu 0,1 names 2 cards: set gpu-mode to peer, split or tensor; see docs/configuration/gpus.md",
                  ("0,1,2", None, "1,1,1"): "gpu 0,1,2 names 3 cards: set gpu-mode to peer, split or tensor; see docs/configuration/gpus.md",
-                 ("0,1", "auto"): 'gpu-mode "auto": expected peer, split or tensor; see docs/configuration/gpus.md',
+                 ("0,1", "auto"): 'gpu-mode "auto": expected peer, split, tensor or pool; see docs/configuration/gpus.md',
+                 ("0", "pool"): 'gpu-mode pool: gpu names one card (gpu "0"); a mode needs two or more',
+                 ("0,1", "pool", "1,1"): "gpu-share is unavailable with gpu-mode pool: each GPU runs a full replica",
                  ("0", "peer"): 'gpu-mode peer: gpu names one card (gpu "0"); a mode needs two or more',
                  (None, "split"): 'gpu-mode split: gpu names one card (gpu "0"); a mode needs two or more',
                  ("0", None, "1"): 'gpu-share: gpu names one card (gpu "0"); shares need two or more',
