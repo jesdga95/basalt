@@ -3501,9 +3501,14 @@ void iq_embed_rows(int t, const void* table, size_t row_bytes, const int32_t* to
     if (n_tok <= 0) return;
     if (n_embd % 256 != 0 || !embed_type_supported(t)) { basalt::log::error("basalt", "iq_embed_rows: bad arguments"); std::exit(1); }
     if (hot == nullptr) n_hot = 0;
-    embed_rows_kernel<<<dim3((unsigned) (n_embd / 256), (unsigned) n_tok), 32, 0, (cudaStream_t) stream>>>(
-        t, (const uint8_t*) table, (const uint8_t*) hot, n_hot, row_bytes, tokens, n_embd, out);
-    check("iq_embed_rows");
+    constexpr int64_t max_grid_y = 65535;
+    for (int64_t first = 0; first < n_tok; first += max_grid_y) {
+        const int64_t rows = std::min(max_grid_y, n_tok - first);
+        embed_rows_kernel<<<dim3((unsigned) (n_embd / 256), (unsigned) rows), 32, 0, (cudaStream_t) stream>>>(
+            t, (const uint8_t*) table, (const uint8_t*) hot, n_hot, row_bytes, tokens + first, n_embd,
+            out + (size_t) first * n_embd);
+        check("iq_embed_rows");
+    }
 }
 
 void iq_dequant_f32(int t, const void* src, int64_t n, float* dst, void* stream) {
