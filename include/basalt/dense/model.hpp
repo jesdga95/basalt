@@ -9,6 +9,7 @@
 // through llama.cpp's MMQ on int8 tensor cores.  An NVFP4 matrix's fp32 tensor scale is applied after its product.
 #pragma once
 
+#include "basalt/core/expert_tier.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/model/multi_gpu.hpp"
 #include "basalt/kernels/dense_ops.hpp"
@@ -149,8 +150,6 @@ struct Options {
     int layer_begin = 0, layer_end = 0;
     core::FileRange mmproj;             ///< the vision projector (vision/mmproj)
     std::string arch;                   ///< the architecture name, for messages
-<<<<<<< HEAD
-=======
     /// The routed experts' tier, when the model does not fit them all on the card: its spec (the pack's experts section,
     /// one entry per layer, the experts' format) and the plan its reads are queued in.  Null: every expert is on the card.
     std::shared_ptr<core::ExpertTierSpec> tier_spec;
@@ -167,7 +166,6 @@ struct Options {
     /// hidden states whether the prompt was i+1 rows long or longer: that self-consistency is what a
     /// prompt-length-dependent fault breaks, and it needs no reference model.
     std::string diag_dump;
->>>>>>> fe2eb919
 };
 
 class Model;

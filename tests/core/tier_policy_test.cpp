@@ -205,6 +205,19 @@ int main() {
         CHECK(h.main == 0 && h.ram == 384);
     }
 
+    // keep_homes: the card's slots are homes whatever room RAM has, so a roomy machine does not
+    // switch the tier to copies-only (a copy is a temporary resident: with more experts a layer than
+    // the card holds, every lookup promotes one and the next drops it, and the card serves almost
+    // nothing).  The tier reads keep_homes as no room (ram_cap 0), which is what these cases use.
+    {
+        Homes h = plan_homes(384, 22, 0, 384, 0);     // a roomy machine: homes, not copies
+        CHECK(h.main == 22 && h.ram == 362 && h.file == 0);
+        h = plan_homes(256, 46, 0, 256, 0);           // the 122B: 46 card homes, 210 in RAM, none in the file
+        CHECK(h.main == 46 && h.ram == 210 && h.file == 0);
+        h = plan_homes(256, 46, 0, 0, 0);             // no RAM at all: the shortfall is the file's
+        CHECK(h.main == 46 && h.ram == 0 && h.file == 210);
+    }
+
     // promotion budget: copies come in pieces of at most kPieceBytes
     CHECK(pieces(7'300'000) == 7);
     CHECK(pieces(kPieceBytes) == 1);
