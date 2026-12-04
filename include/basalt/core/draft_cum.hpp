@@ -45,7 +45,7 @@ inline float draft_cum_scale() {
     const float t = (draft_cum_cpu_mb() - kLoMb) / (kHiMb - kLoMb);
     return 1.0f + (kMax - 1.0f) * (t < 0.0f ? 0.0f : t > 1.0f ? 1.0f : t);
 }
-inline float draft_cum_base() { return kDraftCumBase0 * draft_cum_scale(); }
+inline float draft_cum_base() { return kDraftCumBase0 * draft_cum_scale() * (float) exp_flag("cum_scale", 1.0); }
 
 /// Per-request threshold.  The threshold falls from the base toward kLo as the
 /// request's drafts are accepted more often than the bin table predicts: when they run well, longer windows pay.  The
@@ -68,7 +68,7 @@ struct DraftCumAdapt {
     /// A window in which `e` drafts were expected accepted and `acc` were.
     void observe_expected(double e, int acc) {
         constexpr double kDecay = 0.97, kRlo = 0.9, kRhi = 1.1;
-        const float kLo = 0.25f * draft_cum_scale();
+        const float kLo = 0.25f * draft_cum_scale() * (float) exp_flag("cum_scale", 1.0);
         obs = obs * kDecay + (double) acc;
         exp = exp * kDecay + e;
         if (exp < 0.5) return;
