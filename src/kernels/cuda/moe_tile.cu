@@ -42,10 +42,10 @@ __global__ void rows_kernel(const float* __restrict__ x, int words, uint32_t* __
 }
 
 // Gate/up: below kWideGateUp pairs 32 gate and 32 up rows an item by 8 entries over four stages (twice the items: a
-// small window's few experts still fill a card of many SMs), from there 64 + 64 rows by 16 entries over three (a wide
-// window reads an expert's rows once). Down (its K is two stages): 64 rows by 8 entries, or 128 rows by 16 from
+// small window's few experts still fill a card of many SMs) on the FP32 rows themselves, from there 64 + 64 rows by 16
+// entries over three (a wide window reads an expert's rows once) on the rows kernel's f16 rows. Down (its K is two stages): 64 rows by 8 entries, or 128 rows by 16 from
 // kWideDown pairs, where most experts have more than 8 entries.
-using GateUpSmall = xt::TmaCfg<kHidden, 4, 8, 4>;
+using GateUpSmall = xt::TmaCfg<kHidden, 4, 8, 4, true>;
 using GateUp = xt::TmaCfg<kHidden, 8, 16, 3>;
 constexpr int kWideGateUp = 256;
 using Down = xt::TmaCfg<kFf, 4, 8, 2>;
@@ -96,7 +96,7 @@ template<class C>
 int gate_up_items(const Experts& e, const TilePlan& p) { return xt::max_tiles(p.pairs, e.n_expert, C::TT) * (2 * kFf / C::ROWS); }
 
 template<class C>
-void gate_up_one(const Experts& e, const TilePlan& p, const uint16_t* xh, uint16_t* h, cudaStream_t s) {
+void gate_up_one(const Experts& e, const TilePlan& p, const void* xh, uint16_t* h, cudaStream_t s) {
     auto* kern = xt::gate_up_tma<kHidden, C>;
     launch_pdl(kern, dim3((unsigned) grid_of<C>((const void*) kern, gate_up_items<C>(e, p))), dim3(C::NT), (size_t) C::SMEM, s,
                plan_of(p), layout_of(e), xh, h);
@@ -112,19 +112,17 @@ void check_shape(const Experts& e, const TilePlan& p, const char* what) {
 
 }  // namespace
 
-void expert_rows(const float* x, int rows, int cols, uint16_t* xh, void* stream) {
-    if (rows <= 0) return;
-    const int words = rows * cols / 2;
-    launch_pdl(rows_kernel, dim3((unsigned) ((words + 255) / 256)), dim3(256), 0, (cudaStream_t) stream, x, words,
-               reinterpret_cast<uint32_t*>(xh));
-    check("moe expert_rows");
-}
-
-void gate_up_tile(const Experts& e, const TilePlan& p, const uint16_t* xh, uint16_t* h, void* stream) {
+void gate_up_tile(const Experts& e, const TilePlan& p, const float* x, int rows, uint16_t* xh, uint16_t* h, void* stream) {
     if (p.pairs <= 0) return;
     check_shape(e, p, "moe gate_up_tile");
-    if (p.pairs < kWideGateUp) gate_up_one<GateUpSmall>(e, p, xh, h, (cudaStream_t) stream);
-    else gate_up_one<GateUp>(e, p, xh, h, (cudaStream_t) stream);
+    const cudaStream_t s = (cudaStream_t) stream;
+    if (p.pairs < kWideGateUp) {
+        gate_up_one<GateUpSmall>(e, p, x, h, s);
+    } else {
+        const int words = rows * kHidden / 2;
+        launch_pdl(rows_kernel, dim3((unsigned) ((words + 255) / 256)), dim3(256), 0, s, x, words, reinterpret_cast<uint32_t*>(xh));
+        gate_up_one<GateUp>(e, p, xh, h, s);
+    }
     check("moe gate_up_tile");
 }
 

@@ -149,8 +149,8 @@ bool Verifier::WindowRecorder::post(int64_t l) {
             ex.ff = (int) f.n_ff;
             const basalt::kernels::moe::TilePlan tp{p_ptr, p_start, p_counts, p_dst, p_tok, n * (int) K};
             uint16_t* h16 = static_cast<uint16_t*>(v_.hit_scratch_);
-            PdlScope ps(pdl);   // after the rows kernel; gate/up and down wait for their inputs (moe_tile.cu)
-            basalt::kernels::moe::gate_up_tile(ex, tp, v_.xh16_, h16, cs);
+            PdlScope ps(pdl);   // after the plan's kernel; gate/up and down wait for their inputs (moe_tile.cu)
+            basalt::kernels::moe::gate_up_tile(ex, tp, v_.mixed_, n, v_.xh16_, h16, cs);
             basalt::kernels::moe::down_tile(ex, tp, h16, parts_out, cs);
         } else {
             grouped(p_ptr, p_start, p_counts, 0, parts_out);

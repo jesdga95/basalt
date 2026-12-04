@@ -19,13 +19,19 @@ namespace basalt::kernels::xt {
 constexpr int kTmaStep = 256;                       ///< k a stage carries
 constexpr int kTmaRowStep = kTmaStep / 64 * 36;     ///< bytes of a weight row's stage
 
-/// The shape of a call: CW consumer warps of 16 weight rows each, tiles of up to TT entries, NS stages.
-template<int K, int CW_, int TT_, int NS_>
+constexpr int kTmaGroupF32 = 80;                    ///< bytes of a staged FP32 16-value group (64 + 16: no bank conflicts)
+
+/// The shape of a call: CW consumer warps of 16 weight rows each, tiles of up to TT entries, NS stages. F32: gate/up stages
+/// the FP32 rows themselves (16-value groups at kTmaGroupF32 bytes) and rounds them to f16 as it reads them, the bits
+/// expert_rows gives.
+template<int K, int CW_, int TT_, int NS_, bool F32_ = false>
 struct TmaCfg {
     static constexpr int CW = CW_, TT = TT_, NS = NS_, ROWS = 16 * CW_, NT = 32 * (CW_ + 1);
+    static constexpr bool F32 = F32_;
     static constexpr int ROWB = K / 64 * 36;                ///< bytes of a weight row
     static constexpr int KC = K / kTmaStep;
-    static constexpr int AST = 2 * kTmaStep + 16;           ///< a staged activation row's stride (16 more: no bank conflicts)
+    /// a staged activation row's stride (a row and 16 or 64 bytes more: no bank conflicts)
+    static constexpr int AST = F32 ? kTmaStep / 16 * kTmaGroupF32 + 64 : 2 * kTmaStep + 16;
     static constexpr int W_SLOT = ROWS * kTmaRowStep, A_SLOT = TT * AST;
     static constexpr int SLOT = W_SLOT + A_SLOT + 16;       ///< + the item header {group, first entry, entries}
     static constexpr int SMEM = NS * SLOT + 2 * NS * 8;
@@ -95,9 +101,21 @@ __device__ __forceinline__ void consume(uint8_t* smem, uint64_t* full, uint64_t*
             uint4 b[NB][2];
 #pragma unroll
             for (int nb = 0; nb < NB; ++nb) {
-                const uint8_t* ar = A + (nb * 8 + g) * C::AST + 128 * h + 32 * c;
-                b[nb][0] = *reinterpret_cast<const uint4*>(ar);
-                b[nb][1] = *reinterpret_cast<const uint4*>(ar + 16);
+                if constexpr (C::F32) {   // group 4 h + c: word j = (value j, value j + 8), as expert_rows packs it
+                    const uint8_t* ar = A + (nb * 8 + g) * C::AST + (4 * h + c) * kTmaGroupF32;
+                    const float4 v0 = *reinterpret_cast<const float4*>(ar), v1 = *reinterpret_cast<const float4*>(ar + 16);
+                    const float4 v2 = *reinterpret_cast<const float4*>(ar + 32), v3 = *reinterpret_cast<const float4*>(ar + 48);
+                    const auto pk = [](float lo, float hi) {
+                        const __half2 x = __floats2half2_rn(lo, hi);
+                        return *reinterpret_cast<const uint32_t*>(&x);
+                    };
+                    b[nb][0] = make_uint4(pk(v0.x, v2.x), pk(v0.y, v2.y), pk(v0.z, v2.z), pk(v0.w, v2.w));
+                    b[nb][1] = make_uint4(pk(v1.x, v3.x), pk(v1.y, v3.y), pk(v1.z, v3.z), pk(v1.w, v3.w));
+                } else {
+                    const uint8_t* ar = A + (nb * 8 + g) * C::AST + 128 * h + 32 * c;
+                    b[nb][0] = *reinterpret_cast<const uint4*>(ar);
+                    b[nb][1] = *reinterpret_cast<const uint4*>(ar + 16);
+                }
             }
 #pragma unroll
             for (int m = 0; m < 4; ++m) {
@@ -123,7 +141,7 @@ __device__ __forceinline__ void consume(uint8_t* smem, uint64_t* full, uint64_t*
 /// before the item's first activation copy (its weights may already be on their way). Returns the item's group.
 template<bool GU, class C, class F>
 __device__ __forceinline__ int produce_item(uint8_t* smem, uint64_t* full, uint64_t* empty, const Plan& P,
-                                            const NativeExpertLayout& L, const uint16_t* __restrict__ X, int tile, int rblk,
+                                            const NativeExpertLayout& L, const void* __restrict__ X, int tile, int rblk,
                                             int& s, uint32_t& ph, int* t3, F&& before_act) {
     const int lane = threadIdx.x & 31;
     find_tile<C::TT>(P, tile, t3);
@@ -157,10 +175,20 @@ __device__ __forceinline__ int produce_item(uint8_t* smem, uint64_t* full, uint6
             cp_async16(W + r * kTmaRowStep + 16 * pc, rowbase(r) + q * kTmaRowStep + 16 * pc);
         }
         if (q == 0) before_act(gi);
-        // the activations: 32 16-byte pieces an entry
-        for (int id = lane; id < n * 32; id += 32) {
-            const int t = id >> 5, pc = id & 31;
-            cp_async16(A + t * C::AST + 16 * pc, X + (size_t) arow_of(t) * (C::KC * kTmaStep) + q * kTmaStep + 8 * pc);
+        // the activations: 32 16-byte pieces an entry (64 FP32: piece p of group p / 4 at its 16 p % 4 bytes)
+        if constexpr (GU && C::F32) {
+            const float* XF = static_cast<const float*>(X);
+            for (int id = lane; id < n * 64; id += 32) {
+                const int t = id >> 6, pc = id & 63;
+                cp_async16(A + t * C::AST + (pc >> 2) * kTmaGroupF32 + 16 * (pc & 3),
+                           XF + (size_t) arow_of(t) * (C::KC * kTmaStep) + q * kTmaStep + 4 * pc);
+            }
+        } else {
+            for (int id = lane; id < n * 32; id += 32) {
+                const int t = id >> 5, pc = id & 31;
+                cp_async16(A + t * C::AST + 16 * pc, static_cast<const uint16_t*>(X) + (size_t) arow_of(t) * (C::KC * kTmaStep) +
+                                                         q * kTmaStep + 8 * pc);
+            }
         }
         cp_arrive(full + s);
         if (++s == C::NS) { s = 0; ph ^= 1u; }
@@ -172,7 +200,7 @@ __device__ __forceinline__ int produce_item(uint8_t* smem, uint64_t* full, uint6
 /// item's first weights are issued before the wait for the previous kernel (constant data).
 template<bool GU, class C>
 __device__ __forceinline__ void produce(uint8_t* smem, uint64_t* full, uint64_t* empty, const Plan& P,
-                                        const NativeExpertLayout& L, const uint16_t* __restrict__ X, int items, int nblk,
+                                        const NativeExpertLayout& L, const void* __restrict__ X, int items, int nblk,
                                         bool pre) {
     int s = 0;
     uint32_t ph = 0;
@@ -243,10 +271,11 @@ __device__ __forceinline__ void init_bars(uint64_t* full, uint64_t* empty) {
 
 }  // namespace tma
 
-/// Gate/up with the SwiGLU on the pipeline: writes h [entry][n_ff] (f16, xh_pos) as gate_up_kernel. A grid of at most the
+/// Gate/up with the SwiGLU on the pipeline: writes h [entry][n_ff] (f16, xh_pos) as gate_up_kernel. X: the token rows,
+/// f16 at xh_pos (expert_rows) or, C::F32, the FP32 rows. A grid of at most the
 /// call's work items (tiles x 2 n_ff / ROWS); each block walks the items blockIdx.x + i gridDim.x.
 template<int K, class C>
-__global__ void __launch_bounds__(C::NT, 1) gate_up_tma(Plan P, NativeExpertLayout L, const uint16_t* __restrict__ X,
+__global__ void __launch_bounds__(C::NT, 1) gate_up_tma(Plan P, NativeExpertLayout L, const void* __restrict__ X,
                                                         uint16_t* __restrict__ H) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     extern __shared__ __align__(128) uint8_t smem[];
