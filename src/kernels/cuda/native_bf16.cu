@@ -141,6 +141,100 @@ __global__ void bf16_f32_mmvf_multi_kernel(const float* __restrict__ x, int64_t 
                 if (k < n_tok && r0 + r < n_out) y[(size_t) k * ldy + r0 + r] = acc[r][k];
 }
 
+// bf16_f32_mmvf_multi_kernel over two matrices of the same input width as one: rows [0, n0) are w0's into y0, rows
+// [n0, n0 + n1) w1's into y1, R rows a block.  Each (row, token) keeps the single-row kernel's order exactly, so every
+// output is bit-identical to its own bf16_f32_mmvf_kernel launch.
+template <int BLOCK_SIZE, int NT, int R>
+__global__ void bf16_f32_mmvf_pair_kernel(const float* __restrict__ x, int64_t ldx, const uint16_t* __restrict__ w0,
+                                         float* __restrict__ y0, int64_t ldy0, int n0, const uint16_t* __restrict__ w1,
+                                         float* __restrict__ y1, int64_t ldy1, int n1, int n_in, int n_tok) {
+    pdl_wait();
+    const int t = threadIdx.x;
+    const int r0 = blockIdx.x * R, k0 = blockIdx.y * NT;
+    x += (size_t) k0 * ldx;
+    n_tok = min(n_tok - k0, NT);
+    const int n_out = n0 + n1;
+    const uint32_t* wr[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const int g = min(r0 + r, n_out - 1);
+        wr[r] = reinterpret_cast<const uint32_t*>(g < n0 ? w0 + (size_t) g * n_in : w1 + (size_t) (g - n0) * n_in);
+    }
+    __shared__ float partials[R][NT][32];
+    if constexpr (BLOCK_SIZE > 32) {
+        if (t < 32)
+#pragma unroll
+            for (int r = 0; r < R; ++r)
+#pragma unroll
+                for (int k = 0; k < NT; ++k) partials[r][k][t] = 0.0f;
+        __syncthreads();
+    }
+    float acc[R][NT];
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+#pragma unroll
+        for (int k = 0; k < NT; ++k) acc[r][k] = 0.0f;
+    for (int pair = t; pair < n_in / 2; pair += BLOCK_SIZE) {
+        float2 in[NT];
+#pragma unroll
+        for (int k = 0; k < NT; ++k)
+            in[k] = k < n_tok ? reinterpret_cast<const float2*>(x + (size_t) k * ldx)[pair] : make_float2(0.f, 0.f);
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            if (r0 + r >= n_out) break;
+            const uint32_t weight = wr[r][pair];
+            const float a = f32_from_bf16((uint16_t) weight), b = f32_from_bf16((uint16_t) (weight >> 16));
+#pragma unroll
+            for (int k = 0; k < NT; ++k) {
+                acc[r][k] = __fmaf_rn(a, in[k].x, acc[r][k]);
+                acc[r][k] = __fmaf_rn(b, in[k].y, acc[r][k]);
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+#pragma unroll
+        for (int k = 0; k < NT; ++k) acc[r][k] = mmvf_warp_sum(acc[r][k]);
+    if constexpr (BLOCK_SIZE > 32) {
+        if ((t & 31) == 0)
+#pragma unroll
+            for (int r = 0; r < R; ++r)
+#pragma unroll
+                for (int k = 0; k < NT; ++k) partials[r][k][t / 32] = acc[r][k];
+        __syncthreads();
+        if (t < 32)
+#pragma unroll
+            for (int r = 0; r < R; ++r)
+#pragma unroll
+                for (int k = 0; k < NT; ++k) acc[r][k] = mmvf_warp_sum(partials[r][k][t]);
+    }
+    if (t == 0)
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const int g = r0 + r;
+            if (g >= n_out) break;
+#pragma unroll
+            for (int k = 0; k < NT; ++k) {
+                if (k >= n_tok) break;
+                if (g < n0) y0[(size_t) (k0 + k) * ldy0 + g] = acc[r][k];
+                else y1[(size_t) (k0 + k) * ldy1 + (g - n0)] = acc[r][k];
+            }
+        }
+}
+
+int sm_count() {
+    static int sms[64] = {};
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (dev < 0 || dev >= 64) return 1;
+    if (sms[dev] == 0) {
+        int v = 0;
+        cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, dev);
+        sms[dev] = v > 0 ? v : 1;
+    }
+    return sms[dev];
+}
+
 }  // namespace
 
 void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
@@ -216,6 +310,44 @@ void bf16_gemv_fp32_mmvf_cols(const float* x, const uint16_t* w, float* y, int64
         else bf16_gemv_fp32_mmvf_multi(x + (size_t) c0 * n_in, n_in, w, y + (size_t) c0 * n_out, n_out, n_in, n_out, nc,
                                        stream);
     }
+}
+
+void bf16_gemv_fp32_mmvf_pair(const float* x, int64_t ldx, const uint16_t* w0, float* y0, int64_t ldy0, int64_t n0,
+                              const uint16_t* w1, float* y1, int64_t ldy1, int64_t n1, int64_t n_in, int n_tok,
+                              void* stream) {
+    if (n_tok < 1 || n_in <= 0 || (n_in & 1) != 0 || n0 < 1 || n1 < 1 || n0 + n1 > std::numeric_limits<int>::max() ||
+        (ldx & 1) != 0 || !x || !w0 || !w1 || !y0 || !y1 || (reinterpret_cast<uintptr_t>(x) & 7u) != 0 ||
+        (reinterpret_cast<uintptr_t>(w0) & 3u) != 0 || (reinterpret_cast<uintptr_t>(w1) & 3u) != 0)
+        throw std::invalid_argument("bf16_gemv_fp32_mmvf_pair: even n_in/ldx, aligned pointers, rows in both");
+    const cudaStream_t st = (cudaStream_t) stream;
+    const int n_out = (int) (n0 + n1);
+    const unsigned tiles = (unsigned) ((n_tok + 7) / 8);
+    // one tile: as few rows a block as keep the launch to one wave; wider windows: the multi kernel's choice
+    const int sms = sm_count();
+    const int rows = tiles >= 4 ? 4 : tiles > 1 ? 2 : n_out <= sms ? 1 : n_out <= 2 * sms ? 2 : 4;
+    const dim3 grid((unsigned) ((n_out + rows - 1) / rows), tiles);
+    const int ni = (int) n_in, n0i = (int) n0, n1i = (int) n1;
+#define MMVF_P(N, NT, R) launch_pdl(bf16_f32_mmvf_pair_kernel<N, NT, R>, grid, dim3(N), 0, st, x, ldx, w0, y0, ldy0, n0i, \
+                                    w1, y1, ldy1, n1i, ni, n_tok)
+#define MMVF_PR(N, NT) \
+    if (rows == 4) MMVF_P(N, NT, 4); \
+    else if (rows == 2) MMVF_P(N, NT, 2); \
+    else MMVF_P(N, NT, 1);
+#define MMVF_PC(N) case N: \
+    if (n_tok == 1) { MMVF_PR(N, 1) } \
+    else if (n_tok <= 4) { MMVF_PR(N, 4) } \
+    else { MMVF_PR(N, 8) } \
+    break
+    switch (mmvf_block_size(n_in)) {
+        MMVF_PC(32); MMVF_PC(64); MMVF_PC(96); MMVF_PC(128);
+        MMVF_PC(160); MMVF_PC(192); MMVF_PC(224); MMVF_PC(256);
+    }
+#undef MMVF_PC
+#undef MMVF_PR
+#undef MMVF_P
+    const cudaError_t result = cudaGetLastError();
+    if (result != cudaSuccess)
+        throw std::runtime_error(std::string("bf16_gemv_fp32_mmvf_pair launch: ") + cudaGetErrorString(result));
 }
 
 }  // namespace basalt::kernels

@@ -307,12 +307,27 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     // per token; every row's arithmetic is the single-token call's
     // the zero-doorbell graph's plan written by the router's own launch
     const bool route_planned = !routed && router_multi && !dm && v_.ar_on() && n * (int) K <= kRoutePlanMax;
+    // the shared expert's gate input as one more row of the router's launch (the same input, each output's own bits);
+    // not where the shared expert's fused one-token kernel dots it
+    const WeightRef* w_sg = v.get("ffn_gate_shexp.weight");
+    const WeightRef* w_su = v.get("ffn_up_shexp.weight");
+    const WeightRef* w_sd = v.get("ffn_down_shexp.weight");
+    const bool sh_pair = !routed && router_multi && !sh_read && w_gi != nullptr && w_gi->bytes == (uint64_t) N * 2 &&
+                         ((uintptr_t) w_gi->data & 3u) == 0 && w_sg && w_su && w_sd &&
+                         !(n == 1 && native_shexp_q6k_ok(w_sg->native_type, w_su->native_type, w_sd->native_type,
+                                                         (int) N, (int) g.n_ff));
     if (routed) {
     } else if (router_multi) {
         try {
             PdlScope ps(pdl);   // after the hc read's last kernel (the fork adds no node on this stream)
-            bf16_gemv_fp32_mmvf_multi(v_.mixed_, N, (const uint16_t*) w_router->data, v_.logits_, NE, N,
-                                      NE, n, cs);
+            if (sh_pair) {
+                bf16_gemv_fp32_mmvf_pair(v_.mixed_, N, (const uint16_t*) w_router->data, v_.logits_, NE, NE,
+                                         (const uint16_t*) w_gi->data, v_.sh_g_, 1, 1, N, n, cs);
+                if (sh_fork) cudaEventRecord(v_.ev_rg_, cs);
+            } else {
+                bf16_gemv_fp32_mmvf_multi(v_.mixed_, N, (const uint16_t*) w_router->data, v_.logits_, NE, N,
+                                          NE, n, cs);
+            }
             if (route_planned) {
                 ResidentPlanArgs pa;
                 pa.res = v_.hits_.d_res + l * g.n_expert; pa.n_expert = (int) g.n_expert;
@@ -433,8 +448,9 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
                 shared_expert_multi_rows(n, nsw, v_.sh_gate_, v_.sh_up_, v_.shared_, N, g.n_ff, sh_stream, v_.sh_hi2_,
                                          v_.ev_sh2_);
             else
-                shared_expert_multi(n, xm, nsw, (const uint16_t*) wgi->data, v_.sh_gate_,
-                                    v_.sh_up_, v_.sh_g_, v_.shared_, N, g.n_ff, sh_stream);
+                shared_expert_multi(n, xm, nsw, sh_pair ? nullptr : (const uint16_t*) wgi->data, v_.sh_gate_,
+                                    v_.sh_up_, v_.sh_g_, v_.shared_, N, g.n_ff, sh_stream,
+                                    sh_pair && sh_fork ? (void*) v_.ev_rg_ : nullptr);
         } catch (const std::exception& e) {
             err = std::string("verify shared expert: ") + e.what();
             return false;
