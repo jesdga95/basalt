@@ -343,6 +343,8 @@ private:
     bool embedding_read_ = false;      ///< the read in hand is a picture's rows (its picture is already in the slot's list)
     bool read_no_split_ = false;       ///< the read in hand needs the main card alone (pictures, a slot's own table rows)
     int64_t mrope_cells() const { return o.max_context + 64; }
+    /// slot b's rotary offset into the image position table: its range's first row (0: the identity rows)
+    int32_t vis_rope_offset(int b) const { return mrope_host.empty() ? 0 : (int32_t) (vis_slot[(size_t) b].range * mrope_cells()); }
     bool vis_set(int b, std::vector<VisImg> imgs, std::string& e);
     void vis_select(int b);            ///< the prompt path reads the table rows of slot b (the current device and every stage's)
     void vis_unselect();

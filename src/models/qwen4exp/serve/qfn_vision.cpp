@@ -76,14 +76,14 @@ bool QfnEngine::vis_set(int b, std::vector<VisImg> imgs, std::string& e) {
         ok = ok && basalt::core::device_copy(st->mrope + off, mrope_host.data() + off, bytes, cudaMemcpyHostToDevice) == cudaSuccess;
     }
     if (!ok) { e = "the image position upload failed"; return false; }
-    ver.set_slot_rope_offset(b, (int32_t) (sv.range * cells));
-    if (mtp_on) mtp.set_rope_offset(b, (int32_t) (sv.range * cells));
+    ver.set_slot_rope_offset(b, vis_rope_offset(b));
+    if (mtp_on) mtp.set_rope_offset(b, vis_rope_offset(b));
     return true;
 }
 
 // the prompt path's rope kernels read the slot's rows as their table, until vis_unselect
 void QfnEngine::vis_select(int b) {
-    const int64_t off = (int64_t) vis_slot[(size_t) b].range * mrope_cells() * 3;
+    const int64_t off = (int64_t) vis_rope_offset(b) * 3;
     {
         const basalt::core::OnDevice on0(0);
         basalt::kernels::mrope_table_set(d_mrope + off);

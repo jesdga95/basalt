@@ -103,6 +103,13 @@ Result QfnEngine::solo_window(int b, const basalt::model::DecodeRequest& r) {
         if (!ver.set_logit_bias(v, e)) return {Status::Error, e};
         bias_bound_ = b;
     }
+    {   // the slot's rows of the image position table, as its batch windows read them; a solo request drafts on the
+        // main sequence, which takes the same rows
+        const int32_t ro = vis_rope_offset(b);
+        ver.set_solo_rope_offset(ro);
+        if (pipe_on) ver_b.set_solo_rope_offset(ro);
+        if (mtp_on) mtp.set_rope_offset(mtp.main_store(), ro);
+    }
     drive.d.layers = 0;
     drive.d.experts = 0;
     drive.d.failed = false;

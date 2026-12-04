@@ -289,6 +289,7 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
         if (imgs.size() != had && !vis_set(b, std::move(imgs), e)) return 1;
     }
     const bool own_table = !mrope_host.empty() && vis_slot[(size_t) b].range != 0;
+    if (mtp_on) mtp.set_rope_offset(mtp.main_store(), vis_rope_offset(b));   // the read's draft rows: the main sequence
     read_no_split_ = own_table || sp.embd_rows != nullptr;
     struct Unselect {
         QfnEngine& x;
