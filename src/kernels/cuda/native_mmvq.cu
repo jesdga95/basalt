@@ -2340,7 +2340,8 @@ namespace {
 
 struct Q8Planes {
     const int8_t* codes;
-    const half* scales;
+    const half* scales;       // per 32 values of a row, or
+    const float* row_scales;  // one per row (the int8-row form: every block's d_w is the row's scale)
 };
 
 
@@ -2410,7 +2411,7 @@ __global__ void __launch_bounds__(32 * CG * RW / MT) native_q8p_chain_kernel(Q8P
         aoff[k] = c < nc ? c * nb * 36 + part * 16 : -1;
         adst[k] = c * kQcStride + part * 16;
     }
-    const half* const ssrc = w.scales + (size_t) (p.row0 + min(row0 + tid, p.n_out - 1)) * nb;
+    const half* const ssrc = w.scales + (w.row_scales != nullptr ? 0 : (size_t) (p.row0 + min(row0 + tid, p.n_out - 1)) * nb);
     const auto request = [&](int st, int slot, bool acts) {
         uint8_t* sm = qc_smem + slot * SB;
         if (acts) {
@@ -2424,7 +2425,7 @@ __global__ void __launch_bounds__(32 * CG * RW / MT) native_q8p_chain_kernel(Q8P
                 if (8 * ROWS % NT == 0 || i < 8 * ROWS)
                     qc_copy16(sm + COLS * kQcStride + (i >> 3) * kQcStride + (i & 7) * 16, s_wrow[i >> 3] + 128 * st + (i & 7) * 16);
             }
-            if (tid < ROWS) qc_copy8(sm + (COLS + ROWS) * kQcStride + tid * 8, ssrc + 4 * st);
+            if (tid < ROWS && w.row_scales == nullptr) qc_copy8(sm + (COLS + ROWS) * kQcStride + tid * 8, ssrc + 4 * st);
         }
     };
     for (int j = 0; j < NS && j < steps; ++j) request(j, j, false);
@@ -2449,7 +2450,10 @@ __global__ void __launch_bounds__(32 * CG * RW / MT) native_q8p_chain_kernel(Q8P
             const int c = i >> 2, kb = i & 3;
             dxf[kb * COLS + c] = __low2float(*reinterpret_cast<const half2*>(xs + c * kQcStride + kb * 36));
         }
-        for (int i = tid; i < 4 * ROWS; i += NT) dwf[i] = __half2float(scs[i]);
+        if (w.row_scales != nullptr)
+            for (int i = tid; i < 4 * ROWS; i += NT) dwf[i] = w.row_scales[p.row0 + min(row0 + (i >> 2), p.n_out - 1)];
+        else
+            for (int i = tid; i < 4 * ROWS; i += NT) dwf[i] = __half2float(scs[i]);
         __syncthreads();
         // the rows' 4 scales of the step in one 16-byte read each; the codes by ldmatrix (matrices: rows 0-7 and 8-15 of
         // the tile, bytes 0-15 then 16-31 of the block: a0, a1, a2, a3)
@@ -2524,7 +2528,8 @@ __global__ void __launch_bounds__(128) native_q8p_chain_gemv_kernel(Q8Planes w, 
     const bool valid = row < p.n_out;
     const int r = p.row0 + (valid ? row : p.n_out - 1);
     const int2* wc = reinterpret_cast<const int2*>(w.codes + (size_t) r * n_in) + q;
-    const half* ws = w.scales + (size_t) r * nb;
+    const half* ws = w.scales + (w.row_scales != nullptr ? 0 : (size_t) r * nb);
+    const float wrow = w.row_scales != nullptr ? __ldg(w.row_scales + r) : 0.0f;
     pdl_launch_dependents();
     pdl_wait();
     float acc[NC];
@@ -2534,7 +2539,7 @@ __global__ void __launch_bounds__(128) native_q8p_chain_gemv_kernel(Q8Planes w, 
     for (int kb0 = 0; kb0 < nb; kb0 += 8) {
         const int kbx = kb0 + gi;
         const int2 wq = __ldg(wc + 4 * kbx);
-        const float dw = __half2float(__ldg(ws + kbx));
+        const float dw = w.row_scales != nullptr ? wrow : __half2float(__ldg(ws + kbx));
 #pragma unroll
         for (int c = 0; c < NC; ++c) {
             const Q81Block* xb = p.x + (size_t) c * nb + kbx;
@@ -2616,7 +2621,7 @@ void native_q8_planes_mmvq(const void* planes, const void* x_q8_1, float* y, int
     const auto* scales = reinterpret_cast<const half*>(codes + std::size_t(n_out) * n_in);
     const int row0 = 0;
     const Q81Block* xs = static_cast<const Q81Block*>(x_q8_1);
-    launch_q8p_chain({codes, scales}, &row0, &n_out, &xs, &y, 1, n_in, ncols, static_cast<cudaStream_t>(stream), softcap);
+    launch_q8p_chain({codes, scales, nullptr}, &row0, &n_out, &xs, &y, 1, n_in, ncols, static_cast<cudaStream_t>(stream), softcap);
     launch_check();
 }
 
@@ -2628,7 +2633,41 @@ void native_q8_planes_mmvq_segments(const void* planes, int total_rows, const Q8
     validate_stream(stream);
     const auto* codes = static_cast<const int8_t*>(planes);
     const auto* scales = reinterpret_cast<const half*>(codes + std::size_t(total_rows) * n_in);
-    const Q8Planes w{codes, scales};
+    const Q8Planes w{codes, scales, nullptr};
+    const Q81Block* xs[3];
+    for (int i = 0; i < seg.n; ++i) {
+        validate_pointer(seg.x[i]);
+        validate_pointer(seg.y[i]);
+        if (seg.n_out[i] <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
+        xs[i] = static_cast<const Q81Block*>(seg.x[i]);
+    }
+    launch_q8p_chain(w, seg.row0, seg.n_out, xs, seg.y, seg.n, n_in, ncols, static_cast<cudaStream_t>(stream), 0.0f);
+    launch_check();
+}
+
+void native_i8row_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
+    validate_planes_shape(n_in, ncols, 32);
+    if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
+    validate_pointer(weights);
+    validate_pointer(x_q8_1);
+    validate_pointer(y);
+    validate_stream(stream);
+    const auto* codes = static_cast<const int8_t*>(weights);
+    const auto* rs = reinterpret_cast<const float*>(codes + std::size_t(n_out) * n_in);
+    const int row0 = 0;
+    const Q81Block* xs = static_cast<const Q81Block*>(x_q8_1);
+    launch_q8p_chain({codes, nullptr, rs}, &row0, &n_out, &xs, &y, 1, n_in, ncols, static_cast<cudaStream_t>(stream), 0.0f);
+    launch_check();
+}
+
+void native_i8row_mmvq_segments(const void* weights, int total_rows, const Q80Segments& seg, int n_in, int ncols,
+                                void* stream) {
+    if (seg.n < 1 || seg.n > 3) throw std::invalid_argument("native_i8row_mmvq_segments takes 1 to 3 segments");
+    validate_planes_shape(n_in, ncols, 32);
+    validate_pointer(weights);
+    validate_stream(stream);
+    const auto* codes = static_cast<const int8_t*>(weights);
+    const Q8Planes w{codes, nullptr, reinterpret_cast<const float*>(codes + std::size_t(total_rows) * n_in)};
     const Q81Block* xs[3];
     for (int i = 0; i < seg.n; ++i) {
         validate_pointer(seg.x[i]);
@@ -2668,10 +2707,15 @@ bool native_mmvq_supported(int ggml_type) noexcept {
     return ggml_type == 2 || ggml_type == 6 || ggml_type == 7 || ggml_type == 8 || ggml_type == 11 ||
            ggml_type == 12 || ggml_type == 13 || ggml_type == 14 || ggml_type == 20 ||
            ggml_type == 23 || ggml_type == 42 || ggml_type == 16 || ggml_type == 17 || ggml_type == 18 ||
-           ggml_type == 21 || ggml_type == 22 || ggml_type == 29;
+           ggml_type == 21 || ggml_type == 22 || ggml_type == 29 || ggml_type == kNativeI8Row;
 }
 
 std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out) {
+    if (ggml_type == kNativeI8Row) {
+        validate_planes_shape(n_in, 1, 32);
+        if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
+        return std::size_t(n_in) * std::size_t(n_out) + 4 * std::size_t(n_out);
+    }
     int block_elems, block_bytes;
     switch (ggml_type) {
     case 2: block_elems = 32; block_bytes = 18; break;
@@ -2702,6 +2746,7 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
                  int n_in, int n_out, int ncols, void* stream) {
     // the types whose kernels take at most MAX_NCOLS columns run a wider call in tiles of MAX_NCOLS columns: a column's
     // dots are its own, so its bits do not depend on its tile (the weights come from L2 after the first)
+    if (ggml_type == kNativeI8Row) return native_i8row_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream);
     const bool tiled = ncols > MAX_NCOLS && ggml_type != 7 && ggml_type != 16 && ggml_type != 17 && ggml_type != 18 &&
                        ggml_type != 21 && ggml_type != 22 && ggml_type != 29;
     if (tiled) {

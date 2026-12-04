@@ -3,6 +3,7 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "context.hpp"
 #include "basalt/core/loader.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
 #include <cuda_runtime.h>
 #include "basalt/models/qwen4exp/decode/dflash2.hpp"
 
@@ -159,6 +160,12 @@ int weights(Context& context) {
             basalt::log::error("basalt generate", "dense_i8: no room for %.0f MiB of int8 projections", (double) bytes / 1048576.0);
             return 1;
         }
+        // the int8-row matrices' shared activation scratch (WeightRef::native_q8_1), as wide as the widest input
+        void* i8_q8_1 = nullptr;
+        if (cudaMalloc(&i8_q8_1, basalt::kernels::native_q8_1_bytes(8192)) != cudaSuccess) {
+            basalt::log::error("basalt generate", "dense_i8: no room for the activation scratch");
+            return 1;
+        }
         const int file = context.reads->file(r.path);
         int dev = 0;
         cudaGetDevice(&dev);
@@ -177,6 +184,12 @@ int weights(Context& context) {
             sc.off = r.offset + e.get("scales_offset")->u64(); sc.bytes = out * 4; sc.dev = scales;
             context.reads->add(sc);
             wt.set_i8(name, codes, scales);
+            // decode reads the same copy as a native matrix of the int8-row form, the scales right after the codes
+            if (basalt::core::NativeDense::projection_name(name) &&
+                !wt.set_native(name, codes, basalt::kernels::kNativeI8Row, i8_q8_1)) {
+                basalt::log::error("basalt generate", "dense_i8: %s also has GGUF blocks loaded", name.c_str());
+                return 1;
+            }
         }
         basalt::log::info("basalt generate", "dense_i8: %.0f MiB of int8 projections", (double) bytes / 1048576.0);
     }

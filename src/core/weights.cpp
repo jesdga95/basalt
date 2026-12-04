@@ -489,4 +489,13 @@ bool WeightTable::set_i8(const std::string& name, const void* codes, const void*
     return true;
 }
 
+bool WeightTable::set_native(const std::string& name, const void* data, int type, void* q8_1_scratch) {
+    const auto it = table_.find(name);
+    if (it == table_.end() || data == nullptr || it->second.native_data != nullptr) return false;
+    it->second.native_data = data;
+    it->second.native_type = type;
+    it->second.native_q8_1 = q8_1_scratch;
+    return true;
+}
+
 }  // namespace basalt::core

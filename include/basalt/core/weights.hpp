@@ -152,6 +152,9 @@ public:
     bool rebind(const std::string& name, const void* data);
     /// Attach a row's int8 form (WeightRef::i8).  False when there is no such row.
     bool set_i8(const std::string& name, const void* codes, const void* scales);
+    /// Serve a row from a native matrix (WeightRef::native_data) of another form. False when there is no such row or it
+    /// already has one.
+    bool set_native(const std::string& name, const void* data, int type, void* q8_1_scratch);
     const std::map<std::string, WeightRef>& all() const { return table_; }
     const LoadReport& report() const { return report_; }
 

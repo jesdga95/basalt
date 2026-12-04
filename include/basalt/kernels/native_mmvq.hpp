@@ -71,6 +71,14 @@ void native_q8_0_mmvq_segments(const void* weights, const Q80Segments& seg, int 
 void native_q8_0_mmvq_heads(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int n_heads,
                             void* stream);
 
+// The int8-row form (kNativeI8Row as a native type): int8 codes [n_out][n_in], then one FP32 scale per row (the pack's
+// dense_i8 copies). The planes' chain (native_q8_planes_mmvq) with the row's scale as every block's d_w: bitwise the
+// same at every column count, and segments the same as their own calls. n_in a multiple of 256.
+constexpr int kNativeI8Row = 1001;
+void native_i8row_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
+void native_i8row_mmvq_segments(const void* weights, int total_rows, const Q80Segments& seg, int n_in, int ncols,
+                                void* stream);
+
 // Q8_0 MMVQ over plane-separated weights (wgemm::q8_planes: int8 codes [total_rows][n_in], then fp16 scales
 // [total_rows][n_in / 32]; shares the code plane zero-copy with prefill::q8), n_in a multiple of 128. One summation order
 // at every column count (each block's exact integer dot, then one fp32 chain over the blocks in order), so a column's
