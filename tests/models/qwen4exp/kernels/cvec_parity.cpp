@@ -198,6 +198,8 @@ int main() {
         check(worst < 1e-4, "on, pending write: the write, then the projection");
     }
 
+    const auto project_dir = dir;
+    const auto project_scale = s;
     // ---- 2. add
     std::printf("add\n");
     for (int64_t j = 0; j < N; ++j) dir[(size_t) (kLayer * N + j)] *= 0.1f;   // d = 0.1 v, s = 1
@@ -256,6 +258,32 @@ int main() {
         }
         ck(cudaSetDevice(0), "back to the first device");
     }
+
+    std::vector<float> composed_dir = project_dir;
+    composed_dir.insert(composed_dir.end(), dir.begin(), dir.end());
+    std::vector<float> composed_scale = project_scale;
+    composed_scale.insert(composed_scale.end(), s.begin(), s.end());
+    if (!k::cvec_upload(composed_dir, composed_scale, 2, 4, 44, N, HC, err)) {
+        std::fprintf(stderr, "%s\n", err.c_str());
+        return 2;
+    }
+    up(dR, R);
+    k::cvec_apply(dR, kLayer, T, D, nullptr, 0, nullptr, 0, false, nullptr);
+    ck(cudaDeviceSynchronize(), "project-add");
+    const auto composed = down(dR, R.size());
+    const float* v = project_dir.data() + kLayer * N;
+    const float* add = dir.data() + kLayer * N;
+    double max_err = 0.0;
+    for (size_t offset = 0; offset < R.size(); offset += N) {
+        double dot = 0.0;
+        for (int64_t j = 0; j < N; ++j) dot += (double) R[offset + j] * v[j];
+        for (int64_t j = 0; j < N; ++j) {
+            const double want = R[offset + j] - project_scale[kLayer] * dot * v[j] + add[j];
+            max_err = std::fmax(max_err, std::fabs(composed[offset + j] - want));
+        }
+    }
+    std::printf("    project-add: max |err| %.3g\n", max_err);
+    check(max_err < 1e-4, "project-add applies the projection before the addition");
 
     std::printf(g_fail ? "cvec_parity: %d FAILED\n" : "cvec_parity: all passed\n", g_fail);
     return g_fail ? 1 : 0;

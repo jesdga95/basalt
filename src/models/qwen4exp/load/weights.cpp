@@ -194,7 +194,7 @@ int weights(Context& context) {
     }
     // before session_init: every graph captured from here on has the vector's kernels where it applies
     std::string cvec_summary = "0";
-    if (!o.cvec_files.empty()) {
+    if (!o.cvec_files.empty() || o.cvec_mode == 2) {
         std::string ce;
         if (!cli::load_control_vectors(o, g, cvec_summary, ce)) {
             basalt::log::error("basalt generate", "control vector: %s", ce.c_str());
