@@ -58,6 +58,8 @@ public:
         const core::Json* w = kv.get("qwen4exp.embedding_length");
         return w != nullptr && w->i64() == 2048 && kv.get("qwen4exp.expert_count") != nullptr ? "Qwen4-35B-A3B" : "Qwen3.8-Flash-Next";
     }
+    // the packs are NVFP4 and their names carry no quant label, so a community row asks the model
+    const char* community_quant(const core::Json&) const override { return "NVFP4"; }
 
     std::vector<model::SideTableSpec> side_tables(const model::ModelDesc&) const override {
         return {{model::SideTableSpec::Kind::Ple, "per_layer_token_embd.weight", 0, 0}};
