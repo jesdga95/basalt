@@ -448,6 +448,60 @@ void bench_pair(cudaStream_t s, bool warm) {
 
 }  // namespace
 
+// The shared expert's down projection: native_i8row_swiglu_down (1 to 3 columns, one launch) against the unfused
+// native_swiglu_quantize_q8_1 + native_mmvq of the same rows inside windows of 1, 3, 4, 8 and 32 columns: every column
+// has the same bits at every window width.
+bool swiglu_down_identity(int n_ff, int n_embd, cudaStream_t s) {
+    constexpr int TM = 32;
+    std::mt19937 rng(99u + (unsigned) n_ff);
+    std::vector<uint8_t> w(basalt::kernels::native_mmvq_weight_bytes(1001, n_ff, n_embd));
+    for (auto& b : w) b = (uint8_t) (rng() & 0xff);
+    std::normal_distribution<float> sd(0.01f, 0.002f), nd(0.f, 2.f);
+    for (int r = 0; r < n_embd; ++r) {
+        const float v = sd(rng);
+        std::memcpy(&w[(std::size_t) n_embd * n_ff + (std::size_t) r * 4], &v, 4);
+    }
+    std::vector<float> gate((std::size_t) TM * n_ff), up(gate.size());
+    for (auto& v : gate) v = nd(rng);
+    for (auto& v : up) v = nd(rng);
+    uint8_t* dw = nullptr;
+    uint8_t* xq = nullptr;
+    float *dg = nullptr, *du = nullptr, *y = nullptr;
+    cudaMalloc(&dw, w.size());
+    cudaMalloc(&xq, basalt::kernels::native_q8_1_bytes(n_ff, TM));
+    cudaMalloc(&dg, gate.size() * 4);
+    cudaMalloc(&du, up.size() * 4);
+    cudaMalloc(&y, (std::size_t) TM * n_embd * 4);
+    cudaMemcpy(dw, w.data(), w.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(dg, gate.data(), gate.size() * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(du, up.data(), up.size() * 4, cudaMemcpyHostToDevice);
+    std::vector<float> ref((std::size_t) TM * n_embd), got((std::size_t) 3 * n_embd);
+    long long diff = 0;
+    for (const int T : {32, 1, 3, 4, 8}) {   // the unfused window, the widest first
+        basalt::kernels::native_swiglu_quantize_q8_1(dg, du, xq, n_ff, T, s);
+        basalt::kernels::native_mmvq(1001, dw, xq, y, n_ff, n_embd, T, s);
+        cudaStreamSynchronize(s);
+        std::vector<float> win((std::size_t) T * n_embd);
+        cudaMemcpy(win.data(), y, win.size() * 4, cudaMemcpyDeviceToHost);
+        if (T == 32) ref = win;
+        else
+            for (int j = 0; j < T; ++j)
+                diff += std::memcmp(&win[(std::size_t) j * n_embd], &ref[(std::size_t) j * n_embd], 4 * n_embd) != 0;
+    }
+    // the fused launch's columns against the same rows of the widest window
+    for (const int T : {1, 2, 3}) {
+        basalt::kernels::native_i8row_swiglu_down(dg, du, dw, y, n_ff, n_embd, T, s);
+        cudaStreamSynchronize(s);
+        cudaMemcpy(got.data(), y, (std::size_t) T * n_embd * 4, cudaMemcpyDeviceToHost);
+        for (int j = 0; j < T; ++j)
+            diff += std::memcmp(&got[(std::size_t) j * n_embd], &ref[(std::size_t) j * n_embd], 4 * n_embd) != 0;
+    }
+    cudaFree(dw); cudaFree(xq); cudaFree(dg); cudaFree(du); cudaFree(y);
+    std::printf("swiglu-down %d -> %d  fused T=1..3 and unfused T=1,3,4,8 vs the T=32 window: %lld columns differ  %s\n", n_ff,
+                n_embd, diff, diff == 0 ? "PASS" : "FAIL");
+    return diff == 0;
+}
+
 int main(int argc, char** argv) {
     int dev = 0, major = 0;
     cudaGetDevice(&dev);
@@ -482,6 +536,8 @@ int main(int argc, char** argv) {
         const int pairs[][2] = {{0, 6}, {1, 5}, {2, 4}, {3, 6}, {0, 5}, {16, 17}, {3, 17}, {20, 21}, {16, 21}, {1, 17},
                                 {20, 17}, {25, 26}, {25, 4}, {0, 26}, {36, 37}};
         for (const auto& pr : pairs) ok = pair_parity(CASES[pr[0]], CASES[pr[1]], s) && ok;
+        ok = swiglu_down_identity(512, 2048, s) && ok;
+        ok = swiglu_down_identity(1024, 4096, s) && ok;
     }
     if (run_bench) {
         if (bench_pair_on) bench_pair(s, warm);
