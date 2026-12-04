@@ -285,6 +285,47 @@ class QuantizedSourceTest(unittest.TestCase):
             C.CheckpointDense(C.Checkpoint(self.d), require_complete=False)
 
 
+class Fp8ScaleDialectsTest(unittest.TestCase):
+    """E4M3 projections with a per-tensor or a per-output-channel weight_scale, stored as F32 or BF16 (llm-compressor):
+    the values are the codes times their scale, rounded once into the engine form."""
+
+    def build(self, scale_dt, per_channel):
+        rng = np.random.default_rng(11)
+        rows, cols = 48 * S.GDN_HEAD, 256
+        codes = rng.integers(0, 0x7F, size=(rows, cols), dtype=np.uint8)
+        n = rows if per_channel else 1
+        sc = np.exp2(rng.integers(-9, -5, size=n).astype(np.float32))     # a power of two is exact in BF16
+        raw = sc.tobytes() if scale_dt == "F32" else bf16(sc).tobytes()
+        shape = (rows, 1) if per_channel else ()
+        L = "model.language_model.layers.0.linear_attn.in_proj_z"
+        small_checkpoint(self.d, {L + ".weight": ("F8_E4M3", (rows, cols), codes.tobytes()),
+                                  L + ".weight_scale": (scale_dt, shape, raw)})
+        return S.fp8_e4m3_table()[codes] * (sc.reshape(rows, 1) if per_channel else sc[0])
+
+    def check(self, scale_dt, per_channel):
+        import multiprocessing
+        with tempfile.TemporaryDirectory() as tmp:
+            self.d = Path(tmp)
+            v = self.build(scale_dt, per_channel)
+            dn = C.CheckpointDense(C.Checkpoint(self.d), q6k=True, require_complete=False)
+            with multiprocessing.Pool(2) as pool:
+                got = b"".join(dn.chunks("blk.0.attn_gate.weight", pool))
+            self.assertEqual(got, S.q6_k(v[S.gdn_index(48 * S.GDN_HEAD, 0)].reshape(-1)))
+            self.assertIn(scale_dt, dn.sources["blk.0.attn_gate.weight"])
+
+    def test_per_tensor_f32(self):
+        self.check("F32", False)
+
+    def test_per_tensor_bf16(self):
+        self.check("BF16", False)
+
+    def test_per_channel_f32(self):
+        self.check("F32", True)
+
+    def test_per_channel_bf16(self):
+        self.check("BF16", True)
+
+
 GDN_CFG = {"text_config": {"linear_num_key_heads": 16, "linear_num_value_heads": 48, "linear_key_head_dim": 128,
                            "linear_value_head_dim": 128, "indexer_n_heads": 4, "indexer_head_dim": 128}}
 

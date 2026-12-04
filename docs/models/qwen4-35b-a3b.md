@@ -17,6 +17,9 @@ Routed experts are rounded to NVFP4 with Model Optimizer's rule, dense projectio
 Q8_0; the vision tower and the MTP drafter (Q2_0 experts) are included. RadixArk's NVFP4 checkpoint
 ([RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4), calibrated expert scales) converts with
 the same command and keeps its expert codes and scales; it scores closer to BF16 ([precision](../precision/qwen4-35b-a3b.md)).
+Qwen's own FP8 checkpoint ([Qwen/Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8): block FP8 experts with
+one scale per 128 x 128 block, everything else BF16) converts with the same command too: each expert matrix is dequantized
+and rounded to NVFP4 once, and `meta.checkpoint` names the source as block FP8.
 
 ## Architecture
 
