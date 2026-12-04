@@ -481,4 +481,12 @@ bool WeightTable::rebind(const std::string& name, const void* data) {
     return true;
 }
 
+bool WeightTable::set_i8(const std::string& name, const void* codes, const void* scales) {
+    const auto it = table_.find(name);
+    if (it == table_.end() || codes == nullptr || scales == nullptr) return false;
+    it->second.i8 = codes;
+    it->second.i8_scales = scales;
+    return true;
+}
+
 }  // namespace basalt::core

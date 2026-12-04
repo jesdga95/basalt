@@ -2,6 +2,8 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "context.hpp"
+#include "basalt/core/loader.hpp"
+#include <cuda_runtime.h>
 #include "basalt/models/qwen4exp/decode/dflash2.hpp"
 
 namespace basalt::models::qwen4exp::generate {
@@ -128,6 +130,55 @@ int weights(Context& context) {
         }
         basalt::log::info("basalt generate", "%zu native projection matrices, %.2f MiB of weights, in %.1f s",
                      native_dense.tensor_count(), (double) native_dense.weight_bytes() / (1024.0 * 1024.0), load_s());
+    }
+
+    // the projections' int8 form (meta.dense_i8): per tensor int8 codes [out][in] and FP32 row scales [out] at their
+    // own offset, read into one block of VRAM
+    void* dense_i8 = nullptr;
+    if (const basalt::core::Json* di = context.model_file->meta().get("dense_i8")) {
+        const basalt::core::Json* sec = di->get("section");
+        const basalt::core::Json* tensors = di->get("tensors");
+        const basalt::core::FileRange r = sec ? context.model_file->range(sec->s) : basalt::core::FileRange{};
+        if (r.empty() || tensors == nullptr || !tensors->is_object()) {
+            basalt::log::error("basalt generate", "dense_i8: the index names no section or tensors");
+            return 1;
+        }
+        uint64_t bytes = 0;
+        for (const auto& [name, e] : tensors->members) {
+            const basalt::core::WeightRef* ref = wt.find(name);
+            if (ref == nullptr) continue;   // the draft layer's, bound with it
+            const int64_t in = e.get("in")->i64(), out = e.get("out")->i64();
+            if (ref->ne0 != in || ref->ne1 != out || in % 128 != 0 || out % 128 != 0 || e.get("scales_offset") == nullptr) {
+                basalt::log::error("basalt generate", "dense_i8: %s is %lld x %lld in the index, %lld x %lld in the model",
+                                   name.c_str(), (long long) out, (long long) in, (long long) ref->ne1, (long long) ref->ne0);
+                return 1;
+            }
+            bytes += ((uint64_t) (in * out) + 255) / 256 * 256 + ((uint64_t) out * 4 + 255) / 256 * 256;
+        }
+        if (bytes > 0 && cudaMalloc(&dense_i8, bytes) != cudaSuccess) {
+            basalt::log::error("basalt generate", "dense_i8: no room for %.0f MiB of int8 projections", (double) bytes / 1048576.0);
+            return 1;
+        }
+        const int file = context.reads->file(r.path);
+        int dev = 0;
+        cudaGetDevice(&dev);
+        uint64_t at = 0;
+        for (const auto& [name, e] : tensors->members) {
+            if (wt.find(name) == nullptr) continue;
+            const uint64_t in = e.get("in")->u64(), out = e.get("out")->u64();
+            uint8_t* codes = (uint8_t*) dense_i8 + at;
+            at += (in * out + 255) / 256 * 256;
+            uint8_t* scales = (uint8_t*) dense_i8 + at;
+            at += (out * 4 + 255) / 256 * 256;
+            basalt::core::LoadItem c;
+            c.file = file; c.off = r.offset + e.get("offset")->u64(); c.bytes = in * out; c.dev = codes; c.device = dev;
+            context.reads->add(c);
+            basalt::core::LoadItem sc = c;
+            sc.off = r.offset + e.get("scales_offset")->u64(); sc.bytes = out * 4; sc.dev = scales;
+            context.reads->add(sc);
+            wt.set_i8(name, codes, scales);
+        }
+        basalt::log::info("basalt generate", "dense_i8: %.0f MiB of int8 projections", (double) bytes / 1048576.0);
     }
 
     // The fused hyper-connection read needs the layout where R lags by one pending write; the per-stage measurement

@@ -54,6 +54,23 @@ public:
     void native(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
                 int64_t ldy = 0, float beta = 0.0f);
 
+    /// Y = X . W^T on the int8 tensor cores (prefill/i8_gemm.hpp): X (`x_type` 1 FP16, 2 BF16) rounded to int8 per
+    /// token, W int8 codes [N][K] with FP32 row scales (N, K multiples of 128). `beta` 0 or 1.
+    void i8(const uint16_t* X, int x_type, const void* codes, const void* scales, float* Y, int64_t T, int64_t N, int64_t K,
+            int64_t ldy = 0, float beta = 0.0f);
+    /// One output of i8_multi: int8 codes [N][K], their FP32 row scales, Y rows ldy apart (0: N).
+    struct I8Out {
+        const void* codes;
+        const void* scales;
+        int64_t N;
+        float* Y;
+        int64_t ldy;
+    };
+    /// The caller-owned buffer the int8 products round their activations into (prefill/i8_gemm.hpp's plane_bytes).
+    void bind_i8(void* plane, size_t bytes);
+    /// Several products of one X (up to five), X rounded once and one launch.
+    void i8_multi(const uint16_t* X, int x_type, int64_t T, int64_t K, const I8Out* outs, int n, float beta = 0.0f);
+
     /// Caller-owned buffers only: the scratch and workspace moved (the prompt path laid its buffers out again).
     void rebind(uint16_t* scratch, int64_t scratch_elems, void* workspace, size_t ws_bytes);
 
@@ -65,6 +82,9 @@ private:
     /// Y = op(W)^T . X in cuBLAS's column-major view, W and X of `type` (CUDA_R_16BF or CUDA_R_16F).
     void product(int type, const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
                  float beta, const char* what);
+
+    void* i8_act_ = nullptr;      ///< the activations' int8 plane (bind_i8)
+    size_t i8_act_bytes_ = 0;
 
     void* handle_ = nullptr;
     void* lt_ = nullptr;          ///< off the main card: the cublasLt handle the main card's algorithms run through

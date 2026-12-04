@@ -1,5 +1,7 @@
 #pragma once
 
+#include <initializer_list>
+
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/models/qwen4exp/geometry.hpp"
@@ -75,6 +77,15 @@ inline double ms_since(Clock::time_point t) { return std::chrono::duration<doubl
 void up_mix(Gemm& gm, const uint16_t* w_up, const uint16_t* lo16, float* gated, const float* R, const float* rs,
             const float* w_norm, float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream);
 const core::WeightRef* need(const core::LayerView& v, const char* suffix, std::string& err);
+/// One output of i8_proj: a weight and where its rows go (ldy 0: the weight's row count).
+struct I8Proj {
+    const core::WeightRef* w;
+    float* Y;
+    int64_t ldy = 0;
+};
+/// The products of one FP16 X against weights that all have their int8 form (WeightRef::i8), X rounded once and one
+/// launch; false (nothing run) when one of them has none.
+bool i8_proj(Gemm& gm, const uint16_t* X, int64_t T, std::initializer_list<I8Proj> outs);
 bool native_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,
                  std::string& err, int64_t ldy = 0);
 bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,

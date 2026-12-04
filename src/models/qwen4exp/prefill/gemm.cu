@@ -1,6 +1,7 @@
 // src/models/qwen4exp/prefill/gemm.cu - see include/basalt/models/qwen4exp/prefill/gemm.hpp.
 #include "basalt/models/qwen4exp/prefill/gemm.hpp"
 #include "basalt/kernels/dequant_bf16.hpp"
+#include "basalt/prefill/i8_gemm.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
 
 #include <cublasLt.h>
@@ -230,6 +231,31 @@ void Gemm::product(int type, const uint16_t* X, const uint16_t* W, float* Y, int
                     (cudaDataType_t) type, (int) K, X, (cudaDataType_t) type, (int) K, &beta, Y, CUDA_R_32F, (int) ldy,
                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
        what);
+}
+
+void Gemm::i8_multi(const uint16_t* X, int x_type, int64_t T, int64_t K, const I8Out* outs, int n, float beta) {
+    if (T <= 0 || n <= 0) return;
+    if (prefill::i8::plane_bytes(T, K) > i8_act_bytes_) {
+        basalt::log::error("basalt", "prefill i8: %lld x %lld activations past the bound plane", (long long) T, (long long) K);
+        std::exit(1);
+    }
+    prefill::i8::quantize(X, x_type == 1 ? prefill::i8::In::F16 : prefill::i8::In::BF16, T, K, K, i8_act_, stream_);
+    prefill::i8::Segment seg[prefill::i8::kMaxSegments];
+    for (int i = 0; i < n; ++i)
+        seg[i] = {outs[i].codes, outs[i].N, outs[i].Y, outs[i].ldy > 0 ? outs[i].ldy : outs[i].N, (const float*) outs[i].scales};
+    prefill::i8::gemm_segmented(seg, n, K, i8_act_, T, beta != 0.0f ? prefill::i8::Epilogue::Add : prefill::i8::Epilogue::Store,
+                                stream_);
+}
+
+void Gemm::bind_i8(void* plane, size_t bytes) {
+    i8_act_ = plane;
+    i8_act_bytes_ = bytes;
+}
+
+void Gemm::i8(const uint16_t* X, int x_type, const void* codes, const void* scales, float* Y, int64_t T, int64_t N, int64_t K,
+              int64_t ldy, float beta) {
+    const I8Out o{codes, scales, N, Y, ldy};
+    i8_multi(X, x_type, T, K, &o, 1, beta);
 }
 
 void Gemm::bf16_w(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy) {

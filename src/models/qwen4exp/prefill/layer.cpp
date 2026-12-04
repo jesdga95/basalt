@@ -41,8 +41,14 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
         int tap = -1;
         for (size_t k = 0; half == 0 && k < owner.df_layers_.size() && owner.df_taps_ != nullptr; ++k)
             if (owner.df_layers_[k] + 1 == l) tap = (int) k;
-        up_mix(m.gemm, (const uint16_t*) wu->data, m.lo16, m.gated, m.R, m.grs, (const float*) wn->data,
-               half == 0 && tap < 0 ? nullptr : m.mixed, m.mixed_bf, m.mixed_h, T, m.cs);
+        float* mixed32 = half == 0 && tap < 0 ? nullptr : m.mixed;
+        if (wu->i8 != nullptr) {
+            m.gemm.i8(m.lo16, 2, wu->i8, wu->i8_scales, m.gated, T, D, LR);
+            gr_mix_r(m.R, m.grs, (const float*) wn->data, m.gated, mixed32, m.mixed_bf, T, m.cs, m.mixed_h);
+        } else {
+            up_mix(m.gemm, (const uint16_t*) wu->data, m.lo16, m.gated, m.R, m.grs, (const float*) wn->data, mixed32,
+                   m.mixed_bf, m.mixed_h, T, m.cs);
+        }
         if (tap >= 0) {   // the chunk's last rows
             const int64_t nt = owner.dflash2_tap_rows(T);
             cudaMemcpy2DAsync(owner.df_taps_ + (size_t) tap * N, (size_t) owner.df_ld_ * sizeof(float),

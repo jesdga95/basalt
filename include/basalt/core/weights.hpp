@@ -91,6 +91,10 @@ struct WeightRef {
     const void* native_data = nullptr;
     void* native_q8_1 = nullptr;
     int native_type = -1;
+    /// The int8 form of a projection (the pack's dense_i8 section, prefill/i8_gemm.hpp): codes [ne1][ne0], FP32 row
+    /// scales [ne1]; null when the pack has none for this tensor.
+    const void* i8 = nullptr;
+    const void* i8_scales = nullptr;
     /// False when the loader SKIPPED this tensor's canonical bytes because another form serves it
     /// (native GGUF projections, the native head).  The metadata above stays valid; `data` is null.
     bool resident = true;
@@ -146,6 +150,8 @@ public:
     /// Point a row at another device form that stands for the tensor (an 8-bit copy keyed by its own address,
     /// hc_fused.hpp's hc8_adopt); its readers resolve that form.  False when there is no such row.
     bool rebind(const std::string& name, const void* data);
+    /// Attach a row's int8 form (WeightRef::i8).  False when there is no such row.
+    bool set_i8(const std::string& name, const void* codes, const void* scales);
     const std::map<std::string, WeightRef>& all() const { return table_; }
     const LoadReport& report() const { return report_; }
 
