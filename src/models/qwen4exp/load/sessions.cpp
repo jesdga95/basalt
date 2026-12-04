@@ -417,7 +417,7 @@ int sessions(Context& context) {
     // the block drafter (the pack's dflash2 section) in place of the MTP: one ring set per slot
     basalt::core::Dflash2Drafter dflash2;
     if (!o.dflash2.empty() && o.spec >= 2 &&
-        !dflash2.load(srcs.dflash2, model_file.meta(), g, std::max(o.batch, 1),
+        !dflash2.load(srcs.dflash2, srcs.mtp_draft_vocab, model_file.meta(), g, std::max(o.batch, 1),
                       basalt::core::dflash2_weights_of(o.dflash2_weights), err)) {
         basalt::log::error("basalt generate", "%s%s", err.c_str(), vram_free_note().c_str());
         return 1;
