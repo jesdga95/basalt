@@ -1,8 +1,10 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "basalt/kernels/lora_merge.hpp"
 #include "context.hpp"
 #include "basalt/models/qwen4exp/decode/dflash2.hpp"
+#include "lora.hpp"
 
 namespace basalt::models::qwen4exp::generate {
 
@@ -134,6 +136,69 @@ int weights(Context& context) {
         }
         basalt::log::info("basalt generate", "%zu native projection matrices, %.2f MiB of weights, in %.1f s",
                      native_dense.tensor_count(), (double) native_dense.weight_bytes() / (1024.0 * 1024.0), load_s());
+    }
+
+    std::vector<basalt::core::LoraAdapter> adapters;
+    std::unique_ptr<basalt::kernels::LoraMerger> merger;
+    if (!o.lora_specs.empty()) {
+        adapters.resize(o.lora_specs.size());
+        struct Target {
+            const basalt::core::WeightRef* weight = nullptr;
+            std::vector<const basalt::core::LoraPair*> terms;
+        };
+        std::map<std::string, Target> targets;
+        for (size_t i = 0; i < adapters.size(); ++i) {
+            const auto& spec = o.lora_specs[i];
+            auto& adapter = adapters[i];
+            if (!basalt::core::load_lora(spec, adapter, err)) return fatal_start_error(err);
+            if (adapter.architecture != "qwen4exp")
+                return fatal_start_error("--lora " + spec.path + ": expected architecture qwen4exp");
+            o.lora_identity.emplace_back(adapter.sha256, spec.scale);
+            for (const auto& pair : adapter.pairs) {
+                const auto* ref = wt.find(pair.target);
+                if (!validate_lora_target(pair, ref, err)) return fatal_start_error("--lora " + spec.path + ": " + err);
+                if (pair.scale == 0.0f) continue;
+                auto& target = targets[pair.target];
+                target.weight = ref;
+                target.terms.push_back(&pair);
+            }
+        }
+        if (!targets.empty()) {
+            merger = std::make_unique<basalt::kernels::LoraMerger>();
+            if (!merger->open(err)) return fatal_start_error("--lora: " + err);
+            // The later KV and expert planners query free VRAM. Hold the scratch until their reads are complete.
+            const size_t scratch = merger->scratch_bytes();
+            cuda0_fixed_bytes += scratch;
+            model_bytes += scratch;
+        }
+        context.after->push_back([&, targets = std::move(targets)](std::string& e) {
+            const auto start = std::chrono::steady_clock::now();
+            size_t q6 = 0, q8 = 0;
+            for (const auto& [name, target] : targets) {
+                const auto& ref = *target.weight;
+                std::vector<std::vector<float>> factors;
+                std::vector<basalt::kernels::LoraMergeTerm> terms;
+                for (const auto* pair : target.terms) {
+                    factors.push_back(pair->a.to_float());
+                    factors.push_back(pair->b.to_float());
+                    terms.push_back({factors[factors.size() - 2].data(), factors.back().data(), pair->a.ne1, pair->scale});
+                }
+                if (!merger->merge(const_cast<void*>(ref.native_data), ref.native_type, (int) ref.ne0, (int) ref.ne1,
+                                   terms.data(), terms.size(), e)) {
+                    e = "--lora " + name + ": " + e;
+                    merger.reset();
+                    return false;
+                }
+                if (ref.native_type == GGML_TYPE_Q6_K) ++q6;
+                else ++q8;
+            }
+            merger.reset();
+            const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+            basalt::log::info("basalt lora", "%zu adapters, %zu Q6_K and %zu Q8_0 tensors merged in %.2f s",
+                              adapters.size(), q6, q8, seconds);
+            adapters.clear();
+            return true;
+        });
     }
 
     // The fused hyper-connection read needs the layout where R lags by one pending write; the per-stage measurement

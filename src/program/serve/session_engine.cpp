@@ -71,8 +71,10 @@ public:
             const auto t0 = Clock::now();
             std::string text = "basalt conversation state " + model_.desc().arch + " vision_in_engine " + (o.vision_in_engine ? "1" : "0");
             if (const std::string rope = basalt::model::rope_flag_words(o.rope); !rope.empty()) text += " " + rope;
-            const uint64_t identity = basalt::core::conversation_store_hash_file(
-                o.model, basalt::core::conversation_store_hash(text.data(), text.size(), 1));
+            uint64_t settings = basalt::core::conversation_store_hash(text.data(), text.size(), 1);
+            const uint64_t weights = model_.desc().checkpoint_weights_hash;
+            if (weights != 0) settings = basalt::core::conversation_store_hash(&weights, sizeof weights, settings);
+            const uint64_t identity = basalt::core::conversation_store_hash_file(o.model, settings);
             std::string de;
             disk.set_row_cells(session().disk_row_cells());
             if (o.prompt_cache <= 0) {

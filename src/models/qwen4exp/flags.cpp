@@ -91,6 +91,14 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
         }
     }
     else if (a == "--mtp-max-t") o.mtp_max_t = std::max(0, std::atoi(args.next("--mtp-max-t")));
+    else if (a == "--lora") {
+        std::string err;
+        const char* spec = args.next("--lora");
+        if (!core::append_lora_specs(spec, o.lora_specs, err)) {
+            basalt::log::error("basalt lora", "%s", err.c_str());
+            code = 2;
+        }
+    }
     else if (a == "--control-vector") o.cvec_files.push_back({args.next("--control-vector"), 1.0f});
     else if (a == "--control-vector-scaled") {
         // FILE:SCALE, comma-separated; the LAST colon splits

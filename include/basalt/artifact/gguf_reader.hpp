@@ -25,6 +25,7 @@
 #include <limits>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <map>
 #include <set>
@@ -488,6 +489,7 @@ public:
     uint64_t data_start() const { return data_start_; }
     uint64_t file_size() const { return size_; }
     uint64_t alignment() const { return alignment_; }
+    std::string_view file_contents() const { return {reinterpret_cast<const char*>(base_), (size_t) size_}; }
     const std::string& path() const { return path_; }
     /// A view over a registered non-GGUF file (see VirtualGguf): tensor offsets are absolute, data_start() is 0.
     bool is_virtual() const { return virtual_; }

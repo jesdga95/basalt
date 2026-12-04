@@ -197,6 +197,7 @@ or a peer's prompt stage keeps it on every card: each stage applies the vector t
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
 | `control-vector` | engine | file | off | Flash-Next only. A vector at scale 1. |
+| `lora` | engine | `FILE[:SCALE]` | off | Flash-Next on one GPU. Merge GGUF LoRA factors into native Q6_K and Q8_0 projections at load time. Scale defaults to 1. Use a comma-separated string or an ordered list of strings in JSON, or repeat `--lora` on the command line. Weights are requantized once after accumulating the adapters. |
 | `control-vector-scaled` | engine | `FILE:SCALE[,...]` | off | Flash-Next only. Vectors with their scales. |
 | `control-vector-layer-range` | engine | `A B` | 1 to last layer | Flash-Next only. Layers it applies to, inclusive. |
 | `cvec-mode` | engine | `add`, `project` | `add` | Flash-Next only. `add`: h += s v. `project`: h -= s (h.v) v. |

@@ -155,6 +155,8 @@ void usage() {
                  "                       each slot reaching the whole --max-context (default on); off: every slot holds\n"
                  "                       its own KV for the whole --max-context, fixed at start (needs --max-running 2+)\n"
                  "  --mtp-max-t M        cap the MTP's windows at M tokens (0 = --spec; longer ones come from suffixes)\n"
+                 "  --lora FILE[:SCALE][,...]  merge GGUF LoRA adapters into native Q6_K/Q8_0 weights at load\n"
+                 "                       (one GPU on supported models; default scale 1, repeat to append)\n"
                  "  --control-vector-scaled FILE:SCALE[,...]  a control vector GGUF on the residual stream (llama.cpp's\n"
                  "                       format; --control-vector FILE = scale 1).  --serve: requests switch it (cvec=0|1)\n"
                  "  --control-vector-layer-range A B  the layers it follows (inclusive; default 1 .. the last)\n"
