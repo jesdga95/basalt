@@ -23,6 +23,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace basalt {
@@ -203,6 +204,8 @@ public:
     /// A model whose batch rounds always draft and give every slot its whole draft window within round_rows(): no
     /// round without drafts, no per-slot or per-round draft share below what round_rows() holds.
     virtual bool full_draft_windows() const { return false; }
+    /// The routed experts a layer has and a token picks (0, 0: a dense model), for the round's draft cost model.
+    virtual std::pair<int, int> routed_experts() const { return {0, 0}; }
     /// The windows reqs[0..n) of the distinct sessions[0..n) (sessions of one model, this one among them) as one batch, the
     /// model's weights read once: each session ends as after its own decode_window(reqs[i]). The windows' rows total at most
     /// batch_rows().

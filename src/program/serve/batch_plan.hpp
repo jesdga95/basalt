@@ -4,6 +4,7 @@
 #include "basalt/kernels/window_segs.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -331,6 +332,122 @@ private:
 class SpecPolicy : public RoundArms {
 public:
     bool draft(int slots) { return first(slots); }
+};
+
+/// How many draft rows a round of full draft windows takes (ModelSession::full_draft_windows), from a calibrated cost of a
+/// window of R rows: t(R) = a + b R + c U(R), U(R) = E (1 - (1 - k / E)^R) the experts R rows of different sequences
+/// route to (E experts, k a row). Past a few slots U saturates, so a draft row costs little more than its dense share
+/// and the round keeps drafting. a, b, c are fitted (non-negative, relative error) over the windows measured, older ones
+/// fading; the drafter's pass is a measured constant a round. Until the fit holds, rounds take full windows, every fourth
+/// one a random share so the fit sees several widths at each concurrency.
+/// Adapted from NInfer (Apache-2.0), src/models/common/speculative/cost_model.cpp and controller.cpp.
+class DraftCost {
+public:
+    void set_experts(int n_expert, int k) {
+        e_ = n_expert;
+        k_ = k;
+    }
+    double uniq(int rows) const {
+        if (e_ <= 0 || k_ <= 0) return 0.0;
+        return (double) e_ * (1.0 - std::pow(1.0 - (double) k_ / (double) e_, (double) rows));
+    }
+    /// A window of `rows` rows took `ms`.
+    void observe(int rows, double ms) {
+        if (rows < 1 || !(ms > 0.0) || !std::isfinite(ms)) return;
+        // relative rows (features / ms against 1): every window weighs the same whatever its cost
+        const double f[3] = {1.0 / ms, (double) rows / ms, uniq(rows) / ms};
+        for (int i = 0; i < 3; ++i) {
+            for (int j = 0; j < 3; ++j) m_[i][j] = kKeep * m_[i][j] + f[i] * f[j];
+            v_[i] = kKeep * v_[i] + f[i];
+        }
+        w_ = kKeep * w_ + 1.0;
+        ++n_;
+        fit();
+    }
+    /// The drafter's pass of a round took `ms`.
+    void observe_draft(double ms) {
+        if (ms <= 0.0) return;
+        draft_ms_ = nd_ == 0 ? ms : draft_ms_ + 0.1 * (ms - draft_ms_);
+        ++nd_;
+    }
+    bool ready() const { return ok_; }
+    double predict(int rows) const { return std::max(1e-3, p_[0] + p_[1] * rows + p_[2] * uniq(rows)); }
+    /// Every slot's rows (one at least, `most` at most) from each slot's chances that its drafts 1.. are all accepted
+    /// (joint[i][j], falling in j): the drafts taken in order of their chance while the expected tokens a ms grow.
+    /// rounds_: the calls so far, for the exploration rounds before the fit holds.
+    std::vector<int> shares(const std::vector<std::vector<double>>& joint, int most, int cap) {
+        const int n = (int) joint.size();
+        std::vector<int> out((size_t) n, 1);
+        ++rounds_;
+        std::vector<std::pair<double, int>> marg;
+        for (int i = 0; i < n; ++i)
+            for (int j = 0; j < (int) joint[(size_t) i].size() && j + 1 < most; ++j) marg.push_back({joint[(size_t) i][(size_t) j], i});
+        std::stable_sort(marg.begin(), marg.end(), [](const auto& x, const auto& y) { return x.first > y.first; });
+        const int room = std::max(0, std::min((int) marg.size(), cap - n));
+        int take = room;
+        if (!ok_) {
+            if (rounds_ % 4 == 0 && room > 0) take = (int) (rng() % (uint32_t) (room + 1));
+        } else {
+            double tok = n, best = n / (predict(n) + draft_ms_);
+            take = 0;
+            for (int m = 1; m <= room; ++m) {
+                tok += marg[(size_t) m - 1].first;
+                const double v = tok / (predict(n + m) + draft_ms_);
+                if (v > best) {
+                    best = v;
+                    take = m;
+                }
+            }
+        }
+        for (int m = 0; m < take; ++m) ++out[(size_t) marg[(size_t) m].second];
+        return out;
+    }
+    std::string describe() const {
+        char b[160];
+        std::snprintf(b, sizeof b, "t(R) = %.3f + %.4f R + %.4f U(R) ms, drafter %.3f ms (%s, %lld windows)", p_[0], p_[1], p_[2],
+                      draft_ms_, ok_ ? "fitted" : "calibrating", (long long) n_);
+        return b;
+    }
+private:
+    static constexpr double kKeep = 0.995;   // an old window's weight fades by this a window
+    uint32_t rng() { return seed_ = seed_ * 1664525u + 1013904223u; }
+    // Non-negative least squares by coordinate descent on the columns scaled to unit RMS, a small ridge on the scaled
+    // coefficients (NInfer's SpeculativeCostModel::fit)
+    void fit() {
+        if (n_ < kMinWindows || w_ <= 0.0) return;
+        double norm[3], g[3][3], r[3], x[3] = {0.0, 0.0, 0.0};
+        for (int i = 0; i < 3; ++i) norm[i] = std::sqrt(m_[i][i] / w_);
+        for (int i = 0; i < 3; ++i) {
+            r[i] = norm[i] > 0.0 ? v_[i] / norm[i] : 0.0;
+            for (int j = 0; j < 3; ++j) g[i][j] = norm[i] > 0.0 && norm[j] > 0.0 ? m_[i][j] / (norm[i] * norm[j]) : 0.0;
+        }
+        for (int sweep = 0; sweep < 400; ++sweep) {
+            double change = 0.0;
+            for (int j = 0; j < 3; ++j) {
+                if (norm[j] <= 0.0) continue;
+                double off = 0.0;
+                for (int k = 0; k < 3; ++k)
+                    if (k != j) off += g[j][k] * x[k];
+                const double ridge = j == 0 ? 1e-6 : 0.015;
+                const double nx = std::max(0.0, (r[j] - off) / (g[j][j] + ridge));
+                change = std::max(change, std::fabs(nx - x[j]));
+                x[j] = nx;
+            }
+            if (change <= 1e-10) break;
+        }
+        double p[3];
+        for (int i = 0; i < 3; ++i) p[i] = norm[i] > 0.0 ? x[i] / norm[i] : 0.0;
+        if (!(p[0] + p[1] + p[2] * uniq(1) > 0.0)) return;
+        for (int i = 0; i < 3; ++i) p_[i] = p[i];
+        ok_ = true;
+    }
+    static constexpr int64_t kMinWindows = 24;
+    int e_ = 0, k_ = 0;
+    double m_[3][3] = {}, v_[3] = {}, p_[3] = {}, w_ = 0.0;
+    double draft_ms_ = 0.0;
+    int64_t n_ = 0, nd_ = 0, rounds_ = 0;
+    bool ok_ = false;
+    uint32_t seed_ = 12345u;
 };
 
 /// Whether a round runs every ready slot (arm 0) or one of them while the others wait (arm 1): on a model whose rows of

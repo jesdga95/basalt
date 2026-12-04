@@ -423,6 +423,11 @@ window, the non-causal draft block, top-k candidates and the candidate-path sele
 proposed tokens), the gated attention and the GDN output gate. Licensed under the Apache License, Version 2.0,
 reproduced above.
 
+The batch rounds' draft cost model (DraftCost in src/program/serve/batch_plan.hpp) adapts ninfer's speculative cost
+model (src/models/common/speculative/cost_model.cpp, controller.cpp): a round's cost from its rows and the experts they
+route to, fitted non-negative on relative error, and draft rows kept while they raise the expected tokens a ms.
+Licensed under the Apache License, Version 2.0, reproduced above.
+
 ================================================================================
 ingine-batch (https://github.com/satellitedown/ingine-batch), Apache License 2.0
 Copyright 2026 satellitedown.

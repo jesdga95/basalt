@@ -11,9 +11,19 @@
 #include "basalt/platform/file.hpp"
 #include "basalt/protocol.hpp"
 
+#include <cstdlib>
 #include <iterator>
 
 namespace basalt::program::serve {
+
+// A/B switch while the draft cost model is measured: BASALT_EXP_DRAFT_COST=1 prices a round's draft rows (DraftCost)
+static bool draft_cost_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("BASALT_EXP_DRAFT_COST");
+        return v != nullptr && v[0] == '1';
+    }();
+    return on;
+}
 
 // A slot's window of one round: what it feeds, what it drew, and the penalty history rows of its draws.
 struct SlotWin {
@@ -600,7 +610,23 @@ bool Runtime::batch_round() {
         rows.resize(slots_in.size());
         confident = false;
         const BSlot& s0 = bs[(size_t) slots_in[0]];
-        if (slot_session(slots_in[0]).full_draft_windows()) {   // every slot its whole window, within the round's rows
+        if (slot_session(slots_in[0]).full_draft_windows() && draft_cost_on() && total_act > 1) {
+            // the draft rows the windows' cost model prices best, taken in order of their chance
+            const int most = std::max(1, slot_session(slots_in[0]).max_window());
+            std::vector<std::vector<double>> joint(slots_in.size());
+            for (int i = 0; i < n_local; ++i) {
+                const BSlot& sl = bs[(size_t) slots_in[(size_t) i]];
+                double all = 1.0;
+                for (int k = 0; k < std::min(sl.n_dr, most - 1); ++k) joint[(size_t) i].push_back(all *= bpolicy->chance_rate(sl.dprob[k]));
+            }
+            const std::vector<int> share = dcost.shares(joint, most, cap * n_local / std::max(1, total_act));
+            per_slot_cap = most;
+            for (int i = 0; i < n_local; ++i) {
+                wins[(size_t) i].confident = true;
+                slot_window_begin(slots_in[(size_t) i], wins[(size_t) i], share[(size_t) i]);
+                rows[(size_t) i] = wins[(size_t) i].T;
+            }
+        } else if (slot_session(slots_in[0]).full_draft_windows()) {   // every slot its whole window, within the round's rows
             per_slot_cap = std::max(1, cap / std::max(1, total_act));
             for (int i = 0; i < n_local; ++i) {
                 slot_window_begin(slots_in[(size_t) i], wins[(size_t) i], per_slot_cap);
@@ -902,6 +928,10 @@ bool Runtime::batch_round() {
     // `cap`: the drafts' rows (round_rows), or one row a slot when the rounds measured more without drafts; the groups take up
     // to batch_cap rows, so a slot reading its prompt's forced rows is not held to a draft share
     const bool measured = slot_session(act[0]).measured_rounds();
+    if (draft_cost_on()) {
+        const std::pair<int, int> ex = slot_session(act[0]).routed_experts();
+        dcost.set_experts(ex.first, ex.second);
+    }
     const bool spec = !measured || slot_session(act[0]).full_draft_windows() || spolicy.draft(n_act);
     const int cap = std::min(batch_cap, spec ? slot_session(act[0]).round_rows(n_act) : n_act);
     std::vector<SlotWin> wins;
@@ -949,9 +979,15 @@ bool Runtime::batch_round() {
         basalt::log::info("basalt batch", "round groups: %s; tokens a ms by slot class with drafts and without:%s; with every ready "
                           "slot and with one in turn:%s", gpolicy.describe().c_str(), spolicy.describe().c_str(),
                           serial_policy.describe().c_str());
+    if (draft_cost_on() && ++dc_rounds_ % 256 == 0) basalt::log::info("basalt batch", "draft cost: %s", dcost.describe().c_str());
     int round_tokens = 0;
-    double round_win_ms = 0.0;
+    double round_win_ms = 0.0, round_draft_ms = 0.0;
     int round_win_rows = 0;
+    const auto group_busy_reading = [&](const std::vector<size_t>& group) {
+        for (const size_t i : group)
+            if (wins[i].reading) return true;
+        return false;
+    };
     for (const std::vector<size_t>& group : groups) {
         const Clock::time_point t0 = Clock::now();
         stats_lookups_begin();
@@ -985,6 +1021,7 @@ bool Runtime::batch_round() {
         }
         round_win_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
         round_win_rows += group_rows;
+        if (draft_cost_on() && !group_busy_reading(group)) dcost.observe(group_rows, win_ms);
         // every slot's tokens and the rows each keeps, then the group's drafts as one pass, then each slot's tokens out
         // and drafts read
         std::vector<int> kept;
@@ -1025,7 +1062,9 @@ bool Runtime::batch_round() {
         if (!ds.empty()) {
             const Clock::time_point draft0 = Clock::now();
             const basalt::model::Result r = ds[0]->draft_batch(ds.data(), anchors.data(), dpos.data(), dn.data(), (int) ds.size());
-            gap_work_ms += ms_since(draft0);
+            const double draft_ms = ms_since(draft0);
+            gap_work_ms += draft_ms;
+            round_draft_ms += draft_ms;
             if (!r.ok() && r.status != basalt::model::Status::NotImplemented) return failed(r.message);
             for (const size_t i : group) wins[i].drafting = r.ok() && wins[i].want > 0;
         }
@@ -1037,6 +1076,7 @@ bool Runtime::batch_round() {
     if (measured && n_act > 1) gpolicy.observe_round(round_win_rows, round_win_ms);
     const double round_ms = std::chrono::duration<double, std::milli>(Clock::now() - round0).count();
     if (measured) spolicy.observe(round_tokens, round_ms);
+    if (draft_cost_on() && round_draft_ms > 0.0) dcost.observe_draft(round_draft_ms);
     if (serial_measured) serial_policy.observe(round_tokens, round_ms);
     return true;
 }

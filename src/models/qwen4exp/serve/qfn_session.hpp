@@ -20,6 +20,7 @@ public:
     int round_rows(int slots) const override;
     bool measured_rounds() const override { return true; }
     bool full_draft_windows() const override { return true; }
+    std::pair<int, int> routed_experts() const override;
     basalt::model::Result round_begin(int running) override;
     basalt::model::Result decode_kept(basalt::model::ModelSession* const* sessions, const int* kept, int n) override;
     int max_window() const override;
