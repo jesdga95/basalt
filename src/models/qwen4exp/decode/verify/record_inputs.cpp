@@ -5,6 +5,7 @@
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/elementwise.hpp"
+#include "basalt/models/qwen4exp/kernels/ple_dev.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/log.hpp"
@@ -22,8 +23,12 @@ bool Verifier::WindowRecorder::ple_fork() {
     try {
         cudaEventRecord(v_.ev_ple_fork_, cs);
         cudaStreamWaitEvent(v_.ple_s_, v_.ev_ple_fork_, 0);
-        wait_flag_ge(v_.m_flag_ + 8, 1, v_.ple_s_);
-        copy_from_mapped(v_.ple_, v_.m_ple_, (int64_t) T * N, v_.ple_s_);
+        if (v_.ple_dev_ != nullptr) {
+            ple_dev_gather(*v_.ple_dev_, v_.tok_, v_.m_pprev_, (int) T, v_.ple_, v_.ple_s_);
+        } else {
+            wait_flag_ge(v_.m_flag_ + 8, 1, v_.ple_s_);
+            copy_from_mapped(v_.ple_, v_.m_ple_, (int64_t) T * N, v_.ple_s_);
+        }
         bf16_gemv_fp32_mmvf_multi(v_.ple_, N, ss.ple.w.key_bf16, v_.ple_key_, HC * N, N, HC * N, T, v_.ple_s_);
         bf16_gemv_fp32_mmvf_multi(v_.ple_, N, ss.ple.w.value_bf16, v_.ple_val_, N, N, N, T, v_.ple_s_);
         cudaEventRecord(v_.ev_ple_join_, v_.ple_s_);

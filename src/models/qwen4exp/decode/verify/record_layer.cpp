@@ -10,6 +10,7 @@
 #include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/models/qwen4exp/kernels/native_router.hpp"
 #include "basalt/kernels/elementwise.hpp"
+#include "basalt/models/qwen4exp/kernels/ple_dev.hpp"
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
 #include "basalt/models/qwen4exp/kernels/mid_chain.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
@@ -54,7 +55,9 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     bool pending = l > 0 && !cvec().covers(l - 1);
     if (comb_def && !(dec_hc && pending && !(l == 1 && ple_on))) flush_comb();
     if (l == 1 && ple_on) {
-        if (!ple_side) {
+        if (!ple_side && v_.ple_dev_ != nullptr && !v_.batch_rec_) {   // --exp ple_dev: no host rows to wait for
+            ple_dev_gather(*v_.ple_dev_, v_.tok_, v_.m_pprev_, (int) T, v_.ple_, cs);
+        } else if (!ple_side) {
             if (v_.lb_ == 1) {
                 if (!v_.batch_rec_) wait_flag_ge(v_.m_flag_ + 8, 1, cs);
             } else if (v_.ar_on() || dm) {
