@@ -389,6 +389,60 @@ class Bf16ExpertsTest(unittest.TestCase):
                 C.CheckpointExperts(ck)
 
 
+def _cuda():
+    try:
+        import torch
+        return torch.cuda.is_available()
+    except ImportError:
+        return False
+
+
+@unittest.skipUnless(_cuda(), "needs torch with a CUDA GPU")
+class CudaExpertsTest(unittest.TestCase):
+    """--expert-device cuda rounds the experts as the CPU path does, all but the few codes and scales a float sum's last
+    bits can move (a near tie between two scales' errors, or the error feedback)."""
+
+    def both(self, stats):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            spec, _ = build(d, experts="bf16")
+            path = None
+            if stats:
+                rng = np.random.default_rng(8)
+                L, E, h, ff = spec.layers, spec.experts, spec.hidden, spec.moe_ff
+                z = {}
+                for l in range(L):
+                    n = rng.integers(1, 50, E).astype(np.float64)
+                    z[f"x2_{l}"] = rng.uniform(0.5, 4, (E, h)) * n[:, None]
+                    z[f"h2_{l}"] = rng.uniform(0.5, 4, (E, ff)) * n[:, None]
+                    z[f"n_{l}"] = n
+                    if stats == "gptq":
+                        a, b = rng.normal(size=(h, 2 * h)), rng.normal(size=(ff, 2 * ff))
+                        z[f"cx_{l}"], z[f"ch_{l}"] = a @ a.T, b @ b.T
+                        hb = rng.normal(size=(E, ff, 2 * ff))
+                        z[f"hh_{l}"] = np.einsum("eij,ekj->eik", hb, hb)
+                path = str(d / "stats.npz")
+                np.savez(path, **z)
+            out = []
+            for dev in ("cpu", "cuda"):
+                ex = C.CheckpointExperts(C.Checkpoint(d), path, dev, batch=3)
+                with multiprocessing.Pool(2) as pool:
+                    out.append(b"".join(ex.chunks(pool, group=spec.experts)))
+            self.assertEqual(len(out[1]), ex.total)
+            return out
+
+    def same(self, stats):
+        cpu, gpu = self.both(stats)
+        return np.mean(np.frombuffer(cpu, np.uint8) == np.frombuffer(gpu, np.uint8))
+
+    def test_plain_and_weighted_scales_match_the_cpu_but_for_float_ties(self):
+        for stats in (None, "weighted"):
+            self.assertGreater(self.same(stats), 0.999, stats)
+
+    def test_error_feedback_matches_the_cpu_but_for_float_ties(self):
+        self.assertGreater(self.same("gptq"), 0.99)
+
+
 class StandalonePackTest(unittest.TestCase):
     """`convert.py --checkpoint DIR --out PACK` for a Qwen4-MoE checkpoint: no BASE pack, no drafter or vision sections,
     every width from the config."""

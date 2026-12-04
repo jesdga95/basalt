@@ -190,6 +190,24 @@ def _scales(ent) -> np.ndarray:
     return csf_decode(fixed, np.fromfile(ep, dtype="<u4", count=n, offset=eo))
 
 
+def _source_matrix(ent):
+    """A BF16 or block-FP8 expert matrix as float32, or a message when it holds a non-finite value."""
+    if ent[0] == "bf16":
+        _, (wp, wo, (rows, cols)) = ent
+        x = S._bf16_to_f32(np.fromfile(wp, dtype="<u2", count=rows * cols, offset=wo).reshape(rows, cols))
+    else:
+        _, (wp, wo, (rows, cols)), (sp, so, sdt) = ent
+        sshape = (-(-rows // FP8_BLOCK), -(-cols // FP8_BLOCK))
+        ns = sshape[0] * sshape[1]
+        sc = (np.fromfile(sp, dtype="<f4", count=ns, offset=so) if sdt == "F32"
+              else S._bf16_to_f32(np.fromfile(sp, dtype="<u2", count=ns, offset=so))).reshape(sshape)
+        codes = np.fromfile(wp, dtype=np.uint8, count=rows * cols, offset=wo).reshape(rows, cols)
+        x = fp8_block_dequant(codes, sc, np.arange(rows), cols)
+    if not np.isfinite(x).all():
+        return f"an expert matrix with a non-finite value at {wp.name}+{wo}"
+    return x
+
+
 def _expert_job(args):
     """Blobs of experts [s, s + n) of one layer: [gate | up | down] blocks, and for NVFP4 the FP32 scale tail."""
     entries, n = args[0], args[1]
@@ -201,20 +219,9 @@ def _expert_job(args):
         parts, tail = [], []
         for r, ent in enumerate(entries[e]):
             if ent[0] in ("bf16", "fp8b"):     # a BF16 or block-FP8 matrix, quantized here
-                if ent[0] == "bf16":
-                    _, (wp, wo, (rows, cols)) = ent
-                    raw = np.fromfile(wp, dtype="<u2", count=rows * cols, offset=wo).reshape(rows, cols)
-                    x = S._bf16_to_f32(raw)
-                else:
-                    _, (wp, wo, (rows, cols)), (sp, so, sdt) = ent
-                    sshape = (-(-rows // FP8_BLOCK), -(-cols // FP8_BLOCK))
-                    ns = sshape[0] * sshape[1]
-                    sc = (np.fromfile(sp, dtype="<f4", count=ns, offset=so) if sdt == "F32"
-                          else S._bf16_to_f32(np.fromfile(sp, dtype="<u2", count=ns, offset=so))).reshape(sshape)
-                    codes = np.fromfile(wp, dtype=np.uint8, count=rows * cols, offset=wo).reshape(rows, cols)
-                    x = fp8_block_dequant(codes, sc, np.arange(rows), cols)
-                if not np.isfinite(x).all():
-                    return f"an expert matrix with a non-finite value at {wp.name}+{wo}"
+                x = _source_matrix(ent)
+                if isinstance(x, str):
+                    return x
                 cw = None if weights is None else weights[e][r // 2]
                 if r == 2 and down_h is not None:
                     w, sc, s2 = nvfp4_quantize(x, hessian=down_h[e])
@@ -301,7 +308,7 @@ class CheckpointExperts:
 
     ROLES = ("gate_proj", "up_proj", "down_proj")
 
-    def __init__(self, ck: Checkpoint, stats: str | None = None):
+    def __init__(self, ck: Checkpoint, stats: str | None = None, device: str = "cpu", batch: int = 32):
         tc = ck.text
         self.ck = ck
         self.n_layers, self.n_expert = int(tc["num_hidden_layers"]), int(tc["num_experts"])
@@ -344,6 +351,9 @@ class CheckpointExperts:
         self.stats = None if stats is None else expert_stats(stats, self.n_layers, self.n_expert, h, ff)
         if self.stats is not None and not self.quantized:
             raise S.ConvertError("--expert-stats weighs the rounding of BF16 or FP8 experts; these experts are NVFP4 already")
+        self.device, self.batch = device, batch
+        if device == "cuda" and not self.quantized:
+            raise S.ConvertError("--expert-device cuda rounds BF16 or FP8 experts; these experts are NVFP4 already")
 
     def _bf16_source(self, shapes):
         """The experts of a BF16 checkpoint, to be quantized to NVFP4 here: per-expert `{e}.{role}.weight` BF16 matrices,
@@ -434,10 +444,46 @@ class CheckpointExperts:
                        None if self.stats[3] is None else self.stats[3][l][s:s + n])
 
     def chunks(self, pool, group: int | None = None, depth: int = 32):
+        if self.device == "cuda":
+            yield from self._cuda_chunks(pool)
+            return
         for b in bounded_imap(pool, _expert_job, self.jobs(group or 32), depth):
             if isinstance(b, str):
                 raise S.ConvertError(b)
             yield b
+
+
+    def _cuda_chunks(self, pool):
+        """The experts rounded on the GPU (nvfp4_gptq_cuda), a layer at a time and `batch` experts of a role at once;
+        the pool reads the matrices."""
+        import nvfp4_gptq_cuda as G
+        st = self.stats
+        for l in range(self.n_layers):
+            got = [[None] * 3 for _ in range(self.n_expert)]
+            for r in range(3):
+                for s in range(0, self.n_expert, self.batch):
+                    ex = range(s, min(s + self.batch, self.n_expert))
+                    xs = list(pool.imap(_source_matrix, [self.entries[l][e][r] for e in ex]))
+                    for x in xs:
+                        if isinstance(x, str):
+                            raise S.ConvertError(x)
+                    cw = h = corr = None
+                    if st is not None:
+                        cw = np.stack([st[r // 2][l][e] for e in ex])
+                        if r == 2 and st[3] is not None:
+                            h = st[3][l][s:s + len(ex)]
+                        elif st[2] is not None:
+                            corr = st[2][l][r // 2]
+                    for e, q in zip(ex, G.quantize(np.stack(xs), cw, h, corr)):
+                        got[e][r] = q
+            out = []
+            for e in range(self.n_expert):
+                t = np.array([q[2] for q in got[e]] + [0.0], dtype="<f4")
+                if not (np.isfinite(t).all() and (t[:3] > 0).all()):
+                    raise S.ConvertError(f"layer {l} expert {e}: a matrix scale that is not finite and positive")
+                out.append(np.concatenate([nvfp4_rows(q[0], q[1]) for q in got[e]]).tobytes())
+                out.append(t.tobytes())
+            yield b"".join(out)
 
 
 # ------------------------------------------------------------------ every other language-model tensor
@@ -1200,7 +1246,7 @@ class CheckpointMtp:
     tuned = None
     tuned_sha256 = None
 
-    def __init__(self, ck: Checkpoint, stats: str | None = None):
+    def __init__(self, ck: Checkpoint, stats: str | None = None, device: str = "cpu", batch: int = 32):
         tc = ck.text
         self.ck = ck
         self.h, self.ff, self.ne = int(tc["hidden_size"]), int(tc["moe_intermediate_size"]), int(tc["num_experts"])
