@@ -21,6 +21,7 @@
 #include "basalt/models/qwen4exp/kernels/native_ple_postops.hpp"
 
 #include <cuda_runtime.h>
+#include <algorithm>
 
 #include <cmath>
 #include <cstdio>
@@ -200,7 +201,13 @@ void ple_block_projected(const float* projected_key, const float* projected_valu
 }
 
 void ple_key_rows(const float* emb, int T, const PleWeights& w, float* key, void* q8_1, void* stream) {
-    if (!emb || !key || !stream || T < 1 || T > 64) throw std::invalid_argument("ple_key_rows: null input or rows outside 1..64");
+    if (T > 64) {   // a wider window by calls of 64 rows: every row's arithmetic is its own
+        for (int t0 = 0; t0 < T; t0 += 64)
+            ple_key_rows(emb + (size_t) t0 * ple_n_embd(), std::min(64, T - t0), w, key + (size_t) t0 * ple_hc_dim(),
+                         q8_1 != nullptr ? static_cast<char*>(q8_1) + (size_t) t0 * (ple_n_embd() / 32) * 36 : nullptr, stream);
+        return;
+    }
+    if (!emb || !key || !stream || T < 1) throw std::invalid_argument("ple_key_rows: null input or no rows");
     if (w.key_bf16 != nullptr) {
         bf16_gemv_fp32_mmvf_multi(emb, ple_n_embd(), w.key_bf16, key, ple_hc_dim(), ple_n_embd(), ple_hc_dim(), T, stream);
         return;

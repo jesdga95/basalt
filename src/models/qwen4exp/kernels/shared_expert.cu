@@ -31,6 +31,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <climits>
 #include <cstdio>
@@ -98,13 +99,26 @@ __global__ void sigmoid_scale_rows_kernel(float* __restrict__ out, const float* 
 }
 
 constexpr bool fused_swiglu_q81_enabled() { return true; }
+// rows a shared_expert_multi call runs at once (the products' column cap); a chunk's down input takes its own rows of
+// x's q8_1 (n_ff <= n_embd)
+constexpr int kSharedMultiRows = 64;
 }  // namespace
 
 void shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& nw,
                          const uint16_t* gate_inp_bf16, float* gate, float* up, float* g, float* out, int64_t n_embd,
                          int64_t n_ff, void* stream) {
-    if (n_tok < 1 || n_tok > 64 || !nw.q8_1 || !nw.gate_data || !nw.up_data || !nw.down_data || !stream)
-        throw std::invalid_argument("shared_expert_multi: needs 1..64 tokens, native weights, scratch and a stream");
+    if (n_tok > kSharedMultiRows) {   // a wider window by calls of kSharedMultiRows rows: every row's arithmetic is its own
+        for (int t0 = 0; t0 < n_tok; t0 += kSharedMultiRows) {
+            NativeSharedWeights c = nw;
+            c.q8_1 = static_cast<uint8_t*>(nw.q8_1) + (size_t) t0 * (size_t) (n_embd / 32) * 36;
+            shared_expert_multi(std::min(kSharedMultiRows, n_tok - t0), x + (size_t) t0 * n_embd, c, gate_inp_bf16,
+                                gate + (size_t) t0 * n_ff, up + (size_t) t0 * n_ff, g + t0, out + (size_t) t0 * n_embd, n_embd,
+                                n_ff, stream);
+        }
+        return;
+    }
+    if (n_tok < 1 || n_ff > n_embd || !nw.q8_1 || !nw.gate_data || !nw.up_data || !nw.down_data || !stream)
+        throw std::invalid_argument("shared_expert_multi: needs tokens, native weights, scratch and a stream");
     cudaStream_t cs = (cudaStream_t) stream;
     if (n_tok == 1 && native_shexp_q6k_ok(nw.gate_type, nw.up_type, nw.down_type, (int) n_embd, (int) n_ff)) {
         native_shexp_q6k(x, nw.q8_1, nw.gate_data, nw.up_data, nw.down_data, gate_inp_bf16, gate, up, g, out, (int) n_embd,
@@ -132,9 +146,18 @@ void shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& n
 
 void shared_expert_multi_rows(int n_tok, const NativeSharedWeights& nw, float* gate, float* up, float* out,
                               int64_t n_embd, int64_t n_ff, void* stream, void* stream2, void* join) {
-    if (n_tok < 1 || n_tok > 64 || !nw.q8_1 || !nw.gate_data || !nw.up_data || !nw.down_data || !stream ||
+    if (n_tok > kSharedMultiRows) {   // by calls of kSharedMultiRows rows, each chunk's rows of nw.q8_1 its own
+        for (int t0 = 0; t0 < n_tok; t0 += kSharedMultiRows) {
+            NativeSharedWeights c = nw;
+            c.q8_1 = static_cast<uint8_t*>(nw.q8_1) + (size_t) t0 * (size_t) (n_embd / 32) * 36;
+            shared_expert_multi_rows(std::min(kSharedMultiRows, n_tok - t0), c, gate + (size_t) t0 * n_ff,
+                                     up + (size_t) t0 * n_ff, out + (size_t) t0 * n_embd, n_embd, n_ff, stream, stream2, join);
+        }
+        return;
+    }
+    if (n_tok < 1 || n_ff > n_embd || !nw.q8_1 || !nw.gate_data || !nw.up_data || !nw.down_data || !stream ||
         (stream2 != nullptr && join == nullptr))
-        throw std::invalid_argument("shared_expert_multi_rows: needs 1..64 tokens, native weights, rows and a stream");
+        throw std::invalid_argument("shared_expert_multi_rows: needs tokens, native weights, rows and a stream");
     cudaStream_t cs = (cudaStream_t) stream;
     native_mmvq(nw.gate_type, nw.gate_data, nw.q8_1, gate, (int) n_embd, (int) n_ff, n_tok, stream);
     if (stream2 != nullptr) {
