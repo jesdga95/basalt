@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <iterator>
 #include <limits>
 #include <sstream>
@@ -570,26 +571,52 @@ public:
     }
 
     /// The pool every chain's checkpoints share (page-locked host blocks, their pages written: what --checkpoint-pool-mib
-    /// fits) and the device buffer a save is snapshotted into, held before the models' RAM and VRAM tiers are sized so
-    /// they plan beside them.  False when the pool fits fewer than two checkpoints.
+    /// fits and the RAM left for the load) and the device buffer a save is snapshotted into, held before the models' RAM
+    /// and VRAM tiers are sized so they plan beside them.  False when the device or the asked pool fails the load.
     bool reserve_checkpoints() {
         if (o.prompt_cache <= 0) return true;
         const size_t bytes = session().running_bytes();
-        check_pool = basalt::program::conv_cache::pool_checkpoints((uint64_t) o.checkpoint_pool_mib << 20, bytes,
-                                                                   o.prompt_cache, o.batch);
         check_bytes = bytes;
         if (bytes == 0) return true;
-        if (check_pool == 0) {
+        const size_t asked = basalt::program::conv_cache::pool_checkpoints((uint64_t) o.checkpoint_pool_mib << 20, bytes,
+                                                                           o.prompt_cache, o.batch);
+        check_pool = asked;
+        if (asked == 0) {
             basalt::log::error("basalt serve", "--checkpoint-pool-mib %lld fits fewer than two checkpoints of this model "
                                "(%zu MiB each): raise it, or turn checkpoints off with --prompt-cache 0",
                                (long long) o.checkpoint_pool_mib, (bytes + (1u << 20) - 1) >> 20);
             return false;
         }
-        if (!basalt::core::CheckpointBytes::allocator_type::reserve(bytes, check_pool + 1, &basalt::core::kCheckpointPin))
+        // The pool is pinned before the models' tiers are sized: cap it by the host RAM that exists, less what a request
+        // and a deferred save still need after it.
+        bool known = false;
+        const uint64_t budget = basalt::platform::ram_budget(&known);
+        const uint64_t reserve_ram = basalt::platform::ram_reserve();
+        const uint64_t free_ram = known ? budget + reserve_ram : 0;
+        const uint64_t headroom = basalt::platform::kRamHardFloor + basalt::core::CheckpointDeferral::kBounceBytes;
+        size_t pool = asked;
+        if (known) {
+            const uint64_t allowed = budget > headroom ? budget - headroom : 0;
+            const uint64_t fit = allowed / bytes;   // one block stays for the save in flight
+            pool = fit > 1 ? (size_t) std::min<uint64_t>(asked, fit - 1) : 0;
+        }
+        size_t pinned = 0;
+        if (pool < 2) {
+            basalt::log::warn("basalt serve", "checkpoint pool off: %llu MiB of host RAM free, %.1f MiB per "
+                               "checkpoint, %llu MiB kept by --ram-reserve-mib, --checkpoint-pool-mib %lld fits "
+                               "fewer than two with the load's headroom",
+                               (unsigned long long) (free_ram >> 20), (double) bytes / 1048576.0,
+                               (unsigned long long) (reserve_ram >> 20), (long long) o.checkpoint_pool_mib);
+            check_pool = 0;
+            check_bytes = 0;
+        } else if (!basalt::core::CheckpointBytes::allocator_type::reserve(bytes, pool + 1, &basalt::core::kCheckpointPin)) {
             basalt::log::warn("basalt serve", "checkpoint blocks not reserved: out of host memory");
-        else
+        } else {
+            check_pool = pool;
+            pinned = bytes * (pool + 1);
             basalt::log::info("basalt serve", "checkpoint pool: %zu checkpoints of %.1f MiB and one for a save, %.0f MiB page-locked",
-                              check_pool, (double) bytes / 1048576.0, (double) bytes * (double) (check_pool + 1) / 1048576.0);
+                              check_pool, (double) bytes / 1048576.0, (double) pinned / 1048576.0);
+        }
         if (std::string e; !ckd.reserve(bytes, e)) basalt::log::warn("basalt serve", "deferred checkpoint copy off: %s", e.c_str());
         basalt::core::RunningState rs;   // a split model's second card keeps a spare of its own part
         if (session().running_state(0, false, rs).ok() && !rs.peer_regions.empty()) {
@@ -609,6 +636,14 @@ public:
             ++fi;
         }
         ckd_further_n = fi;
+        // A reserve failure above is handled by its own path; this stops the load only for a fault still pending on the device.
+        if (const cudaError_t e = cudaDeviceSynchronize(); e != cudaSuccess) {
+            basalt::log::error("basalt serve", "startup: the GPU reported %s after the checkpoint pool "
+                               "(%llu MiB page-locked, %llu MiB of host RAM free)",
+                               cudaGetErrorString(e), (unsigned long long) (pinned >> 20),
+                               (unsigned long long) (free_ram >> 20));
+            return false;
+        }
         return true;
     }
 
@@ -784,7 +819,7 @@ public:
     Flow decode_begin() { return Flow::proceed; }
     void seed_tiers() {}
     void decode_state_begin() {
-        draws_ = 0;
+        draws_ = (uint64_t) reply_drawn();
         n_draft_ = 0;
         hybrid_drafts_ = false;
         drafts_.assign((size_t) max_window(), 0);
@@ -1664,7 +1699,8 @@ void SessionRuntime::enc_command(const std::string& cmd) {
             } else {
                 const size_t per = patches.size() / (size_t) groups;
                 std::FILE* fo = basalt::platform::open_file_utf8(opath, "wb");
-                if (!fo) fail = "cannot write " + opath;
+                const int we = errno;                       // the code from the failed open, taken at the failing call
+                if (!fo) fail = "cannot write " + opath + " (errno " + std::to_string(we) + ")";
                 for (int gi = 0; fail.empty() && gi < groups; ++gi) {
                     const std::vector<float> part(patches.begin() + (ptrdiff_t) (gi * per), patches.begin() + (ptrdiff_t) ((gi + 1) * per));
                     const basalt::model::Result er = session().encode_patches(part, v.canvas.w, v.canvas.h, rows);
@@ -1701,9 +1737,10 @@ void SessionRuntime::enc_command(const std::string& cmd) {
                                                            : session().encode_image(bytes.data(), bytes.size(), rows, rows_n, grid);
             if (!er.ok()) { fail = er.message; break; }
             std::FILE* fo = basalt::platform::open_file_utf8(words[i + 1], "wb");
+            const int we = errno;                           // the code from the failed open, before write_record/fclose touch it
             const bool ok = fo && write_record(fo, rows, rows_n, grid);
             if (fo) std::fclose(fo);
-            if (!ok) { fail = "cannot write " + words[i + 1]; break; }
+            if (!ok) { fail = "cannot write " + words[i + 1] + (fo ? "" : " (errno " + std::to_string(we) + ")"); break; }
             replies.push_back("ENC OK " + std::to_string(rows_n) + " " + std::to_string(grid.nx) + " " + std::to_string(grid.ny) + " " +
                               std::to_string(ms_since(te)));
         }

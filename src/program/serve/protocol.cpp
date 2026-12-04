@@ -464,7 +464,7 @@ int Runtime::announce() {
     // forever.  Before it does, it reports what every part was doing (stall_report), so one occurrence says where
     // the wait is.
     {
-        const int limit = 60;   // one step (a prompt layer, a verify window) takes seconds
+        const int limit = o.stall_seconds;   // one step (a prompt layer, a verify window) takes seconds
         if (limit > 0)
             std::thread([limit] {
                 basalt::core::Progress& p = basalt::core::progress();
@@ -477,7 +477,7 @@ int Runtime::announce() {
                     if (!p.busy.load() || b != last) { last = b; ticks_at = p.ticks.load(); since = now; continue; }
                     if (now - since < std::chrono::seconds(limit)) continue;
                     basalt::log::error("basalt serve", "no progress for %d s during a request (%s) - stopping "
-                                         "the engine so the server starts it again",
+                                         "the engine so the server starts it again (--stall-seconds)",
                                  limit, stage_text().c_str());
                     stall_report(basalt::log::stream(), p.ticks.load() - ticks_at);
                     basalt::core::end_engine(basalt::core::kStallExit);   // its last look first (last_look -> the

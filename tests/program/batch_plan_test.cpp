@@ -188,7 +188,7 @@ bool sound(const std::vector<int>& rows, const Groups& g, int cap) {
 }
 }  // namespace
 
-int main() {
+int run_batch_plan_test() {
     prompt_windows();
     prompt_yield();
     using basalt::program::serve::batch_groups;
