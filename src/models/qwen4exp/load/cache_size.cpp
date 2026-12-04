@@ -103,8 +103,10 @@ int cache_size(Context& context) {
         // the pool's batch windows hold more rows than a solo window: their device buffers (per-layer rows of the recurrent
         // layers, the router and expert tables) grow with the rows, and are allocated after the cache like the solo ones
         constexpr int64_t kWindowRowMib = 6;
-        if (o.serve && o.batch >= 2 && slot0_is_solo)
-            late_b += ((int64_t) (basalt::kernels::kVerifyMaxT - basalt::kernels::kVerifySegMaxT) * kWindowRowMib) << 20;
+        const bool batch_windows = o.serve && o.batch >= 2 && slot0_is_solo;
+        const auto window_b = [&](int rows) -> int64_t {
+            return batch_windows ? ((int64_t) std::max(0, rows - basalt::kernels::kVerifySegMaxT) * kWindowRowMib) << 20 : 0;
+        };
         // the kernels that first run after the cache is sized (the prompt path's, the verify windows') load into the
         // reserve when modules load lazily.  A server loading every kernel up front still loads cuBLAS's GEMM kernels on
         // their first use and captures its window graphs after the cache, so the same room stays back for those, and
@@ -133,6 +135,23 @@ int cache_size(Context& context) {
             basalt::core::ConversationStateSizes zc;
             std::string ce;
             if (basalt::core::conversation_state_sizes(g, zc, ce)) late_b += (int64_t) zc.gdn;
+        }
+        // the batch windows' rows: every slot's whole draft window when every expert still fits beside them, else the
+        // most rows that leave them all resident (in steps of a slot's window), else the host-planned windows' rows
+        {
+            const int want = basalt::kernels::verify_window_rows(o.batch, o.spec);
+            const int floor_rows = std::min(want, std::max({o.spec, std::min(o.batch, basalt::kernels::kVerifyHostMaxT), 2}));
+            const int64_t fixed = reserve_b + ((int64_t) prefill_mib << 20) + mtp_bind + late_b;
+            int rows = floor_rows;
+            for (int r = want; r > floor_rows; r -= basalt::kernels::kVerifySegMaxT)
+                if ((int64_t) free_b - fixed - window_b(r) >= (int64_t) expert_total_bytes) {
+                    rows = r;
+                    break;
+                }
+            o.window_rows = rows;
+            late_b += window_b(rows);
+            if (rows < want)
+                basalt::log::info("basalt generate", "batch windows: %d rows (%d would leave experts out of VRAM)", rows, want);
         }
         const int64_t base_b = reserve_b + ((int64_t) prefill_mib << 20) + mtp_bind + late_b;
         // the RAM copy of the experts the cache does not hold is page-locked and mapped, which takes device memory per

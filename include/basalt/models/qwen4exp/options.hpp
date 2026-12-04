@@ -3,10 +3,15 @@
 
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/program/options.hpp"
+#include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 
 namespace basalt::models::qwen4exp {
 
 struct Options : CommonOptions {
+    /// The verifier's window rows, decided when the expert cache is sized (cache_size): the batch slots' whole draft
+    /// windows (kernels::verify_window_rows) when that leaves every expert resident, else the most rows that do; 0
+    /// before the decision.
+    int window_rows = 0;
     int64_t ple_row_cache = 1 << 20;   ///< bounded row cache (rows of 90 B); 0 disables
     int ple_inflight = 256;   // the prompt path reads a chunk's rows at once, so the SSD stays busy
     double ple_delay_us = 0;           ///< fault injection: every row read completes no earlier than this
@@ -127,5 +132,10 @@ struct Options : CommonOptions {
     /// --serve: also keep a checkpoint every N freshly read prompt tokens (0 = only at the last turn boundary)
     int64_t prompt_cache_every = 16384;
 };
+
+/// The verifier's window rows (Options::window_rows once decided).
+inline int window_rows(const Options& o) {
+    return o.window_rows > 0 ? o.window_rows : basalt::kernels::verify_window_rows(o.batch, o.spec);
+}
 
 }  // namespace basalt::models::qwen4exp
