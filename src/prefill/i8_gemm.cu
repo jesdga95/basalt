@@ -16,6 +16,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 
 #include "basalt/log.hpp"
 
@@ -448,14 +449,15 @@ int raster_group(int tok_tiles) {
     cudaGetDevice(&dev);
     int g = dev >= 0 && dev < 64 ? cached[dev].load(std::memory_order_relaxed) : 0;
     if (g == 0) {
-        if (const char* e = std::getenv("BASALT_I8_RASTER")) {
-            g = std::atoi(e);
-            g = g <= 0 ? -1 : g;   // -1: tokens fastest
-        } else {
-            int l2 = 0;
-            cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev);
-            g = l2 >= (64 << 20) ? 4 : -1;
-        }
+        int l2 = 0;
+        cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev);
+        const char* e = std::getenv("BASALT_I8_RASTER");
+        const bool set = e != nullptr && *e != '\0';   // set but empty: unset
+        g = set ? std::atoi(e) : l2 >= (64 << 20) ? 4 : -1;
+        if (g <= 0) g = -1;   // tokens fastest
+        basalt::log::info("basalt", "i8 gemm: CUDA%d (L2 %d MB) raster %s%s", dev, l2 >> 20,
+                          g < 0 ? "tokens fastest" : (std::to_string(g) + " token tiles a group").c_str(),
+                          set ? " (BASALT_I8_RASTER)" : "");
         if (dev >= 0 && dev < 64) cached[dev].store(g, std::memory_order_relaxed);
     }
     return g < 0 || g > tok_tiles ? tok_tiles : g;
