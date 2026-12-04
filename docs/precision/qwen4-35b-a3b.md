@@ -31,7 +31,12 @@ through the decode path on the RTX 5090 alone, `--kv fp16`.
 | From Qwen's BF16 checkpoint | 28, 12,383 | 0.0230 ± 0.0028 | 0.0033 | 0.260 | 95.19 ± 0.29% | 1.0015 |
 | From RadixArk's NVFP4 checkpoint (calibrated expert scales) | 28, 12,383 | 0.0196 ± 0.0022 | 0.0027 | 0.223 | 95.69 ± 0.28% | 1.0009 |
 
-The two packs differ only in their experts' codes and scales: RadixArk's calibrated scales are closer to BF16. These
+Qwen's FP8 checkpoint ([Qwen/Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8)) converts to a pack that scores the
+same as the BF16 route within the error bars: its experts are dequantized from block FP8 and rounded to NVFP4 once, so they
+carry the FP8 release's rounding as well. Measured on one reference run against the BF16-route pack (the same 28 written
+conversations, 12,975 scored rows): KLD 0.0235 ± 0.0022 vs 0.0235 ± 0.0029, top-1 95.13 ± 0.39% vs 95.36 ± 0.28%.
+
+The two packs above differ only in their experts' codes and scales: RadixArk's calibrated scales are closer to BF16. These
 conversations are written text read teacher-forced, not the model's own greedy turns, so their KLD runs higher than a
 reference of model-written streams ([Qwen3.6-35B-A3B's](qwen36-35b-a3b.md#quality-against-bf16) is one); compare the rows
 with each other, not with another model's page.
