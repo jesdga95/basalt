@@ -1,9 +1,9 @@
 // include/basalt/core/file_reads.hpp - expert blobs read from the pack into RAM places, off the caller's thread.
 //
 // A lookup that routes to experts only the file holds reads each one whole into a place of the RAM tier. The reads go
-// around the OS file cache (platform::DirectFile) in aligned pieces staged through a few buffers, so the CPU never
-// faults the file in a page at a time and the file cache does not compete with the RAM tier for memory. A file system
-// that refuses unbuffered reads is read through the file cache instead.
+// around the OS file cache (platform::DirectFile): an aligned piece lands straight in its slot, a misaligned one
+// through a staging buffer, so the CPU never faults the file in a page at a time and the file cache does not compete
+// with the RAM tier for memory. A file system that refuses unbuffered reads is read through the file cache instead.
 #pragma once
 
 #include "basalt/platform/direct_file.hpp"
