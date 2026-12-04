@@ -1,6 +1,6 @@
 // tests/models/qwen4exp/dflash2_checks_test.cpp - what the DFlash 2 loader accepts from a pack: a tensor's span (wrapping,
-// negative, odd or outside the section is refused), the projection shapes it can round, and the drafter shapes its
-// section can hold (host only, no pack file).
+// negative, odd or outside the section is refused), the projection shapes it can round, its target layers and the
+// drafter shapes its section can hold (host only, no pack file).
 #include "basalt/models/qwen4exp/decode/dflash2_checks.hpp"
 
 #include <cstdio>
@@ -60,6 +60,16 @@ int main() {
     check(!dflash2_shapes_fit(2048, 5, 0, 2, 128, 6144, 16, 5, qwen4) && !dflash2_shapes_fit(2048, 5, 16, 2, 128, 0, 16, 5, qwen4),
           "a zero head count or ff");
     check(!dflash2_shapes_fit(2048, 5, 16, 2, 128, 6144, 3, 5, qwen4), "convolution groups that do not divide the width");
+    // target layers: an index whose next layer is in the model, checked before narrowing
+    const auto layer = [](const char* v) { return entry(std::string("{\"l\": ") + v + "}").members["l"]; };
+    check(dflash2_target_ok(layer("38"), 40) && !dflash2_target_ok(layer("39"), 40), "the last target is the next-to-last layer");
+    check(!dflash2_target_ok(layer("-1"), 40) && !dflash2_target_ok(layer("2.0"), 40) && !dflash2_target_ok(layer("\"3\""), 40),
+          "a negative, fractional or string target layer is refused");
+    check(!dflash2_target_ok(layer("2147483647"), 40) && !dflash2_target_ok(layer("4294967297"), 40) &&
+              !dflash2_target_ok(layer("18446744073709551615"), 40),
+          "target layers at int's and uint64's edges are refused, not wrapped");
+    check(!dflash2_target_ok(layer("0"), 1) && !dflash2_target_ok(layer("0"), 0), "a model without a next layer has no targets");
+
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;
 }

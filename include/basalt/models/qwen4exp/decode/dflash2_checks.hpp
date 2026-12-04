@@ -29,6 +29,12 @@ inline bool dflash2_roundable(int64_t rows, int64_t K, int chunk, bool nvfp4) {
     return rows > 0 && K > 0 && chunk > 0 && K % chunk == 0 && (!nvfp4 || kernels::nvfp4p::fits(rows, K));
 }
 
+/// Whether a target layer index from the pack is a non-negative integer whose next layer is in a model of `n_layers`,
+/// checked on the parsed magnitude before it is narrowed.
+inline bool dflash2_target_ok(const Json& x, int64_t n_layers) {
+    return x.type == Json::Type::Int && !x.neg && n_layers > 1 && x.u < (uint64_t) (n_layers - 1);
+}
+
 /// Whether the drafter's projections, in BF16 as the pack stores them, fit in its section of `section_bytes`: every
 /// dimension positive and the bytes of the layers' q, k, v, o, gate, up, down and both convolutions plus fc no more than
 /// the section holds.  That bounds each shape the planner and the window gemm size before any tensor is read.
