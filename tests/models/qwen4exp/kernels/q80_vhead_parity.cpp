@@ -136,12 +136,12 @@ int main(int argc, char** argv) {
     ck(cudaMemcpyAsync(hxq.data(), xq, xb, cudaMemcpyDeviceToHost, s), "xq down");
 
     // ---- 1. the planes round trip
-    k::q80p_pack(wp, rows, s);
+    k::q80p_pack(wp, kNin, rows, s);
     {
         void* rt = nullptr;
         ck(cudaMalloc(&rt, hw.size()), "rt");
         ck(cudaMemcpyAsync(rt, wp, hw.size(), cudaMemcpyDeviceToDevice, s), "rt copy");
-        k::q80p_unpack(rt, rows, s);
+        k::q80p_unpack(rt, kNin, rows, s);
         std::vector<uint8_t> back(hw.size());
         ck(cudaMemcpyAsync(back.data(), rt, back.size(), cudaMemcpyDeviceToHost, s), "rt down");
         ck(cudaStreamSynchronize(s), "rt sync");

@@ -13,8 +13,9 @@ namespace {
 // through its map instead of a copy; the leading rows of these three are screened through a 2-bit copy where its
 // kernels cover the head's width
 bool draft_ctx_rows(int head_type) { return head_type == 13 || head_type == GGML_Q8_0; }
-// (a Q8_0 head only at the width its bit planes and 2-bit copy are built for; at others its rows are copied)
-bool q80_planed(int64_t n_in) { return basalt::kernels::q80p_supported((int) n_in, 1); }
+// (a Q8_0 head only at the width its 2-bit copy and its mapped-row kernels are built for, 2560; at others its rows are
+// copied, read back from the bit planes when the head is in them)
+bool q80_planed(int64_t n_in) { return n_in == 2560 && basalt::kernels::q80p_supported((int) n_in, 1); }
 bool draft_rows_mapped(int head_type, int64_t n_in) {
     return head_type == 14 || (head_type == GGML_Q8_0 && q80_planed(n_in));
 }
@@ -119,7 +120,10 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
     if (q4 && q4_mode() == 2 && q4_ == nullptr) {   // the whole vocabulary in Q4_0, no subset
         const size_t nb = (size_t) n_vocab_ * (size_t) (g_->n_embd / 32);
         if (cudaMalloc((void**) &q4_, nb * 18) != cudaSuccess) { err = "mtp: the Q4 proposal head does not fit"; return false; }
-        basalt::kernels::q80_to_q40(head->weights(), q4_, (int64_t) nb, nullptr);
+        void* hw = const_cast<void*>(head->weights());   // a head in planes: read back in place, then packed again
+        if (head->planes()) basalt::kernels::q80p_unpack(hw, (int) g_->n_embd, n_vocab_, nullptr);
+        basalt::kernels::q80_to_q40(hw, q4_, (int64_t) nb, nullptr);
+        if (head->planes()) basalt::kernels::q80p_pack(hw, (int) g_->n_embd, n_vocab_, nullptr);
         cudaDeviceSynchronize();
         vram_ += nb * 18;
         basalt::log::info("basalt mtp", "draft head: Q4_0 over the whole vocabulary (%.1f MiB)", (double) (nb * 18) / 1048576.0);
@@ -133,7 +137,7 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
             return false;
         }
         cudaMemset(screen_scr_, 0, xb);
-        basalt::kernels::q80_screen_pack(head->weights(), (int) g_->n_embd, n_vocab_, screen_, nullptr);
+        basalt::kernels::q80_screen_pack(head->weights(), (int) g_->n_embd, n_vocab_, screen_, nullptr, head->planes());
         cudaDeviceSynchronize();
         vram_ += sb + xb;
         basalt::log::info("basalt mtp", "draft head: the whole vocabulary through its 2-bit screen (%.1f MiB)",
@@ -190,6 +194,7 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
                 basalt::core::device_copy(dvocab_, gmap.data(), gmap.size() * 4, cudaMemcpyHostToDevice);
                 basalt::kernels::gather_rows((const uint8_t*) head->weights(), row_bytes, dvocab_, n_dvocab_, dhead_,
                                              nullptr);
+                if (head->planes()) basalt::kernels::q80p_unpack(dhead_, (int) g_->n_embd, n_dvocab_, nullptr);   // Q8_0 rows
                 cudaDeviceSynchronize();
                 basalt::core::device_copy(dvocab_, map.data(), map.size() * 4, cudaMemcpyHostToDevice);
                 vram_ += (uint64_t) (n_dvocab_ * row_bytes) + map.size() * 4 + (uint64_t) n_xcap_ * 4;

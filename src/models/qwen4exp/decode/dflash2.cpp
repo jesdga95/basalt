@@ -355,7 +355,8 @@ bool Dflash2Drafter::load(const FileRange& section, const Json& meta, const Mode
 }
 
 bool Dflash2Drafter::bind(const NativeHead* head, int64_t n_vocab, std::string& err) {
-    if (head == nullptr || !head->loaded() || head->planes() || !kernels::native_mmvq_supported(head->type())) {
+    if (head == nullptr || !head->loaded() || !kernels::native_mmvq_supported(head->type()) ||
+        (head->planes() && !kernels::q80_screen_supported((int) n_embd_))) {
         err = "dflash2: the target's head is not in a form the drafter reads";
         return false;
     }
@@ -369,7 +370,7 @@ bool Dflash2Drafter::bind(const NativeHead* head, int64_t n_vocab, std::string& 
         screen_ = dev(kernels::q80_screen_bytes((int) n_embd_, n_vocab), ok);
         screen_scr_ = dev(kernels::q80_screen_topk_scratch_bytes(n_vocab, rows_max_), ok);
         if (!ok) { err = "dflash2: out of device memory for the head's 2-bit copy"; return false; }
-        kernels::q80_screen_pack(head->weights(), (int) n_embd_, n_vocab, screen_, nullptr);
+        kernels::q80_screen_pack(head->weights(), (int) n_embd_, n_vocab, screen_, nullptr, head->planes());
         if (cudaDeviceSynchronize() != cudaSuccess) { err = "dflash2: the head's 2-bit copy failed"; return false; }
         return true;
     }
@@ -576,7 +577,7 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
     kernels::native_quantize_q8_1(xn_, hq_, (int) N, D1, s);
     if (screen_ != nullptr) {
         kernels::q80_screen_topk(screen_, head_->weights(), hq_, (int) N, n_vocab_, D1, c_.top_k, screen_scr_, lp_,
-                                 kernels::kLogprobStride, s);
+                                 kernels::kLogprobStride, s, head_->planes());
     } else {
         kernels::native_mmvq(head_->type(), head_->weights(), hq_, logits_, (int) N, (int) n_vocab_, D1, s);
         kernels::row_logprobs(logits_, D1, (int) n_vocab_, picks_, c_.top_k, lp_, lp_scr_, s);

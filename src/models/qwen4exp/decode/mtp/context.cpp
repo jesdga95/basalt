@@ -1,4 +1,5 @@
 #include "common.hpp"
+#include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
 
 namespace basalt::core {
 
@@ -58,6 +59,7 @@ void MtpDrafter::ctx_flush(cudaStream_t cs) {
     } else {
         const int64_t row_bytes = (int64_t) head_->row_bytes();
         basalt::kernels::gather_rows((const uint8_t*) head_->weights(), row_bytes, dxids_, n, dhead_ + at * row_bytes, cs);
+        if (head_->planes()) basalt::kernels::q80p_unpack(dhead_ + at * row_bytes, (int) g_->n_embd, n, cs);
         if (q4_ != nullptr)
             basalt::kernels::q80_to_q40(dhead_ + at * row_bytes, q4_ + at * (int64_t) (g_->n_embd / 32) * 18,
                                         n * (int64_t) (g_->n_embd / 32), cs);

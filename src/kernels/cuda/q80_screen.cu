@@ -5,6 +5,7 @@
 #include "basalt/kernels/dp4a.hpp"
 #include "basalt/kernels/head_proxy.cuh"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/q80p.cuh"
 #include "basalt/log.hpp"
 
 #include <cuda_fp16.h>
@@ -41,8 +42,9 @@ __device__ __forceinline__ int q80_word(const int8_t* qs, int i32) {
     return (int) x[2 * i32] | ((int) x[2 * i32 + 1] << 16);
 }
 
-// One thread per 32-weight group: the group's Q8_0 values fitted into the copy.
-template <int N_IN>
+// One thread per 32-weight group: the group's Q8_0 values fitted into the copy.  PL: the head's rows are in bit planes
+// (q80p.cuh), read back to the same codes.
+template <int N_IN, bool PL>
 __global__ void q80_screen_pack_kernel(const Q80B* __restrict__ head, int64_t n_rows, uint4* __restrict__ wq,
                                        uint16_t* __restrict__ sc) {
     constexpr int NB = N_IN / 32;
@@ -50,10 +52,17 @@ __global__ void q80_screen_pack_kernel(const Q80B* __restrict__ head, int64_t n_
     if (i >= n_rows * NB) return;
     const int64_t row = i / NB;
     const int g = (int) (i % NB);
-    const Q80B* b = head + (size_t) row * NB + g;
-    const float d = __half2float(b->d);
     float w[32];
-    for (int l = 0; l < 32; ++l) w[l] = d * (float) b->qs[l];
+    if constexpr (PL) {
+        int8_t q[32];
+        float d;
+        q80p::block_codes<NB>(reinterpret_cast<const uint8_t*>(head + (size_t) row * NB), g, q, d);
+        for (int l = 0; l < 32; ++l) w[l] = d * (float) q[l];
+    } else {
+        const Q80B* b = head + (size_t) row * NB + g;
+        const float d = __half2float(b->d);
+        for (int l = 0; l < 32; ++l) w[l] = d * (float) b->qs[l];
+    }
     px::pack_group<N_IN, true>(w, row, g, wq, sc);
 }
 
@@ -78,7 +87,7 @@ struct Q80Row {
     float d[4][NP];
 };
 
-template <int NB>
+template <int NB, bool PL>
 __device__ __forceinline__ void q80_row_load(const Q80B* __restrict__ w, int lane, Q80Row<NB>& r) {
     const int kqs = 2 * (lane % 4);
 #pragma unroll
@@ -87,9 +96,16 @@ __device__ __forceinline__ void q80_row_load(const Q80B* __restrict__ w, int lan
         for (int p = 0; p < Q80Row<NB>::NP; ++p) {
             const int kbx = 8 * v + lane / 4 + 32 * p;
             if (kbx < NB) {
-                r.v0[v][p] = q80_word(w[kbx].qs, kqs);
-                r.v1[v][p] = q80_word(w[kbx].qs, kqs + 1);
-                r.d[v][p] = __half2float(w[kbx].d);
+                if constexpr (PL) {   // words kqs, kqs + 1 of the block: quarter lane % 4 of the planes
+                    const q80p::Quarter q =
+                        q80p::load_quarter<false, NB>(reinterpret_cast<const uint8_t*>(w), kbx, lane % 4);
+                    q80p::codes(q.nib, q.top, q.low, lane % 4, r.v0[v][p], r.v1[v][p]);
+                    r.d[v][p] = q.d;
+                } else {
+                    r.v0[v][p] = q80_word(w[kbx].qs, kqs);
+                    r.v1[v][p] = q80_word(w[kbx].qs, kqs + 1);
+                    r.d[v][p] = __half2float(w[kbx].d);
+                }
             }
         }
 }
@@ -121,7 +137,7 @@ __device__ __forceinline__ float q80_row_dot(const Q80Row<NB>& r, const int4* __
 
 // One block: the rows near the best approximate score are scored exactly (a warp per row, two rows in flight), the
 // exact best is the pick.
-template <int N_IN, bool PROB>
+template <int N_IN, bool PROB, bool PL>
 __global__ void __launch_bounds__(512) q80_screen_final_kernel(const Q80B* __restrict__ head,
                                                                const Q81B* __restrict__ x, int n_tiles,
                                                                const float2* __restrict__ cand,
@@ -147,9 +163,9 @@ __global__ void __launch_bounds__(512) q80_screen_final_kernel(const Q80B* __res
         return;
     }
     Q80Row<NB> cur, nxt;
-    if (warp < n) q80_row_load<NB>(head + (size_t) f.list[warp] * NB, lane, cur);
+    if (warp < n) q80_row_load<NB, PL>(head + (size_t) f.list[warp] * NB, lane, cur);
     for (int c = warp; c < n; c += 16) {
-        if (c + 16 < n) q80_row_load<NB>(head + (size_t) f.list[c + 16] * NB, lane, nxt);
+        if (c + 16 < n) q80_row_load<NB, PL>(head + (size_t) f.list[c + 16] * NB, lane, nxt);
         const float y = q80_row_dot<NB>(cur, xe, lane);
         if (lane == 0) f.ex[c] = y;
         cur = nxt;
@@ -274,7 +290,7 @@ struct TopShared {
 // Column blockIdx.x: the candidates within kTopWide of its best approximate score (the kTopCand best of them when more
 // qualify, by px::cand_key), each scored exactly with native_mmvq's one-column arithmetic, then the k best exact rows
 // (the lower row on a tie) at out + c * stride in row_logprobs' layout, their raw logits as the scores.
-template <int N_IN>
+template <int N_IN, bool PL>
 __global__ void __launch_bounds__(512) q80_screen_topk_kernel(const Q80B* __restrict__ head, const Q81B* __restrict__ x,
                                                               int64_t n_tiles, const float2* __restrict__ cand_all,
                                                               int k, float* __restrict__ out_all, int stride) {
@@ -366,9 +382,9 @@ __global__ void __launch_bounds__(512) q80_screen_topk_kernel(const Q80B* __rest
     const int n = total < kTopCand ? total : kTopCand;
     if (n > 0) {
         Q80Row<NB> cur, nxt;
-        if (warp < n) q80_row_load<NB>(head + (size_t) f.list[warp] * NB, lane, cur);
+        if (warp < n) q80_row_load<NB, PL>(head + (size_t) f.list[warp] * NB, lane, cur);
         for (int c = warp; c < n; c += 16) {
-            if (c + 16 < n) q80_row_load<NB>(head + (size_t) f.list[c + 16] * NB, lane, nxt);
+            if (c + 16 < n) q80_row_load<NB, PL>(head + (size_t) f.list[c + 16] * NB, lane, nxt);
             const float y = q80_row_dot<NB>(cur, xe, lane);
             if (lane == 0) f.ex[c] = y;
             cur = nxt;
@@ -400,6 +416,13 @@ void check(const char* what) {
     }
 }
 
+void check_planes(int n_in, bool planes, const char* what) {
+    if (planes && n_in != 2048) {
+        basalt::log::error("basalt", "%s: no planes for rows of %d values", what, n_in);
+        std::exit(1);
+    }
+}
+
 void check_width(int n_in, const char* what) {
     if (!q80_screen_supported(n_in)) {
         basalt::log::error("basalt", "%s: no screen for rows of %d values", what, n_in);
@@ -415,23 +438,26 @@ size_t q80_screen_bytes(int n_in, int64_t n_rows) { return px::bytes(n_rows, n_i
 
 size_t q80_screen_scratch_bytes(int64_t n_rows) { return px::scratch_bytes(n_rows); }
 
-void q80_screen_pack(const void* head_q8_0, int n_in, int64_t n_rows, void* screen, void* stream) {
+void q80_screen_pack(const void* head_q8_0, int n_in, int64_t n_rows, void* screen, void* stream, bool planes) {
     check_width(n_in, "q80_screen_pack");
+    check_planes(n_in, planes, "q80_screen_pack");
     const cudaStream_t s = (cudaStream_t) stream;
     cudaMemsetAsync(screen, 0, px::bytes(n_rows, n_in), s);   // the last tile's rows past n_rows score as zeros
     const int64_t total = n_rows * (n_in / 32);
     const unsigned blocks = (unsigned) ((total + 127) / 128);
-    if (n_in == 2048)
-        q80_screen_pack_kernel<2048><<<blocks, 128, 0, s>>>((const Q80B*) head_q8_0, n_rows, (uint4*) screen,
-                                                            px::scales(screen, n_rows, n_in));
+    const Q80B* h = (const Q80B*) head_q8_0;
+    uint16_t* sc = px::scales(screen, n_rows, n_in);
+    if (n_in == 2048 && planes)
+        q80_screen_pack_kernel<2048, true><<<blocks, 128, 0, s>>>(h, n_rows, (uint4*) screen, sc);
+    else if (n_in == 2048)
+        q80_screen_pack_kernel<2048, false><<<blocks, 128, 0, s>>>(h, n_rows, (uint4*) screen, sc);
     else
-        q80_screen_pack_kernel<3072><<<blocks, 128, 0, s>>>((const Q80B*) head_q8_0, n_rows, (uint4*) screen,
-                                                            px::scales(screen, n_rows, n_in));
+        q80_screen_pack_kernel<3072, false><<<blocks, 128, 0, s>>>(h, n_rows, (uint4*) screen, sc);
     check("q80_screen_pack");
 }
 
 namespace {
-template <int N_IN>
+template <int N_IN, bool PL>
 void launch_top1(const void* screen, const void* head_q8_0, const void* x_q8_1, int64_t n_rows, void* scratch,
                  int32_t* out_id, cudaStream_t s, float* out_logit, float* out_prob) {
     const int tiles = (int) px::tiles(n_rows);
@@ -441,21 +467,26 @@ void launch_top1(const void* screen, const void* head_q8_0, const void* x_q8_1, 
                (const uint32_t*) px::scales(const_cast<void*>(screen), n_rows, N_IN), (const px::X81*) x_q8_1,
                (int) n_rows, cand, part);
     if (out_prob != nullptr)
-        launch_pdl(q80_screen_final_kernel<N_IN, true>, dim3(1), dim3(512), 0, s, (const Q80B*) head_q8_0,
+        launch_pdl(q80_screen_final_kernel<N_IN, true, PL>, dim3(1), dim3(512), 0, s, (const Q80B*) head_q8_0,
                    (const Q81B*) x_q8_1, tiles, (const float2*) cand, (const float2*) part, out_id, out_logit, out_prob);
     else
-        launch_pdl(q80_screen_final_kernel<N_IN, false>, dim3(1), dim3(512), 0, s, (const Q80B*) head_q8_0,
+        launch_pdl(q80_screen_final_kernel<N_IN, false, PL>, dim3(1), dim3(512), 0, s, (const Q80B*) head_q8_0,
                    (const Q81B*) x_q8_1, tiles, (const float2*) cand, (const float2*) part, out_id, out_logit, out_prob);
 }
 
 }  // namespace
 
 void q80_screen_top1(const void* screen, const void* head_q8_0, const void* x_q8_1, int n_in, int64_t n_rows,
-                     void* scratch, int32_t* out_id, void* stream, float* out_logit, float* out_prob) {
+                     void* scratch, int32_t* out_id, void* stream, float* out_logit, float* out_prob, bool planes) {
     check_width(n_in, "q80_screen_top1");
+    check_planes(n_in, planes, "q80_screen_top1");
     const cudaStream_t s = (cudaStream_t) stream;
-    if (n_in == 2048) launch_top1<2048>(screen, head_q8_0, x_q8_1, n_rows, scratch, out_id, s, out_logit, out_prob);
-    else launch_top1<3072>(screen, head_q8_0, x_q8_1, n_rows, scratch, out_id, s, out_logit, out_prob);
+    if (n_in == 2048 && planes)
+        launch_top1<2048, true>(screen, head_q8_0, x_q8_1, n_rows, scratch, out_id, s, out_logit, out_prob);
+    else if (n_in == 2048)
+        launch_top1<2048, false>(screen, head_q8_0, x_q8_1, n_rows, scratch, out_id, s, out_logit, out_prob);
+    else
+        launch_top1<3072, false>(screen, head_q8_0, x_q8_1, n_rows, scratch, out_id, s, out_logit, out_prob);
     check("q80_screen_top1");
 }
 
@@ -464,8 +495,9 @@ size_t q80_screen_topk_scratch_bytes(int64_t n_rows, int ncols) {
 }
 
 void q80_screen_topk(const void* screen, const void* head_q8_0, const void* x_q8_1, int n_in, int64_t n_rows, int ncols,
-                     int k, void* scratch, float* out, int stride, void* stream) {
+                     int k, void* scratch, float* out, int stride, void* stream, bool planes) {
     check_width(n_in, "q80_screen_topk");
+    check_planes(n_in, planes, "q80_screen_topk");
     if (ncols <= 0) return;
     if (k < 1 || k > kTopCand || stride < 2 + 2 * k) {
         basalt::log::error("basalt", "q80_screen_topk: %d candidates in rows of %d floats", k, stride);
@@ -488,11 +520,14 @@ void q80_screen_topk(const void* screen, const void* head_q8_0, const void* x_q8
             launch_pdl(q80_screen_score_cols_kernel<3072>, dim3((unsigned) tiles), dim3(128), 0, s, wq, sc, xc, nc,
                        (int) n_rows, tiles, cc);
     }
-    if (n_in == 2048)
-        launch_pdl(q80_screen_topk_kernel<2048>, dim3((unsigned) ncols), dim3(512), 0, s, (const Q80B*) head_q8_0,
+    if (n_in == 2048 && planes)
+        launch_pdl(q80_screen_topk_kernel<2048, true>, dim3((unsigned) ncols), dim3(512), 0, s, (const Q80B*) head_q8_0,
+                   (const Q81B*) x_q8_1, tiles, (const float2*) cand, k, out, stride);
+    else if (n_in == 2048)
+        launch_pdl(q80_screen_topk_kernel<2048, false>, dim3((unsigned) ncols), dim3(512), 0, s, (const Q80B*) head_q8_0,
                    (const Q81B*) x_q8_1, tiles, (const float2*) cand, k, out, stride);
     else
-        launch_pdl(q80_screen_topk_kernel<3072>, dim3((unsigned) ncols), dim3(512), 0, s, (const Q80B*) head_q8_0,
+        launch_pdl(q80_screen_topk_kernel<3072, false>, dim3((unsigned) ncols), dim3(512), 0, s, (const Q80B*) head_q8_0,
                    (const Q81B*) x_q8_1, tiles, (const float2*) cand, k, out, stride);
     check("q80_screen_topk");
 }
