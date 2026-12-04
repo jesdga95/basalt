@@ -5,6 +5,7 @@
 // k32 steps of a stage and accumulate the whole K in registers; the token and row scales are applied once at the end.
 // Here on the int8 mma (m16n8k32 s8, int32 accumulators: exact over any K the models have).
 #include "basalt/prefill/i8_gemm.hpp"
+#include "basalt/prefill/i8_rows.cuh"
 
 #include <cuda.h>
 #include <cuda_bf16.h>
@@ -270,7 +271,7 @@ __global__ void __launch_bounds__(GV_WARPS * 32) gemv_kernel(const __grid_consta
     }
 }
 
-// Rows into a plane: one block per row, s = amax / 127 over the whole row, q = rint(x / s) clamped to +-127.
+// Rows into a plane: one block per row, with i8_rows.cuh's arithmetic (the producers' fused form gives the same bits).
 template <class T> __device__ __forceinline__ float4 load4(const T* p);
 template <> __device__ __forceinline__ float4 load4<float>(const float* p) { return *reinterpret_cast<const float4*>(p); }
 template <> __device__ __forceinline__ float4 load4<__half>(const __half* p) {
@@ -296,19 +297,11 @@ __global__ void __launch_bounds__(QT) quantize_kernel(const T* __restrict__ x, i
         const float4 v = load4<T>(xr + c);
         amax = fmaxf(amax, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
     }
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = amax;
-    __syncthreads();
-    amax = red[0];
-#pragma unroll
-    for (int i = 1; i < QT / 32; ++i) amax = fmaxf(amax, red[i]);
-    const float s = amax / 127.0f;
-    const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
-    const auto q = [&](float v) { return (signed char) max(-127, min(127, __float2int_rn(v * inv))); };
+    amax = block_amax<QT>(amax, red);
+    const float s = row_scale(amax), inv = row_inv(amax);
     for (int64_t c = threadIdx.x * 4; c < cols; c += QT * 4) {
         const float4 v = load4<T>(xr + c);
-        *reinterpret_cast<char4*>(codes + r * cols + c) = char4{q(v.x), q(v.y), q(v.z), q(v.w)};
+        codes4(codes + r * cols + c, v.x, v.y, v.z, v.w, inv);
     }
     if (threadIdx.x == 0) scales[r] = s;
 }
