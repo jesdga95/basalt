@@ -5,7 +5,6 @@
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/kernels/cvec.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
-#include "basalt/models/qwen4exp/kernels/dflash2_tap.hpp"
 #include <algorithm>
 #include <string>
 
@@ -37,9 +36,19 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
             err = "prefill: " + su + " is not a resident BF16 tensor of the hc shape";
             return false;
         }
-        // the attention half reads only the BF16 and FP16 images of the mixed rows
+        // the attention half reads only the BF16 and FP16 images of the mixed rows; the block drafter's taps of layer
+        // l - 1 are this layer's block input, so at their layer the fp32 rows too
+        int tap = -1;
+        for (size_t k = 0; half == 0 && k < owner.df_layers_.size() && owner.df_taps_ != nullptr; ++k)
+            if (owner.df_layers_[k] + 1 == l) tap = (int) k;
         up_mix(m.gemm, (const uint16_t*) wu->data, m.lo16, m.gated, m.R, m.grs, (const float*) wn->data,
-               half == 0 ? nullptr : m.mixed, m.mixed_bf, m.mixed_h, T, m.cs);
+               half == 0 && tap < 0 ? nullptr : m.mixed, m.mixed_bf, m.mixed_h, T, m.cs);
+        if (tap >= 0) {   // the chunk's last rows
+            const int64_t nt = owner.dflash2_tap_rows(T);
+            cudaMemcpy2DAsync(owner.df_taps_ + (size_t) tap * N, (size_t) owner.df_ld_ * sizeof(float),
+                              m.mixed + (size_t) (T - nt) * N, (size_t) N * sizeof(float), (size_t) N * sizeof(float),
+                              (size_t) nt, cudaMemcpyDeviceToDevice, m.cs);
+        }
         if (!bf16_proj(m.gemm, wi, m.xn16, m.inj, T, si, err)) return false;
 
         if (half == 0 && !core::is_qsa_layer(g, l)) {
@@ -69,12 +78,6 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
         }
         if (half == 1 && basalt::kernels::cvec().covers(l))   // --control-vector-scaled
             basalt::kernels::cvec_apply(m.R, l, T, D, nullptr, 0, nullptr, 0, false, m.cs);
-        for (size_t k = 0; half == 1 && k < owner.df_layers_.size() && owner.df_taps_ != nullptr; ++k)
-            if (owner.df_layers_[k] == l) {   // the block drafter's taps: the chunk's last rows
-                const int64_t nt = owner.dflash2_tap_rows(T);
-                basalt::kernels::dflash2_tap(m.R + (size_t) (T - nt) * D, nt, (int) HC, (int) N, owner.df_taps_ + k * N,
-                                             owner.df_ld_, m.cs);
-            }
     }
     return true;
 }
