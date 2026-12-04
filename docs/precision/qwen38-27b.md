@@ -106,7 +106,9 @@ only part of the positions in RAM: per KV head the N blocks of 64 positions whos
 dimension, fp16, rounded outward) scores best against each row's queries (q . mid + 0.25 |q| . rad, the best over the
 group's query heads), merged over the window's rows (at most 2 N per head), and the newest 1,024 positions. The kept
 blocks are cached on the card per layer (two windows' picks), so earlier windows' blocks are read too while nothing
-replaces them. The positions on the card are read in full, the rows that are read are read exactly (the same bytes, fp32
+replaces them; a block the window needs replaces the one that scores lowest against its rows, and each window also
+fetches up to `--kv-select-prefetch P` (default 2 N) of the best scored blocks no row picked, while they score above the
+block they replace. The positions on the card are read in full, the rows that are read are read exactly (the same bytes, fp32
 dot products and softmax), and prompt chunks read every position: the loss is the attention the left-out positions
 would get. With every block kept the output is bitwise that of the whole cache (`kv_select_parity`).
 
@@ -116,13 +118,21 @@ through decode windows of 4 rows (16: in parentheses); 12,282 rows, error bars f
 
 | `--kv-select` | KLD mean | Top-1 | PPL ratio |
 | --- | ---: | ---: | ---: |
-| 16 | 0.0187 +- 0.0017 | 93.7 % | 1.009 |
-| 32 | 0.0088 +- 0.0009 (0.0107) | 95.7 % (95.3 %) | 0.999 (1.003) |
-| 64 | 0.0050 +- 0.0005 | 96.7 % | 0.998 |
+| 16 | 0.0135 +- 0.0012 | 94.5 % | 1.000 |
+| 32 | 0.0056 +- 0.0006 (0.0094) | 96.6 % (96.0 %) | 0.997 (1.001) |
+| 64 | 0.0015 +- 0.0002 | 98.4 % | 0.998 |
+
+With the cache's earlier rule (the blocks required longest ago leave, nothing prefetched) the same rows gave 0.0187,
+0.0088 (0.0107) and 0.0050. Prefetching costs no measurable time: greedy decode after the books read to 200,000 /
+100,000 tokens, 46 / 54 ms a window with `--kv-select 32` and 44 / 54 with `--kv-select-prefetch 0`; 43 / 52 with 16,
+59 / 56 with 64.
 
 Free generation shows a cost these numbers do not: in greedy continuations (400 tokens) of the same 6 books the model
-repeated a passage of the prompt word for word in one book with `--kv-select 32` (91 % of the reply) and in another
-with 64 (68 %); reading the whole cache it never did. It does not depend on the window's rows (`--spec 0` repeats too),
+repeated a passage of the prompt word for word in one book with `--kv-select 32` (91 % of the reply; 98 % with the
+rule above) and in another with 64 (68 %; with the rule above it did not, though the reply loops on itself); reading
+the whole cache it never did. Once a copy has started, the whole cache read predicts its next tokens as well (perplexity
+1.05 to 1.09 on the copied text): the selection only changes where it starts. Sampled continuations (temperature 0.7,
+top-p 0.8, 5 seeds) of the 6 books repeated nothing, with `--kv-select` 32 or 64 or reading the whole cache. It does not depend on the window's rows (`--spec 0` repeats too),
 on the block cache, or on the newest positions read (4,096 or 8,192 instead of 1,024 repeat too), and block summaries
 (each left-out block read as one cell of its mean K and V, weighted as its 64) did not stop it. With `--kv-resident
 81920` the 100,000-token book still repeated; with 98,304 (every position but the last 1,700 on the card, all of them
