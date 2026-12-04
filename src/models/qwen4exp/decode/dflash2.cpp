@@ -161,17 +161,25 @@ uint64_t Dflash2Drafter::plan_bytes(const Dflash2Config& c, const ModelGeometry&
     }
     const uint64_t cap = (uint64_t) c.window + 64;
     const uint64_t rings = (uint64_t) sessions * c.layers * 2 * cap * c.n_kv * c.head_dim * 2;
-    // each lane: its taps (fp32 and their bf16 rows) and its window gemm workspace
-    size_t need_p = 0, need_t = 0;
-    lane_workspace(c, g.n_embd, wf == Dflash2Weights::Nvfp4 ? wg::Format::Nvfp4 : wg::Format::Bf16,
-                   wf == Dflash2Weights::Nvfp4 ? wg::Format::Q8 : wg::Format::Bf16, need_p, need_t);
-    const uint64_t lane = (uint64_t) kTapRows * c.targets.size() * g.n_embd * (4 + 2) + (need_p + need_t) * 4;
+    const uint64_t taps = (uint64_t) kTapRows * c.targets.size() * g.n_embd * (4 + 2);
+    uint64_t rounded = 0;
+    if (wf != Dflash2Weights::Bf16) {   // the rounded formats' own room
+        // each lane's window gemm workspace past BF16's, the SwiGLU's bf16 rows, and the Q8_0 staging of the largest matrix
+        const int64_t N = g.n_embd;
+        size_t p0 = 0, t0 = 0, p1 = 0, t1 = 0;
+        lane_workspace(c, N, wg::Format::Bf16, wg::Format::Bf16, p0, t0);
+        lane_workspace(c, N, wg::Format::Nvfp4, wg::Format::Q8, p1, t1);
+        const uint64_t ws0 = (p0 + t0) * 4, ws1 = (p1 + t1) * 4;
+        uint64_t staging = q8_bytes(N, N * (int64_t) c.targets.size());
+        for (const Shape& sh : layer_shapes(c, N)) staging = std::max(staging, q8_bytes(sh.rows, sh.K));
+        rounded = 2 * (ws1 > ws0 ? ws1 - ws0 : 0) + wg::act_bytes(c.ff) + staging;
+    }
     uint64_t screen = 0;
     if (kernels::q80_screen_supported((int) g.n_embd)) {   // rows of a Q8_0 head (the most a head of these bytes holds)
         const int64_t rows = (int64_t) (head_bytes / ((uint64_t) g.n_embd / 32 * 34));
         screen = kernels::q80_screen_bytes((int) g.n_embd, rows) + kernels::q80_screen_topk_scratch_bytes(rows, c.block);
     }
-    return section_bytes + rings + 2 * lane + screen + (64ull << 20);
+    return section_bytes + rings + taps + screen + rounded + (64ull << 20);
 }
 
 int Dflash2Drafter::tap_slot(int64_t l) const {
