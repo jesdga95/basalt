@@ -120,7 +120,10 @@ __device__ __forceinline__ bool up_q8_inline(const HcFusedArgs& a, int c0, int n
 
 // A read without a router that writes xq: per q8_1 block of a token row, the columns of the up slices done so far
 // (the slice that completes a block quantizes it for every token and zeroes its count)
-__device__ unsigned g_hc_q8cnt[4][N / 32];
+// consecutive reads (and the tiles of one wide window, which run side by side) take different counter sets: a read's
+// CTAs claim work before the previous kernel is done
+constexpr int NSLOT = kHcMaxWindow / MAXT;
+__device__ unsigned g_hc_q8cnt[NSLOT][N / 32];
 
 // The up slice's mixed columns are written: count them per q8_1 block, and the slice that completes a block writes its
 // q8_1 rows (on the stored values: the same bits as native_quantize_q8_1).
@@ -156,8 +159,6 @@ struct alignas(256) HcCtr {
 struct HcSync {
     HcCtr q, down, up, exit, epoch;
 };
-// consecutive reads take different counter sets: a read's CTAs claim work before the previous kernel is done
-constexpr int NSLOT = 4;
 __device__ HcSync g_hc_sync[NSLOT];
 static_assert(sizeof(g_hc_q8cnt) / sizeof(g_hc_q8cnt[0]) == NSLOT, "a q8_1 count set per counter set");
 
@@ -175,7 +176,9 @@ struct HcLaunch {
     int slot;        // counter set
     int nu;          // up slices (0: every CTA past the down items)
     unsigned long long* dbg;   // bench only: per-CTA phase times [nb][16]
-    int early;       // 1: the next kernel let in at the start
+    int early;       // 1: the next kernel let in at the start; 2: once the previous kernel is done
+    int chain;       // a later tile of a wide window: no wait at the start (the first tile's wait covers the kernel
+                     // before the read), the previous tile awaited at the end instead
     float* cnp;      // [MAXT][CN_HS][CN_ROWS] the down items' dot products
     float* cns;      // [MAXT][CN_HS] the half-streams' sums of squares
     float* t10_dummy;                      // [NE] fixed logits for the top-10's dry run
@@ -1013,8 +1016,9 @@ __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_const
         cn_bars = cn_issue(a, item, tid, smem, dbars, tms);
         staged = true;
     }
-    if (L.early) pdl_launch_dependents();
-    pdl_wait();
+    if (L.early == 1) pdl_launch_dependents();
+    if (!L.chain) pdl_wait();
+    if (L.early == 2) pdl_launch_dependents();
     stamp<DBG>(dbg, b, 1, tid);
     unsigned up_ph = 0, rt_ph = 0, dn_ph = 0, lo_ph = 0;
     while (item < it.end) {
@@ -1139,6 +1143,7 @@ __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_const
             if (hi16 > lo16) prefetch_l2((const char*) a.pf[r] + lo16 * 16, (hi16 - lo16) * 16);
         }
     }
+    if (L.chain) pdl_wait();   // done only once the tiles before it are (the read's end is its last tile's)
     stamp<DBG>(dbg, b, 7, tid);
     if (tid == 0) {
         __threadfence();
@@ -1503,7 +1508,8 @@ bool cn_maps(const HcFusedArgs& h, CUtensorMap* tm) {
 }  // namespace
 #endif
 
-static void hc_fused_read_tile(const HcFusedArgs& a, void* stream) {
+// chain: a later tile of a wide window (HcLaunch::chain); early_after: the next tile let in once this one waited
+static void hc_fused_read_tile(const HcFusedArgs& a, void* stream, bool chain = false, bool early_after = false) {
     const DevInfo& d = dev_info();
     if (!d.ok || a.T < 1 || a.T > MAXT || !a.R || !a.R_out || !a.w_norm || !a.w_down || !a.w_up || !a.lo || !a.rs ||
         !a.mixed || !a.xn || (a.w_inject && !a.inject_out) || (a.apply && (!a.bo_prev || !a.inj_prev)) ||
@@ -1522,7 +1528,8 @@ static void hc_fused_read_tile(const HcFusedArgs& a, void* stream) {
     L.dbg = g_dbg;
     L.t10_dummy = d.t10;
     L.t10_scratch = d.t10 + NE;
-    L.early = a.next_early ? 1 : 0;
+    L.early = early_after ? 2 : a.next_early ? 1 : 0;
+    L.chain = chain ? 1 : 0;
     // the 8-bit copies of the matrices; the prefetches then take the copies too
     {
         HcFusedArgs& h = L.a;
@@ -1566,8 +1573,9 @@ static void hc_fused_read_tile(const HcFusedArgs& a, void* stream) {
 }
 
 // A window of more tokens than a tile (MAXT: the tokens' x rows share one CTA's shared memory) runs as one read per tile
-// of MAXT tokens, each with its own counter set; every token's outputs are independent of the tile it is in.  The
-// published counts (pub_ctr) are one read's, so a wide window has none.
+// of MAXT tokens, each with its own counter set; every token's outputs are independent of the tile it is in.  The tiles
+// run side by side: a tile's CTAs take the SMs the previous tile's leave (programmatic launch), and each tile waits on
+// the previous one only at its end.  The published counts (pub_ctr) are one read's, so a wide window has none.
 #ifndef HC_FUSED_READ
 #define HC_FUSED_READ hc_fused_read
 void hc_fused_read_a3b(const HcFusedArgs& a, void* stream);
@@ -1616,10 +1624,11 @@ void HC_FUSED_READ(const HcFusedArgs& a, void* stream) {
         at(b.gate_sh, (size_t) 1);
         if (b.xq != nullptr) b.xq = (char*) b.xq + (size_t) t0 * (N / 32) * sizeof(HcQ81);
         if (b.xq_sh != nullptr) b.xq_sh = (char*) b.xq_sh + (size_t) t0 * (N / 32) * sizeof(HcQ81);
-        b.next_early = last && a.next_early;
+        // the tiles run side by side: each lets the next one in (the first once the kernel before the read is done)
+        b.next_early = last ? a.next_early : t0 > 0;
         if (!last)
             for (int r = 0; r < 4; ++r) { b.pf[r] = nullptr; b.pf_bytes[r] = 0; }
-        hc_fused_read_tile(b, stream);
+        hc_fused_read_tile(b, stream, t0 > 0, t0 == 0);
     }
 }
 
