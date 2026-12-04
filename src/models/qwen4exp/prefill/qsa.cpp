@@ -190,9 +190,12 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     // decode kernel, 32 queries at a time (K8V4 runs the tensor kernel's mode 3: INT8 K,
     // V dequantized from its q4_0 blocks to fp16 at gather)
     // INT8 / FP16 KV without the rotation: the gate runs in the attention kernel's epilogue
+    // 16 query heads (Qwen4-35B-A3B, Qwen4-MoE): the block-union kernel, its unions in m.attn (free on the gated path)
     const bool gated = !st.kv_rot && !st.kv_hybrid &&
-                       basalt::kernels::qsa_prompt_attn_gated(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, m.Qf,
-                                                              m.attn_h, T, m.cs);
+                       (basalt::kernels::qsa_prompt_attn_union(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, nullptr,
+                                                               m.Qf, m.attn_h, T, m.attn, tp_bytes, m.cs) ||
+                        basalt::kernels::qsa_prompt_attn_gated(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, m.Qf,
+                                                              m.attn_h, T, m.cs));
     if (!gated) {
         if (!basalt::kernels::qsa_prompt_attn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, m.attn, T, m.cs))
             for (int64_t t0 = 0; t0 < T; t0 += m.attn_batch) {
