@@ -1233,7 +1233,7 @@ def main():
     ap.add_argument("--drafter", metavar="DIR", help="with a qwen35 --checkpoint: a DFlash 2 block drafter (z-lab's "
                     "DFlash2DraftModel safetensors and config.json) added as dflash.* tensors; with a gemma4 "
                     "--checkpoint: Google's assistant drafter added as assistant.* tensors; with --into a qwen4exp pack: "
-                    "a DFlash 2 block drafter stored whole as the dflash2 section")
+                    "a DFlash 2 block drafter as the dflash2 section (its projections rounded to NVFP4 and Q8_0)")
     ap.add_argument("--dflash2", metavar="DIR", help="with an inkling2 --checkpoint: a DFlash 2 block drafter "
                     "(DFlash2DraftModel safetensors and config.json) embedded as dflash2.* tensors in place of dspark.*")
     ap.add_argument("--trunk", choices=("q8", "bf16"),

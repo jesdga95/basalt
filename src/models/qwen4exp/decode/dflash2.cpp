@@ -6,6 +6,7 @@
 #include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/q80_screen.hpp"
 #include "basalt/kernels/window_segs.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
@@ -132,15 +133,28 @@ bool Dflash2Drafter::load(const FileRange& section, const Json& meta, const Mode
         err = "dflash2: the weights do not fit on the device";
         return false;
     }
-    auto find = [&](const std::string& name, int64_t elems, uint64_t& off) {
+    // a tensor's place in the section; `type` its stored type (BF16 when the record names none)
+    auto find_as = [&](const std::string& name, int64_t elems, uint64_t& off, std::string& type) {
         const Json* t = tens->get(name);
         const Json* o = t ? t->get("offset") : nullptr;
         const Json* b = t ? t->get("bytes") : nullptr;
-        if (o == nullptr || b == nullptr || b->u64() != (uint64_t) elems * 2 || o->u64() + b->u64() > section.bytes) {
-            err = "dflash2: tensor " + name + " is missing or has the wrong size";
+        const Json* ty = t ? t->get("type") : nullptr;
+        type = ty != nullptr && ty->is_string() ? ty->s : "BF16";
+        const uint64_t want = type == "BF16"           ? (uint64_t) elems * 2
+                              : type == "Q8_0"         ? (uint64_t) elems / 32 * 34
+                              : type == "NVFP4_PLANES" ? (uint64_t) elems / 64 * 36
+                                                       : 0;
+        if (o == nullptr || b == nullptr || want == 0 || b->u64() != want || o->u64() + b->u64() > section.bytes) {
+            err = "dflash2: tensor " + name + " is missing or has the wrong size or type";
             return false;
         }
         off = o->u64();
+        return true;
+    };
+    auto find = [&](const std::string& name, int64_t elems, uint64_t& off) {
+        std::string type;
+        if (!find_as(name, elems, off, type)) return false;
+        if (type != "BF16") { err = "dflash2: tensor " + name + " is not BF16"; return false; }
         return true;
     };
     auto bf = [&](const std::string& name, int64_t elems) -> const uint16_t* {
@@ -160,11 +174,50 @@ bool Dflash2Drafter::load(const FileRange& section, const Json& meta, const Mode
         }
         return d;
     };
+    // a projection as stored: BF16 rows, NVFP4 planes (its FP32 scale in the record), or Q8_0 blocks laid out as Q8 planes
+    // in place
+    void* q8_tmp = nullptr;
+    size_t q8_cap = 0;
+    auto mat = [&](const std::string& name, int64_t rows, int64_t K) -> Mat {
+        Mat m;
+        uint64_t off = 0;
+        std::string type;
+        if (!err.empty() || !find_as(name, rows * K, off, type)) return m;
+        m.w = w_ + off;
+        if (type == "BF16") return m;
+        if (type == "NVFP4_PLANES") {
+            const Json* sc = tens->get(name)->get("scale");
+            if (sc == nullptr || !sc->is_number() || !kernels::nvfp4p::fits(rows, K)) {
+                err = "dflash2: NVFP4 tensor " + name + " lacks its scale or has a shape the engine does not run";
+                return m;
+            }
+            const float v = (float) sc->num();
+            float* d = (float*) dev(sizeof(float), ok);
+            if (!ok || cudaMemcpy(d, &v, sizeof v, cudaMemcpyHostToDevice) != cudaSuccess) {
+                err = "dflash2: out of device memory";
+                return m;
+            }
+            m.scale = d;
+            m.fmt = wg::Format::Nvfp4;
+            return m;
+        }
+        const size_t n = (size_t) (rows * K) / 32 * 34;
+        if (n > q8_cap) {
+            if (q8_tmp) cudaFree(q8_tmp);
+            q8_tmp = nullptr;
+            q8_cap = n;
+            if (cudaMalloc(&q8_tmp, n) != cudaSuccess) { err = "dflash2: out of device memory"; return m; }
+        }
+        if (cudaMemcpy(q8_tmp, w_ + off, n, cudaMemcpyDeviceToDevice) != cudaSuccess) { err = "dflash2: load failed"; return m; }
+        wg::q8_planes(q8_tmp, rows, K, w_ + off, nullptr);
+        m.fmt = wg::Format::Q8;
+        return m;
+    };
     const int groups = (int) (N / c_.conv_group);
-    fc_ = bf("fc.weight", N * N * NT);
+    fc_ = mat("fc.weight", N, N * NT);
     hidden_norm_ = f32("hidden_norm.weight", N);
     norm_ = f32("norm.weight", N);
-    sel_h_ = bf("candidate_selector.hidden_projection.weight", (int64_t) c_.rank * N);
+    sel_h_ = mat("candidate_selector.hidden_projection.weight", c_.rank, N);
     {   // the codebooks: [vocab][rank] each, the vocabulary checked at bind
         const Json* t = tens->get("candidate_selector.predecessor_codebook");
         const Json* b = t ? t->get("bytes") : nullptr;
@@ -176,15 +229,18 @@ bool Dflash2Drafter::load(const FileRange& section, const Json& meta, const Mode
     for (int l = 0; l < c_.layers && err.empty(); ++l) {
         const std::string p = "layers." + std::to_string(l) + ".";
         Layer& D = L_[(size_t) l];
-        D.q = bf(p + "self_attn.q_proj.weight", AQ * N);
-        D.k = bf(p + "self_attn.k_proj.weight", KV * N);
-        D.v = bf(p + "self_attn.v_proj.weight", KV * N);
-        D.o = bf(p + "self_attn.o_proj.weight", N * AQ);
-        D.gate = bf(p + "mlp.gate_proj.weight", (int64_t) c_.ff * N);
-        D.up = bf(p + "mlp.up_proj.weight", (int64_t) c_.ff * N);
-        D.down = bf(p + "mlp.down_proj.weight", N * c_.ff);
-        D.conv_a = bf(p + "attention_conv.kernel_projection.weight", 4LL * groups * N);
-        D.conv_f = bf(p + "mlp_conv.kernel_projection.weight", 4LL * groups * N);
+        D.q = mat(p + "self_attn.q_proj.weight", AQ, N);
+        D.k = mat(p + "self_attn.k_proj.weight", KV, N);
+        D.v = mat(p + "self_attn.v_proj.weight", KV, N);
+        D.o = mat(p + "self_attn.o_proj.weight", N, AQ);
+        D.gate = mat(p + "mlp.gate_proj.weight", c_.ff, N);
+        D.up = mat(p + "mlp.up_proj.weight", c_.ff, N);
+        D.down = mat(p + "mlp.down_proj.weight", N, c_.ff);
+        D.conv_a = mat(p + "attention_conv.kernel_projection.weight", 4LL * groups, N);
+        D.conv_f = mat(p + "mlp_conv.kernel_projection.weight", 4LL * groups, N);
+        // a call's matrices share one format (q, k and v; gate and up; the commit's k and v)
+        if (err.empty() && (D.k.fmt != D.q.fmt || D.v.fmt != D.q.fmt || D.up.fmt != D.gate.fmt))
+            err = "dflash2: layer " + std::to_string(l) + "'s projections of one product are stored in different types";
         D.attn_norm = f32(p + "input_layernorm.weight", N);
         D.post_norm = f32(p + "post_attention_layernorm.weight", N);
         D.q_norm = f32(p + "self_attn.q_norm.weight", c_.head_dim);
@@ -192,7 +248,9 @@ bool Dflash2Drafter::load(const FileRange& section, const Json& meta, const Mode
         D.base_a = f32(p + "attention_conv.base_kernel", 4 * N);
         D.base_f = f32(p + "mlp_conv.base_kernel", 4 * N);
     }
+    if (q8_tmp) cudaFree(q8_tmp);
     if (!err.empty()) return false;
+    if (cudaDeviceSynchronize() != cudaSuccess) { err = "dflash2: load failed on the device"; return false; }
     host.clear();
     host.shrink_to_fit();
     // the rings: a window and a block past it, so a block's own cells never cover a position the window still reads
@@ -248,16 +306,18 @@ bool Dflash2Drafter::load(const FileRange& section, const Json& meta, const Mode
     // the window gemm's workspace: every call shape, for the most rows a call takes
     size_t need_p = 0, need_t = 0;
     auto need = [&](int64_t K, std::initializer_list<int64_t> rows, int T) {
-        wg::Call cl;
-        cl.fmt = wg::Format::Bf16;
-        cl.K = K;
-        cl.n = 0;
-        for (int64_t r : rows) cl.m[cl.n++].rows = r;
-        size_t p = 0, t = 0;
-        wg::workspace_need(cl, p, t);
-        const size_t gr = (size_t) (T + wg::kRows - 1) / wg::kRows;
-        need_p = std::max(need_p, p * gr);
-        need_t = std::max(need_t, t * gr);
+        for (wg::Format f : {wg::Format::Bf16, wg::Format::Q8, wg::Format::Nvfp4}) {
+            wg::Call cl;
+            cl.fmt = f;
+            cl.K = K;
+            cl.n = 0;
+            for (int64_t r : rows) cl.m[cl.n++].rows = r;
+            size_t p = 0, t = 0;
+            wg::workspace_need(cl, p, t);
+            const size_t gr = (size_t) (T + wg::kRows - 1) / wg::kRows;
+            need_p = std::max(need_p, p * gr);
+            need_t = std::max(need_t, t * gr);
+        }
     };
     need(N * NT, {N}, R);
     need(N, {KV, KV}, R);
@@ -307,13 +367,13 @@ bool Dflash2Drafter::bind(const NativeHead* head, int64_t n_vocab, std::string& 
     return true;
 }
 
-void Dflash2Drafter::gemm(const uint16_t* const* w, const int64_t* rows, float* const* y, int n, int64_t K, const void* act,
+void Dflash2Drafter::gemm(const Mat* const* w, const int64_t* rows, float* const* y, int n, int64_t K, const void* act,
                           int T, const kernels::wgemm::Workspace& ws, cudaStream_t s) const {
     wg::Call cl;
-    cl.fmt = wg::Format::Bf16;
+    cl.fmt = w[0]->fmt;
     cl.K = K;
     cl.n = n;
-    for (int i = 0; i < n; ++i) cl.m[i] = {(const uint8_t*) w[i], rows[i], nullptr, y[i], rows[i]};
+    for (int i = 0; i < n; ++i) cl.m[i] = {w[i]->w, rows[i], w[i]->scale, y[i], rows[i]};
     wg::gemm(cl, act, T, ws, s);
 }
 
@@ -335,7 +395,7 @@ bool Dflash2Drafter::commit(int lane, int sess, int row0, int n, int64_t pos, cu
     cudaMemcpyAsync(ln.pos3, hp, (size_t) n * 3 * 4, cudaMemcpyHostToDevice, s);
     wg::pack(ln.taps + (size_t) row0 * K, K, K, n, ln.act, s);
     {
-        const uint16_t* w[1] = {fc_};
+        const Mat* w[1] = {&fc_};
         const int64_t r[1] = {N};
         float* y[1] = {ln.ctx};
         gemm(w, r, y, 1, K, ln.act, n, ln.ws, s);
@@ -346,7 +406,7 @@ bool Dflash2Drafter::commit(int lane, int sess, int row0, int n, int64_t pos, cu
     rope.theta = c_.theta;
     for (int l = 0; l < c_.layers; ++l) {
         const Layer& D = L_[(size_t) l];
-        const uint16_t* w[2] = {D.k, D.v};
+        const Mat* w[2] = {&D.k, &D.v};
         const int64_t r[2] = {KV, KV};
         float* y[2] = {ln.kb, ln.vb};
         gemm(w, r, y, 2, N, ln.act, n, ln.ws, s);
@@ -384,7 +444,7 @@ bool Dflash2Drafter::commit_window(const int* sess, const int* row0, const int* 
     cudaMemcpyAsync(ln.pos3, hp, (size_t) T * 3 * 4, cudaMemcpyHostToDevice, s);
     wg::pack(ln.taps, K, K, T, ln.act, s);
     {
-        const uint16_t* w[1] = {fc_};
+        const Mat* w[1] = {&fc_};
         const int64_t r[1] = {N};
         float* y[1] = {ln.ctx};
         gemm(w, r, y, 1, K, ln.act, T, ln.ws, s);
@@ -395,7 +455,7 @@ bool Dflash2Drafter::commit_window(const int* sess, const int* row0, const int* 
     rope.theta = c_.theta;
     for (int l = 0; l < c_.layers; ++l) {
         const Layer& D = L_[(size_t) l];
-        const uint16_t* w[2] = {D.k, D.v};
+        const Mat* w[2] = {&D.k, &D.v};
         const int64_t r[2] = {KV, KV};
         float* y[2] = {ln.kb, ln.vb};
         gemm(w, r, y, 2, N, ln.act, T, ln.ws, s);
@@ -437,7 +497,7 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
         // attention, between the convolution's two halves
         wg::norm_pack(x_, D.attn_norm, c_.eps, N, B, act_, xn_, s);
         {
-            const uint16_t* w[1] = {D.conv_a};
+            const Mat* w[1] = {&D.conv_a};
             const int64_t r[1] = {4LL * groups};
             float* y[1] = {dyn_};
             gemm(w, r, y, 1, N, act_, B, lane_[0].ws, s);
@@ -445,7 +505,7 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
         kernels::dyn_conv2(xn_, dyn_, 4LL * groups, D.base_a, bh_, B, N, c_.conv_group, s, &segs);
         wg::pack(bh_, N, N, B, act_, s);
         {
-            const uint16_t* w[3] = {D.q, D.k, D.v};
+            const Mat* w[3] = {&D.q, &D.k, &D.v};
             const int64_t r[3] = {AQ, KV, KV};
             float* y[3] = {q_, kb_, vb_};
             gemm(w, r, y, 3, N, act_, B, lane_[0].ws, s);
@@ -465,7 +525,7 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
         kernels::gqa_window_attn_segs(qo_, c_.n_head, c_.n_kv, c_.head_dim, &gs, 1, att_scr_, att_cells_, ao_, s, true);
         wg::pack(ao_, AQ, AQ, B, act_, s);
         {
-            const uint16_t* w[1] = {D.o};
+            const Mat* w[1] = {&D.o};
             const int64_t r[1] = {N};
             float* y[1] = {tmp_};
             gemm(w, r, y, 1, AQ, act_, B, lane_[0].ws, s);
@@ -475,7 +535,7 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
         // the MLP, likewise
         wg::norm_pack(x_, D.post_norm, c_.eps, N, B, act_, xn_, s);
         {
-            const uint16_t* w[1] = {D.conv_f};
+            const Mat* w[1] = {&D.conv_f};
             const int64_t r[1] = {4LL * groups};
             float* y[1] = {dyn_};
             gemm(w, r, y, 1, N, act_, B, lane_[0].ws, s);
@@ -483,7 +543,7 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
         kernels::dyn_conv2(xn_, dyn_, 4LL * groups, D.base_f, bh_, B, N, c_.conv_group, s, &segs);
         wg::pack(bh_, N, N, B, act_, s);
         {
-            const uint16_t* w[2] = {D.gate, D.up};
+            const Mat* w[2] = {&D.gate, &D.up};
             const int64_t r[2] = {c_.ff, c_.ff};
             float* y[2] = {g_, u_};
             gemm(w, r, y, 2, N, act_, B, lane_[0].ws, s);
@@ -491,7 +551,7 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
         kernels::swiglu_scaled(g_, u_, nullptr, nullptr, h_, B, c_.ff, c_.ff, s);
         wg::pack(h_, c_.ff, c_.ff, B, act_, s);
         {
-            const uint16_t* w[1] = {D.down};
+            const Mat* w[1] = {&D.down};
             const int64_t r[1] = {N};
             float* y[1] = {tmp_};
             gemm(w, r, y, 1, c_.ff, act_, B, lane_[0].ws, s);
@@ -510,7 +570,7 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
         kernels::row_logprobs(logits_, D1, (int) n_vocab_, picks_, c_.top_k, lp_, lp_scr_, s);
     }
     {
-        const uint16_t* w[1] = {sel_h_};
+        const Mat* w[1] = {&sel_h_};
         const int64_t r[1] = {c_.rank};
         float* y[1] = {selh_};
         gemm(w, r, y, 1, N, act_, D1, lane_[0].ws, s);

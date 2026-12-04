@@ -13,7 +13,9 @@
 // candidates does not change with the row's log-sum-exp, so their raw logits stand for their log probabilities), and the
 // selector's rank-`rank` bilinear walk (candidate_path) picks one path through them, each draft with its chance.
 //
-// Weights are the checkpoint's BF16 (window gemm); the head is the target's own.  One ring set per session (a batch slot
+// Projections run on the window gemm as the pack stores them: BF16 as in the checkpoint, or rounded by the converter (q,
+// k, v, o and the MLP's NVFP4 planes, the others Q8_0, read as Q8 planes); drafts only, every draft is verified exactly.
+// The head is the target's own.  One ring set per session (a batch slot
 // or the main sequence).  Every call runs on the stream it is given.
 #pragma once
 
@@ -86,13 +88,18 @@ public:
     int64_t rounds = 0;
 
 private:
+    /// A projection as the window gemm reads it: BF16 rows, Q8 planes or NVFP4 planes (`scale` its FP32 multiplier).
+    struct Mat {
+        const uint8_t* w = nullptr;
+        const float* scale = nullptr;
+        kernels::wgemm::Format fmt = kernels::wgemm::Format::Bf16;
+    };
     struct Layer {
-        const uint16_t *q = nullptr, *k = nullptr, *v = nullptr, *o = nullptr, *gate = nullptr, *up = nullptr, *down = nullptr;
-        const uint16_t *conv_a = nullptr, *conv_f = nullptr;
+        Mat q, k, v, o, gate, up, down, conv_a, conv_f;
         float *attn_norm = nullptr, *post_norm = nullptr, *q_norm = nullptr, *k_norm = nullptr, *base_a = nullptr, *base_f = nullptr;
     };
     struct Ring { uint16_t *k = nullptr, *v = nullptr; };
-    void gemm(const uint16_t* const* w, const int64_t* rows, float* const* y, int n, int64_t K, const void* act, int T,
+    void gemm(const Mat* const* w, const int64_t* rows, float* const* y, int n, int64_t K, const void* act, int T,
               const kernels::wgemm::Workspace& ws, cudaStream_t s) const;
     void* dev(size_t bytes, bool& ok);
 
@@ -100,7 +107,8 @@ private:
     int64_t n_embd_ = 0, n_vocab_ = 0, cap_ = 0;
     std::vector<void*> allocs_;
     uint8_t* w_ = nullptr;   // the section's bytes on the device
-    const uint16_t *fc_ = nullptr, *sel_h_ = nullptr, *pred_ = nullptr, *succ_ = nullptr;
+    Mat fc_, sel_h_;
+    const uint16_t *pred_ = nullptr, *succ_ = nullptr;
     float *hidden_norm_ = nullptr, *norm_ = nullptr;
     std::vector<Layer> L_;
     std::vector<std::vector<Ring>> rings_;   // [session][layer]
