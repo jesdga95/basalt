@@ -263,18 +263,30 @@ struct Inputs {
     ~Inputs() { cudaFree(qkv); cudaFree(hist0); cudaFree(conv_w); cudaFree(h); cudaFree(hn); cudaFree(gate); cudaFree(beta); cudaFree(z); cudaFree(gamma); cudaFree(state0); }
 };
 
+// the new kernels' BF16 output rows, widened
+std::vector<float> down_bf16(const uint16_t* d, size_t n) {
+    const std::vector<uint16_t> h = down(d, n);
+    std::vector<float> v(n);
+    for (size_t i = 0; i < n; ++i) {
+        const uint32_t u = (uint32_t) h[i] << 16;
+        std::memcpy(&v[i], &u, 4);
+    }
+    return v;
+}
+
 struct Bufs {
-    float *state, *hist, *y;
-    uint16_t* y16;
+    float *state, *hist, *y;   // y: the old kernels' FP32 output
+    uint16_t *yb, *y16;        // yb: the new kernels' BF16 output
     void* work;
     explicit Bufs(int64_t T) {
         state = dalloc<float>((size_t) S * HV * S);
         hist = dalloc<float>((size_t) C * 3);
         y = dalloc<float>((size_t) T * HV * S);
+        yb = dalloc<uint16_t>((size_t) T * HV * S);
         y16 = dalloc<uint16_t>((size_t) T * HV * S);
         ck(cudaMalloc(&work, basalt::prefill::gdn_work_bytes(T) + 256), "work");
     }
-    ~Bufs() { cudaFree(state); cudaFree(hist); cudaFree(y); cudaFree(y16); cudaFree(work); }
+    ~Bufs() { cudaFree(state); cudaFree(hist); cudaFree(y); cudaFree(yb); cudaFree(y16); cudaFree(work); }
 };
 void run_old(const Inputs& in, Bufs& b, int64_t T) {
     ck(cudaMemcpy(b.state, in.state0, (size_t) S * HV * S * 4, cudaMemcpyDeviceToDevice), "state");
@@ -284,7 +296,7 @@ void run_old(const Inputs& in, Bufs& b, int64_t T) {
 void run_new(const Inputs& in, Bufs& b, int64_t T) {
     ck(cudaMemcpy(b.state, in.state0, (size_t) S * HV * S * 4, cudaMemcpyDeviceToDevice), "state");
     ck(cudaMemcpy(b.hist, in.hist0, (size_t) C * 3 * 4, cudaMemcpyDeviceToDevice), "history");
-    basalt::prefill::gdn_recurrence(b.state, b.hist, in.qkv, in.conv_w, in.gate, in.beta, in.z, in.gamma, EPS, b.work, b.y,
+    basalt::prefill::gdn_recurrence(b.state, b.hist, in.qkv, in.conv_w, in.gate, in.beta, in.z, in.gamma, EPS, b.work, b.yb,
                                     b.y16, T, nullptr);
 }
 
@@ -354,7 +366,7 @@ int check(int64_t T, uint64_t seed, int mode = 0) {
     run_old(in, o, T);
     run_new(in, n, T);
     ck(cudaDeviceSynchronize(), "run");
-    const auto yo = down(o.y, y_n), yn = down(n.y, y_n), so = down(o.state, st_n), sn = down(n.state, st_n);
+    const auto yo = down(o.y, y_n), yn = down_bf16(n.yb, y_n), so = down(o.state, st_n), sn = down(n.state, st_n);
     const Err ey = compare_f(yn, yo), es = compare_f(sn, so);
     int fails = 0;
     auto verdict = [&](const Err& e) {
@@ -396,13 +408,13 @@ int check(int64_t T, uint64_t seed, int mode = 0) {
         const auto hist_one = down(n.hist, (size_t) C * 3);
         ck(cudaMemcpy(n.state, in.state0, st_n * 4, cudaMemcpyDeviceToDevice), "state");
         ck(cudaMemcpy(n.hist, in.hist0, (size_t) C * 3 * 4, cudaMemcpyDeviceToDevice), "history");
-        basalt::prefill::gdn_recurrence(n.state, n.hist, in.qkv, in.conv_w, in.gate, in.beta, in.z, in.gamma, EPS, n.work, n.y,
+        basalt::prefill::gdn_recurrence(n.state, n.hist, in.qkv, in.conv_w, in.gate, in.beta, in.z, in.gamma, EPS, n.work, n.yb,
                                         n.y16, T1, nullptr);
         basalt::prefill::gdn_recurrence(n.state, n.hist, in.qkv + T1 * C, in.conv_w, in.gate + T1 * HV, in.beta + T1 * HV,
-                                        in.z + T1 * HV * S, in.gamma, EPS, n.work, n.y + T1 * HV * S, n.y16 + T1 * HV * S,
+                                        in.z + T1 * HV * S, in.gamma, EPS, n.work, n.yb + T1 * HV * S, n.y16 + T1 * HV * S,
                                         T - T1, nullptr);
         ck(cudaDeviceSynchronize(), "split");
-        const auto ys = down(n.y, y_n), ss = down(n.state, st_n);
+        const auto ys = down_bf16(n.yb, y_n), ss = down(n.state, st_n);
         if (down(n.hist, (size_t) C * 3) != hist_one) {
             std::printf("         split: the history after two calls differs from one call FAIL\n");
             ++fails;
@@ -439,7 +451,7 @@ void bench(int64_t T) {
                 gdn_out_norm_kernel<<<dim3((unsigned) T, HV), S>>>(in.z, in.gamma, EPS, b.y, b.y16);
             } else {
                 basalt::prefill::gdn_recurrence(b.state, b.hist, in.qkv, in.conv_w, in.gate, in.beta, in.z, in.gamma, EPS,
-                                                b.work, b.y, b.y16, T, nullptr);
+                                                b.work, b.yb, b.y16, T, nullptr);
             }
             cudaEventRecord(e1);
             ck(cudaEventSynchronize(e1), "timed");
