@@ -58,59 +58,12 @@ static double maxabs(const std::vector<float>& a, const std::vector<float>& b) {
 }
 
 
-namespace {
-constexpr int NT = 3, E = 7;
-constexpr int64_t H = 2560, FF = 640;
-
-// The three ways and the dequantizers for one expert blob; returns the number of failed checks.
-int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int seed, const std::string& label,
-               cudaStream_t s) {
-    int failures = 0;
-    const int64_t H = f.n_embd, FF = f.n_ff;   // the layer's own shape, not the file's default
-    const float limit = f.swiglu_limit;
-
-    // (a) the float reference
-    const auto* tg = ggml_get_type_traits((ggml_type) f.gu_type);
-    const auto* td = ggml_get_type_traits((ggml_type) f.d_type);
-    std::vector<float> G((size_t) FF * H), U((size_t) FF * H), D((size_t) H * FF);
-    for (int64_t r = 0; r < FF; ++r) {
-        tg->to_float(blob.data() + r * f.gu_row, G.data() + r * H, H);
-        tg->to_float(blob.data() + f.up_off + r * f.gu_row, U.data() + r * H, H);
-    }
-    for (int64_t r = 0; r < H; ++r) td->to_float(blob.data() + f.down_off + r * f.d_row, D.data() + r * FF, FF);
-    std::mt19937 rng(11 + seed);
-    std::normal_distribution<float> nd(0.f, 1.f);
-    std::vector<float> x((size_t) NT * H);
-    for (auto& v : x) v = nd(rng);
-    if (limit > 0.f) {   // scale x so the limit bites: token 0's median |gate| lands on it
-        std::vector<double> gmag((size_t) FF);
-        for (int64_t r = 0; r < FF; ++r) {
-            double g = 0.0;
-            for (int64_t i = 0; i < H; ++i) g += (double) G[(size_t) r * H + i] * x[i];
-            gmag[(size_t) r] = std::fabs(g);
-        }
-        std::nth_element(gmag.begin(), gmag.begin() + FF / 2, gmag.end());
-        const double med = gmag[(size_t) (FF / 2)];
-        if (med > 0.0) {
-            const double k = (double) limit / med;
-            for (auto& v : x) v = (float) ((double) v * k);
-        }
-    }
-    // Two references when a limit is in play: the clamped one (what both paths must produce) and the same expert
-    // without the clamp. Only comparing to the clamped one leaves "clamped a different way" and "never clamped"
-    // looking alike, because a layer whose gates straddle the limit doubles its output range either way.
-    std::vector<float> ref((size_t) NT * H), ref0((size_t) NT * H), got_c((size_t) NT * H), got_g((size_t) NT * H);
-    for (int k = 0; k < NT; ++k) {
-        std::vector<float> h(FF), h0(FF);
-        for (int64_t r = 0; r < FF; ++r) {
-            double g = 0, u = 0;
-            for (int64_t i = 0; i < H; ++i) { g += (double) G[r * H + i] * x[k * H + i]; u += (double) U[r * H + i] * x[k * H + i]; }
-            h0[r] = (float) (g / (1.0 + std::exp(-g)) * u);
+            h0[r] = (float) swiglu_stable(g, u, glu_of(f));
             if (limit > 0.f) {   // native_expert_grouped_clamped: gate capped above, up clamped to +-limit
                 g = (std::min)(g, (double) limit);
                 u = std::clamp(u, (double) -limit, (double) limit);
             }
-            h[r] = (float) (g / (1.0 + std::exp(-g)) * u);
+            h[r] = (float) swiglu_stable(g, u, glu_of(f));
         }
         for (int64_t r = 0; r < H; ++r) {
             double o = 0, o0 = 0;
@@ -590,7 +543,7 @@ int check_nvfp4_multi(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob,
                 dot((int) H, &u, 0, blob.data() + f.up_off + r * f.gu_row, 0, a[t], 0, 1);
                 g *= sc[0];
                 u *= sc[1];
-                ff[t][r] = (g / (1.f + std::exp(-g))) * u;
+                ff[t][r] = swiglu_stable(g, u, glu_of(f));
             }
     };
     auto old_down = [&](int nt, float* const* out, int r0, int r1) {
@@ -711,7 +664,7 @@ int check_nvfp4_cpu(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, i
             for (int64_t i = 0; i < H; ++i) { g += (double) G[r * H + i] * x[k * H + i]; u += (double) U[r * H + i] * x[k * H + i]; }
             g *= sc[0];
             u *= sc[1];
-            h[r] = g / (1.0 + std::exp(-g)) * u;
+            h[r] = (float) swiglu_stable(g, u, glu_of(f));
         }
         for (int64_t r = 0; r < H; ++r) {
             double o = 0;
@@ -1264,7 +1217,7 @@ int check_cpu_pair(int gu, int dn, int seed) {
         for (int64_t r = 0; r < FF; ++r) {
             double g = 0, u = 0;
             for (int64_t i = 0; i < H; ++i) { g += (double) G[r * H + i] * x[k * H + i]; u += (double) U[r * H + i] * x[k * H + i]; }
-            h[r] = (float) (g / (1.0 + std::exp(-g)) * u);
+            h[r] = (float) swiglu_stable(g, u, glu_of(f));
         }
         for (int64_t r = 0; r < H; ++r) {
             double o = 0;
@@ -1645,7 +1598,7 @@ int check_mxfp4(int gu, int seed) {
                     g += (double) G[(size_t) r * HD + i] * x[(size_t) k * HD + i];
                     u += (double) U[(size_t) r * HD + i] * x[(size_t) k * HD + i];
                 }
-                h[r] = (float) (g / (1.0 + std::exp(-g)) * u);
+                h[r] = (float) swiglu_stable(g, u, glu_of(f));
             }
             for (int64_t r = 0; r < HD; ++r) {
                 double o = 0;
