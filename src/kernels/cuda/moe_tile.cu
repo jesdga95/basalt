@@ -1,14 +1,14 @@
-// src/kernels/cuda/moe_tile.cu - the dense stack's routed experts of a decode window on tensor cores (moe_ffn.hpp): the
-// tile kernels of kernels/cuda/expert_tile.cuh over moe_plan's groups, the activations as f16 rows at xh_pos, FP32
-// accumulation. An entry's bits do not depend on the tile shape or the pairs beside it (expert_tile.cuh), so the shape
-// follows the call's pairs.
+// src/kernels/cuda/moe_tile.cu - a decode window's routed experts on tensor cores (moe_ffn.hpp): expert_tile.cuh's
+// products on the pipelined kernels of kernels/cuda/expert_tma.cuh over moe_plan's groups, the activations as f16 rows
+// at xh_pos, FP32 accumulation. An entry's bits do not depend on the tile shape or the pairs beside it
+// (expert_tile.cuh), so one shape serves every window.
 #include "basalt/kernels/moe_ffn.hpp"
 
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/expert_rows.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/log.hpp"
-#include "kernels/cuda/expert_tile.cuh"
+#include "kernels/cuda/expert_tma.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -30,14 +30,6 @@ void check(const char* what) {
     }
 }
 
-// the down's finish runs in combine (a fixed order over the slots), never in the down's blocks
-struct NoFinish {
-    int* tickets = nullptr;
-    __device__ int seg(int) const { return 0; }
-    __device__ int target(int) const { return 0; }
-    __device__ void finish(int, int, int, int) const {}
-};
-
 // a thread a pair of one 16-value group: values j and j + 8 as one f16 word at the group's word j
 __global__ void rows_kernel(const float* __restrict__ x, int words, uint32_t* __restrict__ xh) {
     pdl_wait();
@@ -49,12 +41,10 @@ __global__ void rows_kernel(const float* __restrict__ x, int words, uint32_t* __
     xh[i] = *reinterpret_cast<const uint32_t*>(&h);
 }
 
-// The tile shapes by the call's pairs: few (a single conversation's window, its experts mostly in L2) take 8-entry tiles
-// of 64 rows and three stages; more stream their gate/up weights from memory and keep six stages in flight in 16-entry
-// tiles. The down (512 deep) keeps the small shape. Every shape gives an entry the same bits.
-constexpr int kSmallPairs = 128;
-template<int K> using Small = xt::Cfg<xt::kNvfp4, K, 8, 64, 3>;
-template<int K> using Deep = xt::Cfg<xt::kNvfp4, K, 16, 64, 6>;
+// Gate/up: 64 gate and 64 up rows an item over three stages; down: 64 rows over two (its K is two stages). Tiles of 16
+// entries for gate/up (a wide window reads an expert's rows once), 8 for the down.
+using GateUp = xt::TmaCfg<kHidden, 8, 16, 3>;
+using Down = xt::TmaCfg<kFf, 4, 8, 2>;
 
 xt::Plan plan_of(const TilePlan& p) {
     xt::Plan x;
@@ -79,32 +69,21 @@ NativeExpertLayout layout_of(const Experts& e) {
     return L;
 }
 
-template<class C, class Kern>
-void prepare(Kern* kern) {
-    static thread_local int set_dev = -1;
+// the kernel's shared memory set and its persistent grid (resident blocks on every SM), once per device
+template<class C>
+int grid_of(const void* kern, int items) {
+    static thread_local int set_dev = -1, resident = 0;
     int dev = 0;
     cudaGetDevice(&dev);
     if (set_dev != dev) {
+        int sms = 0, per = 0;
         cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM);
+        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, kern, C::NT, C::SMEM);
+        resident = sms * (per > 0 ? per : 1);
         set_dev = dev;
     }
-}
-
-template<class C>
-void gate_up_one(const Experts& e, const TilePlan& p, const uint16_t* xh, uint16_t* h, cudaStream_t s) {
-    auto* kern = xt::gate_up_kernel<xt::kNvfp4, kHidden, C>;
-    prepare<C>(kern);
-    const int tiles = xt::max_tiles(p.pairs, e.n_expert, C::TT);
-    launch_pdl(kern, dim3((unsigned) (tiles * (2 * kFf / C::ROWS))), dim3(C::NT), (size_t) C::SMEM, s, plan_of(p), layout_of(e), xh, h);
-}
-
-template<class C>
-void down_one(const Experts& e, const TilePlan& p, const uint16_t* h, float* y, cudaStream_t s) {
-    auto* kern = xt::down_kernel<xt::kNvfp4, kFf, C, NoFinish>;
-    prepare<C>(kern);
-    const int tiles = xt::max_tiles(p.pairs, e.n_expert, C::TT);
-    launch_pdl(kern, dim3((unsigned) (tiles * (kHidden / C::ROWS))), dim3(C::NT), (size_t) C::SMEM, s, plan_of(p), layout_of(e), h, y,
-               NoFinish{}, false);
+    return items < resident ? items : resident;
 }
 
 void check_shape(const Experts& e, const TilePlan& p, const char* what) {
@@ -128,15 +107,20 @@ void expert_rows(const float* x, int rows, int cols, uint16_t* xh, void* stream)
 void gate_up_tile(const Experts& e, const TilePlan& p, const uint16_t* xh, uint16_t* h, void* stream) {
     if (p.pairs <= 0) return;
     check_shape(e, p, "moe gate_up_tile");
-    if (p.pairs < kSmallPairs) gate_up_one<Small<kHidden>>(e, p, xh, h, (cudaStream_t) stream);
-    else gate_up_one<Deep<kHidden>>(e, p, xh, h, (cudaStream_t) stream);
+    auto* kern = xt::gate_up_tma<kHidden, GateUp>;
+    const int items = xt::max_tiles(p.pairs, e.n_expert, GateUp::TT) * (2 * kFf / GateUp::ROWS);
+    launch_pdl(kern, dim3((unsigned) grid_of<GateUp>((const void*) kern, items)), dim3(GateUp::NT), (size_t) GateUp::SMEM,
+               (cudaStream_t) stream, plan_of(p), layout_of(e), xh, h);
     check("moe gate_up_tile");
 }
 
 void down_tile(const Experts& e, const TilePlan& p, const uint16_t* h, float* y, void* stream) {
     if (p.pairs <= 0) return;
     check_shape(e, p, "moe down_tile");
-    down_one<Small<kFf>>(e, p, h, y, (cudaStream_t) stream);
+    auto* kern = xt::down_tma<kFf, Down>;
+    const int items = xt::max_tiles(p.pairs, e.n_expert, Down::TT) * (kHidden / Down::ROWS);
+    launch_pdl(kern, dim3((unsigned) grid_of<Down>((const void*) kern, items)), dim3(Down::NT), (size_t) Down::SMEM,
+               (cudaStream_t) stream, plan_of(p), layout_of(e), h, y);
     check("moe down_tile");
 }
 

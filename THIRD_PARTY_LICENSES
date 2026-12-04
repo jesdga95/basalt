@@ -455,6 +455,11 @@ ring, the warp-local state with movmatrix transposes) and recurrence/rtx5090/pla
 and its per key head prepare follows recurrence/rtx5090/chunk_prepare.cuh. Licensed under the Apache License,
 Version 2.0, reproduced above.
 
+The pipelined decode-window expert kernels in src/kernels/cuda/expert_tma.cuh follow ninfer's NVFP4 TMA expert kernel
+(src/ops/moe/kernels/cuda/block_scaled/nvfp4/rtx5090/tma.cuh): persistent blocks walking the call's tiles, a producer
+warp filling K-256 stages on mbarrier full/empty pairs and running ahead into the next tile while the consumer warps
+finish the last. Licensed under the Apache License, Version 2.0, reproduced above.
+
 ================================================================================
 ingine-batch (https://github.com/satellitedown/ingine-batch), Apache License 2.0
 Copyright 2026 satellitedown.
