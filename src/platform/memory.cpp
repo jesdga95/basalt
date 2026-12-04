@@ -12,6 +12,7 @@
 #include <sstream>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 #if defined(_WIN32)
@@ -795,6 +796,43 @@ void free_aligned(void* p) {
 #endif
 }
 
+std::string thp_defrag_mode(std::string_view line) {
+    const auto open = line.find('[');
+    if (open == std::string_view::npos) return {};
+    const auto end = line.find(']', open + 1);
+    if (end == std::string_view::npos) return {};
+    return std::string(line.substr(open + 1, end - open - 1));
+}
+
+bool thp_defrag_stalls(std::string_view mode) {
+    // always reclaims and compacts for every fault that finds no free huge page; madvise and defer+madvise do it
+    // for a MADV_HUGEPAGE range's fault. defer and never fail fast and leave the reclaim to kcompactd.
+    return mode == "always" || mode == "madvise" || mode == "defer+madvise";
+}
+
+#if !defined(_WIN32)
+namespace {
+struct ThpPolicy {
+    bool stalls = false;
+    std::string mode;   // the kernel's defrag mode, empty when it could not be read
+};
+// Read once per process: the policy decides every huge-page request, and it does not change underneath a load.
+const ThpPolicy& thp_policy() {
+    static const ThpPolicy policy = [] {
+        ThpPolicy p;
+        std::FILE* f = std::fopen("/sys/kernel/mm/transparent_hugepage/defrag", "r");
+        if (f == nullptr) return p;
+        char line[256];
+        if (std::fgets(line, sizeof line, f) != nullptr) p.mode = thp_defrag_mode(line);
+        std::fclose(f);
+        p.stalls = thp_defrag_stalls(p.mode);
+        return p;
+    }();
+    return policy;
+}
+}  // namespace
+#endif
+
 void advise_hugepages(void* p, uint64_t bytes) {
     constexpr uint64_t kHugePage = 2ull << 20;
     if (p == nullptr || bytes < kHugePage) return;
@@ -802,6 +840,8 @@ void advise_hugepages(void* p, uint64_t bytes) {
     (void) p;
     (void) bytes;
 #else
+    // A stalling defrag policy turns this hint into synchronous reclaim and compaction in the filling thread.
+    if (thp_policy().stalls) return;
     (void) madvise(p, (size_t) bytes, MADV_HUGEPAGE);
 #endif
 }
@@ -1169,9 +1209,9 @@ static void* alloc_region_raw(uint64_t bytes, RegionBacking& got, std::string& n
         note = "MAP_HUGETLB unavailable (needed " + std::to_string(need) + " 2 MiB pages, vm.nr_hugepages=" +
                (have_pool ? std::to_string(pool) : std::string("?")) + "); using 4 KB pages";
     }
-    // No hugetlb mapping: a 2 MiB-aligned anonymous mapping with MADV_HUGEPAGE, so transparent huge pages back
-    // it where THP is "madvise" (the common distro default). The CPU expert pool streams whole experts out of
-    // this arena; with 4 KB pages every 3 MB expert costs ~750 TLB misses.
+    // No hugetlb mapping: a 2 MiB-aligned anonymous mapping with MADV_HUGEPAGE where the kernel's defrag policy
+    // gives huge pages without stalling the fault, so transparent huge pages can back the arena. The CPU expert
+    // pool streams whole experts out of this arena; with 4 KB pages every 3 MB expert costs ~750 TLB misses.
     const long ps = sysconf(_SC_PAGE_SIZE);
     const uint64_t page = ps > 0 ? (uint64_t) ps : 4096;
     if (bytes > UINT64_MAX - (page - 1)) {
@@ -1195,10 +1235,20 @@ static void* alloc_region_raw(uint64_t bytes, RegionBacking& got, std::string& n
     void* p = (void*) aligned;
     mapping_base = p;
     mapping_bytes = map_bytes;
-    if (madvise(p, (size_t) map_bytes, MADV_HUGEPAGE) == 0) {
+    // The hugetlb-failure note ends in "; using 4 KB pages"; whichever huge-page sentence follows replaces it.
+    auto drop_four_k = [&note] {
         const std::string four_k = "; using 4 KB pages";
         if (note.size() >= four_k.size() && note.compare(note.size() - four_k.size(), four_k.size(), four_k) == 0)
             note.resize(note.size() - four_k.size());
+    };
+    const ThpPolicy& thp = thp_policy();
+    if (thp.stalls) {
+        // A stalling defrag policy turns the request into synchronous reclaim and compaction in the thread that
+        // fills the arena; the note names the policy instead of asking.
+        drop_four_k();
+        note += "; transparent huge pages not requested (kernel defrag=" + thp.mode + ")";
+    } else if (madvise(p, (size_t) map_bytes, MADV_HUGEPAGE) == 0) {
+        drop_four_k();
         note += "; transparent huge pages requested (MADV_HUGEPAGE)";
     }
     return p;
