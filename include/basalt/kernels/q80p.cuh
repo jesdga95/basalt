@@ -1,4 +1,4 @@
-// include/basalt/kernels/q80p.cuh - the bit-plane layout of a Q8_0 head row (include/basalt/models/qwen4exp/kernels/q80_vhead.hpp).
+// include/basalt/kernels/q80p.cuh - the bit-plane layout of a Q8_0 head row, as the verify head and its screen read it.
 //
 // A row of NB blocks (n_in 32 NB) keeps its 34 NB bytes: the NB fp16 scales, then per block 16 bytes of bits 2..5 of
 // u = q + 128 (word p, quarter p of the block: byte j holds the nibbles of values 8p + j and 8p + 4 + j), 8 bytes of
