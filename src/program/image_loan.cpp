@@ -47,6 +47,12 @@ int64_t kv_cache_spare_granules(int64_t mapped, int64_t gran, int64_t floor,
     return lo;
 }
 
+int64_t kv_tail_bytes(int64_t kv_unbacked, int64_t reserve, int64_t headroom, int64_t gran) {
+    if (kv_unbacked <= 0 || gran <= 0) return 0;
+    const int64_t want = kv_unbacked + std::max<int64_t>(reserve, 0) + std::max<int64_t>(headroom, 0);
+    return (want + gran - 1) / gran * gran;
+}
+
 int64_t kv_ceiling_cells(const std::vector<int64_t>& backed, const std::vector<int64_t>& max_cells, int64_t spare,
                          const std::function<int64_t(size_t, int64_t)>& grow) {
     int64_t total = 0;
