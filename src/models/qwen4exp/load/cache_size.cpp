@@ -1,10 +1,15 @@
+#include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/program/image_loan.hpp"
 #include "models/qwen4exp/cli/kv_batch.hpp"
+#include "basalt/core/ram_load.hpp"
+#include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
+#include "basalt/platform/memory.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "context.hpp"
+#include "pin_plan.hpp"
 
 namespace basalt::models::qwen4exp::generate {
 
@@ -57,6 +62,7 @@ int cache_size(Context& context) {
     };
     // the GDN mixer split is priced once, before either card sizes its experts: its peer reserve displaces experts
     // only when the cards cannot hold them all
+    int64_t peer_only_bytes = 0;   // experts the peer holds with no RAM copy (--peer-exclusive)
     if (o.peer_device >= 1) {
         int d0 = 0, count = 0;
         size_t f0 = 0, t0 = 0, f1 = 0, t1 = 0;
@@ -77,6 +83,7 @@ int cache_size(Context& context) {
         // CUDA0's cache: its free memory less the reserve and what loads after the cache
         const int64_t cache0 = std::max<int64_t>(0, (int64_t) f0 - (((int64_t) o.vram_reserve_mib + 1024) << 20));
         const int64_t outside = std::max<int64_t>(0, (int64_t) expert_total_bytes - cache0 - std::max<int64_t>(peer_room, 0));
+        if (o.peer_exclusive) peer_only_bytes = std::max<int64_t>(peer_room, 0);
         const int64_t split = basalt::core::Verifier::gs_peer_bytes(wt, g, d0, o.peer_device);
         basalt::core::Verifier::gs_decide(wt, g, d0, o.peer_device, max_t, std::min(split, outside));
     }
@@ -145,27 +152,52 @@ int cache_size(Context& context) {
             if (basalt::core::conversation_state_sizes(g, zc, ce)) late_b += (int64_t) zc.gdn;
         }
         const int64_t base_b = reserve_b + ((int64_t) prefill_mib << 20) + draft_bind + late_b;
-        // page-locked host memory takes device memory per GiB mapped: a 1 GiB probe gives the rate, applied to the RAM
-        // copy of the experts (every expert when the prompt path borrows cache slots, whose experts stay in RAM too;
-        // else those the cache does not hold) and to the checkpoint pool
-        if (o.serve && o.resident_cpu_experts && expert_total_bytes > 0) {
-            void* probe = nullptr;
-            const size_t pb = (size_t) 1 << 30;
-            cudaDeviceSynchronize();
-            size_t f0 = 0, f1 = 0, t0 = 0;
-            basalt::core::gpu_mem_info(&f0, &t0);
-            if (cudaHostAlloc(&probe, pb, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess) {
-                basalt::core::gpu_mem_info(&f1, &t0);
-                cudaFreeHost(probe);
-                const double per_gib = f0 > f1 ? (double) (f0 - f1) : 0.0;
-                const double outside = std::max(0.0, (double) expert_total_bytes -
-                                                         (double) std::max<int64_t>((int64_t) free_b - base_b, 0));
-                const bool lends = o.prefill_chunk > 0 && pf_borrow;
-                double pinned = lends ? (double) expert_total_bytes : outside;
-                if (o.prompt_cache > 0) pinned += (double) ((uint64_t) o.checkpoint_pool_mib << 20);
-                late_b += (int64_t) (per_gib * pinned / (double) pb);
+        // page-locked host memory takes device memory per GiB mapped: a 1 GiB probe gives the rate, applied to what a
+        // server locks after this (pin_plan.hpp): the RAM copy of the experts and the checkpoint pool
+        if (o.serve) {
+            const int64_t blob_b = (int64_t) cache_slot_bytes;
+            int64_t cache_b = std::max<int64_t>((int64_t) free_b - base_b, 0);
+            if (!profile.empty()) cache_b = std::min<int64_t>(cache_b, (int64_t) profile.size() * blob_b);
+            basalt::platform::HostMemory hm;
+            const bool ram_known = basalt::platform::host_available_memory(hm);
+            const uint64_t ram_reserve = basalt::core::plan_reserve(basalt::platform::ram_reserve());
+            PinInputs pin;
+            pin.experts_in_ram = o.resident_cpu_experts;
+            pin.pin = o.resident_pin;
+            pin.expert_bytes = expert_total_bytes;
+            pin.cache_bytes = (uint64_t) cache_b;
+            pin.peer_bytes = (uint64_t) peer_only_bytes;
+            pin.lend_pct = o.prefill_chunk > 0 && pf_borrow ? kMaxLendPct : 0;
+            pin.ram_cap = o.resident_budget > 0 ? o.resident_budget
+                          : ram_known           ? (hm.pinnable > ram_reserve ? hm.pinnable - ram_reserve : 0)
+                                                : expert_total_bytes;
+            const uint64_t expert_pin = pinned_expert_bytes(pin);
+            if (o.prompt_cache > 0 && !multi_gpu) {
+                pin.checkpoint_bytes = basalt::core::conversation_checkpoint_bytes(ss, g);
+                pin.prompt_cache = o.prompt_cache;
+                pin.pool_limit = (uint64_t) o.checkpoint_pool_mib << 20;
+                pin.slots = o.batch;
+                bool known = false;
+                const uint64_t budget = basalt::platform::ram_budget(&known);
+                const uint64_t keep = expert_pin + basalt::platform::kRamHardFloor +
+                                      basalt::core::CheckpointDeferral::kBounceBytes;
+                if (known) pin.checkpoint_ram = budget > keep ? budget - keep : 1;
             }
-            cudaGetLastError();
+            const uint64_t pinned = expert_pin + pinned_checkpoint_bytes(pin);
+            if (pinned > 0) {
+                void* probe = nullptr;
+                const size_t pb = (size_t) 1 << 30;
+                cudaDeviceSynchronize();
+                size_t f0 = 0, f1 = 0, t0 = 0;
+                basalt::core::gpu_mem_info(&f0, &t0);
+                if (cudaHostAlloc(&probe, pb, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess) {
+                    basalt::core::gpu_mem_info(&f1, &t0);
+                    cudaFreeHost(probe);
+                    const double per_gib = f0 > f1 ? (double) (f0 - f1) : 0.0;
+                    late_b += (int64_t) (per_gib * (double) pinned / (double) pb);
+                }
+                cudaGetLastError();
+            }
         }
         const int64_t reserve = reserve_b + ((int64_t) prefill_mib << 20) + draft_bind + late_b;
         const int64_t blob = (int64_t) cache_slot_bytes;
