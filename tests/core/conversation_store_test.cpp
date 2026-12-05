@@ -10,7 +10,8 @@
 // write that fails leaves the files and the index as they were; one the budget does not hold is refused or reported,
 // and the budget does not count what a read still holds open; one that fails before its entry is indexed leaves the
 // copy it would replace. A match reads the entry it matched or none, and one touched is evicted last. A read buffer
-// that could not be allocated is allocated again by the next read, and the conversation stays.
+// that could not be allocated is allocated again by the next read, and the conversation stays. A write asked from
+// within a write on the same thread is refused instead of waiting for itself.
 #include "basalt/core/conversation_store.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/platform/file.hpp"
@@ -31,6 +32,7 @@
 #include <new>
 #include <random>
 #include <string>
+#include <thread>
 #include <type_traits>
 #include <vector>
 
@@ -839,6 +841,32 @@ void interrupted_write(const std::string& dir, uint64_t id) {
     }
 }
 
+// A write() asked from the progress of a write on the same thread is refused at once instead of waiting for itself;
+// the outer write goes on, and the store takes the other conversation once it is done. Another thread is not told
+// that it writes.
+void write_within_a_write(const std::string& dir, uint64_t id) {
+    std::string err;
+    std::vector<int32_t> xi, yi;
+    const SavedConversation x = shaped(kShapes[0], xi), y = shaped(kShapes[3], yi);
+    Store st;
+    CHECK(st.open(dir, id, 1ull << 30, err));
+    CHECK(!st.writing_here());
+    int asked = 0;
+    bool inner = true, here = false, elsewhere = true;
+    CHECK(st.write(source(x), err, [&] {
+        if (asked++ > 0) return;
+        here = st.writing_here();
+        std::string e;
+        inner = st.write(source(y), e);
+        CHECK(e == "conversation store: a write is in progress on this thread");
+        std::thread([&] { elsewhere = st.writing_here(); }).join();
+    }));
+    CHECK(asked > 0 && here && !inner && !elsewhere && !st.writing_here());
+    CHECK(st.holds(x.live.ids, x.live.imgs, x.cvec) && !st.holds(y.live.ids, y.live.imgs, y.cvec));
+    CHECK(st.write(source(y), err) && st.stats().files == 2);
+    remove_dir(dir);
+}
+
 // Conversations parked in RAM leave for the store until a condition holds: the longest parked first, one the store
 // holds without a write, the others written and read back; a short one and one over the budget stay, and one whose
 // write failed goes back to the cache, an idle slot's as one, with no more given up after it.
@@ -1564,6 +1592,7 @@ int main() {
     written_within_budget(dir + "-budget", id);
     same_name_again(dir + "-again", id);
     interrupted_write(dir + "-interrupted", id);
+    write_within_a_write(dir + "-within", id);
     ram_tier_to_store(dir + "-tiers", id);
     read_without_buffers(dir + "-buffers", id);
     bad_block_after_its_reader_left(dir + "-reader-left", id);
