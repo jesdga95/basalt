@@ -1190,7 +1190,13 @@ protected:
                 argmax_rows(logits_, h, g_.n_vocab, am_dev_, am_ws_, st);
             }
         } else if (draw_kernel_) {
-            kernels::sample_tokens(logits_, 1, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sampling_, am_dev_, st);
+            kernels::SamplerParams sp = sampling_;
+            sp.n_drawn = 0;
+            sp.drafts = nullptr;
+            sp.q_ids = nullptr;
+            sp.q_p = nullptr;
+            sp.q_n = 0;
+            kernels::sample_tokens(logits_, 1, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sp, am_dev_, st);
         } else {
             argmax_index(logits_, g_.n_vocab, am_dev_, am_ws_, st);
         }
