@@ -228,6 +228,20 @@ static void rows() {
     check(n4 == R && same(dev, r) && consistent(r, nv), "rows past the ring's size: the whole ring, once, and the device matches");
     const Dflash2CtxRows::Upload none = r.stage(stage.data());
     check(none.spans == 0 && !r.busy(), "nothing noted since: no upload");
+
+    // a prompt of new tokens, then tokens resident at entry: only the new ones take rows, and they survive
+    Dflash2CtxRows m;
+    m.reset(nv, base.data(), (int64_t) base.size());
+    for (int32_t t = 1000; t < 1000 + R; ++t) m.note(t);
+    std::vector<int32_t> mixed;
+    for (int32_t t = 3000; t < 3768; ++t) mixed.push_back(t);
+    for (int32_t t = 1000; t < 1000 + R; ++t) mixed.push_back(t);
+    const int64_t at0 = m.noted();
+    m.note_prompt(mixed.data(), (int64_t) mixed.size());
+    bool kept = true;
+    for (int32_t t = 3000; t < 3768; ++t) kept = kept && m.scored(t) == 2;
+    check(m.noted() - at0 == Dflash2CtxRows::kPromptRows && kept && consistent(m, nv),
+          "a prompt whose resident tokens follow its new ones: 768 rows taken, the new tokens kept");
 }
 
 int main() {
