@@ -689,6 +689,7 @@ private:
     cudaEvent_t commit_done_ = nullptr;   // recorded after an async commit (set_commit_async); see wait_commit
     bool commit_pending_ = false;
     int commit_deferred_ = 0;   ///< commit_defer's kept rows, its graph not launched yet
+    bool go_recorded_ = false;  ///< ev_commit_go_ already marks the window the deferred commit follows
     bool early_ = false;        ///< commit_early launched the last window's commit graph
     // The async commit's own stream, after an event on cs_.  The next window's first node (the finisher) takes what the
     // commit has not claimed and returns once it is complete; h_pend_ is the epoch whose begin kernel has run.
