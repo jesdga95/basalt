@@ -303,13 +303,6 @@ __global__ __launch_bounds__(H / 16) void prepare_a4_input(const float* x, float
     }
 }
 
-__global__ void add_rows(const float4* routed, const float4* shared, float4* out, int n4) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n4) return;
-    const float4 r = routed[i], s = shared[i];
-    out[i] = make_float4(r.x + s.x, r.y + s.y, r.z + s.z, r.w + s.w);
-}
-
 // ---- the TMA contraction (NInfer's nvfp4/rtx5090/tma.cuh at K 256) ----------------------------------------------------
 
 struct alignas(128) Maps {
@@ -808,12 +801,6 @@ void Experts::run(const Layer& layer, const float* x, int tokens, const int32_t*
     check("run");
 }
 
-void Experts::finish(const float* shared, float* out, int tokens, void* stream) const {
-    const int n4 = tokens * H / 4;
-    add_rows<<<(n4 + 255) / 256, 256, 0, (cudaStream_t) stream>>>(reinterpret_cast<const float4*>(state_->routed_sum),
-                                                                  reinterpret_cast<const float4*>(shared),
-                                                                  reinterpret_cast<float4*>(out), n4);
-    check("finish");
-}
+const float* Experts::routed_sum() const { return state_->routed_sum; }
 
 }  // namespace basalt::kernels::nvf4

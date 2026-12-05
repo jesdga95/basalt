@@ -292,7 +292,9 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     stamp(l, 16);
     bool routed = false;   // the fused read ran the router too
     const bool small_moe = !dm && v_.ar_on() && v_.nvf4_small(l, n);   // post runs the whole MoE (nvf4::small)
-    const bool sh_fork = !v_.prof_on_ && v_.sh_cs_ != nullptr && v_.ev_fork_ != nullptr &&
+    // a wide window's routes from nvf4::select; post runs the experts and the FP8 shared expert in turn
+    const bool wide_moe = !dm && v_.ar_on() && v_.nvf4_layer(l, n);
+    const bool sh_fork = !wide_moe && !v_.prof_on_ && v_.sh_cs_ != nullptr && v_.ev_fork_ != nullptr &&
                          v_.ev_join_ != nullptr;
     cudaStream_t sh_stream = sh_fork ? (v_.sh_hi_ != nullptr ? v_.sh_hi_ : v_.sh_cs_) : cs;
     // the ring on its own stream, forked after the router, joined where the side branch is
@@ -380,7 +382,10 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
                 bf16_gemv_fp32_mmvf_multi(v_.mixed_, N, (const uint16_t*) w_router->data, v_.logits_, NE, N,
                                           NE, n, cs);
             }
-            if (route_planned) {
+            if (wide_moe) {
+                if (!sh_pair) { err = "verify router: layer " + std::to_string(l) + " has no shared expert gate row"; return false; }
+                basalt::kernels::nvf4::select(v_.logits_, (int) NE, v_.sh_g_, n, v_.ids_, v_.w_, v_.sh8_beta_, cs);
+            } else if (route_planned) {
                 ResidentPlanArgs pa;
                 pa.res = v_.hits_.d_res + l * g.n_expert; pa.n_expert = (int) g.n_expert;
                 pa.cache_base = v_.hits_.cache_base; pa.slot_off = v_.slot_off_d_; pa.blob = (long long) v_.hits_.blob;
@@ -482,6 +487,10 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
                              v_.m_x_, v_.m_ids_, v_.m_seq_, cs);
     }
     stamp(l, 17);
+    if (wide_moe) {
+        stamp(l, 18);
+        return true;
+    }
     {
         const WeightRef *wgi = need(v, "ffn_gate_inp_shexp.weight", err), *wsg = need(v, "ffn_gate_shexp.weight", err),
                         *wsu = need(v, "ffn_up_shexp.weight", err), *wsd = need(v, "ffn_down_shexp.weight", err);

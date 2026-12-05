@@ -770,10 +770,17 @@ private:
     basalt::kernels::nvf4::Experts nvf4_;
     uint8_t* nvf4_scratch_ = nullptr;
     int32_t* nvf4_slots_ = nullptr;
-    bool nvf4_layer(int64_t l, int n) const { return n > basalt::kernels::nvf4::kMinTokens && nvf4_.ready() && tile_layer(l); }
+    bool nvf4_layer(int64_t l, int n) const {
+        return n > basalt::kernels::nvf4::kMinTokens && nvf4_.ready() && l < (int64_t) nvf4_small_on_.size() &&
+               nvf4_small_on_[(size_t) l];
+    }
     bool nvf4_init(std::string& err);
-    // a window of up to nvf4::kSmallBatch rows: the layer's router, shared expert and routed experts in NInfer's four
-    // small-window launches (nvf4::small), on the tile layers the pack's fp8 section covers
+    // the tile layers the pack's fp8 section covers: a window of up to nvf4::kSmallBatch rows runs the layer's MoE in
+    // NInfer's four small-window launches (nvf4::small); a wider one routes with nvf4::select, runs the routed experts on
+    // nvf4_ and the shared expert as NInfer's FP8 A8 products (kernels/fp8_gemm.hpp) with its down into the output rows
+    uint8_t *sh8_x_ = nullptr, *sh8_p_ = nullptr;   // the input's and the SwiGLU product's E4M3 rows
+    float *sh8_xs_ = nullptr, *sh8_ps_ = nullptr, *sh8_beta_ = nullptr;
+    uint16_t* sh8_prod_ = nullptr;                   // the SwiGLU product, BF16 [T][n_ff]
     basalt::kernels::nvf4::Arena nvf4_arena_;
     uint8_t* nvf4_small_scratch_ = nullptr;
     std::vector<char> nvf4_small_on_;

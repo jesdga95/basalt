@@ -279,9 +279,9 @@ __device__ __forceinline__ void merge_ranked(RankedExpert (&run)[Count]) {
 }
 
 // The top K of one token's scores (FixedIndices: the local run sorted in registers), softmax over the picked, and the
-// shared expert's sigmoid gate from score E.
+// shared expert's sigmoid gate from its logit (score E of NInfer's control rows).
 __device__ __forceinline__ void select_experts(const float* scores, int* ids, float* coefficients, float* shared,
-                                               float* logits) {
+                                               float* logits, const float* gate) {
     constexpr int Count = [] {
         int n = 1;
         while (n < K) n *= 2;
@@ -330,7 +330,7 @@ __device__ __forceinline__ void select_experts(const float* scores, int* ids, fl
     float denominator = warp_reduce_sum(numerator);
     denominator = __shfl_sync(0xffffffff, denominator, 0);
     if (lane < K) coefficients[lane] = numerator / denominator;
-    if (lane == 0) *shared = sigmoid(scores[E]);
+    if (lane == 0) *shared = sigmoid(*gate);
 }
 
 // ---- grouping.cuh and h2048_small_batch.cuh ------------------------------------------------------------------------------
@@ -531,11 +531,12 @@ __global__ void decode_select(const float* scores, int* ids, float* coefficients
     if constexpr (Group) {
         const int warp = threadIdx.x / 32;
         for (int t = warp; t < tokens; t += blockDim.x / 32)
-            select_experts(scores + t * kScoreRows, ids + t * K, coefficients + t * K, beta + t, logits[warp]);
+            select_experts(scores + t * kScoreRows, ids + t * K, coefficients + t * K, beta + t, logits[warp],
+                           scores + t * kScoreRows + E);
         __syncthreads();
         compact(ids, tokens, groups);
     } else {
-        select_experts(scores, ids, coefficients, beta, logits[0]);
+        select_experts(scores, ids, coefficients, beta, logits[0], scores + E);
     }
 }
 
@@ -756,6 +757,15 @@ __global__ __launch_bounds__((8 + 2) * 32 * Stripes, 1) void vector_down(PackedR
     }
 }
 
+// The routes of a wide window: a warp per row (the router's logits in rows of `ld`, the shared gate's logit apart).
+__global__ void select_rows(const float* logits, int ld, const float* gate, int tokens, int* ids, float* coefficients,
+                            float* beta) {
+    __shared__ float picked[8][K];
+    const int warp = threadIdx.x / 32, t = blockIdx.x * 8 + warp;
+    if (t >= tokens) return;
+    select_experts(logits + (long long) t * ld, ids + t * K, coefficients + t * K, beta + t, picked[warp], gate + t);
+}
+
 // ---- scratch -------------------------------------------------------------------------------------------------------------
 
 struct Scratch {
@@ -786,6 +796,13 @@ struct Scratch {
 }  // namespace
 
 size_t small_scratch_bytes() { return Scratch().total; }
+
+void select(const float* logits, int ld, const float* gate, int tokens, int32_t* ids, float* weight, float* beta,
+            void* stream) {
+    select_rows<<<(tokens + 7) / 8, 256, 0, static_cast<cudaStream_t>(stream)>>>(logits, ld, gate, tokens, ids, weight,
+                                                                                 beta);
+    check("select");
+}
 
 void small(const Arena& arena, const SmallLayer& layer, const float* x, int tokens, int32_t* ids, float* weight,
            float* out, void* scratch, int multiprocessors, void* stream) {

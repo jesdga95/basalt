@@ -62,6 +62,12 @@ size_t small_scratch_bytes();
 void small(const Arena& arena, const SmallLayer& layer, const float* x, int tokens, int32_t* ids, float* weight,
            float* out, void* scratch, int multiprocessors, void* stream);
 
+/// A wide window's routes as NInfer's select_experts makes them, one warp a row: from the router's logits [tokens][ld]
+/// (the first kExperts of a row) the top kTopK ids and their softmax weights, and beta [tokens] = sigmoid(gate[token]),
+/// the shared expert's gate logit.
+void select(const float* logits, int ld, const float* gate, int tokens, int32_t* ids, float* weight, float* beta,
+            void* stream);
+
 class Experts {
 public:
     /// Encodes the tensor maps over `arena` and the scratch (`scratch_bytes(max_tokens)` bytes at `scratch`). False when
@@ -70,8 +76,8 @@ public:
     /// The routed sum: over a token's ids [tokens][kTopK], weight [tokens][kTopK] times the expert's SwiGLU product of x
     /// [tokens][kHidden] (FP32 rows), kept in the scratch. kMinTokens < tokens <= max_tokens.
     void run(const Layer& layer, const float* x, int tokens, const int32_t* ids, const float* weight, void* stream) const;
-    /// out [tokens][kHidden] = the last run's routed sum + shared [tokens][kHidden].
-    void finish(const float* shared, float* out, int tokens, void* stream) const;
+    /// The last run's routed sum, FP32 [tokens][kHidden].
+    const float* routed_sum() const;
     bool ready() const { return state_ != nullptr; }
     ~Experts();
 

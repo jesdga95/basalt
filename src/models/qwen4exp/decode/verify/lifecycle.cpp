@@ -268,6 +268,12 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         xh16_ = b.take<uint16_t>(T * N);
         nvf4_scratch_ = b.take<uint8_t>(basalt::kernels::nvf4::scratch_bytes((int) T));
         nvf4_small_scratch_ = b.take<uint8_t>(basalt::kernels::nvf4::small_scratch_bytes());
+        sh8_x_ = b.take<uint8_t>(T * N);
+        sh8_xs_ = b.take<float>(T);
+        sh8_prod_ = b.take<uint16_t>(T * basalt::kernels::nvf4::kWidth);
+        sh8_p_ = b.take<uint8_t>(T * basalt::kernels::nvf4::kWidth);
+        sh8_ps_ = b.take<float>(T);
+        sh8_beta_ = b.take<float>(T);
         hit_scratch_ = b.take<uint8_t>(std::max<uint64_t>(
             basalt::kernels::moe_hit_grouped_scratch_bytes((int64_t) (T * K), g.n_embd, g.n_ff), nat_scratch));
         head_mixed_ = b.take<float>(T * N); head_inj_ = b.take<float>(HC);
