@@ -90,6 +90,65 @@ float bf16_to_f32(uint16_t h) {
 
 }  // namespace
 
+Dflash2Scratch Dflash2Scratch::of(const Dflash2Config& c, int64_t N, Dflash2Weights wf, uint64_t ws_partial,
+                                  uint64_t ws_tickets) {
+    const uint64_t AQ = (uint64_t) c.n_head * c.head_dim, KV = (uint64_t) c.n_kv * c.head_dim, NT = c.targets.size();
+    const uint64_t B = (uint64_t) c.block, R = Dflash2Drafter::kTapRows, n = (uint64_t) N, groups = n / (uint64_t) c.conv_group;
+    Dflash2Scratch s;
+    s.taps = R * NT * n * 4;
+    s.act = R * NT * n * 2;
+    s.ctx = R * n * 4;
+    s.kv = R * KV * 4;
+    s.pos3 = R * 3 * 4;
+    s.ws_partial = ws_partial;
+    s.ws_tickets = ws_tickets;
+    s.row = B * n * 4;
+    s.attn = B * AQ * 4;
+    s.ff = B * (uint64_t) c.ff * 4;
+    s.pos3_block = B * 3 * 4;
+    s.dyn = B * 4 * groups * 4;
+    const int64_t att_cells = (int64_t) c.window + 64 + 64;   // the ring's cells and a block past them
+    s.att = kernels::gqa_decode_scratch_floats(att_cells + c.block, c.block, c.n_head, c.head_dim) * 4;
+    s.selh = B * (uint64_t) c.rank * 4;
+    s.hq = B * n * 2 + 4096;
+    s.lp = B * kernels::kLogprobStride * 4;
+    s.act_h = wf == Dflash2Weights::Nvfp4 ? wg::act_bytes(c.ff) : 0;
+    s.ids = 64 * 4;
+    s.f32 = (2 * n + (uint64_t) c.layers * (2 * n + 2 * (uint64_t) c.head_dim + 8 * n)) * 4;
+    if (wf != Dflash2Weights::Bf16) {
+        s.scales = (uint64_t) c.layers * kBigMats * 16;
+        s.staging = q8_bytes(N, N * (int64_t) NT);
+        for (const Shape& sh : layer_shapes(c, N)) s.staging = std::max(s.staging, q8_bytes(sh.rows, sh.K));
+    }
+    return s;
+}
+
+Dflash2HeadBuffers Dflash2HeadBuffers::of(int head_type, int64_t n_vocab, int64_t n_embd, int block,
+                                          uint64_t list_bytes) {
+    Dflash2HeadBuffers h;
+    const Dflash2Head mode = Dflash2Drafter::head_mode(list_bytes, head_type == kGgmlQ8_0, n_embd);
+    h.screened = mode == Dflash2Head::Screen;
+    if (h.screened) {
+        h.rows = kernels::q80_screen_bytes((int) n_embd, n_vocab);
+        h.scratch = kernels::q80_screen_topk_scratch_bytes(n_vocab, block);
+    } else {
+        const int64_t n_cols = mode == Dflash2Head::Listed
+                                   ? std::min<int64_t>(n_vocab, (int64_t) (list_bytes / 4)) + Dflash2CtxRows::kRows
+                                   : n_vocab;
+        h.rows = (uint64_t) block * n_cols * 4;
+        h.scratch = kernels::row_logprobs_scratch_floats(block, (int) n_cols) * 4;
+    }
+    return h;
+}
+
+Dflash2Scratch Dflash2Drafter::scratch(const Dflash2Config& c, int64_t n_embd, Dflash2Weights wf) {
+    const wg::Format big = wf == Dflash2Weights::Nvfp4 ? wg::Format::Nvfp4 : wg::Format::Bf16;
+    const wg::Format small = wf == Dflash2Weights::Nvfp4 ? wg::Format::Q8 : wg::Format::Bf16;
+    size_t p = 0, t = 0;
+    lane_workspace(c, n_embd, big, small, p, t);
+    return Dflash2Scratch::of(c, n_embd, wf, p, t);
+}
+
 bool Dflash2Config::from_meta(const Json& meta, const ModelGeometry& g, uint64_t section_bytes, Dflash2Config& c,
                               std::string& err) {
     const Json* d = meta.get("dflash2");
@@ -163,6 +222,7 @@ void* Dflash2Drafter::dev(size_t bytes, bool& ok) {
         return nullptr;
     }
     allocs_.push_back(p);
+    held_ += std::max<size_t>(bytes, 16);
     return p;
 }
 
@@ -173,8 +233,8 @@ Dflash2Head Dflash2Drafter::head_mode(uint64_t list_bytes, bool q80, int64_t n_e
 }
 
 uint64_t Dflash2Drafter::plan_bytes(const Dflash2Config& c, const ModelGeometry& g, int sessions, uint64_t section_bytes,
-                                    uint64_t head_bytes, Dflash2Weights wf, uint64_t list_bytes) {
-    if (wf != Dflash2Weights::Bf16) {   // the rounded projections in place of their BF16
+                                    Dflash2Weights wf, const Dflash2Scratch& s, const Dflash2HeadBuffers& head) {
+    if (wf != Dflash2Weights::Bf16) {   // the rounded projections in place of their BF16, s.f32 in place of its BF16
         const wg::Format big = wg::Format::Nvfp4, small = wg::Format::Q8;
         const int64_t N = g.n_embd, K = N * (int64_t) c.targets.size();
         uint64_t bf = (uint64_t) N * K * 2, rounded = mat_bytes(small, N, K);
@@ -183,29 +243,12 @@ uint64_t Dflash2Drafter::plan_bytes(const Dflash2Config& c, const ModelGeometry&
             bf += (uint64_t) c.layers * sh[i].rows * sh[i].K * 2;
             rounded += (uint64_t) c.layers * mat_bytes(i < kBigMats ? big : small, sh[i].rows, sh[i].K);
         }
+        bf += s.f32 / 2;
         section_bytes = section_bytes - std::min(section_bytes, bf) + rounded;
     }
     const uint64_t cap = (uint64_t) c.window + 64;
     const uint64_t rings = (uint64_t) sessions * c.layers * 2 * cap * c.n_kv * c.head_dim * 2;
-    const uint64_t taps = (uint64_t) kTapRows * c.targets.size() * g.n_embd * (4 + 2);
-    uint64_t rounded = 0;
-    if (wf != Dflash2Weights::Bf16) {   // the rounded formats' own room
-        // each lane's window gemm workspace past BF16's, the SwiGLU's bf16 rows, and the Q8_0 staging of the largest matrix
-        const int64_t N = g.n_embd;
-        size_t p0 = 0, t0 = 0, p1 = 0, t1 = 0;
-        lane_workspace(c, N, wg::Format::Bf16, wg::Format::Bf16, p0, t0);
-        lane_workspace(c, N, wg::Format::Nvfp4, wg::Format::Q8, p1, t1);
-        const uint64_t ws0 = (p0 + t0) * 4, ws1 = (p1 + t1) * 4;
-        uint64_t staging = q8_bytes(N, N * (int64_t) c.targets.size());
-        for (const Shape& sh : layer_shapes(c, N)) staging = std::max(staging, q8_bytes(sh.rows, sh.K));
-        rounded = 2 * (ws1 > ws0 ? ws1 - ws0 : 0) + wg::act_bytes(c.ff) + staging;
-    }
-    uint64_t screen = 0;
-    if (head_mode(list_bytes, true, g.n_embd) == Dflash2Head::Screen) {   // rows of a Q8_0 head (the most a head of these bytes holds)
-        const int64_t rows = (int64_t) (head_bytes / ((uint64_t) g.n_embd / 32 * 34));
-        screen = kernels::q80_screen_bytes((int) g.n_embd, rows) + kernels::q80_screen_topk_scratch_bytes(rows, c.block);
-    }
-    return section_bytes + rings + taps + screen + rounded + (64ull << 20);
+    return section_bytes + rings + s.total() + head.total() + kPlanMargin;
 }
 
 int Dflash2Drafter::tap_slot(int64_t l) const {
@@ -225,6 +268,8 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
     const int NT = (int) c_.targets.size();
     big_ = wf == Dflash2Weights::Nvfp4 ? wg::Format::Nvfp4 : wg::Format::Bf16;
     small_ = wf == Dflash2Weights::Nvfp4 ? wg::Format::Q8 : wg::Format::Bf16;
+    const Dflash2Scratch sz = scratch(c_, N, wf);
+    planned_ = plan_bytes(c_, g, sessions, section.bytes, wf, sz, Dflash2HeadBuffers{});
     // BF16: the section's bytes, as they are, to the device; rounded: each tensor on its own
     std::vector<uint8_t> host((size_t) section.bytes);
     if (!read_range_at(section, 0, host.data(), section.bytes, err)) return false;
@@ -275,9 +320,7 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
         }
         const uint64_t qb = q8_bytes(rows, K);
         if (q8d == nullptr) {   // sized for the largest projection
-            uint64_t most = q8_bytes(N, N * NT);
-            for (const Shape& sh : layer_shapes(c_, N)) most = std::max(most, q8_bytes(sh.rows, sh.K));
-            if (cudaMalloc(&q8d, most) != cudaSuccess) {
+            if (cudaMalloc(&q8d, sz.staging) != cudaSuccess) {
                 q8d = nullptr;
                 (void) cudaGetLastError();
                 ok = false;
@@ -364,40 +407,40 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
         }
     const int B = c_.block, R = kTapRows;
     for (Lane& ln : lane_) {
-        ln.taps = (float*) dev((size_t) R * NT * N * 4, ok);
-        ln.act = dev((size_t) R * NT * N * 2, ok);
-        ln.ctx = (float*) dev((size_t) R * N * 4, ok);
-        ln.kb = (float*) dev((size_t) R * KV * 4, ok);
-        ln.vb = (float*) dev((size_t) R * KV * 4, ok);
-        ln.pos3 = (int32_t*) dev((size_t) R * 3 * 4, ok);
+        ln.taps = (float*) dev(sz.taps, ok);
+        ln.act = dev(sz.act, ok);
+        ln.ctx = (float*) dev(sz.ctx, ok);
+        ln.kb = (float*) dev(sz.kv, ok);
+        ln.vb = (float*) dev(sz.kv, ok);
+        ln.pos3 = (int32_t*) dev(sz.pos3, ok);
         if (ok && cudaHostAlloc((void**) &ln.h_pos, (size_t) kStages * R * 3 * 4, cudaHostAllocDefault) != cudaSuccess) ok = false;
     }
     act_ = lane_[0].act;
-    if (big_ == wg::Format::Nvfp4) act_h_ = dev(wg::act_bytes(c_.ff), ok);
+    if (big_ == wg::Format::Nvfp4) act_h_ = dev(sz.act_h, ok);
     kb_ = lane_[0].kb;
     vb_ = lane_[0].vb;
-    xn_ = (float*) dev((size_t) B * N * 4, ok);
-    pos3_ = (int32_t*) dev((size_t) B * 3 * 4, ok);
+    xn_ = (float*) dev(sz.row, ok);
+    pos3_ = (int32_t*) dev(sz.pos3_block, ok);
     if (ok && cudaStreamCreateWithFlags(&own_, cudaStreamNonBlocking) != cudaSuccess) ok = false;
-    x_ = (float*) dev((size_t) B * N * 4, ok);
-    bh_ = (float*) dev((size_t) B * N * 4, ok);
-    dyn_ = (float*) dev((size_t) B * 4 * groups * 4, ok);
-    q_ = (float*) dev((size_t) B * AQ * 4, ok);
-    qo_ = (float*) dev((size_t) B * AQ * 4, ok);
-    ao_ = (float*) dev((size_t) B * AQ * 4, ok);
-    tmp_ = (float*) dev((size_t) B * N * 4, ok);
-    g_ = (float*) dev((size_t) B * c_.ff * 4, ok);
-    u_ = (float*) dev((size_t) B * c_.ff * 4, ok);
-    h_ = (float*) dev((size_t) B * c_.ff * 4, ok);
+    x_ = (float*) dev(sz.row, ok);
+    bh_ = (float*) dev(sz.row, ok);
+    dyn_ = (float*) dev(sz.dyn, ok);
+    q_ = (float*) dev(sz.attn, ok);
+    qo_ = (float*) dev(sz.attn, ok);
+    ao_ = (float*) dev(sz.attn, ok);
+    tmp_ = (float*) dev(sz.row, ok);
+    g_ = (float*) dev(sz.ff, ok);
+    u_ = (float*) dev(sz.ff, ok);
+    h_ = (float*) dev(sz.ff, ok);
     att_cells_ = cap_ + 64;
-    att_scr_ = (float*) dev(kernels::gqa_decode_scratch_floats(att_cells_ + B, B, c_.n_head, c_.head_dim) * 4, ok);
-    selh_ = (float*) dev((size_t) B * c_.rank * 4, ok);
-    hq_ = dev((size_t) B * N * 2 + 4096, ok);
-    lp_ = (float*) dev((size_t) B * kernels::kLogprobStride * 4, ok);
-    tok_ = (int32_t*) dev(64 * 4, ok);
-    picks_ = (int32_t*) dev(64 * 4, ok);
-    ids_ = (int32_t*) dev(64 * 4, ok);
-    conf_ = (float*) dev(64 * 4, ok);
+    att_scr_ = (float*) dev(sz.att, ok);
+    selh_ = (float*) dev(sz.selh, ok);
+    hq_ = dev(sz.hq, ok);
+    lp_ = (float*) dev(sz.lp, ok);
+    tok_ = (int32_t*) dev(sz.ids, ok);
+    picks_ = (int32_t*) dev(sz.ids, ok);
+    ids_ = (int32_t*) dev(sz.ids, ok);
+    conf_ = (float*) dev(sz.ids, ok);
     if (!ok || cudaHostAlloc((void**) &h_meta_, 64 * 4, cudaHostAllocDefault) != cudaSuccess ||
         cudaHostAlloc((void**) &h_ids_, 64 * 4, cudaHostAllocDefault) != cudaSuccess ||
         cudaHostAlloc((void**) &h_conf_, 64 * 4, cudaHostAllocDefault) != cudaSuccess) {
@@ -405,14 +448,12 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
         return false;
     }
     cudaMemset(picks_, 0, 64 * 4);
-    size_t need_p = 0, need_t = 0;
-    lane_workspace(c_, N, big_, small_, need_p, need_t);
     for (Lane& ln : lane_) {
-        ln.ws.partial = (float*) dev(need_p * 4, ok);
-        ln.ws.tickets = (int32_t*) dev(need_t * 4, ok);
-        ln.ws.partial_floats = need_p;
-        ln.ws.tickets_n = need_t;
-        if (ok) cudaMemset(ln.ws.tickets, 0, need_t * 4);
+        ln.ws.partial = (float*) dev(sz.ws_partial * 4, ok);
+        ln.ws.tickets = (int32_t*) dev(sz.ws_tickets * 4, ok);
+        ln.ws.partial_floats = sz.ws_partial;
+        ln.ws.tickets_n = sz.ws_tickets;
+        if (ok) cudaMemset(ln.ws.tickets, 0, sz.ws_tickets * 4);
     }
     if (!ok) { err = "dflash2: out of device memory for its workspace"; return false; }
     // the block's input rows: the anchor (set per draft), then the mask token
@@ -462,17 +503,21 @@ bool Dflash2Drafter::bind(const NativeHead* head, int64_t n_vocab, std::string& 
                           (long long) n_base_, (long long) Dflash2CtxRows::kRows);
     }
     const int B = c_.block;
-    if (mode == Dflash2Head::Screen) {   // no list: every row screened through a 2-bit copy
-        screen_ = dev(kernels::q80_screen_bytes((int) n_embd_, n_vocab), ok);
-        screen_scr_ = dev(kernels::q80_screen_topk_scratch_bytes(n_vocab, B), ok);
+    const Dflash2HeadBuffers hb = Dflash2HeadBuffers::of(head->type(), n_vocab, n_embd_, B,
+                                                         vocab_.empty() ? 0 : vocab_.size());
+    if (hb.screened) {   // screened through a 2-bit copy
+        screen_ = dev(hb.rows, ok);
+        screen_scr_ = dev(hb.scratch, ok);
         if (!ok) { err = "dflash2: out of device memory for the head's 2-bit copy"; return false; }
         kernels::q80_screen_pack(head->weights(), (int) n_embd_, n_vocab, screen_, nullptr);
         if (cudaDeviceSynchronize() != cudaSuccess) { err = "dflash2: the head's 2-bit copy failed"; return false; }
+        log_held(hb);
         return true;
     }
     logits_ = (float*) dev((size_t) B * n_cols_ * 4, ok);
     lp_scr_ = (float*) dev(kernels::row_logprobs_scratch_floats(B, (int) n_cols_) * 4, ok);
     if (!ok || cudaGetLastError() != cudaSuccess) { err = "dflash2: out of device memory for the head's rows"; return false; }
+    log_held(hb);
     return true;
 }
 
@@ -516,6 +561,11 @@ bool Dflash2Drafter::ctx_send(int32_t anchor, cudaStream_t s, std::string& err) 
     const std::lock_guard<std::mutex> lock(ctx_mu_);
     ctx_.sent(u);
     return true;
+}
+
+void Dflash2Drafter::log_held(const Dflash2HeadBuffers& head) const {
+    basalt::log::info("basalt generate", "dflash2: %.1f MiB on the device, %.1f MiB planned", (double) held_ / 1048576.0,
+                      (double) (planned_ + head.total()) / 1048576.0);
 }
 
 void Dflash2Drafter::gemm(const uint16_t* const* w, const int64_t* rows, float* const* y, int n, int64_t K, const void* act,
