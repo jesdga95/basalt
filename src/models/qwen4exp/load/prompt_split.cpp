@@ -268,7 +268,8 @@ int prompt_split(Context& context) {
                 basalt::core::NativeDense::set_layer_range(-1, -1);
                 st.arena_bytes = (st.pool + 255) / 256 * 256;
                 st.i8_bytes = context.dense_i8->bytes(st.lo, st.hi, false);
-                st.image_bytes = st.arena_bytes + st.i8_bytes + basalt::core::NativeDense::slab_bytes(native);
+                st.image_bytes = st.arena_bytes + st.i8_bytes + basalt::core::NativeDense::slab_bytes(native) +
+                                 (basalt::core::hc_fp8_loaded() ? basalt::core::hc_fp8_bytes(st.lo, st.hi) + 256 : 0);
                 images += st.image_bytes;
             }
             if (!ok) {
@@ -317,8 +318,14 @@ int prompt_split(Context& context) {
         if (ok) {
             const uint64_t at = st.arena_bytes + st.i8_bytes;
             basalt::core::NativeDense::set_layer_range((int) st.lo, (int) st.hi);
-            ok = st.dense.load(o.native_shards, st.wt, err, true, 0, -1, w_at + at, st.image_bytes - at, &images[j]);
+            // its layers' FP8 hyper-connection matrices last, at the first 256-byte boundary after the native slab
+            const uint64_t fp8 = basalt::core::hc_fp8_loaded() ? basalt::core::hc_fp8_bytes(st.lo, st.hi) + 256 : 0;
+            ok = st.dense.load(o.native_shards, st.wt, err, true, 0, -1, w_at + at, st.image_bytes - at - fp8, &images[j]);
             basalt::core::NativeDense::set_layer_range(-1, -1);
+            if (ok && fp8 > 0) {
+                uint8_t* const fp8_at = (uint8_t*) (((uintptr_t) (w_at + st.image_bytes - fp8) + 255) & ~(uintptr_t) 255);
+                ok = basalt::core::hc_fp8_place(st.wt, st.lo, st.hi, fp8_at, images[j], err);
+            }
         }
         if (ok) {
             images[j].to_host(w_at, st.image_bytes, st.image);

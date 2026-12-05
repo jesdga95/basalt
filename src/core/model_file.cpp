@@ -565,5 +565,6 @@ const HcFp8Copy* hc_fp8_find(const std::string& name, int rows, int cols) {
 }
 
 bool hc_fp8_loaded() { return !hc_fp8_table().empty(); }
+const std::map<std::string, HcFp8Copy>& hc_fp8_all() { return hc_fp8_table(); }
 
 }  // namespace basalt::core

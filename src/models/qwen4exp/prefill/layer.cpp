@@ -1,3 +1,4 @@
+#include "basalt/kernels/fp8_gemm.hpp"
 #include "run.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
@@ -58,16 +59,35 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
                               *wu = need(v, su.c_str(), err), *wi = need(v, si.c_str(), err);
         if (!wn || !wd || !wu || !wi) return false;
         if (!hc_read_ok(wn, wi, si, err)) return false;
-        if (wd->i8 == nullptr || wu->i8 == nullptr) {
-            err = "prefill: " + (wd->i8 == nullptr ? sd : su) + " has no int8 copy (the pack's dense_i8 section)";
+        // the 2048-wide shape's matrices are the pack's FP8 rows (their only form), the others' the int8 copies
+        const bool f8 = wd->fp8_scales != nullptr;
+        if (f8 != (wu->fp8_scales != nullptr) || (!f8 && (wd->i8 == nullptr || wu->i8 == nullptr))) {
+            err = "prefill: " + v.name(sd.c_str()) + " and " + v.name(su.c_str()) +
+                  " have neither both FP8 rows (hc_fp8) nor both int8 copies (dense_i8)";
             return false;
         }
-        // the hc read (hc_read): the row scales, this half's injection logits, and the normed rows' int8 image for the
-        // int8 hc down product
-        if (!normed) hc_read(m.Rb, nullptr, m.inj, (const float*) wn->data, (const uint16_t*) wi->data, EPS, m.grs,
-                             nullptr, (int8_t*) m.gemm.i8_plane(), i8::plane_scales(m.gemm.i8_plane(), T, D), T, m.cs);
+        // the hc read (hc_read): the row scales, this half's injection logits, and the normed rows' int8 (FP8) image for
+        // the hc down product
+        if (!normed) {
+            if (f8)
+                hc_read_f8(m.Rb, nullptr, m.inj, (const float*) wn->data, (const uint16_t*) wi->data, EPS, m.grs,
+                           (uint8_t*) m.gemm.i8_plane(), i8::plane_scales(m.gemm.i8_plane(), T, D), T, m.cs);
+            else
+                hc_read(m.Rb, nullptr, m.inj, (const float*) wn->data, (const uint16_t*) wi->data, EPS, m.grs, nullptr,
+                        (int8_t*) m.gemm.i8_plane(), i8::plane_scales(m.gemm.i8_plane(), T, D), T, m.cs);
+        }
         normed = false;
-        {
+        if (f8) {
+            basalt::kernels::Fp8A8Gemm fg;
+            fg.x = (const uint8_t*) m.gemm.i8_plane();
+            fg.x_scales = i8::plane_scales(m.gemm.i8_plane(), T, D);
+            fg.w = (const uint8_t*) wd->data;
+            fg.w_scales = (const uint16_t*) wd->fp8_scales;
+            fg.rows = (int) LR;
+            fg.k = (int) D;
+            fg.tokens = (int) T;
+            basalt::kernels::fp8_a8_gemm_f32(fg, m.lo, m.cs);
+        } else {
             const Gemm::I8Out o{wd->i8, wd->i8_scales, LR, m.lo, 0};
             m.gemm.i8_multi(nullptr, 2, T, D, &o, 1);
         }
@@ -80,9 +100,14 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
         float* mixed32 = tap < 0 ? nullptr : m.mixed;
         m.mixed32_ok = mixed32 != nullptr;
         uint16_t* const mixed_bf = half == 0 && core::is_qsa_layer(g, l) && qsa_reads_fp16_only(v) ? nullptr : m.mixed_bf;
-        gr_up_mix_q(m.lo, (int8_t*) m.gemm.i8_plane(), i8::plane_scales(m.gemm.i8_plane(), T, LR), (const int8_t*) wu->i8,
-                    (const float*) wu->i8_scales, m.Rb, m.grs, (const float*) wn->data, mixed32, mixed_bf, m.mixed_h, T,
-                    m.cs);
+        if (f8)
+            gr_up_mix_f8(m.lo, (uint8_t*) m.gemm.i8_plane(), i8::plane_scales(m.gemm.i8_plane(), T, LR),
+                         (const uint8_t*) wu->data, (const uint16_t*) wu->fp8_scales, m.Rb, m.grs, (const float*) wn->data,
+                         mixed32, mixed_bf, m.mixed_h, T, m.cs);
+        else
+            gr_up_mix_q(m.lo, (int8_t*) m.gemm.i8_plane(), i8::plane_scales(m.gemm.i8_plane(), T, LR),
+                        (const int8_t*) wu->i8, (const float*) wu->i8_scales, m.Rb, m.grs, (const float*) wn->data,
+                        mixed32, mixed_bf, m.mixed_h, T, m.cs);
         if (tap >= 0) {   // the chunk's last rows
             const int64_t nt = owner.dflash2_tap_rows(T);
             cudaMemcpy2DAsync(owner.df_taps_ + (size_t) tap * N, (size_t) owner.df_ld_ * sizeof(float),
@@ -110,13 +135,18 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
             const core::WeightRef *wnn = need(vn, nn.c_str(), err), *wdn = need(vn, nd.c_str(), err),
                                   *win = need(vn, ni.c_str(), err);
             if (!wnn || !wdn || !win || !hc_read_ok(wnn, win, ni, err)) return false;
-            if (wdn->i8 == nullptr) {
-                err = "prefill: " + vn.name(nd.c_str()) + " has no int8 copy (the pack's dense_i8 section)";
+            if (wdn->fp8_scales == nullptr && wdn->i8 == nullptr) {
+                err = "prefill: " + vn.name(nd.c_str()) + " has neither FP8 rows (hc_fp8) nor an int8 copy (dense_i8)";
                 return false;
             }
-            hc_read(m.Rb, m.bo, m.inj, (const float*) wnn->data, (const uint16_t*) win->data, EPS, m.grs,
-                    nullptr, (int8_t*) m.gemm.i8_plane(), i8::plane_scales(m.gemm.i8_plane(), T, D), T, m.cs,
-                    m.comb.Dm != nullptr ? &m.comb : nullptr);
+            if (wdn->fp8_scales != nullptr)
+                hc_read_f8(m.Rb, m.bo, m.inj, (const float*) wnn->data, (const uint16_t*) win->data, EPS, m.grs,
+                           (uint8_t*) m.gemm.i8_plane(), i8::plane_scales(m.gemm.i8_plane(), T, D), T, m.cs,
+                           m.comb.Dm != nullptr ? &m.comb : nullptr);
+            else
+                hc_read(m.Rb, m.bo, m.inj, (const float*) wnn->data, (const uint16_t*) win->data, EPS, m.grs, nullptr,
+                        (int8_t*) m.gemm.i8_plane(), i8::plane_scales(m.gemm.i8_plane(), T, D), T, m.cs,
+                        m.comb.Dm != nullptr ? &m.comb : nullptr);
             normed = true;
         } else {
             if (m.comb.Dm != nullptr)

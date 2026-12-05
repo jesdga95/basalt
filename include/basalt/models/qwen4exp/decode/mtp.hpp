@@ -239,6 +239,9 @@ private:
     int chain_j_ = 0;   ///< record_forward: the chain step being recorded (the diagnostic logits' slot)
     const float* f32(const char* name) const;
     const uint16_t* bf16(const char* name) const;
+    /// A hyper-connection matrix as its reads take it: the FP8 rows' codes (the 2048-wide shape's hc_fp8 copies, keyed
+    /// for hc_nf), else the bf16 tensor (whose 8-bit copy the reads look up)
+    const uint16_t* hc(const char* name) const;
     const void* q8(const char* name) const;
 
     const ModelGeometry* g_ = nullptr;
@@ -289,7 +292,7 @@ private:
         std::string name, kind;
         int64_t rows = 0, cols = 0;
         uint64_t off = 0, bytes = 0;
-        const void* dev = nullptr;   ///< set: the tensor lives here instead of in dense_ (an 8-bit copy)
+        const void* dev = nullptr;   ///< set: the tensor lives here instead of in dense_ (an 8-bit or FP8 copy)
     };
     std::vector<Tensor> tensors_;
     static bool parse_index(const FileRange& index, std::vector<Tensor>& out, std::string& err);

@@ -173,5 +173,7 @@ bool hc_fp8_read(const ModelFile& mf, std::string& err);
 const HcFp8Copy* hc_fp8_find(const std::string& name, int rows, int cols);
 /// Whether the table holds any copy.
 bool hc_fp8_loaded();
+/// Every copy, by name.
+const std::map<std::string, HcFp8Copy>& hc_fp8_all();
 
 }  // namespace basalt::core

@@ -101,6 +101,14 @@ int sessions(Context& context) {
                          (unsigned long long) (total_b >> 20));
             return 1;
         }
+        if (basalt::core::hc_fp8_loaded()) {   // its layers' FP8 hyper-connection matrices (and the head's)
+            const int64_t lb = stage_trim ? split_at[i] : 0;
+            const int64_t le = stage_trim && i + 1 < split_at.size() ? split_at[i + 1] : g.n_layers;
+            if (!basalt::core::hc_fp8_place(st.wt, lb, le, nullptr, *context.reads, err)) {
+                basalt::log::error("basalt generate", "layer split, CUDA%d: %s", st.dev, err.c_str());
+                return 1;
+            }
+        }
         if (!st.dense.load(o.native_shards, st.wt, err, true, 0, -1, nullptr, 0, context.reads)) {
             basalt::log::error("basalt generate", "layer split, CUDA%d native dense projections: %s", st.dev,
                          err.c_str());

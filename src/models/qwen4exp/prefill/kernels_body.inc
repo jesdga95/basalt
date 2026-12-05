@@ -277,8 +277,16 @@ __device__ __forceinline__ void uq_mma(int (&d)[4], const uint32_t (&a)[4], uint
                  : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
+__device__ __forceinline__ void uq_mma(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+                 "{%0,%1,%2,%3};\n"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+// F8: E4M3 codes on both sides (gr_silu_q_kernel<true>'s rows, the pack's hc_fp8 rows with their BF16 row scales ws)
+template <bool F8>
 __global__ void __launch_bounds__(256, 2) gr_up_mix_q_kernel(const int8_t* __restrict__ lq, const float* __restrict__ ls,
-                                                            const int8_t* __restrict__ wq, const float* __restrict__ ws,
+                                                            const int8_t* __restrict__ wq, const void* __restrict__ ws_,
                                                             const uint16_t* __restrict__ R, const float* __restrict__ rs,
                                                             const float* __restrict__ w, float* __restrict__ mixed,
                                                             uint16_t* __restrict__ mixed16,
@@ -314,7 +322,8 @@ __global__ void __launch_bounds__(256, 2) gr_up_mix_q_kernel(const int8_t* __res
         const int64_t t = t0 + (id >> 2);
         if (t < T) asm volatile("prefetch.global.L2 [%0];\n" ::"l"(R + t * D + (id & 3) * N + d0));
     }
-    int acc[2][HC][2][4];
+    using Acc = std::conditional_t<F8, float, int>;
+    Acc acc[2][HC][2][4];
 #pragma unroll
     for (int mt = 0; mt < 2; ++mt)
 #pragma unroll
@@ -367,7 +376,13 @@ __global__ void __launch_bounds__(256, 2) gr_up_mix_q_kernel(const int8_t* __res
                 for (int c = 0; c < HC; ++c) {
                     const float2 r = rv2(R + t * D + c * N + d);
                     const float2 wv = *reinterpret_cast<const float2*>(w + c * N + d);
-                    const float2 sw = *reinterpret_cast<const float2*>(ws + c * N + d);
+                    float2 sw;
+                    if constexpr (F8) {
+                        const uint32_t b2 = *reinterpret_cast<const uint32_t*>((const uint16_t*) ws_ + c * N + d);
+                        sw = make_float2(__uint_as_float(b2 << 16), __uint_as_float(b2 & 0xffff0000u));
+                    } else {
+                        sw = *reinterpret_cast<const float2*>((const float*) ws_ + c * N + d);
+                    }
                     const float g0 = (float) acc[mt][c][db][rh * 2] * sa * sw.x;
                     const float g1 = (float) acc[mt][c][db][rh * 2 + 1] * sa * sw.y;
                     const float x0 = r.x * rsc[c] * wv.x, x1 = r.y * rsc[c] * wv.y;
@@ -384,6 +399,9 @@ __global__ void __launch_bounds__(256, 2) gr_up_mix_q_kernel(const int8_t* __res
         }
 }
 // gr_silu then i8::quantize of its BF16 rows (i8_rows.cuh: the same codes and scale): a warp per token
+// F8: E4M3 codes of the FP32 values with the scale amax / 448 (fp8_a8_quantize's), in place of the int8 image of the
+// BF16 rows
+template <bool F8>
 __global__ void gr_silu_q_kernel(const float* __restrict__ lo, int8_t* __restrict__ lq, float* __restrict__ ls, int64_t T) {
     constexpr int PER = LR / 32;
     const int64_t t = (int64_t) blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
@@ -394,27 +412,36 @@ __global__ void gr_silu_q_kernel(const float* __restrict__ lo, int8_t* __restric
 #pragma unroll
     for (int i = 0; i < PER; ++i) {
         const float x = lo[t * LR + i * 32 + lane] / (float) HC;
-        v[i] = __uint_as_float((uint32_t) bf(x / (1.0f + __expf(-x))) << 16);
+        const float y = x / (1.0f + __expf(-x));
+        v[i] = F8 ? y : __uint_as_float((uint32_t) bf(y) << 16);
         amax = fmaxf(amax, fabsf(v[i]));
     }
     amax = basalt::prefill::i8::warp_amax(amax);
-    const float inv = basalt::prefill::i8::row_inv(amax);
+    if constexpr (F8) {
+        const float scale = amax > 0.0f ? amax / 448.0f : 0.0f, inv = scale > 0.0f ? 1.0f / scale : 0.0f;
 #pragma unroll
-    for (int i = 0; i < PER; ++i) lq[t * LR + i * 32 + lane] = basalt::prefill::i8::code(v[i], inv);
-    if (lane == 0) ls[t] = basalt::prefill::i8::row_scale(amax);
+        for (int i = 0; i < PER; ++i)
+            lq[t * LR + i * 32 + lane] = (int8_t) __nv_cvt_float_to_fp8(v[i] * inv, __NV_SATFINITE, __NV_E4M3);
+        if (lane == 0) ls[t] = scale;
+    } else {
+        const float inv = basalt::prefill::i8::row_inv(amax);
+#pragma unroll
+        for (int i = 0; i < PER; ++i) lq[t * LR + i * 32 + lane] = basalt::prefill::i8::code(v[i], inv);
+        if (lane == 0) ls[t] = basalt::prefill::i8::row_scale(amax);
+    }
 }
 // The hc read of one half for a token, all HC streams at once (a 256-thread group per stream, 8 adjacent values per
 // access): with WRITE, first the previous half's write R[t, c, :] = bf16(R + bo[t, :] 2 sigmoid(inj[t, c] / hc)),
 // stored back; then the row scales rs = 1 / rms of the BF16 rows, the normed rows z = x rs w (FP32), this half's
 // injection logits inj[t, j] = sum_k wi[j, k] z[k] (wi the BF16 hc inject rows [HC][D]: the inject product, here
 // instead of a GEMM over a BF16 copy of z), the BF16 image xn16 (null: none) and the int8 image for the hc down
-// product (codes xq [T][D], one scale xs[t] over the D values; null: none).  The block reads inj (WRITE) before it
-// writes it.  The structure is ninfer's combine_norm_encode (src/ops/gated_residual/mix/fp8/rtx5090/fused_prefill.cuh).
+// product (codes xq [T][D], one scale xs[t] over the D values; null: none; F8: E4M3 codes, the scale amax / 448).  The
+// block reads inj (WRITE) before it writes it.  The structure is ninfer's combine_norm_encode (src/ops/gated_residual/mix/fp8/rtx5090/fused_prefill.cuh).
 constexpr int HR_V = N / 8, HR_P = (HR_V + 255) / 256;
 static_assert(N % 8 == 0 && HC * 8 == 32, "hc_read groups");
 // COMB: bo is not stored but summed here, once per token into shared memory, from the routed experts' BF16 rows and
 // the shared expert's gated output, element for element as moe_combine16_kernel sums them (the same bits).
-template <bool WRITE, bool COMB = false>
+template <bool WRITE, bool COMB, bool F8>
 __global__ void __launch_bounds__(256 * HC) hc_read_kernel(uint16_t* __restrict__ R, const uint16_t* __restrict__ bo,
                                                            float* inj, const float* __restrict__ w,
                                                            const uint16_t* __restrict__ wi, float eps,
@@ -544,6 +571,26 @@ __global__ void __launch_bounds__(256 * HC) hc_read_kernel(uint16_t* __restrict_
     }
     if (xq == nullptr) return;
     amax = basalt::prefill::i8::warp_amax(sh_m[lane]);
+    if constexpr (F8) {
+        const float scale = amax > 0.0f ? amax / 448.0f : 0.0f, inv = scale > 0.0f ? 1.0f / scale : 0.0f;
+#pragma unroll
+        for (int p = 0; p < HR_P; ++p) {
+            const int i = gt + p * 256;
+            if (i >= HR_V) continue;
+            uint32_t o[2];
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const __nv_fp8x2_storage_t lo2 = __nv_cvt_float2_to_fp8x2(
+                    make_float2(v[p][h * 4] * inv, v[p][h * 4 + 1] * inv), __NV_SATFINITE, __NV_E4M3);
+                const __nv_fp8x2_storage_t hi2 = __nv_cvt_float2_to_fp8x2(
+                    make_float2(v[p][h * 4 + 2] * inv, v[p][h * 4 + 3] * inv), __NV_SATFINITE, __NV_E4M3);
+                o[h] = (uint32_t) lo2 | ((uint32_t) hi2 << 16);
+            }
+            *reinterpret_cast<uint2*>(xq + t * D + (int64_t) c * N + i * 8) = make_uint2(o[0], o[1]);
+        }
+        if (threadIdx.x == 0) xs[t] = scale;
+        return;
+    }
     const float inv = basalt::prefill::i8::row_inv(amax);
 #pragma unroll
     for (int p = 0; p < HR_P; ++p) {
@@ -1003,27 +1050,47 @@ bool gr_up_mix(const uint16_t* lo16, const uint16_t* w_up, const uint16_t* R, co
                float* mixed, uint16_t* mixed16, int64_t T, void* stream, uint16_t* mixed_h, uint16_t* mixed16_lo) {
     return gr_up_mix_t(lo16, w_up, R, rs, w_norm, mixed, mixed16, T, stream, mixed_h, mixed16_lo);
 }
-void gr_up_mix_q(const float* lo, int8_t* lq, float* ls, const int8_t* wq, const float* ws, const uint16_t* R, const float* rs,
-                 const float* w_norm, float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream) {
+template <bool F8>
+void gr_up_mix_q_t(const float* lo, int8_t* lq, float* ls, const int8_t* wq, const void* ws, const uint16_t* R,
+                   const float* rs, const float* w_norm, float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T,
+                   void* stream) {
     if (T <= 0) return;
-    gr_silu_q_kernel<<<(unsigned) ((T + 7) / 8), 256, 0, (cudaStream_t) stream>>>(lo, lq, ls, T);
+    gr_silu_q_kernel<F8><<<(unsigned) ((T + 7) / 8), 256, 0, (cudaStream_t) stream>>>(lo, lq, ls, T);
     check("gr_silu_q");
     const dim3 grid(N / UM_BD, (unsigned) ((T + UM_BM - 1) / UM_BM));
-    gr_up_mix_q_kernel<<<grid, 256, UM_SMEM, (cudaStream_t) stream>>>(lq, ls, wq, ws, R, rs, w_norm, mixed, mixed16,
-                                                                      mixed_h, T);
+    gr_up_mix_q_kernel<F8><<<grid, 256, UM_SMEM, (cudaStream_t) stream>>>(lq, ls, wq, ws, R, rs, w_norm, mixed, mixed16,
+                                                                          mixed_h, T);
     check("gr_up_mix_q");
 }
-void hc_read(uint16_t* R, const uint16_t* bo, float* inj, const float* w_norm, const uint16_t* w_inj, float eps, float* rs,
-             uint16_t* xn16, int8_t* xq, float* xs, int64_t T, void* stream, const HcCombine* cb) {
+void gr_up_mix_q(const float* lo, int8_t* lq, float* ls, const int8_t* wq, const float* ws, const uint16_t* R, const float* rs,
+                 const float* w_norm, float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream) {
+    gr_up_mix_q_t<false>(lo, lq, ls, wq, ws, R, rs, w_norm, mixed, mixed16, mixed_h, T, stream);
+}
+void gr_up_mix_f8(const float* lo, uint8_t* lq, float* ls, const uint8_t* wq, const uint16_t* ws, const uint16_t* R,
+                  const float* rs, const float* w_norm, float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T,
+                  void* stream) {
+    gr_up_mix_q_t<true>(lo, (int8_t*) lq, ls, (const int8_t*) wq, ws, R, rs, w_norm, mixed, mixed16, mixed_h, T, stream);
+}
+template <bool F8>
+void hc_read_t(uint16_t* R, const uint16_t* bo, float* inj, const float* w_norm, const uint16_t* w_inj, float eps, float* rs,
+               uint16_t* xn16, int8_t* xq, float* xs, int64_t T, void* stream, const HcCombine* cb) {
     if (T <= 0) return;
     const cudaStream_t s = (cudaStream_t) stream;
     if (cb != nullptr)
-        hc_read_kernel<true, true><<<(unsigned) T, 256 * HC, 0, s>>>(R, nullptr, inj, w_norm, w_inj, eps, rs, xn16, xq, xs, *cb);
+        hc_read_kernel<true, true, F8><<<(unsigned) T, 256 * HC, 0, s>>>(R, nullptr, inj, w_norm, w_inj, eps, rs, xn16, xq, xs, *cb);
     else if (bo != nullptr)
-        hc_read_kernel<true><<<(unsigned) T, 256 * HC, 0, s>>>(R, bo, inj, w_norm, w_inj, eps, rs, xn16, xq, xs, HcCombine{});
+        hc_read_kernel<true, false, F8><<<(unsigned) T, 256 * HC, 0, s>>>(R, bo, inj, w_norm, w_inj, eps, rs, xn16, xq, xs, HcCombine{});
     else
-        hc_read_kernel<false><<<(unsigned) T, 256 * HC, 0, s>>>(R, bo, inj, w_norm, w_inj, eps, rs, xn16, xq, xs, HcCombine{});
+        hc_read_kernel<false, false, F8><<<(unsigned) T, 256 * HC, 0, s>>>(R, bo, inj, w_norm, w_inj, eps, rs, xn16, xq, xs, HcCombine{});
     check("hc_read");
+}
+void hc_read(uint16_t* R, const uint16_t* bo, float* inj, const float* w_norm, const uint16_t* w_inj, float eps, float* rs,
+             uint16_t* xn16, int8_t* xq, float* xs, int64_t T, void* stream, const HcCombine* cb) {
+    hc_read_t<false>(R, bo, inj, w_norm, w_inj, eps, rs, xn16, xq, xs, T, stream, cb);
+}
+void hc_read_f8(uint16_t* R, const uint16_t* bo, float* inj, const float* w_norm, const uint16_t* w_inj, float eps,
+                float* rs, uint8_t* xq, float* xs, int64_t T, void* stream, const HcCombine* cb) {
+    hc_read_t<true>(R, bo, inj, w_norm, w_inj, eps, rs, nullptr, (int8_t*) xq, xs, T, stream, cb);
 }
 void gr_silu(const float* lo, uint16_t* lo16, int64_t T, void* stream, uint16_t* lo16_lo) {
     gr_silu_kernel<<<blocks_for(T * LR), 256, 0, (cudaStream_t) stream>>>(lo, lo16, lo16_lo, T * LR);

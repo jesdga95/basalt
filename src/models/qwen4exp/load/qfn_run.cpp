@@ -56,7 +56,11 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                 o.expert_profile_save.clear();
             }
         }
-        if (srcs.dense.empty() || srcs.dense_index.empty() || srcs.hc8.empty() ||
+        // the hyper-connection matrices' copies: the 2048-wide shape's FP8 rows (hc_fp8, their only form), else the
+        // 8-bit copies (hc8)
+        if (!basalt::core::hc_fp8_read(model_file, merr)) return fatal_start_error(o.model + ": " + merr);
+        const bool hc_fp8 = basalt::core::hc_fp8_loaded();
+        if (srcs.dense.empty() || srcs.dense_index.empty() || (!hc_fp8 && srcs.hc8.empty()) ||
             (!dense_pack && (srcs.experts.empty() || srcs.experts_layout.empty()))) {
             return fatal_start_error(o.model + (dense_pack ? " lacks the dense, dense.index or hc8 section"
                                                            : " lacks the dense, dense.index, experts, experts.layout or hc8 section"));
@@ -98,13 +102,13 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                 }
             }
         }
-        // the 8-bit hyper-connection copies
-        std::map<std::string, basalt::core::Hc8Copy> table;
-        if (!basalt::core::hc8_read(srcs.hc8, table, merr)) {
-            return fatal_start_error(o.model + ": " + merr);
+        if (!hc_fp8) {   // the 8-bit hyper-connection copies
+            std::map<std::string, basalt::core::Hc8Copy> table;
+            if (!basalt::core::hc8_read(srcs.hc8, table, merr)) {
+                return fatal_start_error(o.model + ": " + merr);
+            }
+            basalt::core::hc8_set_table(std::move(table));
         }
-        basalt::core::hc8_set_table(std::move(table));
-        if (!basalt::core::hc_fp8_read(model_file, merr)) return fatal_start_error(o.model + ": " + merr);
         // the projections the pack holds as int8 copies (meta.dense_i8) are served from those, never from their
         // GGUF blocks
         std::set<std::string> i8_names;

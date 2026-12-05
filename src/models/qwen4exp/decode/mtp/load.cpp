@@ -46,7 +46,8 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
         const uint64_t dense_in = files.dense.size();
         uint64_t dense_size = dense_in;
         std::vector<uint64_t> from;   // each tensor's offset in the file's dense section, before it is re-placed
-        if (basalt::kernels::hc8_only()) {   // the hyper-connection matrices as 8-bit copies only: out of the blob
+        const bool hc8_out = basalt::kernels::hc8_only() && !hc_fp8_loaded();
+        if (hc8_out) {   // the hyper-connection matrices as 8-bit copies only: out of the blob
             uint64_t kept = 0, staged = 0;
             for (Tensor& t : tensors_) {
                 if (t.off + t.bytes > dense_in) { err = "mtp: the dense index names bytes past the dense section: " + t.name; return false; }
@@ -75,7 +76,7 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
                   (info == cudaSuccess ? std::to_string(free_bytes >> 20) + " MiB" : "unknown");
             return false;
         }
-        if (basalt::kernels::hc8_only()) {
+        if (hc8_out) {
             (void) cudaMemset(dense_, 0, (size_t) dense_size);   // the gaps between the matrices read as zero
             for (size_t i = 0; i < tensors_.size(); ++i) {
                 if (is_hc8_matrix(tensors_[i])) continue;
@@ -316,7 +317,21 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
         return false;
     }
     {
-        if (basalt::kernels::hc8_enabled()) {   // the draft layer's reads on 8-bit copies too
+        if (hc_fp8_loaded()) {   // the 2048-wide shape: the down and up matrices are the pack's FP8 rows (their only form)
+            const int LR = (int) g.hc_lr, D = (int) (g.hc * g.n_embd);
+            for (const char* p : {"attn_hyper_connection.", "mlp_hyper_connection.", "hyper_connection_mixer."})
+                for (const auto& [m, rows, cols] : {std::make_tuple("input_mix_weight_down.weight", LR, D),
+                                                    std::make_tuple("input_mix_weight_up.weight", D, LR)}) {
+                    Tensor t;
+                    t.name = std::string(p) + m;
+                    t.kind = "fp8";
+                    t.rows = rows;
+                    t.cols = cols;
+                    t.dev = hc_fp8_draft("mtp." + t.name, rows, cols, plan);
+                    if (t.dev == nullptr) { err = "mtp: no FP8 copy of " + t.name + " (the pack's hc_fp8 section)"; return false; }
+                    tensors_.push_back(t);
+                }
+        } else if (basalt::kernels::hc8_enabled()) {   // the draft layer's reads on 8-bit copies too
             const int LR = (int) g.hc_lr, D = (int) (g.hc * g.n_embd), HCn = (int) g.hc;
             for (const char* p : {"attn_hyper_connection.", "mlp_hyper_connection.", "hyper_connection_mixer."}) {
                 const std::string s(p);
@@ -326,11 +341,6 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
                     if (w == nullptr) return true;
                     if (hc8_table_adopt("mtp." + n, w, rows, cols, plan) == nullptr) {
                         err = "mtp: no 8-bit copy of " + n;
-                        return false;
-                    }
-                    if (g.n_embd == 2048 && n.find("inject") == std::string::npos &&
-                        !hc_fp8_adopt("mtp." + n, w, rows, cols, plan)) {
-                        err = "mtp: no FP8 copy of " + n + " (the pack's hc_fp8 section)";
                         return false;
                     }
                     return true;
