@@ -31,6 +31,10 @@ struct QsaDecKvPost {
     /// same launch. Mode 0 only (the streaming copy keeps the per-token path).
     uint8_t *k_q4 = nullptr, *v_q4 = nullptr;
     bool kv_fp4 = false;                ///< when k_q4/v_q4 are non-null: NVFP4 (E2M1 + E4M3/16) instead of Q4_0
+    /// Rotate the packed K/V after their RoPE (kv_q4.hpp's Hadamard): true for q4_0 and `--kv nvfp4`, false for
+    /// `--kv nvfp4-direct` - whose codes are the post-RoPE values as they are, so the query must not rotate either
+    /// (QsaDecQPost::rot follows this).
+    bool kv_rot = true;
     uint8_t *k_q80 = nullptr, *v_q51 = nullptr;     ///< K8V5 (`--kv k8v5`): rotated Q8_0 K + rotated Q5_1 V
     uint16_t *k_pool = nullptr, *v_pool = nullptr;  ///< FP16 pools when k_q is null (a resident FP16 batch window)
     const int32_t* page_table = nullptr;
