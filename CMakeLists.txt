@@ -5,6 +5,11 @@ cmake_minimum_required(VERSION 3.24)
 if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
   set(_basalt_cuda_arch_default ON)
 endif()
+# CUDA code links the static CUDA runtime by default, while CUDA::cudart links the shared one. MSVC rejects the symbols
+# the two define in common, so Windows links the shared runtime alone. A -DCMAKE_CUDA_RUNTIME_LIBRARY given overrides.
+if(WIN32 AND NOT DEFINED CMAKE_CUDA_RUNTIME_LIBRARY)
+  set(CMAKE_CUDA_RUNTIME_LIBRARY Shared)
+endif()
 project(basalt VERSION 0.6.2 LANGUAGES C CXX CUDA)
 include(cmake/target_arch.cmake)
 add_compile_definitions(BASALT_VERSION="${PROJECT_VERSION}")
@@ -227,6 +232,12 @@ if(BUILD_TESTING)
   target_include_directories(qwen4exp_dflash2_checks_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(qwen4exp_dflash2_checks_test PRIVATE model_file artifact warnings)
   basalt_cpu_test(NAME qwen4exp_dflash2_checks_test COMMAND qwen4exp_dflash2_checks_test)
+  # the DFlash 2 head's draft vocabulary: the planned and bound head mode, the lists bind refuses, the context rows'
+  # uploads (host only)
+  add_executable(qwen4exp_dflash2_vocab_test tests/models/qwen4exp/dflash2_vocab_test.cpp)
+  target_include_directories(qwen4exp_dflash2_vocab_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(qwen4exp_dflash2_vocab_test PRIVATE model_file warnings)
+  basalt_cpu_test(NAME qwen4exp_dflash2_vocab_test COMMAND qwen4exp_dflash2_vocab_test)
 endif()
 endif()
 
@@ -380,6 +391,9 @@ if(BUILD_TESTING)
   add_executable(inkling2_spill_test src/models/inkling2/spill_test.cpp src/models/inkling2/spill.cpp)
   target_include_directories(inkling2_spill_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   basalt_cpu_test(NAME inkling2_spill_test COMMAND inkling2_spill_test)
+  add_executable(inkling2_peer_prefill_arena_test src/models/inkling2/peer_prefill_arena_test.cpp)
+  target_include_directories(inkling2_peer_prefill_arena_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  basalt_cpu_test(NAME inkling2_peer_prefill_arena_test COMMAND inkling2_peer_prefill_arena_test)
   add_executable(inkling2_loan_layout_test src/models/inkling2/loan_layout_test.cpp)
   target_include_directories(inkling2_loan_layout_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   basalt_cpu_test(NAME inkling2_loan_layout_test COMMAND inkling2_loan_layout_test)
@@ -610,8 +624,9 @@ target_link_libraries(model_qwen35moe INTERFACE model_qwen35)
 endif()
 
 # The composition root links the built models and sees their ids (BASALT_MODEL_<ARCH>) and the registration list.
-add_library(models STATIC src/models/builtin.cpp)
+add_library(models STATIC src/models/builtin.cpp src/models/registry_table.cpp)
 target_include_directories(models PRIVATE ${CMAKE_BINARY_DIR}/generated)
+target_link_libraries(models PUBLIC engine_session)   # registry_table.cpp registers with the model registry
 foreach(_m IN LISTS BASALT_MODELS)
   string(TOUPPER ${_m} _up)
   target_link_libraries(models PUBLIC model_${_m})
@@ -720,6 +735,11 @@ if(BUILD_TESTING)
   target_include_directories(peer_take_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   basalt_embed_manifest(peer_take_test)
   basalt_cpu_test(NAME peer_take_test COMMAND peer_take_test)
+  # the layer's share rates from two cards' rates and the geometry (no GPU)
+  add_executable(share_rates_test tests/prefill/share_rates_test.cpp)
+  target_include_directories(share_rates_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  basalt_embed_manifest(share_rates_test)
+  basalt_cpu_test(NAME share_rates_test COMMAND share_rates_test)
   # the two-pass QSA scorer's bound and cut-off rule (no GPU)
   add_executable(qsa_two_pass_test tests/models/qwen4exp/kernels/qsa_two_pass_test.cpp)
   target_include_directories(qsa_two_pass_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -944,6 +964,10 @@ endif()
 endif()
 if(BUILD_TESTING)
   if(BASALT_MODEL_QWEN4EXP)
+  # the DFlash 2 drafter's device plan against the buffers its load and bind allocate (host only)
+  add_executable(qwen4exp_dflash2_plan_test tests/models/qwen4exp/dflash2_plan_test.cpp)
+  target_link_libraries(qwen4exp_dflash2_plan_test PRIVATE model_qwen4exp_engine)
+  basalt_cpu_test(NAME qwen4exp_dflash2_plan_test COMMAND qwen4exp_dflash2_plan_test)
   # the shape check over a synthetic weight table: the canonical shapes pass, one wrong dimension or form fails
   add_executable(layout_check_test tests/core/layout_check_test.cpp)
   target_link_libraries(layout_check_test PRIVATE model_qwen4exp_engine core)
@@ -1101,11 +1125,11 @@ add_custom_target(git_stamp
 execute_process(COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_CURRENT_SOURCE_DIR} -DOUT=${_git_stamp}
                 -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/git_stamp.cmake)
 # the engine driven as a child process and the report logic, shared by basalt-bench and basalt-probe
-add_library(engine_session STATIC src/program/engine_session.cpp src/program/load_summary.cpp src/program/probe_report.cpp src/program/probe_derive.cpp src/program/auto_plan.cpp src/program/community_row.cpp src/program/host_rates.cpp
+add_library(engine_session STATIC src/program/engine_session.cpp src/program/load_summary.cpp src/program/probe_report.cpp src/program/probe_derive.cpp src/program/auto_plan.cpp src/program/community_row.cpp src/program/model_registry.cpp src/program/host_rates.cpp
             src/program/gpu_select.cpp src/program/image_loan.cpp)
 target_include_directories(engine_session PUBLIC include)
 find_package(Threads REQUIRED)
-target_link_libraries(engine_session PUBLIC platform kernels_cpu Threads::Threads)   # the pool's sizing rule (auto_pool_workers)
+target_link_libraries(engine_session PUBLIC platform model_file kernels_cpu Threads::Threads)   # the pool's sizing rule (auto_pool_workers)
 # the flight recorder over the trace rings (trace_recorder.hpp): its thread and its JSON dumps (CPU only)
 add_library(trace_recorder STATIC src/core/trace_recorder.cpp)
 target_include_directories(trace_recorder PUBLIC include)
@@ -1363,6 +1387,13 @@ basalt_embed_manifest(iq_parity)
 # and the repository's vendored gguf-py (no pip installs); it writes deterministic fixtures into the
 # BUILD directory (the source tree is not touched).  The CTest fixture makes generation-to-test order
 # explicit even under parallel execution; a fixture-generation failure fails iq_parity with it.
+
+# the model registry: models by shape, quants by tensor format (CPU)
+add_executable(model_registry_test tests/program/model_registry_test.cpp)
+target_link_libraries(model_registry_test PRIVATE models engine_session platform warnings)
+basalt_embed_manifest(model_registry_test)
+basalt_cpu_test(NAME model_registry_test COMMAND model_registry_test)
+set_tests_properties(model_registry_test PROPERTIES TIMEOUT 60)
 
 # writing a community run file under docs/community/runs: formatting cases, and a byte comparison with
 # tools/check_benchmarks.py (python3)
@@ -2150,6 +2181,13 @@ basalt_embed_manifest(ple_reader_ram_test)
 basalt_cpu_test(NAME ple_reader_ram_test COMMAND ple_reader_ram_test)
 set_tests_properties(ple_reader_ram_test PROPERTIES TIMEOUT 60)
 
+add_executable(ple_reader_concurrency_test tests/ngram/ple_reader_concurrency_test.cpp src/ngram/ple_reader.cpp)
+target_link_libraries(ple_reader_concurrency_test PRIVATE platform warnings Threads::Threads)
+target_include_directories(ple_reader_concurrency_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+basalt_embed_manifest(ple_reader_concurrency_test)
+basalt_cpu_test(NAME ple_reader_concurrency_test COMMAND ple_reader_concurrency_test)
+set_tests_properties(ple_reader_concurrency_test PROPERTIES TIMEOUT 120)
+
 if(BASALT_MODEL_QWEN4EXP)
 # the n-gram table read straight from the SSD. The selftest needs only the CPU and a temp file.
 add_executable(ple_reader_test tests/ngram/ple_reader_test.cpp)
@@ -2253,7 +2291,7 @@ target_sources(kernels_cpu PRIVATE src/kernels/cpu/native_expert.cpp src/kernels
                                          src/kernels/cpu/nvfp4_avx2_dpbusd.cpp
                                          src/kernels/cpu/mxfp4_avx2.cpp src/kernels/cpu/mxfp4_avx2_vnni.cpp
                                          src/kernels/cpu/iq_avx2.cpp src/kernels/cpu/iq_avx2_vnni.cpp
-                                         src/kernels/cpu/iq1_avx2.cpp
+                                         src/kernels/cpu/iq1_avx2.cpp src/kernels/cpu/iq1_avx2_vnni.cpp
                                          src/kernels/cpu/kq_avx2.cpp
                                          src/kernels/cpu/kq_avx1.cpp src/kernels/cpu/ggml/ggml_cpu_dispatch.cpp
                                          src/kernels/cpu/exl3_cpu.cpp src/kernels/cpu/exl3_avx2.cpp
@@ -2272,6 +2310,7 @@ set_source_files_properties(src/kernels/cpu/iq_avx2.cpp PROPERTIES COMPILE_OPTIO
 set_source_files_properties(src/kernels/cpu/iq1_avx2.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx2_flags}")
 # the same rows with the AVX-VNNI instructions and BMI2 (pdep for the grid indices), called only behind cpu_avxvnni_ok()
 set_source_files_properties(src/kernels/cpu/iq_avx2_vnni.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avxvnni_flags}")
+set_source_files_properties(src/kernels/cpu/iq1_avx2_vnni.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avxvnni_flags}")
 set_source_files_properties(src/kernels/cpu/nvfp4_avx2.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx2_flags}")
 # the same rows with AVX-VNNI-INT8 (`vpdpbssd`), called only behind cpu_avxvnni_int8_ok()
 set_source_files_properties(src/kernels/cpu/nvfp4_avx2_vnni.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avxvnniint8_flags}")

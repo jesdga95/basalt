@@ -19,6 +19,8 @@ namespace basalt::program::serve {
 struct SlotWin {
     int T = 1;
     bool from_sfx = false;   // the drafts are a lookup proposal behind a match of `match` tokens
+    bool from_grammar = false;   // the drafts were pruned or extended by the request's grammar
+    int n_neural = 0;            // leading drafts in win[1..n_neural] that came from the neural drafter
     int match = 0;
     std::vector<int32_t> win, out, history;
     float chance[basalt::spec::DraftPolicy::kMaxT] = {};
@@ -51,6 +53,8 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     if (w.reading) {   // forced rows as the solo request reads them (SessionRequest::read_windows): the anchor and the next ones
         w.T = (int) std::min<int64_t>((int64_t) s.max_window(), (int64_t) sl.pend.size());
         w.from_sfx = false;
+        w.from_grammar = false;
+        w.n_neural = 0;
         w.match = 0;
         w.win.assign((size_t) w.T, 0);
         w.out.assign((size_t) w.T, -1);
@@ -71,6 +75,8 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     const bool is_tree = sl.n_dr > 0 && sl.dprob[0] > 1.5f;
     w.T = std::max(1, std::min(is_tree ? sl.n_dr + 1 : own > 0 ? own : w.confident ? sl.n_dr + 1 : bpolicy->window(sl.dprob, sl.n_dr), most));
     w.from_sfx = false;
+    w.from_grammar = false;
+    w.n_neural = 0;
     w.match = 0;
     if (sl.sfx && most >= 2) {   // a lookup proposal, as in the solo loop; a lone slot's long match may take the window from the drafts
         const int k = sl.sfx->propose(most - 1, sl.sbuf);
@@ -85,22 +91,46 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
             }
         }
     }
-    const int T = w.T;
-    std::copy(sl.dprob, sl.dprob + (T - 1), w.chance);
-    w.win.assign((size_t) T, 0);
-    w.out.assign((size_t) T, -1);
+    int T = w.T;
+    std::copy(sl.dprob, sl.dprob + std::min(T - 1, sl.n_dr), w.chance);
+    w.win.assign((size_t) std::max(T, most), 0);
     w.win[0] = sl.x;
     std::copy(w.from_sfx ? sl.sbuf : sl.dr, (w.from_sfx ? sl.sbuf : sl.dr) + (T - 1), w.win.begin() + 1);
     basalt::kernels::SamplerParams& sp = slot_sampling[(size_t) b];
+    bool grammar_added = false;
+    w.n_neural = w.from_sfx ? 0 : (T - 1);
+    if (sl.guard != nullptr && sl.guard->on() && most >= 2 && !(is_tree && !w.from_sfx)) {
+        const int n_in = T - 1;
+        const int cap = (int) std::min<int64_t>((int64_t) (most - 1), std::max<int64_t>(0, sl.max_new - sl.produced - 1));
+        const bool allow_extend = w.from_sfx || sp.greedy || sp.temperature <= 0.0f;
+        int max_extend_kept = 0;
+        if (allow_extend) {
+            double joint = 1.0;
+            for (; max_extend_kept < n_in; ++max_extend_kept) {
+                joint *= w.from_sfx ? bpolicy->lookup_rate(w.match) : bpolicy->chance_rate(w.chance[max_extend_kept]);
+                if (joint < 0.60) break;
+            }
+        }
+        // Sessions returning copy_drafts() == false are pruning-only under grammars by design (no forced appends).
+        const auto gr = sl.guard->refine_drafts(w.win.data() + 1, n_in, cap, s.copy_drafts(), allow_extend, false, max_extend_kept);
+        if (gr.pruned || gr.added) {
+            T = w.T = gr.n + 1;
+            w.from_grammar = true;
+            grammar_added = gr.added;
+            if (!w.from_sfx) w.n_neural = gr.kept;
+        }
+    }
+    w.win.resize((size_t) T);
+    w.out.assign((size_t) T, -1);
     w.d = {};
     w.d.tokens = w.win.data();
     w.d.n_tokens = T;
     w.d.pos = sl.p;
     (T > 1 ? w.d.row_tokens : w.d.next_token) = w.out.data();
     w.tree_acc = -1;
-    if (T > 1 && !w.from_sfx) w.d.tree_accepted = &w.tree_acc;
+    if (T > 1 && !w.from_sfx && !w.from_grammar) w.d.tree_accepted = &w.tree_acc;
     w.d.sampling = &sp;
-    w.d.drawn_drafts = !w.from_sfx && T > 1;
+    w.d.drawn_drafts = !w.from_sfx && !grammar_added && T > 1;
     if (sl.pen_n > 0) {
         w.history.resize((size_t) T * sl.pen_n);
         basalt::kernels::penalty_rows(sl.ids.data(), (int64_t) sl.ids.size(), w.win.data(), T, sl.pen_n, w.history.data());
@@ -170,18 +200,24 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
     const int64_t ctx = slot_context(b);
     int emit_a = a;   // last row whose pick is emitted (-1 if grammar hits a dead end on row 0)
     if (sl.guard != nullptr && sl.guard->on()) {
-        // Only scan picks this window would actually emit (stop at EOS, cancel, max_new, or context limit).
-        int scan_rows = 0;
-        for (int i = 0; i <= a; ++i) {
-            ++scan_rows;
-            const int32_t y = out_[(size_t) i];
-            const bool eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
-            if (eos || sl.stop || sl.produced + scan_rows >= sl.max_new || sl.p + scan_rows + 2 > ctx) break;
-        }
-        // the first pick the grammar refuses is drawn again under its mask, and the window ends there; with no token
-        // allowed at all the slot ends after the valid picks before it, as an error
-        const int miss = sl.guard->scan(out_.data(), scan_rows, 0);
-        if (miss >= 0) {
+        const basalt::kernels::SamplerParams& sp = slot_sampling[(size_t) b];
+        const bool cont_ok = w.tree_acc < 0 && (!w.d.drawn_drafts || sp.greedy || sp.temperature <= 0.0f);
+        int scan_from = 0;
+        bool first_scan = true;
+        while (scan_from <= a) {
+            // Only scan picks this window would actually emit (stop at EOS, cancel, max_new, or context limit).
+            int scan_rows = scan_from;
+            for (int i = scan_from; i <= a; ++i) {
+                ++scan_rows;
+                const int32_t y = out_[(size_t) i];
+                const bool eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
+                if (eos || sl.stop || sl.produced + scan_rows >= sl.max_new || sl.p + scan_rows + 2 > ctx) break;
+            }
+            // the first pick the grammar refuses is drawn again under its mask, and the window ends there; with no token
+            // allowed at all the slot ends after the valid picks before it, as an error
+            const int miss = sl.guard->scan(out_.data(), scan_rows, scan_from, first_scan);
+            first_scan = false;
+            if (miss < 0) break;
             int32_t y = -1;
             std::string why;
             const basalt::program::grammar::Redraw verdict = sl.guard->redraw(
@@ -203,10 +239,20 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
                 grammar_dead = true;
                 emit_a = miss - 1;
                 a = std::max(0, miss - 1);
-            } else {
-                out_[(size_t) miss] = y;
-                emit_a = a = miss;
+                break;
             }
+            out_[(size_t) miss] = y;
+            emit_a = a = miss;
+            // If the masked pick equals the next already-verified linear draft token, rows miss+1.. ran on the exact
+            // same prefix, KV state, penalty history, and RNG counter; keep accepting and scanning them in this pass.
+            const bool y_eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
+            if (!cont_ok || miss + 1 >= T || win_[(size_t) miss + 1] != y || y_eos || sl.stop ||
+                sl.produced + (miss + 1) >= sl.max_new || sl.p + (miss + 1) + 2 > ctx)
+                break;
+            a = miss + 1;
+            while (a < T - 1 && win_[(size_t) a + 1] == out_[(size_t) a]) ++a;
+            emit_a = a;
+            scan_from = miss + 1;
         }
     }
     sl.drafts_offered += T - 1;
@@ -333,10 +379,16 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
         }
         if (w.solo) {
             const double ms = s.window_cold() ? 0.0 : std::chrono::duration<double, std::milli>(Clock::now() - w.round0).count() - s.window_capture_ms();
-            if (w.from_sfx) bpolicy->observe(true, T, a, w.match, ms);
-            else bpolicy->observe_window(w.chance, T, a, ms);
+            if (!w.from_grammar) {
+                if (w.from_sfx) bpolicy->observe(true, T, a, w.match, ms);
+                else bpolicy->observe_window(w.chance, T, a, ms);
+            } else {
+                bpolicy->observe_cost(T, ms);
+                if (!w.from_sfx && w.n_neural > 0) bpolicy->observe_chances(w.chance, w.n_neural + 1, std::min(a, w.n_neural));
+            }
         } else if (!w.from_sfx) {
-            bpolicy->observe_chances(w.chance, T, a);
+            if (!w.from_grammar) bpolicy->observe_chances(w.chance, T, a);
+            else if (w.n_neural > 0) bpolicy->observe_chances(w.chance, w.n_neural + 1, std::min(a, w.n_neural));
         }
     } else {
         sl.n_dr = 0;   // drafts are the next window's only: a round that drafted nothing leaves none behind

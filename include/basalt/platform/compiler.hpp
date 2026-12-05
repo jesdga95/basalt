@@ -34,6 +34,13 @@
 #define BASALT_TARGET_AVX2_FMA_F16C __attribute__((target("avx2,fma,f16c")))
 #endif
 
+// Keeps per-width kernel instantiations out of their dispatch switch so each width gets its own register frame.
+#if defined(_MSC_VER)
+#define BASALT_NOINLINE __declspec(noinline)
+#else
+#define BASALT_NOINLINE __attribute__((noinline))
+#endif
+
 namespace basalt::platform {
 
 /// Which architecture this build targets. Shared code calls an x86 kernel only inside `if constexpr (kX86)` (or from a

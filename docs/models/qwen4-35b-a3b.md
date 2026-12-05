@@ -58,10 +58,12 @@ frames a second; `--video-max-tokens` sets another budget, up to 262,144. Qwen's
 
 ## Drafting
 
-On by default (`--spec` default 8; `--spec 0` turns it off): on one card with the pack's DFlash 2 block drafter when it has
-one (below), else and with several cards with its MTP drafter. Greedy output is bitwise the same
-with drafting on or off. The converter gives the drafter a draft vocabulary (`data/draft-vocab/qwen4-mtp.txt`, the
-`mtp/draft_vocab` section): its draft steps score those tokens' head rows, plus the conversation's own tokens that the list
+On by default (`--spec` default 8; `--spec 0` turns it off): on one card with the pack's DFlash 2 block drafter when it has one
+(below), else and with several cards with its MTP drafter. Greedy output is bitwise the same with drafting on or off while the
+same experts run on the GPU. On a card that does not hold every expert, the drafter's VRAM shrinks the expert cache, and an
+expert computed on the CPU rounds differently from the GPU, so a greedy answer can fork after some tokens (as between [vision
+modes](../running.md#vision---vision)). The converter gives the drafter a draft vocabulary (`data/draft-vocab/qwen4-mtp.txt`,
+the `mtp/draft_vocab` section): its draft steps score those tokens' head rows, plus the conversation's own tokens that the list
 lacks, instead of the whole 248,320-row head. A pack converted without it drafts over the whole head and is slower.
 
 RadixArk's DFlash 2 block drafter ([RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2),
@@ -74,9 +76,13 @@ python3 tools/convert/convert.py --drafter Qwen4-35B-A3B-Dflash2 --into Qwen4-35
 ```
 
 It reads five target layers, each as the next layer's block input (the hyper-connection read's mixed rows), and drafts a
-causal block of 7 tokens in one pass, its selector picking the path through the target head's top 16 candidates. It is
-much faster than the MTP on structured output (97% of its drafts kept, 7.4 tokens a window), level on conversation and a
-little slower on prose. It runs on one card (no layer split).
+causal block of 7 tokens in one pass, its selector picking the path through the target head's top 16 candidates. With
+the pack's draft vocabulary its head scores the list's base tokens and 1,024 context rows (the tokens the list lacks
+that the conversations used: each draft's anchor, a prompt's latest 768) exactly, in place of screening every row
+through a 2-bit copy of the head (which it then does not hold); a list it cannot read (a size that is not whole token
+ids, repeated ids, ids outside the vocabulary) fails the load; it is not treated as absent. It is much faster than the
+MTP on structured output (97% of its drafts kept, 7.4 tokens a window), level on conversation and a little slower on
+prose. It runs on one card (no layer split).
 
 ## Speed
 

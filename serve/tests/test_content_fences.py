@@ -135,6 +135,22 @@ class FenceTheThinkingEndedInside(unittest.TestCase):
                 self.assertEqual(calls(parse(thinking + THINK_END + "\n\n" + CALL, width)), ["write"])
                 self.assertEqual(calls(parse(thinking + THINK_END + "\n\nFor example:\n```\n" + RM + "\n```\n", width)), [])
 
+    def test_a_call_quoted_in_a_block_of_the_answer_stays_text(self):
+        # the thinking ends inside a block it never closes; the answer opens a block of its own and quotes a call in
+        # it: that call is an example, as it is when the thinking closed its block
+        open_backticks = "so far\n```\nx = 1\n" + THINK_END + "\n\n"
+        open_tildes = "so far\n~~~\nx = 1\n" + THINK_END + "\n\n"
+        for text in (open_backticks + "Example:\n~~~text\n" + RM + "\n~~~\nDone.",
+                     open_backticks + "Example:\n```\n" + RM + "\n```\nDone.",
+                     open_backticks + "Example:\n\n```\n" + RM + "\n```\nok",
+                     open_tildes + "```python\n" + RM + "\n```\nok"):
+            for width in WIDTHS:
+                for st in (True, False):
+                    with self.subTest(text=text[-40:], width=width, stream_tools=st):
+                        evs = parse(text, width, SCHEMA, st)
+                        self.assertEqual(calls(evs), [])
+                        self.assertIn(RM, "".join(e.text or "" for e in evs if e.kind == "content"))
+
 
 class OverHttp(unittest.TestCase):
     """The same rules through the real server: OpenAI chat (whole and streamed), Anthropic and Responses."""

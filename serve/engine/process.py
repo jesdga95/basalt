@@ -321,6 +321,7 @@ class ProcessEngine:
         self.info = {}                   # INFO key=value facts
         self.video = None                # the in-engine encoder's VIDEO line: "on ..." or "off <reason>"
         self.conversation = {}           # the cache's figures from the engine's CONV lines; this process's only
+        self.conversation_totals = None  # cumulative restore counts/tokens/ms from CONV restore lines; this process's only
         self.prefill_tok_s_mean = None
         self.progress = None             # (read, total) prompt tokens, from PP lines
         self.silent_note = None
@@ -477,6 +478,7 @@ class ProcessEngine:
         self._ctl_erred = False                         # the control lines ended on an ERR
         self.wlock = threading.Lock()                   # serializes stdin writes
         self.console = ConsoleLines()                   # this process's XSLOT and XMAP figures
+        self.conversation_totals = None
         self.pump = threading.Thread(target=self._pump, daemon=True)
         self.pump.start()
         with self.wlock:                                # the console's figures from now on
@@ -527,7 +529,14 @@ class ProcessEngine:
                     continue
                 if line.startswith("CONV "):                # the conversation cache's figures; never a reply line
                     if self.proc is proc:
-                        self.conversation = {**self.conversation, **conversation_facts(line)}
+                        facts = conversation_facts(line)
+                        self.conversation = {**self.conversation, **facts}
+                        if "restored" in facts:
+                            ct = dict(self.conversation_totals or {"restores": 0, "restored_tokens": 0, "restored_ms": 0.0})
+                            ct["restores"] += 1
+                            ct["restored_tokens"] += int(facts["restored"])
+                            ct["restored_ms"] += float(facts.get("restored_ms") or 0.0)
+                            self.conversation_totals = ct
                     continue
                 if line.startswith("TRACE "):               # the flight recorder's answer; never a reply line
                     if self.proc is proc:
@@ -2221,4 +2230,4 @@ class ProcessEngine:
                 with self.slot_cv:
                     self.proc = None
                     self.ended = True
-                self.progress, self.last, self.conversation = None, {}, {}
+                self.progress, self.last, self.conversation, self.conversation_totals = None, {}, {}, None

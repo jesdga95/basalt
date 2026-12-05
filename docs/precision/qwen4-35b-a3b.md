@@ -4,7 +4,12 @@ What the `qwen4exp` pack of Qwen4-35B-A3B costs against the BF16 model. Where ea
 ([compute detail](qwen38-flash-next.md#where-each-stage-rounds)) at this model's widths; the method is the
 [quality suite](quality-suite.md).
 
-- **Drafting:** greedy output with the MTP drafter on is bitwise identical to plain decoding.
+- **Drafting:** greedy output with a drafter on is bitwise identical to plain decoding at the same expert placement. The
+  drafter's VRAM can shrink the expert cache, and an expert computed on the CPU rounds differently from the GPU, so where
+  not every expert is resident a greedy reply can fork after some tokens. The DFlash 2 drafter with the pack's draft
+  vocabulary proposes only the listed and context-row tokens: their logits are bitwise the whole head's
+  (`native_q8_0_mmvq_rows`), normalized over the scored rows, ties ranked by column. Only the proposals change; the
+  target still verifies every proposal.
 - **Batching:** every slot's tokens are bitwise its tokens alone (`tools/batch_identity.py` at 2, 8, 16 and 64 slots).
 
 ## Where each stage rounds

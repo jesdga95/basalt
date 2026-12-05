@@ -168,6 +168,11 @@ public:
     bool collect(float* out2560, std::string& err);
     /// Non-blocking prefetch of 16 rows for one token into the reader's row cache while the GPU is busy.
     void prefetch_rows(const uint32_t* rows16);
+    /// Non-blocking prefetch of a window's `n_tokens` tokens (16 rows each, token-major) as one reader request, so
+    /// that `gather_batch` of the same rows collects it. Tokens already at the front of the ring (prefetched one by
+    /// one) are not read again. Never waits for a read: when the ring holds other tokens, or the window is longer than
+    /// 64 tokens, it issues nothing and `gather_batch` reads the window itself.
+    void prefetch_batch(const uint32_t* rows, size_t n_tokens);
     void wait_prefetches();
     /// The rows of `n_tokens` tokens (16 each, `rows` token-major) into `out` (2560 floats per token),
     /// as ONE reader request - page dedupe and sort across the whole batch, the reader's full queue depth.  Not

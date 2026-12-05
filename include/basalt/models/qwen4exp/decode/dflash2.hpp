@@ -15,15 +15,26 @@
 //
 // Weights run on the window gemm: the checkpoint's BF16, or rounded once at load (Dflash2Weights); the head is the
 // target's own.  One ring set per session (a batch slot or the main sequence).  Every call runs on the stream it is given.
+//
+// With a draft vocabulary (the pack's mtp/draft_vocab: its base tier) and a Q8_0 head, the head scores only the listed
+// tokens' rows and the context rows (Dflash2CtxRows: the tokens the list lacks that the conversations used, each draft's
+// anchor and a prompt's latest ones) exactly, read from the target's head through an id map, in place of the 2-bit copy.
+// Each scored logit is bitwise the whole head's.  The candidates are the best scored columns (ties by column, not token
+// id), normalized over the scored columns.  Relative to an exact whole-head ranking (not the 2-bit screen, itself
+// approximate), apart from exact ties the candidate set changes only where a token outside the scored rows would have
+// been in it, and the selector's pick can still differ at exact or near ties (the normalizer's rounding).  The target
+// verifies every proposal either way.
 #pragma once
 
 #include "basalt/core/model_file.hpp"
 #include "basalt/kernels/window_gemm.hpp"
+#include "basalt/models/qwen4exp/decode/dflash2_vocab.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -52,6 +63,37 @@ struct Dflash2Config {
                           std::string& err);
 };
 
+/// The device bytes `load` allocates past the weights and the rings, buffer by buffer: load sizes its buffers from it and
+/// Dflash2Drafter::plan_bytes sums it.  Host arithmetic over the window gemm's workspace counts, which the device's
+/// occupancy decides (Dflash2Drafter::scratch).
+struct Dflash2Scratch {
+    // each of the two lanes: taps, their bf16 rows, the context rows, k and v rows (each `kv`), positions, and the window
+    // gemm's workspace (partial sums and tickets, in 4-byte entries)
+    uint64_t taps = 0, act = 0, ctx = 0, kv = 0, pos3 = 0, ws_partial = 0, ws_tickets = 0;
+    // the draft's block: rows of n_embd (xn, x, bh, tmp each), of the attention (q, qo, ao each), of ff (g, u, h each)
+    uint64_t row = 0, attn = 0, ff = 0, pos3_block = 0, dyn = 0, att = 0, selh = 0, hq = 0, lp = 0, act_h = 0;
+    uint64_t ids = 0;       // tok, picks, ids, conf: 64 entries each
+    uint64_t f32 = 0;       // the norms and base kernels as fp32
+    uint64_t scales = 0;    // the NVFP4 projections' fp32 multipliers
+    uint64_t staging = 0;   // the Q8_0 blocks of the largest projection while the weights round (freed at the end of load)
+    static Dflash2Scratch of(const Dflash2Config& c, int64_t n_embd, Dflash2Weights wf, uint64_t ws_partial,
+                             uint64_t ws_tickets);
+    uint64_t lane() const { return taps + act + ctx + 2 * kv + pos3 + (ws_partial + ws_tickets) * 4; }
+    uint64_t block() const { return 4 * row + 3 * attn + 3 * ff + pos3_block + dyn + att + selh + hq + lp + act_h + 4 * ids; }
+    uint64_t total() const { return 2 * lane() + block() + f32 + scales + staging; }
+};
+
+/// The head's buffers `bind` allocates: a Q8_0 head at a width the screen takes (no draft vocabulary) gets its rows' 2-bit
+/// copy and the screen's top-k scratch; any other head the block's logits and their log-prob scratch, over the listed and
+/// context columns for a draft vocabulary of `list_bytes`.
+struct Dflash2HeadBuffers {
+    bool screened = false;
+    uint64_t rows = 0;      // the 2-bit copy, or the logits
+    uint64_t scratch = 0;   // the top-k scratch, or the log-prob scratch
+    static Dflash2HeadBuffers of(int head_type, int64_t n_vocab, int64_t n_embd, int block, uint64_t list_bytes = 0);
+    uint64_t total() const { return rows + scratch; }
+};
+
 class Dflash2Drafter {
 public:
     Dflash2Drafter() = default;
@@ -59,15 +101,25 @@ public:
     Dflash2Drafter(const Dflash2Drafter&) = delete;
     Dflash2Drafter& operator=(const Dflash2Drafter&) = delete;
 
-    /// The bytes `load` and `bind` place on the device for `sessions` ring sets (weights, rings, scratch, the head's 2-bit
-    /// copy for a Q8_0 head of `head_bytes`).
+    /// The head's mode for a draft vocabulary of `list_bytes` (0: none) at width `n_embd`; `q80`: a Q8_0 head (true when
+    /// the type is not known yet).  plan_bytes and bind both take it.
+    static Dflash2Head head_mode(uint64_t list_bytes, bool q80, int64_t n_embd);
+    /// The bytes `load` and `bind` place on the device for `sessions` ring sets: the weights as `wf` stores them, the rings,
+    /// `s`, `head`, and kPlanMargin for the driver's rounding of the allocations.
     static uint64_t plan_bytes(const Dflash2Config& c, const ModelGeometry& g, int sessions, uint64_t section_bytes,
-                               uint64_t head_bytes, Dflash2Weights wf);
-    /// Reads the section's weights to the current device (rounded as `wf` says) and allocates `sessions` ring sets.
-    bool load(const FileRange& section, const Json& meta, const ModelGeometry& g, int sessions, Dflash2Weights wf,
+                               Dflash2Weights wf, const Dflash2Scratch& s, const Dflash2HeadBuffers& head);
+    static constexpr uint64_t kPlanMargin = 64ull << 20;
+    /// Dflash2Scratch with the current device's window gemm workspace for `wf`.
+    static Dflash2Scratch scratch(const Dflash2Config& c, int64_t n_embd, Dflash2Weights wf);
+    /// Reads the section's weights to the current device (rounded as `wf` says) and allocates `sessions` ring sets;
+    /// `vocab`: the draft vocabulary (int32 ids), empty for none.
+    bool load(const FileRange& section, const FileRange& vocab, const Json& meta, const ModelGeometry& g, int sessions,
+              Dflash2Weights wf,
               std::string& err);
     /// The target's head (Q8_0 rows the native MMVQ takes) and its vocabulary.
     bool bind(const NativeHead* head, int64_t n_vocab, std::string& err);
+    /// A request's prompt: its latest tokens the list lacks take context rows (with a draft vocabulary).
+    void note_prompt(const int32_t* ids, int64_t n);
     bool on() const { return loaded_; }
     const Dflash2Config& config() const { return c_; }
     int drafts() const { return c_.block - 1; }
@@ -113,10 +165,13 @@ private:
     void gemm(kernels::wgemm::Format fmt, const Mat* w, const int64_t* rows, float* const* y, int n, int64_t K, const void* act,
               int T, const kernels::wgemm::Workspace& ws, cudaStream_t s) const;
     void* dev(size_t bytes, bool& ok);
+    void log_held(const Dflash2HeadBuffers& head) const;   // the bytes held against the plan with `head`
 
     Dflash2Config c_;
     int64_t n_embd_ = 0, n_vocab_ = 0, cap_ = 0;
     std::vector<void*> allocs_;
+    uint64_t held_ = 0;      // the bytes of allocs_
+    uint64_t planned_ = 0;   // plan_bytes without the head's buffers, for load's sessions, weights and workspace
     uint8_t* w_ = nullptr;   // BF16 weights: the section's bytes on the device
     bool loaded_ = false;
     kernels::wgemm::Format big_ = kernels::wgemm::Format::Bf16;    // q, k, v, o, gate, up, down
@@ -151,6 +206,16 @@ private:
     int32_t *tok_ = nullptr, *pos3_ = nullptr, *picks_ = nullptr, *ids_ = nullptr;
     int64_t sel_rows_ = 0;
     float* conf_ = nullptr;
+    // the draft vocabulary: column c of the head is token map_[c]; the base list, then the context rows
+    bool ctx_send(int32_t anchor, cudaStream_t s, std::string& err);
+    FileRange vocab_;
+    int32_t* map_ = nullptr;
+    int64_t n_cols_ = 0, n_base_ = 0;   ///< columns the head scores (n_vocab_ without a list), the listed ones
+    Dflash2CtxRows ctx_;                ///< guarded by ctx_mu_ (prompt reads note into it beside the drafts)
+    std::mutex ctx_mu_;
+    int32_t* h_stage_ = nullptr;        ///< pinned, the context rows' upload staging
+    cudaEvent_t stage_done_ = nullptr;  ///< recorded after the staging's last copies
+    bool stage_pending_ = false;        ///< stage_done_ is recorded and the staging is not yet released
     int32_t *h_meta_ = nullptr, *h_ids_ = nullptr;   // pinned
     float* h_conf_ = nullptr;
     int64_t att_cells_ = 0;
