@@ -184,7 +184,8 @@ __global__ void __launch_bounds__(512) q80_screen_final_kernel(const Q80B* __res
 
 // ---- the k likeliest rows of several columns
 
-constexpr int kTopCols = 8;        // columns one score launch takes
+constexpr int kTopGroups = 4;      // groups of 8 columns one score launch takes (a weight fragment serves them all)
+constexpr int kTopCols = 8 * kTopGroups;   // columns one score launch takes
 constexpr int kTopPer = 8;         // candidates kept per tile of 32 rows and column
 constexpr int kTopCand = 128;      // rows rescored exactly per column
 constexpr float kTopWide = 12.0f;  // a row is a candidate when its approximate score is within this of the column's best
@@ -202,7 +203,6 @@ __global__ void __launch_bounds__(128) q80_screen_score_cols_kernel(const uint4*
                                                                     int64_t n_tiles, float2* __restrict__ cand) {
     constexpr int kNw4 = px::nw4(N_IN), NW = kNw4 / 4, NB = N_IN / 32;
     static_assert(N_IN % 256 == 0 && NB <= 128, "rows of whole uint4 quarters");
-    __shared__ __align__(16) int xi[kTopCols][N_IN / 4];
     __shared__ __align__(16) float xs[NB][kTopCols], xdd[NB][kTopCols];
     __shared__ float red[4][kTopCols][32];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, tile = (int) blockIdx.x;
@@ -215,10 +215,6 @@ __global__ void __launch_bounds__(128) q80_screen_score_cols_kernel(const uint4*
         s[j] = __ldcs(sc + base + (size_t) j * 32);
     }
     pdl_wait();
-    for (int i = tid; i < nc * (N_IN / 4); i += 128) {
-        const int c = i / (N_IN / 4), e = i % (N_IN / 4);
-        xi[c][e] = reinterpret_cast<const int*>(x[c * NB + e / 8].qs)[e % 8];
-    }
     for (int i = tid; i < nc * NB; i += 128) {
         const int c = i / NB, b = i % NB;
         const int* q = reinterpret_cast<const int*>(x[c * NB + b].qs);
@@ -229,12 +225,19 @@ __global__ void __launch_bounds__(128) q80_screen_score_cols_kernel(const uint4*
         xdd[b][c] = d8;
         xs[b][c] = d8 * (float) sum;
     }
+    for (int i = tid + nc * NB; i < kTopCols * NB; i += 128) {   // (the columns past nc: zero, never read by a column that is kept)
+        const int c = i / NB, b = i % NB;
+        xdd[b][c] = 0.0f;
+        xs[b][c] = 0.0f;
+    }
     __syncthreads();
     const int r = lane >> 2, t = lane & 3;
-    float acc[4][2][2];   // row group, (row r / r + 8 of the MMA), column 2t / 2t + 1
+    float acc[kTopGroups][4][2][2];   // column group, row group, (row r / r + 8 of the MMA), column 2t / 2t + 1
 #pragma unroll
-    for (int a4 = 0; a4 < 4; ++a4)
-        for (int i = 0; i < 2; ++i) acc[a4][i][0] = acc[a4][i][1] = 0.0f;
+    for (int cg = 0; cg < kTopGroups; ++cg)
+#pragma unroll
+        for (int a4 = 0; a4 < 4; ++a4)
+            for (int i = 0; i < 2; ++i) acc[cg][a4][i][0] = acc[cg][a4][i][1] = 0.0f;
 #pragma unroll
     for (int j = 0; j < NW; ++j) {
         const int w4 = warp * NW + j;
@@ -242,30 +245,41 @@ __global__ void __launch_bounds__(128) q80_screen_score_cols_kernel(const uint4*
         for (int h = 0; h < 2; ++h) {
             const int g = 2 * w4 + h;
             const uint32_t wa = h ? w[j].z : w[j].x, wb = h ? w[j].w : w[j].y;
-            const int bw0 = (r < nc) ? xi[r][g * 8 + t] : 0, bw1 = (r < nc) ? xi[r][g * 8 + 4 + t] : 0;
-            const float2 dd = *reinterpret_cast<const float2*>(&xdd[g][2 * t]);
-            const float2 xx = *reinterpret_cast<const float2*>(&xs[g][2 * t]);
+            uint32_t a[2][4];
+            float sg[2][2];
 #pragma unroll
-            for (int mi = 0; mi < 2; ++mi) {
-                uint32_t a[4];
-                float sg[2];
+            for (int mi = 0; mi < 2; ++mi)
 #pragma unroll
                 for (int i = 0; i < 2; ++i) {
                     const int src = 16 * mi + 8 * i + r;
                     const uint32_t v0 = __shfl_sync(0xffffffffu, wa, src), v1 = __shfl_sync(0xffffffffu, wb, src);
-                    a[i] = (v0 >> (2 * t)) & 0x03030303u;
-                    a[2 + i] = (v1 >> (2 * t)) & 0x03030303u;
+                    a[mi][i] = (v0 >> (2 * t)) & 0x03030303u;
+                    a[mi][2 + i] = (v1 >> (2 * t)) & 0x03030303u;
                     const uint32_t sw = __shfl_sync(0xffffffffu, s[j], src);
-                    sg[i] = __half2float(__ushort_as_half((unsigned short) (h ? (sw >> 16) : (sw & 0xffff))));
+                    sg[mi][i] = __half2float(__ushort_as_half((unsigned short) (h ? (sw >> 16) : (sw & 0xffff))));
                 }
-                int d0 = 0, d1 = 0, d2 = 0, d3 = 0;
-                asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-                             : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
-                             : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(bw0), "r"(bw1));
-                acc[mi * 2][0][0] += sg[0] * (dd.x * (float) d0 - 1.5f * xx.x);
-                acc[mi * 2][0][1] += sg[0] * (dd.y * (float) d1 - 1.5f * xx.y);
-                acc[mi * 2][1][0] += sg[1] * (dd.x * (float) d2 - 1.5f * xx.x);
-                acc[mi * 2][1][1] += sg[1] * (dd.y * (float) d3 - 1.5f * xx.y);
+#pragma unroll
+            for (int cg = 0; cg < kTopGroups; ++cg) {
+                const int col = cg * 8 + r;
+                int bw0 = 0, bw1 = 0;
+                if (col < nc) {
+                    const int* q = reinterpret_cast<const int*>(x[col * NB + g].qs);
+                    bw0 = __ldg(q + t);
+                    bw1 = __ldg(q + 4 + t);
+                }
+                const float2 dd = *reinterpret_cast<const float2*>(&xdd[g][cg * 8 + 2 * t]);
+                const float2 xx = *reinterpret_cast<const float2*>(&xs[g][cg * 8 + 2 * t]);
+#pragma unroll
+                for (int mi = 0; mi < 2; ++mi) {
+                    int d0 = 0, d1 = 0, d2 = 0, d3 = 0;
+                    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                                 : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
+                                 : "r"(a[mi][0]), "r"(a[mi][1]), "r"(a[mi][2]), "r"(a[mi][3]), "r"(bw0), "r"(bw1));
+                    acc[cg][mi * 2][0][0] += sg[mi][0] * (dd.x * (float) d0 - 1.5f * xx.x);
+                    acc[cg][mi * 2][0][1] += sg[mi][0] * (dd.y * (float) d1 - 1.5f * xx.y);
+                    acc[cg][mi * 2][1][0] += sg[mi][1] * (dd.x * (float) d2 - 1.5f * xx.x);
+                    acc[cg][mi * 2][1][1] += sg[mi][1] * (dd.y * (float) d3 - 1.5f * xx.y);
+                }
             }
         }
     }
@@ -275,7 +289,9 @@ __global__ void __launch_bounds__(128) q80_screen_score_cols_kernel(const uint4*
 #pragma unroll
         for (int i = 0; i < 2; ++i)
 #pragma unroll
-            for (int cc = 0; cc < 2; ++cc) red[warp][2 * t + cc][16 * mi + 8 * i + r] = acc[mi * 2][i][cc];
+            for (int cc = 0; cc < 2; ++cc)
+#pragma unroll
+                for (int cg = 0; cg < kTopGroups; ++cg) red[warp][cg * 8 + 2 * t + cc][16 * mi + 8 * i + r] = acc[cg][mi * 2][i][cc];
     __syncthreads();
     const int row = tile * 32 + lane;
     for (int c = warp; c < nc; c += 4) {
