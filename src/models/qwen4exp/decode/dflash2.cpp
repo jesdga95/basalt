@@ -363,7 +363,7 @@ bool Dflash2Drafter::load(const FileRange& section, const Json& meta, const Mode
 }
 
 bool Dflash2Drafter::bind(const NativeHead* head, int64_t n_vocab, std::string& err) {
-    if (head == nullptr || !head->loaded() || !kernels::native_mmvq_supported(head->type())) {
+    if (head == nullptr || !head->loaded() || (head->i8() == nullptr && !kernels::native_mmvq_supported(head->type()))) {
         err = "dflash2: the target's head is not in a form the drafter reads";
         return false;
     }
@@ -381,6 +381,7 @@ bool Dflash2Drafter::bind(const NativeHead* head, int64_t n_vocab, std::string& 
         i8_scales_ = reinterpret_cast<const float*>(i8_codes_ + (((size_t) n_vocab * (size_t) n_embd_ + 15) & ~(size_t) 15));
         return true;
     }
+    if (head->weights() == nullptr) { err = "dflash2: the int8 head's top-k takes a 2048-wide model and top_k 16 or less"; return false; }
     logits_ = (float*) dev((size_t) B * n_vocab * 4, ok);
     lp_scr_ = (float*) dev(kernels::row_logprobs_scratch_floats(B, (int) n_vocab) * 4, ok);
     if (!ok) { err = "dflash2: out of device memory for the head's rows"; return false; }

@@ -21,20 +21,20 @@ public:
     NativeHead(const NativeHead&) = delete;
     NativeHead& operator=(const NativeHead&) = delete;
 
-    /// Allocates the head and queues its rows' read in `reads` (the caller's pass places them).
-    bool load(const std::vector<std::string>& shards, int64_t n_in, int64_t n_out, LoadPlan& reads, std::string& err);
-    /// The pack's head_i8 section (int8 rows rounded once from the BF16 head) into the W8A8 plane; after `load`. A pack
-    /// without the section leaves i8() null.
-    bool load_i8(const ModelFile& mf, LoadPlan& reads, std::string& err);
+    /// Allocates the head and queues its rows' read in `reads` (the caller's pass places them): the pack's head_i8
+    /// section (int8 rows rounded once from the BF16 head, the head's only form: weights() stays null) when it has one,
+    /// else output.weight's GGUF blocks.
+    bool load(const std::vector<std::string>& shards, const ModelFile& mf, int64_t n_in, int64_t n_out, LoadPlan& reads,
+              std::string& err);
     /// Once the rows have landed: the forms some kernels read are made from them (a Q8_0 head's bit planes, a Q6_K
     /// head's 2-bit copy).
     bool finish(std::string& err);
-    /// The bytes `load` uploads for `output.weight`, from the GGUF headers only.
-    static bool plan_bytes(const std::vector<std::string>& shards, uint64_t& out, std::string& err);
+    /// The bytes `load` uploads, from the headers only.
+    static bool plan_bytes(const std::vector<std::string>& shards, const ModelFile& mf, uint64_t& out, std::string& err);
     bool run(const float* mixed, float* logits, void* stream, std::string& err) const;
     uint64_t weight_bytes() const { return bytes_; }
-    bool loaded() const { return weights_ != nullptr; }
-    /// The GGUF blocks, for the verify window's multi-column head.
+    bool loaded() const { return weights_ != nullptr || i8_ != nullptr; }
+    /// The GGUF blocks, for the verify window's multi-column head (null for an int8 head).
     const void* weights() const { return weights_; }
     int type() const { return type_; }
     /// Bytes of one vocabulary row.
@@ -49,6 +49,7 @@ public:
     const void* i8() const { return i8_; }
 
 private:
+    bool load_i8(const ModelFile& mf, int64_t n_in, int64_t n_out, LoadPlan& reads, std::string& err);
     void* weights_ = nullptr;
     void* vproxy_ = nullptr;
     void* scratch_ = nullptr;

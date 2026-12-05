@@ -36,6 +36,7 @@ static uint64_t q4_row_bytes(int64_t n_in) { return (uint64_t) (n_in / 32) * 18;
 
 uint64_t MtpDrafter::bind_bytes(uint64_t head_row_bytes, int head_type, int64_t n_vocab) const {
     uint64_t bytes = head_logits_ ? 0 : (uint64_t) max_t_ * (uint64_t) n_vocab * sizeof(float);
+    if (head_type < 0) return bytes;   // an int8 head: the whole vocabulary on its rows, no subset
     const bool q4 = head_type == GGML_Q8_0 && q4_mode() > 0;
     if (q4 && q4_mode() == 2) return q4_ ? bytes : bytes + (uint64_t) n_vocab * q4_row_bytes(g_->n_embd);
     if (q4 && q4_mode() == 3 && basalt::kernels::q80_screen_supported((int) g_->n_embd))
@@ -143,8 +144,9 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
         basalt::log::info("basalt mtp", "draft head: the whole vocabulary through its 2-bit screen (%.1f MiB)",
                           (double) sb / 1048576.0);
     }
-    // the draft head's token subset, when the model file carries one
-    if (dhead_ == nullptr && !rows_mapped_ && !(q4 && q4_mode() == 2) && !screened) {
+    // the draft head's token subset, when the model file carries one (an int8 head drafts over the whole vocabulary
+    // on its rows: a subset would be a second copy of them)
+    if (head->i8() == nullptr && dhead_ == nullptr && !rows_mapped_ && !(q4 && q4_mode() == 2) && !screened) {
         std::vector<uint8_t> raw;
         if (read_file(draft_vocab_, raw) && raw.size() >= 4 && raw.size() % 4 == 0) {
             const int64_t n_raw = (int64_t) (raw.size() / 4);
