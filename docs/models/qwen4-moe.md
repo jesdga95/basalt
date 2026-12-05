@@ -51,8 +51,12 @@ pack, as do the top-k (1 to 10) and the hash constants of the n-gram embedding.
 
 The Qwen4-35B-A3B row is the released checkpoint's config; its indexer kernels are Flash-Next's 128-wide ones and its attention
 kernels Qwen4-MoE's 16-head ones. The routers have warp kernels for 512 or 256 experts and 10 or 8 picks, a generic kernel for any other.
-The 2048-wide shapes read their hyper-connections with the `hc8` kernels (int8 copies, two launches a read); the fused read, the mid
-chain and the other Flash-Next-only fast paths stay off for them. The drafter runs at their widths (its fused read stays Flash-Next's).
+The 2048-wide shapes read their hyper-connections from whichever form the pack holds, chosen at load from its sections: the
+`hc_fp8` rows (NInfer's FP8 mix chain, their only copy) or the `hc8` int8 copies (the fused read built at that width, two launches
+for a wide window). The output head comes from the `head_i8` rows when the pack has them, else from the GGUF `output.weight`
+(Q6_K or Q8_0); the dense projections from the `dense_i8` rows, else from the GGUF Q6_K or Q8_0 tensors. A pack holds each tensor
+in one form, and every form's kernels give a token the same bits at every window size. The fused read, the mid chain and the other
+Flash-Next-only fast paths stay off for these shapes. The drafter runs at their widths (its fused read stays Flash-Next's).
 
 ## Parity
 
