@@ -1060,6 +1060,131 @@ __device__ __forceinline__ float wide_tree(const float (&r)[4][Q]) {
     }
 }
 #endif
+// The same contract as dense_tc_wide_kernel without the partial-sum exchange: a warp is one column group and keeps all four
+// hb lane groups' sums of the layout's Q roles itself, so its tree runs on its own registers and a tile's warps never wait on
+// each other. Faster where the layout has many roles (kWideOne's 24: 2.1x on the 4096-in shape, 2.1x on the 512-out one); the
+// layouts of two roles keep the exchange form, whose four times as many warps hide the weight reads better.
+template<int Q, int TREE, int NW>
+__global__ void __launch_bounds__(NW * 32) dense_tc_wide_nb_kernel(PairMat m0, PairMat m1, const uint8_t* __restrict__ x,
+                                                               int n_in, int ncols, int nslot) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    extern __shared__ __align__(128) uint8_t smem[];
+    uint64_t* bar = reinterpret_cast<uint64_t*>(smem);
+    uint8_t* slots = smem + 128;
+    const int tid = threadIdx.x, wp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+    const int blk = (int) blockIdx.x, nblk = (int) gridDim.x;
+    const int nchunk = n_in / 512, nb32 = n_in / 32, row_bytes = n_in, stride = n_in + 16, tb = 16 * stride;
+    const int nt0 = (m0.n_out + 15) / 16, ntiles = nt0 + (m1.n_out + 15) / 16;
+    const int mine = blk < ntiles ? (ntiles - 1 - blk) / nblk + 1 : 0;
+    const size_t xrow = (size_t) nb32 * kQ81;
+    const int ngroups = (ncols + 7) / 8;
+    auto issue = [&](int i) {   // tile i of the block into slot i % nslot (the rows past n_out not copied)
+        const int tile = blk + i * nblk;
+        const bool second = tile >= nt0;
+        const PairMat& m = second ? m1 : m0;
+        const int lt = second ? tile - nt0 : tile;
+        const int nr = min(16, m.n_out - lt * 16);
+        const uint32_t sb = (uint32_t) __cvta_generic_to_shared(slots + (size_t) (i % nslot) * tb);
+        const uint32_t bb = (uint32_t) __cvta_generic_to_shared(bar + (i % nslot));
+        asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(bb), "r"((uint32_t) (nr * row_bytes)) : "memory");
+        // a row each into a padded stride: the eight rows a fragment read takes sit in different banks
+        for (int r = 0; r < nr; ++r)
+            asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
+                         ::"r"(sb + (uint32_t) (r * stride)), "l"(m.w + (size_t) (lt * 16 + r) * row_bytes), "r"((uint32_t) row_bytes), "r"(bb) : "memory");
+    };
+    if (tid == 0) {
+        for (int q = 0; q < nslot; ++q)
+            asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" ::"r"((uint32_t) __cvta_generic_to_shared(bar + q)));
+        asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+        for (int i = 0; i < nslot && i < mine; ++i) issue(i);
+    }
+    __syncthreads();
+    pdl_wait();
+    for (int i = 0; i < mine; ++i) {
+        const int tile = blk + i * nblk;
+        const bool second = tile >= nt0;
+        const PairMat& m = second ? m1 : m0;
+        const int row0 = (second ? tile - nt0 : tile) * 16;
+        {
+            uint32_t done = 0;
+            const uint32_t bb = (uint32_t) __cvta_generic_to_shared(bar + (i % nslot)), par = (uint32_t) (i / nslot) & 1u;
+            do {
+                asm volatile("{\n .reg .pred p;\n mbarrier.try_wait.parity.shared::cta.b64 p, [%1], %2;\n"
+                             " selp.u32 %0, 1, 0, p;\n}" : "=r"(done) : "r"(bb), "r"(par) : "memory");
+            } while (!done);
+        }
+        // rows past n_out read the slot's stale bytes: finite or not, they are never stored
+        const uint8_t* rowA = slots + (size_t) (i % nslot) * tb + g * stride;
+        const uint8_t* rowB = rowA + 8 * stride;
+        const float* scale = reinterpret_cast<const float*>(m.w + (size_t) m.n_out * row_bytes);
+        // a warp is a column group of 8: it keeps the partial sums of all four 32-value block lane groups hb of each of
+        // the layout's Q chunk roles, so the tree runs in its own registers and the warps never wait on each other
+        for (int cg = wp; cg < ngroups; cg += NW) {
+            const int nc = min(8, ncols - cg * 8);
+            const uint8_t* xg = x + (size_t) cg * 8 * xrow;
+            float acc[4][Q][4];
+#pragma unroll
+            for (int h = 0; h < 4; ++h)
+#pragma unroll
+                for (int q = 0; q < Q; ++q)
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) acc[h][q][e] = 0.0f;
+            for (int u0 = 0; u0 < nchunk; u0 += Q) {
+#pragma unroll
+                for (int q = 0; q < Q; ++q) {
+                    const int u = u0 + q;
+                    if (u >= nchunk) break;
+#pragma unroll
+                    for (int hb = 0; hb < 4; ++hb)
+#pragma unroll
+                        for (int i4 = 0; i4 < 4; ++i4) {
+                            const int k = 16 * u + 4 * hb + i4;
+                            uint32_t b0 = 0, b1 = 0;
+                            if (g < nc) {
+                                const uint8_t* xb = xg + ((size_t) g * nb32 + k) * kQ81;
+                                b0 = __ldg(reinterpret_cast<const unsigned int*>(xb + 4) + t);
+                                b1 = __ldg(reinterpret_cast<const unsigned int*>(xb + 20) + t);
+                            }
+                            float d8[2];
+#pragma unroll
+                            for (int e = 0; e < 2; ++e) {
+                                const int col = 2 * t + e;
+                                d8[e] = col < nc ? __low2float(__ldg(reinterpret_cast<const half2*>(
+                                                       xg + ((size_t) col * nb32 + k) * kQ81)))
+                                                 : 0.0f;
+                            }
+                            int d[4];
+                            mma_k32(d, ld32(rowA + 32 * k + 4 * t), ld32(rowB + 32 * k + 4 * t),
+                                    ld32(rowA + 32 * k + 16 + 4 * t), ld32(rowB + 32 * k + 16 + 4 * t), b0, b1);
+#pragma unroll
+                            for (int e = 0; e < 4; ++e) acc[hb][q][e] = fmaf(d8[e & 1], (float) d[e], acc[hb][q][e]);
+                        }
+                }
+            }
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                float r[4][Q];
+#pragma unroll
+                for (int h = 0; h < 4; ++h)
+#pragma unroll
+                    for (int q = 0; q < Q; ++q) r[h][q] = acc[h][q][e];
+                const int row = row0 + g + (e >= 2 ? 8 : 0), col = 2 * t + (e & 1);
+                if (col < nc && row < m.n_out)
+                    m.y[(size_t) (cg * 8 + col) * m.n_out + row] = __fmul_rn(wide_tree<Q, TREE>(r), __ldg(scale + row));
+            }
+        }
+        if (i == mine - 1) pdl_launch_dependents();
+        __syncthreads();   // every warp is done with the slot
+        if (tid == 0 && i + nslot < mine) {
+            asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+            issue(i + nslot);
+        }
+    }
+#elif defined(__CUDA_ARCH__)
+    __trap();
+#endif
+}
+
 template<int Q, int TREE, int NW>
 __global__ void __launch_bounds__(NW * 32) dense_tc_wide_kernel(PairMat m0, PairMat m1, const uint8_t* __restrict__ x,
                                                                int n_in, int ncols, int nslot) {
@@ -1320,8 +1445,27 @@ void launch(const void* w, const void* x, float* y, int n_in, int n_out, int nco
     }
 }
 
-// the wide int8-row launch (dense_tc_wide_kernel) of one matrix (m1.n_out 0) or a pair; the tree as the shape takes
+// the wide int8-row launch (dense_tc_wide_nb_kernel) of one matrix (m1.n_out 0) or a pair; the tree as the shape takes
 // it alone
+template<int Q, int TREE, int NW>
+void launch_wide_nb(PairMat m0, PairMat m1, const void* x, int n_in, int ncols, cudaStream_t s) {
+    const int tb = 16 * (n_in + 16), pb = 0, nslot = 128 + 2 * tb <= 99 * 1024 ? 2 : 1;
+    const int smem = 128 + pb + nslot * tb;
+    static std::atomic<bool> attr[64];
+    const int dev = opt_in_device("dense_tc_wide");
+    if (!attr[dev].load(std::memory_order_acquire)) {
+        opt_in_check(cudaFuncSetAttribute(dense_tc_wide_nb_kernel<Q, TREE, NW>, cudaFuncAttributeMaxDynamicSharedMemorySize, 99 * 1024),
+                     "dense_tc_wide");
+        attr[dev].store(true, std::memory_order_release);
+    }
+    int occ = 0;
+    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, dense_tc_wide_nb_kernel<Q, TREE, NW>, NW * 32, smem);
+    if (occ < 1) occ = 1;
+    const int ntiles = (m0.n_out + 15) / 16 + (m1.n_out + 15) / 16;
+    const int grid = ntiles < occ * sm_count() ? ntiles : occ * sm_count();
+    launch_pdl(dense_tc_wide_nb_kernel<Q, TREE, NW>, dim3((unsigned) grid), dim3(NW * 32), (size_t) smem, s, m0, m1,
+               (const uint8_t*) x, n_in, ncols, nslot);
+}
 template<int Q, int TREE, int NW>
 void launch_wide(PairMat m0, PairMat m1, const void* x, int n_in, int ncols, cudaStream_t s) {
     const int tb = 16 * (n_in + 16), pb = NW * Q * 512, nslot = 2 * (128 + pb + tb + 1024) <= 100 * 1024 ? 1 : 128 + pb + 2 * tb <= 99 * 1024 ? 2 : 1;
@@ -1352,7 +1496,7 @@ bool wide_ok(int type, const void* w, const void* x, int n_in) {
 // one matrix: the tree of the layout launch<kNativeI8Row> picks for the shape
 void launch_wide_one(const void* w, const void* x, float* y, int n_in, int n_out, int ncols, cudaStream_t s) {
     const PairMat m0{(const uint8_t*) w, y, kNativeI8Row, n_out}, m1{(const uint8_t*) w, y, kNativeI8Row, 0};
-    if (one_ok<kNativeI8Row>(w, n_in, n_out)) return launch_wide<6, kWideOne, 4>(m0, m1, x, n_in, ncols, s);
+    if (one_ok<kNativeI8Row>(w, n_in, n_out)) return launch_wide_nb<6, kWideOne, 4>(m0, m1, x, n_in, ncols, s);   // (24 roles a warp: no shared-memory exchange)
     if (2 * 16 * (n_in / 256) * Fmt<kNativeI8Row>::SB <= 90 * 1024) return two_ctas(2 * 8 * 512, n_in) ? launch_wide<2, kWideTile, 8>(m0, m1, x, n_in, ncols, s)
                                                          : launch_wide<2, kWideTile, 16>(m0, m1, x, n_in, ncols, s);
     const bool few = (n_out + 15) / 16 < sm_count();
