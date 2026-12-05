@@ -102,10 +102,12 @@ Concurrent greedy requests of 256 tokens, aggregate tok/s:
 | Qwen4-35B-A3B | 417 | 924 | 1,278 | 1,281 |
 | Qwen3.6-35B-A3B | | 1,362 | 2,266 | 2,084 |
 
-On the RTX 5060 Ti alone: 124 tok/s conversation, 200 structured output, 130 prose.
+On the RTX 5060 Ti alone (the same 5800XT / 64 GB DDR4-3200 system): 124 tok/s conversation, 200 structured
+output, 130 prose.
 
-Two RTX 5060 Ti at 180 W, layer split (`--gpu 0,1 --gpu-mode split --diag-gpu-cut 18`), `--kv int8`,
-`basalt-bench -r 2` (mean of two runs, `--max-context 8192`):
+Two RTX 5060 Ti 16 GB at 180 W on an AMD Ryzen 7 5800XT with 64 GB DDR4-3200, layer split
+(`--gpu 0,1 --gpu-mode split --diag-gpu-cut 18`), `--kv int8`, `basalt-bench -r 2` (mean of two runs,
+`--max-context 8192`):
 
 | Test | MTP | Drafter off | DFlash 2 (`--drafter dflash2`) |
 | --- | ---: | ---: | ---: |
