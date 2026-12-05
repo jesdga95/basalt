@@ -283,6 +283,23 @@ bool QfnEngine::kv_fit(basalt::core::SessionState& s, int64_t cells, std::string
     // (signed: below the reserve and the headroom the shrink frees the shortfall as well as the grow)
     int64_t room = (int64_t) free_b - ((int64_t) o.vram_reserve_mib << 20) - headroom;
     if (!shrink && add > room) { e.clear(); return false; }
+    // Slots running together keep every expert resident: the zero-doorbell windows hold a batch's whole draft rows, and one
+    // expert out of VRAM puts them back on the host-planned windows (kVerifyHostMaxT rows, no drafts at width). A grow past
+    // the free room waits instead (the pool preempts the newest slots, as for any refused fit); a lone slot's cells still
+    // take the cache's tail, so the longest context holds.
+    if (add > room && o.batch > 1 && ver.zero_doorbell() && xcache.segmented() && xcache.slots() >= (int64_t) host_res.size()) {
+        int others = 0;
+        for (int b = 0; b < o.batch; ++b) {
+            const basalt::core::SessionState& u = slot_state(b);
+            if (&u != &s && basalt::core::session_kv_cells(u) > 0) ++others;
+        }
+        if (others > 0) {
+            kv_short = true;
+            e = "elastic KV: +" + std::to_string(add >> 20) + " MiB of KV would take experts out of VRAM beside " +
+                std::to_string(others) + " other slots (" + std::to_string(room >> 20) + " MiB free above the reserve)";
+            return false;
+        }
+    }
     // new cells map beside the work in flight; only a cache that gives its tail waits for it (the exchanges write the tail)
     if (add > room && xcache.segmented() && !kv_drain(e)) return false;
     if (add > room && xcache.segmented()) {
