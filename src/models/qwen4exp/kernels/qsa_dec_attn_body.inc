@@ -1214,7 +1214,7 @@ void qsa_dec_attn(const float* q, const QsaAttnPools& pools, const int32_t* ids,
     a.xq = a.attn_gated != nullptr ? xq : nullptr;
     a.rot = rotate_out;
     const dim3 grid((unsigned) a.n_chunks, (unsigned) s.n_head_kv, (unsigned) n_q);
-    if (mode == 6) {   // NVFP4 stores rotated keys; the merge un-turns when the caller asks (rotate_out)
+    if (mode == 6) {   // NVFP4 codes: the caller keeps q and the codes in one space (rotated `--kv nvfp4`, unrotated `--kv nvfp4-direct`); the merge un-turns when the caller asks (rotate_out)
         constexpr size_t bytes = sizeof(ChunkSmem<6>);
         opt_in<6>(attn_chunk_v2<6, false>, bytes);
         launch_pdl(attn_chunk_v2<6, false>, grid, dim3(THREADS), bytes, st, a);
