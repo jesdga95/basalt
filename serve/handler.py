@@ -35,7 +35,7 @@ from serve.prompt import CTX_SLACK, PromptText, primed
 from serve.security import host_allowed, host_names_for, key_matches, origin_allowed, peer_of, remote_reason
 from serve.live import AnswerNowRefused
 from serve.monitor import clear as clear_monitor, gather
-from serve.router import Router
+from serve.router import POOL_PREFIX_CHARS, Router
 from serve.startup import RETRY_AFTER_S
 from serve.service import LOG_FIRST_LINES, LOG_MAX_LINES, QUEUE_BEAT_S, Service, _debug_req
 from serve.api.structured import anthropic_format, check_format
@@ -168,17 +168,23 @@ def make_handler(target: Service | Router):
         # request body's own field; the slot the engine runs a conversation in follows it.  The grok build CLI names
         # its conversations with x-grok-conv-id / x-grok-session-id on every request, to any base URL.  Deliberately
         # not here: x-client-request-id, which identifies one request and would give every turn a session of its own.
-        SESSION_HEADERS = ("x-llm-flow-id", "x-claude-code-session-id", "x-session-id", "x-session-affinity",
-                           "x-grok-conv-id", "x-grok-session-id")
+        SESSION_HEADERS = ("x-opencode-session-id", "x-opencode-session", "x-llm-flow-id", "x-claude-code-session-id",
+                           "x-session-id", "x-session-affinity", "x-grok-conv-id", "x-grok-session-id")
 
         def _session_id(self, req) -> str | None:
             """The conversation this request belongs to, or None when it names no session (admission is prompt-only)."""
-            for h in self.SESSION_HEADERS:
+            extra = getattr(router.shared, "session_headers", ())
+            headers = (*extra, *(h for h in self.SESSION_HEADERS if h not in extra)) if extra else self.SESSION_HEADERS
+            for h in headers:
                 v = (self.headers.get(h) or "").strip()
                 if v:
                     return v
             v = req.get("session_id") if isinstance(req, dict) else None
             return v if isinstance(v, str) and v else None
+
+        def _pin_session(self) -> bool:
+            """Per-request opt-in (`x-session-conversations: 1`): keep this session pinned to a single slot."""
+            return (self.headers.get("x-session-conversations") or "").strip() == "1"
 
         def log_message(self, fmt, *args):
             pass
@@ -322,24 +328,41 @@ def make_handler(target: Service | Router):
                 self._watch_client(self.cancel)
             return self.cancel
 
-        def _take_turn(self, stream: bool = False) -> None:
+        def _take_turn(self, stream: bool = False, *, messages=None, prompt: str = "") -> None:
             """Wait for this request's model to be loaded and its turn to come, which may take a swap. A stream gets
             its headers and keep-alives while it waits; a client that leaves gives its place up (ClientGone)."""
-            self.turn = router.join(self.svc)
-            if router.wait(self.turn, 0):
-                return
-            cancel, beat = self._client_cancel(), time.monotonic()
-            while not router.wait(self.turn, TURN_POLL_S):
-                if cancel.is_set():
-                    raise ClientGone
-                if stream and time.monotonic() - beat >= QUEUE_BEAT_S:
-                    beat = time.monotonic()
-                    try:
-                        self._sse()
-                        self.wfile.write(b": keep-alive\n\n")
-                        self.wfile.flush()
-                    except OSError:
-                        raise ClientGone from None
+            live = self.live
+            prefix = ""
+            if live is not None and not live.session and self.svc in router.pools:
+                if messages is None:
+                    prefix = "text\n" + prompt[:POOL_PREFIX_CHARS]
+                else:
+                    # Each message has its own boundary so adding turns preserves the earlier prefix.
+                    chunks = ["chat\n"]
+                    remaining = POOL_PREFIX_CHARS - len(chunks[0])
+                    for message in messages:
+                        chunk = json.dumps(message, sort_keys=True, ensure_ascii=False)[:remaining] + "\n"
+                        chunks.append(chunk)
+                        remaining -= len(chunk)
+                        if remaining <= 0:
+                            break
+                    prefix = "".join(chunks)
+            self.turn = router.join(self.svc, generation=live is not None, session=live.session if live else None,
+                                    prefix=prefix)
+            if not router.wait(self.turn, 0):
+                cancel, beat = self._client_cancel(), time.monotonic()
+                while not router.wait(self.turn, TURN_POLL_S):
+                    if cancel.is_set():
+                        raise ClientGone
+                    if stream and time.monotonic() - beat >= QUEUE_BEAT_S:
+                        beat = time.monotonic()
+                        try:
+                            self._sse()
+                            self.wfile.write(b": keep-alive\n\n")
+                            self.wfile.flush()
+                        except OSError:
+                            raise ClientGone from None
+            self.svc = self.turn.replica
 
         def _watch_client(self, cancel: threading.Event) -> None:
             """Cancel the request when its client hangs up, polling every 0.5 s: a readable socket with nothing to
@@ -501,7 +524,8 @@ def make_handler(target: Service | Router):
                                 return
                         else:
                             svcs = list(router.services) if hasattr(router, "services") else [router.shown()]
-                        entries = [(router.metrics(s, model_queue=True), s.prom_snapshot()) for s in svcs]
+                        snap_of = router.prom_snapshot if hasattr(router, "prom_snapshot") else lambda s: s.prom_snapshot()
+                        entries = [(router.metrics(s, model_queue=True), snap_of(s)) for s in svcs]
                         body = render_prometheus(entries).encode("utf-8")
                         self.send_response(200)
                         self.send_header("Content-Type", PROM_CT)
@@ -616,7 +640,7 @@ def make_handler(target: Service | Router):
                 self.svc = router.shown()
                 try:
                     self._take_turn()
-                    self.svc.load()
+                    router.load(self.svc)
                     self._json(200, {"status": "loaded"})
                 except (GpuBusy, EngineDied) as e:
                     self._json(503, {"error": {"type": "server_error", "message": str(e)}})
@@ -654,9 +678,9 @@ def make_handler(target: Service | Router):
                         result = router.unload(target)
                         if result == "busy":
                             raise ModelBusy("a request is running or queued")
-                    elif target.loading:                 # a load in progress: wait for it like any request
+                    elif target in router.pools or target.loading:                 # a load in progress: wait for it like any request
                         self._take_turn()
-                        target.load()
+                        router.load(target)
                         result = "loaded"
                     else:
                         self._take_turn()                # another model's turn: this load waits for it
@@ -996,7 +1020,7 @@ def make_handler(target: Service | Router):
             stop_strings(req)                                 # likewise a bad stop
             self._open_live("chatcmpl-" + uuid.uuid4().hex[:24], req)
             req[LOGPROBS_KEY] = checked_logprobs(req)         # and a bad logprobs / top_logprobs
-            self._take_turn(bool(req.get("stream")))
+            self._take_turn(bool(req.get("stream")), messages=messages)
             self.svc.load()
             req[BIAS_KEY] = checked_bias(req, self.svc.engine)     # a bad logit_bias is a 400 before streaming
             ids, thinking, max_new = self.svc.prepare(messages, tools, kw, max_new, force=force,
@@ -1005,7 +1029,8 @@ def make_handler(target: Service | Router):
             cancel = self._client_cancel()
             chunks = primed(self.svc.monitor.capture(
                 openai_chunks(self.svc, req, ids, thinking, tools, max_new, cancel, force=force,
-                              session=self._session_id(req), live=self.live, include_usage=include_usage), "openai"), ids)
+                              session=self._session_id(req), live=self.live, include_usage=include_usage,
+                              pin_session=self._pin_session()), "openai"), ids)
             if not req.get("stream"):
                 return self._json(200, openai_collect(chunks))
             self._sse()
@@ -1043,7 +1068,8 @@ def make_handler(target: Service | Router):
                 yield from asm.start()
                 done = None
                 with closing(self.svc.run(ids, thinking, tools, max_new, req, cancel, force=force,
-                                          session=self._session_id(req), live=self.live)) as inference:
+                                          session=self._session_id(req), live=self.live,
+                                          pin_session=self._pin_session())) as inference:
                     for kind, x in inference:
                         if kind == "ping":
                             yield None
@@ -1179,7 +1205,7 @@ def make_handler(target: Service | Router):
             except ValueError as e:
                 raise ResponsesError(str(e), "stop") from None
             self._open_live(responses_api.new_id("resp"), req)
-            self._take_turn(bool(req.get("stream")))
+            self._take_turn(bool(req.get("stream")), messages=messages)
             self.svc.load()
             try:
                 ids, thinking, max_new = self.svc.prepare(messages, tools, kw, req.get("max_output_tokens") or 0, force=force,
@@ -1299,7 +1325,7 @@ def make_handler(target: Service | Router):
                 sampling["stop"] = stop
             sampling[BIAS_KEY] = checked_bias(req, self.svc.engine)
             self._open_live("cmpl-" + uuid.uuid4().hex[:24], req)
-            self._take_turn(bool(req.get("stream")))
+            self._take_turn(bool(req.get("stream")), prompt=prompt)
             self.svc.load()
             ctx = self.svc.engine.max_context
             if ctx <= 0:
@@ -1393,7 +1419,7 @@ def make_handler(target: Service | Router):
             if trim_stop is not None and not isinstance(trim_stop, bool):
                 raise ValueError("trim_stop: true or false")
             self._open_live("kcpp-" + uuid.uuid4().hex[:24], req)
-            self._take_turn(kobold_stream)
+            self._take_turn(kobold_stream, prompt=prompt)
             self.svc.load()
             ctx = self.svc.engine.max_context
             if ctx <= 0:
@@ -1494,7 +1520,7 @@ def make_handler(target: Service | Router):
             req[LOGPROBS_KEY] = checked_logprobs(req)         # Basalt's logprobs, as Chat Completions takes them
             stop_strings(req)                                 # likewise a bad stop
             self._open_live("msg_" + uuid.uuid4().hex[:24], req)
-            self._take_turn(bool(req.get("stream")))
+            self._take_turn(bool(req.get("stream")), messages=messages)
             self.svc.load()
             ids, thinking, max_new = self.svc.prepare(messages, tools, kw, max_new, force=force,
                                                  image_access=self._image_access())
@@ -1502,7 +1528,8 @@ def make_handler(target: Service | Router):
             cancel = self._client_cancel()
             events = primed(self.svc.monitor.capture(
                 anthropic_events(self.svc, req, ids, thinking, tools, max_new, cancel, force=force,
-                                  session=self._session_id(req), live=self.live), "anthropic"), ids)
+                                  session=self._session_id(req), live=self.live,
+                                  pin_session=self._pin_session()), "anthropic"), ids)
             if not req.get("stream"):
                 return self._json(200, anthropic_collect(events))
             self._sse()

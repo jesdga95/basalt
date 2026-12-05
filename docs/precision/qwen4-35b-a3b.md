@@ -6,7 +6,10 @@ What the `qwen4exp` pack of Qwen4-35B-A3B costs against the BF16 model. Where ea
 
 - **Drafting:** greedy output with a drafter on is bitwise identical to plain decoding at the same expert placement. The
   drafter's VRAM can shrink the expert cache, and an expert computed on the CPU rounds differently from the GPU, so where
-  not every expert is resident a greedy reply can fork after some tokens.
+  not every expert is resident a greedy reply can fork after some tokens. The DFlash 2 drafter with the pack's draft
+  vocabulary proposes only the listed and context-row tokens: their logits are bitwise the whole head's
+  (`native_q8_0_mmvq_rows`), normalized over the scored rows, ties ranked by column. Only the proposals change; the
+  target still verifies every proposal.
 - **Batching:** every slot's tokens are bitwise its tokens alone (`tools/batch_identity.py` at 2, 8, 16 and 64 slots).
 
 ## Where each stage rounds
@@ -19,7 +22,8 @@ What the `qwen4exp` pack of Qwen4-35B-A3B costs against the BF16 model. Where ea
 | Hyper-connections | int8 copy, one fp16 scale per 32 inputs (`hc8`) |
 | n-gram table (PLE) | Q8_0 |
 | Output head, token embedding | Q8_0 |
-| Drafter | Q8_0 and BF16 dense; Q2_0 experts |
+| MTP drafter | Q8_0 and BF16 dense; Q2_0 experts |
+| DFlash 2 drafter | q, k, v, o, gate, up, down NVFP4 (rounded at load from their Q8_0); fc and convolutions Q8_0; selector BF16 (drafts only: the target verifies every draft; the VRAM freed can move expert and KV placement) |
 | KV cache | fp16 (default) or int8 |
 
 ## Quality against BF16

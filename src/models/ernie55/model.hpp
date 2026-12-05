@@ -35,7 +35,7 @@ struct DevTensor {
 
 constexpr int kMaxSecondCards = 3;
 constexpr int64_t kDefaultContext = 8192;
-constexpr uint64_t kExpertLendSegment = 256ull << 20;
+constexpr uint64_t kExpertLendSegment = 128ull << 20;
 constexpr uint64_t kEmbdMapAlign = 64ull << 10;   ///< a file view's offset alignment (a page on every system)
 
 class ErnieModel final : public model::LoadedModel, public model::SplitHooks {

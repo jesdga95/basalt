@@ -11,6 +11,7 @@
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_k8v5.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
 #include "basalt/models/qwen4exp/prefill/gemm.hpp"
@@ -56,7 +57,10 @@ void take_stage(Alloc& o, const core::SessionState& ss, const basalt::kernels::Q
     const core::QsaState& q0 = ss.qsa_states[ss.qsa_primary()];
     if (q0.kv_mode != 1) return;
     const size_t rows = (size_t) q0.n_pages * s.n_head_kv * s.page_size;
-    if (q0.kv_q4) {
+    if (q0.kv_k8v5) {
+        st.k_q80 = o.take<uint8_t>(rows * basalt::kernels::kv_k8v5_key_bytes_per_head((int) s.head_dim), ok);
+        st.v_q51 = o.take<uint8_t>(rows * basalt::kernels::kv_k8v5_value_bytes_per_head((int) s.head_dim), ok);
+    } else if (q0.kv_q4) {
         st.k_q4 = o.take<uint8_t>(rows * basalt::kernels::kv_q4_bytes_per_head((int) s.head_dim), ok);
         st.v_q4 = o.take<uint8_t>(rows * basalt::kernels::kv_q4_bytes_per_head((int) s.head_dim), ok);
     } else if (q0.kv_int8) {
@@ -72,7 +76,7 @@ void take_stage(Alloc& o, const core::SessionState& ss, const basalt::kernels::Q
 basalt::kernels::QsaAttnPools pools_of(const basalt::kernels::KvHostPools& h, const int32_t* table) {
     basalt::kernels::QsaAttnPools p;
     p.k_pool = h.k_pool; p.v_pool = h.v_pool; p.k_q = h.k_q; p.v_q = h.v_q; p.k_scale = h.k_scale; p.v_scale = h.v_scale;
-    p.k_q4 = h.k_q4; p.v_q4 = h.v_q4;
+    p.k_q4 = h.k_q4; p.v_q4 = h.v_q4; p.k_q80 = h.k_q80; p.v_q51 = h.v_q51;
     p.page_table = table;
     return p;
 }
@@ -199,16 +203,18 @@ size_t group_rows_cap(size_t T) {
 }
 MoeBufs moe_bufs(size_t T, int64_t n_expert, bool fused, bool fp4_fused) {
     if (fp4_fused) {
-        const size_t ts = (size_t) std::min<int64_t>((int64_t) T, std::max<int64_t>(stream_all_min(), FP4_MIN_TOKENS) - 1);
+        // MMQ runs only on chunks below FP4_MIN_TOKENS (fp4_fused_layout guarantees fp4_every_layer());
+        // chunks in [FP4_MIN_TOKENS, stream_all_min()) run Group::compute_fp4 using fp4_x_bytes/fp4_h_bytes/gr.
+        const size_t qt = (size_t) std::min<int64_t>((int64_t) T, FP4_MIN_TOKENS - 1);
         const size_t gr = group_rows_cap(T);
         const size_t grp_b = al256(fused::group_bytes((int64_t) (T * K), (int) n_expert)) +
                              al256(2 * (size_t) (n_expert + 1) * sizeof(int32_t));
-        const size_t gu_f = std::max<size_t>(ts * K * 2 * FF, (grp_b + 3) / 4);
-        const size_t h_f = std::max({ts * K * FF, gr * FF, (T * K * FF * sizeof(uint16_t) + 3) / 4});
-        const size_t xq = std::max<size_t>(mmq::q8_bytes((int64_t) (ts * K), N), fp4_x_bytes(T, n_expert));
+        const size_t gu_f = std::max<size_t>(qt * K * 2 * FF, (grp_b + 3) / 4);
+        const size_t h_f = std::max({qt * K * FF, gr * FF, (T * K * FF * sizeof(uint16_t) + 3) / 4});
+        const size_t xq = std::max<size_t>(mmq::q8_bytes((int64_t) (qt * K), N), fp4_x_bytes(T, n_expert));
         const size_t hq_fused = al256(fp4::a4_bytes((int64_t) (T * K), FF, (int) n_expert)) +
                                 al256(fp4::scale_count((int64_t) (T * K), (int) n_expert) * sizeof(float));
-        const size_t hq = std::max({mmq::q8_bytes((int64_t) (ts * K), FF), fp4_h_bytes(gr), hq_fused});
+        const size_t hq = std::max({mmq::q8_bytes((int64_t) (qt * K), FF), fp4_h_bytes(gr), hq_fused});
         return {gu_f, h_f, xq, hq};
     }
     if (!fused) {

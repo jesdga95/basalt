@@ -471,17 +471,22 @@ public:
         return true;
     }
 
-    /// An idle batch slot's conversation, out of VRAM: kept whatever the byte budget (the caller has admitted its
-    /// RAM), at most `keep` of them; the longest parked leaves first (to the tier below when spilling).
+    /// An idle batch slot's conversation, out of VRAM: kept up to `keep` slots regardless of the byte budget (the caller
+    /// has admitted its RAM), and when the cache is enabled (`conversation-cache-mib > 0`) up to `max(keep, slots_)`
+    /// distinct conversations within `budget_` so serial multi-session workflows (e.g. planner/worker hand-offs with
+    /// `max-running=1`) keep waiting conversations parked; the longest parked leaves first (to disk when spilling).
     void put_slot(SavedConversation&& image, size_t keep) {
         drop_superseded(image.live.ids, image.live.imgs, image.checkpoints, image.cvec);
-        while (slot_count_ > 0 && slot_count_ >= keep && evict_oldest(true)) {}
-        if (keep == 0) {
+        const size_t limit = keep == 0 ? 0 : (enabled() ? std::max(keep, slots_) : keep);
+        const size_t n = image.bytes();
+        while (slot_count_ > 0 &&
+               (slot_count_ >= limit || (enabled() && slot_count_ >= keep && slot_bytes_ + n > budget_)) &&
+               evict_oldest(true)) {}
+        if (limit == 0) {
             if (spill_) spilled_.push_back(std::move(image));
             return;
         }
         image.from_slot = true;
-        const size_t n = image.bytes();
         entries_.push_back(std::move(image));
         bytes_ += n;
         slot_bytes_ += n;

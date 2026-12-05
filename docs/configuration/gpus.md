@@ -4,12 +4,12 @@ Three settings say how a run uses its cards. The engine never picks a mode or a 
 the proportions, and a mode the model cannot run, or a card that would hold nothing, is refused with the reason before the load.
 
 They mean the same in the server (`"gpu"`, `"gpu-mode"` and `"gpu-share"` in a model entry, or `--gpu`, `--gpu-mode`, `--gpu-share`),
-in `basalt` itself, in `basalt-bench` and in `basalt-probe`.
+in `basalt` itself, in `basalt-bench` and in `basalt-probe`. The server also supports `gpu-mode pool`.
 
 | Setting | Values | Default |
 | --- | --- | --- |
 | `gpu` | a number (`0`), a list (`0,1`, `1,0,2`) or `all` | GPU 0 alone; one warning at start names the other visible cards (only when `gpu` is unset) |
-| `gpu-mode` | `peer`, `split`, `tensor` | none; required when `gpu` names two or more cards, an error with one |
+| `gpu-mode` | `peer`, `split`, `tensor`, `pool` (server) | none; required when `gpu` names two or more cards, an error with one |
 | `gpu-share` | one positive number per card, in the order of `gpu` (`3,1`) | by the mode ([shares](#shares)); an error with one card |
 
 - Cards are numbered as `nvidia-smi` numbers them. The first card listed is the main card; `all` is every visible card in order, so
@@ -50,6 +50,20 @@ the shares, and checks the model's modes without loading it.
 
 A mode a model refuses is an error that names the modes it runs, for example `gpu-mode split: DeepSeek-V4.1-Flash does not run it; it runs
 peer`. More cards than a mode takes is refused with the most it takes. One mode per run.
+
+## Request pooling
+
+With `basalt serve --gpu 0,1 --gpu-mode pool`, the server runs one single-GPU engine per selected card. In a config file
+set `"gpu": "0,1", "gpu-mode": "pool"` in the model entry. `gpu: all` uses every visible card. Each card needs room for
+its own model and KV cache. Slot limits such as `parallel` and `max-running` apply per replica. Pool mode has no
+`gpu-share` setting.
+
+Clients use the same model alias for every request. The server sends each request to the replica with the fewest
+outstanding requests when it has no affinity. A session ID keeps the conversation on the last replica that served it.
+Without a session ID, the server prefers the replica with the longest recently seen prompt prefix. Both preferences
+yield when the preferred replica has at least two more outstanding requests than the least busy replica. Each response
+is generated on one GPU, so higher throughput comes from concurrent requests. `/metrics` reports the aggregate generation rate and each replica's
+GPU and state. When the router switches to another configured model, it waits for requests on every replica to finish.
 
 ## Shares
 

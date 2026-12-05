@@ -239,7 +239,25 @@ __device__ __forceinline__ void kv_post_dev(const QsaDecKvPost& a, int n, int n_
         rope_row<TAB>(row, a.pos_k[t * (a.pos_stride > 0 ? a.pos_stride : n_kv) + h], d, ra);
         const float y = row[d];
         const float v = a.vcur[((size_t) t * n_kv + h) * HD + d];
-        if (a.k_q4 != nullptr) {
+        if (a.k_q80 != nullptr) {
+            float kv[] = {y, v};
+            fwht_row(kv, row, d);
+            kp[d] = kv[0];
+            const int b32 = d / K8V5_BLOCK, lane = d % K8V5_BLOCK;
+            const long long blk = pos / page_size;
+            const long long page = (long long) __ldg(a.page_table + blk);
+            const long long rowp = (page * n_kv + h) * page_size + (pos % page_size);
+            const long long hrow = (blk * n_kv + h) * page_size + (pos % page_size);
+            uint16_t kd;
+            const int8_t kq = kv8_q8_lane(kv[0], kd);
+            if (page >= 0) kv8_store_q8(reinterpret_cast<block_q8_0_kv*>(a.k_q80 + (uint64_t) rowp * kv8_key_bytes(HD)) + b32, lane, kd, kq);
+            if (a.host.k_q80 != nullptr) kv8_store_q8(reinterpret_cast<block_q8_0_kv*>(a.host.k_q80 + (uint64_t) hrow * kv8_key_bytes(HD)) + b32, lane, kd, kq);
+            uint16_t vd, vm;
+            uint32_t vqh;
+            const uint8_t vbyte = kv8_q5_lane(kv[1], vd, vm, vqh);
+            if (page >= 0) kv8_store_q5(reinterpret_cast<block_q5_1_kv*>(a.v_q51 + (uint64_t) rowp * kv8_value_bytes(HD)) + b32, lane, vd, vm, vqh, vbyte);
+            if (a.host.v_q51 != nullptr) kv8_store_q5(reinterpret_cast<block_q5_1_kv*>(a.host.v_q51 + (uint64_t) hrow * kv8_value_bytes(HD)) + b32, lane, vd, vm, vqh, vbyte);
+        } else if (a.k_q4 != nullptr) {
             float kv[] = {y, v};
             fwht_row(kv, row, d);
             kp[d] = kv[0];
@@ -317,6 +335,7 @@ __global__ void __launch_bounds__(THREADS) kv_post_kernel(QsaDecKvPost a, int n,
 // the per-sequence fields of a post call, from a slot
 __device__ __forceinline__ void take_slot(QsaDecKvPost& a, const QsaSegSlot& sl) {
     a.k_q = sl.k_q; a.v_q = sl.v_q; a.k_scale = sl.k_scale; a.v_scale = sl.v_scale;
+    a.k_q80 = sl.k_q80; a.v_q51 = sl.v_q51;
     a.k_pool = sl.k_pool; a.v_pool = sl.v_pool; a.page_table = sl.page_table;
     a.host = sl.host; a.tail = sl.tail; a.dead = sl.dead; a.pooled = sl.pooled; a.block_pos = sl.block_pos;
     a.max_cells = sl.max_cells;

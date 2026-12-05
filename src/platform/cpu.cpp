@@ -230,12 +230,23 @@ std::vector<std::vector<int>> cpu_l3_groups() {
 }
 
 bool pin_thread_to_cpus(std::thread& th, const std::vector<int>& cpus) {
-    (void) th;
-    (void) cpus;
-    return false;
+    if (!th.joinable() || cpus.empty() || cpus.front() < 0) return false;
+    const int group = cpus.front() / 64;
+    if (group >= GetActiveProcessorGroupCount()) return false;
+    GROUP_AFFINITY affinity{};
+    affinity.Group = static_cast<WORD>(group);
+    for (int cpu : cpus) {
+        if (cpu < 0 || cpu / 64 != group) return false;
+        affinity.Mask |= KAFFINITY(1) << (cpu % 64);
+    }
+    return SetThreadGroupAffinity(th.native_handle(), &affinity, nullptr) != 0;
 }
 
-int current_cpu() { return -1; }
+int current_cpu() {
+    PROCESSOR_NUMBER cpu{};
+    GetCurrentProcessorNumberEx(&cpu);
+    return cpu.Group * 64 + cpu.Number;
+}
 
 #else
 // --------------------------------------------------------------------------------------------- Linux

@@ -503,6 +503,10 @@ bool PeerExperts::fetched(int64_t expert) const {
     return false;
 }
 
+bool PeerExperts::fetch_busy() const {
+    return scratch_used_ > 0 && fetch_ev_ != nullptr && cudaEventQuery(fetch_ev_) == cudaErrorNotReady;
+}
+
 bool PeerExperts::plan_fetched(const int32_t* ids, int64_t n, const int32_t* kind, std::string& err) {
     Meta& m = *(Meta*) h_fplan_;
     int groups = 0, rows = 0;

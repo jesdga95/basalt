@@ -6,6 +6,7 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_read.hpp"
 #include "qfn_session.hpp"
+#include "slot_read.hpp"
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -37,6 +38,7 @@ void QfnEngine::make_view(basalt::core::SessionState& v, int b, size_t stage) {
 
 // a request that starts at position 0 finds the slot's state as a new sequence's: zeroed, on every stage
 bool QfnEngine::zero_slot(int b, std::string& e) {
+    if (solo_b_ == b && !ver.wait_commit(e)) return false;
     if (!mrope_host.empty() && !vis_set(b, {}, false, e)) return false;
     const size_t n_stage = bslot_ss.empty() ? stages.size() + 1 : bslot_ss.size();
     for (size_t k = 0; k < n_stage; ++k) {
@@ -48,6 +50,13 @@ bool QfnEngine::zero_slot(int b, std::string& e) {
             e = std::string("zeroing slot ") + std::to_string(b) + "'s state: " + cudaGetErrorString(cudaGetLastError());
             return false;
         }
+    }
+    // A subsequent solo_leave() writes solo_bound_'s PLE window back to slot_state(solo_b_); clear it here so a
+    // previous conversation's last tokens do not leak into the new conversation's prefill.
+    if (solo_bound_ != nullptr && solo_bound_ != &ss && solo_b_ == b) {
+        solo_bound_->ple_prev[0] = -1;
+        solo_bound_->ple_prev[1] = -1;
+        solo_bound_->ple_token = -1;
     }
     return true;
 }
@@ -298,12 +307,6 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
     const bool own_table = vis_rope_offset(b) != 0;
     if (mtp_on) mtp.set_rope_offset(mtp.main_store(), vis_rope_offset(b));   // the read's draft rows: the main sequence
     read_no_split_ = own_table || sp.embd_rows != nullptr;
-    struct Unselect {
-        QfnEngine& x;
-        bool on;
-        ~Unselect() { if (on) x.vis_unselect(); }
-    } unselect{*this, own_table};
-    if (own_table) vis_select(b);
     make_view(view, b);
     sp.set_session(view);   // (it waits for the last read's warm-up of the PLE rows: the tokens below may go)
     // a layer split's later stages read into the slot's own state on their cards too, not their solo session
@@ -322,6 +325,7 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
             mtp.begin_request(ids, last + 1);
         }
     }
+    if (df_on && !reading_.count(b)) dflash2.note_prompt(ids32, last + 1);   // its words the draft list lacks
     df_read_sess = b;
     reading_.insert(b);
     sp.should_stop = [&] { return r.stop && r.stop(); };
@@ -334,27 +338,26 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
     // a short part (the new message of a chat that continues from a checkpoint, the assistant header) goes through the verify
     // windows, S tokens at a time: the batched path has a high fixed cost per run however few tokens it has, and lends slots it must
     // refill after. A part with picture rows needs the batched path, and so does one read while other slots decode in batch windows.
-    if (self != nullptr && r.n_tokens <= o.short_read && read_windows_ok(r.pos, r.pos + r.n_tokens)) {
+    const bool window = self != nullptr && r.n_tokens <= o.short_read && read_windows_ok(r.pos, r.pos + r.n_tokens);
+    const auto read_window = [&] {
         // the windows read with the whole expert cache: an earlier part's loan (it stays out between the batched parts)
         // goes back first, as at the prompt's end - the solo windows' room is drained from a cache with no loan out
         QfnRead back(*this, nullptr, nullptr, 0);
-        if (!back.finish(e)) {
-            sp.should_stop = nullptr;
-            read_no_split_ = false;
-            return 1;
-        }
-        const bool wok = read_windows(*self, ids, r.pos, r.pos + r.n_tokens, r, e);
-        sp.should_stop = nullptr;
-        read_no_split_ = false;
-        return wok ? 0 : 1;
-    }
-    QfnRead rd(*this, &view, ids, last);
-    const bool ok = rd.read(r.pos, r.pos + r.n_tokens, [&](int64_t done) { if (r.progress) r.progress((int) (done - r.pos)); }, e);
+        return back.finish(e) && read_windows(*self, ids, r.pos, r.pos + r.n_tokens, r, e);
+    };
+    const auto read_prompt = [&] {
+        QfnRead rd(*this, &view, ids, last);
+        const bool ok = rd.read(r.pos, r.pos + r.n_tokens, [&](int64_t done) { if (r.progress) r.progress((int) (done - r.pos)); }, e);
+        // the read advanced the PLE hash's token window on the view: it is the slot's
+        slot.ple_prev[0] = view.ple_prev[0];
+        slot.ple_prev[1] = view.ple_prev[1];
+        slot.ple_token = view.ple_token;
+        return ok;
+    };
+    const bool ok = slot_read_with_mrope(window, own_table, [&](bool select) {
+        if (select) vis_select(b); else vis_unselect();
+    }, read_window, read_prompt);
     sp.should_stop = nullptr;
-    // the read advanced the PLE hash's token window on the view: it is the slot's
-    slot.ple_prev[0] = view.ple_prev[0];
-    slot.ple_prev[1] = view.ple_prev[1];
-    slot.ple_token = view.ple_token;
     read_no_split_ = false;
     return ok ? 0 : 1;
 }

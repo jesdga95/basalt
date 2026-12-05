@@ -1465,7 +1465,7 @@ bool GlmForward::mlp(int layer, const float* normed, int T, std::string& err) {
             }
         core::ExpertTier::Lookup lk;
         if (!tier->lookup(tlayer, uniq, nu, lk, err)) return false;
-        const int n_fetched = tier->fetch(tlayer, lk);   // the pinned misses the card's link copies in
+        const int n_fetched = tier->fetch(tlayer, lk, use);   // the pinned misses the card's link copies in
         // The peer's plan, raised before its rows are needed and before the pool starts: entry t * K + k of the block,
         // 0 not its expert, 2 one of the experts it holds, 3 one the tier is copying into its scratch slots. A pick
         // the router dropped has no source at all, so the peer is told nothing about it.

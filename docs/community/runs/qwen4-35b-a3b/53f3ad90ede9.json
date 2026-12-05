@@ -1,0 +1,36 @@
+{
+  "submitter": "Libexx",
+  "date": "2026-12-04",
+  "commit": "e351dc1fae",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5080 Laptop GPU",
+      "vram_gib": 16,
+      "power_w": 130,
+      "pcie": "5.0 x8",
+      "h2d_gbps": 28.7
+    }
+  ],
+  "ram_gib": 30,
+  "cpu": "Intel Core Ultra 9 275HX, 24 cores",
+  "ram_gbps": 76.1,
+  "os": "Linux",
+  "quant": "unknown",
+  "kv": "int8",
+  "prefill_16k_tps": 6567.9,
+  "prefill_64k_tps": 6475.8,
+  "decode_tps": 322.8,
+  "decode_conv_tps": 196.0,
+  "decode_struct_tps": 431.0,
+  "decode_prose_tps": 170.5,
+  "accept_conv_pct": 67.1,
+  "accept_struct_pct": 95.2,
+  "accept_prose_pct": 62.6,
+  "draft_len_conv": 1.9,
+  "draft_len_struct": 6.6,
+  "draft_len_prose": 1.4,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8",
+  "notes": "Laptop: MSI vector 17 A2XW"
+}

@@ -271,6 +271,23 @@ bool flatten_union(const JsonValue* params, JsonValue& out) {
     return true;
 }
 
+void mark_any_order_node(SchemaNode& node) {
+    if ((node.kind == SchemaNode::Object || node.kind == SchemaNode::AllOf) && !node.keys_in_order)
+        node.keys_any_order = true;
+    for (auto& prop : node.properties)
+        if (prop.schema) mark_any_order_node(*prop.schema);
+    if (node.additional_properties) mark_any_order_node(*node.additional_properties);
+    if (node.items) mark_any_order_node(*node.items);
+    for (auto& child : node.children)
+        if (child) mark_any_order_node(*child);
+}
+
+void mark_any_order(SchemaDocument& doc) {
+    if (doc.root) mark_any_order_node(*doc.root);
+    for (auto& kv : doc.refs)
+        if (kv.second) mark_any_order_node(*kv.second);
+}
+
 }  // namespace
 
 namespace {
@@ -326,6 +343,9 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
                                      [](const SchemaProperty& a, const SchemaProperty& b) { return a.name < b.name; });
                     d.root->keys_in_order = true;
                 }
+                // Unsorted tool objects (and nested objects inside sorted_args forms, which only sort top-level keys)
+                // accept keys in any order; d.root keeps keys_in_order when sorted_args set it above.
+                mark_any_order(d);
                 args = c.add_schema(fn_id + "-args", *d.root);
             } catch (const std::exception& e) {
                 err = "tools: " + nm->s + ": " + e.what();
@@ -386,6 +406,7 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
                 if (!raw) {
                     try {
                         SchemaDocument d = build_schema_document(*ps, params);
+                        mark_any_order(d);
                         value = c.add_schema(fn_id + "-" + m.first, *d.root);
                     } catch (const std::exception& e) {
                         err = "tools: " + nm->s + "." + m.first + ": " + e.what();
@@ -417,6 +438,7 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
             extra_raw = false;
             try {
                 SchemaDocument d = build_schema_document(*addl, params);
+                mark_any_order(d);
                 extra_value = c.add_schema(fn_id + "-extra", *d.root);
             } catch (const std::exception& e) {
                 err = "tools: " + nm->s + ".additionalProperties: " + e.what();

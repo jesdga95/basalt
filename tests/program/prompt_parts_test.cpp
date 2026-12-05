@@ -134,6 +134,29 @@ int run_prompt_parts_test() {
         check(src.empty() && dst.size() == 4 && dst[2].imgs == std::vector<int32_t>{7} && dst[3].ids.size() == 5,
               "merging idle slot 0 checkpoints back skips exact duplicates and preserves distinct checkpoints");
     }
+    {
+        // Slot 0 parked after batch admission: middle checkpoint left behind in solo chain travels into the parked
+        // slot image if it is a valid prefix, mismatched/longer checkpoints are dropped, and solo chain is emptied.
+        const std::vector<int32_t> live = {1, 2, 3, 4, 5};
+        const std::vector<int32_t> live_imgs = {2};
+        auto imgs_below = [](const std::vector<int32_t>& imgs, int64_t pos) {
+            std::vector<int32_t> out;
+            for (int32_t x : imgs)
+                if (x < pos) out.push_back(x);
+            return out;
+        };
+        std::vector<FakeCk> dst = {{{1, 2}, {}}, {{1, 2, 3, 4, 5}, {2}}};
+        std::vector<FakeCk> src = {
+            {{1, 2}, {}},                   // duplicate of root in dst
+            {{1, 2, 3}, {2}},               // orphaned middle checkpoint: valid prefix + matching images -> merged
+            {{1, 2, 3, 4}, {}},             // wrong image identity -> dropped
+            {{1, 9, 3}, {2}},               // diverged branch -> dropped
+            {{1, 2, 3, 4, 5, 6}, {2}},      // past live -> dropped
+        };
+        basalt::program::serve::merge_prefix_checkpoints(src, dst, live, live_imgs, imgs_below, eq);
+        check(src.empty() && dst.size() == 3 && dst[2].ids == std::vector<int32_t>({1, 2, 3}) && dst[2].imgs == std::vector<int32_t>{2},
+              "merge_prefix_checkpoints keeps only valid unique prefixes and empties solo chain");
+    }
     std::printf("%s\n", failures ? "FAILED" : "all ok");
     return failures ? 1 : 0;
 }

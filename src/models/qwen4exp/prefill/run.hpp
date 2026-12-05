@@ -93,7 +93,11 @@ struct Prefill::Run::Chunk {
     void wait_issued(size_t k) {
         while (a_issued.load(std::memory_order_acquire) <= k) std::this_thread::yield();
     }
-    void give_back(size_t upto) { a_consumed.store(upto, std::memory_order_release); }
+    void give_back(size_t upto) {
+        // flush the compute stream so release events reach the copy engine before the issuer reuses those slots
+        (void) cudaStreamQuery(m.cs);
+        a_consumed.store(upto, std::memory_order_release);
+    }
     Run& run;
     decltype(Run::m)& m = run.m;
     decltype(Run::g)& g = run.g;

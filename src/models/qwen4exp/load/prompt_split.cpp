@@ -279,10 +279,10 @@ int prompt_split(Context& context) {
                                       2ull * (uint64_t) pstages.size() * (uint64_t) hand_rows * (uint64_t) (g.hc * g.n_embd) *
                                           sizeof(float);
                 const uint64_t keep = basalt::platform::ram_reserve();
-                const uint64_t avail = basalt::platform::available_memory() + basalt::core::host_plan_bytes();
+                const uint64_t avail = basalt::platform::pinnable_memory() + basalt::core::host_plan_bytes();
                 if (avail < need + keep) {
                     char why[160];
-                    std::snprintf(why, sizeof why, "RAM: %.1f GiB free, it takes %.1f GiB beside %.1f GiB kept",
+                    std::snprintf(why, sizeof why, "RAM: %.1f GiB pinnable, it takes %.1f GiB beside %.1f GiB kept",
                                   (double) avail / 1073741824.0, (double) need / 1073741824.0, (double) keep / 1073741824.0);
                     basalt::core::log_prompt_split_off("basalt generate", why);
                 } else {

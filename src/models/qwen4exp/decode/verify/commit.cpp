@@ -55,7 +55,9 @@ bool Verifier::finisher_on() const {
            fin_blocks_ > 0;
 }
 
-bool Verifier::lazy_on() const { return finisher_on() && dm_ != nullptr && gs_nk0_ == 0 && lz_s_ != nullptr; }
+bool Verifier::lazy_on() const {
+    return finisher_on() && !prof_on_ && dm_ != nullptr && gs_nk0_ == 0 && lz_s_ != nullptr;
+}
 
 // the stage's GDN layers after its first, the lazy ones
 basalt::kernels::GdnCommitLayers Verifier::commit_gdn_lazy_args() const {
@@ -117,6 +119,8 @@ bool Verifier::capture_commit(std::string& err) {
             const GdnCommitLayers ga = commit_gdn_args();
             QsaCommitLayers qa;
             qa.pos = commit_ + 2; qa.epsilon = EPS; qa.n_tok = (int) MT;
+            // the kept rows rotate as the window's appends did (pos_ holds them until the next window, after this graph)
+            qa.rope_pos = pos_ + MT * g.n_head; qa.rope_stride = (int) g.n_head_kv;
             for (int64_t l = lb_; l < le_ && ok; ++l) {
                 if (!is_qsa_layer(g, l)) continue;
                 const LayerView v(*wt_, l);

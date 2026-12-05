@@ -72,7 +72,16 @@ int main(int argc, char** argv) {
             Prefill::set_stream_all_min(stream_min);
             for (int ring : {9, 40, 256, 384}) {
                 Prefill::set_ring_depth(ring);
+                uint64_t prev_need = 0;
                 for (int64_t T : {1, 63, 256, 1023, 1024, 1025, 2048, 4096, 6143, 6144, 8192, 16384, 16385, 32768}) {
+                    const uint64_t need = Prefill::bytes_needed(g, ss, T);
+                    if (need < prev_need) {
+                        ++fails;
+                        std::printf("  FAIL non-monotone bytes_needed layout=%s kv_mode=%d stream_min=%lld ring=%d T=%lld: %llu < %llu\n",
+                                    mode.c_str(), kv_mode, (long long) stream_min, ring, (long long) T,
+                                    (unsigned long long) need, (unsigned long long) prev_need);
+                    }
+                    prev_need = need;
                     for (bool src : {true, false}) {
                         uint64_t used = 0, cap = 0;
                         const bool ok = Prefill::layout_fits(g, ss, T, src, &used, &cap);
@@ -86,6 +95,19 @@ int main(int argc, char** argv) {
                         }
                     }
                 }
+            }
+        }
+        if (mode == "nvfp4") {
+            Prefill::set_ring_depth(384);
+            Prefill::set_stream_all_min(1024);
+            const uint64_t b1024 = Prefill::bytes_needed(g, ss, 18688);
+            Prefill::set_stream_all_min(6144);
+            const uint64_t b6144 = Prefill::bytes_needed(g, ss, 18688);
+            ++cases;
+            if (b6144 != b1024) {
+                ++fails;
+                std::printf("  FAIL nvfp4 fp4_fused bytes_needed depends on stream_min: %llu (6144) vs %llu (1024)\n",
+                            (unsigned long long) b6144, (unsigned long long) b1024);
             }
         }
         ss.qsa_states = nullptr;

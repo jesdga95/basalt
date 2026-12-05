@@ -1077,14 +1077,38 @@ class ParallelService(unittest.TestCase):
         self.assertEqual(self.engine.slot_owner, {})
 
     def test_the_session_headers_a_load_balancer_sends_all_count(self):
-        self.start(6)
+        self.start(8)
+        hdrs = ("x-opencode-session-id", "x-opencode-session", "x-llm-flow-id", "x-claude-code-session-id",
+                "x-session-id", "x-session-affinity", "x-grok-conv-id", "x-grok-session-id")
         self.together([(lambda h=h, n=n: self.chat_session("turn " * n, {h: "s-" + h}))
-                       for n, h in enumerate(("x-llm-flow-id", "x-claude-code-session-id", "x-session-id",
-                                              "x-session-affinity", "x-grok-conv-id", "x-grok-session-id"))])
+                       for n, h in enumerate(hdrs)])
         owners = set(self.engine.slot_owner.values())
-        for h in ("x-llm-flow-id", "x-claude-code-session-id", "x-session-id", "x-session-affinity",
-                  "x-grok-conv-id", "x-grok-session-id"):
+        for h in hdrs:
             self.assertIn("s-" + h, owners, h)
+
+    def test_opencode_and_custom_session_headers_take_precedence(self):
+        self.start(3)
+        self.together([lambda: self.chat_session("alpha " * 10, {"x-session-id": "parent", "x-opencode-session-id": "child-1"}),
+                       lambda: self.chat_session("beta " * 10, {"x-session-id": "parent", "x-opencode-session-id": "child-2"})])
+        owners = set(self.engine.slot_owner.values())
+        self.assertIn("child-1", owners)
+        self.assertIn("child-2", owners)
+        self.svc.session_headers = ("x-custom-conv",)
+        self.together([lambda: self.chat_session("gamma " * 10, {"x-opencode-session-id": "child-1", "x-custom-conv": "custom-9"}),
+                       lambda: self.chat_session("delta " * 10, {"x-opencode-session-id": "child-2", "x-custom-conv": "custom-10"})])
+        owners = set(self.engine.slot_owner.values())
+        self.assertIn("custom-9", owners)
+        self.assertIn("custom-10", owners)
+
+    def test_x_session_conversations_1_pins_session_to_one_slot(self):
+        self.start(3)
+        h = {"x-session-id": "pi-1", "x-session-conversations": "1"}
+        out = self.together([lambda: self.chat_session("alpha " * 10, h),
+                             lambda: self.chat_session("beta " * 14, h)])
+        self.assertEqual(len(out), 2)
+        slots = [int(x.split()[1]) for x in self.log.read_text().splitlines() if x.startswith(("BGEN", "SGEN"))]
+        self.assertEqual(len(set(slots)), 1, slots)                  # serialized on its own single slot
+        self.assertEqual(self.slots_of("pi-1"), set(slots))
 
     def test_overlapping_requests_of_one_session_spread_over_slots(self):
         """A session's slot is busy with its first request: the second takes a free slot of its own, without giving
@@ -1390,7 +1414,7 @@ class RestartRaces(unittest.TestCase):
         # force first pick_slot to wait once (releasing ctl -> holding=False), then pick slot 0 on gen 1
         picks = [None, 0, 1]
 
-        def fake_pick(meet, size, session=None):
+        def fake_pick(meet, size, session=None, pin_session=False):
             if picks:
                 val = picks.pop(0)
                 if val is None:

@@ -118,22 +118,22 @@ int main() {
         CHECK_STR(gpu_plan_json(v, pick("1,0", v, "peer", "3,1")),
                   "{\"devices\":\"1,0\",\"cards\":[{\"visible\":1,\"token\":\"1\",\"smi\":1,\"name\":\"RTX 5060 Ti\"},"
                   "{\"visible\":0,\"token\":\"0\",\"smi\":0,\"name\":\"RTX 5090\"}],\"mode\":\"peer\",\"shares\":[0.75,0.25],"
-                  "\"notes\":[],\"warning\":\"\",\"error\":\"\"}");
+                  "\"notes\":[],\"warning\":\"\",\"error\":\"\",\"visible_count\":2}");
         CHECK_STR(gpu_plan_json(v, pick("0,1", v, "split")),
                   "{\"devices\":\"0,1\",\"cards\":[{\"visible\":0,\"token\":\"0\",\"smi\":0,\"name\":\"RTX 5090\"},"
                   "{\"visible\":1,\"token\":\"1\",\"smi\":1,\"name\":\"RTX 5060 Ti\"}],\"mode\":\"split\",\"shares\":[],"
-                  "\"notes\":[],\"warning\":\"\",\"error\":\"\"}");
+                  "\"notes\":[],\"warning\":\"\",\"error\":\"\",\"visible_count\":2}");
         CHECK_STR(gpu_plan_json(v, pick("0,1", v, "tensor", "1,1")),
                   "{\"devices\":\"0,1\",\"cards\":[{\"visible\":0,\"token\":\"0\",\"smi\":0,\"name\":\"RTX 5090\"},"
                   "{\"visible\":1,\"token\":\"1\",\"smi\":1,\"name\":\"RTX 5060 Ti\"}],\"mode\":\"tensor\",\"shares\":[0.5,0.5],"
-                  "\"notes\":[],\"warning\":\"\",\"error\":\"\"}");
+                  "\"notes\":[],\"warning\":\"\",\"error\":\"\",\"visible_count\":2}");
         CHECK_STR(gpu_plan_json(v, pick("0", v)),
                   "{\"devices\":\"0\",\"cards\":[{\"visible\":0,\"token\":\"0\",\"smi\":0,\"name\":\"RTX 5090\"}],\"mode\":\"\","
-                  "\"shares\":[],\"notes\":[],\"warning\":\"\",\"error\":\"\"}");
+                  "\"shares\":[],\"notes\":[],\"warning\":\"\",\"error\":\"\",\"visible_count\":2}");
         CHECK_STR(gpu_plan_json({}, GpuChoice{}, "qwen4exp", "", 0, 8, 8192, "Qwen3.8-Flash-Next", "--route-tail-skip"),
                   "{\"arch\":\"qwen4exp\",\"model\":\"Qwen3.8-Flash-Next\",\"community_kv\":\"\",\"quality_flags\":\"\",\"quality_window\":\"0\","
                   "\"lossy\":\"--route-tail-skip\",\"spec\":8,\"max_context\":8192,\"devices\":\"\",\"cards\":[],\"mode\":\"\",\"shares\":[],"
-                  "\"notes\":[],\"warning\":\"\",\"error\":\"\"}");
+                  "\"notes\":[],\"warning\":\"\",\"error\":\"\",\"visible_count\":0}");
         // every error text of the setting rules
         CHECK_STR(pick("0,1", v).error, "gpu 0,1 names 2 cards: set gpu-mode to peer, split or tensor; see docs/configuration/gpus.md");
         CHECK_STR(pick("1,0", v).error, "gpu 1,0 names 2 cards: set gpu-mode to peer, split or tensor; see docs/configuration/gpus.md");

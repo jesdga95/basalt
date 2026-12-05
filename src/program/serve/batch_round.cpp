@@ -380,10 +380,20 @@ void Runtime::end_slot(int b, const char* fin) {
                           sl.checks.size(), std::strcmp(fin, "cancel") == 0 ? " (cancelled)" : "");
         log_expert_counts(sl.sum_hits + lc.hits, sl.sum_lookups + lc.lookups, sl.sum_offloaded + lc.offloaded);
     }
+    const bool was_swapped = sl.swapped;
+    sl.swapped = false;
+    sl.swap.clear();
+    sl.swap_state.clear();
     sl.active = false;
     sl.gap_armed = false;   // the slot's next request starts its gaps afresh (its first window is never judged)
-    sl.cached = o.prompt_cache > 0;
-    if (!sl.cached) slot_session(b).kv_trim(0);   // nothing keeps the conversation: its cells go back to the KV pool
+    sl.cached = !was_swapped && o.prompt_cache > 0;
+    if (!sl.cached) {
+        sl.ids.clear();
+        sl.imgs.clear();
+        sl.checks.clear();
+        slot_session(b).kv_trim(0);   // nothing keeps the conversation: its cells go back to the KV pool
+        if (b == 0 && slot0_solo()) clear_solo_book();
+    }
     sl.idle_busy = busy_now();
     sl.guard.reset();
 }

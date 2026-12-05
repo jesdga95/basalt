@@ -77,6 +77,8 @@ int main() {
                 for (int64_t t : cl) sum += t;
                 ++cases;
                 if (cl != ref || sum != n || chunk > cap || (head != 0 && head >= chunk)) ++bad;
+                // declining head_chunk must keep the original balanced chunk rather than spawning an extra tail chunk
+                if (head == 0 && cl.size() != (size_t) ((n + cap - 1) / cap)) ++bad;
                 // the old plan: the last chunk's start from a head the prompt path clamps to the chunk
                 if (head == 0 && n > chunk) {
                     const int64_t h2 = n > cap && n >= 2 * kHead && cap > kHead ? kHead : 0;
@@ -92,6 +94,10 @@ int main() {
         // one of the failing reads: a 16640-token cap, a 235161-token part
         const auto [c1, h1] = one_card_chunks(235161, 16640, true, kHead);
         CHECK(c1 < kHead && h1 == 0);
+        // declining head_chunk at cap just above kHead must not undersize the chunk and add a tiny tail chunk
+        const auto [c2, h2] = one_card_chunks(105793, 17152, true, kHead);
+        CHECK(c2 == 15360 && h2 == 0);
+        CHECK(chunk_list(105793, c2, h2).size() == 7);
     }
     if (g_fail) return 1;
     std::printf("chunk_plan_test: ok\n");
