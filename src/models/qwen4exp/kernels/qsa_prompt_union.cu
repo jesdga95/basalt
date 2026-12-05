@@ -827,23 +827,47 @@ __global__ void __launch_bounds__(256, 2)
     }
 }
 
+// The shared-memory opt-in of a kernel, once a device (it also loads the kernel: lazy loading takes tens of milliseconds
+// at the first call, which qsa_prompt_union_warm moves to the start)
 template <bool Q8, bool GATE>
-bool launch_split_d(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
-                    const UnionTile* tiles, int64_t n_q, const QsaShapes& s, float* attn, const float* qf,
-                    uint16_t* o16, RowQ rq, cudaStream_t st) {
+bool split_d_ready() {
     static std::atomic<bool> attr[64];
     int dev = 0;
     cudaGetDevice(&dev);
     if (dev < 0 || dev >= 64) return false;
-    const int bytes = (int) sizeof(SplitSmem<Q8>);
     if (!attr[dev].load(std::memory_order_acquire)) {
-        if (cudaFuncSetAttribute(split_d_kernel<Q8, GATE>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) !=
-            cudaSuccess) {
+        if (cudaFuncSetAttribute(split_d_kernel<Q8, GATE>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                 (int) sizeof(SplitSmem<Q8>)) != cudaSuccess) {
             cudaGetLastError();
             return false;
         }
         attr[dev].store(true, std::memory_order_release);
     }
+    return true;
+}
+template <bool Q8, bool GATE>
+bool union_attn_ready() {
+    static std::atomic<bool> attr[64];   // the shared-memory opt-in is per device
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (dev < 0 || dev >= 64) return false;
+    if (!attr[dev].load(std::memory_order_acquire)) {
+        if (cudaFuncSetAttribute(union_attn_kernel<Q8, GATE>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                 (int) sizeof(UnionSmem<Q8>)) != cudaSuccess) {
+            cudaGetLastError();
+            return false;
+        }
+        attr[dev].store(true, std::memory_order_release);
+    }
+    return true;
+}
+
+template <bool Q8, bool GATE>
+bool launch_split_d(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
+                    const UnionTile* tiles, int64_t n_q, const QsaShapes& s, float* attn, const float* qf,
+                    uint16_t* o16, RowQ rq, cudaStream_t st) {
+    if (!split_d_ready<Q8, GATE>()) return false;
+    const int bytes = (int) sizeof(SplitSmem<Q8>);
     // one KV head's pages stay resident across neighboring query CTAs (z is the head)
     split_d_kernel<Q8, GATE><<<dim3((unsigned) n_q, 1, (unsigned) s.n_head_kv), 256, bytes, st>>>(
         q, pools, ids, steps, (int) cap, tiles, (int) n_q, (int) s.n_head_kv, (int) s.page_size, attn, qf, o16, rq);
@@ -853,19 +877,8 @@ bool launch_split_d(const float* q, const QsaAttnPools& pools, const int32_t* id
 template <bool Q8, bool GATE>
 bool launch_attn(const float* q, const QsaAttnPools& pools, const UnionTile* tiles, int groups, int64_t n_q,
                  const QsaShapes& s, float* attn, const float* qf, uint16_t* o16, RowQ rq, cudaStream_t st) {
-    static std::atomic<bool> attr[64];   // the shared-memory opt-in is per device
-    int dev = 0;
-    cudaGetDevice(&dev);
-    if (dev < 0 || dev >= 64) return false;
+    if (!union_attn_ready<Q8, GATE>()) return false;
     const int bytes = (int) sizeof(UnionSmem<Q8>);
-    if (!attr[dev].load(std::memory_order_acquire)) {
-        if (cudaFuncSetAttribute(union_attn_kernel<Q8, GATE>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) !=
-            cudaSuccess) {
-            cudaGetLastError();
-            return false;
-        }
-        attr[dev].store(true, std::memory_order_release);
-    }
     union_attn_kernel<Q8, GATE><<<dim3((unsigned) groups, (unsigned) s.n_head_kv), 256, bytes, st>>>(
         q, pools, tiles, (int) n_q, (int) s.n_head_kv, (int) s.page_size, attn, qf, o16, rq);
     return true;
@@ -877,6 +890,9 @@ void qsa_prompt_union_warm() {
     cudaFuncAttributes a;
     (void) cudaFuncGetAttributes(&a, union_kernel);
     (void) cudaGetLastError();
+    // the int8 KV's gated kernels (the prompt's default): their first call otherwise loads them inside the first prompt
+    (void) union_attn_ready<true, true>();
+    (void) split_d_ready<true, true>();
 }
 uint64_t qsa_prompt_union_scratch_bytes(int64_t n_q) {
     // the tiles, then RowQ's per-row counters and part amaxes (up to 8 KV heads)
