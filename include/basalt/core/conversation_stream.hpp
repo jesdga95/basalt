@@ -25,11 +25,13 @@ struct ConversationBytes {
 };
 
 /// A K/V layer as a ConversationKv records it, its five buffers (k, v, k scales, v scales, pooled rows) as readers.
+/// `shared`: they read a buffer the other sessions' windows write too, so it stays as it is only while none runs.
 struct ConversationKvSource {
     int format = 0;
     int64_t cells = 0, heads = 0, head_dim = 0, page_size = 0, pooled_rows = 0, idx_dim = 0;
     int64_t held_from = -1;   ///< as ConversationKv::held_from
     std::array<ConversationBytes, 5> parts;
+    bool shared = false;
 };
 
 /// A conversation to write where it is.  What it refers to and the buffers its readers copy from stay unchanged while
