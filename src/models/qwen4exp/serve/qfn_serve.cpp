@@ -183,6 +183,7 @@ int QfnEngine::serve() {
         return 1;
     }
     if (o.diag_batch_check) return batch_check(started);
+    warm_solo_graphs();
     warm_batch_graphs();
     warm_prompt_path(static_cast<QfnSession&>(*started.sessions[0]));
     const int code = basalt::program::serve::run_session(o, model_file, *adapter, started);

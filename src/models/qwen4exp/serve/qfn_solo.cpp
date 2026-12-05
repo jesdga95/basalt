@@ -49,6 +49,14 @@ bool QfnEngine::solo_enter(int b, int64_t pos) {
     return true;
 }
 
+// The solo windows' graphs (the slots share one set) captured at the start, the first conversation's room for them made
+// then, so no prompt's first window waits on them: the same graphs the first window would capture.
+void QfnEngine::warm_solo_graphs() {
+    if (!solo_enter(0, 0)) return;
+    std::string e;
+    solo_leave(e);
+}
+
 // the batch windows run again: the verifier on the stage's own session, the PLE window the solo commits advanced back in the slot
 void QfnEngine::solo_leave(std::string& e) {
     if (solo_bound_ == nullptr) return;
