@@ -894,6 +894,7 @@ public:
         own_drafts_ = !from_sfx;
     }
     bool window_held() const { return false; }
+    // Sessions returning copy_drafts() == false are pruning-only under grammars by design (no forced appends).
     bool can_grammar_draft() const { return rt_.session().copy_drafts(); }
     void note_grammar_draft(bool added) { if (added) own_drafts_ = false; }
     // the window's positions backed from the KV pool; a pool that stays short ends the reply on kv_stop

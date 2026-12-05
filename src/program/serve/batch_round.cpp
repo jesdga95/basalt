@@ -99,6 +99,7 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
         const int n_in = T - 1;
         const int cap = (int) std::min<int64_t>((int64_t) (most - 1), std::max<int64_t>(0, sl.max_new - sl.produced - 1));
         const bool allow_extend = w.from_sfx || sp.greedy || sp.temperature <= 0.0f;
+        // Sessions returning copy_drafts() == false are pruning-only under grammars by design (no forced appends).
         const auto gr = sl.guard->refine_drafts(w.win.data() + 1, n_in, cap, s.copy_drafts(), allow_extend, false);
         if (gr.pruned || gr.added) {
             T = w.T = gr.n + 1;
