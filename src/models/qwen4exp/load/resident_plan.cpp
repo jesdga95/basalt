@@ -154,24 +154,19 @@ int resident_plan(Context& context) {
                     ok = basalt::core::host_plan((size_t) chunk_max * (size_t) (g.hc * g.n_embd) * sizeof(float));
         }
         if (ok && o.serve && o.prompt_cache > 0) {
-            size_t bytes = basalt::core::conversation_checkpoint_bytes(ss, g);   // a checkpoint: every stage's part
-            for (size_t i = 0; i < stages.size(); ++i) bytes += basalt::core::conversation_checkpoint_bytes(stages[i]->ss, g);
-            const size_t pool = basalt::program::conv_cache::pool_checkpoints((uint64_t) o.checkpoint_pool_mib << 20, bytes,
-                                                                              o.prompt_cache, o.batch);
-            if (pool == 0)
+            uint64_t bytes = 0;   // a checkpoint: every stage's part
+            std::vector<uint64_t> parts;
+            checkpoint_parts(g, ss, stages, bytes, parts);
+            const CheckpointBlocks cb = checkpoint_blocks(bytes, parts, (uint64_t) o.checkpoint_pool_mib << 20,
+                                                          o.prompt_cache, o.batch);
+            if (cb.pool == 0)
                 return fatal_start_error("--checkpoint-pool-mib " + std::to_string(o.checkpoint_pool_mib) +
                                          " fits fewer than two checkpoints of this model (" +
                                          std::to_string((bytes + (1u << 20) - 1) >> 20) +
                                          " MiB each): raise it, or turn checkpoints off with --prompt-cache 0");
-            const size_t keep = pool + 1;   // and the one a save fills before the least recently used leaves
-            auto reserve = [&](const basalt::core::SessionState& u) {
-                basalt::core::ConversationStateSizes z;
-                std::string ze;
-                return !basalt::core::conversation_session_sizes(g, u, z, ze) ||
-                       basalt::core::CheckpointBytes::allocator_type::reserve(z.gdn, keep, &basalt::core::kCheckpointPin);
-            };
-            ok = reserve(ss);
-            for (size_t i = 0; ok && i < stages.size(); ++i) ok = reserve(stages[i]->ss);
+            // each session's part, and the one a save fills before the least recently used leaves
+            for (size_t i = 0; ok && i < parts.size(); ++i)
+                ok = basalt::core::CheckpointBytes::allocator_type::reserve(parts[i], cb.keep, &basalt::core::kCheckpointPin);
         }
         if (!ok) return fatal_start_error("out of host memory for the prompt path's and the checkpoints' buffers");
     }

@@ -1,10 +1,8 @@
-#include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/program/image_loan.hpp"
 #include "models/qwen4exp/cli/kv_batch.hpp"
 #include "basalt/core/ram_load.hpp"
-#include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
@@ -24,6 +22,7 @@ int cache_size(Context& context) {
     auto& expert_total_bytes = *context.expert_total_bytes;
     auto& wt = *context.wt;
     auto& ss = *context.ss;
+    auto& stages = *context.stages;
     auto& kv_floor = *context.kv_floor;
     auto& bslot_ss = *context.bslot_ss;
     auto& slot_kv_cuda0 = *context.slot_kv_cuda0;
@@ -62,7 +61,7 @@ int cache_size(Context& context) {
     };
     // the GDN mixer split is priced once, before either card sizes its experts: its peer reserve displaces experts
     // only when the cards cannot hold them all
-    int64_t peer_only_bytes = 0;   // experts the peer holds with no RAM copy (--peer-exclusive)
+    int64_t peer_room_bytes = 0;   // what the peer's expert tier may hold
     if (o.peer_device >= 1) {
         int d0 = 0, count = 0;
         size_t f0 = 0, t0 = 0, f1 = 0, t1 = 0;
@@ -83,11 +82,22 @@ int cache_size(Context& context) {
         // CUDA0's cache: its free memory less the reserve and what loads after the cache
         const int64_t cache0 = std::max<int64_t>(0, (int64_t) f0 - (((int64_t) o.vram_reserve_mib + 1024) << 20));
         const int64_t outside = std::max<int64_t>(0, (int64_t) expert_total_bytes - cache0 - std::max<int64_t>(peer_room, 0));
-        if (o.peer_exclusive) peer_only_bytes = std::max<int64_t>(peer_room, 0);
+        peer_room_bytes = std::max<int64_t>(peer_room, 0);
         const int64_t split = basalt::core::Verifier::gs_peer_bytes(wt, g, d0, o.peer_device);
         basalt::core::Verifier::gs_decide(wt, g, d0, o.peer_device, max_t, std::min(split, outside));
     }
     basalt::core::ExpertCache xcache;
+    // the sessions' unbacked KV, what their cells beyond the floor would take: the KV's part of the cache's elastic tail
+    uint64_t kv_unbacked = 0;
+    if (kv_floor > 0) {
+        auto add = [&](const basalt::core::SessionState& s) {
+            kv_unbacked += basalt::core::session_kv_bytes_for(s, s.max_cells) - basalt::core::session_kv_bytes_for(s, kv_floor);
+        };
+        add(ss);
+        if (!bslot_ss.empty())
+            for (const auto& u : bslot_ss[0])
+                if (u.get() != &ss) add(*u);
+    }
     // THE HEAD BEFORE THE CACHE: the native head and the logits are allocated above, before the expert arena
     // Profiled slots are padded; sizing and allocation must charge the same stride.
     const uint64_t max_cache_blob = basalt::kernels::cpu::expert_layout().max_blob;
@@ -155,35 +165,30 @@ int cache_size(Context& context) {
         // page-locked host memory takes device memory per GiB mapped: a 1 GiB probe gives the rate, applied to what a
         // server locks after this (pin_plan.hpp): the RAM copy of the experts and the checkpoint pool
         if (o.serve) {
-            const int64_t blob_b = (int64_t) cache_slot_bytes;
-            int64_t cache_b = std::max<int64_t>((int64_t) free_b - base_b, 0);
-            if (!profile.empty()) cache_b = std::min<int64_t>(cache_b, (int64_t) profile.size() * blob_b);
+            PinFacts pf;
+            pf.experts_in_ram = o.resident_cpu_experts;
+            pf.pin = o.resident_pin;
+            pf.expert_bytes = expert_total_bytes;
+            pf.cache_room = (uint64_t) std::max<int64_t>((int64_t) free_b - base_b, 0);
+            for (const auto& pr : profile) pf.profile_bytes += basalt::kernels::cpu::expert_layout().blob_bytes(pr.first);
+            pf.profile_slots_bytes = (uint64_t) profile.size() * cache_slot_bytes;
+            pf.prompt_lends = o.prefill_chunk > 0 && pf_borrow;
+            pf.kv_tail_bytes = kv_unbacked;
+            pf.peer_exclusive = o.peer_exclusive;
+            pf.peer_room = (uint64_t) peer_room_bytes;
+            pf.resident_budget = o.resident_budget;
             basalt::platform::HostMemory hm;
-            const bool ram_known = basalt::platform::host_available_memory(hm);
-            const uint64_t ram_reserve = basalt::core::plan_reserve(basalt::platform::ram_reserve());
-            PinInputs pin;
-            pin.experts_in_ram = o.resident_cpu_experts;
-            pin.pin = o.resident_pin;
-            pin.expert_bytes = expert_total_bytes;
-            pin.cache_bytes = (uint64_t) cache_b;
-            pin.peer_bytes = (uint64_t) peer_only_bytes;
-            pin.lend_pct = o.prefill_chunk > 0 && pf_borrow ? kMaxLendPct : 0;
-            pin.ram_cap = o.resident_budget > 0 ? o.resident_budget
-                          : ram_known           ? (hm.pinnable > ram_reserve ? hm.pinnable - ram_reserve : 0)
-                                                : expert_total_bytes;
-            const uint64_t expert_pin = pinned_expert_bytes(pin);
-            if (o.prompt_cache > 0 && !multi_gpu) {
-                pin.checkpoint_bytes = basalt::core::conversation_checkpoint_bytes(ss, g);
-                pin.prompt_cache = o.prompt_cache;
-                pin.pool_limit = (uint64_t) o.checkpoint_pool_mib << 20;
-                pin.slots = o.batch;
-                bool known = false;
-                const uint64_t budget = basalt::platform::ram_budget(&known);
-                const uint64_t keep = expert_pin + basalt::platform::kRamHardFloor +
-                                      basalt::core::CheckpointDeferral::kBounceBytes;
-                if (known) pin.checkpoint_ram = budget > keep ? budget - keep : 1;
+            pf.ram_known = basalt::platform::host_available_memory(hm);
+            pf.pinnable = hm.pinnable;
+            pf.ram_reserve = basalt::core::plan_reserve(basalt::platform::ram_reserve());
+            if (o.prompt_cache > 0) {
+                uint64_t bytes = 0;
+                std::vector<uint64_t> parts;
+                checkpoint_parts(g, ss, stages, bytes, parts);
+                pf.checkpoints = checkpoint_blocks(bytes, parts, (uint64_t) o.checkpoint_pool_mib << 20, o.prompt_cache,
+                                                   o.batch).pinned;
             }
-            const uint64_t pinned = expert_pin + pinned_checkpoint_bytes(pin);
+            const uint64_t pinned = pinned_after_cache(pf).total();
             if (pinned > 0) {
                 void* probe = nullptr;
                 const size_t pb = (size_t) 1 << 30;
@@ -334,15 +339,7 @@ int cache_size(Context& context) {
     }
     // the elastic KV: what the sessions' unbacked cells would take is the cache's tail, lent back to them on demand,
     // with the reserve and the window graphs' headroom a grow keeps free (what loads after the cache may take them)
-    uint64_t kv_unbacked = 0;
     if (kv_floor > 0) {
-        auto add = [&](const basalt::core::SessionState& s) {
-            kv_unbacked += basalt::core::session_kv_bytes_for(s, s.max_cells) - basalt::core::session_kv_bytes_for(s, kv_floor);
-        };
-        add(ss);
-        if (!bslot_ss.empty())
-            for (const auto& u : bslot_ss[0])
-                if (u.get() != &ss) add(*u);
         const bool windows = !bslot_ss.empty() && cli::kv_has_batch_kernels(o.kv, (int) o.kv_resident);
         xcache.set_elastic_tail(basalt::program::kv_tail_bytes(
             (int64_t) kv_unbacked, (int64_t) o.vram_reserve_mib << 20, windows ? (int64_t) serve::kGraphHeadroom : 0,
