@@ -1262,6 +1262,7 @@ private:
         rt_.session().kv_room_take();
         return true;
     }
+    void set_cvec() override { rt_.session().set_control_vector(want_cvec); }
     bool checkpoint_mount(const ConvCheckpoint& c) override {
         const basalt::model::Result r = rt_.restore_running_from(c.state_a, (int64_t) c.ids.size());
         if (!r.ok()) runtime_.err = r.message;

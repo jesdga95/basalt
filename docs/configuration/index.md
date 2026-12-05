@@ -216,8 +216,9 @@ Diagnostic flags: [diagnostics](diagnostics.md).
 
 ## Control vectors
 
-A GGUF control vector added to the residual stream. A request switches it with `experimental_speed_projection`. A split
-or a peer's prompt stage keeps it on every card: each stage applies the vector to the steered layers it reads.
+A GGUF control vector added to the residual stream. The server's `sampling.experimental_speed_projection` switches it for
+its requests: `false` runs them as the stock model, bit for bit. One engine has one switch, which every running slot shares.
+A split or a peer's prompt stage keeps it on every card: each stage applies the vector to the steered layers it reads.
 
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
