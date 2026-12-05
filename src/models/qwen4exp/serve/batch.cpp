@@ -57,21 +57,22 @@ bool QfnEngine::round_begin(int running, std::string& e) {
         const Clock::time_point ta = Clock::now();
         bool ok = true, acted = false;
         ++ba_win;
-        if (ba_job && ba_thr.finished()) ba_join();
-        if (!ba_job) {
+        // each step lands at its window count, whether or not the copies are done (the window waits for them): which
+        // experts the GPU computes and which the CPU does round differently, so a swap landing when a copy happens to
+        // finish would change a row's bits from run to run
+        if (ba_job) ba_join();
+        {
             if (xq_stage != 0) {
-                if (cudaEventQuery(adapt_ev) == cudaSuccess) {
-                    const int was = xq_stage;
-                    ok = xq_advance(true);
-                    // the copies are taken here, on the windows' thread, so the next window's launch cannot reach
-                    // for them while the worker runs them
-                    if (ok && was == 1 && xq_stage == 2)
-                        if (std::function<void()> copies = ver.take_post_launch()) {
-                            ba_thr.run(std::move(copies));
-                            ba_job = true;
-                        }
-                    acted = true;
-                }
+                const int was = xq_stage;
+                ok = xq_advance(true);
+                // the copies are taken here, on the windows' thread, so the next window's launch cannot reach
+                // for them while the worker runs them
+                if (ok && was == 1 && xq_stage == 2)
+                    if (std::function<void()> copies = ver.take_post_launch()) {
+                        ba_thr.run(std::move(copies));
+                        ba_job = true;
+                    }
+                acted = true;
             } else if (ba_win % o.adapt_every == 0) {
                 const int64_t np0 = xq_noplace;
                 ok = xq_round();
