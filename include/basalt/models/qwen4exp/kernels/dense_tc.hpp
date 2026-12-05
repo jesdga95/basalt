@@ -47,6 +47,12 @@ void dense_tc_pair(int type0, const void* w0, float* y0, int n_out0, int type1, 
 /// start, so the pair's blocks stage their first tiles on the SMs the read leaves.
 int dense_tc_pair_mask();
 
+/// W8A8 projection of a wide window (dense_w8a8.cu): int8-row weights (codes, then fp32 row scales), per-token activation
+/// scales, one int32 sum over K.  w1 null: one matrix.  Not bit-stable against dense_tc.
+bool dense_w8a8_supported(int n_in, int ncols, int n_out0, int n_out1, const void* w0, const void* w1, const void* x) noexcept;
+void dense_w8a8(const void* w0, float* y0, int n_out0, const void* w1, float* y1, int n_out1, const void* x_q8_1, int n_in,
+                int ncols, void* stream);
+
 /// The 16-byte aligned `bytes` at w into L2 (bulk prefetches), as a kernel on the stream that lets the next kernel in
 /// at once and ends after the kernel before it.
 void dense_tc_l2_prefetch(const void* w, std::size_t bytes, void* stream);

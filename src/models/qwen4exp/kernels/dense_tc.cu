@@ -1562,6 +1562,10 @@ static void dense_tc_tile(int type, const void* w, const void* x, float* y, int 
 // A window of more columns than one mma takes runs in tiles of kMaxCols columns, each column its own dots (the weights
 // come from L2 after the first tile): a column's bits do not depend on its tile.
 void dense_tc(int type, const void* w, const void* x, float* y, int n_in, int n_out, int ncols, void* stream) {
+    if (ncols > kMaxCols && type == kNativeI8Row && dense_w8a8_supported(n_in, ncols, n_out, 0, w, nullptr, x) && !getenv("NFP_OFF")) {
+        dense_w8a8(w, y, n_out, nullptr, nullptr, 0, x, n_in, ncols, stream);
+        return;
+    }
     if (ncols > kMaxCols && wide_ok(type, w, x, n_in) && dense_tc_supported(type, n_in, n_out, w)) {
         launch_wide_one(w, x, y, n_in, n_out, ncols, (cudaStream_t) stream);
         const cudaError_t e = cudaGetLastError();
@@ -1637,6 +1641,10 @@ static void dense_tc_pair_tile(int t0, const void* w0, float* y0, int n_out0, in
 void dense_tc_pair(int t0, const void* w0, float* y0, int n_out0, int t1, const void* w1, float* y1, int n_out1,
                    const void* x_q8_1, int n_in, int ncols, void* stream) {
     // a pair of int8-row matrices past kMaxCols columns: the wide launch over both, dense_tc_pair_block's tree
+    if (ncols > kMaxCols && t0 == kNativeI8Row && t1 == kNativeI8Row && dense_w8a8_supported(n_in, ncols, n_out0, n_out1, w0, w1, x_q8_1) && !getenv("NFP_OFF")) {
+        dense_w8a8(w0, y0, n_out0, w1, y1, n_out1, x_q8_1, n_in, ncols, stream);
+        return;
+    }
     if (ncols > kMaxCols && t0 == kNativeI8Row && t1 == kNativeI8Row && wide_ok(t0, w0, x_q8_1, n_in) &&
         wide_ok(t1, w1, x_q8_1, n_in) && dense_tc_pair_supported(t0, t1, n_in)) {
         const PairMat m0{(const uint8_t*) w0, y0, t0, n_out0}, m1{(const uint8_t*) w1, y1, t1, n_out1};
