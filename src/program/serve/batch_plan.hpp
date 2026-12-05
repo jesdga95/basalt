@@ -190,7 +190,12 @@ public:
                 k = unmeasured;
             } else if (r >= due_[key]) {   // the next number: its mean follows the state too
                 last_best_ = k;
-                k = k % kmax + 1;
+                // every other number in turn (the retry after the best's is not always the same one: a number the retries
+                // skipped keeps a mean from a past state, a transient one included, and is never measured again)
+                int a = probe_[key];
+                do { a = a % kmax + 1; } while (a == k);
+                probe_[key] = a;
+                k = a;
                 last_retry_ = true;
             }
         }
@@ -251,6 +256,7 @@ private:
     int64_t round_ = 0;
     int64_t rounds_[kClasses] = {};   ///< the class's rounds, its next retry and the wait before the one after
     int64_t due_[kClasses], wait_[kClasses];
+    int probe_[kClasses] = {};   ///< the class's last retried number
     int64_t taken_[kArms + 1] = {};
     int last_key_ = 0, last_arms_ = 0, last_best_ = 1;
     bool last_retry_ = false;

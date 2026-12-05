@@ -362,6 +362,11 @@ int run_batch_plan_test() {
         sim(drift, [](int r) { return r <= 12 ? 2.7 : 4.3; }, 8, 480);
         const auto d = sim(drift, [](int r) { return r <= 12 ? 5.0 : 3.0; }, 8, 960);
         check(d.first < 960 / 2, "GroupPolicy: after the narrow groups turn dear it goes back to one group");
+        // one group's mean is from a past state (a window it was dear in) while the split still pays: the retries reach it again
+        basalt::program::serve::GroupPolicy stale;
+        sim(stale, [](int r) { return r <= 12 ? 2.7 : 4.3; }, 8, 480);
+        const auto sl = sim(stale, [](int r) { return r <= 12 ? 3.0 : 2.0; }, 8, 960);
+        check(sl.first < 960 / 2, "GroupPolicy: a number the retries skipped over is measured again and one group comes back");
         // a retry that leaves the number it tried clearly behind waits longer before the next: few retries over a long run
         basalt::program::serve::GroupPolicy settled;
         const auto st = sim(settled, [](int r) { return 4.0 - 0.05 * r; }, 8, 2400);
