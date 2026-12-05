@@ -14,7 +14,7 @@ python3 tools/convert/convert.py --checkpoint Qwen4-35B-A3B --out Qwen4-35B-A3B.
 ```
 
 Routed experts are rounded to NVFP4 with Model Optimizer's rule, dense projections to Q6_K or Q8_0, the n-gram table to
-Q8_0; the vision tower and the MTP drafter (Q2_0 experts) are included. RadixArk's NVFP4 checkpoint
+Q8_0; the vision tower and the MTP drafter (Q2_0 experts) are included. To write the target without the embedded drafter, add `--no-checkpoint-mtp`. RadixArk's NVFP4 checkpoint
 ([RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4), calibrated expert scales) converts with
 the same command and keeps its expert codes and scales; it scores closer to BF16 ([precision](../precision/qwen4-35b-a3b.md)).
 Qwen's own FP8 checkpoint ([Qwen/Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8): block FP8 experts with

@@ -311,8 +311,8 @@ class StandalonePackTest(unittest.TestCase):
             d.mkdir()
             spec, _ = build(d)
             tokenizer_files(d, spec.vocab)
-            run = subprocess.run([sys.executable, str(Path(__file__).resolve().parent / "convert.py"), "--checkpoint", str(d),
-                                  "--out", str(out), "--workers", "2"], capture_output=True, text=True)
+            cmd = [sys.executable, str(Path(__file__).with_name("convert.py")), "--checkpoint", str(d), "--workers", "2"]
+            run = subprocess.run([*cmd, "--out", str(out)], capture_output=True, text=True)
             self.assertEqual(run.returncode, 0, run.stderr + run.stdout)
             mf = ModelFile(str(out))
             names = set(mf.names())
@@ -326,6 +326,57 @@ class StandalonePackTest(unittest.TestCase):
             ple = meta["tensors"]["per_layer_token_embd.weight"]
             self.assertEqual(ple["shape"], [spec.ple_head_dim, spec.ple_rows(0)])
             self.assertEqual(meta["tensors"]["blk.3.attn_q.weight"]["shape"], [spec.hidden, spec.q_rows])
+            other = Path(tmp) / "omitted.basalt"
+            again = subprocess.run([*cmd, "--out", str(other), "--no-checkpoint-mtp"], capture_output=True, text=True)
+            self.assertEqual(again.returncode, 0, again.stderr)
+            omitted = ModelFile(str(other))
+            self.assertEqual(omitted.names(), mf.names())
+            for name in names:
+                self.assertEqual(mf.read(name), omitted.read(name), name)
+
+    def test_omit_embedded_mtp_preserves_target_sections(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "ck"
+            src.mkdir()
+            spec, _ = build(src)
+            tokenizer_files(src, spec.vocab)
+            h, ff, ne = spec.hidden, spec.moe_ff, spec.experts
+            tensors = {}
+            for name, shape in (("mtp.norm.weight", (h,)),
+                                ("mtp.layers.0.mlp.experts.gate_up_proj", (ne, 2 * ff, h)),
+                                ("mtp.layers.0.mlp.experts.down_proj", (ne, h, ff))):
+                tensors[name] = ("BF16", shape, bf16(np.ones(shape, dtype=np.float32)).tobytes())
+            write_safetensors(src / "draft.safetensors", tensors)
+            cmd = [sys.executable, str(Path(__file__).with_name("convert.py")), "--checkpoint", str(src), "--workers", "1"]
+            full, target = Path(tmp) / "full.basalt", Path(tmp) / "target.basalt"
+            for out, options in ((full, []), (target, ["--no-checkpoint-mtp"])):
+                run = subprocess.run([*cmd, "--out", str(out), *options], capture_output=True, text=True)
+                self.assertEqual(run.returncode, 0, run.stderr + run.stdout)
+            self.assertLess(target.stat().st_size, full.stat().st_size)
+            before, after = ModelFile(str(full)), ModelFile(str(target))
+            self.assertTrue({"mtp/dense", "mtp/dense.index", "mtp/experts"} <= set(before.names()))
+            self.assertEqual(set(after.names()), {name for name in before.names() if not name.startswith("mtp/")})
+            meta = json.loads(before.read("meta"))
+            self.assertIsNotNone(meta["mtp"])
+            meta["mtp"] = None
+            self.assertEqual(json.loads(after.read("meta")), meta)
+            for name in set(after.names()) - {"meta"}:
+                self.assertEqual(after.read(name), before.read(name), name)
+
+    def test_omit_mtp_requires_a_standalone_moe_conversion(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp)
+            cmd = [sys.executable, str(Path(__file__).with_name("convert.py")), "--checkpoint", tmp,
+                   "--out", str(src / "out.basalt"), "--no-checkpoint-mtp"]
+            for kind, options in (("qwen4", []), ("gemma4", []), ("qwen4_moe", ["--sections-from", "base.basalt"]),
+                                  ("qwen4_moe", ["--requant-dense-q6k", "base.basalt"]),
+                                  ("qwen4_moe", ["--drafter", tmp]), ("qwen4_moe", ["--dflash2", tmp])):
+                with self.subTest(kind=kind, options=options):
+                    (src / "config.json").write_text(json.dumps({"model_type": kind}))
+                    run = subprocess.run([*cmd, *options], capture_output=True, text=True)
+                    self.assertEqual(run.returncode, 2)
+                    self.assertIn("error: --no-checkpoint-mtp", run.stderr)
+
 
 
 class Qwen4TokenizerTest(unittest.TestCase):
