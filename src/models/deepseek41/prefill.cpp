@@ -126,7 +126,7 @@ public:
                 p = (std::remove_reference_t<decltype(p)>) v;
                 return true;
             };
-            // Alias buffers with strictly disjoint single-stream layer lifetimes (19*C*n -> 11*C*n, -1.25 GiB/GPU at 8K):
+            // Alias buffers with strictly disjoint single-stream layer lifetimes (19*C*n -> 11*C*n):
             // - kv_dev [5*C*n] is live only in Engram (before attention); x2 [4*C*n] and attn/moe [C*n] live strictly after it.
             // - attn dies at attention hc_post before moe is written by routed FFN.
             // - cur dies at ffn hc_pre_rms_norm before sh is written by shared FFN.
