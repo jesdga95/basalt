@@ -739,6 +739,59 @@ __global__ void loop_cd_hidden_kernel(const float* __restrict__ m_cur, const flo
     }
 }
 
+// Per-row ratio-preserving LoopCD-Hidden reading device/mapped omega_vec[t] (CUDA-Graph safe).
+// Launch: grid(hc, n_tok), block(256)
+__global__ void loop_cd_hidden_vec_kernel(const float* __restrict__ m_cur, const float* __restrict__ m_ref,
+                                          float* __restrict__ R_out, const float* __restrict__ omega_vec,
+                                          int n_embd, int hc) {
+    const int c = blockIdx.x;
+    const int t = blockIdx.y;
+    const int tid = threadIdx.x;
+    const float omega = omega_vec[t];
+    const size_t base = ((size_t) t * (size_t) hc + (size_t) c) * (size_t) n_embd;
+    const float* cr = m_cur + base;
+    float* yr = R_out + base;
+    if (omega == 0.0f) {
+        if (R_out != m_cur) {
+            for (int i = tid; i < n_embd; i += blockDim.x) yr[i] = cr[i];
+        }
+        return;
+    }
+    const float* rr = m_ref + base;
+
+    float sc = 0.0f, sb = 0.0f;
+    for (int i = tid; i < n_embd; i += blockDim.x) {
+        const float cv = cr[i];
+        const float bv = cv + omega * (cv - rr[i]);
+        sc += cv * cv;
+        sb += bv * bv;
+    }
+    __shared__ float s1[8], s2[8];
+    const int lane = tid & 31, warp = tid >> 5;
+    sc = warp_sum_f(sc);
+    sb = warp_sum_f(sb);
+    if (lane == 0) { s1[warp] = sc; s2[warp] = sb; }
+    __syncthreads();
+    if (warp == 0) {
+        float t1 = (tid < (int) (blockDim.x >> 5)) ? s1[tid] : 0.0f;
+        float t2 = (tid < (int) (blockDim.x >> 5)) ? s2[tid] : 0.0f;
+        t1 = warp_sum_f(t1);
+        t2 = warp_sum_f(t2);
+        if (tid == 0) {
+            const float rms_c = sqrtf(t1 / (float) n_embd + 1e-6f);
+            const float rms_b = sqrtf(t2 / (float) n_embd + 1e-6f);
+            s1[0] = rms_c / rms_b;
+        }
+    }
+    __syncthreads();
+    const float scale = s1[0];
+    for (int i = tid; i < n_embd; i += blockDim.x) {
+        const float cv = cr[i];
+        const float bv = cv + omega * (cv - rr[i]);
+        yr[i] = bv * scale;
+    }
+}
+
 const char* target_suffix(LoopTarget t) {
     switch (t) {
         case LoopTarget::kGdnQkv: return "linear_attn.in_proj_qkv";
@@ -1049,7 +1102,7 @@ void loop_adapter_free() {
 }
 
 bool loop_adapter_load(const std::string& safetensors_path, int num_passes, float cd_omega, int64_t n_layers,
-                       int64_t n_embd, int64_t hc, std::string& summary, std::string& err) {
+                       int64_t n_embd, int64_t hc, std::string& summary, std::string& err, int32_t think_end_id) {
     loop_adapter_free();
     if (num_passes < 2) {
         err = "loop_adapter: --loop-passes must be >= 2 (got " + std::to_string(num_passes) + ")";
@@ -1063,6 +1116,7 @@ bool loop_adapter_load(const std::string& safetensors_path, int num_passes, floa
     LoopAdapter cfg;
     cfg.num_passes = num_passes;
     cfg.cd_omega = cd_omega;
+    cfg.think_end_id = think_end_id;
     cfg.n_layers = n_layers;
     cfg.n_embd = n_embd;
     cfg.hc = hc;
@@ -1136,10 +1190,14 @@ bool loop_adapter_load(const std::string& safetensors_path, int num_passes, floa
     g_pub = cfg;
     g_per_pass_cond = per_pass_cond;
 
-    char buf[256];
-    std::snprintf(buf, sizeof buf, "T=%d core=[%d,%d) coda=%d hooks=%d mode=%s cd_omega=%.3f", cfg.num_passes,
-                  cfg.core_start, cfg.core_end, cfg.coda_lora_layers, cfg.total_lora_hooks, cfg.mode.c_str(),
-                  cfg.cd_omega);
+    char buf[384];
+    int pos = std::snprintf(buf, sizeof buf, "T=%d core=[%d,%d) coda=%d hooks=%d mode=%s rms_match=%d cd_omega=%.3f",
+                            cfg.num_passes, cfg.core_start, cfg.core_end, cfg.coda_lora_layers, cfg.total_lora_hooks,
+                            cfg.mode.c_str(), cfg.delta_rms_match ? 1 : 0, cfg.cd_omega);
+    if (cfg.cd_omega != 0.0f && pos > 0 && (size_t) pos < sizeof buf) {
+        std::snprintf(buf + pos, sizeof buf - (size_t) pos, " decay=%d..%d->0(te=%d)",
+                      LoopAdapter::kDefaultCdDecayStart, LoopAdapter::kDefaultCdDecayEnd, cfg.think_end_id);
+    }
     summary = buf;
     return true;
 }
@@ -1678,6 +1736,14 @@ void loop_cd_hidden(const float* m_cur, const float* m_ref, float* R_out, float 
     if (!la.loaded() || omega == 0.0f || n_tok <= 0) return;
     loop_cd_hidden_kernel<<<dim3((unsigned) la.hc, (unsigned) n_tok), 256, 0, static_cast<cudaStream_t>(stream)>>>(
         m_cur, m_ref, R_out, omega, (int) la.n_embd, (int) la.hc);
+}
+
+void loop_cd_hidden_vec(const float* m_cur, const float* m_ref, float* R_out, const float* omega_vec, int n_tok,
+                        void* stream) {
+    const LoopAdapter& la = g_pub;
+    if (!la.cd_active() || !omega_vec || n_tok <= 0) return;
+    loop_cd_hidden_vec_kernel<<<dim3((unsigned) la.hc, (unsigned) n_tok), 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        m_cur, m_ref, R_out, omega_vec, (int) la.n_embd, (int) la.hc);
 }
 
 }  // namespace basalt::kernels

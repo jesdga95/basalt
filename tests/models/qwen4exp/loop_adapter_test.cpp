@@ -1,6 +1,8 @@
-// Host-only checks for the qwen4exp recurrent loop adapter's default (unloaded) contract and error handling.
+// Host-only checks for the qwen4exp recurrent loop adapter's default (unloaded) contract, error handling,
+// and built-in LoopCD-Hidden schedule.
 #include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
 
+#include <cmath>
 #include <cstdio>
 #include <string>
 
@@ -50,6 +52,29 @@ int main() {
     const bool ok = loop_adapter_load("/nonexistent/loop_adapter.safetensors", 2, 0.0f, 48, 2560, 4, summary, err);
     check(!ok && !err.empty(), "missing checkpoint returns false with error message");
     check(!loop_adapter().loaded(), "failed load leaves adapter unloaded");
+
+    // Host checks for built-in LoopCD-Hidden decay (6000..14000 -> 0.0) and post-</think> shutoff.
+    {
+        LoopAdapter d;
+        d.is_loaded = true;
+        d.num_passes = 2;
+        d.cd_omega = 0.0f;
+        check(!d.cd_active(), "cd_active false when cd_omega == 0");
+        check(d.effective_cd_omega(0, false) == 0.0f, "omega 0 stays 0");
+
+        d.cd_omega = 0.20f;
+        check(d.cd_active(), "cd_active true when loaded and cd_omega != 0");
+        check(std::fabs(d.effective_cd_omega(0, false) - 0.20f) < 1e-6f, "omega holds at gen 0");
+        check(std::fabs(d.effective_cd_omega(LoopAdapter::kDefaultCdDecayStart, false) - 0.20f) < 1e-6f,
+              "omega holds at decay start");
+        const int64_t mid = (LoopAdapter::kDefaultCdDecayStart + LoopAdapter::kDefaultCdDecayEnd) / 2;
+        check(std::fabs(d.effective_cd_omega(mid, false) - 0.10f) < 1e-6f, "omega linearly decays at midpoint");
+        check(std::fabs(d.effective_cd_omega(LoopAdapter::kDefaultCdDecayEnd, false)) < 1e-6f,
+              "omega reaches 0 at decay end");
+        check(std::fabs(d.effective_cd_omega(LoopAdapter::kDefaultCdDecayEnd + 5000, false)) < 1e-6f,
+              "omega stays 0 after decay end");
+        check(std::fabs(d.effective_cd_omega(100, true)) < 1e-6f, "omega zeroes immediately after </think>");
+    }
 
     if (g_fail > 0) return 1;
     std::printf("qwen4exp_loop_adapter_test: ok\n");

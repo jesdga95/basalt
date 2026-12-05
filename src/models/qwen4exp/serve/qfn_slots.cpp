@@ -317,6 +317,7 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
     read_ids_.resize((size_t) last + 1);
     for (size_t i = 0; i < read_ids_.size(); ++i) read_ids_[i] = ids32[i];
     const int64_t* ids = read_ids_.data();
+    if (!reading_.count(b)) ver.note_prompt_end(last);
     if (mtp_on) {
         mtp.set_ple_session(&view);
         if (batch_spec && !mtp.use_store(b, e)) return 1;
@@ -372,13 +373,6 @@ bool QfnEngine::read_windows_ok(int64_t a, int64_t b) const {
 // of the cache and no stall of a window's worth of other slots): every token is committed and the picks are discarded, then the
 // draft layer takes the windows' residuals
 bool QfnEngine::read_windows(QfnSession& self, const int64_t* ids, int64_t a, int64_t b, const basalt::model::PrefillRequest& r, std::string& e) {
-    // An earlier part of this prompt (e.g. before a turn checkpoint) may still hold cache slots
-    // borrowed by QfnRead; return them before decode windows run so windows see the full cache
-    // and graph_room()/kv_drain() (e.g. first solo_enter) can shrink cleanly.
-    {
-        QfnRead rd(*this, nullptr, nullptr, 0);
-        if (!rd.finish(e)) return false;
-    }
     basalt::model::ModelSession* ms = &self;
     std::vector<int32_t> win((size_t) S), nxt((size_t) S);
     for (int64_t q = a; q < b;) {

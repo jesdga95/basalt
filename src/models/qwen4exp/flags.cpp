@@ -9,6 +9,7 @@
 #include "basalt/models/qwen4exp/options.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <sstream>
@@ -167,6 +168,10 @@ std::optional<int> finish_flags(Options& o) {
     if (o.resident_budget_given) {   // the resident mode with a RAM budget
         o.mmap_experts = o.resident_cpu_experts = o.resident_pin = true;
         o.resident_headroom = 0;
+    }
+    if (!o.loop_adapter.empty() && !std::isfinite(o.loop_cd_omega)) {
+        basalt::log::error("basalt", "--loop-cd-omega must be finite");
+        return 2;
     }
     char effect[128];
     if (o.relaxed_drafting > 0.0f) {

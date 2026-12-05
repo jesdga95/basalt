@@ -206,7 +206,7 @@ int weights(Context& context) {
         const int passes = o.loop_passes > 0 ? o.loop_passes : 2;
         std::string loop_sum, loop_err;
         if (!basalt::kernels::loop_adapter_load(o.loop_adapter, passes, o.loop_cd_omega, g.n_layers, g.n_embd, g.hc,
-                                                loop_sum, loop_err)) {
+                                                loop_sum, loop_err, o.loop_think_end_id)) {
             basalt::log::error("basalt generate", "loop adapter: %s", loop_err.c_str());
             return 2;
         }

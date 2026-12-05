@@ -250,7 +250,7 @@ bool Verifier::WindowRecorder::layer_tail(size_t sidx) {
     const int n = T;
     const bool last_step = (sidx + 1 == loop_plan.size()) && (l == g.n_layers - 1) && (pass == 0);
     const bool cd_here = loop_on && stp.save_mprev_after && pass == loop_adapter().num_passes - 1 &&
-                         loop_adapter().cd_omega != 0.0f;
+                         loop_adapter().cd_active();
     if (last_step) {
         if (!fuse_head_gr) {
             for (int t = 0; t < T; ++t) gr_write(Rt(t), v_.bo_ + t * N, v_.inj2_ + t * HC, gs, Rt(t), cs);
@@ -263,10 +263,10 @@ bool Verifier::WindowRecorder::layer_tail(size_t sidx) {
             cudaMemcpyAsync(v_.R_anchor_, Rt(0), (size_t) n * HC * N * sizeof(float), cudaMemcpyDeviceToDevice, cs);
         }
         if (stp.save_mprev_after) {
-            if (pass == 0 && loop_adapter().cd_omega != 0.0f) {
+            if (pass == 0 && loop_adapter().cd_active()) {
                 cudaMemcpyAsync(v_.R_m0_, Rt(0), (size_t) n * HC * N * sizeof(float), cudaMemcpyDeviceToDevice, cs);
             }
-            if (cd_here) loop_cd_hidden(Rt(0), v_.R_m0_, Rt(0), loop_adapter().cd_omega, n, cs);
+            if (cd_here) loop_cd_hidden_vec(Rt(0), v_.R_m0_, Rt(0), v_.m_cd_omega_, n, cs);
             cudaMemcpyAsync(v_.R_mprev_, Rt(0), (size_t) n * HC * N * sizeof(float), cudaMemcpyDeviceToDevice, cs);
         }
     } else if (cvec().covers(l)) {

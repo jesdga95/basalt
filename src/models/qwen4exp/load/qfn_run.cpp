@@ -109,6 +109,15 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             }
             basalt::core::hc8_set_table(std::move(table));
         }
+        if (!o.loop_adapter.empty()) {
+            std::vector<uint8_t> vtext;
+            basalt::core::Json vocab;
+            std::string verr;
+            if (basalt::core::read_range(model_file.range("tokenizer/vocab.json"), vtext, verr) &&
+                basalt::core::parse_json((const char*) vtext.data(), vtext.size(), vocab, verr)) {
+                if (const basalt::core::Json* tv = vocab.get("</think>")) o.loop_think_end_id = (int32_t) tv->u64();
+            }
+        }
         // the projections the pack holds as int8 copies (meta.dense_i8) are served from those, never from their
         // GGUF blocks
         std::set<std::string> i8_names;

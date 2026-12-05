@@ -138,6 +138,7 @@ struct Options : CommonOptions {
     std::string loop_adapter;              ///< --loop-adapter FILE (.safetensors, optional sibling .json)
     int loop_passes = 0;                   ///< --loop-passes N (default 2 when --loop-adapter is given)
     float loop_cd_omega = 0.0f;            ///< --loop-cd-omega F (optional LoopCD-Hidden weight, default 0.0)
+    int32_t loop_think_end_id = -1;        ///< resolved token id of "</think>" from pack vocab (-1 = unavailable)
 };
 
 /// The verifier's window rows (Options::window_rows once decided).

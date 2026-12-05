@@ -46,6 +46,30 @@ void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0) {
         for (int64_t h = 0; h < g.n_head_kv; ++h) pk[t * g.n_head_kv + h] = rope_pos;
         for (int64_t h = 0; h < g.idx_q_heads; ++h) pi[t * g.idx_q_heads + h] = rope_pos;
     }
+    const LoopAdapter& la = loop_adapter();
+    if (la.cd_active() && h_cd_omega_ != nullptr) {
+        if (pos0 == 0) {
+            cd_gen_pos0_ = 0;
+            cd_think_end_pos_ = -1;
+        } else if (cd_gen_pos0_ < 0) {
+            cd_gen_pos0_ = pos0;
+        }
+        if (cd_think_end_pos_ >= 0 && pos0 <= cd_think_end_pos_) cd_think_end_pos_ = -1;
+        if (head_sampling_ && la.think_end_id >= 0 && cd_think_end_pos_ < 0) {
+            for (int t = 0; t < T; ++t) {
+                if (pos0 + t >= cd_gen_pos0_ && tokens[t] == la.think_end_id) {
+                    cd_think_end_pos_ = pos0 + t;
+                    break;
+                }
+            }
+        }
+        for (int t = 0; t < T; ++t) {
+            const int64_t p = pos0 + t;
+            const int64_t gen = (p > cd_gen_pos0_) ? (p - cd_gen_pos0_) : 0;
+            const bool after_think = head_sampling_ && cd_think_end_pos_ >= 0 && p >= cd_think_end_pos_;
+            h_cd_omega_[t] = la.effective_cd_omega(gen, after_think);
+        }
+    }
     *(volatile uint32_t*) h_seq_ = 0;
     *(volatile uint32_t*) h_flag_ = 0;
     *(volatile uint32_t*) (h_flag_ + 8) = 0;
