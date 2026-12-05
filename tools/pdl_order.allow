@@ -39,3 +39,7 @@ basalt::kernels::dm_peer_kernel ?,sym,p+40,p+56,p+76,p+88
 basalt::kernels::native_down_sub8_kernel p+0,p+16
 basalt::kernels::native_down_multi_kernel p+0,p+16,p+56,p+80,p+104,?
 basalt::kernels::swiglu_q8_1_entries_pdl_kernel p+16,p+24
+
+# the hc read's int8-row weights: the row scales that follow the codes (i8_down, i8_up), read ahead of the wait; every
+# load's base is one of those two parameters plus the scales' offset, the other roots are the item and slot indices
+basalt::kernels::hc_fused_kernel p+48,p+352,p+360,p+368,p+400,sym
