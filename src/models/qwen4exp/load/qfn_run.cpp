@@ -124,6 +124,15 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         if (const basalt::core::Json* di = model_file.meta().get("dense_i8"))
             if (const basalt::core::Json* t = di->get("tensors"))
                 for (const auto& kv : t->members) i8_names.insert(kv.first);
+        // the prompt path's readers follow the forms the pack holds: int8 rows (dense_i8) or native GGUF blocks for the
+        // dense projections; FP8 rows (hc_fp8), int8 rows or BF16 matrices for the hyper-connections
+        const auto holds = [&](const char* tail) {
+            for (const std::string& n : i8_names)
+                if (n.ends_with(tail)) return true;
+            return false;
+        };
+        o.native_dense = !holds("attn_output.weight") && !holds("ssm_out.weight");
+        o.hc_bf16 = !hc_fp8 && !holds("hc_attn_down.weight");
         basalt::core::NativeDense::set_served_elsewhere(std::move(i8_names));
     }
     const basalt::core::PackFiles pack_files = basalt::core::PackFiles::from(srcs);

@@ -89,16 +89,23 @@ basalt::kernels::QsaAttnPools pools_of(const basalt::kernels::KvHostPools& h, co
 // of the largest holds them all.  That is a large part of what a prompt token costs, which is what lets a chunk
 // grow (every expert is streamed once per chunk, so a bigger chunk streams fewer bytes per token).  The sizes are
 // counted with the same `take` sequence `init` uses; a mismatch makes `init` fail with "do not fit", never overlap.
-uint64_t gdn_set_bytes(size_t T) {
+// the tokens one native product runs at once, and the widest row count it has: its FP32 products' buffer
+constexpr int64_t kNativeTokens = 1024;
+size_t native_floats() { return (size_t) (kNativeTokens * std::max({C, 2 * ZV, N, SFF})); }
+uint64_t gdn_set_bytes(size_t T, bool native_dense) {
     Alloc a; a.count_only = true; bool ok = true;
     a.take<uint16_t>(T * C, ok); a.take<uint16_t>(T * ZV, ok); a.take<float>(T * 2 * HV, ok); a.take<float>(T * HV, ok);
     a.take<float>(T * HV, ok); a.take<uint8_t>(gdn_work_bytes((int64_t) T, (int) HV), ok); a.take<uint16_t>(T * ZV, ok);
+    if (native_dense) a.take<uint16_t>(T * ZV, ok);   // the norm's rows for a native out projection
     return a.used;
 }
 // the hyper-connection's rows kept between halves: the mix weights, the bottleneck, the normed residual and its scales
-uint64_t hc_set_bytes(size_t T) {
+uint64_t hc_set_bytes(size_t T, bool hc_bf16) {
     Alloc a; a.count_only = true; bool ok = true;
     a.take<float>(T * LR, ok); a.take<float>(T * HC, ok);
+    if (hc_bf16) {   // BF16 matrices: the normed rows' BF16 image, the bottleneck's, the gated rows
+        a.take<float>(T * D, ok); a.take<uint16_t>(T * LR, ok); a.take<uint16_t>(T * D, ok);
+    }
     Alloc e; e.count_only = true;
     e.take<float>(T * N, ok);   // the embedding rows (before the first layer), over the same bytes
     return std::max(a.used, e.used);
@@ -330,6 +337,10 @@ bool Prefill::carve(size_t T, void* alloc) {
     // the int8 image of a product's activations (prefill/i8_gemm.hpp), as wide as the widest product input
     m.act_i8 = o.take<uint8_t>(i8::plane_bytes((int64_t) T, D), ok);
     m.gemm.bind_i8(m.act_i8, i8::plane_bytes((int64_t) T, D));
+    if (m.g->native_dense) {   // native GGUF blocks' FP32 products, rounded to BF16 rows
+        m.nat = o.take<float>(native_floats(), ok);
+        m.gemm.bind_native(m.nat, (int64_t) native_floats());
+    }
     basalt::kernels::QsaShapes s = basalt::kernels::qsa_real_shapes();
     s.n_head = g.n_head; s.n_head_kv = g.n_head_kv; s.head_dim = g.head_dim; s.idx_n_head = g.idx_q_heads;
     s.idx_dim = g.idx_key_dim;
@@ -344,7 +355,7 @@ bool Prefill::carve(size_t T, void* alloc) {
         const MoeBufs mb = moe_bufs(T, m.g->n_expert, fz, fp4_fz);
         // the indexer's scores take as many queries a call as the region holds anyway (at least 256, at most 4096):
         // fuller grids for the scorer and the top-k, no extra memory; the ids do not depend on the batch
-        const uint64_t others = std::max({gdn_set_bytes(T), moe_set_bytes(T, m.g->n_expert, fz, fp4_fz), hc_set_bytes(T)});
+        const uint64_t others = std::max({gdn_set_bytes(T, m.g->native_dense), moe_set_bytes(T, m.g->n_expert, fz, fp4_fz), hc_set_bytes(T, m.g->hc_bf16)});
         m.sel_batch = 256;
         while (m.sel_batch * 2 <= std::min<int64_t>(4096, ((int64_t) T + 255) / 256 * 256) &&
                qsa_set_bytes(T, m.cap, m.max_blocks, m.sel_batch * 2, m.attn_batch, s, m.qsa_bf16) <= others)
@@ -359,6 +370,7 @@ bool Prefill::carve(size_t T, void* alloc) {
             Alloc h;
             h.base = base; h.cap = region; h.owned = &m.owned;
             m.lo = h.take<float>(T * LR, ok); m.grs = h.take<float>(T * HC, ok);
+            if (m.g->hc_bf16) { m.gated = h.take<float>(T * D, ok); m.lo16 = h.take<uint16_t>(T * LR, ok); m.xn16 = h.take<uint16_t>(T * D, ok); }
             Alloc e;
             e.base = base; e.cap = region; e.owned = &m.owned;
             m.emb = e.take<float>(T * N, ok);
@@ -368,6 +380,7 @@ bool Prefill::carve(size_t T, void* alloc) {
         m.qkv = a.take<uint16_t>(T * C, ok); m.z = a.take<uint16_t>(T * ZV, ok); m.ab = a.take<float>(T * 2 * HV, ok);
         m.gate = a.take<float>(T * HV, ok); m.beta = a.take<float>(T * HV, ok); m.gdn_work = a.take<uint8_t>(gdn_work_bytes((int64_t) T, (int) HV), ok);
         m.y = a.take<uint16_t>(T * ZV, ok);
+        if (m.g->native_dense) m.yn = a.take<uint16_t>(T * ZV, ok);
         Alloc b;
         b.base = base; b.cap = region; b.owned = &m.owned;
         if (m.qsa_bf16) {
@@ -491,15 +504,16 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
     f(T * HC); f(T * N); o.take<uint16_t>(T * N, ok); o.take<uint16_t>(T * N, ok); o.take<uint16_t>(T * N, ok);
     o.take<int32_t>(T * basalt::kernels::kStepCount, ok);
     o.take<uint8_t>(i8::plane_bytes((int64_t) T, D), ok);
+    if (g.native_dense) f(native_floats());
     basalt::kernels::QsaShapes s = basalt::kernels::qsa_real_shapes();
     s.n_head = g.n_head; s.n_head_kv = g.n_head_kv; s.head_dim = g.head_dim; s.idx_n_head = g.idx_q_heads;
     s.idx_dim = g.idx_key_dim;
     s.idx_top_k = g.idx_top_k; s.idx_block = g.idx_block; s.n_rot = g.n_rot;
     const int64_t cap = basalt::kernels::qsa_selection_width(basalt::kernels::kTopkMaxCells, s);
     const int64_t max_blocks = ss.qsa_states[ss.qsa_primary()].max_cells / s.idx_block + 2;
-    o.take<uint8_t>((size_t) std::max({gdn_set_bytes(T), qsa_set_bytes(T, cap, max_blocks, 256, 32, s, qsa_bf16_layout(ss, s, cap)),
+    o.take<uint8_t>((size_t) std::max({gdn_set_bytes(T, g.native_dense), qsa_set_bytes(T, cap, max_blocks, 256, 32, s, qsa_bf16_layout(ss, s, cap)),
                                        moe_set_bytes(T, g.n_expert, fused_layout(T, true), fp4_fused_layout(T, true)),
-                                       hc_set_bytes(T)}), ok);
+                                       hc_set_bytes(T, g.hc_bf16)}), ok);
     for (int i = 0; i < DQ; ++i) { o.take<uint16_t>(2 * FF * N, ok); o.take<uint16_t>(N * FF, ok); }
     if (mmq_plan().any) {
         const MmqPlan& mp = mmq_plan();

@@ -32,8 +32,8 @@
 namespace basalt::kernels {
 namespace {
 
-// the widths: Flash-Next's, or another shape's where a translation unit of device code defines them before including this
-// file (the mid chain's); the 2048-wide read itself is hc_nf.cu
+// the widths: Flash-Next's, or another shape's where a translation unit defines them before including this file
+// (hc_fused_a3b.cu); the router part stays Flash-Next's (512 experts, top-10) and runs for that shape only
 #ifndef HC_FUSED_N
 #define HC_FUSED_N 2560
 #define HC_FUSED_LR 320
@@ -1355,9 +1355,11 @@ int g_slot = 0;
 }  // namespace
 #ifndef FZ_DEV_ONLY   // host side: another translation unit (the mid chain) takes only the device code
 
+#ifndef HC_FUSED_READ
 bool hc_fused_q8_rows_ok() { return true; }
 
 unsigned hc_fused_pub_arrivals() { return NRT; }
+#endif
 
 namespace {
 
@@ -1683,6 +1685,7 @@ const DevInfo& dev_info() {
     return d;
 }
 
+#ifndef HC_FUSED_READ
 // 8-bit copies: q = round(w / s) in [-127, 127], s = f16(absmax / 127) per G8 consecutive values of a row; a row's
 // `gpr` scales start every `srow` f16 (a multiple of 8: 16-byte aligned runs).  `err` (optional): the sums of w^2
 // and of the error^2.
@@ -1788,7 +1791,9 @@ __global__ void hc8_dequant_bf16_kernel(const int8_t* q, const uint16_t* s, int 
     *reinterpret_cast<uint4*>(out + i) = *reinterpret_cast<const uint4*>(o);
 }
 
+#endif
 }  // namespace
+#ifndef HC_FUSED_READ
 
 bool hc8_enabled() { return true; }
 
@@ -1879,12 +1884,26 @@ size_t hc8_bytes() {
     std::lock_guard<std::mutex> lk(g_hc8_mu);
     return g_hc8_bytes;
 }
+#endif
 
-// set up before the first read: it may run inside a graph capture
-bool hc_fused_supported() { return dev_info().ok; }
+#ifdef HC_FUSED_VARIANT
+bool hc_fused_supported_a3b() { return dev_info().ok; }
+void hc_fused_set_debug_a3b(unsigned long long* dbg) { g_dbg = dbg; }
+#else
+bool hc_fused_supported_a3b();
+void hc_fused_set_debug_a3b(unsigned long long* dbg);
+// both widths' builds set up together: the first read may run inside a graph capture
+bool hc_fused_supported() { return dev_info().ok && hc_fused_supported_a3b(); }
 void hc_fused_init() { (void) hc_fused_supported(); }
-void hc_fused_set_debug(unsigned long long* dbg) { g_dbg = dbg; }
+void hc_fused_set_debug(unsigned long long* dbg) {
+    g_dbg = dbg;
+    hc_fused_set_debug_a3b(dbg);
+}
+#endif
 
+#ifdef HC_FUSED_VARIANT   // another width's build keeps its copies of these to itself
+namespace {
+#endif
 // cuTensorMapEncodeTiled from the driver; the maps of a read's 8-bit matrices, kept per q_down.
 using EncodeFn = CUresult (*)(CUtensorMap*, CUtensorMapDataType, cuuint32_t, void*, const cuuint64_t*, const cuuint64_t*,
                               const cuuint32_t*, const cuuint32_t*, CUtensorMapInterleave, CUtensorMapSwizzle,
@@ -1949,6 +1968,9 @@ bool cn_maps(const HcFusedArgs& h, CUtensorMap* tm) {
     std::copy(it->second.tm, it->second.tm + 6, tm);
     return it->second.ok;
 }
+#ifdef HC_FUSED_VARIANT
+}  // namespace
+#endif
 
 // chain: a later tile of a wide window (HcLaunch::chain); early_after: the next tile let in once this one waited
 static void hc_fused_read_tile(const HcFusedArgs& a, void* stream, bool chain = false, bool early_after = false) {
@@ -2078,14 +2100,28 @@ static void hc_fused_read_wide(const HcFusedArgs& a, void* stream) {
 // of MAXT tokens, each with its own counter set; every token's outputs are independent of the tile it is in.  The tiles
 // run side by side: a tile's CTAs take the SMs the previous tile's leave (programmatic launch), and each tile waits on
 // the previous one only at its end.  The published counts (pub_ctr) are one read's, so a wide window has none.
-void hc_fused_read(const HcFusedArgs& a, void* stream) {
-    if (a.n_embd == 2048) {   // the 2048-wide shape: NInfer's FP8 mix chain on the pack's hc_fp8 copies
+#ifndef HC_FUSED_READ
+#define HC_FUSED_READ hc_fused_read
+void hc_fused_read_a3b(const HcFusedArgs& a, void* stream);
+#define HC_FUSED_DISPATCH 1
+#endif
+void HC_FUSED_READ(const HcFusedArgs& a, void* stream) {
+#ifdef HC_FUSED_DISPATCH
+    if (a.n_embd == 2048) {   // the 2048-wide shape: the pack's hc_fp8 rows read as NInfer's FP8 mix chain, else the 8-bit copies' read built at that width
+        if (!hc_nf_has(a.w_down)) return hc_fused_read_a3b(a, stream);
         if (!hc_nf_read(a, stream)) {
-            basalt::log::error("basalt", "hc_fused_read: the 2048-wide read needs the pack's hc_fp8 section");
+            basalt::log::error("basalt", "hc_fused_read: the FP8 read refused its arguments");
             std::exit(1);
         }
         return;
     }
+#endif
+#ifdef HC_FUSED_VARIANT
+    if (a.w_router != nullptr) {
+        basalt::log::error("basalt", "hc_fused_read: the router part is built at Flash-Next's width only");
+        std::exit(1);
+    }
+#endif
     if (a.n_embd != N) {
         basalt::log::error("basalt", "hc_fused_read: built for width %d, called at %d", N, a.n_embd);
         std::exit(1);
@@ -2134,6 +2170,7 @@ void hc_fused_read(const HcFusedArgs& a, void* stream) {
     }
 }
 
+#ifdef HC_FUSED_DISPATCH
 namespace {
 __global__ void hold_sms_kernel(volatile int* go, int* started) {
     extern __shared__ char hold_smem[];
@@ -2150,6 +2187,7 @@ void hc_test_hold_sms(int k, int* go, int* started, void* stream) {
     cudaFuncSetAttribute(hold_sms_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
     hold_sms_kernel<<<k, 32, bytes, (cudaStream_t) stream>>>(go, started);
 }
+#endif
 
 #endif
 }  // namespace basalt::kernels

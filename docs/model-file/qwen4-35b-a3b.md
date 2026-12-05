@@ -49,4 +49,8 @@ rule in `meta.checkpoint.experts.repack`.
 - `vision/mmproj`, `vision/text_vocab`, `tokenizer/*`, `meta`: the vision tower, the tokenizer and chat protocol, the checkpoint's
   geometry and the Apache License 2.0.
 
+A pack without `hc_fp8`, `head_i8` or `dense_i8` runs too: the engine reads each tensor in the form the pack holds (hyper-connections
+from `hc8` int8 copies, the head from the GGUF `output.weight`, the dense projections from the GGUF Q6_K or Q8_0 tensors), chosen
+once at load and never by window size.
+
 How each stage rounds and what it costs in quality: [precision](../precision/qwen4-35b-a3b.md).
