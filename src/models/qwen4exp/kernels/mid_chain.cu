@@ -201,7 +201,7 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
             rw[(g + 8) * kMaxCols + 2 * t] = acc[2];
             rw[(g + 8) * kMaxCols + 2 * t + 1] = acc[3];
             barn(2 + gi, 256);
-            STP(ltid == 0, ST_TILE0 + k);
+            STP(ltid == 0 && k < ST_PAIR_REL - ST_TILE0, ST_TILE0 + k);   // the first tiles only: the record has room for seven
             const bool qrel = ps.tile(k) < P_NTQ && (k + 2 >= mine || ps.tile(k + 2) >= P_NTQ);   // this group's last qkv tile
             if (ltid == 0 && k + ns < mine && !qrel) { pfence(); m_fill(p, P, ps, k + ns, sm); }   // the slot's next tile
             if (ltid < 16 * kMaxCols) {
