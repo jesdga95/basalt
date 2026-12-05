@@ -874,7 +874,7 @@ bool Runtime::batch_round() {
     // a model that measures its rounds serves one ready slot while the others wait where that measured more tokens a ms: the
     // slot served last keeps its turn while it runs (its solo windows stay bound), else the one that started first
     const int n_ready = (int) act.size();
-    const bool serial_measured = n_ready >= 2 && !any_reading && slot_session(act[0]).measured_rounds() &&
+    const bool serial_measured = n_ready >= 2 && !any_reading && slot_session(act[0]).measured_rounds() && !o.reproducible &&
                                  slot_session(act[0]).batch_rows() > 0;
     if (serial_measured && !serial_policy.batch(n_ready)) {
         int one = -1;
@@ -969,7 +969,7 @@ bool Runtime::batch_round() {
     const Clock::time_point round0 = Clock::now();
     // `cap`: the drafts' rows (round_rows), or one row a slot when the rounds measured more without drafts; the groups take up
     // to batch_cap rows, so a slot reading its prompt's forced rows is not held to a draft share
-    const bool measured = slot_session(act[0]).measured_rounds();
+    const bool measured = slot_session(act[0]).measured_rounds() && !o.reproducible;   // --reproducible: the fixed rules
     const bool spec = !measured || spolicy.draft(n_act);
     const int cap = std::min(batch_cap, spec ? slot_session(act[0]).round_rows(n_act) : n_act);
     std::vector<SlotWin> wins;
