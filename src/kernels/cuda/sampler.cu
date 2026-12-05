@@ -722,7 +722,7 @@ constexpr int kSplitWarpSpan = 32 * kSplitPerLane;              // 1,024 logits 
 constexpr int kSplitWarps = 4;
 constexpr int kSplitBlockSpan = kSplitWarps * kSplitWarpSpan;   // 4,096 logits per block
 constexpr int kSplitMaxBlocks = 64;                             // lists the merge holds: n_vocab <= 262,144
-constexpr int kSplitMaxRows = 64;                               // rows per split launch (the scratch's bound)
+constexpr int kSplitMaxRows = 256;                             // rows per split launch (the scratch's bound: a batch verify window)
 
 /// Merge `nl` (<= 64) lists of `k` candidates - list L at `lists[L * stride]`, each in the selection order and
 /// padded with sentinels - into their first `k`: `sink(i, value, id)` runs in every lane for i = 0..k-1 with the
@@ -1359,10 +1359,10 @@ bool stream_capturing(void* stream) {
 
 // The split's block lists, one buffer per (device, stream): launches on one stream run in order, so a stream reuses
 // its buffer with no sync, and two streams never share one.  Grown on demand (at least doubling, up to the size of
-// `kSplitMaxRows` rows at the widest vocabulary: 2 MB), never shrunk.  A grown-out buffer is retired, not freed: a
+// `kSplitMaxRows` rows at the widest vocabulary), never shrunk.  A grown-out buffer is retired, not freed: a
 // pointer handed out earlier (to another host thread on the same stream, say) may still be waiting for its launch,
 // and freeing it would need a sync that proves nothing about that thread.  Doubling keeps a slot's retired buffers
-// smaller than its live one, so a slot holds about 4 MB at most (0.5 MB for the engine's <= 16 rows).  nullptr
+// smaller than its live one, so a slot holds twice the cap at most.  nullptr
 // when the memory cannot be had, and the caller falls back to the one-block kernel; a failed grow is remembered, so
 // later calls of that size do not retry cudaMalloc each time.
 int2* split_scratch(void* stream, size_t entries, unsigned** done) {
