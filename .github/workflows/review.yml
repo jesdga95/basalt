@@ -1,7 +1,7 @@
 name: review
 
-# `/review [effort=low|medium|high] [model=M] [focus]` in a pull request comment by the owner: a model review of the diff, posted as one comment.
-# `/ask [effort=...] [model=M] question` is the same with a question: the model answers it from the diff and the files instead of reviewing.
+# `/review [deep] [focus]` in a pull request comment by the owner: a model review of the diff, posted as one comment; `deep` uses the smarter model.
+# `/ask question` is the same with a question: the model answers it from the diff and the files instead of reviewing.
 # The diff, the description and the changed files' whole text are read through the API as data; nothing from the
 # pull request is checked out or run.
 on:
@@ -97,9 +97,8 @@ jobs:
         env:
           LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
           LLM_BASE_URL: ${{ vars.LLM_BASE_URL }}
-          LLM_DEFAULT_MODEL: ${{ vars.LLM_DEFAULT_MODEL }}
-          LLM_REVIEW_MODELS: ${{ vars.LLM_REVIEW_MODELS }}
-          LLM_REVIEW_EFFORT: ${{ vars.LLM_REVIEW_EFFORT }}
+          CODE_REVIEW_MODEL: ${{ vars.CODE_REVIEW_MODEL }}
+          CODE_REVIEW_DEEP_MODEL: ${{ vars.CODE_REVIEW_DEEP_MODEL }}
           MODE: ${{ steps.cmd.outputs.mode }}
         run: |
           set -euo pipefail

@@ -35,6 +35,7 @@
 #include <cuda_runtime.h>
 
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
@@ -990,6 +991,19 @@ __global__ void native_small_q80_seg_kernel(const Q80Block* __restrict__ w, SegA
     small_q80_body<false, false, NCOLS>(w + std::size_t(p.row0) * (n_in / 32), p.x, p.y, n_in, p.n_out, p.bx);
 }
 
+// n_heads block-diagonal products in one launch: head h multiplies its own n_out rows by its own activation row.
+// Each head's blocks run as its own native_small_q80_kernel launch would (SmallK included), so every output is that
+// call's bits.
+template<bool SmallK>
+__launch_bounds__(WARPS * WARP, 1)
+__global__ void native_small_q80_heads_kernel(const Q80Block* __restrict__ w, const Q81Block* __restrict__ x,
+                                              float* __restrict__ y, int n_in, int n_out) {
+    const std::size_t blocks = std::size_t(n_in / 32);
+    const std::size_t h = std::size_t(blockIdx.y);
+    small_q80_body<SmallK, false, 1>(w + h * std::size_t(n_out) * blocks, x + h * blocks, y + h * std::size_t(n_out),
+                                     n_in, n_out, int(blockIdx.x));
+}
+
 // ============================ ncols = 2..8 (speculative verify, small batches) ============================
 //
 // One generic kernel for every format, parameterized by the format's iteration traits below, which are
@@ -1263,6 +1277,17 @@ __global__ void native_mmvq_multi_kernel(const typename F::Block* __restrict__ w
                                          const Q81Block* __restrict__ x,
                                          float* __restrict__ y, int n_in, int n_out) {
     mmvq_multi_body<F, NCOLS, NW, ROWS>(w, x, y, n_in, n_out, int(blockIdx.x));
+}
+
+// Tiles of MAX_NCOLS columns side by side (blockIdx.y: tile): each tile is native_mmvq_multi_kernel's exact layout on
+// its columns, so every column keeps a single-column call's bits; ROWS rows a block read each column once per block.
+template<typename F, int ROWS>
+__launch_bounds__(WARPS * WARP, (ROWS <= 2 ? 4 : 1))
+__global__ void native_mmvq_tiles_kernel(const typename F::Block* __restrict__ w, const Q81Block* __restrict__ x,
+                                         float* __restrict__ y, int n_in, int n_out) {
+    const std::size_t tile = blockIdx.y;
+    mmvq_multi_body<F, MAX_NCOLS, WARPS, ROWS>(w, x + tile * MAX_NCOLS * (n_in / Q8K), y + tile * MAX_NCOLS * n_out,
+                                               n_in, n_out, int(blockIdx.x));
 }
 
 template<typename F, int NCOLS>
@@ -1744,7 +1769,7 @@ void launch_iq4_xs_mma(const void* weights, const void* x_q8_1, float* y, int n_
 // the four reference warps y = c / 8; it adds a chain's terms in ascending kbx exactly as the reference thread does,
 // folds the four y in order, and the block replays the butterfly over L for every (row, column).  So every column is
 // BITWISE a one-column call's (mmvq_multi_parity checks it).  A block owns 16 rows; the first chain's weights are read
-// before pdl_wait.
+// before pdl_wait.  MAPPED: output row r is weight row rows[r] (a negative id reads row 0 and writes -inf).
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 __device__ __forceinline__ void qm_mma(int (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0,
                                        uint32_t b1) {
@@ -1755,14 +1780,17 @@ __device__ __forceinline__ void qm_mma(int (&d)[4], uint32_t a0, uint32_t a1, ui
 #endif
 struct QmA { int a0, a1, a2, a3; float da, db; };   // rows g and g + 8: ints t and 4 + t of a block, and the scales
 
+template<bool MAPPED>
 __device__ __forceinline__ void q80_mma_body(const Q80Block* __restrict__ w, const Q81Block* __restrict__ x,
-                                             float* __restrict__ y, int n_in, int n_out, int ncols, int bx) {
+                                             float* __restrict__ y, int n_in, int n_out, int ncols, int bx,
+                                             const int32_t* __restrict__ rows = nullptr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     __shared__ float s_part[8 * 16 * 33];
     const int wp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
     const int row0 = bx * 16, nb = n_in / 32;
-    const Q80Block* wa = w + (size_t) min(row0 + g, n_out - 1) * nb;
-    const Q80Block* wb = w + (size_t) min(row0 + g + 8, n_out - 1) * nb;
+    const int ra = min(row0 + g, n_out - 1), rb = min(row0 + g + 8, n_out - 1);
+    const Q80Block* wa = w + (size_t) (MAPPED ? max(rows[ra], 0) : ra) * nb;
+    const Q80Block* wb = w + (size_t) (MAPPED ? max(rows[rb], 0) : rb) * nb;
     auto load_a = [&](int kbx) {
         QmA r;
         r.a0 = load_int_b2(wa[kbx].qs, t);
@@ -1843,7 +1871,8 @@ __device__ __forceinline__ void q80_mma_body(const Q80Block* __restrict__ w, con
 #pragma unroll
         for (int L = 0; L < 4; ++L) r4[L] = r8[L] + r8[L + 4];
         const float r2a = r4[0] + r4[2], r2b = r4[1] + r4[3];
-        if (row0 + row < n_out) y[(size_t) col * n_out + row0 + row] = r2a + r2b;
+        if (row0 + row < n_out)
+            y[(size_t) col * n_out + row0 + row] = MAPPED && rows[row0 + row] < 0 ? -INFINITY : r2a + r2b;
     }
 #elif defined(__CUDA_ARCH__)
     __trap();
@@ -1853,13 +1882,20 @@ __device__ __forceinline__ void q80_mma_body(const Q80Block* __restrict__ w, con
 __global__ void __launch_bounds__(256) native_q80_mma_kernel(const Q80Block* __restrict__ w,
                                                              const Q81Block* __restrict__ x, float* __restrict__ y,
                                                              int n_in, int n_out, int ncols) {
-    q80_mma_body(w, x, y, n_in, n_out, ncols, int(blockIdx.x));
+    q80_mma_body<false>(w, x, y, n_in, n_out, ncols, int(blockIdx.x));
+}
+
+__global__ void __launch_bounds__(256) native_q80_mma_rows_kernel(const Q80Block* __restrict__ w,
+                                                                  const int32_t* __restrict__ rows,
+                                                                  const Q81Block* __restrict__ x, float* __restrict__ y,
+                                                                  int n_in, int n_rows, int ncols) {
+    q80_mma_body<true>(w, x, y, n_in, n_rows, ncols, int(blockIdx.x), rows);
 }
 
 __global__ void __launch_bounds__(256) native_q80_mma_seg_kernel(const Q80Block* __restrict__ w, SegArgs a, int n_in,
                                                                  int ncols) {
     const SegPick p = seg_pick(a, int(blockIdx.x));
-    q80_mma_body(w + std::size_t(p.row0) * (n_in / 32), p.x, p.y, n_in, p.n_out, ncols, p.bx);
+    q80_mma_body<false>(w + std::size_t(p.row0) * (n_in / 32), p.x, p.y, n_in, p.n_out, ncols, p.bx);
 }
 
 bool launch_q80_mma(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, cudaStream_t s) {
@@ -2229,6 +2265,30 @@ void native_q8_0_mmvq(const void* weights, const void* x_q8_1, float* y,
     small_mmvq<Q80Block, 8>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
 }
 
+void native_q8_0_mmvq_heads(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int n_heads,
+                            void* stream) {
+    validate_shape(n_in, 1, 32);
+    if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
+    if (n_heads <= 0 || n_heads > 65535) throw std::invalid_argument("native MMVQ heads take 1..65535 matrices");
+    validate_pointer(weights);
+    validate_pointer(x_q8_1);
+    validate_pointer(y);
+    validate_stream(stream);
+    const auto* w = static_cast<const Q80Block*>(weights);
+    const auto* x = static_cast<const Q81Block*>(x_q8_1);
+    const auto s = static_cast<cudaStream_t>(stream);
+    const dim3 threads(WARP, WARPS);
+    if (n_in / 32 < 2 * WARPS * WARP / 8) {
+        const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
+        launch_pdl(native_small_q80_heads_kernel<true>, dim3(blocks, unsigned(n_heads)), threads, 0, s, w, x, y, n_in,
+                   n_out);
+    } else {
+        launch_pdl(native_small_q80_heads_kernel<false>, dim3(unsigned(n_out), unsigned(n_heads)), threads, 0, s, w, x,
+                   y, n_in, n_out);
+    }
+    launch_check();
+}
+
 void native_q8_0_mmvq_segments(const void* weights, const Q80Segments& seg, int n_in, int ncols, void* stream) {
     if (seg.n < 1 || seg.n > 3) throw std::invalid_argument("native_q8_0_mmvq_segments takes 1 to 3 segments");
     validate_shape(n_in, ncols, 32);
@@ -2592,6 +2652,24 @@ void native_q8_planes_mmvq_segments(const void* planes, int total_rows, const Q8
     launch_check();
 }
 
+bool native_q8_0_mmvq_rows(const void* weights, const int32_t* rows, const void* x_q8_1, float* y, int n_in, int n_rows,
+                          int ncols, void* stream) {
+    validate_shape(n_in, ncols, 32);
+    if (n_rows <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
+    validate_pointer(weights);
+    validate_pointer(rows);
+    validate_pointer(x_q8_1);
+    validate_pointer(y);
+    validate_stream(stream);
+    // the tensor-core layout is the one-row layout's, which a one-column call takes from 32 blocks a row
+    if (n_in / 32 < SmallTraits<Q80Block, 8>::BPI || mmvq_mma_sms() == 0) return false;
+    launch_pdl(native_q80_mma_rows_kernel, dim3(unsigned((n_rows + 15) / 16)), dim3(256), 0,
+               static_cast<cudaStream_t>(stream), static_cast<const Q80Block*>(weights), rows,
+               static_cast<const Q81Block*>(x_q8_1), y, n_in, n_rows, ncols);
+    launch_check();
+    return true;
+}
+
 void native_q8_0_mmvq_stream(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, void* stream) {
     validate_shape(n_in, 1, 32);
     if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
@@ -2652,6 +2730,29 @@ std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out) {
 
 void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                  int n_in, int n_out, int ncols, void* stream) {
+    // the types whose kernels take at most MAX_NCOLS columns run a wider call in tiles of MAX_NCOLS columns: a column's
+    // dots are its own, so its bits do not depend on its tile (the weights come from L2 after the first)
+    const bool tiled = ncols > MAX_NCOLS && ggml_type != 7 && ggml_type != 16 && ggml_type != 17 && ggml_type != 18 &&
+                       ggml_type != 21 && ggml_type != 22 && ggml_type != 29;
+    if (tiled) {
+        const size_t xrow = native_q8_1_bytes(n_in, 1);
+        int c0 = 0;
+        if (ggml_type == 14 && g_multi_exact && n_in % 256 == 0 && n_out > 0) {   // Q6_K: the whole tiles in one launch
+            const int tiles = ncols / MAX_NCOLS;
+            const auto* w = static_cast<const Q6KBlock*>(weights);
+            const auto* x = static_cast<const Q81Block*>(x_q8_1);
+            const auto s = static_cast<cudaStream_t>(stream);
+            constexpr int ROWS = 2;
+            const dim3 grid(unsigned((n_out + ROWS - 1) / ROWS), unsigned(tiles)), threads(WARP, WARPS);
+            launch_pdl(native_mmvq_tiles_kernel<Q6KTraits, ROWS>, grid, threads, 0, s, w, x, y, n_in, n_out);
+            launch_check();
+            c0 = tiles * MAX_NCOLS;
+        }
+        for (; c0 < ncols; c0 += MAX_NCOLS)
+            native_mmvq(ggml_type, weights, (const uint8_t*) x_q8_1 + (size_t) c0 * xrow, y + (size_t) c0 * n_out, n_in,
+                        n_out, std::min(MAX_NCOLS, ncols - c0), stream);
+        return;
+    }
     switch (ggml_type) {
     case 2: native_q4_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 6: native_q5_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;

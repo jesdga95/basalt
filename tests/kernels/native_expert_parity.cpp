@@ -471,21 +471,34 @@ int type_of(std::string name) {
     return -1;
 }
 
-// Random weights in the blob layout.  This ggml reads but never writes the i-quants ("the i-quant formats are read,
-// never written"), so ggml_quantize_chunk leaves an iq destination untouched; random code bytes with a finite block
-// scale decode to ordinary weights, and the reference below dequantizes the very same bytes.
+// Random weights in the blob layout.  A format ggml writes (the legacy and K formats) gets rows of different magnitudes
+// quantized by ggml.  This ggml reads but never writes the i-quants ("the i-quant formats are read, never written"), so
+// ggml_quantize_chunk leaves an iq destination untouched; random code bytes with a finite block scale decode to ordinary
+// weights there, and the reference below dequantizes the very same bytes.  Random bytes would not do for the K formats:
+// their second fp16 (dmin, or d at the block's end) lands on a NaN or infinity in a few percent of the blocks.
 std::vector<uint8_t> synthetic_blob(const cpu::NativeFmt& f, int seed) {
     std::vector<uint8_t> blob(f.bytes);
     std::mt19937 rng(seed);
     std::uniform_int_distribution<int> byte(0, 255);
-    for (auto& b : blob) b = (uint8_t) byte(rng);
-    auto stamp = [&](uint8_t* dst, size_t bytes, int type, uint16_t scale_bits) {
+    std::normal_distribution<float> nd(0.f, 1.f);
+    const int64_t H = f.n_embd, FF = f.n_ff;
+    auto fill = [&](uint8_t* dst, size_t bytes, int type, int64_t rows, int64_t cols, uint16_t scale_bits) {
+        if (ggml_get_type_traits((ggml_type) type)->from_float_ref != nullptr) {
+            std::vector<float> w((size_t) (rows * cols));
+            for (int64_t r = 0; r < rows; ++r) {
+                const float scale = 0.02f * (0.5f + (float) (r % 7) / 7.0f);
+                for (int64_t c = 0; c < cols; ++c) w[(size_t) (r * cols + c)] = scale * nd(rng);
+            }
+            ggml_quantize_chunk((ggml_type) type, w.data(), dst, 0, rows, cols);
+            return;
+        }
+        for (size_t o = 0; o < bytes; ++o) dst[o] = (uint8_t) byte(rng);
         const size_t bs = ggml_type_size((ggml_type) type);
         for (size_t o = 0; o + 2 <= bytes; o += bs) std::memcpy(dst + o, &scale_bits, 2);   // the block's fp16 scale
     };
-    stamp(blob.data(), f.up_off, f.gu_type, (uint16_t) 0x2C00);
-    stamp(blob.data() + f.up_off, f.down_off - f.up_off, f.gu_type, (uint16_t) 0x2A00);
-    stamp(blob.data() + f.down_off, f.bytes - f.down_off, f.d_type, (uint16_t) 0x2800);
+    fill(blob.data(), f.up_off, f.gu_type, FF, H, (uint16_t) 0x2C00);
+    fill(blob.data() + f.up_off, f.down_off - f.up_off, f.gu_type, FF, H, (uint16_t) 0x2A00);
+    fill(blob.data() + f.down_off, f.bytes - f.down_off, f.d_type, H, FF, (uint16_t) 0x2800);
     return blob;
 }
 
@@ -1348,6 +1361,7 @@ int check_q8_embd_hot(cudaStream_t s) {
     const int32_t edge[] = {0, 1, (int32_t) NHOT - 1, (int32_t) NHOT, (int32_t) NHOT + 1, (int32_t) V - 1};
     for (int64_t i = 0; i < NT; ++i)
         tok[(size_t) i] = i < 6 ? edge[i] : (int32_t) (i % 2 ? rng() % NHOT : rng() % V);
+    tok.back() = edge[3];
     int32_t* dtok = nullptr;
     float *da = nullptr, *db = nullptr;
     cudaMalloc((void**) &dtok, tok.size() * 4);
@@ -1369,6 +1383,35 @@ int check_q8_embd_hot(cudaStream_t s) {
     }
     std::printf("q8_0 embedding, %lld hot rows: %lld gathered rows, %zu differ from the mapped-only gather, %zu from ggml\n",
                 (long long) NHOT, (long long) NT, vs_mapped, vs_ref);
+    // Repeat the verified short gather across the grid.y limit, including both hot and cold ids in the tail.
+    constexpr int64_t long_rows = 65537;
+    std::vector<int32_t> long_ids((size_t) long_rows);
+    for (int64_t r = 0; r < long_rows; ++r) long_ids[(size_t) r] = tok[(size_t) r % NT];
+    int32_t* dlong_ids = nullptr;
+    float* dlong = nullptr;
+    size_t vs_short = 0;
+    bool long_ok = cudaMalloc((void**) &dlong_ids, long_ids.size() * sizeof(int32_t)) == cudaSuccess &&
+                   cudaMalloc((void**) &dlong, (size_t) (long_rows * H) * sizeof(float)) == cudaSuccess &&
+                   cudaMemcpy(dlong_ids, long_ids.data(), long_ids.size() * sizeof(int32_t),
+                              cudaMemcpyHostToDevice) == cudaSuccess;
+    if (long_ok) {
+        basalt::kernels::iq_embed_rows(kQ80, mapped, rb, dlong_ids, long_rows, H, dlong, s, hot, NHOT);
+        long_ok = cudaStreamSynchronize(s) == cudaSuccess;
+        for (int64_t r = 0; long_ok && r < long_rows; r += NT) {
+            const int64_t count = (std::min)(NT, long_rows - r);
+            const size_t bytes = (size_t) (count * H) * sizeof(float);
+            long_ok = cudaMemcpy(b.data(), dlong + r * H, bytes, cudaMemcpyDeviceToHost) == cudaSuccess;
+            if (long_ok && std::memcmp(b.data(), a.data(), bytes) != 0) ++vs_short;
+        }
+    }
+    cudaFree(dlong_ids);
+    cudaFree(dlong);
+    if (long_ok) {
+        std::printf("q8_0 embedding: %lld rows, %zu blocks differ from the short gathers\n",
+                    (long long) long_rows, vs_short);
+    } else {
+        std::printf("q8_0 embedding: long gather failed\n");
+    }
     // per call: fresh ids each call (a hit in L2 would hide the PCIe read), rows 1 and 3
     cudaEvent_t e0, e1;
     cudaEventCreate(&e0);
@@ -1401,7 +1444,7 @@ int check_q8_embd_hot(cudaStream_t s) {
     cudaEventDestroy(e1);
     cudaFree(hot); cudaFree(dtok); cudaFree(da); cudaFree(db);
     cudaFreeHost(host);
-    return vs_mapped || vs_ref ? 1 : 0;
+    return vs_mapped || vs_ref || !long_ok || vs_short ? 1 : 0;
 }
 
 // The AVX-512 Q8_K activation quantizer against ggml's reference quantizer: every byte of every block equal, on

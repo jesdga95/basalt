@@ -73,11 +73,13 @@ public:
     PreTokenizer pretokenizer() const override { return {"joyai-llm", pretok_joyai}; }
 
     /// Peer: the second cards hold experts, each a contiguous block of layers. Split: the layers divide between two cards.
-    int max_slots() const override { return kMaxT; }   // one row each of a window
+    int max_slots() const override { return kMaxRows; }   // one row each of a batch window
+    // the compressed caches always back from each card's pool (--kv-pool off is refused at the flags)
+    int pool_slots(const program::CommonOptions&) const override { return kMaxRows; }
+    // a prompt reads on the serving thread with the windows between its chunks (Session::prefill_beside_rows)
+    bool reads_beside(const program::CommonOptions&) const override { return false; }
     program::GpuModes gpu_modes() const override { return {kMaxSecondCards + 1, 2, 0, true}; }   // peer/split; peer_ada: prefill_ffn.cu builds for sm_89
 
-    const char* model_name(const core::Json&) const override { return "DeepSeek-V4.1-Flash"; }
-    const char* community_kv() const override { return "fp8"; }
 
     bool parse_flag(const std::string& a, model::FlagArgs& args, program::CommonOptions& o, int& code) const override {
         if (model::parse_route_flag(a, args, o.route, code)) {}
@@ -106,6 +108,10 @@ public:
         }
         if (o.ple_io != "direct" && o.ple_io != "ram") {
             basalt::log::error("basalt deepseek41", "--ple-io %s: direct (the default) or ram", o.ple_io.c_str());
+            return 2;
+        }
+        if (!o.kv_pool) {
+            basalt::log::error("basalt deepseek41", "--kv-pool off: DeepSeek's caches always back from each card's KV pool");
             return 2;
         }
         if (o.draft_experts < 0 || o.draft_experts > 128 || o.draft_experts % 32 != 0) {
@@ -144,7 +150,7 @@ public:
     // The disk tier's records count positional cells; this model's caches keep compressed rows.
     model::TokenNames token_names() const override {
         return {{"<\xef\xbd\x9c" "end\xe2\x96\x81of\xe2\x96\x81sentence\xef\xbd\x9c>"}, "<\xef\xbd\x9cUser\xef\xbd\x9c>",
-                "<\xef\xbd\x9c" "deepseek_image\xef\xbd\x9c>", "", ""};   // its User token opens no reply
+                "<\xef\xbd\x9c" "deepseek_image\xef\xbd\x9c>", "", "", ""};   // its User token opens no reply
     }
 };
 

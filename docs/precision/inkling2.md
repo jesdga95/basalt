@@ -131,6 +131,11 @@ PPL 7.0714. transformers' implementation on the CPU agrees with it (chunks 0 and
 | MX8 pack, 100 chunks, the sm_120 prompt and decode kernels | 0.00441 | 97.22% | 7.0647 |
 | MX8 pack, 100 chunks, `--kv fp8`, pinned `--expert-cache 900` (RTX 5070, 250 W; 52.4% VRAM hits) | 0.00452 | 97.20% | 7.0688 (base 7.0633) |
 | MX8 pack, 100 chunks, `--kv nvfp4`, pinned `--expert-cache 900` (RTX 5070, 250 W; 52.4% VRAM hits) | 0.00673 | 96.30% | 7.0823 (base 7.0633) |
+| MX8 pack, 100 chunks, T 1, base rebuilt with llama.cpp b12777 (RTX 5090, 600 W) | 0.00285 | 97.65% | 7.0734 (base 7.0617) |
+| GSQ-RCO IQ3_S pack (ISTA-DASLab's GGUF, converted by `tools/convert/inkling2_gguf.py`), the same run | 0.04001 | 91.84% | 7.2764 (base 7.0617) |
+
+The GSQ-RCO pack keeps ISTA-DASLab's IQ1_S to IQ3_S gate/up and Q2_0/IQ4_NL down experts as stored, so its cost is the
+quantization's own: it is an opt-in pack for cards the release pack does not fit, not a default.
 
 Which RAM experts have a card copy changes their arithmetic (the card's q8_1 activations against the CPU's Q8_0), so
 placement is part of the result. With copies ranked by lookups per token and
@@ -232,6 +237,22 @@ an fp16 drafter: greedy decodes after 32K and 131K prompts part from the fp16 dr
 gate over 20 chunks moves mean KLD 0.00300 -> 0.00357 (+0.00056 +/- 0.00039), PPL +0.05% and top-1 +0.02 points, with 5
 rows carrying almost all of the KLD change. These runs differ in placement and drafter cache at once, so they do not say
 which of the two moves the output.
+
+The DFlash 2 drafter's window attention deals a block's 32-cell key chunks over a quarter as many splits as its ring holds
+chunks, the same for every block, alone or batched: a block's rows round the same at any depth, slot count and mix of
+depths, but not as the target-shaped plan of more, shorter splits would round them. This moves only which tokens it drafts.
+
+With a draft vocabulary (`--draft-vocab`, or the shipped `data/draft-vocab/inkling2-dflash2.txt`), the DFlash 2 drafter
+proposes only listed tokens: its head screens the listed rows in NVFP4, the best of each 4,096-column chunk (up to 64)
+are rescored on the target's Q8 head as before, and the selector holds the listed rows on the card (an unlisted anchor's
+row is read from host memory, bitwise the same values). One session screens its head in NVFP4 as the batched drafter
+does, with or without the list (it ran a Q8 product over the whole head before), so its drafts can differ from before. The tail mass behind each draft's confidence covers the listed tokens
+only, so confidences read slightly higher and window widths can change. The target still verifies every token: greedy
+output equals the whole-vocabulary drafter's when the expert placement is the same (checked on 8 prompts of 128 tokens
+at 20K context, both builds held to one expert map). The VRAM it
+frees (~370 MiB) goes to experts, so placement moves (at `--max-context 262144` on a 16 GB card, 1,993 experts in RAM
+instead of 2,074): an expert computed on the card instead of the CPU rounds as the card does
+([Where each stage rounds](#where-each-stage-rounds)).
 
 The prompt attention and the FP4 experts round a row the same at any chunk width (the parity test checks both, the experts
 in an 8,192-row chunk against a 256-row one); Q8_0 experts through MMQ do not, since MMQ splits K by the chunk. The

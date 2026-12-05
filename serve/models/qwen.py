@@ -15,6 +15,7 @@ class Qwen(Dialect):
     effort_turn = "<|im_start|>system\n{}<|im_end|>\n"
     video_pad = "<|video_pad|>"
     video_marker = "<|vision_start|><|video_pad|><|vision_end|>"
+    grammar_bans_thinking = True        # a prompt with thinking off already holds its <think></think>
     # chat_template.jinja: tools and several calls per turn, the efforts xhigh/medium/low, a leading system turn,
     # and `preserve_thinking`
     caps = {"supports_tool_calls": True, "supports_parallel_tool_calls": True, "supports_reasoning_effort": True,

@@ -532,6 +532,8 @@ __global__ void __launch_bounds__(512) q5k_proxy_final_kernel(const Q5KBlock* __
 
 size_t q5k_proxy_bytes(int64_t n_cap) { return px::bytes(n_cap, kProxyIn); }
 
+bool q5k_proxy_supported(int n_in) { return n_in == kProxyIn; }
+
 size_t q5k_proxy_scratch_bytes(int64_t n_cap) { return px::scratch_bytes(n_cap); }
 
 void q5k_proxy_pack(const void* q5k_rows, int64_t row0, int64_t n, void* proxy, int64_t n_cap, void* stream) {

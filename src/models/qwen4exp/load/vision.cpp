@@ -1,4 +1,5 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "basalt/models/qwen4exp/vision_geometry.hpp"
 #include "context.hpp"
 
 namespace basalt::models::qwen4exp::generate {
@@ -17,14 +18,31 @@ int vision(Context& context) {
     // Layer 1 carries six `blk.1.ple_*` tensors and the model is wrong without the module.  Everything below is construction - the table
     // is a mapping of the ORIGINAL second GGUF shard, the six weights are already loaded in the arena, and the
     // three buffers are the only allocation.
+    // the hash and the table's per-head bias read the same head ranges
+    // (a pack without per-layer embeddings, Qwen4-MoE's default, has no PLE tensors and wires none)
+    const bool has_ple = wt.find("blk.1.ple_key.weight") != nullptr;
+    basalt::kernels::PleConsts ple_consts;
+    if (has_ple) {
+        std::string perr;
+        try {
+            perr = basalt::kernels::ple_consts_from_meta(basalt::GgufFile(o.native_shards.front()), ple_consts);
+        } catch (const std::exception& e) {
+            perr = e.what();
+        }
+        if (!perr.empty()) {
+            basalt::log::error("basalt generate", "%s: %s", o.model.c_str(), perr.c_str());
+            return 1;
+        }
+    }
     basalt::kernels::PleTable ple_table;
-    std::vector<float> ple_emb_host((size_t) basalt::kernels::NG_N_EMBD);
+    std::vector<float> ple_emb_host((size_t) basalt::kernels::ple_n_embd());
     float* ple_emb_dev = nullptr;
     float* ple_scratch = nullptr;
-    {
+    if (has_ple) {
         basalt::kernels::PleIoOptions pio;
         pio.mode = o.ple_io == "ram" ? basalt::kernels::PleIo::Mmap : basalt::kernels::PleIo::Direct;
         pio.lock = o.ple_io == "ram";
+        pio.consts = ple_consts;
         const auto tpl = Clock::now();
         pio.max_inflight = (uint32_t) o.ple_inflight;
         pio.cache_rows = (uint64_t) o.ple_row_cache;
@@ -39,6 +57,13 @@ int vision(Context& context) {
         }
         if (!ple_table.open(o.model, err, pio)) {
             return fatal_start_error(err);
+        }
+        // a token's sixteen rows are one hidden-wide vector: the table's row width is the model's (n_embd / 16)
+        if ((int64_t) ple_table.head_dim() * basalt::kernels::PLE_N_HEADS != g.n_embd) {
+            basalt::log::error("basalt generate", "%s: the n-gram table's rows are %d wide; the model's hidden size %lld needs %lld",
+                               o.model.c_str(), ple_table.head_dim(), (long long) g.n_embd,
+                               (long long) (g.n_embd / basalt::kernels::PLE_N_HEADS));
+            return 1;
         }
         if (pio.mode == basalt::kernels::PleIo::Direct) {
             // --ple-io direct's random reads (up to --ple-inflight at once) are for SSDs; a rotational disk can take
@@ -106,7 +131,7 @@ int vision(Context& context) {
             return 1;
         }
         ss.ple.w.conv1d_f16 = (const uint16_t*) wc->data;
-        ss.ple.consts = basalt::kernels::ple_artifact_consts();
+        ss.ple.consts = ple_consts;
         if (o.ple_delay_us > 0) ple_table.set_injected_delay_us(o.ple_delay_us);
         ss.ple.table = &ple_table;
         ss.ple.token = &ss.ple_token;
@@ -114,7 +139,7 @@ int vision(Context& context) {
         // `ss.ple.hist` and the ready() check wait for `session_init`, which carves the history - the session is
         // allocated after the layer-split search (see the carve), and the wiring lands there
         ss.ple.emb_host = ple_emb_host.data();
-        if (cudaMalloc((void**) &ple_emb_dev, (size_t) basalt::kernels::NG_N_EMBD * 4) != cudaSuccess ||
+        if (cudaMalloc((void**) &ple_emb_dev, (size_t) basalt::kernels::ple_n_embd() * 4) != cudaSuccess ||
             cudaMalloc((void**) &ple_scratch, basalt::core::ple_run_scratch_bytes()) != cudaSuccess) {
             basalt::log::error("basalt generate", "the PLE buffers failed");
             return 1;
@@ -127,7 +152,7 @@ int vision(Context& context) {
     // and one full-size encode run in a temporary region (the product library loads its kernels on first use), all
     // before the expert cache is sized: afterwards the encoder holds no VRAM until an ENC borrows cache slots
     basalt::vision::CudaEncoder vis_enc;
-    const int vis_max_tokens = basalt::vision::Geometry{}.max_tokens;
+    const int vis_max_tokens = vision_geometry().max_tokens;
     if (o.vision_in_engine && o.serve) {
         const auto t0 = Clock::now();
         std::string verr;
@@ -145,7 +170,7 @@ int vision(Context& context) {
             return 1;
         }
         const basalt::vision::Image gray{2048, 2048, std::vector<uint8_t>((size_t) 2048 * 2048 * 3, 128)};
-        const basalt::vision::Geometry geo;
+        const basalt::vision::Geometry geo = vision_geometry();
         const basalt::vision::Size sz = basalt::vision::fit_size(gray.w, gray.h, geo);
         std::vector<float> planar, patches, out;
         basalt::vision::normalize_planar(basalt::vision::to_canvas(gray, sz), planar);

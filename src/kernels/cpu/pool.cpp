@@ -1,7 +1,9 @@
 // src/kernels/cpu/pool.cpp - the CPU expert pool.  Read pool.hpp first; it explains the protocol.
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/core/progress.hpp"
+#include "basalt/core/window_clock.hpp"
 #include "basalt/kernels/cpu/cpu_quota.hpp"
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/cpu/swiglu.hpp"
 
@@ -233,8 +235,9 @@ uint32_t ExpertPool::begin_batch(int n) {
 }
 
 void ExpertPool::stalled() {
-    basalt::core::release_gpu_waits(basalt::log::stream());   // the GPU may be spinning on this layer's flag
-    std::abort();
+    // releases the GPU's wait on this layer's flag, then leaves: a fault report would hold the process and its device
+    // memory while it is written
+    basalt::core::end_engine(basalt::core::kStallExit);
 }
 
 void ExpertPool::wait_parked(const char* what) {
@@ -530,6 +533,13 @@ void ExpertPool::native_gu_range(int e, int r0, int r1) {
                 sb.ff[t][r] = swiglu(glu, gbuf[t][r], ubuf[t][r]);
         return;
     }
+    if (exl3_supported(nfmt_->gu_type)) {
+        float* gp[MAXT];
+        float* up[MAXT];
+        for (int t = 0; t < j.nt; ++t) { gp[t] = sb.ff[t]; up[t] = sb.exl3_u[t]; }
+        exl3_gu_rows_raw(exl3_isa(), *nfmt_, j.blob, (const float* const*) j.nact, j.nt, gp, up, r0, r1);
+        return;
+    }
     float* ff[MAXT];
     for (int t = 0; t < j.nt; ++t) ff[t] = sb.ff[t];
     native_gu_rows(*nfmt_, j.blob, j.nact, j.nt, ff, r0, r1);
@@ -552,6 +562,12 @@ void ExpertPool::native_down_range(int e, int r0, int r1) {
 
 void ExpertPool::native_quantize(int e) {
     SplitBufMulti& sb = split_multi_[(size_t) e];
+    if (exl3_supported(nfmt_->gu_type)) {
+        float* gp[MAXT];
+        float* up[MAXT];
+        for (int t = 0; t < mjobs_[e].nt; ++t) { gp[t] = sb.ff[t]; up[t] = sb.exl3_u[t]; }
+        exl3_gu_finish_swiglu(exl3_isa(), *nfmt_, mjobs_[e].blob, mjobs_[e].nt, gp, up, gp);
+    }
     for (int t = 0; t < mjobs_[e].nt; ++t)
         if (q2_native_kernels(nfmt_->d_type) && nfmt_->n_ff <= kActMaxWidth) act_quant_any(sb.ff[t], (int) nfmt_->n_ff, sb.a2[t]);
         else native_quant_h(*nfmt_, sb.ff[t], sb.hq[t]);
@@ -625,6 +641,10 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
     fused_tail_ = threads;
     fused_gu_parts_ = (std::min)((int) f.n_ff, (std::max)(1, (int) std::lround(tpt * threads * gu_share / nb)));
     fused_d_parts_ = (std::min)((int) f.n_embd, (std::max)(1, (int) std::lround(tpt * threads * (1.0 - gu_share) / nb)));
+    if (exl3_supported(f.gu_type)) {
+        fused_gu_parts_ = (std::min)(fused_gu_parts_, (std::max)(1, (int) f.n_ff / 16));
+        fused_d_parts_ = (std::min)(fused_d_parts_, (std::max)(1, (int) f.n_embd / kExl3Had));
+    }
     for (int e = 0; e < nb; ++e) {
         fused_[(size_t) e].gu_left.store(fused_gu_parts_, std::memory_order_relaxed);
         fused_[(size_t) e].ready.store(0, std::memory_order_relaxed);
@@ -641,6 +661,8 @@ bool ExpertPool::start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jo
     pend_tasks_ = 0;
     batch_held_.store(true, std::memory_order_release);
     if (n > kMaxSplitMulti) {
+        // the whole layer runs here (no start/finish split), so this is where the host drains its share
+        core::window_clock::Timer t(core::window_clock::Part::cpu_offload);
         run_split_multi_native_locked(f, jobs, n);
         batch_held_.store(false, std::memory_order_release);
         batch_gate_.release();
@@ -680,8 +702,10 @@ bool ExpertPool::start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jo
 
 void ExpertPool::finish_split_multi_native() {
     // Only the driver whose start_split_multi_native returned true should call finish: pend_tasks_ is read under that
-    // hold, and batch_held_ guards against a stray unshared finish releasing nothing.
+    // hold, and batch_held_ guards against a stray unshared finish releasing nothing.  The timer sits below that
+    // check: a stray finish holds nothing and must time nothing.
     if (!batch_held_.load(std::memory_order_acquire)) return;
+    core::window_clock::Timer t(core::window_clock::Part::cpu_offload);
     if (pend_tasks_ > 0) {
         drain(-1, pend_epoch_);
         wait_done(pend_tasks_);
@@ -698,6 +722,7 @@ void ExpertPool::finish_split_multi_native() {
 }
 
 void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n) {
+    core::window_clock::Timer t(core::window_clock::Part::cpu_offload);
     batch_gate_.acquire();   // one batch at a time, whoever drives the pool
     run_split_multi_native_locked(f, jobs, n);
     batch_gate_.release();

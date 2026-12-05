@@ -104,13 +104,15 @@ __device__ __forceinline__ uint4 ld_nc16(const void* p) {
     return v;
 }
 
-template <int F, int RS, int NM, int CH, int ST, int NT, int MW>
-__global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads / MW, 1) wgemm_kernel(const Args a) {
+// CS: warps a row tile's columns are split over (each warp NT tiles of the call's CS NT): more warps an item for wide
+// windows, every column's sums still made by one warp in the same order
+template <int F, int RS, int NM, int CH, int ST, int NT, int MW, int CS = 1>
+__global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1) wgemm_kernel(const Args a) {
     using C = Cfg<F, RS, NM, CH, ST>;
     constexpr bool kBf16 = F == (int) Format::Bf16, kQ8 = F == (int) Format::Q8;
     constexpr int KB = CH / 64;                       // 64-value blocks per chunk
     constexpr int kWarpsPerM = RS / (16 * MW);        // warps per matrix
-    constexpr int kThreads = 32 * NM * kWarpsPerM;
+    constexpr int kThreads = 32 * NM * kWarpsPerM * CS;
     extern __shared__ __align__(16) uint8_t smem[];
     __shared__ int last;
     __shared__ float xchg[NM == 2 ? RS * kRows : 1];   // SwiGLU: the up rows for the gate warps
@@ -187,8 +189,9 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads / MW, 1) wgem
     // dependent may read what the kernel before this one wrote before its own wait
     pdl_launch_dependents();
 
-    const int wm = NM == 1 ? 0 : warp / kWarpsPerM;   // this warp's matrix slot in the stage
-    const int rw = warp % kWarpsPerM;
+    const int wl = warp % (NM * kWarpsPerM), ct0 = (warp / (NM * kWarpsPerM)) * NT * 8;   // ct0: the warp's first column
+    const int wm = NM == 1 ? 0 : wl / kWarpsPerM;   // this warp's matrix slot in the stage
+    const int rw = wl % kWarpsPerM;
     int q = 0;   // chunks consumed
     for (int item = blockIdx.x; item < items; item += G) {
         const int grp = item % groups, wi = item / groups;
@@ -198,8 +201,8 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads / MW, 1) wgem
         const uint16_t* xcol[NT];
 #pragma unroll
         for (int t = 0; t < NT; ++t) {
-            live[t] = t * 8 + g < T;
-            xcol[t] = a.act + (int64_t) (c0 + t * 8 + g) * a.K + 16 * c;
+            live[t] = ct0 + t * 8 + g < T;
+            xcol[t] = a.act + (int64_t) (c0 + ct0 + t * 8 + g) * a.K + 16 * c;
         }
         const int64_t row0 = (int64_t) (tile - a.tile0[mi]) * RS;
         const int n = chunks_of(item);
@@ -339,7 +342,7 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads / MW, 1) wgem
                 for (int t = 0; t < NT; ++t)
 #pragma unroll
                     for (int j = 0; j < 4; ++j) {
-                        const int col = t * 8 + 2 * c + (j & 1);
+                        const int col = ct0 + t * 8 + 2 * c + (j & 1);
                         const int64_t r = row0 + (rw * MW + mt) * 16 + g + 8 * (j >> 1);
                         if (col < T && r < rows) part[col * a.part_rows + r] = acc[mt][t][j];
                     }
@@ -367,7 +370,7 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads / MW, 1) wgem
                         for (int t = 0; t < NT; ++t)
 #pragma unroll
                             for (int j = 0; j < 4; ++j) {
-                                const int col = t * 8 + 2 * c + (j & 1);
+                                const int col = ct0 + t * 8 + 2 * c + (j & 1);
                                 const int64_t r = row0 + (rw * MW + mt) * 16 + g + 8 * (j >> 1);
                                 if (col < T && r < rows) acc[mt][t][j] += __ldcg(bk + (int64_t) col * a.part_rows + r);
                             }
@@ -386,7 +389,7 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads / MW, 1) wgem
                     for (int t = 0; t < NT; ++t)
 #pragma unroll
                         for (int j = 0; j < 4; ++j) {
-                            const int col = t * 8 + 2 * c + (j & 1);
+                            const int col = ct0 + t * 8 + 2 * c + (j & 1);
                             const int rl = (rw * MW + mt) * 16 + g + 8 * (j >> 1);
                             if (col < T) xchg[rl * kRows + col] = acc[mt][t][j] * su;
                         }
@@ -398,7 +401,7 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads / MW, 1) wgem
                     for (int t = 0; t < NT; ++t)
 #pragma unroll
                         for (int j = 0; j < 4; ++j) {
-                            const int col = t * 8 + 2 * c + (j & 1);
+                            const int col = ct0 + t * 8 + 2 * c + (j & 1);
                             const int rl = (rw * MW + mt) * 16 + g + 8 * (j >> 1);
                             if (col >= T || row0 + rl >= rows) continue;
                             const float gv = acc[mt][t][j] * sg, uv = xchg[rl * kRows + col];
@@ -418,7 +421,7 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads / MW, 1) wgem
                 for (int t = 0; t < NT; ++t)
 #pragma unroll
                     for (int j = 0; j < 4; ++j) {
-                        const int col = t * 8 + 2 * c + (j & 1);
+                        const int col = ct0 + t * 8 + 2 * c + (j & 1);
                         const int64_t r = row0 + (rw * MW + mt) * 16 + g + 8 * (j >> 1);
                         if (col >= T || r >= rows) continue;
                         const float v = acc[mt][t][j] * sc;

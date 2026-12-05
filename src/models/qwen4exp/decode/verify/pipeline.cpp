@@ -144,6 +144,7 @@ bool Verifier::pl_commit_opt(int n_keep, std::string& err) {
 bool Verifier::run_pair(Verifier& b, int ta, const int32_t* toka, int64_t pa, const std::function<int(int32_t*)>& guess,
                         int32_t* tokb, int& tb, PoolMultiFn pool, void* usera, void* userb, int32_t* outa,
                         std::string& err) {
+    if (!commit_flush(err)) return false;
     Verifier* const a0 = this;
     Verifier* const a1 = next_;
     Verifier* const b0 = &b;

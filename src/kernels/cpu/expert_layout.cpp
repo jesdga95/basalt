@@ -17,6 +17,15 @@ ExpertLayout g_layout;
 
 const ExpertLayout& expert_layout() { return g_layout; }
 
+void expert_layout_none(int64_t n_layers) {
+    ExpertLayout L;
+    L.n_layers = n_layers;
+    L.fmt.resize((size_t) n_layers);
+    L.offset.assign((size_t) n_layers, 0);
+    L.bytes.assign((size_t) n_layers, 0);
+    g_layout = std::move(L);
+}
+
 int cpu_isa_cap() { return 3; }   // no cap
 
 bool cpu_avx512_ok() {
@@ -201,6 +210,11 @@ bool expert_layout_load_text(const std::string& text, int64_t n_layers, int64_t 
         }
         if (L.offset[(size_t) l] != ~0ull) {
             err = "expert layout: duplicate layer " + std::to_string(l);
+            return false;
+        }
+        // a type id past int would wrap onto a real one (160 + 2 K, an EXL3 type) in the narrowing below
+        if (gt != (int) gt || dt != (int) dt || ut != (int) ut) {
+            err = "expert layout: a type id out of range: " + line;
             return false;
         }
         NativeFmt f;

@@ -64,7 +64,7 @@ struct Prefill::Run {
     // the PLE block batched over the chunk: a BF16 or GGUF-native key (else token by token)
     const bool ple_batch = ple_on &&
                            (ss.ple.w.key_bf16 != nullptr || ss.ple.w.key_native_data != nullptr) &&
-                           m.region_bytes / ((uint64_t) (3 * basalt::kernels::NG_HC_DIM + N + 4) * 4 + (uint64_t) N * 2 + 4096) >= 64;
+                           m.region_bytes / ((uint64_t) (3 * basalt::kernels::ple_hc_dim() + N + 4) * 4 + (uint64_t) N * 2 + 4096) >= 64;
     const int32_t prev0[2] = {prev[0], prev[1]};
     std::string ple_next_err;
     std::future<bool> ple_next;             // declared after everything it reads: an early return waits for it
@@ -93,7 +93,11 @@ struct Prefill::Run::Chunk {
     void wait_issued(size_t k) {
         while (a_issued.load(std::memory_order_acquire) <= k) std::this_thread::yield();
     }
-    void give_back(size_t upto) { a_consumed.store(upto, std::memory_order_release); }
+    void give_back(size_t upto) {
+        // flush the compute stream so release events reach the copy engine before the issuer reuses those slots
+        (void) cudaStreamQuery(m.cs);
+        a_consumed.store(upto, std::memory_order_release);
+    }
     Run& run;
     decltype(Run::m)& m = run.m;
     decltype(Run::g)& g = run.g;

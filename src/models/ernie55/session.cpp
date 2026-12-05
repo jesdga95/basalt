@@ -10,10 +10,15 @@
 
 #include "basalt/core/checkpoint_regions.hpp"
 #include "basalt/core/conversation_cache.hpp"
+#include "basalt/core/device.hpp"
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/elastic_array.hpp"
+#include "basalt/core/elastic_kv.hpp"
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/progress.hpp"
+#include "basalt/core/window_sync.hpp"
 #include "basalt/ggml/ggml.h"
 #include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
@@ -58,7 +63,7 @@ namespace {
 
 constexpr int kMaxDecodeWindow = 8;
 constexpr int kAttRows = 128;          ///< attention & dense-layer slice width (bounds attention scratch VRAM)
-constexpr int kMaxPromptChunk = 16384; ///< max prompt MoE chunk width (amortizes 512-expert PCIe streaming)
+constexpr int kMaxPromptChunk = 32768; ///< max prompt MoE chunk width (amortizes 512-expert PCIe streaming)
 constexpr int kHomePromptChunk = 8192; ///< prompt MMQ chunk guaranteed beside permanent VRAM homes (`homes_.main > 0`)
 constexpr int kRingRows = 8192;        ///< a prompt chunk this wide routes to ~all 512 experts, justifying ring preload
 constexpr int kRingMinExperts = 64;    ///< the smallest prompt expert ring worth opening (experts per layer slot)
@@ -70,10 +75,13 @@ constexpr int kLaunchRows = 2048;      ///< max token-expert rows per MMQ launch
 constexpr int kMmqTile = 128;          ///< MMQ tile alignment padding for identity row tables
 constexpr int kCpuShortLimit = 256;    ///< prompts <= this may offload 1..4-row RAM experts to CPU pool
 constexpr int kPeerPrepareRows = 1024; ///< long chunks pre-stage next layer's GPU-1 resident experts during attention
+constexpr int kMinSplitShareTokens = 128;   ///< smallest split-mode prompt worth opening temporary PeerShare staging
+constexpr uint64_t kSplitShareRoom = 280ull << 20;   ///< VRAM headroom lent per card for temporary split PeerShare staging
 constexpr int kCutSliceRows = 128;    ///< rows of a chunk the cut's pinned bounce carries per pass (no peer link)
 constexpr int kCpuMaxRowPerExp = 4;
 constexpr int kCpuMaxRows = 1024;
 constexpr int kHcaWinCap = 256;
+constexpr int64_t kGrowPositions = 4096;   ///< elastic MLA-DSA KV growth/trim granularity (matches hy4flash)
 constexpr int kHcaFp8RowBytes = layout::kHcaFp8RowBytes;
 constexpr int kDsaFp8RowBytes = layout::kDsaFp8RowBytes;
 constexpr int kIdxFp4RowBytes = layout::kIdxFp4RowBytes;
@@ -86,7 +94,7 @@ constexpr int kTypeMXFP4 = 39;
 // A decode layer's host plan for the grouped expert kernel and every routed row's output pointer (the card's own
 // expert rows or the mapped host rows), put into a fixed device buffer with one put_words launch between the two
 // graphs of the layer (their contents change per window, their address never does).
-constexpr int kLookupK = core::ExpertTier::kMaxK;   // a window's distinct experts at most (its rows * k)
+constexpr int kLookupK = core::ExpertTier::kMaxWindow * 16;   // a window's distinct experts at most (its rows * k)
 static_assert(kMaxDecodeWindow <= core::ExpertTier::kMaxWindow,
               "a decode window fits the tier's per-expert row lists");
 
@@ -138,6 +146,8 @@ struct DsaLayerState {
     uint8_t* kv_cache = nullptr;
     uint8_t* idx_k_cache = nullptr;
     size_t kv_bytes = 0, idx_bytes = 0;
+    std::unique_ptr<core::ElasticArray> kv_ea;
+    std::unique_ptr<core::ElasticArray> idx_ea;
 };
 
 struct MmqStage {
@@ -383,6 +393,7 @@ public:
             if (!init_card(c, err)) return false;
         }
         set_card(0);
+        if (!ensure_positions(elastic() ? kv_base() : m_.context(), err)) return false;
         if (split_ && !ck(cudaEventCreateWithFlags(&cut_ev_, cudaEventDisableTiming), "cut event", err)) return false;
         return true;
     }
@@ -441,12 +452,15 @@ public:
                 auto& s = dsa_[(size_t) l];
                 s.kv_bytes = (size_t) ctx * dsa_row;
                 s.idx_bytes = (size_t) ctx * idx_row;
-                if (!ck(cudaMalloc(&s.kv_cache, s.kv_bytes), "dsa kv_cache", err) ||
-                    !ck(cudaMalloc(&s.idx_k_cache, s.idx_bytes), "dsa idx_k_cache", err))
+                s.kv_ea = std::make_unique<core::ElasticArray>();
+                s.idx_ea = std::make_unique<core::ElasticArray>();
+                if (!s.kv_ea->open(s.kv_bytes, err, /*step_granules=*/1) ||
+                    !s.idx_ea->open(s.idx_bytes, err, /*step_granules=*/1)) {
+                    err = "ernie55: elastic dsa cache open failed: " + err;
                     return false;
-                cudaMemsetAsync(s.kv_cache, 0, s.kv_bytes, stream_);
-                cudaMemsetAsync(s.idx_k_cache, 0, s.idx_bytes, stream_);
-                kv_bytes_ += (int64_t) (s.kv_bytes + s.idx_bytes);
+                }
+                s.kv_cache = s.kv_ea->data();
+                s.idx_k_cache = s.idx_ea->data();
             }
         }
 
@@ -508,8 +522,10 @@ public:
         const size_t q8_bytes = std::max(kernels::native_q8_1_bytes(q8_cols_max, kMaxDecodeWindow),
                                          prefill::mmq::q8_bytes(maxT, q8_cols_max));
         if (!ck(cudaMalloc(&d_xq_, q8_bytes), "d_xq", err) ||
-            !ck(cudaMalloc(&d_xq_lat_, kernels::native_q8_1_bytes(g_.n_latent, kMaxDecodeWindow)), "d_xq_lat", err))
+            !ck(cudaMalloc(&d_xq_lat_, kernels::native_q8_1_bytes(g_.n_latent, kMaxDecodeWindow)), "d_xq_lat", err) ||
+            !ck(cudaMalloc(&d_idx_sel_ws_, dsa_indexer_select_workspace_bytes(kMaxDecodeWindow)), "d_idx_sel_ws", err))
             return false;
+        hca_attention_split_prepare(m_.cache_fp8());
 
         // Grouped GPU expert dispatch buffers for Decode (sized for kMaxDecodeWindow * n_used)
         const int dec_entries = kMaxDecodeWindow * g_.n_used;
@@ -626,7 +642,7 @@ public:
         float *d_lat_norm = nullptr, *d_routed_out = nullptr, *d_exp_out = nullptr;
         float *d_attn_part = nullptr, *d_attn_qlat = nullptr;
         uint16_t* d_bf16_x = nullptr;
-        void *d_xq = nullptr, *d_xq_lat = nullptr, *d_exp_scratch = nullptr;
+        void *d_xq = nullptr, *d_xq_lat = nullptr, *d_exp_scratch = nullptr, *d_idx_sel_ws = nullptr;
         // the head card's own (the others' stay null): output head, logits, sampling, history and the drafter's tap
         float *d_logits = nullptr, *d_lp_scratch = nullptr, *d_lp_out = nullptr;
         int32_t *d_picks = nullptr, *d_hist = nullptr;
@@ -637,7 +653,8 @@ public:
     std::array<CardState, 2> cs_;
 
     void set_card(int to) {
-        if (!split_ || to == card_) return;
+        if (!split_) return;
+        if (to == card_) { cudaSetDevice(dev_); return; }
         ring_join();   // no ring thread may read this card's members while they rotate out
         CardState& k = cs_[(size_t) card_];
         CardState& g = cs_[(size_t) to];
@@ -692,7 +709,7 @@ public:
         CARRY(d_ff_g); CARRY(d_ff_u); CARRY(d_ff_h); CARRY(d_rlogits); CARRY(d_exp_w);
         CARRY(d_x_lat); CARRY(d_lat_sum); CARRY(d_lat_norm); CARRY(d_routed_out); CARRY(d_exp_out);
         CARRY(d_attn_part); CARRY(d_attn_qlat); CARRY(d_bf16_x);
-        CARRY(d_xq); CARRY(d_xq_lat); CARRY(d_exp_scratch);
+        CARRY(d_xq); CARRY(d_xq_lat); CARRY(d_exp_scratch); CARRY(d_idx_sel_ws);
         CARRY(d_logits); CARRY(d_lp_scratch); CARRY(d_lp_out); CARRY(d_picks); CARRY(d_hist);
         CARRY(d_bias); CARRY(d_mask); CARRY(d_hist_cap); CARRY(d_feat);
 #undef CARRY
@@ -727,7 +744,7 @@ public:
         // card 0's last layer's host share lands here, on its own card, before its state rotates to the head card:
         // the joiner thread waits on its word, and its read ahead stops at that word too
         if (!join_moe(err)) return false;
-        if (ra_stream_ && cudaStreamSynchronize(ra_stream_) != cudaSuccess) {
+        if (ra_stream_ && core::window_sync::host_sync(ra_stream_) != cudaSuccess) {
             err = "ernie55: the read aheads did not stop";
             return false;
         }
@@ -756,12 +773,12 @@ public:
             const size_t n = std::min(cut_slice_bytes_, bytes - off);
             if (off) {   // the last slice's upload must have read the staging before this slice overwrites it
                 const core::OnDevice there(o.dev);
-                if (!ck(cudaStreamSynchronize(o.stream), "the cut staging's upload", err)) return false;
+                if (!ck(core::window_sync::host_sync(o.stream), "the cut staging's upload", err)) return false;
             }
             if (!ck(cudaMemcpyAsync(cut_host_, (const uint8_t*) from + off, n, cudaMemcpyDeviceToHost, stream_),
                     "the rows' copy to the cut staging", err))
                 return false;
-            if (!ck(cudaStreamSynchronize(stream_), "the cut staging's read", err))   // whole before card 1 reads it
+            if (!ck(core::window_sync::host_sync(stream_), "the cut staging's read", err))   // whole before card 1 reads it
                 return false;
             const core::OnDevice there(o.dev);
             if (!ck(cudaMemcpyAsync((uint8_t*) to + off, cut_host_, n, cudaMemcpyHostToDevice, o.stream),
@@ -775,6 +792,7 @@ public:
     model::Result prepare() override {
         EndCall end_call{*this};
         std::string err;
+        bool opened_tier = false;
         for (int c = 0; c < nc_; ++c) {
             set_card(c);
             auto& st = m_.shared_tier(c);
@@ -810,7 +828,12 @@ public:
             core::LoadPlan local_lp;
             if (!tier->open(res, st.h_rows, lp ? *lp : local_lp, err)) return {model::Status::Error, err};
             st.tier = std::move(tier);
+            opened_tier = true;
         }
+        set_card(0);
+        if (opened_tier && elastic())
+            core::log_elastic_kv_ceiling(kv_ceiling_total(), m_.sessions(), (int64_t) m_.sessions() * m_.context(),
+                                         stride_ > 0 ? (int64_t) (prompt_floor_bytes() / stride_) : 0);
         return {};
     }
 
@@ -822,7 +845,6 @@ public:
     }
     bool copy_drafts() const override { return max_window() > 1; }
     bool draft_pending_ = false;   ///< a drafter draft_begin runs between this session's two calls
-    bool draft_held_ = false;      ///< a draft batch already ran the chain for this session; last_draft_ holds it
 
     int window_limit(int64_t pos) const override {
         if (max_window() <= 1) return 0;
@@ -833,7 +855,6 @@ public:
 
     model::Result draft_begin(int32_t anchor, int64_t pos, int n) override {
         if (!drafter_) return {model::Status::NotImplemented, "ernie55: no dspark drafter loaded"};
-        draft_held_ = false;   // drafts a batch left unread belong to a past round
         EndCall end_call{*this};
         set_card(m_.head_card());   // the drafter runs beside the output head, on its stream and rows
         std::string err;
@@ -855,36 +876,13 @@ public:
     model::Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed& need) override {
         if (!drafter_) return {model::Status::NotImplemented, "ernie55: no dspark drafter loaded"};
         n = 0;
-        if (draft_held_) {   // a draft batch already ran this session's chain (without a need to prune on)
-            draft_held_ = false;
-        } else {
-            if (!draft_pending_) return {};   // draft_begin declined to start one (no room in the window)
-            draft_pending_ = false;
-            std::string err;
-            if (!drafter_->draft_end(last_draft_, need, err)) return {model::Status::Error, err};
-        }
+        if (!draft_pending_) return {};   // draft_begin declined to start one (no room in the window)
+        draft_pending_ = false;
+        std::string err;
+        if (!drafter_->draft_end(last_draft_, need, err)) return {model::Status::Error, err};
         n = std::min(max_n, last_draft_.n);
         std::copy(last_draft_.token, last_draft_.token + n, ids);
         std::copy(last_draft_.conf, last_draft_.conf + n, conf);
-        return {};
-    }
-
-    // The sessions share one drafter, which runs one draft at a time (its markov chain's staging is single-tenant):
-    // each peer's block runs and is read in turn, and its draft_end then takes the drafts held for it. A lone peer
-    // stays pending, so its draft_end can still prune the chain on the need.
-    model::Result draft_batch(ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n,
-                              int count) override {
-        if (count == 1) return peers[0]->draft_begin(anchors[0], pos[0], n[0]);
-        for (int i = 0; i < count; ++i) {
-            ErnieSession* s = dynamic_cast<ErnieSession*>(peers[i]);
-            if (!s) return {model::Status::Error, "ernie55: a draft batch of sessions of another model"};
-            if (model::Result r = s->draft_begin(anchors[i], pos[i], n[i]); !r.ok()) return r;
-            if (!s->draft_pending_) continue;   // this one declined (no room in its window)
-            std::string err;
-            if (!s->drafter_->draft_end(s->last_draft_, {}, err)) return {model::Status::Error, err};
-            s->draft_pending_ = false;
-            s->draft_held_ = true;
-        }
         return {};
     }
 
@@ -897,11 +895,12 @@ public:
         if (r.pos < 0 || r.pos + r.n_tokens > m_.context())
             return {model::Status::Refused, "ernie55: context limit reached"};
         std::string err;
+        if (r.pos + r.n_tokens > backed_ && !ensure_positions(r.pos + r.n_tokens, err))
+            return {grow_failed_ ? model::Status::Refused : model::Status::Error, "ernie55: " + err};
         if (drafter_) {
             if (r.pos == 0) {
                 drafter_->reset(dwin_);   // the window's pending or held drafts go with the context
                 draft_pending_ = false;
-                draft_held_ = false;
                 feat_n_ = 0;
             } else {
                 if (!flush_features(r.pos, err)) return {model::Status::Error, err};
@@ -958,8 +957,8 @@ public:
             ToCard there{*this, c};
             if (auto* tier = m_.shared_tier(c).tier.get(); tier) tier->pump(-1, core::ExpertTier::kAllPieces);
             if (!fwd) {
-                cudaStreamSynchronize(stream_);
-                cudaStreamSynchronize(ra_stream_);
+                core::window_sync::host_sync(stream_);
+                core::window_sync::host_sync(ra_stream_);
             }
         }
         if (!fwd) return {model::Status::Error, err};
@@ -998,7 +997,7 @@ public:
         }
         for (int c = 0; c < nc_; ++c) {   // the window's cards both stand still before the tier's bookkeeping
             ToCard there{*this, c};
-            if (!ck(cudaStreamSynchronize(stream_), "decode sync", err)) return {model::Status::Error, err};
+            if (!ck(core::window_sync::host_sync(stream_), "decode sync", err)) return {model::Status::Error, err};
         }
         if (r.next_token) *r.next_token = picks.back();
         if (r.row_tokens) std::memcpy(r.row_tokens, picks.data(), (size_t) r.n_tokens * sizeof(int32_t));
@@ -1016,11 +1015,32 @@ public:
             if (auto* tier = m_.shared_tier(c).tier.get(); tier) tier->forget_use();
         }
         std::string err;
+        if (prompt_rows_ == 0 && elastic()) {
+            const int64_t need = std::min<int64_t>(m_.context(), r.pos + std::max(r.total_tokens, r.n_tokens));
+            const int64_t keep = need <= kv_base() ? kv_base()
+                : std::min<int64_t>(m_.context(), (need + kGrowPositions - 1) / kGrowPositions * kGrowPositions);
+            if (backed_ > keep) trim_kv(keep);
+            if (need > backed_) {
+                const int64_t ceiling = kv_ceiling();
+                if (ceiling >= 0 && need > ceiling) {
+                    const int64_t floor_slots = stride_ > 0 ? (int64_t) (prompt_floor_bytes() / stride_) : 0;
+                    return {model::Status::Refused,
+                            "ernie55: elastic KV: " + std::to_string(need) +
+                                " positions would take the expert tier below the " + std::to_string(floor_slots) +
+                                " slots a prompt chunk needs (about " + std::to_string(ceiling) +
+                                " fit; --kv fp8 halves a position's bytes)"};
+                }
+                if (!ensure_positions(need, err))
+                    return {grow_failed_ ? model::Status::Refused : model::Status::Error, "ernie55: " + err};
+            }
+        } else if (r.pos + r.n_tokens > backed_) {
+            if (!ensure_positions(r.pos + r.n_tokens, err))
+                return {grow_failed_ ? model::Status::Refused : model::Status::Error, "ernie55: " + err};
+        }
         if (drafter_) {
             if (r.pos == 0) {
                 drafter_->reset(dwin_);   // the window's pending or held drafts go with the context
                 draft_pending_ = false;
-                draft_held_ = false;
                 feat_n_ = 0;
             } else {
                 if (!flush_features(r.pos, err)) return {model::Status::Error, err};
@@ -1244,7 +1264,6 @@ public:
         if (positions == 0) {
             if (drafter_) drafter_->reset(dwin_);
             draft_pending_ = false;
-            draft_held_ = false;
             return {};
         }
         if (kv.size() != (size_t) g_.n_layers)
@@ -1252,6 +1271,8 @@ public:
         EndCall end_call{*this};
         set_card(0);
         std::string err;
+        if (positions > backed_ && !ensure_positions(positions, err))
+            return {grow_failed_ ? model::Status::Refused : model::Status::Error, "ernie55: " + err};
         if (!ck(cudaStreamSynchronize(stream_), "restore_cells sync", err)) return {model::Status::Error, err};
         if (split_) {
             const ToCard there{*this, 1};
@@ -1288,8 +1309,183 @@ public:
         }
         if (drafter_) drafter_->reset(dwin_);
         draft_pending_ = false;
-        draft_held_ = false;
         return {};
+    }
+
+    // ---- elastic MLA-DSA KV (core/elastic_kv.hpp): with context > kv_base_limit(), each session backs its first
+    // kv_base() positions at start (kElasticKvBase solo, kElasticKvBaseBatch batch); more come out of the expert tier
+    // in steps of kGrowPositions (4096) when a prompt or generation needs them (ensure_positions), and trim_kv() gives
+    // them back to the expert tier when a shorter prompt starts or a conversation is parked.
+    int64_t kv_base_limit() const { return m_.sessions() > 1 ? core::kElasticKvBaseBatch : core::kElasticKvBase; }
+    bool elastic() const { return m_.context() > kv_base_limit(); }
+    int64_t kv_base() const { return std::min<int64_t>(m_.context(), kv_base_limit()); }
+    bool kv_above_base() const override { return elastic() && backed_ > kv_base(); }
+
+    static constexpr uint64_t kPromptFloorBuffers = 1ull << 30;
+    uint64_t prompt_floor_bytes() const { return kPromptFloorBuffers; }
+
+    static size_t free_on_device(int device) {
+        int was = 0;
+        cudaGetDevice(&was);
+        cudaSetDevice(device);
+        size_t free_b = 0, total_b = 0;
+        if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) free_b = 0;
+        cudaSetDevice(was);
+        return free_b;
+    }
+
+    double card_dsa_cell_bytes(int c) const {
+        int dsa = 0;
+        for (int l = 0; l < g_.n_layers; ++l)
+            if (g_.is_dsa(l) && m_.card_of(l) == c) ++dsa;
+        return (double) dsa * (double) (dsa_row_bytes() + idx_row_bytes());
+    }
+
+    double card_spare_bytes(int c) const {
+        const core::ExpertTier* tier = m_.shared_tier(c).tier.get();
+        if (!tier) return 0.0;
+        return (double) free_on_device(m_.card_device(c)) - (double) tier->free_floor() +
+               (double) tier->slots() * (double) stride_ - (double) prompt_floor_bytes();
+    }
+
+    int64_t kv_ceiling() override {
+        if (!elastic()) return -1;
+        double spare[2] = {}, cells[2] = {};
+        for (int c = 0; c < nc_; ++c) {
+            if (!m_.shared_tier(c).tier) return -1;
+            spare[(size_t) c] = card_spare_bytes(c);
+            cells[(size_t) c] = card_dsa_cell_bytes(c);
+        }
+        return ctxp::split_ceiling(backed_, m_.context(), nc_, spare, cells);
+    }
+
+    int64_t kv_ceiling_total() const {
+        if (!elastic()) return -1;
+        double spare[2] = {}, cells[2] = {};
+        for (int c = 0; c < nc_; ++c) {
+            if (!m_.shared_tier(c).tier) return -1;
+            spare[(size_t) c] = card_spare_bytes(c);
+            cells[(size_t) c] = card_dsa_cell_bytes(c);
+        }
+        return ctxp::split_ceiling(backed_ * m_.sessions(), (int64_t) m_.sessions() * m_.context(), nc_, spare, cells);
+    }
+
+    uint64_t grow_bytes_card(int c, int64_t target) const {
+        uint64_t total = 0;
+        const size_t dsa_r = dsa_row_bytes(), idx_r = idx_row_bytes();
+        for (int l = 0; l < g_.n_layers; ++l) {
+            if (!g_.is_dsa(l) || m_.card_of(l) != c) continue;
+            const auto& s = dsa_[(size_t) l];
+            if (s.kv_ea) total += s.kv_ea->growth((uint64_t) target * dsa_r);
+            if (s.idx_ea) total += s.idx_ea->growth((uint64_t) target * idx_r);
+        }
+        return total;
+    }
+
+    bool ensure_positions(int64_t positions, std::string& err) {
+        grow_failed_ = false;
+        if (positions <= backed_) return true;
+        const int64_t target = !elastic() ? m_.context()
+            : positions <= kv_base() ? kv_base()
+            : std::min<int64_t>(m_.context(), (positions + kGrowPositions - 1) / kGrowPositions * kGrowPositions);
+        const size_t dsa_r = dsa_row_bytes(), idx_r = idx_row_bytes();
+        bool any_tier = false;
+        for (int c = 0; c < nc_; ++c) any_tier = any_tier || (m_.shared_tier(c).tier != nullptr);
+        bool lent[2] = {false, false};
+        bool lent_all = false;
+        auto reclaim_lent = [&]() {
+            if (prompt_rows_ > 0) return;
+            for (int c = 0; c < nc_; ++c) {
+                if (!lent[(size_t) c]) continue;
+                core::ExpertTier* tier = m_.shared_tier(c).tier.get();
+                if (!tier) continue;
+                ToCard tc{*this, c};
+                std::string r;
+                if (!tier->reclaim(r))
+                    basalt::log::warn("basalt ernie55", "elastic KV grow: card %d tier reclaim: %s", c, r.c_str());
+            }
+        };
+        for (int attempt = 0; attempt < 4; ++attempt) {
+            std::string e;
+            bool ok = true;
+            for (int l = 0; ok && l < g_.n_layers; ++l) {
+                if (!g_.is_dsa(l)) continue;
+                const int c = m_.card_of(l);
+                ToCard lc{*this, c};
+                const core::ExpertTier* tier = m_.shared_tier(c).tier.get();
+                const uint64_t keep = tier ? tier->free_floor() : (256ull << 20);
+                auto& s = dsa_[(size_t) l];
+                ok = s.kv_ea->ensure((uint64_t) target * dsa_r, keep, e) &&
+                     s.idx_ea->ensure((uint64_t) target * idx_r, keep, e);
+            }
+            if (ok) {
+                backed_ = target;
+                reclaim_lent();
+                return true;
+            }
+            if (!any_tier || attempt == 3 || lent_all) {
+                reclaim_lent();
+                err = "elastic KV cannot grow to " + std::to_string(target) + " positions: " + e +
+                      "; a smaller --max-context leaves more for the expert tier";
+                grow_failed_ = true;
+                return false;
+            }
+            for (int c = 0; c < nc_; ++c) {
+                core::ExpertTier* tier = m_.shared_tier(c).tier.get();
+                if (!tier) continue;
+                const uint64_t need_c = grow_bytes_card(c, target);
+                if (need_c == 0) continue;
+                ToCard tc{*this, c};
+                cudaStreamSynchronize(stream_);
+                if (attempt == 0) {
+                    if (ring_) ring_close();
+                    tier->shrink();
+                } else if (attempt == 1 && tier->partial_lend() && tier->lend(need_c)) {
+                    lent[(size_t) c] = true;
+                } else {
+                    tier->lend_all();
+                    lent[(size_t) c] = true;
+                    lent_all = true;
+                }
+            }
+        }
+        return false;
+    }
+
+    int64_t trim_kv(int64_t keep) override {
+        if (!elastic()) return 0;
+        const int64_t target = keep <= kv_base() ? kv_base()
+            : std::min<int64_t>(m_.context(), (keep + kGrowPositions - 1) / kGrowPositions * kGrowPositions);
+        if (backed_ <= target) return 0;
+        EndCall end_call{*this};
+        for (int c = 0; c < nc_; ++c) {
+            ToCard tc{*this, c};
+            cudaStreamSynchronize(stream_);
+        }
+        const size_t dsa_r = dsa_row_bytes(), idx_r = idx_row_bytes();
+        for (int l = 0; l < g_.n_layers; ++l) {
+            if (!g_.is_dsa(l)) continue;
+            ToCard lc{*this, m_.card_of(l)};
+            auto& s = dsa_[(size_t) l];
+            if (s.kv_ea) s.kv_ea->trim((uint64_t) target * dsa_r);
+            if (s.idx_ea) s.idx_ea->trim((uint64_t) target * idx_r);
+        }
+        const int64_t freed = backed_ - target;
+        basalt::log::info("basalt ernie55", "elastic KV: %lld -> %lld positions backed", (long long) backed_,
+                          (long long) target);
+        backed_ = target;
+        if (prompt_rows_ == 0) {
+            for (int c = 0; c < nc_; ++c) {
+                core::ExpertTier* tier = m_.shared_tier(c).tier.get();
+                if (!tier) continue;
+                ToCard tc{*this, c};
+                std::string e;
+                if (!tier->reclaim(e, /*restore_lent=*/true))
+                    basalt::log::warn("basalt ernie55", "elastic KV trim: card %d tier reclaim failed: %s", c, e.c_str());
+                tier->grow();
+            }
+        }
+        return freed;
     }
 
     // Every card of a split keeps its tier's counts of its own part of the layers: the totals answer for the run.
@@ -1316,7 +1512,16 @@ public:
         return out;
     }
 
-    int64_t kv_bytes() const override { return kv_bytes_; }
+    int64_t kv_bytes() const override {
+        int64_t tot = kv_bytes_;
+        for (int l = 0; l < g_.n_layers; ++l) {
+            if (!g_.is_dsa(l)) continue;
+            const auto& s = dsa_[(size_t) l];
+            if (s.kv_ea) tot += (int64_t) s.kv_ea->backed();
+            if (s.idx_ea) tot += (int64_t) s.idx_ea->backed();
+        }
+        return tot;
+    }
 
     // The two cards' tiers cover the MoE layers in one contiguous range each, so their maps join in order.
     bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override {
@@ -1549,10 +1754,76 @@ private:
         return false;
     }
 
+    // Temporary PeerShare helpers borrowing the idle partner card during --gpu-mode split prompts (closed in
+    // release_prompt before tier->reclaim so decode keeps 100% of VRAM).
+    prefill::PeerShare* active_share(int moe_l, core::ExpertTier* tier) const {
+        if (tier)
+            if (prefill::PeerShare* s = tier->share_for(moe_l)) return s;
+        return split_ ? split_share_[(size_t) card_].get() : nullptr;
+    }
+
+    int share_peer_take(int moe_l, core::ExpertTier* tier, const std::vector<int64_t>& ram_rows,
+                        int64_t main_rows, double main_bytes, int64_t peer_rows) const {
+        if (tier && tier->share_for(moe_l))
+            return tier->peer_take(moe_l, ram_rows, main_rows, main_bytes, peer_rows, /*tokens=*/0, 0.0);
+        if (!split_ || !split_share_[(size_t) card_]) return 0;
+        const ExpertLayer& el = m_.pack().experts[(size_t) (moe_l + m_.tier_lo(card_))];
+        const prefill::ShareRates& r = split_share_rates_[(size_t) card_];
+        const double in_row = (double) (prefill::mmq::q8_bytes(2, g_.n_latent) - prefill::mmq::q8_bytes(1, g_.n_latent));
+        const double out_row = 4.0 * (double) g_.n_latent;
+        return prefill::peer_take(r, ram_rows, main_rows, main_bytes, peer_rows, (double) el.blob_bytes, in_row, out_row, 0.0);
+    }
+
+    void open_split_shares(int total) {
+        if (!split_ || same_dev_ || total < kMinSplitShareTokens) return;
+        const double macs = 3.0 * (double) g_.n_latent * (double) g_.n_ff_exp;
+        const core::DeviceRates r[2] = {core::device_rates(m_.card_device(0)), core::device_rates(m_.card_device(1))};
+        for (int c = 0; c < 2; ++c) {
+            const core::DeviceRates &rm = r[c], &rp = r[1 - c];
+            split_share_rates_[c].link0 = rm.link_bytes;
+            split_share_rates_[c].link1 = rp.link_bytes;
+            split_share_rates_[c].rows0 = rm.sm_hz * prefill::kMmqMacsPerSmCycle / macs;
+            split_share_rates_[c].rows1 = rp.sm_hz * prefill::kMmqMacsPerSmCycle / macs;
+            split_share_rates_[c].sm_hz0 = rm.sm_hz;
+        }
+        const int cap_tok = std::min(std::max(total, kMaxDecodeWindow), prompt_rows_ > 0 ? prompt_rows_ : kMaxPromptChunk);
+        const auto try_open = [&](int c, int lrows, int bufs) -> bool {
+            prefill::PeerShare::Dims d;
+            d.n_embd = g_.n_latent;
+            d.n_ff = g_.n_ff_exp;
+            d.launch_experts = 6;
+            d.launch_rows = lrows;
+            d.stage_bufs = bufs;
+            d.bufs = bufs;
+            d.group_bytes = stride_ * (size_t) d.launch_experts;
+            d.act_bytes = prefill::mmq::q8_bytes(cap_tok, g_.n_latent);
+            d.max_tokens = cap_tok;
+            d.max_rows = (int64_t) cap_tok * g_.n_used;
+            d.n_expert = g_.n_expert;
+            auto sh = std::make_unique<prefill::PeerShare>();
+            std::string ignore;
+            if (!sh->open(m_.card_device(c), m_.card_device(1 - c), d, ignore)) return false;
+            split_share_[(size_t) c] = std::move(sh);
+            return true;
+        };
+        for (int c = 0; c < 2; ++c) {
+            if (!try_open(c, 2048, 3)) (void) try_open(c, 1024, 2);
+        }
+        if (split_share_[0] || split_share_[1])
+            basalt::log::info("basalt ernie55", "split prompt PeerShare: card 0->1 %s, card 1->0 %s (up to %d tokens)",
+                              split_share_[0] ? "active" : "off", split_share_[1] ? "active" : "off", cap_tok);
+    }
+
+    void close_split_shares() {
+        split_share_[0].reset();
+        split_share_[1].reset();
+    }
+
     // A prompt chunk every card of the split can run: each opens its own buffers beside its tier, or none runs the
     // MMQ path at all. prompt_rows_ is the width all of them hold (the same doubling plan usually gives them all one).
     bool open_prompt(int total, std::string& err) {
         int rows = 0;
+        bool share_room_ok = split_ && !same_dev_ && total >= kMinSplitShareTokens;
         for (int c = 0; c < nc_; ++c) {
             ToCard there{*this, c};
             if (!big_.ready && !open_prompt_card(total, err)) {
@@ -1560,8 +1831,14 @@ private:
                 return false;
             }
             rows = rows == 0 ? big_.rows : std::min(rows, big_.rows);
+            if (share_room_ok) {
+                size_t free_b = 0, total_b = 0;
+                if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b < kMmqHeadroom + kSplitShareRoom)
+                    share_room_ok = false;
+            }
         }
         prompt_rows_ = rows;
+        if (share_room_ok && !split_share_[0] && !split_share_[1]) open_split_shares(total);
         return true;
     }
 
@@ -1591,6 +1868,27 @@ private:
         } else {
             while (want < total && want < kMaxPromptChunk) want *= 2;
             want = std::min(want, kMaxPromptChunk);
+            // Cap `want` to what fits in free VRAM plus this card's lendable tier slots so a wide prompt on a tight
+            // card stays in partial lend at the largest width that fits instead of falling through to lend_all().
+            // Never halve `want` (e.g. 32K -> 16K) just to fit optional split PeerShare staging: one 32K expert sweep
+            // beats two 16K sweeps with PeerShare.
+            size_t free_b = 0, total_b = 0;
+            if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+                const uint64_t floor_b = tier ? tier->free_floor() : 0;
+                uint64_t room = (uint64_t) free_b > floor_b ? (uint64_t) free_b - floor_b : 0;
+                const int cur_dev = m_.card_device(card_);
+                if (tier)
+                    for (const core::ExpertTier::CardSlots& cs : tier->slots_by_card())
+                        if (cs.device == cur_dev) room += cs.bytes;
+                while (want > kMaxDecodeWindow * 2) {
+                    PromptBufs probe;
+                    uint64_t need = 0;
+                    std::string pe;
+                    make_prompt_bufs(probe, want, pe, &need);
+                    if (need + kMmqHeadroom <= room) break;
+                    want /= 2;
+                }
+            }
         }
 
         t_prompt_moe_ms_ = 0;
@@ -1607,22 +1905,41 @@ private:
         if (tier && tier->partial_lend()) {
             struct Try {
                 int r;
-                uint64_t ring;   ///< ring bytes to leave room for beside the chunk
+                uint64_t ring;    ///< ring bytes to leave room for beside the chunk
+                uint64_t share;   ///< optional split PeerShare headroom beside the chunk
             };
             std::vector<Try> tries;
-            const uint64_t ring_need =
-                (!split_ && total >= kRingRows && want >= kRingRows) ? expert_ring_bytes(ring_target_cap()) : 0;
-            tries.push_back({want, ring_need});
-            if (ring_need > 0) tries.push_back({want, 0});   // the ring is what a long chunk pays for, R is not
-            else
-                for (int R = want / 2; R >= kMaxDecodeWindow * 2; R /= 2) tries.push_back({R, 0});
+            uint64_t want_need = 0;
+            if (!split_ && total >= kRingRows && want >= kRingRows) {
+                PromptBufs probe;
+                std::string pe;
+                make_prompt_bufs(probe, want, pe, &want_need);
+            }
+            const int rcap =
+                (!split_ && total >= kRingRows && want >= kRingRows) ? ring_target_cap(want_need + kMmqHeadroom) : 0;
+            const uint64_t ring_need = rcap > 0 ? expert_ring_bytes(rcap) : 0;
+            const uint64_t share_room = (split_ && !same_dev_ && total >= kMinSplitShareTokens) ? kSplitShareRoom : 0;
+            if (share_room > 0) {
+                // Prefer full `want` with PeerShare, then full `want` without PeerShare before ever halving `want`.
+                tries.push_back({want, 0, share_room});
+                tries.push_back({want, 0, 0});
+                for (int R = want / 2; R >= kMaxDecodeWindow * 2; R /= 2) {
+                    tries.push_back({R, 0, share_room});
+                    tries.push_back({R, 0, 0});
+                }
+            } else {
+                tries.push_back({want, ring_need, 0});
+                if (ring_need > 0) tries.push_back({want, 0, 0});   // the ring is what a long chunk pays for, R is not
+                else
+                    for (int R = want / 2; R >= kMaxDecodeWindow * 2; R /= 2) tries.push_back({R, 0, 0});
+            }
             for (const Try& t : tries) {
                 PromptBufs probe;
                 uint64_t need = 0;
                 std::string pe;
                 make_prompt_bufs(probe, t.r, pe, &need);
-                if (!tier->lend(need + t.ring + kMmqHeadroom)) {
-                    if (m_.flags().diag_rows > 0 && t.ring == 0) break;   // --diag-rows tests exactly the width it asked for
+                if (!tier->lend(need + t.ring + kMmqHeadroom + t.share)) {
+                    if (m_.flags().diag_rows > 0 && t.ring == 0 && t.share == 0) break;   // --diag-rows tests exactly the width it asked for
                     continue;
                 }
                 // From the byte lend() gives up, `lent_` says the tier owns VRAM again: every way out of this function
@@ -1672,12 +1989,19 @@ private:
     // it every layer's experts keep staging through stage_[2] as before.
     void open_prompt_ring(int total, int R) {
         if (split_ || ring_ || total < kRingRows || R < kRingRows || !m_.shared_tier(card_).tier) return;
-        if (!ring_open(ring_target_cap(), /*allow_shrink=*/true)) cudaGetLastError();
+        const int cap = ring_target_cap();
+        if (cap <= 0) return;
+        if (!ring_open(cap, /*allow_shrink=*/true)) cudaGetLastError();
     }
 
     void release_prompt() {
         const int rows = prompt_rows_;
         prompt_rows_ = 0;
+        for (int c = 0; c < nc_; ++c) {
+            ToCard there{*this, c};
+            if (stream_) cudaStreamSynchronize(stream_);
+        }
+        close_split_shares();   // free partner-card PeerShare buffers before tier->reclaim() so decode gets 100% VRAM
         for (int c = 0; c < nc_; ++c) {
             ToCard there{*this, c};
             release_prompt_card();
@@ -1739,11 +2063,29 @@ private:
     }
     size_t expert_ring_bytes(int cap) const { return 2 * (size_t) cap * stride_ + expert_past(); }
 
-    // How many of one layer's experts this card needs: all non-peer experts on a lone card, or at most half of the
-    // non-peer RAM experts when PeerShare splits work across two cards (so this card never starves its peer).
-    int ring_target_cap() const {
+    // How many of one layer's experts this card needs in the prefill ring: on single-GPU, only the RAM-resident experts
+    // (plus slack for slots that `lend_bytes` will evict from VRAM), so high-VRAM cards do not evict warm resident
+    // experts just to hold redundant D2D copies in the ring; on PeerShare, at most half of the non-peer RAM experts
+    // so this card never starves its peer.
+    int ring_target_cap(uint64_t lend_bytes = 0) const {
         core::ExpertTier* tier = m_.shared_tier(card_).tier.get();
-        if (!tier || !tier->share_for(0)) return g_.n_expert;
+        if (!tier) return g_.n_expert;
+        if (!tier->share_for(0)) {
+            int ram_only = 0;
+            for (int e = 0; e < g_.n_expert; ++e) {
+                const core::ExpertTier::Source src = tier->locate(0, e);
+                if (!src.dev && src.pinned) ++ram_only;
+            }
+            const int n_moe = std::max(1, g_.n_layers - g_.n_dense);
+            const int extra =
+                (lend_bytes > 0 && stride_ > 0)
+                    ? (int) ((lend_bytes + (uint64_t) n_moe * stride_ - 1) / ((uint64_t) n_moe * stride_))
+                    : 0;
+            const int want = ram_only + extra;
+            if (want == 0) return 0;
+            const int rounded = ((want + kStageExperts - 1) / kStageExperts + 1) * kStageExperts;
+            return std::clamp(rounded, kRingMinExperts, g_.n_expert);
+        }
         int peer_res = 0;
         for (int e = 0; e < g_.n_expert; ++e)
             if (tier->locate(0, e).peer) ++peer_res;
@@ -2151,7 +2493,7 @@ private:
         // Plan GPU 1 (PeerShare) split: GPU 1 takes its own resident experts + balanced RAM share via peer_take.
         // Interleave heavy and light RAM experts so every prefix [0..k) has the same average row density as the
         // remaining suffix, letting peer_take balance BOTH compute rows and PCIe blob bytes 50/50 across both GPUs.
-        prefill::PeerShare* share = tier->share_for(moe_l);
+        prefill::PeerShare* share = active_share(moe_l, tier);
         const bool had_prepared = (share != nullptr && peer_prepared_ == moe_l);
         peer_prepared_ = -1;
         std::vector<uint8_t> away((size_t) NE, 0);
@@ -2191,7 +2533,7 @@ private:
                     ram_rows.push_back((int64_t) h_cnt_[(size_t) e_lo]);
                 }
             }
-            const int take = tier->peer_take(moe_l, ram_rows, main_rows, main_bytes, peer_rows, /*tokens=*/0, 0.0);
+            const int take = share_peer_take(moe_l, tier, ram_rows, main_rows, main_bytes, peer_rows);
             for (int i = 0; i < take; ++i) away[(size_t) ram[(size_t) i]] = 1;
         }
 
@@ -2476,7 +2818,7 @@ private:
             cudaEventRecord(ring_done_[slot], stream_);   // the slot's ring bytes are read: it may be refilled
         }
 
-        // Flatten GPU-0 experts into slices of <= kLaunchRows so even a single super-hot expert at R=16384 never overruns
+        // Flatten GPU-0 experts into slices of <= kLaunchRows so even a single super-hot expert at wide chunks never overruns
         struct UsedSlice {
             int e;
             int32_t off;
@@ -2711,7 +3053,7 @@ private:
             cudaMemcpyAsync(h_ids_.data(), ids_w, (size_t) entries * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_);
             cudaMemcpyAsync(st.h_x, x_lat_w, (size_t) tw * (size_t) Ldim * sizeof(float), cudaMemcpyDeviceToHost,
                             stream_);
-            if (!ck(cudaStreamSynchronize(stream_), "moe sync", err)) return false;
+            if (!ck(core::window_sync::host_sync(stream_), "moe sync", err)) return false;
 
             tier->begin_token(tw);
             std::vector<int32_t> uniq;
@@ -2868,14 +3210,22 @@ private:
     // writes them.
     bool await_ids(std::string& err) {
         const volatile uint32_t* seq = h_words_;
-        for (int s = 0; s < (1 << 22); ++s) {
-            if (*seq == seq_want_) {
-                std::atomic_thread_fence(std::memory_order_acquire);
-                return true;
-            }
-            platform::cpu_relax();
+        if (*seq == seq_want_) {
+            std::atomic_thread_fence(std::memory_order_acquire);
+            return true;
         }
-        cudaStreamSynchronize(stream_);
+        (void) cudaStreamQuery(stream_);   // flush the driver queue before spinning
+        {   // the spin counts as the window's gpu_wait; the fallback sync below times itself
+            core::window_sync::HostSpin spin;
+            for (int s = 0; s < (1 << 22); ++s) {
+                if (*seq == seq_want_) {
+                    std::atomic_thread_fence(std::memory_order_acquire);
+                    return true;
+                }
+                platform::cpu_relax();
+            }
+        }
+        core::window_sync::host_sync(stream_);
         if (*seq == seq_want_) return true;
         err = "ernie55: the router's ids did not arrive";
         seq_want_ = *seq;
@@ -2959,10 +3309,13 @@ private:
         pend_.stream = stream_;
         core::PeerExperts* peer = tier->peer_for(moe_l);
         if (peer) {
+            if (!peer->prepare_for_copy_pump(err)) return false;
+            tier->pump(moe_l, 2 + T);
             if (!peer->arm(dec_layout_, st.h_x, T, K, core::policy::peer_groups(T), err)) return false;
             pend_.peer = peer;
+        } else {
+            tier->pump(moe_l, 0);   // retire finished promotions before lookup; new copies start behind the layer's sum
         }
-        tier->pump(moe_l, 2 + T);   // what this layer leaves the bus of the promotions queued before it
         if (!await_ids(err)) return false;
         int32_t uniq[kLookupK];
         int uidx[kLookupK];   // a pair's distinct expert, -1 for a pair the routing dropped
@@ -3065,7 +3418,10 @@ private:
         after_join();   // the sum starts plainly: it follows a wait for another thread's writes
         const float* const* rows = (const float* const*) ((uint8_t*) d_ex_plan_ + offsetof(WindowPut, rows));
         rms_norm_q8_ptrs(rows, lat_norm, T, L, g_.rms_eps, nullptr, d_xq_, stream_, d_exp_w_, K);
-        if (pend_.cpu && !pend_.reading) tier->mark_gap(stream_);   // the promotions' copies start behind the sum
+        if (!peer && !pend_.reading) {   // the promotions' copies start behind the sum, overlapping the next layer's attention/head
+            tier->mark_gap(stream_);
+            tier->pump(-1, 2 + T);
+        }
         // the rows land and the word is written on the joiner thread while this one queues the next layer's work; a
         // layer with experts still being read from the file is joined here, once the next layer's graphs are out
         if (use_joiner_ && pend_.word && !pend_.reading) {
@@ -3193,9 +3549,18 @@ private:
             s_ = &s;
             ex_ = ex;
             if (*ex != nullptr) {
-                ok_ = ck(cudaGraphLaunch(*ex, s.stream_), "a decode window graph", err);
+                ok_ = ck(core::window_sync::timed_graph_launch(*ex, s.stream_), "a decode window graph", err);
                 replayed_ = true;
                 return;
+            }
+            // Any pending decode join holds wait_word_mark open on stream_ until h_words_[1] is written:
+            // - if !jdispatched (e.g. file-spilled experts or !use_joiner_), nothing else will write h_words_[1];
+            // - if jdispatched, joiner_ calls cudaSetDevice() before writing h_words_[1], which can deadlock on
+            //   the CUDA driver lock held by cudaGraphInstantiateWithFlags() while the GPU waits in wait_word_mark.
+            // Joining before first-time capture (*ex == nullptr) eliminates both with zero steady-state replay cost.
+            if (s.pend_.on) {
+                ok_ = s.join_moe(err);
+                if (!ok_) return;
             }
             ok_ = ck(cudaStreamBeginCapture(s.stream_, cudaStreamCaptureModeRelaxed), "the graph capture", err);
             if (!ok_) return;
@@ -3227,7 +3592,7 @@ private:
             }
             if (!launch) return ok_;   // abandoned: nothing to keep and nothing to launch
             *ex_ = ne;
-            ok_ = ck(cudaGraphLaunch(ne, s_->stream_), "a decode window graph", err);
+            ok_ = ck(core::window_sync::timed_graph_launch(ne, s_->stream_), "a decode window graph", err);
             return ok_;
         }
         ErnieSession* s_ = nullptr;
@@ -3780,7 +4145,7 @@ private:
                                                    iw_s + (size_t) t0 * g_.idx_heads, ds.idx_k_cache, pos_s + t0, tw,
                                                    g_.idx_heads, g_.idx_dim, g_.idx_top_k, g_.window, fp8,
                                                    d_sel_idx_ + (size_t) t0 * sel_w, stream_, d_idx_scores_,
-                                                   (int) m_.context());
+                                                   (int) m_.context(), d_idx_sel_ws_);
                         }
                     }
 
@@ -4026,6 +4391,7 @@ private:
             jcv_.notify_one();
             joiner_.join();
         }
+        close_split_shares();
         for (int c = 0; c < nc_; ++c) {
             set_card(c);   // the card's state stands in the members, its device is current
             ring_close();  // belt and braces: the ring and its threads die before the streams they use
@@ -4040,7 +4406,7 @@ private:
             dfree(d_mhc_ws_); dfree(d_mhc_coef_); dfree(d_mhc_cnt_); dfree(d_qr_); dfree(d_q_); dfree(d_kv_);
             dfree(d_ckv_); dfree(d_cscore_);
             dfree(d_attn_o_); dfree(d_attn_o2_); dfree(d_gate_); dfree(d_z_); dfree(d_iq_); dfree(d_ik_); dfree(d_iw_);
-            dfree(d_sel_idx_); dfree(d_idx_scores_); dfree(d_ff_g_); dfree(d_ff_u_); dfree(d_ff_h_);
+            dfree(d_sel_idx_); dfree(d_idx_scores_); dfree(d_idx_sel_ws_); dfree(d_ff_g_); dfree(d_ff_u_); dfree(d_ff_h_);
             dfree(d_rlogits_); dfree(d_exp_ids_);
             dfree(d_exp_w_); dfree(d_x_lat_); dfree(d_lat_sum_); dfree(d_lat_norm_); dfree(d_routed_out_);
             dfree(d_exp_out_);
@@ -4083,7 +4449,10 @@ private:
         }
         for (auto& s : dsa_) {
             const core::OnDevice here(m_.card_device(m_.card_of((int) (&s - dsa_.data()))));
-            dfree(s.kv_cache); dfree(s.idx_k_cache);
+            s.kv_ea.reset();
+            s.idx_ea.reset();
+            s.kv_cache = nullptr;
+            s.idx_k_cache = nullptr;
         }
         if (cpu_rows_) { cudaFreeHost(cpu_rows_); cpu_rows_ = nullptr; }
         if (cpu_x_) { cudaFreeHost(cpu_x_); cpu_x_ = nullptr; }
@@ -4204,7 +4573,7 @@ private:
     float *d_lat_norm_ = nullptr, *d_routed_out_ = nullptr, *d_exp_out_ = nullptr;
     float *d_attn_part_ = nullptr, *d_attn_qlat_ = nullptr;
     uint16_t* d_bf16_x_ = nullptr;
-    void *d_xq_ = nullptr, *d_xq_lat_ = nullptr, *d_exp_scratch_ = nullptr;
+    void *d_xq_ = nullptr, *d_xq_lat_ = nullptr, *d_exp_scratch_ = nullptr, *d_idx_sel_ws_ = nullptr;
 
     // the head card's own (null on the others): output head, logits, sampling, history and the drafter's tap
     float *d_logits_ = nullptr, *d_lp_scratch_ = nullptr, *d_lp_out_ = nullptr;
@@ -4231,7 +4600,9 @@ private:
     std::vector<DsaLayerState> dsa_;
     size_t stride_ = 0;
     int win_cap_ = kHcaWinCap;
-    int64_t kv_bytes_ = 0;
+    int64_t kv_bytes_ = 0;   ///< fixed HCA KV + compressor state bytes (DSA elastic bytes added live in kv_bytes())
+    int64_t backed_ = 0;     ///< positions backed in the elastic MLA-DSA caches
+    bool grow_failed_ = false;
     int last_window_n_ = 0;
     bool bias_on_ = false;
     int history_len_ = 0;
@@ -4263,6 +4634,8 @@ private:
     std::vector<int32_t> h_pos_, h_ids_, h_grp_start_, h_ent_dst_, h_ent_tok_;
     std::vector<int32_t> h_cnt_, h_off_, h_cur_, h_pairs_, peer_tok_flat_;
     std::vector<unsigned long long> h_grp_ptr_;
+    std::unique_ptr<prefill::PeerShare> split_share_[2];
+    prefill::ShareRates split_share_rates_[2]{};
 };
 
 }  // namespace
