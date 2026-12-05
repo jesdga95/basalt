@@ -45,12 +45,15 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     float* idx_raw = v_.idx_raw_L_ + (size_t) qi * MT * ID;
     // the per-token GEMVs / norms / RoPEs / copies of this layer as one launch over the window's rows each
     // - row-wise identical arithmetic
-    const bool qb = n > 1 && !st.kv_q4;
     // the K norm + RoPE, the INT8 (or a resident FP16 batch window's) appends, the tail snapshot and the
     // indexer appends of the group's rows in one launch, the same bits
     const bool fp16_batch = v_.batch_rec_ && !st.kv_int8 && !st.kv_k8v5 && st.kv_mode == 0;
     const bool k8v5_batch = v_.batch_rec_ && st.kv_k8v5;
-    const bool fused_pre = (((st.kv_int8 || fp16_batch) && !st.kv_rot && !st.kv_hybrid && !st.kv_q4) || k8v5_batch) &&
+    // a batch window's rows over the rotated 4-bit pools: the same prelude, the rotation of the query, and the
+    // segment attention of the 4-bit modes
+    const bool q4_batch = v_.batch_rec_ && st.kv_q4 && !st.kv_hybrid;
+    const bool qb = n > 1 && (!st.kv_q4 || q4_batch);
+    const bool fused_pre = (((st.kv_int8 || fp16_batch) && !st.kv_rot && !st.kv_hybrid && !st.kv_q4) || k8v5_batch || q4_batch) &&
                            qsa_dec_fused_supported(s);
     // --kv q4_0 in the same prelude: the rotation and the Q4_0 pack live in that launch, so the layer stops paying
     // the per-token norm/rope, two FWHT launches, T appends and T indexer appends. Mode 0 only; a streamed q4_0
@@ -83,7 +86,8 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         qp.q_full = v_.qfull_; qp.qcur = v_.qcur_; qp.pos_q = v_.pos_;
         qp.q_norm = (const float*) wqn->data; qp.q_idx = v_.qidx_; qp.pos_i = pos_i;
         qp.idx_q_norm = (const float*) wiqn->data; qp.eps = EPS;
-        qp.rot = fused_q4 || k8v5_batch;   // q4_0 and k8v5 store rotated keys, so the query rotates with them
+        qp.rot = fused_q4 || k8v5_batch || q4_batch;   // the stored keys are rotated (solo and batched alike), so the
+                                                       // query rotates with them
         return qp;
     };
     // K, V and the indexer key/query each on a branch of their own, beside the query (one row: the
@@ -269,7 +273,9 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         // KV streaming: each streamed slot's selections resident in its own pool (device-side, in the graph)
         if (v_.batch_stream_) kv_stream_resolve_seg(seg_tab, v_.sel_, v_.step_, v_.cap_, s, cs);
         stamp(l, 12);
-        if (st.kv_k8v5) {
+        if (st.kv_q4) {   // the rotated 4-bit pools: the merge cannot gate, the caller rotates the output back
+            qsa_decode_attn_seg_q4(v_.qcur_, seg_tab, st.kv_fp4, v_.sel_, v_.step_, v_.cap_, s, v_.attn_scratch_, v_.attn_, n, cs);
+        } else if (st.kv_k8v5) {
             qsa_decode_attn_seg_k8v5(v_.qcur_, seg_tab, v_.sel_, v_.step_, v_.cap_, s, v_.attn_scratch_, v_.attn_, n, cs);
         } else {
             gated_merge = true;
