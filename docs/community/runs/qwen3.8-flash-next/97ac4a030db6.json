@@ -1,0 +1,42 @@
+{
+  "submitter": "Yomgui1",
+  "date": "2026-12-05",
+  "commit": "fe03cb21aa",
+  "preset": "community-1",
+  "model": "Qwen3.8-Flash-Next",
+  "gpus": [
+    {
+      "name": "RTX 5080",
+      "vram_gib": 16,
+      "power_w": 360,
+      "pcie": "5.0 x8",
+      "h2d_gbps": 28.9
+    },
+    {
+      "name": "RTX 4070 Ti SUPER",
+      "vram_gib": 16,
+      "power_w": 285,
+      "pcie": "4.0 x8",
+      "h2d_gbps": 13.4
+    }
+  ],
+  "ram_gib": 125,
+  "cpu": "AMD Ryzen 9 7950X, 16 cores",
+  "ram_gbps": 66.6,
+  "os": "Linux",
+  "quant": "IQ3_XXS",
+  "kv": "int8",
+  "prefill_16k_tps": 3659.4,
+  "prefill_64k_tps": 4505.1,
+  "decode_tps": 260.3,
+  "decode_conv_tps": 161.4,
+  "decode_struct_tps": 321.1,
+  "decode_prose_tps": 154.8,
+  "accept_conv_pct": 68.7,
+  "accept_struct_pct": 93.6,
+  "accept_prose_pct": 63.7,
+  "draft_len_conv": 2.1,
+  "draft_len_struct": 7.0,
+  "draft_len_prose": 1.8,
+  "engine_args": "--gpu 0,1 --gpu-mode peer --max-context 66661 --kv int8"
+}
