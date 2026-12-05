@@ -388,8 +388,10 @@ bool QfnEngine::read_windows(QfnSession& self, const int64_t* ids, int64_t a, in
         d.pos = q;
         d.next_token = &pick;
         int keep = T;
+        drive.d.prompt = true;   // the pool's tuning counts decode windows only
         basalt::model::Result res = self.decode_window(d);
         if (res.ok()) res = self.decode_kept(&ms, &keep, 1);
+        drive.d.prompt = false;
         if (!res.ok()) { e = res.message; return false; }
         if (!commit_settle(e)) return false;
         if (mtp_on) {
