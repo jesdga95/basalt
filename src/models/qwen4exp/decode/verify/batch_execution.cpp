@@ -108,10 +108,12 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
             last_tokens_[t] = tokens[t];
             last_pos_b_[t] = pos;
         }
+        h_segf_[sg] = h_segb_[r0];   // the segment's first row (n_keep: commit_slots_begin sets it)
         last_seg_slot_[sg] = slots[sg];
         last_seg_len_[sg] = n;
         r0 += n;
     }
+    for (int sg = S; sg < segf_cap_; ++sg) { h_segf_[sg] = SegRow{}; h_segf_[sg].j = 1; }   // no segment: its blocks exit
     if (do_ple && !ss_->ple.table->gather_batch(ple_rows, (size_t) R, h_ple_, err)) return false;
     *(volatile uint32_t*) h_seq_ = 0;
     *(volatile uint32_t*) h_flag_ = 0;
@@ -269,6 +271,7 @@ bool Verifier::commit_slots_begin(const int* n_keep, std::string& err) {
         for (int sg = 0, r0 = 0; sg < last_nseg_; r0 += last_seg_len_[sg], ++sg) {
             const int k = n_keep[sg], n = last_seg_len_[sg];
             for (int j = 0; j < n; ++j) h_segb_[r0 + j].n_keep = k;
+            h_segf_[sg].n_keep = k;
             int32_t* c = h_commitb_ + (size_t) last_seg_slot_[sg] * CB;
             c[0] = k;
             c[1] = k - 1;
