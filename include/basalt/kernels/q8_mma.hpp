@@ -10,11 +10,13 @@
 
 namespace basalt::kernels::q8mma {
 
-/// Which of NInfer's tile tables picks the tiles: its fused q/k/v split, its gate/up SwiGLU, or the projections ahead
-/// of a grouped convolution's add (o, down).
-enum class Table { Split, SwiGLU, Projection };
+/// Which of NInfer's tile tables picks the tiles: its fused q/k/v split, its gate/up SwiGLU, the projections ahead
+/// of a grouped convolution's add (o, down), or the taps' wide fc.
+enum class Table { Split, SwiGLU, Projection, Fc };
 
-/// Whether a call of T tokens takes these kernels (fewer tokens: the window gemm's split-K kernels) and K fits them.
+/// Whether a call of T tokens takes these kernels (a few tokens: ninfer's sliced-K tiles; many: its tensor-core tiles;
+/// between them the window gemm's split-K kernels) and K fits them.  A matrix of rows outside whole 16-row tiles takes the
+/// tensor-core tiles at any T.
 bool takes(Table t, int64_t K, int T);
 
 /// One matrix of a launch: y[t * ld_y + r] = sum_k codes[r][k] * scale[r][k / 32] * x[t][k] for r < rows.

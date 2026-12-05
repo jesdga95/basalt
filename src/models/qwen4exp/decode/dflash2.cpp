@@ -424,7 +424,7 @@ bool Dflash2Drafter::commit(int lane, int sess, int row0, int n, int64_t pos, cu
         const Mat* w[1] = {&fc_};
         const int64_t r[1] = {N};
         float* y[1] = {ln.ctx};
-        gemm(w, r, y, 1, K, ln.act, n, ln.ws, s);
+        gemm(w, r, y, 1, K, ln.act, n, ln.ws, s, kernels::q8mma::Table::Fc);
     }
     wg::norm_pack(ln.ctx, hidden_norm_, c_.eps, N, n, ln.act, nullptr, s);
     kernels::RopeSpec rope;
@@ -473,7 +473,7 @@ bool Dflash2Drafter::commit_window(const int* sess, const int* row0, const int* 
         const Mat* w[1] = {&fc_};
         const int64_t r[1] = {N};
         float* y[1] = {ln.ctx};
-        gemm(w, r, y, 1, K, ln.act, T, ln.ws, s);
+        gemm(w, r, y, 1, K, ln.act, T, ln.ws, s, kernels::q8mma::Table::Fc);
     }
     wg::norm_pack(ln.ctx, hidden_norm_, c_.eps, N, T, ln.act, nullptr, s);
     kernels::RopeSpec rope;
@@ -554,7 +554,7 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
             const Mat* w[1] = {&D.o};
             const int64_t r[1] = {N};
             float* y[1] = {tmp_};
-            gemm(w, r, y, 1, AQ, act_, B, lane_[0].ws, s);
+            gemm(w, r, y, 1, AQ, act_, B, lane_[0].ws, s, kernels::q8mma::Table::Projection);
         }
         kernels::dyn_conv2(tmp_, dyn_ + 2 * groups, 4LL * groups, D.base_a + 2 * N, bh_, B, N, c_.conv_group, s, &segs);
         kernels::add_scaled(x_, bh_, nullptr, (int64_t) B * N, s);
@@ -572,7 +572,7 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
             const Mat* w[2] = {&D.gate, &D.up};
             const int64_t r[2] = {c_.ff, c_.ff};
             float* y[2] = {g_, u_};
-            gemm(w, r, y, 2, N, act_, B, lane_[0].ws, s);
+            gemm(w, r, y, 2, N, act_, B, lane_[0].ws, s, kernels::q8mma::Table::SwiGLU);
         }
         kernels::swiglu_scaled(g_, u_, nullptr, nullptr, h_, B, c_.ff, c_.ff, s);
         wg::pack(h_, c_.ff, c_.ff, B, act_, s);
@@ -580,7 +580,7 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
             const Mat* w[1] = {&D.down};
             const int64_t r[1] = {N};
             float* y[1] = {tmp_};
-            gemm(w, r, y, 1, c_.ff, act_, B, lane_[0].ws, s);
+            gemm(w, r, y, 1, c_.ff, act_, B, lane_[0].ws, s, kernels::q8mma::Table::Projection);
         }
         kernels::dyn_conv2(tmp_, dyn_ + 2 * groups, 4LL * groups, D.base_f + 2 * N, bh_, B, N, c_.conv_group, s, &segs);
         kernels::add_scaled(x_, bh_, nullptr, (int64_t) B * N, s);

@@ -291,6 +291,293 @@ using R128T64 = Schedule<128, 64, 64, 64, 16, 2, 2>;
 using R128T80 = Schedule<128, 80, 64, 64, 16, 2, 2>;
 using R64x32T64K128A1 = Schedule<64, 64, 128, 32, 16, 1, 2>;
 
+
+// ---- a few tokens: ninfer's q8_a16_sliced_k_mma (q8_a16_sliced_k_mma.cuh, single stage, whole weight tiles). A CTA owns
+// 16 rows; its KW warps each take a 64-wide slice of the K group (KW * 64), the codes widen to BF16 in registers, and the
+// CTA sums the warps' FP32 partials once at the end.
+template <int Cap, int KW, int MinBlocks, bool SharedScales>
+struct Sliced {
+    static constexpr int kCap = Cap, kKWarps = KW, kThreads = KW * 32, kWarpK = 64, kBlockK = KW * 64, kRows = 16;
+    static constexpr int kRowsPerLoaderWarp = KW > kRows ? 1 : kRows / KW;
+    static constexpr int kScaleBytesPerRow = kBlockK / 16;
+};
+
+template <class S>
+struct SlicedStorage {
+    union alignas(16) {
+        struct {
+            uint8_t codes[S::kRows][S::kBlockK];
+            __nv_bfloat16 activations[S::kKWarps][S::kCap * S::kWarpK];
+            uint8_t scales[S::kRows][S::kScaleBytesPerRow];
+        } staging;
+        float partial[S::kKWarps * (S::kCap / 8) * 32 * 4];
+    };
+};
+
+__device__ __forceinline__ void cp_async_ca16(void* dst, const void* src, int bytes) {
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;\n" ::"r"(smem_addr(dst)), "l"(src), "r"(bytes));
+}
+__device__ __forceinline__ unsigned i8x2_bf16x2(unsigned w) {
+    const __nv_bfloat162 p = __floats2bfloat162_rn((float) (int8_t) (w & 0xffu), (float) (int8_t) ((w >> 8) & 0xffu));
+    return *reinterpret_cast<const unsigned*>(&p);
+}
+
+template <class S, bool SharedScales>
+__global__ __launch_bounds__(S::kThreads) void q8_sliced_kernel(const __nv_bfloat16* __restrict__ x, const Segs segs, int k,
+                                                                int n) {
+    constexpr int kTileK = S::kWarpK, kWarps = S::kKWarps, kRowsPerCta = S::kRows, kGroupK = S::kBlockK, kTileCols = S::kCap;
+    constexpr int kNt = kTileCols / 8;
+    int seg = 0;
+    while (seg + 1 < segs.n && (int) blockIdx.x >= segs.tile0[seg + 1]) ++seg;
+    const uint8_t* __restrict__ codes = segs.s[seg].codes;
+    const uint8_t* __restrict__ scales = segs.s[seg].scales;
+    float* __restrict__ y = segs.s[seg].y;
+    const int64_t ld_y = segs.s[seg].ld_y;
+    const int cta_row0 = ((int) blockIdx.x - segs.tile0[seg]) * kRowsPerCta;
+    const int column_offset = (int) blockIdx.y * kTileCols;
+    const int live_columns = min(kTileCols, n - column_offset);
+    const int kGroups = k / kGroupK;
+
+    extern __shared__ __align__(16) unsigned char sliced_smem[];
+    auto& shared = *reinterpret_cast<SlicedStorage<S>*>(sliced_smem);
+    const int tid = (int) threadIdx.x, warp = tid >> 5, lane = tid & 31, gid = lane >> 2, lid = lane & 3;
+
+    const auto stage_x = [&](int group_k0) {
+        auto& b_shared = shared.staging.activations;
+        const int items = kTileCols * (kTileK / 8);
+        for (int item = lane; item < items; item += 32) {
+            const int col = item / (kTileK / 8);
+            const int k8 = item - col * (kTileK / 8);
+            const int kk = group_k0 + warp * kTileK + k8 * 8;
+            const int src_col = col < live_columns ? col : 0;
+            cp_async_ca16(&b_shared[warp][col * kTileK + swizzle_xor_64(col, k8 * 8)],
+                          &x[(int64_t) (column_offset + src_col) * k + kk], col < live_columns ? 16 : 0);
+        }
+    };
+    const auto stage_codes = [&](int group_k0) {
+        constexpr int loader_warps = kWarps > kRowsPerCta ? kWarps / kRowsPerCta : 1;
+#pragma unroll
+        for (int row_item = 0; row_item < S::kRowsPerLoaderWarp; ++row_item) {
+            const int row = (warp / loader_warps) * S::kRowsPerLoaderWarp + row_item;
+            for (int chunk = lane + (warp % loader_warps) * 32; chunk < kGroupK / 16; chunk += loader_warps * 32)
+                cp_async_cg(&shared.staging.codes[row][(chunk ^ (row & 7)) * 16],
+                            codes + (int64_t) (cta_row0 + row) * k + group_k0 + chunk * 16, 16);
+        }
+        if constexpr (SharedScales) {
+            constexpr int chunk_bytes = S::kScaleBytesPerRow >= 16 ? 16 : 8;
+            constexpr int chunks = S::kScaleBytesPerRow / chunk_bytes;
+            for (int item = tid; item < kRowsPerCta * chunks; item += kWarps * 32) {
+                const int row = item / chunks, chunk = item % chunks;
+                const int group = group_k0 / 32 + chunk * (chunk_bytes / 2);
+                const uint8_t* src = scales + (int64_t) (cta_row0 + row) * (k / 16) + group * 2;
+                uint8_t* dst = &shared.staging.scales[row][chunk * chunk_bytes];
+                if constexpr (chunk_bytes == 16)
+                    cp_async_cg(dst, src, 16);
+                else
+                    asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" ::"r"(smem_addr(dst)), "l"(src));
+            }
+        }
+    };
+
+    const int b_rin = lane & 7, b_koff = ((lane >> 3) & 1) << 3, warp_koff = warp * kTileK;
+    float acc[kNt][4];
+#pragma unroll
+    for (int ni = 0; ni < kNt; ++ni) acc[ni][0] = acc[ni][1] = acc[ni][2] = acc[ni][3] = 0.0f;
+    stage_codes(0);
+    stage_x(0);
+    cp_commit();
+    cp_wait_all();
+    __syncthreads();
+#pragma unroll 1
+    for (int group_index = 0; group_index < kGroups; ++group_index) {
+        const int group_k0 = group_index * kGroupK;
+        unsigned lane_scale_pair = 0;
+        if (lid < 2) {
+            if constexpr (SharedScales)
+                lane_scale_pair = *reinterpret_cast<const unsigned*>(&shared.staging.scales[gid + lid * 8][warp_koff / 16]);
+            else
+                lane_scale_pair = __ldg(reinterpret_cast<const unsigned*>(scales + (int64_t) (cta_row0 + gid + lid * 8) * (k / 16) +
+                                                                         (group_k0 + warp_koff) / 16));
+        }
+        const unsigned top_scale_pair = __shfl_sync(0xffffffffu, lane_scale_pair, lane & ~3);
+        const unsigned bot_scale_pair = __shfl_sync(0xffffffffu, lane_scale_pair, (lane & ~3) + 1);
+#pragma unroll
+        for (int group = 0; group < 2; ++group) {
+            float group_acc[kNt][4];
+#pragma unroll
+            for (int ni = 0; ni < kNt; ++ni) group_acc[ni][0] = group_acc[ni][1] = group_acc[ni][2] = group_acc[ni][3] = 0.0f;
+#pragma unroll
+            for (int ki = 0; ki < 2; ++ki) {
+                const int ks = group * 2 + ki;
+                const int code_col = ks * 16 + lid * 2;
+                const auto load_code_pair = [&](int code_row, int col) {
+                    const int chunk = (warp_koff + col) >> 4;
+                    const int offset = (chunk ^ (code_row & 7)) * 16 + (col & 15);
+                    return (unsigned) *reinterpret_cast<const unsigned short*>(&shared.staging.codes[code_row][offset]);
+                };
+                const unsigned af[4] = {i8x2_bf16x2(load_code_pair(gid, code_col)), i8x2_bf16x2(load_code_pair(gid + 8, code_col)),
+                                        i8x2_bf16x2(load_code_pair(gid, code_col + 8)),
+                                        i8x2_bf16x2(load_code_pair(gid + 8, code_col + 8))};
+#pragma unroll
+                for (int ni = 0; ni < kNt; ++ni) {
+                    unsigned bf0, bf1;
+                    const int br = ni * 8 + b_rin;
+                    ldmatrix_x2(bf0, bf1, smem_addr(&shared.staging.activations[warp][br * kTileK + swizzle_xor_64(br, ks * 16 + b_koff)]));
+                    mma_bf16(group_acc[ni], af, bf0, bf1);
+                }
+            }
+            const float top_scale = __half2float(__ushort_as_half((unsigned short) (group == 0 ? top_scale_pair & 0xffffu : top_scale_pair >> 16)));
+            const float bot_scale = __half2float(__ushort_as_half((unsigned short) (group == 0 ? bot_scale_pair & 0xffffu : bot_scale_pair >> 16)));
+#pragma unroll
+            for (int ni = 0; ni < kNt; ++ni) {
+                acc[ni][0] = fmaf(group_acc[ni][0], top_scale, acc[ni][0]);
+                acc[ni][1] = fmaf(group_acc[ni][1], top_scale, acc[ni][1]);
+                acc[ni][2] = fmaf(group_acc[ni][2], bot_scale, acc[ni][2]);
+                acc[ni][3] = fmaf(group_acc[ni][3], bot_scale, acc[ni][3]);
+            }
+        }
+        if (group_index + 1 < kGroups) {
+            __syncthreads();
+            stage_codes(group_k0 + kGroupK);
+            stage_x(group_k0 + kGroupK);
+            cp_commit();
+            cp_wait_all();
+            __syncthreads();
+        }
+    }
+    __syncthreads();
+    float* partial = shared.partial;
+    if ((warp & 1) != 0) {
+#pragma unroll
+        for (int ni = 0; ni < kNt; ++ni)
+            *reinterpret_cast<float4*>(partial + ((warp * kNt + ni) * 32 + lane) * 4) = make_float4(acc[ni][0], acc[ni][1], acc[ni][2], acc[ni][3]);
+    }
+    __syncthreads();
+    if ((warp & 1) == 0) {
+#pragma unroll
+        for (int ni = 0; ni < kNt; ++ni) {
+            const float4 partner = *reinterpret_cast<const float4*>(partial + (((warp + 1) * kNt + ni) * 32 + lane) * 4);
+            acc[ni][0] += partner.x;
+            acc[ni][1] += partner.y;
+            acc[ni][2] += partner.z;
+            acc[ni][3] += partner.w;
+            if (warp != 0)
+                *reinterpret_cast<float4*>(partial + ((warp * kNt + ni) * 32 + lane) * 4) = make_float4(acc[ni][0], acc[ni][1], acc[ni][2], acc[ni][3]);
+        }
+    }
+    __syncthreads();
+    if (warp == 0) {
+#pragma unroll
+        for (int ni = 0; ni < kNt; ++ni) {
+            float4 sum = make_float4(acc[ni][0], acc[ni][1], acc[ni][2], acc[ni][3]);
+#pragma unroll
+            for (int split = 2; split < kWarps; split += 2) {
+                const float4 v = *reinterpret_cast<const float4*>(partial + ((split * kNt + ni) * 32 + lane) * 4);
+                sum.x += v.x;
+                sum.y += v.y;
+                sum.z += v.z;
+                sum.w += v.w;
+            }
+            const int col0 = ni * 8 + 2 * lid;
+            const int r0 = cta_row0 + gid;
+            if (col0 < live_columns) {
+                y[(int64_t) (column_offset + col0) * ld_y + r0] = sum.x;
+                y[(int64_t) (column_offset + col0) * ld_y + r0 + 8] = sum.z;
+            }
+            if (col0 + 1 < live_columns) {
+                y[(int64_t) (column_offset + col0 + 1) * ld_y + r0] = sum.y;
+                y[(int64_t) (column_offset + col0 + 1) * ld_y + r0 + 8] = sum.w;
+            }
+        }
+    }
+}
+
+template <int Cap, int KW, int MinBlocks, bool SharedScales>
+void launch_sliced(const Args& a) {
+    using S = Sliced<Cap, KW, MinBlocks, SharedScales>;
+    Segs sg{};
+    int tiles = 0;
+    for (int i = 0; i < a.nseg; ++i) {
+        sg.s[i] = a.segs[i];
+        sg.tile0[i] = tiles;
+        tiles += a.segs[i].rows / S::kRows;
+    }
+    sg.n = a.nseg;
+    constexpr int smem = (int) sizeof(SlicedStorage<S>);
+    static bool attr = false;
+    if (!attr) {
+        cudaFuncSetAttribute(q8_sliced_kernel<S, SharedScales>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+        attr = true;
+    }
+    const dim3 grid((unsigned) tiles, (unsigned) ((a.n + Cap - 1) / Cap));
+    q8_sliced_kernel<S, SharedScales><<<grid, S::kThreads, smem, a.s>>>(reinterpret_cast<const __nv_bfloat16*>(a.x), sg, a.k, a.n);
+}
+
+// ninfer's tables for few tokens (Sliced<capacity, k warps, min blocks, staged scales>)
+bool whole_tiles(const Args& a) {
+    for (int i = 0; i < a.nseg; ++i)
+        if (a.segs[i].rows % 16 != 0) return false;
+    return true;
+}
+// linear_split/q8/shapes/n2560_k2048.cu
+bool split_small(const Args& a) {
+    if (!whole_tiles(a)) return false;
+    const int t = a.n;
+    if (t <= 4) return launch_sliced<8, 8, 5, false>(a), true;
+    if (t <= 8) return launch_sliced<8, 8, 5, true>(a), true;
+    if (t <= 16) return launch_sliced<16, 8, 4, true>(a), true;
+    if (t <= 32) return launch_sliced<32, 8, 2, true>(a), true;
+    return false;
+}
+// linear_split/q8/shapes/n12288_k2048.cu (gate and up)
+bool swiglu_small(const Args& a) {
+    if (!whole_tiles(a)) return false;
+    const int t = a.n;
+    if (t <= 4) return launch_sliced<8, 8, 5, false>(a), true;
+    if (t <= 8) return launch_sliced<8, 8, 5, true>(a), true;
+    if (t <= 16) return launch_sliced<16, 8, 4, true>(a), true;
+    if (t <= 24) return launch_sliced<24, 8, 3, true>(a), true;
+    if (t <= 32) return launch_sliced<32, 8, 2, true>(a), true;
+    return false;
+}
+// linear_add/q8/shapes/n2048_k4096.cu (o) and n2048_k6144.cu (down)
+bool add_small(const Args& a) {
+    if (!whole_tiles(a)) return false;
+    const int t = a.n;
+    if (a.k == 6144) {
+        if (t <= 4) return launch_sliced<8, 8, 2, false>(a), true;
+        if (t <= 8) return launch_sliced<8, 8, 2, true>(a), true;
+        if (t <= 16) return launch_sliced<16, 8, 2, true>(a), true;
+        if (t <= 24) return launch_sliced<24, 8, 2, true>(a), true;
+        if (t <= 32) return launch_sliced<32, 8, 2, true>(a), true;
+        if (t <= 40) return launch_sliced<40, 4, 3, true>(a), true;
+        if (t <= 48) return launch_sliced<48, 4, 3, true>(a), true;
+        return false;
+    }
+    if (t <= 4) return launch_sliced<8, 16, 1, false>(a), true;
+    if (t <= 8) return launch_sliced<8, 16, 1, true>(a), true;
+    if (t <= 12) return launch_sliced<16, 16, 1, true>(a), true;
+    if (t <= 16) return launch_sliced<16, 8, 2, true>(a), true;
+    if (t <= 24) return launch_sliced<24, 8, 2, true>(a), true;
+    if (t <= 32) return launch_sliced<32, 8, 2, true>(a), true;
+    if (t <= 40) return launch_sliced<40, 8, 2, true>(a), true;
+    if (t <= 48) return launch_sliced<48, 8, 2, true>(a), true;
+    return false;
+}
+// linear_projection/q8/shapes/n2048_k10240.cu (the taps' fc)
+bool fc_small(const Args& a) {
+    if (!whole_tiles(a)) return false;
+    const int t = a.n;
+    if (t <= 4) return launch_sliced<8, 8, 2, false>(a), true;
+    if (t <= 8) return launch_sliced<8, 8, 2, true>(a), true;
+    if (t <= 16) return launch_sliced<16, 8, 2, true>(a), true;
+    if (t <= 24) return launch_sliced<24, 8, 2, true>(a), true;
+    if (t <= 32) return launch_sliced<32, 4, 2, true>(a), true;
+    if (t <= 40) return launch_sliced<40, 4, 2, true>(a), true;
+    if (t <= 48) return launch_sliced<48, 4, 2, true>(a), true;
+    return false;
+}
+
 // linear_split/q8/shapes/n6144_k2048.cu above 96 tokens
 void split(const Args& a) {
     const int t = a.n;
@@ -327,22 +614,35 @@ void swiglu(const Args& a) {
 }  // namespace
 
 bool takes(Table t, int64_t K, int T) {
-    if (K % 256 != 0 || K > (1 << 20)) return false;
+    if (K % 256 != 0 || K > (1 << 20) || T < 1) return false;
+    const bool sliced = K % 1024 == 0;   // whole K groups of the widest sliced tile
     switch (t) {
-    case Table::Split: return T > 96;
-    case Table::SwiGLU: return T > 48;
-    case Table::Projection: return T > 88;
+    case Table::Split: return (sliced && T <= 32) || T > 96;
+    case Table::SwiGLU: return (sliced && T <= 32) || T > 48;
+    case Table::Projection: return (sliced && T <= 48) || T > 88;
+    case Table::Fc: return sliced || T > 48;
     }
     return false;
 }
 
-void run(Table t, const Seg* segs, int n, int64_t K, const uint16_t* x, int T, void* stream) {
-    const Args a{segs, n, (int) K, T, x, (cudaStream_t) stream};
+namespace {
+void dispatch(Table t, const Args& a) {
     switch (t) {
-    case Table::Split: split(a); break;
-    case Table::SwiGLU: swiglu(a); break;
-    case Table::Projection: launch<R64x32T64K128A1>(a); break;
+    case Table::Split: if (!split_small(a)) split(a); break;
+    case Table::SwiGLU: if (!swiglu_small(a)) swiglu(a); break;
+    case Table::Projection: if (!add_small(a)) launch<R64x32T64K128A1>(a); break;
+    case Table::Fc:
+        if (!fc_small(a)) {
+            if (a.n <= 256) launch<R32T64>(a);
+            else launch<R64T128>(a);
+        }
+        break;
     }
+}
+}  // namespace
+
+void run(Table t, const Seg* segs, int n, int64_t K, const uint16_t* x, int T, void* stream) {
+    dispatch(t, Args{segs, n, (int) K, T, x, (cudaStream_t) stream});
 }
 
 }  // namespace basalt::kernels::q8mma
