@@ -414,40 +414,6 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
             gu_rows_kq(f, blob, act, nt, ff, r0, r1);
             return;
         }
-<<<<<<< HEAD
-        auto exact512_ok = [](int t) { return t == GGML_TYPE_IQ1_S || iq_exact_512_supported(t); };
-        if (avx512 && f.tail == 0 && !soft && !f.gelu && exact512_ok(f.gu_type) && exact512_ok(f.up_type) &&
-            iq1s_512_fits((int) f.n_embd)) {
-            const SwiGlu glu = glu_of(f);
-            constexpr int kTile = 64, kTok = 8;
-            float ub[kTok][kTile];
-            auto run_rows = [](int ty, const uint8_t* w, size_t rb, int n, const void* const* a, int m, float* const* o,
-                               int a0, int b0) {
-                if (ty == GGML_TYPE_IQ1_S) iq1s_512_rows(w, rb, n, a, m, o, a0, b0);
-                else iq_exact_512_rows(ty, w, rb, n, a, m, o, a0, b0);
-            };
-            for (int t0 = 0; t0 < nt; t0 += kTok) {
-                const int m = nt - t0 < kTok ? nt - t0 : kTok;
-                for (int a = r0; a < r1; a += kTile) {
-                    const int b = a + kTile < r1 ? a + kTile : r1;
-                    float* up[kTok];
-                    for (int t = 0; t < m; ++t) up[t] = ub[t];
-                    run_rows(f.gu_type, blob, f.gu_row, (int) f.n_embd, act + t0, m, ff + t0, a, b);
-                    run_rows(f.up_type, blob + f.up_off + (size_t) a * f.up_row, f.up_row, (int) f.n_embd, act + t0, m, up,
-                             0, b - a);
-                    for (int t = 0; t < m; ++t)
-                        for (int r = a; r < b; ++r) ff[t0 + t][r] = swiglu(glu, ff[t0 + t][r], ub[t][r - a]);
-                }
-            }
-            return;
-        }
-        if (!avx512 && avx2 && f.tail == 0 && nt >= 2 && iq1_256_supported(f.gu_type) &&
-            iq1_256_supported(f.up_type) && iq1_256_fits((int) f.n_embd)) {
-            gu_rows_iq1_256(f, blob, act, nt, ff, r0, r1);
-            return;
-        }
-=======
->>>>>>> origin/main
         gu_rows_ggml(f, blob, act, nt, ff, r0, r1, 1.f, 1.f);
         return;
     }
@@ -562,10 +528,9 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
         iq1s_512_rows(blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
         return;
     }
-    // IQ1_M and IQ2_XXS win at nt == 1 (IQ1_S already took iq1s_512_rows above); the remaining IQ2/IQ3
-    // multi-token kernels pay off once weight decode is amortized across two or more tokens.
-    if (avx512 && !f.tail && iq_exact_512_supported(f.d_type) &&
-        (f.d_type == GGML_TYPE_IQ1_M || f.d_type == GGML_TYPE_IQ2_XXS || nt >= 2) &&
+    // IQ1_M wins at nt == 1 (IQ1_S already took iq1s_512_rows above); the IQ2/IQ3 multi-token kernels only pay off
+    // once weight decode is amortized across two or more tokens.
+    if (avx512 && !f.tail && iq_exact_512_supported(f.d_type) && (f.d_type == GGML_TYPE_IQ1_M || nt >= 2) &&
         iq1s_512_fits(n)) {
         iq_exact_512_rows(f.d_type, blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
         return;
