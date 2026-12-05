@@ -1244,7 +1244,7 @@ class ProcessEngine:
                     return None
                 if fields is not None:
                     self._note_bdone(slot, fields)
-                cancelled = (fields is not None and fields[3:4] == ["cancel"]) or (cancel is not None and cancel.is_set())
+                cancelled = bool(cancel is not None and cancel.is_set())
                 self._hold(slot, tail[0] - 1 if stream and tail[0] else 0, cancelled=cancelled)
                 self.slot_busy[slot] = False
                 self.slot_cv.notify_all()
@@ -1563,9 +1563,7 @@ class ProcessEngine:
                         slot, slot_gen, reserved, reserved_gen = reserved, reserved_gen, None, None
                     elif reserved is not None:              # did not give way: release the slot
                         if self.gen == reserved_gen:
-                            solo_fin = (self.last or {}).get("finish") if isinstance(self.last, dict) else None
-                            self._solo_kept(solo_slot, run_size, out[run0:],
-                                            cancelled=solo_fin == "cancel" or cancel.is_set())
+                            self._solo_kept(solo_slot, run_size, out[run0:], cancelled=cancel.is_set())
                             if solo_slot is not None:
                                 note(solo_slot)
                             with self.slot_cv:
@@ -1799,7 +1797,7 @@ class ProcessEngine:
                         self._bdone_last(f)
                         # the slot holds the prompt and every token fed (all but the last)
                         self._hold(slot, size() + len(out) - gen0 - 1 if len(out) > gen0 else 0,
-                                   cancelled=(f[3:4] == ["cancel"] and not going_solo) or cancel.is_set())
+                                   cancelled=cancel.is_set())
                         note(slot)
                         again = (going_solo and f[3:4] == ["cancel"] and not cancel.is_set() and len(out) < int(max_new)
                                  and not (out and out[-1] in self.eos_ids())
@@ -1841,9 +1839,7 @@ class ProcessEngine:
                 self._release_control()
             if reserved is not None and self.gen == reserved_gen:
                 if reserved == solo_slot:
-                    solo_fin = (self.last or {}).get("finish") if isinstance(self.last, dict) else None
-                    self._solo_kept(solo_slot, run_size, out[run0:],
-                                    cancelled=solo_fin == "cancel" or cancel.is_set())
+                    self._solo_kept(solo_slot, run_size, out[run0:], cancelled=cancel.is_set())
                 with self.slot_cv:
                     self.slot_busy[reserved] = False
                     self.slot_cv.notify_all()
@@ -1873,7 +1869,7 @@ class ProcessEngine:
         self.slot_epoch[slot] += 1
         sc = getattr(self, "slot_cancelled", None)
         if sc is not None and slot < len(sc):
-            sc[slot] = bool(cancelled and self.slot_held[slot] > 0)
+            sc[slot] = bool(cancelled)
 
     def _solo_kept(self, slot, run_size: int, gen: list[int], *, cancelled: bool = False) -> None:
         """A solo run in `slot` ended: the engine keeps its prompt (`run_size` tokens) and every token it fed (all but
@@ -1995,7 +1991,7 @@ class ProcessEngine:
         mine = [b for b in free if session is not None and self.slot_owner.get(b) == session]
         if mine:
             top = best(mine)
-            if pin_session or held_prefix(top) > 0 or shared_head(top) > 0 or self.slot_held[top] == 0:
+            if pin_session or held_prefix(top) > 0 or (is_cancelled(top) and shared_head(top) > 0) or self.slot_held[top] == 0:
                 return top
         unowned = [b for b in free if b not in self.slot_owner]   # slot_owner is keyed by slot
         if unowned:
