@@ -48,7 +48,7 @@ cublasHandle_t g_prepared[16] = {};
 
 // A token's output must not depend on how many rows share its launch (#132).  cuBLAS picks the kernel, its tiles and
 // its K split from the whole problem shape, T included, so the same token row got different bits from a 37-row chunk
-// than from a 512-row one.  One algorithm is therefore chosen per weight shape (types, N, K, ldy) at the width a full
+// than from a 512-row one.  One algorithm is therefore chosen per weight shape (type, N, K, strides) at the width a full
 // window is read with, and every width of that shape runs it through cublasLt.  The algorithm is the heuristic's best
 // at that width with split-K 1, so the K reduction stays one pass, when that one is valid at every probed width.
 // Otherwise it is the first, in the heuristic's order at the pin width and then at the other probed widths, that is
@@ -76,12 +76,12 @@ struct Pinned {
 };
 
 std::mutex g_pin_mu;
-std::map<std::tuple<int, int64_t, int64_t, int64_t>, Pinned> g_pinned;
+std::map<std::tuple<int, int64_t, int64_t, int64_t, int64_t, int64_t>, Pinned> g_pinned;   // type, N, K, ldw, ldx, ldy
 cublasLtHandle_t g_pin_lt = nullptr;   // made on the main card (CUDA 0): the heuristic runs there
 
-Pinned& pinned(int type, int64_t N, int64_t K, int64_t ldy, size_t ws) {
+Pinned& pinned(int type, int64_t N, int64_t K, int64_t ldw, int64_t ldx, int64_t ldy, size_t ws) {
     std::lock_guard<std::mutex> lk(g_pin_mu);
-    Pinned& p = g_pinned[std::make_tuple(type, N, K, ldy)];
+    Pinned& p = g_pinned[std::make_tuple(type, N, K, ldw, ldx, ldy)];
     if (p.tried) return p;
     p.tried = true;
     int cur = 0;
@@ -94,7 +94,7 @@ Pinned& pinned(int type, int64_t N, int64_t K, int64_t ldy, size_t ws) {
               cublasLtMatmulDescCreate(&p.op, CUBLAS_COMPUTE_32F, CUDA_R_32F) == CUBLAS_STATUS_SUCCESS &&
               cublasLtMatmulDescSetAttribute(p.op, CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof ta) == CUBLAS_STATUS_SUCCESS &&
               cublasLtMatmulDescSetAttribute(p.op, CUBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof tb) == CUBLAS_STATUS_SUCCESS &&
-              cublasLtMatrixLayoutCreate(&p.a, dt, (uint64_t) K, (uint64_t) N, K) == CUBLAS_STATUS_SUCCESS;
+              cublasLtMatrixLayoutCreate(&p.a, dt, (uint64_t) K, (uint64_t) N, ldw) == CUBLAS_STATUS_SUCCESS;
     cublasLtMatmulPreference_t pref = nullptr;
     ok = ok && cublasLtMatmulPreferenceCreate(&pref) == CUBLAS_STATUS_SUCCESS &&
          cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof ws) ==
@@ -105,7 +105,7 @@ Pinned& pinned(int type, int64_t N, int64_t K, int64_t ldy, size_t ws) {
         if (t != PIN_T) widths.push_back(t);
     std::vector<std::pair<cublasLtMatrixLayout_t, cublasLtMatrixLayout_t>> lay(widths.size(), {nullptr, nullptr});
     for (size_t w = 0; ok && w < widths.size(); w++)
-        ok = cublasLtMatrixLayoutCreate(&lay[w].first, dt, (uint64_t) K, (uint64_t) widths[w], K) == CUBLAS_STATUS_SUCCESS &&
+        ok = cublasLtMatrixLayoutCreate(&lay[w].first, dt, (uint64_t) K, (uint64_t) widths[w], ldx) == CUBLAS_STATUS_SUCCESS &&
              cublasLtMatrixLayoutCreate(&lay[w].second, CUDA_R_32F, (uint64_t) N, (uint64_t) widths[w], ldy) ==
                  CUBLAS_STATUS_SUCCESS;
     // Candidates in order: the pin width's in its ranking, then the other widths' that it did not offer.
@@ -182,11 +182,11 @@ Pinned& pinned(int type, int64_t N, int64_t K, int64_t ldy, size_t ws) {
 
 // (X, Y) layouts of one width of a shape, made once.
 std::pair<cublasLtMatrixLayout_t, cublasLtMatrixLayout_t> pinned_layouts(Pinned& p, int type, int64_t N, int64_t K, int64_t T,
-                                                                        int64_t ldy) {
+                                                                        int64_t ldx, int64_t ldy) {
     std::lock_guard<std::mutex> lk(g_pin_mu);
     if (const auto it = p.bc.find(T); it != p.bc.end()) return it->second;
     cublasLtMatrixLayout_t b = nullptr, c = nullptr;
-    if (cublasLtMatrixLayoutCreate(&b, (cudaDataType_t) type, (uint64_t) K, (uint64_t) T, K) != CUBLAS_STATUS_SUCCESS ||
+    if (cublasLtMatrixLayoutCreate(&b, (cudaDataType_t) type, (uint64_t) K, (uint64_t) T, ldx) != CUBLAS_STATUS_SUCCESS ||
         cublasLtMatrixLayoutCreate(&c, CUDA_R_32F, (uint64_t) N, (uint64_t) T, ldy) != CUBLAS_STATUS_SUCCESS) {
         if (b != nullptr) cublasLtMatrixLayoutDestroy(b);
         if (c != nullptr) cublasLtMatrixLayoutDestroy(c);
@@ -303,20 +303,27 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
                 float beta) {
     if (T <= 0 || N <= 0) return;
     if (ldy <= 0) ldy = N;
-    product(CUDA_R_16BF, X, W, Y, T, N, K, ldy, beta, "cublasGemmEx");
+    product(CUDA_R_16BF, X, K, W, K, Y, T, N, K, ldy, beta, "cublasGemmEx");
 }
 
-void Gemm::product(int type, const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
-                   float beta, const char* what) {
+void Gemm::f32(const float* X, int64_t ldx, const float* W, int64_t ldw, float* Y, int64_t ldy, int64_t T, int64_t N,
+               int64_t K, float beta) {
+    if (T <= 0 || N <= 0) return;
+    product(CUDA_R_32F, X, ldx, W, ldw, Y, T, N, K, ldy, beta, "cublasGemmEx f32");
+}
+
+void Gemm::product(int type, const void* X, int64_t ldx, const void* W, int64_t ldw, float* Y, int64_t T, int64_t N,
+                   int64_t K, int64_t ldy, float beta, const char* what) {
     const float alpha = 1.0f;
+    const size_t x_elem = type == CUDA_R_32F ? sizeof(float) : sizeof(uint16_t);
     if (lt_ != nullptr && (device_ == 0 || basalt::core::diagnostics().main_card_bits)) {
         // The shape's one algorithm, whatever this launch's width (#132).  A peer stage keeps its own cuBLAS choice
         // unless the diagnostic asks it to read with the main card's bits, as before.
-        Pinned& p = pinned(type, N, K, ldy, ws_bytes_);
+        Pinned& p = pinned(type, N, K, ldw, ldx, ldy, ws_bytes_);
         if (p.ok && p.need_ws <= ws_bytes_) {
             // a split-K algorithm's workspace grows with T: a width past the probed ones can ask for more than there is
             const auto fits = [&](int64_t t) {
-                const auto bc = pinned_layouts(p, type, N, K, t, ldy);
+                const auto bc = pinned_layouts(p, type, N, K, t, ldx, ldy);
                 cublasLtMatmulHeuristicResult_t chk{};
                 return bc.first != nullptr &&
                        cublasLtMatmulAlgoCheck((cublasLtHandle_t) lt_, p.op, p.a, bc.first, bc.second, bc.second, &p.algo,
@@ -324,9 +331,10 @@ void Gemm::product(int type, const uint16_t* X, const uint16_t* W, float* Y, int
                        chk.workspaceSize <= ws_bytes_;
             };
             const auto run = [&](int64_t t0, int64_t t) {
-                const auto bc = pinned_layouts(p, type, N, K, t, ldy);
-                ck(cublasLtMatmul((cublasLtHandle_t) lt_, p.op, &alpha, W, p.a, X + t0 * K, bc.first, &beta, Y + t0 * ldy,
-                                  bc.second, Y + t0 * ldy, bc.second, &p.algo, workspace_, ws_bytes_, (cudaStream_t) stream_),
+                const auto bc = pinned_layouts(p, type, N, K, t, ldx, ldy);
+                const void* x = static_cast<const char*>(X) + (size_t) (t0 * ldx) * x_elem;
+                ck(cublasLtMatmul((cublasLtHandle_t) lt_, p.op, &alpha, W, p.a, x, bc.first, &beta, Y + t0 * ldy, bc.second,
+                                  Y + t0 * ldy, bc.second, &p.algo, workspace_, ws_bytes_, (cudaStream_t) stream_),
                    "cublasLtMatmul");
             };
             if (fits(T)) {
@@ -345,7 +353,7 @@ void Gemm::product(int type, const uint16_t* X, const uint16_t* W, float* Y, int
     }
     // Column-major view: Y^T[N, T] = W[N, K] (stored K x N col-major, transposed) . X^T[K, T].
     ck(cublasGemmEx((cublasHandle_t) handle_, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) T, (int) K, &alpha, W,
-                    (cudaDataType_t) type, (int) K, X, (cudaDataType_t) type, (int) K, &beta, Y, CUDA_R_32F, (int) ldy,
+                    (cudaDataType_t) type, (int) ldw, X, (cudaDataType_t) type, (int) ldx, &beta, Y, CUDA_R_32F, (int) ldy,
                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
        what);
 }
@@ -386,7 +394,7 @@ void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_
                float beta) {
     if (T <= 0 || N <= 0) return;
     if (ldy <= 0) ldy = N;
-    product(CUDA_R_16F, X, W, Y, T, N, K, ldy, beta, "cublasGemmEx f16");
+    product(CUDA_R_16F, X, K, W, K, Y, T, N, K, ldy, beta, "cublasGemmEx f16");
 }
 
 void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
