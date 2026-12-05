@@ -1,6 +1,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "basalt/models/qwen4exp/kernels/refusal.hpp"
 #include "context.hpp"
 #include "basalt/models/qwen4exp/decode/dflash2.hpp"
 
@@ -169,6 +170,24 @@ int weights(Context& context) {
             return 2;
         }
     }
+    // the refusal-direction bank: loaded once here, before any session is carved or graph captured.  The
+    // bank is applied after every layer's FFN write (the post-MoE stream), the same site the control vector
+    // applies, so the captured graphs depend on it exactly like the control vector's do.
+    std::string ablate_summary = "0";
+    if (!o.ablate_file.empty()) {
+        std::string ae;
+        cli::RefusalHost rh;
+        if (!cli::load_refusal(o.ablate_file, g, rh, ae)) {
+            basalt::log::error("basalt generate", "refusal direction: %s", ae.c_str());
+            return 2;
+        }
+        if (!basalt::kernels::refusal_upload(rh.dir, rh.s, (int64_t) rh.dir.size() / g.n_embd, g.n_embd, g.hc, ae)) {
+            basalt::log::error("basalt generate", "refusal direction: %s", ae.c_str());
+            return 2;
+        }
+        ablate_summary = rh.summary;
+        basalt::log::info("basalt generate", "refusal direction: %s", ablate_summary.c_str());
+    }
     if (o.max_context < (int64_t) o.tokens.size() + o.max_new) {
         basalt::log::error("basalt generate", "--max-context %lld cannot hold %zu prompt + %lld new tokens",
                      (long long) o.max_context, o.tokens.size(), (long long) o.max_new);
@@ -203,6 +222,7 @@ int weights(Context& context) {
     context.d_mrope = &d_mrope;
     context.mrope_host = &mrope_host;
     context.cvec_summary = &cvec_summary;
+    context.ablate_summary = &ablate_summary;
     context.ss = &ss;
     context.sbuf = &sbuf;
     context.main_stream = &main_stream;

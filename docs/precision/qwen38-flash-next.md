@@ -293,3 +293,6 @@ Quality gate (100 chunks, 400 W + 180 W, int8 KV, both flags together) and prose
 
 The flags' speed comes from fewer misses, so it grows with the share
 of experts outside VRAM, and so does the error. The bare defaults are not measured.
+
+The external direction bank experiment is documented in
+[the refusal-bank page](qwen38-flash-next-refusal-bank.md); it is off by default and not a setting.

@@ -127,6 +127,9 @@ struct Options : CommonOptions {
     int cvec_single = -1;                  ///< --cvec-dir single:L (project mode): layer L's direction everywhere
     /// --serve: also keep a checkpoint every N freshly read prompt tokens (0 = only at the last turn boundary)
     int64_t prompt_cache_every = 16384;
+    /// --ablate FILE: the refusal-direction bank GGUF (a controlvector file with direction.<layer> tensors).
+    /// Applied to the post-MoE residual stream after each layer's FFN write. Empty = off.
+    std::string ablate_file;
 };
 
 }  // namespace basalt::models::qwen4exp
