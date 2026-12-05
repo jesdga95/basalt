@@ -9,6 +9,7 @@
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include <algorithm>
+#include <chrono>
 #include <future>
 
 namespace basalt::prefill {
@@ -22,6 +23,12 @@ bool Prefill::Run::Chunk::inputs() {
     for (int64_t t = 0; t < T; ++t) basalt::kernels::qsa_step_fill(m.steps_host.data() + t * basalt::kernels::kStepCount, p0 + t, s);
     cudaMemcpyAsync(m.steps_dev, m.steps_host.data(), (size_t) T * basalt::kernels::kStepCount * 4,
                     cudaMemcpyHostToDevice, m.cs);
+    // a chunk whose PLE gather is done (read ahead during the previous chunk) lands its rows here too, ahead of the expert
+    // stream's copies: queued after them on the one H2D engine, the rows' upload would wait for all the experts they
+    // started (the first chunk's gather is still running: its rows land before layer 1)
+    if (ple_on && ple_pending && ple_next.valid() && ple_next.wait_for(std::chrono::seconds(0)) == std::future_status::ready &&
+        !ple_land())
+        return false;
     // ---- embeddings, broadcast to the four streams - or, in a later stage of a layer split, the rows the
     // previous stage handed on
     if (owner.hand_in_ != nullptr) {
