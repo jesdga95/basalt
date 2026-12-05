@@ -1,0 +1,35 @@
+{
+  "submitter": "Stephen304",
+  "date": "2026-12-04",
+  "commit": "0d9a63cd4e",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5070 Ti",
+      "vram_gib": 16,
+      "power_w": 300,
+      "pcie": "3.0 x16",
+      "h2d_gbps": 14.5
+    }
+  ],
+  "ram_gib": 94,
+  "cpu": "AMD Ryzen 7 9800X3D, 8 cores",
+  "ram_gbps": 57.5,
+  "os": "Windows",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 7611.1,
+  "prefill_64k_tps": 8678.6,
+  "decode_tps": 458.2,
+  "decode_conv_tps": 275.8,
+  "decode_struct_tps": 629.6,
+  "decode_prose_tps": 231.4,
+  "accept_conv_pct": 73.3,
+  "accept_struct_pct": 96.5,
+  "accept_prose_pct": 63.8,
+  "draft_len_conv": 2.1,
+  "draft_len_struct": 6.5,
+  "draft_len_prose": 1.4,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
+}
