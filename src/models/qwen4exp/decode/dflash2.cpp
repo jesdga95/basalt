@@ -110,6 +110,7 @@ Dflash2Scratch Dflash2Scratch::of(const Dflash2Config& c, int64_t N, Dflash2Weig
     const int64_t att_cells = (int64_t) c.window + 64 + 64;   // the ring's cells and a block past them
     s.att = kernels::gqa_decode_scratch_floats(att_cells + c.block, c.block, c.n_head, c.head_dim) * 4;
     s.selh = B * (uint64_t) c.rank * 4;
+    s.pairs = kernels::candidate_path_pair_floats((int) B - 1, c.top_k) * 4;
     s.hq = B * n * 2 + 4096;
     s.lp = B * kernels::kLogprobStride * 4;
     s.act_h = wf == Dflash2Weights::Nvfp4 ? wg::act_bytes(c.ff) : 0;
@@ -435,6 +436,7 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
     att_cells_ = cap_ + 64;
     att_scr_ = (float*) dev(sz.att, ok);
     selh_ = (float*) dev(sz.selh, ok);
+    pairs_ = (float*) dev(sz.pairs, ok);
     hq_ = dev(sz.hq, ok);
     lp_ = (float*) dev(sz.lp, ok);
     tok_ = (int32_t*) dev(sz.ids, ok);
@@ -804,7 +806,8 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
         gemm(w, r, y, 1, N, act_, D1, lane_[0].ws, s);
     }
     kernels::CandidateDraw draw;
-    kernels::candidate_path(lp_, kernels::kLogprobStride, c_.top_k, selh_, pred_, succ_, c_.rank, tok_, D1, ids_, conf_, draw, s);
+    kernels::candidate_path(lp_, kernels::kLogprobStride, c_.top_k, selh_, pred_, succ_, c_.rank, tok_, D1, ids_, conf_, draw, s,
+                            nullptr, nullptr, pairs_);
     cudaMemcpyAsync(h_ids_, ids_, (size_t) D1 * 4, cudaMemcpyDeviceToHost, s);
     cudaMemcpyAsync(h_conf_, conf_, (size_t) D1 * 4, cudaMemcpyDeviceToHost, s);
     if (cudaGetLastError() != cudaSuccess) { err = "dflash2: draft failed on the device"; return false; }
