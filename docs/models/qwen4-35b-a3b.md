@@ -39,7 +39,7 @@ Generation stops on both `<|im_end|>` and `<|endoftext|>`. Sampling defaults are
 
 ## Images and video
 
-`--vision dynamic` (the default): the encoder borrows expert-cache slots for the size of the image it reads, so it holds no
+Images need `--vision dynamic` (`basalt serve` starts with vision off): the encoder borrows expert-cache slots for the size of the image it reads, so it holds no
 VRAM between images. Images take up to 16,384 merged tokens (the processor's `longest_edge`, 16,777,216 pixels), at least 64.
 A video takes up to 12,288 merged tokens over all its frames by default (the video processor's own budget), sampled at 2
 frames a second; `--video-max-tokens` sets another budget, up to 262,144. Qwen's long-video setting (`longest_edge`
