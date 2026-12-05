@@ -41,6 +41,31 @@ __device__ __forceinline__ float mmvf_warp_sum(float value) {
     return value;
 }
 
+
+// P (a power of two, at most 32) items a lane, each summed over the warp by mmvf_warp_sum's xor tree: the tree's first steps run
+// per item while the items outnumber the lanes' halves, then every step halves the items (each lane keeps one half, sends the
+// other to its xor partner, and adds what comes back), a shuffle an item instead of five.  Every sum adds the same two partial
+// values in the same tree, so each item is bit-identical to mmvf_warp_sum's.  Lane l ends with item (l & (P - 1)).
+template <int P>
+__device__ __forceinline__ float mmvf_warp_scatter(float (&a)[P]) {
+    const int lane = threadIdx.x & 31;
+#pragma unroll
+    for (int off = 16; off >= P; off >>= 1)
+#pragma unroll
+        for (int i = 0; i < P; ++i) a[i] += __shfl_xor_sync(0xffffffffu, a[i], off, 32);
+#pragma unroll
+    for (int half = P / 2; half >= 1; half >>= 1) {
+        const bool up = (lane & half) != 0;
+#pragma unroll
+        for (int i = 0; i < half; ++i) {
+            const float mine = up ? a[i + half] : a[i];
+            const float other = up ? a[i] : a[i + half];
+            a[i] = mine + __shfl_xor_sync(0xffffffffu, other, half, 32);
+        }
+    }
+    return a[0];
+}
+
 template <int BLOCK_SIZE>
 __global__ void bf16_f32_mmvf_kernel(const float* __restrict__ x, const uint16_t* __restrict__ w,
                                     float* __restrict__ y, int n_in) {
@@ -116,29 +141,25 @@ __global__ void bf16_f32_mmvf_multi_kernel(const float* __restrict__ x, int64_t 
             }
         }
     }
-#pragma unroll
-    for (int r = 0; r < R; ++r)
-#pragma unroll
-        for (int k = 0; k < NT; ++k) acc[r][k] = mmvf_warp_sum(acc[r][k]);
+    constexpr int P = R * NT;
+    static_assert(P <= 32 && (P & (P - 1)) == 0, "the items of a block reduce as one warp's scatter");
+    float* flat = &acc[0][0];
+    float sum = mmvf_warp_scatter<P>(*reinterpret_cast<float(*)[P]>(flat));
     if constexpr (BLOCK_SIZE > 32) {
-        if ((t & 31) == 0)
-#pragma unroll
-            for (int r = 0; r < R; ++r)
-#pragma unroll
-                for (int k = 0; k < NT; ++k) partials[r][k][t / 32] = acc[r][k];
+        // lane l holds item l & (P - 1): the first P lanes of a warp write its partials
+        if ((t & 31) < P) (&partials[0][0][0])[((t & 31) * 32) + t / 32] = sum;
         __syncthreads();
-        if (t < 32)
+        if (t < 32) {
+            float p[P];
 #pragma unroll
-            for (int r = 0; r < R; ++r)
-#pragma unroll
-                for (int k = 0; k < NT; ++k) acc[r][k] = mmvf_warp_sum(partials[r][k][t]);
+            for (int i = 0; i < P; ++i) p[i] = (&partials[0][0][0])[i * 32 + t];
+            sum = mmvf_warp_scatter<P>(p);
+        }
     }
-    if (t == 0)
-#pragma unroll
-        for (int r = 0; r < R; ++r)
-#pragma unroll
-            for (int k = 0; k < NT; ++k)
-                if (k < n_tok && r0 + r < n_out) y[(size_t) k * ldy + r0 + r] = acc[r][k];
+    if (t < P) {
+        const int r = t / NT, k = t % NT;
+        if (k < n_tok && r0 + r < n_out) y[(size_t) k * ldy + r0 + r] = sum;
+    }
 }
 
 // A warp's P values summed over its 32 lanes as a reduce-scatter: lane l ends with the total of value index (l >> (5 -
@@ -285,35 +306,28 @@ __global__ void bf16_f32_mmvf_pair_kernel(const float* __restrict__ x, int64_t l
             }
         }
     }
-#pragma unroll
-    for (int r = 0; r < R; ++r)
-#pragma unroll
-        for (int k = 0; k < NT; ++k) acc[r][k] = mmvf_warp_sum(acc[r][k]);
+    constexpr int P = R * NT;
+    static_assert(P <= 32 && (P & (P - 1)) == 0, "the items of a block reduce as one warp's scatter");
+    float* flat = &acc[0][0];
+    float sum = mmvf_warp_scatter<P>(*reinterpret_cast<float(*)[P]>(flat));
     if constexpr (BLOCK_SIZE > 32) {
-        if ((t & 31) == 0)
-#pragma unroll
-            for (int r = 0; r < R; ++r)
-#pragma unroll
-                for (int k = 0; k < NT; ++k) partials[r][k][t / 32] = acc[r][k];
+        if ((t & 31) < P) (&partials[0][0][0])[((t & 31) * 32) + t / 32] = sum;
         __syncthreads();
-        if (t < 32)
+        if (t < 32) {
+            float p[P];
 #pragma unroll
-            for (int r = 0; r < R; ++r)
-#pragma unroll
-                for (int k = 0; k < NT; ++k) acc[r][k] = mmvf_warp_sum(partials[r][k][t]);
-    }
-    if (t == 0)
-#pragma unroll
-        for (int r = 0; r < R; ++r) {
-            const int g = r0 + r;
-            if (g >= n_out) break;
-#pragma unroll
-            for (int k = 0; k < NT; ++k) {
-                if (k >= n_tok) break;
-                if (g < n0) y0[(size_t) (k0 + k) * ldy0 + g] = acc[r][k];
-                else y1[(size_t) (k0 + k) * ldy1 + (g - n0)] = acc[r][k];
-            }
+            for (int i = 0; i < P; ++i) p[i] = (&partials[0][0][0])[i * 32 + t];
+            sum = mmvf_warp_scatter<P>(p);
         }
+    }
+    if (t < P) {
+        const int r = t / NT, k = t % NT;
+        const int g = r0 + r;
+        if (g < n_out && k < n_tok) {
+            if (g < n0) y0[(size_t) (k0 + k) * ldy0 + g] = sum;
+            else y1[(size_t) (k0 + k) * ldy1 + (g - n0)] = sum;
+        }
+    }
 }
 
 int sm_count() {
