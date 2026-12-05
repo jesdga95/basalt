@@ -23,7 +23,7 @@ bool Prefill::Run::Chunk::Experts::fp4_fused() {
     fused::group(m.ids, T * K, (int) K, E, fp.grp, m.slot_dev, m.src_dev, m.cs);
     // Tables layout in moe_fused.cu: cnt[E] at offset 0, off[E + 1] immediately after at offset E.
     const int32_t* off_dev = reinterpret_cast<const int32_t*>(fp.grp) + E;
-    fp4::plan_blocks(off_dev, E, fp.tile_off, fp.blk_off, m.cs);
+    fp4::plan_blocks(off_dev, E, fp.tile_off, fp.blk_off, m.cs, fp.blk_gate);
     // the down product's output in Dm's region: the routed sum (or BF16 slot rows) and each row's assignment after it
     const bool tma = fp4::tma_fits((int) N, (int) FF);
     int32_t* asg = nullptr;
@@ -60,6 +60,7 @@ bool Prefill::Run::Chunk::Experts::fp4_fused() {
         b.bounds = off_dev + e0;
         b.tile_off = fp.tile_off + e0;
         b.blk_off = fp.blk_off + e0;
+        b.blk_gate = fp.blk_gate + e0;
         b.ids = m.src_dev;
         b.a4x = fp.a4x;
         b.gsx = fp.gsx;

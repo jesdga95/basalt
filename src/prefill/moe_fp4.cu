@@ -88,27 +88,31 @@ __global__ void plan_kernel(const int32_t* __restrict__ bounds, int n, int32_t* 
 
 // tile_off and blk_off of n experts (n <= 1024): one block, a scan of each expert's tiles and blocks
 __global__ void plan_blocks_kernel(const int32_t* __restrict__ bounds, int n, int32_t* __restrict__ tile_off,
-                                   int32_t* __restrict__ blk_off) {
-    __shared__ int32_t ts[1024], bs[1024];
+                                   int32_t* __restrict__ blk_off, int32_t* __restrict__ blk_gate, int gate_tiles) {
+    __shared__ int32_t ts[1024], bs[1024], gs[1024];
     const int j = threadIdx.x;
     const int cnt = j < n ? bounds[j + 1] - bounds[j] : 0;
     ts[j] = (cnt + kTileTokens - 1) / kTileTokens;
     bs[j] = (cnt + kBlockTiles * kTileTokens - 1) / (kBlockTiles * kTileTokens);
+    gs[j] = (cnt + gate_tiles * kTileTokens - 1) / (gate_tiles * kTileTokens);
     __syncthreads();
     for (int o = 1; o < (int) blockDim.x; o <<= 1) {   // inclusive scans
-        const int32_t a = j >= o ? ts[j - o] : 0, b = j >= o ? bs[j - o] : 0;
+        const int32_t a = j >= o ? ts[j - o] : 0, b = j >= o ? bs[j - o] : 0, c = j >= o ? gs[j - o] : 0;
         __syncthreads();
         ts[j] += a;
         bs[j] += b;
+        gs[j] += c;
         __syncthreads();
     }
     if (j < n) {
         tile_off[j + 1] = ts[j];
         blk_off[j + 1] = bs[j];
+        if (blk_gate) blk_gate[j + 1] = gs[j];
     }
     if (j == 0) {
         tile_off[0] = 0;
         blk_off[0] = 0;
+        if (blk_gate) blk_gate[0] = 0;
     }
 }
 
@@ -1138,17 +1142,20 @@ template <bool GATHER, bool SWIGLU> void launch_batch(const BatchGemmArgs& a, di
 // Adapted from NInfer (Neroued and contributors), Apache-2.0: see THIRD_PARTY_LICENSES.
 namespace tma {
 
-constexpr int kCols = 2 * kTileTokens;          // tokens a tile (the plan's two-tile blocks)
 constexpr int kStep = 256;                      // K values a stage
 constexpr int kStepBytes = kStep / 64 * 36;     // a weight row's four blocks of one stage
 constexpr int kStages = 2;
-constexpr int kAStageBytes = 2 * kBlockTiles * kAStage;   // [k-tile of the stage][token tile][4608]
+
+constexpr int kGateTiles = 3;   // 64-token tiles a gate/up block (the down keeps two)
 
 template <bool GATE> struct Shape {
+    static constexpr int bt = GATE ? kGateTiles : 2;   // 64-token tiles a block
+    static constexpr int kCols = bt * kTileTokens;     // tokens a block
+    static constexpr int kAStageBytes = 2 * bt * kAStage;   // [k-tile of the stage][token tile][4608]
     static constexpr int features = GATE ? 64 : 128;   // weight rows per branch
     static constexpr int branches = GATE ? 2 : 1;
-    static constexpr int row_warps = GATE ? 2 : 4, token_warps = GATE ? 4 : 2;
-    static constexpr int warps = 8, threads = (warps + 1) * 32;
+    static constexpr int row_warps = GATE ? 2 : 4, token_warps = GATE ? kGateTiles * 2 : 2;
+    static constexpr int warps = row_warps * token_warps, threads = (warps + 1) * 32;
     static constexpr int warp_cols = kCols / token_warps, warp_feat = features / row_warps;
     static constexpr int mt = warp_cols / 16, nt = warp_feat / 8;
     static constexpr int b_bytes = branches * features * kStepBytes;
@@ -1172,7 +1179,8 @@ struct Args {
     const float* gs;
     const int32_t* bounds;
     const int32_t* tile_off;
-    const int32_t* blk_off;
+    const int32_t* blk_off;     // the down's two-tile blocks
+    const int32_t* blk_gate;    // the gate/up's blocks of kGateTiles tiles
     const int32_t* ids;
     uint16_t* h;
     float* dm;
@@ -1224,8 +1232,9 @@ __global__ __launch_bounds__(Shape<GATE>::threads, 1) void kernel(const __grid_c
                                                                   const __grid_constant__ Args a) {
     using S = Shape<GATE>;
     const int row_tiles = a.rows / S::features;
-    const int b0 = a.blk_off[0];
-    const int tasks = (a.blk_off[a.n] - b0) * row_tiles;
+    const int32_t* const bo = GATE ? a.blk_gate : a.blk_off;
+    const int b0 = bo[0];
+    const int tasks = (bo[a.n] - b0) * row_tiles;
     if ((int) blockIdx.x >= tasks) return;
     extern __shared__ __align__(1024) uint8_t smem[];
     uint64_t* full = reinterpret_cast<uint64_t*>(smem + kStages * S::stage + S::epi);
@@ -1248,10 +1257,10 @@ __global__ __launch_bounds__(Shape<GATE>::threads, 1) void kernel(const __grid_c
         int lo = 0, hi = a.n;
         while (hi - lo > 1) {
             const int mid = (lo + hi) >> 1;
-            if (a.blk_off[mid] <= y) lo = mid; else hi = mid;
+            if (bo[mid] <= y) lo = mid; else hi = mid;
         }
         j = lo;
-        tp = y - a.blk_off[lo];
+        tp = y - bo[lo];
     };
     const size_t tile_stride = (size_t) (a.k / kKTile) * kAStage;
 
@@ -1260,15 +1269,15 @@ __global__ __launch_bounds__(Shape<GATE>::threads, 1) void kernel(const __grid_c
         for (int task = blockIdx.x; task < tasks; task += gridDim.x) {
             int j, tp, rb;
             job(task, j, tp, rb);
-            const int row0 = a.bounds[j], cnt = a.bounds[j + 1] - row0, first = tp * kCols;
-            const int ntiles = first + kTileTokens < cnt ? 2 : 1;
+            const int row0 = a.bounds[j], cnt = a.bounds[j + 1] - row0, first = tp * S::kCols;
+            const int ntiles = min(S::bt, (cnt - first + kTileTokens - 1) / kTileTokens);
             const CUtensorMap* wm = &maps.w[j];
-            const uint8_t* code[4] = {};
-            const uint8_t* scale[4] = {};
+            const uint8_t* code[S::bt * 2] = {};
+            const uint8_t* scale[S::bt * 2] = {};
             const uint8_t* a_src = nullptr;
             if constexpr (GATE) {
 #pragma unroll
-                for (int i = 0; i < 4; ++i) {
+                for (int i = 0; i < S::bt * 2; ++i) {
                     const int r = lane + 32 * i;
                     // a padded row reads the block's first token: its outputs are never stored
                     const int tok = a.ids[row0 + first + (first + r < cnt ? r : 0)];
@@ -1276,13 +1285,13 @@ __global__ __launch_bounds__(Shape<GATE>::threads, 1) void kernel(const __grid_c
                     scale[i] = a.a4s + (size_t) tok * (size_t) (a.k / 16);
                 }
             } else {
-                a_src = a.a4 + (size_t) (a.tile_off[j] + kBlockTiles * tp) * tile_stride;
+                a_src = a.a4 + (size_t) (a.tile_off[j] + S::bt * tp) * tile_stride;
             }
             for (int kt = 0; kt < steps; ++kt, ++step) {
                 const int stage = step % kStages;
                 mbar_wait(empty + stage, ((step / kStages) & 1) ^ 1);
                 uint8_t* as = smem + stage * S::stage;
-                uint8_t* bs = as + kAStageBytes;
+                uint8_t* bs = as + S::kAStageBytes;
                 if (lane == 0) {
                     mbar_expect_tx(full + stage, S::b_bytes);
 #pragma unroll
@@ -1295,11 +1304,11 @@ __global__ __launch_bounds__(Shape<GATE>::threads, 1) void kernel(const __grid_c
                     const int ka = 2 * kt + u;
                     if constexpr (GATE) {
 #pragma unroll
-                        for (int i = 0; i < 4; ++i) {
+                        for (int i = 0; i < S::bt * 2; ++i) {
                             const int r = lane + 32 * i;
                             if (r >= ntiles * kTileTokens) continue;
                             const int q = r % kTileTokens;
-                            uint8_t* dst = as + (u * kBlockTiles + r / kTileTokens) * kAStage;
+                            uint8_t* dst = as + (u * S::bt + r / kTileTokens) * kAStage;
 #pragma unroll
                             for (int c = 0; c < 4; ++c)
                                 cp_async16(dst + q * 64 + ((c ^ ((q >> 1) & 3)) << 4), code[i] + (size_t) ka * 64 + 16 * c);
@@ -1308,7 +1317,7 @@ __global__ __launch_bounds__(Shape<GATE>::threads, 1) void kernel(const __grid_c
                     } else {
                         for (int c = lane; c < ntiles * (kAStage / 16); c += 32) {
                             const int tt = c / (kAStage / 16), off = c % (kAStage / 16);
-                            cp_async16(as + (u * kBlockTiles + tt) * kAStage + 16 * off,
+                            cp_async16(as + (u * S::bt + tt) * kAStage + 16 * off,
                                        a_src + tt * tile_stride + (size_t) ka * kAStage + 16 * off);
                         }
                     }
@@ -1330,15 +1339,15 @@ __global__ __launch_bounds__(Shape<GATE>::threads, 1) void kernel(const __grid_c
     for (int task = blockIdx.x; task < tasks; task += gridDim.x) {
         int j, tp, rb;
         job(task, j, tp, rb);
-        const int row0 = a.bounds[j], cnt = a.bounds[j + 1] - row0, first = tp * kCols;
-        const int columns = min(kCols, cnt - first);
+        const int row0 = a.bounds[j], cnt = a.bounds[j + 1] - row0, first = tp * S::kCols;
+        const int columns = min(S::kCols, cnt - first);
         float acc[S::mt][S::branches][S::nt][4] = {};
         for (int kt = 0; kt < steps; ++kt, ++step) {
             const int stage = step % kStages;
             mbar_wait(full + stage, (step / kStages) & 1);
             if (col_begin < columns) {
                 const uint8_t* as0 = smem + stage * S::stage;
-                const uint8_t* bs = as0 + kAStageBytes;
+                const uint8_t* bs = as0 + S::kAStageBytes;
 #pragma unroll
                 for (int hh = 0; hh < kStep / 64; ++hh) {
                     const int u = hh >> 1, s = hh & 1;
@@ -1347,7 +1356,7 @@ __global__ __launch_bounds__(Shape<GATE>::threads, 1) void kernel(const __grid_c
                     for (int m = 0; m < S::mt; ++m) {
                         const int base = col_begin + m * 16;
                         if (base >= columns) continue;
-                        const uint8_t* as = as0 + (u * kBlockTiles + base / kTileTokens) * kAStage;
+                        const uint8_t* as = as0 + (u * S::bt + base / kTileTokens) * kAStage;
                         const int q0 = base % kTileTokens, row = q0 + a_row;
                         ldmatrix_x4(af[m][0], af[m][1], af[m][2], af[m][3], smem_addr(as + row * 64 + swz(row, s * 32 + a_col)));
                         if constexpr (GATE) asc[m] = *(const uint32_t*) (bs + S::b_bytes + (base + sfa_row) * 16 + u * 8 + 4 * s);
@@ -1396,7 +1405,7 @@ __global__ __launch_bounds__(Shape<GATE>::threads, 1) void kernel(const __grid_c
         } else {
             // one warp stages 16 tokens at a time and stores whole 16-byte runs of each output row
             float* tile = reinterpret_cast<float*>(smem + kStages * S::stage) + cw * 16 * S::epi_stride;
-            const int64_t tile0 = (int64_t) a.tile_off[j] + kBlockTiles * tp;
+            const int64_t tile0 = (int64_t) a.tile_off[j] + S::bt * tp;
 #pragma unroll
             for (int m = 0; m < S::mt; ++m) {
                 const int base = col_begin + m * 16;
@@ -1528,9 +1537,9 @@ void plan(const int32_t* bounds, int n, int32_t* tile_off, void* stream) {
     ck(cudaGetLastError(), "plan");
 }
 
-void plan_blocks(const int32_t* bounds, int n, int32_t* tile_off, int32_t* blk_off, void* stream) {
+void plan_blocks(const int32_t* bounds, int n, int32_t* tile_off, int32_t* blk_off, void* stream, int32_t* blk_gate) {
     if (n <= 0 || n > 1024) { basalt::log::error("basalt", "prefill fp4: %d experts to plan", n); std::exit(1); }
-    plan_blocks_kernel<<<1, (n + 31) / 32 * 32, 0, (cudaStream_t) stream>>>(bounds, n, tile_off, blk_off);
+    plan_blocks_kernel<<<1, (n + 31) / 32 * 32, 0, (cudaStream_t) stream>>>(bounds, n, tile_off, blk_off, blk_gate, tma::kGateTiles);
     ck(cudaGetLastError(), "plan blocks");
 }
 
@@ -1746,7 +1755,7 @@ void run_batch(const Batch& b, void* stream) {
     if (tma_fits(kN, kFF)) {
         tma::Args a{};
         for (int j = 0; j < b.n; ++j) a.blob[j] = b.blob[j];
-        a.n = b.n; a.bounds = b.bounds; a.tile_off = b.tile_off; a.blk_off = b.blk_off; a.ids = b.ids;
+        a.n = b.n; a.bounds = b.bounds; a.tile_off = b.tile_off; a.blk_off = b.blk_off; a.blk_gate = b.blk_gate; a.ids = b.ids;
         a.rows = kFF; a.half = kFF; a.k = kN;
         a.a4 = (const uint8_t*) b.a4x;
         a.a4s = (const uint8_t*) b.a4x + (size_t) b.tokens * (size_t) (kN / 2);

@@ -231,7 +231,7 @@ MoeBufs moe_bufs(size_t T, int64_t n_expert, bool fused, bool fp4_fused) {
         const size_t ts = (size_t) std::min<int64_t>((int64_t) T, std::max<int64_t>(stream_all_min(), FP4_MIN_TOKENS) - 1);
         const size_t gr = group_rows_cap(T);
         const size_t grp_b = al256(fused::group_bytes((int64_t) (T * K), (int) n_expert)) +
-                             al256(2 * (size_t) (n_expert + 1) * sizeof(int32_t));
+                             al256(3 * (size_t) (n_expert + 1) * sizeof(int32_t));
         const size_t gu_f = std::max<size_t>(ts * K * 2 * FF, (grp_b + 3) / 4);
         const size_t h_f = std::max({ts * K * FF, gr * FF, (T * K * FF * sizeof(uint16_t) + 3) / 4});
         const size_t xq = std::max<size_t>(mmq::q8_bytes((int64_t) (ts * K), N), fp4_x_bytes(T, n_expert));
@@ -279,6 +279,7 @@ Fp4FusedPtrs fp4_fused_ptrs(void* xq, void* hq, void* gu, int64_t T, int64_t n_e
     uint8_t* g = (uint8_t*) gu + al256(fused::group_bytes(T * K, (int) n_expert));
     p.tile_off = (int32_t*) g;
     p.blk_off = p.tile_off + (n_expert + 1);
+    p.blk_gate = p.blk_off + (n_expert + 1);
     return p;
 }
 uint64_t moe_set_bytes(size_t T, int64_t n_expert, bool fused, bool fp4_fused) {

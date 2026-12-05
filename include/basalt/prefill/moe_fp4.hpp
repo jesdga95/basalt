@@ -38,7 +38,8 @@ void quantize_f16(const uint16_t* x, const int32_t* bounds, const int32_t* tile_
 
 /// The plan of a layer's experts all at once (n <= 1024, rows grouped by expert, bounds on the device): tile_off as
 /// plan() gives it, and blk_off[0..n] the first GEMM block (two tiles, 128 rows) of each expert and the total.
-void plan_blocks(const int32_t* bounds, int n, int32_t* tile_off, int32_t* blk_off, void* stream);
+///  With blk_gate (n + 1 entries), also the first gate/up block of each expert in the TMA kernels' wider blocks.
+void plan_blocks(const int32_t* bounds, int n, int32_t* tile_off, int32_t* blk_off, void* stream, int32_t* blk_gate = nullptr);
 /// The most GEMM blocks plan_blocks can give for `rows` rows over n experts.
 inline int64_t max_blocks(int64_t rows, int n) { return (rows + 2 * kTileTokens - 1) / (2 * kTileTokens) + n; }
 
@@ -136,6 +137,7 @@ struct Batch {
     const int32_t* bounds = nullptr;        ///< device bounds + e0 (n + 1 absolute row offsets)
     const int32_t* tile_off = nullptr;      ///< device tile_off + e0 (n + 1 absolute tile offsets)
     const int32_t* blk_off = nullptr;       ///< device blk_off + e0 (n + 1 absolute block offsets)
+    const int32_t* blk_gate = nullptr;      ///< device blk_gate + e0 (plan_blocks' blk_gate; the TMA kernels' gate/up blocks)
     const int32_t* ids = nullptr;           ///< row -> token (for gate/up)
     const void* a4x = nullptr;              ///< layer's token planes (quantize_tokens)
     const float* gsx = nullptr;
