@@ -456,6 +456,13 @@ kernel (src/ops/moe/kernels/cuda/block_scaled/nvfp4/rtx5090/tma.cuh, h2048_tma.c
 full/empty stages with the weights by TMA, the persistent task walk, the gate/up and down tile shapes and the down
 product's staged per-warp stores. Licensed under the Apache License, Version 2.0, reproduced above.
 
+The Qwen4 decode windows' W4A4 routed experts (src/kernels/cuda/expert_nvf4.cu) port ninfer's NVFP4 h2048_i512_e256_k8
+grouped expert path (src/ops/moe/kernels/cuda/block_scaled/nvfp4/rtx5090/tma.cuh, grouping.cuh, the prepare_a4_input
+activation quantizer): the routes grouped by expert into 32- and 64-column jobs, the TMA producer warp and mbarrier stages
+feeding mma kind::mxf4nvf4 block-scaled products, the gate/up epilogue quantizing the SwiGLU product to NVFP4 and the
+down epilogue's weighted reduction, and the calibrated per-layer activation divisors with their e4m3(divisor * max / 6)
+group scales. Licensed under the Apache License, Version 2.0, reproduced above.
+
 The GDN prompt recurrence in src/kernels/cuda/gdn_prompt.cu (gdn_chunk_kernel, pick_stripe) adapts ninfer's
 src/ops/linear_attention/gated_delta_net/recurrence/rtx5090/chunk_recurrence.cuh (the producer warp and mbarrier
 ring, the warp-local state with movmatrix transposes) and recurrence/rtx5090/plan.cpp (the stripe-width cost model),

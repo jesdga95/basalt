@@ -28,6 +28,7 @@
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
 #include "basalt/kernels/sampler.hpp"
+#include "basalt/kernels/expert_nvf4.hpp"
 #include "basalt/models/qwen4exp/kernels/ple_dev.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_seg.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
@@ -763,6 +764,13 @@ private:
     uint16_t* xh16_ = nullptr;    // f16 activation rows for a wide window's tensor-core experts (tile_layer)
     // the zero-doorbell graph's routed experts of layer l on tensor cores (kernels/moe_ffn.hpp's tiles): NVFP4 at 2048 x 512
     bool tile_layer(int64_t l) const;
+    // a wide window's routed experts as W4A4 NVFP4 products (kernels/expert_nvf4.hpp) on the zero-doorbell graph's tile
+    // layers: the arena's tensor maps and each layer's expert slots [n_layers * n_expert]
+    basalt::kernels::nvf4::Experts nvf4_;
+    uint8_t* nvf4_scratch_ = nullptr;
+    int32_t* nvf4_slots_ = nullptr;
+    bool nvf4_layer(int64_t l, int n) const { return n > basalt::kernels::nvf4::kMinTokens && nvf4_.ready() && tile_layer(l); }
+    bool nvf4_init(std::string& err);
     float* hit_xs_ = nullptr;
     void* hit_scratch_ = nullptr;
     float *head_mixed_ = nullptr, *head_inj_ = nullptr, *head_logits_ = nullptr;

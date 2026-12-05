@@ -141,7 +141,14 @@ bool Verifier::WindowRecorder::post(int64_t l) {
         stamp(l, 22);
     } else if (v_.ar_on()) {
         stamp(l, 19);
-        if (v_.tile_layer(l)) {   // every entry's bits are its own at any window size (expert_tile.cuh)
+        if (v_.nvf4_layer(l, n)) {   // a wide window: W4A4 grouped products, summed with the routing weights
+            basalt::kernels::nvf4::Layer layer;
+            layer.slot = v_.nvf4_slots_ + l * g.n_expert;
+            layer.gate_up_divisor = lay.act_div[(size_t) (2 * l)];
+            layer.down_divisor = lay.act_div[(size_t) (2 * l + 1)];
+            PdlScope ps(false);
+            v_.nvf4_.run(layer, v_.mixed_, n, v_.ids_, v_.w_, cs);
+        } else if (v_.tile_layer(l)) {   // every entry's bits are its own at any window size (expert_tile.cuh)
             const auto& f = lay.fmt[(size_t) l];
             basalt::kernels::moe::Experts ex;
             ex.n_expert = (int) g.n_expert;
@@ -220,6 +227,9 @@ bool Verifier::WindowRecorder::post(int64_t l) {
         // a one-token step: the next layer's first read forms it (flush_comb when that read does not apply it); a
         // wide window keeps the kernel, whose work the read would repeat per token
         comb_def = true;
+    } else if (v_.ar_on() && v_.nvf4_layer(l, n)) {
+        PdlScope pw(false);
+        v_.nvf4_.finish(v_.shared_, v_.bo_, n, cs);
     } else if (n > 1) {   // one launch for the window's rows
         try {
             native_moe_combine_multi(v_.parts_, v_.w_, v_.shared_, v_.bo_, N, K, n, cs);

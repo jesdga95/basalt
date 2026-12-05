@@ -350,4 +350,51 @@ std::vector<std::string> Verifier::route_report() const {
     return ::basalt::core::route_report(c, route_tail_skip_, route_prior_);
 }
 
+// The W4A4 expert kernels' view of the arena: each tile layer's experts as 16-byte unit offsets from the arena's base and
+// the tensor maps over every blob. Off without the pack's calibrated divisors (meta.expert_act).
+bool Verifier::nvf4_init(std::string& err) {
+    namespace nvf4 = basalt::kernels::nvf4;
+    if (!all_resident_ || g_ == nullptr || g_->dense() || hits_.h_res == nullptr || hits_.cache_base == nullptr) return true;
+    const ModelGeometry& g = *g_;
+    const auto& lay = basalt::kernels::cpu::expert_layout();
+    if (g.n_expert != nvf4::kExperts || (int64_t) lay.fmt.size() < le_) return true;
+    if (lay.act_div.size() != 2 * lay.fmt.size()) {
+        basalt::log::info("basalt verify", "W4A4 experts off: the pack has no meta.expert_act calibration");
+        return true;
+    }
+    // a blob's place in the arena in 16-byte units (the tensor maps' expert stride)
+    constexpr uint64_t kUnit = 16;
+    std::vector<int32_t> slots((size_t) g.n_layers * g.n_expert, 0);
+    int64_t top = 0;
+    for (int64_t l = lb_; l < le_; ++l) {
+        if (!tile_layer(l)) continue;
+        for (int64_t e = 0; e < g.n_expert; ++e) {
+            const int32_t slot = hits_.h_res[l * g.n_expert + e];
+            const uint64_t off = hits_.slot_off != nullptr ? hits_.slot_off[slot] : (uint64_t) slot * (uint64_t) hits_.blob;
+            if (slot < 0 || off % kUnit != 0 || off / kUnit >= (uint64_t) INT32_MAX) {
+                basalt::log::info("basalt verify", "W4A4 experts off: layer %lld expert %lld at slot %d", (long long) l, (long long) e, slot);
+                return true;
+            }
+            slots[(size_t) (l * g.n_expert + e)] = (int32_t) (off / kUnit);
+            top = std::max<int64_t>(top, (int64_t) (off / kUnit) + 1);
+        }
+    }
+    if (top == 0) return true;
+    if (cudaMalloc((void**) &nvf4_slots_, slots.size() * 4) != cudaSuccess ||
+        basalt::core::device_copy(nvf4_slots_, slots.data(), slots.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
+        err = "verify: the W4A4 expert slot table does not fit";
+        return false;
+    }
+    nvf4::Arena arena;
+    arena.base = hits_.cache_base;
+    arena.unit = (int64_t) kUnit;
+    arena.units = top;
+    if (!nvf4_.init(arena, nvf4_scratch_, max_t_)) {
+        err = "verify: the W4A4 expert tensor maps do not encode";
+        return false;
+    }
+    basalt::log::info("basalt verify", "wide windows' routed experts on the W4A4 NVFP4 kernels");
+    return true;
+}
+
 }  // namespace basalt::core

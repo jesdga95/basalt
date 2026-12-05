@@ -323,10 +323,29 @@ def splice_dense_i8(a) -> None:
     print(f"done: {len(job.rows)} sections, {out.stat().st_size / (1 << 30):.3f} GiB, {time.time() - job.t0:.1f} s -> {out}")
 
 
+def expert_act_record(path: str) -> dict:
+    """--expert-act FILE: the W4A4 expert kernels' activation divisors, {"gate_up": [...], "down": [...]} with one
+    positive finite FP32 divisor per layer each (the calibration's 448 x 6 / max |x| of the routed experts' input and of
+    their SwiGLU product), as meta.expert_act."""
+    try:
+        rec = json.loads(Path(path).read_text())
+    except (OSError, ValueError) as e:
+        die(f"--expert-act {path}: {e}")
+    out = {}
+    for k in ("gate_up", "down"):
+        v = rec.get(k) if isinstance(rec, dict) else None
+        if not isinstance(v, list) or not v or not all(isinstance(x, (int, float)) and math.isfinite(x) and x > 0 for x in v):
+            die(f"--expert-act {path}: {k} must be a list of positive finite numbers")
+        out[k] = [struct.unpack("<f", struct.pack("<f", x))[0] for x in v]
+    if len(out["gate_up"]) != len(out["down"]):
+        die(f"--expert-act {path}: gate_up and down differ in length")
+    return out
+
+
 def splice_head_i8(a) -> None:
-    """--head-i8 --splice BASE --checkpoint DIR --out PACK: BASE (a qwen4exp pack built from DIR) with the head_i8
-    section added: the output head as int8 rows rounded once from DIR's BF16 lm_head. Every other section is copied byte
-    for byte; BASE is never touched."""
+    """--splice BASE --out PACK with --head-i8 --checkpoint DIR and/or --expert-act FILE: BASE (a qwen4exp pack, built
+    from DIR) with the head_i8 section added (the output head as int8 rows rounded once from DIR's BF16 lm_head) and
+    meta.expert_act set. Every other section is copied byte for byte; BASE is never touched."""
     import multiprocessing
     import checkpoint as C
     src, out = Path(a.splice), Path(a.out)
@@ -336,12 +355,16 @@ def splice_head_i8(a) -> None:
         die(f"{out} exists (use --force to overwrite)")
     base = ModelFile(str(src))
     meta = json.loads(base.read("meta"))
-    if C.HeadInt8.SECTION in base.sections or meta.get("head_i8"):
-        die(f"{src} has an int8 head already")
-    try:
-        hd = C.HeadInt8(C.Checkpoint(a.checkpoint))
-    except S.ConvertError as e:
-        die(str(e))
+    hd = None
+    if a.head_i8:
+        if C.HeadInt8.SECTION in base.sections or meta.get("head_i8"):
+            die(f"{src} has an int8 head already")
+        try:
+            hd = C.HeadInt8(C.Checkpoint(a.checkpoint))
+        except S.ConvertError as e:
+            die(str(e))
+    if a.expert_act:
+        meta["expert_act"] = expert_act_record(a.expert_act)
     partial, w = S.stage_pack(out)
     job = Job(w)
     ok = False
@@ -355,8 +378,10 @@ def splice_head_i8(a) -> None:
                 job.file(name, src, off, size)
                 if w.entries[-1][3] != base.sections[name][2]:
                     die(f"section {name}: the copy's SHA-256 differs from {src}'s")
-            job.chunks(hd.SECTION, hd.chunks(pool), hd.total)
-        meta["head_i8"] = hd.record()
+            if hd is not None:
+                job.chunks(hd.SECTION, hd.chunks(pool), hd.total)
+        if hd is not None:
+            meta["head_i8"] = hd.record()
         job.bytes("meta", json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
         w.close()
         ok = True
@@ -1403,6 +1428,9 @@ def main():
                          "both: beside their other copies (with --into PACK --undo-dir DIR, added to a qwen4exp pack "
                          "built from the same checkpoint); only: in place of the layers' Q6_K/Q8_0 projections (the "
                          "indexer's BF16 q and k, the draft layer's Q8_0 and the hyper-connections' BF16 copies stay)")
+    ap.add_argument("--expert-act", metavar="FILE.json",
+                    help="with --splice PACK and --out (and --head-i8): PACK with meta.expert_act, the W4A4 expert "
+                         "kernels' activation divisors {gate_up, down} per layer")
     ap.add_argument("--head-i8", action="store_true",
                     help="with --splice PACK, --checkpoint DIR and --out: PACK plus the head_i8 section (the output head "
                          "as int8 rows, one FP32 scale per row, rounded once from DIR's BF16 lm_head)")
@@ -1463,10 +1491,10 @@ def main():
     if a.experts_mxfp8 and (not a.checkpoint or a.sections_from):
         ap.error("--experts-mxfp8 goes with a gemma4 --checkpoint")
     a.trunk_bf16 = (a.trunk == "bf16")
-    if a.splice and a.head_i8:
-        if a.dense_i8 or not a.checkpoint or not a.out or a.into or a.undo_dir or a.roll_back or a.dspark \
-                or a.dfly or a.drafter or a.gguf or a.sections_from:
-            ap.error("--head-i8 --splice takes --checkpoint and --out")
+    if a.splice and (a.head_i8 or a.expert_act):
+        if a.dense_i8 or (a.head_i8 and not a.checkpoint) or not a.out or a.into or a.undo_dir or a.roll_back \
+                or a.dspark or a.dfly or a.drafter or a.gguf or a.sections_from:
+            ap.error("--splice with --head-i8 (and --checkpoint) or --expert-act takes --out")
         splice_head_i8(a)
         return
     if a.splice:
