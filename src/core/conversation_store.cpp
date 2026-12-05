@@ -2145,6 +2145,8 @@ bool ConversationStore::fits(uint64_t bytes, uint64_t queue_cap) const {
     return room;
 }
 
+ConversationSource conversation_image_source(const SavedConversation& image) { return image_source(image); }
+
 ConversationsToStore conversation_cache_to_store(ConversationCache& cache, ConversationStore& store, int64_t shortest,
                                                  const std::function<bool(const SavedConversation&)>& stored,
                                                  const std::function<bool()>& admitted,
