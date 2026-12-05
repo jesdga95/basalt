@@ -134,6 +134,8 @@ Result QfnEngine::slot_embeddings(int b, const float* rows, int n_rows, int64_t 
     if (pos == 0 && !zero_slot(b, e)) return {Status::Error, e};
     std::vector<VisImg> imgs = vis_slot[(size_t) b].imgs;
     imgs.erase(std::remove_if(imgs.begin(), imgs.end(), [&](const VisImg& im) { return im.start >= pos; }), imgs.end());
+    const std::vector<VisImg> previous_imgs = imgs;
+    const bool previous_rows = vis_slot[(size_t) b].range != 0;
     if ((int) imgs.size() >= kVisMaxImages)
         return {Status::Refused, "the conversation holds " + std::to_string(kVisMaxImages) + " pictures already"};
     imgs.push_back({(int32_t) pos, n_rows, grid.nx, grid.ny});
@@ -153,7 +155,12 @@ Result QfnEngine::slot_embeddings(int b, const float* rows, int n_rows, int64_t 
     const int64_t bad = slot_read(b, r, e);
     embedding_read_ = false;
     sp.embd_rows = nullptr;
-    if (bad != 0) return {Status::Error, e};
+    if (bad != 0) {
+        std::string restore_error;
+        if (!vis_set(b, previous_imgs, previous_rows, restore_error))
+            e += "; restoring image state failed: " + restore_error;
+        return {Status::Error, e};
+    }
     return {};
 }
 
