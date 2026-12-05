@@ -330,7 +330,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     if (o.pcie_frac < 0.0) {
         const double base = 0.55;
         std::string how;
-        const double bw = link_gbps(o.reproducible, how);
+        const double bw = link_gbps(o.reproducible, &how);
         main_link_gbps = bw;
         if (bw > 0.0) {
             o.pcie_frac = pcie_frac_for_gbps(bw, base);
