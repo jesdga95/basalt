@@ -1,0 +1,36 @@
+{
+  "submitter": "3dmark-TSE-HOF.13",
+  "date": "2026-12-05",
+  "commit": "d3ddafb4cd",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5090",
+      "vram_gib": 32,
+      "power_w": 800,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 48.9
+    }
+  ],
+  "ram_gib": 93,
+  "cpu": "AMD EPYC 4585PX, 16 cores",
+  "ram_gbps": 65.7,
+  "os": "Windows",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 16206.0,
+  "prefill_64k_tps": 19541.5,
+  "decode_tps": 899.9,
+  "decode_conv_tps": 556.8,
+  "decode_struct_tps": 1251.4,
+  "decode_prose_tps": 408.3,
+  "accept_conv_pct": 42.0,
+  "accept_struct_pct": 92.2,
+  "accept_prose_pct": 27.2,
+  "draft_len_conv": 4.9,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 4.3,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8",
+  "notes": "3DMark Time Spy Extreme single-GPU HoF #13 (800W RTX 5090)"
+}
