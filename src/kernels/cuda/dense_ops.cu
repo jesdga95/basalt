@@ -1110,7 +1110,7 @@ void candidate_path(const float* lp_rows, int stride, int top, const float* h, c
         std::exit(1);
     }
     const cudaStream_t st = (cudaStream_t) stream;
-    if (pairs != nullptr) {
+    if (pairs != nullptr && n <= 65535) {   // the positions are the pair launch's grid height
         candidate_pairs_kernel<<<dim3((unsigned) top, (unsigned) n), (unsigned) (std::min(top, 32) * 32), 0, st>>>(
             lp_rows, stride, top, h, pred, succ, rank, anchor, pairs);
         candidate_walk_kernel<<<1, 32, 0, st>>>(lp_rows, stride, top, anchor, n, pairs, ids, conf, draw, u_scale, c_scale);

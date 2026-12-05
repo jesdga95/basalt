@@ -374,6 +374,36 @@ int main() {
                     }
             std::printf("candidate_path pairs    cases differing from the walk alone: %d of %d\n", bad, cases);
             if (bad) ++fails;
+            {   // more positions than a grid's height: with a pair buffer it takes the walk alone, the same picks
+                const int LP = 65536, LT = 1, LR = 32;
+                std::vector<float> lpl((size_t) LP * basalt::kernels::kLogprobStride, 0.f);
+                for (int p = 0; p < LP; ++p) {
+                    const int32_t id = (int32_t) (rng() % V);
+                    std::memcpy(&lpl[(size_t) p * basalt::kernels::kLogprobStride + 2], &id, 4);
+                    lpl[(size_t) p * basalt::kernels::kLogprobStride + 3] = 0.1f * nd(rng);
+                }
+                auto hl = randn((size_t) LP * LR, 0.3f);
+                float *dlpl = up(lpl), *dhl = up(hl), *dcl = nullptr, *dpl = nullptr;
+                int32_t* dil = nullptr;
+                cudaMalloc(&dcl, (size_t) LP * 4);
+                cudaMalloc(&dil, (size_t) LP * 4);
+                cudaMalloc(&dpl, basalt::kernels::candidate_path_pair_floats(LP, LT) * 4);
+                std::vector<int32_t> li[2];
+                for (int f = 0; f < 2; ++f) {
+                    cudaMemset(dil, 0xff, (size_t) LP * 4);
+                    basalt::kernels::candidate_path(dlpl, basalt::kernels::kLogprobStride, LT, dhl, dp, ds, LR, da, LP, dil,
+                                                    dcl, {}, S, nullptr, nullptr, f ? dpl : nullptr);
+                    li[f] = down(dil, LP);
+                }
+                const bool d = cudaGetLastError() != cudaSuccess || li[0] != li[1];
+                std::printf("candidate_path pairs    %d positions (past the grid height): %s\n", LP, d ? "FAIL" : "same picks");
+                if (d) ++fails;
+                cudaFree(dlpl);
+                cudaFree(dhl);
+                cudaFree(dcl);
+                cudaFree(dil);
+                cudaFree(dpl);
+            }
             cudaFree(dq_ids);
             cudaFree(dq_p);
             cudaFree(dpairs);
