@@ -101,7 +101,7 @@ __global__ void sigmoid_scale_rows_kernel(float* __restrict__ out, const float* 
 constexpr bool fused_swiglu_q81_enabled() { return true; }
 // rows a shared_expert_multi call runs at once (the products' column cap); a chunk's down input takes its own rows of
 // x's q8_1 (n_ff <= n_embd)
-constexpr int kSharedMultiRows = 64;
+constexpr int kSharedMultiRows = 320;
 // silu(gate) * up into the down projection: one launch where the down rows are int8 (each block quantizes the input
 // itself, the same bits), else the q8_1 kernel and the projection
 void swiglu_down(const NativeSharedWeights& nw, const float* gate, const float* up, float* out, int64_t n_ff,
