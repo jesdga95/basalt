@@ -198,6 +198,9 @@ public:
     /// row each when `rows` holds them): the planner trims draft rows down to it, so a round never captures. `rows` itself:
     /// every row count is captured ahead, or captures on first use.
     virtual int window_rows_class(int rows) const { return rows; }
+    /// False: the draft policies price a window's rows by a fixed model, not by the wall-clock time rounds took, so the window
+    /// widths a request runs (and with them everything counted in windows) do not vary with timing. True: measured.
+    virtual bool timed_windows() const { return true; }
     /// True: the engine shapes this model's rounds by what they measured (serve's batch_plan.hpp): it cuts a round's windows into
     /// groups (GroupPolicy) and lets a round run one row a slot, without drafts (SpecPolicy), where that gave more tokens a ms.
     /// For a model whose cost a row is not smooth in a window's rows (a device-planned tail that holds a few rows). False keeps
