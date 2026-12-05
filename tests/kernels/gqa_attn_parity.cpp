@@ -528,6 +528,16 @@ int main(int argc, char** argv) {
         std::printf("gqa_decode_attn: device first cell at %lld of %lld cells bitwise the host launch: %s\n", (long long) at,
                     (long long) cap2, same ? "yes" : "NO");
         if (!same) ++fails;
+        {   // queries one float past a 16-byte boundary: bitwise the aligned launch
+            float* d_qo = dev<float>((size_t) 8 * NH * HD + 1);
+            ck(cudaMemcpy(d_qo + 1, d_q, (size_t) 8 * NH * HD * 4, cudaMemcpyDeviceToDevice), "copy");
+            basalt::kernels::gqa_decode_attn(d_qo + 1, d_k2, d_v2, NH, NKV, at, 8, d_s2, cap2, d_out, nullptr);
+            ck(cudaMemcpy(h2.data(), d_out, h2.size() * 4, cudaMemcpyDeviceToHost), "copy");
+            const bool same_q = std::memcmp(h1.data(), h2.data(), h1.size() * 4) == 0;
+            std::printf("gqa_decode_attn: queries at a 4-byte offset bitwise the aligned launch: %s\n", same_q ? "yes" : "NO");
+            if (!same_q) ++fails;
+            cudaFree(d_qo);
+        }
         {   // two sequences' windows in one launch (a batch window's segments), each bitwise its own launch
             const int TA = 5, TB = 7;
             std::vector<float> solo((size_t) (TA + TB) * NH * HD), seg(solo.size());

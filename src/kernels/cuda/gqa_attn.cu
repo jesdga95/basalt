@@ -397,7 +397,8 @@ __global__ void __launch_bounds__(128, HD == 128 ? 3 : 1)
         }
     }
     pdl_wait();
-    if (!burst) {
+    // the float4 query loads need a 16-byte aligned base (the rows' offsets are whole multiples of 4 floats)
+    if (!burst || reinterpret_cast<uintptr_t>(q) % 16 != 0) {
         for (int idx = tid; idx < R * HD; idx += 128) {
             const int i = idx / HD, d = idx - i * HD, m = m0 + i;
             const float v = m < M ? q[((int64_t) (m / G) * n_head + kvh * G + m % G) * HD + d] * scale : 0.0f;
