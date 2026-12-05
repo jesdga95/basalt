@@ -38,6 +38,8 @@ struct QsaDecKvPost {
     const float* idx_raw = nullptr;     ///< [n][idx_dim] raw indexer keys; null: no indexer (a dense layer)
     const float* idx_k_norm = nullptr;  ///< [idx_dim]
     float *tail = nullptr, *dead = nullptr, *pooled = nullptr;
+    uint8_t* pooled_fp8 = nullptr;      ///< the pooled keys' E4M3 codes (`--indexer-fp8`); non-null selects this
+                                        ///< over `pooled` - exactly one of the two is set, every slot alike
     int32_t* block_pos = nullptr;
     float* tail_snap = nullptr;         ///< non-null: the tail ((idx_block - 1) * idx_dim) copied here first
     int max_cells = 0;
