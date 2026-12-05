@@ -238,7 +238,7 @@ void DraftPolicy::observe_chances(const float* chance, int t, int accepted) {
     }
 }
 
-void DraftPolicy::observe(bool lookup, int t, int accepted, int match, double round_ms) {
+void DraftPolicy::observe_cost(int t, double round_ms) {
     t = std::clamp(t, 1, kMaxT);
     ++round_;
     if (!timed_) round_ms = shape_[t];
@@ -254,6 +254,11 @@ void DraftPolicy::observe(bool lookup, int t, int accepted, int match, double ro
         base_n_[t] += 1.0;
         seen_[t] = round_;
     }
+}
+
+void DraftPolicy::observe(bool lookup, int t, int accepted, int match, double round_ms) {
+    t = std::clamp(t, 1, kMaxT);
+    observe_cost(t, round_ms);
     if (lookup) {
         const int b = bucket(match);
         ok_[b] = kDecay * ok_[b] + accepted;

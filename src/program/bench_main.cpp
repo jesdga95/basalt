@@ -511,14 +511,18 @@ struct Fixture {
     const char* grammar;  // nullptr: unconstrained; else compact ASCII JSON passed as grammar=...
 };
 
-// Compact JSON-array schema matching struct.ids (200 objects with fixed required keys in order).
-constexpr const char* kStructGrammar =
-    R"({"kind":"json_schema","schema":{"type":"array","items":{"type":"object","properties":{)"
-    R"("id":{"type":"integer"},"name":{"type":"string"},)"
-    R"("category":{"type":"string","enum":["alpha","beta","gamma","delta"]},)"
-    R"("value":{"type":"integer"},"active":{"type":"boolean"},)"
-    R"("tags":{"type":"array","items":{"type":"string"}}},)"
-    R"("required":["id","name","category","value","active","tags"],"additionalProperties":false}}})";
+// Compact JSON-object schema constraining conv.ids (B-tree vs LSM-tree) into a structured multi-field reply.
+constexpr const char* kConvGrammar =
+    R"({"kind":"json_schema","schema":{"type":"object","properties":{)"
+    R"("topic":{"type":"string"},"summary":{"type":"string"},)"
+    R"("comparison":{"type":"array","minItems":4,"items":{"type":"object","properties":{)"
+    R"("dimension":{"type":"string"},"btree_behavior":{"type":"string"},)"
+    R"("lsm_tree_behavior":{"type":"string"},)"
+    R"("winner":{"type":"string","enum":["btree","lsm_tree","depends"]}},)"
+    R"("required":["dimension","btree_behavior","lsm_tree_behavior","winner"],"additionalProperties":false}},)"
+    R"("btree_worked_example":{"type":"string"},"lsm_tree_worked_example":{"type":"string"}},)"
+    R"("required":["topic","summary","comparison","btree_worked_example","lsm_tree_worked_example"],)"
+    R"("additionalProperties":false}})";
 
 // Same content and order as the standard decode set; sampling keys as a server config sends them.
 // "grammar" is opt-in (-t grammar) so default and --community runs stay comparable.
@@ -526,7 +530,7 @@ const Fixture kDecode[] = {
     {"conv", "conv.ids", 1200, 0.6, nullptr},
     {"struct", "struct.ids", 8192, 0.0, nullptr},
     {"prose", "prose.ids", 1200, 0.6, nullptr},
-    {"grammar", "struct.ids", 8192, 0.0, kStructGrammar},
+    {"grammar", "conv.ids", 2048, 0.0, kConvGrammar},
 };
 constexpr size_t kDecodeCount = std::size(kDecode);
 constexpr long long kPrefillBase = 16384;   // the base body's depth in tokens

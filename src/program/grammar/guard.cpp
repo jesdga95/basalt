@@ -332,10 +332,10 @@ int Guard::propose_drafts(int max_k, int32_t* out) const {
 }
 
 Guard::DraftRefinement Guard::refine_drafts(int32_t* drafts, int n_in, int max_k, bool allow_append,
-                                            bool allow_extend, bool record_stats) {
+                                            bool allow_extend, bool record_stats, int max_extend_kept) {
     if (n_in < 0) n_in = 0;
     if (max_k < 0) max_k = 0;
-    DraftRefinement res{n_in, false, false};
+    DraftRefinement res{n_in, n_in, false, false};
     if (!on_ || drafts == nullptr || (n_in == 0 && max_k == 0)) return res;
     auto check_ban_only = [&]() -> int {
         bool after = state_.after_header;
@@ -353,7 +353,7 @@ Guard::DraftRefinement Guard::refine_drafts(int32_t* drafts, int n_in, int max_k
     if (!has_grammar_) {
         if (!ban_think_ || n_in == 0) return res;
         const int kept = check_ban_only();
-        res.n = kept;
+        res.n = res.kept = kept;
         res.pruned = kept < n_in;
         if (record_stats && res.pruned) drafts_pruned_ += (int64_t) (n_in - kept);
         return res;
@@ -383,7 +383,7 @@ Guard::DraftRefinement Guard::refine_drafts(int32_t* drafts, int n_in, int max_k
         if (state_.st.has_patterns() || state_.st.tail_size() > 64) {
             if (!ban_think_) return res;
             const int kept = check_ban_only();
-            res.n = kept;
+            res.n = res.kept = kept;
             res.pruned = kept < n_in;
             if (record_stats && res.pruned) drafts_pruned_ += (int64_t) (n_in - kept);
             return res;
@@ -393,10 +393,12 @@ Guard::DraftRefinement Guard::refine_drafts(int32_t* drafts, int n_in, int max_k
     State cur = state_;
     int kept = 0;
     while (kept < n_in && feed_state(cur, drafts[kept])) ++kept;
+    res.kept = kept;
     res.pruned = kept < n_in;
     if (record_stats && res.pruned) drafts_pruned_ += (int64_t) (n_in - kept);
     int added = 0;
-    if (allow_append && kept < max_k && (kept == 0 || allow_extend)) {
+    const bool can_extend = allow_extend && (max_extend_kept < 0 || kept <= max_extend_kept);
+    if (allow_append && kept < max_k && (kept == 0 || can_extend)) {
         added = propose_from(cur, max_k - kept, drafts + kept);
         if (added > 0) {
             res.added = true;
@@ -409,12 +411,12 @@ Guard::DraftRefinement Guard::refine_drafts(int32_t* drafts, int n_in, int max_k
     return res;
 }
 
-int Guard::scan(const int32_t* out, int rows, int first) {
+int Guard::scan(const int32_t* out, int rows, int first, bool count_window) {
     const auto t0 = std::chrono::steady_clock::now();
     int miss = -1;
     for (int t = first; t < rows; ++t)
         if (!feed(out[t])) { miss = t; break; }
-    ++windows_;
+    if (count_window) ++windows_;
     if (miss >= 0) ++misses_;
     ns_ += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
     return miss;

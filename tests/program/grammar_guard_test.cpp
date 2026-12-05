@@ -1080,39 +1080,57 @@ int run_grammar_guard_test() {
             auto rb = gb.refine_drafts(bd, 3, 4, true, true);
             CHECK(rb.pruned && !rb.added && rb.n == 1 && bd[0] == 4);
         }
-        // 6) basalt-bench `-t grammar` schema: matches struct.ids output and yields forced key continuations
+        // 6) basalt-bench `-t grammar` schema: matches conv.ids multi-field JSON schema, tests kept/max_extend_kept
+        //    gating, and verifies scan(..., count_window=false) does not double-count windows after redraw().
         {
             const PackVocab cpv = load_chars();
             const std::string bench_schema =
-                R"({"kind":"json_schema","schema":{"type":"array","items":{"type":"object","properties":{)"
-                R"("id":{"type":"integer"},"name":{"type":"string"},)"
-                R"("category":{"type":"string","enum":["alpha","beta","gamma","delta"]},)"
-                R"("value":{"type":"integer"},"active":{"type":"boolean"},)"
-                R"("tags":{"type":"array","items":{"type":"string"}}},)"
-                R"("required":["id","name","category","value","active","tags"],"additionalProperties":false}}})";
+                R"({"kind":"json_schema","schema":{"type":"object","properties":{)"
+                R"("topic":{"type":"string"},"summary":{"type":"string"},)"
+                R"("comparison":{"type":"array","minItems":4,"items":{"type":"object","properties":{)"
+                R"("dimension":{"type":"string"},"btree_behavior":{"type":"string"},)"
+                R"("lsm_tree_behavior":{"type":"string"},)"
+                R"("winner":{"type":"string","enum":["btree","lsm_tree","depends"]}},)"
+                R"("required":["dimension","btree_behavior","lsm_tree_behavior","winner"],"additionalProperties":false}},)"
+                R"("btree_worked_example":{"type":"string"},"lsm_tree_worked_example":{"type":"string"}},)"
+                R"("required":["topic","summary","comparison","btree_worked_example","lsm_tree_worked_example"],)"
+                R"("additionalProperties":false}})";
             Guard g(cpv);
             CHECK(g.begin(bench_schema, nullptr, 0, err));
-            // After opening quote of required key "id" (past optional JSON whitespace), "id\"" is forced
-            CHECK(scan_text(g, "[{\"") == -1);
+            // After opening quote of required key "topic", "topic\"" is forced.
+            CHECK(scan_text(g, "{\"") == -1);
             int32_t d[8] = {};
             const auto r = g.refine_drafts(d, 0, 8, true, true);
-            CHECK(r.added && r.n == 3);
+            CHECK(r.added && r.kept == 0 && r.n == 6);
             std::string forced;
             for (int i = 0; i < r.n; ++i) forced += cpv.vocab->bytes(d[i]);
-            CHECK(forced == "id\"");
-            // After opening quote of required key "category", "category\"" is forced (capped at 8 tokens)
-            CHECK(scan_text(g, "id\":1,\"name\":\"item_1\",\"") == -1);
-            const auto r2 = g.refine_drafts(d, 0, 8, true, true);
-            CHECK(r2.added && r2.n == 8);
+            CHECK(forced == "topic\"");
+            // Prefix confidence gating: with 2 surviving drafts ('t', 'o'), max_extend_kept=1 suppresses extension
+            // while keeping the 2 legal drafts; max_extend_kept=2 allows extending "pic\"".
+            int32_t d2[8] = {'t' - 32, 'o' - 32};
+            const auto r_gate = g.refine_drafts(d2, 2, 8, true, true, false, 1);
+            CHECK(!r_gate.pruned && !r_gate.added && r_gate.kept == 2 && r_gate.n == 2);
+            const auto r_ext = g.refine_drafts(d2, 2, 8, true, true, false, 2);
+            CHECK(!r_ext.pruned && r_ext.added && r_ext.kept == 2 && r_ext.n == 6);
             std::string forced2;
-            for (int i = 0; i < r2.n; ++i) forced2 += cpv.vocab->bytes(d[i]);
-            CHECK(forced2 == "category");
-            // Verify a complete two-object struct.ids sample is accepted end-to-end
+            for (int i = 0; i < r_ext.n; ++i) forced2 += cpv.vocab->bytes(d2[i]);
+            CHECK(forced2 == "topic\"");
+            // Post-redraw scan continuation: count_window=false advances grammar without incrementing windows().
+            const int64_t w0 = g.windows();
+            const int32_t bad_and_forced[4] = {'x' - 32, 'o' - 32, 'p' - 32, 'i' - 32};
+            CHECK(g.scan(bad_and_forced, 4, 0, true) == 0 && g.windows() == w0 + 1);
+            Draws dr{{'t' - 32}, {}, {}};
+            int32_t tok = -1;
+            CHECK(g.redraw({}, dr.draw(), dr.read(), tok) == Redraw::drawn && tok == 't' - 32);
+            CHECK(g.scan(bad_and_forced, 4, 1, false) == -1 && g.windows() == w0 + 1);
+            // Verify a complete schema-compliant reply (with 4 comparison items) is accepted end-to-end.
             Guard g2(cpv);
             CHECK(g2.begin(bench_schema, nullptr, 0, err));
+            const std::string item =
+                R"({"dimension":"d","btree_behavior":"b","lsm_tree_behavior":"l","winner":"depends"})";
             const std::string sample =
-                R"([{"id":1,"name":"item_1","category":"alpha","value":7,"active":false,"tags":["t1","t2"]},)"
-                R"({"id":2,"name":"item_2","category":"beta","value":14,"active":true,"tags":["t1","t2"]}])";
+                R"({"topic":"t","summary":"s","comparison":[)" + item + "," + item + "," + item + "," + item +
+                R"(],"btree_worked_example":"be","lsm_tree_worked_example":"le"})";
             CHECK(scan_text(g2, sample) == -1);
             const int32_t eos[] = {98};
             CHECK(g2.scan(eos, 1, 0) == -1);

@@ -891,11 +891,26 @@ public:
     void fill_drafts(int T, bool from_sfx) {
         for (int i = 1; i < T; ++i) window[(size_t) i] = from_sfx ? sbuf_[(size_t) i - 1] : drafts_[(size_t) i - 1];
         own_drafts_ = !from_sfx;
+        grammar_mutated_ = false;
     }
     bool window_held() const { return false; }
+    bool is_tree_draft() const { return n_draft_ > 0 && conf_[0] > 1.5f; }
+    int grammar_extend_limit(int n_in, bool from_sfx, int sfx_match) const {
+        int lim = 0;
+        double joint = 1.0;
+        for (; lim < n_in; ++lim) {
+            joint *= from_sfx ? rt_.policy->lookup_rate(sfx_match) : rt_.policy->chance_rate(conf_[(size_t) lim]);
+            if (joint < 0.60) break;
+        }
+        return lim;
+    }
     // Sessions returning copy_drafts() == false are pruning-only under grammars by design (no forced appends).
     bool can_grammar_draft() const { return rt_.session().copy_drafts(); }
-    void note_grammar_draft(bool added) { if (added) own_drafts_ = false; }
+    void note_grammar_draft(bool pruned, bool added) {
+        if (added) own_drafts_ = false;
+        if (pruned || added) grammar_mutated_ = true;
+    }
+    bool can_continue_after_redraw(bool greedy) const { return tree_acc_ < 0 && (!own_drafts_ || greedy); }
     // the window's positions backed from the KV pool; a pool that stays short ends the reply on kv_stop
     int before_window(int T, int64_t at) {
         const int b = rt_.active_slot();
@@ -929,7 +944,7 @@ public:
         d.history_len = hist_n;
         req_sp.counter = draws_;
         tree_acc_ = -1;
-        if (T > 1 && !tail_only && own_drafts_ && ppl == nullptr) d.tree_accepted = &tree_acc_;
+        if (T > 1 && !tail_only && own_drafts_ && !grammar_mutated_ && ppl == nullptr) d.tree_accepted = &tree_acc_;
         const basalt::model::Result r = rt_.session().decode_window(d);
         if (r.ok() && tree_acc_ >= 0)
             for (int i = 1; i <= tree_acc_; ++i) window[(size_t) i] = outv[(size_t) i - 1];
@@ -950,6 +965,7 @@ public:
         return a;
     }
     int tree_acc_ = -1;
+    bool grammar_mutated_ = false;
     bool resample_row(int row, int64_t, const std::vector<float>& bias, int32_t& tok, std::string& e) {
         const basalt::model::Result r = rt_.session().resample_row(row, bias.data(), tok);
         if (!r.ok()) e = r.message;
@@ -963,9 +979,9 @@ public:
         hold = false;
         return true;
     }
-    void note_draft_probs(bool from_sfx) {
-        if (from_sfx) window_conf_.clear();
-        else window_conf_.assign(conf_.begin(), conf_.begin() + n_draft_);
+    void note_draft_probs(bool from_sfx, int n_neural) {
+        if (from_sfx || n_neural <= 0) window_conf_.clear();
+        else window_conf_.assign(conf_.begin(), conf_.begin() + std::min(n_neural, n_draft_));
     }
     void stamp_before_commit() {}
     // each row's pick is the draw of its own index, whatever the width of the window
@@ -1045,12 +1061,18 @@ public:
     }
     bool window_parts(basalt::core::WindowParts& p) const { return rt_.session().window_parts(p); }
     bool window_cold() const { return rt_.session().window_cold(); }
-    void observe_policy(bool from_sfx, int T, int a, int sfx_match, Clock::time_point round0) {
+    void observe_policy(bool from_sfx, bool from_grammar, int n_neural, int T, int a, int sfx_match, Clock::time_point round0) {
         if (ppl != nullptr) return;   // a quality gate's windows are forced, not drafted
         const basalt::model::ModelSession& s = rt_.session();
         const double ms = s.window_cold() ? 0.0 : std::chrono::duration<double, std::milli>(Clock::now() - round0).count() - s.window_capture_ms();
-        if (from_sfx) rt_.policy->observe(true, T, a, sfx_match, ms);
-        else rt_.policy->observe_window(window_conf_.data(), T, a, ms);
+        if (!from_grammar) {
+            if (from_sfx) rt_.policy->observe(true, T, a, sfx_match, ms);
+            else rt_.policy->observe_window(window_conf_.data(), T, a, ms);
+        } else {
+            rt_.policy->observe_cost(T, ms);
+            if (!from_sfx && n_neural > 0 && (int) window_conf_.size() >= n_neural)
+                rt_.policy->observe_chances(window_conf_.data(), n_neural + 1, std::min(a, n_neural));
+        }
     }
     void mark_after_window() {}
     void mark_loop_end() {}
