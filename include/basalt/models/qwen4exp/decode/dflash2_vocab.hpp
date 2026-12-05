@@ -17,7 +17,8 @@ enum class Dflash2Head { Whole, Screen, Listed };
 /// The head's mode from what the planner and bind both know: the pack's draft vocabulary of `list_bytes` (0: none), a
 /// Q8_0 head (`q80`; the planner, which does not know the head's type, passes true), whether the rows-by-id kernel reads
 /// it (`rows`) and whether the 2-bit screen does (`screen`).  A list's presence decides Listed: bind refuses a list it
-/// cannot read, so it never takes the screen the planner did not reserve.
+/// cannot read (of any size, a wrong one included) rather than treating it as absent, so it never takes the screen the
+/// planner did not reserve.
 inline Dflash2Head dflash2_head_mode(uint64_t list_bytes, bool q80, bool rows, bool screen) {
     if (!q80) return Dflash2Head::Whole;
     if (list_bytes > 0 && rows) return Dflash2Head::Listed;
@@ -93,7 +94,8 @@ public:
         ++at_;
     }
 
-    /// A prompt: its latest kPromptRows tokens the rows lack (marked 3 while counted), noted from the first of them.
+    /// A prompt: its latest kPromptRows tokens the rows lack at entry (marked 3 while counted), noted in prompt order;
+    /// no other token takes a row, so a prompt takes at most kPromptRows.
     void note_prompt(const int32_t* ids, int64_t n) {
         const int64_t nv = (int64_t) scored_.size();
         int64_t from = 0, distinct = 0;
@@ -104,9 +106,12 @@ public:
             scored_[(size_t) t] = 3;
             ++distinct;
         }
-        for (int64_t i = from; i < n; ++i)
-            if (ids[i] >= 0 && ids[i] < nv && scored_[(size_t) ids[i]] == 3) scored_[(size_t) ids[i]] = 0;
-        for (int64_t i = from; i < n; ++i) note(ids[i]);
+        for (int64_t i = from; i < n; ++i) {
+            const int32_t t = ids[i];
+            if (t < 0 || t >= nv || scored_[(size_t) t] != 3) continue;
+            scored_[(size_t) t] = 0;
+            note(t);
+        }
     }
 
     /// The rows noted since the last upload, copied into `stage` (kRows ids, each at its ring position); nothing while
