@@ -432,6 +432,11 @@ The int8 W8A8 prompt GEMM in src/prefill/i8_gemm.cu adapts ninfer's row-scaled A
 (src/ops/linear/kernels/fp8/fp8_a8_tma_mma.cuh, fp8_a8_mma_common.cuh, fp8_schedule.cuh) to the int8 tensor cores.
 Licensed under the Apache License, Version 2.0, reproduced above.
 
+The Qwen4 decode windows' dense projections and verify head (src/models/qwen4exp/kernels/dense_w8a8.cu) run on that same
+GEMM, following ninfer's row-scaled A8 projection and FP8 head (fp8_a8_tma_mma.cuh, rowwise_routes.cuh): per-token activation
+scales, per-row weight scales, the scales applied once to the accumulator. Licensed under the Apache License, Version 2.0,
+reproduced above.
+
 The Qwen4 MTP draft rule (DraftRule and DraftRuleAdapt in include/basalt/core/draft_cum.hpp) ports ninfer's
 speculative controller (src/models/common/speculative/controller.cpp, commit 85ccbb83): the survival estimate by
 draft depth under a Beta(2.4, 1) prior with its decays, the log-odds blend of that survival with a draft's own
