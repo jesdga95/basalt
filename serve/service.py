@@ -2223,6 +2223,7 @@ class Service:
                             dl = window_tokens / windows if windows else None
                             self.history.append({
                                 "id": f"r_{account.requests_done:04d}", "path": path, "slot": self._slot_of(st),
+                                "gpu": getattr(self, "gpu_index", 0),
                                 "time": started, "duration_s": round(now_done - started, 1), "finish": finish,
                                 "prompt_tokens": seen, "reused": last.get("reused"), "output_tokens": n,
                                 "prompt_ms": last.get("prompt_ms"),
@@ -2495,6 +2496,7 @@ class Service:
                             dl = window_tokens / windows if windows else None
                             self.history.append({
                                 "id": f"r_{account.requests_done:04d}", "path": path, "slot": self._slot_of(st),
+                                "gpu": getattr(self, "gpu_index", 0),
                                 "time": started, "duration_s": round(time.time() - started, 1), "finish": finish,
                                 "prompt_tokens": seen, "reused": last.get("reused"), "output_tokens": n,
                                 "prompt_ms": last.get("prompt_ms"),

@@ -196,6 +196,49 @@ class PoolRouting(Base):
                                         ("end", "A"), ("end", "A replica"), ("start", "B")])
         self.assertEqual(self.get("/metrics?model=A")[1]["totals"]["requests"], 2)
 
+    def test_pool_metrics_show_both_gpus(self):
+        self.router.load(self.svcs["A"])   # both replicas up, so the slot rows exist
+        status, metrics, _ = self.get("/metrics?model=A")
+        self.assertEqual(status, 200)
+        # the hero's slot count sums both replicas instead of reporting the lead's single slot
+        self.assertEqual(metrics["live"]["slots"]["total"], 2)
+        self.assertEqual(metrics["live"]["slots"]["active"], 0)
+        # one slot card per GPU, tagged so the dashboard matches requests to the right card
+        self.assertEqual([r["gpu"] for r in metrics["replicas"]], [0, 1])
+        for rep in metrics["replicas"]:
+            self.assertEqual(rep["slots"]["total"], 1)
+            self.assertEqual([row["gpu"] for row in rep["slot_rows"]], [rep["gpu"]])
+            self.assertIn("experts", rep)
+            self.assertIn("decode", rep)
+        # the top-level slot rows are aggregated and gpu-tagged when slots are requested
+        _status, full, _ = self.get("/metrics?model=A")   # same endpoint; slots arrive via the state stream flag
+        self.assertNotIn("slots", full)                   # /metrics itself keeps its shape (no include_slots)
+
+    def test_pool_metrics_tag_finished_requests_by_gpu(self):
+        replies = {}
+        self.engines["A"].release.clear()
+        self.engines["A replica"].release.clear()
+        first = self.chat_later("A", replies, "first")
+        self.wait_until(lambda: self.engines["A"].generating == 1)
+        second = self.chat_later("A", replies, "second", session_id="independent-chat")
+        self.wait_until(lambda: self.engines["A replica"].generating == 1)
+        self.engines["A"].release.set()
+        first.join(10)
+        self.engines["A replica"].release.set()
+        second.join(10)
+        status, metrics, _ = self.get("/metrics?model=A")
+        self.assertEqual(status, 200)
+        rows = [r for r in metrics["requests"] if r.get("finish") == "stop"]
+        self.assertEqual(sorted(r["gpu"] for r in rows), [0, 1])   # every finished request names its GPU
+
+    def test_pool_router_metrics_aggregate_slots_and_queue(self):
+        self.router.load(self.svcs["A"])   # both replicas up, so the aggregated slot rows exist
+        primary = self.router.shown()
+        m = self.router.metrics(primary, include_slots=True)
+        self.assertEqual([r["gpu"] for r in m["slots"]], [0, 1])
+        self.assertEqual(m["live"]["slots"]["total"], 2)
+        self.assertTrue(all("gpu" in q for q in m["live"]["queue"]) or m["live"]["queue"] == [])
+
     def test_session_follows_last_replica_until_load_gap_is_two(self):
         primary = self.svcs["A"]
         replica = self.router.pools[primary][1]

@@ -254,6 +254,18 @@ function drawExperts(eng, r, peers) {
   const held = num(eng.expert_slots) && num(eng.expert_total) ? `${fmt(eng.expert_slots)} of ${fmt(eng.expert_total)} experts held in VRAM slots` : "";
   $("#exp-leg").title = [spill ? "SSD in use" : resident ? "All in VRAM" : "Where the last request's expert lookups were served", held].filter(Boolean).join("\n");
   html($("#exp-leg"), legend(tiers));
+  // pool mode: one line per GPU, the experts held there and where the sampled experts live
+  const reps = M.replicas || [];
+  const eg = $("#exp-gpus");
+  if (eg) {
+    eg.hidden = reps.length < 2;
+    if (reps.length >= 2) html(eg, reps.map(rp => {
+      const e = rp.experts || {}, names = ["VRAM", "Peer", "RAM", "SSD"];
+      const held = num(e.expert_slots) && num(e.expert_total) && e.expert_total > 0 ? `${fmt(e.expert_slots)}/${fmt(e.expert_total)}` : "-";
+      const split = e.tier_pct ? e.tier_pct.map((p, i) => p > 0 ? `${names[i]} ${Math.round(p * 100)}%` : "").filter(Boolean).join(" · ") : "";
+      return `<div style="display:flex;gap:8px;justify-content:space-between;font-size:11px"><span>GPU ${esc(rp.gpu)}</span><b>${held}</b><span style="opacity:.75">${split}</span></div>`;
+    }).join(""))
+  }
   const map = M.experts_map;
   const gb = spill ? `${(spill.bytes / 1024 ** 3).toFixed(1)} GiB` : "";
   html($("#exp-key"), spill ? `<span class="warn"><b>${spill.experts} experts on SSD (${gb})</b> · free ${gb} RAM</span>`
@@ -324,8 +336,9 @@ const accept = s => s.drafts_offered > 20 ? Math.round(s.drafts_accepted / s.dra
 const prefixHit = s => num(s.reused) && s.prompt_tokens > 0 ? Math.round(s.reused / s.prompt_tokens * 100) : null;
 const ACC_NOTE = "Drafts accepted over offered, of the slot's current or last request";
 const drafts = s => num(s.drafts_offered) || num(s.draft_len);     // a model with no drafting has no figures to show
-// a slot's requests; a request the server did not place in a slot ran in the only one
-const mine = (reqs, s) => reqs.filter(r => r.slot === s.id || (r.slot == null && s.id === 0));
+// a slot's requests; in pool mode every row is gpu-tagged, so a request matches only on its own card
+const mine = (reqs, s) => s.gpu != null ? reqs.filter(r => r.gpu === s.gpu && (r.slot === s.id || (r.slot == null && s.id === 0)))
+  : reqs.filter(r => r.slot === s.id || (r.slot == null && s.id === 0));
 function slotRows(rows, series, all = rows) {
   if (all === rows && rows.length > 4) {   // past 4 slots, two columns of compact rows
     const h = Math.ceil(rows.length / 2);
@@ -432,7 +445,7 @@ function slotStrip(s, series, max) {
 function slotCard(s, series, reqs, max, size, want) {
   const run = s.is_processing, X = slotSections(s, series, reqs, size), gap = "<section></section>";
   // "Slot 1 · OpenAI · chat", the API name in orange while the slot runs, then the request's endpoint; the state word is the tooltip
-  const head = `<header title="Slot ${s.id + 1} · ${slotWord(s)}"><b>Slot ${s.id + 1}</b><span class="sep">·</span><span class="${run ? "hot" : ""}">${esc(API[s.api] || s.api || slotWord(s))}</span>`
+  const head = `<header title="Slot ${s.id + 1} · ${slotWord(s)}"><b>${s.gpu != null ? `GPU ${esc(s.gpu)} · ` : ""}Slot ${s.id + 1}</b><span class="sep">·</span><span class="${run ? "hot" : ""}">${esc(API[s.api] || s.api || slotWord(s))}</span>`
     + `${X.where ? `<span class="sep">·</span><span>${esc(ep(X.where))}</span>` : ""}</header>`;
   // a section another slot shows and this one lacks keeps its column, empty, so the cards line up
   const body = X.request + X.context + (want.draft ? X.drafting || gap : "") + (want.hit ? X.experts || gap : "") + (size === "full" ? X.history : "");
@@ -464,18 +477,18 @@ function drawSlots(all, allSeries, reqs, total) {
 }
 
 /* ---- Requests: queue and history | tokens per request | last and best, cache | totals ---- */
-function requestsPane(live, reqs, multi) {
+function requestsPane(live, reqs, multi, multiGpu) {
   const rows = [];
   if (!multi && (live.state === "reading" || live.state === "generating"))
     rows.push({ t: Date.now() / 1000 - (live.elapsed_s || 0), id: "Running", path: "", out: live.generated, tps: live.tok_s, dur: live.elapsed_s, live: true });
-  reqs.forEach(r => rows.push({ t: r.time, id: r.id, slot: r.slot, path: r.path, out: r.output_tokens, tps: r.decode_tok_s, dur: r.duration_s, finish: r.finish }));
+  reqs.forEach(r => rows.push({ t: r.time, id: r.id, gpu: r.gpu, slot: r.slot, path: r.path, out: r.output_tokens, tps: r.decode_tok_s, dur: r.duration_s, finish: r.finish }));
   if (!rows.length) return `<div class="qnone">No requests yet</div>`;
-  return `<table><thead><tr><th>Time</th><th>ID</th>${multi ? "<th>Slot</th>" : ""}<th>Endpoint</th><th class="r">Output</th><th class="r">Rate</th><th class="r">Duration</th></tr></thead><tbody>`
+  return `<table><thead><tr><th>Time</th><th>ID</th>${multi ? `<th>${multiGpu ? "GPU · Slot" : "Slot"}</th>` : ""}<th>Endpoint</th><th class="r">Output</th><th class="r">Rate</th><th class="r">Duration</th></tr></thead><tbody>`
     + rows.map(r => {
       // a request that did not simply stop is marked on its id, with the reason
       const odd = r.finish && r.finish !== "stop" ? (r.finish === "error" ? "err" : "warn") : "";
       return `<tr${r.live ? ` class="live"` : ""}><td>${clock(r.t * 1000)}</td><td class="${odd}">${esc(r.id)}${odd ? ` · ${esc(r.finish)}` : ""}</td>`
-        + (multi ? `<td class="dim">${num(r.slot) ? `s${r.slot + 1}` : "-"}</td>` : "")
+        + (multi ? `<td class="dim">${multiGpu && num(r.gpu) ? `g${r.gpu}·` : ""}${num(r.slot) ? `s${r.slot + 1}` : "-"}</td>` : "")
         + `<td>${r.live ? "-" : esc(ep(r.path))}</td><td class="r">${num(r.out) ? fmt(r.out) : "-"}</td><td class="r">${num(r.tps) ? r.tps.toFixed(1) : "-"}</td>`
         + `<td class="r">${num(r.dur) ? `${r.dur.toFixed(1)} s` : "-"}</td></tr>`;
     }).join("") + `</tbody></table>`;
@@ -485,9 +498,10 @@ function queuePane(live) {
   const q = live.queue || [], n = live.queued || 0;
   if (!n && !q.length) return `<div class="qnone">Queue empty · no request is waiting</div>`;
   const toks = q.reduce((t, r) => t + (num(r.prompt_tokens) ? r.prompt_tokens : 0), 0);
+  const gpu = q.some(r => r.gpu != null);   // router-level waiting rows carry no gpu and show "-"
   return `<div class="qsum"><span><b>${fmt(Math.max(n, q.length))}</b> prompt${Math.max(n, q.length) === 1 ? "" : "s"} waiting</span><span><b>${fmt(toks)}</b> tok to read</span></div>`
-    + `<table><thead><tr><th>API</th><th class="r">Prompt tok</th><th class="r">Waiting</th></tr></thead><tbody>`
-    + q.map(r => `<tr><td>${esc(API[r.api] || r.api || "-")}</td><td class="r">${num(r.prompt_tokens) ? fmt(r.prompt_tokens) : "-"}</td><td class="r">${mss(r.waited_s || 0)}</td></tr>`).join("")
+    + `<table><thead><tr>${gpu ? "<th>GPU</th>" : ""}<th>API</th><th class="r">Prompt tok</th><th class="r">Waiting</th></tr></thead><tbody>`
+    + q.map(r => `<tr>${gpu ? `<td>${r.gpu != null ? esc(r.gpu) : "-"}</td>` : ""}<td>${esc(API[r.api] || r.api || "-")}</td><td class="r">${num(r.prompt_tokens) ? fmt(r.prompt_tokens) : "-"}</td><td class="r">${mss(r.waited_s || 0)}</td></tr>`).join("")
     + `</tbody></table>`;
 }
 // stacked columns, one per recent request, oldest first: prompt read (the uncached part) / generated, scaled to the largest
@@ -529,19 +543,25 @@ function cacheList(conv, live) {
     + (refused ? kv("Parking refused", fmt(conv.refused)) : "")
     + (num(conv.restored) && cached(conv, live) ? kv("Last restore", `${fmt(conv.restored)} tok${num(conv.restored_ms) ? ` in ${Math.round(conv.restored_ms)} ms` : ""}`) : "") + `</dl>`;
 }
-function sessionList(t) {
+function sessionList(t, reps) {
   const n = t && num(t.requests) ? t : null;
   return `<h3>Totals</h3><dl class="kv">`
     + (n ? kv("Requests served", fmt(n.requests)) + kv("Tokens written", fmt(n.written)) + kv("Prompt tokens", fmt(n.prompt)) + kv("Reused from cache", fmt(n.reused))
       + kv("Time reading", dur(n.prompt_ms)) + kv("Time generating", dur(n.decode_ms))
       + kv("Average decode", n.decode_ms > 0 ? `${(n.written / (n.decode_ms / 1000)).toFixed(1)} <span class="u">tok/s</span>` : "-")
       + kv("Average read", n.prompt_ms > 0 ? `${fmt((n.prompt - n.reused) / (n.prompt_ms / 1000))} <span class="u">tok/s</span>` : "-")
-      + kv("Uptime", uptime()) : kv("Requests served", "-")) + `</dl>`;
+      + kv("Uptime", uptime()) : kv("Requests served", "-"))
+    + (reps || []).map(rp => {
+        const d = rp.decode || {};
+        return num(d.decode_tokens)
+          ? `<div title="Decode time ${dur((d.decode_busy_s || 0) * 1000)} since engine start"><dt>GPU ${esc(rp.gpu)} decoded</dt><dd>${big(d.decode_tokens)} <span class="u">tok</span></dd></div>`
+          : "";
+      }).join("") + `</dl>`;
 }
 function drawReq(live, reqs, total) {
-  html($("#p-req"), `<div class="rq"><div class="rq-main"><h3>Queue</h3>${queuePane(live)}<h3>Recent requests</h3>${requestsPane(live, reqs, total > 1)}</div>`
+  html($("#p-req"), `<div class="rq"><div class="rq-main"><h3>Queue</h3>${queuePane(live)}<h3>Recent requests</h3>${requestsPane(live, reqs, total > 1, (M.replicas || []).length > 1)}</div>`
     + `<div class="rq-side chart">${ctxHistory(reqs)}</div><div class="rq-side fixed">${lastList(reqs, M.best || {})}${cacheList(M.conversation, live)}</div>`
-    + `<div class="rq-side fixed">${sessionList(M.totals)}</div></div>`);
+    + `<div class="rq-side fixed">${sessionList(M.totals, M.replicas)}</div></div>`);
 }
 
 /* ---- Hardware: 1-2 cards get the rich columns, 3-4 the compact ones, 5+ a table; the System column at the right ---- */
