@@ -122,8 +122,8 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                 if (n.ends_with(tail)) return true;
             return false;
         };
-        basalt::prefill::Prefill::set_weight_forms(!holds("attn_output.weight") && !holds("ssm_out.weight"),
-                                                   !hc_fp8 && !holds("hc_attn_down.weight"));
+        o.native_dense = !holds("attn_output.weight") && !holds("ssm_out.weight");
+        o.hc_bf16 = !hc_fp8 && !holds("hc_attn_down.weight");
         basalt::core::NativeDense::set_served_elsewhere(std::move(i8_names));
     }
     const basalt::core::PackFiles pack_files = basalt::core::PackFiles::from(srcs);

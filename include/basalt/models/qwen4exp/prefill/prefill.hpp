@@ -104,9 +104,6 @@ public:
     static constexpr int64_t kStreamAllMinDefault = 2048;
     static constexpr int64_t kStreamAllMinPeer = 6144;
     static void set_stream_all_min(int64_t tokens);
-    /// The forms the pack's weights are in, from its sections: the dense projections as native GGUF blocks (no int8 copy),
-    /// the hyper-connection matrices as BF16 (no int8 or FP8 copy).  Before the layout is sized.
-    static void set_weight_forms(bool native_dense, bool hc_bf16);
 
     /// The streamed ring's depth for the layouts made from now on (`relayout`, `bytes_needed`, `ring_slots_for`); at
     /// most the one `init` laid out.  A shallower ring takes fewer of the lent cache slots.
