@@ -18,6 +18,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/progress.hpp"
+#include "basalt/core/window_sync.hpp"
 #include "basalt/ggml/ggml.h"
 #include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
@@ -633,7 +634,7 @@ public:
         // card 0's last layer's host share lands here, on its own card, before its state rotates to the head card:
         // the joiner thread waits on its word, and its read ahead stops at that word too
         if (!join_moe(err)) return false;
-        if (ra_stream_ && cudaStreamSynchronize(ra_stream_) != cudaSuccess) {
+        if (ra_stream_ && core::window_sync::host_sync(ra_stream_) != cudaSuccess) {
             err = "ernie55: the read aheads did not stop";
             return false;
         }
@@ -662,12 +663,12 @@ public:
             const size_t n = std::min(cut_slice_bytes_, bytes - off);
             if (off) {   // the last slice's upload must have read the staging before this slice overwrites it
                 const core::OnDevice there(o.dev);
-                if (!ck(cudaStreamSynchronize(o.stream), "the cut staging's upload", err)) return false;
+                if (!ck(core::window_sync::host_sync(o.stream), "the cut staging's upload", err)) return false;
             }
             if (!ck(cudaMemcpyAsync(cut_host_, (const uint8_t*) from + off, n, cudaMemcpyDeviceToHost, stream_),
                     "the rows' copy to the cut staging", err))
                 return false;
-            if (!ck(cudaStreamSynchronize(stream_), "the cut staging's read", err))   // whole before card 1 reads it
+            if (!ck(core::window_sync::host_sync(stream_), "the cut staging's read", err))   // whole before card 1 reads it
                 return false;
             const core::OnDevice there(o.dev);
             if (!ck(cudaMemcpyAsync((uint8_t*) to + off, cut_host_, n, cudaMemcpyHostToDevice, o.stream),
@@ -846,8 +847,8 @@ public:
             ToCard there{*this, c};
             if (auto* tier = m_.shared_tier(c).tier.get(); tier) tier->pump(-1, core::ExpertTier::kAllPieces);
             if (!fwd) {
-                cudaStreamSynchronize(stream_);
-                cudaStreamSynchronize(ra_stream_);
+                core::window_sync::host_sync(stream_);
+                core::window_sync::host_sync(ra_stream_);
             }
         }
         if (!fwd) return {model::Status::Error, err};
@@ -886,7 +887,7 @@ public:
         }
         for (int c = 0; c < nc_; ++c) {   // the window's cards both stand still before the tier's bookkeeping
             ToCard there{*this, c};
-            if (!ck(cudaStreamSynchronize(stream_), "decode sync", err)) return {model::Status::Error, err};
+            if (!ck(core::window_sync::host_sync(stream_), "decode sync", err)) return {model::Status::Error, err};
         }
         if (r.next_token) *r.next_token = picks.back();
         if (r.row_tokens) std::memcpy(r.row_tokens, picks.data(), (size_t) r.n_tokens * sizeof(int32_t));
@@ -2891,7 +2892,7 @@ private:
             cudaMemcpyAsync(h_ids_.data(), ids_w, (size_t) entries * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_);
             cudaMemcpyAsync(st.h_x, x_lat_w, (size_t) tw * (size_t) Ldim * sizeof(float), cudaMemcpyDeviceToHost,
                             stream_);
-            if (!ck(cudaStreamSynchronize(stream_), "moe sync", err)) return false;
+            if (!ck(core::window_sync::host_sync(stream_), "moe sync", err)) return false;
 
             tier->begin_token(tw);
             std::vector<int32_t> uniq;
@@ -3053,14 +3054,17 @@ private:
             return true;
         }
         (void) cudaStreamQuery(stream_);   // flush the driver queue before spinning
-        for (int s = 0; s < (1 << 22); ++s) {
-            if (*seq == seq_want_) {
-                std::atomic_thread_fence(std::memory_order_acquire);
-                return true;
+        {   // the spin counts as the window's gpu_wait; the fallback sync below times itself
+            core::window_sync::HostSpin spin;
+            for (int s = 0; s < (1 << 22); ++s) {
+                if (*seq == seq_want_) {
+                    std::atomic_thread_fence(std::memory_order_acquire);
+                    return true;
+                }
+                platform::cpu_relax();
             }
-            platform::cpu_relax();
         }
-        cudaStreamSynchronize(stream_);
+        core::window_sync::host_sync(stream_);
         if (*seq == seq_want_) return true;
         err = "ernie55: the router's ids did not arrive";
         seq_want_ = *seq;
@@ -3384,7 +3388,7 @@ private:
             s_ = &s;
             ex_ = ex;
             if (*ex != nullptr) {
-                ok_ = ck(cudaGraphLaunch(*ex, s.stream_), "a decode window graph", err);
+                ok_ = ck(core::window_sync::timed_graph_launch(*ex, s.stream_), "a decode window graph", err);
                 replayed_ = true;
                 return;
             }
@@ -3427,7 +3431,7 @@ private:
             }
             if (!launch) return ok_;   // abandoned: nothing to keep and nothing to launch
             *ex_ = ne;
-            ok_ = ck(cudaGraphLaunch(ne, s_->stream_), "a decode window graph", err);
+            ok_ = ck(core::window_sync::timed_graph_launch(ne, s_->stream_), "a decode window graph", err);
             return ok_;
         }
         ErnieSession* s_ = nullptr;

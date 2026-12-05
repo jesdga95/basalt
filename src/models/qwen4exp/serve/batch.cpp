@@ -1,6 +1,7 @@
 // src/models/qwen4exp/serve/batch.cpp - the batch slots' rounds on Flash-Next: the shared rounds (batch_round.cpp) over
 // the slots' sessions (slot_session.cpp), with the elastic KV and the adaptive tier between rounds.
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/window_clock.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_session.hpp"
 
@@ -213,6 +214,11 @@ bool QfnEngine::window_parts(basalt::core::WindowParts& p) const {
     };
     for (const basalt::core::Verifier* v = &ver; v != nullptr && add(v); v = v->next_stage()) {}
     for (const basalt::core::Verifier* v = &ver_b; v != nullptr && add(v); v = v->next_stage()) {}
+    // the side time is not the verifier chains' own: take it from the shared clock's side totals so the gap lines
+    // show measured side time instead of 0
+    const basalt::core::window_clock::Totals w = basalt::core::window_clock::read();
+    p.side_gpu_wait_ms = (double) w.side_gpu_wait / 1e6;
+    p.side_cpu_ms = (double) w.side_cpu / 1e6;
     return true;
 }
 

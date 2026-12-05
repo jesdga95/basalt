@@ -11,6 +11,7 @@
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/log.hpp"
@@ -667,7 +668,7 @@ bool DsparkDrafter::inject(int w, int64_t pos0, int n_rows, const float* feature
         const size_t ff = (size_t) feature_floats();
         for (int r = 0; r < n_rows; r += kInjectRows) {
             const int n = std::min(kInjectRows, n_rows - r);
-            cudaStreamSynchronize(d.st);   // the staging is reused
+            core::window_sync::host_sync(d.st);   // the staging is reused
             std::memcpy(d.h_feat, features + (size_t) r * ff, (size_t) n * ff * 4);
             for (int j = 0; j < n; ++j) {
                 const int64_t p = pos0 + r + j;
