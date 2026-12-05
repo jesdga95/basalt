@@ -461,6 +461,8 @@ int run_session_model(basalt::program::CommonOptions& o, const basalt::model::Mo
         lreq.diag_tier_frozen = o.diag_tier_frozen;
         lreq.kv = o.kv;
         lreq.ple_io = o.ple_io;
+        lreq.ablate_file = o.ablate_file;
+        lreq.ablate_quant = o.ablate_quant;
         lreq.rope = o.rope;
         lreq.route = o.route;
         lreq.kv_resident = o.kv_resident;

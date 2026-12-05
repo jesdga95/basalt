@@ -6,7 +6,9 @@
 #include "basalt/log.hpp"
 #include "basalt/kernels/window_segs.hpp"
 #include "basalt/model/flags.hpp"
+#include "basalt/platform/file.hpp"
 #include "basalt/program/options.hpp"
+#include "models/inkling2/cli/ablate.hpp"
 #include "models/inkling2/dspark.hpp"   // DSPARK HOOK
 #include "models/inkling2/meta.hpp"
 #include "models/inkling2/model.hpp"
@@ -61,6 +63,14 @@ public:
             o.kv = args.next("--kv");
             return true;
         }
+        if (a == "--ablate") {
+            o.ablate_file = args.next("--ablate");
+            return true;
+        }
+        if (a == "--ablate-quant") {
+            o.ablate_quant = args.next("--ablate-quant");
+            return true;
+        }
         return dspark_parse_flag(a, args, o);   // DSPARK HOOK
     }
 
@@ -68,6 +78,21 @@ public:
         if (!o.kv.empty() && o.kv != "fp16" && o.kv != "fp8" && o.kv != "int8" && o.kv != "nvfp4") {
             basalt::log::error("basalt inkling2", "--kv %s: the attention caches are fp16 (the default), fp8, int8 or nvfp4", o.kv.c_str());
             return 2;
+        }
+        if (o.ablate_file.empty() != o.ablate_quant.empty()) {
+            basalt::log::error("basalt inkling2", "--ablate and --ablate-quant must be given together");
+            return 2;
+        }
+        if (!o.ablate_file.empty()) {
+            uint64_t bytes = 0;
+            if (!basalt::platform::file_size(o.ablate_file, bytes) || bytes == 0) {
+                basalt::log::error("basalt inkling2", "--ablate %s: cannot read the bank file", o.ablate_file.c_str());
+                return 2;
+            }
+            if (!ablate_quant_known(o.ablate_quant)) {
+                basalt::log::error("basalt inkling2", "--ablate-quant %s: unknown quant", o.ablate_quant.c_str());
+                return 2;
+            }
         }
         dspark_finish_flags(o);   // DSPARK HOOK
         return std::nullopt;

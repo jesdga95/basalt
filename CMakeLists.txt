@@ -323,7 +323,8 @@ endif()
 if(BASALT_MODEL_INKLING2)
 add_library(inkling2_kernels STATIC src/models/inkling2/kernels/ops.cu src/models/inkling2/kernels/attn.cu
   src/models/inkling2/kernels/glue.cu src/models/inkling2/kernels/dspark.cu src/models/inkling2/kernels/dflash2.cu
-  src/models/inkling2/kernels/attn_prompt.cu src/models/inkling2/kernels/prompt_ops.cu)
+  src/models/inkling2/kernels/attn_prompt.cu src/models/inkling2/kernels/prompt_ops.cu
+  src/models/inkling2/kernels/ablate.cu)
 target_include_directories(inkling2_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 # the routed experts on tensor cores (the E2M1 codes convert with sm_120a instructions)
 add_library(inkling2_experts STATIC src/models/inkling2/kernels/experts.cu)
@@ -335,7 +336,7 @@ add_library(model_inkling2 STATIC src/models/inkling2/adapter.cpp src/models/ink
   src/models/inkling2/pack.cpp src/models/inkling2/model.cpp src/models/inkling2/session.cpp src/models/inkling2/walk.cpp
   src/models/inkling2/prompt.cpp src/models/inkling2/vision.cpp src/models/inkling2/vision_encoder.cpp
   src/models/inkling2/dspark.cpp src/models/inkling2/dflash2.cpp src/models/inkling2/draft_vocab.cpp src/models/inkling2/spill.cpp
-  src/models/inkling2/cpu_experts.cpp)
+  src/models/inkling2/cpu_experts.cpp src/models/inkling2/cli/ablate.cpp)
 target_include_directories(model_inkling2 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
 target_link_libraries(model_inkling2 PUBLIC model tokenizer engine_session inkling2_kernels tiers kernels kernels_cpu window_gemm mmq prefill_fp4 prefill_mxfp8 prefill_q8 core vision_cuda ${_gpu_runtime_target})
 if(BUILD_TESTING)
@@ -356,6 +357,10 @@ if(BUILD_TESTING)
   target_include_directories(inkling2_kv_nvfp4_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_gpu_include_directories})
   target_link_libraries(inkling2_kv_nvfp4_parity PRIVATE inkling2_kernels ${_gpu_runtime_target})
   basalt_gpu_test(NAME inkling2_kv_nvfp4_parity COMMAND inkling2_kv_nvfp4_parity)
+  add_executable(inkling2_ablate_parity src/models/inkling2/kernels/ablate_parity.cpp)
+  target_include_directories(inkling2_ablate_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_gpu_include_directories})
+  target_link_libraries(inkling2_ablate_parity PRIVATE inkling2_kernels ${_gpu_runtime_target})
+  basalt_gpu_test(NAME inkling2_ablate_parity COMMAND inkling2_ablate_parity)
   add_executable(inkling2_dspark_parity src/models/inkling2/kernels/dspark_parity.cpp)
   target_include_directories(inkling2_dspark_parity PRIVATE ${_gpu_include_directories})
   target_link_libraries(inkling2_dspark_parity PRIVATE inkling2_kernels kernels ${_gpu_runtime_target})

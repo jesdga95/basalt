@@ -24,6 +24,7 @@
 #include "basalt/prefill/q8_gemm.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/model/multi_gpu.hpp"
+#include "models/inkling2/cli/ablate.hpp"
 #include "models/inkling2/loan_layout.hpp"
 #include "models/inkling2/plan_charge.hpp"
 #include "models/inkling2/prompt.hpp"
@@ -452,6 +453,28 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
     // DSPARK HOOK: the drafter's weights (none with --spec 1), before the context is sized from what the weights leave
     if (req.spec >= 2)
         if (model::Result r = dspark_plan(pack_, reads, file, device_, dspark_); !r.ok()) return r;
+
+    // The external direction bank: validated against this pack's geometry, then one table on each card that runs visits.
+    if (!req.ablate_file.empty()) {
+        auto bank = std::make_unique<AblateBank>();
+        if (!load_ablate(req.ablate_file, req.ablate_quant, g, *bank, err)) return fail("ablate: " + err);
+        const size_t bytes = bank->dir.size() * sizeof(float);
+        for (int c = 0; c < cards(); ++c) {
+            const int d = card_device(c);
+            if (cudaSetDevice(d) != cudaSuccess) { cudaSetDevice(device_); return fail("ablate: cannot select CUDA" + std::to_string(d)); }
+            void* p = nullptr;
+            if (cudaMalloc(&p, bytes) != cudaSuccess ||
+                core::device_copy(p, bank->dir.data(), bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+                if (p != nullptr) cudaFree(p);
+                cudaSetDevice(device_);
+                return fail("ablate: out of device memory for the direction table");
+            }
+            ablate_dev_[c] = static_cast<float*>(p);
+            dev_.push_back(p);
+        }
+        cudaSetDevice(device_);
+        ablate_ = std::move(bank);
+    }
 
     // [vision] the image encoder staged before the context is sized; it keeps none of the card: a request's pictures borrow
     // their region from the experts (lend_room) and give it back (refill). What staging leaves on the card (the encoder's

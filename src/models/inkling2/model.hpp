@@ -9,6 +9,7 @@
 #include "basalt/core/device.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/model/adapter.hpp"
+#include "models/inkling2/cli/ablate.hpp"
 #include "models/inkling2/copy_heat.hpp"
 #include "basalt/model/peer_hooks.hpp"
 #include "basalt/prefill/peer_share.hpp"
@@ -113,6 +114,9 @@ public:
     /// What the sessions share (session.cpp's Shared): made by the first, gone with the last.
     std::weak_ptr<void>& shared() { return shared_; }
     const DsparkWeights* dspark() const { return dspark_.get(); }   // DSPARK HOOK: null without a drafter or with --spec 1
+    /// The external direction bank, null without --ablate; `ablate_dir(card)` is its device table on a card that runs visits.
+    const AblateBank* ablate() const { return ablate_.get(); }
+    const float* ablate_dir(int card) const { return ablate_dev_[card]; }
     /// Whether expert e of layer l is on the card (every one, unless the context asked for made some spill to RAM), a
     /// loaned copy aside.
     bool on_card(int l, int e) const {
@@ -318,6 +322,8 @@ private:
     std::recursive_mutex placement_mu_;
     mutable ImageEncoder vis_;   // [vision]
     std::unique_ptr<DsparkWeights> dspark_;   // DSPARK HOOK
+    std::unique_ptr<AblateBank> ablate_;       // the external direction bank, host copy
+    float* ablate_dev_[2] = {};               // [P][K][E] f32 on each card that runs visits
     std::weak_ptr<void> shared_;
     // each layer's experts in a reserved range with its own backing (a spilled layer's RAM slots over the staging they share,
     // spill.hpp; without virtual memory management a layer that keeps every expert has a plain allocation), the RAM copies

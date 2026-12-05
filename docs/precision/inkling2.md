@@ -259,3 +259,51 @@ in an 8,192-row chunk against a 256-row one); Q8_0 experts through MMQ do not, s
 drafter's context of a chunk's rows comes from MMQ products over the whole chunk, so its last bits follow the chunk's width:
 a read that runs 8,192-row chunks (more than 4,096 tokens, experts in RAM) gives the drafter other bits than 4,096-row
 chunks would, and its drafts can differ (the target still checks every one).
+
+## External direction bank (off-by-default experiment)
+
+`--ablate FILE --ablate-quant NAME` is an off-by-default experiment, not a documented setting: it loads a `controlvector`
+GGUF outside the pack and projects the post-MoE stream at the visits it steers. No bank is loaded by default; the default
+path is unchanged. The bank used for the checks below is `Inkling-2-Mini-GSQ-RCO-IQ3_S-refusal-direction.gguf`, SHA256
+`1e7a5d6e…a229`, from the
+[Inkling-2-Mini-GSQ-RCO-Uncensored-GGUF](https://huggingface.co/alesha-pro/Inkling-2-Mini-GSQ-RCO-Uncensored-GGUF) bank,
+in its [refusal-directions](https://huggingface.co/alesha-pro/Inkling-2-Mini-GSQ-RCO-Uncensored-GGUF/tree/main/refusal-directions)
+folder; its own license and authorship stay with that file. Nothing in the tree produces or vendors a bank: the checks
+use the bank that repo carries, downloaded and checked by SHA256.
+
+The file's `directions` tensor is F32 `[2304, 2, 48]` in GGUF order, i.e. 48 visit points of two unit rows of width 2304.
+The engine refuses a bank unless `maya.ablate.scope=visit`, `maya.ablate.site=stream_moe`, version 2, width 2304, 48
+points and `fitted_on`'s quant equals `--ablate-quant` (here `IQ3_S`). Rows are renormalized in float64 before upload.
+At each steered visit the kernel applies `y -= scale * (y . r_k) r_k` for k in order, to both the layer's output rows and
+the drafter's copy of them, after the residual add. Visits 21 to 39 are steered; the other 29 visits launch nothing.
+
+Checks on an RTX 4070 Ti at a 285 W power limit, CUDA arch 8.9:
+
+| Check | Result |
+| --- | --- |
+| Random unit directions, E 2304, K 2, scale 0.7, 8 rows, vs float64 CPU reference | max abs 1.192e-07, max rel 7.938e-05 |
+| Row bits across window widths 1, 3, 8 and row positions 0..7 | identical |
+| Drafter's `tap` against the projected output | bitwise identical |
+| Microbench, 1 row | 3.58 µs/call, 18.0 GB/s |
+| Microbench, 8 rows | 3.61 µs/call, 143.0 GB/s |
+| Compile of `ablate.cu` alone (`nvcc --time`, arch 8.9) | 0.90 s |
+
+The engine smoke check with the real bank, `--kv fp8`, context 2048 and tokens `1,2,3` gives `90, 791` without the bank
+and `90, 930` with it, both with `--spec 0` and `--spec 8`: the projection changes the answer and drafting keeps the
+ablated target's answer.
+
+`basalt-bench` decode, `--kv fp8 --spec 8 --seed 7`, fixture-sized context 8,320, 285 W power cap, 1,570 expert slots
+on the card and 4,204 MiB of experts in RAM (no SSD spill), ABBA off/on/on/off in one session:
+
+| Fixture | No bank, tok/s (1 / 4) | Bank, tok/s (2 / 3) | No bank, ms/window | Bank, ms/window | No bank, passes/s | Bank, passes/s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| conv | 111.7 / 113.5 | 111.8 / 112.0 | 17.91 / 17.98 | 18.22 / 18.28 | 55.8 / 55.6 | 54.9 / 54.7 |
+| struct | 124.4 / 124.7 | 119.4 / 121.0 | 49.34 / 49.40 | 53.54 / 53.97 | 20.3 / 20.2 | 18.7 / 18.5 |
+| prose | 103.2 / 102.7 | 99.4 / 99.9 | 15.65 / 15.76 | 16.22 / 16.24 | 63.9 / 63.5 | 61.6 / 61.7 |
+
+The two off runs agree within about 0.3 ms/window; the bank adds about 0.3 ms/window on conv and prose and about 4.4 ms
+on struct, whose windows take much more work per pass. Prose produced 1,059 tokens without the bank and 502 with it: the
+text is intentionally different, so its tok/s is not a pure cost measurement; ms/window and passes/s are. These are not
+the release benchmark figures: the card has 12 GB and cannot hold the pack at 262,144 context, so prefill depths and a
+quality gate at that context were not measured. A quality gate against the same bank in maya-ik2 (20 chunks first) is
+still needed. No KLD/PPL/top-1 result is claimed for the bank here.
