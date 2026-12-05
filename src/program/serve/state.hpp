@@ -287,7 +287,9 @@ public:
     bool disk_has(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs, const std::vector<ConvCheckpoint>& cks, bool cvec);
     int64_t pp_total{};
     int64_t pp_from{};
-    int64_t pp_next_check{};
+    /// The length of the near-tail checkpoint the chain holds (its id at that length; -1 = none).  Only one stays
+    /// alive: a new tail replaces it, and a normal checkpoint landing on that length clears it.
+    int64_t tail_ckpt_len = -1;
     int64_t pp_part_ckpt{};
     int64_t pp_reached{};
     Clock::time_point pp_t0{};
