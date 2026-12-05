@@ -7,6 +7,7 @@
 
 #include "basalt/core/diag.hpp"
 #include "basalt/core/trace.hpp"
+#include "basalt/core/window_clock.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/protocol.hpp"
@@ -336,6 +337,10 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
         rec.gap_ms = sl.gap_armed ? std::chrono::duration<double, std::milli>(now - sl.last_emit).count() : -1;
         rec.window_ms = w.win_ms;
         rec.round_ms = std::max(0.0, gap_work_ms - sl.work0 - w.win_ms);
+        // the same difference of the offload total, without this window's own offload as it went into it: the other
+        // decode work inside round_ms that computed CPU experts instead of waiting for the GPU
+        const double own_off_ms = w.have_parts ? std::min(w.win_ms, std::max(0.0, w.parts.cpu_offload_ms)) : 0;
+        rec.round_offload_ms = std::max(0.0, gap_offload_ms - sl.off0 - own_off_ms);
         rec.kv_ms = 0;
         rec.idle_ms = gap_idle_ms - sl.idle0;
         // the between-rounds span holds the idle wait too: the command time is what is left of it
@@ -349,6 +354,7 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
         sl.idle0 = gap_idle_ms;
         sl.between0 = gap_between_ms;
         sl.work0 = gap_work_ms;
+        sl.off0 = gap_offload_ms;
         sl.emit0 = gap_emit_ms;
         sl.gap_armed = true;
         if (!w.line.empty()) decode_tokens += w.kept;   // an empty line: the grammar's dead end on row 0 sent no token
@@ -868,7 +874,7 @@ bool Runtime::batch_round() {
     // a model that measures its rounds serves one ready slot while the others wait where that measured more tokens a ms: the
     // slot served last keeps its turn while it runs (its solo windows stay bound), else the one that started first
     const int n_ready = (int) act.size();
-    const bool serial_measured = n_ready >= 2 && !any_reading && slot_session(act[0]).measured_rounds() &&
+    const bool serial_measured = n_ready >= 2 && !any_reading && slot_session(act[0]).measured_rounds() && !o.reproducible &&
                                  slot_session(act[0]).batch_rows() > 0;
     if (serial_measured && !serial_policy.batch(n_ready)) {
         int one = -1;
@@ -935,15 +941,21 @@ bool Runtime::batch_round() {
             double win_ms = 0;
             w.tw0 = Clock::now();
             {
-                const basalt::core::trace::Scope ws(basalt::core::trace::Site::batch_window, &win_ms);
-                if (const basalt::model::Result r = slot_session(b).decode_window(w.d); !r.ok()) return failed(r.message);
+                const basalt::core::window_clock::Owner owner;   // this thread owns the window: its timers fill the parts
+                {
+                    const basalt::core::trace::Scope ws(basalt::core::trace::Site::batch_window, &win_ms);
+                    if (const basalt::model::Result r = slot_session(b).decode_window(w.d); !r.ok()) return failed(r.message);
+                }
+                w.tw1 = Clock::now();
+                if (w.have_parts) slot_session(b).window_parts(wp1);   // while the window is still owned: the parts are this thread's own
             }
-            w.tw1 = Clock::now();
-            if (w.have_parts) slot_session(b).window_parts(wp1);
             if (!w.reading) decode_busy_s += win_ms / 1000;
             gap_work_ms += win_ms;   // once per decode_window call
             w.win_ms = win_ms;
-            if (w.have_parts) w.parts = parts_diff(wp1, wp0);
+            if (w.have_parts) {
+                w.parts = parts_diff(wp1, wp0);
+                gap_offload_ms += std::min(win_ms, std::max(0.0, w.parts.cpu_offload_ms));   // the offload inside gap_work_ms
+            }
             if (!slot_window_finish(b, w)) return false;
             stats_lookups_end();
         }
@@ -957,7 +969,7 @@ bool Runtime::batch_round() {
     const Clock::time_point round0 = Clock::now();
     // `cap`: the drafts' rows (round_rows), or one row a slot when the rounds measured more without drafts; the groups take up
     // to batch_cap rows, so a slot reading its prompt's forced rows is not held to a draft share
-    const bool measured = slot_session(act[0]).measured_rounds();
+    const bool measured = slot_session(act[0]).measured_rounds() && !o.reproducible;   // --reproducible: the fixed rules
     const bool spec = !measured || spolicy.draft(n_act);
     const int cap = std::min(batch_cap, spec ? slot_session(act[0]).round_rows(n_act) : n_act);
     std::vector<SlotWin> wins;
@@ -1019,26 +1031,36 @@ bool Runtime::batch_round() {
         int group_rows = 0;
         for (const size_t i : group) group_rows += rows[i];
         const Clock::time_point tw0 = Clock::now();
-        if (group.size() == 1) {
-            const basalt::core::trace::Scope ws(basalt::core::trace::Site::batch_window, &win_ms);
-            if (const basalt::model::Result r = ss[0]->decode_window(wins[group[0]].d); !r.ok()) return failed(r.message);
-        } else {
-            std::vector<basalt::model::DecodeRequest> rq;
-            for (const size_t i : group) rq.push_back(wins[i].d);
-            const basalt::core::trace::Scope ws(basalt::core::trace::Site::batch_window, &win_ms);
-            if (const basalt::model::Result r = ss[0]->decode_batch(ss.data(), rq.data(), (int) group.size()); !r.ok()) return failed(r.message);
+        Clock::time_point tw1;   // set inside the Owner block below: the per-slot loop after it reads it
+        {
+            const basalt::core::window_clock::Owner owner;   // this thread owns the group's window: its timers fill the parts
+            {
+                if (group.size() == 1) {
+                    const basalt::core::trace::Scope ws(basalt::core::trace::Site::batch_window, &win_ms);
+                    if (const basalt::model::Result r = ss[0]->decode_window(wins[group[0]].d); !r.ok()) return failed(r.message);
+                } else {
+                    std::vector<basalt::model::DecodeRequest> rq;
+                    for (const size_t i : group) rq.push_back(wins[i].d);
+                    const basalt::core::trace::Scope ws(basalt::core::trace::Site::batch_window, &win_ms);
+                    if (const basalt::model::Result r = ss[0]->decode_batch(ss.data(), rq.data(), (int) group.size()); !r.ok()) return failed(r.message);
+                }
+            }
+            tw1 = Clock::now();
+            if (have_parts) ss[0]->window_parts(wp1);   // while the window is still owned: the parts are this thread's own
         }
-        const Clock::time_point tw1 = Clock::now();
-        if (have_parts) ss[0]->window_parts(wp1);
         bool group_busy = false;
         for (const size_t i : group) group_busy = group_busy || !wins[i].reading;
         if (group_busy) decode_busy_s += win_ms / 1000;
         gap_work_ms += win_ms;   // once per call: a group counts once, not once per slot
+        basalt::core::WindowParts gp{};   // the group's parts: one difference for all of its slots
+        if (have_parts) gp = parts_diff(wp1, wp0);
         for (const size_t i : group) {
             wins[i].win_ms = win_ms;
             wins[i].have_parts = have_parts;
-            if (have_parts) wins[i].parts = parts_diff(wp1, wp0);
+            if (have_parts) wins[i].parts = gp;
         }
+        // the group's offload, clamped to its window as pick_cause clamps it: it sits inside gap_work_ms too
+        if (have_parts) gap_offload_ms += std::min(win_ms, std::max(0.0, gp.cpu_offload_ms));
         round_win_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
         round_win_rows += group_rows;
         // every slot's tokens and the rows each keeps, then the group's drafts as one pass, then each slot's tokens out

@@ -3,6 +3,7 @@
 // rounding's staging, the weights as BF16 and NVFP4 store them, and the head's buffers for a screened Q8_0 head and an
 // unscreened head of the same width.  The window gemm's workspace comes in as fixed counts, so no device is touched.
 #include "basalt/models/qwen4exp/decode/dflash2.hpp"
+#include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/q80_screen.hpp"
@@ -52,10 +53,13 @@ int main() {
         const uint64_t lane = R * NT * N * 4 + R * NT * N * 2 + R * N * 4 + 2 * R * KV * 4 + R * 3 * 4 + (P + T) * 4;
         check(s.lane() == lane, "a lane's buffers");
         // the block: xn, x, bh, tmp; q, qo, ao; g, u, h; positions; the convolutions' kernels; attention over the ring's
-        // cells, 64 past them and the block; the selector's rows; the head's input; log-probs; SwiGLU rows; four id rows
+        // cells, 64 past them and the block; the selector's rows and its pair scores; the mask rows; the head's input; log-probs; SwiGLU
+        // rows; four id rows
         const uint64_t att = basalt::kernels::gqa_decode_scratch_floats(2048 + 64 + 64 + 8, 8, 16, 128) * 4;
         const uint64_t act_h = rounded ? basalt::kernels::wgemm::act_bytes(6144) : 0;
         const uint64_t block = 4 * B * N * 4 + 3 * B * AQ * 4 + 3 * B * FF * 4 + B * 3 * 4 + B * CONV * 4 + att + B * RANK * 4 +
+                               basalt::kernels::candidate_path_pair_floats((int) B - 1, 16) * 4 +
+                               (B - 1) * N * 4 +
                                (B * N * 2 + 4096) + B * basalt::kernels::kLogprobStride * 4 + act_h + 4 * 64 * 4;
         check(s.block() == block, "the block's buffers");
         // hidden_norm and norm, then per layer two norms of n_embd, q_norm and k_norm, two base kernels of 4 x n_embd

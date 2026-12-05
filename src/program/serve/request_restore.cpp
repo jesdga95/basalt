@@ -197,7 +197,11 @@ Flow Request::restore() {
     on_disk = runtime_.disk.enabled() ? runtime_.disk.best(ids32.data(), ids32.size(), runtime_.req_imgs, want_cvec)
                        : basalt::core::ConversationStore::Match{};
     from_disk = on_disk.tokens > std::max({resume, slot_tokens, parked.tokens});
-    if (!from_disk && parked.tokens > std::max(resume, slot_tokens)) incoming.emplace(runtime_.conversations->take(parked.index));
+    incoming_lent = false;
+    if (!from_disk && parked.tokens > std::max(resume, slot_tokens)) {
+        incoming_lent = runtime_.conversations->shares_start_only(parked);
+        incoming.emplace(runtime_.conversations->take(parked.index));
+    }
     // RAM below the guard's floor (another program's peak): shed (after the conversation this request
     // continues is taken out of the cache), then let it come back before the request starts; a STOP ends the
     // wait, and the request then ends as cancelled.  A request that only continues the live conversation by a
@@ -282,6 +286,7 @@ Flow Request::restore() {
         if (!incoming) {   // not read: the RAM tier's match, when the shed left one
             const auto again = runtime_.conversations->best(ids32, runtime_.req_imgs, want_cvec);
             if (again.tokens > std::max(resume, slot_tokens)) {
+                incoming_lent = runtime_.conversations->shares_start_only(again);
                 incoming.emplace(runtime_.conversations->take(again.index));
                 in_tokens = again.tokens;
                 in_live = again.live;
@@ -352,7 +357,20 @@ Flow Request::restore() {
     if (incoming) {
         if (const Flow flow = restore_image(); flow != Flow::proceed) return flow;
     }
-    if (incoming) {
+    if (incoming && incoming_lent) {
+        // another conversation that shares this prompt's start: the request takes copies of the checkpoints up to
+        // where it leaves, and the conversation goes back to the cache as it was, for its own next turn
+        runtime_.live = incoming->live.ids;
+        runtime_.live_imgs = incoming->live.imgs;
+        runtime_.checks.clear();
+        for (const ConvCheckpoint& c : incoming->checkpoints)
+            if ((int64_t) c.ids.size() <= in_tokens) runtime_.checks.push_back(c);
+        runtime_.cvec_cached = incoming->cvec;
+        resume = in_tokens;
+        from_live = in_live;
+        if (incoming->from_slot) runtime_.conversations->put_slot(std::move(*incoming), runtime_.bs.size());
+        else (void) runtime_.conversations->put(std::move(*incoming));
+    } else if (incoming) {
         runtime_.live = std::move(incoming->live.ids);
         runtime_.live_imgs = std::move(incoming->live.imgs);
         adopt_checkpoints();
@@ -360,6 +378,8 @@ Flow Request::restore() {
         resume = in_tokens;
         from_live = in_live;
         retain_image();
+    }
+    if (incoming) {
         incoming.reset();   // its running state and checkpoints are in the session now
         const double restore_ms = std::chrono::duration<double, std::milli>(Clock::now() - restore_t0).count();
         basalt::log::info("basalt serve", "conversation cache: restored %lld tokens (%s) in %.1f ms; parked=%zu bytes=%zu",

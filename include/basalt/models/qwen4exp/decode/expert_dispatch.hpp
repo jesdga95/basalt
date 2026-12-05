@@ -111,6 +111,7 @@ struct ExpertDispatch {
     int pcie_num = 0;
     double bus_gbps = 0;           ///< the probed host-to-device speed (0: not probed)
     double cpu_us_expert = 80.0;   ///< what the pool takes a missed expert of a wide window, as measured (a running mean)
+    bool fixed_costs = false;      ///< --reproducible: cpu_us_expert stays at its prior
     /// the blob copies (PCIe groups) the host planner sent over the bus for each layer of the last window (the link's rate is measured from them)
     std::vector<int32_t> fetch_groups;
     int64_t pcie_experts = 0;      ///< distinct experts the GPU read over PCIe in verify windows

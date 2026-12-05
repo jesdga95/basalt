@@ -25,6 +25,9 @@ namespace basalt::models::qwen4exp {
 struct Options;
 namespace serve {
 
+/// The device memory the pool keeps free for batch window graphs beyond the reserve (a few row counts' graphs and commits).
+inline constexpr uint64_t kGraphHeadroom = 4ull * (28ull << 20);
+
 // All engine objects belong to startup and outlive run(). Callbacks borrow the same objects.
 struct Context {
     Options& o;

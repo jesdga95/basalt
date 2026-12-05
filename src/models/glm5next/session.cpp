@@ -9,6 +9,7 @@
 
 #include "basalt/log.hpp"
 #include "basalt/core/expert_tier.hpp"          // lend(), the card room a window borrows back from the tier's copies
+#include "basalt/core/window_sync.hpp"
 #include "basalt/core/device_copy.hpp"          // device_copy, a parked conversation's cells
 #include "basalt/core/conversation_cache.hpp"   // ConversationKv, what a parked conversation keeps by position
 #include "basalt/core/checkpoint_regions.hpp"   // RunningState
@@ -359,7 +360,7 @@ model::Result GlmSession::decode_window(const model::DecodeRequest& r) {
         if (cudaGetLastError() != cudaSuccess ||
             cudaMemcpyAsync(picks.data(), pick_, (size_t) rows * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_) !=
                 cudaSuccess ||
-            cudaStreamSynchronize(stream_) != cudaSuccess) {
+            core::window_sync::host_sync(stream_) != cudaSuccess) {
             return {model::Status::Error, "glm5next: the sampled pick failed"};
         }
         // The engine may still want the row's logits; they are only worth copying when it does. A drafted window kept

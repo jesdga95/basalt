@@ -72,6 +72,8 @@ struct Dflash2Scratch {
     uint64_t taps = 0, act = 0, ctx = 0, kv = 0, pos3 = 0, ws_partial = 0, ws_tickets = 0;
     // the draft's block: rows of n_embd (xn, x, bh, tmp each), of the attention (q, qo, ao each), of ff (g, u, h each)
     uint64_t row = 0, attn = 0, ff = 0, pos3_block = 0, dyn = 0, att = 0, selh = 0, hq = 0, lp = 0, act_h = 0;
+    uint64_t pairs = 0;     // candidate_path's pair scores
+    uint64_t mask_x = 0;    // the mask token's embedding rows
     uint64_t ids = 0;       // tok, picks, ids, conf: 64 entries each
     uint64_t f32 = 0;       // the norms and base kernels as fp32
     uint64_t scales = 0;    // the NVFP4 projections' fp32 multipliers
@@ -79,7 +81,7 @@ struct Dflash2Scratch {
     static Dflash2Scratch of(const Dflash2Config& c, int64_t n_embd, Dflash2Weights wf, uint64_t ws_partial,
                              uint64_t ws_tickets);
     uint64_t lane() const { return taps + act + ctx + 2 * kv + pos3 + (ws_partial + ws_tickets) * 4; }
-    uint64_t block() const { return 4 * row + 3 * attn + 3 * ff + pos3_block + dyn + att + selh + hq + lp + act_h + 4 * ids; }
+    uint64_t block() const { return 4 * row + 3 * attn + 3 * ff + pos3_block + dyn + att + selh + pairs + mask_x + hq + lp + act_h + 4 * ids; }
     uint64_t total() const { return 2 * lane() + block() + f32 + scales + staging; }
 };
 
@@ -201,6 +203,9 @@ private:
     float *x_ = nullptr, *bh_ = nullptr, *dyn_ = nullptr, *q_ = nullptr, *qo_ = nullptr, *ao_ = nullptr, *tmp_ = nullptr;
     float *g_ = nullptr, *u_ = nullptr, *h_ = nullptr, *att_scr_ = nullptr, *logits_ = nullptr, *lp_ = nullptr, *lp_scr_ = nullptr;
     float* selh_ = nullptr;
+    float* mask_x_ = nullptr;   // the mask token's embedding, rows 1 .. block - 1 of every draft's input
+    bool mask_x_set_ = false;   // mask_x_ holds the bound embedding's rows (load and bind clear it)
+    float* pairs_ = nullptr;    // candidate_path's pair scores
     void* hq_ = nullptr;
     void *screen_ = nullptr, *screen_scr_ = nullptr;   // the head's 2-bit copy and its scratch (a Q8_0 head)
     int32_t *tok_ = nullptr, *pos3_ = nullptr, *picks_ = nullptr, *ids_ = nullptr;

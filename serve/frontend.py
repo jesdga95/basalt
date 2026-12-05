@@ -855,6 +855,8 @@ FUNC_END = "</function>"
 PARAM_START = "<parameter="
 FUNC_START = "<function="
 _QUOTED_OPEN = re.compile(r"<function=[^<>\s]+>\s*(?:<parameter=|</function>)")
+_DQUOTE = re.compile(r'(?<!\\)(?:\\\\)*"')        # a double quote behind an even run of backslashes
+_QUOTE_OPENERS = (" ", "\t", "(", "[", "{", ":")      # a quote right after one of these opens a quotation
 
 
 def _full_close_end(text: str, at: int) -> int:
@@ -1310,13 +1312,14 @@ class JsonPrefix:
 
 class CodeTracker:
     """What the answer text that has gone out leaves open: a code fence, the current line, the backtick runs of the
-    current paragraph, and whether the current line is inside an indented code block. A tag opening inside code is a
-    quoted example, text."""
+    current paragraph, whether the current line is inside an indented code block, and the double quotes of the finished
+    lines. A tag opening inside code is a quoted example, text."""
 
     fence, line, par_runs, par_open = "", "", 0, False
     _prev_blank, _indented = False, False
     fence_inherited = False       # the fence is the thinking's, still open where the answer began
     block_cont = False            # the answer wrote a line of that block (an indented one) since the thinking ended
+    dquotes = 0                   # unescaped double quotes on the lines the text has finished
 
     def _reset_track(self, keep_fence: bool = False) -> None:
         """Forget the current line and the open spans; `keep_fence`: the fence the text is inside still holds, so the
@@ -1326,23 +1329,25 @@ class CodeTracker:
         self.line, self.par_runs, self.par_open = "", 0, False
         self._prev_blank, self._indented = False, False
         self.block_cont = False
+        self.dquotes = 0
 
     def _snap(self) -> tuple:
         return (self.fence, self.line, self.par_runs, self.par_open, self._prev_blank, self._indented,
-                self.fence_inherited, self.block_cont)
+                self.fence_inherited, self.block_cont, self.dquotes)
 
     def _restore(self, snap: tuple) -> None:
         self.fence, self.line, self.par_runs, self.par_open, self._prev_blank, self._indented, \
-            self.fence_inherited, self.block_cont = snap
+            self.fence_inherited, self.block_cont, self.dquotes = snap
 
     def _track(self, text: str) -> str:
         """Follow the answer text that has gone out: the open code fence (``` or ~~~), the current line, the runs of
-        backticks the current paragraph holds, and whether the run that opened the last one ended its line.
-        Returns the text."""
+        backticks the current paragraph holds, whether the run that opened the last one ended its line, and the
+        unescaped double quotes of the finished lines. Returns the text."""
         parts = text.split("\n")
         for k, part in enumerate(parts):
             if k < len(parts) - 1:
                 line, self.line = self.line + part, ""
+                self.dquotes += len(_DQUOTE.findall(line))
                 s = line.lstrip()
                 was_fenced = bool(self.fence)
                 if self.fence:
@@ -1423,14 +1428,23 @@ class CodeTracker:
 
 def ends_in_a_quote(parser) -> bool:
     """The answer so far ends just inside a quote the model opened: one quote character whose count on its line is
-    odd, from the parser's `line` (a parser without one never ends in a quote). A turn-end marker coming there is
-    the text the model writes about, not the end of its turn."""
+    odd. A quote that closes one, as at the end of an answer wrapped in quotes, opens nothing: a quote right after `.`,
+    `!` or `?`, or a double quote after other text or alone on its line that pairs the answer's unescaped double
+    quotes. After a space, a tab, `(`, `[`, `{`, `:`, `=` or `,` the line's own count decides, whatever came before.
+    From the parser's `line` and `dquotes` (a parser without a `line` never ends in a quote). A turn-end marker coming
+    inside the quote is the text the model writes about, not the end of its turn."""
     line = getattr(parser, "line", "")
     if not line or line[-1] not in ('"', "'", "`"):
         return False
     quote = line[-1]
     if len(line) - len(line.rstrip(quote)) != 1:
         return False                                          # ``` or "" is no opening quote
+    before = line[-2:-1]
+    if quote != "`" and before in (".", "!", "?"):
+        return False                                          # it closes the sentence's quote
+    if (quote == '"' and before not in (*_QUOTE_OPENERS, "=", ",")
+            and (getattr(parser, "dquotes", 0) + len(_DQUOTE.findall(line))) % 2 == 0):
+        return False                                          # it closes a quote an earlier line opened
     return line.count(quote) % 2 == 1
 
 
@@ -1445,7 +1459,7 @@ class OutputParser(CodeTracker):
         self.schemas = {t.get("name"): t for t in tools or []}
         # stream_tools: also report a call while it is written ("tool_start", "tool_args" pieces) before "tool_call"
         self.stream_tools = stream_tools
-        self._reset_track()          # code fence, current line, backtick runs and indented-block state
+        self._reset_track()          # code fence, current line, backtick runs, indented-block state, double quotes
         self._reset_scan()
 
     trim_newlines = True        # newlines after </think> and before a call are not the answer's text (those after a call never are)
@@ -1714,7 +1728,7 @@ class OutputParser(CodeTracker):
         if after[0] == before:                    # the tag inside a pair of quotes
             return True
         # only a quote that opens a quotation quotes the tag; one that closes a sentence precedes the real end
-        opens = context[-2:-1] in ("", " ", "\t", "\n", "(", "[", "{", ":")
+        opens = context[-2:-1] in ("", "\n", *_QUOTE_OPENERS)
         return opens and after[0] not in "\r\n"
 
     def _hold(self, text: str, tags: tuple[str, ...]) -> int:
