@@ -15,22 +15,11 @@
 #include "basalt/prefill/moe_fp4.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include <vector>
-#include <cstdlib>
 #include <string>
 #include <future>
 
 namespace basalt::prefill {
 using namespace detail;
-
-// TEMP A/B (removed once measured): the TMA down product's output, the atomic routed sum (env
-// BASALT_Q4_COMBINE=atomic: added in any order, not deterministic) or BF16 slot rows combined in pick order (default)
-inline bool routed_sum_combine() {
-    static const bool on = [] {
-        const char* v = std::getenv("BASALT_Q4_COMBINE");
-        return v && std::string(v) == "atomic";
-    }();
-    return on;
-}
 
 struct Prefill::Run::Chunk::Experts {
     struct Group;

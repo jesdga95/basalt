@@ -286,13 +286,6 @@ void moe_combine(const float* Dm, const int32_t* slot, const float* w, const uin
         default: prefill_flash::moe_combine(Dm, slot, w, shared, sg, bo, T, k, stream);
     }
 }
-void moe_finish(const float* routed, const uint16_t* shared, const float* sg, uint16_t* bo, int64_t T, void* stream) {
-    switch (shape_index()) {
-        case kMoeShape: prefill_moe::moe_finish(routed, shared, sg, bo, T, stream); break;
-        case kA3bShape: prefill_a3b::moe_finish(routed, shared, sg, bo, T, stream); break;
-        default: prefill_flash::moe_finish(routed, shared, sg, bo, T, stream);
-    }
-}
 void moe_combine16(const uint16_t* Dm, const int32_t* slot, const float* w, const uint16_t* shared, const float* sg, uint16_t* bo, int64_t T, int64_t k, void* stream) {
     switch (shape_index()) {
         case kMoeShape: prefill_moe::moe_combine16(Dm, slot, w, shared, sg, bo, T, k, stream); break;

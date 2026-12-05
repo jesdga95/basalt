@@ -25,15 +25,8 @@ bool Prefill::Run::Chunk::Experts::fp4_fused() {
     // Tables layout in moe_fused.cu: cnt[E] at offset 0, off[E + 1] immediately after at offset E.
     const int32_t* off_dev = reinterpret_cast<const int32_t*>(fp.grp) + E;
     fp4::plan_blocks(off_dev, E, fp.tile_off, fp.blk_off, m.cs, fp.blk_gate);
-    // the down product's output in Dm's region: the routed sum (or BF16 slot rows) and each row's assignment after it
+    // the TMA down product leaves BF16 slot rows in Dm's region
     const bool tma = fp4::tma_fits((int) N, (int) FF);
-    int32_t* asg = nullptr;
-    if (tma) {
-        const size_t out_bytes = routed_sum_combine() ? (size_t) T * N * sizeof(float) : (size_t) T * K * N * sizeof(uint16_t);
-        asg = reinterpret_cast<int32_t*>(reinterpret_cast<uint8_t*>(m.Dm) + (out_bytes + 255) / 256 * 256);
-        fp4::assignments(m.slot_dev, T * K, asg, m.cs);
-        if (routed_sum_combine()) cudaMemsetAsync(m.Dm, 0, (size_t) T * N * sizeof(float), m.cs);
-    }
     const auto& f = lay.fmt[(size_t) l];
     const size_t per = (size_t) std::min<int>(fp4::kMaxBatch, std::max(1, m.ring / 3));
     size_t k = seq_start[(size_t) l];
@@ -74,12 +67,7 @@ bool Prefill::Run::Chunk::Experts::fp4_fused() {
         b.gsh = fp.gsh;
         b.dm = m.Dm;
         b.n_embd = (int) N; b.ff = (int) FF;
-        if (tma) {
-            b.routed = routed_sum_combine() ? m.Dm : nullptr;
-            b.dm16 = routed_sum_combine() ? nullptr : reinterpret_cast<uint16_t*>(m.Dm);
-            b.w = m.w;
-            b.asg = asg;
-        }
+        if (tma) b.dm16 = reinterpret_cast<uint16_t*>(m.Dm);
         if (k > k0) {
             wait_issued(k - 1);
             cudaStreamWaitEvent(m.cs, m.copied[(k - 1) % (size_t) m.ring], 0);

@@ -751,13 +751,6 @@ __global__ void moe_combine_dyn_kernel(const float* __restrict__ Dm, const int32
     bo[i] = bf(s + bfv(shared[i]) * sigm(sg[t]));
 }
 
-// the fused down product's routed sum (router-weighted over the picks) plus the shared expert's gated output
-__global__ void moe_finish_kernel(const float* __restrict__ routed, const uint16_t* __restrict__ shared,
-                                  const float* __restrict__ sg, uint16_t* __restrict__ bo, int64_t T) {
-    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= T * N) return;
-    bo[i] = bf(routed[i] + bfv(shared[i]) * sigm(sg[i / N]));
-}
 // moe_combine_kernel over BF16 slot rows
 template <int KT>
 __global__ void moe_combine16_kernel(const uint16_t* __restrict__ Dm, const int32_t* __restrict__ slot,
@@ -1150,10 +1143,6 @@ void moe_combine(const float* Dm, const int32_t* slot, const float* w, const uin
         default: moe_combine_dyn_kernel<<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(Dm, slot, w, shared, sg, bo, T, (int) k);
     }
     check("moe_combine");
-}
-void moe_finish(const float* routed, const uint16_t* shared, const float* sg, uint16_t* bo, int64_t T, void* stream) {
-    moe_finish_kernel<<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(routed, shared, sg, bo, T);
-    check("moe_finish");
 }
 void moe_combine16(const uint16_t* Dm, const int32_t* slot, const float* w, const uint16_t* shared, const float* sg, uint16_t* bo,
                    int64_t T, int64_t k, void* stream) {

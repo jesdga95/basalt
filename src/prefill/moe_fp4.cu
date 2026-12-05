@@ -1186,15 +1186,8 @@ struct Args {
     float* dm;
     int64_t ld;
     size_t tail_off;
-    float* routed;            // down: the router-weighted sum over the picks (red.add), else
-    uint16_t* dm16;           // BF16 rows, else FP32 rows in dm
-    const float* w;
-    const int32_t* asg;
+    uint16_t* dm16;           // down: BF16 rows, else FP32 rows in dm
 };
-
-__device__ __forceinline__ void add_v4(float* dst, float4 v) {
-    asm volatile("red.global.add.v4.f32 [%0], {%1,%2,%3,%4};" ::"l"(dst), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w) : "memory");
-}
 
 __device__ __forceinline__ void mbar_init(uint64_t* b, uint32_t n) {
     asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(smem_addr(b)), "r"(n) : "memory");
@@ -1428,11 +1421,7 @@ __global__ __launch_bounds__(Shape<GATE>::threads, 1) void kernel(const __grid_c
                     const int64_t row = row0 + first + col;
                     const int f = rb * S::features + warp_n * S::warp_feat + r4;
                     const float4 v = *reinterpret_cast<const float4*>(tile + lc * S::epi_stride + r4);
-                    if (a.routed) {
-                        const int as = a.asg[row];
-                        const float c = a.w[as];
-                        add_v4(a.routed + (int64_t) a.ids[row] * a.ld + f, make_float4(v.x * c, v.y * c, v.z * c, v.w * c));
-                    } else if (a.dm16) {
+                    if (a.dm16) {
                         const __nv_bfloat162 lo = __floats2bfloat162_rn(v.x, v.y), hi = __floats2bfloat162_rn(v.z, v.w);
                         *reinterpret_cast<uint2*>(a.dm16 + row * a.ld + f) =
                             make_uint2(*reinterpret_cast<const uint32_t*>(&lo), *reinterpret_cast<const uint32_t*>(&hi));
@@ -1510,20 +1499,9 @@ template <bool GATE> void launch(const Args& a, int map_rows, size_t w_off, int6
 
 }  // namespace tma
 
-__global__ void assignments_kernel(const int32_t* __restrict__ slot, int64_t n, int32_t* __restrict__ asg) {
-    const int64_t a = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (a < n) asg[slot[a]] = (int32_t) a;
-}
-
 }  // namespace
 
 bool tma_fits(int n_embd, int ff) { return tma::fits(n_embd, ff); }
-
-void assignments(const int32_t* slot, int64_t n, int32_t* asg, void* stream) {
-    if (n <= 0) return;
-    assignments_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(slot, n, asg);
-    ck(cudaGetLastError(), "assignments");
-}
 
 size_t a4_bytes(int64_t rows, int64_t cols, int experts) {
     return (size_t) ((rows + kTileTokens - 1) / kTileTokens + experts) * (size_t) ((cols + kKTile - 1) / kKTile) * kAStage;
@@ -1766,7 +1744,7 @@ void run_batch(const Batch& b, void* stream) {
         ck(cudaGetLastError(), "quantize_bf16");
         a.rows = kN; a.half = 0; a.k = kFF;
         a.a4 = (const uint8_t*) b.a4h; a.a4s = nullptr; a.gs = b.gsh; a.h = nullptr; a.dm = b.dm; a.ld = kN;
-        a.routed = b.routed; a.dm16 = b.dm16; a.w = b.w; a.asg = b.asg;
+        a.dm16 = b.dm16;
         tma::launch<false>(a, kN, b.down_off, b.total_rows, s);
         return;
     }
