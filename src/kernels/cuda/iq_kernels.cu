@@ -3555,14 +3555,16 @@ void iq_dequant_f16(int t, const void* src, int64_t n, uint16_t* dst, void* stre
 }
 
 namespace {
-__global__ void embed_rows_kernel(int ty, const uint8_t* __restrict__ table, const uint8_t* __restrict__ hot,
+// a block per token, four warps taking its 256-value blocks in turn (a warp a block, as the lane layout of dq_dispatch wants)
+__global__ void __launch_bounds__(128) embed_rows_kernel(int ty, const uint8_t* __restrict__ table, const uint8_t* __restrict__ hot,
                                   int64_t n_hot, size_t row_bytes, const int32_t* __restrict__ tokens, int64_t n_embd,
                                   float* __restrict__ y) {
-    const int t = blockIdx.y;
-    const int64_t b = blockIdx.x;
+    const int t = blockIdx.x;
     const int32_t tok = tokens[t];
     const uint8_t* row = (tok < n_hot ? hot : table) + (size_t) tok * row_bytes;
-    dq_dispatch<float>(ty, row, b, y + (size_t) t * n_embd + b * QK_K, threadIdx.x);
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    for (int64_t b = warp; b < n_embd / QK_K; b += 4)
+        dq_dispatch<float>(ty, row, b, y + (size_t) t * n_embd + b * QK_K, lane);
 }
 }  // namespace
 
@@ -3571,14 +3573,10 @@ void iq_embed_rows(int t, const void* table, size_t row_bytes, const int32_t* to
     if (n_tok <= 0) return;
     if (n_embd % 256 != 0 || !embed_type_supported(t)) { basalt::log::error("basalt", "iq_embed_rows: bad arguments"); std::exit(1); }
     if (hot == nullptr) n_hot = 0;
-    constexpr int64_t max_grid_y = 65535;
-    for (int64_t first = 0; first < n_tok; first += max_grid_y) {
-        const int64_t rows = std::min(max_grid_y, n_tok - first);
-        embed_rows_kernel<<<dim3((unsigned) (n_embd / 256), (unsigned) rows), 32, 0, (cudaStream_t) stream>>>(
-            t, (const uint8_t*) table, (const uint8_t*) hot, n_hot, row_bytes, tokens + first, n_embd,
-            out + (size_t) first * n_embd);
-        check("iq_embed_rows");
-    }
+    // a block a token: the grid is a token count (at most 2^31 - 1), not limited as a grid's y dimension is
+    embed_rows_kernel<<<(unsigned) n_tok, 128, 0, (cudaStream_t) stream>>>(
+        t, (const uint8_t*) table, (const uint8_t*) hot, n_hot, row_bytes, tokens, n_embd, out);
+    check("iq_embed_rows");
 }
 
 void iq_dequant_f32(int t, const void* src, int64_t n, float* dst, void* stream) {
