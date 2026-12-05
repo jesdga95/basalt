@@ -16,6 +16,8 @@
 // coefficients are carried raw (gate 2 sigmoid(inj / 4) applied where read), the norm gain is the FP32 (1 + w), the
 // normalized rows the epilogues read are a BF16 copy the combine writes, and the mixed rows are FP32.
 #include "basalt/kernels/nf/fp8_gemm.cuh"
+#include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/pdl.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_nf.hpp"
 
 #include <cstdio>
@@ -299,6 +301,9 @@ __global__ __launch_bounds__(256) void combine_stream_encode(Inputs o, const Bf*
     float sum = 0;
     const int row = t * 4 + s;
     float v[8];
+    // a programmatic launch: the down kernel's blocks are scheduled at once and wait for this grid themselves
+    if (tid == 0) trigger_dependents();
+    wait_for_dependencies();
     combine8<M>(o, t, row, tid * 8, v, sum, M != Mode::None || o.R_out != o.R ? o.R_out : nullptr);
     __shared__ float sums[8], inverse, warp_maxima[8], warp_dots[4][8], segment_scales[LocalParts];
     sum = block_reduce_sum<256>(sum, sums);
@@ -539,6 +544,8 @@ __global__ __launch_bounds__(128, 2) void grouped_up_kernel(const std::uint8_t* 
     // Weight reads are independent of the preceding down projection.
     stage_weight(0, 0);
     if constexpr (Groups > 1) stage_weight(1, 1);
+    // the next kernel (the q8_1 rows, then the attention or the MoE) stages its weights while this one finishes
+    if (threadIdx.x == 0) trigger_dependents();
     wait_for_dependencies();
     stage_input(0, 0);
     cp_commit();
@@ -739,6 +746,8 @@ __global__ __launch_bounds__(Columns <= 2 ? 256 : 512) void combine_stream_down(
 #pragma unroll
         for (int it = 0; it < 4; ++it) codes[it] = load_ldg<uint4>(w.codes + row * K + s * H + (it * 32 + lane) * 16);
     }
+    // the weights load during the previous kernel's tail (a programmatic launch); its rows are read after the wait
+    wait_for_dependencies();
     __shared__ __align__(16) Bf z[H];
     __shared__ float sums[Threads / 32], inverse;
     float v[8];
@@ -796,6 +805,8 @@ __global__ __launch_bounds__(256) void up_stream_mma(const float* partials, cons
         for (int i = 0; i < 8; ++i)
             reinterpret_cast<unsigned*>(&weights[warp][lane / 2][k])[i] = fp8_e4m3x2_to_bf16x2_bits(words[i / 2] >> ((i % 2) * 16));
     }
+    // the next kernel (the q8_1 rows, then the attention or the MoE) stages its weights while this one finishes
+    if (tid == 0) trigger_dependents();
     wait_for_dependencies();
     for (int t = 0; t < out.columns; ++t) {
         const float* partial = partials + t * 4 * Stride + tid;
@@ -923,8 +934,9 @@ void launch_stream(const Read& r, Mode mode, Scratch s, cudaStream_t stream) {
         const auto submit = [&]<int Columns>() {
             constexpr int Blocks = Columns == 1 ? 170 : 340;
             constexpr int Threads = Columns <= 2 ? 256 : 512;
-            combine_stream_down<Blocks, Columns, M><<<Blocks, Threads, 0, stream>>>(r.in, d, s.staged, s.normalized,
-                                                                                     s.partials);
+            // the caller's PdlScope says whether the read follows a kernel (and takes its plain launch here)
+            launch_pdl(combine_stream_down<Blocks, Columns, M>, dim3(Blocks), dim3(Threads), 0, stream, r.in, d, s.staged,
+                       s.normalized, s.partials);
             NF_CUDA_CHECK(cudaGetLastError());
             NF_CUDA_CHECK(launch_dependent({dim3(256), dim3(256), 0, stream}, up_stream_mma, (const float*) s.partials,
                                            d.scales, up, out, stage ? (const float*) s.staged : nullptr, r.in.R_out,
@@ -964,8 +976,9 @@ void launch_encoded(const Read& r, Mode mode, Scratch s, cudaStream_t stream) {
     with_mode(mode, [&]<Mode M>() {
         const auto submit = [&]<bool Inject>() {
             with_segments(m, [&]<class Sg, int T>() {
-                combine_stream_encode<Sg, M, Inject>
-                    <<<m * G::kStreams, 256, 0, stream>>>(r.in, r.inject, s.codes, s.controls, s.normalized);
+                // the caller's PdlScope says whether the read follows a kernel (and takes its plain launch here)
+                launch_pdl(combine_stream_encode<Sg, M, Inject>, dim3(m * G::kStreams), dim3(256), 0, stream, r.in,
+                           r.inject, s.codes, s.controls, s.normalized);
                 NF_CUDA_CHECK(cudaGetLastError());
                 launch_encoded_segments<Sg, T, Inject>(r, s, stream);
             });
@@ -1047,6 +1060,7 @@ bool hc_nf_read(const HcFusedArgs& a, void* stream_) {
         launch_stream(r, mode, s, stream);
     else
         launch_encoded(r, mode, s, stream);
+    if (a.xq != nullptr) native_quantize_q8_1(a.mixed, a.xq, a.n_embd, a.T, stream);
     NF_CUDA_CHECK(cudaGetLastError());
     return true;
 }

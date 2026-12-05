@@ -2084,7 +2084,6 @@ void hc_fused_read(const HcFusedArgs& a, void* stream) {
             basalt::log::error("basalt", "hc_fused_read: the 2048-wide read needs the pack's hc_fp8 section");
             std::exit(1);
         }
-        if (a.xq != nullptr) basalt::kernels::native_quantize_q8_1(a.mixed, a.xq, a.n_embd, a.T, stream);
         return;
     }
     if (a.n_embd != N) {
