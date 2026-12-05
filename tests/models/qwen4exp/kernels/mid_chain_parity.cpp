@@ -398,6 +398,9 @@ int main(int argc, char** argv) {
     {
         const size_t sn = (size_t) S * HV * S + (size_t) C * 3;
         int32_t* d_one = upload(std::vector<int32_t>{1});
+        // the reference is today's kernels on the device's grid; a smaller grid, or a device with fewer SMs than the full-size
+        // grid's, takes the mid chain on the device's grid (a tile's bits do not depend on its CTA)
+        const bool big = sms >= 160;
         for (const int gr : {0, 84, 36, 16}) for (const size_t l : {(size_t) 0, layers.size() - 2, layers.size() - 1}) {
             const Layer& w = layers[l];
             grid = gr;
