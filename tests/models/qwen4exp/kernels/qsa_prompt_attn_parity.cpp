@@ -9,8 +9,9 @@
 //   2. the new and old outputs agree to a relative 1e-4 of the output scale (int8 and fp16 KV: 2e-3);
 //   3. a query's output is bitwise the same when it is computed in a different batch at a different position (nine
 //      sub-batches: off the tile grid, a batch of one, the chunk's tail);
-//   4. int8 and fp16 KV: the gated entry (`qsa_prompt_attn_gated`) is bitwise the new kernel followed by the prompt
-//      path's `gate_attn`;
+//   4. int8, fp16 and NVFP4 KV: the gated entry (`qsa_prompt_attn_gated`) is bitwise the unfused sequence - for
+//      NVFP4 rotate q, the warp kernel on the rotated copy, rotate the output back, `gate_attn` - and for NVFP4
+//      both sides are timed;
 // then times both over a prompt chunk (the old one in batches of 32, as src/models/qwen4exp/prefill/qsa.cpp calls it).
 // NVFP4 KV runs once per case on the v3 warp kernel with int8/fp16's thresholds (vs FP64 <= 1.5e-3 x scale,
 // new vs old <= 2e-3 x scale). It takes batch independence bitwise and prints its output hash; the other
@@ -285,27 +286,74 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {
         same &= eq;
         cudaFree(d_sub);
     }
-    // 4. the gate fused into the epilogue
+    // 4. the gate fused into the epilogue. int8 and fp16: the gated entry against the kernel's fp32 output plus
+    // gate_attn. NVFP4: the gated entry takes the UNROTATED q and rotates q and the output itself, so it runs
+    // against the whole unfused sequence, and both sides are timed.
     bool gate_same = true;
-    if (fmt <= 1) {
+    if (fmt <= 1 || fmt == 3) {
         std::vector<float> qf((size_t) (nq * NH * 2 * HD));
         for (auto& x : qf) x = 3.0f * nd(rng);
         const float* d_qf = up(qf);
         uint16_t *d_a = nullptr, *d_b = nullptr;
         ck(cudaMalloc(&d_a, nq * NH * HD * 2), "malloc");
         ck(cudaMalloc(&d_b, nq * NH * HD * 2), "malloc");
-        if (!k::qsa_prompt_attn_gated(d_q, pl, d_ids, d_steps, cap, s, d_qf, d_a, nq, nullptr)) {
-            std::fprintf(stderr, "qsa_prompt_attn_gated refused the pools\n");
-            std::exit(2);
+        float *d_qr = nullptr, *d_at = nullptr;   // NVFP4: the rotated q and the attention's fp32 output
+        if (fmt == 3) {
+            ck(cudaMalloc(&d_qr, nq * NH * HD * 4), "malloc");
+            ck(cudaMalloc(&d_at, nq * NH * HD * 4), "malloc");
         }
-        basalt::prefill::gate_attn(d_new, d_qf, d_b, nq, nullptr);
+        auto fused_run = [&]() {
+            if (!k::qsa_prompt_attn_gated(d_q, pl, d_ids, d_steps, cap, s, d_qf, d_a, nq, nullptr)) {
+                std::fprintf(stderr, "qsa_prompt_attn_gated refused the pools\n");
+                std::exit(2);
+            }
+        };
+        auto ref_run = [&]() {
+            if (fmt == 3) {   // rotate q, run the kernel on the rotated copy, rotate the output back, gate
+                k::fwht256_cuda(d_q, d_qr, nq * NH, nullptr);
+                if (!k::qsa_prompt_attn_batch(d_qr, pl, d_ids, d_steps, cap, s, d_at, nq, nullptr)) {
+                    std::fprintf(stderr, "qsa_prompt_attn_batch refused the pools\n");
+                    std::exit(2);
+                }
+                k::fwht256_inplace_cuda(d_at, nq * NH, nullptr);
+                basalt::prefill::gate_attn(d_at, d_qf, d_b, nq, nullptr);
+            } else {
+                basalt::prefill::gate_attn(d_new, d_qf, d_b, nq, nullptr);
+            }
+        };
+        fused_run();
+        ref_run();
         std::vector<uint16_t> ga((size_t) (nq * NH * HD)), gb(ga.size());
         ck(cudaMemcpy(ga.data(), d_a, ga.size() * 2, cudaMemcpyDeviceToHost), "down");
         ck(cudaMemcpy(gb.data(), d_b, gb.size() * 2, cudaMemcpyDeviceToHost), "down");
         const bool eq = ga == gb;
         if (!eq) std::printf("  the gated entry differs from attention + gate_attn\n");
         gate_same = eq;
-        cudaFree((void*) d_qf); cudaFree(d_a); cudaFree(d_b);
+        if (fmt == 3) {   // reps of each, interleaved, so any other load on the GPU hits both sides alike
+            cudaEvent_t g0, g1;
+            cudaEventCreate(&g0);
+            cudaEventCreate(&g1);
+            float t_ref = 0.0f, t_fused = 0.0f;
+            for (int r = 0; r < reps; ++r) {
+                cudaEventRecord(g0);
+                ref_run();
+                cudaEventRecord(g1);
+                ck(cudaEventSynchronize(g1), "time");
+                float ms = 0.0f;
+                cudaEventElapsedTime(&ms, g0, g1);
+                t_ref += ms;
+                cudaEventRecord(g0);
+                fused_run();
+                cudaEventRecord(g1);
+                ck(cudaEventSynchronize(g1), "time");
+                cudaEventElapsedTime(&ms, g0, g1);
+                t_fused += ms;
+            }
+            std::printf("nvfp4 gate: unfused %.3f ms, fused %.3f ms per chunk\n", t_ref / (float) reps, t_fused / (float) reps);
+            cudaEventDestroy(g0);
+            cudaEventDestroy(g1);
+        }
+        cudaFree((void*) d_qf); cudaFree(d_a); cudaFree(d_b); cudaFree(d_qr); cudaFree(d_at);
     }
     const bool tc_bounds = fmt != 2;   // int8, fp16 and NVFP4 take the tensor-core bounds, q4_0 the looser 4-bit ones
     const bool ok1 = tc_bounds ? err_new <= 1.5e-3 * ref_scale : err_new <= std::max(4.0 * err_old, 1e-6 * ref_scale);
