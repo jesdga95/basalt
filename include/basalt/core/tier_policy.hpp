@@ -227,6 +227,206 @@ inline std::vector<int64_t> layer_slots(int64_t per_layer, const std::vector<flo
     return out;
 }
 
+/// Whether a layer's PCIe fetch() may run: blocked when frozen, or when any expert in this layer's
+/// lookup has an in-flight async file read (avoiding DMA races and NVMe bus contention). When the
+/// file tier is open for partial spill (e.g. 1-5% of experts) but every miss in this layer is
+/// already pinned in RAM, PCIe fetch stays active instead of falling back 100% to CPU.
+inline bool fetch_allowed(bool diag_frozen, const bool* reading, int k) {
+    if (diag_frozen) return false;
+    if (reading != nullptr)
+        for (int i = 0; i < k; ++i)
+            if (reading[i]) return false;
+    return true;
+}
+
+/// Per-layer home counts when `layer_weights` weights a main-card homes tier (`uniform.main > 0`):
+/// each layer satisfies `main[l] + uniform.peer + ram[l] + file[l] == n_expert`, with total VRAM and
+/// RAM bytes bounded by the uniform plan (including mixed-quant packs and per-layer swap spares).
+struct LayerHomes {
+    std::vector<int> main;
+    std::vector<int> ram;
+    std::vector<int> file;
+};
+
+inline LayerHomes plan_layer_homes(int n_expert, const Homes& uniform, const std::vector<float>& weights,
+                                   const std::vector<uint64_t>& blob_bytes, int top_k) {
+    const size_t n = blob_bytes.size();
+    LayerHomes out;
+    out.main.assign(n, uniform.main);
+    out.ram.assign(n, uniform.ram);
+    out.file.assign(n, uniform.file);
+    if (n == 0 || uniform.main <= 0 || weights.size() != n) return out;
+    bool all_equal = true;
+    for (size_t l = 1; l < n; ++l)
+        if (weights[l] != weights[0]) { all_equal = false; break; }
+    if (all_equal) return out;
+
+    const int left_each = std::max(0, n_expert - uniform.peer);
+    const int64_t lo = std::min<int64_t>(uniform.main, std::max(0, top_k));
+    const std::vector<int64_t> m64 = layer_slots(uniform.main, weights, lo, left_each);
+    for (size_t l = 0; l < n; ++l) out.main[l] = (int) m64[l];
+
+    // Enforce the uniform VRAM byte budget (256-byte rounded slots) on mixed-quant packs.
+    auto slot_b = [](uint64_t b) -> uint64_t { return (b + 255ull) / 256ull * 256ull; };
+    uint64_t vram_budget = 0, vram_used = 0;
+    for (size_t l = 0; l < n; ++l) {
+        const uint64_t sb = slot_b(blob_bytes[l]);
+        vram_budget += (uint64_t) uniform.main * sb;
+        vram_used += (uint64_t) out.main[l] * sb;
+    }
+    while (vram_used > vram_budget) {
+        size_t pick = n;
+        for (int pass = 0; pass < 2 && pick == n; ++pass) {
+            const int floor_m = pass == 0 ? (int) lo : 0;
+            for (size_t l = 0; l < n; ++l) {
+                if (out.main[l] <= floor_m || slot_b(blob_bytes[l]) == 0) continue;
+                if (pick == n || weights[l] < weights[pick] ||
+                    (weights[l] == weights[pick] && (out.main[l] > out.main[pick] ||
+                     (out.main[l] == out.main[pick] && l > pick)))) {
+                    pick = l;
+                }
+            }
+        }
+        if (pick == n) break;
+        --out.main[pick];
+        vram_used -= slot_b(blob_bytes[pick]);
+    }
+
+    // Distribute per-layer RAM slots within the uniform RAM byte budget (including each non-empty layer's +1 swap spare).
+    auto ram_span = [](int c, uint64_t b) -> uint64_t { return c > 0 ? (uint64_t) (c + 1) * b : 0ull; };
+    uint64_t ram_budget = 0;
+    for (size_t l = 0; l < n; ++l) ram_budget += ram_span(uniform.ram, blob_bytes[l]);
+
+    // When the uniform plan fits with 0 file spill, never introduce artificial disk spill on mixed-quant packs
+    // (where shifting VRAM homes from larger-blob low-weight layers into smaller-blob high-weight layers can raise
+    // total RAM bytes). Rebalance main homes monotonically back toward `uniform.main` until 0-spill RAM fits.
+    if (uniform.file == 0) {
+        auto full_ram_used = [&]() -> uint64_t {
+            uint64_t s = 0;
+            for (size_t l = 0; l < n; ++l) s += ram_span(std::max(0, left_each - out.main[l]), blob_bytes[l]);
+            return s;
+        };
+        while (full_ram_used() > ram_budget) {
+            size_t add_l = n;
+            for (size_t l = 0; l < n; ++l) {
+                if (out.main[l] >= uniform.main) continue;
+                if (add_l == n || blob_bytes[l] > blob_bytes[add_l] ||
+                    (blob_bytes[l] == blob_bytes[add_l] && (weights[l] > weights[add_l] ||
+                     (weights[l] == weights[add_l] && l < add_l))))
+                    add_l = l;
+            }
+            if (add_l == n) break;
+            const uint64_t need_v = slot_b(blob_bytes[add_l]);
+            while (vram_used + need_v > vram_budget) {
+                size_t sub_l = n;
+                for (size_t l = 0; l < n; ++l) {
+                    if (out.main[l] <= uniform.main || slot_b(blob_bytes[l]) == 0) continue;
+                    if (sub_l == n || blob_bytes[l] < blob_bytes[sub_l] ||
+                        (blob_bytes[l] == blob_bytes[sub_l] && (weights[l] < weights[sub_l] ||
+                         (weights[l] == weights[sub_l] && l > sub_l))))
+                        sub_l = l;
+                }
+                if (sub_l == n) break;
+                --out.main[sub_l];
+                vram_used -= slot_b(blob_bytes[sub_l]);
+            }
+            if (vram_used + need_v > vram_budget) break;
+            ++out.main[add_l];
+            vram_used += need_v;
+        }
+    }
+
+    uint64_t ram_used = 0;
+    std::vector<int> rest(n, 0);
+    for (size_t l = 0; l < n; ++l) {
+        rest[l] = std::max(0, left_each - out.main[l]);
+        out.ram[l] = uniform.file == 0 ? rest[l] : std::min(rest[l], uniform.ram);
+        ram_used += ram_span(out.ram[l], blob_bytes[l]);
+    }
+    while (ram_used > ram_budget) {
+        size_t pick = n;
+        for (size_t l = 0; l < n; ++l) {
+            if (out.ram[l] <= 0 || blob_bytes[l] == 0) continue;
+            if (pick == n || weights[l] < weights[pick] ||
+                (weights[l] == weights[pick] && (out.ram[l] > out.ram[pick] ||
+                 (out.ram[l] == out.ram[pick] && l > pick)))) {
+                pick = l;
+            }
+        }
+        if (pick == n) break;
+        const uint64_t old_s = ram_span(out.ram[pick], blob_bytes[pick]);
+        --out.ram[pick];
+        ram_used -= old_s - ram_span(out.ram[pick], blob_bytes[pick]);
+    }
+    while (ram_used < ram_budget) {
+        size_t pick = n;
+        uint64_t pick_cost = 0;
+        for (size_t l = 0; l < n; ++l) {
+            if (out.ram[l] >= rest[l]) continue;
+            const uint64_t cost = ram_span(out.ram[l] + 1, blob_bytes[l]) - ram_span(out.ram[l], blob_bytes[l]);
+            if (ram_used + cost > ram_budget) continue;
+            const int gap_l = rest[l] - out.ram[l];
+            const int gap_p = pick < n ? rest[pick] - out.ram[pick] : -1;
+            if (pick == n || weights[l] > weights[pick] ||
+                (weights[l] == weights[pick] && (gap_l > gap_p || (gap_l == gap_p && l < pick)))) {
+                pick = l;
+                pick_cost = cost;
+            }
+        }
+        if (pick == n) break;
+        ++out.ram[pick];
+        ram_used += pick_cost;
+    }
+    // Under partial spill, shift RAM slots from lower-weight layers to higher-weight layers (e.g. loop core)
+    // so hot weighted layers reach 0 file spill first while lower-weight layers retain at least `min(rest, top_k)`.
+    const int ram_floor = std::max(0, top_k);
+    while (true) {
+        size_t dst = n;
+        for (size_t l = 0; l < n; ++l) {
+            if (out.ram[l] >= rest[l]) continue;
+            const int gap_l = rest[l] - out.ram[l];
+            const int gap_d = dst < n ? rest[dst] - out.ram[dst] : -1;
+            if (dst == n || weights[l] > weights[dst] ||
+                (weights[l] == weights[dst] && (gap_l > gap_d || (gap_l == gap_d && l < dst))))
+                dst = l;
+        }
+        if (dst == n) break;
+        const uint64_t add_cost = ram_span(out.ram[dst] + 1, blob_bytes[dst]) - ram_span(out.ram[dst], blob_bytes[dst]);
+        if (ram_used + add_cost <= ram_budget) {
+            ++out.ram[dst];
+            ram_used += add_cost;
+            continue;
+        }
+        // Free enough bytes from strictly lower-weight layers (lowest weight first) to afford +1 on `dst`.
+        std::vector<int> trial = out.ram;
+        uint64_t trial_used = ram_used;
+        bool moved = false;
+        while (trial_used + add_cost > ram_budget) {
+            size_t src = n;
+            for (size_t l = 0; l < n; ++l) {
+                if (weights[l] >= weights[dst] || trial[l] <= std::min(rest[l], ram_floor) || blob_bytes[l] == 0) continue;
+                if (src == n || weights[l] < weights[src] ||
+                    (weights[l] == weights[src] && (trial[l] > trial[src] || (trial[l] == trial[src] && l > src))))
+                    src = l;
+            }
+            if (src == n) break;
+            const uint64_t old_s = ram_span(trial[src], blob_bytes[src]);
+            --trial[src];
+            trial_used -= old_s - ram_span(trial[src], blob_bytes[src]);
+            if (trial_used + add_cost <= ram_budget) {
+                moved = true;
+                break;
+            }
+        }
+        if (!moved) break;
+        out.ram = std::move(trial);
+        ++out.ram[dst];
+        ram_used = trial_used + add_cost;
+    }
+    for (size_t l = 0; l < n; ++l) out.file[l] = rest[l] - out.ram[l];
+    return out;
+}
+
 /// Misses of a layer go half to the CPU (rounded up) and the rest to the bus; the file-backed ones can only go to the
 /// CPU. Returns how many of the `pinned` misses the bus fetches, given `file` file-backed misses.
 inline int bus_count(int pinned, int file) {

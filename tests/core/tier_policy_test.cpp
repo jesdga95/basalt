@@ -611,6 +611,114 @@ int main() {
         CHECK(hs.main == 0 && hs.ram == 384 && hs.file == 0);
     }
 
+    // fetch_allowed: partial-spill file tier still allows PCIe fetch on layers with no in-flight file reads
+    {
+        const bool none[6] = {false, false, false, false, false, false};
+        const bool one[6] = {false, false, true, false, false, false};
+        CHECK(fetch_allowed(false, nullptr, 6));
+        CHECK(fetch_allowed(false, none, 6));
+        CHECK(!fetch_allowed(false, one, 6));
+        CHECK(!fetch_allowed(true, nullptr, 6));
+        CHECK(!fetch_allowed(true, none, 6));
+        CHECK(fetch_allowed(false, one, 2));   // only indices < k are checked
+    }
+
+    // plan_layer_homes: weighted main-card homes respect per-layer conservation and VRAM/RAM byte budgets
+    {
+        auto slot_b = [](uint64_t b) { return (b + 255ull) / 256ull * 256ull; };
+        auto ram_span = [](int c, uint64_t b) -> uint64_t { return c > 0 ? (uint64_t) (c + 1) * b : 0ull; };
+        auto check_invariants = [&](int E, const Homes& u, const std::vector<float>&, const std::vector<uint64_t>& b,
+                                    const LayerHomes& lh) {
+            const size_t L = b.size();
+            CHECK(lh.main.size() == L && lh.ram.size() == L && lh.file.size() == L);
+            uint64_t vb_u = 0, vb_w = 0, rb_u = 0, rb_w = 0;
+            for (size_t l = 0; l < L; ++l) {
+                CHECK(lh.main[l] >= 0 && lh.ram[l] >= 0 && lh.file[l] >= 0);
+                CHECK(lh.main[l] + u.peer + lh.ram[l] + lh.file[l] == E);
+                vb_u += (uint64_t) u.main * slot_b(b[l]);
+                vb_w += (uint64_t) lh.main[l] * slot_b(b[l]);
+                rb_u += ram_span(u.ram, b[l]);
+                rb_w += ram_span(lh.ram[l], b[l]);
+            }
+            CHECK(vb_w <= vb_u);
+            CHECK(rb_w <= rb_u);
+        };
+
+        // 1) Uniform weights or copies-only (main == 0): exact uniform plan
+        {
+            const Homes u{40, 0, 200, 16};
+            const std::vector<uint64_t> b(10, 4ull << 20);
+            const LayerHomes eq = plan_layer_homes(256, u, std::vector<float>(10, 1.0f), b, 6);
+            check_invariants(256, u, std::vector<float>(10, 1.0f), b, eq);
+            for (size_t l = 0; l < 10; ++l) CHECK(eq.main[l] == 40 && eq.ram[l] == 200 && eq.file[l] == 16);
+
+            const Homes cp{0, 0, 256, 0};
+            const LayerHomes cph = plan_layer_homes(256, cp, {1, 2, 2, 1}, std::vector<uint64_t>(4, 4ull << 20), 6);
+            for (size_t l = 0; l < 4; ++l) CHECK(cph.main[l] == 0 && cph.ram[l] == 256 && cph.file[l] == 0);
+        }
+
+        // 2) Split head card (20 layers: 8 non-core @ 1.0, 12 weighted @ 2.0), equal blobs, 0 spill
+        {
+            const Homes u{48, 0, 208, 0};
+            std::vector<float> w(20, 1.0f);
+            for (size_t l = 4; l < 16; ++l) w[l] = 2.0f;
+            const std::vector<uint64_t> b(20, 16ull << 20);
+            const LayerHomes lh = plan_layer_homes(256, u, w, b, 6);
+            check_invariants(256, u, w, b, lh);
+            int sum_main = 0, sum_file = 0;
+            for (size_t l = 0; l < 20; ++l) { sum_main += lh.main[l]; sum_file += lh.file[l]; }
+            CHECK(sum_main == 20 * 48);
+            CHECK(sum_file == 0);
+            CHECK(lh.main[4] == 60 && lh.main[0] == 30);   // exact 2:1 weighted vs unweighted homes
+        }
+
+        // 3) Partial spill (uniform file == 16): weighted layers get more VRAM homes AND 0 file spill
+        {
+            const Homes u{48, 0, 192, 16};
+            std::vector<float> w(20, 1.0f);
+            for (size_t l = 4; l < 16; ++l) w[l] = 2.0f;
+            const std::vector<uint64_t> b(20, 16ull << 20);
+            const LayerHomes lh = plan_layer_homes(256, u, w, b, 6);
+            check_invariants(256, u, w, b, lh);
+            for (size_t l = 4; l < 16; ++l) {
+                CHECK(lh.main[l] > u.main);
+                CHECK(lh.file[l] == 0);   // weighted layers spill 0 experts to disk
+            }
+        }
+
+        // 4) Mixed-quant pack (weighted blobs 1.5x larger than unweighted): VRAM and RAM budgets never exceeded
+        {
+            const Homes u{40, 0, 200, 16};
+            const std::vector<float> w{1.0f, 1.0f, 2.0f, 2.0f, 2.0f, 2.0f, 1.0f, 1.0f};
+            const std::vector<uint64_t> b{12ull << 20, 12ull << 20, 18ull << 20, 18ull << 20,
+                                          18ull << 20, 18ull << 20, 12ull << 20, 12ull << 20};
+            const LayerHomes lh = plan_layer_homes(256, u, w, b, 6);
+            check_invariants(256, u, w, b, lh);
+            CHECK(lh.main[2] > lh.main[0]);
+        }
+
+        // 5) Weighted layers saturate to 100% VRAM resident (0 RAM / 0 file on weighted, spare disabled cleanly)
+        {
+            const Homes u{200, 0, 56, 0};
+            const std::vector<float> w{1.0f, 2.0f, 2.0f, 1.0f};
+            const std::vector<uint64_t> b(4, 8ull << 20);
+            const LayerHomes lh = plan_layer_homes(256, u, w, b, 6);
+            check_invariants(256, u, w, b, lh);
+            CHECK(lh.main[1] == 256 && lh.ram[1] == 0 && lh.file[1] == 0);
+            CHECK(lh.main[0] == 144 && lh.ram[0] == 112 && lh.file[0] == 0);
+        }
+
+        // 6) Mixed-quant (weighted blobs SMALLER than unweighted, uniform 0 spill): must NEVER introduce file spill
+        {
+            const Homes u{48, 0, 208, 0};
+            const std::vector<float> w{1.0f, 1.0f, 2.0f, 2.0f, 2.0f, 2.0f, 1.0f, 1.0f};
+            const std::vector<uint64_t> b{20ull << 20, 20ull << 20, 12ull << 20, 12ull << 20,
+                                          12ull << 20, 12ull << 20, 20ull << 20, 20ull << 20};
+            const LayerHomes lh = plan_layer_homes(256, u, w, b, 6);
+            check_invariants(256, u, w, b, lh);
+            for (size_t l = 0; l < 8; ++l) CHECK(lh.file[l] == 0);
+        }
+    }
     if (g_fail) return 1;
     std::printf("tier_policy_test: ok\n");
     return 0;

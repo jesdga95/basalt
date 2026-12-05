@@ -99,9 +99,9 @@ struct ExpertTierSpec {
     /// counts, hits too, and the counts halve every N tokens), the one used longest ago among equals: an expert that recurs
     /// over hundreds of tokens keeps its slot through a run of experts that come once.
     int victim_half_life = 0;
-    /// The main card's copies per layer in these proportions (one weight per layer; core::policy::layer_slots spreads the
-    /// same total), for a model whose layers miss at different rates. Empty: every layer the same, the way the first model
-    /// ran them. Main card homes are always the same in every layer.
+    /// The main card's slots per layer in these proportions (one weight per layer; core::policy::layer_slots spreads the
+    /// same total), for a model whose layers miss or execute at different rates (e.g. recurrent loop core). Applies to
+    /// both copies and main-card homes (`core::policy::plan_layer_homes`). Empty: every layer uniform.
     std::vector<float> layer_weights;
     /// The main card keeps its homes whatever room RAM has: for a model whose prompts stage the RAM experts on the card
     /// and never borrow its slots. False: where RAM is roomy the card holds copies only, which a long prompt borrows.
@@ -529,8 +529,24 @@ private:
     std::vector<core::RamPin> ram_pins_;    ///< [layer] what each span's pin got
     std::vector<uint8_t*> ram_;             ///< [layer] cover_ + 1 pinned expert slots (the last starts as the spare)
     core::policy::Homes homes_;
+    std::vector<int> layer_main_;           ///< [layer] main-card homes when weighted (empty: uniform homes_.main)
+    std::vector<int> layer_ram_;            ///< [layer] pinned RAM places (empty: uniform homes_.ram)
+    std::vector<int> layer_file_;           ///< [layer] file-backed experts (empty: uniform homes_.file)
+    int layer_main(int l) const { return layer_main_.empty() ? homes_.main : layer_main_[(size_t) l]; }
+    int layer_ram(int l) const { return layer_ram_.empty() ? homes_.ram : layer_ram_[(size_t) l]; }
+    int layer_file(int l) const { return layer_file_.empty() ? homes_.file : layer_file_[(size_t) l]; }
+    bool any_ram() const {
+        if (layer_ram_.empty()) return homes_.ram > 0;
+        for (int r : layer_ram_) if (r > 0) return true;
+        return false;
+    }
+    bool any_file() const {
+        if (layer_file_.empty()) return homes_.file > 0;
+        for (int f : layer_file_) if (f > 0) return true;
+        return false;
+    }
     std::vector<int32_t> rank_;             ///< [layer * n_expert + rank] expert; empty: the file's order
-    int cover_ = 0;                         ///< experts per layer in the RAM tier
+    int cover_ = 0;                         ///< uniform experts per layer in the RAM tier (mean when weighted)
     std::vector<int32_t> ram_idx_;          ///< [layer * n_expert + e] pinned slot or -1
     std::vector<int32_t> spare_;            ///< [layer] pinned slot free for a home leaving the main card, or -1
     std::vector<uint64_t> last_miss_;       ///< [layer * n_expert + e] token + 1 of the last miss
