@@ -531,7 +531,9 @@ private:
     std::vector<basalt::kernels::SamplerParams> slot_sp_;
     std::vector<int32_t> slot_rope_off_;
     int32_t solo_rope_off_ = 0;
-    bool sample_rows(int S, std::string& err);   ///< the sampled slots' rows of the last batch window
+    /// The sampled slots' rows of the last batch window.  `sync` false queues the sampling and leaves the wait to the caller
+    /// (the window's own wait covers it when it is queued before that wait).
+    bool sample_rows(int S, std::string& err, bool sync = true);
     int32_t* h_commitb_ = nullptr; int32_t* m_commitb_ = nullptr;   // per slot [1, 0, pos, -1 ..], stride 2 + max_t
     int32_t* commitb_ = nullptr;
     float* tail_snap_b_ = nullptr;         ///< per (slot, QSA layer) indexer tail snapshot
@@ -559,6 +561,10 @@ private:
     void collect_profile();   // --profile: add the last window's stamps to prof_sum_
     bool capture_commit_batch(int R, std::string& err);
     bool stage_batch(const int* slots, const int* lens, int S, const int32_t* tokens, const int64_t* pos0, std::string& err);
+    /// A zero-doorbell batch window's PLE rows are gathered after its graph is launched (the graph reads them behind the hand-off's
+    /// flag): stage_batch leaves their keys here and run_slot_segs gathers them before ar_handoff.
+    std::vector<uint32_t> ple_defer_keys_;
+    size_t ple_defer_n_ = 0;
     basalt::kernels::SamplerParams sampling_ = [] {
         basalt::kernels::SamplerParams s;
         s.greedy = true;

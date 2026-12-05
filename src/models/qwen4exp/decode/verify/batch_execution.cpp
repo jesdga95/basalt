@@ -114,7 +114,11 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
         r0 += n;
     }
     for (int sg = S; sg < segf_cap_; ++sg) { h_segf_[sg] = SegRow{}; h_segf_[sg].j = 1; }   // no segment: its blocks exit
-    if (do_ple && !ss_->ple.table->gather_batch(ple_rows, (size_t) R, h_ple_, err)) return false;
+    ple_defer_n_ = 0;
+    if (do_ple && ar_on() && lb_ == 0) {   // gathered once the graph is launched (run_slot_segs)
+        ple_defer_keys_.assign(ple_rows, ple_rows + (size_t) R * PLE_N_HEADS);
+        ple_defer_n_ = (size_t) R;
+    } else if (do_ple && !ss_->ple.table->gather_batch(ple_rows, (size_t) R, h_ple_, err)) return false;
     *(volatile uint32_t*) h_seq_ = 0;
     *(volatile uint32_t*) h_flag_ = 0;
     *(volatile uint32_t*) h_flagA_ = 0;
@@ -182,6 +186,15 @@ bool Verifier::run_slot_segs(const int* rows, const int* lens, int S, const int3
     volatile uint32_t* const seq = h_seq_;
     volatile uint32_t* const flag = h_flag_;
     const int64_t steps = ar_on() ? 0 : le_ - lb_;   // the zero-doorbell graph rings no layer
+    if (ple_defer_n_ > 0) {   // the GPU runs the window's head while the rows are gathered; the graph waits for the hand-off
+        const size_t n = ple_defer_n_;
+        ple_defer_n_ = 0;
+        if (!ss_->ple.table->gather_batch(ple_defer_keys_.data(), n, h_ple_, err)) {
+            ar_handoff();   // the window runs on stale rows and is discarded with the error
+            (void) cudaStreamSynchronize(cs_);
+            return false;
+        }
+    }
     if (ar_on()) ar_handoff();
     for (int64_t k = 0; k < steps; ++k) {
         const int64_t l = lb_ + k;
@@ -239,6 +252,10 @@ bool Verifier::run_slot_segs(const int* rows, const int* lens, int S, const int3
         ms_wait += std::chrono::duration<double, std::milli>(b - a).count();
         ms_pool += ms_since(b);
     }
+    // the sampling is queued behind the window's graph before the host waits for it: the picks' launches overlap the graph's
+    // tail instead of following its wait (the stream orders them; a window that fails is discarded whole, its picks with it)
+    const bool tail_sample = le_ >= g.n_layers;
+    if (tail_sample && !sample_rows(R, err, false)) return false;
     progress_at("verify batch: waiting for the GPU to finish the window", R);
     const cudaError_t se = cudaStreamSynchronize(cs_);
     const bool dm_ok = !dm || dm_end(err);
@@ -248,7 +265,6 @@ bool Verifier::run_slot_segs(const int* rows, const int* lens, int S, const int3
     if (prof_on_) collect_profile();
     ++windows;
     if (le_ < g.n_layers) return next_ == nullptr || next_->run_slot_segs(rows, lens, S, tokens, pos, pool, next_user_, out, err);
-    if (!sample_rows(R, err)) return false;
     for (int t = 0; t < R; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
     progress_at("decode");
     progress_beat();
@@ -304,7 +320,7 @@ bool Verifier::commit_slots_end(std::string& err) {
     return next_ == nullptr || next_->commit_slots(commit_next_keep_.empty() ? nullptr : commit_next_keep_.data(), err);
 }
 
-bool Verifier::sample_rows(int S, std::string& err) {
+bool Verifier::sample_rows(int S, std::string& err, bool sync) {
     bool any = false, wide = false;
     for (int t = 0; t < S; ++t) {
         const basalt::kernels::SamplerParams& sp = slot_sp_[(size_t) last_rows_[t]];
@@ -340,7 +356,7 @@ bool Verifier::sample_rows(int S, std::string& err) {
                                        m_out_ + t, cs_);
         any = true;
     }
-    if (any && cudaStreamSynchronize(cs_) != cudaSuccess) { err = "verify batch: the row sampling failed"; return false; }
+    if (any && sync && cudaStreamSynchronize(cs_) != cudaSuccess) { err = "verify batch: the row sampling failed"; return false; }
     return true;
 }
 
