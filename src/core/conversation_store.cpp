@@ -1565,9 +1565,24 @@ bool ConversationStore::may_take(uint64_t bytes) const {
     return bytes <= budget_ && fits(bytes, std::numeric_limits<uint64_t>::max());
 }
 
+namespace {
+thread_local const ConversationStore* t_writing = nullptr;   // the store whose write() runs on this thread
+}
+
+bool ConversationStore::writing_here() const {
+    return t_writing == this;
+}
+
 bool ConversationStore::write(const ConversationSource& src, std::string& error,
                               const std::function<void()>& progress) try {
     if (!open_ || !src.ids || !src.imgs) { error = "conversation store: nothing to write"; return false; }
+    // from its own progress it would wait for write_mu_, which it holds or will take next
+    if (writing_here()) { error = "conversation store: a write is in progress on this thread"; return false; }
+    struct Here {
+        const ConversationStore* was;
+        ~Here() { t_writing = was; }
+    } here{t_writing};
+    t_writing = this;
     // what put() stores of an image: the kept checkpoints, and the live end as of the last one when it is a reply
     // past it
     ConversationSource img = src;
