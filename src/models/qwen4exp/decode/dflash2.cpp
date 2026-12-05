@@ -111,6 +111,7 @@ Dflash2Scratch Dflash2Scratch::of(const Dflash2Config& c, int64_t N, Dflash2Weig
     s.att = kernels::gqa_decode_scratch_floats(att_cells + c.block, c.block, c.n_head, c.head_dim) * 4;
     s.selh = B * (uint64_t) c.rank * 4;
     s.pairs = kernels::candidate_path_pair_floats((int) B - 1, c.top_k) * 4;
+    s.mask_x = (B - 1) * n * 4;
     s.hq = B * n * 2 + 4096;
     s.lp = B * kernels::kLogprobStride * 4;
     s.act_h = wf == Dflash2Weights::Nvfp4 ? wg::act_bytes(c.ff) : 0;
@@ -436,6 +437,7 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
     att_cells_ = cap_ + 64;
     att_scr_ = (float*) dev(sz.att, ok);
     selh_ = (float*) dev(sz.selh, ok);
+    mask_x_ = (float*) dev(sz.mask_x, ok);
     pairs_ = (float*) dev(sz.pairs, ok);
     hq_ = dev(sz.hq, ok);
     lp_ = (float*) dev(sz.lp, ok);
@@ -692,11 +694,16 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
     const int groups = (int) (N / c_.conv_group);
     h_meta_[0] = anchor;
     for (int t = 0; t < B; ++t) h_meta_[1 + 3 * t] = h_meta_[2 + 3 * t] = h_meta_[3 + 3 * t] = (int32_t) (pos + t);
+    if (!mask_x_set_) {   // the mask rows once (tok_[1 ..] hold the mask token): a draft gathers only its anchor
+        native_embed()->gather_dev(tok_ + 1, D1, mask_x_, s);
+        mask_x_set_ = true;
+    }
     cudaMemcpyAsync(tok_, h_meta_, 4, cudaMemcpyHostToDevice, s);
     cudaMemcpyAsync(pos3_, h_meta_ + 1, (size_t) B * 3 * 4, cudaMemcpyHostToDevice, s);
     // a window keeps drafts (scored tokens), then the anchor: the one kept token the rows may lack
     if (map_ != nullptr && !ctx_send(anchor, s, err)) return false;
-    native_embed()->gather_dev(tok_, B, x_, s);
+    cudaMemcpyAsync(x_ + N, mask_x_, (size_t) D1 * N * 4, cudaMemcpyDeviceToDevice, s);
+    native_embed()->gather_dev(tok_, 1, x_, s);
     kernels::WindowSegs segs;
     segs.n = 1;
     segs.row0[1] = B;
