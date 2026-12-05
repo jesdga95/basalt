@@ -1164,7 +1164,14 @@ class Service:
     def prom_snapshot(self) -> dict:
         """Thread-safe snapshot of Prometheus counters and latency histograms."""
         with self.status_lock:
-            return self.accounting.prom.snapshot()
+            snap = self.accounting.prom.snapshot()
+        console = getattr(self.engine, "console", None)
+        if console is not None and hasattr(console, "prom_totals"):
+            snap.update(console.prom_totals())
+        ct = getattr(self.engine, "conversation_totals", None)
+        if isinstance(ct, dict):
+            snap["conversation_totals"] = dict(ct)
+        return snap
 
     def _drop_stale_best(self) -> None:
         """A best is a fact about the engine that produced it: a restarted engine (another model, other flags, a

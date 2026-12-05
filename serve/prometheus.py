@@ -225,19 +225,63 @@ def render_prometheus(entries: list[tuple[dict, dict]]) -> str:
         b.add("basalt_decode_seconds_total", "counter", "Total time spent in token generation in seconds.",
               ml, float(totals.get("decode_ms") or 0.0) / 1000.0)
         spill = engine.get("spill")
+        spill_bytes = spill.get("bytes") if isinstance(spill, dict) else None
         if isinstance(spill, dict):
             spill = spill.get("experts")
         if spill is not None:
             b.add("basalt_experts_spilled", "gauge", "Number of routed experts spilled to disk.",
                   ml, int(spill))
+        if spill_bytes is not None:
+            b.add("basalt_experts_spilled_bytes", "gauge", "Bytes of routed experts spilled to disk.",
+                  ml, int(spill_bytes))
         if engine.get("expert_total") is not None:
             b.add("basalt_experts", "gauge", "Total number of routed experts.",
                   ml, int(engine["expert_total"]))
 
-        refused = (m.get("conversation") or {}).get("refused")
-        if refused is not None:
+        lookups = p.get("expert_lookups")
+        if isinstance(lookups, dict):
+            for tier in ("vram", "peer", "ram", "ssd"):
+                if lookups.get(tier) is not None:
+                    b.add("basalt_expert_lookups_total", "counter",
+                          "Total routed expert lookups served by tier since the engine started.",
+                          ml + [("tier", tier)], int(lookups[tier]))
+
+        accept_pos = p.get("accept_pos")
+        if accept_pos:
+            for pos, (acc, off) in enumerate(accept_pos, start=1):
+                pl = ml + [("position", str(pos))]
+                b.add("basalt_draft_position_offered_total", "counter",
+                      "Total speculative draft tokens proposed at each 1-based draft position since the engine started.",
+                      pl, int(off))
+                b.add("basalt_draft_position_accepted_total", "counter",
+                      "Total speculative draft tokens accepted at each 1-based draft position since the engine started.",
+                      pl, int(acc))
+
+        conv = m.get("conversation") or {}
+        if conv.get("parked") is not None:
+            b.add("basalt_conversation_cache_parked", "gauge",
+                  "Number of conversations currently parked in the conversation cache.", ml, int(conv["parked"]))
+        if conv.get("bytes") is not None:
+            b.add("basalt_conversation_cache_bytes", "gauge",
+                  "Bytes currently held in the conversation cache.", ml, int(conv["bytes"]))
+        if conv.get("evictions") is not None:
+            b.add("basalt_conversation_cache_evictions_total", "counter",
+                  "Conversations evicted from the conversation cache since the engine started.",
+                  ml, int(conv["evictions"]))
+        if conv.get("refused") is not None:
             b.add("basalt_conversation_parking_refused_total", "counter",
-                  "Conversation-cache parkings refused by RAM admission since the engine started.", ml, int(refused))
+                  "Conversation-cache parkings refused by RAM admission since the engine started.",
+                  ml, int(conv["refused"]))
+        ct = p.get("conversation_totals")
+        if isinstance(ct, dict):
+            b.add("basalt_conversation_cache_restores_total", "counter",
+                  "Conversation-cache restores since the engine started.", ml, int(ct.get("restores") or 0))
+            b.add("basalt_conversation_cache_restored_tokens_total", "counter",
+                  "Total tokens restored from the conversation cache since the engine started.",
+                  ml, int(ct.get("restored_tokens") or 0))
+            b.add("basalt_conversation_cache_restore_seconds_total", "counter",
+                  "Total time spent restoring from the conversation cache in seconds since the engine started.",
+                  ml, float(ct.get("restored_ms") or 0.0) / 1000.0)
 
         gaps = m.get("gaps")
         if isinstance(gaps, dict):
@@ -260,10 +304,24 @@ def render_prometheus(entries: list[tuple[dict, dict]]) -> str:
                   "Tokens from the windows counted in basalt_engine_decode_busy_seconds_total.",
                   ml, int(gaps.get("decode_tokens") or 0))
 
+        # ---- Per-model GPU memory breakdown and expert slots ----
+        hw = m.get("hardware") or {}
+        hw_static_gpus = (m.get("hardware_static") or {}).get("gpus") or []
+        for i, g in enumerate(hw.get("gpus") or []):
+            gname = g.get("name") or (hw_static_gpus[i].get("name") if i < len(hw_static_gpus) else None) or f"gpu{i}"
+            mgl = ml + [("gpu", str(i)), ("name", str(gname))]
+            if g.get("expert_slots") is not None:
+                b.add("basalt_gpu_expert_slots", "gauge",
+                      "Number of routed expert slots currently held on the GPU.", mgl, int(g["expert_slots"]))
+            vp = g.get("vram_parts")
+            if isinstance(vp, dict):
+                for part in ("experts", "kv", "other"):
+                    if vp.get(part) is not None:
+                        b.add("basalt_gpu_memory_part_bytes", "gauge",
+                              "GPU memory breakdown in bytes by part.", mgl + [("part", part)], int(vp[part]))
+
         # ---- Host / GPU hardware metrics (emitted once per scrape) ----
         if not hw_emitted:
-            hw = m.get("hardware") or {}
-            hw_static_gpus = (m.get("hardware_static") or {}).get("gpus") or []
             for i, g in enumerate(hw.get("gpus") or []):
                 gname = g.get("name") or (hw_static_gpus[i].get("name") if i < len(hw_static_gpus) else None) or f"gpu{i}"
                 gl = [("gpu", str(i)), ("name", str(gname))]
@@ -283,5 +341,18 @@ def render_prometheus(entries: list[tuple[dict, dict]]) -> str:
             if hw.get("ram_total") is not None:
                 b.add("basalt_ram_total_bytes", "gauge", "Host RAM total in bytes.", [], int(hw["ram_total"]))
             hw_emitted = True
+
+    # Host RAM breakdown (emitted once per scrape, preferring a loaded model's ram_parts)
+    ram_parts = None
+    for m, _ in entries:
+        rp = (m.get("hardware") or {}).get("ram_parts")
+        if isinstance(rp, dict):
+            if ram_parts is None or (rp.get("experts") or 0) > (ram_parts.get("experts") or 0):
+                ram_parts = rp
+    if isinstance(ram_parts, dict):
+        for part in ("experts", "page_cache", "other"):
+            if ram_parts.get(part) is not None:
+                b.add("basalt_ram_part_bytes", "gauge",
+                      "Host RAM breakdown in bytes by part.", [("part", part)], int(ram_parts[part]))
 
     return b.render()

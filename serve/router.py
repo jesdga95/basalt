@@ -242,6 +242,31 @@ class Router:
         startup = {"startup": self.registry.status()} if self.registry is not None else {}
         return {**m, "models": self.models(), "swap": self.swap_status(), **startup}
 
+    def prom_snapshot(self, svc) -> dict:
+        """Prometheus snapshot for `svc`, summing engine-scoped counters across pooled replicas."""
+        snap = svc.prom_snapshot()
+        if svc not in self.pools:
+            return snap
+        snaps = [snap, *(r.prom_snapshot() for r in self.pools[svc][1:])]
+        lookups = [s["expert_lookups"] for s in snaps if isinstance(s.get("expert_lookups"), dict)]
+        if lookups:
+            snap["expert_lookups"] = {k: sum(x.get(k, 0) for x in lookups) for k in ("vram", "peer", "ram", "ssd")}
+        acc = [s["accept_pos"] for s in snaps if s.get("accept_pos")]
+        if acc:
+            n = max(len(x) for x in acc)
+            snap["accept_pos"] = [
+                (sum(x[j][0] for x in acc if j < len(x)), sum(x[j][1] for x in acc if j < len(x)))
+                for j in range(n)
+            ]
+        ct = [s["conversation_totals"] for s in snaps if isinstance(s.get("conversation_totals"), dict)]
+        if ct:
+            snap["conversation_totals"] = {
+                "restores": sum(x.get("restores", 0) for x in ct),
+                "restored_tokens": sum(x.get("restored_tokens", 0) for x in ct),
+                "restored_ms": sum(x.get("restored_ms", 0.0) for x in ct),
+            }
+        return snap
+
     def join(self, svc, *, generation: bool = False, session: str | None = None, prefix: str = "") -> Turn:
         """Take a turn for a model. Select the generation replica when the turn is granted."""
         key = hashlib.blake2b(session.encode("utf-8", "surrogatepass"), digest_size=16).digest() if (
