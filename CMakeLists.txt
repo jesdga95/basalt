@@ -938,7 +938,7 @@ add_library(tiers STATIC src/core/expert_source.cpp src/core/expert_cache.cpp sr
 target_include_directories(tiers PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(tiers PUBLIC core kernels kernels_cpu ${_gpu_runtime_target})
 # the routed-expert tier: slots, per-layer LRU, RAM tier with CPU compute, file reads, second cards
-add_library(expert_tier STATIC src/core/expert_tier.cpp src/core/tier_experts.cpp)
+add_library(expert_tier STATIC src/core/expert_tier.cpp src/core/tier_experts.cpp src/core/expert_staging.cpp)
 target_include_directories(expert_tier PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_gpu_include_directories})
 target_link_libraries(expert_tier PUBLIC model tiers peer_share mmq core kernels kernels_cpu platform ${_gpu_runtime_target})
 if(BASALT_MODEL_QWEN4EXP)
