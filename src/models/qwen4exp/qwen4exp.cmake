@@ -34,6 +34,7 @@ add_library(model_qwen4exp_kernels STATIC
   src/models/qwen4exp/kernels/kv_q4.cu
   src/models/qwen4exp/kernels/fused_gr.cu
   src/models/qwen4exp/kernels/cvec.cu
+  src/models/qwen4exp/kernels/loop.cu
   src/models/qwen4exp/kernels/qsa_decode_attn.cu
   src/models/qwen4exp/kernels/qsa_dec_attn.cu
   src/models/qwen4exp/kernels/qsa_dec_fused.cu
@@ -59,6 +60,7 @@ target_link_libraries(model_qwen4exp_kernels PUBLIC kernels kernels_cpu)
 # The composed layer: layer and session, the verify windows, the MTP drafter, the conversation state.
 add_library(model_qwen4exp_engine STATIC src/models/qwen4exp/decode/layer.cpp src/models/qwen4exp/decode/expert_dispatch.cpp
   src/models/qwen4exp/decode/session.cpp
+  src/models/qwen4exp/loop/loop.cpp
   src/models/qwen4exp/decode/kv_arena.cpp
   src/models/qwen4exp/decode/layout.cpp
   src/models/qwen4exp/decode/native_head.cpp
@@ -124,6 +126,7 @@ add_library(model_qwen4exp_prefill STATIC src/models/qwen4exp/prefill/gemm.cu sr
   src/models/qwen4exp/prefill/stream.cpp
   src/models/qwen4exp/prefill/ahead.cpp
   src/models/qwen4exp/prefill/layer.cpp
+  src/models/qwen4exp/prefill/loop.cpp
   src/models/qwen4exp/prefill/gdn.cpp
   src/models/qwen4exp/prefill/qsa.cpp
   src/models/qwen4exp/prefill/shared_expert.cpp

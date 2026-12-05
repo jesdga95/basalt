@@ -26,8 +26,8 @@ bool Prefill::Run::Chunk::Experts::fp4_fused() {
     fp4::plan_blocks(off_dev, E, fp.tile_off, fp.blk_off, m.cs);
     const auto& f = lay.fmt[(size_t) l];
     const size_t per = (size_t) std::min<int>(fp4::kMaxBatch, std::max(1, m.ring / 3));
-    size_t k = seq_start[(size_t) l];
-    const size_t kend = seq_start[(size_t) l + 1];
+    size_t k = seq_start[step_i];
+    const size_t kend = seq_start[step_i + 1];
     for (int32_t e = 0; e < E;) {
         fp4::Batch b;
         const int32_t e0 = e;

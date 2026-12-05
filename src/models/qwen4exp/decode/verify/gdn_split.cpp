@@ -139,6 +139,10 @@ int64_t Verifier::gs_peer_bytes(const WeightTable& wt, const ModelGeometry& g, i
 void Verifier::gs_init() {
     using basalt::core::GdnHeadSlice;
     if (dm_ == nullptr || dm_->pdev < 0 || wt_ == nullptr) return;
+    if (loop_) {   // the peer's head slices hold the base GDN states only
+        basalt::log::warn("basalt verify", "the GDN head split is off: the looped adapter");
+        return;
+    }
     const ModelGeometry& g = *g_;
     const int HK = (int) g.ssm_k_heads, HV = (int) g.ssm_v_heads, S = (int) g.ssm_state_size, HIST = (int) g.ssm_d_conv - 1;
     const int64_t N = g.n_embd, C = g.ssm_conv_channels, ZV = g.ssm_value_dim;

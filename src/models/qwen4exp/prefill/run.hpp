@@ -13,6 +13,7 @@
 #include "basalt/models/qwen4exp/geometry.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
+#include "basalt/models/qwen4exp/loop.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include <algorithm>
 #include <atomic>
@@ -80,7 +81,9 @@ struct Prefill::Run::Chunk {
     bool ple_layer(int64_t l);
     bool start_stream();
     bool publish_route(int64_t layer);
-    bool layer(int64_t l);
+    bool layer(size_t step);
+    bool loop_in();
+    void lora(int target, const float* x, int64_t ldx, float* y, int64_t ldy);
     bool gdn(const core::LayerView& v);
     bool qsa(const core::LayerView& v);
     bool moe(int64_t l, const core::LayerView& v);
@@ -128,7 +131,9 @@ struct Prefill::Run::Chunk {
     int64_t c0;
     const int64_t T, p0;
     bool ple_pending = ple_on;
-    int64_t qsa_index = 0, gdn_index = 0;
+    std::vector<core::LoopStep> steps;   // the chunk's layer steps (loop.hpp): each layer once without the looped adapter
+    size_t step_i = 0;
+    const core::LoopStep* cur = nullptr;
     // this chunk's stream - every non-resident expert of every layer, layer by layer in id order (entry
     // k lands in ring slot k % ring); a copy is issued once the entry `ring` before it is consumed (its slot's
     // `used` event recorded), so the copy stream never waits on an event that is not queued yet
@@ -169,7 +174,8 @@ struct Prefill::Run::Chunk {
     } issuer_join{&a_stop, &issuer};
     const bool threaded_issue = stream_all;
     bool peer_async = false;
-    const int ahead_n = !stream_all && m.host_res != nullptr && m.cache != nullptr && m.src != nullptr &&
+    // the next layer's routing guess assumes layers run once
+    const int ahead_n = !core::loop_runs(g, LB, LE) && !stream_all && m.host_res != nullptr && m.cache != nullptr && m.src != nullptr &&
                                 m.guess_cap >= T * K
                             ? (m.ring - STAGE) / 2 : 0;
     int64_t guess_for = -1;   // the layer whose routing this layer's half guessed

@@ -98,11 +98,19 @@ __global__ void sigmoid_scale_rows_kernel(float* __restrict__ out, const float* 
 }
 
 constexpr bool fused_swiglu_q81_enabled() { return true; }
+
+// h = silu(gate) * up in place over gate (the looped adapter's down LoRA reads h)
+__global__ void swiglu_rows_kernel(float* __restrict__ gate, const float* __restrict__ up, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * THREADS + threadIdx.x;
+    if (i >= n) return;
+    const float gv = gate[i];
+    gate[i] = gv / (1.0f + expf(-gv)) * up[i];
+}
 }  // namespace
 
 void shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& nw,
                          const uint16_t* gate_inp_bf16, float* gate, float* up, float* g, float* out, int64_t n_embd,
-                         int64_t n_ff, void* stream) {
+                         int64_t n_ff, void* stream, const LoopSharedLora* lora) {
     if (n_tok < 1 || n_tok > 64 || !nw.q8_1 || !nw.gate_data || !nw.up_data || !nw.down_data || !stream)
         throw std::invalid_argument("shared_expert_multi: needs 1..64 tokens, native weights, scratch and a stream");
     cudaStream_t cs = (cudaStream_t) stream;
@@ -110,8 +118,18 @@ void shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& n
     const void* x_q8_1 = nw.q8_1;
     native_mmvq(nw.gate_type, nw.gate_data, x_q8_1, gate, (int) n_embd, (int) n_ff, n_tok, stream);
     native_mmvq(nw.up_type, nw.up_data, x_q8_1, up, (int) n_embd, (int) n_ff, n_tok, stream);
-    native_swiglu_quantize_q8_1(gate, up, nw.q8_1, (int) n_ff, n_tok, stream);
-    native_mmvq(nw.down_type, nw.down_data, nw.q8_1, out, (int) n_ff, (int) n_embd, n_tok, stream);
+    if (lora == nullptr) {
+        native_swiglu_quantize_q8_1(gate, up, nw.q8_1, (int) n_ff, n_tok, stream);
+        native_mmvq(nw.down_type, nw.down_data, nw.q8_1, out, (int) n_ff, (int) n_embd, n_tok, stream);
+    } else {
+        if (lora->gate) loop_lora_rows(*lora->gate, x, n_embd, gate, n_ff, n_tok, lora->tmp, stream);
+        if (lora->up) loop_lora_rows(*lora->up, x, n_embd, up, n_ff, n_tok, lora->tmp, stream);
+        const int64_t nh = (int64_t) n_tok * n_ff;
+        swiglu_rows_kernel<<<(unsigned) ((nh + THREADS - 1) / THREADS), THREADS, 0, cs>>>(gate, up, nh);
+        native_quantize_q8_1(gate, nw.q8_1, (int) n_ff, n_tok, stream);
+        native_mmvq(nw.down_type, nw.down_data, nw.q8_1, out, (int) n_ff, (int) n_embd, n_tok, stream);
+        if (lora->down) loop_lora_rows(*lora->down, gate, n_ff, out, n_embd, n_tok, lora->tmp, stream);
+    }
     if (n_tok > 1) {   // one gemv for all rows (outputs identical), fused sigmoid+scale
         bf16_gemv_fp32_mmvf_multi(x, n_embd, gate_inp_bf16, g, 1, n_embd, 1, n_tok, stream);
         launch_pdl(sigmoid_scale_rows_kernel, dim3((unsigned) ((n_embd + THREADS - 1) / THREADS), (unsigned) n_tok),

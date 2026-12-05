@@ -1,3 +1,4 @@
+#include "basalt/models/qwen4exp/loop.hpp"
 #include "state.hpp"
 #include "layout.hpp"
 #include "basalt/ggml/ggml.h"
@@ -290,6 +291,14 @@ bool Prefill::carve(size_t T, void* alloc) {
     m.mixed = o.take<float>(T * N, ok); m.mixed_bf = o.take<uint16_t>(T * N, ok);
     m.mixed_h = o.take<uint16_t>(T * N, ok); m.bo = o.take<float>(T * N, ok);
     m.steps_dev = o.take<int32_t>(T * basalt::kernels::kStepCount, ok);
+    if (core::loop_runs(g, ss.layer_lo, ss.layer_hi)) {   // bytes_needed takes the same
+        m.loop_rows = (int64_t) std::min<size_t>(T, kLoopRows);
+        m.R_anchor = o.take<float>(T * D, ok); m.R_mprev = o.take<float>(T * D, ok);
+        m.loop_ns = o.take<float>(m.loop_rows * D, ok); m.loop_na = o.take<float>(m.loop_rows * D, ok);
+        m.loop_rms = o.take<float>(m.loop_rows * HC, ok);
+        m.loop_tmp = o.take<float>(m.loop_rows * basalt::kernels::kLoopMixMaxRank, ok);
+        m.lora_tmp = o.take<float>(T * basalt::kernels::kLoopLoraMaxRank, ok);
+    }
     basalt::kernels::QsaShapes s = basalt::kernels::qsa_real_shapes();
     s.n_head = g.n_head; s.n_head_kv = g.n_head_kv; s.head_dim = g.head_dim; s.idx_n_head = g.idx_q_heads;
     s.idx_dim = g.idx_key_dim;
@@ -422,6 +431,11 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
     f(T * D);
     f(T * HC); f(T * N); o.take<uint16_t>(T * N, ok); o.take<uint16_t>(T * N, ok); f(T * N);
     o.take<int32_t>(T * basalt::kernels::kStepCount, ok);
+    if (core::loop_runs(g, ss.layer_lo, ss.layer_hi)) {
+        const size_t rows = std::min<size_t>(T, kLoopRows);
+        f(T * D); f(T * D); f(rows * D); f(rows * D); f(rows * HC); f(rows * basalt::kernels::kLoopMixMaxRank);
+        f(T * basalt::kernels::kLoopLoraMaxRank);
+    }
     basalt::kernels::QsaShapes s = basalt::kernels::qsa_real_shapes();
     s.n_head = g.n_head; s.n_head_kv = g.n_head_kv; s.head_dim = g.head_dim; s.idx_n_head = g.idx_q_heads;
     s.idx_dim = g.idx_key_dim;

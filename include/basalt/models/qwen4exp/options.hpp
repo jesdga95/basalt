@@ -125,6 +125,9 @@ struct Options : CommonOptions {
     int cvec_first = -1, cvec_last = -1;   ///< llama.cpp's defaults: 1 .. the last layer
     int cvec_mode = 1;                     ///< 0 = project, 1 = add (llama.cpp's default)
     int cvec_single = -1;                  ///< --cvec-dir single:L (project mode): layer L's direction everywhere
+    /// --loop-adapter FILE (.safetensors, its .json beside it): the looped adapter (basalt/models/qwen4exp/loop.hpp)
+    std::string loop_adapter;
+    int loop_passes = 0;   ///< --loop-passes 1/2/3; 0: the checkpoint's trained pass count
     /// --serve: also keep a checkpoint every N freshly read prompt tokens (0 = only at the last turn boundary)
     int64_t prompt_cache_every = 16384;
 };

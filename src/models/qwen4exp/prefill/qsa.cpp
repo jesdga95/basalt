@@ -28,6 +28,7 @@ using namespace detail;
 
 bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     // ======================= QSA =======================
+    const int64_t qsa_index = cur->qsa_slot;
     const core::QsaState& st = ss.qsa_states[qsa_index];
     const core::WeightRef *wq = need(v, "attn_q.weight", err), *wk = need(v, "attn_k.weight", err),
                           *wv = need(v, "attn_v.weight", err), *wo = need(v, "attn_output.weight", err),
@@ -40,6 +41,9 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     if (!native_proj(m.gemm, wk, m.mixed_h, m.Kc, T, v.name("attn_k.weight"), err)) return false;
     if (!native_proj(m.gemm, wv, m.mixed_h, m.Vc, T, v.name("attn_v.weight"), err)) return false;
     if (!native_proj(m.gemm, wq, m.mixed_h, m.Qf, T, v.name("attn_q.weight"), err)) return false;
+    lora(core::kLoopK, m.mixed, N, m.Kc, g.n_head_kv * g.head_dim);
+    lora(core::kLoopV, m.mixed, N, m.Vc, g.n_head_kv * g.head_dim);
+    lora(core::kLoopQ, m.mixed, N, m.Qf, g.n_head * 2 * g.head_dim);
     if (!bf16_proj(m.gemm, wik, m.mixed_bf, m.idx_raw, T, v.name("indexer.k_proj.weight"), err)) return false;
     if (!bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, T, v.name("indexer.q_proj.weight"), err)) return false;
     norm_rope(m.Kc, 512, 256, m.Kc, 512, 256, (const float*) wkn->data, T, 2, 256, EPS, p0, basalt::kernels::rope_scaling(),
@@ -205,7 +209,10 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
         gate_attn(m.attn, m.Qf, m.attn_h, T, m.cs);
     }
     if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), err)) return false;
-    ++qsa_index;
+    if (core::loop_lora(*cur, core::kLoopO)) {   // the o LoRA reads the gated rows (the ungated ones are dead here)
+        basalt::kernels::loop_f16_rows(m.attn_h, ZV, m.attn, ZV, T, m.cs);
+        lora(core::kLoopO, m.attn, ZV, m.bo, N);
+    }
     return true;
 }
 
