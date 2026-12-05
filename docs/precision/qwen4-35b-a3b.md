@@ -4,7 +4,9 @@ What the `qwen4exp` pack of Qwen4-35B-A3B costs against the BF16 model. Where ea
 ([compute detail](qwen38-flash-next.md#where-each-stage-rounds)) at this model's widths; the method is the
 [quality suite](quality-suite.md).
 
-- **Drafting:** greedy output with either drafter on is bitwise identical to plain decoding.
+- **Drafting:** greedy output with either drafter on is bitwise identical to plain decoding. The DFlash 2 drafter with
+  the pack's draft vocabulary proposes only the listed and context-row tokens: their scores are the whole head's, so only
+  the drafts change, never what verify keeps.
 - **Batching:** every slot's tokens are bitwise its tokens alone (`tools/batch_identity.py` at 2, 8, 16 and 64 slots).
 
 ## Where each stage rounds

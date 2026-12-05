@@ -20,7 +20,10 @@ size_t scratch_bytes(int64_t rows, int max_columns);
 /// For column c < columns: source row r(c) = (c / per) * block + (block - per) + c % per of `x` (BF16 [..][kHidden]; per =
 /// block: every row) gets the head's 16 best rows by score code . x * scale in `out` + r(c) * stride, row_logprobs'
 /// layout: [0], [1] zero, [2 + 2j] the j-th row (int bits), [3 + 2j] its score, the best first, the lower row on a tie.
-void run(const uint16_t* x, int columns, int block, int per, const int8_t* codes, const float* row_scales, int64_t rows,
-         float* out, int stride, void* scratch, void* stream);
+/// `row_ids` (device, `rows` entries; null: every row of the head, `rows` of them): the rows the call scores, position p
+/// scoring head row row_ids[p] (a negative entry scores nothing) and naming it by that row. A list whose length is a
+/// multiple of 128 takes the few-column producers.
+void run(const uint16_t* x, int columns, int block, int per, const int8_t* codes, const float* row_scales,
+         const int32_t* row_ids, int64_t rows, float* out, int stride, void* scratch, void* stream);
 
 }  // namespace basalt::kernels::head_topk

@@ -76,7 +76,9 @@ python3 tools/convert/convert.py --drafter Qwen4-35B-A3B-Dflash2 --into Qwen4-35
 ```
 
 It reads five target layers, each as the next layer's block input (the hyper-connection read's mixed rows), and drafts a
-causal block of 7 tokens in one pass, its selector picking the path through the target head's top 16 candidates. It is
+causal block of 7 tokens in one pass, its selector picking the path through the target head's top 16 candidates. With
+the pack's draft vocabulary its head scores the list's base tokens and 1,024 context rows (the tokens the list lacks
+that the conversations used: each draft's anchor, a prompt's latest 768) instead of every row. It is
 much faster than the MTP on structured output (nearly every draft kept, over 7 tokens a window) and a little slower on prose. It runs on one card (no layer split).
 
 ## Speed

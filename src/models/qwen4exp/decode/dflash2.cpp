@@ -11,6 +11,7 @@
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/head_topk.hpp"
 #include "basalt/kernels/window_segs.hpp"
+#include "basalt/log.hpp"
 #include "basalt/models/qwen4exp/decode/dflash2_checks.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 
@@ -101,6 +102,8 @@ Dflash2Drafter::~Dflash2Drafter() {
     if (h_meta_) cudaFreeHost(h_meta_);
     if (h_ids_) cudaFreeHost(h_ids_);
     if (h_conf_) cudaFreeHost(h_conf_);
+    if (h_stage_) cudaFreeHost(h_stage_);
+    if (stage_done_) cudaEventDestroy(stage_done_);
     for (Lane& ln : lane_)
         if (ln.h_pos) cudaFreeHost(ln.h_pos);
     if (own_) cudaStreamDestroy(own_);
@@ -140,8 +143,10 @@ int Dflash2Drafter::tap_slot(int64_t l) const {
     return -1;
 }
 
-bool Dflash2Drafter::load(const FileRange& section, const Json& meta, const ModelGeometry& g, int sessions, std::string& err) {
+bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, const Json& meta, const ModelGeometry& g, int sessions,
+                          std::string& err) {
     if (!Dflash2Config::from_meta(meta, g, section.bytes, c_, err)) return false;
+    vocab_ = vocab;
     const Json* tens = meta.get("dflash2")->get("tensors");
     if (tens == nullptr || !tens->is_object()) { err = "dflash2: meta.dflash2 has no tensor table"; return false; }
     n_embd_ = g.n_embd;
@@ -389,8 +394,35 @@ bool Dflash2Drafter::bind(const NativeHead* head, int64_t n_vocab, std::string& 
     bool ok = true;
     const int B = c_.block;
     if (head->i8() != nullptr && n_embd_ == kernels::head_topk::kHidden && c_.top_k <= kernels::head_topk::kTop) {
-        // the int8 rows' 16 best per column, no logits
-        topk_scr_ = dev(kernels::head_topk::scratch_bytes(n_vocab, rows_max_), ok);
+        // the int8 rows' 16 best per column, no logits: over the draft vocabulary's rows and the context rows when the pack
+        // lists one, else over every row
+        int64_t scored = n_vocab;
+        if (dflash2_head_mode(vocab_.empty() ? 0 : vocab_.size()) == Dflash2Head::Listed) {
+            std::vector<int32_t> base;
+            if (!dflash2_read_list(vocab_, n_vocab, c_.top_k, base, err)) return false;
+            n_base_ = (int64_t) base.size();
+            n_rows_ = (n_base_ + Dflash2CtxRows::kRows + 127) / 128 * 128;
+            map_ = (int32_t*) dev((size_t) n_rows_ * 4, ok);
+            if (ok && cudaHostAlloc((void**) &h_stage_, (size_t) Dflash2CtxRows::kRows * 4, cudaHostAllocDefault) != cudaSuccess) {
+                h_stage_ = nullptr;
+                ok = false;
+            }
+            if (ok && cudaEventCreateWithFlags(&stage_done_, cudaEventDisableTiming) != cudaSuccess) {
+                stage_done_ = nullptr;
+                ok = false;
+            }
+            if (!ok) { (void) cudaGetLastError(); err = "dflash2: out of device memory for the draft vocabulary"; return false; }
+            ctx_.reset(n_vocab, base.data(), n_base_);
+            if (cudaMemcpy(map_, base.data(), (size_t) n_base_ * 4, cudaMemcpyHostToDevice) != cudaSuccess ||
+                cudaMemset(map_ + n_base_, 0xff, (size_t) (n_rows_ - n_base_) * 4) != cudaSuccess) {   // -1: unused
+                err = "dflash2: the draft vocabulary's map did not reach the device";
+                return false;
+            }
+            scored = n_rows_;
+            basalt::log::info("basalt dflash2", "draft head over %lld listed tokens and %lld context rows", (long long) n_base_,
+                              (long long) Dflash2CtxRows::kRows);
+        }
+        topk_scr_ = dev(kernels::head_topk::scratch_bytes(scored, rows_max_), ok);
         if (!ok) { err = "dflash2: out of device memory for the head's top-k scratch"; return false; }
         i8_codes_ = static_cast<const int8_t*>(head->i8());
         i8_scales_ = reinterpret_cast<const float*>(i8_codes_ + (((size_t) n_vocab * (size_t) n_embd_ + 15) & ~(size_t) 15));
@@ -400,6 +432,48 @@ bool Dflash2Drafter::bind(const NativeHead* head, int64_t n_vocab, std::string& 
     logits_ = (float*) dev((size_t) B * n_vocab * 4, ok);
     lp_scr_ = (float*) dev(kernels::row_logprobs_scratch_floats(B, (int) n_vocab) * 4, ok);
     if (!ok) { err = "dflash2: out of device memory for the head's rows"; return false; }
+    return true;
+}
+
+void Dflash2Drafter::note_prompt(const int32_t* ids, int64_t n) {
+    if (map_ == nullptr || ids == nullptr) return;
+    const std::lock_guard<std::mutex> lock(ctx_mu_);
+    ctx_.note_prompt(ids, n);
+}
+
+// the anchors' rows, then the rows noted since the last upload into the map, ahead of the draft on `s`
+bool Dflash2Drafter::ctx_send(const int32_t* anchors, int n, cudaStream_t s, std::string& err) {
+    if (stage_pending_) {   // the last upload's copies read the staging until the stream passes its event
+        if (cudaEventSynchronize(stage_done_) != cudaSuccess) { err = "dflash2: the context rows' upload failed"; return false; }
+        stage_pending_ = false;
+        const std::lock_guard<std::mutex> lock(ctx_mu_);
+        ctx_.released();
+    }
+    Dflash2CtxRows::Upload u;
+    {
+        const std::lock_guard<std::mutex> lock(ctx_mu_);
+        for (int i = 0; i < n; ++i) ctx_.note(anchors[i]);
+        u = ctx_.stage(h_stage_);
+        if (u.spans == 0 && ctx_.busy()) { err = "dflash2: the context rows' staging is lost"; return false; }
+    }
+    if (u.spans == 0) return true;
+    bool ok = true;
+    for (int k = 0; k < u.spans; ++k)
+        ok = ok && cudaMemcpyAsync(map_ + n_base_ + u.first[k], h_stage_ + u.first[k], (size_t) u.n[k] * 4, cudaMemcpyHostToDevice,
+                                   s) == cudaSuccess;
+    if (!ok || cudaEventRecord(stage_done_, s) != cudaSuccess) {
+        // a queued copy may still read the staging: it is free again only once the stream has drained
+        (void) cudaGetLastError();
+        if (cudaStreamSynchronize(s) == cudaSuccess) {
+            const std::lock_guard<std::mutex> lock(ctx_mu_);
+            ctx_.released();
+        }
+        err = "dflash2: the context rows' upload failed";
+        return false;
+    }
+    stage_pending_ = true;
+    const std::lock_guard<std::mutex> lock(ctx_mu_);
+    ctx_.sent(u);
     return true;
 }
 
@@ -532,6 +606,8 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
     }
     cudaMemcpyAsync(tok_, h_meta_, 4, cudaMemcpyHostToDevice, s);
     cudaMemcpyAsync(pos3_, h_meta_ + 1, (size_t) B * 3 * 4, cudaMemcpyHostToDevice, s);
+    // a window keeps drafts (scored tokens), then the anchor: the one kept token the rows may lack
+    if (map_ != nullptr && !ctx_send(&anchor, 1, s, err)) return false;
     cudaMemcpyAsync(x_ + N, mask_x_, (size_t) D1 * N * 4, cudaMemcpyDeviceToDevice, s);
     native_embed()->gather_dev(tok_, 1, x_, s);
     kernels::WindowSegs segs;
@@ -611,8 +687,8 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
     // rows 1 .. B - 1: the head's candidates, the selector's projection, one path through them
     wg::norm_pack(x_ + N, norm_, c_.eps, N, D1, act_, xn_, s);
     if (topk_scr_ != nullptr) {
-        kernels::head_topk::run(static_cast<const uint16_t*>(act_), D1, D1, D1, i8_codes_, i8_scales_, n_vocab_, lp_,
-                                kernels::kLogprobStride, topk_scr_, s);
+        kernels::head_topk::run(static_cast<const uint16_t*>(act_), D1, D1, D1, i8_codes_, i8_scales_, map_,
+                                map_ != nullptr ? n_rows_ : n_vocab_, lp_, kernels::kLogprobStride, topk_scr_, s);
     } else {
         kernels::native_quantize_q8_1(xn_, hq_, (int) N, D1, s);
         head_logits(hq_, D1, s);
@@ -657,6 +733,7 @@ bool Dflash2Drafter::draft_batch(const int* sess, const int32_t* anchor, const i
             p3[0] = p3[1] = p3[2] = (int32_t) (pos[i] + t);
         }
     cudaMemcpyAsync(tok_, ht, (size_t) RB * 4 * 4, cudaMemcpyHostToDevice, s);   // tokens, then positions (3 a row)
+    if (map_ != nullptr && !ctx_send(anchor, count, s, err)) return false;
     native_embed()->gather_dev(tok_, RB, x_, s);
     const int32_t* pos3 = tok_ + RB;
     kernels::WindowSegs segs;
@@ -750,8 +827,8 @@ bool Dflash2Drafter::draft_batch(const int* sess, const int32_t* anchor, const i
         gemm(w, r, y, 1, N, act_, RB, lane_[0].ws, s);
     }
     if (topk_scr_ != nullptr) {   // rows 1 .. B - 1 of each block
-        kernels::head_topk::run(static_cast<const uint16_t*>(act_), count * D1, B, D1, i8_codes_, i8_scales_, n_vocab_, lp_,
-                                kernels::kLogprobStride, topk_scr_, s);
+        kernels::head_topk::run(static_cast<const uint16_t*>(act_), count * D1, B, D1, i8_codes_, i8_scales_, map_,
+                                map_ != nullptr ? n_rows_ : n_vocab_, lp_, kernels::kLogprobStride, topk_scr_, s);
     } else {   // the head's logits a block at a time (its rows are one block's)
         for (int i = 0; i < count; ++i) {
             const size_t r1 = (size_t) i * B + 1;

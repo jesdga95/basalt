@@ -15,7 +15,11 @@
 //
 // Projections run on the window gemm as the pack stores them: BF16 as in the checkpoint, or rounded by the converter (q,
 // k, v, o and the MLP's NVFP4 planes, the others Q8_0, read as Q8 planes); drafts only, every draft is verified exactly.
-// The head is the target's own.  One ring set per session (a batch slot
+// The head is the target's own.  With the pack's draft vocabulary (its mtp/draft_vocab: the base tier) the head scores
+// only the listed tokens' rows and kCtxRows context rows, read from the target's head through an id map: the context
+// rows hold the tokens the list lacks that the conversations used (each draft's anchor, a prompt's latest ones), the
+// oldest replaced first.  The candidates are the best of those rows, each the value the whole head gives it, so a draft
+// changes only where a token outside the scored rows would have been among them.  One ring set per session (a batch slot
 // or the main sequence).  Every call runs on the stream it is given.
 #pragma once
 
@@ -23,12 +27,14 @@
 
 #include "basalt/core/model_file.hpp"
 #include "basalt/kernels/window_gemm.hpp"
+#include "basalt/models/qwen4exp/decode/dflash2_vocab.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 
 #include <algorithm>
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -58,10 +64,13 @@ public:
     /// copy for a Q8_0 head of `head_bytes`).
     static uint64_t plan_bytes(const Dflash2Config& c, const ModelGeometry& g, int sessions, uint64_t section_bytes,
                                uint64_t head_bytes);
-    /// Reads the section's weights to the current device and allocates `sessions` ring sets.
-    bool load(const FileRange& section, const Json& meta, const ModelGeometry& g, int sessions, std::string& err);
+    /// Reads the section's weights to the current device and allocates `sessions` ring sets; `vocab`: the draft vocabulary
+    /// (int32 ids), empty for none.
+    bool load(const FileRange& section, const FileRange& vocab, const Json& meta, const ModelGeometry& g, int sessions, std::string& err);
     /// The target's head (Q8_0 rows the native MMVQ takes) and its vocabulary.
     bool bind(const NativeHead* head, int64_t n_vocab, std::string& err);
+    /// A request's prompt: its latest tokens the list lacks take context rows (with a draft vocabulary).
+    void note_prompt(const int32_t* ids, int64_t n);
     bool on() const { return w_ != nullptr; }
     const Dflash2Config& config() const { return c_; }
     int drafts() const { return c_.block - 1; }
@@ -155,6 +164,16 @@ private:
     void* topk_scr_ = nullptr;   // the int8 head's top-k scratch (head_topk.hpp; a pack with the head_i8 section)
     const int8_t* i8_codes_ = nullptr;
     const float* i8_scales_ = nullptr;
+    // the draft vocabulary: position p of the head's list is token map_[p]: the base list, the context rows (a ring), -1 padding
+    bool ctx_send(const int32_t* anchors, int n, cudaStream_t s, std::string& err);
+    FileRange vocab_;
+    int32_t* map_ = nullptr;
+    int64_t n_base_ = 0, n_rows_ = 0;   ///< listed tokens, and the positions the head scores (a multiple of 128)
+    Dflash2CtxRows ctx_;                ///< guarded by ctx_mu_ (prompt reads note into it beside the drafts)
+    std::mutex ctx_mu_;
+    int32_t* h_stage_ = nullptr;        ///< pinned, the context rows' upload staging
+    cudaEvent_t stage_done_ = nullptr;  ///< recorded after the staging's last copies
+    bool stage_pending_ = false;        ///< stage_done_ is recorded and the staging is not yet released
     int32_t *tok_ = nullptr, *pos3_ = nullptr, *picks_ = nullptr, *ids_ = nullptr;
     int64_t sel_rows_ = 0;
     float* conf_ = nullptr;
