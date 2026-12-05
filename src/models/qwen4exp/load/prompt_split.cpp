@@ -27,13 +27,17 @@ int split_plan(Context& context) {
     if (split_want) {
         const char* off = o.peer_exclusive ? "the tier's experts have no RAM copy (--peer-exclusive)"
                         : !o.resident_cpu_experts ? "no RAM copy of the experts" : nullptr;
-        if (off == nullptr && main_link_gbps <= 0) main_link_gbps = basalt::core::probe_h2d_gbps();   // (a set --pcie-frac skips it)
+        if (off == nullptr && main_link_gbps <= 0) {   // (a set --pcie-frac skips it)
+            main_link_gbps = basalt::core::probe_h2d_gbps();
+            if (o.reproducible) main_link_gbps = coarse_link_gbps(main_link_gbps);
+        }
         for (size_t j = o.peer_devices.size(); off == nullptr && j-- > 0;) {
             auto st = std::make_unique<PromptStage>();
             st->dev = o.peer_devices[j];
             st->tier_at = j;
             const basalt::core::OnDevice on(st->dev);
             st->link_gbps = basalt::core::probe_h2d_gbps();
+            if (o.reproducible) st->link_gbps = coarse_link_gbps(st->link_gbps);
             if (!basalt::kernels::cvec_replicate(err)) {   // this stage applies the vector on its card
                 basalt::log::warn("basalt generate", "prompt split: off (CUDA%d's control vector: %s)", st->dev, err.c_str());
                 err.clear();
