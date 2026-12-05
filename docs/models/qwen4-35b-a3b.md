@@ -6,14 +6,15 @@ widths. Runs on one Blackwell GPU with the same command as any model: `basalt se
 
 ## Pack
 
-One `.basalt` file (36.2 GB), built from the official BF16 checkpoint ([Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B))
+One `.basalt` file (37.2 GB), built from the official BF16 checkpoint ([Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B))
 and RadixArk's DFlash 2 drafter:
 
 - Download: [Hugging Face](https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt) (`hf download jesdga/Qwen4-35B-A3B-Basalt Qwen4-35B-A3B-NVFP4.basalt --local-dir models`).
 - Build it: [model file](../model-file/qwen4-35b-a3b.md).
 
 Routed experts are NVFP4, rounded against statistics of the inputs each expert sees (weighted scales with error feedback); the
-dense projections are int8 rows with one FP32 scale each; the n-gram table is IQ4_NL, which is most of the file and is read from the
+dense projections are int8 rows with one FP32 scale each, and the decode windows' output head an int8 copy of the same kind; the
+hyper-connections are read as FP8 rows (E4M3, one BF16 scale each); the n-gram table is IQ4_NL, which is most of the file and is read from the
 SSD (or from RAM with `--ple-io ram`); the vision tower, the MTP drafter with its draft vocabulary and the DFlash 2 drafter are
 inside. Every stage and its quality cost: [precision](../precision/qwen4-35b-a3b.md).
 
@@ -79,24 +80,26 @@ much faster than the MTP on structured output (nearly every draft kept, over 7 t
 
 ## Speed
 
+Decode windows run the routed experts with 16-bit activations; prompt reads of 1,024 tokens or more run them as FP4 products.
+
 RTX 5090 at 400 W, `--kv int8`, `--ple-io ram`, `--max-context 262144`, one request at a time (`bench.sh`, the second of two runs).
 Decode, tok/s:
 
 | Test | Drafter off (`--spec 0`) | MTP (`--drafter mtp`) | DFlash 2 (the default on one card) |
 | --- | ---: | ---: | ---: |
-| Conversation | | | |
-| Structured output | 333 | | 1,067 |
-| Prose | 334 | 420 | 381 |
+| Conversation | 320 | 437 | 478 |
+| Structured output | 320 | 636 | 1,066 |
+| Prose | 320 | 398 | 359 |
 
-Prompt read, tok/s (`basalt-bench`):
+Prompt read, tok/s (one request through the server, the second of two):
 
 | Prompt | tok/s |
 | --- | ---: |
-| 16K tokens | |
-| 32K tokens | 28,336 |
+| 16K tokens | 32,685 |
+| 32K tokens | 31,302 |
 
-Concurrent structured-output requests of 4096 tokens each (DFlash 2), aggregate tok/s while all run:
+Concurrent structured-output requests of 4096 tokens each (DFlash 2, `--max-context 16384`), aggregate tok/s while all run:
 
-| Requests | 1 | 8 | 32 | 64 |
+| Requests | 1 | 4 | 8 | 32 |
 | --- | ---: | ---: | ---: | ---: |
-| Qwen4-35B-A3B | | 2,203 | 3,583 | |
+| Qwen4-35B-A3B | 1,050 | 2,102 | 3,386 | 5,509 |
