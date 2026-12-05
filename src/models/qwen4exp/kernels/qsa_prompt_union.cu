@@ -618,16 +618,16 @@ __global__ void __launch_bounds__(256, 2)
         }
     };
     const int first_key = seq * 16;
-    // the stage's rows, fetched a stage ahead (the cell, then the page table: dependent loads)
-    auto fetch = [&](int start) {
-        int row = -1;
+    // the stage's rows: the cell, then the page table (dependent loads), then the row. Each step is issued a stage
+    // before the next needs it, so no warp waits on a load it has just issued.
+    constexpr int kNoCell = -2147483647 - 1;   // a key past the end (a stored cell is never this)
+    const auto load_cell = [&](int start) {
         const int key = start + first_key + (lane & 15);
-        if (key < end) {
-            const int cell = __ldg(my + key);
-            const int page = __ldg(p.page_table + cell / page_size);
-            row = (page * n_kv_heads + head) * page_size + (cell % page_size);
-        }
-        return row;
+        return key < end ? __ldg(my + key) : kNoCell;
+    };
+    const auto load_page = [&](int cell) { return cell != kNoCell ? __ldg(p.page_table + cell / page_size) : 0; };
+    const auto make_row = [&](int cell, int page) {
+        return cell != kNoCell ? (page * n_kv_heads + head) * page_size + (cell % page_size) : -1;
     };
     auto stage = [&](bool key, int rows) {
         if constexpr (Q8) {
@@ -691,10 +691,13 @@ __global__ void __launch_bounds__(256, 2)
     float mx[2] = {-INFINITY, -INFINITY}, smx[2] = {0.0f, 0.0f}, sum[2] = {0.0f, 0.0f};
     constexpr float scale = 1.4426950408889634f / 16.0f;
 
-    int rows = fetch(0);
+    int cell0 = load_cell(0);
+    int rows = make_row(cell0, load_page(cell0));
     stage(true, rows);
     cp_commit();
-    int ahead = fetch(N);
+    int a_cell = load_cell(N);
+    int a_page = load_page(a_cell);
+    int c2 = load_cell(2 * N);
     for (int start = 0; start < end; start += N) {
         cp_wait0();
         pair_sync();   // K arrived (and the previous stage's PV is done with the decoded tile)
@@ -734,10 +737,12 @@ __global__ void __launch_bounds__(256, 2)
         pair_sync();   // V decoded (and the K area's logits read before the next K lands)
         const uint16_t* vs = s.c.dec + (Q8 ? 0 : N * 256);
         if (start + N < end) {
-            rows = ahead;
+            rows = make_row(a_cell, a_page);
             stage(true, rows);
             cp_commit();
-            ahead = fetch(start + 2 * N);
+            a_cell = c2;
+            a_page = load_page(a_cell);
+            c2 = load_cell(start + 3 * N);
         }
         float m[2] = {fmaxf(score[0], score[2]), fmaxf(score[1], score[3])};
         float alpha[2];
