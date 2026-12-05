@@ -3253,6 +3253,34 @@ class ThinkingBudget(unittest.TestCase):
         self.assertEqual(b["choices"][0]["message"]["reasoning_content"], self.engine.THOUGHT)
         self.assertEqual(len(self.engine.prompts), 1)
 
+    def test_thinking_max_codeblocks_wraps_after_nth_block(self):
+        self.svc.thinking_loop_tokens = 0
+        self.svc.thinking_max_codeblocks = 3
+        self.svc.answer_room = 0
+        blk = "```python\nx = 1\n```\n"
+        self.engine.THOUGHT = "Drafting:\n" + blk * 5
+        self.engine.ANSWER = "Final answer."
+        code, b = self.openai(max_tokens=2000)
+        self.assertEqual(code, 200, b)
+        msg = b["choices"][0]["message"]
+        self.assertEqual(len(self.engine.prompts), 2)
+        self.assertEqual(msg["reasoning_content"].count("```"), 6)
+        self.assertEqual(msg["content"], "Final answer.")
+
+    def test_thinking_repeat_chars_wraps_multi_token_phrase_loop(self):
+        self.svc.thinking_loop_tokens = 0
+        self.svc.thinking_repeat_chars = 60
+        self.svc.answer_room = 0
+        phrase = "Check case N=5: fenwick tree index i updates bit[i] while i <= n. "
+        self.engine.THOUGHT = "Plan:\n" + phrase * 8
+        self.engine.ANSWER = "Done."
+        code, b = self.openai(max_tokens=2000)
+        self.assertEqual(code, 200, b)
+        msg = b["choices"][0]["message"]
+        self.assertEqual(len(self.engine.prompts), 2)
+        self.assertLess(len(msg["reasoning_content"]), len(self.engine.THOUGHT))
+        self.assertEqual(msg["content"], "Done.")
+
     def test_a_looped_thinking_that_fills_the_cap_is_length(self):
         """No room left after the end of the thinking: finish_reason stays "length"."""
         self.svc.answer_room = 0
