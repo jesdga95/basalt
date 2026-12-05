@@ -525,7 +525,7 @@ public:
     bool slot0_solo() const override { return o.batch > 0; }
 
     /// The running state at `to`, kept in the chain; the oldest goes first past --prompt-cache.  `as_tail`: the one
-    /// near-tail checkpoint of --prompt-cache-tail (a normal one at its length takes it over).
+    /// near-tail checkpoint (a normal one at its length takes it over).
     bool checkpoint_at(int64_t to, ConvCheckpoint::Source source, const std::vector<int64_t>& prompt,
                        bool as_tail = false) {
         // a session with no running state (running_bytes() == 0, adapter.hpp) has nothing to checkpoint;
@@ -534,11 +534,11 @@ public:
         if (o.prompt_cache <= 0 || to < 1 || session().running_bytes() == 0) return true;
         ckd_finish();   // the save before this one lands first; one that failed has left the chain
         if (touch_check(to, source)) {
-            // a normal checkpoint landing on the tail's length takes it over (as Strata's checkpoint_at does)
+            // a normal checkpoint landing on the tail's length takes it over
             if (!as_tail && to == tail_ckpt_len) tail_ckpt_len = -1;
             return true;
         }
-        // --prompt-cache-tail: one tail checkpoint stays alive - the previous request's goes first
+        // one tail checkpoint stays alive - the previous request's goes first
         if (as_tail) {
             const int64_t old_tail = tail_ckpt_len;
             if (old_tail >= 0) {
@@ -1557,9 +1557,8 @@ Flow SessionRequest::read_to(int64_t to) {
             if (!runtime_.halted()) {
                 at = end;
                 resumed_chunk = 0;
-                // --prompt-cache-every: a periodic checkpoint at a chunk's end, on the grid anchored where this
-                // request resumed (ported from Strata's generate.cpp; a grid point on a cut's end is that cut's
-                // checkpoint, taken below)
+                // a periodic checkpoint at a chunk's end, on the grid anchored where this request resumed; a grid
+                // point on a cut's end is that cut's checkpoint, taken below
                 if (r.ok() && at < to && runtime_.o.prompt_cache > 0) {
                     if (runtime_.o.prompt_cache_every > 0 && at >= pp_next_check) {
                         if (!rt_.checkpoint_at(at, ConvCheckpoint::kPeriodic, ids)) {
@@ -1569,9 +1568,9 @@ Flow SessionRequest::read_to(int64_t to) {
                         pp_next_check = basalt::core::next_periodic_checkpoint(
                             pp_check_anchor, at, runtime_.o.prompt_cache_every);
                     }
-                    // --prompt-cache-tail: one checkpoint in the last chunk before the prompt's end, so a branch
-                    // that leaves near it continues from there instead of the root (Strata's tail checkpoint)
-                    if (runtime_.o.prompt_cache_tail && !pp_tail_saved && at < n - 1 &&
+                    // one checkpoint in the last chunk before the prompt's end, so a branch that leaves near it
+                    // continues from there instead of the root
+                    if (runtime_.o.prompt_cache_every > 0 && !pp_tail_saved && at < n - 1 &&
                         n - 1 - at <= end - base && n - 1 - at > std::max<int64_t>(1, runtime_.o.short_read)) {
                         if (!rt_.checkpoint_at(at, ConvCheckpoint::kPeriodic, ids, true)) {
                             std::printf("ERR saving a conversation checkpoint failed: %s\n", runtime_.err.c_str());

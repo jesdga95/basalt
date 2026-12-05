@@ -166,19 +166,12 @@ struct CommonOptions {
     /// prompt, which every chat of the same client shares - when that is at least N tokens (0 = never)
     int64_t prompt_cache_root = 2048;
     /// --serve: an extra checkpoint every N freshly read prompt tokens, on a grid anchored where the request
-    /// resumed (0 = only at the parts' ends).  From Strata's prompt checkpoint grid; the model's flags set the
-    /// default it had before the session engine took the checkpoints over.
+    /// resumed (0 = only at the parts' ends).  Above 0 it also keeps one near-tail checkpoint, spreads evictions
+    /// when the chain is full, and adds the previous turn boundary on one card.
     int64_t prompt_cache_every = 0;
     /// --serve: a text part of the prompt of at most N tokens (a chat message, the assistant header, a short tool
     /// result) goes through the verify windows instead of the batched prompt path (0 = always the batched path).
     int64_t short_read = 64;
-    /// --serve: an extra checkpoint at a chunk end near the prompt's tail (--prompt-cache-tail): a branch whose
-    /// shared prefix ends before the final cached state still finds a point close to it.  Flash-Next only.
-    bool prompt_cache_tail = false;
-    /// --serve: when the chain is full, drop the checkpoint whose removal leaves the smallest gap
-    /// (--prompt-cache-spread) instead of the least recently used: the kept points thin out geometrically towards
-    /// the root, so an edit d tokens before the end reads about d again.  The root and the newest stay.
-    bool prompt_cache_spread = false;
     /// --serve: the token that opens a chat turn (the pack's own, or --turn-token).  The last one in a prompt is where the chat's
     /// history ends and the new assistant turn begins, which is the checkpoint the next request can reuse.
     int64_t turn_token = -1;

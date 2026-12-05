@@ -2,10 +2,9 @@
 // include/basalt/program/message_boundary.hpp - the checkpoint at the previous turn boundary, so an edit of the last
 // (short) user message still finds a reuse point close to the end.
 //
-// Ported from Strata (engine/include/strata/program/message_boundary.hpp, MESSAGE_BOUNDARY_CACHE.md).  Off by default:
-// set BASALT_CACHE_MESSAGE_BOUNDARY=1 (STRATA_CACHE_MESSAGE_BOUNDARY=1 is accepted too, for a drop-in config) before
-// starting the engine.  It requires prompt caching and a valid turn token, only selects prefixes of at least
-// `min_prefix` tokens with a tail of at most `max_tail`, and can split prefill chunks.
+// Periodic checkpoints turn it on; it requires prompt caching and a valid turn token, only selects prefixes of at
+// least `min_prefix` tokens with a tail of at most `max_tail`, and can split prefill chunks.  A layer split and a
+// tensor split keep their per-stage checkpoints instead.
 
 #include <cstddef>
 #include <cstdint>

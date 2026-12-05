@@ -115,8 +115,9 @@ void Runtime::keep_check(ConvCheckpoint&& c) {
         stamps.reserve(checks.size());
         std::vector<int64_t> lens;
         std::vector<char> tail;
+        const bool fine = o.prompt_cache_every > 0;
         const bool want_tail = tail_ckpt_len >= 0;
-        const bool need_lens = want_tail || o.prompt_cache_spread;
+        const bool need_lens = want_tail || fine;
         if (need_lens) {
             lens.reserve(checks.size());
             tail.reserve(checks.size());
@@ -132,7 +133,7 @@ void Runtime::keep_check(ConvCheckpoint&& c) {
             tail_flags.reset(new bool[tail.size()]);
             for (size_t i = 0; i < tail.size(); ++i) tail_flags[i] = tail[i] != 0;
         }
-        const size_t victim = o.prompt_cache_spread
+        const size_t victim = fine
                                   ? basalt::program::conv_cache::spread_victim(
                                         lens.data(), stamps.data(), stamps.size(), o.prompt_cache, tail_flags.get(), nullptr)
                                   : basalt::program::conv_cache::eviction_victim(
@@ -141,7 +142,9 @@ void Runtime::keep_check(ConvCheckpoint&& c) {
             ckd_finish();   // a failed save drops its own checkpoint: look again
             continue;
         }
+        const int64_t victim_len = (int64_t) checks[victim].ids.size();
         checks.erase(checks.begin() + (std::ptrdiff_t) victim);
+        if (victim_len == tail_ckpt_len) tail_ckpt_len = -1;
     }
     trim_check_pool();
 }

@@ -3,7 +3,6 @@
 #include "request.hpp"
 
 #include <algorithm>
-#include <cstdlib>
 
 #include "basalt/core/prompt_checkpoint_grid.hpp"
 #include "basalt/program/message_boundary.hpp"
@@ -44,9 +43,9 @@ Flow Request::read_prompt() {
     req_sp.counter = 0;
     if (const Flow flow = set_sampling(); flow != Flow::proceed) return flow;
     cancelled = false;
-    pp_tail_saved = false;   // --prompt-cache-tail: one near-tail checkpoint per request
-    // --prompt-cache-every: the grid is anchored where this request resumed (Strata's pp_check_anchor), so its
-    // periodic checkpoints are the ones a later request of this conversation can actually use
+    pp_tail_saved = false;   // one near-tail checkpoint per request
+    // the grid is anchored where this request resumed, so its periodic checkpoints are the ones a later request of
+    // this conversation can actually use
     pp_check_anchor = resume;
     pp_next_check = runtime_.o.prompt_cache_every > 0
                         ? basalt::core::next_periodic_checkpoint(resume, resume, runtime_.o.prompt_cache_every)
@@ -72,16 +71,11 @@ Flow Request::read_prompt() {
                 if (ids[(size_t) i + 1] == runtime_.o.tail_role_token) turn_at = i;
                 break;
             }
-    // (opt-in) a checkpoint at the previous turn boundary: an agent that keeps the history and replaces the last
-    // (short) user message - the nearest periodic checkpoint can be far behind - still finds a point right before it.
-    // Only adds a snapshot; the existing token and image checks still decide reuse.  BASALT_CACHE_MESSAGE_BOUNDARY=1
-    // (STRATA_CACHE_MESSAGE_BOUNDARY is accepted too), message_boundary.hpp.
-    static const bool message_checkpoint = [] {
-        const char* e = std::getenv("BASALT_CACHE_MESSAGE_BOUNDARY");
-        if (e == nullptr || *e == '\0') e = std::getenv("STRATA_CACHE_MESSAGE_BOUNDARY");
-        return e != nullptr && std::atoi(e) != 0;
-    }();
-    message_at = message_checkpoint && !multi_card() && runtime_.o.prompt_cache > 0
+    // A checkpoint at the previous turn boundary: an agent that keeps the history and replaces the last (short)
+    // user message - the nearest periodic checkpoint can be far behind - still finds a point right before it.
+    // Only adds a snapshot; the existing token and image checks still decide reuse.  Periodic checkpoints turn it
+    // on; a layer split or a tensor split keeps its per-stage checkpoints instead.
+    message_at = runtime_.o.prompt_cache_every > 0 && !multi_card() && runtime_.o.prompt_cache > 0
                      ? basalt::program::message_checkpoint_boundary(ids, resume, turn_at, runtime_.o.turn_token, 8192, 16384)
                      : -1;
     // A prompt read from token 0 also stops at its first turn boundary: the end of the system prompt (with the

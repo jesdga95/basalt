@@ -214,8 +214,6 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
             else o.conversation_cache_slots = (int) number;
         }
         else if (a == "--prompt-cache-root") o.prompt_cache_root = std::max(0LL, std::atoll(next("--prompt-cache-root")));
-        else if (a == "--prompt-cache-tail") o.prompt_cache_tail = true;
-        else if (a == "--prompt-cache-spread") o.prompt_cache_spread = true;
         else if (a == "--stall-seconds") o.stall_seconds = std::atoi(next("--stall-seconds"));
         else if (a == "--turn-token") { o.turn_token = std::atoll(next("--turn-token")); o.turn_token_given = true; }
         else if (a == "--tail-role-token") o.tail_role_token = std::atoll(next("--tail-role-token"));

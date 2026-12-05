@@ -43,9 +43,8 @@ inline size_t eviction_victim(const uint64_t* stamps, size_t n, int64_t cap) {
     return v;
 }
 
-/// --prompt-cache-tail: the extra checkpoint near the prompt's end (`tail[i]`) is the first to go - it serves
-/// only a branch of the last request - unless it is the newest item (the one just saved).  Never the root.
-/// (Ported from Strata's conv_cache.hpp.)
+/// The near-tail checkpoint (`tail[i]`) is the first to go - it serves only a branch of the last request - unless
+/// it is the newest item (the one just saved).  Never the root.
 inline size_t eviction_victim(const uint64_t* stamps, size_t n, int64_t cap, const bool* tail) {
     if (tail != nullptr && n >= 2 && cap >= 2) {
         size_t newest = 0;
@@ -78,10 +77,9 @@ inline size_t eviction_victim(const uint64_t* stamps, size_t n, int64_t cap, con
     return v;
 }
 
-/// --prompt-cache-spread: the item whose removal leaves the smallest gap for its distance from the newest, so the
-/// kept points thin out geometrically towards the root and an edit d tokens before the end reads about d again.
-/// `lens`: the chain's token counts.  Never the root, the newest or a pinned item; the tail rule first, as above.
-/// (Ported from Strata's conv_cache.hpp.)
+/// The item whose removal leaves the smallest gap for its distance from the newest, so the kept points thin out
+/// geometrically towards the root and an edit d tokens before the end reads about d again.  `lens`: the chain's token
+/// counts.  Never the root, the newest or a pinned item; the tail rule first, as above.
 inline size_t spread_victim(const int64_t* lens, const uint64_t* stamps, size_t n, int64_t cap, const bool* tail,
                             const bool* pinned) {
     if (n >= 3 && cap >= 2) {
