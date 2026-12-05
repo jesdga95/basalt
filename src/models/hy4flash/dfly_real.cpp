@@ -1,7 +1,7 @@
 // src/models/hy4flash/dfly_real.cpp - the drafter's block pass on the real weights against a reference's outputs: the target's last
-// hidden state, the target's KV rows of layers 25, 29, .. and the expected block (tools: ~/poc/hy4-ref/dfly_ref.py, vLLM's forward
-// in fp32). usage: hy4flash_dfly_real DIR [DFLY.safetensors DENSE.safetensors]
-//        hy4flash_dfly_real --pack PACK.basalt [DFLY.safetensors]: the pack's dfly section as the loader places it, byte for byte against the file
+// hidden state, the target's KV rows of layers 25, 29, .. and the expected block (vLLM's forward
+// in fp32). usage: hy4flash_dfly_real DIR DFLY.safetensors DENSE.safetensors
+//        hy4flash_dfly_real --pack PACK.basalt DFLY.safetensors: the pack's dfly section as the loader places it, byte for byte against the file
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/platform/file.hpp"
@@ -117,15 +117,20 @@ static int check_pack(const std::string& pack_path, const std::string& dfly_path
 }
 
 int main(int argc, char** argv) {
-    if (argc >= 3 && std::string(argv[1]) == "--pack")
-        return check_pack(argv[2], argc > 3 ? argv[3] : "/mnt/nvme/models/hy4-bf16-extra/hy4-dfly.safetensors");
-    if (argc < 2) {
-        std::fprintf(stderr, "usage: %s DIR [DFLY.safetensors DENSE.safetensors]\n", argv[0]);
+    if (argc >= 2 && std::string(argv[1]) == "--pack") {
+        if (argc < 4) {
+            std::fprintf(stderr, "usage: %s --pack PACK DFLY.safetensors\n", argv[0]);
+            return 2;
+        }
+        return check_pack(argv[2], argv[3]);
+    }
+    if (argc < 4) {
+        std::fprintf(stderr, "usage: %s DIR DFLY.safetensors DENSE.safetensors\n       %s --pack PACK DFLY.safetensors\n", argv[0], argv[0]);
         return 2;
     }
     const std::string dir = argv[1];
-    const std::string dfly_path = argc > 2 ? argv[2] : "/mnt/nvme/models/hy4-bf16-extra/hy4-dfly.safetensors";
-    const std::string dense_path = argc > 3 ? argv[3] : "/mnt/nvme/models/hy4-bf16-extra/dense-bf16.safetensors";
+    const std::string dfly_path = argv[2];
+    const std::string dense_path = argv[3];
     St dfly, dense;
     if (!open_st(dfly_path, dfly, "model.dfly_layers.") || !open_st(dense_path, dense, "")) return 1;
     DflyDims d;
