@@ -24,7 +24,7 @@ int layer_plan(Context& context) {
     // no VRAM of its own and this reserve is zero.  Only without a profile to fill a cache from do the buffers take a reserve, and then this estimate stands in for buffers that cannot be
     // priced exactly yet because the sessions do not exist.  `plan_lend` uses the exact `Prefill::bytes_needed` as
     // soon as it can.
-    const bool pf_borrow = !o.expert_profile.empty();
+    const bool pf_borrow = !o.expert_profile.empty();   // (a dense model has no profile and no cache to borrow from)
     // From 1024-token chunks the prompt path also holds a ring of whole expert blobs, which a split without borrowing
     // books here (without it the cards would fill and the draft head no longer fit).
     const int64_t split_ring_mib =
@@ -61,6 +61,7 @@ int layer_plan(Context& context) {
         in.native_shards = &o.native_shards;
         in.skip = &skip;
         in.g = &g;
+        in.dense_i8 = context.dense_i8;
         in.k = K;
         in.max_context = o.max_context;
         in.room = [&, ns](size_t i) -> uint64_t {
@@ -98,7 +99,7 @@ int layer_plan(Context& context) {
     // out and they are staged, copied and dropped right after the load.  A split keeps their bf16 form on every card, and
     // so does its reference with both stages on CUDA0 (--diag-gpu-same), so that the two read a prompt alike.
     std::set<std::string> hc8_names;
-    if (basalt::kernels::hc8_only() && !multi_gpu && !*context.split_same) {
+    if (basalt::kernels::hc8_only() && !basalt::core::hc_fp8_loaded() && !multi_gpu && !*context.split_same) {
         for_each_index_name(pack_files.index, [&](const std::string& n) {
             const bool blk = n.rfind("blk.", 0) == 0 &&
                              (n.ends_with(".hc_attn_down.weight") || n.ends_with(".hc_attn_up.weight") ||

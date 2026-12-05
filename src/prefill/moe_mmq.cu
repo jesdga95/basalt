@@ -287,11 +287,16 @@ void Context::run(const Product& p, void* stream) {
 }
 
 void swiglu_clamped_quantize(const float* gate, const float* up, void* xq, int d_type, int64_t rows, int64_t n_ff,
-                             float limit, void* stream, const ClampedTails* tails) {
+                             float limit, void* stream, const ClampedTails* tails, bool exact_exp) {
     if (rows <= 0) return;
     const ClampedTails t = tails ? *tails : ClampedTails{};
-    swiglu_clamped_quantize_mmq_q8_1_cuda(gate, up, xq, (ggml_type) d_type, n_ff, pad512(n_ff), rows, limit,
-                                          t.ptrs, t.blobs, t.stride, t.tail_off, t.bounds, t.n, (cudaStream_t) stream);
+    if (exact_exp) {
+        swiglu_clamped_quantize_exact_mmq_q8_1_cuda(gate, up, xq, (ggml_type) d_type, n_ff, pad512(n_ff), rows, limit,
+                                                    t.ptrs, t.blobs, t.stride, t.tail_off, t.bounds, t.n, (cudaStream_t) stream);
+    } else {
+        swiglu_clamped_quantize_mmq_q8_1_cuda(gate, up, xq, (ggml_type) d_type, n_ff, pad512(n_ff), rows, limit,
+                                              t.ptrs, t.blobs, t.stride, t.tail_off, t.bounds, t.n, (cudaStream_t) stream);
+    }
     ck(cudaGetLastError(), "swiglu_clamped_quantize");
 }
 
@@ -342,6 +347,31 @@ bool gather_native_group(const GatherGroup& g, size_t up_off, size_t gate_bytes,
         ga, g.first, na, nb, nc, (uint4*) gu_dst, (uint4*) d_dst);
     ck(cudaGetLastError(), "gather_native_group");
     return true;
+}
+
+struct PointArgs {
+    const uint8_t* blob[kGatherGroupMax];
+};
+__global__ void point_group_kernel(PointArgs pa, int first, int n, size_t up_off, size_t down_off, const void** ptrs,
+                                   size_t tail_off, uint8_t* tail_dst) {
+    const int q = first + (int) threadIdx.x;
+    if (q >= n) return;
+    const uint8_t* b = pa.blob[q];
+    ptrs[q] = b;
+    ptrs[kGatherGroupMax + q] = b + up_off;
+    ptrs[2 * kGatherGroupMax + q] = b + down_off;
+    if (tail_dst != nullptr)
+        for (int i = 0; i < 16; ++i) tail_dst[16 * q + i] = b[tail_off + i];
+}
+
+void point_group(const GatherGroup& g, size_t up_off, size_t down_off, const void** ptrs, void* stream, size_t tail_off,
+                 void* tail_dst) {
+    if (g.n <= g.first) return;
+    PointArgs pa{};
+    for (int q = g.first; q < g.n; ++q) pa.blob[q] = g.blob[q];
+    point_group_kernel<<<1, kGatherGroupMax, 0, (cudaStream_t) stream>>>(pa, g.first, g.n, up_off, down_off, ptrs, tail_off,
+                                                                         (uint8_t*) tail_dst);
+    ck(cudaGetLastError(), "point_group");
 }
 
 void gather_q2(const uint8_t* blob, void* gu_dst, void* d_dst, void* stream) {

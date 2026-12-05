@@ -64,7 +64,7 @@ std::string Geometry::check() const {
     if (n_embd % 256 || n_ff % 256) return "widths must be whole 256-value blocks";
     if (attn_layers() > 0) {
         if (head_dim != 256) return "attention heads must be 256 wide";
-        if (n_kv <= 0 || n_head % n_kv || n_head / n_kv > 8) return "attention head grouping not supported";
+        if (n_kv <= 0 || n_head % n_kv || n_head / n_kv > kernels::kGqaMaxGroup) return "attention head grouping not supported";
         if (rope.rot <= 0 || rope.rot > head_dim || rope.rot % 2 || rope.rot / 2 > 64) return "rotary width not supported";
     }
     if (moe_experts > 0 && (moe_used <= 0 || moe_used > moe_experts || moe_used > 16 || moe_experts > 512 || moe_ff % 64 || n_embd % 64))
@@ -148,13 +148,14 @@ size_t window_bytes(const Geometry& g, const BlockDrafter& bd, int64_t max_conte
     size_t f = 4 * W * H + W * g.value_width() + W * (2 * AQ + 2 * (size_t) g.n_kv * g.head_dim + 3 * AQ) + 3 * W * g.n_ff;
     if (g.attn_layers() > 0) f += kernels::gqa_decode_scratch_floats(max_context, kBatch, g.n_head);
     f += W * (2 * (size_t) g.conv_channels() + 2 * (size_t) g.gdn_v_heads) + (sizeof(BatchTable) + 3) / 4;
+    f += (std::max<size_t>(1, (size_t) g.attn_layers()) * W * sizeof(kernels::AttnSegKv) + 3) / 4;
     f += (size_t) g.gdn_layers() * W * (2 * (size_t) g.conv_channels() + 2 * (size_t) g.gdn_v_heads);   // the rows until their commit
     f += W * 2 * H + kernels::row_logprobs_scratch_floats(kBatch, g.n_vocab) + W * g.value_width() + W * (size_t) g.n_vocab +
          W * kernels::kLogprobStride;
     f += block_scratch_floats(g, bd);
     size_t wp, wt;
     wgemm_need(g, wp, wt);
-    return f * 4 + 2 * act_slot(g) + q8_slot(g) + (wp + wt + 1) * 4 + W * 4 * 6 + 76 * 256;
+    return f * 4 + 2 * act_slot(g) + q8_slot(g) + (wp + wt + 1) * 4 + W * 4 * 6 + 78 * 256;
 }
 
 size_t chunk_bytes(const Geometry& g, size_t T = kChunk) {
@@ -164,7 +165,7 @@ size_t chunk_bytes(const Geometry& g, size_t T = kChunk) {
     const size_t keep = 6 * T * H * 4 + H * 4 +
                         std::max(prefill::mmq::q8_bytes(T, (int64_t) widest), prefill::fp8::act_bytes(T, (int64_t) widest)) +
                         prefill::fp4_dense::act_bytes((int64_t) T, (int64_t) widest) + 2 * T * 4 + 5 * 256;
-    const size_t gdn = g.gdn_layers() ? (2 * T * C + 3 * T * VD + 4 * T * HV) * 4 + kernels::gdn_work_bytes(T, HV) : 0;
+    const size_t gdn = g.gdn_layers() ? (T * C + 3 * T * VD + 4 * T * HV) * 4 + kernels::gdn_work_bytes(T, HV) : 0;
     const size_t attn = g.attn_layers() ? T * (2 * AQ + 2 * (size_t) g.n_kv * g.head_dim + 3 * AQ) * 4 +
                                               kernels::gqa_prompt_split_floats((int64_t) T, g.n_head, kAttnSplits) * 4
                                         : 0;
@@ -621,7 +622,8 @@ bool Model::ready_products(std::string& err) {
     if (o.drafter == Drafter::Block) {
         for (const Linear& l : w.dflash.fc) ls.push_back(&l);
         for (const BlockDrafter::Layer& D : w.dflash.layers)
-            for (const Linear* l : {&D.q, &D.k, &D.v, &D.o, &D.gate, &D.up, &D.down, &D.conv_a, &D.conv_f}) ls.push_back(l);
+            for (const Linear* l : {&D.q, &D.k, &D.v, &D.o, &D.gate, &D.up, &D.down, &D.conv_a, &D.conv_f})
+                if (l->w) ls.push_back(l);
     }
     for (const Layer* Lp : all)
         for (const Linear* l : {&Lp->qkv, &Lp->z, &Lp->out, &Lp->q, &Lp->k, &Lp->v, &Lp->o, &Lp->gate, &Lp->up, &Lp->down})
@@ -683,7 +685,6 @@ bool Model::ensure_chunk(std::string& err) {
     const size_t phase = pre_arena.mark();
     if (gg.gdn_layers()) {
         b.qkv = pre_arena.take<float>(T * C);
-        b.hc = pre_arena.take<float>(T * C);
         b.z = pre_arena.take<float>(T * VD);
         b.y = pre_arena.take<float>(T * VD);
         b.yn = pre_arena.take<float>(T * VD);
@@ -944,7 +945,8 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
         return nullptr;
     }
     b.btab = a.take<BatchTable>(1);
-    if (!b.bounds) {
+    b.attn_kv = a.take<kernels::AttnSegKv>(std::max<size_t>(1, (size_t) m->n_attn) * W);
+    if (!b.bounds || !b.btab || !b.attn_kv) {
         err = o.arch + ": the decode scratch does not fit its arena";
         return nullptr;
     }

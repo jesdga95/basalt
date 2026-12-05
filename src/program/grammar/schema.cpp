@@ -107,6 +107,24 @@ bool plain_text_branch(const JsonValue* b, bool& has_text) {
     return true;
 }
 
+// A client may send a schema whose $ref names a $defs entry it dropped (some clients forward properties but not
+// $defs). The reference cannot resolve; `true` (the empty schema) stands in for it so the tool stays callable,
+// while every other parameter keeps its constraints.
+void replace_dangling_refs(JsonValue& node, const JsonValue& root) {
+    if (node.is(Type::Object)) {
+        const JsonValue* ref = node.get("$ref");
+        if (ref && ref->is(Type::String) && !deref(&root, &node)) {
+            node = JsonValue();
+            node.type = Type::Bool;
+            node.b = true;
+            return;
+        }
+        for (auto& m : node.members) replace_dangling_refs(m.second, root);
+    } else if (node.is(Type::Array)) {
+        for (JsonValue& v : node.items) replace_dangling_refs(v, root);
+    }
+}
+
 // A parameter written as anyOf/oneOf (or a one-branch allOf) whose every branch is a plain string or null, with at
 // least one string: it takes raw text like a string, and `null` is just text it may write.
 bool text_union(const JsonValue* ps, const JsonValue* root) {
@@ -271,6 +289,23 @@ bool flatten_union(const JsonValue* params, JsonValue& out) {
     return true;
 }
 
+void mark_any_order_node(SchemaNode& node) {
+    if ((node.kind == SchemaNode::Object || node.kind == SchemaNode::AllOf) && !node.keys_in_order)
+        node.keys_any_order = true;
+    for (auto& prop : node.properties)
+        if (prop.schema) mark_any_order_node(*prop.schema);
+    if (node.additional_properties) mark_any_order_node(*node.additional_properties);
+    if (node.items) mark_any_order_node(*node.items);
+    for (auto& child : node.children)
+        if (child) mark_any_order_node(*child);
+}
+
+void mark_any_order(SchemaDocument& doc) {
+    if (doc.root) mark_any_order_node(*doc.root);
+    for (auto& kv : doc.refs)
+        if (kv.second) mark_any_order_node(*kv.second);
+}
+
 }  // namespace
 
 namespace {
@@ -307,6 +342,12 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
         if (!params) params = tool->get("input_schema");
         JsonValue flat;
         if (flatten_union(params, flat)) params = &flat;
+        JsonValue fixed;
+        if (params && params->is(Type::Object)) {
+            fixed = *params;
+            replace_dangling_refs(fixed, fixed);
+            params = &fixed;
+        }
         const JsonValue* props = params && params->is(Type::Object) ? params->get("properties") : nullptr;
         std::set<std::string> required;
         if (const JsonValue* r = params && params->is(Type::Object) ? params->get("required") : nullptr) {
@@ -326,6 +367,9 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
                                      [](const SchemaProperty& a, const SchemaProperty& b) { return a.name < b.name; });
                     d.root->keys_in_order = true;
                 }
+                // Unsorted tool objects (and nested objects inside sorted_args forms, which only sort top-level keys)
+                // accept keys in any order; d.root keeps keys_in_order when sorted_args set it above.
+                mark_any_order(d);
                 args = c.add_schema(fn_id + "-args", *d.root);
             } catch (const std::exception& e) {
                 err = "tools: " + nm->s + ": " + e.what();
@@ -386,6 +430,7 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
                 if (!raw) {
                     try {
                         SchemaDocument d = build_schema_document(*ps, params);
+                        mark_any_order(d);
                         value = c.add_schema(fn_id + "-" + m.first, *d.root);
                     } catch (const std::exception& e) {
                         err = "tools: " + nm->s + "." + m.first + ": " + e.what();
@@ -417,6 +462,7 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
             extra_raw = false;
             try {
                 SchemaDocument d = build_schema_document(*addl, params);
+                mark_any_order(d);
                 extra_value = c.add_schema(fn_id + "-extra", *d.root);
             } catch (const std::exception& e) {
                 err = "tools: " + nm->s + ".additionalProperties: " + e.what();

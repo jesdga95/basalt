@@ -1,0 +1,299 @@
+"""The server listens before its models are checked: the loading state, the bounded wait, failed checks, lazy
+tokenizers and the parallel engine probes."""
+from __future__ import annotations
+
+import http.client
+import json
+import subprocess
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from serve import config, handler, server
+from serve.engine.errors import ModelUnavailable, ServerStarting
+from serve.engine.mock import MockEngine
+from serve.frontend import ChatTemplate
+from serve.router import Router
+from serve.service import Service
+from serve.startup import Registry, Shared
+from serve.util.lazy import Lazy
+from serve.util.parallel import parallel_map
+from serve.util.text import ByteTokenizer
+
+TEMPLATE = Path(__file__).resolve().parents[1] / "chat_template.jinja"
+MSGS = [{"role": "user", "content": "hi"}]
+
+
+def service(name: str) -> Service:
+    tok = ByteTokenizer()
+    return Service(MockEngine(tok, ["Thinking.</think>answer"]), tok, ChatTemplate.from_file(TEMPLATE), model_name=name)
+
+
+class Up(unittest.TestCase):
+    """A server whose router has a registry and no model yet."""
+    names = [("Alpha", "a.basalt"), ("Beta", "b.basalt")]
+
+    def setUp(self):
+        self.registry = Registry(self.names)
+        self.router = Router([], shared=Shared(None), registry=self.registry)
+        self.httpd = handler.serve(self.router, port=0)
+        self.port = self.httpd.server_address[1]
+        self.addCleanup(self.httpd.shutdown)
+        self.addCleanup(self.httpd.server_close)
+
+    def call(self, method, path, body=None):
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
+        c.request(method, path, json.dumps(body) if body is not None else None, {"Content-Type": "application/json"})
+        r = c.getresponse()
+        data = r.read()
+        c.close()
+        try:
+            return r.status, json.loads(data), r
+        except ValueError:
+            return r.status, data, r
+
+    def register(self, index, name):
+        self.router.add_service(service(name), index)
+
+
+class Loading(Up):
+    def test_the_page_and_the_model_list_answer_before_any_model_exists(self):
+        status, body, _ = self.call("GET", "/")
+        self.assertEqual(status, 200)
+        status, body, _ = self.call("GET", "/v1/models")
+        self.assertEqual(status, 200)
+        self.assertEqual([m["id"] for m in body["data"]], ["Alpha", "Beta"])
+        self.assertEqual([m["status"]["value"] for m in body["data"]], ["starting", "starting"])
+        self.assertTrue(all(m["object"] == "model" for m in body["data"]))
+
+    def test_status_says_how_many_are_checked(self):
+        status, body, _ = self.call("GET", "/v1/status")
+        self.assertEqual(status, 200)
+        self.assertEqual(body["startup"], {"state": "starting", "total": 2, "checked": 0, "failed": []})
+        self.register(0, "Alpha")
+        self.registry.failed(1, "no such flag")
+        self.registry.finish()
+        body = self.call("GET", "/v1/status")[1]
+        self.assertEqual(body["startup"], {"state": "ready", "total": 2, "checked": 2,
+                                            "failed": [{"model": "Beta", "error": "no such flag"}]})
+        rows = {m["id"]: m["status"] for m in body["models"]}
+        self.assertEqual(rows["Beta"], {"value": "failed", "error": "no such flag"})
+        self.assertEqual(rows["Alpha"]["value"], "loaded")
+
+    def test_health_and_the_page_state_before_a_model_is_registered(self):
+        status, body, r = self.call("GET", "/health")
+        self.assertEqual((status, body["status"]), (503, "starting"))
+        self.assertEqual(r.getheader("Retry-After"), "5")
+        frame = self.router.starting_frame()
+        self.assertEqual(frame["startup"]["checked"], 0)
+        self.assertEqual(len(frame["models"]), 2)
+
+    def test_a_route_that_needs_a_model_answers_503_with_retry_after(self):
+        status, body, r = self.call("GET", "/metrics")
+        self.assertEqual(status, 503)
+        self.assertEqual(r.getheader("Retry-After"), "5")
+        self.assertIn("starting", body["error"]["message"])
+
+
+class Waiting(Up):
+    def chat(self, model):
+        return self.call("POST", "/v1/chat/completions", {"model": model, "messages": MSGS, "max_tokens": 32})
+
+    def test_a_request_waits_for_its_model_to_register(self):
+        threading.Timer(0.3, self.register, (1, "Beta")).start()
+        started = time.monotonic()
+        status, body, _ = self.chat("Beta")
+        self.assertEqual(status, 200, body)
+        self.assertGreaterEqual(time.monotonic() - started, 0.25)
+        self.assertEqual(body["model"], "Beta")
+
+    def test_a_model_that_is_up_does_not_wait_for_the_others(self):
+        self.register(0, "Alpha")
+        started = time.monotonic()
+        self.assertEqual(self.chat("Alpha")[0], 200)
+        self.assertLess(time.monotonic() - started, 5)
+
+    def test_the_wait_is_bounded_and_ends_in_503_with_retry_after(self):
+        with mock.patch("serve.router.REGISTER_WAIT_S", 0.3):
+            started = time.monotonic()
+            status, body, r = self.chat("Alpha")
+        self.assertEqual(status, 503)
+        self.assertEqual(r.getheader("Retry-After"), "5")
+        self.assertIn("starting", body["error"]["message"])
+        self.assertLess(time.monotonic() - started, 10)
+
+    def test_a_model_whose_checks_failed_answers_with_the_reason(self):
+        self.registry.failed(0, "Alpha.basalt: no such pack")
+        status, body, r = self.chat("Alpha")
+        self.assertEqual(status, 503)
+        self.assertIsNone(r.getheader("Retry-After"))
+        self.assertIn("Alpha did not start: Alpha.basalt: no such pack", body["error"]["message"])
+
+    def test_the_file_name_is_a_route_too_and_an_unknown_name_is_a_404_once_all_are_checked(self):
+        self.registry.failed(1, "bad")
+        self.register(0, "Alpha")
+        self.registry.finish()
+        self.assertEqual(self.chat("zzz")[0], 404)
+        self.assertEqual(self.chat("b.basalt")[0], 503)
+
+
+class RegistryRules(unittest.TestCase):
+    def test_wait_outcomes(self):
+        r = Registry([("A", "a"), ("B", "b")])
+        self.assertEqual(r.wait("A", 0.05)[0], "starting")
+        r.failed(0, "x")
+        self.assertEqual(r.wait("A", 0.05)[0], "failed")
+        self.assertEqual(r.wait("nope", 0.05)[0], "starting")      # may be the real name of a model not read yet
+        r.ready(1, service("B"))
+        r.finish()
+        self.assertEqual(r.wait("nope", 0.05)[0], "unknown")
+        self.assertEqual(r.wait("B", 0.05)[0], "ready")
+
+    def test_router_waits_raise_the_api_errors(self):
+        r = Registry([("A", "a")])
+        router = Router([], shared=Shared(None), registry=r)
+        with mock.patch("serve.router.REGISTER_WAIT_S", 0.05), self.assertRaises(ServerStarting):
+            router.await_model("A")
+        r.failed(0, "why")
+        with self.assertRaisesRegex(ModelUnavailable, "A did not start: why"):
+            router.await_model("A")
+        self.assertTrue(router.multi is False)
+        with self.assertRaises(ServerStarting):
+            router.front
+
+    def test_placeholder_and_loading_model_entry_report_context(self):
+        r = Registry([("A", "a", 524288), ("B", "b")])
+        self.assertEqual(r.placeholder(r.slots[0], 0)["meta"]["n_ctx"], 524288)
+        self.assertEqual(r.placeholder(r.slots[1], 0)["meta"]["n_ctx"], 0)
+        svc = service("A")
+        svc.loading = True
+        svc.engine.max_context = 0
+        svc.engine.configured_ctx = 524288
+        self.assertEqual(svc.model_entry()["status"]["value"], "loading")
+        self.assertEqual(svc.model_entry()["meta"]["n_ctx"], 524288)
+        svc.engine.known_ctx = 262144
+        self.assertEqual(svc.model_entry()["meta"]["n_ctx"], 262144)
+
+
+class BackgroundChecks(unittest.TestCase):
+    def a(self, **kw):
+        base = dict(gpu=None, gpu_mode=None, gpu_share=None, mock_engine=False, model="/m/x.basalt", engine_bin="/e/basalt",
+                    config="c.json", vision="off", alias="X", skipped=[], grammar=True, debug=False)
+        return mock.Mock(**{**base, **kw})
+
+    def test_a_failed_engine_plan_is_a_model_error_not_an_exit(self):
+        with mock.patch.object(server, "model_plan", side_effect=ValueError("no card")):
+            plan = server.plan_of(self.a(), [], [])
+        self.assertIsInstance(plan, ValueError)
+        with mock.patch("serve.engine.modelfile.model_config", return_value={"args": [], "engine_bin": "/e/basalt"}):
+            with self.assertRaisesRegex(server.ModelError, "no card"):
+                server.check_model(self.a(), [], [], [], set(), plan)
+
+    def test_an_unknown_engine_flag_fails_that_model(self):
+        with self.assertRaisesRegex(server.ModelError, "--nope is not an engine flag"):
+            server.check_model(self.a(), ["--nope"], [], [], {"--kv"}, None)
+
+    def test_a_pack_without_its_tokenizer_fails_at_the_start(self):
+        cfg = {"tokenizer": {"vocab.json": b"{}"}, "items": [], "start_lines": []}
+        with self.assertRaisesRegex(server.ModelError, "tokenizer missing: merges.txt, token_type.json"):
+            server.build_model(self.a(), cfg, None, False, set())
+
+    def test_no_model_plan_without_an_engine_to_ask(self):
+        self.assertIsNone(server.plan_of(self.a(mock_engine=True), [], []))
+
+
+class Lazily(unittest.TestCase):
+    def test_the_tokenizer_and_template_are_built_by_the_first_use_and_once(self):
+        made = []
+        tok = Lazy(lambda: made.append("tok") or ByteTokenizer())
+        template = Lazy(lambda: made.append("template") or ChatTemplate.from_file(TEMPLATE))
+        svc = Service(MockEngine(ByteTokenizer(), ["x"]), tok, template)
+        self.assertEqual(made, [])
+        svc.tok.encode("a")
+        svc.tok.encode("b")
+        self.assertEqual(made, ["tok"])
+        svc.template.render([{"role": "user", "content": "hi"}], tools=None, add_generation_prompt=True)
+        self.assertEqual(made, ["tok", "template"])
+        self.assertIsNotNone(svc.literals)
+        self.assertEqual(made, ["tok", "template"])
+
+
+class Probes(unittest.TestCase):
+    def test_parallel_map_keeps_order_and_is_bounded(self):
+        live, peak, lock = [0], [0], threading.Lock()
+
+        def work(x):
+            with lock:
+                live[0] += 1
+                peak[0] = max(peak[0], live[0])
+            time.sleep(0.02)
+            with lock:
+                live[0] -= 1
+            return x * 2
+        with mock.patch("os.cpu_count", return_value=3):
+            self.assertEqual(parallel_map(work, list(range(12))), [x * 2 for x in range(12)])
+        self.assertLessEqual(peak[0], 3)
+        self.assertGreater(peak[0], 1)
+
+    def test_parallel_map_raises_the_first_error_in_order(self):
+        def work(x):
+            if x in (2, 4):
+                raise ValueError(f"bad {x}")
+            return x
+        with self.assertRaisesRegex(ValueError, "bad 2"):
+            parallel_map(work, list(range(6)))
+
+    def test_flag_probes_run_at_once_once_per_distinct_flag_group_and_keep_their_order(self):
+        with tempfile.TemporaryDirectory() as d:
+            conf = Path(d) / "c.json"
+            conf.write_text(json.dumps({"version": 2, "engine": {"kv": "int8", "spec": 3}, "models": [
+                {"model": "a.basalt", "alias": "A"}, {"model": "a.basalt", "alias": "A2"}, {"model": "b.basalt", "alias": "B"}]}))
+            calls, lock = [], threading.Lock()
+
+            def refused(path, group):
+                with lock:
+                    calls.append((Path(path).name, tuple(group)))
+                time.sleep(0.05)
+                return group[0] == "--spec" and path.endswith("b.basalt")
+            started = time.monotonic()
+            out = config.model_settings(config.build_parser(), ["--config", str(conf)], refused)
+            elapsed = time.monotonic() - started
+        self.assertEqual(sorted(calls), sorted({("a.basalt", ("--kv", "int8")), ("a.basalt", ("--spec", "3")),
+                                                ("b.basalt", ("--kv", "int8")), ("b.basalt", ("--spec", "3"))}))
+        self.assertLess(elapsed, 0.19)
+        self.assertEqual([m[0].skipped for m in out], [[], [], ["--spec"]])
+        self.assertEqual(out[2][2], ["--kv", "int8"])
+        self.assertEqual(out[0][2], ["--kv", "int8", "--spec", "3"])
+
+
+class ListFlags(unittest.TestCase):
+    def run_engine(self, stdout="", code=0):
+        done = subprocess.CompletedProcess([], code, stdout, "")
+        return mock.patch("serve.config.subprocess.run", return_value=done)
+
+    def test_the_flags_are_what_the_engine_prints(self):
+        with self.run_engine("--kv\n--max-context\n") as run:
+            self.assertEqual(config.engine_flags_of("/e/basalt"), {"--kv", "--max-context"})
+        self.assertEqual(run.call_args.args[0], ["/e/basalt", "--list-flags"])
+
+    def test_an_engine_that_cannot_list_its_flags_is_an_error_and_a_missing_one_is_unchecked(self):
+        for out, code in (("", 2), ("--kv\n", 2), ("", 0)):
+            with self.run_engine(out, code), self.assertRaisesRegex(ValueError, "does not list its flags"):
+                config.engine_flags_of("/e/basalt")
+        self.assertIsNone(config.engine_flags_of("/no/such/engine"))
+
+    def test_the_built_engine_lists_the_flags_its_parser_takes(self):
+        binary = Path(__file__).resolve().parents[2] / "bin/basalt"
+        if not binary.exists():
+            self.skipTest("no built bin/basalt")
+        known = config.engine_flags_of(str(binary))
+        self.assertIn("--list-flags", known)
+        self.assertIn("--gpu-plan", known)
+        self.assertNotIn("--python", known)
+
+
+if __name__ == "__main__":
+    unittest.main()

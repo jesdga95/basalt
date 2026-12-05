@@ -117,9 +117,12 @@ public:
     }
 
     PreTokenizer pretokenizer() const override { return {"hy_v4", pretok_hy4}; }
-    int max_slots() const override { return kMaxWindow; }   // one row each of a window
+    int max_slots() const override { return kBatchRows; }   // one row each of a batch window
+    // the latent caches and the slots' state back from each card's KV pool (--kv-pool off is refused at the flags)
+    int pool_slots(const program::CommonOptions&) const override { return kBatchRows; }
+    // a prompt reads alone: its chunks lend the expert tier and the CPU pool that the windows use
+    bool reads_beside(const program::CommonOptions&) const override { return false; }
     program::GpuModes gpu_modes() const override { return {kMaxSecondCards + 1, 2, 0, true}; }   // peer: experts by layer block; split: the layer split; peer_ada: ops.cu builds for sm_89
-    const char* model_name(const core::Json&) const override { return "Hy4-flash"; }
 
     // --kv (the sparse layers' latent rows, fp16 by default or fp8), --ple-io (Engram table reads) and, DFLY HOOK, --spec and its companions as DeepSeek's
     bool parse_flag(const std::string& a, model::FlagArgs& args, program::CommonOptions& o, int& code) const override {
@@ -148,6 +151,10 @@ public:
             basalt::log::error("basalt hy4flash", "--ple-io %s: direct (the default) or ram", o.ple_io.c_str());
             return 2;
         }
+        if (!o.kv_pool) {
+            basalt::log::error("basalt hy4flash", "--kv-pool off: Hy4-flash's caches always back from each card's KV pool");
+            return 2;
+        }
         dfly_finish_flags(o);
         int top_k = 0;
         if (o.route.tail_skip != 0 || o.route.prior != 0.0f) {   // the routed experts per token, from the pack
@@ -165,7 +172,7 @@ public:
     // <hy_image_pad> holds a picture's rows.
     model::TokenNames token_names() const override {
         return {{"<\xef\xbd\x9c" "hy_end:*\xef\xbd\x9c>"}, "<\xef\xbd\x9c" "hy_start:*\xef\xbd\x9c>",
-                "<\xef\xbd\x9c" "hy_image\xe2\x96\x81pad:*\xef\xbd\x9c>", "", ""};
+                "<\xef\xbd\x9c" "hy_image\xe2\x96\x81pad:*\xef\xbd\x9c>", "", "", ""};
     }
 
 private:

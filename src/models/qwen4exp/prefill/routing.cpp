@@ -16,18 +16,40 @@ namespace basalt::prefill {
 using namespace detail;
 
 bool Prefill::Run::Chunk::moe(const basalt::kernels::LoopStep& stp, const core::LayerView& v) {
-    // ======================= MoE =======================
     const int64_t l = stp.layer;
     const int pass = stp.pass;
+    if (g.dense()) {
+        // ======================= a dense model's feed-forward =======================
+        const core::WeightRef *wg = need(v, "ffn_gate.weight", err), *wu = need(v, "ffn_up.weight", err),
+                              *wd = need(v, "ffn_down.weight", err);
+        if (!wg || !wu || !wd) return false;
+        if (!i8_proj(m.gemm, v, m.mixed_h, T, {{"ffn_gate.weight", wg, m.sgate}, {"ffn_up.weight", wu, m.sup}}, err,
+                 i8::Epilogue::StoreBF16))
+            return false;
+        swiglu_pair_i8(m.sgate, m.sup, m.gemm.i8_plane(), T, m.cs, g.n_ff);
+        return i8_proj(m.gemm, v, nullptr, T, {{"ffn_down.weight", wd, m.bo}}, err, i8::Epilogue::StoreBF16);
+    }
+    // ======================= MoE =======================
     const core::WeightRef *wr = need(v, "ffn_gate_inp.weight", err),
                           *wgi = need(v, "ffn_gate_inp_shexp.weight", err),
                           *wsg = need(v, "ffn_gate_shexp.weight", err),
                           *wsu = need(v, "ffn_up_shexp.weight", err),
                           *wsd = need(v, "ffn_down_shexp.weight", err);
     if (!wr || !wgi || !wsg || !wsu || !wsd) return false;
-    if (!bf16_proj(m.gemm, wr, m.mixed_bf, m.logits, T, v.name("ffn_gate_inp.weight"), err)) return false;
-    if (loop_on) basalt::kernels::loop_lora_add(m.mixed, (int) N, m.logits, (int) m.g->n_expert, pass, l, basalt::kernels::LoopTarget::kMoeGate, (int) T, m.cs);
-    route(m.logits, m.ids, m.w, T, m.g->n_expert, m.cs);
+    // the router and the shared expert's scalar gate read the same rows: one launch when both are resident BF16
+    const bool gate_with_router = wr->i8 == nullptr && wr->kind == core::WeightKind::Bf16InF32 && wr->data &&
+                                  wgi->kind == core::WeightKind::Bf16InF32 && wgi->data && wr->ne0 == wgi->ne0;
+    if (gate_with_router) {
+        const Gemm::BF16Seg segs[2] = {{(const uint16_t*) wr->data, m.logits, wr->ne1 > 0 ? wr->ne1 : 1, 0},
+                                       {(const uint16_t*) wgi->data, m.sg, 1, 1}};
+        m.gemm.bf16_multi(m.mixed_bf, segs, 2, T, wr->ne0);
+    } else if (!bf16_proj(m.gemm, wr, m.mixed_bf, m.logits, T, v.name("ffn_gate_inp.weight"), err)) {
+        return false;
+    }
+    if (loop_on)
+        basalt::kernels::loop_lora_add(m.mixed, (int) N, m.logits, (int) m.g->n_expert, pass, l,
+                                       basalt::kernels::LoopTarget::kMoeGate, (int) T, m.cs);
+    route(m.logits, m.ids, m.w, T, m.g->n_expert, K, m.cs, m.g->norm_topk);
     if (m.hist_on) route_count(m.ids, T * K, m.hist + l * m.g->n_expert, (int) m.g->n_expert, m.cs);
     if (!publish_route(l)) return false;
     if (ahead_n > 0 && l + 1 < LE) {   // the next layer's routing guessed (the logits are free again)
@@ -35,12 +57,12 @@ bool Prefill::Run::Chunk::moe(const basalt::kernels::LoopStep& stp, const core::
         const core::WeightRef* wrn = vn.get("ffn_gate_inp.weight");
         std::string e2;
         if (wrn != nullptr && bf16_proj(m.gemm, wrn, m.mixed_bf, m.logits, T, vn.name("ffn_gate_inp.weight"), e2)) {
-            route(m.logits, m.guess_ids, m.guess_w, T, m.g->n_expert, m.cs);
+            route(m.logits, m.guess_ids, m.guess_w, T, m.g->n_expert, K, m.cs, m.g->norm_topk);
             copy_i32(m.guess_host_dev, m.guess_ids, T * K, m.cs);
             guess_for = l + 1;
         }
     }
-    if (!shared_expert(stp, v, wgi, wsg, wsu, wsd)) return false;
+    if (!shared_expert(stp, v, wgi, wsg, wsu, wsd, gate_with_router)) return false;
     Experts experts(*this, l);
     return experts.execute();
 }

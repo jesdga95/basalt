@@ -20,8 +20,36 @@
 
 namespace basalt::kernels {
 
-inline constexpr int kVerifyMaxT = 8;   // Flash-Next's verify window (at most kDecMaxT)
-static_assert(kVerifyMaxT <= kDecMaxT, "the verify window fits the GDN window kernels");
+/// Rows of one batch window (the rows of every slot in it).
+inline constexpr int kVerifyMaxT = 256;
+/// The routed entries (rows x top-k) one window's device plan takes (resident_plan).
+inline constexpr int kResidentPlanEntries = 2048;
+/// Rows of one window of a single sequence (a solo window, a batch window's segment, a commit's kept rows): the
+/// kernels with per-row registers and the GDN window kernels take this many.
+inline constexpr int kVerifySegMaxT = 8;
+/// The most sequences (slots) a verifier keeps state for: a batch window holds at most kVerifyMaxT of their rows, so a round of
+/// more slots runs several windows (the rows of each are bitwise what they are alone).
+inline constexpr int kMaxBatchSlots = 64;
+/// Rows of a window the device-planned MoE tail (dec_moe) holds: its planners take one entry a thread of a block, kDmCap of
+/// them (kDmCap / 10 rows of the model's 10 routed experts); a batch window of more rows plans its experts on the host.
+inline constexpr int kVerifyDmMaxT = 12;
+/// The rows of a batch window whose experts the host plans (not every expert resident): the host dispatch's fixed
+/// tables (expert_dispatch.cpp's kMaxWindowRows).
+inline constexpr int kVerifyHostMaxT = 64;
+/// Rows of a window the device-planned tail holds on one card (no peer card, whose kernel is built for kVerifyDmMaxT): its
+/// planners' kDmCap entries at the model's routed experts, at most this many (8 routed experts: kDmCap / 8).
+inline constexpr int kVerifyDmMaxRows = 16;
+/// Entries of one expert group the grouped GPU kernels take (s2_expert_grouped.cu): a plan splits an expert that more
+/// rows of a window route to into several groups of one blob.
+inline constexpr int kGroupMaxEntries = 8;
+static_assert(kVerifySegMaxT <= kDecMaxT, "a segment fits the GDN window kernels");
+/// The rows a verifier's windows take for `slots` slots: every slot's segment of a whole draft window, up to kVerifyMaxT
+/// (no slots: a solo verifier, `spec` rows).
+inline int verify_window_rows(int slots, int spec) {
+    const int r = slots > 0 ? (slots * kVerifySegMaxT < kVerifyMaxT ? slots * kVerifySegMaxT : kVerifyMaxT) : 0;
+    return r > spec ? (r > 2 ? r : 2) : (spec > 2 ? spec : 2);
+}
+static_assert(kVerifyMaxT <= kDecBatchRows, "a batch window fits the batched GDN calls");
 
 /// For token t of T: conv over [history(3) | qkv_0 .. qkv_t] -> SiLU -> L2 norm of the q/k heads -> h[t].
 /// `history` is NOT written.  Bitwise `fused_gdn_conv_l2` per token.
@@ -71,7 +99,7 @@ void gdn_conv_l2_seg(const SegRow* rows, size_t hist_off, const float* qkv, cons
 /// state_off: floats from `gdn` to the layer's state.
 void gdn_step_norm_seg(const SegRow* rows, size_t state_off, const float* h, int conv_channels, const float* gate,
                        const float* beta, const float* z, const float* gamma, float eps, float* y, int h_k, int h_v,
-                       int n_rows, void* stream);
+                       int n_rows, void* stream, bool silu = false);
 /// gdn_commit_layers over every segment of a window: segment s keeps rows[s.row0].n_keep rows of its own state.  The
 /// layers' rows (h, qkv, gate, beta) are laid out as in GdnCommitLayers with the window's rows in each; state of
 /// layer l at gdn + state_off + l * state_stride.
@@ -80,6 +108,7 @@ struct GdnCommitSeg {
     size_t state_off = 0, state_stride = 0, h_stride = 0, gb_stride = 0;
     const float *h = nullptr, *qkv = nullptr, *gate = nullptr, *beta = nullptr;
     int C = 0, h_k = 0, h_v = 0, n_layers = 0, n_rows = 0;
+    int single_in_place = 0;   // a one-row segment's window wrote its state: its commit is the conv history alone
 };
 void gdn_commit_layers_seg(const GdnCommitSeg& a, void* stream, int blocks = 32);
 /// The PLE history of each row's slot as data: `slots[slot]` is that slot's history (`n` floats).  Gather: work row t =
@@ -93,9 +122,10 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
 /// The recurrence + output norm for T tokens (h = (T, conv_channels) as q|k|v, gate/beta (T, h_v), z/y
 /// (T, value_dim)).  With `n_keep == nullptr` the state is read and NOT written (verify); otherwise the first
 /// *n_keep tokens are run and the state is written (commit; `y` may be scratch).  Bitwise `fused_gdn_step_norm`.
+/// `silu`: the output gate is silu(z) instead of sigmoid(z).
 void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const float* gate, const float* beta,
                          const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok,
-                         const int32_t* n_keep, void* stream, int t_out_begin = 0);
+                         const int32_t* n_keep, void* stream, int t_out_begin = 0, bool silu = false);
 /// Up to kWordCopyMax disjoint device word ranges copied by one launch (the pipelined pair's state snapshot).
 constexpr int kWordCopyMax = 32;
 struct WordCopy {

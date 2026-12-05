@@ -70,8 +70,10 @@ int64_t Verifier::hs_peer_bytes(size_t row_bytes, int type, int64_t n_vocab, int
 }
 
 void Verifier::hs_init() {
-    if (head_ == nullptr || !head_->loaded() || head_->vproxy() != nullptr || dm_ == nullptr || dm_->pdev < 0) return;
-    const int N = (int) g_->n_embd, V = (int) n_vocab_, T = max_t_;
+    // (an int8 head stays whole: its rows are read on CUDA0 only)
+    if (head_ == nullptr || head_->weights() == nullptr || head_->vproxy() != nullptr || dm_ == nullptr || dm_->pdev < 0)
+        return;
+    const int N = (int) g_->n_embd, V = (int) n_vocab_, T = solo_max_t();
     const size_t rb = head_->row_bytes();
     if (head_->planes() && head_keep_d_ != nullptr && le_ >= g_->n_layers &&
         hs_two_stage(head_->type(), V, N, T, device_, dm_->pdev)) {   // the two-stage head's split

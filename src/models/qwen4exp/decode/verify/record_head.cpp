@@ -11,6 +11,7 @@
 #include "basalt/models/qwen4exp/kernels/q5k_head.hpp"
 #include "basalt/models/qwen4exp/kernels/q6k_head.hpp"
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
+#include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include <algorithm>
 #include <exception>
@@ -29,7 +30,7 @@ bool Verifier::WindowRecorder::head() {
         if (!hn || !hd || !hu) { err = "verify: an output_hc_* weight is missing"; return false; }
         bool head_q8 = false;
         if (fuse_head_gr) {
-            FusedGrArgs fa[kFusedGrMaxT];
+            std::vector<FusedGrArgs> fa((size_t) std::max(T, 1));   // a window may be wider than one read's tile
             for (int t = 0; t < T; ++t) {
                 FusedGrArgs& a = fa[t];
                 a.R = Rt(t); a.R_out = Rt(t); a.apply = true;
@@ -46,6 +47,7 @@ bool Verifier::WindowRecorder::head() {
             }
             if (dec_hc) {
                 HcFusedArgs h;
+                h.n_embd = (int) N;
                 h.T = T; h.R = Rt(0); h.R_out = Rt(0); h.apply = true; h.bo_prev = v_.bo_; h.inj_prev = v_.inj2_;
                 h.w_norm = (const float*) hn->data; h.w_down = (const uint16_t*) hd->data; h.w_up = (const uint16_t*) hu->data;
                 h.eps = EPS; h.lo = v_.lo_; h.rs = v_.rs_; h.mixed = v_.head_mixed_; h.xn = v_.xn_;
@@ -55,7 +57,7 @@ bool Verifier::WindowRecorder::head() {
                 }
                 hc_fused_read(h, cs);
             } else {
-                fused_gr_read_multi(fa, T, v_.xn_, cs);
+                fused_gr_read_multi(fa.data(), T, v_.xn_, cs);
             }
         } else {
             for (int t = 0; t < T; ++t) {
@@ -84,7 +86,10 @@ bool Verifier::WindowRecorder::head() {
                     else
                         native_mmvq(v_.head_->type(), w, x, y, (int) N, n, T, s);
                 };
-                if (v_.hs_two_ && !v_.batch_rec_ && q80p_supported((int) N, T)) {
+                if (v_.head_->i8() != nullptr && !v_.hs_two_ && v_.hs_rows_ <= 0) {
+                    w8a8_quantize(v_.head_mixed_, v_.xq_, (int) N, T, cs);   // the int8 rows round once, from the floats
+                    w8a8_head(v_.head_->i8(), (int) N, (int) v_.n_vocab_, v_.xq_, T, v_.head_logits_, cs);
+                } else if (v_.hs_two_ && !v_.batch_rec_ && q80p_supported((int) N, T)) {
                     // the peer's share (hs_launch) screens its rows against CUDA0's thresholds and lists its scored
                     // entries; CUDA0 posts the input beside its own screen, then writes the list into its columns
                     const int r0 = v_.hs_rows_, r1 = (int) v_.n_vocab_ - r0;
@@ -127,7 +132,7 @@ bool Verifier::WindowRecorder::head() {
                     q6k_head_mmvq(v_.head_->weights(), v_.xq_, v_.head_logits_, (int) N, (int) v_.n_vocab_, T, cs);
                 // the exact list's rows, the rest bounded; a batch window's list length is 0, so with the two-stage
                 // split too every row is scored here on CUDA0
-                else if (v_.head_->planes() && v_.head_keep_d_ != nullptr)
+                else if (v_.head_->planes() && v_.head_keep_d_ != nullptr && T <= kVerifySegMaxT)   // (a wider window: every row exact, the plain head)
                     q80p_vhead(v_.head_->weights(), v_.xq_, v_.head_logits_, (int) N, (int) v_.n_vocab_, T,
                                v_.head_keep_d_, v_.vhead_scratch_, cs);
                 else if (v_.head_->planes())

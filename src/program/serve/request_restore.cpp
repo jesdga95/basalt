@@ -76,10 +76,8 @@ Flow Request::restore() {
     in_slot = runtime_.slot0_solo() && slot_b > 0;
     solo_req = in_slot && runtime_.solo_slot > 0;   // decoded here, solo-style, on the slot's own state
     batch_first = in_slot && !solo_req;
-    if (runtime_.stats.on) {   // the slot's console figures are this request's from here
-        runtime_.stats.start(slot_b);
-        runtime_.stats_tick(true);
-    }
+    runtime_.stats.start(slot_b);   // the slot's figures (BDONE's expert counts, the console's XSLOT) are this request's from here
+    runtime_.stats_tick(true);
     runtime_.gaps.request_begin(slot_b < 0 ? 0 : slot_b);   // and so is the gap warning tally of its decode gaps
     select_view();
 
@@ -155,7 +153,7 @@ Flow Request::restore() {
                 from_live = false;
             }
     }
-    // --batch: an idle slot that holds the start of this prompt (the conversation it served last) is a
+    // the slots: an idle slot that holds the start of this prompt (the conversation it served last) is a
     // source too - its sessions are copied back below, so only the new part is read
     slot_source = -1;
     slot_tokens = 0;
@@ -199,15 +197,29 @@ Flow Request::restore() {
     on_disk = runtime_.disk.enabled() ? runtime_.disk.best(ids32.data(), ids32.size(), runtime_.req_imgs, want_cvec)
                        : basalt::core::ConversationStore::Match{};
     from_disk = on_disk.tokens > std::max({resume, slot_tokens, parked.tokens});
-    if (!from_disk && parked.tokens > std::max(resume, slot_tokens)) incoming.emplace(runtime_.conversations->take(parked.index));
+    incoming_lent = false;
+    if (!from_disk && parked.tokens > std::max(resume, slot_tokens)) {
+        incoming_lent = runtime_.conversations->shares_start_only(parked);
+        incoming.emplace(runtime_.conversations->take(parked.index));
+    }
     // RAM below the guard's floor (another program's peak): shed (after the conversation this request
     // continues is taken out of the cache), then let it come back before the request starts; a STOP ends the
     // wait, and the request then ends as cancelled.  A request that only continues the live conversation by a
     // few tokens (the server's wrap-up after a thinking budget) is part of a reply already streaming: no wait.
-    if (!runtime_.batch_on() && basalt::platform::ram_guard_level() != basalt::platform::RamLevel::Ok) {
+    // RAM that stayed low through a whole wait sits there (the machine's steady state): the requests after it start
+    // at once, until the guard reads RAM back above its floor.
+    const basalt::platform::RamLevel ram_at_start = basalt::platform::ram_guard_level();
+    if (ram_at_start == basalt::platform::RamLevel::Ok) runtime_.ram_low_steady = false;
+    if (!runtime_.batch_on() && ram_at_start != basalt::platform::RamLevel::Ok) {
         runtime_.shed_if_low();
-        if (!basalt::platform::ram_continues_live(from_live && !incoming && !from_disk && slot_source < 0,
-                                                   n - resume)) {
+        if (runtime_.ram_low_steady) {
+            uint64_t avail = 0, floor = 0;
+            (void) basalt::platform::ram_guard_level(&avail, &floor);
+            basalt::log::info("basalt serve", "RAM low (%llu MiB free < %llu MiB guard), as through the last wait: "
+                              "the request starts without waiting", (unsigned long long) (avail >> 20),
+                              (unsigned long long) (floor >> 20));
+        } else if (!basalt::platform::ram_continues_live(from_live && !incoming && !from_disk && slot_source < 0,
+                                                          n - resume)) {
             uint64_t avail = 0, floor = 0;
             (void) basalt::platform::ram_guard_level(&avail, &floor);
             basalt::log::info("basalt serve", "RAM low (%llu MiB free < %llu MiB guard): the request waits up "
@@ -242,10 +254,12 @@ Flow Request::restore() {
             if (level == basalt::platform::RamLevel::Ok)
                 basalt::log::info("basalt serve", "RAM back after %.1f s (%llu MiB free): the request starts",
                                   waited() / 1000.0, (unsigned long long) (avail >> 20));
-            else if (!runtime_.stop_req.load() && !runtime_.stdin_lost.load())
+            else if (!runtime_.stop_req.load() && !runtime_.stdin_lost.load()) {
+                runtime_.ram_low_steady = true;
                 basalt::log::warn("basalt serve", "RAM still low after %.1f s (%llu MiB free < %llu MiB guard): "
-                                  "the request starts", waited() / 1000.0, (unsigned long long) (avail >> 20),
-                                  (unsigned long long) (floor >> 20));
+                                  "the request starts, and the next ones start without waiting while it stays low",
+                                  waited() / 1000.0, (unsigned long long) (avail >> 20), (unsigned long long) (floor >> 20));
+            }
             basalt::core::progress_at("request");
         }
     }
@@ -272,6 +286,7 @@ Flow Request::restore() {
         if (!incoming) {   // not read: the RAM tier's match, when the shed left one
             const auto again = runtime_.conversations->best(ids32, runtime_.req_imgs, want_cvec);
             if (again.tokens > std::max(resume, slot_tokens)) {
+                incoming_lent = runtime_.conversations->shares_start_only(again);
                 incoming.emplace(runtime_.conversations->take(again.index));
                 in_tokens = again.tokens;
                 in_live = again.live;
@@ -342,7 +357,20 @@ Flow Request::restore() {
     if (incoming) {
         if (const Flow flow = restore_image(); flow != Flow::proceed) return flow;
     }
-    if (incoming) {
+    if (incoming && incoming_lent) {
+        // another conversation that shares this prompt's start: the request takes copies of the checkpoints up to
+        // where it leaves, and the conversation goes back to the cache as it was, for its own next turn
+        runtime_.live = incoming->live.ids;
+        runtime_.live_imgs = incoming->live.imgs;
+        runtime_.checks.clear();
+        for (const ConvCheckpoint& c : incoming->checkpoints)
+            if ((int64_t) c.ids.size() <= in_tokens) runtime_.checks.push_back(c);
+        runtime_.cvec_cached = incoming->cvec;
+        resume = in_tokens;
+        from_live = in_live;
+        if (incoming->from_slot) runtime_.conversations->put_slot(std::move(*incoming), runtime_.bs.size());
+        else (void) runtime_.conversations->put(std::move(*incoming));
+    } else if (incoming) {
         runtime_.live = std::move(incoming->live.ids);
         runtime_.live_imgs = std::move(incoming->live.imgs);
         adopt_checkpoints();
@@ -350,6 +378,8 @@ Flow Request::restore() {
         resume = in_tokens;
         from_live = in_live;
         retain_image();
+    }
+    if (incoming) {
         incoming.reset();   // its running state and checkpoints are in the session now
         const double restore_ms = std::chrono::duration<double, std::milli>(Clock::now() - restore_t0).count();
         basalt::log::info("basalt serve", "conversation cache: restored %lld tokens (%s) in %.1f ms; parked=%zu bytes=%zu",

@@ -28,6 +28,7 @@ add_library(model_qwen4exp_kernels STATIC
   src/models/qwen4exp/kernels/native_ple_postops.cu
   src/models/qwen4exp/kernels/native_qsa_indexer.cu
   src/models/qwen4exp/kernels/ple.cu
+  src/models/qwen4exp/kernels/ple_dev.cu
   src/models/qwen4exp/kernels/kv_q8.cu
   src/models/qwen4exp/kernels/kv_k8v5.cu
   src/models/qwen4exp/kernels/kv_stream.cu
@@ -42,16 +43,28 @@ add_library(model_qwen4exp_kernels STATIC
   src/models/qwen4exp/kernels/q80_proxy.cu
   src/models/qwen4exp/kernels/q80_vhead.cu
   src/models/qwen4exp/kernels/qsa_prompt_attn.cu
+  src/models/qwen4exp/kernels/qsa_prompt_union.cu
+    src/models/qwen4exp/kernels/qsa_topk_part.cu
   src/models/qwen4exp/kernels/fused_gdn.cu
   src/models/qwen4exp/kernels/qsa_select.cu
+  src/models/qwen4exp/kernels/qsa_select_wide.cu
   src/models/qwen4exp/kernels/verify_kernels.cu
   src/models/qwen4exp/kernels/dense_tc.cu
+  src/models/qwen4exp/kernels/dense_w8a8.cu
+  src/models/qwen4exp/kernels/dense_sk.cu
   src/models/qwen4exp/kernels/mid_chain.cu
+  src/models/qwen4exp/kernels/mid_chain_a3b.cu
   src/models/qwen4exp/kernels/qsa_mid.cu
   src/models/qwen4exp/kernels/hc_fused.cu
   src/models/qwen4exp/kernels/hc8_gr.cu
-  src/models/qwen4exp/kernels/loop_adapter.cu)
-target_link_libraries(model_qwen4exp_kernels PUBLIC kernels kernels_cpu ${_gpu_blas_target})
+  src/models/qwen4exp/kernels/loop_adapter.cu
+)
+# the 2048-wide hyper-connection read as NInfer's FP8 mix chain (FP8 block-scaled mma: the a-variant)
+add_library(model_qwen4exp_hc_nf STATIC src/models/qwen4exp/kernels/hc_nf.cu)
+set_target_properties(model_qwen4exp_hc_nf PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
+target_include_directories(model_qwen4exp_hc_nf PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(model_qwen4exp_hc_nf PUBLIC fp8_nf $<LINK_ONLY:kernels>)   # native_quantize_q8_1 (not its compile flags)
+target_link_libraries(model_qwen4exp_kernels PUBLIC kernels kernels_cpu model_qwen4exp_hc_nf prefill_i8 ${_gpu_blas_target})
 
 # The composed layer: layer and session, the verify windows, the MTP drafter, the conversation state.
 add_library(model_qwen4exp_engine STATIC src/models/qwen4exp/decode/layer.cpp src/models/qwen4exp/decode/expert_dispatch.cpp
@@ -96,6 +109,7 @@ add_library(model_qwen4exp_engine STATIC src/models/qwen4exp/decode/layer.cpp sr
   src/models/qwen4exp/decode/mtp/branches.cpp
   src/models/qwen4exp/decode/mtp/conditional.cpp
   src/models/qwen4exp/decode/mtp/prefill.cpp
+  src/models/qwen4exp/decode/dflash2.cpp
   src/models/qwen4exp/decode/mtp/context.cpp
   src/models/qwen4exp/decode/mtp/draft.cpp
   src/models/qwen4exp/decode/mtp/stores.cpp
@@ -103,7 +117,7 @@ add_library(model_qwen4exp_engine STATIC src/models/qwen4exp/decode/layer.cpp sr
   src/models/qwen4exp/conversation/conversation_snapshot.cpp
   src/models/qwen4exp/conversation/conversation_state.cpp)
 target_include_directories(model_qwen4exp_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_link_libraries(model_qwen4exp_engine PUBLIC core model tiers model_qwen4exp_kernels kernels_cpu ${_gpu_runtime_target})
+target_link_libraries(model_qwen4exp_engine PUBLIC core model tiers model_qwen4exp_kernels kernels_cpu window_gemm ${_gpu_runtime_target})
 
 # The prompt path: batched prompt processing (tensor-core GEMMs through cuBLAS).
 add_library(model_qwen4exp_prefill STATIC src/models/qwen4exp/prefill/gemm.cu src/models/qwen4exp/prefill/kernels.cu

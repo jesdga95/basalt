@@ -45,6 +45,9 @@ protected:
     bool req_bias_present{};
     int64_t req_gprompt{};
     int64_t req_reply{};   ///< reply=N: the first N ids are the prompt, the rest the reply being written (no turn begins there)
+    /// The tokens of the reply that come before this run (past reply=N): a seeded draw counts on from them, so a reply
+    /// that continues in a new run (a batch slot, the solo path again) draws what it would have drawn without the move.
+    int64_t reply_drawn() const { return req_reply > 0 && req_reply < n ? n - req_reply : 0; }
     std::string req_grammar_text{};   // grammar=<compact ASCII JSON, spaces as \u0020>: the request's grammar (--grammar on)
     int req_cvec{};
     float req_relax{};
@@ -92,6 +95,7 @@ protected:
     int own_slot{};
     basalt::core::ConversationCache::Match parked{};
     std::optional<basalt::core::SavedConversation> incoming{};
+    bool incoming_lent{};   ///< `incoming` is another conversation that shares this prompt's start: it goes back to the cache
     int64_t in_tokens{};
     bool in_live{};
     basalt::core::ConversationStore::Match on_disk{};

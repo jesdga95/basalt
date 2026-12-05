@@ -21,6 +21,7 @@
 #include <future>
 #include <memory>
 #include <string>
+#include <algorithm>
 #include <vector>
 
 namespace basalt::core { class PeerExperts; }
@@ -78,6 +79,16 @@ public:
     /// The next runs read their first chunk with at most `tokens` tokens (0: every chunk is `chunk()` long), so the
     /// rows it waits for before layer 1 are few; the chunks after it are `chunk()` long.
     void set_head_chunk(int64_t tokens) { head_chunk_ = tokens; }
+    /// The block drafter's taps: when a chunk completes layer l (one of `layers`, slot k), the mean of the streams of its
+    /// last min(T, rows) rows goes to taps + r * ld + k * n_embd (r from 0); on_chunk reads them.  Null: none.
+    void set_dflash2_taps(float* taps, int64_t ld, int64_t rows, std::vector<int> layers) {
+        df_taps_ = taps;
+        df_ld_ = ld;
+        df_rows_ = rows;
+        df_layers_ = std::move(layers);
+    }
+    /// The rows of a chunk of T the taps hold (its last ones).
+    int64_t dflash2_tap_rows(int64_t T) const { return df_taps_ != nullptr ? std::min(T, df_rows_) : 0; }
     /// Points the prompt path at another session's state (a view of `ss` with a batch slot's state fields) for the
     /// next runs; the buffers and the layer range stay.
     void set_session(core::SessionState& ss);
@@ -87,8 +98,11 @@ public:
     static void set_pinned_share(double share);
 
     /// The chunk size from which every expert streams (below it only the routed experts are staged and the peer card
-    /// computes the rows of its own); before init, which sizes the buffers by it.
-    static constexpr int64_t kStreamAllMinDefault = 6144;
+    /// computes the rows of its own); before init, which sizes the buffers by it.  One card: every expert is routed
+    /// from a few hundred tokens on, so streaming them all costs the same as staging the routed ones and spares each
+    /// layer's host sync.  With a second card (kStreamAllMinPeer) the chunks below it keep the peer's share.
+    static constexpr int64_t kStreamAllMinDefault = 2048;
+    static constexpr int64_t kStreamAllMinPeer = 6144;
     static void set_stream_all_min(int64_t tokens);
 
     /// The streamed ring's depth for the layouts made from now on (`relayout`, `bytes_needed`, `ring_slots_for`); at
@@ -215,6 +229,9 @@ private:
     kernels::cpu::ExpertPool* cpu_pool_ = nullptr;
     int64_t stage_lb_ = 0, stage_le_ = -1;
     int64_t head_chunk_ = 0;
+    float* df_taps_ = nullptr;   ///< set_dflash2_taps
+    int64_t df_ld_ = 0, df_rows_ = 0;
+    std::vector<int> df_layers_;
     Prefill* next_ = nullptr;
     bool single_chunk_ = false;         ///< a later stage: the prompt is one chunk (set by the stage before)
     const float* hand_in_ = nullptr;    ///< the previous stage's rows of the chunk being read (host, pinned)

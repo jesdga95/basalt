@@ -116,6 +116,7 @@ private:
 struct ModelSources {
     FileRange dense, dense_index, experts, experts_layout, hc8;
     FileRange mtp_dense, mtp_dense_index, mtp_experts, mtp_draft_vocab;
+    FileRange dflash2;   ///< a block drafter's safetensors, stored whole (meta.dflash2 maps it)
     /// The vision projector GGUF (`vision/mmproj`), opened in place by the image encoders.
     FileRange vision;
     /// The file that serves the source GGUF tensors and metadata when they come from a .basalt, else empty.
@@ -157,5 +158,22 @@ const Hc8Copy* hc8_find(const std::string& name, int rows, int cols);
 
 /// Reads a table from a range (the `hc8` section of a .basalt).
 bool hc8_read(const FileRange& r, std::map<std::string, Hc8Copy>& out, std::string& err);
+
+/// One matrix of the `hc_fp8` section (meta.hc_fp8): E4M3 codes [rows][cols] at `codes`, BF16 row scales at `scales`
+/// (file offsets).
+struct HcFp8Copy {
+    std::string path;
+    uint32_t rows = 0, cols = 0;
+    uint64_t codes = 0, scales = 0;
+};
+/// Reads meta.hc_fp8 of `mf` into the process-wide table (empty when the pack has no section); false on a malformed
+/// record.
+bool hc_fp8_read(const ModelFile& mf, std::string& err);
+/// The copy of `name` when its shape is rows x cols, else nullptr.
+const HcFp8Copy* hc_fp8_find(const std::string& name, int rows, int cols);
+/// Whether the table holds any copy.
+bool hc_fp8_loaded();
+/// Every copy, by name.
+const std::map<std::string, HcFp8Copy>& hc_fp8_all();
 
 }  // namespace basalt::core

@@ -1,12 +1,13 @@
 // src/models/qwen4exp/serve/batch.cpp - the batch slots' rounds on Flash-Next: the shared rounds (batch_round.cpp) over
 // the slots' sessions (slot_session.cpp), with the elastic KV and the adaptive tier between rounds.
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/window_clock.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
-#include "qfn_state.hpp"
+#include "qfn_session.hpp"
 
 namespace basalt::models::qwen4exp::serve {
 
-uint64_t QfnRuntime::row_hash(int t) {
+uint64_t QfnEngine::row_hash(int t) {
     lh_buf.resize((size_t) n_vocab);
     if (!ver.copy_logits(t, lh_buf.data())) return 0;
     uint64_t h = 1469598103934665603ull;
@@ -15,62 +16,64 @@ uint64_t QfnRuntime::row_hash(int t) {
     return h;
 }
 
-// one round of the active slots (the shared rounds): an idle slot is not touched, so it keeps the conversation it holds
-bool QfnRuntime::next_batch_window() {
-    constexpr int MR = basalt::kernels::kVerifyMaxT;
-    // the elastic KV: each slot's next cells backed ahead of its windows; beside a prompt read only from free
-    // VRAM, and a slot that needs more than that waits for the read to end
-    kv_wait.assign(bs.size(), 0);
-    if (kv_floor > 0)
-        for (int b = 0; b < (int) bs.size(); ++b) {
-            if (!bs[(size_t) b].active) continue;
-            basalt::core::SessionState& u = *bslot_ss[0][(size_t) b];
-            const int64_t backed = basalt::core::session_kv_cells(u), at = bs[(size_t) b].p;
-            if (at + 2 * MR + 64 <= backed) continue;
-            std::string ke;
-            if (!ov_active && ba_job) { ba_thr.join(); ba_job = false; }   // its copies land before the drain
-            if (kv_fit(u, at + kKvGrowCells, ke, !ov_active, at + 2 * MR + 64)) continue;
-            if (!ke.empty() && kv_short) {   // the expert cache's floor: this slot's reply ends here
-                BSlot& sl = bs[(size_t) b];
-                basalt::log::warn("basalt batch", "slot %d stopped at %lld cells: %s", b, (long long) at, ke.c_str());
-                std::printf("BDONE %d %lld length %.1f %lld %lld %lld\n", b, (long long) sl.produced,
-                            std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count(),
-                            (long long) sl.drafts_accepted, (long long) sl.drafts_offered, (long long) sl.windows);
-                sl.active = false;
-                sl.cached = o.prompt_cache > 0;   // its sessions hold sl.ids
-                sl.idle_busy = busy_now();
-                sl.guard.reset();
-                kv_wait[(size_t) b] = 1;
-                continue;
-            }
-            if (!ke.empty()) { std::printf("ERR %s\n", ke.c_str()); return false; }
-            if (at + 2 * MR > backed) kv_wait[(size_t) b] = 1;
+// Before each round of the shared engine: the adaptive tier follows what all the slots' rows route (a round every
+// --adapt-every windows).  Its steps are taken once their copies are done; the copies out of the RAM tier (which may read the
+// experts file) are queued from a worker thread beside the windows, so no window waits for one.
+bool QfnEngine::round_begin(int running, std::string& e) {
+    if (!keep_own_ && reading_.empty()) {   // the buffers a read kept for the admission that followed it
+        release_kept_own();
+    }
+    const Clock::time_point rb0 = Clock::now();
+    if (last_window_end_ != Clock::time_point{}) bt_gap += std::chrono::duration<double, std::milli>(rb0 - last_window_end_).count();
+    if (bt_windows >= 256) {   // the engine's share of a round and the window's, over the last 256 windows
+        const double w = (double) bt_windows;
+        basalt::log::info("basalt batch", "%lld windows, %.2f rows each: window %.2f ms (commit %.2f, draft %.2f), between windows %.2f ms, "
+                          "round upkeep %.2f ms", (long long) bt_windows, bt_rows / w, bt_run / w, bt_commit / w, bt_draft / w,
+                          bt_gap / w, bt_up / w);
+        {   // the windows' host side by section, and the experts the CPU served, a window and a layer
+            const auto& d = drive.d;
+            const DispSnap n1{ver.ms_wait, ver.ms_pool, ver.ms_host, d.ms_plan, d.ms_actq, d.ms_jobs, d.ms_run, d.multi_misses, d.multi_entries, d.cache_hits, d.pcie_experts, d.peer_entries};
+            const double L = (double) g.n_layers;
+            basalt::log::info("basalt batch", "per window: GPU-reach wait %.2f ms, host per layer %.2f ms (plan %.2f, activations %.2f, jobs %.2f, CPU run %.2f), stage %.2f; "
+                              "per layer: %.2f CPU experts (%.2f entries), %.2f VRAM hits, %.2f over PCIe, %.2f on the peer GPU; staged copies %.1f GB/s measured",
+                              (n1.wait - bt_ds.wait) / w, (n1.pool - bt_ds.pool) / w, (n1.plan - bt_ds.plan) / w, (n1.actq - bt_ds.actq) / w,
+                              (n1.jobs - bt_ds.jobs) / w, (n1.run - bt_ds.run) / w, (n1.host - bt_ds.host) / w,
+                              (double) (n1.misses - bt_ds.misses) / (w * L), (double) (n1.entries - bt_ds.entries) / (w * L),
+                              (double) (n1.hits - bt_ds.hits) / (w * L), (double) (n1.pcie - bt_ds.pcie) / (w * L), (double) (n1.peer - bt_ds.peer) / (w * L), link_gbps_);
+            bt_ds = n1;
         }
-    bool any = false;
-    for (int b = 0; b < (int) bs.size(); ++b) any = any || (bs[(size_t) b].active && !kv_wait[(size_t) b]);
-    if (!any) return true;
-    const bool was_busy = basalt::core::progress().busy.load();
-    basalt::core::progress().busy.store(true);
-    if (!ov_active) apply_pending(false);
-    if (batch_adapt && !ov_active) {
-        // the tier follows what all the slots' rows route: a round every --adapt-every windows.  Its steps
-        // are taken once their copies are done; the copies out of the RAM tier (which may read the experts
-        // file) are queued from a worker thread beside the windows, so no window waits for one.
+        const std::string pr = ver.profile_report();   // --profile: the window's GPU stages
+        if (!pr.empty()) basalt::log::raw("basalt batch GPU stages (ms/window):%s\n", pr.c_str());
+        basalt::log::info("basalt batch", "per window: %.2f slots, %.2f tokens kept, %.2f drafts offered, %.2f accepted",
+                          (double) bt_slotwin / w, (double) bt_tokens / w, (double) bt_dr_off / w, (double) bt_dr_acc / w);
+        bt_slotwin = bt_tokens = bt_dr_off = bt_dr_acc = 0;
+        bt_windows = bt_rows = 0;
+        bt_run = bt_commit = bt_draft = bt_gap = bt_up = 0;
+    }
+    slots_running_ = running;
+    kv_keep_routed = running > 1;   // a fit while slots decode keeps their routed experts
+    room_take();
+    apply_pending(o.reproducible);   // --reproducible: swaps in flight take their next phase at each round, not when their copies happen to be done
+    if (batch_adapt) {
         const Clock::time_point ta = Clock::now();
         bool ok = true, acted = false;
         ++ba_win;
-        if (ba_job && ba_thr.finished()) { ba_thr.join(); ba_job = false; }
-        if (!ba_job) {
+        // each step lands at its window count, whether or not the copies are done (the window waits for them): which
+        // experts the GPU computes and which the CPU does round differently, so a swap landing when a copy happens to
+        // finish would change a row's bits from run to run
+        if (ba_job) ba_join();
+        {
             if (xq_stage != 0) {
-                if (cudaEventQuery(adapt_ev) == cudaSuccess) {
-                    const int was = xq_stage;
-                    ok = xq_advance(true);
-                    if (ok && was == 1 && xq_stage == 2) {
-                        ba_thr.run([&] { ver.flush_post_launch(); });
+                const int was = xq_stage;
+                ok = xq_advance(true);
+                // the copies are taken here, on the windows' thread, so the next window's launch cannot reach
+                // for them while the worker runs them
+                if (ok && was == 1 && xq_stage == 2)
+                    if (std::function<void()> copies = ver.take_post_launch()) {
+                        ba_thr.run(std::move(copies));
                         ba_job = true;
                     }
-                    acted = true;
-                }
+                acted = true;
             } else if (ba_win % o.adapt_every == 0) {
                 const int64_t np0 = xq_noplace;
                 ok = xq_round();
@@ -82,7 +85,7 @@ bool QfnRuntime::next_batch_window() {
         }
         std::string perr;
         if (ok && acted && !ver.dm_presync(perr)) basalt::log::warn("basalt serve", "%s", perr.c_str());
-        if (!ok) { std::printf("ERR an adaptive refill failed\n"); return false; }
+        if (!ok) { e = "an adaptive refill failed"; return false; }
         ba_ms += std::chrono::duration<double, std::milli>(Clock::now() - ta).count();
         if (ba_win % 2000 == 0 && ba_win > 0) {   // the swap rate and the hit rate over the last 2000 windows
             const int64_t h = drive.d.cache_hits, m = drive.d.multi_misses;
@@ -93,60 +96,15 @@ bool QfnRuntime::next_batch_window() {
             ba_swaps_l = ba_swaps; ba_rounds_l = ba_rounds; ba_h_l = h; ba_m_l = m;
         }
     }
-    if (bt_windows == 0) {
-        bt_start = Clock::now();
-        bt_wait0 = ver.ms_wait; bt_pool0 = ver.ms_pool;
-        bt_miss0 = drive.d.multi_misses; bt_hits0 = drive.d.cache_hits; bt_pcie0 = drive.d.pcie_experts;
-    }
-    bool ok = batch_round();
-    std::string ce;
-    if (ok && !commit_settle(ce)) {   // a window whose slots all ended leaves its commit to here
-        std::printf("ERR %s\n", ce.c_str());
-        ok = false;
-    }
-    basalt::core::progress().busy.store(was_busy);
-    if (!ok) return false;
-    stats_tick();   // also when a prompt read runs these windows beside it, outside the command loop
-    if (!batch_on() && bt_windows > 0) {
-        const double w = (double) bt_windows, wall = std::chrono::duration<double, std::milli>(Clock::now() - bt_start).count();
-        const double L = (double) g.n_layers;
-        basalt::log::info("basalt batch", "%lld windows, avg %.2f rows, run %.2f ms/window (CUDA0 GPU-reach wait %.2f + "
-                             "CPU experts %.2f) + commit %.2f + draft %.2f; per layer-window: CPU experts %.2f, VRAM hits "
-                             "%.2f, PCIe %.2f; %.1f rows/s over %.0f ms of wall time (admissions included)",
-                     (long long) bt_windows, bt_rows / w, bt_run / w, (ver.ms_wait - bt_wait0) / w,
-                     (ver.ms_pool - bt_pool0) / w, bt_commit / w, bt_draft / w, (drive.d.multi_misses - bt_miss0) / (w * L),
-                     (drive.d.cache_hits - bt_hits0) / (w * L), (drive.d.pcie_experts - bt_pcie0) / (w * L),
-                     1000.0 * bt_rows / std::max(wall, 1e-9), wall);
-        if (batch_adapt) {
-            basalt::log::info("basalt batch adapt", "%lld rounds, %lld swaps queued (%.1f per round), %lld deferred "
-                                 "(no free RAM place), %.3f ms/window of host time, peer swaps total %lld",
-                         (long long) ba_rounds, (long long) ba_swaps,
-                         ba_rounds > 0 ? (double) ba_swaps / (double) ba_rounds : 0.0,
-                         (long long) ba_noplace, ba_ms / w,
-                         (long long) (peer.valid() ? peer.swaps() : 0));
-            ba_swaps = ba_rounds = ba_swaps_l = ba_rounds_l = ba_noplace = 0;
-            ba_ms = 0;
-        }
-        if (bt_slotwin > 0)
-            basalt::log::info("basalt batch spec", "%.2f tokens/window/slot (%.2f slots/window, %.2f rows/window), "
-                                 "drafts %lld accepted of %lld, draft %.2f ms/window (%.2f ms/slot-window), %.1f "
-                                 "tokens/s", (double) bt_tokens / (double) bt_slotwin, (double) bt_slotwin / w,
-                         bt_rows / w, (long long) bt_dr_acc, (long long) bt_dr_off, bt_draft / w,
-                         bt_draft / (double) bt_slotwin, 1000.0 * (double) bt_tokens / std::max(wall, 1e-9));
-        for (size_t k = 0; k <= stages.size(); ++k) {
-            const std::string pr = (k == 0 ? ver : stages[k - 1]->ver).profile_report();
-            if (!pr.empty()) basalt::log::raw("basalt batch GPU stages, stage %zu (ms/window):%s\n", k + 1, pr.c_str());
-        }
-        bt_run = bt_commit = bt_draft = 0;
-        bt_windows = bt_rows = bt_tokens = bt_slotwin = bt_dr_off = bt_dr_acc = 0;
-    }
+    bt_up += std::chrono::duration<double, std::milli>(Clock::now() - rb0).count();
     return true;
 }
 
 // One window of the slots' segments on the verifier: segment i is reqs[i] in slot ss[i]'s state.  The last window's
 // commit lands first; each row's pick goes to win_out.
-bool QfnRuntime::slot_windows(QfnSlotSession* const* ss, const basalt::model::DecodeRequest* reqs, int n, std::string& e) {
+bool QfnEngine::slot_windows(QfnSession* const* ss, const basalt::model::DecodeRequest* reqs, int n, std::string& e) {
     constexpr int MR = basalt::kernels::kVerifyMaxT;
+    solo_leave(e);
     if (!commit_settle(e)) return false;
     int slots[MR] = {}, lens[MR] = {};
     int64_t pos[MR] = {};
@@ -156,8 +114,14 @@ bool QfnRuntime::slot_windows(QfnSlotSession* const* ss, const basalt::model::De
     for (int i = 0; i < n; ++i) {
         const basalt::model::DecodeRequest& r = reqs[i];
         if (r.n_tokens < 1 || R + r.n_tokens > MR) { e = "a batch window of more than " + std::to_string(MR) + " rows"; return false; }
-        QfnSlotSession& s = *ss[i];
+        QfnSession& s = *ss[i];
         slots[i] = s.b_;
+        {   // the slot's draws: the request's sampling and its draw counter (greedy without one)
+            basalt::kernels::SamplerParams sp;
+            sp.greedy = true;
+            if (r.sampling != nullptr) sp = *r.sampling;
+            ver.set_slot_sampling(s.b_, sp);
+        }
         lens[i] = r.n_tokens;
         pos[i] = r.pos;
         s.r0_ = R;
@@ -197,14 +161,36 @@ bool QfnRuntime::slot_windows(QfnSlotSession* const* ss, const basalt::model::De
     }
     win_rows = R;
     win_segs = n;
+    measure_link();
     bt_run += std::chrono::duration<double, std::milli>(Clock::now() - w0).count();
     ++bt_windows;
     bt_rows += R;
+    last_window_end_ = Clock::now();
     return true;
 }
 
+void QfnEngine::measure_link() {
+    const std::vector<int32_t>& fg = drive.d.fetch_groups;
+    if (o.reproducible || fg.empty() || win_rows <= (ver.dm_rows() > 0 ? ver.dm_rows() : basalt::kernels::kVerifyDmMaxT)) return;   // only the host-planned windows copy inline
+    std::vector<unsigned long long> st;
+    if (!ver.link_stamps(st)) return;
+    const auto& lay = basalt::kernels::cpu::expert_layout();
+    double bytes = 0.0, ns = 0.0;
+    for (size_t l = 0; l < fg.size() && 2 * l + 1 < st.size(); ++l) {
+        if (fg[l] <= 0 || st[2 * l] == 0 || st[2 * l + 1] <= st[2 * l]) continue;
+        bytes += (double) fg[l] * (double) lay.blob_bytes((int64_t) l);
+        ns += (double) (st[2 * l + 1] - st[2 * l]);
+    }
+    if (bytes < 24e6 || ns <= 0.0) return;   // a few blobs: the copy's launch is most of its time
+    const double rate = bytes / ns;           // bytes a ns = GB/s
+    link_gbps_ = link_n_ == 0 ? rate : link_gbps_ + 0.05 * (rate - link_gbps_);
+    ++link_n_;
+    drive.d.bus_gbps = link_gbps_;
+    if (link_n_ % 64 == 0) ver.set_staged_link(link_gbps_);
+}
+
 // The last window's commit, when it ran beside the drafts, lands (once).
-bool QfnRuntime::commit_settle(std::string& e) {
+bool QfnEngine::commit_settle(std::string& e) {
     if (!commit_open) return true;
     commit_open = false;
     const Clock::time_point c0 = Clock::now();
@@ -213,55 +199,31 @@ bool QfnRuntime::commit_settle(std::string& e) {
     return ok;
 }
 
-int QfnRuntime::init_batch() {
-    bs = std::vector<BSlot>((size_t) std::max(o.batch, 0));
-    slot_sampling.assign(bs.size(), basalt::kernels::SamplerParams{});
-    slot_ss.clear();
-    for (int b = 0; b < (int) bs.size(); ++b) slot_ss.push_back(std::make_unique<QfnSlotSession>(*this, b));
-    kv_wait.assign(bs.size(), 0);
-    commit_open = false;
-    // the real MTP drafts in the batch windows (a draft K/V per slot); the scripted test drive keeps its own
-    batch_spec = mtp_on && mtp.main_store() > 0 && o.batch > 0;
-    S_all = S;
-    bpolicy.emplace(S, 0.03, false);   // the lookup-or-MTP choice, costs per row
-    bt_draft = 0;
-    bt_slotwin = 0;
-    bt_dr_off = 0;
-    bt_dr_acc = 0;
-    // concur9_logit_hash: a hash of the head logits of every accepted row, on stderr (solo and batch alike)
-    logit_hash = basalt::core::exp_flag("concur9_logit_hash", 0) != 0;
-
-    // adaptive tier rounds in the batch windows (routing counts from every row of every slot)
-    batch_adapt = adapt_fast && !drive.d.usage.empty();
-    ba_win = 0;
-    ba_swaps = 0;
-    ba_rounds = 0;
-    ba_swaps_l = 0;
-    ba_rounds_l = 0;
-    ba_h_l = 0;
-    ba_m_l = 0;
-    ba_noplace = 0;
-    ba_ms = 0;
-    ba_job = false;
-    // timing of the batch windows since the slots were last all idle (one stderr line then)
-    bt_run = 0;
-    bt_commit = 0;
-    bt_wait0 = 0;
-    bt_pool0 = 0;
-    bt_miss0 = 0;
-    bt_hits0 = 0;
-    bt_pcie0 = 0;
-    bt_windows = 0;
-    bt_rows = 0;
-    bt_tokens = 0;
-    bt_start = Clock::now();
-    admit_slot = -1;               ///< the slot the request being read will continue in (BGEN)
-    solo_slot = -1;                ///< SGEN: the slot a solo request runs in, on that slot's own state
-    admit_max_new = 0;
-
-    // a prompt read on its own thread beside the slots' windows: the tier stays as it is meanwhile
-    ov_active = false;
-    return 0;
+bool QfnEngine::window_parts(basalt::core::WindowParts& p) const {
+    // both chains' stages: the dedup guards against the two chains overlapping or a chain cycling (ver_same can be
+    // its own next with split_same), so no Verifier is summed twice and a cycle stops the walk instead of looping
+    const basalt::core::Verifier* seen[16];
+    int n_seen = 0;
+    const auto add = [&](const basalt::core::Verifier* v) {
+        for (int i = 0; i < n_seen; ++i) {
+            if (seen[i] == v) return false;
+        }
+        if (n_seen == 16) return false;
+        seen[n_seen++] = v;
+        p.gpu_wait_ms += v->ms_wait;
+        p.cpu_offload_ms += v->ms_pool;
+        p.host_ms += v->ms_host;
+        p.launch_ms += v->ms_launch;
+        return true;
+    };
+    for (const basalt::core::Verifier* v = &ver; v != nullptr && add(v); v = v->next_stage()) {}
+    for (const basalt::core::Verifier* v = &ver_b; v != nullptr && add(v); v = v->next_stage()) {}
+    // the side time is not the verifier chains' own: take it from the shared clock's side totals so the gap lines
+    // show measured side time instead of 0
+    const basalt::core::window_clock::Totals w = basalt::core::window_clock::read();
+    p.side_gpu_wait_ms = (double) w.side_gpu_wait / 1e6;
+    p.side_cpu_ms = (double) w.side_cpu / 1e6;
+    return true;
 }
 
 }  // namespace basalt::models::qwen4exp::serve

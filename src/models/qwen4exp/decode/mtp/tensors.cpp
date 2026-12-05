@@ -13,6 +13,11 @@ const uint16_t* MtpDrafter::bf16(const char* name) const {
         if (t.name == name && t.kind == "bf16") return t.dev ? (const uint16_t*) t.dev : (const uint16_t*) (dense_ + t.off);
     return nullptr;
 }
+const uint16_t* MtpDrafter::hc(const char* name) const {
+    for (const auto& t : tensors_)
+        if (t.name == name && t.kind == "fp8") return (const uint16_t*) t.dev;
+    return bf16(name);
+}
 const void* MtpDrafter::q8(const char* name) const {
     for (const auto& t : tensors_) if (t.name == name && t.kind == "q8_0") return dense_ + t.off;
     return nullptr;
@@ -41,7 +46,11 @@ bool MtpDrafter::is_hc8_matrix(const Tensor& t) {
 
 bool MtpDrafter::plan_bytes(const MtpFiles& files, const ModelGeometry& g, uint64_t& out, std::string& err) {
     uint64_t dense = files.dense.size();
-    if (basalt::kernels::hc8_only()) {   // the dense blob without the matrices that are held as 8-bit copies only
+    if (hc_fp8_loaded()) {   // the 2048-wide shape: the blob holds no down or up matrix; their FP8 rows beside it
+        for (const auto& [name, c] : hc_fp8_all())
+            if (name.rfind("mtp.", 0) == 0)
+                dense += (((uint64_t) c.rows * c.cols + 255) & ~255ull) + (((uint64_t) c.rows * 2 + 255) & ~255ull);
+    } else if (basalt::kernels::hc8_only()) {   // the dense blob without the matrices that are held as 8-bit copies only
         std::vector<Tensor> tensors;
         if (!parse_index(files.index, tensors, err)) return false;
         uint64_t kept = 0;
@@ -51,8 +60,15 @@ bool MtpDrafter::plan_bytes(const MtpFiles& files, const ModelGeometry& g, uint6
         }
         dense = kept;
     }
-    out = dense + (uint64_t) g.n_expert * basalt::kernels::cpu::BLOB;
+    out = dense + (uint64_t) g.n_expert * basalt::kernels::cpu::q2_blob_bytes(g.n_embd, g.n_ff);
     return true;
+}
+
+ModelGeometry MtpDrafter::draft_geometry(const MtpFiles& files, const ModelGeometry& g) {
+    ModelGeometry d = g;
+    const uint64_t blob = basalt::kernels::cpu::q2_blob_bytes(g.n_embd, g.n_ff);
+    if (blob > 0 && files.experts.size() >= blob) d.n_expert = (int64_t) (files.experts.size() / blob);
+    return d;
 }
 
 }

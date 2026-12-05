@@ -4,6 +4,7 @@
 #include "basalt/kernels/f16_bits.hpp"
 
 #include <cublas_v2.h>
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -250,8 +251,10 @@ struct LoopAdapterStore {
     // Fixed scratch buffers (zero token-path allocs, CUDA-Graph safe)
     float* d_lora_tmp = nullptr;     // [kChunkTok, kMaxRank]
     float* d_sh_lora_tmp = nullptr;  // [kChunkTok, kMaxRank] (dedicated for shared-expert stream!)
-    float* d_f16_tmp = nullptr;      // [kChunkTok, max_f16_in_dim] (cuBLAS FP16->FP32 staging for prefill)
+    float* d_f16_tmp = nullptr;      // [kChunkTok, max_f16_in_dim] (cuBLAS FP16/i8->FP32 staging for prefill)
     int max_f16_in_dim = 0;
+    float* d_out_tmp = nullptr;      // [kChunkTok, max_out_dim] (cuBLAS FP32 delta -> BF16 output add for prefill)
+    int max_out_dim = 0;
     float* d_ws_ns = nullptr;        // [kChunkTok, hc_dim]
     float* d_ws_na = nullptr;        // [kChunkTok, hc_dim]
     float* d_ws_rms = nullptr;       // [kChunkTok, hc]
@@ -300,6 +303,8 @@ struct LoopAdapterStore {
         d_sh_lora_tmp = nullptr;
         d_f16_tmp = nullptr;
         max_f16_in_dim = 0;
+        d_out_tmp = nullptr;
+        max_out_dim = 0;
         d_ws_ns = nullptr;
         d_ws_na = nullptr;
         d_ws_rms = nullptr;
@@ -414,6 +419,30 @@ __global__ void lora_proj_a_f16_kernel(const uint16_t* __restrict__ x_f16, int x
     }
 }
 
+__global__ void lora_proj_a_i8_kernel(const int8_t* __restrict__ x_i8, const float* __restrict__ x_scales, int x_ld,
+                                      const float* __restrict__ a, float* __restrict__ tmp, int in_dim, int rank) {
+    const int r = blockIdx.x;
+    const int t = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int8_t* xr = x_i8 + (size_t) t * (size_t) x_ld;
+    const float sc = x_scales[t];
+    const float* ar = a + (size_t) r * (size_t) in_dim;
+    float sum = 0.0f;
+    for (int k = tid; k < in_dim; k += blockDim.x) {
+        sum += ((float) xr[k] * sc) * ar[k];
+    }
+    __shared__ float smem[8];
+    const int lane = tid & 31, warp = tid >> 5;
+    sum = warp_sum_f(sum);
+    if (lane == 0) smem[warp] = sum;
+    __syncthreads();
+    if (warp == 0) {
+        float tot = (tid < (int) (blockDim.x >> 5)) ? smem[tid] : 0.0f;
+        tot = warp_sum_f(tot);
+        if (tid == 0) tmp[(size_t) t * (size_t) rank + (size_t) r] = tot;
+    }
+}
+
 // Project A over concatenated [ns, na] of width 2 * hc_dim
 // Launch: grid(rank, n_tok), block(256)
 __global__ void workspace_proj_a_kernel(const float* __restrict__ ns, const float* __restrict__ na,
@@ -453,6 +482,21 @@ __global__ void lora_proj_b_add_kernel(const float* __restrict__ tmp, const floa
     float acc = 0.0f;
     for (int r = 0; r < rank; ++r) acc += tr[r] * br[r];
     y[(size_t) t * (size_t) y_ld + (size_t) o] += acc;
+}
+
+// Project B and accumulate into BF16 y_bf16: y[t, o] = bf16(float(y[t, o]) + sum_r tmp[t, r] * b_eff[o, r])
+// Launch: grid((out_dim + 255) / 256, n_tok), block(256)
+__global__ void lora_proj_b_add_bf16_kernel(const float* __restrict__ tmp, const float* __restrict__ b_eff,
+                                            uint16_t* __restrict__ y_bf16, int y_ld, int out_dim, int rank) {
+    const int o = blockIdx.x * blockDim.x + threadIdx.x;
+    const int t = blockIdx.y;
+    if (o >= out_dim) return;
+    const float* tr = tmp + (size_t) t * (size_t) rank;
+    const float* br = b_eff + (size_t) o * (size_t) rank;
+    float acc = 0.0f;
+    for (int r = 0; r < rank; ++r) acc += tr[r] * br[r];
+    __nv_bfloat16* dst = reinterpret_cast<__nv_bfloat16*>(&y_bf16[(size_t) t * (size_t) y_ld + (size_t) o]);
+    *dst = __float2bfloat16(__bfloat162float(*dst) + acc);
 }
 
 // WorkspaceEntry combine:
@@ -508,6 +552,29 @@ __global__ void f16_to_f32_rows_kernel(const uint16_t* __restrict__ src, int src
     const int r = (int) (idx / (size_t) cols);
     const int c = (int) (idx % (size_t) cols);
     dst[idx] = __half2float(*reinterpret_cast<const __half*>(&src[(size_t) r * (size_t) src_ld + (size_t) c]));
+}
+
+// Elementwise scaled int8 -> FP32 row pack for cuBLAS prefill LoRA path
+__global__ void i8_to_f32_rows_kernel(const int8_t* __restrict__ src, const float* __restrict__ scales, int src_ld,
+                                      float* __restrict__ dst, int cols, int rows) {
+    const size_t idx = (size_t) blockIdx.x * (size_t) blockDim.x + (size_t) threadIdx.x;
+    const size_t total = (size_t) rows * (size_t) cols;
+    if (idx >= total) return;
+    const int r = (int) (idx / (size_t) cols);
+    const int c = (int) (idx % (size_t) cols);
+    dst[idx] = (float) src[(size_t) r * (size_t) src_ld + (size_t) c] * scales[r];
+}
+
+// Elementwise FP32 delta add into BF16 rows for cuBLAS prefill LoRA path
+__global__ void add_f32_to_bf16_rows_kernel(const float* __restrict__ delta, uint16_t* __restrict__ dst, int dst_ld,
+                                            int cols, int rows) {
+    const size_t idx = (size_t) blockIdx.x * (size_t) blockDim.x + (size_t) threadIdx.x;
+    const size_t total = (size_t) rows * (size_t) cols;
+    if (idx >= total) return;
+    const int r = (int) (idx / (size_t) cols);
+    const int c = (int) (idx % (size_t) cols);
+    __nv_bfloat16* p = reinterpret_cast<__nv_bfloat16*>(&dst[(size_t) r * (size_t) dst_ld + (size_t) c]);
+    *p = __float2bfloat16(__bfloat162float(*p) + delta[idx]);
 }
 
 // WorkspaceEntry elementwise combine after cuBLAS computed delta [nt, hc_dim]
@@ -803,6 +870,7 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
     st.core_loras.resize((size_t) extra_p * (size_t) core_len * n_tgt);
     int total_hooks = 0;
     int max_in_dim = (int) cfg.n_embd;
+    int max_out_dim = (int) cfg.n_embd;
     for (int p = 1; p < num_passes; ++p) {
         const int p_idx = p - 1;
         const int rem_idx = num_passes - 1 - p;
@@ -819,6 +887,7 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
                 if (dst.valid()) {
                     ++total_hooks;
                     if (dst.in_dim > max_in_dim) max_in_dim = dst.in_dim;
+                    if (dst.out_dim > max_out_dim) max_out_dim = dst.out_dim;
                 }
             }
         }
@@ -840,19 +909,22 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
             if (dst.valid()) {
                 ++total_hooks;
                 if (dst.in_dim > max_in_dim) max_in_dim = dst.in_dim;
+                if (dst.out_dim > max_out_dim) max_out_dim = dst.out_dim;
             }
         }
     }
 
     // 5. Fixed scratch buffers + cuBLAS handle for fast batched prefill
     st.max_f16_in_dim = max_in_dim;
+    st.max_out_dim = max_out_dim;
     st.d_lora_tmp = static_cast<float*>(st.alloc_dev((size_t) kChunkTok * kMaxRank * sizeof(float), err));
     st.d_sh_lora_tmp = static_cast<float*>(st.alloc_dev((size_t) kChunkTok * kMaxRank * sizeof(float), err));
     st.d_f16_tmp = static_cast<float*>(st.alloc_dev((size_t) kChunkTok * (size_t) max_in_dim * sizeof(float), err));
+    st.d_out_tmp = static_cast<float*>(st.alloc_dev((size_t) kChunkTok * (size_t) max_out_dim * sizeof(float), err));
     st.d_ws_ns = static_cast<float*>(st.alloc_dev((size_t) kChunkTok * (size_t) cfg.hc_dim * sizeof(float), err));
     st.d_ws_na = static_cast<float*>(st.alloc_dev((size_t) kChunkTok * (size_t) cfg.hc_dim * sizeof(float), err));
     st.d_ws_rms = static_cast<float*>(st.alloc_dev((size_t) kChunkTok * (size_t) cfg.hc * sizeof(float), err));
-    if (!st.d_lora_tmp || !st.d_sh_lora_tmp || !st.d_f16_tmp || !st.d_ws_ns || !st.d_ws_na || !st.d_ws_rms) {
+    if (!st.d_lora_tmp || !st.d_sh_lora_tmp || !st.d_f16_tmp || !st.d_out_tmp || !st.d_ws_ns || !st.d_ws_na || !st.d_ws_rms) {
         st.reset();
         return false;
     }
@@ -1357,6 +1429,120 @@ void loop_lora_add_f16(const uint16_t* x_f16, int x_ld, float* y, int y_ld, int 
             lora_proj_a_f16_kernel<<<dim3((unsigned) lp->rank, (unsigned) nt), 256, 0, cs>>>(xp, x_ld, lp->a, tmp,
                                                                                              lp->in_dim, lp->rank);
             lora_proj_b_add_kernel<<<dim3((unsigned) ((lp->out_dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
+                tmp, lp->b_eff, yp, y_ld, lp->out_dim, lp->rank);
+        }
+    }
+}
+
+void loop_lora_add_bf16(const float* x, int x_ld, uint16_t* y_bf16, int y_ld, int pass, int64_t layer,
+                        LoopTarget target, int n_tok, void* stream) {
+    const LoopLoraPair* lp = g_pub.lora(pass, layer, target);
+    if (!lp || n_tok <= 0) return;
+    LoopAdapterStore& st = current_store();
+    cudaStream_t cs = static_cast<cudaStream_t>(stream);
+    const bool is_sh =
+        (target == LoopTarget::kShGate || target == LoopTarget::kShUp || target == LoopTarget::kShDown);
+    float* tmp = is_sh ? st.d_sh_lora_tmp : st.d_lora_tmp;
+    const bool use_blas = (n_tok >= kCublasMinTok && st.blas != nullptr && st.d_out_tmp != nullptr &&
+                           lp->out_dim <= st.max_out_dim);
+    const float one = 1.0f, zero = 0.0f;
+    if (use_blas) cublasSetStream(st.blas, cs);
+
+    for (int t0 = 0; t0 < n_tok; t0 += kChunkTok) {
+        const int nt = std::min(kChunkTok, n_tok - t0);
+        const float* xp = x + (size_t) t0 * (size_t) x_ld;
+        uint16_t* yp = y_bf16 + (size_t) t0 * (size_t) y_ld;
+        if (use_blas) {
+            cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, lp->rank, nt, lp->in_dim, &one, lp->a, lp->in_dim, xp, x_ld,
+                        &zero, tmp, lp->rank);
+            cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, lp->out_dim, nt, lp->rank, &one, lp->b_eff, lp->rank, tmp,
+                        lp->rank, &zero, st.d_out_tmp, lp->out_dim);
+            const size_t total = (size_t) nt * (size_t) lp->out_dim;
+            add_f32_to_bf16_rows_kernel<<<(unsigned) ((total + 255) / 256), 256, 0, cs>>>(
+                st.d_out_tmp, yp, y_ld, lp->out_dim, nt);
+        } else {
+            lora_proj_a_f32_kernel<<<dim3((unsigned) lp->rank, (unsigned) nt), 256, 0, cs>>>(xp, x_ld, lp->a, tmp,
+                                                                                             lp->in_dim, lp->rank);
+            lora_proj_b_add_bf16_kernel<<<dim3((unsigned) ((lp->out_dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
+                tmp, lp->b_eff, yp, y_ld, lp->out_dim, lp->rank);
+        }
+    }
+}
+
+void loop_lora_add_f16_to_bf16(const uint16_t* x_f16, int x_ld, uint16_t* y_bf16, int y_ld, int pass, int64_t layer,
+                               LoopTarget target, int n_tok, void* stream) {
+    const LoopLoraPair* lp = g_pub.lora(pass, layer, target);
+    if (!lp || n_tok <= 0) return;
+    LoopAdapterStore& st = current_store();
+    cudaStream_t cs = static_cast<cudaStream_t>(stream);
+    const bool is_sh =
+        (target == LoopTarget::kShGate || target == LoopTarget::kShUp || target == LoopTarget::kShDown);
+    float* tmp = is_sh ? st.d_sh_lora_tmp : st.d_lora_tmp;
+    const bool use_blas = (n_tok >= kCublasMinTok && st.blas != nullptr && st.d_f16_tmp != nullptr &&
+                           st.d_out_tmp != nullptr && lp->in_dim <= st.max_f16_in_dim &&
+                           lp->out_dim <= st.max_out_dim);
+    const float one = 1.0f, zero = 0.0f;
+    if (use_blas) cublasSetStream(st.blas, cs);
+
+    for (int t0 = 0; t0 < n_tok; t0 += kChunkTok) {
+        const int nt = std::min(kChunkTok, n_tok - t0);
+        const uint16_t* xp = x_f16 + (size_t) t0 * (size_t) x_ld;
+        uint16_t* yp = y_bf16 + (size_t) t0 * (size_t) y_ld;
+        if (use_blas) {
+            const size_t in_tot = (size_t) nt * (size_t) lp->in_dim;
+            f16_to_f32_rows_kernel<<<(unsigned) ((in_tot + 255) / 256), 256, 0, cs>>>(xp, x_ld, st.d_f16_tmp,
+                                                                                      lp->in_dim, nt);
+            cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, lp->rank, nt, lp->in_dim, &one, lp->a, lp->in_dim,
+                        st.d_f16_tmp, lp->in_dim, &zero, tmp, lp->rank);
+            cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, lp->out_dim, nt, lp->rank, &one, lp->b_eff, lp->rank, tmp,
+                        lp->rank, &zero, st.d_out_tmp, lp->out_dim);
+            const size_t out_tot = (size_t) nt * (size_t) lp->out_dim;
+            add_f32_to_bf16_rows_kernel<<<(unsigned) ((out_tot + 255) / 256), 256, 0, cs>>>(
+                st.d_out_tmp, yp, y_ld, lp->out_dim, nt);
+        } else {
+            lora_proj_a_f16_kernel<<<dim3((unsigned) lp->rank, (unsigned) nt), 256, 0, cs>>>(xp, x_ld, lp->a, tmp,
+                                                                                             lp->in_dim, lp->rank);
+            lora_proj_b_add_bf16_kernel<<<dim3((unsigned) ((lp->out_dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
+                tmp, lp->b_eff, yp, y_ld, lp->out_dim, lp->rank);
+        }
+    }
+}
+
+void loop_lora_add_i8_to_bf16(const int8_t* x_i8, const float* x_scales, int x_ld, uint16_t* y_bf16, int y_ld,
+                              int pass, int64_t layer, LoopTarget target, int n_tok, void* stream) {
+    const LoopLoraPair* lp = g_pub.lora(pass, layer, target);
+    if (!lp || n_tok <= 0) return;
+    LoopAdapterStore& st = current_store();
+    cudaStream_t cs = static_cast<cudaStream_t>(stream);
+    const bool is_sh =
+        (target == LoopTarget::kShGate || target == LoopTarget::kShUp || target == LoopTarget::kShDown);
+    float* tmp = is_sh ? st.d_sh_lora_tmp : st.d_lora_tmp;
+    const bool use_blas = (n_tok >= kCublasMinTok && st.blas != nullptr && st.d_f16_tmp != nullptr &&
+                           st.d_out_tmp != nullptr && lp->in_dim <= st.max_f16_in_dim &&
+                           lp->out_dim <= st.max_out_dim);
+    const float one = 1.0f, zero = 0.0f;
+    if (use_blas) cublasSetStream(st.blas, cs);
+
+    for (int t0 = 0; t0 < n_tok; t0 += kChunkTok) {
+        const int nt = std::min(kChunkTok, n_tok - t0);
+        const int8_t* xp = x_i8 + (size_t) t0 * (size_t) x_ld;
+        const float* sp = x_scales + (size_t) t0;
+        uint16_t* yp = y_bf16 + (size_t) t0 * (size_t) y_ld;
+        if (use_blas) {
+            const size_t in_tot = (size_t) nt * (size_t) lp->in_dim;
+            i8_to_f32_rows_kernel<<<(unsigned) ((in_tot + 255) / 256), 256, 0, cs>>>(xp, sp, x_ld, st.d_f16_tmp,
+                                                                                     lp->in_dim, nt);
+            cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, lp->rank, nt, lp->in_dim, &one, lp->a, lp->in_dim,
+                        st.d_f16_tmp, lp->in_dim, &zero, tmp, lp->rank);
+            cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, lp->out_dim, nt, lp->rank, &one, lp->b_eff, lp->rank, tmp,
+                        lp->rank, &zero, st.d_out_tmp, lp->out_dim);
+            const size_t out_tot = (size_t) nt * (size_t) lp->out_dim;
+            add_f32_to_bf16_rows_kernel<<<(unsigned) ((out_tot + 255) / 256), 256, 0, cs>>>(
+                st.d_out_tmp, yp, y_ld, lp->out_dim, nt);
+        } else {
+            lora_proj_a_i8_kernel<<<dim3((unsigned) lp->rank, (unsigned) nt), 256, 0, cs>>>(xp, sp, x_ld, lp->a, tmp,
+                                                                                            lp->in_dim, lp->rank);
+            lora_proj_b_add_bf16_kernel<<<dim3((unsigned) ((lp->out_dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
                 tmp, lp->b_eff, yp, y_ld, lp->out_dim, lp->rank);
         }
     }

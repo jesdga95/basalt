@@ -63,7 +63,15 @@ and prose least.
 
 ## Parallel slots
 
-`--parallel N` (1 to 8) serves N requests at once ([running](../running.md#concurrent-requests)).
+Slots come from the elastic KV: it serves several requests at once with no setting, up to its most slots, and `--max-running N` caps them
+([running](../running.md#concurrent-requests)). A start whose KV is not elastic (a layer split,
+`--kv-resident`, `--vram-elastic`, a context the elastic base covers) runs one slot, and `--max-running N` gives it N, each holding
+the whole context. Every `--kv` format serves its slots: `fp16` (resident) and `int8` run the slots' rows in shared windows, the rotated 4-bit
+formats (`q4_0`, `nvfp4`) and `k8v4`/`k8v5` have no shared-window attention kernel yet, so their slots take turns on the single-stream
+window (about a tenth below one stream's speed in total, not a gain from more streams). A slot backs the KV cells its conversation
+holds (its running state and as many cells again as it has, from the expert cache), an idle conversation's KV moves to RAM when
+a slot needs its room, and the slots share one set of single-stream window graphs. Rounds of
+several slots draft only where the rounds measured more tokens a second that way (continuous batching's `SpecPolicy`).
 
 ## Images and video
 
@@ -81,7 +89,8 @@ machine; frames decode on the GPU with NVDEC ([video](../running.md#video)).
   that reads or quotes call markup keeps its thinking.
 - **A marker inside a quote:** a turn that writes about the end-of-turn marker ("the parser extracts `<|im_end|>`") ends
   its answer on it. Where the answer stops just inside a quote the model opened, the marker stays text and the reply goes
-  on, so the answer is not cut in the middle of a sentence.
+  on, so the answer is not cut in the middle of a sentence. A quote that closes one, as at the end of an answer wrapped
+  in quotes, opens nothing, so the marker after it ends the turn.
 - **Replayed thinking:** an earlier turn's thinking goes back into the prompt with its tags as text, so a call written there is
   never a marker.
 

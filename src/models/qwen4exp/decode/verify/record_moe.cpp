@@ -16,6 +16,10 @@
 #include "basalt/models/qwen4exp/kernels/s2_expert_grouped.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
+#include "basalt/models/qwen4exp/kernels/shared_expert.hpp"
+#include "basalt/kernels/quantize_act.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/moe_ffn.hpp"
 #include <exception>
 #include <string>
 
@@ -27,7 +31,7 @@ bool Verifier::WindowRecorder::post(size_t sidx) {
     using namespace basalt::kernels;
     const LoopStep& stp = loop_plan[sidx];
     const int64_t l = stp.layer;
-    const int pass = stp.pass;
+    if (g.dense()) return layer_tail(sidx);   // the feed-forward ran in `pre`
     const int n = T;
     const uint32_t ring = (uint32_t) (sidx + 1);
     const int64_t cap = (int64_t) n * K, capx = (int64_t) v_.max_t_ * K;
@@ -139,7 +143,20 @@ bool Verifier::WindowRecorder::post(size_t sidx) {
         stamp(l, 22);
     } else if (v_.ar_on()) {
         stamp(l, 19);
-        grouped(p_ptr, p_start, p_counts, 0, parts_out);
+        if (v_.tile_layer(l)) {   // every entry's bits are its own at any window size (expert_tile.cuh)
+            const auto& f = lay.fmt[(size_t) l];
+            basalt::kernels::moe::Experts ex;
+            ex.n_expert = (int) g.n_expert;
+            ex.hidden = (int) f.n_embd;
+            ex.ff = (int) f.n_ff;
+            const basalt::kernels::moe::TilePlan tp{p_ptr, p_start, p_counts, p_dst, p_tok, n * (int) K};
+            uint16_t* h16 = static_cast<uint16_t*>(v_.hit_scratch_);
+            PdlScope ps(pdl);   // after the plan's kernel; gate/up and down wait for their inputs (moe_tile.cu)
+            basalt::kernels::moe::gate_up_tile(ex, tp, v_.mixed_, n, v_.xh16_, h16, cs);
+            basalt::kernels::moe::down_tile(ex, tp, h16, parts_out, cs);
+        } else {
+            grouped(p_ptr, p_start, p_counts, 0, parts_out);
+        }
         stamp(l, 20);
     } else {
         if (v_.device_plan_) {   // skipped when the device planned this group (all its experts resident)
@@ -154,16 +171,19 @@ bool Verifier::WindowRecorder::post(size_t sidx) {
         stamp(l, 20);
         if (v_.device_plan_) wait_flag_ge_or(v_.m_flagB_, ring, v_.skip_, cs);
         else wait_flag_ge(v_.m_flagB_, ring, cs);                 // the PCIe groups are planned
-        {   // stage them with a copy kernel, then point at staging
+        {   // stage them with a copy kernel, then point at staging (timed in a batch window: the rate the copies reach beside the pool)
             const int64_t per = kStagingBlobs;
             uint8_t* stage = v_.staging_;
+            const bool timed = v_.batch_rec_ && v_.link_st_ != nullptr && !v_.prof_on_;
+            if (timed) gpu_stamp(v_.link_st_ + 2 * (l - v_.lb_), 0, cs);
             fetch_blobs(p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), (int) per, cs);
             rebase_ptrs((unsigned long long*) p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), cs);
+            if (timed) gpu_stamp(v_.link_st_ + 2 * (l - v_.lb_), 1, cs);
         }
         stamp(l, 21);
         // the PCIe share is pcie_frac of the misses: a few groups when the cache is cold, usually none (none when the
         // share is 0), so its launch is kPcieGroupRows block rows striding over the groups, not cap of them
-        grouped(p_ptr2, p_start2, p_counts + 2, kPcieGroupRows, hit_out);
+        grouped(p_ptr2, p_start2, p_counts + 2, kPcieGroupRowsHost, hit_out);
         stamp(l, 22);
         if (v_.device_plan_) {   // no CPU share when the device planned the group: its rows are zeros
             wait_flag_ge_or(v_.m_flag_, ring, v_.skip_, cs);
@@ -198,6 +218,10 @@ bool Verifier::WindowRecorder::post(size_t sidx) {
                             ring, cs, !v_.dm_->tags, tag_done, v_.dm_->tags ? v_.m_flag_ : nullptr, v_.dm_->cseen,
                             sh_read ? v_.sh_g_ : nullptr);
         } catch (const std::exception& e) { err = "verify combine: " + std::string(e.what()); return false; }
+    } else if (n == 1 && l + 1 < v_.le_ && !cvec().covers(l) && dec_hc && K <= 16) {
+        // a one-token step: the next layer's first read forms it (flush_comb when that read does not apply it); a
+        // wide window keeps the kernel, whose work the read would repeat per token
+        comb_def = true;
     } else if (n > 1) {   // one launch for the window's rows
         try {
             native_moe_combine_multi(v_.parts_, v_.w_, v_.shared_, v_.bo_, N, K, n, cs);
@@ -209,6 +233,21 @@ bool Verifier::WindowRecorder::post(size_t sidx) {
         if (!moe_combine_parts(g, l, K, mb, v_.parts_ + (size_t) t * K * N, v_.bo_ + t * N, cs, err)) return false;
     }
     stamp(l, 24);
+    return layer_tail(sidx);
+}
+
+void Verifier::WindowRecorder::flush_comb() {
+    comb_def = false;
+    basalt::kernels::native_moe_combine_multi(v_.parts_, v_.w_, v_.shared_, v_.bo_, g.n_embd, K, T, cs);
+}
+
+// the step's output is written (the last step's, when the head does not fuse it, or when loop materializes R) and a control vector applied
+bool Verifier::WindowRecorder::layer_tail(size_t sidx) {
+    using namespace basalt::kernels;
+    const LoopStep& stp = loop_plan[sidx];
+    const int64_t l = stp.layer;
+    const int pass = stp.pass;
+    const int n = T;
     const bool last_step = (sidx + 1 == loop_plan.size()) && (l == g.n_layers - 1) && (pass == 0);
     const bool cd_here = loop_on && stp.save_mprev_after && pass == loop_adapter().num_passes - 1 &&
                          loop_adapter().cd_omega != 0.0f;
@@ -233,6 +272,33 @@ bool Verifier::WindowRecorder::post(size_t sidx) {
     } else if (cvec().covers(l)) {
         cvec_apply(Rt(0), l, n, HC * N, v_.bo_, N, v_.inj2_, HC, true, cs);
     }
+    return true;
+}
+
+// a dense model's feed-forward: gate and up on the ffn read's rows, silu(gate) * up, down, into the layer's output
+bool Verifier::WindowRecorder::dense_ffn(int64_t l, const LayerView& v) {
+    using namespace basalt::kernels;
+    const int n = T;
+    const WeightRef *wg = need(v, "ffn_gate.weight", err), *wu = need(v, "ffn_up.weight", err),
+                    *wd = need(v, "ffn_down.weight", err);
+    if (!wg || !wu || !wd) return false;
+    if (!native_of(wg, v.name("ffn_gate.weight"), err) || !native_of(wu, v.name("ffn_up.weight"), err) ||
+        !native_of(wd, v.name("ffn_down.weight"), err))
+        return false;
+    NativeSharedWeights nsw;
+    nsw.gate_type = wg->native_type; nsw.gate_data = wg->native_data;
+    nsw.up_type = wu->native_type; nsw.up_data = wu->native_data;
+    nsw.down_type = wd->native_type; nsw.down_data = wd->native_data;
+    nsw.q8_1 = v_.xq_;
+    try {
+        PdlScope psh(false);
+        native_quantize_q8_1(v_.mixed_, v_.xq_, (int) N, n, cs);
+        shared_expert_multi_rows(n, nsw, v_.sh_gate_, v_.sh_up_, v_.bo_, N, g.n_ff, cs);
+    } catch (const std::exception& e) {
+        err = std::string("verify dense feed-forward: ") + e.what();
+        return false;
+    }
+    stamp(l, 18);
     return true;
 }
 

@@ -406,11 +406,13 @@ def e2m1_round(x: np.ndarray) -> np.ndarray:
 FP4Q_STEPS = range(-8, 17)    # UE4M3 codes tried around amax / 6 per group: half to four times that scale
 
 
-def fp4q_rows(x: np.ndarray, gs: np.float32):
+def fp4q_rows(x: np.ndarray, gs: np.float32, col_weight: np.ndarray | None = None):
     """Rows [rows, K] (float32) -> (E2M1 codes [rows, K / 2], UE4M3 scales [rows, K / 16]): each 16-value group takes the
-    scale of least squared error among the UE4M3 codes near amax / (6 gs) (the first such when tied, amax / 6 first)."""
+    scale of least squared error among the UE4M3 codes near amax / (6 gs) (the first such when tied, amax / 6 first).
+    `col_weight` [K] (float32), when given, weighs each column's squared error (the mean square of its input)."""
     rows, K = x.shape
     g = x.reshape(rows, K // 16, 16)
+    cw = None if col_weight is None else np.asarray(col_weight, np.float32).reshape(1, K // 16, 16)
     c0 = ue4m3_round(np.abs(g).max(-1) / (np.float32(6) * gs)).astype(np.int32)
     best_err = best_code = None
     for d in sorted(FP4Q_STEPS, key=abs):
@@ -418,7 +420,8 @@ def fp4q_rows(x: np.ndarray, gs: np.float32):
         sd = UE4M3[c] * gs
         inv = np.where(sd > 0, np.float32(1) / np.where(sd > 0, sd, 1), 0).astype(np.float32)
         q = e2m1_round(g * inv[..., None])
-        err = ((E2M1[q].astype(np.float32) * sd[..., None] - g) ** 2).sum(-1)
+        e2 = (E2M1[q].astype(np.float32) * sd[..., None] - g) ** 2
+        err = (e2 if cw is None else e2 * cw).sum(-1)
         if best_err is None:
             best_err, best_code = err, c
         else:
@@ -428,6 +431,39 @@ def fp4q_rows(x: np.ndarray, gs: np.float32):
     inv = np.where(sd > 0, np.float32(1) / np.where(sd > 0, sd, 1), 0).astype(np.float32)
     q = e2m1_round(g * inv[..., None]).reshape(rows, K)
     return (q[:, 0::2] | (q[:, 1::2] << 4)).astype(np.uint8), best_code.astype(np.uint8)
+
+
+def fp4q_gptq(x: np.ndarray, gs: np.float32, hessian: np.ndarray, damp: float = 0.01, block: int = 128):
+    """fp4q_rows with error feedback (GPTQ): columns are rounded in order and each one's error, through the inverse
+    Cholesky factor of `hessian` [K, K] (the second moment of the inputs, damped by `damp` x its mean diagonal), moves
+    the columns not yet rounded. A 16-value group's scale is fp4q_rows' (its error weighed by the diagonal) on the
+    group's values as they stand when the group is reached."""
+    rows, K = x.shape
+    w = np.array(x, np.float32)
+    h = np.array(hessian, np.float64)
+    dead = np.diag(h) <= 0
+    h[dead, dead] = 1
+    h += damp * np.mean(np.diag(h)) * np.eye(K)
+    hinv = np.linalg.cholesky(np.linalg.inv(h)).T.astype(np.float32)        # upper triangular
+    dg = np.diag(h).astype(np.float32)
+    codes, scales = np.empty((rows, K), np.uint8), np.empty((rows, K // 16), np.uint8)
+    for i1 in range(0, K, block):
+        i2 = min(i1 + block, K)
+        w1, e1, hi = w[:, i1:i2].copy(), np.zeros((rows, i2 - i1), np.float32), hinv[i1:i2, i1:i2]
+        for i in range(i2 - i1):
+            c = i1 + i
+            if c % 16 == 0:
+                sc = fp4q_rows(w1[:, i:i + 16], gs, dg[c:c + 16])[1][:, 0]
+                scales[:, c // 16] = sc
+                sd = UE4M3[sc] * gs
+                inv = np.where(sd > 0, np.float32(1) / np.where(sd > 0, sd, 1), 0).astype(np.float32)
+            q = e2m1_round(w1[:, i] * inv)
+            codes[:, c] = q
+            err = (w1[:, i] - E2M1[q].astype(np.float32) * sd) / hi[i, i]
+            w1[:, i:] -= np.outer(err, hi[i, i:])
+            e1[:, i] = err
+        w[:, i2:] -= e1 @ hinv[i1:i2, i2:]
+    return (codes[:, 0::2] | (codes[:, 1::2] << 4)).astype(np.uint8), scales
 
 
 def _job(args):
@@ -580,10 +616,16 @@ VISION_GLOBAL = {
 }
 
 
+# the vision configs whose tower is the Qwen3-VL ViT without deepstack layers (Qwen3.5's, and Qwen4's, which llama.cpp converts
+# with its Qwen3-VL vision model unchanged)
+VISION_TYPES = ("qwen3_5_vision", "qwen3_5_moe_vision", "qwen3_5_moe", "qwen3_5", "qwen4_vision", "qwen4_moe_vision",
+                "qwen4_exp_vision")
+
+
 def mmproj(ck: C.Checkpoint, out: pathlib.Path, name: str) -> None:
     """The vision tower as the clip GGUF the engine's encoder reads (llama.cpp's qwen3vl_merger layout)."""
     vc = ck.config["vision_config"]
-    if vc.get("model_type") not in ("qwen3_5_vision", "qwen3_5_moe", "qwen3_5") or vc.get("deepstack_visual_indexes"):
+    if vc.get("model_type") not in VISION_TYPES or vc.get("deepstack_visual_indexes"):
         raise S.ConvertError("config.json: the vision tower is not the Qwen3-VL one without deepstack layers")
     pp = json.loads((ck.dir / "preprocessor_config.json").read_text(encoding="utf-8"))
     w = GGUFWriter()
@@ -672,15 +714,27 @@ class Drafter:
     def __init__(self, d, ck: C.Checkpoint):
         self.dir = pathlib.Path(d)
         self.config = json.loads((self.dir / "config.json").read_text(encoding="utf-8"))
-        if self.config.get("architectures") != ["DFlash2DraftModel"]:
-            raise S.ConvertError(f"{self.dir}: not a DFlash2DraftModel")
+        self.ubtree = self.config.get("architectures") == ["Qwen3UBTreeModel"]
+        self.generated = {}
+        if not self.ubtree and self.config.get("architectures") != ["DFlash2DraftModel"]:
+            raise S.ConvertError(f"{self.dir}: not a DFlash2DraftModel or Qwen3UBTreeModel")
         dc = self.config["dflash_config"]
+        if self.ubtree:
+            uc = self.config["ubtree_config"]
+            if (uc.get("token_factorizer") != "target_embedding_mlp" or uc.get("hidden_projection_type") != "shared"
+                    or uc.get("architecture", "cp") != "cp" or not uc.get("adds_unary_logits", True)):
+                raise S.ConvertError(f"{self.dir}: unsupported UBTree selector")
+            dc.update(conv_kernel_size=0, conv_group_size=0, selector_rank=int(uc["rank"]), selector_top_k=int(uc["candidate_k"]))
+            if not 1 <= dc["selector_top_k"] <= 64 or not 0 < dc["selector_rank"] <= 1024 or dc["selector_rank"] % 32:
+                raise S.ConvertError(f"{self.dir}: unsupported UBTree candidate count or rank")
         if int(self.config["hidden_size"]) != int(ck.text["hidden_size"]) or int(self.config["vocab_size"]) != int(ck.text["vocab_size"]):
             raise S.ConvertError(f"{self.dir}: the drafter's width or vocabulary differs from the model's")
-        if any(t >= int(ck.text["num_hidden_layers"]) for t in dc["target_layer_ids"]):
+        if any(t < 0 or t >= int(ck.text["num_hidden_layers"]) for t in dc["target_layer_ids"]):
             raise S.ConvertError(f"{self.dir}: a target layer past the model's layers")
-        if self.config.get("is_causal") is not False or set(self.config.get("layer_types", [])) != {"sliding_attention"}:
+        if not self.ubtree and (self.config.get("is_causal") is not False or set(self.config.get("layer_types", [])) != {"sliding_attention"}):
             raise S.ConvertError(f"{self.dir}: only the non-causal sliding-window drafter is converted")
+        if self.ubtree and set(self.config.get("layer_types", [])) != {"full_attention"}:
+            raise S.ConvertError(f"{self.dir}: UBTree requires full-attention draft layers")
         self.files, self.t = sorted(self.dir.glob("*.safetensors")), {}
         for f in self.files:
             head, base = S.read_safetensors_header(f)
@@ -689,7 +743,12 @@ class Drafter:
                 self.t[k] = (f, base + a_, v["dtype"], list(v["shape"]), b_ - a_)
         self.tensors, self.slices = {}, {}
         H = int(self.config["hidden_size"])
+        if self.ubtree:
+            self._ubtree_factors(ck)
         for k, (f, off, dt, shape, n) in self.t.items():
+            if self.ubtree and (re.fullmatch(r"ubtree_selector\.tied_token_factorizer\.(predecessor|successor)_mlp\.(input|output)_projection\.weight", k)
+                                or re.fullmatch(r"ubtree_selector\.depth_conditioner\.(unary|correction)_log_scale", k)):
+                continue
             if k == "fc.weight":   # one [H][H] block per target layer, so the features project as each layer ends
                 if shape != [H, H * len(dc["target_layer_ids"])]:
                     raise S.ConvertError(f"{self.dir}: fc.weight is {shape}")
@@ -700,12 +759,52 @@ class Drafter:
                 continue
             m = re.fullmatch(r"layers\.(\d+)\.(.+)", k)
             rule = DRAFTER_LAYER.get(m.group(2)) if m else DRAFTER_GLOBAL.get(k)
+            if self.ubtree and k == "ubtree_selector.hidden_projection.weight":
+                rule = ("selector.hidden.weight", "BF16")
             if rule is None:
                 raise S.ConvertError(f"{self.dir}: drafter tensor {k} has no counterpart")
             if dt != "BF16":
                 raise S.ConvertError(f"{k} is {dt}, expected BF16")
             name = "dflash." + (f"blk.{m.group(1)}.{rule[0]}" if m else rule[0])
             self.tensors[name] = Tensor(name, rule[1], k, "id", list(reversed(shape)))
+        for name, (kind, dims, _) in self.generated.items():
+            self.tensors[name] = Tensor(name, kind, name, "id", dims)
+
+    def _ubtree_factors(self, ck):
+        """Materialize the trained token MLPs against the target's BF16 embedding, in bounded row chunks."""
+        def read(name):
+            if name not in self.t:
+                raise S.ConvertError(f"{self.dir}: missing UBTree tensor {name}")
+            f, off, dt, shape, n = self.t[name]
+            if dt != "BF16":
+                raise S.ConvertError(f"{name} is {dt}, expected BF16")
+            return S._bf16_to_f32(np.fromfile(f, dtype="<u2", count=n // 2, offset=off)).reshape(shape)
+
+        dc = self.config["dflash_config"]
+        H, V, R = int(self.config["hidden_size"]), int(self.config["vocab_size"]), int(dc["selector_rank"])
+        if read("ubtree_selector.hidden_projection.weight").shape != (R, H):
+            raise S.ConvertError(f"{self.dir}: invalid UBTree hidden projection shape")
+        emb = "model.language_model.embed_tokens.weight"
+        ck.need(emb, "BF16", [V, H])
+        path, offset, _, _, _ = ck.t[emb]
+        source = np.memmap(path, dtype="<u2", mode="r", offset=offset, shape=(V, H))
+        for role, short in (("predecessor", "pred"), ("successor", "succ")):
+            prefix = f"ubtree_selector.tied_token_factorizer.{role}_mlp."
+            wi, wo = read(prefix + "input_projection.weight"), read(prefix + "output_projection.weight")
+            if wi.ndim != 2 or wi.shape[1] != H or wo.shape != (R, wi.shape[0]):
+                raise S.ConvertError(f"{self.dir}: invalid UBTree {role} factorizer shape")
+            factors = np.empty((V, R), dtype="<u2")
+            for start in range(0, V, 1024):
+                x = S._bf16_to_f32(np.asarray(source[start:start + 1024]))
+                h = S._bf16_to_f32(bf16_round(x @ wi.T))
+                h = S._bf16_to_f32(bf16_round(h / (1 + np.exp(-h))))
+                factors[start:start + len(x)] = bf16_round(h @ wo.T)
+            self.generated[f"dflash.selector.{short}"] = ("BF16", [R, V], factors.tobytes())
+        for src, dst in (("unary", "unary"), ("correction", "corr")):
+            x = read(f"ubtree_selector.depth_conditioner.{src}_log_scale")
+            if x.shape != (int(dc["block_size"]) - 1,):
+                raise S.ConvertError(f"{self.dir}: invalid UBTree depth scale shape")
+            self.generated[f"dflash.selector.{dst}_scale"] = ("F32", [len(x)], np.exp(x).astype("<f4").tobytes())
 
     def kv(self) -> dict:
         c, dc = self.config, self.config["dflash_config"]
@@ -714,7 +813,7 @@ class Drafter:
                 A + "mask_token_id": int(dc["mask_token_id"]), A + "target_layers": [int(x) for x in dc["target_layer_ids"]],
                 A + "conv_kernel": int(dc["conv_kernel_size"]), A + "conv_group": int(dc["conv_group_size"]),
                 A + "selector_rank": int(dc["selector_rank"]), A + "selector_top_k": int(dc["selector_top_k"]),
-                A + "sliding_window": int(c["sliding_window"]), A + "attention.head_count": int(c["num_attention_heads"]),
+                A + "sliding_window": int(c["max_position_embeddings"] if self.ubtree else c["sliding_window"]), A + "attention.head_count": int(c["num_attention_heads"]),
                 A + "attention.head_count_kv": int(c["num_key_value_heads"]), A + "attention.key_length": int(c["head_dim"]),
                 A + "feed_forward_length": int(c["intermediate_size"]),
                 A + "rope.freq_base": C.f32(c["rope_parameters"]["rope_theta"]), A + "attention.layer_norm_rms_epsilon": C.f32(c["rms_norm_eps"])}
@@ -725,6 +824,8 @@ class Drafter:
         return S._bf16_to_f32(u).reshape(shape)
 
     def float_bytes(self, name) -> bytes:
+        if name in self.generated:
+            return self.generated[name][2]
         t = self.tensors[name]
         x = self.values(name)
         if t.type_name == "F32":
@@ -741,7 +842,8 @@ class Drafter:
             c0, width = self.slices[name]
             jobs = (("slice", str(f), off, width, c0, ne0, r, min(step, ne1 - r)) for r in range(0, ne1, step))
         else:
-            jobs = (("q8", str(f), off, "BF16", None, ne0, ne1, r, min(step, ne1 - r), None, 0) for r in range(0, ne1, step))
+            jobs = (("q8", str(f), off, "BF16", None, ne0, ne1, r, min(step, ne1 - r), None, 0, S.GDN_V_HEADS)
+                    for r in range(0, ne1, step))
         for b in S.bounded_imap(pool, _job, jobs, depth):
             if isinstance(b, str):
                 raise S.ConvertError(f"{name}: {b}")

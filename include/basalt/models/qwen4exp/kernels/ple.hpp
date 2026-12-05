@@ -102,7 +102,7 @@ void ple_key_rows(const float* emb, int T, const PleWeights& w, float* key, void
 
 /// Advance the row-fastest normalized history by one token: hist[r,c] = old_hist[r+1,c], then append
 /// normalized[c] at row NG_HIST-1. One thread owns each channel, making the in-place shift well-defined.
-/// hist and normalized must be nonnull, disjoint device regions of NG_HIST*NG_HC_DIM and NG_HC_DIM floats.
+/// hist and normalized must be nonnull, disjoint device regions of NG_HIST*ple_hc_dim() and ple_hc_dim() floats (the active shape's 4 * n_embd).
 /// Async on stream, allocation-free and capture-safe. Throws on null or overlapping regions.
 void ple_history_advance(float* hist, const float* normalized, void* stream);
 

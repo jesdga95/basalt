@@ -18,7 +18,7 @@ one. It builds on [batched decoding](batching.md): the rounds, the driver and th
   one allocation granule for every granule's worth of positions, not one granule of every cache. A running slot costs its
   region and one granule.
 - **No slot count.** A model whose slots come from its pool returns its most slots from `ModelAdapter::pool_slots` and takes
-  no slot count (it refuses `--batch`, the server's `parallel`). The engine makes up to that many slots, `--max-running` capping
+  no slot count. The engine makes up to that many slots, `--max-running` capping
   them (vLLM's `max_num_seqs`), on one card or several alike, while the pool still holds one conversation of the whole context:
   single-stream context never shrinks for slots. Requests past the slots, or past the pool, queue. A slot's own memory comes
   from the pool when it first holds a position, never at start, so a start's placement (the expert tiers, the RAM floor) is the
@@ -26,7 +26,8 @@ one. It builds on [batched decoding](batching.md): the rounds, the driver and th
   read's thread can wait on a window kernel); a model that reads between windows or alone says so (`ModelAdapter::reads_beside`)
   and keeps lazy loading.
 - **Admission by pages.** A request is admitted when the pool backs its whole prompt and first window (`admit_room`, vLLM's
-  full-prompt check); otherwise it waits (`BWAIT`). The server's lines are first come, first served (vLLM's FCFS): once a
+  full-prompt check); otherwise it waits (`BWAIT`), as does one whose prompt read finds no room beside the running slots (a
+  refused chunk: its prompt workspaces). The server's lines are first come, first served (vLLM's FCFS): once a
   request waits for room only the oldest asks again, and no request passes an older one for a slot. Idle conversations
   leave VRAM for it first, to RAM or disk.
 - **Swap preemption.** When the pool cannot back a running slot's next window, the newest running slot is preempted: its
@@ -76,11 +77,21 @@ a kernel by the window's rows and a batch's rows reach other experts than one sl
 and batched, before this scheduler as after it (with `--diag-tier-frozen` too). It keeps that behavior: its compressed caches
 come from a per-card `core::SharedKvPool` (a layer's `core::PooledKv` counts rows), sized from what the weights and the
 first session leave; the tier keeps room for one conversation's caches and gives its copies way to the caches as they grow.
-The slots beside the first are made once the tier is placed, their buffers out of the pool's budget (one decode indexer
-workspace a card serves them all), so the start's placement is the one-slot placement. Its prompt path shares the tier, the CPU
+What a window uses lives once a card (the windows run one at a time); a slot keeps only its conversation's rings, compressor
+state, logits and drafter rows, one fixed region of its card's pool mapped with its first position, so an idle slot costs nothing
+and the start's placement is the one-slot placement. One session at a time keeps a short read's prompt workspaces, the set the
+tier plans room for. Its prompt path shares the tier, the CPU
 pool and the second cards' shares with the windows, so a slot's read takes the canonical grid on the serving thread and the
 windows run between its chunks (`PrefillRequest::between`): such a chunk gives the tier back at its end, so the windows run on
 the whole tier, and the next chunk opens the prompt path as the read planned it.
+
+Qwen3.8-Flash-Next keeps its experts in the card's tier and in RAM, and a window's missed experts go to the CPU or, as a
+copy over the bus, to the card. A window of up to 12 rows plans them on the device (the device tail), and a wider one on the
+host, where the missed experts carrying the most rows go over the bus (their weights once, computed on the card for all their
+rows) until the bus's time would pass the CPU's for the rest. So a request's tokens are the same alone and batched while every
+routed expert is on the card, and for windows up to the device tail; once experts spill, a row's expert can run on the card in
+a wide window and on the CPU alone, and the outputs can differ, as for DeepSeek. `--diag-batch-check` is the bitwise gate for
+a fully resident setup or with `--diag-fixed-experts` (a placement that does not depend on the window), not for a spilled configuration.
 
 ## What a model keeps behind the hooks
 
@@ -90,11 +101,18 @@ These are the limits a model states today, and why:
 | Model | What it states | Why |
 | --- | --- | --- |
 | DeepSeek-V4.1-Flash | prompt chunks between windows (`prefill_beside_rows` past its grid) | the prompt path takes the expert tier's copies, the CPU pool and the second cards' shares that the windows use; a chunk gives them back at its end |
-| DeepSeek-V4.1-Flash | windows of 8 rows, 8 slots (`batch_rows`, `max_slots`) | a decode window's attention, compressor and expert lookups are sized for 8 rows (`kMaxT`, `kLookupK`) |
+| DeepSeek-V4.1-Flash | windows of 64 rows, a slot's at most 8 (`batch_rows`); rounds shaped by measurement (`measured_rounds`) | the projections run over every row and each slot's ring, compressor, indexer and sparse attention over its own rows (`kMaxT`); a wide window's cost is its missed experts' bytes, so groups and drafts follow what they measured |
 | Gemma 4 26B A4B, experts off the card | windows of 16 rows, prompt chunks between windows | the host hand-off of a window's expert pairs holds 16 rows (`kMoePairs`); a chunk's staging shrinks the tier (`PromptPath::begin`) |
 | Qwen3.8-27B with a peer | reads alone (`prefill_window_rows` 0) | the prompt split reads a whole prompt as a pipeline over both cards (two chunks in flight); a grid chunk a call leaves the second card idle |
 | Qwen3.8-27B layer split | no pool: `--max-running N` slots, each with the whole context | each card's sessions hold their own layers' cells; the pool is one card's |
 | Inkling 2 Mini on two cards | reads alone | under a peer a chunk's rows cross to the second card beside the windows' own; the split reads its chunks as a pipeline |
+| Hy4-flash | windows of 64 rows (`batch_rows`); reads alone (`reads_beside` false, `prefill_window_rows` 0) | a window of more rows than a session's own (8) runs on the card's wide buffers, its products in tiles of 8 columns (each row bitwise what it is alone) and its experts asked of the tier once for all its rows (`start_cpu_rows`, `fetch_rows`); the prompt path lends the expert tier and the CPU pool that the windows use |
+| Hy4-flash | a batch window's graphs keyed by a row bucket (multiples of 8) | its layers' graphs are the card's, shared by every slot; the rows past a window's own run the graphs' row-wise kernels and are never read |
+| Qwen3.8-Flash-Next | windows of 64 rows (`batch_rows`); a window of more than 12 rows plans its experts on the host | the device-planned MoE tail (`dec_moe`) holds 12 rows (`kDmCap` entries, one thread an entry); the kernels of 8 columns (`hc_fused`, `dense_tc`, the heads) run a wider window in tiles of 8, each row bitwise what it is alone |
+| Qwen3.8-Flash-Next | reads alone (`reads_beside` false) | the prompt path lends the expert cache's tail and the CPU pool, which the windows use; a peer's prompt split reads a whole part as a pipeline over both cards, which a grid cut for windows between its chunks would restart a chunk at a time (not tried: a decoder waits for a long read) |
+| Qwen4-35B-A3B | windows of 64 rows, as Flash-Next | its hyper-connection reads (`hc8`, at the 2048 widths) run a wider window in tiles of 8 rows, each row bitwise what it is alone |
+| Qwen3.8-Flash-Next, `--kv` q4_0, nvfp4, k8v4 or k8v5 | every slot runs the verifier's solo windows, the slots taking turns (`batch_rows` 0, no `init_slots`) | the segment attention of batch windows reads unrotated INT8 or resident FP16 K/V; the rotated 4-bit and K8Vx formats have no such kernel yet, so their rounds are one window a slot, not one window for the round |
+| Qwen3.8-Flash-Next, `--kv-resident`, `--vram-elastic`, `--gpu-mode split` or a context the elastic base covers | no pool: one slot, `--max-running N` gives N, each holding its whole context (or its resident K/V budget) | the elastic KV maps cells from a shared pool; a resident budget is a fixed per-slot K/V window, and a layer split carves each card's sessions whole |
 
 `--diag-batch-check`'s mixed-step check (a read beside a round) runs only for a model that reads beside windows. A lone slot
 takes the solo loop's lookup rules (a long match taking the window, no drafter pass behind a reliable match) for every model:
@@ -132,6 +150,28 @@ beside windows returns 0 from `prefill_window_rows`, and its reads stay exclusiv
 rounds, as is every chunk of a model that returns more rows than its grid (`PrefillRequest::between` says the windows run
 between its chunks).
 
+A model whose cost a row is not smooth in a window's rows has its rounds shaped by what they measured (`measured_rounds`,
+`batch_plan.hpp`); every other model keeps one group up to its row limit and drafts every round. Such a round's windows are cut
+into groups (`GroupPolicy`): for each row-count class
+(4, 8, 12, 16, 24, 32, 48 and more rows) a running mean of the rows a millisecond of one to four near-equal groups; a round takes
+the number that ran fastest, a number not measured yet is tried every 8th round and every 24th round tries the next one, so the
+means follow the state; a retry that leaves its number clearly behind doubles the wait before the next (up to 16 times). Flash-Next, whose device-planned tail holds 12 rows and is cheaper a row than its host-planned wide
+window, splits its mid-size rounds; a dense or resident model loses to the probing alone (Qwen3.6 at 8 streams), so it keeps
+the default. The model states only its row limit
+(`batch_rows`). A pool admits a slot only with the VRAM for its state above the reserve and a few window graphs' room, so the
+requests past what memory admits wait (BWAIT) instead of failing.
+
+Whether such a round's slots draft is measured the same way (`SpecPolicy`): for each
+class of running slots the tokens a millisecond of the whole round (windows, commits and drafts) with drafts and with one row a
+slot, each arm held for a run of four rounds whose first is not counted, the other arm retried every 32nd run (backing off the
+same way, up to 8 times). A draft row is
+worth its cost only where a window's row is cheap next to the drafter's pass; on Flash-Next, whose window cost is its missed
+experts' bytes a row and whose drafter runs one slot at a time, mid-size rounds run without drafts. A model whose windows' bits
+depend on its drafter having seen every window keeps the default.
+
+Every round runs every ready slot (vLLM's scheduler): each live slot gets a row before any slot gets draft rows, and no
+slot waits for another's turn.
+
 ## The hooks a model provides
 
 | Hook | What it does |
@@ -141,7 +181,10 @@ between its chunks).
 | `running_state(pos, save, rs)`, `running_restored(pos, head)` | the recurrent state's checkpoints |
 | `prefill_window_rows()`, `prefill_beside_rows()`, `prefill_chunk(r)` with `r.beside` | the canonical grid, the shortest chunk read beside windows, and reads beside windows |
 | `batch_rows()`, `round_rows(slots)`, `ModelAdapter::max_slots()` | the rows a batch window holds, the draft rows a round of that many slots fills, the most slots |
+| `measured_rounds()` | true when the engine cuts a round into groups by measured cost (`GroupPolicy`) and lets it run one row a slot (`SpecPolicy`) where that measured more tokens a ms |
 | `BatchSession` hooks (`batch_stage`, `batch_forward`, ...) | the decode rows, as in [batched decoding](batching.md) |
+| `round_begin(slots)` | the model's work before a round's windows (an adaptive tier follows what the slots route); runs also when a model's rounds are sequential windows (`batch_rows` 0) |
+| `slot_logit_bias()` | true when each slot's own `logit_bias` applies to its windows (Flash-Next with slots that take turns) |
 | `draft_batch(peers, anchors, pos, n, count)` | every slot's drafts in one pass where the drafter can |
 
 ## Porting a model

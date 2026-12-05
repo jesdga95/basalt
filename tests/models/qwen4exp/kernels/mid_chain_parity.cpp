@@ -2,12 +2,15 @@
 // for bit on every output, between the first hc read and the second one with the router (so the whole chain, under
 // programmatic dependent launch, is compared), with real geometry, random inputs and every projection-type triple of the
 // packs, the recurrence's q8_1 output aliasing the read's rows as the engine has it and apart; a token's outputs must not
-// depend on the window width (a T-row launch against its T'-row prefix); the projections against a double-precision CPU
+// depend on the window width (a T-row launch against its T'-row prefix); a one-row launch in place leaves the state and
+// conv history the commit of its row would (gdn_commit_layers); the projections against a double-precision CPU
 // reference (Q6_K and Q8_0); then the time per layer with the weights hot in L2 and cold (distinct weights over more layers than
 // L2 holds), next to the three kernels, in a graph with PDL.  The replaced kernels are checked against CPU references by
 // dense_tc_parity and dec_gdn_parity.
 //
 //     build/mid_chain_parity [iters] [--hold <ms>]
+//     build/mid_chain_parity --a3b-bench   (timing only, Qwen4-35B-A3B's widths: see a3b_bench)
+//     build/mid_chain_parity --a3b-parity  (bitwise against the replaced kernels at Qwen4-35B-A3B's widths: see a3b_parity)
 //
 // --hold: one launch with one SM held by another stream's kernel for <ms> (as a host-gated spin kernel beside it would
 // hold it; the decode graph keeps every side branch away from the mid chain).  The kernel needs every CTA resident, so
@@ -15,9 +18,11 @@
 // longer, its waits give up at the bound and set the abort word (wait_abort.hpp) instead of trapping, the resident CTAs
 // leave, the last one runs on an SM they free, the launch ends cleanly, and the next launch is bitwise again.  The mid_chain_hold build has a short bound for this.
 #include "basalt/kernels/gdn_window.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
 #include "basalt/models/qwen4exp/kernels/mid_chain.hpp"
+#include "basalt/models/qwen4exp/shape.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/wait_abort.hpp"
 
@@ -124,8 +129,306 @@ struct Bufs {
 };
 }  // namespace
 
+// --a3b-bench: the mid chain at Qwen4-35B-A3B's widths (2048 wide, 32 GDN value heads, Q6_K projections), cold weights (48
+// distinct layers, more than L2 holds), plain launches in a graph: the whole chain, its projection pair alone (the weight
+// stream without the recurrence), today's dense_tc_pair, and dense_tc over the same bytes as one projection; then the chain's
+// phase times from its stamps.  Timing only: the inputs are random and nothing is compared.
+static int a3b_bench() {
+    namespace Q = basalt::models::qwen4exp;
+    Q::active_shape_index_ref() = Q::kA3bShape;
+    const int N = 2048, HV = 32, HK = 16, S = 128, C = 2 * HK * S + HV * S, ZV = HV * S, NQ = C, NZ = ZV, NO_IN = ZV, NO = N, NB = N / 256;
+    const int TM = K::kMidChainMaxT, NL = 48, reps = 20;
+    K::mid_chain_init();
+    std::mt19937 rng(23);
+    auto zf = [&](size_t n) { return upload(std::vector<float>(n)); };
+    float *qkv = zf((size_t) TM * C), *z = zf((size_t) TM * ZV), *hh = zf((size_t) TM * C), *gate = zf(TM * HV), *beta = zf(TM * HV);
+    float *yrec = zf((size_t) TM * ZV), *bo = zf((size_t) TM * 2560), *x = upload(randn((size_t) TM * N, 1.f, rng)), *ycat = zf((size_t) TM * (NQ + NZ));
+    uint8_t* xq = upload(std::vector<uint8_t>((size_t) TM * (ZV / 32) * 36));
+    uint8_t* yq = upload(std::vector<uint8_t>((size_t) TM * (ZV / 32) * 36));
+    {   // q8_1 rows with finite scales: a half scale and sum, then 32 int8 values, per block
+        std::vector<uint8_t> h((size_t) TM * (N / 32) * 36);
+        for (size_t k = 0; k < h.size(); k += 36) {
+            const uint16_t d = sane_half(rng), sm = sane_half(rng);
+            std::memcpy(&h[k], &d, 2); std::memcpy(&h[k + 2], &sm, 2);
+            for (int i = 4; i < 36; ++i) h[k + i] = (uint8_t) (rng() & 0xff);
+        }
+        CK(cudaMemcpy(xq, h.data(), h.size(), cudaMemcpyHostToDevice));
+    }
+    struct L3 { uint8_t *wq, *wz, *wo, *wcat; K::DecRecArgs rec; };
+    std::vector<L3> ls(NL);
+    for (auto& l : ls) {
+        auto hq = rand_type_host(14, (size_t) NQ * NB, rng), hz = rand_type_host(14, (size_t) NZ * NB, rng);
+        l.wq = upload(hq); l.wz = upload(hz); l.wo = upload(rand_type_host(14, (size_t) NO * (NO_IN / 256), rng));
+        hq.insert(hq.end(), hz.begin(), hz.end());
+        l.wcat = upload(hq);
+        K::DecRecArgs& a = l.rec;
+        a.state = upload(randn((size_t) S * HV * S + (size_t) C * 3, 0.1f, rng));
+        a.conv_w = upload(randn((size_t) C * 4, 0.5f, rng));
+        std::vector<float> sa(HV), gm(S);
+        for (auto& v : sa) v = -std::exp(randn(1, 1.f, rng)[0]);
+        for (auto& v : gm) v = 1.f + randn(1, 0.1f, rng)[0];
+        a.dt = upload(randn(HV, 1.f, rng)); a.ssm_a = upload(sa); a.gamma = upload(gm);
+        std::vector<uint16_t> wa((size_t) HV * N), wb((size_t) HV * N);
+        std::normal_distribution<float> nd3(0.f, 0.03f);
+        for (auto& v : wa) v = bf16(nd3(rng));
+        for (auto& v : wb) v = bf16(nd3(rng));
+        a.w_alpha = upload(wa); a.w_beta = upload(wb);
+        a.qkv = qkv; a.x = x; a.z = z; a.C = C; a.n_embd = N; a.h_k = HK; a.h_v = HV; a.eps = 1e-6f;
+        a.h = hh; a.gate = gate; a.beta = beta; a.y = yrec; a.yq = yq;
+    }
+    auto margs = [&](const L3& l, int T, int ord) {
+        K::MidChainArgs a;
+        a.T = T; a.xq = xq; a.wq = l.wq; a.wz = l.wz; a.wo = l.wo; a.type_q = a.type_z = a.type_o = 14;
+        a.rec = l.rec; a.bo = bo; a.ord = ord;
+        a.out = K::mid_chain_out_exact(14, l.wo);
+        return a;
+    };
+    if (!K::mid_chain_supported(margs(ls[0], 1, 0))) { std::printf("a3b bench: the mid chain does not take this shape\n"); return 1; }
+    const double pair_mb = (double) (NQ + NZ) * NB * 210 / 1e6;
+    std::printf("Qwen4-35B-A3B mid chain (Q6_K pair %.2f MB a layer, out in the chain: %s), cold: %d distinct layers, plain launches in a graph, %d reps\n",
+                pair_mb, margs(ls[0], 1, 0).out ? "yes" : "no", NL, reps);
+    cudaStream_t s;
+    CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
+    cudaEvent_t e0, e1;
+    CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
+    enum { kChain, kPair, kOldPair, kDense, kModes };
+    const char* names[] = {"mid_chain (pair + recurrence)", "mid_chain pair only", "dense_tc_pair (today's pair kernel)", "dense_tc, same bytes as one projection"};
+    std::printf("  T   %-40s us/layer   GB/s of the pair's bytes\n", "");
+    const bool dense_ok = K::dense_tc_supported(14, N, NQ + NZ, ls[0].wcat);
+    for (const int T : {1, 3, 8}) {
+        for (int m = 0; m < kModes; ++m) {
+            if (m == kDense && !dense_ok) { std::printf("  %d   %-40s (dense_tc does not take this shape)\n", T, names[m]); continue; }
+            cudaGraph_t g; cudaGraphExec_t ge;
+            CK(cudaStreamBeginCapture(s, cudaStreamCaptureModeGlobal));
+            for (int i = 0; i < NL; ++i) {
+                K::PdlScope ps(false);
+                if (m == kChain || m == kPair) {
+                    K::MidChainArgs a = margs(ls[i], T, i);
+                    a.pair_only = m == kPair;
+                    K::mid_chain(a, s);
+                } else if (m == kOldPair) {
+                    K::dense_tc_pair(14, ls[i].wq, qkv, NQ, 14, ls[i].wz, z, NZ, xq, N, T, s);
+                } else {
+                    K::dense_tc(14, ls[i].wcat, xq, ycat, N, NQ + NZ, T, s);
+                }
+            }
+            CK(cudaStreamEndCapture(s, &g));
+            CK(cudaGraphInstantiate(&ge, g, 0));
+            for (int i = 0; i < 3; ++i) CK(cudaGraphLaunch(ge, s));
+            CK(cudaStreamSynchronize(s));
+            CK(cudaEventRecord(e0, s));
+            for (int i = 0; i < reps; ++i) CK(cudaGraphLaunch(ge, s));
+            CK(cudaEventRecord(e1, s));
+            CK(cudaEventSynchronize(e1));
+            float ms = 0;
+            CK(cudaEventElapsedTime(&ms, e0, e1));
+            const double us = 1e3 * ms / reps / NL;
+            std::printf("  %d   %-40s %8.2f   %7.1f\n", T, names[m], us, pair_mb * 1e3 / us);
+            CK(cudaGraphExecDestroy(ge)); CK(cudaGraphDestroy(g));
+        }
+    }
+    // the phase times of the stamping instance: us from the first CTA's pass of the wait; median over the layers
+    int dev = 0, sms = 0;
+    CK(cudaGetDevice(&dev));
+    CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
+    const int P = K::kMidStampPts, CT = K::kMidStampCtas, E_WAIT = 1, E_PAIR_END = 13;
+    unsigned long long* sd;
+    CK(cudaMalloc(&sd, (size_t) NL * CT * P * 8));
+    std::printf("phase times (stamps, cold, plain launches; us after the first CTA's wait, median over layers; CTA first/median/last):\n");
+    std::printf("  T  mode        pair-end f/m/l          last stamp of any CTA\n");
+    for (const int T : {1, 3, 8}) {
+        for (int pairo = 0; pairo < 2; ++pairo) {
+            CK(cudaMemset(sd, 0, (size_t) NL * CT * P * 8));
+            for (int i = 0; i < NL; ++i) {
+                K::PdlScope ps(false);
+                K::MidChainArgs a = margs(ls[i], T, i);
+                a.pair_only = pairo == 1;
+                a.stamps = sd;
+                K::mid_chain(a, s);
+            }
+            CK(cudaStreamSynchronize(s));
+            std::vector<unsigned long long> h((size_t) NL * CT * P);
+            CK(cudaMemcpy(h.data(), sd, h.size() * 8, cudaMemcpyDeviceToHost));
+            std::vector<double> pf, pm, pl, endv;
+            for (int l = 0; l < NL; ++l) {
+                unsigned long long w0 = ~0ull, last = 0;
+                std::vector<double> pe;
+                for (int c = 0; c < std::min(sms, CT); ++c) {
+                    const unsigned long long* r = &h[((size_t) l * CT + c) * P];
+                    if (r[E_WAIT]) w0 = std::min(w0, r[E_WAIT]);
+                    for (int k = 0; k < P; ++k) last = std::max(last, r[k]);
+                }
+                for (int c = 0; c < std::min(sms, CT); ++c) {
+                    const unsigned long long* r = &h[((size_t) l * CT + c) * P];
+                    if (r[E_PAIR_END] && w0 != ~0ull) pe.push_back((r[E_PAIR_END] - w0) / 1e3);
+                }
+                if (pe.empty() || w0 == ~0ull) continue;
+                std::sort(pe.begin(), pe.end());
+                pf.push_back(pe.front()); pm.push_back(pe[pe.size() / 2]); pl.push_back(pe.back()); endv.push_back((last - w0) / 1e3);
+            }
+            auto med = [](std::vector<double> v) { if (v.empty()) return -1.0; std::sort(v.begin(), v.end()); return v[v.size() / 2]; };
+            std::printf("  %d  %-10s  %6.1f/%6.1f/%6.1f     %6.1f   (%zu layers stamped)\n", T, pairo ? "pair only" : "chain", med(pf), med(pm), med(pl),
+                        med(endv), pf.size());
+        }
+    }
+    const cudaError_t e = cudaDeviceSynchronize();
+    std::printf("a3b bench: %s\n", cudaGetErrorString(e));
+    return e == cudaSuccess ? 0 : 1;
+}
+
+// --a3b-parity: the mid chain at Qwen4-35B-A3B's widths against the kernels it replaces (dense_tc_pair, dec_gdn_rec, and the
+// output projection when the chain has it), bit for bit on every output, T = 1..kMidChainMaxT, on the device's grid and on
+// smaller ones: 2 x the value heads and up take the qkv-first split (the rec CTAs stream no z tiles), fewer deal the tiles
+// round-robin, and fewer than the value heads put several heads on a CTA.  Each grid runs twice in a row (both counter
+// sets); the stamping build runs on the device's grid and the smallest, with its points checked to stay in their CTA's
+// record.  Random inputs; Q6_K and Q8_0 projections.
+static int a3b_parity() {
+    namespace Q = basalt::models::qwen4exp;
+    Q::active_shape_index_ref() = Q::kA3bShape;
+    const int N = 2048, HV = 32, HK = 16, S = 128, C = 2 * HK * S + HV * S, ZV = HV * S, NQ = C, NZ = ZV, NO = N, NB = N / 256;
+    const int TM = K::kMidChainMaxT;
+    K::mid_chain_init();
+    std::mt19937 rng(29);
+    auto zf = [&](size_t n) { return upload(std::vector<float>(n)); };
+    float *qkv = zf((size_t) TM * C), *z = zf((size_t) TM * ZV), *hh = zf((size_t) TM * C), *gate = zf(TM * HV), *beta = zf(TM * HV);
+    float *yrec = zf((size_t) TM * ZV), *bo = zf((size_t) TM * NO), *x = upload(randn((size_t) TM * N, 1.f, rng));
+    const size_t yqb = (size_t) TM * (ZV / 32) * 36;
+    uint8_t* xq = upload(std::vector<uint8_t>((size_t) TM * (N / 32) * 36));
+    uint8_t* yq = upload(std::vector<uint8_t>(yqb));
+    {   // q8_1 rows with finite scales: a half scale and sum, then 32 int8 values, per block
+        std::vector<uint8_t> h((size_t) TM * (N / 32) * 36);
+        for (size_t k = 0; k < h.size(); k += 36) {
+            const uint16_t d = sane_half(rng), sm = sane_half(rng);
+            std::memcpy(&h[k], &d, 2); std::memcpy(&h[k + 2], &sm, 2);
+            for (int i = 4; i < 36; ++i) h[k + i] = (uint8_t) (rng() & 0xff);
+        }
+        CK(cudaMemcpy(xq, h.data(), h.size(), cudaMemcpyHostToDevice));
+    }
+    struct L3 { int ty; uint8_t *wq, *wz, *wo; K::DecRecArgs rec; };
+    std::vector<L3> ls;
+    for (const int ty : {14, 8}) {
+        L3 l{};
+        l.ty = ty;
+        l.wq = upload(rand_type_host(ty, (size_t) NQ * NB, rng)); l.wz = upload(rand_type_host(ty, (size_t) NZ * NB, rng));
+        l.wo = upload(rand_type_host(ty, (size_t) NO * (ZV / 256), rng));
+        K::DecRecArgs& a = l.rec;
+        a.state = upload(randn((size_t) S * HV * S + (size_t) C * 3, 0.1f, rng));
+        a.conv_w = upload(randn((size_t) C * 4, 0.5f, rng));
+        std::vector<float> sa(HV), gm(S);
+        for (auto& v : sa) v = -std::exp(randn(1, 1.f, rng)[0]);
+        for (auto& v : gm) v = 1.f + randn(1, 0.1f, rng)[0];
+        a.dt = upload(randn(HV, 1.f, rng)); a.ssm_a = upload(sa); a.gamma = upload(gm);
+        std::vector<uint16_t> wa((size_t) HV * N), wb((size_t) HV * N);
+        std::normal_distribution<float> nd3(0.f, 0.03f);
+        for (auto& v : wa) v = bf16(nd3(rng));
+        for (auto& v : wb) v = bf16(nd3(rng));
+        a.w_alpha = upload(wa); a.w_beta = upload(wb);
+        a.qkv = qkv; a.x = x; a.z = z; a.C = C; a.n_embd = N; a.h_k = HK; a.h_v = HV; a.eps = 1e-6f;
+        a.h = hh; a.gate = gate; a.beta = beta; a.y = yrec; a.yq = yq;
+        ls.push_back(l);
+    }
+    struct Out { const char* name; void* p; size_t per_row; };
+    const std::vector<Out> outs = {{"qkv", qkv, (size_t) C * 4}, {"z", z, (size_t) ZV * 4}, {"h", hh, (size_t) C * 4}, {"gate", gate, (size_t) HV * 4},
+                                   {"beta", beta, (size_t) HV * 4}, {"y", yrec, (size_t) ZV * 4}, {"yq", yq, (size_t) (ZV / 32) * 36}, {"bo", bo, (size_t) NO * 4}};
+    auto clear = [&] { for (const Out& o : outs) CK(cudaMemset(o.p, 0xff, o.per_row * TM)); };
+    auto snap = [&](int T) {
+        std::vector<std::vector<uint8_t>> v;
+        for (const Out& o : outs) { std::vector<uint8_t> h(o.per_row * T); CK(cudaMemcpy(h.data(), o.p, h.size(), cudaMemcpyDeviceToHost)); v.push_back(h); }
+        return v;
+    };
+    cudaStream_t s;
+    CK(cudaStreamCreate(&s));
+    int dev = 0, sms = 0;
+    CK(cudaGetDevice(&dev));
+    CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
+    int bad = 0, runs = 0, stamped = 0;
+    unsigned long long* sd;
+    CK(cudaMalloc(&sd, (size_t) K::kMidStampCtas * K::kMidStampPts * 8));
+    for (const L3& l : ls) {
+        auto margs = [&](int T, int grid) {
+            K::MidChainArgs a;
+            a.ctas = grid; a.T = T; a.xq = xq; a.wq = l.wq; a.wz = l.wz; a.wo = l.wo; a.type_q = a.type_z = a.type_o = l.ty;
+            a.rec = l.rec; a.bo = bo;
+            a.out = K::mid_chain_out_exact(l.ty, l.wo);
+            return a;
+        };
+        const bool out = margs(1, 0).out;
+        for (const int grid : {0, 2 * HV, 2 * HV - 1, 40, 24, 16}) {
+            if (grid > sms || !K::mid_chain_supported(margs(1, grid))) { std::printf("  type %d grid %d: not supported\n", l.ty, grid); continue; }
+            for (int T = 1; T <= TM; ++T) {
+                clear();
+                {
+                    K::PdlScope ps(false);
+                    K::dense_tc_pair(l.ty, l.wq, qkv, NQ, l.ty, l.wz, z, NZ, xq, N, T, s);
+                    K::dec_gdn_rec(l.rec, T, s);
+                    if (out) K::dense_tc(l.ty, l.wo, yq, bo, ZV, NO, T, s);
+                }
+                CK(cudaStreamSynchronize(s));
+                const auto ref = snap(T);
+                auto check = [&](const char* what) {
+                    const auto got = snap(T);
+                    ++runs;
+                    for (size_t k = 0; k < outs.size(); ++k) {
+                        if (!out && std::strcmp(outs[k].name, "bo") == 0) continue;
+                        size_t d = 0;
+                        for (size_t j = 0; j < ref[k].size(); ++j) d += ref[k][j] != got[k][j];
+                        if (d) { std::printf("  type %d grid %d T=%d %s: %s differs in %zu bytes\n", l.ty, grid, T, what, outs[k].name, d); ++bad; }
+                    }
+                };
+                // two consecutive launches: the first zeroes both counter sets and uses one, the second uses the other
+                for (int ord = 0; ord < 2; ++ord) {
+                    clear();
+                    {
+                        K::PdlScope ps(false);
+                        K::MidChainArgs a = margs(T, grid);
+                        a.ord = ord;
+                        K::mid_chain(a, s);
+                    }
+                    CK(cudaStreamSynchronize(s));
+                    check(ord ? "second launch" : "first launch");
+                }
+                // the stamping build: the same bits, and every CTA's points inside its own record
+                K::MidChainArgs as = margs(T, grid);
+                as.stamps = sd;
+                if ((T == 1 || T == TM) && (grid == 0 || grid == 16) && K::mid_chain_supported(as)) {
+                    const int G = grid ? grid : std::min(sms, K::kMidStampCtas), P = K::kMidStampPts;
+                    CK(cudaMemset(sd, 0, (size_t) K::kMidStampCtas * P * 8));
+                    clear();
+                    {
+                        K::PdlScope ps(false);
+                        K::mid_chain(as, s);
+                    }
+                    CK(cudaStreamSynchronize(s));
+                    check("stamped");
+                    std::vector<unsigned long long> h((size_t) K::kMidStampCtas * P);
+                    CK(cudaMemcpy(h.data(), sd, h.size() * 8, cudaMemcpyDeviceToHost));
+                    int off = 0;
+                    for (int c = 0; c < K::kMidStampCtas; ++c) {
+                        const unsigned long long* r = &h[(size_t) c * P];
+                        if (c >= G) { for (int k = 0; k < P; ++k) off += r[k] != 0; continue; }
+                        off += r[0] == 0 || r[1] == 0 || r[0] > r[1];   // entry stamped, and before the wait
+                    }
+                    if (off) { std::printf("  type %d grid %d T=%d: %d stamp points outside their CTA's record\n", l.ty, grid, T, off); ++bad; }
+                    ++stamped;
+                }
+            }
+            std::printf("  type %d grid %d (%s): T=1..%d compared%s\n", l.ty, grid ? grid : sms, (grid ? grid : sms) >= 2 * HV ? "qkv-first split" : "round-robin",
+                        TM, out ? ", output projection in the chain" : "");
+        }
+    }
+    const cudaError_t e = cudaDeviceSynchronize();
+    if (e != cudaSuccess) { std::printf("a3b parity: %s\n", cudaGetErrorString(e)); return 1; }
+    if (bad == 0 && runs > 0) std::printf("mid_chain_parity --a3b-parity: bitwise (%d launches, %d of them stamped with every point in its record)\n", runs, stamped);
+    else std::printf("mid_chain_parity --a3b-parity: %d differing outputs, %d launches\n", bad, runs);
+    return bad != 0 || runs == 0;
+}
+
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
+    for (int i = 1; i < argc; ++i)
+        if (std::strcmp(argv[i], "--a3b-bench") == 0) return a3b_bench();
+    for (int i = 1; i < argc; ++i)
+        if (std::strcmp(argv[i], "--a3b-parity") == 0) return a3b_parity();
     const int iters = argc > 1 ? std::atoi(argv[1]) : 20;
     int hold_ms = -1;
     for (int i = 1; i + 1 < argc; ++i)
@@ -198,11 +501,15 @@ int main(int argc, char** argv) {
         return a;
     };
     int grid = 0;   // the mid chain's grid (0: the device's)
+    bool in_place = false;   // a one-row launch writes the state and conv history after its row
     auto mid_args = [&](const Layer& w, int T, bool alias) {
         K::MidChainArgs a;
         a.ctas = grid;
+        a.in_place = in_place;
+        a.rec_flags = std::getenv("MCP_RECFLAGS") != nullptr;
         a.T = T; a.xq = b.xq1; a.wq = w.wq; a.wz = w.wz; a.wo = w.wo; a.type_q = w.tq; a.type_z = w.tz; a.type_o = w.to;
         a.rec = w.rec; a.rec.yq = alias ? b.xq1 : b.yq; a.bo = b.bo2;
+        a.out = K::mid_chain_out_exact(w.to, w.wo);
         return a;
     };
     auto reset = [&] {
@@ -214,7 +521,13 @@ int main(int argc, char** argv) {
         CK(cudaMemset(b.yq, 0, XQ_BYTES));
     };
     int mid_ord = 0;
-    // the chain around the middle, in a PDL scope: read 0, the middle (the three kernels, or mid_chain), read 1 + router
+    // the output projection as the verify window has it (dense_proj): dense_tc where it takes the shape, else native_mmvq
+    auto out_proj = [&](const Layer& w, const void* yq, int T, cudaStream_t s) {
+        if (K::dense_tc_supported(w.to, NO_IN, 2560, w.wo)) K::dense_tc(w.to, w.wo, yq, b.bo2, NO_IN, 2560, T, s);
+        else K::native_mmvq(w.to, w.wo, yq, b.bo2, NO_IN, 2560, T, s);
+    };
+    // the chain around the middle, in a PDL scope: read 0, the middle (the three kernels, or mid_chain, followed by the
+    // output projection where the chain's would not have its bits), read 1 + router
     auto run = [&](const Layer& w, int T, bool alias, bool mid, cudaStream_t s) {
         K::PdlScope ps(true, false);
         K::DecRecArgs ra = w.rec;
@@ -223,12 +536,18 @@ int main(int argc, char** argv) {
         if (mid) {
             K::MidChainArgs a = mid_args(w, T, alias);
             a.ord = mid_ord++;
-            K::PdlScope pm(true, a.ord == 0);
-            K::mid_chain(a, s);
+            {
+                K::PdlScope pm(true, a.ord == 0);
+                K::mid_chain(a, s);
+            }
+            if (!a.out) {
+                K::PdlScope po(false);
+                out_proj(w, ra.yq, T, s);
+            }
         } else {
             K::dense_tc_pair(w.tq, w.wq, b.qkv, NQ, w.tz, w.wz, b.z, NZ, b.xq1, N, T, s);
             K::dec_gdn_rec(ra, T, s);
-            K::dense_tc(w.to, w.wo, ra.yq, b.bo2, NO_IN, 2560, T, s);
+            out_proj(w, ra.yq, T, s);
         }
         K::hc_fused_read(hcargs(1, T), s);
     };
@@ -254,7 +573,6 @@ int main(int argc, char** argv) {
     int dev = 0, sms = 0;
     CK(cudaGetDevice(&dev));
     CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
-    const bool big = sms >= 160;   // the output projection has its one-tile kernel
     int bad = 0;
     auto ref_names_n = [](size_t n) { return n + 1; };
 
@@ -343,17 +661,11 @@ int main(int argc, char** argv) {
             std::vector<std::vector<std::vector<uint8_t>>> got(TM + 1);
             size_t tot = 0;
             std::vector<size_t> perk(outs.size() + 2, 0);
-            // the reference: today's kernels on the device's grid; a smaller grid, or a device whose output projection is not
-            // the one-tile kernel's, takes the mid chain on the device's grid (a tile's bits do not depend on its CTA).  A
-            // device without the one-tile output projection has another reduction order there: its comparison with today's
-            // kernels covers what comes before the output projection, the CPU reference below the projection itself.
-            const bool unf = gr == 0 && (big || w.to != 21);
-            std::vector<bool> use(outs.size() + 2, true);
-            if (unf && !big)
-                for (size_t k = 0; k < outs.size(); ++k) {
-                    const std::string nm = outs[k].name;
-                    use[k] = nm == "mixed1" || nm == "qkv" || nm == "z" || nm == "h" || nm == "gate" || nm == "beta" || nm == "y";
-                }
+            // the reference: today's kernels on the device's grid, every output (where the chain's own output projection
+            // would round differently it leaves the projection to them); a smaller grid takes the mid chain on the device's
+            // grid (a tile's bits do not depend on its CTA)
+            const bool unf = gr == 0;
+            const std::vector<bool> use(outs.size() + 2, true);
             for (int T = 1; T <= TM; ++T) {
                 reset();
                 if (unf) run(w, T, alias, false, s);
@@ -380,6 +692,48 @@ int main(int argc, char** argv) {
             if (tot) { std::printf("  differing bytes by output:"); for (size_t k = 0; k < ref_names_n(outs.size()); ++k) std::printf(" %s %zu", k < outs.size() ? outs[k].name : "yq", perk[k]); std::printf("\n"); }
             bad += (int) (tot + prefix);
         }
+    }
+
+    // a one-row launch in place: its outputs, and the state and conv history after its row against the commit of that
+    // row (gdn_commit_layers over the rows today's kernels stored), bitwise, on the device's grid and smaller ones
+    {
+        const size_t sn = (size_t) S * HV * S + (size_t) C * 3;
+        int32_t* d_one = upload(std::vector<int32_t>{1});
+        // the reference is today's kernels on the device's grid; a smaller grid, or a device with fewer SMs than the full-size
+        // grid's, takes the mid chain on the device's grid (a tile's bits do not depend on its CTA)
+        const bool big = sms >= 160;
+        for (const int gr : {0, 84, 36, 16}) for (const size_t l : {(size_t) 0, layers.size() - 2, layers.size() - 1}) {
+            const Layer& w = layers[l];
+            grid = gr;
+            if (!K::mid_chain_supported(mid_args(w, 1, true))) continue;
+            float* st = const_cast<float*>(w.rec.state);
+            std::vector<float> st0(sn);
+            CK(cudaMemcpy(st0.data(), st, sn * 4, cudaMemcpyDeviceToHost));
+            reset(); grid = 0; run(w, 1, true, gr != 0 || !big, s); grid = gr;
+            K::GdnCommitLayers ca;
+            ca.state = st; ca.h = b.hh; ca.qkv = b.qkv; ca.gate = b.gate; ca.beta = b.beta;
+            ca.state_stride = sn; ca.h_stride = (size_t) TM * C; ca.gb_stride = (size_t) TM * HV;
+            ca.C = C; ca.h_k = HK; ca.h_v = HV; ca.n_layers = 1; ca.n_keep = d_one;
+            K::gdn_commit_layers(ca, s);
+            CK(cudaStreamSynchronize(s));
+            const auto ref = snap(1, true);
+            std::vector<float> want(sn), got(sn);
+            CK(cudaMemcpy(want.data(), st, sn * 4, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(st, st0.data(), sn * 4, cudaMemcpyHostToDevice));
+            in_place = true;
+            reset(); run(w, 1, true, true, s); CK(cudaStreamSynchronize(s));
+            in_place = false;
+            const auto g = snap(1, true);
+            CK(cudaMemcpy(got.data(), st, sn * 4, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(st, st0.data(), sn * 4, cudaMemcpyHostToDevice));
+            size_t dst = 0, dout = 0;
+            for (size_t i = 0; i < sn; ++i) dst += std::memcmp(&want[i], &got[i], 4) != 0;
+            for (size_t k = 0; k < ref.size(); ++k) for (size_t j = 0; j < ref[k].size(); ++j) dout += ref[k][j] != g[k][j];
+            std::printf("grid %3d types %2d/%2d/%2d in place, one row: %zu differing state/history floats vs the commit, %zu differing output bytes\n",
+                        gr, w.tq, w.tz, w.to, dst, dout);
+            bad += (int) (dst + dout);
+        }
+        cudaFree(d_one);
     }
 
     grid = 0;
@@ -461,8 +815,14 @@ int main(int argc, char** argv) {
                 } else if (m == kMid || m == kMidPair) {
                     K::MidChainArgs a = mid_args(w, T, true);
                     a.ord = idx; a.pair_only = m == kMidPair;
-                    K::PdlScope pm(true, idx == 0);
-                    K::mid_chain(a, st);
+                    {
+                        K::PdlScope pm(true, idx == 0);
+                        K::mid_chain(a, st);
+                    }
+                    if (m == kMid && !a.out) {   // as the verify window runs it
+                        K::PdlScope po(false);
+                        out_proj(w, b.xq1, T, st);
+                    }
                 }
                 K::hc_fused_read(hcargs(1, T), st);
             };

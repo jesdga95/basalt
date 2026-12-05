@@ -1,0 +1,35 @@
+{
+  "submitter": "giveen",
+  "date": "2026-12-05",
+  "commit": "89c9403421",
+  "preset": "community-1",
+  "model": "Gemma-4-12B",
+  "gpus": [
+    {
+      "name": "RTX 5090",
+      "vram_gib": 32,
+      "power_w": 475,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 48.5
+    }
+  ],
+  "ram_gib": 247,
+  "cpu": "Intel Core Ultra 9 285K, 24 cores",
+  "ram_gbps": 74.7,
+  "os": "Linux",
+  "quant": "FP8",
+  "kv": "fp16",
+  "prefill_16k_tps": 12389.7,
+  "prefill_64k_tps": 6682.7,
+  "decode_tps": 422.5,
+  "decode_conv_tps": 281.6,
+  "decode_struct_tps": 497.2,
+  "decode_prose_tps": 220.5,
+  "accept_conv_pct": 44.5,
+  "accept_struct_pct": 98.2,
+  "accept_prose_pct": 43.7,
+  "draft_len_conv": 5.1,
+  "draft_len_struct": 6.0,
+  "draft_len_prose": 3.0,
+  "engine_args": "--gpu 0 --max-context 65361"
+}

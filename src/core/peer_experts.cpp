@@ -2,6 +2,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/core/peer_experts.hpp"
+#include "basalt/core/window_clock.hpp"
 
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
@@ -28,15 +29,16 @@ bool peer_portable() { return g_peer_portable; }
 
 namespace {
 
-constexpr int64_t CAP = basalt::kernels::cpu::MAXT * 16;   // entries per layer: MAXT tokens x up to 16 routed experts
+constexpr int64_t kMetaMax = 1024;      // the most entries a tier can be asked to take (set_capacity)
+int64_t g_cap = basalt::kernels::cpu::MAXT * 16;   // entries per layer: MAXT tokens x up to 16 routed experts, unless the model asks for more
 
 struct Meta {                           // one block, uploaded with one copy per layer
-    unsigned long long ptr[CAP];
-    int32_t start[CAP + 1];
-    int32_t dst[CAP];
-    int32_t tok[CAP];
+    unsigned long long ptr[kMetaMax];
+    int32_t start[kMetaMax + 1];
+    int32_t dst[kMetaMax];
+    int32_t tok[kMetaMax];
     int32_t count[4];                   // [0] groups, [1] entries
-    int32_t out_row[CAP];               // multi-GPU: compact row -> entry row in the host `out`
+    int32_t out_row[kMetaMax];          // multi-GPU: compact row -> entry row in the host `out`
 };
 
 /// Switches the calling thread to `dev` and back.  The engine's own thread lives on device 0.
@@ -122,16 +124,18 @@ namespace {
 size_t g_min_scratch = 0;
 
 size_t scratch_bytes(int64_t n_ff) {
-    return std::max<size_t>(g_min_scratch, basalt::kernels::native_expert_scratch_bytes(CAP, n_ff));
+    return std::max<size_t>(g_min_scratch, basalt::kernels::native_expert_scratch_bytes(g_cap, n_ff));
 }
 
 }  // namespace
 
 void PeerExperts::set_min_scratch(size_t bytes) { g_min_scratch = bytes; }
+void PeerExperts::set_capacity(int64_t entries) { g_cap = std::min<int64_t>(std::max<int64_t>(g_cap, entries), kMetaMax); }
+int64_t PeerExperts::capacity() { return g_cap; }
 
 uint64_t PeerExperts::device_overhead_bytes(int64_t n_embd, int64_t n_ff) {
-    return (uint64_t) scratch_bytes(n_ff) + (uint64_t) CAP * n_embd * sizeof(float) * 2 + sizeof(Meta) +
-           (uint64_t) CAP * (n_embd / 32) * 36;
+    return (uint64_t) scratch_bytes(n_ff) + (uint64_t) g_cap * n_embd * sizeof(float) * 2 + sizeof(Meta) +
+           (uint64_t) g_cap * (n_embd / 32) * 36;
 }
 
 bool PeerExperts::open(int device, const std::vector<std::pair<int32_t, int32_t>>& ranked, const ExpertCache& primary,
@@ -194,13 +198,13 @@ bool PeerExperts::prepare(int device, ExpertSource& src, int64_t n_layers, int64
         ck(cudaStreamCreateWithFlags(&refill_, cudaStreamNonBlocking), "refill stream", err) &&
         ck(cudaEventCreateWithFlags(&refill_ev_, cudaEventDisableTiming), "event", err) &&
         ck(cudaEventCreateWithFlags(&evict_ev_, cudaEventDisableTiming), "event", err) &&
-        ck(cudaHostAlloc((void**) &h_x_, (size_t) CAP * n_embd * sizeof(float), cudaHostAllocPortable | cudaHostAllocMapped), "input staging", err) &&
-        ck(cudaHostAlloc((void**) &h_out_, (size_t) CAP * n_embd * sizeof(float), cudaHostAllocPortable | cudaHostAllocMapped), "result staging", err) &&
+        ck(cudaHostAlloc((void**) &h_x_, (size_t) g_cap * n_embd * sizeof(float), cudaHostAllocPortable | cudaHostAllocMapped), "input staging", err) &&
+        ck(cudaHostAlloc((void**) &h_out_, (size_t) g_cap * n_embd * sizeof(float), cudaHostAllocPortable | cudaHostAllocMapped), "result staging", err) &&
         ck(cudaHostAlloc(&h_meta_, sizeof(Meta), cudaHostAllocPortable | cudaHostAllocMapped), "plan staging", err) &&
-        ck(cudaMalloc((void**) &d_x_, (size_t) CAP * n_embd * sizeof(float)), "input", err) &&
-        ck(cudaMalloc((void**) &d_out_, (size_t) CAP * n_embd * sizeof(float)), "result", err) &&
+        ck(cudaMalloc((void**) &d_x_, (size_t) g_cap * n_embd * sizeof(float)), "input", err) &&
+        ck(cudaMalloc((void**) &d_out_, (size_t) g_cap * n_embd * sizeof(float)), "result", err) &&
         ck(cudaMalloc(&d_meta_, sizeof(Meta)), "plan", err) &&
-        ck(cudaMalloc((void**) &d_q8_, (size_t) CAP * (n_embd / 32) * 36), "activations", err) &&
+        ck(cudaMalloc((void**) &d_q8_, (size_t) g_cap * (n_embd / 32) * 36), "activations", err) &&
         ck(cudaMalloc(&d_scratch_, scratch), "scratch", err);
     if (!alloc_ok) { close(); return false; }
     return true;
@@ -231,10 +235,10 @@ bool PeerExperts::open_plain(int device, int64_t n_layers, int64_t n_expert, int
         ck(cudaHostAlloc((void**) &go_, 64, cudaHostAllocPortable | cudaHostAllocMapped), "plan word", err) &&
         ck(cudaHostGetDevicePointer((void**) &go_map_, go_, 0), "mapped plan word", err) &&
         ck(cudaMalloc(&d_meta_, sizeof(Meta)), "plan", err) &&
-        ck(cudaMalloc((void**) &d_x_, row_bytes * CAP), "input", err) &&
-        ck(cudaMalloc((void**) &d_out_, row_bytes * CAP), "rows", err) &&
-        ck(cudaMalloc((void**) &d_q8_, (size_t) CAP * (size_t) (n_embd / 32) * 36), "q8_1 rows", err) &&
-        ck(cudaMalloc(&d_scratch_, basalt::kernels::native_expert_scratch_bytes((int) CAP, n_ff)), "scratch", err);
+        ck(cudaMalloc((void**) &d_x_, row_bytes * g_cap), "input", err) &&
+        ck(cudaMalloc((void**) &d_out_, row_bytes * g_cap), "rows", err) &&
+        ck(cudaMalloc((void**) &d_q8_, (size_t) g_cap * (size_t) (n_embd / 32) * 36), "q8_1 rows", err) &&
+        ck(cudaMalloc(&d_scratch_, basalt::kernels::native_expert_scratch_bytes((int) g_cap, n_ff)), "scratch", err);
     if (!ok) {
         close();
         return false;
@@ -284,12 +288,14 @@ void PeerExperts::copies_after(cudaEvent_t ev) {
 
 bool PeerExperts::read_wait(std::string& err) {
     On on(device_);
+    window_clock::Timer t(window_clock::Part::gpu_wait);
     return ck(cudaStreamSynchronize(refill_), "reading experts", err);
 }
 
 bool PeerExperts::read_until(int64_t m, std::string& err) {
     if (m < 0 || m + (int64_t) marks_.size() <= marks_made_) return read_wait(err);   // no mark, or its event was taken again
     On on(device_);
+    window_clock::Timer t(window_clock::Part::gpu_wait);
     return ck(cudaEventSynchronize(marks_[(size_t) (m % (int64_t) marks_.size())]), "reading experts", err);
 }
 
@@ -368,7 +374,7 @@ bool PeerExperts::plan(int64_t layer, const int32_t* ids, int64_t n_tok, int64_t
     row_of_.clear();
     groups = rows = 0;
     const int64_t n = n_tok * k;
-    bool ok = n <= CAP;
+    bool ok = n <= g_cap;
     if (!ok) err = "peer experts: window too large";
     Meta& m = *(Meta*) h_meta_;
     // distinct experts in routing order; each one's entries become compact rows
@@ -424,7 +430,7 @@ bool PeerExperts::arm(const kernels::NativeExpertLayout& L, const float* x, int6
     scratch_used_ = 0;
     fetched_groups_ = fetched_rows_ = 0;
     const int64_t cap = n_tok * k;
-    if (cap <= 0 || cap > CAP) { err = "peer experts: window too large"; return false; }
+    if (cap <= 0 || cap > g_cap) { err = "peer experts: window too large"; return false; }
     On on(device_);
     const cudaStream_t s = stream_;
     if (x != x_host_) {
@@ -498,6 +504,10 @@ bool PeerExperts::fetched(int64_t expert) const {
     for (int s = 0; s < scratch_used_; ++s)
         if (scratch_[(size_t) s] == expert) return true;
     return false;
+}
+
+bool PeerExperts::fetch_busy() const {
+    return scratch_used_ > 0 && fetch_ev_ != nullptr && cudaEventQuery(fetch_ev_) == cudaErrorNotReady;
 }
 
 bool PeerExperts::plan_fetched(const int32_t* ids, int64_t n, const int32_t* kind, std::string& err) {

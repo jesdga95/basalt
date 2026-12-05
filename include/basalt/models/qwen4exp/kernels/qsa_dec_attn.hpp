@@ -1,9 +1,17 @@
-// include/basalt/models/qwen4exp/kernels/qsa_dec_attn.hpp - decode attention over the selected cells for a few queries (T <= 8),
-// with the arithmetic of qsa_decode_attn_batch bit for bit (same 64-cell chunks, same per-chunk sums and merge order).
+// include/basalt/models/qwen4exp/kernels/qsa_dec_attn.hpp - decode attention over the selected cells for the rows of a verify or
+// batch window.
 //
-// One block per (chunk, KV head, query) stages K and V in shared memory with asynchronous copies. It reads
-// the query heads into registers. The merge walks only the chunks the query's width reaches and can apply
-// the sigmoid gate with native_qsa_gate_apply's arithmetic.
+// FP16, Q4_0 and NVFP4 pools, and INT8 pools of a 12-head KV group, keep the arithmetic of qsa_decode_attn_batch bit for
+// bit: one block per (64-cell chunk, KV head, query) stages K and V in shared memory with asynchronous copies and
+// reads the query heads into registers.
+//
+// INT8 pools of an 8-head KV group run on tensor cores (fp16 operands, fp32 accumulation, not qsa_decode_attn_batch's
+// bits): a row's selection splits into 128-entry spans, each one chunk of the merge, and a block takes the rows of one
+// sequence that select their whole prefix together, sharing the staged tiles. A row's result depends only on the
+// row, so it is the same bits at any window width and beside any other rows.
+//
+// The merge walks only the chunks the query's width reaches and can apply the sigmoid gate with
+// native_qsa_gate_apply's arithmetic.
 #pragma once
 
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"

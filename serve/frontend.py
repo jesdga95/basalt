@@ -479,10 +479,12 @@ def _keep_tool_result_wrap(content, tags: dict[str, str], matcher=None):
             [{**content[-1], "text": wrap(texts[-1], False, True)}])
 
 
-def mark_think_literals(messages: list[dict], tools: list[dict] | None, tags: dict[str, str] = LITERAL_TAGS):
+def mark_think_literals(messages: list[dict], tools: list[dict] | None, tags: dict[str, str] = LITERAL_TAGS,
+                        strict: bool = False):
     """(messages, tools, changed) with literal tags in their text swapped for `tags`' marks; unchanged objects come
     back when there are none. An assistant message opening with a whole <think>...</think> block keeps it, and its
-    answer keeps the tool tags of a call a client replays; its thinking keeps every tag as text."""
+    answer keeps the tool tags of a call a client replays; its thinking keeps every tag as text. `strict`: no
+    message keeps a tag, as in an encoder that reads all message text as data."""
     tags_m = _matcher_for(tags)
     pat, prefix, single_pass = tags_m
     if pat is None or (not _has_tag_with(messages, pat, prefix) and not _has_tag_with(tools, pat, prefix)):
@@ -493,7 +495,7 @@ def mark_think_literals(messages: list[dict], tools: list[dict] | None, tags: di
     for m in messages:
         m = dict(m)
         content = m.get("content")
-        assistant = m.get("role") == "assistant"
+        assistant = m.get("role") == "assistant" and not strict
         if assistant:
             if own_m is None:
                 own_m = _matcher_for(own)
@@ -507,11 +509,11 @@ def mark_think_literals(messages: list[dict], tools: list[dict] | None, tags: di
                 m[k] = _mark_deep_with(v, tags, pat, prefix, single_pass)
             else:
                 m[k] = _mark_deep_with(v, mine, m_pat, m_pref, m_sp)
-        if m.get("role") == "user":
+        if m.get("role") == "user" and not strict:
             kept = _keep_tool_result_wrap(content, tags, tags_m)
             if kept is not None:
                 m["content"] = kept
-        if m.get("role") == "assistant" and isinstance(content, str) and content.lstrip().startswith("<think>") \
+        if assistant and isinstance(content, str) and content.lstrip().startswith("<think>") \
                 and "</think>" in content:
             i, j = content.index("<think>") + len("<think>"), content.index("</think>")
             m["content"] = (content[:i] + _mark_with(content[i:j], own, m_pat, m_pref, m_sp) + "</think>" +
@@ -690,7 +692,12 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
                     raise ValueError("tool_calls must be a list of objects (each with a \"function\" object)")
                 args = fn.get("arguments")
                 if isinstance(args, str):               # the template needs a mapping
-                    args = json.loads(args) if args.strip() else {}
+                    # a call the model left unparsable (cut off, unescaped) is history like any other: it goes to
+                    # the template as written, beside the client's error result, so the model sees what it sent
+                    try:
+                        args = json.loads(args) if args.strip() else {}
+                    except json.JSONDecodeError:
+                        pass
                 calls.append(_checked_tool_call(
                     {"function": {"name": fn.get("name"), "arguments": args}, "_call_id": c.get("id")},
                     "each tool call"))
@@ -717,7 +724,10 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
         kwargs["enable_thinking"] = False
     if "reasoning_effort" in template_kw:
         kwargs.update(effort_kwargs(template_kw["reasoning_effort"]))
-    if "enable_thinking" in template_kw and not template_kw["enable_thinking"]:
+    # chat_template_kwargs.thinking is Qwen4's own name for enable_thinking and wins over it
+    if "enable_thinking" in template_kw and "thinking" not in template_kw and not template_kw["enable_thinking"]:
+        kwargs["enable_thinking"] = False
+    elif "thinking" in template_kw and not template_kw["thinking"]:
         kwargs["enable_thinking"] = False
     if kwargs.get("enable_thinking") is False:
         kwargs = {"enable_thinking": False}
@@ -845,6 +855,8 @@ FUNC_END = "</function>"
 PARAM_START = "<parameter="
 FUNC_START = "<function="
 _QUOTED_OPEN = re.compile(r"<function=[^<>\s]+>\s*(?:<parameter=|</function>)")
+_DQUOTE = re.compile(r'(?<!\\)(?:\\\\)*"')        # a double quote behind an even run of backslashes
+_QUOTE_OPENERS = (" ", "\t", "(", "[", "{", ":")      # a quote right after one of these opens a quotation
 
 
 def _full_close_end(text: str, at: int) -> int:
@@ -1300,44 +1312,63 @@ class JsonPrefix:
 
 class CodeTracker:
     """What the answer text that has gone out leaves open: a code fence, the current line, the backtick runs of the
-    current paragraph, and whether the current line is inside an indented code block. A tag opening inside code is a
-    quoted example, text."""
+    current paragraph, whether the current line is inside an indented code block, and the double quotes of the finished
+    lines. A tag opening inside code is a quoted example, text."""
 
     fence, line, par_runs, par_open = "", "", 0, False
     _prev_blank, _indented = False, False
+    fence_inherited = False       # the fence is the thinking's, still open where the answer began
+    block_cont = False            # the answer wrote a line of that block (an indented one) since the thinking ended
+    dquotes = 0                   # unescaped double quotes on the lines the text has finished
 
     def _reset_track(self, keep_fence: bool = False) -> None:
-        """Forget the current line and the open spans; `keep_fence`: the fence the text is inside still holds."""
+        """Forget the current line and the open spans; `keep_fence`: the fence the text is inside still holds, so the
+        answer's fence lines pair up as the model wrote them. Such a fence is the thinking's and never hides a call."""
         self.fence = self.fence if keep_fence else ""
+        self.fence_inherited = bool(self.fence)
         self.line, self.par_runs, self.par_open = "", 0, False
         self._prev_blank, self._indented = False, False
+        self.block_cont = False
+        self.dquotes = 0
 
     def _snap(self) -> tuple:
-        return (self.fence, self.line, self.par_runs, self.par_open, self._prev_blank, self._indented)
+        return (self.fence, self.line, self.par_runs, self.par_open, self._prev_blank, self._indented,
+                self.fence_inherited, self.block_cont, self.dquotes)
 
     def _restore(self, snap: tuple) -> None:
-        self.fence, self.line, self.par_runs, self.par_open, self._prev_blank, self._indented = snap
+        self.fence, self.line, self.par_runs, self.par_open, self._prev_blank, self._indented, \
+            self.fence_inherited, self.block_cont, self.dquotes = snap
 
     def _track(self, text: str) -> str:
         """Follow the answer text that has gone out: the open code fence (``` or ~~~), the current line, the runs of
-        backticks the current paragraph holds, and whether the run that opened the last one ended its line.
-        Returns the text."""
+        backticks the current paragraph holds, whether the run that opened the last one ended its line, and the
+        unescaped double quotes of the finished lines. Returns the text."""
         parts = text.split("\n")
         for k, part in enumerate(parts):
             if k < len(parts) - 1:
                 line, self.line = self.line + part, ""
+                self.dquotes += len(_DQUOTE.findall(line))
                 s = line.lstrip()
                 was_fenced = bool(self.fence)
                 if self.fence:
                     # CommonMark: a fence closes only against a line of at least as many of the same character as
                     # opened it, with no trailing non-whitespace text (so ``` inside ```` or ```python cannot close it).
                     run = len(s) - len(s.lstrip(self.fence[0]))
-                    if run >= len(self.fence) and not s[run:].strip():
-                        self.fence = ""
+                    closes = run >= len(self.fence) and not s[run:].strip()
+                    if closes and (not self.fence_inherited or self.block_cont):
+                        # the thinking's block, picked up by the answer and closed where it wrote it. A bare marker
+                        # after a line of the answer's own prose opens a block of its own instead.
+                        self.fence, self.fence_inherited = "", False
+                    elif s[:3] in ("```", "~~~"):
+                        # the answer opens a block of its own -- another character, or a marker behind which the
+                        # thinking's abandoned fence was: this one is the model's, so a call inside is an example
+                        opener = len(s) - len(s.lstrip(s[0]))
+                        if (s[0] * 3) not in s[opener:]:
+                            self.fence, self.fence_inherited = s[0] * opener, False
                 elif s[:3] in ("```", "~~~"):
                     run = len(s) - len(s.lstrip(s[0]))
                     if (s[0] * 3) not in s[run:]:
-                        self.fence = s[0] * run
+                        self.fence, self.fence_inherited = s[0] * run, False
                 elif not s:
                     self.par_runs, self.par_open = 0, False   # a paragraph ends here
                 else:
@@ -1348,6 +1379,10 @@ class CodeTracker:
                     self.par_runs += runs
                     if runs:                                  # a line without backticks does not move the last run
                         self.par_open = line.endswith("`")
+                if self.fence_inherited and s:
+                    # a line of the block the answer picked up, or a line of the answer's own prose: only the first
+                    # lets a bare marker behind it close the thinking's block
+                    self.block_cont = line[:1].isspace()
                 # An indented (four spaces or a tab) code block starts after a blank line and runs until a line that is
                 # not indented; a call written in one is an example, not a call.
                 if was_fenced or self.fence:
@@ -1380,9 +1415,11 @@ class CodeTracker:
         """The current line is part of an indented code block: four spaces or a tab, after a blank line or another such line."""
         return (self._prev_blank or self._indented) and self.line.startswith(("    ", "\t"))
 
-    def _in_code(self) -> bool:
-        """The text so far leaves the next character inside a code fence, an indented code block, or inline code."""
-        if self.fence or self._in_indented_block():
+    def _in_code(self, fences: bool = True) -> bool:
+        """The text so far leaves the next character inside a code fence, an indented code block, or inline code. A
+        fence the thinking left open does not count: that one is for pairing the answer's fence lines, and a call after
+        it is the model's own."""
+        if (fences and self.fence and not self.fence_inherited) or self._in_indented_block():
             return True
         line_runs = self._backtick_runs(self.line)
         if self.par_runs % 2 == 1 and self.par_open:
@@ -1391,14 +1428,23 @@ class CodeTracker:
 
 def ends_in_a_quote(parser) -> bool:
     """The answer so far ends just inside a quote the model opened: one quote character whose count on its line is
-    odd, from the parser's `line` (a parser without one never ends in a quote). A turn-end marker coming there is
-    the text the model writes about, not the end of its turn."""
+    odd. A quote that closes one, as at the end of an answer wrapped in quotes, opens nothing: a quote right after `.`,
+    `!` or `?`, or a double quote after other text or alone on its line that pairs the answer's unescaped double
+    quotes. After a space, a tab, `(`, `[`, `{`, `:`, `=` or `,` the line's own count decides, whatever came before.
+    From the parser's `line` and `dquotes` (a parser without a `line` never ends in a quote). A turn-end marker coming
+    inside the quote is the text the model writes about, not the end of its turn."""
     line = getattr(parser, "line", "")
     if not line or line[-1] not in ('"', "'", "`"):
         return False
     quote = line[-1]
     if len(line) - len(line.rstrip(quote)) != 1:
         return False                                          # ``` or "" is no opening quote
+    before = line[-2:-1]
+    if quote != "`" and before in (".", "!", "?"):
+        return False                                          # it closes the sentence's quote
+    if (quote == '"' and before not in (*_QUOTE_OPENERS, "=", ",")
+            and (getattr(parser, "dquotes", 0) + len(_DQUOTE.findall(line))) % 2 == 0):
+        return False                                          # it closes a quote an earlier line opened
     return line.count(quote) % 2 == 1
 
 
@@ -1413,8 +1459,11 @@ class OutputParser(CodeTracker):
         self.schemas = {t.get("name"): t for t in tools or []}
         # stream_tools: also report a call while it is written ("tool_start", "tool_args" pieces) before "tool_call"
         self.stream_tools = stream_tools
-        self._reset_track()          # code fence, current line, backtick runs and indented-block state
+        self._reset_track()          # code fence, current line, backtick runs, indented-block state, double quotes
         self._reset_scan()
+
+    trim_newlines = True        # newlines after </think> and before a call are not the answer's text (those after a call never are)
+    call_in_reasoning = True    # a call written inside the thinking ends it (Qwen's own parsers take one)
 
     _call_parts: list[str] | None = None
     _call_has_end: bool = False
@@ -1679,7 +1728,7 @@ class OutputParser(CodeTracker):
         if after[0] == before:                    # the tag inside a pair of quotes
             return True
         # only a quote that opens a quotation quotes the tag; one that closes a sentence precedes the real end
-        opens = context[-2:-1] in ("", " ", "\t", "\n", "(", "[", "{", ":")
+        opens = context[-2:-1] in ("", "\n", *_QUOTE_OPENERS)
         return opens and after[0] not in "\r\n"
 
     def _hold(self, text: str, tags: tuple[str, ...]) -> int:
@@ -1728,7 +1777,7 @@ class OutputParser(CodeTracker):
         while True:
             if self.state == "reasoning":
                 i = self.buf.find(THINK_END)
-                c = self.buf.find(CALL_START)
+                c = self.buf.find(CALL_START) if self.call_in_reasoning else -1
                 if 0 <= c and (i < 0 or c < i):
                     # A call the model wrote inside its thinking ends the thinking, as Qwen's own parsers take one:
                     # at the start of a line, outside code, with the `\n<function=` behind it. A tag the thinking
@@ -1751,7 +1800,7 @@ class OutputParser(CodeTracker):
                     self._reset_track()
                     continue
                 if i < 0:
-                    keep = self._hold(self.buf, (THINK_END, CALL_START))
+                    keep = self._hold(self.buf, (THINK_END, CALL_START) if self.call_in_reasoning else (THINK_END,))
                     if len(self.buf) > keep:
                         out.append(self._reasoning(self.buf[:len(self.buf) - keep]))
                         self.buf = self.buf[len(self.buf) - keep:]
@@ -1769,9 +1818,11 @@ class OutputParser(CodeTracker):
                 if i:
                     out.append(self._reasoning(self.buf[:i]))
                 self.buf = self.buf[i + len(THINK_END):]
-                self.state, self.lead = "content", True
+                self.state, self.lead = "content", self.trim_newlines
                 # The answer's own text starts here; a fence the thinking ended inside still holds it, so the
-                # answer's fence lines pair up as the model wrote them.
+                # answer's fence lines pair up as the model wrote them. `</think>` ends the thinking's last line: a
+                # closing fence written right before it ("```</think>") closes.
+                self._track("\n")
                 self._reset_track(keep_fence=True)
             elif self.state == "content":
                 if self.lead:                                   # newlines after </think> or a call
@@ -1784,13 +1835,17 @@ class OutputParser(CodeTracker):
                 if i < 0:
                     # hold a partial tag and the newlines before it: a following tool call drops them
                     j = len(self.buf) - self._hold(self.buf, (CALL_START,))
-                    while j > 0 and self.buf[j - 1] == "\n":
+                    while self.trim_newlines and j > 0 and self.buf[j - 1] == "\n":
                         j -= 1
                     if j > 0:
                         out.append(Event("content", self._track(self.buf[:j])))
                         self.buf = self.buf[j:]
                     return out
-                # an opener inside a code fence or inline code is a quoted example: text, decided by the text before it
+                # an opener inside a code fence or inline code is a quoted example: text, decided by the text before it.
+                # A fence the thinking left open quotes nothing in the answer: a thinking cut inside a code block (at
+                # its budget, or by the model) is followed by a real call far more often than the answer goes on in
+                # that block to quote one, and the call went out as text (the agent stopped there). The answer's own
+                # block, or a fence it closed after writing a line of the thinking's, counts again.
                 snap = self._snap()
                 self._track(self.buf[:i])
                 in_code = self._in_code()
@@ -1807,8 +1862,8 @@ class OutputParser(CodeTracker):
                     out.append(Event("content", self._track(self.buf[:i + len(CALL_START)])))
                     self.buf = self.buf[i + len(CALL_START):]
                     continue
-                if i and self.buf[:i].strip():
-                    out.append(Event("content", self._track(self.buf[:i].rstrip("\n"))))
+                if i and (self.buf[:i].strip() or not self.trim_newlines):
+                    out.append(Event("content", self._track(self.buf[:i].rstrip("\n") if self.trim_newlines else self.buf[:i])))
                 self.buf = self.buf[i + len(CALL_START):]
                 self.state = "call"
                 self._call_has_end = CALL_END in self._buf

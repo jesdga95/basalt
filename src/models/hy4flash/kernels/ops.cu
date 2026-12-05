@@ -7,6 +7,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -67,11 +68,13 @@ __global__ void wsum_kernel(const float* const* __restrict__ rows, const float* 
     out[(size_t) t * n + i] = acc;
 }
 
+template <int N>
 struct PutWords {
-    int w[kPutWords];
+    int w[N];
 };
 
-__global__ void put_words_kernel(const PutWords s, int* dst, int n) {
+template <int N>
+__global__ void put_words_kernel(const PutWords<N> s, int* dst, int n) {
     for (int i = threadIdx.x; i < n; i += blockDim.x) dst[i] = s.w[i];
 }
 
@@ -357,10 +360,19 @@ void weighted_sum_window(const float* const* rows, const float* w, int n_tok, in
 }
 
 void put_words(const void* src, void* dst, int n_words, void* stream) {
-    if (n_words < 1 || n_words > kPutWords) throw std::invalid_argument("put_words: n_words");
-    PutWords s;
-    std::memcpy(s.w, src, (size_t) n_words * 4);
-    put_words_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(s, (int*) dst, n_words);
+    if (n_words < 1) throw std::invalid_argument("put_words: n_words");
+    if (n_words <= kPutWords) {
+        PutWords<kPutWords> s;
+        std::memcpy(s.w, src, (size_t) n_words * 4);
+        put_words_kernel<kPutWords><<<1, 256, 0, (cudaStream_t) stream>>>(s, (int*) dst, n_words);
+        return;
+    }
+    for (int w0 = 0; w0 < n_words; w0 += kPutWordsWide) {   // a batch window's plan: launches of the wide parameter block
+        const int n = std::min(kPutWordsWide, n_words - w0);
+        PutWords<kPutWordsWide> s;
+        std::memcpy(s.w, (const int*) src + w0, (size_t) n * 4);
+        put_words_kernel<kPutWordsWide><<<1, 1024, 0, (cudaStream_t) stream>>>(s, (int*) dst + w0, n);
+    }
 }
 
 void wait_word_mark(const uint32_t* word, uint32_t value, uint32_t* mark, void* stream) {

@@ -10,6 +10,7 @@
 #include "basalt/platform/process.hpp"
 #include "basalt/platform/system.hpp"
 #include "basalt/program/grammar/tool_form.hpp"
+#include "basalt/program/model_registry.hpp"
 #include "basalt/program/options.hpp"
 
 #include <cstdio>
@@ -23,7 +24,7 @@ namespace {
 // Resolves the registered adapter for the pack at `path`. When `quiet` is true, errors leave `adapter` null without
 // logging (used when `-h`/`--help` also appears in argv and may be a help request rather than a flag value).
 std::optional<int> resolve_adapter(const std::string& path, const model::ModelAdapter*& adapter,
-                                   std::string& model_name, std::string& community_quant, bool quiet = false) {
+                                   program::PackIdentity& identity, bool quiet = false) {
     basalt::core::ModelFile file;
     std::string err;
     if (!file.open(path, err) || !file.load_meta(err)) {
@@ -40,14 +41,13 @@ std::optional<int> resolve_adapter(const std::string& path, const model::ModelAd
         basalt::log::error("basalt", "--model: %s", model::unavailable_architecture(name).c_str());
         return 2;
     }
-    model_name = kv != nullptr ? adapter->model_name(*kv) : "";
-    community_quant = adapter->community_quant(file.meta());
+    identity = program::identify_pack(file);
     return std::nullopt;
 }
 
 // The architecture named in the file --model gives; empty without one. An exit code when it cannot be used.
 std::optional<int> find_model(int argc, char** argv, const model::ModelAdapter*& adapter,
-                              std::string& model_name, std::string& community_quant) {
+                              program::PackIdentity& identity) {
     std::string path;
     bool saw_help = false;
     for (int i = 1; i < argc; ++i) {
@@ -59,7 +59,7 @@ std::optional<int> find_model(int argc, char** argv, const model::ModelAdapter*&
         }
     }
     if (path.empty()) return std::nullopt;
-    return resolve_adapter(path, adapter, model_name, community_quant, saw_help);
+    return resolve_adapter(path, adapter, identity, saw_help);
 }
 
 // What the flags left unset: each id is the pack's own token.
@@ -94,6 +94,7 @@ void pack_tokens(const model::ModelAdapter& adapter, CommonOptions& o) {
             if (const int64_t id = id_of(name); id >= 0) o.eos_ids.push_back(id);
     if (!o.turn_token_given) o.turn_token = id_of(names.turn);
     if (!names.reply_role.empty()) o.reply_role_token = id_of(names.reply_role);
+    if (!names.system_role.empty()) o.system_role_token = id_of(names.system_role);
     if (!o.image_pad_given) o.image_pad_id = id_of(names.image_pad);
     if (!names.video_pad.empty()) o.video_pad_id = id_of(names.video_pad);
 }
@@ -109,6 +110,13 @@ std::optional<int> start(int argc, char** argv, std::unique_ptr<CommonOptions>& 
         std::printf("v%s\n", BASALT_VERSION);
         return 0;
     }
+    if (argc == 2 && std::strcmp(argv[1], "--list-flags") == 0) {   // the server's flag check: before anything touches CUDA
+        static const char* const kFlags[] = {
+#include "engine_flags.inc"
+        };
+        for (const char* flag : kFlags) std::printf("%s\n", flag);
+        return 0;
+    }
     if (argc >= 2 && std::strcmp(argv[1], "serve") == 0) return serve_subcommand(argc, argv);
     basalt::platform::install_crash_handler();
     // if memory runs out the kernel ends this process first, not the rest of the machine
@@ -121,13 +129,12 @@ std::optional<int> start(int argc, char** argv, std::unique_ptr<CommonOptions>& 
     // later (`kLazyKernelsMib`).  CUDA_MODULE_LOADING=EAGER restores the up-front load; batched serving sets it (below).
     const bool module_loading_set = std::getenv("CUDA_MODULE_LOADING") != nullptr;
     if (!module_loading_set) basalt::platform::set_env("CUDA_MODULE_LOADING", "LAZY");
-    std::string model_name, community_quant;
-    if (const auto code = find_model(argc, argv, adapter, model_name, community_quant)) return *code;
+    program::PackIdentity identity;
+    if (const auto code = find_model(argc, argv, adapter, identity)) return *code;
     auto fill_adapter_meta = [&](CommonOptions& opts) {
         opts.arch = adapter->arch();
-        opts.model_name = model_name;
-        opts.community_kv = adapter->community_kv();
-        opts.community_quant = community_quant;
+        opts.model_name = identity.known ? identity.model : "";   // empty: the bench writes no community row
+        opts.community_kv = identity.community_kv;
         opts.quality_flags = adapter->quality_flags();
         opts.quality_window = adapter->quality_window();
     };
@@ -136,7 +143,7 @@ std::optional<int> start(int argc, char** argv, std::unique_ptr<CommonOptions>& 
     if (const auto code = parse_options(argc, argv, *out, adapter)) return *code;
     // If another flag masked --model during the pre-scan, resolve now and re-parse into the adapter's options object.
     if (adapter == nullptr && !out->model.empty()) {
-        if (const auto code = resolve_adapter(out->model, adapter, model_name, community_quant)) return *code;
+        if (const auto code = resolve_adapter(out->model, adapter, identity)) return *code;
         out = adapter->make_options();
         fill_adapter_meta(*out);
         if (const auto code = parse_options(argc, argv, *out, adapter)) return *code;

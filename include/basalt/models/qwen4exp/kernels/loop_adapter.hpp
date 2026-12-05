@@ -173,6 +173,18 @@ void loop_lora_add(const float* x, int x_ld, float* y, int y_ld, int pass, int64
 void loop_lora_add_f16(const uint16_t* x_f16, int x_ld, float* y, int y_ld, int pass, int64_t layer,
                        LoopTarget target, int n_tok, void* stream);
 
+/// Same as `loop_lora_add`, accumulating into BF16 (`uint16_t`) output rows `y_bf16` (prefill int8/BF16 path).
+void loop_lora_add_bf16(const float* x, int x_ld, uint16_t* y_bf16, int y_ld, int pass, int64_t layer,
+                        LoopTarget target, int n_tok, void* stream);
+
+/// Same as `loop_lora_add_bf16`, reading IEEE FP16 (`uint16_t`) activations `x_f16`.
+void loop_lora_add_f16_to_bf16(const uint16_t* x_f16, int x_ld, uint16_t* y_bf16, int y_ld, int pass, int64_t layer,
+                               LoopTarget target, int n_tok, void* stream);
+
+/// Same as `loop_lora_add_bf16`, reading per-row scaled symmetric int8 activations (`x_i8[t, k] * x_scales[t]`).
+void loop_lora_add_i8_to_bf16(const int8_t* x_i8, const float* x_scales, int x_ld, uint16_t* y_bf16, int y_ld,
+                              int pass, int64_t layer, LoopTarget target, int n_tok, void* stream);
+
 /// Batched GDN alpha/beta epilogue for `n_tok` rows:
 ///   gate_out[t, h] = softplus(alpha[t, h] + dt[h]) * ssm_a[h]
 ///   beta_out[t, h] = sigmoid(beta[t, h])

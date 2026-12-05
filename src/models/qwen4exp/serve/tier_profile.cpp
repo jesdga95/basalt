@@ -1,6 +1,6 @@
 // src/models/qwen4exp/serve/tier_profile.cpp - tier profile operations.
 #include "basalt/models/qwen4exp/shared_names.hpp"
-#include "qfn_state.hpp"
+#include "qfn_engine.hpp"
 
 #include <functional>
 
@@ -8,7 +8,7 @@ namespace basalt::models::qwen4exp::serve {
 
 // write the learned profile (between requests and at QUIT: a prompt's lent slots are back by then).  A swap
 // still in flight counts as done - its expert is resident once the copy lands.  `why`: for the log.
-void QfnRuntime::save_profile(const char* why) {
+void QfnEngine::save_profile(const char* why) {
     if (heat.empty()) return;
     std::vector<uint8_t> resident(host_res.size(), 0);
     for (size_t i = 0; i < host_res.size(); ++i) resident[i] = host_res[i] >= 0;
@@ -29,7 +29,7 @@ void QfnRuntime::save_profile(const char* why) {
 // the routing counts, the round counter and the draft policy start again; the session's cached prompts are
 // dropped; the adaptive tier's settings apply to the requests that follow.  Only slots whose expert differs
 // are copied, in rounds of as many as the RAM copy has free places for.
-bool QfnRuntime::probe_adapt(const std::string& cmd, std::string& e) {
+bool QfnEngine::probe_adapt(const std::string& cmd, std::string& e) {
     const auto t0 = Clock::now();
     if (drive.d.usage.empty() || !adapt_fast || host_res.empty()) {
         e = "PROBE adapt: needs the adaptive tier on the main card (--adapt-every and --adapt-swaps above 0, "
@@ -122,8 +122,6 @@ bool QfnRuntime::probe_adapt(const std::string& cmd, std::string& e) {
         e = std::string("PROBE adapt: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }
-    // the cells a longer prompt backed go back to the expert cache first: the slots it had at READY
-    if (!kv_release(ss, 0, e)) { e = "PROBE adapt: " + e; return false; }
     // the main card: an expert leaving a slot without a RAM place takes a free one first (as a round's swap)
     const auto& lay = basalt::kernels::cpu::expert_layout();
     const int64_t live_slots = xcache.slots();
@@ -273,18 +271,8 @@ bool QfnRuntime::probe_adapt(const std::string& cmd, std::string& e) {
     ba_win = 0;
     xq_saturated = false;
     prof_rank = rank_new;
-    (*policy) = basalt::spec::DraftPolicy(S, 0.03, false);
-    (*bpolicy) = basalt::spec::DraftPolicy(S, 0.03, false);
-    // a request after this reads its whole prompt
-    ckd_finish();
-    live.clear();
-    live_imgs.clear();
-    live_ok = false;
-    checks.clear();
-    for (BSlot& sl : bs)
-        if (!sl.active) sl.cached = false;
-    (void) conversations->take_reuse(rsp);
-    while (conversations->size() > 0) (void) conversations->take(0);
+    // (the shared engine's conversations stay as they are: their cells and running state do not depend on where the experts
+    // sit; only the policy and routing counts above start again, and the cells every session backed past READY stay backed)
     o.adapt_every = every;
     o.adapt_swaps = swaps_n;
     o.adapt_decay = decay;
@@ -294,6 +282,29 @@ bool QfnRuntime::probe_adapt(const std::string& cmd, std::string& e) {
                 every, swaps_n, (double) decay, (long long) moved, (long long) peer_moved, (long long) kept,
                 std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
     return true;
+}
+
+
+// PROBE set share=F: the CPU pool's share of a prompt's streamed experts; PROBE adapt: above
+basalt::model::Result QfnEngine::probe_command(const std::string& line) {
+    std::string e;
+    if (line.rfind("PROBE set ", 0) == 0) {
+        std::istringstream kvs(line.substr(10));
+        for (std::string kv; kvs >> kv;) {
+            const size_t eq = kv.find('=');
+            const std::string key = eq == std::string::npos ? kv : kv.substr(0, eq);
+            const double v = eq == std::string::npos ? -1.0 : std::atof(kv.c_str() + eq + 1);
+            if (key == "share" && v >= 0 && v <= 1) sp.set_cpu_share(v);
+            else return {basalt::model::Status::Error, "PROBE: bad setting " + kv};
+        }
+        return {};
+    }
+    if (line == "PROBE adapt" || line.rfind("PROBE adapt ", 0) == 0) {
+        ba_join();
+        if (!probe_adapt(line, e)) return {basalt::model::Status::Error, e};
+        return {};
+    }
+    return {basalt::model::Status::NotImplemented, "PROBE: expected PROBE rates, PROBE set or PROBE adapt"};
 }
 
 }  // namespace basalt::models::qwen4exp::serve

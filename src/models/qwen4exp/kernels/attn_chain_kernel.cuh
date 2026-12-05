@@ -1,22 +1,33 @@
 namespace mkc {
 
-constexpr int NJ = 10;   // uint4 of bf16 per lane in a 2560-wide alpha/beta row
+// the model's widths: MID_N the hidden size, MID_HV the GDN value heads (16 key heads of 128); MID_TUNED keeps the
+// full grid's tuned tile split (built for 2560 / 48), else every grid deals the tiles round-robin
+#ifndef MID_N
+#define MID_N 2560
+#define MID_HV 48
+#define MID_TUNED 1
+#endif
+#ifndef MID_SPLIT
+#define MID_SPLIT -1
+#endif
+constexpr int NJ = MID_N / 256;   // uint4 of bf16 per lane in an alpha/beta row
 // XT: a window's rows; RXT: the recurrence's q/k/v rows staged at a time (a wider window stages its second half after
 // the first half's tokens)
 constexpr int CT = 512, XT = kMidChainMaxT, RXT = 4, SMEM_MAX = 101376;
 static_assert(XT <= 2 * RXT, "the recurrence stages at most two halves");
 // ---- pair
-// the projections' types are per layer: Q8_0 8, Q4_K 12, Q5_K 13, Q6_K 14, IQ3_S 21, IQ4_XS 23 (sb_bytes: a
-// 256-value super-block's bytes; Q8_0 is eight 34-byte blocks)
-constexpr int P_NIN = 2560, P_NQ = 10240, P_NZ = 6144, P_NTQ = P_NQ / 16, P_NT = P_NTQ + P_NZ / 16;
+// the projections' types are per layer: Q8_0 8, Q4_K 12, Q5_K 13, Q6_K 14, IQ3_S 21, IQ4_XS 23, the int8-row form
+// kNativeI8Row (sb_bytes: a 256-value super-block's bytes; Q8_0 is eight 34-byte blocks, the int8-row form 256 codes)
+constexpr int R_HV = MID_HV, R_HK = 16;
+constexpr int P_NIN = MID_N, P_NQ = 2 * R_HK * S + R_HV * S, P_NZ = R_HV * S, P_NTQ = P_NQ / 16, P_NT = P_NTQ + P_NZ / 16;
 constexpr int P_SLOTS = 4, OFF_PRED = 87040;   // the ring: up to 4 slots of the layer's larger tile below OFF_PRED
 // ---- rec
-constexpr int R_HV = 48, R_HK = 16, R_C = 2 * R_HK * S + R_HV * S, R_ZV = R_HV * S, R_CTA0 = 122;   // [0, 64 KB): the head's state tile
+constexpr int R_C = 2 * R_HK * S + R_HV * S, R_ZV = R_HV * S, R_CTA0 = 170 - R_HV;   // [0, 64 KB): the head's state tile
 // ---- out
 // out: the tile [0, 16 * row stride), red after it, x staged after red where it fits below OFF_PERM
-constexpr int O_Q8_SMEM_CH = 9;   // Q8_0 out: 512-value chunks of a row kept in smem (of 12)
+constexpr int O_NIN = R_HV * S, O_NOUT = MID_N, O_NLW = 24;
+constexpr int O_Q8_SMEM_CH = O_NIN / 512 < 9 ? O_NIN / 512 : 9;   // Q8_0 out: 512-value chunks of a row kept in smem
 // red holds rc columns per row: 4 for windows of up to RXT rows, else 8
-constexpr int O_NIN = 6144, O_NOUT = 2560, O_NLW = 24;
 __host__ __device__ constexpr int o_rc(int rows) { return rows <= RXT ? 4 : 8; }
 __host__ __device__ constexpr int o_redb(int rc) { return O_NLW * 16 * rc * 4; }
 // ---- permanent tail: barriers + the IQ3_S grid
@@ -109,9 +120,12 @@ struct RecS {   // rec_rank's RecSmem with q/k/v for RXT tokens at a time, the a
     DecRecArgs a;
 };
 constexpr int OFF_REC = (OFF_PERM - (int) sizeof(RecS)) & ~127;
-static_assert(OFF_REC >= 16 * 5040, "rec above the largest out tile (Q6_K)");
+static_assert(OFF_REC >= 16 * (O_NIN / 256) * 210, "rec above the largest out tile (Q6_K)");
 static_assert(OFF_REC >= 16 * one_row_stride(O_Q8_SMEM_CH * 2 * 272), "rec above the Q8_0 out tile");
 static_assert(make_geo(14, 14, 14, 8).ox <= OFF_PERM && make_geo(8, 8, 8, 8).ox <= OFF_PERM, "8-column red below the tail");
+// the int8-row form's out tile whole in smem below rec (the 2048-wide build; a wider one runs the unfused kernels)
+constexpr bool I8ROW_FITS = OFF_REC >= 16 * one_row_stride((O_NIN / 256) * 256) &&
+                            make_geo(kNativeI8Row, kNativeI8Row, kNativeI8Row, 8).ox <= OFF_PERM;
 
 extern __shared__ __align__(128) char sm_dyn[];
 // weight copies: L2 evict-first policy (read once per layer; keeps the kernel's code and the activations in L2)
@@ -201,6 +215,12 @@ __device__ __forceinline__ PSplit p_split(int b, int G, int prt) {
         const int nn = R_CTA0, nzt = P_NT - P_NTQ, pz = nzt / nn, ez = nzt % nn;   // CTAs [Q3_0, Q3_0 + ez) take one more z
         const int xb = b < Q3_0 ? 0 : b < Q3_0 + ez ? b - Q3_0 : ez;
         return {fq, 1, nq + pz + (b >= Q3_0 && b < Q3_0 + ez ? 1 : 0), P_NTQ + b * pz + xb, nq};
+    }
+    if (prt == -4) {   // qkv on every CTA, z on the non-rec CTAs after their qkv (the extras on the CTAs with fewer qkv tiles)
+        const int pq = P_NTQ / G, eq = P_NTQ % G, nq = pq + (b < eq ? 1 : 0), fq = b * pq + (b < eq ? b : eq);
+        if (b >= G - R_HV) return {fq, 1, nq, 0, nq};
+        const int nn = G - R_HV, nzt = P_NT - P_NTQ, pz = nzt / nn, ez = nzt % nn, zb = nn - 1 - b;
+        return {fq, 1, nq + pz + (zb < ez ? 1 : 0), P_NTQ + zb * pz + (zb < ez ? zb : ez), nq};
     }
     if (prt == -2) {
         if (b >= R_CTA0 && b < R_CTA0 + R_HV) return {0, 1, 0, 0, 0};

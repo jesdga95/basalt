@@ -55,6 +55,7 @@ struct SamplerParams {
     float penalty_present = 0.0f;
     uint64_t seed = 0;           // drives Philox, which is counter-based on (seed, token index)
     uint64_t counter = 0;        // absolute draw index of row 0; advance across decode calls
+    const int32_t* row_offsets = nullptr;   // optional device array [n_tokens] of draw offsets (tree depth) instead of row index
     bool greedy = false;
     const float* logit_bias = nullptr;   // optional device array [n_vocab] added to the logits first; -inf bans
     int* top_ids = nullptr;      // optional device array [n_tokens][n_top]: the sampled path's kept list, best first,
@@ -103,6 +104,16 @@ void sample_tokens_probe(const float* logits, int n_tokens, int n_vocab, const i
 void sample_tokens_split(int split, const float* logits, int n_tokens, int n_vocab, const int* history,
                          int history_len, const SamplerParams& p, int* out, const int* query, int n_query, float* qprob,
                          void* stream);
+
+// One launch for the sampled rows of a batch window, each row its own SamplerParams (seed, draw counter, top_k, penalties
+// ..) and so bit for bit the one-row sample_tokens call of that row: `host_params` (copied to the stream; it must stay readable until the call returns) is one entry per row, row t
+// reads logits[t], history[t] (a row whose params carry penalty_last_n 0 ignores it) and writes out[t].  A greedy row (or
+// temperature <= 0) is left to the caller.  sample_rows_supported says (from the host copy of the params) whether the
+// launch can take these rows: no more than the split's rows, a list of 32 or fewer, no drawn drafts, the stream not
+// capturing; when false the caller samples row by row.
+bool sample_rows_supported(const SamplerParams* host, int n_rows, int n_vocab, void* stream);
+void sample_rows_sorted(const float* logits, int n_rows, int n_vocab, const int* history, int history_len,
+                        const SamplerParams* host_params, int* out, void* stream);
 
 // The wide path's buffers on `stream` (about 16 bytes per vocabulary entry plus the sort's), made now: false when the
 // memory cannot be had.  A request that samples a list longer than 64 entries reserves them before its first window.

@@ -31,10 +31,34 @@ void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx
                       bool skip_identity = false);   ///< nothing written when every query's selection is the identity
                                                      ///< (n_kv <= width: the top-k reads no score)
 
+/// qsa_block_scores for a 256-wide indexer head (Qwen4-MoE): the same scores, a lane holding eight dimensions; qsa_block_scores
+/// and qsa_block_scores_seg call it for that geometry.
+void qsa_block_scores_wide(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
+                           int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks);
+
 /// The same scores on tensor cores (3xTF32, FP32-level accuracy but another summation order: not bitwise; the tail
 /// block n_bid is the warp kernel's arithmetic). For the prompt path; false (nothing launched) on another geometry.
 bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
                          int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks);
+
+/// The same scores in BF16 MMA (adapted from NInfer's indexer scorer; the prompt path's): BF16 operands, FP32
+/// accumulation, so a near-tie can select differently from the FP32 scorers; the tail block n_bid is the warp kernel's
+/// arithmetic. False (nothing launched) on another geometry or a card without tensor cores.
+/// Whether qsa_block_scores_bf16 runs on the current device for these shapes (it opts in its shared memory once per device).
+bool qsa_block_scores_bf16_ready(const QsaShapes& s);
+bool qsa_block_scores_bf16(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
+                           int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks);
+
+/// The prompt path's top-k as a partitioned radix select (adapted from NInfer's indexer select; qsa_topk_part.cu):
+/// the same ids as qsa_block_topk (block keys are unique: score order over the block index). Each 4096-block partition
+/// keeps its best blocks, a query of several partitions then selects among them; `scratch` holds those candidates
+/// (qsa_block_topk_part_scratch_bytes for the whole call; a smaller scratch runs the call a slice of queries at a time,
+/// none is needed within one partition). False (nothing launched) for another geometry, past 16 partitions, or a
+/// scratch too small for one query.
+uint64_t qsa_block_topk_part_scratch_bytes(int64_t nq, int64_t max_blocks);
+bool qsa_block_topk_part(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
+                         const QsaShapes& s, int32_t* ids, void* scratch, uint64_t scratch_bytes, void* stream,
+                         int64_t active_blocks);
 
 /// ids [nq, cap] (cells, ascending); `cap` >= the largest selection width.
 void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
