@@ -170,8 +170,9 @@ int cache_size(Context& context) {
             pf.pin = o.resident_pin;
             pf.expert_bytes = expert_total_bytes;
             pf.cache_room = (uint64_t) std::max<int64_t>((int64_t) free_b - base_b, 0);
-            for (const auto& pr : profile) pf.profile_bytes += basalt::kernels::cpu::expert_layout().blob_bytes(pr.first);
-            pf.profile_slots_bytes = (uint64_t) profile.size() * cache_slot_bytes;
+            pf.profile_blobs.reserve(profile.size());
+            for (const auto& pr : profile)
+                pf.profile_blobs.push_back((int64_t) basalt::kernels::cpu::expert_layout().blob_bytes(pr.first));
             pf.prompt_lends = o.prefill_chunk > 0 && pf_borrow;
             pf.kv_tail_bytes = kv_unbacked;
             pf.peer_exclusive = o.peer_exclusive;

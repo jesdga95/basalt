@@ -32,11 +32,13 @@ int main() {
     check(checkpoint_blocks(63 * MiB, {63 * MiB}, 100 * MiB, 1, 1).pool == 0, "a limit under two checkpoints: no pool");
     check(checkpoint_blocks(63 * MiB, {63 * MiB}, 4096 * MiB, 0, 1).pinned == 0, "checkpoints off");
 
+    // the experts: 17 GiB of them, a profile of 1 GiB blobs that covers them all, 10 GiB of cache room
     PinFacts base;
     base.experts_in_ram = true;
     base.pin = true;
     base.expert_bytes = 17 * GiB;
     base.cache_room = 10 * GiB;
+    base.profile_blobs.assign(17, (int64_t) GiB);
     base.ram_known = true;
     base.pinnable = 64 * GiB;
     base.ram_reserve = 2 * GiB;
@@ -48,10 +50,20 @@ int main() {
     tail.kv_tail_bytes = 3 * GiB;
     check(pinned_after_cache(tail).experts == 10 * GiB, "the elastic KV's tail keeps its experts in RAM without a prompt loan");
     tail.prompt_lends = true;
-    check(pinned_after_cache(tail).experts == 17 * GiB, "the tail and the loan together, no more than the cache");
-    PinFacts prof = base;
-    prof.profile_slots_bytes = 4 * GiB;
-    check(pinned_after_cache(prof).experts == 13 * GiB, "a short profile fills fewer slots than there is room for");
+    check(pinned_after_cache(tail).experts == 17 * GiB, "the tail and the loan together, no more than the cache holds");
+    // a short profile of mixed sizes: 2 GiB of experts, which slots of the largest blob would take 4 GiB for
+    PinFacts shortp = base;
+    shortp.profile_blobs = {(int64_t) GiB, (int64_t) (GiB / 4), (int64_t) (GiB / 4), (int64_t) (GiB / 4), (int64_t) (GiB / 4)};
+    check(pinned_after_cache(shortp).experts == 15 * GiB, "a short profile: only its experts are held, not the slots' room");
+    shortp.kv_tail_bytes = 5 * GiB;
+    check(pinned_after_cache(shortp).experts == 17 * GiB, "a loan takes back no more than the cache holds");
+    PinFacts none = base;
+    none.profile_blobs.clear();
+    check(pinned_after_cache(none).experts == 17 * GiB, "no profile: nothing is filled at the start, the whole copy is kept");
+    PinFacts ranked = base;
+    ranked.cache_room = 3 * GiB;
+    ranked.profile_blobs = {(int64_t) GiB, (int64_t) GiB, (int64_t) (2 * GiB), (int64_t) (GiB / 2)};
+    check(pinned_after_cache(ranked).experts == 15 * GiB, "the fill stops at the first blob past the room, in profile order");
     PinFacts budget = lend;
     budget.resident_budget = 2 * GiB;
     check(pinned_after_cache(budget).experts == 2 * GiB, "a resident budget bounds the copy");
@@ -65,8 +77,8 @@ int main() {
     peer.peer_room = 3 * GiB;
     check(pinned_after_cache(peer).experts == 4 * GiB, "experts only the peer holds have no RAM copy");
     peer.peer_room = 20 * GiB;
-    peer.profile_bytes = 12 * GiB;
-    check(pinned_after_cache(peer).experts == 5 * GiB, "the peer holds no more than the profile fills it with");
+    peer.profile_blobs.assign(12, (int64_t) GiB);
+    check(pinned_after_cache(peer).experts == 5 * GiB, "the peer holds no more than the profile fills it with past the cache");
     peer.peer_exclusive = false;
     check(pinned_after_cache(peer).experts == 7 * GiB, "without --peer-exclusive the peer's experts keep their RAM copy");
     PinFacts mmap = base;
