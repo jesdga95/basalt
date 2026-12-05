@@ -30,6 +30,7 @@
 #include "basalt/platform/process.hpp"
 #include "basalt/platform/system.hpp"
 #include "basalt/program/community_row.hpp"
+#include "basalt/program/model_registry.hpp"
 #include "basalt/program/host_rates.hpp"
 #include "basalt/program/engine_session.hpp"
 #include "basalt/program/gpu_select.hpp"
@@ -1563,7 +1564,7 @@ int main(int argc, char** argv) {
         crow.cpu = hw.cpu;
         crow.ram_gbps = hw.ram_gbps;
         crow.os = basalt::platform::host_os_name();
-        crow.quant = info.count("quant") ? info["quant"] : "unknown";
+        crow.quant = info.count("quant") ? info["quant"] : basalt::program::kUnknownLabel;
         crow.prefill_16k_tps = pre_tps[0];
         crow.prefill_64k_tps = pre_tps[1];
         crow.decode_tps = dec_tok / (dec_ms / 1000.0);

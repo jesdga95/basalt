@@ -54,18 +54,6 @@ public:
     int quality_window() const override { return 0; }
 
     // Qwen4-35B-A3B is the 2048-wide shape with routed experts
-    const char* model_name(const core::Json& kv) const override {
-        const core::Json* w = kv.get("qwen4exp.embedding_length");
-        return w != nullptr && w->i64() == 2048 && kv.get("qwen4exp.expert_count") != nullptr ? "Qwen4-35B-A3B" : "Qwen3.8-Flash-Next";
-    }
-
-    // Qwen4-35B-A3B packs round the routed experts to NVFP4 (converted from BF16, RadixArk's NVFP4 or Qwen's FP8) and are
-    // often named without a format word
-    const char* community_quant(const core::Json& meta) const override {
-        const core::Json* kv = meta.get("gguf_kv");
-        return kv != nullptr && std::string(model_name(*kv)) == "Qwen4-35B-A3B" ? "NVFP4" : "";
-    }
-
     std::vector<model::SideTableSpec> side_tables(const model::ModelDesc&) const override {
         return {{model::SideTableSpec::Kind::Ple, "per_layer_token_embd.weight", 0, 0}};
     }

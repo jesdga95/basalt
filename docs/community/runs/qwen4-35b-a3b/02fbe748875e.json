@@ -17,7 +17,7 @@
   "cpu": "Intel Core Ultra 9 275HX, 24 cores",
   "ram_gbps": 74.8,
   "os": "WSL2",
-  "quant": "unknown",
+  "quant": "NVFP4",
   "kv": "int8",
   "prefill_16k_tps": 7021.5,
   "prefill_64k_tps": 7783.3,
