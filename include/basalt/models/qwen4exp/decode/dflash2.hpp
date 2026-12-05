@@ -208,14 +208,17 @@ private:
     Lane lane_[2];
     cudaStream_t own_ = nullptr;   // lane 1's stream
     // lane 0's commit past its pack runs on cs_, beside the draft that follows it; the draft waits for layer l's rows
-    // before its attention reads layer l's ring
+    // before its attention reads layer l's ring.  tail_mu_ guards tail_ and c_pending_: a prompt read (lane 1, beside
+    // lane 0's caller) launches the rest of a forked commit of its own session and waits for it on its stream.
     cudaStream_t cs_ = nullptr;
     cudaEvent_t c_in_ = nullptr;          // the commit's rows packed on the caller's stream
     std::vector<cudaEvent_t> c_layer_;    // the commit's rows in layer l's rings
-    bool c_pending_ = false;              // a commit on cs_ no stream has waited for
-    void join(cudaStream_t s);            // `s` waits for a pending commit, its layers launched first
     struct Tail { int lane = 0, sess = 0, n = 0; int64_t pos = 0; int next = 0; };
+    std::mutex tail_mu_;
     Tail tail_;                           // the forked commit past its fc: norm, then layers next .. on cs_
+    bool c_pending_ = false;              // a forked commit no lane 0 stream has waited for
+    void join(cudaStream_t s);            // `s` (lane 0's caller) waits for a forked commit, its layers launched first
+    void settle(int sess, cudaStream_t s);   // `s` (lane 1's) waits for a forked commit of session `sess`
     /// Commit `t`'s norm (first) and layers below `upto` on `s`; `record` (a forked commit): each layer's event after it.
     void commit_tail(Tail& t, int upto, cudaStream_t s, bool record);
     kernels::wgemm::Workspace dws_;       // the draft's window gemm workspace: past a forked commit's part of lane 0's

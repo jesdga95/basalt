@@ -636,8 +636,13 @@ bool Dflash2Drafter::commit(int lane, int sess, int row0, int n, int64_t pos, cu
         return false;
     }
     Lane& ln = lane_[lane];
-    if (lane == 1) s = own_;
-    join(s);   // a commit still on cs_ is done with lane 0's buffers and its ring cells
+    // a forked commit first: lane 0 reuses its buffers; a prompt read of its session writes cells it may still owe
+    if (lane == 1) {
+        s = own_;
+        settle(sess, s);
+    } else {
+        join(s);
+    }
     const int64_t N = n_embd_, K = tap_ld();
     // the staging is a ring: lane 0's stream is synced each round (take), lane 1's commits return once run, and the rows
     // committed between two syncs are far fewer than the ring holds
@@ -663,6 +668,7 @@ bool Dflash2Drafter::commit(int lane, int sess, int row0, int n, int64_t pos, cu
     Tail t{lane, sess, n, pos, 0};
     // forked, the rest is launched layer by layer from the draft, each just before the draft needs it (join flushes it)
     if (fork) {
+        const std::lock_guard<std::mutex> lock(tail_mu_);
         tail_ = t;
         c_pending_ = true;
     } else {
@@ -747,8 +753,13 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
     if (map_ != nullptr && !ctx_send(anchor, s, err)) return false;
     // a forked commit's rows: each layer's before the attention reads its ring; the commit first, whole, when the block
     // writes cells of its session's rings that the commit writes too
-    bool forked = c_pending_;
-    if (forked && tail_.sess == sess && !cells_apart(tail_.pos, tail_.n, pos, B, cap_)) {
+    bool forked = false, apart = true;
+    {
+        const std::lock_guard<std::mutex> lock(tail_mu_);
+        forked = c_pending_;
+        apart = tail_.sess != sess || cells_apart(tail_.pos, tail_.n, pos, B, cap_);
+    }
+    if (forked && !apart) {
         join(s);
         forked = false;
     }
@@ -792,7 +803,10 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
         gs.causal = c_.causal;
         gs.min_pos = 0;
         if (forked) {   // the commit's rows in this layer's ring
-            commit_tail(tail_, l + 1, cs_, true);
+            {
+                const std::lock_guard<std::mutex> lock(tail_mu_);
+                commit_tail(tail_, l + 1, cs_, true);
+            }
             cudaStreamWaitEvent(s, c_layer_[(size_t) l], 0);
         }
         kernels::gqa_window_attn_segs(qo_, c_.n_head, c_.n_kv, c_.head_dim, &gs, 1, att_scr_, att_cells_, ao_, s, true);
@@ -844,7 +858,10 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
         kernels::dyn_conv2(tmp_, dyn_ + 2 * groups, 4LL * groups, D.base_f + 2 * N, bh_, B, N, c_.conv_group, s, &segs);
         kernels::add_scaled(x_, bh_, nullptr, (int64_t) B * N, s);
     }
-    c_pending_ = false;
+    if (forked) {   // waited for its last layer
+        const std::lock_guard<std::mutex> lock(tail_mu_);
+        c_pending_ = false;
+    }
     // rows 1 .. B - 1: the head's candidates, the selector's projection, one path through them
     wg::norm_pack(x_ + N, norm_, c_.eps, N, D1, act_, xn_, s);
     kernels::native_quantize_q8_1(xn_, hq_, (int) N, D1, s);
@@ -901,10 +918,18 @@ void Dflash2Drafter::commit_tail(Tail& t, int upto, cudaStream_t s, bool record)
 }
 
 void Dflash2Drafter::join(cudaStream_t s) {
+    const std::lock_guard<std::mutex> lock(tail_mu_);
     if (!c_pending_) return;
     commit_tail(tail_, c_.layers, cs_, true);
     cudaStreamWaitEvent(s, c_layer_.back(), 0);
     c_pending_ = false;
+}
+
+void Dflash2Drafter::settle(int sess, cudaStream_t s) {
+    const std::lock_guard<std::mutex> lock(tail_mu_);
+    if (!c_pending_ || tail_.sess != sess) return;
+    commit_tail(tail_, c_.layers, cs_, true);
+    cudaStreamWaitEvent(s, c_layer_.back(), 0);
 }
 
 int Dflash2Drafter::take(cudaStream_t s, int32_t* ids, float* conf, int max_n) {
