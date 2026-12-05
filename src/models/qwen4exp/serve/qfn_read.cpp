@@ -84,6 +84,28 @@ bool QfnRead::refill(std::string& e) {
     return true;
 }
 
+// What a read of `tokens` tokens on an idle card lacks for buffers of its own (lend's own-memory test, its chunk at the
+// full ring depth): the free memory it wants beyond what the card has.  0 where lend would not take memory of its own.
+uint64_t QfnEngine::read_room_wanted(int64_t tokens) {
+    if (tokens <= 0 || pf_parts.size() != 1 || !stages.empty() || pf_parts[0].first < 0) return 0;
+    static const bool keep_loan = basalt::core::exp_flag("beside_loan", 0) == 1;
+    if (keep_loan) return 0;
+    PfPart& p = pf_parts[0];
+    const basalt::core::OnDevice on(p.dev);
+    const int64_t want = serve_loans::one_card_chunks(tokens, read_cap(), true, o.prefill_auto_fit).first;
+    const uint64_t need = want > 0 ? basalt::prefill::Prefill::bytes_needed(g, *p.ses, want) : 0;
+    if (need == 0 || p.own_bytes >= need) return 0;
+    size_t free_b = 0, total_b = 0;
+    if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return 0;
+    }
+    // the held region goes back before a bigger one is taken (lend), so its bytes count as free
+    const uint64_t free_now = (uint64_t) free_b + (p.own != nullptr ? p.own_bytes : 0);
+    const uint64_t floor = ((uint64_t) std::max<int64_t>(0, o.vram_reserve_mib) << 20) + kOwnHeadroom;
+    return own_buffers_fit(free_now, floor, need) ? 0 : floor + need - std::min<uint64_t>(free_now, floor + need);
+}
+
 // lend the slots `tokens` batched prompt tokens need: the prompt path's buffers for min(chunk, tokens
 // rounded up to 256), laid out in the last of the slots it may borrow - per participant, out of that
 // participant's own cache, and marking only that participant's own layers

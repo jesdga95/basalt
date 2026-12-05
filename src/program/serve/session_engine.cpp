@@ -771,6 +771,22 @@ public:
                               s.kv_pool_line().c_str());
         return parked > 0;
     }
+    /// Before slot `b` reads `tokens` prompt tokens: while the read lacks room for buffers of its own (prompt_room_wanted),
+    /// idle conversations other than b's leave VRAM, the longest idle first - a read without that room borrows the
+    /// experts' and gives them back after it, which costs more than parking cached KV.
+    void pool_yield_read(int b, int64_t tokens) {
+        basalt::model::ModelSession& s = *sessions_[(size_t) b];
+        if (s.prompt_room_wanted(tokens) == 0) return;
+        int parked = 0;
+        for (const auto& it : pool_idle(b, b != 0)) {
+            pool_park(it.second);
+            ++parked;
+            if (s.prompt_room_wanted(tokens) == 0) break;
+        }
+        if (parked > 0)
+            basalt::log::info("basalt serve", "KV pool: %d idle conversations left VRAM for a read of %lld tokens (%s)", parked,
+                              (long long) tokens, s.kv_pool_line().c_str());
+    }
     /// The active slots that sat out the last round for want of room (none: a new batch request is admitted).
     int pool_waiting() const {
         int n = 0;
@@ -1466,6 +1482,8 @@ Flow SessionRequest::read_to(int64_t to) {
                           (long long) at, (long long) n, yielded_slot);
         return Flow::quit;
     };
+    // the read's buffers in memory of its own: idle conversations leave VRAM for them first
+    if (at < to) rt_.pool_yield_read(rt_.active_slot(), n - at);
     bool after_image = false;
     while (at < to) {
         const bool image = next_block_ < blocks_.size() && blocks_[next_block_].at == at;

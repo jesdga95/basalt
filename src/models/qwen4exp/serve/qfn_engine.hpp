@@ -533,6 +533,7 @@ private:
     void slot_kv_trim(int b, int64_t positions);
     void room_take();
     uint64_t slot_room_wanted(int b, int64_t positions);
+    uint64_t read_room_wanted(int64_t tokens);   ///< qfn_read.cpp: what a read of `tokens` lacks for buffers of its own
     int64_t room_above_reserve() const;   ///< free device memory past the reserve and the window graphs' room
     int64_t slot_kv_bytes(int b);
     std::string kv_line(int b);

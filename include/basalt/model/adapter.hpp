@@ -385,6 +385,10 @@ public:
     /// grow would send back; 0 when none. While it is above 0, idle conversations leave VRAM before the session backs
     /// them (kv_back): cached KV gives way to experts.
     virtual uint64_t kv_room_wanted(int64_t positions) { (void) positions; return 0; }
+    /// The device bytes a prompt read of `tokens` tokens wants beyond what the cards have free for buffers of its own; 0
+    /// when none. Without them the read borrows from the experts (and gives them back after it), so while it is above 0
+    /// idle conversations leave VRAM before the read starts, as for kv_room_wanted.
+    virtual uint64_t prompt_room_wanted(int64_t tokens) { (void) tokens; return 0; }
     /// Between windows, once caches gave room back: the experts take what is free.
     virtual void kv_room_take() {}
     /// An elastic KV's ceiling (core/elastic_kv.hpp): the positions the session can back before the expert cache would go below
