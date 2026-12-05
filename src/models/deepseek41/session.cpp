@@ -6,6 +6,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/device.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/core/window_sync.hpp"
 #include "basalt/log.hpp"
 #include "models/deepseek41/session.hpp"
 #include "basalt/ggml/ggml.h"
@@ -1348,7 +1349,7 @@ private:
         if (!split_) {
             if (cudaMemcpyAsync(h_dfeat_, dfeat_, (size_t) q * ff * sizeof(float), cudaMemcpyDeviceToHost, stream_) !=
                     cudaSuccess ||
-                cudaStreamSynchronize(stream_) != cudaSuccess) {
+                core::window_sync::host_sync(stream_) != cudaSuccess) {
                 err = "deepseek41: cannot read the drafter's features";
                 return false;
             }
@@ -1367,7 +1368,7 @@ private:
                         return false;
                     }
             }
-            if (cudaStreamSynchronize(st) != cudaSuccess) {
+            if (core::window_sync::host_sync(st) != cudaSuccess) {
                 err = "deepseek41: cannot read the drafter's features";
                 return false;
             }
@@ -1689,7 +1690,7 @@ private:
             cudaGraphDestroy(g);
             if (ci != cudaSuccess) return fail(std::string("graph instantiate: ") + cudaGetErrorString(ci));
         }
-        DS_CUDA(cudaGraphLaunch(exec, stream_));
+        DS_CUDA(core::window_sync::timed_graph_launch(exec, stream_));
         return true;
     }
 
@@ -1754,7 +1755,7 @@ private:
             std::string se;
             for (int c = 0; c < c_end; ++c) {
                 if (!op_[(size_t) c]->stage_token(pos, T, stream_on(c), se)) return fail(se);
-                if (split_ && cudaStreamSynchronize(stream_on(c)) != cudaSuccess) return fail("the staged rows did not land");
+                if (split_ && core::window_sync::host_sync(stream_on(c)) != cudaSuccess) return fail("the staged rows did not land");
             }
         }
         fused_ = true;
@@ -2119,7 +2120,7 @@ private:
         if (tail_pending && !run_tail(g_.n_layers - 1, pos, T)) return false;
         if (!want_out && !next && !logits_out) {
             for (int c = 0; c < nc_; ++c) { ToCard there(*this, c); op_[(size_t) c]->end_window(); }
-            for (int c = 0; c < nc_; ++c) DS_CUDA(cudaStreamSynchronize(stream_on(c)));
+            for (int c = 0; c < nc_; ++c) DS_CUDA(core::window_sync::host_sync(stream_on(c)));
             return true;
         }
 
@@ -2136,7 +2137,7 @@ private:
             else argmax_rows(logits_, T, g_.n_vocab, am_dev_, am_ws_, st);
             DS_CUDA(cudaMemcpyAsync(h_next_, am_dev_, (size_t) T * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_));
             if (logits_out) DS_CUDA(cudaMemcpyAsync(logits_out, logits_, (size_t) T * g_.n_vocab * sizeof(float), cudaMemcpyDeviceToHost, stream_));
-            DS_CUDA(cudaStreamSynchronize(stream_));
+            DS_CUDA(core::window_sync::host_sync(stream_));
             std::copy(h_next_, h_next_ + T, next);
             return true;
         }
@@ -2149,7 +2150,7 @@ private:
         }
         if (logits_out)
             DS_CUDA(cudaMemcpyAsync(logits_out, logits_, (size_t) g_.n_vocab * sizeof(float), cudaMemcpyDeviceToHost, stream_));
-        DS_CUDA(cudaStreamSynchronize(stream_));
+        DS_CUDA(core::window_sync::host_sync(stream_));
         if (next) *next = *h_next_;
         return true;
     }
@@ -2235,7 +2236,7 @@ private:
                 cudaMemcpyAsync(h_coef_, coef_f_[pf], czb, cudaMemcpyDeviceToHost, stream_) != cudaSuccess)
                 return fail("the rows' copy to the hand-off staging failed");
         }
-        if (cudaStreamSynchronize(stream_) != cudaSuccess) return fail("the hand-off found card 0 still working");
+        if (core::window_sync::host_sync(stream_) != cudaSuccess) return fail("the hand-off found card 0 still working");
         return true;
     }
 
@@ -2332,7 +2333,7 @@ private:
                                         n * sizeof(float), cudaMemcpyDeviceToHost, src_st) != cudaSuccess)
                         return fail("cannot read the feature rows across the cut");
             }
-            if (cudaStreamSynchronize(src_st) != cudaSuccess)
+            if (core::window_sync::host_sync(src_st) != cudaSuccess)
                 return fail("cannot read the feature rows across the cut");
         }
         {
@@ -2345,7 +2346,7 @@ private:
                                         cudaMemcpyHostToDevice, dst_st) != cudaSuccess)
                         return fail("cannot write the feature rows across the cut");
             }
-            if (cudaStreamSynchronize(dst_st) != cudaSuccess)
+            if (core::window_sync::host_sync(dst_st) != cudaSuccess)
                 return fail("cannot write the feature rows across the cut");
         }
         return true;
