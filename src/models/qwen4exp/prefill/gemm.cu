@@ -1,3 +1,4 @@
+#include <vector>
 // src/models/qwen4exp/prefill/gemm.cu - see include/basalt/models/qwen4exp/prefill/gemm.hpp.
 #include "basalt/models/qwen4exp/prefill/gemm.hpp"
 #include "basalt/kernels/dequant_bf16.hpp"
@@ -223,17 +224,27 @@ bool Gemm::prepare_handle(std::string& err) {
     // The prompt path's kernel files, and cuBLAS's products at the prompt's shapes, now, on zeroed memory of its own:
     // each loads its kernels on the first launch (milliseconds to tens of milliseconds each, cuBLAS's heuristics too),
     // which would otherwise stall the first prompt.  The thin products (N <= 256) are our own kernel; cuBLAS keeps the
-    // FP16 native projections and the PLE block's key and value products (BF16, at a chunk of kWarmT tokens).
+    // FP16 native projections and the PLE block's key and value products (BF16, at the chunk sizes of the list below).
     warm_prompt_kernels();
     {
         cudaFuncAttributes fa;
         (void) cudaFuncGetAttributes(&fa, thin_kernel<false>);
         (void) cudaGetLastError();
     }
-    constexpr int64_t kWarmT = 4096;
+    // The PLE products run over sub-batches of a long chunk (up to the whole chunk), and cuBLAS picks a different kernel
+    // for a long M than for a short one: each distinct kernel loads on its first launch (about ten milliseconds the first
+    // long one).  Warm a short and the long sizes a prompt chunk reaches; the long ones when the card has the room.
     const int64_t T16 = 256, N16 = 8192, K16 = 2048, E = basalt::kernels::ple_n_embd(), HD = basalt::kernels::ple_hc_dim();
-    const size_t wb = (size_t) std::max(N16 * K16, HD * E) * 2, xb = (size_t) kWarmT * std::max(K16, E) * 2,
-                 yb = (size_t) kWarmT * std::max(N16, HD) * 4, wsb = 32u << 20;
+    size_t free_b = 0, total_b = 0;
+    cudaMemGetInfo(&free_b, &total_b);
+    std::vector<int64_t> warm_t = {4096};
+    for (const int64_t t : {16384, 32768}) {
+        const size_t need = (size_t) t * std::max(HD, E) * 4 + (size_t) t * std::max(K16, E) * 2 + (size_t) std::max(N16 * K16, HD * E) * 2 + (96u << 20);
+        if (free_b > need + (4ull << 30)) warm_t.push_back(t);   // leave the card's other users their room
+    }
+    const int64_t kWarmMax = warm_t.back();
+    const size_t wb = (size_t) std::max(N16 * K16, HD * E) * 2, xb = (size_t) kWarmMax * std::max(K16, E) * 2,
+                 yb = (size_t) kWarmMax * std::max(N16, HD) * 4, wsb = 32u << 20;
     uint8_t* tmp = nullptr;
     if (cudaMalloc((void**) &tmp, wb + xb + yb + wsb) != cudaSuccess) {
         (void) cudaGetLastError();
@@ -248,10 +259,11 @@ bool Gemm::prepare_handle(std::string& err) {
     note(cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, (int) N16, (int) T16, (int) K16, &alpha, W, CUDA_R_16F, (int) K16, X,
                       CUDA_R_16F, (int) K16, &beta, Y, CUDA_R_32F, (int) N16, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
          "cublasGemmEx f16 warm-up");
-    for (const int64_t n : {HD, E})
-        note(cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, (int) n, (int) kWarmT, (int) E, &alpha, W, CUDA_R_16BF, (int) E, X,
-                          CUDA_R_16BF, (int) E, &beta, Y, CUDA_R_32F, (int) n, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
-             "cublasGemmEx bf16 warm-up");
+    for (const int64_t wt : warm_t)
+        for (const int64_t n : {HD, E})
+            note(cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, (int) n, (int) wt, (int) E, &alpha, W, CUDA_R_16BF, (int) E, X,
+                              CUDA_R_16BF, (int) E, &beta, Y, CUDA_R_32F, (int) n, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
+                 "cublasGemmEx bf16 warm-up");
     cudaDeviceSynchronize();
     note(cublasSetWorkspace(h, nullptr, 0), "cublasSetWorkspace");
     cudaFree(tmp);
