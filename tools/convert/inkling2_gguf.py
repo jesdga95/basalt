@@ -133,11 +133,14 @@ def _expert_nvfp4_job(args):
         dn = _read_f32(dn_path, dn_off + e * dn_eb, dn_eb, dn_type).reshape(hidden, inter)
         gate, up = gu[:inter], gu[inter:]
         tail = []
-        for mat in (gate, up, dn):
+        for mat, ty in ((gate, gu_type), (up, gu_type), (dn, dn_type)):
             if not np.isfinite(mat).all():
                 return f"expert {e}: a non-finite value"
             gs = H.Q.fp4q_global(float(np.abs(mat).max()))
-            codes, sc = H.Q.fp4q_rows(mat, gs)
+            if ty == "BF16":
+                codes, sc = H.Q.fp4q_bf16((mat.view(np.uint32) >> 16).astype("<u2"), mat, gs)
+            else:
+                codes, sc = H.Q.fp4q_rows(mat, gs)
             out.append(C.nvfp4_rows(codes, sc).tobytes())
             tail.append(gs)
         out.append(np.array(tail + [0.0], dtype="<f4").tobytes())

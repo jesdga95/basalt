@@ -3,25 +3,34 @@ not built or no GPU answers, and the caller rounds on the CPU instead. Build: se
 from __future__ import annotations
 
 import ctypes
+import os
 import pathlib
 
 import numpy as np
 
 _LIB = None
-_TRIED = False
+_PID = None
+
+
+def library_path(windows: bool = os.name == "nt") -> pathlib.Path:
+    name = "fp4q_cuda.dll" if windows else "libfp4q_cuda.so"
+    return pathlib.Path(__file__).resolve().parent / name
 
 
 def _load():
-    global _LIB, _TRIED
-    if _TRIED:
-        return _LIB
-    _TRIED = True
-    path = pathlib.Path(__file__).resolve().parent / "fp4q_cuda.dll"
+    global _LIB, _PID
+    pid = os.getpid()
+    if _PID is not None:
+        return _LIB if _PID == pid else None
+    _PID = pid
+    path = library_path()
     try:
         import checkpoint_qwen35 as Q
         lib = ctypes.CDLL(str(path))
         lib.fp4q_init.argtypes = [ctypes.c_void_p]
+        lib.fp4q_init.restype = ctypes.c_int
         lib.fp4q_rows.argtypes = [ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64, ctypes.c_float, ctypes.c_void_p, ctypes.c_void_p]
+        lib.fp4q_rows.restype = ctypes.c_int
         ue = np.ascontiguousarray(Q.UE4M3, dtype=np.float32)
         if lib.fp4q_init(ue.ctypes.data) == 0:
             _LIB = lib

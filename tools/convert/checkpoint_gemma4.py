@@ -377,9 +377,9 @@ class Experts:
             yield b
 
 
-def _nvfp4_matrix(x: np.ndarray):
+def _nvfp4_matrix(u: np.ndarray, x: np.ndarray):
     gs = Q.fp4q_global(float(np.abs(x).max()))
-    codes, sc = Q.fp4q_rows(x, gs)
+    codes, sc = Q.fp4q_bf16(u, x, gs)
     return C.nvfp4_rows(codes, sc).tobytes(), gs
 
 
@@ -417,13 +417,15 @@ def _expert_blobs(gu_path, gu_off, dn_path, dn_off, h, ff, e0, n, pes) -> bytes:
     out = []
     for i in range(n):
         e = e0 + i
-        gu = S._bf16_to_f32(np.fromfile(gu_path, "<u2", count=2 * ff * h, offset=gu_off + e * 2 * ff * h * 2)).reshape(2 * ff, h)
-        dn = S._bf16_to_f32(np.fromfile(dn_path, "<u2", count=h * ff, offset=dn_off + e * h * ff * 2)).reshape(h, ff)
+        gu_u = np.fromfile(gu_path, "<u2", count=2 * ff * h, offset=gu_off + e * 2 * ff * h * 2)
+        dn_u = np.fromfile(dn_path, "<u2", count=h * ff, offset=dn_off + e * h * ff * 2)
+        gu = S._bf16_to_f32(gu_u).reshape(2 * ff, h)
+        dn = S._bf16_to_f32(dn_u).reshape(h, ff)
         if not (np.isfinite(gu).all() and np.isfinite(dn).all()):
             return f"expert {e}: a non-finite value"
-        bg, sg = _nvfp4_matrix(gu[:ff])
-        bu, su = _nvfp4_matrix(gu[ff:])
-        bd, sd = _nvfp4_matrix(dn)
+        bg, sg = _nvfp4_matrix(gu_u[:ff * h], gu[:ff])
+        bu, su = _nvfp4_matrix(gu_u[ff * h:], gu[ff:])
+        bd, sd = _nvfp4_matrix(dn_u, dn)
         tail = np.array([sg, su, np.float32(sd) * np.float32(pes[i]), 0.0], dtype="<f4")
         if not (np.isfinite(tail).all() and (tail[:3] > 0).all()):
             return f"expert {e}: a scale that is not finite and positive"
