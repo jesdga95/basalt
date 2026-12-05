@@ -20,6 +20,7 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
+#include "basalt/kernels/narrow_bf16.cuh"
 #include "basalt/models/deepseek41/attn_index.hpp"
 #include "basalt/models/deepseek41/prefill_index.hpp"
 #include "cache_rows.cuh"
@@ -151,16 +152,13 @@ gemv_bf16_kernel(const uint16_t* __restrict__ w, const float* __restrict__ x, in
     gemv_bf16_row(w, x, in, out, row, g - row * n_tokens, y);
 }
 
-// One warp per output row across NT tokens (NT = 2..kMaxT): reads each bf16 weight chunk once and sums each token
-// in the exact same chunk and lane order as gemv_bf16_row (0-ULP bit-identical).
+// Stage: output `row` across NT tokens (NT = 2..kMaxT), one warp. Reads each bf16 weight chunk once and accumulates
+// each token in the same chunk and lane order as gemv_bf16_row (bitwise identical).
 template <int NT>
-__global__ void __launch_bounds__(32 * kGemvWarps, 4)
-gemv_bf16_multi_kernel(const uint16_t* __restrict__ w, const float* __restrict__ x, int in, int out,
-                       float* __restrict__ y) {
+__device__ __forceinline__ void gemv_bf16_row_multi(const uint16_t* __restrict__ w, const float* __restrict__ x, int in,
+                                                    int out, int row, float* __restrict__ y) {
     constexpr int kAhead = 2;
-    const int row = blockIdx.x * kGemvWarps + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31, n8 = in / 8;
-    if (row >= out) return;
     const uint4* wr = reinterpret_cast<const uint4*>(w + (size_t) row * in);
     float acc[NT];
 #pragma unroll
@@ -198,6 +196,15 @@ gemv_bf16_multi_kernel(const uint16_t* __restrict__ w, const float* __restrict__
         const float s = warp_sum(acc[t]);
         if (lane == 0) y[(size_t) t * out + row] = s;
     }
+}
+
+template <int NT>
+__global__ void __launch_bounds__(32 * kGemvWarps, 4)
+gemv_bf16_multi_kernel(const uint16_t* __restrict__ w, const float* __restrict__ x, int in, int out,
+                       float* __restrict__ y) {
+    const int row = blockIdx.x * kGemvWarps + (threadIdx.x >> 5);
+    if (row >= out) return;
+    gemv_bf16_row_multi<NT>(w, x, in, out, row, y);
 }
 
 inline cudaStream_t as_stream(void* s) { return static_cast<cudaStream_t>(s); }
@@ -393,9 +400,8 @@ __device__ __forceinline__ int eff_rows(const int32_t* pos, int n_tokens, int ra
     return min(cap, (pos[n_tokens - 1] + 1) / ratio);
 }
 
-// score[t][j] over j < n_comp (the buffer capacity; only the rows a token of the call can see are written);
+// score[t][j] over j < n_comp for CacheFormat::Fp16 (only rows visible to a token of the call are written);
 // -inf where the row is not visible to the token or its block is not a candidate.
-template <bool kPacked>
 __global__ void idx_score_kernel(const float* __restrict__ iq, const float* __restrict__ iw,
                                  const int32_t* __restrict__ pos, const uint8_t* __restrict__ ik, int n_comp,
                                  int ratio, int block_size, const uint8_t* __restrict__ blk_ok, int blk_ld,
@@ -421,21 +427,16 @@ __global__ void idx_score_kernel(const float* __restrict__ iq, const float* __re
         float acc[kIdxHeads];
     #pragma unroll
         for (int h = 0; h < kIdxHeads; ++h) acc[h] = 0.f;
-        const uint8_t* row = ik + (size_t) j * (kPacked ? kIdxRowBytes : kIdxDim * 2);
-        const uint32_t sw = kPacked ? *reinterpret_cast<const uint32_t*>(row + kIdxDim / 2) : 0u;   // the groups' scales
+        const uint8_t* row = ik + (size_t) j * (kIdxDim * 2);
         for (int c = 0; c < kIdxDim / 8; ++c) {
             float k[8];
-            if (kPacked) {
-                rows::fp4p_values<8>(reinterpret_cast<const uint32_t*>(row)[c], (sw >> (8 * (c / 4))) & 0xffu, k);
-            } else {
-                const uint4 u = reinterpret_cast<const uint4*>(row)[c];
-                const __half2* hp = reinterpret_cast<const __half2*>(&u);
+            const uint4 u = reinterpret_cast<const uint4*>(row)[c];
+            const __half2* hp = reinterpret_cast<const __half2*>(&u);
     #pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    const float2 f = __half22float2(hp[i]);
-                    k[2 * i] = f.x;
-                    k[2 * i + 1] = f.y;
-                }
+            for (int i = 0; i < 4; ++i) {
+                const float2 f = __half22float2(hp[i]);
+                k[2 * i] = f.x;
+                k[2 * i + 1] = f.y;
             }
     #pragma unroll
             for (int h = 0; h < kIdxHeads; ++h) {
@@ -452,13 +453,16 @@ __global__ void idx_score_kernel(const float* __restrict__ iq, const float* __re
     }
 }
 
-// idx_score_kernel<true> without a candidate mask, on the tensor cores: the queries (rounded to FP4 with power-of-two
-// scales) and the FP4 key rows are exact in bf16, so every product is exact and only the order of the sums of the
-// 128 dims differs. A block: kTcTok tokens (their 32 heads each) against key tiles of kTcRows rows via ldmatrix +
+// Tensor-core indexer scoring for CacheFormat::Fp8: the queries (rounded to FP4 with power-of-two scales) and the FP4
+// key rows are exact in bf16, so every product is exact and only the order of the sums of the 128 dims differs.
+// A block scores kTok tokens (32 heads each) against key tiles of kTcRows rows via ldmatrix +
 // mma.m16n8k16.f32.bf16.bf16.f32 with XOR-swizzled smem and in-register ReLU*w head reduction.
-constexpr int kTcTok = 8, kTcRows = 64, kTcThreads = 512, kTcScoreBlocks = 128;
-constexpr int kTcM = kTcTok * kIdxHeads;
-constexpr size_t kTcSmem = (size_t) kTcM * kIdxDim * 2 + (size_t) kTcRows * kIdxDim * 2 + (size_t) kTcTok * kTcRows * 4;
+constexpr int kTcTok = 8, kTcRows = 64, kTcScoreBlocks = 128;
+
+template <int kTok>
+constexpr size_t tc_smem_bytes() {
+    return (size_t) kTok * kIdxHeads * kIdxDim * 2 + (size_t) kTcRows * kIdxDim * 2 + (size_t) kTok * kTcRows * 4;
+}
 
 __device__ __forceinline__ int swiz_idx128(int row, int col8) {
     return row * kIdxDim + ((col8 ^ (row & 7)) << 3);
@@ -490,17 +494,26 @@ __device__ __forceinline__ uint4 f8_to_bf16x8(const float k[8]) {
     return u;
 }
 
-__global__ void __launch_bounds__(kTcThreads) idx_score_tc_kernel(const float* __restrict__ iq, const float* __restrict__ iw,
-                                                                   const int32_t* __restrict__ pos, int n_tokens,
-                                                                   const uint8_t* __restrict__ ik, int n_comp, int ratio,
-                                                                   float w_scale, float* __restrict__ scores,
-                                                                   const uint8_t* __restrict__ blk_ok = nullptr,
-                                                                   int block_size = 1, int n_blk = 0) {
+// Eight FP4p key values (eight E2M1 codes and their UE8M0 power-of-two scale byte) as four bf16x2 words, exact.
+__device__ __forceinline__ uint4 fp4p8_to_bf16x8(uint32_t codes, uint32_t scale_byte) {
+    const uint32_t sc = (scale_byte << 7) | (scale_byte << 23);
+    unsigned h[4];
+    kernels::e2m1x8_bf16x2_scaled(codes, sc, h);
+    return make_uint4(h[0], h[1], h[2], h[3]);
+}
+
+template <int kTok>
+__global__ void __launch_bounds__(kTok * 64, kTok == 2 ? 3 : kTok == 4 ? 2 : 1)
+idx_score_tc_kernel(const float* __restrict__ iq, const float* __restrict__ iw,
+                    const int32_t* __restrict__ pos, int n_tokens,
+                    const uint8_t* __restrict__ ik, int n_comp, int ratio,
+                    float w_scale, float* __restrict__ scores) {
+    constexpr int kThreads = kTok * 64;
+    constexpr int kM = kTok * kIdxHeads;
     extern __shared__ __align__(128) unsigned char tc_smem[];
     uint16_t* As = reinterpret_cast<uint16_t*>(tc_smem);
-    uint16_t* Bs = As + (size_t) kTcM * kIdxDim;
+    uint16_t* Bs = As + (size_t) kM * kIdxDim;
     float* part = reinterpret_cast<float*>(Bs + (size_t) kTcRows * kIdxDim);
-    __shared__ float wsh[kTcTok][kIdxHeads];
 
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
@@ -510,13 +523,13 @@ __global__ void __launch_bounds__(kTcThreads) idx_score_tc_kernel(const float* _
     const int tok = warp >> 1;
     const int half = warp & 1;
 
-    const int t0 = blockIdx.y * kTcTok;
-    const int nt = min(kTcTok, n_tokens - t0);
+    const int t0 = blockIdx.y * kTok;
+    const int nt = min(kTok, n_tokens - t0);
     const int n_eff = eff_rows(pos, n_tokens, ratio, n_comp);
     if (blockIdx.x * kTcRows >= n_eff) return;
 
-    // Load queries [kTcM][128] into XOR-swizzled BF16 smem (8 floats -> 1 uint4 per iter).
-    for (int i = tid; i < kTcM * (kIdxDim / 8); i += kTcThreads) {
+    // Load queries [kM][128] into XOR-swizzled BF16 smem (8 floats -> 1 uint4 per iter).
+    for (int i = tid; i < kM * (kIdxDim / 8); i += kThreads) {
         const int r = i >> 4, col8 = i & 15, t = r >> 5;
         uint4 v = make_uint4(0, 0, 0, 0);
         if (t < nt) {
@@ -528,41 +541,20 @@ __global__ void __launch_bounds__(kTcThreads) idx_score_tc_kernel(const float* _
         }
         *reinterpret_cast<uint4*>(As + swiz_idx128(r, col8)) = v;
     }
-    if (tid < kTcTok * kIdxHeads) {
-        const int t = tid >> 5, h = tid & 31;
-        wsh[t][h] = t < nt ? (iw[(t0 + t) * kIdxHeads + h] * w_scale) : 0.f;
-    }
+    const float w0 = tok < nt ? (iw[(t0 + tok) * kIdxHeads + half * 16 + (lane >> 2)] * w_scale) : 0.f;
+    const float w1 = tok < nt ? (iw[(t0 + tok) * kIdxHeads + half * 16 + (lane >> 2) + 8] * w_scale) : 0.f;
+    const int nv_tok = (tok < nt) ? ((pos[t0 + tok] + 1) / ratio) : 0;
     __syncthreads();
 
-    const float w0 = wsh[tok][half * 16 + (lane >> 2)];
-    const float w1 = wsh[tok][half * 16 + (lane >> 2) + 8];
-    const int nv_tok = (tok < nt) ? ((pos[t0 + tok] + 1) / ratio) : 0;
-
     for (int base = blockIdx.x * kTcRows; base < n_eff; base += gridDim.x * kTcRows) {
-        if (blk_ok) {
-            const int tile_rows = min(kTcRows, n_eff - base);
-            const int b0 = base / block_size;
-            const int nb = (base + tile_rows - 1) / block_size - b0 + 1;
-            int any = 0;
-            for (int i = tid; i < nt * nb; i += kTcThreads) {
-                if (blk_ok[(size_t) (t0 + i / nb) * n_blk + b0 + (i % nb)]) any = 1;
-            }
-            if (!__syncthreads_or(any)) {
-                for (int i = tid; i < nt * tile_rows; i += kTcThreads)
-                    scores[(size_t) (t0 + i / tile_rows) * n_comp + base + (i % tile_rows)] = -INFINITY;
-                continue;
-            }
-        }
-        // Decode 64 FP4p key rows into XOR-swizzled BF16 Bs (2 words of 8 values per thread).
-        for (int i = tid; i < kTcRows * (kIdxDim / 8); i += kTcThreads) {
+        // Decode kTcRows FP4p key rows into XOR-swizzled BF16 Bs.
+        for (int i = tid; i < kTcRows * (kIdxDim / 8); i += kThreads) {
             const int r = i >> 4, col8 = i & 15, j = base + r;
             uint4 v = make_uint4(0, 0, 0, 0);
             if (j < n_eff) {
                 const uint8_t* row = ik + (size_t) j * kIdxRowBytes;
                 const uint32_t sw = *reinterpret_cast<const uint32_t*>(row + kIdxDim / 2);
-                float k[8];
-                rows::fp4p_values<8>(reinterpret_cast<const uint32_t*>(row)[col8], (sw >> (8 * (col8 >> 2))) & 0xffu, k);
-                v = f8_to_bf16x8(k);
+                v = fp4p8_to_bf16x8(reinterpret_cast<const uint32_t*>(row)[col8], (sw >> (8 * (col8 >> 2))) & 0xffu);
             }
             *reinterpret_cast<uint4*>(Bs + swiz_idx128(r, col8)) = v;
         }
@@ -613,20 +605,13 @@ __global__ void __launch_bounds__(kTcThreads) idx_score_tc_kernel(const float* _
         __syncthreads();
         if (half == 1 && tok < nt && lane < 4) {
             float* out_row = scores + (size_t) (t0 + tok) * n_comp;
-            const uint8_t* ok_tok = blk_ok ? (blk_ok + (size_t) (t0 + tok) * n_blk) : nullptr;
 #pragma unroll
             for (int n = 0; n < 8; ++n) {
                 const int jj0 = n * 8 + lane * 2;
                 const int j0 = base + jj0;
-                if (j0 < n_eff) {
-                    const bool ok0 = j0 < nv_tok && (!ok_tok || ok_tok[j0 / block_size]);
-                    out_row[j0] = ok0 ? (part[tok * kTcRows + jj0] + s_even[n]) : -INFINITY;
-                }
+                if (j0 < n_eff) out_row[j0] = j0 < nv_tok ? (part[tok * kTcRows + jj0] + s_even[n]) : -INFINITY;
                 const int j1 = j0 + 1;
-                if (j1 < n_eff) {
-                    const bool ok1 = j1 < nv_tok && (!ok_tok || ok_tok[j1 / block_size]);
-                    out_row[j1] = ok1 ? (part[tok * kTcRows + jj0 + 1] + s_odd[n]) : -INFINITY;
-                }
+                if (j1 < n_eff) out_row[j1] = j1 < nv_tok ? (part[tok * kTcRows + jj0 + 1] + s_odd[n]) : -INFINITY;
             }
         }
     }
@@ -638,16 +623,15 @@ constexpr int kL2Threads = 128;  // 4 warps: 2 head-halves x 2 N-halves of 32 ke
 constexpr int kL2Blocks = 64;
 constexpr size_t kL2Smem = (size_t) kIdxHeads * kIdxDim * 2 + (size_t) kTcRows * kIdxDim * 2 + (size_t) kTcRows * 4;
 
-__global__ void __launch_bounds__(kL2Threads) idx_score_l2_tc_kernel(
+__global__ void __launch_bounds__(kL2Threads, 4) idx_score_l2_tc_kernel(
     const float* __restrict__ iq, const float* __restrict__ iw, const int32_t* __restrict__ pos,
     const uint8_t* __restrict__ ik, int n_comp, int ratio, int block_size,
     const int32_t* __restrict__ cand_ids, const int32_t* __restrict__ cand_n, float w_scale,
-    float* __restrict__ scores, const uint8_t* __restrict__ blk_ok = nullptr) {
+    float* __restrict__ scores) {
     extern __shared__ __align__(128) unsigned char l2_smem[];
     uint16_t* As = reinterpret_cast<uint16_t*>(l2_smem);
     uint16_t* Bs = As + (size_t) kIdxHeads * kIdxDim;
     float* part = reinterpret_cast<float*>(Bs + (size_t) kTcRows * kIdxDim);
-    __shared__ float wsh[kIdxHeads];
 
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
@@ -666,7 +650,6 @@ __global__ void __launch_bounds__(kL2Threads) idx_score_l2_tc_kernel(
     if (blockIdx.x * kTcRows >= n_cand) return;
 
     const int32_t* cids = cand_ids ? cand_ids + (size_t) t * kMaxCandBlocks : nullptr;
-    const uint8_t* ok_tok = (!cand_ids && blk_ok) ? (blk_ok + (size_t) t * n_blk) : nullptr;
     for (int i = tid; i < kIdxHeads * (kIdxDim / 8); i += kL2Threads) {
         const int r = i >> 4, col8 = i & 15;
         const float* qp = iq + ((size_t) t * kIdxHeads + r) * kIdxDim + (col8 << 3);
@@ -675,26 +658,13 @@ __global__ void __launch_bounds__(kL2Threads) idx_score_l2_tc_kernel(
         const float kv[8] = {f0.x, f0.y, f0.z, f0.w, f1.x, f1.y, f1.z, f1.w};
         *reinterpret_cast<uint4*>(As + swiz_idx128(r, col8)) = f8_to_bf16x8(kv);
     }
-    if (tid < kIdxHeads) wsh[tid] = iw[t * kIdxHeads + tid] * w_scale;
+    const float w0 = iw[t * kIdxHeads + half * 16 + (lane >> 2)] * w_scale;
+    const float w1 = iw[t * kIdxHeads + half * 16 + (lane >> 2) + 8] * w_scale;
     __syncthreads();
 
-    const float w0 = wsh[half * 16 + (lane >> 2)];
-    const float w1 = wsh[half * 16 + (lane >> 2) + 8];
     float* out_row = scores + (size_t) t * n_comp;
 
     for (int base = blockIdx.x * kTcRows; base < n_cand; base += gridDim.x * kTcRows) {
-        if (ok_tok) {
-            const int tile_rows = min(kTcRows, n_cand - base);
-            const int b0 = base / block_size;
-            const int nb = (base + tile_rows - 1) / block_size - b0 + 1;
-            int any = 0;
-            for (int i = tid; i < nb; i += kL2Threads)
-                if (ok_tok[b0 + i]) any = 1;
-            if (!__syncthreads_or(any)) {
-                if (tid < tile_rows) out_row[base + tid] = -INFINITY;
-                continue;
-            }
-        }
         for (int i = tid; i < kTcRows * (kIdxDim / 8); i += kL2Threads) {
             const int r = i >> 4, col8 = i & 15, ci = base + r;
             uint4 v = make_uint4(0, 0, 0, 0);
@@ -703,9 +673,7 @@ __global__ void __launch_bounds__(kL2Threads) idx_score_l2_tc_kernel(
                 if (j >= 0 && j < nv) {
                     const uint8_t* row = ik + (size_t) j * kIdxRowBytes;
                     const uint32_t sw = *reinterpret_cast<const uint32_t*>(row + kIdxDim / 2);
-                    float k[8];
-                    rows::fp4p_values<8>(reinterpret_cast<const uint32_t*>(row)[col8], (sw >> (8 * (col8 >> 2))) & 0xffu, k);
-                    v = f8_to_bf16x8(k);
+                    v = fp4p8_to_bf16x8(reinterpret_cast<const uint32_t*>(row)[col8], (sw >> (8 * (col8 >> 2))) & 0xffu);
                 }
             }
             *reinterpret_cast<uint4*>(Bs + swiz_idx128(r, col8)) = v;
@@ -760,14 +728,12 @@ __global__ void __launch_bounds__(kL2Threads) idx_score_l2_tc_kernel(
                 const int ci0 = base + jj0;
                 if (ci0 < n_cand) {
                     const int j0 = all_blks ? ci0 : (cids[ci0 / block_size] * block_size + (ci0 % block_size));
-                    const bool ok0 = j0 >= 0 && j0 < nv && (!ok_tok || ok_tok[j0 / block_size]);
-                    out_row[ci0] = ok0 ? (part[jj0] + s_even[n]) : -INFINITY;
+                    out_row[ci0] = (j0 >= 0 && j0 < nv) ? (part[jj0] + s_even[n]) : -INFINITY;
                 }
                 const int ci1 = ci0 + 1;
                 if (ci1 < n_cand) {
                     const int j1 = all_blks ? ci1 : (cids[ci1 / block_size] * block_size + (ci1 % block_size));
-                    const bool ok1 = j1 >= 0 && j1 < nv && (!ok_tok || ok_tok[j1 / block_size]);
-                    out_row[ci1] = ok1 ? (part[jj0 + 1] + s_odd[n]) : -INFINITY;
+                    out_row[ci1] = (j1 >= 0 && j1 < nv) ? (part[jj0 + 1] + s_odd[n]) : -INFINITY;
                 }
             }
         }
@@ -1683,24 +1649,49 @@ __global__ void compress_state_kernel(const float* __restrict__ ckv, const float
     }
 }
 
-void opt_in_tc_smem() {
-    static std::atomic<bool> attr[64];
+int device_sms() {
+    static std::atomic<int> sms[64];
     int dev = 0;
     cudaGetDevice(&dev);
-    if (dev < 0 || dev >= 64 || !attr[dev].load(std::memory_order_acquire)) {
-        cudaFuncSetAttribute(idx_score_tc_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcSmem);
-        if (dev >= 0 && dev < 64) attr[dev].store(true, std::memory_order_release);
+    if (dev >= 0 && dev < 64) {
+        int n = sms[dev].load(std::memory_order_acquire);
+        if (n > 0) return n;
+        if (cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && n > 0) {
+            sms[dev].store(n, std::memory_order_release);
+            return n;
+        }
     }
+    return 128;
 }
 
-void opt_in_l2_smem() {
-    static std::atomic<bool> attr[64];
-    int dev = 0;
-    cudaGetDevice(&dev);
-    if (dev < 0 || dev >= 64 || !attr[dev].load(std::memory_order_acquire)) {
-        cudaFuncSetAttribute(idx_score_l2_tc_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kL2Smem);
-        if (dev >= 0 && dev < 64) attr[dev].store(true, std::memory_order_release);
+template <int kTok>
+void launch_idx_score_tc(dim3 g, cudaStream_t s, const float* iq, const float* iw, const int32_t* pos, int n_tokens,
+                         const uint8_t* ik, int n_comp, int ratio, float w_scale, float* scores) {
+    constexpr size_t kSmem = tc_smem_bytes<kTok>();
+    if constexpr (kSmem > 49152) {
+        static std::atomic<bool> attr[64];
+        int dev = 0;
+        cudaGetDevice(&dev);
+        if (dev < 0 || dev >= 64 || !attr[dev].load(std::memory_order_acquire)) {
+            cudaFuncSetAttribute(idx_score_tc_kernel<kTok>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kSmem);
+            if (dev >= 0 && dev < 64) attr[dev].store(true, std::memory_order_release);
+        }
     }
+    idx_score_tc_kernel<kTok><<<g, kTok * 64, kSmem, s>>>(iq, iw, pos, n_tokens, ik, n_comp, ratio, w_scale, scores);
+}
+
+void run_level2_tc(const IndexerArgs& a, const float* iq, const float* iw, const int32_t* pos, int n_tokens,
+                   float w_scale, float* scores, cudaStream_t s) {
+    const int max_cand = std::min(a.n_comp, std::min(a.cand_blocks, kMaxCandBlocks) * a.block_size);
+    const int n_tiles = (max_cand + kTcRows - 1) / kTcRows;
+    const int target = std::max(kL2Blocks, (4 * device_sms()) / n_tokens);
+    const dim3 g(std::max(1, std::min(n_tiles, target)), n_tokens);
+    idx_score_l2_tc_kernel<<<g, kL2Threads, kL2Smem, s>>>(
+        iq, iw, pos, a.comp_ik, a.n_comp, a.ratio, a.block_size, a.cand_ids, a.cand_n, w_scale, scores);
+    check_launch("idx_score_l2_tc");
+    topk_l2_kernel<<<n_tokens, kTopkThreads, 0, s>>>(
+        scores, a.n_comp, kTopK, a.out_ids, kTopK, a.out_n, pos, a.ratio, a.block_size, a.cand_ids, a.cand_n);
+    check_launch("idx_topk_l2");
 }
 
 }  // namespace
@@ -1875,31 +1866,35 @@ void indexer_rank(const IndexerArgs& a, const float* qr, const int32_t* pos, int
     idx_rope_round_kernel<<<dim3(n_tokens, kIdxHeads), kIdxDim, 0, s>>>(w.iq, pos, a.rope_freq, a.format == CacheFormat::Fp8);
     const int n_blk = (a.n_comp + a.block_size - 1) / a.block_size;
     const float w_scale = 1.0f / sqrtf((float) (kIdxHeads * kIdxDim));
-    const uint8_t* blk_ok = nullptr;
-    if (a.mode == IndexMode::Level2) {
-        mark_blocks_kernel<<<n_tokens, 256, 0, s>>>(a.cand_ids, a.cand_n, n_blk, pos, a.n_comp, a.ratio,
-                                                          a.block_size, w.blk_ok);
-        blk_ok = w.blk_ok;
+    if (a.format == CacheFormat::Fp8 && a.mode == IndexMode::Level2) {
+        run_level2_tc(a, w.iq, w.iw, pos, n_tokens, w_scale, w.scores, s);
+        return;
     }
     if (a.format == CacheFormat::Fp8) {
+        const int n_tiles = (a.n_comp + kTcRows - 1) / kTcRows;
+        const int sms = device_sms();
         if (n_tokens == 1) {
-            opt_in_l2_smem();
-            const dim3 g(std::max(1, std::min((a.n_comp + kTcRows - 1) / kTcRows, kTcScoreBlocks)), 1);
+            const dim3 g(std::max(1, std::min(n_tiles, 4 * sms)), 1);
             idx_score_l2_tc_kernel<<<g, kL2Threads, kL2Smem, s>>>(
-                w.iq, w.iw, pos, a.comp_ik, a.n_comp, a.ratio, a.block_size, nullptr, nullptr, w_scale, w.scores,
-                blk_ok);
+                w.iq, w.iw, pos, a.comp_ik, a.n_comp, a.ratio, a.block_size, nullptr, nullptr, w_scale, w.scores);
+        } else if (n_tokens == 2) {
+            const dim3 g(std::max(1, std::min(n_tiles, 3 * sms)), 1);
+            launch_idx_score_tc<2>(g, s, w.iq, w.iw, pos, n_tokens, a.comp_ik, a.n_comp, a.ratio, w_scale, w.scores);
+        } else if (n_tokens <= 4) {
+            const dim3 g(std::max(1, std::min(n_tiles, 2 * sms)), 1);
+            launch_idx_score_tc<4>(g, s, w.iq, w.iw, pos, n_tokens, a.comp_ik, a.n_comp, a.ratio, w_scale, w.scores);
         } else {
-            opt_in_tc_smem();
-            const dim3 g(std::max(1, std::min((a.n_comp + kTcRows - 1) / kTcRows, kTcScoreBlocks)),
-                         (n_tokens + kTcTok - 1) / kTcTok);
-            idx_score_tc_kernel<<<g, kTcThreads, kTcSmem, s>>>(
-                w.iq, w.iw, pos, n_tokens, a.comp_ik, a.n_comp, a.ratio, w_scale, w.scores, blk_ok, a.block_size,
-                n_blk);
+            const dim3 g(std::max(1, std::min(n_tiles, sms)), 1);
+            launch_idx_score_tc<8>(g, s, w.iq, w.iw, pos, n_tokens, a.comp_ik, a.n_comp, a.ratio, w_scale, w.scores);
         }
     } else {
+        if (a.mode == IndexMode::Level2)
+            mark_blocks_kernel<<<n_tokens, 256, 0, s>>>(a.cand_ids, a.cand_n, n_blk, pos, a.n_comp, a.ratio,
+                                                        a.block_size, w.blk_ok);
         dim3 grid(std::min((a.n_comp + 127) / 128, kScoreBlocks), n_tokens);
-        idx_score_kernel<false><<<grid, 128, 0, s>>>(w.iq, w.iw, pos, a.comp_ik, a.n_comp, a.ratio,
-                                              a.block_size, blk_ok, n_blk, w_scale, w.scores);
+        idx_score_kernel<<<grid, 128, 0, s>>>(w.iq, w.iw, pos, a.comp_ik, a.n_comp, a.ratio, a.block_size,
+                                              a.mode == IndexMode::Level2 ? w.blk_ok : nullptr, n_blk, w_scale,
+                                              w.scores);
     }
     check_launch("idx_score");
     if (a.mode == IndexMode::Level1) {
@@ -1992,27 +1987,20 @@ void indexer_select_batch(const IndexerArgs& a, const float* qr, const float* x,
     const int n_blk = (a.n_comp + a.block_size - 1) / a.block_size;
     const float w_scale = 1.0f / sqrtf((float) (kIdxHeads * kIdxDim));
     if (a.format == CacheFormat::Fp8 && a.mode == IndexMode::Level2) {
-        opt_in_l2_smem();
-        const int max_cand = std::min(a.n_comp, std::min(a.cand_blocks, kMaxCandBlocks) * a.block_size);
-        dim3 g(std::max(1, std::min((max_cand + kTcRows - 1) / kTcRows, kL2Blocks)), n_tokens);
-        idx_score_l2_tc_kernel<<<g, kL2Threads, kL2Smem, s>>>(
-            w.iq, w.iw, pos, a.comp_ik, a.n_comp, a.ratio, a.block_size, a.cand_ids, a.cand_n, w_scale, w.scores);
-        check_launch("idx_score_l2_tc");
-        topk_l2_kernel<<<n_tokens, kTopkThreads, 0, s>>>(
-            w.scores, a.n_comp, kTopK, a.out_ids, kTopK, a.out_n, pos, a.ratio, a.block_size, a.cand_ids, a.cand_n);
-        check_launch("idx_topk_l2");
+        run_level2_tc(a, w.iq, w.iw, pos, n_tokens, w_scale, w.scores, s);
         return;
     }
     if (a.mode == IndexMode::Level2) mark_blocks_kernel<<<n_tokens, 256, 0, s>>>(a.cand_ids, a.cand_n, n_blk, pos, a.n_comp, a.ratio,
                                                           a.block_size, w.blk_ok);
     // the fp16 cache keeps idx_score_kernel
     if (a.format == CacheFormat::Fp8) {
-        opt_in_tc_smem();
-        dim3 g(std::min((a.n_comp + kTcRows - 1) / kTcRows, kTcScoreBlocks), (n_tokens + kTcTok - 1) / kTcTok);
-        idx_score_tc_kernel<<<g, kTcThreads, kTcSmem, s>>>(w.iq, w.iw, pos, n_tokens, a.comp_ik, a.n_comp, a.ratio, w_scale, w.scores);
+        const int n_tiles = (a.n_comp + kTcRows - 1) / kTcRows;
+        const int gy = (n_tokens + kTcTok - 1) / kTcTok;
+        const int gx = std::max(1, std::min(n_tiles, gy == 1 ? device_sms() : kTcScoreBlocks));
+        launch_idx_score_tc<kTcTok>(dim3(gx, gy), s, w.iq, w.iw, pos, n_tokens, a.comp_ik, a.n_comp, a.ratio, w_scale, w.scores);
     } else {
         dim3 grid(std::min((a.n_comp + 127) / 128, kScoreBlocks), n_tokens);
-        idx_score_kernel<false><<<grid, 128, 0, s>>>(w.iq, w.iw, pos, a.comp_ik, a.n_comp, a.ratio,
+        idx_score_kernel<<<grid, 128, 0, s>>>(w.iq, w.iw, pos, a.comp_ik, a.n_comp, a.ratio,
                                               a.block_size, a.mode == IndexMode::Level2 ? w.blk_ok : nullptr, n_blk,
                                               w_scale, w.scores);
     }
