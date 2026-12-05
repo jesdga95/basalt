@@ -345,6 +345,8 @@ private:
     static constexpr size_t kHeadBytes = 3 * sizeof(int32_t) + (size_t) kVisMaxImages * sizeof(VisImg);
     std::vector<SlotVision> vis_slot{};
     bool embedding_read_ = false;      ///< the read in hand is a picture's rows (its picture is already in the slot's list)
+    void release_kept_own();
+    bool keep_own_ = false;            ///< another admission's read follows at once: a read keeps its own buffers for it (round_begin gives them back)
     bool read_no_split_ = false;       ///< the read in hand needs the main card alone (pictures, a slot's own table rows)
     int64_t mrope_cells() const { return o.max_context + 64; }
     /// slot b's rotary offset into the image position table (SlotVision::off; 0: the identity rows)

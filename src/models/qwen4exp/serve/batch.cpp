@@ -19,6 +19,9 @@ uint64_t QfnEngine::row_hash(int t) {
 // --adapt-every windows).  Its steps are taken once their copies are done; the copies out of the RAM tier (which may read the
 // experts file) are queued from a worker thread beside the windows, so no window waits for one.
 bool QfnEngine::round_begin(int running, std::string& e) {
+    if (!keep_own_ && reading_.empty()) {   // the buffers a read kept for the admission that followed it
+        release_kept_own();
+    }
     const Clock::time_point rb0 = Clock::now();
     if (last_window_end_ != Clock::time_point{}) bt_gap += std::chrono::duration<double, std::milli>(rb0 - last_window_end_).count();
     if (bt_windows >= 256) {   // the engine's share of a round and the window's, over the last 256 windows

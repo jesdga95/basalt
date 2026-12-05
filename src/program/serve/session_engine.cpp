@@ -1125,7 +1125,9 @@ private:
     bool slot_leave() override { rt_.set_active(0); return true; }
     void slot_set_sampling(int slot) override { rt_.set_slot_sampling(slot, req_sp); }
     Flow prompt_end() override {
+        rt_.session().admissions_follow(runtime_.admit_hold);
         rt_.session().end_prompt();
+        rt_.session().admissions_follow(false);
         return Flow::proceed;
     }
     bool turn_checkpoint_at_last_token() const override { return true; }

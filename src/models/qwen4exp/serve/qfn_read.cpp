@@ -319,10 +319,16 @@ bool QfnRead::read_part(int64_t a0, int64_t b0, std::string& e) {
     return ok;
 }
 
+void QfnEngine::release_kept_own() {
+    QfnRead rd(*this, nullptr, nullptr, 0);
+    for (PfPart& p : pf_parts) rd.free_own(p);
+}
+
 bool QfnRead::finish(std::string& e) {
     if (!refill(e)) return false;
     // a read's own memory goes back: the elastic KV prices its ceiling on the free VRAM, so between requests it must not hold any
-    for (PfPart& p : rt_.pf_parts) free_own(p);
+    if (!rt_.keep_own_)
+        for (PfPart& p : rt_.pf_parts) free_own(p);
     return true;
 }
 
