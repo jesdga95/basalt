@@ -291,10 +291,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     if (ple_side && l == 0 && !ple_fork()) return false;   // after layer 0's middle: no mid chain before layer 1's join
     stamp(l, 16);
     bool routed = false;   // the fused read ran the router too
-    const bool small_moe = !dm && v_.ar_on() && v_.nvf4_small(l, n);   // post runs the whole MoE (nvf4::small)
-    // a wide window's routes from nvf4::select; post runs the experts and the FP8 shared expert in turn
-    const bool wide_moe = !dm && v_.ar_on() && v_.nvf4_layer(l, n);
-    const bool sh_fork = !wide_moe && !v_.prof_on_ && v_.sh_cs_ != nullptr && v_.ev_fork_ != nullptr &&
+    const bool sh_fork = !v_.prof_on_ && v_.sh_cs_ != nullptr && v_.ev_fork_ != nullptr &&
                          v_.ev_join_ != nullptr;
     cudaStream_t sh_stream = sh_fork ? (v_.sh_hi_ != nullptr ? v_.sh_hi_ : v_.sh_cs_) : cs;
     // the ring on its own stream, forked after the router, joined where the side branch is
@@ -317,7 +314,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         if (dec_hc) {
             HcFusedArgs h = hc_args(1, true, v_.inj_, v_.inj2_);
             // the router's launch follows (PDL, its blocks wait for the read): its blocks start with the read
-            if (pdl && !router_hc && router_multi && !g.dense() && !small_moe) h.next_early = true;
+            if (pdl && !router_hc && router_multi && !g.dense()) h.next_early = true;
             if (router_hc) {
                 h.w_router = (const uint16_t*) w_router->data;
                 h.logits = v_.logits_; h.ids = v_.ids_; h.weights = v_.w_;
@@ -347,11 +344,6 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         }
     }
     if (g.dense()) return dense_ffn(l, v);   // the feed-forward is a gated MLP: no router, experts or side branch
-    if (small_moe) {
-        stamp(l, 17);
-        stamp(l, 18);
-        return true;
-    }
     if (sh_fork) {
         cudaEventRecord(v_.ev_fork_, cs);
         cudaStreamWaitEvent(sh_stream, v_.ev_fork_, 0);
@@ -360,7 +352,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     // the window's rows routed in 2 launches (one router GEMV reading the weight once, one top-10) instead of 2
     // per token; every row's arithmetic is the single-token call's
     // the zero-doorbell graph's plan written by the router's own launch
-    const bool route_planned = !routed && router_multi && !dm && v_.ar_on() && n * (int) K <= kRoutePlanMax && !v_.nvf4_layer(l, n);
+    const bool route_planned = !routed && router_multi && !dm && v_.ar_on() && n * (int) K <= kRoutePlanMax;
     // the shared expert's gate input as one more row of the router's launch (the same input, each output's own bits);
     // not where the shared expert's fused one-token kernel dots it
     const WeightRef* w_sg = v.get("ffn_gate_shexp.weight");
@@ -382,10 +374,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
                 bf16_gemv_fp32_mmvf_multi(v_.mixed_, N, (const uint16_t*) w_router->data, v_.logits_, NE, N,
                                           NE, n, cs);
             }
-            if (wide_moe) {
-                if (!sh_pair) { err = "verify router: layer " + std::to_string(l) + " has no shared expert gate row"; return false; }
-                basalt::kernels::nvf4::select(v_.logits_, (int) NE, v_.sh_g_, n, v_.ids_, v_.w_, v_.sh8_beta_, cs);
-            } else if (route_planned) {
+            if (route_planned) {
                 ResidentPlanArgs pa;
                 pa.res = v_.hits_.d_res + l * g.n_expert; pa.n_expert = (int) g.n_expert;
                 pa.cache_base = v_.hits_.cache_base; pa.slot_off = v_.slot_off_d_; pa.blob = (long long) v_.hits_.blob;
@@ -470,7 +459,6 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             cudaEventRecord(v_.dm_->st_join, v_.dm_->st_s);
         }
     } else if (route_planned) {
-    } else if (v_.ar_on() && v_.nvf4_layer(l, n)) {   // the W4A4 kernels group the routes themselves
     } else if (v_.ar_on()) {
         resident_plan(v_.ids_, n * (int) K, (int) K, v_.hits_.d_res + l * g.n_expert, (int) g.n_expert,
                       v_.hits_.cache_base, v_.slot_off_d_, (long long) v_.hits_.blob,
@@ -487,10 +475,6 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
                              v_.m_x_, v_.m_ids_, v_.m_seq_, cs);
     }
     stamp(l, 17);
-    if (wide_moe) {
-        stamp(l, 18);
-        return true;
-    }
     {
         const WeightRef *wgi = need(v, "ffn_gate_inp_shexp.weight", err), *wsg = need(v, "ffn_gate_shexp.weight", err),
                         *wsu = need(v, "ffn_up_shexp.weight", err), *wsd = need(v, "ffn_down_shexp.weight", err);

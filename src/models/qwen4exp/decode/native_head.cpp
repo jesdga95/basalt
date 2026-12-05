@@ -21,7 +21,6 @@
 namespace basalt::core {
 
 NativeHead::~NativeHead() {
-    if (fp8_) cudaFree(fp8_);
     if (i8_) cudaFree(i8_);
     if (vproxy_) cudaFree(vproxy_);
     if (scratch_) cudaFree(scratch_);
@@ -145,78 +144,6 @@ bool NativeHead::load_i8(const ModelFile& mf, LoadPlan& reads, std::string& err)
     reads.add(sc);
     i8_ = p;
     return true;
-}
-
-bool NativeHead::load_fp8(const ModelFile& mf, LoadPlan& reads, std::string& err) {
-    const Json* rec = mf.meta().get("fp8");
-    if (rec == nullptr) return true;
-    const Json* entries = rec->get("entries");
-    const FileRange r = mf.range("fp8");
-    if (entries == nullptr || r.empty()) {
-        err = "native head: meta.fp8 does not describe the fp8 section";
-        return false;
-    }
-    if (cudaMalloc(&fp8_, r.bytes) != cudaSuccess) {
-        cudaGetLastError();
-        fp8_ = nullptr;
-        err = "native head: no room for the fp8 section";
-        return false;
-    }
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess) dev = 0;
-    LoadItem c;
-    c.file = reads.file(r.path);
-    c.off = r.offset;
-    c.bytes = r.bytes;
-    c.dev = fp8_;
-    c.device = dev;
-    reads.add(c);
-    // the converter's order and alignment (checkpoint.Fp8Rows): lm_head, then per layer shexp_gate_up.L and shexp_down.L,
-    // each codes then scales on 256-byte boundaries; the parsed meta keeps the first entries, which must agree
-    const Json* align = rec->get("align");
-    const std::vector<Json>& listed = entries->items;
-    if (align == nullptr || listed.size() < 3 || entries->count % 2 == 0) {
-        err = "native head: meta.fp8 does not describe the fp8 section";
-        return false;
-    }
-    const uint64_t a = align->u64();
-    const auto up = [a](uint64_t v) { return (v + a - 1) / a * a; };
-    const uint8_t* base = static_cast<const uint8_t*>(fp8_);
-    uint64_t off = 0;
-    for (uint64_t i = 0; i < entries->count; ++i) {
-        const Json& shape = listed[i == 0 ? 0 : 1 + (i - 1) % 2];   // the head, a gate|up, a down
-        const uint64_t out = shape.get("out") ? shape.get("out")->u64() : 0, in = shape.get("in") ? shape.get("in")->u64() : 0;
-        const uint64_t codes = off, scales = up(codes + out * in), end = up(scales + 2 * out);
-        const std::string name = i == 0 ? "lm_head"
-                                        : ((i - 1) % 2 == 0 ? "shexp_gate_up." : "shexp_down.") + std::to_string((i - 1) / 2);
-        if (i < listed.size()) {
-            const Json& e = listed[i];
-            const Json *n = e.get("name"), *c = e.get("codes"), *sc = e.get("scales"), *o = e.get("out"), *k = e.get("in");
-            if (n == nullptr || n->s != name || c == nullptr || c->u64() != codes || sc == nullptr || sc->u64() != scales ||
-                o == nullptr || o->u64() != out || k == nullptr || k->u64() != in) {
-                err = "native head: meta.fp8's entry " + std::to_string(i) + " is not in the converter's layout";
-                return false;
-            }
-        }
-        if (out == 0 || in == 0 || end > r.bytes) {
-            err = "native head: an fp8 entry outside its section";
-            return false;
-        }
-        Fp8Mat m;
-        m.codes = base + codes;
-        m.scales = reinterpret_cast<const uint16_t*>(base + scales);
-        m.out = (int) out;
-        m.in = (int) in;
-        fp8_mats_.emplace_back(name, m);
-        off = end;
-    }
-    return true;
-}
-
-const NativeHead::Fp8Mat* NativeHead::fp8(const std::string& name) const {
-    for (const auto& [n, m] : fp8_mats_)
-        if (n == name) return &m;
-    return nullptr;
 }
 
 bool NativeHead::finish(std::string& err) {

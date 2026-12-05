@@ -28,7 +28,6 @@
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
 #include "basalt/kernels/sampler.hpp"
-#include "basalt/kernels/expert_nvf4.hpp"
 #include "basalt/models/qwen4exp/kernels/ple_dev.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_seg.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
@@ -774,30 +773,6 @@ private:
     uint16_t* xh16_ = nullptr;    // f16 activation rows for a wide window's tensor-core experts (tile_layer)
     // the zero-doorbell graph's routed experts of layer l on tensor cores (kernels/moe_ffn.hpp's tiles): NVFP4 at 2048 x 512
     bool tile_layer(int64_t l) const;
-    // a wide window's routed experts as W4A4 NVFP4 products (kernels/expert_nvf4.hpp) on the zero-doorbell graph's tile
-    // layers: the arena's tensor maps and each layer's expert slots [n_layers * n_expert]
-    basalt::kernels::nvf4::Experts nvf4_;
-    uint8_t* nvf4_scratch_ = nullptr;
-    int32_t* nvf4_slots_ = nullptr;
-    bool nvf4_layer(int64_t l, int n) const {
-        return n > basalt::kernels::nvf4::kMinTokens && nvf4_.ready() && l < (int64_t) nvf4_small_on_.size() &&
-               nvf4_small_on_[(size_t) l];
-    }
-    bool nvf4_init(std::string& err);
-    // the tile layers the pack's fp8 section covers: a window of up to nvf4::kSmallBatch rows runs the layer's MoE in
-    // NInfer's four small-window launches (nvf4::small); a wider one routes with nvf4::select, runs the routed experts on
-    // nvf4_ and the shared expert as NInfer's FP8 A8 products (kernels/fp8_gemm.hpp) with its down into the output rows
-    uint8_t *sh8_x_ = nullptr, *sh8_p_ = nullptr;   // the input's and the SwiGLU product's E4M3 rows
-    float *sh8_xs_ = nullptr, *sh8_ps_ = nullptr, *sh8_beta_ = nullptr;
-    uint16_t* sh8_prod_ = nullptr;                   // the SwiGLU product, BF16 [T][n_ff]
-    basalt::kernels::nvf4::Arena nvf4_arena_;
-    uint8_t* nvf4_small_scratch_ = nullptr;
-    std::vector<char> nvf4_small_on_;
-    int multiprocessors_ = 0;
-    bool nvf4_small(int64_t l, int n) const {
-        return n <= basalt::kernels::nvf4::kSmallBatch && l < (int64_t) nvf4_small_on_.size() && nvf4_small_on_[(size_t) l];
-    }
-    bool nvf4_small_layer(int64_t l, basalt::kernels::nvf4::SmallLayer& out) const;
     float* hit_xs_ = nullptr;
     void* hit_scratch_ = nullptr;
     float *head_mixed_ = nullptr, *head_inj_ = nullptr, *head_logits_ = nullptr;

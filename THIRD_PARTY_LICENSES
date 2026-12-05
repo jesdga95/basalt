@@ -466,20 +466,6 @@ kernel (src/ops/moe/kernels/cuda/block_scaled/nvfp4/rtx5090/tma.cuh, h2048_tma.c
 full/empty stages with the weights by TMA, the persistent task walk, the gate/up and down tile shapes and the down
 product's staged per-warp stores. Licensed under the Apache License, Version 2.0, reproduced above.
 
-The Qwen4 decode windows' W4A4 routed experts (src/kernels/cuda/expert_nvf4.cu) port ninfer's NVFP4 h2048_i512_e256_k8
-grouped expert path (src/ops/moe/kernels/cuda/block_scaled/nvfp4/rtx5090/tma.cuh, grouping.cuh, the prepare_a4_input
-activation quantizer): the routes grouped by expert into 32- and 64-column jobs, the TMA producer warp and mbarrier stages
-feeding mma kind::mxf4nvf4 block-scaled products, the gate/up epilogue quantizing the SwiGLU product to NVFP4 and the
-down epilogue's weighted reduction, and the calibrated per-layer activation divisors with their e4m3(divisor * max / 6)
-group scales. Licensed under the Apache License, Version 2.0, reproduced above.
-
-The Qwen4 small decode windows' MoE (src/kernels/cuda/expert_nvf4_small.cu) ports ninfer's small-window path for
-h2048_i512_e256_k8 (src/ops/moe/kernels/cuda/block_scaled/nvfp4/rtx5090/h2048_shared.cu, h2048_small_batch.cuh,
-h2048_decode.cuh, h2048_activation.cuh, routing/topk.cuh): the router and FP8 shared gate/up rows in one kernel, the
-top-k selection with the shared expert's sigmoid gate and the per-expert grouping, the W4A4 vector gate/up with its
-diagonal-MMA row pairs, and the vector down with the shared expert's FP8 down fused, with the one-row BF16 decode
-kernels. Licensed under the Apache License, Version 2.0, reproduced above.
-
 The Qwen4 DFlash 2 drafter's head candidates (src/kernels/cuda/head_topk.cu) port ninfer's fused linear top-k
 (src/ops/linear/topk/fp8/kernel/mma.cuh, merge.cu): 64-row producer blocks scoring tiles of columns on BF16 tensor cores
 and keeping each column's best 16 as score/id keys, merged in rounds of 32, here over the int8 head rows. Its Q8

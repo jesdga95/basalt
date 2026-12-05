@@ -22,9 +22,6 @@ struct ExpertLayout {
     int version = 0;                      ///< the layout header's version (0 = none given)
     uint64_t max_blob = 0;
     uint64_t total = 0;                   ///< the experts section's size
-    /// per layer {gate/up input, down input}: the calibrated FP32 divisors of the W4A4 expert kernels' activations
-    /// (meta.expert_act; empty when the pack has none)
-    std::vector<float> act_div;
 
     uint64_t blob_bytes(int64_t layer) const { return bytes[(size_t) layer]; }
     uint64_t layer_offset(int64_t layer) const {
@@ -70,9 +67,6 @@ const ExpertLayout& expert_layout();
 /// `n_embd` / `n_ff` / `swiglu_limit`: the model's expert geometry.
 bool expert_layout_load_text(const std::string& text, int64_t n_layers, int64_t n_expert, std::string& err,
                              int64_t n_embd, int64_t n_ff, float swiglu_limit = 0.f);
-/// The pack's meta.expert_act: `gate_up` and `down`, one positive divisor per layer each. False with `err` when they do
-/// not match the loaded layout.
-bool expert_layout_set_act(const std::vector<float>& gate_up, const std::vector<float>& down, std::string& err);
 /// The layout of a model with no routed experts (a dense model): `n_layers` layers, no expert, every blob 0 bytes, nothing native.
 void expert_layout_none(int64_t n_layers);
 /// The newest layout version this engine reads.

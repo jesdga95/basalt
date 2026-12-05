@@ -3,7 +3,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
-#include <utility>
 #include <vector>
 
 namespace basalt::core {
@@ -49,18 +48,6 @@ public:
     /// then FP32 row scales; null without the pack's head_i8 section.
     const void* i8() const { return i8_; }
 
-    /// A matrix of the pack's fp8 section (ninfer's row-scaled FP8: E4M3FN codes [out][in], BF16 scale words [out]).
-    struct Fp8Mat {
-        const uint8_t* codes = nullptr;
-        const uint16_t* scales = nullptr;
-        int out = 0, in = 0;
-    };
-    /// The pack's fp8 section on the device (the output head `lm_head`; per layer `shexp_gate_up.L`, gate and up
-    /// stacked, and `shexp_down.L`); a pack without it loads nothing.
-    bool load_fp8(const ModelFile& mf, LoadPlan& reads, std::string& err);
-    /// `name`'s matrix, or null (no fp8 section, or no such entry).
-    const Fp8Mat* fp8(const std::string& name) const;
-
 private:
     void* weights_ = nullptr;
     void* vproxy_ = nullptr;
@@ -70,8 +57,6 @@ private:
     int type_ = -1;
     bool planes_ = false;
     void* i8_ = nullptr;
-    void* fp8_ = nullptr;
-    std::vector<std::pair<std::string, Fp8Mat>> fp8_mats_;
 };
 
 /// `token_embd.weight` in its GGUF form (the IQ model files), in mapped pinned host memory: a row

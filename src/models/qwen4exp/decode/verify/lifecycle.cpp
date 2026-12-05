@@ -108,7 +108,6 @@ Verifier::~Verifier() {
     if (link_st_) cudaFree(link_st_);
     if (skip_) cudaFree(skip_);
     if (slot_off_d_) cudaFree(slot_off_d_);
-    if (nvf4_slots_) cudaFree(nvf4_slots_);
     if (arena_) cudaFree(arena_);
     void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_x_, h_ids_, h_seq_, h_flag_, h_ymiss_, h_pend_,
                      h_flagA_, h_plan_, h_flagB_, h_q_, h_qp_, h_top_, h_head_from_, h_plan_err_, h_pprev_};
@@ -266,14 +265,6 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         }
         nat_xq_ = b.take<uint8_t>(T * nat_act);
         xh16_ = b.take<uint16_t>(T * N);
-        nvf4_scratch_ = b.take<uint8_t>(basalt::kernels::nvf4::scratch_bytes((int) T));
-        nvf4_small_scratch_ = b.take<uint8_t>(basalt::kernels::nvf4::small_scratch_bytes());
-        sh8_x_ = b.take<uint8_t>(T * N);
-        sh8_xs_ = b.take<float>(T);
-        sh8_prod_ = b.take<uint16_t>(T * basalt::kernels::nvf4::kWidth);
-        sh8_p_ = b.take<uint8_t>(T * basalt::kernels::nvf4::kWidth);
-        sh8_ps_ = b.take<float>(T);
-        sh8_beta_ = b.take<float>(T);
         hit_scratch_ = b.take<uint8_t>(std::max<uint64_t>(
             basalt::kernels::moe_hit_grouped_scratch_bytes((int64_t) (T * K), g.n_embd, g.n_ff), nat_scratch));
         head_mixed_ = b.take<float>(T * N); head_inj_ = b.take<float>(HC);
@@ -414,7 +405,6 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         if (!ok2) { cudaGetLastError(); all_resident_ = false; device_plan_ = false; }
     }
     if (!dm_init(err)) return false;
-    if (!nvf4_init(err)) return false;
     basalt::log::info("basalt verify", "window up to %d tokens, %.1f MiB of device buffers%s", max_t,
                  (double) count.used / 1048576.0,
                  all_resident_ ? " (100% VRAM resident: zero-doorbell graph)" : "");

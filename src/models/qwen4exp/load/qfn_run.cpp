@@ -277,21 +277,6 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         if (!layout_ok) {
             return fatal_start_error(err);
         }
-        // the W4A4 expert kernels' calibrated activation divisors (a pack without them keeps those layers on the f16 tiles)
-        if (const basalt::core::Json* act = model_file.meta().get("expert_act")) {
-            const auto floats = [](const basalt::core::Json* a, std::vector<float>& v) {
-                if (a == nullptr || !a->is_array() || a->count != a->items.size()) return false;
-                for (const auto& x : a->items) {
-                    if (!x.is_number()) return false;
-                    v.push_back((float) x.num());
-                }
-                return true;
-            };
-            std::vector<float> gu, dn;
-            if (!floats(act->get("gate_up"), gu) || !floats(act->get("down"), dn) ||
-                !basalt::kernels::cpu::expert_layout_set_act(gu, dn, err))
-                return fatal_start_error(o.model + ": " + (err.empty() ? std::string("meta.expert_act is malformed") : err));
-        }
         // Every layer's formats must have GPU expert kernels and a prompt-path dequantizer, checked here, before
         // anything is allocated: an unsupported type would otherwise fail from inside the first verify window or leave
         // the prompt path's fp16 buffer unwritten.

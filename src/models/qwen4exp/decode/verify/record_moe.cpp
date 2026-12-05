@@ -20,7 +20,6 @@
 #include "basalt/kernels/quantize_act.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/moe_ffn.hpp"
-#include "basalt/kernels/fp8_gemm.hpp"
 #include <exception>
 #include <string>
 
@@ -46,7 +45,6 @@ bool Verifier::WindowRecorder::post(int64_t l) {
     float* hit_out = v_.hit_out_;
     float* parts_out = v_.parts_;
     const auto& lay = basalt::kernels::cpu::expert_layout();
-    const bool small_moe = !dm && v_.ar_on() && v_.nvf4_small(l, n);
     // the VRAM groups now; the PCIe groups once the copy engine has landed them in staging.
     // `gy`: the native launch's groups side by side (0: cap, one block row per possible group).
     auto grouped = [&](const unsigned long long* gp, const int32_t* gs, const int32_t* gn, int64_t gy, float* dst_buf) {
@@ -143,41 +141,7 @@ bool Verifier::WindowRecorder::post(int64_t l) {
         stamp(l, 22);
     } else if (v_.ar_on()) {
         stamp(l, 19);
-        if (small_moe) {   // routes, shared expert and routed experts into the layer's output rows
-            basalt::kernels::nvf4::SmallLayer layer;
-            if (!v_.nvf4_small_layer(l, layer)) {
-                err = "verify: layer " + std::to_string(l) + "'s small-window weights went missing";
-                return false;
-            }
-            basalt::kernels::nvf4::small(v_.nvf4_arena_, layer, v_.mixed_, n, v_.ids_, v_.w_, v_.bo_,
-                                         v_.nvf4_small_scratch_, v_.multiprocessors_, cs);
-        } else if (v_.nvf4_layer(l, n)) {   // a wide window: W4A4 grouped products, summed with the routing weights
-            basalt::kernels::nvf4::Layer layer;
-            layer.slot = v_.nvf4_slots_ + l * g.n_expert;
-            layer.gate_up_divisor = lay.act_div[(size_t) (2 * l)];
-            layer.down_divisor = lay.act_div[(size_t) (2 * l + 1)];
-            basalt::kernels::nvf4::SmallLayer sh;
-            if (!v_.nvf4_small_layer(l, sh)) {
-                err = "verify: layer " + std::to_string(l) + "'s shared expert went missing";
-                return false;
-            }
-            PdlScope ps(false);
-            v_.nvf4_.run(layer, v_.mixed_, n, v_.ids_, v_.w_, cs);
-            // NInfer's shared expert after the routed sum (launch_shared_gate, launch_shared_down: the A8 route): the
-            // input and the SwiGLU product as E4M3 rows, the down product added with its gate into the output rows
-            namespace k8 = basalt::kernels;
-            constexpr int H = basalt::kernels::nvf4::kHidden, W = basalt::kernels::nvf4::kWidth;
-            k8::fp8_a8_quantize_f32(v_.mixed_, H, n, v_.sh8_x_, v_.sh8_xs_, cs);
-            k8::Fp8A8Gemm gu;
-            gu.x = v_.sh8_x_; gu.x_scales = v_.sh8_xs_; gu.w = sh.shared_gate_up; gu.w_scales = sh.shared_gate_up_scales;
-            gu.rows = 2 * W; gu.k = H; gu.tokens = n;
-            k8::fp8_a8_swiglu_bf16(gu, v_.sh8_prod_, cs);
-            k8::fp8_a8_quantize_bf16(v_.sh8_prod_, W, n, v_.sh8_p_, v_.sh8_ps_, cs);
-            k8::Fp8A8Gemm dn;
-            dn.x = v_.sh8_p_; dn.x_scales = v_.sh8_ps_; dn.w = sh.shared_down; dn.w_scales = sh.shared_down_scales;
-            dn.rows = H; dn.k = W; dn.tokens = n;
-            k8::fp8_a8_shared_down_f32(dn, v_.sh8_beta_, v_.nvf4_.routed_sum(), v_.bo_, cs);
-        } else if (v_.tile_layer(l)) {   // every entry's bits are its own at any window size (expert_tile.cuh)
+        if (v_.tile_layer(l)) {   // every entry's bits are its own at any window size (expert_tile.cuh)
             const auto& f = lay.fmt[(size_t) l];
             basalt::kernels::moe::Experts ex;
             ex.n_expert = (int) g.n_expert;
@@ -232,8 +196,7 @@ bool Verifier::WindowRecorder::post(int64_t l) {
         }
         moe_hit_add(parts_out, hit_out, p_dst, p_counts + 1, cap, N, cs);
     }
-    const bool wide_moe = !dm && v_.ar_on() && v_.nvf4_layer(l, n);
-    if (!small_moe && !wide_moe && !v_.prof_on_ && v_.sh_cs_ != nullptr && v_.ev_fork_ != nullptr && v_.ev_join_ != nullptr) {
+    if (!v_.prof_on_ && v_.sh_cs_ != nullptr && v_.ev_fork_ != nullptr && v_.ev_join_ != nullptr) {
         cudaStreamWaitEvent(cs, v_.ev_join_, 0);
         if (ring_fork) cudaStreamWaitEvent(cs, v_.ev_ring_join_, 0);   // the ring's launch
     }
@@ -253,7 +216,6 @@ bool Verifier::WindowRecorder::post(int64_t l) {
                             ring, cs, !v_.dm_->tags, tag_done, v_.dm_->tags ? v_.m_flag_ : nullptr, v_.dm_->cseen,
                             sh_read ? v_.sh_g_ : nullptr);
         } catch (const std::exception& e) { err = "verify combine: " + std::string(e.what()); return false; }
-    } else if (small_moe || wide_moe) {   // nvf4::small or the shared down wrote the output rows
     } else if (n == 1 && l + 1 < v_.le_ && !cvec().covers(l) && dec_hc && K <= 16) {
         // a one-token step: the next layer's first read forms it (flush_comb when that read does not apply it); a
         // wide window keeps the kernel, whose work the read would repeat per token

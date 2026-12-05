@@ -323,29 +323,10 @@ def splice_dense_i8(a) -> None:
     print(f"done: {len(job.rows)} sections, {out.stat().st_size / (1 << 30):.3f} GiB, {time.time() - job.t0:.1f} s -> {out}")
 
 
-def expert_act_record(path: str) -> dict:
-    """--expert-act FILE: the W4A4 expert kernels' activation divisors, {"gate_up": [...], "down": [...]} with one
-    positive finite FP32 divisor per layer each (the calibration's 448 x 6 / max |x| of the routed experts' input and of
-    their SwiGLU product), as meta.expert_act."""
-    try:
-        rec = json.loads(Path(path).read_text())
-    except (OSError, ValueError) as e:
-        die(f"--expert-act {path}: {e}")
-    out = {}
-    for k in ("gate_up", "down"):
-        v = rec.get(k) if isinstance(rec, dict) else None
-        if not isinstance(v, list) or not v or not all(isinstance(x, (int, float)) and math.isfinite(x) and x > 0 for x in v):
-            die(f"--expert-act {path}: {k} must be a list of positive finite numbers")
-        out[k] = [struct.unpack("<f", struct.pack("<f", x))[0] for x in v]
-    if len(out["gate_up"]) != len(out["down"]):
-        die(f"--expert-act {path}: gate_up and down differ in length")
-    return out
-
-
 def splice_head_i8(a) -> None:
-    """--splice BASE --out PACK with any of --head-i8 --checkpoint DIR, --fp8 --checkpoint DIR, --hc-fp8 --checkpoint DIR, --expert-act FILE and
+    """--splice BASE --out PACK with any of --head-i8 --checkpoint DIR, --fp8 --checkpoint DIR, --hc-fp8 --checkpoint DIR and
     --drafter DIR: BASE (a qwen4exp pack, built from DIR) with the head_i8 section added (the output head as int8 rows
-    rounded once from DIR's BF16 lm_head), the fp8 section added (checkpoint.Fp8Rows), meta.expert_act set and the dflash2 section in place of BASE's (dflash2_attach.py's rounding of the
+    rounded once from DIR's BF16 lm_head), the fp8 section added (checkpoint.Fp8Rows), the hc_fp8 section added (checkpoint.HcFp8) and the dflash2 section in place of BASE's (dflash2_attach.py's rounding of the
     drafter's BF16 tensors). Every other section is copied byte for byte; BASE is never touched."""
     import multiprocessing
     import checkpoint as C
@@ -364,8 +345,6 @@ def splice_head_i8(a) -> None:
             hd = C.HeadInt8(C.Checkpoint(a.checkpoint))
         except S.ConvertError as e:
             die(str(e))
-    if a.expert_act:
-        meta["expert_act"] = expert_act_record(a.expert_act)
     f8 = None
     if a.fp8:
         if C.Fp8Rows.SECTION in base.sections or meta.get("fp8"):
@@ -1472,9 +1451,6 @@ def main():
                          "both: beside their other copies (with --into PACK --undo-dir DIR, added to a qwen4exp pack "
                          "built from the same checkpoint); only: in place of the layers' Q6_K/Q8_0 projections (the "
                          "indexer's BF16 q and k, the draft layer's Q8_0 and the hyper-connections' BF16 copies stay)")
-    ap.add_argument("--expert-act", metavar="FILE.json",
-                    help="with --splice PACK and --out (and --head-i8): PACK with meta.expert_act, the W4A4 expert "
-                         "kernels' activation divisors {gate_up, down} per layer")
     ap.add_argument("--head-i8", action="store_true",
                     help="with --splice PACK, --checkpoint DIR and --out: PACK plus the head_i8 section (the output head "
                          "as int8 rows, one FP32 scale per row, rounded once from DIR's BF16 lm_head)")
@@ -1543,10 +1519,10 @@ def main():
     if a.experts_mxfp8 and (not a.checkpoint or a.sections_from):
         ap.error("--experts-mxfp8 goes with a gemma4 --checkpoint")
     a.trunk_bf16 = (a.trunk == "bf16")
-    if a.splice and (a.head_i8 or a.expert_act or a.drafter or a.fp8 or a.hc_fp8):
+    if a.splice and (a.head_i8 or a.drafter or a.fp8 or a.hc_fp8):
         if a.dense_i8 or ((a.head_i8 or a.fp8 or a.hc_fp8) and not a.checkpoint) or not a.out or a.into or a.undo_dir or a.roll_back \
                 or a.dspark or a.dfly or a.gguf or a.sections_from:
-            ap.error("--splice with --head-i8, --fp8 or --hc-fp8 (and --checkpoint), --expert-act or --drafter takes --out")
+            ap.error("--splice with --head-i8, --fp8 or --hc-fp8 (and --checkpoint) or --drafter takes --out")
         splice_head_i8(a)
         return
     if a.splice:

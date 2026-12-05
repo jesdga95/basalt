@@ -3,7 +3,6 @@
 #include "basalt/kernels/cpu/neon.hpp"
 #include "basalt/platform/cpu.hpp"
 
-#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -25,25 +24,6 @@ void expert_layout_none(int64_t n_layers) {
     L.offset.assign((size_t) n_layers, 0);
     L.bytes.assign((size_t) n_layers, 0);
     g_layout = std::move(L);
-}
-
-bool expert_layout_set_act(const std::vector<float>& gate_up, const std::vector<float>& down, std::string& err) {
-    const size_t n = (size_t) g_layout.n_layers;
-    if (gate_up.size() != n || down.size() != n) {
-        err = "meta.expert_act: one divisor a layer for gate_up and down";
-        return false;
-    }
-    std::vector<float> v(2 * n);
-    for (size_t l = 0; l < n; ++l) {
-        if (!(gate_up[l] > 0.0f && down[l] > 0.0f && std::isfinite(gate_up[l]) && std::isfinite(down[l]))) {
-            err = "meta.expert_act: a divisor is not positive and finite";
-            return false;
-        }
-        v[2 * l] = gate_up[l];
-        v[2 * l + 1] = down[l];
-    }
-    g_layout.act_div = std::move(v);
-    return true;
 }
 
 int cpu_isa_cap() { return 3; }   // no cap
