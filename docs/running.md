@@ -188,6 +188,15 @@ free above `conversation-cache-min-free-mib`, and the RAM is given back once the
 whole budget is not stored either. The log says so when the queue or the budget (it names the setting), the RAM or the volume keeps a
 conversation off the disk.
 
+Qwen3.8-Flash-Next writes a conversation whose whole image free RAM does not admit to the disk tier from the session a few MiB at a
+time, and reads one that does not fit whole in free RAM with its K/V going from the files straight into the session: neither needs RAM
+for the whole conversation, only for the write buffer or the running states (a layer split copies whole images as before). Such a write
+holds no image in the writer's queue, so the queue's cap above does not apply to it; the budget does. Every slot waits for such a
+write. A conversation whose image RAM admits is captured, and the disk tier's writer thread writes it. When even the write buffer or
+the running states are not free above the disk tier's floor, room is made first: the K/V kept for the next park is dropped, the queued
+images are written, and conversations parked in RAM leave it, the longest parked first, until there is room. Of those, one at most is
+written to disk for the step; the others leave only when the disk tier holds them already. A step that still finds no room is refused.
+
 ## Sleep: `--idle-sleep`
 
 After the given seconds without requests, the engine frees its VRAM (the driver moves the GPU state to host memory). The process and its

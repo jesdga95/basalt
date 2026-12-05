@@ -255,8 +255,9 @@ Flow Request::restore() {
         }
     }
     if (from_disk) {
-        const uint64_t need = runtime_.disk.load_bytes(on_disk);
-        // the image is held only until its cells are on the card: the RAM guard's floor, as for a park to disk
+        uint64_t need = runtime_.disk.load_bytes(on_disk);
+        // the image is held only until its cells are on the card: the RAM guard's floor, as for a park to disk. The same
+        // floor admits the read that leaves the K/V in its files, which holds less still.
         const uint64_t floor = std::max<uint64_t>(runtime_.guard_floor, basalt::platform::ram_reserve());
         const auto t0 = Clock::now();
         basalt::core::SavedConversation image;
@@ -275,16 +276,38 @@ Flow Request::restore() {
                 basalt::log::info("basalt serve", "conversation cache: RAM short for a %lld-token image; the mapped "
                                   "experts view given back, and it fits", (long long) on_disk.tokens);
         }
+        const bool in_files = disk_kv_in_files(admitted);
+        const int64_t wanted = on_disk.tokens;
+        if (in_files) {   // only the running states come to RAM
+            need = runtime_.disk.load_bytes(on_disk, false);
+            runtime_.disk.touch(on_disk);   // the writes that make room for it evict it last
+            admitted = runtime_.admit_streamed(need, floor, &why);
+            // what left RAM for it went into the disk tier's index: the match is looked up again
+            on_disk = runtime_.disk.best(ids32.data(), ids32.size(), runtime_.req_imgs, want_cvec);
+            admitted = admitted && on_disk.tokens == wanted;
+        }
         if (!admitted) {
-            basalt::log::warn("basalt serve", "conversation cache: %lld tokens on disk not read: %s",
-                              (long long) on_disk.tokens, basalt::core::conversation_refusal(why).c_str());
-        } else if (!runtime_.disk.load(on_disk, image, de)) {
+            basalt::log::warn("basalt serve", "conversation cache: %lld tokens on disk not read: %s", (long long) wanted,
+                              why ? "the match left the disk tier while RAM was made for it"
+                                  : basalt::core::conversation_refusal(why).c_str());
+        } else if (!runtime_.disk.load(on_disk, image, de, in_files ? &incoming_kv : nullptr)) {
+            incoming_kv.reset();
             basalt::log::warn("basalt serve", "conversation cache: reading from disk failed (%s); the file is "
                               "dropped", de.c_str());
         } else {
             const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
-            basalt::log::info("basalt serve", "conversation cache: read %lld tokens from disk in %.1f ms "
-                              "(%.2f GB of state)", (long long) on_disk.tokens, ms, (double) image.bytes() / 1e9);
+            if (incoming_kv) {
+                uint64_t kv_bytes = 0;
+                for (size_t i = 0; i < incoming_kv->layers(); ++i)
+                    for (int b = 0; b < 5; ++b) kv_bytes += incoming_kv->bytes(i, b);
+                basalt::log::info("basalt serve", "conversation cache: read %lld tokens from disk in %.1f ms "
+                                  "(%.2f GB of running state; %.2f GB of K/V go from the files into the session at "
+                                  "the restore)", (long long) on_disk.tokens, ms, (double) image.bytes() / 1e9,
+                                  (double) kv_bytes / 1e9);
+            } else {
+                basalt::log::info("basalt serve", "conversation cache: read %lld tokens from disk in %.1f ms "
+                                  "(%.2f GB of state)", (long long) on_disk.tokens, ms, (double) image.bytes() / 1e9);
+            }
             incoming.emplace(std::move(image));
             in_tokens = on_disk.tokens;
             in_live = true;
@@ -416,7 +439,7 @@ Flow Request::restore() {
                 runtime_.park_recycle_limit(runtime_.park_prefault_segments((int64_t) runtime_.live.size())));
     }
     if (incoming) {
-        incoming.reset();   // its running state and checkpoints are in the session now
+        drop_incoming();   // its running state and checkpoints are in the session now
         const double restore_ms = std::chrono::duration<double, std::milli>(Clock::now() - restore_t0).count();
         basalt::log::info("basalt serve", "conversation cache: restored %lld tokens (%s) in %.1f ms; parked=%zu bytes=%zu",
                      (long long) resume, from_live ? "live" : "checkpoint", restore_ms,
