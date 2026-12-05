@@ -46,6 +46,8 @@
 #include "basalt/log.hpp"
 namespace basalt::core {
 namespace { bool g_kv_int8 = false, g_kv_q4 = false, g_kv_fp4 = false, g_kv_fp4_rot = true, g_kv_hybrid = false, g_kv_k8v5 = false; }
+// g_kv_fp4_rot is the shared rotation gate for the 4-bit codes: only `--kv nvfp4-direct` clears it (qfn_run.cpp);
+// plain q4_0 has no unrotated form, so with it the gate always reads true.
 void qsa_set_kv_int8(bool enabled) { g_kv_int8 = enabled; }
 bool qsa_kv_int8() { return g_kv_int8; }
 void qsa_set_kv_fp4(bool enabled) { g_kv_q4 = g_kv_fp4 = enabled; }
