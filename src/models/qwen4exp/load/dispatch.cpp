@@ -186,6 +186,7 @@ int dispatch(Context& context) {
             .mtp_on = mtp_on,
             .dflash2 = dflash2,
             .df_on = df_on,
+            .window_arena_planned = context.window_arena_planned,
             .mtp_kv = mtp_kv,
             .n_vocab = n_vocab,
             .grammar_vocab = grammar_vocab,

@@ -40,6 +40,8 @@ public:
     const void* vproxy() const { return vproxy_; }
     /// A Q8_0 head held as bit planes (q80_vhead.hpp): weights() is in that layout for every reader.
     bool planes() const { return planes_; }
+    /// finish() rewrites this head into bit planes: what sizing before finish counts with.
+    bool planes_planned() const;
 
 private:
     void* weights_ = nullptr;

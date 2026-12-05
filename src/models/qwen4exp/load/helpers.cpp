@@ -16,6 +16,21 @@ int fatal_start_error(const std::string& text) {
     basalt::log::error("basalt", "%s", text.c_str());
     return 1;
 }
+void checkpoint_parts(const basalt::core::ModelGeometry& g, const basalt::core::SessionState& ss,
+                      const std::vector<std::unique_ptr<GpuStage>>& stages, uint64_t& bytes, std::vector<uint64_t>& parts) {
+    bytes = 0;
+    parts.clear();
+    auto add = [&](const basalt::core::SessionState& u) {
+        bytes += basalt::core::conversation_checkpoint_bytes(u, g);
+        basalt::core::ConversationStateSizes z;
+        std::string ze;
+        const bool known = basalt::core::conversation_session_sizes(g, u, z, ze);
+        parts.push_back(known && z.gdn >= basalt::core::CheckpointBytes::allocator_type::kMinBytes ? (uint64_t) z.gdn : 0);
+    };
+    add(ss);
+    for (const auto& st : stages) add(st->ss);
+}
+
 // " (N MiB of M MiB VRAM free on this GPU)" for an allocation's failure message (clears the error first)
 std::string vram_free_note() {
     (void) cudaGetLastError();
