@@ -10,6 +10,7 @@ basalt::kernels::native_small_q80_heads_kernel p+0,p+24
 basalt::kernels::native_small_q80_seg_kernel p+0,p+12,p+28,p+40,p+96
 basalt::kernels::native_q80_mma_kernel p+0,p+24
 basalt::kernels::native_q80_mma_seg_kernel p+0,p+12,p+28,p+40,p+96
+basalt::kernels::dense_sk_kernel p+0,p+16,p+24,p+40                                 # w0, n0, w1, n1: the int8 rows held before the window lands
 basalt::kernels::q4_(moe|flash|a3b)::gr_down_staged(_deep)?_kernel p+48           # m.a[0].w_down
 basalt::kernels::router_logits_2304_kernel p+8                                     # gate
 basalt::kernels::q80p_rows_kernel p+0,p+40                                         # w; k is set before the window's graph

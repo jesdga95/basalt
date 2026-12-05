@@ -47,6 +47,12 @@ void dense_tc_pair(int type0, const void* w0, float* y0, int n_out0, int type1, 
 /// start, so the pair's blocks stage their first tiles on the SMs the read leaves.
 int dense_tc_pair_mask();
 
+/// One pass over int8-row weights for a window of 1 to 8 tokens (dense_sk.cu): a warp a row, y[t * n_out + r] the row's dot with
+/// token t's q8_1 row times the row's scale.  w1 null: one matrix.  Not bit-stable against dense_tc.
+bool dense_sk_supported(int n_in, int ncols, int n_out0, int n_out1, const void* w0, const void* w1, const void* x) noexcept;
+void dense_sk(const void* w0, float* y0, int n_out0, const void* w1, float* y1, int n_out1, const void* x_q8_1, int n_in, int ncols,
+              void* stream);
+
 /// W8A8 projection of a wide window (dense_w8a8.cu): int8-row weights (codes, then fp32 row scales), per-token activation
 /// scales, one int32 sum over K.  w1 null: one matrix.  Not bit-stable against dense_tc.
 bool dense_w8a8_supported(int n_in, int ncols, int n_out0, int n_out1, const void* w0, const void* w1, const void* x) noexcept;
