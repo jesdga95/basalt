@@ -44,6 +44,8 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
 /// The same scores in BF16 MMA (adapted from NInfer's indexer scorer; the prompt path's): BF16 operands, FP32
 /// accumulation, so a near-tie can select differently from the FP32 scorers; the tail block n_bid is the warp kernel's
 /// arithmetic. False (nothing launched) on another geometry or a card without tensor cores.
+/// Whether qsa_block_scores_bf16 runs on the current device for these shapes (it opts in its shared memory once per device).
+bool qsa_block_scores_bf16_ready(const QsaShapes& s);
 bool qsa_block_scores_bf16(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
                            int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks);
 

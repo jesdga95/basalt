@@ -135,36 +135,51 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                                                              basalt::kernels::kStepNBid)];
     // the two-pass keys are prepared once, for a card where the BF16 scorer declines
     bool tp_ok = false, tp_tried = false;
-    for (int64_t t0 = 0; t0 < T; t0 += m.sel_batch) {
-        const int64_t nb = std::min(m.sel_batch, T - t0);
+    // The BF16 scorer's rows are as wide as the chunk's last query reaches, not as wide as the longest context the start
+    // allows: the scores scratch (sel_batch rows of max_blocks) holds proportionally more queries a call, so a short
+    // context scores and selects wide windows (full grids, few launches) where a long one keeps its rows.  Every
+    // kernel takes the row stride as a parameter and writes only below the query's own block count: the ids do not change.
+    int64_t sel_win = m.sel_batch, sel_stride = m.max_blocks;
+    if (basalt::kernels::qsa_block_scores_bf16_ready(s)) {
+        const int64_t cols = std::min<int64_t>(m.max_blocks, (tp_nbid + 2 + 63) / 64 * 64);
+        // a window's scores stay in the L2 between the scorer and the select (96 MB on the 5090)
+        constexpr int64_t kWindowScoreBytes = 24ll << 20;
+        const int64_t rows = std::min((m.sel_batch * m.max_blocks) / cols, kWindowScoreBytes / (cols * 4)) / 256 * 256;
+        if (rows > m.sel_batch) {
+            sel_win = std::min<int64_t>(rows, 4096);
+            sel_stride = cols;
+        }
+    }
+    for (int64_t t0 = 0; t0 < T; t0 += sel_win) {
+        const int64_t nb = std::min(sel_win, T - t0);
         const int32_t* steps0 = m.steps_dev + t0 * basalt::kernels::kStepCount;
         // the grid reaches the batch's last query's n_bid (they rise with the position)
         const int64_t active = (int64_t) m.steps_host[(size_t) ((t0 + nb - 1) * basalt::kernels::kStepCount +
                                                                 basalt::kernels::kStepNBid)] + 1;
         // the scores in BF16 MMA (NInfer's indexer scorer); a card without tensor cores keeps the FP32 scorers
         const bool bf_call = basalt::kernels::qsa_block_scores_bf16(st.idx_pooled, st.idx_dead, m.q_idx + t0 * IDXQ,
-                                                                    steps0, nb, m.max_blocks, s, m.sel_scores, m.cs,
+                                                                    steps0, nb, sel_stride, s, m.sel_scores, m.cs,
                                                                     active);
         if (!bf_call && !tp_tried) {
             tp_tried = true;
             tp_ok = !tp_off && IDXD == 128 && tp_nbid + 1 >= tp::kMinBlocks &&
-                    basalt::kernels::qsa_two_pass_keys(st.idx_pooled, tp_nbid, m.sel_batch, m.max_blocks, m.attn,
+                    basalt::kernels::qsa_two_pass_keys(st.idx_pooled, tp_nbid, m.sel_batch, sel_stride, m.attn,
                                                        tp_bytes, m.cs);
         }
         const bool tp_call = !bf_call && tp_ok && active >= tp::kMinBlocks &&
                              basalt::kernels::qsa_block_scores_two_pass(st.idx_pooled, st.idx_dead, m.q_idx + t0 * IDXQ,
-                                                                        steps0, nb, m.sel_batch, m.max_blocks, s,
+                                                                        steps0, nb, m.sel_batch, sel_stride, s,
                                                                         m.sel_scores, m.attn, tp_bytes, m.cs, active);
         // the scores on tensor cores (3xTF32: FP32-level, not bitwise)
         if (!bf_call && !tp_call && !basalt::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, m.q_idx + t0 * IDXQ,
-                                                                         steps0, nb, m.max_blocks, s, m.sel_scores,
+                                                                         steps0, nb, sel_stride, s, m.sel_scores,
                                                                          m.cs, active))
             basalt::kernels::qsa_block_scores(st.idx_pooled, st.idx_dead, m.q_idx + t0 * IDXQ, steps0, nb,
-                                              m.max_blocks, s, m.sel_scores, m.cs, active);
+                                              sel_stride, s, m.sel_scores, m.cs, active);
         // the partitioned radix select (NInfer's) where m.attn is free (not the two-pass scores' scratch); the same ids
-        if (!(bf_call && basalt::kernels::qsa_block_topk_part(m.sel_scores, steps0, nb, m.max_blocks, m.cap, s,
+        if (!(bf_call && basalt::kernels::qsa_block_topk_part(m.sel_scores, steps0, nb, sel_stride, m.cap, s,
                                                               m.sel_ids + t0 * m.cap, m.attn, tp_bytes, m.cs, active)))
-            basalt::kernels::qsa_block_topk(m.sel_scores, steps0, nb, m.max_blocks, m.cap, s,
+            basalt::kernels::qsa_block_topk(m.sel_scores, steps0, nb, sel_stride, m.cap, s,
                                             m.sel_ids + t0 * m.cap, m.cs, active);
         if (tp_call && tp_check) {
             // this stage's own buffers, on its own card (a layer split runs one Prefill per card), freed with m.owned
