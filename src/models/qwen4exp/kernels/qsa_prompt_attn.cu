@@ -1,11 +1,11 @@
 // src/models/qwen4exp/kernels/qsa_prompt_attn.cu - see include/basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp.
 #include <cstdlib>
-#include <cstring>
 #include "basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_k8v5.hpp"
 #include "basalt/kernels/kv_fp4.cuh"
+#include "kernels/cuda/fp4_cvt.cuh"   // e2m1x8_f16x2 for the body's NVFP4 decode
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -14,7 +14,6 @@
 
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
 #include <type_traits>
 #include "basalt/log.hpp"
 
