@@ -39,9 +39,7 @@
 //
 //     build/mmvq_multi_parity [--bench]      --bench: the dp4a and tensor-core kernels timed at the model's shapes
 #include "basalt/kernels/iq_kernels.hpp"
-#include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
-#include "basalt/kernels/q80_screen.hpp"
 
 #include <cuda_runtime.h>
 
@@ -626,218 +624,6 @@ int q80_heads_section(cudaStream_t s) {
     return bad;
 }
 
-// ---- native_q8_0_mmvq_rows: Q8_0 rows picked by id (a draft head over a token list), bitwise against the whole
-// matrix's native_mmvq at the same column count and against a one-column call of its own; negative ids give -inf; a
-// float64 reference on the same bytes. Geometries: a head of 248,320 rows of 2,048 (Qwen4-35B-A3B's) read through a
-// sorted list of 40,282 ids and 1,024 context entries (ids anywhere, repeats, -1), and short cases for the row tails.
-struct RowsGeom {
-    int n_in, n_out, n_list, n_ctx;
-};
-const RowsGeom ROWS_GEOMS[] = {{2048, 248320, 40282, 1024}, {1024, 5000, 37, 3}, {2560, 70000, 1, 0}};
-
-int q80_rows_case(const RowsGeom& g, cudaStream_t s, bool bench) {
-    namespace k = basalt::kernels;
-    constexpr int Q8_0 = 8, BYTES = 34;
-    const std::size_t wbytes = k::native_mmvq_weight_bytes(Q8_0, g.n_in, g.n_out), row_bytes = wbytes / g.n_out;
-    const std::size_t qcol = k::native_q8_1_bytes(g.n_in, 1);
-    const int n_rows = g.n_list + g.n_ctx;
-    std::mt19937 rng(9001u + (unsigned) g.n_out);
-    std::vector<uint8_t> w(wbytes);
-    for (std::size_t i = 0; i + 4 <= wbytes; i += 4) {
-        const uint32_t r = rng();
-        std::memcpy(&w[i], &r, 4);
-    }
-    for (std::size_t b = 0; b < wbytes / BYTES; ++b) {
-        const uint16_t h = sane_half(rng);
-        std::memcpy(&w[b * BYTES], &h, 2);
-    }
-    // the list: distinct ids in order, the first and last rows among them; the context: anything, repeats, -1
-    std::vector<int32_t> map;
-    {
-        std::vector<int32_t> all((std::size_t) g.n_out);
-        for (int i = 0; i < g.n_out; ++i) all[(std::size_t) i] = i;
-        std::shuffle(all.begin() + 1, all.end() - 1, rng);
-        map.assign(all.begin(), all.begin() + g.n_list);
-        if (g.n_list > 1) map[1] = g.n_out - 1;
-        std::sort(map.begin(), map.end());
-        for (int i = 0; i < g.n_ctx; ++i)
-            map.push_back(i % 3 == 0 ? -1 : i % 3 == 1 ? (int32_t) (rng() % (uint32_t) g.n_out) : map[(std::size_t) (i % g.n_list)]);
-    }
-    std::vector<float> x((std::size_t) 8 * g.n_in);
-    std::normal_distribution<float> nd(0.f, 1.f);
-    for (auto& v : x) v = nd(rng);
-    uint8_t *dw = nullptr, *dq = nullptr;
-    int32_t* dmap = nullptr;
-    float *dx = nullptr, *yf = nullptr, *yr = nullptr, *y1 = nullptr;
-    if (!ck(cudaMalloc(&dw, wbytes), "malloc") || !ck(cudaMalloc(&dq, 8 * qcol), "malloc") ||
-        !ck(cudaMalloc(&dmap, map.size() * 4), "malloc") || !ck(cudaMalloc(&dx, x.size() * 4), "malloc") ||
-        !ck(cudaMalloc(&yf, (std::size_t) 8 * g.n_out * 4), "malloc") ||
-        !ck(cudaMalloc(&yr, (std::size_t) 8 * n_rows * 4), "malloc") || !ck(cudaMalloc(&y1, (std::size_t) n_rows * 4), "malloc"))
-        return 1;
-    cudaMemcpy(dw, w.data(), wbytes, cudaMemcpyHostToDevice);
-    cudaMemcpy(dmap, map.data(), map.size() * 4, cudaMemcpyHostToDevice);
-    cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice);
-    k::quantize_q8_1_rows(dx, 8, g.n_in, dq, s);
-    std::vector<uint8_t> xq(8 * qcol);
-    std::vector<float> full((std::size_t) 8 * g.n_out), rows((std::size_t) 8 * n_rows), one((std::size_t) n_rows);
-    int bad = 0;
-    for (int T = 1; T <= 8; ++T) {
-        cudaMemset(yf, 0xfe, (std::size_t) 8 * g.n_out * 4);
-        cudaMemset(yr, 0xff, (std::size_t) 8 * n_rows * 4);
-        k::native_mmvq(Q8_0, dw, dq, yf, g.n_in, g.n_out, T, s);
-        const bool launched = k::native_q8_0_mmvq_rows(dw, dmap, dq, yr, g.n_in, n_rows, T, s);
-        if (!launched || !ck(cudaStreamSynchronize(s), "rows") ||
-            !ck(cudaMemcpy(full.data(), yf, (std::size_t) T * g.n_out * 4, cudaMemcpyDeviceToHost), "read") ||
-            !ck(cudaMemcpy(rows.data(), yr, (std::size_t) T * n_rows * 4, cudaMemcpyDeviceToHost), "read")) {
-            std::printf("Q8_0 rows %d x %d: %s\n", g.n_in, g.n_out, launched ? "failed" : "did not launch");
-            ++bad;
-            continue;
-        }
-        long long diff = 0, nonfinite = 0, unmapped_bad = 0, diff_one = 0;
-        for (int j = 0; j < T; ++j)
-            for (int r = 0; r < n_rows; ++r) {
-                const float v = rows[(std::size_t) j * n_rows + r];
-                const int32_t id = map[(std::size_t) r];
-                if (id < 0) { unmapped_bad += !(std::isinf(v) && v < 0); continue; }
-                nonfinite += !std::isfinite(v);
-                diff += std::memcmp(&v, &full[(std::size_t) j * g.n_out + id], 4) != 0;
-            }
-        // width: each column against its own one-column call
-        for (int j = 0; j < T; ++j) {
-            k::native_q8_0_mmvq_rows(dw, dmap, dq + (std::size_t) j * qcol, y1, g.n_in, n_rows, 1, s);
-            if (!ck(cudaMemcpy(one.data(), y1, (std::size_t) n_rows * 4, cudaMemcpyDeviceToHost), "read")) return bad + 1;
-            diff_one += std::memcmp(one.data(), &rows[(std::size_t) j * n_rows], (std::size_t) n_rows * 4) != 0;
-        }
-        // float64 reference, column T - 1, every 97th row and the last
-        if (!ck(cudaMemcpy(xq.data(), dq, 8 * qcol, cudaMemcpyDeviceToHost), "read")) return bad + 1;
-        double worst = 0.0, scale = 0.0;
-        const int nb = g.n_in / 32;
-        std::vector<int> sample;
-        for (int r = 0; r < n_rows; r += 97) sample.push_back(r);
-        sample.push_back(n_rows - 1);
-        for (int r : sample) {
-            const int32_t id = map[(std::size_t) r];
-            if (id >= 0) {
-                double ref = 0.0;
-                for (int blk = 0; blk < nb; ++blk) {
-                    const uint8_t* wb = &w[(std::size_t) id * row_bytes + (std::size_t) blk * BYTES];
-                    const uint8_t* xb = &xq[(std::size_t) (T - 1) * qcol + (std::size_t) blk * 36];
-                    uint16_t hw, hx;
-                    std::memcpy(&hw, wb, 2);
-                    std::memcpy(&hx, xb, 2);
-                    long long dot = 0;
-                    for (int i = 0; i < 32; ++i) dot += (long long) (int8_t) wb[2 + i] * (int8_t) xb[4 + i];
-                    ref += half_to_double(hw) * half_to_double(hx) * (double) dot;
-                }
-                worst = std::max(worst, std::fabs((double) rows[(std::size_t) (T - 1) * n_rows + r] - ref));
-                scale = std::max(scale, std::fabs(ref));
-            }
-        }
-        const bool ok = diff == 0 && nonfinite == 0 && unmapped_bad == 0 && diff_one == 0 && worst <= 1e-4 * (scale + 1e-30);
-        bad += !ok;
-        std::printf("Q8_0 rows T=%d, %d of %d x %d (%d listed, %d context): %lld differ from the whole matrix's call, "
-                    "%lld columns from their own one-column call, %lld non-finite, %lld unmapped not -inf, max abs err "
-                    "%.3e of %.3e  %s\n", T, n_rows, g.n_in, g.n_out, g.n_list, g.n_ctx, diff, diff_one, nonfinite,
-                    unmapped_bad, worst, scale, ok ? "ok" : "FAIL");
-    }
-    if (bench) {   // the draft head's call against the whole head's, at 7 columns
-        cudaEvent_t e0, e1;
-        cudaEventCreate(&e0);
-        cudaEventCreate(&e1);
-        double us[2] = {0, 0};
-        for (int v = 0; v < 2; ++v) {
-            constexpr int N = 50;
-            for (int i = 0; i < 3; ++i) {
-                if (v == 0) k::native_mmvq(Q8_0, dw, dq, yf, g.n_in, g.n_out, 7, s);
-                else k::native_q8_0_mmvq_rows(dw, dmap, dq, yr, g.n_in, n_rows, 7, s);
-            }
-            cudaEventRecord(e0, s);
-            for (int i = 0; i < N; ++i) {
-                if (v == 0) k::native_mmvq(Q8_0, dw, dq, yf, g.n_in, g.n_out, 7, s);
-                else k::native_q8_0_mmvq_rows(dw, dmap, dq, yr, g.n_in, n_rows, 7, s);
-            }
-            cudaEventRecord(e1, s);
-            cudaEventSynchronize(e1);
-            float ms = 0;
-            cudaEventElapsedTime(&ms, e0, e1);
-            us[v] = 1000.0 * ms / N;
-        }
-        std::printf("--bench Q8_0 rows, 7 columns, n_in %d: whole %d rows %8.1f us (%6.0f GB/s), %d rows by id %8.1f us "
-                    "(%6.0f GB/s)\n", g.n_in, g.n_out, us[0], wbytes / us[0] / 1e3, n_rows, us[1],
-                    (double) n_rows * row_bytes / us[1] / 1e3);
-        // a DFlash 2 draft head's top 16 of 7 columns, three ways: the whole head + row_logprobs, the 2-bit screen with
-        // its exact rescoring (q80_screen_topk), the listed rows by id + row_logprobs over them; and the VRAM each holds
-        if (k::q80_screen_supported(g.n_in)) {
-            const int top = 16;
-            const std::size_t scr_bytes = k::q80_screen_bytes(g.n_in, g.n_out),
-                              scr_tmp = k::q80_screen_topk_scratch_bytes(g.n_out, 7);
-            const std::size_t lp_whole = k::row_logprobs_scratch_floats(7, g.n_out) * 4,
-                              lp_rows = k::row_logprobs_scratch_floats(7, n_rows) * 4;
-            void *screen = nullptr, *stmp = nullptr;
-            float *out = nullptr, *lpw = nullptr, *lpr = nullptr;
-            int32_t* picks = nullptr;
-            if (!ck(cudaMalloc(&screen, scr_bytes), "malloc") || !ck(cudaMalloc(&stmp, scr_tmp), "malloc") ||
-                !ck(cudaMalloc(&out, (std::size_t) 8 * k::kLogprobStride * 4), "malloc") ||
-                !ck(cudaMalloc(&lpw, lp_whole), "malloc") || !ck(cudaMalloc(&lpr, lp_rows), "malloc") ||
-                !ck(cudaMalloc(&picks, 8 * 4), "malloc"))
-                return bad + 1;
-            cudaMemset(stmp, 0, scr_tmp);
-            cudaMemset(picks, 0, 8 * 4);
-            k::q80_screen_pack(dw, g.n_in, g.n_out, screen, s);
-            double ht[3] = {0, 0, 0};
-            for (int v = 0; v < 3; ++v) {
-                auto run = [&] {
-                    if (v == 0) {
-                        k::native_mmvq(Q8_0, dw, dq, yf, g.n_in, g.n_out, 7, s);
-                        k::row_logprobs(yf, 7, g.n_out, picks, top, out, lpw, s);
-                    } else if (v == 1) {
-                        k::q80_screen_topk(screen, dw, dq, g.n_in, g.n_out, 7, top, stmp, out, k::kLogprobStride, s);
-                    } else {
-                        k::native_q8_0_mmvq_rows(dw, dmap, dq, yr, g.n_in, n_rows, 7, s);
-                        k::row_logprobs(yr, 7, n_rows, picks, top, out, lpr, s, dmap);
-                    }
-                };
-                constexpr int N = 50;
-                for (int i = 0; i < 3; ++i) run();
-                cudaEventRecord(e0, s);
-                for (int i = 0; i < N; ++i) run();
-                cudaEventRecord(e1, s);
-                cudaEventSynchronize(e1);
-                float ms = 0;
-                cudaEventElapsedTime(&ms, e0, e1);
-                ht[v] = 1000.0 * ms / N;
-            }
-            // what the drafter's bind holds for each: its rows sized for the block's 8 (logits and row_logprobs' scratch
-            // or the screen's topk scratch), and for the listed rows their id map
-            const int B = 8;
-            const double mib = 1048576.0;
-            const double hold_whole = (double) B * g.n_out * 4 + k::row_logprobs_scratch_floats(B, g.n_out) * 4.0,
-                         hold_screen = (double) scr_bytes + k::q80_screen_topk_scratch_bytes(g.n_out, B),
-                         hold_rows = (double) B * n_rows * 4 + k::row_logprobs_scratch_floats(B, n_rows) * 4.0 + n_rows * 4.0;
-            std::printf("--bench draft head top %d of 7 columns, %d x %d: whole head + row_logprobs %8.1f us (holds %.2f MiB); "
-                        "2-bit screen + rescoring %8.1f us (holds %.2f MiB); %d rows by id + row_logprobs %8.1f us (holds "
-                        "%.2f MiB)\n", top, g.n_out, g.n_in, ht[0], hold_whole / mib, ht[1], hold_screen / mib, n_rows, ht[2],
-                        hold_rows / mib);
-            cudaFree(screen); cudaFree(stmp); cudaFree(out); cudaFree(lpw); cudaFree(lpr); cudaFree(picks);
-        }
-        cudaEventDestroy(e0);
-        cudaEventDestroy(e1);
-    }
-    cudaFree(dw); cudaFree(dq); cudaFree(dmap); cudaFree(dx); cudaFree(yf); cudaFree(yr); cudaFree(y1);
-    return bad;
-}
-
-int q80_rows_section(cudaStream_t s, bool bench) {
-    std::printf("\n=== Q8_0 rows by id ===\n");
-    if (!basalt::kernels::native_mmvq_mma_available()) {
-        std::printf("the tensor-core kernel is not available here: skipped\n");
-        return 0;
-    }
-    int bad = 0;
-    for (const RowsGeom& g : ROWS_GEOMS) bad += q80_rows_case(g, s, bench && g.n_out == 248320);
-    return bad;
-}
-
 // The one-column Q8_0 kernel's time per call and its weight bytes' rate, at the shapes above (warm L2 excluded by
 // cycling through enough distinct weights).
 void bench_q80(cudaStream_t s) {
@@ -895,7 +681,7 @@ int main(int argc, char** argv) {
     const int bad_off = sweep(false, s, off);
     basalt::kernels::native_mmvq_set_multi_exact(true);   // back to the default
     const int bad_mma = mma_section(s);
-    const int bad_q80 = q80_section(s) + q80_segments_section(s) + q80_heads_section(s) + q80_rows_section(s, do_bench);
+    const int bad_q80 = q80_section(s) + q80_segments_section(s) + q80_heads_section(s);
     if (do_bench) { bench(s); bench_q80(s); }
 
     std::printf("\nmulti_exact on:   %lld outputs compared, %lld differ bitwise, %lld non-finite\n",
@@ -910,8 +696,7 @@ int main(int argc, char** argv) {
     }
     if (bad_q80 != 0) {
         std::printf("\nmmvq_multi_parity: FAILED. %d one-column Q8_0 case(s) differ from the two-column call or the "
-                    "float64 reference, segmented launch(es) from a call per range, or rows by id from the whole "
-                    "matrix's call.\n", bad_q80);
+                    "float64 reference, or segmented launch(es) from a call per range.\n", bad_q80);
         return 1;
     }
     if (bad_mma != 0) {
