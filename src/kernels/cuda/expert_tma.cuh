@@ -16,26 +16,26 @@
 
 namespace basalt::kernels::xt {
 
-constexpr int kTmaStep = 256;                       ///< k a stage carries
-constexpr int kTmaRowStep = kTmaStep / 64 * 36;     ///< bytes of a weight row's stage
 
 constexpr int kTmaGroupF32 = 80;                    ///< bytes of a staged FP32 16-value group (64 + 16: no bank conflicts)
 
 /// The shape of a call: CW consumer warps of 16 weight rows each, tiles of up to TT entries, NS stages. F32: gate/up stages
 /// the FP32 rows themselves (16-value groups at kTmaGroupF32 bytes) and rounds them to f16 as it reads them, the bits
-/// expert_rows gives.
-template<int K, int CW_, int TT_, int NS_, bool F32_ = false>
+/// expert_rows gives. KS: the values of k a stage carries (the stage size shapes the copies, not the order a row's products
+/// are summed in).
+template<int K, int CW_, int TT_, int NS_, bool F32_ = false, int KS_ = 256>
 struct TmaCfg {
     static constexpr int CW = CW_, TT = TT_, NS = NS_, ROWS = 16 * CW_, NT = 32 * (CW_ + 1);
     static constexpr bool F32 = F32_;
+    static constexpr int KS = KS_, RS = KS_ / 64 * 36;      ///< bytes of a weight row's stage
     static constexpr int ROWB = K / 64 * 36;                ///< bytes of a weight row
-    static constexpr int KC = K / kTmaStep;
+    static constexpr int KC = K / KS_;
     /// a staged activation row's stride (a row and 16 or 64 bytes more: no bank conflicts)
-    static constexpr int AST = F32 ? kTmaStep / 16 * kTmaGroupF32 + 64 : 2 * kTmaStep + 16;
-    static constexpr int W_SLOT = ROWS * kTmaRowStep, A_SLOT = TT * AST;
+    static constexpr int AST = F32 ? KS_ / 16 * kTmaGroupF32 + 64 : 2 * KS_ + 16;
+    static constexpr int W_SLOT = ROWS * RS, A_SLOT = TT * AST;
     static constexpr int SLOT = W_SLOT + A_SLOT + 16;       ///< + the item header {group, first entry, entries}
     static constexpr int SMEM = NS * SLOT + 2 * NS * 8;
-    static_assert(K % kTmaStep == 0 && TT % 8 == 0 && TT <= 32 && ROWS <= 256 && SLOT % 16 == 0, "tile shape");
+    static_assert(K % KS_ == 0 && TT % 8 == 0 && TT <= 32 && ROWS <= 256 && SLOT % 16 == 0, "tile shape");
     static_assert(SMEM <= 100 * 1024, "stages fit an SM's shared memory");
 };
 
@@ -94,10 +94,10 @@ __device__ __forceinline__ void consume(uint8_t* smem, uint64_t* full, uint64_t*
         const uint8_t* W = smem + s * C::SLOT;
         const uint8_t* A = W + C::W_SLOT;
 #pragma unroll
-        for (int h = 0; h < kTmaStep / 64; ++h) {
+        for (int h = 0; h < C::KS / 64; ++h) {
             uint32_t pa[8], pb[8];
-            decode_row<kNvfp4>(W + ra * kTmaRowStep, 0, h, c, pa);
-            decode_row<kNvfp4>(W + rb * kTmaRowStep, 0, h, c, pb);
+            decode_row<kNvfp4>(W + ra * C::RS, 0, h, c, pa);
+            decode_row<kNvfp4>(W + rb * C::RS, 0, h, c, pb);
             uint4 b[NB][2];
 #pragma unroll
             for (int nb = 0; nb < NB; ++nb) {
@@ -168,26 +168,28 @@ __device__ __forceinline__ int produce_item(uint8_t* smem, uint64_t* full, uint6
             bar_arrive(full + s);
         }
         // the weights: 9 16-byte pieces a row, piece id = lane + 32 k over (row, piece)
-        constexpr int WP = kTmaRowStep / 16, WN = C::ROWS * WP;
+        constexpr int WP = C::RS / 16, WN = C::ROWS * WP;
 #pragma unroll 4
         for (int id = lane; id < WN; id += 32) {
             const int r = id / WP, pc = id - r * WP;
-            cp_async16(W + r * kTmaRowStep + 16 * pc, rowbase(r) + q * kTmaRowStep + 16 * pc);
+            cp_async16(W + r * C::RS + 16 * pc, rowbase(r) + q * C::RS + 16 * pc);
         }
         if (q == 0) before_act(gi);
         // the activations: 32 16-byte pieces an entry (64 FP32: piece p of group p / 4 at its 16 p % 4 bytes)
         if constexpr (GU && C::F32) {
             const float* XF = static_cast<const float*>(X);
-            for (int id = lane; id < n * 64; id += 32) {
-                const int t = id >> 6, pc = id & 63;
+            constexpr int FPC = C::KS / 4;
+            for (int id = lane; id < n * FPC; id += 32) {
+                const int t = id / FPC, pc = id % FPC;
                 cp_async16(A + t * C::AST + (pc >> 2) * kTmaGroupF32 + 16 * (pc & 3),
-                           XF + (size_t) arow_of(t) * (C::KC * kTmaStep) + q * kTmaStep + 4 * pc);
+                           XF + (size_t) arow_of(t) * (C::KC * C::KS) + q * C::KS + 4 * pc);
             }
         } else {
-            for (int id = lane; id < n * 32; id += 32) {
-                const int t = id >> 5, pc = id & 31;
-                cp_async16(A + t * C::AST + 16 * pc, static_cast<const uint16_t*>(X) + (size_t) arow_of(t) * (C::KC * kTmaStep) +
-                                                         q * kTmaStep + 8 * pc);
+            constexpr int APC = C::KS / 8;
+            for (int id = lane; id < n * APC; id += 32) {
+                const int t = id / APC, pc = id % APC;
+                cp_async16(A + t * C::AST + 16 * pc, static_cast<const uint16_t*>(X) + (size_t) arow_of(t) * (C::KC * C::KS) +
+                                                         q * C::KS + 8 * pc);
             }
         }
         cp_arrive(full + s);

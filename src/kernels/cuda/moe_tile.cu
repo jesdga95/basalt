@@ -48,6 +48,10 @@ __global__ void rows_kernel(const float* __restrict__ x, int words, uint32_t* __
 using GateUpSmall = xt::TmaCfg<kHidden, 4, 8, 4, true>;
 using GateUp = xt::TmaCfg<kHidden, 8, 16, 3>;
 constexpr int kWideGateUp = 256;
+// From kWideGateUp to kMidGateUp pairs the stages carry 512 values of k (288-byte row pieces stream faster than 144-byte
+// ones; 32 + 32 rows by 16 entries over two stages fit the shared memory), past it the wide shape.
+using GateUpMid = xt::TmaCfg<kHidden, 4, 16, 2, false, 512>;
+constexpr int kMidGateUp = 1024;
 using Down = xt::TmaCfg<kFf, 4, 8, 2>;
 using DownWide = xt::TmaCfg<kFf, 8, 16, 2>;
 constexpr int kWideDown = 1024;
@@ -121,7 +125,8 @@ void gate_up_tile(const Experts& e, const TilePlan& p, const float* x, int rows,
     } else {
         const int words = rows * kHidden / 2;
         launch_pdl(rows_kernel, dim3((unsigned) ((words + 255) / 256)), dim3(256), 0, s, x, words, reinterpret_cast<uint32_t*>(xh));
-        gate_up_one<GateUp>(e, p, xh, h, s);
+        if (p.pairs <= kMidGateUp) gate_up_one<GateUpMid>(e, p, xh, h, s);
+        else gate_up_one<GateUp>(e, p, xh, h, s);
     }
     check("moe gate_up_tile");
 }
