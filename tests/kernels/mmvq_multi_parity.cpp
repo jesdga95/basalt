@@ -807,11 +807,17 @@ int q80_rows_case(const RowsGeom& g, cudaStream_t s, bool bench) {
                 cudaEventElapsedTime(&ms, e0, e1);
                 ht[v] = 1000.0 * ms / N;
             }
+            // what the drafter's bind holds for each: its rows sized for the block's 8 (logits and row_logprobs' scratch
+            // or the screen's topk scratch), and for the listed rows their id map
+            const int B = 8;
             const double mib = 1048576.0;
-            std::printf("--bench draft head top %d of 7 columns, %d x %d: whole head + row_logprobs %8.1f us (holds %.1f MiB); "
-                        "2-bit screen + rescoring %8.1f us (holds %.1f MiB); %d rows by id + row_logprobs %8.1f us (holds "
-                        "%.1f MiB)\n", top, g.n_out, g.n_in, ht[0], (7.0 * g.n_out * 4 + lp_whole) / mib, ht[1],
-                        (scr_bytes + scr_tmp) / mib, n_rows, ht[2], (7.0 * n_rows * 4 + lp_rows + n_rows * 4.0) / mib);
+            const double hold_whole = (double) B * g.n_out * 4 + k::row_logprobs_scratch_floats(B, g.n_out) * 4.0,
+                         hold_screen = (double) scr_bytes + k::q80_screen_topk_scratch_bytes(g.n_out, B),
+                         hold_rows = (double) B * n_rows * 4 + k::row_logprobs_scratch_floats(B, n_rows) * 4.0 + n_rows * 4.0;
+            std::printf("--bench draft head top %d of 7 columns, %d x %d: whole head + row_logprobs %8.1f us (holds %.2f MiB); "
+                        "2-bit screen + rescoring %8.1f us (holds %.2f MiB); %d rows by id + row_logprobs %8.1f us (holds "
+                        "%.2f MiB)\n", top, g.n_out, g.n_in, ht[0], hold_whole / mib, ht[1], hold_screen / mib, n_rows, ht[2],
+                        hold_rows / mib);
             cudaFree(screen); cudaFree(stmp); cudaFree(out); cudaFree(lpw); cudaFree(lpr); cudaFree(picks);
         }
         cudaEventDestroy(e0);
