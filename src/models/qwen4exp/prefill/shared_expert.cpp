@@ -15,7 +15,8 @@ bool Prefill::Run::Chunk::shared_expert(const core::LayerView& v, const core::We
         return false;
     // the SwiGLU straight into the down product's int8 activations
     swiglu_pair_i8(m.sgate, m.sup, m.gemm.i8_plane(), T, m.cs);
-    if (!i8_proj(m.gemm, v, nullptr, T, {{"ffn_down_shexp.weight", wsd, m.shared}}, err)) return false;
+    if (!i8_proj(m.gemm, v, nullptr, T, {{"ffn_down_shexp.weight", wsd, m.shared}}, err,
+                 i8::Epilogue::StoreBF16)) return false;
     if (wgi->kind != core::WeightKind::Bf16InF32) { err = "prefill: shared gate is not BF16"; return false; }
     m.gemm.bf16(m.mixed_bf, (const uint16_t*) wgi->data, m.sg, T, 1, N);
     return true;

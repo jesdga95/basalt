@@ -51,7 +51,7 @@ struct Prefill::Impl {
     // the MoE half's combine, left to the next hc read (hc_read's cb) instead of written to bo; comb.Dm null: none
     HcCombine comb;
     float* mixed32(int64_t T, void* stream);
-    float* bo = nullptr;
+    uint16_t* bo = nullptr;   // BF16 rows: the attention half's and the MoE half's output, read by the hyper-connection write
     // GDN
     uint16_t *qkv = nullptr, *z = nullptr, *y = nullptr;   // BF16: the recurrence's input rows and its output before the norm
     float *ab = nullptr, *gate = nullptr, *beta = nullptr;
@@ -75,7 +75,8 @@ struct Prefill::Impl {
     int64_t attn_batch = 32, cap = 0;
     // MoE
     float *logits = nullptr, *w = nullptr, *GU = nullptr, *Dm = nullptr, *sgate = nullptr, *sup = nullptr,
-          *shared = nullptr, *sg = nullptr;
+          *sg = nullptr;
+    uint16_t* shared = nullptr;   // BF16 rows
     int32_t *ids = nullptr, *slot_dev = nullptr, *src_dev = nullptr;
     uint16_t *Xs = nullptr, *Hh = nullptr;
     // MMQ: the activations quantized per layer, H in FP32 and its group's quantized rows, the identity

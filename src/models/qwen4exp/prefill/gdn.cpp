@@ -37,7 +37,7 @@ bool Prefill::Run::Chunk::gdn(const core::LayerView& v) {
                         m.gdn_work, m.y, T, m.cs, act, nullptr, nullptr, nullptr, nullptr, (int) HV, (int8_t*) plane,
                         i8::plane_scales(plane, T, K));
     const Gemm::I8Out o{wo->i8, wo->i8_scales, wo->ne1, m.bo, 0};
-    m.gemm.i8_multi(nullptr, 1, T, K, &o, 1);
+    m.gemm.i8_multi(nullptr, 1, T, K, &o, 1, i8::Epilogue::StoreBF16);
     ++gdn_index;
     return true;
 }

@@ -47,10 +47,12 @@ void gr_up_mix_q(const float* lo, int8_t* lq, float* ls, const int8_t* wq, const
 struct HcCombine {
     const uint16_t* Dm = nullptr;
     const int32_t* slot = nullptr;
-    const float *w = nullptr, *shared = nullptr, *sg = nullptr;
+    const float* w = nullptr;
+    const uint16_t* shared = nullptr;   ///< BF16 rows
+    const float* sg = nullptr;
     int k = 0;
 };
-void hc_read(uint16_t* R, const float* bo, float* inj, const float* w_norm, const uint16_t* w_inj, float eps, float* rs,
+void hc_read(uint16_t* R, const uint16_t* bo, float* inj, const float* w_norm, const uint16_t* w_inj, float eps, float* rs,
              uint16_t* xn16, int8_t* xq, float* xs, int64_t T, void* stream, const HcCombine* cb = nullptr);
 /// The BF16 rows of n values in the first half of their FP32 allocation to FP32 in place (r_widen), and back (r_narrow).
 void r_widen(uint16_t* R, int64_t n, void* stream);
@@ -72,7 +74,7 @@ void gr_silu(const float* lo, uint16_t* lo16, int64_t T, void* stream, uint16_t*
 void gr_mix(const float* xn, const float* gated, float* mixed, uint16_t* mixed16, int64_t T, void* stream,
             uint16_t* mixed_h = nullptr, uint16_t* mixed16_lo = nullptr);
 /// R[t, c, d] = bf16(R + bo[t, d] * 2 sigmoid(inj[t, c] / hc)) over the BF16 rows (hc_read's write alone)
-void gr_write(uint16_t* R, const float* bo, const float* inj, int64_t T, void* stream);
+void gr_write(uint16_t* R, const uint16_t* bo, const float* inj, int64_t T, void* stream);
 /// R[t, c, :] = bf16(e[t, :]) for all four streams (the embedding broadcast).
 void gr_broadcast(const float* e, uint16_t* R, int64_t T, void* stream);
 
@@ -103,12 +105,12 @@ void copy_f32_wide(float* dst, const float* src, int64_t n, void* stream);
 /// Gather rows: dst16[i, :] = x16[src[i], :] (n rows of `width` BF16).
 void gather_rows16(const uint16_t* x16, const int32_t* src, uint16_t* dst16, int64_t n, int64_t width, void* stream);
 /// bo[t, :] = shared[t, :] * sigmoid(sg[t]) + sum_j w[t, j] * D[slot[t, j], :] over the k picks
-void moe_combine(const float* D, const int32_t* slot, const float* w, const float* shared, const float* sg, float* bo,
+void moe_combine(const float* D, const int32_t* slot, const float* w, const uint16_t* shared, const float* sg, uint16_t* bo,
                  int64_t T, int64_t k, void* stream);
 /// bo[t, :] = routed[t, :] + shared[t, :] * sigmoid(sg[t]): the routed sum the fused down product accumulated
-void moe_finish(const float* routed, const float* shared, const float* sg, float* bo, int64_t T, void* stream);
+void moe_finish(const float* routed, const uint16_t* shared, const float* sg, uint16_t* bo, int64_t T, void* stream);
 /// moe_combine over BF16 slot rows D16 (k 8 or 10)
-void moe_combine16(const uint16_t* D16, const int32_t* slot, const float* w, const float* shared, const float* sg, float* bo,
+void moe_combine16(const uint16_t* D16, const int32_t* slot, const float* w, const uint16_t* shared, const float* sg, uint16_t* bo,
                    int64_t T, int64_t k, void* stream);
 
 // ---- QSA helpers

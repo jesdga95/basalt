@@ -415,7 +415,7 @@ static_assert(N % 8 == 0 && HC * 8 == 32, "hc_read groups");
 // COMB: bo is not stored but summed here, once per token into shared memory, from the routed experts' BF16 rows and
 // the shared expert's gated output, element for element as moe_combine16_kernel sums them (the same bits).
 template <bool WRITE, bool COMB = false>
-__global__ void __launch_bounds__(256 * HC) hc_read_kernel(uint16_t* __restrict__ R, const float* __restrict__ bo,
+__global__ void __launch_bounds__(256 * HC) hc_read_kernel(uint16_t* __restrict__ R, const uint16_t* __restrict__ bo,
                                                            float* inj, const float* __restrict__ w,
                                                            const uint16_t* __restrict__ wi, float eps,
                                                            float* __restrict__ rs_out, uint16_t* __restrict__ xn16,
@@ -452,8 +452,10 @@ __global__ void __launch_bounds__(256 * HC) hc_read_kernel(uint16_t* __restrict_
                     s0 = fmaf(wk, __uint_as_float(raw[k] << 16), s0);
                     s1 = fmaf(wk, __uint_as_float(raw[k] & 0xffff0000u), s1);
                 }
-            const float2 sh = *reinterpret_cast<const float2*>(cb.shared + t * N + d2 * 2);
-            *reinterpret_cast<float2*>(sh_bo + d2 * 2) = make_float2(s0 + sh.x * gsh, s1 + sh.y * gsh);
+            const uint32_t shw = reinterpret_cast<const uint32_t*>(cb.shared + t * N)[d2];
+            // rounded to BF16 as moe_combine16_kernel stores it
+            *reinterpret_cast<float2*>(sh_bo + d2 * 2) =
+                make_float2(bfv(bf(s0 + __uint_as_float(shw << 16) * gsh)), bfv(bf(s1 + __uint_as_float(shw & 0xffff0000u) * gsh)));
         }
         __syncthreads();
     }
@@ -470,10 +472,17 @@ __global__ void __launch_bounds__(256 * HC) hc_read_kernel(uint16_t* __restrict_
 #pragma unroll
         for (int e = 0; e < 8; ++e) v[p][e] = bfv((uint16_t) (uw[e >> 1] >> ((e & 1) * 16)));
         if (WRITE) {
-            const float* bp = COMB ? sh_bo + i * 8 : bo + t * N + i * 8;
-            const float4 b0 = *reinterpret_cast<const float4*>(bp);
-            const float4 b1 = *reinterpret_cast<const float4*>(bp + 4);
-            const float bb[8] = {b0.x, b0.y, b0.z, b0.w, b1.x, b1.y, b1.z, b1.w};
+            float bb[8];
+            if (COMB) {
+                const float4 b0 = *reinterpret_cast<const float4*>(sh_bo + i * 8);
+                const float4 b1 = *reinterpret_cast<const float4*>(sh_bo + i * 8 + 4);
+                bb[0] = b0.x; bb[1] = b0.y; bb[2] = b0.z; bb[3] = b0.w; bb[4] = b1.x; bb[5] = b1.y; bb[6] = b1.z; bb[7] = b1.w;
+            } else {
+                const uint4 bu = *reinterpret_cast<const uint4*>(bo + t * N + i * 8);
+                const uint32_t bw[4] = {bu.x, bu.y, bu.z, bu.w};
+#pragma unroll
+                for (int e = 0; e < 8; ++e) bb[e] = bfv((uint16_t) (bw[e >> 1] >> ((e & 1) * 16)));
+            }
             uint32_t o[4] = {0u, 0u, 0u, 0u};
 #pragma unroll
             for (int e = 0; e < 8; ++e) {
@@ -578,12 +587,12 @@ __global__ void gr_mix_kernel(const float* __restrict__ xn, const float* __restr
     if (mixed_h) mixed_h[i] = hf(s);
 }
 // hc_read_kernel's write alone
-__global__ void gr_write_kernel(uint16_t* __restrict__ R, const float* __restrict__ bo, const float* __restrict__ inj,
+__global__ void gr_write_kernel(uint16_t* __restrict__ R, const uint16_t* __restrict__ bo, const float* __restrict__ inj,
                                 int64_t T) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= T * D) return;
     const int64_t t = i / D, c = (i % D) / N, d = i % N;
-    R[i] = bf(fmaf(bo[t * N + d], 2.0f * sigm(inj[t * HC + c] / (float) HC), bfv(R[i])));
+    R[i] = bf(fmaf(bfv(bo[t * N + d]), 2.0f * sigm(inj[t * HC + c] / (float) HC), bfv(R[i])));
 }
 __global__ void gr_broadcast_kernel(const float* __restrict__ e, uint16_t* __restrict__ R, int64_t T) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -719,40 +728,40 @@ __global__ void gather_rows16_kernel(const uint16_t* __restrict__ x, const int32
 }
 template <int KT>
 __global__ void moe_combine_kernel(const float* __restrict__ Dm, const int32_t* __restrict__ slot,
-                                   const float* __restrict__ w, const float* __restrict__ shared,
-                                   const float* __restrict__ sg, float* __restrict__ bo, int64_t T) {
+                                   const float* __restrict__ w, const uint16_t* __restrict__ shared,
+                                   const float* __restrict__ sg, uint16_t* __restrict__ bo, int64_t T) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= T * N) return;
     const int64_t t = i / N, d = i % N;
     float s = 0.0f;
 #pragma unroll
     for (int k = 0; k < KT; ++k) s = fmaf(w[t * KT + k], Dm[(int64_t) slot[t * KT + k] * N + d], s);
-    bo[i] = s + shared[i] * sigm(sg[t]);
+    bo[i] = bf(s + bfv(shared[i]) * sigm(sg[t]));
 }
 // moe_combine_kernel for a pick count it is not built for
 __global__ void moe_combine_dyn_kernel(const float* __restrict__ Dm, const int32_t* __restrict__ slot,
-                                       const float* __restrict__ w, const float* __restrict__ shared,
-                                       const float* __restrict__ sg, float* __restrict__ bo, int64_t T, int k) {
+                                       const float* __restrict__ w, const uint16_t* __restrict__ shared,
+                                       const float* __restrict__ sg, uint16_t* __restrict__ bo, int64_t T, int k) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= T * N) return;
     const int64_t t = i / N, d = i % N;
     float s = 0.0f;
     for (int j = 0; j < k; ++j) s = fmaf(w[t * k + j], Dm[(int64_t) slot[t * k + j] * N + d], s);
-    bo[i] = s + shared[i] * sigm(sg[t]);
+    bo[i] = bf(s + bfv(shared[i]) * sigm(sg[t]));
 }
 
 // the fused down product's routed sum (router-weighted over the picks) plus the shared expert's gated output
-__global__ void moe_finish_kernel(const float* __restrict__ routed, const float* __restrict__ shared,
-                                  const float* __restrict__ sg, float* __restrict__ bo, int64_t T) {
+__global__ void moe_finish_kernel(const float* __restrict__ routed, const uint16_t* __restrict__ shared,
+                                  const float* __restrict__ sg, uint16_t* __restrict__ bo, int64_t T) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= T * N) return;
-    bo[i] = routed[i] + shared[i] * sigm(sg[i / N]);
+    bo[i] = bf(routed[i] + bfv(shared[i]) * sigm(sg[i / N]));
 }
 // moe_combine_kernel over BF16 slot rows
 template <int KT>
 __global__ void moe_combine16_kernel(const uint16_t* __restrict__ Dm, const int32_t* __restrict__ slot,
-                                     const float* __restrict__ w, const float* __restrict__ shared,
-                                     const float* __restrict__ sg, float* __restrict__ bo, int64_t T) {
+                                     const float* __restrict__ w, const uint16_t* __restrict__ shared,
+                                     const float* __restrict__ sg, uint16_t* __restrict__ bo, int64_t T) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= T * N) return;
     const int64_t t = i / N, d = i % N;
@@ -760,7 +769,7 @@ __global__ void moe_combine16_kernel(const uint16_t* __restrict__ Dm, const int3
 #pragma unroll
     for (int k = 0; k < KT; ++k)
         s = fmaf(w[t * KT + k], __uint_as_float((uint32_t) Dm[(int64_t) slot[t * KT + k] * N + d] << 16), s);
-    bo[i] = s + shared[i] * sigm(sg[t]);
+    bo[i] = bf(s + bfv(shared[i]) * sigm(sg[t]));
 }
 
 // ---------------------------------------------------------------- QSA helpers
@@ -1010,7 +1019,7 @@ void gr_up_mix_q(const float* lo, int8_t* lq, float* ls, const int8_t* wq, const
                                                                       mixed_h, T);
     check("gr_up_mix_q");
 }
-void hc_read(uint16_t* R, const float* bo, float* inj, const float* w_norm, const uint16_t* w_inj, float eps, float* rs,
+void hc_read(uint16_t* R, const uint16_t* bo, float* inj, const float* w_norm, const uint16_t* w_inj, float eps, float* rs,
              uint16_t* xn16, int8_t* xq, float* xs, int64_t T, void* stream, const HcCombine* cb) {
     if (T <= 0) return;
     const cudaStream_t s = (cudaStream_t) stream;
@@ -1031,7 +1040,7 @@ void gr_mix(const float* xn, const float* gated, float* mixed, uint16_t* mixed16
     gr_mix_kernel<<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(xn, gated, mixed, mixed16, T, mixed_h, mixed16_lo);
     check("gr_mix");
 }
-void gr_write(uint16_t* R, const float* bo, const float* inj, int64_t T, void* stream) {
+void gr_write(uint16_t* R, const uint16_t* bo, const float* inj, int64_t T, void* stream) {
     gr_write_kernel<<<blocks_for(T * D), 256, 0, (cudaStream_t) stream>>>(R, bo, inj, T);
     check("gr_write");
 }
@@ -1132,7 +1141,7 @@ void gather_rows16(const uint16_t* x16, const int32_t* src, uint16_t* dst16, int
     gather_rows16_kernel<<<blocks_for(n * (width / 8)), 256, 0, (cudaStream_t) stream>>>(x16, src, dst16, n, width);
     check("gather_rows16");
 }
-void moe_combine(const float* Dm, const int32_t* slot, const float* w, const float* shared, const float* sg, float* bo,
+void moe_combine(const float* Dm, const int32_t* slot, const float* w, const uint16_t* shared, const float* sg, uint16_t* bo,
                  int64_t T, int64_t k, void* stream) {
     switch (k) {
         case 10: moe_combine_kernel<10><<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(Dm, slot, w, shared, sg, bo, T); break;
@@ -1141,11 +1150,11 @@ void moe_combine(const float* Dm, const int32_t* slot, const float* w, const flo
     }
     check("moe_combine");
 }
-void moe_finish(const float* routed, const float* shared, const float* sg, float* bo, int64_t T, void* stream) {
+void moe_finish(const float* routed, const uint16_t* shared, const float* sg, uint16_t* bo, int64_t T, void* stream) {
     moe_finish_kernel<<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(routed, shared, sg, bo, T);
     check("moe_finish");
 }
-void moe_combine16(const uint16_t* Dm, const int32_t* slot, const float* w, const float* shared, const float* sg, float* bo,
+void moe_combine16(const uint16_t* Dm, const int32_t* slot, const float* w, const uint16_t* shared, const float* sg, uint16_t* bo,
                    int64_t T, int64_t k, void* stream) {
     switch (k) {
         case 10: moe_combine16_kernel<10><<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(Dm, slot, w, shared, sg, bo, T); break;

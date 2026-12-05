@@ -252,9 +252,14 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     }
     if (rows_i8) {
         const Gemm::I8Out o{wo->i8, wo->i8_scales, wo->ne1, m.bo, 0};
-        m.gemm.i8_multi(nullptr, 1, T, ZV, &o, 1);
-    } else if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), err)) {
-        return false;
+        m.gemm.i8_multi(nullptr, 1, T, ZV, &o, 1, i8::Epilogue::StoreBF16);
+    } else {
+        if (wo->i8 == nullptr) {
+            err = "prefill: " + v.name("attn_output.weight") + " has no int8 copy (the pack's dense_i8 section)";
+            return false;
+        }
+        const Gemm::I8Out o{wo->i8, wo->i8_scales, wo->ne1, m.bo, 0};
+        m.gemm.i8_multi(m.attn_h, 1, T, ZV, &o, 1, i8::Epilogue::StoreBF16);
     }
     ++qsa_index;
     return true;
