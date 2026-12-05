@@ -29,6 +29,18 @@ __device__ __forceinline__ uint32_t i8x2_to_h2(uint32_t x) {
     return *reinterpret_cast<uint32_t*>(&h);
 }
 
+// Four E2M1 codes (one nibble per byte of n, bits 0..2) times two, as int8 bytes: the magnitudes 0 1 2 3 4 6 8 12
+// come out of a register table through byte_perm and each nibble's sign bit negates its byte. E2M1x2's values, with
+// no constant table a dynamic index could send to local memory.
+__device__ __forceinline__ uint32_t e2m1x2_bytes(uint32_t n) {
+    const uint32_t pos = __byte_perm(0x03020100u, 0x0c080604u, n & 0x07070707u);
+    const uint32_t neg = __vsub4(0u, pos);
+    const uint32_t sign = ((n << 4) & 0x80808080u) >> 7;   // 0x01 where the nibble is negative
+    return pos ^ ((pos ^ neg) & __vsub4(0u, sign));        // one LOP3
+}
+
+// KV_MODE 5 (`--kv nvfp4-direct`): the NVFP4 E2M1 codes enter as exact code*2 int8s with their E4M3 scales; the
+// caller keeps q and the output unrotated (the codes are stored as they are).
 __device__ __forceinline__ uint32_t pack_h2(float lo_k, float hi_k) {   // element k in the low half
     __half2 h = __floats2half2_rn(lo_k, hi_k);
     return *reinterpret_cast<uint32_t*>(&h);
@@ -77,16 +89,17 @@ bool launch_warp(const float* q, const QsaAttnPools& pools, const int32_t* ids, 
     return true;
 }
 
-template <int KV_MODE>
+template <int KV_MODE, bool GATE = false>
 bool launch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
-            const QsaShapes& s, float* attn, int64_t n_q, cudaStream_t st) {
+            const QsaShapes& s, float* attn, int64_t n_q, cudaStream_t st, const float* q_full = nullptr,
+            uint16_t* o16 = nullptr) {
     static std::atomic<bool> attr[64];   // per device, as above
     int dev = 0;
     cudaGetDevice(&dev);
     const int bytes = (int) sizeof(Smem<KV_MODE>);
     if (dev < 0 || dev >= 64) return false;
     if (!attr[dev].load(std::memory_order_acquire)) {
-        if (cudaFuncSetAttribute(prompt_attn_kernel<KV_MODE>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) !=
+        if (cudaFuncSetAttribute(prompt_attn_kernel<KV_MODE, GATE>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) !=
             cudaSuccess) {
             cudaGetLastError();
             return false;
@@ -96,9 +109,11 @@ bool launch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const
     const float scale_log2 = 1.4426950408889634f / sqrtf((float) HD);
     for (int64_t q0 = 0; q0 < n_q; q0 += 65535) {
         const int64_t nb = n_q - q0 < 65535 ? n_q - q0 : 65535;
-        prompt_attn_kernel<KV_MODE><<<dim3((unsigned) nb, (unsigned) s.n_head_kv), THREADS, bytes, st>>>(
+        prompt_attn_kernel<KV_MODE, GATE><<<dim3((unsigned) nb, (unsigned) s.n_head_kv), THREADS, bytes, st>>>(
             q + q0 * s.n_head * HD, pools, ids + q0 * cap, steps + q0 * kStepCount, (int) s.n_head_kv,
-            (int) s.page_size, scale_log2, attn + q0 * s.n_head * HD, (int) cap);
+            (int) s.page_size, scale_log2, attn != nullptr ? attn + q0 * s.n_head * HD : nullptr, (int) cap,
+            q_full != nullptr ? q_full + q0 * s.n_head * 2 * HD : nullptr,
+            o16 != nullptr ? o16 + q0 * s.n_head * HD : nullptr);
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
