@@ -6,6 +6,11 @@
 #include <string>
 #include <vector>
 
+namespace basalt::prefill {
+class PeerShare;
+struct ShareRates;
+}  // namespace basalt::prefill
+
 namespace basalt::models::deepseek41 {
 
 class DsModel;
@@ -46,6 +51,12 @@ public:
     virtual void chunk_layers(const std::vector<int>& tokens) = 0;
     /// The shared expert over T tokens.
     virtual bool shared(int layer, int n_tokens, const float* x, float* out, void* stream, std::string& err) = 0;
+    /// Attaches an optional temporary split-mode PeerShare borrowing the idle partner GPU during --gpu-mode split
+    /// prompts. Pass nullptr to detach; the share must outlive any routed() calls while attached.
+    virtual void set_split_share(prefill::PeerShare* share, const prefill::ShareRates& rates) {
+        (void) share;
+        (void) rates;
+    }
     /// out[t] = W x[t] for T tokens (x: [T][cols], out: [T][rows] device) through the MMQ tiles, a GEMM per sub-chunk
     /// instead of a matrix-vector product per 8 tokens. False, with nothing done, when MMQ does not cover W's format.
     virtual bool dense_rows(const void* w, int type, int rows, int cols, const float* x, int n_tokens, float* out,
