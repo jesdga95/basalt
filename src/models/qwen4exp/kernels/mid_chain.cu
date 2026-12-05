@@ -124,10 +124,11 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
     STP(tid == 0, ST_ENTRY);
     unsigned PH = 0;   // mbarrier parities (PB_*)
     unsigned* c = p.cnt + (size_t) p.par * NCTR;
-    // the full-size grid keeps its tuned split; a smaller one (fewer SMs) deals the tiles round-robin, puts the rec heads on
-    // the last min(heads, G) CTAs (a CTA takes several heads when there are fewer) and gives a CTA several out tiles. The
-    // qkv-first split (-4) holds on any grid with at least as many other CTAs as rec ones: the rec CTAs take no z tiles,
-    // so they reach the qkv wait as soon as their own qkv rows are out
+    // the full-size grid keeps its tuned split. On a smaller grid an instance with the qkv-first split (-4) keeps it while
+    // the grid has at least 2 x R_HV CTAs (as many other CTAs as rec ones): the rec CTAs take no z tiles, so they reach
+    // the qkv wait as soon as their own qkv rows are out. Below that, and for every other instance, a smaller grid deals
+    // the tiles round-robin. Either way the rec heads go on the last min(heads, G) CTAs (a CTA takes several heads when
+    // there are fewer) and a CTA may take several out tiles
     const bool full = MID_TUNED && G == R_CTA0 + R_HV;
     const bool split = G == R_CTA0 + R_HV || (MID_SPLIT == -4 && G >= 2 * R_HV);
     const PSplit ps = full ? p_split(b, G, -3) : p_split(b, G, split ? MID_SPLIT : -1);
