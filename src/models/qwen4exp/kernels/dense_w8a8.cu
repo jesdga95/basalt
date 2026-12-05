@@ -28,8 +28,8 @@ constexpr int kMaxTok = 1024;   // columns a call takes in one scratch
 constexpr int kMaxIn = 8192;
 
 // one warp a token: the token's scale is its largest block scale; the codes are rescaled to it
-__global__ void __launch_bounds__(256) w8a8_repack_kernel(const uint8_t* x, int8_t* xo, float* xs, int nb32, int ncols) {
-    const int warp = (int) (blockIdx.x * 8 + (threadIdx.x >> 5)), lane = threadIdx.x & 31;
+__global__ void __launch_bounds__(32) w8a8_repack_kernel(const uint8_t* x, int8_t* xo, float* xs, int nb32, int ncols) {
+    const int warp = (int) blockIdx.x, lane = threadIdx.x & 31;
     pdl_wait();
     if (warp >= ncols) return;
     const uint8_t* xr = x + (size_t) warp * nb32 * kQ81B;
@@ -53,6 +53,33 @@ __global__ void __launch_bounds__(256) w8a8_repack_kernel(const uint8_t* x, int8
             o |= ((uint32_t) (uint8_t) (int8_t) q) << (8 * i);
         }
         *reinterpret_cast<uint32_t*>(xo + (size_t) warp * nb32 * 32 + (size_t) b * 32 + (size_t) (j - 1) * 4) = o;
+    }
+}
+
+// a warp a row: Q8_0 blocks (fp16 scale, 32 codes) to codes of one row scale (the row's largest value / 127)
+__global__ void __launch_bounds__(256) w8a8_from_q80_kernel(const uint8_t* q, int8_t* codes, float* scales, int nb32, long long rows) {
+    const long long row = (long long) blockIdx.x * 8 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (row >= rows) return;
+    const uint8_t* r = q + (size_t) row * nb32 * 34;
+    float amax = 0.0f;
+    for (int b = lane; b < nb32; b += 32) {
+        const uint8_t* blk = r + (size_t) b * 34;
+        const float d = __half2float(__ushort_as_half((unsigned short) (blk[0] | (blk[1] << 8))));
+        int m = 0;
+        for (int i = 0; i < 32; ++i) m = max(m, abs((int) (int8_t) blk[2 + i]));
+        amax = fmaxf(amax, fabsf(d) * (float) m);
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    const float s = amax / 127.0f, inv = s > 0.0f ? 1.0f / s : 0.0f;
+    if (lane == 0) scales[row] = s;
+    for (int b = lane; b < nb32; b += 32) {
+        const uint8_t* blk = r + (size_t) b * 34;
+        const float d = __half2float(__ushort_as_half((unsigned short) (blk[0] | (blk[1] << 8))));
+        for (int i = 0; i < 32; ++i)
+            codes[(size_t) row * nb32 * 32 + (size_t) b * 32 + i] =
+                (int8_t) max(-127, min(127, __float2int_rn(d * (float) (int8_t) blk[2 + i] * inv)));
     }
 }
 
@@ -88,7 +115,7 @@ void dense_w8a8(const void* w0, float* y0, int n_out0, const void* w1, float* y1
     namespace i8 = basalt::prefill::i8;
     const auto s = (cudaStream_t) stream;
     uint8_t* plane = scratch_of(s);
-    launch_pdl(w8a8_repack_kernel, dim3((unsigned) ((ncols + 7) / 8)), dim3(256), (size_t) 0, s, (const uint8_t*) x_q8_1,
+    launch_pdl(w8a8_repack_kernel, dim3((unsigned) ncols), dim3(32), (size_t) 0, s, (const uint8_t*) x_q8_1,
                (int8_t*) plane, i8::plane_scales(plane, ncols, n_in), n_in / 32, ncols);
     i8::Segment seg[2];
     seg[0] = {w0, n_out0, y0, n_out0, nullptr};
@@ -98,6 +125,29 @@ void dense_w8a8(const void* w0, float* y0, int n_out0, const void* w1, float* y1
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "dense_w8a8: %s", cudaGetErrorString(e));
+        std::exit(1);
+    }
+}
+
+std::size_t w8a8_plane_bytes(long long n_out, int n_in) { return basalt::prefill::i8::plane_bytes(n_out, n_in); }
+
+void w8a8_from_q80(const void* q80_rows, int n_in, long long n_out, void* plane, void* stream) {
+    namespace i8 = basalt::prefill::i8;
+    w8a8_from_q80_kernel<<<(unsigned) ((n_out + 7) / 8), 256, 0, (cudaStream_t) stream>>>(
+        (const uint8_t*) q80_rows, (int8_t*) plane, i8::plane_scales(plane, n_out, n_in), n_in / 32, n_out);
+}
+
+void w8a8_head(const void* plane, int n_in, int n_out, const void* x_q8_1, int ncols, float* y, void* stream) {
+    namespace i8 = basalt::prefill::i8;
+    const auto s = (cudaStream_t) stream;
+    uint8_t* act = scratch_of(s);
+    launch_pdl(w8a8_repack_kernel, dim3((unsigned) ncols), dim3(32), (size_t) 0, s, (const uint8_t*) x_q8_1,
+               (int8_t*) act, i8::plane_scales(act, ncols, n_in), n_in / 32, ncols);
+    const i8::Segment seg{plane, n_out, y, n_out, nullptr};
+    i8::gemm_segmented(&seg, 1, n_in, act, ncols, i8::Epilogue::Store, stream);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        basalt::log::error("basalt", "w8a8_head: %s", cudaGetErrorString(e));
         std::exit(1);
     }
 }

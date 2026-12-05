@@ -53,6 +53,12 @@ bool dense_w8a8_supported(int n_in, int ncols, int n_out0, int n_out1, const voi
 void dense_w8a8(const void* w0, float* y0, int n_out0, const void* w1, float* y1, int n_out1, const void* x_q8_1, int n_in,
                 int ncols, void* stream);
 
+/// The W8A8 head: a Q8_0 matrix (rows of n_in values, 34-byte blocks) to a row-scaled int8 plane (codes, then FP32 row scales),
+/// and y[t * n_out + r] = row r . column t of a q8_1 window (any ncols up to the scratch's) against that plane.
+std::size_t w8a8_plane_bytes(long long n_out, int n_in);
+void w8a8_from_q80(const void* q80_rows, int n_in, long long n_out, void* plane, void* stream);
+void w8a8_head(const void* plane, int n_in, int n_out, const void* x_q8_1, int ncols, float* y, void* stream);
+
 /// The 16-byte aligned `bytes` at w into L2 (bulk prefetches), as a kernel on the stream that lets the next kernel in
 /// at once and ends after the kernel before it.
 void dense_tc_l2_prefetch(const void* w, std::size_t bytes, void* stream);

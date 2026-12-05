@@ -7,6 +7,7 @@
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/qwen4exp/kernels/q6k_head.hpp"
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
+#include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 #include "basalt/platform/memory.hpp"
 
 #include <cuda_runtime.h>
@@ -19,6 +20,7 @@
 namespace basalt::core {
 
 NativeHead::~NativeHead() {
+    if (i8_) cudaFree(i8_);
     if (vproxy_) cudaFree(vproxy_);
     if (scratch_) cudaFree(scratch_);
     if (weights_) cudaFree(weights_);
@@ -109,6 +111,16 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
 
 bool NativeHead::finish(std::string& err) {
     if (!loaded()) return true;
+    // the W8A8 verify head's row-scaled int8 copy of a Q8_0 head, made from the rows before they become planes
+    if (type_ == 8 && n_in_ % 128 == 0 && n_out_ % 128 == 0) {
+        void* p = nullptr;
+        if (cudaMalloc(&p, basalt::kernels::w8a8_plane_bytes(n_out_, n_in_)) == cudaSuccess) {
+            basalt::kernels::w8a8_from_q80(weights_, n_in_, n_out_, p, nullptr);
+            if (cudaDeviceSynchronize() == cudaSuccess) i8_ = p;
+            else cudaFree(p);
+        }
+        cudaGetLastError();
+    }
     // a Q8_0 head in bit planes, rewritten in place: the same bytes per row, read by every kernel of this head
     if (type_ == 8 && basalt::kernels::q80p_supported(n_in_, 1)) {
         basalt::kernels::q80p_pack(weights_, n_in_, n_out_, nullptr);

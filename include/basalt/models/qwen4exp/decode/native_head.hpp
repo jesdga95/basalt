@@ -40,6 +40,9 @@ public:
     const void* vproxy() const { return vproxy_; }
     /// A Q8_0 head held as bit planes (q80_vhead.hpp): weights() is in that layout for every reader.
     bool planes() const { return planes_; }
+    /// A Q8_0 head's row-scaled int8 copy for the W8A8 verify head (prefill/i8_gemm.hpp's plane): codes [n_out][n_in]
+    /// then FP32 row scales; null when it did not fit.
+    const void* i8() const { return i8_; }
 
 private:
     void* weights_ = nullptr;
@@ -49,6 +52,7 @@ private:
     int n_in_ = 0, n_out_ = 0;
     int type_ = -1;
     bool planes_ = false;
+    void* i8_ = nullptr;
 };
 
 /// `token_embd.weight` in its GGUF form (the IQ model files), in mapped pinned host memory: a row
