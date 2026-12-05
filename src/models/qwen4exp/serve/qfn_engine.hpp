@@ -460,6 +460,9 @@ private:
     bool move_routed_below(int64_t first, const char* why, std::string& e,
                            const std::vector<serve_loans::LentEntry>* lent_out = nullptr);
     bool kv_drain(std::string& e);
+    /// The device the batch windows of a card with host-planned experts take at the start (see warm_host_planned_graphs).
+    static constexpr uint64_t kHostPlannedWarmBytes = 64ull << 20;
+    void warm_host_planned_graphs();
     bool graph_room(uint64_t bytes, std::string& e);
     /// The batch windows' graphs captured at the start, so no round captures (QfnSession::window_rows_class trims a
     /// round's draft rows down to a captured count): every row count up to kBatchGraphDense, then multiples of

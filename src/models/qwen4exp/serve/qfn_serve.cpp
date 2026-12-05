@@ -70,7 +70,31 @@ int QfnEngine::init_slots() {
     return 0;
 }
 
+// A card that keeps experts out of VRAM plans them on the host, so its windows hold at most a slot's draft rows: the
+// row counts one decoding slot's rounds take are captured at the start too, not by the first rounds after a prompt.
+void QfnEngine::warm_host_planned_graphs() {
+    if (solo() || turns || ver.zero_doorbell() || !batch_spec || ver.max_t() < 2 || o.window_graph_bytes <= 0) return;
+    const auto t0 = Clock::now();
+    std::string err;
+    if (!graph_room(kHostPlannedWarmBytes, err)) {
+        basalt::log::warn("basalt serve", "batch window graphs: no room at the start (%s); they capture on first use", err.c_str());
+        return;
+    }
+    int n = 0;
+    for (int R = 1; R <= std::min(S + 1, ver.max_t()); ++R) {
+        if (!ver.capture_batch_rows(R, err)) {
+            basalt::log::warn("basalt serve", "batch window graphs: the %d-row window did not capture (%s); later row counts "
+                                 "capture on first use", R, err.c_str());
+            break;
+        }
+        ++n;
+    }
+    basalt::log::info("basalt serve", "batch window graphs: %d row counts of a decoding slot captured at the start in %.1f ms", n,
+                      std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+}
+
 void QfnEngine::warm_batch_graphs() {
+    warm_host_planned_graphs();
     if (solo() || turns || !ver.zero_doorbell() || ver.max_t() < 2 || o.window_graph_bytes <= 0) return;
     const auto t0 = Clock::now();
     size_t f0 = 0, f1 = 0, total_b = 0;
