@@ -205,14 +205,19 @@ __global__ void __launch_bounds__(128) q80_screen_score_cols_kernel(const uint4*
     static_assert(N_IN % 256 == 0 && NB <= 128, "rows of whole uint4 quarters");
     __shared__ __align__(16) float xs[NB][kTopCols], xdd[NB][kTopCols];
     __shared__ float red[4][kTopCols][32];
-    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, tile = (int) blockIdx.x;
-    const size_t base = ((size_t) tile * kNw4 + warp * NW) * 32 + lane;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    // the block walks tiles blockIdx.x, + gridDim.x, ...: the columns' staging below is done once for all of them, and the next
+    // tile's weights are read while this one is scored
+    int tile = (int) blockIdx.x;
     uint4 w[NW];
     uint32_t s[NW];
+    if (tile < n_tiles) {
+        const size_t base = ((size_t) tile * kNw4 + warp * NW) * 32 + lane;
 #pragma unroll
-    for (int j = 0; j < NW; ++j) {   // constant data: read before the wait
-        w[j] = __ldcs(wq + base + (size_t) j * 32);
-        s[j] = __ldcs(sc + base + (size_t) j * 32);
+        for (int j = 0; j < NW; ++j) {   // constant data: read before the wait
+            w[j] = __ldcs(wq + base + (size_t) j * 32);
+            s[j] = __ldcs(sc + base + (size_t) j * 32);
+        }
     }
     pdl_wait();
     for (int i = tid; i < nc * NB; i += 128) {
@@ -232,84 +237,100 @@ __global__ void __launch_bounds__(128) q80_screen_score_cols_kernel(const uint4*
     }
     __syncthreads();
     const int r = lane >> 2, t = lane & 3;
-    float acc[kTopGroups][4][2][2];   // column group, row group, (row r / r + 8 of the MMA), column 2t / 2t + 1
+    for (; tile < n_tiles; tile += (int) gridDim.x) {
+        uint4 wn[NW];
+        uint32_t sn[NW];
+        const bool more = tile + (int) gridDim.x < n_tiles;
+        if (more) {
+            const size_t base = ((size_t) (tile + (int) gridDim.x) * kNw4 + warp * NW) * 32 + lane;
 #pragma unroll
-    for (int cg = 0; cg < kTopGroups; ++cg)
-#pragma unroll
-        for (int a4 = 0; a4 < 4; ++a4)
-            for (int i = 0; i < 2; ++i) acc[cg][a4][i][0] = acc[cg][a4][i][1] = 0.0f;
-#pragma unroll
-    for (int j = 0; j < NW; ++j) {
-        const int w4 = warp * NW + j;
-#pragma unroll
-        for (int h = 0; h < 2; ++h) {
-            const int g = 2 * w4 + h;
-            const uint32_t wa = h ? w[j].z : w[j].x, wb = h ? w[j].w : w[j].y;
-            uint32_t a[2][4];
-            float sg[2][2];
-#pragma unroll
-            for (int mi = 0; mi < 2; ++mi)
-#pragma unroll
-                for (int i = 0; i < 2; ++i) {
-                    const int src = 16 * mi + 8 * i + r;
-                    const uint32_t v0 = __shfl_sync(0xffffffffu, wa, src), v1 = __shfl_sync(0xffffffffu, wb, src);
-                    a[mi][i] = (v0 >> (2 * t)) & 0x03030303u;
-                    a[mi][2 + i] = (v1 >> (2 * t)) & 0x03030303u;
-                    const uint32_t sw = __shfl_sync(0xffffffffu, s[j], src);
-                    sg[mi][i] = __half2float(__ushort_as_half((unsigned short) (h ? (sw >> 16) : (sw & 0xffff))));
-                }
-#pragma unroll
-            for (int cg = 0; cg < kTopGroups; ++cg) {
-                const int col = cg * 8 + r;
-                int bw0 = 0, bw1 = 0;
-                if (col < nc) {
-                    const int* q = reinterpret_cast<const int*>(x[col * NB + g].qs);
-                    bw0 = __ldg(q + t);
-                    bw1 = __ldg(q + 4 + t);
-                }
-                const float2 dd = *reinterpret_cast<const float2*>(&xdd[g][cg * 8 + 2 * t]);
-                const float2 xx = *reinterpret_cast<const float2*>(&xs[g][cg * 8 + 2 * t]);
-#pragma unroll
-                for (int mi = 0; mi < 2; ++mi) {
-                    int d0 = 0, d1 = 0, d2 = 0, d3 = 0;
-                    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-                                 : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
-                                 : "r"(a[mi][0]), "r"(a[mi][1]), "r"(a[mi][2]), "r"(a[mi][3]), "r"(bw0), "r"(bw1));
-                    acc[cg][mi * 2][0][0] += sg[mi][0] * (dd.x * (float) d0 - 1.5f * xx.x);
-                    acc[cg][mi * 2][0][1] += sg[mi][0] * (dd.y * (float) d1 - 1.5f * xx.y);
-                    acc[cg][mi * 2][1][0] += sg[mi][1] * (dd.x * (float) d2 - 1.5f * xx.x);
-                    acc[cg][mi * 2][1][1] += sg[mi][1] * (dd.y * (float) d3 - 1.5f * xx.y);
+            for (int j = 0; j < NW; ++j) {
+                wn[j] = __ldcs(wq + base + (size_t) j * 32);
+                sn[j] = __ldcs(sc + base + (size_t) j * 32);
+            }
+        }
+            float acc[kTopGroups][4][2][2];   // column group, row group, (row r / r + 8 of the MMA), column 2t / 2t + 1
+    #pragma unroll
+        for (int cg = 0; cg < kTopGroups; ++cg)
+    #pragma unroll
+            for (int a4 = 0; a4 < 4; ++a4)
+                for (int i = 0; i < 2; ++i) acc[cg][a4][i][0] = acc[cg][a4][i][1] = 0.0f;
+    #pragma unroll
+        for (int j = 0; j < NW; ++j) {
+            const int w4 = warp * NW + j;
+    #pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int g = 2 * w4 + h;
+                const uint32_t wa = h ? w[j].z : w[j].x, wb = h ? w[j].w : w[j].y;
+                uint32_t a[2][4];
+                float sg[2][2];
+    #pragma unroll
+                for (int mi = 0; mi < 2; ++mi)
+    #pragma unroll
+                    for (int i = 0; i < 2; ++i) {
+                        const int src = 16 * mi + 8 * i + r;
+                        const uint32_t v0 = __shfl_sync(0xffffffffu, wa, src), v1 = __shfl_sync(0xffffffffu, wb, src);
+                        a[mi][i] = (v0 >> (2 * t)) & 0x03030303u;
+                        a[mi][2 + i] = (v1 >> (2 * t)) & 0x03030303u;
+                        const uint32_t sw = __shfl_sync(0xffffffffu, s[j], src);
+                        sg[mi][i] = __half2float(__ushort_as_half((unsigned short) (h ? (sw >> 16) : (sw & 0xffff))));
+                    }
+    #pragma unroll
+                for (int cg = 0; cg < kTopGroups; ++cg) {
+                    const int col = cg * 8 + r;
+                    int bw0 = 0, bw1 = 0;
+                    if (col < nc) {
+                        const int* q = reinterpret_cast<const int*>(x[col * NB + g].qs);
+                        bw0 = __ldg(q + t);
+                        bw1 = __ldg(q + 4 + t);
+                    }
+                    const float2 dd = *reinterpret_cast<const float2*>(&xdd[g][cg * 8 + 2 * t]);
+                    const float2 xx = *reinterpret_cast<const float2*>(&xs[g][cg * 8 + 2 * t]);
+    #pragma unroll
+                    for (int mi = 0; mi < 2; ++mi) {
+                        int d0 = 0, d1 = 0, d2 = 0, d3 = 0;
+                        asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                                     : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
+                                     : "r"(a[mi][0]), "r"(a[mi][1]), "r"(a[mi][2]), "r"(a[mi][3]), "r"(bw0), "r"(bw1));
+                        acc[cg][mi * 2][0][0] += sg[mi][0] * (dd.x * (float) d0 - 1.5f * xx.x);
+                        acc[cg][mi * 2][0][1] += sg[mi][0] * (dd.y * (float) d1 - 1.5f * xx.y);
+                        acc[cg][mi * 2][1][0] += sg[mi][1] * (dd.x * (float) d2 - 1.5f * xx.x);
+                        acc[cg][mi * 2][1][1] += sg[mi][1] * (dd.y * (float) d3 - 1.5f * xx.y);
+                    }
                 }
             }
         }
-    }
-    // acc[mi * 2][i][cc] holds row 16 * mi + 8 * i + r, column 2t + cc
-#pragma unroll
-    for (int mi = 0; mi < 2; ++mi)
-#pragma unroll
-        for (int i = 0; i < 2; ++i)
-#pragma unroll
-            for (int cc = 0; cc < 2; ++cc)
-#pragma unroll
-                for (int cg = 0; cg < kTopGroups; ++cg) red[warp][cg * 8 + 2 * t + cc][16 * mi + 8 * i + r] = acc[cg][mi * 2][i][cc];
-    __syncthreads();
-    const int row = tile * 32 + lane;
-    for (int c = warp; c < nc; c += 4) {
-        float v = red[0][c][lane] + red[1][c][lane] + red[2][c][lane] + red[3][c][lane];
-        if (row >= n_rows) v = __int_as_float(0xff800000);
-        float2* out = cand + ((size_t) c * n_tiles + tile) * kTopPer;
-        for (int k = 0; k < kTopPer; ++k) {
-            float bv = v;
-            int bi = lane;
-#pragma unroll
-            for (int o = 16; o; o >>= 1) {
-                const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
-                const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
-                if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        // acc[mi * 2][i][cc] holds row 16 * mi + 8 * i + r, column 2t + cc
+    #pragma unroll
+        for (int mi = 0; mi < 2; ++mi)
+    #pragma unroll
+            for (int i = 0; i < 2; ++i)
+    #pragma unroll
+                for (int cc = 0; cc < 2; ++cc)
+    #pragma unroll
+                    for (int cg = 0; cg < kTopGroups; ++cg) red[warp][cg * 8 + 2 * t + cc][16 * mi + 8 * i + r] = acc[cg][mi * 2][i][cc];
+        __syncthreads();
+        const int row = tile * 32 + lane;
+        for (int c = warp; c < nc; c += 4) {
+            float v = red[0][c][lane] + red[1][c][lane] + red[2][c][lane] + red[3][c][lane];
+            if (row >= n_rows) v = __int_as_float(0xff800000);
+            float2* out = cand + ((size_t) c * n_tiles + tile) * kTopPer;
+            for (int k = 0; k < kTopPer; ++k) {
+                float bv = v;
+                int bi = lane;
+    #pragma unroll
+                for (int o = 16; o; o >>= 1) {
+                    const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+                    const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+                    if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+                }
+                if (lane == 0) out[k] = make_float2(bv, __int_as_float(tile * 32 + bi));
+                if (lane == bi) v = __int_as_float(0xff800000);
             }
-            if (lane == 0) out[k] = make_float2(bv, __int_as_float(tile * 32 + bi));
-            if (lane == bi) v = __int_as_float(0xff800000);
         }
+        __syncthreads();   // the next tile's red[] writes follow this tile's reads
+#pragma unroll
+        for (int j = 0; j < NW; ++j) { w[j] = more ? wn[j] : w[j]; s[j] = more ? sn[j] : s[j]; }
     }
 }
 
@@ -530,6 +551,17 @@ size_t q80_screen_topk_scratch_bytes(int64_t n_rows, int ncols) {
     return (size_t) px::tiles(n_rows) * kTopPer * (size_t) ncols * sizeof(float2);
 }
 
+// The grid of a score launch: as many blocks as the card holds at once (each walks tiles), or one a tile when fewer.
+template <class K>
+dim3 score_grid(K kernel, int64_t tiles) {
+    int dev = 0, sms = 0, occ = 0;
+    cudaGetDevice(&dev);
+    cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, kernel, 128, 0);
+    const int64_t fit = (int64_t) std::max(1, sms) * std::max(1, occ);
+    return dim3((unsigned) std::min<int64_t>(tiles, fit));
+}
+
 void q80_screen_topk(const void* screen, const void* head_q8_0, const void* x_q8_1, int n_in, int64_t n_rows, int ncols,
                      int k, void* scratch, float* out, int stride, void* stream, bool planes) {
     check_width(n_in, "q80_screen_topk");
@@ -550,11 +582,11 @@ void q80_screen_topk(const void* screen, const void* head_q8_0, const void* x_q8
         const px::X81* xc = (const px::X81*) ((const char*) x_q8_1 + (size_t) c0 * xb);
         float2* cc = cand + (size_t) c0 * tiles * kTopPer;
         if (n_in == 2048)
-            launch_pdl(q80_screen_score_cols_kernel<2048>, dim3((unsigned) tiles), dim3(128), 0, s, wq, sc, xc, nc,
-                       (int) n_rows, tiles, cc);
+            launch_pdl(q80_screen_score_cols_kernel<2048>, score_grid(q80_screen_score_cols_kernel<2048>, tiles), dim3(128), 0, s,
+                       wq, sc, xc, nc, (int) n_rows, tiles, cc);
         else
-            launch_pdl(q80_screen_score_cols_kernel<3072>, dim3((unsigned) tiles), dim3(128), 0, s, wq, sc, xc, nc,
-                       (int) n_rows, tiles, cc);
+            launch_pdl(q80_screen_score_cols_kernel<3072>, score_grid(q80_screen_score_cols_kernel<3072>, tiles), dim3(128), 0, s,
+                       wq, sc, xc, nc, (int) n_rows, tiles, cc);
     }
     if (n_in == 2048 && planes)
         launch_pdl(q80_screen_topk_kernel<2048, true>, dim3((unsigned) ncols), dim3(512), 0, s, (const Q80B*) head_q8_0,
