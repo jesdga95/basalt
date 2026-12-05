@@ -430,6 +430,12 @@ struct Smem3 {
 static_assert(NWARP * 12 * Smem3<KV3_FP16>::OSTRIDE * 4 <= NWARP * 2 * Smem3<KV3_FP16>::STAGE, "merge rows overlay the stages");
 static_assert(NWARP * 12 * Smem3<KV3_INT8>::OSTRIDE * 4 <= NWARP * 2 * Smem3<KV3_INT8>::STAGE, "merge rows overlay the stages");
 static_assert(NWARP * 12 * Smem3<KV3_NVFP4>::OSTRIDE * 4 <= NWARP * 2 * Smem3<KV3_NVFP4>::STAGE, "merge rows overlay the stages");
+// ROT (the gated NVFP4 kernel, below) parks its normalized output rows in two more slices after the merge rows and
+// two more in S.q, 12 rows x HD / PASSES floats each (NVFP4 merges in four passes, so a slice is 12 x 64 floats).
+static_assert((NWARP * 12 * Smem3<KV3_NVFP4>::OSTRIDE + 2 * 12 * (HD / Smem3<KV3_NVFP4>::PASSES)) * 4 <=
+              NWARP * 2 * Smem3<KV3_NVFP4>::STAGE, "the ROT output slices fit after the merge rows");
+static_assert(2 * 12 * (HD / Smem3<KV3_NVFP4>::PASSES) * 4 <= (int) sizeof(Smem3<KV3_NVFP4>::q),
+              "the ROT output slices fit in S.q");
 
 // 16-byte chunk c of row r lives at c ^ (r & 7): the rows one ldmatrix reads hit distinct banks.
 __device__ __forceinline__ int swz16(int row, int row_bytes, int chunk) {
@@ -553,9 +559,17 @@ __device__ __forceinline__ void nv4_v_frag(uint32_t w0, uint32_t w1, int h, __ha
     odd = *reinterpret_cast<const uint32_t*>(&vo);
 }
 
+// The gate: attention's normalized value x times sigmoid of q_full's gate half y, as FP16 bits - gate_attn's
+// expression, so the same bits. One definition for the merge epilogue and for ROT's, which gates after the
+// rotation back.
+__device__ __forceinline__ uint16_t gate_out(float x, float y) {
+    return __half_as_ushort(__float2half_rn(x * (1.0f / (1.0f + expf(-y)))));
+}
+
 // GATE: the output gated by sigmoid of q_full's gate half and rounded to FP16 bits (gate_attn's expression) into o16, in
-// place of the fp32 rows in attn. The gate stays out of NVFP4's way: NVFP4 always runs rotated, and the gated entry
-// refuses k_q4 pools, so GATE is only ever true for the fp16 and int8 kinds.
+// place of the fp32 rows in attn. For NVFP4 (ROT below) q arrives UNROTATED and the kernel does the two FWHT-256
+// rotations itself - q's in its prologue, the output's right before the gate - so the gated entry takes NVFP4 too;
+// GATE is true for the fp16, int8 and NVFP4 kinds.
 template <int KIND, bool GATE>
 __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const float* __restrict__ q, QsaAttnPools p,
                                                                    const int32_t* __restrict__ ids,
@@ -579,15 +593,34 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int gid = lane >> 2, lid = lane & 3;
 
+    // NVFP4 with the gate (ROT): q arrives UNROTATED, so the warp rotates its own q rows here and rotates the
+    // output back in its epilogue - what the unfused sequence does with fwht256_inplace_cuda before and after the
+    // kernel. The same fwht256_regs and the same order, so the same bits.
+    constexpr bool ROT = KIND == KV3_NVFP4 && GATE;
+    constexpr int NQ = (G + NWARP - 1) / NWARP;   // this warp's q rows
+    float qr[ROT ? NQ : 1][8];
     // q: power-of-two prescale over all 12 heads (keeps the FP16 products in range), then FP16 rows in k-step order;
     // rows 12..15 are zero. The max reads q in float4s (it is 16-byte aligned and G * HD is a multiple of 4, and the
-    // max is order-independent, so the value is the same as the 4-byte loop's).
+    // max is order-independent, so the value is the same as the 4-byte loop's); ROT takes it over its rotated
+    // registers, the values it stages.
     float qm = 0.0f;
-    const float4* const qv = reinterpret_cast<const float4*>(q);
+    if constexpr (ROT) {
 #pragma unroll
-    for (int i = t; i < G * HD / 4; i += THREADS) {
-        const float4 v = qv[i];
-        qm = fmaxf(qm, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
+        for (int j = 0; j < NQ; ++j) {
+            const int r = warp + NWARP * j;   // rows G..15 are never staged from qr (they are zero)
+#pragma unroll
+            for (int k = 0; k < HD / 32; ++k) qr[j][k] = r < G ? q[(size_t) r * HD + 32 * k + lane] : 0.0f;
+            fwht256_regs(qr[j], lane, 1.0f / 16.0f);
+#pragma unroll
+            for (int k = 0; k < HD / 32; ++k) qm = fmaxf(qm, fabsf(qr[j][k]));
+        }
+    } else {
+        const float4* const qv = reinterpret_cast<const float4*>(q);
+#pragma unroll
+        for (int i = t; i < G * HD / 4; i += THREADS) {
+            const float4 v = qv[i];
+            qm = fmaxf(qm, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
+        }
     }
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) qm = fmaxf(qm, __shfl_xor_sync(0xffffffffu, qm, o));
@@ -597,12 +630,35 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
     int qe = 0;
     if (qm > 0.0f) frexpf(qm, &qe);
     const float qup = ldexpf(1.0f, 14 - qe), qdown = ldexpf(scale_log2, qe - 14);
-    for (int r = warp; r < 16; r += NWARP) {
+    if constexpr (ROT) {   // the rotated rows from the registers; d = lane + 32 * k is the element qr[j][k] holds.
+                           // Two loops so the pad rows G..15 never index past qr.
 #pragma unroll
-        for (int k = 0; k < HD / 32; ++k) {
-            const int d = lane + 32 * k, e = KIND == KV3_FP16 ? d : q_position(d);
-            const float v = r < G ? q[(size_t) r * HD + d] * qup : 0.0f;
-            *reinterpret_cast<__half*>(S.q + swz16(r, QROW, e >> 3) + 2 * (e & 7)) = __float2half_rn(v);
+        for (int j = 0; j < NQ; ++j) {
+            const int r = warp + NWARP * j;
+#pragma unroll
+            for (int k = 0; k < HD / 32; ++k) {
+                const int d = lane + 32 * k, e = q_position(d);
+                const float v = r < G ? qr[j][k] * qup : 0.0f;
+                *reinterpret_cast<__half*>(S.q + swz16(r, QROW, e >> 3) + 2 * (e & 7)) = __float2half_rn(v);
+            }
+        }
+#pragma unroll
+        for (int j = NQ; j < 16 / NWARP; ++j) {   // the pad rows: zeros
+            const int r = warp + NWARP * j;
+#pragma unroll
+            for (int k = 0; k < HD / 32; ++k) {
+                const int e = q_position(lane + 32 * k);
+                *reinterpret_cast<__half*>(S.q + swz16(r, QROW, e >> 3) + 2 * (e & 7)) = __float2half_rn(0.0f);
+            }
+        }
+    } else {
+        for (int r = warp; r < 16; r += NWARP) {
+#pragma unroll
+            for (int k = 0; k < HD / 32; ++k) {
+                const int d = lane + 32 * k, e = KIND == KV3_FP16 ? d : q_position(d);
+                const float v = r < G ? q[(size_t) r * HD + d] * qup : 0.0f;
+                *reinterpret_cast<__half*>(S.q + swz16(r, QROW, e >> 3) + 2 * (e & 7)) = __float2half_rn(v);
+            }
         }
     }
     __syncthreads();
@@ -1012,6 +1068,13 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
     const float f0 = m0 == -INFINITY ? 0.0f : ex2(m0 - M0), f1 = m1 == -INFINITY ? 0.0f : ex2(m1 - M1);
     float* mrg = reinterpret_cast<float*>(&S.stage[0][0][0]);
     constexpr int PASSES = Smem3<KIND>::PASSES, OSTRIDE = Smem3<KIND>::OSTRIDE, PD = HD / PASSES, PB = 16 / PASSES;
+    // ROT: the normalized rows wait here between the merge and the rotation back - 12 rows x PD floats a slice,
+    // one per pass: slices 0 and 1 right after the merge rows in the stage bytes, slices 2 and 3 in S.q (nothing
+    // reads q after the main loop). The static_asserts above bound both.
+    auto out_slice = [&](int pass) -> float* {
+        float* const after = mrg + (size_t) NWARP * 12 * OSTRIDE;
+        return pass < 2 ? after + pass * (12 * PD) : reinterpret_cast<float*>(&S.q[0]) + (pass - 2) * (12 * PD);
+    };
 #pragma unroll
     for (int pass = 0; pass < PASSES; ++pass) {
         if (pass > 0) __syncthreads();   // the last slice is read
@@ -1053,16 +1116,35 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
             }
             const float inv = L > 0.0f ? 1.0f / L : 0.0f;
             const float4 a = make_float4(acc.x * inv, acc.y * inv, acc.z * inv, acc.w * inv);
-            const int d = pass * PD + dl;
-            if constexpr (GATE) {
+            [[maybe_unused]] const int d = pass * PD + dl;
+            if constexpr (ROT) {   // unrotated and ungated: the pass below rotates and gates the whole row
+                *reinterpret_cast<float4*>(out_slice(pass) + (size_t) r * PD + dl) = a;
+            } else if constexpr (GATE) {
                 const float4 g = *reinterpret_cast<const float4*>(qf + (size_t) r * 2 * HD + d);
-                const auto gate = [](float x, float y) {
-                    return __half_as_ushort(__float2half_rn(x * (1.0f / (1.0f + expf(-y)))));
-                };
                 *reinterpret_cast<ushort4*>(o16 + (size_t) r * HD + d) =
-                    make_ushort4(gate(a.x, g.x), gate(a.y, g.y), gate(a.z, g.z), gate(a.w, g.w));
+                    make_ushort4(gate_out(a.x, g.x), gate_out(a.y, g.y), gate_out(a.z, g.z), gate_out(a.w, g.w));
             } else {
                 *reinterpret_cast<float4*>(attn + (size_t) r * HD + d) = a;
+            }
+        }
+    }
+    if constexpr (ROT) {
+        __syncthreads();   // every slice is written
+        // rotate each row back with the same fwht256_regs the q rotation used, then gate it into o16. Element
+        // 32 * k + lane of the row sits in slice k / 2 at (k % 2) * 32 + lane.
+#pragma unroll
+        for (int j = 0; j < NQ; ++j) {
+            const int r = warp + NWARP * j;
+            if (r >= G) continue;   // rows G..15 were never written
+            float reg[8];
+#pragma unroll
+            for (int k = 0; k < 8; ++k)
+                reg[k] = out_slice(k >> 1)[(size_t) r * PD + ((k & 1) << 5) + lane];
+            fwht256_regs(reg, lane, 1.0f / 16.0f);
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const int e = 32 * k + lane;
+                o16[(size_t) r * HD + e] = gate_out(reg[k], qf[(size_t) r * 2 * HD + e]);
             }
         }
     }
@@ -1169,8 +1251,14 @@ bool qsa_prompt_attn_gated(const float* q, const QsaAttnPools& pools, const int3
     if (n_q <= 0) return true;
     if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !ids || !steps || !pools.page_table)
         return false;
-    if (pools.k_q80 || pools.k_q4 || pools.v_q4) return false;
     cudaStream_t st = (cudaStream_t) stream;
+    if (pools.k_q80) return false;   // K8V5: no gated kernel for it
+    if (pools.k_q4) {   // Q4_0: the caller rotates q and un-rotates the output, so the gate stays outside; NVFP4
+                        // takes the gated kernel, which rotates q in its prologue and the output in its epilogue
+        if (pools.v_q4 == nullptr || !pools.kv_fp4) return false;
+        return launch_warp<KV3_NVFP4, true>(q, pools, ids, steps, cap, s, nullptr, n_q, st, q_full, out16);
+    }
+    if (pools.v_q4) return false;   // hybrid K8V4: no gated kernel for it
     if (pools.k_q != nullptr) {
         if (!pools.v_q || !pools.k_scale || !pools.v_scale) return false;
         return launch_warp<KV3_INT8, true>(q, pools, ids, steps, cap, s, nullptr, n_q, st, q_full, out16);
