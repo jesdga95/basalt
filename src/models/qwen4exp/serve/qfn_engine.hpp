@@ -132,8 +132,6 @@ using ConvStateSizes = basalt::core::ConversationStateSizes;
 // round swap kSatBoost times --adapt-swaps into the main card; the free RAM places are sized for it.  Fewer misses than
 // that are not worth the extra copies.
 inline constexpr int kSatRatio = 2;
-/// The device memory the pool keeps free for batch window graphs beyond the reserve (a few row counts' graphs and commits).
-inline constexpr uint64_t kGraphHeadroom = 4ull * (28ull << 20);
 /// Pipelined windows: the least chance (the cumulative draft rule's product up to the guess) a window's successor is
 /// launched on, and how far below the window threshold the chain runs on past its window so there are drafts for it.
 inline constexpr float kPairTheta = 0.50f;
