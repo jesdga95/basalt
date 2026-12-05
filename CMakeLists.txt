@@ -5,6 +5,11 @@ cmake_minimum_required(VERSION 3.24)
 if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
   set(_basalt_cuda_arch_default ON)
 endif()
+# CUDA code links the static CUDA runtime by default, while CUDA::cudart links the shared one. MSVC rejects the symbols
+# the two define in common, so Windows links the shared runtime alone. A -DCMAKE_CUDA_RUNTIME_LIBRARY given overrides.
+if(WIN32 AND NOT DEFINED CMAKE_CUDA_RUNTIME_LIBRARY)
+  set(CMAKE_CUDA_RUNTIME_LIBRARY Shared)
+endif()
 project(basalt VERSION 0.6.2 LANGUAGES C CXX CUDA)
 include(cmake/target_arch.cmake)
 add_compile_definitions(BASALT_VERSION="${PROJECT_VERSION}")
