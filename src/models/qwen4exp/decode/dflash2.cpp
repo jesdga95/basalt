@@ -8,7 +8,7 @@
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
-#include "basalt/kernels/q80_screen.hpp"
+#include "basalt/kernels/head_topk.hpp"
 #include "basalt/kernels/window_segs.hpp"
 #include "basalt/models/qwen4exp/decode/dflash2_checks.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
@@ -121,21 +121,14 @@ uint64_t Dflash2Drafter::plan_bytes(const Dflash2Config& c, const ModelGeometry&
     const uint64_t cap = (uint64_t) c.window + 64;
     const uint64_t rings = (uint64_t) sessions * c.layers * 2 * cap * c.n_kv * c.head_dim * 2;
     const uint64_t taps = (uint64_t) kTapRows * c.targets.size() * g.n_embd * (4 + 2);
-    uint64_t screen = 0;
-    if (kernels::q80_screen_supported((int) g.n_embd)) {   // rows of a Q8_0 head (the most a head of these bytes holds)
-        const int64_t rows = (int64_t) (head_bytes / ((uint64_t) g.n_embd / 32 * 34));
-        screen = kernels::q80_screen_bytes((int) g.n_embd, rows) + kernels::q80_screen_topk_scratch_bytes(rows, c.block);
-    }
     // the draft scratch for a block per batch slot
     const int64_t rows = (int64_t) c.block * std::min(std::max(sessions, 1), kBatchSlots);
     const int64_t N = g.n_embd, AQ = (int64_t) c.n_head * c.head_dim, groups = N / c.conv_group;
     const uint64_t per_row = (uint64_t) (4 * N + 4 * groups + 3 * AQ + 3 * (int64_t) c.ff + c.rank + kernels::kLogprobStride) * 4 + 2 * N;
     const uint64_t att = kernels::gqa_decode_scratch_floats(cap + c.block, (int) rows, c.n_head, c.head_dim) * 4;
-    if (screen > 0) {
-        const int64_t hrows = (int64_t) (head_bytes / ((uint64_t) g.n_embd / 32 * 34));
-        screen += kernels::q80_screen_topk_scratch_bytes(hrows, (int) rows);
-    }
-    return section_bytes + rings + taps + screen + (uint64_t) rows * per_row + att + (64ull << 20);
+    // the head's top-k scratch (rows of an int8 head of these bytes, at most)
+    const uint64_t topk = kernels::head_topk::scratch_bytes((int64_t) (head_bytes / (uint64_t) g.n_embd), (int) rows);
+    return section_bytes + rings + taps + topk + (uint64_t) rows * per_row + att + (64ull << 20);
 }
 
 int Dflash2Drafter::tap_slot(int64_t l) const {
@@ -370,8 +363,7 @@ bool Dflash2Drafter::load(const FileRange& section, const Json& meta, const Mode
 }
 
 bool Dflash2Drafter::bind(const NativeHead* head, int64_t n_vocab, std::string& err) {
-    if (head == nullptr || !head->loaded() || !kernels::native_mmvq_supported(head->type()) ||
-        (head->planes() && !kernels::q80_screen_supported((int) n_embd_))) {
+    if (head == nullptr || !head->loaded() || !kernels::native_mmvq_supported(head->type())) {
         err = "dflash2: the target's head is not in a form the drafter reads";
         return false;
     }
@@ -381,12 +373,12 @@ bool Dflash2Drafter::bind(const NativeHead* head, int64_t n_vocab, std::string& 
     n_vocab_ = n_vocab;
     bool ok = true;
     const int B = c_.block;
-    if (head->type() == kGgmlQ8_0 && kernels::q80_screen_supported((int) n_embd_)) {   // screened through a 2-bit copy
-        screen_ = dev(kernels::q80_screen_bytes((int) n_embd_, n_vocab), ok);
-        screen_scr_ = dev(kernels::q80_screen_topk_scratch_bytes(n_vocab, rows_max_), ok);
-        if (!ok) { err = "dflash2: out of device memory for the head's 2-bit copy"; return false; }
-        kernels::q80_screen_pack(head->weights(), (int) n_embd_, n_vocab, screen_, nullptr, head->planes());
-        if (cudaDeviceSynchronize() != cudaSuccess) { err = "dflash2: the head's 2-bit copy failed"; return false; }
+    if (head->i8() != nullptr && n_embd_ == kernels::head_topk::kHidden && c_.top_k <= kernels::head_topk::kTop) {
+        // the int8 rows' 16 best per column, no logits
+        topk_scr_ = dev(kernels::head_topk::scratch_bytes(n_vocab, rows_max_), ok);
+        if (!ok) { err = "dflash2: out of device memory for the head's top-k scratch"; return false; }
+        i8_codes_ = static_cast<const int8_t*>(head->i8());
+        i8_scales_ = reinterpret_cast<const float*>(i8_codes_ + (((size_t) n_vocab * (size_t) n_embd_ + 15) & ~(size_t) 15));
         return true;
     }
     logits_ = (float*) dev((size_t) B * n_vocab * 4, ok);
@@ -396,7 +388,13 @@ bool Dflash2Drafter::bind(const NativeHead* head, int64_t n_vocab, std::string& 
 }
 
 void Dflash2Drafter::gemm(const Mat* const* w, const int64_t* rows, float* const* y, int n, int64_t K, const void* act,
-                          int T, const kernels::wgemm::Workspace& ws, cudaStream_t s) const {
+                          int T, const kernels::wgemm::Workspace& ws, cudaStream_t s, kernels::q8mma::Table table) const {
+    if (w[0]->fmt == wg::Format::Q8 && kernels::q8mma::takes(table, K, T)) {
+        kernels::q8mma::Seg sg[kernels::q8mma::kMaxSegs];
+        for (int i = 0; i < n; ++i) sg[i] = {w[i]->w, w[i]->w + rows[i] * K, (int) rows[i], y[i], rows[i]};
+        kernels::q8mma::run(table, sg, n, K, static_cast<const uint16_t*>(act), T, s);
+        return;
+    }
     wg::Call cl;
     cl.fmt = w[0]->fmt;
     cl.K = K;
@@ -589,11 +587,11 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
     }
     // rows 1 .. B - 1: the head's candidates, the selector's projection, one path through them
     wg::norm_pack(x_ + N, norm_, c_.eps, N, D1, act_, xn_, s);
-    kernels::native_quantize_q8_1(xn_, hq_, (int) N, D1, s);
-    if (screen_ != nullptr) {
-        kernels::q80_screen_topk(screen_, head_->weights(), hq_, (int) N, n_vocab_, D1, c_.top_k, screen_scr_, lp_,
-                                 kernels::kLogprobStride, s, head_->planes());
+    if (topk_scr_ != nullptr) {
+        kernels::head_topk::run(static_cast<const uint16_t*>(act_), D1, D1, D1, i8_codes_, i8_scales_, n_vocab_, lp_,
+                                kernels::kLogprobStride, topk_scr_, s);
     } else {
+        kernels::native_quantize_q8_1(xn_, hq_, (int) N, D1, s);
         kernels::native_mmvq(head_->type(), head_->weights(), hq_, logits_, (int) N, (int) n_vocab_, D1, s);
         kernels::row_logprobs(logits_, D1, (int) n_vocab_, picks_, c_.top_k, lp_, lp_scr_, s);
     }
@@ -689,7 +687,7 @@ bool Dflash2Drafter::draft_batch(const int* sess, const int32_t* anchor, const i
             const Mat* w[1] = {&D.o};
             const int64_t r[1] = {N};
             float* y[1] = {tmp_};
-            gemm(w, r, y, 1, AQ, act_, RB, lane_[0].ws, s);
+            gemm(w, r, y, 1, AQ, act_, RB, lane_[0].ws, s, kernels::q8mma::Table::Projection);
         }
         kernels::dyn_conv2(tmp_, dyn_ + 2 * groups, 4LL * groups, D.base_a + 2 * N, bh_, RB, N, c_.conv_group, s, &segs);
         kernels::add_scaled(x_, bh_, nullptr, (int64_t) RB * N, s);
@@ -706,7 +704,7 @@ bool Dflash2Drafter::draft_batch(const int* sess, const int32_t* anchor, const i
             const Mat* w[2] = {&D.gate, &D.up};
             const int64_t r[2] = {c_.ff, c_.ff};
             float* y[2] = {g_, u_};
-            gemm(w, r, y, 2, N, act_, RB, lane_[0].ws, s);
+            gemm(w, r, y, 2, N, act_, RB, lane_[0].ws, s, kernels::q8mma::Table::SwiGLU);
         }
         kernels::swiglu_scaled(g_, u_, nullptr, nullptr, h_, RB, c_.ff, c_.ff, s);
         wg::pack(h_, c_.ff, c_.ff, RB, act_, s);
@@ -714,7 +712,7 @@ bool Dflash2Drafter::draft_batch(const int* sess, const int32_t* anchor, const i
             const Mat* w[1] = {&D.down};
             const int64_t r[1] = {N};
             float* y[1] = {tmp_};
-            gemm(w, r, y, 1, c_.ff, act_, RB, lane_[0].ws, s);
+            gemm(w, r, y, 1, c_.ff, act_, RB, lane_[0].ws, s, kernels::q8mma::Table::Projection);
         }
         kernels::dyn_conv2(tmp_, dyn_ + 2 * groups, 4LL * groups, D.base_f + 2 * N, bh_, RB, N, c_.conv_group, s, &segs);
         kernels::add_scaled(x_, bh_, nullptr, (int64_t) RB * N, s);
@@ -727,10 +725,9 @@ bool Dflash2Drafter::draft_batch(const int* sess, const int32_t* anchor, const i
         float* y[1] = {selh_};
         gemm(w, r, y, 1, N, act_, RB, lane_[0].ws, s);
     }
-    if (screen_ != nullptr) {
-        kernels::native_quantize_q8_1(xn_, hq_, (int) N, RB, s);
-        kernels::q80_screen_topk(screen_, head_->weights(), hq_, (int) N, n_vocab_, RB, c_.top_k, screen_scr_, lp_,
-                                 kernels::kLogprobStride, s, head_->planes());
+    if (topk_scr_ != nullptr) {   // rows 1 .. B - 1 of each block
+        kernels::head_topk::run(static_cast<const uint16_t*>(act_), count * D1, B, D1, i8_codes_, i8_scales_, n_vocab_, lp_,
+                                kernels::kLogprobStride, topk_scr_, s);
     } else {   // the head's logits a block at a time (its rows are one block's)
         for (int i = 0; i < count; ++i) {
             const size_t r1 = (size_t) i * B + 1;

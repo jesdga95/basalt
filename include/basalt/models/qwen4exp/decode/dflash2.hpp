@@ -8,9 +8,9 @@
 // the anchor (the token at pos), then of the mask token.  Each sliding-window layer wraps its attention and its SwiGLU
 // MLP in a two-tap grouped dynamic convolution along the block's rows (prepare on the normed input, finish on the
 // sublayer's output); the attention reads the context and the block's own keys, causal over the block when the drafter
-// is.  Rows 1 .. block - 1, normed (norm), are scored by the target's head: their top candidates (a Q8_0 head screens its
-// rows through a 2-bit copy and scores the near-best ones exactly, q80_screen_topk; the selector's softmax over a row's
-// candidates does not change with the row's log-sum-exp, so their raw logits stand for their log probabilities), and the
+// is.  Rows 1 .. block - 1, normed (norm), are scored by the target's head: their top candidates (with the pack's int8 head, its
+// 16 best rows per column on tensor cores without the logits, head_topk.hpp; the selector's softmax over a row's
+// candidates does not change with the row's log-sum-exp, so their raw scores stand for their log probabilities), and the
 // selector's rank-`rank` bilinear walk (candidate_path) picks one path through them, each draft with its chance.
 //
 // Projections run on the window gemm as the pack stores them: BF16 as in the checkpoint, or rounded by the converter (q,
@@ -18,6 +18,8 @@
 // The head is the target's own.  One ring set per session (a batch slot
 // or the main sequence).  Every call runs on the stream it is given.
 #pragma once
+
+#include "basalt/kernels/q8_mma.hpp"
 
 #include "basalt/core/model_file.hpp"
 #include "basalt/kernels/window_gemm.hpp"
@@ -111,8 +113,10 @@ private:
         float *attn_norm = nullptr, *post_norm = nullptr, *q_norm = nullptr, *k_norm = nullptr, *base_a = nullptr, *base_f = nullptr;
     };
     struct Ring { uint16_t *k = nullptr, *v = nullptr; };
+    // many rows of a Q8 projection take q8_mma.hpp's tiles, picked from `table`
     void gemm(const Mat* const* w, const int64_t* rows, float* const* y, int n, int64_t K, const void* act, int T,
-              const kernels::wgemm::Workspace& ws, cudaStream_t s) const;
+              const kernels::wgemm::Workspace& ws, cudaStream_t s,
+              kernels::q8mma::Table table = kernels::q8mma::Table::Split) const;
     void* dev(size_t bytes, bool& ok);
 
     Dflash2Config c_;
@@ -144,7 +148,9 @@ private:
     float *g_ = nullptr, *u_ = nullptr, *h_ = nullptr, *att_scr_ = nullptr, *logits_ = nullptr, *lp_ = nullptr, *lp_scr_ = nullptr;
     float* selh_ = nullptr;
     void* hq_ = nullptr;
-    void *screen_ = nullptr, *screen_scr_ = nullptr;   // the head's 2-bit copy and its scratch (a Q8_0 head)
+    void* topk_scr_ = nullptr;   // the int8 head's top-k scratch (head_topk.hpp; a pack with the head_i8 section)
+    const int8_t* i8_codes_ = nullptr;
+    const float* i8_scales_ = nullptr;
     int32_t *tok_ = nullptr, *pos3_ = nullptr, *picks_ = nullptr, *ids_ = nullptr;
     int64_t sel_rows_ = 0;
     float* conf_ = nullptr;

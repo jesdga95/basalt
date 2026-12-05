@@ -2,11 +2,10 @@
 
 DIR holds the drafter's model.safetensors (a DFlash2DraftModel's BF16 tensors: fc, hidden_norm, norm, five layers with
 their two grouped convolutions, the candidate selector) and its config.json.  The section holds the tensors the engine
-reads, rounded for its decode windows: q, k, v, o and the MLP's projections to NVFP4_PLANES (checkpoint.nvfp4_quantize: per
-matrix amax / (6 x 448), per 16 values a UE4M3 scale; the codes, then the scales in 128-row tiles), fc, the convolutions'
-kernel projections and the selector's projection to Q8_0, the rest BF16 as stored.  The drafter only shapes drafts (each
-is verified exactly), so its rounding changes speed, never output.  meta.dflash2 records each tensor's type, where it lies
-(offsets from the start of the section) and an NVFP4 matrix's FP32 scale, and the settings the engine runs it by: the
+reads, rounded for its decode windows as NInfer's Qwen4 recipe rounds them: fc, q, k, v, o and the MLP's projections to
+Q8_0 (one FP16 scale per 32 values), the convolutions' kernel projections, the selector's projection and the rest BF16 as
+stored.  The drafter only shapes drafts (each is verified exactly), so its rounding changes speed, never output.
+meta.dflash2 records each tensor's type, where it lies (offsets from the start of the section), and the settings the engine runs it by: the
 block width, the mask token, the target layers whose completed outputs it reads, the sliding window, the attention's
 causality and the selector's rank and candidates.  The embedding and the head are the target's.  No other section moves,
 and --roll-back restores the pack bit for bit.
@@ -43,34 +42,24 @@ def wanted(layers: int) -> set[str]:
     return names
 
 
-FP4 = ("self_attn.q_proj.weight", "self_attn.k_proj.weight", "self_attn.v_proj.weight", "self_attn.o_proj.weight",
-       "mlp.gate_proj.weight", "mlp.up_proj.weight", "mlp.down_proj.weight")
-Q8 = ("fc.weight", "candidate_selector.hidden_projection.weight", "attention_conv.kernel_projection.weight",
-      "mlp_conv.kernel_projection.weight")
+Q8 = ("fc.weight", "self_attn.q_proj.weight", "self_attn.k_proj.weight", "self_attn.v_proj.weight",
+      "self_attn.o_proj.weight", "mlp.gate_proj.weight", "mlp.up_proj.weight", "mlp.down_proj.weight")
 
 
 def stored_type(name: str, shape: list[int]) -> str:
-    """The type a drafter tensor is stored as: NVFP4_PLANES needs rows in 128s and columns in 64s, Q8_0 columns in 32s."""
-    if len(shape) == 2 and name.endswith(FP4) and shape[0] % 128 == 0 and shape[1] % 64 == 0:
-        return "NVFP4_PLANES"
+    """The type a drafter tensor is stored as: Q8_0 needs columns in 32s."""
     if len(shape) == 2 and name.endswith(Q8) and shape[1] % 32 == 0:
         return "Q8_0"
     return "BF16"
 
 
 def round_tensor(name: str, raw: np.ndarray, shape: list[int]) -> tuple[bytes, str, float | None]:
-    """A BF16 tensor's bytes as stored in the section, its type and an NVFP4 matrix's FP32 scale."""
-    import checkpoint as C
+    """A BF16 tensor's bytes as stored in the section and its type."""
     import model_sections as S
-    from checkpoint_qwen35 import nvfp4_scale_tiles
     kind = stored_type(name, shape)
     if kind == "BF16":
         return raw.tobytes(), kind, None
-    w = S._bf16_to_f32(raw).reshape(shape)
-    if kind == "Q8_0":
-        return S.q8_0(w), kind, None
-    codes, scales, s2 = C.nvfp4_quantize(w)
-    return codes.tobytes() + nvfp4_scale_tiles(scales).tobytes(), kind, float(s2)
+    return S.q8_0(S._bf16_to_f32(raw).reshape(shape)), kind, None
 
 
 def write_section(path: Path, tensors: dict, out) -> None:

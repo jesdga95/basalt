@@ -343,9 +343,10 @@ def expert_act_record(path: str) -> dict:
 
 
 def splice_head_i8(a) -> None:
-    """--splice BASE --out PACK with --head-i8 --checkpoint DIR and/or --expert-act FILE: BASE (a qwen4exp pack, built
-    from DIR) with the head_i8 section added (the output head as int8 rows rounded once from DIR's BF16 lm_head) and
-    meta.expert_act set. Every other section is copied byte for byte; BASE is never touched."""
+    """--splice BASE --out PACK with any of --head-i8 --checkpoint DIR, --expert-act FILE and --drafter DIR: BASE (a
+    qwen4exp pack, built from DIR) with the head_i8 section added (the output head as int8 rows rounded once from DIR's
+    BF16 lm_head), meta.expert_act set and the dflash2 section in place of BASE's (dflash2_attach.py's rounding of the
+    drafter's BF16 tensors). Every other section is copied byte for byte; BASE is never touched."""
     import multiprocessing
     import checkpoint as C
     src, out = Path(a.splice), Path(a.out)
@@ -365,6 +366,23 @@ def splice_head_i8(a) -> None:
             die(str(e))
     if a.expert_act:
         meta["expert_act"] = expert_act_record(a.expert_act)
+    drafter = None
+    if a.drafter:
+        import dflash2_attach as DF
+        d = Path(a.drafter)
+        dsrc, dcfg = d / "model.safetensors", d / "config.json"
+        if not dsrc.is_file() or not dcfg.is_file():
+            die(f"{d}: expected model.safetensors and config.json")
+        kv = meta.get("gguf_kv") or {}
+        vocab = len(kv["tokenizer.ggml.tokens"]) if isinstance(kv.get("tokenizer.ggml.tokens"), list) \
+            else int(kv.get("qwen4exp.vocab_size", 0))
+        drafter = DF.dflash2_record(dsrc, json.loads(dcfg.read_text()), int(kv["qwen4exp.embedding_length"]), vocab,
+                                    int(kv["qwen4exp.block_count"]))
+        dtmp = tempfile.NamedTemporaryFile(dir=out.parent, prefix=".dflash2-", suffix=".bin")
+        DF.write_section(dsrc, drafter["tensors"], dtmp)
+        dtmp.flush()
+        drafter["bytes"] = dtmp.tell()
+        meta["dflash2"] = drafter
     partial, w = S.stage_pack(out)
     job = Job(w)
     ok = False
@@ -372,12 +390,14 @@ def splice_head_i8(a) -> None:
         with multiprocessing.Pool(a.workers) as pool:
             print("writing sections:", flush=True)
             for name in base.names():
-                if name == "meta":
+                if name == "meta" or (drafter is not None and name == "dflash2"):
                     continue
                 off, size = base.section(name)
                 job.file(name, src, off, size)
                 if w.entries[-1][3] != base.sections[name][2]:
                     die(f"section {name}: the copy's SHA-256 differs from {src}'s")
+            if drafter is not None:
+                job.file("dflash2", Path(dtmp.name), 0, drafter["bytes"])
             if hd is not None:
                 job.chunks(hd.SECTION, hd.chunks(pool), hd.total)
         if hd is not None:
@@ -1462,7 +1482,8 @@ def main():
     ap.add_argument("--drafter", metavar="DIR", help="with a qwen35 --checkpoint: a DFlash 2 block drafter (z-lab's "
                     "DFlash2DraftModel safetensors and config.json) added as dflash.* tensors; with a gemma4 "
                     "--checkpoint: Google's assistant drafter added as assistant.* tensors; with --into a qwen4exp pack: "
-                    "a DFlash 2 block drafter as the dflash2 section (its projections rounded to NVFP4 and Q8_0)")
+                    "a DFlash 2 block drafter as the dflash2 section (its projections rounded to Q8_0); with --splice PACK and --out: "
+                         "that section in place of PACK's")
     ap.add_argument("--dflash2", metavar="DIR", help="with an inkling2 --checkpoint: a DFlash 2 block drafter "
                     "(DFlash2DraftModel safetensors and config.json) embedded as dflash2.* tensors in place of dspark.*")
     ap.add_argument("--trunk", choices=("q8", "bf16"),
@@ -1491,10 +1512,10 @@ def main():
     if a.experts_mxfp8 and (not a.checkpoint or a.sections_from):
         ap.error("--experts-mxfp8 goes with a gemma4 --checkpoint")
     a.trunk_bf16 = (a.trunk == "bf16")
-    if a.splice and (a.head_i8 or a.expert_act):
+    if a.splice and (a.head_i8 or a.expert_act or a.drafter):
         if a.dense_i8 or (a.head_i8 and not a.checkpoint) or not a.out or a.into or a.undo_dir or a.roll_back \
-                or a.dspark or a.dfly or a.drafter or a.gguf or a.sections_from:
-            ap.error("--splice with --head-i8 (and --checkpoint) or --expert-act takes --out")
+                or a.dspark or a.dfly or a.gguf or a.sections_from:
+            ap.error("--splice with --head-i8 (and --checkpoint), --expert-act or --drafter takes --out")
         splice_head_i8(a)
         return
     if a.splice:
