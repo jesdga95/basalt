@@ -5,11 +5,13 @@
 // must not depend on the batch or window width, so this test runs a chunk at the width the prompt path uses for a full
 // window (512 rows), then runs the same token rows again in narrower batches (37, 64, 300, 511 rows, row r placed at
 // (r + 7) % w as in the issue's measurement), and compares every FP32 value bit for bit.  It also runs the rows inside a
-// wider batch (700 rows, rows 0..511 unchanged) because a prompt chunk can be wider than one window.
+// wider batch (700 rows, rows 0..511 unchanged) because a prompt chunk can be wider than one window, and in one wider
+// than every width the plan probes (16241 rows, a long prompt's chunk), which a fixed K split may have to run in slices.
 //
 // Geometries are the model's dense prompt products (gemm.hpp's callers): ssm_out / attn_output 2560 x 6144,
-// attn_k / attn_v 512 x 2560, attn_gate 6144 x 2560 and the shared expert's gate/up 640 x 2560, on random FP16 and
-// BF16 weights and activations.  Exit 77 without a CUDA device.
+// attn_k / attn_v 512 x 2560, attn_gate 6144 x 2560 and the shared expert's gate/up 640 x 2560, and the 2048-wide
+// model's narrow products (4 and 256 outputs over its four 2048-wide streams, 32 and 128 over one), on random FP16 and
+// BF16 weights and activations.  A narrow product has no fast split-K 1 kernel, so it pins a fixed K split.  Exit 77 without a CUDA device.
 #include "basalt/models/qwen4exp/prefill/gemm.hpp"
 
 #include <cuda_fp16.h>
@@ -26,6 +28,7 @@ namespace {
 constexpr int64_t WIDE = 512;    // the width the prompt path reads a full window with
 constexpr int64_t NARROW[] = {37, 64, 300, 511};
 constexpr int64_t WIDER = 700;   // a chunk wider than the window
+constexpr int64_t WIDEST = 16241; // a chunk wider than every probed width
 
 // Deterministic values in [-1, 1), so every run of the test compares the same problem.
 uint32_t rng = 12345u;
@@ -110,8 +113,8 @@ void run_geometry(basalt::prefill::Gemm& gemm, bool bf16, const Geometry& g) {
     uint16_t* x = nullptr;
     float* y = nullptr;
     cudaMalloc(&w, weights.size() * sizeof(uint16_t));
-    cudaMalloc(&x, (size_t) K * WIDER * sizeof(uint16_t));
-    cudaMalloc(&y, (size_t) ldy * WIDER * sizeof(float));
+    cudaMalloc(&x, (size_t) K * WIDEST * sizeof(uint16_t));
+    cudaMalloc(&y, (size_t) ldy * WIDEST * sizeof(float));
     cudaMemcpy(w, weights.data(), weights.size() * sizeof(uint16_t), cudaMemcpyHostToDevice);
     cudaMemcpy(x, wide_x.data(), wide_x.size() * sizeof(uint16_t), cudaMemcpyHostToDevice);
 
@@ -124,6 +127,7 @@ void run_geometry(basalt::prefill::Gemm& gemm, bool bf16, const Geometry& g) {
 
     for (int64_t rows : NARROW) check_width(gemm, bf16, g, rows, weights, wide_x, wide_y, x, y);
     check_width(gemm, bf16, g, WIDER, weights, wide_x, wide_y, x, y);
+    check_width(gemm, bf16, g, WIDEST, weights, wide_x, wide_y, x, y);
 
     cudaFree(w);
     cudaFree(x);
@@ -143,6 +147,7 @@ int main(int argc, char** argv) {
 
     const Geometry geometries[] = {
         {2560, 6144, "ssm_out"}, {2560, 2560, "attn_kv"}, {6144, 2560, "attn_gate"}, {640, 2560, "shared_ff"},
+        {4, 8192, "narrow_4"},   {256, 8192, "narrow_256"}, {32, 2048, "narrow_32"}, {128, 2048, "narrow_128"},
     };
     basalt::prefill::Gemm gemm;
     std::string err;
