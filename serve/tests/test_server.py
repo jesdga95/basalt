@@ -3281,6 +3281,23 @@ class ThinkingBudget(unittest.TestCase):
         self.assertLess(len(msg["reasoning_content"]), len(self.engine.THOUGHT))
         self.assertEqual(msg["content"], "Done.")
 
+    def test_thinking_repeat_chars_large_threshold_scales_window(self):
+        self.engine.max_context = 12000
+        self.svc.thinking_loop_tokens = 0
+        self.svc.thinking_repeat_chars = 2100
+        self.svc.answer_room = 0
+        words = ["algorithm", "structure", "partition", "invariant", "monotonic", "prefixsum", "recursive", "iteration"]
+        phrase = " ".join(f"{words[i % len(words)]}{i:02d}" for i in range(180)) + " "
+        self.assertGreaterEqual(len(phrase), 2100)
+        self.engine.THOUGHT = "Plan:\n" + phrase * 4
+        self.engine.ANSWER = "Scaled."
+        code, b = self.openai(max_tokens=10000)
+        self.assertEqual(code, 200, b)
+        msg = b["choices"][0]["message"]
+        self.assertEqual(len(self.engine.prompts), 2)
+        self.assertLess(len(msg["reasoning_content"]), len(self.engine.THOUGHT))
+        self.assertEqual(msg["content"], "Scaled.")
+
     def test_a_looped_thinking_that_fills_the_cap_is_length(self):
         """No room left after the end of the thinking: finish_reason stays "length"."""
         self.svc.answer_room = 0
