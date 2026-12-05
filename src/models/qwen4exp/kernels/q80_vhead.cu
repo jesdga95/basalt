@@ -65,12 +65,6 @@ __device__ __forceinline__ unsigned long long dm_now_ns() {
 constexpr int kListHead = 16;   // words before the pairs
 __host__ __device__ inline size_t list_bytes(int n_out) { return (size_t) kListHead * 4 + (size_t) 8 * n_out * 8; }
 
-__device__ __forceinline__ float warp_sum(float x) {
-#pragma unroll
-    for (int offset = WARP / 2; offset > 0; offset >>= 1) x += __shfl_xor_sync(0xffffffff, x, offset, WARP);
-    return x;
-}
-
 // The warp's sums of v[0..M) (M a power of two, 2..16), scattered: lane L ends with the sum of v[(L / (32 / M)) % M].
 // Each step trades half of the values with the lane `mask` away and keeps the half its bit selects.
 template <int M>
