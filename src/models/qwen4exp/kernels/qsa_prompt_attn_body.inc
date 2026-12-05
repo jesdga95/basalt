@@ -33,7 +33,10 @@ __device__ __forceinline__ uint32_t i8x2_to_h2(uint32_t x) {
 // come out of a register table through byte_perm and each nibble's sign bit negates its byte. E2M1x2's values, with
 // no constant table a dynamic index could send to local memory.
 __device__ __forceinline__ uint32_t e2m1x2_bytes(uint32_t n) {
-    const uint32_t pos = __byte_perm(0x03020100u, 0x0c080604u, n & 0x07070707u);
+    // byte_perm picks each output byte with a nibble of the selector, so the four 3-bit magnitudes
+    // (one per byte of n, sign bits stripped - the sign path below handles those) move to nibbles 0..3
+    const uint32_t sel = (n & 7u) | ((n >> 4) & 0x70u) | ((n >> 8) & 0x700u) | ((n >> 12) & 0x7000u);
+    const uint32_t pos = __byte_perm(0x03020100u, 0x0c080604u, sel);
     const uint32_t neg = __vsub4(0u, pos);
     const uint32_t sign = ((n << 4) & 0x80808080u) >> 7;   // 0x01 where the nibble is negative
     return pos ^ ((pos ^ neg) & __vsub4(0u, sign));        // one LOP3
