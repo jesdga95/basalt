@@ -139,10 +139,11 @@ int sessions(Context& context) {
         st.pcie_frac = o.pcie_frac;
         {
             std::string bursts;
-            const double bw = basalt::core::probe_h2d_gbps(&bursts);
+            const double probed = basalt::core::probe_h2d_gbps(&bursts);
+            const double bw = o.reproducible ? coarse_link_gbps(probed) : probed;
             if (bw > 0.0 && !o.diag_fixed_experts) st.pcie_frac = pcie_frac_for_gbps(bw, 0.55);
             basalt::log::info("basalt generate", "layer split: CUDA%d PCIe probe %.1f GB/s (best of %s) -> pcie_frac "
-                                 "%.2f", st.dev, bw, bursts.c_str(), st.pcie_frac);
+                                 "%.2f", st.dev, probed, bursts.c_str(), st.pcie_frac);
         }
         size_t fb = 0, tb = 0;
         basalt::core::gpu_mem_info(&fb, &tb);

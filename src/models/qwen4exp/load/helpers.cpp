@@ -64,5 +64,12 @@ double pcie_frac_for_gbps(double gbps, double base) {
     return gbps <= 0.0 ? base : base * std::min(1.0, gbps / 20.0);
 }
 
+// --reproducible: a probed link speed rounded down to a whole step, so the shares planned from it do not follow the
+// probe's run-to-run spread (a reading far below one step stays as read)
+double coarse_link_gbps(double gbps) {
+    constexpr double kStepGbps = 4.0;
+    return gbps > kStepGbps ? std::floor(gbps / kStepGbps) * kStepGbps : gbps;
+}
+
 
 }  // namespace
