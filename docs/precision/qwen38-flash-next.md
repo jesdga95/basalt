@@ -34,13 +34,15 @@ build. Geometry: 2560 hidden, 4 hyper-connection streams, 48 layers (36 GDN, 12 
 | Token embedding | GGUF type; one row dequantized to fp32 per token | fp32 |
 | Output head | Q8_0 (NVFP4 pack) or Q6_K (IQ3_S pack) | two-stage in verify, see [head](#two-stage-verify-head) |
 | Drafter | Q8_0 and BF16 dense; Q2_0 experts in VRAM | proposes only; verify decides |
-| KV cache | fp16 (default), int8 (fp16 scale per 64), q4_0, k8v4, k8v5 (experimental) | K/V dequantized to fp32; scores and softmax fp32 |
+| KV cache | fp16 (default), int8 (fp16 scale per 64), q4_0, nvfp4, k8v4, k8v5 (experimental) | K/V dequantized to fp32; scores and softmax fp32 |
 | GDN state and conv history | fp32 | fp32 |
 
 `q4_0` fuses K/V post-processing (norm, RoPE, the Hadamard rotation and the Q4_0 pack) and uses the same decode
 attention launches as `int8`. Attention copies packed rows directly into shared memory, then unpacks in registers
 for the FP32 dot products and value accumulation. It reads 576 bytes per selected cell across both KV heads,
 compared with 1,056 for `int8`. A streamed cache (`--kv-resident`) uses the per-token path and also writes the host copy.
+
+`nvfp4` keeps E2M1 codes with an E4M3 scale per 16 values after the same rotation and the same 576 bytes a cell.
 
 Random Q4_0 attention outputs match the GPU reference bit for bit, with a maximum absolute error of 1.8e-8 against the
 double-precision CPU reference (`q4_attn_bench`). The fused Q4_0 prelude rotates Q, K and V with warp shuffles and exchanges K and
