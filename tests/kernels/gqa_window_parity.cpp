@@ -609,6 +609,21 @@ int main(int argc, char** argv) {
                                     "ring %s: %.2f us\n",
                                     wide_call ? "wide" : "plain", QT, (long long) w, QH, QKV, cold ? "out of L2" : "in L2", us / iters);
                     }
+                    {   // calls back to back: the launches queued ahead of the GPU, so no host gap inside a call
+                        const int iters = 200;
+                        cudaEventRecord(e0, S);
+                        for (int i = 0; i < iters; ++i) {
+                            if (wide_call) basalt::kernels::gqa_window_attn_segs(dq, QH, QKV, HD, &g, 1, qs, qcells, dout, S, true);
+                            else basalt::kernels::gqa_window_attn(dq, bk, bv, QH, QKV, HD, pos, QT, pos + QT, w, qcap, qs, qcells,
+                                                                  dout, S);
+                        }
+                        cudaEventRecord(e1, S);
+                        ck(cudaEventSynchronize(e1), "bench");
+                        float ms = 0;
+                        cudaEventElapsedTime(&ms, e0, e1);
+                        std::printf("bench: Qwen4 DFlash 2 window attention %s, %d rows x a %lld-position window, back to back: %.2f us\n",
+                                    wide_call ? "wide" : "plain", QT, (long long) w, 1e3 * ms / iters);
+                    }
                 }
             cudaFree(qs);
             cudaFree(flush);
