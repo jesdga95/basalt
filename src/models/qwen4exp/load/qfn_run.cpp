@@ -329,13 +329,13 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     if (dense_pack) o.pcie_frac = 0.0;   // no experts to share over the link
     if (o.pcie_frac < 0.0) {
         const double base = 0.55;
-        std::string bursts;
-        const double bw = basalt::core::probe_h2d_gbps(&bursts);
+        std::string how;
+        const double bw = link_gbps(o.reproducible, &how);
         main_link_gbps = bw;
         if (bw > 0.0) {
             o.pcie_frac = pcie_frac_for_gbps(bw, base);
-            basalt::log::info("basalt generate", "PCIe probe: %.1f GB/s host->device (best of %s) -> pcie_frac %.2f "
-                                 "(default %.2f)", bw, bursts.c_str(), o.pcie_frac, base);
+            basalt::log::info("basalt generate", "PCIe probe: %.1f GB/s host->device (%s) -> pcie_frac %.2f "
+                                 "(default %.2f)", bw, how.c_str(), o.pcie_frac, base);
         } else {
             o.pcie_frac = base;
             basalt::log::warn("basalt generate", "PCIe probe failed -> pcie_frac default %.2f", base);

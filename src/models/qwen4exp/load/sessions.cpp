@@ -138,11 +138,11 @@ int sessions(Context& context) {
         // its own PCIe share of the missed experts (the same rule as CUDA0's above: its link is probed)
         st.pcie_frac = o.pcie_frac;
         {
-            std::string bursts;
-            const double bw = basalt::core::probe_h2d_gbps(&bursts);
+            std::string how;
+            const double bw = link_gbps(o.reproducible, &how);
             if (bw > 0.0 && !o.diag_fixed_experts) st.pcie_frac = pcie_frac_for_gbps(bw, 0.55);
-            basalt::log::info("basalt generate", "layer split: CUDA%d PCIe probe %.1f GB/s (best of %s) -> pcie_frac "
-                                 "%.2f", st.dev, bw, bursts.c_str(), st.pcie_frac);
+            basalt::log::info("basalt generate", "layer split: CUDA%d PCIe probe %.1f GB/s (%s) -> pcie_frac "
+                                 "%.2f", st.dev, bw, how.c_str(), st.pcie_frac);
         }
         size_t fb = 0, tb = 0;
         basalt::core::gpu_mem_info(&fb, &tb);
