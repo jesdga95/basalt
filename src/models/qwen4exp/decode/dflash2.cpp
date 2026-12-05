@@ -939,8 +939,10 @@ bool Dflash2Drafter::await_locked(cudaStream_t s) {
 
 bool Dflash2Drafter::settle(int sess, cudaStream_t s) {
     const std::lock_guard<std::mutex> lock(tail_mu_);
-    if (!c_pending_ || tail_.sess != sess) return true;
-    return await_locked(s);
+    if (tail_.n == 0) return true;   // no commit has forked
+    if (c_pending_ && tail_.sess == sess) return await_locked(s);
+    // a commit lane 0 has waited for may still run on cs_: the last recorded layer event follows it
+    return cudaStreamWaitEvent(s, c_layer_.back(), 0) == cudaSuccess;
 }
 
 int Dflash2Drafter::take(cudaStream_t s, int32_t* ids, float* conf, int max_n) {

@@ -222,7 +222,7 @@ private:
     bool join(cudaStream_t s);            // `s` (lane 0's caller) waits for a forked commit, its layers launched first
     bool join_locked(cudaStream_t s);     // join with tail_mu_ held
     bool await_locked(cudaStream_t s);    // the commit's rest launched and `s` waiting for it, or cs_ drained
-    bool settle(int sess, cudaStream_t s);   // `s` (lane 1's) waits for a forked commit of session `sess`
+    bool settle(int sess, cudaStream_t s);   // `s` (lane 1's) waits for a forked commit of `sess` and for cs_'s past work
     /// Commit `t`'s norm (first) and layers below `upto` on `s`; `record` (a forked commit): each layer's event after it,
     /// false (and c_stale_) when one was not recorded.
     bool commit_tail(Tail& t, int upto, cudaStream_t s, bool record);
