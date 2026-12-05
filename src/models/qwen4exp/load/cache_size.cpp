@@ -118,10 +118,10 @@ int cache_size(Context& context) {
         // so the free VRAM after loading is the reserve itself
         constexpr int64_t kWindowStateMib = 40;
         const int win_t = std::max({o.spec, std::min(o.batch, basalt::kernels::kVerifyMaxT), 2});
-        int64_t late_b = o.serve ? (int64_t) basalt::core::Verifier::arena_bytes(
-                                       wt, g, ss, native_head.loaded() ? &native_head : nullptr, win_t) +
-                                       (kWindowStateMib << 20)
-                                 : 0;
+        if (o.serve)
+            context.window_arena_planned =
+                basalt::core::Verifier::arena_bytes(wt, g, ss, native_head.loaded() ? &native_head : nullptr, win_t);
+        int64_t late_b = o.serve ? (int64_t) context.window_arena_planned + (kWindowStateMib << 20) : 0;
         // the kernels that first run after the cache is sized (the prompt path's, the verify windows') load into the
         // reserve when modules load lazily.  A server loading every kernel up front still loads cuBLAS's GEMM kernels on
         // their first use and captures its window graphs after the cache, so the same room stays back for those, and
