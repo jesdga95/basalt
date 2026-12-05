@@ -435,7 +435,12 @@ bool QfnEngine::graph_room(uint64_t bytes, std::string& e, const char* what) {
     room_short = false;
     if (kv_floor <= 0) return true;
     size_t free_b = 0, total_b = 0;
-    basalt::core::gpu_mem_info(&free_b, &total_b);
+    // a failed query is an error, not a measurement of no room
+    if (const cudaError_t me = basalt::core::gpu_mem_info(&free_b, &total_b); me != cudaSuccess) {
+        (void) cudaGetLastError();
+        e = std::string(what) + ": the free VRAM query failed (" + cudaGetErrorString(me) + ")";
+        return false;
+    }
     const int64_t room = std::max<int64_t>(0, (int64_t) free_b - ((int64_t) o.vram_reserve_mib << 20));
     const int64_t add = (int64_t) bytes;
     if (add <= room || !xcache.segmented()) return true;
