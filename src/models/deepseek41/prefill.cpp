@@ -16,6 +16,7 @@
 #include "basalt/models/deepseek41/attn_index.hpp"
 #include "basalt/models/deepseek41/kernels.hpp"
 #include "models/deepseek41/layer_ops.hpp"
+#include "models/deepseek41/loop_adapter.hpp"
 #include "models/deepseek41/model.hpp"
 #include "models/deepseek41/ops.hpp"
 #include "models/deepseek41/prefill_ffn.hpp"
@@ -143,6 +144,14 @@ public:
                 cd.sh = cd.cur;
                 cd.sum = cd.normed;
             }
+            if (ok && m_.loop_active() && c == m_.head_card()) {
+                const DsLoopAdapter& la = *m_.loop_adapter();
+                const size_t entry_f = 3 * 4 * n + 4 + 4 * (size_t) std::max(la.entry_rank(), 1);
+                const size_t entry_sub = std::min<size_t>(C, 1024);
+                ok = buf(cd.loop_anchor, C * 4 * n) && buf(cd.loop_anchor_pre, C * kHcCoef) &&
+                     buf(cd.loop_entry_sc, entry_sub * entry_f);
+                if (ok && la.cd_active()) ok = buf(cd.loop_prev, C * 4 * n);
+            }
             if (!ok || cudaStreamCreateWithFlags(&cd.stage_st, cudaStreamNonBlocking) != cudaSuccess ||
                 cudaEventCreate(&cd.stage_host[0]) != cudaSuccess || cudaEventCreate(&cd.stage_host[1]) != cudaSuccess ||
                 cudaEventCreate(&cd.stage_ready) != cudaSuccess || cudaEventCreate(&cd.stage_free) != cudaSuccess) {
@@ -206,7 +215,10 @@ public:
         // the layers past the first ratio-1 layer read earlier positions through its compressed rows only, and each looks
         // back one window more than the one before: rows further from the prompt's last token than that need nothing else
         const int yl = skip_layer();
-        cut_ = yl > 0 && rows_after >= 0 ? prefillp::far_below(pos0 + n + rows_after, g_.n_layers, yl, kWindow) : 0;
+        const int eff_layers = m_.loop_active()
+            ? g_.n_layers + std::max(0, m_.loop_adapter()->passes() - 1) * m_.loop_adapter()->core_len()
+            : g_.n_layers;
+        cut_ = yl > 0 && rows_after >= 0 ? prefillp::far_below(pos0 + n + rows_after, eff_layers, yl, kWindow) : 0;
         left_rows_ = cut_ > pos0;
         return run_rows(tokens, nullptr, n, pos0, hist, err, next_tokens, next_n);
     }
@@ -427,7 +439,8 @@ private:
         bool batch_open = false;   // this card's ops hold this read's batched attention
         float *x = nullptr, *x2 = nullptr, *cur = nullptr, *normed = nullptr, *attn = nullptr, *moe = nullptr,
               *sh = nullptr, *sum = nullptr, *coef_a = nullptr, *coef_f[2] = {nullptr, nullptr}, *hc_ws = nullptr,
-              *rlogits = nullptr, *rw = nullptr, *kv_dev = nullptr, *rows_all = nullptr;
+              *rlogits = nullptr, *rw = nullptr, *kv_dev = nullptr, *rows_all = nullptr,
+              *loop_anchor = nullptr, *loop_prev = nullptr, *loop_anchor_pre = nullptr, *loop_entry_sc = nullptr;
         int32_t* ids = nullptr;
         uint8_t* q8 = nullptr;
         cudaStream_t stage_st = nullptr;          // the Engram H2D copies of the layer ahead, beside this card's stream
@@ -624,12 +637,16 @@ private:
 
         // a host function queued after each layer reports the layers done when the GPU gets there: no synchronization
         ticks_.resize((size_t) n_run);
-        for (int il = 0; il < n_run; ++il) {
+        bool handed_off = false;
+        const auto run_layer = [&](int il, bool record_ev) -> bool {
             const int card = m_.card_of(il);
             core::OnDevice here(dev_[(size_t) card]);
             Card& cd = cd_[(size_t) card];
             cudaStream_t st = st_[(size_t) card];
-            if (nc_ > 1 && il == xcut_ && !hand_off(T, pre_prev)) return false;   // the layers from here run on card 1
+            if (nc_ > 1 && il == xcut_ && !handed_off) {   // the layers from here run on card 1
+                if (!hand_off(T, pre_prev)) return false;
+                handed_off = true;
+            }
             // A later Engram layer's rows are dequantized and copied as soon as their reads have landed, under the
             // layers before it: the CPU never waits on the SSD to start them, and the layer only waits for the rest.
             if (!embd && !stage_ahead(il)) return false;
@@ -661,7 +678,7 @@ private:
             const int r0 = yl > 0 && il > yl ? cut : 0;
             const int r1 = yl > 0 && il >= yl ? cut : 0;
             const int Ta = T - r0, Tf = T - r1;
-            if (layer_tap) layer_tap(il, cd.x + (size_t) r0 * 4 * n, Ta, st);
+            if (layer_tap && record_ev) layer_tap(il, cd.x + (size_t) r0 * 4 * n, Ta, st);
             // attention sublayer
             hc_mixes(cd.x + (size_t) r0 * 4 * n, wf(il, "hc_attn_fn.weight"), wf(il, "hc_attn_scale.weight"), wf(il, "hc_attn_base.weight"), Ta,
                      hca, cd.hc_ws, cd.coef_a + (size_t) r0 * kHcCoef, st);
@@ -672,11 +689,11 @@ private:
                 hc_pre_first(cd, T, n, st);
                 rms_norm(cd.cur, wf(il, "attn_norm.weight"), T, (int) n, g_.rms_eps, cd.normed, st);
             }
-            cudaEventRecord(ev_[(size_t) il * 3], st);
+            if (record_ev) cudaEventRecord(ev_[(size_t) il * 3], st);
             if (il == yl && cut > 0 && !op_[card]->compress_batch(il, pos0, cut, cd.normed, st, err)) return fail(err);
             if (Tf > 0 && !op_[card]->attention_batch(il, pos0 + r1, Tf, tokens + r1, cd.normed + (size_t) r1 * n, cd.attn + (size_t) r1 * n, (int) n, st, err))
                 return fail(err);
-            cudaEventRecord(ev_[(size_t) il * 3 + 1], st);
+            if (record_ev) cudaEventRecord(ev_[(size_t) il * 3 + 1], st);
             if (Tf > 0) {
                 dump_rows("attn_out", il, pos0 + r1, Tf, cd.attn + (size_t) r1 * n, n, card);
                 hc_post(cd.attn + (size_t) r1 * n, cd.x + (size_t) r1 * 4 * n, cd.coef_a + (size_t) r1 * kHcCoef, kHcCoef, Tf, (int) n, cd.x2 + (size_t) r1 * 4 * n, st);
@@ -707,11 +724,91 @@ private:
                 dump_rows("l_out", il, pos0 + r1, Tf, cd.x + (size_t) r1 * 4 * n, 4 * n, card);
                 pre_prev = coef_f;
             }
-            cudaEventRecord(ev_[(size_t) il * 3 + 2], st);
-            if (live && il + 1 < n_run) {   // the chunk's end is reported by `progress`
-                ticks_[(size_t) il] = {&live, off + (int) ((int64_t) T * (il + 1) / n_run)};
-                cudaLaunchHostFunc(st, &PrefillImpl::tick, &ticks_[(size_t) il]);
+            if (record_ev) {
+                cudaEventRecord(ev_[(size_t) il * 3 + 2], st);
+                if (live && il + 1 < n_run) {   // the chunk's end is reported by `progress`
+                    ticks_[(size_t) il] = {&live, off + (int) ((int64_t) T * (il + 1) / n_run)};
+                    cudaLaunchHostFunc(st, &PrefillImpl::tick, &ticks_[(size_t) il]);
+                }
             }
+            return true;
+        };
+
+        if (!m_.loop_active() || n_run <= m_.loop_adapter()->core_start() || cut == T) {
+            for (int il = 0; il < n_run; ++il)
+                if (!run_layer(il, true)) return false;
+        } else {
+            const DsLoopAdapter& la = *m_.loop_adapter();
+            const int cs = la.core_start(), ce = la.core_end(), n_passes = la.passes();
+            const int head = m_.head_card();
+            for (int il = 0; il < cs; ++il)
+                if (!run_layer(il, true)) return false;
+            if (nc_ > 1 && cs == xcut_ && !handed_off) {
+                if (!hand_off(T, pre_prev)) return false;
+                handed_off = true;
+            }
+
+            const int r1 = yl > 0 && cs >= yl ? cut : 0;
+            const int Tf = T - r1;
+            Card& cd = cd_[head];
+            cudaStream_t st = st_[head];
+            struct LoopReset {
+                LayerOps* op;
+                PrefillFfn* ffn;
+                ~LoopReset() {
+                    op->set_loop_state(0, false);
+                    if (ffn) ffn->set_loop_lora(false);
+                }
+            } loop_reset{op_[head], cd.ffn.get()};
+
+            {
+                core::OnDevice here(dev_[head]);
+                DS_CUDA(cudaMemcpyAsync(cd.loop_anchor, cd.x + (size_t) r1 * 4 * n, (size_t) Tf * 4 * n * sizeof(float),
+                                        cudaMemcpyDeviceToDevice, st));
+                DS_CUDA(cudaMemcpyAsync(cd.loop_anchor_pre, pre_prev + (size_t) r1 * kHcCoef,
+                                        (size_t) Tf * kHcCoef * sizeof(float), cudaMemcpyDeviceToDevice, st));
+            }
+            for (int p = 0; p < n_passes; ++p) {
+                if (p >= 1) {
+                    core::OnDevice here(dev_[head]);
+                    if (cd.loop_prev && p == n_passes - 1) {
+                        DS_CUDA(cudaMemcpyAsync(cd.loop_prev, cd.x + (size_t) r1 * 4 * n,
+                                                (size_t) Tf * 4 * n * sizeof(float), cudaMemcpyDeviceToDevice, st));
+                    }
+                    const DsEntryWeights* ew = la.entry_for_pass(p);
+                    if (!ew) return fail("deepseek41: prefill loop entry missing");
+                    for (int t0 = 0; t0 < Tf; t0 += 1024) {
+                        const int nt = std::min(1024, Tf - t0);
+                        const size_t off_f = (size_t) t0 * 4 * n;
+                        if (!ds41_entry_apply(cd.loop_anchor + off_f, cd.x + (size_t) (r1 + t0) * 4 * n, ew->gs, ew->gm,
+                                              ew->a, ew->b, ew->rank, ew->is_zero, nt, 4, (int) n,
+                                              cd.x + (size_t) (r1 + t0) * 4 * n, cd.loop_entry_sc, st))
+                            return fail("deepseek41: prefill loop entry_apply failed");
+                    }
+                    float* anchor_dst = cd.coef_f[(cs - 1) & 1];
+                    DS_CUDA(cudaMemcpyAsync(anchor_dst + (size_t) r1 * kHcCoef, cd.loop_anchor_pre,
+                                            (size_t) Tf * kHcCoef * sizeof(float), cudaMemcpyDeviceToDevice, st));
+                    pre_prev = anchor_dst;
+                }
+                const bool lora_on = (p >= 1) || la.control();
+                op_[head]->set_loop_state(p, lora_on);
+                if (cd.ffn) cd.ffn->set_loop_lora(lora_on);
+                for (int il = cs; il < ce; ++il)
+                    if (!run_layer(il, p == 0)) return false;
+            }
+            op_[head]->set_loop_state(0, false);
+            if (cd.ffn) cd.ffn->set_loop_lora(false);
+            if (cd.loop_prev && n_passes >= 2 && la.cd_omega() != 0.0f) {
+                core::OnDevice here(dev_[head]);
+                if (!ds41_loop_cd(cd.x + (size_t) r1 * 4 * n, cd.loop_prev, la.cd_omega(), Tf, 4, (int) n,
+                                  cd.x + (size_t) r1 * 4 * n, st))
+                    return fail("deepseek41: prefill loop_cd failed");
+            }
+            const bool coda_lora = (n_passes > 1) || la.control();
+            op_[head]->set_loop_state(0, coda_lora);
+            if (cd.ffn) cd.ffn->set_loop_lora(coda_lora);
+            for (int il = ce; il < n_run; ++il)
+                if (!run_layer(il, true)) return false;
         }
         DS_CUDA(cudaStreamSynchronize(st_[0]));
         if (nc_ > 1) DS_CUDA(cudaStreamSynchronize(st_[1]));

@@ -49,12 +49,14 @@ inline void dense_f32(const DevTensor& w, const float* x, void* scratch_q8_1, fl
 }
 
 class DsparkDrafter;
+class DsLoopAdapter;
 
 /// The most second cards whose expert tiers a start uses (gpu-mode peer takes no more cards than the main card and these).
 constexpr int kMaxSecondCards = 4;
 
 class DsModel final : public model::LoadedModel, private model::SplitHooks {
 public:
+    DsModel();
     ~DsModel() override;
     /// The dense tensors (every one but the token embedding, read per token from the file), the context, the sessions and
     /// then the expert tier, sized from what they leave; every read queued in `reads`.
@@ -166,6 +168,10 @@ public:
     PromptHost& prompt_host() const { return prompt_host_; }
     /// The image encoders' cuBLAS handle, opened by the expert tier at load when images are on.
     VisionBlas& vision_blas() const { return vision_blas_; }
+    /// Opt-in recurrent-depth loop adapter (null when --loop-adapter was not given).
+    const DsLoopAdapter* loop_adapter() const { return loop_adapter_.get(); }
+    /// True when the loop adapter is loaded and active (run_passes >= 2 or control).
+    bool loop_active() const;
 
 private:
     // ---- gpu-mode split: the layer split's hooks (model/split_hooks.hpp)
@@ -211,6 +217,8 @@ private:
     int embd_fd_ = -1;
     int experts_fd_ = -1;
     std::unique_ptr<ngram::PleReader> engram_;
+    std::unique_ptr<DsLoopAdapter> loop_adapter_;
+    uint64_t loop_plan_bytes_ = 0;   ///< adapter weight + extra pass SWA ring bytes on head_card (for split_spec)
 };
 
 }  // namespace basalt::models::deepseek41

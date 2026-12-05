@@ -128,6 +128,9 @@ public:
                                       std::string& err) = 0;
     /// True when attention, the staging and shared_expert only enqueue work on the stream (graph capturable).
     virtual bool graph_capable() const { return false; }
+    /// Selects the active recurrent loop pass (0 = base ring, >= 1 = per-pass SWA ring) and whether core/coda LoRA
+    /// deltas apply on subsequent attention and shared_expert calls. No-op when no loop adapter is active.
+    virtual void set_loop_state(int pass, bool lora_active) { (void) pass; (void) lora_active; }
 };
 
 /// Ops built from the kernel groups' entry points (ops_kernels.cpp). With gpu-mode split, `card` says which card's layers
