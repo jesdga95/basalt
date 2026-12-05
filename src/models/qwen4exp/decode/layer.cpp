@@ -54,6 +54,9 @@ void qsa_set_kv_hybrid(bool enabled) { g_kv_hybrid = enabled; }
 bool qsa_kv_hybrid() { return g_kv_hybrid; }
 void qsa_set_kv_k8v5(bool enabled) { g_kv_k8v5 = enabled; }
 bool qsa_kv_k8v5() { return g_kv_k8v5; }
+namespace { bool g_idx_fp8 = false; }   // the indexer's pooled keys as plain E4M3 codes (--indexer-fp8)
+void qsa_set_indexer_fp8(bool enabled) { g_idx_fp8 = enabled; }
+bool qsa_indexer_fp8() { return g_idx_fp8; }
 // ================================ the QSA mixer ================================
 namespace {
 // KV streaming: 0 keeps every cell in VRAM.
@@ -206,7 +209,7 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
     if (p.mode == 1) n += basalt::kernels::kv_stream_map_bytes(p.slots) + 6 * 16;   // the residency map
     n += (uint64_t) (s.idx_block - 1) * s.idx_dim * 4;                         // tail
     n += (uint64_t) s.idx_dim * 4;                                             // dead
-    if (!elastic) n += (uint64_t) p.pooled_rows * s.idx_dim * 4;               // pooled
+    if (!elastic) n += (uint64_t) p.pooled_rows * s.idx_dim * (g_idx_fp8 ? 1 : 4);   // pooled (E4M3 codes: 1 B/value)
     n += 16;                                                                   // block_pos
     if (with_rope && !elastic) n += (uint64_t) max_cells * (s.n_rot / 2) * 4 * 2;   // cos + sin tables
     n += basalt::kernels::qsa_step_bytes();                                    // counts
@@ -323,8 +326,9 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         }
         const bool grouped = grp != nullptr && !grp->refused && grp->arena != nullptr && tenant[0] >= 0;
         // the indexer's pooled keys (one row per idx_block cells, two spare rows past the last block): a tenant of the
-        // group's interleaved range, or this state's own; then, for the state that owns the rope table, its cos and sin rows
-        const uint64_t row = (uint64_t) s.idx_dim * 4, rope_row = (uint64_t) (s.n_rot / 2) * 4;
+        // group's interleaved range, or this state's own; then, for the state that owns the rope table, its cos and sin
+        // rows.  The pooled row bytes follow the storage: E4M3 codes are one byte a value, the FP32 rows four.
+        const uint64_t row = (uint64_t) s.idx_dim * (g_idx_fp8 ? 1 : 4), rope_row = (uint64_t) (s.n_rot / 2) * 4;
         const bool pooled_grouped = grouped && grp->pooled >= 0;
         if (pooled_grouped && grp->pooled_taken >= grp->layers) {
             basalt::log::error("basalt", "elastic KV: a state's pooled keys do not fit the session's shared range");
@@ -383,11 +387,15 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
             return grouped ? grp->arena->array((size_t) tenant[i]) + (uint64_t) tenant_at[i] * kv_pb[i] : a->array(i);
         };
         st.kv_arena = a;
+        st.idx_fp8 = g_idx_fp8;
         if (pooled_grouped) {
-            st.idx_pooled = (float*) (grp->arena->array((size_t) grp->pooled) + (uint64_t) pooled_tenant * row);
+            // the group's pooled rows are one storage a process: the tenant's slice of the interleaved range
+            if (g_idx_fp8) st.idx_pooled_fp8 = (uint8_t*) (grp->arena->array((size_t) grp->pooled) + (uint64_t) pooled_tenant * row);
+            else st.idx_pooled = (float*) (grp->arena->array((size_t) grp->pooled) + (uint64_t) pooled_tenant * row);
             st.idx_pooled_stride = s.idx_dim * grp->layers;
         } else {
-            st.idx_pooled = (float*) a->array(n_own);
+            if (g_idx_fp8) st.idx_pooled_fp8 = a->array(n_own);
+            else st.idx_pooled = (float*) a->array(n_own);
             st.idx_pooled_stride = s.idx_dim;
         }
         if (share_rope == nullptr) {
@@ -450,8 +458,10 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.idx_tail = c.take<float>((uint64_t) (s.idx_block - 1) * s.idx_dim);
     st.idx_dead = c.take<float>((uint64_t) s.idx_dim);
     st.idx_pooled_rows = p.pooled_rows;
+    st.idx_fp8 = g_idx_fp8;   // the drafter's ring has no indexer; the flag is inert there
     if (!elastic) {
-        st.idx_pooled = c.take<float>((uint64_t) p.pooled_rows * s.idx_dim);
+        if (g_idx_fp8) st.idx_pooled_fp8 = c.take<uint8_t>((uint64_t) p.pooled_rows * s.idx_dim);
+        else st.idx_pooled = c.take<float>((uint64_t) p.pooled_rows * s.idx_dim);
         st.idx_pooled_stride = s.idx_dim;
     }
     st.idx_block_pos = c.take<int32_t>(1);
@@ -598,7 +608,9 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
     const KvArena* pooled_in = st.idx_pooled_stride != s.idx_dim ? st.kv_group : st.kv_arena;   // the range backing them
     const int64_t pooled_rows =
         pooled_in != nullptr ? std::min(st.idx_pooled_rows, pooled_in->cells() / s.idx_block + 2) : st.idx_pooled_rows;
-    cudaMemset2DAsync(st.idx_pooled, (size_t) st.idx_pooled_stride * 4, 0, (size_t) s.idx_dim * 4, (size_t) pooled_rows, cs);
+    // E4M3 code 0 is +0.0: a zeroed FP8 row is the zeroed FP32 row's image, as a fresh sequence's zeros() wants
+    if (st.idx_fp8) cudaMemsetAsync(st.idx_pooled_fp8, 0, (size_t) pooled_rows * s.idx_dim, cs);
+    else cudaMemset2DAsync(st.idx_pooled, (size_t) st.idx_pooled_stride * 4, 0, (size_t) s.idx_dim * 4, (size_t) pooled_rows, cs);
 }
 
 namespace {
@@ -657,7 +669,9 @@ uint64_t qsa_prompt_layout(const ModelGeometry& g, int64_t max_cells, uint8_t* b
     st.idx_tail = c.take<float>((uint64_t) (s.idx_block - 1) * s.idx_dim);
     st.idx_dead = c.take<float>((uint64_t) s.idx_dim);
     st.idx_pooled_rows = max_cells / s.idx_block + 2;
-    st.idx_pooled = c.take<float>((uint64_t) st.idx_pooled_rows * s.idx_dim);
+    st.idx_fp8 = g_idx_fp8;
+    if (g_idx_fp8) st.idx_pooled_fp8 = c.take<uint8_t>((uint64_t) st.idx_pooled_rows * s.idx_dim);
+    else st.idx_pooled = c.take<float>((uint64_t) st.idx_pooled_rows * s.idx_dim);
     st.idx_pooled_stride = s.idx_dim;
     st.idx_block_pos = c.take<int32_t>(1);
     return c.used;
@@ -683,7 +697,8 @@ bool qsa_state_copy_cells(QsaState& dst, const QsaState& src, const ModelGeometr
     const QsaShapes s = qsa_shapes(g);
     if (dst.kv_mode == 2 || src.kv_mode == 2 || (dst.kv_mode == 1 && !dst.host.present()) ||
         (src.kv_mode == 1 && !src.host.present()) || dst.kv_int8 != src.kv_int8 || dst.kv_q4 != src.kv_q4 ||
-        dst.kv_hybrid != src.kv_hybrid || dst.kv_k8v5 != src.kv_k8v5) {
+        dst.kv_hybrid != src.kv_hybrid || dst.kv_k8v5 != src.kv_k8v5 || dst.kv_rot != src.kv_rot ||
+        dst.kv_fp4 != src.kv_fp4 || dst.idx_fp8 != src.idx_fp8) {
         err = "a QSA state copy needs two states of one format, each whole in VRAM or streamed";
         return false;
     }
@@ -738,17 +753,21 @@ bool qsa_state_copy_cells(QsaState& dst, const QsaState& src, const ModelGeometr
     }
     // the pooled keys of the blocks the cells reach and the spare row after them, the tail, the spare, the block position
     const uint64_t row = (uint64_t) s.idx_dim * 4;
+    void* const dst_pooled = dst.idx_fp8 ? (void*) dst.idx_pooled_fp8 : (void*) dst.idx_pooled;
+    const void* const src_pooled = src.idx_fp8 ? (const void*) src.idx_pooled_fp8 : (const void*) src.idx_pooled;
+    const uint64_t pooled_row = (uint64_t) s.idx_dim * (dst.idx_fp8 ? 1 : 4);   // E4M3 codes: a quarter of the row
     const int64_t r0 = cell0 / s.idx_block;
     const int64_t r1 = std::min<int64_t>({cell1 / s.idx_block + 2, dst.idx_pooled_rows, src.idx_pooled_rows});
     if (r1 > r0) {
-        float* dp = dst.idx_pooled + (size_t) r0 * dst.idx_pooled_stride;
-        const float* sp = src.idx_pooled + (size_t) r0 * src.idx_pooled_stride;
-        const size_t dpitch = (size_t) dst.idx_pooled_stride * 4, spitch = (size_t) src.idx_pooled_stride * 4;
-        if (dpitch == row && spitch == row) ok = ok && copy(dp, sp, (uint64_t) (r1 - r0) * row);
-        else if (copy_2d) ok = ok && copy_2d(dp, dpitch, sp, spitch, (size_t) row, (size_t) (r1 - r0));
+        const uint64_t b = dst.idx_fp8 ? 1 : 4;   // both states are one format (the guard above)
+        uint8_t* dp = (uint8_t*) dst_pooled + (size_t) r0 * dst.idx_pooled_stride * b;
+        const uint8_t* sp = (const uint8_t*) src_pooled + (size_t) r0 * src.idx_pooled_stride * b;
+        const size_t dpitch = (size_t) dst.idx_pooled_stride * b, spitch = (size_t) src.idx_pooled_stride * b;
+        if (dpitch == pooled_row && spitch == pooled_row) ok = ok && copy(dp, sp, (uint64_t) (r1 - r0) * pooled_row);
+        else if (copy_2d) ok = ok && copy_2d(dp, dpitch, sp, spitch, (size_t) pooled_row, (size_t) (r1 - r0));
         else
             for (int64_t r = 0; ok && r < r1 - r0; ++r)
-                ok = copy((uint8_t*) dp + (size_t) r * dpitch, (const uint8_t*) sp + (size_t) r * spitch, row);
+                ok = copy(dp + (size_t) r * dpitch, sp + (size_t) r * spitch, pooled_row);
     }
     ok = ok && copy(dst.idx_tail, src.idx_tail, (uint64_t) (s.idx_block - 1) * row) &&
          copy(dst.idx_dead, src.idx_dead, row) && copy(dst.idx_block_pos, src.idx_block_pos, 4);

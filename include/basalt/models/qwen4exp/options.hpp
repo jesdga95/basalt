@@ -34,6 +34,10 @@ struct Options : CommonOptions {
     std::string dump_routing;
     bool no_capture = false;          // run the layers directly instead of replaying graphs
     bool no_pool = false;             // skip the CPU expert pool: the GPU-only floor
+    /// --indexer-fp8: the QSA indexer's pooled keys as plain E4M3 codes, one byte per value and no scale -
+    /// the official engines' indexer cache (vLLM's indexer_kv_dtype fp8, SGLang's fp8_e4m3).  The raw tail
+    /// and spare key stay FP32; the scores decode and run the FP32 arithmetic unchanged.
+    bool indexer_fp8 = false;
     /// Per-stage CUDA-event timings inside the layer halves.  `--no-capture` only: an event recorded inside a
     /// stream capture is silently dropped, so the captured path cannot carry this.
     bool stage_timing = false;

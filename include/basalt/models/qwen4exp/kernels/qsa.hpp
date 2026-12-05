@@ -215,6 +215,11 @@ struct QsaIndexerBuffers {
     float* pooled = nullptr;
     int64_t pooled_stride = 0;   ///< floats from a pooled row to the next (idx_dim: contiguous)
     int32_t* block_pos = nullptr;
+    /// The pooled keys as plain E4M3 codes, one byte per value and no scale (`--indexer-fp8`, the official
+    /// engines' indexer cache).  Non-null selects this over `pooled` - exactly one of the two is set.  The
+    /// raw tail and the spare `dead` key stay FP32 either way (the official ring is bf16 and tiny; the
+    /// codes of `dead` are what the pooled spare row holds, and coding needs its FP32 value at hand).
+    uint8_t* pooled_fp8 = nullptr;
 };
 
 /// Append one raw indexer key (IDX_DIM wide, fp32, NEVER normed and NEVER rotated) and

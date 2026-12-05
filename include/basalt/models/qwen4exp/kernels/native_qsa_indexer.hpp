@@ -46,6 +46,7 @@ struct QsaCommitLayer {
     const float* tail_snap = nullptr;
     const float* gamma = nullptr;
     float *tail = nullptr, *dead = nullptr, *pooled = nullptr;
+    uint8_t* pooled_fp8 = nullptr;   ///< the E4M3 pooled keys (QsaIndexerBuffers::pooled_fp8); one of the two
     int32_t* block_pos = nullptr;
     int max_cells = 0;
     int pooled_stride = 0;   ///< floats from a pooled row to the next
@@ -56,6 +57,7 @@ struct QsaCommitLayers {
     const int32_t* rope_pos = nullptr;   ///< the window's K rotary positions (null: no offset)
     int rope_stride = 0;
     float epsilon = 0.0f;
+    bool pooled_fp8 = false;             ///< the layers' pooled keys are the E4M3 codes (all of one format)
     int n_layers = 0, n_tok = 0;
 };
 void native_qsa_indexer_commit_layers(const QsaCommitLayers& a, const QsaShapes& s, const RopeScaling& scaling,
@@ -67,6 +69,11 @@ void native_qsa_indexer_append(const float* raw, const int32_t* relative_pos_dev
                                const QsaIndexerBuffers& buffers, const QsaShapes& shapes,
                                int64_t max_cells, const RopeScaling& scaling, void* stream,
                                const int32_t* rope_pos_device = nullptr);
+/// The spare pooled row's E4M3 codes FROM the FP32 spare key: one launch over the row, each thread coding
+/// `dead[d]` the way the append that wrote them did.  The checkpoint restores only keep the FP32 spare key
+/// (`idx_dead`) and the pooled keys' image separately, so a restore that rebuilds "the spare pooled row is a
+/// copy of the partial block's dead keys" must code, not bit-copy, under --indexer-fp8.  Outside any capture.
+void native_qsa_indexer_spare_codes(const float* dead, uint8_t* pooled_fp8_row, int64_t idx_dim, void* stream);
 
 /// Loads this file's kernels now (their first launch otherwise loads them, milliseconds, inside the first prompt).
 void native_qsa_indexer_warm();
