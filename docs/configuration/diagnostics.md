@@ -34,7 +34,7 @@ Binary: **CLI** = `bin/basalt` one-shot (`--tokens IDS`), **serve** = `--serve` 
 | `--trace-gap-ms MS` | serve | A decode gap of MS ms or more dumps the flight recorder on its own too, at most once a minute. |
 | `--decode-timing` | serve | One line per request on where decode time went. |
 | `--draft-log FILE` | serve | One line per verify window (width, accepted, time). |
-| `--reproducible` | serve | Decisions that otherwise follow measured times use fixed costs: the draft policy prices a window by its size's prior shape, batch rounds take their fixed rules, the adaptive tier takes each step at the next round (waiting for its copies), and the expert split plans with the probed link rounded down to a multiple of 4 GB/s and the pool's prior cost. Two greedy replays of the same requests then give the same text and expert placement. `qwen4exp` packs (Flash-Next, Qwen4-MoE) have all of these; other models the draft policy and batch rounds. A little slower: for benchmarks. Config: `"reproducible": true` under `engine`. |
+| `--reproducible` | serve | Decisions that otherwise follow measured times use fixed costs: the draft policy prices a window by its size's prior shape, batch rounds take their fixed rules, the adaptive tier takes each step at the next round (waiting for its copies), and the expert split plans with the link rate the driver reports (generation and width, not probed) and the pool's prior cost. Two greedy replays of the same requests then give the same text and expert placement. `qwen4exp` packs (Flash-Next, Qwen4-MoE) have all of these; other models the draft policy and batch rounds. A little slower: for benchmarks. Config: `"reproducible": true` under `engine`. |
 
 ## Dumps and speculation tests
 
