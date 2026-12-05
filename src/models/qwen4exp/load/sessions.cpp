@@ -139,7 +139,7 @@ int sessions(Context& context) {
         st.pcie_frac = o.pcie_frac;
         {
             std::string how;
-            const double bw = link_gbps(o.reproducible, how);
+            const double bw = link_gbps(o.reproducible, &how);
             if (bw > 0.0 && !o.diag_fixed_experts) st.pcie_frac = pcie_frac_for_gbps(bw, 0.55);
             basalt::log::info("basalt generate", "layer split: CUDA%d PCIe probe %.1f GB/s (%s) -> pcie_frac "
                                  "%.2f", st.dev, bw, how.c_str(), st.pcie_frac);
