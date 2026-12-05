@@ -184,7 +184,7 @@ private:
     std::vector<Layer> L_;
     std::vector<std::vector<Ring>> rings_;   // [session][layer]
     const NativeHead* head_ = nullptr;
-    // scratch: a lane's taps and commit buffers, lane 0's also the draft's
+    // scratch: a lane's taps and commit buffers; lane 0's also hold the draft's, past the rows a forked commit uses
     struct Lane {
         float* taps = nullptr;
         void* act = nullptr;   // bf16 rows for the window gemm, up to kTapRows x (targets * n_embd)
@@ -197,6 +197,17 @@ private:
     static constexpr int kStages = 4;
     Lane lane_[2];
     cudaStream_t own_ = nullptr;   // lane 1's stream
+    // lane 0's commit past its pack runs on cs_, beside the draft that follows it; the draft waits for layer l's rows
+    // before its attention reads layer l's ring
+    cudaStream_t cs_ = nullptr;
+    cudaEvent_t c_in_ = nullptr;          // the commit's rows packed on the caller's stream
+    std::vector<cudaEvent_t> c_layer_;    // the commit's rows in layer l's rings
+    bool c_pending_ = false;              // a commit on cs_ no stream has waited for
+    void join(cudaStream_t s);            // `s` waits for a pending commit, its layers launched first
+    struct Tail { int lane = 0, sess = 0, n = 0; int64_t pos = 0; int next = 0; };
+    Tail tail_;                           // the last commit past its fc: norm, then layers next .. on its stream
+    void commit_tail(int upto, cudaStream_t s);   // the commit's norm (first) and layers below `upto` on `s`
+    kernels::wgemm::Workspace dws_;       // the draft's window gemm workspace: past a forked commit's part of lane 0's
     void* act_ = nullptr;
     void* act_h_ = nullptr;   // NVFP4: the SwiGLU pair's bf16 rows for down
     float *xn_ = nullptr, *kb_ = nullptr, *vb_ = nullptr;
