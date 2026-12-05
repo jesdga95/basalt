@@ -12,7 +12,7 @@
 #include "basalt/prefill/fp8_gemm.hpp"
 #include "basalt/prefill/moe_fp4.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
-#include "models/gemma4/experts.hpp"
+#include "basalt/core/tier_experts.hpp"
 #include "models/gemma4/model.hpp"
 
 #include <algorithm>

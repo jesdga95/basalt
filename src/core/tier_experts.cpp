@@ -1,5 +1,7 @@
-// src/models/gemma4/experts.cpp - see experts.hpp.
-#include "models/gemma4/experts.hpp"
+// src/core/tier_experts.cpp - see basalt/core/tier_experts.hpp.
+#include "basalt/core/tier_experts.hpp"
+
+#include "basalt/kernels/expert_bell.hpp"
 
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
@@ -7,7 +9,6 @@
 #include "basalt/platform/compiler.hpp"
 #include "basalt/platform/cpu.hpp"
 #include "basalt/platform/memory.hpp"
-#include "models/gemma4/model.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -18,8 +19,11 @@
 #include <thread>
 #include <vector>
 
-namespace basalt::models::gemma4 {
+namespace basalt::core {
 namespace cpu = kernels::cpu;
+using kernels::kBellPairs;
+using kernels::kBellRows;
+using kernels::MoeBell;
 
 namespace {
 // The doorbell's thread spins this long after its last visit or window, then naps a step at a time until the next.
@@ -27,7 +31,8 @@ constexpr std::chrono::milliseconds kSpin{20}, kNap{1};
 }  // namespace
 
 struct TierExperts::Impl {
-    core::ExpertTier* tier = nullptr;
+    ExpertTier* tier = nullptr;
+    std::string name;
     int n_layers = 0, n_expert = 0, k = 0, width = 0;
     bool off = false;
     // placement, written between windows: the device tables and their pinned staging; the host's view of each expert
@@ -36,12 +41,12 @@ struct TierExperts::Impl {
     std::vector<uint8_t> on_card;        // [layer * n_expert + e]
     std::vector<const uint8_t*> blob;    // [layer * n_expert + e] the host blob of an expert off the card
     bool tables = false;
-    // the windows' choices: device [layer][kMoePairs] and pinned host; the rows of the window whose log is pending
+    // the windows' choices: device [layer][kBellPairs] and pinned host; the rows of the window whose log is pending
     int32_t* d_log = nullptr;
     int32_t* h_log = nullptr;
     int log_rows = 0;
     std::vector<cudaEvent_t> done_ev;    // [layer] behind the layer's merge
-    // mapped: the bell, the experts' inputs [kRows][width], the choices [kMoePairs], the host's rows [kMoePairs][width]
+    // mapped: the bell, the experts' inputs [kBellRows][width], the choices [kBellPairs], the host's rows [kBellPairs][width]
     MoeBell* bell = nullptr;
     MoeBell* bell_dev = nullptr;
     uint32_t* seq = nullptr;
@@ -51,7 +56,7 @@ struct TierExperts::Impl {
     int32_t* ids_dev = nullptr;
     float* out_m = nullptr;
     float* out_dev = nullptr;
-    uint8_t* acts = nullptr;             // [kRows][kNativeActBytes]
+    uint8_t* acts = nullptr;             // [kBellRows][kNativeActBytes]
     std::vector<cpu::ExpertJobMulti> jobs;
     std::vector<int> job_of;
     std::thread server;
@@ -87,7 +92,7 @@ struct TierExperts::Impl {
             std::lock_guard<std::mutex> lk(err_mu);
             if (error.empty()) error = why;
         }
-        basalt::log::error("basalt gemma4", "experts off the card: %s", why.c_str());
+        basalt::log::error(("basalt " + name).c_str(), "experts off the card: %s", why.c_str());
         std::atomic_ref<uint32_t>(bell->abort).store(1, std::memory_order_release);
     }
 
@@ -97,7 +102,7 @@ struct TierExperts::Impl {
         const int n = rows * k;
         const size_t base = (size_t) layer * n_expert;
         std::fill(job_of.begin(), job_of.end(), -1);
-        bool quant[kRows] = {};
+        bool quant[kBellRows] = {};
         int nj = 0;
         for (int p = 0; p < n; ++p) {
             const int e = ids_m[p], r = p / k;
@@ -167,12 +172,12 @@ struct TierExperts::Impl {
         for (int l = 0; l < n_layers; ++l) {
             const size_t base = (size_t) l * n_expert;
             for (int e = 0; e < n_expert; ++e) {
-                const core::ExpertTier::Source s = tier->locate(l, e);
+                const ExpertTier::Source s = tier->locate(l, e);
                 unsigned long long t = 0;
                 const uint8_t* hb = nullptr;
                 if (s.dev) t = (unsigned long long) s.dev;
                 else if (!(hb = tier->host_blob(l, e))) {
-                    err = "gemma4: expert " + std::to_string(e) + " of layer " + std::to_string(l) + " has no place";
+                    err = name + ": expert " + std::to_string(e) + " of layer " + std::to_string(l) + " has no place";
                     return false;
                 }
                 changed = changed || h_tab[base + e] != t;
@@ -186,7 +191,7 @@ struct TierExperts::Impl {
         if (const cudaError_t ce = cudaMemcpyAsync(d_tab, h_tab, (size_t) n_layers * n_expert * sizeof(unsigned long long),
                                                    cudaMemcpyHostToDevice, stream);
             ce != cudaSuccess) {
-            err = std::string("gemma4: expert tables: ") + cudaGetErrorString(ce);
+            err = name + ": expert tables: " + cudaGetErrorString(ce);
             return false;
         }
         return true;
@@ -200,9 +205,9 @@ struct TierExperts::Impl {
         if (log_rows <= 0) return true;
         const int n = log_rows * k;
         tier->begin_token(log_rows);
-        int32_t uniq[kMoePairs];
+        int32_t uniq[kBellPairs];
         for (int l = 0; l < n_layers; ++l) {
-            const int32_t* ids = h_log + (size_t) l * kMoePairs;
+            const int32_t* ids = h_log + (size_t) l * kBellPairs;
             int nu = 0;
             for (int i = 0; i < n; ++i) {
                 const int32_t e = ids[i];
@@ -212,7 +217,7 @@ struct TierExperts::Impl {
                 if (!seen) uniq[nu++] = e;
             }
             if (nu == 0) continue;
-            core::ExpertTier::Lookup lk;
+            ExpertTier::Lookup lk;
             if (!tier->lookup(l, uniq, nu, lk, err)) return false;
             tier->promote(l, lk);
         }
@@ -224,60 +229,60 @@ struct TierExperts::Impl {
 TierExperts::TierExperts() : impl_(std::make_unique<Impl>()) {}
 TierExperts::~TierExperts() = default;
 
-std::unique_ptr<TierExperts> TierExperts::make(const Gemma4Model& m, core::ExpertTier& tier, float* rows, std::string& err) {
-    const Geometry& g = m.geo();
-    if (g.n_used * kRows > kMoePairs || g.n_layers > 0xff + 1) {
-        err = "gemma4: the experts off the card do not fit this geometry";
+std::unique_ptr<TierExperts> TierExperts::make(const TierExpertsShape& shape, ExpertTier& tier, float* rows, std::string& err) {
+    if (shape.k * kBellRows > kBellPairs || shape.n_layers > 0xff + 1) {
+        err = shape.name + ": the experts off the card do not fit this geometry";
         return nullptr;
     }
     std::unique_ptr<TierExperts> out(new TierExperts());
     Impl& p = *out->impl_;
     p.tier = &tier;
-    p.n_layers = g.n_layers;
-    p.n_expert = g.n_expert;
-    p.k = g.n_used;
-    p.width = g.n_embd;
+    p.name = shape.name;
+    p.n_layers = shape.n_layers;
+    p.n_expert = shape.n_expert;
+    p.k = shape.k;
+    p.width = shape.width;
     const size_t tab_n = (size_t) p.n_layers * p.n_expert;
     p.on_card.assign(tab_n, 0);
     p.blob.assign(tab_n, nullptr);
-    p.jobs.resize((size_t) kMoePairs);
-    p.job_of.assign((size_t) g.n_expert, -1);
-    p.acts = (uint8_t*) platform::alloc_aligned((size_t) kRows * cpu::kNativeActBytes, 64);
+    p.jobs.resize((size_t) kBellPairs);
+    p.job_of.assign((size_t) shape.n_expert, -1);
+    p.acts = (uint8_t*) platform::alloc_aligned((size_t) kBellRows * cpu::kNativeActBytes, 64);
     const unsigned mapped = cudaHostAllocMapped | cudaHostAllocPortable;
     if (!p.acts || cudaMalloc(&p.d_tab, tab_n * sizeof(unsigned long long)) != cudaSuccess ||
         cudaHostAlloc((void**) &p.h_tab, tab_n * sizeof(unsigned long long), cudaHostAllocDefault) != cudaSuccess ||
-        cudaMalloc(&p.d_log, (size_t) p.n_layers * kMoePairs * sizeof(int32_t)) != cudaSuccess ||
-        cudaHostAlloc((void**) &p.h_log, (size_t) p.n_layers * kMoePairs * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess ||
+        cudaMalloc(&p.d_log, (size_t) p.n_layers * kBellPairs * sizeof(int32_t)) != cudaSuccess ||
+        cudaHostAlloc((void**) &p.h_log, (size_t) p.n_layers * kBellPairs * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess ||
         cudaHostAlloc((void**) &p.bell, sizeof(MoeBell), cudaHostAllocMapped) != cudaSuccess ||
         cudaHostGetDevicePointer((void**) &p.bell_dev, p.bell, 0) != cudaSuccess ||
-        cudaHostAlloc((void**) &p.x_m, (size_t) kRows * p.width * sizeof(float), mapped) != cudaSuccess ||
+        cudaHostAlloc((void**) &p.x_m, (size_t) kBellRows * p.width * sizeof(float), mapped) != cudaSuccess ||
         cudaHostGetDevicePointer((void**) &p.x_dev, p.x_m, 0) != cudaSuccess ||
-        cudaHostAlloc((void**) &p.ids_m, (size_t) kMoePairs * sizeof(int32_t), mapped) != cudaSuccess ||
+        cudaHostAlloc((void**) &p.ids_m, (size_t) kBellPairs * sizeof(int32_t), mapped) != cudaSuccess ||
         cudaHostGetDevicePointer((void**) &p.ids_dev, p.ids_m, 0) != cudaSuccess || !(p.out_m = rows) ||
         cudaHostGetDevicePointer((void**) &p.out_dev, p.out_m, 0) != cudaSuccess ||
         cudaMalloc(&p.seq, sizeof(uint32_t)) != cudaSuccess || cudaMemset(p.seq, 0, sizeof(uint32_t)) != cudaSuccess) {
         cudaGetLastError();
-        err = "gemma4: cannot set up the experts' tables and hand-off";
+        err = shape.name + ": cannot set up the experts' tables and hand-off";
         return nullptr;
     }
     p.done_ev.assign((size_t) p.n_layers, nullptr);
     for (cudaEvent_t& e : p.done_ev)
         if (cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) {
-            err = "gemma4: cannot create the experts' events";
+            err = shape.name + ": cannot create the experts' events";
             return nullptr;
         }
     std::memset(p.h_tab, 0, tab_n * sizeof(unsigned long long));
     *p.bell = MoeBell{};
     tier.settle();
     if (!p.place(nullptr, err) || cudaDeviceSynchronize() != cudaSuccess) {
-        if (err.empty()) err = "gemma4: cannot write the expert tables";
+        if (err.empty()) err = shape.name + ": cannot write the expert tables";
         return nullptr;
     }
     // every expert a home on the card (no RAM home and no prompt staging, so nothing ever moves): no hand-off, no lookups
-    p.off = m.stage_experts() > 0 || std::find(p.on_card.begin(), p.on_card.end(), (uint8_t) 0) != p.on_card.end();
+    p.off = shape.staged || std::find(p.on_card.begin(), p.on_card.end(), (uint8_t) 0) != p.on_card.end();
     if (p.off) {
         p.server = std::thread([&p] { p.serve(); });
-        basalt::log::info("basalt gemma4", "experts: the card's from its tables, the others through the doorbell (%d pool workers)",
+        basalt::log::info(("basalt " + shape.name).c_str(), "experts: the card's from its tables, the others through the doorbell (%d pool workers)",
                           tier.pool()->workers());
     }
     return out;
@@ -296,8 +301,8 @@ bool TierExperts::begin_window(cudaStream_t stream, std::string& err) {
 
 void TierExperts::ring(int l, int rows, const float* xr, const float* w, const int32_t* ids, cudaStream_t stream) {
     Impl& p = *impl_;
-    moe_ring(ids, rows, p.k, tab(l), xr, w, p.width, l, p.x_dev, p.ids_dev, p.bell_dev, p.seq, stream);
-    if (const cudaError_t ce = cudaMemcpyAsync(p.d_log + (size_t) l * kMoePairs, ids, (size_t) rows * p.k * sizeof(int32_t),
+    kernels::moe_ring(ids, rows, p.k, tab(l), xr, w, p.width, l, p.x_dev, p.ids_dev, p.bell_dev, p.seq, stream);
+    if (const cudaError_t ce = cudaMemcpyAsync(p.d_log + (size_t) l * kBellPairs, ids, (size_t) rows * p.k * sizeof(int32_t),
                                                cudaMemcpyDeviceToDevice, stream);
         ce != cudaSuccess)
         p.fail(std::string("choice log copy: ") + cudaGetErrorString(ce));
@@ -305,7 +310,7 @@ void TierExperts::ring(int l, int rows, const float* xr, const float* w, const i
 
 void TierExperts::merge(int l, int rows, const int32_t* ids, float* out, cudaStream_t stream) {
     Impl& p = *impl_;
-    moe_merge(ids, rows, p.k, tab(l), p.out_dev, out, p.width, p.bell_dev, p.seq, stream);
+    kernels::moe_merge(ids, rows, p.k, tab(l), p.out_dev, out, p.width, p.bell_dev, p.seq, stream);
     cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
     cudaStreamIsCapturing(stream, &cs);   // a captured window records the event as its own node
     if (const cudaError_t ce = cudaEventRecordWithFlags(p.done_ev[(size_t) l], stream,
@@ -324,7 +329,7 @@ void TierExperts::end_window(int rows, cudaStream_t stream) {
     Impl& p = *impl_;
     if (!p.off) return;
     p.log_rows = rows;
-    if (const cudaError_t ce = cudaMemcpyAsync(p.h_log, p.d_log, (size_t) p.n_layers * kMoePairs * sizeof(int32_t),
+    if (const cudaError_t ce = cudaMemcpyAsync(p.h_log, p.d_log, (size_t) p.n_layers * kBellPairs * sizeof(int32_t),
                                                cudaMemcpyDeviceToHost, stream);
         ce != cudaSuccess)
         p.fail(std::string("choice log read-back: ") + cudaGetErrorString(ce));
@@ -340,8 +345,8 @@ bool TierExperts::prompt_begin(cudaStream_t stream, std::string& err) {
 bool TierExperts::failed(std::string& err) const {
     std::lock_guard<std::mutex> lk(impl_->err_mu);
     if (impl_->error.empty()) return false;
-    err = "gemma4: experts off the card: " + impl_->error;
+    err = impl_->name + ": experts off the card: " + impl_->error;
     return true;
 }
 
-}  // namespace basalt::models::gemma4
+}  // namespace basalt::core

@@ -3,7 +3,8 @@
 // many as the rest of it holds and the others in RAM.
 #include "models/gemma4/model.hpp"
 
-#include "models/gemma4/experts.hpp"
+#include "basalt/core/tier_experts.hpp"
+#include "basalt/kernels/expert_bell.hpp"
 #include "models/gemma4/prompt.hpp"
 
 #include "basalt/core/gpu_mem_info.hpp"
@@ -150,7 +151,7 @@ bool Gemma4Model::open_tier(const model::LoadRequest& req, uint64_t need, uint64
     s.pool_affinity_given = req.pool_affinity_given;
     s.expert_profile = req.expert_profile;
     s.keep_homes = true;   // a prompt stages the RAM experts beside the homes, it borrows no slot
-    if (cudaHostAlloc((void**) &tier_rows_, (size_t) kMoePairs * g.n_embd * sizeof(float), cudaHostAllocMapped | cudaHostAllocPortable) !=
+    if (cudaHostAlloc((void**) &tier_rows_, (size_t) kernels::kBellPairs * g.n_embd * sizeof(float), cudaHostAllocMapped | cudaHostAllocPortable) !=
         cudaSuccess) {
         cudaGetLastError();
         tier_rows_ = nullptr;
@@ -469,7 +470,9 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
 model::Result Gemma4Model::attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
     if (tier_) {
         std::string err;
-        if (!tier_->attach(err) || !(experts_ = TierExperts::make(*this, *tier_, tier_rows_, err)))
+        if (!tier_->attach(err) || !(experts_ = core::TierExperts::make({"gemma4", pack_.geo.n_layers, pack_.geo.n_expert, pack_.geo.n_used, pack_.geo.n_embd,
+                                                                    stage_experts_ > 0},
+                                                                   *tier_, tier_rows_, err)))
             return {model::Status::Error, "gemma4: " + err};
     }
     if (pooled_) {

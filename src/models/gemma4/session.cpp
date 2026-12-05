@@ -23,7 +23,7 @@
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/models/gemma4/kernels.hpp"
 #include "basalt/program/expert_spill.hpp"
-#include "models/gemma4/experts.hpp"
+#include "basalt/core/tier_experts.hpp"
 #include "models/gemma4/model.hpp"
 #include "models/gemma4/prompt.hpp"
 
@@ -302,7 +302,7 @@ public:
             win_pos_ = r.pos + t0;
             win_rows_ = n;
             if (!want) {
-                if (TierExperts* ex = m_.experts(); ex && ex->off_card() && !last && core::window_sync::host_sync(stream_) != cudaSuccess)
+                if (core::TierExperts* ex = m_.experts(); ex && ex->off_card() && !last && core::window_sync::host_sync(stream_) != cudaSuccess)
                     return {model::Status::Error, "gemma4: the window failed"};
                 continue;
             }
@@ -338,7 +338,7 @@ protected:
         return true;
     }
     bool batch_stage(const model::BatchView& v, model::GraphLru<core::CapturedGraph>::Key& key, std::string& err) override {
-        if (TierExperts* ex = m_.experts(); ex && !ex->begin_window(v.stream, err)) return false;
+        if (core::TierExperts* ex = m_.experts(); ex && !ex->begin_window(v.stream, err)) return false;
         key.push_back((uint64_t) stage(v.w.tokens.data(), v.w.rows, 0, v.w.positions.data()));
         return true;
     }
@@ -349,7 +349,7 @@ protected:
         return true;
     }
     void batch_take(const model::BatchView& v, int i) override {
-        if (TierExperts* ex = m_.experts(); ex && i == 0) {   // once a window, after its launch
+        if (core::TierExperts* ex = m_.experts(); ex && i == 0) {   // once a window, after its launch
             ex->issue_copies();
             ex->end_window(v.w.rows, v.stream);
         }
@@ -816,7 +816,7 @@ private:
     }
 
     bool forward(const int32_t* tokens, int rows, int64_t pos0, int head, std::string& err) {
-        TierExperts* ex = m_.experts();
+        core::TierExperts* ex = m_.experts();
         if (ex && !ex->begin_window(stream_, err)) return false;
         const bool ok = launch_window(tokens, rows, pos0, head, err);
         if (ex) {
@@ -964,7 +964,7 @@ private:
                 bk::RouterArgs ra;
                 ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = g_.n_used, ra.weight_scale = 1.f, ra.gate = bk::RouterGate::Softmax;
                 bk::router(x.xr, w.router, nullptr, rows, ra, x.rlog, x.ids, x.rw, stream_);
-                TierExperts& ex = *m_.experts();
+                core::TierExperts& ex = *m_.experts();
                 const bool off = ex.off_card();
                 if (off) ex.ring(l, rows, x.xr, w.pre_ffw2, x.ids, stream_);
                 bk::moe_plan(x.ids, rows, g_.n_used, g_.n_expert, ex.tab(l), x.ex_ptr, x.ex_start, x.ex_ng, x.ex_dst, x.ex_tok, stream_);
