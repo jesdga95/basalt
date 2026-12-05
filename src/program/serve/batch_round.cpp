@@ -1095,7 +1095,8 @@ bool Runtime::batch_round() {
             if (!slot_window_end(act[i], wins[i])) return false;
         basalt::model::beside_yield().store(false, std::memory_order_release);
     }
-    if (measured && n_act > 1) gpolicy.observe_round(round_win_rows, round_win_ms);
+    // (a round that reads prompt rows is not the steady state the group means follow: they stay out of them)
+    if (measured && n_act > 1 && !any_reading) gpolicy.observe_round(round_win_rows, round_win_ms);
     const double round_ms = std::chrono::duration<double, std::milli>(Clock::now() - round0).count();
     if (measured) spolicy.observe(round_tokens, round_ms);
     if (draft_cost_on() && round_draft_ms > 0.0) dcost.observe_draft(round_draft_ms);
