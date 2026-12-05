@@ -1121,6 +1121,7 @@ __global__ void __launch_bounds__(NW * 32) dense_tc_wide_nb_kernel(PairMat m0, P
         // the layout's Q chunk roles, so the tree runs in its own registers and the warps never wait on each other
         for (int cg = wp; cg < ngroups; cg += NW) {
             const int nc = min(8, ncols - cg * 8);
+            const int gcl = min(g, nc - 1);
             const uint8_t* xg = x + (size_t) cg * 8 * xrow;
             float acc[4][Q][4];
 #pragma unroll
@@ -1139,20 +1140,15 @@ __global__ void __launch_bounds__(NW * 32) dense_tc_wide_nb_kernel(PairMat m0, P
 #pragma unroll
                         for (int i4 = 0; i4 < 4; ++i4) {
                             const int k = 16 * u + 4 * hb + i4;
-                            uint32_t b0 = 0, b1 = 0;
-                            if (g < nc) {
-                                const uint8_t* xb = xg + ((size_t) g * nb32 + k) * kQ81;
-                                b0 = __ldg(reinterpret_cast<const unsigned int*>(xb + 4) + t);
-                                b1 = __ldg(reinterpret_cast<const unsigned int*>(xb + 20) + t);
-                            }
+                            // columns past nc read the last column's data: they only feed output columns that are not stored
+                            const uint8_t* xb = xg + ((size_t) gcl * nb32 + k) * kQ81;
+                            const uint32_t b0 = __ldg(reinterpret_cast<const unsigned int*>(xb + 4) + t);
+                            const uint32_t b1 = __ldg(reinterpret_cast<const unsigned int*>(xb + 20) + t);
                             float d8[2];
 #pragma unroll
-                            for (int e = 0; e < 2; ++e) {
-                                const int col = 2 * t + e;
-                                d8[e] = col < nc ? __low2float(__ldg(reinterpret_cast<const half2*>(
-                                                       xg + ((size_t) col * nb32 + k) * kQ81)))
-                                                 : 0.0f;
-                            }
+                            for (int e = 0; e < 2; ++e)
+                                d8[e] = __low2float(__ldg(reinterpret_cast<const half2*>(
+                                    xg + ((size_t) min(2 * t + e, nc - 1) * nb32 + k) * kQ81)));
                             int d[4];
                             mma_k32(d, ld32(rowA + 32 * k + 4 * t), ld32(rowB + 32 * k + 4 * t),
                                     ld32(rowA + 32 * k + 16 + 4 * t), ld32(rowB + 32 * k + 16 + 4 * t), b0, b1);
