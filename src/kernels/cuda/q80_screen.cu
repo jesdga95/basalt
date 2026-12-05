@@ -6,6 +6,7 @@
 #include "basalt/kernels/head_proxy.cuh"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/q80p.cuh"
+#include "basalt/kernels/q80p_dot.cuh"
 #include "basalt/log.hpp"
 
 #include <cuda_fp16.h>
@@ -135,6 +136,30 @@ __device__ __forceinline__ float q80_row_dot(const Q80Row<NB>& r, const int4* __
     return warp_sum(t);
 }
 
+
+// The rescoring of one row: a plane head's logit is q80p_dot.cuh's block chain (the head's own exact pass); a Q8_0 head's
+// is native_mmvq's order.
+template <int NB, bool PL>
+struct RescoreRow {
+    using Row = Q80Row<NB>;
+    static __device__ __forceinline__ void load(const Q80B* head, int row, int lane, Row& r) {
+        q80_row_load<NB, false>(head + (size_t) row * NB, lane, r);
+    }
+    static __device__ __forceinline__ float dot(const Row& r, const int4* xe, int lane) { return q80_row_dot<NB>(r, xe, lane); }
+};
+template <int NB>
+struct RescoreRow<NB, true> {
+    using Row = q80p::BlockRow<NB>;
+    static __device__ __forceinline__ void load(const Q80B* head, int row, int lane, Row& r) {
+        q80p::row_load<false, NB>(reinterpret_cast<const uint8_t*>(head) + (size_t) row * q80p::row_bytes(NB), lane, r);
+    }
+    static __device__ __forceinline__ float dot(const Row& r, const int4* xe, int lane) {
+        float o[1];
+        q80p::row_dot<NB, 1>(r, xe, lane, o);
+        return o[0];
+    }
+};
+
 // One block: the rows near the best approximate score are scored exactly (a warp per row, two rows in flight), the
 // exact best is the pick.
 template <int N_IN, bool PROB, bool PL>
@@ -162,11 +187,11 @@ __global__ void __launch_bounds__(512) q80_screen_final_kernel(const Q80B* __res
         if (out_logit && tid == 0) *out_logit = __int_as_float(0xff800000);
         return;
     }
-    Q80Row<NB> cur, nxt;
-    if (warp < n) q80_row_load<NB, PL>(head + (size_t) f.list[warp] * NB, lane, cur);
+    typename RescoreRow<NB, PL>::Row cur, nxt;
+    if (warp < n) RescoreRow<NB, PL>::load(head, f.list[warp], lane, cur);
     for (int c = warp; c < n; c += 16) {
-        if (c + 16 < n) q80_row_load<NB, PL>(head + (size_t) f.list[c + 16] * NB, lane, nxt);
-        const float y = q80_row_dot<NB>(cur, xe, lane);
+        if (c + 16 < n) RescoreRow<NB, PL>::load(head, f.list[c + 16], lane, nxt);
+        const float y = RescoreRow<NB, PL>::dot(cur, xe, lane);
         if (lane == 0) f.ex[c] = y;
         cur = nxt;
     }
@@ -439,11 +464,11 @@ __global__ void __launch_bounds__(512) q80_screen_topk_kernel(const Q80B* __rest
     }
     const int n = total < kTopCand ? total : kTopCand;
     if (n > 0) {
-        Q80Row<NB> cur, nxt;
-        if (warp < n) q80_row_load<NB, PL>(head + (size_t) f.list[warp] * NB, lane, cur);
+        typename RescoreRow<NB, PL>::Row cur, nxt;
+        if (warp < n) RescoreRow<NB, PL>::load(head, f.list[warp], lane, cur);
         for (int c = warp; c < n; c += 16) {
-            if (c + 16 < n) q80_row_load<NB, PL>(head + (size_t) f.list[c + 16] * NB, lane, nxt);
-            const float y = q80_row_dot<NB>(cur, xe, lane);
+            if (c + 16 < n) RescoreRow<NB, PL>::load(head, f.list[c + 16], lane, nxt);
+            const float y = RescoreRow<NB, PL>::dot(cur, xe, lane);
             if (lane == 0) f.ex[c] = y;
             cur = nxt;
         }
