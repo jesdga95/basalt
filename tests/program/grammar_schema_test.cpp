@@ -233,6 +233,15 @@ static void test_text_unions() {
     auto ref = Grammar::parse(tool_call_gbnf(R"([{"name":"w","parameters":{"type":"object","properties":{"p":{"$ref":"#/$defs/s"}},
         "required":["p"],"$defs":{"s":{"type":"string"}}}}])", ToolGrammarOptions{}, err), err);
     CHECK(ref && call_ok(ref, head + "notes/x.txt" + tail));
+    // a $ref into a $defs the schema does not carry (a client dropped it): the branch is any JSON value, so the
+    // tool stays callable and the other parameters keep their constraints
+    auto dangling = tool(R"({"anyOf":[{"$ref":"#/$defs/s"},{"type":"null"}]})");
+    CHECK(dangling);
+    if (dangling) {
+        CHECK(call_ok(dangling, head + "\"png\"" + tail));
+        CHECK(call_ok(dangling, head + "null" + tail));
+        CHECK(!pre(dangling, head + "png"));
+    }
 }
 
 // Parameters sent as a union of objects ({"properties":{},"oneOf":[...]}): the parameters of every variant are allowed,

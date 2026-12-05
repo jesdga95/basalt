@@ -10,6 +10,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/graph.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/logprobs.hpp"
@@ -301,19 +302,19 @@ public:
             win_pos_ = r.pos + t0;
             win_rows_ = n;
             if (!want) {
-                if (TierExperts* ex = m_.experts(); ex && ex->off_card() && !last && cudaStreamSynchronize(stream_) != cudaSuccess)
+                if (TierExperts* ex = m_.experts(); ex && ex->off_card() && !last && core::window_sync::host_sync(stream_) != cudaSuccess)
                     return {model::Status::Error, "gemma4: the window failed"};
                 continue;
             }
             const int32_t* p = draw(r, t0, head, err, stream_);
-            if (!p || cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "gemma4: the pick failed"};
+            if (!p || core::window_sync::host_sync(stream_) != cudaSuccess) return {model::Status::Error, "gemma4: the pick failed"};
             if (r.row_tokens) std::copy(p, p + n, r.row_tokens + t0);
             if (last && r.next_token) *r.next_token = p[head - 1];
             if (last && r.logits &&
                 core::device_copy(r.logits, logits_ + (size_t) (head - 1) * g_.n_vocab, (size_t) g_.n_vocab * 4, cudaMemcpyDeviceToHost) != cudaSuccess)
                 return {model::Status::Error, "gemma4: copying the logits failed"};
         }
-        if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "gemma4: the window failed"};
+        if (core::window_sync::host_sync(stream_) != cudaSuccess) return {model::Status::Error, "gemma4: the window failed"};
         return {};
     }
 
@@ -800,7 +801,7 @@ private:
     // launch bound.
     int64_t stage(const int32_t* tokens, int rows, int64_t pos0, const int32_t* positions) {
         const int slot = (int) (stage_n_++ % kStage);
-        cudaEventSynchronize(stage_ev_[slot]);
+        core::window_sync::host_sync(stage_ev_[slot]);
         const int R = x_->R;
         int32_t* io = io_h_ + (size_t) slot * 2 * kBatchRows;
         int64_t last = 0;

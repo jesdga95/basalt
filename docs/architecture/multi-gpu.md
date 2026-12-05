@@ -190,8 +190,9 @@ Model-specific peer behaviour worth knowing when extending:
 - **27B** peer: the prompt stage reads within the last layers of the model (`stage_lo`); a peer that would read nothing
   (`--kv-resident`, no prompt long enough at the context, no room for its layers) is refused. Split keeps each layer's cells and
   state on its card.
-- **Inkling** peer: spilled experts live on the peer's VRAM only (no RAM copy); `core::PeerExperts` computes those pairs beside
-  the CPU pool in decode, and a prompt layer's rows with a pair on the peer go to a second lane whose partial sums come back.
+- **Inkling** peer: spilled experts live on the peer's VRAM only, with host copies only for the layers the peer
+  prefill arena holds; `core::PeerExperts` computes those pairs beside the CPU pool in decode, and a prompt layer's
+  rows with a pair on the peer go to a second lane whose partial sums come back.
 
 ## Conformance
 

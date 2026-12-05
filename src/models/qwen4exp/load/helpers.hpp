@@ -36,6 +36,7 @@ std::string vram_free_note();
 bool for_each_index_name(const basalt::core::FileRange& index, const std::function<void(const std::string&)>& f);
 int argmax(const std::vector<float>& v);
 double pcie_frac_for_gbps(double gbps, double base);
+double link_gbps(bool reproducible, std::string* how = nullptr);
 
 // The resident RAM mode and the adaptive tier.  A swap copies `in` (held in RAM) into the slot of `out` (held only
 // by that slot).  Before the slot is overwritten, `out`'s bytes are copied back from it into an exchange buffer, so

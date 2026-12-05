@@ -479,6 +479,44 @@ void test_indexer(Verdict& v) {
             }
         }
     }
+
+    // Width and position invariance across every decode window width (T = 2, 3, 6, 8 vs T = 1) for all three modes.
+    std::vector<int32_t> pos8 = {300, 1200, 2400, 3500, 4500, 5200, n_comp - 2, n_comp - 1};
+    Dev<float> dqr8(randn((size_t) kMaxT * 1280, 38, 1.f)), dx8(randn((size_t) kMaxT * D, 39, 1.f));
+    Dev<int32_t> dpos8(pos8), ids8((size_t) kMaxT * kTopK), n8(kMaxT), cand8((size_t) kMaxT * kMaxCandBlocks), cn8(kMaxT);
+    Dev<int32_t> ids8_ref((size_t) kMaxT * kTopK), n8_ref(kMaxT), cand8_ref((size_t) kMaxT * kMaxCandBlocks), cn8_ref(kMaxT);
+    for (int mode = 0; mode < 3; ++mode) {
+        IndexerArgs ref_a;
+        ref_a.mode = mode == 0 ? IndexMode::Full : mode == 1 ? IndexMode::Level1 : IndexMode::Level2;
+        ref_a.ratio = ratio; ref_a.n_comp = n_comp; ref_a.block_size = bs; ref_a.cand_blocks = cand_blocks;
+        ref_a.w_q = mode == 2 ? dwq2.p : dwq.p; ref_a.w_proj = mode == 2 ? dwp2.p : dwp.p;
+        ref_a.rope_freq = dfreq.p; ref_a.comp_ik = dik.p; ref_a.format = g_fmt;
+        for (int t = 0; t < kMaxT; ++t) {
+            ref_a.cand_ids = cand8_ref.p + (size_t) t * kMaxCandBlocks; ref_a.cand_n = cn8_ref.p + t;
+            ref_a.out_ids = ids8_ref.p + (size_t) t * kTopK; ref_a.out_n = n8_ref.p + t;
+            indexer_select(ref_a, dqr8.p + (size_t) t * 1280, dx8.p + (size_t) t * D, dpos8.p + t, 1, ws.p, nullptr);
+        }
+        check(cudaDeviceSynchronize(), "indexer T=1 ref");
+        const auto ref_ids = ids8_ref.down(), ref_n = n8_ref.down(), ref_c = cand8_ref.down(), ref_cn = cn8_ref.down();
+        for (int Tw : {2, 3, 6, 8}) {
+            IndexerArgs wa = ref_a;
+            wa.cand_ids = mode == 2 ? cand8_ref.p : cand8.p;
+            wa.cand_n = mode == 2 ? cn8_ref.p : cn8.p;
+            wa.out_ids = ids8.p; wa.out_n = n8.p;
+            indexer_select(wa, dqr8.p, dx8.p, dpos8.p, Tw, ws.p, nullptr);
+            check(cudaDeviceSynchronize(), "indexer width check");
+            const auto gids = ids8.down(), gn = n8.down();
+            v.expect(std::equal(gids.begin(), gids.begin() + (size_t) Tw * kTopK, ref_ids.begin()) &&
+                         std::equal(gn.begin(), gn.begin() + Tw, ref_n.begin()),
+                     "indexer ids independent of T across decode widths");
+            if (mode == 1) {
+                const auto gc = cand8.down(), gcn = cn8.down();
+                v.expect(std::equal(gc.begin(), gc.begin() + (size_t) Tw * kMaxCandBlocks, ref_c.begin()) &&
+                             std::equal(gcn.begin(), gcn.begin() + Tw, ref_cn.begin()),
+                         "cand blocks independent of T across decode widths");
+            }
+        }
+    }
 }
 
 // The many-block top-k against the one-block kernel, bit for bit: random scores, ties across the cut, rows that are not
@@ -552,9 +590,16 @@ void bench() {
     const auto freq = make_table(true);
     Dev<uint16_t> wq(rand_bf16((size_t) kIdxHeads * kIdxDim * 1280, 41, 0.03f)), wp(rand_bf16((size_t) kIdxHeads * D, 42, 0.03f));
     Dev<uint8_t> dik(packed_rows(n_comp, kIdxDim, kIdxRowBytes, Round::Fp4Pow2, 43));
-    Dev<float> qr(randn(4 * 1280, 44, 1.f)), x(randn(4 * D, 45, 1.f)), dfreq(freq);
+    Dev<float> qr(randn((size_t) kMaxT * 1280, 44, 1.f)), x(randn((size_t) kMaxT * D, 45, 1.f)), dfreq(freq);
+    Dev<float> iq_out((size_t) kMaxT * kIdxHeads * kIdxDim);
+    for (int T : {1, 2, 4, 6}) {
+        char name[64];
+        std::snprintf(name, sizeof name, "gemv_bf16 1280->4096 T=%d", T);
+        bench_line(name, bench_us([&] { gemv_bf16(wq.p, qr.p, T, 1280, kIdxHeads * kIdxDim, iq_out.p, nullptr); }, 200),
+                   (double) kIdxHeads * kIdxDim * 1280 * 2);
+    }
     Dev<int32_t> pos(std::vector<int32_t>{n_comp - 4, n_comp - 3, n_comp - 2, n_comp - 1});
-    Dev<int32_t> ids(4 * kTopK), nn(4), cand(4 * kMaxCandBlocks), cn(4);
+    Dev<int32_t> ids((size_t) kMaxT * kTopK), nn(kMaxT), cand((size_t) kMaxT * kMaxCandBlocks), cn(kMaxT);
     Dev<char> ws(indexer_workspace_bytes(n_comp));
     for (int T : {1, 4}) {
         IndexerArgs a;
@@ -567,6 +612,33 @@ void bench() {
         a.mode = IndexMode::Full;
         std::snprintf(name, sizeof name, "indexer Full T=%d n=%d", T, n_comp);
         bench_line(name, bench_us([&] { indexer_select(a, qr.p, x.p, pos.p + (4 - T), T, ws.p, nullptr); }, 100), (double) kIdxHeads * kIdxDim * 1280 * 2 + ikb);
+    }
+    {
+        const int n_long = 98304;
+        Dev<uint8_t> dik_l(packed_rows(n_long, kIdxDim, kIdxRowBytes, Round::Fp4Pow2, 53));
+        std::vector<int32_t> posl(kMaxT);
+        for (int i = 0; i < kMaxT; ++i) posl[i] = n_long - kMaxT + i;
+        Dev<int32_t> dposl(posl);
+        Dev<char> wsl(indexer_workspace_bytes(n_long));
+        for (int T : {1, 2, 4, 6}) {
+            IndexerArgs a;
+            a.mode = IndexMode::Level1; a.ratio = 1; a.n_comp = n_long; a.w_q = wq.p; a.w_proj = wp.p; a.rope_freq = dfreq.p;
+            a.comp_ik = dik_l.p; a.cand_ids = cand.p; a.cand_n = cn.p; a.out_ids = ids.p; a.out_n = nn.p;
+            char name[64];
+            const double ikb = (double) n_long * kIdxRowBytes;
+            std::snprintf(name, sizeof name, "indexer Level1 T=%d n=%d", T, n_long);
+            bench_line(name, bench_us([&] { indexer_select(a, qr.p, x.p, dposl.p + (kMaxT - T), T, wsl.p, nullptr); }, 50),
+                       (double) kIdxHeads * kIdxDim * 1280 * 2 + ikb);
+            a.mode = IndexMode::Full;
+            std::snprintf(name, sizeof name, "indexer Full T=%d n=%d", T, n_long);
+            bench_line(name, bench_us([&] { indexer_select(a, qr.p, x.p, dposl.p + (kMaxT - T), T, wsl.p, nullptr); }, 50),
+                       (double) kIdxHeads * kIdxDim * 1280 * 2 + ikb);
+            a.mode = IndexMode::Level2;
+            const double l2b = (double) (kMaxCandBlocks * a.block_size) * kIdxRowBytes;
+            std::snprintf(name, sizeof name, "indexer Level2 T=%d n=%d", T, n_long);
+            bench_line(name, bench_us([&] { indexer_select(a, qr.p, x.p, dposl.p + (kMaxT - T), T, wsl.p, nullptr); }, 50),
+                       (double) kIdxHeads * kIdxDim * 1280 * 2 + l2b);
+        }
     }
     {
         // buffers for a long context, few rows visible: what the idle blocks of the capped grid cost

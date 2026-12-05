@@ -93,6 +93,8 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
     copied = frozenset(meta.get("sections_from", {}).get("copied", ()))
     own = frozenset(name for name, section in arch.own_sections.items() if section in copied)
     src = S.SourceModel(paths, own, size_of=lambda name, t: arch.own_section_bytes(name, t))
+    # The pack names tensors as the converter saw them, after the arch split any the GGUF writes fused.
+    arch.split_source(src, {k: v for g in src.files for k, v in g.metadata.items()})
     conv = meta.get("conversions") or {}
     compat_bf16 = bool(conv.get("compat_bf16", False))
     converted = {r["name"]: r for r in conv.get("tensors", []) if isinstance(r, dict) and "name" in r}

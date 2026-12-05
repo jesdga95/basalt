@@ -132,8 +132,6 @@ using ConvStateSizes = basalt::core::ConversationStateSizes;
 // round swap kSatBoost times --adapt-swaps into the main card; the free RAM places are sized for it.  Fewer misses than
 // that are not worth the extra copies.
 inline constexpr int kSatRatio = 2;
-/// The device memory the pool keeps free for batch window graphs beyond the reserve (a few row counts' graphs and commits).
-inline constexpr uint64_t kGraphHeadroom = 4ull * (28ull << 20);
 /// Pipelined windows: the least chance (the cumulative draft rule's product up to the guess) a window's successor is
 /// launched on, and how far below the window threshold the chain runs on past its window so there are drafts for it.
 inline constexpr float kPairTheta = 0.50f;
@@ -366,6 +364,7 @@ private:
     static constexpr int64_t kKvWindowCells = 2* basalt::kernels::kVerifySegMaxT + 64;   // a decoding session's next window
     static constexpr int64_t kPeerTakeCells = 32768;   // a fit backing this many new cells hands its experts to the peer
     int64_t kv_moves{};
+    std::chrono::steady_clock::time_point kv_mapped_at{};   // last session_kv_map timestamp (paged-driver telemetry settles after)
     int64_t kv_ceiling_sent = -1;   // the elastic KV's ceiling the server was last told (INFO elastic_kv_ceiling)
     bool kv_short{};
     bool kv_keep_routed{};   // an admission while slots decode: a shrink keeps their routed experts

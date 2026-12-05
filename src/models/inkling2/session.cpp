@@ -20,6 +20,7 @@
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/vmm.hpp"
+#include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
@@ -1262,7 +1263,7 @@ public:
         for (size_t i = 0; i < owners.size(); ++i) {
             Session& o = *owners[i];
             samples[i].resize((size_t) expert_pairs());
-            if (cudaStreamSynchronize(o.stream_) != cudaSuccess ||
+            if (core::window_sync::host_sync(o.stream_) != cudaSuccess ||
                 basalt::core::device_copy(samples[i].data(), o.heat_tally_, samples[i].size() * 4, cudaMemcpyDeviceToHost) != cudaSuccess) {
                 m_.wedge();   // no ranking from a partial sample
                 basalt::log::error("basalt inkling2", "expert lookup counters could not be read; restart the engine");
@@ -1590,7 +1591,7 @@ private:
             if (!k.ex_tally) continue;
             const core::OnDevice on_lane(k.device);
             if (cudaMemcpyAsync(tally_tmp_.data(), k.ex_tally, n * sizeof(uint32_t), cudaMemcpyDeviceToHost, k.stream) != cudaSuccess ||
-                cudaStreamSynchronize(k.stream) != cudaSuccess) {
+                core::window_sync::host_sync(k.stream) != cudaSuccess) {
                 tally_dirty_ = true;
                 return false;
             }
@@ -1967,7 +1968,7 @@ private:
         const int stride = 2 * mr + kSegWords;
         // the tokens, positions, and segment table through a ring of pinned slots
         const int slot = (int) (stage_n_++ % kStage);
-        cudaEventSynchronize(stage_ev_[slot]);
+        core::window_sync::host_sync(stage_ev_[slot]);
         int32_t* io = io_h_ + (size_t) slot * stride;
         int64_t last = 0;
         for (int i = 0; i < rows; ++i) {
@@ -2078,7 +2079,7 @@ private:
             cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
             const bool query_ok = cudaStreamIsCapturing(k.stream, &cs) == cudaSuccess;
             if (fill_drain(true, query_ok, cs != cudaStreamCaptureStatusNone) == FillDrain::Wait &&
-                cudaStreamSynchronize(k.fl_st) == cudaSuccess) {
+                core::window_sync::host_sync(k.fl_st) == cudaSuccess) {
                 k.fl_pending = false;
                 continue;
             }
@@ -2270,18 +2271,18 @@ private:
             ~Unlock() { mu.unlock(); }
         } unlock{m_.placement_mu()};
         if (!sh_->cpu) return synced == cudaSuccess && fills;
-        if (synced == cudaSuccess && lane_[1].stream) synced = cudaStreamSynchronize(lane_[1].stream);
+        if (synced == cudaSuccess && lane_[1].stream) synced = core::window_sync::host_sync(lane_[1].stream);
         const bool joined = !fork_open_ && fills;
         fork_open_ = false;
         return sh_->cpu->leave(synced, joined) && synced == cudaSuccess && joined;
     }
     // An exit before that sync: the window stream is synchronized first.
     void release() {
-        if (admitted_) complete(cudaStreamSynchronize(stream_));
+        if (admitted_) complete(core::window_sync::host_sync(stream_));
     }
     // The end of a call that took admission: its closing sync, then the abort's verdict on its results.
     model::Result end_call(const char* failed) {
-        const cudaError_t synced = cudaStreamSynchronize(stream_);
+        const cudaError_t synced = core::window_sync::host_sync(stream_);
         const bool kept = complete(synced);
         if (synced != cudaSuccess) return {model::Status::Error, std::string("inkling2: ") + failed};
         if (!kept) return {model::Status::Error, "inkling2: the CPU experts were stopped"};
@@ -2327,7 +2328,7 @@ private:
     bool pick(const model::DecodeRequest& r, int t0, int rows, std::string& err) {
         const int32_t* p = draw(r, t0, rows, err, stream_);
         if (p == nullptr) return false;
-        if (cudaStreamSynchronize(stream_) != cudaSuccess) {
+        if (core::window_sync::host_sync(stream_) != cudaSuccess) {
             err = "the pick failed";
             return false;
         }
@@ -2367,7 +2368,7 @@ private:
                     return false;
                 }
                 if (d_hist_) {
-                    (void) cudaStreamSynchronize(st);
+                    (void) core::window_sync::host_sync(st);
                     cudaFree(d_hist_);
                 }
                 d_hist_ = fresh;

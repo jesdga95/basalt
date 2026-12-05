@@ -502,6 +502,12 @@ __device__ __forceinline__ void stf(float* p, float v) { *p = v; }
 __device__ __forceinline__ void stf(__nv_bfloat16* p, float v) { *p = __float2bfloat16_rn(v); }
 // no segment table: the call's rows are one window's
 struct NoPrepSegs {};
+// device-resident segment table: shared metadata plus this layer's KV pointers at stride `kv_stride`
+struct DevPrepSegs {
+    const AttnBatchMeta* meta = nullptr;
+    const AttnSegKv* kv = nullptr;
+    int kv_stride = 1;
+};
 template <int HDW, class In = float, class QO = float, class Segs = NoPrepSegs>
 // (launched through launch_pdl: the earlier kernels' outputs are read after pdl_wait, so they are not __restrict__)
 __global__ void __launch_bounds__(HDW) attn_qk_prepare_kernel(const In* q_full, const In* k, const In* v,
@@ -520,14 +526,16 @@ __global__ void __launch_bounds__(HDW) attn_qk_prepare_kernel(const In* q_full, 
     // first position (the same arithmetic as the segment's own launch)
     int64_t seg_t = t;
     if constexpr (!std::is_same_v<Segs, NoPrepSegs>) {
+        const AttnBatchMeta& m = *segs.meta;
         int sk = 0;
-        while (sk + 1 < segs.n && t >= segs.row0[sk + 1]) ++sk;
-        seg_t = t - segs.row0[sk];
-        k_cache = (__half*) segs.kc[sk];
-        v_cache = (__half*) segs.vc[sk];
-        cell0_dev = segs.cell0[sk];
-        q8 = segs.q8[sk];
-        far_kv = segs.far_kv[sk];
+        while (sk + 1 < m.n && t >= m.row0[sk + 1]) ++sk;
+        seg_t = t - m.row0[sk];
+        const AttnSegKv& kv = segs.kv[(size_t) sk * (size_t) segs.kv_stride];
+        k_cache = (__half*) kv.kc;
+        v_cache = (__half*) kv.vc;
+        cell0_dev = m.pos0 + sk;
+        q8 = kv.q8;
+        far_kv = kv.far_kv;
     }
     const int j = blockIdx.y, d = threadIdx.x;
     const bool is_q = j < n_head;
@@ -1059,19 +1067,20 @@ void attn_qk_prepare(const float* q_full, const float* k, const float* v, const 
     check("attn_qk_prepare");
 }
 
-void attn_qk_prepare_segs(const float* q_full, const float* k, const float* v, const float* q_norm, const float* k_norm,
-                          float eps, const RopeSpec& rope, const int32_t* pos, int n_head, int n_kv, float* q_out,
-                          const PrepSegs& segs, void* stream) {
-    if (segs.n < 1 || segs.n > kWindowSegsMax || segs.row0[segs.n] <= 0 || rope.rot <= 0 || rope.rot > 256 || rope.rot % 2) {
-        basalt::log::error("basalt", "attn_qk_prepare_segs: invalid arguments");
+void attn_qk_prepare_segs_dev(const float* q_full, const float* k, const float* v, const float* q_norm, const float* k_norm,
+                              float eps, const RopeSpec& rope, const int32_t* pos, int rows, int n_head, int n_kv,
+                              float* q_out, const AttnBatchMeta* meta, const AttnSegKv* kv, int kv_stride, void* stream) {
+    if (rows <= 0 || !meta || !kv || kv_stride < 1 || rope.rot <= 0 || rope.rot > 256 || rope.rot % 2) {
+        basalt::log::error("basalt", "attn_qk_prepare_segs_dev: invalid arguments");
         std::exit(1);
     }
-    const dim3 grid((unsigned) segs.row0[segs.n], (unsigned) (n_head + n_kv));
+    const dim3 grid((unsigned) rows, (unsigned) (n_head + n_kv));
     const RopeSpec r = rope_tables(rope);
-    launch_pdl(attn_qk_prepare_kernel<256, float, float, PrepSegs>, grid, dim3(256), 0, (cudaStream_t) stream, q_full, k, v, q_norm,
-               k_norm, eps, r, pos, n_head, n_kv, q_out, (__half*) nullptr, (__half*) nullptr, (int64_t) 0, 512, (int64_t) 0,
-               (const int32_t*) nullptr, KvInt8{}, KvFar{}, segs);
-    check("attn_qk_prepare_segs");
+    const DevPrepSegs segs{meta, kv, kv_stride};
+    launch_pdl(attn_qk_prepare_kernel<256, float, float, DevPrepSegs>, grid, dim3(256), 0, (cudaStream_t) stream, q_full, k, v,
+               q_norm, k_norm, eps, r, pos, n_head, n_kv, q_out, (__half*) nullptr, (__half*) nullptr, (int64_t) 0, 512,
+               (int64_t) 0, (const int32_t*) nullptr, KvInt8{}, KvFar{}, segs);
+    check("attn_qk_prepare_segs_dev");
 }
 
 void attn_qk_prepare_bf16(const uint16_t* q_full, const uint16_t* k, const uint16_t* v, const float* q_norm, const float* k_norm,
