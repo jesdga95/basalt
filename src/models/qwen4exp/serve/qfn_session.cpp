@@ -195,8 +195,9 @@ Result QfnSession::draft_batch(basalt::model::ModelSession* const* peers, const 
                 ++s.since_draft_;
             }
         }
-        for (int d0 = 0; d0 < nd; d0 += basalt::core::Dflash2Drafter::kBatchSlots) {
-            const int dn = std::min(nd - d0, basalt::core::Dflash2Drafter::kBatchSlots);
+        const int pass = rt.dflash2.pass_slots();
+        for (int d0 = 0; d0 < nd; d0 += pass) {
+            const int dn = std::min(nd - d0, pass);
             if (!rt.dflash2.draft_batch(sb + d0, an + d0, ps + d0, dn, st, err)) return {Status::Error, err};
             for (int ci = d0; ci < d0 + dn; ++ci) {
                 QfnSession& s = *ss[ord[ci]];

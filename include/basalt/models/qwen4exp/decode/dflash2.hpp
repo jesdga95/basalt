@@ -23,6 +23,7 @@
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 
+#include <algorithm>
 #include <cuda_runtime.h>
 
 #include <cstdint>
@@ -88,6 +89,9 @@ public:
     /// takes rows [i * block, +block) of every projection, its own rings in the attention.  The drafts land in pinned
     /// memory, read by `take_batch` once `s` has run.
     static constexpr int kBatchSlots = 64;
+    /// The slots one pass takes: the projections' activation quantize holds at most kPassRows rows (a block each).
+    static constexpr int kPassRows = 320;
+    int pass_slots() const { return std::max(1, std::min(kBatchSlots, kPassRows / c_.block)); }
     bool draft_batch(const int* sess, const int32_t* anchor, const int64_t* pos, int count, cudaStream_t s, std::string& err);
     /// Session i's drafts of the last draft_batch (block - 1 of them, at most max_n); the first call syncs `s`.
     int take_batch(int i, cudaStream_t s, int32_t* ids, float* conf, int max_n);
