@@ -24,7 +24,7 @@ What the `qwen4exp` pack of Qwen4-35B-A3B costs against the BF16 model. Where ea
 | Output head, token embedding | Q8_0 |
 | MTP drafter | Q8_0 and BF16 dense; Q2_0 experts |
 | DFlash 2 drafter | q, k, v, o, gate, up, down NVFP4 (rounded at load from their Q8_0); fc and convolutions Q8_0; selector BF16 (drafts only: the target verifies every draft; the VRAM freed can move expert and KV placement) |
-| KV cache | fp16 (default) or int8 |
+| KV cache | fp16 (default), int8, or nvfp4 (rotated by a FWHT-256, then E2M1 codes with an E4M3 scale per 16 values; [KV cache against BF16](#kv-cache-against-bf16)) |
 
 ## Quality against BF16
 
@@ -46,3 +46,19 @@ The two packs above differ only in their experts' codes and scales: RadixArk's c
 conversations are written text read teacher-forced, not the model's own greedy turns, so their KLD runs higher than a
 reference of model-written streams ([Qwen3.6-35B-A3B's](qwen36-35b-a3b.md#quality-against-bf16) is one); compare the rows
 with each other, not with another model's page.
+
+## KV cache against BF16
+
+The quality suite's own reference for this model ([jesdga/basalt-quality-v2](https://huggingface.co/datasets/jesdga/basalt-quality-v2),
+`qwen4-35b-a3b/`, assistant rows): the 410 conversations of up to 5,120 tokens, 201,448 rows, through the decode path with the
+prompt of each conversation read by the prompt path. One NVFP4 pack in every row, RTX PRO 4500 Blackwell at 200 W, all experts
+in VRAM. The reference differs from the written conversations above, so compare these rows with each other only.
+
+| `--kv` | KLD mean | KLD median | KLD p99 | Top-1 | PPL ratio |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| int8 | 0.0773 ± 0.0039 | 0.00045 | 1.265 | 93.24 ± 0.26% | 1.0531 ± 0.0029 |
+| nvfp4 | 0.0836 ± 0.0043 | 0.00051 | 1.354 | 93.02 ± 0.27% | 1.0593 ± 0.0032 |
+
+Paired on the same rows, nvfp4 costs KLD +0.0063 ± 0.0005 and top-1 -0.23 ± 0.04 points against int8: the price of its
+half-size cache. nvfp4 is opt-in for that reason.
+
