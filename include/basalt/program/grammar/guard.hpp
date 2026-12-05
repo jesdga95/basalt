@@ -63,8 +63,8 @@ public:
 
     /// Feeds out[first..rows) in order and returns the first row the grammar does not allow, or -1. The state has then
     /// advanced over every row from `first` before it. Rows before `first` are not generated (a window's prompt
-    /// tokens) and are skipped.
-    int scan(const int32_t* out, int rows, int first);
+    /// tokens) and are skipped. Pass `count_window = false` when continuing the scan of the same window after redraw().
+    int scan(const int32_t* out, int rows, int first, bool count_window = true);
     /// After a miss from scan(): draws the row again under the grammar's mask (bias[id] = user_bias[id] where the
     /// grammar allows id, else -inf; `user_bias` may be empty). A draw that is still refused is drawn once more under a
     /// mask built without the cache, then the token is the highest logit (plus user_bias) the grammar accepts. On
@@ -74,16 +74,18 @@ public:
     /// Result of refining a window's speculative drafts against the current grammar state.
     struct DraftRefinement {
         int n = 0;            ///< resulting draft count in drafts[0..n)
+        int kept = 0;         ///< surviving input drafts before any grammar-forced appends
         bool pruned = false;  ///< at least one illegal draft was dropped
         bool added = false;   ///< grammar-forced tokens were appended
     };
 
     /// Validates drafts[0..n_in) against a lightweight copy of the current parse state without mutating it:
     /// truncates before the first token the grammar refuses, and when `allow_append` is true (and either no draft
-    /// survived or `allow_extend` is true) appends uniquely forced grammar tokens while total drafts < `max_k`.
-    /// Set `record_stats` false when calling speculatively for row-budget sizing that may rerun for the same window.
+    /// survived or `allow_extend` is true with `max_extend_kept < 0 || kept <= max_extend_kept`) appends uniquely
+    /// forced grammar tokens while total drafts < `max_k`. Set `record_stats` false when calling speculatively for
+    /// row-budget sizing that may rerun for the same window.
     DraftRefinement refine_drafts(int32_t* drafts, int n_in, int max_k, bool allow_append = true,
-                                  bool allow_extend = true, bool record_stats = true);
+                                  bool allow_extend = true, bool record_stats = true, int max_extend_kept = -1);
 
     /// Tokenizes uniquely forced grammar continuations from the current state into out[0..max_k) without mutating
     /// *this; returns the number of tokens written.
