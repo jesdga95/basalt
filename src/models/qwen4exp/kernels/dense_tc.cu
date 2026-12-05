@@ -1283,7 +1283,9 @@ void launch_one(const void* w, const void* x, float* y, int n_in, int n_out, int
     // the tiles split by rows over up to twice the SMs: fewer bytes a block, so the copies land sooner
     const int ntiles = (n_out + 15) / 16;
     int split = 1;
-    while (split < 8 && ntiles * split * 2 <= 2 * sm_count()) split *= 2;
+    // (a one-column window keeps a block a tile: the split's extra blocks only cost it)
+    if (ncols > 1)
+        while (split < 8 && ntiles * split * 2 <= 2 * sm_count()) split *= 2;
     launch_pdl(dense_tc_one_kernel<TYPE, NW>, dim3((unsigned) (ntiles * split)), dim3(NW * 32),
                (size_t) one_smem_bytes<TYPE, NW>(n_in), s, (const uint8_t*) w, (const uint8_t*) x, y, n_in, n_out,
                ncols, split);
