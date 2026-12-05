@@ -16,13 +16,13 @@ int64_t QfnEngine::cache_floor_slots() {
 }
 
 // The elastic KV's ceiling: the cells all sessions can back together before the expert cache would go below its
-// floor - what they back now, plus what the free VRAM above the reserve and the cache's tail down to the floor pay
-// for (kv_fit's test; past it a request is refused).  -1 without an elastic KV.
+// floor - what they back now, plus what the free VRAM above the reserve and the window graphs' headroom and the
+// cache's tail down to the floor pay for (kv_fit's test; past it a request is refused).  -1 without an elastic KV.
 int64_t QfnEngine::kv_ceiling() {
     if (kv_floor <= 0) return -1;
     size_t free_b = 0, total_b = 0;
     basalt::core::gpu_mem_info(&free_b, &total_b);
-    int64_t spare = std::max<int64_t>(0, (int64_t) free_b - ((int64_t) o.vram_reserve_mib << 20));
+    int64_t spare = std::max<int64_t>(0, (int64_t) free_b - ((int64_t) o.vram_reserve_mib << 20) - pool_headroom());
     if (xcache.segmented()) {
         const int64_t gran = (int64_t) std::max<uint64_t>(basalt::core::vmm::granularity(), 1);
         spare += gran * basalt::program::kv_cache_spare_granules(
