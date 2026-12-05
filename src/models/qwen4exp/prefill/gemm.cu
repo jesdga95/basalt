@@ -78,15 +78,29 @@ __device__ __forceinline__ void th_mma(float (&d)[4], const uint32_t (&a)[4], ui
                      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
                      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
+// up to three weight matrices over the same X in one launch: segment s covers x-tiles [tile0[s], tile0[s + 1])
+struct ThinSegs {
+    const uint16_t* W[3];
+    float* Y[3];
+    int N[3], tile0[4];
+    int64_t ldy[3];
+    int n;
+};
 template <bool F16>
-__global__ void __launch_bounds__(128) thin_kernel(const uint16_t* __restrict__ X, const uint16_t* __restrict__ W,
-                                                   float* __restrict__ Y, int T, int N, int K, int64_t ldy, float beta) {
+__global__ void __launch_bounds__(128) thin_kernel(const uint16_t* __restrict__ X, const __grid_constant__ ThinSegs sg,
+                                                   int T, int K, float beta) {
+    int seg = 0;
+    while (seg + 1 < sg.n && (int) blockIdx.x >= sg.tile0[seg + 1]) ++seg;
+    const uint16_t* __restrict__ W = sg.W[seg];
+    float* __restrict__ Y = sg.Y[seg];
+    const int N = sg.N[seg];
+    const int64_t ldy = sg.ldy[seg];
     extern __shared__ __align__(16) uint16_t th_smem[];
     uint16_t* As = th_smem;
     uint16_t* Bs = th_smem + TH_ST * TH_BM * TH_BK;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int64_t t0 = (int64_t) blockIdx.y * TH_BM;
-    const int n0 = (int) blockIdx.x * TH_BN, KT = K / TH_BK;
+    const int n0 = ((int) blockIdx.x - sg.tile0[seg]) * TH_BN, KT = K / TH_BK;
     auto load = [&](int st, int kt) {
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
@@ -149,11 +163,20 @@ bool thin_fits(const uint16_t* X, const uint16_t* W, int64_t N, int64_t K, float
     return N <= kThinMaxN && K % TH_BK == 0 && ((uintptr_t) X & 15) == 0 && ((uintptr_t) W & 15) == 0 &&
            (beta == 0.0f || beta == 1.0f);
 }
+void thin_launch(bool f16, const uint16_t* X, ThinSegs& sg, int64_t T, int64_t K, float beta, cudaStream_t s);
 void thin(bool f16, const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
           float beta, cudaStream_t s) {
-    const dim3 grid((unsigned) ((N + TH_BN - 1) / TH_BN), (unsigned) ((T + TH_BM - 1) / TH_BM));
-    if (f16) thin_kernel<true><<<grid, 128, TH_SMEM, s>>>(X, W, Y, (int) T, (int) N, (int) K, ldy, beta);
-    else thin_kernel<false><<<grid, 128, TH_SMEM, s>>>(X, W, Y, (int) T, (int) N, (int) K, ldy, beta);
+    ThinSegs sg{};
+    sg.n = 1; sg.W[0] = W; sg.Y[0] = Y; sg.N[0] = (int) N; sg.ldy[0] = ldy; sg.tile0[0] = 0;
+    thin_launch(f16, X, sg, T, K, beta, s);
+}
+void thin_launch(bool f16, const uint16_t* X, ThinSegs& sg, int64_t T, int64_t K, float beta, cudaStream_t s) {
+    int tiles = 0;
+    for (int i = 0; i < sg.n; ++i) { sg.tile0[i] = tiles; tiles += (sg.N[i] + TH_BN - 1) / TH_BN; }
+    sg.tile0[sg.n] = tiles;
+    const dim3 grid((unsigned) tiles, (unsigned) ((T + TH_BM - 1) / TH_BM));
+    if (f16) thin_kernel<true><<<grid, 128, TH_SMEM, s>>>(X, sg, (int) T, (int) K, beta);
+    else thin_kernel<false><<<grid, 128, TH_SMEM, s>>>(X, sg, (int) T, (int) K, beta);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "prefill gemm: thin product: %s", cudaGetErrorString(e));
@@ -509,6 +532,30 @@ void Gemm::bf16_w(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int
         return;
     }
     bf16(X, W, Y, T, N, K, ldy);
+}
+
+void Gemm::bf16_multi(const uint16_t* X, const BF16Seg* segs, int n, int64_t T, int64_t K) {
+    bool one_launch = n >= 1 && n <= 3;
+    for (int i = 0; one_launch && i < n; ++i) {
+        basalt::kernels::Hc8View v;
+        one_launch = !(basalt::kernels::hc8_view(segs[i].W, v) && v.owned) && thin_fits(X, segs[i].W, segs[i].N, K, 0.0f);
+    }
+    if (!one_launch) {
+        for (int i = 0; i < n; ++i) bf16_w(X, segs[i].W, segs[i].Y, T, segs[i].N, K, segs[i].ldy);
+        return;
+    }
+    ThinSegs sg{};
+    sg.n = n;
+    for (int i = 0; i < n; ++i) {
+        sg.W[i] = segs[i].W; sg.Y[i] = segs[i].Y; sg.N[i] = (int) segs[i].N;
+        sg.ldy[i] = segs[i].ldy > 0 ? segs[i].ldy : segs[i].N;
+    }
+    thin_launch(false, X, sg, T, K, 0.0f, (cudaStream_t) stream_);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        basalt::log::error("basalt", "prefill gemm: thin products: %s", cudaGetErrorString(e));
+        std::exit(1);
+    }
 }
 
 const uint16_t* Gemm::bf16_rows(const uint16_t* W, int64_t N, int64_t K) {

@@ -45,6 +45,11 @@ public:
     /// in VRAM (hc_fused.hpp), the same product with W's row slices dequantized to BF16 in the scratch.
     void bf16_w(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy = 0);
 
+    /// Up to three `bf16_w` products over the same X: Y_i[T, N_i] = X . W_i^T.  When every W_i is a resident BF16 matrix the
+    /// thin kernel takes (at most 256 rows each), they run as ONE launch (X is read once); the same bits as separate calls.
+    struct BF16Seg { const uint16_t* W; float* Y; int64_t N; int64_t ldy; };
+    void bf16_multi(const uint16_t* X, const BF16Seg* segs, int n, int64_t T, int64_t K);
+
     /// W [N, K] as BF16 rows for a kernel of the caller's own, the values `bf16_w` multiplies by: W itself, or its 8-bit
     /// copy dequantized into the scratch (valid until the next product that uses the scratch).  nullptr: the
     /// scratch cannot hold the N rows at once.

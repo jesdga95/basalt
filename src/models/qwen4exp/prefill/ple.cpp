@@ -136,7 +136,6 @@ bool Prefill::Run::Chunk::ple_rows() {
             auto carve_f = [&](size_t n) { float* p = (float*) q; q += (n * 4 + 255) & ~(size_t) 255; return p; };
             float* key = carve_f((size_t) nb * HD);
             float* qn = carve_f((size_t) nb * HD);
-            float* gated = carve_f((size_t) nb * HD);
             float* val = carve_f((size_t) nb * N);
             float* gate = carve_f((size_t) nb * 4);
             uint16_t* e16 = (uint16_t*) carve_f((size_t) nb * N / 2);
@@ -151,8 +150,7 @@ bool Prefill::Run::Chunk::ple_rows() {
             }
             m.gemm.bf16(e16, pw.value_bf16, val, nb, N, N);
             try {
-                basalt::kernels::native_ple_postops_batch(key, m.R + s0 * D, val, ss.ple.hist, pw, qn, gated,
-                                                          gate, (int) nb, m.cs);
+                basalt::kernels::native_ple_postops_batch(key, m.R + s0 * D, val, ss.ple.hist, pw, qn, gate, (int) nb, m.cs);
             } catch (const std::exception& e) { err = std::string("prefill PLE: ") + e.what(); return false; }
         }
         owner.stats_.ms_ple += ms_since(tp);
