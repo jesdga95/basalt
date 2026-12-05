@@ -278,7 +278,9 @@ static int a3b_bench() {
 // --a3b-parity: the mid chain at Qwen4-35B-A3B's widths against the kernels it replaces (dense_tc_pair, dec_gdn_rec, and the
 // output projection when the chain has it), bit for bit on every output, T = 1..kMidChainMaxT, on the device's grid and on
 // smaller ones: 2 x the value heads and up take the qkv-first split (the rec CTAs stream no z tiles), fewer deal the tiles
-// round-robin, and fewer than the value heads put several heads on a CTA.  Random inputs; Q6_K and Q8_0 projections.
+// round-robin, and fewer than the value heads put several heads on a CTA.  Each grid runs twice in a row (both counter
+// sets); the stamping build runs on the device's grid and the smallest, with its points checked to stay in their CTA's
+// record.  Random inputs; Q6_K and Q8_0 projections.
 static int a3b_parity() {
     namespace Q = basalt::models::qwen4exp;
     Q::active_shape_index_ref() = Q::kA3bShape;
@@ -338,7 +340,9 @@ static int a3b_parity() {
     int dev = 0, sms = 0;
     CK(cudaGetDevice(&dev));
     CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
-    int bad = 0, runs = 0;
+    int bad = 0, runs = 0, stamped = 0;
+    unsigned long long* sd;
+    CK(cudaMalloc(&sd, (size_t) K::kMidStampCtas * K::kMidStampPts * 8));
     for (const L3& l : ls) {
         auto margs = [&](int T, int grid) {
             K::MidChainArgs a;
@@ -360,19 +364,51 @@ static int a3b_parity() {
                 }
                 CK(cudaStreamSynchronize(s));
                 const auto ref = snap(T);
-                clear();
-                {
-                    K::PdlScope ps(false);
-                    K::mid_chain(margs(T, grid), s);
+                auto check = [&](const char* what) {
+                    const auto got = snap(T);
+                    ++runs;
+                    for (size_t k = 0; k < outs.size(); ++k) {
+                        if (!out && std::strcmp(outs[k].name, "bo") == 0) continue;
+                        size_t d = 0;
+                        for (size_t j = 0; j < ref[k].size(); ++j) d += ref[k][j] != got[k][j];
+                        if (d) { std::printf("  type %d grid %d T=%d %s: %s differs in %zu bytes\n", l.ty, grid, T, what, outs[k].name, d); ++bad; }
+                    }
+                };
+                // two consecutive launches: the first zeroes both counter sets and uses one, the second uses the other
+                for (int ord = 0; ord < 2; ++ord) {
+                    clear();
+                    {
+                        K::PdlScope ps(false);
+                        K::MidChainArgs a = margs(T, grid);
+                        a.ord = ord;
+                        K::mid_chain(a, s);
+                    }
+                    CK(cudaStreamSynchronize(s));
+                    check(ord ? "second launch" : "first launch");
                 }
-                CK(cudaStreamSynchronize(s));
-                const auto got = snap(T);
-                ++runs;
-                for (size_t k = 0; k < outs.size(); ++k) {
-                    if (!out && std::strcmp(outs[k].name, "bo") == 0) continue;
-                    size_t d = 0;
-                    for (size_t j = 0; j < ref[k].size(); ++j) d += ref[k][j] != got[k][j];
-                    if (d) { std::printf("  type %d grid %d T=%d: %s differs in %zu bytes\n", l.ty, grid, T, outs[k].name, d); ++bad; }
+                // the stamping build: the same bits, and every CTA's points inside its own record
+                K::MidChainArgs as = margs(T, grid);
+                as.stamps = sd;
+                if ((T == 1 || T == TM) && (grid == 0 || grid == 16) && K::mid_chain_supported(as)) {
+                    const int G = grid ? grid : std::min(sms, K::kMidStampCtas), P = K::kMidStampPts;
+                    CK(cudaMemset(sd, 0, (size_t) K::kMidStampCtas * P * 8));
+                    clear();
+                    {
+                        K::PdlScope ps(false);
+                        K::mid_chain(as, s);
+                    }
+                    CK(cudaStreamSynchronize(s));
+                    check("stamped");
+                    std::vector<unsigned long long> h((size_t) K::kMidStampCtas * P);
+                    CK(cudaMemcpy(h.data(), sd, h.size() * 8, cudaMemcpyDeviceToHost));
+                    int off = 0;
+                    for (int c = 0; c < K::kMidStampCtas; ++c) {
+                        const unsigned long long* r = &h[(size_t) c * P];
+                        if (c >= G) { for (int k = 0; k < P; ++k) off += r[k] != 0; continue; }
+                        off += r[0] == 0 || r[1] == 0 || r[0] > r[1];   // entry stamped, and before the wait
+                    }
+                    if (off) { std::printf("  type %d grid %d T=%d: %d stamp points outside their CTA's record\n", l.ty, grid, T, off); ++bad; }
+                    ++stamped;
                 }
             }
             std::printf("  type %d grid %d (%s): T=1..%d compared%s\n", l.ty, grid ? grid : sms, (grid ? grid : sms) >= 2 * HV ? "qkv-first split" : "round-robin",
@@ -381,7 +417,7 @@ static int a3b_parity() {
     }
     const cudaError_t e = cudaDeviceSynchronize();
     if (e != cudaSuccess) { std::printf("a3b parity: %s\n", cudaGetErrorString(e)); return 1; }
-    if (bad == 0 && runs > 0) std::printf("mid_chain_parity --a3b-parity: bitwise (%d launches)\n", runs);
+    if (bad == 0 && runs > 0) std::printf("mid_chain_parity --a3b-parity: bitwise (%d launches, %d of them stamped with every point in its record)\n", runs, stamped);
     else std::printf("mid_chain_parity --a3b-parity: %d differing outputs, %d launches\n", bad, runs);
     return bad != 0 || runs == 0;
 }
