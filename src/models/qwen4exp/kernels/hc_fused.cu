@@ -1402,50 +1402,73 @@ __global__ void __launch_bounds__(THREADS, 1) hc_wide_x_kernel(const __grid_cons
     cn_x<T, 2>(a, hs, tid, smem, s_ssp, W.cns + (size_t) t0 * CN_HS, true, xq);
     if (inj) cn_dot<T>(cn_rows(a, di), tid, smem, dbars, 0, W.cnp + (size_t) t0 * CN_HS * CN_ROWS);
 }
-// rows [64 bx, +64) of w_down over half-stream z for tokens [32 by, +32): warp w rows 16 w .. 16 w + 15, four 8-token
-// tiles; block kb's exact integer dots by one mma.m16n8k32 a tile, chain kb % 4 adding d_x times each in order, the
-// sum times the row's scale
+// rows [16 MT bx, +16 MT) of w_down over half-stream z for tokens [32 by, +32): the four warps are the four chains (warp w
+// takes blocks kb = w, w + 4, ..: chain kb % 4, each in order), every block's exact integer dots by one mma.m16n8k32 a
+// tile, chain w adding d_x times each; the warps' chains then meet in shared memory, (chain 0 + 1) + (chain 2 + 3), times
+// the row's scale: the bits of one warp running all four chains. MT row tiles of 16 share a warp's token fragments.
+template <int MT>
 __global__ void __launch_bounds__(128) hc_wide_down_kernel(const int8_t* __restrict__ w8, WideArgs W, int T) {
+    __shared__ float ex[4][MT][4][4][32];   // [chain][row tile][n tile][jj][lane]
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t4 = lane & 3;
-    const int hs = blockIdx.z, r0 = blockIdx.x * 64 + 16 * warp, n0 = blockIdx.y * 32;
-    const float* srow = reinterpret_cast<const float*>(w8 + (size_t) LR * D);
-    const float dw[2] = {__ldg(srow + r0 + g), __ldg(srow + r0 + g + 8)};
+    const int hs = blockIdx.z, r0 = blockIdx.x * 16 * MT, n0 = blockIdx.y * 32;
     const int8_t* wa = w8 + (size_t) (r0 + g) * D + hs * CN_W + 4 * t4;
-    const int8_t* wb = wa + (size_t) 8 * D;
-    float ch[4][4][4] = {};
-#pragma unroll 4
-    for (int kb = 0; kb < CN_XB; ++kb) {
-        const uint32_t a0 = __ldg(reinterpret_cast<const uint32_t*>(wa + 32 * kb));
-        const uint32_t a1 = __ldg(reinterpret_cast<const uint32_t*>(wb + 32 * kb));
-        const uint32_t a2 = __ldg(reinterpret_cast<const uint32_t*>(wa + 32 * kb + 16));
-        const uint32_t a3 = __ldg(reinterpret_cast<const uint32_t*>(wb + 32 * kb + 16));
+    float ch[MT][4][4] = {};
+#pragma unroll
+    for (int i = 0; i < CN_XB / 4; ++i) {
+        const int kb = 4 * i + warp;
+        uint32_t a[MT][4];
+#pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            const int8_t* p0 = wa + (size_t) (16 * m) * D + 32 * kb;
+            a[m][0] = __ldg(reinterpret_cast<const uint32_t*>(p0));
+            a[m][1] = __ldg(reinterpret_cast<const uint32_t*>(p0 + (size_t) 8 * D));
+            a[m][2] = __ldg(reinterpret_cast<const uint32_t*>(p0 + 16));
+            a[m][3] = __ldg(reinterpret_cast<const uint32_t*>(p0 + (size_t) 8 * D + 16));
+        }
 #pragma unroll
         for (int nt = 0; nt < 4; ++nt) {
             const int n = n0 + 8 * nt + g;
             const HcQ81* xb = W.xq + (size_t) (n < T ? n : 0) * (D / 32) + hs * CN_XB + kb;
             const uint32_t b0 = n < T ? *reinterpret_cast<const uint32_t*>(xb->qs + 4 * t4) : 0u;
             const uint32_t b1 = n < T ? *reinterpret_cast<const uint32_t*>(xb->qs + 16 + 4 * t4) : 0u;
-            int d[4];
-            asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};"
-                : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
-                : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(0));
+            float dx[2];
 #pragma unroll
-            for (int jj = 0; jj < 4; ++jj) {
-                const int k = n0 + 8 * nt + 2 * t4 + (jj & 1);
-                const float dx = k < T ? __low2float(W.xq[(size_t) k * (D / 32) + hs * CN_XB + kb].ds) : 0.0f;
-                ch[kb & 3][nt][jj] = fmaf(dx, float(d[jj]), ch[kb & 3][nt][jj]);
+            for (int q = 0; q < 2; ++q) {
+                const int k = n0 + 8 * nt + 2 * t4 + q;
+                dx[q] = k < T ? __low2float(W.xq[(size_t) k * (D / 32) + hs * CN_XB + kb].ds) : 0.0f;
+            }
+#pragma unroll
+            for (int m = 0; m < MT; ++m) {
+                int d[4];
+                asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};"
+                    : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
+                    : "r"(a[m][0]), "r"(a[m][1]), "r"(a[m][2]), "r"(a[m][3]), "r"(b0), "r"(b1), "r"(0));
+#pragma unroll
+                for (int jj = 0; jj < 4; ++jj) ch[m][nt][jj] = fmaf(dx[jj & 1], float(d[jj]), ch[m][nt][jj]);
             }
         }
     }
 #pragma unroll
-    for (int nt = 0; nt < 4; ++nt)
+    for (int m = 0; m < MT; ++m)
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt)
+#pragma unroll
+            for (int jj = 0; jj < 4; ++jj) ex[warp][m][nt][jj][lane] = ch[m][nt][jj];
+    __syncthreads();
+    // warp w finishes n tile w
+    const float* srow = reinterpret_cast<const float*>(w8 + (size_t) LR * D);
+#pragma unroll
+    for (int m = 0; m < MT; ++m) {
+        const float dw[2] = {__ldg(srow + r0 + 16 * m + g), __ldg(srow + r0 + 16 * m + g + 8)};
 #pragma unroll
         for (int jj = 0; jj < 4; ++jj) {
-            const int k = n0 + 8 * nt + 2 * t4 + (jj & 1), row = r0 + g + 8 * (jj >> 1);
-            if (k < T)
-                W.cnp[((size_t) k * CN_HS + hs) * CN_ROWS + row] =
-                    __fmul_rn(__fadd_rn(__fadd_rn(ch[0][nt][jj], ch[1][nt][jj]), __fadd_rn(ch[2][nt][jj], ch[3][nt][jj])), dw[jj >> 1]);
+            const int k = n0 + 8 * warp + 2 * t4 + (jj & 1), row = r0 + 16 * m + g + 8 * (jj >> 1);
+            const float v = __fmul_rn(__fadd_rn(__fadd_rn(ex[0][m][warp][jj][lane], ex[1][m][warp][jj][lane]),
+                                                __fadd_rn(ex[2][m][warp][jj][lane], ex[3][m][warp][jj][lane])),
+                                      dw[jj >> 1]);
+            if (k < T) W.cnp[((size_t) k * CN_HS + hs) * CN_ROWS + row] = v;
         }
+    }
 }
 // token blockIdx.x: cn_lo's rs, lo and inject from the window's sums, and lo's q8_1 blocks (one row a thread: LR = THREADS)
 __global__ void __launch_bounds__(THREADS) hc_wide_lo_kernel(const __grid_constant__ HcLaunch L, WideArgs W) {
@@ -1939,10 +1962,15 @@ static void hc_fused_read_wide(const HcFusedArgs& a, void* stream) {
     W.cnp = reinterpret_cast<float*>(base + kWideXq);
     W.cns = reinterpret_cast<float*>(base + kWideXq + kWideCnp);
     W.loq = reinterpret_cast<HcQ81*>(base + kWideXq + kWideCnp + kWideCns);
-    const int T = a.T, full = T / MAXT, rest = T - full * MAXT;
-    if (full > 0) kWideX[MAXT - 1]<<<dim3(CN_HS, (unsigned) full), THREADS, SMEM, s>>>(L, W, 0);
-    if (rest > 0) kWideX[rest - 1]<<<dim3(CN_HS, 1), THREADS, SMEM, s>>>(L, W, full * MAXT);
-    hc_wide_down_kernel<<<dim3(LR / 64, (unsigned) ((T + 31) / 32), CN_HS), 128, 0, s>>>(h.i8_down, W, T);
+    const int T = a.T;
+    // the x kernel's tile: the fewest waves of CTAs (one an SM) the window's whole tiles take, shared out over them evenly
+    const int waves = (CN_HS * ((T + MAXT - 1) / MAXT) + d.sms - 1) / d.sms;
+    const int tiles = std::max(1, waves * d.sms / CN_HS);
+    const int XT = std::max(1, std::min(MAXT, (T + tiles - 1) / tiles));
+    const int full = T / XT, rest = T - full * XT;
+    if (full > 0) kWideX[XT - 1]<<<dim3(CN_HS, (unsigned) full), THREADS, SMEM, s>>>(L, W, 0);
+    if (rest > 0) kWideX[rest - 1]<<<dim3(CN_HS, 1), THREADS, SMEM, s>>>(L, W, full * XT);
+    hc_wide_down_kernel<4><<<dim3(LR / 64, (unsigned) ((T + 31) / 32), CN_HS), 128, 0, s>>>(h.i8_down, W, T);
     hc_wide_lo_kernel<<<dim3((unsigned) T), THREADS, 0, s>>>(L, W);
     constexpr int kUpCols = 320;   // native_i8row_mmvq's columns a call
     for (int c0 = 0; c0 < T; c0 += kUpCols)
