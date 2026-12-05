@@ -20,9 +20,10 @@
 // tokens' rows and the context rows (Dflash2CtxRows: the tokens the list lacks that the conversations used, each draft's
 // anchor and a prompt's latest ones) exactly, read from the target's head through an id map, in place of the 2-bit copy.
 // Each scored logit is bitwise the whole head's.  The candidates are the best scored columns (ties by column, not token
-// id), normalized over the scored columns: apart from exact ties the candidate set changes only where a token outside
-// the scored rows would have been in it, and the selector's pick can still differ at exact or near ties (the
-// normalizer's rounding).  The target verifies every proposal either way.
+// id), normalized over the scored columns.  Relative to an exact whole-head ranking (not the 2-bit screen, itself
+// approximate), apart from exact ties the candidate set changes only where a token outside the scored rows would have
+// been in it, and the selector's pick can still differ at exact or near ties (the normalizer's rounding).  The target
+// verifies every proposal either way.
 #pragma once
 
 #include "basalt/core/model_file.hpp"
