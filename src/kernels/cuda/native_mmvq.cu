@@ -2735,15 +2735,31 @@ __global__ void __launch_bounds__(128) native_i8row_gemv_kernel(I8Mats m, const 
             pdl_launch_dependents();
             pdl_wait();
             if constexpr (SW) {
-                for (int j = int(threadIdx.x >> 5); j < NC * nb; j += 4) {
-                    const int i = j * 32 + lane;
-                    const float gi = gate[i];
-                    const float xi = __fmul_rn(__fdividef(gi, __fadd_rn(1.0f, __expf(-gi))), up[i]);
-                    const float amax = warp_max(fabsf(xi));
-                    const float sum = warp_sum(xi);
-                    const float d = q8_1_finite(amax / 127.0f);
-                    i8row_xs[j].qs[lane] = q8_1_quant(xi, d, amax);
-                    if (lane == 0) i8row_xs[j].ds = q8_1_ds(d, sum);
+                // four of a warp's blocks at a time, their gate and up loads all in flight before the first reduction
+                constexpr int U = 4;
+                for (int j0 = int(threadIdx.x >> 5); j0 < NC * nb; j0 += 4 * U) {
+                    float gv[U], uv[U];
+#pragma unroll
+                    for (int t = 0; t < U; ++t) {
+                        const int j = j0 + 4 * t;
+                        if (j < NC * nb) {
+                            gv[t] = gate[j * 32 + lane];
+                            uv[t] = up[j * 32 + lane];
+                        }
+                    }
+#pragma unroll
+                    for (int t = 0; t < U; ++t) {
+                        const int j = j0 + 4 * t;
+                        if (j < NC * nb) {
+                            const float gi = gv[t];
+                            const float xi = __fmul_rn(__fdividef(gi, __fadd_rn(1.0f, __expf(-gi))), uv[t]);
+                            const float amax = warp_max(fabsf(xi));
+                            const float sum = warp_sum(xi);
+                            const float d = q8_1_finite(amax / 127.0f);
+                            i8row_xs[j].qs[lane] = q8_1_quant(xi, d, amax);
+                            if (lane == 0) i8row_xs[j].ds = q8_1_ds(d, sum);
+                        }
+                    }
                 }
                 __syncthreads();
                 x = i8row_xs;
