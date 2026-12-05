@@ -49,7 +49,7 @@ bool QfnEngine::round_begin(int running, std::string& e) {
     slots_running_ = running;
     kv_keep_routed = running > 1;   // a fit while slots decode keeps their routed experts
     room_take();
-    apply_pending(o.reproducible);   // --reproducible: swaps in flight land at this round, not when their copies happen to be done
+    apply_pending(o.reproducible);   // --reproducible: swaps in flight take their next phase at each round, not when their copies happen to be done
     if (batch_adapt) {
         const Clock::time_point ta = Clock::now();
         bool ok = true, acted = false;
