@@ -752,7 +752,7 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
     // layer's wait, so a read's settle finds the commit untouched or launched whole.
     std::unique_lock<std::mutex> tail_lock(tail_mu_);
     bool forked = c_pending_;
-    if (forked && tail_.sess == sess && !cells_apart(tail_.pos, tail_.n, pos, B, cap_)) {
+    if (forked && (c_stale_ || (tail_.sess == sess && !cells_apart(tail_.pos, tail_.n, pos, B, cap_)))) {
         if (!join_locked(s)) { err = "dflash2: a draft could not wait for its commit"; return false; }
         forked = false;
     }
@@ -908,7 +908,10 @@ bool Dflash2Drafter::commit_tail(Tail& t, int upto, cudaStream_t s, bool record)
         const Ring& rg = rings_[(size_t) t.sess][(size_t) l];
         kernels::attn_qk_prepare(nullptr, ln.kb, ln.vb, nullptr, D.k_norm, c_.eps, rope, ln.pos3, n, 0, c_.n_kv, nullptr, rg.k,
                                  rg.v, t.pos, s, c_.head_dim, false, cap_);
-        if (record && cudaEventRecord(c_layer_[(size_t) l], s) != cudaSuccess) ok = false;
+        if (record && cudaEventRecord(c_layer_[(size_t) l], s) != cudaSuccess) {
+            ok = false;
+            c_stale_ = true;   // the event may still hold an older commit's layer
+        }
     }
     return ok;
 }
@@ -920,16 +923,24 @@ bool Dflash2Drafter::join(cudaStream_t s) {
 
 bool Dflash2Drafter::join_locked(cudaStream_t s) {
     if (!c_pending_) return true;
-    const bool ok = commit_tail(tail_, c_.layers, cs_, true) && cudaStreamWaitEvent(s, c_layer_.back(), 0) == cudaSuccess;
-    // without the wait lane 0's buffers are free only once cs_ has drained; until then every lane 0 call fails here
-    if (ok || cudaStreamSynchronize(cs_) == cudaSuccess) c_pending_ = false;
-    return ok;
+    if (!await_locked(s)) return false;
+    c_pending_ = false;
+    return true;
+}
+
+bool Dflash2Drafter::await_locked(cudaStream_t s) {
+    commit_tail(tail_, c_.layers, cs_, true);
+    if (!c_stale_ && cudaStreamWaitEvent(s, c_layer_.back(), 0) == cudaSuccess) return true;
+    // an event left unrecorded (it may hold an older commit) or a wait not enqueued: only a drained cs_ clears the commit
+    if (cudaStreamSynchronize(cs_) != cudaSuccess) return false;
+    c_pending_ = c_stale_ = false;
+    return true;
 }
 
 bool Dflash2Drafter::settle(int sess, cudaStream_t s) {
     const std::lock_guard<std::mutex> lock(tail_mu_);
     if (!c_pending_ || tail_.sess != sess) return true;
-    return commit_tail(tail_, c_.layers, cs_, true) && cudaStreamWaitEvent(s, c_layer_.back(), 0) == cudaSuccess;
+    return await_locked(s);
 }
 
 int Dflash2Drafter::take(cudaStream_t s, int32_t* ids, float* conf, int max_n) {

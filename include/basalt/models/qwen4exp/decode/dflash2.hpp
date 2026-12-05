@@ -217,12 +217,14 @@ private:
     std::mutex tail_mu_;
     Tail tail_;                           // the forked commit past its fc: norm, then layers next .. on cs_
     bool c_pending_ = false;              // a forked commit no lane 0 stream has waited for
-    // false: an event record or wait failed; join then clears the commit only once cs_ has drained
+    bool c_stale_ = false;                // one of its layer events was not recorded: no wait on them until cs_ drains
+    // false: cs_ had to drain and did not; the commit stays pending and every later call fails the same way
     bool join(cudaStream_t s);            // `s` (lane 0's caller) waits for a forked commit, its layers launched first
     bool join_locked(cudaStream_t s);     // join with tail_mu_ held
+    bool await_locked(cudaStream_t s);    // the commit's rest launched and `s` waiting for it, or cs_ drained
     bool settle(int sess, cudaStream_t s);   // `s` (lane 1's) waits for a forked commit of session `sess`
     /// Commit `t`'s norm (first) and layers below `upto` on `s`; `record` (a forked commit): each layer's event after it,
-    /// false when one was not recorded.
+    /// false (and c_stale_) when one was not recorded.
     bool commit_tail(Tail& t, int upto, cudaStream_t s, bool record);
     kernels::wgemm::Workspace dws_;       // the draft's window gemm workspace: past a forked commit's part of lane 0's
     void* act_ = nullptr;
