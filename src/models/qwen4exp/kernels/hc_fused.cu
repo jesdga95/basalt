@@ -1395,7 +1395,9 @@ __global__ void __launch_bounds__(THREADS, 1) hc_wide_x_kernel(const __grid_cons
     if (tid == 0)
         for (int p = 0; p < WARPS; ++p) mbar_init(&dbars[p], 1);
     __syncthreads();
-    const bool inj = cn_issue(a, di, tid, smem, dbars, tms);
+    const bool inj = cn_issue(a, di, tid, smem, dbars, tms);   // (constant weights, ahead of the wait)
+    pdl_wait();
+    pdl_launch_dependents();
     CnXq xq;
     xq.qg = W.xq + (size_t) t0 * (D / 32) + hs * CN_XB;
     xq.qstride = D / 32;
@@ -1409,6 +1411,8 @@ __global__ void __launch_bounds__(THREADS, 1) hc_wide_x_kernel(const __grid_cons
 template <int MT>
 __global__ void __launch_bounds__(128) hc_wide_down_kernel(const int8_t* __restrict__ w8, WideArgs W, int T) {
     __shared__ float ex[4][MT][4][4][32];   // [chain][row tile][n tile][jj][lane]
+    pdl_wait();
+    pdl_launch_dependents();
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t4 = lane & 3;
     const int hs = blockIdx.z, r0 = blockIdx.x * 16 * MT, n0 = blockIdx.y * 32;
     const int8_t* wa = w8 + (size_t) (r0 + g) * D + hs * CN_W + 4 * t4;
@@ -1473,6 +1477,8 @@ __global__ void __launch_bounds__(128) hc_wide_down_kernel(const int8_t* __restr
 // token blockIdx.x: cn_lo's rs, lo and inject from the window's sums, and lo's q8_1 blocks (one row a thread: LR = THREADS)
 __global__ void __launch_bounds__(THREADS) hc_wide_lo_kernel(const __grid_constant__ HcLaunch L, WideArgs W) {
     __shared__ float rs_s[HC];
+    pdl_wait();
+    pdl_launch_dependents();
     const HcFusedArgs& a = L.a;
     const int k = blockIdx.x, tid = threadIdx.x;
     const float* cnp = W.cnp + (size_t) k * CN_HS * CN_ROWS;
@@ -1502,6 +1508,8 @@ __global__ void __launch_bounds__(THREADS) hc_wide_lo_kernel(const __grid_consta
 }
 // token blockIdx.x, columns [256 blockIdx.y, +256): the up epilogue's arithmetic on the logits in xn
 __global__ void __launch_bounds__(THREADS) hc_wide_mix_kernel(const __grid_constant__ HcLaunch L) {
+    pdl_wait();
+    pdl_launch_dependents();
     const HcFusedArgs& a = L.a;
     const int k = blockIdx.x, d = blockIdx.y * THREADS + threadIdx.x;
     float s = 0.0f;
@@ -1964,19 +1972,21 @@ static void hc_fused_read_wide(const HcFusedArgs& a, void* stream) {
     W.loq = reinterpret_cast<HcQ81*>(base + kWideXq + kWideCnp + kWideCns);
     const int T = a.T;
     // the x kernel's tile: the fewest waves of CTAs (one an SM) the window's whole tiles take, shared out over them evenly
+    // the programmatic launches lose at the windows whose tiles fill the GPU's SMs with a wave of each stage (measured at 64)
+    const PdlScope gate(pdl_state().on && (T <= 32 || T > 64), pdl_state().plain > 0);
     const int waves = (CN_HS * ((T + MAXT - 1) / MAXT) + d.sms - 1) / d.sms;
     const int tiles = std::max(1, waves * d.sms / CN_HS);
     const int XT = std::max(1, std::min(MAXT, (T + tiles - 1) / tiles));
     const int full = T / XT, rest = T - full * XT;
-    if (full > 0) kWideX[XT - 1]<<<dim3(CN_HS, (unsigned) full), THREADS, SMEM, s>>>(L, W, 0);
-    if (rest > 0) kWideX[rest - 1]<<<dim3(CN_HS, 1), THREADS, SMEM, s>>>(L, W, full * XT);
-    hc_wide_down_kernel<4><<<dim3(LR / 64, (unsigned) ((T + 31) / 32), CN_HS), 128, 0, s>>>(h.i8_down, W, T);
-    hc_wide_lo_kernel<<<dim3((unsigned) T), THREADS, 0, s>>>(L, W);
+    if (full > 0) launch_pdl(kWideX[XT - 1], dim3(CN_HS, (unsigned) full), dim3(THREADS), (size_t) SMEM, s, L, W, 0);
+    if (rest > 0) launch_pdl(kWideX[rest - 1], dim3(CN_HS, 1), dim3(THREADS), (size_t) SMEM, s, L, W, full * XT);
+    launch_pdl(hc_wide_down_kernel<4>, dim3(LR / 64, (unsigned) ((T + 31) / 32), CN_HS), dim3(128), (size_t) 0, s, (const int8_t*) h.i8_down, W, T);
+    launch_pdl(hc_wide_lo_kernel, dim3((unsigned) T), dim3(THREADS), (size_t) 0, s, L, W);
     constexpr int kUpCols = 320;   // native_i8row_mmvq's columns a call
     for (int c0 = 0; c0 < T; c0 += kUpCols)
         basalt::kernels::native_i8row_mmvq(h.i8_up, W.loq + (size_t) c0 * (LR / 32), h.xn + (size_t) c0 * D, LR, D,
                                            std::min(kUpCols, T - c0), stream);
-    hc_wide_mix_kernel<<<dim3((unsigned) T, N / THREADS), THREADS, 0, s>>>(L);
+    launch_pdl(hc_wide_mix_kernel, dim3((unsigned) T, N / THREADS), dim3(THREADS), (size_t) 0, s, L);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "hc_fused_read (wide): %s", cudaGetErrorString(e));
