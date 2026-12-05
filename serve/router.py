@@ -1,6 +1,6 @@
-"""Router: one Service per configured model, one model loaded at a time, requests picking theirs by name.
+"""Router: one model loaded at a time, with one or more Services for that model.
 
-A swap ends one engine process and starts the next. A request holds a turn from before its model is used until its reply
+A swap ends one model’s engine processes and starts the next model’s. A request holds a turn from before its model is used until its reply
 ends. Turns follow one rule, so mixed traffic cannot starve or thrash:
   * A request for the loaded model goes at once while nothing waits. Once a request for another model waits, later
     arrivals queue behind it, whatever their model.
@@ -15,6 +15,7 @@ first, and the RAM floor decide what stays parked; whatever cannot stay is ended
 from __future__ import annotations
 
 import collections
+import hashlib
 import threading
 import time
 
@@ -29,16 +30,39 @@ PARK_BUSY_WAIT_S = 3.0      # a model's last request may still be closing its bo
 GUARD_BEAT_S = 2.0          # how often the RAM floor is checked while models are parked
 
 
+POOL_SESSION_LIMIT = 1024
+POOL_PREFIX_LIMIT = 16
+POOL_PREFIX_CHARS = 4096
+
+
+def prefix_length(prompt: str, previous: str) -> int:
+    """Find the shared prefix, ignoring short incidental matches."""
+    if prompt == previous:
+        return len(prompt)
+    low, high = 32, min(len(prompt), len(previous))
+    if high < low or not previous.startswith(prompt[:low]):
+        return 0
+    while low < high:
+        middle = (low + high + 1) // 2
+        if previous.startswith(prompt[:middle]):
+            low = middle
+        else:
+            high = middle - 1
+    return low
+
+
 def gib(mib: int) -> str:
     return f"{mib / 1024:.1f} GiB"
 
 
 class Turn:
     """A request's place: waiting in the queue, then granted until it leaves. A preload holds nothing once granted."""
-    __slots__ = ("svc", "state", "error", "holds", "at")
+    __slots__ = ("svc", "state", "error", "holds", "at", "replica", "generation", "session", "prefix")
 
-    def __init__(self, svc, holds: bool = True):
+    def __init__(self, svc, holds: bool = True, *, generation: bool = False, session: bytes | None = None, prefix: str = ""):
         self.svc, self.holds, self.state, self.error, self.at = svc, holds, WAITING, None, time.time()
+        self.replica, self.generation, self.session = svc, generation, session
+        self.prefix = prefix[:POOL_PREFIX_CHARS]
 
 
 def load_failure(name: str, e: Exception) -> Exception:
@@ -50,18 +74,24 @@ def load_failure(name: str, e: Exception) -> Exception:
 
 
 class Router:
-    def __init__(self, services: list, cache_mib: int = 0, ram_floor_mib: int = 0, shared=None, registry=None):
+    def __init__(self, services: list, cache_mib: int = 0, ram_floor_mib: int = 0, shared=None, registry=None, *, pools=None):
         """`cache_mib` is the model cache's budget (0: off); `ram_floor_mib` the available RAM under which the least
         recently used parked model is ended. With a `registry` the services come later, one `add_service` each, while
         `shared` (the settings every model shares) is all the router has; without one the first service holds them."""
         self.services = list(services)
+        self.pools = pools or {}
+        self.engines = [r for s in self.services for r in self.replicas_for(s)]
+        self.primary = {r: s for s, replicas in self.pools.items() for r in replicas}
+        self.in_flight = collections.Counter()
+        self.pool_sessions = collections.defaultdict(collections.OrderedDict)
+        self.pool_prefixes = collections.defaultdict(lambda: collections.deque(maxlen=POOL_PREFIX_LIMIT))
         self.cache = ModelCache(cache_mib) if cache_mib else None
         self.ram_floor_mib = ram_floor_mib
         self.park_lock = threading.RLock()              # the cache's books and the engines it ends
         self.registry = registry                        # the models still to register, or None when all are here
         self.shared = shared if shared is not None else self.services[0]   # key, hosts, image sources, logs
         self._front = self.services[0] if self.services else None   # stands in for the model shown while none is loaded
-        self.current = self._front if len(self.services) == 1 else None
+        self.current = self._front if len(self.services) == 1 and not self.pools else None
         self.created = time.time()
         self.cv = threading.Condition()
         self.queue: collections.deque[Turn] = collections.deque()
@@ -75,6 +105,13 @@ class Router:
         self.stopping = False
         self.worker = None
         self.live = LiveRequests()                      # the running requests, for answer now
+
+    def replicas_for(self, svc):
+        return self.pools.get(svc, (svc,))
+
+    def load(self, svc) -> None:
+        for replica in self.replicas_for(svc):
+            replica.load()
 
     @property
     def front(self):
@@ -95,13 +132,17 @@ class Router:
         status = self.registry.status() if self.registry else {"checked": 0, "total": 0}
         return f"the server is starting: {status['checked']} of {status['total']} models checked; try again shortly"
 
-    def add_service(self, svc, index: int) -> None:
+    def add_service(self, svc, index: int, replicas=()) -> None:
         """Register the model of slot `index`: from now on requests are served by it."""
         with self.cv:
+            if replicas:
+                self.pools[svc] = replicas
+                self.primary.update((r, svc) for r in replicas)
+            self.engines.extend(self.replicas_for(svc))
             self.services.append(svc)
             if self._front is None:
                 self._front = svc
-            if not self.multi:
+            if not self.multi and svc not in self.pools:
                 self.current = svc
         self.registry.ready(index, svc)
 
@@ -148,12 +189,17 @@ class Router:
 
     def _row(self, svc) -> dict:
         model = svc.model_entry()
+        if svc in self.pools and any(r.loading for r in self.pools[svc]):
+            model["status"] = {"value": "loading"}
+        elif svc in self.pools and any(r.loaded() for r in self.pools[svc]):
+            model["status"] = {"value": "loaded"}
         why = self.errors.get(id(svc))
         if why and model["status"]["value"] == "unloaded":
             model["status"] = {"value": "failed", "error": why}
         if self.cache is not None:
             with self.park_lock:
-                model["parked_mib"] = self.cache.held_mib(svc) if svc in self.cache else None
+                held = [self.cache.held_mib(r) for r in self.replicas_for(svc) if r in self.cache]
+                model["parked_mib"] = sum(held) if held else None
         return model
 
     def starting_frame(self) -> dict:
@@ -173,6 +219,20 @@ class Router:
     def metrics(self, svc, include_slots: bool = False, *, model_queue: bool = False) -> dict:
         """Include the router queue for the console or only this model's turns for its Prometheus series."""
         m = svc.metrics(include_slots=True) if include_slots else svc.metrics()
+        if svc in self.pools:
+            replicas = [m, *(r.metrics() for r in self.pools[svc][1:])]
+            live = [r["live"] for r in replicas]
+            m = {**m, "live": dict(m["live"])}
+            m["replicas"] = [{"gpu": r.gpu_index, "state": state["state"], "queued": state["queued"],
+                              "tok_s": state["tok_s"], "load": state["load"]}
+                             for r, state in zip(self.pools[svc], live)]
+            states = ("generating", "reading", "loading", "idle", "asleep", "unloaded")
+            lead = min(live, key=lambda r: states.index(r["state"]))
+            m["live"].update(lead)
+            m["live"]["queued"] = sum(r["queued"] for r in live)
+            m["live"]["queue"] = [q for r in live for q in r["queue"]]
+            rates = [r["tok_s"] for r in live if r["tok_s"] is not None]
+            m["live"]["tok_s"] = round(sum(rates), 1) if rates else None
         now = time.time()
         with self.cv:
             waiting = [{"api": None, "model": t.svc.model, "prompt_tokens": None, "waited_s": round(now - t.at, 1)}
@@ -182,17 +242,18 @@ class Router:
         startup = {"startup": self.registry.status()} if self.registry is not None else {}
         return {**m, "models": self.models(), "swap": self.swap_status(), **startup}
 
-    def join(self, svc) -> Turn:
-        """Take a turn for `svc`: granted at once when its model is loaded and nothing waits, else queued."""
-        turn = Turn(svc)
+    def join(self, svc, *, generation: bool = False, session: str | None = None, prefix: str = "") -> Turn:
+        """Take a turn for a model. Select the generation replica when the turn is granted."""
+        key = hashlib.blake2b(session.encode("utf-8", "surrogatepass"), digest_size=16).digest() if (
+            session and svc in self.pools) else None
+        turn = Turn(svc, generation=generation, session=key, prefix=prefix)
         with self.cv:
             if self.stopping:
                 turn.state, turn.error = FAILED, EngineDied("the server is stopping")
             elif self.external_sleep is not None or self._sleep_control:
                 turn.state, turn.error = FAILED, GpuBusy("GPU control is held; POST /wake before using the model")
             elif self.current is svc and not self.swap and not self._unloading and not self.queue:
-                turn.state = GRANTED
-                self.running += 1
+                self._grant(turn)
             else:
                 self.queue.append(turn)
                 self._start_worker()
@@ -221,6 +282,8 @@ class Router:
         with self.cv:
             if turn.state == GRANTED and turn.holds:
                 self.running -= 1
+                if turn.generation and turn.svc in self.pools:
+                    self.in_flight[turn.replica] -= 1
             elif turn.state == WAITING:
                 self.queue.remove(turn)
             turn.state = LEFT
@@ -235,11 +298,11 @@ class Router:
                 turn.state, turn.error = FAILED, EngineDied("the server is stopping")
             self.queue.clear()
             self.cv.notify_all()
-        for svc in self.services:
+        for svc in self.engines:
             svc.stop()
         with self.cv:
             self.cv.wait_for(lambda: not self._sleep_control)
-        for svc in self.services:
+        for svc in self.engines:
             if svc.external_sleep:
                 with svc.fifo:
                     if getattr(svc.engine, "asleep", False) is True:
@@ -247,7 +310,7 @@ class Router:
         if self.cache is not None:                      # the loaded model ends first: a parked one gets its VRAM back to exit
             with self.park_lock:
                 parked = self.cache.keys()
-            for svc in ([current] if current else []) + parked:
+            for svc in list(self.replicas_for(current) if current else ()) + parked:
                 close = getattr(svc.engine, "close", None)
                 if close is not None:
                     close()
@@ -258,16 +321,32 @@ class Router:
         with self.cv:
             if self.stopping or self.swap or self._unloading or self.running or self.queue:
                 return "busy"
-            if self.multi and self.external_sleep is None and self.current is None:
+            if (self.multi or self.pools) and self.external_sleep is None and self.current is None:
                 return "not loaded"
             svc = self.external_sleep or self.current or self.front
             self._sleep_control = True
             self._unloading = svc
         try:
+            replicas = self.replicas_for(svc)
+            result = "not loaded"
             if wake:
-                result = svc.wake()
+                for replica in replicas:
+                    result = replica.wake()
+                    if result != "awake":
+                        break
             else:
-                result = svc.sleep(external=True)
+                results = []
+                try:
+                    for replica in replicas:
+                        results.append(replica.sleep(external=True))
+                        if results[-1] not in ("asleep", "not loaded"):
+                            break
+                    result = results[-1] if results[-1] not in ("asleep", "not loaded") else (
+                        "asleep" if "asleep" in results else "not loaded")
+                finally:
+                    if svc in self.pools and result != "asleep":
+                        for replica in replicas:
+                            replica.external_sleep = False
             with self.cv:
                 if result == "asleep":
                     self.external_sleep = svc
@@ -277,7 +356,7 @@ class Router:
             return result
         finally:
             with self.cv:
-                if svc.external_sleep:
+                if any(r.external_sleep for r in self.replicas_for(svc)):
                     self.external_sleep = svc
                 self._sleep_control = False
                 self._unloading = None
@@ -285,6 +364,9 @@ class Router:
 
     def unload(self, svc, idle_for: float | None = None) -> str:
         """Unload `svc`: evict a parked model without waking it; else stop its engine and clear `current`."""
+        primary = self.primary.get(svc, svc)
+        if primary in self.pools:
+            return self._unload_pool(primary, svc, idle_for)
         if not self.multi:
             return svc.unload(idle_for=idle_for)
         if not hasattr(svc.engine, "unload"):
@@ -293,7 +375,7 @@ class Router:
         with self.cv:
             if self.swap is not None and (self.swap["svc"] is svc or self.current is svc):
                 return "busy"
-            if self._unloading is svc or any(t.svc is svc for t in self.queue):
+            if self._unloading or any(t.svc is svc for t in self.queue):
                 return "busy"
             if self.current is svc:
                 if self.running > 0:
@@ -327,13 +409,47 @@ class Router:
                 return "busy"
         return "not loaded"
 
+    def _unload_pool(self, primary, svc, idle_for) -> str:
+        replicas = (svc,) if idle_for is not None else self.pools[primary]
+        with self.cv:
+            if self.swap or self._unloading or (self.current is primary and self.running) or any(
+                    t.svc is primary for t in self.queue):
+                return "busy"
+            if idle_for is not None and self.current is not primary:
+                return "not loaded"
+            self._unloading = primary
+        results = []
+        try:
+            if self.cache is not None and idle_for is None:
+                with self.park_lock:
+                    self.prune()
+                    for replica in replicas:
+                        if replica in self.cache:
+                            self._evict(replica, "unloaded")
+                            results.append("unloaded")
+            results.extend(replica.unload(idle_for=idle_for) for replica in replicas)
+            if "busy" in results:
+                return "busy"
+            return "unloaded" if "unloaded" in results else "not loaded"
+        finally:
+            with self.cv:
+                if idle_for is None and self.current is primary and all(not r.loaded() for r in replicas):
+                    self.current = None
+                self._unloading = None
+                self.cv.notify_all()
+
     def vram(self, reserve_mib):
         """POST /v1/vram: the reserve is the machine's, so a model loaded later applies it too."""
         active = self.shown()
-        for svc in self.services:
-            if svc is not active:
+        replicas = self.replicas_for(active)
+        for svc in self.engines:
+            if svc not in replicas:
                 svc.vram_reserve = reserve_mib
-        return active.vram(reserve_mib)
+        result = active.vram(reserve_mib)
+        if active in self.pools:
+            return {**result, "replicas": [{"gpu": r.gpu_index, **(result if r is active else r.vram(reserve_mib))}
+                                          for r in replicas]}
+        return result
 
     def trace(self):
         """POST /v1/trace: the shown model's flight recorder dump."""
@@ -344,9 +460,9 @@ class Router:
         current = getattr(self.shared, "telemetry", None)
         if current is None or current.stopped():
             from serve.util.telemetry import Telemetry
-            cards = list(dict.fromkeys(i for svc in self.services for i in (getattr(svc, "gpu_indices", None) or [0])))
+            cards = list(dict.fromkeys(i for svc in self.engines for i in (getattr(svc, "gpu_indices", None) or [0])))
             sampler = Telemetry(extra=lambda: self.shown().telemetry_extra(), gpu_indices=cards)
-            for svc in [*self.services, self.shared]:
+            for svc in [*self.engines, self.shared]:
                 svc.telemetry = sampler
 
     def stop_telemetry(self) -> None:
@@ -359,12 +475,44 @@ class Router:
             self.worker = threading.Thread(target=self._run, daemon=True, name="router")
             self.worker.start()
 
+    def _grant(self, turn: Turn) -> None:
+        replicas = self.pools.get(turn.svc)
+        if replicas and turn.generation:
+            least = min(replicas, key=self.in_flight.__getitem__)
+            preferred = None
+            if turn.session:
+                sessions = self.pool_sessions[turn.svc]
+                preferred = sessions.get(turn.session)
+            elif turn.prefix:
+                def affinity(replica):
+                    length = max((prefix_length(turn.prefix, p) for p in self.pool_prefixes[replica]), default=0)
+                    return length, -self.in_flight[replica]
+
+                best, candidate = max(((affinity(r), r) for r in replicas), key=lambda item: item[0])
+                if best[0]:
+                    preferred = candidate
+            turn.replica = least
+            if preferred is not None and self.in_flight[preferred] < self.in_flight[least] + 2:
+                turn.replica = preferred
+            if turn.session:
+                sessions[turn.session] = turn.replica
+                sessions.move_to_end(turn.session)
+                if len(sessions) > POOL_SESSION_LIMIT:
+                    sessions.popitem(last=False)
+            elif turn.prefix:
+                recent = self.pool_prefixes[turn.replica]
+                if turn.prefix in recent:
+                    recent.remove(turn.prefix)
+                recent.append(turn.prefix)
+            self.in_flight[turn.replica] += 1
+        turn.state = GRANTED
+        self.running += bool(turn.holds)
+
     def _grant_batch(self, svc) -> None:
         """Every queued request for `svc` goes now. Caller holds the lock."""
         for turn in [t for t in self.queue if t.svc is svc]:
             self.queue.remove(turn)
-            turn.state = GRANTED
-            self.running += bool(turn.holds)
+            self._grant(turn)
         self.cv.notify_all()
 
     def _fail_batch(self, svc, error: Exception) -> None:
@@ -405,36 +553,52 @@ class Router:
     def _swap(self, old, new, waiting: int) -> Exception | None:
         """End `old` (park it, with a cache), start `new` (wake it, when parked); the failure, or None."""
         t = time.time()
-        waking, parked_mib = False, 0
+        replicas = self.replicas_for(new)
+        parked = {}
         if self.cache is not None:
             with self.park_lock:
                 self.prune()
-                if new in self.cache:
-                    parked_mib = self.cache.take(new)
-                    waking = True
-        new.load_kind, new.loading = "wake" if waking else "weights", True    # the status routes show the load from now on
-        if hasattr(new.engine, "load_status"):
-            new.engine.load_status = {}
+                parked = {r: self.cache.take(r) for r in replicas if r in self.cache}
+        for replica in replicas:
+            replica.load_kind, replica.loading = "wake" if replica in parked else "weights", True
+            if hasattr(replica.engine, "load_status"):
+                replica.engine.load_status = {}
+        loaded = []
         try:
             print(f"[server] {f'swap {old.model} ->' if old else 'loading'} {new.model} ({waiting} waiting)", flush=True)
             if old is not None:
-                if self.cache is not None:
-                    self._park(old)
-                else:
-                    old.swap_out()                      # at its QUIT the engine spills its conversations to disk
+                for replica in self.replicas_for(old):
+                    if self.cache is not None:
+                        if replica.loaded():
+                            self._park(replica)
+                    else:
+                        replica.swap_out()               # at QUIT the engine spills its conversations to disk
                 with self.cv:
                     self.current = None
                     self.swap["phase"] = "loading"
-            new.load()
-        except Exception as e:  # noqa: BLE001 - any failure ends in the batch's error, and the server stays up for the others
+            for replica in replicas:
+                replica.load()
+                loaded.append(replica)
+                replica.loading = False
+        except Exception as e:  # noqa: BLE001 - fail the waiting batch and leave the other models servable
             print(f"[server] error: {new.model} did not load: {e}", flush=True)
-            if waking and getattr(new.engine, "asleep", False) is True:     # a wake that was refused leaves it parked
+            if parked:
                 with self.park_lock:
-                    self.cache.add(new, new.held_mib() or parked_mib)
+                    for replica, mib in parked.items():
+                        if getattr(replica.engine, "asleep", False) is True:
+                            self.cache.add(replica, replica.held_mib() or mib)
+            for replica in loaded:
+                try:
+                    replica.swap_out()
+                except Exception as cleanup:
+                    print(f"[server] warning: ending {new.model} replica failed ({cleanup})", flush=True)
+                    with self.cv:
+                        self.current = new
             return e
         finally:
-            new.loading = False
-        print(f"[server] swap: {new.model} {'woke' if waking else 'ready'} in {time.time() - t:.1f} s", flush=True)
+            for replica in replicas:
+                replica.loading = False
+        print(f"[server] swap: {new.model} {'woke' if len(parked) == len(replicas) else 'ready'} in {time.time() - t:.1f} s", flush=True)
         return None
 
     def _park(self, svc) -> None:

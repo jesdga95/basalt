@@ -30,13 +30,17 @@ inline uint64_t kv_k8v5_bytes_per_head(int64_t head_dim) {
 }
 
 /// Append the (already rotated) cell at step[kStepPos]. Graph-capturable: the position and page come from device
-/// memory, as for every other capturable QSA kernel.
+/// memory, as for every other capturable QSA kernel. When `hk_q80`/`hv_q51` are non-null (KV streaming), the host
+/// copy is always written at the identity row and the slot only when resident.
 void kv_append_k8v5_step(uint8_t* k_q80, uint8_t* v_q51, const int32_t* page_table, const int32_t* step,
-                         const float* kcur, const float* vcur, const QsaShapes& s, void* stream);
+                         const float* kcur, const float* vcur, const QsaShapes& s, void* stream,
+                         uint8_t* hk_q80 = nullptr, uint8_t* hv_q51 = nullptr);
 
 /// The prompt path: T consecutive (rotated) cells from pos0; K/V [T, n_head_kv, head_dim].
 void kv_append_k8v5(uint8_t* k_q80, uint8_t* v_q51, const int32_t* page_table, int64_t pos0, int64_t T,
-                    const float* K, const float* V, const QsaShapes& s, void* stream);
+                    const float* K, const float* V, const QsaShapes& s, void* stream,
+                    uint8_t* hk_q80 = nullptr, uint8_t* hv_q51 = nullptr,
+                    uint8_t* sk_q80 = nullptr, uint8_t* sv_q51 = nullptr);
 
 /// Gather step[kStepWidth] cells named by `ids` into FP16 scratch [id][kv_head][head_dim] (still rotated: K from its
 /// Q8_0 blocks, V from its Q5_1 blocks).

@@ -41,10 +41,13 @@ inline std::pair<int64_t, int64_t> one_card_chunks(int64_t tokens, int64_t cap, 
     int64_t head = 0;
     if (head_ok && tokens > cap && tokens >= 2 * head_chunk && cap > head_chunk) {
         const int64_t rem = tokens - head_chunk, parts = (rem + cap - 1) / cap;
-        want = grid_chunk((rem + parts - 1) / parts, cap);
-        head = head_chunk;
+        const int64_t tail_want = grid_chunk((rem + parts - 1) / parts, cap);
+        // keep the original balanced chunk when head_chunk is not smaller than the tail chunk
+        if (tail_want > head_chunk) {
+            want = tail_want;
+            head = head_chunk;
+        }
     }
-    if (head >= want) head = 0;
     return {want, head};
 }
 

@@ -770,7 +770,7 @@ __device__ __forceinline__ void tail_scale(float (&s)[NC], float sc) {
 // The formats of each role, one list each so a type cannot be in one switch and missing from another.  Every
 // entry is a kernel template for each CUDA architecture of the build, hence two lists rather than one.
 #define GU_FMTS(X) X(16) X(17) X(18) X(19) X(21) X(22) X(23) X(29) X(42) X(10) X(11) X(12) X(13) X(14) X(6) X(8) X(39) X(40) X(46)
-#define D_FMTS(X) X(10) X(11) X(12) X(14) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(42) X(7) X(6) X(8) X(39) X(40) X(46)
+#define D_FMTS(X) X(10) X(11) X(12) X(13) X(14) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(42) X(7) X(6) X(8) X(39) X(40) X(46)
 #define MMVQ_FMTS(X) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(42) X(10) X(11) X(12) X(13) X(7) X(6) X(8) X(39) X(40) X(46)
 
 __device__ __forceinline__ float warp_sum(float v) {
@@ -3571,9 +3571,14 @@ void iq_embed_rows(int t, const void* table, size_t row_bytes, const int32_t* to
     if (n_tok <= 0) return;
     if (n_embd % 256 != 0 || !embed_type_supported(t)) { basalt::log::error("basalt", "iq_embed_rows: bad arguments"); std::exit(1); }
     if (hot == nullptr) n_hot = 0;
-    embed_rows_kernel<<<dim3((unsigned) (n_embd / 256), (unsigned) n_tok), 32, 0, (cudaStream_t) stream>>>(
-        t, (const uint8_t*) table, (const uint8_t*) hot, n_hot, row_bytes, tokens, n_embd, out);
-    check("iq_embed_rows");
+    constexpr int64_t max_grid_y = 65535;
+    for (int64_t first = 0; first < n_tok; first += max_grid_y) {
+        const int64_t rows = std::min(max_grid_y, n_tok - first);
+        embed_rows_kernel<<<dim3((unsigned) (n_embd / 256), (unsigned) rows), 32, 0, (cudaStream_t) stream>>>(
+            t, (const uint8_t*) table, (const uint8_t*) hot, n_hot, row_bytes, tokens + first, n_embd,
+            out + (size_t) first * n_embd);
+        check("iq_embed_rows");
+    }
 }
 
 void iq_dequant_f32(int t, const void* src, int64_t n, float* dst, void* stream) {

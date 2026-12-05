@@ -4,6 +4,7 @@
 #include "basalt/kernels/packed_byte.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_k8v5.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_seg.hpp"
 #include "basalt/kernels/kv_fp4.cuh"
 
 #include <cuda_fp16.h>
@@ -46,6 +47,13 @@ void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int3
         case kMoeShape: q4_moe::qsa_decode_attn_batch(q, pools, ids, steps, cap, s, scratch, attn, n_q, stream); break;
         case kA3bShape: q4_moe::qsa_decode_attn_batch(q, pools, ids, steps, cap, s, scratch, attn, n_q, stream); break;
         default: q4_flash::qsa_decode_attn_batch(q, pools, ids, steps, cap, s, scratch, attn, n_q, stream);
+    }
+}
+void qsa_decode_attn_seg_k8v5(const float* q, const QsaSegTable& t, const int32_t* ids, const int32_t* steps, int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream) {
+    switch (shape_index()) {
+        case kMoeShape: q4_moe::qsa_decode_attn_seg_k8v5(q, t, ids, steps, cap, s, scratch, attn, n_q, stream); break;
+        case kA3bShape: q4_moe::qsa_decode_attn_seg_k8v5(q, t, ids, steps, cap, s, scratch, attn, n_q, stream); break;
+        default: q4_flash::qsa_decode_attn_seg_k8v5(q, t, ids, steps, cap, s, scratch, attn, n_q, stream);
     }
 }
 uint64_t qsa_decode_attn_scratch_floats(int64_t cap, const QsaShapes& s) {

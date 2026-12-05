@@ -97,7 +97,8 @@ class Service:
         return {"id": self.model, "object": "model", "created": int(self.started_at), "owned_by": "basalt",
                 "status": {"value": value},
                 "asleep": getattr(self.engine, "asleep", False) is True,
-                "meta": {"n_ctx": self.engine.max_context},
+                "meta": {"n_ctx": self.engine.max_context or getattr(self.engine, "known_ctx", 0)
+                         or getattr(self.engine, "configured_ctx", 0)},
                 "architecture": {"input_modalities": ["text", "image"] + (["video"] if self.video_on() else [])
                                  if self.vision is not None else ["text"],
                                  "output_modalities": ["text"]}}
@@ -217,6 +218,7 @@ class Service:
         self.started_at = time.time()
         self.status_lock = threading.Lock()
         self.monitor = Monitor(self)
+        self.accounting = self
         self.live_lock = threading.Lock()               # one combined live line per LIVE_EVERY_S, whichever request is first
         self.live_at = 0.0
         # GPU sharing, all off by default: idle unload seconds, min free VRAM to load, a command run before loading
@@ -232,6 +234,14 @@ class Service:
         self.force_call_on_reopen = False                # tools offered, no call or answer yet, and the model opens a second thinking block: close it and force a call
         self.anthropic_think_unasked = True               # "anthropic_thinking": "on_request" -> False
         self._stop_ids = None
+
+    def share_model_state(self, primary: Service) -> None:
+        """Share request bookkeeping across replicas of one model."""
+        self.accounting = primary
+        self.status_lock = primary.status_lock
+        self.history = primary.history
+        self.monitor = primary.monitor
+        self.request_ctx = primary.request_ctx
 
     def loaded(self) -> bool:
         return not hasattr(self.engine, "alive") or self.engine.alive()
@@ -1096,6 +1106,7 @@ class Service:
 
     def metrics(self, include_slots: bool = False) -> dict:
         """GET /metrics: engine facts, live state, recent requests, hardware and speed history."""
+        account = self.accounting
         with self.status_lock:
             s = dict(self.status)
             if self.live_reqs:                          # parallel: the newest request
@@ -1103,10 +1114,10 @@ class Service:
             # parallel: generating while any slot decodes, though the newest request may still wait or read
             decoding = any(st.get("first_token") is not None for st, _ in self.live_reqs.values())
             hist = list(self.history)
-            totals = {"since": int(self.started_at), "requests": self.requests_done, **self.totals}
+            totals = {"since": int(account.started_at), "requests": account.requests_done, **account.totals}
             from serve.totals import totals_with_cost
-            totals_with_cost(totals, self.cost_input_per_million, self.cost_output_per_million,
-                             self.cost_cache_write_per_million, self.cost_cache_hit_per_million)
+            totals_with_cost(totals, account.cost_input_per_million, account.cost_output_per_million,
+                             account.cost_cache_write_per_million, account.cost_cache_hit_per_million)
         busy = bool(s.get("busy"))
         if self.loading:
             state = "loading"
@@ -1153,7 +1164,7 @@ class Service:
     def prom_snapshot(self) -> dict:
         """Thread-safe snapshot of Prometheus counters and latency histograms."""
         with self.status_lock:
-            return self.prom.snapshot()
+            return self.accounting.prom.snapshot()
 
     def _drop_stale_best(self) -> None:
         """A best is a fact about the engine that produced it: a restarted engine (another model, other flags, a
@@ -1597,7 +1608,7 @@ class Service:
         return now
 
     def run(self, ids, thinking, tools, max_new, sampling, cancel, force=None, session=None,
-            live=None, stream_tools: bool = True) -> Iterator[tuple[str, object]]:
+            live=None, stream_tools: bool = True, pin_session: bool = False) -> Iterator[tuple[str, object]]:
         """Yield ("event", Event) as text arrives, ("ping", None) as heartbeat, then ("done", {...}).
         `force`: the opening of the call the reply must make (see prepare). `live` (serve.live.LiveRequest): the state
         this updates, and the answer-now signal that closes the thinking at its next clean point. A request with
@@ -1801,6 +1812,8 @@ class Service:
                         capped = bool(budget) and may_think and budget - thought < cap
                         if capped:
                             cap = max(1, budget - thought)
+                        if pin_session:
+                            more = {**more, "pin_session": True}
                         gen = self.engine.generate(prompt, cap, sampling, cancel, embeddings=emb,
                                                    session=session, **more) if emb \
                             else self.engine.generate(prompt, cap, sampling, cancel, session=session, **more)
@@ -2179,19 +2192,20 @@ class Service:
                                 if last.get("offloaded") is not None and routed else None
                             ssd_share = round(last["file_reads"] / routed, 3) if last.get("file_reads") and routed else None
                             seen = prompt_tokens_seen(len(ids), last)   # less than len(ids) when cancelled mid-read
-                            self.requests_done += 1
+                            account = self.accounting
+                            account.requests_done += 1
                             for key, add in (("prompt", seen), ("reused", last.get("reused") or 0), ("written", n),
                                              ("prompt_ms", last.get("prompt_ms") or 0.0),
                                              ("decode_ms", last.get("decode_ms") or 0.0)):
-                                self.totals[key] += add
-                            self._save_totals()
+                                account.totals[key] += add
+                            account._save_totals()
                             if st.get("slot") is not None:
                                 self.slot_last[st["slot"]] = {"ctx": seen + n, "offered": last.get("drafts_offered"),
                                                               "accepted": last.get("drafts_accepted"), "at": time.time()}
                             ft = st.get("first_token")
                             ttft = ft - st["started"] if ft and st.get("started") else None
                             now_done = time.time()
-                            self.prom.record(
+                            account.prom.record(
                                 finish=finish,
                                 ttft_s=(ft - arrived) if ft else None,
                                 duration_s=now_done - arrived,
@@ -2201,7 +2215,7 @@ class Service:
                             windows, window_tokens = st.get("windows") or 0, st.get("window_tokens") or 0
                             dl = window_tokens / windows if windows else None
                             self.history.append({
-                                "id": f"r_{self.requests_done:04d}", "path": path, "slot": self._slot_of(st),
+                                "id": f"r_{account.requests_done:04d}", "path": path, "slot": self._slot_of(st),
                                 "time": started, "duration_s": round(now_done - started, 1), "finish": finish,
                                 "prompt_tokens": seen, "reused": last.get("reused"), "output_tokens": n,
                                 "prompt_ms": last.get("prompt_ms"),
@@ -2457,11 +2471,13 @@ class Service:
                             ssd_share = round(last["file_reads"] / routed, 3) \
                                 if last.get("file_reads") and routed else None
                             seen = prompt_tokens_seen(len(ids), last)
-                            self.requests_done += 1
+                            account = self.accounting
+                            account.requests_done += 1
                             for key, add in (("prompt", seen), ("reused", last.get("reused") or 0), ("written", n),
                                              ("prompt_ms", last.get("prompt_ms") or 0.0),
                                              ("decode_ms", last.get("decode_ms") or 0.0)):
-                                self.totals[key] += add
+                                account.totals[key] += add
+                            account._save_totals()
                             if st.get("slot") is not None:
                                 self.slot_last[st["slot"]] = {"ctx": seen + n, "offered": last.get("drafts_offered"),
                                                               "accepted": last.get("drafts_accepted"),
@@ -2471,7 +2487,7 @@ class Service:
                             windows, window_tokens = st.get("windows") or 0, st.get("window_tokens") or 0
                             dl = window_tokens / windows if windows else None
                             self.history.append({
-                                "id": f"r_{self.requests_done:04d}", "path": path, "slot": self._slot_of(st),
+                                "id": f"r_{account.requests_done:04d}", "path": path, "slot": self._slot_of(st),
                                 "time": started, "duration_s": round(time.time() - started, 1), "finish": finish,
                                 "prompt_tokens": seen, "reused": last.get("reused"), "output_tokens": n,
                                 "prompt_ms": last.get("prompt_ms"),

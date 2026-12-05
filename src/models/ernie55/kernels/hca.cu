@@ -1145,7 +1145,235 @@ __global__ void attn_split_combine_kernel(const float* __restrict__ part, int n_
     }
 }
 
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+
+// Tensor-Core FP16 MMA split-KV HCA decode attention: one 256-thread block per (32-head tile, split s, token t).
+// Shares each 32-key KV tile across 32 query heads (4x fewer KV loads than the 8-head scalar split kernel) and
+// writes unnormalized (m, l, acc[512]) partials for attn_split_combine_kernel. CUDA-graph & PDL safe.
+constexpr size_t split_mma512_smem() {
+    constexpr int M = 16 * kMmaG;
+    return (size_t) (M * kMmaLd + kMmaCells * kMmaLd + M * kMmaPLd) * sizeof(uint16_t)
+         + (size_t) (2 * M * kMmaCells + 3 * M) * sizeof(float);
+}
+
+template <bool FP8>
+__global__ void __launch_bounds__(256) hca_attention_split_mma512_kernel(
+    const float* __restrict__ q, const uint8_t* __restrict__ comp_cache, const uint8_t* __restrict__ win_cache,
+    const float* __restrict__ kv_rot, const float* __restrict__ attn_sink, const int32_t* __restrict__ pos,
+    int n_heads, int win_size, int win_cap, int ratio, int n_split, float* __restrict__ part) {
+    bk::pdl_wait();
+    extern __shared__ __align__(16) unsigned char smraw[];
+    constexpr int W = 512, M = 16 * kMmaG;
+    uint16_t* qh = (uint16_t*) smraw;
+    uint16_t* ks = qh + M * kMmaLd;
+    uint16_t* ph = ks + kMmaCells * kMmaLd;
+    float* sp = (float*) (ph + M * kMmaPLd);   // [2][M][32]
+    float* alpha_s = sp + 2 * M * 32;
+    float* l_s = alpha_s + M;
+    float* m_s = l_s + M;
+
+    const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
+    const int h0 = blockIdx.x * M;
+    const int s = blockIdx.y;
+    const int t = blockIdx.z;
+    const int p = pos[t], pos0 = pos[0];
+    const int n_comp = (p + 1) / ratio;
+    const int win_start = p - (win_size - 1) > 0 ? p - (win_size - 1) : 0;
+    const int n_pos = n_comp + (p - win_start + 1);
+    const int chunk = (n_pos + n_split - 1) / n_split;
+    const int i0 = s * chunk;
+    const int i1 = min(n_pos, i0 + chunk);
+
+    if (i0 >= i1) {
+        if (tid < M) {
+            const int gh = h0 + tid;
+            if (gh < n_heads) {
+                float* dst = part + (((size_t) t * n_heads + gh) * n_split + s) * kAttnPartFloats;
+                dst[0] = (s == 0) ? attn_sink[gh] : -INFINITY;
+                dst[1] = (s == 0) ? 1.0f : 0.0f;
+            }
+        }
+        return;
+    }
+
+    for (int i = tid; i < M * W; i += 256) {
+        const int h = i / W, e = i - h * W;
+        const int gh = h0 + h;
+        const float v = gh < n_heads ? q[((size_t) t * n_heads + gh) * W + e] : 0.0f;
+        qh[h * kMmaLd + e] = __half_as_ushort(f32_to_h_clamped(v * kHcaScale512));
+    }
+
+    float m[2 * kMmaG], l[2 * kMmaG];
+#pragma unroll
+    for (int hh = 0; hh < 2 * kMmaG; ++hh) {
+        const int h = w * 2 * kMmaG + hh;
+        const int gh = h0 + h;
+        m[hh] = (s == 0 && gh < n_heads) ? attn_sink[gh] : -INFINITY;
+        l[hh] = (s == 0) ? 1.0f : 0.0f;
+    }
+    if (tid < M) {
+        const int gh = h0 + tid;
+        m_s[tid] = (s == 0 && gh < n_heads) ? attn_sink[gh] : -INFINITY;
+        l_s[tid] = (s == 0) ? 1.0f : 0.0f;
+    }
+
+    float acc[8 * kMmaG][4];
+#pragma unroll
+    for (int j = 0; j < 8 * kMmaG; ++j) acc[j][0] = acc[j][1] = acc[j][2] = acc[j][3] = 0.0f;
+
+    const int id = lane >> 3, r8 = lane & 7, rg = w % kMmaG, dq = w / kMmaG;
+    const int kh = (w / kMmaG) & 1, cp = w / (2 * kMmaG);
+    constexpr int kPer = kMmaCells * (W / 8) / 256;
+    uint4 pre[kPer];
+    auto fetch = [&](int j0) {
+        const int tn = min(kMmaCells, i1 - j0);
+#pragma unroll
+        for (int k = 0; k < kPer; ++k) {
+            const int i = tid + k * 256, c = i / (W / 8), ch = i - c * (W / 8);
+            pre[k] = make_uint4(0, 0, 0, 0);
+            if (c < tn) {
+                const int j = j0 + c;
+                if (j < n_comp) {
+                    pre[k] = fetch_row8<FP8>(comp_cache, (size_t) j, ch);
+                } else {
+                    const int jp = win_start + (j - n_comp);
+                    if (kv_rot && jp >= pos0) pre[k] = fetch_f32_8(kv_rot + (size_t) (jp - pos0) * W, ch);
+                    else pre[k] = fetch_row8<FP8>(win_cache, (size_t) (jp % win_cap), ch);
+                }
+            }
+        }
+    };
+
+    fetch(i0);
+    for (int j0 = i0; j0 < i1; j0 += kMmaCells) {
+        const int tn = min(kMmaCells, i1 - j0);
+        __syncthreads();
+#pragma unroll
+        for (int k = 0; k < kPer; ++k) {
+            const int i = tid + k * 256, c = i / (W / 8), ch = i - c * (W / 8);
+            *reinterpret_cast<uint4*>(ks + c * kMmaLd + ch * 8) = pre[k];
+        }
+        __syncthreads();
+        if (j0 + kMmaCells < i1) fetch(j0 + kMmaCells);
+
+        {
+            float c[kMmaG][4];
+#pragma unroll
+            for (int nt = 0; nt < kMmaG; ++nt) c[nt][0] = c[nt][1] = c[nt][2] = c[nt][3] = 0.0f;
+#pragma unroll
+            for (int kk = 0; kk < 8; ++kk) {
+                const int kb = (kh * 16 + kk * 2) * 16;
+                uint32_t b[kMmaG][4];
+#pragma unroll
+                for (int nt = 0; nt < kMmaG; ++nt)
+                    ldsm4(b[nt], ks + ((cp * kMmaG + nt) * 8 + r8) * kMmaLd + kb + id * 8);
+#pragma unroll
+                for (int s2 = 0; s2 < 2; ++s2) {
+                    const int kd = kb + s2 * 16;
+                    uint32_t ah[4];
+                    ldsm4(ah, qh + (rg * 16 + (id & 1) * 8 + r8) * kMmaLd + kd + (id >> 1) * 8);
+#pragma unroll
+                    for (int nt = 0; nt < kMmaG; ++nt) mma16816h(c[nt], ah, b[nt][2 * s2], b[nt][2 * s2 + 1]);
+                }
+            }
+            const int row = rg * 16 + (lane >> 2);
+#pragma unroll
+            for (int nt = 0; nt < kMmaG; ++nt) {
+                const int col = (cp * kMmaG + nt) * 8 + (lane & 3) * 2;
+                sp[(kh * M + row) * 32 + col] = c[nt][0];
+                sp[(kh * M + row) * 32 + col + 1] = c[nt][1];
+                sp[(kh * M + row + 8) * 32 + col] = c[nt][2];
+                sp[(kh * M + row + 8) * 32 + col + 1] = c[nt][3];
+            }
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int hh = 0; hh < 2 * kMmaG; ++hh) {
+            const int h = w * 2 * kMmaG + hh;
+            const bool valid = lane < tn;
+            const float sc = valid ? sp[h * 32 + lane] + sp[(M + h) * 32 + lane] : -INFINITY;
+            const float mx = warp_max(sc);
+            const float nm = fmaxf(m[hh], mx);
+            const float alpha = (nm > -INFINITY && m[hh] > -INFINITY) ? expf(m[hh] - nm) : 0.0f;
+            const float pr = (valid && nm > -INFINITY) ? expf(sc - nm) : 0.0f;
+            const float sum = warp_sum(pr);
+            l[hh] = l[hh] * alpha + sum;
+            m[hh] = nm;
+            ph[h * kMmaPLd + lane] = __half_as_ushort(__float2half_rn(pr));
+            if (lane == 0) {
+                alpha_s[h] = alpha;
+                l_s[h] = l[hh];
+                m_s[h] = m[hh];
+            }
+        }
+        __syncthreads();
+
+        {
+            const float a0 = alpha_s[rg * 16 + (lane >> 2)], a1 = alpha_s[rg * 16 + (lane >> 2) + 8];
+#pragma unroll
+            for (int j = 0; j < 8 * kMmaG; ++j) {
+                acc[j][0] *= a0; acc[j][1] *= a0;
+                acc[j][2] *= a1; acc[j][3] *= a1;
+            }
+#pragma unroll
+            for (int s2 = 0; s2 < 2; ++s2) {
+                uint32_t ah[4];
+                ldsm4(ah, ph + (rg * 16 + (id & 1) * 8 + r8) * kMmaPLd + s2 * 16 + (id >> 1) * 8);
+#pragma unroll
+                for (int jj = 0; jj < 4 * kMmaG; ++jj) {
+                    uint32_t b[4];
+                    ldsm4t(b, ks + (s2 * 16 + (id & 1) * 8 + r8) * kMmaLd + dq * (W / (2 * kMmaG)) + jj * 16 + (id >> 1) * 8);
+                    mma16816h(acc[2 * jj], ah, b[0], b[1]);
+                    mma16816h(acc[2 * jj + 1], ah, b[2], b[3]);
+                }
+            }
+        }
+    }
+
+    __syncthreads();
+    const int row = rg * 16 + (lane >> 2);
+    const int g0 = h0 + row, g1 = h0 + row + 8;
+#pragma unroll
+    for (int j = 0; j < 8 * kMmaG; ++j) {
+        const int d = dq * (W / (2 * kMmaG)) + j * 8 + (lane & 3) * 2;
+        if (g0 < n_heads) {
+            float* dst = part + (((size_t) t * n_heads + g0) * n_split + s) * kAttnPartFloats;
+            dst[2 + d] = acc[j][0];
+            dst[2 + d + 1] = acc[j][1];
+        }
+        if (g1 < n_heads) {
+            float* dst = part + (((size_t) t * n_heads + g1) * n_split + s) * kAttnPartFloats;
+            dst[2 + d] = acc[j][2];
+            dst[2 + d + 1] = acc[j][3];
+        }
+    }
+    if (tid < M) {
+        const int gh = h0 + tid;
+        if (gh < n_heads) {
+            float* dst = part + (((size_t) t * n_heads + gh) * n_split + s) * kAttnPartFloats;
+            dst[0] = m_s[tid];
+            dst[1] = l_s[tid];
+        }
+    }
+}
+
+static bk::mma_f16::MmaSmemCache g_split_mma_smem[2];
+
+#endif  // __CUDA_ARCH__ >= 800
+
 }  // namespace
+
+void hca_attention_split_prepare(bool fp8) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+    if (fp8)
+        bk::mma_f16::mma_smem_ready(g_split_mma_smem[1], hca_attention_split_mma512_kernel<true>, split_mma512_smem());
+    else
+        bk::mma_f16::mma_smem_ready(g_split_mma_smem[0], hca_attention_split_mma512_kernel<false>, split_mma512_smem());
+#else
+    (void) fp8;
+#endif
+}
 
 void hca_attention_split(const float* q, const uint8_t* comp_cache, const uint8_t* win_cache, const float* kv_rot,
                          const float* attn_sink, const int32_t* pos, int n_tokens, int n_heads, int win_size,
@@ -1153,14 +1381,47 @@ void hca_attention_split(const float* q, const uint8_t* comp_cache, const uint8_
     if (n_tokens <= 0) return;
     const int cap = win_cap > 0 ? win_cap : win_size;
     const int ns = attn_splits(n_tokens);
+    cudaStream_t st = (cudaStream_t) stream;
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+    bool mma_usable = false;
+    {
+        int dev = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < bk::mma_f16::MmaSmemCache::kMaxDevs) {
+            auto& sc = g_split_mma_smem[fp8 ? 1 : 0];
+            const int8_t cached = sc.state[dev].load(std::memory_order_acquire);
+            if (cached != 0) {
+                mma_usable = cached > 0;
+            } else {
+                cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+                if (cudaStreamIsCapturing(st, &cap_st) == cudaSuccess && cap_st == cudaStreamCaptureStatusNone) {
+                    mma_usable = fp8 ? bk::mma_f16::mma_smem_ready(sc, hca_attention_split_mma512_kernel<true>,
+                                                                   split_mma512_smem())
+                                     : bk::mma_f16::mma_smem_ready(sc, hca_attention_split_mma512_kernel<false>,
+                                                                   split_mma512_smem());
+                }
+            }
+        }
+    }
+    if (mma_usable) {
+        const dim3 grid((n_heads + 16 * kMmaG - 1) / (16 * kMmaG), ns, n_tokens);
+        if (fp8)
+            bk::launch_pdl(hca_attention_split_mma512_kernel<true>, grid, dim3(256), split_mma512_smem(), st, q,
+                           comp_cache, win_cache, kv_rot, attn_sink, pos, n_heads, win_size, cap, ratio, ns, part);
+        else
+            bk::launch_pdl(hca_attention_split_mma512_kernel<false>, grid, dim3(256), split_mma512_smem(), st, q,
+                           comp_cache, win_cache, kv_rot, attn_sink, pos, n_heads, win_size, cap, ratio, ns, part);
+        bk::launch_pdl(attn_split_combine_kernel, dim3(n_heads, n_tokens), dim3(128), 0, st, (const float*) part,
+                       n_heads, ns, out);
+        return;
+    }
+#endif
     if (fp8)
-        bk::launch_pdl(hca_attention_split_fp8_kernel<8>, dim3((n_heads + 7) / 8, ns, n_tokens), dim3(256), 0,
-                       (cudaStream_t) stream, q, comp_cache, win_cache, kv_rot, attn_sink, pos, n_heads, win_size, cap,
-                       ratio, ns, part);
+        bk::launch_pdl(hca_attention_split_fp8_kernel<8>, dim3((n_heads + 7) / 8, ns, n_tokens), dim3(256), 0, st, q,
+                       comp_cache, win_cache, kv_rot, attn_sink, pos, n_heads, win_size, cap, ratio, ns, part);
     else
-        bk::launch_pdl(hca_attention_split_kernel, dim3((n_heads + 7) / 8, ns, n_tokens), dim3(256), 0, (cudaStream_t) stream,
-                       q, comp_cache, win_cache, kv_rot, attn_sink, pos, n_heads, win_size, cap, ratio, fp8, ns, part);
-    bk::launch_pdl(attn_split_combine_kernel, dim3(n_heads, n_tokens), dim3(128), 0, (cudaStream_t) stream, (const float*) part,
+        bk::launch_pdl(hca_attention_split_kernel, dim3((n_heads + 7) / 8, ns, n_tokens), dim3(256), 0, st, q,
+                       comp_cache, win_cache, kv_rot, attn_sink, pos, n_heads, win_size, cap, ratio, fp8, ns, part);
+    bk::launch_pdl(attn_split_combine_kernel, dim3(n_heads, n_tokens), dim3(128), 0, st, (const float*) part,
                    n_heads, ns, out);
 }
 

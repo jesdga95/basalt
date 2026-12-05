@@ -1,6 +1,7 @@
 // src/models/qwen4exp/decode/dflash2.cpp - see the header.
 #include "basalt/models/qwen4exp/decode/dflash2.hpp"
 
+#include "basalt/core/loader.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/gqa_attn.hpp"
@@ -9,10 +10,12 @@
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/q80_screen.hpp"
 #include "basalt/kernels/window_segs.hpp"
+#include "basalt/models/qwen4exp/decode/dflash2_checks.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 
 #include <algorithm>
 #include <chrono>
+#include <climits>
 #include <cstring>
 #include <vector>
 
@@ -23,10 +26,12 @@ namespace {
 
 constexpr int kGgmlQ8_0 = 8;
 
+// An integer setting in int's range (a value outside it is refused, not truncated).
 int num(const Json& m, const char* k, bool& ok) {
     const Json* v = m.get(k);
-    if (v == nullptr || !v->is_number()) { ok = false; return 0; }
-    return (int) v->i64();
+    const bool whole = v != nullptr && v->type == Json::Type::Int && v->u <= (uint64_t) INT_MAX;
+    if (!whole) { ok = false; return 0; }
+    return v->neg ? -(int) v->u : (int) v->u;
 }
 
 float bf16_to_f32(uint16_t h) {
@@ -38,7 +43,8 @@ float bf16_to_f32(uint16_t h) {
 
 }  // namespace
 
-bool Dflash2Config::from_meta(const Json& meta, const ModelGeometry& g, Dflash2Config& c, std::string& err) {
+bool Dflash2Config::from_meta(const Json& meta, const ModelGeometry& g, uint64_t section_bytes, Dflash2Config& c,
+                              std::string& err) {
     const Json* d = meta.get("dflash2");
     if (d == nullptr || !d->is_object()) { err = "dflash2: the pack has no meta.dflash2"; return false; }
     bool ok = true;
@@ -65,15 +71,27 @@ bool Dflash2Config::from_meta(const Json& meta, const ModelGeometry& g, Dflash2C
     c.eps = (float) eps->num();
     c.causal = causal->b;
     c.targets.clear();
-    for (const Json& x : t->items) c.targets.push_back((int) x.i64());
+    if (t->count != t->items.size()) { err = "dflash2: more target layers than the engine reads"; return false; }
+    for (const Json& x : t->items) {
+        if (!dflash2_target_ok(x, g.n_layers)) { err = "dflash2: a target layer outside the model"; return false; }
+        c.targets.push_back((int) x.u);
+    }
     if (c.block < 2 || c.block > 16 || c.layers < 1 || c.head_dim != 128 || c.n_kv < 1 || c.n_head % c.n_kv != 0 ||
         c.conv_group < 1 || g.n_embd % c.conv_group != 0 || c.top_k < 1 || c.top_k > kernels::kLogprobMaxTop ||
         c.rank < 1 || c.window < 1 || c.targets.empty()) {
         err = "dflash2: a drafter shape the engine does not run";
         return false;
     }
-    for (int l : c.targets)
-        if (l < 0 || l + 1 >= g.n_layers) { err = "dflash2: a target layer outside the model"; return false; }
+    if (!dflash2_shapes_bounded(g.n_embd, c.n_head, c.n_kv, c.head_dim, c.ff, c.conv_group, (int64_t) c.targets.size(),
+                                c.rank, c.window)) {
+        err = "dflash2: a drafter shape past the engine's limits";
+        return false;
+    }
+    if (!dflash2_shapes_fit(g.n_embd, c.layers, c.n_head, c.n_kv, c.head_dim, c.ff, c.conv_group, (int64_t) c.targets.size(),
+                            section_bytes)) {
+        err = "dflash2: the drafter's shapes do not fit its section";
+        return false;
+    }
     return true;
 }
 
@@ -127,7 +145,7 @@ int Dflash2Drafter::tap_slot(int64_t l) const {
 }
 
 bool Dflash2Drafter::load(const FileRange& section, const Json& meta, const ModelGeometry& g, int sessions, std::string& err) {
-    if (!Dflash2Config::from_meta(meta, g, c_, err)) return false;
+    if (!Dflash2Config::from_meta(meta, g, section.bytes, c_, err)) return false;
     const Json* tens = meta.get("dflash2")->get("tensors");
     if (tens == nullptr || !tens->is_object()) { err = "dflash2: meta.dflash2 has no tensor table"; return false; }
     n_embd_ = g.n_embd;
@@ -145,19 +163,16 @@ bool Dflash2Drafter::load(const FileRange& section, const Json& meta, const Mode
     // a tensor's place in the section; `type` its stored type (BF16 when the record names none)
     auto find_as = [&](const std::string& name, int64_t elems, uint64_t& off, std::string& type) {
         const Json* t = tens->get(name);
-        const Json* o = t ? t->get("offset") : nullptr;
-        const Json* b = t ? t->get("bytes") : nullptr;
         const Json* ty = t ? t->get("type") : nullptr;
         type = ty != nullptr && ty->is_string() ? ty->s : "BF16";
         const uint64_t want = type == "BF16"           ? (uint64_t) elems * 2
                               : type == "Q8_0"         ? (uint64_t) elems / 32 * 34
                               : type == "NVFP4_PLANES" ? (uint64_t) elems / 64 * 36
                                                        : 0;
-        if (o == nullptr || b == nullptr || want == 0 || b->u64() != want || o->u64() + b->u64() > section.bytes) {
+        if (want == 0 || !dflash2_span(t, want, section.bytes, off)) {
             err = "dflash2: tensor " + name + " is missing or has the wrong size or type";
             return false;
         }
-        off = o->u64();
         return true;
     };
     auto find = [&](const std::string& name, int64_t elems, uint64_t& off) {

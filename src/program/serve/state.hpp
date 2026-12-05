@@ -467,6 +467,23 @@ public:
         std::vector<ConvCheckpoint> checks;
     };
     SoloBook* solo_out{};
+    /// Clears the solo session's bookkeeping (or its stashed SoloBook while an in-slot request works on slot > 0).
+    /// Must be called whenever slot 0's KV cells are trimmed to 0 / evicted so no stale checkpoints survive in `checks`.
+    void clear_solo_book() {
+        if (solo_out != nullptr) {
+            solo_out->live.clear();
+            solo_out->live_imgs.clear();
+            solo_out->live_ok = false;
+            solo_out->checks.clear();
+        } else {
+            live.clear();
+            live_imgs.clear();
+            live_ok = false;
+            checks.clear();
+        }
+    }
+    std::vector<ConvCheckpoint>& solo_checks() { return solo_out != nullptr ? solo_out->checks : checks; }
+    bool solo_cvec() const { return solo_out != nullptr ? solo_out->cvec : cvec_cached; }
     bool solo_busy{};                    ///< a request reads or decodes in the solo session
     double solo_idle_busy{};             ///< the busy clock when the solo conversation last became idle
     double solo_park_noted = -1;         ///< as BSlot::park_noted

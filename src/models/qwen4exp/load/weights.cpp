@@ -33,10 +33,10 @@ int weights(Context& context) {
         bool known = false;
         const uint64_t budget = basalt::platform::ram_budget(&known);
         if (known && expert_total_bytes > budget) {
-            basalt::log::error("basalt", "the experts need %.1f GiB of RAM, %.1f GiB is available; use "
+            basalt::log::error("basalt", "the experts need %.1f GiB of RAM, %.1f GiB can be pinned; use "
                                  "--resident-experts or --mmap-experts",
                          (double) expert_total_bytes / 1073741824.0,
-                         (double) basalt::platform::available_memory() / 1073741824.0);
+                         (double) budget / 1073741824.0);
             return 1;
         }
     }
@@ -56,7 +56,7 @@ int weights(Context& context) {
     uint64_t df_bytes = 0;
     if (planned && !o.dflash2.empty() && o.spec >= 2) {
         basalt::core::Dflash2Config dc;
-        if (!basalt::core::Dflash2Config::from_meta(context.model_file->meta(), g, dc, err)) {
+        if (!basalt::core::Dflash2Config::from_meta(context.model_file->meta(), g, srcs.dflash2.bytes, dc, err)) {
             basalt::log::error("basalt generate", "%s", err.c_str());
             return 1;
         }

@@ -137,7 +137,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     // comes only when experts may stay in the file.
     platform::HostMemory hm;
     auto available = [&] {
-        const uint64_t a = platform::host_available_memory(hm) ? hm.available : 0;
+        const uint64_t a = platform::host_available_memory(hm) ? hm.pinnable : 0;
         return a > s_.host_cache_keep ? a - s_.host_cache_keep : 0;
     };
     const uint64_t ram_reserve = platform::ram_reserve();
@@ -162,7 +162,8 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     int ram_slots = ram_in();
     // what the machine can give the tier whatever else runs: its RAM (or the container's) less the engine's own buffers.
     // The home-versus-copies choice reads this alone, so the cache state at start never moves it.
-    const uint64_t total = std::min(platform::total_physical_memory(), hm.cgroup_limit);
+    const uint64_t machine = std::min(platform::total_physical_memory(), hm.cgroup_limit);
+    const uint64_t total = machine - std::min(machine, hm.available - hm.pinnable);   // less what a pin cannot take
     // In --gpu-mode split each card's tier holds only n_layers_ of s_.profile_layers MoE layers, so one_each_ram is
     // that slice's size; share the machine's whole expert RAM room proportionally across the slices so split tiers do
     // not each claim the whole host RAM and falsely switch from VRAM homes to copies-only.
@@ -180,8 +181,10 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         core::FileCache cache;
         for (const auto& e : s_.layers) cache.layer_bytes = std::max<uint64_t>(cache.layer_bytes, (uint64_t) n_expert_ * e.blob_bytes);
         if (!ram_given)
-            tier_reserve = ram_reserve + core::file_cache_keep(avail, ram_reserve, true,
-                                                               (uint64_t) (homes_.ram + homes_.file + 1) * one_each_ram, cache);
+            tier_reserve = ram_reserve + core::pinned_cache_keep(
+                core::file_cache_keep(avail, ram_reserve, true,
+                                      (uint64_t) (homes_.ram + homes_.file + 1) * one_each_ram, cache),
+                hm.available - hm.pinnable);
         ram_slots = ram_in();
         homes_ = core::policy::plan_homes(n_expert_, main_homes, peer_slots, ram_slots, ram_cap);
     }
@@ -549,11 +552,15 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     ram_queued_ = true;
     // the layout: one span per layer, each with its swap spare
     ram_allocations_.resize((size_t) n_layers_);
+    uint64_t ram_total = 0;
+    for (const auto& el : s_.layers)
+        ram_total += cover_ > 0 ? core::ram_padded(el.blob_bytes * (uint64_t) (cover_ + 1)) : 0;
+    const bool huge = !core::pin_reaches_cma(ram_total);   // (see pin_reaches_cma)
     for (int l = 0; l < n_layers_; ++l) {
         const ExpertTierSpec::Layer& el = s_.layers[(size_t) l];
         if (cover_ <= 0) continue;
         const uint64_t span = el.blob_bytes * (uint64_t) (cover_ + 1);
-        if (!ram_allocations_[(size_t) l].allocate(span)) {
+        if (!ram_allocations_[(size_t) l].allocate(span, true, huge)) {
             err = s_.name + ": cannot allocate the RAM expert tier";
             return false;
         }

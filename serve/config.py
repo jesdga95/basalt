@@ -645,7 +645,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--gpu", help="the GPUs to use, as nvidia-smi numbers them: a number (0), a list whose first is the main "
                                   "card (0,1), or all (default: GPU 0 alone)")
     ap.add_argument("--gpu-mode", help="what the GPUs do together, required with two or more: peer (the main card runs every "
-                                       "layer, the others help), split (the layers are divided) or tensor")
+                                       "layer, the others help), split (the layers are divided), tensor or pool (one replica per GPU)")
     ap.add_argument("--gpu-share", help="the cards' relative shares, one positive number per card in the order of --gpu "
                                         "(3,1); default: by the mode")
     ap.add_argument("--tokenizer", default=str(ROOT / "pack/full/tokenizer"),
@@ -673,6 +673,8 @@ def build_parser() -> argparse.ArgumentParser:
                     help="also answer to this Host name (repeatable; \"*\" turns the check off)")
     ap.add_argument("--cors-origin", action="append", default=[], metavar="ORIGIN",
                     help="let web pages from this origin use /v1/* (repeatable)")
+    ap.add_argument("--session-headers", default="", metavar="NAMES",
+                    help="comma-separated HTTP header names prepended to the session-id lookup order")
     ap.add_argument("--max-payload-mib", type=int, default=256, metavar="MIB",
                     help="the largest request body the server reads, in MiB; a bigger one gets a 413 (default 256)")
     ap.add_argument("--debug", action="store_true",

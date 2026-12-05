@@ -40,7 +40,8 @@ struct Dflash2Config {
     float theta = 0.0f, eps = 1e-6f;
     std::vector<int> targets;   ///< zero-based ids of the target layers it taps (each through the next layer's block input), in the fc's order
     /// meta.dflash2 of a pack, checked against the target's widths; false with `err` when it cannot run.
-    static bool from_meta(const Json& meta, const ModelGeometry& g, Dflash2Config& out, std::string& err);
+    static bool from_meta(const Json& meta, const ModelGeometry& g, uint64_t section_bytes, Dflash2Config& out,
+                          std::string& err);
 };
 
 class Dflash2Drafter {

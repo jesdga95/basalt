@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <string_view>
 
 namespace basalt::platform {
 
@@ -35,8 +36,24 @@ void* alloc_aligned(size_t bytes, size_t alignment);
 void free_aligned(void* p);
 
 /// Hints to the OS to back [p, p + bytes) with transparent huge pages when available (MADV_HUGEPAGE on Linux;
-/// no-op on Windows). A hint, never an error; null pointers and ranges smaller than 2 MiB are ignored.
+/// no-op on Windows). A hint, never an error; null pointers and ranges smaller than 2 MiB are ignored. On Linux
+/// the hint is withheld when the kernel's huge-page defrag policy would put a fault that finds no free huge page
+/// on synchronous reclaim and compaction; `defer` and `never` never stall, so the hint goes through.
 void advise_hugepages(void* p, uint64_t bytes);
+/// The opposite hint: base pages for [p, p + bytes) whatever the system default (MADV_NOHUGEPAGE on Linux; no-op on
+/// Windows).
+void advise_no_hugepages(void* p, uint64_t bytes);
+
+/// The transparent-hugepage defrag mode named in `line`, one line of /sys/kernel/mm/transparent_hugepage/defrag
+/// ("always defer defer+madvise [madvise] never"): the bracketed token is the mode in effect. Empty when the line
+/// names none.
+std::string thp_defrag_mode(std::string_view line);
+
+/// Whether a huge-page fault that finds no free huge page would reclaim and compact memory synchronously in the
+/// faulting thread under the defrag mode `mode`: `always` does it for every fault, `madvise` and
+/// `defer+madvise` for MADV_HUGEPAGE ranges. `defer` and `never` fail fast and leave the work to kcompactd, and
+/// an unknown mode reads as no stall.
+bool thp_defrag_stalls(std::string_view mode);
 
 /// Asks the OS to give back what it holds for [off, off + bytes) of a mapped file view that starts at `base` and is
 /// `view_bytes` long: the range widened to whole pages, because those are what can be given back, and clipped to the
@@ -102,10 +119,16 @@ bool cgroup_available_bytes(uint64_t limit, const CgroupMemoryStat& stat, uint64
 
 /// the RAM this process can get.  `available`: MemAvailable, lowered to the room under the tightest cgroup limit;
 /// `cgroup_limit`: that tightest limit itself (v2 memory.max of the group and its ancestors, or v1
-/// memory.limit_in_bytes), ~0 when there is none - what a container can never exceed.
+/// memory.limit_in_bytes), ~0 when there is none - what a container can never exceed.  `pinnable`: the part of
+/// `available` that page-locked memory may take: the CMA pageblocks (the larger of CmaTotal and CmaFree) are left out,
+/// since a long-term pin moves its pages out of them and never into them.  `free`, `cma_free` and `cma_total`: the
+/// host's free pages (MemFree), the free pages in its CMA pageblocks (CmaFree) and their size (CmaTotal), 0 where the
+/// OS gives none of them; they are read even when a cgroup file is malformed.
 struct HostMemory {
     uint64_t available = 0;
     uint64_t cgroup_limit = ~uint64_t{0};
+    uint64_t pinnable = 0;
+    uint64_t free = 0, cma_free = 0, cma_total = 0;
 };
 
 /// This reads `meminfo`, `self_cgroup` and the cgroup tree under `cgroup_root` (the parameters are for tests; an
@@ -121,6 +144,9 @@ bool host_available_memory(HostMemory& m, const std::string& meminfo = "", const
 /// The RAM this process can get without paging, in bytes (0 when unknown): host_available_memory of the system's own
 /// files, so a container's memory limit lowers it as it does the RAM tiers' plan; the OS reading where that fails.
 uint64_t available_memory();
+/// The same reading for page-locked memory: HostMemory::pinnable, or the OS reading less the CMA pageblocks where that
+/// fails.
+uint64_t pinnable_memory();
 
 /// The RAM left free for the rest of the system (--ram-reserve-mib): the expert tiers leave it, and while serving the
 /// RAM guard holds that line.  0: nothing is kept and the guard is off.
@@ -132,9 +158,9 @@ inline constexpr uint64_t kDefaultRamReserveBytes = 2ull << 30;
 /// chunk is sized to stay within it).
 inline constexpr uint64_t kPromptFileReadBytes = 3584ull << 20;
 
-/// The RAM a page-locked or fully resident allocation may take now: available_memory() less ram_reserve().  `known`
-/// is false when the OS gives no reading (nothing is refused then).
-uint64_t ram_budget(bool* known = nullptr);
+/// The RAM a page-locked or fully resident allocation may take now: HostMemory::pinnable (`available` when it is not
+/// `pinned`) less ram_reserve().  `known` is false when the OS gives no reading (nothing is refused then).
+uint64_t ram_budget(bool* known = nullptr, bool pinned = true);
 
 /// Polls available_memory() until `stop_memory_watchdog`.  Below `floor_bytes` it prints a `basalt error:` line and
 /// _exit(1)s, so a load that is exhausting RAM ends before the machine starts to swap.

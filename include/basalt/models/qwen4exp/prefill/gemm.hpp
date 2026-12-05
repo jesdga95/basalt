@@ -4,10 +4,11 @@
 // and FP32 outputs.  Weights are BF16 on the device - either already (the pack's BF16 tensors) or dequantized from
 // their native GGUF blocks into a reusable scratch (`dequant_bf16`) right before the product - and activations are
 // rounded to BF16, which is also what llama.cpp's batched CUDA path does.  Tensor-core GEMM through cuBLAS, except products
-// of at most 256 output rows, which run a thin kernel of our own (no cuBLAS first-launch cost inside a prompt).  On a card
-// other than the main one (a prompt stage, a split's later stage) each product runs the algorithm cuBLAS picks for it on
-// the main card, through cublasLt: a thin product's split of K follows the card's SMs, and the stage must read a
-// prompt with the main card's bits.
+// of at most 256 output rows, which run a thin kernel of our own (no cuBLAS first-launch cost inside a prompt).  Wider
+// products on the main card run one cublasLt algorithm chosen per weight shape (not per row count) with split-K 1, so a
+// token's bits do not depend on how many rows share its launch (#132).  A card other than the main one (a prompt stage, a
+// split's later stage) runs the same algorithm under --diag-main-card-bits: a thin product's split of K follows the
+// card's SMs, and the stage must then read a prompt with the main card's bits.
 #pragma once
 
 #include <cstddef>

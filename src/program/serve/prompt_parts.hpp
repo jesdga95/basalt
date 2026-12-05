@@ -76,4 +76,24 @@ void merge_slot_checkpoints(std::vector<Checkpoint>& src, std::vector<Checkpoint
     src.clear();
 }
 
+/// Moves checkpoints from `src` that are valid prefixes of (`live`, `live_imgs`) into `dst`, skipping duplicates,
+/// and clears `src`. Used when slot 0 is parked so middle turn checkpoints kept in the solo chain travel with the
+/// parked conversation and never outlive slot 0's KV cells as stale checkpoints.
+template <class Checkpoint, class ImgKey, class ImgsBelow, class IdsEqual>
+void merge_prefix_checkpoints(std::vector<Checkpoint>& src, std::vector<Checkpoint>& dst,
+                              const std::vector<int32_t>& live, const std::vector<ImgKey>& live_imgs,
+                              ImgsBelow imgs_below, IdsEqual ids_equal) {
+    for (Checkpoint& c : src) {
+        if (c.ids.empty() || c.ids.size() > live.size()) continue;
+        if (!ids_equal(c.ids.data(), c.ids.size(), live.data())) continue;
+        if (c.imgs != imgs_below(live_imgs, (int64_t) c.ids.size())) continue;
+        const bool have = std::any_of(dst.begin(), dst.end(), [&](const Checkpoint& k) {
+            return k.ids.size() == c.ids.size() && k.imgs == c.imgs &&
+                   ids_equal(k.ids.data(), k.ids.size(), c.ids.data());
+        });
+        if (!have) dst.push_back(std::move(c));
+    }
+    src.clear();
+}
+
 }  // namespace basalt::program::serve
