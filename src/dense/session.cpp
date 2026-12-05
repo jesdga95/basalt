@@ -382,10 +382,11 @@ public:
             for (const MtpHist& h : hist)
                 if (h.st) act.push_back(h);
             std::string err;
-            for (size_t a = 0; a < act.size();) {   // passes of at most kBatch rows
+            for (size_t a = 0; a < act.size();) {   // passes of at most kBatch rows and kWindowSegsMax segments
                 size_t b = a;
                 int rows = 0;
-                while (b < act.size() && rows + act[b].n + 1 <= kBatch) rows += act[b++].n + 1;
+                while (b < act.size() && (int) (b - a) < kernels::kWindowSegsMax && rows + act[b].n + 1 <= kBatch)
+                    rows += act[b++].n + 1;
                 if (b == a) ++b;
                 if (!mtp_history_batch(m_, act.data() + a, (int) (b - a), s0, err)) return fail(err);
                 a = b;
@@ -429,7 +430,10 @@ public:
                 r.lp = st.lp + (size_t) k * kernels::kLogprobStride;
                 rows.push_back(r);
             }
-            if (!mtp_batch(m_, rows.data(), (int) rows.size(), s0, err)) return fail(err);
+            for (size_t a = 0; a < rows.size(); a += (size_t) kernels::kWindowSegsMax) {
+                const int chunk = (int) std::min<size_t>((size_t) kernels::kWindowSegsMax, rows.size() - a);
+                if (!mtp_batch(m_, rows.data() + a, chunk, s0, err)) return fail(err);
+            }
         }
         for (int i = 0; i < count; ++i)
             if (want[(size_t) i] > 0) {
@@ -769,6 +773,8 @@ protected:
     cudaStream_t batch_stream() const override { return st_.stream; }
     // a layer split's forward runs its two cards' graphs itself (forward_batch)
     bool batch_captured() const override { return !m_.split; }
+    bool batch_key_per_seg() const override { return false; }
+    bool batch_key_sessions() const override { return false; }
 
     bool batch_reserve(const model::DecodeRequest& r, std::string& err) override {
         if (r.n_tokens < 1 || r.n_tokens > kWindow) {
@@ -808,7 +814,7 @@ protected:
                 se.batch_use_tree_ ? se.st_.dtree : nullptr};
     }
 
-    // every row's token and rope position (its session's offset), the drafter's window tokens; the composition is the key
+    // every row's token and rope position (its session's offset), the drafter's window tokens
     void batch_pack(const model::BatchView& v, std::vector<BatchSeg>& segs, std::vector<int32_t>& pos3) const {
         segs.resize((size_t) v.n);
         pos3.clear();
@@ -823,20 +829,23 @@ protected:
         }
     }
 
-    bool batch_stage(const model::BatchView& v, model::GraphLru<core::CapturedGraph>::Key& key, std::string&) override {
-        uint64_t tmask = 0;
+    bool batch_stage(const model::BatchView& v, model::GraphLru<core::CapturedGraph>::Key& key, std::string& err) override {
+        if (v.n < 1 || v.n > kernels::kWindowSegsMax) {
+            err = "dense batch window of " + std::to_string(v.n) + " segments exceeds kWindowSegsMax (" +
+                  std::to_string(kernels::kWindowSegsMax) + ")";
+            return false;
+        }
         for (int i = 0; i < v.n; ++i) {
             Session& se = *static_cast<Session*>(v.ss[i]);
-            if (se.batch_use_tree_) tmask |= (1ULL << i);
             if (se.drafter_)
                 cudaMemcpyAsync(se.st_.win_tok, v.reqs[i].tokens, (size_t) v.reqs[i].n_tokens * sizeof(int32_t), cudaMemcpyHostToDevice, v.stream);
         }
-        key.push_back(tmask);
         if (m_.split) return true;   // forward_batch stages both cards
         std::vector<BatchSeg> segs;
         std::vector<int32_t> pos3;
         batch_pack(v, segs, pos3);
         stage_batch(m_, segs.data(), v.n, v.w.tokens.data(), pos3.data());
+        key = batch_graph_key(m_, segs.data(), v.n);
         return true;
     }
 
@@ -851,6 +860,14 @@ protected:
 
     void batch_take(const model::BatchView& v, int i) override {
         const model::DecodeRequest& r = v.reqs[i];
+        const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
+        const WindowScratch& b = m_.ws;
+        const size_t row = (size_t) sg.row0, T = (size_t) sg.rows, H = (size_t) g_.n_embd;
+        if (m_.o.drafter == Drafter::Block)
+            cudaMemcpyAsync(st_.dacc, b.dacc + row * H, T * H * sizeof(float), cudaMemcpyDeviceToDevice, v.stream);
+        if (st_.hid)
+            cudaMemcpyAsync(st_.hid, b.xn + row * H, T * H * sizeof(float), cudaMemcpyDeviceToDevice, v.stream);
+        cudaMemcpyAsync(st_.logits, b.hl + row * g_.n_vocab, T * g_.n_vocab * sizeof(float), cudaMemcpyDeviceToDevice, v.stream);
         pend_pos_ = r.pos;
         pend_T_ = r.n_tokens;
         if (r.logits) cudaMemcpyAsync(r.logits, st_.logits + (size_t) (r.n_tokens - 1) * g_.n_vocab, (size_t) g_.n_vocab * 4, cudaMemcpyDeviceToHost, v.stream);
