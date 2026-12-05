@@ -70,7 +70,7 @@ struct CommonOptions {
     std::string expert_profile;
     /// `--expert-cache auto` sizes the VRAM tier from what is free after the weights, the session and the KV state, minus
     /// this reserve for the graphs, the hit scratch and the head.
-    int vram_reserve_mib = 512;
+    int vram_reserve_mib = 544;
     bool vram_reserve_given = false;   // --vram-reserve-mib on the command line (no smaller automatic reserve)
     /// --grammar on|off: a request's "grammar" key is enforced on the sampled tokens (the vocabulary is read from the
     /// pack at start).  Off: the key is ignored and the decode loop pays one pointer test per window.

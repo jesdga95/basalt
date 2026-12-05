@@ -202,7 +202,7 @@ void usage() {
                  "                       GPU.  Default auto with an expert profile.  auto = as many as fit in the VRAM\n"
                  "                       left after the weights, the session and --vram-reserve-mib\n"
                  "  --vram-reserve-mib N  VRAM left free on the primary GPU for graphs, scratch and the head when\n"
-                 "                       --expert-cache auto sizes the tier (default 512; at least 256)\n"
+                 "                       --expert-cache auto sizes the tier (default 544; at least 256)\n"
                  "  --peer-exclusive     with --resident-experts: experts on the peer are held only there, not\n"
                  "                       also in RAM (less RAM).  The peer is filled from the file; swaps move\n"
                  "                       peer-held experts between the GPUs and RAM through host memory.  Auto when not set\n"
