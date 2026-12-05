@@ -127,10 +127,14 @@ struct CandidateDraw {
 /// (rows of row_logprobs output, `top` each: ids and log probabilities) scored
 /// logprob + sum_r pred[prev][r] * h[pos][r] * succ[cand][r], prev the pick before it (`anchor` first, device), one is
 /// picked as `draw` says.  pred and succ: bf16 [vocab][rank]; h: fp32 [n][rank].  Writes ids[n] and conf[n] (the best
-/// score's softmax share at temperature 1, whichever is picked).
+/// score's softmax share at temperature 1, whichever is picked).  `pairs` (device, candidate_path_pair_floats): every
+/// predecessor's dots first, all positions at once, then a walk that only reads them - the same bits as the walk
+/// alone (null) that computes each position's dots after the pick before it.  More positions than a grid's height: the
+/// walk alone.
 void candidate_path(const float* lp_rows, int stride, int top, const float* h, const uint16_t* pred, const uint16_t* succ,
                     int rank, const int32_t* anchor, int n, int32_t* ids, float* conf, const CandidateDraw& draw,
-                    void* stream, const float* u_scale = nullptr, const float* c_scale = nullptr);
+                    void* stream, const float* u_scale = nullptr, const float* c_scale = nullptr, float* pairs = nullptr);
+size_t candidate_path_pair_floats(int n, int top);
 
 /// Compact UBTree proposal (up to 32 nodes, node 0 = anchor) built on the GPU from depth-conditioned bigram scores.
 struct DraftTree {
