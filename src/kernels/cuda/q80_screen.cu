@@ -315,18 +315,19 @@ __global__ void __launch_bounds__(128) q80_screen_score_cols_kernel(const uint4*
             float v = red[0][c][lane] + red[1][c][lane] + red[2][c][lane] + red[3][c][lane];
             if (row >= n_rows) v = __int_as_float(0xff800000);
             float2* out = cand + ((size_t) c * n_tiles + tile) * kTopPer;
-            for (int k = 0; k < kTopPer; ++k) {
-                float bv = v;
-                int bi = lane;
-    #pragma unroll
-                for (int o = 16; o; o >>= 1) {
-                    const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
-                    const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
-                    if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
-                }
-                if (lane == 0) out[k] = make_float2(bv, __int_as_float(tile * 32 + bi));
-                if (lane == bi) v = __int_as_float(0xff800000);
+            // the tile's kTopPer best (value, then the lower row): a lane's rank is the number of rows before it in that order
+            // (the passes of a max-and-remove reduction that picked the same rows, with a shuffle a row each instead of ten a
+            // pick); the rows past the finite ones read as (-inf, row 0) as the passes gave them
+            const float ninf = __int_as_float(0xff800000);
+            int rank = 0;
+#pragma unroll
+            for (int j = 0; j < 32; ++j) {
+                const float vj = __shfl_sync(0xffffffffu, v, j);
+                rank += (vj > v) || (vj == v && j < lane);
             }
+            const int nf = __popc(__ballot_sync(0xffffffffu, v > ninf));
+            if (v > ninf && rank < kTopPer) out[rank] = make_float2(v, __int_as_float(tile * 32 + lane));
+            if (lane < kTopPer && lane >= nf) out[lane] = make_float2(ninf, __int_as_float(tile * 32));
         }
         __syncthreads();   // the next tile's red[] writes follow this tile's reads
 #pragma unroll
