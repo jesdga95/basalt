@@ -535,7 +535,8 @@ public:
         // the head card's own (the others' stay null): output head, logits, sampling, history and the drafter's tap
         float *d_logits = nullptr, *d_lp_scratch = nullptr, *d_lp_out = nullptr;
         int32_t *d_picks = nullptr, *d_hist = nullptr;
-        float *d_bias = nullptr, *d_mask = nullptr;
+        float* d_bias = nullptr;
+        uint32_t* d_mask = nullptr;
         size_t d_hist_cap = 0;
         float* d_feat = nullptr;
     };
@@ -984,13 +985,14 @@ public:
         return {};
     }
 
-    model::Result resample_row(int row, const float* bias, int32_t& token) override {
+    model::Result resample_row(int row, const uint32_t* allow_mask, int32_t& token) override {
         if (row < 0 || row >= last_window_n_) return {model::Status::Error, "ernie55: resample_row out of range"};
         const ToCard head{*this, m_.head_card()};   // the window's logits stand on the head card
         std::string err;
-        if (bias && !device_bias(d_mask_, bias, err)) return {model::Status::Error, err};
+        if (allow_mask && !device_mask(d_mask_, allow_mask, err)) return {model::Status::Error, err};
         kernels::SamplerParams sp = sampling_;
-        sp.logit_bias = bias ? d_mask_ : (bias_on_ ? d_bias_ : nullptr);
+        sp.logit_bias = bias_on_ ? d_bias_ : nullptr;
+        sp.allow_mask = allow_mask ? d_mask_ : nullptr;
         sp.counter += (uint64_t) row;
         const int32_t* hrow = history_len_ > 0 ? d_hist_ + (size_t) row * (size_t) history_len_ : nullptr;
         kernels::sample_tokens(d_logits_ + (size_t) row * g_.n_vocab, 1, g_.n_vocab, hrow, history_len_, sp, d_picks_,
@@ -4304,6 +4306,12 @@ private:
         return ck(cudaMemcpyAsync(dev, host, bytes, cudaMemcpyHostToDevice, stream_), "logit bias copy", err);
     }
 
+    bool device_mask(uint32_t*& dev, const uint32_t* host, std::string& err) {
+        const size_t bytes = (((size_t) g_.n_vocab + 31u) / 32u) * sizeof(uint32_t);
+        if (!dev && !ck(cudaMalloc(&dev, bytes), "grammar mask", err)) return false;
+        return ck(cudaMemcpyAsync(dev, host, bytes, cudaMemcpyHostToDevice, stream_), "grammar mask copy", err);
+    }
+
     bool ensure_hist(size_t elems, std::string& err) {
         if (elems <= d_hist_cap_) return true;
         const size_t cap = std::max(elems, d_hist_cap_ * 2);
@@ -4410,7 +4418,8 @@ private:
     // the head card's own (null on the others): output head, logits, sampling, history and the drafter's tap
     float *d_logits_ = nullptr, *d_lp_scratch_ = nullptr, *d_lp_out_ = nullptr;
     int32_t* d_picks_ = nullptr;
-    float *d_bias_ = nullptr, *d_mask_ = nullptr;
+    float* d_bias_ = nullptr;
+    uint32_t* d_mask_ = nullptr;
     int32_t* d_hist_ = nullptr;
     size_t d_hist_cap_ = 0;
     float* d_feat_ = nullptr;

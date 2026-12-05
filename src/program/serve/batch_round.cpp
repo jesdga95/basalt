@@ -222,8 +222,8 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
             std::string why;
             const basalt::program::grammar::Redraw verdict = sl.guard->redraw(
                 {},
-                [&](const std::vector<float>& bias, int32_t& t) {
-                    const basalt::model::Result r = s.resample_row(miss, bias.data(), t);
+                [&](const uint32_t* allow_mask, size_t, int32_t& t) {
+                    const basalt::model::Result r = s.resample_row(miss, allow_mask, t);
                     if (!r.ok()) why = r.message;
                     return r.ok();
                 },

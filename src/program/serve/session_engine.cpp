@@ -966,8 +966,8 @@ public:
     }
     int tree_acc_ = -1;
     bool grammar_mutated_ = false;
-    bool resample_row(int row, int64_t, const std::vector<float>& bias, int32_t& tok, std::string& e) {
-        const basalt::model::Result r = rt_.session().resample_row(row, bias.data(), tok);
+    bool resample_row(int row, int64_t, const uint32_t* allow_mask, size_t, int32_t& tok, std::string& e) {
+        const basalt::model::Result r = rt_.session().resample_row(row, allow_mask, tok);
         if (!r.ok()) e = r.message;
         return r.ok();
     }

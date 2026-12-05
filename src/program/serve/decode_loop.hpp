@@ -147,7 +147,9 @@ Flow Request::decode_loop(B& b) {
                 int32_t gtok = 0;
                 const basalt::program::grammar::Redraw verdict = gguard->redraw(
                     req_bias,
-                    [&](const std::vector<float>& bias, int32_t& t) { return b.resample_row(miss, p, bias, t, runtime_.err); },
+                    [&](const uint32_t* allow_mask, size_t n_words, int32_t& t) {
+                        return b.resample_row(miss, p, allow_mask, n_words, t, runtime_.err);
+                    },
                     [&](std::vector<float>& lg) {
                         lg.resize((size_t) runtime_.n_vocab);
                         return b.copy_logits(miss, lg.data());
