@@ -45,6 +45,7 @@ bool Verifier::WindowRecorder::post(int64_t l) {
     float* hit_out = v_.hit_out_;
     float* parts_out = v_.parts_;
     const auto& lay = basalt::kernels::cpu::expert_layout();
+    const bool small_moe = !dm && v_.ar_on() && v_.nvf4_small(l, n);
     // the VRAM groups now; the PCIe groups once the copy engine has landed them in staging.
     // `gy`: the native launch's groups side by side (0: cap, one block row per possible group).
     auto grouped = [&](const unsigned long long* gp, const int32_t* gs, const int32_t* gn, int64_t gy, float* dst_buf) {
@@ -141,7 +142,15 @@ bool Verifier::WindowRecorder::post(int64_t l) {
         stamp(l, 22);
     } else if (v_.ar_on()) {
         stamp(l, 19);
-        if (v_.nvf4_layer(l, n)) {   // a wide window: W4A4 grouped products, summed with the routing weights
+        if (small_moe) {   // routes, shared expert and routed experts into the layer's output rows
+            basalt::kernels::nvf4::SmallLayer layer;
+            if (!v_.nvf4_small_layer(l, layer)) {
+                err = "verify: layer " + std::to_string(l) + "'s small-window weights went missing";
+                return false;
+            }
+            basalt::kernels::nvf4::small(v_.nvf4_arena_, layer, v_.mixed_, n, v_.ids_, v_.w_, v_.bo_,
+                                         v_.nvf4_small_scratch_, v_.multiprocessors_, cs);
+        } else if (v_.nvf4_layer(l, n)) {   // a wide window: W4A4 grouped products, summed with the routing weights
             basalt::kernels::nvf4::Layer layer;
             layer.slot = v_.nvf4_slots_ + l * g.n_expert;
             layer.gate_up_divisor = lay.act_div[(size_t) (2 * l)];
@@ -203,7 +212,7 @@ bool Verifier::WindowRecorder::post(int64_t l) {
         }
         moe_hit_add(parts_out, hit_out, p_dst, p_counts + 1, cap, N, cs);
     }
-    if (!v_.prof_on_ && v_.sh_cs_ != nullptr && v_.ev_fork_ != nullptr && v_.ev_join_ != nullptr) {
+    if (!small_moe && !v_.prof_on_ && v_.sh_cs_ != nullptr && v_.ev_fork_ != nullptr && v_.ev_join_ != nullptr) {
         cudaStreamWaitEvent(cs, v_.ev_join_, 0);
         if (ring_fork) cudaStreamWaitEvent(cs, v_.ev_ring_join_, 0);   // the ring's launch
     }
@@ -223,6 +232,7 @@ bool Verifier::WindowRecorder::post(int64_t l) {
                             ring, cs, !v_.dm_->tags, tag_done, v_.dm_->tags ? v_.m_flag_ : nullptr, v_.dm_->cseen,
                             sh_read ? v_.sh_g_ : nullptr);
         } catch (const std::exception& e) { err = "verify combine: " + std::string(e.what()); return false; }
+    } else if (small_moe) {   // nvf4::small wrote the output rows
     } else if (n == 1 && l + 1 < v_.le_ && !cvec().covers(l) && dec_hc && K <= 16) {
         // a one-token step: the next layer's first read forms it (flush_comb when that read does not apply it); a
         // wide window keeps the kernel, whose work the read would repeat per token

@@ -393,7 +393,53 @@ bool Verifier::nvf4_init(std::string& err) {
         err = "verify: the W4A4 expert tensor maps do not encode";
         return false;
     }
+    nvf4_arena_ = arena;
+    // the small windows' path wherever the pack's fp8 section has the layer's shared expert
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&multiprocessors_, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) {
+        err = "verify: no multiprocessor count";
+        return false;
+    }
+    nvf4_small_on_.assign((size_t) g.n_layers, 0);
+    int small_layers = 0;
+    for (int64_t l = lb_; l < le_; ++l) {
+        nvf4::SmallLayer probe;
+        const bool on = tile_layer(l) && nvf4_small_layer(l, probe);
+        nvf4_small_on_[(size_t) l] = on ? 1 : 0;
+        small_layers += on ? 1 : 0;
+    }
+    if (small_layers > 0)
+        basalt::log::info("basalt verify", "small windows' MoE on NInfer's small-window kernels (%d layers)", small_layers);
     basalt::log::info("basalt verify", "wide windows' routed experts on the W4A4 NVFP4 kernels");
+    return true;
+}
+
+// The layer's small-window weights: the router and the shared expert's gate row from the weight table, its FP8 gate/up
+// and down from the pack's fp8 section. False when any is missing or has another shape.
+bool Verifier::nvf4_small_layer(int64_t l, basalt::kernels::nvf4::SmallLayer& out) const {
+    namespace nvf4 = basalt::kernels::nvf4;
+    if (head_ == nullptr || wt_ == nullptr || nvf4_slots_ == nullptr) return false;
+    const LayerView v(*wt_, l);
+    const WeightRef* router = v.get("ffn_gate_inp.weight");
+    const WeightRef* gate = v.get("ffn_gate_inp_shexp.weight");
+    const NativeHead::Fp8Mat* gu = head_->fp8("shexp_gate_up." + std::to_string(l));
+    const NativeHead::Fp8Mat* dn = head_->fp8("shexp_down." + std::to_string(l));
+    if (router == nullptr || gate == nullptr || gu == nullptr || dn == nullptr ||
+        router->bytes != (uint64_t) nvf4::kExperts * nvf4::kHidden * 2 || gate->bytes != (uint64_t) nvf4::kHidden * 2 ||
+        ((uintptr_t) router->data & 15u) != 0 || ((uintptr_t) gate->data & 15u) != 0 ||
+        gu->out != 2 * nvf4::kWidth || gu->in != nvf4::kHidden || dn->out != nvf4::kHidden || dn->in != nvf4::kWidth)
+        return false;
+    const auto& lay = basalt::kernels::cpu::expert_layout();
+    out.slot = nvf4_slots_ + l * nvf4::kExperts;
+    out.gate_up_divisor = lay.act_div[(size_t) (2 * l)];
+    out.down_divisor = lay.act_div[(size_t) (2 * l + 1)];
+    out.router = static_cast<const uint16_t*>(router->data);
+    out.shared_gate = static_cast<const uint16_t*>(gate->data);
+    out.shared_gate_up = gu->codes;
+    out.shared_gate_up_scales = gu->scales;
+    out.shared_down = dn->codes;
+    out.shared_down_scales = dn->scales;
     return true;
 }
 

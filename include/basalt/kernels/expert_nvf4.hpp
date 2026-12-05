@@ -36,6 +36,32 @@ struct Layer {
     float gate_up_divisor = 1.0f, down_divisor = 1.0f;
 };
 
+/// Windows of 1 to kSmallBatch rows: NInfer's small-window MoE in four launches. One kernel dots the router's rows, the
+/// shared expert's gate row (BF16) and its FP8 gate/up rows into the SwiGLU product; one picks the top kTopK (softmax over
+/// the picked, the shared expert's sigmoid gate); then the routed gate/up and the routed down with the shared expert's
+/// down fused in. A window of more than one row runs the routed products W4A4 on the input and product quantized to
+/// NVFP4 with the layer's divisors; one row runs them on its BF16 rows.
+constexpr int kSmallBatch = 16;
+
+struct SmallLayer {
+    const int32_t* slot = nullptr;                 ///< as Layer's
+    float gate_up_divisor = 1.0f, down_divisor = 1.0f;
+    const uint16_t* router = nullptr;              ///< BF16 [kExperts][kHidden]
+    const uint16_t* shared_gate = nullptr;         ///< BF16 [kHidden]: the shared expert's sigmoid gate row
+    const uint8_t* shared_gate_up = nullptr;       ///< E4M3 [2 * kWidth][kHidden]: gate rows, then up rows
+    const uint16_t* shared_gate_up_scales = nullptr;   ///< BF16 [2 * kWidth]
+    const uint8_t* shared_down = nullptr;          ///< E4M3 [kHidden][kWidth]
+    const uint16_t* shared_down_scales = nullptr;  ///< BF16 [kHidden]
+};
+
+/// The small-window path's device scratch.
+size_t small_scratch_bytes();
+
+/// out [tokens][kHidden] (FP32) = the routed sum + the gated shared expert of x [tokens][kHidden] (FP32), with the routes
+/// in ids / weight [tokens][kTopK]. 1 <= tokens <= kSmallBatch. `multiprocessors`: the device's count.
+void small(const Arena& arena, const SmallLayer& layer, const float* x, int tokens, int32_t* ids, float* weight,
+           float* out, void* scratch, int multiprocessors, void* stream);
+
 class Experts {
 public:
     /// Encodes the tensor maps over `arena` and the scratch (`scratch_bytes(max_tokens)` bytes at `scratch`). False when

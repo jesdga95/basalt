@@ -772,6 +772,16 @@ private:
     int32_t* nvf4_slots_ = nullptr;
     bool nvf4_layer(int64_t l, int n) const { return n > basalt::kernels::nvf4::kMinTokens && nvf4_.ready() && tile_layer(l); }
     bool nvf4_init(std::string& err);
+    // a window of up to nvf4::kSmallBatch rows: the layer's router, shared expert and routed experts in NInfer's four
+    // small-window launches (nvf4::small), on the tile layers the pack's fp8 section covers
+    basalt::kernels::nvf4::Arena nvf4_arena_;
+    uint8_t* nvf4_small_scratch_ = nullptr;
+    std::vector<char> nvf4_small_on_;
+    int multiprocessors_ = 0;
+    bool nvf4_small(int64_t l, int n) const {
+        return n <= basalt::kernels::nvf4::kSmallBatch && l < (int64_t) nvf4_small_on_.size() && nvf4_small_on_[(size_t) l];
+    }
+    bool nvf4_small_layer(int64_t l, basalt::kernels::nvf4::SmallLayer& out) const;
     float* hit_xs_ = nullptr;
     void* hit_scratch_ = nullptr;
     float *head_mixed_ = nullptr, *head_inj_ = nullptr, *head_logits_ = nullptr;

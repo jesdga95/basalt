@@ -291,6 +291,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     if (ple_side && l == 0 && !ple_fork()) return false;   // after layer 0's middle: no mid chain before layer 1's join
     stamp(l, 16);
     bool routed = false;   // the fused read ran the router too
+    const bool small_moe = !dm && v_.ar_on() && v_.nvf4_small(l, n);   // post runs the whole MoE (nvf4::small)
     const bool sh_fork = !v_.prof_on_ && v_.sh_cs_ != nullptr && v_.ev_fork_ != nullptr &&
                          v_.ev_join_ != nullptr;
     cudaStream_t sh_stream = sh_fork ? (v_.sh_hi_ != nullptr ? v_.sh_hi_ : v_.sh_cs_) : cs;
@@ -314,7 +315,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         if (dec_hc) {
             HcFusedArgs h = hc_args(1, true, v_.inj_, v_.inj2_);
             // the router's launch follows (PDL, its blocks wait for the read): its blocks start with the read
-            if (pdl && !router_hc && router_multi && !g.dense()) h.next_early = true;
+            if (pdl && !router_hc && router_multi && !g.dense() && !small_moe) h.next_early = true;
             if (router_hc) {
                 h.w_router = (const uint16_t*) w_router->data;
                 h.logits = v_.logits_; h.ids = v_.ids_; h.weights = v_.w_;
@@ -344,6 +345,11 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         }
     }
     if (g.dense()) return dense_ffn(l, v);   // the feed-forward is a gated MLP: no router, experts or side branch
+    if (small_moe) {
+        stamp(l, 17);
+        stamp(l, 18);
+        return true;
+    }
     if (sh_fork) {
         cudaEventRecord(v_.ev_fork_, cs);
         cudaStreamWaitEvent(sh_stream, v_.ev_fork_, 0);
