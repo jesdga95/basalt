@@ -21,6 +21,8 @@ public:
 
     struct SplitPlan { int64_t chunk = 0, head = 0; int stages = 0; std::vector<int> cuts; };
 
+    friend class QfnEngine;
+
 private:
     bool refill_issue(PfPart& p, std::string& e, bool assign = true);
     bool refill_wait(PfPart& p, std::string& e);

@@ -138,12 +138,12 @@ bool Verifier::resample_row(int t, int64_t pos0, const std::vector<float>& bias,
     return true;
 }
 
-bool Verifier::row_logprobs(int t0, int n, const int32_t* picks, int top, float* host) {
+bool Verifier::row_logprobs(int t0, int n, const int32_t* picks, int top, float* host, bool bounded) {
     using basalt::kernels::kLogprobStride;
-    if (next_ != nullptr) return next_->row_logprobs(t0, n, picks, top, host);   // a layer split: the head is on the last stage
+    if (next_ != nullptr) return next_->row_logprobs(t0, n, picks, top, host, bounded);   // a layer split: the head is on the last stage
     if (head_logits_ == nullptr || host == nullptr || picks == nullptr || t0 < 0 || n <= 0 || n_vocab_ <= 0) return false;
     const OnDevice on_device(device_);
-    if (head_screened_ && !head_exact_again()) return false;
+    if (head_screened_ && !bounded && !head_exact_again()) return false;
     if (lp_cap_ < (size_t) n) {
         if (lp_buf_ != nullptr) cudaFree(lp_buf_);
         lp_buf_ = nullptr;

@@ -278,13 +278,65 @@ void test_invariance_and_segmented(std::mt19937& rng) {
     w2.destroy();
 }
 
+// The int8-row products (the shared expert's gate/up and down at the Qwen4 shapes) at wide windows: every column's rows are
+// bitwise the one-column launch's (native_i8row_mmvq's one-column path is the gemv kernel), for windows up to the
+// column cap.
+void test_i8row_window_invariance(std::mt19937& rng) {
+    namespace bk = basalt::kernels;
+    cudaStream_t st = nullptr;
+    ck(cudaStreamCreate(&st), "stream");
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    std::uniform_int_distribution<int> code(-127, 127);
+    struct Sh { const char* name; int M, K; };
+    const Sh shs[] = {{"shared gate [512x2048]", 512, 2048}, {"shared down [2048x512]", 2048, 512}};
+    constexpr int TMAX = 320;
+    for (const auto& s : shs) {
+        std::vector<uint8_t> w((size_t) s.M * s.K + (size_t) s.M * 4);
+        for (size_t i = 0; i < (size_t) s.M * s.K; ++i) w[i] = (uint8_t) (int8_t) code(rng);
+        std::vector<float> sc(s.M);
+        for (float& v : sc) v = 0.001f + 0.01f * std::abs(dist(rng));
+        std::memcpy(w.data() + (size_t) s.M * s.K, sc.data(), (size_t) s.M * 4);
+        std::vector<float> hx((size_t) TMAX * s.K);
+        for (float& v : hx) v = dist(rng);
+        void *dw = nullptr, *dxq = nullptr;
+        float *dx = nullptr, *y1 = nullptr;
+        ck(cudaMalloc(&dw, w.size()), "i8 w");
+        ck(cudaMemcpy(dw, w.data(), w.size(), cudaMemcpyHostToDevice), "i8 w up");
+        ck(cudaMalloc(&dx, hx.size() * 4), "i8 x");
+        ck(cudaMemcpy(dx, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice), "i8 x up");
+        ck(cudaMalloc(&dxq, bk::native_q8_1_bytes(s.K, TMAX)), "i8 xq");
+        bk::native_quantize_q8_1(dx, dxq, s.K, TMAX, st);
+        ck(cudaMalloc(&y1, (size_t) TMAX * s.M * 4), "i8 y");
+        const size_t colb = bk::native_q8_1_bytes(s.K, 1);
+        for (int c = 0; c < TMAX; ++c)
+            bk::native_i8row_mmvq(dw, (const char*) dxq + (size_t) c * colb, y1 + (size_t) c * s.M, s.K, s.M, 1, st);
+        std::vector<float> ref((size_t) TMAX * s.M), got((size_t) TMAX * s.M);
+        ck(cudaMemcpyAsync(ref.data(), y1, ref.size() * 4, cudaMemcpyDeviceToHost, st), "i8 ref");
+        ck(cudaStreamSynchronize(st), "i8 sync");
+        for (int T : {4, 16, 17, 31, 32, 33, 64, 65, 96, 127, 128, 129, 192, 242, 255, 256, 257, 320}) {
+            ck(cudaMemsetAsync(y1, 0xff, (size_t) TMAX * s.M * 4, st), "i8 clear");
+            bk::native_i8row_mmvq(dw, dxq, y1, s.K, s.M, T, st);
+            ck(cudaMemcpyAsync(got.data(), y1, (size_t) T * s.M * 4, cudaMemcpyDeviceToHost, st), "i8 got");
+            ck(cudaStreamSynchronize(st), "i8 sync");
+            if (std::memcmp(ref.data(), got.data(), (size_t) T * s.M * 4) != 0) {
+                std::printf("FAIL native_i8row_mmvq %s T=%d: not bitwise the one-column launches\n", s.name, T);
+                std::exit(1);
+            }
+        }
+        std::printf("PASS native_i8row_mmvq %s T up to %d: bitwise one column each\n", s.name, TMAX);
+        cudaFree(dw); cudaFree(dxq); cudaFree(dx); cudaFree(y1);
+    }
+    cudaStreamDestroy(st);
+}
+
 void test_q8_planes_mmvq_parity(std::mt19937& rng) {
     namespace bk = basalt::kernels;
     cudaStream_t st = nullptr;
     ck(cudaStreamCreate(&st), "stream");
     std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
     struct Sh { const char* name; int M, K; };
-    const Sh shs[] = {{"w.proj [8664x2304]", 8664, 2304}, {"w.out [2304x3072]", 2304, 3072}, {"lm_head [65536x2304]", 65536, 2304}};
+    const Sh shs[] = {{"w.proj [8664x2304]", 8664, 2304}, {"w.out [2304x3072]", 2304, 3072}, {"lm_head [65536x2304]", 65536, 2304},
+                      {"shared gate [512x2048]", 512, 2048}, {"shared down [2048x512]", 2048, 512}};
     constexpr int TMAX = 128;
     for (const auto& s : shs) {
         std::vector<float> wf((size_t) s.M * s.K);
@@ -523,7 +575,8 @@ void run_bench(std::mt19937& rng) {
 void run_bench_planes(std::mt19937& rng) {
     namespace bk = basalt::kernels;
     struct Sh { const char* name; int M, K; };
-    const Sh shs[] = {{"w.proj [8664x2304]", 8664, 2304}, {"w.out [2304x3072]", 2304, 3072}, {"lm_head [200064x2304]", 200064, 2304}};
+    const Sh shs[] = {{"w.proj [8664x2304]", 8664, 2304}, {"w.out [2304x3072]", 2304, 3072}, {"lm_head [200064x2304]", 200064, 2304},
+                      {"shared gate [512x2048]", 512, 2048}, {"shared down [2048x512]", 2048, 512}};
     const int Ts[] = {1, 2, 3, 4, 8, 16, 32, 64, 96, 128};
     std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
     cudaStream_t st = nullptr;
@@ -588,6 +641,7 @@ int main(int argc, char** argv) {
     test_case(rng, 257, 6552, 2304, false);
     test_invariance_and_segmented(rng);
     test_q8_planes_mmvq_parity(rng);
+    test_i8row_window_invariance(rng);
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--bench") == 0) run_bench(rng);
         if (std::strcmp(argv[i], "--bench-planes") == 0) run_bench_planes(rng);

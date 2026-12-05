@@ -130,38 +130,21 @@ def nvfp4_rows(codes: np.ndarray, scales: np.ndarray) -> np.ndarray:
     return out.reshape(-1)
 
 
-_E4M3_POS = E4M3[:0x7F].astype(np.float64)          # the finite non-negative E4M3 values, by code
-_E4M3_MID = (_E4M3_POS[:-1] + _E4M3_POS[1:]) / 2     # decision points between neighbouring codes
-_E2M1_POS = E2M1[:8].astype(np.float64)
-_E2M1_MID = (_E2M1_POS[:-1] + _E2M1_POS[1:]) / 2
-
-
-def e4m3_encode(x: np.ndarray) -> np.ndarray:
-    """Non-negative floats -> the nearest E4M3 code bytes (an exact tie goes to the even code), saturating at 448."""
-    x = np.minimum(np.asarray(x, dtype=np.float64), _E4M3_POS[-1])
-    code = np.searchsorted(_E4M3_MID, x, side="left")      # a tie lands on the lower code
-    tie = x == _E4M3_MID[np.minimum(code, len(_E4M3_MID) - 1)]
-    return np.where(tie & (code % 2 == 1), code + 1, code).astype(np.uint8)
-
-
-def nvfp4_quantize(w: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.float32]:
+def nvfp4_quantize(w: np.ndarray, col_weight: np.ndarray | None = None,
+                   hessian: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray, np.float32]:
     """A float matrix [rows, cols] (cols a multiple of 16) -> Model Optimizer's NVFP4 tensors: (codes U8 [rows, cols/2],
-    UE4M3 scales U8 [rows, cols/16], the FP32 matrix scale).  The matrix scale is amax / (6 * 448) and each block of 16
-    values has its UE4M3 scale rounded from amax(block) / 6 / matrix scale; a value takes the nearest E2M1 magnitude."""
+    UE4M3 scales U8 [rows, cols/16], the FP32 matrix scale).  The matrix scale is amax / (6 * 448); each block of 16
+    values takes the UE4M3 scale of least squared error among half to four times amax(block) / 6, each column's error
+    weighed by `col_weight` [cols] when given, and a value the nearest E2M1 magnitude (checkpoint_qwen35.fp4q_rows).
+    With `hessian` [cols, cols] (the inputs' second moment) the values are rounded column by column with error feedback
+    instead (checkpoint_qwen35.fp4q_gptq), the scales weighed by its diagonal."""
+    import checkpoint_qwen35 as Q35      # it imports this module
     w = np.asarray(w, dtype=np.float32)
-    rows, cols = w.shape
-    if cols % 16:
-        raise S.ConvertError(f"an NVFP4 matrix has a multiple of 16 columns, not {cols}")
-    amax = float(np.abs(w).max())
-    s2 = np.float32(amax / (6 * 448)) if amax > 0 else np.float32(1)
-    b = w.reshape(rows, cols // 16, 16).astype(np.float64)
-    sc = np.abs(b).max(-1) / 6 / float(s2)
-    sc8 = e4m3_encode(np.maximum(sc, 2.0 ** -9))
-    div = E4M3[sc8].astype(np.float64)[..., None] * float(s2)
-    q = b / div
-    mag = np.searchsorted(_E2M1_MID, np.abs(q), side="left")
-    code = (mag | ((q < 0) << 3)).astype(np.uint8).reshape(rows, cols)
-    return (code[:, 0::2] | (code[:, 1::2] << 4)).astype(np.uint8), sc8, s2
+    if w.shape[1] % 16:
+        raise S.ConvertError(f"an NVFP4 matrix has a multiple of 16 columns, not {w.shape[1]}")
+    s2 = Q35.fp4q_global(float(np.abs(w).max()))
+    codes, sc = Q35.fp4q_rows(w, s2, col_weight) if hessian is None else Q35.fp4q_gptq(w, s2, hessian)
+    return codes, sc, s2
 
 
 def mxfp8_rows(codes: np.ndarray, scales: np.ndarray) -> np.ndarray:
@@ -207,29 +190,46 @@ def _scales(ent) -> np.ndarray:
     return csf_decode(fixed, np.fromfile(ep, dtype="<u4", count=n, offset=eo))
 
 
+def _source_matrix(ent):
+    """A BF16 or block-FP8 expert matrix as float32, or a message when it holds a non-finite value."""
+    if ent[0] == "bf16":
+        _, (wp, wo, (rows, cols)) = ent
+        x = S._bf16_to_f32(np.fromfile(wp, dtype="<u2", count=rows * cols, offset=wo).reshape(rows, cols))
+    else:
+        _, (wp, wo, (rows, cols)), (sp, so, sdt) = ent
+        sshape = (-(-rows // FP8_BLOCK), -(-cols // FP8_BLOCK))
+        ns = sshape[0] * sshape[1]
+        sc = (np.fromfile(sp, dtype="<f4", count=ns, offset=so) if sdt == "F32"
+              else S._bf16_to_f32(np.fromfile(sp, dtype="<u2", count=ns, offset=so))).reshape(sshape)
+        codes = np.fromfile(wp, dtype=np.uint8, count=rows * cols, offset=wo).reshape(rows, cols)
+        x = fp8_block_dequant(codes, sc, np.arange(rows), cols)
+    if not np.isfinite(x).all():
+        return f"an expert matrix with a non-finite value at {wp.name}+{wo}"
+    return x
+
+
 def _expert_job(args):
     """Blobs of experts [s, s + n) of one layer: [gate | up | down] blocks, and for NVFP4 the FP32 scale tail."""
     entries, n = args[0], args[1]
+    weights = args[2] if len(args) > 2 else None      # per expert (gate/up, down) column weights
+    corr = args[3] if len(args) > 3 else None         # the layer's (gate/up, down) input correlation matrices
+    down_h = args[4] if len(args) > 4 else None       # per expert, its own down input second moment
     out = []
     for e in range(n):
         parts, tail = [], []
-        for ent in entries[e]:
+        for r, ent in enumerate(entries[e]):
             if ent[0] in ("bf16", "fp8b"):     # a BF16 or block-FP8 matrix, quantized here
-                if ent[0] == "bf16":
-                    _, (wp, wo, (rows, cols)) = ent
-                    raw = np.fromfile(wp, dtype="<u2", count=rows * cols, offset=wo).reshape(rows, cols)
-                    x = S._bf16_to_f32(raw)
-                else:
-                    _, (wp, wo, (rows, cols)), (sp, so, sdt) = ent
-                    sshape = (-(-rows // FP8_BLOCK), -(-cols // FP8_BLOCK))
-                    ns = sshape[0] * sshape[1]
-                    sc = (np.fromfile(sp, dtype="<f4", count=ns, offset=so) if sdt == "F32"
-                          else S._bf16_to_f32(np.fromfile(sp, dtype="<u2", count=ns, offset=so))).reshape(sshape)
-                    codes = np.fromfile(wp, dtype=np.uint8, count=rows * cols, offset=wo).reshape(rows, cols)
-                    x = fp8_block_dequant(codes, sc, np.arange(rows), cols)
-                if not np.isfinite(x).all():
-                    return f"an expert matrix with a non-finite value at {wp.name}+{wo}"
-                w, sc, s2 = nvfp4_quantize(x)
+                x = _source_matrix(ent)
+                if isinstance(x, str):
+                    return x
+                cw = None if weights is None else weights[e][r // 2]
+                if r == 2 and down_h is not None:
+                    w, sc, s2 = nvfp4_quantize(x, hessian=down_h[e])
+                elif corr is None:
+                    w, sc, s2 = nvfp4_quantize(x, cw)
+                else:      # the expert's second moment: its own mean squares on the layer's correlations
+                    sq = np.sqrt(cw.astype(np.float64))
+                    w, sc, s2 = nvfp4_quantize(x, hessian=sq[:, None] * corr[r // 2] * sq[None, :])
                 tail.append(s2)
                 parts.append(nvfp4_rows(w, sc))
                 continue
@@ -252,6 +252,53 @@ def _expert_job(args):
 
 
 bounded_imap = S.bounded_imap
+STATS_PRIOR = 16       # routed tokens' worth of the layer's mean statistics added to each expert's own
+
+
+def expert_stats(path: str, n_layers: int, n_expert: int, hidden: int, ff: int):
+    """The routed experts' input statistics (a .npz: per layer l, x2_l [experts, hidden] the sum of x^2 over the tokens
+    routed to each expert at its gate and up input, h2_l [experts, ff] the same at its down input, n_l [experts] those
+    tokens) -> per-column weights ([layer][expert] gate/up [hidden], [layer][expert] down [ff], float32, mean 1): each
+    expert's mean square, with STATS_PRIOR tokens of the layer's mean square added so a rarely routed expert leans on
+    its layer. A file that also holds cx_l [hidden, hidden] and ch_l [ff, ff], the layer's sums of x x^T and h h^T over
+    every routed token, adds per layer those matrices' correlations (float64): the rounding then feeds each column's
+    error forward (nvfp4_quantize's hessian), each expert's second moment taken as its mean squares on them; and one that
+    holds hh_l [experts, ff, ff], each expert's own sum of h h^T, gives the down matrices that second moment instead
+    (with STATS_PRIOR tokens of the layer's)."""
+    try:
+        z = np.load(path)
+    except (OSError, ValueError) as err:
+        raise S.ConvertError(f"--expert-stats {path}: {err}")
+    full, own = "cx_0" in z, "hh_0" in z
+    out = ([], [], [] if full else None, [] if own else None)
+    for l in range(n_layers):
+        try:
+            x2, h2, n = (np.asarray(z[f"{k}_{l}"], np.float64) for k in ("x2", "h2", "n"))
+        except KeyError as err:
+            raise S.ConvertError(f"--expert-stats {path}: no {err.args[0]}")
+        if x2.shape != (n_expert, hidden) or h2.shape != (n_expert, ff) or n.shape != (n_expert,):
+            raise S.ConvertError(f"--expert-stats {path}: layer {l} has shapes {x2.shape} {h2.shape} {n.shape}")
+        if not (np.isfinite(x2).all() and np.isfinite(h2).all()) or (x2 < 0).any() or (h2 < 0).any() or n.sum() <= 0:
+            raise S.ConvertError(f"--expert-stats {path}: layer {l} has a negative or non-finite sum, or no tokens")
+        for s, dst in ((x2, out[0]), (h2, out[1])):
+            c = (s + STATS_PRIOR * s.sum(0) / n.sum()) / (n + STATS_PRIOR)[:, None]
+            dst.append((c / c.mean(1, keepdims=True)).astype(np.float32))
+        if full:
+            pair = []
+            for k, m in (("cx", hidden), ("ch", ff)):
+                c = np.asarray(z[f"{k}_{l}"], np.float64)
+                if c.shape != (m, m) or not np.isfinite(c).all():
+                    raise S.ConvertError(f"--expert-stats {path}: {k}_{l} is not a finite [{m}, {m}] matrix")
+                d = np.sqrt(np.maximum(np.diag(c), 1e-30))
+                pair.append(c / d[:, None] / d[None, :])
+            out[2].append(tuple(pair))
+        if own:
+            hh = np.asarray(z[f"hh_{l}"], np.float32)
+            if hh.shape != (n_expert, ff, ff) or not np.isfinite(hh).all():
+                raise S.ConvertError(f"--expert-stats {path}: hh_{l} is not a finite [{n_expert}, {ff}, {ff}] array")
+            mean = hh.sum(0) / np.float32(n.sum())
+            out[3].append((hh + np.float32(STATS_PRIOR) * mean) / (n + STATS_PRIOR).astype(np.float32)[:, None, None])
+    return out
 
 
 class CheckpointExperts:
@@ -261,7 +308,7 @@ class CheckpointExperts:
 
     ROLES = ("gate_proj", "up_proj", "down_proj")
 
-    def __init__(self, ck: Checkpoint):
+    def __init__(self, ck: Checkpoint, stats: str | None = None, device: str = "cpu", batch: int = 32):
         tc = ck.text
         self.ck = ck
         self.n_layers, self.n_expert = int(tc["num_hidden_layers"]), int(tc["num_experts"])
@@ -301,6 +348,12 @@ class CheckpointExperts:
         self.layout = [(l, self.gu_type, self.d_type, l * self.blob * self.n_expert, self.blob)
                        for l in range(self.n_layers)]
         self.total = self.n_layers * self.n_expert * self.blob
+        self.stats = None if stats is None else expert_stats(stats, self.n_layers, self.n_expert, h, ff)
+        if self.stats is not None and not self.quantized:
+            raise S.ConvertError("--expert-stats weighs the rounding of BF16 or FP8 experts; these experts are NVFP4 already")
+        self.device, self.batch = device, batch
+        if device == "cuda" and not self.quantized:
+            raise S.ConvertError("--expert-device cuda rounds BF16 or FP8 experts; these experts are NVFP4 already")
 
     def _bf16_source(self, shapes):
         """The experts of a BF16 checkpoint, to be quantized to NVFP4 here: per-expert `{e}.{role}.weight` BF16 matrices,
@@ -376,6 +429,21 @@ class CheckpointExperts:
         self.csf = True
         return (f[0], f[1], f[3]), (x[0], x[1], x[3][0])
 
+    def repack_text(self) -> str:
+        """How a BF16 or FP8 checkpoint's experts were rounded, for meta.checkpoint.experts.repack."""
+        st = self.stats
+        rule = "per 16 the UE4M3 scale of least squared error among half to four times amax / 6, nearest E2M1"
+        if st is not None and st[2] is not None:
+            rule = ("columns rounded in order with error feedback through the inverse of each expert's input second "
+                    "moment (GPTQ, damp 0.01, blocks of 128), each 16 values' UE4M3 scale the one of least weighted "
+                    "squared error among half to four times amax / 6 when its group is reached; gate and up: the "
+                    "layer's routed input correlation scaled by the expert's own mean squares; down: "
+                    + ("the expert's own routed second moment" if st[3] is not None else "the same for its inputs"))
+        elif st is not None:
+            rule += ", each column's error weighed by the mean square of the expert's routed inputs"
+        return ("dequantized and quantized to NVFP4" + (" against calibration statistics (--expert-stats)" if st else "")
+                + ": matrix scale amax / (6 * 448), " + rule)
+
     def layout_text(self) -> bytes:
         return S.nvfp4_layout_text(self.n_expert, self.total, self.layout)
 
@@ -383,13 +451,54 @@ class CheckpointExperts:
         for l in range(self.n_layers):
             for s in range(0, self.n_expert, group):
                 n = min(group, self.n_expert - s)
-                yield self.entries[l][s:s + n], n
+                if self.stats is None:
+                    yield self.entries[l][s:s + n], n
+                    continue
+                w = [(self.stats[0][l][e], self.stats[1][l][e]) for e in range(s, s + n)]
+                yield (self.entries[l][s:s + n], n, w, None if self.stats[2] is None else self.stats[2][l],
+                       None if self.stats[3] is None else self.stats[3][l][s:s + n])
 
     def chunks(self, pool, group: int | None = None, depth: int = 32):
-        for b in bounded_imap(pool, _expert_job, ((e, n) for e, n in self.jobs(group or 32)), depth):
+        if self.device == "cuda":
+            yield from self._cuda_chunks(pool)
+            return
+        for b in bounded_imap(pool, _expert_job, self.jobs(group or 32), depth):
             if isinstance(b, str):
                 raise S.ConvertError(b)
             yield b
+
+
+    def _cuda_chunks(self, pool):
+        """The experts rounded on the GPU (nvfp4_gptq_cuda), a layer at a time and `batch` experts of a role at once;
+        the pool reads the matrices."""
+        import nvfp4_gptq_cuda as G
+        st = self.stats
+        for l in range(self.n_layers):
+            got = [[None] * 3 for _ in range(self.n_expert)]
+            for r in range(3):
+                for s in range(0, self.n_expert, self.batch):
+                    ex = range(s, min(s + self.batch, self.n_expert))
+                    xs = list(pool.imap(_source_matrix, [self.entries[l][e][r] for e in ex]))
+                    for x in xs:
+                        if isinstance(x, str):
+                            raise S.ConvertError(x)
+                    cw = h = corr = None
+                    if st is not None:
+                        cw = np.stack([st[r // 2][l][e] for e in ex])
+                        if r == 2 and st[3] is not None:
+                            h = st[3][l][s:s + len(ex)]
+                        elif st[2] is not None:
+                            corr = st[2][l][r // 2]
+                    for e, q in zip(ex, G.quantize(np.stack(xs), cw, h, corr)):
+                        got[e][r] = q
+            out = []
+            for e in range(self.n_expert):
+                t = np.array([q[2] for q in got[e]] + [0.0], dtype="<f4")
+                if not (np.isfinite(t).all() and (t[:3] > 0).all()):
+                    raise S.ConvertError(f"layer {l} expert {e}: a matrix scale that is not finite and positive")
+                out.append(np.concatenate([nvfp4_rows(q[0], q[1]) for q in got[e]]).tobytes())
+                out.append(t.tobytes())
+            yield b"".join(out)
 
 
 # ------------------------------------------------------------------ every other language-model tensor
@@ -700,6 +809,278 @@ class CheckpointDense:
             if isinstance(b, str):
                 raise S.ConvertError(f"{name}: {b}")
             yield b
+
+
+I8_ALIGN = 256
+F16_MIN_NORMAL = 2.0 ** -14
+I8_SCALE_TYPES = {"fp32": np.float32, "fp16": np.float16}
+
+
+def i8_quantize(x: np.ndarray, scale: str = "fp32") -> tuple[np.ndarray, np.ndarray]:
+    """Rows [rows, K] float32 -> (int8 codes [rows, K], one scale per row [rows] as `scale`, fp32 or fp16): symmetric,
+    a row scaled by amax / 127 rounded to the scale type, the codes rounded against that stored scale to nearest with
+    ties to even and clamped to 127 (a zero scale's codes are 0)."""
+    sq = (np.abs(x).max(1) / np.float32(127)).astype(I8_SCALE_TYPES[scale])
+    s = sq.astype(np.float32)
+    q = np.clip(np.rint(x / np.where(s > 0, s, 1)[:, None]), -127, 127) * (s > 0)[:, None]
+    return q.astype(np.int8), sq
+
+
+def _i8_job(args):
+    """Rows [row0, row0 + rows) of a projection in the order the pack stores it -> (int8 codes bytes, scales [rows])."""
+    src, ne0, src_rows, row0, rows, kind, first, base, (k_heads, v_heads, head), scale = args
+    idx = np.arange(row0, row0 + rows)
+    if kind == "rows":
+        idx = S.gdn_index(src_rows, first, v_heads, k_heads, head)[idx]
+    x = _source_rows(src, ne0, src_rows, idx + base)
+    if kind == "cols":
+        x = x[:, S.gdn_index(ne0, 0, v_heads, k_heads, head)]
+    x = np.ascontiguousarray(x, dtype=np.float32)
+    if not np.isfinite(x).all():
+        return "a non-finite value"
+    q, sc = i8_quantize(x, scale)
+    return q.tobytes(), sc
+
+
+class DenseInt8:
+    """The `dense_i8` section: the dense projections as int8 for the engine's int8 GEMMs. The layers' projections the
+    gguf section stores as Q6_K or Q8_0 and the QSA indexer's q and k (GGUF names, rows in the GGUF order), and the
+    draft layer's projections mtp/dense stores as Q8_0 (named `mtp.` + their mtp/dense name, rows as stored), and the
+    hyper-connections' down and up matrices (beside their BF16 copies, which stay). Per
+    tensor, I8_ALIGN-aligned: the codes [out][in] row-major, then one scale per row [out], FP32 or FP16. `record()` is
+    meta.dense_i8; `replaced` names the gguf tensors it stands in for: the layers' Q6_K / Q8_0 projections (the engine
+    reads the indexer's BF16 q and k, the draft layer's Q8_0 and the hyper-connections' BF16 from their own copies)."""
+
+    SECTION = "dense_i8"
+
+    def __init__(self, dense: CheckpointDense, scale: str = "fp32"):
+        if scale not in I8_SCALE_TYPES:
+            raise S.ConvertError(f"an int8 scale is fp32 or fp16, not {scale}")
+        self.dense, self.scale = dense, scale
+        self.scale_bytes = np.dtype(I8_SCALE_TYPES[scale]).itemsize
+        self.plan = []        # (name, in, out, job source)
+        self.replaced = []
+        for name, t in dense.tensors.items():
+            if not name.startswith("blk.") or not (t.type_name in ("Q6_K", "Q8_0")
+                                                   or name.endswith(("indexer.q_proj.weight", "indexer.k_proj.weight"))):
+                continue      # the token embedding, the head and the small BF16 tensors stay where they are
+            self.plan.append((name, int(t.ne[0]), int(t.ne[1]), ("gguf", name)))
+            if t.type_name in ("Q6_K", "Q8_0"):
+                self.replaced.append(name)
+        for name, t in dense.tensors.items():      # the hyper-connections' mixing matrices; their BF16 copies stay (hc8)
+            if re.fullmatch(r"blk\.\d+\.hc_(attn|ffn)_(down|up)\.weight", name):
+                self.plan.append((name, int(t.ne[0]), int(t.ne[1]), ("gguf", name)))
+        ck = dense.ck
+        for n in sorted(ck.t):
+            short = n[len("mtp."):] if n.startswith("mtp.") else None
+            short = short[len("layers.0."):] if short and short.startswith("layers.0.") else short
+            if short in S.MTP_Q8:
+                shape = ck.t[n][3]
+                self.plan.append(("mtp." + short, int(np.prod(shape[1:])), int(shape[0]), ("mtp", n)))
+        self.tensors, at = {}, 0
+        for name, k, n, _ in self.plan:
+            scales = at + k * n + (-(k * n)) % I8_ALIGN
+            self.tensors[name] = {"offset": at, "in": k, "out": n, "scales_offset": scales}
+            at = scales + self.scale_bytes * n
+            at += (-at) % I8_ALIGN
+        self.total = at
+
+    def jobs(self, k, n, where):
+        d = self.dense
+        if where[0] == "mtp":
+            p, off, dt, shape, _ = d.ck.t[where[1]]
+            if dt == "BF16":
+                src = {"kind": "bf16", "path": str(p), "off": off}
+            else:
+                src, _ = d._source(where[1], dt, shape)
+                if src is None:
+                    raise S.ConvertError(f"{where[1]} is {dt}; the int8 copy reads BF16 or quantized projections")
+            kind, first, base, src_rows = None, 0, 0, n
+        else:
+            t = d.tensors[where[1]]
+            if t.how not in ("id", "vrows", "zrows", "vcols", "split"):
+                raise S.ConvertError(f"{where[1]}: the int8 copy does not take the {t.how} transform")
+            kind = {"vrows": "rows", "zrows": "rows", "vcols": "cols"}.get(t.how)
+            first = d.gdn_first if t.how == "vrows" else 0
+            base = t.rows[0] if t.how == "split" else 0
+            src_rows = int(d.ck.t[t.src][3][0])
+            src = t.qsrc if t.qsrc is not None else {"kind": "bf16", "path": str(d.ck.t[t.src][0]), "off": d.ck.t[t.src][1]}
+        step = max(1, VALUES_PER_JOB // k)
+        for r in range(0, n, step):
+            yield (src, k, src_rows, r, min(step, n - r), kind, first, base, d.gdn, self.scale)
+
+    def chunks(self, pool, depth: int = 64):
+        at = 0
+        for name, k, n, where in self.plan:
+            scales = []
+            for b in bounded_imap(pool, _i8_job, self.jobs(k, n, where), depth):
+                if isinstance(b, str):
+                    raise S.ConvertError(f"{name}: {b}")
+                yield b[0]
+                scales.append(b[1])
+            sq = np.concatenate(scales)
+            rec = self.tensors[name]
+            rec["scales_zero"] = int((sq == 0).sum())
+            if self.scale == "fp16":
+                rec["scales_subnormal"] = int(((sq > 0) & (sq < F16_MIN_NORMAL)).sum())
+            pad = rec["scales_offset"] - rec["offset"] - k * n
+            sc = np.ascontiguousarray(sq, dtype=sq.dtype.newbyteorder("<")).tobytes()      # [out]
+            end = rec["scales_offset"] + len(sc)
+            yield b"\0" * pad + sc + b"\0" * ((-end) % I8_ALIGN)
+            at = end + (-end) % I8_ALIGN
+        assert at == self.total
+
+    def record(self, only: bool) -> dict:
+        return {"section": self.SECTION, "bytes": self.total, "block": "row", "scale": self.scale,
+                "align": I8_ALIGN,
+                "codes": "int8 [out][in] row-major; a layer tensor's rows in the GGUF order of its name, a draft "
+                         "tensor's (mtp. + its mtp/dense name) as mtp/dense stores them",
+                "scales": f"{self.scale} [out]: amax / 127 of each row, rounded to {self.scale}; the codes rounded "
+                          "against it to nearest, ties to even, clamped to +-127",
+                "only_copy": only, "from": "the checkpoint's projections as stored", "tensors": self.tensors}
+
+
+class HeadInt8:
+    """The `head_i8` section: the output head as int8 rows for the engine's W8A8 head GEMM, rounded once from the
+    checkpoint's BF16 lm_head (never from the Q8_0 copy). Codes [vocab][in] row-major, I8_ALIGN-aligned, then one FP32
+    scale per row: amax / 127 of the row, the codes rounded against it to nearest, ties to even, clamped to +-127."""
+
+    SECTION = "head_i8"
+
+    def __init__(self, ck: "Checkpoint"):
+        if "lm_head.weight" not in ck.t:
+            raise S.ConvertError("the checkpoint has no lm_head.weight")
+        p, off, dt, shape, _ = ck.t["lm_head.weight"]
+        if dt != "BF16" or len(shape) != 2:
+            raise S.ConvertError(f"lm_head.weight is {dt} {shape}; the int8 head reads a BF16 matrix")
+        self.src = {"kind": "bf16", "path": str(p), "off": off}
+        self.n, self.k = int(shape[0]), int(shape[1])
+        self.scales_offset = self.k * self.n + (-(self.k * self.n)) % I8_ALIGN
+        end = self.scales_offset + 4 * self.n
+        self.total = end + (-end) % I8_ALIGN
+
+    def chunks(self, pool, depth: int = 64):
+        step = max(1, VALUES_PER_JOB // self.k)
+        jobs = ((self.src, self.k, self.n, r, min(step, self.n - r), None, 0, 0, (0, 0, 0), "fp32")
+                for r in range(0, self.n, step))
+        scales = []
+        for b in bounded_imap(pool, _i8_job, jobs, depth):
+            if isinstance(b, str):
+                raise S.ConvertError(f"lm_head.weight: {b}")
+            yield b[0]
+            scales.append(b[1])
+        sq = np.concatenate(scales).astype("<f4")
+        pad = self.scales_offset - self.k * self.n
+        sc = sq.tobytes()
+        end = self.scales_offset + len(sc)
+        yield b"\0" * pad + sc + b"\0" * ((-end) % I8_ALIGN)
+
+    def record(self) -> dict:
+        return {"section": self.SECTION, "bytes": self.total, "in": self.k, "out": self.n, "align": I8_ALIGN,
+                "scales_offset": self.scales_offset, "scale": "fp32",
+                "codes": "int8 [out][in] row-major, the rows of the checkpoint's lm_head.weight",
+                "scales": "fp32 [out]: amax / 127 of each row; the codes rounded against it to nearest, ties to even, "
+                          "clamped to +-127",
+                "from": "the checkpoint's BF16 lm_head.weight, rounded once"}
+
+
+_E4M3_POS = E4M3[:0x7F].astype(np.float32)   # the finite non-negative E4M3FN values, ascending by code
+
+
+def fp8_row_quantize(x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """NInfer's row-scaled FP8 rounding (tools/convert/quantization/fp8_row.py, Apache-2.0): per row the BF16 scale
+    RNE(amax / 448) (the smallest subnormal when that underflows), each value times the scale's FP32 reciprocal, clamped
+    to +-448 and rounded to the nearest E4M3FN code, ties to even; an all-zero row is zero codes and a zero scale.
+    x float32 [rows, cols] -> (codes uint8 [rows, cols], scales as BF16 words uint16 [rows])."""
+    amax = np.max(np.abs(x), axis=1)
+    zero = amax == np.float32(0.0)
+    raw = (amax.astype(np.float64) / 448.0).astype(np.float32)
+    bits = raw.view(np.uint32).astype(np.uint64)
+    words = ((bits + np.uint64(0x7FFF) + ((bits >> np.uint64(16)) & np.uint64(1))) >> np.uint64(16)).astype(np.uint16)
+    words[(words == 0) & ~zero] = 1
+    scale = (words.astype(np.uint32) << 16).view(np.float32)
+    recip = np.zeros(scale.shape, dtype=np.float32)
+    recip[~zero] = (1.0 / scale[~zero].astype(np.float64)).astype(np.float32)
+    v = np.clip((x.astype(np.float64) * recip[:, None].astype(np.float64)).astype(np.float32), -448.0, 448.0)
+    mag = np.abs(v)
+    upper = np.minimum(np.searchsorted(_E4M3_POS, mag, side="left").astype(np.int16), 0x7E)
+    lower = np.maximum(upper - 1, 0)
+    dl = mag - _E4M3_POS[lower]
+    du = _E4M3_POS[upper] - mag
+    up = (du < dl) | ((du == dl) & ((upper & 1) == 0))
+    codes = np.where(up, upper, lower).astype(np.uint8)
+    codes |= np.where(np.signbit(v), 0x80, 0).astype(np.uint8)
+    codes[zero] = 0
+    words[zero] = 0
+    return codes, words
+
+
+def _fp8_job(args):
+    src, ne0, ne1, row0, rows = args
+    x = np.ascontiguousarray(_source_rows(src, ne0, ne1, np.arange(row0, row0 + rows)), dtype=np.float32)
+    if not np.isfinite(x).all():
+        return "a non-finite value"
+    q, w = fp8_row_quantize(x)
+    return q.tobytes(), w
+
+
+class HcFp8:
+    """The `hc_fp8` section: the hyper-connections' down and up matrices (every layer's attn and ffn pair and the output
+    mixer's, and the draft layer's under their hc8 names) as E4M3 codes with one BF16 scale per row, for the engine's FP8 mix chain (NInfer's), rounded once from the
+    checkpoint's BF16 matrices. Per tensor, I8_ALIGN-aligned: codes [rows][cols] row-major, then the scales [rows]."""
+
+    SECTION = "hc_fp8"
+
+    def __init__(self, ck: "Checkpoint"):
+        n_layers = int(ck.text["num_hidden_layers"])
+        pre = "model.language_model."
+        names = []
+        for l in range(n_layers):
+            for half, hf in (("attn", "attn_hyper_connection"), ("ffn", "mlp_hyper_connection")):
+                for part in ("down", "up"):
+                    names.append((f"blk.{l}.hc_{half}_{part}.weight", f"{pre}layers.{l}.{hf}.input_mix_weight_{part}.weight"))
+        for part in ("down", "up"):
+            names.append((f"output_hc_{part}.weight", f"{pre}hyper_connection_mixer.input_mix_weight_{part}.weight"))
+        for hf in ("attn_hyper_connection", "mlp_hyper_connection", "hyper_connection_mixer"):   # the draft layer's
+            for part in ("down", "up"):
+                n = f"{hf}.input_mix_weight_{part}.weight"
+                src = f"mtp.{n}" if hf == "hyper_connection_mixer" else f"mtp.layers.0.{n}"
+                if src in ck.t:
+                    names.append((f"mtp.{n}", src))
+        self.plan, self.entries, off = [], {}, 0
+        for gname, cname in names:
+            if cname not in ck.t:
+                raise S.ConvertError(f"the checkpoint has no {cname}")
+            p, o, dt, shape, _ = ck.t[cname]
+            if dt != "BF16" or len(shape) != 2:
+                raise S.ConvertError(f"{cname} is {dt} {shape}; the FP8 copy reads a BF16 matrix")
+            rows, cols = int(shape[0]), int(shape[1])
+            codes = rows * cols
+            scales = off + codes + (-codes) % I8_ALIGN
+            end = scales + 2 * rows
+            self.entries[gname] = {"rows": rows, "cols": cols, "codes": off, "scales": scales}
+            self.plan.append(({"kind": "bf16", "path": str(p), "off": o}, cols, rows, off, scales, end + (-end) % I8_ALIGN))
+            off = end + (-end) % I8_ALIGN
+        self.total = off
+
+    def chunks(self, pool, depth: int = 64):
+        for src, cols, rows, off, scales_off, end in self.plan:
+            step = max(1, VALUES_PER_JOB // cols)
+            jobs = ((src, cols, rows, r, min(step, rows - r)) for r in range(0, rows, step))
+            words = []
+            for b in bounded_imap(pool, _fp8_job, jobs, depth):
+                if isinstance(b, str):
+                    raise S.ConvertError(f"hc_fp8: {b}")
+                yield b[0]
+                words.append(b[1])
+            sc = np.concatenate(words).astype("<u2").tobytes()
+            yield b"\0" * (scales_off - off - rows * cols) + sc + b"\0" * (end - scales_off - len(sc))
+
+    def record(self) -> dict:
+        return {"section": self.SECTION, "bytes": self.total, "align": I8_ALIGN, "scale": "bf16",
+                "codes": "E4M3FN [rows][cols] row-major", "scales": "BF16 [rows]: RNE(amax / 448) of each row",
+                "from": "the checkpoint's BF16 hyper-connection matrices, rounded once (NInfer's fp8_row rounding)",
+                "tensors": self.entries}
 
 
 def _source_rows(src, ne0, ne1, rows: np.ndarray) -> np.ndarray:
@@ -1017,7 +1398,7 @@ def ple_table(ck: Checkpoint, dim: int, quant: str = "q8_0", layer: int | None =
         return PleNvfp4(ck, dim=dim)
     if not any(k.endswith("ngram_embedding.weight_scale") for k in ck.t) \
             and any(re.search(r"ngram_embedding\.(shard_\d+\.)?weight$", k) for k in ck.t):
-        return PleFloat(ck, dim)
+        return PleFloat(ck, dim, quant=quant)
     hits = sorted({ck.t[k][0] for k in ck.t
                    if "ngram_embedding.shard_" in k or k.endswith("ngram_embedding.weight_scale")})
     if not any(k.endswith("ngram_embedding.weight_scale") for k in ck.t):
@@ -1076,12 +1457,15 @@ class PleNvfp4:
 
 class PleFloat:
     """The n-gram table of a checkpoint that stores it as BF16 or F32 shards (`...ngram_embedding.shard_K.weight`, rows
-    of one head's width) or as one `...ngram_embedding.weight`, as Q8_0 rows rounded once from the values."""
+    of one head's width) or as one `...ngram_embedding.weight`, as rows of `quant` (Q8_0 or IQ4_NL) rounded once from
+    the values."""
 
-    def __init__(self, ck: Checkpoint, dim: int, chunk_rows: int = 65536):
+    def __init__(self, ck: Checkpoint, dim: int, chunk_rows: int = 65536, quant: str = "q8_0"):
+        if quant not in S.PLE_ROW_BLOCK_BYTES:
+            raise S.ConvertError(f"{quant}: the PLE is iq4_nl or q8_0")
         if dim % 32:
             raise S.ConvertError(f"PLE rows of {dim} values are not whole blocks of 32")
-        self.chunk_rows, self.dim = chunk_rows, dim
+        self.chunk_rows, self.dim, self.quant = chunk_rows, dim, quant
         found = {int(m.group(1)): k for k in ck.t for m in [re.search(r"ngram_embedding\.shard_(\d+)\.weight$", k)] if m}
         whole = [k for k in ck.t if k.endswith("ngram_embedding.weight")]
         if whole and not found:   # one tensor: the table as the model holds it (padded rows included)
@@ -1097,30 +1481,30 @@ class PleFloat:
             self.shards.append((ck.t[found[i]][0], ck.t[found[i]][1], dt, shape[0]))
         self.paths = sorted({sh[0] for sh in self.shards})
         self.rows = sum(sh[3] for sh in self.shards)
-        self.nbytes = self.rows * (dim // 32 * 34)
-        self.type_name, self.type_id = S.PLE_TYPES["q8_0"]
-        self.conversion = {"src_type": "BF16/F32", "dst_type": "Q8_0",
-                           "method": "Q8_0 blocks of 32 from the stored values (ggml reference rounding)"}
+        self.nbytes = self.rows * (dim // 32 * S.PLE_ROW_BLOCK_BYTES[quant])
+        self.type_name, self.type_id = S.PLE_TYPES[quant]
+        self.conversion = {"src_type": "BF16/F32", "dst_type": self.type_name,
+                           "method": f"{self.type_name} {S.PLE_FP8_METHOD[quant]} from the stored values"}
 
     def jobs(self):
         for path, off, dt, rows in self.shards:
             w = 2 if dt == "BF16" else 4
             for r in range(0, rows, self.chunk_rows):
-                yield (str(path), off + r * self.dim * w, dt, min(self.chunk_rows, rows - r), self.dim)
+                yield (str(path), off + r * self.dim * w, dt, min(self.chunk_rows, rows - r), self.dim, self.quant)
 
     def chunks(self, pool, depth: int = 16):
         yield from bounded_imap(pool, _ple_float_job, self.jobs(), depth)
 
 
 def _ple_float_job(args):
-    path, off, dt, rows, dim = args
+    path, off, dt, rows, dim, quant = args
     if dt == "BF16":
         x = S._bf16_to_f32(np.fromfile(path, dtype="<u2", count=rows * dim, offset=off))
     else:
         x = np.fromfile(path, dtype="<f4", count=rows * dim, offset=off)
     if not np.isfinite(x).all():
         raise S.ConvertError("the n-gram table holds a non-finite value")
-    return S.q8_0(x)
+    return S.iq4_nl(x) if quant == "iq4_nl" else S.q8_0(x)
 
 
 def _ple_nvfp4_job(args):

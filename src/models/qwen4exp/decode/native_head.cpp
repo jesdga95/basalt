@@ -2,11 +2,13 @@
 #include "basalt/model/adapter.hpp"
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/core/loader.hpp"
+#include "basalt/core/model_file.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/qwen4exp/kernels/q6k_head.hpp"
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
+#include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 #include "basalt/platform/memory.hpp"
 
 #include <cuda_runtime.h>
@@ -19,13 +21,23 @@
 namespace basalt::core {
 
 NativeHead::~NativeHead() {
+    if (i8_) cudaFree(i8_);
     if (vproxy_) cudaFree(vproxy_);
     if (scratch_) cudaFree(scratch_);
     if (weights_) cudaFree(weights_);
 }
 
-bool NativeHead::plan_bytes(const std::vector<std::string>& shards, uint64_t& out, int& type, int64_t& rows,
+bool NativeHead::plan_bytes(const std::vector<std::string>& shards, const ModelFile& mf, uint64_t& out,
                             std::string& err) {
+    if (const Json* rec = mf.meta().get("head_i8")) {   // the int8 rows, the head's only form
+        const Json *in = rec->get("in"), *n = rec->get("out");
+        if (in == nullptr || n == nullptr) {
+            err = "native head: meta.head_i8 has no shape";
+            return false;
+        }
+        out = basalt::kernels::w8a8_plane_bytes((long long) n->u64(), (int) in->u64());
+        return true;
+    }
     try {
         const basalt::GgufModel model(shards);
         const basalt::TensorInfo* tensor = model.find("output.weight");
@@ -37,8 +49,6 @@ bool NativeHead::plan_bytes(const std::vector<std::string>& shards, uint64_t& ou
                                                         (int) tensor->shape[1]);
         if (tensor->type == 14 && basalt::kernels::q6k_vhead_supported((int) tensor->shape[0], (int) tensor->shape[1], 1))
             out += basalt::kernels::q6k_vproxy_bytes((int64_t) tensor->shape[1]);
-        type = (int) tensor->type;
-        rows = (int64_t) tensor->shape[1];
         return true;
     } catch (const std::exception& error) {
         err = std::string("native head: ") + error.what();
@@ -46,12 +56,14 @@ bool NativeHead::plan_bytes(const std::vector<std::string>& shards, uint64_t& ou
     }
 }
 
-bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int64_t n_out, LoadPlan& reads, std::string& err) {
+bool NativeHead::load(const std::vector<std::string>& shards, const ModelFile& mf, int64_t n_in, int64_t n_out,
+                      LoadPlan& reads, std::string& err) {
     if (loaded()) { err = "native head is already loaded"; return false; }
     if (n_in <= 0 || n_out <= 0 || n_in > INT_MAX || n_out > INT_MAX || n_in % 256) {
         err = "native head requires positive int32 dimensions and whole 256-value rows";
         return false;
     }
+    if (mf.meta().get("head_i8") != nullptr) return load_i8(mf, n_in, n_out, reads, err);
     try {
         // The architecture is the metadata shard's; output.weight comes from whichever shard holds it (shard 2
         // of Unsloth's UD-Q4_K_XL, whose shard 1 holds no tensor).  GgufModel refuses a duplicate across shards.
@@ -110,11 +122,51 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
     }
 }
 
+bool NativeHead::load_i8(const ModelFile& mf, int64_t n_in, int64_t n_out, LoadPlan& reads, std::string& err) {
+    const Json* rec = mf.meta().get("head_i8");
+    const Json *in = rec->get("in"), *out = rec->get("out"), *so = rec->get("scales_offset");
+    const FileRange r = mf.range("head_i8");
+    if (in == nullptr || out == nullptr || so == nullptr || r.empty() || (int64_t) in->u64() != n_in ||
+        (int64_t) out->u64() != n_out || n_in % 128 != 0 || n_out % 128 != 0) {
+        err = "native head: meta.head_i8 does not describe an int8 head of the canonical dimensions";
+        return false;
+    }
+    n_in_ = (int) n_in;
+    n_out_ = (int) n_out;
+    bytes_ = basalt::kernels::w8a8_plane_bytes(n_out_, n_in_);
+    void* p = nullptr;
+    if (cudaMalloc(&p, bytes_) != cudaSuccess ||
+        cudaMalloc(&scratch_, basalt::kernels::native_q8_1_bytes((int) n_in, 1)) != cudaSuccess) {
+        if (p != nullptr) cudaFree(p);
+        cudaGetLastError();
+        err = "native head: no room for the int8 head";
+        return false;
+    }
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) dev = 0;
+    const int file = reads.file(r.path);
+    const uint64_t codes = (uint64_t) n_in_ * (uint64_t) n_out_;
+    LoadItem c;
+    c.file = file;
+    c.off = r.offset;
+    c.bytes = codes;
+    c.dev = p;
+    c.device = dev;
+    reads.add(c);
+    LoadItem sc = c;
+    sc.off = r.offset + so->u64();
+    sc.bytes = (uint64_t) n_out_ * 4;
+    sc.dev = static_cast<uint8_t*>(p) + ((codes + 15) & ~15ull);
+    reads.add(sc);
+    i8_ = p;
+    return true;
+}
+
 bool NativeHead::finish(std::string& err) {
     if (!loaded()) return true;
     // a Q8_0 head in bit planes, rewritten in place: the same bytes per row, read by every kernel of this head
     if (type_ == 8 && basalt::kernels::q80p_supported(n_in_, 1)) {
-        basalt::kernels::q80p_pack(weights_, n_out_, nullptr);
+        basalt::kernels::q80p_pack(weights_, n_in_, n_out_, nullptr);
         if (cudaDeviceSynchronize() != cudaSuccess) {
             err = "native head: the bit planes failed";
             return false;
@@ -138,7 +190,10 @@ bool NativeHead::run(const float* mixed, float* logits, void* stream, std::strin
         return false;
     }
     try {
-        if (type_ == 13) {
+        if (i8_ != nullptr) {   // W8A8 on the int8 rows (the activations rounded once, from the floats)
+            basalt::kernels::w8a8_quantize(mixed, scratch_, n_in_, 1, stream);
+            basalt::kernels::w8a8_head(i8_, n_in_, n_out_, scratch_, 1, logits, stream);
+        } else if (type_ == 13) {
             basalt::kernels::native_q5_k_f32(weights_, mixed, scratch_, logits, n_in_, n_out_, 1, stream);
         } else if (planes_) {
             basalt::kernels::native_quantize_q8_1(mixed, scratch_, n_in_, 1, stream);

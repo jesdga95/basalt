@@ -44,6 +44,11 @@ public:
     /// Layer split: load only blocks [lb, le) (every other `blk.N.` projection belongs to another GPU's stage; the
     /// PLE tensors are loaded everywhere).  Process-wide, read by the next `load`; (-1, -1) = all layers.
     static void set_layer_range(int lb, int le);
+    /// Matrices another copy serves (the pack's int8 copies, WeightRef::i8): still served (served_names), never
+    /// loaded or planned here.
+    static void set_served_elsewhere(std::set<std::string> names);
+    /// Whether `name` is one of the projections this class serves (by its name alone).
+    static bool projection_name(const std::string& name);
     /// A model whose dense index holds `blk.1.ple_key.weight` unquantized serves the PLE from that row, so the key is
     /// taken out of `skip` and `load` does not upload the source tensor over it.  A quantized row leaves `skip`
     /// unchanged.
