@@ -90,13 +90,13 @@ __device__ __forceinline__ void hc_q8_1_store(float xi, HcQ81* __restrict__ y, i
     if (lane == 0) y[ib].ds = q8_1_ds(d, sum);
 }
 
-// The int8-row form's q8_1 blocks (x and lo, in a tile and in a wide window alike): d = amax times 1 / 127, each code
-// round(x * (1 / d)) (to nearest even) with the block's one approximate reciprocal; few instructions on the read's
-// critical path, the same in every kernel that forms them
-__device__ __forceinline__ float hc_q8_d(float amax) { return q8_1_finite(amax * (1.0f / 127.0f)); }
-__device__ __forceinline__ float hc_q8_inv(float d) { return d != 0.0f ? __fdividef(1.0f, d) : 0.0f; }
+// The int8-row form's q8_1 blocks (x and lo, in a tile and in a wide window alike): d as q8_1_store's, each code
+// round(x * (1 / d)) with the block's one correctly rounded reciprocal
+__device__ __forceinline__ float hc_q8_d(float amax) { return q8_1_finite(amax / 127.0f); }
+__device__ __forceinline__ float hc_q8_inv(float d) { return d != 0.0f ? __frcp_rn(d) : 0.0f; }
 __device__ __forceinline__ int8_t hc_q8_code(float xi, float inv) {
-    return (int8_t) max(-127, min(127, __float2int_rn(xi * inv)));
+    const float q = roundf(xi * inv);
+    return (int8_t) (q > 127.0f ? 127.0f : q < -127.0f ? -127.0f : q);
 }
 __device__ __forceinline__ void hc_q8_1_store_i8(float xi, HcQ81* __restrict__ y, int ib, int lane) {
     // the warp's largest magnitude in one reduction: non-negative floats order as their bits
