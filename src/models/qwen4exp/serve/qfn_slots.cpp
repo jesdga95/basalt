@@ -461,6 +461,7 @@ bool QfnEngine::slot_cells_source(int b, std::vector<basalt::core::ConversationK
         if (batch_spec ? !mtp.store_source(b, positions, kv.back(), e)
                        : !mtp.snapshot_main(e) || !basalt::core::conversation_kv_source(kv.back(), mtp.kv_state(), g, positions, false, e))
             return false;
+        kv.back().shared = kv.back().shared || !batch_spec;   // the main sequence's working state, which any session drafts in
     }
     return true;
 }
