@@ -1369,8 +1369,9 @@ namespace {
 //              w_inject rows over the half-stream (cn_dot)
 //   wide_down  the int8-row w_down over each half-stream on int8 tensor cores: 64 rows x 32 tokens a block
 //   wide_lo    per token: rs, lo (and its q8_1 blocks), inject
-//   up         native_i8row_mmvq (native_mmvq.hpp), the same chain, the logits into xn
+//   up         native_i8row_mmvq (native_mmvq.hpp), the same chain, the logits into xn (up to 32 tokens: upmix, below)
 //   wide_mix   per token and column: R', the gates and mixed (and its q8_1 blocks), R <- R'
+//   upmix      up and wide_mix as one kernel (up to 32 tokens): the logits on int8 tensor cores, the same chain
 struct WideArgs {
     HcQ81* xq;     // [T][D / 32]
     float* cnp;    // [T][CN_HS][CN_ROWS]
@@ -1525,6 +1526,100 @@ __global__ void __launch_bounds__(THREADS) hc_wide_mix_kernel(const __grid_const
     }
     a.mixed[(size_t) k * N + d] = s / (float) HC;
     if (a.xq != nullptr) hc_q8_1_store_native(s / (float) HC, static_cast<HcQ81*>(a.xq), k * (N / 32) + d / 32, threadIdx.x & 31);
+}
+// The up product and the mix in one kernel (the logits never reach memory): the same arithmetic as native_mmvq's int8-row
+// chain (four chains of one block's integer dots times d_x, (c0 + c1) + (c2 + c3), times the row's scale) followed by
+// the mix's. Tokens [8 NT by, +8 NT) and columns [32 bx, +32): warp w the columns 4 w .. 4 w + 3, its MMA tile's row
+// 4 j + c the up row c N + d for column j (the weights' fragments held for the NT token tiles), so the four rows a
+// column's mix sums over sit in the four lanes g % 4 of one lane group and the values meet by shuffles; a column group's
+// q8_1 block is then formed a token a warp.
+constexpr int UPMIX_NT = 1;   // token tiles of 8 a block
+__global__ void __launch_bounds__(256) hc_wide_upmix_kernel(const __grid_constant__ HcLaunch L, WideArgs W, const int8_t* __restrict__ w8) {
+    __shared__ float mx[8 * UPMIX_NT][32];
+    const HcFusedArgs& a = L.a;
+    const int T = a.T;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t4 = lane & 3;
+    const int n0 = blockIdx.y * 8 * UPMIX_NT, d0 = blockIdx.x * 32;
+    const int rowA = (g & 3) * N + d0 + 4 * warp + (g >> 2), rowB = ((g + 8) & 3) * N + d0 + 4 * warp + ((g + 8) >> 2);
+    const int8_t* wa = w8 + (size_t) rowA * LR + 4 * t4;
+    const int8_t* wb = w8 + (size_t) rowB * LR + 4 * t4;
+    const float* srow = reinterpret_cast<const float*>(w8 + (size_t) D * LR);
+    uint32_t aw[LR / 32][4];
+#pragma unroll
+    for (int kb = 0; kb < LR / 32; ++kb) {   // constant weights, ahead of the wait
+        aw[kb][0] = __ldg(reinterpret_cast<const uint32_t*>(wa + 32 * kb));
+        aw[kb][1] = __ldg(reinterpret_cast<const uint32_t*>(wb + 32 * kb));
+        aw[kb][2] = __ldg(reinterpret_cast<const uint32_t*>(wa + 32 * kb + 16));
+        aw[kb][3] = __ldg(reinterpret_cast<const uint32_t*>(wb + 32 * kb + 16));
+    }
+    const float scA = __ldg(srow + rowA), scB = __ldg(srow + rowB);
+    pdl_wait();
+    pdl_launch_dependents();
+    float ch[UPMIX_NT][4][4] = {};
+#pragma unroll
+    for (int kb = 0; kb < LR / 32; ++kb) {
+#pragma unroll
+        for (int nt = 0; nt < UPMIX_NT; ++nt) {
+            const int n = n0 + 8 * nt + g;
+            const HcQ81* xb = W.loq + (size_t) (n < T ? n : 0) * (LR / 32) + kb;
+            const uint32_t b0 = n < T ? *reinterpret_cast<const uint32_t*>(xb->qs + 4 * t4) : 0u;
+            const uint32_t b1 = n < T ? *reinterpret_cast<const uint32_t*>(xb->qs + 16 + 4 * t4) : 0u;
+            float dx[2];
+#pragma unroll
+            for (int q = 0; q < 2; ++q) {
+                const int k = n0 + 8 * nt + 2 * t4 + q;
+                dx[q] = k < T ? __low2float(W.loq[(size_t) k * (LR / 32) + kb].ds) : 0.0f;
+            }
+            int d[4];
+            asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};"
+                : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
+                : "r"(aw[kb][0]), "r"(aw[kb][1]), "r"(aw[kb][2]), "r"(aw[kb][3]), "r"(b0), "r"(b1), "r"(0));
+#pragma unroll
+            for (int jj = 0; jj < 4; ++jj) ch[nt][kb & 3][jj] = fmaf(dx[jj & 1], float(d[jj]), ch[nt][kb & 3][jj]);
+        }
+    }
+    const int c = g & 3, q = g >> 2;
+#pragma unroll
+    for (int nt = 0; nt < UPMIX_NT; ++nt) {
+        float v[4];   // the logits of rows (g, g + 8) of tokens (2 t4, 2 t4 + 1) of the tile
+#pragma unroll
+        for (int jj = 0; jj < 4; ++jj)
+            v[jj] = __fmul_rn(__fadd_rn(__fadd_rn(ch[nt][0][jj], ch[nt][1][jj]), __fadd_rn(ch[nt][2][jj], ch[nt][3][jj])), jj < 2 ? scA : scB);
+        // lane (g = 4 q + c, t4) takes the item c: the four logits of its column and token, from the lanes (4 q + c', t4)
+        float lg[4];
+#pragma unroll
+        for (int r = 0; r < 4; ++r)
+#pragma unroll
+            for (int cc = 0; cc < 4; ++cc) {
+                const float x = __shfl_sync(0xffffffffu, v[r], (4 * q + cc) * 4 + t4);
+                if (c == r) lg[cc] = x;
+            }
+        const int tl = 8 * nt + 2 * t4 + (c & 1), k = n0 + tl, dl = 4 * warp + 2 * (c >> 1) + q, d = d0 + dl;
+        float m = 0.0f;
+        if (k < T) {
+            float sum = 0.0f;
+#pragma unroll
+            for (int cc = 0; cc < HC; ++cc) {
+                const int i = cc * N + d;
+                float rv = a.R[(size_t) k * D + i];
+                if (a.apply) rv = fmaf(bo_at(a, k, d), 2.0f * sigmoidf_(a.inj_prev[k * HC + cc] / (float) HC), rv);
+                const float px = rv * a.w_norm[i];
+                const float x = px * a.rs[k * HC + cc];
+                sum = __fadd_rn(sum, __fmul_rn(x, sigmoidf_(lg[cc])));
+                if (a.apply) a.R_out[(size_t) k * D + i] = rv;
+            }
+            m = sum / (float) HC;
+            a.mixed[(size_t) k * N + d] = m;
+        }
+        mx[tl][dl] = m;
+    }
+    __syncthreads();
+#pragma unroll
+    for (int nt = 0; nt < UPMIX_NT; ++nt) {
+        const int kt = n0 + 8 * nt + warp;
+        if (a.xq != nullptr && kt < T)
+            hc_q8_1_store_native(mx[8 * nt + warp][lane], static_cast<HcQ81*>(a.xq), kt * (N / 32) + d0 / 32, lane);
+    }
 }
 using WideXFn = void (*)(HcLaunch, WideArgs, int);
 constexpr WideXFn kWideX[MAXT] = {hc_wide_x_kernel<1>, hc_wide_x_kernel<2>, hc_wide_x_kernel<3>, hc_wide_x_kernel<4>,
@@ -1982,11 +2077,15 @@ static void hc_fused_read_wide(const HcFusedArgs& a, void* stream) {
     if (rest > 0) launch_pdl(kWideX[rest - 1], dim3(CN_HS, 1), dim3(THREADS), (size_t) SMEM, s, L, W, full * XT);
     launch_pdl(hc_wide_down_kernel<4>, dim3(LR / 64, (unsigned) ((T + 31) / 32), CN_HS), dim3(128), (size_t) 0, s, (const int8_t*) h.i8_down, W, T);
     launch_pdl(hc_wide_lo_kernel, dim3((unsigned) T), dim3(THREADS), (size_t) 0, s, L, W);
-    constexpr int kUpCols = 320;   // native_i8row_mmvq's columns a call
-    for (int c0 = 0; c0 < T; c0 += kUpCols)
-        basalt::kernels::native_i8row_mmvq(h.i8_up, W.loq + (size_t) c0 * (LR / 32), h.xn + (size_t) c0 * D, LR, D,
-                                           std::min(kUpCols, T - c0), stream);
-    launch_pdl(hc_wide_mix_kernel, dim3((unsigned) T, N / THREADS), dim3(THREADS), (size_t) 0, s, L);
+    if (T <= 32) {   // short windows: one kernel (past that the chain's column tiles of 320 beat it)
+        launch_pdl(hc_wide_upmix_kernel, dim3(N / 32, (unsigned) ((T + 7) / 8)), dim3(256), (size_t) 0, s, L, W, (const int8_t*) h.i8_up);
+    } else {
+        constexpr int kUpCols = 320;   // native_i8row_mmvq's columns a call
+        for (int c0 = 0; c0 < T; c0 += kUpCols)
+            basalt::kernels::native_i8row_mmvq(h.i8_up, W.loq + (size_t) c0 * (LR / 32), h.xn + (size_t) c0 * D, LR, D,
+                                               std::min(kUpCols, T - c0), stream);
+        launch_pdl(hc_wide_mix_kernel, dim3((unsigned) T, N / THREADS), dim3(THREADS), (size_t) 0, s, L);
+    }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "hc_fused_read (wide): %s", cudaGetErrorString(e));
