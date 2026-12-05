@@ -31,6 +31,12 @@ public:
     /// figure the cache is sized from.
     static bool prepare_handle(std::string& err);
 
+    /// The PLE block's two BF16 products at `rows` tokens (the key's and the value's shapes), run once on a thread of their
+    /// own over zeroed memory: cuBLAS loads the kernel it picks for a new row count on its first launch (ten-odd
+    /// milliseconds), which a chunk's last, shorter sub-batch would otherwise pay with the GPU idle.  A row count is
+    /// warmed once per process; the call returns at once.
+    static void warm_ple_products(int64_t rows);
+
     /// `scratch_elems`: BF16 elements of the dequantization scratch (the largest weight dequantized at once).
     bool init(void* stream, int64_t scratch_elems, std::string& err);
     /// The same with caller-owned device buffers (the prompt path borrowing expert-cache slots).

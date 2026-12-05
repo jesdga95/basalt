@@ -20,7 +20,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <future>
 #include <map>
+#include <set>
 #include <memory>
 #include <mutex>
 #include <tuple>
@@ -364,6 +366,43 @@ bool Gemm::prepare_handle(std::string& err) {
     note(cublasSetWorkspace(h, nullptr, 0), "cublasSetWorkspace");
     cudaFree(tmp);
     return true;
+}
+
+void Gemm::warm_ple_products(int64_t rows) {
+    static std::mutex mu;
+    static std::set<std::pair<int, int64_t>> done;
+    static std::vector<std::future<void>> pending;
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (rows <= 0) return;
+    const int64_t E = basalt::kernels::ple_n_embd(), HD = basalt::kernels::ple_hc_dim();
+    std::lock_guard<std::mutex> lk(mu);
+    if (!done.insert({dev, rows}).second) return;
+    pending.push_back(std::async(std::launch::async, [dev, rows, E, HD] {
+        cudaSetDevice(dev);
+        cublasHandle_t h = nullptr;
+        cudaStream_t st = nullptr;
+        uint8_t* tmp = nullptr;
+        const size_t wb = (size_t) std::max(HD, E) * E * 2, xb = (size_t) rows * E * 2, yb = (size_t) rows * std::max(HD, E) * 4,
+                     wsb = 32u << 20;   // the prompt path's cuBLAS workspace (GEMM_WS)
+        if (cublasCreate(&h) == CUBLAS_STATUS_SUCCESS && cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) == cudaSuccess &&
+            cudaMalloc((void**) &tmp, wb + xb + yb + wsb) == cudaSuccess) {
+            void *W = tmp, *X = tmp + wb, *ws = tmp + wb + xb + yb;
+            float* Y = (float*) (tmp + wb + xb);
+            const float alpha = 1.0f, beta = 0.0f;
+            cudaMemsetAsync(tmp, 0, wb + xb, st);
+            cublasSetStream(h, st);
+            cublasSetWorkspace(h, ws, wsb);
+            for (const int64_t n : {HD, E})
+                cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, (int) n, (int) rows, (int) E, &alpha, W, CUDA_R_16BF, (int) E, X,
+                             CUDA_R_16BF, (int) E, &beta, Y, CUDA_R_32F, (int) n, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+            cudaStreamSynchronize(st);
+        }
+        if (h != nullptr) cublasDestroy(h);
+        if (st != nullptr) cudaStreamDestroy(st);
+        if (tmp != nullptr) cudaFree(tmp);
+        (void) cudaGetLastError();
+    }));
 }
 
 Gemm::~Gemm() {
