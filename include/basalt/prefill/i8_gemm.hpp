@@ -33,6 +33,9 @@ struct Segment {
     int64_t ld_dst;
     /// The row scales when they are not right after the codes (a pack's section), or null.
     const float* scales = nullptr;
+    /// Output row r reads weight row row_ids[r] (and its scale) instead of row r, a negative id row 0; at most
+    /// kGemvMaxT tokens. Null: row r.
+    const int32_t* row_ids = nullptr;
 };
 constexpr int kMaxSegments = 5;
 /// dst[t][r] (=, or += with Add) = s_a[t] s_w[r] sum_k W[r][k] A[t][k], for t < tokens, for up to kMaxSegments weights

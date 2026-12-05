@@ -53,7 +53,7 @@ void MtpDrafter::ctx_flush(cudaStream_t cs) {
     const int64_t n = (int64_t) xpend_.size();
     const int64_t at = xbase_ + n_xused_;
     cudaMemcpyAsync(dxids_, xpend_.data(), (size_t) n * 4, cudaMemcpyHostToDevice, cs);
-    if (rows_mapped_) {   // a Q8_0 head: the rows are read through the map, so the ids and their 2-bit rows only
+    if (rows_mapped_) {   // the rows are read through the map, so the ids (and a Q8_0 head's 2-bit rows) only
         cudaMemcpyAsync(dvocab_ + at, dxids_, (size_t) n * 4, cudaMemcpyDeviceToDevice, cs);
         if (proxy_ != nullptr) basalt::kernels::q80_proxy_pack(head_->weights(), at, n, proxy_, n_tier1_, cs, dvocab_);
     } else {
