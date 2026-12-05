@@ -473,10 +473,6 @@ projections (src/kernels/cuda/q8_mma.cu) port ninfer's Q8G32 x BF16 GEMM (src/op
 q8_schedule.cuh) with its RTX 5090 tile tables, and the converter rounds the drafter as ninfer's Qwen4 recipe does
 (tools/convert/official_recipes.py). Licensed under the Apache License, Version 2.0, reproduced above.
 
-The converter's fp8 section (tools/convert/checkpoint.py, Fp8Rows and fp8_rows) follows ninfer's fp8_row_maxabs
-(tools/convert/methods.py, quantization/fp8_row.py): BF16 row scales of max |row| / 448 and E4M3FN codes, each rounded
-to nearest even. Licensed under the Apache License, Version 2.0, reproduced above.
-
 The GDN prompt recurrence in src/kernels/cuda/gdn_prompt.cu (gdn_chunk_kernel, pick_stripe) adapts ninfer's
 src/ops/linear_attention/gated_delta_net/recurrence/rtx5090/chunk_recurrence.cuh (the producer warp and mbarrier
 ring, the warp-local state with movmatrix transposes) and recurrence/rtx5090/plan.cpp (the stripe-width cost model),
