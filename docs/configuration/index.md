@@ -46,7 +46,7 @@ always wins. It prints one `[server] auto` line, where `ram-experts` is the `res
 | `peer-exclusive` | Flash-Next only. On only with a peer card, when the full expert set does not fit in free RAM but the set without the peer's share does |
 | `resident` | Flash-Next only. Free RAM above the safety floor, capped at the experts the GPUs do not hold |
 | `pool-affinity` | `auto` |
-| `pool-workers` | physical cores minus the host thread; on hybrid CPUs, P-cores minus one plus half the E-cores |
+| `pool-workers` | physical cores minus the host thread; on hybrid CPUs, P-cores minus one plus half the E-cores, or the E-cores with `pool-affinity e-cores` |
 
 ## Server
 
