@@ -129,6 +129,9 @@ __launch_bounds__(32, 1)
 __global__ void route_plan1(const float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ weights,
                             ResidentPlanArgs p) {
     pdl_wait();
+    // the dependent launch is released here, not at this kernel's exit: the expert gate/up's blocks are resident and wait
+    // for this plan in their own pdl_wait (which also waits for this grid's memory), instead of launching a few us late
+    pdl_launch_dependents();
     const int lane = (int) threadIdx.x;
     const int expert = route_row<REG, KT, NORM>(logits, ids, weights, lane);
     const int32_t slot = lane < KT && expert >= 0 && expert < p.n_expert ? p.res[expert] : -1;
