@@ -17,14 +17,17 @@
 // target's own.  One ring set per session (a batch slot or the main sequence).  Every call runs on the stream it is given.
 //
 // With a draft vocabulary (the pack's mtp/draft_vocab: its base tier) and a Q8_0 head, the head scores only the listed
-// tokens' rows and kCtxRows context rows exactly, read from the target's head through an id map, in place of the 2-bit
-// copy: the context rows hold the tokens the list lacks that the conversations used (each draft's anchor, a prompt's
-// latest ones), the oldest replaced first.  The candidates are the best of those columns, each the value the whole head
-// gives it, so a draft changes only where a token outside the scored rows would have been among them.
+// tokens' rows and the context rows (Dflash2CtxRows: the tokens the list lacks that the conversations used, each draft's
+// anchor and a prompt's latest ones) exactly, read from the target's head through an id map, in place of the 2-bit copy.
+// Each scored logit is bitwise the whole head's.  The candidates are the best scored columns (ties by column, not token
+// id), normalized over the scored columns: apart from exact ties the candidate set changes only where a token outside
+// the scored rows would have been in it, and the selector's pick can still differ at exact or near ties (the
+// normalizer's rounding).  The target verifies every proposal either way.
 #pragma once
 
 #include "basalt/core/model_file.hpp"
 #include "basalt/kernels/window_gemm.hpp"
+#include "basalt/models/qwen4exp/decode/dflash2_vocab.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 
 #include <cuda_runtime.h>
@@ -66,10 +69,13 @@ public:
     Dflash2Drafter(const Dflash2Drafter&) = delete;
     Dflash2Drafter& operator=(const Dflash2Drafter&) = delete;
 
+    /// The head's mode for a draft vocabulary of `list_bytes` (0: none) at width `n_embd`; `q80`: a Q8_0 head (true when
+    /// the type is not known yet).  plan_bytes and bind both take it.
+    static Dflash2Head head_mode(uint64_t list_bytes, bool q80, int64_t n_embd);
     /// The bytes `load` and `bind` place on the device for `sessions` ring sets (weights, rings, scratch, and for a Q8_0
-    /// head of `head_bytes` its 2-bit copy, unless `listed`: the pack carries a draft vocabulary, whose rows it scores).
+    /// head of `head_bytes` its 2-bit copy unless the draft vocabulary of `list_bytes` takes its place).
     static uint64_t plan_bytes(const Dflash2Config& c, const ModelGeometry& g, int sessions, uint64_t section_bytes,
-                               uint64_t head_bytes, Dflash2Weights wf, bool listed);
+                               uint64_t head_bytes, Dflash2Weights wf, uint64_t list_bytes);
     /// Reads the section's weights to the current device (rounded as `wf` says) and allocates `sessions` ring sets;
     /// `vocab`: the draft vocabulary (int32 ids), empty for none.
     bool load(const FileRange& section, const FileRange& vocab, const Json& meta, const ModelGeometry& g, int sessions,
@@ -162,18 +168,16 @@ private:
     int32_t *tok_ = nullptr, *pos3_ = nullptr, *picks_ = nullptr, *ids_ = nullptr;
     int64_t sel_rows_ = 0;
     float* conf_ = nullptr;
-    // the draft vocabulary: column c of the head is token map_[c]; the base list, then the context rows (a ring)
-    static constexpr int64_t kCtxRows = 1024;
-    static constexpr int64_t kCtxPromptRows = 768;   ///< of them, the most a prompt takes
-    void note(int32_t t);
-    void ctx_send(cudaStream_t s);
+    // the draft vocabulary: column c of the head is token map_[c]; the base list, then the context rows
+    bool ctx_send(int32_t anchor, cudaStream_t s, std::string& err);
     FileRange vocab_;
     int32_t* map_ = nullptr;
     int64_t n_cols_ = 0, n_base_ = 0;   ///< columns the head scores (n_vocab_ without a list), the listed ones
-    std::vector<uint8_t> scored_;       ///< token id -> 1 listed, 2 in a context row
-    int32_t* h_ring_ = nullptr;         ///< pinned, the context rows' ids (-1 unused)
-    int64_t ring_at_ = 0, ring_sent_ = 0;   ///< tokens noted, and noted before the last copy to map_
-    std::mutex ring_mu_;
+    Dflash2CtxRows ctx_;                ///< guarded by ctx_mu_ (prompt reads note into it beside the drafts)
+    std::mutex ctx_mu_;
+    int32_t* h_stage_ = nullptr;        ///< pinned, the context rows' upload staging
+    cudaEvent_t stage_done_ = nullptr;  ///< recorded after the staging's last copies
+    bool stage_pending_ = false;        ///< stage_done_ is recorded and the staging is not yet released
     int32_t *h_meta_ = nullptr, *h_ids_ = nullptr;   // pinned
     float* h_conf_ = nullptr;
     int64_t att_cells_ = 0;
