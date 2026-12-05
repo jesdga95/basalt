@@ -38,7 +38,22 @@ python3 tools/convert/convert.py --checkpoint nvidia --drafter dflash2 --out Qwe
   `<name>.scale`; its GDN and attention projections are FP8 and keep their E4M3 codes as `F8_E4M3` with each matrix's FP32
   `weight_scale` as `<name>.scale`. Everything else as above.
 
-### `NVFP4_PLANES` (tensor type 45)
+## UBTree drafter
+
+`--drafter` also accepts [inclusionAI/Qwen3.8-27B-UBTree](https://huggingface.co/inclusionAI/Qwen3.8-27B-UBTree):
+
+```sh
+hf download inclusionAI/Qwen3.8-27B-UBTree --local-dir ubtree
+python3 tools/convert/convert.py --checkpoint quasar --drafter ubtree --out Qwen3.8-27B-QUASAR-NVFP4-UBTree.basalt --name "Qwen3.8-27B QUASAR NVFP4 UBTree"
+```
+
+The converter evaluates the predecessor and successor token MLPs against the target's BF16 embedding in bounded chunks,
+rounding each linear output and SiLU to BF16. Their factor tables and the shared hidden projection stay BF16; the
+exponentiated per-depth unary and correction scales stay F32. The backbone follows the block drafter's Q8 packing.
+The pack preserves all 64 candidates per depth and full-attention context; the runtime caps its context buffers to
+`--max-context`. The trained draft block has 16 positions, independently of the verification tree's node budget.
+
+## `NVFP4_PLANES` (tensor type 45)
 
 An NVFP4 matrix of `rows` x `K` (rows a multiple of 128, K of 64) as two planes in one tensor, 36 bytes per 64 values like
 ggml's NVFP4 blocks, the layout the dense products read with TMA (NInfer's and Infernix's `block_scale_k16_m128x4`):

@@ -355,6 +355,54 @@ class ConvertTest(unittest.TestCase):
         self.assertEqual(t["mm.2.weight"].shape, [128, H])   # [in, out] in ggml's order: the text width out
 
 
+class TrunkBf16ConvertTest(unittest.TestCase):
+    """--trunk bf16: the fused projections are stored BF16 (the trunk is lossless in the pack), everything else as
+    before, and the pack says so in meta.checkpoint.bf16_projections."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        d = Path(cls.tmp.name) / "ckpt"
+        d.mkdir()
+        cls.fx = Fixture(d)
+        cls.out = Path(cls.tmp.name) / "tiny-trunk-bf16.basalt"
+        r = subprocess.run([sys.executable, str(HERE / "convert.py"), "--checkpoint", str(d), "--out", str(cls.out),
+                            "--trunk", "bf16", "--workers", "2"], capture_output=True, text=True)
+        if r.returncode:
+            raise AssertionError(r.stdout + r.stderr)
+        cls.mf = ModelFile(str(cls.out))
+        cls.meta = json.loads(cls.mf.read("meta"))
+        cls.gguf = cls.mf.read("gguf")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def tensor(self, name):
+        t = self.meta["tensors"][name]
+        return t, self.gguf[t["offset"]:t["offset"] + t["bytes"]]
+
+    def test_the_projections_are_bf16_of_their_values(self):
+        for name, src in (("blk.0.attn_q.weight", "model.llm.layers.0.attn.wq_du.weight"),
+                          ("blk.1.attn_k_conv_proj.weight", "model.llm.layers.1.attn.k_sconv.weight_proj"),
+                          ("blk.2.attn_output.weight", "model.llm.layers.2.attn.wo_ud.weight")):
+            t, raw = self.tensor(name)
+            x = self.fx.v[src]
+            self.assertEqual(t["type"], "BF16", name)
+            self.assertEqual(t["bytes"], x.size * 2, name)
+            got = np.frombuffer(raw, "<u2").astype(np.uint32) << 16       # the bits back to float32
+            np.testing.assert_array_equal(got.view("<f4").reshape(x.shape), x.view(np.uint32).__and__(0xFFFF0000).view("<f4").reshape(x.shape), name)
+
+    def test_the_rest_is_unchanged(self):
+        t, _ = self.tensor("blk.0.attn_k_conv.weight")                    # a short convolution: F32 in both arms
+        self.assertEqual(t["type"], "F32")
+        rows = [l.split() for l in self.mf.read("experts.layout").decode().splitlines() if l and not l.startswith("#")]
+        self.assertEqual([r[1:3] for r in rows], [["40", "40"], ["40", "40"], ["46", "46"]])   # NVFP4, then MXFP8
+
+    def test_the_metadata_names_the_trunk(self):
+        self.assertIn("BF16", self.meta["checkpoint"]["bf16_projections"])
+
+
 class DFlash2ConvertTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

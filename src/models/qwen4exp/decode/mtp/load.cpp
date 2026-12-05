@@ -99,14 +99,14 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
         vram_ += dense_size;
         dense_bytes_ = dense_size;
     }
-    // ---- the 512 routed experts, one blob each
+    // ---- the routed experts, one Q2_0 blob each
     {
-        const uint64_t bytes = (uint64_t) g.n_expert * basalt::kernels::cpu::BLOB;
+        const uint64_t bytes = (uint64_t) g.n_expert * basalt::kernels::cpu::q2_blob_bytes(g.n_embd, g.n_ff);
         if (files.experts.empty() || !files.experts.exists() || files.experts.size() < bytes) {
             err = "mtp: " + files.experts.path + " is missing or shorter than the draft layer's experts";
             return false;
         }
-        if (cudaMalloc((void**) &experts_, bytes) != cudaSuccess) { err = "mtp: the 512 experts do not fit in VRAM"; return false; }
+        if (cudaMalloc((void**) &experts_, bytes) != cudaSuccess) { err = "mtp: the draft layer's experts do not fit in VRAM"; return false; }
         LoadItem it;
         it.file = plan.file(files.experts.path);
         it.off = files.experts.offset;
@@ -142,16 +142,18 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
     uint64_t sb = 0;
     {
         struct KvFlagGuard {
-            bool hybrid, int8;
+            bool hybrid, int8, k8v5;
             int64_t elastic;
             ~KvFlagGuard() {
                 qsa_set_kv_int8(int8);
                 qsa_set_kv_hybrid(hybrid);
+                qsa_set_kv_k8v5(k8v5);
                 qsa_set_kv_elastic(elastic);
             }
-        } kv_flags{qsa_kv_hybrid(), qsa_kv_int8(), qsa_kv_elastic()};
+        } kv_flags{qsa_kv_hybrid(), qsa_kv_int8(), qsa_kv_k8v5(), qsa_kv_elastic()};
         qsa_set_kv_hybrid(false);
-        if (kv_flags.hybrid) qsa_set_kv_int8(true);   // the drafter under --kv k8v4: plain INT8
+        qsa_set_kv_k8v5(false);
+        if (kv_flags.hybrid || kv_flags.k8v5) qsa_set_kv_int8(true);   // the drafter under --kv k8v4/k8v5: plain INT8
         // the draft K/V is elastic like the layers' (its arena grows and shrinks with the session's), except where a
         // store per batch slot copies whole pools
         if (n_stores_ > 0) qsa_set_kv_elastic(0);
@@ -195,7 +197,7 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
             basalt::log::warn("basalt mtp", "batch windows need the draft layer's K/V whole or a ring; no drafts there");
             n_stores_ = cur_ = 0;
         } else {
-            stores_.assign((size_t) n_stores_ + 1, std::array<void*, 4>{});
+            store_arena_.assign((size_t) n_stores_ + 1, nullptr);
             store_hi_.assign((size_t) n_stores_ + 1, 0);
             store_pages_.assign((size_t) n_stores_ + 1, st_.n_pages);
             const int64_t ps0 = shapes_of(g).page_size;
@@ -203,16 +205,22 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
                 store_pages_[id] = std::min<int64_t>(st_.n_pages, (store_cells_[id] + ps0 - 1) / ps0);
             const int64_t ring_pages = store_ring > 0 ? store_ring : st_.n_pages;
             store_ring_.assign((size_t) n_stores_ + 1, 0);
-            for (size_t id = 0; id < stores_.size(); ++id) store_ring_[id] = std::min(store_pages_[id], ring_pages);
-            for (size_t id = 0; id < stores_.size(); ++id)
-                for (int i = 0; i < na; ++i) {
-                    auto& st = stores_[id];
-                    const uint64_t bytes = (uint64_t) store_ring_[id] * lay[i].page_bytes;
-                    if (cudaMalloc(&st[(size_t) i], bytes) != cudaSuccess) { err = "mtp: the slots' K/V do not fit"; return false; }
-                    cudaMemset(st[(size_t) i], 0, bytes);
-                    vram_ += bytes;
-                    draft_kv_bytes += bytes;
-                }
+            for (size_t id = 0; id < store_arena_.size(); ++id) store_ring_[id] = std::min(store_pages_[id], ring_pages);
+            // one range a store, page-major (a page's arrays side by side), so a store that holds few pages maps one
+            // allocation granule and not one of every array
+            store_ps_ = 0;
+            for (int i = 0; i < na; ++i) { store_off_[i] = store_ps_; store_ps_ += lay[i].page_bytes; }
+            // the writes that run ahead of a sequence's end (note_cells: a window and a catch-up) land in backed pages
+            const int64_t ahead = 4 * (int64_t) max_t_ + 64 + 2 * ps0;
+            for (size_t id = 0; id < store_arena_.size(); ++id) {
+                KvArena* a = new KvArena();
+                if (!a->open({store_ps_}, store_ring_[id], ps0, err)) { delete a; return false; }
+                a->set_ring(ahead);
+                store_arena_[id] = a;
+                if (!lazy_stores_ && !a->map(a->max_cells(), err)) return false;
+                draft_kv_bytes += a->mapped_bytes();
+                vram_ += a->mapped_bytes();
+            }
         }
     }
     uint64_t draft_kv_max = draft_kv_bytes;
@@ -276,8 +284,8 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
     if (n_stores_ > 0) {
         if (cudaMalloc((void**) &rstage_, T * HC * N * sizeof(float)) != cudaSuccess) { err = "mtp: row staging"; return false; }
         vram_ += T * HC * N * sizeof(float);
-        if (cudaMalloc((void**) &rkeep_, kKeepRows * HC * N * sizeof(float)) != cudaSuccess) { err = "mtp: row copy"; return false; }
-        vram_ += kKeepRows * HC * N * sizeof(float);
+        if (cudaMalloc((void**) &rkeep_, basalt::kernels::kVerifyMaxT * HC * N * sizeof(float)) != cudaSuccess) { err = "mtp: row copy"; return false; }
+        vram_ += basalt::kernels::kVerifyMaxT * HC * N * sizeof(float);
         pend_R_.assign((size_t) n_stores_ + 1, nullptr);
         pend_tok_.assign((size_t) n_stores_ + 1, std::vector<int32_t>{});
         pend_cell0_.assign((size_t) n_stores_ + 1, 0);
@@ -329,9 +337,9 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
         cudaMemset(gstamp_, 0, 16);
     const double files_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_files).count();
     basalt::log::info("basalt mtp", "draft layer loaded, %.0f MiB of VRAM (experts %.0f, dense %.0f), files read in %.2f s (%.0f MiB/s)",
-                 (double) vram_ / 1048576.0, (double) g.n_expert * basalt::kernels::cpu::BLOB / 1048576.0,
+                 (double) vram_ / 1048576.0, (double) g.n_expert * basalt::kernels::cpu::q2_blob_bytes(g.n_embd, g.n_ff) / 1048576.0,
                  (double) tensors_.back().off / 1048576.0, files_s,
-                 files_s > 0 ? ((double) g.n_expert * basalt::kernels::cpu::BLOB + (double) tensors_.back().off) /
+                 files_s > 0 ? ((double) g.n_expert * basalt::kernels::cpu::q2_blob_bytes(g.n_embd, g.n_ff) + (double) tensors_.back().off) /
                                    1048576.0 / files_s : 0.0);
     return true;
 }

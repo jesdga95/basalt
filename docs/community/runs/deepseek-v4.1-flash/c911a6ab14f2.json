@@ -1,0 +1,40 @@
+{
+  "submitter": "Notte118",
+  "date": "2026-11-30",
+  "commit": "400b411c58",
+  "preset": "community-1",
+  "model": "DeepSeek-V4.1-Flash",
+  "gpus": [
+    {
+      "name": "RTX 6000D",
+      "vram_gib": 84,
+      "power_w": 600,
+      "pcie": "4.0 x16"
+    },
+    {
+      "name": "RTX 6000D",
+      "vram_gib": 84,
+      "power_w": 600,
+      "pcie": "4.0 x16"
+    }
+  ],
+  "ram_gib": 251,
+  "cpu": "Intel Xeon Platinum 8380, 40 cores",
+  "ram_gbps": 88.2,
+  "os": "Linux",
+  "quant": "IQ2_XXS",
+  "kv": "fp8+fp4",
+  "prefill_16k_tps": 2128.8,
+  "prefill_64k_tps": 2534.3,
+  "decode_tps": 218.7,
+  "decode_conv_tps": 105.3,
+  "decode_struct_tps": 289.0,
+  "decode_prose_tps": 110.9,
+  "accept_conv_pct": 59.3,
+  "accept_struct_pct": 100.0,
+  "accept_prose_pct": 53.6,
+  "draft_len_conv": 1.6,
+  "draft_len_struct": 4.9,
+  "draft_len_prose": 1.4,
+  "engine_args": "--gpu 0,1 --gpu-mode peer --max-context 61709 --kv fp8"
+}

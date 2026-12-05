@@ -220,6 +220,28 @@ class ConvertTest(unittest.TestCase):
         m = self.model()
         self.assertEqual(planned, {k: m.sections[k][1] for k in m.names()})
 
+    def test_dry_run_leaves_an_existing_partial_alone(self):
+        partial = self.t / "out.basalt.partial"
+        partial.write_bytes(b"other conversion")
+        self.assertTrue(self.planned())
+        self.assertEqual(partial.read_bytes(), b"other conversion")
+        self.assertFalse((self.t / "out.basalt").exists())
+
+    def test_two_staged_writers_do_not_overwrite_each_other_without_force(self):
+        out = self.t / "shared.basalt"
+        first, w1 = S.stage_pack(out)
+        second, w2 = S.stage_pack(out)
+        self.assertNotEqual(first, second)
+        w1.add_bytes("data", b"first")
+        w2.add_bytes("data", b"second")
+        w1.close()
+        w2.close()
+        S.publish_pack(first, out, force=False)
+        with self.assertRaisesRegex(SystemExit, "exists"):
+            S.publish_pack(second, out, force=False)
+        self.assertEqual(ModelFile(str(out)).read("data"), b"first")
+        self.assertFalse(first.exists() or second.exists())
+
     # ---------------------------------------------------------------- refusals and options
     def test_no_vision_and_overwrite(self):
         convert.convert(self.args(no_vision=True))
@@ -428,6 +450,27 @@ class ConvertTest(unittest.TestCase):
         w.close()
         self.assertFalse(verify_pack.verify(str(bad_v7), [str(s1), str(s2)], workers=1))
 
+    def test_verify_pack_checks_a_merged_weight_as_the_halves_the_pack_holds(self):
+        import verify_pack
+        from gguf_reader import GGUFFile
+        # llama.cpp writes ssm_beta and ssm_alpha as one ssm_beta_alpha weight; the converter splits it with the arch's
+        # split_source, so the pack holds the halves and verify must compare them, not the merged name.
+        v_heads = 2
+        g0, raw = GGUFFile(self.gguf), self.gguf.read_bytes()
+        gw = GGUFWriter()
+        for k, v in g0.metadata.items():
+            gw.add(k, v, "u32" if isinstance(v, int) and not isinstance(v, bool) else "f32" if isinstance(v, float) else None)
+        gw.add("qwen4exp.ssm.time_step_rank", v_heads, "u32")
+        gw.add("tokenizer.chat_template", "{{ x }}")   # the fixture's template and vocabulary, so only the tensors are in question
+        self.tok["vocab.json"] = json.dumps({t: i for i, t in enumerate(TOKENS)}).encode()
+        for t in g0.tensors:
+            gw.add_raw(t.name, t.shape, t.type_name, raw[g0.data_start + t.offset:g0.data_start + t.offset + t.expected_bytes()])
+        gw.add_f32("blk.0.ssm_beta_alpha.weight", small_ints(np.random.default_rng(1), (8, 2 * v_heads)))
+        merged = gw.write(self.t / "merged.gguf")
+        out = self.t / "merged.basalt"
+        convert.convert(self.args(gguf=[str(merged)], out=str(out)))
+        self.assertTrue(verify_pack.verify(str(out), str(merged), workers=1))
+
     def test_help(self):
         r = subprocess.run([sys.executable, str(Path(convert.__file__)), "--help"], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0)
@@ -624,6 +667,17 @@ class PleFp8Test(unittest.TestCase):
         codes = rng.integers(0, 256, size=(7, S.PLE_DIM), dtype=np.uint8)
         codes[(codes & 0x7F) == 0x7F] = 0x38
         scale = 0.0125
+        # IQ4_NL: 18 bytes a block, and the bytes are ggml's packing (fp16 d, then 16 bytes of nibbles low-first)
+        iq = S.fp8_rows_to_iq4_nl(codes, scale)
+        x = S.fp8_e4m3_table()[np.frombuffer(codes, np.uint8)] * np.float32(scale)
+        b = x.reshape(-1, 32)
+        d = (np.abs(b).max(axis=1) / 127).astype(np.float16)
+        q = np.abs(b[:, :, None] - S.IQ4_NL_TABLE[None, None, :] * d.astype(np.float32)[:, None, None]).argmin(axis=2)
+        want = np.empty((b.shape[0], 18), np.uint8)
+        want[:, :2] = d.view(np.uint8).reshape(-1, 2)
+        want[:, 2:] = q[:, :16] | (q[:, 16:] << 4)
+        self.assertEqual(iq, want.tobytes())
+        self.assertEqual(len(iq), (codes.size // 32) * 18)
         got = S.fp8_rows_to_q8_0(codes, scale)
         self.assertEqual(len(got), 7 * S.PLE_DIM // 32 * 34)
         deq = ggufq.dequantize(np.frombuffer(got, dtype=np.uint8), ggufq.GGMLQuantizationType.Q8_0).reshape(-1, 32)
@@ -670,6 +724,17 @@ class PleFp8Test(unittest.TestCase):
             import multiprocessing
             with multiprocessing.Pool(2) as pool:
                 self.assertEqual(b"".join(ple.chunks(pool, depth=2)), want)
+
+            # the same table as IQ4_NL rows: 90 bytes a row and the type the engine's own PLE rows are
+            iq = S.PleFp8(str(path), chunk_rows=4, quant="iq4_nl")
+            self.assertEqual(iq.row_bytes, 90)
+            self.assertEqual((iq.type_name, iq.type_id), ("IQ4_NL", 20))
+            self.assertEqual(iq.nbytes, iq.rows * 90)
+            want_iq = b"".join(S.fp8_rows_to_iq4_nl(a, float(np.array([0x3C23 << 16], np.uint32).view(np.float32)[0]))
+                               for a in shards)
+            self.assertEqual(b"".join(S._ple_job(j) for j in iq.jobs()), want_iq)
+            with self.assertRaises(S.ConvertError):
+                S.PleFp8(str(path), quant="q4_0")
 
             # a consolidated release spreads the shards over several files; the scale sits in one of them
             a, b = Path(tmp) / "a.safetensors", Path(tmp) / "b.safetensors"

@@ -107,6 +107,24 @@ bool plain_text_branch(const JsonValue* b, bool& has_text) {
     return true;
 }
 
+// A client may send a schema whose $ref names a $defs entry it dropped (some clients forward properties but not
+// $defs). The reference cannot resolve; `true` (the empty schema) stands in for it so the tool stays callable,
+// while every other parameter keeps its constraints.
+void replace_dangling_refs(JsonValue& node, const JsonValue& root) {
+    if (node.is(Type::Object)) {
+        const JsonValue* ref = node.get("$ref");
+        if (ref && ref->is(Type::String) && !deref(&root, &node)) {
+            node = JsonValue();
+            node.type = Type::Bool;
+            node.b = true;
+            return;
+        }
+        for (auto& m : node.members) replace_dangling_refs(m.second, root);
+    } else if (node.is(Type::Array)) {
+        for (JsonValue& v : node.items) replace_dangling_refs(v, root);
+    }
+}
+
 // A parameter written as anyOf/oneOf (or a one-branch allOf) whose every branch is a plain string or null, with at
 // least one string: it takes raw text like a string, and `null` is just text it may write.
 bool text_union(const JsonValue* ps, const JsonValue* root) {
@@ -271,6 +289,23 @@ bool flatten_union(const JsonValue* params, JsonValue& out) {
     return true;
 }
 
+void mark_any_order_node(SchemaNode& node) {
+    if ((node.kind == SchemaNode::Object || node.kind == SchemaNode::AllOf) && !node.keys_in_order)
+        node.keys_any_order = true;
+    for (auto& prop : node.properties)
+        if (prop.schema) mark_any_order_node(*prop.schema);
+    if (node.additional_properties) mark_any_order_node(*node.additional_properties);
+    if (node.items) mark_any_order_node(*node.items);
+    for (auto& child : node.children)
+        if (child) mark_any_order_node(*child);
+}
+
+void mark_any_order(SchemaDocument& doc) {
+    if (doc.root) mark_any_order_node(*doc.root);
+    for (auto& kv : doc.refs)
+        if (kv.second) mark_any_order_node(*kv.second);
+}
+
 }  // namespace
 
 namespace {
@@ -307,6 +342,12 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
         if (!params) params = tool->get("input_schema");
         JsonValue flat;
         if (flatten_union(params, flat)) params = &flat;
+        JsonValue fixed;
+        if (params && params->is(Type::Object)) {
+            fixed = *params;
+            replace_dangling_refs(fixed, fixed);
+            params = &fixed;
+        }
         const JsonValue* props = params && params->is(Type::Object) ? params->get("properties") : nullptr;
         std::set<std::string> required;
         if (const JsonValue* r = params && params->is(Type::Object) ? params->get("required") : nullptr) {
@@ -321,6 +362,14 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
             std::string args;
             try {
                 SchemaDocument d = build_schema_document(*schema);
+                if (form.sorted_args && d.root->kind == SchemaNode::Object) {
+                    std::stable_sort(d.root->properties.begin(), d.root->properties.end(),
+                                     [](const SchemaProperty& a, const SchemaProperty& b) { return a.name < b.name; });
+                    d.root->keys_in_order = true;
+                }
+                // Unsorted tool objects (and nested objects inside sorted_args forms, which only sort top-level keys)
+                // accept keys in any order; d.root keeps keys_in_order when sorted_args set it above.
+                mark_any_order(d);
                 args = c.add_schema(fn_id + "-args", *d.root);
             } catch (const std::exception& e) {
                 err = "tools: " + nm->s + ": " + e.what();
@@ -334,6 +383,8 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
             continue;
         }
         std::vector<std::string> req_items, opt_items;
+        struct ParamItem { std::string name, rule; bool req; };
+        std::vector<ParamItem> all_items;
         if (props && props->is(Type::Object)) {
             for (const auto& m : props->members) {
                 const JsonValue* ps = deref(params, &m.second);
@@ -379,6 +430,7 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
                 if (!raw) {
                     try {
                         SchemaDocument d = build_schema_document(*ps, params);
+                        mark_any_order(d);
                         value = c.add_schema(fn_id + "-" + m.first, *d.root);
                     } catch (const std::exception& e) {
                         err = "tools: " + nm->s + "." + m.first + ": " + e.what();
@@ -389,17 +441,88 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
                     err = "tools: " + nm->s + "." + m.first + ": no rule";
                     return "";
                 }
-                (required.count(m.first) ? req_items : opt_items)
-                    .push_back(literal(form.param_open + m.first + (raw ? form.param_mid_text : form.param_mid_value)) + " " + value + " " + literal(form.param_close));
+                const std::string& pclose = (raw && !form.param_close_text.empty()) ? form.param_close_text : form.param_close;
+                const std::string item_rule =
+                    literal(form.param_open + m.first + (raw ? form.param_mid_text : form.param_mid_value)) + " " + value + " " + literal(pclose);
+                const bool is_req = required.count(m.first) != 0;
+                (is_req ? req_items : opt_items).push_back(item_rule);
+                all_items.push_back({m.first, item_rule, is_req});
             }
+        }
+        // A tool whose parameter schema is open takes parameters it does not declare, as in the JSON-schema path: one
+        // with no properties, or whose additionalProperties is true or a schema.  One that declares properties and does
+        // not allow more rejects them (#995).
+        const JsonValue* addl = params && params->is(Type::Object) ? params->get("additionalProperties") : nullptr;
+        bool extra = false, extra_raw = true;
+        std::string extra_value;
+        if (addl && addl->is(Type::Bool)) {
+            extra = addl->b;
+        } else if (addl && addl->is(Type::Object)) {
+            extra = true;
+            extra_raw = false;
+            try {
+                SchemaDocument d = build_schema_document(*addl, params);
+                mark_any_order(d);
+                extra_value = c.add_schema(fn_id + "-extra", *d.root);
+            } catch (const std::exception& e) {
+                err = "tools: " + nm->s + ".additionalProperties: " + e.what();
+                return "";
+            }
+            if (extra_value.empty()) {
+                err = "tools: " + nm->s + ".additionalProperties: no rule";
+                return "";
+            }
+        } else if (addl) {
+            err = "tools: " + nm->s + ": additionalProperties must be a boolean or a schema";
+            return "";
+        } else if (!props) {
+            extra = true;               // {"type":"object"} (or no parameters at all) accepts any parameter; as in
+                                        // json_schema.cpp, a "properties" key (even {}) keeps it closed
+        }
+        if (extra && extra_raw) {
+            if (text_rule.empty()) text_rule = add_free_text(c, form.text_end);
+            extra_value = text_rule;    // an untyped addition takes free text, like an untyped parameter
         }
         // As llama.cpp's Qwen3-Coder parser (common/chat-peg-parser.cpp permute, parsers/qwen3-coder.cpp): the required
         // parameters in any order, each once (one rule per set still to write; past max_permute they keep the declared
         // order), then the optional ones in any order, repeatable.
+        const std::string sep = form.param_sep.empty() ? "" : (literal(form.param_sep) + " ");
         std::string body;
+        if (form.sorted_args && !all_items.empty()) {
+            std::sort(all_items.begin(), all_items.end(), [](const ParamItem& a, const ParamItem& b) { return a.name < b.name; });
+            size_t first_req = all_items.size();
+            for (size_t i = 0; i < all_items.size(); ++i) {
+                if (all_items[i].req) { first_req = i; break; }
+            }
+            if (first_req < all_items.size()) {
+                for (size_t i = 0; i < first_req; ++i)
+                    body += "(" + all_items[i].rule + " " + sep + ")? ";
+                body += all_items[first_req].rule + " ";
+                for (size_t i = first_req + 1; i < all_items.size(); ++i) {
+                    if (all_items[i].req) body += sep + all_items[i].rule + " ";
+                    else body += "(" + sep + all_items[i].rule + ")? ";
+                }
+            } else if (!form.param_sep.empty()) {
+                std::vector<std::string> opts;
+                for (const auto& it : all_items) opts.push_back(it.rule);
+                const std::string opt_r = c.add_rule(fn_id + "-opt", join(opts, " | "));
+                body = "(" + opt_r + " (" + sep + opt_r + ")*)? ";
+            } else {
+                for (const auto& it : all_items) body += "(" + it.rule + ")? ";
+            }
+            if (extra) {
+                const std::string name = c.add_rule(fn_id + "-extra-name", "[a-zA-Z_][a-zA-Z0-9_.-]*");
+                const std::string& pclose = (extra_raw && !form.param_close_text.empty()) ? form.param_close_text : form.param_close;
+                const std::string ep = c.add_rule(fn_id + "-extra-param",
+                                                  literal(form.param_open) + " " + name + " " +
+                                                      literal(extra_raw ? form.param_mid_text : form.param_mid_value) + " " + extra_value + " " +
+                                                      literal(pclose));
+                body += "(" + (first_req < all_items.size() ? sep : "") + ep + ")* ";
+            }
+        } else {
         const size_t n = req_items.size();
         if (n == 1 || n > opt.max_permute) {
-            for (const std::string& it : req_items) body += it + " ";
+            for (size_t i = 0; i < n; ++i) body += (i ? sep : "") + req_items[i] + " ";
         } else if (n > 1) {
             std::vector<std::string> req_rule((size_t) 1 << n);
             for (size_t remaining = 1; remaining < ((size_t) 1 << n); ++remaining) {
@@ -407,13 +530,34 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
                 for (size_t i = 0; i < n; ++i) {
                     const size_t bit = (size_t) 1 << i;
                     if (!(remaining & bit)) continue;
-                    alts.push_back(req_items[i] + (remaining & ~bit ? " " + req_rule[remaining & ~bit] : ""));
+                    alts.push_back(req_items[i] + (remaining & ~bit ? " " + sep + req_rule[remaining & ~bit] : ""));
                 }
                 req_rule[remaining] = c.add_rule(fn_id + "-req" + std::to_string(remaining), join(alts, " | "));
             }
             body = req_rule[((size_t) 1 << n) - 1] + " ";
         }
-        if (!opt_items.empty()) body += "(" + c.add_rule(fn_id + "-opt", join(opt_items, " | ")) + ")* ";
+        if (extra) {
+            const std::string name = c.add_rule(fn_id + "-extra-name", "[a-zA-Z_][a-zA-Z0-9_.-]*");
+            const std::string& pclose = (extra_raw && !form.param_close_text.empty()) ? form.param_close_text : form.param_close;
+            const std::string ep = c.add_rule(fn_id + "-extra-param",
+                                              literal(form.param_open) + " " + name + " " +
+                                                  literal(extra_raw ? form.param_mid_text : form.param_mid_value) + " " + extra_value + " " +
+                                                  literal(pclose));
+            if (form.param_sep.empty()) {
+                if (!opt_items.empty()) body += "(" + c.add_rule(fn_id + "-opt", join(opt_items, " | ")) + ")* ";
+                body += "(" + ep + ")* ";
+            } else {
+                opt_items.push_back(ep);
+            }
+        } else if (!opt_items.empty() && form.param_sep.empty()) {
+            body += "(" + c.add_rule(fn_id + "-opt", join(opt_items, " | ")) + ")* ";
+        }
+        if (!opt_items.empty() && !form.param_sep.empty()) {
+            const std::string opt_r = c.add_rule(fn_id + "-opt", join(opt_items, " | "));
+            if (n > 0) body += "(" + sep + opt_r + ")* ";
+            else body += "(" + opt_r + " (" + sep + opt_r + ")*)? ";
+        }
+        }
         fns.push_back(c.add_rule(fn_id, literal(form.fn_open + nm->s + form.fn_mid) + " " + body + literal(form.fn_close)));
     }
     const std::string one = "(" + join(fns, " | ") + ")";

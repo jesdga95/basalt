@@ -20,6 +20,10 @@
 
 namespace basalt::kernels {
 
+/// The slots that hold an image conversation at once: the table has an identity range and one range for each of them
+/// (cell + range * cells is the row a slot's kernels read, staged by the verifier as the slot's rotary position).
+constexpr int kMropeSlots = 8;
+
 /// The table of the CURRENT device (a layer split sets one per device; null = the identity).
 void mrope_table_set(const int32_t* device_table);
 const int32_t* mrope_table();

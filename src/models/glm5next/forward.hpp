@@ -27,6 +27,7 @@ namespace basalt::models::glm5next {
 
 class GlmModel;
 class GlmSession;
+class PromptMoe;
 struct Geometry;
 struct DevTensor;
 
@@ -35,7 +36,7 @@ struct DevTensor;
 /// packed weights it multiplies as rows. `prefillp::window_units` prices only what scales with the token count, so a
 /// window that ignores this runs the card out of memory part way through the first block; the session's window cap and
 /// the expert tier's reserve both ask here instead.
-uint64_t forward_footprint_bytes(const Geometry& g, const Pack& p);
+uint64_t forward_footprint_bytes(const Geometry& g, const Pack& p, bool wide);
 
 /// One session's forward pass. `run` takes a window of tokens, advances the caches over it and leaves the last row's
 /// logits in the session's logits buffer, which `copy_logits` brings back.
@@ -72,17 +73,31 @@ public:
     bool drafts() const { return drafts_; }
     /// The draft token after `anchor`, the token at position `pos`, and its probability under the drafter's head.
     bool draft(int32_t anchor, int64_t pos, int32_t& id, float& conf, std::string& err);
+    /// Whether a draft can follow position `pos`: the last window left the hidden of the position before it.
+    bool draft_ready(int64_t pos) const { return drafts_ && s_ && mtp_keep_row(pos - 1) >= 0; }
+    /// Brings the KDA caches to position `pos` for a checkpoint: where the last window left them, or one row into a
+    /// drafted window (its first row's saved state goes back). False when they are at neither.
+    bool settle_at(int64_t pos, std::string& err);
+    /// The caches were written back for a conversation at `pos`: the rollback and the drafter's kept rows are not its.
+    void restored(int64_t pos);
 
     /// What the pass has taken on the card for the weight copies it keeps: the fp32 rows of the packed weights it
     /// multiplies as rows, the padded copies the wide-window product makes, and the one big weight it reuses a slot
     /// for. `forward_footprint_bytes` bounds these for the window cap and the tier reserve; the forward test holds the
     /// two against each other, so a bound that stops covering them cannot pass unnoticed.
     uint64_t memo_bytes() const { return memo_bytes_ + (big_val_ ? big_values_ * sizeof(float) : 0); }
+    /// What of `forward_footprint_bytes` the pass has already taken: the buffers its constructor allocated and the
+    /// copies it has made so far. The window cap books only the rest of the footprint against the free memory.
+    uint64_t held_bytes() const { return held_bytes_ + memo_bytes(); }
 
     /// The 4-byte units of device scratch the current window actually allocated, and the window it is sized for. The
     /// prefill plan's bound is checked against these by the forward test, which is what keeps the two honest.
     uint64_t scratch_units() const { return scratch_units_; }
     int window_cap() const { return cap_; }
+    /// The prompt path, null when this build or pack has none.
+    PromptMoe* prompt_moe() const { return prompt_; }
+    /// Frees a window wider than a decode window's, once the stream has finished with it; the next run sizes its own.
+    void release_wide_window();
 
 private:
     struct Scratch;
@@ -91,10 +106,16 @@ private:
     void free_scratch();
 
     /// y[T][N] = x[T][K] . w[N][K]. `w` is a pack tensor, checked against the geometry's widths before it is read.
-    bool proj(const DevTensor* w, const float* x, float* y, int T, int N, int K, std::string& err);
+    /// `q8_ready` says the activation is already in `dq8_` (a layer's projections share one input), and the product
+    /// skips the quantization the caller did.
+    bool proj(const DevTensor* w, const float* x, float* y, int T, int N, int K, std::string& err,
+              bool q8_ready = false);
     /// The same product against a tensor this pass assembled rather than read from the pack, shape unchecked: MLA's
     /// per-head weights are slices of one bigger tensor, and a slice carries the same [N][K] layout.
-    bool proj_at(const DevTensor* w, const float* x, float* y, int T, int N, int K, std::string& err);
+    bool proj_at(const DevTensor* w, const float* x, float* y, int T, int N, int K, std::string& err,
+                 bool q8_ready = false);
+    /// x[T][K] into the pass's q8_1 block, for the projections of one input that follow.
+    bool quantize_act(const float* x, int T, int K, std::string& err);
     /// A per-head projection against a [K][N][H] weight: `x` is [T][H][K] and `y` comes back [T][H][N], each head's
     /// product taken over its own [N][K] matrix. A single token needs no reshaping; a window gets one head-major
     /// copy of `x` and then one ordinary `proj_at` per head.
@@ -128,6 +149,10 @@ private:
     bool layernorm_rows(const float* x, const float* w, const float* b, float* y, int T, int n, float eps,
                         std::string& err);
     bool mlp(int layer, const float* normed, int T, std::string& err);
+    /// The shared experts over the window, into the scratch's `g_d`; `add_shared` adds them to the routed experts' sum in
+    /// `ffn_out` once that is written.
+    bool shared_rows(int layer, const float* normed, int T, float clamp_shexp, std::string& err);
+    void add_shared(int T);
 
     /// The MLA split where the indexer sits: the projections up to the cache write, then the read of the cache back.
     /// `latent` is the cache's rows and `first_pos` the position of the window's first row.
@@ -190,13 +215,21 @@ private:
 
     std::vector<int32_t> host_pos_;    ///< this window's positions and cache lengths, in the int32 the kernels read
     std::vector<int32_t> host_len_;
-    std::vector<int32_t> host_rids_;   ///< the router's per-token expert choice, read back to drive the tier's lookup
-    std::vector<float> host_rweights_; ///< the router's per-token weights, which the sum reads off the card
-    std::vector<float> host_act_;      ///< the window's activations, which the CPU pool reads from the host
+    /// The router's per-token expert choice, read back to drive the tier's lookup, and the window's activations, which
+    /// the CPU pool reads from the host: pinned, so both come back on the stream behind one wait.
+    int32_t* h_ids_ = nullptr;
+    float* h_x_ = nullptr;
+    int pin_cap_ = 0;                  ///< the tokens they hold
+    bool pin_rows(int T, std::string& err);
 
     /// The routed experts of one block, allocated once with the pass (a block is the tier's window, not the chunk's).
     void* x_q8_ = nullptr;             ///< the block's activations, one q8_1 row per token
     void* dq8_ = nullptr;              ///< a packed dense projection's activations: one q8_1 row per window token
+    void* hq8_ = nullptr;              ///< the same for a per-head product: one row a head, one column
+    uint64_t hq8_bytes_ = 0;
+    int pool_table_n_ = -1;            ///< the pool count `pool_idxs_` was built for, and its row stride
+    int64_t tail_pos_ = -1;            ///< the position and width the tail cell table was built for
+    int tail_T_ = -1;
     int kqmax_ = 0;                    ///< the widest input the pack's packed dense weights multiply over
     prefill::mmq::Context* mmq_ = nullptr;  ///< the wide-window product, null when this build has no MMQ path
     void* mmq_xq_ = nullptr;           ///< that product's activations, quantized the way MMQ reads them
@@ -208,12 +241,21 @@ private:
     std::vector<const void*> mmq_src_; ///< packed weights copied out with a zeroed read-past tail
     std::vector<void*> mmq_pad_;       ///< those copies, owned here
     float* row_rows_ = nullptr;        ///< the drafted window's rows of logits, oldest first (`row_bytes_` of them)
+    /// The KDA state and conv window of every KDA layer as they stood after a drafted window's first row: the KDA caches
+    /// are not indexed by position, so a window the engine keeps only that row of goes on from these. [n_kda] blocks of
+    /// state then conv, allocated when the start asks for drafted windows.
+    float* kda_first_ = nullptr;
+    bool first_row_back(std::string& err);
+    int64_t kda_first_pos_ = -1;       ///< the position the saved state continues at, -1 when none is saved
+    int64_t kda_end_ = -1;             ///< the position after the last window, where the KDA caches stand
     uint64_t row_bytes_ = 0;
     int logit_rows_ = 1;               ///< the rows the last run left there
     /// The bytes this pass has taken for the copies it keeps - the fp32 rows of packed weights and the padded MMQ
     /// copies, not the one big slot it reuses - so `memo_bytes` can say what it ended up holding.
     uint64_t memo_bytes_ = 0;
+    uint64_t held_bytes_ = 0;          ///< the constructor's buffers that the footprint counts
     std::vector<int32_t> host_bounds_; ///< {0, rows}, staged for the copy to mmq_bounds_
+    PromptMoe* prompt_ = nullptr;      ///< a prompt chunk's experts batched per expert; null without the MMQ path
     void* ex_scr_ = nullptr;           ///< kernels::native_expert_grouped's scratch
     float* ex_rows_ = nullptr;         ///< the experts the card computed: kMaxSumRows rows of n_embd
     void* plan_dev_[2] = {};           ///< the grouped plan: the homed experts, then the ones still being copied in

@@ -179,25 +179,32 @@ bool pin(uint8_t*& at, size_t bytes) {
     return true;
 }
 
+// a cache's cells of one session pair: `rows` cells of `width` bytes, side by side on the stage's card and `pitch` apart on
+// the main card (a session on the KV pool keeps a position's cells of every cache together, core::PooledKv::add_cells)
 struct Region {
-    void* main;
-    void* stage;
-    size_t bytes;
+    uint8_t* main;
+    uint8_t* stage;
+    size_t width, rows, pitch;
+    size_t bytes() const { return width * rows; }
 };
 // cells [c0, c0 + n) of attention layers ai0.. of both sessions, as copy regions
 std::vector<Region> cell_regions(const Model& m, const SessionState& main, const SessionState& stage, int ai0, int64_t c0, int64_t n) {
     std::vector<Region> r;
     const size_t row = (size_t) m.g.n_kv * m.g.head_dim;
+    const auto add = [&](const void* a, const void* b, size_t width, size_t cs) {
+        const size_t pitch = cs > 0 ? cs : width;
+        r.push_back({(uint8_t*) a + (size_t) c0 * pitch, (uint8_t*) b + (size_t) c0 * width, width, (size_t) n, pitch});
+    };
     for (int ai = ai0; ai < m.g.attn_layers(); ++ai) {
         if (m.o.kv_int8) {
             const kernels::KvInt8 &a = main.kq[(size_t) ai], &b = stage.kq[(size_t) ai];
-            r.push_back({a.k + c0 * row, b.k + c0 * row, (size_t) n * row});
-            r.push_back({a.v + c0 * row, b.v + c0 * row, (size_t) n * row});
-            r.push_back({a.ks + c0 * row / 64, b.ks + c0 * row / 64, (size_t) n * row / 64 * 2});
-            r.push_back({a.vs + c0 * row / 64, b.vs + c0 * row / 64, (size_t) n * row / 64 * 2});
+            add(a.k, b.k, row, a.cs);
+            add(a.v, b.v, row, a.cs);
+            add(a.ks, b.ks, row / 64 * 2, a.cs);
+            add(a.vs, b.vs, row / 64 * 2, a.cs);
         } else {
-            r.push_back({main.kc[(size_t) ai] + c0 * row, stage.kc[(size_t) ai] + c0 * row, (size_t) n * row * 2});
-            r.push_back({main.vc[(size_t) ai] + c0 * row, stage.vc[(size_t) ai] + c0 * row, (size_t) n * row * 2});
+            add(main.kc[(size_t) ai], stage.kc[(size_t) ai], row * 2, main.kq[(size_t) ai].cs);
+            add(main.vc[(size_t) ai], stage.vc[(size_t) ai], row * 2, main.kq[(size_t) ai].cs);
         }
     }
     return r;
@@ -270,6 +277,7 @@ bool Stage::open(Model& main, int d, int l, const Weights& w, bool split, std::s
         }
         o.draft = false;
         o.drafter = Drafter::None;
+        o.kv_pool = false;   // the stage's cells are its own (the main card's sessions back theirs from the main card's pool)
         o.vision = false;
         o.mmproj = {};
         Weights lw = w;
@@ -484,7 +492,8 @@ bool prompt_split_read(Stage& L, Model& m, SessionState& st, const int32_t* toke
             cudaMemsetAsync(L.st.gdn + gdn_off, 0, gdn_bytes, ls);
         } else {
             bool ok = L.state_in.copy(L.st.gdn + gdn_off, st.gdn + gdn_off, gdn_bytes, err);
-            for (const Region& r : cell_regions(m, st, L.st, ai0, 0, pos)) ok = ok && L.state_in.copy(r.stage, r.main, r.bytes, err);
+            for (const Region& r : cell_regions(m, st, L.st, ai0, 0, pos))
+                ok = ok && L.state_in.copy_rows(r.stage, r.main, r.width, r.rows, r.pitch, err);
             if (!ok || !L.state_in.wait(err)) return false;
         }
     }
@@ -540,16 +549,16 @@ bool prompt_split_read(Stage& L, Model& m, SessionState& st, const int32_t* toke
             if (again) cudaStreamWaitEvent(L.l_out, L.kv_free[k], 0);
             size_t off = 0;
             for (const Region& r : cells) {
-                cudaMemcpyAsync(L.kv[k] + off, r.stage, r.bytes, cudaMemcpyDeviceToHost, L.l_out);
-                off += r.bytes;
+                cudaMemcpyAsync(L.kv[k] + off, r.stage, r.bytes(), cudaMemcpyDeviceToHost, L.l_out);
+                off += r.bytes();
             }
             cudaEventRecord(L.kv_ready[k], L.l_out);
         }
         cudaStreamWaitEvent(L.m_back, L.kv_ready[k], 0);
         size_t off = 0;
         for (const Region& r : cells) {
-            cudaMemcpyAsync(r.main, L.kv[k] + off, r.bytes, cudaMemcpyHostToDevice, L.m_back);
-            off += r.bytes;
+            cudaMemcpy2DAsync(r.main, r.pitch, L.kv[k] + off, r.width, r.width, r.rows, cudaMemcpyHostToDevice, L.m_back);
+            off += r.bytes();
         }
         cudaEventRecord(L.kv_free[k], L.m_back);
         if (tail) tail_pos.push_back(p);

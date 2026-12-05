@@ -97,6 +97,8 @@ public:
     const std::vector<int32_t>& end_ids() const { return end_ids_; }
     /// Distinguishes this vocabulary from every other one built in the process.
     uint64_t id() const { return id_; }
+    /// Longest token in the trie matching a prefix of `text`, writing its byte length to `len`; -1 if none.
+    int32_t longest_match(std::string_view text, size_t& len) const;
 
 private:
     friend class GrammarState;
@@ -139,6 +141,10 @@ public:
     bool accepting() const;
     /// No continuation exists.
     bool dead() const { return active_ && set_id_ == 0; }
+    /// Whether this state carries regex trigger patterns (whose inactive tail buffer can grow unboundedly).
+    bool has_patterns() const { return !triggers_.patterns.empty(); }
+    /// Bytes currently buffered in the inactive trigger tail.
+    size_t tail_size() const { return tail_.size(); }
 
     /// Advances over a token's bytes. False, with the state unchanged, if the bytes leave the language. `token_id`
     /// is checked against the trigger tokens while inactive, and against <[id]> references while active.
@@ -148,10 +154,20 @@ public:
     /// Whether an end token is allowed now.
     bool allows_end() const { return accepting(); }
 
+    /// UTF-8 bytes uniquely forced by every live parse stack from this state (empty if inactive, dead, accepting,
+    /// mid-codepoint, or if multiple continuations exist). Stops at `max_bytes`.
+    std::string forced_prefix(size_t max_bytes = 64) const;
+    /// True when every live parse stack requires the same <[id]> token next (active, not accepting, not mid-codepoint).
+    bool forced_token(int32_t& token_id) const;
+
     /// out[id] = 1 for each vocabulary entry the grammar allows next, else 0; end tokens follow accepting(). Inactive:
     /// all ones. The mask of a recent stack set is kept (shared by the clones), so a repeated position is a copy;
     ///  false always walks the vocabulary.
     void fill_mask(const Vocab& vocab, std::vector<uint8_t>& out, bool use_cache = true) const;
+    /// Same mask bytes as fill_mask, returning a direct pointer into the shared mask cache on hit without copying into
+    /// `scratch`. The pointer stays valid until the next fill_mask/fill_mask_view call on this state or a clone sharing
+    /// its arena.
+    const uint8_t* fill_mask_view(const Vocab& vocab, std::vector<uint8_t>& scratch, bool use_cache = true) const;
 
     /// A copy to rewind to: the arena of interned stacks is shared, so this is cheap.
     GrammarState clone() const { return *this; }

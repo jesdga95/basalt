@@ -453,6 +453,17 @@ public:
         return best;
     }
 
+    /// `m` reaches its entry through a checkpoint the entry holds a deeper one than: the prompt shares the
+    /// conversation's start (a system prompt) and leaves it before its last turn boundary, so it is another
+    /// conversation by the rule drop_superseded keeps one by.  A request copies that checkpoint out and the entry
+    /// stays parked; a match through the deepest checkpoint, or the live tokens, is the conversation itself.
+    bool shares_start_only(const Match& m) const {
+        if (m.tokens <= 0 || m.live || m.index >= entries_.size()) return false;
+        for (const auto& c : entries_[m.index].checkpoints)
+            if ((int64_t) c.ids.size() > m.tokens) return true;
+        return false;
+    }
+
     SavedConversation take(size_t index) {
         SavedConversation out = std::move(entries_.at(index));
         entries_.erase(entries_.begin() + (std::ptrdiff_t) index);
@@ -471,21 +482,50 @@ public:
         return true;
     }
 
-    /// An idle batch slot's conversation, out of VRAM: kept whatever the byte budget (the caller has admitted its
-    /// RAM), at most `keep` of them; the longest parked leaves first (to the tier below when spilling).
+    /// An idle batch slot's conversation, out of VRAM: kept up to `keep` slots regardless of the byte budget (the caller
+    /// has admitted its RAM), and when the cache is enabled (`conversation-cache-mib > 0`) up to `max(keep, slots_)`
+    /// distinct conversations within `budget_` so serial multi-session workflows (e.g. planner/worker hand-offs with
+    /// `max-running=1`) keep waiting conversations parked; the longest parked leaves first (to disk when spilling).
     void put_slot(SavedConversation&& image, size_t keep) {
         drop_superseded(image.live.ids, image.live.imgs, image.checkpoints, image.cvec);
-        while (slot_count_ > 0 && slot_count_ >= keep && evict_oldest(true)) {}
-        if (keep == 0) {
+        const size_t limit = keep == 0 ? 0 : (enabled() ? std::max(keep, slots_) : keep);
+        const size_t n = image.bytes();
+        while (slot_count_ > 0 &&
+               (slot_count_ >= limit || (enabled() && slot_count_ >= keep && slot_bytes_ + n > budget_)) &&
+               evict_oldest(true)) {}
+        if (limit == 0) {
             if (spill_) spilled_.push_back(std::move(image));
             return;
         }
         image.from_slot = true;
-        const size_t n = image.bytes();
         entries_.push_back(std::move(image));
         bytes_ += n;
         slot_bytes_ += n;
         ++slot_count_;
+    }
+
+    /// The caller's own PHYSICAL-RAM admission of a snapshot `need` it knows
+    /// and the cache does not: shed the oldest parked conversations (never the
+    /// idle slots' -- those answer to their own keep rule) until the caller's
+    /// recheck passes or the park tier is gone; returns how many were shed.
+    /// make_room evicts this way for the CONTAINER budget; without this loop
+    /// the RAM gate refuses every new session while every old park stays.
+    template <class Fits>
+    size_t evict_until_fits(Fits fits) { return evict_until_fits(fits, [] {}); }
+
+    /// With spilling on, evict_oldest only MOVES the park into spilled_ (which otherwise
+    /// waits for the RAM guard to drain it), so the RAM this gate is short of comes back
+    /// only once drain() hands those parks to the tier below; without that the loop can
+    /// empty the park tier and free nothing.
+    template <class Fits, class Drain>
+    size_t evict_until_fits(Fits fits, Drain drain) {
+        size_t n = 0;
+        while (!fits()) {
+            if (!evict_oldest(false)) break;
+            ++n;
+            if (spill_) drain();
+        }
+        return n;
     }
 
     /// With spilling on, what make_room evicts waits in take_spilled() for the tier below (the disk) instead of going.

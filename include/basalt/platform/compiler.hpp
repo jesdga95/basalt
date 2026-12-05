@@ -34,6 +34,13 @@
 #define BASALT_TARGET_AVX2_FMA_F16C __attribute__((target("avx2,fma,f16c")))
 #endif
 
+// Keeps per-width kernel instantiations out of their dispatch switch so each width gets its own register frame.
+#if defined(_MSC_VER)
+#define BASALT_NOINLINE __declspec(noinline)
+#else
+#define BASALT_NOINLINE __attribute__((noinline))
+#endif
+
 namespace basalt::platform {
 
 /// Which architecture this build targets. Shared code calls an x86 kernel only inside `if constexpr (kX86)` (or from a
@@ -42,14 +49,6 @@ namespace basalt::platform {
 inline constexpr bool kX86 = true, kArm64 = false;
 #else
 inline constexpr bool kX86 = false, kArm64 = true;
-#endif
-
-// MSVC can retain temporary stack copies for vector aggregate assignments even after inlining.
-// Field-wise assignment exposes the values to register allocation.
-#if defined(_MSC_VER) && !defined(__clang__)
-inline constexpr bool kPreferMemberwiseVectorAssignment = true;
-#else
-inline constexpr bool kPreferMemberwiseVectorAssignment = false;
 #endif
 
 /// CPUID leaf `leaf`, subleaf `sub`: r[0..3] = EAX, EBX, ECX, EDX.
@@ -135,7 +134,8 @@ inline void prefetch(const void* p, bool near = true) {
     if (near) _mm_prefetch((const char*) p, _MM_HINT_T0);   // the hint is a compile-time constant on MSVC
     else _mm_prefetch((const char*) p, _MM_HINT_T1);
 #elif defined(_MSC_VER)
-    __prefetch2(p, near ? 0 /* PLDL1KEEP */ : 2 /* PLDL2KEEP */);
+    if (near) __prefetch2(p, 0);   // PLDL1KEEP; the operation is a compile-time constant on MSVC
+    else __prefetch2(p, 2);        // PLDL2KEEP
 #else
     if (near) __builtin_prefetch(p, 0, 3);
     else __builtin_prefetch(p, 0, 2);

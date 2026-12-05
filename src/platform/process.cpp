@@ -54,6 +54,9 @@ std::string quote_arg(const std::string& s) {
 
 namespace {
 #if defined(_WIN32)
+// Ctrl+C reaches the replacement too. Keep the launcher and its job alive while the child shuts down.
+BOOL WINAPI replacement_interrupt(DWORD event) { return event == CTRL_C_EVENT; }
+
 /// The command line CreateProcessW wants: UTF-16, in a buffer it is allowed to write into.
 std::vector<wchar_t> command_line(const std::vector<std::string>& argv) {
     std::string cmd;
@@ -510,16 +513,16 @@ void write_crash_backtrace() noexcept {
 
 void on_terminate() noexcept {
     if (!g_crash_logged.exchange(true, std::memory_order_relaxed)) {
-        const char* what = "unknown exception";
-        try {
-            if (const std::exception_ptr ep = std::current_exception()) std::rethrow_exception(ep);
-        } catch (const std::exception& e) {
-            what = e.what();
-        } catch (...) {
-        }
         CrashBuf b;
         b.puts("basalt crash: error: unhandled exception (");
-        b.puts(what);
+        try {
+            if (const std::exception_ptr ep = std::current_exception()) std::rethrow_exception(ep);
+            b.puts("unknown exception");
+        } catch (const std::exception& e) {
+            b.puts(e.what());   // inside the catch: the object rethrown can be a copy that ends with it
+        } catch (...) {
+            b.puts("unknown exception");
+        }
         b.putc(')');
         append_crash_stage(b, true);
         b.putc('\n');
@@ -671,8 +674,10 @@ int exec_replacing(const std::vector<std::string>& argv) {
 #if defined(_WIN32)
     // No exec here. The child runs in the process's place as far as the caller and its supervisor can see: this
     // process stays until the child ends, then ends with the child's exit code.
+    const BOOL installed = SetConsoleCtrlHandler(replacement_interrupt, TRUE);
     const int code = spawn_and_wait(argv);
     if (code >= 0) std::exit(code);
+    if (installed) SetConsoleCtrlHandler(replacement_interrupt, FALSE);
     return -1;
 #else
     std::vector<std::string> args = argv;

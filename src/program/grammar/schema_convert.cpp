@@ -927,7 +927,8 @@ struct SchemaConverter::Impl {
 
     std::string build_object_rule(const std::vector<std::pair<std::string, const SchemaNode*>>& properties,
                                   const std::unordered_set<std::string>& required, const std::string& name,
-                                  const SchemaNode* additional_properties) {
+                                  const SchemaNode* additional_properties, bool in_order = false,
+                                  bool any_order = false) {
         struct OptProp {
             std::string name;
             std::string kv_rule;
@@ -936,6 +937,7 @@ struct SchemaConverter::Impl {
         std::vector<std::string> required_kv_rules;
         std::vector<OptProp> optional_props;
         std::vector<std::string> prop_names;
+        std::vector<std::pair<std::string, bool>> listed;   // kv rule, required: in the listed order
         for (const auto& kv : properties) {
             const auto& prop_name = kv.first;
             const auto& prop_schema = kv.second;
@@ -943,11 +945,13 @@ struct SchemaConverter::Impl {
             std::string prop_rule_name = visit(*prop_schema, name + (name.empty() ? "" : "-") + prop_name);
             std::string kv_rule_name = add_rule(name + (name.empty() ? "" : "-") + prop_name + "-kv",
                                                 gbnf_format_literal(JsonValue::quote(prop_name)) + " space \":\" space " + prop_rule_name);
-            if (required.find(prop_name) != required.end()) {
+            const bool is_required = required.find(prop_name) != required.end();
+            if (is_required) {
                 required_kv_rules.push_back(kv_rule_name);
             } else {
                 optional_props.push_back({prop_name, kv_rule_name, false});
             }
+            listed.emplace_back(kv_rule_name, is_required);
             prop_names.push_back(prop_name);
         }
         if (additional_properties) {
@@ -962,6 +966,81 @@ struct SchemaConverter::Impl {
         }
 
         if (required_kv_rules.empty() && optional_props.empty()) return "\"{\" space \"}\"";
+
+        if (in_order) {
+            // rest(i): the keys from i on after a written key; first(i): the first written key is i or a later one
+            const std::string pre = name + (name.empty() ? "" : "-");
+            const std::string extra = additional_properties ? optional_props.back().kv_rule : "";
+            const size_t n = listed.size();
+            size_t first_required = n;
+            for (size_t i = 0; i < n && first_required == n; i++)
+                if (listed[i].second) first_required = i;
+            std::vector<std::string> rest(n + 1), first(n + 1);
+            if (!extra.empty()) {
+                rest[n] = add_rule(pre + "rest" + std::to_string(n), "( \",\" space " + extra + " )*");
+                first[n] = extra + " " + rest[n];
+            }
+            for (size_t i = n; i-- > 0;) {
+                const std::string& kv = listed[i].first;
+                const std::string tail = rest[i + 1].empty() ? "" : " " + rest[i + 1];
+                rest[i] = add_rule(pre + "rest" + std::to_string(i),
+                                   (listed[i].second ? "\",\" space " + kv : "( \",\" space " + kv + " )?") + tail);
+                if (i > first_required) continue;
+                const std::string open = kv + tail;
+                first[i] = listed[i].second || first[i + 1].empty()
+                               ? open
+                               : add_rule(pre + "first" + std::to_string(i), open + " | " + first[i + 1]);
+            }
+            const std::string body = first_required < n ? first[0] : "( " + first[0] + " )?";
+            return "\"{\" space " + body + " space \"}\"";
+        }
+
+        if (any_order) {
+            // Tool-call JSON objects without a fixed key order: required keys in any order (up to 4, matching
+            // schema.cpp's top-level parameter rule), with optional and additional keys allowed in any order around
+            // them. Declared keys still match their typed rules while additional-k excludes prop_names.
+            const std::string pre = name + (name.empty() ? "" : "-");
+            std::vector<std::string> opt_rules;
+            opt_rules.reserve(optional_props.size());
+            for (const auto& p : optional_props) opt_rules.push_back(p.kv_rule);
+            const std::string opt_union =
+                opt_rules.empty() ? "" : add_rule(pre + "opt", join(opt_rules, " | "));
+            if (required_kv_rules.empty()) {
+                return "\"{\" space ( " + opt_union + " ( \",\" space " + opt_union + " )* )? space \"}\"";
+            }
+            const std::string opt_pre =
+                opt_union.empty() ? "" : add_rule(pre + "opt-pre", "( " + opt_union + " \",\" space )*");
+            const std::string opt_suf =
+                opt_union.empty() ? "" : add_rule(pre + "opt-suf", "( \",\" space " + opt_union + " )*");
+            const std::string pre_sp = opt_pre.empty() ? "" : (opt_pre + " ");
+            const std::string suf_sp = opt_suf.empty() ? "" : (" " + opt_suf);
+            const size_t n = required_kv_rules.size();
+            std::string body;
+            if (n == 1 || n > 4) {
+                for (size_t i = 0; i < n; ++i) {
+                    if (i > 0) body += " \",\" space ";
+                    body += pre_sp + required_kv_rules[i];
+                }
+                body += suf_sp;
+            } else {
+                std::vector<std::string> req_rule((size_t) 1 << n);
+                for (size_t rem = 1; rem < ((size_t) 1 << n); ++rem) {
+                    std::vector<std::string> alts;
+                    for (size_t i = 0; i < n; ++i) {
+                        const size_t bit = (size_t) 1 << i;
+                        if (!(rem & bit)) continue;
+                        if (rem & ~bit) {
+                            alts.push_back(pre_sp + required_kv_rules[i] + " \",\" space " + req_rule[rem & ~bit]);
+                        } else {
+                            alts.push_back(pre_sp + required_kv_rules[i] + suf_sp);
+                        }
+                    }
+                    req_rule[rem] = add_rule(pre + "req" + std::to_string(rem), join(alts, " | "));
+                }
+                body = req_rule[((size_t) 1 << n) - 1];
+            }
+            return "\"{\" space " + body + " space \"}\"";
+        }
 
         std::string rule = "\"{\" space ";
         for (size_t i = 0; i < required_kv_rules.size(); i++) {
@@ -1121,7 +1200,8 @@ struct SchemaConverter::Impl {
             }
         }
         if (saw_object) {
-            return add_rule(rule_name, build_object_rule(properties, required, name, nullptr));
+            return add_rule(rule_name, build_object_rule(properties, required, name, nullptr,
+                                                         schema.keys_in_order, schema.keys_any_order));
         }
         if (other_branches.empty()) {
             return add_rule(rule_name, prim("value"));
@@ -1236,7 +1316,8 @@ struct SchemaConverter::Impl {
                     properties.emplace_back(prop.name, prop.schema.get());
                     if (prop.required) required.insert(prop.name);
                 }
-                return add_rule(rule_name, build_object_rule(properties, required, name, schema.additional_properties.get()));
+                return add_rule(rule_name, build_object_rule(properties, required, name, schema.additional_properties.get(),
+                                                             schema.keys_in_order, schema.keys_any_order));
             }
             case SchemaNode::Tuple: {
                 const auto& items = schema.children;

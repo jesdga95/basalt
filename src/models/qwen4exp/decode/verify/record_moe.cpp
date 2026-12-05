@@ -16,6 +16,9 @@
 #include "basalt/models/qwen4exp/kernels/s2_expert_grouped.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
+#include "basalt/models/qwen4exp/kernels/shared_expert.hpp"
+#include "basalt/kernels/quantize_act.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
 #include <exception>
 #include <string>
 
@@ -25,6 +28,7 @@ using namespace verify_detail;
 // post(l, group): experts, combine
 bool Verifier::WindowRecorder::post(int64_t l) {
     using namespace basalt::kernels;
+    if (g.dense()) return layer_tail(l);   // the feed-forward ran in `pre`
     const int n = T;
     const uint32_t ring = (uint32_t) (l - v_.lb_ + 1);
     const int64_t cap = (int64_t) n * K, capx = (int64_t) v_.max_t_ * K;
@@ -53,6 +57,9 @@ bool Verifier::WindowRecorder::post(int64_t l) {
         stamp(l, 19);
         const auto& f = lay.fmt[(size_t) l];
         const NativeExpertLayout L = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type);
+        // the grouped call's activation: the layer input's float rows (the route kernel's xm) or the q8_1 rows, by the
+        // layer's activation kind (as native_expert_act_rows)
+        const void* gx = f.gu_act == basalt::kernels::cpu::kNativeActF32 ? (const void*) v_.mixed_ : (const void*) v_.nat_xq_;
         DmPlan* P = v_.dm_->plan;
         // the next GDN layer's commit (and later ones while this layer waits for the CPU), and the next layer's
         // projection weights into L2 while this layer's combine waits
@@ -113,19 +120,19 @@ bool Verifier::WindowRecorder::post(int64_t l) {
                 ga.landed_stop = v_.dm_->m_w + 60;
             }
             dec_moe_glue(L, ga, v_.hit_scratch_, parts_out, (int) cap, cs);
-        } else if (v_.dm_->vram >= 0) {
+        } else if (v_.dm_->vram >= 0 && f.gu_act != basalt::kernels::cpu::kNativeActF32) {   // the persistent kernel reads q8_1 rows
             v_.landed_glue_ = false;
             dec_moe_vram(L, P, v_.nat_xq_, v_.dm_->vscr, parts_out, v_.dm_->vsync, cs, v_.dm_->vram,
                          (int) cap);
         } else {
             v_.landed_glue_ = false;
             native_expert_grouped(L, P->ptr, P->start, P->counts, P->dst, P->tok, cap, cap,
-                                  v_.nat_xq_, v_.hit_scratch_, parts_out, cs);
+                                  gx, v_.hit_scratch_, parts_out, cs);
         }
         if (v_.dm_->stage_src != nullptr && v_.batch_rec_) {   // the staged share, once its copy is in staging
             cudaStreamWaitEvent(cs, v_.dm_->st_join, 0);
             PdlScope pst(false);
-            native_expert_grouped(L, P->sptr, P->sstart, P->scounts, P->sdst, P->stok, cap, cap, v_.nat_xq_,
+            native_expert_grouped(L, P->sptr, P->sstart, P->scounts, P->sdst, P->stok, cap, cap, gx,
                                   v_.hit_scratch_, parts_out, cs, kPcieGroupRows);
         }
         stamp(l, 20);
@@ -148,16 +155,19 @@ bool Verifier::WindowRecorder::post(int64_t l) {
         stamp(l, 20);
         if (v_.device_plan_) wait_flag_ge_or(v_.m_flagB_, ring, v_.skip_, cs);
         else wait_flag_ge(v_.m_flagB_, ring, cs);                 // the PCIe groups are planned
-        {   // stage them with a copy kernel, then point at staging
+        {   // stage them with a copy kernel, then point at staging (timed in a batch window: the rate the copies reach beside the pool)
             const int64_t per = kStagingBlobs;
             uint8_t* stage = v_.staging_;
+            const bool timed = v_.batch_rec_ && v_.link_st_ != nullptr && !v_.prof_on_;
+            if (timed) gpu_stamp(v_.link_st_ + 2 * (l - v_.lb_), 0, cs);
             fetch_blobs(p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), (int) per, cs);
             rebase_ptrs((unsigned long long*) p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), cs);
+            if (timed) gpu_stamp(v_.link_st_ + 2 * (l - v_.lb_), 1, cs);
         }
         stamp(l, 21);
         // the PCIe share is pcie_frac of the misses: a few groups when the cache is cold, usually none (none when the
         // share is 0), so its launch is kPcieGroupRows block rows striding over the groups, not cap of them
-        grouped(p_ptr2, p_start2, p_counts + 2, kPcieGroupRows, hit_out);
+        grouped(p_ptr2, p_start2, p_counts + 2, kPcieGroupRowsHost, hit_out);
         stamp(l, 22);
         if (v_.device_plan_) {   // no CPU share when the device planned the group: its rows are zeros
             wait_flag_ge_or(v_.m_flag_, ring, v_.skip_, cs);
@@ -203,6 +213,13 @@ bool Verifier::WindowRecorder::post(int64_t l) {
         if (!moe_combine_parts(g, l, K, mb, v_.parts_ + (size_t) t * K * N, v_.bo_ + t * N, cs, err)) return false;
     }
     stamp(l, 24);
+    return layer_tail(l);
+}
+
+// the layer's output is written (the last layer's, when the head does not fuse it) and a control vector applied
+bool Verifier::WindowRecorder::layer_tail(int64_t l) {
+    using namespace basalt::kernels;
+    const int n = T;
     if (l == g.n_layers - 1) {
         if (!fuse_head_gr) {
             for (int t = 0; t < T; ++t) gr_write(Rt(t), v_.bo_ + t * N, v_.inj2_ + t * HC, gs, Rt(t), cs);
@@ -211,6 +228,33 @@ bool Verifier::WindowRecorder::post(int64_t l) {
     } else if (cvec().covers(l)) {
         cvec_apply(Rt(0), l, n, HC * N, v_.bo_, N, v_.inj2_, HC, true, cs);
     }
+    return true;
+}
+
+// a dense model's feed-forward: gate and up on the ffn read's rows, silu(gate) * up, down, into the layer's output
+bool Verifier::WindowRecorder::dense_ffn(int64_t l, const LayerView& v) {
+    using namespace basalt::kernels;
+    const int n = T;
+    const WeightRef *wg = need(v, "ffn_gate.weight", err), *wu = need(v, "ffn_up.weight", err),
+                    *wd = need(v, "ffn_down.weight", err);
+    if (!wg || !wu || !wd) return false;
+    if (!native_of(wg, v.name("ffn_gate.weight"), err) || !native_of(wu, v.name("ffn_up.weight"), err) ||
+        !native_of(wd, v.name("ffn_down.weight"), err))
+        return false;
+    NativeSharedWeights nsw;
+    nsw.gate_type = wg->native_type; nsw.gate_data = wg->native_data;
+    nsw.up_type = wu->native_type; nsw.up_data = wu->native_data;
+    nsw.down_type = wd->native_type; nsw.down_data = wd->native_data;
+    nsw.q8_1 = v_.xq_;
+    try {
+        PdlScope psh(false);
+        native_quantize_q8_1(v_.mixed_, v_.xq_, (int) N, n, cs);
+        shared_expert_multi_rows(n, nsw, v_.sh_gate_, v_.sh_up_, v_.bo_, N, g.n_ff, cs);
+    } catch (const std::exception& e) {
+        err = std::string("verify dense feed-forward: ") + e.what();
+        return false;
+    }
+    stamp(l, 18);
     return true;
 }
 

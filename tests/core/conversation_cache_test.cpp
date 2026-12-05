@@ -23,7 +23,7 @@ SavedConversation image(std::initializer_list<int32_t> ids, bool cvec = true) {
 }
 }
 
-int main() {
+int run_conversation_cache_test() {
     {
         ConversationBuffer bytes;
         const size_t first = ConversationBuffer::segment_bytes + 17;
@@ -245,6 +245,36 @@ int main() {
               "an oversized put drops nothing");
     }
     {
+        // two conversations that share a system prompt and then differ: a request of one reaches the other's parked
+        // image only through the root checkpoint, and that image stays parked for its own next turn
+        auto cp = [](std::vector<int32_t> ids) { ConversationCheckpoint c; c.ids = std::move(ids); return c; };
+        const std::vector<int32_t> root = {1, 2, 3, 4};
+        ConversationCache cache(1 << 20, 4);
+        SavedConversation a = image({1, 2, 3, 4, 10, 11, 12, 13});
+        a.checkpoints = {cp(root), cp({1, 2, 3, 4, 10, 11})};       // the root, then A's last turn boundary
+        cache.put_slot(std::move(a), 4);
+        const std::vector<int32_t> b_prompt = {1, 2, 3, 4, 20, 21, 22};
+        const std::vector<int32_t> a_next = {1, 2, 3, 4, 10, 11, 30, 31};
+        const auto mb = cache.best(b_prompt, {}, true);
+        check(mb.tokens == 4 && !mb.live && cache.shares_start_only(mb), "B shares only A's system prompt");
+        const auto ma = cache.best(a_next, {}, true);
+        check(ma.tokens == 6 && !cache.shares_start_only(ma), "A's next turn continues A from its last turn boundary");
+        const auto ml = cache.best(std::vector<int32_t>{1, 2, 3, 4, 10, 11, 12, 13, 14}, {}, true);
+        check(ml.live && !cache.shares_start_only(ml), "a prompt past A's live tokens continues A");
+        check(!cache.shares_start_only({}) && !cache.shares_start_only({9, 4, false}), "no match shares nothing");
+        // B's request borrows the image for the root's state and gives it back: A restores as before
+        SavedConversation lent = cache.take(mb.index);
+        cache.put_slot(std::move(lent), 4);
+        check(cache.size() == 1 && cache.slot_size() == 1 && cache.best(a_next, {}, true).tokens == 6,
+              "A is still parked after B's request and resumes from its turn boundary");
+        // an image with the root alone has nothing deeper to keep it for
+        ConversationCache lone(1 << 20, 4);
+        SavedConversation r = image({1, 2, 3, 4, 40});
+        r.checkpoints = {cp(root)};
+        lone.put_slot(std::move(r), 4);
+        check(!lone.shares_start_only(lone.best(b_prompt, {}, true)), "a root-only image is taken as before");
+    }
+    {
         ConversationCache disabled(0,4), no_slots(1024,0);
         check(!disabled.enabled() && !no_slots.enabled(), "both disable switches");
         check(!disabled.put(image({1,2,3})) && !no_slots.put(image({1,2,3})), "disabled cache stores nothing");
@@ -289,6 +319,19 @@ int main() {
         cache.put_slot(std::move(older), 4);
         cache.put_slot(std::move(turn), 4);
         check(cache.superseded() == 1 && cache.slot_size() == 2, "a later turn of the same conversation supersedes its copy");
+    }
+    {   // serial multi-session workflow (e.g. max-running=1, keep=1) with a configured cache budget keeps up to slots_
+        // distinct parked conversations within budget_ instead of capping at keep=1
+        const size_t one = image({1, 2, 3}).bytes();
+        ConversationCache cache(one * 3, 4);
+        cache.put_slot(image({1, 2, 3}), 1);
+        cache.put_slot(image({4, 5, 6}), 1);
+        cache.put_slot(image({7, 8, 9}), 1);
+        check(cache.slot_size() == 3, "put_slot(keep=1) with budget keeps 3 distinct conversations within budget");
+        cache.put_slot(image({10, 11, 12}), 1);
+        check(cache.slot_size() == 3 && cache.best(std::vector<int32_t>{1, 2, 3, 99}, {}, true).tokens == 0 &&
+                  cache.best(std::vector<int32_t>{4, 5, 6, 99}, {}, true).tokens == 3,
+              "put_slot(keep=1) evicts oldest when slot_bytes exceeds budget");
     }
     {
         // layer-split parking: checkpoints moved apart into stage parts and put back, no running state copied
@@ -505,5 +548,64 @@ int main() {
               spilled[1].live.ids == std::vector<int32_t>{13, 14, 15},
               "put_slot(keep=0) with spill evicts existing slots and spills incoming image");
     }
+    {
+        // With spilling ON, an evicted park only moves into the in-memory spill queue:
+        // unless the shed hands it to the tier below, the RAM the caller is short of never
+        // comes back and the loop can empty the park tier while freeing nothing (#1131).
+        const size_t one = 1u << 20;
+        ConversationCache cache(one * 8, 4);
+        cache.set_spill(true);
+        auto padded = [](std::initializer_list<int32_t> ids) {
+            SavedConversation s;
+            s.live.ids = ids;
+            s.live.state_a.resize(one, 3);
+            s.cvec = true;
+            return s;
+        };
+        check(cache.put(padded({1, 2, 3})), "spill-shed: park A");
+        check(cache.put(padded({4, 5, 6})), "spill-shed: park B");
+        check(cache.put(padded({7, 8, 9})), "spill-shed: park C");
+        size_t calls = 0, drains = 0, handed = 0;
+        const size_t shed = cache.evict_until_fits(
+            [&] { ++calls; return calls >= 3; },
+            [&] {
+                ++drains;
+                for (const auto& sc : cache.take_spilled()) {
+                    ++handed;
+                    check(!sc.live.ids.empty(), "spill-shed: a handed park still names its conversation");
+                }
+            });
+        check(shed == 2, "spill-shed: two oldest parks shed before the caller passes");
+        check(drains == 2, "spill-shed: the tier below is asked once per shed park");
+        check(handed == 2, "spill-shed: both shed parks reached the tier below");
+        check(cache.take_spilled().empty(), "spill-shed: nothing stays queued in RAM");
+        check(cache.size() == 1, "spill-shed: the newest park survives the shed");
+    }
+    {
+        // RAM-pressure shedding: the container has budget room, the caller's
+        // physical check does not pass until two parks are gone.
+        const size_t one = 1u << 20;
+        ConversationCache cache(one * 8, 4);
+        auto padded = [](std::initializer_list<int32_t> ids) {
+            SavedConversation s;
+            s.live.ids = ids;
+            s.live.state_a.resize(one, 3);
+            s.cvec = true;
+            return s;
+        };
+        check(cache.put(padded({1, 2, 3})), "RAM-shed: park A");
+        check(cache.put(padded({4, 5, 6})), "RAM-shed: park B");
+        check(cache.put(padded({7, 8, 9})), "RAM-shed: park C");
+        cache.put_slot(padded({10, 11}), 4);            // an idle slot's park
+        const size_t slot_pinned = cache.slot_size();
+        size_t calls = 0;
+        const size_t shed = cache.evict_until_fits([&] { ++calls; return calls >= 3; });
+        check(shed == 2, "RAM-shed: two oldest parks shed before the caller passes");
+        check(cache.evictions() == 2, "RAM-shed: the sheds count as evictions");
+        check(cache.slot_size() == slot_pinned, "RAM-shed: idle-slot parks are never shed here");
+        check(cache.size() == 2, "RAM-shed: newest park and the slot survive");
+    }
     std::printf("conversation_cache_test: %d checks passed\n", checks);
+    return 0;
 }
+

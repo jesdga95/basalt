@@ -138,6 +138,14 @@ private:
 /// An error when it has one that does not fit the target (`geometry`).
 model::Result dfly_plan(const Pack& pack, core::LoadPlan& reads, int file, int device, std::unique_ptr<DflyWeights>& out);
 
+/// The target layers the pack's drafter reads (its KV and selection shares), false when the pack has none or the meta is
+/// broken. The layer split places every one of them on the drafter's card.
+bool dfly_target_layers(const Pack& pack, std::vector<int>& kv, std::vector<int>& idx, std::string& err);
+
+/// The device bytes the pack's drafter would take (its head screen and converted projections), false when the pack has one
+/// that does not parse. A split counts them for the head card before the weights are allocated.
+bool dfly_weight_bytes(const Pack& pack, uint64_t& bytes, std::string& err);
+
 /// The window row whose output chose the token at `pos`: row pos - 1 - pos0 of a window that began at `pos0`, when its hidden
 /// state (bit r of `hid_ok`) and every one of the `layers` selections (bits of sel_ok[r]) were kept; else -1.
 inline int dfly_source_row(int64_t pos0, unsigned hid_ok, const unsigned* sel_ok, int layers, int64_t pos) {
