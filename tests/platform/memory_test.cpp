@@ -724,17 +724,30 @@ int thp_budget_cases() {
         fail |= !ok;
     };
 
-    // 1. /proc/buddyinfo parsing: 4 KiB pages (order 9 = 2 MiB, order 10 = 4 MiB), DMA skipped.
+    // 1. /proc/buddyinfo parsing: 4 KiB pages (order 9 = 2 MiB, order 10 = 4 MiB); DMA and DMA32 skipped when Normal exists.
     const char* single_node =
         "Node 0, zone      DMA      0      0      0      0      0      0      0      0      1      5     10 \n"
         "Node 0, zone    DMA32    100     50     20     10      5      2      1      1      1     20     30 \n"
         "Node 0, zone   Normal    200    100     50     25     12      6      3      2      1    100    250 \n";
-    // DMA32: 20*2 + 30*4 = 160 MiB; Normal: 100*2 + 250*4 = 1200 MiB; total = 1360 MiB (DMA's 50 MiB excluded).
-    check("buddyinfo single-node 4 KiB skips DMA", thp_ready_huge_bytes(single_node, 4096) == 1360 * MiB);
+    // Normal: 100*2 + 250*4 = 1200 MiB (DMA's 50 MiB and lowmem-reserved DMA32's 160 MiB excluded).
+    check("buddyinfo single-node skips DMA & DMA32", thp_ready_huge_bytes(single_node, 4096) == 1200 * MiB);
 
-    // 64 KiB pages: order 5 = 2 MiB, order 6 = 4 MiB.
-    const char* arm64_64k = "Node 0, zone Normal 10 20 30 40 50 100 50\n";
-    check("buddyinfo 64 KiB pages (order 5+)", thp_ready_huge_bytes(arm64_64k, 65536) == 400 * MiB);
+    // Fragmented Normal (0 order 9+) with 2 GiB free in DMA32 -> must report 0 (DMA32 is lowmem-reserved).
+    const char* frag_normal =
+        "Node 0, zone    DMA32      0      0      0      0      0      0      0      0      0      0    512 \n"
+        "Node 0, zone   Normal  50000  20000      0      0      0      0      0      0      0      0      0 \n";
+    check("buddyinfo fragmented Normal ignores DMA32", thp_ready_huge_bytes(frag_normal, 4096) == 0);
+
+    // Small <= 4 GiB node without Normal falls back to DMA32.
+    const char* dma32_only =
+        "Node 0, zone      DMA      0      0      0      0      0      0      0      0      1      5     10 \n"
+        "Node 0, zone    DMA32    100     50     20     10      5      2      1      1      1     20     30 \n";
+    check("buddyinfo DMA32-only node uses DMA32", thp_ready_huge_bytes(dma32_only, 4096) == 160 * MiB);
+
+    // 64 KiB ARM64 pages with 512 MiB PMD huge pages (order 13 = 512 MiB): lower orders ignored, order 13 counted.
+    const char* arm64_64k = "Node 0, zone Normal 10 20 30 40 50 100 50 0 0 0 0 0 0 3\n";
+    check("buddyinfo 64 KiB pages 512 MiB PMD (order 13)",
+          thp_ready_huge_bytes(arm64_64k, 65536, 512 * MiB) == 1536 * MiB);
 
     // Multi-node balanced: Node 0 = 4 GiB, Node 1 = 4 GiB -> 8 GiB.
     const char* numa_bal =
@@ -754,9 +767,10 @@ int thp_budget_cases() {
         "Node 1, zone Normal 0 0 0 0 0 0 0 0 0 0 0\n";
     check("buddyinfo skips unpopulated node", thp_ready_huge_bytes(numa_empty, 4096) == 4 * GiB);
 
-    check("buddyinfo invalid page size / empty",
+    check("buddyinfo invalid page/huge size / empty",
           thp_ready_huge_bytes(single_node, 0) == 0 && thp_ready_huge_bytes(single_node, 3000) == 0 &&
-              thp_ready_huge_bytes(single_node, 4 * MiB) == 0 && thp_ready_huge_bytes("", 4096) == 0);
+              thp_ready_huge_bytes(single_node, 4 * MiB) == 0 &&
+              thp_ready_huge_bytes(single_node, 4096, 3 * MiB) == 0 && thp_ready_huge_bytes("", 4096) == 0);
 
     // 2. thp_safe_huge_bytes policy & budget cases.
     ThpBudgetInput base;
@@ -828,6 +842,10 @@ int thp_budget_cases() {
     ple.ready_huge = 20 * GiB;     // safe = 16 GiB
     const uint64_t ple_grant = tr.reserve(ple, rss, vsize);
     check("tracker retires outstanding on RSS growth", ple_grant == 10 * GiB && tr.outstanding == 10 * GiB);
+
+    // Failed madvise rolls back outstanding budget cleanly.
+    tr.release(4 * GiB);
+    check("tracker release rolls back failed grant", tr.outstanding == 6 * GiB);
 
     // Unmapping an unfaulted region shrinks vsize and retires its outstanding grant.
     vsize -= 10 * GiB;

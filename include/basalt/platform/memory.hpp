@@ -62,11 +62,13 @@ bool thp_defrag_stalls(std::string_view mode);
 /// (`enabled == "always"` and `defrag == "always"`).
 bool thp_default_faults_stall(std::string_view enabled, std::string_view defrag);
 
-/// Ready contiguous 2 MiB huge-page bytes parsed from Linux `/proc/buddyinfo` text given base `page_size` (power of
-/// two dividing 2 MiB). Skips `zone DMA` (low-memory reserved) and empty nodes; across multiple populated NUMA nodes,
-/// returns the smallest populated node's ready bytes times the populated node count so one fragmented node cannot
-/// stall per-node THP faults. Returns 0 on malformed text or invalid `page_size`.
-uint64_t thp_ready_huge_bytes(std::string_view buddyinfo, uint64_t page_size);
+/// Ready contiguous huge-page bytes of size `huge_size` (default 2 MiB; read from `hpage_pmd_size` on Linux so
+/// 4 KiB / 16 KiB / 64 KiB kernels all check their real PMD order) parsed from `/proc/buddyinfo` given base
+/// `page_size`. Skips `zone DMA`, and skips `zone DMA32` on nodes that have `Normal`/`Movable`/`HighMem` (where
+/// `lowmem_reserve` protects `DMA32` from user THP faults); across multiple populated NUMA nodes, returns the
+/// smallest populated node's ready bytes times the populated node count so one fragmented node cannot stall faults.
+/// Returns 0 on malformed text or invalid `page_size` / `huge_size`.
+uint64_t thp_ready_huge_bytes(std::string_view buddyinfo, uint64_t page_size, uint64_t huge_size = 2ull << 20);
 
 /// Inputs for deciding how many bytes of a huge-page request can safely take MADV_HUGEPAGE without triggering
 /// synchronous reclaim or compaction under a stalling defrag policy.
@@ -80,9 +82,10 @@ struct ThpBudgetInput {
     uint64_t cgroup_free = ~uint64_t{0};
     uint64_t total_ram = 0;
     uint64_t outstanding = 0;
+    uint64_t huge_size = 2ull << 20;
 };
 
-/// How many bytes (a multiple of 2 MiB, at most `in.request`) may safely receive MADV_HUGEPAGE without stalling.
+/// How many bytes (a multiple of `in.huge_size`, at most `in.request`) may safely receive MADV_HUGEPAGE without stalling.
 uint64_t thp_safe_huge_bytes(const ThpBudgetInput& in);
 
 /// Tracks unfaulted THP grants across sequential allocations before demand-faulting fills them. Uses this process's
@@ -95,6 +98,7 @@ struct ThpBudgetTracker {
     uint64_t outstanding = 0;
 
     uint64_t reserve(ThpBudgetInput in, uint64_t rss_bytes, uint64_t vsize_bytes);
+    void release(uint64_t bytes);
 };
 
 /// Asks the OS to give back what it holds for [off, off + bytes) of a mapped file view that starts at `base` and is
