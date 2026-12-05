@@ -1,5 +1,6 @@
 // basalt/models/qwen4exp/options.hpp - Flash-Next's flags on top of the common ones.
 #pragma once
+#include "basalt/core/lora.hpp"
 
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/program/options.hpp"
@@ -122,6 +123,8 @@ struct Options : CommonOptions {
     /// `experimental-speed-projection` profile passes `--control-vector-scaled FILE:1.0 --control-vector-layer-range
     /// 4 44 --cvec-mode project --cvec-dir per-layer`.  None by default; --serve switches a loaded one per request.
     std::vector<std::pair<std::string, float>> cvec_files;
+    std::vector<core::LoraSpec> lora_specs;
+    std::vector<std::pair<std::string, float>> lora_identity;   ///< loaded SHA-256 and user scale, in flag order
     int cvec_first = -1, cvec_last = -1;   ///< llama.cpp's defaults: 1 .. the last layer
     int cvec_mode = 1;                     ///< 0 = project, 1 = add (llama.cpp's default)
     int cvec_single = -1;                  ///< --cvec-dir single:L (project mode): layer L's direction everywhere

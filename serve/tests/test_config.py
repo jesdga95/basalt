@@ -102,6 +102,20 @@ class ConfigFile(unittest.TestCase):
         self.assertEqual(entry.shared_words, ["--kv", "int8", "--resident-experts"])
         self.assertEqual(entry.own_words, ["--max-context", "32768"])
 
+    def test_lora_specs_forward_in_order(self):
+        a, b, c = r"X:\models\a.gguf", r"Y:\models\b.gguf:-0.5", r"Z:\models\c.gguf:0"
+        for value, expected in [([a, b], ["--lora", a, "--lora", b]), (f"{a},{b}", ["--lora", f"{a},{b}"])]:
+            path = conf({"models": [{"model": "m.basalt", "lora": value}]})
+            (_, _, file_words, cli_words), = model_settings(build_parser(), ["--config", path, "--lora", c])
+            self.assertEqual(file_words, expected)
+            self.assertEqual(cli_words, ["--lora", c])
+            check_engine_flags(file_words + cli_words, {"--lora"}, "test")
+            self.assertEqual(start_items(file_words, cli_words), [f"lora={v}" for v in [*expected[1::2], c]])
+        for value in ([], True, 1, [1], ["ok.gguf", ""], "a.gguf,"):
+            path = conf({"models": [{"model": "m.basalt", "lora": value}]})
+            with self.assertRaisesRegex(ValueError, "lora needs"):
+                load_config_file(path, build_parser())
+
     def test_paths_are_relative_to_the_file(self):
         p = conf({"server": {"tokenizer": "tok"}, "models": [{"model": "m/x.basalt"}]})
         cfg = load_config_file(p, build_parser())
@@ -608,13 +622,12 @@ class EveryOption(unittest.TestCase):
                 continue
             if flag[2:] in ENGINE_VALUE_FORMS:             # the flags that take several values
                 continue
-            cli = [flag, "5"] if takes_value else [flag]
-            cfgv = 5 if takes_value else True
+            cfgv = "adapter.gguf" if flag == "--lora" else 5 if takes_value else True
+            cli = [flag, str(cfgv)] if takes_value else [flag]
             _, _, _, cli_words = parse(cli)
             _, _, file_words, _ = parse([], {"engine": {flag: cfgv}})
-            self.assertEqual(cli_words[:1], [flag], flag)
-            self.assertEqual(cli_words[1:], ["5"] * takes_value, flag)
-            self.assertEqual(file_words, [flag, "5"] if takes_value else [flag], flag)
+            self.assertEqual(cli_words, cli, flag)
+            self.assertEqual(file_words, cli, flag)
             check_engine_flags(cli_words, known, "cli")
             check_engine_flags(file_words, known, "config")
 

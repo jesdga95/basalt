@@ -82,6 +82,12 @@ def engine_words(key: str, value) -> list[str]:
     otherwise."""
     name = str(key).strip().lower().replace("_", "-").removeprefix("--")
     flag = "--" + name
+    if name == "lora":
+        specs = value if isinstance(value, list) else [value]
+        if not specs or any(not isinstance(spec, str) or any(not item.strip() for item in spec.split(","))
+                            for spec in specs):
+            raise ValueError("lora needs FILE[:SCALE] as a string, comma-separated string or non-empty list of strings")
+        return [word for spec in specs for word in (flag, spec)]
     if isinstance(value, bool):
         return [flag] if value else []
     form = ENGINE_VALUE_FORMS.get(name)
@@ -341,13 +347,13 @@ def engine_item(group: list[str]) -> str:
 def start_items(file_words: list[str], cli_words: list[str], grammar: tuple[bool, str] | None = None,
                 debug: bool = False) -> list[str]:
     """The engine words from --config and the command line as key=value items for a model's startup line, a flag given
-    twice shown once with the value that wins. `grammar` is (on, origin), None when left at its default. The
+    twice shown once with the value that wins, except append-only LoRA specs. `grammar` is (on, origin), None when left at its default. The
     conversation folder shows only with --debug."""
     groups = engine_groups(file_words) + engine_groups(cli_words)
     last = {g[0]: i for i, g in enumerate(groups)}
     items = []
     for i, g in enumerate(groups):
-        if last[g[0]] != i or (g[0] == "--conversation-cache-dir" and not debug):
+        if (g[0] != "--lora" and last[g[0]] != i) or (g[0] == "--conversation-cache-dir" and not debug):
             continue
         items.append(engine_item(g))
     if grammar is not None:

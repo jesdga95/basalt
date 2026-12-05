@@ -12,6 +12,7 @@
 #include "basalt/platform/compiler.hpp"
 #include "basalt/platform/file.hpp"
 #include "context.hpp"
+#include "lora.hpp"
 #include "../../../program/generate/run.hpp"
 #include "models/qwen4exp/adapter.hpp"
 #include "models/qwen4exp/meta.hpp"
@@ -21,6 +22,11 @@ namespace basalt::models::qwen4exp {
 int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     using namespace basalt::models::qwen4exp::generate;
     Context context;
+    std::string lora_error;
+    if (!validate_lora_gpu(o.lora_specs.size(), o.gpus, lora_error)) {
+        basalt::log::error("basalt lora", "%s", lora_error.c_str());
+        return 2;
+    }
     std::string& ppl_base = o.ppl_base;
     std::string& ppl_out = o.ppl_out;
     basalt::core::ModelSources srcs;
