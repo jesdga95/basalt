@@ -2193,6 +2193,7 @@ if(BUILD_TESTING)
   add_executable(program_header_tests
     tests/program/program_header_suite_main.cpp
     tests/program/conv_cache_test.cpp
+    tests/program/prompt_checkpoint_test.cpp
     tests/program/prefix_anchor_test.cpp
     tests/program/prompt_parts_test.cpp
     tests/program/batch_plan_test.cpp)

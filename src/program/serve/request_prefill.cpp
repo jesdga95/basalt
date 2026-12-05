@@ -2,6 +2,11 @@
 #include "prompt_parts.hpp"
 #include "request.hpp"
 
+#include <algorithm>
+
+#include "basalt/core/prompt_checkpoint_grid.hpp"
+#include "basalt/program/message_boundary.hpp"
+
 namespace basalt::program::serve {
 
 Flow Request::read_prompt() {
@@ -38,6 +43,13 @@ Flow Request::read_prompt() {
     req_sp.counter = 0;
     if (const Flow flow = set_sampling(); flow != Flow::proceed) return flow;
     cancelled = false;
+    pp_tail_saved = false;   // one near-tail checkpoint per request
+    // the grid is anchored where this request resumed, so its periodic checkpoints are the ones a later request of
+    // this conversation can actually use
+    pp_check_anchor = resume;
+    pp_next_check = runtime_.o.prompt_cache_every > 0
+                        ? basalt::core::next_periodic_checkpoint(resume, resume, runtime_.o.prompt_cache_every)
+                        : (int64_t) 1 << 62;
     // The prompt is read in two parts when it has a turn boundary past `resume`: up to the last <|im_start|>
     // (the conversation so far), a checkpoint there, then the new turn's header.  The next request of the same
     // chat renders the same history - but not always the same header or the thinking of this reply - so that
@@ -59,6 +71,13 @@ Flow Request::read_prompt() {
                 if (ids[(size_t) i + 1] == runtime_.o.tail_role_token) turn_at = i;
                 break;
             }
+    // A checkpoint at the previous turn boundary: an agent that keeps the history and replaces the last (short)
+    // user message - the nearest periodic checkpoint can be far behind - still finds a point right before it.
+    // Only adds a snapshot; the existing token and image checks still decide reuse.  Periodic checkpoints turn it
+    // on; a layer split or a tensor split keeps its per-stage checkpoints instead.
+    message_at = runtime_.o.prompt_cache_every > 0 && !multi_card() && runtime_.o.prompt_cache > 0
+                     ? basalt::program::message_checkpoint_boundary(ids, resume, turn_at, runtime_.o.turn_token, 8192, 16384)
+                     : -1;
     // A prompt read from token 0 also stops at its first turn boundary: the end of the system prompt (with the
     // tools), which every new chat of the same client shares.  That checkpoint becomes the chain's root, which
     // the retention policy pins (conv_cache.hpp), so the next new chat reads only what comes after it.  Only
@@ -88,7 +107,10 @@ Flow Request::read_prompt() {
     fold_p0 = n - 1;
     defer_read = -1;
     prompt_parts_begin();
-    for (const int64_t to : {root_at, media_at, turn_at, n - 1}) {
+    // the cut points, ascending (a message boundary can sit before the last picture's edge)
+    int64_t cuts[] = {root_at, media_at, message_at, turn_at, n - 1};
+    std::sort(std::begin(cuts), std::end(cuts));
+    for (const int64_t to : cuts) {
         if (to <= at) continue;
         const Flow flow = read_to(to);
         if (flow == Flow::quit) break;   // stopped while reading: the rest of the request runs, and ends as cancelled
