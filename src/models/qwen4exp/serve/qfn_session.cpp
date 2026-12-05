@@ -139,7 +139,7 @@ Result QfnSession::decode_kept(basalt::model::ModelSession* const* sessions, con
             const QfnSession& s = *static_cast<QfnSession*>(sessions[i]);
             sb[i] = s.b_; r0[i] = s.r0_; nn[i] = s.kept_; p0[i] = s.pos0_;
         }
-        if (!rt.dflash2.commit_window(sb, r0, nn, p0, n, rt.ver.stream(), err)) return {Status::Error, err};
+        if (!rt.dflash2.commit_window(sb, r0, nn, p0, n, rt.df_stream(), err)) return {Status::Error, err};
     }
     const Clock::time_point c0 = Clock::now();
     if (rt.batch_spec) {
@@ -182,7 +182,7 @@ Result QfnSession::draft_batch(basalt::model::ModelSession* const* peers, const 
     });
     const int nfull = std::min(count, MR - count);
     if (rt.df_on) {   // the block drafter: each slot's kept rows join its context, then a block from its anchor
-        const cudaStream_t st = rt.ver.stream();
+        const cudaStream_t st = rt.df_stream();
         // every drafting slot's block in one call of the drafter (its passes)
         int sb[MR];
         int32_t an[MR];
@@ -274,7 +274,7 @@ Result QfnSession::draft_batch(basalt::model::ModelSession* const* peers, const 
 Result QfnSession::draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed&) {
     if (solo_now()) return e_.solo_draft_end(ids, conf, max_n, n);
     if (take_i_ >= 0) {   // the block drafter's pass: the first read waits for the GPU, then the last window's commit lands
-        n_dr_ = e_.dflash2.take_batch(take_i_, e_.ver.stream(), dr_, dp_, basalt::kernels::kVerifyMaxT);
+        n_dr_ = e_.dflash2.take_batch(take_i_, e_.df_stream(), dr_, dp_, basalt::kernels::kVerifyMaxT);
         take_i_ = -1;
         std::string err;
         if (!e_.commit_settle(err)) return {Status::Error, err};
