@@ -238,6 +238,11 @@ if(BUILD_TESTING)
   target_include_directories(qwen4exp_dflash2_vocab_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(qwen4exp_dflash2_vocab_test PRIVATE model_file warnings)
   basalt_cpu_test(NAME qwen4exp_dflash2_vocab_test COMMAND qwen4exp_dflash2_vocab_test)
+  # what the draft layer's load() allocates from VRAM: the dense section plus the routed experts' blobs (host only)
+  add_executable(mtp_plan_bytes_test tests/models/qwen4exp/mtp_plan_bytes_test.cpp)
+  target_include_directories(mtp_plan_bytes_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(mtp_plan_bytes_test PRIVATE model_qwen4exp warnings)
+  basalt_cpu_test(NAME mtp_plan_bytes_test COMMAND mtp_plan_bytes_test)
 endif()
 endif()
 
@@ -2007,6 +2012,12 @@ target_include_directories(last_look_test PRIVATE include)
 target_link_libraries(last_look_test PRIVATE warnings Threads::Threads)
 basalt_cpu_test(NAME last_look_test COMMAND last_look_test)
 set_tests_properties(last_look_test PROPERTIES TIMEOUT 60)
+# the shared window timers: owner vs side totals, Owner nesting, a Timer's span, the ms conversion (CPU only)
+add_executable(window_clock_test tests/core/window_clock_test.cpp)
+target_include_directories(window_clock_test PRIVATE include)
+target_link_libraries(window_clock_test PRIVATE warnings Threads::Threads)
+basalt_cpu_test(NAME window_clock_test COMMAND window_clock_test)
+set_tests_properties(window_clock_test PROPERTIES TIMEOUT 60)
 # the flight recorder: chrome_json's exact text and a Recorder end to end - dump, window, pruning (CPU only)
 add_executable(trace_recorder_test tests/core/trace_recorder_test.cpp)
 target_include_directories(trace_recorder_test PRIVATE include)
@@ -2297,6 +2308,7 @@ target_sources(kernels_cpu PRIVATE src/kernels/cpu/native_expert.cpp src/kernels
                                          src/kernels/cpu/nvfp4_avx512.cpp
                                          src/kernels/cpu/nvfp4_avx2.cpp src/kernels/cpu/nvfp4_avx2_vnni.cpp
                                          src/kernels/cpu/nvfp4_avx2_dpbusd.cpp
+                                         src/kernels/cpu/mxfp4_avx512.cpp
                                          src/kernels/cpu/mxfp4_avx2.cpp src/kernels/cpu/mxfp4_avx2_vnni.cpp
                                          src/kernels/cpu/iq_avx2.cpp src/kernels/cpu/iq_avx2_vnni.cpp
                                          src/kernels/cpu/iq1_avx2.cpp src/kernels/cpu/iq1_avx2_vnni.cpp
@@ -2313,6 +2325,8 @@ else()
   set_source_files_properties(src/kernels/cpu/iq_avx512.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx512_flags};-mbmi2")
 endif()
 set_source_files_properties(src/kernels/cpu/nvfp4_avx512.cpp PROPERTIES COMPILE_OPTIONS
+                            "${_isa_avx512_flags}")
+set_source_files_properties(src/kernels/cpu/mxfp4_avx512.cpp PROPERTIES COMPILE_OPTIONS
                             "${_isa_avx512_flags}")
 set_source_files_properties(src/kernels/cpu/iq_avx2.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx2_flags}")
 set_source_files_properties(src/kernels/cpu/iq1_avx2.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx2_flags}")
@@ -2336,7 +2350,7 @@ target_link_libraries(kernels_cpu PUBLIC ggml_quants)
 if(BASALT_ARM64)
   basalt_arm64_kernels_cpu()   # the NEON kernels in place of the x86 ones (cmake/arm64.cmake)
   # deferred to the end of this file, when every target and test exists: the x86 kernels' own tests are not built
-  cmake_language(DEFER CALL basalt_arm64_disable avx_bench exl3_cpu_parity exl3_gpu_parity iq_avx2_test iq1_avx2_test iq_avx512_test nvfp4_cpu_rows_test kq_cpu_rows_test router_dot_parity)
+  cmake_language(DEFER CALL basalt_arm64_disable avx_bench exl3_cpu_parity exl3_gpu_parity iq_avx2_test iq1_avx2_test iq_avx512_test mxfp4_cpu_rows_test nvfp4_cpu_rows_test kq_cpu_rows_test router_dot_parity)
 endif()
 if(BUILD_TESTING)
   # the router lookahead's dot on each rung this CPU has (AVX2, the older CPUs' AVX1) against a double reference
@@ -2672,6 +2686,11 @@ if(BUILD_TESTING)
   target_link_libraries(nvfp4_cpu_rows_test PRIVATE kernels_cpu)
   basalt_cpu_test(NAME nvfp4_cpu_rows_test COMMAND nvfp4_cpu_rows_test)
   set_tests_properties(nvfp4_cpu_rows_test PROPERTIES SKIP_RETURN_CODE 77 LABELS "cpu;avx2")
+
+  add_executable(mxfp4_cpu_rows_test tests/kernels/cpu/mxfp4_cpu_rows_test.cpp)
+  target_link_libraries(mxfp4_cpu_rows_test PRIVATE kernels_cpu)
+  basalt_cpu_test(NAME mxfp4_cpu_rows_test COMMAND mxfp4_cpu_rows_test)
+  set_tests_properties(mxfp4_cpu_rows_test PROPERTIES SKIP_RETURN_CODE 77 LABELS "cpu;avx2")
 
   # the MXFP8 CPU dot on each instruction set, bit for bit against the scalar row (the AVX-512 rows run where the host has them)
   add_executable(mxfp8_cpu_rows_test tests/kernels/cpu/mxfp8_cpu_rows_test.cpp)

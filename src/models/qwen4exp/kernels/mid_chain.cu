@@ -124,10 +124,14 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
     STP(tid == 0, ST_ENTRY);
     unsigned PH = 0;   // mbarrier parities (PB_*)
     unsigned* c = p.cnt + (size_t) p.par * NCTR;
-    // the full-size grid keeps its tuned split; a smaller one (fewer SMs) deals the tiles round-robin, puts the rec heads on
-    // the last min(heads, G) CTAs (a CTA takes several heads when there are fewer) and gives a CTA several out tiles
+    // the full-size grid keeps its tuned split. On a smaller grid an instance with the qkv-first split (-4) keeps it while
+    // the grid has at least 2 x R_HV CTAs (as many other CTAs as rec ones): the rec CTAs take no z tiles, so they reach
+    // the qkv wait as soon as their own qkv rows are out. Below that, and for every other instance, a smaller grid deals
+    // the tiles round-robin. Either way the rec heads go on the last min(heads, G) CTAs (a CTA takes several heads when
+    // there are fewer) and a CTA may take several out tiles
     const bool full = MID_TUNED && G == R_CTA0 + R_HV;
-    const PSplit ps = full ? p_split(b, G, -3) : p_split(b, G, G == R_CTA0 + R_HV ? MID_SPLIT : -1);
+    const bool split = G == R_CTA0 + R_HV || (MID_SPLIT == -4 && G >= 2 * R_HV);
+    const PSplit ps = full ? p_split(b, G, -3) : p_split(b, G, split ? MID_SPLIT : -1);
     const int mine = ps.n;
     const int rec_n = G < R_HV ? G : R_HV, rec0 = G - rec_n;
     const bool rec_role = b >= rec0;
@@ -198,7 +202,7 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
             rw[(g + 8) * kMaxCols + 2 * t] = acc[2];
             rw[(g + 8) * kMaxCols + 2 * t + 1] = acc[3];
             barn(2 + gi, 256);
-            STP(ltid == 0, ST_TILE0 + k);
+            STP(ltid == 0 && k < ST_PAIR_REL - ST_TILE0, ST_TILE0 + k);   // the first tiles only: the record has room for seven
             const bool qrel = ps.tile(k) < P_NTQ && (k + 2 >= mine || ps.tile(k + 2) >= P_NTQ);   // this group's last qkv tile
             if (ltid == 0 && k + ns < mine && !qrel) { pfence(); m_fill(p, P, ps, k + ns, sm); }   // the slot's next tile
             if (ltid < 16 * kMaxCols) {

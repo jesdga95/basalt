@@ -63,12 +63,11 @@ private:
     bool owned_ = true;
 };
 
-/// A batch window's device table: per window row its GDN segment, where its GDN rows go in its session, per segment its
-/// first cell.
+/// A batch window's device table: per window segment its GDN state, its GDN row destinations, and shared attention segment geometry.
 struct BatchTable {
     kernels::SegRow first[kBatch];   // per segment its first row's entry, and where its GDN rows go
     kernels::SegDst sdst[kBatch];
-    int32_t pos0[kBatch];
+    kernels::AttnBatchMeta ameta;
 };
 
 /// The decode window's scratch (kBatch rows).
@@ -97,6 +96,7 @@ struct WindowScratch {
     // SessionState::rec_row (a window commits before the next one runs, so no session holds rows of its own)
     float *rec_qkv = nullptr, *rec_h = nullptr, *rec_gate = nullptr, *rec_beta = nullptr;
     BatchTable* btab = nullptr;
+    kernels::AttnSegKv* attn_kv = nullptr;       // [kBatch][n_attn]: per-segment KV cache addresses uploaded in stage_batch
     // the block drafter's: its rows' q, k, v, attention and convolution coefficients, the selector's projection
     float *bq = nullptr, *bk = nullptr, *bv = nullptr, *bqo = nullptr, *bao = nullptr, *dyn = nullptr, *bh = nullptr;
     float *battn = nullptr, *blp = nullptr, *bsel = nullptr;
@@ -333,16 +333,17 @@ bool split_chunk(Model& m, SessionState& st, const int32_t* tokens, const float*
 bool forward_window(Model& m, SessionState& st, const int32_t* tokens, int T, int64_t pos, const int32_t* pos3,
                     std::string& err, const kernels::DraftTree* tree = nullptr);
 /// One window of S sessions as one batch: segment k is segs[k].T rows (tokens and pos3 [row][3] packed in segment order, at
-/// most kBatch rows in all) at cells segs[k].pos.. of its session.  Each session is left as after its own forward_window
-/// (logits, the GDN rows for its commit, the drafter's rows); runs on the first session's stream.  stage_batch puts the rows'
-/// inputs and the segment table on the card, batch_body launches the window from them (capturable: a composition's graph
-/// replays at any positions); forward_batch is both on a layer split's two cards, each card's graphs in its model's batch.
+/// most kBatch rows in all) at cells segs[k].pos.. of its session; runs on the first session's stream. stage_batch puts the
+/// rows' inputs, segment geometry and per-layer cache pointers on the card; batch_body launches the window from them into
+/// WindowScratch (capturable by shape alone, independent of which sessions are in the batch); forward_batch runs both on a
+/// layer split's cards, each card's graphs in its model's batch.
 struct BatchSeg {
     SessionState* st = nullptr;
     int T = 0;
     int64_t pos = 0;
     const kernels::DraftTree* tree = nullptr;
 };
+model::GraphLru<core::CapturedGraph>::Key batch_graph_key(const Model& m, const BatchSeg* segs, int S);
 void stage_batch(Model& m, const BatchSeg* segs, int S, const int32_t* tokens, const int32_t* pos3);
 void batch_body(Model& m, const BatchSeg* segs, int S);
 bool forward_batch(Model& m, const BatchSeg* segs, int S, const int32_t* tokens, const int32_t* pos3, std::string& err);

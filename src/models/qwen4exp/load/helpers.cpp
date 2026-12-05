@@ -64,5 +64,26 @@ double pcie_frac_for_gbps(double gbps, double base) {
     return gbps <= 0.0 ? base : base * std::min(1.0, gbps / 20.0);
 }
 
+// The current card's host-to-device rate the plans use: the startup probe's best burst, or under --reproducible the
+// link the driver reports (generation and width, never timed) times what a copy reaches of it, so every start plans the
+// same.  `how` (when given) says which, for the log; 0 when neither can say.
+double link_gbps(bool reproducible, std::string* how) {
+    if (!reproducible) {
+        if (how == nullptr) return basalt::core::probe_h2d_gbps();
+        std::string bursts;
+        const double gbps = basalt::core::probe_h2d_gbps(&bursts);
+        *how = "best of " + bursts;
+        return gbps;
+    }
+    constexpr double kCopyShare = 0.9;   // what a host-to-device copy reaches of the link's line rate
+    if (how != nullptr) *how = "the driver's link rate x 0.9, not probed";
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        cudaGetLastError();
+        return 0.0;
+    }
+    return basalt::core::device_rates(dev).link_bytes * kCopyShare / 1e9;
+}
+
 
 }  // namespace
