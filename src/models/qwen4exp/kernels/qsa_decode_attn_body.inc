@@ -218,7 +218,7 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __rest
             const int e = t % K8V5_BLOCK;
             const int code = ((blk->qs[e & 15] >> (e < 16 ? 0 : 4)) & 15) | (int) ((qh >> e) & 1u) << 4;
             v = d * (float) code + m;
-        } else if constexpr (KV_MODE == 4) {   // NVFP4 (E2M1 + E4M3/16), rotated
+        } else if constexpr (KV_MODE == 4) {   // NVFP4 (E2M1 + E4M3/16): rotated (`--kv nvfp4`) or unrotated (`--kv nvfp4-direct`)
             constexpr int bytes_per_head = (HD / QK4_0) * sizeof(block_q4_0);
             const int b = t / QK4_0;
             const int rem = t % QK4_0;
