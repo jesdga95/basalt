@@ -111,6 +111,8 @@ bool QfnEngine::slot_windows(QfnSession* const* ss, const basalt::model::DecodeR
     int32_t tok[MR] = {};
     int R = 0, pen_h = 0;
     if (n < 1 || n > MR) { e = "a batch window of " + std::to_string(n) + " segments"; return false; }
+    for (int i = 0; i < n; ++i)
+        if (!df_rings(ss[i]->b_, e)) return false;
     for (int i = 0; i < n; ++i) {
         const basalt::model::DecodeRequest& r = reqs[i];
         if (r.n_tokens < 1 || R + r.n_tokens > MR) { e = "a batch window of more than " + std::to_string(MR) + " rows"; return false; }

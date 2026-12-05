@@ -465,7 +465,12 @@ private:
     static constexpr uint64_t kHostPlannedWarmBytes = 64ull << 20;
     void warm_host_planned_graphs();
     void warm_solo_graphs();
-    bool graph_room(uint64_t bytes, std::string& e);
+    bool graph_room(uint64_t bytes, std::string& e, const char* what = "batch window graphs");
+    /// Slot b's drafter ring set, on its first use (its admission, else a read or a window): room for it out of the expert
+    /// cache's budget first, at the bytes the allocation takes on the device.
+    bool df_rings(int b, std::string& e);
+    /// graph_room or df_rings refused for want of room (the expert cache at its floor), not for an error
+    bool room_short{};
     /// The batch windows' graphs captured at the start, so no round captures (QfnSession::window_rows_class trims a
     /// round's draft rows down to a captured count): every row count up to kBatchGraphDense, then multiples of
     /// kBatchGraphStep up to the verifier's rows, while the VRAM left stays above the reserve.

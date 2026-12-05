@@ -431,7 +431,8 @@ bool QfnEngine::kv_fit(basalt::core::SessionState& s, int64_t cells, std::string
 
 // A batch window's graphs take `bytes` of device memory: with less than that above the reserve the cache's tail segments go,
 // as for a KV grow, so the graphs are counted in the same budget
-bool QfnEngine::graph_room(uint64_t bytes, std::string& e) {
+bool QfnEngine::graph_room(uint64_t bytes, std::string& e, const char* what) {
+    room_short = false;
     if (kv_floor <= 0) return true;
     size_t free_b = 0, total_b = 0;
     basalt::core::gpu_mem_info(&free_b, &total_b);
@@ -444,10 +445,11 @@ bool QfnEngine::graph_room(uint64_t bytes, std::string& e) {
     const int64_t gran = (int64_t) std::max<uint64_t>(basalt::core::vmm::granularity(), 1);
     const int64_t keep = std::max<int64_t>(0, (xcache.mapped_bytes() - (add - room)) / gran * gran);
     if (xcache.slots_after_shrink(keep) < cache_floor_slots()) {
-        e = "the batch window's graphs would take the expert cache below the slots the next prompt chunk needs";
+        e = std::string(what) + " would take the expert cache below the slots the next prompt chunk needs";
+        room_short = true;
         return false;
     }
-    if (kv_keep_routed && !move_routed_below(xcache.slots_after_shrink(keep), "batch window graphs", e)) return false;
+    if (kv_keep_routed && !move_routed_below(xcache.slots_after_shrink(keep), what, e)) return false;
     if (!xcache.shrink(keep, e)) return false;
     const int64_t live = xcache.slots();
     std::vector<int32_t> off;
@@ -459,10 +461,18 @@ bool QfnEngine::graph_room(uint64_t bytes, std::string& e) {
         }
     res_upload();
     relend();
-    basalt::log::info("basalt serve", "batch window graphs: +%.0f MiB, the expert cache %lld -> %lld slots, in %.1f ms",
+    basalt::log::info("basalt serve", "%s: +%.0f MiB, the expert cache %lld -> %lld slots, in %.1f ms", what,
                       (double) add / 1048576.0, (long long) before, (long long) xcache.slots(),
                       std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
     return true;
+}
+
+bool QfnEngine::df_rings(int b, std::string& e) {
+    room_short = false;
+    if (!df_on || dflash2.has_rings(b)) return true;
+    const uint64_t gran = std::max<uint64_t>(basalt::core::vmm::granularity(), 1);
+    const uint64_t charge = (dflash2.ring_set_bytes() + gran - 1) / gran * gran;
+    return graph_room(charge, e, "a slot's drafter rings") && dflash2.rings_for(b, e);
 }
 
 bool QfnEngine::kv_release(basalt::core::SessionState& s, int64_t cells, std::string& e, bool regrow, bool to_zero) {
