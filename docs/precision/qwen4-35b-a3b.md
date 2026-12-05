@@ -12,12 +12,13 @@ What the `qwen4exp` pack of Qwen4-35B-A3B costs against the BF16 model. Where ea
 | Stage | Format |
 | --- | --- |
 | Routed experts | NVFP4 (E2M1 codes, UE4M3 scales per 16 values, an FP32 scale per matrix): from BF16, rounded against statistics of each expert's inputs (`--expert-stats`: weighted scales and GPTQ error feedback, the published pack), else per 16 values the scale of least squared error; or the checkpoint's own codes and scales for an NVFP4 checkpoint |
-| Dense projections (attention, GDN, QSA, shared expert), indexer q and k, hyper-connection matrices | int8 rows, one FP32 scale per row (amax / 127), the only copy of the layers' attention, GDN and shared-expert projections (`--dense-i8 only`); a pack built without it holds Q6_K or Q8_0 |
+| Dense projections (attention, GDN, QSA, shared expert), indexer q and k | int8 rows, one FP32 scale per row (amax / 127), the only copy of the layers' attention, GDN and shared-expert projections (`--dense-i8 only`); a pack built without it holds Q6_K or Q8_0 |
 | Router, GDN alpha/beta, indexer, PLE key/value | BF16 as stored |
-| Hyper-connections | int8 copy, one fp16 scale per 32 inputs (`hc8`); E4M3 rows with one BF16 scale each (`hc_fp8`) for the hyper-connection reads, rounded once from BF16 |
+| Hyper-connection down and up matrices | E4M3 rows with one BF16 scale each (`hc_fp8`), rounded once from BF16, their only copy; the prompt path rounds its activations to E4M3 per token (amax / 448) |
 | n-gram table (PLE) | IQ4_NL (`--ple-q iq4_nl`), else Q8_0 |
-| Output head, token embedding | Q8_0; the decode windows' head reads an int8 copy of the output head (`head_i8`), one FP32 scale per row (amax / 127), rounded once from BF16 |
-| MTP drafter | Q8_0 and BF16 dense, plus an int8 copy; Q2_0 experts |
+| Output head | int8 rows, one FP32 scale per row (amax / 127), rounded once from BF16 (`head_i8`), its only copy |
+| Token embedding | Q8_0 |
+| MTP drafter | Q8_0 and BF16 dense; Q2_0 experts |
 | DFlash 2 drafter | fc, q, k, v, o, gate, up, down Q8_0; the convolutions' kernel projections and the selector BF16 (drafts only: the target verifies every draft) |
 | KV cache | fp16 (default) or int8 |
 
@@ -49,13 +50,13 @@ The published pack over the whole quality suite (417 conversations, 205,459 assi
 
 | Kind | Rows | KLD mean | Top-1 | PPL ratio |
 | --- | ---: | ---: | ---: | ---: |
-| chat | 92,124 | 0.0974 ± 0.0055 | 91.31 ± 0.37% | 1.0660 |
-| multilingual | 33,823 | 0.1233 ± 0.0085 | 91.15 ± 0.49% | 1.0819 |
-| code | 59,558 | 0.0147 ± 0.0008 | 97.62 ± 0.12% | 1.0085 |
-| reasoning | 10,732 | 0.0197 ± 0.0015 | 97.45 ± 0.19% | 1.0117 |
-| tools | 5,211 | 0.0537 ± 0.0037 | 96.24 ± 0.27% | 1.0257 |
-| long | 4,011 | 0.0611 ± 0.0034 | 94.27 ± 0.35% | 1.0385 |
-| all | 205,459 | 0.0718 ± 0.0037 | 93.62 ± 0.25% | 1.0472 |
+| chat | 92,124 | 0.0969 ± 0.0054 | 91.42 ± 0.37% | 1.0649 |
+| multilingual | 33,823 | 0.1240 ± 0.0089 | 91.16 ± 0.48% | 1.0818 |
+| code | 59,558 | 0.0142 ± 0.0008 | 97.68 ± 0.10% | 1.0084 |
+| reasoning | 10,732 | 0.0200 ± 0.0019 | 97.59 ± 0.18% | 1.0098 |
+| tools | 5,211 | 0.0496 ± 0.0034 | 96.56 ± 0.24% | 1.0268 |
+| long | 4,011 | 0.0591 ± 0.0027 | 94.24 ± 0.27% | 1.0445 |
+| all | 205,459 | 0.0714 ± 0.0037 | 93.70 ± 0.25% | 1.0467 |
 
 ### Activations
 

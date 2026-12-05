@@ -63,7 +63,8 @@ On by default (`--spec` default 8; `--spec 0` turns it off): on one card with th
 one (below), else and with several cards with its MTP drafter. Greedy output is bitwise the same
 with drafting on or off. The converter gives the drafter a draft vocabulary (`data/draft-vocab/qwen4-mtp.txt`, the
 `mtp/draft_vocab` section): its draft steps score those tokens' head rows, plus the conversation's own tokens that the list
-lacks, instead of the whole 248,320-row head. A pack converted without it drafts over the whole head and is slower.
+lacks, instead of the whole 248,320-row head, from a copy of those rows. A pack converted without it drafts over the whole
+head and is slower, as does a pack whose head is int8 rows (`head_i8`, the published pack): that head has no second copy.
 
 RadixArk's DFlash 2 block drafter ([RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2),
 0.8 GB of BF16 as released, stored rounded in the pack) joins a pack as its `dflash2` section and is then the default drafter on one card (`--drafter mtp` takes
@@ -87,19 +88,19 @@ Decode, tok/s:
 
 | Test | Drafter off (`--spec 0`) | MTP (`--drafter mtp`) | DFlash 2 (the default on one card) |
 | --- | ---: | ---: | ---: |
-| Conversation | 320 | 437 | 478 |
-| Structured output | 320 | 636 | 1,066 |
-| Prose | 320 | 398 | 359 |
+| Conversation | 313 | 392 | 445 |
+| Structured output | 313 | 529 | 1,080 |
+| Prose | 313 | 346 | 369 |
 
 Prompt read, tok/s (one request through the server, the second of two):
 
 | Prompt | tok/s |
 | --- | ---: |
-| 16K tokens | 32,685 |
-| 32K tokens | 31,302 |
+| 16K tokens | 32,715 |
+| 32K tokens | 31,173 |
 
 Concurrent structured-output requests of 4096 tokens each (DFlash 2, `--max-context 16384`), aggregate tok/s while all run:
 
 | Requests | 1 | 4 | 8 | 32 |
 | --- | ---: | ---: | ---: | ---: |
-| Qwen4-35B-A3B | 1,050 | 2,102 | 3,386 | 5,509 |
+| Qwen4-35B-A3B | 1,059 | 2,398 | 3,386 | 5,581 |
