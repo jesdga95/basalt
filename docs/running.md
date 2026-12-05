@@ -139,8 +139,11 @@ they were made with, and checked by hash; a bad file is deleted. The folder is c
 write always leaves 4 GiB of the volume free. After a restart, a prompt that starts with a stored conversation reads it back.
 Qwen3.8-Flash-Next writes a conversation whose whole image free RAM does not admit to the disk tier from the session a few MiB at a
 time, and reads one that does not fit whole in free RAM with its K/V going from the files straight into the session: neither needs RAM
-for the whole conversation, only for the write buffer or the running states (a layer split copies whole images as before). Every slot
-waits for such a write. A conversation whose image RAM admits is captured, and the disk tier's writer thread writes it. When even the
+for the whole conversation, only for the write buffer or the running states (a layer split copies whole images as before). Batch slots
+decode between the pieces of such a write made for a request (its park, or an idle conversation that leaves VRAM for its room), unless a
+layer of it is read where their windows write (the draft layer's K/V of a server without batch drafting); every slot waits for one made for a slot's window or between
+requests, and for the room made before a write. A conversation whose image RAM admits is captured, and the disk tier's writer thread
+writes it. When even the
 write buffer or the running states are not free above the disk tier's floor, room is made first: the K/V kept for the next park is
 dropped, the queued images are written, and conversations parked in RAM leave it, the longest parked first, until there is room. Of
 those, one at most is written to disk for the step; the others leave only when the disk tier holds them already. A step that still

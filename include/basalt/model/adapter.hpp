@@ -352,7 +352,8 @@ public:
     /// buffer at a time.
     virtual bool streams_cells() const { return false; }
     /// What save_cells would copy, as readers of the session's own buffers (no copy now); the session stays as this
-    /// leaves it while `kv` is read, on the thread of this call.
+    /// leaves it while `kv` is read, on the thread of this call.  A layer whose readers reach a buffer other sessions
+    /// write as they decode says so (ConversationKvSource::shared): the others' windows wait for such a read.
     virtual Result cells_source(std::vector<core::ConversationKvSource>& kv, int64_t positions) { (void) kv; (void) positions; return {Status::NotImplemented, "this model keeps no cells"}; }
     /// restore_cells from a disk read that left the cells in its files (`shapes`: the layers as restore_cells takes them,
     /// with empty buffers), each piece copied into the session as it arrives.
