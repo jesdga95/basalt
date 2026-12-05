@@ -17,6 +17,7 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/core/progress.hpp"
+#include "basalt/core/window_sync.hpp"
 #include "basalt/core/file_reads.hpp"
 #include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
@@ -568,7 +569,10 @@ public:
         }
         b.h_e = map_pin((int64_t) R * E, b.d_e);
         b.h_evalid = map_pin(R, b.d_evalid);
-        const bool prompt_mmq = R > kMaxWindow && basalt::prefill::mmq::built();
+        // The pinned staging that reads the experts' VRAM pointers zero-copy only pays when every expert is on the main
+        // card; with a RAM or peer tier the ring already stages them, and the pinned path stalls the layer behind its
+        // router ids (measured: Hy4 16K prefill 4096 -> 2950 tok/s).
+        const bool prompt_mmq = R > kMaxWindow && basalt::prefill::mmq::built() && tier_ && tier_->all_on_main();
         if (prompt_mmq) {
             const int64_t n_pairs = (int64_t) R * g_.n_used;
             const int64_t bnd_cap = (int64_t) 2 * g_.n_expert + 64;
@@ -639,6 +643,7 @@ public:
         xlat_ = b.xlat; lat_out_ = b.lat_out; moe_out_ = b.moe_out; sh_ = b.sh; erows_ = b.erows; ekv_ = b.ekv; evalid_ = b.evalid; eraw_ = b.eraw;
         pair_rows_ = b.pair_rows; pair_map_ = b.pair_map; pair_ident_ = b.pair_ident; mmq_ident_ = b.mmq_ident; mmq_xq_ = b.mmq_xq;
         xq_lat_ = b.xq_lat; xq_xn_ = b.xq_xn; hid_pin_ = b.hid_pin;
+        prompt_pinned_ = b.h_tok[0] != nullptr;
         for (int i = 0; i < 2; ++i) {
             h_tok_[i] = b.h_tok[i]; h_bnd_[i] = b.h_bnd[i]; h_map_[i] = b.h_map[i];
             h_w_gu_[i] = b.h_w_gu[i]; h_w_dn_[i] = b.h_w_dn[i];
@@ -934,7 +939,7 @@ public:
             if (last && r.next_token) *r.next_token = picks_[(size_t) head - 1];
             if (last && r.logits) cudaMemcpyAsync(r.logits, logits_ + (size_t) (head - 1) * g_.n_vocab, (size_t) g_.n_vocab * 4, cudaMemcpyDeviceToHost, stream_);
         }
-        if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "hy4flash: the window failed"};
+        if (core::window_sync::host_sync(stream_) != cudaSuccess) return {model::Status::Error, "hy4flash: the window failed"};
         if (split_ && card_ != 0) cudaStreamSynchronize(cs_[0].stream);   // card 0's tail (idle by now) before the next call
         turn_count(r.n_tokens);
         return {};
@@ -1333,7 +1338,7 @@ public:
                     err = e.empty() ? "out of device memory for the drafter" : e;
                     return false;
                 }
-                cudaStreamSynchronize(stream_);
+                core::window_sync::host_sync(stream_);   // inside a decode window the wait is the window's gpu_wait; elsewhere (prefill, restore, init) it is side time
                 if (attempt == 0) tier_->shrink();
                 else { tier_->lend_all(); lent = true; }
             }
@@ -2537,7 +2542,7 @@ private:
         const std::vector<uint8_t>* away = (size_t) tl < away_.size() && !away_[(size_t) tl].empty() ? &away_[(size_t) tl] : nullptr;
         auto gone = [&](int x) { return away && (*away)[(size_t) x]; };   // the second card computes it
         std::vector<std::pair<int, uint8_t*>> file;   // only the pack holds them
-        const bool zc = layer_zero_copy(el);
+        const bool zc = prompt_pinned_ && layer_zero_copy(el);   // only the pinned staging reads the VRAM pointers
         int e = 0, p = 0;
         while (e < g_.n_expert && p < ring_cap_) {
             if (gone(e)) {
@@ -3101,7 +3106,7 @@ private:
         const size_t row_bytes = (size_t) n_cols * W;
         // Each step writes its own slice of h_eraw_ / h_evalid_, so only the first step of an Engram layer waits on the
         // previous Engram layer's upload (which ran several layers earlier and has already landed).
-        if (off == 0 && eng_ev_) cudaEventSynchronize(eng_ev_);
+        if (off == 0 && eng_ev_) core::window_sync::host_sync(eng_ev_);
         Prefetch* pf = (size_t) e < pf_.size() ? &pf_[(size_t) e] : nullptr;
         std::vector<uint8_t> own_raw;
         const uint8_t* raw = nullptr;
@@ -3402,7 +3407,7 @@ private:
                 return false;
             }
         }
-        return cudaGraphLaunch(ex, stream_) == cudaSuccess || (err = "a graph launch failed", false);
+        return core::window_sync::timed_graph_launch(ex, stream_) == cudaSuccess || (err = "a graph launch failed", false);
     }
 
     // A decode window's MoE layer: the attention's query part, the hyper-connection collapse and norm before it (graph 0);
@@ -3913,14 +3918,17 @@ private:
             return true;
         }
         (void) cudaStreamQuery(stream_);   // flush the driver queue before spinning
-        for (int s = 0; s < (1 << 22); ++s) {
-            if (*seq == sc_->seq_want) {
-                std::atomic_thread_fence(std::memory_order_acquire);
-                return true;
+        {   // the spin counts as the window's gpu_wait; the fallback sync below times itself
+            core::window_sync::HostSpin spin;
+            for (int s = 0; s < (1 << 22); ++s) {
+                if (*seq == sc_->seq_want) {
+                    std::atomic_thread_fence(std::memory_order_acquire);
+                    return true;
+                }
+                platform::cpu_relax();
             }
-            platform::cpu_relax();
         }
-        cudaStreamSynchronize(stream_);
+        core::window_sync::host_sync(stream_);
         if (*seq == sc_->seq_want) return true;
         err = "the router's ids did not arrive";
         sc_->seq_want = *seq;
@@ -4210,7 +4218,7 @@ private:
         bool ok = run_rows_impl(tokens, R, pos0, head_rows, err);
         if (!join_moe(err)) ok = false;
         if (!ok) {   // a failed call must leave no kernel running on either card
-            cudaStreamSynchronize(stream_);
+            core::window_sync::host_sync(stream_);
             if (split_) cudaStreamSynchronize(cs_[(size_t) (card_ == 0 ? 1 : 0)].stream);
         }
         return ok;
@@ -4617,7 +4625,7 @@ private:
             }
             for (int c = 0; c < cards; ++c) {   // both cards make room, each out of its own tier
                 set_card(c);
-                cudaStreamSynchronize(stream_);
+                core::window_sync::host_sync(stream_);   // inside a decode window the wait is the window's gpu_wait; elsewhere (prefill, restore, init) it is side time
                 if (attempt == 0) {
                     if (ring_) ring_close();
                     tier_->shrink();
@@ -4675,7 +4683,7 @@ private:
             tab.reserve(n3);
             for (int64_t c = from; c < pos0 + R; ++c) tab.insert(tab.end(), {rope_.at(c).t, rope_.at(c).h, rope_.at(c).w});
             cudaMemcpyAsync(rope_dev_ + from * 3, tab.data(), n3 * 4, cudaMemcpyHostToDevice, stream_);
-            cudaStreamSynchronize(stream_);   // the host table is a temporary
+            core::window_sync::host_sync(stream_);   // the host table is a temporary
             rope_uploaded_ = pos0 + R;
             return;
         }
@@ -4745,7 +4753,7 @@ private:
     bool pick(const model::DecodeRequest& r, int t0, int rows, std::string& err) {
         if (!draw(r, t0, rows, stream_, err)) return false;
         picks_.assign((size_t) rows, 0);
-        if (cudaMemcpyAsync(picks_.data(), pick_, (size_t) rows * 4, cudaMemcpyDeviceToHost, stream_) != cudaSuccess || cudaStreamSynchronize(stream_) != cudaSuccess) {
+        if (cudaMemcpyAsync(picks_.data(), pick_, (size_t) rows * 4, cudaMemcpyDeviceToHost, stream_) != cudaSuccess || core::window_sync::host_sync(stream_) != cudaSuccess) {
             err = "the pick failed";
             return false;
         }
@@ -4764,7 +4772,7 @@ private:
             const size_t n = (size_t) kMaxWindow * history_len_;
             if (d_hist_len_ < n) {
                 if (d_hist_) {
-                    cudaStreamSynchronize(st);
+                    core::window_sync::host_sync(st);   // inside the window: freeing the history ends its queued draws
                     cudaFree(d_hist_);
                     d_hist_ = nullptr;
                     d_hist_len_ = 0;
@@ -4839,6 +4847,7 @@ private:
     void *mmq_xq_ = nullptr, *xq_lat_ = nullptr, *xq_xn_ = nullptr;
     int xq_n_type_ = -1;
     int32_t *hid_pin_ = nullptr;
+    bool prompt_pinned_ = false;   // the pinned prompt staging is in use (every expert on the main card)
     int32_t *h_tok_[2] = {nullptr, nullptr}, *h_bnd_[2] = {nullptr, nullptr}, *h_map_[2] = {nullptr, nullptr};
     const void **h_w_gu_[2] = {nullptr, nullptr}, **h_w_dn_[2] = {nullptr, nullptr};
     int32_t *mmq_ident_ = nullptr, *heads_ids_ = nullptr, *heads_bounds_ = nullptr;

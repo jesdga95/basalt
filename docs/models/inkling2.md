@@ -131,10 +131,14 @@ and the elastic copies bring them back while the caches leave room, so most runs
 small or held back (a desktop, another process).
 
 - **Peer:** the main card runs every layer, and the hottest experts that spilled from it live in the second card's VRAM (no RAM
-  copy). In decode the peer computes those experts' rows beside the CPU pool and the card merges them; in a prompt the
-  rows with an expert on the peer go to the peer and its partial sums come back. The elastic copies also bring a peer's experts to
-  the main card while it has room, and a layer all of whose experts are copied runs on the main card alone. A peer that would hold
-  nothing (the main card holds every expert) is refused with `use gpu 0`.
+  copy). In decode the peer computes those experts' rows beside the CPU pool and the card merges them; in a prompt a layer the arena
+  does not cover sends its peer-held rows to the peer and its partial sums come back. The elastic copies also bring a peer's experts
+  to the main card while it has room, and a layer all of whose experts are copied runs on the main card alone. A peer that would
+  hold nothing (the main card holds every expert) is refused with `use gpu 0`. A layer is held in the peer prefill arena when the
+  second card's host link is the slower of the two and the price's win clears the margin, and the price then decides, per chunk, how
+  many of the layer's second-card experts the second card computes; a layer whose share does not clear it is not held in the peer
+  prefill arena and crosses to the second card as before, and the load logs how many layers declined
+  ([GPUs](../configuration/gpus.md)).
   - Speed (RTX 5090 at 400 W, RTX 5060 Ti at 180 W, `--max-context 262144 --kv fp8`, ABBA x1, one card with the CPU experts against
     the peer, with `--expert-cache` forcing the spill):
 

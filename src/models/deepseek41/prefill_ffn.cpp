@@ -19,6 +19,7 @@
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
+#include "basalt/prefill/peer_share.hpp"
 #include "models/deepseek41/model.hpp"
 #include "models/deepseek41/layer_ops.hpp"
 #include "models/deepseek41/ops.hpp"
@@ -433,6 +434,11 @@ public:
         return true;
     }
 
+    void set_split_share(prefill::PeerShare* share, const prefill::ShareRates& rates) override {
+        split_share_ = share;
+        split_rates_ = rates;
+    }
+
     bool dense_rows(const void* w, int type, int rows, int cols, const float* x, int T, float* out, void* stream) override {
         core::OnDevice here(device_);
         namespace mmq = basalt::prefill::mmq;
@@ -469,12 +475,29 @@ private:
         int64_t cpu_at = 0;                      // the CPU rows' first row in the layer's rows
         bool peer = false;                       // the second card took a share
         int layer = -1;                          // whose (the tier's layer): the share of that card joins it
+        prefill::PeerShare* peer_share = nullptr;
+        void* peer_stream = nullptr;
         std::thread cpu_thread;
         void join() {
             if (cpu_thread.joinable()) cpu_thread.join();
         }
-        ~Share() { join(); }
+        ~Share() {
+            join();
+            if (peer && peer_share) {
+                std::string ignored;
+                (void) peer_share->join(peer_stream, ignored);
+                peer = false;
+            }
+        }
     };
+
+    prefill::PeerShare* active_share(int tl) const {
+        if (tier_)
+            if (prefill::PeerShare* s = tier_->share_for(tl)) return s;
+        return split_share_;
+    }
+
+    bool has_share() const { return (tier_ && tier_->peer_share()) || split_share_ != nullptr; }
 
     // A layer's formats and its clamped SwiGLU, for the second card.
     prefill::PeerShare::Layer share_layer(int il) const {
@@ -503,6 +526,11 @@ private:
                     int64_t at, int64_t& end, int32_t* map_h, void* stream, std::string& err) {
         const int K = g_.n_used;
         const int tl = il - tier_lo_;   // the card's tier knows its layers from 0
+        prefill::PeerShare* sh = active_share(tl);
+        if (!sh) {
+            err = "deepseek41: missing peer share";
+            return false;
+        }
         std::vector<std::vector<int32_t>> tok(peer.size());
         std::vector<prefill::PeerShare::Expert> ex;
         end = at;
@@ -520,13 +548,14 @@ private:
             x1.n = (int) tok[i].size();
             ex.push_back(x1);
         }
-        return tier_->share_for(tl)->run(share_layer(il), x, T, ex, rows_ + (size_t) at * (size_t) g_.n_embd, stream, err);
+        return sh->run(share_layer(il), x, T, ex, rows_ + (size_t) at * (size_t) g_.n_embd, stream, err);
     }
 
     // The second card's experts of layer `il` in a long chunk start their staging before its routing.
     void prepare_peer(int il) {
         const int tl = il - tier_lo_;   // the tier's and this card's own layer index
-        if (!tier_->share_for(tl)) return;
+        prefill::PeerShare* sh = active_share(tl);
+        if (!sh) return;
         std::vector<prefill::PeerShare::Expert> ex;
         for (int e = 0; e < g_.n_expert; ++e) {
             if (!on_peer_[(size_t) tl][(size_t) e]) continue;
@@ -536,14 +565,23 @@ private:
             x1.on_peer = src.peer != nullptr;
             ex.push_back(x1);
         }
-        if (!ex.empty()) tier_->share_for(tl)->prepare(share_layer(il), ex);
+        if (!ex.empty()) sh->prepare(share_layer(il), ex);
     }
 
     // Of the RAM experts `ram` (highest ids first, `rows` each), how many the second card takes beside its own experts. In a
     // long chunk (`tokens` > 0) the main card's link reads ahead while the layer's attention runs. `layer` is the tier's.
     int peer_count(int layer, const std::vector<int64_t>& ram_rows, int64_t main_rows, double main_bytes, int64_t peer_rows,
                    int tokens = 0) const {
-        return tier_->peer_take(layer, ram_rows, main_rows, main_bytes, peer_rows, tokens, prefillp::kPreRouteCycles);
+        if (tier_ && tier_->share_for(layer))
+            return tier_->peer_take(layer, ram_rows, main_rows, main_bytes, peer_rows, tokens, prefillp::kPreRouteCycles);
+        if (!split_share_) return 0;
+        const ExpertLayer& el = m_.pack().experts[(size_t) (tier_lo_ + layer)];
+        const double lead = split_rates_.sm_hz0 > 0 ? (double) tokens * prefillp::kPreRouteCycles / split_rates_.sm_hz0 : 0.0;
+        const double in_row =
+            (double) (basalt::prefill::mmq::q8_bytes(2, g_.n_embd) - basalt::prefill::mmq::q8_bytes(1, g_.n_embd));
+        const double out_row = 4.0 * (double) g_.n_embd;
+        return prefill::peer_take(split_rates_, ram_rows, main_rows, main_bytes, peer_rows, (double) el.blob_bytes, in_row,
+                                  out_row, lead);
     }
 
     bool share_buffers(std::string& err) {
@@ -569,9 +607,12 @@ private:
         const size_t n = (size_t) g_.n_embd;
         std::vector<uint8_t> stays((size_t) g_.n_expert, 0);
         int rows = 0;
-        // the CPU's: one-row experts, then two-row ones, while the bus would still carry as many experts as it has rows
+        // the CPU's: one-row experts, then two-row ones, while the bus would still carry as many experts as it has rows.
+        // When a split-mode PeerShare helper GPU is already running in parallel on its own PCIe link, skip the slower CPU
+        // fallback once T >= 512 so neither GPU stalls waiting on cpu_thread.join().
+        const bool skip_cpu = split_share_ != nullptr && T >= 512;
         std::vector<int32_t> tok_row((size_t) T, -1);
-        for (int c = 1; c <= kCpuRows; ++c) {
+        for (int c = 1; !skip_cpu && c <= kCpuRows; ++c) {
             for (int e : used) {
                 const core::ExpertTier::Source src = tier_->locate(tl, e);
                 if (!src.pinned || (int) by[(size_t) e].size() != c || stays[(size_t) e]) continue;
@@ -597,7 +638,7 @@ private:
         }
         // the second card's: its own experts, and the RAM ones it reads over its own link where that prices lower
         std::vector<int> peer;
-        if (tier_->peer_share()) {
+        if (active_share(tl)) {
             const ExpertLayer& el = m_.pack().experts[(size_t) il];
             std::vector<int> ram;
             int64_t main_rows = 0, peer_rows = 0;
@@ -631,6 +672,8 @@ private:
             if (!start_peer(il, T, x, by, peer, at, at, map_h, stream, err)) return false;
             s.peer = true;
             s.layer = tl;
+            s.peer_share = active_share(tl);
+            s.peer_stream = stream;
         }
         s.cpu_at = at;
         for (size_t i = 0; i < s.pair.size(); ++i) map_h[(size_t) s.pair[i]] = (int32_t) (at + (int64_t) i);
@@ -652,7 +695,10 @@ private:
     // The rows of the CPU and the second card join the others'.
     bool finish_share(Share& s, void* stream, std::string& err) {
         s.join();
-        if (s.peer && !tier_->share_for(s.layer)->join(stream, err)) return false;
+        if (s.peer) {
+            s.peer = false;
+            if (!active_share(s.layer)->join(stream, err)) return false;
+        }
         if (s.pair.empty()) return true;
         const size_t rows = s.pair.size(), n = (size_t) g_.n_embd;
         cudaMemcpyAsync(rows_ + (size_t) s.cpu_at * n, hrows_, rows * n * 4, cudaMemcpyHostToDevice, (cudaStream_t) stream);
@@ -665,7 +711,7 @@ private:
     void plan_peer() {
         const int nl = run_layers_, K = g_.n_used, NE = g_.n_expert;
         on_peer_.assign((size_t) nl, std::vector<uint8_t>((size_t) NE, 0));
-        if (!tier_->peer_share()) return;
+        if (!has_share()) return;
         for (int l = 0; l < run_layers_; ++l) {
             const int64_t each = (int64_t) layer_tokens_[(size_t) l] * K / NE;
             std::vector<int> ram;
@@ -993,7 +1039,7 @@ private:
             while (issued_ < std::min<int64_t>(consumed_ + prefillp::kAheadSlots, (int64_t) run_layers_ * G))
                 if (!issue_next(err)) return false;
         }
-        if (!peer.empty() && !tier_->share_for(il - tier_lo_)->join(st, err)) return false;
+        if (!peer.empty() && !active_share(il - tier_lo_)->join(st, err)) return false;
         cudaMemcpyAsync(map_, map_h, (size_t) T * K * 4, cudaMemcpyHostToDevice, st);
         cudaEventRecord(h_done_[buf], st);
         weighted_sum_tokens(rows_, map_, w, T, K, g_.n_embd, out, st);
@@ -1094,6 +1140,8 @@ private:
     LayerOps& ops_;
     core::ExpertTier* tier_ = nullptr;
     bool tier_tried_ = false;
+    prefill::PeerShare* split_share_ = nullptr;
+    prefill::ShareRates split_rates_{};
     struct Stage {
         uint8_t *blobs = nullptr, *host = nullptr;
         int32_t* tok = nullptr;

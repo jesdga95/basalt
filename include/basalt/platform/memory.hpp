@@ -36,15 +36,18 @@ void* alloc_aligned(size_t bytes, size_t alignment);
 void free_aligned(void* p);
 
 /// Hints to the OS to back [p, p + bytes) with transparent huge pages when available (MADV_HUGEPAGE on Linux;
-/// no-op on Windows). A hint, never an error; null pointers and ranges smaller than 2 MiB are ignored. On Linux
-/// the hint is withheld when the kernel's huge-page defrag policy would put a fault that finds no free huge page
-/// on synchronous reclaim and compaction; `defer` and `never` never stall, so the hint goes through.
+/// no-op on Windows). A hint, never an error; null pointers and ranges smaller than 2 MiB are ignored. On Linux,
+/// under a stalling defrag policy (`madvise`, `defer+madvise`, `always`), the hint is budgeted to the kernel's ready
+/// contiguous 2 MiB pages (outside CMA, within cgroup non-reclaim headroom, minus a watermark margin and prior
+/// unfaulted grants) so faults stay on the fast path instead of triggering synchronous reclaim and compaction. When
+/// both `enabled` and `defrag` are `always`, any unbudgeted tail receives MADV_NOHUGEPAGE so default faults do not
+/// stall either.
 void advise_hugepages(void* p, uint64_t bytes);
 /// The opposite hint: base pages for [p, p + bytes) whatever the system default (MADV_NOHUGEPAGE on Linux; no-op on
 /// Windows).
 void advise_no_hugepages(void* p, uint64_t bytes);
 
-/// The transparent-hugepage defrag mode named in `line`, one line of /sys/kernel/mm/transparent_hugepage/defrag
+/// The transparent-hugepage mode named in `line`, one line of /sys/kernel/mm/transparent_hugepage/{defrag,enabled}
 /// ("always defer defer+madvise [madvise] never"): the bracketed token is the mode in effect. Empty when the line
 /// names none.
 std::string thp_defrag_mode(std::string_view line);
@@ -54,6 +57,49 @@ std::string thp_defrag_mode(std::string_view line);
 /// `defer+madvise` for MADV_HUGEPAGE ranges. `defer` and `never` fail fast and leave the work to kcompactd, and
 /// an unknown mode reads as no stall.
 bool thp_defrag_stalls(std::string_view mode);
+
+/// Whether unmarked anonymous faults also reclaim and compact synchronously when no free huge page is ready
+/// (`enabled == "always"` and `defrag == "always"`).
+bool thp_default_faults_stall(std::string_view enabled, std::string_view defrag);
+
+/// Ready contiguous huge-page bytes of size `huge_size` (default 2 MiB; read from `hpage_pmd_size` on Linux so
+/// 4 KiB / 16 KiB / 64 KiB kernels all check their real PMD order) parsed from `/proc/buddyinfo` given base
+/// `page_size`. Skips `zone DMA`, and skips `zone DMA32` on nodes that have `Normal`/`Movable`/`HighMem` (where
+/// `lowmem_reserve` protects `DMA32` from user THP faults); across multiple populated NUMA nodes, returns the
+/// smallest populated node's ready bytes times the populated node count so one fragmented node cannot stall faults.
+/// Returns 0 on malformed text or invalid `page_size` / `huge_size`.
+uint64_t thp_ready_huge_bytes(std::string_view buddyinfo, uint64_t page_size, uint64_t huge_size = 2ull << 20);
+
+/// Inputs for deciding how many bytes of a huge-page request can safely take MADV_HUGEPAGE without triggering
+/// synchronous reclaim or compaction under a stalling defrag policy.
+struct ThpBudgetInput {
+    std::string_view enabled;
+    std::string_view defrag;
+    uint64_t request = 0;
+    uint64_t ready_huge = 0;
+    uint64_t mem_free = 0;
+    uint64_t cma_free = 0;
+    uint64_t cgroup_free = ~uint64_t{0};
+    uint64_t total_ram = 0;
+    uint64_t outstanding = 0;
+    uint64_t huge_size = 2ull << 20;
+};
+
+/// How many bytes (a multiple of `in.huge_size`, at most `in.request`) may safely receive MADV_HUGEPAGE without stalling.
+uint64_t thp_safe_huge_bytes(const ThpBudgetInput& in);
+
+/// Tracks unfaulted THP grants across sequential allocations before demand-faulting fills them. Uses this process's
+/// resident size (`rss_bytes`) growth and virtual size (`vsize_bytes`) shrinkage to retire materialized or unmapped
+/// grants without being skewed by other processes' memory changes.
+struct ThpBudgetTracker {
+    bool initialized = false;
+    uint64_t last_rss = 0;
+    uint64_t last_vsize = 0;
+    uint64_t outstanding = 0;
+
+    uint64_t reserve(ThpBudgetInput in, uint64_t rss_bytes, uint64_t vsize_bytes);
+    void release(uint64_t bytes);
+};
 
 /// Asks the OS to give back what it holds for [off, off + bytes) of a mapped file view that starts at `base` and is
 /// `view_bytes` long: the range widened to whole pages, because those are what can be given back, and clipped to the
@@ -129,6 +175,7 @@ struct HostMemory {
     uint64_t cgroup_limit = ~uint64_t{0};
     uint64_t pinnable = 0;
     uint64_t free = 0, cma_free = 0, cma_total = 0;
+    uint64_t cgroup_free = ~uint64_t{0};
 };
 
 /// This reads `meminfo`, `self_cgroup` and the cgroup tree under `cgroup_root` (the parameters are for tests; an

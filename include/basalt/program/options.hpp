@@ -116,6 +116,10 @@ struct CommonOptions {
     /// of the drafter's drafts, where the draft policy expects it to pay (basalt/spec/draft_policy.hpp).  Read by the models
     /// that take --suffix-draft; 0 = the drafter only.
     int suffix_draft = 3;
+    /// --reproducible: the decisions that otherwise follow measured times (the draft policy's window costs, the batch
+    /// rounds' arms, the adaptive tier's steps, the prompt split's cut, the link speed the expert split plans with) use
+    /// fixed costs, so greedy requests replayed one at a time repeat their text and expert placement.  For benchmarks.
+    bool reproducible = false;
     std::string spec_oracle;
     int draft_experts = 32;            ///< --draft-experts N: the drafter's routed experts each stage keeps (0: all)
     int drafter_device = -1;           ///< --diag-drafter-gpu N: the CUDA device it runs on (-1: the main card)
