@@ -850,23 +850,25 @@ bool thp_default_faults_stall(std::string_view enabled, std::string_view defrag)
     return enabled == "always" && defrag == "always";
 }
 
-uint64_t thp_ready_huge_bytes(std::string_view buddyinfo, uint64_t page_size) {
-    constexpr uint64_t kHuge = 2ull << 20;
-    if (page_size == 0 || page_size > kHuge || (page_size & (page_size - 1)) != 0 || (kHuge % page_size) != 0)
+uint64_t thp_ready_huge_bytes(std::string_view buddyinfo, uint64_t page_size, uint64_t huge_size) {
+    if (page_size == 0 || huge_size == 0 || page_size > huge_size) return 0;
+    if ((page_size & (page_size - 1)) != 0 || (huge_size & (huge_size - 1)) != 0 || (huge_size % page_size) != 0)
         return 0;
     unsigned h_order = 0;
-    for (uint64_t s = page_size; s < kHuge; s <<= 1) ++h_order;
+    for (uint64_t s = page_size; s < huge_size; s <<= 1) ++h_order;
 
     struct NodePool {
         int id = 0;
-        uint64_t total_free = 0;
-        uint64_t ready_huge = 0;
+        uint64_t normal_free = 0;
+        uint64_t normal_ready = 0;
+        uint64_t dma32_free = 0;
+        uint64_t dma32_ready = 0;
     };
     std::vector<NodePool> nodes;
     auto find_or_add = [&](int id) -> NodePool& {
         for (NodePool& n : nodes)
             if (n.id == id) return n;
-        nodes.push_back(NodePool{id, 0, 0});
+        nodes.push_back(NodePool{id, 0, 0, 0, 0});
         return nodes.back();
     };
     auto sat_add = [](uint64_t a, uint64_t b) -> uint64_t {
@@ -888,18 +890,24 @@ uint64_t thp_ready_huge_bytes(std::string_view buddyinfo, uint64_t page_size) {
             node_id = std::stoi(node_tok, &pos);
             if (pos != node_tok.size() || node_id < 0) continue;
         } catch (...) { continue; }
-        // Legacy DMA (< 16 MiB) is protected by lowmem reserves and not available for large THP allocations.
+        // Legacy DMA (< 16 MiB) is protected by lowmem reserves and unavailable for user THP allocations.
         if (zone_name == "DMA") continue;
 
         NodePool& np = find_or_add(node_id);
+        const bool is_dma32 = (zone_name == "DMA32");
         unsigned order = 0;
         uint64_t cnt = 0;
         while (fs >> cnt) {
             if (order < 63 && page_size <= (UINT64_MAX >> order)) {
                 const uint64_t blk = page_size << order;
                 const uint64_t bytes = cnt > UINT64_MAX / blk ? UINT64_MAX : cnt * blk;
-                np.total_free = sat_add(np.total_free, bytes);
-                if (order >= h_order) np.ready_huge = sat_add(np.ready_huge, bytes);
+                if (is_dma32) {
+                    np.dma32_free = sat_add(np.dma32_free, bytes);
+                    if (order >= h_order) np.dma32_ready = sat_add(np.dma32_ready, bytes);
+                } else {
+                    np.normal_free = sat_add(np.normal_free, bytes);
+                    if (order >= h_order) np.normal_ready = sat_add(np.normal_ready, bytes);
+                }
             }
             ++order;
         }
@@ -908,21 +916,27 @@ uint64_t thp_ready_huge_bytes(std::string_view buddyinfo, uint64_t page_size) {
     uint64_t populated = 0;
     uint64_t min_ready = UINT64_MAX;
     for (const NodePool& n : nodes) {
-        if (n.total_free == 0) continue;
+        // On nodes with Normal/Movable/HighMem (> 4 GiB), lowmem_reserve_ratio protects DMA32 from user
+        // GFP_HIGHUSER_MOVABLE faults; only fall back to DMA32 on small nodes that have no higher zone.
+        uint64_t node_ready = 0;
+        if (n.normal_free > 0) node_ready = n.normal_ready;
+        else if (n.dma32_free > 0) node_ready = n.dma32_ready;
+        else continue;
         ++populated;
-        if (n.ready_huge < min_ready) min_ready = n.ready_huge;
+        if (node_ready < min_ready) min_ready = node_ready;
     }
     if (populated == 0) return 0;
     return min_ready > UINT64_MAX / populated ? UINT64_MAX : min_ready * populated;
 }
 
 uint64_t thp_safe_huge_bytes(const ThpBudgetInput& in) {
-    constexpr uint64_t kHuge = 2ull << 20;
     constexpr uint64_t kMinMargin = 256ull << 20;
     constexpr uint64_t kMaxMargin = 4ull << 30;
     constexpr uint64_t kUnknownMargin = 512ull << 20;
 
-    const uint64_t req = in.request & ~(kHuge - 1);
+    const uint64_t huge = in.huge_size;
+    if (huge == 0 || (huge & (huge - 1)) != 0) return 0;
+    const uint64_t req = in.request & ~(huge - 1);
     if (req == 0) return 0;
     if (in.enabled == "never") return 0;
     if (!thp_defrag_stalls(in.defrag)) return req;
@@ -938,7 +952,7 @@ uint64_t thp_safe_huge_bytes(const ThpBudgetInput& in) {
     }
     pool = std::min(pool, in.cgroup_free);
     const uint64_t deduct = margin > UINT64_MAX - in.outstanding ? UINT64_MAX : margin + in.outstanding;
-    const uint64_t avail = pool > deduct ? ((pool - deduct) & ~(kHuge - 1)) : 0;
+    const uint64_t avail = pool > deduct ? ((pool - deduct) & ~(huge - 1)) : 0;
     return std::min(req, avail);
 }
 
@@ -966,11 +980,16 @@ uint64_t ThpBudgetTracker::reserve(ThpBudgetInput in, uint64_t rss_bytes, uint64
     return grant;
 }
 
+void ThpBudgetTracker::release(uint64_t bytes) {
+    outstanding = outstanding > bytes ? outstanding - bytes : 0;
+}
+
 #if !defined(_WIN32)
 namespace {
 struct ThpPolicy {
     bool stalls = false;
     bool default_stalls = false;
+    uint64_t huge_size = 2ull << 20;
     std::string enabled;   // the kernel's enabled mode, empty when it could not be read
     std::string defrag;    // the kernel's defrag mode, empty when it could not be read
 };
@@ -985,6 +1004,14 @@ std::string read_thp_mode_file(const char* path) {
     return mode;
 }
 
+uint64_t read_thp_pmd_size() {
+    constexpr uint64_t kDefaultHuge = 2ull << 20;
+    std::ifstream in("/sys/kernel/mm/transparent_hugepage/hpage_pmd_size");
+    uint64_t v = 0;
+    if ((in >> v) && v >= kDefaultHuge && (v & (v - 1)) == 0) return v;
+    return kDefaultHuge;
+}
+
 // Read once per process: the policy decides every huge-page request, and it does not change underneath a load.
 const ThpPolicy& thp_policy() {
     static const ThpPolicy policy = [] {
@@ -993,6 +1020,7 @@ const ThpPolicy& thp_policy() {
         p.defrag = read_thp_mode_file("/sys/kernel/mm/transparent_hugepage/defrag");
         p.stalls = thp_defrag_stalls(p.defrag);
         p.default_stalls = thp_default_faults_stall(p.enabled, p.defrag);
+        p.huge_size = read_thp_pmd_size();
         return p;
     }();
     return policy;
@@ -1009,16 +1037,16 @@ void read_self_statm(uint64_t page_size, uint64_t& rss_bytes, uint64_t& vsize_by
     }
 }
 
-uint64_t read_buddyinfo_ready_huge(uint64_t page_size) {
+uint64_t read_buddyinfo_ready_huge(uint64_t page_size, uint64_t huge_size) {
     std::ifstream in("/proc/buddyinfo");
     if (!in) return 0;
     std::ostringstream ss;
     ss << in.rdbuf();
-    return thp_ready_huge_bytes(ss.str(), page_size);
+    return thp_ready_huge_bytes(ss.str(), page_size, huge_size);
 }
 
 struct ThpAdviceResult {
-    uint64_t requested = 0;   // 2 MiB-aligned request
+    uint64_t requested = 0;   // huge-page-aligned request
     uint64_t granted = 0;     // bytes that received MADV_HUGEPAGE (0 when refused or unbudgeted)
     uint64_t ready_huge = 0;  // buddyinfo ready huge bytes observed under stalling defrag
     bool madvise_ok = false;
@@ -1028,11 +1056,11 @@ std::mutex g_thp_budget_mu;
 ThpBudgetTracker g_thp_budget;
 
 ThpAdviceResult apply_thp_advice(void* p, uint64_t bytes) {
-    constexpr uint64_t kHugePage = 2ull << 20;
     ThpAdviceResult r;
-    if (p == nullptr || bytes < kHugePage) return r;
-    r.requested = bytes & ~(kHugePage - 1);
     const ThpPolicy& thp = thp_policy();
+    const uint64_t huge = thp.huge_size;
+    if (p == nullptr || bytes < huge) return r;
+    r.requested = bytes & ~(huge - 1);
     if (thp.enabled == "never") return r;
     if (!thp.stalls) {
         if (madvise(p, (size_t) bytes, MADV_HUGEPAGE) == 0) {
@@ -1047,7 +1075,7 @@ ThpAdviceResult apply_thp_advice(void* p, uint64_t bytes) {
     HostMemory hm;
     uint64_t grant = 0;
     if (host_available_memory(hm)) {
-        r.ready_huge = read_buddyinfo_ready_huge(page);
+        r.ready_huge = read_buddyinfo_ready_huge(page, huge);
         uint64_t rss = 0, vsize = 0;
         read_self_statm(page, rss, vsize);
         ThpBudgetInput in;
@@ -1059,12 +1087,18 @@ ThpAdviceResult apply_thp_advice(void* p, uint64_t bytes) {
         in.cma_free = hm.cma_free;
         in.cgroup_free = hm.cgroup_free;
         in.total_ram = total_physical_memory();
+        in.huge_size = huge;
         std::lock_guard<std::mutex> lk(g_thp_budget_mu);
         grant = g_thp_budget.reserve(in, rss, vsize);
     }
-    if (grant > 0 && madvise(p, (size_t) grant, MADV_HUGEPAGE) == 0) {
-        r.granted = grant;
-        r.madvise_ok = true;
+    if (grant > 0) {
+        if (madvise(p, (size_t) grant, MADV_HUGEPAGE) == 0) {
+            r.granted = grant;
+            r.madvise_ok = true;
+        } else {
+            std::lock_guard<std::mutex> lk(g_thp_budget_mu);
+            g_thp_budget.release(grant);
+        }
     }
     if (r.granted < bytes && thp.default_stalls) {
         (void) madvise((uint8_t*) p + r.granted, (size_t) (bytes - r.granted), MADV_NOHUGEPAGE);
