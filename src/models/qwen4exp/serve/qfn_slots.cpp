@@ -352,7 +352,8 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
         slot.ple_prev[0] = view.ple_prev[0];
         slot.ple_prev[1] = view.ple_prev[1];
         slot.ple_token = view.ple_token;
-        return ok;
+        // the next decode round grows other slots' KV with this cache: the loan goes back before it
+        return ok && (!r.between || rd.finish(e));
     };
     const bool ok = slot_read_with_mrope(window, own_table, [&](bool select) {
         if (select) vis_select(b); else vis_unselect();
