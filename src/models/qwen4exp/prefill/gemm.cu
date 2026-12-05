@@ -13,7 +13,6 @@
 
 
 #include <climits>
-#include <iterator>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -21,7 +20,6 @@
 #include <memory>
 #include <mutex>
 #include <tuple>
-#include <vector>
 #include "basalt/core/diag.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/log.hpp"
@@ -100,21 +98,26 @@ Pinned& pinned(int type, int64_t N, int64_t K, int64_t ldy, size_t ws) {
          cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof ws) ==
              CUBLAS_STATUS_SUCCESS;
     // (X, Y) layouts of every probed width, the pin width first
-    std::vector<int64_t> widths{PIN_T};
+    constexpr size_t kWidthsMax = sizeof(PIN_PROBE) / sizeof(PIN_PROBE[0]);
+    int64_t widths[kWidthsMax] = {};
+    size_t nw = 0;
+    widths[nw++] = PIN_T;
     for (int64_t t : PIN_PROBE)
-        if (t != PIN_T) widths.push_back(t);
-    std::vector<std::pair<cublasLtMatrixLayout_t, cublasLtMatrixLayout_t>> lay(widths.size(), {nullptr, nullptr});
-    for (size_t w = 0; ok && w < widths.size(); w++)
-        ok = cublasLtMatrixLayoutCreate(&lay[w].first, dt, (uint64_t) K, (uint64_t) widths[w], K) == CUBLAS_STATUS_SUCCESS &&
-             cublasLtMatrixLayoutCreate(&lay[w].second, CUDA_R_32F, (uint64_t) N, (uint64_t) widths[w], ldy) ==
+        if (t != PIN_T) widths[nw++] = t;
+    cublasLtMatrixLayout_t lay_x[kWidthsMax] = {}, lay_y[kWidthsMax] = {};
+    for (size_t w = 0; ok && w < nw; w++)
+        ok = cublasLtMatrixLayoutCreate(&lay_x[w], dt, (uint64_t) K, (uint64_t) widths[w], K) == CUBLAS_STATUS_SUCCESS &&
+             cublasLtMatrixLayoutCreate(&lay_y[w], CUDA_R_32F, (uint64_t) N, (uint64_t) widths[w], ldy) ==
                  CUBLAS_STATUS_SUCCESS;
     // Candidates in order: the pin width's in its ranking, then the other widths' that it did not offer.
-    std::vector<cublasLtMatmulHeuristicResult_t> cand;
+    constexpr size_t kCandMax = kWidthsMax * 32;
+    cublasLtMatmulHeuristicResult_t cand[kCandMax]{};
+    size_t ncand = 0;
     int best_one_pass = -1;                 // the pin width's best split-K 1 candidate
-    for (size_t w = 0; ok && w < widths.size(); w++) {
+    for (size_t w = 0; ok && w < nw; w++) {
         cublasLtMatmulHeuristicResult_t rs[32]{};
         int got = 0;
-        if (cublasLtMatmulAlgoGetHeuristic(g_pin_lt, p.op, p.a, lay[w].first, lay[w].second, lay[w].second, pref, 32, rs,
+        if (cublasLtMatmulAlgoGetHeuristic(g_pin_lt, p.op, p.a, lay_x[w], lay_y[w], lay_y[w], pref, 32, rs,
                                            &got) != CUBLAS_STATUS_SUCCESS)
             continue;
         for (int i = 0; i < got; i++) {
@@ -129,20 +132,20 @@ Pinned& pinned(int type, int64_t N, int64_t K, int64_t ldy, size_t ws) {
                 continue;
             if (sp != 1 && scheme != CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE && scheme != CUBLASLT_REDUCTION_SCHEME_OUTPUT_TYPE)
                 continue;
-            const bool seen = std::any_of(cand.begin(), cand.end(), [&](const cublasLtMatmulHeuristicResult_t& c) {
-                return std::memcmp(&c.algo, &rs[i].algo, sizeof c.algo) == 0;
-            });
+            bool seen = false;
+            for (size_t j = 0; j < ncand && !seen; j++)
+                seen = std::memcmp(&cand[j].algo, &rs[i].algo, sizeof cand[j].algo) == 0;
             if (seen) continue;
-            if (w == 0 && sp == 1 && best_one_pass < 0) best_one_pass = (int) cand.size();
-            cand.push_back(rs[i]);
+            if (w == 0 && sp == 1 && best_one_pass < 0) best_one_pass = (int) ncand;
+            cand[ncand++] = rs[i];
         }
     }
     // valid at every probed width, with the workspace the widest asks for
     const auto valid_everywhere = [&](const cublasLtMatmulHeuristicResult_t& r, size_t& need) {
         need = r.workspaceSize;
-        for (size_t w = 0; w < widths.size(); w++) {
+        for (size_t w = 0; w < nw; w++) {
             cublasLtMatmulHeuristicResult_t chk{};
-            if (cublasLtMatmulAlgoCheck(g_pin_lt, p.op, p.a, lay[w].first, lay[w].second, lay[w].second, &r.algo, &chk) !=
+            if (cublasLtMatmulAlgoCheck(g_pin_lt, p.op, p.a, lay_x[w], lay_y[w], lay_y[w], &r.algo, &chk) !=
                     CUBLAS_STATUS_SUCCESS ||
                 chk.workspaceSize > ws)
                 return false;
@@ -157,7 +160,7 @@ Pinned& pinned(int type, int64_t N, int64_t K, int64_t ldy, size_t ws) {
         p.need_ws = need;
         found = true;
     }
-    for (size_t i = 0; ok && !found && i < cand.size(); i++) {
+    for (size_t i = 0; ok && !found && i < ncand; i++) {
         if (valid_everywhere(cand[i], need)) {
             p.algo = cand[i].algo;
             p.need_ws = need;
@@ -165,9 +168,9 @@ Pinned& pinned(int type, int64_t N, int64_t K, int64_t ldy, size_t ws) {
         }
     }
     if (pref != nullptr) cublasLtMatmulPreferenceDestroy(pref);
-    for (auto& [bt, ct] : lay) {
-        if (bt != nullptr) cublasLtMatrixLayoutDestroy(bt);
-        if (ct != nullptr) cublasLtMatrixLayoutDestroy(ct);
+    for (size_t w = 0; w < nw; w++) {
+        if (lay_x[w] != nullptr) cublasLtMatrixLayoutDestroy(lay_x[w]);
+        if (lay_y[w] != nullptr) cublasLtMatrixLayoutDestroy(lay_y[w]);
     }
     ok = ok && found;                       // no fixed-order algorithm valid at every width: every width takes cublasGemmEx
     p.ok = ok;
