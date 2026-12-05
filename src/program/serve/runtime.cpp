@@ -1,6 +1,8 @@
 // src/program/serve/runtime.cpp - lifecycle of the persistent engine.
 #include "state.hpp"
 
+#include <memory>
+
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/trace_recorder.hpp"
 
@@ -111,8 +113,30 @@ void Runtime::keep_check(ConvCheckpoint&& c) {
     while ((int) checks.size() > o.prompt_cache) {
         std::vector<uint64_t> stamps;
         stamps.reserve(checks.size());
-        for (const ConvCheckpoint& k : checks) stamps.push_back(k.used);
-        const size_t victim = basalt::program::conv_cache::eviction_victim(stamps.data(), stamps.size(), o.prompt_cache);
+        std::vector<int64_t> lens;
+        std::vector<char> tail;
+        const bool want_tail = tail_ckpt_len >= 0;
+        const bool need_lens = want_tail || o.prompt_cache_spread;
+        if (need_lens) {
+            lens.reserve(checks.size());
+            tail.reserve(checks.size());
+        }
+        for (const ConvCheckpoint& k : checks) {
+            stamps.push_back(k.used);
+            if (need_lens) lens.push_back((int64_t) k.ids.size());
+            if (want_tail) tail.push_back((int64_t) k.ids.size() == tail_ckpt_len ? 1 : 0);
+        }
+        // the tail checkpoint serves only a branch of the last request: it leaves before a periodic one
+        std::unique_ptr<bool[]> tail_flags;
+        if (want_tail) {
+            tail_flags.reset(new bool[tail.size()]);
+            for (size_t i = 0; i < tail.size(); ++i) tail_flags[i] = tail[i] != 0;
+        }
+        const size_t victim = o.prompt_cache_spread
+                                  ? basalt::program::conv_cache::spread_victim(
+                                        lens.data(), stamps.data(), stamps.size(), o.prompt_cache, tail_flags.get(), nullptr)
+                                  : basalt::program::conv_cache::eviction_victim(
+                                        stamps.data(), stamps.size(), o.prompt_cache, tail_flags.get());
         if (ckd_inflight(checks[victim].state_a.data())) {
             ckd_finish();   // a failed save drops its own checkpoint: look again
             continue;
