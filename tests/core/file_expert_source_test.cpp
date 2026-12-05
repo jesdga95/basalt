@@ -482,6 +482,10 @@ void test_host_memory() {
     require(!probe("0::/box\n"), "v2 limit without memory.current accepted");
     put("fs/box/memory.current", "unreadable\n");
     require(!probe("0::/box\n"), "v2 limit with a malformed memory.current accepted");
+    put("fs/box/memory.current", "123abc\n");
+    require(!probe("0::/box\n"), "v2 limit with a numeric-prefix memory.current accepted");
+    put("fs/box/memory.current", std::to_string(16 * GiB) + " 7\n");
+    require(!probe("0::/box\n"), "v2 limit with a second token in memory.current accepted");
     fs::remove(t.path / "fs/box/memory.current");
     put("fs/box/memory.max", "max\n");
     require(probe("0::/box\n") && m.available == 100 * GiB && m.cgroup_limit == ~0ull, "v2 max without usage");
@@ -499,6 +503,10 @@ void test_host_memory() {
     put("fs/memory/memory.usage_in_bytes", std::to_string(50 * GiB) + "\n");
     require(probe("12:cpu,cpuacct:/docker/abc\n4:memory:/docker/abc\n1:name=systemd:/docker/abc\n") &&
             m.available == 22 * GiB && m.cgroup_limit == 32 * GiB, "v1 limit");
+    put("fs/memory/docker/abc/memory.usage_in_bytes", "123abc\n");
+    require(!probe("4:memory:/docker/abc\n"), "v1 limit with a numeric-prefix memory.usage_in_bytes accepted");
+    put("fs/memory/docker/abc/memory.usage_in_bytes", "-1\n");
+    require(!probe("4:memory:/docker/abc\n"), "v1 limit with a signed memory.usage_in_bytes accepted");
     fs::remove(t.path / "fs/memory/docker/abc/memory.usage_in_bytes");
     require(!probe("4:memory:/docker/abc\n"), "v1 limit without memory.usage_in_bytes accepted");
     put("fs/memory/docker/abc/memory.limit_in_bytes", "9223372036854771712\n");

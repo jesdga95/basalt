@@ -3,12 +3,14 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <sstream>
 #include <mutex>
 #include <string>
@@ -195,6 +197,28 @@ uint64_t os_pinnable_memory() {
 
 namespace {
 
+// A cgroup counter file: one unsigned decimal, then only whitespace.  False on a missing file, a sign, a suffix, a
+// second token or a value past 64 bits.
+bool read_cgroup_counter(const std::filesystem::path& file, uint64_t& value) {
+    std::ifstream input(file);
+    if (!input) return false;
+    std::ostringstream text;
+    text << input.rdbuf();
+    const std::string s = text.str();
+    size_t end = s.size();
+    while (end > 0 && std::isspace((unsigned char) s[end - 1])) --end;
+    if (end == 0) return false;
+    uint64_t v = 0;
+    for (size_t i = 0; i < end; ++i) {
+        if (s[i] < '0' || s[i] > '9') return false;
+        const uint64_t d = (uint64_t) (s[i] - '0');
+        if (v > (std::numeric_limits<uint64_t>::max() - d) / 10) return false;
+        v = v * 10 + d;
+    }
+    value = v;
+    return true;
+}
+
 bool read_cgroup_memory_stat(const std::filesystem::path& path, uint64_t current,
                              CgroupMemoryStat& stat) {
     std::ifstream input(path / "memory.stat");
@@ -354,10 +378,11 @@ bool host_available_memory(HostMemory& m, const std::string& meminfo_arg, const 
         const std::filesystem::path mroot = root / "memory";
         for (auto path = visible_group(mroot, v1_path); path.string().rfind(mroot.string(), 0) == 0;
              path = path.parent_path()) {
-            std::ifstream limit_file(path / "memory.limit_in_bytes"), usage_file(path / "memory.usage_in_bytes");
+            std::ifstream limit_file(path / "memory.limit_in_bytes");
             uint64_t cap = 0, usage = 0;
             if (limit_file >> cap && cap < (1ull << 62)) {
-                if (!(usage_file >> usage)) return false;   // a limit whose usage is unreadable leaves the room unknown
+                // a limit whose usage is unreadable or malformed leaves the room unknown
+                if (!read_cgroup_counter(path / "memory.usage_in_bytes", usage)) return false;
                 uint64_t room = usage < cap ? cap - usage : 0;
                 CgroupMemoryStat stat;
                 if (read_cgroup_v1_memory_stat(path, usage, stat) && !cgroup_available_bytes(cap, stat, room)) return false;
@@ -369,7 +394,7 @@ bool host_available_memory(HostMemory& m, const std::string& meminfo_arg, const 
     } else if (v2) {
         for (auto path = visible_group(root, v2_path); path.string().rfind(root.string(), 0) == 0;
              path = path.parent_path()) {
-            std::ifstream limit_file(path / "memory.max"), current_file(path / "memory.current");
+            std::ifstream limit_file(path / "memory.max");
             std::string limit;
             uint64_t current = 0;
             // the host's root group, and a group whose parent does not enable the memory controller, have no limit
@@ -378,7 +403,8 @@ bool host_available_memory(HostMemory& m, const std::string& meminfo_arg, const 
                     size_t consumed = 0;
                     const uint64_t cap = std::stoull(limit, &consumed);
                     if (consumed != limit.size()) return false;
-                    if (!(current_file >> current)) return false;   // a limit with an unreadable usage: room unknown
+                    // a limit with an unreadable or malformed usage: room unknown
+                    if (!read_cgroup_counter(path / "memory.current", current)) return false;
                     CgroupMemoryStat stat;
                     if (!read_cgroup_memory_stat(path, current, stat)) return false;
                     uint64_t cgroup_available = 0;
