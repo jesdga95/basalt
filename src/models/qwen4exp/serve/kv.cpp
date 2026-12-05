@@ -472,7 +472,10 @@ bool QfnEngine::df_rings(int b, std::string& e) {
     if (!df_on || dflash2.has_rings(b)) return true;
     const uint64_t gran = std::max<uint64_t>(basalt::core::vmm::granularity(), 1);
     const uint64_t charge = (dflash2.ring_set_bytes() + gran - 1) / gran * gran;
-    return graph_room(charge, e, "a slot's drafter rings") && dflash2.rings_for(b, e);
+    if (graph_room(charge, e, "a slot's drafter rings") && dflash2.rings_for(b, e)) return true;
+    // the KV pool's answer to the request (wait or refusal) does not carry this reason
+    if (room_short) basalt::log::info("basalt serve", "slot %d's request: %s", b, e.c_str());
+    return false;
 }
 
 bool QfnEngine::kv_release(basalt::core::SessionState& s, int64_t cells, std::string& e, bool regrow, bool to_zero) {
