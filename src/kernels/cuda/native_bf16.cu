@@ -148,7 +148,6 @@ template <int BLOCK_SIZE, int NT, int R>
 __global__ void bf16_f32_mmvf_pair_kernel(const float* __restrict__ x, int64_t ldx, const uint16_t* __restrict__ w0,
                                          float* __restrict__ y0, int64_t ldy0, int n0, const uint16_t* __restrict__ w1,
                                          float* __restrict__ y1, int64_t ldy1, int n1, int n_in, int n_tok) {
-    pdl_wait();
     const int t = threadIdx.x;
     const int r0 = blockIdx.x * R, k0 = blockIdx.y * NT;
     x += (size_t) k0 * ldx;
@@ -160,6 +159,17 @@ __global__ void bf16_f32_mmvf_pair_kernel(const float* __restrict__ x, int64_t l
         const int g = min(r0 + r, n_out - 1);
         wr[r] = reinterpret_cast<const uint32_t*>(g < n0 ? w0 + (size_t) g * n_in : w1 + (size_t) (g - n0) * n_in);
     }
+    // the weights are constant data: each row's first pair is staged and the rest are pulled into L2 before pdl_wait, so
+    // the rows' bytes arrive during the previous kernel's tail
+    const int npairs = n_in / 2;
+    uint32_t first_weight[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        first_weight[r] = t < npairs ? wr[r][t] : 0u;
+        for (int pair = t + BLOCK_SIZE; pair < npairs; pair += BLOCK_SIZE)
+            asm volatile("prefetch.global.L2 [%0];" ::"l"(wr[r] + pair));
+    }
+    pdl_wait();
     __shared__ float partials[R][NT][32];
     if constexpr (BLOCK_SIZE > 32) {
         if (t < 32)
@@ -174,7 +184,7 @@ __global__ void bf16_f32_mmvf_pair_kernel(const float* __restrict__ x, int64_t l
     for (int r = 0; r < R; ++r)
 #pragma unroll
         for (int k = 0; k < NT; ++k) acc[r][k] = 0.0f;
-    for (int pair = t; pair < n_in / 2; pair += BLOCK_SIZE) {
+    for (int pair = t; pair < npairs; pair += BLOCK_SIZE) {
         float2 in[NT];
 #pragma unroll
         for (int k = 0; k < NT; ++k)
@@ -182,7 +192,7 @@ __global__ void bf16_f32_mmvf_pair_kernel(const float* __restrict__ x, int64_t l
 #pragma unroll
         for (int r = 0; r < R; ++r) {
             if (r0 + r >= n_out) break;
-            const uint32_t weight = wr[r][pair];
+            const uint32_t weight = pair == t ? first_weight[r] : wr[r][pair];
             const float a = f32_from_bf16((uint16_t) weight), b = f32_from_bf16((uint16_t) (weight >> 16));
 #pragma unroll
             for (int k = 0; k < NT; ++k) {
