@@ -77,9 +77,9 @@ It reads five target layers, each as the next layer's block input (the hyper-con
 causal block of 7 tokens in one pass, its selector picking the path through the target head's top 16 candidates. With
 the pack's draft vocabulary its head scores the list's base tokens and 1,024 context rows (the tokens the list lacks
 that the conversations used: each draft's anchor, a prompt's latest 768) exactly, in place of screening every row
-through a 2-bit copy of the head (which it then does not hold). It is much faster than the MTP on structured output (97%
-of its drafts kept, 7.4 tokens a window), level on conversation and a little slower on prose. It runs on one card (no
-layer split).
+through a 2-bit copy of the head (which it then does not hold); a list it cannot read (repeated ids, ids outside the
+vocabulary) fails the load. It is much faster than the MTP on structured output (97% of its drafts kept, 7.4 tokens a
+window), level on conversation and a little slower on prose. It runs on one card (no layer split).
 
 ## Speed
 

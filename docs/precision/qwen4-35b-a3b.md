@@ -6,7 +6,8 @@ What the `qwen4exp` pack of Qwen4-35B-A3B costs against the BF16 model. Where ea
 
 - **Drafting:** greedy output with the MTP drafter on is bitwise identical to plain decoding. The DFlash 2 drafter with
   the pack's draft vocabulary proposes only the listed and context-row tokens: their logits are bitwise the whole head's
-  (`native_q8_0_mmvq_rows`), normalized over the scored rows. Only the drafts change, never what verify keeps.
+  (`native_q8_0_mmvq_rows`), normalized over the scored rows, ties ranked by column. Only the proposals change; the
+  target still verifies every proposal.
 - **Batching:** every slot's tokens are bitwise its tokens alone (`tools/batch_identity.py` at 2, 8, 16 and 64 slots).
 
 ## Where each stage rounds
