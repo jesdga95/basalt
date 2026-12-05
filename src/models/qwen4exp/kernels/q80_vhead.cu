@@ -239,9 +239,10 @@ __device__ __forceinline__ void mma_s8(int (&d)[4], uint32_t a0, uint32_t a1, ui
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(0));
 }
 
+// x is the launch before's output: plain loads (no __restrict__, no __ldg), so none moves above pdl_wait.
 template <int NB>
 __global__ void __launch_bounds__(kWideWarps * WARP) q80p_wide_kernel(const uint8_t* __restrict__ w,
-                                                                    const Q81Block* __restrict__ x,
+                                                                    const Q81Block* x,
                                                                     float* __restrict__ y, int n_out, int ncols) {
     extern __shared__ __align__(16) uint8_t sm[];
     constexpr int ROWS = kWideMt * 16, NT = kWideWarps * WARP;
@@ -287,11 +288,11 @@ __global__ void __launch_bounds__(kWideWarps * WARP) q80p_wide_kernel(const uint
                     uint32_t b0 = 0, b1 = 0;
                     if (okb) {
                         const int* q = reinterpret_cast<const int*>(xg[(size_t) g * NB + b].qs);
-                        b0 = (uint32_t) __ldg(q + 2 * t);
-                        b1 = (uint32_t) __ldg(q + 2 * t + 1);
+                        b0 = (uint32_t) q[2 * t];
+                        b1 = (uint32_t) q[2 * t + 1];
                     }
-                    const float dx0 = ok0 ? __low2float(__ldg(&xg[(size_t) (2 * t) * NB + b].ds)) : 0.0f;
-                    const float dx1 = ok1 ? __low2float(__ldg(&xg[(size_t) (2 * t + 1) * NB + b].ds)) : 0.0f;
+                    const float dx0 = ok0 ? __low2float(xg[(size_t) (2 * t) * NB + b].ds) : 0.0f;
+                    const float dx1 = ok1 ? __low2float(xg[(size_t) (2 * t + 1) * NB + b].ds) : 0.0f;
 #pragma unroll
                     for (int m = 0; m < kWideMt; ++m) {
                         const uint8_t* ra = sm + (size_t) (16 * m + g) * kTileStride<NB> + 32 * b + 8 * t;

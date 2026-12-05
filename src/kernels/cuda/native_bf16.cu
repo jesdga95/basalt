@@ -189,8 +189,9 @@ __device__ __forceinline__ float mmvf_reduce_scatter(float (&v)[P], int lane) {
 // eight activation rows in registers and walks RB weight rows four at a time (each activation row is read once for RB
 // rows, not once for four), and a group's 32 (row, token) sums leave the warps as one reduce-scatter and a second-stage
 // tree over the eight warps' partials, the arithmetic of the two mmvf_warp_sums of the original (its zero lanes included).
+// x is the launch before's output: no __restrict__, so its loads stay below pdl_wait.
 template <int RB>
-__global__ void __launch_bounds__(256, 2) bf16_f32_mmvf_x2048_kernel(const float* __restrict__ x, int64_t ldx,
+__global__ void __launch_bounds__(256, 2) bf16_f32_mmvf_x2048_kernel(const float* x, int64_t ldx,
                                                                       const uint16_t* __restrict__ w, float* __restrict__ y,
                                                                       int64_t ldy, int n_tok, int n_out) {
     constexpr int NT = 8, PPT = 4, BS = 256, N_IN = 2048;

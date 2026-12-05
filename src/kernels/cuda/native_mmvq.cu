@@ -2711,9 +2711,9 @@ __device__ __forceinline__ uint4 i8_stream16(const void* p) {
 // SW: the input is silu(gate) * up, quantized by each block into its shared memory after the grid dependency wait
 // with native_swiglu_quantize_q8_1_kernel's arithmetic (a warp a block), so its q8_1 has that kernel's bits
 template<int NC, bool SW = false>
-__global__ void __launch_bounds__(128) native_i8row_gemv_kernel(I8Mats m, const Q81Block* __restrict__ x, int n_in,
-                                                                const float* __restrict__ gate,
-                                                                const float* __restrict__ up) {
+// x, gate and up are the launch before's outputs: no __restrict__, so none of their loads moves above pdl_wait
+__global__ void __launch_bounds__(128) native_i8row_gemv_kernel(I8Mats m, const Q81Block* x, int n_in, const float* gate,
+                                                                const float* up) {
     extern __shared__ Q81Block i8row_xs[];
     const int bx = int(blockIdx.x), k = bx < m.end[0] ? 0 : bx < m.end[1] ? 1 : 2;
     const int lane = threadIdx.x & 31, row = (bx - (k == 0 ? 0 : m.end[k - 1])) * 4 + int(threadIdx.x >> 5);
