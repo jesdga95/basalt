@@ -148,6 +148,16 @@ public:
     /// The last draft's tokens and chances (block - 1 of them, at most max_n); syncs `s`.
     int take(cudaStream_t s, int32_t* ids, float* conf, int max_n);
 
+    /// Whether a commit of `n` rows on `lane` runs beside the draft that follows it: lane 0 with the draft's views in its
+    /// buffers (`views`), at most one group of rows, and the rows plus a block after them inside a ring of `cap` cells.
+    static constexpr bool forks(int lane, bool views, int n, int block, int64_t cap) {
+        return lane == 0 && views && n <= kernels::wgemm::kRows && (int64_t) n + block <= cap;
+    }
+    /// Whether `b` rows at `bpos` and `n` rows at `cpos` of one session land in different cells of a ring of `cap`.
+    static constexpr bool cells_apart(int64_t cpos, int n, int64_t bpos, int b, int64_t cap) {
+        return bpos >= cpos + n ? bpos + b - cpos <= cap : cpos >= bpos + b && cpos + n - bpos <= cap;
+    }
+
     double ms_draft = 0;
     int64_t rounds = 0;
 

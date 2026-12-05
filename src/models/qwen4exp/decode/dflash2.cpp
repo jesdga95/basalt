@@ -648,7 +648,7 @@ bool Dflash2Drafter::commit(int lane, int sess, int row0, int n, int64_t pos, cu
     cudaMemcpyAsync(ln.pos3, hp, (size_t) n * 3 * 4, cudaMemcpyHostToDevice, s);
     wg::pack(ln.taps + (size_t) row0 * K, K, K, n, ln.act, s);
     // lane 0 past the pack: the taps are read, the rest needs only lane 0's buffers and the rings' cells below the draft's
-    const bool fork = lane == 0 && cs_ != nullptr && n <= wg::kRows;
+    const bool fork = forks(lane, cs_ != nullptr, n, c_.block, cap_);
     if (fork) {
         cudaEventRecord(c_in_, s);
         cudaStreamWaitEvent(cs_, c_in_, 0);
@@ -745,6 +745,13 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
     cudaMemcpyAsync(pos3_, h_meta_ + 1, (size_t) B * 3 * 4, cudaMemcpyHostToDevice, s);
     // a window keeps drafts (scored tokens), then the anchor: the one kept token the rows may lack
     if (map_ != nullptr && !ctx_send(anchor, s, err)) return false;
+    // a forked commit's rows: each layer's before the attention reads its ring; the commit first, whole, when the block
+    // writes cells of its session's rings that the commit writes too
+    bool forked = c_pending_;
+    if (forked && tail_.sess == sess && !cells_apart(tail_.pos, tail_.n, pos, B, cap_)) {
+        join(s);
+        forked = false;
+    }
     cudaMemcpyAsync(x_ + N, mask_x_, (size_t) D1 * N * 4, cudaMemcpyDeviceToDevice, s);
     native_embed()->gather_dev(tok_, 1, x_, s);
     kernels::WindowSegs segs;
@@ -784,7 +791,7 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
         gs.cap = cap_;
         gs.causal = c_.causal;
         gs.min_pos = 0;
-        if (c_pending_) {   // the commit's rows in this layer's ring
+        if (forked) {   // the commit's rows in this layer's ring
             commit_tail(tail_, l + 1, cs_, true);
             cudaStreamWaitEvent(s, c_layer_[(size_t) l], 0);
         }
