@@ -366,6 +366,10 @@ int main(int argc, char** argv) {
     failures += test_native_dispatch(GGML_TYPE_IQ1_M, GGML_TYPE_IQ1_M, GGML_TYPE_IQ1_M, 512, 256, glus[0], 302);
     failures += test_native_dispatch(GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_M, GGML_TYPE_IQ1_S, 512, 256, glus[2], 303);
     failures += test_native_dispatch(GGML_TYPE_IQ1_M, GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_M, 512, 256, glus[3], 304);
+    failures += test_native_dispatch(GGML_TYPE_IQ1_S, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XXS, 512, 256, glus[0], 306);
+    failures += test_native_dispatch(GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_S, 512, 256, glus[1], 307);
+    failures += test_native_dispatch(GGML_TYPE_IQ1_M, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_XS, 512, 256, glus[0], 308);
+    failures += test_native_dispatch(GGML_TYPE_IQ1_S, GGML_TYPE_IQ2_S, GGML_TYPE_IQ2_S, 512, 256, glus[2], 309);
 
     std::printf("iq1_avx2_test: %d failures\n", failures);
     if (failures != 0) return 1;
