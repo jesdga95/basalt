@@ -524,8 +524,10 @@ public:
                         } else {
                             close_prompt_path(/*reset_prompt=*/!r.more);
                         }
-                        if (!step_prompt_tokens(r.tokens, r.n_tokens, r.pos, r.progress, r.stop, err))
+                        if (!step_prompt_tokens(r.tokens, r.n_tokens, r.pos, r.progress, r.stop, err)) {
+                            in_prompt_ = false;
                             return {model::Status::Error, err};
+                        }
                         return {};
                     }
                     err.clear();
