@@ -425,18 +425,38 @@ __global__ void __launch_bounds__(256 * HC) hc_read_kernel(uint16_t* __restrict_
     __shared__ __align__(16) float sh_bo[COMB ? N : 1];
     const int64_t t = blockIdx.x;
     const int c = threadIdx.x >> 8, gt = threadIdx.x & 255, lane = threadIdx.x & 31, wg = threadIdx.x >> 5;
+    const int64_t row = t * HC + c;
+    uint16_t* r = R + row * N;
+    // this thread's R chunks are read before the combine runs, so their latency overlaps the pick reads
+    uint4 ur[HR_P];
+#pragma unroll
+    for (int p = 0; p < HR_P; ++p) {
+        const int i = gt + p * 256;
+        if (i < HR_V) ur[p] = *reinterpret_cast<const uint4*>(r + i * 8);
+    }
     if (COMB) {
+        // two values a thread (one 4-byte read of each pick's row), every pick's read in flight at once; the sum over
+        // the picks in order, per element, as moe_combine16_kernel
+        constexpr int KMAX = 16;
         const float gsh = sigm(cb.sg[t]);
-        for (int d = threadIdx.x; d < N; d += 256 * HC) {
-            float s = 0.0f;
-            for (int k = 0; k < cb.k; ++k)
-                s = fmaf(cb.w[t * cb.k + k], __uint_as_float((uint32_t) cb.Dm[(int64_t) cb.slot[t * cb.k + k] * N + d] << 16), s);
-            sh_bo[d] = s + cb.shared[t * N + d] * gsh;
+        for (int d2 = threadIdx.x; d2 < N / 2; d2 += 256 * HC) {
+            uint32_t raw[KMAX];
+#pragma unroll
+            for (int k = 0; k < KMAX; ++k)
+                if (k < cb.k) raw[k] = reinterpret_cast<const uint32_t*>(cb.Dm + (int64_t) cb.slot[t * cb.k + k] * N)[d2];
+            float s0 = 0.0f, s1 = 0.0f;
+#pragma unroll
+            for (int k = 0; k < KMAX; ++k)
+                if (k < cb.k) {
+                    const float wk = cb.w[t * cb.k + k];
+                    s0 = fmaf(wk, __uint_as_float(raw[k] << 16), s0);
+                    s1 = fmaf(wk, __uint_as_float(raw[k] & 0xffff0000u), s1);
+                }
+            const float2 sh = *reinterpret_cast<const float2*>(cb.shared + t * N + d2 * 2);
+            *reinterpret_cast<float2*>(sh_bo + d2 * 2) = make_float2(s0 + sh.x * gsh, s1 + sh.y * gsh);
         }
         __syncthreads();
     }
-    const int64_t row = t * HC + c;
-    uint16_t* r = R + row * N;
     float sc = 0.0f;
     if (WRITE) sc = 2.0f * sigm(inj[t * HC + c] / (float) HC);
     float v[HR_P][8];
@@ -445,7 +465,7 @@ __global__ void __launch_bounds__(256 * HC) hc_read_kernel(uint16_t* __restrict_
     for (int p = 0; p < HR_P; ++p) {
         const int i = gt + p * 256;
         if (i >= HR_V) continue;
-        const uint4 u = *reinterpret_cast<const uint4*>(r + i * 8);
+        const uint4 u = ur[p];
         const uint32_t uw[4] = {u.x, u.y, u.z, u.w};
 #pragma unroll
         for (int e = 0; e < 8; ++e) v[p][e] = bfv((uint16_t) (uw[e >> 1] >> ((e & 1) * 16)));
