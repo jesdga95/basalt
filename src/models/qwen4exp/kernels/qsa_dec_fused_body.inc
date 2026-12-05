@@ -89,7 +89,9 @@ __device__ __forceinline__ void append_q8_row(float x, int d, long long pos, int
     __syncthreads();
 }
 
-// native_qsa_indexer.cu's append<TAB> for one row (pos_base 0)
+// native_qsa_indexer.cu's append<TAB> for one row (pos_base 0). Thread d < ID owns column d of the tail, the dead row and
+// the pooled rows (it alone reads and writes them), so the loads go out first and no barrier orders them; the RoPE angle
+// is taken before the norm's reduction.
 template <bool TAB>
 __device__ __forceinline__ void indexer_append_row(const float* raw, int pos, const float* gamma, float epsilon,
                                                    float* tail, float* dead, float* pooled, int32_t* block_pos,
@@ -97,17 +99,37 @@ __device__ __forceinline__ void indexer_append_row(const float* raw, int pos, co
     const int d = threadIdx.x;
     if (pos < 0 || pos >= max_cells) return;
     const int slot = pos % R;
-    float incoming = 0.0f;
+    const bool fold = pos == 0 || slot == R - 1;       // the row completes a block (or is the first)
+    float incoming = 0.0f, tl[R - 1] = {}, g = 0.0f, dd = 0.0f;
     if (d < ID) {
-        incoming = __half2float(__float2half_rn(raw[d]));
+        incoming = raw[d];
+        if (fold) {
+#pragma unroll
+            for (int j = 0; j < R - 1; ++j) tl[j] = tail[j * ID + d];
+            g = gamma[d];
+            if (pos != 0) dd = dead[d];
+        }
+    }
+    if (d < ID) {
+        incoming = __half2float(__float2half_rn(incoming));
         if (slot < R - 1) tail[slot * ID + d] = incoming;
     }
-    if (pos != 0 && slot != R - 1) return;
+    if (!fold) return;
+    const int b = pos / R;
+    const int rope_pos = pos == 0 ? 0 : R * b;
+    float c = 0.0f, sn = 0.0f;
+    if (d < ROT) {
+        const int pair = d % (ROT / 2);
+        if (!(TAB && rope_tab_cs(ra.rt, pos == 0 ? 0 : mrope_pos(ra.mtab, rope_pos + rope_off, pair), pair, c, sn))) {
+            const float theta_extrap = (pos == 0 ? 0 : mrope_pos(ra.mtab, rope_pos + rope_off, pair)) * powf(ra.theta_scale, float(pair));
+            rope_scaled_angle(theta_extrap, ra.freq_scale, ra.corr_low, ra.corr_high, ra.ext_factor, ra.mscale, pair, c, sn);
+        }
+    }
     float mean = 0.0f;
     if (d < ID) {
-        float sum = pos == 0 ? incoming : tail[d];
+        float sum = pos == 0 ? incoming : tl[0];
 #pragma unroll
-        for (int j = 1; j < R; ++j) sum = __fadd_rn(sum, pos == 0 || j == R - 1 ? incoming : tail[j * ID + d]);
+        for (int j = 1; j < R; ++j) sum = __fadd_rn(sum, pos == 0 || j == R - 1 ? incoming : tl[j]);
         mean = __fmaf_rn(0.25f, sum, 0.0f);
     }
     float square_sum = 0.0f;
@@ -119,25 +141,18 @@ __device__ __forceinline__ void indexer_append_row(const float* raw, int pos, co
     square_sum = lane < THREADS / 32 ? partials[lane] : 0.0f;
     square_sum = warp_sum(square_sum);
     const float scale = rsqrtf(square_sum / ID + epsilon);
-    if (d < ID) values[d] = scale * mean * gamma[d];
+    if (d < ID) values[d] = scale * mean * g;
     __syncthreads();
     if (d < ID) {
-        const int b = pos / R;
-        const int rope_pos = pos == 0 ? 0 : R * b;
         float y = values[d];
         if (d < ROT) {
             const int pair = d % (ROT / 2);
-            float c, s;
-            if (!(TAB && rope_tab_cs(ra.rt, pos == 0 ? 0 : mrope_pos(ra.mtab, rope_pos + rope_off, pair), pair, c, s))) {
-                const float theta_extrap = (pos == 0 ? 0 : mrope_pos(ra.mtab, rope_pos + rope_off, pair)) * powf(ra.theta_scale, float(pair));
-                rope_scaled_angle(theta_extrap, ra.freq_scale, ra.corr_low, ra.corr_high, ra.ext_factor, ra.mscale, pair, c, s);
-            }
             const float a = values[pair], z = values[pair + ROT / 2];
-            y = d < ROT / 2 ? a * c - z * s : a * s + z * c;
+            y = d < ROT / 2 ? a * c - z * sn : a * sn + z * c;
         }
         pooled[std::size_t(b) * ID + d] = y;
         if (pos == 0) dead[d] = y;
-        else pooled[std::size_t(b + 1) * ID + d] = dead[d];
+        else pooled[std::size_t(b + 1) * ID + d] = dd;
         if (d == 0 && pos != 0) *block_pos = rope_pos;
     }
     __syncthreads();
@@ -286,9 +301,9 @@ __device__ __forceinline__ void kv_post_dev(const QsaDecKvPost& a, int n, int n_
         }
         return;
     }
-    if (a.tail_snap != nullptr)
-        for (int i = d; i < (R - 1) * ID; i += THREADS) a.tail_snap[i] = a.tail[i];
-    __syncthreads();
+    // the tail as it was, a thread its own column (it alone writes that column below)
+    if (a.tail_snap != nullptr && d < ID)
+        for (int j = 0; j < R - 1; ++j) a.tail_snap[j * ID + d] = a.tail[j * ID + d];
     for (int t = 0; t < n; ++t) {
         const int pos = __ldg(a.steps + (size_t) t * kStepCount + kStepPos);
         // the slot's rows of the image position table: its rotary positions are staged as the table row, cell + offset
@@ -366,7 +381,7 @@ __global__ void __launch_bounds__(THREADS) kv_post_seg_kernel(QsaDecKvPost a, Qs
 
 template <bool TAB>
 __global__ void __launch_bounds__(THREADS) q_post_kernel(QsaDecQPost a, int n, int n_head, int idx_heads, RopeArgs ra) {
-    q_post_dev<TAB>(a, n, n_head, idx_heads, ra, blockIdx.x);
+    q_post_dev<TAB>(a, n, n_head, idx_heads, ra, blockIdx.x + (a.part == 2 ? n * n_head : 0));
 }
 
 RopeArgs rope_args(const RopeScaling& scaling) {
@@ -443,7 +458,8 @@ void qsa_dec_q_post(const QsaDecQPost& a, int n, const QsaShapes& s, const RopeS
         std::exit(1);
     }
     const RopeArgs ra = rope_args(scaling);
-    const unsigned blocks = (unsigned) (n * (s.n_head + (a.q_idx != nullptr ? s.idx_n_head : 0)));
+    const unsigned blocks = (unsigned) (n * ((a.part != 2 ? s.n_head : 0) + (a.q_idx != nullptr && a.part != 1 ? s.idx_n_head : 0)));
+    if (blocks == 0) return;
     if (ra.rt.cos != nullptr)
         q_post_kernel<true><<<blocks, THREADS, 0, (cudaStream_t) stream>>>(a, n, (int) s.n_head, (int) s.idx_n_head, ra);
     else

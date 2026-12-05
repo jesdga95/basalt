@@ -47,6 +47,23 @@ void advise_hugepages(void* p, uint64_t bytes);
 /// Windows).
 void advise_no_hugepages(void* p, uint64_t bytes);
 
+/// Whether the huge-page hint is held back from (all or part of) a region that is about to be filled (the defrag
+/// policy would stall the fill): what is not hinted fills on base pages, and `collapse_hugepages` gives it its huge
+/// pages afterwards.
+bool hugepage_hint_withheld();
+
+/// What `collapse_hugepages` did.
+enum class Collapse {
+    Done,        ///< the range's 2 MiB parts were collapsed into huge pages (MADV_COLLAPSE)
+    Deferred,    ///< MADV_COLLAPSE is not available: the range is marked MADV_HUGEPAGE for khugepaged to collapse
+    Unavailable  ///< no transparent huge pages here (not Linux, THP off) or the kernel refused
+};
+
+/// Collapses the 2 MiB-aligned part of [p, p + bytes), a filled anonymous region, into transparent huge pages once
+/// its fill is done, so the fill itself never waits on compaction. Blocks while the kernel compacts: call it from a
+/// thread the load does not wait for. Pages the kernel cannot move (pinned for the GPU) stay as they are.
+Collapse collapse_hugepages(void* p, uint64_t bytes);
+
 /// The transparent-hugepage mode named in `line`, one line of /sys/kernel/mm/transparent_hugepage/{defrag,enabled}
 /// ("always defer defer+madvise [madvise] never"): the bracketed token is the mode in effect. Empty when the line
 /// names none.

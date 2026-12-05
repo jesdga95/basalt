@@ -41,6 +41,31 @@ __device__ __forceinline__ float mmvf_warp_sum(float value) {
     return value;
 }
 
+
+// P (a power of two, at most 32) items a lane, each summed over the warp by mmvf_warp_sum's xor tree: the tree's first steps run
+// per item while the items outnumber the lanes' halves, then every step halves the items (each lane keeps one half, sends the
+// other to its xor partner, and adds what comes back), a shuffle an item instead of five.  Every sum adds the same two partial
+// values in the same tree, so each item is bit-identical to mmvf_warp_sum's.  Lane l ends with item (l & (P - 1)).
+template <int P>
+__device__ __forceinline__ float mmvf_warp_scatter(float (&a)[P]) {
+    const int lane = threadIdx.x & 31;
+#pragma unroll
+    for (int off = 16; off >= P; off >>= 1)
+#pragma unroll
+        for (int i = 0; i < P; ++i) a[i] += __shfl_xor_sync(0xffffffffu, a[i], off, 32);
+#pragma unroll
+    for (int half = P / 2; half >= 1; half >>= 1) {
+        const bool up = (lane & half) != 0;
+#pragma unroll
+        for (int i = 0; i < half; ++i) {
+            const float mine = up ? a[i + half] : a[i];
+            const float other = up ? a[i] : a[i + half];
+            a[i] = mine + __shfl_xor_sync(0xffffffffu, other, half, 32);
+        }
+    }
+    return a[0];
+}
+
 template <int BLOCK_SIZE>
 __global__ void bf16_f32_mmvf_kernel(const float* __restrict__ x, const uint16_t* __restrict__ w,
                                     float* __restrict__ y, int n_in) {
@@ -116,42 +141,207 @@ __global__ void bf16_f32_mmvf_multi_kernel(const float* __restrict__ x, int64_t 
             }
         }
     }
-#pragma unroll
-    for (int r = 0; r < R; ++r)
-#pragma unroll
-        for (int k = 0; k < NT; ++k) acc[r][k] = mmvf_warp_sum(acc[r][k]);
+    constexpr int P = R * NT;
+    static_assert(P <= 32 && (P & (P - 1)) == 0, "the items of a block reduce as one warp's scatter");
+    float* flat = &acc[0][0];
+    float sum = mmvf_warp_scatter<P>(*reinterpret_cast<float(*)[P]>(flat));
     if constexpr (BLOCK_SIZE > 32) {
-        if ((t & 31) == 0)
-#pragma unroll
-            for (int r = 0; r < R; ++r)
-#pragma unroll
-                for (int k = 0; k < NT; ++k) partials[r][k][t / 32] = acc[r][k];
+        // lane l holds item l & (P - 1): the first P lanes of a warp write its partials
+        if ((t & 31) < P) (&partials[0][0][0])[((t & 31) * 32) + t / 32] = sum;
         __syncthreads();
+        if (t < 32) {
+            float p[P];
+#pragma unroll
+            for (int i = 0; i < P; ++i) p[i] = (&partials[0][0][0])[i * 32 + t];
+            sum = mmvf_warp_scatter<P>(p);
+        }
+    }
+    if (t < P) {
+        const int r = t / NT, k = t % NT;
+        if (k < n_tok && r0 + r < n_out) y[(size_t) k * ldy + r0 + r] = sum;
+    }
+}
+
+// A warp's P values summed over its 32 lanes as a reduce-scatter: lane l ends with the total of value index (l >> (5 -
+// log2 P)), each total the same tree as the full butterfly of mmvf_warp_sum (pairs at lane distance 16, 8, 4, 2, 1, and
+// a + b is b + a), so the bits are those of P separate mmvf_warp_sums for a shuffle an item instead of five.
+template <int P>
+__device__ __forceinline__ float mmvf_reduce_scatter(float (&v)[P], int lane) {
+    static_assert(P >= 1 && P <= 32 && (P & (P - 1)) == 0, "a power of two up to 32");
+    int o = 16;
+#pragma unroll
+    for (int m = P; m > 1; m >>= 1, o >>= 1) {
+        const bool upper = (lane & o) != 0;
+#pragma unroll
+        for (int i = 0; i < m / 2; ++i) {
+            const float send = upper ? v[i] : v[i + m / 2];
+            const float keep = upper ? v[i + m / 2] : v[i];
+            v[i] = keep + __shfl_xor_sync(0xffffffffu, send, o);
+        }
+    }
+    float x = v[0];
+#pragma unroll
+    for (; o > 0; o >>= 1) x += __shfl_xor_sync(0xffffffffu, x, o);
+    return x;
+}
+
+// bf16_f32_mmvf_multi_kernel<256, 8, *> for n_in == 2048 (four pairs a thread), bit for bit: a block keeps its tile's
+// eight activation rows in registers and walks RB weight rows four at a time (each activation row is read once for RB
+// rows, not once for four), and a group's 32 (row, token) sums leave the warps as one reduce-scatter and a second-stage
+// tree over the eight warps' partials, the arithmetic of the two mmvf_warp_sums of the original (its zero lanes included).
+// x is the launch before's output: no __restrict__, so its loads stay below pdl_wait.
+template <int RB>
+__global__ void __launch_bounds__(256, 2) bf16_f32_mmvf_x2048_kernel(const float* x, int64_t ldx,
+                                                                      const uint16_t* __restrict__ w, float* __restrict__ y,
+                                                                      int64_t ldy, int n_tok, int n_out) {
+    constexpr int NT = 8, PPT = 4, BS = 256, N_IN = 2048;
+    pdl_wait();
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const int k0 = blockIdx.y * NT;
+    x += (size_t) k0 * ldx;
+    y += (size_t) k0 * ldy;
+    n_tok = min(n_tok - k0, NT);
+    float2 in[PPT][NT];
+#pragma unroll
+    for (int ii = 0; ii < PPT; ++ii)
+#pragma unroll
+        for (int k = 0; k < NT; ++k)
+            in[ii][k] = k < n_tok ? reinterpret_cast<const float2*>(x + (size_t) k * ldx)[t + ii * BS] : make_float2(0.f, 0.f);
+    __shared__ float partials[2][32][9];   // [group parity][item][warp], a row of nine: no bank conflicts either way
+    const int rbase = blockIdx.x * RB;
+#pragma unroll 1
+    for (int g = 0; g < RB / 4; ++g) {
+        const int r0 = rbase + g * 4;
+        float acc[32];
+#pragma unroll
+        for (int i = 0; i < 32; ++i) acc[i] = 0.0f;
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            if (r0 + r >= n_out) break;
+            uint32_t wd[PPT];
+#pragma unroll
+            for (int ii = 0; ii < PPT; ++ii) wd[ii] = reinterpret_cast<const uint32_t*>(w + (size_t) (r0 + r) * N_IN)[t + ii * BS];
+#pragma unroll
+            for (int ii = 0; ii < PPT; ++ii) {
+                const float w0 = f32_from_bf16((uint16_t) wd[ii]), w1 = f32_from_bf16((uint16_t) (wd[ii] >> 16));
+#pragma unroll
+                for (int k = 0; k < NT; ++k) {
+                    acc[r * NT + k] = __fmaf_rn(w0, in[ii][k].x, acc[r * NT + k]);
+                    acc[r * NT + k] = __fmaf_rn(w1, in[ii][k].y, acc[r * NT + k]);
+                }
+            }
+        }
+        float* const pb = &partials[g & 1][0][0];
+        pb[lane * 9 + warp] = mmvf_reduce_scatter<32>(acc, lane);   // lane l: item l's total over this warp
+        __syncthreads();
+        if (warp == 0) {
+            // the original's second warp sum over partials[0..31] (warps 0..7, then zeros): each of the first eight is
+            // added to a zero first, then the xor tree 4, 2, 1
+            float q[8];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) q[i] = pb[lane * 9 + i] + 0.0f;
+            const float e = ((q[0] + q[4]) + (q[2] + q[6])) + ((q[1] + q[5]) + (q[3] + q[7]));
+            const int r = lane >> 3, k = lane & 7;
+            if (k < n_tok && r0 + r < n_out) y[(size_t) k * ldy + r0 + r] = e;
+        }
+    }
+}
+
+// bf16_f32_mmvf_multi_kernel over two matrices of the same input width as one: rows [0, n0) are w0's into y0, rows
+// [n0, n0 + n1) w1's into y1, R rows a block.  Each (row, token) keeps the single-row kernel's order exactly, so every
+// output is bit-identical to its own bf16_f32_mmvf_kernel launch.
+template <int BLOCK_SIZE, int NT, int R>
+__global__ void bf16_f32_mmvf_pair_kernel(const float* __restrict__ x, int64_t ldx, const uint16_t* __restrict__ w0,
+                                         float* __restrict__ y0, int64_t ldy0, int n0, const uint16_t* __restrict__ w1,
+                                         float* __restrict__ y1, int64_t ldy1, int n1, int n_in, int n_tok) {
+    const int t = threadIdx.x;
+    const int r0 = blockIdx.x * R, k0 = blockIdx.y * NT;
+    x += (size_t) k0 * ldx;
+    n_tok = min(n_tok - k0, NT);
+    const int n_out = n0 + n1;
+    const uint32_t* wr[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const int g = min(r0 + r, n_out - 1);
+        wr[r] = reinterpret_cast<const uint32_t*>(g < n0 ? w0 + (size_t) g * n_in : w1 + (size_t) (g - n0) * n_in);
+    }
+    // the weights are constant data: each row's first pair is staged and the rest are pulled into L2 before pdl_wait, so
+    // the rows' bytes arrive during the previous kernel's tail
+    const int npairs = n_in / 2;
+    uint32_t first_weight[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        first_weight[r] = t < npairs ? wr[r][t] : 0u;
+        for (int pair = t + BLOCK_SIZE; pair < npairs; pair += BLOCK_SIZE)
+            asm volatile("prefetch.global.L2 [%0];" ::"l"(wr[r] + pair));
+    }
+    pdl_wait();
+    __shared__ float partials[R][NT][32];
+    if constexpr (BLOCK_SIZE > 32) {
         if (t < 32)
 #pragma unroll
             for (int r = 0; r < R; ++r)
 #pragma unroll
-                for (int k = 0; k < NT; ++k) acc[r][k] = mmvf_warp_sum(partials[r][k][t]);
+                for (int k = 0; k < NT; ++k) partials[r][k][t] = 0.0f;
+        __syncthreads();
     }
-    if (t == 0)
+    float acc[R][NT];
 #pragma unroll
-        for (int r = 0; r < R; ++r)
+    for (int r = 0; r < R; ++r)
 #pragma unroll
-            for (int k = 0; k < NT; ++k)
-                if (k < n_tok && r0 + r < n_out) y[(size_t) k * ldy + r0 + r] = acc[r][k];
-}
-
-int mmvf_block_size(int64_t n_in) {
-    int best = 32;
-    int64_t best_iterations = (n_in + 63) / 64;
-    for (int candidate = 64; candidate <= 256; candidate += 32) {
-        const int64_t iterations = (n_in + 2 * candidate - 1) / (2 * candidate);
-        if (iterations < best_iterations) {
-            best_iterations = iterations;
-            best = candidate;
+        for (int k = 0; k < NT; ++k) acc[r][k] = 0.0f;
+    for (int pair = t; pair < npairs; pair += BLOCK_SIZE) {
+        float2 in[NT];
+#pragma unroll
+        for (int k = 0; k < NT; ++k)
+            in[k] = k < n_tok ? reinterpret_cast<const float2*>(x + (size_t) k * ldx)[pair] : make_float2(0.f, 0.f);
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            if (r0 + r >= n_out) break;
+            const uint32_t weight = pair == t ? first_weight[r] : wr[r][pair];
+            const float a = f32_from_bf16((uint16_t) weight), b = f32_from_bf16((uint16_t) (weight >> 16));
+#pragma unroll
+            for (int k = 0; k < NT; ++k) {
+                acc[r][k] = __fmaf_rn(a, in[k].x, acc[r][k]);
+                acc[r][k] = __fmaf_rn(b, in[k].y, acc[r][k]);
+            }
         }
     }
-    return best;
+    constexpr int P = R * NT;
+    static_assert(P <= 32 && (P & (P - 1)) == 0, "the items of a block reduce as one warp's scatter");
+    float* flat = &acc[0][0];
+    float sum = mmvf_warp_scatter<P>(*reinterpret_cast<float(*)[P]>(flat));
+    if constexpr (BLOCK_SIZE > 32) {
+        if ((t & 31) < P) (&partials[0][0][0])[((t & 31) * 32) + t / 32] = sum;
+        __syncthreads();
+        if (t < 32) {
+            float p[P];
+#pragma unroll
+            for (int i = 0; i < P; ++i) p[i] = (&partials[0][0][0])[i * 32 + t];
+            sum = mmvf_warp_scatter<P>(p);
+        }
+    }
+    if (t < P) {
+        const int r = t / NT, k = t % NT;
+        const int g = r0 + r;
+        if (g < n_out && k < n_tok) {
+            if (g < n0) y0[(size_t) (k0 + k) * ldy0 + g] = sum;
+            else y1[(size_t) (k0 + k) * ldy1 + (g - n0)] = sum;
+        }
+    }
+}
+
+int sm_count() {
+    static int sms[64] = {};
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (dev < 0 || dev >= 64) return 1;
+    if (sms[dev] == 0) {
+        int v = 0;
+        cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, dev);
+        sms[dev] = v > 0 ? v : 1;
+    }
+    return sms[dev];
 }
 
 }  // namespace
@@ -167,6 +357,19 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
     // row read once per block)
     const unsigned tiles = (unsigned) ((n_tok + 7) / 8);
     const int rows = tiles >= 4 ? 4 : tiles > 1 ? 2 : 1;
+    if (tiles >= 2 && n_in == 2048 && mmvf_block_size(n_in) == 256) {
+        // one block a tile of eight tokens and RB weight rows; RB as large as still fills two blocks a SM
+        const int64_t fill = 2 * (int64_t) sm_count();
+        const int rb = ((n_out + 31) / 32) * tiles >= fill ? 32 : ((n_out + 15) / 16) * tiles >= fill ? 16 : 8;
+        const dim3 g2((unsigned) ((n_out + rb - 1) / rb), tiles);
+        if (rb == 32) launch_pdl(bf16_f32_mmvf_x2048_kernel<32>, g2, dim3(256), 0, st, x, ldx, w, y, ldy, n_tok, (int) n_out);
+        else if (rb == 16) launch_pdl(bf16_f32_mmvf_x2048_kernel<16>, g2, dim3(256), 0, st, x, ldx, w, y, ldy, n_tok, (int) n_out);
+        else launch_pdl(bf16_f32_mmvf_x2048_kernel<8>, g2, dim3(256), 0, st, x, ldx, w, y, ldy, n_tok, (int) n_out);
+        const cudaError_t r2 = cudaGetLastError();
+        if (r2 != cudaSuccess)
+            throw std::runtime_error(std::string("bf16_gemv_fp32_mmvf_multi launch: ") + cudaGetErrorString(r2));
+        return;
+    }
     const dim3 grid((unsigned) ((n_out + rows - 1) / rows), tiles);
 #define MMVF_M(N) case N: \
     if (tiles >= 4) launch_pdl(bf16_f32_mmvf_multi_kernel<N, 8, 4>, grid, dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, \
@@ -229,6 +432,44 @@ void bf16_gemv_fp32_mmvf_cols(const float* x, const uint16_t* w, float* y, int64
         else bf16_gemv_fp32_mmvf_multi(x + (size_t) c0 * n_in, n_in, w, y + (size_t) c0 * n_out, n_out, n_in, n_out, nc,
                                        stream);
     }
+}
+
+void bf16_gemv_fp32_mmvf_pair(const float* x, int64_t ldx, const uint16_t* w0, float* y0, int64_t ldy0, int64_t n0,
+                              const uint16_t* w1, float* y1, int64_t ldy1, int64_t n1, int64_t n_in, int n_tok,
+                              void* stream) {
+    if (n_tok < 1 || n_in <= 0 || (n_in & 1) != 0 || n0 < 1 || n1 < 1 || n0 + n1 > std::numeric_limits<int>::max() ||
+        (ldx & 1) != 0 || !x || !w0 || !w1 || !y0 || !y1 || (reinterpret_cast<uintptr_t>(x) & 7u) != 0 ||
+        (reinterpret_cast<uintptr_t>(w0) & 3u) != 0 || (reinterpret_cast<uintptr_t>(w1) & 3u) != 0)
+        throw std::invalid_argument("bf16_gemv_fp32_mmvf_pair: even n_in/ldx, aligned pointers, rows in both");
+    const cudaStream_t st = (cudaStream_t) stream;
+    const int n_out = (int) (n0 + n1);
+    const unsigned tiles = (unsigned) ((n_tok + 7) / 8);
+    // one tile: as few rows a block as keep the launch to one wave; wider windows: the multi kernel's choice
+    const int sms = sm_count();
+    const int rows = tiles >= 4 ? 4 : tiles > 1 ? 2 : n_out <= sms ? 1 : n_out <= 2 * sms ? 2 : 4;
+    const dim3 grid((unsigned) ((n_out + rows - 1) / rows), tiles);
+    const int ni = (int) n_in, n0i = (int) n0, n1i = (int) n1;
+#define MMVF_P(N, NT, R) launch_pdl(bf16_f32_mmvf_pair_kernel<N, NT, R>, grid, dim3(N), 0, st, x, ldx, w0, y0, ldy0, n0i, \
+                                    w1, y1, ldy1, n1i, ni, n_tok)
+#define MMVF_PR(N, NT) \
+    if (rows == 4) MMVF_P(N, NT, 4); \
+    else if (rows == 2) MMVF_P(N, NT, 2); \
+    else MMVF_P(N, NT, 1);
+#define MMVF_PC(N) case N: \
+    if (n_tok == 1) { MMVF_PR(N, 1) } \
+    else if (n_tok <= 4) { MMVF_PR(N, 4) } \
+    else { MMVF_PR(N, 8) } \
+    break
+    switch (mmvf_block_size(n_in)) {
+        MMVF_PC(32); MMVF_PC(64); MMVF_PC(96); MMVF_PC(128);
+        MMVF_PC(160); MMVF_PC(192); MMVF_PC(224); MMVF_PC(256);
+    }
+#undef MMVF_PC
+#undef MMVF_PR
+#undef MMVF_P
+    const cudaError_t result = cudaGetLastError();
+    if (result != cudaSuccess)
+        throw std::runtime_error(std::string("bf16_gemv_fp32_mmvf_pair launch: ") + cudaGetErrorString(result));
 }
 
 }  // namespace basalt::kernels

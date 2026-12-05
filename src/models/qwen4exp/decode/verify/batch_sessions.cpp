@@ -49,6 +49,12 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
         err = "verify: the batch segment staging failed";
         return false;
     }
+    segf_cap_ = (int) std::min<int64_t>(max_t_, S);
+    if (!mapped((size_t) segf_cap_ * sizeof(basalt::kernels::SegRow), (void**) &h_segf_, (void**) &m_segf_)) {
+        err = "verify: the batch segment head staging failed";
+        return false;
+    }
+    for (int i = 0; i < segf_cap_; ++i) { h_segf_[i] = basalt::kernels::SegRow{}; h_segf_[i].j = 1; }
     using namespace basalt::kernels;
     if (!mapped((size_t) (basalt::kernels::kQsaSegMaxRows + kVerifyMaxT) * sizeof(QsaSeg), (void**) &h_qseg_, (void**) &m_qseg_)) {
         err = "verify: the batch QSA table staging failed";
@@ -85,7 +91,8 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
     }
     const uint64_t a = ((uint64_t) S * CB * 4 + 255) & ~255ull;
     const uint64_t b = (a + (uint64_t) S * std::max<int64_t>(nQ, 1) * TS * 4 + 255) & ~255ull;
-    const uint64_t b2 = (b + (uint64_t) max_t_ * sizeof(basalt::kernels::SegRow) + 255) & ~255ull;
+    const uint64_t b1 = (b + (uint64_t) max_t_ * sizeof(basalt::kernels::SegRow) + 255) & ~255ull;
+    const uint64_t b2 = (b1 + (uint64_t) segf_cap_ * sizeof(basalt::kernels::SegRow) + 255) & ~255ull;
     const uint64_t b3 = (b2 + (uint64_t) (basalt::kernels::kQsaSegMaxRows + kVerifyMaxT) * sizeof(QsaSeg) + 255) & ~255ull;
     const uint64_t HSb = (uint64_t) NG_HIST * ple_hc_dim() * sizeof(float);
     const uint64_t b4 = (b3 + (uint64_t) S * sizeof(float*) + 255) & ~255ull;
@@ -98,6 +105,7 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
     commitb_ = (int32_t*) d;
     tail_snap_b_ = (float*) ((uint8_t*) d + a);
     segb_ = (basalt::kernels::SegRow*) ((uint8_t*) d + b);
+    segf_ = (basalt::kernels::SegRow*) ((uint8_t*) d + b1);
     d_qrows_ = (QsaSeg*) ((uint8_t*) d + b2);
     d_qsegs_ = d_qrows_ + basalt::kernels::kQsaSegMaxRows;
     d_ple_slots_ = (float**) ((uint8_t*) d + b3);
@@ -140,7 +148,7 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
     return true;
 }
 
-bool Verifier::bind_session(SessionState* s, std::string& err) {
+bool Verifier::bind_session(SessionState* s, std::string& err, bool fresh) {
     if (s == nullptr || ss_ == nullptr) { err = "verify: bind_session without a session"; return false; }
     if (s == ss_) return true;
     if (!wait_commit(err)) return false;   // the last commit still works on the old session's state
@@ -151,12 +159,16 @@ bool Verifier::bind_session(SessionState* s, std::string& err) {
     std::copy(std::begin(stale_), std::end(stale_), std::begin(cur.stale));
     std::copy(std::begin(stale_nr_), std::end(stale_nr_), std::begin(cur.stale_nr));
     cur.stale_commit = stale_commit_;
-    solo_sets_[ss_] = cur;
+    cur.bound = ++bind_tick_;
+    if (cur.commit != nullptr || std::any_of(std::begin(cur.exec), std::end(cur.exec), [](cudaGraphExec_t e) { return e != nullptr; }) ||
+        std::any_of(std::begin(cur.exec_nr), std::end(cur.exec_nr), [](cudaGraphExec_t e) { return e != nullptr; }))
+        solo_sets_[ss_] = cur;   // (a session that captured nothing keeps no set)
     SoloGraphs nx;
     bool other = false;   // the set is another session's: each graph is pointed at `s` before it runs
     auto it = solo_sets_.find(s);
-    if (it == solo_sets_.end() && s != home_ss_)
-        for (it = solo_sets_.begin(); it != solo_sets_.end() && it->first == home_ss_;) ++it;
+    if (it == solo_sets_.end() && s != home_ss_ && !fresh)   // the least recently bound slot's set
+        for (auto j = solo_sets_.begin(); j != solo_sets_.end(); ++j)
+            if (j->first != home_ss_ && (it == solo_sets_.end() || j->second.bound < it->second.bound)) it = j;
     if (it != solo_sets_.end()) {
         other = it->first != s;
         nx = it->second;
@@ -174,9 +186,15 @@ bool Verifier::bind_session(SessionState* s, std::string& err) {
     return true;
 }
 
-bool Verifier::warm_session(SessionState* s, std::string& err) {
+int Verifier::solo_set_count() const {
+    int n = ss_ != home_ss_ && has_solo_set(ss_) ? 1 : 0;
+    for (const auto& kv : solo_sets_) n += kv.first != home_ss_;
+    return n;
+}
+
+bool Verifier::warm_session(SessionState* s, std::string& err, bool fresh) {
     SessionState* home = ss_;
-    if (!bind_session(s, err)) return false;
+    if (!bind_session(s, err, fresh)) return false;
     refresh_ar();
     bool ok = capture_commit(err);
     for (int T = 1; ok && T <= solo_max_t(); ++T) ok = capture(T, err);

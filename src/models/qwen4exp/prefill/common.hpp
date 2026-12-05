@@ -1,5 +1,7 @@
 #pragma once
 
+#include <initializer_list>
+
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/models/qwen4exp/geometry.hpp"
@@ -72,9 +74,24 @@ constexpr int DQ = 8;
 constexpr int DQB = DQ / 2;        // experts one dequantizer launch covers (one half of the ring)
 inline double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
 
-void up_mix(Gemm& gm, const uint16_t* w_up, const uint16_t* lo16, float* gated, const float* R, const float* rs,
+/// R: the prompt path's BF16 rows or the drafter pass's FP32 rows
+template <class RT>
+void up_mix(Gemm& gm, const uint16_t* w_up, const uint16_t* lo16, float* gated, const RT* R, const float* rs,
             const float* w_norm, float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream);
 const core::WeightRef* need(const core::LayerView& v, const char* suffix, std::string& err);
+/// One output of i8_proj: the weight (its name in the layer, for the error) and where its rows go (ldy 0: the weight's
+/// row count).
+struct I8Proj {
+    const char* suffix;
+    const core::WeightRef* w;
+    void* Y;   ///< FP32, or BF16 with Epilogue::StoreBF16
+    int64_t ldy = 0;
+};
+/// The products of one FP16 X against weights of one input width, from their int8 copies (WeightRef::i8, the pack's
+/// dense_i8 section), X rounded once and one launch; false (nothing run, err set) when one of them has none.
+bool i8_proj(Gemm& gm, const core::LayerView& v, const uint16_t* X, int64_t T, std::initializer_list<I8Proj> outs,
+             std::string& err, prefill::i8::Epilogue epi = prefill::i8::Epilogue::Store);
+/// A projection from its int8 copy; false (err set) when it has none.
 bool native_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,
                  std::string& err, int64_t ldy = 0);
 bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,

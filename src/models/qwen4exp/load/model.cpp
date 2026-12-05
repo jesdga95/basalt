@@ -87,6 +87,12 @@ int model(Context& context) {
         if (!basalt::core::NativeDense::served_names(o.native_shards, true, skip, err)) {
             return fatal_start_error(err);
         }
+        // the projections the pack holds as int8 copies are served from those (meta.dense_i8; an int8-only pack has
+        // no GGUF blocks for them)
+        if (const basalt::core::Json* di = context.model_file->meta().get("dense_i8"))
+            if (const basalt::core::Json* t = di->get("tensors"))
+                for (const auto& kv : t->members)
+                    if (basalt::core::NativeDense::projection_name(kv.first)) skip.insert(kv.first);
         skip.insert("output.weight");
         // a PLE key the dense index holds in BF16 stays in the arena
         if (!basalt::core::NativeDense::keep_unquantized_ple_key(pack_files, skip, err)) {

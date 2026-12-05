@@ -1,6 +1,7 @@
 #include "common.hpp"
 #include "expert_plan.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/platform/compiler.hpp"
 #include "basalt/kernels/elementwise.hpp"
@@ -34,6 +35,7 @@ basalt::kernels::GdnCommitLayers Verifier::commit_gdn_layer(int64_t gdn_index) c
     ga.gate = gate_L_ + (size_t) gdn_index * MT * HV; ga.beta = beta_L_ + (size_t) gdn_index * MT * HV;
     ga.state_stride = gdn_floats; ga.h_stride = (size_t) MT * C; ga.gb_stride = (size_t) MT * HV;
     ga.C = (int) C; ga.h_k = (int) g.ssm_k_heads; ga.h_v = (int) HV; ga.n_keep = commit_;
+    ga.in_place = commit_ + 2 + MT + gdn_index;
     ga.n_layers = 1;
     return ga;
 }
@@ -111,8 +113,9 @@ bool Verifier::capture_commit(std::string& err) {
     bool ok = true;
     try {
         if (prof_on_) gpu_stamp(prof_, (int) (g.n_layers * kProfPer + 3), cm_);
-        copy_i32_from_mapped(commit_, m_commit_, 2 + MT, cm_);
-        gdn_commit_begin(commit_ctl_, m_commit_ + 2 + MT, m_pend_, cm_);
+        const int64_t nG = g.n_gdn_layers();
+        copy_i32_from_mapped(commit_, m_commit_, 2 + MT + nG, cm_);
+        gdn_commit_begin(commit_ctl_, m_commit_ + 2 + MT + nG, m_pend_, cm_);
         int64_t qsa_index = 0;
         for (int64_t l = 0; l < lb_; ++l) qsa_index += is_qsa_layer(g, l) ? 1 : 0;
         {   // every QSA layer's indexer appends in one launch, every GDN layer's replay in another
@@ -160,9 +163,41 @@ bool Verifier::capture_commit(std::string& err) {
 
 void Verifier::set_commit_async(bool on) { g_commit_async = on; }
 
+// a one-row solo window keeps its row, and the window already wrote what the commit graph would: every GDN layer's
+// state and conv history in place (the mid chain), the indexer appends (on the live tail, as the commit's restore and
+// re-append would) and the PLE history (the window's last row)
+bool Verifier::commit_in_window() const {
+    const ModelGeometry& g = *g_;
+    if (last_t_ != 1 || last_batch_ || in_place_run_ < 0 || lazy_on() || gs_split_ || gs_commit_pending_) return false;
+    const std::vector<uint8_t>& ip = in_place_[in_place_run_];
+    int64_t gi = 0;
+    for (int64_t l = 0; l < lb_; ++l) gi += is_qsa_layer(g, l) ? 0 : 1;
+    for (int64_t l = lb_; l < le_; ++l) {
+        if (is_qsa_layer(g, l)) continue;
+        if ((size_t) gi >= ip.size() || ip[(size_t) gi] == 0) return false;
+        ++gi;
+    }
+    return true;
+}
+
+void Verifier::stage_commit(int n_keep) {
+    const int64_t nG = g_->n_gdn_layers();
+    h_commit_[0] = n_keep;
+    h_commit_[1] = n_keep - 1;
+    for (int t = 0; t < max_t_; ++t) h_commit_[2 + t] = t < n_keep ? (int32_t) (last_pos0_ + t) : -1;
+    for (int64_t i = 0; i < nG; ++i)
+        h_commit_[2 + max_t_ + i] = in_place_run_ >= 0 && (size_t) i < in_place_[in_place_run_].size() ? in_place_[in_place_run_][(size_t) i] : 0;
+    if (++commit_epoch_ == 0) ++commit_epoch_;
+    h_commit_[2 + max_t_ + nG] = (int32_t) commit_epoch_;
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+}
+
 bool Verifier::commit_defer(int n_keep, std::string& err) {
     if (!commit_flush(err) || !commit(n_keep, err, 2)) return false;
     commit_deferred_ = n_keep;
+    // the commit follows the window, not the drafts queued behind it on cs_: its graph runs beside them
+    if (cudaEventRecord(ev_commit_go_, cs_) != cudaSuccess) { err = "verify: commit event failed"; return false; }
+    go_recorded_ = true;
     return true;
 }
 
@@ -173,26 +208,49 @@ bool Verifier::commit_flush(std::string& err) {
     return commit(n_keep, err, 1);
 }
 
+bool Verifier::commit_early(std::string& err) {
+    static const bool on = basalt::core::exp_flag("commit_early", 0) != 0;
+    // the previous epoch's graph has read h_commit_ once its begin kernel ran (h_pend_)
+    if (!on || early_ || last_batch_ || last_t_ != 1 || next_ != nullptr || !g_commit_async || gs_split_ ||
+        commit_deferred_ != 0 || commit_exec_ == nullptr || !commit_begun())
+        return true;
+    if (!commit(1, err, 1)) return false;
+    early_ = true;
+    return true;
+}
+
 bool Verifier::commit(int n_keep, std::string& err, int parts) {
     if (!commit_flush(err)) return false;
     const OnDevice on_device(device_);
     if (n_keep < 1 || n_keep > last_t_) { err = "verify: commit count out of range"; return false; }
+    const bool go_recorded = go_recorded_ && (parts & 1);
+    if (parts & 1) go_recorded_ = false;
+    if (early_ && (parts & 1)) {   // the device side went out behind the window (commit_early)
+        early_ = false;
+        if (n_keep != 1) { err = "verify: a one-row window keeps its row"; return false; }
+        parts &= ~1;
+    }
     const Clock::time_point t0 = Clock::now();
-    if (parts & 1) {
+    if ((parts & 1) && commit_in_window()) {   // no commit graph and no epoch: the next window's finisher returns at once
+        if (!g_commit_async || next_ != nullptr) {
+            const cudaError_t se = cudaStreamSynchronize(cs_);
+            if (se != cudaSuccess) { err = std::string("verify: commit: ") + cudaGetErrorString(se); return false; }
+        } else {
+            const cudaError_t re = cudaEventRecord(commit_done_, cs_);
+            if (re != cudaSuccess) { err = std::string("verify: commit event: ") + cudaGetErrorString(re); return false; }
+            commit_pending_ = true;
+        }
+        decode_gaps().mark(4);
+    } else if (parts & 1) {
         if (gs_commit_pending_) {
             const OnDevice on(gs_dev_);
             gs_commit_pending_ = false;
             const cudaError_t pe = gs_commit_done_ != nullptr ? cudaEventSynchronize(gs_commit_done_) : cudaStreamSynchronize(dm_->ps);
             if (pe != cudaSuccess) { err = std::string("verify: peer commit: ") + cudaGetErrorString(pe); return false; }
         }
-        h_commit_[0] = n_keep;
-        h_commit_[1] = n_keep - 1;
-        for (int t = 0; t < max_t_; ++t) h_commit_[2 + t] = t < n_keep ? (int32_t) (last_pos0_ + t) : -1;
-        if (++commit_epoch_ == 0) ++commit_epoch_;
-        h_commit_[2 + max_t_] = (int32_t) commit_epoch_;
-        std::atomic_thread_fence(std::memory_order_seq_cst);
+        stage_commit(n_keep);
         // after the window that produced the rows, on the commit's own stream
-        cudaEventRecord(ev_commit_go_, cs_);
+        if (!go_recorded) cudaEventRecord(ev_commit_go_, cs_);
         cudaStreamWaitEvent(cm_, ev_commit_go_, 0);
         decode_events().record(DecodeEvents::kCommitPre, cm_);
         const cudaError_t le = cudaGraphLaunch(commit_exec_, cm_);

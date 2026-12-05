@@ -119,12 +119,7 @@ bool Verifier::pl_qsa_copy(bool save, std::string& err) {
 bool Verifier::pl_commit_opt(int n_keep, std::string& err) {
     const OnDevice on_device(device_);
     if (n_keep < 1 || n_keep > last_t_) { err = "verify: commit count out of range"; return false; }
-    h_commit_[0] = n_keep;
-    h_commit_[1] = n_keep - 1;
-    for (int t = 0; t < max_t_; ++t) h_commit_[2 + t] = t < n_keep ? (int32_t) (last_pos0_ + t) : -1;
-    if (++commit_epoch_ == 0) ++commit_epoch_;
-    h_commit_[2 + max_t_] = (int32_t) commit_epoch_;
-    std::atomic_thread_fence(std::memory_order_seq_cst);
+    stage_commit(n_keep);
     const cudaError_t le = cudaGraphLaunch(commit_exec_, cs_);
     if (le != cudaSuccess) { err = std::string("verify: commit launch: ") + cudaGetErrorString(le); return false; }
     if (ev_opt_ == nullptr && cudaEventCreateWithFlags(&ev_opt_, cudaEventDisableTiming) != cudaSuccess) {

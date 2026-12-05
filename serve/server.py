@@ -35,6 +35,7 @@ from serve.config import (build_parser, check_engine_flags,  # noqa: E402
                           sampling_defaults_from_config, sampling_items, shared_line, slots_text,
                           start_items, with_spec)
 from serve.engine import process as engine_process  # noqa: E402
+from serve.engine import lifeline  # noqa: E402
 from serve.engine import suspend  # noqa: E402
 from serve.engine.errors import EngineStartError  # noqa: E402
 from serve.engine.image_source import image_sources_of  # noqa: E402
@@ -763,6 +764,9 @@ def main() -> int:
         raise KeyboardInterrupt
     try:
         signal.signal(signal.SIGTERM, on_sigterm)
+        # a shell that starts the server in the background leaves SIGINT ignored, and Python then raises no
+        # KeyboardInterrupt for it: Ctrl+C's path is installed whatever the server inherited
+        signal.signal(signal.SIGINT, signal.default_int_handler)
     except (ValueError, OSError, AttributeError):         # not the main thread
         pass
     rc = 0
@@ -792,9 +796,19 @@ def main() -> int:
                 for s in router.engines:
                     if getattr(s.engine, "proc", None):
                         s.engine.proc.kill()
+            except Exception as exc:                    # an engine that would not end (EngineStuck): the rest still close
+                print(f"[server] warning: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+        # no engine outlives a server that says it stopped: whatever one an engine object no longer holds ends here
+        if lifeline.reap():
+            print("[server] an engine was still running and was ended", file=sys.stderr, flush=True)
         print("[server] stopped", flush=True)
     return rc
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    code = main()
+    # a thread still busy with a late request must not keep a server that has stopped alive
+    exiter = threading.Timer(10.0, os._exit, [code if isinstance(code, int) else 1])
+    exiter.daemon = True
+    exiter.start()
+    sys.exit(code)

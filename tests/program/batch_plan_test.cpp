@@ -362,10 +362,35 @@ int run_batch_plan_test() {
         sim(drift, [](int r) { return r <= 12 ? 2.7 : 4.3; }, 8, 480);
         const auto d = sim(drift, [](int r) { return r <= 12 ? 5.0 : 3.0; }, 8, 960);
         check(d.first < 960 / 2, "GroupPolicy: after the narrow groups turn dear it goes back to one group");
+        // one group's mean is from a past state (a window it was dear in) while the split still pays: the retries reach it again
+        basalt::program::serve::GroupPolicy stale;
+        sim(stale, [](int r) { return r <= 12 ? 2.7 : 4.3; }, 8, 480);
+        const auto sl = sim(stale, [](int r) { return r <= 12 ? 3.0 : 2.0; }, 8, 960);
+        check(sl.first < 960 / 2, "GroupPolicy: a number the retries skipped over is measured again and one group comes back");
         // a retry that leaves the number it tried clearly behind waits longer before the next: few retries over a long run
         basalt::program::serve::GroupPolicy settled;
         const auto st = sim(settled, [](int r) { return 4.0 - 0.05 * r; }, 8, 2400);
         check(st.first <= 2400 / 24 / 4, "GroupPolicy: retries of a number clearly behind back off");
+        // a run's ramp (its slots joining) measures one group dear in the classes it passes through, which its steady rounds do
+        // not share: the steady class keeps its own means, and the run's steady rounds take one group
+        basalt::program::serve::GroupPolicy ramp;
+        const auto rate = [](int total, int groups) {
+            if (total < 192) return groups == 1 ? 3.1 : groups == 2 ? 4.1 : 3.8;   // narrow rounds: one group dear
+            return groups == 1 ? 5.0 : groups == 2 ? 4.1 : 3.8;
+        };
+        int64_t steady_split = 0;
+        for (int run = 0; run < 3; ++run) {
+            for (int i = 0; i < 700; ++i) {   // ramp of 100 rounds, then steady
+                const int total = i < 100 ? 60 + i * 2 : 240;
+                const Rows rows(30, std::max(2, total / 30));
+                const Groups g = ramp.groups(rows, 512, 64);
+                int rr = 0;
+                for (const int x : rows) rr += x;
+                ramp.observe_round(rr, (double) rr / rate(rr, (int) g.size()));
+                if (run > 0 && i >= 300) steady_split += g.size() > 1;
+            }
+        }
+        check(steady_split < 2 * 400 / 8, "GroupPolicy: a run's ramp does not keep its steady rounds in a split");
         // every window is in exactly one group within the cap
         basalt::program::serve::GroupPolicy any;
         bool all_sound = true;
