@@ -117,6 +117,11 @@ struct GatherGroup {
 bool gather_native_group(const GatherGroup& g, size_t up_off, size_t gate_bytes, size_t down_off, size_t d_bytes,
                          void* gu_dst, size_t gu_stride, void* d_dst, size_t d_stride, void* stream,
                          size_t tail_off = 0, void* tail_dst = nullptr, size_t up_bytes = 0);
+/// The MMQ group's experts [first, n) read in place (Product::w_ptrs): expert q's gate matrix pointer to ptrs[q], its up
+/// matrix's (+up_off) to ptrs[kGatherGroupMax + q] and its down matrix's (+down_off) to ptrs[2 kGatherGroupMax + q], in ONE
+/// launch.  With `tail_dst`, expert q's 16-byte scale tail (at +tail_off in its blob) goes to tail_dst + 16 q.
+void point_group(const GatherGroup& g, size_t up_off, size_t down_off, const void** ptrs, void* stream,
+                 size_t tail_off = 0, void* tail_dst = nullptr);
 /// A the engine-pack Q2_0 expert blob (codes and fp16 scales in separate planes, gate/up rows interleaved) into GGUF
 /// Q2_0 blocks: gate/up [1280, 2560] at `gu_dst` (rows stay interleaved), down [2560, 640] at `d_dst`.  Same values.
 void gather_q2(const uint8_t* blob, void* gu_dst, void* d_dst, void* stream);

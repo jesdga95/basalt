@@ -349,6 +349,31 @@ bool gather_native_group(const GatherGroup& g, size_t up_off, size_t gate_bytes,
     return true;
 }
 
+struct PointArgs {
+    const uint8_t* blob[kGatherGroupMax];
+};
+__global__ void point_group_kernel(PointArgs pa, int first, int n, size_t up_off, size_t down_off, const void** ptrs,
+                                   size_t tail_off, uint8_t* tail_dst) {
+    const int q = first + (int) threadIdx.x;
+    if (q >= n) return;
+    const uint8_t* b = pa.blob[q];
+    ptrs[q] = b;
+    ptrs[kGatherGroupMax + q] = b + up_off;
+    ptrs[2 * kGatherGroupMax + q] = b + down_off;
+    if (tail_dst != nullptr)
+        for (int i = 0; i < 16; ++i) tail_dst[16 * q + i] = b[tail_off + i];
+}
+
+void point_group(const GatherGroup& g, size_t up_off, size_t down_off, const void** ptrs, void* stream, size_t tail_off,
+                 void* tail_dst) {
+    if (g.n <= g.first) return;
+    PointArgs pa{};
+    for (int q = g.first; q < g.n; ++q) pa.blob[q] = g.blob[q];
+    point_group_kernel<<<1, kGatherGroupMax, 0, (cudaStream_t) stream>>>(pa, g.first, g.n, up_off, down_off, ptrs, tail_off,
+                                                                         (uint8_t*) tail_dst);
+    ck(cudaGetLastError(), "point_group");
+}
+
 void gather_q2(const uint8_t* blob, void* gu_dst, void* d_dst, void* stream) {
     q2_kernel<<<blocks(1280LL * 40 + 2560LL * 10), 256, 0, (cudaStream_t) stream>>>(blob, (uint16_t*) gu_dst,
                                                                                          (uint16_t*) d_dst);
