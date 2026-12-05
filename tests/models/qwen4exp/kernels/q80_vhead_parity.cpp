@@ -77,7 +77,7 @@ bool same_bits(float a, float b) { return std::memcmp(&a, &b, 4) == 0; }
 // The wide exact pass (q80p_mmvq past 8 columns) against native_mmvq one column at a time, bitwise: random Q8_0 rows of
 // n_in, the window's columns at several widths. Returns 1 on a difference.
 int wide_check(int n_in, int rows, cudaStream_t s) {
-    constexpr int kCols = 96;
+    constexpr int kCols = 224;
     const int nb = n_in / 32;
     const size_t rb = (size_t) nb * kBlk;
     std::mt19937 rng(7 + n_in);
@@ -111,7 +111,7 @@ int wide_check(int n_in, int rows, cudaStream_t s) {
     std::vector<float> one((size_t) kCols * rows), got(one.size());
     ck(cudaMemcpyAsync(one.data(), y0, one.size() * 4, cudaMemcpyDeviceToHost, s), "wide one");
     int fail = 0;
-    for (const int nc : {9, 16, 17, 40, 96}) {
+    for (const int nc : {9, 16, 17, 40, 96, 224}) {
         ck(cudaMemsetAsync(y1, 0xff, (size_t) kCols * rows * 4, s), "wide clear");
         k::q80p_mmvq(wp, xq, y1, n_in, rows, nc, s);
         ck(cudaMemcpyAsync(got.data(), y1, (size_t) nc * rows * 4, cudaMemcpyDeviceToHost, s), "wide got");
@@ -124,7 +124,7 @@ int wide_check(int n_in, int rows, cudaStream_t s) {
     if (std::getenv("WIDE_TIME")) {   // the wide pass against 8-column launches, over a head too big for L2
         cudaEvent_t e0, e1;
         cudaEventCreate(&e0); cudaEventCreate(&e1);
-        for (const int nc : {16, 32, 64, 96}) {
+        for (const int nc : {16, 32, 64, 96, 224}) {
             float tw = 0, tt = 0;
             for (int rep = 0; rep < 2; ++rep) {
                 cudaEventRecord(e0, s);
@@ -187,6 +187,7 @@ int main(int argc, char** argv) {
     }
     cudaStream_t s;
     ck(cudaStreamCreate(&s), "stream");
+    if (std::getenv("WIDE_ONLY")) return wide_check(2048, rows, s);
     void *w8 = nullptr, *wp = nullptr, *xq = nullptr, *scratch = nullptr;
     float *xf = nullptr, *y0 = nullptr, *y1 = nullptr;
     int* kd = nullptr;
