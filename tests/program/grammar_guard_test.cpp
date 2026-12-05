@@ -1,6 +1,7 @@
 // tests/program/grammar_guard_test.cpp - the pack vocabulary reader and the per-request window check (CPU only).
 #include "tool_form_fixture.hpp"
 #include "basalt/program/grammar/guard.hpp"
+#include "basalt/program/qwen_forms.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -70,6 +71,41 @@ struct Draws {
         return [this](std::vector<float>& lg) { lg = logits; return true; };
     }
 };
+
+// A vocabulary of one token per printable ASCII character and newline (ids 0..95, newline last), then
+// 96 <tool_call>, 97 </tool_call> (added tokens) and 98 <|im_end|>.
+static PackVocab load_chars() {
+    std::string vocab = "{", types = "[";
+    for (int c = 32; c < 127; ++c) {
+        std::string key = c == ' ' ? "\xC4\xA0" : std::string(1, (char) c);
+        if (c == '"' || c == '\\') key = "\\" + key;
+        vocab += "\"" + key + "\": " + std::to_string(c - 32) + ", ";
+        types += "1, ";
+    }
+    vocab += "\"\xC4\x8A\": 95, \"<tool_call>\": 96, \"</tool_call>\": 97, \"<|im_end|>\": 98}";
+    types += "1, 4, 4, 3]";
+    PackVocab pv;
+    std::string err;
+    CHECK(vocab_from_pack(vocab, types, 99, {98}, pv, err));
+    return pv;
+}
+
+// `text` in load_chars' ids, the call tags as their own tokens
+static std::vector<int32_t> char_ids(const std::string& text) {
+    std::vector<int32_t> out;
+    for (size_t i = 0; i < text.size();) {
+        if (text.compare(i, 11, "<tool_call>") == 0) { out.push_back(96); i += 11; continue; }
+        if (text.compare(i, 12, "</tool_call>") == 0) { out.push_back(97); i += 12; continue; }
+        out.push_back(text[i] == '\n' ? 95 : (int32_t) text[i] - 32);
+        ++i;
+    }
+    return out;
+}
+
+static int scan_text(Guard& g, const std::string& text) {
+    const std::vector<int32_t> ids = char_ids(text);
+    return g.scan(ids.data(), (int) ids.size(), 0);
+}
 
 int run_grammar_guard_test() {
     set_test_tool_form();
@@ -295,6 +331,38 @@ int run_grammar_guard_test() {
                       nullptr, 0, err));
         const int32_t mid[] = {5, 7, 10, 6};
         CHECK(k.scan(mid, 4, 0) == 3);
+    }
+    {   // "think": false in a reply of think tags: the grammar holds the reply from its first token and <think> never opens
+        const std::string tools_off = R"({"kind":"tools","tools":[{"type":"function","function":{"name":"f",)"
+            R"("parameters":{"type":"object","properties":{"flag":{"type":"boolean"}},"required":["flag"]}}}],)"
+            R"("tool_choice":"auto","think":false})";
+        Guard g(pv);
+        CHECK(g.begin(tools_off, nullptr, 0, err) && g.on());
+        const int32_t text_then_think[] = {12, 9, 6};
+        CHECK(g.scan(text_then_think, 3, 0) == 2);
+        std::vector<float> user(pv.vocab->size(), 0.0f);
+        Draws d{{12}, {}, {}};
+        int32_t tok = -1;
+        CHECK(g.redraw(user, d.draw(), d.read(), tok) == Redraw::drawn && tok == 12);
+        CHECK(std::isinf(d.masks[0][6]) && !std::isinf(d.masks[0][12]));
+        Guard on(pv);   // thinking on: the tag is the model's to write
+        CHECK(on.begin(kTools, nullptr, 0, err));
+        CHECK(on.scan(text_then_think, 3, 0) == -1);
+        Guard j(pv);    // a JSON answer: a prompt that ends inside a thinking block does not hold it back
+        const int64_t open_prompt[] = {9, 6, 10};
+        CHECK(j.begin(R"({"kind":"json_object","think":false})", open_prompt, 3, err));
+        const int32_t free_text[] = {12};
+        CHECK(j.scan(free_text, 1, 0) == 0);
+        Guard t(pv);    // no grammar: only the tag is refused
+        CHECK(t.begin(R"({"kind":"text","calls":true,"think":false})", nullptr, 0, err) && t.on());
+        CHECK(t.scan(text_then_think, 3, 0) == 2);
+        // the tag as a control token (a vocabulary whose think tags are not text)
+        PackVocab cv;
+        CHECK(vocab_from_pack(kVocab, "[1, 1, 1, 1, 1, 1, 3, 3, 3, 1, 1, 4, 1]", 14, {8}, cv, err));
+        CHECK(cv.think_open == 6 && cv.vocab->bytes(6).empty());
+        Guard c(cv);
+        CHECK(c.begin(tools_off, nullptr, 0, err));
+        CHECK(c.scan(text_then_think, 3, 0) == 2);
     }
     {   // tool_choice none: no grammar, the guard stays off
         Guard g(pv);
@@ -731,6 +799,36 @@ int run_grammar_guard_test() {
         }
         set_tool_form(saved_tf);
         set_reply_form(saved_rf);
+    }
+    {   // Qwen's calls: the grammar starts where a call does, a <tool_call> followed by its <function=; prose that
+        // quotes the tag stays free text
+        const ToolForm saved_tf = tool_form();
+        basalt::program::grammar::set_tool_form(basalt::program::qwen_tool_form());
+        const PackVocab cv = load_chars();
+        std::string err;
+        const std::string tools =
+            R"({"kind":"tools","tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object",)"
+            R"("properties":{"flag":{"type":"boolean"}},"required":["flag"]}}}],"tool_choice":"auto"})";
+        for (const char* prose : {"The model emits <tool_call> when it wants a tool.",
+                                  "It starts with\n<tool_call>\nand ends with </tool_call>.",
+                                  "Write `<tool_call>` then the function."}) {
+            Guard g(cv);
+            CHECK(g.begin(tools, nullptr, 0, err) && g.on());
+            CHECK(scan_text(g, prose) == -1);
+        }
+        Guard ok(cv);
+        CHECK(ok.begin(tools, nullptr, 0, err));
+        CHECK(scan_text(ok, "Sure.\n\n<tool_call>\n<function=f>\n<parameter=flag>\ntrue\n</parameter>\n</function>\n"
+                            "</tool_call>") == -1);
+        Guard bad(cv);   // a real call is held to its schema
+        CHECK(bad.begin(tools, nullptr, 0, err));
+        const std::string call = "Sure.\n\n<tool_call>\n<function=f>\n<parameter=flag>\nmaybe";
+        CHECK(scan_text(bad, call) == (int) char_ids(call).size() - 5);
+        Guard name(cv);
+        CHECK(name.begin(tools, nullptr, 0, err));
+        const std::string other = "<tool_call>\n<function=g";
+        CHECK(scan_text(name, other) == (int) char_ids(other).size() - 1);
+        set_tool_form(saved_tf);
     }
     if (g_fail == 0) std::printf("grammar_guard_test: ok\n");
     return g_fail == 0 ? 0 : 1;

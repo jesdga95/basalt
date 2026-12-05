@@ -158,6 +158,9 @@ public:
     int max_t() const { return max_t_; }
     /// The rows of one solo window (a single sequence's): the graphs of those are captured for 1..solo_max_t().
     int solo_max_t() const { return max_t_ < basalt::kernels::kVerifySegMaxT ? max_t_ : basalt::kernels::kVerifySegMaxT; }
+    /// The rows of a batch window the device-planned MoE tail holds (0: the tail is off; a window of more rows plans its
+    /// experts on the host).
+    int dm_rows() const { return dm_ != nullptr ? dm_rows_ : 0; }
     /// The stream its windows and commits run on.
     cudaStream_t stream() const { return cs_; }
 
@@ -281,8 +284,14 @@ public:
     bool landed_need(uint32_t round, std::string& err);
     /// `f` runs on the calling thread of the next `run`, right after the window's graph is launched.
     void set_post_launch(std::function<void()> f) { post_launch_ = std::move(f); }
+    /// hands it over (empty if none) to run elsewhere: the next `run` no longer sees it
+    std::function<void()> take_post_launch() {
+        std::function<void()> f = std::move(post_launch_);
+        post_launch_ = nullptr;
+        return f;
+    }
     /// runs it now if no window has since (a request ending)
-    void flush_post_launch() { if (post_launch_) { auto f = std::move(post_launch_); post_launch_ = nullptr; f(); } }
+    void flush_post_launch() { if (auto f = take_post_launch()) f(); }
     /// `f` runs on the calling thread of the next `run`, once the host has served the last layer's ring (every routed
     /// entry of the window has been counted) and before the window's end is awaited.
     void set_served_hook(std::function<void()> f) { served_hook_ = std::move(f); }
@@ -330,6 +339,11 @@ public:
         }
         if (next_) next_->set_slot_rope_offset(slot, offset);
     }
+    /// The solo windows' offset into the same table (the bound slot's): their rows rotate by table rows `offset + cell`.
+    void set_solo_rope_offset(int32_t offset) {
+        solo_rope_off_ = offset;
+        if (next_) next_->set_solo_rope_offset(offset);
+    }
     void set_slot_sampling(int slot, const basalt::kernels::SamplerParams& sp) {
         if (slot >= 0 && slot < (int) slot_sp_.size()) slot_sp_[(size_t) slot] = sp;
         if (next_) next_->set_slot_sampling(slot, sp);
@@ -373,6 +387,13 @@ public:
     /// The next window's graph on this verifier waits for `e` (then it forgets it): work on the same card it must not
     /// overlap, such as the drafter's chain.
     void set_wait_event(cudaEvent_t e) { wait_ev_ = e; }
+    /// The block drafter's taps: once the attention read of layer l + 1 has completed layer l (one of `layers`, slot k),
+    /// the mean of each window row's streams goes to taps + r * ld + k * n_embd.  Set before the windows are captured.
+    void set_dflash2_taps(float* taps, int64_t ld, std::vector<int> layers) {
+        df_taps_ = taps;
+        df_ld_ = ld;
+        df_layers_ = std::move(layers);
+    }
     static uint64_t pair_snapshot_bytes(const ModelGeometry& g, const SessionState& ss, int64_t lb, int64_t le);
     /// `guess` runs once this window's stage 0 has served its last ring: it writes the next window's tokens to `tokb` and
     /// returns their count, or 0 for no guess (then this is `run`).  `tb` gets that count.
@@ -408,6 +429,7 @@ private:
     basalt::kernels::cpu::ExpertPool* warm_pool_ = nullptr;
     ExpertSource* warm_src_ = nullptr;
     DecMoe* dm_ = nullptr;   // the device-planned MoE tail (null: off)
+    int dm_rows_ = 0;        // the rows of a window it holds
     bool dm_init(std::string& err);
     // the head split by vocabulary with the peer card, when the peer streams its rows faster than CUDA0 does
     void hs_init();
@@ -458,6 +480,9 @@ private:
     } fl_;
     // the pair's snapshot and optimistic commit
     void* pair_snap_ = nullptr;
+    float* df_taps_ = nullptr;   ///< set_dflash2_taps
+    int64_t df_ld_ = 0;
+    std::vector<int> df_layers_;
     cudaEvent_t wait_ev_ = nullptr;
     cudaEvent_t ev_opt_ = nullptr;         ///< recorded behind an optimistic commit
     int64_t snap_pos0_ = 0;
@@ -493,6 +518,7 @@ private:
     bool instantiate_batch(cudaGraphExec_t& ex, cudaGraph_t graph, std::string& err, bool priority = false);
     std::vector<basalt::kernels::SamplerParams> slot_sp_;
     std::vector<int32_t> slot_rope_off_;
+    int32_t solo_rope_off_ = 0;
     bool sample_rows(int S, std::string& err);   ///< the sampled slots' rows of the last batch window
     int32_t* h_commitb_ = nullptr; int32_t* m_commitb_ = nullptr;   // per slot [1, 0, pos, -1 ..], stride 2 + max_t
     int32_t* commitb_ = nullptr;
@@ -680,6 +706,7 @@ private:
     uint8_t* sh_xq_ = nullptr;                                // T columns of q8_1 for shared expert branch
     float *qkv_L_ = nullptr, *h_L_ = nullptr, *gate_L_ = nullptr, *beta_L_ = nullptr;   // per GDN layer
     float *z_ = nullptr, *y_ = nullptr;
+    float* gab_ = nullptr;                                    // a batch window's GDN gates: alpha [T][HV], then beta
     float *qfull_ = nullptr, *qcur_ = nullptr, *kcur_ = nullptr, *vcur_ = nullptr, *idx_raw_L_ = nullptr;
     float *qidx_ = nullptr, *scores_ = nullptr, *attn_ = nullptr, *attn32_ = nullptr, *attn_scratch_ = nullptr;
     float* tail_snap_ = nullptr;                              // per QSA layer

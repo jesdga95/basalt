@@ -18,7 +18,7 @@ one. It builds on [batched decoding](batching.md): the rounds, the driver and th
   one allocation granule for every granule's worth of positions, not one granule of every cache. A running slot costs its
   region and one granule.
 - **No slot count.** A model whose slots come from its pool returns its most slots from `ModelAdapter::pool_slots` and takes
-  no slot count (it refuses `--batch`, the server's `parallel`). The engine makes up to that many slots, `--max-running` capping
+  no slot count. The engine makes up to that many slots, `--max-running` capping
   them (vLLM's `max_num_seqs`), on one card or several alike, while the pool still holds one conversation of the whole context:
   single-stream context never shrinks for slots. Requests past the slots, or past the pool, queue. A slot's own memory comes
   from the pool when it first holds a position, never at start, so a start's placement (the expert tiers, the RAM floor) is the
@@ -106,8 +106,11 @@ These are the limits a model states today, and why:
 | Qwen3.8-27B with a peer | reads alone (`prefill_window_rows` 0) | the prompt split reads a whole prompt as a pipeline over both cards (two chunks in flight); a grid chunk a call leaves the second card idle |
 | Qwen3.8-27B layer split | no pool: `--max-running N` slots, each with the whole context | each card's sessions hold their own layers' cells; the pool is one card's |
 | Inkling 2 Mini on two cards | reads alone | under a peer a chunk's rows cross to the second card beside the windows' own; the split reads its chunks as a pipeline |
+| Hy4-flash | windows of 64 rows (`batch_rows`); reads alone (`reads_beside` false, `prefill_window_rows` 0) | a window of more rows than a session's own (8) runs on the card's wide buffers, its products in tiles of 8 columns (each row bitwise what it is alone) and its experts asked of the tier once for all its rows (`start_cpu_rows`, `fetch_rows`); the prompt path lends the expert tier and the CPU pool that the windows use |
+| Hy4-flash | a batch window's graphs keyed by a row bucket (multiples of 8) | its layers' graphs are the card's, shared by every slot; the rows past a window's own run the graphs' row-wise kernels and are never read |
 | Qwen3.8-Flash-Next | windows of 64 rows (`batch_rows`); a window of more than 12 rows plans its experts on the host | the device-planned MoE tail (`dec_moe`) holds 12 rows (`kDmCap` entries, one thread an entry); the kernels of 8 columns (`hc_fused`, `dense_tc`, the heads) run a wider window in tiles of 8, each row bitwise what it is alone |
 | Qwen3.8-Flash-Next | reads alone (`reads_beside` false) | the prompt path lends the expert cache's tail and the CPU pool, which the windows use; a peer's prompt split reads a whole part as a pipeline over both cards, which a grid cut for windows between its chunks would restart a chunk at a time (not tried: a decoder waits for a long read) |
+| Qwen4-35B-A3B | windows of 64 rows, as Flash-Next | its hyper-connection reads (`hc8`, at the 2048 widths) run a wider window in tiles of 8 rows, each row bitwise what it is alone |
 | Qwen3.8-Flash-Next, `--kv` q4_0, nvfp4, k8v4 or k8v5 | every slot runs the verifier's solo windows, the slots taking turns (`batch_rows` 0, no `init_slots`) | the segment attention of batch windows reads unrotated INT8 or resident FP16 K/V; the rotated 4-bit and K8Vx formats have no such kernel yet, so their rounds are one window a slot, not one window for the round |
 | Qwen3.8-Flash-Next, `--kv-resident`, `--vram-elastic`, `--gpu-mode split` or a context the elastic base covers | no pool: one slot, `--max-running N` gives N, each holding its whole context (or its resident K/V budget) | the elastic KV maps cells from a shared pool; a resident budget is a fixed per-slot K/V window, and a layer split carves each card's sessions whole |
 

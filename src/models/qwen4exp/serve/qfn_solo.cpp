@@ -103,6 +103,13 @@ Result QfnEngine::solo_window(int b, const basalt::model::DecodeRequest& r) {
         if (!ver.set_logit_bias(v, e)) return {Status::Error, e};
         bias_bound_ = b;
     }
+    {   // the slot's rows of the image position table, as its batch windows read them; a solo request drafts on the
+        // main sequence, which takes the same rows
+        const int32_t ro = vis_rope_offset(b);
+        ver.set_solo_rope_offset(ro);
+        if (pipe_on) ver_b.set_solo_rope_offset(ro);
+        if (mtp_on) mtp.set_rope_offset(mtp.main_store(), ro);
+    }
     drive.d.layers = 0;
     drive.d.experts = 0;
     drive.d.failed = false;
@@ -125,6 +132,8 @@ Result QfnEngine::solo_kept(int keep) {
     std::string e;
     solo_kept_ = keep;
     if (solo_T_ > 1 && solo_own_) solo_cum_.observe(solo_conf_, solo_T_ - 1, keep - 1);
+    // the block drafter's context takes every window's kept rows, drafted after or not
+    if (df_on && !dflash2.commit(0, solo_b_ >= 0 ? solo_b_ : 0, 0, keep, solo_pos_, ver.stream(), e)) return {Status::Error, e};
     if (!ver.commit_defer(keep, e)) return {Status::Error, e};
     return {};
 }
@@ -134,6 +143,7 @@ Result QfnEngine::solo_draft(int32_t anchor, int64_t pos, int n) {
     (void) n;
     std::string e;
     solo_n_ = 0;
+    if (df_on) return solo_draft_block(anchor, pos);
     if (!mtp_on) return {Status::NotImplemented, "this model has no drafter"};
     const int a = solo_kept_ - 1;
     if (pos != solo_pos_ + solo_kept_) return {Status::Error, "qwen4exp: drafts after a window the session did not keep"};
@@ -152,6 +162,21 @@ Result QfnEngine::solo_draft(int32_t anchor, int64_t pos, int n) {
     if (!drafted) return {Status::Error, e};
     if (!flushed || !ver.commit_flush(ce)) return {Status::Error, ce};
     solo_n_ = solo_chain_;
+    return {};
+}
+
+// the block drafter: the window's kept rows join its context, then one block from the anchor
+Result QfnEngine::solo_draft_block(int32_t anchor, int64_t pos) {
+    std::string e, ce;
+    if (pos != solo_pos_ + solo_kept_) return {Status::Error, "qwen4exp: drafts after a window the session did not keep"};
+    const int sess = solo_b_ >= 0 ? solo_b_ : 0;
+    const cudaStream_t s = ver.stream();
+    if (!dflash2.draft(sess, anchor, pos, s, e))
+        return {Status::Error, e};
+    const bool flushed = ver.commit_flush(ce);
+    if (solo_hook_ != nullptr) (*solo_hook_)();
+    if (!flushed) return {Status::Error, ce};
+    solo_n_ = dflash2.take(s, solo_draft_, solo_conf_, basalt::core::kMtpChainMax);
     return {};
 }
 

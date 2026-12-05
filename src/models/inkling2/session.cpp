@@ -1533,6 +1533,12 @@ public:
         }
         return out;
     }
+    double off_card_expert_share() const override {
+        if (!m_.has_spill() || expert_pairs() <= 0) return 0.0;
+        int64_t off = m_.spill().spilled - m_.card_copies();
+        for (int l = 0; l < g_.n_layers; ++l) off -= m_.peer_n(l);
+        return std::clamp((double) off / (double) expert_pairs(), 0.0, 1.0);
+    }
     bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override {
         if (!refresh_tally()) return false;
         map_.take(tally_h_, total, homes, routed);

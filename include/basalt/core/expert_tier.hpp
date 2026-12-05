@@ -154,7 +154,7 @@ struct JoinWord {
 /// a block of layers and the prompt share of those layers.
 class ExpertTier final : public model::PeerHooks {
 public:
-    static constexpr int kMaxK = 384;     ///< distinct experts one lookup holds (a window's rows times their routed experts)
+    static constexpr int kMaxK = 512;     ///< distinct experts one lookup holds (a window's rows times their routed experts, at most a layer's experts)
     static constexpr int kMaxWindow = 8;  ///< rows a Use names (start_cpu_rows / fetch_rows take wider windows)
     static constexpr int kMaxRows = 64;   ///< rows of the widest window the CPU's share quantizes
 
@@ -238,6 +238,8 @@ public:
     /// need to open again (reclaim, then grow) above the floor; 0 when every planned slot is open.
     uint64_t closed_wanted(uint64_t free_bytes) const;
     uint64_t free_floor() const { return free_floor_; }
+    /// --diag-tier-frozen: the start's placement holds, so a cache that grows never takes the tier's slots.
+    bool frozen() const { return s_.diag_tier_frozen; }
 
     /// Called before each token or window. The copies queued during the previous one (promotions, second card exchanges)
     /// land layer by layer: each before its layer's next lookup (`pump`), so what a lookup finds depends only on the
@@ -367,6 +369,8 @@ public:
     int64_t offloaded() const { return fetched_ + peer_hits_; }
     /// Of the CPU's, those read from the file.
     int64_t file_lookups() const { return file_hits_; }
+    /// True when every expert of every layer in this tier currently resides on the main card.
+    bool all_on_main() const;
     /// The experts only the file holds.
     program::ExpertSpill spill() const;
     /// The server's expert map: the sample's pairs of all, each one's home and its lookups since the last call (the first
@@ -498,10 +502,12 @@ private:
     int claims_ = 0;                        ///< copies claimed since the last begin_token (at most claim_cap_)
     int claim_cap_ = 0;                     ///< what this window may claim
     std::atomic<int> window_tokens_{1};     ///< the rows of the window being fetched (begin_token), at least one
-    /// [bus_regime] the bus's share of the misses (core::policy::kBusShare*): where the PCIe bus and the CPU experts
-    /// split a window, learned without a sync from finish_cpu's cudaEventQuery of fetch_ev_ (only with no second card)
+    /// [bus_regime] the bus's share of the misses (core::policy::kBusShare*): where the PCIe bus(es) and the CPU experts
+    /// split a window, learned without a sync from finish_cpu's non-blocking query of fetch_ev_ (and peer fetch_ev_)
     std::atomic<float> bus_share_[core::policy::kBusRegimes] = {{core::policy::kBusShareInit}, {core::policy::kBusShareInit}};
-    std::atomic<bool> fetch_active_{false}; ///< the last fetch started bus copies; finish_cpu observes their event once
+    std::atomic<bool> fetch_active_{false}; ///< the last fetch started bus copies; finish_cpu observes their events once
+    bool fetch_main_ = false;               ///< the last active fetch recorded fetch_ev_ on the main card
+    core::PeerExperts* fetch_peer_ = nullptr; ///< the last active fetch started copies on this peer card (or null)
     cudaStream_t copy_stream_ = nullptr;    ///< promotions, off the token path
     cudaStream_t out_stream_ = nullptr;     ///< the homes they replace, out to RAM beside them
     cudaStream_t fetch_stream_ = nullptr;   ///< copies a layer waits for (high priority)

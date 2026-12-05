@@ -258,6 +258,7 @@ private:
     basalt::core::PoolMultiFn win_pool_fn{};
     void* win_pool_user{};
     std::vector<basalt::core::SessionState> rviews{};
+    std::vector<std::vector<basalt::core::SessionState>> sviews{};   ///< a layer split's later stages' views of a slot's state, per stage and slot
     basalt::core::SessionState* rsp{};
     // A layer split's mid-prompt checkpoints: when the last stage reports a chunk, the earlier ones already read
     // the next, so each stage saves its own part when it reaches a checkpoint position (the same rule as the main card's:
@@ -331,18 +332,26 @@ private:
     std::vector<const float*> row_ptr{};   ///< the prompt path's rows of a picture, by position
 
     // ---- the vision path: pictures' rows, and each slot's rows of the image position table
-    struct VisImg { int32_t start = 0, n = 0, nx = 0, ny = 0; };   ///< a picture's rows [start, start + n) and their grid
+    struct VisImg {   ///< a picture's rows [start, start + n) and their grid
+        int32_t start = 0, n = 0, nx = 0, ny = 0;
+        bool grid() const { return nx > 0 && ny > 0 && (int64_t) nx * ny == n; }
+    };
     struct SlotVision {
         int range = 0;                 ///< the table's rows this slot's rotary positions read (0: the identity rows)
+        int32_t off = 0;               ///< its rotary offset: range * cells with a range, else its pictures' shift
         std::vector<VisImg> imgs;      ///< the pictures in its conversation, by position
     };
-    static constexpr int kVisMaxImages = 32;   ///< pictures a slot's running state names
+    static constexpr int kVisMaxImages = 256;   ///< pictures a slot's running state names
     static constexpr size_t kHeadBytes = 3 * sizeof(int32_t) + (size_t) kVisMaxImages * sizeof(VisImg);
     std::vector<SlotVision> vis_slot{};
     bool embedding_read_ = false;      ///< the read in hand is a picture's rows (its picture is already in the slot's list)
     bool read_no_split_ = false;       ///< the read in hand needs the main card alone (pictures, a slot's own table rows)
     int64_t mrope_cells() const { return o.max_context + 64; }
-    bool vis_set(int b, std::vector<VisImg> imgs, std::string& e);
+    /// slot b's rotary offset into the image position table (SlotVision::off; 0: the identity rows)
+    int32_t vis_rope_offset(int b) const { return mrope_host.empty() ? 0 : vis_slot[(size_t) b].off; }
+    /// The slot's pictures as given. `rows`: a read of picture rows is ahead, so the slot takes a range of the table; else
+    /// it gives its range back and reads the identity rows shifted by its pictures (the rows of every text cell past them).
+    bool vis_set(int b, std::vector<VisImg> imgs, bool rows, std::string& e);
     void vis_select(int b);            ///< the prompt path reads the table rows of slot b (the current device and every stage's)
     void vis_unselect();
     std::vector<VisImg> vis_head_imgs(int b, int64_t pos) const;
@@ -402,6 +411,11 @@ private:
     double ba_ms{};
     JobRunner ba_thr{};   // queues the adaptive copies beside the windows
     bool ba_job{};
+    /// waits for the adaptive copies the worker is queuing: they read the round (xq) and write its results (xq_copy_ok)
+    void ba_join() {
+        if (ba_job) ba_thr.join();
+        ba_job = false;
+    }
     double bt_run{};
     double bt_commit{};
     double bt_wait0{};
@@ -435,7 +449,7 @@ private:
     bool xq_advance(bool wait);
     bool xq_drain();
     void save_profile(const char* why);
-    void make_view(basalt::core::SessionState& v, int b);
+    void make_view(basalt::core::SessionState& v, int b, size_t stage = 0);
     int32_t loan_plan(int64_t live, int64_t& chunk);
     void relend();
     bool home_given_up(int64_t live, std::string& e);
@@ -461,6 +475,7 @@ private:
     bool turns{};   ///< the slots exist but their K/V has no batch kernels: each slot's window is a solo window, in turn
     bool solo() const { return bslot_ss.empty(); }
     bool draft_cells() const { return mtp_on && (batch_spec || solo()); }
+    int df_read_sess = 0;   ///< the block drafter's session a prompt read commits to (its slot)
     basalt::model::Result solo_window(int b, const basalt::model::DecodeRequest& r);
     /// A lone running slot's window on the solo path: binds the slot's view, its draft K/V; false: take a batch window
     const std::function<void()>* solo_hook_ = nullptr;   ///< run once the lone slot's draft kernels are launched
@@ -473,6 +488,7 @@ private:
     bool solo_off_ = false;
     basalt::model::Result solo_kept(int keep);
     basalt::model::Result solo_draft(int32_t anchor, int64_t pos, int n);
+    basalt::model::Result solo_draft_block(int32_t anchor, int64_t pos);
     basalt::model::Result solo_draft_end(int32_t* ids, float* conf, int max_n, int& n);
     basalt::model::Result solo_bias(const float* bias);
     basalt::model::Result slot_bias(int b, const float* bias);

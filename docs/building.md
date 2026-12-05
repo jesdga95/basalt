@@ -54,4 +54,11 @@ Configure with `-DBUILD_TESTING=ON`, build, and run `ctest --test-dir build`.
 - Server tests: `python -m unittest discover -s serve/tests -t .` after `pip install -r requirements-test.txt`.
 - Tokenizer parity: register `tokenizer_parity` with `-DBASALT_TOKENIZER_DIR=<a pack's tokenizer/ directory>`.
 
+A tail over-read is a read past the last byte a tensor owns, and the driver hands out device memory in slabs, so a plain
+`compute-sanitizer --tool memcheck` misses one that lands in a neighbouring allocation's bytes. `tools/run_sanitizer.sh`
+runs a parity test under `--tool memcheck --padding 65536`, which puts a guard band after every allocation, and first
+runs two controls that plant an over-read and must fault: without them a green run proves nothing. The sanitizer returns
+the target's own exit status, so the gate reads the error count the sanitizer prints as well: a target that trips an
+over-read and still exits 0 is not a pass.
+
 `basalt-bench` reads its prompts from `data/bench` (run from the repository root, or pass `--fixtures DIR`).

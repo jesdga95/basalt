@@ -61,6 +61,7 @@ REASONING_CLOSE = "\n</think>\n\n"
 REASONING_WRAP_UP = "\n\nI have thought about this long enough; time to give my answer.\n</think>\n\n"
 # Automatic answer room: thinking leaves the answer max(512, cap // 4) tokens, at most half the cap; a cap below
 # ANSWER_ROOM_MIN_CAP is too small to split and is left as it is.
+GREEDY_DROPS = ("presence_penalty", "frequency_penalty", "repetition_penalty", "penalty_last_n")  # defaults a greedy request skips
 ANSWER_ROOM_MIN_CAP = 32
 ANSWER_RESERVE_MIN = 512
 WRAP_SOFT_MAX = 32          # tokens a budget wrap that stops the engine softly may keep past the budget
@@ -96,7 +97,8 @@ class Service:
         return {"id": self.model, "object": "model", "created": int(self.started_at), "owned_by": "basalt",
                 "status": {"value": value},
                 "asleep": getattr(self.engine, "asleep", False) is True,
-                "meta": {"n_ctx": self.engine.max_context},
+                "meta": {"n_ctx": self.engine.max_context or getattr(self.engine, "known_ctx", 0)
+                         or getattr(self.engine, "configured_ctx", 0)},
                 "architecture": {"input_modalities": ["text", "image"] + (["video"] if self.video_on() else [])
                                  if self.vision is not None else ["text"],
                                  "output_modalities": ["text"]}}
@@ -216,6 +218,7 @@ class Service:
         self.started_at = time.time()
         self.status_lock = threading.Lock()
         self.monitor = Monitor(self)
+        self.accounting = self
         self.live_lock = threading.Lock()               # one combined live line per LIVE_EVERY_S, whichever request is first
         self.live_at = 0.0
         # GPU sharing, all off by default: idle unload seconds, min free VRAM to load, a command run before loading
@@ -231,6 +234,14 @@ class Service:
         self.force_call_on_reopen = False                # tools offered, no call or answer yet, and the model opens a second thinking block: close it and force a call
         self.anthropic_think_unasked = True               # "anthropic_thinking": "on_request" -> False
         self._stop_ids = None
+
+    def share_model_state(self, primary: Service) -> None:
+        """Share request bookkeeping across replicas of one model."""
+        self.accounting = primary
+        self.status_lock = primary.status_lock
+        self.history = primary.history
+        self.monitor = primary.monitor
+        self.request_ctx = primary.request_ctx
 
     def loaded(self) -> bool:
         return not hasattr(self.engine, "alive") or self.engine.alive()
@@ -310,15 +321,43 @@ class Service:
             raise ValueError(f"reasoning_budget_tokens: expected a whole number (0 = none), not {value!r}")
         return value if value > 0 else None
 
-    def answer_budget(self, req, max_new: int, budget: int | None) -> int | None:
-        """Limit thinking to leave answer space; an explicit non-positive request budget opts out."""
+    def with_defaults(self, sampling):
+        """The request's sampling with the server's defaults in the fields it leaves out. A greedy request
+        (temperature 0) takes no default penalty: its own penalties stay, a preset's would still move its argmax."""
+        if not self.sampling_defaults:
+            return sampling
+        req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
+        defaults = self.sampling_defaults
+        temp = req_values.get("temperature")
+        if isinstance(temp, (int, float)) and not isinstance(temp, bool) and temp == 0:
+            defaults = {k: v for k, v in defaults.items() if k not in GREEDY_DROPS}
+        return {**defaults, **req_values}
+
+    def answer_reserve(self, max_new: int) -> int:
+        """The tokens of a thinking reply's cap `max_new` kept for its answer (0: none)."""
         if self.answer_room == "auto":
             if max_new < ANSWER_ROOM_MIN_CAP:
-                return budget
-            reserve = min(max(ANSWER_RESERVE_MIN, max_new // 4), max_new // 2)
-        elif self.answer_room > 0:
-            reserve = min(self.answer_room, max_new - 1)       # thinking keeps at least one token
-        else:
+                return 0
+            return min(max(ANSWER_RESERVE_MIN, max_new // 4), max_new // 2)
+        if self.answer_room > 0:
+            return min(self.answer_room, max_new - 1)          # thinking keeps at least one token
+        return 0
+
+    def wrap_up_cost(self) -> int:
+        """The tokens of the wrap-up the server writes when thinking reaches its budget."""
+        return len(self.tok.encode(self.dialect.reasoning_wrap_up + self.dialect.answer_lead, parse_special=True)) \
+            if self.dialect.reasoning_wrap_up else 0
+
+    def wrap_up_fits(self, max_new: int) -> bool:
+        """Whether a cap `max_new` holds the wrap-up past its answer's reserve; a smaller cap closes the thinking with
+        the bare close."""
+        return max_new - self.answer_reserve(max_new) - self.wrap_up_cost() >= 1
+
+    def answer_budget(self, req, max_new: int, budget: int | None) -> int | None:
+        """Limit thinking to leave answer space; an explicit non-positive request budget opts out. The wrap-up written
+        at the limit is the thinking's: it comes out of the thinking's share, so the answer keeps its whole reserve."""
+        reserve = self.answer_reserve(max_new)
+        if not reserve:
             return budget
         request_budget = self.reasoning_budget(req, use_default=False)
         # None also means an absent field: distinguish it from an explicit opt-out.
@@ -329,6 +368,8 @@ class Service:
         if explicit and request_budget is None:
             return budget
         room = max_new - reserve
+        if self.wrap_up_fits(max_new):
+            room -= self.wrap_up_cost()
         if budget is None or budget > room:
             print(f"[server] thinking budget {room} tokens, output cap {max_new} (answer-room {self.answer_room})",
                   flush=True)
@@ -1065,6 +1106,7 @@ class Service:
 
     def metrics(self, include_slots: bool = False) -> dict:
         """GET /metrics: engine facts, live state, recent requests, hardware and speed history."""
+        account = self.accounting
         with self.status_lock:
             s = dict(self.status)
             if self.live_reqs:                          # parallel: the newest request
@@ -1072,10 +1114,10 @@ class Service:
             # parallel: generating while any slot decodes, though the newest request may still wait or read
             decoding = any(st.get("first_token") is not None for st, _ in self.live_reqs.values())
             hist = list(self.history)
-            totals = {"since": int(self.started_at), "requests": self.requests_done, **self.totals}
+            totals = {"since": int(account.started_at), "requests": account.requests_done, **account.totals}
             from serve.totals import totals_with_cost
-            totals_with_cost(totals, self.cost_input_per_million, self.cost_output_per_million,
-                             self.cost_cache_write_per_million, self.cost_cache_hit_per_million)
+            totals_with_cost(totals, account.cost_input_per_million, account.cost_output_per_million,
+                             account.cost_cache_write_per_million, account.cost_cache_hit_per_million)
         busy = bool(s.get("busy"))
         if self.loading:
             state = "loading"
@@ -1122,7 +1164,7 @@ class Service:
     def prom_snapshot(self) -> dict:
         """Thread-safe snapshot of Prometheus counters and latency histograms."""
         with self.status_lock:
-            return self.prom.snapshot()
+            return self.accounting.prom.snapshot()
 
     def _drop_stale_best(self) -> None:
         """A best is a fact about the engine that produced it: a restarted engine (another model, other flags, a
@@ -1226,7 +1268,7 @@ class Service:
     def render_text(self, messages, tools, kwargs) -> tuple[str, list]:
         """The rendered prompt and the character spans in it where special-token text stays plain text: think tags
         and control-token text inside messages are text; only the template's own are special."""
-        marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals)
+        marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals, self.dialect.strict_literals)
         prompt = self.render_prompt(marked, marked_tools, kwargs)
         if not changed:
             return prompt, []
@@ -1575,19 +1617,19 @@ class Service:
         (serve/api/logprobs.py)."""
         if live is not None:
             live.thinking = bool(thinking)
-        if not thinking and self.dialect.thinks_in_blocks and self.grammar_engine:
-            # the grammar guard lets a reply of blocks think only when the request does: a request without a grammar
-            # gets the one that only forbids thinking
-            spec = (sampling or {}).get(GRAMMAR_KEY)
+        spec = (sampling or {}).get(GRAMMAR_KEY)
+        if not thinking and self.grammar_engine and (self.dialect.thinks_in_blocks or (
+                self.dialect.grammar_bans_thinking and isinstance(spec, dict))):
+            # the grammar guard lets a reply think only when the request does: it holds the reply from its first token
+            # and never opens a thinking block. A reply of blocks without a grammar gets the one that only forbids
+            # thinking
             sampling = {**(sampling or {}), GRAMMAR_KEY: dict(
                 spec if isinstance(spec, dict) else {"kind": "text", "calls": bool(tools)}, think=False)}
         budget = self.reasoning_budget(sampling) if thinking else None
         budget_asked = budget           # the request's own budget, before the answer room
         budget_req = sampling
         budget_ready = False
-        if self.sampling_defaults:     # the request's own fields win
-            req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
-            sampling = {**self.sampling_defaults, **req_values}
+        sampling = self.with_defaults(sampling)
         parser = self.dialect.parser(thinking, tools, stream_tools=stream_tools)
         detok, n, finish = Detokenizer(self.tok), 0, "length"
         lp_channels = LogprobChannels(thinking) if (sampling or {}).get(LOGPROBS_KEY) is not None else None
@@ -1910,7 +1952,7 @@ class Service:
                                     # drains to its own DONE/BDONE and wraps after it (below)
                                     if thought >= budget and not over and not parser.buf and not detok.pending() \
                                             and not (capped and n - n_pass0 >= cap):
-                                        if capped or soft is None or max_new - n < 2 * WRAP_SOFT_MAX:
+                                        if capped or soft is None or max_new - n - self.wrap_up_cost() < 2 * WRAP_SOFT_MAX:
                                             wrap = True
                                             break
                                         # the pass goes on past the budget: the engine stops at its own pace and the
@@ -2031,8 +2073,10 @@ class Service:
                                     return ids, len(ids), ids + self.tok.encode(force, parse_special=True)
                                 return [], 0, self.tok.encode(text + (force or self.dialect.answer_lead), parse_special=True)
                             close_ids, close_n, extra = closing(close)
-                            if close != self.dialect.reasoning_close and max_new - n - len(extra) < 1:
-                                close_ids, close_n, extra = closing(self.dialect.reasoning_close)   # the wrap-up must not cost the answer
+                            if close != self.dialect.reasoning_close and (
+                                    max_new - n - len(extra) < 1 or not self.wrap_up_fits(max_new)):
+                                # the wrap-up must not cost the answer its room: a small cap closes the thinking plainly
+                                close_ids, close_n, extra = closing(self.dialect.reasoning_close)
                             force = None
                             if max_new - n - len(extra) < 1:
                                 break                   # no room to answer: "length"
@@ -2146,19 +2190,20 @@ class Service:
                                 if last.get("offloaded") is not None and routed else None
                             ssd_share = round(last["file_reads"] / routed, 3) if last.get("file_reads") and routed else None
                             seen = prompt_tokens_seen(len(ids), last)   # less than len(ids) when cancelled mid-read
-                            self.requests_done += 1
+                            account = self.accounting
+                            account.requests_done += 1
                             for key, add in (("prompt", seen), ("reused", last.get("reused") or 0), ("written", n),
                                              ("prompt_ms", last.get("prompt_ms") or 0.0),
                                              ("decode_ms", last.get("decode_ms") or 0.0)):
-                                self.totals[key] += add
-                            self._save_totals()
+                                account.totals[key] += add
+                            account._save_totals()
                             if st.get("slot") is not None:
                                 self.slot_last[st["slot"]] = {"ctx": seen + n, "offered": last.get("drafts_offered"),
                                                               "accepted": last.get("drafts_accepted"), "at": time.time()}
                             ft = st.get("first_token")
                             ttft = ft - st["started"] if ft and st.get("started") else None
                             now_done = time.time()
-                            self.prom.record(
+                            account.prom.record(
                                 finish=finish,
                                 ttft_s=(ft - arrived) if ft else None,
                                 duration_s=now_done - arrived,
@@ -2168,7 +2213,7 @@ class Service:
                             windows, window_tokens = st.get("windows") or 0, st.get("window_tokens") or 0
                             dl = window_tokens / windows if windows else None
                             self.history.append({
-                                "id": f"r_{self.requests_done:04d}", "path": path, "slot": self._slot_of(st),
+                                "id": f"r_{account.requests_done:04d}", "path": path, "slot": self._slot_of(st),
                                 "time": started, "duration_s": round(now_done - started, 1), "finish": finish,
                                 "prompt_tokens": seen, "reused": last.get("reused"), "output_tokens": n,
                                 "prompt_ms": last.get("prompt_ms"),
@@ -2235,8 +2280,7 @@ class Service:
         ("piece", str) per decoded piece, ("ping", None) as heartbeat, ("done", {...}) last (finish,
         completion_tokens, prompt_tokens, reused, timings).  `text` may be a PromptText (the engine tokenizes)
         or a list of ids.  The server's sampling defaults fill the fields the request leaves out, as on the chat path."""
-        if self.sampling_defaults:
-            sampling = {**self.sampling_defaults, **{k: v for k, v in (sampling or {}).items() if v is not None}}
+        sampling = self.with_defaults(sampling)
         par = bool(getattr(self.engine, "batch", 0))
         st = {} if par else self.status
         rate = collections.deque(maxlen=RATE_SAMPLES) if par else self.rate
@@ -2425,11 +2469,13 @@ class Service:
                             ssd_share = round(last["file_reads"] / routed, 3) \
                                 if last.get("file_reads") and routed else None
                             seen = prompt_tokens_seen(len(ids), last)
-                            self.requests_done += 1
+                            account = self.accounting
+                            account.requests_done += 1
                             for key, add in (("prompt", seen), ("reused", last.get("reused") or 0), ("written", n),
                                              ("prompt_ms", last.get("prompt_ms") or 0.0),
                                              ("decode_ms", last.get("decode_ms") or 0.0)):
-                                self.totals[key] += add
+                                account.totals[key] += add
+                            account._save_totals()
                             if st.get("slot") is not None:
                                 self.slot_last[st["slot"]] = {"ctx": seen + n, "offered": last.get("drafts_offered"),
                                                               "accepted": last.get("drafts_accepted"),
@@ -2439,7 +2485,7 @@ class Service:
                             windows, window_tokens = st.get("windows") or 0, st.get("window_tokens") or 0
                             dl = window_tokens / windows if windows else None
                             self.history.append({
-                                "id": f"r_{self.requests_done:04d}", "path": path, "slot": self._slot_of(st),
+                                "id": f"r_{account.requests_done:04d}", "path": path, "slot": self._slot_of(st),
                                 "time": started, "duration_s": round(time.time() - started, 1), "finish": finish,
                                 "prompt_tokens": seen, "reused": last.get("reused"), "output_tokens": n,
                                 "prompt_ms": last.get("prompt_ms"),

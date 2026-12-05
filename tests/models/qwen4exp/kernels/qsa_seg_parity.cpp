@@ -1,8 +1,8 @@
 // tests/models/qwen4exp/kernels/qsa_seg_parity.cpp - the segment variants of the QSA decode chain (qsa_seg.hpp) against the
 // single-sequence kernels run per slot, bitwise: K/V post + indexer appends, query post, block scores, top-k, chunk
 // attention + merge (+ gate and q8_1 rows), and the commit (tail restore + appends), for S in {1,2,5,8} segments of
-// mixed row counts at different positions, segment order shuffled against slot order; INT8 and FP16 pools; then a
-// microbench line per kernel (one segment call vs one call per segment).
+// mixed row counts at different positions (slots with rotary offsets), segment order shuffled against slot order;
+// INT8 and FP16 pools; then a microbench line per kernel (one segment call vs one call per segment).
 //   qsa_seg_parity [iters]
 #include "basalt/models/qwen4exp/kernels/native_qsa_indexer.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
@@ -209,11 +209,12 @@ int main(int argc, char** argv) {
             const int keep = commit_keep ? (int) (rng() % (w.len[j] + 1)) : w.len[j];
             for (int t = 0; t < w.len[j]; ++t) {
                 const int r = w.first[j] + t, p = pos0[w.slot[j]] + t;
+                const int rp = p + (w.slot[j] % 3) * 19;   // the slots' rotary offsets (an image prompt's): 0, 19, 38
                 rows[r] = {w.slot[j], w.first[j], w.len[j], 0};
                 k::qsa_step_fill(hs.data() + r * k::kStepCount, p, S_);
-                for (int h = 0; h < NH; ++h) hq[r * NH + h] = p;
-                for (int h = 0; h < NKV; ++h) hk[r * NKV + h] = p;
-                for (int h = 0; h < IQ; ++h) hi[r * IQ + h] = p;
+                for (int h = 0; h < NH; ++h) hq[r * NH + h] = rp;
+                for (int h = 0; h < NKV; ++h) hk[r * NKV + h] = rp;
+                for (int h = 0; h < IQ; ++h) hi[r * IQ + h] = rp;
                 hc[w.slot[j] * CB + t] = t < keep ? p : -1;
             }
         }
@@ -286,6 +287,7 @@ int main(int argc, char** argv) {
             Slot& x = A[l][w.slot[j]];
             k::QsaCommitLayers qa;
             qa.pos = cpos + w.slot[j] * CB; qa.epsilon = 1e-6f; qa.n_tok = w.len[j]; qa.n_layers = 1;
+            qa.rope_pos = pos_k + (size_t) w.first[j] * NKV; qa.rope_stride = NKV;
             k::QsaCommitLayer& q = qa.layer[0];
             q.raw = raw + (size_t) w.first[j] * ID; q.tail_snap = x.snap; q.gamma = iknorm; q.tail = x.tail;
             q.dead = x.dead; q.pooled = x.pooled; q.block_pos = x.bpos; q.max_cells = MAX_CELLS;
@@ -296,6 +298,7 @@ int main(int argc, char** argv) {
         k::QsaSegCommit c;
         for (int l = 0; l < NL; ++l) { c.layer[l].slots = d_slots[l]; c.layer[l].raw = raw; c.layer[l].gamma = iknorm; }
         c.segs = d_segs; c.pos = cpos; c.pos_stride = CB; c.epsilon = 1e-6f; c.n_layers = NL; c.n_seg = std::min(w.R, NSLOT);
+        c.rope_pos = pos_k; c.rope_stride = NKV;
         k::native_qsa_indexer_commit_seg(c, S_, sc, cs);
     };
     auto cmp = [&](const char* what, size_t d, size_t& tot) {

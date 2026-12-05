@@ -1,4 +1,5 @@
 #include "experts.hpp"
+#include "basalt/core/progress.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
@@ -66,6 +67,7 @@ bool Prefill::Run::Chunk::Experts::fp4_fused() {
             wait_issued(k - 1);
             cudaStreamWaitEvent(m.cs, m.copied[(k - 1) % (size_t) m.ring], 0);
         }
+        core::progress_beat();
         fp4::run_batch(b, m.cs);
         if (k > k0) {
             const int rel = (int) ((k - 1) % (size_t) m.ring);

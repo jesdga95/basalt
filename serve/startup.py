@@ -41,15 +41,16 @@ class Slot:
     error: str | None = None
     svc: object | None = None
     names: list[str] = field(default_factory=list)
+    max_context: int = 0
 
     def answers_to(self, name: str) -> bool:
         return name == self.name or name == self.file or name in self.names
 
 
 class Registry:
-    def __init__(self, entries: list[tuple[str, str]]):
-        """`entries`: (name, model file name) of each configured model, in order."""
-        self.slots = [Slot(name, file) for name, file in entries]
+    def __init__(self, entries: list[tuple[str, str] | tuple[str, str, int]]):
+        """`entries`: (name, model file name[, configured max_context]) of each configured model, in order."""
+        self.slots = [Slot(e[0], e[1], max_context=int(e[2]) if len(e) > 2 else 0) for e in entries]
         self.cv = threading.Condition()
         self.done = False                       # every slot has left `starting`
         self.fatal: str | None = None           # a failure of the whole start, not of one model: the server ends
@@ -110,4 +111,5 @@ class Registry:
     def placeholder(self, slot: Slot, created: float) -> dict:
         """A model row of /v1/models for a slot with no Service: straight from the config, with its state."""
         status = {"value": FAILED, "error": slot.error} if slot.state == FAILED else {"value": STARTING}
-        return {"id": slot.name, "object": "model", "created": int(created), "owned_by": "basalt", "status": status}
+        return {"id": slot.name, "object": "model", "created": int(created), "owned_by": "basalt",
+                "status": status, "meta": {"n_ctx": slot.max_context}}

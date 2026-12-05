@@ -386,7 +386,7 @@ class TestCMakeInvariants(unittest.TestCase):
         cmake = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
         self.assertLess(cmake.index("add_subdirectory(tools/vision)"),
                         cmake.index("basalt_gpu_test(NAME hy4_encoder_parity COMMAND hy4_encoder_parity)"))
-        self.assertLess(cmake.index("find_package(Python3 COMPONENTS Interpreter QUIET)"),
+        self.assertLess(cmake.index("find_package(Python3 3.12 COMPONENTS Interpreter QUIET)"),
                         cmake.index("if(BASALT_STDIN_STOP_MODEL AND Python3_Interpreter_FOUND)"))
         self.assertIn(".venv/Scripts/python.exe", cmake)
         self.assertIn('BASALT_BENCH_BUILD_TYPE="$<CONFIG>"', cmake)

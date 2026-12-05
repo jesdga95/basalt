@@ -70,7 +70,7 @@ public:
     PreTokenizer pretokenizer() const override { return {"glm4", program::tokenizer::pretok_glm4}; }
 
     model::TokenNames token_names() const override {
-        return {{"<|endoftext|>", "<|user|>", "<|observation|>"}, "<|assistant|>", "<|image|>", "<|video|>", ""};
+        return {{"<|endoftext|>", "<|user|>", "<|observation|>"}, "<|assistant|>", "<|image|>", "<|video|>", "", ""};
     }
 
     // The name follows `<tool_call>` with nothing between them, so it is delimited by the `<arg_key>` that opens the

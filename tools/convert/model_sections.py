@@ -638,6 +638,9 @@ def fp8_e4m3_table() -> np.ndarray:
 IQ4_NL_TABLE = np.array([-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113], np.float32)
 PLE_ROW_BLOCK_BYTES = {"iq4_nl": 18, "q8_0": 34}    # a row of `dim` values is dim / 32 of these (90 and 170 at 160)
 PLE_TYPES = {"iq4_nl": ("IQ4_NL", 20), "q8_0": ("Q8_0", 8)}
+# how each PLE row format is reached from a checkpoint's FP8 codes, as the pack's conversion record states it
+PLE_FP8_METHOD = {"q8_0": "blocks of 32 (ggml reference rounding)",
+                  "iq4_nl": "blocks of 32 (nearest codebook entry, d = amax / 127)"}
 
 
 def fp8_rows_to_iq4_nl(raw: np.ndarray, scale: float, chunk: int = 8192) -> bytes:
@@ -712,9 +715,9 @@ def bounded_imap(pool, fn, jobs, depth: int):
 
 class PleFp8:
     """The PLE n-gram table of a checkpoint that stores it as FP8 shards (`...ngram_embedding.shard_K.weight`) with one
-    BF16 or F32 `...ngram_embedding.weight_scale`, as rows of `quant` (Q8_0 by default, IQ4_NL as the engine's own PLE
-    rows are): values are code x scale, re-blocked per 32 values.  A release that consolidates its weight files
-    spreads the shards over several of them; they are gathered by their index."""
+    BF16 or F32 `...ngram_embedding.weight_scale`, as rows of `quant` (Q8_0 by default, IQ4_NL as the engine's own PLE rows
+    are): values are code x scale, re-blocked per 32 values.  A release that consolidates its weight files spreads the
+    shards over several of them; they are gathered by their index."""
 
     def __init__(self, paths, chunk_rows: int = 65536, quant: str = "q8_0", dim: int = PLE_DIM):
         if quant not in PLE_ROW_BLOCK_BYTES:
@@ -769,14 +772,15 @@ class PleFp8:
         if missing:
             raise ConvertError(f"the PLE table lacks shards {missing[:8]} of {max(found) + 1}")
         self.scale = scale
+        self.scale_dtype = scale_dtype
         self.shards = [found[i] for i in range(max(found) + 1)]
         self.rows = sum(r for _, _, r in self.shards)
         self.row_bytes = dim // 32 * PLE_ROW_BLOCK_BYTES[quant]
         self.type_name, self.type_id = PLE_TYPES[quant]
         self.nbytes = self.rows * self.row_bytes
-        self.conversion = {"src_type": "F8_E4M3", "dst_type": self.type_name,
-                           "method": f"fp8 code x per-tensor {scale_dtype} scale, {self.type_name} blocks of 32 "
-                                     "(ggml reference rounding)",
+        self.conversion = {"src_type": "F8_E4M3", "dst_type": self.type_name, "scale_dtype": self.scale_dtype,
+                           "method": f"fp8 code x per-tensor {self.scale_dtype} scale, {self.type_name} "
+                                     f"{PLE_FP8_METHOD[quant]}",
                            "scale": self.scale}
 
     def jobs(self):

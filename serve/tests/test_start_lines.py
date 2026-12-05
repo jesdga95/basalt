@@ -3,6 +3,7 @@ import contextlib
 import io
 import unittest
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 from serve.config import shared_line, with_spec
 
@@ -21,13 +22,14 @@ class StartLines(unittest.TestCase):
 
     def test_load_and_swap_lines(self):
         from serve.router import Router
-        new = SimpleNamespace(model="DeepSeek V4.1 Flash", engine=SimpleNamespace(), load=lambda: None)
-        old = SimpleNamespace(model="Qwen 3.8 FN", swap_out=lambda: None)
-        r = SimpleNamespace(cv=contextlib.nullcontext(), swap={}, current=None, cache=None)
+        new = Mock(model="DeepSeek V4.1 Flash", engine=SimpleNamespace())
+        old = Mock(model="Qwen 3.8 FN")
+        r = Router([old, new])
+        r.swap = {}
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            Router._swap(r, None, new, 1)
-            Router._swap(r, old, new, 0)
+            r._swap(None, new, 1)
+            r._swap(old, new, 0)
         lines = out.getvalue().splitlines()
         self.assertEqual(lines[0], "[server] loading DeepSeek V4.1 Flash (1 waiting)")
         self.assertEqual(lines[2], "[server] swap Qwen 3.8 FN -> DeepSeek V4.1 Flash (0 waiting)")

@@ -132,9 +132,9 @@ bool Guard::begin(const std::string& grammar_json, const int64_t* prompt, size_t
     header_starts_call_ = false;
     RequestGrammar rg = grammar_from_request(grammar_json, err);
     if (!err.empty()) return false;
-    // A reply of blocks that may not think, outside a grammar that holds the block structure: the guard only keeps the
-    // thinking block from opening.
-    ban_think_ = pv_.block_header >= 0 && !rg.think;
+    // A reply that may not think, outside a grammar that holds the block structure: the guard only keeps the thinking
+    // block from opening.
+    ban_think_ = (pv_.block_header >= 0 || pv_.think_open >= 0) && !rg.think;
     call_names_ = rg.call_names;
     must_call_ = rg.must_call;
     first_mask_.clear();
@@ -163,12 +163,12 @@ bool Guard::begin(const std::string& grammar_json, const int64_t* prompt, size_t
     ban_think_ = ban_think_ && !blocks_;   // a grammar of blocks bans thinking through its phases
     phase_ = blocks_ ? Phase::between : Phase::answer;
     // generation starts inside a thinking block when the prompt's last think tag opens one (a reply of blocks: after
-    // the prompt's last block marker)
+    // the prompt's last block marker), unless thinking is off: then the grammar holds the reply from its first token
     thinking_ = false;
     for (size_t i = n_prompt; i-- > 0;) {
         const int64_t t = prompt[i];
         if (t == pv_.think_close) break;
-        if (t == pv_.think_open) { thinking_ = true; break; }
+        if (t == pv_.think_open) { thinking_ = rg.think; break; }
         if (blocks_ && t == pv_.block_header) { phase_ = Phase::opened; break; }
         if (blocks_ && t == pv_.answer_open) { phase_ = Phase::answer; break; }
     }
