@@ -438,6 +438,7 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
     att_scr_ = (float*) dev(sz.att, ok);
     selh_ = (float*) dev(sz.selh, ok);
     mask_x_ = (float*) dev(sz.mask_x, ok);
+    mask_x_set_ = false;
     pairs_ = (float*) dev(sz.pairs, ok);
     hq_ = dev(sz.hq, ok);
     lp_ = (float*) dev(sz.lp, ok);
@@ -478,6 +479,7 @@ bool Dflash2Drafter::bind(const NativeHead* head, int64_t n_vocab, std::string& 
     if (native_embed() == nullptr) { err = "dflash2: the target's embedding is not the native table"; return false; }
     if (sel_rows_ != n_vocab) { err = "dflash2: the selector's vocabulary is not the target's"; return false; }
     head_ = head;
+    mask_x_set_ = false;   // the mask rows again from the embedding bound now
     n_vocab_ = n_vocab;
     n_cols_ = n_vocab;
     bool ok = true;
