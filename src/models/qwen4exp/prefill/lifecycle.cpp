@@ -36,6 +36,11 @@ void Prefill::release() {
     impl_->warm.pending = false;
     const core::OnDevice od(impl_->device);
     if (impl_->cs) cudaStreamSynchronize(impl_->cs);
+    if (df_relay_ != nullptr) {
+        cudaFreeHost(df_relay_);
+        df_relay_ = nullptr;
+        df_relay_rows_ = 0;
+    }
     if (impl_->copy) cudaStreamSynchronize(impl_->copy);
     if (impl_->cpu_s) cudaStreamSynchronize(impl_->cpu_s);
     impl_->peer_stage.release();

@@ -1,7 +1,8 @@
 # GPUs
 
-Three settings say how a run uses its cards. The engine never picks a mode or a cut for you: `gpu-mode` decides, `gpu-share` sets
-the proportions, and a mode the model cannot run, or a card that would hold nothing, is refused with the reason before the load.
+Three settings say how a run uses its cards. `gpu-mode` decides and `gpu-share` sets the proportions. A mode the model
+cannot run, or a card that would hold nothing, is refused with the reason before the load. Qwen4-Exp's serve is the
+exception: a peer run whose KV cache would be pinned becomes a layer split when that split fits ([modes](#modes)).
 
 They mean the same in the server (`"gpu"`, `"gpu-mode"` and `"gpu-share"` in a model entry, or `--gpu`, `--gpu-mode`, `--gpu-share`),
 in `basalt` itself, in `basalt-bench` and in `basalt-probe`. The server also supports `gpu-mode pool`.
@@ -37,6 +38,12 @@ the shares, and checks the model's modes without loading it.
 - **split:** the layers are divided between the cards in order; each card holds its layers' weights and their KV cache and
   recurrent state, and a window or prompt chunk crosses from one card to the next. The cut follows the shares.
 - **tensor:** every layer sharded across the cards. The name is reserved; no model runs it.
+
+Qwen4-Exp (Flash-Next and Qwen4-MoE) is that exception. A serve with an expert profile and `kv-resident` set below the
+context loads as a layer split when that split holds the whole cache in VRAM, drops the resident cap, and logs
+`KV cache stays in VRAM`. A cut that does not fit leaves the peer run and its pinned cache. A card whose host link
+measures under 20 GB/s is not a layer stage, so that peer run stays too. DFlash 2 runs on a split that does happen:
+its taps are relayed to the drafter on the main card.
 
 | Model | peer | split | tensor |
 | --- | --- | --- | --- |

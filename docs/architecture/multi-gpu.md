@@ -1,8 +1,11 @@
 # Several GPUs
 
 How a run uses more than one card, for engine contributors. The user picks the cards and the mode; shared code places the work
-and reports it; each model fills a small contract per mode. The engine never prices or picks a mode, and a card is never left
-idle without the user having named it. Batching is built the same way (see [batching](batching.md)). The user-facing side is
+and reports it; each model fills a small contract per mode. Shared code never prices or picks a mode. Qwen4-Exp's load rewrites
+a peer run into a split when its KV cache would be pinned and a resident split fits
+(`src/models/qwen4exp/load/kv_vram.cpp`). A cut that does not fit leaves the peer run alone, and so does a card whose host
+link measures under 20 GB/s: a layer stage runs on every token, and that card stays a peer. A card is never left idle without
+the user having named it. Batching is built the same way (see [batching](batching.md)). The user-facing side is
 [configuration/gpus.md](../configuration/gpus.md).
 
 ## The settings
@@ -135,9 +138,10 @@ each `peer_room`, takes `peer_spec`, deals it with `deal_peers` (which refuses a
 
 `Blocks` gives each peer a contiguous block of layers and the same number of experts in every layer of it, sized to its room
 (`core::policy::split_by_bytes`), capped at its share when `gpu-share` is given. `Experts` deals one by one, hottest first, each to
-the open peer with the fewest for its share, a peer closing at the first expert that no longer fits (`deal_experts`). Stages are
-cut by `stage_cuts` over `[stage_lo, stage_layers)` from the bandwidth (or given) shares. `peer_drop_stages()` clears the stages
-when their buffers turn out not to fit.
+the open peer with the fewest for its share, a peer closing at the first expert that no longer fits (`deal_experts`). When the
+model gives every peer's measured host link and `gpu-share` is unset, those shares are the links, and a peer that would then
+hold nothing is still refused. Stages are cut by `stage_cuts` over `[stage_lo, stage_layers)` from the bandwidth (or given)
+shares. `peer_drop_stages()` clears the stages when their buffers turn out not to fit.
 
 ### Split
 

@@ -12,6 +12,7 @@
 #include "basalt/platform/compiler.hpp"
 #include "basalt/platform/file.hpp"
 #include "context.hpp"
+#include "kv_vram.hpp"
 #include "../../../program/generate/run.hpp"
 #include "models/qwen4exp/adapter.hpp"
 #include "models/qwen4exp/meta.hpp"
@@ -62,13 +63,13 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         if (dense_pack && !srcs.experts.empty())
             return fatal_start_error(o.model + " is a dense model (no expert_count) and has an experts section");
         const bool has_mtp = !srcs.mtp_dense.empty() && !srcs.mtp_dense_index.empty() && !srcs.mtp_experts.empty();
-        // the pack's block drafter on one card (its taps are read on the card that runs the whole stack), the MTP with
-        // several cards or when --drafter mtp asks for it; --drafter dflash2 also takes the block drafter beside a peer
+        // the pack's block drafter on one card, and with several cards when --drafter dflash2 asks for it (a layer
+        // split relays its taps to the main card); the MTP otherwise, and when --drafter mtp asks for it
         const bool one_card = o.gpus.mode == basalt::program::GpuMode::One;
-        const bool block = !srcs.dflash2.empty() && o.gpus.mode != basalt::program::GpuMode::Split &&
+        const bool block = !srcs.dflash2.empty() &&
                            (o.drafter == "dflash2" || (o.drafter.empty() && (one_card || !has_mtp)));
-        if (o.drafter == "dflash2" && !block)
-            return fatal_start_error(o.model + (srcs.dflash2.empty() ? " has no dflash2 section" : ": --drafter dflash2 runs without a layer split"));
+        if (o.drafter == "dflash2" && srcs.dflash2.empty())
+            return fatal_start_error(o.model + " has no dflash2 section");
         if (o.drafter == "mtp" && !has_mtp) return fatal_start_error(o.model + " has no MTP drafter");
         if (block) o.dflash2 = o.model;
         else if (has_mtp) o.mtp = o.model;
@@ -105,6 +106,9 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     }
     const basalt::core::PackFiles pack_files = basalt::core::PackFiles::from(srcs);
     const basalt::core::ExpertFiles expert_files = basalt::core::ExpertFiles::from(srcs);
+    // A peer run whose cache would be pinned becomes a layer split when the cards can hold that cache resident. Before
+    // split_mode is read, so the rest of the load sees the split and never arms the peer tier.
+    engine_local::hold_kv_in_vram(o, pack_files, dense_pack);
     // ---- two or more cards: what they do together is the user's gpu-mode (one card: nothing to choose, and no other card is
     // touched). Peer: the cards after the main one hold the expert tier and read prompt stages; split: they run the later
     // layers, cut by the shares once the weights' sizes are known (layer_plan).

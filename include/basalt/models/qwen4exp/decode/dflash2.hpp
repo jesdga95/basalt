@@ -133,6 +133,7 @@ private:
     void* dev(size_t bytes, bool& ok);
 
     Dflash2Config c_;
+    int device_ = 0;   ///< load's device: a layer split's prompt thread is on the last card
     int64_t n_embd_ = 0, n_vocab_ = 0, cap_ = 0;
     std::vector<void*> allocs_;
     uint8_t* w_ = nullptr;   // BF16 weights: the section's bytes on the device

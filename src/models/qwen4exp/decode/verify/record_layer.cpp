@@ -193,9 +193,12 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     stamp(l, 1);
     // the block drafter's taps of layer l - 1: layer l's block input (the hc read's mixed rows), what the drafter was
     // trained on
-    for (size_t k = 0; k < v_.df_layers_.size() && v_.df_taps_ != nullptr; ++k)
+    // another card's taps land in df_local_ (this device): a captured window cannot copy onto the drafter's card
+    float* const taps = v_.df_local_ != nullptr ? v_.df_local_ : v_.df_taps_;
+    const int64_t tap_ld = v_.df_local_ != nullptr ? v_.df_local_ld_ : v_.df_ld_;
+    for (size_t k = 0; k < v_.df_layers_.size() && taps != nullptr; ++k)
         if (v_.df_layers_[k] + 1 == l)
-            cudaMemcpy2DAsync(v_.df_taps_ + k * N, (size_t) v_.df_ld_ * sizeof(float), v_.mixed_, (size_t) N * sizeof(float),
+            cudaMemcpy2DAsync(taps + k * N, (size_t) tap_ld * sizeof(float), v_.mixed_, (size_t) N * sizeof(float),
                               (size_t) N * sizeof(float), (size_t) n, cudaMemcpyDeviceToDevice, cs);
     if (gs_ring) {
         if (!read_q8) native_quantize_q8_1(v_.mixed_, v_.xq_, (int) N, n, cs);

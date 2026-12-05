@@ -17,12 +17,13 @@ bool QfnEngine::solo_enter(int b, int64_t pos) {
     std::string e;
     if (solo_bound_ != nullptr && solo_b_ == b) return true;
     if (!commit_settle(e) || !ver.wait_commit(e)) return false;
-    // the slot's own state under the solo windows: a view carrying it, slot 0's too (bound to the solo session itself, a slot-0
-    // window differs from the same window in a batch); the slots share one set of solo graphs, captured once and pointed at
-    // the slot that runs alone now
+    // Slot 0 uses the solo session and its startup graphs directly; the other slots share one set of solo graphs,
+    // pointed at the slot that runs alone now.
     if (solo_bound_ != nullptr) solo_leave(e);
-    make_view(rviews[(size_t) b], b);
-    basalt::core::SessionState* view = &rviews[(size_t) b];
+    const bool home = &slot_state(b) == &ss;
+    if (!home) make_view(rviews[(size_t) b], b);
+    basalt::core::SessionState* view = home ? &ss : &rviews[(size_t) b];
+    if (solo_set_b_ < 0 && home) solo_set_b_ = b;
     if (solo_set_b_ < 0) {
         // the session's solo graphs take device memory: with the elastic KV they come out of the expert cache, as a batch window's do
         constexpr uint64_t kSoloGraphBytes = 48ull << 20;
@@ -132,8 +133,11 @@ Result QfnEngine::solo_kept(int keep) {
     std::string e;
     solo_kept_ = keep;
     if (solo_T_ > 1 && solo_own_) solo_cum_.observe(solo_conf_, solo_T_ - 1, keep - 1);
-    // the block drafter's context takes every window's kept rows, drafted after or not
-    if (df_on && !dflash2.commit(0, solo_b_ >= 0 ? solo_b_ : 0, 0, keep, solo_pos_, ver.stream(), e)) return {Status::Error, e};
+    // the block drafter's context takes every window's kept rows, drafted after or not.
+    // a layer split has just finished every stage, so the taps those cards own can move to CUDA0 first
+    if (df_on && (!relay_dflash_taps(keep, e) ||
+                  !dflash2.commit(0, solo_b_ >= 0 ? solo_b_ : 0, 0, keep, solo_pos_, ver.stream(), e)))
+        return {Status::Error, e};
     if (!ver.commit_defer(keep, e)) return {Status::Error, e};
     return {};
 }

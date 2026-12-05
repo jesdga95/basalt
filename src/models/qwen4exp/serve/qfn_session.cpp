@@ -3,6 +3,8 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_session.hpp"
 
+#include <algorithm>
+
 namespace basalt::models::qwen4exp::serve {
 
 using basalt::model::Result;
@@ -108,6 +110,12 @@ Result QfnSession::decode_kept(basalt::model::ModelSession* const* sessions, con
     }
     std::string err;
     if (rt.df_on) {   // the block drafter's context takes every window's kept rows, all slots in one pass
+        int span = 0;
+        for (int i = 0; i < n; ++i) {
+            const QfnSession& s = *static_cast<QfnSession*>(sessions[i]);
+            span = std::max(span, s.r0_ + s.kept_);
+        }
+        if (!rt.relay_dflash_taps(span, err)) return {Status::Error, err};
         int sb[basalt::kernels::kVerifyMaxT], r0[basalt::kernels::kVerifyMaxT], nn[basalt::kernels::kVerifyMaxT];
         int64_t p0[basalt::kernels::kVerifyMaxT];
         for (int i = 0; i < n; ++i) {

@@ -216,6 +216,7 @@ int Dflash2Drafter::tap_slot(int64_t l) const {
 
 bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, const Json& meta, const ModelGeometry& g,
                           int sessions, Dflash2Weights wf, std::string& err) {
+    cudaGetDevice(&device_);
     if (!Dflash2Config::from_meta(meta, g, section.bytes, c_, err)) return false;
     vocab_ = vocab;
     const Json* tens = meta.get("dflash2")->get("tensors");
@@ -426,6 +427,7 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
 }
 
 bool Dflash2Drafter::bind(const NativeHead* head, int64_t n_vocab, std::string& err) {
+    const OnDevice on(device_);
     if (head == nullptr || !head->loaded() || head->planes() || !kernels::native_mmvq_supported(head->type())) {
         err = "dflash2: the target's head is not in a form the drafter reads";
         return false;
@@ -536,6 +538,7 @@ void Dflash2Drafter::gemm(wg::Format fmt, const Mat* w, const int64_t* rows, flo
 }
 
 bool Dflash2Drafter::commit(int lane, int sess, int row0, int n, int64_t pos, cudaStream_t s, std::string& err) {
+    const OnDevice on(device_);
     if (n <= 0) return true;
     if (lane < 0 || lane > 1 || sess < 0 || (size_t) sess >= rings_.size() || row0 < 0 || row0 + n > kTapRows) {
         err = "dflash2: a commit outside the drafter's rows";
@@ -579,6 +582,7 @@ bool Dflash2Drafter::commit(int lane, int sess, int row0, int n, int64_t pos, cu
 
 bool Dflash2Drafter::commit_window(const int* sess, const int* row0, const int* n, const int64_t* pos, int count,
                                    cudaStream_t s, std::string& err) {
+    const OnDevice on(device_);
     int T = 0;
     for (int i = 0; i < count; ++i) {
         if (sess[i] < 0 || (size_t) sess[i] >= rings_.size() || row0[i] < 0 || n[i] < 0 || row0[i] + n[i] > kTapRows) {
@@ -630,6 +634,7 @@ bool Dflash2Drafter::commit_window(const int* sess, const int* row0, const int* 
 }
 
 bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s, std::string& err) {
+    const OnDevice on(device_);
     if (sess < 0 || (size_t) sess >= rings_.size() || head_ == nullptr) {
         err = "dflash2: a draft for a session the drafter does not hold";
         return false;
@@ -764,6 +769,7 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
 }
 
 int Dflash2Drafter::take(cudaStream_t s, int32_t* ids, float* conf, int max_n) {
+    const OnDevice on(device_);
     cudaStreamSynchronize(s);
     const int n = std::min(drafts(), max_n);
     std::copy(h_ids_, h_ids_ + n, ids);

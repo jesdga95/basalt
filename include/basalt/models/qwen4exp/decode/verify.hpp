@@ -394,6 +394,10 @@ public:
         df_ld_ = ld;
         df_layers_ = std::move(layers);
     }
+    /// When `taps` is on another card, the captured window copies into a buffer on this card. Call after `init`.
+    bool stage_dflash2_taps(std::string& err);
+    /// After this card's window has finished: the rows it owns, into the drafter's taps. A no-op on the drafter's card.
+    bool relay_dflash2_taps(int rows, std::string& err);
     static uint64_t pair_snapshot_bytes(const ModelGeometry& g, const SessionState& ss, int64_t lb, int64_t le);
     /// `guess` runs once this window's stage 0 has served its last ring: it writes the next window's tokens to `tokb` and
     /// returns their count, or 0 for no guess (then this is `run`).  `tb` gets that count.
@@ -482,6 +486,9 @@ private:
     void* pair_snap_ = nullptr;
     float* df_taps_ = nullptr;   ///< set_dflash2_taps
     int64_t df_ld_ = 0;
+    float* df_local_ = nullptr;  ///< stage_dflash2_taps: this card's copy, the window graph's destination
+    float* df_host_ = nullptr;   ///< the relay between df_local_ and df_taps_ (consumer cards have no peer access)
+    int64_t df_local_ld_ = 0;
     std::vector<int> df_layers_;
     cudaEvent_t wait_ev_ = nullptr;
     cudaEvent_t ev_opt_ = nullptr;         ///< recorded behind an optimistic commit

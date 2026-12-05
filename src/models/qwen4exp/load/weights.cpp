@@ -59,7 +59,7 @@ int weights(Context& context) {
     }
     if (planned) {
         // a layer split loads each stage's layers (the dense bytes partition) and the drafter's own copy of the head
-        const bool draft_head = multi_gpu && !o.mtp.empty() && o.spec >= 2;
+        const bool draft_head = multi_gpu && o.spec >= 2 && (!o.mtp.empty() || !o.dflash2.empty());
         cuda0_fixed_bytes = pool_bytes + dense_bytes + head_bytes + (draft_head ? head_bytes : 0) + mtp_bytes + df_bytes +
                             basalt::core::Verifier::hc8_plan_bytes(
                                 [&](const std::string& n) { return index_names.count(n) > 0; }, g);
