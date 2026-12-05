@@ -81,7 +81,7 @@ class ReplyOverHttp(unittest.TestCase):
 
     def test_a_closing_quote_alone_on_the_last_line_ends_the_turn(self):
         # an answer quoted over several lines closes its quote alone on the last line: the turn ends there, once,
-        # with no marker written as text (Qwen4-35B-A3B wrote such answers; each pass added a marker and went on)
+        # with no marker written as text
         engine, text, _ = self.run_reply(['"The plan.\n\nThe end.*\n\n"'])
         self.assertEqual(len(engine.requests), 1)
         self.assertEqual(text, '"The plan.\n\nThe end.*\n\n"')
