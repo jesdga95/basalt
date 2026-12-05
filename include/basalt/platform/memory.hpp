@@ -169,9 +169,9 @@ bool cgroup_available_bytes(uint64_t limit, const CgroupMemoryStat& stat, uint64
 struct HostMemory {
     uint64_t available = 0;
     uint64_t cgroup_limit = ~uint64_t{0};
-    uint64_t cgroup_free = ~uint64_t{0};
     uint64_t pinnable = 0;
     uint64_t free = 0, cma_free = 0, cma_total = 0;
+    uint64_t cgroup_free = ~uint64_t{0};
 };
 
 /// This reads `meminfo`, `self_cgroup` and the cgroup tree under `cgroup_root` (the parameters are for tests; an
