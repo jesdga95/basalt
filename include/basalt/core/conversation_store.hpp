@@ -201,6 +201,10 @@ ConversationsToStore conversation_cache_to_store(ConversationCache& cache, Conve
                                                  const std::function<bool()>& admitted,
                                                  const std::function<void()>& waiting = {});
 
+/// An image in RAM as write() reads it: its tokens, pictures and checkpoints by reference, its running state and K/V
+/// as readers of its buffers (`image` outlives the source).
+ConversationSource conversation_image_source(const SavedConversation& image);
+
 /// The 64-bit hash the store's identity and file checks use (XXH64's rounds).
 uint64_t conversation_store_hash(const void* data, size_t n, uint64_t seed);
 /// `seed` hashed on with a file's size and samples of its bytes: what names the model file in a store's identity.
