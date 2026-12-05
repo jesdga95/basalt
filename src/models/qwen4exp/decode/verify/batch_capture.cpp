@@ -118,6 +118,8 @@ bool Verifier::capture_commit_batch(int R, std::string& err) {
                 if (!wikn || qc.n_layers >= kQsaCommitMaxLayers) { ok = false; break; }
                 QsaSegCommitLayer& q = qc.layer[qc.n_layers++];
                 q.slots = d_qslots_[(size_t) qsa_index];
+                // every slot of the process stores its pooled keys in one format; the first's says which
+                qc.pooled_fp8 = slots_[0]->qsa_states[qsa_index].idx_fp8;
                 q.raw = idx_raw_L_ + (size_t) (qsa_index * MT) * ID;
                 q.gamma = (const float*) wikn->data;
                 ++qsa_index;

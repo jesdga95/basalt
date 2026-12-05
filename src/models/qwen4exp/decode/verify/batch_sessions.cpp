@@ -157,7 +157,7 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
                 e.page_table = st.page_table; e.host = st.host;
                 e.k_q4 = st.k_q4; e.v_q4 = st.v_q4; e.kv_fp4 = st.kv_fp4;   // null unless the pools are 4-bit
                 if (st.kv_mode == 1) e.map = st.map;   // a resident slot keeps the null map the resolve skips
-                e.tail = st.idx_tail; e.dead = st.idx_dead; e.pooled = st.idx_pooled;
+                e.tail = st.idx_tail; e.dead = st.idx_dead; e.pooled = st.idx_pooled; e.pooled_fp8 = st.idx_pooled_fp8;
                 e.tail_snap = tail_snap_b_ + ((size_t) i * nQ + qi) * TS;
                 e.block_pos = st.idx_block_pos; e.max_cells = (int32_t) st.max_cells;
                 e.pooled_stride = (int32_t) st.idx_pooled_stride;

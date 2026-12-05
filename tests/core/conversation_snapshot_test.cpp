@@ -606,6 +606,26 @@ int main() {
                 check(!conversation_kv_restore(rotated,f.state,f.g,upto,index,err),"rotated image into an unrotated state rejected");
                 check(conversation_kv_restore(a,f.state,f.g,upto,index,err),"unrotated image still restores");
             }
+            {
+                // the FP8 indexer (--indexer-fp8, the format's +64) is one-byte E4M3 codes where the default
+                // holds FP32 rows: an image of the other storage is refused in either direction, like a
+                // rotated KV's, and its own payload roundtrips byte for byte
+                f.state.idx_fp8 = true;
+                f.state.idx_pooled_fp8 = reinterpret_cast<uint8_t*>(f.state.idx_pooled);
+                f.state.idx_pooled = nullptr;
+                ConversationKv coded;
+                check(conversation_kv_save(coded,f.state,f.g,upto,index,err),"save an fp8-indexer image");
+                check(!conversation_kv_restore(a,f.state,f.g,upto,index,err),"an fp32 image into an fp8-indexer state rejected");
+                check(conversation_kv_restore(coded,f.state,f.g,upto,index,err),"the fp8-indexer state restores its own image");
+                ConversationKv read_back;
+                check(conversation_kv_save(read_back,f.state,f.g,upto,index,err),"read back the fp8-indexer restore");
+                check(equal(coded,read_back),"fp8-indexer A/B/A byte-exact");
+                f.state.idx_fp8 = false;
+                f.state.idx_pooled = reinterpret_cast<float*>(f.state.idx_pooled_fp8);
+                f.state.idx_pooled_fp8 = nullptr;
+                check(!conversation_kv_restore(coded,f.state,f.g,upto,index,err),"an fp8-indexer image into an fp32 state rejected");
+            }
+
             if (!a.k.empty()) {
                 bad=a; bad.k.pop_back();
                 check(!conversation_kv_restore(bad,f.state,f.g,upto,index,err),"reject malformed payload");

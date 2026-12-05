@@ -6,6 +6,7 @@
 // geometry; this is the one that runs it.
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_seg.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_fp8.cuh"
 #include "basalt/log.hpp"
 
 #include <cuda_runtime.h>
@@ -17,10 +18,14 @@ namespace {
 
 constexpr int W = 256, HEADS = 4, R = 4, WARPS = 8;
 
-// the four heads' relu-summed dot products of a lane's eight dimensions of the key with the query rows `q` (head stride W)
-__device__ __forceinline__ float score_block(const float* key, const float* q, int lane) {
-    const float4 k0 = *reinterpret_cast<const float4*>(key + lane * 4);
-    const float4 k1 = *reinterpret_cast<const float4*>(key + 128 + lane * 4);
+// the four heads' relu-summed dot products of a lane's eight dimensions of pooled row `row` with the query rows `q`
+// (head stride W).  FP8 decodes the row's plain E4M3 codes first (qsa_fp8.cuh); FP8=false is the FP32 row's own
+// loads.  `stride`: storage elements from a pooled row to the next (floats, or bytes under FP8) - the FP32 `dead`
+// row is its own contiguous W floats.
+template <bool FP8 = false>
+__device__ __forceinline__ float score_block(const void* key, std::size_t row, int stride, const float* q, int lane) {
+    const float4 k0 = qsa_pooled_row4<FP8>(key, row, lane, stride);
+    const float4 k1 = qsa_pooled_row4<FP8>(key, row, 32 + lane, stride);
     float score = 0.0f;
 #pragma unroll
     for (int h = 0; h < HEADS; ++h) {
@@ -35,7 +40,8 @@ __device__ __forceinline__ float score_block(const float* key, const float* q, i
     return score;
 }
 
-__global__ void __launch_bounds__(WARPS * 32) block_scores_wide_kernel(const float* __restrict__ pooled, int64_t ps,
+template <bool FP8 = false>
+__global__ void __launch_bounds__(WARPS * 32) block_scores_wide_kernel(const void* __restrict__ pooled, int64_t ps,
                                                                        const float* __restrict__ dead,
                                                                        const float* __restrict__ q_idx,
                                                                        const int32_t* __restrict__ steps,
@@ -46,7 +52,9 @@ __global__ void __launch_bounds__(WARPS * 32) block_scores_wide_kernel(const flo
     const int64_t b = (int64_t) blockIdx.x * WARPS + (threadIdx.x >> 5);
     if (b > n_bid || b >= max_blocks) return;
     const int lane = threadIdx.x & 31;
-    float score = score_block(b == n_bid ? dead : pooled + b * ps, q_idx + qi * HEADS * W, lane);
+    // the incomplete tail's key is `dead`, which stays FP32 whatever the pooled rows' storage is
+    float score = b == n_bid ? score_block<false>(dead, 0, W, q_idx + qi * HEADS * W, lane)
+                             : score_block<FP8>(pooled, (std::size_t) b, (int) ps, q_idx + qi * HEADS * W, lane);
     if (lane == 0) {
         if (b == n_bid && n_kv % R != 0) score += 1e9f;
         out[qi * max_blocks + b] = score;
@@ -54,6 +62,7 @@ __global__ void __launch_bounds__(WARPS * 32) block_scores_wide_kernel(const flo
 }
 
 // rows of different sequences: row qi reads its slot's pooled and dead keys
+template <bool FP8 = false>
 __global__ void __launch_bounds__(WARPS * 32) block_scores_seg_wide_kernel(QsaSegTable tab,
                                                                            const float* __restrict__ q_idx,
                                                                            const int32_t* __restrict__ steps, int nq,
@@ -66,7 +75,11 @@ __global__ void __launch_bounds__(WARPS * 32) block_scores_seg_wide_kernel(QsaSe
     const int lane = threadIdx.x & 31;
     const int64_t stride = (int64_t) gridDim.x * WARPS;
     for (int64_t b = (int64_t) blockIdx.x * WARPS + (threadIdx.x >> 5); b <= n_bid && b < max_blocks; b += stride) {
-        float score = score_block(b == n_bid ? sl.dead : sl.pooled + b * sl.pooled_stride, q_idx + (size_t) qi * HEADS * W, lane);
+        // the incomplete tail's key is the FP32 `dead`, whatever the pooled rows' storage is
+        float score = b == n_bid ? score_block<false>(sl.dead, 0, W, q_idx + (size_t) qi * HEADS * W, lane)
+                                 : score_block<FP8>(FP8 ? (const void*) sl.pooled_fp8 : (const void*) sl.pooled,
+                                                    (std::size_t) b, sl.pooled_stride, q_idx + (size_t) qi * HEADS * W,
+                                                    lane);
         if (lane == 0) {
             if (b == n_bid && n_kv % R != 0) score += 1e9f;
             out[(size_t) qi * max_blocks + b] = score;
@@ -77,7 +90,8 @@ __global__ void __launch_bounds__(WARPS * 32) block_scores_seg_wide_kernel(QsaSe
 }  // namespace
 
 void qsa_block_scores_wide(const float* pooled, int64_t pooled_stride, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
-                           int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks) {
+                           int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks,
+                           const uint8_t* pooled_fp8) {
     if (nq <= 0) return;
     if (s.idx_dim != W || s.idx_n_head != HEADS || s.idx_block != R || nq > 65535) {
         basalt::log::error("basalt", "qsa_block_scores_wide: unsupported indexer geometry");
@@ -85,21 +99,33 @@ void qsa_block_scores_wide(const float* pooled, int64_t pooled_stride, const flo
     }
     const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
     const dim3 grid((unsigned) ((reach + WARPS - 1) / WARPS), (unsigned) nq);
-    block_scores_wide_kernel<<<grid, WARPS * 32, 0, (cudaStream_t) stream>>>(pooled, pooled_stride, dead, q_idx, steps, max_blocks, scores);
+    const void* pk = pooled_fp8 != nullptr ? (const void*) pooled_fp8 : (const void*) pooled;
+    if (pooled_fp8 != nullptr)
+        block_scores_wide_kernel<true><<<grid, WARPS * 32, 0, (cudaStream_t) stream>>>(pk, pooled_stride, dead, q_idx,
+                                                                                       steps, max_blocks, scores);
+    else
+        block_scores_wide_kernel<<<grid, WARPS * 32, 0, (cudaStream_t) stream>>>(pk, pooled_stride, dead, q_idx, steps,
+                                                                                 max_blocks, scores);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { basalt::log::error("basalt", "qsa_block_scores_wide: %s", cudaGetErrorString(e)); std::exit(1); }
 }
 
 void qsa_block_scores_seg_wide(const QsaSegTable& t, const float* q_idx, const int32_t* steps, int64_t nq,
-                               int64_t max_blocks, const QsaShapes& s, float* scores, void* stream) {
+                               int64_t max_blocks, const QsaShapes& s, float* scores, void* stream,
+                               const uint8_t* pooled_fp8) {
     if (nq <= 0) return;
     if (s.idx_dim != W || s.idx_n_head != HEADS || s.idx_block != R || nq > 65535 || t.n_rows < nq) {
         basalt::log::error("basalt", "qsa_block_scores_seg_wide: unsupported indexer geometry or row count");
         std::exit(1);
     }
     // 256 CTAs wide like the 128-wide kernel: each strides over the query's blocks
-    block_scores_seg_wide_kernel<<<dim3(256, (unsigned) nq), WARPS * 32, 0, (cudaStream_t) stream>>>(t, q_idx, steps, (int) nq,
-                                                                                                    max_blocks, scores);
+    const dim3 grid(256, (unsigned) nq);
+    if (pooled_fp8 != nullptr)
+        block_scores_seg_wide_kernel<true><<<grid, WARPS * 32, 0, (cudaStream_t) stream>>>(t, q_idx, steps, (int) nq,
+                                                                                           max_blocks, scores);
+    else
+        block_scores_seg_wide_kernel<<<grid, WARPS * 32, 0, (cudaStream_t) stream>>>(t, q_idx, steps, (int) nq,
+                                                                                     max_blocks, scores);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { basalt::log::error("basalt", "qsa_block_scores_seg_wide: %s", cudaGetErrorString(e)); std::exit(1); }
 }
