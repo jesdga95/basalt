@@ -309,10 +309,13 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         if (st.kv_k8v5) {
             qsa_decode_attn_seg_k8v5(v_.qcur_, seg_tab, v_.sel_, v_.step_, v_.cap_, s, v_.attn_scratch_, v_.attn_, n, cs);
         } else {
-            gated_merge = true;
-            attn_q8 = true;
-            qsa_dec_attn_seg(v_.qcur_, seg_tab, st.kv_int8, v_.sel_, v_.step_, v_.cap_, s, v_.attn_scratch_, v_.attn_, n, cs,
-                             v_.qfull_, v_.attn32_, v_.xq_);
+            // A rotated cache's merge output is H·o, so the gate cannot run in the merge: the shared tail below rotates
+            // the output back and gates it there, exactly as the solo window's q4_0 path does.
+            gated_merge = !st.kv_rot && !st.kv_hybrid;
+            attn_q8 = gated_merge;
+            qsa_dec_attn_seg(v_.qcur_, seg_tab, qsa_kv_mode_code(st), v_.sel_, v_.step_, v_.cap_, s, v_.attn_scratch_, v_.attn_, n,
+                             cs, gated_merge ? v_.qfull_ : nullptr, gated_merge ? v_.attn32_ : nullptr,
+                             gated_merge ? v_.xq_ : nullptr);
         }
     } else {
     if (!qsaf_wide) {   // else on the selection's branch

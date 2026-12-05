@@ -426,8 +426,8 @@ bool run_segments(bool bench) {
         for (int j = 0; j < nseg; ++j) ++windows_in[segs[(size_t) j].slot];
         k::kv_stream_resolve_seg(table(d_str), ids, steps, cap, s, nullptr);
         for (int j = 0; j < nseg; ++j) solo(j);
-        k::qsa_dec_attn_seg(q, table(d_res), true, ids, steps, cap, s, scratch, out_ref, R, nullptr);
-        k::qsa_dec_attn_seg(q, table(d_str), true, ids, steps, cap, s, scratch, out_str, R, nullptr);
+        k::qsa_dec_attn_seg(q, table(d_res), 1, ids, steps, cap, s, scratch, out_ref, R, nullptr);
+        k::qsa_dec_attn_seg(q, table(d_str), 1, ids, steps, cap, s, scratch, out_str, R, nullptr);
         for (int j = 0; j < nseg; ++j) solo_attn(j, out_solo);
         ck(cudaDeviceSynchronize(), "window");
         // 1. the attention against the resident pools'

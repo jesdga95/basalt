@@ -1253,13 +1253,23 @@ void qsa_dec_attn(const float* q, const QsaAttnPools& pools, const int32_t* ids,
     }
 }
 
-void qsa_dec_attn_seg(const float* q, const QsaSegTable& t, bool int8, const int32_t* ids, const int32_t* steps,
+void qsa_dec_attn_seg(const float* q, const QsaSegTable& t, int kv_mode, const int32_t* ids, const int32_t* steps,
                       int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream,
                       const float* q_full, float* attn_gated, void* xq) {
     if (n_q <= 0) return;
     if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !scratch || !ids || !steps ||
         n_q > 65535 || t.n_rows < n_q) {
         basalt::log::error("basalt", "qsa_dec_attn_seg: unsupported geometry, table or buffers");
+        std::exit(1);
+    }
+    if (kv_mode != 0 && kv_mode != 1 && kv_mode != 6) {
+        basalt::log::error("basalt", "qsa_dec_attn_seg: unsupported kv_mode %d (0 fp16, 1 int8, 6 nvfp4)", kv_mode);
+        std::exit(1);
+    }
+    if (kv_mode == 6 && (q_full != nullptr || attn_gated != nullptr || xq != nullptr)) {
+        // a rotated cache's merge output is H·o; the gate is a function of the un-rotated one, so it cannot run here
+        basalt::log::error("basalt", "qsa_dec_attn_seg: mode 6 (nvfp4) takes no q_full / attn_gated / xq: "
+                                     "the gate cannot run in the rotated domain");
         std::exit(1);
     }
     AttnArgs a;
@@ -1274,7 +1284,7 @@ void qsa_dec_attn_seg(const float* q, const QsaSegTable& t, bool int8, const int
     cudaStream_t st = (cudaStream_t) stream;
     a.xq = a.attn_gated != nullptr ? xq : nullptr;
     const dim3 grid((unsigned) a.n_chunks, (unsigned) s.n_head_kv, (unsigned) n_q);
-    if (int8 && G == 8) {
+    if (kv_mode == 1 && G == 8) {
         verify_attn_launch<true>(a, (int) n_q, st, nullptr);
         const cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) {
@@ -1282,10 +1292,14 @@ void qsa_dec_attn_seg(const float* q, const QsaSegTable& t, bool int8, const int
             std::exit(1);
         }
         return;
-    } else if (int8) {
+    } else if (kv_mode == 1) {
         constexpr size_t bytes = sizeof(ChunkSmem<1>);
         opt_in<2>(attn_chunk_v2<1, true>, bytes);
         launch_pdl(attn_chunk_v2<1, true>, grid, dim3(THREADS), bytes, st, a);
+    } else if (kv_mode == 6) {   // NVFP4: each row's pools from its slot, the packed blocks staged into int8 rows
+        constexpr size_t bytes = sizeof(ChunkSmem<6>);
+        opt_in<8>(attn_chunk_v2<6, true>, bytes);
+        launch_pdl(attn_chunk_v2<6, true>, grid, dim3(THREADS), bytes, st, a);
     } else {
         constexpr size_t bytes = sizeof(ChunkSmem<0>);
         opt_in<3>(attn_chunk_v2<0, true>, bytes);
