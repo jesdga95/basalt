@@ -730,7 +730,7 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_seg_kernel(QsaS
             const QsaSegSlot& sl = tab.slots[slot];
             s_nkv[threadIdx.x] = steps[threadIdx.x * kStepCount + kStepNKv];
             s_nbid[threadIdx.x] = steps[threadIdx.x * kStepCount + kStepNBid];
-            s_pooled[threadIdx.x] = sl.pooled_fp8 != nullptr ? (const void*) sl.pooled_fp8 : (const void*) sl.pooled;
+            s_pooled[threadIdx.x] = FP8 ? (const void*) sl.pooled_fp8 : (const void*) sl.pooled;
             s_ps[threadIdx.x] = sl.pooled_stride;
             s_dead[threadIdx.x] = sl.dead;
         }
