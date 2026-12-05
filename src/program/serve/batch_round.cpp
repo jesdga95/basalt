@@ -45,6 +45,7 @@ struct SlotWin {
     bool drafting = false;
     bool solo = true;
     bool reading = false;    // the rows are prompt tokens the slot reads (BSlot::pend)
+    bool emitted = false;    // the window's tokens are written (slot_window_emit)
     bool confident = false;   // a batch round's window of stated-chance drafts: the rows batch_confident_shares gave it
     // the decode gap warnings: the window's Scope time and the model's parts over it
     double win_ms = 0;
@@ -270,6 +271,19 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
     return true;
 }
 
+// The tokens go out: the write itself is timed for the gap warning's emit.
+void Runtime::slot_window_emit(int b, SlotWin& w) {
+    (void) b;
+    if (w.reading || w.emitted) return;
+    w.emitted = true;
+    double emit_ms_w = 0;
+    {
+        const basalt::core::trace::Scope es(basalt::core::trace::Site::emit, &emit_ms_w);
+        if (!w.line.empty()) basalt::protocol::emit_text(w.line + "\n");
+    }
+    gap_emit_ms += emit_ms_w;
+}
+
 // The tokens go out while the drafts run; then the drafts are read, and the slot ends or goes on.
 bool Runtime::slot_window_end(int b, SlotWin& w) {
     BSlot& sl = bs[(size_t) b];
@@ -284,12 +298,7 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
         sl.gap_armed = false;   // the first window after a read is not judged
         return true;
     }
-    double emit_ms_w = 0;   // the write itself, the gap warning's emit
-    {
-        const basalt::core::trace::Scope es(basalt::core::trace::Site::emit, &emit_ms_w);
-        if (!w.line.empty()) basalt::protocol::emit_text(w.line + "\n");
-    }
-    gap_emit_ms += emit_ms_w;
+    slot_window_emit(b, w);
     {   // the decode gap warnings: judge this window's gap since the slot's previous emit, and keep its baselines
         const Clock::time_point now = Clock::now();
         WindowRecord rec;
@@ -1070,6 +1079,8 @@ bool Runtime::batch_round() {
         struct Resume {
             ~Resume() { basalt::model::beside_yield().store(false, std::memory_order_release); }
         } resume;
+        // the tokens go out while the drafter runs (a model whose drafts are read lazily leaves it running to here)
+        for (const size_t i : group) slot_window_emit(act[i], wins[i]);
         if (!ds.empty()) {
             const Clock::time_point draft0 = Clock::now();
             const basalt::model::Result r = ds[0]->draft_batch(ds.data(), anchors.data(), dpos.data(), dn.data(), (int) ds.size());

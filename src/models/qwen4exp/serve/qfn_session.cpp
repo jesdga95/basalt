@@ -28,6 +28,7 @@ void QfnSession::reset() {
     acc_ = 0.6;
     since_draft_ = 0;
     n_dr_ = 0;
+    take_i_ = -1;
 }
 
 // a start without slots (a KV format whose windows cannot batch) runs the verifier's solo windows: no batch rows
@@ -182,9 +183,11 @@ Result QfnSession::draft_batch(basalt::model::ModelSession* const* peers, const 
         int32_t an[MR];
         int64_t ps[MR];
         int nd = 0;
+        bool deferred = false;
         for (int ci = 0; ci < count; ++ci) {
             QfnSession& s = *ss[ord[ci]];
             s.n_dr_ = 0;
+            s.take_i_ = -1;
             if (ci < nfull) {
                 sb[nd] = s.b_;
                 an[nd] = anchors != nullptr ? anchors[ord[ci]] : rt.win_out[s.r0_ + s.kept_ - 1];
@@ -199,12 +202,18 @@ Result QfnSession::draft_batch(basalt::model::ModelSession* const* peers, const 
         for (int d0 = 0; d0 < nd; d0 += pass) {
             const int dn = std::min(nd - d0, pass);
             if (!rt.dflash2.draft_batch(sb + d0, an + d0, ps + d0, dn, st, err)) return {Status::Error, err};
-            for (int ci = d0; ci < d0 + dn; ++ci) {
-                QfnSession& s = *ss[ord[ci]];
-                s.n_dr_ = rt.dflash2.take_batch(ci - d0, st, s.dr_, s.dp_, MR);
-            }
             // --exp dflash2_batch_check: each slot drafted again alone; the drafts that differ from the batch's, logged
             static const bool check = basalt::core::exp_flag("dflash2_batch_check", 0) != 0;
+            // the pass's last group leaves its drafts in the pinned buffer for draft_end to read (the first read waits for
+            // the GPU), so the host's per-slot work between the windows runs while the drafter does; an earlier group's
+            // buffer is overwritten by the next, so its drafts are read here
+            const bool lazy = d0 + dn >= nd && !check;
+            for (int ci = d0; ci < d0 + dn; ++ci) {
+                QfnSession& s = *ss[ord[ci]];
+                if (lazy) s.take_i_ = ci - d0;
+                else s.n_dr_ = rt.dflash2.take_batch(ci - d0, st, s.dr_, s.dp_, MR);
+                if (lazy) deferred = true;
+            }
             if (check && dn > 1) {
                 static int64_t seen = 0, differ = 0, slots = 0, slots_differ = 0;
                 for (int ci = d0; ci < d0 + dn; ++ci) {
@@ -227,7 +236,7 @@ Result QfnSession::draft_batch(basalt::model::ModelSession* const* peers, const 
             }
         }
         rt.bt_draft += std::chrono::duration<double, std::milli>(Clock::now() - d0).count();
-        if (!rt.commit_settle(err)) return {Status::Error, err};
+        if (!deferred && !rt.commit_settle(err)) return {Status::Error, err};   // (deferred: the first draft_end settles it)
         return {};
     }
     const float* Rw = rt.mtp.keep_rows(rt.ver.final_R_all(), rt.win_rows, err);
@@ -263,6 +272,12 @@ Result QfnSession::draft_batch(basalt::model::ModelSession* const* peers, const 
 // every draft the chain made (a lookup proposal is matched against the first)
 Result QfnSession::draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed&) {
     if (solo_now()) return e_.solo_draft_end(ids, conf, max_n, n);
+    if (take_i_ >= 0) {   // the block drafter's pass: the first read waits for the GPU, then the last window's commit lands
+        n_dr_ = e_.dflash2.take_batch(take_i_, e_.ver.stream(), dr_, dp_, basalt::kernels::kVerifyMaxT);
+        take_i_ = -1;
+        std::string err;
+        if (!e_.commit_settle(err)) return {Status::Error, err};
+    }
     n = std::min(n_dr_, max_n);
     std::copy(dr_, dr_ + n, ids);
     std::copy(dp_, dp_ + n, conf);
