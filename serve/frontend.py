@@ -1315,20 +1315,25 @@ class CodeTracker:
 
     fence, line, par_runs, par_open = "", "", 0, False
     _prev_blank, _indented = False, False
-    fence_doubt = False     # the thinking ended inside a fence: which way the answer's fence lines pair is not known
+    fence_inherited = False       # the fence is the thinking's, still open where the answer began
+    block_cont = False            # the answer wrote a line of that block (an indented one) since the thinking ended
 
     def _reset_track(self, keep_fence: bool = False) -> None:
-        """Forget the current line and the open spans; `keep_fence`: the fence the text is inside still holds."""
+        """Forget the current line and the open spans; `keep_fence`: the fence the text is inside still holds, so the
+        answer's fence lines pair up as the model wrote them. Such a fence is the thinking's and never hides a call."""
         self.fence = self.fence if keep_fence else ""
-        self.fence_doubt = bool(self.fence)
+        self.fence_inherited = bool(self.fence)
         self.line, self.par_runs, self.par_open = "", 0, False
         self._prev_blank, self._indented = False, False
+        self.block_cont = False
 
     def _snap(self) -> tuple:
-        return (self.fence, self.line, self.par_runs, self.par_open, self._prev_blank, self._indented)
+        return (self.fence, self.line, self.par_runs, self.par_open, self._prev_blank, self._indented,
+                self.fence_inherited, self.block_cont)
 
     def _restore(self, snap: tuple) -> None:
-        self.fence, self.line, self.par_runs, self.par_open, self._prev_blank, self._indented = snap
+        self.fence, self.line, self.par_runs, self.par_open, self._prev_blank, self._indented, \
+            self.fence_inherited, self.block_cont = snap
 
     def _track(self, text: str) -> str:
         """Follow the answer text that has gone out: the open code fence (``` or ~~~), the current line, the runs of
@@ -1344,12 +1349,21 @@ class CodeTracker:
                     # CommonMark: a fence closes only against a line of at least as many of the same character as
                     # opened it, with no trailing non-whitespace text (so ``` inside ```` or ```python cannot close it).
                     run = len(s) - len(s.lstrip(self.fence[0]))
-                    if run >= len(self.fence) and not s[run:].strip():
-                        self.fence = ""
+                    closes = run >= len(self.fence) and not s[run:].strip()
+                    if closes and (not self.fence_inherited or self.block_cont):
+                        # the thinking's block, picked up by the answer and closed where it wrote it. A bare marker
+                        # after a line of the answer's own prose opens a block of its own instead.
+                        self.fence, self.fence_inherited = "", False
+                    elif s[:3] in ("```", "~~~"):
+                        # the answer opens a block of its own -- another character, or a marker behind which the
+                        # thinking's abandoned fence was: this one is the model's, so a call inside is an example
+                        opener = len(s) - len(s.lstrip(s[0]))
+                        if (s[0] * 3) not in s[opener:]:
+                            self.fence, self.fence_inherited = s[0] * opener, False
                 elif s[:3] in ("```", "~~~"):
                     run = len(s) - len(s.lstrip(s[0]))
                     if (s[0] * 3) not in s[run:]:
-                        self.fence = s[0] * run
+                        self.fence, self.fence_inherited = s[0] * run, False
                 elif not s:
                     self.par_runs, self.par_open = 0, False   # a paragraph ends here
                 else:
@@ -1360,6 +1374,10 @@ class CodeTracker:
                     self.par_runs += runs
                     if runs:                                  # a line without backticks does not move the last run
                         self.par_open = line.endswith("`")
+                if self.fence_inherited and s:
+                    # a line of the block the answer picked up, or a line of the answer's own prose: only the first
+                    # lets a bare marker behind it close the thinking's block
+                    self.block_cont = line[:1].isspace()
                 # An indented (four spaces or a tab) code block starts after a blank line and runs until a line that is
                 # not indented; a call written in one is an example, not a call.
                 if was_fenced or self.fence:
@@ -1393,9 +1411,10 @@ class CodeTracker:
         return (self._prev_blank or self._indented) and self.line.startswith(("    ", "\t"))
 
     def _in_code(self, fences: bool = True) -> bool:
-        """The text so far leaves the next character inside a code fence, an indented code block, or inline code.
-        `fences` off: a fence alone does not count."""
-        if (fences and self.fence) or self._in_indented_block():
+        """The text so far leaves the next character inside a code fence, an indented code block, or inline code. A
+        fence the thinking left open does not count: that one is for pairing the answer's fence lines, and a call after
+        it is the model's own."""
+        if (fences and self.fence and not self.fence_inherited) or self._in_indented_block():
             return True
         line_runs = self._backtick_runs(self.line)
         if self.par_runs % 2 == 1 and self.par_open:
@@ -1811,10 +1830,11 @@ class OutputParser(CodeTracker):
                 # an opener inside a code fence or inline code is a quoted example: text, decided by the text before it.
                 # A fence the thinking left open quotes nothing in the answer: a thinking cut inside a code block (at
                 # its budget, or by the model) is followed by a real call far more often than the answer goes on in
-                # that block to quote one, and the call went out as text (the agent stopped there).
+                # that block to quote one, and the call went out as text (the agent stopped there). The answer's own
+                # block, or a fence it closed after writing a line of the thinking's, counts again.
                 snap = self._snap()
                 self._track(self.buf[:i])
-                in_code = self._in_code(fences=not self.fence_doubt)
+                in_code = self._in_code()
                 self._restore(snap)
                 if in_code:
                     out.append(Event("content", self._track(self.buf[:i + len(CALL_START)])))
