@@ -9,6 +9,7 @@
 
 #include <cublasLt.h>
 #include <cublas_v2.h>
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -628,6 +629,55 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
     }
     basalt::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, scratch_, stream_);
     f16(X, scratch_, Y, T, N, K, ldy, beta);
+}
+
+namespace {
+__global__ void narrow_bf16_kernel(const float* __restrict__ src, uint16_t* __restrict__ dst, int64_t rows, int64_t width,
+                                   int64_t ldy) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= rows * width) return;
+    const int64_t r = i / width, c = i % width;
+    dst[r * ldy + c] = __bfloat16_as_ushort(__float2bfloat16_rn(src[i]));
+}
+__global__ void bf16_to_f16_kernel(const uint16_t* __restrict__ in, uint16_t* __restrict__ out, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float f = __uint_as_float((uint32_t) in[i] << 16);
+    out[i] = __half_as_ushort(__float2half_rn(isnan(f) ? f : fminf(fmaxf(f, -65504.0f), 65504.0f)));
+}
+__global__ void swiglu_pair_f16_kernel(const uint16_t* __restrict__ g, const uint16_t* __restrict__ u,
+                                       uint16_t* __restrict__ out, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float a = __uint_as_float((uint32_t) g[i] << 16), b = __uint_as_float((uint32_t) u[i] << 16);
+    const float h = a / (1.0f + __expf(-a)) * b;
+    out[i] = __half_as_ushort(__float2half_rn(isnan(h) ? h : fminf(fmaxf(h, -65504.0f), 65504.0f)));
+}
+unsigned blocks_of(int64_t n) { return (unsigned) ((n + 255) / 256); }
+}  // namespace
+
+void Gemm::native_bf16(const uint16_t* X, int ggml_type, const void* W_blocks, uint16_t* Y, int64_t T, int64_t N, int64_t K,
+                       int64_t ldy) {
+    if (T <= 0 || N <= 0) return;
+    if (ldy <= 0) ldy = N;
+    const int64_t tb = nat_ != nullptr ? nat_elems_ / N : 0;
+    if (tb <= 0) {
+        basalt::log::error("basalt", "prefill gemm: no buffer for a native product of %lld rows", (long long) N);
+        std::exit(1);
+    }
+    for (int64_t t0 = 0; t0 < T; t0 += tb) {
+        const int64_t n = std::min<int64_t>(tb, T - t0);
+        native(X + t0 * K, ggml_type, W_blocks, nat_, n, N, K, N);
+        narrow_bf16_kernel<<<blocks_of(n * N), 256, 0, (cudaStream_t) stream_>>>(nat_, Y + t0 * ldy, n, N, ldy);
+    }
+}
+
+void bf16_to_f16(const uint16_t* in, uint16_t* out, int64_t n, void* stream) {
+    if (n > 0) bf16_to_f16_kernel<<<blocks_of(n), 256, 0, (cudaStream_t) stream>>>(in, out, n);
+}
+
+void swiglu_pair_f16(const uint16_t* g, const uint16_t* u, uint16_t* out, int64_t rows, int64_t width, void* stream) {
+    if (rows > 0) swiglu_pair_f16_kernel<<<blocks_of(rows * width), 256, 0, (cudaStream_t) stream>>>(g, u, out, rows * width);
 }
 
 }  // namespace basalt::prefill

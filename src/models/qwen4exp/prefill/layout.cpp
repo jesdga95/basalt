@@ -88,16 +88,25 @@ basalt::kernels::QsaAttnPools pools_of(const basalt::kernels::KvHostPools& h, co
 // of the largest holds them all.  That is a large part of what a prompt token costs, which is what lets a chunk
 // grow (every expert is streamed once per chunk, so a bigger chunk streams fewer bytes per token).  The sizes are
 // counted with the same `take` sequence `init` uses; a mismatch makes `init` fail with "do not fit", never overlap.
+// the forms the pack's weights are in (Prefill::set_weight_forms), read by the layout's size functions
+bool g_native_dense = false, g_hc_bf16 = false;
+// the tokens one native product runs at once, and the widest row count it has: its FP32 products' buffer
+constexpr int64_t kNativeTokens = 1024;
+size_t native_floats() { return (size_t) (kNativeTokens * std::max({C, 2 * ZV, N, SFF})); }
 uint64_t gdn_set_bytes(size_t T) {
     Alloc a; a.count_only = true; bool ok = true;
     a.take<uint16_t>(T * C, ok); a.take<uint16_t>(T * ZV, ok); a.take<float>(T * 2 * HV, ok); a.take<float>(T * HV, ok);
     a.take<float>(T * HV, ok); a.take<uint8_t>(gdn_work_bytes((int64_t) T, (int) HV), ok); a.take<uint16_t>(T * ZV, ok);
+    if (g_native_dense) a.take<uint16_t>(T * ZV, ok);   // the norm's rows for a native out projection
     return a.used;
 }
 // the hyper-connection's rows kept between halves: the mix weights, the bottleneck, the normed residual and its scales
 uint64_t hc_set_bytes(size_t T) {
     Alloc a; a.count_only = true; bool ok = true;
     a.take<float>(T * LR, ok); a.take<float>(T * HC, ok);
+    if (g_hc_bf16) {   // BF16 matrices: the normed rows' BF16 image, the bottleneck's, the gated rows
+        a.take<float>(T * D, ok); a.take<uint16_t>(T * LR, ok); a.take<uint16_t>(T * D, ok);
+    }
     Alloc e; e.count_only = true;
     e.take<float>(T * N, ok);   // the embedding rows (before the first layer), over the same bytes
     return std::max(a.used, e.used);
@@ -324,6 +333,10 @@ bool Prefill::carve(size_t T, void* alloc) {
     // the int8 image of a product's activations (prefill/i8_gemm.hpp), as wide as the widest product input
     m.act_i8 = o.take<uint8_t>(i8::plane_bytes((int64_t) T, D), ok);
     m.gemm.bind_i8(m.act_i8, i8::plane_bytes((int64_t) T, D));
+    if (g_native_dense) {   // native GGUF blocks' FP32 products, rounded to BF16 rows
+        m.nat = o.take<float>(native_floats(), ok);
+        m.gemm.bind_native(m.nat, (int64_t) native_floats());
+    }
     basalt::kernels::QsaShapes s = basalt::kernels::qsa_real_shapes();
     s.n_head = g.n_head; s.n_head_kv = g.n_head_kv; s.head_dim = g.head_dim; s.idx_n_head = g.idx_q_heads;
     s.idx_dim = g.idx_key_dim;
@@ -353,6 +366,7 @@ bool Prefill::carve(size_t T, void* alloc) {
             Alloc h;
             h.base = base; h.cap = region; h.owned = &m.owned;
             m.lo = h.take<float>(T * LR, ok); m.grs = h.take<float>(T * HC, ok);
+            if (g_hc_bf16) { m.gated = h.take<float>(T * D, ok); m.lo16 = h.take<uint16_t>(T * LR, ok); m.xn16 = h.take<uint16_t>(T * D, ok); }
             Alloc e;
             e.base = base; e.cap = region; e.owned = &m.owned;
             m.emb = e.take<float>(T * N, ok);
@@ -362,6 +376,7 @@ bool Prefill::carve(size_t T, void* alloc) {
         m.qkv = a.take<uint16_t>(T * C, ok); m.z = a.take<uint16_t>(T * ZV, ok); m.ab = a.take<float>(T * 2 * HV, ok);
         m.gate = a.take<float>(T * HV, ok); m.beta = a.take<float>(T * HV, ok); m.gdn_work = a.take<uint8_t>(gdn_work_bytes((int64_t) T, (int) HV), ok);
         m.y = a.take<uint16_t>(T * ZV, ok);
+        if (g_native_dense) m.yn = a.take<uint16_t>(T * ZV, ok);
         Alloc b;
         b.base = base; b.cap = region; b.owned = &m.owned;
         if (m.qsa_bf16) {
@@ -459,6 +474,10 @@ float* Prefill::Impl::mixed32(int64_t T, void* stream) {
     return mixed;
 }
 
+void Prefill::set_weight_forms(bool native_dense, bool hc_bf16) {
+    g_native_dense = native_dense;
+    g_hc_bf16 = hc_bf16;
+}
 void Prefill::set_stream_all_min(int64_t tokens) { g_stream_all_min = tokens; }
 void Prefill::set_cpu_pool(kernels::cpu::ExpertPool* pool) { cpu_pool_ = pool; }
 void Prefill::set_cpu_share(double share) { impl_->cpu_share_now = std::max(0.0, std::min(share, 1.0)); }
@@ -484,6 +503,7 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
     f(T * HC); f(T * N); o.take<uint16_t>(T * N, ok); o.take<uint16_t>(T * N, ok); o.take<uint16_t>(T * N, ok);
     o.take<int32_t>(T * basalt::kernels::kStepCount, ok);
     o.take<uint8_t>(i8::plane_bytes((int64_t) T, D), ok);
+    if (g_native_dense) f(native_floats());
     basalt::kernels::QsaShapes s = basalt::kernels::qsa_real_shapes();
     s.n_head = g.n_head; s.n_head_kv = g.n_head_kv; s.head_dim = g.head_dim; s.idx_n_head = g.idx_q_heads;
     s.idx_dim = g.idx_key_dim;

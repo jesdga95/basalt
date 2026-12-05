@@ -34,21 +34,36 @@ const core::WeightRef* need(const core::LayerView& v, const char* suffix, std::s
 bool i8_proj(Gemm& gm, const core::LayerView& v, const uint16_t* X, int64_t T, std::initializer_list<I8Proj> outs,
              std::string& err, prefill::i8::Epilogue epi) {
     Gemm::I8Out o[5];
-    int n = 0;
+    int n = 0, native = 0;
     int64_t K = 0;
     for (const I8Proj& p : outs) {
-        if (p.w->i8 == nullptr) {
-            err = "prefill: " + v.name(p.suffix) + " has no int8 copy (the pack's dense_i8 section)";
+        native += p.w->i8 == nullptr && p.w->native_data != nullptr;
+        if (p.w->i8 == nullptr && p.w->native_data == nullptr) {
+            err = "prefill: " + v.name(p.suffix) + " has neither an int8 copy (the pack's dense_i8 section) nor native GGUF blocks";
             return false;
         }
         if (n == 5 || (K != 0 && p.w->ne0 != K)) {
-            err = "prefill: " + v.name(p.suffix) + " does not fit one int8 product with the others";
+            err = "prefill: " + v.name(p.suffix) + " does not fit one product with the others";
             return false;
         }
         K = p.w->ne0;
         o[n++] = {p.w->i8, p.w->i8_scales, p.w->ne1, p.Y, p.ldy};
     }
-    gm.i8_multi(X, 1, T, K, o, n, epi);
+    if (native == 0) {
+        gm.i8_multi(X, 1, T, K, o, n, epi);
+        return true;
+    }
+    // the pack holds these as native GGUF blocks (Q6_K, Q8_0): each product dequantized to FP16 against the FP16 rows
+    if (native != n || X == nullptr) {
+        err = "prefill: " + v.name(outs.begin()->suffix) + ": the products of one input are not all native GGUF blocks";
+        return false;
+    }
+    for (const I8Proj& p : outs) {
+        if (epi == prefill::i8::Epilogue::StoreBF16)
+            gm.native_bf16(X, p.w->native_type, p.w->native_data, static_cast<uint16_t*>(p.Y), T, p.w->ne1, p.w->ne0, p.ldy);
+        else
+            gm.native(X, p.w->native_type, p.w->native_data, static_cast<float*>(p.Y), T, p.w->ne1, p.w->ne0, p.ldy);
+    }
     return true;
 }
 bool native_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,
