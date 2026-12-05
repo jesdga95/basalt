@@ -217,10 +217,12 @@ private:
     std::mutex tail_mu_;
     Tail tail_;                           // the forked commit past its fc: norm, then layers next .. on cs_
     bool c_pending_ = false;              // a forked commit no lane 0 stream has waited for
-    void join(cudaStream_t s);            // `s` (lane 0's caller) waits for a forked commit, its layers launched first
-    void settle(int sess, cudaStream_t s);   // `s` (lane 1's) waits for a forked commit of session `sess`
-    /// Commit `t`'s norm (first) and layers below `upto` on `s`; `record` (a forked commit): each layer's event after it.
-    void commit_tail(Tail& t, int upto, cudaStream_t s, bool record);
+    // false: an event record or wait failed; join then clears the commit only once cs_ has drained
+    bool join(cudaStream_t s);            // `s` (lane 0's caller) waits for a forked commit, its layers launched first
+    bool settle(int sess, cudaStream_t s);   // `s` (lane 1's) waits for a forked commit of session `sess`
+    /// Commit `t`'s norm (first) and layers below `upto` on `s`; `record` (a forked commit): each layer's event after it,
+    /// false when one was not recorded.
+    bool commit_tail(Tail& t, int upto, cudaStream_t s, bool record);
     kernels::wgemm::Workspace dws_;       // the draft's window gemm workspace: past a forked commit's part of lane 0's
     void* act_ = nullptr;
     void* act_h_ = nullptr;   // NVFP4: the SwiGLU pair's bf16 rows for down
