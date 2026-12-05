@@ -123,6 +123,9 @@ __device__ __forceinline__ unsigned pack_h2(float lo, float hi) {
     __half2 h = __floats2half2_rn(lo, hi);
     return *reinterpret_cast<unsigned*>(&h);
 }
+// two BF16 values in a word (low half first) as floats
+__device__ __forceinline__ float bf_lo(unsigned w) { return __uint_as_float(w << 16); }
+__device__ __forceinline__ float bf_hi(unsigned w) { return __uint_as_float(w & 0xffff0000u); }
 
 // ---- the union of a tile's selections: ascending blocks, a byte of membership per cell ----
 __global__ void __launch_bounds__(256) union_kernel(const int32_t* __restrict__ ids, const int32_t* __restrict__ steps,
@@ -237,10 +240,10 @@ struct UnionSmem {
     unsigned mask[N / 4];
 };
 
-template <bool Q8, bool GATE>
+template <bool Q8, bool GATE, bool BF>
 __global__ void __launch_bounds__(256, 1)
-    union_attn_kernel(const float* __restrict__ q, QsaAttnPools p, const UnionTile* __restrict__ tiles, int n_q,
-                      int n_kv_heads, int page_size, float* __restrict__ attn, const float* __restrict__ qfull,
+    union_attn_kernel(const void* __restrict__ q, QsaAttnPools p, const UnionTile* __restrict__ tiles, int n_q,
+                      int n_kv_heads, int page_size, float* __restrict__ attn, const void* __restrict__ qfull,
                       uint16_t* __restrict__ o16, RowQ rq) {
     using S = UnionSmem<Q8>;
     constexpr int N = S::N;
@@ -261,9 +264,16 @@ __global__ void __launch_bounds__(256, 1)
         const int row = i / 32, d = (i % 32) * 8, qq = group * UQ + row / UHEADS, h = row % UHEADS;
         uint4 v = make_uint4(0, 0, 0, 0);
         if (qq < n_q) {
-            const float4* src = reinterpret_cast<const float4*>(q + ((size_t) qq * n_head + head * UHEADS + h) * 256 + d);
-            const float4 x = __ldg(src), y = __ldg(src + 1);
-            v = make_uint4(pack_h2(x.x, x.y), pack_h2(x.z, x.w), pack_h2(y.x, y.y), pack_h2(y.z, y.w));
+            const size_t at = ((size_t) qq * n_head + head * UHEADS + h) * 256 + d;
+            if constexpr (BF) {
+                const uint4 r = __ldg(reinterpret_cast<const uint4*>(static_cast<const uint16_t*>(q) + at));
+                v = make_uint4(pack_h2(bf_lo(r.x), bf_hi(r.x)), pack_h2(bf_lo(r.y), bf_hi(r.y)),
+                               pack_h2(bf_lo(r.z), bf_hi(r.z)), pack_h2(bf_lo(r.w), bf_hi(r.w)));
+            } else {
+                const float4* src = reinterpret_cast<const float4*>(static_cast<const float*>(q) + at);
+                const float4 x = __ldg(src), y = __ldg(src + 1);
+                v = make_uint4(pack_h2(x.x, x.y), pack_h2(x.z, x.w), pack_h2(y.x, y.y), pack_h2(y.z, y.w));
+            }
         }
         *reinterpret_cast<uint4*>(s.queries + row * 256 + swz(row, d)) = v;
     }
@@ -497,7 +507,14 @@ __global__ void __launch_bounds__(256, 1)
                     const int h = head * UHEADS + lid * 2 + j % 2, d = n * 16 + gid + (j / 2) * 8;
                     const size_t at = ((size_t) qi * n_head + h) * 256 + d;
                     if constexpr (GATE) {
-                        const float2 g = *reinterpret_cast<const float2*>(qfull + ((size_t) qi * n_head + h) * 512 + 256 + d);
+                        const size_t gat = ((size_t) qi * n_head + h) * 512 + 256 + d;
+                        float2 g;
+                        if constexpr (BF) {
+                            const unsigned w = *reinterpret_cast<const unsigned*>(static_cast<const uint16_t*>(qfull) + gat);
+                            g = make_float2(bf_lo(w), bf_hi(w));
+                        } else {
+                            g = *reinterpret_cast<const float2*>(static_cast<const float*>(qfull) + gat);
+                        }
                         const auto gate = [](float a, float b) {
                             return __float2half_rn(a * (1.0f / (1.0f + expf(-b))));
                         };
@@ -545,11 +562,11 @@ struct SplitSmem {
 // go through each warp's expired K slice (NInfer's ReuseKeyTile) to stay within it
 static_assert(sizeof(SplitSmem<true>) + 64 <= 50176, "split-D INT8 shared memory past two CTAs an SM");
 
-template <bool Q8, bool GATE>
+template <bool Q8, bool GATE, bool BF>
 __global__ void __launch_bounds__(256, 2)
-    split_d_kernel(const float* __restrict__ q, QsaAttnPools p, const int32_t* __restrict__ ids,
+    split_d_kernel(const void* __restrict__ q, QsaAttnPools p, const int32_t* __restrict__ ids,
                    const int32_t* __restrict__ steps, int cap, const UnionTile* __restrict__ tiles, int n_q,
-                   int n_kv_heads, int page_size, float* __restrict__ attn, const float* __restrict__ qfull,
+                   int n_kv_heads, int page_size, float* __restrict__ attn, const void* __restrict__ qfull,
                    uint16_t* __restrict__ o16, RowQ rq) {
     using S = SplitSmem<Q8>;
     constexpr int N = S::N;
@@ -566,10 +583,18 @@ __global__ void __launch_bounds__(256, 2)
 
     for (int i = t; i < UHEADS * 32; i += 256) {
         const int h = i / 32, d = (i % 32) * 8;
-        const float4* src = reinterpret_cast<const float4*>(q + ((size_t) qi * n_head + head * UHEADS + h) * 256 + d);
-        const float4 x = __ldg(src), y = __ldg(src + 1);
-        *reinterpret_cast<uint4*>(s.queries + h * 256 + swz(h, d)) =
-            make_uint4(pack_h2(x.x, x.y), pack_h2(x.z, x.w), pack_h2(y.x, y.y), pack_h2(y.z, y.w));
+        const size_t at = ((size_t) qi * n_head + head * UHEADS + h) * 256 + d;
+        if constexpr (BF) {
+            const uint4 r = __ldg(reinterpret_cast<const uint4*>(static_cast<const uint16_t*>(q) + at));
+            *reinterpret_cast<uint4*>(s.queries + h * 256 + swz(h, d)) =
+                make_uint4(pack_h2(bf_lo(r.x), bf_hi(r.x)), pack_h2(bf_lo(r.y), bf_hi(r.y)),
+                           pack_h2(bf_lo(r.z), bf_hi(r.z)), pack_h2(bf_lo(r.w), bf_hi(r.w)));
+        } else {
+            const float4* src = reinterpret_cast<const float4*>(static_cast<const float*>(q) + at);
+            const float4 x = __ldg(src), y = __ldg(src + 1);
+            *reinterpret_cast<uint4*>(s.queries + h * 256 + swz(h, d)) =
+                make_uint4(pack_h2(x.x, x.y), pack_h2(x.z, x.w), pack_h2(y.x, y.y), pack_h2(y.z, y.w));
+        }
     }
     __syncthreads();
     unsigned qf[8][2];
@@ -800,9 +825,20 @@ __global__ void __launch_bounds__(256, 2)
         const int hh = head * UHEADS + h;
         const size_t at = ((size_t) qi * n_head + hh) * 256 + lane * 8;
         if constexpr (GATE) {
-            const float4* g = reinterpret_cast<const float4*>(qfull + ((size_t) qi * n_head + hh) * 512 + 256 + lane * 8);
-            const float4 g0 = g[0], g1 = g[1];
-            const float gg[8] = {g0.x, g0.y, g0.z, g0.w, g1.x, g1.y, g1.z, g1.w};
+            const size_t gat = ((size_t) qi * n_head + hh) * 512 + 256 + lane * 8;
+            float gg[8];
+            if constexpr (BF) {
+                const uint4 r = *reinterpret_cast<const uint4*>(static_cast<const uint16_t*>(qfull) + gat);
+                const unsigned w[4] = {r.x, r.y, r.z, r.w};
+#pragma unroll
+                for (int i = 0; i < 4; ++i) { gg[2 * i] = bf_lo(w[i]); gg[2 * i + 1] = bf_hi(w[i]); }
+            } else {
+                const float4* g = reinterpret_cast<const float4*>(static_cast<const float*>(qfull) + gat);
+                const float4 g0 = g[0], g1 = g[1];
+                const float t8[8] = {g0.x, g0.y, g0.z, g0.w, g1.x, g1.y, g1.z, g1.w};
+#pragma unroll
+                for (int i = 0; i < 8; ++i) gg[i] = t8[i];
+            }
             unsigned short r16[8];
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
@@ -829,14 +865,14 @@ __global__ void __launch_bounds__(256, 2)
 
 // The shared-memory opt-in of a kernel, once a device (it also loads the kernel: lazy loading takes tens of milliseconds
 // at the first call, which qsa_prompt_union_warm moves to the start)
-template <bool Q8, bool GATE>
+template <bool Q8, bool GATE, bool BF>
 bool split_d_ready() {
     static std::atomic<bool> attr[64];
     int dev = 0;
     cudaGetDevice(&dev);
     if (dev < 0 || dev >= 64) return false;
     if (!attr[dev].load(std::memory_order_acquire)) {
-        if (cudaFuncSetAttribute(split_d_kernel<Q8, GATE>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+        if (cudaFuncSetAttribute(split_d_kernel<Q8, GATE, BF>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                  (int) sizeof(SplitSmem<Q8>)) != cudaSuccess) {
             cudaGetLastError();
             return false;
@@ -845,14 +881,14 @@ bool split_d_ready() {
     }
     return true;
 }
-template <bool Q8, bool GATE>
+template <bool Q8, bool GATE, bool BF>
 bool union_attn_ready() {
     static std::atomic<bool> attr[64];   // the shared-memory opt-in is per device
     int dev = 0;
     cudaGetDevice(&dev);
     if (dev < 0 || dev >= 64) return false;
     if (!attr[dev].load(std::memory_order_acquire)) {
-        if (cudaFuncSetAttribute(union_attn_kernel<Q8, GATE>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+        if (cudaFuncSetAttribute(union_attn_kernel<Q8, GATE, BF>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                  (int) sizeof(UnionSmem<Q8>)) != cudaSuccess) {
             cudaGetLastError();
             return false;
@@ -862,45 +898,31 @@ bool union_attn_ready() {
     return true;
 }
 
-template <bool Q8, bool GATE>
-bool launch_split_d(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
-                    const UnionTile* tiles, int64_t n_q, const QsaShapes& s, float* attn, const float* qf,
+template <bool Q8, bool GATE, bool BF>
+bool launch_split_d(const void* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
+                    const UnionTile* tiles, int64_t n_q, const QsaShapes& s, float* attn, const void* qf,
                     uint16_t* o16, RowQ rq, cudaStream_t st) {
-    if (!split_d_ready<Q8, GATE>()) return false;
+    if (!split_d_ready<Q8, GATE, BF>()) return false;
     const int bytes = (int) sizeof(SplitSmem<Q8>);
     // one KV head's pages stay resident across neighboring query CTAs (z is the head)
-    split_d_kernel<Q8, GATE><<<dim3((unsigned) n_q, 1, (unsigned) s.n_head_kv), 256, bytes, st>>>(
+    split_d_kernel<Q8, GATE, BF><<<dim3((unsigned) n_q, 1, (unsigned) s.n_head_kv), 256, bytes, st>>>(
         q, pools, ids, steps, (int) cap, tiles, (int) n_q, (int) s.n_head_kv, (int) s.page_size, attn, qf, o16, rq);
     return true;
 }
 
-template <bool Q8, bool GATE>
-bool launch_attn(const float* q, const QsaAttnPools& pools, const UnionTile* tiles, int groups, int64_t n_q,
-                 const QsaShapes& s, float* attn, const float* qf, uint16_t* o16, RowQ rq, cudaStream_t st) {
-    if (!union_attn_ready<Q8, GATE>()) return false;
+template <bool Q8, bool GATE, bool BF>
+bool launch_attn(const void* q, const QsaAttnPools& pools, const UnionTile* tiles, int groups, int64_t n_q,
+                 const QsaShapes& s, float* attn, const void* qf, uint16_t* o16, RowQ rq, cudaStream_t st) {
+    if (!union_attn_ready<Q8, GATE, BF>()) return false;
     const int bytes = (int) sizeof(UnionSmem<Q8>);
-    union_attn_kernel<Q8, GATE><<<dim3((unsigned) groups, (unsigned) s.n_head_kv), 256, bytes, st>>>(
+    union_attn_kernel<Q8, GATE, BF><<<dim3((unsigned) groups, (unsigned) s.n_head_kv), 256, bytes, st>>>(
         q, pools, tiles, (int) n_q, (int) s.n_head_kv, (int) s.page_size, attn, qf, o16, rq);
     return true;
 }
 
-}  // namespace
-
-void qsa_prompt_union_warm() {
-    cudaFuncAttributes a;
-    (void) cudaFuncGetAttributes(&a, union_kernel);
-    (void) cudaGetLastError();
-    // the int8 KV's gated kernels (the prompt's default): their first call otherwise loads them inside the first prompt
-    (void) union_attn_ready<true, true>();
-    (void) split_d_ready<true, true>();
-}
-uint64_t qsa_prompt_union_scratch_bytes(int64_t n_q) {
-    // the tiles, then RowQ's per-row counters and part amaxes (up to 8 KV heads)
-    return (uint64_t) ((n_q + UQ - 1) / UQ) * sizeof(UnionTile) + 256 + (uint64_t) n_q * (sizeof(int) + 8 * sizeof(float));
-}
-
-bool qsa_prompt_attn_union(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
-                           int64_t cap, const QsaShapes& s, float* attn, const float* q_full, uint16_t* out16,
+template <bool BF>
+bool union_impl(const void* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                           int64_t cap, const QsaShapes& s, float* attn, const void* q_full, uint16_t* out16,
                            int64_t n_q, void* scratch, uint64_t scratch_bytes, void* stream, int8_t* q_codes,
                            float* q_scales) {
     if (n_q <= 0) return true;
@@ -927,20 +949,49 @@ bool qsa_prompt_attn_union(const float* q, const QsaAttnPools& pools, const int3
     const bool gate = q_full != nullptr;
     bool ok;
     // the tiles within the cap walk their union; the wider ones take split-D, per query
-    if (q8) ok = gate ? launch_attn<true, true>(q, pools, tiles, groups, n_q, s, attn, q_full, out16, rq, st) &&
-                            launch_split_d<true, true>(q, pools, ids, steps, cap, tiles, n_q, s, attn, q_full, out16, rq, st)
-                      : launch_attn<true, false>(q, pools, tiles, groups, n_q, s, attn, q_full, out16, rq, st) &&
-                            launch_split_d<true, false>(q, pools, ids, steps, cap, tiles, n_q, s, attn, q_full, out16, rq, st);
-    else ok = gate ? launch_attn<false, true>(q, pools, tiles, groups, n_q, s, attn, q_full, out16, rq, st) &&
-                         launch_split_d<false, true>(q, pools, ids, steps, cap, tiles, n_q, s, attn, q_full, out16, rq, st)
-                   : launch_attn<false, false>(q, pools, tiles, groups, n_q, s, attn, q_full, out16, rq, st) &&
-                         launch_split_d<false, false>(q, pools, ids, steps, cap, tiles, n_q, s, attn, q_full, out16, rq, st);
+    if (q8) ok = gate ? launch_attn<true, true, BF>(q, pools, tiles, groups, n_q, s, attn, q_full, out16, rq, st) &&
+                            launch_split_d<true, true, BF>(q, pools, ids, steps, cap, tiles, n_q, s, attn, q_full, out16, rq, st)
+                      : launch_attn<true, false, BF>(q, pools, tiles, groups, n_q, s, attn, q_full, out16, rq, st) &&
+                            launch_split_d<true, false, BF>(q, pools, ids, steps, cap, tiles, n_q, s, attn, q_full, out16, rq, st);
+    else ok = gate ? launch_attn<false, true, BF>(q, pools, tiles, groups, n_q, s, attn, q_full, out16, rq, st) &&
+                         launch_split_d<false, true, BF>(q, pools, ids, steps, cap, tiles, n_q, s, attn, q_full, out16, rq, st)
+                   : launch_attn<false, false, BF>(q, pools, tiles, groups, n_q, s, attn, q_full, out16, rq, st) &&
+                         launch_split_d<false, false, BF>(q, pools, ids, steps, cap, tiles, n_q, s, attn, q_full, out16, rq, st);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "qsa_prompt_attn_union: %s", cudaGetErrorString(e));
         std::exit(1);
     }
     return ok;
+}
+
+}  // namespace
+
+void qsa_prompt_union_warm() {
+    cudaFuncAttributes a;
+    (void) cudaFuncGetAttributes(&a, union_kernel);
+    (void) cudaGetLastError();
+    // the int8 KV's gated kernels (the prompt's default): their first call otherwise loads them inside the first prompt
+    (void) union_attn_ready<true, true, true>();
+    (void) split_d_ready<true, true, true>();
+}
+uint64_t qsa_prompt_union_scratch_bytes(int64_t n_q) {
+    // the tiles, then RowQ's per-row counters and part amaxes (up to 8 KV heads)
+    return (uint64_t) ((n_q + UQ - 1) / UQ) * sizeof(UnionTile) + 256 + (uint64_t) n_q * (sizeof(int) + 8 * sizeof(float));
+}
+
+bool qsa_prompt_attn_union(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                           int64_t cap, const QsaShapes& s, float* attn, const float* q_full, uint16_t* out16,
+                           int64_t n_q, void* scratch, uint64_t scratch_bytes, void* stream, int8_t* q_codes,
+                           float* q_scales) {
+    return union_impl<false>(q, pools, ids, steps, cap, s, attn, q_full, out16, n_q, scratch, scratch_bytes, stream,
+                             q_codes, q_scales);
+}
+bool qsa_prompt_attn_union_bf16(const uint16_t* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                                int64_t cap, const QsaShapes& s, const uint16_t* q_full, uint16_t* out16, int64_t n_q,
+                                void* scratch, uint64_t scratch_bytes, void* stream, int8_t* q_codes, float* q_scales) {
+    return union_impl<true>(q, pools, ids, steps, cap, s, nullptr, q_full, out16, n_q, scratch, scratch_bytes, stream,
+                            q_codes, q_scales);
 }
 
 }  // namespace basalt::kernels

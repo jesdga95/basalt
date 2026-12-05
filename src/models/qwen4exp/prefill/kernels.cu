@@ -57,6 +57,13 @@ void kv_append(const float* K, const float* V, int64_t T, int64_t pos0, const in
         default: prefill_flash::kv_append(K, V, T, pos0, page_table, page_size, k_pool, v_pool, k_q, v_q, k_scale, v_scale, stream, host, stage);
     }
 }
+void kv_append(const uint16_t* K, const uint16_t* V, int64_t T, int64_t pos0, const int32_t* page_table, int64_t page_size, uint16_t* k_pool, uint16_t* v_pool, int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale, void* stream, const basalt::kernels::KvHostPools* host, const basalt::kernels::KvHostPools* stage) {
+    switch (shape_index()) {
+        case kMoeShape: prefill_moe::kv_append(K, V, T, pos0, page_table, page_size, k_pool, v_pool, k_q, v_q, k_scale, v_scale, stream, host, stage); break;
+        case kA3bShape: prefill_a3b::kv_append(K, V, T, pos0, page_table, page_size, k_pool, v_pool, k_q, v_q, k_scale, v_scale, stream, host, stage); break;
+        default: prefill_flash::kv_append(K, V, T, pos0, page_table, page_size, k_pool, v_pool, k_q, v_q, k_scale, v_scale, stream, host, stage);
+    }
+}
 void to_f16(const float* x, uint16_t* y, int64_t n, void* stream) {
     switch (shape_index()) {
         case kMoeShape: prefill_moe::to_f16(x, y, n, stream); break;
@@ -308,6 +315,15 @@ void rope(float* x, int64_t T, int64_t heads, int64_t dim, int64_t ld, int64_t p
     }
 }
 void norm_rope(const float* src, int64_t s_ld, int64_t s_hs, float* dst, int64_t d_ld, int64_t d_hs, const float* w,
+               int64_t T, int64_t heads, int64_t dim, float eps, int64_t pos0, const basalt::kernels::RopeScaling& scaling,
+               void* stream) {
+    switch (shape_index()) {
+        case kMoeShape: prefill_moe::norm_rope(src, s_ld, s_hs, dst, d_ld, d_hs, w, T, heads, dim, eps, pos0, scaling, stream); break;
+        case kA3bShape: prefill_a3b::norm_rope(src, s_ld, s_hs, dst, d_ld, d_hs, w, T, heads, dim, eps, pos0, scaling, stream); break;
+        default: prefill_flash::norm_rope(src, s_ld, s_hs, dst, d_ld, d_hs, w, T, heads, dim, eps, pos0, scaling, stream);
+    }
+}
+void norm_rope(const uint16_t* src, int64_t s_ld, int64_t s_hs, uint16_t* dst, int64_t d_ld, int64_t d_hs, const float* w,
                int64_t T, int64_t heads, int64_t dim, float eps, int64_t pos0, const basalt::kernels::RopeScaling& scaling,
                void* stream) {
     switch (shape_index()) {

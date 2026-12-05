@@ -801,8 +801,13 @@ __global__ void rope_kernel(float* __restrict__ x, int64_t heads, int64_t dim, i
 // a thread per value, the row's sum through block_sum (a block of fewer warps adds the same partials: the second stage
 // pads with zeros either way), the normed values through shared memory for the rotation.  The same expressions as the
 // three kernels, so the same bits.
-template <bool TAB>
-__global__ void norm_rope_kernel(const float* __restrict__ src, int64_t s_ld, int64_t s_hs, float* dst, int64_t d_ld,
+// one element of a row held as FP32 or BF16
+__device__ __forceinline__ float ld_el(const float* p) { return *p; }
+__device__ __forceinline__ float ld_el(const uint16_t* p) { return bfv(*p); }
+__device__ __forceinline__ void st_el(float* p, float v) { *p = v; }
+__device__ __forceinline__ void st_el(uint16_t* p, float v) { *p = bf(v); }
+template <bool TAB, class ST, class DT>
+__global__ void norm_rope_kernel(const ST* __restrict__ src, int64_t s_ld, int64_t s_hs, DT* dst, int64_t d_ld,
                                  int64_t d_hs, const float* __restrict__ w, int64_t heads, float eps, int64_t pos0,
                                  float theta_scale, float freq_scale, float corr_low, float corr_high, float ext_factor,
                                  float mscale, const int32_t* __restrict__ mtab, basalt::kernels::RopeTab rt) {
@@ -810,12 +815,12 @@ __global__ void norm_rope_kernel(const float* __restrict__ src, int64_t s_ld, in
     __shared__ float row[256];
     const int64_t r = blockIdx.x, t = r / heads, h = r % heads;
     const int c = threadIdx.x, cols = blockDim.x;
-    const float x = src[t * s_ld + h * s_hs + c];
+    const float x = ld_el(src + t * s_ld + h * s_hs + c);
     const float s = rsqrtf(block_sum(x * x, sh) / (float) cols + eps);
     const float y = s * x * w[c];
     row[c] = y;
     __syncthreads();
-    float* o = dst + t * d_ld + h * d_hs;
+    DT* o = dst + t * d_ld + h * d_hs;
     if (c < 32) {
         const int pair = c;
         float cs, sn;
@@ -827,10 +832,10 @@ __global__ void norm_rope_kernel(const float* __restrict__ src, int64_t s_ld, in
                                                pair, cs, sn);
         }
         const float a = row[pair], b = row[pair + 32];
-        o[pair] = a * cs - b * sn;
-        o[pair + 32] = a * sn + b * cs;
+        st_el(o + pair, a * cs - b * sn);
+        st_el(o + pair + 32, a * sn + b * cs);
     } else if (c >= 64) {
-        o[c] = y;
+        st_el(o + c, y);
     }
 }
 __global__ void split_q_kernel(const float* __restrict__ qf, float* __restrict__ q, int64_t T) {
@@ -849,7 +854,8 @@ __global__ void gate_attn_kernel(const float* __restrict__ a, const float* __res
 
 // one block per (token, kv head, 64-value group); 64 threads. KV streaming: the pool page only if the block is
 // resident (table >= 0), and the host copy and the prompt path's staging pool (both identity layout) when given.
-__global__ void kv_append_kernel(const float* __restrict__ K, const float* __restrict__ V, int64_t pos0,
+template <class KT>
+__global__ void kv_append_kernel(const KT* __restrict__ K, const KT* __restrict__ V, int64_t pos0,
                                  const int32_t* __restrict__ table, int64_t page_size, uint16_t* k_pool,
                                  uint16_t* v_pool, int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale,
                                  basalt::kernels::KvHostPools host, basalt::kernels::KvHostPools stage) {
@@ -857,7 +863,7 @@ __global__ void kv_append_kernel(const float* __restrict__ K, const float* __res
     const int kvh = blockIdx.y, g = blockIdx.z >> 1;
     const bool is_v = (blockIdx.z & 1) != 0;
     const int d = g * 64 + threadIdx.x;
-    const float x = (is_v ? V : K)[t * 512 + kvh * 256 + d];
+    const float x = ld_el((is_v ? V : K) + t * 512 + kvh * 256 + d);
     const int64_t pos = pos0 + t;
     const int64_t page = table[pos / page_size];
     const int64_t row = (page * 2 + kvh) * page_size + pos % page_size;
@@ -911,14 +917,25 @@ __global__ void to_bf16_kernel(const float* __restrict__ x, uint16_t* __restrict
 
 }  // namespace
 
-void kv_append(const float* K, const float* V, int64_t T, int64_t pos0, const int32_t* page_table, int64_t page_size,
+template <class KT>
+void kv_append_t(const KT* K, const KT* V, int64_t T, int64_t pos0, const int32_t* page_table, int64_t page_size,
                uint16_t* k_pool, uint16_t* v_pool, int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale,
                void* stream, const basalt::kernels::KvHostPools* host, const basalt::kernels::KvHostPools* stage) {
     if (T <= 0) return;
-    kv_append_kernel<<<dim3((unsigned) T, 2, 8), 64, 0, (cudaStream_t) stream>>>(
+    kv_append_kernel<KT><<<dim3((unsigned) T, 2, 8), 64, 0, (cudaStream_t) stream>>>(
         K, V, pos0, page_table, page_size, k_pool, v_pool, k_q, v_q, k_scale, v_scale,
         host ? *host : basalt::kernels::KvHostPools{}, stage ? *stage : basalt::kernels::KvHostPools{});
     check("kv_append");
+}
+void kv_append(const float* K, const float* V, int64_t T, int64_t pos0, const int32_t* page_table, int64_t page_size,
+               uint16_t* k_pool, uint16_t* v_pool, int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale,
+               void* stream, const basalt::kernels::KvHostPools* host, const basalt::kernels::KvHostPools* stage) {
+    kv_append_t(K, V, T, pos0, page_table, page_size, k_pool, v_pool, k_q, v_q, k_scale, v_scale, stream, host, stage);
+}
+void kv_append(const uint16_t* K, const uint16_t* V, int64_t T, int64_t pos0, const int32_t* page_table, int64_t page_size,
+               uint16_t* k_pool, uint16_t* v_pool, int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale,
+               void* stream, const basalt::kernels::KvHostPools* host, const basalt::kernels::KvHostPools* stage) {
+    kv_append_t(K, V, T, pos0, page_table, page_size, k_pool, v_pool, k_q, v_q, k_scale, v_scale, stream, host, stage);
 }
 void to_f16(const float* x, uint16_t* y, int64_t n, void* stream) {
     if (n <= 0) return;
@@ -1163,7 +1180,8 @@ void rope(float* x, int64_t T, int64_t heads, int64_t dim, int64_t ld, int64_t p
             basalt::kernels::mrope_table(), rt);
     check("rope");
 }
-void norm_rope(const float* src, int64_t s_ld, int64_t s_hs, float* dst, int64_t d_ld, int64_t d_hs, const float* w,
+template <class ST, class DT>
+void norm_rope_t(const ST* src, int64_t s_ld, int64_t s_hs, DT* dst, int64_t d_ld, int64_t d_hs, const float* w,
                int64_t T, int64_t heads, int64_t dim, float eps, int64_t pos0, const basalt::kernels::RopeScaling& scaling,
                void* stream) {
     if (T <= 0) return;
@@ -1180,14 +1198,24 @@ void norm_rope(const float* src, int64_t s_ld, int64_t s_hs, float* dst, int64_t
     const basalt::kernels::RopeTab rt = basalt::kernels::rope_table_for(scaling);
     const unsigned rows = (unsigned) (T * heads);
     if (rt.cos != nullptr)
-        norm_rope_kernel<true><<<rows, (unsigned) dim, 0, (cudaStream_t) stream>>>(
+        norm_rope_kernel<true, ST, DT><<<rows, (unsigned) dim, 0, (cudaStream_t) stream>>>(
             src, s_ld, s_hs, dst, d_ld, d_hs, w, heads, eps, pos0, theta_scale, k.freq_scale, k.corr_low, k.corr_high,
             k.ext_factor, k.attn_factor, basalt::kernels::mrope_table(), rt);
     else
-        norm_rope_kernel<false><<<rows, (unsigned) dim, 0, (cudaStream_t) stream>>>(
+        norm_rope_kernel<false, ST, DT><<<rows, (unsigned) dim, 0, (cudaStream_t) stream>>>(
             src, s_ld, s_hs, dst, d_ld, d_hs, w, heads, eps, pos0, theta_scale, k.freq_scale, k.corr_low, k.corr_high,
             k.ext_factor, k.attn_factor, basalt::kernels::mrope_table(), rt);
     check("norm_rope");
+}
+void norm_rope(const float* src, int64_t s_ld, int64_t s_hs, float* dst, int64_t d_ld, int64_t d_hs, const float* w,
+               int64_t T, int64_t heads, int64_t dim, float eps, int64_t pos0, const basalt::kernels::RopeScaling& scaling,
+               void* stream) {
+    norm_rope_t(src, s_ld, s_hs, dst, d_ld, d_hs, w, T, heads, dim, eps, pos0, scaling, stream);
+}
+void norm_rope(const uint16_t* src, int64_t s_ld, int64_t s_hs, uint16_t* dst, int64_t d_ld, int64_t d_hs, const float* w,
+               int64_t T, int64_t heads, int64_t dim, float eps, int64_t pos0, const basalt::kernels::RopeScaling& scaling,
+               void* stream) {
+    norm_rope_t(src, s_ld, s_hs, dst, d_ld, d_hs, w, T, heads, dim, eps, pos0, scaling, stream);
 }
 void split_q(const float* q_full, float* q, int64_t T, void* stream) {
     split_q_kernel<<<blocks_for(T * NH * 256), 256, 0, (cudaStream_t) stream>>>(q_full, q, T);

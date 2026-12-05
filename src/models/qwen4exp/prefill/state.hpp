@@ -58,6 +58,11 @@ struct Prefill::Impl {
     void* gdn_work = nullptr;   // the recurrence's packets (gdn_work_bytes)
     // QSA
     float *Kc = nullptr, *Vc = nullptr, *Qf = nullptr, *q = nullptr, *idx_raw = nullptr, *q_idx = nullptr, *attn = nullptr;
+    /// The QSA layer's BF16 rows (the default int8/FP16 KV without rotation, qsa_bf16): K, V, q_full and q, in place of
+    /// the FP32 ones above, which stay null then.  `attn` is then only the union and selection scratch (attn_bytes).
+    uint16_t *Kb = nullptr, *Vb = nullptr, *Qfb = nullptr, *qb = nullptr;
+    bool qsa_bf16 = false;
+    uint64_t attn_bytes = 0;
     uint16_t* attn_h = nullptr;
     int32_t* steps_dev = nullptr;
     std::vector<int32_t> steps_host;

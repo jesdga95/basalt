@@ -38,12 +38,24 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                           *wiqn = need(v, "indexer.q_norm.weight", err),
                           *wikn = need(v, "indexer.k_norm.weight", err);
     if (!wq || !wk || !wv || !wo || !wik || !wiq || !wqn || !wkn || !wiqn || !wikn) return false;
-    if (!i8_proj(m.gemm, v, m.mixed_h, T,
-                 {{"attn_q.weight", wq, m.Qf}, {"attn_k.weight", wk, m.Kc}, {"attn_v.weight", wv, m.Vc},
-                  {"indexer.q_proj.weight", wiq, m.q_idx}, {"indexer.k_proj.weight", wik, m.idx_raw}}, err))
-        return false;
-    norm_rope(m.Kc, 512, 256, m.Kc, 512, 256, (const float*) wkn->data, T, 2, 256, EPS, p0, basalt::kernels::rope_scaling(),
-              m.cs);
+    if (m.qsa_bf16) {
+        // q_full, K and V leave the int8 product as BF16 rows; the indexer's two products reuse the plane the first one
+        // filled and stay FP32 (their rows are small)
+        if (!i8_proj(m.gemm, v, m.mixed_h, T, {{"attn_q.weight", wq, m.Qfb}, {"attn_k.weight", wk, m.Kb},
+                                               {"attn_v.weight", wv, m.Vb}}, err, i8::Epilogue::StoreBF16) ||
+            !i8_proj(m.gemm, v, nullptr, T, {{"indexer.q_proj.weight", wiq, m.q_idx},
+                                             {"indexer.k_proj.weight", wik, m.idx_raw}}, err))
+            return false;
+        norm_rope(m.Kb, 512, 256, m.Kb, 512, 256, (const float*) wkn->data, T, 2, 256, EPS, p0,
+                  basalt::kernels::rope_scaling(), m.cs);
+    } else {
+        if (!i8_proj(m.gemm, v, m.mixed_h, T,
+                     {{"attn_q.weight", wq, m.Qf}, {"attn_k.weight", wk, m.Kc}, {"attn_v.weight", wv, m.Vc},
+                      {"indexer.q_proj.weight", wiq, m.q_idx}, {"indexer.k_proj.weight", wik, m.idx_raw}}, err))
+            return false;
+        norm_rope(m.Kc, 512, 256, m.Kc, 512, 256, (const float*) wkn->data, T, 2, 256, EPS, p0,
+                  basalt::kernels::rope_scaling(), m.cs);
+    }
     // KV streaming: this layer's cells [0, p0) come in from the host copy to the staging pool, and the
     // chunk's cells go to the host copy, the staging pool, and the VRAM slots of resident blocks
     const bool staged = st.kv_mode == 1;
@@ -53,7 +65,11 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                                             (p0 + s.page_size - 1) / s.page_size, s, m.cs);
     }
     const basalt::kernels::KvHostPools* host_w = &st.host;
-    if (st.kv_hybrid) {   // K8V4: K INT8 unrotated, V rotated Q4_0 (only V and the output rotate)
+    if (m.qsa_bf16) {   // the default int8 / FP16 KV
+        kv_append(m.Kb, m.Vb, T, p0, st.page_table, s.page_size, st.kv_int8 ? nullptr : st.k_pool,
+                  st.kv_int8 ? nullptr : st.v_pool, st.k_q, st.v_q, st.k_scale, st.v_scale, m.cs,
+                  host_w, staged ? &m.stage : nullptr);
+    } else if (st.kv_hybrid) {   // K8V4: K INT8 unrotated, V rotated Q4_0 (only V and the output rotate)
         basalt::kernels::fwht256_inplace_cuda(m.Vc, T * 2, m.cs);
         kv_append(m.Kc, m.Kc, T, p0, st.page_table, s.page_size, nullptr, nullptr,
                   st.k_q, st.k_q, st.k_scale, st.k_scale, m.cs, nullptr,   // mode 0: no host mirror
@@ -76,8 +92,12 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                       host_w, staged ? &m.stage : nullptr);
     }
     // q from q_full's q halves, normed and rotated
-    norm_rope(m.Qf, NH * 512, 512, m.q, ZV, 256, (const float*) wqn->data, T, NH, 256, EPS, p0,
-              basalt::kernels::rope_scaling(), m.cs);
+    if (m.qsa_bf16)
+        norm_rope(m.Qfb, NH * 512, 512, m.qb, ZV, 256, (const float*) wqn->data, T, NH, 256, EPS, p0,
+                  basalt::kernels::rope_scaling(), m.cs);
+    else
+        norm_rope(m.Qf, NH * 512, 512, m.q, ZV, 256, (const float*) wqn->data, T, NH, 256, EPS, p0,
+                  basalt::kernels::rope_scaling(), m.cs);
     if (st.kv_rot) basalt::kernels::fwht256_inplace_cuda(m.q, T * NH, m.cs);
     norm_rope(m.q_idx, IDXQ, IDXD, m.q_idx, IDXQ, IDXD, (const float*) wiqn->data, T, 4, IDXD, EPS, p0,
               basalt::kernels::rope_scaling(), m.cs);
@@ -108,7 +128,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     namespace tp = basalt::kernels::two_pass;
     static const bool tp_off = basalt::core::exp_flag("qsa_select_3x", 0) != 0;
     static const bool tp_check = !tp_off && basalt::core::exp_flag("qsa_two_pass_check", 0) != 0;
-    const uint64_t tp_bytes = (uint64_t) T * ZV * sizeof(float);
+    const uint64_t tp_bytes = m.attn_bytes;
     const int64_t tp_nbid = (int64_t) m.steps_host[(size_t) ((T - 1) * basalt::kernels::kStepCount +
                                                              basalt::kernels::kStepNBid)];
     // the two-pass keys are prepared once, for a card where the BF16 scorer declines
@@ -203,10 +223,16 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     // 16 query heads (Qwen4-35B-A3B, Qwen4-MoE): the block-union kernel, its unions in m.attn (free on the gated path)
     // the union path's epilogue also writes the o-projection's int8 activations into the bound plane
     void* plane = wo->i8 != nullptr ? m.gemm.i8_plane() : nullptr;
-    const bool rows_i8 = !st.kv_rot && !st.kv_hybrid && plane != nullptr &&
+    if (m.qsa_bf16 && (plane == nullptr || !basalt::kernels::qsa_prompt_attn_union_bf16(
+                                               m.qb, pools, m.sel_ids, m.steps_dev, m.cap, s, m.Qfb, m.attn_h, T, m.attn,
+                                               tp_bytes, m.cs, (int8_t*) plane, i8::plane_scales(plane, T, ZV)))) {
+        err = "prefill: " + v.name("attn_output.weight") + ": the union attention did not run on the BF16 rows";
+        return false;
+    }
+    const bool rows_i8 = m.qsa_bf16 || (!st.kv_rot && !st.kv_hybrid && plane != nullptr &&
                          basalt::kernels::qsa_prompt_attn_union(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, nullptr,
                                                                 m.Qf, m.attn_h, T, m.attn, tp_bytes, m.cs,
-                                                                (int8_t*) plane, i8::plane_scales(plane, T, ZV));
+                                                                (int8_t*) plane, i8::plane_scales(plane, T, ZV)));
     const bool gated = rows_i8 ||
                        (!st.kv_rot && !st.kv_hybrid &&
                         (basalt::kernels::qsa_prompt_attn_union(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, nullptr,

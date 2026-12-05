@@ -54,6 +54,13 @@ bool qsa_prompt_attn_union(const float* q, const QsaAttnPools& pools, const int3
                            int64_t n_q, void* scratch, uint64_t scratch_bytes, void* stream, int8_t* q_codes = nullptr,
                            float* q_scales = nullptr);
 
+/// The same with BF16 query rows and q_full (the gate halves), gated: out16 and the int8 rows as above; the union scratch
+/// holds the tiles (qsa_prompt_union_scratch_bytes).
+bool qsa_prompt_attn_union_bf16(const uint16_t* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                                int64_t cap, const QsaShapes& s, const uint16_t* q_full, uint16_t* out16, int64_t n_q,
+                                void* scratch, uint64_t scratch_bytes, void* stream, int8_t* q_codes = nullptr,
+                                float* q_scales = nullptr);
+
 /// Loads this file's kernels now (their first launch otherwise loads them, milliseconds, inside the first prompt).
 void qsa_prompt_union_warm();
 }  // namespace basalt::kernels
