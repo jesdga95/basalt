@@ -136,7 +136,9 @@ no line when it parks (DeepSeek) shows them after its first restore, without evi
 Off at 0. With a budget, conversations of at least 8,192 tokens are written to `conversations` in the model's cache folder when they leave
 RAM, a session, or at exit. Only the system prompt's and the last three turns' states are stored. Files are bound to the model and settings
 they were made with, and checked by hash; a bad file is deleted. The folder is capped by the budget (least recently used first), and a
-write always leaves 4 GiB of the volume free. After a restart, a prompt that starts with a stored conversation reads it back.
+write always leaves 4 GiB of the volume free. `--conversation-cache-disk-exit-only` keeps the idle
+path off the disk: a conversation is then written when it leaves the session or the RAM cache, and at
+exit, not after every idle turn (the per-turn image is the conversation's cells, which grow with the context). After a restart, a prompt that starts with a stored conversation reads it back.
 
 ## Sleep: `--idle-sleep`
 
