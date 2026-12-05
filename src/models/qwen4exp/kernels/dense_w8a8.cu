@@ -22,7 +22,6 @@
 namespace basalt::kernels {
 namespace {
 
-constexpr int kQ81B = 36;       // bytes of a q8_1 block: half2 (d, d * sum), 32 codes
 constexpr int kMaxTok = 1024;   // columns a call takes in one scratch
 constexpr int kMaxIn = 8192;
 
@@ -93,7 +92,6 @@ bool dense_w8a8_supported(int n_in, int ncols, int n_out0, int n_out1, const voi
 void dense_w8a8(const void* w0, float* y0, int n_out0, const void* w1, float* y1, int n_out1, const void* x_q8_1, int n_in,
                 int ncols, void* stream) {
     namespace i8 = basalt::prefill::i8;
-    const auto s = (cudaStream_t) stream;
     Plane& pl = scratch_of(x_q8_1);
     if (pl.p == nullptr || pl.n_in != n_in || pl.ncols != ncols) {
         basalt::log::error("basalt", "dense_w8a8: no int8 plane quantized for this activation buffer (n_in %d, ncols %d)", n_in, ncols);
