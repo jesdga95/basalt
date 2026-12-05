@@ -15,6 +15,13 @@ namespace basalt::prefill {
 using namespace detail;
 
 bool Prefill::Run::Chunk::inputs() {
+    // ---- the QSA step records of every position in the chunk, first on the stream: this copy comes from pageable memory,
+    // so it reaches the copy engine only when the stream does, and the expert stream's copies (started right after the
+    // inputs) would be ahead of it there - the layer would wait for a whole layer of experts before its first kernel
+    // ---- the QSA step records of every position in the chunk
+    for (int64_t t = 0; t < T; ++t) basalt::kernels::qsa_step_fill(m.steps_host.data() + t * basalt::kernels::kStepCount, p0 + t, s);
+    cudaMemcpyAsync(m.steps_dev, m.steps_host.data(), (size_t) T * basalt::kernels::kStepCount * 4,
+                    cudaMemcpyHostToDevice, m.cs);
     // ---- embeddings, broadcast to the four streams - or, in a later stage of a layer split, the rows the
     // previous stage handed on
     if (owner.hand_in_ != nullptr) {
@@ -78,10 +85,6 @@ bool Prefill::Run::Chunk::inputs() {
             return run.ple_gather(c0, b, run.ple_next_err);
         });
     for (int64_t t = 0; t < T; ++t) { prev[0] = prev[1]; prev[1] = (int32_t) tokens[c0 + t]; }
-    // ---- the QSA step records of every position in the chunk
-    for (int64_t t = 0; t < T; ++t) basalt::kernels::qsa_step_fill(m.steps_host.data() + t * basalt::kernels::kStepCount, p0 + t, s);
-    cudaMemcpyAsync(m.steps_dev, m.steps_host.data(), (size_t) T * basalt::kernels::kStepCount * 4,
-                    cudaMemcpyHostToDevice, m.cs);
     for (int64_t l = 0; l < LB; ++l) (core::is_qsa_layer(g, l) ? qsa_index : gdn_index) += 1;
     return true;
 }
