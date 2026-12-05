@@ -78,6 +78,17 @@ class Qwen4Exp(Arch):
         model.where.clear()
         model.where.update(where)
 
+    def mtp_layers(self, kv):
+        """llama.cpp's Qwen4 GGUFs count the next-n (MTP) blocks in block_count, after the main stack. Those blocks go to
+        mtp/* (as hy4flash's do) and the main sections keep the rest. A GGUF whose block_count already leaves the drafter
+        out (whole groups of the attention interval) has none."""
+        n = int(kv.get("qwen4exp.block_count", 0))
+        k = int(kv.get("qwen4exp.nextn_predict_layers", 0))
+        interval = int(kv.get("qwen4exp.full_attention_interval", 0))
+        if k <= 0 or interval <= 0 or n % interval == 0 or (n - k) % interval != 0:
+            return []
+        return list(range(n - k, n))
+
     def license(self, kv):
         """The model's license, with its full text (the license requires it in every copy)."""
         declared = str(kv.get("general.license", "")).lower()
