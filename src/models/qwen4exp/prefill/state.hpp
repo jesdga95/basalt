@@ -38,11 +38,10 @@ struct Prefill::Impl {
     Gemm gemm;
     std::vector<void*> owned;
     // chunk buffers
-    float *emb = nullptr, *R = nullptr, *xn = nullptr, *lo = nullptr, *gated = nullptr, *inj = nullptr;
+    float *emb = nullptr, *R = nullptr, *xn = nullptr, *lo = nullptr, *inj = nullptr;
     float* grs = nullptr;                    // the hyper-connection read's row scales (T x 4)
     // R's rows in BF16 inside a chunk (the first half of R's FP32 allocation; FP32 between chunks: r_widen/r_narrow)
     uint16_t* Rb = nullptr;
-    uint16_t *xn16 = nullptr, *lo16 = nullptr;
     float* mixed = nullptr;
     uint16_t *mixed_bf = nullptr, *mixed_h = nullptr;
     // mixed holds the FFN half's rows: the int8 hc path writes only their 16-bit images there (the FP4 experts quantize

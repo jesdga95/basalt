@@ -93,9 +93,10 @@ uint64_t gdn_set_bytes(size_t T) {
 // the hyper-connection's rows kept between halves: the mix weights, the bottleneck, the normed residual and its scales
 uint64_t hc_set_bytes(size_t T) {
     Alloc a; a.count_only = true; bool ok = true;
-    a.take<float>(T * D, ok); a.take<float>(T * LR, ok); a.take<uint16_t>(T * LR, ok);
-    a.take<uint16_t>(T * D, ok); a.take<float>(T * HC, ok);
-    return a.used;
+    a.take<float>(T * LR, ok); a.take<float>(T * HC, ok);
+    Alloc e; e.count_only = true;
+    e.take<float>(T * N, ok);   // the embedding rows (before the first layer), over the same bytes
+    return std::max(a.used, e.used);
 }
 // The QSA layer's rows in BF16 and the attention without an FP32 output: the default int8 / FP16 KV (no rotation, no
 // hybrid, no Q4 or K8V5 pools) on the union kernels' geometry.  The other KV forms keep the FP32 rows and the decode
@@ -344,9 +345,10 @@ bool Prefill::carve(size_t T, void* alloc) {
             // region holds no scratch, and the embedding rows before the first layer's: they sit at its start
             Alloc h;
             h.base = base; h.cap = region; h.owned = &m.owned;
-            m.gated = h.take<float>(T * D, ok); m.lo = h.take<float>(T * LR, ok); m.lo16 = h.take<uint16_t>(T * LR, ok);
-            m.xn16 = h.take<uint16_t>(T * D, ok); m.grs = h.take<float>(T * HC, ok);
-            m.emb = m.gated;
+            m.lo = h.take<float>(T * LR, ok); m.grs = h.take<float>(T * HC, ok);
+            Alloc e;
+            e.base = base; e.cap = region; e.owned = &m.owned;
+            m.emb = e.take<float>(T * N, ok);
         }
         Alloc a;
         a.base = base; a.cap = region; a.owned = &m.owned;

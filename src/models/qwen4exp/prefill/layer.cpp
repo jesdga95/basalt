@@ -49,22 +49,18 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
                               *wu = need(v, su.c_str(), err), *wi = need(v, si.c_str(), err);
         if (!wn || !wd || !wu || !wi) return false;
         if (!hc_read_ok(wn, wi, si, err)) return false;
-        // the hc read (hc_read): the row scales, this half's injection logits, and the normed rows' int8 image for the
-        // int8 hc down product (else their BF16 image)
-        if (!normed) hc_read(m.Rb, nullptr, m.inj, (const float*) wn->data, (const uint16_t*) wi->data, EPS, m.grs,
-                             wd->i8 != nullptr ? nullptr : m.xn16, wd->i8 != nullptr ? (int8_t*) m.gemm.i8_plane() : nullptr,
-                             i8::plane_scales(m.gemm.i8_plane(), T, D), T, m.cs);
-        normed = false;
-        if (wd->i8 != nullptr) {
-            const Gemm::I8Out o{wd->i8, wd->i8_scales, LR, m.lo, 0};
-            m.gemm.i8_multi(nullptr, 2, T, D, &o, 1);
-        } else if (!bf16_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err)) {
+        if (wd->i8 == nullptr || wu->i8 == nullptr) {
+            err = "prefill: " + (wd->i8 == nullptr ? sd : su) + " has no int8 copy (the pack's dense_i8 section)";
             return false;
         }
-        if (wu->i8 == nullptr) gr_silu(m.lo, m.lo16, T, m.cs);
-        if (wu->kind != core::WeightKind::Bf16InF32 || !wu->data || wu->ne1 != D || wu->ne0 != LR) {
-            err = "prefill: " + su + " is not a resident BF16 tensor of the hc shape";
-            return false;
+        // the hc read (hc_read): the row scales, this half's injection logits, and the normed rows' int8 image for the
+        // int8 hc down product
+        if (!normed) hc_read(m.Rb, nullptr, m.inj, (const float*) wn->data, (const uint16_t*) wi->data, EPS, m.grs,
+                             nullptr, (int8_t*) m.gemm.i8_plane(), i8::plane_scales(m.gemm.i8_plane(), T, D), T, m.cs);
+        normed = false;
+        {
+            const Gemm::I8Out o{wd->i8, wd->i8_scales, LR, m.lo, 0};
+            m.gemm.i8_multi(nullptr, 2, T, D, &o, 1);
         }
         // the attention half reads only the BF16 and FP16 images of the mixed rows; the block drafter's taps of layer
         // l - 1 are this layer's block input, so at their layer the fp32 rows too
@@ -72,17 +68,12 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
         for (size_t k = 0; half == 0 && k < owner.df_layers_.size() && owner.df_taps_ != nullptr; ++k)
             if (owner.df_layers_[k] + 1 == l) tap = (int) k;
         // the FP32 rows: the taps, and the BF16 path's FFN half; the int8 path's FFN half reads mixed_h (m.mixed32())
-        float* mixed32 = (half == 0 || wu->i8 != nullptr) && tap < 0 ? nullptr : m.mixed;
+        float* mixed32 = tap < 0 ? nullptr : m.mixed;
         m.mixed32_ok = mixed32 != nullptr;
         uint16_t* const mixed_bf = half == 0 && core::is_qsa_layer(g, l) && qsa_reads_fp16_only(v) ? nullptr : m.mixed_bf;
-        if (wu->i8 != nullptr) {
-            gr_up_mix_q(m.lo, (int8_t*) m.gemm.i8_plane(), i8::plane_scales(m.gemm.i8_plane(), T, LR), (const int8_t*) wu->i8,
-                        (const float*) wu->i8_scales, m.Rb, m.grs, (const float*) wn->data, mixed32, mixed_bf, m.mixed_h, T,
-                        m.cs);
-        } else {
-            up_mix(m.gemm, (const uint16_t*) wu->data, m.lo16, m.gated, (const uint16_t*) m.Rb, m.grs,
-                   (const float*) wn->data, mixed32, m.mixed_bf, m.mixed_h, T, m.cs);
-        }
+        gr_up_mix_q(m.lo, (int8_t*) m.gemm.i8_plane(), i8::plane_scales(m.gemm.i8_plane(), T, LR), (const int8_t*) wu->i8,
+                    (const float*) wu->i8_scales, m.Rb, m.grs, (const float*) wn->data, mixed32, mixed_bf, m.mixed_h, T,
+                    m.cs);
         if (tap >= 0) {   // the chunk's last rows
             const int64_t nt = owner.dflash2_tap_rows(T);
             cudaMemcpy2DAsync(owner.df_taps_ + (size_t) tap * N, (size_t) owner.df_ld_ * sizeof(float),
@@ -110,9 +101,13 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
             const core::WeightRef *wnn = need(vn, nn.c_str(), err), *wdn = need(vn, nd.c_str(), err),
                                   *win = need(vn, ni.c_str(), err);
             if (!wnn || !wdn || !win || !hc_read_ok(wnn, win, ni, err)) return false;
+            if (wdn->i8 == nullptr) {
+                err = "prefill: " + vn.name(nd.c_str()) + " has no int8 copy (the pack's dense_i8 section)";
+                return false;
+            }
             hc_read(m.Rb, m.bo, m.inj, (const float*) wnn->data, (const uint16_t*) win->data, EPS, m.grs,
-                    wdn->i8 != nullptr ? nullptr : m.xn16, wdn->i8 != nullptr ? (int8_t*) m.gemm.i8_plane() : nullptr,
-                    i8::plane_scales(m.gemm.i8_plane(), T, D), T, m.cs, m.comb.Dm != nullptr ? &m.comb : nullptr);
+                    nullptr, (int8_t*) m.gemm.i8_plane(), i8::plane_scales(m.gemm.i8_plane(), T, D), T, m.cs,
+                    m.comb.Dm != nullptr ? &m.comb : nullptr);
             normed = true;
         } else {
             if (m.comb.Dm != nullptr)
