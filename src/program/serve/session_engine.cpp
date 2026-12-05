@@ -14,6 +14,7 @@
 #include "basalt/core/trace.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/program/community_row.hpp"
+#include "basalt/program/model_registry.hpp"
 #include "basalt/program/conv_cache.hpp"
 #include "basalt/program/probe_rates.hpp"
 #include "basalt/protocol.hpp"
@@ -104,18 +105,16 @@ public:
         }
         return 0;
     }
-    // the pack's quantization label and the PCI bus ids of the cards this engine computes on, primary first: what a
+    // the pack's quantization label (the model registry's, from its tensor formats) and the PCI bus ids of the cards this engine computes on, primary first: what a
     // benchmark row records
     std::string identity_words() const {
-        const basalt::core::Json* nm = model_file.meta().get("name");
         std::string ids;
         for (const basalt::model::GpuCards::Card& c : o.gpus.cards) {
             const int d = c.device;
             std::string bus;
             if (basalt::core::device_pci_bus_id(d, bus)) ids += (ids.empty() ? "" : ",") + bus;
         }
-        std::string quant = basalt::program::pack_quant_label(nm != nullptr && nm->is_string() ? nm->s : std::string());
-        if (quant == "unknown" && !o.community_quant.empty()) quant = o.community_quant;   // the model names it when the pack's name does not
+        const std::string quant = basalt::program::identify_pack(model_file).quant;
         return "quant=" + quant + " gpus=" + ids + " ";
     }
     int init_after_input() override {
