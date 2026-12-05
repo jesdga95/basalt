@@ -44,7 +44,7 @@ uint64_t gdn_state_floats(const ModelGeometry& g) {
 /// `NG_HIST` rows of `hc_dim` floats: the PLE conv's history, which is the ONLY PLE state that lives in the
 /// session arena.  The table and the weights are model-level and the caller owns them.
 static uint64_t ple_hist_bytes() {
-    return (uint64_t) basalt::kernels::NG_HIST * basalt::kernels::NG_HC_DIM * sizeof(float);
+    return (uint64_t) basalt::kernels::NG_HIST * basalt::kernels::ple_hc_dim() * sizeof(float);
 }
 
 uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int64_t layer_lo, int64_t layer_hi) {
@@ -339,7 +339,7 @@ uint64_t prompt_session_layout(const ModelGeometry& g, int64_t max_cells, int64_
     for (int64_t j = 0; j < s.qsa_alloc; ++j) qsa_prompt_state_carve(g, max_cells, take(per), s.qsa_states[s.qsa_ord0 + j]);
     s.ple_hist = (float*) take(ple_hist_bytes());
     s.ple.hist = s.ple_hist;
-    s.ple.emb_dev = (float*) take((uint64_t) basalt::kernels::NG_N_EMBD * 4);
+    s.ple.emb_dev = (float*) take((uint64_t) basalt::kernels::ple_n_embd() * 4);
     s.ple.scratch = (float*) take(ple_run_scratch_bytes());
     s.ple.token = &s.ple_token;
     s.ple.prev = s.ple_prev;
@@ -372,7 +372,8 @@ void prompt_session_clear(SessionState& s, const ModelGeometry& g, void* stream)
 }
 
 bool session_copy_state(SessionState& dst, const SessionState& src, const ModelGeometry& g, int64_t layer_lo,
-                        int64_t layer_hi, int64_t cell0, int64_t cell1, const DeviceCopy& copy, std::string& err) {
+                        int64_t layer_hi, int64_t cell0, int64_t cell1, const DeviceCopy& copy, std::string& err,
+                        const DeviceCopy2D& copy_2d) {
     const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
     const int64_t g0 = layer_lo - layer_lo / I, g1 = layer_hi - layer_hi / I;   // the GDN ordinals of the range
     const int64_t q0 = layer_lo / I, q1 = layer_hi / I;                         // and the QSA ones
@@ -388,7 +389,8 @@ bool session_copy_state(SessionState& dst, const SessionState& src, const ModelG
         return false;
     }
     for (int64_t q = q0; q < q1; ++q)
-        if (!qsa_state_copy_cells(dst.qsa_states[q], src.qsa_states[q], g, cell0, cell1, copy, err)) return false;
+        if (!qsa_state_copy_cells(dst.qsa_states[q], src.qsa_states[q], g, cell0, cell1, copy, err, copy_2d))
+            return false;
     if (layer_lo <= 1 && 1 < layer_hi && !copy(dst.ple_hist, src.ple_hist, ple_hist_bytes())) {
         err = "a session state copy could not be queued";
         return false;
@@ -415,6 +417,7 @@ void stage_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionS
     sh.head_dim = g.head_dim;
     sh.idx_n_head = g.idx_q_heads;
     sh.idx_dim = g.idx_key_dim;
+    sh.idx_top_k = g.idx_top_k; sh.idx_block = g.idx_block; sh.n_rot = g.n_rot;
     for (int64_t j = 0; j < s.qsa_alloc; ++j) {
         QsaState& q = s.qsa_states[s.qsa_ord0 + j];
         qsa_step_fill(q.host_step, pos, sh);

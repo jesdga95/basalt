@@ -53,5 +53,5 @@ def checked(req: dict, engine) -> dict[int, float]:
     if bias and started and not known:
         raise ValueError("logit_bias: this engine build cannot apply token biases")
     if bias and getattr(engine, "batch", 0) and not (isinstance(info, dict) and info.get("slot_bias")):
-        raise ValueError("logit_bias: not supported with parallel slots (--parallel)")
+        raise ValueError("logit_bias: not supported beside other slots on this model")
     return bias

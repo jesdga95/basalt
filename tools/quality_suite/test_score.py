@@ -1,5 +1,5 @@
 """Tests for tools/quality_suite: the scorer's KLD, top-1 and PPL on a toy reference with known values, the Basalt rows
-reader, the role masks and the smoke slice. CPU only; vLLM is not needed."""
+reader, the role masks (Gemma 4, Qwen4) and the smoke slice. CPU only; vLLM is not needed."""
 import json
 import subprocess
 import sys
@@ -235,6 +235,20 @@ class RolesTest(unittest.TestCase):
         self.assertEqual(roles[13:16], [1, 1, 1])             # text and the generated tool-response stop token
         self.assertEqual(roles[16:19], [2, 2, 2])             # the injected response
         self.assertEqual(roles[19:], [1, 1])                  # text and the end of turn
+
+    def test_qwen4_assistant_spans_tool_call_and_tool_turn(self):
+        Q = {"<|im_start|>": 1, "<|im_end|>": 2, "<think>": 3, "</think>": 4, "<tool_call>": 5, "<|endoftext|>": 6}
+        A, NL, TC_CLOSE = 50, 9, 8
+        # system and user turns, assistant turn with the prefilled empty think block, text, a tool call and its <|im_end|>,
+        # the tool turn, a second assistant turn
+        ids = [1, 40, NL, 41, 2, NL, 1, 42, NL, 43, 2, NL, 1, A, NL, 3, 4, 60, Q["<tool_call>"], 61, TC_CLOSE, 2, NL,
+               1, 44, NL, 70, NL, 2, NL, 1, A, NL, 3, 4, 62, 2, NL]
+        roles = common.qwen4_roles(ids, Q, A).tolist()
+        self.assertTrue(all(r == 2 for r in roles[:17]))       # system, user, the assistant header and the empty think block
+        self.assertEqual(roles[17:22], [1] * 5)                # text, the tool call and the <|im_end|> that hands over
+        self.assertTrue(all(r == 2 for r in roles[22:35]))     # newline, the tool turn, the next header and think block
+        self.assertEqual(roles[35:37], [1, 1])                 # text and the end of turn
+        self.assertEqual(roles[37], 2)                         # the newline after <|im_end|>
 
     def test_smoke_slice(self):
         off = np.cumsum([0] + [100] * 41 + [6000])             # 42 conversations, the last one long

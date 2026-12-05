@@ -64,7 +64,7 @@ and prose least.
 ## Parallel slots
 
 Slots come from the elastic KV: it serves several requests at once with no setting, up to its most slots, and `--max-running N` caps them
-([running](../running.md#concurrent-requests)); it refuses `--parallel`. A start whose KV is not elastic (a layer split,
+([running](../running.md#concurrent-requests)). A start whose KV is not elastic (a layer split,
 `--kv-resident`, `--vram-elastic`, a context the elastic base covers) runs one slot, and `--max-running N` gives it N, each holding
 the whole context. Every `--kv` format serves its slots: `fp16` (resident) and `int8` run the slots' rows in shared windows, the rotated 4-bit
 formats (`q4_0`, `nvfp4`) and `k8v4`/`k8v5` have no shared-window attention kernel yet, so their slots take turns on the single-stream

@@ -60,7 +60,7 @@ bool QfnEngine::expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vec
 
 
 basalt::model::Result QfnEngine::probe_env(basalt::program::ProbeEnv& penv) {
-    if (ba_job) { ba_thr.join(); ba_job = false; }
+    ba_join();
     penv.pool = &pool;
     penv.ram_blob = [this](int64_t l, int64_t e) { return srcp->resident_blob(l, e); };
     if (const basalt::kernels::cpu::ExpertLayout& lay = basalt::kernels::cpu::expert_layout(); lay.native) penv.fmt = lay.fmt;
@@ -136,7 +136,7 @@ bool QfnEngine::vram_reserve(int64_t mib, int64_t& slots_now, std::string& e) {
 }
 
 QfnEngine::~QfnEngine() {
-    if (ba_job) { ba_thr.join(); ba_job = false; }
+    ba_join();
     {
         const basalt::core::OnDevice on0(0);
         if (adapt_stream != nullptr) (void) cudaStreamSynchronize(adapt_stream);
@@ -177,7 +177,7 @@ QfnEngine::~QfnEngine() {
 }
 
 void QfnEngine::at_exit() {
-    if (ba_job) { ba_thr.join(); ba_job = false; }
+    ba_join();
     apply_pending(true);
     (void) xq_drain();
     for (int st = 0; st < std::max(n_stages, 1); ++st)

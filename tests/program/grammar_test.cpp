@@ -388,6 +388,28 @@ static void test_lazy() {
     size_t sum = 0;
     for (uint8_t m : mask) sum += m;
     CHECK(sum == voc.size());                     // inactive: nothing is masked
+    // Inactive lazy mask must reject tokens that fire a trigger and immediately violate the grammar.
+    std::vector<std::string> lv = {"<c>1", "<c>a", ">1", ">a", "<c", "hello", ""};
+    Vocab lvoc(lv, {6});
+    GrammarState lw(g, tr);
+    lw.fill_mask(lvoc, mask);
+    CHECK(!mask[0] && mask[1] && mask[2] && mask[3] && mask[5]);
+    for (size_t id = 0; id < lvoc.size(); ++id) {
+        if (id == 6) continue;
+        CHECK((mask[id] != 0) == lw.allows(lvoc.bytes((int32_t) id), (int32_t) id));
+    }
+    CHECK(lw.accept("<c", 4) && !lw.active());
+    lw.fill_mask(lvoc, mask);
+    CHECK(!mask[0] && mask[1] && !mask[2] && mask[3] && mask[5]);
+    for (size_t id = 0; id < lvoc.size(); ++id) {
+        if (id == 6) continue;
+        CHECK((mask[id] != 0) == lw.allows(lvoc.bytes((int32_t) id), (int32_t) id));
+    }
+    Triggers lt;
+    lt.tokens = {0, 1};
+    GrammarState lts(g, lt);
+    lts.fill_mask(lvoc, mask);
+    CHECK(!mask[0] && mask[1] && mask[2] && mask[5]);
 }
 
 // <[id]> / !<[id]> references: matched by token id, in the mask and in accept.

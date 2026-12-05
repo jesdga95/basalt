@@ -18,7 +18,7 @@
 namespace basalt::kernels {
 namespace {
 
-constexpr int GMAX = 8;               // query heads per KV head
+constexpr int GMAX = kGqaMaxGroup;    // query heads per KV head
 constexpr int CHUNK = 32;             // cells per decode chunk
 constexpr int kDecSplits = 64;        // a decode row's blocks per KV head (its chunks dealt round robin)
 constexpr int HD = 256;              // the prompt kernel's head width
@@ -1636,8 +1636,8 @@ void gqa_window_attn_segs(const float* q, int n_head, int n_kv, int head_dim, co
         r.window = g.window;
         r.cap = g.cap;
         r.min_pos = g.min_pos;
-        r.causal = 0;
-        r.block = g.block ? 1 : 0;
+        r.causal = g.causal ? 1 : 0;
+        r.block = g.block && !g.causal ? 1 : 0;
         r.pos_dev = g.pos_dev;
         const int64_t lo = g.pos_dev ? 0 : std::max<int64_t>(g.min_pos, g.pos0 - g.window + 1);
         r.base = (int) (lo / CHUNK);

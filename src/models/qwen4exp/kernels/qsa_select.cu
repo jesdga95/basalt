@@ -1019,6 +1019,10 @@ void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx
                       int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks,
                       bool skip_identity) {
     if (nq <= 0) return;
+    if (s.idx_dim == 256) {   // Qwen4-MoE's indexer head: the wide kernel (qsa_select_wide.cu)
+        qsa_block_scores_wide(pooled, dead, q_idx, steps, nq, max_blocks, s, scores, stream, active_blocks);
+        return;
+    }
     if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R || nq > 65535) {
         basalt::log::error("basalt", "qsa_block_scores: unsupported indexer geometry");
         std::exit(1);
@@ -1063,6 +1067,10 @@ void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx
 void qsa_block_scores_seg(const QsaSegTable& t, const float* q_idx, const int32_t* steps, int64_t nq, int64_t max_blocks,
                           const QsaShapes& s, float* scores, void* stream, bool skip_identity) {
     if (nq <= 0) return;
+    if (s.idx_dim == 256) {
+        qsa_block_scores_seg_wide(t, q_idx, steps, nq, max_blocks, s, scores, stream);
+        return;
+    }
     if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R || nq > 65535 * MQS || t.n_rows < nq) {
         basalt::log::error("basalt", "qsa_block_scores_seg: unsupported indexer geometry or row count");
         std::exit(1);

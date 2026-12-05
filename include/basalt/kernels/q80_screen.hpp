@@ -1,7 +1,8 @@
 // include/basalt/kernels/q80_screen.hpp - the argmax of a plain Q8_0 head (ggml's block_q8_0 rows, row r = token r) over one
 // q8_1 activation, screened by a 2-bit copy of every row (head_proxy.cuh): the approximate pass over the copy, the rows
 // near its best scored exactly with native_mmvq's one-column arithmetic (the same bits as its logits), the exact best
-// is the pick.  A draft head: the pick is the full head's whenever its best row is among the rescored ones.
+// is the pick.  A draft head: the pick is the full head's whenever its best row is among the rescored ones.  The k
+// likeliest rows of several columns likewise (q80_screen_topk): one read of the copy for every column.
 #pragma once
 
 #include <cstddef>
@@ -22,5 +23,14 @@ void q80_screen_pack(const void* head_q8_0, int n_in, int64_t n_rows, void* scre
 /// the pick's logit.
 void q80_screen_top1(const void* screen, const void* head_q8_0, const void* x_q8_1, int n_in, int64_t n_rows,
                      void* scratch, int32_t* out_id, void* stream, float* out_logit = nullptr);
+
+/// Scratch of a q80_screen_topk call of `ncols` columns.
+size_t q80_screen_topk_scratch_bytes(int64_t n_rows, int ncols);
+/// For each of `ncols` q8_1 columns (contiguous, n_in values each): the head's k likeliest rows (k <= 128), the rows near
+/// the column's best approximate score scored exactly as q80_screen_top1 scores them, in row_logprobs' layout at
+/// out + c * stride: [2 + 2j] the j-th row (int bits; -1 past the rescored rows), [3 + 2j] its logit (raw, no log-sum-exp;
+/// [0] and [1] zero), the best first, the lower row on a tie.  Device pointers; capturable.
+void q80_screen_topk(const void* screen, const void* head_q8_0, const void* x_q8_1, int n_in, int64_t n_rows, int ncols,
+                     int k, void* scratch, float* out, int stride, void* stream);
 
 }  // namespace basalt::kernels

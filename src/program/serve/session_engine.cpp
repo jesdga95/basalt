@@ -3,6 +3,7 @@
 #include "session_engine.hpp"
 
 #include "batch_plan.hpp"
+#include "prompt_parts.hpp"
 #include "prompt_window.hpp"
 #include "decode_loop.hpp"
 #include "basalt/core/checkpoint_transfer.hpp"
@@ -56,8 +57,9 @@ public:
             return 1;
         }
         // one policy for the solo windows and one for the batch windows, whose rounds cost differently
-        policy.emplace(session().max_window());
-        bpolicy.emplace(session().max_window());
+        const double off_card = session().off_card_expert_share();
+        policy.emplace(session().max_window(), 0.03, true, off_card);
+        bpolicy.emplace(session().max_window(), 0.03, true, off_card);
         if (lookup_on()) sfx.emplace(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
         if (o.batch > 0) {
             bs.resize((size_t) o.batch);
@@ -352,6 +354,14 @@ public:
                     return false;
                 }
                 image.checkpoints = std::move(cks);
+                if (b == 0 && slot0_solo() && solo_cvec() == cvec) {
+                    merge_prefix_checkpoints(
+                        solo_checks(), image.checkpoints, ids, imgs,
+                        [this](const std::vector<ImgKey>& m, int64_t l) { return imgs_below(m, l); },
+                        [](const int32_t* a, size_t n_ids, const int32_t* d) {
+                            return basalt::core::conversation_ids_equal(a, n_ids, d);
+                        });
+                }
                 bytes = image.bytes();
                 conversations->put_slot(std::move(image), std::max<size_t>(bs.size(), 1));
                 for (auto& sc : conversations->take_spilled())
@@ -368,6 +378,7 @@ public:
         ids.clear();
         imgs.clear();
         cks.clear();
+        if (b == 0 && slot0_solo()) clear_solo_book();
 
         const int64_t freed = session().trim_kv(0);
         char where[64];
@@ -688,6 +699,14 @@ public:
             std::string e;
             if (capture(image, ids, imgs, {}, cvec, e)) {
                 image.checkpoints = std::move(cks);
+                if (b == 0 && slot0_solo() && solo_cvec() == cvec) {
+                    merge_prefix_checkpoints(
+                        solo_checks(), image.checkpoints, ids, imgs,
+                        [this](const std::vector<ImgKey>& m, int64_t l) { return imgs_below(m, l); },
+                        [](const int32_t* a, size_t n_ids, const int32_t* d) {
+                            return basalt::core::conversation_ids_equal(a, n_ids, d);
+                        });
+                }
                 bytes = image.bytes();
                 conversations->put_slot(std::move(image), bs.size());
                 for (auto& sc : conversations->take_spilled())
@@ -705,6 +724,7 @@ public:
         ids.clear();
         imgs.clear();
         cks.clear();
+        if (b == 0 && slot0_solo()) clear_solo_book();
         char where[64];
         if (to_ram) std::snprintf(where, sizeof where, "to RAM (%.0f MiB)", (double) bytes / 1048576.0);
         else std::snprintf(where, sizeof where, "%s", on_disk ? "kept on disk only" : keep ? "dropped (RAM below its floor)" : "dropped (below the token minimum)");
@@ -1207,6 +1227,7 @@ bool SessionRuntime::swap_in(int b) {
     if (r.ok() && rs.bytes() != sl.swap_state.size()) r = {basalt::model::Status::Error, "the running state's size"};
     if (std::string e; r.ok() && !basalt::core::running_copy_in(rs, sl.swap_state.data(), e)) r = {basalt::model::Status::Error, e};
     if (r.ok()) r = s.running_restored(sl.p, sl.swap_state.data());
+    if (r.ok() && (int64_t) sl.ids.size() >= sl.p) r = s.set_history(sl.ids.data(), sl.p);
     if (!r.ok()) {
         basalt::log::warn("basalt serve", "KV pool: slot %d could not resume (%s)", b, r.message.c_str());
         return false;
@@ -1248,10 +1269,7 @@ bool SessionRuntime::next_batch_window() {
     for (const int b : order) {   // preempted slots resume oldest first; a younger one waits behind an older one
         BSlot& sl = bs[(size_t) b];
         if (!sl.swapped) continue;
-        if (sl.stop) {   // a stopped request ends without coming back
-            sl.swap.clear();
-            sl.swap_state.clear();
-            sl.swapped = false;
+        if (sl.stop) {   // a stopped request ends without coming back (end_slot drops its swapped state and cache)
             end_slot(b, "cancel");
             continue;
         }
@@ -1532,8 +1550,16 @@ Flow SessionRequest::read_to(int64_t to) {
             }
         }
         if (r.status == basalt::model::Status::Refused) {   // no room for this prompt: the engine serves on
-            basalt::log::warn("basalt serve", "%s", r.message.c_str());
             rt_.session().end_prompt();
+            // beside running slots the room comes back when one ends: the admission waits for it (BWAIT, as admit_room's)
+            if (runtime_.admit_slot >= 0 && rt_.batch_running()) {
+                basalt::log::info("basalt serve", "a request of %lld tokens waits for room at %lld (%s)", (long long) n,
+                                  (long long) at, r.message.c_str());
+                std::printf("BWAIT %d\n", runtime_.admit_slot);
+                runtime_.admit_slot = -1;
+                return Flow::next;
+            }
+            basalt::log::warn("basalt serve", "%s", r.message.c_str());
             std::printf("ERR %s\n", r.message.c_str());
             return Flow::next;
         }
@@ -1759,6 +1785,7 @@ int run_session(CommonOptions& o, basalt::core::ModelFile& file, const basalt::m
     SessionRuntime runtime(o, file, err, started);
     const basalt::core::GpuLeftRunningExit left_running;
     runtime.pre_ = adapter.pretokenizer();
+    runtime.pres_ = adapter.pretokenizers();
     return runtime.execute();
 }
 

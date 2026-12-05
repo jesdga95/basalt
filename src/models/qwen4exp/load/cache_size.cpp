@@ -26,6 +26,20 @@ int cache_size(Context& context) {
     auto& native_head = *context.native_head;
     auto& mtp_head = *context.mtp_head;
 
+    if (g.dense()) {
+        // A dense model has no expert cache, and so none of what lives in its tail (elastic KV, the prompt path's and the image
+        // encoder's loans): they have VRAM of their own.  Only the hyper-connection copies are made before the late allocations.
+        if (!basalt::core::Verifier::prepare_hc8(wt, g, *context.reads, err)) {
+            basalt::log::error("basalt generate", "%s", err.c_str());
+            return 1;
+        }
+        basalt::core::ExpertCache no_cache;
+        const int64_t no_tail = 0;
+        context.peer_prompt_bytes = []() -> uint64_t { return 0; };
+        context.xcache = &no_cache;
+        context.kv_tail_slots = &no_tail;
+        return cache_fill(context);
+    }
     // ---- R4's slot storage.  Allocated AFTER the weights and the session, so `cudaMemGetInfo` inside `open`
     // sees the memory this process actually has left rather than the card's idle figure - and refuses with both
     // numbers if the slots do not fit, instead of handing back a cache smaller than it was asked for.

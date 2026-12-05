@@ -77,7 +77,7 @@ int main(int argc, char** argv) {
     bias_h[201] = bias_h[77];
     Dev<float> gate(gate_h), bias(bias_h);
 
-    const int Tmax = 68;   // 64 tokens is where the router takes four gate rows a block; 65 leaves a tail block of one
+    const int Tmax = 68;   // 64 tokens is where the prompt xreg path starts; 65 leaves a tail block of one
     auto x_h = randn((size_t) Tmax * ND, 3);
     Out all = run(gate, bias, x_h, Tmax, a);
     double worst_logit = 0, worst_w = 0, rms_num = 0, rms_den = 0;
@@ -113,7 +113,7 @@ int main(int argc, char** argv) {
     v.expect(worst_w < 1e-4, "weights rel error");
     v.expect(id_mismatch == near_ties, "ids differ beyond near-ties");
 
-    // ---- window width and position independence: bitwise, across the width where the four-row path starts (64)
+    // ---- window width and position independence: bitwise, across the width where the prompt xreg path starts (64)
     bool bitwise = true;
     for (int T : {1, 2, 3, 4, 64, 65}) {
         for (int start : {0, 3, 7}) {
@@ -130,8 +130,8 @@ int main(int argc, char** argv) {
     std::printf("window/position independence: %s\n", bitwise ? "bitwise identical" : "DIFFERS");
     v.expect(bitwise, "output depends on window width or position");
 
-    // ---- the kernel it replaces, token by token: a one-token call is below the four-row path's 64-token threshold,
-    // so it runs the row-at-a-time kernel while the 68-token call runs four rows a block
+    // ---- the kernel it replaces, token by token: a one-token call is below the xreg path's 64-token threshold,
+    // so it runs the row-at-a-time kernel while the 68-token call runs the register-cached xreg path
     {
         bool same = true;
         for (int t = 0; t < Tmax; ++t) {
@@ -141,9 +141,29 @@ int main(int argc, char** argv) {
             same = same && !std::memcmp(&o.ids[0], &all.ids[(size_t) t * K], K * 4);
             same = same && !std::memcmp(&o.w[0], &all.w[(size_t) t * K], K * 4);
         }
-        std::printf("four gate rows a block vs the row-at-a-time kernel, one token at a time: %s\n",
+        std::printf("xreg prompt path vs the row-at-a-time kernel, one token at a time: %s\n",
                     same ? "bitwise identical" : "DIFFERS");
-        v.expect(same, "the four-row path differs from the row-at-a-time kernel");
+        v.expect(same, "the xreg path differs from the row-at-a-time kernel");
+    }
+
+    // ---- all blocks_e regimes (8, 4, 2, 1) with non-multiple-of-4 tails against the single-token kernel
+    {
+        const auto xbig = randn((size_t) 1025 * ND, 79);
+        bool reg_same = true;
+        for (int T : {65, 257, 513, 1025}) {
+            std::vector<float> xs(xbig.begin(), xbig.begin() + (size_t) T * ND);
+            Out big = run(gate, bias, xs, T, a);
+            for (int t : {0, 3, T / 2, T - 2, T - 1}) {
+                std::vector<float> x1(xs.begin() + (size_t) t * ND, xs.begin() + (size_t) (t + 1) * ND);
+                Out o1 = run(gate, bias, x1, 1, a);
+                reg_same = reg_same && !std::memcmp(&o1.logits[0], &big.logits[(size_t) t * NE], NE * 4);
+                reg_same = reg_same && !std::memcmp(&o1.ids[0], &big.ids[(size_t) t * K], K * 4);
+                reg_same = reg_same && !std::memcmp(&o1.w[0], &big.w[(size_t) t * K], K * 4);
+            }
+        }
+        std::printf("xreg blocks_e regimes (T=65,257,513,1025) vs single-token kernel: %s\n",
+                    reg_same ? "bitwise identical" : "DIFFERS");
+        v.expect(reg_same, "xreg regime/tail differs from single-token kernel");
     }
 
     // ---- tie order: experts 77 and 201 are identical; a token that selects either selects 77 first
@@ -219,7 +239,7 @@ int main(int argc, char** argv) {
         v.expect(h == kFrozen, "ids and weights equal the frozen kernel");
     }
 
-    // ---- microbench (68 crosses the width where the four-row path starts, 64)
+    // ---- microbench (68 crosses the width where the prompt xreg path starts, 64)
     for (int T : {1, 4, 68}) {
         Dev<float> dx(std::vector<float>(x_h.begin(), x_h.begin() + (size_t) T * ND)), dl((size_t) T * NE), dw((size_t) T * K);
         Dev<int32_t> di((size_t) T * K);
@@ -237,8 +257,9 @@ int main(int argc, char** argv) {
             check(cudaMalloc(&g, (size_t) NE * ND * 4), "cudaMalloc");
             check(basalt::core::device_copy(g, gate.p, (size_t) NE * ND * 4, cudaMemcpyDeviceToDevice), "copy");
         }
-        for (int T : {1, 4, 68}) {
-            Dev<float> dx(std::vector<float>(x_h.begin(), x_h.begin() + (size_t) T * ND)), dl((size_t) T * NE), dw((size_t) T * K);
+        for (int T : {1, 4, 68, 256, 512, 1024, 4096}) {
+            auto xt = T <= Tmax ? std::vector<float>(x_h.begin(), x_h.begin() + (size_t) T * ND) : randn((size_t) T * ND, 77);
+            Dev<float> dx(xt), dl((size_t) T * NE), dw((size_t) T * K);
             Dev<int32_t> di((size_t) T * K);
             int i = 0;
             const double us = bench_stream_us([&](void* st) { router(dx.p, gates[i++ % kCopies], bias.p, T, a, dl.p, di.p, dw.p, st); });

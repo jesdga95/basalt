@@ -8,6 +8,10 @@
 #include <string>
 #include <vector>
 
+namespace basalt::platform {
+struct HostMemory;
+}
+
 namespace basalt::core {
 
 /// What a pin got.  A range the driver refuses is pinned slice by slice when it has slice bounds, below the shared-memory
@@ -43,8 +47,9 @@ public:
     RamAllocation& operator=(RamAllocation&& other) noexcept;
     RamAllocation(const RamAllocation&) = delete;
     RamAllocation& operator=(const RamAllocation&) = delete;
-    /// `pin` permits allocation-backed pinning; ordinary memory is registered separately after the read.
-    bool allocate(uint64_t bytes, bool pin = true);
+    /// `pin` permits allocation-backed pinning; ordinary memory is registered separately after the read.  `huge`: back
+    /// ordinary memory with transparent huge pages (see pin_reaches_cma).
+    bool allocate(uint64_t bytes, bool pin = true, bool huge = true);
     void reset();
     uint8_t* data() const { return data_; }
     uint64_t bytes() const { return bytes_; }
@@ -147,9 +152,23 @@ inline uint64_t file_cache_keep(uint64_t avail, uint64_t reserve, bool pinned, u
     return keep < short_bytes ? keep : short_bytes;
 }
 
+/// The part of a file-cache keep (file_cache_keep) a pinned tier leaves free beside it: the page cache can also sit in
+/// the `unpinnable` RAM (available less pinnable, the CMA pageblocks), so only the rest comes out of the pinnable RAM.
+inline uint64_t pinned_cache_keep(uint64_t keep, uint64_t unpinnable) {
+    return keep - (keep < unpinnable ? keep : unpinnable);
+}
+
 /// Memory a pin takes whole large pages of: aligned to and padded to 2 MiB.
 uint64_t ram_padded(uint64_t bytes);
-uint8_t* alloc_ram(uint64_t bytes);
+uint8_t* alloc_ram(uint64_t bytes, bool huge = true);
+
+/// Whether `bytes` of memory filled before its pin would take pages from the CMA pageblocks: the kernel serves movable
+/// faults from them once their free pages outnumber the free pages outside them.  The pin moves every such page out,
+/// and moving a huge page needs a free 2 MiB block outside them, which a fragmented host may not have, so such memory
+/// takes base pages.
+bool pin_reaches_cma(uint64_t bytes);
+/// The same for the reading `m`.
+bool pin_reaches_cma(uint64_t bytes, const platform::HostMemory& m);
 
 /// Pins each span, stopping the driver at the shared-memory budget; the rest are locked.
 std::vector<RamPin> pin_ram_spans(const std::vector<uint8_t*>& spans, const std::vector<uint64_t>& bytes, bool mapped);

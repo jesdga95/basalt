@@ -144,7 +144,8 @@ void prompt_session_clear(SessionState& s, const ModelGeometry& g, void* stream)
 /// cells [cell0, cell1) with their indexers, and the PLE history when the range holds layer 1.  A streamed layer's
 /// cells are read from or written to its host copy; the caller resets the residency map of a streamed destination.
 bool session_copy_state(SessionState& dst, const SessionState& src, const ModelGeometry& g, int64_t layer_lo,
-                        int64_t layer_hi, int64_t cell0, int64_t cell1, const DeviceCopy& copy, std::string& err);
+                        int64_t layer_hi, int64_t cell0, int64_t cell1, const DeviceCopy& copy, std::string& err,
+                        const DeviceCopy2D& copy_2d = {});
 
 /// One token: layers 0..47 in order, each a `block_layer`, and the residual is updated in place.
 ///
