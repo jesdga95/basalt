@@ -1377,6 +1377,7 @@ struct WideArgs {
     float* cnp;    // [T][CN_HS][CN_ROWS]
     float* cns;    // [T][CN_HS]
     HcQ81* loq;    // [T][LR / 32]
+    bool x_early;  // the x kernel releases its dependent at once
 };
 template <int T>
 __global__ void __launch_bounds__(THREADS, 1) hc_wide_x_kernel(const __grid_constant__ HcLaunch L, WideArgs W, int t0) {
@@ -1398,7 +1399,7 @@ __global__ void __launch_bounds__(THREADS, 1) hc_wide_x_kernel(const __grid_cons
     __syncthreads();
     const bool inj = cn_issue(a, di, tid, smem, dbars, tms);   // (constant weights, ahead of the wait)
     pdl_wait();
-    pdl_launch_dependents();
+    if (W.x_early) pdl_launch_dependents();
     CnXq xq;
     xq.qg = W.xq + (size_t) t0 * (D / 32) + hs * CN_XB;
     xq.qstride = D / 32;
@@ -2066,9 +2067,10 @@ static void hc_fused_read_wide(const HcFusedArgs& a, void* stream) {
     W.cns = reinterpret_cast<float*>(base + kWideXq + kWideCnp);
     W.loq = reinterpret_cast<HcQ81*>(base + kWideXq + kWideCnp + kWideCns);
     const int T = a.T;
+    // down's CTAs started beside the x tile slow it at 33 to 64 tokens (a window whose x tile does not fill the SMs: measured), so
+    // x there releases them only when it ends; every other stage and window starts its dependent at once
+    W.x_early = T <= 32 || T > 64;
     // the x kernel's tile: the fewest waves of CTAs (one an SM) the window's whole tiles take, shared out over them evenly
-    // the programmatic launches lose at the windows whose tiles fill the GPU's SMs with a wave of each stage (measured at 64)
-    const PdlScope gate(pdl_state().on && (T <= 32 || T > 64), pdl_state().plain > 0);
     const int waves = (CN_HS * ((T + MAXT - 1) / MAXT) + d.sms - 1) / d.sms;
     const int tiles = std::max(1, waves * d.sms / CN_HS);
     const int XT = std::max(1, std::min(MAXT, (T + tiles - 1) / tiles));
