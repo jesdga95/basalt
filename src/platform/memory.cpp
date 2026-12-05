@@ -865,6 +865,34 @@ const ThpPolicy& thp_policy() {
 }  // namespace
 #endif
 
+bool hugepage_hint_withheld() {
+#if defined(_WIN32)
+    return false;
+#else
+    return thp_policy().stalls;
+#endif
+}
+
+Collapse collapse_hugepages(void* p, uint64_t bytes) {
+#if defined(_WIN32)
+    (void) p;
+    (void) bytes;
+    return Collapse::Unavailable;
+#else
+    constexpr uint64_t kHugePage = 2ull << 20;
+    constexpr int kMadvCollapse = 25;   // MADV_COLLAPSE (Linux 6.1), absent from older headers
+    if (p == nullptr) return Collapse::Unavailable;
+    const uintptr_t lo = ((uintptr_t) p + kHugePage - 1) & ~(uintptr_t) (kHugePage - 1);
+    const uintptr_t hi = ((uintptr_t) p + (uintptr_t) bytes) & ~(uintptr_t) (kHugePage - 1);
+    if (hi <= lo) return Collapse::Unavailable;
+    if (madvise((void*) lo, (size_t) (hi - lo), kMadvCollapse) == 0) return Collapse::Done;
+    if (errno == EINVAL) {   // a kernel without MADV_COLLAPSE: khugepaged collapses a hinted range in the background
+        if (madvise((void*) lo, (size_t) (hi - lo), MADV_HUGEPAGE) == 0) return Collapse::Deferred;
+    }
+    return Collapse::Unavailable;
+#endif
+}
+
 void advise_hugepages(void* p, uint64_t bytes) {
     constexpr uint64_t kHugePage = 2ull << 20;
     if (p == nullptr || bytes < kHugePage) return;
@@ -1287,7 +1315,7 @@ static void* alloc_region_raw(uint64_t bytes, RegionBacking& got, std::string& n
         // A stalling defrag policy turns the request into synchronous reclaim and compaction in the thread that
         // fills the arena; the note names the policy instead of asking.
         drop_four_k();
-        note += "; transparent huge pages not requested (kernel defrag=" + thp.mode + ")";
+        note += "; transparent huge pages not requested while filling (kernel defrag=" + thp.mode + ")";
     } else if (madvise(p, (size_t) map_bytes, MADV_HUGEPAGE) == 0) {
         drop_four_k();
         note += "; transparent huge pages requested (MADV_HUGEPAGE)";
