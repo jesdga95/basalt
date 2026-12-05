@@ -76,11 +76,39 @@ struct DecSegs {
     Range r[kMaxSegs];
 };
 static_assert(sizeof(DecSegs) <= 32764, "the segments fit a launch's parameters");
+struct DevDecSegs {
+    const AttnBatchMeta* meta = nullptr;
+    const AttnSegKv* kv = nullptr;
+    int kv_stride = 1;
+    int64_t cap = 0;
+};
 __device__ __forceinline__ int seg_of(const int* first, int n, int i) {
     int k = 0;
     while (k + 1 < n && i >= first[k + 1]) ++k;
     return k;
 }
+__device__ __forceinline__ int seg_n(const DecSegs& s) { return s.n; }
+__device__ __forceinline__ int seg_n(const DevDecSegs& s) { return s.meta->n; }
+__device__ __forceinline__ const int* seg_row0(const DecSegs& s) { return s.row0; }
+__device__ __forceinline__ const int* seg_row0(const DevDecSegs& s) { return s.meta->row0; }
+__device__ __forceinline__ const int* seg_tile0(const DecSegs& s) { return s.tile0; }
+__device__ __forceinline__ const int* seg_tile0(const DevDecSegs& s) { return s.meta->tile0; }
+__device__ __forceinline__ Range seg_range(const DecSegs& s, int k) { return s.r[k]; }
+__device__ __forceinline__ Range seg_range(const DevDecSegs& s, int k) {
+    Range r;
+    r.cap = s.cap;
+    r.pos_dev = s.meta->pos0 + k;
+    r.tree_mask = s.meta->tree_mask[k];
+    return r;
+}
+__device__ __forceinline__ const __half* seg_kc(const DecSegs& s, int k) { return s.kc[k]; }
+__device__ __forceinline__ const __half* seg_kc(const DevDecSegs& s, int k) { return (const __half*) s.kv[(size_t) k * (size_t) s.kv_stride].kc; }
+__device__ __forceinline__ const __half* seg_vc(const DecSegs& s, int k) { return s.vc[k]; }
+__device__ __forceinline__ const __half* seg_vc(const DevDecSegs& s, int k) { return (const __half*) s.kv[(size_t) k * (size_t) s.kv_stride].vc; }
+__device__ __forceinline__ KvInt8 seg_q8(const DecSegs& s, int k) { return s.q8[k]; }
+__device__ __forceinline__ KvInt8 seg_q8(const DevDecSegs& s, int k) { return s.kv[(size_t) k * (size_t) s.kv_stride].q8; }
+__device__ __forceinline__ KvFar seg_far(const DecSegs& s, int k) { return s.far_kv[k]; }
+__device__ __forceinline__ KvFar seg_far(const DevDecSegs& s, int k) { return s.kv[(size_t) k * (size_t) s.kv_stride].far_kv; }
 __device__ __forceinline__ int64_t row_hi(const Range& r, int t) {
     return r.causal ? row_pos0(r) + t + 1 : (r.pos_dev ? row_pos0(r) + r.hi : r.hi);
 }
@@ -91,14 +119,15 @@ __device__ __forceinline__ int64_t row_lo(const Range& r, int t) {
 // Block (query head, row t), one thread per dim: the row's splits merged in order.  Splits past the row's last chunk
 // saw no cell of it ({max kNeg, sum 0, zeros}: every term they add is an exact zero), so the merge stops at the last
 // split that holds one of its cells; the sums and their order are those of the full loop.
-template <int HD>
+template <int HD, class SegView = DecSegs>
 __global__ void __launch_bounds__(HD) decode_merge_kernel(const float* part, int n_head, int gx, float* out, const float* gate_q,
-                                                          uint16_t* gated16, const DecSegs segs) {
+                                                          uint16_t* gated16, const SegView segs) {
     pdl_launch_dependents();
     pdl_wait();
     const int h = blockIdx.x, row = blockIdx.y, d = threadIdx.x;   // row: of the launch, t: of its segment
-    const int k = seg_of(segs.row0, segs.n, row), t = row - segs.row0[k];
-    const Range& r = segs.r[k];
+    const int* row0 = seg_row0(segs);
+    const int k = seg_of(row0, seg_n(segs), row), t = row - row0[k];
+    const Range r = seg_range(segs, k);
     const float* p = part + ((int64_t) row * n_head + h) * gx * (HD + 2);
     const int64_t chunks = (row_hi(r, t) + CHUNK - 1) / CHUNK - r.base;   // the row's chunks from the first split's
     const int used = (int) max((int64_t) 1, min((int64_t) gx, chunks));
@@ -168,7 +197,7 @@ __device__ __forceinline__ void ldsm_x2_t(unsigned& r0, unsigned& r1, const void
 // fp16) on mma; the rows' partials {max, sum, O} go to the merge.  A tile stops at its own rows' last chunk.  Every row's
 // arithmetic is its own (mma columns and rows never meet, a row keeps its place in its tile), the chunks follow positions
 // and the splits the capacity, so a row's bits are the same at any window width and any NTL.
-template <int HD, bool I8, bool F4, int NTL>
+template <int HD, bool I8, bool F4, int NTL, class SegView = DecSegs>
 // Two tiles: warp w takes tile w / 2 and the dims (w % 2) HD / 2 .. of its P V; S, the softmax and P of the tile's rows
 // stay in its registers (the tile's two warps compute them alike), each row's sum taken in the order of the one-tile
 // path's warp sum over the cell index, so a chunk needs two block barriers and the bits are the one-tile path's.
@@ -176,7 +205,7 @@ template <int HD, bool I8, bool F4, int NTL>
 // three blocks an SM at head width 128)
 // F4 (with I8): the quantized cache is NVFP4 (KvInt8::fp4), each 8 values from 4 code bytes and their group's scale byte
 __global__ void __launch_bounds__(128, HD == 128 ? 3 : 1)
-    decode_mma_kernel(const float* q_all, int n_head, int n_kv, const DecSegs segs, int n_chunks, float scale, float* part_all) {
+    decode_mma_kernel(const float* q_all, int n_head, int n_kv, const SegView segs, int n_chunks, float scale, float* part_all) {
     constexpr int LD = HD + 8;          // padded rows (halves): ldmatrix without bank conflicts
     constexpr int NT = HD / 32;         // P V: a warp's 8-dim tiles
     constexpr int R = 16 * NTL;         // the block's rows
@@ -194,15 +223,17 @@ __global__ void __launch_bounds__(128, HD == 128 ? 3 : 1)
     pdl_launch_dependents();
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, c = lane & 3;
     const int kvh = blockIdx.y, gx = gridDim.x, G = n_head / n_kv;
-    const int sk = seg_of(segs.tile0, segs.n, (int) blockIdx.z), row0 = segs.row0[sk], T = segs.row0[sk + 1] - row0;
-    const Range r = segs.r[sk];
-    const __half* kc = segs.kc[sk];
-    const __half* vc = segs.vc[sk];
-    const KvInt8 q8 = segs.q8[sk];
-    const KvFar fr = segs.far_kv[sk];
+    const int* tile0 = seg_tile0(segs);
+    const int* rows0 = seg_row0(segs);
+    const int sk = seg_of(tile0, seg_n(segs), (int) blockIdx.z), row0 = rows0[sk], T = rows0[sk + 1] - row0;
+    const Range r = seg_range(segs, sk);
+    const __half* kc = seg_kc(segs, sk);
+    const __half* vc = seg_vc(segs, sk);
+    const KvInt8 q8 = seg_q8(segs, sk);
+    const KvFar fr = seg_far(segs, sk);
     const float* q = q_all + (int64_t) row0 * n_head * HD;
     float* part = part_all + (int64_t) row0 * n_head * gx * (HD + 2);
-    const int M = T * G, m0 = ((int) blockIdx.z - segs.tile0[sk]) * R;
+    const int M = T * G, m0 = ((int) blockIdx.z - tile0[sk]) * R;
     // the chunk's cells [from, to) of K and V as fp16 (int8: code x scale), zero past the last row's cells
     const auto load_kv = [&](int64_t c0, int64_t hi_max, int from, int to) {
         const int64_t cell0 = c0 % r.cap;
@@ -620,18 +651,18 @@ void launch_segs(const float* q, int n_head, int n_kv, DecSegs& segs, float* scr
     const bool i8 = segs.q8[0].k != nullptr, f4 = i8 && segs.q8[0].fp4;
     if constexpr (HD == 128) {
         if (ntl == 2) {
-            if (f4) run(decode_mma_kernel<HD, true, true, 2>);
-            else if (i8) run(decode_mma_kernel<HD, true, false, 2>);
-            else run(decode_mma_kernel<HD, false, false, 2>);
+            if (f4) run(decode_mma_kernel<HD, true, true, 2, DecSegs>);
+            else if (i8) run(decode_mma_kernel<HD, true, false, 2, DecSegs>);
+            else run(decode_mma_kernel<HD, false, false, 2, DecSegs>);
         }
     }
     if (ntl == 1) {
-        if (f4) run(decode_mma_kernel<HD, true, true, 1>);
-        else if (i8) run(decode_mma_kernel<HD, true, false, 1>);
-        else run(decode_mma_kernel<HD, false, false, 1>);
+        if (f4) run(decode_mma_kernel<HD, true, true, 1, DecSegs>);
+        else if (i8) run(decode_mma_kernel<HD, true, false, 1, DecSegs>);
+        else run(decode_mma_kernel<HD, false, false, 1, DecSegs>);
     }
     check("gqa decode attention");
-    launch_pdl(decode_merge_kernel<HD>, dim3((unsigned) n_head, (unsigned) segs.row0[segs.n]), dim3(HD), 0, s,
+    launch_pdl(decode_merge_kernel<HD, DecSegs>, dim3((unsigned) n_head, (unsigned) segs.row0[segs.n]), dim3(HD), 0, s,
                (const float*) scratch, n_head, gx, out, gate_q, gated16, segs);
     check("gqa decode attention/merge");
 }
@@ -1578,6 +1609,32 @@ void gqa_decode_attn_segs(const float* q, int n_head, int n_kv, const GqaSeg* se
     }
     const int n_chunks = (int) ((max_cells + CHUNK - 1) / CHUNK);
     launch_segs<256>(q, n_head, n_kv, d, scratch, n_chunks, out, (cudaStream_t) stream, gate_q, gated16);
+}
+
+void gqa_decode_attn_segs_dev(const float* q, int n_head, int n_kv, int rows, int total_tiles, const AttnBatchMeta* meta,
+                              const AttnSegKv* kv, int kv_stride, bool i8, bool f4, float* scratch, int64_t max_cells,
+                              float* out, void* stream, const float* gate_q, uint16_t* gated16) {
+    if (rows < 1 || rows > kGqaMaxWindow || total_tiles < 1 || !meta || !kv || kv_stride < 1 || n_kv < 1 ||
+        n_head % n_kv || n_head / n_kv > GMAX || max_cells < 1) {
+        basalt::log::error("basalt", "gqa_decode_attn_segs_dev: invalid arguments");
+        std::exit(1);
+    }
+    const int n_chunks = (int) ((max_cells + CHUNK - 1) / CHUNK);
+    const int gx = decode_splits(n_chunks);
+    const float scale = 1.4426950408889634f / sqrtf(256.0f);
+    const DevDecSegs segs{meta, kv, kv_stride, max_cells};
+    const dim3 grid((unsigned) gx, (unsigned) n_kv, (unsigned) total_tiles);
+    const cudaStream_t s = (cudaStream_t) stream;
+    const auto run = [&](auto kernel) {
+        launch_pdl(kernel, grid, dim3(128), 0, s, q, n_head, n_kv, segs, n_chunks, scale, scratch);
+    };
+    if (i8 && f4) run(decode_mma_kernel<256, true, true, 1, DevDecSegs>);
+    else if (i8) run(decode_mma_kernel<256, true, false, 1, DevDecSegs>);
+    else run(decode_mma_kernel<256, false, false, 1, DevDecSegs>);
+    check("gqa decode attention dev");
+    launch_pdl(decode_merge_kernel<256, DevDecSegs>, dim3((unsigned) n_head, (unsigned) rows), dim3(256), 0, s,
+               (const float*) scratch, n_head, gx, out, gate_q, gated16, segs);
+    check("gqa decode attention/merge dev");
 }
 
 void gqa_window_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, int n_head, int n_kv, int head_dim,

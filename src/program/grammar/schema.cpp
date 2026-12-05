@@ -107,6 +107,24 @@ bool plain_text_branch(const JsonValue* b, bool& has_text) {
     return true;
 }
 
+// A client may send a schema whose $ref names a $defs entry it dropped (some clients forward properties but not
+// $defs). The reference cannot resolve; `true` (the empty schema) stands in for it so the tool stays callable,
+// while every other parameter keeps its constraints.
+void replace_dangling_refs(JsonValue& node, const JsonValue& root) {
+    if (node.is(Type::Object)) {
+        const JsonValue* ref = node.get("$ref");
+        if (ref && ref->is(Type::String) && !deref(&root, &node)) {
+            node = JsonValue();
+            node.type = Type::Bool;
+            node.b = true;
+            return;
+        }
+        for (auto& m : node.members) replace_dangling_refs(m.second, root);
+    } else if (node.is(Type::Array)) {
+        for (JsonValue& v : node.items) replace_dangling_refs(v, root);
+    }
+}
+
 // A parameter written as anyOf/oneOf (or a one-branch allOf) whose every branch is a plain string or null, with at
 // least one string: it takes raw text like a string, and `null` is just text it may write.
 bool text_union(const JsonValue* ps, const JsonValue* root) {
@@ -324,6 +342,12 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
         if (!params) params = tool->get("input_schema");
         JsonValue flat;
         if (flatten_union(params, flat)) params = &flat;
+        JsonValue fixed;
+        if (params && params->is(Type::Object)) {
+            fixed = *params;
+            replace_dangling_refs(fixed, fixed);
+            params = &fixed;
+        }
         const JsonValue* props = params && params->is(Type::Object) ? params->get("properties") : nullptr;
         std::set<std::string> required;
         if (const JsonValue* r = params && params->is(Type::Object) ? params->get("required") : nullptr) {

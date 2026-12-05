@@ -23,6 +23,7 @@
 #include "basalt/prefill/q8_gemm.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "models/inkling2/dspark.hpp"
+#include "models/inkling2/peer_prefill_arena.hpp"
 #include "models/inkling2/walk.hpp"
 #include "models/inkling2/wide_chunk.hpp"
 
@@ -166,7 +167,7 @@ public:
         if (m_.has_spill() && m_.cards() == 1 && !m_.set_prompt_arena(nullptr, 0)) return;
         for (cudaEvent_t& e : done_)
             if (e) cudaEventDestroy(e);
-        for (int i = lanes() - 1; i >= 0; --i) {
+        for (int i = 1; i >= 0; --i) {   // both lanes: a half-open lane (a failed open) is freed too
             Lane& k = lane_[i];
             cudaSetDevice(k.device);
             if (k.hand) cudaEventDestroy(k.hand);
@@ -182,11 +183,17 @@ public:
                 cudaFree(k.mem);
             }
         }
+        cudaSetDevice(lane_[0].device);   // the main card's allocations
         if (hand_) cudaFreeHost(hand_);
         for (void* q : {(void*) px_nrm_, (void*) px_ids_, (void*) px_rw_, (void*) px_out_, (void*) px_cnt_})
             if (q) cudaFreeHost(q);
         if (row_ix_) cudaFree(row_ix_);
         if (routed_ids_) cudaFreeHost(routed_ids_);
+        if (arena_ids_) cudaFreeHost(arena_ids_);
+        if (arena_main_dev_) cudaFree(arena_main_dev_);
+        cudaSetDevice(lane_[1].device);   // the second card's one
+        if (arena_peer_dev_) cudaFree(arena_peer_dev_);
+        cudaSetDevice(lane_[0].device);   // leave the main card current, as the lane loop does
     }
 
     bool init(std::string& err) {
@@ -215,18 +222,17 @@ public:
             }
             if (!init_lane(err)) return false;
         }
-        if (m_.peer_device() >= 0) {   // gpu-mode peer: a layer's rows to the second card and its partial sums back
-            const size_t R = (size_t) chunk_, E = (size_t) g_.n_embd, P = R * (size_t) g_.n_used;
-            constexpr unsigned flags = cudaHostAllocPortable | cudaHostAllocMapped;   // the main card's kernels write the rows there
-            if (cudaHostAlloc((void**) &px_nrm_, R * E * 4, flags) != cudaSuccess ||
-                cudaHostAlloc((void**) &px_ids_, P * 4, flags) != cudaSuccess ||
-                cudaHostAlloc((void**) &px_rw_, P * 4, flags) != cudaSuccess ||
-                cudaHostAlloc((void**) &px_cnt_, 64, flags) != cudaSuccess ||
-                cudaHostAlloc((void**) &px_out_, R * E * 4, cudaHostAllocPortable) != cudaSuccess ||
-                cudaMalloc((void**) &row_ix_, R * 4) != cudaSuccess) {
-                cudaGetLastError();
-                err = "cannot pin the rows the second card's experts take";
-                return false;
+        {   // the peer prefill arena's pairs' real expert ids, read back for the per-chunk take (gpu-mode peer only).
+            // Sized for kPromptChunk-row chunks: the wide chunk needs one card and no peer (wide_possible), so a
+            // peer-mode read never takes it and its pairs never exceed kPromptChunk * n_used.
+            bool any_arena = false;
+            for (int l = 0; l < g_.n_layers; ++l) any_arena = any_arena || m_.layer_arena(l);
+            if (any_arena && m_.peer_device() >= 0) {
+                if (cudaHostAlloc((void**) &arena_ids_, (size_t) kPromptChunk * g_.n_used * 4, cudaHostAllocPortable) != cudaSuccess) {
+                    cudaGetLastError();
+                    err = "cannot pin the peer prefill arena's expert ids";
+                    return false;
+                }
             }
         }
         if (m_.spill().any()) {
@@ -264,6 +270,121 @@ public:
                 return false;
             }
         }
+        return true;
+    }
+
+    // The second lane (the gpu-mode peer's card): its page-locked rows, the take-aware table buffers, and the card's stream,
+    // events and products. Opened once, at the first layer whose take is non-zero -- before that layer's routing is remapped -- and
+    // never before; on failure, one warning line -- a layer the peer prefill arena holds runs on the peer prefill arena below, a layer the arena does not
+    // cover cannot run, and fails the read. Never throws, never fails the load.
+    bool open_peer_lane() {
+        if (peer_lane_open_) return true;
+        if (run_from_arena_) return false;   // already warned once
+        // The second lane is pinned to its card before anything allocates on it: in the peer prefill arena configuration
+        // (one card) init() never assigns lane 1, so its device would otherwise be the first card's.
+        lane_[1].device = lane_device(1);
+        // A failed attempt left its partial allocations live: free exactly the set the destructor walks for this lane,
+        // under the device that owns each, and null them, so the retry neither overwrites them nor double-frees them.
+        cudaSetDevice(lane_[0].device);
+        for (void* q : {(void*) px_nrm_, (void*) px_ids_, (void*) px_rw_, (void*) px_cnt_, (void*) px_out_})
+            if (q) cudaFreeHost(q);
+        px_nrm_ = nullptr; px_ids_ = nullptr; px_rw_ = nullptr; px_cnt_ = nullptr; px_out_ = nullptr;
+        if (row_ix_) { cudaFree(row_ix_); row_ix_ = nullptr; }
+        if (arena_main_dev_) { cudaFree(arena_main_dev_); arena_main_dev_ = nullptr; }
+        cudaSetDevice(lane_[1].device);
+        if (arena_peer_dev_) { cudaFree(arena_peer_dev_); arena_peer_dev_ = nullptr; }
+        if (lane_[1].stream) { cudaStreamDestroy(lane_[1].stream); lane_[1].stream = nullptr; }
+        if (lane_[1].hand) { cudaEventDestroy(lane_[1].hand); lane_[1].hand = nullptr; }
+        if (lane_[1].mem) { cudaFree(lane_[1].mem); lane_[1].mem = nullptr; }
+        cudaSetDevice(lane_[0].device);
+        const size_t R = (size_t) chunk_, E = (size_t) g_.n_embd, P = R * (size_t) g_.n_used;
+        constexpr unsigned flags = cudaHostAllocPortable | cudaHostAllocMapped;   // the main card's kernels write the rows there
+        if (cudaHostAlloc((void**) &px_nrm_, R * E * 4, flags) != cudaSuccess ||
+            cudaHostAlloc((void**) &px_ids_, P * 4, flags) != cudaSuccess ||
+            cudaHostAlloc((void**) &px_rw_, P * 4, flags) != cudaSuccess ||
+            cudaHostAlloc((void**) &px_cnt_, 64, flags) != cudaSuccess ||
+            cudaHostAlloc((void**) &px_out_, R * E * 4, cudaHostAllocPortable) != cudaSuccess ||
+            cudaMalloc((void**) &row_ix_, R * 4) != cudaSuccess) {
+            run_from_arena_ = true;
+            const std::string e = cudaGetErrorString(cudaGetLastError());
+            lane_open_why_ = "the second card's lane could not be opened" + (e.empty() ? "" : ": " + e);
+            basalt::log::warn("basalt inkling2", "%s", lane_open_why_.c_str());
+            return false;
+        }
+        if (cudaSetDevice(lane_[0].device) != cudaSuccess ||
+            cudaMalloc((void**) &arena_main_dev_, (size_t) g_.n_expert * 4) != cudaSuccess ||
+            cudaSetDevice(lane_[1].device) != cudaSuccess ||
+            cudaMalloc((void**) &arena_peer_dev_, (size_t) g_.n_expert * 4) != cudaSuccess) {
+            run_from_arena_ = true;
+            const std::string e = cudaGetErrorString(cudaGetLastError());
+            lane_open_why_ = "the second card's tables could not be opened" + (e.empty() ? "" : ": " + e);
+            basalt::log::warn("basalt inkling2", "%s", lane_open_why_.c_str());
+            cur_ = 0;
+            cudaSetDevice(lane_[0].device);
+            return false;
+        }
+        cur_ = 1;
+        cudaSetDevice(lane_[1].device);
+        if (cudaStreamCreateWithFlags(&lane_[1].stream, cudaStreamNonBlocking) != cudaSuccess ||
+            cudaEventCreateWithFlags(&lane_[1].hand, cudaEventDisableTiming) != cudaSuccess) {
+            run_from_arena_ = true;
+            const std::string e = cudaGetErrorString(cudaGetLastError());
+            lane_open_why_ = "the second card's stream could not be created" + (e.empty() ? "" : ": " + e);
+            basalt::log::warn("basalt inkling2", "%s", lane_open_why_.c_str());
+            cur_ = 0;
+            cudaSetDevice(lane_[0].device);
+            return false;
+        }
+        std::string err;
+        if (!init_lane(err)) {
+            run_from_arena_ = true;
+            lane_open_why_ = "the second card's lane could not be opened" + (err.empty() ? "" : ": " + err);
+            basalt::log::warn("basalt inkling2", "%s", lane_open_why_.c_str());
+            cur_ = 0;
+            cudaSetDevice(lane_[0].device);
+            return false;
+        }
+        cur_ = 0;
+        cudaSetDevice(lane_[0].device);
+        peer_lane_open_ = true;
+        return true;
+    }
+
+
+    // The peer prefill arena's take for one layer: the routing-free staging verdict is fixed at load; the take is not -- it is the
+    // price on this chunk's real routing rows. The main card runs the untaken run (from the peer prefill arena); the second card
+    // takes the rest. The take-aware tables come out of this function; the caller serves the full run with the
+    // load-time map instead. Returns false when the real rows could not be read back (the read fails cleanly). A layer
+    // the main card already copies in full takes nothing, whatever the price says.
+    bool arena_take(const LayerWeights& w, int l, int pairs, int& take, std::vector<int32_t>& main_table, PeerTable& peer_table) {
+        const int n_expert = g_.n_expert, k = g_.n_used;
+        std::vector<uint8_t> peer_held_v((size_t) n_expert, 0);
+        for (int e = 0; e < n_expert; ++e) peer_held_v[(size_t) e] = m_.peer_held(l, e) ? 1 : 0;
+        const std::vector<int> run = peer_run_order(peer_held_v);
+        const std::vector<int32_t>& slots = m_.spill().slot[(size_t) l];
+        if (m_.all_copied(l)) {   // the main card already holds every expert of the layer in a copy: it runs the whole
+            take = 0;             // window itself, and the readback below would only cost a sync to prove it
+            main_table = main_slots(slots, run, 0);   // every slot kept: the take is zero, nothing is the peer's
+            peer_table = PeerTable{};
+            return true;
+        }
+        // The price needs this chunk's real routing, so the host waits for the router once here.
+        if (cudaMemcpyAsync(arena_ids_, b().ids, (size_t) pairs * 4, cudaMemcpyDeviceToHost, strm()) != cudaSuccess ||
+            cudaStreamSynchronize(strm()) != cudaSuccess) {
+            fail_why_ = "the peer prefill arena's expert ids could not be read back: " + std::string(cudaGetErrorString(cudaGetLastError()));
+            return false;
+        }
+        std::vector<int> expert_to_j((size_t) n_expert, -1);
+        for (int j = 0; j < (int) run.size(); ++j) expert_to_j[(size_t) run[j]] = j;
+        std::vector<int64_t> ram_rows(run.size(), 0);
+        for (int i = 0; i < pairs; ++i) {
+            const int32_t e = arena_ids_[i];
+            if (e >= 0 && e < n_expert && expert_to_j[(size_t) e] >= 0) ram_rows[(size_t) expert_to_j[(size_t) e]] += 1;
+        }
+        const LayerArgs args = build_layer_args(ram_rows, pairs, m_.ram_n(l), w.expert_stride, g_.n_embd, k);
+        take = layer_arena(args, m_.peer_rates()).take;
+        main_table = main_slots(slots, run, take);
+        peer_table = peer_slots(slots, run, take);
         return true;
     }
 
@@ -432,7 +553,7 @@ public:
 
 private:
     // The second lane: the layer split's card, or gpu-mode peer's, which runs its experts' pairs of every layer that has some.
-    int lanes() const { return m_.cards() > 1 || m_.peer_device() >= 0 ? 2 : 1; }
+    int lanes() const { return m_.cards() > 1 ? 2 : (peer_lane_open_ ? 2 : 1); }
     int lane_device(int i) const { return i == 0 ? m_.card_device(0) : m_.cards() > 1 ? m_.card_device(1) : m_.peer_device(); }
     bool lane_runs(int l) const { return m_.cards() > 1 ? m_.card_of(l) == cur_ : cur_ == 0 || m_.peer_n(l) > 0; }
     Lane& lane() { return lane_[cur_]; }
@@ -440,6 +561,8 @@ private:
     cudaStream_t strm() const { return lane_[cur_].stream; }
     float* buf(Buf x) { return b().role[(int) x]; }
     void bind(const std::vector<VisitCache>& caches, DsparkHook& dspark, void* stream) {
+        run_from_arena_ = false;   // the latch is per-read: a later read may retry the lane
+        lane_open_why_.clear();
         vc_ = &caches;
         ds_ = &dspark;
         cur_ = 0;
@@ -627,7 +750,7 @@ private:
                 }
                 step_ = (int) si;
                 if (!layer(s, rows, pos0)) {
-                    err = staging_failed();
+                    err = fail_why_.empty() ? staging_failed() : fail_why_;
                     return false;
                 }
             }
@@ -676,6 +799,7 @@ private:
 
     // False when the experts' staging failed (nothing of the visit's experts is queued then).
     bool layer(const Step& s, int rows, int64_t pos0) {
+        fail_why_.clear();   // one layer's failure reason: the chunk below reads it after this returns
         const Visit& v = g_.visits[(size_t) s.visit];
         const int l = v.layer;
         const LayerWeights& w = m_.layer(l);
@@ -807,14 +931,56 @@ private:
         ra.weight_scale = g_.expert_scale;
         ra.gate = bk::RouterGate::Sigmoid;
         bk::router_select(b().rlog, w.router_bias, rows, ra, b().ids, b().rw, strm());
+        const bool arena = m_.layer_arena(l);
         const bool peer = m_.peer_runs(l);
-        const int on_peer = peer ? peer_send(w, l, rows) : 0;   // the second card's rows run beside the main card's
+        const int n_held = m_.peer_n(l);
+        int take = 0;
+        std::vector<int32_t> main_table;
+        PeerTable peer_table;
+        if (arena) {
+            if (!arena_take(w, l, pairs, take, main_table, peer_table)) return false;
+        } else if (peer) {
+            take = n_held;
+            peer_table.n_blobs = n_held;   // peer_map numbers the held run: the count is the map's own
+        }
+        if (take > 0) {   // the whole-model rule -- the lane exists when some layer keeps a non-zero take -- asked of this layer's own take
+            if (run_from_arena_ || !open_peer_lane()) {
+                // the lane could not open: the arena-filled layers run on the peer prefill arena; a layer the arena does not cover cannot run
+                if (!arena) {   // fail the read cleanly, never compute garbage -- the request fails, the load never fails
+                    fail_why_ = lane_open_why_.empty() ? "the second card's lane could not be opened" : lane_open_why_;
+                    return false;
+                }
+                take = 0;   // the lane could not open: the peer prefill arena holds the whole run, so the full window runs
+                const std::vector<int32_t>& slots = m_.spill().slot[(size_t) l];
+                std::vector<uint8_t> peer_held_v((size_t) g_.n_expert, 0);
+                for (int e = 0; e < g_.n_expert; ++e) peer_held_v[(size_t) e] = m_.peer_held(l, e) ? 1 : 0;
+                main_table = main_slots(slots, peer_run_order(peer_held_v), 0);   // every slot kept: the mask covers the whole window
+                peer_table = PeerTable{};   // nothing runs on the second card
+            }
+        }
+        if (take == n_held) peer_table.table.clear();   // the load-time map serves the full run, the count it numbers survives
+        // The main card's remap table: the whole window for no take, the second card's map for the whole run, the take-aware table for an interior take.
+        const int32_t* remap_dev = take == 0 ? w.slot_full : (take == n_held ? w.slot_map : arena_main_dev_);
+        if (take > 0 && take != n_held)   // an interior take: the take-aware table is uploaded once, before the plan and the remap
+            if (cudaMemcpyAsync(arena_main_dev_, main_table.data(), (size_t) g_.n_expert * 4, cudaMemcpyHostToDevice, strm()) != cudaSuccess) {
+                fail_why_ = "the take-aware main table could not be uploaded: " + std::string(cudaGetErrorString(cudaGetLastError()));
+                return false;
+            }
+        const int on_peer = take > 0 ? peer_send(w, l, rows, remap_dev, peer_table) : 0;   // the second card's rows run beside the main card's
         if (w.slot_map) {   // a layer with experts in RAM (spill.hpp): its pairs by slot (the second card's left out), its RAM experts copied into the staging
-            remap_ids(b().ids, pairs, peer ? w.slot_map : w.slot_full, strm());
+            remap_ids(b().ids, pairs, remap_dev, strm());
             if (!ahead_) {   // else the copy stream stages it (stage_ahead) and the first product waits (staged_ready)
                 const uint8_t* want = nullptr;
-                if (rows <= kRoutedRows && !(want = routed(pairs))) return false;
-                if (!m_.stage(l, want, strm(), !peer, !beside_) ||
+                if (rows <= kRoutedRows) {
+                    if (arena) {
+                        // the take-aware mask over the pairs' real ids (the router's raw choice, not the remapped one)
+                        std::vector<int32_t> raw(arena_ids_, arena_ids_ + pairs);
+                        const std::vector<uint8_t> mask = want_slots(raw, main_table, g_.n_expert);
+                        routed_.assign(mask.begin(), mask.end());
+                        want = routed_.data();
+                    } else if (!(want = routed(pairs, m_.spill().slot[(size_t) l]))) return false;
+                }
+                if (!m_.stage(l, want, strm(), stage_verdict(arena, peer), !beside_) ||
                     !ok(cudaMemsetAsync(w.experts + (uint64_t) g_.n_expert * w.expert_stride, 0, kSlotGuard, strm())))
                     return false;   // the guard after the last slot: spill.hpp
             }
@@ -828,10 +994,10 @@ private:
     // to page-locked memory), which runs its experts' pairs over the same kernels into its own partial sums (the choices it has
     // no expert for are left out) and sends them back (peer_join). The rows are counted first: the plan is one small launch and
     // the host waits for it. Returns the rows sent.
-    int peer_send(const LayerWeights& w, int l, int rows) {
+    int peer_send(const LayerWeights& w, int l, int rows, const int32_t* plan_table, const PeerTable& peer_table) {
         const int k = g_.n_used;
         const Lane& m = lane_[0];
-        peer_rows_plan(b().ids, rows, k, w.slot_map, row_ix_, px_cnt_, strm());
+        peer_rows_plan(b().ids, rows, k, plan_table, row_ix_, px_cnt_, strm());
         cudaStreamSynchronize(strm());
         const int n = *static_cast<volatile int32_t*>(px_cnt_);
         if (n == 0) return 0;
@@ -849,8 +1015,15 @@ private:
         pw.expert_stride = m_.peer_stride(l);
         pw.slot_map = nullptr;
         pw.n_spill = 0;
-        remap_ids(b().ids, pairs, m_.peer_map(l), strm());
-        local_experts(pw, m_.peer_n(l), n);   // no staging on this card (slot_map null): always true
+        const int32_t* remap;
+        if (!peer_table.table.empty()) {   // an interior take: the take-aware peer table
+            cudaMemcpyAsync(arena_peer_dev_, peer_table.table.data(), (size_t) g_.n_expert * 4, cudaMemcpyHostToDevice, strm());
+            remap = arena_peer_dev_;
+        } else {
+            remap = m_.peer_map(l);
+        }
+        remap_ids(b().ids, pairs, remap, strm());
+        local_experts(pw, peer_table.n_blobs, n);   // the peer is told the count its table numbered its blobs with: every id it sees is in range; slot_map null: always true
         cudaMemcpyAsync(px_out_, b().moe, (size_t) n * g_.n_embd * 4, cudaMemcpyDeviceToHost, strm());
         cudaEventRecord(lane().hand, strm());
         cur_ = 0;
@@ -924,7 +1097,7 @@ private:
         Lane& k = lane();
         const int l = g_.visits[(size_t) walk_.steps[(size_t) si].visit].layer;
         const LayerWeights& w = m_.layer(l);
-        return ok(cudaEventRecord(k.freed, k.stream)) && ok(cudaStreamWaitEvent(k.copy, k.freed, 0)) && m_.stage(l, nullptr, k.copy, !m_.peer_runs(l), !beside_) &&
+        return ok(cudaEventRecord(k.freed, k.stream)) && ok(cudaStreamWaitEvent(k.copy, k.freed, 0)) && m_.stage(l, nullptr, k.copy, stage_verdict(m_.layer_arena(l), m_.peer_runs(l)), !beside_) &&
                ok(cudaMemsetAsync(w.experts + (uint64_t) g_.n_expert * w.expert_stride, 0, kSlotGuard, k.copy)) &&
                ok(cudaEventRecord(k.staged, k.copy));
     }
@@ -946,14 +1119,13 @@ private:
     }
 
     // The slots a short chunk's pairs route to, for the staging: the host waits for the router, as a short chunk reads only a
-    // part of a layer's RAM experts. Null when the readback failed.
-    const uint8_t* routed(int pairs) {
+    // part of a layer's RAM experts. Indexed by slot value, which is what the staging's want mask is indexed by: an expert id
+    // is a slot value only under an identity layout. Null when the readback failed.
+    const uint8_t* routed(int pairs, const std::vector<int32_t>& slot) {
         if (cudaMemcpyAsync(routed_ids_, b().ids, (size_t) pairs * 4, cudaMemcpyDeviceToHost, strm()) != cudaSuccess ||
             cudaStreamSynchronize(strm()) != cudaSuccess)
             return nullptr;
-        std::fill(routed_.begin(), routed_.end(), (uint8_t) 0);
-        for (int i = 0; i < pairs; ++i)
-            if (routed_ids_[i] >= 0 && routed_ids_[i] < g_.n_expert) routed_[(size_t) routed_ids_[i]] = 1;
+        routed_ = want_slots(std::vector<int32_t>(routed_ids_, routed_ids_ + pairs), slot, g_.n_expert);
         return routed_.data();
     }
 
@@ -1079,10 +1251,17 @@ private:
     int cur_ = 0;                 // the card the launches go to
     float* px_nrm_ = nullptr, *px_rw_ = nullptr, *px_out_ = nullptr;   // gpu-mode peer: page-locked rows, weights and sums crossing
     int32_t* px_ids_ = nullptr, *px_cnt_ = nullptr, *row_ix_ = nullptr;   // and the rows sent: their count (page-locked), their rows
+    bool peer_lane_open_ = false;      // the second lane (the gpu-mode peer's) is open: opened on the first non-zero take
+    bool run_from_arena_ = false;       // the lane could not open: this read runs on the peer prefill arena
+    std::string lane_open_why_;         // the lane's real failure reason, for the read's error line
+    std::string fail_why_;            // the layer's honest failure reason, for the read's error line
+    int32_t* arena_ids_ = nullptr;    // page-locked: an arena-filled layer's pairs' real expert ids, read back for the take
+    int32_t* arena_main_dev_ = nullptr;   // main card: the take-aware main table, uploaded for an interior take
+    int32_t* arena_peer_dev_ = nullptr;   // second card: the take-aware peer table, uploaded for an interior take
     float* hand_ = nullptr;       // the layer split: page-locked slots of a chunk's rows crossing between the cards
     int tap_slot0_ = 0;           // the first drafter tap's slot
     cudaEvent_t done_[2] = {};
-    int32_t* routed_ids_ = nullptr;   // page-locked: a short chunk's pairs by slot (routed)
+    int32_t* routed_ids_ = nullptr;   // page-locked: a short chunk's pairs' expert ids, as the router chose them
     std::vector<uint8_t> routed_;     // [slot] whether a pair of the chunk routes to it
     std::vector<int> next_spill_;     // [step] the next step whose layer has RAM experts (-1: none)
     int first_spill_ = -1;            // the first such step

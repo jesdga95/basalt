@@ -1,6 +1,7 @@
 // src/models/qwen4exp/serve/batch.cpp - the batch slots' rounds on Flash-Next: the shared rounds (batch_round.cpp) over
 // the slots' sessions (slot_session.cpp), with the elastic KV and the adaptive tier between rounds.
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/window_clock.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_session.hpp"
 
@@ -49,15 +50,17 @@ bool QfnEngine::round_begin(int running, std::string& e) {
     slots_running_ = running;
     kv_keep_routed = running > 1;   // a fit while slots decode keeps their routed experts
     room_take();
-    apply_pending(false);
+    apply_pending(o.reproducible);   // --reproducible: swaps in flight take their next phase at each round, not when their copies happen to be done
     if (batch_adapt) {
         const Clock::time_point ta = Clock::now();
         bool ok = true, acted = false;
         ++ba_win;
-        if (ba_job && ba_thr.finished()) ba_join();
+        // --reproducible: each step is taken at the next round, waiting for its copies, so where an expert runs follows
+        // the window count alone
+        if (ba_job && (o.reproducible || ba_thr.finished())) ba_join();
         if (!ba_job) {
             if (xq_stage != 0) {
-                if (cudaEventQuery(adapt_ev) == cudaSuccess) {
+                if (o.reproducible || cudaEventQuery(adapt_ev) == cudaSuccess) {
                     const int was = xq_stage;
                     ok = xq_advance(true);
                     // the copies are taken here, on the windows' thread, so the next window's launch cannot reach
@@ -166,7 +169,7 @@ bool QfnEngine::slot_windows(QfnSession* const* ss, const basalt::model::DecodeR
 
 void QfnEngine::measure_link() {
     const std::vector<int32_t>& fg = drive.d.fetch_groups;
-    if (fg.empty() || win_rows <= (ver.dm_rows() > 0 ? ver.dm_rows() : basalt::kernels::kVerifyDmMaxT)) return;   // only the host-planned windows copy inline
+    if (o.reproducible || fg.empty() || win_rows <= (ver.dm_rows() > 0 ? ver.dm_rows() : basalt::kernels::kVerifyDmMaxT)) return;   // only the host-planned windows copy inline
     std::vector<unsigned long long> st;
     if (!ver.link_stamps(st)) return;
     const auto& lay = basalt::kernels::cpu::expert_layout();
@@ -213,6 +216,11 @@ bool QfnEngine::window_parts(basalt::core::WindowParts& p) const {
     };
     for (const basalt::core::Verifier* v = &ver; v != nullptr && add(v); v = v->next_stage()) {}
     for (const basalt::core::Verifier* v = &ver_b; v != nullptr && add(v); v = v->next_stage()) {}
+    // the side time is not the verifier chains' own: take it from the shared clock's side totals so the gap lines
+    // show measured side time instead of 0
+    const basalt::core::window_clock::Totals w = basalt::core::window_clock::read();
+    p.side_gpu_wait_ms = (double) w.side_gpu_wait / 1e6;
+    p.side_cpu_ms = (double) w.side_cpu / 1e6;
     return true;
 }
 

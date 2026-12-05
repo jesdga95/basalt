@@ -57,10 +57,11 @@ public:
             basalt::log::error("basalt serve", "the model has %zu sessions for %d slots", sessions_.size(), std::max(o.batch, 1));
             return 1;
         }
-        // one policy for the solo windows and one for the batch windows, whose rounds cost differently
+        // one policy for the solo windows and one for the batch windows, whose rounds cost differently; --reproducible
+        // prices the windows by the prior shape alone, so the picks follow the drafts' outcomes
         const double off_card = session().off_card_expert_share();
-        policy.emplace(session().max_window(), 0.03, true, off_card);
-        bpolicy.emplace(session().max_window(), 0.03, true, off_card);
+        policy.emplace(session().max_window(), 0.03, !o.reproducible, off_card);
+        bpolicy.emplace(session().max_window(), 0.03, !o.reproducible, off_card);
         if (lookup_on()) sfx.emplace(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
         if (o.batch > 0) {
             bs.resize((size_t) o.batch);

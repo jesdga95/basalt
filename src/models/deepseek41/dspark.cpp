@@ -11,6 +11,7 @@
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/log.hpp"
@@ -115,14 +116,18 @@ struct DsparkDrafter::Impl {
           *oa = nullptr, *mws = nullptr, *sh_g = nullptr, *sh_u = nullptr, *sh_h = nullptr, *moe_h = nullptr,
           *moe_d = nullptr, *logits = nullptr, *col = nullptr, *w1p = nullptr, *dconf = nullptr, *hcout = nullptr,
           *feat = nullptr, *mainx = nullptr, *mainxn = nullptr;
-    void *xq = nullptr, *xq2 = nullptr, *sh_q1 = nullptr, *sh_q2 = nullptr, *moe_hq = nullptr, *am_ws = nullptr;
+    void *xq = nullptr, *xq2 = nullptr, *sh_q1 = nullptr, *sh_q2 = nullptr, *moe_hq = nullptr, *am_ws = nullptr,
+         *sample_ws = nullptr;
     int32_t *ids = nullptr, *dmeta = nullptr, *dpos = nullptr, *dstart = nullptr, *dn = nullptr, *dlim = nullptr,
-            *dsel = nullptr, *dlive = nullptr, *dtok = nullptr, *dpos1 = nullptr;
+            *dsel = nullptr, *dlive = nullptr, *dtok = nullptr, *dpos1 = nullptr, *d_q_ids = nullptr;
+    float *d_q_p = nullptr;
+    DsparkDrawMeta* d_draw_meta = nullptr;
     float* x_mask = nullptr;   // the mask rows of the block's input, four streams each
 
-    // the block as two graphs: the stages, then the head for the rows a window can use
+    // the block as two graphs: the stages, then the head for the rows a window can use (greedy or stochastic draw)
     cudaGraphExec_t g_body = nullptr;
     cudaGraphExec_t g_head[kT + 1] = {};
+    cudaGraphExec_t g_head_draw[kT + 1] = {};
 
     // pinned host staging
     float* h_feat = nullptr;     // [kInjectRows][feature floats]
@@ -133,6 +138,9 @@ struct DsparkDrafter::Impl {
     const int32_t* h_meta_dev = nullptr;
     int32_t* h_out = nullptr;    // tok[5]
     float* h_conf = nullptr;
+    DsparkDrawMeta* h_draw_meta = nullptr;
+    int32_t* h_q_ids = nullptr;  // [kT][kDsparkQMax]
+    float* h_q_p = nullptr;      // [kT][kDsparkQMax]
 
     // per window: which position each ring slot holds; the window the stages' rings hold, and the windows handed out
     std::vector<std::vector<int64_t>> ring_pos;
@@ -140,6 +148,9 @@ struct DsparkDrafter::Impl {
     // with more than one window, each one's rings while another's are live: [window][stage][kWindowSlots * kLatent]
     uint16_t* store = nullptr;
     bool block_live = false;
+    bool block_drawn = false;
+    int64_t block_pos = -1;
+    int32_t block_anchor = -1;
     int n_out = kT;   // the rows the live block drafts
     std::string kept_note;
     uint64_t bytes_taken = 0;
@@ -161,11 +172,16 @@ struct DsparkDrafter::Impl {
         if (h_meta) cudaFreeHost(h_meta);
         if (h_out) cudaFreeHost(h_out);
         if (h_conf) cudaFreeHost(h_conf);
+        if (h_draw_meta) cudaFreeHost(h_draw_meta);
+        if (h_q_ids) cudaFreeHost(h_q_ids);
+        if (h_q_p) cudaFreeHost(h_q_p);
         if (ev0) cudaEventDestroy(ev0);
         if (ev_body) cudaEventDestroy(ev_body);
         if (ev1) cudaEventDestroy(ev1);
         if (g_body) cudaGraphExecDestroy(g_body);
         for (cudaGraphExec_t e : g_head)
+            if (e) cudaGraphExecDestroy(e);
+        for (cudaGraphExec_t e : g_head_draw)
             if (e) cudaGraphExecDestroy(e);
         if (st) cudaStreamDestroy(st);
     }
@@ -402,7 +418,9 @@ struct DsparkDrafter::Impl {
         ok = ok && alloc(&xq, xq_bytes) && alloc(&xq2, std::max<size_t>(q_path_scratch_bytes(kT), 1 << 16)) &&
              alloc(&sh_q1, kernels::native_q8_1_bytes(kN, kT)) && alloc(&sh_q2, kernels::native_q8_1_bytes(kFF, kT)) &&
              alloc(&moe_hq, kernels::native_q8_1_bytes(kT * kUsed * kFF, 1)) &&
-             alloc(&am_ws, argmax_workspace_bytes()) && buf(ids, kT * kUsed) && buf(dmeta, kMetaInts) &&
+             alloc(&am_ws, argmax_workspace_bytes()) && alloc(&sample_ws, dspark_sample_workspace_bytes()) &&
+             buf(d_draw_meta, 1) && buf(d_q_ids, (size_t) kT * kDsparkQMax) && buf(d_q_p, (size_t) kT * kDsparkQMax) &&
+             buf(ids, kT * kUsed) && buf(dmeta, kMetaInts) &&
              buf(dpos1, kInjectRows) && buf(x_mask, (size_t) 4 * (kT - 1) * kN) &&
              buf(staged, (size_t) kStages * kInjectRows * kLatent) && buf(s_pos, kInjectRows);
         if (!ok) {
@@ -431,7 +449,10 @@ struct DsparkDrafter::Impl {
             cudaHostGetDevicePointer((void**) &h_emb_dev, h_emb, 0) != cudaSuccess ||
             cudaHostGetDevicePointer((void**) &h_meta_dev, h_meta, 0) != cudaSuccess ||
             cudaHostAlloc((void**) &h_out, 8 * 4, cudaHostAllocPortable) != cudaSuccess ||
-            cudaHostAlloc((void**) &h_conf, 8 * 4, cudaHostAllocPortable) != cudaSuccess) {
+            cudaHostAlloc((void**) &h_conf, 8 * 4, cudaHostAllocPortable) != cudaSuccess ||
+            cudaHostAlloc((void**) &h_draw_meta, sizeof(DsparkDrawMeta), cudaHostAllocPortable) != cudaSuccess ||
+            cudaHostAlloc((void**) &h_q_ids, (size_t) kT * kDsparkQMax * sizeof(int32_t), cudaHostAllocPortable) != cudaSuccess ||
+            cudaHostAlloc((void**) &h_q_p, (size_t) kT * kDsparkQMax * sizeof(float), cudaHostAllocPortable) != cudaSuccess) {
             err = "dspark: cannot allocate pinned staging";
             return false;
         }
@@ -555,20 +576,29 @@ struct DsparkDrafter::Impl {
     }
 
     // The main model's output matrix and the Markov chain over the first `n` rows (row i is biased by the token before
-    // it), their tokens and confidences to the host.
-    void run_head(int n) {
+    // it), their tokens and confidences (and proposal distributions when drawing stochastically) to the host.
+    void run_head(int n, bool draw_stochastic) {
         const size_t V = (size_t) main.geo().n_vocab;
         kernels::native_quantize_q8_1(normed, xq, kN, n, st);
         kernels::native_mmvq(head.type, head.p, xq, logits, kN, (int) V, n, st);
-        const int32_t* tok0 = dtok;   // [0] = anchor, [i + 1] = the argmax of row i
+        const int32_t* tok0 = dtok;   // [0] = anchor, [i + 1] = the token of row i
         for (int i = 0; i < n; ++i) {
             dspark_markov_gather(w1, tok0 + i, w1p, st);
             dspark_markov_bias(w2, w1p, logits + (size_t) i * V, (int) V, col, st);
-            argmax_index(col, (int) V, dtok + i + 1, am_ws, st);
+            if (draw_stochastic) {
+                dspark_sample_row(col, (int) V, d_draw_meta, i, dtok + i + 1, d_q_ids + (size_t) i * kDsparkQMax,
+                                  d_q_p + (size_t) i * kDsparkQMax, sample_ws, st);
+            } else {
+                argmax_index(col, (int) V, dtok + i + 1, am_ws, st);
+            }
             dspark_conf(conf_w, hcout + (size_t) i * kN, w1p, kN, dconf + i, st);
         }
         cudaMemcpyAsync(h_out, dtok + 1, (size_t) n * 4, cudaMemcpyDeviceToHost, st);
         cudaMemcpyAsync(h_conf, dconf, (size_t) n * 4, cudaMemcpyDeviceToHost, st);
+        if (draw_stochastic) {
+            cudaMemcpyAsync(h_q_ids, d_q_ids, (size_t) n * kDsparkQMax * sizeof(int32_t), cudaMemcpyDeviceToHost, st);
+            cudaMemcpyAsync(h_q_p, d_q_p, (size_t) n * kDsparkQMax * sizeof(float), cudaMemcpyDeviceToHost, st);
+        }
     }
 
     // Captures `body` into `exec` once, then launches the instance.
@@ -667,7 +697,7 @@ bool DsparkDrafter::inject(int w, int64_t pos0, int n_rows, const float* feature
         const size_t ff = (size_t) feature_floats();
         for (int r = 0; r < n_rows; r += kInjectRows) {
             const int n = std::min(kInjectRows, n_rows - r);
-            cudaStreamSynchronize(d.st);   // the staging is reused
+            core::window_sync::host_sync(d.st);   // the staging is reused
             std::memcpy(d.h_feat, features + (size_t) r * ff, (size_t) n * ff * 4);
             for (int j = 0; j < n; ++j) {
                 const int64_t p = pos0 + r + j;
@@ -736,7 +766,8 @@ void DsparkDrafter::after_staging(void* stream) {
     if (p_->staging_used) cudaStreamWaitEvent((cudaStream_t) stream, p_->ev_staged, 0);
 }
 
-bool DsparkDrafter::draft_begin(int w, int32_t anchor, int64_t pos, int n_out, std::string& err) {
+bool DsparkDrafter::draft_begin(int w, int32_t anchor, int64_t pos, int n_out, std::string& err,
+                                const DsparkDrawMeta* draw) {
     core::OnDevice g(p_->device);
     Impl& d = *p_;
     if (w < 0 || (size_t) w >= d.ring_pos.size()) {
@@ -771,13 +802,26 @@ bool DsparkDrafter::draft_begin(int w, int32_t anchor, int64_t pos, int n_out, s
         }
         m[4 * kT + kT * kT] = n_out;
         m[4 * kT + kT * kT + 1] = anchor;
+        const bool stochastic = draw != nullptr && draw->temperature > 0.0f;
         d.bind(w);
+        if (stochastic) {
+            *d.h_draw_meta = *draw;
+            if (cudaMemcpyAsync(d.d_draw_meta, d.h_draw_meta, sizeof(DsparkDrawMeta), cudaMemcpyHostToDevice, d.st) !=
+                cudaSuccess) {
+                err = "dspark draft: cannot upload draw meta";
+                return false;
+            }
+        }
         cudaEventRecord(d.ev0, d.st);
         if (!d.launch(d.g_body, [&] { d.run_body(); }, err)) return false;
         cudaEventRecord(d.ev_body, d.st);
-        if (!d.launch(d.g_head[n_out], [&] { d.run_head(n_out); }, err)) return false;
+        cudaGraphExec_t& head_g = stochastic ? d.g_head_draw[n_out] : d.g_head[n_out];
+        if (!d.launch(head_g, [&] { d.run_head(n_out, stochastic); }, err)) return false;
         cudaEventRecord(d.ev1, d.st);
         d.block_live = true;
+        d.block_drawn = stochastic;
+        d.block_pos = pos;
+        d.block_anchor = anchor;
         d.n_out = n_out;
     } catch (const std::exception& e) {
         err = std::string("dspark draft: ") + e.what();
@@ -806,9 +850,16 @@ bool DsparkDrafter::draft_end(DsparkDraft& out, std::string& err) {
     d.ms_body += body;
     d.ms_head += all - body;
     out.n = d.n_out;
+    out.drawn = d.block_drawn;
+    out.pos = d.block_pos;
+    out.anchor = d.block_anchor;
     for (int i = 0; i < d.n_out; ++i) {
         out.token[i] = d.h_out[i];
         out.conf[i] = d.h_conf[i];
+        if (d.block_drawn) {
+            std::memcpy(out.q_ids[i], d.h_q_ids + (size_t) i * kDsparkQMax, (size_t) kDsparkQMax * sizeof(int32_t));
+            std::memcpy(out.q_p[i], d.h_q_p + (size_t) i * kDsparkQMax, (size_t) kDsparkQMax * sizeof(float));
+        }
     }
     return true;
 }

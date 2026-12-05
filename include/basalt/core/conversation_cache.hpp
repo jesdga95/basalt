@@ -453,6 +453,17 @@ public:
         return best;
     }
 
+    /// `m` reaches its entry through a checkpoint the entry holds a deeper one than: the prompt shares the
+    /// conversation's start (a system prompt) and leaves it before its last turn boundary, so it is another
+    /// conversation by the rule drop_superseded keeps one by.  A request copies that checkpoint out and the entry
+    /// stays parked; a match through the deepest checkpoint, or the live tokens, is the conversation itself.
+    bool shares_start_only(const Match& m) const {
+        if (m.tokens <= 0 || m.live || m.index >= entries_.size()) return false;
+        for (const auto& c : entries_[m.index].checkpoints)
+            if ((int64_t) c.ids.size() > m.tokens) return true;
+        return false;
+    }
+
     SavedConversation take(size_t index) {
         SavedConversation out = std::move(entries_.at(index));
         entries_.erase(entries_.begin() + (std::ptrdiff_t) index);
