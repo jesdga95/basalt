@@ -25,7 +25,9 @@ namespace {
 constexpr int kChunkTok = 256;
 constexpr int kMaxRank = 128;
 constexpr int kMaxDevices = 16;
-constexpr int kCublasMinTok = 8;
+// Keep all solo decode/verify windows (up to kVerifySegMaxT / kVerifyDmMaxRows) on deterministic per-row kernels
+// so per-token bits never depend on window width; prefill chunks (>= 32 tokens) take the cuBLAS path.
+constexpr int kCublasMinTok = 32;
 constexpr float kRmsEps = 1e-6f;
 
 struct HostTensor {
@@ -499,6 +501,21 @@ __global__ void lora_proj_b_add_bf16_kernel(const float* __restrict__ tmp, const
     *dst = __float2bfloat16(__bfloat162float(*dst) + acc);
 }
 
+// Project B into contiguous dst [n_tok, out_dim]: dst[t, o] = sum_r tmp[t, r] * b[o, r]
+// Used on the small-window path for delta_rms_match so per-token bits are window-width invariant.
+// Launch: grid((out_dim + 255) / 256, n_tok), block(256)
+__global__ void lora_proj_b_write_kernel(const float* __restrict__ tmp, const float* __restrict__ b,
+                                         float* __restrict__ dst, int out_dim, int rank) {
+    const int o = blockIdx.x * blockDim.x + threadIdx.x;
+    const int t = blockIdx.y;
+    if (o >= out_dim) return;
+    const float* tr = tmp + (size_t) t * (size_t) rank;
+    const float* br = b + (size_t) o * (size_t) rank;
+    float acc = 0.0f;
+    for (int r = 0; r < rank; ++r) acc += tr[r] * br[r];
+    dst[(size_t) t * (size_t) out_dim + (size_t) o] = acc;
+}
+
 // WorkspaceEntry combine:
 //   s_hat[t, j] = ns[t, j] * rms_a[t, j / n_embd]
 //   delta[t, j] = sum_r tmp[t, r] * entry_b[j, r]
@@ -602,6 +619,64 @@ __global__ void mixer_combine_delta_kernel(const float* __restrict__ x, const fl
     const size_t idx = (size_t) t * (size_t) hc_dim + (size_t) j;
     const float xv = x[idx];
     R_out[idx] = xv + dk_eff[j] * xv + g_eff[j] * delta[idx];
+}
+
+// Sum of squares of one [n_embd] stream row, block-reduced (blockDim.x == 256). Result valid in every thread.
+__device__ float stream_sumsq_256(const float* __restrict__ row, int n_embd) {
+    __shared__ float red[256];
+    float s = 0.0f;
+    for (int j = threadIdx.x; j < n_embd; j += blockDim.x) s += row[j] * row[j];
+    red[threadIdx.x] = s;
+    __syncthreads();
+    for (int w = blockDim.x / 2; w > 0; w >>= 1) {
+        if (threadIdx.x < w) red[threadIdx.x] += red[threadIdx.x + w];
+        __syncthreads();
+    }
+    const float tot = red[0];
+    __syncthreads();
+    return tot;
+}
+
+// v4 (delta_rms_match) CrossPassMixer combine, per stream c of token t:
+//   acc_hat = delta * rms(x_c) / rms(delta_c);  R_out = x + dk_eff * x + g_eff * acc_hat   (dk_eff, g_eff tanh'd)
+// Launch: grid(hc, n_tok), block(256). R_out may alias x.
+__global__ void mixer_combine_delta_rms_kernel(const float* x, const float* __restrict__ delta,
+                                               const float* __restrict__ g_eff, const float* __restrict__ dk_eff,
+                                               float* R_out, int n_embd, int hc) {
+    const int c = blockIdx.x;
+    const int t = blockIdx.y;
+    const size_t base = ((size_t) t * (size_t) hc + (size_t) c) * (size_t) n_embd;
+    const float rx = sqrtf(stream_sumsq_256(x + base, n_embd) / (float) n_embd + 1e-6f);
+    const float rd = sqrtf(stream_sumsq_256(delta + base, n_embd) / (float) n_embd + 1e-6f);
+    const float k = rx / rd;
+    for (int j = threadIdx.x; j < n_embd; j += blockDim.x) {
+        const size_t idx = base + (size_t) j;
+        const int jj = c * n_embd + j;
+        const float xv = x[idx];
+        R_out[idx] = xv + dk_eff[jj] * xv + g_eff[jj] * delta[idx] * k;
+    }
+}
+
+// v4 (delta_rms_match) WorkspaceEntry combine, per stream c of token t:
+//   acc_hat = delta * rms_a[t, c] / rms(delta_c);  R_out = a + gs_eff * (s_hat - a) + gm_eff * acc_hat   (gm_eff tanh'd)
+// Launch: grid(hc, n_tok), block(256).
+__global__ void workspace_combine_delta_rms_kernel(const float* __restrict__ anchor, const float* __restrict__ ns,
+                                                   const float* __restrict__ rms_a, const float* __restrict__ delta,
+                                                   const float* __restrict__ gs_eff, const float* __restrict__ gm_eff,
+                                                   float* __restrict__ R_out, int n_embd, int hc) {
+    const int c = blockIdx.x;
+    const int t = blockIdx.y;
+    const size_t base = ((size_t) t * (size_t) hc + (size_t) c) * (size_t) n_embd;
+    const float ra = rms_a[(size_t) t * (size_t) hc + (size_t) c];
+    const float rd = sqrtf(stream_sumsq_256(delta + base, n_embd) / (float) n_embd + 1e-6f);
+    const float k = ra / rd;
+    for (int j = threadIdx.x; j < n_embd; j += blockDim.x) {
+        const size_t idx = base + (size_t) j;
+        const int jj = c * n_embd + j;
+        const float a = anchor[idx];
+        const float s_hat = ns[idx] * ra;
+        R_out[idx] = a + gs_eff[jj] * (s_hat - a) + gm_eff[jj] * delta[idx] * k;
+    }
 }
 
 // GDN alpha/beta epilogue: gate = softplus(alpha + dt) * ssm_a; beta = sigmoid(beta)
@@ -805,6 +880,7 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
                 }
             }
             for (float& v : gs) v = std::tanh(v);
+            if (cfg.delta_rms_match) for (float& v : gm) v = std::tanh(v);   // v4: bounded mix gate
             st.we.gs_eff[(size_t) p_idx] = st.upload_f32(gs, err);
             st.we.gm_eff[(size_t) p_idx] = st.upload_f32(gm, err);
             if (!st.we.gs_eff[(size_t) p_idx] || !st.we.gm_eff[(size_t) p_idx]) {
@@ -814,10 +890,11 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
         }
     }
 
-    // 2. CrossPassMixers [core_len]
+    // 2. CrossPassMixers [core_len]; core steps without mixer tensors are skipped (sparse mixers).
     st.mixers.resize((size_t) core_len);
     for (int i = 0; i < core_len; ++i) {
         const std::string pfx = "core_steps." + std::to_string(i) + ".mixer.";
+        if (tensors.find(pfx + "norm.weight") == tensors.end()) continue;
         const HostTensor* nw = req(pfx + "norm.weight");
         const HostTensor* ma = req(pfx + "mix_a");
         const HostTensor* mb = req(pfx + "mix_b");
@@ -858,6 +935,10 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
                     dv[(size_t) j] += it_dp->second.data[(size_t) pi * (size_t) cfg.hc_dim + (size_t) j] +
                                       it_dr->second.data[(size_t) ri * (size_t) cfg.hc_dim + (size_t) j];
                 }
+            }
+            if (cfg.delta_rms_match) {   // v4: out = (1 + tanh(dk)) x + tanh(gamma) acc_hat
+                for (float& v : gv) v = std::tanh(v);
+                for (float& v : dv) v = std::tanh(v);
             }
             mx.g_eff[(size_t) p_idx] = st.upload_f32(gv, err);
             mx.dk_eff[(size_t) p_idx] = st.upload_f32(dv, err);
@@ -989,7 +1070,8 @@ bool loop_adapter_load(const std::string& safetensors_path, int num_passes, floa
     cfg.ckpt_path = safetensors_path;
     bool per_pass_cond = true;
 
-    // Try sidecar JSON (<stem>.json) for core_start, core_end, coda_lora_layers, lora_alpha, t_max, mode.
+    // Try sidecar JSON (<stem>.json) for core_start, core_end, coda_lora_layers, lora_alpha, t_max, mode,
+    // and delta_rms_match. Supports both flat top-level fields and checkpoints nesting metadata under "loop_config".
     {
         std::string jpath = safetensors_path;
         const size_t dot = jpath.rfind(".safetensors");
@@ -999,29 +1081,37 @@ bool loop_adapter_load(const std::string& safetensors_path, int num_passes, floa
             std::string jtxt((std::istreambuf_iterator<char>(jf)), std::istreambuf_iterator<char>());
             JsonVal jroot;
             if (parse_json(jtxt, jroot) && jroot.type == JsonVal::kObj) {
-                auto get_int = [&](const char* k, int& dst) {
-                    auto it = jroot.obj.find(k);
-                    if (it != jroot.obj.end() && it->second.type == JsonVal::kNum) dst = (int) it->second.num;
-                };
-                auto get_flt = [&](const char* k, float& dst) {
-                    auto it = jroot.obj.find(k);
-                    if (it != jroot.obj.end() && it->second.type == JsonVal::kNum) dst = (float) it->second.num;
-                };
-                auto get_bool = [&](const char* k, bool& dst) {
-                    auto it = jroot.obj.find(k);
-                    if (it != jroot.obj.end() && it->second.type == JsonVal::kBool) dst = it->second.b;
-                };
-                auto get_str = [&](const char* k, std::string& dst) {
-                    auto it = jroot.obj.find(k);
-                    if (it != jroot.obj.end() && it->second.type == JsonVal::kStr) dst = it->second.str;
-                };
-                get_int("core_start", cfg.core_start);
-                get_int("core_end", cfg.core_end);
-                get_int("coda_lora_layers", cfg.coda_lora_layers);
-                get_int("t_max", cfg.t_max);
-                get_flt("lora_alpha", cfg.lora_alpha);
-                get_bool("per_pass_conditioning", per_pass_cond);
-                get_str("mode", cfg.mode);
+                std::vector<const JsonVal*> objs{&jroot};
+                auto itl = jroot.obj.find("loop_config");
+                if (itl != jroot.obj.end() && itl->second.type == JsonVal::kObj) objs.push_back(&itl->second);
+                for (const JsonVal* o : objs) {
+                    auto get_int = [&](const char* k, int& dst) {
+                        auto it = o->obj.find(k);
+                        if (it != o->obj.end() && it->second.type == JsonVal::kNum) dst = (int) it->second.num;
+                    };
+                    auto get_flt = [&](const char* k, float& dst) {
+                        auto it = o->obj.find(k);
+                        if (it != o->obj.end() && it->second.type == JsonVal::kNum) dst = (float) it->second.num;
+                    };
+                    auto get_bool = [&](const char* k, bool& dst) {
+                        auto it = o->obj.find(k);
+                        if (it != o->obj.end() && it->second.type == JsonVal::kBool) dst = it->second.b;
+                    };
+                    auto get_str = [&](const char* k, std::string& dst) {
+                        auto it = o->obj.find(k);
+                        if (it != o->obj.end() && it->second.type == JsonVal::kStr) dst = it->second.str;
+                    };
+                    get_int("core_start", cfg.core_start);
+                    get_int("core_end", cfg.core_end);
+                    get_int("coda_lora_layers", cfg.coda_lora_layers);
+                    get_int("t_max", cfg.t_max);
+                    get_int("T_max", cfg.t_max);
+                    get_int("max_trained_passes", cfg.t_max);
+                    get_flt("lora_alpha", cfg.lora_alpha);
+                    get_bool("per_pass_conditioning", per_pass_cond);
+                    get_bool("delta_rms_match", cfg.delta_rms_match);
+                    get_str("mode", cfg.mode);
+                }
             }
         }
     }
@@ -1313,15 +1403,29 @@ void loop_workspace_entry(const float* anchor, const float* m_prev, float* R_out
             // Reuse st.d_ws_na as delta [nt, hc_dim] = tmp @ entry_b^T
             cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, hc_dim, nt, rank, &one, st.we.entry_b, rank, st.d_lora_tmp,
                         rank, &zero, st.d_ws_na, hc_dim);
-            workspace_combine_delta_kernel<<<dim3((unsigned) ((hc_dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
-                a_ptr, st.d_ws_ns, st.d_ws_rms, st.d_ws_na, st.we.gs_eff[(size_t) pass_idx],
-                st.we.gm_eff[(size_t) pass_idx], o_ptr, n_embd, hc, hc_dim);
+            if (la.delta_rms_match) {
+                workspace_combine_delta_rms_kernel<<<dim3((unsigned) hc, (unsigned) nt), 256, 0, cs>>>(
+                    a_ptr, st.d_ws_ns, st.d_ws_rms, st.d_ws_na, st.we.gs_eff[(size_t) pass_idx],
+                    st.we.gm_eff[(size_t) pass_idx], o_ptr, n_embd, hc);
+            } else {
+                workspace_combine_delta_kernel<<<dim3((unsigned) ((hc_dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
+                    a_ptr, st.d_ws_ns, st.d_ws_rms, st.d_ws_na, st.we.gs_eff[(size_t) pass_idx],
+                    st.we.gm_eff[(size_t) pass_idx], o_ptr, n_embd, hc, hc_dim);
+            }
         } else {
             workspace_proj_a_kernel<<<dim3((unsigned) rank, (unsigned) nt), 256, 0, cs>>>(
                 st.d_ws_ns, st.d_ws_na, st.we.entry_a, st.d_lora_tmp, hc_dim, rank);
-            workspace_combine_kernel<<<dim3((unsigned) ((hc_dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
-                a_ptr, st.d_ws_ns, st.d_ws_rms, st.d_lora_tmp, st.we.entry_b, st.we.gs_eff[(size_t) pass_idx],
-                st.we.gm_eff[(size_t) pass_idx], o_ptr, n_embd, hc, hc_dim, rank);
+            if (la.delta_rms_match) {
+                lora_proj_b_write_kernel<<<dim3((unsigned) ((hc_dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
+                    st.d_lora_tmp, st.we.entry_b, st.d_ws_na, hc_dim, rank);
+                workspace_combine_delta_rms_kernel<<<dim3((unsigned) hc, (unsigned) nt), 256, 0, cs>>>(
+                    a_ptr, st.d_ws_ns, st.d_ws_rms, st.d_ws_na, st.we.gs_eff[(size_t) pass_idx],
+                    st.we.gm_eff[(size_t) pass_idx], o_ptr, n_embd, hc);
+            } else {
+                workspace_combine_kernel<<<dim3((unsigned) ((hc_dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
+                    a_ptr, st.d_ws_ns, st.d_ws_rms, st.d_lora_tmp, st.we.entry_b, st.we.gs_eff[(size_t) pass_idx],
+                    st.we.gm_eff[(size_t) pass_idx], o_ptr, n_embd, hc, hc_dim, rank);
+            }
         }
     }
 }
@@ -1334,6 +1438,7 @@ void loop_cross_pass_mixer(const float* x, const float* m_prev, float* R_out, in
     if (!st.ready) return;
     cudaStream_t cs = static_cast<cudaStream_t>(stream);
     const auto& mx = st.mixers[(size_t) core_step];
+    if (!mx.norm_w) return;   // no mixer before this core step
     const int hc_dim = (int) la.hc_dim;
     const int n_embd = (int) la.n_embd;
     const int hc = (int) la.hc;
@@ -1355,14 +1460,26 @@ void loop_cross_pass_mixer(const float* x, const float* m_prev, float* R_out, in
                         hc_dim, &zero, st.d_lora_tmp, rank);
             cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, hc_dim, nt, rank, &one, mx.mix_b, rank, st.d_lora_tmp, rank,
                         &zero, st.d_ws_na, hc_dim);
-            mixer_combine_delta_kernel<<<dim3((unsigned) ((hc_dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
-                x_ptr, st.d_ws_na, mx.g_eff[(size_t) pass_idx], mx.dk_eff[(size_t) pass_idx], o_ptr, hc_dim);
+            if (la.delta_rms_match) {
+                mixer_combine_delta_rms_kernel<<<dim3((unsigned) hc, (unsigned) nt), 256, 0, cs>>>(
+                    x_ptr, st.d_ws_na, mx.g_eff[(size_t) pass_idx], mx.dk_eff[(size_t) pass_idx], o_ptr, n_embd, hc);
+            } else {
+                mixer_combine_delta_kernel<<<dim3((unsigned) ((hc_dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
+                    x_ptr, st.d_ws_na, mx.g_eff[(size_t) pass_idx], mx.dk_eff[(size_t) pass_idx], o_ptr, hc_dim);
+            }
         } else {
             lora_proj_a_f32_kernel<<<dim3((unsigned) rank, (unsigned) nt), 256, 0, cs>>>(
                 st.d_ws_ns, hc_dim, mx.mix_a, st.d_lora_tmp, hc_dim, rank);
-            mixer_combine_kernel<<<dim3((unsigned) ((hc_dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
-                x_ptr, st.d_lora_tmp, mx.mix_b, mx.g_eff[(size_t) pass_idx], mx.dk_eff[(size_t) pass_idx], o_ptr,
-                hc_dim, rank);
+            if (la.delta_rms_match) {
+                lora_proj_b_write_kernel<<<dim3((unsigned) ((hc_dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
+                    st.d_lora_tmp, mx.mix_b, st.d_ws_na, hc_dim, rank);
+                mixer_combine_delta_rms_kernel<<<dim3((unsigned) hc, (unsigned) nt), 256, 0, cs>>>(
+                    x_ptr, st.d_ws_na, mx.g_eff[(size_t) pass_idx], mx.dk_eff[(size_t) pass_idx], o_ptr, n_embd, hc);
+            } else {
+                mixer_combine_kernel<<<dim3((unsigned) ((hc_dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
+                    x_ptr, st.d_lora_tmp, mx.mix_b, mx.g_eff[(size_t) pass_idx], mx.dk_eff[(size_t) pass_idx], o_ptr,
+                    hc_dim, rank);
+            }
         }
     }
 }
