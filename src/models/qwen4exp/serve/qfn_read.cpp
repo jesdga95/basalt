@@ -3,6 +3,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_read.hpp"
+#include "slot_read.hpp"
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -305,15 +306,11 @@ bool QfnRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>& p
         const bool batched = rt_.mtp_on && !rt_.multi_gpu && rt_.sp.draft_kv(rt_.mtp, R_rows, nxt.data(), T, p0, ce);
         if (!ce.empty()) return false;
         if (rt_.mtp_on && !batched) {
-            // The drafter stages cell + rope_off() - the windows' convention: the base table plus the slot's offset.
-            // A picture's rows are read with the table moved to the slot's rows (vis_select), and the drafter's prefill
-            // graphs are captured lazily by their row count: a graph first captured now would bake the moved pointer,
-            // and the staged offset would be applied twice - past the table.  This chunk's own kernels hold theirs
-            // already, so the table goes back to the base for the capture and launch, and is moved again afterwards.
-            const int32_t sel = rt_.vis_sel_off_;
-            if (sel != 0) rt_.vis_table_shift(0);
-            const bool ok = rt_.mtp.prefill(R_rows, nxt.data(), T, p0, ce);
-            if (sel != 0) rt_.vis_table_shift(sel);
+            // The drafter stages offset + cell (the base table's convention), while its prefill graphs bake the
+            // table pointer they are given - and a picture read has moved it (see drafter_prefill_at_base).
+            const bool ok = drafter_prefill_at_base(rt_.vis_sel_off_,
+                [&](int32_t off) { rt_.vis_table_shift(off); },
+                [&] { return rt_.mtp.prefill(R_rows, nxt.data(), T, p0, ce); });
             if (!ok) return false;
         }
         if (rt_.df_on) {   // the block drafter's context: the chunk's last rows, the ones its window can still reach
