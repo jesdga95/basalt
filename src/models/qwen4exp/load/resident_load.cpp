@@ -64,7 +64,6 @@ int resident_load(Context& context) {
         // host buffer the engine takes later is allocated or held by now, so the copy takes what is above that, less
         // the driver's tracking of its own pages.
         src.set_file_cache(*context.file_cache);
-        uint64_t experts_in_file = 0;   // the complement's bytes the copy leaves to the file
         {
             const uint64_t gpu_held = std::min(expert_total_bytes, cache_fill_bytes + peer_only_bytes);
             const uint64_t complement = expert_total_bytes - gpu_held;
@@ -79,7 +78,6 @@ int resident_load(Context& context) {
             const uint64_t copy =
                 std::min({o.resident_budget > 0 ? o.resident_budget : auto_resident_bytes, complement, room});
             const uint64_t file_bytes = complement - copy;
-            experts_in_file = file_bytes;
             if (avail > 0 && file_bytes > 0) {
                 constexpr double kGiB = 1073741824.0;
                 if (o.resident_budget > 0 && o.resident_budget > room) {
@@ -115,8 +113,6 @@ int resident_load(Context& context) {
             else
                 err = whole_err + "; " + err;
         }
-        // the whole complement in RAM: no expert is read through the OS file cache (--ple-io auto's condition)
-        context.experts_whole = resident_ok && whole_err.empty() && experts_in_file == 0;
         if (resident_ok && o.prefill_auto_fit && lend_from >= 0) {
             // A lent slot whose expert the complement holds is refilled from RAM; the others are read from the file.
             // Allow the backed slots plus a fixed amount of file reading per prompt.  Those reads are evictable page

@@ -364,7 +364,11 @@ int prompt_split(Context& context) {
         const bool known = basalt::platform::host_available_memory(hm);
         const uint64_t avail = known ? hm.available : 0;
         const uint64_t reserve = std::max(o.resident_headroom, basalt::core::plan_reserve(basalt::platform::ram_reserve()));
-        const bool ram = ple_auto_ram(context.experts_whole, known, avail, reserve, table.table_bytes());
+        // the experts as placed: the arena holds them all, the RAM copy those it planned, the file mapping none
+        const basalt::core::ExpertSource* experts = *context.srcp;
+        const bool experts_whole = experts == nullptr || (experts == context.arena_src && context.arena_src->mapped()) ||
+                                   (experts == context.src && context.src->complement_whole());
+        const bool ram = ple_auto_ram(experts_whole, known, avail, reserve, table.table_bytes());
         constexpr double kGiB = 1073741824.0;
         const auto t0 = std::chrono::steady_clock::now();
         std::string lerr;
@@ -375,7 +379,7 @@ int prompt_split(Context& context) {
             basalt::log::info("basalt generate", "PLE table: %s (--ple-io auto: %.1f GiB available, %.1f table + %.1f reserve%s)%s%s",
                               locked ? (table.locked() ? "locked in RAM" : "in RAM (not locked)") : "direct",
                               (double) avail / kGiB, (double) table.table_bytes() / kGiB, (double) reserve / kGiB,
-                              context.experts_whole ? "" : "; some experts are read from the file",
+                              experts_whole ? "" : "; some experts are read from the file",
                               ram && !locked ? "; staging failed: " : "", ram && !locked ? lerr.c_str() : "");
         if (locked)
             basalt::log::info("basalt generate", "PLE table into RAM in %.1f s",

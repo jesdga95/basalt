@@ -561,17 +561,22 @@ int lock_in_ram_check(const std::string& dir) {
     CHECK(direct.lock_in_ram(err), "lock_in_ram in RAM mode is a no-op");
     direct.close();
     mm.close();
-    // staging fails: the table's file no longer holds all its rows
-    k::PleTable cut;
-    CHECK(cut.open(path, err, dopt), "direct open: %s", err.c_str());
-    const uint64_t size = std::filesystem::file_size(path);
-    std::filesystem::resize_file(path, size - (uint64_t) (N / 4) * k::PLE_ROW_BYTES_Q8_0);
-    std::string lerr;
-    CHECK(!cut.lock_in_ram(lerr) && !lerr.empty(), "lock_in_ram of a cut file must fail");
-    CHECK(cut.mode() == k::PleIo::Direct && cut.is_open(), "a failed lock_in_ram must leave the table direct and open");
-    CHECK(cut.gather_rows(rows.data(), T, got.data(), err), "direct gather after a failed lock_in_ram: %s", err.c_str());
-    CHECK(!std::memcmp(want.data(), got.data(), want.size() * sizeof(float)), "direct rows after a failed lock_in_ram differ");
-    cut.close();
+    // staging fails, the table's own file untouched: a source that cannot be opened, and one cut short of the rows
+    const std::string short_copy = dir + "/ple_lock_in_ram_short.gguf";
+    std::filesystem::copy_file(path, short_copy, std::filesystem::copy_options::overwrite_existing);
+    std::filesystem::resize_file(short_copy, std::filesystem::file_size(path) - (uint64_t) (N / 4) * k::PLE_ROW_BYTES_Q8_0);
+    for (const std::string& source : {dir + "/ple_lock_in_ram_missing.gguf", short_copy}) {
+        k::PleTable cut;
+        CHECK(cut.open(path, err, dopt), "direct open: %s", err.c_str());
+        std::string lerr;
+        CHECK(!cut.lock_in_ram(lerr, source) && !lerr.empty(), "lock_in_ram from %s must fail", source.c_str());
+        CHECK(cut.mode() == k::PleIo::Direct && cut.is_open(), "a failed lock_in_ram must leave the table direct and open");
+        CHECK(cut.gather_rows(rows.data(), T, got.data(), err), "direct gather after a failed lock_in_ram: %s", err.c_str());
+        CHECK(!std::memcmp(want.data(), got.data(), want.size() * sizeof(float)),
+              "direct rows after a failed lock_in_ram differ");
+        cut.close();
+    }
+    std::filesystem::remove(short_copy);
     std::filesystem::remove(path);
     std::printf("PleTable::lock_in_ram: %s\n", g_fail ? "FAILED" : "OK");
     return g_fail ? 1 : 0;

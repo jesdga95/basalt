@@ -210,8 +210,8 @@ public:
     uint64_t table_bytes() const;
     /// Direct mode, with no read in flight: moves the table into RAM as `--ple-io ram` opens it (Mmap mode, locked).
     /// The table is staged beside the direct reader; false with `err` when staging fails, the table then reading
-    /// direct as before.
-    bool lock_in_ram(std::string& err);
+    /// direct as before.  `source`: the file the rows are staged from, for tests (empty: the table's own file).
+    bool lock_in_ram(std::string& err, const std::string& source = "");
     /// Values per row (the table's ne0: n_embd / 16, 160 for Flash-Next); a gathered token is 16 rows of it.
     int head_dim() const;
     /// "IQ4_NL", "Q5_0", "Q5_1", "Q8_0", "BF16" or "EXL3R_<K>".

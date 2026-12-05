@@ -290,6 +290,8 @@ public:
     bool complement_pinned() const { return complement_pinned_; }
     bool complement_allocation_pinned() const { return complement_allocation_.allocation_pinned(); }
     bool complement_ready() const { return complement_ready_; }
+    /// Whether the copy holds every expert no GPU tier holds, so none is read from the files.
+    bool complement_whole() const { return complement_ready_ && complement_whole_; }
     uint64_t locked_bytes() const { return complement_locked_; }
     /// SLEEP and WAKE: the RAM copy's registration with the driver.  `unpin_complement` drops it, so a process
     /// checkpoint does not map the whole copy into every context again on restore; false (nothing changed) when the
@@ -450,6 +452,7 @@ private:
     uint64_t complement_pin_limit_ = 0;
     uint64_t complement_lock_off_ = 0;        ///< the working-set lock covers [lock_off, lock_off + locked)
     bool complement_ready_ = false;
+    bool complement_whole_ = false;           ///< every expert outside the GPU tiers has a place in the copy
     uint64_t complement_locked_ = 0;          ///< bytes held in the working set (pin refused)
     int64_t complement_lent_slots_ = 0;
     /// What finish_complement needs of plan_cache_complement's choices once the reads have landed.

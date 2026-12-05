@@ -356,7 +356,8 @@ bool host_available_memory(HostMemory& m, const std::string& meminfo_arg, const 
              path = path.parent_path()) {
             std::ifstream limit_file(path / "memory.limit_in_bytes"), usage_file(path / "memory.usage_in_bytes");
             uint64_t cap = 0, usage = 0;
-            if (limit_file >> cap && usage_file >> usage && cap < (1ull << 62)) {
+            if (limit_file >> cap && cap < (1ull << 62)) {
+                if (!(usage_file >> usage)) return false;   // a limit whose usage is unreadable leaves the room unknown
                 uint64_t room = usage < cap ? cap - usage : 0;
                 CgroupMemoryStat stat;
                 if (read_cgroup_v1_memory_stat(path, usage, stat) && !cgroup_available_bytes(cap, stat, room)) return false;
@@ -372,11 +373,12 @@ bool host_available_memory(HostMemory& m, const std::string& meminfo_arg, const 
             std::string limit;
             uint64_t current = 0;
             // the host's root group, and a group whose parent does not enable the memory controller, have no limit
-            if (limit_file >> limit && current_file >> current && limit != "max") {
+            if (limit_file >> limit && limit != "max") {
                 try {
                     size_t consumed = 0;
                     const uint64_t cap = std::stoull(limit, &consumed);
                     if (consumed != limit.size()) return false;
+                    if (!(current_file >> current)) return false;   // a limit with an unreadable usage: room unknown
                     CgroupMemoryStat stat;
                     if (!read_cgroup_memory_stat(path, current, stat)) return false;
                     uint64_t cgroup_available = 0;
