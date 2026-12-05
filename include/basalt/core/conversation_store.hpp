@@ -96,6 +96,11 @@ public:
     /// state), at most prompt.size() - 1 tokens; tokens == 0 when there is none.
     Match best(const int32_t* prompt, size_t n, const std::vector<ConversationImageKey>& images, bool cvec) const;
 
+    /// Each stored conversation of this identity with no pictures and the control-vector state `cvec`: its live tokens,
+    /// under the store's lock (copy what must outlive the call).  A prompt that spells a reply in other pieces than the
+    /// model wrote it is respelled against these before `best` matches it by ids (Request::respell_prompt).
+    void each_live_ids(bool cvec, const std::function<void(const std::vector<int32_t>&)>& f) const;
+
     /// Bytes `load` allocates for `m` (the RAM admission's figure); with `kv` false, those of a load that leaves the
     /// K/V in its files.
     uint64_t load_bytes(const Match& m, bool kv = true) const;
