@@ -111,8 +111,9 @@ Concurrent structured-output requests of 4096 tokens each (DFlash 2, `--max-cont
 | --- | ---: | ---: | ---: | ---: |
 | Qwen4-35B-A3B | 1,059 | 2,398 | 3,386 | 5,581 |
 
-Two RTX 5060 Ti at 180 W, layer split (`--gpu 0,1 --gpu-mode split --diag-gpu-cut 18`), `--kv int8`,
-`basalt-bench -r 2` (mean of two runs, `--max-context 8192`):
+Two RTX 5060 Ti 16 GB at 180 W on an AMD Ryzen 7 5800XT with 64 GB DDR4-3200, layer split
+(`--gpu 0,1 --gpu-mode split --diag-gpu-cut 18`), `--kv int8`, `basalt-bench -r 2` (mean of two runs,
+`--max-context 8192`):
 
 | Test | MTP | Drafter off | DFlash 2 (`--drafter dflash2`) |
 | --- | ---: | ---: | ---: |
