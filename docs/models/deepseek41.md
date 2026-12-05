@@ -154,6 +154,43 @@ every MoE model: [quality](../precision/quality.md#lossy-routing-flags); what th
 [precision](../precision/deepseek41.md#lossy-routing-flags). Without them, output still depends on which experts are resident, so a
 different RAM tier size can change the text ([precision](../precision/deepseek41.md#experts-and-placement)).
 
+## Recurrent loop adapter
+
+Opt-in (`--loop-adapter PATH`, off by default). Loads a `sushi-dsv41-loop-v1` adapter directory (or weights file) that runs a
+contiguous core of non-cache-owning layers (`core_layers`, such as layers 24 to 35) for `--loop-passes` passes (default `2`,
+range `1..16`), mixing the entry hidden state into each pass with per-pass gates (`entry_embed`, `gate_linear`), per-pass SWA KV
+rings, and optional LoRA deltas on the core and coda layers. In split mode the core layers must sit on one card, and core layers
+receive `passes`x weight in the VRAM expert tier.
+
+### Parameters
+
+- `--loop-adapter PATH`: adapter directory or weights file (validated against the model's layer count and cache-owning layers).
+- `--loop-passes N`: passes over the core (`default 2`). Pass indices above `trained_passes - 1` clamp to the last trained pass.
+- `--loop-cd-omega F`: ratio-preserving hidden-state contrastive weight (`LoopCD-Hidden`) applied to the final core pass
+  (`default 0.0`, off).
+- `--loop-cd-decay-start N`, `--loop-cd-decay-end N`, `--loop-cd-min-omega F`: linearly decay `omega` toward `min-omega` between
+  `decay-start` and `decay-end` generated tokens (`0`: constant `omega`).
+- `--loop-cd-answer-omega F`: overrides `omega` once the model emits `</think>` (resolved from the pack vocabulary; unset follows
+  the decay schedule).
+- `--loop-lora-scale F`: multiplier on the adapter's LoRA scale (`default 1.0`).
+
+### Stability and avoiding hallucinations
+
+Recurrent passes and `LoopCD-Hidden` sharpen the pass-delta direction. Output quality depends strongly on keeping sampling and
+the `LoopCD` schedule bounded:
+
+- **Stable (recommended):** `--loop-passes 2`, `--loop-cd-omega 0.25`, `--loop-cd-decay-start 6000`, `--loop-cd-decay-end 14000`,
+  `--loop-cd-min-omega 0.0`, `--loop-cd-answer-omega 0.0`, with sampling `temperature = 0.7` (`0.6` for strict factual or code
+  adherence), `top_p = 0.95`, `min_p = 0.05`, `top_k = 64`, and repetition/presence penalties off (`<= 1.05` / `0.0`).
+- **Hallucination and drift risk:** ignoring these settings, specifically running `temperature >= 1.0`, omitting `min_p`, leaving
+  a constant `--loop-cd-omega > 0` active past ~10K thinking tokens or into the final answer (without decay and
+  `--loop-cd-answer-omega 0.0`), enabling strong repetition/presence penalties (which suppress valid in-context identifiers), or
+  setting `--loop-passes` beyond the adapter's trained pass count, can cause tail-token hallucinations, invented identifiers or
+  APIs, language drift, or runaway self-doubt loops (most pronounced on low-bit quants such as `UD-IQ2_XXS`).
+- **Coding agents:** clients that default to `temperature = 1.0` or omit `min_p` (such as OpenCode, Cline, or Claude Code) should
+  pin `temperature: 0.7`, `top_p: 0.95`, `min_p: 0.05`, `top_k: 64` in the client or per-model server config and keep
+  `--loop-cd-answer-omega 0.0` so structured tool calls stay clean.
+
 ## Limits
 
 - **Two-card idle sleep** (peer mode) happens only when the GPU state fits in free RAM with 8 GiB to spare. On 121 GiB of RAM, two cards held
