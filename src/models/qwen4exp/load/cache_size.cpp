@@ -3,6 +3,7 @@
 #include "basalt/program/image_loan.hpp"
 #include "models/qwen4exp/cli/kv_batch.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "context.hpp"
 
@@ -123,7 +124,7 @@ int cache_size(Context& context) {
             if (o.serve || ml == nullptr || std::strcmp(ml, "EAGER") != 0) late_room += kLazyKernelsMib << 20;
             // a batch window's graphs (one per row count) are captured by their first window, with room made from the cache
             // then (QfnEngine::graph_room): a start holds none back, whatever the slots
-            if (o.serve && o.batch >= 2 && slot0_is_solo) late_room += kSlotWindowsMib << 20;
+            if (o.serve && slot0_is_solo && (o.batch >= 2 || basalt::kernels::loop_adapter().loaded())) late_room += kSlotWindowsMib << 20;
         }
         const int64_t reserve_b = std::max<int64_t>((int64_t) o.vram_reserve_mib << 20,
                                                     late_room + ((int64_t) vram_floor_mib() << 20));
