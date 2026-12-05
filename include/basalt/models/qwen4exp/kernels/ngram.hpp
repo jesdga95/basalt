@@ -170,7 +170,8 @@ public:
     void prefetch_rows(const uint32_t* rows16);
     /// Non-blocking prefetch of a window's `n_tokens` tokens (16 rows each, token-major) as one reader request, so
     /// that `gather_batch` of the same rows collects it. Tokens already at the front of the ring (prefetched one by
-    /// one) are not read again. At most 64 tokens; a longer window is read by `gather_batch` itself.
+    /// one) are not read again. Never waits for a read: when the ring holds other tokens, or the window is longer than
+    /// 64 tokens, it issues nothing and `gather_batch` reads the window itself.
     void prefetch_batch(const uint32_t* rows, size_t n_tokens);
     void wait_prefetches();
     /// The rows of `n_tokens` tokens (16 each, `rows` token-major) into `out` (2560 floats per token),

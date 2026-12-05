@@ -411,18 +411,13 @@ void PleTable::prefetch_batch(const uint32_t* rows, size_t n_tokens) {
         return;
     }
     if (!impl_->reader.is_open() || n_tokens == 0 || n_tokens > Impl::kMaxPrefetch) return;
-    for (;;) {
-        {
-            std::lock_guard<std::mutex> lk(impl_->ring_mu);
-            const size_t have = std::min(impl_->n_prefetch, n_tokens);
-            if (std::memcmp(impl_->prefetch_keys, rows, have * PLE_N_HEADS * sizeof(uint32_t)) == 0) {
-                // the ring starts with the window's first tokens (drafted ones prefetched one by one): read the rest
-                if (have < n_tokens) impl_->ring_issue(rows + have * PLE_N_HEADS, n_tokens - have);
-                return;
-            }
-        }
-        wait_prefetches();    // the ring holds other tokens: drain it, then read the window from its start
-    }
+    std::lock_guard<std::mutex> lk(impl_->ring_mu);
+    const size_t have = std::min(impl_->n_prefetch, n_tokens);
+    // The ring holds other tokens: leave it. Draining it here would wait for its reads on the caller's thread;
+    // `gather_batch` drains it and reads the window itself.
+    if (std::memcmp(impl_->prefetch_keys, rows, have * PLE_N_HEADS * sizeof(uint32_t)) != 0) return;
+    // the ring starts with the window's first tokens (drafted ones prefetched one by one): read the rest
+    if (have < n_tokens) impl_->ring_issue(rows + have * PLE_N_HEADS, n_tokens - have);
 }
 
 void PleTable::close() {
