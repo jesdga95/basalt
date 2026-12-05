@@ -33,8 +33,7 @@ mode, not part of the shared layer.
 Parsing is `program/gpu_select.cpp`, before any CUDA call. The server asks the engine for the same checks with `--gpu-plan` (one
 JSON line with the cards, mode and shares; it takes the model, so the model's modes are checked too), so a config error stops the
 start before any load. `choose_gpus` checks the cards and `check_gpu_modes` the model's `gpu_modes()`; the shared deal and cut
-(`model/multi_gpu.cpp`) refuse what needs the shares. Texts, as printed (`gpu` is the setting as written, the model its adapter's
-`model_name()`):
+(`model/multi_gpu.cpp`) refuse what needs the shares. Texts, as printed (`gpu` is the setting as written, the model its registry name):
 
 ```
 gpu "auto": expected a card number like 0, a list like 0,1 (the first is the main card), or all

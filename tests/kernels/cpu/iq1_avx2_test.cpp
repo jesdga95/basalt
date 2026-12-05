@@ -85,7 +85,9 @@ std::vector<float> dequant_q8k(const uint8_t* act, int cols) {
     return out;
 }
 
-int test_rows(ggml_type type, int rows, int cols, uint64_t seed) {
+using Iq1RowsFn = void (*)(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int);
+
+int test_rows(const char* tag, Iq1RowsFn fn, ggml_type type, int rows, int cols, uint64_t seed) {
     const auto* tc = ggml_get_type_traits_cpu(type);
     const auto* qt = ggml_get_type_traits(type);
     const size_t rb = ggml_row_size(type, cols);
@@ -107,7 +109,7 @@ int test_rows(ggml_type type, int rows, int cols, uint64_t seed) {
         float* op[kMaxNt];
         for (int t = 0; t < kMaxNt; ++t) op[t] = got.data() + (size_t) t * rows;
         const int r0 = 3, r1 = rows - 4;
-        iq1_256_rows((int) type, w.data(), rb, cols, ap, nt, op, r0, r1);
+        fn((int) type, w.data(), rb, cols, ap, nt, op, r0, r1);
         size_t diff = 0;
         for (int t = 0; t < kMaxNt; ++t) {
             for (int r = 0; r < rows; ++r) {
@@ -117,7 +119,8 @@ int test_rows(ggml_type type, int rows, int cols, uint64_t seed) {
             }
         }
         if (diff != 0) {
-            std::printf("FAIL %s rows=%d cols=%d nt=%d: %zu diffs\n", ggml_type_name(type), rows, cols, nt, diff);
+            std::printf("FAIL %s[%s] rows=%d cols=%d nt=%d: %zu diffs\n", ggml_type_name(type), tag, rows, cols, nt,
+                        diff);
             ++failures;
         }
     }
@@ -127,11 +130,11 @@ int test_rows(ggml_type type, int rows, int cols, uint64_t seed) {
         std::vector<float> got((size_t) 4 * rows, kSentinel);
         float* op[4];
         for (int t = 0; t < 4; ++t) op[t] = got.data() + (size_t) t * rows;
-        iq1_256_rows((int) type, w.data(), rb, cols, ap, 4, op, 5, 5);
-        iq1_256_rows((int) type, w.data(), rb, cols, ap, 4, op, 7, 5);
+        fn((int) type, w.data(), rb, cols, ap, 4, op, 5, 5);
+        fn((int) type, w.data(), rb, cols, ap, 4, op, 7, 5);
         for (float v : got) {
             if (std::memcmp(&v, &kSentinel, sizeof(float)) != 0) {
-                std::printf("FAIL %s empty range overwrote sentinel\n", ggml_type_name(type));
+                std::printf("FAIL %s[%s] empty range overwrote sentinel\n", ggml_type_name(type), tag);
                 ++failures;
                 break;
             }
@@ -144,7 +147,7 @@ int test_rows(ggml_type type, int rows, int cols, uint64_t seed) {
         std::vector<float> got((size_t) 4 * rows);
         float* op[4];
         for (int t = 0; t < 4; ++t) op[t] = got.data() + (size_t) t * rows;
-        iq1_256_rows((int) type, w.data(), rb, cols, ap, 4, op, 0, rows);
+        fn((int) type, w.data(), rb, cols, ap, 4, op, 0, rows);
         std::vector<float> wf((size_t) cols);
         const auto a0 = dequant_q8k(acts[0].data(), cols);
         for (int r = 0; r < rows; ++r) {
@@ -157,8 +160,8 @@ int test_rows(ggml_type type, int rows, int cols, uint64_t seed) {
             if (rel > max_rel) max_rel = rel;
         }
         if (max_rel > 1e-4) {
-            std::printf("FAIL %s double ref cols=%d: max_abs=%.3e max_rel=%.3e\n", ggml_type_name(type), cols, max_abs,
-                        max_rel);
+            std::printf("FAIL %s[%s] double ref cols=%d: max_abs=%.3e max_rel=%.3e\n", ggml_type_name(type), tag, cols,
+                        max_abs, max_rel);
             ++failures;
         }
     }
@@ -171,21 +174,23 @@ int test_rows(ggml_type type, int rows, int cols, uint64_t seed) {
         std::vector<float> got((size_t) kPermNt * rows);
         float* op[kPermNt];
         for (int t = 0; t < kPermNt; ++t) op[t] = got.data() + (size_t) t * rows;
-        iq1_256_rows((int) type, w.data(), rb, cols, rev_ap, kPermNt, op, 0, rows);
+        fn((int) type, w.data(), rb, cols, rev_ap, kPermNt, op, 0, rows);
         size_t pos_diff = 0;
         for (int t = 0; t < kPermNt; ++t) {
             const int src_t = kPermNt - 1 - t;
             pos_diff += std::memcmp(op[t], ref.data() + (size_t) src_t * rows, (size_t) rows * sizeof(float)) != 0;
         }
         if (pos_diff != 0) {
-            std::printf("FAIL %s position invariance cols=%d: %zu token diffs\n", ggml_type_name(type), cols, pos_diff);
+            std::printf("FAIL %s[%s] position invariance cols=%d: %zu token diffs\n", ggml_type_name(type), tag, cols,
+                        pos_diff);
             ++failures;
         }
     }
 
     if (cols == 2304) {
-        std::printf("  %-6s cols=%d: bit-exact vs ggml (0 diffs, width+position invariant); vs double ref max_abs=%.3e max_rel=%.3e\n",
-                    ggml_type_name(type), cols, max_abs, max_rel);
+        std::printf("  %-6s [%-4s] cols=%d: bit-exact vs ggml (0 diffs, width+position invariant); vs double ref "
+                    "max_abs=%.3e max_rel=%.3e\n",
+                    ggml_type_name(type), tag, cols, max_abs, max_rel);
     }
     return failures;
 }
@@ -265,11 +270,17 @@ int test_native_dispatch(ggml_type gu_type, ggml_type up_type, ggml_type d_type,
 }
 
 void run_bench() {
+    const bool vnni = cpu_avxvnni_ok();
     const int rows = 1024;
     const int cols = 5120;
-    std::printf("\n=== AVX2 Multi-Token IQ1_S / IQ1_M Microbench (rows=%d, cols=%d, 1 thread, median of 5) ===\n",
+    std::printf("\n=== AVX2 / AVX-VNNI Multi-Token IQ1_S / IQ1_M Microbench (rows=%d, cols=%d, 1 thread, median of 5) ===\n",
                 rows, cols);
-    std::printf("%-8s %4s %10s %10s %10s %8s\n", "Format", "nt", "ggml_us", "iq1_256", "iq1_GB/s", "speedup");
+    if (vnni) {
+        std::printf("%-8s %4s %10s %10s %10s %10s %9s %9s\n", "Format", "nt", "ggml_us", "avx2_base", "avx_vnni",
+                    "vnni_GB/s", "vs_ggml", "vs_base");
+    } else {
+        std::printf("%-8s %4s %10s %10s %10s %8s\n", "Format", "nt", "ggml_us", "avx2_base", "base_GB/s", "vs_ggml");
+    }
     for (ggml_type type : {GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_M}) {
         const auto* tc = ggml_get_type_traits_cpu(type);
         const size_t rb = ggml_row_size(type, cols);
@@ -284,8 +295,9 @@ void run_bench() {
 
         for (int nt : {1, 2, 3, 4, 6, 8}) {
             const int reps = nt <= 2 ? 8 : 4;
-            iq1_256_rows((int) type, w.data(), rb, cols, ap, nt, op, 0, rows);
-            std::vector<double> g_us, k_us;
+            iq1_256_rows_base((int) type, w.data(), rb, cols, ap, nt, op, 0, rows);
+            if (vnni) iq1_256_rows_vnni((int) type, w.data(), rb, cols, ap, nt, op, 0, rows);
+            std::vector<double> g_us, b_us, v_us;
             for (int trial = 0; trial < 5; ++trial) {
                 auto t0 = std::chrono::steady_clock::now();
                 for (int it = 0; it < reps; ++it)
@@ -295,16 +307,30 @@ void run_bench() {
                     }
                 auto t1 = std::chrono::steady_clock::now();
                 for (int it = 0; it < reps; ++it)
-                    iq1_256_rows((int) type, w.data(), rb, cols, ap, nt, op, 0, rows);
+                    iq1_256_rows_base((int) type, w.data(), rb, cols, ap, nt, op, 0, rows);
                 auto t2 = std::chrono::steady_clock::now();
                 g_us.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count() / reps);
-                k_us.push_back(std::chrono::duration<double, std::micro>(t2 - t1).count() / reps);
+                b_us.push_back(std::chrono::duration<double, std::micro>(t2 - t1).count() / reps);
+                if (vnni) {
+                    auto t3 = std::chrono::steady_clock::now();
+                    for (int it = 0; it < reps; ++it)
+                        iq1_256_rows_vnni((int) type, w.data(), rb, cols, ap, nt, op, 0, rows);
+                    auto t4 = std::chrono::steady_clock::now();
+                    v_us.push_back(std::chrono::duration<double, std::micro>(t4 - t3).count() / reps);
+                }
             }
             std::sort(g_us.begin(), g_us.end());
-            std::sort(k_us.begin(), k_us.end());
-            const double gbs = weight_bytes / (k_us[2] * 1e3);
-            std::printf("%-8s %4d %10.1f %10.1f %10.2f %7.2fx\n", ggml_type_name(type), nt, g_us[2], k_us[2], gbs,
-                        g_us[2] / k_us[2]);
+            std::sort(b_us.begin(), b_us.end());
+            if (vnni) {
+                std::sort(v_us.begin(), v_us.end());
+                const double gbs = weight_bytes / (v_us[2] * 1e3);
+                std::printf("%-8s %4d %10.1f %10.1f %10.1f %10.2f %8.2fx %8.2fx\n", ggml_type_name(type), nt, g_us[2],
+                            b_us[2], v_us[2], gbs, g_us[2] / v_us[2], b_us[2] / v_us[2]);
+            } else {
+                const double gbs = weight_bytes / (b_us[2] * 1e3);
+                std::printf("%-8s %4d %10.1f %10.1f %10.2f %7.2fx\n", ggml_type_name(type), nt, g_us[2], b_us[2], gbs,
+                            g_us[2] / b_us[2]);
+            }
         }
     }
 }
@@ -317,10 +343,17 @@ int main(int argc, char** argv) {
         std::printf("iq1_avx2_test: AVX2 not present, skipped\n");
         return 77;
     }
+    const bool vnni = cpu_avxvnni_ok();
+    std::printf("iq1_avx2_test: %s, AVX-VNNI %s\n", cpu_name().c_str(), vnni ? "yes" : "no (base build only)");
     int failures = 0;
     for (ggml_type t : {GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_M}) {
-        failures += test_rows(t, 37, 256, 100 + (uint64_t) t);
-        failures += test_rows(t, 29, 2304, 200 + (uint64_t) t);
+        failures += test_rows("base", iq1_256_rows_base, t, 37, 256, 100 + (uint64_t) t);
+        failures += test_rows("base", iq1_256_rows_base, t, 29, 2304, 200 + (uint64_t) t);
+        if (vnni) {
+            failures += test_rows("vnni", iq1_256_rows_vnni, t, 37, 256, 100 + (uint64_t) t);
+            failures += test_rows("vnni", iq1_256_rows_vnni, t, 29, 2304, 200 + (uint64_t) t);
+        }
+        failures += test_rows("disp", iq1_256_rows, t, 29, 2304, 250 + (uint64_t) t);
     }
     const SwiGlu glus[] = {
         {},
@@ -333,6 +366,10 @@ int main(int argc, char** argv) {
     failures += test_native_dispatch(GGML_TYPE_IQ1_M, GGML_TYPE_IQ1_M, GGML_TYPE_IQ1_M, 512, 256, glus[0], 302);
     failures += test_native_dispatch(GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_M, GGML_TYPE_IQ1_S, 512, 256, glus[2], 303);
     failures += test_native_dispatch(GGML_TYPE_IQ1_M, GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_M, 512, 256, glus[3], 304);
+    failures += test_native_dispatch(GGML_TYPE_IQ1_S, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XXS, 512, 256, glus[0], 306);
+    failures += test_native_dispatch(GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_S, 512, 256, glus[1], 307);
+    failures += test_native_dispatch(GGML_TYPE_IQ1_M, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_XS, 512, 256, glus[0], 308);
+    failures += test_native_dispatch(GGML_TYPE_IQ1_S, GGML_TYPE_IQ2_S, GGML_TYPE_IQ2_S, 512, 256, glus[2], 309);
 
     std::printf("iq1_avx2_test: %d failures\n", failures);
     if (failures != 0) return 1;

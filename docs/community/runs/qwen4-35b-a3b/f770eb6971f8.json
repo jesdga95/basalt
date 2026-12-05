@@ -16,7 +16,7 @@
   "cpu": "AMD Ryzen 9 9900X3D, 12 cores",
   "ram_gbps": 72.6,
   "os": "Linux",
-  "quant": "unknown",
+  "quant": "NVFP4",
   "kv": "int8",
   "prefill_16k_tps": 17721.6,
   "prefill_64k_tps": 18577.0,
