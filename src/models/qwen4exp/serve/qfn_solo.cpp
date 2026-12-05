@@ -28,7 +28,9 @@ bool QfnEngine::solo_enter(int b, int64_t pos) {
         constexpr uint64_t kSoloGraphBytes = 48ull << 20;
         size_t fb = 0, tb = 0;
         basalt::core::gpu_mem_info(&fb, &tb);
-        const bool room = kv_floor > 0 || (int64_t) fb >= ((int64_t) o.vram_reserve_mib << 20) + (int64_t) kSoloGraphBytes + (208ll << 20);
+        // Turns-mode KV is already resident. The graph still needs room above the configured reserve.
+        const int64_t extra = turns && o.kv == "nvfp4" && o.kv_resident > 0 ? 0 : 208ll << 20;
+        const bool room = kv_floor > 0 || (int64_t) fb >= ((int64_t) o.vram_reserve_mib << 20) + (int64_t) kSoloGraphBytes + extra;
         if (!room || !graph_room(kSoloGraphBytes, e) || !ver.warm_session(view, e)) {
             if (!e.empty()) basalt::log::warn("basalt serve", "slot %d's solo windows: %s", b, e.c_str());
             return false;
