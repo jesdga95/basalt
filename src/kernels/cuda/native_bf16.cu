@@ -141,6 +141,90 @@ __global__ void bf16_f32_mmvf_multi_kernel(const float* __restrict__ x, int64_t 
                 if (k < n_tok && r0 + r < n_out) y[(size_t) k * ldy + r0 + r] = acc[r][k];
 }
 
+// A warp's P values summed over its 32 lanes as a reduce-scatter: lane l ends with the total of value index (l >> (5 -
+// log2 P)), each total the same tree as the full butterfly of mmvf_warp_sum (pairs at lane distance 16, 8, 4, 2, 1, and
+// a + b is b + a), so the bits are those of P separate mmvf_warp_sums for a shuffle an item instead of five.
+template <int P>
+__device__ __forceinline__ float mmvf_reduce_scatter(float (&v)[P], int lane) {
+    static_assert(P >= 1 && P <= 32 && (P & (P - 1)) == 0, "a power of two up to 32");
+    int o = 16;
+#pragma unroll
+    for (int m = P; m > 1; m >>= 1, o >>= 1) {
+        const bool upper = (lane & o) != 0;
+#pragma unroll
+        for (int i = 0; i < m / 2; ++i) {
+            const float send = upper ? v[i] : v[i + m / 2];
+            const float keep = upper ? v[i + m / 2] : v[i];
+            v[i] = keep + __shfl_xor_sync(0xffffffffu, send, o);
+        }
+    }
+    float x = v[0];
+#pragma unroll
+    for (; o > 0; o >>= 1) x += __shfl_xor_sync(0xffffffffu, x, o);
+    return x;
+}
+
+// bf16_f32_mmvf_multi_kernel<256, 8, *> for n_in == 2048 (four pairs a thread), bit for bit: a block keeps its tile's
+// eight activation rows in registers and walks RB weight rows four at a time (each activation row is read once for RB
+// rows, not once for four), and a group's 32 (row, token) sums leave the warps as one reduce-scatter and a second-stage
+// tree over the eight warps' partials, the arithmetic of the two mmvf_warp_sums of the original (its zero lanes included).
+template <int RB>
+__global__ void __launch_bounds__(256, 2) bf16_f32_mmvf_x2048_kernel(const float* __restrict__ x, int64_t ldx,
+                                                                      const uint16_t* __restrict__ w, float* __restrict__ y,
+                                                                      int64_t ldy, int n_tok, int n_out) {
+    constexpr int NT = 8, PPT = 4, BS = 256, N_IN = 2048;
+    pdl_wait();
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const int k0 = blockIdx.y * NT;
+    x += (size_t) k0 * ldx;
+    y += (size_t) k0 * ldy;
+    n_tok = min(n_tok - k0, NT);
+    float2 in[PPT][NT];
+#pragma unroll
+    for (int ii = 0; ii < PPT; ++ii)
+#pragma unroll
+        for (int k = 0; k < NT; ++k)
+            in[ii][k] = k < n_tok ? reinterpret_cast<const float2*>(x + (size_t) k * ldx)[t + ii * BS] : make_float2(0.f, 0.f);
+    __shared__ float partials[2][32][9];   // [group parity][item][warp], a row of nine: no bank conflicts either way
+    const int rbase = blockIdx.x * RB;
+#pragma unroll 1
+    for (int g = 0; g < RB / 4; ++g) {
+        const int r0 = rbase + g * 4;
+        float acc[32];
+#pragma unroll
+        for (int i = 0; i < 32; ++i) acc[i] = 0.0f;
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            if (r0 + r >= n_out) break;
+            uint32_t wd[PPT];
+#pragma unroll
+            for (int ii = 0; ii < PPT; ++ii) wd[ii] = reinterpret_cast<const uint32_t*>(w + (size_t) (r0 + r) * N_IN)[t + ii * BS];
+#pragma unroll
+            for (int ii = 0; ii < PPT; ++ii) {
+                const float w0 = f32_from_bf16((uint16_t) wd[ii]), w1 = f32_from_bf16((uint16_t) (wd[ii] >> 16));
+#pragma unroll
+                for (int k = 0; k < NT; ++k) {
+                    acc[r * NT + k] = __fmaf_rn(w0, in[ii][k].x, acc[r * NT + k]);
+                    acc[r * NT + k] = __fmaf_rn(w1, in[ii][k].y, acc[r * NT + k]);
+                }
+            }
+        }
+        float* const pb = &partials[g & 1][0][0];
+        pb[lane * 9 + warp] = mmvf_reduce_scatter<32>(acc, lane);   // lane l: item l's total over this warp
+        __syncthreads();
+        if (warp == 0) {
+            // the original's second warp sum over partials[0..31] (warps 0..7, then zeros): each of the first eight is
+            // added to a zero first, then the xor tree 4, 2, 1
+            float q[8];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) q[i] = pb[lane * 9 + i] + 0.0f;
+            const float e = ((q[0] + q[4]) + (q[2] + q[6])) + ((q[1] + q[5]) + (q[3] + q[7]));
+            const int r = lane >> 3, k = lane & 7;
+            if (k < n_tok && r0 + r < n_out) y[(size_t) k * ldy + r0 + r] = e;
+        }
+    }
+}
+
 // bf16_f32_mmvf_multi_kernel over two matrices of the same input width as one: rows [0, n0) are w0's into y0, rows
 // [n0, n0 + n1) w1's into y1, R rows a block.  Each (row, token) keeps the single-row kernel's order exactly, so every
 // output is bit-identical to its own bf16_f32_mmvf_kernel launch.
@@ -258,6 +342,19 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
     // row read once per block)
     const unsigned tiles = (unsigned) ((n_tok + 7) / 8);
     const int rows = tiles >= 4 ? 4 : tiles > 1 ? 2 : 1;
+    if (tiles >= 2 && n_in == 2048 && mmvf_block_size(n_in) == 256) {
+        // one block a tile of eight tokens and RB weight rows; RB as large as still fills two blocks a SM
+        const int64_t fill = 2 * (int64_t) sm_count();
+        const int rb = ((n_out + 31) / 32) * tiles >= fill ? 32 : ((n_out + 15) / 16) * tiles >= fill ? 16 : 8;
+        const dim3 g2((unsigned) ((n_out + rb - 1) / rb), tiles);
+        if (rb == 32) launch_pdl(bf16_f32_mmvf_x2048_kernel<32>, g2, dim3(256), 0, st, x, ldx, w, y, ldy, n_tok, (int) n_out);
+        else if (rb == 16) launch_pdl(bf16_f32_mmvf_x2048_kernel<16>, g2, dim3(256), 0, st, x, ldx, w, y, ldy, n_tok, (int) n_out);
+        else launch_pdl(bf16_f32_mmvf_x2048_kernel<8>, g2, dim3(256), 0, st, x, ldx, w, y, ldy, n_tok, (int) n_out);
+        const cudaError_t r2 = cudaGetLastError();
+        if (r2 != cudaSuccess)
+            throw std::runtime_error(std::string("bf16_gemv_fp32_mmvf_multi launch: ") + cudaGetErrorString(r2));
+        return;
+    }
     const dim3 grid((unsigned) ((n_out + rows - 1) / rows), tiles);
 #define MMVF_M(N) case N: \
     if (tiles >= 4) launch_pdl(bf16_f32_mmvf_multi_kernel<N, 8, 4>, grid, dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, \
