@@ -1563,3 +1563,127 @@ def _ck_mtp_expert_job(args):
     g = S.q2_0(g).reshape(2 * ff, h // 64, 18)
     d = S.q2_0(d).reshape(h, ff // 64, 18)
     return S.mtp_blob(g, d)
+
+
+# ---- FP8 rows for ninfer's kernels: tools/convert/quantization/fp8_row.py (_quantize_host_rows) of ninfer (Apache-2.0)
+_E4M3_POS = E4M3[:0x7F].astype(np.float32)   # codes 0x00 .. 0x7e: the positive finite values, ascending
+
+
+def _bf16_rne_words(values: np.ndarray) -> np.ndarray:
+    bits = values.view(np.uint32)
+    upper = bits >> np.uint32(16)
+    return ((bits.astype(np.uint64) + np.uint64(0x7FFF) + (upper & np.uint32(1)).astype(np.uint64)) >> np.uint64(16)).astype(np.uint16)
+
+
+def _round_e4m3_rne(values: np.ndarray) -> np.ndarray:
+    magnitude = np.abs(values)
+    upper = np.minimum(np.searchsorted(_E4M3_POS, magnitude, side="left").astype(np.int16), 0x7E)
+    lower = np.maximum(upper - 1, 0)
+    lower_distance = magnitude - _E4M3_POS[lower]
+    upper_distance = _E4M3_POS[upper] - magnitude
+    choose_upper = (upper_distance < lower_distance) | ((upper_distance == lower_distance) & ((upper & 1) == 0))
+    words = np.where(choose_upper, upper, lower).astype(np.uint8)
+    return words | np.where(np.signbit(values), 0x80, 0).astype(np.uint8)
+
+
+def fp8_rows(host: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """FP32 rows [n][k] -> (E4M3FN codes [n][k], BF16 scale words [n]): the scale is the row's max |x| / 448 rounded to
+    BF16 (to nearest, ties to even), the codes x * (1 / scale) rounded to nearest, ties to even, clamped to +-448."""
+    if not np.isfinite(host).all():
+        raise S.ConvertError("FP8 rows: the source has NaN or infinity")
+    max_abs = np.max(np.abs(host), axis=1)
+    zero = max_abs == np.float32(0.0)
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        raw = (max_abs.astype(np.float64) / 448.0).astype(np.float32)
+    words = _bf16_rne_words(raw)
+    words[(words == 0) & ~zero] = np.uint16(1)
+    scale = (words.astype(np.uint32) << np.uint32(16)).view(np.float32)
+    reciprocal = np.zeros(scale.shape, np.float32)
+    reciprocal[~zero] = (1.0 / scale[~zero].astype(np.float64)).astype(np.float32)
+    normalized = (host.astype(np.float64) * reciprocal[:, None].astype(np.float64)).astype(np.float32)
+    codes = _round_e4m3_rne(np.clip(normalized, -448.0, 448.0).astype(np.float32))
+    codes[zero] = 0
+    return codes, words
+
+
+def _fp8_job(args):
+    srcs, ne0, row0, rows = args
+    try:
+        x = np.empty((rows, ne0), np.float32)   # rows [row0, row0 + rows) of the stacked matrices
+        base = 0
+        for src, n in srcs:
+            lo, hi = max(row0, base), min(row0 + rows, base + n)
+            if lo < hi:
+                x[lo - row0:hi - row0] = _source_rows(src, ne0, n, np.arange(lo - base, hi - base))
+            base += n
+        codes, words = fp8_rows(x)
+        return codes.tobytes(), words
+    except Exception as e:   # noqa: BLE001 - reported by the writer
+        return f"{type(e).__name__}: {e}"
+
+
+class Fp8Rows:
+    """The `fp8` section: matrices as ninfer's row-scaled FP8 (fp8_row_maxabs), each rounded once from the checkpoint's
+    BF16: E4M3FN codes [out][in] row-major then BF16 scales [out], each array I8_ALIGN-aligned. The output head
+    (`lm_head`), and per layer the shared expert's gate and up stacked [2 * ff][in] (`shexp_gate_up.L`) and its down
+    (`shexp_down.L`)."""
+
+    SECTION = "fp8"
+
+    def __init__(self, ck: "Checkpoint", n_layers: int):
+        def bf16(name):
+            if name not in ck.t:
+                raise S.ConvertError(f"the checkpoint has no {name}")
+            p, off, dt, shape, _ = ck.t[name]
+            if dt != "BF16" or len(shape) != 2:
+                raise S.ConvertError(f"{name} is {dt} {shape}; FP8 rows read a BF16 matrix")
+            return {"kind": "bf16", "path": str(p), "off": off}, int(shape[0]), int(shape[1])
+        self.mats = []   # (name, [(src, rows)], in)
+        h, n, k = bf16("lm_head.weight")
+        self.mats.append(("lm_head", [(h, n)], k))
+        pre = "model.language_model.layers.%d.mlp.shared_expert."
+        for l in range(n_layers):
+            g, gn, gk = bf16(pre % l + "gate_proj.weight")
+            u, un, uk = bf16(pre % l + "up_proj.weight")
+            d, dn, dk = bf16(pre % l + "down_proj.weight")
+            if gk != uk or gn != un:
+                raise S.ConvertError(f"layer {l}: the shared expert's gate and up differ in shape")
+            self.mats.append((f"shexp_gate_up.{l}", [(g, gn), (u, un)], gk))
+            self.mats.append((f"shexp_down.{l}", [(d, dn)], dk))
+        self.entries, off = [], 0
+        for name, srcs, kin in self.mats:
+            rows = sum(r for _, r in srcs)
+            codes = off
+            scales = codes + rows * kin
+            scales += (-scales) % I8_ALIGN
+            end = scales + 2 * rows
+            end += (-end) % I8_ALIGN
+            self.entries.append({"name": name, "out": rows, "in": kin, "codes": codes, "scales": scales})
+            off = end
+        self.total = off
+
+    def chunks(self, pool, depth: int = 64):
+        pos = 0
+        for (name, srcs, kin), e in zip(self.mats, self.entries):
+            assert pos == e["codes"]
+            step = max(1, VALUES_PER_JOB // kin)
+            jobs = ((srcs, kin, r, min(step, e["out"] - r)) for r in range(0, e["out"], step))
+            words = []
+            for b in bounded_imap(pool, _fp8_job, jobs, depth):
+                if isinstance(b, str):
+                    raise S.ConvertError(f"{name}: {b}")
+                yield b[0]
+                pos += len(b[0])
+                words.append(b[1])
+            pad = e["scales"] - pos
+            sc = np.concatenate(words).astype("<u2").tobytes()
+            end = e["scales"] + len(sc)
+            tail = (-end) % I8_ALIGN
+            yield b"\0" * pad + sc + b"\0" * tail
+            pos = end + tail
+
+    def record(self) -> dict:
+        return {"section": self.SECTION, "bytes": self.total, "align": I8_ALIGN, "entries": self.entries,
+                "codes": "E4M3FN [out][in] row-major", "scales": "BF16 [out]: max |row| / 448, to nearest even",
+                "rounding": "ninfer fp8_row_maxabs: x * (1 / scale) to nearest even E4M3FN, clamped to +-448",
+                "from": "the checkpoint's BF16 matrices, rounded once"}

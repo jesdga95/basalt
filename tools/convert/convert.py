@@ -343,9 +343,9 @@ def expert_act_record(path: str) -> dict:
 
 
 def splice_head_i8(a) -> None:
-    """--splice BASE --out PACK with any of --head-i8 --checkpoint DIR, --expert-act FILE and --drafter DIR: BASE (a
-    qwen4exp pack, built from DIR) with the head_i8 section added (the output head as int8 rows rounded once from DIR's
-    BF16 lm_head), meta.expert_act set and the dflash2 section in place of BASE's (dflash2_attach.py's rounding of the
+    """--splice BASE --out PACK with any of --head-i8 --checkpoint DIR, --fp8 --checkpoint DIR, --expert-act FILE and
+    --drafter DIR: BASE (a qwen4exp pack, built from DIR) with the head_i8 section added (the output head as int8 rows
+    rounded once from DIR's BF16 lm_head), the fp8 section added (checkpoint.Fp8Rows), meta.expert_act set and the dflash2 section in place of BASE's (dflash2_attach.py's rounding of the
     drafter's BF16 tensors). Every other section is copied byte for byte; BASE is never touched."""
     import multiprocessing
     import checkpoint as C
@@ -366,6 +366,14 @@ def splice_head_i8(a) -> None:
             die(str(e))
     if a.expert_act:
         meta["expert_act"] = expert_act_record(a.expert_act)
+    f8 = None
+    if a.fp8:
+        if C.Fp8Rows.SECTION in base.sections or meta.get("fp8"):
+            die(f"{src} has an fp8 section already")
+        try:
+            f8 = C.Fp8Rows(C.Checkpoint(a.checkpoint), int((meta.get("gguf_kv") or {})["qwen4exp.block_count"]))
+        except S.ConvertError as e:
+            die(str(e))
     drafter = None
     if a.drafter:
         import dflash2_attach as DF
@@ -400,8 +408,12 @@ def splice_head_i8(a) -> None:
                 job.file("dflash2", Path(dtmp.name), 0, drafter["bytes"])
             if hd is not None:
                 job.chunks(hd.SECTION, hd.chunks(pool), hd.total)
+            if f8 is not None:
+                job.chunks(f8.SECTION, f8.chunks(pool), f8.total)
         if hd is not None:
             meta["head_i8"] = hd.record()
+        if f8 is not None:
+            meta["fp8"] = f8.record()
         job.bytes("meta", json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
         w.close()
         ok = True
@@ -1454,6 +1466,9 @@ def main():
     ap.add_argument("--head-i8", action="store_true",
                     help="with --splice PACK, --checkpoint DIR and --out: PACK plus the head_i8 section (the output head "
                          "as int8 rows, one FP32 scale per row, rounded once from DIR's BF16 lm_head)")
+    ap.add_argument("--fp8", action="store_true",
+                    help="with --splice PACK, --checkpoint DIR and --out: PACK plus the fp8 section (ninfer's row-scaled "
+                         "FP8 of the output head and of each layer's shared expert, rounded once from DIR's BF16)")
     ap.add_argument("--splice", metavar="PACK.basalt",
                     help="with --dense-i8 only, --checkpoint DIR and --out: PACK (built from DIR, without an int8 copy) "
                          "with the int8 copy in place of the layers' Q6_K/Q8_0 projections; the rest of gguf keeps its "
@@ -1512,10 +1527,10 @@ def main():
     if a.experts_mxfp8 and (not a.checkpoint or a.sections_from):
         ap.error("--experts-mxfp8 goes with a gemma4 --checkpoint")
     a.trunk_bf16 = (a.trunk == "bf16")
-    if a.splice and (a.head_i8 or a.expert_act or a.drafter):
-        if a.dense_i8 or (a.head_i8 and not a.checkpoint) or not a.out or a.into or a.undo_dir or a.roll_back \
+    if a.splice and (a.head_i8 or a.expert_act or a.drafter or a.fp8):
+        if a.dense_i8 or ((a.head_i8 or a.fp8) and not a.checkpoint) or not a.out or a.into or a.undo_dir or a.roll_back \
                 or a.dspark or a.dfly or a.gguf or a.sections_from:
-            ap.error("--splice with --head-i8 (and --checkpoint), --expert-act or --drafter takes --out")
+            ap.error("--splice with --head-i8 or --fp8 (and --checkpoint), --expert-act or --drafter takes --out")
         splice_head_i8(a)
         return
     if a.splice:
