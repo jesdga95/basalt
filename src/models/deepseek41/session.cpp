@@ -34,6 +34,7 @@
 #include <array>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <string>
 #include <vector>
@@ -119,6 +120,7 @@ public:
         for (float* h : erow_h_) cudaFreeHost(h);
         if (h_next_) cudaFreeHost(h_next_);
         if (h_emb4_) cudaFreeHost(h_emb4_);
+        if (h_drawn_) cudaFreeHost(h_drawn_);
     }
 
     // One card's streams, graphs and buffers, freed with that card current: a graph belongs to the context of the
@@ -393,10 +395,25 @@ public:
     model::Result draft_begin(int32_t anchor, int64_t pos, int n) override {
         if (!drafter_) return {model::Status::NotImplemented, "deepseek41: no drafter is loaded"};
         holding_ = false;   // drafts a batch left unread are another round's
+        last_drawn_.drawn = false;
         const int cap = std::min(max_window() - 1, kDsparkBlock);
         if (cap < 1) return {model::Status::Error, "deepseek41: drafting requires a decode window of at least 2"};
+        DsparkDrawMeta dm{};
+        const bool narrow = has_sampling_ &&
+                            kernels::sampler_list_len(sampling_.top_k, g_.n_vocab) <= kernels::kSamplerNarrowMax;
+        const bool use_drawn = narrow && !sampling_.greedy && sampling_.temperature > 0.0f && sampling_.draw_drafts;
+        if (use_drawn) {
+            dm.pos = pos;
+            dm.seed = sampling_.seed;
+            dm.top_k = sampling_.top_k;
+            dm.min_keep = sampling_.min_keep;
+            dm.temperature = sampling_.temperature;
+            dm.top_p = sampling_.top_p;
+            dm.min_p = sampling_.min_p;
+        }
         std::string err;
-        if (!flush_features(pos, err) || !drafter_->draft_begin(dwin_, anchor, pos, std::clamp(n, 1, cap), err))
+        if (!flush_features(pos, err) ||
+            !drafter_->draft_begin(dwin_, anchor, pos, std::clamp(n, 1, cap), err, use_drawn ? &dm : nullptr))
             return {model::Status::Error, err};
         const int c_end = split_ && split_pipe_overlap_ ? 1 : nc_;
         for (int c = 0; c < c_end; ++c) {   // the compressor commits the drafter does not read run beside it (on their cards)
@@ -433,6 +450,7 @@ public:
         } else if (!drafter_->draft_end(d, err)) {
             return {model::Status::Error, err};
         }
+        last_drawn_ = d;
         n = std::min(max_n, d.n);
         std::copy(d.token, d.token + n, ids);
         std::copy(d.conf, d.conf + n, conf);
@@ -584,6 +602,7 @@ public:
         if ((int64_t) hist_.size() > pos) hist_.resize((size_t) pos);
         feat_n_ = 0;
         staged_ = false;
+        last_drawn_.drawn = false;
         if (drafter_) drafter_->forget_from(dwin_, pos);
         return {};
     }
@@ -748,6 +767,8 @@ public:
         kv_valid_ = positions;
         feat_n_ = 0;
         staged_ = false;
+        last_drawn_.drawn = false;
+        has_sampling_ = false;
         if (drafter_) drafter_->reset(dwin_);
         return {};
     }
@@ -761,6 +782,8 @@ public:
     void end_prompt() override {
         in_prompt_ = false;
         reopen_plan_ = 0;
+        last_drawn_.drawn = false;
+        has_sampling_ = false;
         if (prefill_) {
             prefill_->cancel_ahead();
             close_prompt_path();
@@ -783,6 +806,11 @@ public:
         kernels::SamplerParams sp = sampling_;
         sp.logit_bias = d_mask_;
         sp.counter += (uint64_t) row;
+        sp.n_drawn = 0;
+        sp.drafts = nullptr;
+        sp.q_ids = nullptr;
+        sp.q_p = nullptr;
+        sp.q_n = 0;
         kernels::sample_tokens(logits_ + (size_t) row * g_.n_vocab, 1, g_.n_vocab, history_len_ > 0 ? d_hist_ + (size_t) row * history_len_ : nullptr,
                                history_len_, sp, am_dev_, st);
         if (cudaMemcpyAsync(h_next_, am_dev_, sizeof(int32_t), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
@@ -939,6 +967,7 @@ public:
             if (keep < whole_from_) whole_from_ = 0;
             feat_n_ = 0;
             staged_ = false;
+            last_drawn_.drawn = false;
             if (drafter_) drafter_->forget_from(dwin_, keep);
         }
     }
@@ -1128,10 +1157,25 @@ protected:
         const int h = v.head[i];
         void* st = v.stream;
         if (h > 1) {
-            if (draw_kernel_) kernels::sample_tokens(logits_, h, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sampling_, am_dev_, st);
-            else argmax_rows(logits_, h, g_.n_vocab, am_dev_, am_ws_, st);
+            if (draw_kernel_) {
+                if (sampling_.n_drawn > 0 &&
+                    cudaMemcpyAsync(d_drawn_, h_drawn_, sizeof(DrawnPack), cudaMemcpyHostToDevice, (cudaStream_t) st) !=
+                        cudaSuccess) {
+                    err = "the drawn drafts upload failed";
+                    return nullptr;
+                }
+                kernels::sample_tokens(logits_, h, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sampling_, am_dev_, st);
+            } else {
+                argmax_rows(logits_, h, g_.n_vocab, am_dev_, am_ws_, st);
+            }
         } else if (draw_kernel_) {
-            kernels::sample_tokens(logits_, 1, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sampling_, am_dev_, st);
+            kernels::SamplerParams sp = sampling_;
+            sp.n_drawn = 0;
+            sp.drafts = nullptr;
+            sp.q_ids = nullptr;
+            sp.q_p = nullptr;
+            sp.q_n = 0;
+            kernels::sample_tokens(logits_, 1, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sp, am_dev_, st);
         } else {
             argmax_index(logits_, g_.n_vocab, am_dev_, am_ws_, st);
         }
@@ -1399,15 +1443,60 @@ private:
             sampling_ = kernels::SamplerParams{};
             sampling_.greedy = true;
         }
+        has_sampling_ = true;
+        sampling_.n_drawn = 0;
+        sampling_.drafts = nullptr;
+        sampling_.q_ids = nullptr;
+        sampling_.q_p = nullptr;
+        sampling_.q_n = 0;
         sampling_.logit_bias = bias_on_ ? d_bias_ : nullptr;
         const int src_len = r.history != nullptr && r.history_len > 0 ? r.history_len : 0;
         history_len_ = std::min(src_len, kHistoryCap);
         draw_kernel_ = !sampling_.greedy || bias_on_ || history_len_ > 0;
         ToCard hc(*this, head_);   // the sampler, its wide workspace and the penalties stand with the head card
-        if (!sampling_.greedy && kernels::sampler_list_len(sampling_.top_k, g_.n_vocab) > kernels::kSamplerNarrowMax &&
-            !kernels::sampler_wide_reserve(g_.n_vocab, stream_)) {
+        const bool narrow = kernels::sampler_list_len(sampling_.top_k, g_.n_vocab) <= kernels::kSamplerNarrowMax;
+        if (!sampling_.greedy && !narrow && !kernels::sampler_wide_reserve(g_.n_vocab, stream_)) {
             err = "out of device memory for the sampler";
             return false;
+        }
+        int drawn_n = 0;
+        const bool have_drawn = last_drawn_.drawn && r.tokens != nullptr && last_drawn_.pos == r.pos &&
+                                last_drawn_.anchor == r.tokens[0];
+        last_drawn_.drawn = false;   // single-use: never pair an older proposal with a later window
+        if (narrow && r.drawn_drafts && r.row_tokens && r.n_tokens > 1 && !sampling_.greedy &&
+            sampling_.temperature > 0.0f && sampling_.draw_drafts && have_drawn) {
+            const int lim = std::min(r.n_tokens - 1, std::min(last_drawn_.n, kDsparkBlock));
+            while (drawn_n < lim && last_drawn_.token[drawn_n] == r.tokens[1 + drawn_n]) ++drawn_n;
+        }
+        if (drawn_n > 0) {
+            if (h_drawn_ == nullptr) {
+                if (cudaHostAlloc((void**) &h_drawn_, sizeof(DrawnPack), cudaHostAllocPortable) != cudaSuccess) {
+                    err = "out of pinned host memory for drawn drafts";
+                    return false;
+                }
+                std::memset(h_drawn_, 0, sizeof(DrawnPack));
+            }
+            if (d_drawn_ == nullptr) {
+                void* v = nullptr;
+                if (cudaMalloc(&v, sizeof(DrawnPack)) != cudaSuccess) {
+                    err = "out of device memory for drawn drafts";
+                    return false;
+                }
+                allocs_.push_back(v);
+                d_drawn_ = static_cast<DrawnPack*>(v);
+            }
+            for (int i = 0; i < drawn_n; ++i) {
+                h_drawn_->ids[i] = last_drawn_.token[i];
+                std::memcpy(h_drawn_->q_ids + (size_t) i * kDsparkQMax, last_drawn_.q_ids[i],
+                            (size_t) kDsparkQMax * sizeof(int32_t));
+                std::memcpy(h_drawn_->q_p + (size_t) i * kDsparkQMax, last_drawn_.q_p[i],
+                            (size_t) kDsparkQMax * sizeof(float));
+            }
+            sampling_.drafts = d_drawn_->ids;
+            sampling_.q_ids = d_drawn_->q_ids;
+            sampling_.q_p = d_drawn_->q_p;
+            sampling_.q_n = kDsparkQMax;
+            sampling_.n_drawn = drawn_n;
         }
         if (history_len_ > 0) {
             const int n_rows = r.row_tokens ? r.n_tokens : 1;
@@ -1718,9 +1807,11 @@ private:
     // Rows of a window past `pos` were not accepted: the compressor state keeps only the ones before it. A later position
     // than `pos` drops out of the n-gram history.
     void sync_rewind(int64_t pos) {
+        last_drawn_.drawn = false;
         if (pos == 0) {
             whole_from_ = 0;
             kv_valid_ = 0;
+            has_sampling_ = false;
         }
         if (prefill_ && (pos == 0 || (int64_t) hist_.size() > pos)) prefill_->cancel_ahead();
         for (int c = 0; c < nc_; ++c) {   // the window bookkeeping runs on the card whose caches it commits
@@ -2132,8 +2223,13 @@ private:
         dense_f32(*head, normed_, q8_, logits_, (int) n, g_.n_vocab, T, st);
         for (int c = 0; c < nc_; ++c) { ToCard there(*this, c); op_[(size_t) c]->end_window(); }
         if (T > 1) {
-            if (draw_kernel_) kernels::sample_tokens(logits_, T, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sampling_, am_dev_, st);
-            else argmax_rows(logits_, T, g_.n_vocab, am_dev_, am_ws_, st);
+            if (draw_kernel_) {
+                if (sampling_.n_drawn > 0)
+                    DS_CUDA(cudaMemcpyAsync(d_drawn_, h_drawn_, sizeof(DrawnPack), cudaMemcpyHostToDevice, stream_));
+                kernels::sample_tokens(logits_, T, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sampling_, am_dev_, st);
+            } else {
+                argmax_rows(logits_, T, g_.n_vocab, am_dev_, am_ws_, st);
+            }
             DS_CUDA(cudaMemcpyAsync(h_next_, am_dev_, (size_t) T * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_));
             if (logits_out) DS_CUDA(cudaMemcpyAsync(logits_out, logits_, (size_t) T * g_.n_vocab * sizeof(float), cudaMemcpyDeviceToHost, stream_));
             DS_CUDA(cudaStreamSynchronize(stream_));
@@ -2356,12 +2452,19 @@ private:
     std::vector<cudaGraphExec_t> head_g_, tail_g_;
     core::ExpertTier* lossy_ = nullptr;   ///< in a decode window with --route-tail-skip / --route-prior on: the tier
     static constexpr int kHistoryCap = 4096;
+    struct DrawnPack {
+        int32_t ids[kDsparkBlock];
+        int32_t q_ids[kDsparkBlock * kDsparkQMax];
+        float q_p[kDsparkBlock * kDsparkQMax];
+    };
     kernels::SamplerParams sampling_{};
-    bool draw_kernel_ = false, bias_on_ = false;
+    bool has_sampling_ = false, draw_kernel_ = false, bias_on_ = false;
     int history_len_ = 0;
     float* d_bias_ = nullptr;
     float* d_mask_ = nullptr;
     int32_t* d_hist_ = nullptr;
+    DrawnPack* h_drawn_ = nullptr;   // pinned staging for drawn drafts (per session, uploaded to head_ on sample stream)
+    DrawnPack* d_drawn_ = nullptr;   // head_-card device copy of DrawnPack (freed with head_ allocs_)
     cudaStream_t stream_ = nullptr;
     cudaStream_t mix_st_ = nullptr;   // the hyper-connection mixes, a branch of the head
     cudaEvent_t mix_ev_[4] = {};      // its fork and join points: attention sublayer, FFN sublayer
@@ -2428,6 +2531,7 @@ private:
     std::shared_ptr<DsparkDrafter> drafter_;
     int dwin_ = 0;               // this session's window in the drafter
     DsparkDraft held_;           // the drafts of a draft_batch, which draft_end returns
+    DsparkDraft last_drawn_{};   // last completed draft block (token + proposal distribution for drawn_drafts)
     bool holding_ = false;
     PromptHost::Image* image_ = nullptr;   ///< this slot's image buffers, filled per request
     float* dfeat_ = nullptr;     // [rows][target layers][n_embd]
