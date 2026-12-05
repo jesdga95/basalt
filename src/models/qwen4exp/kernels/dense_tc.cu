@@ -1322,7 +1322,7 @@ void launch(const void* w, const void* x, float* y, int n_in, int n_out, int nco
 // it alone
 template<int Q, int TREE, int NW>
 void launch_wide(PairMat m0, PairMat m1, const void* x, int n_in, int ncols, cudaStream_t s) {
-    const int tb = 16 * (n_in + 16), pb = NW * Q * 512, nslot = 128 + pb + 2 * tb <= 99 * 1024 ? 2 : 1;
+    const int tb = 16 * (n_in + 16), pb = NW * Q * 512, nslot = 2 * (128 + pb + tb + 1024) <= 100 * 1024 ? 1 : 128 + pb + 2 * tb <= 99 * 1024 ? 2 : 1;
     const int smem = 128 + pb + nslot * tb;
     static std::atomic<bool> attr[64];
     const int dev = opt_in_device("dense_tc_wide");
@@ -1339,6 +1339,9 @@ void launch_wide(PairMat m0, PairMat m1, const void* x, int n_in, int ncols, cud
     launch_pdl(dense_tc_wide_kernel<Q, TREE, NW>, dim3((unsigned) grid), dim3(NW * 32), (size_t) smem, s, m0, m1,
                (const uint8_t*) x, n_in, ncols, nslot);
 }
+// whether two blocks (the partial sums' bytes pb, a weight tile) fit in a SM's shared memory: the narrower block then
+// overlaps one block's barriers with the other's work
+bool two_ctas(int pb, int n_in) { return 2 * (128 + pb + 16 * (n_in + 16) + 1024) <= 100 * 1024; }
 // the int8-row form takes the wide launch past kMaxCols columns where its tile fits in shared memory
 bool wide_ok(int type, const void* w, const void* x, int n_in) {
     return type == kNativeI8Row && n_in % 512 == 0 && 128 + 24 * 1024 + 16 * (n_in + 16) <= 99 * 1024 && ((uintptr_t) w & 15) == 0 &&
@@ -1347,8 +1350,9 @@ bool wide_ok(int type, const void* w, const void* x, int n_in) {
 // one matrix: the tree of the layout launch<kNativeI8Row> picks for the shape
 void launch_wide_one(const void* w, const void* x, float* y, int n_in, int n_out, int ncols, cudaStream_t s) {
     const PairMat m0{(const uint8_t*) w, y, kNativeI8Row, n_out}, m1{(const uint8_t*) w, y, kNativeI8Row, 0};
-    if (one_ok<kNativeI8Row>(w, n_in, n_out)) return launch_wide<6, kWideOne, 8>(m0, m1, x, n_in, ncols, s);
-    if (2 * 16 * (n_in / 256) * Fmt<kNativeI8Row>::SB <= 90 * 1024) return launch_wide<2, kWideTile, 16>(m0, m1, x, n_in, ncols, s);
+    if (one_ok<kNativeI8Row>(w, n_in, n_out)) return launch_wide<6, kWideOne, 4>(m0, m1, x, n_in, ncols, s);
+    if (2 * 16 * (n_in / 256) * Fmt<kNativeI8Row>::SB <= 90 * 1024) return two_ctas(2 * 8 * 512, n_in) ? launch_wide<2, kWideTile, 8>(m0, m1, x, n_in, ncols, s)
+                                                         : launch_wide<2, kWideTile, 16>(m0, m1, x, n_in, ncols, s);
     const bool few = (n_out + 15) / 16 < sm_count();
     if (n_in % 1024 == 0 && few) return launch_wide<2, kWideS2, 16>(m0, m1, x, n_in, ncols, s);
     launch_wide<1, kWideS1, 16>(m0, m1, x, n_in, ncols, s);
@@ -1494,7 +1498,8 @@ void dense_tc_pair(int t0, const void* w0, float* y0, int n_out0, int t1, const 
     if (ncols > kMaxCols && t0 == kNativeI8Row && t1 == kNativeI8Row && wide_ok(t0, w0, x_q8_1, n_in) &&
         wide_ok(t1, w1, x_q8_1, n_in) && dense_tc_pair_supported(t0, t1, n_in)) {
         const PairMat m0{(const uint8_t*) w0, y0, t0, n_out0}, m1{(const uint8_t*) w1, y1, t1, n_out1};
-        launch_wide<2, kWideTile, 16>(m0, m1, x_q8_1, n_in, ncols, (cudaStream_t) stream);
+        if (two_ctas(2 * 8 * 512, n_in)) launch_wide<2, kWideTile, 8>(m0, m1, x_q8_1, n_in, ncols, (cudaStream_t) stream);
+        else launch_wide<2, kWideTile, 16>(m0, m1, x_q8_1, n_in, ncols, (cudaStream_t) stream);
         const cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) {
             basalt::log::error("basalt", "dense_tc_pair wide: %s", cudaGetErrorString(e));
