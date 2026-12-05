@@ -16,7 +16,6 @@ int cache_size(Context& context) {
     auto& K = *context.K;
     auto& profile = *context.profile;
     auto& pf_borrow = *context.pf_borrow;
-    auto& kWindowMib = *context.kWindowMib;
     auto& expert_total_bytes = *context.expert_total_bytes;
     auto& wt = *context.wt;
     auto& ss = *context.ss;
@@ -107,14 +106,15 @@ int cache_size(Context& context) {
                        native_head.type(), n_vocab, g.n_embd, context.dflash2->config().block,
                        context.srcs->mtp_draft_vocab.empty() ? 0 : context.srcs->mtp_draft_vocab.size()).total()
                  : 0);
-        // a server allocates its verify windows after the cache is sized: they come out of the reserve too, so the
-        // free VRAM after loading is the reserve itself
-        int64_t late_b = o.serve ? (kWindowMib << 20) : 0;
-        // the pool's batch windows hold more rows than a solo window: their device buffers (per-layer rows of the recurrent
-        // layers, the router and expert tables) grow with the rows, and are allocated after the cache like the solo ones
-        constexpr int64_t kWindowRowMib = 6;
-        if (o.serve && o.batch >= 2 && slot0_is_solo)
-            late_b += ((int64_t) (basalt::kernels::kVerifyMaxT - basalt::kernels::kVerifySegMaxT) * kWindowRowMib) << 20;
+        // a server allocates its verify window after the cache is sized: its arena as init lays it out for the serve's
+        // window rows, and beside it the streams, the plan and the batch slots' window state, come out of the reserve too,
+        // so the free VRAM after loading is the reserve itself
+        constexpr int64_t kWindowStateMib = 40;
+        const int win_t = std::max({o.spec, std::min(o.batch, basalt::kernels::kVerifyMaxT), 2});
+        int64_t late_b = o.serve ? (int64_t) basalt::core::Verifier::arena_bytes(
+                                       wt, g, ss, native_head.loaded() ? &native_head : nullptr, win_t) +
+                                       (kWindowStateMib << 20)
+                                 : 0;
         // the kernels that first run after the cache is sized (the prompt path's, the verify windows') load into the
         // reserve when modules load lazily.  A server loading every kernel up front still loads cuBLAS's GEMM kernels on
         // their first use and captures its window graphs after the cache, so the same room stays back for those, and
