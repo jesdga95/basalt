@@ -106,6 +106,8 @@ void usage() {
                  "  --conversation-cache-min-tokens N  --serve: park only conversations of at least N tokens (default 0 = park every one)\n"
                  "  --conversation-cache-disk-mib N  --serve: park conversations on disk, at most N MiB, and read them back\n"
                  "                       when a prompt starts with one, also after a restart (default 0 = off)\n"
+                 "  --conversation-cache-disk-exit-only  --serve: write the disk tier at exit and on parking only, not\n"
+                 "                       after every idle turn (a per-turn image grows with the context)\n"
                  "  --conversation-cache-dir DIR  --serve: the disk tier's folder (required with a budget unless the\n"
                  "                       server starts the engine, which uses the model cache folder)\n"
                  "  --vram-elastic       --serve (opt-in): the expert cache in segments (--vram-segment-mib,\n"

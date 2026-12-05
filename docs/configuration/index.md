@@ -176,6 +176,7 @@ Unless `relaxed-drafting` is on, output is exactly plain decoding's.
 | `conversation-cache-min-tokens` | engine | tokens | 0 | Park only conversations of at least this many tokens. |
 | `conversation-cache-disk-mib` | engine | MiB | 0 (off) | Disk budget for parked conversations. [running](../running.md#conversations-on-disk---conversation-cache-disk-mib) |
 | `conversation-cache-dir` | engine | directory | model cache folder | Another folder for the disk tier. |
+| `conversation-cache-disk-exit-only` | engine | switch | off | Write the disk tier at exit and on parking only, not after every idle turn. A per-turn image is the conversation's cells, which grow with the context. |
 
 ## Vision
 
