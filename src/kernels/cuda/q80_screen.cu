@@ -189,8 +189,12 @@ constexpr int kTopPer = 8;         // candidates kept per tile of 32 rows and co
 constexpr int kTopCand = 128;      // rows rescored exactly per column
 constexpr float kTopWide = 12.0f;  // a row is a candidate when its approximate score is within this of the column's best
 
-// Tile `blockIdx.x` (32 rows) against columns 0..nc-1 of x: four warps split the row length (lane = row), one read of
-// the copy for every column; per column the tile's best kTopPer approximate scores (the lower row on a tie).
+// Tile `blockIdx.x` (32 rows) against columns 0..nc-1 of x: four warps split the row length, one read of the copy for
+// every column; per column the tile's best kTopPer approximate scores (the lower row on a tie).  A group's integer
+// P (the 2-bit codes against the column's int8 values) is an int8 MMA, exact; the float chain per (row, column) takes
+// the groups in order, as the DP4A form did.  A fragments: row = lane / 4 (+8, +16, +24 for the tile's four row groups),
+// k = 4 * (lane % 4) + 0..3 and + 16 of the group: plane (lane % 4) of the row's two words.  B: column lane / 4.
+// D: rows as A, columns 2 * (lane % 4) + 0..1.
 template <int N_IN>
 __global__ void __launch_bounds__(128) q80_screen_score_cols_kernel(const uint4* __restrict__ wq,
                                                                     const uint32_t* __restrict__ sc,
@@ -199,7 +203,7 @@ __global__ void __launch_bounds__(128) q80_screen_score_cols_kernel(const uint4*
     constexpr int kNw4 = px::nw4(N_IN), NW = kNw4 / 4, NB = N_IN / 32;
     static_assert(N_IN % 256 == 0 && NB <= 128, "rows of whole uint4 quarters");
     __shared__ __align__(16) int xi[kTopCols][N_IN / 4];
-    __shared__ float xs[kTopCols][NB], xdd[kTopCols][NB];
+    __shared__ __align__(16) float xs[NB][kTopCols], xdd[NB][kTopCols];
     __shared__ float red[4][kTopCols][32];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, tile = (int) blockIdx.x;
     const size_t base = ((size_t) tile * kNw4 + warp * NW) * 32 + lane;
@@ -222,40 +226,56 @@ __global__ void __launch_bounds__(128) q80_screen_score_cols_kernel(const uint4*
 #pragma unroll
         for (int k = 0; k < 8; ++k) sum = DP4A(0x01010101, q[k], sum);
         const float d8 = __low2float(x[c * NB + b].ds);
-        xdd[c][b] = d8;
-        xs[c][b] = d8 * (float) sum;
+        xdd[b][c] = d8;
+        xs[b][c] = d8 * (float) sum;
     }
     __syncthreads();
-    float acc[kTopCols];
+    const int r = lane >> 2, t = lane & 3;
+    float acc[4][2][2];   // row group, (row r / r + 8 of the MMA), column 2t / 2t + 1
 #pragma unroll
-    for (int c = 0; c < kTopCols; ++c) acc[c] = 0.0f;
+    for (int a4 = 0; a4 < 4; ++a4)
+        for (int i = 0; i < 2; ++i) acc[a4][i][0] = acc[a4][i][1] = 0.0f;
 #pragma unroll
     for (int j = 0; j < NW; ++j) {
         const int w4 = warp * NW + j;
-        const uint32_t ww[4] = {w[j].x, w[j].y, w[j].z, w[j].w};
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
             const int g = 2 * w4 + h;
-            const float sg = __half2float(__ushort_as_half((unsigned short) (h ? (s[j] >> 16) : (s[j] & 0xffff))));
+            const uint32_t wa = h ? w[j].z : w[j].x, wb = h ? w[j].w : w[j].y;
+            const int bw0 = (r < nc) ? xi[r][g * 8 + t] : 0, bw1 = (r < nc) ? xi[r][g * 8 + 4 + t] : 0;
+            const float2 dd = *reinterpret_cast<const float2*>(&xdd[g][2 * t]);
+            const float2 xx = *reinterpret_cast<const float2*>(&xs[g][2 * t]);
 #pragma unroll
-            for (int c = 0; c < kTopCols; ++c) {
-                if (c >= nc) break;
-                int P = 0;
+            for (int mi = 0; mi < 2; ++mi) {
+                uint32_t a[4];
+                float sg[2];
 #pragma unroll
-                for (int q = 0; q < 2; ++q) {
-                    const uint32_t v = ww[2 * h + q];
-                    const int4 x0 = *reinterpret_cast<const int4*>(&xi[c][g * 8 + q * 4]);
-                    P = DP4A((int) (v & 0x03030303u), x0.x, P);
-                    P = DP4A((int) ((v >> 2) & 0x03030303u), x0.y, P);
-                    P = DP4A((int) ((v >> 4) & 0x03030303u), x0.z, P);
-                    P = DP4A((int) ((v >> 6) & 0x03030303u), x0.w, P);
+                for (int i = 0; i < 2; ++i) {
+                    const int src = 16 * mi + 8 * i + r;
+                    const uint32_t v0 = __shfl_sync(0xffffffffu, wa, src), v1 = __shfl_sync(0xffffffffu, wb, src);
+                    a[i] = (v0 >> (2 * t)) & 0x03030303u;
+                    a[2 + i] = (v1 >> (2 * t)) & 0x03030303u;
+                    const uint32_t sw = __shfl_sync(0xffffffffu, s[j], src);
+                    sg[i] = __half2float(__ushort_as_half((unsigned short) (h ? (sw >> 16) : (sw & 0xffff))));
                 }
-                acc[c] += sg * (xdd[c][g] * (float) P - 1.5f * xs[c][g]);
+                int d0 = 0, d1 = 0, d2 = 0, d3 = 0;
+                asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                             : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
+                             : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(bw0), "r"(bw1));
+                acc[mi * 2][0][0] += sg[0] * (dd.x * (float) d0 - 1.5f * xx.x);
+                acc[mi * 2][0][1] += sg[0] * (dd.y * (float) d1 - 1.5f * xx.y);
+                acc[mi * 2][1][0] += sg[1] * (dd.x * (float) d2 - 1.5f * xx.x);
+                acc[mi * 2][1][1] += sg[1] * (dd.y * (float) d3 - 1.5f * xx.y);
             }
         }
     }
+    // acc[mi * 2][i][cc] holds row 16 * mi + 8 * i + r, column 2t + cc
 #pragma unroll
-    for (int c = 0; c < kTopCols; ++c) red[warp][c][lane] = acc[c];
+    for (int mi = 0; mi < 2; ++mi)
+#pragma unroll
+        for (int i = 0; i < 2; ++i)
+#pragma unroll
+            for (int cc = 0; cc < 2; ++cc) red[warp][2 * t + cc][16 * mi + 8 * i + r] = acc[mi * 2][i][cc];
     __syncthreads();
     const int row = tile * 32 + lane;
     for (int c = warp; c < nc; c += 4) {
