@@ -14,8 +14,8 @@ and RadixArk's DFlash 2 drafter:
 
 Routed experts are NVFP4, rounded against statistics of the inputs each expert sees (weighted scales with error feedback); the
 dense projections are int8 rows with one FP32 scale each, and the decode windows' output head an int8 copy of the same kind; the
-hyper-connections are read as FP8 rows (E4M3, one BF16 scale each); the n-gram table is IQ4_NL, which is most of the file and is read from the
-SSD (or from RAM with `--ple-io ram`); the vision tower, the MTP drafter with its draft vocabulary and the DFlash 2 drafter are
+hyper-connections are read as FP8 rows (E4M3, one BF16 scale each); the n-gram table is IQ4_NL, which is most of the file and is read from RAM
+when it fits after the experts, else from the SSD (`--ple-io`); the vision tower, the MTP drafter with its draft vocabulary and the DFlash 2 drafter are
 inside. Every stage and its quality cost: [precision](../precision/qwen4-35b-a3b.md).
 
 Other sources convert with `convert.py --checkpoint`: RadixArk's NVFP4 checkpoint
