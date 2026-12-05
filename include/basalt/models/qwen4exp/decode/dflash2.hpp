@@ -205,8 +205,9 @@ private:
     bool c_pending_ = false;              // a commit on cs_ no stream has waited for
     void join(cudaStream_t s);            // `s` waits for a pending commit, its layers launched first
     struct Tail { int lane = 0, sess = 0, n = 0; int64_t pos = 0; int next = 0; };
-    Tail tail_;                           // the last commit past its fc: norm, then layers next .. on its stream
-    void commit_tail(int upto, cudaStream_t s);   // the commit's norm (first) and layers below `upto` on `s`
+    Tail tail_;                           // the forked commit past its fc: norm, then layers next .. on cs_
+    /// Commit `t`'s norm (first) and layers below `upto` on `s`; `record` (a forked commit): each layer's event after it.
+    void commit_tail(Tail& t, int upto, cudaStream_t s, bool record);
     kernels::wgemm::Workspace dws_;       // the draft's window gemm workspace: past a forked commit's part of lane 0's
     void* act_ = nullptr;
     void* act_h_ = nullptr;   // NVFP4: the SwiGLU pair's bf16 rows for down

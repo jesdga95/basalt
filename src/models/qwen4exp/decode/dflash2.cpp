@@ -660,10 +660,14 @@ bool Dflash2Drafter::commit(int lane, int sess, int row0, int n, int64_t pos, cu
         float* y[1] = {ln.ctx};
         gemm(small_, w, r, y, 1, K, ln.act, n, ln.ws, s);
     }
-    tail_ = {lane, sess, n, pos, 0};
+    Tail t{lane, sess, n, pos, 0};
     // forked, the rest is launched layer by layer from the draft, each just before the draft needs it (join flushes it)
-    if (fork) c_pending_ = true;
-    else commit_tail(c_.layers, s);
+    if (fork) {
+        tail_ = t;
+        c_pending_ = true;
+    } else {
+        commit_tail(t, c_.layers, s, false);
+    }
     if (lane == 1 && cudaStreamSynchronize(s) != cudaSuccess) { err = "dflash2: a prompt commit failed"; return false; }
     if (cudaGetLastError() != cudaSuccess) { err = "dflash2: commit failed on the device"; return false; }
     return true;
@@ -781,7 +785,7 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
         gs.causal = c_.causal;
         gs.min_pos = 0;
         if (c_pending_) {   // the commit's rows in this layer's ring
-            commit_tail(l + 1, cs_);
+            commit_tail(tail_, l + 1, cs_, true);
             cudaStreamWaitEvent(s, c_layer_[(size_t) l], 0);
         }
         kernels::gqa_window_attn_segs(qo_, c_.n_head, c_.n_kv, c_.head_dim, &gs, 1, att_scr_, att_cells_, ao_, s, true);
@@ -867,31 +871,31 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
     return true;
 }
 
-void Dflash2Drafter::commit_tail(int upto, cudaStream_t s) {
-    Lane& ln = lane_[tail_.lane];
+void Dflash2Drafter::commit_tail(Tail& t, int upto, cudaStream_t s, bool record) {
+    Lane& ln = lane_[t.lane];
     const int64_t N = n_embd_, KV = (int64_t) c_.n_kv * c_.head_dim;
-    const int n = tail_.n;
-    if (tail_.next == 0 && upto > 0) wg::norm_pack(ln.ctx, hidden_norm_, c_.eps, N, n, ln.act, nullptr, s);
+    const int n = t.n;
+    if (t.next == 0 && upto > 0) wg::norm_pack(ln.ctx, hidden_norm_, c_.eps, N, n, ln.act, nullptr, s);
     kernels::RopeSpec rope;
     rope.rot = c_.head_dim;
     rope.theta = c_.theta;
-    for (; tail_.next < upto; ++tail_.next) {
-        const int l = tail_.next;
+    for (; t.next < upto; ++t.next) {
+        const int l = t.next;
         const Layer& D = L_[(size_t) l];
         const Mat w[2] = {D.k, D.v};
         const int64_t r[2] = {KV, KV};
         float* y[2] = {ln.kb, ln.vb};
         gemm(big_, w, r, y, 2, N, ln.act, n, ln.ws, s);
-        const Ring& rg = rings_[(size_t) tail_.sess][(size_t) l];
+        const Ring& rg = rings_[(size_t) t.sess][(size_t) l];
         kernels::attn_qk_prepare(nullptr, ln.kb, ln.vb, nullptr, D.k_norm, c_.eps, rope, ln.pos3, n, 0, c_.n_kv, nullptr, rg.k,
-                                 rg.v, tail_.pos, s, c_.head_dim, false, cap_);
-        if (s == cs_) cudaEventRecord(c_layer_[(size_t) l], s);
+                                 rg.v, t.pos, s, c_.head_dim, false, cap_);
+        if (record) cudaEventRecord(c_layer_[(size_t) l], s);
     }
 }
 
 void Dflash2Drafter::join(cudaStream_t s) {
     if (!c_pending_) return;
-    commit_tail(c_.layers, cs_);
+    commit_tail(tail_, c_.layers, cs_, true);
     cudaStreamWaitEvent(s, c_layer_.back(), 0);
     c_pending_ = false;
 }
