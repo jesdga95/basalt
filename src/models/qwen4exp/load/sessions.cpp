@@ -400,9 +400,25 @@ int sessions(Context& context) {
         // widths with the drafter's own expert count; `static` because MtpDrafter keeps a reference
         static basalt::core::ModelGeometry draft_geometry;
         draft_geometry = basalt::core::MtpDrafter::draft_geometry(basalt::core::MtpFiles::from(srcs), g);
+        // say before the load that the draft layer is short of VRAM and what leaves it room: the cache is sized
+        // before this, and a tight card can leave it nothing
+        uint64_t mtp_load_u = 0;
+        std::string perr;
+        size_t free_b = 0, total_b = 0;
+        if (basalt::core::MtpDrafter::plan_bytes(basalt::core::MtpFiles::from(srcs), draft_geometry, mtp_load_u, perr) &&
+            mtp_load_u > 0 && basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess &&
+            (uint64_t) free_b < mtp_load_u)
+            basalt::log::warn("basalt generate", "the draft layer's load needs %lld MiB and %lld MiB is free on this "
+                                 "card; a smaller --expert-cache or a larger --vram-reserve-mib leaves it room",
+                         (long long) (mtp_load_u >> 20), (long long) (free_b >> 20));
         // with a layer split across GPUs the drafter stays on CUDA0 (the fastest card) and reads the last stage's
         // residual rows through a relay
-        if (!o.mtp.empty() && !mtp.load(basalt::core::MtpFiles::from(srcs), draft_geometry, ss, pipe_want ? basalt::core::kMtpChainMax : o.spec, *context.reads, err, o.mtp_window)) { basalt::log::error("basalt generate", "%s%s", err.c_str(), vram_free_note().c_str()); return 1; }
+        if (!o.mtp.empty() && !mtp.load(basalt::core::MtpFiles::from(srcs), draft_geometry, ss, pipe_want ? basalt::core::kMtpChainMax : o.spec, *context.reads, err, o.mtp_window)) {
+            basalt::log::error("basalt generate", "%s%s (the draft layer's load needs %lld MiB; a smaller "
+                                                 "--expert-cache or a larger --vram-reserve-mib leaves it room)",
+                         err.c_str(), vram_free_note().c_str(), (long long) (mtp_load_u >> 20));
+            return 1;
+        }
         mtp.set_ple_session(&ss);
         // a slot's draft K/V ring is backed and given back with its cells (the solo session's, with its floor)
         if (o.batch > 0 && kv_floor > 0 && mtp.main_store() > 0) {
