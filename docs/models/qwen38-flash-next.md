@@ -89,7 +89,8 @@ machine; frames decode on the GPU with NVDEC ([video](../running.md#video)).
   that reads or quotes call markup keeps its thinking.
 - **A marker inside a quote:** a turn that writes about the end-of-turn marker ("the parser extracts `<|im_end|>`") ends
   its answer on it. Where the answer stops just inside a quote the model opened, the marker stays text and the reply goes
-  on, so the answer is not cut in the middle of a sentence.
+  on, so the answer is not cut in the middle of a sentence. A quote that closes one, as at the end of an answer wrapped
+  in quotes, opens nothing, so the marker after it ends the turn.
 - **Replayed thinking:** an earlier turn's thinking goes back into the prompt with its tags as text, so a call written there is
   never a marker.
 
