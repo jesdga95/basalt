@@ -145,7 +145,7 @@ inline std::vector<std::vector<size_t>> batch_groups(const std::vector<int>& row
 
 /// How a round's windows are cut into groups, by what the rounds measured: a model's cost a row is not smooth in the group's
 /// rows (a device-planned tail that holds a few rows, an attention tile, a kernel that runs a wide window in tiles), and the
-/// engine does not know where it bends. For each class of a round's total rows (4, 8, 12, 16, 24, 32, 48 and more) every number
+/// engine does not know where it bends. For each class of a round's total rows (see klass) every number
 /// of near-equal groups (1..4) keeps a running mean of the rows a millisecond of the round's windows took; a round takes the
 /// number that has run fastest (a split only when it beats one group by kClear), a number never run is tried now and then, and every 24th round of the class tries the next number
 /// so the means follow the state (the experts' placement, the slots' lengths) the measurements were made in. A retry that leaves
@@ -154,13 +154,14 @@ inline std::vector<std::vector<size_t>> batch_groups(const std::vector<int>& row
 /// are cheaper splits.
 class GroupPolicy {
 public:
-    static constexpr int kClasses = 8, kArms = 4;
+    static constexpr int kClasses = 15, kArms = 4;
     GroupPolicy() {
         for (int k = 0; k < kClasses; ++k) due_[k] = wait_[k] = kRefreshEvery;
     }
-    /// The row-count class of a round: 4, 8, 12, 16, 24, 32, 48 rows and more.
+    /// The row-count class of a round: 4, 8, 12, 16, 24, 32, 48, 64, 96, 128, 160, 192, 224, 256 rows and more (a run's ramp,
+    /// its slots joining, passes through the classes its steady rounds do not share).
     static int klass(int rows) {
-        static constexpr int up[kClasses - 1] = {4, 8, 12, 16, 24, 32, 48};
+        static constexpr int up[kClasses - 1] = {4, 8, 12, 16, 24, 32, 48, 64, 96, 128, 160, 192, 224, 256};
         int k = 0;
         while (k < kClasses - 1 && rows > up[k]) ++k;
         return k;
@@ -253,7 +254,7 @@ public:
             out += b;
             taken_[a] = 0;
         }
-        out += "; rows a ms by round class (4,8,12,16,24,32,48,64) and groups:";
+        out += "; rows a ms by round class (4,8,12,16,24,32,48,64,96,128,160,192,224,256) and groups:";
         for (int k = 0; k < kClasses; ++k) {
             bool any = false;
             for (int a = 1; a <= kArms; ++a) any = any || n_[k][a] > 0;
