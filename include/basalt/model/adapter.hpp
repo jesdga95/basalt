@@ -122,10 +122,10 @@ struct LoadRequest {
     std::string loop_adapter;         ///< --loop-adapter FILE|DIR: opt-in recurrent-depth loop adapter (empty = off)
     int loop_passes = 0;              ///< --loop-passes N (default 2 when loop_adapter is set)
     float loop_cd_omega = 0.0f;       ///< --loop-cd-omega F (optional LoopCD-Hidden weight, default 0.0)
-    int loop_cd_decay_start = 0;      ///< --loop-cd-decay-start N (0 = constant omega)
-    int loop_cd_decay_end = 0;        ///< --loop-cd-decay-end N (0 = constant omega)
+    int loop_cd_decay_start = 6000;   ///< --loop-cd-decay-start N (default 6000)
+    int loop_cd_decay_end = 14000;    ///< --loop-cd-decay-end N (default 14000; 0 = constant omega)
     float loop_cd_min_omega = 0.0f;   ///< --loop-cd-min-omega F (omega floor after decay_end)
-    float loop_cd_answer_omega = NAN; ///< --loop-cd-answer-omega F (omega after </think>; NaN = unset)
+    float loop_cd_answer_omega = 0.0f; ///< --loop-cd-answer-omega F (omega after </think>, default 0.0)
     float loop_lora_scale = 1.0f;     ///< --loop-lora-scale F (multiplier on adapter LoRA scale)
     int32_t loop_think_end_id = -1;   ///< token id of "</think>" if found in pack vocabulary (-1 = none)
 };

@@ -150,10 +150,10 @@ struct CommonOptions {
     std::string loop_adapter;              ///< --loop-adapter FILE|DIR
     int loop_passes = 0;                   ///< --loop-passes N (default 2 when --loop-adapter is given)
     float loop_cd_omega = 0.0f;            ///< --loop-cd-omega F (optional LoopCD-Hidden weight, default 0.0)
-    int loop_cd_decay_start = 0;           ///< --loop-cd-decay-start N (generated tokens before omega starts decaying; 0 = off)
-    int loop_cd_decay_end = 0;             ///< --loop-cd-decay-end N (generated tokens where omega reaches min; 0 = off)
+    int loop_cd_decay_start = 6000;        ///< --loop-cd-decay-start N (generated tokens before omega starts decaying)
+    int loop_cd_decay_end = 14000;         ///< --loop-cd-decay-end N (generated tokens where omega reaches min; 0 = off)
     float loop_cd_min_omega = 0.0f;        ///< --loop-cd-min-omega F (omega floor after decay_end, default 0.0)
-    float loop_cd_answer_omega = NAN;      ///< --loop-cd-answer-omega F (omega after </think>; NaN = keep schedule)
+    float loop_cd_answer_omega = 0.0f;     ///< --loop-cd-answer-omega F (omega after </think>, default 0.0)
     float loop_lora_scale = 1.0f;          ///< --loop-lora-scale F (multiplier on adapter LoRA scale, default 1.0)
     /// --vision (not --vision-external): the image encoder runs in this process on the model's GPU.  It reads the
     /// model file's `vision/mmproj` section in place; its weights stay in pinned host memory; each ENC command borrows

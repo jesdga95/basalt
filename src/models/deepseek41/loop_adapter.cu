@@ -486,11 +486,13 @@ bool DsLoopAdapter::upload(const DsLoopBundleHost& h, int run_passes, const DsLo
     committed = true;
     char buf[384];
     std::string sched;
-    if (cd_decay_end_ > cd_decay_start_)
-        sched += " decay=" + std::to_string(cd_decay_start_) + ".." + std::to_string(cd_decay_end_) +
-                 "->" + std::to_string(cd_min_omega_);
-    if (std::isfinite(cd_answer_omega_))
-        sched += " ans_omega=" + std::to_string(cd_answer_omega_) + " (think_end_id=" + std::to_string(think_end_id_) + ")";
+    if (cd_active()) {
+        if (cd_decay_end_ > cd_decay_start_)
+            sched += " decay=" + std::to_string(cd_decay_start_) + ".." + std::to_string(cd_decay_end_) +
+                     "->" + std::to_string(cd_min_omega_);
+        if (std::isfinite(cd_answer_omega_))
+            sched += " ans_omega=" + std::to_string(cd_answer_omega_) + " (think_end_id=" + std::to_string(think_end_id_) + ")";
+    }
     std::snprintf(buf, sizeof buf, "T=%d (trained=%d) core=[%d,%d) hidden=%d hc=%d entries=%d core_lora=%zu coda_lora=%zu scale=%.3f cd_omega=%.3f%s weight=%llu MiB",
                   run_passes_, trained_passes_, core_start_, core_end_, hidden_, hc_mult_, (int) entries_.size() - 1,
                   h.core_lora.size(), h.coda_lora.size(), (double) lora_scale_, (double) cd_omega_, sched.c_str(),

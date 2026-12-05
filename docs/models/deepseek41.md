@@ -180,9 +180,9 @@ receive `passes`x weight in the VRAM expert tier.
 - `--loop-cd-omega F`: ratio-preserving hidden-state contrastive weight (`LoopCD-Hidden`) applied to the final core pass
   (`default 0.0`, off).
 - `--loop-cd-decay-start N`, `--loop-cd-decay-end N`, `--loop-cd-min-omega F`: linearly decay `omega` toward `min-omega` between
-  `decay-start` and `decay-end` generated tokens (`0`: constant `omega`).
-- `--loop-cd-answer-omega F`: overrides `omega` once the model emits `</think>` (resolved from the pack vocabulary; unset follows
-  the decay schedule).
+  `decay-start` and `decay-end` generated tokens (defaults `6000`, `14000`, `0.0`; pass `--loop-cd-decay-end 0` for constant
+  `omega`).
+- `--loop-cd-answer-omega F`: overrides `omega` once the model emits `</think>` (resolved from the pack vocabulary; default `0.0`).
 - `--loop-lora-scale F`: multiplier on the adapter's LoRA scale (`default 1.0`).
 
 ### Stability and avoiding hallucinations
@@ -190,9 +190,9 @@ receive `passes`x weight in the VRAM expert tier.
 Recurrent passes and `LoopCD-Hidden` sharpen the pass-delta direction. Output quality depends strongly on keeping sampling and
 the `LoopCD` schedule bounded:
 
-- **Stable (recommended):** `--loop-passes 2`, `--loop-cd-omega 0.25`, `--loop-cd-decay-start 6000`, `--loop-cd-decay-end 14000`,
-  `--loop-cd-min-omega 0.0`, `--loop-cd-answer-omega 0.0`, with sampling `temperature = 0.7` (`0.6` for strict factual or code
-  adherence), `top_p = 0.95`, `min_p = 0.05`, `top_k = 64`, and repetition/presence penalties off (`<= 1.05` / `0.0`).
+- **Stable (recommended):** `--loop-adapter PATH --loop-cd-omega 0.25` (the built-in defaults already set `--loop-passes 2`,
+  decay `6000..14000 -> 0.0`, and `--loop-cd-answer-omega 0.0`), with sampling `temperature = 0.7` (`0.6` for strict factual or
+  code adherence), `top_p = 0.95`, `min_p = 0.05`, `top_k = 64`, and repetition/presence penalties off (`<= 1.05` / `0.0`).
 - **Hallucination and drift risk:** ignoring these settings, specifically running `temperature >= 1.0`, omitting `min_p`, leaving
   a constant `--loop-cd-omega > 0` active past ~10K thinking tokens or into the final answer (without decay and
   `--loop-cd-answer-omega 0.0`), enabling strong repetition/presence penalties (which suppress valid in-context identifiers), or
