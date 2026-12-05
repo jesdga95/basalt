@@ -18,25 +18,26 @@ bool Prefill::Run::Chunk::gdn(const core::LayerView& v) {
     if (!wqkv || !wg || !wo || !wa || !wb || !wc || !wnm || !wdt || !wsa) return false;
     float* state = ss.gdn_state + (size_t) (gdn_index - ss.gdn_ord0) * gdn_floats;
     float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
-    if (!i8_proj(m.gemm, v, m.mixed_h, T, {{"attn_qkv.weight", wqkv, m.qkv}, {"attn_gate.weight", wg, m.z}}, err)) return false;
+    if (wo->i8 == nullptr) {
+        err = "prefill: " + v.name("ssm_out.weight") + " has no int8 copy (the pack's dense_i8 section)";
+        return false;
+    }
+    // qkv and z leave the int8 product as BF16 rows
+    if (!i8_proj(m.gemm, v, m.mixed_h, T, {{"attn_qkv.weight", wqkv, m.qkv}, {"attn_gate.weight", wg, m.z}}, err,
+                 i8::Epilogue::StoreBF16))
+        return false;
     if (!bf16_proj(m.gemm, wa, m.mixed_bf, m.ab, T, v.name("ssm_alpha.weight"), err, 2 * HV)) return false;
     if (!bf16_proj(m.gemm, wb, m.mixed_bf, m.ab + HV, T, v.name("ssm_beta.weight"), err, 2 * HV)) return false;
     gdn_gates(m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta, T, m.cs, (int) HV);
     const basalt::kernels::GdnGate act = g.gdn_gate_silu ? basalt::kernels::GdnGate::Silu : basalt::kernels::GdnGate::Sigmoid;
-    if (wo->i8 != nullptr) {
-        // the norm writes ssm_out's int8 activations into the bound plane
-        const int64_t K = HV * g.ssm_state_size;
-        void* plane = m.gemm.i8_plane();
-        gdn_recurrence(state, conv, m.qkv, (const float*) wc->data, m.gate, m.beta, m.z, (const float*) wnm->data, EPS,
-                       m.gdn_work, m.y, nullptr, T, m.cs, act, nullptr, nullptr, nullptr, (int) HV, (int8_t*) plane,
-                       i8::plane_scales(plane, T, K));
-        const Gemm::I8Out o{wo->i8, wo->i8_scales, wo->ne1, m.bo, 0};
-        m.gemm.i8_multi(nullptr, 1, T, K, &o, 1);
-    } else {
-        gdn_recurrence(state, conv, m.qkv, (const float*) wc->data, m.gate, m.beta, m.z, (const float*) wnm->data, EPS,
-                       m.gdn_work, m.y, m.y_h, T, m.cs, act, nullptr, nullptr, nullptr, (int) HV);
-        if (!native_proj(m.gemm, wo, m.y_h, m.bo, T, v.name("ssm_out.weight"), err)) return false;
-    }
+    // the norm writes ssm_out's int8 activations into the bound plane
+    const int64_t K = HV * g.ssm_state_size;
+    void* plane = m.gemm.i8_plane();
+    gdn_recurrence_bf16(state, conv, m.qkv, (const float*) wc->data, m.gate, m.beta, m.z, (const float*) wnm->data, EPS,
+                        m.gdn_work, m.y, T, m.cs, act, nullptr, nullptr, nullptr, nullptr, (int) HV, (int8_t*) plane,
+                        i8::plane_scales(plane, T, K));
+    const Gemm::I8Out o{wo->i8, wo->i8_scales, wo->ne1, m.bo, 0};
+    m.gemm.i8_multi(nullptr, 1, T, K, &o, 1);
     ++gdn_index;
     return true;
 }

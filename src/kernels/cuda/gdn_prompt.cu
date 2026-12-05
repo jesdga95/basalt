@@ -751,15 +751,16 @@ void gdn_recurrence(float* state, float* history, const float* qkv, const float*
 }
 void gdn_recurrence_bf16(float* state, float* history, const uint16_t* qkv, const float* conv_w, const float* gate,
                          const float* beta, const uint16_t* z, const float* gamma, float eps, void* work, void* y, int64_t T,
-                         void* stream, GdnGate act, uint8_t* y8, float* y8_scale, uint16_t* yn16, float* rowmax, int v_heads) {
+                         void* stream, GdnGate act, uint8_t* y8, float* y8_scale, uint16_t* yn16, float* rowmax, int v_heads,
+                         int8_t* yq, float* yq_scale) {
     const auto* qb = reinterpret_cast<const __nv_bfloat16*>(qkv);
     const auto* zb = reinterpret_cast<const __nv_bfloat16*>(z);
     if (v_heads == 32)
         recurrence_impl<__nv_bfloat16, 32>(state, history, qb, conv_w, gate, beta, zb, gamma, eps, work, static_cast<__nv_bfloat16*>(y), nullptr, T, stream, act,
-                                           nullptr, y8, y8_scale, yn16, rowmax);
+                                           nullptr, y8, y8_scale, yn16, rowmax, yq, yq_scale);
     else
         recurrence_impl<__nv_bfloat16, 48>(state, history, qb, conv_w, gate, beta, zb, gamma, eps, work, static_cast<__nv_bfloat16*>(y), nullptr, T, stream, act,
-                                           nullptr, y8, y8_scale, yn16, rowmax);
+                                           nullptr, y8, y8_scale, yn16, rowmax, yq, yq_scale);
 }
 
 void gdn_prompt_warm() {

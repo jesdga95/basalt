@@ -78,7 +78,7 @@ void gr_broadcast(const float* e, uint16_t* R, int64_t T, void* stream);
 
 // ---- GDN: the shared prompt kernels (basalt/kernels/gdn_prompt.hpp)
 using kernels::gdn_gates;
-using kernels::gdn_recurrence;
+using kernels::gdn_recurrence_bf16;
 using kernels::gdn_work_bytes;
 
 // ---- MoE

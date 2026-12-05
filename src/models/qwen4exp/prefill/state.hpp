@@ -53,8 +53,8 @@ struct Prefill::Impl {
     float* mixed32(int64_t T, void* stream);
     float* bo = nullptr;
     // GDN
-    float *qkv = nullptr, *z = nullptr, *ab = nullptr, *gate = nullptr, *beta = nullptr, *y = nullptr;
-    uint16_t* y_h = nullptr;
+    uint16_t *qkv = nullptr, *z = nullptr, *y = nullptr;   // BF16: the recurrence's input rows and its output before the norm
+    float *ab = nullptr, *gate = nullptr, *beta = nullptr;
     void* gdn_work = nullptr;   // the recurrence's packets (gdn_work_bytes)
     // QSA
     float *Kc = nullptr, *Vc = nullptr, *Qf = nullptr, *q = nullptr, *idx_raw = nullptr, *q_idx = nullptr, *attn = nullptr;
