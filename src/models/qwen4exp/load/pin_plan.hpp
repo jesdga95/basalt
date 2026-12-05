@@ -11,8 +11,14 @@
 
 namespace basalt::models::qwen4exp::generate {
 
-/// The most of the cache a prompt chunk borrows (when its copies run from locked RAM).
+/// The most of the cache's slots an automatic prompt chunk borrows (when its copies run from locked RAM).
 inline constexpr int64_t kMaxLendPct = 90;
+/// The slots a prompt loan always leaves the cache.
+inline constexpr int64_t kLendKeepSlots = 128;
+/// The most slots a prompt chunk borrows from a cache of `slots`, `pct` of them at most (negative: none).
+inline int64_t lend_slots_most(int64_t slots, int64_t pct) {
+    return std::min(slots - kLendKeepSlots, slots * pct / 100);
+}
 
 /// The checkpoint pool a server reserves: `pool` checkpoints of `checkpoint_bytes` (every session's part together) under
 /// the pool limit and the chains' demand, `keep` blocks of each session's part (the one a save fills besides), and the
@@ -41,6 +47,7 @@ struct PinFacts {
     uint64_t cache_room = 0;       // the VRAM the cache may take
     std::vector<int64_t> profile_blobs;   // the profile's experts' bytes, hottest first: what a start fills the tiers with
     bool prompt_lends = false;     // the prompt path borrows cache slots
+    bool lend_auto = false;        // with an automatic chunk (--prefill-chunk auto), which lends kMaxLendPct at most
     uint64_t kv_tail_bytes = 0;    // the KV's part of the elastic tail: the sessions' unbacked KV
     bool peer_exclusive = false;   // experts the peer holds have no RAM copy (--peer-exclusive)
     uint64_t peer_room = 0;        // what the peer's expert tier may hold
@@ -56,31 +63,37 @@ struct PinBytes {
     uint64_t total() const { return experts + checkpoints; }
 };
 
-/// The bytes of the leading `blobs[from..]` that fill `room` in profile order (each at its slot stride), and where the
-/// next tier's fill starts.
-inline uint64_t ranked_fill(const std::vector<int64_t>& blobs, size_t& from, uint64_t room) {
+/// How many of `blobs[from..]` fill `room` in profile order (each at its slot stride).
+inline size_t ranked_fill(const std::vector<int64_t>& blobs, size_t from, uint64_t room) {
     const std::vector<int64_t> rest(blobs.begin() + (std::ptrdiff_t) std::min(from, blobs.size()), blobs.end());
-    const int64_t n = basalt::core::blobs_within(rest, room);
+    return (size_t) basalt::core::blobs_within(rest, room);
+}
+inline uint64_t blob_sum(const std::vector<int64_t>& blobs, size_t from, size_t to) {
     uint64_t bytes = 0;
-    for (int64_t i = 0; i < n; ++i) bytes += (uint64_t) rest[(size_t) i];
-    from += (size_t) n;
+    for (size_t i = from; i < to && i < blobs.size(); ++i) bytes += (uint64_t) blobs[i];
     return bytes;
 }
 
 /// The RAM copy's locked bytes are the experts no GPU tier holds at the start (the profile's hottest, as far as each
-/// tier's room goes; none without a profile), plus those of the held experts the prompt path and the elastic KV may take
-/// back, within the RAM the copy may take after the checkpoint pool; 0 when the experts stay in the file or the copy is
-/// not locked.  The checkpoint pool is locked whatever the experts do.
+/// tier's room goes; none without a profile), plus those of the cache's last slots, which the prompt path (as many as it
+/// may borrow) and the elastic KV (the slots within its bytes) take back, within the RAM the copy may take after the
+/// checkpoint pool; 0 when the experts stay in the file or the copy is not locked.  The checkpoint pool is locked
+/// whatever the experts do.
 inline PinBytes pinned_after_cache(const PinFacts& f) {
     PinBytes b;
     b.checkpoints = f.checkpoints;
     if (!f.experts_in_ram || !f.pin) return b;
     auto less = [](uint64_t a, uint64_t c) { return a > c ? a - c : 0; };
-    size_t next = 0;
-    const uint64_t held = ranked_fill(f.profile_blobs, next, f.cache_room);
-    const uint64_t peer = f.peer_exclusive ? ranked_fill(f.profile_blobs, next, f.peer_room) : 0;
-    const uint64_t outside = less(f.expert_bytes, held + peer);
-    const uint64_t lent = std::min(held, (f.prompt_lends ? held * (uint64_t) kMaxLendPct / 100 : 0) + f.kv_tail_bytes);
+    const auto& bl = f.profile_blobs;
+    const size_t n = ranked_fill(bl, 0, f.cache_room);
+    const size_t n_peer = f.peer_exclusive ? ranked_fill(bl, n, f.peer_room) : 0;
+    const uint64_t outside = less(f.expert_bytes, blob_sum(bl, 0, n + n_peer));
+    size_t tail = 0;
+    for (uint64_t covered = 0; tail < n && covered < f.kv_tail_bytes; ++tail)
+        covered += ((uint64_t) bl[n - 1 - tail] + 255) / 256 * 256;
+    const int64_t loan = f.prompt_lends ? std::max<int64_t>(lend_slots_most((int64_t) n, f.lend_auto ? kMaxLendPct : 100), 0) : 0;
+    const size_t back = std::min(n, (size_t) loan + tail);
+    const uint64_t lent = blob_sum(bl, n - back, n);
     const uint64_t ram = f.resident_budget > 0 ? f.resident_budget
                        : f.ram_known         ? less(f.pinnable, f.ram_reserve + f.checkpoints)
                                              : f.expert_bytes;

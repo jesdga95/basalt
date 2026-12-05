@@ -174,6 +174,7 @@ int cache_size(Context& context) {
             for (const auto& pr : profile)
                 pf.profile_blobs.push_back((int64_t) basalt::kernels::cpu::expert_layout().blob_bytes(pr.first));
             pf.prompt_lends = o.prefill_chunk > 0 && pf_borrow;
+            pf.lend_auto = o.prefill_auto;
             pf.kv_tail_bytes = kv_unbacked;
             pf.peer_exclusive = o.peer_exclusive;
             pf.peer_room = (uint64_t) peer_room_bytes;
