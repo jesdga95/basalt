@@ -55,7 +55,7 @@ int weights(Context& context) {
         }
         df_bytes = basalt::core::Dflash2Drafter::plan_bytes(dc, g, std::max(o.batch, 1), srcs.dflash2.bytes, head_bytes,
                                                               basalt::core::dflash2_weights_of(o.dflash2_weights),
-                                                              srcs.mtp_draft_vocab.size() >= 4);
+                                                              srcs.mtp_draft_vocab.empty() ? 0 : srcs.mtp_draft_vocab.size());
     }
     if (planned) {
         // a layer split loads each stage's layers (the dense bytes partition) and the drafter's own copy of the head
