@@ -1670,25 +1670,6 @@ const uint32_t* GrammarState::fill_bitmask_view(const Vocab& vocab, std::vector<
     return dst.data();
 }
 
-void GrammarState::fill_mask(const Vocab& vocab, std::vector<uint8_t>& out, bool use_cache) const {
-    std::vector<uint32_t> scratch;
-    const uint32_t* bits = fill_bitmask_view(vocab, scratch, use_cache);
-    const size_t n = vocab.size();
-    out.resize(n);
-    const size_t full = n >> 5;
-    for (size_t w = 0; w < full; ++w) {
-        const uint32_t m = bits[w];
-        uint8_t* dst = out.data() + (w << 5);
-        for (unsigned b = 0; b < 32u; ++b) dst[b] = (uint8_t) ((m >> b) & 1u);
-    }
-    if ((n & 31u) != 0u) {
-        const uint32_t m = bits[full];
-        uint8_t* dst = out.data() + (full << 5);
-        const unsigned rem = (unsigned) (n & 31u);
-        for (unsigned b = 0; b < rem; ++b) dst[b] = (uint8_t) ((m >> b) & 1u);
-    }
-}
-
 namespace {
 
 // True when the character class starting at `elem` matches only one Unicode code point.
