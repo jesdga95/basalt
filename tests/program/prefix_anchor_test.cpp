@@ -1,6 +1,7 @@
 // tests/program/prefix_anchor_test.cpp - a held conversation met against a prompt: the model's own pieces stand for
 // the bytes the prompt spells (header-only, CPU).
 #include "program/serve/prefix_anchor.hpp"
+#include "basalt/core/conversation_cache.hpp"
 
 #include <climits>
 #include <cstdio>
@@ -130,5 +131,55 @@ int run_prefix_anchor_test() {
     check(respell_fits(6, 6, 16, 8 + 6 + 16 - 100), "a prompt that does not grow always fits");
     check(!respell_fits(7, 6, LLONG_MAX, 1024), "respell_fits does not overflow on LLONG_MAX want");
     check(!respell_fits(7, 6, 1, 4), "respell_fits refuses contexts smaller than the 8-token guard");
+    {   // a conversation parked in the RAM cache with a reply in the model's pieces: the cache matches by ids, so the
+        // canonical prompt reaches it only through the root; respelled against the parked live ids it reaches them all
+        using basalt::core::ConversationCache;
+        using basalt::core::ConversationCheckpoint;
+        using basalt::core::SavedConversation;
+        const auto parked = [](const Ids& live, bool cvec) {
+            SavedConversation s;
+            s.live.ids = live;
+            s.live.state_a.resize(64, 7);
+            s.cvec = cvec;
+            ConversationCheckpoint root;
+            root.source = ConversationCheckpoint::kRoot;
+            root.ids = {10, 11};
+            root.state_a.resize(64, 7);
+            ConversationCheckpoint turn;   // past the respelled reply, as a turn end is
+            turn.source = ConversationCheckpoint::kTurnEnd;
+            turn.ids = Ids(live.begin(), live.end() - 1);
+            turn.state_a.resize(64, 7);
+            s.checkpoints = {root, turn};
+            return s;
+        };
+        const Ids held = {10, 11, 1, 2, 4, 6, 6};          // the model wrote a, b; the client sends back ab
+        const Ids prompt = {10, 11, 3, 4, 6, 6, 5, 6};     // canonical: ab is one token
+        ConversationCache cache(1 << 20, 4);
+        cache.put(parked(held, true));
+        auto other = parked({10, 11, 1, 2, 4, 6, 6, 6}, false);   // another control-vector state: not a source
+        cache.put(std::move(other));
+        const auto before = cache.best(prompt, {}, true);
+        check(before.tokens == 2 && !before.live, "unrespelled, the parked conversation is reached only through its root");
+        int offered = 0;
+        HeldMeet m;
+        Ids from;
+        cache.each_live_ids(true, [&](const std::vector<int32_t>& ids) {
+            ++offered;
+            const HeldMeet k = meet(prompt, ids);
+            if (k.held > m.held) { m = k; from = ids; }
+        });
+        check(offered == 1, "each_live_ids offers only the entries of the wanted control-vector state");
+        check(m.held == 7 && m.resume == 6 && m.respelled(), "the parked live ids meet the canonical prompt");
+        Ids out;
+        splice_held(from.data(), m, prompt.data(), (int64_t) prompt.size(), out);
+        const auto after = cache.best(out, {}, true);
+        check(after.tokens == 7 && after.live, "respelled, the prompt reaches the parked conversation's live end");
+        SavedConversation pictured = parked({10, 11, 6, 6, 6}, true);   // another conversation, with a picture
+        pictured.live.imgs = {{2, 99}};
+        cache.put(std::move(pictured));
+        offered = 0;
+        cache.each_live_ids(true, [&](const std::vector<int32_t>&) { ++offered; });
+        check(offered == 1, "a parked conversation with pictures is not offered");
+    }
     return failures == 0 ? 0 : 1;
 }
