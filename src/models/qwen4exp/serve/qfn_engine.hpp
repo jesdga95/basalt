@@ -368,6 +368,7 @@ private:
     int64_t kv_moves{};
     std::chrono::steady_clock::time_point kv_mapped_at{};   // last session_kv_map timestamp (paged-driver telemetry settles after)
     int64_t kv_ceiling_sent = -1;   // the elastic KV's ceiling the server was last told (INFO elastic_kv_ceiling)
+    /// the last kv_fit, graph_room or df_rings refused for want of room (it waits or is refused), not for an error
     bool kv_short{};
     bool kv_keep_routed{};   // an admission while slots decode: a shrink keeps their routed experts
     // a solo request's fits before its prompt read leave their handoffs to the peer to that read: (peer slot, its
@@ -465,12 +466,16 @@ private:
     static constexpr uint64_t kHostPlannedWarmBytes = 64ull << 20;
     void warm_host_planned_graphs();
     void warm_solo_graphs();
-    bool graph_room(uint64_t bytes, std::string& e, const char* what = "batch window graphs");
+    /// `self`: the slot whose own allocation this is; beside slots that keep every expert resident it is refused (kv_short)
+    /// instead of shrinking the cache
+    bool graph_room(uint64_t bytes, std::string& e, const char* what = "batch window graphs",
+                    const basalt::core::SessionState* self = nullptr);
+    /// Slots running together keep every expert resident (several slots on the zero-doorbell windows, every expert in
+    /// VRAM): then the slots other than `self` that hold cells, else 0
+    int resident_peers(const basalt::core::SessionState& self);
     /// Slot b's drafter ring set, on its first use (its admission, else a read or a window): room for it out of the expert
     /// cache's budget first, at the bytes the allocation takes on the device.
     bool df_rings(int b, std::string& e);
-    /// graph_room or df_rings refused for want of room (the expert cache at its floor), not for an error
-    bool room_short{};
     /// The batch windows' graphs captured at the start, so no round captures (QfnSession::window_rows_class trims a
     /// round's draft rows down to a captured count): every row count up to kBatchGraphDense, then multiples of
     /// kBatchGraphStep up to the verifier's rows, while the VRAM left stays above the reserve.

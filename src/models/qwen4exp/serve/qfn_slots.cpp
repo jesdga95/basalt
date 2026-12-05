@@ -83,7 +83,7 @@ int64_t QfnEngine::slot_cells(const basalt::core::SessionState& u, int64_t posit
 
 Result QfnEngine::slot_kv_back(int b, int64_t positions) {
     // a slot's first request brings its drafter ring set at admission: short of room it waits or is refused like its KV
-    if (std::string re; !df_rings(b, re)) return {room_short ? Status::Refused : Status::Error, re};
+    if (std::string re; !df_rings(b, re)) return {kv_short ? Status::Refused : Status::Error, re};
     if (kv_floor <= 0) return {};
     basalt::core::SessionState& u = slot_state(b);
     const int64_t need = cells_needed(u, positions);
