@@ -847,5 +847,8 @@ bool hc8_table_has(const std::string& name, int rows, int cols);
 /// the copy itself (the key is returned); its bytes are copied from the table in `reads`' pass.  nullptr: no such
 /// copy, or no VRAM.
 const void* hc8_table_adopt(const std::string& name, const uint16_t* w, int rows, int cols, LoadPlan& reads);
+/// Registers the pack's hc_fp8 copy of `name` (hc_nf.hpp) on the current device, keyed by the bf16 matrix `w`; its
+/// bytes are read from the file in `reads`' pass.  False: no such copy, or no VRAM.
+bool hc_fp8_adopt(const std::string& name, const uint16_t* w, int rows, int cols, LoadPlan& reads);
 
 }  // namespace basalt::core

@@ -984,6 +984,105 @@ class HeadInt8:
                 "from": "the checkpoint's BF16 lm_head.weight, rounded once"}
 
 
+_E4M3_POS = E4M3[:0x7F].astype(np.float32)   # the finite non-negative E4M3FN values, ascending by code
+
+
+def fp8_row_quantize(x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """NInfer's row-scaled FP8 rounding (tools/convert/quantization/fp8_row.py, Apache-2.0): per row the BF16 scale
+    RNE(amax / 448) (the smallest subnormal when that underflows), each value times the scale's FP32 reciprocal, clamped
+    to +-448 and rounded to the nearest E4M3FN code, ties to even; an all-zero row is zero codes and a zero scale.
+    x float32 [rows, cols] -> (codes uint8 [rows, cols], scales as BF16 words uint16 [rows])."""
+    amax = np.max(np.abs(x), axis=1)
+    zero = amax == np.float32(0.0)
+    raw = (amax.astype(np.float64) / 448.0).astype(np.float32)
+    bits = raw.view(np.uint32).astype(np.uint64)
+    words = ((bits + np.uint64(0x7FFF) + ((bits >> np.uint64(16)) & np.uint64(1))) >> np.uint64(16)).astype(np.uint16)
+    words[(words == 0) & ~zero] = 1
+    scale = (words.astype(np.uint32) << 16).view(np.float32)
+    recip = np.zeros(scale.shape, dtype=np.float32)
+    recip[~zero] = (1.0 / scale[~zero].astype(np.float64)).astype(np.float32)
+    v = np.clip((x.astype(np.float64) * recip[:, None].astype(np.float64)).astype(np.float32), -448.0, 448.0)
+    mag = np.abs(v)
+    upper = np.minimum(np.searchsorted(_E4M3_POS, mag, side="left").astype(np.int16), 0x7E)
+    lower = np.maximum(upper - 1, 0)
+    dl = mag - _E4M3_POS[lower]
+    du = _E4M3_POS[upper] - mag
+    up = (du < dl) | ((du == dl) & ((upper & 1) == 0))
+    codes = np.where(up, upper, lower).astype(np.uint8)
+    codes |= np.where(np.signbit(v), 0x80, 0).astype(np.uint8)
+    codes[zero] = 0
+    words[zero] = 0
+    return codes, words
+
+
+def _fp8_job(args):
+    src, ne0, ne1, row0, rows = args
+    x = np.ascontiguousarray(_source_rows(src, ne0, ne1, np.arange(row0, row0 + rows)), dtype=np.float32)
+    if not np.isfinite(x).all():
+        return "a non-finite value"
+    q, w = fp8_row_quantize(x)
+    return q.tobytes(), w
+
+
+class HcFp8:
+    """The `hc_fp8` section: the hyper-connections' down and up matrices (every layer's attn and ffn pair and the output
+    mixer's, and the draft layer's under their hc8 names) as E4M3 codes with one BF16 scale per row, for the engine's FP8 mix chain (NInfer's), rounded once from the
+    checkpoint's BF16 matrices. Per tensor, I8_ALIGN-aligned: codes [rows][cols] row-major, then the scales [rows]."""
+
+    SECTION = "hc_fp8"
+
+    def __init__(self, ck: "Checkpoint"):
+        n_layers = int(ck.text["num_hidden_layers"])
+        pre = "model.language_model."
+        names = []
+        for l in range(n_layers):
+            for half, hf in (("attn", "attn_hyper_connection"), ("ffn", "mlp_hyper_connection")):
+                for part in ("down", "up"):
+                    names.append((f"blk.{l}.hc_{half}_{part}.weight", f"{pre}layers.{l}.{hf}.input_mix_weight_{part}.weight"))
+        for part in ("down", "up"):
+            names.append((f"output_hc_{part}.weight", f"{pre}hyper_connection_mixer.input_mix_weight_{part}.weight"))
+        for hf in ("attn_hyper_connection", "mlp_hyper_connection", "hyper_connection_mixer"):   # the draft layer's
+            for part in ("down", "up"):
+                n = f"{hf}.input_mix_weight_{part}.weight"
+                src = f"mtp.{n}" if hf == "hyper_connection_mixer" else f"mtp.layers.0.{n}"
+                if src in ck.t:
+                    names.append((f"mtp.{n}", src))
+        self.plan, self.entries, off = [], {}, 0
+        for gname, cname in names:
+            if cname not in ck.t:
+                raise S.ConvertError(f"the checkpoint has no {cname}")
+            p, o, dt, shape, _ = ck.t[cname]
+            if dt != "BF16" or len(shape) != 2:
+                raise S.ConvertError(f"{cname} is {dt} {shape}; the FP8 copy reads a BF16 matrix")
+            rows, cols = int(shape[0]), int(shape[1])
+            codes = rows * cols
+            scales = off + codes + (-codes) % I8_ALIGN
+            end = scales + 2 * rows
+            self.entries[gname] = {"rows": rows, "cols": cols, "codes": off, "scales": scales}
+            self.plan.append(({"kind": "bf16", "path": str(p), "off": o}, cols, rows, off, scales, end + (-end) % I8_ALIGN))
+            off = end + (-end) % I8_ALIGN
+        self.total = off
+
+    def chunks(self, pool, depth: int = 64):
+        for src, cols, rows, off, scales_off, end in self.plan:
+            step = max(1, VALUES_PER_JOB // cols)
+            jobs = ((src, cols, rows, r, min(step, rows - r)) for r in range(0, rows, step))
+            words = []
+            for b in bounded_imap(pool, _fp8_job, jobs, depth):
+                if isinstance(b, str):
+                    raise S.ConvertError(f"hc_fp8: {b}")
+                yield b[0]
+                words.append(b[1])
+            sc = np.concatenate(words).astype("<u2").tobytes()
+            yield b"\0" * (scales_off - off - rows * cols) + sc + b"\0" * (end - scales_off - len(sc))
+
+    def record(self) -> dict:
+        return {"section": self.SECTION, "bytes": self.total, "align": I8_ALIGN, "scale": "bf16",
+                "codes": "E4M3FN [rows][cols] row-major", "scales": "BF16 [rows]: RNE(amax / 448) of each row",
+                "from": "the checkpoint's BF16 hyper-connection matrices, rounded once (NInfer's fp8_row rounding)",
+                "tensors": self.entries}
+
+
 def _source_rows(src, ne0, ne1, rows: np.ndarray) -> np.ndarray:
     """Rows `rows` of a checkpoint matrix [ne1, ne0] as float32, decoding its MXFP8, FP8 or NVFP4 codes."""
     kind = src["kind"]

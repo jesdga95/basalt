@@ -6,6 +6,7 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
+#include "basalt/models/qwen4exp/kernels/hc_nf.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/log.hpp"
@@ -43,6 +44,32 @@ const void* hc8_table_adopt(const std::string& name, const uint16_t* w, int rows
     return key;
 }
 
+bool hc_fp8_adopt(const std::string& name, const uint16_t* w, int rows, int cols, LoadPlan& reads) {
+    const HcFp8Copy* c = hc_fp8_find(name, rows, cols);
+    if (c == nullptr) return false;
+    const uint64_t codes = (uint64_t) rows * cols, scales = (codes + 255) & ~255ull;
+    void* p = nullptr;
+    if (cudaMalloc(&p, scales + (uint64_t) rows * 2) != cudaSuccess) {
+        cudaGetLastError();
+        return false;
+    }
+    int dev = 0;
+    cudaGetDevice(&dev);
+    LoadItem it;
+    it.file = reads.file(c->path);
+    it.off = c->codes;
+    it.bytes = codes;
+    it.dev = p;
+    it.device = dev;
+    reads.add(it);
+    it.off = c->scales;
+    it.bytes = (uint64_t) rows * 2;
+    it.dev = (uint8_t*) p + scales;
+    reads.add(it);
+    basalt::kernels::hc_nf_register(w, (const uint8_t*) p, (const uint16_t*) ((uint8_t*) p + scales));
+    return true;
+}
+
 namespace {
 /// The hyper-connection matrices, by name: (name, rows, cols).
 struct Hc8Tensor { std::string name; int rows, cols; };
@@ -64,13 +91,20 @@ std::vector<Hc8Tensor> hc8_tensors(const ModelGeometry& g) {
 }
 // the copies' size: the int8 codes and one fp16 scale per 32 values
 uint64_t hc8_copy_bytes(const Hc8Tensor& t) { return (uint64_t) t.rows * (uint64_t) t.cols * 9 / 8; }
+// the 2048-wide shape reads its down and up matrices from the pack's hc_fp8 copies (NInfer's FP8 mix chain)
+bool fp8_tensor(const Hc8Tensor& t, const ModelGeometry& g) {
+    return g.n_embd == 2048 && t.name.find("inject") == std::string::npos;
+}
+uint64_t fp8_copy_bytes(const Hc8Tensor& t) {
+    return (((uint64_t) t.rows * (uint64_t) t.cols + 255) & ~255ull) + (uint64_t) t.rows * 2;
+}
 }  // namespace
 
 uint64_t Verifier::hc8_plan_bytes(const std::function<bool(const std::string&)>& has, const ModelGeometry& g) {
     if (!basalt::kernels::hc8_enabled()) return 0;
     uint64_t total = 0;
     for (const Hc8Tensor& t : hc8_tensors(g))
-        if (has(t.name)) total += hc8_copy_bytes(t);
+        if (has(t.name)) total += hc8_copy_bytes(t) + (fp8_tensor(t, g) ? fp8_copy_bytes(t) : 0);
     return total;
 }
 
@@ -82,6 +116,10 @@ bool Verifier::prepare_hc8(const WeightTable& wt, const ModelGeometry& g, LoadPl
         if (r == nullptr || r->data == nullptr) continue;   // not held on this device
         if (hc8_table_adopt(t.name, (const uint16_t*) r->data, t.rows, t.cols, reads) == nullptr) {
             err = "hc8: no 8-bit copy of " + t.name;
+            return false;
+        }
+        if (fp8_tensor(t, g) && !hc_fp8_adopt(t.name, (const uint16_t*) r->data, t.rows, t.cols, reads)) {
+            err = "hc_fp8: no FP8 copy of " + t.name + " (the 2048-wide shape reads the pack's hc_fp8 section)";
             return false;
         }
     }

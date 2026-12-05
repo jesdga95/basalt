@@ -2378,6 +2378,12 @@ if(BUILD_TESTING)
   basalt_gpu_test(NAME bf16_chunk_test COMMAND bf16_chunk_test)
   set_tests_properties(bf16_chunk_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 endif()
+# NInfer's row-scaled E4M3 W8A8 GEMM (the block-scaled FP8 mma needs the a-variant of the architecture); its device
+# templates are include/basalt/kernels/nf/*.cuh
+add_library(fp8_nf STATIC src/kernels/cuda/fp8_gemm.cu)
+set_target_properties(fp8_nf PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
+target_include_directories(fp8_nf PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(fp8_nf PUBLIC ${_gpu_runtime_target})
 # a decode window's products against FP8 and NVFP4 matrices (the NVFP4 codes convert with sm_120a instructions)
 add_library(window_gemm STATIC src/kernels/cuda/window_gemm.cu src/kernels/cuda/window_gemm_f8.cu
                                src/kernels/cuda/window_gemm_nvfp4.cu)
