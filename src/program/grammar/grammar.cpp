@@ -1526,6 +1526,68 @@ const uint32_t* GrammarState::fill_bitmask_view(const Vocab& vocab, std::vector<
     if (!active_ || !g_) {
         scratch.assign(n_words, ~0u);
         if ((n & 31u) != 0u) scratch.back() &= (1u << (unsigned) (n & 31u)) - 1u;
+        if (!g_ || !triggers_.lazy()) return scratch.data();
+        for (int32_t t : triggers_.tokens) {
+            if (t < 0 || (size_t) t >= n) continue;
+            int32_t st = root_set();
+            Utf8 u;
+            if (!advance(st, u, vocab.bytes(t), t))
+                scratch[(size_t) t >> 5] &= ~(1u << ((uint32_t) t & 31u));
+        }
+        const bool has_words = std::any_of(triggers_.words.begin(), triggers_.words.end(),
+                                           [](const std::string& w) { return !w.empty(); });
+        if (!has_words && !patterns_) return scratch.data();
+        std::string buf = tail_;
+        const size_t prev_tail = buf.size();
+        for (size_t id = 0; id < n; ++id) {
+            if (((scratch[id >> 5] >> (unsigned) (id & 31u)) & 1u) == 0u) continue;
+            if (!triggers_.tokens.empty() &&
+                std::find(triggers_.tokens.begin(), triggers_.tokens.end(), (int32_t) id) != triggers_.tokens.end())
+                continue;
+            const std::string& b = vocab.bytes((int32_t) id);
+            if (b.empty()) continue;
+            buf.resize(prev_tail);
+            buf.append(b.data(), b.size());
+            size_t from = std::string::npos;
+            for (const std::string& w : triggers_.words) {
+                if (w.empty()) continue;
+                const size_t lo = prev_tail >= w.size() ? prev_tail - w.size() + 1 : 0;
+                const size_t p = buf.find(w, lo);
+                if (p != std::string::npos) from = (std::min)(from, p);
+            }
+            if (patterns_) {
+                for (size_t i = 0; i < patterns_->src.size(); ++i) {
+                    const size_t mb = patterns_->max_bytes[i];
+                    const size_t lo = mb > 0 && prev_tail >= mb - 1 ? prev_tail - (mb - 1) : 0;
+                    const size_t p = patterns_->find(i, buf, lo);
+                    if (p != std::string::npos) {
+                        from = (std::min)(from, p);
+                        break;
+                    }
+                }
+            }
+            if (from == std::string::npos) continue;
+            int32_t st = root_set();
+            Utf8 u;
+            bool ok = true;
+            if (patterns_) {
+                for (const Piece& pc : pieces_) {
+                    if (pc.end <= from) continue;
+                    const size_t beg = (std::max)(pc.begin, from);
+                    if (!advance(st, u, std::string_view(buf).substr(beg, pc.end - beg), pc.token)) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (ok) {
+                    const size_t beg = (std::max)(prev_tail, from);
+                    if (!advance(st, u, std::string_view(buf).substr(beg, buf.size() - beg), (int32_t) id)) ok = false;
+                }
+            } else if (!advance(st, u, std::string_view(buf).substr(from), -1)) {
+                ok = false;
+            }
+            if (!ok) scratch[id >> 5] &= ~(1u << (unsigned) (id & 31u));
+        }
         return scratch.data();
     }
     Arena& a = *arena_;

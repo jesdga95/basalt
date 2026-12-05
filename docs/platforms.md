@@ -12,7 +12,7 @@ architecture is Blackwell-only.
 | --- | --- | --- | --- |
 | OS | x86-64, AVX2 (AVX-512 used when present) | Windows 10 1903+ x64 | Armv8.2 with the dot product, an integrated sm_121 GPU |
 | Compiler, build | GCC 13+, CMake 3.24+ | MSVC 19.44 (VS 2022), CMake 3.24+, Ninja | GCC 13+, CMake 3.24+ |
-| CUDA, Python | 13, 3.10+ | 13, 3.10+ | 13, 3.10+ |
+| CUDA, Python | 13, 3.12+ | 13, 3.12+ | 13, 3.12+ |
 
 ## Release archives
 
@@ -31,14 +31,14 @@ They hold no CUDA libraries and no Python environment. Needs:
   `version 'GLIBC_2.38' not found` and `version 'GLIBCXX_3.4.32' not found`. Build from source on such a host, or use a
   container image; there is no older-baseline archive. A source build on Ubuntu 22.04 needs GCC 13+ and CMake 3.24+,
   which that release does not ship (it has GCC 11.4 and CMake 3.22), so the toolchain has to be raised first.
-- Python 3.10+ with the requirements in a `.venv` at the archive's top directory, which `bin/basalt serve` uses when it is there:
+- Python 3.12+ with the requirements in a `.venv` at the archive's top directory, which `bin/basalt serve` uses when it is there:
 
 ```sh
 cd basalt-vX.Y.Z-linux-x64                   # tar xzf the archive first; on Windows unzip it
-python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
+python3.12 -m venv .venv && .venv/bin/pip install -r requirements.txt
 ```
 
-On Windows: `py -3 -m venv .venv` then `.venv\Scripts\pip install -r requirements.txt`. Then follow the README's quick start from the
+On Windows: `py -3.12 -m venv .venv` then `.venv\Scripts\pip install -r requirements.txt`. Then follow the README's quick start from the
 model download on: `bin/basalt serve --config basalt_config.json`. `bin/basalt-bench` starts the `basalt` beside it and
 reads the archive's `data/bench`.
 

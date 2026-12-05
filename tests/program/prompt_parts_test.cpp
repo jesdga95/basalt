@@ -21,7 +21,7 @@ void turn(std::vector<int64_t>& ids, int64_t role, int len) {
 }
 }  // namespace
 
-int main() {
+int run_prompt_parts_test() {
     // Qwen: the turn token opens every turn, the reply's too
     std::vector<int64_t> chat;
     turn(chat, kSystem, 3000);
@@ -33,6 +33,21 @@ int main() {
     check(root_boundary(chat, n - 1, kTurn, kReply, 2048) == user_at, "a system prompt: the root at its end, read from the last token");
     check(root_boundary(chat, reply_at, kTurn, kReply, 2048) == user_at, "a system prompt: the root at its end, read to the reply header");
     check(root_boundary(chat, n - 1, kTurn, kReply, 4096) == -1, "a system prompt shorter than the minimum: no root");
+
+    // Qwen4: a short reasoning-effort system turn before the client's own system prompt
+    std::vector<int64_t> effort;
+    turn(effort, kSystem, 12);
+    turn(effort, kSystem, 3000);
+    const int64_t effort_user_at = (int64_t) effort.size();
+    turn(effort, kUser, 500);
+    turn(effort, kReply, 4);
+    const int64_t en = (int64_t) effort.size();
+    check(root_boundary(effort, en - 1, kTurn, kReply, 2048) == -1,
+          "leading system turns, no system role known: the first boundary is too early, no root");
+    check(root_boundary(effort, en - 1, kTurn, kReply, 2048, kSystem) == effort_user_at,
+          "leading system turns: the root at the end of the last of them");
+    check(root_boundary(chat, n - 1, kTurn, kReply, 2048, kSystem) == user_at,
+          "one system turn with the system role known: the root at its end as before");
     check(root_boundary(chat, n - 1, kTurn, kReply, 0) == -1, "a minimum of 0: never a root");
 
     std::vector<int64_t> lone;   // a user turn and the reply's header, no system turn
@@ -118,6 +133,29 @@ int main() {
         basalt::program::serve::merge_slot_checkpoints(src, dst, eq);
         check(src.empty() && dst.size() == 4 && dst[2].imgs == std::vector<int32_t>{7} && dst[3].ids.size() == 5,
               "merging idle slot 0 checkpoints back skips exact duplicates and preserves distinct checkpoints");
+    }
+    {
+        // Slot 0 parked after batch admission: middle checkpoint left behind in solo chain travels into the parked
+        // slot image if it is a valid prefix, mismatched/longer checkpoints are dropped, and solo chain is emptied.
+        const std::vector<int32_t> live = {1, 2, 3, 4, 5};
+        const std::vector<int32_t> live_imgs = {2};
+        auto imgs_below = [](const std::vector<int32_t>& imgs, int64_t pos) {
+            std::vector<int32_t> out;
+            for (int32_t x : imgs)
+                if (x < pos) out.push_back(x);
+            return out;
+        };
+        std::vector<FakeCk> dst = {{{1, 2}, {}}, {{1, 2, 3, 4, 5}, {2}}};
+        std::vector<FakeCk> src = {
+            {{1, 2}, {}},                   // duplicate of root in dst
+            {{1, 2, 3}, {2}},               // orphaned middle checkpoint: valid prefix + matching images -> merged
+            {{1, 2, 3, 4}, {}},             // wrong image identity -> dropped
+            {{1, 9, 3}, {2}},               // diverged branch -> dropped
+            {{1, 2, 3, 4, 5, 6}, {2}},      // past live -> dropped
+        };
+        basalt::program::serve::merge_prefix_checkpoints(src, dst, live, live_imgs, imgs_below, eq);
+        check(src.empty() && dst.size() == 3 && dst[2].ids == std::vector<int32_t>({1, 2, 3}) && dst[2].imgs == std::vector<int32_t>{2},
+              "merge_prefix_checkpoints keeps only valid unique prefixes and empties solo chain");
     }
     std::printf("%s\n", failures ? "FAILED" : "all ok");
     return failures ? 1 : 0;

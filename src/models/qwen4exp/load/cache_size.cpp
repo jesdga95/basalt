@@ -1,5 +1,6 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "context.hpp"
 
 namespace basalt::models::qwen4exp::generate {
@@ -25,6 +26,20 @@ int cache_size(Context& context) {
     auto& native_head = *context.native_head;
     auto& mtp_head = *context.mtp_head;
 
+    if (g.dense()) {
+        // A dense model has no expert cache, and so none of what lives in its tail (elastic KV, the prompt path's and the image
+        // encoder's loans): they have VRAM of their own.  Only the hyper-connection copies are made before the late allocations.
+        if (!basalt::core::Verifier::prepare_hc8(wt, g, *context.reads, err)) {
+            basalt::log::error("basalt generate", "%s", err.c_str());
+            return 1;
+        }
+        basalt::core::ExpertCache no_cache;
+        const int64_t no_tail = 0;
+        context.peer_prompt_bytes = []() -> uint64_t { return 0; };
+        context.xcache = &no_cache;
+        context.kv_tail_slots = &no_tail;
+        return cache_fill(context);
+    }
     // ---- R4's slot storage.  Allocated AFTER the weights and the session, so `cudaMemGetInfo` inside `open`
     // sees the memory this process actually has left rather than the card's idle figure - and refuses with both
     // numbers if the slots do not fit, instead of handing back a cache smaller than it was asked for.
@@ -50,7 +65,7 @@ int cache_size(Context& context) {
             (void) cudaSetDevice(d0);
         }
         (void) cudaGetLastError();
-        const int max_t = std::max({o.spec, o.batch, 2});
+        const int max_t = std::max({o.spec, std::min(o.batch, basalt::kernels::kVerifyMaxT), 2});
         const int64_t hs = native_head.loaded()
             ? basalt::core::Verifier::hs_peer_bytes(native_head.row_bytes(), native_head.type(), n_vocab, g.n_embd, max_t,
                                                     d0, o.peer_device) : 0;
@@ -85,6 +100,11 @@ int cache_size(Context& context) {
         // a server allocates its verify windows after the cache is sized: they come out of the reserve too, so the
         // free VRAM after loading is the reserve itself
         int64_t late_b = o.serve ? (kWindowMib << 20) : 0;
+        // the pool's batch windows hold more rows than a solo window: their device buffers (per-layer rows of the recurrent
+        // layers, the router and expert tables) grow with the rows, and are allocated after the cache like the solo ones
+        constexpr int64_t kWindowRowMib = 6;
+        if (o.serve && o.batch >= 2 && slot0_is_solo)
+            late_b += ((int64_t) (basalt::kernels::kVerifyMaxT - basalt::kernels::kVerifySegMaxT) * kWindowRowMib) << 20;
         // the kernels that first run after the cache is sized (the prompt path's, the verify windows') load into the
         // reserve when modules load lazily.  A server loading every kernel up front still loads cuBLAS's GEMM kernels on
         // their first use and captures its window graphs after the cache, so the same room stays back for those, and
@@ -96,7 +116,9 @@ int cache_size(Context& context) {
             constexpr int64_t kLazyKernelsMib = 96;
             constexpr int64_t kSlotWindowsMib = 24;   // one session's solo windows, or the batch windows
             if (o.serve || ml == nullptr || std::strcmp(ml, "EAGER") != 0) late_room += kLazyKernelsMib << 20;
-            if (o.serve && o.batch >= 2 && slot0_is_solo) late_room += ((int64_t) o.batch * kSlotWindowsMib) << 20;
+            // a batch window's graphs (one per row count) are captured by their first window, with room made from the cache
+            // then (QfnEngine::graph_room): a start holds none back, whatever the slots
+            if (o.serve && o.batch >= 2 && slot0_is_solo) late_room += kSlotWindowsMib << 20;
         }
         const int64_t reserve_b = std::max<int64_t>((int64_t) o.vram_reserve_mib << 20,
                                                     late_room + ((int64_t) vram_floor_mib() << 20));

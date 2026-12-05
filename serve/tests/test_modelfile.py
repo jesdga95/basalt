@@ -2,6 +2,8 @@
 import io
 import json
 import sys
+import threading
+import time
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -46,6 +48,18 @@ class Tmp(unittest.TestCase):
 
 
 class Derivation(Tmp):
+    def test_a_qwen4_tokenizer_without_the_protocol_key_is_qwen4s_chat(self):
+        """A Qwen4 pack converted before the protocol key existed renders with Qwen4's encoder, not the bundled Qwen3.5
+        template, whose thinking-off prompt lets the model write its reasoning into the answer."""
+        from serve.models import dialect_for
+        from serve.models.qwen4 import QWEN4_PROTOCOL, Qwen4
+        for pre, protocol in (("qwen4", QWEN4_PROTOCOL), ("qwen35", None)):
+            with self.subTest(pre):
+                kv = {"general.architecture": "qwen4exp", "tokenizer.ggml.pre": pre}
+                cfg = modelfile.model_config(modelfile.ModelSpec(self.build(meta={"gguf_kv": kv})), str(self.engine_bin))
+                self.assertEqual(cfg["chat_protocol"], protocol)
+                self.assertEqual(isinstance(dialect_for(cfg["arch"], None, cfg["chat_protocol"]), Qwen4), bool(protocol))
+
     def test_config(self):
         path = self.build()
         cfg = modelfile.model_config(modelfile.ModelSpec(path), str(self.engine_bin))
@@ -175,10 +189,18 @@ class Vision(Tmp):
     def test_dynamic_has_the_engine_open_the_projector_and_needs_no_sidecar(self):
         path = self.build(vision=True)                      # no basalt-vision next to the engine
         cfg = modelfile.model_config(modelfile.ModelSpec(path, vision="dynamic"), str(self.engine_bin))
+        self.assertEqual(cfg["vision"]["engine_bin"], cfg["engine_bin"])   # EngineVision gates its dir on the engine
         self.assertEqual(cfg["args"], ["--model", path, "--vision"])
         self.assertNotIn("--vision", modelfile.model_config(modelfile.ModelSpec(path), str(self.engine_bin))["args"])
         with self.assertRaisesRegex(ValueError, "basalt-vision"):
             modelfile.model_config(modelfile.ModelSpec(path, vision="1"), str(self.engine_bin))
+
+    def test_in_engine_vision_names_the_engine_for_its_scratch_dir(self):
+        path = self.build(vision=True)                      # a dialect whose encoder always lives in the engine
+        with mock.patch("serve.engine.modelfile.dialect_for", return_value=mock.Mock(in_engine_vision=True)):
+            cfg = modelfile.model_config(modelfile.ModelSpec(path, vision="dynamic"), str(self.engine_bin))
+        self.assertEqual(cfg["vision"]["engine_bin"], cfg["engine_bin"])   # the encoder is the engine process
+        self.assertEqual(cfg["vision"]["mode"], "dynamic")
 
     def test_error_when_the_sidecar_is_missing(self):
         path = self.build(vision=True)
@@ -194,12 +216,30 @@ class Vision(Tmp):
 
 class Cli(Tmp):
     def run_main(self, *argv):
+        """main() through the registration, with a stand-in listener: the SystemExit of a start that stopped at once,
+        else an object whose `code` is the exit code once every model has been checked."""
+        import types
         from serve import server
-        with mock.patch.object(sys, "argv", ["server", *argv]), mock.patch.object(server, "Server") as srv:
-            srv.side_effect = RuntimeError("stop")
-            with self.assertRaises((SystemExit, RuntimeError)) as cm:
-                server.main()
-        return cm.exception
+        made = []
+
+        class Spy(server.Registry):
+            def __init__(self, *a):
+                super().__init__(*a)
+                made.append(self)
+        real_sleep = time.sleep
+
+        def sleep(seconds):
+            if threading.current_thread() is not threading.main_thread():
+                return real_sleep(seconds)               # the helper threads' own waits
+            if made[0].done:
+                raise KeyboardInterrupt
+            real_sleep(0.01)
+        with mock.patch.object(sys, "argv", ["server", *argv]), mock.patch.object(server, "serve", return_value=mock.MagicMock()), \
+                mock.patch.object(server, "Registry", Spy), mock.patch.object(server.time, "sleep", sleep):
+            try:
+                return types.SimpleNamespace(code=server.main())
+            except SystemExit as e:
+                return e
 
     def test_model_needs_an_engine_binary_and_a_valid_gpu(self):
         path = self.build()
@@ -243,8 +283,8 @@ class Cli(Tmp):
             return None if index == 8 else "GeForce RTX 3070"
         with mock.patch("serve.server.model_plan", side_effect=plan), \
                 mock.patch("serve.server.gpu_card_name", side_effect=name):
-            e = self.run_main(*base, "--vision", "9")   # a non-Blackwell card gets through to the Server
-        self.assertIsInstance(e, RuntimeError)
+            e = self.run_main(*base, "--vision", "9", "--lazy")   # a non-Blackwell card gets through the checks
+        self.assertEqual(getattr(e, "code", None), 0)
         with mock.patch("serve.server.model_plan", side_effect=plan), \
                 mock.patch("serve.server.gpu_card_name", side_effect=name), \
                 mock.patch("sys.stderr", io.StringIO()) as err:

@@ -31,7 +31,7 @@ ROOT = Path(__file__).resolve().parents[2]
 FAKE = r'''import json, queue, sys, threading, time
 from pathlib import Path
 log = Path(sys.argv[sys.argv.index('--events') + 1])
-batch = int(sys.argv[sys.argv.index('--batch') + 1])
+batch = int(sys.argv[sys.argv.index('--max-running') + 1])
 commands, stop = queue.Queue(), threading.Event()
 def note(event):
     with log.open('a') as f:
@@ -89,7 +89,7 @@ class QuietPromptCancel(unittest.TestCase):
             real_popen = process.subprocess.Popen
             with mock.patch.object(process.subprocess, 'Popen', lambda cmd, **kw:
                                    real_popen([sys.executable, str(script), *cmd[1:]], **kw)):
-                engine = ProcessEngine('basalt', ['--batch', str(batch), '--events', str(events)])
+                engine = ProcessEngine('basalt', ['--max-running', str(batch), '--events', str(events)])
             service = Service(engine, ByteTokenizer(), ChatTemplate.from_file(ROOT / 'serve/chat_template.jinja'))
             http = serve(service, port=0)
             port = http.server_address[1]

@@ -212,7 +212,7 @@ Flow Runtime::dispatch() {
         }
         if (!got && !next_line(line)) { basalt::log::info("basalt serve", "input pipe closed"); return Flow::quit; }
     }
-    // --batch: BSTOP <slot> ends that slot at its next batch window; BGEN <slot> <max_new> ... reads the
+    // the slots: BSTOP <slot> ends that slot at its next batch window; BGEN <slot> <max_new> ... reads the
     // request's prompt and first token as a GEN 1, then continues it in that slot
     if (line.rfind("BSTOP ", 0) == 0) {
         const int b = std::atoi(line.c_str() + 6);
@@ -311,7 +311,7 @@ Flow Runtime::dispatch() {
         const long long mn = std::strtoll(e1, &e2, 10);
         if (bs.empty() || b < 0 || b >= (long) bs.size() || bs[(size_t) b].active || mn < 1 || e2 == e1) {
             drop_gent_ref(*this, e2);
-            std::printf("ERR BGEN: no such free slot (--batch %d) or a bad max_new\n", o.batch);
+            std::printf("ERR BGEN: no such free slot (%d slots) or a bad max_new\n", o.batch);
             std::fflush(stdout);
             return Flow::next;
         }

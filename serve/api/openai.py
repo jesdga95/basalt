@@ -1,4 +1,8 @@
-"""OpenAI chat completion chunks, and their non-streaming collection."""
+"""OpenAI chat completion chunks, and their non-streaming collection.
+
+`stream_options.include_usage` ends a stream with OpenAI's usage-only chunk (empty `choices`); a stream without it
+also gets `usage` on its finish chunk, which Basalt's monitor and page read, where OpenAI sends none at all.
+"""
 from __future__ import annotations
 
 import json
@@ -19,7 +23,40 @@ def checked_return_progress(req: dict) -> bool:
     return bool(value) and bool(req.get("stream"))
 
 
-def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, force=None, session=None, live=None):
+def checked_n(req: dict) -> None:
+    """`n`: this server answers one choice per request (the engine generates one sequence), so anything but 1 is a
+    400 before streaming rather than a silently shorter reply."""
+    n = req.get("n")
+    if n is not None and (isinstance(n, bool) or not isinstance(n, int) or n != 1):
+        raise ValueError(f"n: only 1 choice per request, not {n!r}")
+
+
+def checked_stream_options(req: dict) -> bool:
+    """`stream_options.include_usage`: True when the stream ends with OpenAI's usage-only chunk. A request that does
+    not stream has no stream to end and is answered as if the flag were absent, as OpenAI ignores it without one.
+    Other stream_options keys are ignored; ValueError (a 400 before streaming) for a value that is not an object or a
+    boolean."""
+    options = req.get("stream_options")
+    if options is None:
+        return False
+    if not isinstance(options, dict):
+        raise ValueError("stream_options: expected an object")
+    usage = options.get("include_usage")
+    if usage is None:
+        return False
+    if not isinstance(usage, bool):
+        raise ValueError("stream_options.include_usage: expected a boolean")
+    return usage and bool(req.get("stream"))
+
+
+def finish_reason(finish: str) -> str:
+    """`finish` (Service.run's done reason) as an OpenAI `finish_reason`: "length" is the token cap or the context
+    room, and a stop, a cancel, an engine error and a client that left all read "stop", the only word OpenAI has."""
+    return "length" if finish == "length" else "stop"
+
+
+def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, force=None, session=None, live=None,
+                  include_usage: bool = False, pin_session: bool = False):
     cid, created = live.id if live else "chatcmpl-" + uuid.uuid4().hex[:24], int(time.time())
     model = svc.model
 
@@ -65,6 +102,7 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
     streamed = {}                                  # tool call id -> index, for calls sent piece by piece
     finished = set()                               # ... and the ones whose final tool_call came
     for kind, x in svc.run(ids, thinking, tools, max_new, req, cancel, force=force, session=session, live=live,
+                           pin_session=pin_session,
                            stream_tools=bool(req.get("stream"))):
         if reading and kind != "ping":
             reading = False                        # the first answer: the read is over
@@ -109,15 +147,19 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
             if lps or lps_reasoning or lps_tools:  # tokens whose text a stop string or the end held back
                 yield chunk({})
             whole = calls and streamed.keys() <= finished
-            finish = "tool_calls" if whole and x["finish"] == "stop" else {"cancel": "stop"}.get(x["finish"], x["finish"])
+            finish = "tool_calls" if whole and x["finish"] == "stop" else finish_reason(x["finish"])
+            usage = {"prompt_tokens": len(ids), "completion_tokens": x["completion_tokens"],
+                     "total_tokens": len(ids) + x["completion_tokens"],
+                     # prompt tokens served from the conversation cache
+                     "prompt_tokens_details": {"cached_tokens": min(x.get("reused") or 0, len(ids))}}
             last = chunk({}, finish)
-            last["usage"] = {"prompt_tokens": len(ids), "completion_tokens": x["completion_tokens"],
-                             "total_tokens": len(ids) + x["completion_tokens"],
-                             # prompt tokens served from the conversation cache
-                             "prompt_tokens_details": {"cached_tokens": min(x.get("reused") or 0, len(ids))}}
+            last["usage"] = None if include_usage else usage
             if x.get("timings"):
                 last["timings"] = x["timings"]          # llama.cpp's field: the speed its clients show
             yield last
+            if include_usage:                          # OpenAI's shape: the counts in a chunk of their own
+                yield {"id": cid, "object": "chat.completion.chunk", "created": created, "model": model,
+                       "choices": [], "usage": usage}
 
 
 def _is_json(text: str) -> bool:

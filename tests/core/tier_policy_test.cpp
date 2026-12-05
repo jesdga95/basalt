@@ -51,16 +51,28 @@ int main() {
             CHECK(p + f - b >= f);   // the CPU always takes every file-backed miss
         }
 
-    // the second card's link: half the bus's misses, rounded down, when the bus has as many as the CPU
+    // the second card's link: half the bus's misses, rounded down, whenever the bus takes at least two misses
     CHECK(peer_bus_count(1, 0) == 0);
     CHECK(peer_bus_count(2, 0) == 0);
     CHECK(peer_bus_count(3, 0) == 0);
     CHECK(peer_bus_count(4, 0) == 1);
-    CHECK(peer_bus_count(5, 0) == 0);
+    CHECK(peer_bus_count(5, 0) == 1);
     CHECK(peer_bus_count(6, 0) == 1);
+    CHECK(peer_bus_count(7, 0) == 1);
     CHECK(peer_bus_count(8, 0) == 2);
+    CHECK(peer_bus_count(15, 0) == 3);
     CHECK(peer_bus_count(3, 1) == 1);   // the file-backed miss and a pinned one on the CPU, two pinned on the bus
     CHECK(peer_bus_count(1, 3) == 0);
+    for (int b = 0; b <= 24; ++b) {
+        const int n = adaptive_peer_bus_count(b);
+        CHECK(n >= 0 && n <= b - n);
+    }
+    // asymmetric PCIe links: fast main (8:1 link ratio) + slow peer keeps misses on main; 2:1 gives 1/3 to peer;
+    // faster peer (1:4) shifts proportionally more misses to the peer without starving main
+    CHECK(adaptive_peer_bus_count(4, 63.0, 7.8) == 0);
+    CHECK(adaptive_peer_bus_count(6, 31.5, 15.75) == 2);
+    CHECK(adaptive_peer_bus_count(5, 15.75, 63.0) == 4);
+    CHECK(adaptive_peer_bus_count(2, 15.75, 63.0) == 1);
     for (int p = 0; p <= 16; ++p)
         for (int f = 0; f <= 16 - p; ++f) {
             const int n = peer_bus_count(p, f);

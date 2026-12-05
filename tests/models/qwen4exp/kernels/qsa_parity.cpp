@@ -61,6 +61,7 @@
 #include <cstring>
 #include <functional>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -1545,6 +1546,65 @@ int main(int argc, char** argv) {
                         "row0 cos " + std::to_string(row0c[0]) + ", " + std::to_string(moved) + " dims moved");
             }
         }
+        check(cudaStreamDestroy(cs), "csd");
+    }
+
+
+    // ================= the batch append's contract: what it takes, and what a refusal names =========
+    // The slots-off layer split reached this call with `max_cells = 0`: the stage's view carried CUDA0's state
+    // array, and CUDA1's ordinals of it are un-carved, so their capacity is zero.  The old aggregate message
+    // ("bad geometry, positions, parameters or scaling") named nothing, which is why a state bug took a read of
+    // session.cpp to find.  A refusal now names the condition and both values; the accept side has to keep
+    // accepting, since a contract test that only checks refusals cannot see a narrowed one.
+    {
+        std::printf("\n-- the batched append's contract: what it takes, what a refusal names\n");
+        const int64_t NB2 = 8, MC2 = 1024;
+        const size_t prows = (size_t) (MC2 / R + 1) * IDXD, trows = (size_t) (R - 1) * IDXD;
+        cudaStream_t cs = nullptr;
+        check(cudaStreamCreate(&cs), "cs");
+        Dev<float> pooled(prows), dead(IDXD), tail(trows), raw;
+        Dev<int32_t> bpos(1);
+        check(cudaMemset(pooled.p, 0, prows * 4), "zero");
+        check(cudaMemset(dead.p, 0, IDXD * 4), "zero");
+        check(cudaMemset(tail.p, 0, trows * 4), "zero");
+        check(cudaMemset(bpos.p, 0, 4), "zero");
+        raw.put(std::vector<float>((size_t) NB2 * IDXD, 0.25f));
+        const basalt::kernels::QsaIndexerBuffers bufs{tail.p, dead.p, pooled.p, bpos.p};
+        const basalt::kernels::RopeScaling sc;
+        auto call = [&](const basalt::kernels::QsaShapes& sh, int64_t n, int64_t p0, int32_t pos_base,
+                        int64_t max_cells, cudaStream_t st) {
+            basalt::kernels::native_qsa_indexer_append_batch(raw.p, n, p0, pos_base, dw_kn.p, EPS, bufs, sh,
+                                                             max_cells, sc, st);
+        };
+        auto takes = [&](const char* what, const std::function<void()>& f) {
+            std::string got;
+            try { f(); } catch (const std::invalid_argument& e) { got = e.what(); }
+            require(what, got.empty(), got);
+            check(cudaStreamSynchronize(cs), "sync");
+        };
+        auto names = [&](const char* what, const std::function<void()>& f, const std::string& want) {
+            std::string got;
+            try { f(); got = "<accepted, nothing to read>"; } catch (const std::invalid_argument& e) { got = e.what(); }
+            require(what, got.find(want) != std::string::npos, got);
+            check(cudaStreamSynchronize(cs), "sync");
+        };
+        takes("the plain batch is accepted", [&] { call(S, NB2, 0, 0, MC2, cs); });
+        takes("a batch that ends exactly at the capacity is accepted",
+              [&] { call(S, NB2, MC2 - NB2, 0, MC2, cs); });
+        takes("an empty batch returns before the contract (no stream needed)",
+              [&] { call(S, 0, 0, 0, 0, nullptr); });
+        names("an un-carved state's capacity is named by what it broke",
+              [&] { call(S, NB2, 0, 0, 0, cs); }, "the batch ends past the capacity");
+        names("  ... and the zero capacity is in the message", [&] { call(S, NB2, 0, 0, 0, cs); }, "limit 0");
+        {
+            basalt::kernels::QsaShapes Sw = S;
+            Sw.idx_dim = S.idx_dim + 1;
+            names("a key width of another copy is named", [&] { call(Sw, NB2, 0, 0, MC2, cs); },
+                  "indexer key width is not this copy's");
+        }
+        names("a position base off the block grid is named", [&] { call(S, NB2, 0, 1, MC2, cs); },
+              "position base is not a whole number of blocks");
+        names("a negative batch start is named", [&] { call(S, NB2, -1, 0, MC2, cs); }, "negative batch start");
         check(cudaStreamDestroy(cs), "csd");
     }
 

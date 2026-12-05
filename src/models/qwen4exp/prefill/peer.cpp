@@ -49,7 +49,7 @@ void Prefill::set_stage(int64_t layer_begin, int64_t layer_end, Prefill* next) {
 static PeerShare::Dims share_dims(int64_t Tp, int64_t G, const MmqPlan& mp) {
     PeerShare::Dims d;
     d.n_embd = N;
-    d.n_ff = 640;
+    d.n_ff = FF;
     d.group_bytes = peer_down_at(mp) + MMQ_GROUP * mp.d_max + MMQ_TAIL + MMQ_SCALES;
     d.act_bytes = mmq::q8_bytes(Tp, N);
     d.max_tokens = (int) Tp;

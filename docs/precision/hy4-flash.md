@@ -103,6 +103,18 @@ The base was built with FP32's epsilon in the llama.cpp port's Engram gate ([bel
 base (sha abab2c9f…, base PPL 18.572) kept bf16's. The tables below that were measured against it (`--kv fp8`, the output
 head, the lossy routing flags) compare their rows with each other, not with the table above.
 
+### Hybrid K-quant packs
+
+Measured against the FP32-epsilon base (`hy4flash-bf16-base.kld`, base PPL 18.4162, 100 chunks, 25,500 rows, T 1, `--kv fp8`,
+dual 16 GB Blackwell split):
+
+| Pack | Disk | RAM loaded (tot.) | Mean KLD | Median KLD | p99 KLD | Top-1 | Mean `\|dlogp\|` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 25L-Q6_K / 16L-NVFP4 | 169.6 GiB | 100.0 GiB (107.2) | 0.13973 | 0.01590 | 2.4752 | 89.29% | 0.21104 |
+| 25L-Q5_K / 16L-Q4_K-Q5_K | 159.7 GiB | 91.0 GiB (98.2) | 0.14435 | 0.01673 | 2.4083 | 88.86% | 0.21779 |
+| Official NVFP4 (above) | 147.8 GiB | 77.8 GiB (85.4) | 0.209 | - | ~3.21 | 86.14% | - |
+| 25L-Q4_K / 16L-Q3_K | 139.7 GiB | 71.0 GiB (78.2) | 0.23735 | 0.03671 | 3.7949 | 85.08% | 0.32346 |
+
 ### The Engram gate's epsilon
 
 The gate norms the stream and the key with FP32's machine epsilon, as Maya and Strata do. bf16's
