@@ -152,61 +152,6 @@ gemv_bf16_kernel(const uint16_t* __restrict__ w, const float* __restrict__ x, in
     gemv_bf16_row(w, x, in, out, row, g - row * n_tokens, y);
 }
 
-// Stage: output `row` across NT tokens (NT = 2..kMaxT), one warp. Reads each bf16 weight chunk once and accumulates
-// each token in the same chunk and lane order as gemv_bf16_row (bitwise identical).
-template <int NT>
-__device__ __forceinline__ void gemv_bf16_row_multi(const uint16_t* __restrict__ w, const float* __restrict__ x, int in,
-                                                    int out, int row, float* __restrict__ y) {
-    constexpr int kAhead = 2;
-    const int lane = threadIdx.x & 31, n8 = in / 8;
-    const uint4* wr = reinterpret_cast<const uint4*>(w + (size_t) row * in);
-    float acc[NT];
-#pragma unroll
-    for (int t = 0; t < NT; ++t) acc[t] = 0.f;
-    for (int c0 = lane; c0 < n8; c0 += 32 * kAhead) {
-        uint4 q[kAhead];
-#pragma unroll
-        for (int k = 0; k < kAhead; ++k) {
-            const int c = c0 + 32 * k;
-            if (c < n8) q[k] = wr[c];
-        }
-#pragma unroll
-        for (int k = 0; k < kAhead; ++k) {
-            const int c = c0 + 32 * k;
-            if (c >= n8) break;
-            const uint32_t u[4] = {q[k].x, q[k].y, q[k].z, q[k].w};
-            float wf[8];
-#pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                wf[2 * i] = __uint_as_float(u[i] << 16);
-                wf[2 * i + 1] = __uint_as_float(u[i] & 0xffff0000u);
-            }
-#pragma unroll
-            for (int t = 0; t < NT; ++t) {
-                const float* xt = x + (size_t) t * in + c * 8;
-                const float4 a = *reinterpret_cast<const float4*>(xt);
-                const float4 b = *reinterpret_cast<const float4*>(xt + 4);
-                acc[t] += wf[0] * a.x + wf[1] * a.y + wf[2] * a.z + wf[3] * a.w + wf[4] * b.x +
-                          wf[5] * b.y + wf[6] * b.z + wf[7] * b.w;
-            }
-        }
-    }
-#pragma unroll
-    for (int t = 0; t < NT; ++t) {
-        const float s = warp_sum(acc[t]);
-        if (lane == 0) y[(size_t) t * out + row] = s;
-    }
-}
-
-template <int NT>
-__global__ void __launch_bounds__(32 * kGemvWarps, 4)
-gemv_bf16_multi_kernel(const uint16_t* __restrict__ w, const float* __restrict__ x, int in, int out,
-                       float* __restrict__ y) {
-    const int row = blockIdx.x * kGemvWarps + (threadIdx.x >> 5);
-    if (row >= out) return;
-    gemv_bf16_row_multi<NT>(w, x, in, out, row, y);
-}
-
 inline cudaStream_t as_stream(void* s) { return static_cast<cudaStream_t>(s); }
 
 void check_launch(const char* what) {
@@ -1700,24 +1645,7 @@ void run_level2_tc(const IndexerArgs& a, const float* iq, const float* iw, const
 
 void gemv_bf16(const uint16_t* w, const float* x, int n_tokens, int in, int out, float* y, void* stream) {
     if (n_tokens < 1 || n_tokens > kMaxT || in % 8) throw std::invalid_argument("gemv_bf16: bad shape");
-    cudaStream_t s = as_stream(stream);
-    if (n_tokens >= 2 && out >= 2048) {
-        const dim3 grid((out + kGemvWarps - 1) / kGemvWarps);
-        const dim3 block(32 * kGemvWarps);
-        switch (n_tokens) {
-            case 2: gemv_bf16_multi_kernel<2><<<grid, block, 0, s>>>(w, x, in, out, y); break;
-            case 3: gemv_bf16_multi_kernel<3><<<grid, block, 0, s>>>(w, x, in, out, y); break;
-            case 4: gemv_bf16_multi_kernel<4><<<grid, block, 0, s>>>(w, x, in, out, y); break;
-            case 5: gemv_bf16_multi_kernel<5><<<grid, block, 0, s>>>(w, x, in, out, y); break;
-            case 6: gemv_bf16_multi_kernel<6><<<grid, block, 0, s>>>(w, x, in, out, y); break;
-            case 7: gemv_bf16_multi_kernel<7><<<grid, block, 0, s>>>(w, x, in, out, y); break;
-            case 8: gemv_bf16_multi_kernel<8><<<grid, block, 0, s>>>(w, x, in, out, y); break;
-            default: break;
-        }
-        check_launch("gemv_bf16");
-        return;
-    }
-    gemv_bf16_kernel<<<(out * n_tokens + kGemvWarps - 1) / kGemvWarps, 32 * kGemvWarps, 0, s>>>(
+    gemv_bf16_kernel<<<(out * n_tokens + kGemvWarps - 1) / kGemvWarps, 32 * kGemvWarps, 0, as_stream(stream)>>>(
         w, x, n_tokens, in, out, y);
     check_launch("gemv_bf16");
 }
