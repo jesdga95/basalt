@@ -748,17 +748,15 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
     // a window keeps drafts (scored tokens), then the anchor: the one kept token the rows may lack
     if (map_ != nullptr && !ctx_send(anchor, s, err)) return false;
     // a forked commit's rows: each layer's before the attention reads its ring; the commit first, whole, when the block
-    // writes cells of its session's rings that the commit writes too
-    bool forked = false, apart = true;
-    {
-        const std::lock_guard<std::mutex> lock(tail_mu_);
-        forked = c_pending_;
-        apart = tail_.sess != sess || cells_apart(tail_.pos, tail_.n, pos, B, cap_);
-    }
-    if (forked && !apart) {
-        if (!join(s)) { err = "dflash2: a draft could not wait for its commit"; return false; }
+    // writes cells of its session's rings that the commit writes too.  Forked, the draft holds tail_mu_ until its last
+    // layer's wait, so a read's settle finds the commit untouched or launched whole.
+    std::unique_lock<std::mutex> tail_lock(tail_mu_);
+    bool forked = c_pending_;
+    if (forked && tail_.sess == sess && !cells_apart(tail_.pos, tail_.n, pos, B, cap_)) {
+        if (!join_locked(s)) { err = "dflash2: a draft could not wait for its commit"; return false; }
         forked = false;
     }
+    if (!forked) tail_lock.unlock();
     cudaMemcpyAsync(x_ + N, mask_x_, (size_t) D1 * N * 4, cudaMemcpyDeviceToDevice, s);
     native_embed()->gather_dev(tok_, 1, x_, s);
     kernels::WindowSegs segs;
@@ -799,13 +797,8 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
         gs.causal = c_.causal;
         gs.min_pos = 0;
         if (forked) {   // the commit's rows in this layer's ring
-            bool ok = false;
-            {
-                const std::lock_guard<std::mutex> lock(tail_mu_);
-                ok = commit_tail(tail_, l + 1, cs_, true);
-            }
             // the commit stays pending: the next join waits for it or drains cs_ before lane 0 is reused
-            if (!ok || cudaStreamWaitEvent(s, c_layer_[(size_t) l], 0) != cudaSuccess) {
+            if (!commit_tail(tail_, l + 1, cs_, true) || cudaStreamWaitEvent(s, c_layer_[(size_t) l], 0) != cudaSuccess) {
                 err = "dflash2: a draft could not wait for its commit";
                 return false;
             }
@@ -860,8 +853,8 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
         kernels::add_scaled(x_, bh_, nullptr, (int64_t) B * N, s);
     }
     if (forked) {   // waited for its last layer
-        const std::lock_guard<std::mutex> lock(tail_mu_);
         c_pending_ = false;
+        tail_lock.unlock();
     }
     // rows 1 .. B - 1: the head's candidates, the selector's projection, one path through them
     wg::norm_pack(x_ + N, norm_, c_.eps, N, D1, act_, xn_, s);
@@ -922,6 +915,10 @@ bool Dflash2Drafter::commit_tail(Tail& t, int upto, cudaStream_t s, bool record)
 
 bool Dflash2Drafter::join(cudaStream_t s) {
     const std::lock_guard<std::mutex> lock(tail_mu_);
+    return join_locked(s);
+}
+
+bool Dflash2Drafter::join_locked(cudaStream_t s) {
     if (!c_pending_) return true;
     const bool ok = commit_tail(tail_, c_.layers, cs_, true) && cudaStreamWaitEvent(s, c_layer_.back(), 0) == cudaSuccess;
     // without the wait lane 0's buffers are free only once cs_ has drained; until then every lane 0 call fails here

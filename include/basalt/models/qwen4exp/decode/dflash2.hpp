@@ -219,6 +219,7 @@ private:
     bool c_pending_ = false;              // a forked commit no lane 0 stream has waited for
     // false: an event record or wait failed; join then clears the commit only once cs_ has drained
     bool join(cudaStream_t s);            // `s` (lane 0's caller) waits for a forked commit, its layers launched first
+    bool join_locked(cudaStream_t s);     // join with tail_mu_ held
     bool settle(int sess, cudaStream_t s);   // `s` (lane 1's) waits for a forked commit of session `sess`
     /// Commit `t`'s norm (first) and layers below `upto` on `s`; `record` (a forked commit): each layer's event after it,
     /// false when one was not recorded.
