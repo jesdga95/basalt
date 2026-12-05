@@ -388,12 +388,29 @@ class Job:
         self._report("hc8", len(data), time.time() - t)
 
 
+def refuse_macaq(paths: list[Path]) -> None:
+    """A MACaQ GGUF keeps its weights in a rotated basis (the per-input-channel scale in `*.pre_scale` tensors, the
+    block Hadamard in `macaq.hadamard_block`); the engine does not apply that transform, so a pack built from it
+    would load and serve wrong results. Refuse the source until it does (#333)."""
+    from gguf_reader import GGUFFile
+    for p in paths:
+        g = GGUFFile(p)
+        keys = sorted(k for k in g.metadata if k.startswith("macaq."))
+        scales = sorted(t.name for t in g.tensors if t.name.endswith(".pre_scale"))
+        if keys or scales:
+            found = ", ".join(keys + scales[:4]) + (f", and {len(scales) - 4} more" if len(scales) > 4 else "")
+            die(f"{p.name} is a MACaQ GGUF ({found}): its weights are rotated by a per-channel scale and a block "
+                f"Hadamard, which the engine does not apply yet, so a pack from it would serve wrong results")
+
+
 def source_paths(given) -> list[Path]:
     paths = [Path(p) for p in given]
     for p in paths:
         if not p.is_file():
             die(f"missing input: {p}")
-    return S.expand_shards(paths[0]) if len(paths) == 1 else paths
+    paths = S.expand_shards(paths[0]) if len(paths) == 1 else paths
+    refuse_macaq(paths)
+    return paths
 
 
 def convert(a) -> None:
