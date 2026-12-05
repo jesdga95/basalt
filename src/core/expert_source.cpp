@@ -543,6 +543,8 @@ bool FileExpertSource::plan_cache_complement(
     uint64_t bytes = 0;
     if (!detail::make_cache_complement_plan(n_layers_, n_expert_, layer_strides, primary_gpu_pairs,
                                             additional_gpu_pairs, offsets, bytes, err)) return false;
+    std::vector<uint8_t> outside(offsets.size());   // the experts no GPU tier holds
+    for (size_t i = 0; i < offsets.size(); ++i) outside[i] = offsets[i] != kNoComplement;
     const bool what_fits = budget_bytes == kResidentWhatFits;   // the soft mode's second try
     uint64_t budget_physical = 0;   // the RAM reading a budget was sized from (0: no budget)
     if (budget_bytes > 0) {
@@ -784,6 +786,9 @@ bool FileExpertSource::plan_cache_complement(
     complement_slice_at_.clear();
     complement_slice_dev_.clear();
     complement_bytes_ = bytes;
+    complement_whole_ = true;
+    for (size_t i = 0; i < outside.size(); ++i)
+        if (outside[i] && offsets[i] == kNoComplement) complement_whole_ = false;
     complement_offsets_ = std::move(offsets);
     ++places_gen_;
     complement_pinned_ = false;
