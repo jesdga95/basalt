@@ -36,7 +36,16 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
     if (owner.on_layer && LB == 0 && owner.next_ == nullptr) owner.on_layer(l, g.n_layers, T, p0);
     core::progress_at("reading the prompt (batched): layer", l, p0);   // a stall names layer and chunk
     const core::LayerView v(*m.wt, l);
-    if (l == std::max<int64_t>(LB, 1) && !ple_land()) return false;   // the PLE rows, read from layer 1 on
+    if (l == std::max<int64_t>(LB, 1)) {   // the PLE rows, read from layer 1 on
+        if (!ple_land()) return false;
+        if (ple_wait != nullptr) {   // their upload ran beside the layers before
+            if (cudaStreamWaitEvent(m.cs, ple_wait) != cudaSuccess) {
+                err = "prefill: the PLE rows' upload wait failed";
+                return false;
+            }
+            ple_wait = nullptr;
+        }
+    }
     if (l == 1 && LB == 0 && ple_on) copy_ahead(1);
     // ---- the PLE block at layer 1, token by token (its conv reads the previous tokens' rows)
     if (!ple_layer(l)) return false;

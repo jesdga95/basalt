@@ -51,7 +51,7 @@ bool Prefill::Run::ple_gather(int64_t c0, int buf, std::string& e) {
 }
 
 // the chunk's rows onto the device just before layer 1 reads them, and the next chunk's gather started
-bool Prefill::Run::Chunk::ple_land() {
+bool Prefill::Run::Chunk::ple_land(bool side) {
     if (!ple_pending) return true;
     ple_pending = false;
     const auto tp = Clock::now();
@@ -59,9 +59,13 @@ bool Prefill::Run::Chunk::ple_land() {
         err = ple_next_err;
         return false;
     }
-    if (cudaMemcpyAsync(m.ple_emb, m.ple_emb_host[ple_buf], (size_t) T * N * 4, cudaMemcpyHostToDevice, m.cs) !=
+    // (a pinned buffer only: a pageable copy stages through the host)
+    side = side && m.ple_go != nullptr && m.ple_pageable[ple_buf].empty();
+    cudaStream_t const up = side ? m.copy : m.cs;
+    if ((side && (cudaEventRecord(m.ple_go, m.cs) != cudaSuccess || cudaStreamWaitEvent(m.copy, m.ple_go) != cudaSuccess)) ||
+        cudaMemcpyAsync(m.ple_emb, m.ple_emb_host[ple_buf], (size_t) T * N * 4, cudaMemcpyHostToDevice, up) !=
             cudaSuccess ||
-        cudaEventRecord(m.ple_copied[ple_buf], m.cs) != cudaSuccess) {
+        cudaEventRecord(m.ple_copied[ple_buf], up) != cudaSuccess) {
         err = std::string("prefill: the PLE rows' upload failed: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }
@@ -75,6 +79,7 @@ bool Prefill::Run::Chunk::ple_land() {
             return run.ple_gather(c1, b, run.ple_next_err);
         });
     }
+    if (side) ple_wait = m.ple_copied[ple_buf];
     ple_buf ^= 1;
     if (m.warm.pending && m.warm.run_pos0 == pos0) {
         m.warm.pending = false;
