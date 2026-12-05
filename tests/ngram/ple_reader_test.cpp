@@ -604,6 +604,32 @@ int window_prefetch_check(const std::string& dir) {
             CHECK(direct.gather_batch(rows.data(), T, got.data(), err), "gather_batch: %s", err.c_str());
             same(rows, T, got, "window of single-token prefetches");
         }
+        {   // other tokens' reads still outstanding: the window's prefetch returns without waiting for them
+            const std::vector<uint32_t> other = rows_of(3), rows = rows_of(4);
+            std::vector<float> got(4 * k::NG_N_EMBD);
+            direct.set_injected_delay_us(200000);
+            for (size_t t = 0; t < 3; ++t) direct.prefetch_rows(other.data() + t * k::PLE_N_HEADS);
+            const double t0 = now_us();
+            direct.prefetch_batch(rows.data(), 4);
+            const double t_hint = now_us() - t0;
+            CHECK(t_hint < 50000, "prefetch_batch waited %.0f us for other tokens' reads", t_hint);
+            CHECK(direct.gather_batch(rows.data(), 4, got.data(), err), "gather_batch: %s", err.c_str());
+            direct.set_injected_delay_us(0);
+            same(rows, 4, got, "window after other tokens' outstanding reads");
+            // a partial match ([A, B] prefetched, window [A, C]) is not drained by the hint either
+            std::vector<uint32_t> ac = rows_of(2);
+            const std::vector<uint32_t> b = rows_of(1);
+            direct.set_injected_delay_us(200000);
+            direct.prefetch_rows(ac.data());
+            direct.prefetch_rows(b.data());
+            const double t1 = now_us();
+            direct.prefetch_batch(ac.data(), 2);
+            CHECK(now_us() - t1 < 50000, "prefetch_batch waited %.0f us on a partial match", now_us() - t1);
+            std::vector<float> got2(2 * k::NG_N_EMBD);
+            CHECK(direct.gather_batch(ac.data(), 2, got2.data(), err), "gather_batch: %s", err.c_str());
+            direct.set_injected_delay_us(0);
+            same(ac, 2, got2, "window after a partial match");
+        }
         {   // longer than the ring: read by gather_batch itself
             const size_t T = 65;
             const std::vector<uint32_t> rows = rows_of(T);
