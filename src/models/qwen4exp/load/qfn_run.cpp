@@ -286,7 +286,9 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             }
             // Q6_K experts run on the fast kernels only (decode-once grouped / device-planned tail, MMQ prefill, CPU
             // dot): a pair or shape outside them is refused rather than routed to a general path.
-            if ((f.gu_type == 14 || f.d_type == 14) &&
+            // The decode-once kernels hold 640-wide experts only; any other width runs every layer on the native grouped
+            // path, which takes Q6_K like the other K-quants, so the check applies to the 640-wide shape.
+            if ((f.gu_type == 14 || f.d_type == 14) && f.n_ff == 640 &&
                 (!basalt::kernels::dec_moe_formats_ok(f.gu_type, f.d_type, f.n_embd, f.n_ff, f.up_type) ||
                  !basalt::prefill::mmq::fits(f.gu_type, 2 * f.n_ff) || !basalt::prefill::mmq::fits(f.d_type, f.n_embd))) {
                 char msg[224];
