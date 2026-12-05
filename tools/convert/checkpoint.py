@@ -1668,44 +1668,7 @@ def _ck_mtp_expert_job(args):
 _E4M3_POS = E4M3[:0x7F].astype(np.float32)   # codes 0x00 .. 0x7e: the positive finite values, ascending
 
 
-def _bf16_rne_words(values: np.ndarray) -> np.ndarray:
-    bits = values.view(np.uint32)
-    upper = bits >> np.uint32(16)
-    return ((bits.astype(np.uint64) + np.uint64(0x7FFF) + (upper & np.uint32(1)).astype(np.uint64)) >> np.uint64(16)).astype(np.uint16)
-
-
-def _round_e4m3_rne(values: np.ndarray) -> np.ndarray:
-    magnitude = np.abs(values)
-    upper = np.minimum(np.searchsorted(_E4M3_POS, magnitude, side="left").astype(np.int16), 0x7E)
-    lower = np.maximum(upper - 1, 0)
-    lower_distance = magnitude - _E4M3_POS[lower]
-    upper_distance = _E4M3_POS[upper] - magnitude
-    choose_upper = (upper_distance < lower_distance) | ((upper_distance == lower_distance) & ((upper & 1) == 0))
-    words = np.where(choose_upper, upper, lower).astype(np.uint8)
-    return words | np.where(np.signbit(values), 0x80, 0).astype(np.uint8)
-
-
-def fp8_rows(host: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """FP32 rows [n][k] -> (E4M3FN codes [n][k], BF16 scale words [n]): the scale is the row's max |x| / 448 rounded to
-    BF16 (to nearest, ties to even), the codes x * (1 / scale) rounded to nearest, ties to even, clamped to +-448."""
-    if not np.isfinite(host).all():
-        raise S.ConvertError("FP8 rows: the source has NaN or infinity")
-    max_abs = np.max(np.abs(host), axis=1)
-    zero = max_abs == np.float32(0.0)
-    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
-        raw = (max_abs.astype(np.float64) / 448.0).astype(np.float32)
-    words = _bf16_rne_words(raw)
-    words[(words == 0) & ~zero] = np.uint16(1)
-    scale = (words.astype(np.uint32) << np.uint32(16)).view(np.float32)
-    reciprocal = np.zeros(scale.shape, np.float32)
-    reciprocal[~zero] = (1.0 / scale[~zero].astype(np.float64)).astype(np.float32)
-    normalized = (host.astype(np.float64) * reciprocal[:, None].astype(np.float64)).astype(np.float32)
-    codes = _round_e4m3_rne(np.clip(normalized, -448.0, 448.0).astype(np.float32))
-    codes[zero] = 0
-    return codes, words
-
-
-def _fp8_job(args):
+def _fp8_rows_job(args):
     srcs, ne0, row0, rows = args
     try:
         x = np.empty((rows, ne0), np.float32)   # rows [row0, row0 + rows) of the stacked matrices
@@ -1715,7 +1678,9 @@ def _fp8_job(args):
             if lo < hi:
                 x[lo - row0:hi - row0] = _source_rows(src, ne0, n, np.arange(lo - base, hi - base))
             base += n
-        codes, words = fp8_rows(x)
+        if not np.isfinite(x).all():
+            return "a non-finite value"
+        codes, words = fp8_row_quantize(x)
         return codes.tobytes(), words
     except Exception as e:   # noqa: BLE001 - reported by the writer
         return f"{type(e).__name__}: {e}"
@@ -1768,7 +1733,7 @@ class Fp8Rows:
             step = max(1, VALUES_PER_JOB // kin)
             jobs = ((srcs, kin, r, min(step, e["out"] - r)) for r in range(0, e["out"], step))
             words = []
-            for b in bounded_imap(pool, _fp8_job, jobs, depth):
+            for b in bounded_imap(pool, _fp8_rows_job, jobs, depth):
                 if isinstance(b, str):
                     raise S.ConvertError(f"{name}: {b}")
                 yield b[0]
