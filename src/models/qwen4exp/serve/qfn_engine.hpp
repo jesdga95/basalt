@@ -359,6 +359,10 @@ private:
     bool vis_set(int b, std::vector<VisImg> imgs, bool rows, std::string& e);
     void vis_select(int b);            ///< the prompt path reads the table rows of slot b (the current device and every stage's)
     void vis_unselect();
+    /// Moves every device's table pointer by `off` rows: the body of vis_select/vis_unselect, and the way the drafter's
+    /// prefill puts the base back while it captures (a capture bakes the pointer the kernels are given).
+    void vis_table_shift(int32_t off);
+    int32_t vis_sel_off_ = 0;          ///< the rows vis_select has moved the table by (0: the identity rows)
     std::vector<VisImg> vis_head_imgs(int b, int64_t pos) const;
     bool vis_attach(int64_t tokens, std::string& e);
     void vis_detach();
