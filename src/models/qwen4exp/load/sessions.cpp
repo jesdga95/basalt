@@ -419,7 +419,7 @@ int sessions(Context& context) {
     basalt::core::Dflash2Drafter dflash2;
     if (!o.dflash2.empty() && o.spec >= 2) {
         const basalt::core::OnDevice on(0);
-        if (!dflash2.load(srcs.dflash2, model_file.meta(), g, std::max(o.batch, 1),
+        if (!dflash2.load(srcs.dflash2, srcs.mtp_draft_vocab, model_file.meta(), g, std::max(o.batch, 1),
                           basalt::core::dflash2_weights_of(o.dflash2_weights), err)) {
             basalt::log::error("basalt generate", "%s%s", err.c_str(), vram_free_note().c_str());
             return 1;

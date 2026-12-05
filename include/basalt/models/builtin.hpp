@@ -4,4 +4,7 @@
 
 namespace basalt::models {
 void register_builtin_models();
+/// Registers the table of supported models with the model registry (register_builtin_models does it too); data only, so it
+/// needs none of the models built.
+void register_model_table();
 }

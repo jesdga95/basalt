@@ -80,6 +80,13 @@ void native_q8_planes_mmvq(const void* planes, const void* x_q8_1, float* y, int
 void native_q8_planes_mmvq_segments(const void* planes, int total_rows, const Q80Segments& seg, int n_in, int ncols,
                                     void* stream);
 
+// Q8_0 rows picked by id, on int8 tensor cores: y[j * n_rows + r] = weight row rows[r] (device ids) times column j, the
+// bits native_mmvq gives that row in exact mode at any column count; a negative id writes -inf. n_in a multiple of 32,
+// at least 1024. false (nothing launched) where the device has no int8 tensor cores or the row is shorter. The ids are
+// read before the launch waits for the kernel ahead of it (PDL): that kernel must not write them.
+bool native_q8_0_mmvq_rows(const void* weights, const int32_t* rows, const void* x_q8_1, float* y, int n_in, int n_rows,
+                           int ncols, void* stream);
+
 // native_q8_0_mmvq at one column with the weights read cache-streaming (first in line for L2 eviction): for a
 // matrix read once per use, so it does not push out what the kernels around it read again. The same bits.
 void native_q8_0_mmvq_stream(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, void* stream);

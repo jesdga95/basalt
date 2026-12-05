@@ -126,8 +126,8 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
             ngram_rows(&tokens[t], prev, 1, ss.ple.consts, ple_rows + t * PLE_N_HEADS);
             prev[0] = prev[1];
             prev[1] = tokens[t];
-            ss.ple.table->prefetch_rows(ple_rows + t * PLE_N_HEADS);
         }
+        ss.ple.table->prefetch_batch(ple_rows, (size_t) T);
     }
     std::atomic_thread_fence(std::memory_order_seq_cst);
     gm.mark(12);

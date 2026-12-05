@@ -55,19 +55,15 @@ READER_SQL = ("SELECT data FROM runs WHERE gen = (SELECT CAST(value AS INTEGER) 
 UPSERT_META = "INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value"
 
 
-# Models whose every pack has one quant: a row from a bench that could not read the quant off the pack's name says "unknown".
-QUANT_BY_MODEL = {"Qwen4-35B-A3B": "NVFP4"}
-
-
 def stored_row(row):
-    if row.get("quant") == "unknown" and row.get("model") in QUANT_BY_MODEL:
-        return {**row, "quant": QUANT_BY_MODEL[row["model"]]}
-    return row
+    """The row as the table stores it: the registry's label for a pack it could not identify is "Unknown", and a run file from
+    before that wrote it in lower case."""
+    return {**row, "quant": "Unknown"} if row.get("quant") == "unknown" else row
 
 
 def run_rows(runs):
-    """[(id, model, data)] for the (relative path, row) pairs of check_benchmarks.check_dir: data is the row as compact JSON,
-    its quant filled in for a model that has only one."""
+    """[(id, model, data)] for the (relative path, row) pairs of check_benchmarks.check_dir: data is the row as compact JSON
+    (stored_row's)."""
     return [(Path(rel).stem, row["model"], json.dumps(stored_row(row), ensure_ascii=False, separators=(",", ":"), allow_nan=False))
             for rel, row in runs]
 
