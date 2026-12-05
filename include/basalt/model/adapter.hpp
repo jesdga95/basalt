@@ -55,6 +55,7 @@ struct ModelDesc {
     /// ggml type id of the gate/up/down blobs of one routed expert, per layer (empty: read from the tensors).
     std::vector<int32_t> expert_gate_up_type;
     std::vector<int32_t> expert_down_type;
+    uint64_t state_identity = 0;   ///< immutable model settings that change persisted sequence state
 };
 
 /// A per-token side table read from storage (a per-layer embedding or an Engram table).

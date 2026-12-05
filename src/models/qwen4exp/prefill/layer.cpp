@@ -11,7 +11,13 @@
 namespace basalt::prefill {
 using namespace detail;
 
-bool Prefill::Run::Chunk::layer(int64_t l) {
+bool Prefill::Run::Chunk::layer(size_t step) {
+    step_i = step;
+    cur = &steps[step];
+    const int64_t l = cur->layer;
+    bool lr = false;
+    for (int target = 0; target < core::kLoopTargets; ++target)
+        lr = lr || core::loop_lora(*cur, target) != nullptr;
     core::progress_beat();   // the serve watchdog: a prompt chunk of 8192 tokens is still moving
     if (owner.on_layer && LB == 0 && owner.next_ == nullptr) owner.on_layer(l, g.n_layers, T, p0);
     core::progress_at("reading the prompt (batched): layer", l, p0);   // a stall names layer and chunk
@@ -20,6 +26,7 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
     if (l == 1 && LB == 0 && ple_on) copy_ahead(1);
     // ---- the PLE block at layer 1, token by token (its conv reads the previous tokens' rows)
     if (!ple_layer(l)) return false;
+    if (!loop_in()) return false;
     for (int half = 0; half < 2; ++half) {
         // ---- the hyper-connection read of this half
         const char* pre = half == 0 ? "hc_attn_" : "hc_ffn_";
@@ -40,9 +47,11 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
         // l - 1 are this layer's block input, so at their layer the fp32 rows too
         int tap = -1;
         for (size_t k = 0; half == 0 && k < owner.df_layers_.size() && owner.df_taps_ != nullptr; ++k)
-            if (owner.df_layers_[k] + 1 == l) tap = (int) k;
+            if (owner.df_layers_[k] + 1 == l && (!core::loop_runs(g, LB, LE) ||
+                (step > 0 && steps[step - 1].layer == owner.df_layers_[k] &&
+                 steps[step - 1].pass == core::loop_tap_pass(owner.df_layers_[k])))) tap = (int) k;
         up_mix(m.gemm, (const uint16_t*) wu->data, m.lo16, m.gated, m.R, m.grs, (const float*) wn->data,
-               half == 0 && tap < 0 ? nullptr : m.mixed, m.mixed_bf, m.mixed_h, T, m.cs);
+               half == 0 && tap < 0 && !lr ? nullptr : m.mixed, m.mixed_bf, m.mixed_h, T, m.cs);
         if (tap >= 0) {   // the chunk's last rows
             const int64_t nt = owner.dflash2_tap_rows(T);
             cudaMemcpy2DAsync(owner.df_taps_ + (size_t) tap * N, (size_t) owner.df_ld_ * sizeof(float),
@@ -61,9 +70,9 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
         // ---- the hyper-connection write of this half; fused with the next half's norm when nothing else
         // touches R in between (not the stage's last half, not before the PLE block of layer 1, not under a
         // control vector)
-        const int64_t nl = half == 0 ? l : l + 1;
+        const int64_t nl = half == 0 ? l : step + 1 < steps.size() ? steps[step + 1].layer : LE;
         const bool fuse = nl < LE && !(half == 1 && nl == 1 && ple_on) &&
-                          !(half == 1 && basalt::kernels::cvec().covers(l));
+                          !(half == 1 && basalt::kernels::cvec().covers(l)) && !(half == 1 && cur->materialize);
         const core::WeightRef* wnn = nullptr;
         if (fuse) {
             const core::LayerView vn(*m.wt, nl);
@@ -78,6 +87,12 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
         }
         if (half == 1 && basalt::kernels::cvec().covers(l))   // --control-vector-scaled
             basalt::kernels::cvec_apply(m.R, l, T, D, nullptr, 0, nullptr, 0, false, m.cs);
+        if (half == 1 && (cur->save_anchor || cur->save_mprev) &&   // the looped adapter's kept residuals
+            cudaMemcpyAsync(cur->save_anchor ? m.R_anchor : m.R_mprev, m.R, (size_t) T * D * sizeof(float),
+                            cudaMemcpyDeviceToDevice, m.cs) != cudaSuccess) {
+            err = "prefill: the looped adapter's residual copy";
+            return false;
+        }
     }
     return true;
 }
