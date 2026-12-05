@@ -379,6 +379,69 @@ bool QfnEngine::slot_copy_cells(int from, int to, int64_t positions, std::string
     return true;
 }
 
+// As slot_save_cells, with readers of the slot's buffers in place of copies.
+bool QfnEngine::slot_cells_source(int b, std::vector<basalt::core::ConversationKvSource>& kv, int64_t positions, std::string& e) {
+    solo_leave(e);
+    basalt::core::SessionState& u = slot_state(b);
+    if (!ver.wait_commit(e) || cudaDeviceSynchronize() != cudaSuccess) {
+        if (e.empty()) e = std::string("reading cells: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    kv.clear();
+    for (int64_t j = 0; j < u.qsa_alloc; ++j) {
+        kv.emplace_back();
+        if (!basalt::core::conversation_kv_source(kv.back(), u.qsa_states[u.qsa_ord0 + j], g, positions, true, e)) return false;
+    }
+    if (draft_cells()) {
+        kv.emplace_back();
+        if (batch_spec ? !mtp.store_source(b, positions, kv.back(), e)
+                       : !mtp.snapshot_main(e) || !basalt::core::conversation_kv_source(kv.back(), mtp.kv_state(), g, positions, false, e))
+            return false;
+    }
+    return true;
+}
+
+// As slot_restore_cells, each layer's bytes copied in as the read delivers them.
+bool QfnEngine::slot_restore_cells_read(int b, const std::vector<basalt::core::ConversationKv>& shapes,
+                                        basalt::core::ConversationKvRead& kv, int64_t positions, std::string& e) {
+    solo_leave(e);
+    basalt::core::SessionState& u = slot_state(b);
+    const size_t layers = (size_t) u.qsa_alloc + (draft_cells() ? 1 : 0);
+    if (shapes.size() != layers || kv.layers() != layers) { e = "cells of another layout"; return false; }
+    if (const Result r = slot_kv_back(b, positions); !r.ok()) {
+        e = r.message;
+        return false;
+    }
+    if (cudaDeviceSynchronize() != cudaSuccess) {
+        e = std::string("restoring cells: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    std::vector<basalt::core::ConversationKvTarget> to;
+    for (int64_t j = 0; j < u.qsa_alloc; ++j) to.push_back({&u.qsa_states[u.qsa_ord0 + j], true});
+    // the draft layer's cells come in through the main sequence, then into the slot's store
+    if (draft_cells()) {
+        if (!mtp.use_main(e)) return false;
+        to.push_back({&mtp.kv_state(), false});
+    }
+    for (size_t j = 0; j < layers; ++j) {
+        std::array<uint64_t, 5> payload{};
+        for (int p = 0; p < 5; ++p) payload[(size_t) p] = kv.bytes(j, p);
+        if (!basalt::core::conversation_kv_validate(shapes[j], payload, *to[j].state, g, positions, to[j].include_index, e))
+            return false;
+    }
+    if (!basalt::core::conversation_kv_restore(kv, to, g, positions, e)) return false;
+    if (draft_cells()) {   // as slot_restore_cells: the main sequence holds the image's cells from its held_from
+        mtp.restored_main(positions, shapes.back().held_from);
+        if (batch_spec && !mtp.copy_store(mtp.main_store(), b, positions, e)) return false;
+    }
+    if (cudaDeviceSynchronize() != cudaSuccess) {
+        e = std::string("restoring cells: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    if (df_on) dflash2.forget_before(b, 0);
+    return true;
+}
+
 void QfnEngine::slot_set_history(int b, const int32_t* tokens, int64_t n) {
     { std::string e; solo_leave(e); }
     basalt::core::SessionState& u = slot_state(b);
