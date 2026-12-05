@@ -53,10 +53,14 @@ bool dense_w8a8_supported(int n_in, int ncols, int n_out0, int n_out1, const voi
 void dense_w8a8(const void* w0, float* y0, int n_out0, const void* w1, float* y1, int n_out1, const void* x_q8_1, int n_in,
                 int ncols, void* stream);
 
-/// The W8A8 head: a Q8_0 matrix (rows of n_in values, 34-byte blocks) to a row-scaled int8 plane (codes, then FP32 row scales),
-/// and y[t * n_out + r] = row r . column t of a q8_1 window (any ncols up to the scratch's) against that plane.
+/// The W8A8 head: y[t * n_out + r] = row r . column t of the window's int8 plane (w8a8_quantize on `x_q8_1`) against the
+/// pack's row-scaled int8 head (codes, then FP32 row scales).
+/// The window's activation rows (n_in floats each) quantized once to a per-token int8 plane kept for `key` (the q8_1
+/// buffer the projections name); dense_w8a8 and w8a8_head read that plane.
+float* w8a8_rows(const void* key);   // float rows (up to 1024 x 8192) kept beside `key`'s plane
+void w8a8_quantize(const float* x, const void* key, int n_in, int ncols, void* stream);
+/// The bytes of a row-scaled int8 plane of n_out rows of n_in.
 std::size_t w8a8_plane_bytes(long long n_out, int n_in);
-void w8a8_from_q80(const void* q80_rows, int n_in, long long n_out, void* plane, void* stream);
 void w8a8_head(const void* plane, int n_in, int n_out, const void* x_q8_1, int ncols, float* y, void* stream);
 
 /// The 16-byte aligned `bytes` at w into L2 (bulk prefetches), as a kernel on the stream that lets the next kernel in

@@ -940,6 +940,50 @@ class DenseInt8:
                 "only_copy": only, "from": "the checkpoint's projections as stored", "tensors": self.tensors}
 
 
+class HeadInt8:
+    """The `head_i8` section: the output head as int8 rows for the engine's W8A8 head GEMM, rounded once from the
+    checkpoint's BF16 lm_head (never from the Q8_0 copy). Codes [vocab][in] row-major, I8_ALIGN-aligned, then one FP32
+    scale per row: amax / 127 of the row, the codes rounded against it to nearest, ties to even, clamped to +-127."""
+
+    SECTION = "head_i8"
+
+    def __init__(self, ck: "Checkpoint"):
+        if "lm_head.weight" not in ck.t:
+            raise S.ConvertError("the checkpoint has no lm_head.weight")
+        p, off, dt, shape, _ = ck.t["lm_head.weight"]
+        if dt != "BF16" or len(shape) != 2:
+            raise S.ConvertError(f"lm_head.weight is {dt} {shape}; the int8 head reads a BF16 matrix")
+        self.src = {"kind": "bf16", "path": str(p), "off": off}
+        self.n, self.k = int(shape[0]), int(shape[1])
+        self.scales_offset = self.k * self.n + (-(self.k * self.n)) % I8_ALIGN
+        end = self.scales_offset + 4 * self.n
+        self.total = end + (-end) % I8_ALIGN
+
+    def chunks(self, pool, depth: int = 64):
+        step = max(1, VALUES_PER_JOB // self.k)
+        jobs = ((self.src, self.k, self.n, r, min(step, self.n - r), None, 0, 0, (0, 0, 0), "fp32")
+                for r in range(0, self.n, step))
+        scales = []
+        for b in bounded_imap(pool, _i8_job, jobs, depth):
+            if isinstance(b, str):
+                raise S.ConvertError(f"lm_head.weight: {b}")
+            yield b[0]
+            scales.append(b[1])
+        sq = np.concatenate(scales).astype("<f4")
+        pad = self.scales_offset - self.k * self.n
+        sc = sq.tobytes()
+        end = self.scales_offset + len(sc)
+        yield b"\0" * pad + sc + b"\0" * ((-end) % I8_ALIGN)
+
+    def record(self) -> dict:
+        return {"section": self.SECTION, "bytes": self.total, "in": self.k, "out": self.n, "align": I8_ALIGN,
+                "scales_offset": self.scales_offset, "scale": "fp32",
+                "codes": "int8 [out][in] row-major, the rows of the checkpoint's lm_head.weight",
+                "scales": "fp32 [out]: amax / 127 of each row; the codes rounded against it to nearest, ties to even, "
+                          "clamped to +-127",
+                "from": "the checkpoint's BF16 lm_head.weight, rounded once"}
+
+
 def _source_rows(src, ne0, ne1, rows: np.ndarray) -> np.ndarray:
     """Rows `rows` of a checkpoint matrix [ne1, ne0] as float32, decoding its MXFP8, FP8 or NVFP4 codes."""
     kind = src["kind"]

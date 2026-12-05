@@ -482,7 +482,8 @@ int sessions(Context& context) {
     }
     if (!multi_gpu) {   // a layer split's head is on its last stage
         const auto head_t0 = std::chrono::steady_clock::now();
-        if (!native_head.load(o.native_shards, g.n_embd, n_vocab, *context.reads, err)) {
+        if (!native_head.load(o.native_shards, g.n_embd, n_vocab, *context.reads, err) ||
+            !native_head.load_i8(*context.model_file, *context.reads, err)) {
             basalt::log::error("basalt generate", "%s%s", err.c_str(), vram_free_note().c_str());
             return 1;
         }

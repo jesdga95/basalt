@@ -323,6 +323,56 @@ def splice_dense_i8(a) -> None:
     print(f"done: {len(job.rows)} sections, {out.stat().st_size / (1 << 30):.3f} GiB, {time.time() - job.t0:.1f} s -> {out}")
 
 
+def splice_head_i8(a) -> None:
+    """--head-i8 --splice BASE --checkpoint DIR --out PACK: BASE (a qwen4exp pack built from DIR) with the head_i8
+    section added: the output head as int8 rows rounded once from DIR's BF16 lm_head. Every other section is copied byte
+    for byte; BASE is never touched."""
+    import multiprocessing
+    import checkpoint as C
+    src, out = Path(a.splice), Path(a.out)
+    if not src.is_file():
+        die(f"missing input: {src}")
+    if out.exists() and not a.force:
+        die(f"{out} exists (use --force to overwrite)")
+    base = ModelFile(str(src))
+    meta = json.loads(base.read("meta"))
+    if C.HeadInt8.SECTION in base.sections or meta.get("head_i8"):
+        die(f"{src} has an int8 head already")
+    try:
+        hd = C.HeadInt8(C.Checkpoint(a.checkpoint))
+    except S.ConvertError as e:
+        die(str(e))
+    partial, w = S.stage_pack(out)
+    job = Job(w)
+    ok = False
+    try:
+        with multiprocessing.Pool(a.workers) as pool:
+            print("writing sections:", flush=True)
+            for name in base.names():
+                if name == "meta":
+                    continue
+                off, size = base.section(name)
+                job.file(name, src, off, size)
+                if w.entries[-1][3] != base.sections[name][2]:
+                    die(f"section {name}: the copy's SHA-256 differs from {src}'s")
+            job.chunks(hd.SECTION, hd.chunks(pool), hd.total)
+        meta["head_i8"] = hd.record()
+        job.bytes("meta", json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        w.close()
+        ok = True
+    except S.ConvertError as e:
+        die(str(e))
+    finally:
+        if not ok:
+            try:
+                w.f.close()
+            except OSError:
+                pass
+            partial.unlink(missing_ok=True)
+    S.publish_pack(partial, out, a.force)
+    print(f"done: {len(job.rows)} sections, {out.stat().st_size / (1 << 30):.3f} GiB, {time.time() - job.t0:.1f} s -> {out}")
+
+
 def dspark_record(path: Path) -> dict:
     return {"section": "dspark/gguf", "bytes": path.stat().st_size, "architecture": "dflash"}
 
@@ -1353,6 +1403,9 @@ def main():
                          "both: beside their other copies (with --into PACK --undo-dir DIR, added to a qwen4exp pack "
                          "built from the same checkpoint); only: in place of the layers' Q6_K/Q8_0 projections (the "
                          "indexer's BF16 q and k, the draft layer's Q8_0 and the hyper-connections' BF16 copies stay)")
+    ap.add_argument("--head-i8", action="store_true",
+                    help="with --splice PACK, --checkpoint DIR and --out: PACK plus the head_i8 section (the output head "
+                         "as int8 rows, one FP32 scale per row, rounded once from DIR's BF16 lm_head)")
     ap.add_argument("--splice", metavar="PACK.basalt",
                     help="with --dense-i8 only, --checkpoint DIR and --out: PACK (built from DIR, without an int8 copy) "
                          "with the int8 copy in place of the layers' Q6_K/Q8_0 projections; the rest of gguf keeps its "
@@ -1410,6 +1463,12 @@ def main():
     if a.experts_mxfp8 and (not a.checkpoint or a.sections_from):
         ap.error("--experts-mxfp8 goes with a gemma4 --checkpoint")
     a.trunk_bf16 = (a.trunk == "bf16")
+    if a.splice and a.head_i8:
+        if a.dense_i8 or not a.checkpoint or not a.out or a.into or a.undo_dir or a.roll_back or a.dspark \
+                or a.dfly or a.drafter or a.gguf or a.sections_from:
+            ap.error("--head-i8 --splice takes --checkpoint and --out")
+        splice_head_i8(a)
+        return
     if a.splice:
         if a.dense_i8 != "only" or not a.checkpoint or not a.out or a.into or a.undo_dir or a.roll_back or a.dspark \
                 or a.dfly or a.drafter or a.gguf or a.sections_from:

@@ -7,6 +7,7 @@
 
 namespace basalt::core {
 class LoadPlan;
+class ModelFile;
 
 /// Opt-in native output projection. Uploads unchanged GGUF blocks once at startup and owns its
 /// activation scratch. The normal canonical head remains available for numerical A/B comparisons.
@@ -22,6 +23,9 @@ public:
 
     /// Allocates the head and queues its rows' read in `reads` (the caller's pass places them).
     bool load(const std::vector<std::string>& shards, int64_t n_in, int64_t n_out, LoadPlan& reads, std::string& err);
+    /// The pack's head_i8 section (int8 rows rounded once from the BF16 head) into the W8A8 plane; after `load`. A pack
+    /// without the section leaves i8() null.
+    bool load_i8(const ModelFile& mf, LoadPlan& reads, std::string& err);
     /// Once the rows have landed: the forms some kernels read are made from them (a Q8_0 head's bit planes, a Q6_K
     /// head's 2-bit copy).
     bool finish(std::string& err);
@@ -40,8 +44,8 @@ public:
     const void* vproxy() const { return vproxy_; }
     /// A Q8_0 head held as bit planes (q80_vhead.hpp): weights() is in that layout for every reader.
     bool planes() const { return planes_; }
-    /// A Q8_0 head's row-scaled int8 copy for the W8A8 verify head (prefill/i8_gemm.hpp's plane): codes [n_out][n_in]
-    /// then FP32 row scales; null when it did not fit.
+    /// The pack's row-scaled int8 head for the W8A8 verify head (prefill/i8_gemm.hpp's plane): codes [n_out][n_in]
+    /// then FP32 row scales; null without the pack's head_i8 section.
     const void* i8() const { return i8_; }
 
 private:
