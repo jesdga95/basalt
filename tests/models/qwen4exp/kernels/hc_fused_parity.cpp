@@ -195,7 +195,7 @@ int main(int argc, char** argv) {
             K::fused_gr_read_multi(a, T, x.xn, s);
             if (router) {
                 K::bf16_gemv_fp32_mmvf_multi(x.mix, N, dwr, x.logits, NE, N, NE, T, s);
-                K::native_router_top10_multi(x.logits, x.ids, x.w, T, s);
+                K::native_router_multi(x.logits, x.ids, x.w, T, 512, 10, s);
             }
         } else {
             K::HcFusedArgs a;

@@ -128,7 +128,7 @@ class OpenAI(Base):
 
     def chat(self, **extra):
         return self.post("/v1/chat/completions", {"model": "basalt", "messages": [{"role": "user", "content": "2+2?"}],
-                                                  "max_tokens": 400, "tools": FN, **extra})
+                                                  "max_tokens": 600, "tools": FN, **extra})
 
     def call_of(self, code, b, stream):
         """-> (finish_reason, [(name, arguments)], reasoning)"""
@@ -222,7 +222,7 @@ class Anthropic(Base):
     THINKING = {"thinking": {"type": "enabled", "budget_tokens": 1024}}
 
     def msg(self, **extra):
-        return self.post("/v1/messages", {"model": "basalt", "max_tokens": 400, "tools": AN,
+        return self.post("/v1/messages", {"model": "basalt", "max_tokens": 600, "tools": AN,
                                           "messages": [{"role": "user", "content": "2+2?"}], **extra})
 
     def blocks(self, code, b, stream):
@@ -283,7 +283,7 @@ class Anthropic(Base):
 
 class Responses(Base):
     def resp(self, **extra):
-        return self.post("/v1/responses", {"model": "basalt", "input": "2+2?", "max_output_tokens": 400, "tools": RS,
+        return self.post("/v1/responses", {"model": "basalt", "input": "2+2?", "max_output_tokens": 600, "tools": RS,
                                            **extra})
 
     def calls(self, code, b):
@@ -368,7 +368,7 @@ class Inkling2Forcing(unittest.TestCase):
         httpd = serve(svc, port=0)
         try:
             body = {"model": "basalt", "messages": [{"role": "user", "content": "2+2?"}],
-                    "max_tokens": 400, "tools": FN, "tool_choice": tool_choice}
+                    "max_tokens": 600, "tools": FN, "tool_choice": tool_choice}
             if effort is not None:
                 body["reasoning_effort"] = effort
             req = urllib.request.Request(f"http://127.0.0.1:{httpd.server_address[1]}/v1/chat/completions",

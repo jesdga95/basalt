@@ -29,14 +29,14 @@ struct Win {
 }  // namespace
 
 Result check_batch(ModelSession* const* ss, int n, const std::vector<int32_t>& prompt, int steps, int64_t n_vocab, BatchCheck& out) {
-    if (n < 2) return {Status::Error, "the batch check needs at least two sessions (--batch 2)"};
+    if (n < 2) return {Status::Error, "the batch check needs at least two sessions (--max-running 2)"};
     const int cap = ss[0]->batch_rows();
     if (cap <= 0) return {Status::Error, "this model's sessions do not batch (batch_rows 0)"};
     const int skip = 7;
     if ((int64_t) prompt.size() < (int64_t) skip * n + 8) return {Status::Error, "the batch check needs a longer prompt"};
     // every session ready to run, as the serve engine readies its slots, then each session's prompt from its own start
     for (int i = 0; i < n; ++i)
-        if (Result r = ss[i]->prepare(); !r.ok()) return r;
+        if (Result r = ss[i]->kv_back((int64_t) prompt.size() + steps + 64); !r.ok() || !(r = ss[i]->prepare()).ok()) return r;
     std::vector<std::vector<int32_t>> seq((size_t) n);
     for (int i = 0; i < n; ++i) {
         std::vector<int32_t>& s = seq[(size_t) i];
@@ -115,14 +115,14 @@ Result check_batch(ModelSession* const* ss, int n, const std::vector<int32_t>& p
 }
 
 Result check_mixed(ModelSession* const* ss, int n, const std::vector<int32_t>& prompt, int64_t n_vocab, BatchCheck& out) {
-    if (n < 3) return {Status::Error, "the mixed-step check needs at least three sessions (--batch 3)"};
+    if (n < 3) return {Status::Error, "the mixed-step check needs at least three sessions (--max-running 3)"};
     const int cap = ss[0]->batch_rows();
     const int chunk = ss[0]->prefill_window_rows();
     if (cap <= 0 || chunk <= 0) return {Status::Error, "this model's sessions do not batch or read no prompt chunks"};
     const int skip = 7;
     if ((int64_t) prompt.size() < (int64_t) skip * n + 8) return {Status::Error, "the mixed-step check needs a longer prompt"};
     for (int i = 0; i < n; ++i)
-        if (Result r = ss[i]->prepare(); !r.ok()) return r;
+        if (Result r = ss[i]->kv_back((int64_t) prompt.size() + 256); !r.ok() || !(r = ss[i]->prepare()).ok()) return r;
     // the long prompt: two and a half chunks and a few rows, so its read ends in a part chunk
     std::vector<int32_t> lp;
     while ((int) lp.size() < 2 * chunk + chunk / 2 + 3) lp.insert(lp.end(), prompt.begin(), prompt.end());

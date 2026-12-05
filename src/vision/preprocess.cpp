@@ -201,6 +201,8 @@ Image resize_bicubic(const Image& s, int ow, int oh) {
     d.h = oh;
     const bool hx = ow != s.w, hy = oh != s.h;
     if (hx && hy) {
+        // horizontal pass first, as torchvision's resize (the processors' own) and Pillow up to 12.3 do; Pillow 13 runs
+        // the vertical pass first when the height shrinks by more than twice what the width does
         const auto mid = resample_x(s.rgb.data(), s.w, s.h, ow, make_taps(s.w, ow));
         d.rgb = resample_y(mid.data(), ow, oh, make_taps(s.h, oh));
     } else if (hx) {
@@ -225,7 +227,7 @@ void normalize_planar(const Image& c, std::vector<float>& out) {
     const size_t n = (size_t) c.w * c.h;
     out.resize(n * 3);
     for (size_t i = 0; i < n; ++i)
-        for (int ch = 0; ch < 3; ++ch) out[ch * n + i] = ((float) c.rgb[i * 3 + ch] / 255.0f - 0.5f) / 0.5f;
+        for (int ch = 0; ch < 3; ++ch) out[ch * n + i] = ((float) c.rgb[i * 3 + ch] - 127.5f) / 127.5f;
 }
 
 void patchify(const std::vector<float>& planar, Size canvas, const Geometry& g, std::vector<float>& out) {

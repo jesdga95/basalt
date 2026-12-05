@@ -98,6 +98,8 @@ public:
     bool armed() const { return armed_; }
     /// Whether the armed share holds `expert` in a scratch slot (fetch).
     bool fetched(int64_t expert) const;
+    /// Non-blocking check whether the armed share's peer PCIe fetch copies are still in flight.
+    bool fetch_busy() const;
     /// Copies `bytes` at `src` (pinned host memory) into a free scratch slot for `expert`, over this card's own link on a
     /// stream of its own; the slot, or null when none is free.  The armed share's next `raise` plans the expert's entries
     /// where kind is 3, and `run_fetched` queues them behind the copies.
@@ -113,6 +115,9 @@ public:
     static uint64_t device_overhead_bytes(int64_t n_embd, int64_t n_ff);
     /// The least scratch a tier opens with, for a model whose experts need more than the native kernels (before any open).
     static void set_min_scratch(size_t bytes);
+    /// The most entries (rows x routed experts) a launch takes, for a model whose wide windows use the tier (before any open); never less than the default.
+    static void set_capacity(int64_t entries);
+    static int64_t capacity();
     bool valid() const { return device_ >= 0; }
     int device() const { return device_; }
 

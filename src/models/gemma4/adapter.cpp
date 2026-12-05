@@ -127,7 +127,7 @@ public:
     // <turn|> ends a reply (<eos> the text, <|tool_response> a tool call's turn), <|turn> opens a turn, runs of <|image|>
     // hold a picture's rows.
     model::TokenNames token_names() const override {
-        return {{"<turn|>", "<eos>", "<|tool_response>"}, "<|turn>", "<|image|>", "<|video|>", "model"};
+        return {{"<turn|>", "<eos>", "<|tool_response>"}, "<|turn>", "<|image|>", "<|video|>", "model", ""};
     }
 
 private:

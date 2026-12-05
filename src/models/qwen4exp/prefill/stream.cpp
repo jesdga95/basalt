@@ -93,9 +93,12 @@ bool Prefill::Run::Chunk::start_stream() {
             const core::OnDevice od(m.device);
             PinnedCopyDecision pinned_copy;
             for (size_t idx = 0; idx < seq.size(); ++idx) {
-                while (idx >= a_consumed.load(std::memory_order_acquire) + (size_t) m.ring) {
-                    if (a_stop.load(std::memory_order_acquire)) return;
-                    std::this_thread::yield();
+                if (idx >= a_consumed.load(std::memory_order_acquire) + (size_t) m.ring) {
+                    (void) cudaStreamQuery(m.copy);
+                    while (idx >= a_consumed.load(std::memory_order_acquire) + (size_t) m.ring) {
+                        if (a_stop.load(std::memory_order_acquire)) return;
+                        std::this_thread::yield();
+                    }
                 }
                 const StreamEntry& en = seq[idx];
                 const int sl = (int) (idx % (size_t) m.ring);
@@ -125,6 +128,8 @@ bool Prefill::Run::Chunk::start_stream() {
                 }
                 // Preserve the ring dependency even when routing proves the copy is unnecessary.
                 cudaEventRecord(m.copied[sl], m.copy);
+                // Flush the copy stream periodically so queued copies and their events reach the compute stream.
+                if ((idx & 15) == 15 || idx + 1 == seq.size() || en.job >= 0) (void) cudaStreamQuery(m.copy);
                 m.stage_live[sl] = true;
                 iss_ms += ms_since(th);
                 if (!skip) ++iss_streamed;

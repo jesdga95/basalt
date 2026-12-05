@@ -6,6 +6,8 @@ static initializers of every object (they run before main). So the check fails o
 instruction (EVEX prefix) in either of those. A function that tests MSVC's `__isa_available` before
 its vector loop is already guarded by the compiler and passes. Usage: check_isa_isolation.py BUILD_DIR [--list]
 """
+import concurrent.futures
+import os
 import pathlib
 import re
 import shutil
@@ -72,13 +74,14 @@ def main(argv=None):
         return 1
     tool = disassembler()
     bad = 0
-    for obj in objs:
-        dedicated = is_dedicated_avx512(obj)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=os.cpu_count() or 4) as pool:
         try:
-            hits = scan(tool, obj)
+            results = list(pool.map(lambda o: (o, scan(tool, o)), objs))
         except RuntimeError as e:
             print(f"error: {e}", file=sys.stderr)
             return 1
+    for obj, hits in results:
+        dedicated = is_dedicated_avx512(obj)
         for sym, (n, first) in hits.items():
             wrong = not dedicated or bool(STATIC_INIT.match(sym))
             if wrong or listing:

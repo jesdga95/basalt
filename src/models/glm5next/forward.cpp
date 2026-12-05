@@ -1392,14 +1392,14 @@ bool GlmForward::mlp(int layer, const float* normed, int T, std::string& err) {
     // that is its model's gate.
     ra.gate = kernels::RouterGate::Sigmoid;
     kernels::router(normed, gate, bias, T, ra, s->rlogits, s->rids, s->rweights, session_.stream());
-    // A prompt chunk: the experts batched per expert on the cards (prompt_moe.hpp), the ids read on the host to group
-    // the pairs; the weights stay on the card for the sum.
+    // A prompt chunk: the experts batched per expert on the cards (prompt_moe.hpp), the ids read on the host on a
+    // non-blocking stream while the shared expert runs on the main stream; the weights stay on the card for the sum.
     if (prompt_ && T > kExpertRows && layer != mtp_layer()) {
-        if (!pin_rows(T, err) ||
-            !ck(cudaMemcpyAsync(h_ids_, s->rids, (size_t) T * K * sizeof(int32_t), cudaMemcpyDeviceToHost,
-                                session_.stream()), "expert ids", err) ||
-            !ck(cudaStreamSynchronize(session_.stream()), "expert ids", err) ||
-            !shared_rows(layer, normed, T, clamp_shexp, err) ||
+        if (!pin_rows(T, err) || !prompt_->start_ids(s->rids, h_ids_, T, err)) return false;
+        const bool shared_ok = shared_rows(layer, normed, T, clamp_shexp, err);
+        std::string wait_err;
+        const bool wait_ok = prompt_->wait_ids(shared_ok ? err : wait_err);
+        if (!shared_ok || !wait_ok ||
             !prompt_->routed(layer, T, normed, h_ids_, s->rweights, clamp_exp, s->ffn_out, err))
             return false;
         add_shared(T);
@@ -1465,7 +1465,7 @@ bool GlmForward::mlp(int layer, const float* normed, int T, std::string& err) {
             }
         core::ExpertTier::Lookup lk;
         if (!tier->lookup(tlayer, uniq, nu, lk, err)) return false;
-        const int n_fetched = tier->fetch(tlayer, lk);   // the pinned misses the card's link copies in
+        const int n_fetched = tier->fetch(tlayer, lk, use);   // the pinned misses the card's link copies in
         // The peer's plan, raised before its rows are needed and before the pool starts: entry t * K + k of the block,
         // 0 not its expert, 2 one of the experts it holds, 3 one the tier is copying into its scratch slots. A pick
         // the router dropped has no source at all, so the peer is told nothing about it.

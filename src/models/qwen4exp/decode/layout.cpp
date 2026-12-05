@@ -1,4 +1,5 @@
 // src/models/qwen4exp/decode/layout.cpp - the shape checks.  See the header for why this exists.
+#include <cstring>
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 
 #include <cstdio>
@@ -56,6 +57,10 @@ bool check_one(const WeightTable& t, const ModelGeometry& g, int64_t layer, std:
         {"hc_ffn_down.weight", g.hc_dim(), g.hc_lr, false, false},
         {"hc_ffn_up.weight", g.hc_lr, g.hc_dim(), false, false},
         {"hc_ffn_inject.weight", g.hc_dim(), g.hc, false, false},
+        // the dense feed-forward, EVERY layer of a dense model
+        {"ffn_gate.weight", g.n_embd, g.n_ff, false, false},
+        {"ffn_up.weight", g.n_embd, g.n_ff, false, false},
+        {"ffn_down.weight", g.n_ff, g.n_embd, false, false},
         // MoE, EVERY layer
         {"ffn_gate_inp.weight", g.n_embd, g.n_expert, false, false},
         {"ffn_gate_shexp.weight", g.n_embd, g.n_ff, false, false},
@@ -78,7 +83,12 @@ bool check_one(const WeightTable& t, const ModelGeometry& g, int64_t layer, std:
         {"indexer.q_proj.weight", g.n_embd, g.idx_q_heads * g.idx_key_dim, true, false},
         {"indexer.k_proj.weight", g.n_embd, g.idx_key_dim, true, false},
     };
+    // (a dense model has the first and none of the routed block's tensors)
+    auto dense_only = [](const char* name) { return std::strncmp(name, "ffn_", 4) == 0 && !std::strstr(name, "exps") &&
+                                                    !std::strstr(name, "inp") && !std::strstr(name, "shexp"); };
+    auto routed_only = [](const char* name) { return std::strstr(name, "inp") || std::strstr(name, "shexp"); };
     for (const Want2& w : want2) {
+        if (g.dense() ? routed_only(w.suffix) : dense_only(w.suffix)) continue;
         if (w.qsa_only && !qsa) continue;
         if (w.gdn_only && qsa) continue;
         const WeightRef* r = v.get(w.suffix);
@@ -106,6 +116,7 @@ bool check_one(const WeightTable& t, const ModelGeometry& g, int64_t layer, std:
         {"indexer.k_norm.weight", g.idx_key_dim, WeightKind::F32, true, false},
     };
     for (const Want1& w : want1) {
+        if (g.dense() && routed_only(w.suffix)) continue;
         if (w.qsa_only && !qsa) continue;
         if (w.gdn_only && qsa) continue;
         const WeightRef* r = v.get(w.suffix);

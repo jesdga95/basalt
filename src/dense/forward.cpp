@@ -289,7 +289,7 @@ kernels::KvInt8 mtp_cells(const SessionState& st) {
 }
 
 void win_attn(Model& m, const Layer& L, uint16_t* kc, uint16_t* vc, int T, int64_t pos, cudaStream_t s,
-              kernels::KvInt8 q8 = {}, kernels::KvFar far_kv = {}) {
+              kernels::KvInt8 q8 = {}, kernels::KvFar far_kv = {}, const uint32_t* tree_mask = nullptr) {
     const Geometry& g = m.g;
     WindowScratch& b = m.ws;
     const int H = g.n_embd;
@@ -303,12 +303,12 @@ void win_attn(Model& m, const Layer& L, uint16_t* kc, uint16_t* vc, int T, int64
     const bool k5 = q8.k8v5;
     const bool gated = on_wg(L.o.type) && !k5;
     kernels::gqa_decode_attn(b.qo, kc, vc, g.n_head, g.n_kv, pos, T, b.attn, m.o.max_context, gated ? nullptr : b.ao, s, b.pos0, q8,
-                             gated ? b.qfull : nullptr, gated ? (uint16_t*) b.xq : nullptr, far_kv);
+                             gated ? b.qfull : nullptr, gated ? (uint16_t*) b.xq : nullptr, far_kv, tree_mask);
     if (k5) kernels::kv8_rotate_rows(b.ao, (int64_t) T * g.n_head, s);
     win_attn_out(m, L, T, s, k5);
 }
 
-void win_gdn(Model& m, SessionState& st, const Layer& L, int gi, int T, cudaStream_t s) {
+void win_gdn(Model& m, SessionState& st, const Layer& L, int gi, int T, cudaStream_t s, const int32_t* tree_parent = nullptr) {
     const Geometry& g = m.g;
     WindowScratch& b = m.ws;
     const int H = g.n_embd, C = g.conv_channels();
@@ -321,6 +321,7 @@ void win_gdn(Model& m, SessionState& st, const Layer& L, int gi, int T, cudaStre
     a.h = b.rec_h + (size_t) gi * kBatch * C;
     a.gate = b.rec_gate + (size_t) gi * kBatch * g.gdn_v_heads;
     a.beta = b.rec_beta + (size_t) gi * kBatch * g.gdn_v_heads;
+    a.tree_parent = tree_parent;
     if (on_wg(L.out.type)) a.y16 = (uint16_t*) b.xq;   // the out product's rows
     if (T == 1 && st.gdn_alt) a.state_out = st.gdn_alt + (size_t) gi * st.gdn_floats;   // the state after the row
     kernels::dec_gdn_rec(a, T, s);
@@ -808,7 +809,7 @@ void window_layers(Model& m, int rows, float* dacc, LayerFn layer, cudaStream_t 
 
 // The window's work on the device, all of it from device inputs (tokens, positions, rows, first cell), so it can be
 // captured once per row count and replayed at any position.
-void window_body(Model& m, SessionState& st, int T, int64_t pos) {
+void window_body(Model& m, SessionState& st, int T, int64_t pos, const kernels::DraftTree* tree = nullptr) {
     const Geometry& g = m.g;
     const Weights& w = m.wd;
     WindowScratch& b = m.ws;
@@ -819,10 +820,11 @@ void window_body(Model& m, SessionState& st, int T, int64_t pos) {
     window_layers(m, T, st.dacc, [&](int il) {
         const Layer& L = w.layers[(size_t) il];
         if (L.kind == Mixer::Gdn) {
-            win_gdn(m, st, L, m.gdn_index[(size_t) il], T, s);
+            win_gdn(m, st, L, m.gdn_index[(size_t) il], T, s, tree ? tree->parent : nullptr);
         } else {
             const int ai = m.attn_index[(size_t) il];
-            win_attn(m, L, st.kc[(size_t) ai], st.vc[(size_t) ai], T, pos, s, st.kq[(size_t) ai], st.far_kv[(size_t) ai]);
+            win_attn(m, L, st.kc[(size_t) ai], st.vc[(size_t) ai], T, pos, s, st.kq[(size_t) ai], st.far_kv[(size_t) ai],
+                     tree ? tree->mask : nullptr);
         }
         win_ffn(m, L, T, s);
     }, s);
@@ -838,7 +840,8 @@ namespace {
 
 // One card's window: its inputs uploaded, then its graph for T rows (the first window of T rows runs as launched, then is
 // captured for the next ones).  `tokens` null: the card takes its rows from the other (a split's second card).
-bool launch_window(Model& m, SessionState& st, const int32_t* tokens, int T, int64_t pos, const int32_t* pos3, std::string& err) {
+bool launch_window(Model& m, SessionState& st, const int32_t* tokens, int T, int64_t pos, const int32_t* pos3,
+                   std::string& err, const kernels::DraftTree* tree = nullptr) {
     WindowScratch& b = m.ws;
     const cudaStream_t s = st.stream;
     auto cuda_fail = [&](const char* what, cudaError_t e) {
@@ -856,7 +859,7 @@ bool launch_window(Model& m, SessionState& st, const int32_t* tokens, int T, int
     // a one-row window writes the other state buffer (st.alt_ready); the graph is the one of the buffer in use
     st.alt_ready = T == 1 && st.gdn_alt != nullptr;
     st.rec_row = 0;   // a lone window's GDN rows from the window scratch's first row
-    cudaGraphExec_t& wg = st.wg[st.gdn != st.gdn_first ? 1 : 0][T];
+    cudaGraphExec_t& wg = (tree ? st.tree_wg : st.wg)[st.gdn != st.gdn_first ? 1 : 0][T];
     if (wg) {
         if (const cudaError_t e = cudaGraphLaunch(wg, s); e != cudaSuccess) return cuda_fail("dense window graph", e);
         return cuda_ok("dense window", err);
@@ -866,13 +869,13 @@ bool launch_window(Model& m, SessionState& st, const int32_t* tokens, int T, int
     // the card to idle) while a wait holds the card.
     const bool split = m.hand != nullptr;
     if (!split) {
-        window_body(m, st, T, pos);
+        window_body(m, st, T, pos, tree);
         if (!cuda_ok("dense window", err)) return false;
     }
     cudaGraph_t graph = nullptr;
     if (const cudaError_t e = cudaStreamBeginCapture(s, cudaStreamCaptureModeRelaxed); e != cudaSuccess)
         return cuda_fail("dense window capture", e);
-    window_body(m, st, T, pos);
+    window_body(m, st, T, pos, tree);
     const cudaError_t ec = cudaStreamEndCapture(s, &graph);
     const cudaError_t ei = ec == cudaSuccess ? cudaGraphInstantiate(&wg, graph, 0) : ec;
     if (ei != cudaSuccess) {
@@ -899,14 +902,14 @@ void lower_flags(SplitHand& h) {
 }  // namespace
 
 bool forward_window(Model& m, SessionState& st, const int32_t* tokens, int T, int64_t pos, const int32_t* pos3,
-                    std::string& err) {
+                    std::string& err, const kernels::DraftTree* tree) {
     if (m.split) {   // the later cards' graphs first: each waits for the residual from the card before it
         lower_flags(*m.hand);
         if (m.split_model->hand != nullptr && m.split_model->hand != m.hand) lower_flags(*m.split_model->hand);
         const core::OnDevice on(m.split_dev);
-        if (!forward_window(*m.split_model, *st.peer, nullptr, T, pos, pos3, err)) return false;
+        if (!forward_window(*m.split_model, *st.peer, nullptr, T, pos, pos3, err, tree)) return false;
     }
-    return launch_window(m, st, tokens, T, pos, pos3, err);
+    return launch_window(m, st, tokens, T, pos, pos3, err, tree);
 }
 
 namespace {
@@ -956,6 +959,7 @@ void batch_attn(Model& m, const Layer& L, int ai, const BatchSeg* segs, int S, i
         as[k].pos_dev = p0;
         as[k].q8 = c.q8;
         as[k].far_kv = c.far_kv;
+        as[k].tree_mask = segs[k].tree ? segs[k].tree->mask : nullptr;
         row += T;
     }
     kernels::attn_qk_prepare_segs(b.qfull, b.k, b.v, L.q_norm, L.k_norm, g.eps, g.rope, b.pos, g.n_head, g.n_kv, b.qo, ps, s);
@@ -1056,7 +1060,7 @@ void stage_batch(Model& m, const BatchSeg* segs, int S, const int32_t* tokens, c
         st.alt_ready = false;   // the batch recurrence leaves its state to the commit, but a one-row segment's
         st.state_written = T == 1 && m.n_gdn > 0;   // state, which it writes in place (the commit keeps the conv history)
         tab.pos0[k] = (int32_t) segs[k].pos;
-        tab.first[k] = {st.gdn, rows, 0, T, T, k, (int32_t) segs[k].pos};
+        tab.first[k] = {st.gdn, rows, 0, T, T, k, (int32_t) segs[k].pos, segs[k].tree ? segs[k].tree->parent : nullptr};
         const size_t C = (size_t) m.g.conv_channels(), HV = (size_t) m.g.gdn_v_heads;
         if (m.n_gdn > 0) tab.sdst[k] = {b.rec_qkv + rows * C, b.rec_h + rows * C, b.rec_gate + rows * HV, b.rec_beta + rows * HV};
         st.rec_row = rows;
@@ -1273,21 +1277,43 @@ bool block_ctx_window(Model& m, SessionState& st, int n, int64_t pos, std::strin
     const cudaStream_t s = st.stream;
     const int H = m.g.n_embd;
     if (m.ws_done) cudaStreamWaitEvent(s, m.ws_done, 0);
-    const int32_t bounds[2] = {0, n};
+    const int32_t bounds[2] = {0, n}, first[2] = {(int32_t) pos, 0};
     cudaMemcpyAsync(b.bounds, bounds, sizeof bounds, cudaMemcpyHostToDevice, s);
+    cudaMemcpyAsync(b.pos0, first, sizeof first, cudaMemcpyHostToDevice, s);
     int32_t p3[kWindow * 3];
     for (int t = 0; t < n; ++t) p3[t * 3] = p3[t * 3 + 1] = p3[t * 3 + 2] = (int32_t) (pos + t);
     cudaMemcpyAsync(b.bpos, p3, (size_t) n * 3 * sizeof(int32_t), cudaMemcpyHostToDevice, s);
     bool all_wg = on_wg(bd.layers[0].k.type);
     for (const BlockDrafter::Layer& D : bd.layers)
         all_wg = all_wg && D.k.type == bd.layers[0].k.type && D.v.type == bd.layers[0].k.type;
-    const void* xq = wnorm(m, st.dacc, bd.hidden_norm, all_wg ? nullptr : b.xn, bd.layers[0].k.type, H, n, bd.eps, s);
     const kernels::RopeSpec rope = block_rope(bd);
-    for (size_t l = 0; l < bd.layers.size(); ++l) {
-        const BlockDrafter::Layer& D = bd.layers[l];
-        prod_group(m, all_wg ? nullptr : b.xn, xq, D.k.type, {{&D.k, b.bk}, {&D.v, b.bv}}, n, s);
-        kernels::attn_qk_prepare(nullptr, b.bk, b.bv, nullptr, D.k_norm, bd.eps, rope, b.bpos, n, 0, bd.n_kv, nullptr,
-                                 st.dk[l], st.dv[l], pos, s, bd.head_dim, false, st.dctx_cap);
+    auto run_body = [&]() {
+        kernels::PdlScope pdl(true, true);
+        const void* xq = wnorm(m, st.dacc, bd.hidden_norm, all_wg ? nullptr : b.xn, bd.layers[0].k.type, H, n, bd.eps, s);
+        for (size_t l = 0; l < bd.layers.size(); ++l) {
+            const BlockDrafter::Layer& D = bd.layers[l];
+            prod_group(m, all_wg ? nullptr : b.xn, xq, D.k.type, {{&D.k, b.bk}, {&D.v, b.bv}}, n, s);
+            kernels::attn_qk_prepare(nullptr, b.bk, b.bv, nullptr, D.k_norm, bd.eps, rope, b.bpos, n, 0, bd.n_kv, nullptr,
+                                     st.dk[l], st.dv[l], pos, s, bd.head_dim, false, st.dctx_cap, b.pos0);
+        }
+    };
+    cudaGraphExec_t& ge = st.bctx_wg[n];
+    if (ge) {
+        if (cudaGraphLaunch(ge, s) != cudaSuccess) return cuda_ok("block drafter context graph", err) && false;
+        if (m.ws_done) cudaEventRecord(m.ws_done, s);
+        return cuda_ok("block drafter context", err);
+    }
+    run_body();
+    if (!cuda_ok("block drafter context", err)) return false;
+    cudaGraph_t graph = nullptr;
+    if (cudaStreamBeginCapture(s, cudaStreamCaptureModeRelaxed) == cudaSuccess) {
+        run_body();
+        if (cudaStreamEndCapture(s, &graph) == cudaSuccess && cudaGraphInstantiate(&ge, graph, 0) == cudaSuccess) {
+            cudaGraphDestroy(graph);
+        } else {
+            if (graph) cudaGraphDestroy(graph);
+            ge = nullptr;
+        }
     }
     if (m.ws_done) cudaEventRecord(m.ws_done, s);
     return cuda_ok("block drafter context", err);
@@ -1309,7 +1335,8 @@ bool block_draft_batch(Model& m, SessionState* const* sts, const int32_t* anchor
     WindowScratch& b = m.ws;
     const cudaStream_t s = stream ? stream : sts[0]->stream;
     const int H = g.n_embd, AQ = bd.n_head * bd.head_dim, KV = bd.n_kv * bd.head_dim;
-    const int groups = H / bd.conv_group;
+    const bool has_conv = bd.conv_group > 0;
+    const int groups = has_conv ? H / bd.conv_group : 0;
     // session k's rows: r0[k] .. r0[k] + widths[k] - 1
     int r0[kBatch + 1] = {};
     for (int k = 0; k < S; ++k) {
@@ -1341,6 +1368,14 @@ bool block_draft_batch(Model& m, SessionState* const* sts, const int32_t* anchor
     cudaMemcpyAsync(b.bounds, bounds, sizeof bounds, cudaMemcpyHostToDevice, s);
     cudaMemcpyAsync(b.tok, tok, (size_t) R * sizeof(int32_t), cudaMemcpyHostToDevice, s);
     cudaMemcpyAsync(b.bpos, p3, (size_t) R * 3 * sizeof(int32_t), cudaMemcpyHostToDevice, s);
+    const bool use_tree0 = S == 1 && bd.sel_u_scale != nullptr && sts[0]->dtree != nullptr && sts[0]->dgreedy;
+    const bool can_capture = S == 1 && on_wg(m.w.head.type) && bd.window >= m.o.max_context && sts[0]->dctx_from == 0 &&
+                             widths[0] == bd.block && sts[0]->dtemp == 0.0f;
+    if (can_capture) {
+        const int32_t first[2] = {(int32_t) pos[0], 0};
+        cudaMemcpyAsync(b.pos0, first, sizeof first, cudaMemcpyHostToDevice, s);
+    }
+    auto run_body = [&](bool captured) {
     kernels::PdlScope pdl(true, true);   // after the uploads: each product stages its weights during the kernel before
     embed_rows(m, b.tok, R, s);
     const kernels::RopeSpec rope = block_rope(bd);
@@ -1353,10 +1388,15 @@ bool block_draft_batch(Model& m, SessionState* const* sts, const int32_t* anchor
     };
     for (size_t l = 0; l < bd.layers.size(); ++l) {
         const BlockDrafter::Layer& D = bd.layers[l];
-        // attention, its input and output through the dynamic convolution
-        prod(m, D.conv_a, wnorm(m, b.x, D.attn_norm, b.xn, D.conv_a.type, H, R, bd.eps, s), b.dyn, R, s);
-        conv(b.xn, b.dyn, D.conv_a.rows, D.base_a);
-        prod_group(m, b.bh, wact(m, b.bh, D.q.type, H, R, s), D.q.type, {{&D.q, b.bq}, {&D.k, b.bk}, {&D.v, b.bv}}, R, s);
+        // attention, optionally through the dynamic convolution (DFlash 2)
+        if (has_conv) {
+            prod(m, D.conv_a, wnorm(m, b.x, D.attn_norm, b.xn, D.conv_a.type, H, R, bd.eps, s), b.dyn, R, s);
+            conv(b.xn, b.dyn, D.conv_a.rows, D.base_a);
+            prod_group(m, b.bh, wact(m, b.bh, D.q.type, H, R, s), D.q.type, {{&D.q, b.bq}, {&D.k, b.bk}, {&D.v, b.bv}}, R, s);
+        } else {
+            const void* aq = wnorm(m, b.x, D.attn_norm, b.xn, D.q.type, H, R, bd.eps, s);
+            prod_group(m, b.xn, aq, D.q.type, {{&D.q, b.bq}, {&D.k, b.bk}, {&D.v, b.bv}}, R, s);
+        }
         kernels::GqaWindowSeg gs[kernels::kWindowSegsMax];
         int64_t cells = 0;
         for (int k = 0; k < S; ++k) {
@@ -1365,7 +1405,7 @@ bool block_draft_batch(Model& m, SessionState* const* sts, const int32_t* anchor
             const int B = widths[k];
             kernels::attn_qk_prepare(b.bq + q0 * AQ, b.bk + q0 * KV, b.bv + q0 * KV, D.q_norm, D.k_norm, bd.eps, rope,
                                      b.bpos + q0 * 3, B, bd.n_head, bd.n_kv, b.bqo + q0 * AQ, st.dk[l], st.dv[l], pos[k], s,
-                                     bd.head_dim, false, st.dctx_cap);
+                                     bd.head_dim, false, st.dctx_cap, captured ? b.pos0 : nullptr);
             gs[k].k_cache = st.dk[l];
             gs[k].v_cache = st.dv[l];
             gs[k].pos0 = pos[k];
@@ -1374,20 +1414,34 @@ bool block_draft_batch(Model& m, SessionState* const* sts, const int32_t* anchor
             gs[k].window = bd.window;
             gs[k].cap = st.dctx_cap;
             gs[k].min_pos = std::clamp<int64_t>(st.dctx_from, 0, pos[k]);   // context below dctx_from is gone
+            gs[k].pos_dev = captured ? b.pos0 : nullptr;
             cells = std::max<int64_t>(cells, st.dctx_cap);
         }
         // every block's attention in one launch (a drafter's rows: the launch shape may differ from a lone block's)
         kernels::gqa_window_attn_segs(b.bqo, bd.n_head, bd.n_kv, bd.head_dim, gs, S, b.battn, cells, b.bao, s, true);
         prod(m, D.o, wact(m, b.bao, D.o.type, AQ, R, s), b.tmp, R, s);
-        conv(b.tmp, b.dyn + 2 * groups, D.conv_a.rows, D.base_a + 2 * H);
-        kernels::add_scaled(b.x, b.bh, nullptr, (int64_t) R * H, s);
+        if (has_conv) {
+            conv(b.tmp, b.dyn + 2 * groups, D.conv_a.rows, D.base_a + 2 * H);
+            kernels::add_scaled(b.x, b.bh, nullptr, (int64_t) R * H, s);
+        } else {
+            kernels::add_scaled(b.x, b.tmp, nullptr, (int64_t) R * H, s);
+        }
         // the FFN, likewise
-        prod(m, D.conv_f, wnorm(m, b.x, D.ffn_norm, b.xn, D.conv_f.type, H, R, bd.eps, s), b.dyn, R, s);
-        conv(b.xn, b.dyn, D.conv_f.rows, D.base_f);
-        prod_swiglu(m, D.gate, D.up, b.bh, wact(m, b.bh, D.gate.type, H, R, s), b.h, R, s);
+        if (has_conv) {
+            prod(m, D.conv_f, wnorm(m, b.x, D.ffn_norm, b.xn, D.conv_f.type, H, R, bd.eps, s), b.dyn, R, s);
+            conv(b.xn, b.dyn, D.conv_f.rows, D.base_f);
+            prod_swiglu(m, D.gate, D.up, b.bh, wact(m, b.bh, D.gate.type, H, R, s), b.h, R, s);
+        } else {
+            const void* fq = wnorm(m, b.x, D.ffn_norm, b.xn, D.gate.type, H, R, bd.eps, s);
+            prod_swiglu(m, D.gate, D.up, b.xn, fq, b.h, R, s);
+        }
         prod(m, D.down, wact(m, b.h, D.down.type, D.gate.rows, R, s), b.tmp, R, s);
-        conv(b.tmp, b.dyn + 2 * groups, D.conv_f.rows, D.base_f + 2 * H);
-        kernels::add_scaled(b.x, b.bh, nullptr, (int64_t) R * H, s);
+        if (has_conv) {
+            conv(b.tmp, b.dyn + 2 * groups, D.conv_f.rows, D.base_f + 2 * H);
+            kernels::add_scaled(b.x, b.bh, nullptr, (int64_t) R * H, s);
+        } else {
+            kernels::add_scaled(b.x, b.tmp, nullptr, (int64_t) R * H, s);
+        }
     }
     // slots 1 .. B-1 of each block: the head's candidates, then one path through them
     // the head over the vocabulary's first rows only (a BPE vocabulary's ids run roughly by frequency): its picks there
@@ -1424,14 +1478,43 @@ bool block_draft_batch(Model& m, SessionState* const* sts, const int32_t* anchor
         const size_t h0 = skip0 ? 0 : q0 + 1;
         const int B = widths[k];
         kernels::row_logprobs(b.hl + h0 * (size_t) nv, B - 1, nv, b.tok + q0 + 1, bd.top_k, b.blp, b.lp_scratch, s);
-        kernels::CandidateDraw draw;
-        draw.temperature = sts[k]->dtemp;
-        draw.seed = sts[k]->dseed;
-        draw.pos0 = pos[k] + 1;
-        draw.q_ids = sts[k]->dq_ids;
-        draw.q_p = sts[k]->dq_p;
-        kernels::candidate_path(b.blp, kernels::kLogprobStride, bd.top_k, b.bsel + h0 * (size_t) bd.rank, bd.pred, bd.succ, bd.rank,
-                                sts[k]->win_tok, B - 1, sts[k]->dids, sts[k]->dconf, draw, s);
+        if (bd.sel_u_scale != nullptr && sts[k]->dtree != nullptr && sts[k]->dgreedy) {
+            kernels::candidate_tree(b.blp, kernels::kLogprobStride, bd.top_k, b.bsel + h0 * (size_t) bd.rank, bd.pred,
+                                    bd.succ, bd.rank, sts[k]->win_tok, B - 1, std::clamp(m.o.spec, 2, kWindow), sts[k]->dtree, s, bd.sel_u_scale,
+                                    bd.sel_c_scale);
+        } else {
+            kernels::CandidateDraw draw;
+            draw.temperature = sts[k]->dtemp;
+            draw.seed = sts[k]->dseed;
+            draw.pos0 = pos[k] + 1;
+            draw.q_ids = sts[k]->dq_ids;
+            draw.q_p = sts[k]->dq_p;
+            kernels::candidate_path(b.blp, kernels::kLogprobStride, bd.top_k, b.bsel + h0 * (size_t) bd.rank, bd.pred, bd.succ, bd.rank,
+                                    sts[k]->win_tok, B - 1, sts[k]->dids, sts[k]->dconf, draw, s, bd.sel_u_scale, bd.sel_c_scale);
+        }
+    }
+    };
+    if (can_capture) {
+        cudaGraphExec_t& ge = sts[0]->bd_wg[use_tree0 ? 1 : 0];
+        if (ge) {
+            if (cudaGraphLaunch(ge, s) != cudaSuccess) return cuda_ok("block drafter graph", err) && false;
+            if (m.ws_done) cudaEventRecord(m.ws_done, s);
+            return cuda_ok("block drafter", err);
+        }
+        run_body(true);
+        if (!cuda_ok("block drafter", err)) return false;
+        cudaGraph_t graph = nullptr;
+        if (cudaStreamBeginCapture(s, cudaStreamCaptureModeRelaxed) == cudaSuccess) {
+            run_body(true);
+            if (cudaStreamEndCapture(s, &graph) == cudaSuccess && cudaGraphInstantiate(&ge, graph, 0) == cudaSuccess) {
+                cudaGraphDestroy(graph);
+            } else {
+                if (graph) cudaGraphDestroy(graph);
+                ge = nullptr;
+            }
+        }
+    } else {
+        run_body(false);
     }
     if (m.ws_done) cudaEventRecord(m.ws_done, s);
     return cuda_ok("block drafter", err);

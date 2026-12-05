@@ -411,6 +411,7 @@ int enqueue_fp4_group(F4& f, F4Run& r, Bufs& b, const Layer& L, const float* x_d
     for (size_t j0 = 0; j0 < n; j0 += GROUP) {
         const int ngx = (int) std::min<size_t>(GROUP, n - j0);
         fp4::Group g;
+        g.n_embd = N; g.ff = FF;
         g.n = ngx;
         for (int q = 0; q < ngx; ++q) g.blob[q] = blob[(size_t) L.order[j0 + (size_t) q]];
         g.bounds_host = L.bh.data() + j0;
@@ -568,6 +569,7 @@ bool edge_activations(const std::vector<std::vector<uint8_t>>& host, const std::
         F4Run r(RK);
         ck(cudaMemsetAsync(dm.p, 0xff, dm.bytes, s), "clr");
         fp4::Group g;
+        g.n_embd = N; g.ff = FF;
         g.n = 1;
         g.blob[0] = blob[0];
         g.bounds_host = L.bh.data();
@@ -913,6 +915,7 @@ void bench(cudaStream_t s) {
             for (int e0 = 0; e0 < E; e0 += fp4::kMaxBatch) {
                 const int n = std::min(fp4::kMaxBatch, E - e0);
                 fp4::Batch fb;
+                fb.n_embd = N; fb.ff = FF;
                 fb.n = n;
                 for (int i = 0; i < n; ++i) fb.blob[i] = blob[(size_t) (e0 + i)];
                 fb.bounds = bounds_dev.as<int32_t>() + e0;
