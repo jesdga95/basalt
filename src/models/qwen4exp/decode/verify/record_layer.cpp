@@ -14,6 +14,7 @@
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
 #include "basalt/models/qwen4exp/kernels/mid_chain.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/models/qwen4exp/kernels/cvec.hpp"
 #include "basalt/kernels/gdn_window.hpp"
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
@@ -34,6 +35,17 @@
 
 namespace basalt::core {
 using namespace verify_detail;
+
+// --exp hc_pf_next: a read ends by pulling the next read's int8-row w_down and w_up into L2 (the weights are constant data), so
+// the next read's dependent hops run against L2 rather than DRAM
+static void hc_pf_next(basalt::kernels::HcFusedArgs& h, const WeightRef* wd, const WeightRef* wu) {
+    static const bool on = basalt::core::exp_flag("hc_pf_next", 0) != 0;
+    if (!on || wd == nullptr || wu == nullptr || wd->i8 == nullptr || wu->i8 == nullptr) return;
+    const size_t db = (size_t) wd->ne0 * (size_t) wd->ne1, ub = (size_t) wu->ne0 * (size_t) wu->ne1;
+    if ((const char*) wd->i8_scales != (const char*) wd->i8 + db || (const char*) wu->i8_scales != (const char*) wu->i8 + ub) return;
+    h.pf[1] = wd->i8; h.pf_bytes[1] = db + (size_t) wd->ne1 * 4;
+    h.pf[2] = wu->i8; h.pf_bytes[2] = ub + (size_t) wu->ne1 * 4;
+}
 
 // pre(l, group): up to the ring
 bool Verifier::WindowRecorder::pre(int64_t l) {
@@ -211,6 +223,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
                                v_.qs_[0] != nullptr;
             }
             h.pf[0] = wn[1]->data; h.pf_bytes[0] = (size_t) HC * N * sizeof(float);
+            hc_pf_next(h, wd[1], wu[1]);
             hc_fused_read(h, cs);
         } else {
             gr_read_group(0, pending, v_.inj2_, v_.inj_);
@@ -314,6 +327,10 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             if (l + 1 < g.n_layers) next_norm = LayerView(wt, l + 1).get("hc_attn_norm.weight");
             else next_norm = wt.find("output_hc_norm.weight");
             if (next_norm != nullptr) { h.pf[0] = next_norm->data; h.pf_bytes[0] = (size_t) HC * N * sizeof(float); }
+            if (l + 1 < g.n_layers) {
+                const LayerView nv(wt, l + 1);
+                hc_pf_next(h, nv.get("hc_attn_down.weight"), nv.get("hc_attn_up.weight"));
+            }
             hc_fused_read(h, cs);
         } else {
             gr_read_group(1, true, v_.inj_, v_.inj2_);
