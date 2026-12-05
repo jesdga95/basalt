@@ -143,6 +143,7 @@ bool Dflash2Config::from_meta(const Json& meta, const ModelGeometry& g, uint64_t
 }
 
 Dflash2Drafter::~Dflash2Drafter() {
+    const OnDevice on_device(device_);
     for (void* p : allocs_) cudaFree(p);
     if (h_meta_) cudaFreeHost(h_meta_);
     if (h_ids_) cudaFreeHost(h_ids_);
@@ -208,6 +209,7 @@ int Dflash2Drafter::tap_slot(int64_t l) const {
 bool Dflash2Drafter::load(const FileRange& section, const Json& meta, const ModelGeometry& g, int sessions, Dflash2Weights wf,
                           std::string& err) {
     if (!Dflash2Config::from_meta(meta, g, section.bytes, c_, err)) return false;
+    cudaGetDevice(&device_);   // before the first dev() call: every allocation below lands on it
     const Json* tens = meta.get("dflash2")->get("tensors");
     if (tens == nullptr || !tens->is_object()) { err = "dflash2: meta.dflash2 has no tensor table"; return false; }
     n_embd_ = g.n_embd;
@@ -416,12 +418,20 @@ bool Dflash2Drafter::load(const FileRange& section, const Json& meta, const Mode
 }
 
 bool Dflash2Drafter::bind(const NativeHead* head, int64_t n_vocab, std::string& err) {
+    const OnDevice on_device(device_);
     if (head == nullptr || !head->loaded() || head->planes() || !kernels::native_mmvq_supported(head->type())) {
         err = "dflash2: the target's head is not in a form the drafter reads";
         return false;
     }
     if (native_embed() == nullptr) { err = "dflash2: the target's embedding is not the native table"; return false; }
     if (sel_rows_ != n_vocab) { err = "dflash2: the selector's vocabulary is not the target's"; return false; }
+    cudaPointerAttributes pa{};
+    if (cudaPointerGetAttributes(&pa, head->weights()) == cudaSuccess && pa.type == cudaMemoryTypeDevice &&
+        pa.device != device_) {
+        err = "dflash2: the head is on another device";
+        return false;
+    }
+    (void) cudaGetLastError();
     head_ = head;
     n_vocab_ = n_vocab;
     bool ok = true;
@@ -458,6 +468,7 @@ void Dflash2Drafter::gemm(wg::Format fmt, const Mat* w, const int64_t* rows, flo
 }
 
 bool Dflash2Drafter::commit(int lane, int sess, int row0, int n, int64_t pos, cudaStream_t s, std::string& err) {
+    const OnDevice on_device(device_);
     if (n <= 0) return true;
     if (lane < 0 || lane > 1 || sess < 0 || (size_t) sess >= rings_.size() || row0 < 0 || row0 + n > kTapRows) {
         err = "dflash2: a commit outside the drafter's rows";
@@ -501,6 +512,7 @@ bool Dflash2Drafter::commit(int lane, int sess, int row0, int n, int64_t pos, cu
 
 bool Dflash2Drafter::commit_window(const int* sess, const int* row0, const int* n, const int64_t* pos, int count,
                                    cudaStream_t s, std::string& err) {
+    const OnDevice on_device(device_);
     int T = 0;
     for (int i = 0; i < count; ++i) {
         if (sess[i] < 0 || (size_t) sess[i] >= rings_.size() || row0[i] < 0 || n[i] < 0 || row0[i] + n[i] > kTapRows) {
@@ -552,6 +564,7 @@ bool Dflash2Drafter::commit_window(const int* sess, const int* row0, const int* 
 }
 
 bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s, std::string& err) {
+    const OnDevice on_device(device_);
     if (sess < 0 || (size_t) sess >= rings_.size() || head_ == nullptr) {
         err = "dflash2: a draft for a session the drafter does not hold";
         return false;
@@ -678,6 +691,7 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
 }
 
 int Dflash2Drafter::take(cudaStream_t s, int32_t* ids, float* conf, int max_n) {
+    const OnDevice on_device(device_);
     cudaStreamSynchronize(s);
     const int n = std::min(drafts(), max_n);
     std::copy(h_ids_, h_ids_ + n, ids);

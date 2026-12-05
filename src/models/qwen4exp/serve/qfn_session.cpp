@@ -114,7 +114,7 @@ Result QfnSession::decode_kept(basalt::model::ModelSession* const* sessions, con
             const QfnSession& s = *static_cast<QfnSession*>(sessions[i]);
             sb[i] = s.b_; r0[i] = s.r0_; nn[i] = s.kept_; p0[i] = s.pos0_;
         }
-        if (!rt.dflash2.commit_window(sb, r0, nn, p0, n, rt.ver.stream(), err)) return {Status::Error, err};
+        if (!rt.dflash2.commit_window(sb, r0, nn, p0, n, rt.df_stream(), err)) return {Status::Error, err};
     }
     const Clock::time_point c0 = Clock::now();
     if (rt.batch_spec) {
@@ -157,7 +157,7 @@ Result QfnSession::draft_batch(basalt::model::ModelSession* const* peers, const 
     });
     const int nfull = std::min(count, MR - count);
     if (rt.df_on) {   // the block drafter: each slot's kept rows join its context, then a block from its anchor
-        const cudaStream_t st = rt.ver.stream();
+        const cudaStream_t st = rt.df_stream();
         for (int ci = 0; ci < count; ++ci) {
             QfnSession& s = *ss[ord[ci]];
             s.n_dr_ = 0;

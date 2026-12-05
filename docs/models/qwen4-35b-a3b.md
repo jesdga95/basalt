@@ -66,8 +66,8 @@ lacks, instead of the whole 248,320-row head. A pack converted without it drafts
 
 RadixArk's DFlash 2 block drafter ([RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2),
 0.8 GB of BF16) joins a pack as its `dflash2` section and is then the default drafter on one card (`--drafter mtp` takes
-the MTP instead; with several cards the MTP is the default and `--drafter dflash2` asks for the block drafter, which runs
-without a layer split):
+the MTP instead; with several cards the MTP is the default and `--drafter dflash2` asks for the block drafter, which
+runs under a layer split too):
 
 ```sh
 python3 tools/convert/convert.py --drafter Qwen4-35B-A3B-Dflash2 --into Qwen4-35B-A3B.basalt --undo-dir UNDO
@@ -76,7 +76,10 @@ python3 tools/convert/convert.py --drafter Qwen4-35B-A3B-Dflash2 --into Qwen4-35
 It reads five target layers, each as the next layer's block input (the hyper-connection read's mixed rows), and drafts a
 causal block of 7 tokens in one pass, its selector picking the path through the target head's top 16 candidates. It is
 much faster than the MTP on structured output (97% of its drafts kept, 7.4 tokens a window), level on conversation and a
-little slower on prose. It runs on one card (no layer split).
+little slower on prose. It runs on one card, and under a layer split: the drafter is placed on the split's last
+stage, whose verifier and prefill record its taps, so every tap is read on the card that runs the layer after the
+tapped one.  A cut that leaves a tap's reader layer on a middle stage is refused at startup; `--diag-gpu-cut 18`
+puts layers 20-24 on the last stage, which is what this pack's five taps need.
 
 ## Speed
 
@@ -99,4 +102,20 @@ Concurrent greedy requests of 256 tokens, aggregate tok/s:
 | Qwen4-35B-A3B | 417 | 924 | 1,278 | 1,281 |
 | Qwen3.6-35B-A3B | | 1,362 | 2,266 | 2,084 |
 
-On the RTX 5060 Ti alone: 124 tok/s conversation, 200 structured output, 130 prose.
+On the RTX 5060 Ti alone (the same 5800XT / 64 GB DDR4-3200 system): 124 tok/s conversation, 200 structured
+output, 130 prose.
+
+Two RTX 5060 Ti 16 GB at 180 W on an AMD Ryzen 7 5800XT with 64 GB DDR4-3200, layer split
+(`--gpu 0,1 --gpu-mode split --diag-gpu-cut 18`), `--kv int8`, `basalt-bench -r 2` (mean of two runs,
+`--max-context 8192`):
+
+| Test | MTP | Drafter off | DFlash 2 (`--drafter dflash2`) |
+| --- | ---: | ---: | ---: |
+| Decode, conversation | 183 ± 2 (64% kept, 1.8) | 117 ± 1 | 152 ± 34 (73% kept, 1.9) |
+| Decode, structured output | 233 ± 2 (80% kept, 2.5) | 123 ± 0 | 370 ± 21 (96% kept, 6.5) |
+| Decode, prose | 177 ± 2 (53% kept, 1.6) | 122 ± 1 | 153 ± 2 (67% kept, 1.6) |
+| Prompt read, 16K tokens | 3,507 ± 351 | 3,844 ± 370 | 4,418 ± 481 |
+
+The pattern of the 5090 column above repeats on the split: DFlash 2 keeps almost every draft on structured output
+and wins big there; on conversation and prose it is level to a little behind the MTP.  Greedy output is identical to
+`--spec 0` with the split drafter (`tests/models/qwen4exp/serve/dflash2_split_test.cpp`).
