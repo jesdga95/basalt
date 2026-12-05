@@ -4,6 +4,7 @@
 #include "basalt/kernels/cpu/expert_layout.hpp"
 
 #include "basalt/ggml/ggml.h"
+#include "basalt/platform/compiler.hpp"
 
 #define GGML_COMMON_DECL_CPP
 #define GGML_COMMON_IMPL_CPP

@@ -7,7 +7,6 @@
 namespace basalt::kernels::cpu {
 namespace {
 
-constexpr int kIq1MaxT = 8;
 constexpr int kIq1PrefetchAhead = 2048;
 
 inline float h2f(ggml_half h) {
@@ -26,25 +25,18 @@ inline float hsum_float_8(const __m256 x) {
 
 // ---- IQ1_S x Q8_K (ggml_vec_dot_iq1_s_q8_K)
 template<int NT>
-void iq1s_dot(const block_iq1_s* x, int nb, const void* const* act, float* res) {
+BASALT_NOINLINE void iq1s_dot(const block_iq1_s* x, int nb, const void* const* act, float* res) {
     __m256 accum[NT];
     float accum1[NT];
     for (int t = 0; t < NT; ++t) {
         accum[t] = _mm256_setzero_ps();
         accum1[t] = 0.f;
     }
-#if BASALT_IQ1_VNNI
-    const __m256i zero = _mm256_setzero_si256();
-#endif
     for (int i = 0; i < nb; ++i) {
         _mm_prefetch((const char*) (x + i) + kIq1PrefetchAhead, _MM_HINT_T0);
         const float xd = h2f(x[i].d);
         __m256i sumi[NT];
-        int sumi1[NT];
-        for (int t = 0; t < NT; ++t) {
-            sumi[t] = _mm256_setzero_si256();
-            sumi1[t] = 0;
-        }
+        for (int t = 0; t < NT; ++t) sumi[t] = _mm256_setzero_si256();
         const uint8_t* qs = x[i].qs;
         const uint16_t* qh = x[i].qh;
         for (int ib = 0; ib < QK_K / 32; ++ib) {
@@ -64,33 +56,42 @@ void iq1s_dot(const block_iq1_s* x, int nb, const void* const* act, float* res) 
                 (int64_t) iq1s_grid[qs[0] | ((h << 8) & 0x700)]);
 #endif
             qs += 4;
-            const __m256i aq1 = _mm256_sign_epi8(q1b, q1b);
             const int16_t ls = (int16_t) (2 * ((h >> 12) & 7) + 1);
-            const int dls = (h & 0x8000) ? -(int) ls : (int) ls;
 #if BASALT_IQ1_VNNI
-            // |q1| in {0, 1} and ls in {1..15}: |q1| * ls fits in uint8 (0..15) for exact vpdpbusd
-            const __m256i aq1_ls = _mm256_and_si256(_mm256_sub_epi8(zero, aq1), _mm256_set1_epi8((char) ls));
+            // vpsignb(q8b, q1b) already zeroes lanes where q1b == 0, so ls in {1..15} multiplies directly via vpdpbusd
+            const __m256i vls = _mm256_set1_epi8((char) ls);
 #else
+            const __m256i aq1 = _mm256_sign_epi8(q1b, q1b);
             const __m256i vls = _mm256_set1_epi16(ls);
 #endif
             const int q8_off = ib * 32;
-            const int b_off = 2 * ib;
             for (int t = 0; t < NT; ++t) {
-                const block_q8_K* y = (const block_q8_K*) act[t] + i;
-                const __m256i q8b = _mm256_loadu_si256((const __m256i*) (y->qs + q8_off));
+                const __m256i q8b = _mm256_loadu_si256((const __m256i*) (((const block_q8_K*) act[t] + i)->qs + q8_off));
 #if BASALT_IQ1_VNNI
-                sumi[t] = _mm256_dpbusd_avx_epi32(sumi[t], aq1_ls, _mm256_sign_epi8(q8b, q1b));
+                sumi[t] = _mm256_dpbusd_avx_epi32(sumi[t], vls, _mm256_sign_epi8(q8b, q1b));
 #else
                 const __m256i dot = _mm256_maddubs_epi16(aq1, _mm256_sign_epi8(q8b, q1b));
                 sumi[t] = _mm256_add_epi32(sumi[t], _mm256_madd_epi16(dot, vls));
 #endif
-                sumi1[t] += (y->bsums[b_off + 0] + y->bsums[b_off + 1]) * dls;
             }
         }
+        // Signed sub-block scales dls[ib] = (qh[ib] & 0x8000 ? -1 : +1) * (2 * ((qh[ib] >> 12) & 7) + 1), duplicated
+        // across each pair of bsums so one vpmaddwd sums all 16 bsums * dls per token without competing for inner GPRs.
+        const __m128i qh16 = _mm_loadu_si128((const __m128i*) x[i].qh);
+        const __m128i one16 = _mm_set1_epi16(1);
+        const __m128i ls16 = _mm_or_si128(_mm_slli_epi16(_mm_and_si128(_mm_srli_epi16(qh16, 12), _mm_set1_epi16(7)), 1),
+                                          one16);
+        const __m128i dls16 = _mm_sign_epi16(ls16, _mm_or_si128(qh16, one16));
+        const __m256i dls_pairs = _mm256_set_m128i(_mm_unpackhi_epi16(dls16, dls16), _mm_unpacklo_epi16(dls16, dls16));
         for (int t = 0; t < NT; ++t) {
-            const float d = ((const block_q8_K*) act[t] + i)->d * xd;
+            const block_q8_K* y = (const block_q8_K*) act[t] + i;
+            const float d = y->d * xd;
             accum[t] = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(sumi[t]), accum[t]);
-            accum1[t] += d * (float) sumi1[t];
+            const __m256i bprod = _mm256_madd_epi16(_mm256_loadu_si256((const __m256i*) y->bsums), dls_pairs);
+            __m128i s4 = _mm_add_epi32(_mm256_castsi256_si128(bprod), _mm256_extracti128_si256(bprod, 1));
+            s4 = _mm_add_epi32(s4, _mm_unpackhi_epi64(s4, s4));
+            s4 = _mm_add_epi32(s4, _mm_shuffle_epi32(s4, 1));
+            accum1[t] += d * (float) _mm_cvtsi128_si32(s4);
         }
     }
     for (int t = 0; t < NT; ++t) res[t] = hsum_float_8(accum[t]) + IQ1S_DELTA * accum1[t];
@@ -98,9 +99,8 @@ void iq1s_dot(const block_iq1_s* x, int nb, const void* const* act, float* res) 
 
 // ---- IQ1_M x Q8_K (ggml_vec_dot_iq1_m_q8_K)
 template<int NT>
-void iq1m_dot(const block_iq1_m* x, int nb, const void* const* act, float* res) {
+BASALT_NOINLINE void iq1m_dot(const block_iq1_m* x, int nb, const void* const* act, float* res) {
 #if BASALT_IQ1_VNNI
-    const __m256i zero = _mm256_setzero_si256();
     const __m256i mone8 = _mm256_set1_epi8(1);
 #else
     const __m256i mask = _mm256_set1_epi16(0x7);
@@ -169,7 +169,6 @@ void iq1m_dot(const block_iq1_m* x, int nb, const void* const* act, float* res) 
                 (qh[0] & 0x80) ? -1LL : 0x0101010101010101LL,
                 (qh[0] & 0x08) ? -1LL : 0x0101010101010101LL);
 #endif
-            const __m256i aq1 = _mm256_sign_epi8(q1b, q1b);
             qs += 4;
             qh += 2;
 
@@ -178,8 +177,8 @@ void iq1m_dot(const block_iq1_m* x, int nb, const void* const* act, float* res) 
             const int s0 = (ib & 1) == 0 ? (2 * (w & 7) + 1) : (2 * ((w >> 6) & 7) + 1);
             const int s1 = (ib & 1) == 0 ? (2 * ((w >> 3) & 7) + 1) : (2 * ((w >> 9) & 7) + 1);
             const __m256i vsc8 = _mm256_set_m128i(_mm_set1_epi8((char) s1), _mm_set1_epi8((char) s0));
-            const __m256i aq1_ls = _mm256_and_si256(_mm256_sub_epi8(zero, aq1), vsc8);
 #else
+            const __m256i aq1 = _mm256_sign_epi8(q1b, q1b);
             const __m256i vsc = _mm256_shuffle_epi8(scales, (ib & 1) == 0 ? scales_idx1 : scales_idx2);
             if ((ib & 1) == 1) {
                 scales_idx1 = _mm256_add_epi8(scales_idx1, mtwo8);
@@ -191,7 +190,7 @@ void iq1m_dot(const block_iq1_m* x, int nb, const void* const* act, float* res) 
             for (int t = 0; t < NT; ++t) {
                 const __m256i q8b = _mm256_loadu_si256((const __m256i*) (((const block_q8_K*) act[t] + i)->qs + q8_off));
 #if BASALT_IQ1_VNNI
-                sumi1[t] = _mm256_dpbusd_avx_epi32(sumi1[t], aq1_ls, _mm256_sign_epi8(q8b, q1b));
+                sumi1[t] = _mm256_dpbusd_avx_epi32(sumi1[t], vsc8, _mm256_sign_epi8(q8b, q1b));
                 sumi2[t] = _mm256_dpbusd_avx_epi32(sumi2[t], vsc8, _mm256_sign_epi8(q8b, delta));
 #else
                 const __m256i dot1 = _mm256_maddubs_epi16(aq1, _mm256_sign_epi8(q8b, q1b));
@@ -221,16 +220,16 @@ void rows_loop(DotFn dot, const uint8_t* w, size_t row_bytes, int nb, const void
 }
 
 template<int NT>
-void iq1s_rows_nt(const uint8_t* w, size_t row_bytes, int nb, const void* const* act, float* const* out, int r0,
-                  int r1) {
+BASALT_NOINLINE void iq1s_rows_nt(const uint8_t* w, size_t row_bytes, int nb, const void* const* act, float* const* out,
+                                  int r0, int r1) {
     rows_loop<NT>([](const uint8_t* p, int n, const void* const* a, float* s) {
         iq1s_dot<NT>((const block_iq1_s*) p, n, a, s);
     }, w, row_bytes, nb, act, out, r0, r1);
 }
 
 template<int NT>
-void iq1m_rows_nt(const uint8_t* w, size_t row_bytes, int nb, const void* const* act, float* const* out, int r0,
-                  int r1) {
+BASALT_NOINLINE void iq1m_rows_nt(const uint8_t* w, size_t row_bytes, int nb, const void* const* act, float* const* out,
+                                  int r0, int r1) {
     rows_loop<NT>([](const uint8_t* p, int n, const void* const* a, float* s) {
         iq1m_dot<NT>((const block_iq1_m*) p, n, a, s);
     }, w, row_bytes, nb, act, out, r0, r1);
@@ -260,7 +259,7 @@ void BASALT_IQ1_EXPORT(iq1_256_rows)(int type, const uint8_t* w, size_t row_byte
     } else if (type == GGML_TYPE_IQ1_M) {
         for (int t0 = 0; t0 < nt;) {
             const int rem = nt - t0;
-            const int m = rem < kIq1MaxT ? rem : kIq1MaxT;
+            const int m = rem >= 7 ? 4 : rem;
             switch (m) {
                 case 1: iq1m_rows_nt<1>(w, row_bytes, nb, act + t0, out + t0, r0, r1); break;
                 case 2: iq1m_rows_nt<2>(w, row_bytes, nb, act + t0, out + t0, r0, r1); break;
@@ -268,8 +267,6 @@ void BASALT_IQ1_EXPORT(iq1_256_rows)(int type, const uint8_t* w, size_t row_byte
                 case 4: iq1m_rows_nt<4>(w, row_bytes, nb, act + t0, out + t0, r0, r1); break;
                 case 5: iq1m_rows_nt<5>(w, row_bytes, nb, act + t0, out + t0, r0, r1); break;
                 case 6: iq1m_rows_nt<6>(w, row_bytes, nb, act + t0, out + t0, r0, r1); break;
-                case 7: iq1m_rows_nt<7>(w, row_bytes, nb, act + t0, out + t0, r0, r1); break;
-                case 8: iq1m_rows_nt<8>(w, row_bytes, nb, act + t0, out + t0, r0, r1); break;
                 default: break;
             }
             t0 += m;
