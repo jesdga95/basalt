@@ -38,9 +38,9 @@ size_t attn_out_scratch_bytes(int n_tokens) {
 
 size_t attn_out_scratch_floats(int n_tokens) { return (size_t) n_tokens * kAttnOutWidth; }
 
-void attn_out(const float* attn, const AttnOutWeights& w, int n_tokens, void* xq_scratch, float* oa_scratch,
-              float* out, void* stream) {
-    if (n_tokens < 1 || n_tokens > kAttnMaxRows) throw std::invalid_argument("attn_out: n_tokens");
+void attn_wo_a(const float* attn, const AttnOutWeights& w, int n_tokens, void* xq_scratch, float* oa_scratch,
+               void* stream) {
+    if (n_tokens < 1 || n_tokens > kAttnMaxRows) throw std::invalid_argument("attn_wo_a: n_tokens");
     // the T x 64 x 512 result is T * 8 contiguous columns of 4096
     kernels::native_quantize_q8_1(attn, xq_scratch, kAttnHeads * kAttnHeadDim, n_tokens, stream);
     // the grouped kernel takes up to kAttnMaxTokens tokens: a wider call runs in tiles of them (a token's bits its own)
@@ -61,8 +61,19 @@ void attn_out(const float* attn, const AttnOutWeights& w, int n_tokens, void* xq
             }
         }
     }
+}
+
+void attn_wo_b(const float* oa_scratch, const AttnOutWeights& w, int n_tokens, void* xq_scratch, float* out,
+               void* stream) {
+    if (n_tokens < 1 || n_tokens > kAttnMaxRows) throw std::invalid_argument("attn_wo_b: n_tokens");
     kernels::native_quantize_q8_1(oa_scratch, xq_scratch, kAttnOutWidth, n_tokens, stream);
     kernels::native_mmvq(w.wo_b_type, w.wo_b, xq_scratch, out, kAttnOutWidth, kAttnEmbd, n_tokens, stream);
+}
+
+void attn_out(const float* attn, const AttnOutWeights& w, int n_tokens, void* xq_scratch, float* oa_scratch,
+              float* out, void* stream) {
+    attn_wo_a(attn, w, n_tokens, xq_scratch, oa_scratch, stream);
+    attn_wo_b(oa_scratch, w, n_tokens, xq_scratch, out, stream);
 }
 
 }  // namespace basalt::models::deepseek41

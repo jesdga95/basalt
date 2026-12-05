@@ -17,6 +17,7 @@ class DsModel;
 struct AttnCaches {
     CacheFormat format = CacheFormat::Fp8;       ///< the rows' format (--kv)
     std::vector<uint8_t*>* ring = nullptr;       ///< window rows [kWindowSlots][win_row_bytes] per layer
+    std::vector<std::vector<uint8_t*>>* pass_ring = nullptr;   ///< [pass][layer] extra SWA rings for loop passes >= 1
     std::vector<uint8_t*>* comp_kv = nullptr;    ///< compressed rows of the kv-source layers
     std::vector<uint8_t*>* comp_ik = nullptr;    ///< their index keys
     std::vector<float*>* st_kv = nullptr;        ///< partial-group compressor state
@@ -33,6 +34,8 @@ public:
     virtual bool run(int layer, int64_t pos0, int n_tokens, const float* x, float* out, void* stream, std::string& err) = 0;
     /// Only the compressor of a kv-source layer over T tokens: their compressed latents and index keys.
     virtual bool compress_only(int layer, int64_t pos0, int n_tokens, const float* x, void* stream, std::string& err) = 0;
+    /// Selects active recurrent loop pass (SWA ring) and whether LoRA deltas apply.
+    virtual void set_loop_state(int pass, bool lora_active) { (void) pass; (void) lora_active; }
 };
 
 /// The workspaces of a batch of up to `max_tokens` tokens per call. They are a prompt's workspaces: opened and
