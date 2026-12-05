@@ -63,6 +63,37 @@ struct Dflash2Config {
                           std::string& err);
 };
 
+/// The device bytes `load` allocates past the weights and the rings, buffer by buffer: load sizes its buffers from it and
+/// Dflash2Drafter::plan_bytes sums it.  Host arithmetic over the window gemm's workspace counts, which the device's
+/// occupancy decides (Dflash2Drafter::scratch).
+struct Dflash2Scratch {
+    // each of the two lanes: taps, their bf16 rows, the context rows, k and v rows (each `kv`), positions, and the window
+    // gemm's workspace (partial sums and tickets, in 4-byte entries)
+    uint64_t taps = 0, act = 0, ctx = 0, kv = 0, pos3 = 0, ws_partial = 0, ws_tickets = 0;
+    // the draft's block: rows of n_embd (xn, x, bh, tmp each), of the attention (q, qo, ao each), of ff (g, u, h each)
+    uint64_t row = 0, attn = 0, ff = 0, pos3_block = 0, dyn = 0, att = 0, selh = 0, hq = 0, lp = 0, act_h = 0;
+    uint64_t ids = 0;       // tok, picks, ids, conf: 64 entries each
+    uint64_t f32 = 0;       // the norms and base kernels as fp32
+    uint64_t scales = 0;    // the NVFP4 projections' fp32 multipliers
+    uint64_t staging = 0;   // the Q8_0 blocks of the largest projection while the weights round (freed at the end of load)
+    static Dflash2Scratch of(const Dflash2Config& c, int64_t n_embd, Dflash2Weights wf, uint64_t ws_partial,
+                             uint64_t ws_tickets);
+    uint64_t lane() const { return taps + act + ctx + 2 * kv + pos3 + (ws_partial + ws_tickets) * 4; }
+    uint64_t block() const { return 4 * row + 3 * attn + 3 * ff + pos3_block + dyn + att + selh + hq + lp + act_h + 4 * ids; }
+    uint64_t total() const { return 2 * lane() + block() + f32 + scales + staging; }
+};
+
+/// The head's buffers `bind` allocates: a Q8_0 head at a width the screen takes (no draft vocabulary) gets its rows' 2-bit
+/// copy and the screen's top-k scratch; any other head the block's logits and their log-prob scratch, over the listed and
+/// context columns for a draft vocabulary of `list_bytes`.
+struct Dflash2HeadBuffers {
+    bool screened = false;
+    uint64_t rows = 0;      // the 2-bit copy, or the logits
+    uint64_t scratch = 0;   // the top-k scratch, or the log-prob scratch
+    static Dflash2HeadBuffers of(int head_type, int64_t n_vocab, int64_t n_embd, int block, uint64_t list_bytes = 0);
+    uint64_t total() const { return rows + scratch; }
+};
+
 class Dflash2Drafter {
 public:
     Dflash2Drafter() = default;
@@ -73,10 +104,13 @@ public:
     /// The head's mode for a draft vocabulary of `list_bytes` (0: none) at width `n_embd`; `q80`: a Q8_0 head (true when
     /// the type is not known yet).  plan_bytes and bind both take it.
     static Dflash2Head head_mode(uint64_t list_bytes, bool q80, int64_t n_embd);
-    /// The bytes `load` and `bind` place on the device for `sessions` ring sets (weights, rings, scratch, and for a Q8_0
-    /// head of `head_bytes` its 2-bit copy unless the draft vocabulary of `list_bytes` takes its place).
+    /// The bytes `load` and `bind` place on the device for `sessions` ring sets: the weights as `wf` stores them, the rings,
+    /// `s`, `head`, and kPlanMargin for the driver's rounding of the allocations.
     static uint64_t plan_bytes(const Dflash2Config& c, const ModelGeometry& g, int sessions, uint64_t section_bytes,
-                               uint64_t head_bytes, Dflash2Weights wf, uint64_t list_bytes);
+                               Dflash2Weights wf, const Dflash2Scratch& s, const Dflash2HeadBuffers& head);
+    static constexpr uint64_t kPlanMargin = 64ull << 20;
+    /// Dflash2Scratch with the current device's window gemm workspace for `wf`.
+    static Dflash2Scratch scratch(const Dflash2Config& c, int64_t n_embd, Dflash2Weights wf);
     /// Reads the section's weights to the current device (rounded as `wf` says) and allocates `sessions` ring sets;
     /// `vocab`: the draft vocabulary (int32 ids), empty for none.
     bool load(const FileRange& section, const FileRange& vocab, const Json& meta, const ModelGeometry& g, int sessions,
@@ -131,10 +165,13 @@ private:
     void gemm(kernels::wgemm::Format fmt, const Mat* w, const int64_t* rows, float* const* y, int n, int64_t K, const void* act,
               int T, const kernels::wgemm::Workspace& ws, cudaStream_t s) const;
     void* dev(size_t bytes, bool& ok);
+    void log_held(const Dflash2HeadBuffers& head) const;   // the bytes held against the plan with `head`
 
     Dflash2Config c_;
     int64_t n_embd_ = 0, n_vocab_ = 0, cap_ = 0;
     std::vector<void*> allocs_;
+    uint64_t held_ = 0;      // the bytes of allocs_
+    uint64_t planned_ = 0;   // plan_bytes without the head's buffers, for load's sessions, weights and workspace
     uint8_t* w_ = nullptr;   // BF16 weights: the section's bytes on the device
     bool loaded_ = false;
     kernels::wgemm::Format big_ = kernels::wgemm::Format::Bf16;    // q, k, v, o, gate, up, down
