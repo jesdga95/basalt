@@ -106,6 +106,48 @@ void QfnEngine::warm_batch_graphs() {
                       batch_graphs_warm ? "" : " (not every count: the rest capture on first use)");
 }
 
+void QfnEngine::warm_prompt_path(QfnSession& s) {
+    if (solo() || turns || !stages.empty() || o.prefill_chunk <= 0 || kv_floor <= 0) return;
+    const auto t0 = Clock::now();
+    const std::vector<float> usage = drive.d.usage;   // the warm prompts' routing must not seed the first request's adaptation
+    // a pass of `n` tokens: only when its cells fit beside the cache as it is (no expert leaves the cache for them)
+    const int64_t cells0 = basalt::core::session_kv_cells(slot_state(0));
+    int64_t read_n[2] = {0, 0};
+    int k = 0;
+    const auto pass = [&](int64_t n) {
+        while (n > 1024 && slot_room_wanted(0, n) > 0) n -= 256;
+        read_n[k++ & 1] = n;
+        if (slot_room_wanted(0, n) > 0) return false;
+        std::vector<int32_t> ids((size_t) n);
+        uint32_t x = 12345u;
+        for (int32_t& t : ids) {   // a small band of ordinary ids: the PLE rows stay in a few pages
+            x = x * 1664525u + 1013904223u;
+            t = (int32_t) (1000 + (x >> 8) % 4000);
+        }
+        basalt::model::PrefillRequest r;
+        r.tokens = ids.data();
+        r.n_tokens = (int) (n - 1);
+        r.pos = 0;
+        r.total_tokens = (int) (n - 1);
+        r.rows_after = 0;
+        const basalt::model::Result kb = s.kv_back(n);
+        bool ok = kb.ok() && s.prefill_chunk(r).ok();
+        s.end_prompt();
+        std::string ke;
+        return kv_release(slot_state(0), cells0, ke) && ok;   // the slot's cells back to what the start gave it
+    };
+    const int64_t cap = o.max_context - 2;   // (the slot's cells end there)
+    const int64_t n1 = std::min<int64_t>(o.prefill_chunk + 1, cap), n2 = std::min<int64_t>(o.prefill_chunk / 2 + 257, cap);
+    const bool a = pass(n1);
+    const bool b = pass(n2);
+    drive.d.usage = usage;
+    cudaDeviceSynchronize();
+    (void) cudaGetLastError();
+    basalt::log::info("basalt serve", "prompt path warmed by two internal prompts of %lld and %lld tokens (%s) in %.1f s",
+                      (long long) read_n[0], (long long) read_n[1], a && b ? "both read" : "one or both skipped",
+                      std::chrono::duration<double>(Clock::now() - t0).count());
+}
+
 int QfnEngine::serve() {
     const int n = std::max(o.batch, 1);
     basalt::model::Started started;
@@ -118,6 +160,7 @@ int QfnEngine::serve() {
     }
     if (o.diag_batch_check) return batch_check(started);
     warm_batch_graphs();
+    warm_prompt_path(static_cast<QfnSession&>(*started.sessions[0]));
     const int code = basalt::program::serve::run_session(o, model_file, *adapter, started);
     at_exit();
     return code;

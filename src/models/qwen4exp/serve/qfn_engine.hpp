@@ -467,6 +467,10 @@ private:
     static constexpr int kBatchGraphDense = 64, kBatchGraphStep = 16;
     bool batch_graphs_warm = false;
     void warm_batch_graphs();
+    /// Slot 0 reads two internal prompts through the real read path, one a full chunk and a one-row tail, one of an odd half chunk, so the
+    /// first request pays no lazy module load or cuBLAS algorithm pick at its chunks' shapes.  The slot, its cells and the
+    /// loan end as after any request.
+    void warm_prompt_path(QfnSession& s);
     bool cache_regrow(std::string& e);
     bool peer_take(const std::vector<int32_t>& off, std::string& e);
     void peer_due_lent(std::vector<std::pair<int32_t, int32_t>>& lent);
