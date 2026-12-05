@@ -19,28 +19,28 @@ bool QfnEngine::solo_enter(int b, int64_t pos) {
     if (solo_bound_ != nullptr && solo_b_ == b) return true;
     if (!commit_settle(e) || !ver.wait_commit(e)) return false;
     // the slot's own state under the solo windows: a view carrying it, slot 0's too (bound to the solo session itself, a slot-0
-    // window differs from the same window in a batch); the slots share one set of solo graphs, captured once and pointed at
-    // the slot that runs alone now
+    // window differs from the same window in a batch)
     if (solo_bound_ != nullptr) solo_leave(e);
     make_view(rviews[(size_t) b], b);
     basalt::core::SessionState* view = &rviews[(size_t) b];
-    if (solo_set_b_ < 0) {
-        // the session's solo graphs take device memory: with the elastic KV they come out of the expert cache, as a batch window's do
+    // each slot that runs alone keeps its own set of solo graphs, up to kSoloSets of them (a slot past that takes the least
+    // recently used slot's set, pointed at it); a set takes device memory: with the elastic KV it comes out of the expert
+    // cache, as a batch window's does
+    if (!ver.has_solo_set(view)) {
+        constexpr int kSoloSets = 4;
         constexpr uint64_t kSoloGraphBytes = 48ull << 20;
-        size_t fb = 0, tb = 0;
-        basalt::core::gpu_mem_info(&fb, &tb);
-        const bool room = kv_floor > 0 || (int64_t) fb >= ((int64_t) o.vram_reserve_mib << 20) + (int64_t) kSoloGraphBytes + (208ll << 20);
-        if (!room || !graph_room(kSoloGraphBytes, e) || !ver.warm_session(view, e)) {
+        const int sets = ver.solo_set_count();
+        bool fresh = sets < kSoloSets;
+        if (fresh) {
+            size_t fb = 0, tb = 0;
+            basalt::core::gpu_mem_info(&fb, &tb);
+            fresh = (kv_floor > 0 || (int64_t) fb >= ((int64_t) o.vram_reserve_mib << 20) + (int64_t) kSoloGraphBytes + (208ll << 20)) &&
+                    graph_room(kSoloGraphBytes, e);
+        }
+        if ((!fresh && sets == 0) || !ver.warm_session(view, e, fresh)) {
             if (!e.empty()) basalt::log::warn("basalt serve", "slot %d's solo windows: %s", b, e.c_str());
             return false;
         }
-        solo_set_b_ = b;
-    } else if (solo_set_b_ != b) {
-        if (!ver.warm_session(view, e)) {
-            basalt::log::warn("basalt serve", "slot %d's solo windows: %s", b, e.c_str());
-            return false;
-        }
-        solo_set_b_ = b;
     }
     if (!ver.bind_session(view, e) || (mtp_on && batch_spec && !mtp.use_store(b, e))) return false;
     if (mtp_on) mtp.set_ple_session(view);
@@ -49,7 +49,7 @@ bool QfnEngine::solo_enter(int b, int64_t pos) {
     return true;
 }
 
-// The solo windows' graphs (the slots share one set) captured at the start, the first conversation's room for them made
+// The first slot's solo windows' graphs captured at the start, the first conversation's room for them made
 // then, so no prompt's first window waits on them: the same graphs the first window would capture.
 void QfnEngine::warm_solo_graphs() {
     if (!solo_enter(0, 0)) return;

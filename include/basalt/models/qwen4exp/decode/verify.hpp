@@ -380,10 +380,16 @@ public:
     /// The solo windows (run, commit) work on session `s` from here on: a session carved like init's, kept at one
     /// address (its graphs are keyed by it).  Back to init's session: bind_session(&ss).  No copy of any state; a
     /// session's graphs are captured on its first use, or ahead of it by warm_session.
-    bool bind_session(SessionState* s, std::string& err);
-    /// Captures every solo window width's graph and the commit for session `s` now (the other sessions' one set of graphs,
-    /// pointed at `s`).
-    bool warm_session(SessionState* s, std::string& err);
+    /// A session without graphs of its own takes a new set when `fresh` (its own instances, captured for it), else the
+    /// least recently bound other session's set, pointed at it on each graph's next capture.
+    bool bind_session(SessionState* s, std::string& err, bool fresh = false);
+    /// Captures every solo window width's graph and the commit for session `s` now (a new set when `fresh`, else another
+    /// session's, pointed at `s`); free when `s` holds a set of its own already.
+    bool warm_session(SessionState* s, std::string& err, bool fresh = false);
+    /// Whether session `s` holds a set of solo graphs (bound now, or kept for it).
+    bool has_solo_set(SessionState* s) const { return s == ss_ ? exec_[1] != nullptr || commit_exec_ != nullptr : solo_sets_.count(s) > 0; }
+    /// The sets of solo graphs held for sessions other than init's.
+    int solo_set_count() const;
     /// The rate (GB/s) the staged copies reach while windows run: the device tail's staged share is planned for it.
     void set_staged_link(double gbps);
     /// The last batch window's staged-copy stamps (ns, two a layer: start, end; 0: no copy that layer); false before any.
@@ -655,10 +661,13 @@ private:
     struct SoloGraphs {
         cudaGraphExec_t exec[9] = {}, exec_nr[9] = {}, commit = nullptr;
         bool stale[9] = {}, stale_nr[9] = {}, stale_commit = false;   // still pointed at an earlier session
+        uint64_t bound = 0;   // when its session was last bound (bind_tick_)
     };
+    uint64_t bind_tick_ = 0;
     std::map<SessionState*, SoloGraphs> solo_sets_;   // the solo graphs of the sessions not bound now
-    // One set of solo graphs serves the other sessions (the slots) besides init's: a session bound without its own takes
-    // that set, and each graph is pointed at it on its next capture (cudaGraphExecUpdate of the same work, no new memory).
+    // The slots' sessions keep sets of their own (each its own instances, so a slot that runs alone again finds its graphs
+    // captured); a session bound without one and not given a new one takes the least recently bound slot's set, and each
+    // graph is pointed at it on its next capture (cudaGraphExecUpdate of the same work, no new memory).
     SessionState* home_ss_ = nullptr;
     bool stale_[9] = {}, stale_nr_[9] = {}, stale_commit_ = false;
     /// `graph` into `ex`: an update of a graph that points at another session's state, else a new instance.

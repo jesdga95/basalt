@@ -148,7 +148,7 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
     return true;
 }
 
-bool Verifier::bind_session(SessionState* s, std::string& err) {
+bool Verifier::bind_session(SessionState* s, std::string& err, bool fresh) {
     if (s == nullptr || ss_ == nullptr) { err = "verify: bind_session without a session"; return false; }
     if (s == ss_) return true;
     if (!wait_commit(err)) return false;   // the last commit still works on the old session's state
@@ -159,12 +159,16 @@ bool Verifier::bind_session(SessionState* s, std::string& err) {
     std::copy(std::begin(stale_), std::end(stale_), std::begin(cur.stale));
     std::copy(std::begin(stale_nr_), std::end(stale_nr_), std::begin(cur.stale_nr));
     cur.stale_commit = stale_commit_;
-    solo_sets_[ss_] = cur;
+    cur.bound = ++bind_tick_;
+    if (cur.commit != nullptr || std::any_of(std::begin(cur.exec), std::end(cur.exec), [](cudaGraphExec_t e) { return e != nullptr; }) ||
+        std::any_of(std::begin(cur.exec_nr), std::end(cur.exec_nr), [](cudaGraphExec_t e) { return e != nullptr; }))
+        solo_sets_[ss_] = cur;   // (a session that captured nothing keeps no set)
     SoloGraphs nx;
     bool other = false;   // the set is another session's: each graph is pointed at `s` before it runs
     auto it = solo_sets_.find(s);
-    if (it == solo_sets_.end() && s != home_ss_)
-        for (it = solo_sets_.begin(); it != solo_sets_.end() && it->first == home_ss_;) ++it;
+    if (it == solo_sets_.end() && s != home_ss_ && !fresh)   // the least recently bound slot's set
+        for (auto j = solo_sets_.begin(); j != solo_sets_.end(); ++j)
+            if (j->first != home_ss_ && (it == solo_sets_.end() || j->second.bound < it->second.bound)) it = j;
     if (it != solo_sets_.end()) {
         other = it->first != s;
         nx = it->second;
@@ -182,9 +186,15 @@ bool Verifier::bind_session(SessionState* s, std::string& err) {
     return true;
 }
 
-bool Verifier::warm_session(SessionState* s, std::string& err) {
+int Verifier::solo_set_count() const {
+    int n = ss_ != home_ss_ && has_solo_set(ss_) ? 1 : 0;
+    for (const auto& kv : solo_sets_) n += kv.first != home_ss_;
+    return n;
+}
+
+bool Verifier::warm_session(SessionState* s, std::string& err, bool fresh) {
     SessionState* home = ss_;
-    if (!bind_session(s, err)) return false;
+    if (!bind_session(s, err, fresh)) return false;
     refresh_ar();
     bool ok = capture_commit(err);
     for (int T = 1; ok && T <= solo_max_t(); ++T) ok = capture(T, err);
