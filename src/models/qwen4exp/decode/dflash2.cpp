@@ -661,11 +661,14 @@ bool Dflash2Drafter::draft_batch(const int* sess, const int32_t* anchor, const i
             float* y[3] = {q_, kb_, vb_};
             gemm(w, r, y, 3, N, act_, RB, lane_[0].ws, s);
         }
+        kernels::PrepSegs ps;   // the blocks' q/k preparation and ring writes in one launch
+        ps.n = count;
+        for (int i = 0; i <= count; ++i) ps.row0[i] = i * B;
         for (int i = 0; i < count; ++i) {
             const Ring& rg = rings_[(size_t) sess[i]][(size_t) l];
-            const size_t r0 = (size_t) i * B;
-            kernels::attn_qk_prepare(q_ + r0 * AQ, kb_ + r0 * KV, vb_ + r0 * KV, D.q_norm, D.k_norm, c_.eps, rope, pos3 + r0 * 3, B,
-                                     c_.n_head, c_.n_kv, qo_ + r0 * AQ, rg.k, rg.v, pos[i], s, c_.head_dim, false, cap_);
+            ps.kc[i] = rg.k;
+            ps.vc[i] = rg.v;
+            ps.cell_host[i] = pos[i];
             kernels::GqaWindowSeg& g = gs[i];
             g = kernels::GqaWindowSeg{};
             g.k_cache = rg.k;
@@ -678,6 +681,8 @@ bool Dflash2Drafter::draft_batch(const int* sess, const int32_t* anchor, const i
             g.causal = c_.causal;
             g.min_pos = 0;
         }
+        kernels::attn_qk_prepare_segs(q_, kb_, vb_, D.q_norm, D.k_norm, c_.eps, rope, pos3, c_.n_head, c_.n_kv, qo_, ps, s,
+                                      c_.head_dim, false, cap_);
         kernels::gqa_window_attn_segs(qo_, c_.n_head, c_.n_kv, c_.head_dim, gs, count, att_scr_, att_cells_, ao_, s, true);
         wg::pack(ao_, AQ, AQ, RB, act_, s);
         {
@@ -734,12 +739,9 @@ bool Dflash2Drafter::draft_batch(const int* sess, const int32_t* anchor, const i
             kernels::row_logprobs(logits_, D1, (int) n_vocab_, picks_, c_.top_k, lp_ + r1 * kernels::kLogprobStride, lp_scr_, s);
         }
     }
-    kernels::CandidateDraw draw;
-    for (int i = 0; i < count; ++i) {
-        const size_t r1 = (size_t) i * B + 1;
-        kernels::candidate_path(lp_ + r1 * kernels::kLogprobStride, kernels::kLogprobStride, c_.top_k, selh_ + r1 * c_.rank, pred_,
-                                succ_, c_.rank, tok_ + (size_t) i * B, D1, ids_ + (size_t) i * D1, conf_ + (size_t) i * D1, draw, s);
-    }
+    kernels::candidate_path_slots(lp_ + (size_t) kernels::kLogprobStride, kernels::kLogprobStride, c_.top_k, selh_ + (size_t) c_.rank,
+                                  pred_, succ_, c_.rank, tok_, D1, ids_, conf_, count, (int64_t) B * kernels::kLogprobStride,
+                                  (int64_t) B * c_.rank, B, D1, s);
     cudaMemcpyAsync(h_ids_, ids_, (size_t) count * D1 * 4, cudaMemcpyDeviceToHost, s);
     cudaMemcpyAsync(h_conf_, conf_, (size_t) count * D1 * 4, cudaMemcpyDeviceToHost, s);
     if (cudaGetLastError() != cudaSuccess) { err = "dflash2: batch draft failed on the device"; return false; }
