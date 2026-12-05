@@ -53,19 +53,12 @@ int weights(Context& context) {
          basalt::core::MtpDrafter::plan_bytes(basalt::core::MtpFiles::from(srcs),
                                               basalt::core::MtpDrafter::draft_geometry(basalt::core::MtpFiles::from(srcs), g),
                                               mtp_bytes, err));
-    uint64_t df_bytes = 0;
-    if (planned && !o.dflash2.empty() && o.spec >= 2) {
-        basalt::core::Dflash2Config dc;
-        if (!basalt::core::Dflash2Config::from_meta(context.model_file->meta(), g, srcs.dflash2.bytes, dc, err)) {
-            basalt::log::error("basalt generate", "%s", err.c_str());
-            return 1;
-        }
-        df_bytes = basalt::core::Dflash2Drafter::plan_bytes(dc, g, std::max(o.batch, 1), srcs.dflash2.bytes, head_bytes);
-    }
+    const uint64_t df_bytes = context.df_bytes;   // priced in layer_plan, before the split search
     if (planned) {
         // a layer split loads each stage's layers (the dense bytes partition) and the drafter's own copy of the head
         const bool draft_head = multi_gpu && !o.mtp.empty() && o.spec >= 2;
-        cuda0_fixed_bytes = pool_bytes + dense_bytes + head_bytes + (draft_head ? head_bytes : 0) + mtp_bytes + df_bytes +
+        cuda0_fixed_bytes = pool_bytes + dense_bytes + head_bytes + (draft_head ? head_bytes : 0) + mtp_bytes +
+                            (multi_gpu ? 0 : df_bytes) +   // a split's last stage holds the drafter, priced there
                             dense_i8.bytes(0, i8_hi, true) +
                             basalt::core::Verifier::hc8_plan_bytes(
                                 [&](const std::string& n) {

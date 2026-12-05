@@ -407,6 +407,7 @@ public:
     void set_wait_event(cudaEvent_t e) { wait_ev_ = e; }
     /// The block drafter's taps: once the attention read of layer l + 1 has completed layer l (one of `layers`, slot k),
     /// the mean of each window row's streams goes to taps + r * ld + k * n_embd.  Set before the windows are captured.
+    /// The taps buffer belongs to the device that runs the layers AFTER the tapped ones (a layer split's last stage).
     void set_dflash2_taps(float* taps, int64_t ld, std::vector<int> layers) {
         df_taps_ = taps;
         df_ld_ = ld;

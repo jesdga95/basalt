@@ -20,7 +20,9 @@
 // rows hold the tokens the list lacks that the conversations used (each draft's anchor, a prompt's latest ones), the
 // oldest replaced first.  The candidates are the best of those rows, each the value the whole head gives it, so a draft
 // changes only where a token outside the scored rows would have been among them.  One ring set per session (a batch slot
-// or the main sequence).  Every call runs on the stream it is given.
+// or the main sequence).  Every call runs on the stream it is given; the stream must belong to the device the object
+// loaded on: each call sets that device, and a stream from another one would launch kernels that read these buffers
+// over UVA, silently.
 #pragma once
 
 #include "basalt/kernels/q8_mma.hpp"
@@ -72,6 +74,8 @@ public:
     /// A request's prompt: its latest tokens the list lacks take context rows (with a draft vocabulary).
     void note_prompt(const int32_t* ids, int64_t n);
     bool on() const { return w_ != nullptr; }
+    /// The device the section's weights live on (set by load).
+    int device() const { return device_; }
     const Dflash2Config& config() const { return c_; }
     int drafts() const { return c_.block - 1; }
 
@@ -129,6 +133,7 @@ private:
     void* dev(size_t bytes, bool& ok);
 
     Dflash2Config c_;
+    int device_ = 0;   ///< the device load ran on
     int64_t n_embd_ = 0, n_vocab_ = 0, cap_ = 0;
     std::vector<void*> allocs_;
     uint8_t* w_ = nullptr;   // the section's bytes on the device
