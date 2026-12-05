@@ -568,7 +568,10 @@ public:
         }
         b.h_e = map_pin((int64_t) R * E, b.d_e);
         b.h_evalid = map_pin(R, b.d_evalid);
-        const bool prompt_mmq = R > kMaxWindow && basalt::prefill::mmq::built();
+        // The pinned staging that reads the experts' VRAM pointers zero-copy only pays when every expert is on the main
+        // card; with a RAM or peer tier the ring already stages them, and the pinned path stalls the layer behind its
+        // router ids (measured: Hy4 16K prefill 4096 -> 2950 tok/s).
+        const bool prompt_mmq = R > kMaxWindow && basalt::prefill::mmq::built() && tier_ && tier_->all_on_main();
         if (prompt_mmq) {
             const int64_t n_pairs = (int64_t) R * g_.n_used;
             const int64_t bnd_cap = (int64_t) 2 * g_.n_expert + 64;
@@ -639,6 +642,7 @@ public:
         xlat_ = b.xlat; lat_out_ = b.lat_out; moe_out_ = b.moe_out; sh_ = b.sh; erows_ = b.erows; ekv_ = b.ekv; evalid_ = b.evalid; eraw_ = b.eraw;
         pair_rows_ = b.pair_rows; pair_map_ = b.pair_map; pair_ident_ = b.pair_ident; mmq_ident_ = b.mmq_ident; mmq_xq_ = b.mmq_xq;
         xq_lat_ = b.xq_lat; xq_xn_ = b.xq_xn; hid_pin_ = b.hid_pin;
+        prompt_pinned_ = b.h_tok[0] != nullptr;
         for (int i = 0; i < 2; ++i) {
             h_tok_[i] = b.h_tok[i]; h_bnd_[i] = b.h_bnd[i]; h_map_[i] = b.h_map[i];
             h_w_gu_[i] = b.h_w_gu[i]; h_w_dn_[i] = b.h_w_dn[i];
@@ -2537,7 +2541,7 @@ private:
         const std::vector<uint8_t>* away = (size_t) tl < away_.size() && !away_[(size_t) tl].empty() ? &away_[(size_t) tl] : nullptr;
         auto gone = [&](int x) { return away && (*away)[(size_t) x]; };   // the second card computes it
         std::vector<std::pair<int, uint8_t*>> file;   // only the pack holds them
-        const bool zc = layer_zero_copy(el);
+        const bool zc = prompt_pinned_ && layer_zero_copy(el);   // only the pinned staging reads the VRAM pointers
         int e = 0, p = 0;
         while (e < g_.n_expert && p < ring_cap_) {
             if (gone(e)) {
@@ -4839,6 +4843,7 @@ private:
     void *mmq_xq_ = nullptr, *xq_lat_ = nullptr, *xq_xn_ = nullptr;
     int xq_n_type_ = -1;
     int32_t *hid_pin_ = nullptr;
+    bool prompt_pinned_ = false;   // the pinned prompt staging is in use (every expert on the main card)
     int32_t *h_tok_[2] = {nullptr, nullptr}, *h_bnd_[2] = {nullptr, nullptr}, *h_map_[2] = {nullptr, nullptr};
     const void **h_w_gu_[2] = {nullptr, nullptr}, **h_w_dn_[2] = {nullptr, nullptr};
     int32_t *mmq_ident_ = nullptr, *heads_ids_ = nullptr, *heads_bounds_ = nullptr;
