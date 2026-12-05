@@ -1,12 +1,14 @@
 // src/models/qwen4exp/kernels/hc_nf.cu - the hyper-connection read of a verify window at the 2048-wide shape (hc_lr 256)
 // as NInfer's FP8 gated-residual mix chain (Apache-2.0, see THIRD_PARTY_LICENSES), ported verbatim from ninfer
 // src/ops/gated_residual/mix/fp8/rtx5090/{fused_prefill.cuh (combine_stream_encode), small.cuh (down_small,
-// finish_small_down, grouped_up_kernel), small_mix.cuh (combine_stream_down, up_stream_mma), tma_up.cuh,
-// folded_up.cuh, shapes/fused_h2048.cu} and mix/fp8/kernel/output.cuh.
+// finish_small_down, grouped_up_kernel), tma_up.cuh, folded_up.cuh, shapes/fused_h2048.cu} and
+// mix/fp8/kernel/output.cuh.  The stream route of a few tokens is Basalt's: NInfer's (small_mix.cuh) computes in BF16 on
+// CUDA cores, so a token's bits would depend on its window's size.
 //
 // The matrices are the pack's hc_fp8 copies (E4M3 codes, one BF16 scale a row, rounded once from the checkpoint's BF16).
 // The chain at m tokens:
-//   m <= 4:   combine_stream_down (R', the stream norms, the down and injection dots on CUDA cores) + up_stream_mma
+//   m <= 4:   combine_stream_down (the encoded route's combine, codes, down product and SiLU in one kernel) +
+//             grouped_up_kernel quantizing the rank vector itself: the same bits as the route below
 //   m > 4:    combine_stream_encode (R', the norms, E4M3 codes per K segment, injection dots) + down_small (TMA) +
 //             finish_small_down (silu, E4M3 rank vector) + the up product with the fused gate/mix epilogue:
 //             grouped_up_kernel (m <= 32), the cp.async FP8 GEMM (m <= 128), up_tma with folded streams (larger)
@@ -482,10 +484,13 @@ struct GroupedUpSchedule : Fp8A8MmaSchedule<Tokens, 32, Sg::kUpGroup, Tokens / 1
 };
 
 // Scales and normalized values enter shared memory with the first K group.
-template <class Sg, int Tokens>
+// Latent (the stream route): the rank vector arrives as FP32 values (finish_small_down's SiLU outputs) and is quantized
+// here as finish_small_down quantizes it; the staged rows are copied to `updated`.
+template <class Sg, int Tokens, bool Latent>
 __global__ __launch_bounds__(128, 2) void grouped_up_kernel(const std::uint8_t* input, const float* input_scales,
                                                             const std::uint8_t* weights, const Bf* weight_scales,
-                                                            UpOutput output) {
+                                                            UpOutput output, const float* latent, const float* staged,
+                                                            float* updated) {
     using S = GroupedUpSchedule<Sg, Tokens>;
     constexpr int Rows = S::kBlockRows, Group = Sg::kUpGroup, Groups = Sg::kRank / Group;
     constexpr int Threads = S::kThreads;
@@ -511,7 +516,7 @@ __global__ __launch_bounds__(128, 2) void grouped_up_kernel(const std::uint8_t* 
     };
     const auto stage_input = [&](int slot, int group) {
 #pragma unroll
-        for (int i = 0; i < Tokens * (Group / 16) / Threads; ++i) {
+        for (int i = 0; i < (Latent ? 0 : Tokens * (Group / 16) / Threads); ++i) {
             const int row = tid / (Group / 16) + i * Threads / (Group / 16);
             const int k = tid % (Group / 16) * 16;
             const bool valid = row < output.columns;
@@ -519,7 +524,7 @@ __global__ __launch_bounds__(128, 2) void grouped_up_kernel(const std::uint8_t* 
                                           input + (valid ? row : 0) * Sg::kRank + group * Group + k, valid ? 16 : 0);
         }
         if (group == 0) {
-            if (tid < Tokens * Groups / 4) {
+            if (!Latent && tid < Tokens * Groups / 4) {
                 const int bytes = min(16, max(0, (output.columns * Groups - tid * 4) * 4));
                 cp_async_zfill<16, Cache::ca>(scales + tid * 4, input_scales + (bytes ? tid * 4 : 0), bytes);
             }
@@ -549,6 +554,31 @@ __global__ __launch_bounds__(128, 2) void grouped_up_kernel(const std::uint8_t* 
     wait_for_dependencies();
     stage_input(0, 0);
     cp_commit();
+    if constexpr (Latent) {
+        static_assert(Groups == 1 && 2 * Threads == Sg::kRank);
+        __shared__ float maxima[Threads / 32];
+        for (int t = 0; t < output.columns; ++t) {
+            const float v0 = latent[t * Sg::kRank + tid], v1 = latent[t * Sg::kRank + Threads + tid];
+            const float m = warp_max(fmaxf(fabsf(v0), fabsf(v1)));
+            if (lane == 0) maxima[warp] = m;
+            __syncthreads();
+            float maximum = maxima[0];
+#pragma unroll
+            for (int i = 1; i < Threads / 32; ++i) maximum = fmaxf(maximum, maxima[i]);
+            const float scale = maximum > 0 ? maximum / 448.F : 0.F;
+            const float inverse = scale > 0 ? 1.F / scale : 0.F;
+            x[t * Group + fp8_mma_shared_byte<S>(t, tid)] = __nv_cvt_float_to_fp8(v0 * inverse, __NV_SATFINITE, __NV_E4M3);
+            x[t * Group + fp8_mma_shared_byte<S>(t, Threads + tid)] =
+                __nv_cvt_float_to_fp8(v1 * inverse, __NV_SATFINITE, __NV_E4M3);
+            if (tid == 0) scales[t] = scale;
+            __syncthreads();
+        }
+        if (staged != nullptr && tid < 32 * output.columns) {
+            const int t = tid / 32, stream = tid % 32 / 8, f = tid % 8;
+            const std::int64_t at = std::int64_t(t) * Sg::kTotal + stream * Sg::kWidth + row_begin / Sg::kStreams + f;
+            updated[at] = staged[at];
+        }
+    }
     if constexpr (Groups > 1) {
         stage_input(1, 1);
         cp_commit();
@@ -719,131 +749,140 @@ void launch_tma_up(Fp8A8Operands a, UpOutput output, cudaStream_t stream) {
     });
 }
 
-// ---- m <= 4: the stream route (small_mix.cuh) ---------------------------------------------------------------------
+// ---- m <= 4: the stream route ---------------------------------------------------------------------------------------
+//
+// The encoded route's arithmetic at a few tokens in two kernels, so a token's bits do not depend on its window's size:
+// its rows, E4M3 codes and segment scales are formed as combine_stream_encode forms them, its down partials are
+// down_small's MMA chains (16 k32 steps a K segment; the window's other rows are zero), finish_small_down's reduction
+// and SiLU follow in the same CTA, and grouped_up_kernel quantizes the rank vector and runs the up product.
 
-struct VectorWeights {
-    const std::uint8_t* codes;
-    const Bf* scales;
-    const Bf* injection;
-};
+constexpr int kStreamColumns = 4;
+constexpr int kDownParts = 16, kDownSegmentK = G::kTotal / kDownParts, kDownSteps = kDownSegmentK / 32;
+constexpr int kDownRowsPerCta = 8, kDownWeightBytes = kDownRowsPerCta * G::kTotal;
+static_assert(kDownParts == Segment<16, 16>::kSegmentPartitions && G::kRank / kDownRowsPerCta == 32);
 
-// Split the grid across columns and streams. Each warp owns one down or injection row and fetches its independent
-// weights before the CTA reduces the RMS.  Group 0 stages the updated rows (FP32) and writes the normalized BF16 rows.
-template <int Blocks, int Columns, Mode M>
-__global__ __launch_bounds__(Columns <= 2 ? 256 : 512) void combine_stream_down(Inputs o, VectorWeights w, float* staged,
-                                                                                Bf* normalized, float* partials) {
-    constexpr int H = G::kWidth, R = G::kRank, K = G::kTotal, Stride = R + 4;
-    constexpr int Threads = Columns <= 2 ? 256 : 512, Streams = Columns * 4;
-    const int stream = blockIdx.x % Streams, s = stream % 4, t = stream / 4;
-    const int group = blockIdx.x / Streams, groups = (Blocks + Streams - 1 - stream) / Streams;
-    const int rows = w.injection ? Stride : R;
-    static_assert((Stride + Blocks / Streams - 1) / (Blocks / Streams) <= Threads / 32);
-    const int first = group * rows / groups, end = (group + 1) * rows / groups;
-    const int tid = threadIdx.x, lane = tid % 32, row = first + tid / 32;
-    if (tid == 0) trigger_dependents();
-    uint4 codes[4]{};
-    if (row < end && row < R) {
-#pragma unroll
-        for (int it = 0; it < 4; ++it) codes[it] = load_ldg<uint4>(w.codes + row * K + s * H + (it * 32 + lane) * 16);
-    }
-    // the weights load during the previous kernel's tail (a programmatic launch); its rows are read after the wait
-    wait_for_dependencies();
-    __shared__ __align__(16) Bf z[H];
-    __shared__ float sums[Threads / 32], inverse;
-    float v[8];
-    const int base = stream * H + tid * 8;
-    float sum = 0.F;
-    if (tid < H / 8) combine8<M>(o, t, stream, tid * 8, v, sum, group == 0 ? staged : nullptr);
-    sum = block_reduce_sum<Threads>(sum, sums);
-    if (tid == 0) inverse = rsqrtf(sum * (1.F / H) + o.epsilon);
-    __syncthreads();
-    if (tid < H / 8) {
-        const Bf16x8Pack xn = normalize8(v, o.w_norm + s * H + tid * 8, inverse);
-        store_vec(z + tid * 8, load_vec<uint4>(&xn));
-        if (group == 0) store_vec(normalized + base, load_vec<uint4>(&xn));
-    }
-    __syncthreads();
-    if (row >= end) return;
-    float2 acc[2]{};
-#pragma unroll
-    for (int it = 0; it < 4; ++it) {
-        const int k = (it * 32 + lane) * 16;
-        const auto c = codes[it];
-        const unsigned words[]{c.x, c.y, c.z, c.w};
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const auto y = row < R ? fp8_code2_to_float2(std::uint16_t(words[i / 2] >> (16 * (i % 2))))
-                                   : __bfloat1622float2(load_vec<Pair>(w.injection + (row - R) * K + s * H + k + i * 2));
-            const auto x = __bfloat1622float2(load_vec<Pair>(z + k + i * 2));
-            auto& a = acc[i % 2];
-            a.x = fmaf(x.x, y.x, a.x);
-            a.y = fmaf(x.y, y.y, a.y);
-        }
-    }
-    const float dot = warp_reduce_sum((acc[0].x + acc[0].y) + (acc[1].x + acc[1].y));
-    if (lane == 0) partials[stream * Stride + row] = dot;
-}
+template <int Columns>
+constexpr int stream_down_shared_bytes() { return kDownWeightBytes + Columns * G::kTotal; }
 
-// Eight warps own eight features. They reuse up weights across all columns, folding the four stream contributions into
-// SiLU in shared memory.  `next` takes the raw injection dots.
-__global__ __launch_bounds__(256) void up_stream_mma(const float* partials, const Bf* down_scales, VectorWeights w,
-                                                     UpOutput out, const float* staged, float* updated, float* next) {
-    constexpr int H = G::kWidth, R = G::kRank, Stride = R + 4;
-    const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32, tile = warp / 4, part = warp % 4;
-    const int feature = blockIdx.x * 8;
-    const int local_row = tile * 16 + lane / 2;
-    const int parent = (local_row / 8) * H + feature + local_row % 8;
-    __shared__ __align__(16) Bf weights[8][16][72], latent[8][R];
-    __shared__ __align__(8) float dots[4][32][8];
-    // Stage the independent up weights before waiting on the stream projections.
-#pragma unroll
-    for (int it = 0; it < 2; ++it) {
-        int k = it * 32 + (lane % 2) * 16;
-        auto bytes = load_ldg<uint4>(w.codes + parent * R + part * 64 + k);
-        const unsigned words[]{bytes.x, bytes.y, bytes.z, bytes.w};
-#pragma unroll
-        for (int i = 0; i < 8; ++i)
-            reinterpret_cast<unsigned*>(&weights[warp][lane / 2][k])[i] = fp8_e4m3x2_to_bf16x2_bits(words[i / 2] >> ((i % 2) * 16));
+// One CTA owns eight rank rows and every K segment.  Its 1024 threads form four 256-thread groups, a stream each, that
+// repeat combine_stream_encode's CTA for every token; warps 0..15 then run a K segment's MMA chain each.  The staged and
+// normalized rows are written by lane `blockIdx.x` of every warp (the 32 CTAs share the writes); the injection dots by
+// CTA j for the injection row j.
+template <int Columns, Mode M, bool Inject>
+__global__ __launch_bounds__(1024, 1) void combine_stream_down(Inputs o, const std::uint8_t* down_codes,
+                                                                const Bf* down_scales, const Bf* inject_w, float* staged,
+                                                                Bf* normalized, float* values, float* inject_out) {
+    constexpr int H = G::kWidth, R = G::kRank, K = G::kTotal, Parts = kDownParts, Rows = kDownRowsPerCta;
+    extern __shared__ __align__(16) unsigned char storage[];
+    std::uint8_t* weights = storage;                     // [part][k32 step][row][32], then the partials
+    std::uint8_t* codes = storage + kDownWeightBytes;    // [Columns][K]
+    __shared__ float sums[4][8], inverse[4], maxima[32], dots[32], scales[Columns][Parts], inject_parts[Columns][Parts];
+    const int tid = threadIdx.x, lane = tid % 32, warp = tid / 32, s = tid / 256, i = tid % 256;
+    const int row0 = blockIdx.x * Rows;
+    // the CTA's down rows, before the wait
+    for (int c = tid; c < Rows * K / 16; c += 1024) {
+        const int g = c / (K / 16), kc = c % (K / 16);   // row, 16-byte chunk of the row
+        const int part = kc / (kDownSegmentK / 16), step = kc / 2 % kDownSteps, half = kc % 2;
+        cp_async<16, Cache::cg>(weights + ((part * kDownSteps + step) * Rows + g) * 32 + half * 16,
+                                down_codes + (std::size_t) (row0 + g) * K + kc * 16);
     }
-    // the next kernel (the q8_1 rows, then the attention or the MoE) stages its weights while this one finishes
+    cp_commit();
+    const bool injects = Inject && blockIdx.x < 4;
+    uint4 iw{};
+    if (injects) iw = load_ldg<uint4>(inject_w + (blockIdx.x * 4 + s) * H + i * 8);
     if (tid == 0) trigger_dependents();
     wait_for_dependencies();
-    for (int t = 0; t < out.columns; ++t) {
-        const float* partial = partials + t * 4 * Stride + tid;
-        float a = partial[0] + partial[Stride] + partial[2 * Stride] + partial[3 * Stride];
-        latent[t][tid] = __float2bfloat16_rn(silu(a * __bfloat162float(down_scales[tid]) * .25F));
-        if (next && blockIdx.x == 0 && tid < 4) {
-            const float* b = partial + R;
-            next[t * 4 + tid] = b[0] + b[Stride] + b[2 * Stride] + b[3 * Stride];
+    const bool writer = lane == (int) blockIdx.x;
+#pragma unroll 1
+    for (int t = 0; t < Columns; ++t) {
+        const int row = t * 4 + s;
+        float v[8], sum = 0;
+        combine8<M>(o, t, row, i * 8, v, sum, staged != nullptr && writer ? staged : nullptr);
+        // block_reduce_sum<256> over the stream's group
+        sum = warp_reduce_sum(sum);
+        if (lane == 0) sums[s][i / 32] = sum;
+        __syncthreads();
+        if (i < 32) {
+            float x = i < 8 ? sums[s][i] : 0.0f;
+            x = warp_reduce_sum<8>(x);
+            if (i == 0) inverse[s] = rsqrtf(x * (1.F / H) + o.epsilon);
         }
-    }
-    __syncthreads();
-    float acc[4]{};
+        __syncthreads();
+        const Bf16x8Pack xn = normalize8(v, o.w_norm + s * H + i * 8, inverse[s]);
+        if (writer) store_vec(normalized + (std::int64_t) row * H + i * 8, load_vec<uint4>(&xn));
+        float2 x[4];
+        float maximum = 0;
 #pragma unroll
-    for (int k = 0; k < 64; k += 16) {
-        const int r = lane / 4, j = 2 * (lane % 4);
-        auto load = [](const Bf* v) { return *reinterpret_cast<const unsigned*>(v); };
-        unsigned b0 = 0, b1 = 0;
-        if (r < out.columns) {
-            b0 = load(&latent[r][part * 64 + k + j]);
-            b1 = load(&latent[r][part * 64 + k + j + 8]);
+        for (int p = 0; p < 4; ++p) {
+            x[p] = __bfloat1622float2(xn.pair[p]);
+            maximum = fmaxf(maximum, fmaxf(fabsf(x[p].x), fabsf(x[p].y)));
         }
-        mma_bf16(acc[0], acc[1], acc[2], acc[3], load(&weights[warp][r][k + j]), load(&weights[warp][r + 8][k + j]),
-                 load(&weights[warp][r][k + j + 8]), load(&weights[warp][r + 8][k + j + 8]), b0, b1);
+        if (injects) {
+            const auto w = load_vec<Bf16x8Pack>(&iw);
+            float a = 0;
+#pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                auto y = __bfloat1622float2(w.pair[p]);
+                a = fmaf(x[p].x, y.x, a);
+                a = fmaf(x[p].y, y.y, a);
+            }
+            a = warp_reduce_sum(a);
+            if (lane == 0) dots[warp] = a;
+        }
+        maximum = warp_max(maximum);
+        if (lane == 0) maxima[warp] = maximum;
+        __syncthreads();
+        const int part = warp / 2;   // the stream's segment (two warps a segment)
+        const float scale = fmaxf(maxima[2 * part], maxima[2 * part + 1]) / 448.F;
+        if (tid == part * 64) {
+            scales[t][part] = scale;
+            if (injects) inject_parts[t][part] = dots[2 * part] + dots[2 * part + 1];
+        }
+        const float inv = scale > 0 ? 1.F / scale : 0;
+        alignas(8) std::uint16_t bits[4];
+#pragma unroll
+        for (int p = 0; p < 4; ++p)
+            bits[p] = __nv_cvt_float2_to_fp8x2(make_float2(x[p].x * inv, x[p].y * inv), __NV_SATFINITE, __NV_E4M3);
+        store_vec(codes + t * K + s * H + i * 8, load_vec<uint2>(bits));
+        __syncthreads();   // the reductions' shared values are the next token's
     }
-    const int d = lane / 4 + tile * 16, t0 = 2 * (lane % 4);
-    store_vec(&dots[part][d][t0], make_float2(acc[0], acc[1]));
-    store_vec(&dots[part][d + 8][t0], make_float2(acc[2], acc[3]));
+    if (injects && tid < Columns) {
+        float dot = 0;
+#pragma unroll
+        for (int part = 0; part < Parts; ++part) dot += inject_parts[tid][part];
+        inject_out[tid * 4 + blockIdx.x] = dot;
+    }
+    cp_wait<0>();
     __syncthreads();
-    const int t = tid / 32, r = tid % 32;
-    if (t < out.columns) {
-        int idx = (r / 8) * H + feature + r % 8;
-        const float a = dots[0][r][t] + dots[1][r][t] + dots[2][r][t] + dots[3][r][t];
-        float y = sigmoid(a * __bfloat162float(w.scales[idx])) * __bfloat162float(out.z[t * H * 4 + idx]);
-        if (staged) updated[t * H * 4 + idx] = staged[t * H * 4 + idx];
-        y += __shfl_down_sync(0xffffffff, y, 16);
-        y += __shfl_down_sync(0xffffffff, y, 8);
-        if (r < 8) out.x[t * H + feature + r] = y * .25F;
+    const int g = lane / 4, q = lane % 4;
+    float c[4]{};
+    if (warp < Parts) {
+#pragma unroll
+        for (int j = 0; j < kDownSteps; ++j) {
+            const std::uint8_t* wf = weights + ((warp * kDownSteps + j) * Rows + g) * 32;
+            unsigned a0 = 0, a2 = 0;
+            if (g < Columns) {
+                const std::uint8_t* xr = codes + g * K + warp * kDownSegmentK + 32 * j;
+                a0 = *reinterpret_cast<const unsigned*>(xr + 4 * q);
+                a2 = *reinterpret_cast<const unsigned*>(xr + 16 + 4 * q);
+            }
+            mma_fp8_e4m3(c[0], c[1], c[2], c[3], a0, 0U, a2, 0U, *reinterpret_cast<const unsigned*>(wf + 4 * q),
+                         *reinterpret_cast<const unsigned*>(wf + 16 + 4 * q));
+        }
+    }
+    __syncthreads();   // the weights are read: their space takes the partials [part][Columns][Rows]
+    float* partial = reinterpret_cast<float*>(storage);
+    if (warp < Parts && g < Columns) {
+        partial[(warp * Columns + g) * Rows + 2 * q] = c[0];
+        partial[(warp * Columns + g) * Rows + 2 * q + 1] = c[1];
+    }
+    __syncthreads();
+    if (tid < Columns * Rows) {
+        const int t = tid / Rows, r = tid % Rows;
+        float sum = 0;
+#pragma unroll
+        for (int part = 0; part < Parts; ++part) sum = fmaf(partial[(part * Columns + t) * Rows + r], scales[t][part], sum);
+        values[t * R + row0 + r] = silu(sum * __bfloat162float(down_scales[row0 + r]) * .25F);
     }
 }
 
@@ -926,29 +965,39 @@ struct Read {
 
 void launch_stream(const Read& r, Mode mode, Scratch s, cudaStream_t stream) {
     const int m = r.in.columns;
-    VectorWeights d{r.down.codes, reinterpret_cast<const Bf*>(r.down.scales), r.inject};
-    VectorWeights up{r.up.codes, reinterpret_cast<const Bf*>(r.up.scales), nullptr};
     const bool stage = mode != Mode::None || r.in.R_out != r.in.R;
-    const UpOutput out{s.normalized, r.mixed, m};
+    float* values = s.partials;   // [m][R] the SiLU outputs
     with_mode(mode, [&]<Mode M>() {
-        const auto submit = [&]<int Columns>() {
-            constexpr int Blocks = Columns == 1 ? 170 : 340;
-            constexpr int Threads = Columns <= 2 ? 256 : 512;
+        const auto submit = [&]<int Columns, bool Inject>() {
+            constexpr auto kernel = combine_stream_down<Columns, M, Inject>;
+            const int bytes = prepare_shared<stream_down_shared_bytes<Columns>(), kernel, true>();
             // the caller's PdlScope says whether the read follows a kernel (and takes its plain launch here)
-            launch_pdl(combine_stream_down<Blocks, Columns, M>, dim3(Blocks), dim3(Threads), 0, stream, r.in, d, s.staged,
-                       s.normalized, s.partials);
+            launch_pdl(kernel, dim3(G::kRank / kDownRowsPerCta), dim3(1024), (std::size_t) bytes, stream, r.in,
+                       (const std::uint8_t*) r.down.codes, reinterpret_cast<const Bf*>(r.down.scales), r.inject,
+                       stage ? s.staged : nullptr, s.normalized, values, r.inject_out);
             NF_CUDA_CHECK(cudaGetLastError());
-            NF_CUDA_CHECK(launch_dependent({dim3(256), dim3(256), 0, stream}, up_stream_mma, (const float*) s.partials,
-                                           d.scales, up, out, stage ? (const float*) s.staged : nullptr, r.in.R_out,
-                                           r.inject != nullptr ? r.inject_out : nullptr));
         };
-        switch (m) {
-        case 1: return submit.template operator()<1>();
-        case 2: return submit.template operator()<2>();
-        case 3: return submit.template operator()<3>();
-        default: return submit.template operator()<4>();
-        }
+        const auto columns = [&]<bool Inject>() {
+            switch (m) {
+            case 1: return submit.template operator()<1, Inject>();
+            case 2: return submit.template operator()<2, Inject>();
+            case 3: return submit.template operator()<3, Inject>();
+            default: return submit.template operator()<4, Inject>();
+            }
+        };
+        if (r.inject != nullptr)
+            columns.template operator()<true>();
+        else
+            columns.template operator()<false>();
     });
+    using Sg = Segment<16, 16>;
+    using S = GroupedUpSchedule<Sg, 16>;
+    constexpr auto kernel = grouped_up_kernel<Sg, 16, true>;
+    const int bytes = prepare_shared<S::kSharedBytes, kernel>();
+    NF_CUDA_CHECK(launch_dependent({dim3(G::kTotal / S::kBlockRows), dim3(S::kThreads), std::size_t(bytes), stream}, kernel,
+                                   (const std::uint8_t*) nullptr, (const float*) nullptr, r.up.codes,
+                                   reinterpret_cast<const Bf*>(r.up.scales), UpOutput{s.normalized, r.mixed, m},
+                                   (const float*) values, (const float*) (stage ? s.staged : nullptr), r.in.R_out));
 }
 
 template <class Sg, int T, bool Inject>
@@ -997,11 +1046,12 @@ void launch_encoded(const Read& r, Mode mode, Scratch s, cudaStream_t stream) {
         const auto submit = [&]<int Tokens>() {
             using Sg = Segment<16, 16>;
             using S = GroupedUpSchedule<Sg, Tokens>;
-            constexpr auto kernel = grouped_up_kernel<Sg, Tokens>;
+            constexpr auto kernel = grouped_up_kernel<Sg, Tokens, false>;
             const int bytes = prepare_shared<S::kSharedBytes, kernel>();
             NF_CUDA_CHECK(launch_dependent({dim3(G::kTotal / S::kBlockRows), dim3(S::kThreads), std::size_t(bytes), stream},
                                            kernel, ucodes, uscales, r.up.codes,
-                                           reinterpret_cast<const Bf*>(r.up.scales), output));
+                                           reinterpret_cast<const Bf*>(r.up.scales), output, (const float*) nullptr,
+                                           (const float*) nullptr, (float*) nullptr));
         };
         if (m <= 16)
             submit.template operator()<16>();
@@ -1056,7 +1106,7 @@ bool hc_nf_read(const HcFusedArgs& a, void* stream_) {
     r.mixed = a.mixed;
     const Mode mode = !a.apply ? Mode::None : a.c_parts != nullptr ? Mode::Parts : Mode::Block;
     const Scratch s = scratch();
-    if (a.T <= 4)
+    if (a.T <= kStreamColumns)
         launch_stream(r, mode, s, stream);
     else
         launch_encoded(r, mode, s, stream);
