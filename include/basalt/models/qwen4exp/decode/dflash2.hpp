@@ -168,6 +168,11 @@ private:
               int T, const kernels::wgemm::Workspace& ws, cudaStream_t s) const;
     void* dev(size_t bytes, bool& ok);
     void log_held(const Dflash2HeadBuffers& head) const;   // the bytes held against the plan with `head`
+    void pre_attn(int l, cudaStream_t s);    // layer l from its input up to q, k and v
+    void post_attn(int l, cudaStream_t s);   // layer l from its attention's output to its output
+    void head_pick(cudaStream_t s);          // the head's candidates and the path through them
+    void part(int k, cudaStream_t s);
+    void run_part(int k, cudaStream_t s);
 
     Dflash2Config c_;
     int64_t n_embd_ = 0, n_vocab_ = 0, cap_ = 0;
@@ -224,6 +229,9 @@ private:
     int32_t *h_meta_ = nullptr, *h_ids_ = nullptr;   // pinned
     float* h_conf_ = nullptr;
     int64_t att_cells_ = 0;
+    std::vector<cudaGraphExec_t> parts_;   // a draft's parts between its attention calls, as graphs
+    bool graphs_ = true;
+    bool head_ok_ = true;   // the last captured or direct head launch went out
 };
 
 }  // namespace basalt::core
