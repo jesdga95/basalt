@@ -690,16 +690,17 @@ __global__ void swiglu_il_kernel(const float* __restrict__ gu, uint16_t* __restr
 }
 // fp16(silu(g) * u), saturated (hf_sat), of one row (a block of 128 threads), straight into the row of an int8 plane
 // (prefill/i8_rows.cuh), as i8::quantize of those FP16 rows would write it
-__global__ void __launch_bounds__(128) swiglu_pair_i8_kernel(const float* __restrict__ g, const float* __restrict__ u,
+__global__ void __launch_bounds__(128) swiglu_pair_i8_kernel(const uint16_t* __restrict__ g, const uint16_t* __restrict__ u,
                                                              int8_t* __restrict__ codes, float* __restrict__ scales,
                                                              int64_t width) {
     __shared__ float red[4];
     const int64_t r = blockIdx.x;
-    const float* gr = g + r * width;
-    const float* ur = u + r * width;
+    const uint16_t* gr = g + r * width;
+    const uint16_t* ur = u + r * width;
     auto four = [&](int64_t c, float (&v)[4]) {
-        const float4 a = *reinterpret_cast<const float4*>(gr + c), b = *reinterpret_cast<const float4*>(ur + c);
-        const float ga[4] = {a.x, a.y, a.z, a.w}, ub[4] = {b.x, b.y, b.z, b.w};
+        const uint2 a = *reinterpret_cast<const uint2*>(gr + c), b = *reinterpret_cast<const uint2*>(ur + c);
+        const float ga[4] = {bfv((uint16_t) a.x), bfv((uint16_t) (a.x >> 16)), bfv((uint16_t) a.y), bfv((uint16_t) (a.y >> 16))};
+        const float ub[4] = {bfv((uint16_t) b.x), bfv((uint16_t) (b.x >> 16)), bfv((uint16_t) b.y), bfv((uint16_t) (b.y >> 16))};
 #pragma unroll
         for (int j = 0; j < 4; ++j) v[j] = __half2float(__ushort_as_half(hf_sat(ga[j] / (1.0f + __expf(-ga[j])) * ub[j])));
     };
@@ -1104,7 +1105,7 @@ void swiglu_interleaved(const float* gu, uint16_t* h16, int64_t n, void* stream)
     swiglu_il_kernel<<<blocks_for(n * FF), 256, 0, (cudaStream_t) stream>>>(gu, h16, n);
     check("swiglu_interleaved");
 }
-void swiglu_pair_i8(const float* g, const float* u, void* plane, int64_t n, void* stream, int64_t width) {
+void swiglu_pair_i8(const uint16_t* g, const uint16_t* u, void* plane, int64_t n, void* stream, int64_t width) {
     if (n <= 0) return;
     const int64_t w = width > 0 ? width : (int64_t) FF;
     swiglu_pair_i8_kernel<<<(unsigned) n, 128, 0, (cudaStream_t) stream>>>(g, u, static_cast<int8_t*>(plane),

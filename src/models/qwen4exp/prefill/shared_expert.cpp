@@ -11,7 +11,7 @@ bool Prefill::Run::Chunk::shared_expert(const core::LayerView& v, const core::We
                                               const core::WeightRef* wsu, const core::WeightRef* wsd) {
     // the shared expert and its scalar gate
     if (!i8_proj(m.gemm, v, m.mixed_h, T, {{"ffn_gate_shexp.weight", wsg, m.sgate}, {"ffn_up_shexp.weight", wsu, m.sup}},
-                 err))
+                 err, i8::Epilogue::StoreBF16))
         return false;
     // the SwiGLU straight into the down product's int8 activations
     swiglu_pair_i8(m.sgate, m.sup, m.gemm.i8_plane(), T, m.cs);

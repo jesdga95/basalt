@@ -74,9 +74,9 @@ struct Prefill::Impl {
     float* attn_scratch = nullptr;
     int64_t attn_batch = 32, cap = 0;
     // MoE
-    float *logits = nullptr, *w = nullptr, *GU = nullptr, *Dm = nullptr, *sgate = nullptr, *sup = nullptr,
+    float *logits = nullptr, *w = nullptr, *GU = nullptr, *Dm = nullptr,
           *sg = nullptr;
-    uint16_t* shared = nullptr;   // BF16 rows
+    uint16_t *shared = nullptr, *sgate = nullptr, *sup = nullptr;   // BF16 rows
     int32_t *ids = nullptr, *slot_dev = nullptr, *src_dev = nullptr;
     uint16_t *Xs = nullptr, *Hh = nullptr;
     // MMQ: the activations quantized per layer, H in FP32 and its group's quantized rows, the identity

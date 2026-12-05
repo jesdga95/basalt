@@ -251,7 +251,7 @@ void swiglu_interleaved(const float* gu, uint16_t* h16, int64_t n, void* stream)
         default: prefill_flash::swiglu_interleaved(gu, h16, n, stream);
     }
 }
-void swiglu_pair_i8(const float* g, const float* u, void* plane, int64_t n, void* stream, int64_t width) {
+void swiglu_pair_i8(const uint16_t* g, const uint16_t* u, void* plane, int64_t n, void* stream, int64_t width) {
     switch (shape_index()) {
         case kMoeShape: prefill_moe::swiglu_pair_i8(g, u, plane, n, stream, width); break;
         case kA3bShape: prefill_a3b::swiglu_pair_i8(g, u, plane, n, stream, width); break;
