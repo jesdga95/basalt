@@ -1,5 +1,6 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/on_device.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/core/elastic_kv.hpp"
 #include "context.hpp"
@@ -416,11 +417,41 @@ int sessions(Context& context) {
     }
     // the block drafter (the pack's dflash2 section) in place of the MTP: one ring set per slot
     basalt::core::Dflash2Drafter dflash2;
-    if (!o.dflash2.empty() && o.spec >= 2 &&
-        !dflash2.load(srcs.dflash2, model_file.meta(), g, std::max(o.batch, 1),
-                      basalt::core::dflash2_weights_of(o.dflash2_weights), err)) {
-        basalt::log::error("basalt generate", "%s%s", err.c_str(), vram_free_note().c_str());
-        return 1;
+    if (!o.dflash2.empty() && o.spec >= 2) {
+        // the drafter runs on the stage that reads each tapped layer's next-layer block input: a split's last stage
+        const int df_dev = last_st ? last_st->dev : 0;
+        basalt::core::Dflash2Config dc;
+        {
+            std::string derr;
+            if (!basalt::core::Dflash2Config::from_meta(model_file.meta(), g, srcs.dflash2.bytes, dc, derr))
+                return fatal_start_error(derr);
+        }
+        for (const int t : dc.targets) {
+            if (last_st) {
+                if (stage_of(t + 1) != (int) stages.size())
+                    return fatal_start_error("the block drafter taps layer " + std::to_string(t) +
+                                             ", whose tap is read on layer " + std::to_string(t + 1) +
+                                             ", which is not the split's last stage: move the cut with --diag-gpu-cut");
+            } else if (split_same) {
+                // --diag-gpu-same: the taps would need the second stage's own verifier (ver_same); the wiring
+                // (stages.back(), df_stream) is a real-split-only path, so name the real remedy.
+                return fatal_start_error("the block drafter is not wired for --diag-gpu-same: the taps need the "
+                                         "last stage's own verifier; drop --diag-gpu-same");
+            }
+        }
+        // the mapped table is pinned host memory: UVA makes every CUDA device a reader of it, so the
+        // drafter's tap kernel reads it from the stage it runs on
+        if (basalt::core::native_embed() == nullptr || !basalt::core::native_embed()->mapped())
+            return fatal_start_error("the block drafter needs the embedding table mapped in host memory");
+        {
+            const basalt::core::OnDevice on(df_dev);
+            if (!dflash2.load(srcs.dflash2, model_file.meta(), g, std::max(o.batch, 1),
+                              basalt::core::dflash2_weights_of(o.dflash2_weights), err)) {
+                basalt::log::error("basalt generate", "%s%s", err.c_str(), vram_free_note().c_str());
+                return 1;
+            }
+        }
+        basalt::log::info("basalt generate", "block drafter: CUDA%d (the taps' stage)", dflash2.device());
     }
     const bool df_on = dflash2.on();
     kv_elastic_guard.reset();   // every later state: whole

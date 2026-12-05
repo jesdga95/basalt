@@ -239,6 +239,9 @@ private:
     std::vector<int32_t> hist_stage{};
     int hist_dev{};
     basalt::core::Verifier ver{};
+    /// The stream the drafter's commits and drafts run on: the device that holds the drafter runs the tap readers,
+    /// the last stage under a layer split (its verifier's stream lives on that device).
+    cudaStream_t df_stream() const { return stages.empty() ? ver.stream() : stages.back()->ver.stream(); }
     basalt::core::VerifyHits vh{};
     // --diag-fixed-experts: the windows' residency tables, no expert in VRAM (the host's, and one per card), so the CPU
     // pool computes every row of a window whatever the cards hold

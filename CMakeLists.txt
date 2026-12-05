@@ -227,6 +227,15 @@ if(BUILD_TESTING)
   target_include_directories(qwen4exp_dflash2_checks_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(qwen4exp_dflash2_checks_test PRIVATE model_file artifact warnings)
   basalt_cpu_test(NAME qwen4exp_dflash2_checks_test COMMAND qwen4exp_dflash2_checks_test)
+  # the block drafter on a layer split's last stage: the split's greedy tokens are the one card's with the drafter and
+  # the split's without; a cut leaving a tap's reader on CUDA0 is refused (35B pack and two GPUs; skipped without)
+  add_executable(qwen4exp_dflash2_split_test tests/models/qwen4exp/serve/dflash2_split_test.cpp)
+  target_include_directories(qwen4exp_dflash2_split_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
+  target_link_libraries(qwen4exp_dflash2_split_test PRIVATE platform ${_gpu_runtime_target})
+  add_dependencies(qwen4exp_dflash2_split_test basalt)   # the child the test drives
+  basalt_gpu_test(NAME qwen4exp_dflash2_split_test COMMAND qwen4exp_dflash2_split_test)
+  set_tests_properties(qwen4exp_dflash2_split_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 2400
+    ENVIRONMENT "BASALT_BIN=$<TARGET_FILE:basalt>")
 endif()
 endif()
 

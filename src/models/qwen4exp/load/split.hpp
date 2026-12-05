@@ -28,6 +28,7 @@ public:
         std::function<uint64_t(size_t card)> room;      ///< per card: its free memory past its reserves
         std::vector<int64_t>* split_at = nullptr;       ///< out: each later stage's first layer
         std::vector<int>* split_devs = nullptr;         ///< out: each later stage's device
+        uint64_t drafter_bytes = 0;                     ///< the block drafter's bytes, on the last card
     };
     /// Set before split_open.
     void set_open(const Open& in) { in_ = in; }

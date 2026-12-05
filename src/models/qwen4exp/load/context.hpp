@@ -53,6 +53,7 @@ struct Context {
     uint64_t* model_bytes = nullptr;
     uint64_t* expert_total_bytes = nullptr;
     uint64_t* cuda0_fixed_bytes = nullptr;
+    uint64_t df_bytes = 0;   ///< the block drafter's own bytes, priced in layer_plan (weights' CUDA0 budget, the split's last stage)
     void ** arena = nullptr;
     basalt::core::WeightTable* wt = nullptr;
     int32_t ** d_mrope = nullptr;

@@ -133,7 +133,7 @@ Result QfnEngine::solo_kept(int keep) {
     solo_kept_ = keep;
     if (solo_T_ > 1 && solo_own_) solo_cum_.observe(solo_conf_, solo_T_ - 1, keep - 1);
     // the block drafter's context takes every window's kept rows, drafted after or not
-    if (df_on && !dflash2.commit(0, solo_b_ >= 0 ? solo_b_ : 0, 0, keep, solo_pos_, ver.stream(), e)) return {Status::Error, e};
+    if (df_on && !dflash2.commit(0, solo_b_ >= 0 ? solo_b_ : 0, 0, keep, solo_pos_, df_stream(), e)) return {Status::Error, e};
     if (!ver.commit_defer(keep, e)) return {Status::Error, e};
     return {};
 }
@@ -170,7 +170,7 @@ Result QfnEngine::solo_draft_block(int32_t anchor, int64_t pos) {
     std::string e, ce;
     if (pos != solo_pos_ + solo_kept_) return {Status::Error, "qwen4exp: drafts after a window the session did not keep"};
     const int sess = solo_b_ >= 0 ? solo_b_ : 0;
-    const cudaStream_t s = ver.stream();
+    const cudaStream_t s = df_stream();
     if (!dflash2.draft(sess, anchor, pos, s, e))
         return {Status::Error, e};
     const bool flushed = ver.commit_flush(ce);

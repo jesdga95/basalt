@@ -33,7 +33,9 @@ basalt::model::SplitSpec LayerSplit::split_spec(const basalt::model::GpuCards& c
                              basalt::core::Verifier::hc8_plan_bytes([&](const std::string& n) { return block_of(n) == l; }, g) +
                              basalt::core::session_bytes(g, in_.max_context, in_.k, l, l + 1) - sess0);
     for (size_t i = 0; i < c.cards.size(); ++i) {
-        spec.fixed.push_back(pool_sh + nat_sh + hc8_sh + sess0 + (i == 0 ? kMainOtherBytes : 0));
+        uint64_t fixed = pool_sh + nat_sh + hc8_sh + sess0 + (i == 0 ? kMainOtherBytes : 0);
+        if (i + 1 == c.cards.size()) fixed += in_.drafter_bytes;   // the last stage holds the block drafter beside the head
+        spec.fixed.push_back(fixed);
         spec.room.push_back(in_.room ? in_.room(i) : 0);
     }
     return spec;

@@ -81,6 +81,7 @@ public:
     void set_head_chunk(int64_t tokens) { head_chunk_ = tokens; }
     /// The block drafter's taps: when a chunk completes layer l (one of `layers`, slot k), the mean of the streams of its
     /// last min(T, rows) rows goes to taps + r * ld + k * n_embd (r from 0); on_chunk reads them.  Null: none.
+    /// The taps buffer belongs to the device that runs the layers AFTER the tapped ones (a layer split's last stage).
     void set_dflash2_taps(float* taps, int64_t ld, int64_t rows, std::vector<int> layers) {
         df_taps_ = taps;
         df_ld_ = ld;
