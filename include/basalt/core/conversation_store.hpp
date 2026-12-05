@@ -112,6 +112,9 @@ public:
     /// at once.  `progress` is called while it waits for the writer thread, about once a second, and for every piece
     /// it copies from `src`.
     bool write(const ConversationSource& src, std::string& error, const std::function<void()>& progress = {});
+    /// Whether a write() runs on the calling thread (its `progress` is running): a write() from there is refused at
+    /// once, and a flush() from there would wait for that write's own end.
+    bool writing_here() const;
     /// The RAM a write() of `tokens` tokens takes beside its source.
     static uint64_t write_bytes(size_t tokens);
     /// Whether a conversation of `bytes` could be written now: what write() and the writer refuse before they begin
