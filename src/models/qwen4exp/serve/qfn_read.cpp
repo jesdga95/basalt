@@ -505,7 +505,19 @@ bool QfnRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>& p
         for (int64_t t = 0; t < T; ++t) nxt[(size_t) t] = ids[(size_t) (p0 + t + 1)];
         // batched through the prompt path when it can (one GPU: a layer split's drafter is on the last stage)
         const bool batched = rt_.mtp_on && !rt_.multi_gpu && rt_.sp.draft_kv(rt_.mtp, R_rows, nxt.data(), T, p0, ce);
-        if (!ce.empty() || (rt_.mtp_on && !batched && !rt_.mtp.prefill(R_rows, nxt.data(), T, p0, ce))) return false;
+        if (!ce.empty()) return false;
+        if (rt_.mtp_on && !batched) {
+            // The drafter stages cell + rope_off() - the windows' convention: the base table plus the slot's offset.
+            // A picture's rows are read with the table moved to the slot's rows (vis_select), and the drafter's prefill
+            // graphs are captured lazily by their row count: a graph first captured now would bake the moved pointer,
+            // and the staged offset would be applied twice - past the table.  This chunk's own kernels hold theirs
+            // already, so the table goes back to the base for the capture and launch, and is moved again afterwards.
+            const int32_t sel = rt_.vis_sel_off_;
+            if (sel != 0) rt_.vis_table_shift(0);
+            const bool ok = rt_.mtp.prefill(R_rows, nxt.data(), T, p0, ce);
+            if (sel != 0) rt_.vis_table_shift(sel);
+            if (!ok) return false;
+        }
         if (rt_.df_on) {   // the block drafter's context: the chunk's last rows, the ones its window can still reach
             const int64_t nt = rt_.sp.dflash2_tap_rows(T);
             const int64_t tail = p0 + T - nt;
