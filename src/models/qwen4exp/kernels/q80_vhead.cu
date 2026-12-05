@@ -296,15 +296,20 @@ __global__ void __launch_bounds__(WPB * WARP) q80p_rows_kernel(const uint8_t* __
 // The exact pass over a wide window (more columns than q80p_rows_kernel takes): every row against every column with
 // row_dot's arithmetic, the head read once.  A warp holds kWideRpw rows' codes (decoded once) and walks the window's
 // columns kWideCols at a time from shared memory; per (row, column) the chains, their order and the xor tree are
-// row_dot's, so a logit is the same bits as the 8-column tiles'.
-constexpr int kWideWarps = 16, kWideRpw = 4, kWideCols = 16;
+// row_dot's, so a logit is the same bits as the 8-column tiles'.  The xor trees of a group of columns run together as a
+// reduce-scatter: each stage (xor 16, 8, 4, 2, 1) adds the same two partials the shuffle tree adds (an addition is
+// commutative), but a lane sends half of its remaining items, so a group takes a shuffle an item instead of five.
+constexpr int kWideWarps = 16, kWideRpw = 4, kWideCols = 8, kWideGroup = 4;   // a group: columns reduced together
+static_assert(kWideCols % kWideGroup == 0);
+constexpr int kWideItems = kWideGroup * kWideRpw;                              // (column, row) sums of a group
 template <int NB>
-constexpr size_t kWideSmem = (size_t) kWideCols * NB * 4 * sizeof(int4);
+constexpr size_t kWideSmem = (size_t) kWideCols * NB * 4 * sizeof(int4) + (size_t) kWideWarps * kWideItems * WARP * 4;
 template <int NB>
 __global__ void __launch_bounds__(kWideWarps * WARP, 1) q80p_wide_kernel(const uint8_t* __restrict__ w,
                                                                        const Q81Block* __restrict__ x,
                                                                        float* __restrict__ y, int n_out, int ncols) {
     extern __shared__ __align__(16) int4 xe[];
+    float* const part = reinterpret_cast<float*>(xe + (size_t) kWideCols * NB * 4) + (size_t) (threadIdx.x >> 5) * kWideItems * WARP;
     constexpr int NCH = kNch<NB>, ROWS = kWideWarps * kWideRpw;
     constexpr size_t RB = q80p::row_bytes(NB);
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, p = lane % 4;
@@ -331,30 +336,51 @@ __global__ void __launch_bounds__(kWideWarps * WARP, 1) q80p_wide_kernel(const u
             __syncthreads();   // the previous columns' reads are done
             load_xe<NB>(x + (size_t) c0 * NB, nc, xe);
             __syncthreads();
-            for (int j = 0; j < nc; ++j) {
-                float s4[kWideRpw][4];
+            for (int g0 = 0; g0 < nc; g0 += kWideGroup) {
+                const int ng = min(kWideGroup, nc - g0);
+                for (int jj = 0; jj < ng; ++jj) {
+                    const int j = g0 + jj;
+                    float s4[kWideRpw][4];
 #pragma unroll
-                for (int r = 0; r < kWideRpw; ++r) s4[r][0] = s4[r][1] = s4[r][2] = s4[r][3] = 0.0f;
+                    for (int r = 0; r < kWideRpw; ++r) s4[r][0] = s4[r][1] = s4[r][2] = s4[r][3] = 0.0f;
 #pragma unroll
-                for (int c = 0; c < NCH; ++c) {   // a column piece read once for the warp's rows
-                    const int4 e = xe[((size_t) j * NB + kb_of<NB>(lane, c)) * 4 + p];
+                    for (int c = 0; c < NCH; ++c) {   // a column piece read once for the warp's rows
+                        const int4 e = xe[((size_t) j * NB + kb_of<NB>(lane, c)) * 4 + p];
+#pragma unroll
+                        for (int r = 0; r < kWideRpw; ++r) {
+                            int sumi = 0;
+                            sumi = DP4A(v0[r][c], e.x, sumi);
+                            sumi = DP4A(v1[r][c], e.y, sumi);
+                            s4[r][vt_of<NB>(c)] += d[r][c] * __int_as_float(e.z) * float(sumi);
+                        }
+                    }
 #pragma unroll
                     for (int r = 0; r < kWideRpw; ++r) {
-                        int sumi = 0;
-                        sumi = DP4A(v0[r][c], e.x, sumi);
-                        sumi = DP4A(v1[r][c], e.y, sumi);
-                        s4[r][vt_of<NB>(c)] += d[r][c] * __int_as_float(e.z) * float(sumi);
+                        float t = s4[r][0];
+#pragma unroll
+                        for (int v = 1; v < 4; ++v) t += s4[r][v];
+                        part[(jj * kWideRpw + r) * WARP + lane] = t;   // item jj * 4 + r, this lane's partial
                     }
                 }
+                __syncwarp();
+                float v[kWideItems];
 #pragma unroll
-                for (int r = 0; r < kWideRpw; ++r) {
-                    float t = s4[r][0];
+                for (int i = 0; i < kWideItems; ++i) v[i] = part[i * WARP + lane];
+                // reduce-scatter: stage with xor o keeps the half of the items its lane bit selects
 #pragma unroll
-                    for (int v = 1; v < 4; ++v) t += s4[r][v];
-                    t = warp_sum(t);
-                    const int row = rb + warp * kWideRpw + r;
-                    if (lane == 0 && row < n_out) y[(size_t) (c0 + j) * n_out + row] = t;
+                for (int o = 16, n = kWideItems / 2; o >= 2; o >>= 1, n >>= 1) {
+                    const bool hi = (lane & o) != 0;
+#pragma unroll
+                    for (int i = 0; i < n; ++i) {
+                        const float send = hi ? v[i] : v[i + n], keep = hi ? v[i + n] : v[i];
+                        v[i] = keep + __shfl_xor_sync(0xffffffffu, send, o, WARP);
+                    }
                 }
+                const float tot = v[0] + __shfl_xor_sync(0xffffffffu, v[0], 1, WARP);   // item lane / 2, in both its lanes
+                const int item = lane >> 1, jc = g0 + item / kWideRpw, row = rb + warp * kWideRpw + item % kWideRpw;
+                if ((lane & 1) == 0 && jc < nc && jc < g0 + kWideGroup && row < n_out)
+                    y[(size_t) (c0 + jc) * n_out + row] = tot;
+                __syncwarp();   // the partials are read before the next group's writes
             }
         }
     }
