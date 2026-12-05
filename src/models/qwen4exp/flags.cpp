@@ -9,6 +9,7 @@
 #include "basalt/models/qwen4exp/options.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <sstream>
@@ -116,6 +117,9 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
         else if (d.rfind("single:", 0) == 0) o.cvec_single = std::atoi(d.c_str() + 7);
         else { basalt::log::error("basalt", "--cvec-dir: per-layer or single:L, got '%s'", d.c_str()); { code = 2; return true; } }
     }
+    else if (a == "--loop-adapter") o.loop_adapter = args.next("--loop-adapter");
+    else if (a == "--loop-passes") o.loop_passes = std::atoi(args.next("--loop-passes"));
+    else if (a == "--loop-cd-omega") o.loop_cd_omega = std::strtof(args.next("--loop-cd-omega"), nullptr);
     else if (a == "--adapt-swaps") o.adapt_swaps = std::atoi(args.next("--adapt-swaps"));
     else if (a == "--peer-exclusive") { o.peer_exclusive = true; o.peer_exclusive_given = true; }
     else if (a == "--peer-adapt-swaps") o.peer_adapt_swaps = std::atoi(args.next("--peer-adapt-swaps"));
@@ -164,6 +168,10 @@ std::optional<int> finish_flags(Options& o) {
     if (o.resident_budget_given) {   // the resident mode with a RAM budget
         o.mmap_experts = o.resident_cpu_experts = o.resident_pin = true;
         o.resident_headroom = 0;
+    }
+    if (!o.loop_adapter.empty() && !std::isfinite(o.loop_cd_omega)) {
+        basalt::log::error("basalt", "--loop-cd-omega must be finite");
+        return 2;
     }
     char effect[128];
     if (o.relaxed_drafting > 0.0f) {

@@ -12,6 +12,7 @@
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/models/qwen4exp/geometry.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
+#include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include <algorithm>
@@ -83,12 +84,13 @@ struct Prefill::Run::Chunk {
     bool ple_rows();
     bool start_stream();
     bool publish_route(int64_t layer);
-    bool layer(int64_t l);
-    bool gdn(const core::LayerView& v);
-    bool qsa(const core::LayerView& v);
-    bool moe(int64_t l, const core::LayerView& v);
-    bool shared_expert(const core::LayerView& v, const core::WeightRef* wgi, const core::WeightRef* wsg,
-                       const core::WeightRef* wsu, const core::WeightRef* wsd, bool gate_done);
+    bool layer(size_t sidx);
+    bool gdn(const basalt::kernels::LoopStep& stp, const core::LayerView& v);
+    bool qsa(const basalt::kernels::LoopStep& stp, const core::LayerView& v);
+    bool moe(const basalt::kernels::LoopStep& stp, const core::LayerView& v);
+    bool shared_expert(const basalt::kernels::LoopStep& stp, const core::LayerView& v, const core::WeightRef* wgi,
+                       const core::WeightRef* wsg, const core::WeightRef* wsu, const core::WeightRef* wsd,
+                       bool gate_done);
     int finish();
     const uint8_t* remote_blob(int64_t l, int32_t e) { return run.remote_blob(l, e); }
     void copy_ahead(int64_t L);
@@ -173,7 +175,10 @@ struct Prefill::Run::Chunk {
     } issuer_join{&a_stop, &issuer};
     const bool threaded_issue = stream_all;
     bool peer_async = false;
-    const int ahead_n = !stream_all && m.host_res != nullptr && m.cache != nullptr && m.src != nullptr &&
+    const bool loop_on = basalt::kernels::loop_adapter().loaded();
+    std::vector<basalt::kernels::LoopStep> loop_plan;
+    size_t cur_sidx = 0;
+    const int ahead_n = !loop_on && !stream_all && m.host_res != nullptr && m.cache != nullptr && m.src != nullptr &&
                                 m.guess_cap >= T * K
                             ? (m.ring - STAGE) / 2 : 0;
     int64_t guess_for = -1;   // the layer whose routing this layer's half guessed

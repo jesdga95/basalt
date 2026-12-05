@@ -27,9 +27,11 @@
 namespace basalt::prefill {
 using namespace detail;
 
-bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
+bool Prefill::Run::Chunk::qsa(const basalt::kernels::LoopStep& stp, const core::LayerView& v) {
     // ======================= QSA =======================
-    const core::QsaState& st = ss.qsa_states[qsa_index];
+    const int64_t l = stp.layer;
+    const int pass = stp.pass;
+    const core::QsaState& st = ss.qsa_states[stp.qsa_slot];
     const core::WeightRef *wq = need(v, "attn_q.weight", err), *wk = need(v, "attn_k.weight", err),
                           *wv = need(v, "attn_v.weight", err), *wo = need(v, "attn_output.weight", err),
                           *wik = need(v, "indexer.k_proj.weight", err),
@@ -53,6 +55,13 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                                                        {"indexer.k_proj.weight", wik, m.idx_raw}}, err)
                      : indexer_bf16()))
             return false;
+        if (loop_on) {
+            const int kv_w = (int) (g.n_head_kv * g.head_dim);
+            const int qf_w = (int) (g.n_head * 2 * g.head_dim);
+            basalt::kernels::loop_lora_add_bf16(m.mixed, (int) N, m.Kb, kv_w, pass, l, basalt::kernels::LoopTarget::kQsaK, (int) T, m.cs);
+            basalt::kernels::loop_lora_add_bf16(m.mixed, (int) N, m.Vb, kv_w, pass, l, basalt::kernels::LoopTarget::kQsaV, (int) T, m.cs);
+            basalt::kernels::loop_lora_add_bf16(m.mixed, (int) N, m.Qfb, qf_w, pass, l, basalt::kernels::LoopTarget::kQsaQ, (int) T, m.cs);
+        }
         norm_rope(m.Kb, 512, 256, m.Kb, 512, 256, (const float*) wkn->data, T, 2, 256, EPS, p0,
                   basalt::kernels::rope_scaling(), m.cs);
     } else {
@@ -65,6 +74,13 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                                                       {"attn_v.weight", wv, m.Vc}}, err) ||
                    !indexer_bf16()) {
             return false;
+        }
+        if (loop_on) {
+            const int kv_w = (int) (g.n_head_kv * g.head_dim);
+            const int qf_w = (int) (g.n_head * 2 * g.head_dim);
+            basalt::kernels::loop_lora_add(m.mixed, (int) N, m.Kc, kv_w, pass, l, basalt::kernels::LoopTarget::kQsaK, (int) T, m.cs);
+            basalt::kernels::loop_lora_add(m.mixed, (int) N, m.Vc, kv_w, pass, l, basalt::kernels::LoopTarget::kQsaV, (int) T, m.cs);
+            basalt::kernels::loop_lora_add(m.mixed, (int) N, m.Qf, qf_w, pass, l, basalt::kernels::LoopTarget::kQsaQ, (int) T, m.cs);
         }
         norm_rope(m.Kc, 512, 256, m.Kc, 512, 256, (const float*) wkn->data, T, 2, 256, EPS, p0,
                   basalt::kernels::rope_scaling(), m.cs);
@@ -284,11 +300,20 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     if (rows_i8) {
         const Gemm::I8Out o{wo->i8, wo->i8_scales, wo->ne1, m.bo, 0};
         m.gemm.i8_multi(nullptr, 1, T, ZV, &o, 1, i8::Epilogue::StoreBF16);
+        if (loop_on)
+            basalt::kernels::loop_lora_add_i8_to_bf16((const int8_t*) plane, i8::plane_scales(plane, T, ZV), (int) ZV,
+                                                      m.bo, (int) N, pass, l, basalt::kernels::LoopTarget::kQsaO, (int) T, m.cs);
     } else if (wo->i8 != nullptr) {
         const Gemm::I8Out o{wo->i8, wo->i8_scales, wo->ne1, m.bo, 0};
         m.gemm.i8_multi(m.attn_h, 1, T, ZV, &o, 1, i8::Epilogue::StoreBF16);
+        if (loop_on)
+            basalt::kernels::loop_lora_add_f16_to_bf16(m.attn_h, (int) ZV, m.bo, (int) N, pass, l,
+                                                       basalt::kernels::LoopTarget::kQsaO, (int) T, m.cs);
     } else if (wo->native_data != nullptr) {   // native GGUF blocks, against the FP16 attention rows
         m.gemm.native_bf16(m.attn_h, wo->native_type, wo->native_data, m.bo, T, wo->ne1, ZV);
+        if (loop_on)
+            basalt::kernels::loop_lora_add_f16_to_bf16(m.attn_h, (int) ZV, m.bo, (int) N, pass, l,
+                                                       basalt::kernels::LoopTarget::kQsaO, (int) T, m.cs);
     } else {
         err = "prefill: " + v.name("attn_output.weight") + " has neither an int8 copy (the pack's dense_i8 section) nor native GGUF blocks";
         return false;

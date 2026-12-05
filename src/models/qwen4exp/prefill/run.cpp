@@ -77,11 +77,13 @@ bool Prefill::Run::finish() {
 bool Prefill::Run::Chunk::execute() {
     core::progress_at("reading the prompt (batched): preparing the chunk from token", p0);
     ++owner.stats_.chunks;
+    loop_plan = basalt::kernels::build_loop_schedule(g.n_layers, g.qsa_interval, LB, LE);
     if (!inputs()) return false;
     if (!start_stream()) return false;
     m.ahead_layer[0] = m.ahead_layer[1] = m.guess_layer = -1;
-    for (int64_t l = LB; l < LE; ++l) {
-        if (!layer(l)) return false;
+    for (size_t sidx = 0; sidx < loop_plan.size(); ++sidx) {
+        cur_sidx = sidx;
+        if (!layer(sidx)) return false;
     }
     return true;
 }

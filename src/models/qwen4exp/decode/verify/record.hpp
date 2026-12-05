@@ -11,6 +11,7 @@
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
+#include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
 #include <string>
 #include <vector>
 
@@ -22,12 +23,12 @@ struct Verifier::WindowRecorder {
     bool run();
     bool inputs();
     bool ple_fork();
-    bool pre(int64_t l);
-    bool gdn(int64_t l, const LayerView& v, bool read_q8, bool gs_split);
-    bool qsa(int64_t l, const LayerView& v, bool read_q8);
-    bool post(int64_t l);
+    bool pre(size_t sidx);
+    bool gdn(const kernels::LoopStep& stp, const LayerView& v, bool read_q8, bool gs_split);
+    bool qsa(const kernels::LoopStep& stp, const LayerView& v, bool read_q8);
+    bool post(size_t sidx);
     bool dense_ffn(int64_t l, const LayerView& v);   // a dense model's feed-forward in place of the router, the experts and the combine
-    bool layer_tail(int64_t l);                       // after the layer's output: the last layer's write, a control vector
+    bool layer_tail(size_t sidx);                     // after the step's output: write / loop materialization / control vector
     bool head();
     float* Rt(int t) const { return v_.R_ + (size_t) t * HC * N; }
     void stamp(int64_t l, int i) const {
@@ -84,6 +85,8 @@ struct Verifier::WindowRecorder {
     kernels::DmRouteArgs glue_ring;   // the ring's work for post's gate/up launch
 
     bool fuse_head_gr = false;
+    const bool loop_on = kernels::loop_adapter().loaded();
+    std::vector<kernels::LoopStep> loop_plan;
 };
 
 }  // namespace basalt::core

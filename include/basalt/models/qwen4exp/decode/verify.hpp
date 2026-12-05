@@ -221,6 +221,13 @@ public:
     /// discarded - a prompt read through windows commits every token - so they cost no sampler launch or sync and
     /// never read a history staged for another position.
     void set_head_sampling(bool on) { head_sampling_ = on; if (next_) next_->set_head_sampling(on); }
+    /// Records the current turn's prompt end position (`last`, where generation starts) and resets `</think>` tracking
+    /// for the built-in LoopCD-Hidden decay and post-`</think>` shutoff.
+    void note_prompt_end(int64_t prompt_last_pos) {
+        cd_gen_pos0_ = prompt_last_pos;
+        cd_think_end_pos_ = -1;
+        if (next_) next_->note_prompt_end(prompt_last_pos);
+    }
     /// Skip exact head scoring below this row for the next window.
     void set_head_from(int t) { head_from_ = t; if (next_) next_->set_head_from(t); }
     /// On: a sampled window also leaves draft_prob(t), the probability row t's final distribution gives the window's
@@ -674,6 +681,9 @@ private:
 
     // mapped staging (host pointer, device alias)
     int32_t* h_tok_ = nullptr;   int32_t* m_tok_ = nullptr;     // T
+    float* h_cd_omega_ = nullptr; float* m_cd_omega_ = nullptr; // T per-row LoopCD-Hidden omegas (dynamic schedule)
+    int64_t cd_gen_pos0_ = -1;                                  // prompt end pos for LoopCD decay
+    int64_t cd_think_end_pos_ = -1;                             // first pos where "</think>" was seen in current turn (-1 = unseen)
     int32_t* h_step_ = nullptr;  int32_t* m_step_ = nullptr;    // T * kStepCount
     int32_t* h_pos_ = nullptr;   int32_t* m_pos_ = nullptr;     // T * n_head
     // [n_keep, n_keep-1, pos_0 .. pos_{T-1}, the GDN layers' in-place words (GdnCommitLayers::in_place), epoch]
@@ -750,6 +760,8 @@ private:
     void* arena_ = nullptr;
     int32_t *tok_ = nullptr, *step_ = nullptr, *pos_ = nullptr, *commit_ = nullptr;
     float *ple_ = nullptr, *emb_ = nullptr, *R_ = nullptr, *mixed_ = nullptr, *bo_ = nullptr;
+    float *R_anchor_ = nullptr, *R_mprev_ = nullptr, *R_m0_ = nullptr;   // loop adapter scratch
+    float *ab_alpha_ = nullptr, *ab_beta_ = nullptr;                     // loop adapter GDN a/b LoRA scratch
     float *inj_ = nullptr, *inj2_ = nullptr, *lo_ = nullptr, *rs_ = nullptr, *xn_ = nullptr;
     uint8_t* xq_ = nullptr;                                   // T columns of q8_1
     uint8_t* sh_xq_ = nullptr;                                // T columns of q8_1 for shared expert branch

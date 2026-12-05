@@ -32,12 +32,15 @@ static bool qsa_reads_fp16_only(const core::LayerView& v) {
     return true;
 }
 
-bool Prefill::Run::Chunk::layer(int64_t l) {
+bool Prefill::Run::Chunk::layer(size_t sidx) {
+    const basalt::kernels::LoopStep& stp = loop_plan[sidx];
+    const int64_t l = stp.layer;
+    const int pass = stp.pass;
     core::progress_beat();   // the serve watchdog: a prompt chunk of 8192 tokens is still moving
-    if (owner.on_layer && LB == 0 && owner.next_ == nullptr) owner.on_layer(l, g.n_layers, T, p0);
+    if (owner.on_layer && LB == 0 && owner.next_ == nullptr) owner.on_layer((int64_t) sidx, (int64_t) loop_plan.size(), T, p0);
     core::progress_at("reading the prompt (batched): layer", l, p0);   // a stall names layer and chunk
     const core::LayerView v(*m.wt, l);
-    if (l == std::max<int64_t>(LB, 1)) {   // the PLE rows, read from layer 1 on
+    if (pass == 0 && l == std::max<int64_t>(LB, 1)) {   // the PLE rows, read from layer 1 on
         if (!ple_land()) return false;
         if (ple_wait != nullptr) {   // their upload ran beside the layers before
             if (cudaStreamWaitEvent(m.cs, ple_wait) != cudaSuccess) {
@@ -47,9 +50,24 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
             ple_wait = nullptr;
         }
     }
-    if (l == 1 && LB == 0 && ple_on) copy_ahead(1);
-    // ---- the PLE block at layer 1, token by token (its conv reads the previous tokens' rows)
-    if (!ple_layer(l)) return false;
+    if (pass == 0 && l == 1 && LB == 0 && ple_on) copy_ahead(1);
+    // ---- the PLE block at layer 1 (pass 0 only), token by token (its conv reads the previous tokens' rows)
+    if (pass == 0 && !ple_layer(l)) return false;
+    if (stp.save_anchor_before || stp.run_workspace_entry || stp.run_cross_pass_mixer) {
+        r_widen(m.Rb, T * D, m.cs);
+        if (stp.save_anchor_before) {
+            cudaMemcpyAsync(m.R_anchor, m.R, (size_t) T * D * sizeof(float), cudaMemcpyDeviceToDevice, m.cs);
+        }
+        if (stp.run_workspace_entry) {
+            basalt::kernels::loop_workspace_entry(m.R_anchor, m.R_mprev, m.R, pass - 1, (int) T, m.cs);
+            normed = false;
+        }
+        if (stp.run_cross_pass_mixer) {
+            basalt::kernels::loop_cross_pass_mixer(m.R, m.R_mprev, m.R, pass - 1, stp.core_step, (int) T, m.cs);
+            normed = false;
+        }
+        r_narrow(m.Rb, T * D, m.cs);
+    }
     for (int half = 0; half < 2; ++half) {
         // ---- the hyper-connection read of this half
         const char* pre = half == 0 ? "hc_attn_" : "hc_ffn_";
@@ -104,12 +122,15 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
             m.gemm.i8_multi(nullptr, 2, T, D, &o, 1);
         }
         // the attention half reads only the BF16 and FP16 images of the mixed rows; the block drafter's taps of layer
-        // l - 1 are this layer's block input, so at their layer the fp32 rows too
+        // l - 1 are this layer's block input, so at their layer (or with a loop adapter) the fp32 rows too
         int tap = -1;
-        for (size_t k = 0; half == 0 && k < owner.df_layers_.size() && owner.df_taps_ != nullptr; ++k)
+        const auto& la = basalt::kernels::loop_adapter();
+        const bool tap_ok = !loop_on ||
+                            ((l - 1 >= la.core_start && l - 1 < la.core_end - 1) ? (pass == la.num_passes - 1) : (pass == 0));
+        for (size_t k = 0; half == 0 && tap_ok && k < owner.df_layers_.size() && owner.df_taps_ != nullptr; ++k)
             if (owner.df_layers_[k] + 1 == l) tap = (int) k;
-        // the FP32 rows: the taps, and the BF16 path's FFN half; the int8 path's FFN half reads mixed_h (m.mixed32())
-        float* mixed32 = tap < 0 ? nullptr : m.mixed;
+        // the FP32 rows: the taps, the loop adapter's LoRA inputs, and the BF16 path's FFN half
+        float* mixed32 = (tap >= 0 || loop_on) ? m.mixed : nullptr;
         m.mixed32_ok = mixed32 != nullptr;
         uint16_t* const mixed_bf = half == 0 && core::is_qsa_layer(g, l) && qsa_reads_fp16_only(v) ? nullptr : m.mixed_bf;
         if (bf)
@@ -131,17 +152,21 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
         }
 
         if (half == 0 && !core::is_qsa_layer(g, l)) {
-            if (!gdn(v)) return false;
+            if (!gdn(stp, v)) return false;
         } else if (half == 0) {
-            if (!qsa(v)) return false;
+            if (!qsa(stp, v)) return false;
         } else {
-            if (!moe(l, v)) return false;
+            if (!moe(stp, v)) return false;
         }
         // ---- the hyper-connection write of this half; fused with the next half's read when nothing else touches R
-        // in between (not the stage's last half, not before the PLE block of layer 1, not under a control vector)
-        const int64_t nl = half == 0 ? l : l + 1;
-        const bool fuse = nl < LE && !(half == 1 && nl == 1 && ple_on) &&
-                          !(half == 1 && basalt::kernels::cvec().covers(l));
+        // in between (not the stage's last half, not before the PLE block of layer 1, not under a control vector,
+        // not when loop materializes R)
+        const bool has_next_step = sidx + 1 < loop_plan.size();
+        const int64_t nl = half == 0 ? l : (has_next_step ? loop_plan[sidx + 1].layer : LE);
+        const bool next_ple = half == 1 && has_next_step && loop_plan[sidx + 1].pass == 0 && nl == 1 && ple_on;
+        const bool fuse = (half == 0 || has_next_step) && !next_ple &&
+                          !(half == 1 && basalt::kernels::cvec().covers(l)) &&
+                          !(half == 1 && stp.materialize_after);
         if (fuse) {
             const core::LayerView vn(*m.wt, nl);
             const char* pn = half == 0 ? "hc_ffn_" : "hc_attn_";
@@ -168,9 +193,27 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
             gr_write(m.Rb, m.bo, m.inj, T, m.cs);
         }
         m.comb = HcCombine{};
-        if (half == 1 && basalt::kernels::cvec().covers(l)) {   // --control-vector-scaled, over the FP32 rows
+        const bool do_cvec = half == 1 && basalt::kernels::cvec().covers(l);
+        const bool do_loop_save = half == 1 && loop_on && (stp.save_anchor_after || stp.save_mprev_after);
+        if (do_cvec || do_loop_save) {
             r_widen(m.Rb, T * D, m.cs);
-            basalt::kernels::cvec_apply(m.R, l, T, D, nullptr, 0, nullptr, 0, false, m.cs);
+            if (do_cvec) basalt::kernels::cvec_apply(m.R, l, T, D, nullptr, 0, nullptr, 0, false, m.cs);
+            if (do_loop_save) {
+                if (stp.save_anchor_after) {
+                    cudaMemcpyAsync(m.R_anchor, m.R, (size_t) T * D * sizeof(float), cudaMemcpyDeviceToDevice, m.cs);
+                }
+                if (stp.save_mprev_after) {
+                    if (pass == 0 && basalt::kernels::loop_adapter().cd_omega != 0.0f) {
+                        cudaMemcpyAsync(m.R_m0, m.R, (size_t) T * D * sizeof(float), cudaMemcpyDeviceToDevice, m.cs);
+                    }
+                    if (pass == basalt::kernels::loop_adapter().num_passes - 1 &&
+                        basalt::kernels::loop_adapter().cd_omega != 0.0f) {
+                        basalt::kernels::loop_cd_hidden(m.R, m.R_m0, m.R, basalt::kernels::loop_adapter().cd_omega,
+                                                        (int) T, m.cs);
+                    }
+                    cudaMemcpyAsync(m.R_mprev, m.R, (size_t) T * D * sizeof(float), cudaMemcpyDeviceToDevice, m.cs);
+                }
+            }
             r_narrow(m.Rb, T * D, m.cs);
         }
     }

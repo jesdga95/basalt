@@ -109,6 +109,15 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             }
             basalt::core::hc8_set_table(std::move(table));
         }
+        if (!o.loop_adapter.empty()) {
+            std::vector<uint8_t> vtext;
+            basalt::core::Json vocab;
+            std::string verr;
+            if (basalt::core::read_range(model_file.range("tokenizer/vocab.json"), vtext, verr) &&
+                basalt::core::parse_json((const char*) vtext.data(), vtext.size(), vocab, verr)) {
+                if (const basalt::core::Json* tv = vocab.get("</think>")) o.loop_think_end_id = (int32_t) tv->u64();
+            }
+        }
         // the projections the pack holds as int8 copies (meta.dense_i8) are served from those, never from their
         // GGUF blocks
         std::set<std::string> i8_names;
@@ -150,8 +159,12 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         o.peer_device = o.peer_devices.front();
     }
     // the prompt-time layer split over the expert tier cards (PromptStage), every card a stage; with slots a read splits
-    // only while no slot decodes
-    bool split_want = o.serve && o.peer_device >= 1;
+    // only while no slot decodes. Disabled with --loop-adapter so the recurrent core stays on one card.
+    bool split_want = o.serve && o.peer_device >= 1 && o.loop_adapter.empty();
+    if (!o.loop_adapter.empty() && split_mode) {
+        basalt::log::error("basalt generate", "--loop-adapter does not support gpu-mode split yet (use 1 GPU or gpu-mode peer)");
+        return 2;
+    }
     // a stage reads its layers with the prompt kernels of the main card: a PEER_ADA build has an older card's kernels only for
     // the expert tier, so such a peer holds experts and no prompt layers
     for (const int d : o.peer_devices) {

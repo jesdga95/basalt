@@ -66,7 +66,8 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const SForm& gat
 /// gate is applied.  Not with native_shexp_q6k_ok's one-token path, whose kernel dots the gate itself.
 void shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& nw,
                          const uint16_t* gate_inp_bf16, float* gate, float* up, float* g, float* out, int64_t n_embd,
-                         int64_t n_ff, void* stream, void* g_ready = nullptr);
+                         int64_t n_ff, void* stream, void* g_ready = nullptr, int loop_pass = -1,
+                         int64_t loop_layer = -1);
 
 /// shared_expert_multi's projections alone, for a caller that has x's q8_1 rows (native_quantize_q8_1's) in
 /// `nw.q8_1` and applies the per-token gate itself: `out` = down(swiglu(gate, up)), bitwise shared_expert_multi's

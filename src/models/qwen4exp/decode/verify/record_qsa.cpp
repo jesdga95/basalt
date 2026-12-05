@@ -20,17 +20,24 @@
 #include "basalt/models/qwen4exp/kernels/qsa_dec_fused.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_mid.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
+#include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
 
 namespace basalt::core {
 using namespace verify_detail;
 
-bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) {
+bool Verifier::WindowRecorder::qsa(const kernels::LoopStep& stp, const LayerView& v, bool read_q8) {
     using namespace basalt::kernels;
+    const int64_t l = stp.layer;
+    const int pass = stp.pass;
     const int n = T;
     float* xm = v_.mixed_;
     // ======================= QSA =======================
-    const int64_t qi = qsa_idx[(size_t) l];
+    const int64_t qi = stp.qsa_slot;
     const QsaState& st = ss.qsa_states[qi];
+    const bool has_qsa_l = loop_on && (loop_adapter().has_lora(pass, l, LoopTarget::kQsaQ) ||
+                                       loop_adapter().has_lora(pass, l, LoopTarget::kQsaK) ||
+                                       loop_adapter().has_lora(pass, l, LoopTarget::kQsaV) ||
+                                       loop_adapter().has_lora(pass, l, LoopTarget::kQsaO));
     const WeightRef *wik = need(v, "indexer.k_proj.weight", err), *wq = need(v, "attn_q.weight", err),
                     *wk = need(v, "attn_k.weight", err), *wv = need(v, "attn_v.weight", err),
                     *wo = need(v, "attn_output.weight", err), *wiq = need(v, "indexer.q_proj.weight", err),
@@ -90,7 +97,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     };
     // K, V and the indexer key/query each on a branch of their own, beside the query (one row: the
     // multi-row GEMV is the one-row one)
-    const bool qsaf_wide = ((fused_pre && (qb || n == 1)) || fused_q4) && v_.qs_[0] != nullptr;
+    const bool qsaf_wide = !has_qsa_l && ((fused_pre && (qb || n == 1)) || fused_q4) && v_.qs_[0] != nullptr;
     // the query projection's query rows first; its gate rows, which only the merge reads, beside the selection and the
     // attention chunks
     const bool qhalf = qsaf_wide && !v_.batch_rec_ && N == 2560 &&
@@ -207,6 +214,10 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         stamp(l, 7);
         dense_proj(32, wk->native_type, wk->native_data, v_.xq_, v_.kcur_, (int) N, (int) (NKV * HD), n, cs);
         dense_proj(32, wv->native_type, wv->native_data, v_.xq_, v_.vcur_, (int) N, (int) (NKV * HD), n, cs);
+        if (has_qsa_l) {
+            loop_lora_add(xm, (int) N, v_.kcur_, (int) (NKV * HD), pass, l, LoopTarget::kQsaK, n, cs);
+            loop_lora_add(xm, (int) N, v_.vcur_, (int) (NKV * HD), pass, l, LoopTarget::kQsaV, n, cs);
+        }
     }
     if (fused_pre || fused_q4) {
         kv_post(kv_post_args(), cs);
@@ -256,6 +267,8 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         PdlScope pq(pdl2 && fused_pre && qb);   // PDL2: after the K/V post kernel
         dense_proj(8, wq->native_type, wq->native_data, v_.xq_, v_.qfull_, (int) N,
                    (int) (NH * 2 * HD), n, cs);
+        if (has_qsa_l)
+            loop_lora_add(xm, (int) N, v_.qfull_, (int) (NH * 2 * HD), pass, l, LoopTarget::kQsaQ, n, cs);
         if ((fused_pre || fused_q4) && (qb || fused_q4))
             bf16_gemv_fp32_mmvf_multi(v_.mixed_, N, (const uint16_t*) wiq->data, v_.qidx_,
                                       IQ * ID, N, IQ * ID, n, cs);
@@ -364,6 +377,8 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     if (!attn_q8) native_quantize_q8_1(v_.attn32_, v_.xq_, (int) (NH * HD), n, cs);
     if (n > 8) w8a8_quantize(v_.attn32_, v_.xq_, (int) (NH * HD), n, cs);
     dense_proj(16, wo->native_type, wo->native_data, v_.xq_, v_.bo_, (int) (NH * HD), (int) N, n, cs);
+    if (has_qsa_l)
+        loop_lora_add(v_.attn32_, (int) (NH * HD), v_.bo_, (int) N, pass, l, LoopTarget::kQsaO, n, cs);
     return true;
 }
 

@@ -2,8 +2,11 @@
 // rows committed at once, its drafts from the drafter's store of the slot, its cells, state and prompt reads.
 #include "basalt/core/diag.hpp"
 #include "basalt/log.hpp"
+#include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_session.hpp"
+
+#include <cstdio>
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -379,6 +382,17 @@ Result QfnSession::restore_cells(const std::vector<basalt::core::ConversationKv>
 Result QfnSession::set_history(const int32_t* tokens, int64_t n) {
     e_.slot_set_history(b_, tokens, n);
     return {};
+}
+
+std::string QfnSession::conversation_identity_words() const {
+    const auto& la = basalt::kernels::loop_adapter();
+    if (!la.loaded()) return {};
+    const uint64_t fh = basalt::core::conversation_store_hash_file(la.ckpt_path, 1);
+    char buf[160];
+    std::snprintf(buf, sizeof buf, "loop %016llx passes %d core %d %d coda %d cd %.9g",
+                  (unsigned long long) fh, la.num_passes, la.core_start, la.core_end,
+                  la.coda_lora_layers, (double) la.cd_omega);
+    return buf;
 }
 
 // ---- the prompt

@@ -1,5 +1,6 @@
 // src/models/qwen4exp/serve/verify.cpp - verify operations for the persistent engine.
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_engine.hpp"
 #include "../cli/kv_batch.hpp"
@@ -177,8 +178,8 @@ int QfnEngine::init_verify() {
         basalt::log::error("basalt serve", "pipelined windows: %s", err.c_str());
         return 1;
     }
-    // each stage's verifier gets its stage's slot sessions (a K/V without batch kernels has none: the slots take turns)
-    turns = o.batch > 0 && !cli::kv_has_batch_kernels(o.kv, (int) o.kv_resident);
+    // each stage's verifier gets its stage's slot sessions (a K/V without batch kernels or a loop adapter has none: the slots take turns)
+    turns = o.batch > 0 && (!cli::kv_has_batch_kernels(o.kv, (int) o.kv_resident) || basalt::kernels::loop_adapter().loaded());
     if (o.batch > 0 && !turns) {
         for (size_t k = 0; k < bslot_ss.size(); ++k) {
             std::vector<basalt::core::SessionState*> ptrs;

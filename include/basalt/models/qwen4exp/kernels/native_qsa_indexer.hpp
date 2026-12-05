@@ -40,7 +40,7 @@ void native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, in
 /// rows raw + t * idx_dim appended at relative positions pos[t] (t < n_tok, < 0 skipped), as n_tok
 /// native_qsa_indexer_append calls with pos_base 0 would, bitwise.  With rope_pos, row t's pooled key rotates by
 /// rope_pos[t * rope_stride] - pos[t] more, as the window's own append rotated it (an image prompt's offset).
-constexpr int kQsaCommitMaxLayers = 16;
+constexpr int kQsaCommitMaxLayers = 48;
 struct QsaCommitLayer {
     const float* raw = nullptr;
     const float* tail_snap = nullptr;
