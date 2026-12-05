@@ -7,6 +7,7 @@
 #include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/head_topk.hpp"
 #include "basalt/kernels/window_segs.hpp"
@@ -367,6 +368,14 @@ bool Dflash2Drafter::load(const FileRange& section, const Json& meta, const Mode
     return true;
 }
 
+// the native head's logits for `rows` quantized rows: a Q8_0 head held as bit planes is read by its own kernel
+void Dflash2Drafter::head_logits(const void* x_q8_1, int rows, cudaStream_t s) {
+    if (head_->planes())
+        kernels::q80p_mmvq(head_->weights(), x_q8_1, logits_, (int) n_embd_, (int) n_vocab_, rows, s);
+    else
+        kernels::native_mmvq(head_->type(), head_->weights(), x_q8_1, logits_, (int) n_embd_, (int) n_vocab_, rows, s);
+}
+
 bool Dflash2Drafter::bind(const NativeHead* head, int64_t n_vocab, std::string& err) {
     if (head == nullptr || !head->loaded() || (head->i8() == nullptr && !kernels::native_mmvq_supported(head->type()))) {
         err = "dflash2: the target's head is not in a form the drafter reads";
@@ -606,7 +615,7 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
                                 kernels::kLogprobStride, topk_scr_, s);
     } else {
         kernels::native_quantize_q8_1(xn_, hq_, (int) N, D1, s);
-        kernels::native_mmvq(head_->type(), head_->weights(), hq_, logits_, (int) N, (int) n_vocab_, D1, s);
+        head_logits(hq_, D1, s);
         kernels::row_logprobs(logits_, D1, (int) n_vocab_, picks_, c_.top_k, lp_, lp_scr_, s);
     }
     {
@@ -747,7 +756,7 @@ bool Dflash2Drafter::draft_batch(const int* sess, const int32_t* anchor, const i
         for (int i = 0; i < count; ++i) {
             const size_t r1 = (size_t) i * B + 1;
             kernels::native_quantize_q8_1(xn_ + r1 * N, hq_, (int) N, D1, s);
-            kernels::native_mmvq(head_->type(), head_->weights(), hq_, logits_, (int) N, (int) n_vocab_, D1, s);
+            head_logits(hq_, D1, s);
             kernels::row_logprobs(logits_, D1, (int) n_vocab_, picks_, c_.top_k, lp_ + r1 * kernels::kLogprobStride, lp_scr_, s);
         }
     }
