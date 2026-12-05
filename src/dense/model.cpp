@@ -64,7 +64,7 @@ std::string Geometry::check() const {
     if (n_embd % 256 || n_ff % 256) return "widths must be whole 256-value blocks";
     if (attn_layers() > 0) {
         if (head_dim != 256) return "attention heads must be 256 wide";
-        if (n_kv <= 0 || n_head % n_kv || n_head / n_kv > 8) return "attention head grouping not supported";
+        if (n_kv <= 0 || n_head % n_kv || n_head / n_kv > kernels::kGqaMaxGroup) return "attention head grouping not supported";
         if (rope.rot <= 0 || rope.rot > head_dim || rope.rot % 2 || rope.rot / 2 > 64) return "rotary width not supported";
     }
     if (moe_experts > 0 && (moe_used <= 0 || moe_used > moe_experts || moe_used > 16 || moe_experts > 512 || moe_ff % 64 || n_embd % 64))
@@ -385,7 +385,8 @@ model::SplitSpec split_spec(const Geometry& g, const Options& o, const BlockDraf
                             uint64_t main_weights, int n_cards) {
     model::SplitSpec s;
     const bool mtp = o.drafter == Drafter::Mtp;
-    const uint64_t slots = (uint64_t) std::max(o.sessions, 1);
+    // with the KV pool one conversation of the whole context counts: the slots beside it are made as the pool allows
+    const uint64_t slots = o.kv_pool ? 1 : (uint64_t) std::max(o.sessions, 1);
     uint64_t layers = 0;
     for (int il = 0; il < g.n_layers; ++il) {
         const uint64_t per_slot = session_layer_bytes(g, il, o.max_context, o.kv_format(), o.kv_resident);
@@ -621,7 +622,8 @@ bool Model::ready_products(std::string& err) {
     if (o.drafter == Drafter::Block) {
         for (const Linear& l : w.dflash.fc) ls.push_back(&l);
         for (const BlockDrafter::Layer& D : w.dflash.layers)
-            for (const Linear* l : {&D.q, &D.k, &D.v, &D.o, &D.gate, &D.up, &D.down, &D.conv_a, &D.conv_f}) ls.push_back(l);
+            for (const Linear* l : {&D.q, &D.k, &D.v, &D.o, &D.gate, &D.up, &D.down, &D.conv_a, &D.conv_f})
+                if (l->w) ls.push_back(l);
     }
     for (const Layer* Lp : all)
         for (const Linear* l : {&Lp->qkv, &Lp->z, &Lp->out, &Lp->q, &Lp->k, &Lp->v, &Lp->o, &Lp->gate, &Lp->up, &Lp->down})

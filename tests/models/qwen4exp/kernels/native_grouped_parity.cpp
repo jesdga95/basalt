@@ -788,16 +788,16 @@ int main(int argc, char** argv) {
         } else {   // every format pair the launches cover, every window width
             for (int gu : {16, 17, 18, 21, 22, 42})
                 for (int dt : {20, 42, 6})
-                    for (int T = 1; T <= k::kVerifyMaxT; ++T) glue_bench(s, rng, gu, dt, 640, T, glue_pool, 20);
-            for (int T = 1; T <= k::kVerifyMaxT; ++T) glue_bench(s, rng, 21, 20, 640, T, glue_pool, 20, true);   // odd ids
+                    for (int T = 1; T <= k::kVerifyDmMaxT; ++T) glue_bench(s, rng, gu, dt, 640, T, glue_pool, 20);
+            for (int T = 1; T <= k::kVerifyDmMaxT; ++T) glue_bench(s, rng, 21, 20, 640, T, glue_pool, 20, true);   // odd ids
             // a layer of IQ2_S gate with IQ2_XXS up (UD-IQ1_S)
-            for (int T = 1; T <= k::kVerifyMaxT; ++T) glue_bench(s, rng, 22, 42, 640, T, glue_pool, 20, T == 5, 16);
+            for (int T = 1; T <= k::kVerifyDmMaxT; ++T) glue_bench(s, rng, 22, 42, 640, T, glue_pool, 20, T == 5, 16);
         }
         std::printf("native_grouped_parity: %d failures\n", g_fail);
         return g_fail ? 1 : 0;
     }
     for (int gu : {16, 17, 18, 21, 22, 23, 29, 42, 10, 11, 12, 13, 14, 8})        // GU_FMTS
-        for (int dt : {20, 23, 42, 7, 6, 8, 10, 11, 18}) check(gu, dt, 512, 256, s, rng);   // D_FMTS; 256-value blocks: n_ff % 256
+        for (int dt : {20, 23, 42, 7, 6, 8, 10, 11, 13, 18}) check(gu, dt, 512, 256, s, rng);   // D_FMTS; 256-value blocks: n_ff % 256
     check(14, 8, 2560, 640, s, rng);                                    // Q6_K gate/up, a model's shape
     for (int gu : {22, 18, 23}) check(gu, 6, 2560, 640, s, rng);        // Q5_0 down at a model's shape
     for (int dt : {10, 11, 18, 22, 16, 17, 19}) check(19, dt, 5120, 2304, s, rng);   // 5120 x 2304 experts: IQ1_S gate/up, K-quant / i-quant down

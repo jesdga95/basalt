@@ -2,6 +2,9 @@
 //
 //     build/dec_moe_parity <shard1.gguf> [layer,layer,...] [--bench | --stress N]
 //     build/dec_moe_parity --nvfp4 [--bench | --stress N]   (synthetic NVFP4 experts with their scale tail, no GGUF)
+//     build/dec_moe_parity --a3b [--bench]       (the same NVFP4 experts at Qwen4-35B-A3B's widths: 2048 wide, 512-wide
+//                                                 experts, 256 experts top-8, windows of 1..16 rows; CUDA0's tail only,
+//                                                 the peer and VRAM kernels being built for 640-wide experts)
 //     build/dec_moe_parity --kq [--bench]        (synthetic Q4_K / Q5_K / Q6_K gate/up with Q5_1 / Q8_0 down, and
 //                                                 IQ2_XXS / IQ2_S / IQ3_XXS / IQ4_XS gate/up with Q5_0 down, and
 //                                                 IQ2_S / IQ3_XXS / IQ3_S gate/up with Q5_1 down, no GGUF)
@@ -51,7 +54,7 @@ namespace K = basalt::kernels;
 namespace {
 
 int g_fail = 0;
-constexpr int64_t H = 2560, FF = 640, NE = 512, KK = 10, MT = 8;
+int64_t H = 2560, FF = 640, NE = 512, KK = 10, MT = 8;   // --a3b: 2048, 512, 256, 8, 16
 
 void ck(cudaError_t e, const char* what) {
     if (e != cudaSuccess) {
@@ -562,7 +565,8 @@ int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     if (argc < 2) {
         std::fprintf(stderr, "usage: dec_moe_parity <shard1.gguf> [layer,layer,...] [--bench | --stress N [--stress-dup] [--stress-torn] "
-                     "[--stress-seed N] [--stress-warm PCT]]\n       dec_moe_parity --nvfp4 [--bench | --stress N]\n       dec_moe_parity --kq [--bench]\n");
+                     "[--stress-seed N] [--stress-warm PCT]]\n       dec_moe_parity --nvfp4 [--bench | --stress N]\n       dec_moe_parity --a3b [--bench]\n"
+                     "       dec_moe_parity --kq [--bench]\n");
         return 2;
     }
     bool bench = false;
@@ -582,7 +586,9 @@ int main(int argc, char** argv) {
         std::string t;
         while (std::getline(ss, t, ',')) layers.push_back(std::atoi(t.c_str()));
     }
-    const bool nvfp4 = std::strcmp(argv[1], "--nvfp4") == 0, kq = std::strcmp(argv[1], "--kq") == 0;
+    const bool a3b = std::strcmp(argv[1], "--a3b") == 0;
+    const bool nvfp4 = a3b || std::strcmp(argv[1], "--nvfp4") == 0, kq = std::strcmp(argv[1], "--kq") == 0;
+    if (a3b) { H = 2048; FF = 512; NE = 256; KK = 8; MT = K::kDmCap / 8; stress_n = 0; }
     const bool synth = nvfp4 || kq;
     std::unique_ptr<basalt::GgufFile> gguf_p;
     if (!synth) gguf_p = std::make_unique<basalt::GgufFile>(argv[1]);
@@ -635,9 +641,13 @@ int main(int argc, char** argv) {
         if (l < 0 || l >= 64 || fmt[l].first < 0) { std::printf("layer %d: no experts\n", l); ++g_fail; continue; }
         const int gt = fmt[l].first, dt = fmt[l].second;
         const auto L = K::native_expert_layout(gt, dt, H, FF);
-        std::printf("layer %d: gate/up type %d, down type %d, %.2f MB per expert, formats %s\n", l, gt, dt,
-                    L.bytes / 1e6, K::dec_moe_formats_ok(gt, dt, H, FF) ? "covered" : "NOT COVERED");
-        if (!K::dec_moe_formats_ok(gt, dt, H, FF)) { ++g_fail; continue; }
+        // the peer and VRAM kernels: one expert width; CUDA0's tail (route, grouped, combine, staged): any the grouped
+        // kernels take
+        const bool peer_ok = K::dec_moe_formats_ok(gt, dt, H, FF), tail_ok = K::dec_moe_formats_ok(gt, dt, H, FF, -1, false);
+        std::printf("layer %d: gate/up type %d, down type %d, %lld wide, %lld-wide experts, %.2f MB per expert, formats %s\n",
+                    l, gt, dt, (long long) H, (long long) FF, L.bytes / 1e6,
+                    peer_ok ? "covered" : tail_ok ? "covered on CUDA0 (no peer kernel)" : "NOT COVERED");
+        if (!tail_ok || (!a3b && !peer_ok)) { ++g_fail; continue; }
         // NX distinct experts' blobs; expert id e uses blob e % NX
         constexpr int NX = 48;
         std::vector<uint8_t> blobs = nvfp4 ? nvfp4_blobs(L, NX, rng) : kq ? kq_blobs(L, NX, rng)
@@ -681,7 +691,8 @@ int main(int argc, char** argv) {
         ck(cudaSetDevice(0), "dev0");
 
         // ---- peer math: groups of 1..8 entries, scattered destinations
-        for (int d = 0; d < (two ? 2 : 1); ++d) {
+        if (!peer_ok) std::printf("  peer math, fused VRAM, two-card window: skipped (their kernels are built for 640-wide experts)\n");
+        for (int d = 0; peer_ok && d < (two ? 2 : 1); ++d) {
             ck(cudaSetDevice(d), "dev");
             Groups G;
             const int sizes[] = {1, 2, 3, 4, 5, 6, 7, 8, 1, 2};
@@ -739,7 +750,7 @@ int main(int argc, char** argv) {
         }
         ck(cudaSetDevice(0), "dev0");
 
-        // ---- route + tail on CUDA0, T = 1, 3, 8
+        // ---- route + tail on CUDA0, T = 1, 3, 8 (--a3b: up to the 16 rows of top-8 the tables hold)
         int32_t* d_res0 = dmal<int32_t>(NE);
         int32_t* d_res1 = dmal<int32_t>(NE);
         std::vector<int32_t> res0(NE), res1(NE);
@@ -748,6 +759,7 @@ int main(int argc, char** argv) {
             res0[e] = r < 6 ? e % NX : -1;            // the slot = the blob
             res1[e] = r == 6 ? e % NX : -1;
         }
+        if (a3b) { res0[7] = 7 % NX; res1[7] = -1; }   // the expert every token routes to is CUDA0's
         ck(cudaMemcpy(d_res0, res0.data(), NE * 4, cudaMemcpyHostToDevice), "res");
         ck(cudaMemcpy(d_res1, res1.data(), NE * 4, cudaMemcpyHostToDevice), "res");
         K::DmPlan* d_plan = dmal<K::DmPlan>(1);
@@ -771,7 +783,8 @@ int main(int argc, char** argv) {
         float* h_peer = hmap<float>((size_t) K::kDmCap * H);
         float* h_ymiss = hmap<float>((size_t) K::kDmCap * H);
         const size_t xq_stride = (size_t) MT * H / 32 * 36;
-        for (int T : {1, 3, 8}) {
+        const std::vector<int> Ts = a3b ? std::vector<int>{1, 3, 8, 9, 12, 16} : std::vector<int>{1, 3, 8};
+        for (int T : Ts) {
             const int n = T * (int) KK;
             std::vector<int32_t> ids(n);
             for (int t = 0; t < T; ++t) {
@@ -780,6 +793,8 @@ int main(int argc, char** argv) {
                     const int e = (int) (rng() % 64);   // a small pool: tokens share experts
                     if (std::find(pick.begin(), pick.end(), e) == pick.end()) pick.push_back(e);
                 }
+                // --a3b: every token routes to expert 7 too, so a window of 16 rows makes a group of 16 entries
+                if (a3b && std::find(pick.begin(), pick.end(), 7) == pick.end()) pick[(size_t) (t % KK)] = 7;
                 for (int j = 0; j < KK; ++j) ids[t * KK + j] = pick[j];
             }
             std::vector<float> w(n), sh((size_t) T * H), cpu((size_t) n * H), peer((size_t) n * H);
@@ -1569,7 +1584,7 @@ int main(int argc, char** argv) {
             }
 
             // the fused VRAM call vs native_expert_grouped (d_parts2 holds the grouped rows)
-            {
+            if (peer_ok) {
                 float* d_p3 = dmal<float>((size_t) K::kDmCap * H);
                 ck(cudaMemsetAsync(d_p3, 0, (size_t) K::kDmCap * H * 4, s0), "memset");
                 K::dec_moe_vram(L, d_plan, d_xq2, d_vscr, d_p3, d_vsync, s0);
@@ -1592,7 +1607,7 @@ int main(int argc, char** argv) {
                 }
                 cudaFree(d_p3);
             }
-            if (bench && T == 3) {
+            if (bench && T == 3 && peer_ok) {
                 // eight copies of the blobs (past the L2), the route kernel pointing each call at the next one
                 uint8_t* big = dmal<uint8_t>(8 * blobs.size());
                 for (int c = 0; c < 8; ++c)
@@ -1640,7 +1655,7 @@ int main(int argc, char** argv) {
         }
 
         // ---- the window on two cards
-        if (two) {
+        if (two && peer_ok) {
             ck(cudaSetDevice(1), "dev1");
             std::vector<unsigned long long> ptab((size_t) 64 * NE, 0ull);
             for (int e = 0; e < NE; ++e)

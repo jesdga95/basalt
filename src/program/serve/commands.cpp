@@ -1,5 +1,6 @@
 // src/program/serve/commands.cpp - scheduling and protocol command dispatch.
 #include "state.hpp"
+#include "trace_reply.hpp"
 #include "../cli/tokens.hpp"
 
 namespace basalt::program::serve {
@@ -61,7 +62,73 @@ std::vector<ImgKey> Runtime::imgs_below(const std::vector<ImgKey>& all, int64_t 
 
 bool Runtime::batch_on() { for (const BSlot& b : bs) if (b.active) return true; return false; }
 
+void Runtime::gaps_flush() {
+    trace_reply(false);   // a TRACE whose dump ended between the windows is answered here
+    for (const std::string& l : gaps.take_lines()) basalt::log::raw_text(l);
+    const Clock::time_point now = Clock::now();
+    if (stats.on && gaps.xgap_due(now)) {
+        std::fputs(gaps.xgap_line(now, gap_start, decode_busy_s, decode_tokens).c_str(), stdout);
+        std::fflush(stdout);
+    }
+}
+
+void Runtime::trace_reply(bool wait) {
+    auto& rec = basalt::core::trace::Recorder::get();
+    using basalt::core::trace::DumpState;
+    if (const uint64_t g = trace_gap_ticket_.load()) {   // a finished gap dump is said in the log, never as a TRACE
+        std::string gpath, gerr;
+        const DumpState gs = rec.take_result(g, gpath, gerr);
+        if (gs != DumpState::pending) {   // a result dropped from the recorder's kept ones cannot come either
+            trace_gap_ticket_.store(0);
+            if (gs == DumpState::done) {
+                if (gerr.empty()) basalt::log::warn("basalt trace", "dump %s", gpath.c_str());
+                else basalt::log::warn("basalt trace", "dump failed: %s", gerr.c_str());
+            } else basalt::log::warn("basalt trace", "dump failed: the result is gone");
+        }
+    }
+    const int st = trace_state_.load();
+    std::string path, e;
+    bool have = false, timed_out = false, gone = false;
+    if (st == 1) {
+        const uint64_t t = trace_ticket_.load();
+        DumpState ds = rec.take_result(t, path, e);
+        if (wait) {   // the command waits for its dump: 20 ms polls, 10 s at most
+            for (int i = 0; ds == DumpState::pending && i < 500; ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                ds = rec.take_result(t, path, e);
+            }
+        }
+        have = ds == DumpState::done;
+        gone = ds == DumpState::gone;
+        timed_out = wait && ds == DumpState::pending;
+    }
+    const std::string out = trace_reply_line(st, have, path, e, timed_out, gone);
+    if (out.empty()) return;   // nothing outstanding, or the dump is still being written: a later call answers
+    // the ticket first, then the state, both before the print: the reader only asks while the state reads 0, and
+    // it writes its ticket before state 1 - so once the state here is 0, a new TRACE's ticket and state are
+    // written after it and no store on this path can clear them or drop the new request's answer
+    trace_ticket_.store(0);   // this TRACE is over; a timed-out dump's late result ages out in the recorder's 8
+    trace_state_.store(0);
+    std::printf("%s\n", out.c_str());
+    std::fflush(stdout);
+}
+
+void Runtime::trace_on_gap(const WindowRecord& rec) {
+    const double bar = basalt::core::diagnostics().trace_gap_ms;
+    if (rec.excluded || !(bar > 0) || !(rec.gap_ms >= bar)) return;   // cold windows (expert loads) never dump
+    auto& r = basalt::core::trace::Recorder::get();
+    if (!r.running() || trace_state_.load() != 0 || trace_gap_ticket_.load() != 0) return;
+    // the once-a-minute limit: the loser of this race skips
+    const int64_t now_ms = (int64_t) std::chrono::duration_cast<std::chrono::milliseconds>(
+                               Clock::now().time_since_epoch()).count();
+    int64_t last = trace_gap_ms_at_.load();
+    if (last != INT64_MIN && now_ms - last < 60000) return;
+    if (!trace_gap_ms_at_.compare_exchange_strong(last, now_ms)) return;
+    if (const uint64_t t = r.request_dump("gap")) trace_gap_ticket_.store(t);   // trace_reply says it in the log
+}
+
 void Runtime::stats_tick(bool force) {
+    gaps_flush();   // after every solo window and every batch round, never inside one
     if (!stats.due(Clock::now(), force)) return;
     std::string out = stats.slot_lines();
     int64_t total = 0;
@@ -95,7 +162,11 @@ Flow Runtime::dispatch() {
             basalt::log::info("basalt serve", "input pipe closed");
             return Flow::quit;
         }
-        const bool held = hold_r == 1;
+        bool held = hold_r == 1;
+        if (held && line == "TRACE") {   // a TRACE is not the awaited admission: it is answered here (no wait,
+            trace_reply(false);          // the slots decode; gaps_flush answers the dump once it ends) and the
+            held = false;                // hold ends as if no line had come
+        }
         admit_hold = admit_hold && held;
         if (!held && !try_next_line(line)) {
             if (stdin_lost.load()) {
@@ -114,6 +185,9 @@ Flow Runtime::dispatch() {
         }
         if (!drain_split_pipeline()) return Flow::error;
     } else {
+        if (trace_state_.load() != 0) trace_reply(true);   // a TRACE taken while slots decoded, its dump not
+                                                           // finished then: idle now, so wait for it here
+        round_end_ = {};   // idle: the gap from here to a later first round is not command work
         kv_ceiling_note();   // between requests too: the free VRAM also moves without the KV
         // idle: once no line has come for a second (a client's next turn usually comes sooner), what a crash would
         // lose goes to disk, then the idle conversations whose time is up leave VRAM, one at a time while no line
@@ -138,7 +212,7 @@ Flow Runtime::dispatch() {
         }
         if (!got && !next_line(line)) { basalt::log::info("basalt serve", "input pipe closed"); return Flow::quit; }
     }
-    // --batch: BSTOP <slot> ends that slot at its next batch window; BGEN <slot> <max_new> ... reads the
+    // the slots: BSTOP <slot> ends that slot at its next batch window; BGEN <slot> <max_new> ... reads the
     // request's prompt and first token as a GEN 1, then continues it in that slot
     if (line.rfind("BSTOP ", 0) == 0) {
         const int b = std::atoi(line.c_str() + 6);
@@ -168,6 +242,13 @@ Flow Runtime::dispatch() {
         if (!verr.empty()) std::printf("ERR %s\n", verr.c_str());
         std::fflush(stdout);
         stats_tick(true);   // the cards' expert slots moved
+        return Flow::next;
+    }
+    if (line == "TRACE") {   // a flight-recorder dump on request, at any time (the reader thread set the state)
+        // only an idle engine waits here: a wait while slots decode would make every active slot's gap as long
+        // as the dump write, and its rounds run on this thread; gaps_flush after a later window answers instead.
+        // No-op when a gaps_flush answered it already.
+        trace_reply(!batch_on());
         return Flow::next;
     }
     // SLEEP / WAKE, between requests: the expert cache gives its VRAM back down to its smallest size (every
@@ -230,7 +311,7 @@ Flow Runtime::dispatch() {
         const long long mn = std::strtoll(e1, &e2, 10);
         if (bs.empty() || b < 0 || b >= (long) bs.size() || bs[(size_t) b].active || mn < 1 || e2 == e1) {
             drop_gent_ref(*this, e2);
-            std::printf("ERR BGEN: no such free slot (--batch %d) or a bad max_new\n", o.batch);
+            std::printf("ERR BGEN: no such free slot (%d slots) or a bad max_new\n", o.batch);
             std::fflush(stdout);
             return Flow::next;
         }

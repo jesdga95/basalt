@@ -190,18 +190,24 @@ public:
         return true;
     }
 
-    bool run(const int32_t* tokens, int n, int64_t pos0, int64_t rows_after, std::vector<int32_t>& hist, std::string& err) override {
+    bool run(const int32_t* tokens, int n, int64_t pos0, int64_t rows_after, std::vector<int32_t>& hist,
+             std::string& err, const int32_t* next_tokens = nullptr, int next_n = 0) override {
         // the layers past the first ratio-1 layer read earlier positions through its compressed rows only, and each looks
         // back one window more than the one before: rows further from the prompt's last token than that need nothing else
         const int yl = skip_layer();
         cut_ = yl > 0 && rows_after >= 0 ? prefillp::far_below(pos0 + n + rows_after, g_.n_layers, yl, kWindow) : 0;
         left_rows_ = cut_ > pos0;
-        return run_rows(tokens, nullptr, n, pos0, hist, err);
+        return run_rows(tokens, nullptr, n, pos0, hist, err, next_tokens, next_n);
     }
     bool run_embeddings(const float* rows, int n, int64_t pos0, std::vector<int32_t>& hist, std::string& err) override {
+        cancel_ahead();
         cut_ = 0;
         left_rows_ = false;
         return run_rows(nullptr, rows, n, pos0, hist, err);
+    }
+    void cancel_ahead() override {
+        finish_reads(ahead_);
+        ahead_ = EngramReads{};
     }
 
     bool left_rows() const override { return left_rows_; }
@@ -221,8 +227,9 @@ public:
     }
 
     bool run_rows(const int32_t* tokens, const float* embd, int n, int64_t pos0, std::vector<int32_t>& hist,
-                  std::string& err) {
+                  std::string& err, const int32_t* next_tokens = nullptr, int next_n = 0) {
         if (pos0 == 0) {
+            cancel_ahead();
             hist.clear();
             for (int c = 0; c < nc_; ++c) op_[c]->reset();
         }
@@ -233,9 +240,20 @@ public:
         for (int off = 0; off < n; off += cap_) {
             const int T = std::min(cap_, n - off);
             err_.clear();
-            const int next_T = std::min(cap_, n - off - T);
+            const int rem = n - off - T;
+            const int32_t* next_ptr = nullptr;
+            int next_T = 0;
+            if (tokens) {
+                if (rem > 0) {
+                    next_ptr = tokens + off + T;
+                    next_T = std::min(cap_, rem);
+                } else if (next_tokens && next_n > 0) {
+                    next_ptr = next_tokens;
+                    next_T = std::min(cap_, next_n);
+                }
+            }
             if (!chunk(tokens ? tokens + off : nullptr, embd ? embd + (size_t) off * g_.n_embd : nullptr, T, pos0 + off,
-                       off, hist, tokens ? tokens + off + T : nullptr, next_T)) {
+                       off, hist, next_ptr, next_T)) {
                 sync_streams();   // the layer ticks queued so far still point at this object
                 err = err_.empty() ? "deepseek41: prefill failed" : err_;
                 return false;
@@ -256,10 +274,30 @@ private:
     struct EngramReads {
         int64_t pos0 = -1;
         int T = 0;
+        uint64_t hash = 0;
         int set = -1;
         std::vector<ngram::PleReader::Ticket> tickets;
         std::vector<uint8_t> open;
     };
+
+    static uint64_t engram_window_hash(int n_gram, const int32_t* tokens, int T, int64_t pos0,
+                                       const std::vector<int32_t>& hist) {
+        uint64_t h = 14695981039346656037ull;
+        auto mix = [&](uint64_t v) {
+            h ^= v;
+            h *= 1099511628211ull;
+        };
+        mix((uint64_t) pos0);
+        mix((uint64_t) T);
+        const int np = n_gram - 1;
+        for (int j = 0; j < np; ++j) {
+            const int64_t q = pos0 - np + j;
+            const int32_t p = (q >= 0 && q < (int64_t) hist.size()) ? hist[(size_t) q] : 0;
+            mix((uint32_t) p);
+        }
+        for (int t = 0; t < T; ++t) mix((uint32_t) tokens[t]);
+        return h;
+    }
 
     /// Where a chunk's Engram staging went: the SSD wait, the CPU dequant, the CPU's copy and slot waits, and the GPU's
     /// wait at the layer that reads the rows.
@@ -279,6 +317,7 @@ private:
         finish_reads(r);
         r.pos0 = pos0;
         r.T = T;
+        r.hash = engram_window_hash(en.hash.n_gram, tokens, T, pos0, hist);
         r.set = other.set == 0 ? 1 : 0;
         r.tickets.assign(en.layers.size(), {});
         r.open.assign(en.layers.size(), 1);
@@ -496,10 +535,13 @@ private:
             ~Close() { s->finish_reads(*r); }
         } close_reads{this, &cur};
         if (!en.layers.empty() && !embd) {
-            if (ahead_.pos0 == pos0 && ahead_.T == T) {
+            const uint64_t cur_hash = engram_window_hash(en.hash.n_gram, tokens, T, pos0, hist);
+            if (ahead_.pos0 == pos0 && ahead_.T == T && ahead_.hash == cur_hash) {
                 cur = std::move(ahead_);
                 ahead_ = EngramReads{};
             } else {
+                finish_reads(ahead_);
+                ahead_ = EngramReads{};
                 issue_reads(cur, ahead_, tokens, T, pos0, hist);
             }
             if (next && next_T > 0) issue_reads(ahead_, cur, next, next_T, pos0 + T, hist);
@@ -537,6 +579,18 @@ private:
             staged[k] = 1;
             return true;
         };
+        // rows_all (and the raw staging beside it) holds one layer's rows per card: the next layer is staged ahead only
+        // once the staged one has been used, or its copies would land under the layer still reading them.
+        bool held[2] = {false, false};
+        const auto stage_ahead = [&](int il) -> bool {
+            const size_t nk = next_unstaged();
+            if (nk >= en.layers.size() || en.layers[nk] == il) return true;
+            const int c = m_.card_of(en.layers[nk]);
+            if (held[c] || !m_.engram_reader().ready(cur.tickets[nk])) return true;
+            if (!stage_one(nk)) return false;
+            held[c] = true;
+            return true;
+        };
         float* pre_prev = nullptr;
         HcArgs hca;
         hca.n_embd = (int) n;
@@ -567,12 +621,7 @@ private:
             if (nc_ > 1 && il == xcut_ && !hand_off(T, pre_prev)) return false;   // the layers from here run on card 1
             // A later Engram layer's rows are dequantized and copied as soon as their reads have landed, under the
             // layers before it: the CPU never waits on the SSD to start them, and the layer only waits for the rest.
-            if (!embd) {
-                const size_t nk = next_unstaged();
-                if (nk < en.layers.size() && en.layers[nk] != il && m_.engram_reader().ready(cur.tickets[nk]) &&
-                    !stage_one(nk))
-                    return false;
-            }
+            if (!embd && !stage_ahead(il)) return false;
             for (size_t k = 0; k < en.layers.size(); ++k) {
                 if (en.layers[k] != il || embd) continue;   // picture rows get no Engram contribution
                 if (!staged[k] && !stage_one(k)) return false;   // the reads had not landed yet: wait here
@@ -593,6 +642,8 @@ private:
                 ea.n_embd = (int) n;
                 engram_apply(cd.kv_dev, (const float*) gw->ptr, nullptr, T, ea, cd.x, st);
                 DS_CUDA(cudaEventRecord(cd.stage_free, st));   // rows_all is free once this layer's use runs
+                held[card] = false;
+                if (!stage_ahead(il)) return false;
             }
 
             // past layer yl only the rows from the cut on; at it every row reaches the attention sublayer's input

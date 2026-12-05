@@ -274,11 +274,30 @@ uint64_t ram_padded(uint64_t bytes) {
     return (bytes + kHuge - 1) / kHuge * kHuge;
 }
 
-uint8_t* alloc_ram(uint64_t bytes) {
+uint8_t* alloc_ram(uint64_t bytes, bool huge) {
     const uint64_t padded = ram_padded(bytes);
     auto* p = (uint8_t*) platform::alloc_aligned((size_t) padded, 2ull << 20);
-    if (p != nullptr) platform::advise_hugepages(p, padded);
+    if (p != nullptr) (huge ? platform::advise_hugepages : platform::advise_no_hugepages)(p, padded);
     return p;
+}
+
+bool pin_reaches_cma(uint64_t bytes, const platform::HostMemory& m) {
+    // A CMA area below this moves too few huge pages at the pin to stall it; the tier keeps its huge pages.
+    constexpr uint64_t kCmaFloor = 256ull << 20;
+    const uint64_t cma = std::max(m.cma_free, m.cma_total);
+    if (cma < kCmaFloor) return false;
+    // what the pinnable RAM leaves once the fill is in, and what the free pages leave (page cache the fill would
+    // reclaim does not keep the kernel out of the CMA pageblocks), each against what lies in them
+    const bool by_room =
+        m.pinnable < m.available && m.pinnable - std::min(m.pinnable, bytes) < m.available - m.pinnable;
+    const uint64_t outside = m.free - std::min(m.free, m.cma_free);
+    return by_room || outside - std::min(outside, bytes) < cma;
+}
+
+bool pin_reaches_cma(uint64_t bytes) {
+    platform::HostMemory m;
+    (void) platform::host_available_memory(m);   // a malformed cgroup file still leaves the meminfo figures
+    return pin_reaches_cma(bytes, m);
 }
 
 RamAllocation::~RamAllocation() { reset(); }
@@ -295,7 +314,7 @@ RamAllocation& RamAllocation::operator=(RamAllocation&& other) noexcept {
     return *this;
 }
 
-bool RamAllocation::allocate(uint64_t bytes, bool pin) {
+bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge) {
     reset();
     if (!bytes) return true;
     if (bytes > SIZE_MAX - ((2ull << 20) - 1)) return false;
@@ -311,7 +330,7 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin) {
         allocation_pinned_ = data_ != nullptr;
     }
     if (!data_) {
-        data_ = alloc_ram(bytes);
+        data_ = alloc_ram(bytes, huge);
         if (data_) capacity_ = ram_padded(bytes);
     }
     if (!data_) return false;

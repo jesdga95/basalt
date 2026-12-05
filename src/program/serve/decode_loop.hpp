@@ -7,6 +7,7 @@
 #include "request.hpp"
 #include "logprobs.hpp"
 #include "reply_rows.hpp"
+#include "basalt/core/trace.hpp"
 
 namespace basalt::program::serve {
 
@@ -37,7 +38,14 @@ Flow Request::decode_loop(B& b) {
     const std::vector<int64_t>& eos_ids = runtime_.o.eos_ids;
     std::vector<float> lp_rows;             // logprobs=K: the picks' rows (row_logprobs)
     std::vector<std::string> lp_fields;     // and each pick's P line fields, sent ahead of its T line
+    // the decode gap warnings (decode_gaps.hpp): the window record, and this slot's baselines it is judged against
+    Clock::time_point prev_emit{};
+    double idle0 = runtime_.gap_idle_ms;
+    bool armed = false;
+    basalt::core::WindowParts wp0{}, wp1{};
+    WindowRecord rec;
     while (!cancelled && produced_n < max_new && !batch_first) {   // (a batch slot's first token comes from the batch window)
+        rec = WindowRecord{};   // this window's record, filled at its end
         int T = 1;
         if constexpr (kSpec) T = b.draft_window();
         if (first_window) T = (int) (n - fold_p0);
@@ -50,6 +58,7 @@ Flow Request::decode_loop(B& b) {
         int sfx_match = 0;
         if constexpr (kSpec) b.lookup_window(T, from_sfx, sfx_match);
         const bool timed_round = !first_window;
+        const bool first_win = first_window;   // the gap warning's exclusion: the first window of this request (it is cleared below)
         const Clock::time_point round0 = Clock::now();
         if (p + T > runtime_.o.max_context) break;
         window[0] = x;
@@ -59,7 +68,9 @@ Flow Request::decode_loop(B& b) {
         if (ppl != nullptr)
             for (int i = 0; i < T; ++i) window[(size_t) i] = ppl->token(p + i);
         int TB = 0;
+        const Clock::time_point kv0 = Clock::now();
         const int room_verdict = b.before_window(T, p);   // 0 go on, 1 the reply ends here (kv_stop), 2 failed
+        const double kv_ms = std::chrono::duration<double, std::milli>(Clock::now() - kv0).count();
         if (room_verdict == 1) break;
         if (room_verdict == 2) { std::printf("ERR %s\n", runtime_.err.c_str()); return Flow::error; }
         if (hist_n > 0) {
@@ -75,7 +86,13 @@ Flow Request::decode_loop(B& b) {
         typename B::TierStep tier(b);
         tier.before_window(T, e0, from_sfx);
         const Clock::time_point tw0 = Clock::now();
-        const bool ran = b.run_window(T, e0, TB);
+        const bool have_parts = b.window_parts(wp0);
+        bool ran;
+        {
+            const basalt::core::trace::Scope ts(basalt::core::trace::Site::decode_window, &rec.window_ms);
+            ran = b.run_window(T, e0, TB);
+        }
+        if (have_parts) b.window_parts(wp1);
         const bool paired = TB > 0;
         bool held_run = false;
         if constexpr (kSpec) held_run = b.take_held(T);
@@ -171,10 +188,13 @@ Flow Request::decode_loop(B& b) {
         first_window = false;
         bool commit_ok = true, after_ran = false, eos = false;
         std::string cerr;
+        Clock::time_point emitted{};   // when the token line was out (the gap warning's gap point)
+        double emit_ms_w = 0;          // the write itself, the gap warning's emit
         auto after_launch = [&] {
             after_ran = true;
             commit_ok = hold ? true : b.commit(keep, cerr, 1);
             if (!hold) tier.after_commit();
+            const basalt::core::trace::Scope es(basalt::core::trace::Site::emit, &emit_ms_w);
             for (int i = e0; i <= emit_a && produced_n < max_new && !eos; ++i) {
                 if (req_logprobs >= 0 && ppl == nullptr) std::printf("P%s\n", lp_fields[(size_t) i].c_str());
                 std::printf("T %d\n", (int) outv[(size_t) i]);
@@ -185,6 +205,7 @@ Flow Request::decode_loop(B& b) {
                       std::find(eos_ids.begin(), eos_ids.end(), (int64_t) outv[(size_t) i]) != eos_ids.end();
             }
             std::fflush(stdout);
+            emitted = Clock::now();
         };
         b.count_round();
         const int64_t sent0 = produced_n;
@@ -196,6 +217,27 @@ Flow Request::decode_loop(B& b) {
         }
         if (!after_ran) after_launch();
         b.window_timing(T, a, from_sfx, round0, tw0, tw1, tw2);
+        // the decode gap warnings: judge this window's gap since the last emit, and keep this slot's baselines
+        rec.slot = slot_b < 0 ? 0 : slot_b;   // a plain solo GEN has no slot: the ConsoleStats mapping
+        rec.site = "decode_window";
+        rec.emitted = emitted;
+        rec.emit_ms = emit_ms_w;
+        rec.gap_ms = armed ? std::chrono::duration<double, std::milli>(emitted - prev_emit).count() : -1;
+        rec.kv_ms = kv_ms;
+        rec.idle_ms = runtime_.gap_idle_ms - idle0;
+        rec.command_ms = 0;   // the solo request owns the command thread between its windows: nothing else ran
+        rec.have_parts = have_parts;
+        if (have_parts) rec.parts = parts_diff(wp1, wp0);
+        rec.excluded = first_win || b.window_cold();
+        if (runtime_.gaps.on_window(rec)) basalt::core::trace::mark(basalt::core::trace::Site::gap_over_bar, (int64_t) rec.gap_ms);
+        runtime_.trace_on_gap(rec);   // --trace-gap-ms: a gap this long dumps the flight recorder
+        prev_emit = emitted;
+        idle0 = runtime_.gap_idle_ms;
+        armed = true;
+        if (!first_win) {
+            runtime_.decode_busy_s += rec.window_ms / 1000;
+            runtime_.decode_tokens += produced_n - sent0;
+        }
         tier.finish();
         runtime_.stats_window(slot_b, T - 1 - e0, std::max(0, emit_a - e0), (int) (produced_n - sent0));
         runtime_.stats_lookups_end();

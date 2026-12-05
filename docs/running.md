@@ -7,20 +7,20 @@ Settings: [configuration](configuration/index.md). Diagnostic flags: `bin/basalt
 The page is up at once and the model loads behind it. The header reads `Loading` with the percent over a progress bar while weights load; choosing a model in the picker loads it, and the Unload button beside the model name unloads the loaded one until the next request; each reads `Loading…` or `Unloading…` until the server shows the change, and a refused one shows its error in the header. `/health` and `/metrics`
 show the load: `load.percent` and `load.gib`, the GiB placed so far in one figure over every byte the model loads (a card, a second card, RAM). A failed start-up load ends the server. Requests wait during a load and get a 503 if it fails.
 
-## Concurrent requests: `--parallel N`
+## Concurrent requests
 
-`--parallel N` (1 to 64) serves N requests at once in batch slots. Further requests wait in arrival order. Every slot can reach the
-whole `--max-context`; a request longer than that is refused with a 400 that names the length. A model with a KV pool (Inkling 2 Mini)
-backs every slot's cells from one pool as its conversation grows, so one long agent session can hold most of it while short requests run
-beside it; the start log's `KV pool` line states its size and the positions it holds. When the pool runs short, idle conversations
-move to the conversation cache first (the longest idle first), then a new request waits for a running one to end, and a running slot
-that cannot grow sits out until there is room; only when every running slot waits does the newest one end with an error that says so
-(its conversation stays, so asking again continues it). Hy4-flash backs its sparse KV elastically and keeps secondary slots dormant
-until first used, parking and trimming idle slots' elastic KV back down so `--parallel N` with a long `--max-context` does not pin
-unused VRAM up front ([Hy4-flash parallel slots](models/hy4-flash.md#parallel-slots)). Any other model gives each slot the whole
-context's cache, so N slots take N times its KV; lower `--max-context` when they do not fit. `--no-kv-pool` (config `"kv-pool": false`)
-gives every slot of a model with a KV pool its own KV for the whole `--max-context` too, fixed at start: no slot waits for room or parks,
-at N times the KV. It takes `--parallel` 2 or more; one slot keeps the pool, which backs only what its conversation reaches.
+Every model of several slots makes them from its KV pool and serves several requests at once with no setting, vLLM-style: it makes up to its most slots (64)
+while the pool still holds one conversation of the whole `--max-context`, on one card or several alike, and admits a request when the
+pool backs its prompt. `--max-running N` caps the requests that run at once (vLLM's `max_num_seqs`); further requests wait in arrival
+order. One long agent session can hold most of the pool while short requests run beside it, and a
+lone request reaches the whole context as a single slot does; the start log's `KV pool` line states the pool's size and the positions
+it holds. When the pool runs short, idle conversations move to the conversation cache first (the longest idle first), then a new request
+waits for a running one to end, and a running slot that cannot grow is preempted (its cells go to RAM and come back as they were).
+`--no-kv-pool` (config `"kv-pool": false`) gives each of `--max-running` slots (2 or more) its own KV for the whole `--max-context`,
+fixed at start: no slot waits for room or parks, at N times the KV.
+
+GLM and ERNIE run one slot and take no slot flag. Every slot can reach the whole `--max-context`; a request longer than that is refused
+with a 400 that names the length.
 
 Each slot keeps two checkpoints (end of the system prompt, last turn), so requests that share a long system prompt read it once.
 
@@ -29,7 +29,7 @@ slot's own tokens even when the model wrote it in other pieces than the tokenize
 
 ### Session affinity
 
-With `--parallel`, a request that names its session goes to the slot that session's conversation sits in, so the next turn continues
+With several slots, a request that names its session goes to the slot that session's conversation sits in, so the next turn continues
 the K/V already there. The session is the first of these headers that is set, then the request body's `session_id`: `x-llm-flow-id`,
 `x-claude-code-session-id`, `x-session-id`, `x-session-affinity`, `x-grok-conv-id`, `x-grok-session-id`. A request with none picks a
 slot by the longest shared prefix, then the least recently used. A session may hold several slots: a client may send one session id for a
@@ -56,7 +56,7 @@ Each request ends with one `done` line:
 ```
 
 - `pp=<prompt tokens>/<cached>c`: the rate counts newly read tokens only.
-- `acc`: drafts accepted over drafts offered. `dl`: tokens per window, from the engine's own window count over the whole request (its solo and batch runs and every pass). With `--parallel` a window serves every busy slot in a fixed number of rows, so `dl` falls toward 1.0 as the slots fill. Both are absent when the request did not draft.
+- `acc`: drafts accepted over drafts offered. `dl`: tokens per window, from the engine's own window count over the whole request (its solo and batch runs and every pass). With several slots a window serves every busy slot in a fixed number of rows, so `dl` falls toward 1.0 as the slots fill. Both are absent when the request did not draft.
 - `end`: `stop`, `length`, `cancelled`, `disconnect` or `error`.
 - `hit`: expert cache hit rate. `pcie`: share of routed experts read over PCIe.
 
@@ -175,6 +175,22 @@ wait for it, so steady traffic cannot hold it off. A later POST replaces a queue
 `GET /v1/status` shows `vram.pending` (the queued reserve, or `null`), `vram.applied` and `vram.error` (the engine refused
 the queued one).
 
+## Flight recorder: `POST /v1/trace`
+
+With `--trace-ring`, the engine keeps its last seconds of trace events in RAM. `POST /v1/trace` with a JSON body (`{}`;
+like the other control routes it needs `Content-Type: application/json`, else `415`) asks for a dump and answers
+`200 {"path": FILE}`: the JSON file opens in [ui.perfetto.dev](https://ui.perfetto.dev).
+
+```bash
+curl -X POST -H 'Content-Type: application/json' -d '{}' http://127.0.0.1:8080/v1/trace
+```
+
+The dump works also while a request decodes; it needs no gap between requests. A refusal answers `409` with the reason
+(the recorder is off without `--trace-ring`, or a dump is still being written), `503` when the engine cannot be asked
+and `504` when it did not answer in time. `basalt serve --debug` turns the recorder on for every model; `--trace-dir`
+says where the dumps go, and `--trace-gap-ms` lets a long decode gap dump it on its own
+([diagnostics](configuration/diagnostics.md)).
+
 ## Memory floors
 
 Basalt refuses settings that would leave the machine without memory, and never shrinks what you asked for:
@@ -188,7 +204,8 @@ Basalt refuses settings that would leave the machine without memory, and never s
   tiers also leave the OS file cache they are read through a floor: one prompt chunk's file reads and two layers' share of
   those experts, at least 4 GiB, and never more than the RAM the experts are short of. Programs left idle beside a small reserve may be swapped out.
 - While serving, the RAM guard holds the reserve: below it, it parks conversations to disk or drops them. A request waits up to 30 s
-  for RAM to return. A running request stops with an error only when RAM is critical (under 1 GiB free, or half the reserve when smaller,
+  for RAM to return; when it stays low through a whole wait, the next requests start without waiting until it is back above
+  the reserve. A running request stops with an error only when RAM is critical (under 1 GiB free, or half the reserve when smaller,
   or below the reserve under memory pressure). `--ram-reserve-mib 0` turns the guard off.
 - Experts on the SSD give one warning, the same for every model: `N experts on SSD (X GiB) · free X GiB RAM`. The console
   repeats it and the stats page adds an SSD tier and turns its Experts heading amber.
@@ -230,8 +247,8 @@ the same [sources](configuration/image-sources.md):
 | Anthropic | `{"type": "video", "source": {"type": "base64", "media_type": "video/mp4", "data": "..."}}`, or a `url` source |
 
 Frames are sampled as the model's own processor samples them: 2 a second, 4 to 768, evenly spaced. A part may set `fps` (up to 60)
-and `max_frames` (4 to 768). All frames are scaled to one size so the whole video fits `video-max-tokens` (default 8192 image
-tokens), and each pair of frames is read as one picture with its time in the prompt. Audio and rotation metadata are not read: a
+and `max_frames` (4 to 768). All frames are scaled to one size so the whole video fits `video-max-tokens` (default the model's own
+video budget, 12,288 image tokens for Qwen4-35B-A3B, else 8192), and each pair of frames is read as one picture with its time in the prompt. Audio and rotation metadata are not read: a
 phone's portrait clip arrives sideways.
 
 Decoding uses FFmpeg 6, 7, 8 or 9 from the machine ([platforms](platforms.md#ffmpeg-for-video)). At start the server prints

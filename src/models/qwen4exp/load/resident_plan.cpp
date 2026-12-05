@@ -25,6 +25,35 @@ int resident_plan(Context& context) {
     auto& drive = *context.drive;
     auto& d_res = *context.d_res;
 
+    if (g.dense()) {
+        // No experts: no RAM copy, pool of expert workers, loans or peers.  What the later stages read is set to its empty value.
+        auto no_share = []() {};
+        int64_t no_pct = 90;
+        int64_t max_chunk = 16384;
+        int64_t ceiling = std::max<int64_t>(8192, std::min<int64_t>(o.prefill_auto_max, o.max_context));
+        bool no_adapt = false;
+        basalt::core::FileCache no_file_cache;
+        int64_t no_lend = -1;
+        std::vector<std::pair<int32_t, int32_t>> no_held, no_only;
+        uint64_t no_only_bytes = 0;
+        auto no_peer = []() -> int { return 0; };
+        auto& pool = pool_store.emplace(1, basalt::kernels::cpu::PoolAffinity::All);
+        drive.d.pool = &pool;
+        context.measure_pinned_share = no_share;
+        context.lend_pct_for_share = []() -> int64_t { return 90; };
+        context.auto_lend_pct = &no_pct;
+        context.kMaxAutoChunk = &max_chunk;
+        context.auto_ceiling = &ceiling;
+        context.open_peer = no_peer;
+        context.adapt_fast_on = &no_adapt;
+        context.file_cache = &no_file_cache;
+        context.lend_from = &no_lend;
+        context.stage_held = &no_held;
+        context.pool = &pool;
+        context.peer_only = &no_only;
+        context.peer_only_bytes = &no_only_bytes;
+        return split_plan(context);
+    }
     // ================================ THE PERSISTENT ENGINE (--serve) ================================
     //
     // The weights, the expert arena and the VRAM tier load once; then requests arrive on stdin, one per line,
@@ -183,9 +212,7 @@ int resident_plan(Context& context) {
         bp::AutoInputs in;
         in.ram_total = basalt::platform::total_physical_memory();
         // the container-aware reading (a memory cap below the machine's RAM), the one the RAM copy is checked against
-        in.ram_available = basalt::platform::available_memory();
-        if (basalt::platform::HostMemory hm; basalt::platform::host_available_memory(hm) && hm.available > 0)
-            in.ram_available = in.ram_available > 0 ? std::min(in.ram_available, hm.available) : hm.available;
+        in.ram_available = o.resident_pin ? basalt::platform::pinnable_memory() : basalt::platform::available_memory();
         in.peer = o.peer_devices.size() == 1 && o.resident_cpu_experts;   // peer-exclusive: one tier card
         in.serve = o.serve;
         in.worker_cores = (int) topo.worker_cores.size();

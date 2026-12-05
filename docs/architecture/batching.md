@@ -1,7 +1,7 @@
 # Batched decoding
 
 How several conversations share one pass through the weights, for engine contributors. A model that follows this page gets
-`--parallel N` batching from the shared engine; the rest of it is the model's state and its stateful kernels.
+batched slots from the shared engine; the rest of it is the model's state and its stateful kernels.
 
 ## The idea
 
@@ -50,7 +50,7 @@ row counts. A model captures one graph per composition and keeps the most recent
 ### Scheduling slots x draft rows
 
 The shared engine schedules; a model only states its cap and its most slots (`ModelAdapter::max_slots`, the segments of one
-window): a start with `--batch` above it is refused, naming the model and the limit. Each round, every busy slot drafts its next window. With no more
+window): a start asking for more slots (`--max-running`) is refused, naming the model and the limit. Each round, every busy slot drafts its next window. With no more
 slots than rows one pass serves every slot (`batch_confident_shares`, after ingine-batch): each slot verifies its leading drafts
 while the joint of their calibrated chances stays above half the busy share of the slots, at least 2 and at most 4; past the cap
 the least likely drafts beyond each slot's first 2 come off first. A lone slot takes the policy's window (`batch_shares`). A
@@ -111,11 +111,12 @@ that cannot grow sits out (`slot_ready`). When every running slot waits, the new
 conversation, which the next round parks. Cached KV also gives way to experts: before a session backs cells, while
 `kv_room_wanted` says experts that gave their room to caches (expert copies, an expert tier's slots) want it, or the grow
 would send some back, idle conversations park the same way and `kv_room_take` puts the experts back on the card; a request's
-start also gives the pool the cells past its prompt and first window.
+start also gives the pool the cells past its prompt and first window. Nothing parks between backs: an idle conversation
+stays in VRAM until a back asks for its room, as vLLM's cached blocks go only when a new block needs them.
 
 With `--kv-pool off` (the server's `--no-kv-pool`) the model sizes the pool as every session at the whole context and each
 session backs all of it when it starts and never trims it: dedicated, fixed per-slot KV, the same cells and bits as a model
-without a pool, and `kv_back` never refuses. It takes `--batch` 2 or more (the engine and the server refuse it with one slot,
+without a pool, and `kv_back` never refuses. It takes `--max-running` 2 or more (the engine refuses it with one slot,
 whose pool already grows with its conversation and lends the rest of the card to expert copies).
 
 ### Adding batching to a model
@@ -134,7 +135,7 @@ whose pool already grows with its conversation and lends the rest of the card to
    graphs of the stretches between. A session whose state the batch path does not cover yet returns false from
    `batch_ready`, and the batch's windows run in turn. `batch_end` (optional) runs once on every exit after `batch_stage`,
    with the status of the stream's sync after every draw (none on an earlier exit); false withholds the window's results.
-4. Run the checks: `basalt --model FILE --batch 4 --tokens-file PROMPT --diag-batch-check` (every row of every composition
+4. Run the checks: `basalt --model FILE --max-running 4 --tokens-file PROMPT --diag-batch-check` (every row of every composition
    bitwise its solo window), then `tools/batch_identity.py ENGINE --model FILE --slots 1,2,4,8` (every slot's tokens, alone
    and together, equal to a one-slot engine's).
 
@@ -195,11 +196,13 @@ How each model sits on the driver: its state, the kernels that read it, its cap 
   launch of its rows over its own state; every other launch takes every row. The Engram's lookups read each row's own
   history on the host.
 - **On the driver:** `batch_captured` is false: the host waits for the router's ids and places each layer's experts between
-  three graphs a layer. The graphs hold no session state (the per-segment launches run between them), so they are keyed by
-  the row count only. `batch_ready` is false for a session holding a picture's rotary table.
-- **Cap:** 8 rows, the experts' group. With frozen tiers every row's pick and logits equal its solo window's.
-- **Checks:** both with the tier frozen and its size pinned (`--diag-tier-frozen --expert-cache N`): each session costs
-  VRAM, so an unpinned tier holds fewer experts at more slots. The serve check runs on one card: with a second card a
+  three graphs a layer. The graphs hold no session state (the per-segment launches run between them), so they are the card's,
+  keyed by a row bucket. `batch_ready` is false for a session holding a picture's rotary table.
+- **Cap:** 64 rows; a window wider than a session's own (8) asks the tier once for all its rows. With frozen tiers every row's
+  pick and logits equal its solo window's.
+- **Checks:** both with the tier frozen and its size pinned (`--diag-tier-frozen --expert-cache N`): each running slot costs
+  VRAM, so an unpinned tier holds fewer experts at more slots; a frozen tier never gives its slots to growing caches (a slot
+  the card cannot back waits for room). The serve check runs on one card: with a second card a
   prompt's experts split between the cards by measured rates, so two engine starts can differ (in turn as well); together
   equals alone on two cards too.
 - **Experts:** one tier shared by every session. Most decode time goes to experts on the bus and in RAM, so the MoE caveat
@@ -238,7 +241,7 @@ How each model sits on the driver: its state, the kernels that read it, its cap 
   them and the others only advance their draft K/V. Between rounds the runtime backs each slot's next cells (a slot whose
   cells wait for a prompt read beside it sits the round out, `slot_ready`) and steps the adaptive tier. The runtime's own
   serving (prompt split, peer tier, conversation cache, the solo loop) stays its own.
-- **Cap:** 8 rows, the verifier's window (`kVerifyMaxT`). `--batch 1` with `--kv int8` is one slot (the batch identity
+- **Cap:** 8 rows, the verifier's window (`kVerifyMaxT`). `--max-running 1` with `--kv int8` is one slot (the batch identity
   tool's reference).
 - **Checks:** `--diag-batch-check` runs in the serving engine, where the slots exist; a slot reads the check's prompt
   through its own windows.
@@ -269,7 +272,7 @@ rows.
   whatever the column count; experts compute per (row, expert) entry; attention splits a row's keys by its own key count,
   never by the launch's bound; convolutions read only their own segment.
 - **A request alone in its slot** runs the solo path: one busy slot is a group of one, which runs `decode_window`, the same
-  code as `--parallel 1`. Its tokens are bitwise those of `--parallel 1`.
+  code as one slot. Its tokens are bitwise those of one slot.
 - **Concurrent requests** each give the tokens they give alone, greedy: their rows' logits are bitwise the same, and verify
   keeps exactly the greedy tokens, whatever drafts a smaller row share left in the window.
 - **Sampling:** each session draws with its own sampler, counter and history, so a seeded request draws the same alone or
@@ -284,9 +287,9 @@ rows.
   rows of several sessions alone, then batched in order, in reverse order and in pairs; every row's pick and each window's
   last logits bitwise the solo window's.
 - **CLI identity:** greedy tokens of the branch against main, plain and drafted (`--spec 1` and default), short and 16K
-  prompts: `--parallel 1` is unchanged.
-- **Serve identity** (`tools/batch_identity.py`): each prompt first in a one-slot engine (`--batch 1`), then in an engine
-  with `--batch N` alone in slot 0 and all together, one per slot; every slot's tokens must equal the one-slot run's, greedy,
+  prompts: one slot is unchanged.
+- **Serve identity** (`tools/batch_identity.py`): each prompt first in a one-slot engine, then in an engine
+  of N slots (`--max-running N`) alone in slot 0 and all together, one per slot; every slot's tokens must equal the one-slot run's, greedy,
   at 2, 4 and 8 slots; `--prompt-tokens N` cuts the prompts short, so they take the windowed read.
 - **Throughput:** the same tool's aggregate tokens per second (every slot's tokens over the wall time from the first slot's
   start to the last one's end) at 1, 2, 4 and 8 slots, drafting on and with `--spec 1`, main against the branch, the bench

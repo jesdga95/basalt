@@ -6,6 +6,9 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
 #include <functional>
 #include <utility>
 #include <vector>
@@ -138,6 +141,205 @@ inline std::vector<std::vector<size_t>> batch_groups(const std::vector<int>& row
     }
     return out;
 }
+
+/// How a round's windows are cut into groups, by what the rounds measured: a model's cost a row is not smooth in the group's
+/// rows (a device-planned tail that holds a few rows, an attention tile, a kernel that runs a wide window in tiles), and the
+/// engine does not know where it bends. For each class of a round's total rows (4, 8, 12, 16, 24, 32, 48 and more) every number
+/// of near-equal groups (1..4) keeps a running mean of the rows a millisecond of the round's windows took; a round takes the
+/// number that has run fastest, a number never run is tried now and then, and every 24th round of the class tries the next number
+/// so the means follow the state (the experts' placement, the slots' lengths) the measurements were made in. A retry that leaves
+/// the number it tried clearly behind (kClear) waits twice as long before the class's next one, up to kBackoffMax times; a retry
+/// that does not starts the wait over. A model whose wide window is cheapest a row keeps one group; a model whose narrow groups
+/// are cheaper splits.
+class GroupPolicy {
+public:
+    static constexpr int kClasses = 8, kArms = 4;
+    GroupPolicy() {
+        for (int k = 0; k < kClasses; ++k) due_[k] = wait_[k] = kRefreshEvery;
+    }
+    /// The row-count class of a round: 4, 8, 12, 16, 24, 32, 48 rows and more.
+    static int klass(int rows) {
+        static constexpr int up[kClasses - 1] = {4, 8, 12, 16, 24, 32, 48};
+        int k = 0;
+        while (k < kClasses - 1 && rows > up[k]) ++k;
+        return k;
+    }
+    /// The groups of `rows` (one per slot window) under `cap` rows and `max_segs` segments a group.
+    std::vector<std::vector<size_t>> groups(const std::vector<int>& rows, int cap, size_t max_segs) {
+        auto one = batch_groups(rows, cap, max_segs);
+        ++round_;
+        last_arms_ = 0;
+        if (rows.size() < 2 || one.size() > 1) return one;   // a window of more rows than one group takes already splits
+        int total = 0;
+        for (const int r : rows) total += r;
+        const int key = klass(total), kmax = (int) std::min<size_t>(rows.size(), kArms);
+        int k = 1;
+        const int64_t r = ++rounds_[key];
+        last_retry_ = false;
+        if (n_[key][1] >= kMinSamples) {
+            double best = value_[key][1];
+            for (int a = 2; a <= kmax; ++a)
+                if (n_[key][a] >= 2 && value_[key][a] > best) { best = value_[key][a]; k = a; }
+            int unmeasured = 0;
+            for (int a = 2; a <= kmax && unmeasured == 0; ++a)
+                if (n_[key][a] < 2) unmeasured = a;
+            if (unmeasured != 0 && round_ % 8 == 0) {
+                k = unmeasured;
+            } else if (r >= due_[key]) {   // the next number: its mean follows the state too
+                last_best_ = k;
+                k = k % kmax + 1;
+                last_retry_ = true;
+            }
+        }
+        auto g = k == 1 ? std::move(one) : batch_groups(rows, (total + k - 1) / k, max_segs);
+        last_key_ = key;
+        last_arms_ = (int) std::min<size_t>(g.size(), kArms);
+        ++taken_[last_arms_];
+        return g;
+    }
+    /// The round's windows (all its groups) took `ms` for `rows` rows in all.
+    void observe_round(int rows, double ms) {
+        if (last_arms_ == 0 || rows < 1 || ms <= 0.0) return;
+        const double v = (double) rows / ms;
+        double& val = value_[last_key_][last_arms_];
+        int& n = n_[last_key_][last_arms_];
+        val = n == 0 ? v : val + kRate * (v - val);
+        if (n < 1 << 20) ++n;
+        if (last_retry_) {   // a number clearly behind the fastest waits longer for its next retry
+            const double best = value_[last_key_][last_best_];
+            wait_[last_key_] = best > 0.0 && val < best * (1.0 - kClear) ? std::min(2 * wait_[last_key_], kRefreshEvery * kBackoffMax)
+                                                                         : kRefreshEvery;
+            due_[last_key_] = rounds_[last_key_] + wait_[last_key_];
+            last_retry_ = false;
+        }
+        last_arms_ = 0;
+    }
+    /// The rounds cut into 1..4 groups since the last call, and the rows a ms (x100) of each measured number of groups for the
+    /// classes seen; empty before any round.
+    std::string describe() {
+        std::string out;
+        char b[96];
+        for (int a = 1; a <= kArms; ++a) {
+            std::snprintf(b, sizeof b, "%s%d groups x%lld", a > 1 ? ", " : "", a, (long long) taken_[a]);
+            out += b;
+            taken_[a] = 0;
+        }
+        out += "; rows a ms by round class (4,8,12,16,24,32,48,64) and groups:";
+        for (int k = 0; k < kClasses; ++k) {
+            bool any = false;
+            for (int a = 1; a <= kArms; ++a) any = any || n_[k][a] > 0;
+            if (!any) continue;
+            std::snprintf(b, sizeof b, " [%d:", k);
+            out += b;
+            for (int a = 1; a <= kArms; ++a) {
+                std::snprintf(b, sizeof b, " %.2f", n_[k][a] > 0 ? value_[k][a] : 0.0);
+                out += b;
+            }
+            out += "]";
+        }
+        return out;
+    }
+private:
+    static constexpr double kRate = 0.15, kClear = 0.05;
+    static constexpr int kMinSamples = 3;
+    static constexpr int64_t kRefreshEvery = 24, kBackoffMax = 16;
+    double value_[kClasses][kArms + 1] = {};
+    int n_[kClasses][kArms + 1] = {};
+    int64_t round_ = 0;
+    int64_t rounds_[kClasses] = {};   ///< the class's rounds, its next retry and the wait before the one after
+    int64_t due_[kClasses], wait_[kClasses];
+    int64_t taken_[kArms + 1] = {};
+    int last_key_ = 0, last_arms_ = 0, last_best_ = 1;
+    bool last_retry_ = false;
+};
+
+/// Two ways to run a round, chosen by what the rounds measured: for each class of running slots (as GroupPolicy's classes) the
+/// rounds keep a running mean of the tokens a millisecond of the whole round gave each way (arm 0 and arm 1). An arm holds for
+/// a run of kRun rounds, whose first is not counted (its windows verify the drafts the round before made, or made none); each
+/// arm is measured kMinSamples times, arm 0 first, then the faster one runs and every kRefreshRuns-th run of the class tries the
+/// other, so the means follow the state; as GroupPolicy's retries, one that leaves the other arm clearly behind doubles the
+/// wait before the next, up to kBackoffMax times. A lone slot always takes arm 0.
+class RoundArms {
+public:
+    static constexpr int kRun = 4, kMinSamples = 2, kRefreshRuns = 32, kBackoffMax = 8;
+    RoundArms() {
+        for (int k = 0; k < GroupPolicy::kClasses; ++k) due_[k] = wait_[k] = kRefreshRuns;
+    }
+    /// Whether this round of `slots` running slots takes arm 0.
+    bool first(int slots) {
+        if (slots < 2) {
+            key_ = -1;
+            return true;
+        }
+        const int key = GroupPolicy::klass(slots);
+        if (key != key_ || ++run_ >= kRun) {
+            if (retry_) {   // the retried arm's run ended: clearly behind, the next retry waits longer
+                const double best = value_[key_][1 - arm_];
+                wait_[key_] = best > 0.0 && value_[key_][arm_] < best * (1.0 - kClear) ? std::min<int64_t>(2 * wait_[key_], kRefreshRuns * kBackoffMax)
+                                                                                       : kRefreshRuns;
+                due_[key_] = runs_[key_] + wait_[key_];
+                retry_ = false;
+            }
+            if (key != key_) key_ = key;
+            run_ = 0;
+            ++runs_[key];
+            arm_ = pick(key);
+        }
+        return arm_ == 0;
+    }
+    /// The round gave `tokens` tokens in `ms`.
+    void observe(int tokens, double ms) {
+        if (key_ < 0 || run_ == 0 || tokens < 1 || ms <= 0.0) return;
+        const double v = (double) tokens / ms;
+        double& val = value_[key_][arm_];
+        int& n = n_[key_][arm_];
+        val = n == 0 ? v : val + kRate * (v - val);
+        if (n < 1 << 20) ++n;
+    }
+    /// The tokens a ms (x1) of arm 0 and arm 1 for the classes measured; empty before any.
+    std::string describe() const {
+        std::string out;
+        char b[64];
+        for (int k = 0; k < GroupPolicy::kClasses; ++k) {
+            if (n_[k][0] + n_[k][1] == 0) continue;
+            std::snprintf(b, sizeof b, " [%d: %.3f %.3f]", k, value_[k][0], value_[k][1]);
+            out += b;
+        }
+        return out;
+    }
+private:
+    static constexpr double kRate = 0.15, kClear = 0.05;
+    int pick(int key) {
+        if (n_[key][0] < kMinSamples) return 0;
+        if (n_[key][1] < kMinSamples) return 1;
+        const int best = value_[key][1] > value_[key][0] ? 1 : 0;
+        if (runs_[key] < due_[key]) return best;
+        retry_ = true;
+        return 1 - best;
+    }
+    double value_[GroupPolicy::kClasses][2] = {};
+    int n_[GroupPolicy::kClasses][2] = {};
+    int key_ = -1, arm_ = 0, run_ = 0;
+    int64_t runs_[GroupPolicy::kClasses] = {};   ///< the class's runs, its next retry and the wait before the one after
+    int64_t due_[GroupPolicy::kClasses], wait_[GroupPolicy::kClasses];
+    bool retry_ = false;
+};
+
+/// Whether a round's slots draft (arm 0) or run one row a slot (arm 1): a draft row's cost against what it returns depends on
+/// the model's window (a row of the same sequence, an expert tail that plans a wider window another way) and on its drafter
+/// (one pass for every slot or one slot at a time).  A lone slot always drafts (the solo loop's rule).
+class SpecPolicy : public RoundArms {
+public:
+    bool draft(int slots) { return first(slots); }
+};
+
+/// Whether a round runs every ready slot (arm 0) or one of them while the others wait (arm 1): on a model whose rows of
+/// different sequences share little (each conversation routes its own experts) a lone slot's window with its full drafts
+/// can give more tokens a ms than a batch of all, so a batched round is never slower than serving its slots in turn.
+class SerialPolicy : public RoundArms {
+public:
+    bool batch(int slots) { return first(slots); }
+};
 
 /// Splits `rows` (with >= 2 windows) into two row-balanced microbatches of at most `cap` rows and `max_segs` segments
 /// each for 2-card split pipelining, keeping slot order inside each microbatch. Falls back to `batch_groups` when

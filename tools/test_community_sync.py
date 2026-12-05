@@ -100,8 +100,18 @@ class Statements(unittest.TestCase):
         out = cs.run_rows(runs)
         self.assertEqual(len(out), len(runs))
         for (rel, row), (i, model, data) in zip(runs, out):
-            self.assertEqual((i, model, json.loads(data)), (cb.row_id(row), row["model"], row))
+            self.assertEqual((i, model, json.loads(data)), (cb.row_id(row), row["model"], cs.stored_row(row)))
             self.assertNotIn("\n", data)
+
+    def test_unknown_quant_of_a_one_quant_model_is_filled(self):
+        row = {"model": "Qwen4-35B-A3B", "quant": "unknown"}
+        self.assertEqual(cs.stored_row(row)["quant"], "NVFP4")
+        self.assertEqual(row["quant"], "unknown")
+        self.assertEqual(cs.stored_row({"model": "Hy4-flash", "quant": "unknown"})["quant"], "unknown")
+        self.assertEqual(cs.stored_row({"model": "Qwen4-35B-A3B", "quant": "FP8"})["quant"], "FP8")
+        for rel, r in cb.check_dir(str(ROOT / "docs" / "community"))[1]:
+            if r["model"] == "Qwen4-35B-A3B":
+                self.assertNotEqual(json.loads(cs.run_rows([(rel, r)])[0][2])["quant"], "unknown")
 
     def test_run_rows_rejects_nonfinite(self):
         with self.assertRaises(ValueError):

@@ -21,6 +21,7 @@
 #include <future>
 #include <memory>
 #include <string>
+#include <algorithm>
 #include <vector>
 
 namespace basalt::core { class PeerExperts; }
@@ -78,6 +79,16 @@ public:
     /// The next runs read their first chunk with at most `tokens` tokens (0: every chunk is `chunk()` long), so the
     /// rows it waits for before layer 1 are few; the chunks after it are `chunk()` long.
     void set_head_chunk(int64_t tokens) { head_chunk_ = tokens; }
+    /// The block drafter's taps: when a chunk completes layer l (one of `layers`, slot k), the mean of the streams of its
+    /// last min(T, rows) rows goes to taps + r * ld + k * n_embd (r from 0); on_chunk reads them.  Null: none.
+    void set_dflash2_taps(float* taps, int64_t ld, int64_t rows, std::vector<int> layers) {
+        df_taps_ = taps;
+        df_ld_ = ld;
+        df_rows_ = rows;
+        df_layers_ = std::move(layers);
+    }
+    /// The rows of a chunk of T the taps hold (its last ones).
+    int64_t dflash2_tap_rows(int64_t T) const { return df_taps_ != nullptr ? std::min(T, df_rows_) : 0; }
     /// Points the prompt path at another session's state (a view of `ss` with a batch slot's state fields) for the
     /// next runs; the buffers and the layer range stay.
     void set_session(core::SessionState& ss);
@@ -132,9 +143,9 @@ public:
     /// multi-GPU: the experts the peer GPU holds are computed THERE for every routed-only prompt chunk up to a fixed size,
     /// with the rows crossing through host memory.  Allocates the peer's buffers for those chunks.
     bool set_peer(core::PeerExperts* peer, std::string& err);
-    /// The bytes `set_peer` takes on the peer card for chunks of up to `chunk` tokens (0: no peer share); the peer tier
-    /// leaves them free when it sizes itself.
-    static uint64_t peer_bytes(int64_t chunk);
+    /// The bytes `set_peer` takes on peer card `peer_dev` for chunks of up to `chunk` tokens (0: no peer share); the
+    /// peer tier leaves them free when it sizes itself.
+    static uint64_t peer_bytes(int64_t chunk, int peer_dev);
     /// --peer-exclusive: experts only `peer` holds have no host copy; the prompt path copies them from its memory
     /// through host staging into the ring.  Independent of set_peer.
     void set_ring_peer(core::PeerExperts* peer);
@@ -215,6 +226,9 @@ private:
     kernels::cpu::ExpertPool* cpu_pool_ = nullptr;
     int64_t stage_lb_ = 0, stage_le_ = -1;
     int64_t head_chunk_ = 0;
+    float* df_taps_ = nullptr;   ///< set_dflash2_taps
+    int64_t df_ld_ = 0, df_rows_ = 0;
+    std::vector<int> df_layers_;
     Prefill* next_ = nullptr;
     bool single_chunk_ = false;         ///< a later stage: the prompt is one chunk (set by the stage before)
     const float* hand_in_ = nullptr;    ///< the previous stage's rows of the chunk being read (host, pinned)

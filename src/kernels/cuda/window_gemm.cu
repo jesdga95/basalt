@@ -65,8 +65,102 @@ __global__ void __launch_bounds__(256) pack_kernel(const float* x, int64_t ld_x,
     out[i] = bf16_bits(x[t * ld_x + c]);
 }
 
+__global__ void __launch_bounds__(256) pack_vec4_kernel(const float4* __restrict__ x, int64_t n4, uint2* __restrict__ out) {
+    pdl_launch_dependents();
+    pdl_wait();
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n4) return;
+    const float4 v = x[i];
+    const __nv_bfloat162 a = __floats2bfloat162_rn(v.x, v.y);
+    const __nv_bfloat162 b = __floats2bfloat162_rn(v.z, v.w);
+    uint2 r;
+    r.x = *reinterpret_cast<const unsigned*>(&a);
+    r.y = *reinterpret_cast<const unsigned*>(&b);
+    out[i] = r;
+}
+
 __device__ __forceinline__ float widen(float v) { return v; }
 __device__ __forceinline__ float widen(uint16_t v) { return __bfloat162float(__ushort_as_bfloat16(v)); }
+
+// Vectorized norm_pack for BF16 residual rows when K is a multiple of 8 (e.g. K = 5120 -> 640 uint4s, 512 threads).
+// Loads and stores are 16 bytes a thread; the sum of squares still runs in rms_norm_rows' order (thread t takes
+// elements t, t + 512, ...), read back from a shared copy of the row.
+constexpr int kPackVecThreads = kPackThreads;
+constexpr int kPackVecMaxChunks = 2;   // up to 512 * 2 * 8 = 8192 elements
+__global__ void __launch_bounds__(kPackVecThreads) norm_pack_bf16_vec8_kernel(const uint4* __restrict__ x,
+                                                                              const float4* __restrict__ w, float eps,
+                                                                              int64_t K, uint4* __restrict__ out,
+                                                                              float4* __restrict__ xn) {
+    __shared__ float red[kPackVecThreads / 32];
+    __shared__ uint16_t row[kPackVecMaxChunks * kPackVecThreads * 8];
+    pdl_launch_dependents();
+    const int tid = threadIdx.x;
+    const int n8 = (int) (K >> 3);
+    float4 w0[kPackVecMaxChunks], w1[kPackVecMaxChunks];
+    int n_held = 0;
+#pragma unroll
+    for (int j = 0; j < kPackVecMaxChunks; ++j) {
+        const int idx = tid + j * kPackVecThreads;
+        if (idx < n8) {
+            w0[j] = w[2 * idx];
+            w1[j] = w[2 * idx + 1];
+            ++n_held;
+        }
+    }
+    pdl_wait();
+    const uint4* xr = x + (int64_t) blockIdx.x * n8;
+    uint4* o = out + (int64_t) blockIdx.x * n8;
+    float4* yr = xn ? xn + (int64_t) blockIdx.x * (2 * n8) : nullptr;
+    float xv[kPackVecMaxChunks][8];
+    float ss = 0.0f;
+#pragma unroll
+    for (int j = 0; j < kPackVecMaxChunks; ++j) {
+        if (j < n_held) {
+            const uint4 raw = xr[tid + j * kPackVecThreads];
+            const __nv_bfloat162 b0 = *reinterpret_cast<const __nv_bfloat162*>(&raw.x);
+            const __nv_bfloat162 b1 = *reinterpret_cast<const __nv_bfloat162*>(&raw.y);
+            const __nv_bfloat162 b2 = *reinterpret_cast<const __nv_bfloat162*>(&raw.z);
+            const __nv_bfloat162 b3 = *reinterpret_cast<const __nv_bfloat162*>(&raw.w);
+            const float2 f0 = __bfloat1622float2(b0);
+            const float2 f1 = __bfloat1622float2(b1);
+            const float2 f2 = __bfloat1622float2(b2);
+            const float2 f3 = __bfloat1622float2(b3);
+            xv[j][0] = f0.x; xv[j][1] = f0.y; xv[j][2] = f1.x; xv[j][3] = f1.y;
+            xv[j][4] = f2.x; xv[j][5] = f2.y; xv[j][6] = f3.x; xv[j][7] = f3.y;
+            reinterpret_cast<uint4*>(row)[tid + j * kPackVecThreads] = raw;
+        }
+    }
+    __syncthreads();
+    for (int c = tid; c < K; c += kPackVecThreads) {
+        const float v = widen(row[c]);
+        ss = fmaf(v, v, ss);
+    }
+    const float inv = rsqrtf(block_sum(ss, red) / (float) K + eps);
+#pragma unroll
+    for (int j = 0; j < kPackVecMaxChunks; ++j) {
+        if (j < n_held) {
+            const int idx = tid + j * kPackVecThreads;
+            const float4 y0 = {xv[j][0] * inv * w0[j].x, xv[j][1] * inv * w0[j].y,
+                               xv[j][2] * inv * w0[j].z, xv[j][3] * inv * w0[j].w};
+            const float4 y1 = {xv[j][4] * inv * w1[j].x, xv[j][5] * inv * w1[j].y,
+                               xv[j][6] * inv * w1[j].z, xv[j][7] * inv * w1[j].w};
+            if (yr) {
+                yr[2 * idx] = y0;
+                yr[2 * idx + 1] = y1;
+            }
+            const __nv_bfloat162 c0 = __floats2bfloat162_rn(y0.x, y0.y);
+            const __nv_bfloat162 c1 = __floats2bfloat162_rn(y0.z, y0.w);
+            const __nv_bfloat162 c2 = __floats2bfloat162_rn(y1.x, y1.y);
+            const __nv_bfloat162 c3 = __floats2bfloat162_rn(y1.z, y1.w);
+            uint4 r;
+            r.x = *reinterpret_cast<const unsigned*>(&c0);
+            r.y = *reinterpret_cast<const unsigned*>(&c1);
+            r.z = *reinterpret_cast<const unsigned*>(&c2);
+            r.w = *reinterpret_cast<const unsigned*>(&c3);
+            o[idx] = r;
+        }
+    }
+}
 
 // A row of up to kPackHeld values a thread: its weights are read before the wait (they are constant) and its values once,
 // kept in registers for the second pass; longer rows loop.  The sums and products are rms_norm_rows' in its order.
@@ -177,6 +271,17 @@ const Kernel& kernel_for(const Call& c, int nt) {
     return swiglu ? detail::nvfp4_swiglu(nt) : detail::nvfp4(nt);
 }
 
+}  // namespace
+
+int k_chunk(Format f) {
+    if (f == Format::F8) return detail::f8(2, 1).ch;   // the fewest warps, the narrowest K an F8 call can take
+    Call c{};
+    c.fmt = f;
+    return kernel_for(c, 1).ch;
+}
+
+namespace {
+
 // The slice count from the call's shapes and the device alone (the T = 1..8 kernel's residency for every T and one group of
 // rows): the fewest rounds of items over the resident blocks times the chunks an item streams, plus its share of the
 // slices' sums.  A call of several groups takes the same slices, so a row's bits are those of a call of one group.
@@ -256,7 +361,14 @@ std::size_t act_bytes(int64_t K) { return (size_t) kRows * K * sizeof(uint16_t);
 void pack(const float* x, int64_t ld_x, int64_t K, int T, void* act, void* stream) {
     if (T <= 0) return;
     const int64_t n = (int64_t) T * K;
-    launch_pdl(pack_kernel, dim3((unsigned) ((n + 255) / 256)), dim3(256), 0, (cudaStream_t) stream, x, ld_x, K, n, (uint16_t*) act);
+    if (ld_x == K && (K & 3) == 0 && (((uintptr_t) x | (uintptr_t) act) & 15) == 0) {
+        const int64_t n4 = n >> 2;
+        launch_pdl(pack_vec4_kernel, dim3((unsigned) ((n4 + 255) / 256)), dim3(256), 0, (cudaStream_t) stream,
+                   reinterpret_cast<const float4*>(x), n4, reinterpret_cast<uint2*>(act));
+    } else {
+        launch_pdl(pack_kernel, dim3((unsigned) ((n + 255) / 256)), dim3(256), 0, (cudaStream_t) stream, x, ld_x, K, n,
+                   (uint16_t*) act);
+    }
     check("window gemm: pack");
 }
 
@@ -268,7 +380,15 @@ void norm_pack(const float* x, const float* w, float eps, int64_t K, int T, void
 
 void norm_pack(const uint16_t* x, const float* w, float eps, int64_t K, int T, void* act, float* xn, void* stream) {
     if (T <= 0) return;
-    launch_pdl(norm_pack_kernel<uint16_t>, dim3(T), dim3(kPackThreads), 0, (cudaStream_t) stream, x, w, eps, K, (uint16_t*) act, xn);
+    if ((K & 7) == 0 && K <= (int64_t) kPackVecMaxChunks * kPackVecThreads * 8 &&
+        (((uintptr_t) x | (uintptr_t) w | (uintptr_t) act | (uintptr_t) xn) & 15) == 0) {
+        launch_pdl(norm_pack_bf16_vec8_kernel, dim3(T), dim3(kPackVecThreads), 0, (cudaStream_t) stream,
+                   reinterpret_cast<const uint4*>(x), reinterpret_cast<const float4*>(w), eps, K,
+                   reinterpret_cast<uint4*>(act), reinterpret_cast<float4*>(xn));
+    } else {
+        launch_pdl(norm_pack_kernel<uint16_t>, dim3(T), dim3(kPackThreads), 0, (cudaStream_t) stream, x, w, eps, K,
+                   (uint16_t*) act, xn);
+    }
     check("window gemm: norm_pack");
 }
 

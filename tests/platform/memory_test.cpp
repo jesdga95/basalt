@@ -669,13 +669,48 @@ int hugepages_hint_cases() {
     free_aligned(buf);
     return fail;
 }
+// The transparent-hugepage defrag decision the huge-page requests are gated on: the mode named by a sysfs line,
+// and which of those modes put a huge-page fault on synchronous reclaim and compaction.
+int thp_defrag_cases() {
+    using namespace basalt::platform;
+    int fail = 0;
+    struct Case {
+        const char* line;
+        const char* mode;
+        bool stalls;
+    };
+    const Case cases[] = {
+        {"always defer defer+madvise [madvise] never", "madvise", true},
+        {"[always] madvise never", "always", true},
+        {"always [defer+madvise] defer madvise never", "defer+madvise", true},
+        {"always [defer] defer+madvise madvise never", "defer", false},
+        {"always defer defer+madvise madvise [never]", "never", false},
+        {"always defer defer+madvise madvise never", "", false},
+        {"", "", false},
+        {"always [defer", "", false},
+    };
+    for (const Case& c : cases) {
+        const std::string mode = thp_defrag_mode(c.line);
+        const bool stalls = thp_defrag_stalls(mode);
+        const bool ok = mode == c.mode && stalls == c.stalls;
+        std::printf("thp defrag %-44s -> mode %-14s stalls %-3s%s\n", c.line, mode.c_str(), stalls ? "yes" : "no",
+                    ok ? "" : "   <-- WRONG");
+        fail |= !ok;
+    }
+    const bool set_ok = thp_defrag_stalls("always") && thp_defrag_stalls("madvise") &&
+                        thp_defrag_stalls("defer+madvise") && !thp_defrag_stalls("defer") &&
+                        !thp_defrag_stalls("never") && !thp_defrag_stalls("sometimes");
+    std::printf("thp defrag %-44s -> %s\n", "stall set {always, madvise, defer+madvise}", set_ok ? "ok" : "   <-- WRONG");
+    fail |= !set_ok;
+    return fail;
+}
 }  // namespace
 
 int main() {
     int fail_keeps = file_cache_keeps_cases() | ram_reserve_cases() | read_ahead_cases() | drop_view_cases() |
                     guard_reclaim_cases() | reclaim_due_cases() | exhausted_message_cases() | ram_level_cases() |
                     admit_wait_cases() | guard_pause_cases() | stall_parse_cases() | stop_message_cases() |
-                    hugepages_hint_cases();
+                    hugepages_hint_cases() | thp_defrag_cases();
     bool reduced = false;
     const uint64_t bytes = lock_test_bytes(reduced);
     if (bytes == 0) {

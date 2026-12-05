@@ -117,6 +117,8 @@ Example `basalt_config.json` for two 16 GB Blackwell cards and 192 GB RAM:
 
 ## Flags
 
+The model runs one slot and takes no slot flag (`--max-running`).
+
 - `--kv fp8|fp16` — KV cache format (`fp8` default).
 - `--spec N` — verify window size (default `8` when the `dspark` section is present, `0` to disable).
 - `--draft-experts N` — per-stage GPU-0 expert cache slots for DSpark (default `0`: CPU-only with L3-grouped warming, freeing

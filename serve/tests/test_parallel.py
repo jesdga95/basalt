@@ -1,4 +1,4 @@
-"""Config "parallel": N, requests decoding together in the engine's batch slots (--batch N).
+"""Requests decoding together in the engine's batch slots (--max-running N).
 
 A fake engine script speaking GEN / BGEN / BT / BDONE / BADM / BSTOP runs behind the real ProcessEngine and Service."""
 import json
@@ -34,7 +34,7 @@ def print(*a, end="\n", sep=" ", flush=False, file=None):
         if flush:
             out.flush()
 args = sys.argv[1:]
-slots = int(args[args.index("--batch") + 1]) if "--batch" in args else 0
+slots = int(args[args.index("--max-running") + 1]) if "--max-running" in args else 0
 fit = int(args[args.index("--fit") + 1]) if "--fit" in args else slots
 fail = "--fail-window" in args        # the first window over two slots fails
 ready = int(args[args.index("--ready") + 1]) if "--ready" in args else 4096
@@ -48,6 +48,7 @@ sstore = {}                           # slot -> the stream its storage holds (s0
 pms = "--pms" in args                 # a run that extends an earlier prompt re-reads next to nothing (0.4 ms), else 500 ms
 seen = []                             # prompts (as id lists) of earlier runs
 keep = "--reuse" in args              # a conversation cache: a prompt reuses the longest start some earlier stream had
+share_head = "--share-head" in args   # PMATCH reports the head a conversation shares with a prompt it does not continue
 held = []                             # streams (prompt + tokens read so far) of earlier requests
 def lcp(a, b):
     k = 0
@@ -96,7 +97,7 @@ def reader():
 threading.Thread(target=reader, daemon=True).start()
 print("INFO engine=0.0.1" + (" text_prompt=1" if fit >= 2 else "") + (f" batch_slots={fit}" if fit >= 2 else "") +
       (" slot_cache=1" if "--slotcache" in args else "") + (" slot0_solo=1" if s0 else "") +
-      (" solo_any_slot=1" if s0 and "--soloany" in args else ""), flush=True)
+      (" solo_any_slot=1" if s0 and "--soloany" in args else "") + (" continuous=1" if "--continuous" in args else ""), flush=True)
 print(f"READY {ready} stop", flush=True)
 LONG = list(b"LONGREPLY")
 def reply(ids):            # the rest of the reply after what the prompt already ends with (a request continued)
@@ -110,7 +111,12 @@ held_slot = {}       # slot -> the ids its idle conversation holds
 def match(b, ids):   # what a slot's idle conversation continues of a prompt: its whole stream when that starts the
     # prompt, else 0 - a shared head alone is another conversation, as the engine reports it
     h = held_slot.get(b, [])
-    return len(h) if h and len(h) < len(ids) and ids[:len(h)] == h else 0
+    if h and len(h) < len(ids) and ids[:len(h)] == h:
+        return len(h)
+    if share_head:              # unless asked: the head it shares, a conversation that holds more than the prompt covers
+        k = lcp(h, ids)
+        return k if 0 < k < len(ids) - 1 and k < len(h) else 0
+    return 0
 lp_top = {}          # slot (None: solo) -> the request's logprobs=K
 def lp_fields(t, k):
     return f"{t} -0.25" + "".join(f" {t if i == 0 else 32 + i}:{-0.25 - 2 * i}" for i in range(k))
@@ -323,18 +329,37 @@ class PickSlot(unittest.TestCase):
         e.slot_busy = [False] * 3
         self.assertEqual(self.pick(e, [1, 2, 3]), 1)                 # a held prompt is never the WHOLE prompt
 
+    def test_a_partial_match_does_not_outrank_a_slot_that_holds_nothing(self):
+        e = self.engine(2)
+        e.slot_held = [4000, 0]                     # slot 0 holds a large idle conversation, slot 1 holds nothing
+        e.slot_used = [0.0, 5.0]
+        prompt = [1, 2, 3] + [9] * 37
+        self.assertEqual(e.pick_slot([3, 0], len(prompt)), 1)        # 3 of its 40 tokens: a shared head, not a continuation
+        self.assertEqual(e.pick_slot([4000, 0], 4040), 0)            # all 4000: the conversation's own slot
+        self.assertEqual(e.pick_slot([3, 0], len(prompt), "s"), 1)   # and the session's own slot does not change that
+
+    def test_a_long_shared_head_goes_to_the_slot_that_holds_it(self):
+        e = self.engine(3)
+        e.slot_held = [7000, 0, 6900]               # slots 0 and 2 hold chats that start with the same system prompt
+        e.slot_used = [5.0, 0.0, 1.0]
+        self.assertEqual(e.pick_slot([6700, 0, 6700], 6750), 2)     # its checkpoint, not the empty slot; the older chat first
+        self.assertEqual(e.pick_slot([6700, 0, 0], 6750), 0)
+        self.assertEqual(e.pick_slot([1000, 0, 0], 1050), 1)        # below the minimum: the empty slot keeps slot 0's chat
+        self.assertEqual(e.pick_slot([7000, 0, 6700], 7050), 0)     # a continuation still outranks a shared head
+
 
 class ParallelService(unittest.TestCase):
     """The real ProcessEngine and Service over HTTP, the fake engine behind them."""
 
     def start(self, slots, fit=None, slot_cache=False, fail=False, ready=None, multi=None, drafts=False, counts=False,
-              nopp=False, reuse=False, slot0_solo=False, solo_any=False, pms=False, windows=False, bwait=0):
+              nopp=False, reuse=False, slot0_solo=False, solo_any=False, pms=False, windows=False, bwait=0,
+              continuous=False, share_head=False):
         self.tmp = tempfile.TemporaryDirectory()
         script = Path(self.tmp.name) / "fake_engine.py"
         script.write_text(FAKE_BATCH, encoding="utf-8")
         self.log = Path(self.tmp.name) / "requests.log"
         real = subprocess.Popen
-        extra = ["--batch", str(slots)] + (["--fit", str(fit)] if fit is not None else []) + ["--log", str(self.log)]
+        extra = ["--max-running", str(slots)] + (["--fit", str(fit)] if fit is not None else []) + ["--log", str(self.log)]
         extra += ["--slotcache"] if slot_cache else []
         extra += ["--fail-window"] if fail else []
         extra += ["--bdone-drafts"] if drafts else []
@@ -348,6 +373,8 @@ class ParallelService(unittest.TestCase):
         extra += ["--pms"] if pms else []
         extra += ["--windows"] if windows else []
         extra += ["--bwait", str(bwait)] if bwait else []
+        extra += ["--continuous"] if continuous else []
+        extra += ["--share-head"] if share_head else []
         with mock.patch.object(subprocess, "Popen",
                                lambda cmd, **kw: real([sys.executable, str(script), *cmd[1:]], **kw)):
             self.engine = ProcessEngine("basalt", extra)
@@ -652,6 +679,22 @@ class ParallelService(unittest.TestCase):
         with self.svc.status_lock:
             self.assertEqual(len(self.svc.history), 2)
 
+    def test_left_alone_on_a_continuous_engine_it_stays_in_its_slot(self):
+        """A continuous engine runs a lone slot's solo window where it is: a request left alone is not stopped and
+        admitted again (one BGEN a request)."""
+        self.start(2, slot_cache=True, continuous=True)
+        res = {}
+        long = threading.Thread(target=lambda: res.setdefault("long", self.chat("LONGREPLY please", max_tokens=200)))
+        long.start()
+        time.sleep(0.05)
+        short = self.chat("short", max_tokens=200)
+        long.join(30)
+        self.assertEqual(short["choices"][0]["message"]["content"], "ok, done.")
+        self.assertEqual(res["long"]["choices"][0]["message"]["content"], "ok, " + "la " * 15 + "done.")
+        kinds = [x.split()[0] for x in self.log.read_text().splitlines()]
+        self.assertEqual(kinds, ["BGEN", "BGEN"], kinds)
+        self.assertFalse(any(self.engine.slot_busy))
+
     def test_next_turn_goes_back_to_its_slot(self):
         self.start(2)
         a = list(b"conversation A, first turn")
@@ -702,7 +745,7 @@ class ParallelService(unittest.TestCase):
         self.assertIn("verify batch: layer 34 never rang (graph finished)", note)
 
     def test_stop_strings_in_a_batch_slot(self):
-        """A stop string cuts the answer in --batch mode too, and the slot is freed for the next request."""
+        """A stop string cuts the answer with slots too, and the slot is freed for the next request."""
         self.start(2)
         body = {"model": "basalt", "messages": [{"role": "user", "content": "hi LONGREPLY"}], "max_tokens": 64, "reasoning_effort": "none",
                 "stop": ["la la"]}
@@ -929,6 +972,19 @@ class ParallelService(unittest.TestCase):
         self.assertEqual(sorted(set(slots)), ["0", "1"])
         self.assertEqual(slots[2:], slots[:2] * 3, slots)         # each conversation returns to its own slot
 
+    def test_a_short_request_beside_a_large_idle_conversation_keeps_its_kv(self):
+        self.start(2, reuse=True, slot_cache=True, slot0_solo=True, solo_any=True, share_head=True, ready=200000)
+        a = [{"role": "user", "content": "conversation A " + "a" * 20000}, {"role": "assistant", "content": "ok, done."}]
+        size = self.convo(a, "first")["prompt_tokens"]
+        # another conversation, short, sharing only the chat template's head with A's: the engine says it covers that head
+        u = self.convo([{"role": "user", "content": "short question"}], "beside")
+        self.assertLess(u["prompt_tokens_details"]["cached_tokens"], 100, u)
+        u = self.convo(a, "after the short one")
+        self.assertTrue(self.kept(u, size), (u, size))            # the long conversation kept its K/V
+        slots = [x.split()[1] for x in self.log.read_text().splitlines() if not x.startswith("YIELD")]
+        self.assertNotEqual(slots[0], slots[1], slots)            # the short one took the slot holding nothing
+        self.assertEqual(slots[2], slots[0], slots)               # and the long one came back to its own
+
     def test_a_third_conversation_evicts_the_least_recently_used_slot(self):
         self.start(2, reuse=True, slot_cache=True, slot0_solo=True, ready=200000)
         a = [{"role": "user", "content": "conversation A " + "a" * 20000}, {"role": "assistant", "content": "ok, done."}]
@@ -1021,14 +1077,38 @@ class ParallelService(unittest.TestCase):
         self.assertEqual(self.engine.slot_owner, {})
 
     def test_the_session_headers_a_load_balancer_sends_all_count(self):
-        self.start(6)
+        self.start(8)
+        hdrs = ("x-opencode-session-id", "x-opencode-session", "x-llm-flow-id", "x-claude-code-session-id",
+                "x-session-id", "x-session-affinity", "x-grok-conv-id", "x-grok-session-id")
         self.together([(lambda h=h, n=n: self.chat_session("turn " * n, {h: "s-" + h}))
-                       for n, h in enumerate(("x-llm-flow-id", "x-claude-code-session-id", "x-session-id",
-                                              "x-session-affinity", "x-grok-conv-id", "x-grok-session-id"))])
+                       for n, h in enumerate(hdrs)])
         owners = set(self.engine.slot_owner.values())
-        for h in ("x-llm-flow-id", "x-claude-code-session-id", "x-session-id", "x-session-affinity",
-                  "x-grok-conv-id", "x-grok-session-id"):
+        for h in hdrs:
             self.assertIn("s-" + h, owners, h)
+
+    def test_opencode_and_custom_session_headers_take_precedence(self):
+        self.start(3)
+        self.together([lambda: self.chat_session("alpha " * 10, {"x-session-id": "parent", "x-opencode-session-id": "child-1"}),
+                       lambda: self.chat_session("beta " * 10, {"x-session-id": "parent", "x-opencode-session-id": "child-2"})])
+        owners = set(self.engine.slot_owner.values())
+        self.assertIn("child-1", owners)
+        self.assertIn("child-2", owners)
+        self.svc.session_headers = ("x-custom-conv",)
+        self.together([lambda: self.chat_session("gamma " * 10, {"x-opencode-session-id": "child-1", "x-custom-conv": "custom-9"}),
+                       lambda: self.chat_session("delta " * 10, {"x-opencode-session-id": "child-2", "x-custom-conv": "custom-10"})])
+        owners = set(self.engine.slot_owner.values())
+        self.assertIn("custom-9", owners)
+        self.assertIn("custom-10", owners)
+
+    def test_x_session_conversations_1_pins_session_to_one_slot(self):
+        self.start(3)
+        h = {"x-session-id": "pi-1", "x-session-conversations": "1"}
+        out = self.together([lambda: self.chat_session("alpha " * 10, h),
+                             lambda: self.chat_session("beta " * 14, h)])
+        self.assertEqual(len(out), 2)
+        slots = [int(x.split()[1]) for x in self.log.read_text().splitlines() if x.startswith(("BGEN", "SGEN"))]
+        self.assertEqual(len(set(slots)), 1, slots)                  # serialized on its own single slot
+        self.assertEqual(self.slots_of("pi-1"), set(slots))
 
     def test_overlapping_requests_of_one_session_spread_over_slots(self):
         """A session's slot is busy with its first request: the second takes a free slot of its own, without giving
@@ -1230,6 +1310,17 @@ class SessionAffinity(PickSlot):
         after = [self.pick(e, p, None) for p in ([1, 2, 3, 4, 5, 6], [1, 2, 3, 9], [7, 8], [1, 2, 3])]
         self.assertEqual(before, after)
 
+    def test_empty_owned_slot_is_reused_when_prompt_cache_is_off(self):
+        """With prompt-cache=0 (slot_held == 0), a session's free empty slot is reused instead of drifting."""
+        e = self.engine(3)
+        self.hold(e, [[], [], []])
+        e.claim_slot(0, "s1")
+        self.assertEqual(self.pick(e, [1, 2, 3], session="s1"), 0)
+        self.assertEqual(e.slot_owner, {0: "s1"})
+        # When slot 0 holds a non-matching cached conversation, s1 still takes an unowned slot instead of clobbering it.
+        self.hold(e, [[9, 8, 7], [], []])
+        self.assertEqual(self.pick(e, [1, 2, 3], session="s1"), 1)
+
 
 class RestartRaces(unittest.TestCase):
     """Concurrent engine restarts must neither deadlock _hold_prompt nor reuse a stale-generation slot."""
@@ -1323,7 +1414,7 @@ class RestartRaces(unittest.TestCase):
         # force first pick_slot to wait once (releasing ctl -> holding=False), then pick slot 0 on gen 1
         picks = [None, 0, 1]
 
-        def fake_pick(meet, size, session=None):
+        def fake_pick(meet, size, session=None, pin_session=False):
             if picks:
                 val = picks.pop(0)
                 if val is None:
@@ -1676,6 +1767,7 @@ class ConcurrencyLifecycleResources(unittest.TestCase):
         e.proc = mock.Mock(stdout=ExplodingStdout())
         e.lines = queue.Queue()
         e.prompt_q = queue.Queue()
+        e.trace_q = queue.Queue()
         e.slot_q = [queue.Queue(), queue.Queue()]
         e.log = None
         with self.assertRaisesRegex(RuntimeError, "unexpected pump failure"):
@@ -1683,6 +1775,7 @@ class ConcurrencyLifecycleResources(unittest.TestCase):
         self.assertTrue(e.ended)
         self.assertIsNone(e.lines.get_nowait())
         self.assertIsNone(e.prompt_q.get_nowait())
+        self.assertIsNone(e.trace_q.get_nowait())
         for q in e.slot_q:
             self.assertIsNone(q.get_nowait())
 
@@ -1840,6 +1933,188 @@ class ConcurrencyLifecycleResources(unittest.TestCase):
             self.assertTrue(fake_proc.stderr.closed)
             # On Windows, unlinking log_path also proves the log file handle was closed.
             log_path.unlink()
+
+    def test_may_go_solo_blocked_while_another_request_is_admitting_or_queued(self):
+        from serve.engine.slots import AdmissionQueue
+
+        e = ProcessEngine("missing-executable", [], lazy=True)
+        e.ctl = threading.Lock()
+        e.slot_cv = threading.Condition()
+        e.admission = AdmissionQueue()
+        e.waiting = 0
+        e.admitting = 0
+        e.wait_lens = []
+        e.ctl_epoch = 0
+        e.info = {"slot_cache": 1}
+        e.slot_busy = [True, False]
+        e.alive = lambda: True
+
+        self.assertTrue(e._may_go_solo(64, 0, None))
+        # _take_control transitions waiting -> admitting atomically before attach()/PMATCH runs.
+        gen = e._take_control(threading.Event(), 10)
+        with self.assertRaises(StopIteration) as cm:
+            next(gen)
+        self.assertTrue(cm.exception.value)
+        self.assertEqual((e.waiting, e.admitting), (0, 1))
+        self.assertFalse(e._may_go_solo(64, 0, None))
+        e._release_control()
+        self.assertEqual(e.admitting, 0)
+        self.assertTrue(e._may_go_solo(64, 0, None))
+        # A waiter queued in AdmissionQueue also blocks _may_go_solo.
+        ticket = e.admission.join()
+        try:
+            self.assertFalse(e._may_go_solo(64, 0, None))
+        finally:
+            e.admission.leave(ticket)
+        self.assertTrue(e._may_go_solo(64, 0, None))
+
+    def test_batch_watchdogs_kill_hung_child_on_silence(self):
+        import io
+        import queue
+        from types import SimpleNamespace
+        from serve.engine.errors import EngineSilent
+        from serve.engine.slots import AdmissionQueue
+
+        def make_hung():
+            killed = []
+            e = ProcessEngine("missing-executable", [], lazy=True)
+            e.ended = False
+            e.silence_s = 0.08
+            e.batch = 2
+            e.max_context = 4096
+            e.info = {"slot0_solo": 1}
+            e.gen = 1
+            e.ctl = threading.Lock()
+            e.slot_cv = threading.Condition()
+            e.admission = AdmissionQueue()
+            e.slot_ends = 0
+            e.prompt_lock = threading.Lock()
+            e.wlock = threading.Lock()
+            e.lines = queue.Queue()
+            e.prompt_q = queue.Queue()
+            e.slot_q = [queue.Queue(), queue.Queue()]
+            e.slot_busy = [False, False]
+            e.slot_held = [0, 0]
+            e.slot_epoch = [0, 0]
+            e.slot_used = [0.0, 0.0]
+            e.slot_order = [0, 1]
+            e.slot_owner = {}
+            e.slot_thread = [None, None]
+            e.waiting = 0
+            e.admitting = 0
+            e.wait_lens = []
+            e.ctl_epoch = 0
+            e._ctl_mode = "batch"
+            e._ctl_erred = False
+            e._yielded = None
+            e.proc = SimpleNamespace(
+                poll=lambda: 1 if killed else None,
+                stdin=io.StringIO(),
+                kill=lambda: killed.append("kill"),
+                wait=lambda timeout=None: killed.append("wait"),
+            )
+            return e, killed
+
+        # 1) _control() silence watchdog
+        e, killed = make_hung()
+        with self.assertRaises(EngineSilent):
+            list(e._control(threading.Event(), lambda t: None, prompt_len=0))
+        self.assertEqual(killed, ["kill", "wait"])
+        self.assertTrue(e.ended)
+
+        # 2) _hold_prompt() silence watchdog releases prompt_lock
+        e, killed = make_hung()
+        with self.assertRaises(EngineSilent):
+            e._hold_prompt([1, 2, 3], None)
+        self.assertEqual(killed, ["kill", "wait"])
+        self.assertTrue(e.prompt_lock.acquire(blocking=False))
+        e.prompt_lock.release()
+
+        # 3) _drain_control() / _meet() timeout kills still-alive child
+        e, killed = make_hung()
+        with self.assertRaises(EngineSilent):
+            e._meet(1, born=1)
+        self.assertEqual(killed, ["kill", "wait"])
+        self.assertTrue(e.ended)
+
+        # 4) batch slot loop (slot_q.get) silence watchdog clears slot_busy and kills child
+        e, killed = make_hung()
+        e._meet = lambda handle, born: [0, 0]
+
+        def fake_control(cancel, on_tok, **kw):
+            on_tok(42)
+            e._ctl_result = ("badm", True, False)
+            if False:
+                yield None
+
+        e._control = fake_control
+        with self.assertRaises(EngineSilent):
+            list(e._generate_batched([1, 2, 3], {"handle": 1, "gen": 1}, 3, 8, {},
+                                     threading.Event(), None, None, None))
+        self.assertEqual(killed, ["kill", "wait"])
+        self.assertFalse(any(e.slot_busy))
+
+    def test_badm_zero_carries_multi_run_metrics(self):
+        """A request finishing on BADM <slot> 0 after a solo run keeps first reused, summed read_ms, and draft counts."""
+        import io
+        import queue
+        from types import SimpleNamespace
+        from serve.engine.slots import AdmissionQueue
+
+        e = ProcessEngine("missing-executable", [], lazy=True)
+        e.ended = False
+        e.batch = 2
+        e.max_context = 4096
+        e.info = {}
+        e.gen = 1
+        e.ctl = threading.Lock()
+        e.slot_cv = threading.Condition()
+        e.admission = AdmissionQueue()
+        e.slot_ends = 0
+        e.wlock = threading.Lock()
+        e.lines = queue.Queue()
+        e.slot_q = [queue.Queue(), queue.Queue()]
+        e.slot_busy = [False, False]
+        e.slot_held = [0, 0]
+        e.slot_epoch = [0, 0]
+        e.slot_used = [0.0, 0.0]
+        e.slot_order = [0, 1]
+        e.slot_owner = {}
+        e.slot_thread = [None, None]
+        e.waiting = 0
+        e.admitting = 0
+        e.wait_lens = []
+        e.ctl_epoch = 0
+        e._yielded = None
+        e.proc = SimpleNamespace(poll=lambda: None, stdin=io.StringIO())
+        e.eos_ids = lambda: {257}
+        e._meet = lambda handle, born: [0, 0]
+
+        run = [0]
+
+        def fake_control(cancel, on_tok, **kw):
+            run[0] += 1
+            if run[0] == 1:
+                # Solo run: cold prompt (reused=0, prompt_ms=500.0), 3 drafts accepted / 6 offered, 2 windows, cancelled
+                on_tok(65)
+                e._parse_done("DONE 1 100 500.0 10.0 cancel 3 6 0 0 0 0 0 0.0 100 0 2")
+                e._ctl_result = ("done", None)
+            else:
+                # Batch admission finishes on its admission token (EOS): engine reports full prompt reused & 0.4ms read
+                on_tok(257)
+                e._parse_done("DONE 1 101 0.4 2.0 stop 0 0 100 0 0 0 0 0.0 1 0 1")
+                e._ctl_result = ("badm", False, False)
+            if False:
+                yield None
+
+        e._control = fake_control
+        tokens = list(e._generate_batched(list(range(100)), {"handle": 1, "gen": 1}, 100, 16, {},
+                                          threading.Event(), None, None, None))
+        self.assertEqual(tokens, [65, 257])
+        self.assertEqual(e.last["reused"], 0)
+        self.assertAlmostEqual(e.last["prompt_ms"], 500.4, places=2)
+        self.assertEqual((e.last["drafts_accepted"], e.last["drafts_offered"], e.last["windows"]), (3, 6, 3))
+        self.assertFalse(any(e.slot_busy))
 
 
 if __name__ == "__main__":
