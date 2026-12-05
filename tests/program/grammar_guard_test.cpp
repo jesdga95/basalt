@@ -1080,6 +1080,43 @@ int run_grammar_guard_test() {
             auto rb = gb.refine_drafts(bd, 3, 4, true, true);
             CHECK(rb.pruned && !rb.added && rb.n == 1 && bd[0] == 4);
         }
+        // 6) basalt-bench `-t grammar` schema: matches struct.ids output and yields forced key continuations
+        {
+            const PackVocab cpv = load_chars();
+            const std::string bench_schema =
+                R"({"kind":"json_schema","schema":{"type":"array","items":{"type":"object","properties":{)"
+                R"("id":{"type":"integer"},"name":{"type":"string"},)"
+                R"("category":{"type":"string","enum":["alpha","beta","gamma","delta"]},)"
+                R"("value":{"type":"integer"},"active":{"type":"boolean"},)"
+                R"("tags":{"type":"array","items":{"type":"string"}}},)"
+                R"("required":["id","name","category","value","active","tags"],"additionalProperties":false}}})";
+            Guard g(cpv);
+            CHECK(g.begin(bench_schema, nullptr, 0, err));
+            // After opening quote of required key "id" (past optional JSON whitespace), "id\"" is forced
+            CHECK(scan_text(g, "[{\"") == -1);
+            int32_t d[8] = {};
+            const auto r = g.refine_drafts(d, 0, 8, true, true);
+            CHECK(r.added && r.n == 3);
+            std::string forced;
+            for (int i = 0; i < r.n; ++i) forced += cpv.vocab->bytes(d[i]);
+            CHECK(forced == "id\"");
+            // After opening quote of required key "category", "category\"" is forced (capped at 8 tokens)
+            CHECK(scan_text(g, "id\":1,\"name\":\"item_1\",\"") == -1);
+            const auto r2 = g.refine_drafts(d, 0, 8, true, true);
+            CHECK(r2.added && r2.n == 8);
+            std::string forced2;
+            for (int i = 0; i < r2.n; ++i) forced2 += cpv.vocab->bytes(d[i]);
+            CHECK(forced2 == "category");
+            // Verify a complete two-object struct.ids sample is accepted end-to-end
+            Guard g2(cpv);
+            CHECK(g2.begin(bench_schema, nullptr, 0, err));
+            const std::string sample =
+                R"([{"id":1,"name":"item_1","category":"alpha","value":7,"active":false,"tags":["t1","t2"]},)"
+                R"({"id":2,"name":"item_2","category":"beta","value":14,"active":true,"tags":["t1","t2"]}])";
+            CHECK(scan_text(g2, sample) == -1);
+            const int32_t eos[] = {98};
+            CHECK(g2.scan(eos, 1, 0) == -1);
+        }
         set_tool_form(saved_tf);
         set_reply_form(saved_rf);
     }
