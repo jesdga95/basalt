@@ -768,7 +768,7 @@ def from_checkpoint(a) -> None:
     vision = base is None and "model.visual.patch_embed.proj.weight" in ck.t and not a.no_vision
     # and the drafter from its mtp.* tensors (the draft layer's sections at the model's widths)
     ck_mtp = None
-    if base is None and not is_dense and any(n.startswith("mtp.") for n in ck.t):
+    if base is None and not is_dense and not getattr(a, "no_checkpoint_mtp", False) and any(n.startswith("mtp.") for n in ck.t):
         try:
             ck_mtp = C.CheckpointMtp(ck)
         except S.ConvertError as e:
@@ -1211,6 +1211,8 @@ def main():
     ap.add_argument("--compat-bf16", action="store_true",
                     help="convert small projections stored in another form to BF16 (rounds)")
     ap.add_argument("--no-vision", action="store_true")
+    ap.add_argument("--no-checkpoint-mtp", action="store_true",
+                    help="omit the embedded draft layer from a standalone Qwen4 MoE checkpoint")
     ap.add_argument("--ple-q", choices=("iq4_nl", "q8_0"), default="q8_0",
                     help="the PLE n-gram table's rows: iq4_nl (90 B/row, what the engine calls the model's own format "
                          "and 24 GiB smaller) or q8_0 (170 B/row, the default; the FP8 source is re-rounded either way)")
@@ -1249,6 +1251,12 @@ def main():
     ap.add_argument("--dry-run", action="store_true",
                     help="with --gguf: print every section's offset and size and write nothing")
     a = ap.parse_args()
+    if a.no_checkpoint_mtp:
+        if not a.checkpoint or a.sections_from or a.requant_dense_q6k or a.drafter or a.dflash2:
+            ap.error("--no-checkpoint-mtp needs a standalone Qwen4 MoE --checkpoint")
+        model_type = checkpoint_model_type(Path(a.checkpoint))
+        if model_type not in Q4.TEXT_TYPES or model_type in Q4.DENSE_TYPES:
+            ap.error("--no-checkpoint-mtp needs a Qwen4 MoE checkpoint")
     if a.ngram_from_base and not a.exl3:
         ap.error("--ngram-from-base needs --exl3")
     if a.exl3 and (a.verify or a.dspark or a.dfly or a.into or a.undo_dir or a.roll_back or a.requant_dense_q6k
