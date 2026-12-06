@@ -162,12 +162,13 @@ Flow Request::restore() {
     resumed_chunk = 0;    // its chunk, if it was read beside decoding slots: its first part's plan
     slot_ck = nullptr;   // the slot's checkpoint the prompt continues from (else its end)
     // A decoding slot's checkpoints are sources too: the K/V before a checkpoint never changes, so requests that
-    // share a start (a system prompt) read it once, whichever slot holds it.
-    if (runtime_.o.prompt_cache > 0 && runtime_.slots_share_cells())
+    // share a start (a system prompt, a conversation that goes on in another slot) read it once, whichever slot holds it.
+    // Slots with sessions of their own copy only a checkpoint.
+    if (runtime_.o.prompt_cache > 0 && runtime_.slots_copy_checkpoints())
         for (int b = 0; b < (int) runtime_.bs.size(); ++b) {
             const BSlot& sl = runtime_.bs[(size_t) b];
             if (b == own_slot || (!sl.active && !sl.cached) || sl.cvec != want_cvec) continue;
-            if (!in_slot && !sl.active && (int64_t) sl.ids.size() > std::max(resume, slot_tokens) &&
+            if (runtime_.slots_share_cells() && !in_slot && !sl.active && (int64_t) sl.ids.size() > std::max(resume, slot_tokens) &&
                 starts_with(sl.ids, sl.imgs)) {
                 slot_source = b;
                 slot_tokens = (int64_t) sl.ids.size();

@@ -516,7 +516,16 @@ public:
             if (!disk_has(s.live.ids, s.live.imgs, s.checkpoints, s.cvec)) disk.put(std::move(s), kDiskQueueCap);
         return true;
     }
-    bool copy_from_slot(int, const ConvCheckpoint*, std::string& e) override { e = "this model's slots copy no cells"; return false; }
+    // a checkpoint of slot `b`: its cells into this session, then its running state; a slot's own end is not copied
+    bool copy_from_slot(int b, const ConvCheckpoint* at, std::string& e) override {
+        if (at == nullptr) { e = "this model's slots copy only a checkpoint"; return false; }
+        ckd_finish();
+        const int64_t pos = (int64_t) at->ids.size();
+        basalt::model::Result r = session().copy_cells_from(*sessions_[(size_t) b], pos);
+        if (r.ok()) r = restore_running_from(at->state_a, pos);
+        if (!r.ok()) { e = r.message; return false; }
+        return true;
+    }
     // slot 0 is the solo session, the only way a request reaches this with its state elsewhere
     bool copy_to_slot(int b, const std::vector<int32_t>&, std::string& e) override {
         if (b == 0) return true;
@@ -524,6 +533,7 @@ public:
         return false;
     }
     bool slots_share_cells() const override { return false; }
+    bool slots_copy_checkpoints() const override { return sessions_[0]->copies_cells(); }
     int64_t slot_context(int) const override { return o.max_context; }
     bool slot0_solo() const override { return o.batch > 0; }
 

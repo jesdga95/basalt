@@ -322,6 +322,30 @@ bool QfnEngine::slot_restore_cells(int b, const std::vector<basalt::core::Conver
     return cards_idle("restoring cells", e);
 }
 
+// slot `from`'s cells below `positions` into slot `to`, device to device: a slot's cells below a position it has passed
+// never change, so the source may be decoding on
+bool QfnEngine::slot_copy_cells(int from, int to, int64_t positions, std::string& e) {
+    solo_leave(e);
+    if (from == to) { e = "a slot copies no cells into itself"; return false; }
+    if (draft_cells() && !batch_spec) { e = "the draft layer's cells have no slot stores"; return false; }
+    if (!ver.wait_commit(e) || !cards_idle("copying cells", e)) return false;
+    if (const Result r = slot_kv_back(to, positions); !r.ok()) {   // the cells come in where the slot backs them
+        e = r.message;
+        return false;
+    }
+    for (size_t k = 0; k <= stages.size(); ++k) {
+        const basalt::core::SessionState& s = stage_state(k, from);
+        const basalt::core::SessionState& t = stage_state(k, to);
+        if (s.qsa_alloc != t.qsa_alloc) { e = "cells of another layout"; return false; }
+        const basalt::core::OnDevice on(k == 0 ? 0 : stages[k - 1]->dev);
+        for (int64_t j = 0; j < t.qsa_alloc; ++j)
+            if (!basalt::core::conversation_kv_copy(s.qsa_states[s.qsa_ord0 + j], t.qsa_states[t.qsa_ord0 + j], g, positions, true, e))
+                return false;
+    }
+    if (draft_cells() && !mtp.copy_store(from, to, positions, e)) return false;
+    return cards_idle("copying cells", e);
+}
+
 void QfnEngine::slot_set_history(int b, const int32_t* tokens, int64_t n) {
     { std::string e; solo_leave(e); }
     basalt::core::SessionState& u = slot_state(b);

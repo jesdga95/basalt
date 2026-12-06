@@ -378,6 +378,14 @@ Result QfnSession::restore_cells(const std::vector<basalt::core::ConversationKv>
     return {};
 }
 
+Result QfnSession::copy_cells_from(basalt::model::ModelSession& from, int64_t positions) {
+    const QfnSession* f = dynamic_cast<const QfnSession*>(&from);
+    if (f == nullptr || &f->e_ != &e_) return {Status::Error, "cells copy only from another slot of this engine"};
+    std::string err;
+    if (!e_.slot_copy_cells(f->b_, b_, positions, err)) return {Status::Error, err};
+    return {};
+}
+
 Result QfnSession::set_history(const int32_t* tokens, int64_t n) {
     e_.slot_set_history(b_, tokens, n);
     return {};
