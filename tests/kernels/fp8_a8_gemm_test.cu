@@ -9,7 +9,8 @@
 //   - a token's outputs are the same bits at every call length (the token tiers Thin, Mid and Bulk, a partial tile);
 //   - nothing past the last token is written;
 //   - the longest call repeated beside copy traffic on another stream (host-to-device and device-to-device) keeps its
-//     quiet bits: a stage refilled before every consumer's shared reads completed shows up only under such timing.
+//     quiet bits, through the public entry and through a 64 x 128 schedule that runs two CTAs a SM: a stage refilled
+//     before every consumer's shared reads completed shows up only under such timing.
 // `hash` lines give an FNV-1a hash of each call's output for comparing builds.
 // --stress N: that repeat count (default 100).  --bench: the long call timed, us a call.  --tiers (with --bench): tile
 // schedules timed through the same launcher, each checked bitwise against the first.  Exit 77 without a GPU.
@@ -292,29 +293,38 @@ int main(int argc, char** argv) {
         std::memset(host, 0x5a, nb);
         const size_t n = (size_t) TMAX * ROWS;
         std::vector<float> out(n);
-        int differ = 0;
-        size_t first = n;
         g.tokens = TMAX;
-        for (int i = 0; i < stress; ++i) {
-            for (int c = 0; c < 4; ++c) {
-                ck(cudaMemcpyAsync(d1, host, nb, cudaMemcpyHostToDevice, s2), "copy");
-                ck(cudaMemcpyAsync(d2, d1, nb, cudaMemcpyDeviceToDevice, s2), "copy");
+        const ft::Fp8A8Operands p{dx, dxs, dw, reinterpret_cast<const __nv_bfloat16*>(dws), ROWS, K, TMAX};
+        const auto repeat = [&](const char* name, auto call) {
+            int differ = 0;
+            size_t first = n;
+            for (int i = 0; i < stress; ++i) {
+                for (int c = 0; c < 4; ++c) {
+                    ck(cudaMemcpyAsync(d1, host, nb, cudaMemcpyHostToDevice, s2), "copy");
+                    ck(cudaMemcpyAsync(d2, d1, nb, cudaMemcpyDeviceToDevice, s2), "copy");
+                }
+                ck(cudaMemsetAsync(dy, 0xff, n * 4, s1), "memset");
+                call();
+                ck(cudaStreamSynchronize(s1), "gemm beside copies");
+                ck(cudaMemcpy(out.data(), dy, n * 4, cudaMemcpyDeviceToHost), "download");
+                ck(cudaStreamSynchronize(s2), "copies");
+                if (std::memcmp(out.data(), full.data(), n * 4) == 0) continue;
+                ++differ;
+                for (size_t j = 0; j < n && first == n; ++j)
+                    if (std::memcmp(&out[j], &full[j], 4) != 0) first = j;
             }
-            ck(cudaMemsetAsync(dy, 0xff, n * 4, s1), "memset");
-            bk::fp8_a8_gemm_f32(g, dy, s1);
-            ck(cudaStreamSynchronize(s1), "gemm beside copies");
-            ck(cudaMemcpy(out.data(), dy, n * 4, cudaMemcpyDeviceToHost), "download");
-            ck(cudaStreamSynchronize(s2), "copies");
-            if (std::memcmp(out.data(), full.data(), n * 4) == 0) continue;
-            ++differ;
-            for (size_t j = 0; j < n && first == n; ++j)
-                if (std::memcmp(&out[j], &full[j], 4) != 0) first = j;
-        }
-        if (differ)
-            FAIL("%d of %d calls (%d tokens) beside copy traffic differ from the quiet call, first at token %zu row %zu",
-                 differ, stress, TMAX, first / ROWS, first % ROWS);
-        else
-            std::printf("ok: %d calls (%d tokens) beside copy traffic, every one the quiet call's bits\n", stress, TMAX);
+            if (differ)
+                FAIL("%s: %d of %d calls (%d tokens) beside copy traffic differ from the quiet call, first at token %zu row %zu",
+                     name, differ, stress, TMAX, first / ROWS, first % ROWS);
+            else
+                std::printf("ok: %s, %d calls (%d tokens) beside copy traffic, every one the quiet call's bits\n", name,
+                            stress, TMAX);
+        };
+        repeat("fp8_a8_gemm_f32", [&] { bk::fp8_a8_gemm_f32(g, dy, s1); });
+        repeat("64x128 2x4 two CTAs a SM", [&] {
+            ft::launch_fp8_a8_tma_mma<ft::Fp8A8TmaMmaSchedule<64, 128, 128, 2, 4, 2, 2>>(p, F32Out{dy, ROWS},
+                                                                                       ft::LinearIdentityEpilogue{}, s1);
+        });
         cudaFree(d1);
         cudaFree(d2);
         cudaFreeHost(host);
