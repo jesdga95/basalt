@@ -85,7 +85,8 @@ function miniChart(a, color, fill, shown) {
   const max = nice(Math.max(40, num(shown) ? shown : 0, ...a.filter(num)));
   const y = v => 100 - 3 - Math.min(v, max) / max * 90;
   return `<svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">${baseLine}`
-    + lines(a, y).map(p => area(p, fill) + poly(p, `stroke="${color}" stroke-width="1.6"`)).join("") + `</svg><span class="tk">${tick(max)}</span>`;
+    + lines(a, y).map(p => area(p, fill) + poly(p, `stroke="${color}" stroke-width="1.6"`)).join("") + `</svg>`
+    + `<span class="tk">${tick(max)}</span><span class="tk mid">${tick(max / 2)}</span><span class="tk zero">0</span>`;
 }
 
 /* ---- top bar ---- */

@@ -120,6 +120,17 @@ main { flex: 1; min-height: 0; display: flex; flex-direction: column; width: 100
 .ch.big { height: auto; min-height: 120px; margin-top: 26px; }
 .ch svg { position: absolute; left: 0; top: 0; width: calc(100% - 34px); height: 100%; overflow: visible; }
 .ch .tk { position: absolute; right: 0; top: 0; font: 11px/1 var(--font-mono); color: var(--fg-3); }
+/* three y-axis guides on the big graphs: max top, half way, zero on the baseline */
+.ch .tk.mid, .strip .sc .tk.mid { top: 50%; transform: translateY(-50%); }
+.strip .sh > span:first-child { flex: 1; }   /* the header line is just the legend now: no right label */
+.ch .tk.zero { top: auto; bottom: -2px; }
+.strip .sc .tk.zero { top: auto; bottom: 0; }   /* inside .sc the plot IS the box - bottom:0 is the baseline */
+.strip { position: relative; }
+.strip .sc { margin-right: 34px; }
+/* the guides belong to the plot, not the header: anchored inside .sc and hung in its reserved margin
+   (anchoring to .strip stacked the max label on the header line - cramped) */
+.strip .sc .tk { position: absolute; right: -32px; top: 0; font: 11px/1 var(--font-mono); color: var(--fg-3); }
+.scards .strip .tk.mid { display: none; }   /* short card strips: max and 0 carry the scale, mid crowds */
 .bar4 { grid-column: 1 / -1; height: 4px; border-radius: 2px; background: var(--basalt-800); overflow: hidden; }
 .bar4 i { display: block; height: 100%; border-radius: 2px; background: var(--fg-2); transition: width .6s ease; }
 .exp .k { margin-bottom: 16px; }
