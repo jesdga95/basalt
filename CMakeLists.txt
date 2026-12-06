@@ -1363,7 +1363,7 @@ basalt_gpu_test(NAME gdn_prompt_ref_parity COMMAND gdn_prompt_ref_parity 64)
 basalt_gpu_test(NAME gdn_prompt_ref_parity_32 COMMAND gdn_prompt_ref_parity 32)
 set_tests_properties(gdn_prompt_ref_parity gdn_prompt_ref_parity_32 PROPERTIES SKIP_RETURN_CODE 77)
 add_executable(moe_ffn_parity tests/kernels/moe_ffn_parity.cpp)
-target_link_libraries(moe_ffn_parity PRIVATE kernels ${_gpu_runtime_target})
+target_link_libraries(moe_ffn_parity PRIVATE kernels kernels_cpu ${_gpu_runtime_target})
 basalt_gpu_test(NAME moe_ffn_parity COMMAND moe_ffn_parity)
 basalt_gpu_test(NAME moe_ffn_parity_3072 COMMAND moe_ffn_parity 3072 1024)   # Ornith-1.5-122B's widths
 add_executable(q8_wide_window_test tests/kernels/q8_wide_window_test.cpp)

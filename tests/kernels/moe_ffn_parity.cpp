@@ -5,8 +5,12 @@
 //   - top_k, router, combine, group: against their definitions on the CPU.
 //   - the tensor-core gate_up and down (W4A16): against the dequantized weights with the activations rounded to f16 as the
 //     kernels read them; a pair's rows are bitwise the same alone and in windows of 8 to 512 rows.
+//   - the CPU tier's expert (one held in RAM): it reads the blob in the tiles' layout, and its rows against the double expert
+//     and against the tile's.
 //   - router and top_k: a token's rows are bitwise the same in a window of 1, 8 and 12 rows and at any position in it.
 //   - a microbench line per kernel: microseconds per call, and the weight bytes the pairs read per second.
+#include "basalt/ggml/ggml.h"
+#include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/expert_rows.hpp"
 #include "basalt/kernels/moe_ffn.hpp"
@@ -23,6 +27,7 @@
 #include <cstring>
 #include <numeric>
 #include <random>
+#include <string>
 #include <vector>
 
 namespace moe = basalt::kernels::moe;
@@ -368,6 +373,58 @@ int main(int argc, char** argv) {
             }
             report("gate_up_tile", "double, f16 activations", sh, 2e-3, hmax);
             report("down_tile", "double, the kernel's f16 h", sy, 1e-4, ymax);
+
+            // the CPU tier's rows for the same pairs (an expert held in RAM): it reads the blob as the tiles do (gate, up,
+            // down, then the FP32 tail) with its own Q8_0 activations; the pair's whole expert in double on the unrounded
+            // activations is the reference for both paths
+            namespace cpu = basalt::kernels::cpu;
+            cpu::NativeFmt f;
+            std::string err;
+            const bool fmt = cpu::native_fmt(GGML_TYPE_NVFP4, GGML_TYPE_NVFP4, H, F, f, err);
+            const bool same_layout = fmt && f.up_off == mat_bytes && f.down_off == 2 * mat_bytes && f.bytes - f.tail == tail_at &&
+                                     f.bytes <= blob;
+            std::printf("  CPU tier layout: gate/up/down at 0/%zu/%zu, tail at %zu (the blob's: 0/%zu/%zu, %zu)  %s\n", f.up_off,
+                        f.down_off, f.bytes - f.tail, mat_bytes, 2 * mat_bytes, tail_at, same_layout ? "ok" : "FAIL");
+            fails += !same_layout;
+            if (same_layout) {
+                Stat sc, st, sct;
+                double emax = 0;
+                std::vector<uint8_t> act(cpu::kNativeActBytes), hq(cpu::kNativeHBytes);
+                std::vector<float> ff((size_t) cpu::kNativeMaxFF), out((size_t) H);
+                for (int p = 0; p < n * K; p += 3) {
+                    const int t = p / K, e = gi[(size_t) p];
+                    const float* xt = gx.data() + (size_t) t * H;
+                    const uint8_t* b = hexperts.data() + (size_t) e * blob;
+                    cpu::native_quant_act(f, xt, act.data());
+                    const void* ap[1] = {act.data()};
+                    float* fp[1] = {ff.data()};
+                    cpu::native_gu_rows(f, b, ap, 1, fp, 0, F);
+                    cpu::native_quant_h(f, ff.data(), hq.data());
+                    const void* hpp[1] = {hq.data()};
+                    float* op[1] = {out.data()};
+                    cpu::native_down_rows(f, b, hpp, 1, op, 0, H);
+                    std::vector<double> h(F);
+                    for (int r = 0; r < F; ++r) {
+                        double g = 0, u = 0;
+                        for (int c = 0; c < H; ++c) {
+                            g += gate[e].at(r, c) * xt[c];
+                            u += upm[e].at(r, c) * xt[c];
+                        }
+                        h[(size_t) r] = g / (1 + std::exp(-g)) * u;
+                    }
+                    for (int c = 0; c < H; ++c) {
+                        double a = 0;
+                        for (int r = 0; r < F; ++r) a += dn[e].at(c, r) * h[(size_t) r];
+                        emax = std::max(emax, std::fabs(a));
+                        sc.add(out[(size_t) c], a);
+                        st.add(y[(size_t) p * H + c], a);
+                        sct.add(out[(size_t) c], y[(size_t) p * H + c]);
+                    }
+                }
+                report("CPU tier expert", "double, unrounded activations", sc, 3e-2, emax);
+                report("tile expert", "double, unrounded activations", st, 3e-2, emax);
+                report("CPU tier expert", "tile expert", sct, 3e-2, emax);
+            }
         }
         // invariance: row 5 alone, then inside windows of 8, 31, 64, 128 and 512 rows (each gate/up and down shape)
         int bad_t = 0;
