@@ -95,6 +95,11 @@ int main() {
     tight.checkpoints = 1500 * MiB;
     const PinBytes tb = pinned_after_cache(tight);
     check(tb.checkpoints == 1500 * MiB && tb.experts == 500 * MiB, "tight RAM: the pool is reserved first, the copy takes the rest");
+    PinFacts topup = tight;
+    topup.checkpoint_topup = 800 * MiB;
+    const PinBytes ub = pinned_after_cache(topup);
+    check(ub.checkpoints == 2300 * MiB && ub.experts == 500 * MiB,
+          "the slots' top-up is mapped too, but takes only the RAM the copy leaves");
     PinFacts peer = base;
     peer.peer_exclusive = true;
     peer.peer_room = 300 * MiB;

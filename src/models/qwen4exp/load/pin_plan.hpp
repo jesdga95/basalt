@@ -56,6 +56,7 @@ struct PinFacts {
     uint64_t pinnable = 0;         // the RAM that can be locked
     uint64_t ram_reserve = 0;      // the RAM the tiers leave free
     uint64_t checkpoints = 0;      // the solo chain's checkpoint blocks (checkpoint_blocks), reserved before the copy
+    uint64_t checkpoint_topup = 0; // the slots' further checkpoint blocks, which the serve start locks from the RAM the copy leaves
 };
 
 struct PinBytes {
@@ -77,11 +78,11 @@ inline uint64_t blob_sum(const std::vector<int64_t>& blobs, size_t from, size_t 
 /// The RAM copy's locked bytes are the experts no GPU tier holds at the start (the profile's hottest, as far as each
 /// tier's room goes; none without a profile), plus those of the cache's last slots, which the prompt path (as many as it
 /// may borrow) and the elastic KV (the slots within its bytes) take back, within the RAM the copy may take after the
-/// checkpoint pool; 0 when the experts stay in the file or the copy is not locked.  The checkpoint pool is locked
-/// whatever the experts do.
+/// solo chain's checkpoint blocks; 0 when the experts stay in the file or the copy is not locked.  The checkpoint pool
+/// (the solo chain's blocks and the slots' top-up) is locked whatever the experts do.
 inline PinBytes pinned_after_cache(const PinFacts& f) {
     PinBytes b;
-    b.checkpoints = f.checkpoints;
+    b.checkpoints = f.checkpoints + f.checkpoint_topup;
     if (!f.experts_in_ram || !f.pin) return b;
     auto less = [](uint64_t a, uint64_t c) { return a > c ? a - c : 0; };
     const auto& bl = f.profile_blobs;
