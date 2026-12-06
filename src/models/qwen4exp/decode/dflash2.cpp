@@ -109,6 +109,8 @@ Dflash2Drafter::~Dflash2Drafter() {
     for (Lane& ln : lane_)
         if (ln.h_pos) cudaFreeHost(ln.h_pos);
     if (own_) cudaStreamDestroy(own_);
+    if (early_) cudaStreamDestroy(early_);
+    if (early_done_) cudaEventDestroy(early_done_);
 }
 
 void* Dflash2Drafter::dev(size_t bytes, bool& ok) {
@@ -302,6 +304,8 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
     rows_max_ = RB;
     xn_ = (float*) dev((size_t) RB * N * 4, ok);
     if (ok && cudaStreamCreateWithFlags(&own_, cudaStreamNonBlocking) != cudaSuccess) ok = false;
+    if (ok && cudaStreamCreateWithFlags(&early_, cudaStreamNonBlocking) != cudaSuccess) ok = false;
+    if (ok && cudaEventCreateWithFlags(&early_done_, cudaEventDisableTiming) != cudaSuccess) ok = false;
     x_ = (float*) dev((size_t) RB * N * 4, ok);
     dyn_ = (float*) dev((size_t) RB * 4 * groups * 4, ok);
     q_ = (float*) dev((size_t) RB * AQ * 4, ok);
@@ -590,6 +594,16 @@ bool Dflash2Drafter::commit(int lane, int sess, int row0, int n, int64_t pos, cu
     pdl.reset();
     if (lane == 1 && cudaStreamSynchronize(s) != cudaSuccess) { err = "dflash2: a prompt commit failed"; return false; }
     if (cudaGetLastError() != cudaSuccess) { err = "dflash2: commit failed on the device"; return false; }
+    return true;
+}
+
+bool Dflash2Drafter::commit_after(cudaEvent_t after, int sess, int n, int64_t pos, cudaStream_t s, std::string& err) {
+    if (cudaStreamWaitEvent(early_, after, 0) != cudaSuccess) { err = "dflash2: an early commit could not wait"; return false; }
+    if (!commit(0, sess, 0, n, pos, early_, err)) return false;
+    if (cudaEventRecord(early_done_, early_) != cudaSuccess || cudaStreamWaitEvent(s, early_done_, 0) != cudaSuccess) {
+        err = "dflash2: an early commit could not be joined";
+        return false;
+    }
     return true;
 }
 
