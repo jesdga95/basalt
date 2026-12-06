@@ -579,6 +579,81 @@ int main(int argc, char** argv) {
         }
         cudaFree(bk); cudaFree(bv); cudaFree(bs); cudaFree(b8.k); cudaFree(b8.v); cudaFree(b8.ks); cudaFree(b8.vs);
     }
+    {
+        // Regression test (Neon B3): gqa_window_attn_segs with pos_dev != nullptr must compute sliding-window chunk base
+        // on-device and match eager pos_dev == nullptr bitwise across wraparound (pos >= 2208 through 256K).
+        constexpr int W_DF = 2048, CAP_DF = W_DF + 64, B_DF = 8, NH_DF = 32, NKV_DF = 4;
+        const int64_t scr_cells = CAP_DF + 64;
+        std::mt19937 rng_df(7771);
+        auto rand_f = [&](size_t n) {
+            std::vector<float> v(n);
+            for (size_t i = 0; i < n; ++i) v[i] = ((int) (rng_df() & 2047) - 1024) / 512.0f;
+            return v;
+        };
+        auto rand_h = [&](size_t n) {
+            std::vector<uint16_t> v(n);
+            for (size_t i = 0; i < n; ++i) v[i] = basalt::kernels::f16_from_f32(((int) (rng_df() & 2047) - 1024) / 512.0f);
+            return v;
+        };
+        const auto hq = rand_f((size_t) B_DF * NH_DF * HD);
+        const auto hk = rand_h((size_t) CAP_DF * NKV_DF * HD);
+        const auto hv = rand_h((size_t) CAP_DF * NKV_DF * HD);
+        float *dq_df = nullptr, *dscr_df = nullptr, *do_ref = nullptr, *do_dev = nullptr;
+        uint16_t *dk_df = nullptr, *dv_df = nullptr, *do16_ref = nullptr, *do16_dev = nullptr;
+        int32_t* dpos_df = nullptr;
+        ck(cudaMalloc(&dq_df, hq.size() * 4), "df q");
+        ck(cudaMalloc(&dk_df, hk.size() * 2), "df k");
+        ck(cudaMalloc(&dv_df, hv.size() * 2), "df v");
+        const size_t sc_f = basalt::kernels::gqa_decode_scratch_floats(scr_cells + B_DF, B_DF, NH_DF, HD);
+        ck(cudaMalloc(&dscr_df, sc_f * 4), "df scr");
+        ck(cudaMalloc(&do_ref, hq.size() * 4), "df oref");
+        ck(cudaMalloc(&do_dev, hq.size() * 4), "df odev");
+        ck(cudaMalloc(&do16_ref, hq.size() * 2), "df o16ref");
+        ck(cudaMalloc(&do16_dev, hq.size() * 2), "df o16dev");
+        ck(cudaMalloc(&dpos_df, 4), "df pos");
+        ck(cudaMemcpy(dq_df, hq.data(), hq.size() * 4, cudaMemcpyHostToDevice), "df cp q");
+        ck(cudaMemcpy(dk_df, hk.data(), hk.size() * 2, cudaMemcpyHostToDevice), "df cp k");
+        ck(cudaMemcpy(dv_df, hv.data(), hv.size() * 2, cudaMemcpyHostToDevice), "df cp v");
+        const int64_t test_pos[] = {0, 1, 31, 32, 2040, 2047, 2048, 2078, 2079, 2080, 2208, 3500, 4096, 131072, 256000};
+        int pd_ok = 0, pd_tot = 0;
+        for (int causal = 0; causal <= 1; ++causal) {
+            for (int64_t p0 : test_pos) {
+                ++pd_tot;
+                const int32_t p32 = (int32_t) p0;
+                ck(cudaMemcpy(dpos_df, &p32, 4, cudaMemcpyHostToDevice), "df cp pos");
+                basalt::kernels::GqaWindowSeg gr{};
+                gr.k_cache = dk_df; gr.v_cache = dv_df; gr.pos0 = p0; gr.T = B_DF; gr.hi = p0 + B_DF;
+                gr.window = W_DF; gr.cap = CAP_DF; gr.causal = causal != 0; gr.min_pos = 0;
+                basalt::kernels::GqaWindowSeg gd = gr;
+                gd.pos0 = 0; gd.hi = B_DF; gd.pos_dev = dpos_df;
+                ck(cudaMemset(do_ref, 0, hq.size() * 4), "z ref");
+                ck(cudaMemset(do_dev, 0, hq.size() * 4), "z dev");
+                basalt::kernels::gqa_window_attn_segs(dq_df, NH_DF, NKV_DF, HD, &gr, 1, dscr_df, scr_cells, do_ref, S, false, do16_ref);
+                basalt::kernels::gqa_window_attn_segs(dq_df, NH_DF, NKV_DF, HD, &gd, 1, dscr_df, scr_cells, do_dev, S, false, do16_dev);
+                ck(cudaStreamSynchronize(S), "df sync");
+                std::vector<float> a(hq.size()), b(hq.size());
+                std::vector<uint16_t> a16(hq.size()), b16(hq.size());
+                ck(cudaMemcpy(a.data(), do_ref, a.size() * 4, cudaMemcpyDeviceToHost), "rd a");
+                ck(cudaMemcpy(b.data(), do_dev, b.size() * 4, cudaMemcpyDeviceToHost), "rd b");
+                ck(cudaMemcpy(a16.data(), do16_ref, a16.size() * 2, cudaMemcpyDeviceToHost), "rd a16");
+                ck(cudaMemcpy(b16.data(), do16_dev, b16.size() * 2, cudaMemcpyDeviceToHost), "rd b16");
+                size_t diffs = 0, nonzero = 0;
+                for (size_t i = 0; i < a.size(); ++i) {
+                    if (std::memcmp(&a[i], &b[i], 4) != 0 || a16[i] != b16[i]) ++diffs;
+                    if (std::isfinite(b[i]) && b[i] != 0.0f) ++nonzero;
+                }
+                if (diffs > 0 || nonzero == 0) {
+                    std::printf("FAIL pos_dev wrap causal=%d pos=%lld diffs=%zu nonzero=%zu\n", causal, (long long) p0, diffs, nonzero);
+                    ++fails;
+                } else {
+                    ++pd_ok;
+                }
+            }
+        }
+        std::printf("pos_dev sliding-window wraparound (0..256000, causal 0/1): %d/%d bitwise equal\n", pd_ok, pd_tot);
+        cudaFree(dq_df); cudaFree(dk_df); cudaFree(dv_df); cudaFree(dscr_df);
+        cudaFree(do_ref); cudaFree(do_dev); cudaFree(do16_ref); cudaFree(do16_dev); cudaFree(dpos_df);
+    }
     std::printf("%s\n", fails ? "FAIL" : "PASS");
     return fails ? 1 : 0;
 }
