@@ -110,8 +110,9 @@ that the conversations used: each draft's anchor, a prompt's latest 768) instead
 much faster than the MTP on structured output (nearly every draft kept, over 7 tokens a window) and a little slower on prose.
 It runs on one card, and under a layer split: the drafter is placed on the split's last stage, whose verifier and
 prefill record its taps, so every tap is read on the card that runs the layer after the tapped one.  A cut that leaves
-a tap's reader layer on a middle stage is refused at startup; `--diag-gpu-cut 18` puts layers 20-24 on the last stage,
-which is what this pack's five taps need.
+any tap's reader layer before the last stage is refused at startup, and the refusal names the diagnostic that moves the
+cut.  This pack reads targets 19, 23, 27, 31 and 35 at layers 20, 24, 28, 32 and 36, so with a cut of 18 the last stage
+runs layers 18-39 and holds every reader; a two-card split whose cut leaves a reader on CUDA0 is refused.
 
 ## Speed
 
@@ -150,6 +151,10 @@ Two RTX 5060 Ti 16 GB at 180 W on an AMD Ryzen 7 5800XT with 64 GB DDR4-3200, la
 | Decode, prose | 177 ± 2 (53% kept, 1.6) | 122 ± 1 | 153 ± 2 (67% kept, 1.6) |
 | Prompt read, 16K tokens | 3,507 ± 351 | 3,844 ± 370 | 4,418 ± 481 |
 
-On the split, DFlash 2 keeps almost every draft on structured output and wins big there; on conversation and prose it
-is level to a little behind the MTP.  Greedy output is identical to `--spec 0` with the split drafter
+On the split, DFlash 2 keeps almost every draft on structured output and wins big there; on conversation and prose it is
+behind the MTP (152 against 183 tok/s and 153 against 177).  The three legs ran on the same two cards at 180 W with
+`-r 2` and auto-sized expert tiers, so they are not comparable with a pinned-tier run.  The
+152 ± 34 conversation figure is a standard deviation (about 22% of the mean, and ~48 tok/s between the two runs),
+unexplained here.  Greedy output is identical to
+`--spec 0` with the split drafter
 (`tests/models/qwen4exp/serve/dflash2_split_test.cpp`).

@@ -86,6 +86,10 @@ void plan_device(int device);
 /// The workspace a call needs for each group of kRows rows (its shape and the planning device).
 void workspace_need(const Call& c, std::size_t& partial_floats, std::size_t& tickets);
 
+/// The same workspace at a named residency (the blocks the planning device would hold), for a host planner: the same
+/// cost model as workspace_need's, and no read of the device.
+void workspace_need_at(const Call& c, int64_t resident_blocks, std::size_t& partial_floats, std::size_t& tickets);
+
 /// Runs the call for rows 0..T-1 of `act` (packed for c.K; T up to kRows for F8, any T for the others, each group of kRows
 /// rows with its own workspace part, so the workspace holds ceil(T / kRows) of workspace_need's).  A call of several
 /// groups takes the slices of one group: a row's bits do not depend on how many rows the call holds.  F8: K a multiple of

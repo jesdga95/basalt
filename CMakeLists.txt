@@ -243,8 +243,15 @@ if(BUILD_TESTING)
   target_include_directories(mtp_plan_bytes_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(mtp_plan_bytes_test PRIVATE model_qwen4exp warnings)
   basalt_cpu_test(NAME mtp_plan_bytes_test COMMAND mtp_plan_bytes_test)
-  # the block drafter on a layer split's last stage: the split's greedy tokens are the one card's with the drafter and
-  # the split's without; a cut leaving a tap's reader on CUDA0 is refused (35B pack and two GPUs; skipped without)
+
+  # what the block drafter's plan_bytes prices against the sum rebuilt from the load-side expressions, for the real
+  # pack's geometry (host only; load itself is not called)
+  add_executable(dflash2_plan_bytes_test tests/models/qwen4exp/dflash2_plan_bytes_test.cpp)
+  target_include_directories(dflash2_plan_bytes_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(dflash2_plan_bytes_test PRIVATE model_qwen4exp warnings)
+  basalt_cpu_test(NAME dflash2_plan_bytes_test COMMAND dflash2_plan_bytes_test)
+  # the block drafter on a layer split's last stage: the drafter leaves each config's greedy tokens unchanged (one
+  # card, and the split); a cut leaving a tap's reader on CUDA0 is refused (35B pack and two GPUs; skipped without)
   add_executable(qwen4exp_dflash2_split_test tests/models/qwen4exp/serve/dflash2_split_test.cpp)
   target_include_directories(qwen4exp_dflash2_split_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
   target_link_libraries(qwen4exp_dflash2_split_test PRIVATE platform ${_gpu_runtime_target})

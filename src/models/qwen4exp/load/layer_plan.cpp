@@ -46,7 +46,10 @@ int layer_plan(Context& context) {
             return 1;
         }
         uint64_t head_bytes = 0;   // the same number weights.cpp's budget uses
-        if (!basalt::core::NativeHead::plan_bytes(o.native_shards, *context.model_file, head_bytes, err)) return 1;
+        if (!basalt::core::NativeHead::plan_bytes(o.native_shards, *context.model_file, head_bytes, err)) {
+            basalt::log::error("basalt generate", "%s", err.c_str());
+            return 1;
+        }
         context.df_bytes = basalt::core::Dflash2Drafter::plan_bytes(dc, g, std::max(o.batch, 1),
                                                                     context.srcs->dflash2.bytes, head_bytes);
     }
@@ -84,7 +87,9 @@ int layer_plan(Context& context) {
             return (uint64_t) stage_room(i == 0 ? -1 : o.gpus.cards[i].device, i > 0,
                                          i == 0 ? kDrafterMib : i + 1 == ns ? kHeadMib : 0);
         };
-        in.drafter_bytes = context.df_bytes;
+        // --diag-gpu-same: every stage is CUDA0, whose budget already charged the drafter; the last stage must not
+        // charge it again
+        in.drafter_bytes = *context.split_same ? 0 : context.df_bytes;
         in.split_at = &split_at;
         in.split_devs = &split_devs;
         split.set_open(in);

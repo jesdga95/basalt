@@ -300,14 +300,15 @@ bool QfnRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>& p
     // the Prefill that wrote the taps: the last stage's under a layer split (the drafter is on its device)
     basalt::prefill::Prefill& head = rt_.multi_gpu ? rt_.stages.back()->sp : rt_.sp;
     // the drafter's K/V of each chunk's rows, which the prompt path hands over after the chunk
-    const auto on_chunk = [this, &head](const float* R_rows, int64_t T, int64_t p0, std::string& ce) -> bool {
+    // (the pointer is captured by value: a by-value capture of the reference would copy the noncopyable Prefill)
+    const auto on_chunk = [this, head_ptr = &head](const float* R_rows, int64_t T, int64_t p0, std::string& ce) -> bool {
         std::vector<int32_t> nxt((size_t) T);
         for (int64_t t = 0; t < T; ++t) nxt[(size_t) t] = ids[(size_t) (p0 + t + 1)];
         // batched through the prompt path when it can (one GPU: a layer split's drafter is on the last stage)
         const bool batched = rt_.mtp_on && !rt_.multi_gpu && rt_.sp.draft_kv(rt_.mtp, R_rows, nxt.data(), T, p0, ce);
         if (!ce.empty() || (rt_.mtp_on && !batched && !rt_.mtp.prefill(R_rows, nxt.data(), T, p0, ce))) return false;
         if (rt_.df_on) {   // the block drafter's context: the chunk's last rows, the ones its window can still reach
-            const int64_t nt = head.dflash2_tap_rows(T);
+            const int64_t nt = head_ptr->dflash2_tap_rows(T);
             if (!rt_.dflash2.commit(1, rt_.df_read_sess, 0, (int) nt, p0 + T - nt, nullptr, ce)) return false;
         }
         if (progress_) progress_(p0 + T);
