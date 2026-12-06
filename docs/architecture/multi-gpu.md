@@ -83,7 +83,7 @@ given `gpu-share` is used for every use; otherwise the default depends on what i
 | Mode, part | What the share divides | Default without `gpu-share` |
 | --- | --- | --- |
 | split | each card's bytes: its layers' weights plus their KV and state at the context and slots, and what the card holds whatever its layers; the cut is the layer boundary nearest the shares. Without `gpu-share`, a part that does not fit moves layers onto a card with room. With `gpu-share`, a part that does not fit is refused | free VRAM at start |
-| peer, experts | the experts outside the main card, dealt hottest first to the peers by share; the main card always fills first | free VRAM of the peers |
+| peer, experts | the experts outside the main card, dealt hottest first to the peers by share; the main card always fills first | the peers' measured host links when the model gives one for every peer, otherwise their free VRAM |
 | peer, prompt stages | the layers of a long prompt's chunk: the main card reads the first part, each stage card the next part by share | memory bandwidth (a slow card must not take a large part of a chunk's layers); with two cards the cut then moves toward the main card by what long reads show (`model::StageTuner`) |
 | peer, the main card's hot share | only when `gpu-share` is given (Flash-Next): the hottest experts are interleaved between the main card and a peer by share | off: the main card keeps the hottest |
 | tensor | heads per card (reserved) | equal |
@@ -135,9 +135,10 @@ each `peer_room`, takes `peer_spec`, deals it with `deal_peers` (which refuses a
 
 `Blocks` gives each peer a contiguous block of layers and the same number of experts in every layer of it, sized to its room
 (`core::policy::split_by_bytes`), capped at its share when `gpu-share` is given. `Experts` deals one by one, hottest first, each to
-the open peer with the fewest for its share, a peer closing at the first expert that no longer fits (`deal_experts`). Stages are
-cut by `stage_cuts` over `[stage_lo, stage_layers)` from the bandwidth (or given) shares. `peer_drop_stages()` clears the stages
-when their buffers turn out not to fit.
+the open peer with the fewest for its share, a peer closing at the first expert that no longer fits (`deal_experts`). When the
+model gives every peer's measured host link and `gpu-share` is unset, those shares are the links, and a peer that would then
+hold nothing is still refused. Stages are cut by `stage_cuts` over `[stage_lo, stage_layers)` from the bandwidth (or given)
+shares. `peer_drop_stages()` clears the stages when their buffers turn out not to fit.
 
 ### Split
 
