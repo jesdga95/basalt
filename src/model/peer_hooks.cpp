@@ -13,7 +13,11 @@ PeerPlacement deal_peers(const GpuCards& c, const PeerSpec& s, const std::vector
     const size_t n = c.cards.size();
     if (n < 2) return p;
     std::vector<uint64_t> rooms;   // the peers'
-    for (size_t i = 1; i < n; ++i) rooms.push_back(i < room.size() ? room[i] : 0);
+    std::vector<uint64_t> reserves;
+    for (size_t i = 1; i < n; ++i) {
+        rooms.push_back(i < room.size() ? room[i] : 0);
+        reserves.push_back(s.reserve_for(i - 1));
+    }
     if (s.deal == PeerDeal::Blocks) {
         // with gpu-share, each peer's room is capped at its share of them all; without, the rooms are the shares
         if (!c.given.empty()) {
@@ -25,7 +29,7 @@ PeerPlacement deal_peers(const GpuCards& c, const PeerSpec& s, const std::vector
             }
         }
         int homes = 0;
-        const core::policy::PeerBlocks b = core::policy::split_by_bytes(s.unit, rooms, s.reserve, s.block_most, homes);
+        const core::policy::PeerBlocks b = core::policy::split_by_bytes(s.unit, rooms, reserves, s.block_most, homes);
         p.homes = homes;
         p.first.assign(n, 0);
         p.end.assign(n, 0);
@@ -40,14 +44,14 @@ PeerPlacement deal_peers(const GpuCards& c, const PeerSpec& s, const std::vector
                 for (size_t i = n; i-- > 1;) {
                     uint64_t one = 0;
                     for (int l = p.first[i]; l < p.end[i]; ++l) one += s.unit[(size_t) l];
-                    if (rooms[i - 1] < s.reserve + one) card = i;
+                    if (rooms[i - 1] < reserves[i - 1] + one) card = i;
                 }
             error = peer_holds_nothing(c, card, s.main_holds_all ? "the main card holds every expert" : "no room for an expert");
             return p;
         }
     } else if (s.deal == PeerDeal::Experts) {
         std::vector<uint64_t> net;
-        for (uint64_t r : rooms) net.push_back(r > s.reserve ? r - s.reserve : 0);
+        for (size_t i = 0; i < rooms.size(); ++i) net.push_back(rooms[i] > reserves[i] ? rooms[i] - reserves[i] : 0);
         const std::vector<int> owner = deal_experts(s.unit, net, peer_shares(c, ShareUse::Experts));
         p.owner.assign(owner.size(), -1);
         p.held.assign(n, 0);

@@ -356,6 +356,39 @@ int main() {
         CHECK_EQ(err, "gpu-mode peer: GPU 1 (RTX 5060 Ti) would hold nothing: no room for an expert; use gpu 0");
     }
     {
+        // Extra reserve on the second peer leaves the first peer's capacity intact.
+        GpuCards c = two(GpuMode::Peer);
+        c.cards.push_back(c.cards[1]);
+        c.cards[2].label = "GPU 2 (RTX 5060 Ti)";
+        {
+            PeerSpec s;
+            s.deal = PeerDeal::Experts;
+            s.unit.assign(10, GiB);
+            s.reserve = GiB / 2;
+            s.reserves = {GiB / 2, 3 * GiB};
+            std::string err;
+            PeerPlacement p = deal_peers(c, s, {0, 6 * GiB, 6 * GiB}, err);
+            CHECK(err.empty() && p.held[1] == 5 && p.held[2] == 3);
+            s.reserves = {GiB / 2, 6 * GiB};
+            p = deal_peers(c, s, {0, 6 * GiB, 6 * GiB}, err);
+            CHECK_EQ(err, "gpu-mode peer: GPU 2 (RTX 5060 Ti) would hold nothing: no room for an expert; leave it out of gpu");
+        }
+        {
+            PeerSpec s;
+            s.deal = PeerDeal::Blocks;
+            s.unit.assign(6, 100);
+            s.block_most = 8;
+            s.reserve = 500;
+            s.reserves = {100, 500};
+            std::string err;
+            PeerPlacement p = deal_peers(c, s, {0, 1000, 1000}, err);
+            CHECK(err.empty() && p.homes == 2 && p.end[1] == 4 && p.first[2] == 4 && p.end[2] == 6);
+            s.reserves = {100, 950};
+            p = deal_peers(c, s, {0, 1000, 1000}, err);
+            CHECK_EQ(err, "gpu-mode peer: GPU 2 (RTX 5060 Ti) would hold nothing: no room for an expert; leave it out of gpu");
+        }
+    }
+    {
         // the driver: every peer card opened, then the rooms, the deal and the placement; each card's part after; stages
         FakePeer f;
         f.rooms = {0, 50 + 3 * 1000};

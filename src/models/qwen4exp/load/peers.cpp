@@ -31,6 +31,7 @@ basalt::model::PeerSpec TierPeers::peer_spec() const {
     s.deal = basalt::model::PeerDeal::Experts;
     for (const auto& pr : deal_.experts) s.unit.push_back(basalt::core::PeerExperts::slot_bytes(pr.first));
     s.reserve = in_.reserve;
+    s.reserves = in_.reserves;
     if (in_.stages) {
         s.stage_layers = (int) in_.n_layers;
         s.stage_lo = 2;   // the first two layers stay on the main card
