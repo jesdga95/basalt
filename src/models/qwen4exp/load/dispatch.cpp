@@ -132,9 +132,13 @@ int dispatch(Context& context) {
         if (o.gpus.mode == basalt::program::GpuMode::Split) {
             // each card's expert cache beside its layers (both stages share CUDA0's under --diag-gpu-same)
             context.split->part = [&](size_t c) {
-                if (c == 0) return experts(xcache.slots(), xcache.gib());
-                return multi_gpu && c - 1 < stages.size() ? experts(stages[c - 1]->cache.slots(), stages[c - 1]->cache.gib())
-                                                          : std::string();
+                // the block drafter and the head sit on the last stage; the MTP drafter and its head copy, on the first
+                const std::string own = (df_on ? c + 1 == o.gpus.cards.size() : mtp_on && c == 0) ? "drafter, head, " : "";
+                if (c == 0) return own + experts(xcache.slots(), xcache.gib());
+                const std::string ex = multi_gpu && c - 1 < stages.size()
+                                           ? experts(stages[c - 1]->cache.slots(), stages[c - 1]->cache.gib())
+                                           : std::string();
+                return ex.empty() ? std::string() : own + ex;
             };
             for (size_t c = 0; c < parts.size(); ++c) parts[c] = context.split->split_report(c);
             context.split->part = nullptr;   // (its captures end with this block)

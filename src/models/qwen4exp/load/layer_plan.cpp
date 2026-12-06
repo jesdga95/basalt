@@ -1,3 +1,4 @@
+#include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "context.hpp"
@@ -34,6 +35,24 @@ int layer_plan(Context& context) {
             : 0;
     const int64_t split_pf_mib =
         (o.prefill_chunk > 0 && !pf_borrow) ? 160 + (o.prefill_chunk * 680) / 1024 + split_ring_mib : 0;
+    // the block drafter's own bytes (weights, sessions and the split's last stage all weigh them): planned here, once,
+    // because the split search below prices the last card before the weights are placed
+    context.df_bytes = 0;
+    if (!o.dflash2.empty() && o.spec >= 2) {
+        basalt::core::Dflash2Config dc;
+        if (!basalt::core::Dflash2Config::from_meta(context.model_file->meta(), g, context.srcs->dflash2.bytes, dc,
+                                                    err)) {
+            basalt::log::error("basalt generate", "%s", err.c_str());
+            return 1;
+        }
+        uint64_t head_bytes = 0;   // the same number weights.cpp's budget uses
+        if (!basalt::core::NativeHead::plan_bytes(o.native_shards, *context.model_file, head_bytes, err)) {
+            basalt::log::error("basalt generate", "%s", err.c_str());
+            return 1;
+        }
+        context.df_bytes = basalt::core::Dflash2Drafter::plan_bytes(dc, g, std::max(o.batch, 1),
+                                                                    context.srcs->dflash2.bytes, head_bytes);
+    }
     // ---- WHAT A STAGE RESERVES, AND ON WHICH STAGE.  Every stage after the first books room for its verify windows,
     // the first stage books room for the drafter and its head copy, the last for the head.  All of these allocations are
     // already made before a stage's cache is sized, so what has to be held back here is the windows and, on those
@@ -65,8 +84,12 @@ int layer_plan(Context& context) {
         in.k = K;
         in.max_context = o.max_context;
         in.room = [&, ns](size_t i) -> uint64_t {
-            return (uint64_t) stage_room(i == 0 ? -1 : o.gpus.cards[i].device, i > 0, i == 0 ? kDrafterMib : i + 1 == ns ? kHeadMib : 0);
+            return (uint64_t) stage_room(i == 0 ? -1 : o.gpus.cards[i].device, i > 0,
+                                         i == 0 ? kDrafterMib : i + 1 == ns ? kHeadMib : 0);
         };
+        // --diag-gpu-same: every stage is CUDA0, whose budget already charged the drafter; the last stage must not
+        // charge it again
+        in.drafter_bytes = *context.split_same ? 0 : context.df_bytes;
         in.split_at = &split_at;
         in.split_devs = &split_devs;
         split.set_open(in);
