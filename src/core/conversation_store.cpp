@@ -214,6 +214,13 @@ Section& add_kv(Srcs& v, uint32_t kind, uint32_t index, uint64_t n, const Conver
                });
 }
 
+// a K/V section's bytes from a contiguous streamed slot at `offset` (one block's payload, in section order)
+Section& add_slot(Srcs& v, uint32_t kind, uint32_t index, uint64_t n, const uint8_t* slot, uint64_t offset) {
+    return add(v, kind, index, n,
+               [slot, offset](uint64_t o, uint8_t* d, uint64_t c) { std::memcpy(d, slot + offset + o, c); },
+               [slot, offset](uint64_t o, uint64_t) -> const uint8_t* { return slot + offset + o; });
+}
+
 void add_state(Srcs& v, const ConversationCheckpoint& c, uint32_t index) {
     const CheckpointBytes* f[5] = {&c.state_a, &c.state_b, &c.state_c, &c.state_d, &c.state_e};
     for (int k = 0; k < 5; ++k) {
@@ -351,6 +358,12 @@ struct ConversationStore::Job {
     uint64_t key = 0, bytes = 0;
     std::vector<std::string> held;            ///< part files it refers to, counted while it is written
     std::vector<uint64_t> blocks, check_keys;
+    // streaming (put_streaming): the caller's rates, the block source and the one slot a block is drawn through;
+    // nil / empty => the whole-image path
+    std::vector<ConversationRate> rates;
+    StreamBlockSource blocks_source;
+    std::vector<uint8_t> slot;
+    bool streaming = false;
 };
 
 struct ConversationStore::Entry {
@@ -509,10 +522,7 @@ bool read_parts(const std::vector<Source>& files, const std::vector<Part>& parts
 }
 
 // the K/V shapes a conversation file records: a layer's bytes per cell (k, v and their scales) and per pooled row
-struct Rate {
-    uint64_t cell[4] = {0, 0, 0, 0};
-    uint64_t row = 0;
-};
+using Rate = ConversationRate;
 
 // Name parts: `<16 hex>-<16 hex>.bcs` a conversation, `<16 hex>-b<16 hex>.bcs` a block, `-s` a state.
 enum class NameKind { kOther, kConversation, kBlock, kState };
@@ -1179,10 +1189,10 @@ void keep_stored_checkpoints(std::vector<ConversationCheckpoint>& v) {
     v = std::move(kept);
 }
 
-}  // namespace
-
-bool ConversationStore::put(SavedConversation&& image, uint64_t queue_cap) {
-    if (!open_ || image.live.ids.empty() || !image.stage_images.empty()) return false;
+// Validates a parked image's checkpoints against its live end and trims a live tail a checkpoint already covers.
+// False when a checkpoint does not line up with the live tokens (the image is not stored).  `put` and
+// `put_streaming` share it so both store a conversation the same way.
+bool prepare_stored_image(SavedConversation& image) {
     keep_stored_checkpoints(image.checkpoints);
     for (const auto& c : image.checkpoints)
         if (c.ids.size() > image.live.ids.size() || !std::equal(c.ids.begin(), c.ids.end(), image.live.ids.begin()) ||
@@ -1201,6 +1211,26 @@ bool ConversationStore::put(SavedConversation&& image, uint64_t queue_cap) {
         image.live.state_d = {};
         image.live.state_e = {};
     }
+    return true;
+}
+
+// The bytes one K/V block file's payload holds: every layer's k, v, k_scale and v_scale cells over the block's range
+// and its pooled rows, in section order.  A streamed block is drawn through a slot of exactly this size.
+uint64_t block_payload_bytes(const std::vector<ConversationRate>& rates, const std::vector<ConversationKv>& kv,
+                             int64_t ib) {
+    uint64_t n = 0;
+    for (size_t i = 0; i < kv.size(); ++i) {
+        for (int k = 0; k < 4; ++k) n += rates[i].cell[k] * (uint64_t) kBlockCells;
+        n += rates[i].row * (uint64_t) (kBlockCells / ib);
+    }
+    return n;
+}
+
+}  // namespace
+
+bool ConversationStore::put(SavedConversation&& image, uint64_t queue_cap) {
+    if (!open_ || image.live.ids.empty() || !image.stage_images.empty()) return false;
+    if (!prepare_stored_image(image)) return false;
     const uint64_t bytes = image.bytes();
     if (!within_budget(bytes) || !within_queue(bytes, queue_cap)) return false;
     std::unique_lock<std::mutex> lk(mu_);
@@ -1217,6 +1247,39 @@ bool ConversationStore::put(SavedConversation&& image, uint64_t queue_cap) {
     job->key = key_of(image.live.ids, image.live.imgs, image.cvec);
     job->name = conversation_name(identity_, job->key);
     job->bytes = bytes;
+    job->image = std::move(image);
+    admit_locked(job, bytes);
+    return true;
+}
+
+bool ConversationStore::put_streaming(SavedConversation&& image, std::vector<ConversationRate> rates,
+                                     StreamBlockSource blocks, uint64_t queue_cap) {
+    if (!open_ || image.live.ids.empty() || !image.stage_images.empty() || !blocks) return false;
+    if (rates.size() != image.kv.size()) return false;
+    if (!prepare_stored_image(image)) return false;
+    const int64_t ib = std::max<int64_t>(1, row_cells_);
+    const uint64_t slot_bytes = block_payload_bytes(rates, image.kv, ib);
+    // the RAM a streamed job holds: the small parts and the tail in the image, plus the one slot a block is drawn
+    // through.  The writer's floor check still applies; the disk figure a streamed write needs is the serve layer's
+    // admission gate's, which knows the block count before the write starts.
+    const uint64_t bytes = image.bytes() + slot_bytes;
+    std::lock_guard<std::mutex> lk(mu_);
+    if (bytes > queue_cap || queue_bytes_ + writing_bytes_ > queue_cap - bytes) return false;
+    auto job = std::make_shared<Job>();
+    job->key = key_of(image.live.ids, image.live.imgs, image.cvec);
+    job->name = conversation_name(identity_, job->key);
+    job->bytes = bytes;
+    job->streaming = true;
+    job->rates = std::move(rates);
+    job->blocks_source = std::move(blocks);
+    job->slot.resize(slot_bytes);
+    job->image = std::move(image);
+    admit_locked(job, bytes);
+    return true;
+}
+
+void ConversationStore::admit_locked(std::shared_ptr<Job> job, uint64_t bytes) {
+    const SavedConversation& image = job->image;
     // the same conversation a turn back: its deepest checkpoint is one this chain holds
     auto held = [&](const std::vector<int32_t>& eids, int64_t len) {
         if ((size_t) len > image.live.ids.size() ||
@@ -1239,7 +1302,6 @@ bool ConversationStore::put(SavedConversation&& image, uint64_t queue_cap) {
         }
         ++i;
     }
-    job->image = std::move(image);
     auto e = std::make_unique<Entry>();
     e->id = ++next_id_;
     e->name = job->name;
@@ -1258,7 +1320,6 @@ bool ConversationStore::put(SavedConversation&& image, uint64_t queue_cap) {
     queue_.push_back(job);
     queue_bytes_ += bytes;
     cv_.notify_all();
-    return true;
 }
 
 void ConversationStore::release_locked(const std::vector<std::string>& refs) {
@@ -1400,23 +1461,37 @@ bool ConversationStore::write_job(Job& job, uint64_t& wrote, uint64_t& whole, st
         }
     const int64_t n_ids = (int64_t) img.live.ids.size();
     const int64_t ib = std::max<int64_t>(1, row_cells_);
-    // each layer's bytes per cell and per pooled row; whole blocks need every layer's buffers to divide evenly
     std::vector<Rate> rates(img.kv.size());
-    bool blocky = !img.kv.empty() && kBlockCells % ib == 0;
-    for (size_t i = 0; i < img.kv.size(); ++i) {
-        const ConversationKv& kv = img.kv[i];
-        const ConversationBuffer* b[4] = {&kv.k, &kv.v, &kv.k_scale, &kv.v_scale};
-        for (int k = 0; k < 4; ++k) {
-            rates[i].cell[k] = kv.cells > 0 ? b[k]->size() / (uint64_t) kv.cells : 0;
-            if (kv.cells <= 0 || b[k]->size() % (uint64_t) kv.cells) blocky = false;
+    bool blocky;
+    if (job.streaming) {
+        // the caller's rates; the full cells are not in host memory, so the shape checks are the structural ones
+        rates = job.rates;
+        blocky = !img.kv.empty() && kBlockCells % ib == 0;
+        for (size_t i = 0; i < img.kv.size(); ++i) {
+            const ConversationKv& kv = img.kv[i];
+            if (kv.page_size <= 0 || kBlockCells % kv.page_size || kv.cells < n_ids) blocky = false;
+            if (kv.pooled_rows > 0 && kv.pooled_rows < n_ids / ib) blocky = false;
+            for (int k = 0; k < 4; ++k)
+                if (kv.cells > 0 && rates[i].cell[k] == 0) blocky = false;
         }
-        rates[i].row = kv.pooled_rows > 0 ? kv.pooled.size() / (uint64_t) kv.pooled_rows : 0;
-        if ((kv.pooled_rows > 0 && kv.pooled.size() % (uint64_t) kv.pooled_rows) ||
-            (kv.pooled_rows == 0 && kv.pooled.size() != 0))
-            blocky = false;
-        if (kv.page_size <= 0 || kBlockCells % kv.page_size || kv.cells < n_ids ||
-            (kv.pooled_rows > 0 && kv.pooled_rows < n_ids / ib))
-            blocky = false;
+    } else {
+        // each layer's bytes per cell and per pooled row; whole blocks need every layer's buffers to divide evenly
+        blocky = !img.kv.empty() && kBlockCells % ib == 0;
+        for (size_t i = 0; i < img.kv.size(); ++i) {
+            const ConversationKv& kv = img.kv[i];
+            const ConversationBuffer* b[4] = {&kv.k, &kv.v, &kv.k_scale, &kv.v_scale};
+            for (int k = 0; k < 4; ++k) {
+                rates[i].cell[k] = kv.cells > 0 ? b[k]->size() / (uint64_t) kv.cells : 0;
+                if (kv.cells <= 0 || b[k]->size() % (uint64_t) kv.cells) blocky = false;
+            }
+            rates[i].row = kv.pooled_rows > 0 ? kv.pooled.size() / (uint64_t) kv.pooled_rows : 0;
+            if ((kv.pooled_rows > 0 && kv.pooled.size() % (uint64_t) kv.pooled_rows) ||
+                (kv.pooled_rows == 0 && kv.pooled.size() != 0))
+                blocky = false;
+            if (kv.page_size <= 0 || kBlockCells % kv.page_size || kv.cells < n_ids ||
+                (kv.pooled_rows > 0 && kv.pooled_rows < n_ids / ib))
+                blocky = false;
+        }
     }
     const int64_t nb = blocky ? n_ids / kBlockCells : 0;
     const int64_t tail_from = nb * kBlockCells;
@@ -1467,15 +1542,29 @@ bool ConversationStore::write_job(Job& job, uint64_t& wrote, uint64_t& whole, st
     for (int64_t b = 0; b < nb; ++b) {
         Srcs srcs;
         const int64_t c0 = b * kBlockCells;
-        for (size_t i = 0; i < img.kv.size(); ++i) {
-            const ConversationKv& kv = img.kv[i];
-            const ConversationBuffer* bufs[5] = {&kv.k, &kv.v, &kv.k_scale, &kv.v_scale, &kv.pooled};
-            for (int k = 0; k < 5; ++k) {
-                const ConversationBuffer* buf = bufs[k];
-                const uint64_t unit = k < 4 ? rates[i].cell[k] : rates[i].row;
-                const uint64_t base = unit * (uint64_t) (k < 4 ? c0 : c0 / ib);
-                const uint64_t n = unit * (uint64_t) (k < 4 ? kBlockCells : kBlockCells / ib);
-                add_kv(srcs, kK + k, (uint32_t) i, n, buf, base);
+        if (job.streaming) {
+            // the block's cells are drawn through the one slot, in the section order the file records them
+            if (!job.blocks_source(b, job.slot.data(), job.slot.size(), error)) return false;
+            uint64_t off = 0;
+            for (size_t i = 0; i < img.kv.size(); ++i) {
+                for (int k = 0; k < 5; ++k) {
+                    const uint64_t unit = k < 4 ? rates[i].cell[k] : rates[i].row;
+                    const uint64_t n = unit * (uint64_t) (k < 4 ? kBlockCells : kBlockCells / ib);
+                    add_slot(srcs, kK + k, (uint32_t) i, n, job.slot.data(), off);
+                    off += n;
+                }
+            }
+        } else {
+            for (size_t i = 0; i < img.kv.size(); ++i) {
+                const ConversationKv& kv = img.kv[i];
+                const ConversationBuffer* bufs[5] = {&kv.k, &kv.v, &kv.k_scale, &kv.v_scale, &kv.pooled};
+                for (int k = 0; k < 5; ++k) {
+                    const ConversationBuffer* buf = bufs[k];
+                    const uint64_t unit = k < 4 ? rates[i].cell[k] : rates[i].row;
+                    const uint64_t base = unit * (uint64_t) (k < 4 ? c0 : c0 / ib);
+                    const uint64_t n = unit * (uint64_t) (k < 4 ? kBlockCells : kBlockCells / ib);
+                    add_kv(srcs, kK + k, (uint32_t) i, n, buf, base);
+                }
             }
         }
         Header h;
@@ -1534,10 +1623,13 @@ bool ConversationStore::write_job(Job& job, uint64_t& wrote, uint64_t& whole, st
         const ConversationBuffer* bufs[5] = {&kv.k, &kv.v, &kv.k_scale, &kv.v_scale, &kv.pooled};
         for (int k = 0; k < 5; ++k) {
             const ConversationBuffer* buf = bufs[k];
-            // with no blocks the rates are not needed: the whole buffer is the tail
-            const uint64_t base = nb == 0 ? 0 : (k < 4 ? rates[i].cell[k] * (uint64_t) tail_from
-                                                       : rates[i].row * (uint64_t) (tail_from / ib));
-            const uint64_t n = buf->size() > base ? buf->size() - base : 0;
+            // with no blocks the rates are not needed: the whole buffer is the tail.  A streamed image's buffer holds
+            // the tail alone, so its base is nil; the whole-image one is cut past the blocks.
+            const uint64_t base = job.streaming ? 0
+                : (nb == 0 ? 0 : (k < 4 ? rates[i].cell[k] * (uint64_t) tail_from
+                                        : rates[i].row * (uint64_t) (tail_from / ib)));
+            const uint64_t n = job.streaming ? buf->size()
+                : (buf->size() > base ? buf->size() - base : 0);
             add_kv(srcs, kK + k, (uint32_t) i, n, buf, base);
         }
     }

@@ -21,6 +21,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -43,6 +44,18 @@ struct ConversationStoreBuffer;
 inline bool conversation_queue_takes(uint64_t queued, uint64_t bytes, uint64_t cap) {
     return bytes <= cap && queued <= cap - bytes;
 }
+
+/// One K/V layer's bytes per cell (k, v and their scales) and per pooled row, as the model knows them.  A streamed
+/// write is given these instead of the cells themselves: the full K/V never lives in host memory.
+struct ConversationRate {
+    uint64_t cell[4] = {0, 0, 0, 0};
+    uint64_t row = 0;
+};
+
+/// Fills `dst` (slot_bytes) with one K/V block's payload for a streamed write: every layer's k, v, k_scale, v_scale
+/// cells over the block's range and its pooled rows, in section order (layer 0's k, v and scales, pooled, then the
+/// next layer's, ...).  False with `error` on failure; the store reads the slot after this returns.
+using StreamBlockSource = std::function<bool(int64_t block, uint8_t* dst, uint64_t slot_bytes, std::string& error)>;
 
 class ConversationStore {
 public:
@@ -89,6 +102,13 @@ public:
     /// the images ahead of it.  A caller asks before it copies a conversation off the card.
     bool takes(uint64_t bytes, uint64_t queue_cap) const;
 
+    /// Writes `image` to disk without holding its whole K/V in host memory: the tokens, pictures, checkpoints and
+    /// their states and each layer's K/V tail are in `image`, the block cells are drawn one slot at a time through
+    /// `blocks`, and `rates` gives each layer's bytes per cell and per pooled row.  Produces the same files as `put`
+    /// for the same conversation.  False when the queue is over its byte cap or the image is not valid.
+    bool put_streaming(SavedConversation&& image, std::vector<ConversationRate> rates, StreamBlockSource blocks,
+                       uint64_t queue_cap);
+
     /// Whether an image with these live tokens is stored or queued.
     bool holds(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images, bool cvec) const;
 
@@ -112,6 +132,7 @@ private:
     };
     void writer();
     bool write_job(Job& job, uint64_t& wrote, uint64_t& whole, std::string& error);
+    void admit_locked(std::shared_ptr<Job> job, uint64_t bytes);   ///< drops what it supersedes, adds the entry, queues it
     Entry* find_entry_locked(const Match& m) const;
     void evict_locked();
     void drop_locked(size_t index);

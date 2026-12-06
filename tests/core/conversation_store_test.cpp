@@ -161,6 +161,106 @@ void remove_dir(const std::string& dir) {
         for (const auto& f : left) basalt::platform::remove_file(dir + "/" + f.name);
     basalt::platform::remove_file(dir);
 }
+
+// put_streaming writes the same files as put for the same conversation: the block cells drawn one slot at a time
+// through the source, the tail and the small parts in the image, the rates given instead of read off the buffers.
+// Byte-for-byte, so the reader, the dedup keys and the on-disk store see no difference.
+void streamed_parity(const std::string& dir, uint64_t id) {
+    std::vector<int32_t> ids(10000);
+    for (size_t i = 0; i < ids.size(); ++i) ids[i] = (int32_t) (i * 7 + 3);
+    const SavedConversation src = image(ids, {2048, 4096, 5000});
+    const int64_t ib = 4;
+    // the rates the whole-image path reads off the buffers, handed to the streamed one instead
+    std::vector<ConversationRate> rates(src.kv.size());
+    for (size_t i = 0; i < src.kv.size(); ++i) {
+        const ConversationKv& f = src.kv[i];
+        rates[i].cell[0] = f.k.size() / (uint64_t) f.cells;
+        rates[i].cell[1] = f.v.size() / (uint64_t) f.cells;
+        rates[i].cell[2] = f.k_scale.size() / (uint64_t) f.cells;
+        rates[i].cell[3] = f.v_scale.size() / (uint64_t) f.cells;
+        rates[i].row = f.pooled_rows > 0 ? f.pooled.size() / (uint64_t) f.pooled_rows : 0;
+    }
+    // the streamed image: the same small parts, every layer's buffers cut to the tail past the whole blocks
+    const int64_t tail_from = (int64_t) (ids.size() / 4096) * 4096;
+    SavedConversation streamed = src;
+    for (size_t i = 0; i < src.kv.size(); ++i) {
+        const ConversationBuffer* bufs[5] = {&src.kv[i].k, &src.kv[i].v, &src.kv[i].k_scale, &src.kv[i].v_scale,
+                                             &src.kv[i].pooled};
+        ConversationBuffer* to[5] = {&streamed.kv[i].k, &streamed.kv[i].v, &streamed.kv[i].k_scale,
+                                     &streamed.kv[i].v_scale, &streamed.kv[i].pooled};
+        for (int j = 0; j < 5; ++j) {
+            const uint64_t unit = j < 4 ? rates[i].cell[j] : rates[i].row;
+            const uint64_t base = j < 4 ? unit * (uint64_t) tail_from : unit * (uint64_t) (tail_from / ib);
+            const uint64_t n = bufs[j]->size() > base ? bufs[j]->size() - base : 0;
+            std::vector<uint8_t> tmp(n);
+            CHECK(n == 0 || bufs[j]->read(tmp.data(), base, n));
+            to[j]->resize_for_overwrite(n);
+            to[j]->visit(0, n, [&](uint8_t* q, size_t c, size_t at) { std::memcpy(q, tmp.data() + at, c); return true; });
+        }
+    }
+    // the block source: each block's cells in the section order the file records them, as the GPU side draws them
+    const std::vector<ConversationKv>* kv = &src.kv;
+    StreamBlockSource source = [kv, rates, ib](int64_t b, uint8_t* dst, uint64_t, std::string& error) -> bool {
+        const int64_t c0 = b * 4096;
+        uint64_t off = 0;
+        for (size_t i = 0; i < kv->size(); ++i) {
+            const ConversationBuffer* bufs[5] = {&(*kv)[i].k, &(*kv)[i].v, &(*kv)[i].k_scale, &(*kv)[i].v_scale,
+                                                 &(*kv)[i].pooled};
+            for (int k = 0; k < 5; ++k) {
+                const uint64_t unit = k < 4 ? rates[i].cell[k] : rates[i].row;
+                const uint64_t base = unit * (uint64_t) (k < 4 ? c0 : c0 / ib);
+                const uint64_t n = unit * (uint64_t) (k < 4 ? 4096 : 4096 / ib);
+                if (!bufs[k]->read(dst + off, base, n)) { error = "block source read"; return false; }
+                off += n;
+            }
+        }
+        return true;
+    };
+    const std::string dirA = dir + "-whole", dirB = dir + "-streamed";
+    {
+        ConversationStore st;
+        st.set_row_cells(ib);
+        std::string err;
+        CHECK(st.open(dirA, id, 1ull << 30, err));
+        SavedConversation copy = src;
+        CHECK(st.put(std::move(copy), 1ull << 30));
+        st.flush();
+        CHECK(st.stats().written == 1);
+    }
+    {
+        ConversationStore st;
+        st.set_row_cells(ib);
+        std::string err;
+        CHECK(st.open(dirB, id, 1ull << 30, err));
+        CHECK(st.put_streaming(std::move(streamed), rates, source, 1ull << 30));
+        st.flush();
+        CHECK(st.stats().written == 1);
+    }
+    auto read_dir = [](const std::string& d) {
+        std::map<std::string, std::vector<uint8_t>> m;
+        std::vector<basalt::platform::DirFile> files;
+        if (basalt::platform::list_files(d, files))
+            for (const auto& f : files) {
+                std::vector<uint8_t> buf(f.bytes);
+                const int fd = basalt::platform::open_fd_utf8(d + "/" + f.name);
+                if (fd >= 0) {
+                    if (!buf.empty()) basalt::platform::pread_all(fd, buf.data(), buf.size(), 0);
+                    basalt::platform::close_fd(fd);
+                }
+                m[f.name] = std::move(buf);
+            }
+        return m;
+    };
+    const std::map<std::string, std::vector<uint8_t>> a = read_dir(dirA), b = read_dir(dirB);
+    CHECK(a.size() == b.size());
+    for (const auto& [name, bytes] : a) {
+        const auto it = b.find(name);
+        CHECK(it != b.end());
+        if (it != b.end()) CHECK(it->second == bytes);
+    }
+    remove_dir(dirA);
+    remove_dir(dirB);
+}
 }  // namespace
 
 // A model with compressed caches: its layers hold rows of `page_size` cells, no scales or pooled rows, and only one
@@ -917,6 +1017,9 @@ int main() {
         CHECK(st2.best(qb.data(), qb.size(), {}, true).tokens == 0);
         remove_dir(dir7);
     }
+
+    // put_streaming reproduces put's files byte for byte (the streamed-park write path)
+    streamed_parity(dir, id);
     std::vector<basalt::platform::DirFile> left;
     if (basalt::platform::list_files(dir, left))
         for (const auto& f : left) basalt::platform::remove_file(dir + "/" + f.name);
