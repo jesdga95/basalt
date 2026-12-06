@@ -275,21 +275,21 @@ class ConvertTest(unittest.TestCase):
         self.assertFalse((self.t / "out.basalt").exists())
         self.assertFalse((self.t / "out.basalt.partial").exists())
 
-    # A MACaQ GGUF holds weights in a rotated basis (per-input-channel scale and a block Hadamard) that the engine
-    # does not apply: a pack built from it would load and serve wrong results. The converter refuses the source (#333).
-    def assert_macaq_refused(self, path):
+    # Non-standard GGUFs carrying unrecognized metadata namespaces or expert sidecar tensors (e.g. rotated-basis
+    # formats like MACaQ) are refused rather than silently converted into a pack that serves wrong results (#333).
+    def assert_unsupported_refused(self, path, expected_fragment):
         with self.assertRaises(SystemExit) as cm:
             convert.convert(self.args(gguf=[str(path)]))
-        self.assertIn("MACaQ", str(cm.exception))
+        self.assertIn(expected_fragment, str(cm.exception))
         self.assertFalse((self.t / "out.basalt").exists())
 
-    def test_macaq_hadamard_metadata_is_refused(self):
+    def test_unsupported_metadata_namespace_is_refused(self):
         self.writer.add("macaq.hadamard_block", 64, "u32")
-        self.assert_macaq_refused(self.writer.write(self.t / "macaq-00001-of-00001.gguf"))
+        self.assert_unsupported_refused(self.writer.write(self.t / "macaq-00001-of-00001.gguf"), "unsupported GGUF metadata")
 
-    def test_macaq_pre_scale_tensors_are_refused(self):
+    def test_unsupported_expert_tensor_is_refused(self):
         self.writer.add_f32("blk.0.ffn_gate_exps.pre_scale", np.ones((N_EXPERT, 8), dtype=np.float32))
-        self.assert_macaq_refused(self.writer.write(self.t / "macaq-00001-of-00001.gguf"))
+        self.assert_unsupported_refused(self.writer.write(self.t / "macaq-00001-of-00001.gguf"), "unsupported expert tensor")
 
     def test_draft_vocab_needs_the_drafter(self):
         (self.t / "dv.bin").write_bytes(np.array([0, 1], dtype="<i4").tobytes())
