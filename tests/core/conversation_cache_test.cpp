@@ -630,6 +630,8 @@ int run_conversation_cache_test() {
         calls = 0;
         shed = cache.evict_until_fits([&] { return ++calls >= 2; });
         check(shed == 1 && cache.slot_size() == 1 && cache.size() == 1, "slot-shed: a budgeted park goes before a slot's");
+    }
+    {
         // Value eviction: among the budgeted parks the one expected to save the least prefill per MiB of RAM kept
         // leaves first. The dense one (13 tokens in ~1 MiB) stays, the sparse one (3 tokens in ~30 MiB) leaves.
         const size_t one = 1u << 20;
@@ -685,8 +687,8 @@ int run_conversation_cache_test() {
         check(cache.best(std::vector<int32_t>{4, 5, 6, 7}, {}, true).tokens == 0, "hits: the dense one left");
     }
     {
-        // Slot entries keep the oldest-first rule even under the value policy: the oldest slot park leaves, not
-        // the least valuable one.
+        // The value policy picks among slot parks too: once max(keep, slots) is reached, the least valuable park
+        // leaves instead of the oldest, so a dense conversation parked long ago outlives a sparse one parked since.
         const size_t one = 1u << 20;
         ConversationCache cache(40 * one, 2, true);
         auto made = [](std::initializer_list<int32_t> ids, size_t state_bytes) {
@@ -698,11 +700,12 @@ int run_conversation_cache_test() {
         };
         cache.put_slot(made({1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}, one), 1);
         cache.put_slot(made({17, 18, 19}, 10 * one), 1);
-        check(cache.size() == 2, "slot rule: both parked");
+        check(cache.size() == 2, "slot value: both parked");
         cache.put_slot(made({20, 21}, one), 1);
-        check(cache.evictions() == 1, "slot rule: exactly one shed");
-        check(cache.best(std::vector<int32_t>{17, 18, 19, 20}, {}, true).tokens == 3, "slot rule: the sparse slot survived");
-        check(cache.best(std::vector<int32_t>{1, 2, 3}, {}, true).tokens == 0, "slot rule: the oldest slot left");
+        check(cache.evictions() == 1, "slot value: exactly one shed");
+        check(cache.best(std::vector<int32_t>{17, 18, 19, 20}, {}, true).tokens == 0, "slot value: the sparse slot left");
+        std::vector<int32_t> dense{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 99};
+        check(cache.best(dense, {}, true).tokens == 16, "slot value: the dense old slot survived");
     }
     std::printf("conversation_cache_test: %d checks passed\n", checks);
     return 0;
