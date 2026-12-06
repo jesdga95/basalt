@@ -292,6 +292,42 @@ static bool confines_workers_to(cpu::PoolAffinity affinity, const char* label) {
     return true;
 }
 
+// --host-affinity pins the host thread - the one constructing the pool - to that class on a hybrid CPU.  The workers
+// are left unpinned (All affinity), so the class list names exactly one thread: the host.  A non-hybrid CPU has one
+// class, and there the host stays with the OS.
+static bool pins_host_to(cpu::HostAffinity host_affinity, const std::vector<int>& original, const char* label) {
+    const auto topo = cpu::detect_cpu_topology(true, cpu::PoolAffinity::All);
+    if (!topo.is_hybrid) {
+        std::printf("SKIP %s host pinning: the CPU is not hybrid\n", label);
+        return true;
+    }
+    const std::vector<int> expected = host_affinity == cpu::HostAffinity::PCores ? topo.p_cpus : topo.e_cpus;
+    if (expected.empty()) {
+        std::printf("SKIP %s host pinning: no core of that class is allowed\n", label);
+        return true;
+    }
+    std::vector<int> allowed;
+    if (!get_affinity(allowed)) return false;
+    if (allowed == expected) {
+        std::printf("SKIP %s host pinning: the process may run on that class only\n", label);
+        return true;
+    }
+    const std::string list = cpu_list_string(expected);
+    {
+        cpu::ExpertPool pool(2, cpu::PoolAffinity::All, host_affinity);
+        const int pinned = count_threads_with_list(list);
+        if (pinned != 1) {
+            std::fprintf(stderr,
+                         "affinity test: %s host affinity left %d threads on %s, expected the host thread alone\n",
+                         label, pinned, list.c_str());
+            return false;
+        }
+    }
+    std::printf("%s host pinning: the host thread confined to %s\n", label, list.c_str());
+    // The pin outlives the pool; hand the thread its original mask back so the checks that follow see the full set.
+    return set_affinity(original);
+}
+
 int main(int argc, char** argv) {
     bool require_high = false;
     for (int i = 1; i < argc; ++i) {
@@ -321,12 +357,14 @@ int main(int argc, char** argv) {
 
     const bool ok = confines_workers_to(cpu::PoolAffinity::ECores, "e-cores") &&
                     confines_workers_to(cpu::PoolAffinity::PCores, "p-cores") &&
+                    pins_host_to(cpu::HostAffinity::ECores, allowed, "e-cores") &&
+                    pins_host_to(cpu::HostAffinity::PCores, allowed, "p-cores") &&
                     topology_under_masks(allowed, require_high) && topology_core_classes();
     const bool restored = original.restore() && expect_affinity(allowed, "final original affinity cleanup");
     if (!ok || !restored) return 1;
 
-    std::printf("affinity test: e-cores and p-cores pinning, topology under full, sparse and high-CPU masks, and "
-                "cleanup checks passed (%zu allowed CPUs)\n",
+    std::printf("affinity test: e-cores and p-cores pinning, host pinning, topology under full, sparse and high-CPU "
+                "masks, and cleanup checks passed (%zu allowed CPUs)\n",
                 allowed.size());
     return 0;
 }

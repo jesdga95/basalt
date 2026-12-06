@@ -48,6 +48,9 @@ always wins. It prints one `[server] auto` line, where `ram-experts` is the `res
 | `pool-affinity` | `auto`. Given: `all`, `p-cores` (a hybrid CPU's P-cores less the host's) or `e-cores` (its E-cores less one); p-cores and e-cores pin the workers to that class, the host keeping a P-core |
 | `pool-workers` | physical cores minus the host thread; on hybrid CPUs, P-cores minus one plus half the E-cores |
 
+`--host-affinity` is not automatic: `p-cores` or `e-cores` pins the host thread - the one driving the expert pool - to
+that class of cores on a hybrid CPU. Not set, the host thread floats and the OS places it.
+
 ## Server
 
 Command line `--name`; the Where column says which config block takes it.

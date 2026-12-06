@@ -18,6 +18,13 @@ enum class CpuAffinity {
     All,       ///< The default: one worker per physical core in the OS's order, without hybrid distinction
 };
 
+/// Which class of cores the host thread - the one driving the expert pool - is pinned to (--host-affinity).
+enum class HostAffinity {
+    None,      ///< The default: the host thread floats, and the OS places it
+    PCores,    ///< Hybrid: pin the host thread to the performance cores
+    ECores,    ///< Hybrid: pin the host thread to the efficient cores
+};
+
 struct CpuTopology {
     bool is_hybrid = false;
     int p_cores = 0;                ///< Physical performance cores
@@ -25,6 +32,8 @@ struct CpuTopology {
     int e_cores = 0;                ///< Efficient cores
     std::vector<int> worker_cores;  ///< Ordered CPU IDs, one per physical core unless the affinity adds siblings
     int host_core = -1;             ///< Logical core reserved for host thread
+    std::vector<int> p_cpus;        ///< Every allowed logical CPU of the performance cores (hybrid CPUs only)
+    std::vector<int> e_cpus;        ///< Every allowed logical CPU of the efficient cores (hybrid CPUs only)
 };
 
 /// The processors this process may run on, one per physical core (SMT siblings share a core's load/store bandwidth),
@@ -51,6 +60,9 @@ std::vector<std::vector<int>> cpu_l3_groups();
 
 /// Pins `th` to the listed logical processors. False on failure or where the OS does not expose per-set pinning.
 bool pin_thread_to_cpus(std::thread& th, const std::vector<int>& cpus);
+
+/// Pins the calling thread to the listed logical processors, as above.
+bool pin_current_thread_to_cpus(const std::vector<int>& cpus);
 
 /// The logical processor the calling thread is running on, or -1 when unknown.
 int current_cpu();

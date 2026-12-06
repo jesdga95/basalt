@@ -79,6 +79,17 @@ int main() {
     if (all.is_hybrid) {
         check(all.p_cores > 0 && all.e_cores > 0, "a hybrid processor has cores of both classes");
         check(all.p_cores + all.e_cores == (int) all.worker_cores.size(), "and the two classes add up to its cores");
+        // The class CPU lists name every allowed logical CPU of each class - --host-affinity pins the host to one.
+        check(all.p_cpus.size() == (size_t) all.p_threads,
+              "the performance-class list carries every allowed logical CPU of its class");
+        check(all.e_cpus.size() >= (size_t) all.e_cores, "the efficient-class list names their cores");
+        std::vector<int> sorted_e = all.e_cpus;
+        std::sort(sorted_e.begin(), sorted_e.end());
+        int shared = 0;
+        for (int c : all.p_cpus) shared += std::binary_search(sorted_e.begin(), sorted_e.end(), c) ? 1 : 0;
+        check(shared == 0, "and the two class CPU lists are disjoint");
+    } else {
+        check(all.p_cpus.empty() && all.e_cpus.empty(), "a non-hybrid processor leaves the class CPU lists empty");
     }
     // An x86 kernel names a hybrid processor's classes in its two hybrid PMUs' CPU lists (it has no cpu_capacity):
     // where this process may run on CPUs of both lists, the topology must say hybrid.

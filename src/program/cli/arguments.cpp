@@ -102,6 +102,16 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
                 return 2;
             }
         }
+        else if (a == "--host-affinity") {
+            const std::string v = next("--host-affinity");
+            if (v == "p-cores" || v == "pcores") o.host_affinity = basalt::kernels::cpu::HostAffinity::PCores;
+            else if (v == "e-cores" || v == "ecores") o.host_affinity = basalt::kernels::cpu::HostAffinity::ECores;
+            else {
+                basalt::log::error("basalt generate",
+                    "unknown --host-affinity value '%s' (expected p-cores or e-cores)", v.c_str());
+                return 2;
+            }
+        }
         else parsed = false;
         // The chain continues in a second statement: the compiler limits how deeply `else if` blocks may nest.
         if (!parsed) {

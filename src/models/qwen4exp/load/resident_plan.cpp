@@ -37,7 +37,7 @@ int resident_plan(Context& context) {
         std::vector<std::pair<int32_t, int32_t>> no_held, no_only;
         uint64_t no_only_bytes = 0;
         auto no_peer = []() -> int { return 0; };
-        auto& pool = pool_store.emplace(1, basalt::kernels::cpu::PoolAffinity::All);
+        auto& pool = pool_store.emplace(1, basalt::kernels::cpu::PoolAffinity::All, o.host_affinity);
         drive.d.pool = &pool;
         context.measure_pinned_share = no_share;
         context.lend_pct_for_share = []() -> int64_t { return 90; };
@@ -276,7 +276,7 @@ int resident_plan(Context& context) {
             if (o.serve) { std::printf("%s\n", line.c_str()); std::fflush(stdout); }
             else basalt::log::info("basalt generate", "%s", line.c_str());
         }
-        auto& pool = pool_store.emplace(plan.pool_workers, affinity);
+        auto& pool = pool_store.emplace(plan.pool_workers, affinity, o.host_affinity);
         if (pool.is_hybrid() && pool.affinity() != cpu::PoolAffinity::All) {
             const char* aff_str = pool.affinity() == cpu::PoolAffinity::PCores    ? "p-cores"
                                   : pool.affinity() == cpu::PoolAffinity::ECores  ? "e-cores"

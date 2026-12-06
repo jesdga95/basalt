@@ -116,8 +116,8 @@ void ExpertPool::diag(std::FILE* f) const {
     std::fprintf(f, " for %lld ms\n", (long long) (now_ms() - hstate_ms_.load()));
 }
 
-ExpertPool::ExpertPool(int n_workers, PoolAffinity affinity)
-    : affinity_(affinity), topo_(detect_cpu_topology(true, affinity)) {
+ExpertPool::ExpertPool(int n_workers, PoolAffinity affinity, HostAffinity host_affinity)
+    : affinity_(affinity), host_affinity_(host_affinity), topo_(detect_cpu_topology(true, affinity)) {
     n_ = n_workers;
     if (n_ < 1) n_ = 1;
     active_.store(n_);
@@ -140,6 +140,14 @@ ExpertPool::ExpertPool(int n_workers, PoolAffinity affinity)
             if (!basalt::platform::pin_thread_to_cpus(threads_[(size_t) i], topo_.worker_cores))
                 basalt::log::warn("basalt", "expert pool: cannot pin worker %d to %s", i, where);
         }
+    }
+    // --host-affinity pins this thread - the host loop's - to its class on a hybrid CPU, leaving the other class to
+    // the workers.  A non-hybrid CPU has one class, so there the host stays with the OS, as the workers do.
+    if (topo_.is_hybrid && host_affinity_ != HostAffinity::None) {
+        const std::vector<int>& cpus = host_affinity_ == HostAffinity::PCores ? topo_.p_cpus : topo_.e_cpus;
+        const char* where = host_affinity_ == HostAffinity::PCores ? "the P-cores" : "the efficient cores";
+        if (!basalt::platform::pin_current_thread_to_cpus(cpus))
+            basalt::log::warn("basalt", "expert pool: cannot pin the host thread to %s", where);
     }
 }
 

@@ -140,8 +140,10 @@ CpuTopology detect_cpu_topology(bool skip_first, CpuAffinity affinity) {
             if (c.efficiency == max_eff) {
                 topo.p_cores++;
                 topo.p_threads += (int) c.lps.size();
+                for (int lp : c.lps) topo.p_cpus.push_back(lp);
             } else {
                 topo.e_cores++;
+                for (int lp : c.lps) topo.e_cpus.push_back(lp);
             }
         }
     } else {
@@ -236,8 +238,11 @@ std::vector<std::vector<int>> cpu_l3_groups() {
     return groups;
 }
 
-bool pin_thread_to_cpus(std::thread& th, const std::vector<int>& cpus) {
-    if (!th.joinable() || cpus.empty() || cpus.front() < 0) return false;
+namespace {
+// The GROUP_AFFINITY naming `cpus`: one processor group, every listed logical processor in it. False when the list is
+// empty, names a processor outside a group, or spans groups.
+bool group_affinity_for(const std::vector<int>& cpus, GROUP_AFFINITY* out) {
+    if (cpus.empty() || cpus.front() < 0) return false;
     const int group = cpus.front() / 64;
     if (group >= GetActiveProcessorGroupCount()) return false;
     GROUP_AFFINITY affinity{};
@@ -246,7 +251,22 @@ bool pin_thread_to_cpus(std::thread& th, const std::vector<int>& cpus) {
         if (cpu < 0 || cpu / 64 != group) return false;
         affinity.Mask |= KAFFINITY(1) << (cpu % 64);
     }
+    *out = affinity;
+    return true;
+}
+}  // namespace
+
+bool pin_thread_to_cpus(std::thread& th, const std::vector<int>& cpus) {
+    if (!th.joinable()) return false;
+    GROUP_AFFINITY affinity{};
+    if (!group_affinity_for(cpus, &affinity)) return false;
     return SetThreadGroupAffinity(th.native_handle(), &affinity, nullptr) != 0;
+}
+
+bool pin_current_thread_to_cpus(const std::vector<int>& cpus) {
+    GROUP_AFFINITY affinity{};
+    if (!group_affinity_for(cpus, &affinity)) return false;
+    return SetThreadGroupAffinity(GetCurrentThread(), &affinity, nullptr) != 0;
 }
 
 int current_cpu() {
@@ -390,8 +410,10 @@ CpuTopology detect_cpu_topology(bool skip_first, CpuAffinity affinity) {
             if (cl.cap > mid_cap) {
                 if (!cl.is_sibling) topo.p_cores++;
                 topo.p_threads++;
+                topo.p_cpus.push_back(cl.cpu);
             } else {
                 if (!cl.is_sibling) topo.e_cores++;
+                topo.e_cpus.push_back(cl.cpu);
             }
         }
     } else {
@@ -511,6 +533,14 @@ bool pin_thread_to_cpus(std::thread& th, const std::vector<int>& cpus) {
     CPU_ZERO(&set);
     for (int c : cpus) CPU_SET(c, &set);
     return pthread_setaffinity_np(th.native_handle(), sizeof set, &set) == 0;
+}
+
+bool pin_current_thread_to_cpus(const std::vector<int>& cpus) {
+    if (cpus.empty()) return false;
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    for (int c : cpus) CPU_SET(c, &set);
+    return pthread_setaffinity_np(pthread_self(), sizeof set, &set) == 0;
 }
 
 int current_cpu() { return sched_getcpu(); }

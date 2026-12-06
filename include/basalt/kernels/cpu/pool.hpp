@@ -51,6 +51,8 @@ struct ExpertJobMulti {
 /// How worker threads are allocated across physical/logical CPU cores.  `All` uses every core and is the default; the
 /// hybrid-aware ones are opt-in (--pool-affinity auto|p-cores|e-cores).
 using PoolAffinity = platform::CpuAffinity;
+/// Which class of cores the host thread (the one constructing and driving the pool) is pinned to: --host-affinity.
+using HostAffinity = platform::HostAffinity;
 using CpuTopology = platform::CpuTopology;
 
 using platform::detect_cpu_topology;
@@ -80,8 +82,10 @@ public:
     /// owns one `ExpertScratch`, so nothing in the token path allocates.
     ///
     /// The host thread joins the drain: `run()` claims jobs itself instead of spinning on `done_`, so the pool uses
-    /// every core.
-    explicit ExpertPool(int n_workers, PoolAffinity affinity = PoolAffinity::All);
+    /// every core.  It is the thread constructing the pool; `host_affinity` pins it to a core class on a hybrid CPU
+    /// (--host-affinity), leaving it to the OS otherwise.
+    explicit ExpertPool(int n_workers, PoolAffinity affinity = PoolAffinity::All,
+                        HostAffinity host_affinity = HostAffinity::None);
     /// The watchdog's view of the pool: the batch, the counters, every thread's state.
     void diag(std::FILE* f) const;
     ~ExpertPool();
@@ -303,6 +307,7 @@ private:
     std::chrono::steady_clock::time_point pend_t0_{};
     std::vector<SplitBufMulti> split_multi_;
     PoolAffinity affinity_ = PoolAffinity::All;
+    HostAffinity host_affinity_ = HostAffinity::None;
     CpuTopology topo_;
 };
 

@@ -40,6 +40,8 @@ struct CommonOptions {
     int pool_workers = 0;         ///< >0 = the user's worker count; otherwise the start-up pick
     /// The pool's core layout; the start-up pick unless given
     basalt::kernels::cpu::PoolAffinity pool_affinity = basalt::kernels::cpu::PoolAffinity::Auto;
+    /// --host-affinity: the core class the host thread (the one driving the pool) is pinned to; None leaves it to the OS
+    basalt::kernels::cpu::HostAffinity host_affinity = basalt::kernels::cpu::HostAffinity::None;
     /// CS-T `--resident-budget-gib N`: the resident mode with a RAM budget - the N GiB of experts the GPU cache does
     /// not hold that the expert profile ranks hottest are copied into RAM, the rest are read from the files in place
     /// (the GGUF shards when the model file has no experts section).  0 = the whole complement (--resident-experts).
