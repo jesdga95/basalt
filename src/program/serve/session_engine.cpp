@@ -306,6 +306,64 @@ public:
         return idle;
     }
 
+    // Streamed-park tallies: conversations streamed to disk when the RAM tier refused, and dropped when the
+    // windowed gate or the disk queue refused the transfer.  Commit 6 reports these.
+    uint64_t stream_parked = 0, stream_drops = 0;
+
+    // The outcome of streaming an idle conversation's K/V to the disk tier.
+    enum class StreamPark { streamed, refused, unsupported };
+
+    // Streams an idle conversation to the disk tier in block-sized pieces: the whole image is never materialised
+    // in host RAM, only its small parts, its tail, and one block slot at a time.  The windowed gate admits it
+    // only while that footprint fits the free space above the floor; refused then, and the conversation is
+    // dropped (a cold re-prefill on its return) rather than force the engine under its own floor.  `unsupported`
+    // when the model cannot stream its cells, so the conversation stays in VRAM as before.
+    StreamPark stream_park_idle(int b, std::vector<int32_t>& ids, std::vector<ImgKey>& imgs,
+                                std::vector<ConvCheckpoint>& cks, bool cvec, int64_t positions, uint64_t floor,
+                                const std::string& who, uint64_t& bytes_out) {
+        bytes_out = 0;
+        basalt::core::SavedConversation image;
+        std::vector<basalt::core::ConversationRate> rates;
+        basalt::core::StreamBlockSource blocks;
+        image.live.ids = ids;
+        image.live.imgs = imgs;
+        state_refused = false;
+        basalt::model::Result r = save_running_now(image.live.state_a, positions);
+        if (!r.ok()) {
+            basalt::log::warn("basalt serve", "%s's idle conversation is not streamed: %s", who.c_str(), r.message.c_str());
+            return StreamPark::refused;
+        }
+        r = session().save_cells_streaming(image.kv, rates, blocks, positions, basalt::core::kConversationBlockCells);
+        if (!r.ok()) {
+            if (r.status == basalt::model::Status::NotImplemented) return StreamPark::unsupported;
+            basalt::log::warn("basalt serve", "%s's idle conversation is not streamed: %s", who.c_str(), r.message.c_str());
+            return StreamPark::refused;
+        }
+        image.checkpoints = std::move(cks);
+        image.cvec = cvec;
+        if (b == 0 && slot0_solo() && solo_cvec() == cvec) {
+            merge_prefix_checkpoints(
+                solo_checks(), image.checkpoints, ids, imgs,
+                [this](const std::vector<ImgKey>& m, int64_t l) { return imgs_below(m, l); },
+                [](const int32_t* a, size_t n_ids, const int32_t* d) {
+                    return basalt::core::conversation_ids_equal(a, n_ids, d);
+                });
+        }
+        // The windowed gate: the park's host RAM is the small parts and the tail in the image plus the one block
+        // slot a block is drawn through.  Admitted only while it fits the free space above the floor.
+        const uint64_t slot = basalt::core::conversation_block_payload_bytes(rates, image.kv, session().disk_row_cells());
+        const uint64_t footprint = image.bytes() + slot;
+        bytes_out = image.bytes();
+        if (!admit_parking(footprint, floor, "stream park", (size_t) positions, footprint)) return StreamPark::refused;
+        if (!disk.put_streaming(std::move(image), std::move(rates), std::move(blocks), kDiskQueueCap)) {
+            basalt::log::warn("basalt serve", "%s's idle conversation was not streamed to disk: the disk queue is over "
+                              "its cap", who.c_str());
+            return StreamPark::refused;
+        }
+        disk.flush();   // the blocks are on disk before the VRAM they were drawn from is trimmed
+        return StreamPark::streamed;
+    }
+
     // Move an idle elastic-KV session's conversation out of VRAM (to RAM, or disk if already stored) and trim its KV to base.
     bool park_idle_slot(int b) {
         ckd_finish();
@@ -335,14 +393,30 @@ public:
         const bool to_ram = keep && conversations->enabled() && capture_admit_shedding(cell_est, floor);
         const bool on_disk = keep && !to_ram && disk.enabled() && positions >= disk_min_floor() &&
                              disk_has(ids, imgs, cks, cvec);
+        bool streamed = false, stream_dropped = false;
+        uint64_t stream_bytes = 0;
         if (!to_ram && !on_disk && keep) {
-            double& noted = b >= 0 ? bs[(size_t) b].park_noted : solo_park_noted;
-            const double since = b >= 0 ? bs[(size_t) b].idle_busy : solo_idle_busy;
-            if (noted != since)
-                basalt::log::info("basalt serve", "%s's idle conversation stays in VRAM: %zu MiB do not fit in RAM above "
-                                  "the %llu MiB floor", who.c_str(), cell_est >> 20, (unsigned long long) (floor >> 20));
-            noted = since;
-            return false;
+            // The RAM tier refused the whole image.  Leaving it in VRAM is what blocks the next prefill (#1559):
+            // when the disk tier can take it, stream it there in block-sized pieces instead -- the whole image
+            // never lands in host RAM, only its small parts, its tail, and one block slot at a time.
+            StreamPark sp = StreamPark::unsupported;
+            if (disk.enabled() && positions >= disk_min_tokens())
+                sp = stream_park_idle(b, ids, imgs, cks, cvec, positions, floor, who, stream_bytes);
+            if (sp == StreamPark::streamed) {
+                streamed = true;
+                ++stream_parked;
+            } else if (sp == StreamPark::refused) {
+                stream_dropped = true;   // the gate or the disk queue refused: free the VRAM, cold re-prefill on return
+                ++stream_drops;
+            } else {
+                double& noted = b >= 0 ? bs[(size_t) b].park_noted : solo_park_noted;
+                const double since = b >= 0 ? bs[(size_t) b].idle_busy : solo_idle_busy;
+                if (noted != since)
+                    basalt::log::info("basalt serve", "%s's idle conversation stays in VRAM: %zu MiB do not fit in RAM above "
+                                      "the %llu MiB floor", who.c_str(), cell_est >> 20, (unsigned long long) (floor >> 20));
+                noted = since;
+                return false;
+            }
         }
 
         size_t bytes = 0;
@@ -391,6 +465,8 @@ public:
         char where[64];
         if (!has_conv) std::snprintf(where, sizeof where, "uncached");
         else if (to_ram) std::snprintf(where, sizeof where, "to RAM (%.0f MiB)", (double) bytes / 1048576.0);
+        else if (streamed) std::snprintf(where, sizeof where, "streamed to disk (%.0f MiB)", (double) stream_bytes / 1048576.0);
+        else if (stream_dropped) std::snprintf(where, sizeof where, "dropped, the streamed park was refused");
         else if (on_disk) std::snprintf(where, sizeof where, "kept on disk only");
         else std::snprintf(where, sizeof where, "dropped, below the %d token minimum", o.conversation_cache_min_tokens);
         basalt::log::info("basalt serve", "%s's idle conversation, %lld tokens, %s in %.0f ms: %lld KV cells back",

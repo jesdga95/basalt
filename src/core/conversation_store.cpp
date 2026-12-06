@@ -51,7 +51,7 @@ constexpr uint64_t kStage = 8ull << 20;    // one write
 constexpr uint64_t kPiece = 4ull << 20;    // one read
 constexpr int kReaders = 8;                // reads in flight
 constexpr uint64_t kSpaceFloor = 4ull << 30;   // a write leaves this much of the volume free
-constexpr int64_t kBlockCells = 4096;      // K/V cells per block file
+constexpr int64_t kBlockCells = kConversationBlockCells;   // K/V cells per block file
 constexpr int64_t kOrphanAge = 60;         // seconds: a younger unreferenced file may be another process's write
 constexpr int kTurnStates = 3;             // turn-end states a stored conversation keeps beside its root
 constexpr int64_t kLiveSlack = 4096;       // a live end at most this far past the last checkpoint is stored as of it
@@ -1227,6 +1227,11 @@ uint64_t block_payload_bytes(const std::vector<ConversationRate>& rates, const s
 }
 
 }  // namespace
+
+uint64_t conversation_block_payload_bytes(const std::vector<ConversationRate>& rates,
+                                          const std::vector<ConversationKv>& kv, int64_t ib) {
+    return block_payload_bytes(rates, kv, ib);
+}
 
 bool ConversationStore::put(SavedConversation&& image, uint64_t queue_cap) {
     if (!open_ || image.live.ids.empty() || !image.stage_images.empty()) return false;
