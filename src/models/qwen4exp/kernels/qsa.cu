@@ -726,6 +726,7 @@ void indexer_key_append(const float* raw, const int32_t* pos_dev, int32_t pos_ba
     if (pos_dev == nullptr) fail("indexer_key_append: pos_dev is null");
     if (b.tail == nullptr || b.dead == nullptr || b.pooled == nullptr || b.block_pos == nullptr)
         fail("indexer_key_append: the indexer buffers are not all set (tail/dead/pooled/block_pos)");
+    if (b.pooled_stride != s.idx_dim) fail("indexer_key_append: the reference append reads contiguous pooled rows");
     const int threads = (int) s.idx_dim;
     const size_t smem = (size_t) s.idx_dim * sizeof(double);
     // **ONE LAUNCH, NO HOST BRANCH ON THE POSITION.**  The completion rotation is inside the kernel now.  The

@@ -125,6 +125,7 @@ struct PleReader::Impl {
     std::mutex ram_mu;
     bool ram_mode = false;
     bool locked = false;
+    std::thread collapse_thread;   // gives a table filled on base pages its huge pages, off the load's path
     uint64_t table_offset = 0;
     uint64_t n_rows = 0;
     uint32_t row_bytes = ROW_BYTES;
@@ -583,6 +584,21 @@ struct PleReader::Impl {
                 basalt::log::warn("basalt", "PLE table lock incomplete (%s): anonymous pages remain resident but unlocked",
                                   lr.note.c_str());
             }
+            // The fill ran on base pages when the kernel's defrag policy would have stalled it on compaction; every
+            // token's row gathers read this table, so the pages are collapsed once it is in, while the engine starts.
+            if (platform::hugepage_hint_withheld()) {
+                void* region = ram_region;
+                collapse_thread = std::thread([region, span] {
+                    const auto t0 = std::chrono::steady_clock::now();
+                    const platform::Collapse c = platform::collapse_hugepages(region, span);
+                    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                    basalt::log::info("basalt", "PLE table %s (%.1f s)",
+                                      c == platform::Collapse::Done       ? "collapsed into transparent huge pages"
+                                      : c == platform::Collapse::Deferred ? "left to khugepaged for huge pages"
+                                                                          : "stays on base pages (the kernel refused)",
+                                      s);
+                });
+            }
             return;
         }
 
@@ -725,6 +741,7 @@ void PleReader::lock_ram() {
 
 void PleReader::close() {
     Impl& m = *impl_;
+    if (m.collapse_thread.joinable()) m.collapse_thread.join();   // before the table is released
     if (m.worker.joinable()) {
         {
             std::lock_guard<std::mutex> lk(m.mu);
@@ -988,7 +1005,11 @@ bool PleReader::collect(Ticket t, std::string& err) {
     }
     it = m.tickets.find(t.id);
     if (it == m.tickets.end()) { err = "PleReader: unknown ticket"; return false; }
-    if (!m.error.empty()) { err = m.error; return false; }
+    if (!m.error.empty()) {   // the ticket's reads are done: it goes, as on success
+        err = m.error;
+        m.tickets.erase(it);
+        return false;
+    }
     for (const auto& [row, dst] : it->second.split) m.cache.insert(row, dst);
     m.stats.wait_us += now_us() - start;
     m.tickets.erase(it);

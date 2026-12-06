@@ -1,0 +1,35 @@
+{
+  "submitter": "G-Custom",
+  "date": "2026-12-05",
+  "commit": "bc7032044d",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5090",
+      "vram_gib": 32,
+      "power_w": 575,
+      "pcie": "5.0 x8"
+    }
+  ],
+  "ram_gib": 61,
+  "cpu": "AMD Ryzen 9 7950X3D, 16 cores",
+  "ram_gbps": 71.8,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 15440.7,
+  "prefill_64k_tps": 18231.3,
+  "decode_tps": 889.9,
+  "decode_conv_tps": 541.9,
+  "decode_struct_tps": 1160.6,
+  "decode_prose_tps": 446.4,
+  "accept_conv_pct": 72.0,
+  "accept_struct_pct": 96.6,
+  "accept_prose_pct": 64.1,
+  "draft_len_conv": 2.1,
+  "draft_len_struct": 6.5,
+  "draft_len_prose": 1.4,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8",
+  "notes": "NVFP4 pack from RadixArk's calibrated checkpoint (kaushikvira), with the RadixArk DFlash 2 block drafter appended. Single-card run."
+}

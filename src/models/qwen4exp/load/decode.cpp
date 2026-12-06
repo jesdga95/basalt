@@ -215,7 +215,7 @@ int decode(Context& context) {
         int32_t x = (int32_t) tok;
         std::vector<int32_t> drafts((size_t) o.spec, 0);
         std::vector<float> dprob((size_t) o.spec, 1.0f);
-        basalt::core::DraftCumAdapt cum_adapt;
+        basalt::core::DraftCumAdapt cum_adapt(basalt::core::DraftCumTable::Mtp);
         std::vector<int64_t> window_hist((size_t) o.spec + 1, 0);
         // the first window is the last prompt token alone (it produces the first generated token and the MTP's
         // first cell)
@@ -244,7 +244,7 @@ int decode(Context& context) {
             int T = S_mtp;
             if (use_mtp) {
                 T = 1;
-                while (T < S_mtp && basalt::core::draft_keep(dprob.data(), T - 1, cum_adapt.th())) ++T;
+                while (T < S_mtp && cum_adapt.keep(dprob.data(), T - 1)) ++T;
             }
             if (first_window) T = 1;
             bool from_sfx = false;

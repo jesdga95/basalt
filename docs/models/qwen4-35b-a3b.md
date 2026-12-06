@@ -6,20 +6,22 @@ widths. Runs on one Blackwell GPU with the same command as any model: `basalt se
 
 ## Pack
 
-One `.basalt` file (42.3 GiB, most of it the n-gram table, which is read from the SSD) converted from the official BF16
-checkpoint ([Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)):
+One `.basalt` file, built from the official BF16 checkpoint ([Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B))
+and RadixArk's DFlash 2 drafter:
 
-```sh
-python3 tools/convert/convert.py --checkpoint Qwen4-35B-A3B --out Qwen4-35B-A3B.basalt
-```
+- Download: [Hugging Face](https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt) (`hf download jesdga/Qwen4-35B-A3B-Basalt Qwen4-35B-A3B-NVFP4.basalt --local-dir models`).
+- Build it: [model file](../model-file/qwen4-35b-a3b.md).
 
-Routed experts are rounded to NVFP4 with Model Optimizer's rule, dense projections to Q6_K or Q8_0, the n-gram table to
-Q8_0; the vision tower and the MTP drafter (Q2_0 experts) are included. RadixArk's NVFP4 checkpoint
-([RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4), calibrated expert scales) converts with
-the same command and keeps its expert codes and scales; it scores closer to BF16 ([precision](../precision/qwen4-35b-a3b.md)).
-Qwen's own FP8 checkpoint ([Qwen/Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8): block FP8 experts with
-one scale per 128 x 128 block, everything else BF16) converts with the same command too: each expert matrix is dequantized
-and rounded to NVFP4 once, and `meta.checkpoint` names the source as block FP8.
+Routed experts are NVFP4, rounded against statistics of the inputs each expert sees (weighted scales with error feedback); the
+dense projections are int8 rows with one FP32 scale each, and the decode windows' output head an int8 copy of the same kind; the
+hyper-connections are read as FP8 rows (E4M3, one BF16 scale each); the n-gram table is IQ4_NL, which is most of the file and is read from the
+SSD (or from RAM with `--ple-io ram`); the vision tower, the MTP drafter with its draft vocabulary and the DFlash 2 drafter are
+inside. Every stage and its quality cost: [precision](../precision/qwen4-35b-a3b.md).
+
+Other sources convert with `convert.py --checkpoint`: RadixArk's NVFP4 checkpoint
+([RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4), calibrated expert scales) keeps its expert codes
+and scales, and Qwen's FP8 checkpoint ([Qwen/Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8), block FP8 experts)
+is dequantized and rounded to NVFP4 once.
 
 ## Architecture
 
@@ -33,12 +35,16 @@ layer (top-8) plus one shared expert. Partial rotary (a quarter of each head) wi
 The pack names its chat protocol (`tokenizer.chat_protocol = qwen4`), and the server renders conversations with Qwen's own
 encoder (`encoding_qwen4.py`, in `serve/models/qwen4_encoding.py`) rather than the compatibility Jinja template: tool
 schemas, tool results in their own role, and the reasoning effort (`xhigh`, `high`, `low`, `off`) in the system turn.
-Generation stops on both `<|im_end|>` and `<|endoftext|>`. Sampling defaults are the checkpoint's
-`generation_config.json` (temperature 1.0, top-p 0.95, top-k 20); request fields win.
+The prompt is tokenized segment by segment, as the model's tokenizer reads the encoder's output: message text is data
+(a control tag in it stays text) and no token spans two segments. Replies are read by token id, as the model's own
+parser reads them: only the control tokens `</think>`, `<tool_call>` and `</tool_call>` end the thinking or open and
+close a call, so the same characters written as ordinary text (prose about tool calling) stay text. Generation stops on
+both `<|im_end|>` and `<|endoftext|>`. Sampling defaults are the checkpoint's `generation_config.json` (temperature
+1.0, top-p 0.95, top-k 20); request fields win.
 
 ## Images and video
 
-`--vision dynamic` (the default): the encoder borrows expert-cache slots for the size of the image it reads, so it holds no
+Images need `--vision dynamic` (`basalt serve` starts with vision off): the encoder borrows expert-cache slots for the size of the image it reads, so it holds no
 VRAM between images. Images take up to 16,384 merged tokens (the processor's `longest_edge`, 16,777,216 pixels), at least 64.
 A video takes up to 12,288 merged tokens over all its frames by default (the video processor's own budget), sampled at 2
 frames a second; `--video-max-tokens` sets another budget, up to 262,144. Qwen's long-video setting (`longest_edge`
@@ -47,27 +53,25 @@ frames a second; `--video-max-tokens` sets another budget, up to 262,144. Qwen's
 ## Memory and cards
 
 - **One card:** on a 32 GB card every expert is resident, and the n-gram table's rows are read from the SSD as they
-  are needed.
+  are needed (`--ple-io ram` locks the table in RAM instead, which reads its rows faster and takes the RAM).
 - **16 GB cards:** the experts that do not fit stay in RAM in the shared expert tier, with the adaptive swaps placing the
-  ones a conversation uses. On an RTX 5060 Ti alone (`"gpu": "1"`), 13.7 GiB on the card and 6.0 GiB of experts in RAM
-  (17.5 GB page-locked), the expert cache hits 99.5% of routed experts; drafting, images, video, tools and parallel slots
-  all run. The shipped profile (`data/profiles/qwen4exp-40x256.prof`) was learned on that card.
+  ones a conversation uses. On an RTX 5060 Ti alone (`"gpu": "1"`) drafting, images, video, tools and parallel slots all
+  run. The shipped profile (`data/profiles/qwen4exp-40x256.prof`) was learned on that card.
 - **Context:** `--max-context`, default 8,192, up to 1,048,576. `--kv int8` (recommended) or fp16.
 - **Slots:** up to 64 requests run at once with no setting, each slot's cells and recurrent state from the KV pool
   ([running](../running.md#concurrent-requests); `--max-running` caps them).
 
 ## Drafting
 
-On by default (`--spec` default 8; `--spec 0` turns it off): on one card with the pack's DFlash 2 block drafter when it has one
-(below), else and with several cards with its MTP drafter. Greedy output is bitwise the same with drafting on or off while the
-same experts run on the GPU. On a card that does not hold every expert, the drafter's VRAM shrinks the expert cache, and an
-expert computed on the CPU rounds differently from the GPU, so a greedy answer can fork after some tokens (as between [vision
-modes](../running.md#vision---vision)). The converter gives the drafter a draft vocabulary (`data/draft-vocab/qwen4-mtp.txt`,
-the `mtp/draft_vocab` section): its draft steps score those tokens' head rows, plus the conversation's own tokens that the list
-lacks, instead of the whole 248,320-row head. A pack converted without it drafts over the whole head and is slower.
+On by default (`--spec` default 8; `--spec 0` turns it off): on one card with the pack's DFlash 2 block drafter when it has
+one (below), else and with several cards with its MTP drafter. Greedy output is bitwise the same
+with drafting on or off. The converter gives the drafter a draft vocabulary (`data/draft-vocab/qwen4-mtp.txt`, the
+`mtp/draft_vocab` section): its draft steps score those tokens' head rows, plus the conversation's own tokens that the list
+lacks, instead of the whole 248,320-row head, from a copy of those rows. A pack converted without it drafts over the whole
+head and is slower, as does a pack whose head is int8 rows (`head_i8`, the published pack): that head has no second copy.
 
 RadixArk's DFlash 2 block drafter ([RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2),
-0.8 GB of BF16) joins a pack as its `dflash2` section and is then the default drafter on one card (`--drafter mtp` takes
+0.8 GB of BF16 as released, stored rounded in the pack) joins a pack as its `dflash2` section and is then the default drafter on one card (`--drafter mtp` takes
 the MTP instead; with several cards the MTP is the default and `--drafter dflash2` asks for the block drafter, which runs
 without a layer split):
 
@@ -78,31 +82,31 @@ python3 tools/convert/convert.py --drafter Qwen4-35B-A3B-Dflash2 --into Qwen4-35
 It reads five target layers, each as the next layer's block input (the hyper-connection read's mixed rows), and drafts a
 causal block of 7 tokens in one pass, its selector picking the path through the target head's top 16 candidates. With
 the pack's draft vocabulary its head scores the list's base tokens and 1,024 context rows (the tokens the list lacks
-that the conversations used: each draft's anchor, a prompt's latest 768) exactly, in place of screening every row
-through a 2-bit copy of the head (which it then does not hold); a list it cannot read (a size that is not whole token
-ids, repeated ids, ids outside the vocabulary) fails the load; it is not treated as absent. It is much faster than the
-MTP on structured output (97% of its drafts kept, 7.4 tokens a window), level on conversation and a little slower on
-prose. It runs on one card (no layer split).
+that the conversations used: each draft's anchor, a prompt's latest 768) instead of every row. It is
+much faster than the MTP on structured output (nearly every draft kept, over 7 tokens a window) and a little slower on prose. It runs on one card (no layer split).
 
 ## Speed
 
-RTX 5090 at 400 W, `--kv int8`, `--max-context 262144`, one request at a time (`bench.sh`, the second of two runs):
+Decode windows run the routed experts with 16-bit activations; prompt reads of 1,024 tokens or more run them as FP4 products.
 
-| Test | MTP (`--drafter mtp`) | Drafter off (`--spec 0`) | DFlash 2 (the default on one card) | Qwen3.6-35B-A3B, MTP on |
+RTX 5090 at 400 W, `--kv int8`, `--ple-io ram`, `--max-context 262144`, one request at a time (`bench.sh`, the second of two runs).
+Decode, tok/s:
+
+| Test | Drafter off (`--spec 0`) | MTP (`--drafter mtp`) | DFlash 2 (the default on one card) |
+| --- | ---: | ---: | ---: |
+| Conversation | 313 | 392 | 445 |
+| Structured output | 313 | 529 | 1,080 |
+| Prose | 313 | 346 | 369 |
+
+Prompt read, tok/s (one request through the server, the second of two):
+
+| Prompt | tok/s |
+| --- | ---: |
+| 16K tokens | 32,715 |
+| 32K tokens | 31,173 |
+
+Concurrent structured-output requests of 4096 tokens each (DFlash 2, `--max-context 16384`), aggregate tok/s while all run:
+
+| Requests | 1 | 4 | 8 | 32 |
 | --- | ---: | ---: | ---: | ---: |
-| Decode, conversation | 474 | 310 | 500 | 588 |
-| Decode, structured output | 666 | 319 | 1,028 | 1,058 |
-| Decode, prose | 394 | 309 | 363 | 553 |
-| Prompt read, 16K tokens | 16,390 | | | 25,645 |
-
-Drafts kept: MTP 65% conversation (2.1 tokens a window), 74% structured output (3.5), 57% prose (1.6); DFlash 2 76% (2.7),
-97% (7.4), 62% (1.8).
-
-Concurrent greedy requests of 256 tokens, aggregate tok/s:
-
-| Requests | 1 | 8 | 32 | 64 |
-| --- | ---: | ---: | ---: | ---: |
-| Qwen4-35B-A3B | 417 | 924 | 1,278 | 1,281 |
-| Qwen3.6-35B-A3B | | 1,362 | 2,266 | 2,084 |
-
-On the RTX 5060 Ti alone: 124 tok/s conversation, 200 structured output, 130 prose.
+| Qwen4-35B-A3B | 1,059 | 2,398 | 3,386 | 5,581 |

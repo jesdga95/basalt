@@ -54,7 +54,7 @@ bool MtpDrafter::record_round(int T, bool all_rows, std::string& err) {
     const int ra = 2 * max_t_ - 1;
     {   // the catch-up reads rows below 2T only: the draft row's records are staged with the rest
         MtpStageSeg sg[6] = {{tok_, m_tok_, T}, {step_, m_step_, (int) (rows * 4)}, {pos_, m_pos_, (int) (rows * NH)},
-                             {row_, m_row_, all_rows ? 4 : 2}, {}, {}};
+                             {row_, m_row_, all_rows ? 4 + kDraftRuleWords : 2}, {}, {}};
         int ns = 4;
         if (!all_rows) {
             sg[ns++] = {step_ + ra * 4, m_step_ + ra * 4, 4};
