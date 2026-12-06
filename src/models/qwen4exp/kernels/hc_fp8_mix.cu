@@ -741,7 +741,8 @@ template <class S, bool FoldStreams>
 void launch_tma_up(Fp8A8Operands a, UpOutput output, cudaStream_t stream) {
     const Fp8TmaDescriptors maps{fp8_tma_map(a.x, a.tokens, a.k, S::kBlockTokens, S::kBlockK),
                                  fp8_tma_map(a.codes, a.rows, a.k, S::kBlockRows / G::kStreams, S::kBlockK)};
-    constexpr auto kernel = up_tma<S, FoldStreams>;
+    // static: MSVC does not let the lambda below reach a constexpr local
+    static constexpr auto kernel = up_tma<S, FoldStreams>;
     const int bytes = prepare_shared<S::kSharedBytes, kernel, true>();
     for_each_token_slice(a.tokens, S::kBlockTokens, [&](int offset, int count) {
         const int blocks = a.rows / S::kBlockRows * div_up(count, S::kBlockTokens);
