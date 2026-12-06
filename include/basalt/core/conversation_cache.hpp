@@ -461,6 +461,15 @@ public:
         return best;
     }
 
+    /// Each parked conversation with no pictures and the control-vector state `cvec`: its live tokens, the model's own
+    /// pieces.  A prompt that spells a reply in other pieces is respelled against these before `best` matches it by
+    /// ids (Request::respell_prompt); the references hold until the cache next changes.
+    template <class F>
+    void each_live_ids(bool cvec, F&& f) const {
+        for (const auto& e : entries_)
+            if (e.cvec == cvec && e.live.imgs.empty() && !e.live.ids.empty()) f(e.live.ids);
+    }
+
     /// `m` reaches its entry through a checkpoint the entry holds a deeper one than: the prompt shares the
     /// conversation's start (a system prompt) and leaves it before its last turn boundary, so it is another
     /// conversation by the rule drop_superseded keeps one by.  A request copies that checkpoint out and the entry
