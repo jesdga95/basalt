@@ -29,14 +29,18 @@
 
 namespace basalt::core {
 
-bool Verifier::tile_layer(int64_t l) const {
-    if (!ar_on() || g_ == nullptr || g_->dense() || l < 0) return false;
+bool Verifier::nvfp4_tile_ok(int64_t l) const {
+    if (g_ == nullptr || g_->dense() || l < 0) return false;
     const auto& lay = basalt::kernels::cpu::expert_layout();
     if (!lay.native || (size_t) l >= lay.fmt.size()) return false;
     const auto& f = lay.fmt[(size_t) l];
     const basalt::kernels::NativeExpertLayout L = basalt::kernels::native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type);
     return f.gu_type == 40 && f.up_type == 40 && f.d_type == 40 && f.n_embd == 2048 && f.n_ff == 512 &&
            L.bytes == basalt::kernels::moe::tail_offset(2048, 512) + 16;
+}
+
+bool Verifier::tile_layer(int64_t l) const {
+    return ar_on() && nvfp4_tile_ok(l);
 }
 using namespace verify_detail;
 
@@ -49,7 +53,8 @@ std::vector<int32_t> Verifier::staged_table(int64_t blob, int stage_slots, doubl
     for (int m = 1; m <= basalt::kernels::kDmCap; ++m) {
         double best = kPoolFixUs + m * cpu_us;
         for (int k = 1; k <= std::min(m, stage_slots); ++k) {
-            const double t = std::max(kPoolFixUs + (m - k) * cpu_us, kStageFixUs + k * link_us);
+            const double cpu_t = (m > k) ? (kPoolFixUs + (m - k) * cpu_us) : 0.0;
+            const double t = std::max(cpu_t, kStageFixUs + k * link_us);
             if (t < best) { best = t; kt[(size_t) m] = k; }
         }
     }
