@@ -1,0 +1,36 @@
+{
+  "submitter": "Lkkisme",
+  "date": "2026-12-06",
+  "commit": "ed381d20ab",
+  "preset": "community-1",
+  "model": "Qwen3.8-Flash-Next",
+  "gpus": [
+    {
+      "name": "RTX 5090 Laptop GPU",
+      "vram_gib": 24,
+      "power_w": 250,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 56.6
+    }
+  ],
+  "ram_gib": 63,
+  "cpu": "Intel Core Ultra 9 290HX Plus, 24 cores",
+  "ram_gbps": 94.9,
+  "os": "Windows",
+  "quant": "IQ3_S",
+  "kv": "int8",
+  "prefill_16k_tps": 4040.7,
+  "prefill_64k_tps": 3513.2,
+  "decode_tps": 331.0,
+  "decode_conv_tps": 219.7,
+  "decode_struct_tps": 403.5,
+  "decode_prose_tps": 198.9,
+  "accept_conv_pct": 64.5,
+  "accept_struct_pct": 98.5,
+  "accept_prose_pct": 63.5,
+  "draft_len_conv": 2.7,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 2.0,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8",
+  "notes": "ASUS ROG NUC 2025; SC117-Swift-1.5-abliterated-IQ3_XXS-Lamina pack (43.9 GiB weights, 0 SSD spill)"
+}
