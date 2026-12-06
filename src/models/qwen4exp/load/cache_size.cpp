@@ -212,7 +212,7 @@ int cache_size(Context& context) {
                 std::vector<uint64_t> parts;
                 checkpoint_parts(g, ss, stages, bytes, parts);
                 pf.checkpoints = checkpoint_blocks(bytes, parts, (uint64_t) o.checkpoint_pool_mib << 20, o.prompt_cache,
-                                                   o.batch).pinned;
+                                                   0).pinned;
             }
             const uint64_t pinned = pinned_after_cache(pf).total();
             if (pinned > 0) {

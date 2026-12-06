@@ -55,7 +55,7 @@ struct PinFacts {
     bool ram_known = false;
     uint64_t pinnable = 0;         // the RAM that can be locked
     uint64_t ram_reserve = 0;      // the RAM the tiers leave free
-    uint64_t checkpoints = 0;      // the checkpoint pool's locked bytes (checkpoint_blocks), reserved before the copy
+    uint64_t checkpoints = 0;      // the solo chain's checkpoint blocks (checkpoint_blocks), reserved before the copy
 };
 
 struct PinBytes {
