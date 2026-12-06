@@ -279,7 +279,8 @@ tr.live td { color: var(--accent); }
    spans the card's bottom: the slot's decode rate over 60 s, with tokens accepted per window as faint ticks. */
 .scards { height: 100%; display: grid; gap: 16px 48px; }
 .scards.n2 { grid-template-columns: 1fr 1fr; }
-.scards.n3, .scards.n4 { grid-template-columns: 1fr 1fr; grid-template-rows: repeat(2, minmax(0, 1fr)); row-gap: 22px; }
+.scards.n3 { grid-template-columns: repeat(3, minmax(0, 1fr)); grid-template-rows: minmax(0, 1fr); }
+.scards.n4 { grid-template-columns: 1fr 1fr; grid-template-rows: repeat(2, minmax(0, 1fr)); row-gap: 22px; }
 .scard { min-height: 0; display: flex; flex-direction: column; }
 /* no slot up: the cards' layout, quiet */
 .sdown { height: 100%; display: flex; flex-direction: column; }
@@ -306,6 +307,10 @@ tr.live td { color: var(--accent); }
 .scard.quarter .secs { padding-top: 8px; }
 /* 4 slots: no strip; the sections sit centred in the card's height */
 .scard.quarter .secs { flex: 1; align-content: center; }
+/* 3 slots: cards across the panel one row deep; the sections flow two per band, bands stacked
+   (Last request + Context over Drafting + Expert lookups) - same wrap shape the narrow-screen rule gives the other sizes */
+.scard.third .secs { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px 24px; padding-top: 8px; }
+.scard.third .xl { font-size: 22px; }
 .scard h4, .hw h4 { flex: none; display: flex; justify-content: space-between; gap: 8px; margin: 0; font: 500 12px/1.35 var(--font-mono); color: var(--fg-2); text-transform: uppercase; letter-spacing: .1em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .scard h4 span, .hw h4 span { text-transform: none; letter-spacing: 0; color: var(--fg-3); font-weight: 400; }
 .scard .big { font: 400 12px/1.3 var(--font-mono); color: var(--fg-3); white-space: nowrap; }
@@ -455,7 +460,7 @@ a.tot { color: inherit; text-decoration: none; }
   .none { grid-column: 1 / -1; }
   .rq { grid-template-columns: minmax(0, 1fr); gap: 32px; }
   .hw, .sl2, .scards.n2, .scards.n3, .scards.n4, .gpus.rich.n2, .gch3 { grid-template-columns: minmax(0, 1fr); gap: 20px; }
-  .scard.full .secs, .scard.half .secs, .scard.quarter .secs { grid-template-columns: 1fr 1fr; row-gap: 16px; }
+  .scard.full .secs, .scard.half .secs, .scard.third .secs, .scard.quarter .secs { grid-template-columns: 1fr 1fr; row-gap: 16px; }
   .scards, .hw, .gpus.rich, .gpu.one, .gpu.two { height: auto; }
 }
 @media (max-width: 760px) {
