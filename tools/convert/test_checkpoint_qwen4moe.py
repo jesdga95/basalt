@@ -753,7 +753,7 @@ class Fp8PleTableRecordTest(unittest.TestCase):
         ple = self.table("F32", "iq4_nl")
         self.assertEqual((ple.type_name, ple.conversion["dst_type"]), ("IQ4_NL", "IQ4_NL"))
         self.assertIn("IQ4_NL", ple.conversion["method"])
-        self.assertIn("nearest codebook entry", ple.conversion["method"])   # not the q8_0 rounding
+        self.assertIn("signed scale", ple.conversion["method"])   # not the q8_0 rounding
 
     def test_q8_0_rows_keep_the_reference_rounding(self):
         self.assertIn("ggml reference rounding", self.table("BF16", "q8_0").conversion["method"])
