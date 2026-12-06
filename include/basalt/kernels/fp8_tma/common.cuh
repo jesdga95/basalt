@@ -1,10 +1,11 @@
-// include/basalt/kernels/nf/common.cuh - device primitives of NInfer's kernels (Apache-2.0, see THIRD_PARTY_LICENSES),
+// include/basalt/kernels/fp8_tma/common.cuh - device primitives of NInfer's kernels (Apache-2.0, see THIRD_PARTY_LICENSES),
 // ported verbatim for the kernels that follow NInfer's code: memory and cache hints, ldmatrix and the FP8/BF16 MMAs,
 // cp.async and mbarrier/TMA pipelines, warp and block reductions, BF16 and E4M3 conversions, PDL, launch helpers.
 // Sources: ninfer src/ops/common/{cuda/memory,mma,pipeline,reduce,numeric/math,convert,quant/fp8}.cuh,
 // src/core/pdl.cuh, src/ops/common/host/launch.h.
 #pragma once
 
+#include "basalt/log.hpp"
 #include <cuda.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -13,23 +14,25 @@
 #include <math_constants.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <mutex>
 #include <utility>
 
-namespace basalt::kernels::nf {
+namespace basalt::kernels::fp8_tma {
 
 enum class Cache { ca, cg };
 
 /// A failed CUDA call in host launch code: report and stop (the engine's launch paths have no recovery).
 inline void cuda_check(cudaError_t e, const char* what, const char* file, int line) {
     if (e == cudaSuccess) return;
-    std::fprintf(stderr, "basalt nf: %s failed at %s:%d: %s\n", what, file, line, cudaGetErrorString(e));
+    basalt::log::error("basalt", "%s failed at %s:%d: %s", what, file, line, cudaGetErrorString(e));
     std::abort();
 }
-#define NF_CUDA_CHECK(expr) ::basalt::kernels::nf::cuda_check((expr), #expr, __FILE__, __LINE__)
+#define FP8_TMA_CUDA_CHECK(expr) ::basalt::kernels::fp8_tma::cuda_check((expr), #expr, __FILE__, __LINE__)
 
 template <class T>
 __host__ __device__ constexpr T div_up(T a, T b) {
@@ -83,8 +86,8 @@ template <int Bytes>
 __device__ __forceinline__ unsigned char* shared_storage() {
     static_assert(Bytes > 0 && Bytes <= 99 * 1024);
     if constexpr (Bytes > 48 * 1024) {
-        extern __shared__ __align__(16) unsigned char nf_dynamic_storage[];
-        return nf_dynamic_storage;
+        extern __shared__ __align__(16) unsigned char fp8_tma_dynamic_storage[];
+        return fp8_tma_dynamic_storage;
     } else {
         __shared__ __align__(16) unsigned char static_storage[Bytes];
         return static_storage;
@@ -359,9 +362,18 @@ template <int Bytes, auto Kernel, bool AlwaysDynamic = false>
 int prepare_shared() {
     static_assert(Bytes >= 0 && Bytes <= 99 * 1024);
     if constexpr (Bytes > 48 * 1024 || (AlwaysDynamic && Bytes > 0)) {
-        static const cudaError_t status =
-            cudaFuncSetAttribute(Kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, Bytes);
-        NF_CUDA_CHECK(status);
+        // The attribute belongs to the device's module copy of the kernel: set it once per device.
+        constexpr int kMaxDevices = 16;
+        static std::atomic<bool> done[kMaxDevices];
+        static std::mutex lock;
+        int device = 0;
+        FP8_TMA_CUDA_CHECK(cudaGetDevice(&device));
+        if (device < 0 || device >= kMaxDevices || !done[device].load(std::memory_order_acquire)) {
+            std::lock_guard<std::mutex> guard(lock);
+            if (device >= 0 && device < kMaxDevices && done[device].load(std::memory_order_relaxed)) return Bytes;
+            FP8_TMA_CUDA_CHECK(cudaFuncSetAttribute(Kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, Bytes));
+            if (device >= 0 && device < kMaxDevices) done[device].store(true, std::memory_order_release);
+        }
         return Bytes;
     } else {
         return AlwaysDynamic ? Bytes : 0;
@@ -383,4 +395,4 @@ void for_each_token_slice(std::int32_t tokens, std::int32_t columns_per_block, L
     }
 }
 
-}  // namespace basalt::kernels::nf
+}  // namespace basalt::kernels::fp8_tma

@@ -6,7 +6,7 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
-#include "basalt/models/qwen4exp/kernels/hc_nf.hpp"
+#include "basalt/models/qwen4exp/kernels/hc_fp8_mix.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/log.hpp"
@@ -55,7 +55,7 @@ bool fp8_held(const std::string& name, int64_t lb, int64_t le) {
     const int64_t l = std::atoll(name.c_str() + 4);
     return l >= lb && l < le;
 }
-// queue the copy's reads into `at` and register it with hc_nf (keyed by its codes)
+// queue the copy's reads into `at` and register it with hc_fp8 (keyed by its codes)
 void fp8_read_into(const HcFp8Copy& c, uint8_t* at, LoadPlan& reads) {
     int dev = 0;
     cudaGetDevice(&dev);
@@ -70,7 +70,7 @@ void fp8_read_into(const HcFp8Copy& c, uint8_t* at, LoadPlan& reads) {
     it.bytes = (uint64_t) c.rows * 2;
     it.dev = at + fp8_codes_room(c);
     reads.add(it);
-    basalt::kernels::hc_nf_register(at, at, (const uint16_t*) (at + fp8_codes_room(c)));
+    basalt::kernels::hc_fp8_mix_register(at, at, (const uint16_t*) (at + fp8_codes_room(c)));
 }
 }  // namespace
 
