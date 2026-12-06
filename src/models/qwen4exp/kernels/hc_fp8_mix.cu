@@ -628,8 +628,8 @@ __global__ __launch_bounds__(128, 2) void grouped_up_kernel(const std::uint8_t* 
 // down_small's MMA chains (16 k32 steps a K segment; the window's other rows are zero), finish_small_down's reduction
 // and SiLU follow in the same CTA, and grouped_up_kernel quantizes the rank vector and runs the up product.
 
-// the widest window the stream route reads: its kernels form tokens in turn, so from 3 tokens the encoded route's four
-// launches cost less (launch_stream's kernels take up to 4 tokens)
+// the widest window the dispatch sends to the stream route; wider windows take the encoded route (launch_stream's kernels
+// take up to 4 tokens)
 constexpr int kStreamColumns = 2;
 constexpr int kDownParts = 16, kDownSegmentK = G::kTotal / kDownParts, kDownSteps = kDownSegmentK / 32;
 constexpr int kDownRowsPerCta = 8, kDownWeightBytes = kDownRowsPerCta * G::kTotal;
