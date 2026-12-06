@@ -27,8 +27,12 @@ void prompt_windows() {
     struct Slot { bool active, stop; };
     std::vector<Slot> slots = {{true, false}, {false, false}};
     std::deque<std::string> commands = {"BSTOP 0", "BSTOP 1"};
-    check(!prompt_window_queue(commands, slots) && slots[0].stop && !slots[1].stop &&
+    check(prompt_window_queue(commands, slots) && slots[0].stop && !slots[1].stop &&
           commands == std::deque<std::string>{"BSTOP 1"}, "a stop for the slot being admitted stays queued");
+    slots[0].stop = false;
+    commands = {"BSTOP 1", "PFREE 2"};
+    check(prompt_window_queue(commands, slots) && !slots[0].stop && commands.size() == 2,
+          "an ended request's stop and PFREE stay queued without holding the running slot's windows");
     slots[0].stop = false;
     commands = {"BGEN 1 4 3,4", "BSTOP 0"};
     check(!prompt_window_queue(commands, slots) && commands.size() == 2 && !slots[0].stop,
