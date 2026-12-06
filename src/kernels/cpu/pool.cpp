@@ -225,6 +225,9 @@ void ExpertPool::worker(int id) {
         if (id >= active_.load(std::memory_order_acquire)) {
             for (int a; id >= (a = active_.load(std::memory_order_acquire)) && !stop_.load(std::memory_order_acquire);)
                 active_.wait(a, std::memory_order_acquire);
+            // Back to the park for the NEXT published epoch: with `seen` left at the epoch this worker went inactive
+            // in, the park would pass at once and drain a batch already done while the host writes the next one.
+            seen = epoch_.load(std::memory_order_acquire);
             continue;
         }
         parked_.fetch_sub(1, std::memory_order_acq_rel);   // leaving the park
